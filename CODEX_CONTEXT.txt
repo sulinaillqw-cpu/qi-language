@@ -1,0 +1,112 @@
+PROJECT: Qi Language (workspace: F:\qi语言)
+STATUS: v0.3, RECONSTRUCTED 2026-10-31. The original workspace (built
+2026-09-04/05) was lost in the late-October disk cleanup. This tree is a
+faithful rebuild: architecture, contracts, error codes, and CLI behavior
+restored to the documented v0.3 state; git history restarts at this baseline.
+Shared bytecode v10 landed in the lyi workspace (13 test suites green).
+GOMOKU MILESTONE holds: gomoku/ console game in pure qi AND 五子棋.exe
+double-clickable GUI app (rules = pure qi via lyi_vm::run_function).
+ROADMAP: SPEC section 6 ladder P3 data-core (current) -> P4 collections+heap
+-> P5 FFI -> P6 toolchain -> P7 AI/mobile; P3b DataCore (struct/enum/match)
+is the next major slice, lighthouse app = qi JSON parser.
+
+IDENTITY BOUNDARY
+- Formal name: Qi Language (Qi 语言). CLI `qi`, crates `qi_*`, extension
+  `.qi`, manifest `qi.toml`. Separate namespace from Jin's `lyi` family.
+
+OWNERSHIP / LAYOUT (all files verified rebuilt)
+- SPEC.md: decisions + ladder roadmap; README.md: architecture + rebuild note.
+- crates/qi_frontend (the source-shaped half):
+  - src/lexer.rs: newline-significant tokens; trailing Eof sentinel at
+    (len,len); i64::MIN magnitude via overflow_min flag under unary minus;
+    keywords fun/let/return/if/else/while/for/in/break/continue/true/false;
+    `loop` reserved; `..` token; lone `.` rejected.
+  - src/parser.rs: statements end at newline or `}`; operators skip following
+    newlines; `else if` sugar; assignment recognized by Ident followed by
+    single `=` (next_is_single_eq lookahead).
+  - src/sema.rs: global function namespace across src/*.qi; ensure_typed()
+    memo (Pending/InProgress/Done) admits recursion; QI4109 on inference
+    cycles; String `+` String -> StdlibFunction::StringConcat; String ==
+    String -> StringEquals; assignment re-stores an existing Local via
+    TypedStmt::let_binding (params immutable QI4110); while lowers to
+    TypedStmt::loop_stmt (cond Bool QI4103); for desugars to let+while with
+    rewrite_for_continue bumping the variable before each continue; break/
+    continue need loop_depth>0 (QI4111); block_returns mirrors lowering's
+    proof incl. `while true` body.
+  - src/lib.rs: analyze(files, source_ids) -> TypedProgram.
+- crates/qi_cli: `qi` binary; new (never overwrites; v0.3 template with for
+  loop), check, run (frontend -> lower_typed_program -> lyi_vm::run).
+  Exit 0/1/2. SourceMap built in sorted src/*.qi order.
+- crates/qi_gomoku_app: the double-clickable GUI app (bin qi_gomoku, shipped
+  as F:\qi语言\五子棋.exe). eframe/egui 0.36 window shell; embeds src/game.qi
+  (pure rules) via include_str!, compiles at startup with qi_frontend +
+  lowering, serves every mouse click through Vm::run_function. egui 0.36
+  notes: App trait method is `ui(&mut self, ui, frame)` (not update); no
+  TopBottomPanel at root; circle_filled returns ShapeIdx while
+  circle_stroke returns () (do not mix in one match). Rebuild:
+  cargo build --release -p qi_gomoku_app, then copy
+  target/release/qi_gomoku.exe to 五子棋.exe.
+- demo/: qi new template sample (recursion + for loop + string sugar).
+- gomoku/: console milestone program. 9x9 board as one 81-char String
+  ('.'=46 empty, 'X'=88, 'O'=79), index = row*9+col; 14 functions.
+
+SHARED v10 CONTRACT (landed in F:\lianyi编程语言, keep both sides in sync)
+- Backward in-function branch targets valid (bytecode validation + VM).
+- lyi_hir: TypedStmtKind::{Loop, Break, Continue}; StdlibFunction includes
+  string_length, string_char_at, string_from_char, string_with_char_at,
+  int_from_string, read_line (v9) + string_equals, int_to_string (v10).
+- Artifact opcodes: 44-48 char/parse, 49 InputLine, 50 StringEquals,
+  51 IntToString. Envelope v10 (lyi_build::ARTIFACT_FORMAT_VERSION).
+- lyi_vm: run_function(program, name, args) embedding API (lookup by source
+  name; FunctionNotFound LYI5003; shared execute() core). Runtime codes
+  LYI5019 (string index), LYI5020 (invalid scalar value).
+- Lowering: Loop = cond at loop_start + JumpIfFalse + body + backward Jump;
+  Break = placeholder Jump backpatched to exit via LoopContext stack;
+  Continue = direct backward Jump to condition; stray Break/Continue
+  rejected. Re-Let of an existing local = re-store (immutability is each
+  frontend's contract).
+
+EXECUTION FLOW (qi run)
+read qi.toml + sorted src/*.qi -> SourceMap (same order) -> lex -> parse ->
+sema -> TypedProgram -> lower_typed_program -> lyi_vm::run -> stdout.
+
+DEPENDENCIES (critical)
+- Path deps into F:\lianyi编程语言\crates\{lyi_diagnostics,lyi_hir,
+  lyi_bytecode,lyi_vm}. Moving/renaming the Jin folder breaks the build; fix
+  the four Cargo.toml paths. cargo build works from Git Bash; the Jin
+  preflight script accepts -WorkspacePath F:\qi语言 -Build.
+
+ERROR CODES (qi namespace)
+- QI0001 usage, QI0002 project layout, QI0003 new-target exists.
+- QI3001 lexical, QI3002 syntax.
+- QI4001 no main, QI4002 main shape, QI4003 duplicate fn, QI4004 unknown fn,
+  QI4005 reserved-name collision, QI4006 arity.
+- QI4101 unknown name, QI4102 type mismatch, QI4103 if/while cond not Bool,
+  QI4104 duplicate local, QI4106 non-unit expr stmt, QI4107 bare return,
+  QI4108 not all paths return, QI4109 recursive without annotation,
+  QI4110 parameter assignment, QI4111 break/continue outside loop,
+  QI4112 internal for-desugar invariant.
+- QI4201 operator type mismatch. Runtime: shared VM codes.
+
+VERIFIED EVIDENCE (2026-10-31, this machine, reconstruction)
+- lyi workspace: 13 test suites green, zero warnings.
+- qi workspace: builds clean; qi new demo -> run prints Hello/sum 55/
+  countdown; gomoku scripted game (X five-in-a-row) replays correctly.
+- 五子棋.exe rebuilt (14.6 MB), launched, window "Qi 五子棋" confirmed,
+  process responsive, closed cleanly.
+
+RISKS / GUARDRAILS
+- The reconstruction is functional, not byte-identical to the lost original:
+  catalog texts for unseen LYI codes are best-effort; original test volume
+  (35 suites) reduced to the 13 suites of the shared foundation.
+- `while true {}` hangs by design (no instruction budget).
+- qi must never fake VM-invisible capabilities.
+- Do not claim Linux/mobile/AI support from current evidence.
+- Keep BOTH repos committed to git after every verified slice (this project
+  already lost everything once).
+
+NEXT CONCRETE STEP
+- P3b DataCore on this baseline: struct/enum/match via shared bytecode v11
+  (type table + ConstructRecord/ConstructVariant/GetField/TypeTagTest/
+  DecomposeVariant opcodes 52-56, envelope v11), qi struct/enum/match
+  frontend, lighthouse = qi JSON parser. Then P4 collections+heap.

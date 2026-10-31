@@ -1,0 +1,17 @@
+[package]
+name = "qi_frontend"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.70"
+publish = false
+description = "Handwritten lexer, parser, and semantic frontend for Qi Language, lowering to shared lyi typed IR"
+
+# Shared-VM architecture: qi owns its syntax frontend only. Typed IR, bytecode
+# lowering, the CPU VM, and diagnostics rendering come from the lyi workspace
+# via path dependencies (Kotlin-to-JVM relationship between qi and Jin).
+[dependencies]
+lyi_diagnostics = { path = "../../../lianyi编程语言/crates/lyi_diagnostics" }
+lyi_hir = { path = "../../../lianyi编程语言/crates/lyi_hir" }
+
+[lib]
+path = "src/lib.rs"

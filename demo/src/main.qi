@@ -1,0 +1,18 @@
+// Welcome to Qi Language. Try `qi run` from this folder.
+fun main() {
+    println("Hello, Qi!")
+    let total = 0
+    for i in 1..11 {
+        total = total + i
+    }
+    println("1..10 sum = " + int_to_string(total))
+    println("countdown: " + dashes(3))
+}
+
+// qi supports recursion; the return type is inferred here.
+fun dashes(n: Int) -> String {
+    if n <= 0 {
+        return "go"
+    }
+    return "-" + dashes(n - 1)
+}

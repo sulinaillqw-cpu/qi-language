@@ -1,0 +1,173 @@
+// Gomoku (五子棋) — two-player console game, the first real qi program.
+// Board: 9x9 cells encoded as one String of characters.
+//   '.' (46) empty   'X' (88) black   'O' (79) white
+// Cell index = row * 9 + col. Win: five in a row (any direction).
+
+fun main() {
+    let board = empty_board()
+    let player = 88
+    let playing = true
+    while playing {
+        show(board)
+        let index = read_move(board, player)
+        board = string_with_char_at(board, index, player)
+        if won(board, index, player) {
+            show(board)
+            announce(player)
+            playing = false
+        } else {
+            player = next_player(player)
+        }
+    }
+    println("thanks for playing qi gomoku")
+}
+
+// ----- board -----
+
+fun empty_board() -> String {
+    let board = ""
+    let index = 0
+    while index < 81 {
+        board = board + string_from_char(46)
+        index = index + 1
+    }
+    return board
+}
+
+fun show(board: String) {
+    println("")
+    println("    0 1 2 3 4 5 6 7 8")
+    let r = 0
+    while r < 9 {
+        print(r)
+        print("   ")
+        println(row_text(board, r))
+        r = r + 1
+    }
+    println("")
+}
+
+fun row_text(board: String, r: Int) -> String {
+    let text = ""
+    let c = 0
+    while c < 9 {
+        text = text + string_from_char(string_char_at(board, r * 9 + c)) + " "
+        c = c + 1
+    }
+    return text
+}
+
+// ----- moves -----
+
+fun read_move(board: String, player: Int) -> Int {
+    let asking = true
+    let index = -1
+    while asking {
+        prompt(player)
+        let row = read_int()
+        print("  column 0-8: ")
+        let col = read_int()
+        if valid_cell(board, row, col) {
+            asking = false
+            index = row * 9 + col
+        } else {
+            println("  that cell is not available, try again")
+        }
+    }
+    return index
+}
+
+fun prompt(player: Int) {
+    print("  player ")
+    if player == 88 {
+        print("X")
+    } else {
+        print("O")
+    }
+    println(", row 0-8:")
+}
+
+fun read_int() -> Int {
+    let text = read_line()
+    return result_unwrap_or_int(int_from_string(text), -1)
+}
+
+fun valid_cell(board: String, row: Int, col: Int) -> Bool {
+    if in_bounds(row, col) {
+        return string_char_at(board, row * 9 + col) == 46
+    }
+    return false
+}
+
+fun in_bounds(r: Int, c: Int) -> Bool {
+    if r < 0 {
+        return false
+    }
+    if 8 < r {
+        return false
+    }
+    if c < 0 {
+        return false
+    }
+    return c <= 8
+}
+
+fun next_player(player: Int) -> Int {
+    if player == 88 {
+        return 79
+    }
+    return 88
+}
+
+// ----- win detection -----
+
+fun won(board: String, index: Int, player: Int) -> Bool {
+    let row = index / 9
+    let col = index - row * 9
+    if won_line(board, row, col, player, 0, 1) {
+        return true
+    }
+    if won_line(board, row, col, player, 1, 0) {
+        return true
+    }
+    if won_line(board, row, col, player, 1, 1) {
+        return true
+    }
+    return won_line(board, row, col, player, 1, -1)
+}
+
+// Counts stones of `player` through (row, col) along one direction pair and
+// reports whether they reach five.
+fun won_line(board: String, row: Int, col: Int, player: Int, dr: Int, dc: Int) -> Bool {
+    let total = 1
+    total = total + count_dir(board, row, col, player, dr, dc)
+    total = total + count_dir(board, row, col, player, -dr, -dc)
+    return 5 <= total
+}
+
+// Walks in one direction from (row, col) counting same-player stones.
+fun count_dir(board: String, row: Int, col: Int, player: Int, dr: Int, dc: Int) -> Int {
+    let count = 0
+    let r = row + dr
+    let c = col + dc
+    while in_bounds(r, c) {
+        if string_char_at(board, r * 9 + c) == player {
+            count = count + 1
+            r = r + dr
+            c = c + dc
+        } else {
+            return count
+        }
+    }
+    return count
+}
+
+fun announce(player: Int) {
+    print("  ")
+    if player == 88 {
+        print("X")
+    } else {
+        print("O")
+    }
+    println(" wins!")
+}
