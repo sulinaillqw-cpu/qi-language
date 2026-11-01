@@ -110,3 +110,19 @@ NEXT CONCRETE STEP
   (type table + ConstructRecord/ConstructVariant/GetField/TypeTagTest/
   DecomposeVariant opcodes 52-56, envelope v11), qi struct/enum/match
   frontend, lighthouse = qi JSON parser. Then P4 collections+heap.
+
+
+PERSONALITY HOST FOLLOW-UP - 2026-11-01
+The active shared VM now has ExecutionLimits and CancellationToken plus
+run_with_limits / run_function_with_limits for automated embedding. Limits
+count actual instructions across calls and loops, check absolute deadlines
+and cooperative cancellation, bound strings/stdout, and reject blocking stdin.
+Legacy interactive APIs and bytecode v10/opcodes remain unchanged. Runtime
+codes LYI5021-5025 are registered in the shared diagnostics catalog.
+The CPU-only host and two-joint arm collector live at
+F:\涟漪大模型\native\personality_host_bridge_v1_20261101.
+Its Qi schedule uses the real frontend and bounded embedding API. It exposes
+CPU_FIXTURE_V1 only, not production model, Tensor, Float or body-learning
+capabilities. No model weights were opened and no CUDA/training occurred.
+See that delivery README and VERIFICATION.json for actual evidence and the
+separate, unexecuted real-model CUDA integration plan.
