@@ -70,7 +70,9 @@ jobs:
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run compatibility policy and all seven packages
-        run: '& "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/scripts/ci.ps1" -RequirementsVersion 394 -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/target/verification/ci-core"'
+        run: |
+          Write-Host ("Runtime temporary directory: {0}" -f [IO.Path]::GetTempPath())
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/scripts/ci.ps1" -RequirementsVersion 394 -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/target/verification/ci-core"
       - name: Upload core receipts and fault-recovery fixtures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

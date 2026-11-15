@@ -100,24 +100,40 @@ mod windows_tests {
     };
     use std::{
         fs,
-        path::PathBuf,
+        path::{Component, PathBuf, Prefix},
         sync::atomic::{AtomicU64, Ordering},
     };
-    struct Scratch(PathBuf);
+    struct Scratch {
+        path: PathBuf,
+        parent: PathBuf,
+        name: String,
+    }
     impl Scratch {
         fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let name = format!(
                 "qi-app-runner-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            );
+            let path = std::env::temp_dir().join(&name);
             fs::create_dir(&path).unwrap();
-            Self(path)
+            // Expand temporary-directory 8.3 aliases before capability validation.
+            let path = path.canonicalize().unwrap();
+            let path = match path.components().next() {
+                Some(Component::Prefix(prefix))
+                    if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) =>
+                {
+                    PathBuf::from(path.to_str().unwrap().strip_prefix(r"\\?\").unwrap())
+                }
+                _ => path,
+            };
+            let parent = path.parent().unwrap().to_path_buf();
+            Self { path, parent, name }
         }
         fn config(&self, reads: &[&str], output: Option<&str>, argv: &[&str]) -> LaunchConfig {
             LaunchConfig {
-                base: self.0.to_str().unwrap().into(),
+                base: self.path.to_str().unwrap().into(),
                 read_files: reads.iter().map(|s| (*s).into()).collect(),
                 new_utf8: output.map(str::to_owned),
                 argv: argv.iter().map(|s| (*s).into()).collect(),
@@ -126,15 +142,9 @@ mod windows_tests {
     }
     impl Drop for Scratch {
         fn drop(&mut self) {
-            assert!(self.0.starts_with(std::env::temp_dir()));
-            assert!(self
-                .0
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("qi-app-runner-"));
-            let _ = fs::remove_dir_all(&self.0);
+            assert_eq!(self.path.parent(), Some(self.parent.as_path()));
+            assert_eq!(self.path.file_name().unwrap(), self.name.as_str());
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
     const READ: &str = r#"
@@ -200,9 +210,9 @@ fun app_main(args: List<String>) -> AppResult {
     #[test]
     fn reads_strict_utf8_and_enforces_file_size() {
         let scratch = Scratch::new();
-        fs::write(scratch.0.join("输入😀"), "a\r\n甲😀").unwrap();
-        fs::write(scratch.0.join("bad"), [0xff, 0xfe]).unwrap();
-        fs::create_dir(scratch.0.join("directory")).unwrap();
+        fs::write(scratch.path.join("输入😀"), "a\r\n甲😀").unwrap();
+        fs::write(scratch.path.join("bad"), [0xff, 0xfe]).unwrap();
+        fs::create_dir(scratch.path.join("directory")).unwrap();
         let mut limits = development_limits();
         let control = AppControl::new(None);
         let program = compile_application(READ, &limits, &control).unwrap();
@@ -262,7 +272,7 @@ fun app_main(args: List<String>) -> AppResult {
             error,
             RunnerError::Application(ref failure) if matches!(failure.root_cause(), AppFailure::OutputPreflightRequired)
         ));
-        assert!(!scratch.0.join("report").exists());
+        assert!(!scratch.path.join("report").exists());
     }
     #[test]
     fn publishes_exact_chunks_once_without_overwriting() {
@@ -279,7 +289,7 @@ fun app_main(args: List<String>) -> AppResult {
         .unwrap();
         assert_eq!(outcome.publication, PublicationState::Published);
         assert_eq!(
-            fs::read(scratch.0.join("报告😀")).unwrap(),
+            fs::read(scratch.path.join("报告😀")).unwrap(),
             "甲😀\n".as_bytes()
         );
         assert_eq!(outcome.result.stdout, "done");
@@ -294,7 +304,7 @@ fun app_main(args: List<String>) -> AppResult {
             Err(RunnerError::Output(OutputError::AlreadyExists(_)))
         ));
         assert_eq!(
-            fs::read(scratch.0.join("报告😀")).unwrap(),
+            fs::read(scratch.path.join("报告😀")).unwrap(),
             "甲😀\n".as_bytes()
         );
     }
@@ -314,8 +324,8 @@ fun app_main(args: List<String>) -> AppResult {
             missing,
             Err(RunnerError::Output(OutputError::ProtectedPath(_)))
         ));
-        fs::write(scratch.0.join("input"), "original").unwrap();
-        fs::hard_link(scratch.0.join("input"), scratch.0.join("alias")).unwrap();
+        fs::write(scratch.path.join("input"), "original").unwrap();
+        fs::hard_link(scratch.path.join("input"), scratch.path.join("alias")).unwrap();
         let hardlink = execute(
             &program,
             scratch.config(&["input"], Some("alias"), &["alias"]),
@@ -326,7 +336,7 @@ fun app_main(args: List<String>) -> AppResult {
             hardlink,
             Err(RunnerError::Output(OutputError::ProtectedPath(_)))
         ));
-        assert_eq!(fs::read(scratch.0.join("input")).unwrap(), b"original");
+        assert_eq!(fs::read(scratch.path.join("input")).unwrap(), b"original");
     }
     #[test]
     fn cancellation_prevents_startup_and_publication() {
@@ -344,12 +354,12 @@ fun app_main(args: List<String>) -> AppResult {
             ),
             Err(RunnerError::Application(AppFailure::Cancelled))
         ));
-        assert!(!scratch.0.join("report").exists());
+        assert!(!scratch.path.join("report").exists());
     }
     #[test]
     fn successful_preflight_creates_nothing_and_allows_reading() {
         let scratch = Scratch::new();
-        fs::write(scratch.0.join("input"), "unchanged").unwrap();
+        fs::write(scratch.path.join("input"), "unchanged").unwrap();
         let limits = development_limits();
         let control = AppControl::new(None);
         let source = READ.replace(
@@ -368,8 +378,8 @@ fun app_main(args: List<String>) -> AppResult {
         assert_eq!(result.result.usage.io.preflight_calls, 1);
         assert_eq!(control.state(), PublicationState::Pending);
         assert_eq!(result.local_io.open_handles, 0);
-        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
-        assert_eq!(fs::read(scratch.0.join("input")).unwrap(), b"unchanged");
+        assert_eq!(fs::read_dir(&scratch.path).unwrap().count(), 1);
+        assert_eq!(fs::read(scratch.path.join("input")).unwrap(), b"unchanged");
     }
     #[test]
     fn backend_rejects_identical_but_distinct_capability_instance() {
@@ -379,12 +389,12 @@ fun app_main(args: List<String>) -> AppResult {
         let control = AppControl::new(None);
         let program = compile_application(READ, &limits, &control).unwrap();
         let caps = AppCapabilities::new(
-            scratch.0.to_str().unwrap().into(),
+            scratch.path.to_str().unwrap().into(),
             vec!["input".into()],
             None,
         );
         let other = AppCapabilities::new(
-            scratch.0.to_str().unwrap().into(),
+            scratch.path.to_str().unwrap().into(),
             vec!["input".into()],
             None,
         );
