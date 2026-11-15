@@ -1,0 +1,22 @@
+[package]
+name = "qi_cli"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.70"
+publish = false
+description = "Qi Language projects, checked artifacts, tests and standalone packages"
+
+[dependencies]
+qi_frontend = { path = "../qi_frontend" }
+lyi_bytecode = { path = "../../../lianyi编程语言/crates/lyi_bytecode" }
+lyi_diagnostics = { path = "../../../lianyi编程语言/crates/lyi_diagnostics" }
+lyi_hir = { path = "../../../lianyi编程语言/crates/lyi_hir" }
+lyi_vm = { path = "../../../lianyi编程语言/crates/lyi_vm" }
+lyi_build = { path = "../../../lianyi编程语言/crates/lyi_build" }
+serde_json = "1.0"
+sha2 = "0.10"
+toml = "0.8"
+
+[[bin]]
+name = "qi"
+path = "src/main.rs"

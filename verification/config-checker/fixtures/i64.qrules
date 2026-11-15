@@ -1,0 +1,3 @@
+rules 1
+unknown error
+n | Int | required | -9223372036854775808 | 9223372036854775807

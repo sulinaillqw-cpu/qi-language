@@ -1,0 +1,10 @@
+fun main() {
+    let entries = Map<Int,Int>()
+    for key in 0..1000 {
+        entries = map_put(entries, key, key * 2)
+    }
+    assert(map_length(entries) == 1000)
+    assert(map_get(entries, 0, -1) == 0)
+    assert(map_get(entries, 999, -1) == 1998)
+    assert(map_get(entries, 1000, -1) == -1)
+}

@@ -1,0 +1,12 @@
+fun main() {
+    let total = 0
+    for i in 0..4 {
+        if i == 1 { continue }
+        total = total + i
+    }
+    while total > 4 {
+        total = total - 1
+    }
+    assert(total == 4)
+    println(int_to_string(total))
+}

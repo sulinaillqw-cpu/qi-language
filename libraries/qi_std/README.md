@@ -1,0 +1,78 @@
+# qi_std 0.1.0
+
+这是可通过本地 path 依赖导入的 Qi 源码库。公开入口在 `src/lib.qi`，集合实现位于 `src/list.qi`，文本实现位于 `src/text.qi`。库源码使用普通 Typed profile。
+
+消费者的 qi.toml 可写成下面的形式。路径相对消费者的项目目录解析。
+
+```toml
+[project]
+name = "my_app"
+version = "0.1.0"
+
+[dependencies]
+qi_std = { path = "../qi_std" }
+```
+
+```text
+import qi_std.lib as std
+
+fun main() {
+    let numbers = list_append(list_append(List<Int>(), 3), 5)
+    let summary = std.summarize(numbers)
+    assert(summary.count == 2 && summary.total == 8)
+    println(std.text_trim_ascii("  中文\r\n"))
+}
+```
+
+库清单登记版本 0.1.0。当前加载器支持本地 path，版本字段进入构建身份，语义版本约束和远程包解析仍需后续工具链支持。使用构建身份中的清单与源码 SHA256 核对实际依赖版本。
+
+## 公开函数
+
+| 函数 | 语义与边界 |
+| --- | --- |
+| summarize(List<Int>) | 返回 Summary，包含 count 和受检整数 total，溢出产生运行错误 |
+| list_contains<T>(values, needle) | 使用 Qi 相等规则逐项查询 |
+| list_count<T>(values, needle) | 返回相等元素数量 |
+| list_take<T>(values, count) | 取前 count 项，负数按 0，过大按长度 |
+| list_drop<T>(values, count) | 跳过前 count 项，负数按 0，过大返回空表 |
+| list_reverse<T>(values) | 返回倒序的新 List，原值可继续使用 |
+| list_first_or<T>(values, fallback) | 空表返回 fallback，否则返回首项 |
+| list_last_or<T>(values, fallback) | 空表返回 fallback，否则返回末项 |
+| text_join(values, separator) | 连接 List<String>，仅在项之间插入 separator |
+| text_repeat(value, count) | 重复 count 次，count 小于等于 0 时返回空文本 |
+| text_slice_chars(value, start, end) | 按 Unicode scalar 截取左闭右开区间，负 start 按 0，end 过大按长度，倒置区间返回空文本 |
+| text_trim_ascii(value) | 移除两端的 ASCII 空格、Tab、CR 和 LF，保留内部字符与其余 Unicode 空白 |
+| text_starts_with(value, prefix) | 区分大小写、按原始 scalar 序列判断前缀，空前缀匹配 |
+| text_ends_with(value, suffix) | 区分大小写、按原始 scalar 序列判断后缀，空后缀匹配 |
+
+泛型函数可显式传类型，例如 `std.list_take<Int>(values, 2)`。参数类型已知时可省略类型实参。fallback 遵循普通函数的参数求值规则。
+
+查询通常访问至多 n 个元素，比较成本取决于元素类型。take、drop、reverse 使用不可变 List append，输出 k 项需要 O(k²) 累计元素句柄复制。文本连接和按字符截取也会逐步构建字符串。使用这些函数时应登记数据规模与 VM/value/List 预算。
+
+## 运行库与消费者用例
+
+以下 PowerShell 命令从库根目录执行，使用 PATH 中的 qi。库测试每个文件有独立 main。
+
+```powershell
+qi test
+Set-Location .\examples\consumer
+qi check
+qi run
+qi test
+qi build --out .\target\qi\consumer.lybc
+qi run-artifact .\target\qi\consumer.lybc
+qi pack --out .\dist\consumer
+.\dist\consumer\run.cmd
+```
+
+消费者预期输出为三行。
+
+```text
+Qi / 中文
+count=3
+total=16
+```
+
+pack 的输出目录需要为新目录。包中包含当前平台的 runner、已验证制品、源码与清单身份。发布包的目标 OS/架构由该 runner 决定。
+
+原有 `examples/summary.qi` 继续提供平铺的 Summary/summarize/main，以便现有宿主样例按原函数名和类型名绑定。可导入入口中的 Summary 属于 `qi_std.lib` 命名空间。

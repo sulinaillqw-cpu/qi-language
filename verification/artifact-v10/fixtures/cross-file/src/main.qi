@@ -1,0 +1,4 @@
+fun main() {
+    println(greeting())
+    println(int_to_string(twice(3)))
+}

@@ -1,0 +1,10 @@
+fun main() {
+    let end = 5
+    let visited = ""
+    for i in 0..end {
+        visited = visited + int_to_string(i)
+        end = 2
+    }
+    println(visited)
+    println(int_to_string(end))
+}

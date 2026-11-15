@@ -1,0 +1,264 @@
+"use strict";
+
+const vscode = require("vscode");
+const { spawn } = require("node:child_process");
+
+const MAX_HEADER = 8192;
+const MAX_BODY = 8 * 1024 * 1024;
+
+class QiClient {
+    constructor(output, diagnostics) {
+        this.output = output;
+        this.diagnostics = diagnostics;
+        this.pending = new Map();
+        this.open = new Set();
+        this.buffer = Buffer.alloc(0);
+        this.sequence = 0;
+        this.disposed = false;
+    }
+
+    trace(message) {
+        if (vscode.workspace.getConfiguration("qi").get("traceServer", false)) {
+            this.output.appendLine(message);
+        }
+    }
+
+    async start() {
+        const executable = vscode.workspace.getConfiguration("qi").get("executablePath", "qi");
+        const folder = vscode.workspace.workspaceFolders?.[0];
+        this.process = spawn(executable, ["lsp"], {
+            cwd: folder?.uri.fsPath,
+            windowsHide: true,
+            stdio: ["pipe", "pipe", "pipe"],
+        });
+        this.process.stdout.on("data", (chunk) => this.receive(chunk));
+        this.process.stderr.on("data", (chunk) => this.output.append(chunk.toString("utf8")));
+        this.process.stdin.on("error", (error) => this.fail(error));
+        this.process.on("error", (error) => this.fail(error));
+        this.process.on("exit", (code) => this.fail(new Error(`qi lsp exited with code ${code}`)));
+        const result = await this.request("initialize", {
+            processId: process.pid,
+            rootUri: folder?.uri.toString() ?? null,
+            workspaceFolders: folder ? [{ uri: folder.uri.toString(), name: folder.name }] : null,
+            capabilities: { general: { positionEncodings: ["utf-16"] } },
+        });
+        if (result.capabilities?.positionEncoding !== "utf-16") {
+            throw new Error("qi lsp must use UTF-16 positions");
+        }
+        this.notify("initialized", {});
+        this.trace("qi lsp initialized");
+        for (const document of vscode.workspace.textDocuments) this.didOpen(document);
+    }
+
+    write(message) {
+        if (this.disposed || !this.process || !this.process.stdin.writable) {
+            throw new Error("Qi language server is unavailable");
+        }
+        const body = Buffer.from(JSON.stringify(message), "utf8");
+        if (body.length > MAX_BODY) throw new Error("Qi LSP message exceeds 8 MiB");
+        this.process.stdin.write(Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "ascii"), body]));
+        this.trace(`send ${message.method ?? "response"}`);
+    }
+
+    notify(method, params) {
+        this.write({ jsonrpc: "2.0", method, params });
+    }
+
+    request(method, params, token) {
+        return new Promise((resolve, reject) => {
+            const id = ++this.sequence;
+            const timer = setTimeout(() => {
+                this.pending.delete(id);
+                cancellation?.dispose();
+                reject(new Error(`Qi request timed out: ${method}`));
+            }, 30000);
+            let cancellation;
+            const finish = (callback, value) => {
+                clearTimeout(timer);
+                cancellation?.dispose();
+                this.pending.delete(id);
+                callback(value);
+            };
+            this.pending.set(id, { resolve: (value) => finish(resolve, value), reject: (error) => finish(reject, error) });
+            cancellation = token?.onCancellationRequested(() => {
+                try { this.notify("$/cancelRequest", { id }); } catch (_) { /* process already closed */ }
+                finish(resolve, null);
+            });
+            if (token?.isCancellationRequested) {
+                finish(resolve, null);
+                return;
+            }
+            try { this.write({ jsonrpc: "2.0", id, method, params }); }
+            catch (error) { finish(reject, error); }
+        });
+    }
+
+    receive(chunk) {
+        try {
+            if (this.buffer.length + chunk.length > MAX_BODY + MAX_HEADER) throw new Error("Qi server frame exceeds client bounds");
+            this.buffer = Buffer.concat([this.buffer, chunk]);
+            while (this.buffer.length > 0) {
+                const headerEnd = this.buffer.indexOf("\r\n\r\n");
+                if (headerEnd < 0) {
+                    if (this.buffer.length > MAX_HEADER) throw new Error("Qi server header exceeds 8 KiB");
+                    return;
+                }
+                if (headerEnd + 4 > MAX_HEADER) throw new Error("Qi server header exceeds 8 KiB");
+                const headers = this.buffer.subarray(0, headerEnd).toString("ascii").split("\r\n");
+                const lengths = headers.map((line) => /^Content-Length:\s*(\d+)\s*$/i.exec(line)).filter(Boolean);
+                if (lengths.length !== 1) throw new Error("Qi server Content-Length is invalid");
+                const length = Number(lengths[0][1]);
+                if (!Number.isSafeInteger(length) || length > MAX_BODY) throw new Error("Qi server body exceeds 8 MiB");
+                const end = headerEnd + 4 + length;
+                if (this.buffer.length < end) return;
+                const message = JSON.parse(this.buffer.subarray(headerEnd + 4, end).toString("utf8"));
+                this.buffer = this.buffer.subarray(end);
+                this.message(message);
+            }
+        } catch (error) { this.fail(error); }
+    }
+
+    message(message) {
+        this.trace(`receive ${message.method ?? "response"}`);
+        if (Object.prototype.hasOwnProperty.call(message, "id")) {
+            const pending = this.pending.get(message.id);
+            if (message.error) pending?.reject(new Error(message.error.message));
+            else pending?.resolve(message.result);
+            return;
+        }
+        if (message.method !== "textDocument/publishDiagnostics") return;
+        const params = message.params;
+        const uri = vscode.Uri.parse(params.uri);
+        const document = vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri.toString());
+        if (document && Number.isInteger(params.version) && document.version !== params.version) return;
+        const diagnostics = params.diagnostics.map((item) => {
+            const diagnostic = new vscode.Diagnostic(toRange(item.range), item.message, Math.max(0, (item.severity ?? 1) - 1));
+            diagnostic.source = item.source ?? "qi";
+            diagnostic.code = item.code;
+            return diagnostic;
+        });
+        this.diagnostics.set(uri, diagnostics);
+    }
+
+    didOpen(document) {
+        if (document.languageId !== "qi" || document.uri.scheme !== "file") return;
+        const uri = document.uri.toString();
+        if (this.open.has(uri)) return;
+        this.notify("textDocument/didOpen", { textDocument: { uri, languageId: "qi", version: document.version, text: document.getText() } });
+        this.open.add(uri);
+    }
+
+    didChange(document) {
+        if (document.languageId !== "qi" || document.uri.scheme !== "file") return;
+        if (!this.open.has(document.uri.toString())) { this.didOpen(document); return; }
+        this.notify("textDocument/didChange", { textDocument: { uri: document.uri.toString(), version: document.version }, contentChanges: [{ text: document.getText() }] });
+    }
+
+    didClose(document) {
+        const uri = document.uri.toString();
+        if (!this.open.delete(uri)) return;
+        this.notify("textDocument/didClose", { textDocument: { uri } });
+        this.diagnostics.delete(document.uri);
+    }
+
+    fail(error) {
+        if (this.disposed) return;
+        this.output.appendLine(String(error.message ?? error));
+        this.dispose();
+    }
+
+    dispose() {
+        if (this.disposed) return;
+        this.disposed = true;
+        for (const pending of this.pending.values()) pending.reject(new Error("Qi language server stopped"));
+        this.pending.clear();
+        this.process?.kill();
+        this.diagnostics.clear();
+    }
+}
+
+function toRange(range) {
+    return new vscode.Range(range.start.line, range.start.character, range.end.line, range.end.character);
+}
+
+function activate(context) {
+    const output = vscode.window.createOutputChannel("Qi Language Server");
+    const diagnostics = vscode.languages.createDiagnosticCollection("qi");
+    let client;
+    let ready;
+    const restart = () => {
+        client?.dispose();
+        const next = new QiClient(output, diagnostics);
+        client = next;
+        ready = next.start().catch((error) => { next.fail(error); return false; });
+    };
+    const withClient = async (callback) => {
+        const active = client;
+        await ready;
+        if (!active || active !== client || active.disposed) return undefined;
+        try { return await callback(active); }
+        catch (error) { output.appendLine(String(error.message ?? error)); return undefined; }
+    };
+    const selector = { language: "qi", scheme: "file" };
+    const params = (document, position) => ({ textDocument: { uri: document.uri.toString() }, position: { line: position.line, character: position.character } });
+    context.subscriptions.push(output, diagnostics, { dispose: () => client?.dispose() });
+    context.subscriptions.push(vscode.commands.registerCommand("qi.restartLanguageServer", restart));
+    context.subscriptions.push(vscode.debug.registerDebugAdapterDescriptorFactory("qi", {
+        createDebugAdapterDescriptor(session) {
+            const executable = vscode.workspace.getConfiguration("qi").get("executablePath", "qi");
+            const cwd = session.configuration.project ?? session.workspaceFolder?.uri.fsPath;
+            return new vscode.DebugAdapterExecutable(executable, ["dap"], cwd ? { cwd } : undefined);
+        },
+    }));
+    context.subscriptions.push(vscode.debug.registerDebugConfigurationProvider("qi", {
+        resolveDebugConfiguration(folder, configuration) {
+            if (!configuration.type && !configuration.request) {
+                configuration.type = "qi";
+                configuration.request = "launch";
+                configuration.name = "Debug Qi project";
+            }
+            configuration.project ??= folder?.uri.fsPath;
+            configuration.stopOnEntry ??= true;
+            return configuration;
+        },
+    }));
+    context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => { if (event.affectsConfiguration("qi.executablePath")) restart(); }));
+    context.subscriptions.push(vscode.workspace.onDidOpenTextDocument((document) => { void withClient((active) => active.didOpen(document)); }));
+    context.subscriptions.push(vscode.workspace.onDidChangeTextDocument((event) => { void withClient((active) => active.didChange(event.document)); }));
+    context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((document) => { void withClient((active) => active.didClose(document)); }));
+    context.subscriptions.push(vscode.languages.registerCompletionItemProvider(selector, {
+        provideCompletionItems(document, position, token) {
+            return withClient(async (active) => {
+                const result = await active.request("textDocument/completion", params(document, position), token);
+                return result?.items.map((item) => {
+                    const completion = new vscode.CompletionItem(item.label, Math.max(0, (item.kind ?? 1) - 1));
+                    completion.detail = item.detail;
+                    completion.insertText = item.insertText ?? item.label;
+                    return completion;
+                });
+            });
+        },
+    }, "."));
+    context.subscriptions.push(vscode.languages.registerHoverProvider(selector, {
+        provideHover(document, position, token) {
+            return withClient(async (active) => {
+                const result = await active.request("textDocument/hover", params(document, position), token);
+                if (!result?.contents) return undefined;
+                const content = new vscode.MarkdownString();
+                content.appendCodeblock(result.contents.value ?? String(result.contents), "qi");
+                return new vscode.Hover(content);
+            });
+        },
+    }));
+    context.subscriptions.push(vscode.languages.registerDefinitionProvider(selector, {
+        provideDefinition(document, position, token) {
+            return withClient(async (active) => {
+                const result = await active.request("textDocument/definition", params(document, position), token);
+                return result?.map((location) => new vscode.Location(vscode.Uri.parse(location.uri), toRange(location.range)));
+            });
+        },
+    }));
+    restart();
+}
+
+module.exports = { activate };

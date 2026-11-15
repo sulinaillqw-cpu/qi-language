@@ -1,0 +1,21 @@
+fun main() {
+    println(left_bool() != right_bool())
+    println(left_text() != right_text())
+    println((left_bool() == right_bool()) == false)
+}
+fun left_bool() -> Bool {
+    print("L")
+    return false
+}
+fun right_bool() -> Bool {
+    print("R")
+    return true
+}
+fun left_text() -> String {
+    print("A")
+    return "界"
+}
+fun right_text() -> String {
+    print("B")
+    return "文"
+}

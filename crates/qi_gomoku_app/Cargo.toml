@@ -1,0 +1,18 @@
+[package]
+name = "qi_gomoku_app"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.76"
+publish = false
+description = "Double-clickable Windows Gomoku app: Rust window shell with the game rules written in qi and executed on the shared lyi VM"
+
+[dependencies]
+eframe = "0.36"
+qi_frontend = { path = "../qi_frontend" }
+lyi_bytecode = { path = "../../../lianyi编程语言/crates/lyi_bytecode" }
+lyi_diagnostics = { path = "../../../lianyi编程语言/crates/lyi_diagnostics" }
+lyi_vm = { path = "../../../lianyi编程语言/crates/lyi_vm" }
+
+[[bin]]
+name = "qi_gomoku"
+path = "src/main.rs"

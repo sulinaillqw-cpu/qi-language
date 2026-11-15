@@ -1,0 +1,8 @@
+fun main() {
+    let visited = ""
+    for i in 0..8 {
+        visited = visited + int_to_string(i)
+        i = i + 2
+    }
+    println(visited)
+}

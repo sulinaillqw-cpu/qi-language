@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/lyi_diagnostics",
+    "crates/lyi_stdlib",
+    "crates/lyi_hir",
+    "crates/lyi_bytecode",
+    "crates/lyi_vm",
+    "crates/lyi_build",
+    "crates/lyi_cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"

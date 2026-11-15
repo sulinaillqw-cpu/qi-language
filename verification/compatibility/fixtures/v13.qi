@@ -1,0 +1,3 @@
+fun maker(base: Int) -> fun(Int)->Int { return fun(value: Int) -> Int { return base + value } }
+fun main() { let callback = maker(40)
+ println(int_to_string(callback(2))) }

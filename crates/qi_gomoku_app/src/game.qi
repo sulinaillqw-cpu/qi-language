@@ -1,0 +1,87 @@
+// Qi Gomoku rules engine.
+//
+// This file is the game brain of the desktop app: the Rust window shell
+// calls these functions through the shared lyi VM after compiling the
+// source at startup. The board is one String of 81 characters, one per
+// cell: '.' (46) empty, 'X' (88) black, 'O' (79) white.
+// Cell index = row * 9 + col. Win: five in a row in any direction.
+
+fun main() {
+    println("qi gomoku rules engine")
+}
+
+fun initial_board() -> String {
+    let board = ""
+    let index = 0
+    while index < 81 {
+        board = board + string_from_char(46)
+        index = index + 1
+    }
+    return board
+}
+
+fun place(board: String, index: Int, player: Int) -> String {
+    return string_with_char_at(board, index, player)
+}
+
+fun cell_empty(board: String, index: Int) -> Bool {
+    return string_char_at(board, index) == 46
+}
+
+fun next_player(player: Int) -> Int {
+    if player == 88 {
+        return 79
+    }
+    return 88
+}
+
+fun in_bounds(r: Int, c: Int) -> Bool {
+    if r < 0 {
+        return false
+    }
+    if 8 < r {
+        return false
+    }
+    if c < 0 {
+        return false
+    }
+    return c <= 8
+}
+
+fun won(board: String, index: Int, player: Int) -> Bool {
+    let row = index / 9
+    let col = index - row * 9
+    if won_line(board, row, col, player, 0, 1) {
+        return true
+    }
+    if won_line(board, row, col, player, 1, 0) {
+        return true
+    }
+    if won_line(board, row, col, player, 1, 1) {
+        return true
+    }
+    return won_line(board, row, col, player, 1, -1)
+}
+
+fun won_line(board: String, row: Int, col: Int, player: Int, dr: Int, dc: Int) -> Bool {
+    let total = 1
+    total = total + count_dir(board, row, col, player, dr, dc)
+    total = total + count_dir(board, row, col, player, -dr, -dc)
+    return 5 <= total
+}
+
+fun count_dir(board: String, row: Int, col: Int, player: Int, dr: Int, dc: Int) -> Int {
+    let count = 0
+    let r = row + dr
+    let c = col + dc
+    while in_bounds(r, c) {
+        if string_char_at(board, r * 9 + c) == player {
+            count = count + 1
+            r = r + dr
+            c = c + dc
+        } else {
+            return count
+        }
+    }
+    return count
+}

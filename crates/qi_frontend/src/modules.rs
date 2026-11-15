@@ -1,0 +1,597 @@
+//! Source namespaces are resolved before semantic typing. The shared HIR stays
+//! unchanged, and legacy direct source files retain their original identities.
+use super::*;
+use std::collections::BTreeMap;
+
+struct Symbol {
+    canonical: String,
+    is_type: bool,
+}
+
+struct Namespace {
+    name: String,
+    package: Option<String>,
+    qualified: bool,
+    symbols: BTreeMap<String, Symbol>,
+}
+
+pub(super) fn resolve_units(
+    units: &[SourceUnit],
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<Option<Vec<SourceUnit>>, SemanticError> {
+    let paths: Vec<_> = units
+        .iter()
+        .map(|unit| source_module(unit))
+        .collect::<Result<_, _>>()?;
+    if units.iter().zip(&paths).all(|(unit, (_, package))| {
+        unit.module.is_none()
+            && unit.imports.is_empty()
+            && package.is_none()
+            && !implicit_nested(unit)
+    }) {
+        return Ok(None);
+    }
+    let mut namespaces = Vec::new();
+    let mut by_name = BTreeMap::new();
+    let mut legacy = BTreeMap::new();
+    for (index, (unit, (derived, package))) in units.iter().zip(paths).enumerate() {
+        observe_semantic(observe, unit_span(unit))?;
+        let mut name = unit
+            .module
+            .as_ref()
+            .map(|module| module.name.clone())
+            .unwrap_or(derived);
+        if let Some(package) = &package {
+            if name != *package && !name.starts_with(&format!("{package}.")) {
+                name = format!("{package}.{name}");
+            }
+        }
+        if by_name.insert(name.clone(), index).is_some() {
+            return Err(semantic(
+                "QI4302",
+                format!("duplicate source module `{name}`"),
+                unit_span(unit),
+            ));
+        }
+        let qualified = unit.module.is_some() || package.is_some() || implicit_nested(unit);
+        let mut symbols = BTreeMap::new();
+        for (short, span, is_type) in unit
+            .functions
+            .iter()
+            .map(|decl| (&decl.name, decl.name_span, false))
+            .chain(
+                unit.types
+                    .iter()
+                    .map(|decl| (&decl.name, decl.name_span, true)),
+            )
+        {
+            observe_semantic(observe, span)?;
+            if is_reserved_name(short) || is_scalar_type_name(short) {
+                return Err(semantic(
+                    "QI4005",
+                    format!("declaration `{short}` collides with a reserved name"),
+                    span,
+                ));
+            }
+            let entry =
+                package.is_none() && !is_type && matches!(short.as_str(), "main" | "app_main");
+            let canonical = if !qualified || entry {
+                short.clone()
+            } else if is_type {
+                crate::schema_type_name(Some(&name), short)
+            } else {
+                format!("{name}.{short}")
+            };
+            if symbols
+                .insert(
+                    short.clone(),
+                    Symbol {
+                        canonical: canonical.clone(),
+                        is_type,
+                    },
+                )
+                .is_some()
+            {
+                return Err(semantic(
+                    "QI4003",
+                    format!("duplicate declaration `{short}`"),
+                    span,
+                ));
+            }
+            if !qualified {
+                if legacy.insert(short.clone(), (canonical, is_type)).is_some() {
+                    return Err(semantic(
+                        "QI4003",
+                        format!("duplicate declaration `{short}`"),
+                        span,
+                    ));
+                }
+            }
+        }
+        namespaces.push(Namespace {
+            name,
+            package,
+            qualified,
+            symbols,
+        });
+    }
+    let mut resolved = units.to_vec();
+    for (index, unit) in resolved.iter_mut().enumerate() {
+        let namespace = &namespaces[index];
+        let mut imports = BTreeMap::new();
+        for import in &unit.imports {
+            observe_semantic(observe, import.span)?;
+            let relative = namespace
+                .package
+                .as_ref()
+                .map(|package| format!("{package}.{}", import.module));
+            let target = relative
+                .as_ref()
+                .and_then(|name| by_name.get(name))
+                .or_else(|| by_name.get(&import.module))
+                .copied()
+                .ok_or_else(|| {
+                    semantic(
+                        "QI4301",
+                        format!("imported module `{}` was not supplied", import.module),
+                        import.span,
+                    )
+                })?;
+            if namespace.symbols.contains_key(&import.alias)
+                || imports.insert(import.alias.clone(), target).is_some()
+            {
+                return Err(semantic(
+                    "QI4303",
+                    format!(
+                        "import alias `{}` conflicts with another name",
+                        import.alias
+                    ),
+                    import.span,
+                ));
+            }
+        }
+        let mut resolver = Resolver {
+            namespace,
+            namespaces: &namespaces,
+            imports,
+            legacy: &legacy,
+            observe,
+            type_params: std::collections::HashSet::new(),
+            local_names: std::cell::RefCell::new(std::collections::HashSet::new()),
+        };
+        for declaration in &mut unit.types {
+            resolver.type_params = declaration
+                .type_params
+                .iter()
+                .map(|parameter| parameter.name.clone())
+                .collect();
+            declaration.name = namespace.symbols[&declaration.name].canonical.clone();
+            match &mut declaration.kind {
+                TypeDeclKind::Struct(fields) => {
+                    for field in fields {
+                        resolver.ty(&mut field.ty)?;
+                    }
+                }
+                TypeDeclKind::Enum(variants) => {
+                    for variant in variants {
+                        for ty in &mut variant.payloads {
+                            resolver.ty(ty)?;
+                        }
+                    }
+                }
+            }
+        }
+        for function in &mut unit.functions {
+            resolver.local_names.borrow_mut().clear();
+            resolver.type_params = function
+                .type_params
+                .iter()
+                .map(|parameter| parameter.name.clone())
+                .collect();
+            function.name = namespace.symbols[&function.name].canonical.clone();
+            for parameter in &mut function.params {
+                resolver.ty(&mut parameter.ty)?;
+                resolver
+                    .local_names
+                    .borrow_mut()
+                    .insert(parameter.name.clone());
+            }
+            if let Some(ty) = &mut function.declared_return {
+                resolver.ty(ty)?;
+            }
+            resolver.block(&mut function.body, 0)?;
+        }
+        if namespace.qualified {
+            unit.module = Some(ModuleDecl {
+                name: namespace.name.clone(),
+                span: unit_span(unit),
+            });
+        }
+    }
+    Ok(Some(resolved))
+}
+
+fn source_module(unit: &SourceUnit) -> Result<(String, Option<String>), SemanticError> {
+    let path = unit.path.replace('\\', "/");
+    let (relative, package) = if let Some(dependency) = path.strip_prefix("deps/") {
+        let (package, relative) = dependency.split_once("/src/").ok_or_else(|| {
+            semantic(
+                "QI4305",
+                "dependency sources require deps/<alias>/src/<module>.qi",
+                unit_span(unit),
+            )
+        })?;
+        (relative, Some(package.to_owned()))
+    } else {
+        (
+            path.strip_prefix("src/")
+                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path)),
+            None,
+        )
+    };
+    let relative = relative.strip_suffix(".qi").unwrap_or(relative);
+    let name = unit
+        .module
+        .as_ref()
+        .map(|module| module.name.clone())
+        .unwrap_or_else(|| relative.replace('/', "."));
+    let must_validate = unit.module.is_some() || package.is_some() || relative.contains('/');
+    if must_validate
+        && name
+            .split('.')
+            .chain(package.iter().map(String::as_str))
+            .any(|part| {
+                let mut bytes = part.bytes();
+                !bytes
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                    || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            })
+    {
+        return Err(semantic(
+            "QI4305",
+            format!(
+                "source path `{}` cannot form an identifier namespace",
+                unit.path
+            ),
+            unit_span(unit),
+        ));
+    }
+    let name = package
+        .as_ref()
+        .map(|package| format!("{package}.{name}"))
+        .unwrap_or(name);
+    Ok((name, package))
+}
+
+fn implicit_nested(unit: &SourceUnit) -> bool {
+    unit.path
+        .replace('\\', "/")
+        .strip_prefix("src/")
+        .is_some_and(|relative| relative.contains('/'))
+}
+
+fn unit_span(unit: &SourceUnit) -> Span {
+    unit.module
+        .as_ref()
+        .map(|module| module.span)
+        .or_else(|| unit.imports.first().map(|import| import.span))
+        .or_else(|| unit.functions.first().map(|function| function.name_span))
+        .or_else(|| unit.types.first().map(|declaration| declaration.name_span))
+        .unwrap_or_else(control_span)
+}
+
+struct Resolver<'a> {
+    namespace: &'a Namespace,
+    namespaces: &'a [Namespace],
+    imports: BTreeMap<String, usize>,
+    legacy: &'a BTreeMap<String, (String, bool)>,
+    observe: Option<&'a dyn Fn(u64) -> bool>,
+    type_params: std::collections::HashSet<String>,
+    local_names: std::cell::RefCell<std::collections::HashSet<String>>,
+}
+
+impl Resolver<'_> {
+    fn name(&self, name: &mut String, span: Span, require_type: bool) -> Result<(), SemanticError> {
+        observe_semantic(self.observe, span)?;
+        if !require_type
+            && self
+                .local_names
+                .borrow()
+                .contains(name.split('.').next().unwrap_or(name))
+        {
+            return Ok(());
+        }
+        if require_type && self.type_params.contains(name.as_str()) {
+            return Ok(());
+        }
+        let symbol = if let Some((prefix, member)) = name.split_once('.') {
+            self.imports.get(prefix).and_then(|index| self.namespaces[*index].symbols.get(member))
+                .or_else(|| name.strip_prefix(&format!("{}.", self.namespace.name)).and_then(|member| self.namespace.symbols.get(member)))
+                .or_else(|| {
+                // Full module names are accepted only when that module was imported.
+                self.imports.values().find_map(|index| {
+                    name.strip_prefix(&format!("{}.", self.namespaces[*index].name))
+                        .and_then(|member| self.namespaces[*index].symbols.get(member))
+                })
+            }).ok_or_else(|| semantic("QI4304", format!("namespace member `{name}` is unavailable; import its module and check the member name"), span))?
+        } else if let Some(symbol) = self.namespace.symbols.get(name) {
+            symbol
+        } else if !self.namespace.qualified && self.legacy.contains_key(name) {
+            let (canonical, is_type) = &self.legacy[name];
+            if require_type && !*is_type {
+                return Err(semantic("QI4101", format!("`{name}` is not a type"), span));
+            }
+            *name = canonical.clone();
+            return Ok(());
+        } else if is_reserved_name(name) || is_scalar_type_name(name) {
+            return Ok(());
+        } else {
+            return Err(semantic(
+                if require_type { "QI4101" } else { "QI4004" },
+                format!(
+                    "unknown {} `{name}` in module `{}`",
+                    if require_type { "type" } else { "function" },
+                    self.namespace.name
+                ),
+                span,
+            ));
+        };
+        if require_type && !symbol.is_type {
+            return Err(semantic(
+                "QI4304",
+                format!("namespace member `{name}` is not a type"),
+                span,
+            ));
+        }
+        *name = symbol.canonical.clone();
+        Ok(())
+    }
+
+    fn ty(&self, ty: &mut TypeName) -> Result<(), SemanticError> {
+        match ty {
+            TypeName::Function {
+                parameters,
+                return_type,
+                ..
+            } => {
+                for parameter in parameters {
+                    self.ty(parameter)?;
+                }
+                if let Some(ty) = return_type {
+                    self.ty(ty)?;
+                }
+                Ok(())
+            }
+            TypeName::Applied {
+                name,
+                name_span,
+                args,
+                ..
+            } => {
+                self.name(name, *name_span, true)?;
+                for argument in args {
+                    self.ty(argument)?;
+                }
+                Ok(())
+            }
+            TypeName::List { element, .. } => self.ty(element),
+            TypeName::Named { name, span } => self.name(name, *span, true),
+            _ => Ok(()),
+        }
+    }
+
+    fn block(&self, block: &mut Block, depth: usize) -> Result<(), SemanticError> {
+        observe_semantic(self.observe, block.span)?;
+        if self.observe.is_some() && depth >= 128 {
+            return Err(semantic(
+                "QI4102",
+                "module resolution recursion exceeds 128",
+                block.span,
+            ));
+        }
+        let inherited = self.local_names.borrow().clone();
+        for statement in &mut block.stmts {
+            match statement {
+                Stmt::Let { name, value, .. } => {
+                    self.expression(value, depth + 1)?;
+                    self.local_names.borrow_mut().insert(name.clone());
+                }
+                Stmt::Assign { value, .. } | Stmt::Expr { expr: value, .. } => {
+                    self.expression(value, depth + 1)?
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(value) = value {
+                        self.expression(value, depth + 1)?;
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    self.expression(cond, depth + 1)?;
+                    self.block(then_block, depth + 1)?;
+                    if let Some(block) = else_block {
+                        self.block(block, depth + 1)?;
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    self.expression(cond, depth + 1)?;
+                    self.block(body, depth + 1)?;
+                }
+                Stmt::For {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                } => {
+                    self.expression(start, depth + 1)?;
+                    self.expression(end, depth + 1)?;
+                    let before = self.local_names.borrow().clone();
+                    self.local_names.borrow_mut().insert(var.clone());
+                    self.block(body, depth + 1)?;
+                    *self.local_names.borrow_mut() = before;
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    self.expression(scrutinee, depth + 1)?;
+                    for arm in arms {
+                        let before = self.local_names.borrow().clone();
+                        if let MatchPattern::Variant {
+                            ty,
+                            ty_span,
+                            type_args,
+                            bindings,
+                            ..
+                        } = &mut arm.pattern
+                        {
+                            self.name(ty, *ty_span, true)?;
+                            for argument in type_args {
+                                self.ty(argument)?;
+                            }
+                            for (name, _) in bindings.iter().flatten() {
+                                self.local_names.borrow_mut().insert(name.clone());
+                            }
+                        }
+                        self.block(&mut arm.body, depth + 1)?;
+                        *self.local_names.borrow_mut() = before;
+                    }
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            }
+        }
+        *self.local_names.borrow_mut() = inherited;
+        Ok(())
+    }
+
+    fn expression(&self, expression: &mut Expr, depth: usize) -> Result<(), SemanticError> {
+        observe_semantic(self.observe, expression.span)?;
+        if self.observe.is_some() && depth >= 128 {
+            return Err(semantic(
+                "QI4102",
+                "module expression recursion exceeds 128",
+                expression.span,
+            ));
+        }
+        if let Some(mut name) = qualified_value_name(expression) {
+            let root = name.split('.').next().unwrap_or(&name);
+            let namespace_value = !self.local_names.borrow().contains(root)
+                && (self.imports.contains_key(root)
+                    || name.starts_with(&format!("{}.", self.namespace.name))
+                    || self.imports.values().any(|index| {
+                        name.starts_with(&format!("{}.", self.namespaces[*index].name))
+                    }));
+            if namespace_value {
+                self.name(&mut name, expression.span, false)?;
+                expression.kind = ExprKind::Ident(name);
+                return Ok(());
+            }
+        }
+        match &mut expression.kind {
+            ExprKind::Specialize { type_args, value } => {
+                for argument in type_args {
+                    self.ty(argument)?;
+                }
+                self.expression(value, depth + 1)?;
+            }
+            ExprKind::Closure {
+                params,
+                declared_return,
+                body,
+            } => {
+                let before = self.local_names.borrow().clone();
+                for parameter in params {
+                    self.ty(&mut parameter.ty)?;
+                    self.local_names.borrow_mut().insert(parameter.name.clone());
+                }
+                if let Some(ty) = declared_return {
+                    self.ty(ty)?;
+                }
+                self.block(body, depth + 1)?;
+                *self.local_names.borrow_mut() = before;
+            }
+            ExprKind::ListNew { ty } => self.ty(ty)?,
+            ExprKind::Call {
+                callee,
+                callee_span,
+                args,
+            } => {
+                self.name(callee, *callee_span, false)?;
+                for argument in args {
+                    self.expression(argument, depth + 1)?;
+                }
+            }
+            ExprKind::Invoke { callee, args } => {
+                self.expression(callee, depth + 1)?;
+                for argument in args {
+                    self.expression(argument, depth + 1)?;
+                }
+            }
+            ExprKind::StructConstruct {
+                name,
+                name_span,
+                fields,
+            } => {
+                self.name(name, *name_span, true)?;
+                for (_, _, value) in fields {
+                    self.expression(value, depth + 1)?;
+                }
+            }
+            ExprKind::EnumConstruct {
+                name,
+                name_span,
+                payloads,
+                ..
+            } => {
+                self.name(name, *name_span, true)?;
+                for value in payloads.iter_mut().flatten() {
+                    self.expression(value, depth + 1)?;
+                }
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::FieldRead { value: expr, .. } => {
+                self.expression(expr, depth + 1)?
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.expression(left, depth + 1)?;
+                self.expression(right, depth + 1)?;
+            }
+            ExprKind::Ident(name) => {
+                if !self.local_names.borrow().contains(name.as_str())
+                    && (self.namespace.symbols.contains_key(name.as_str())
+                        || self.legacy.contains_key(name.as_str()))
+                {
+                    self.name(name, expression.span, false)?;
+                }
+            }
+            ExprKind::Str(_) | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => {}
+        }
+        Ok(())
+    }
+}
+
+fn qualified_value_name(expression: &Expr) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut value = expression;
+    while let ExprKind::FieldRead {
+        value: parent,
+        field,
+        ..
+    } = &value.kind
+    {
+        parts.push(field.as_str());
+        value = parent;
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let ExprKind::Ident(root) = &value.kind else {
+        return None;
+    };
+    parts.push(root.as_str());
+    parts.reverse();
+    Some(parts.join("."))
+}

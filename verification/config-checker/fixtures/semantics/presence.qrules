@@ -1,0 +1,5 @@
+rules 1
+unknown error
+required_z | Bool | required | - | -
+optional_x | Int | optional | 0 | 10
+required_a | String | required | 1 | 2

@@ -1,0 +1,59 @@
+module list
+
+fun contains<T>(values: List<T>, needle: T) -> Bool {
+    for index in 0..list_length(values) {
+        if list_get(values, index) == needle { return true }
+    }
+    return false
+}
+
+fun count<T>(values: List<T>, needle: T) -> Int {
+    let result = 0
+    for index in 0..list_length(values) {
+        if list_get(values, index) == needle { result = result + 1 }
+    }
+    return result
+}
+
+fun take<T>(values: List<T>, count: Int) -> List<T> {
+    let result = List<T>()
+    let end = count
+    if end < 0 { end = 0 }
+    if end > list_length(values) { end = list_length(values) }
+    for index in 0..end { result = list_append(result, list_get(values, index)) }
+    return result
+}
+
+fun drop<T>(values: List<T>, count: Int) -> List<T> {
+    let result = List<T>()
+    let start = count
+    if start < 0 { start = 0 }
+    for index in start..list_length(values) { result = list_append(result, list_get(values, index)) }
+    return result
+}
+
+fun reverse<T>(values: List<T>) -> List<T> {
+    let result = List<T>()
+    let index = list_length(values)
+    while index > 0 {
+        index = index - 1
+        result = list_append(result, list_get(values, index))
+    }
+    return result
+}
+
+fun first_or<T>(values: List<T>, fallback: T) -> T {
+    if list_length(values) == 0 { return fallback }
+    return list_get(values, 0)
+}
+
+fun last_or<T>(values: List<T>, fallback: T) -> T {
+    if list_length(values) == 0 { return fallback }
+    return list_get(values, list_length(values) - 1)
+}
+
+fun sum(values: List<Int>) -> Int {
+    let result = 0
+    for index in 0..list_length(values) { result = result + list_get(values, index) }
+    return result
+}

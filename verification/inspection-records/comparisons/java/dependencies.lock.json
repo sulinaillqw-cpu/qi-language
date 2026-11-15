@@ -1,0 +1,53 @@
+{
+  "format_version": 1,
+  "requirements_version": 388,
+  "change_event": 386,
+  "created_utc": "2026-11-15T05:38:18.8865465Z",
+  "artifacts": [
+    {
+      "name": "sqlite-jdbc",
+      "version": "3.50.3.0",
+      "filename": "sqlite-jdbc-3.50.3.0.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.50.3.0/sqlite-jdbc-3.50.3.0.jar",
+      "upstream_checksum_url": "https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.50.3.0/sqlite-jdbc-3.50.3.0.jar.sha1",
+      "upstream_sha1": "220f0cdfe9c5b97926a417fa11848ce8817d2135",
+      "sha256": "a3f53a2aa15ae9425a9e793bbe9c8e5288febeb4b65ef5c1a4e80d4c2045cf08",
+      "bytes": 14346720,
+      "download_and_verification_ms": 9886.9569
+    },
+    {
+      "name": "jackson-core",
+      "version": "2.18.2",
+      "filename": "jackson-core-2.18.2.jar",
+      "url": "https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-core/2.18.2/jackson-core-2.18.2.jar",
+      "upstream_checksum_url": "https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-core/2.18.2/jackson-core-2.18.2.jar.sha1",
+      "upstream_sha1": "fb64ccac5c27dca8819418eb4e443a9f496d9ee7",
+      "sha256": "d8054ae7c0d1c2d2f55d28e46026ebe5892881f3fab5f439233184381c3b4a1f",
+      "bytes": 597807,
+      "download_and_verification_ms": 3743.065
+    },
+    {
+      "name": "slf4j-api",
+      "version": "2.0.17",
+      "filename": "slf4j-api-2.0.17.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar",
+      "upstream_checksum_url": "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar.sha1",
+      "upstream_sha1": "d9e58ac9c7779ba3bf8142aff6c830617a7fe60f",
+      "sha256": "7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832",
+      "bytes": 69908,
+      "download_and_verification_ms": 2759.9996
+    },
+    {
+      "name": "slf4j-nop",
+      "version": "2.0.17",
+      "filename": "slf4j-nop-2.0.17.jar",
+      "url": "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-nop/2.0.17/slf4j-nop-2.0.17.jar",
+      "upstream_checksum_url": "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-nop/2.0.17/slf4j-nop-2.0.17.jar.sha1",
+      "upstream_sha1": "b41773047e10359aa409e7197c7624aeabfd377c",
+      "sha256": "3716f83649ec66161a2edefd4f49df34d1dd1c51cdcf941996c6987260f0a829",
+      "bytes": 4982,
+      "download_and_verification_ms": 3625.5032
+    }
+  ],
+  "scope": "Fixed Java fixture comparison dependencies; official Maven SHA1 verified, local SHA256 pinned"
+}

@@ -1,0 +1,111 @@
+{
+  "baseline_date": "2026-11-12",
+  "meaning": "Initial approved golden from current A0 producer, not a historical compiler output or reader interoperability check",
+  "producer": {
+    "rustc": "C:\\Users\\Xiao Lin\\.cargo\\bin\\rustc.exe",
+    "rustc_version": "rustc 1.95.0 (59807616e 2026-04-14)\nbinary: rustc\ncommit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860\ncommit-date: 2026-04-14\nhost: x86_64-pc-windows-msvc\nrelease: 1.95.0\nLLVM version: 22.1.2",
+    "writer_arguments": [
+      "--crate-name",
+      "lyi_build",
+      "--crate-type",
+      "rlib",
+      "--edition",
+      "2021",
+      "-C",
+      "metadata=qi_v10_golden_writer",
+      "-L",
+      "dependency=F:\\qi语言\\target\\debug\\deps",
+      "--extern",
+      "lyi_bytecode=F:\\qi语言\\target\\debug\\deps\\liblyi_bytecode-890e84a422464b17.rlib",
+      "--extern",
+      "lyi_diagnostics=F:\\qi语言\\target\\debug\\deps\\liblyi_diagnostics-9328bd891c6bdfad.rlib",
+      "F:\\lianyi编程语言\\crates\\lyi_build\\src\\lib.rs",
+      "-o",
+      "F:\\qi语言\\target\\verification\\artifact-v10\\run-20261112T073206215Z-d459a3ecb27840ae8919f73ed1e942fa\\liblyi_build.rlib"
+    ],
+    "emitter_arguments": [
+      "--crate-name",
+      "qi_artifact_v10_emit",
+      "--edition",
+      "2021",
+      "-L",
+      "dependency=F:\\qi语言\\target\\debug\\deps",
+      "--extern",
+      "lyi_build=F:\\qi语言\\target\\verification\\artifact-v10\\run-20261112T073206215Z-d459a3ecb27840ae8919f73ed1e942fa\\liblyi_build.rlib",
+      "--extern",
+      "qi_frontend=F:\\qi语言\\target\\debug\\deps\\libqi_frontend-2225c2f880fb39ab.rlib",
+      "--extern",
+      "lyi_bytecode=F:\\qi语言\\target\\debug\\deps\\liblyi_bytecode-890e84a422464b17.rlib",
+      "--extern",
+      "lyi_diagnostics=F:\\qi语言\\target\\debug\\deps\\liblyi_diagnostics-9328bd891c6bdfad.rlib",
+      "--extern",
+      "lyi_hir=F:\\qi语言\\target\\debug\\deps\\liblyi_hir-53bd48baa325242a.rlib",
+      "--extern",
+      "lyi_stdlib=F:\\qi语言\\target\\debug\\deps\\liblyi_stdlib-ef84bd5d6d4b899b.rlib",
+      "--extern",
+      "lyi_vm=F:\\qi语言\\target\\debug\\deps\\liblyi_vm-2194dc4a6cf2210d.rlib",
+      "F:\\qi语言\\verification\\artifact-v10\\emit.rs",
+      "-o",
+      "F:\\qi语言\\target\\verification\\artifact-v10\\run-20261112T073206215Z-d459a3ecb27840ae8919f73ed1e942fa\\qi-artifact-v10-emit.exe"
+    ],
+    "inputs": [
+      {
+        "role": "compiled-rlib",
+        "path": "F:\\qi语言\\target\\debug\\deps\\libqi_frontend-2225c2f880fb39ab.rlib",
+        "sha256": "B54522BEC6C19A472D9581590EBC95EBC744E5F114E50416A0A0ED65F340CE58"
+      },
+      {
+        "role": "compiled-rlib",
+        "path": "F:\\qi语言\\target\\debug\\deps\\liblyi_bytecode-890e84a422464b17.rlib",
+        "sha256": "D9369AB495CB376B8EA9B7D7D6A6045EC3C1731EC956DE6D2177AB451B713B20"
+      },
+      {
+        "role": "compiled-rlib",
+        "path": "F:\\qi语言\\target\\debug\\deps\\liblyi_diagnostics-9328bd891c6bdfad.rlib",
+        "sha256": "10958AD67D76B84064DD96FAA6CB357C3B21930D38793E462CEA6BD54C900993"
+      },
+      {
+        "role": "compiled-rlib",
+        "path": "F:\\qi语言\\target\\debug\\deps\\liblyi_hir-53bd48baa325242a.rlib",
+        "sha256": "8EE95989D8813C95864F1F93BBD48BA2F2B894B94957E794EFD90CD9DDD24913"
+      },
+      {
+        "role": "compiled-rlib",
+        "path": "F:\\qi语言\\target\\debug\\deps\\liblyi_stdlib-ef84bd5d6d4b899b.rlib",
+        "sha256": "C1399730B400B150414C85711045A1E2796DCCD7D180CA8B92EA3E5A718E712D"
+      },
+      {
+        "role": "compiled-rlib",
+        "path": "F:\\qi语言\\target\\debug\\deps\\liblyi_vm-2194dc4a6cf2210d.rlib",
+        "sha256": "DA80044915BE46099492A91A566B0104C7D83664F7BD61CA2E69E34925F2A84D"
+      },
+      {
+        "role": "source-or-manifest",
+        "path": "F:\\lianyi编程语言\\crates\\lyi_build\\src\\lib.rs",
+        "sha256": "AF8C408CAB0E7CFA8195B2CF2CEA67F4123CA1213133342095E416CED0A4A377"
+      },
+      {
+        "role": "source-or-manifest",
+        "path": "F:\\qi语言\\verification\\artifact-v10\\emit.rs",
+        "sha256": "86A18F4C87FF3E9EAFAC9772DD7C22B578D452D9BE5969231CEAC56461396033"
+      }
+    ],
+    "writer_rlib_sha256": "B9B25DBF046693CB6DB7A90A25CC92985F3FDBFCDE1503EAA97F0D7468E76F7F",
+    "emitter_sha256": "A662CD3EA0EB4495DC10D07462A5C54C6851847BCF9CF67C6D1EBF5DA3C0F527",
+    "rlib_selection": "Exactly one matching rlib per crate; reject source/manifest newer than that rlib. Cargo is not run by this gate.",
+    "provenance_limit": "Compiled rlib hashes identify actual inputs. Timestamp guards alone do not establish a cryptographic source-to-rlib build attestation; use the separate shared input record/verify gate around the build."
+  },
+  "source_fingerprint": {
+    "schema": "qi-shared-inputs-result-v1",
+    "mode": "verify",
+    "ok": true,
+    "file_count": 38,
+    "shared_file_count": 20,
+    "sha256": "E8F02D51874D6C1CFAF3B657204B9A151DAFA7A12206EEA418A1C48E2506B996",
+    "shared_sha256": "F127F373B6937AC2A9A6C58F93BF9ED26B435F529335E2599EFF8D6AA817B595",
+    "qi_producer_sha256": "89EAE19A767F42D3A6B7CDAED752DCB43D1A469C3F8D80BBEA588BCF6D82CF53",
+    "baseline": "verification/shared-inputs/baseline.json",
+    "baseline_refreshed": false,
+    "checked_at_utc": "2026-11-12T07:37:46.962915Z"
+  }
+}

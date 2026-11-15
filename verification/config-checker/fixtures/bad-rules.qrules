@@ -1,0 +1,3 @@
+rules 2
+unknown error
+app_name | String | required | 1 | 40

@@ -1,0 +1,317 @@
+{
+  "schema_version": 1,
+  "source_snapshot": "e4ce4212268eaada59ab026078ee6746ec0f3ea62aaaff823a963930096b9734",
+  "source_scope": "Exact62 shared Cargo manifests, lockfile and crate inputs used by391 actual CI; current source bytes, not a claim about obsolete GitHEAD.",
+  "files": [
+    {
+      "path": "Cargo.lock",
+      "bytes": 739,
+      "sha256": "ab25f3dc15abcf03ecaf5ff073ed2cdaf9a4b1774fbba0b698ad466fdfb4b487"
+    },
+    {
+      "path": "Cargo.toml",
+      "bytes": 290,
+      "sha256": "2e28713dec571831f6cceae71cb599a32211c055014febc3d2f1d4be620692ba"
+    },
+    {
+      "path": "crates/lyi_build/Cargo.toml",
+      "bytes": 338,
+      "sha256": "8891fb0ad06c9f7a0c73faec4a8ec5bd314c2efda3eca5e56b4fc8a288d43c4e"
+    },
+    {
+      "path": "crates/lyi_build/src/codec.rs",
+      "bytes": 88019,
+      "sha256": "b6abc107ffec13377f6c01f43175c191cb92d036fa08ba193c1f2d9b3e406626"
+    },
+    {
+      "path": "crates/lyi_build/src/legacy_codec.rs",
+      "bytes": 35898,
+      "sha256": "10bcd186f0abc0ec0a2173d36e0dfa856665b828abdaf642bf808f2d8a93ef73"
+    },
+    {
+      "path": "crates/lyi_build/src/lib.rs",
+      "bytes": 16654,
+      "sha256": "d1ac78157b18f698fe9e0ceead04d2f7834fb3d92df1c7a20d1fd51adde216a0"
+    },
+    {
+      "path": "crates/lyi_build/tests/aggregate_rejection.rs",
+      "bytes": 3005,
+      "sha256": "b989506a6e944624864f4d5c387e06da406913e1669aefacbc06a49a3075c4df"
+    },
+    {
+      "path": "crates/lyi_build/tests/codec.rs",
+      "bytes": 60484,
+      "sha256": "82a45d10224f1e419706b906bf1278bb24450e34ff9b7c24d4ac1bbdf74d91b5"
+    },
+    {
+      "path": "crates/lyi_build/tests/legacy_codec.rs",
+      "bytes": 24576,
+      "sha256": "538025cf52a924a0aa91dd175c8d3a76736fcccc7283cafeac6291306a89d696"
+    },
+    {
+      "path": "crates/lyi_build/tests/list_rejection.rs",
+      "bytes": 3178,
+      "sha256": "d6699bcfe4738d597f45744ba5813480b838ffbd7a747a6d53a21feac30bda7d"
+    },
+    {
+      "path": "crates/lyi_build/tests/schema_rejection.rs",
+      "bytes": 8071,
+      "sha256": "84f6e38a243998667f846dd83ffbf7069498a42043c505360b8c4be7d0794ae8"
+    },
+    {
+      "path": "crates/lyi_bytecode/Cargo.toml",
+      "bytes": 333,
+      "sha256": "0f26e56bebb40c6f4e5d56f8924833e4c91d54719b74fdb9df6103577d89a31a"
+    },
+    {
+      "path": "crates/lyi_bytecode/src/lib.rs",
+      "bytes": 1268,
+      "sha256": "991d0c9438d06b47f57cee0496e9b0c80b4acbf06b66841a01841462f0ddc689"
+    },
+    {
+      "path": "crates/lyi_bytecode/src/lowering.rs",
+      "bytes": 215470,
+      "sha256": "7946374b904124eff3ff57d26881075c6c831f7a2d530c5046f928aba5c281a2"
+    },
+    {
+      "path": "crates/lyi_bytecode/src/model.rs",
+      "bytes": 56709,
+      "sha256": "c82fc8e1859d32e03ac19c1b893ff874e2cb2ce8a7f459a229a5573b78b461ca"
+    },
+    {
+      "path": "crates/lyi_bytecode/src/verifier.rs",
+      "bytes": 69243,
+      "sha256": "2f8615bf115c57036fd17cc25f7b80104d22366d5f91c5b828983d1412ce8953"
+    },
+    {
+      "path": "crates/lyi_bytecode/tests/aggregate_lowering.rs",
+      "bytes": 19900,
+      "sha256": "c30542087cbd9d28e028fced4d7ad1cf7a29b07c6f3b604c203f0b30842d161c"
+    },
+    {
+      "path": "crates/lyi_bytecode/tests/aggregate_preparation.rs",
+      "bytes": 21523,
+      "sha256": "9a0aef7b15dee732ff9e7deace1c558ebbb5d1226e7daa03556d2da7a3c8f393"
+    },
+    {
+      "path": "crates/lyi_bytecode/tests/function_lowering.rs",
+      "bytes": 5740,
+      "sha256": "cc118b23b95d92af7c3e7e3ad158549a059d6624198bc70edd242f39231c9ef6"
+    },
+    {
+      "path": "crates/lyi_bytecode/tests/list_legacy_rejection.rs",
+      "bytes": 2576,
+      "sha256": "4b131e8fc18196b0a661e66486a6c1fe4eccf02972df25dd480717ce67e47d66"
+    },
+    {
+      "path": "crates/lyi_bytecode/tests/list_lowering.rs",
+      "bytes": 9647,
+      "sha256": "6325a57c79c6b61bd5bd7937bdbcf8a81b0ddfcbe2250b8b0034c02dc43609c3"
+    },
+    {
+      "path": "crates/lyi_bytecode/tests/list_preparation.rs",
+      "bytes": 27432,
+      "sha256": "ee9e2110afffad3f0edf89c70f2ba04a899e2531913eebcc55ed778445a27c4e"
+    },
+    {
+      "path": "crates/lyi_bytecode/tests/preparation.rs",
+      "bytes": 35459,
+      "sha256": "02b928f0c5dc6727ec613f4fd547fa215ec84bf65446fd435c6024621500925b"
+    },
+    {
+      "path": "crates/lyi_bytecode/tests/schema_rejection.rs",
+      "bytes": 11592,
+      "sha256": "7c66619413f47c24db3f53c99c52212a34a7f4d123a602dfae80fbbad238024f"
+    },
+    {
+      "path": "crates/lyi_cli/Cargo.toml",
+      "bytes": 290,
+      "sha256": "ea9df04db1287760e82ad16efec535886d51ca1604fe64c66d356310a3559e4b"
+    },
+    {
+      "path": "crates/lyi_cli/src/main.rs",
+      "bytes": 3017,
+      "sha256": "b4ec01eac5abe5e1e266e0def8b4f54a72ae88a29c4aa5713b15d8d1e34ca951"
+    },
+    {
+      "path": "crates/lyi_diagnostics/Cargo.toml",
+      "bytes": 242,
+      "sha256": "e5778122e969a526ec2674404397409356206da48a8cfcf08b83a7a110507dcb"
+    },
+    {
+      "path": "crates/lyi_diagnostics/src/catalog.rs",
+      "bytes": 26071,
+      "sha256": "d93f7abcbe03ce97d1285b77bab5bb0e32d84bea99d756f78b2dbd9eef44fc53"
+    },
+    {
+      "path": "crates/lyi_diagnostics/src/lib.rs",
+      "bytes": 15065,
+      "sha256": "84fb2fdd92dfd863b1cd195c5b23a81653893c58d46dc2616154d7d8887bdc64"
+    },
+    {
+      "path": "crates/lyi_hir/Cargo.toml",
+      "bytes": 342,
+      "sha256": "96e4d97336276bdbba9ba6f9ef163db5701e1cc19684f2a72cd9d136b006bbe7"
+    },
+    {
+      "path": "crates/lyi_hir/src/lib.rs",
+      "bytes": 89035,
+      "sha256": "00cbae3f4c2a38ad7d81452080a6fbb3c7080dd542272041505645b5b4a76943"
+    },
+    {
+      "path": "crates/lyi_hir/src/schema.rs",
+      "bytes": 52957,
+      "sha256": "fcac2b21f7249fe9003a0b77430620617bc360a4869c265661b78a53090f84c6"
+    },
+    {
+      "path": "crates/lyi_hir/tests/config_tool_types.rs",
+      "bytes": 23149,
+      "sha256": "cdb8feb16dafcdf899f2cdbd7656b6bb34548e867035f439eaf1fa24cbdc6c9f"
+    },
+    {
+      "path": "crates/lyi_hir/tests/function_schema.rs",
+      "bytes": 5197,
+      "sha256": "23ef4ed70f89545fd530c50afb90ff7fa94600876e69d6ca7da6ada7128539a6"
+    },
+    {
+      "path": "crates/lyi_hir/tests/list_binding.rs",
+      "bytes": 8441,
+      "sha256": "7dc3cd413cb5d37ae56d1c5301db74b5820936b963bcafdcefca9531e39139bb"
+    },
+    {
+      "path": "crates/lyi_hir/tests/list_schema.rs",
+      "bytes": 11176,
+      "sha256": "42610d117f06c5344d10aa1d303ec9db1231ba984855208ada61369c12ba39dd"
+    },
+    {
+      "path": "crates/lyi_hir/tests/schema_binding.rs",
+      "bytes": 18373,
+      "sha256": "84d0e3f579fdd8c2816a64e1988395ad28db8e20971674968d831e49b97c7af8"
+    },
+    {
+      "path": "crates/lyi_stdlib/Cargo.toml",
+      "bytes": 236,
+      "sha256": "af18d8a257758c1a89cafada5fb9d926b7393c22cc6c58997ce31fff32cdf02a"
+    },
+    {
+      "path": "crates/lyi_stdlib/src/float.rs",
+      "bytes": 5035,
+      "sha256": "67dea499d05738f8c2920e7cf2c4177912a4cae3c947a4245fc4e3e9b7bcd1ef"
+    },
+    {
+      "path": "crates/lyi_stdlib/src/lib.rs",
+      "bytes": 10695,
+      "sha256": "a1a2ac26d484f5edc4714dd07513476e22cfbdb30d55ec0dba597955b78fe277"
+    },
+    {
+      "path": "crates/lyi_vm/Cargo.toml",
+      "bytes": 399,
+      "sha256": "99409b6e90d0ad7b71b9a4783e222cc3cce0d985e649d3227adb5f19e6d61942"
+    },
+    {
+      "path": "crates/lyi_vm/README.md",
+      "bytes": 1827,
+      "sha256": "5692625602b46afaec02d36535be0a5f81810ff10e1cbd9d8d9276bfbead8458"
+    },
+    {
+      "path": "crates/lyi_vm/src/application.rs",
+      "bytes": 50490,
+      "sha256": "3ba54dc5bcb68b59193e13f6097bfc67d1974ab4ee4b342c72929bcd518e3f32"
+    },
+    {
+      "path": "crates/lyi_vm/src/checked_control.rs",
+      "bytes": 13130,
+      "sha256": "ebf0ad70af688e75a377cb3d0d34efe91833b99caf51489e4ba6da28e7004b2d"
+    },
+    {
+      "path": "crates/lyi_vm/src/checked_value.rs",
+      "bytes": 67361,
+      "sha256": "9a3e1169f49da15474a9996184a6df516675a4c15a3a098337b4da1c1d20d289"
+    },
+    {
+      "path": "crates/lyi_vm/src/checked_vm.rs",
+      "bytes": 70514,
+      "sha256": "b860dec5d01d6a2cc30da3b64b58ba78f170523638b057c185862e0753311779"
+    },
+    {
+      "path": "crates/lyi_vm/src/control.rs",
+      "bytes": 2349,
+      "sha256": "6b314cf9eb755c3a36a404cb4d98725ae5548173603bf9493fbd580b9bc55432"
+    },
+    {
+      "path": "crates/lyi_vm/src/lib.rs",
+      "bytes": 1267,
+      "sha256": "44bfdf59c3f68cece1bad62d9bd08989a8858b8c2d10be466dc19029b1640e30"
+    },
+    {
+      "path": "crates/lyi_vm/src/vm.rs",
+      "bytes": 86457,
+      "sha256": "651b374a64278f91c923cc575b352c3d062122f039b68cf1dae0762c1400b5c0"
+    },
+    {
+      "path": "crates/lyi_vm/tests/aggregate_execution.rs",
+      "bytes": 14479,
+      "sha256": "fe2d53c614aa6c299271a7ead5d7152b60ce3d4d13430e9efa6c67011bbd9ce4"
+    },
+    {
+      "path": "crates/lyi_vm/tests/application.rs",
+      "bytes": 2610,
+      "sha256": "584674401e4e9286138f9fd18c74b0e6099dd725a83158ac285cbbd997cfcd68"
+    },
+    {
+      "path": "crates/lyi_vm/tests/checked_execution.rs",
+      "bytes": 30173,
+      "sha256": "144b537da63fd55675de42b5ada0ece786d4a8e7341f5a63fa2e23d7e2721c83"
+    },
+    {
+      "path": "crates/lyi_vm/tests/checked_execution_limits.rs",
+      "bytes": 17023,
+      "sha256": "cd185dbefe8d455291284f01c3f2151374614318a4f518ee267f473d691ffbf1"
+    },
+    {
+      "path": "crates/lyi_vm/tests/checked_values.rs",
+      "bytes": 56828,
+      "sha256": "be383c0285e160af5a6bc24aa6e9ab0330d634643abf94fb7579585013cb8991"
+    },
+    {
+      "path": "crates/lyi_vm/tests/execution_limits.rs",
+      "bytes": 6217,
+      "sha256": "a8c6daa2d675b9522515ff1b18e0ab626992768aa18f53fbbf6b978b17d64166"
+    },
+    {
+      "path": "crates/lyi_vm/tests/function_values.rs",
+      "bytes": 26564,
+      "sha256": "09a4f75e5e4d8626d0df20c44bc316f681e4bd13230cdf96e2b930d699b47c85"
+    },
+    {
+      "path": "crates/lyi_vm/tests/host_arguments.rs",
+      "bytes": 18475,
+      "sha256": "54510965957bcc41e1a2fee04ba1049e83aaefaed9471c60cfb9cf325384b4be"
+    },
+    {
+      "path": "crates/lyi_vm/tests/list_execution.rs",
+      "bytes": 12291,
+      "sha256": "4e363cc91c16f48aa8fb55f5cf325010f36708903cf54451323880d86cfceb8d"
+    },
+    {
+      "path": "crates/lyi_vm/tests/list_execution_limits.rs",
+      "bytes": 12745,
+      "sha256": "fda3db46e7843f1765da1872d667233727ed29465fc0e400c78529eac7b174b6"
+    },
+    {
+      "path": "crates/lyi_vm/tests/list_host_arguments.rs",
+      "bytes": 9364,
+      "sha256": "c59016e8978cf501bfb2fb7da63538ba0d3ac407b755347701da2348404db3fb"
+    },
+    {
+      "path": "crates/lyi_vm/tests/list_values.rs",
+      "bytes": 8763,
+      "sha256": "227b4419c67fe109b11dc4e161bae7e3373dd5bc7a43b91524924c663ac9ee8f"
+    },
+    {
+      "path": "crates/lyi_vm/tests/profile_rejection.rs",
+      "bytes": 10747,
+      "sha256": "b4c3fc0233685bd99bd41ae3d7a8a7d3e143bbdfc18abaf44b35731f34961925"
+    }
+  ]
+}

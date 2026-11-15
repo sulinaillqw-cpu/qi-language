@@ -1,0 +1,14 @@
+[package]
+name = "lyi_bytecode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Versioned bytecode model for the Lianyi CPU reference runtime"
+
+[dependencies]
+lyi_diagnostics = { path = "../lyi_diagnostics" }
+lyi_hir = { path = "../lyi_hir" }
+
+[lib]
+path = "src/lib.rs"

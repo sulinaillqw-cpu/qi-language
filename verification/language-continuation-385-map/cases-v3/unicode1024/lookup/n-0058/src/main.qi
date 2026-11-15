@@ -1,0 +1,15 @@
+fun make_key(id: Int) -> String { return "汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉a" + int_to_string(100000 + id) }
+
+fun main() {
+    let entries = Map<String,Int>()
+    for id in 0..58 { entries = map_put(entries, make_key(id), id) }
+    assert(map_length(entries) == 58)
+    assert(map_get(entries, make_key(0), -1) == 0)
+    assert(map_get(entries, make_key(57), -1) == 57)
+    assert(map_get(entries, make_key(58), -1) == -1)
+    assert(!map_contains(entries, make_key(58)))
+    for iteration in 0..58 {
+        assert(map_get(entries, make_key(57), -1) == 57)
+        assert(map_get(entries, make_key(58 + iteration), -1) == -1)
+    }
+}

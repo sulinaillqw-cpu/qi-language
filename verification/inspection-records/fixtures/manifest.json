@@ -1,0 +1,1295 @@
+{
+  "fixture_format_version": 1,
+  "baseline": {
+    "spec": "../../../docs/inspection-records/SPEC.md",
+    "architecture": "../../../docs/inspection-records/ARCHITECTURE.md",
+    "date": "2026-11-14",
+    "status": "recommended-contract"
+  },
+  "implementation_results": {
+    "Qi": "pending",
+    "Go": "pending",
+    "C#": "pending"
+  },
+  "scope": "Strict UTF-8 JSON snapshots and in-memory reference business operations. Product runtime, persistence, UI, preview binding, concurrency, interruption recovery, performance and devices are pending.",
+  "error_codes": "Input-layer code names classify fixture failures. Implementation adapters may map them to invalid_input while retaining the fixture id. Business codes follow the recommended contract.",
+  "snapshot_cases": [
+    {
+      "id": "valid-empty",
+      "path": "snapshots/valid-empty.json",
+      "acceptance": [
+        "IR-01",
+        "IR-09"
+      ],
+      "expected": {
+        "result": "accepted",
+        "normalized_snapshot": "expected/valid-empty.json"
+      }
+    },
+    {
+      "id": "valid-unicode-whitespace-multiline",
+      "path": "snapshots/valid-unicode-whitespace-multiline.json",
+      "acceptance": [
+        "IR-02",
+        "IR-06",
+        "IR-09"
+      ],
+      "expected": {
+        "result": "accepted",
+        "normalized_snapshot": "expected/valid-unicode-whitespace-multiline.json"
+      }
+    },
+    {
+      "id": "valid-gap-unsorted",
+      "path": "snapshots/valid-gap-unsorted.json",
+      "acceptance": [
+        "IR-04",
+        "IR-10"
+      ],
+      "expected": {
+        "result": "accepted",
+        "normalized_snapshot": "expected/valid-gap-unsorted.json"
+      }
+    },
+    {
+      "id": "valid-title-120",
+      "path": "snapshots/valid-title-120.json",
+      "acceptance": [
+        "IR-05"
+      ],
+      "expected": {
+        "result": "accepted",
+        "normalized_snapshot": "expected/valid-title-120.json"
+      }
+    },
+    {
+      "id": "valid-category-40",
+      "path": "snapshots/valid-category-40.json",
+      "acceptance": [
+        "IR-05"
+      ],
+      "expected": {
+        "result": "accepted",
+        "normalized_snapshot": "expected/valid-category-40.json"
+      }
+    },
+    {
+      "id": "valid-notes-2000",
+      "path": "snapshots/valid-notes-2000.json",
+      "acceptance": [
+        "IR-05"
+      ],
+      "expected": {
+        "result": "accepted",
+        "normalized_snapshot": "expected/valid-notes-2000.json"
+      }
+    },
+    {
+      "id": "valid-combining-title-120",
+      "path": "snapshots/valid-combining-title-120.json",
+      "acceptance": [
+        "IR-05"
+      ],
+      "expected": {
+        "result": "accepted",
+        "normalized_snapshot": "expected/valid-combining-title-120.json"
+      }
+    },
+    {
+      "id": "valid-non-ascii-whitespace",
+      "path": "snapshots/valid-non-ascii-whitespace.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "accepted",
+        "normalized_snapshot": "expected/valid-non-ascii-whitespace.json"
+      }
+    },
+    {
+      "id": "valid-id-upper-bound",
+      "path": "snapshots/valid-id-upper-bound.json",
+      "acceptance": [
+        "IR-11"
+      ],
+      "expected": {
+        "result": "accepted",
+        "normalized_snapshot": "expected/valid-id-upper-bound.json"
+      }
+    },
+    {
+      "id": "valid-capacity-1000",
+      "path": "snapshots/valid-capacity-1000.json",
+      "acceptance": [
+        "IR-17"
+      ],
+      "expected": {
+        "result": "accepted",
+        "normalized_snapshot": "expected/valid-capacity-1000.json"
+      }
+    },
+    {
+      "id": "invalid-title-121",
+      "path": "snapshots/invalid-title-121.json",
+      "acceptance": [
+        "IR-05"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidTitle",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-category-41",
+      "path": "snapshots/invalid-category-41.json",
+      "acceptance": [
+        "IR-05"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidCategory",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-notes-2001",
+      "path": "snapshots/invalid-notes-2001.json",
+      "acceptance": [
+        "IR-05"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidNotes",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-combining-title-122",
+      "path": "snapshots/invalid-combining-title-122.json",
+      "acceptance": [
+        "IR-05"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidTitle",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-title-empty",
+      "path": "snapshots/invalid-title-empty.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidTitle",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-title-ascii-blank",
+      "path": "snapshots/invalid-title-ascii-blank.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidTitle",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-title-lf",
+      "path": "snapshots/invalid-title-lf.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidTitle",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-title-cr",
+      "path": "snapshots/invalid-title-cr.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidTitle",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-category-empty",
+      "path": "snapshots/invalid-category-empty.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidCategory",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-category-ascii-blank",
+      "path": "snapshots/invalid-category-ascii-blank.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidCategory",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-category-lf",
+      "path": "snapshots/invalid-category-lf.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidCategory",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-category-cr",
+      "path": "snapshots/invalid-category-cr.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidCategory",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-title-nul",
+      "path": "snapshots/invalid-title-nul.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidTitle",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-category-nul",
+      "path": "snapshots/invalid-category-nul.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidCategory",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-notes-nul",
+      "path": "snapshots/invalid-notes-nul.json",
+      "acceptance": [
+        "IR-06"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidNotes",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-duplicate-id",
+      "path": "snapshots/invalid-duplicate-id.json",
+      "acceptance": [
+        "IR-11"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "DuplicateId",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-next-id-equal-record",
+      "path": "snapshots/invalid-next-id-equal-record.json",
+      "acceptance": [
+        "IR-11"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidNextId",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-next-id-below-record",
+      "path": "snapshots/invalid-next-id-below-record.json",
+      "acceptance": [
+        "IR-11"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidNextId",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-next-id-zero",
+      "path": "snapshots/invalid-next-id-zero.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidNextId",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-next-id-negative",
+      "path": "snapshots/invalid-next-id-negative.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidNextId",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-next-id-overflow",
+      "path": "snapshots/invalid-next-id-overflow.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-next-id-bool",
+      "path": "snapshots/invalid-next-id-bool.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-next-id-float",
+      "path": "snapshots/invalid-next-id-float.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-next-id-string",
+      "path": "snapshots/invalid-next-id-string.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-id-zero",
+      "path": "snapshots/invalid-id-zero.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidId",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-id-negative",
+      "path": "snapshots/invalid-id-negative.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidId",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-id-max",
+      "path": "snapshots/invalid-id-max.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidId",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-id-overflow",
+      "path": "snapshots/invalid-id-overflow.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-id-bool",
+      "path": "snapshots/invalid-id-bool.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-id-float",
+      "path": "snapshots/invalid-id-float.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-id-string",
+      "path": "snapshots/invalid-id-string.json",
+      "acceptance": [
+        "IR-11",
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-status",
+      "path": "snapshots/invalid-status.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidStatus",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-status-case",
+      "path": "snapshots/invalid-status-case.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidStatus",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-status-type",
+      "path": "snapshots/invalid-status-type.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidStatus",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-title-type",
+      "path": "snapshots/invalid-title-type.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidType",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-category-type",
+      "path": "snapshots/invalid-category-type.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidType",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-notes-type",
+      "path": "snapshots/invalid-notes-type.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidType",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-root-type",
+      "path": "snapshots/invalid-root-type.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-records-type",
+      "path": "snapshots/invalid-records-type.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidType",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-record-type",
+      "path": "snapshots/invalid-record-type.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-format-version-future",
+      "path": "snapshots/invalid-format-version-future.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "UnsupportedFormatVersion",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-format-version-zero",
+      "path": "snapshots/invalid-format-version-zero.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "UnsupportedFormatVersion",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-format-version-bool",
+      "path": "snapshots/invalid-format-version-bool.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-format-version-float",
+      "path": "snapshots/invalid-format-version-float.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-format-version-string",
+      "path": "snapshots/invalid-format-version-string.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidInteger",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-missing-format_version",
+      "path": "snapshots/invalid-missing-format_version.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-missing-next_id",
+      "path": "snapshots/invalid-missing-next_id.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-missing-records",
+      "path": "snapshots/invalid-missing-records.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-record-missing-id",
+      "path": "snapshots/invalid-record-missing-id.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-record-missing-title",
+      "path": "snapshots/invalid-record-missing-title.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-record-missing-category",
+      "path": "snapshots/invalid-record-missing-category.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-record-missing-status",
+      "path": "snapshots/invalid-record-missing-status.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-record-missing-notes",
+      "path": "snapshots/invalid-record-missing-notes.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-root-unknown-key",
+      "path": "snapshots/invalid-root-unknown-key.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-record-unknown-key",
+      "path": "snapshots/invalid-record-unknown-key.json",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidShape",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-capacity-1001",
+      "path": "snapshots/invalid-capacity-1001.json",
+      "acceptance": [
+        "IR-17"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "RecordLimitExceeded",
+        "layer": "business"
+      }
+    },
+    {
+      "id": "invalid-utf8",
+      "path": "raw/invalid-utf8.bytes",
+      "encoding": "raw-bytes",
+      "description": "UTF-8 invalid two-byte sequence C3 28, fixture bytes generated directly.",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidUtf8",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-json-truncated",
+      "path": "raw/invalid-json-truncated.bytes",
+      "encoding": "raw-bytes",
+      "description": "Truncated JSON document.",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidJson",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-json-duplicate-root-key",
+      "path": "raw/invalid-json-duplicate-root-key.bytes",
+      "encoding": "raw-bytes",
+      "description": "Duplicate next_id key at root.",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "DuplicateJsonKey",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-json-duplicate-record-key",
+      "path": "raw/invalid-json-duplicate-record-key.bytes",
+      "encoding": "raw-bytes",
+      "description": "Duplicate title key inside a record.",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "DuplicateJsonKey",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-json-escaped-duplicate-key",
+      "path": "raw/invalid-json-escaped-duplicate-key.bytes",
+      "encoding": "raw-bytes",
+      "description": "Escape-equivalent duplicate root key.",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "DuplicateJsonKey",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-json-nan",
+      "path": "raw/invalid-json-nan.bytes",
+      "encoding": "raw-bytes",
+      "description": "Non-JSON numeric token NaN.",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidJson",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-json-infinity",
+      "path": "raw/invalid-json-infinity.bytes",
+      "encoding": "raw-bytes",
+      "description": "Non-JSON numeric token Infinity.",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidJson",
+        "layer": "input"
+      }
+    },
+    {
+      "id": "invalid-json-unpaired-surrogate",
+      "path": "raw/invalid-json-unpaired-surrogate.bytes",
+      "encoding": "raw-bytes",
+      "description": "An escaped unpaired surrogate is not a Unicode scalar.",
+      "acceptance": [
+        "IR-12"
+      ],
+      "expected": {
+        "result": "rejected",
+        "code": "InvalidUnicodeScalar",
+        "layer": "input"
+      }
+    }
+  ],
+  "operation_suites": [
+    {
+      "id": "add-edit-filter-export",
+      "acceptance": [
+        "IR-02",
+        "IR-03",
+        "IR-04",
+        "IR-07",
+        "IR-09"
+      ],
+      "initial_snapshot": "snapshots/valid-empty.json",
+      "steps": [
+        {
+          "operation": "add",
+          "draft": {
+            "title": "检查配电柜",
+            "category": "设备",
+            "status": "resolved",
+            "notes": "第一行\r\n第二行 😀"
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-add-1.json"
+          },
+          "description": "Add forces open even when a typed Draft carries resolved."
+        },
+        {
+          "operation": "add",
+          "draft": {
+            "title": "Air filter",
+            "category": "设备",
+            "status": "open",
+            "notes": "大小写筛选"
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-add-2.json"
+          }
+        },
+        {
+          "operation": "add",
+          "draft": {
+            "title": "air filter",
+            "category": "巡检",
+            "status": "open",
+            "notes": "组合 é"
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-add-3.json"
+          }
+        },
+        {
+          "operation": "edit",
+          "id": 1,
+          "draft": {
+            "title": "检查配电柜",
+            "category": "设备",
+            "status": "resolved",
+            "notes": "已完成\r\n复核 😀"
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-resolved.json"
+          }
+        },
+        {
+          "operation": "filter",
+          "query": {
+            "title_contains": "filter",
+            "category": null,
+            "status": null
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-resolved.json",
+            "output": "expected/filter-title-substring.json"
+          }
+        },
+        {
+          "operation": "filter",
+          "query": {
+            "title_contains": "Air",
+            "category": null,
+            "status": null
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-resolved.json",
+            "output": "expected/filter-title-case-sensitive.json"
+          }
+        },
+        {
+          "operation": "filter",
+          "query": {
+            "title_contains": "",
+            "category": "设备",
+            "status": null
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-resolved.json",
+            "output": "expected/filter-category-equal.json"
+          }
+        },
+        {
+          "operation": "filter",
+          "query": {
+            "title_contains": "",
+            "category": "设",
+            "status": null
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-resolved.json",
+            "output": "expected/filter-category-not-substring.json"
+          }
+        },
+        {
+          "operation": "filter",
+          "query": {
+            "title_contains": "",
+            "category": null,
+            "status": "resolved"
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-resolved.json",
+            "output": "expected/filter-status-equal.json"
+          }
+        },
+        {
+          "operation": "filter",
+          "query": {
+            "title_contains": "配电",
+            "category": "设备",
+            "status": "resolved"
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-resolved.json",
+            "output": "expected/filter-combined-and.json"
+          }
+        },
+        {
+          "operation": "filter",
+          "query": {
+            "title_contains": "filter",
+            "category": "巡检",
+            "status": "resolved"
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-resolved.json",
+            "output": "expected/filter-combined-no-match.json"
+          }
+        },
+        {
+          "operation": "filter",
+          "query": {
+            "title_contains": "",
+            "category": null,
+            "status": null
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-resolved.json",
+            "output": "expected/filter-clear-all.json"
+          }
+        },
+        {
+          "operation": "export",
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-resolved.json",
+            "output": "expected/operations-edit-resolved.json"
+          },
+          "description": "Export contains the full committed snapshot after filtering."
+        },
+        {
+          "operation": "edit",
+          "id": 1,
+          "draft": {
+            "title": "检查配电柜",
+            "category": "设备",
+            "status": "open",
+            "notes": "已完成\r\n复核 😀"
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-reopened.json"
+          }
+        },
+        {
+          "operation": "add",
+          "draft": {
+            "title": " \t",
+            "category": "设备",
+            "status": "open",
+            "notes": "保留草稿"
+          },
+          "expected": {
+            "result": "rejected",
+            "snapshot": "expected/operations-edit-reopened.json",
+            "code": "InvalidTitle",
+            "layer": "business"
+          }
+        },
+        {
+          "operation": "edit",
+          "id": 2,
+          "draft": {
+            "title": "Air filter",
+            "category": "",
+            "status": "open",
+            "notes": "大小写筛选"
+          },
+          "expected": {
+            "result": "rejected",
+            "snapshot": "expected/operations-edit-reopened.json",
+            "code": "InvalidCategory",
+            "layer": "business"
+          }
+        },
+        {
+          "operation": "edit",
+          "id": 999,
+          "draft": {
+            "title": "Air filter",
+            "category": "设备",
+            "status": "open",
+            "notes": "大小写筛选"
+          },
+          "expected": {
+            "result": "rejected",
+            "snapshot": "expected/operations-edit-reopened.json",
+            "code": "RecordNotFound",
+            "layer": "business"
+          }
+        },
+        {
+          "operation": "cancel_draft",
+          "draft": {
+            "title": "取消表单草稿",
+            "category": "设备",
+            "status": "open",
+            "notes": "大小写筛选"
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-edit-reopened.json"
+          },
+          "description": "Reference form cancellation performs no commit. Runtime cancellation remains pending."
+        }
+      ]
+    },
+    {
+      "id": "replace-import-and-add",
+      "acceptance": [
+        "IR-09",
+        "IR-10",
+        "IR-11",
+        "IR-12"
+      ],
+      "initial_snapshot": "snapshots/valid-unicode-whitespace-multiline.json",
+      "steps": [
+        {
+          "operation": "import_replace",
+          "snapshot": "snapshots/valid-gap-unsorted.json",
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-import-gap.json"
+          }
+        },
+        {
+          "operation": "export",
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-import-gap.json",
+            "output": "expected/operations-import-gap.json"
+          }
+        },
+        {
+          "operation": "add",
+          "draft": {
+            "title": "导入后新增",
+            "category": "设备",
+            "status": "open",
+            "notes": "使用 next_id 8"
+          },
+          "expected": {
+            "result": "accepted",
+            "snapshot": "expected/operations-import-gap-add.json"
+          }
+        },
+        {
+          "operation": "import_replace",
+          "snapshot": "snapshots/invalid-duplicate-id.json",
+          "expected": {
+            "result": "rejected",
+            "snapshot": "expected/operations-import-gap-add.json",
+            "code": "DuplicateId",
+            "layer": "business"
+          }
+        },
+        {
+          "operation": "import_replace",
+          "snapshot": "raw/invalid-json-duplicate-root-key.bytes",
+          "expected": {
+            "result": "rejected",
+            "snapshot": "expected/operations-import-gap-add.json",
+            "code": "DuplicateJsonKey",
+            "layer": "input"
+          }
+        }
+      ]
+    },
+    {
+      "id": "add-id-exhaustion",
+      "acceptance": [
+        "IR-11"
+      ],
+      "initial_snapshot": "snapshots/valid-id-upper-bound.json",
+      "steps": [
+        {
+          "operation": "add",
+          "draft": {
+            "title": "检查配电柜",
+            "category": "设备",
+            "status": "open",
+            "notes": ""
+          },
+          "expected": {
+            "result": "rejected",
+            "snapshot": "expected/operations-id-exhausted.json",
+            "code": "IdExhausted",
+            "layer": "business"
+          }
+        }
+      ]
+    },
+    {
+      "id": "add-capacity-limit",
+      "acceptance": [
+        "IR-17"
+      ],
+      "initial_snapshot": "snapshots/valid-capacity-1000.json",
+      "steps": [
+        {
+          "operation": "add",
+          "draft": {
+            "title": "检查配电柜",
+            "category": "设备",
+            "status": "open",
+            "notes": ""
+          },
+          "expected": {
+            "result": "rejected",
+            "snapshot": "expected/operations-capacity-full.json",
+            "code": "RecordLimitExceeded",
+            "layer": "business"
+          }
+        }
+      ]
+    }
+  ]
+}

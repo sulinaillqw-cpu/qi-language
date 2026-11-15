@@ -1,0 +1,13 @@
+{
+  "format_version": 1,
+  "next_id": 2.0,
+  "records": [
+    {
+      "id": 1,
+      "title": "检查配电柜",
+      "category": "设备",
+      "status": "open",
+      "notes": ""
+    }
+  ]
+}

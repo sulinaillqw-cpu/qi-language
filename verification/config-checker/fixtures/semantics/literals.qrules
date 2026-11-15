@@ -1,0 +1,8 @@
+rules 1
+unknown error
+eq_hash | String | required | 5 | 5
+quoted | String | required | 3 | 3
+internal | String | required | 3 | 3
+nbsp | String | required | 3 | 3
+valid.key-2 | String | required | 1 | 1
+_under | String | required | 1 | 1

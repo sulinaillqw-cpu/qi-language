@@ -1,0 +1,17 @@
+import lib as std
+
+fun main() {
+    assert(std.text_join(List<String>(), "/") == "")
+    assert(std.text_repeat("界", -1) == "")
+    assert(std.text_repeat("界", 3) == "界界界")
+    assert(std.text_slice_chars("中😀文", 1, 2) == "😀")
+    assert(std.text_slice_chars("中😀文", -5, 99) == "中😀文")
+    assert(std.text_slice_chars("中😀文", 3, 1) == "")
+    assert(std.text_trim_ascii(" \t\r\n") == "")
+    assert(std.text_trim_ascii(" \t中😀文\r\n") == "中😀文")
+    assert(std.text_starts_with("中😀文", "中😀"))
+    assert(std.text_ends_with("中😀文", "😀文"))
+    assert(std.text_starts_with("中", ""))
+    assert(!std.text_ends_with("中", "长后缀"))
+    assert(!std.text_starts_with("Qi", "qi"))
+}

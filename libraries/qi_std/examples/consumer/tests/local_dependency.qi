@@ -1,0 +1,8 @@
+import qi_std.lib as std
+
+fun main() {
+    let values = list_append(list_append(List<Int>(), 10), -2)
+    assert(std.summarize(values).total == 8)
+    assert(std.text_repeat("Qi", 2) == "QiQi")
+    assert(std.list_first_or(std.list_reverse(values), 0) == -2)
+}

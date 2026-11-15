@@ -1,0 +1,15 @@
+fun main() {
+    for i in start()..end() {
+        println("body:" + int_to_string(i))
+    }
+}
+
+fun start() -> Int {
+    println("start")
+    return 1
+}
+
+fun end() -> Int {
+    println("end")
+    return 3
+}

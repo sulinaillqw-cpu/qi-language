@@ -1,0 +1,13 @@
+[package]
+name = "qi_inspection_android"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+qi_inspection_core = { path = "../qi_inspection_core" }
+jni = "=0.22.4"
+serde_json = "1.0"

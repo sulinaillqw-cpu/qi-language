@@ -1,0 +1,6 @@
+app_name = a=b#c
+enabled = false
+no_separator
+ = empty-key
+bad key = hidden
+retries = 0003

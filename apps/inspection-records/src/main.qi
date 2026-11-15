@@ -1,0 +1,309 @@
+enum Status { Open
+    Resolved }
+struct Record { id: Int
+    title: String
+    category: String
+    status: Status
+    notes: String }
+struct State { next_id: Int
+    records: List<Record> }
+struct Draft { title: String
+    category: String
+    status: Status
+    notes: String }
+enum Command { Add(Draft)
+    Edit(Int, Draft)
+    ImportReplace(State) }
+enum ErrorTarget { Document
+    Field(String)
+    RecordField(Int, String) }
+struct BusinessError { code: String
+    target: ErrorTarget
+    message: String }
+enum ApplyResult { Accepted(State)
+    Rejected(BusinessError) }
+enum ValidationResult { Valid
+    Invalid(BusinessError) }
+enum CategoryFilter { Any
+    Exact(String) }
+enum StatusFilter { Any
+    Exact(Status) }
+struct Filter { title_contains: String
+    category: CategoryFilter
+    status: StatusFilter }
+
+fun inspection_init() -> State {
+    return State(next_id: 1, records: List<Record>())
+}
+
+fun field_error(code: String, field: String, message: String) -> ValidationResult {
+    return ValidationResult::Invalid(BusinessError(code: code, target: ErrorTarget::Field(field), message: message))
+}
+
+fun single_line_required(text: String, maximum: Int) -> Bool {
+    let count = string_length(text)
+    if count < 1 { return false }
+    if count > maximum { return false }
+    if string_contains(text, string_from_char(0)) { return false }
+    if string_contains(text, string_from_char(13)) { return false }
+    if string_contains(text, "\n") { return false }
+    for i in 0..count {
+        let scalar = string_char_at(text, i)
+        if scalar != 32 { if scalar != 9 { return true } }
+    }
+    return false
+}
+
+fun validate_draft(draft: Draft) -> ValidationResult {
+    if single_line_required(draft.title, 120) == false {
+        return field_error("InvalidTitle", "title", "标题需要1至120个字符，单行且包含非空白内容")
+    }
+    if single_line_required(draft.category, 40) == false {
+        return field_error("InvalidCategory", "category", "类别需要1至40个字符，单行且包含非空白内容")
+    }
+    if valid_notes(draft.notes) == false {
+        return field_error("InvalidNotes", "notes", "备注最多2000个字符，且不能包含U+0000")
+    }
+    return ValidationResult::Valid
+}
+
+fun valid_notes(notes: String) -> Bool {
+    if string_length(notes) > 2000 { return false }
+    return string_contains(notes, string_from_char(0)) == false
+}
+
+// Merge sorting and all record comparisons are part of the Qi business program.
+fun merge_records(left: List<Record>, right: List<Record>) -> List<Record> {
+    let result = List<Record>()
+    let i = 0
+    let j = 0
+    let left_count = list_length(left)
+    let right_count = list_length(right)
+    while i < left_count {
+        if j >= right_count { break }
+        let a = list_get(left, i)
+        let b = list_get(right, j)
+        if a.id <= b.id {
+            result = list_append(result, a)
+            i = i + 1
+        } else {
+            result = list_append(result, b)
+            j = j + 1
+        }
+    }
+    while i < left_count {
+        result = list_append(result, list_get(left, i))
+        i = i + 1
+    }
+    while j < right_count {
+        result = list_append(result, list_get(right, j))
+        j = j + 1
+    }
+    return result
+}
+
+fun sort_range(records: List<Record>, begin: Int, end: Int) -> List<Record> {
+    if begin >= end { return List<Record>() }
+    if end - begin == 1 { return list_append(List<Record>(), list_get(records, begin)) }
+    let middle = begin + (end - begin) / 2
+    return merge_records(sort_range(records, begin, middle), sort_range(records, middle, end))
+}
+
+fun sorted_records(records: List<Record>) -> List<Record> {
+    let previous = 0
+    for i in 0..list_length(records) {
+        let record = list_get(records, i)
+        if record.id < previous { return sort_range(records, 0, list_length(records)) }
+        previous = record.id
+    }
+    return records
+}
+
+fun inspection_validate_snapshot(state: State) -> ValidationResult {
+    let count = list_length(state.records)
+    if count > 1000 {
+        return ValidationResult::Invalid(BusinessError(code: "RecordLimitExceeded", target: ErrorTarget::Document, message: "最多保存1000条记录"))
+    }
+    if state.next_id < 1 {
+        return ValidationResult::Invalid(BusinessError(code: "InvalidNextId", target: ErrorTarget::Document, message: "next_id必须为正数且大于所有记录编号"))
+    }
+    let records = sorted_records(state.records)
+    let previous = 0
+    for i in 0..count {
+        let record = list_get(records, i)
+        if valid_id(record.id) == false {
+            return ValidationResult::Invalid(BusinessError(code: "InvalidId", target: ErrorTarget::RecordField(record.id, "id"), message: "记录编号必须在1至9223372036854775806之间"))
+        }
+        if record.id == previous {
+            return ValidationResult::Invalid(BusinessError(code: "DuplicateId", target: ErrorTarget::RecordField(record.id, "id"), message: "记录编号重复"))
+        }
+        if record.id >= state.next_id {
+            return ValidationResult::Invalid(BusinessError(code: "InvalidNextId", target: ErrorTarget::Document, message: "next_id必须大于所有记录编号"))
+        }
+        let draft = Draft(title: record.title, category: record.category, status: record.status, notes: record.notes)
+        match validate_draft(draft) {
+            ValidationResult::Valid => {}
+            ValidationResult::Invalid(error) => {
+                match error.target {
+                    ErrorTarget::Field(name) => {
+                        return ValidationResult::Invalid(BusinessError(code: error.code, target: ErrorTarget::RecordField(record.id, name), message: error.message))
+                    }
+                    _ => { return ValidationResult::Invalid(error) }
+                }
+            }
+        }
+        previous = record.id
+    }
+    return ValidationResult::Valid
+}
+
+fun valid_id(id: Int) -> Bool {
+    if id < 1 { return false }
+    return id < 9223372036854775807
+}
+
+fun inspection_apply(state: State, command: Command) -> ApplyResult {
+    match inspection_validate_snapshot(state) {
+        ValidationResult::Valid => {}
+        ValidationResult::Invalid(error) => { return ApplyResult::Rejected(error) }
+    }
+    match command {
+        Command::Add(draft) => {
+            match validate_draft(draft) {
+                ValidationResult::Valid => {}
+                ValidationResult::Invalid(error) => { return ApplyResult::Rejected(error) }
+            }
+            if state.next_id == 9223372036854775807 {
+                return ApplyResult::Rejected(BusinessError(code: "IdExhausted", target: ErrorTarget::Document, message: "记录编号已耗尽"))
+            }
+            if list_length(state.records) >= 1000 {
+                return ApplyResult::Rejected(BusinessError(code: "RecordLimitExceeded", target: ErrorTarget::Document, message: "最多保存1000条记录"))
+            }
+            let record = Record(id: state.next_id, title: draft.title, category: draft.category, status: Status::Open, notes: draft.notes)
+            return ApplyResult::Accepted(State(next_id: state.next_id + 1, records: list_append(sorted_records(state.records), record)))
+        }
+        Command::Edit(id, draft) => {
+            match validate_draft(draft) {
+                ValidationResult::Valid => {}
+                ValidationResult::Invalid(error) => { return ApplyResult::Rejected(error) }
+            }
+            let records = sorted_records(state.records)
+            let updated = List<Record>()
+            let found = false
+            for i in 0..list_length(records) {
+                let record = list_get(records, i)
+                if record.id == id {
+                    updated = list_append(updated, Record(id: id, title: draft.title, category: draft.category, status: draft.status, notes: draft.notes))
+                    found = true
+                } else { updated = list_append(updated, record) }
+            }
+            if found == false {
+                return ApplyResult::Rejected(BusinessError(code: "RecordNotFound", target: ErrorTarget::RecordField(id, "id"), message: "找不到记录"))
+            }
+            return ApplyResult::Accepted(State(next_id: state.next_id, records: updated))
+        }
+        Command::ImportReplace(candidate) => {
+            match inspection_validate_snapshot(candidate) {
+                ValidationResult::Valid => { return ApplyResult::Accepted(State(next_id: candidate.next_id, records: sorted_records(candidate.records))) }
+                ValidationResult::Invalid(error) => { return ApplyResult::Rejected(error) }
+            }
+        }
+    }
+}
+
+// The returned closure keeps its configuration after the factory call ends.
+fun inspection_make_rule(require_resolution_notes: Bool) -> fun(Draft) -> ValidationResult {
+    return fun(draft: Draft) -> ValidationResult {
+        if require_resolution_notes {
+            match draft.status {
+                Status::Open => {}
+                Status::Resolved => {
+                    let count = string_length(draft.notes)
+                    for i in 0..count {
+                        let scalar = string_char_at(draft.notes, i)
+                        if scalar != 32 { if scalar != 9 { if scalar != 10 { if scalar != 13 {
+                            return ValidationResult::Valid
+                        } } } }
+                    }
+                    return field_error("ResolutionNotesRequired", "notes", "已处理记录需要填写处理备注")
+                }
+            }
+        }
+        return ValidationResult::Valid
+    }
+}
+
+// Base validation runs first so its existing field errors keep their precedence.
+fun inspection_apply_with_rule(state: State, command: Command, rule: fun(Draft) -> ValidationResult) -> ApplyResult {
+    match inspection_apply(state, command) {
+        ApplyResult::Rejected(error) => { return ApplyResult::Rejected(error) }
+        ApplyResult::Accepted(candidate) => {
+            match command {
+                Command::Add(draft) => {
+                    // New records always start open, including calls from typed hosts.
+                    let added = Draft(title: draft.title, category: draft.category, status: Status::Open, notes: draft.notes)
+                    match rule(added) {
+                        ValidationResult::Valid => {}
+                        ValidationResult::Invalid(error) => { return ApplyResult::Rejected(error) }
+                    }
+                }
+                Command::Edit(id, draft) => {
+                    match rule(draft) {
+                        ValidationResult::Valid => {}
+                        ValidationResult::Invalid(error) => { return ApplyResult::Rejected(error) }
+                    }
+                }
+                Command::ImportReplace(imported) => {
+                    for i in 0..list_length(candidate.records) {
+                        let record = list_get(candidate.records, i)
+                        let draft = Draft(title: record.title, category: record.category, status: record.status, notes: record.notes)
+                        match rule(draft) {
+                            ValidationResult::Valid => {}
+                            ValidationResult::Invalid(error) => {
+                                match error.target {
+                                    ErrorTarget::Field(name) => {
+                                        return ApplyResult::Rejected(BusinessError(code: error.code, target: ErrorTarget::RecordField(record.id, name), message: error.message))
+                                    }
+                                    _ => { return ApplyResult::Rejected(error) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return ApplyResult::Accepted(candidate)
+        }
+    }
+}
+
+fun record_matches(record: Record, query: Filter) -> Bool {
+    if string_contains(record.title, query.title_contains) == false { return false }
+    match query.category {
+        CategoryFilter::Any => {}
+        CategoryFilter::Exact(category) => { if record.category != category { return false } }
+    }
+    match query.status {
+        StatusFilter::Any => {}
+        StatusFilter::Exact(status) => { if status_number(record.status) != status_number(status) { return false } }
+    }
+    return true
+}
+
+fun status_number(status: Status) -> Int {
+    match status {
+        Status::Open => { return 0 }
+        Status::Resolved => { return 1 }
+    }
+}
+
+fun inspection_filter(state: State, query: Filter) -> List<Record> {
+    let result = List<Record>()
+    let records = sorted_records(state.records)
+    for i in 0..list_length(records) {
+        let record = list_get(records, i)
+        if record_matches(record, query) { result = list_append(result, record) }
+    }
+    return result
+}
+
+fun main() {}

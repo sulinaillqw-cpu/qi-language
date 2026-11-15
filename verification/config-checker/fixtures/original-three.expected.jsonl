@@ -1,0 +1,10 @@
+{"record":"header","schema":"qi-config-check-report-candidate-1"}
+{"record":"file_result","file":"good.qcfg","status":"passed","diagnostics":0}
+{"record":"diagnostic","file":"bad-values.qcfg","line":3,"column":11,"key":"retries","code":"KV_INT_RANGE","message":"整数超出规则范围"}
+{"record":"diagnostic","file":"bad-values.qcfg","line":4,"column":1,"key":"retries","code":"KV_DUPLICATE_KEY","related_line":3,"related_column":1,"message":"键重复出现"}
+{"record":"diagnostic","file":"bad-values.qcfg","line":5,"column":1,"key":"extra","code":"KV_UNKNOWN_KEY","message":"规则未声明此键"}
+{"record":"file_result","file":"bad-values.qcfg","status":"failed","diagnostics":3}
+{"record":"diagnostic","file":"missing.qcfg","line":2,"column":11,"key":"app_name","code":"KV_STRING_LENGTH","message":"字符串长度不符合规则"}
+{"record":"diagnostic","file":"missing.qcfg","line":null,"column":null,"key":"enabled","code":"KV_MISSING_KEY","message":"缺少必需键"}
+{"record":"file_result","file":"missing.qcfg","status":"failed","diagnostics":2}
+{"record":"summary","status":"failed","complete":true,"files_requested":3,"files_processed":3,"files_passed":1,"files_failed":2,"files_unreadable":0,"files_not_checked":0,"diagnostics":5}

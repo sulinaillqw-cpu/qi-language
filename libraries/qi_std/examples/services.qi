@@ -1,0 +1,32 @@
+fun service_failure(code: String) -> AppResult {
+    return AppResult(exit_code: 3, stdout: "", stderr: code, output: OutputPlan::None)
+}
+
+fun app_main(argv: List<String>) -> AppResult {
+    match sys_now_millis() {
+        SysTimeResult::Ok(milliseconds) => {
+            if milliseconds < 1 { return service_failure("InvalidClock") }
+        }
+        SysTimeResult::Err(error) => { return service_failure(error.code) }
+    }
+    let extracted = ""
+    match sys_json_get("{\"answer\":42}", "/answer") {
+        SysJsonResult::Found(value) => { extracted = value }
+        SysJsonResult::Missing => { return service_failure("MissingJsonValue") }
+        SysJsonResult::Err(error) => { return service_failure(error.code) }
+    }
+    let body = ""
+    match sys_http_get(list_get(argv, 0)) {
+        SysHttpResult::Ok(response) => {
+            if response.status != 200 { return service_failure("HttpStatus") }
+            body = response.body
+        }
+        SysHttpResult::Err(error) => { return service_failure(error.code) }
+    }
+    let rows = ""
+    match sys_db_query("main", "SELECT ?1 AS answer", "[41]") {
+        SysDbResult::Rows(value) => { rows = value }
+        SysDbResult::Err(error) => { return service_failure(error.code) }
+    }
+    return AppResult(exit_code: 0, stdout: extracted + "|" + body + "|" + rows, stderr: "", output: OutputPlan::None)
+}

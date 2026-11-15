@@ -1,0 +1,16 @@
+import qi_std.lib as std
+
+fun main() {
+    let values = list_append(list_append(list_append(List<Int>(), 3), 5), 8)
+    let summary = std.summarize(values)
+    assert(summary.count == 3 && summary.total == 16)
+    assert(std.list_contains(values, 5))
+    assert(std.list_first_or(std.list_reverse(values), 0) == 8)
+    let words = list_append(list_append(List<String>(), "Qi"), "中文")
+    let title = std.text_join(words, " / ")
+    assert(title == "Qi / 中文")
+    assert(std.text_trim_ascii(" \t中文\r\n") == "中文")
+    println(title)
+    println("count=" + int_to_string(summary.count))
+    println("total=" + int_to_string(summary.total))
+}

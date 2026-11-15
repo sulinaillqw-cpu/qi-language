@@ -1,0 +1,62 @@
+module lib
+import list
+import text
+
+struct Summary { count: Int
+    total: Int }
+
+fun summarize(values: List<Int>) -> Summary {
+    return Summary(count: list_length(values), total: list.sum(values))
+}
+
+fun list_contains<T>(values: List<T>, needle: T) -> Bool {
+    return list.contains<T>(values, needle)
+}
+
+fun list_count<T>(values: List<T>, needle: T) -> Int {
+    return list.count<T>(values, needle)
+}
+
+fun list_take<T>(values: List<T>, count: Int) -> List<T> {
+    return list.take<T>(values, count)
+}
+
+fun list_drop<T>(values: List<T>, count: Int) -> List<T> {
+    return list.drop<T>(values, count)
+}
+
+fun list_reverse<T>(values: List<T>) -> List<T> {
+    return list.reverse<T>(values)
+}
+
+fun list_first_or<T>(values: List<T>, fallback: T) -> T {
+    return list.first_or<T>(values, fallback)
+}
+
+fun list_last_or<T>(values: List<T>, fallback: T) -> T {
+    return list.last_or<T>(values, fallback)
+}
+
+fun text_join(values: List<String>, separator: String) -> String {
+    return text.join(values, separator)
+}
+
+fun text_repeat(value: String, count: Int) -> String {
+    return text.repeat(value, count)
+}
+
+fun text_slice_chars(value: String, start: Int, end: Int) -> String {
+    return text.slice_chars(value, start, end)
+}
+
+fun text_trim_ascii(value: String) -> String {
+    return text.trim_ascii(value)
+}
+
+fun text_starts_with(value: String, prefix: String) -> Bool {
+    return text.starts_with(value, prefix)
+}
+
+fun text_ends_with(value: String, suffix: String) -> Bool {
+    return text.ends_with(value, suffix)
+}

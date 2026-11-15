@@ -1,0 +1,88 @@
+# Qi Language for VS Code
+
+扩展提供 `.qi` 文件识别、TextMate 高亮、声明与断言片段，并通过纯 JavaScript 客户端连接 `qi lsp`。诊断、补全、悬浮信息和定义跳转直接调用本机 Qi 工具链。
+
+## 安装
+
+1. 使用包含 `qi lsp` 的工具链二进制。
+2. 在 VS Code 执行 `Developer Install Extension from Location` 并选择本目录。也可以把本目录完整复制到用户扩展目录，例如 Windows 的 `%USERPROFILE%\.vscode\extensions\qi-local.qi-language-0.1.0`，随后执行 `Developer Reload Window`。
+3. 打开包含 `qi.toml` 的工程目录，在设置中把 `qi.executablePath` 指向实际 `qi.exe` 或 `qi`。默认值通过 PATH 查找。
+4. 打开 `.qi` 文件，通过 Problems 面板查看诊断，通过补全、Hover 和 Go to Definition 使用语言服务。
+
+本轮同时生成可直接安装的 `dist/qi-language-0.1.0-379.vsix`。在 VS Code 的扩展视图执行 Install from VSIX，或使用以下命令。
+
+```powershell
+code --install-extension 'F:\qi语言\dist\qi-language-0.1.0-379.vsix'
+```
+
+该包由官方 `@vscode/vsce@4.1.1` 打包，并已在独立 VS Code 1.146.0 profile 中实际安装成功，安装清单确认 `qi-local.qi-language@0.1.0`。证据位于项目的 `target/verification/vscode-qi-smoke/install-20261114-379-first`。
+
+本地目录安装和用户扩展目录加载方式可参照 VS Code 官方说明。[本地目录安装](https://code.visualstudio.com/updates/v1_74), [扩展目录加载](https://code.visualstudio.com/api/working-with-extensions/publishing-extension)。
+
+可在工作区设置中配置工具路径。
+
+```json
+{
+  "qi.executablePath": "F:\\qi语言\\target\\verification\\inspection-p1-build\\debug\\qi.exe",
+  "qi.traceServer": false
+}
+```
+
+路径修改后会重新启动服务，也可执行 `Qi Restart Language Server`。启动错误和协议日志显示在 `Qi Language Server` 输出频道。扩展没有 npm 运行依赖，直接由 VS Code 的 Node extension host 运行。
+
+## 支持范围
+
+语言服务使用当前工作区第一个文件夹，读取本地工程及 path 依赖，未保存的已打开文件通过内存 overlay 参与分析。位置采用 UTF-16。源码诊断复用真实 Qi 前端。
+
+补全提供已解析的顶层函数、类型、import alias 和一组常用内建函数。Hover 与定义跳转针对顶层声明和 import 限定成员，内建函数提供签名说明。局部变量、参数、字段和 pattern binding 的精确语义索引仍需扩展。未保存内容保留在内存中，关闭文档后重新使用磁盘文本。
+
+帧体上限为 8 MiB，header 上限为 8 KiB。一次前端分析同步完成，客户端取消会丢弃对应查询结果。服务当前采用单根工作区和 full-document 同步。
+
+扩展提供 `Qi` 调试类型。通过 Run and Debug 创建 `Debug Qi project` 配置，`project` 指向含 qi.toml 的目录，`stopOnEntry` 默认为 true。适配器使用配置的工具路径执行 `qi dap`，支持源码断点、单步、继续、暂停、调用栈与变量展开。参数和局部以准确的运行时 slot 名称显示为 `param[序号]`、`local[序号]`，后续可以补充源变量名映射。
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [{
+    "type": "qi",
+    "request": "launch",
+    "name": "Debug Qi project",
+    "project": "${workspaceFolder}",
+    "stopOnEntry": true
+  }]
+}
+```
+
+`qi debug` 提供静态受检指令与源码位置检查。DAP 通过共享 VM 的 pre-instruction observer 执行真实暂停与单步，独立检查预算用于只读变量预览。调试 profile 的 deadline=None，原有指令和值预算保持显式限制。
+
+## 客户端协议回归
+
+测试通过小型 VS Code API 替身加载真实 extension.js，并启动实际 qi lsp 子进程，覆盖未保存文本诊断、UTF-16、编辑清错、补全、Hover、定义跳转和磁盘内容保持。
+
+```powershell
+$env:QI_TEST_BIN = 'F:\qi语言\target\verification\inspection-p1-build\debug\qi.exe'
+node --test 'F:\qi语言\editors\vscode-qi\test\protocol.test.cjs'
+```
+
+QI_TEST_BIN 需要指向本轮工具链。未提供该变量时，测试明确报告 skip。本轮真实客户端协议回归通过 1 项，实际 VS Code 宿主验收结果见下文。
+
+## 真实扩展宿主 smoke
+
+`test/vscode-smoke.cjs` 导出 `run`，供 VS Code 的 `--extensionTestsPath` 加载。它在真实 extension host 中调用 vscode API，验证语言识别、未保存诊断、UTF-16、补全、Hover、定义跳转，以及实际 DAP 启动、stepIn、参数值和输出终止。它使用 Node 标准库与内置 vscode API。
+
+运行时使用独立 workspace、user-data-dir 和 extensions-dir，并通过 `--extensionDevelopmentPath` 指向本目录。测试工作区需准备 qi.toml、配置正确 qi.executablePath 的 .vscode/settings.json，以及以下 src/main.qi。
+
+```text
+fun helper(value: Int) -> Int {
+    return value + 1
+}
+fun main() {
+    println(helper(4))
+}
+```
+
+QI_VSCODE_SMOKE_RESULT 可指定结果 JSON 路径。测试完成后宿主自动退出，日志与结果记录实际通过或失败状态。启动参数约定见[VS Code 扩展测试文档](https://code.visualstudio.com/api/working-with-extensions/testing-extension)。
+
+Windows 可使用 `test/run-vscode-smoke.ps1`，传入 CodePath、QiPath 和一个新的 OutputDirectory。脚本创建完整隔离环境，以 Hidden 方式启动独立测试实例，并保留 stdout.log、stderr.log 和 result.json。已有用户编辑器的配置与扩展目录由其自身实例使用。
+
+2026-11-14 在官方便携版 VS Code 1.146.0 中实际执行通过，11 项检查全部完成，进程退出 0，耗时 2364 毫秒。结果文件为项目根目录下 `target/verification/vscode-qi-smoke/run-20261114-379-first/result.json`，同目录保留原始宿主日志。测试使用实际 vscode API 与实际 qi lsp/qi dap 子进程，覆盖了本说明中的编辑和调试入口。
