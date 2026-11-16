@@ -10,8 +10,8 @@ android {
         applicationId = "dev.qi.inspection"
         minSdk = 26
         targetSdk = 35
-        versionCode = 424
-        versionName = "0.1.424"
+        versionCode = 431
+        versionName = "0.1.431"
         testInstrumentationRunner = "dev.qi.inspection.test.BridgeInstrumentation"
         ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
     }

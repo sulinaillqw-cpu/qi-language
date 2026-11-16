@@ -1,6 +1,6 @@
 //! Bounded stdio JSON-RPC and in-memory source-oriented editor services.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -10,12 +10,58 @@ use std::thread;
 
 use lyi_diagnostics::{LabelStyle, SourceId, SourceMap};
 use qi_frontend::{
-    analyze_with_definitions_controlled, lexer, parser, syntax_controlled, CompileAbort,
+    analyze_with_navigation_controlled, lexer, parser, syntax_controlled, CompileAbort,
     CompileControl, ControlledCompileError, QiSourceFile,
 };
 use serde_json::{json, Value};
 
 use crate::project;
+
+#[path = "language_server_refactor.rs"]
+mod refactor;
+
+// Analysis and refactoring validation must enumerate the same project graph,
+// including dependency sources and new documents that have not reached disk.
+fn load_project_sources(
+    root: &Path,
+    documents: &BTreeMap<PathBuf, Arc<Document>>,
+) -> Result<project::Package, crate::CliError> {
+    let mut package = project::load(root)?;
+    for file in &mut package.sources {
+        if let Some(document) = package
+            .physical_paths
+            .get(&file.name)
+            .and_then(|path| documents.get(&normalize_path(path)))
+        {
+            file.text = document.text.clone();
+        }
+    }
+    let root = normalize_path(root);
+    for (path, document) in documents {
+        if package
+            .physical_paths
+            .values()
+            .any(|loaded| normalize_path(loaded) == *path)
+        {
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(&root) else {
+            continue;
+        };
+        let name = relative.to_string_lossy().replace('\\', "/");
+        if name.starts_with("src/") && name.ends_with(".qi") {
+            package.physical_paths.insert(name.clone(), path.clone());
+            package.sources.push(QiSourceFile {
+                name,
+                text: document.text.clone(),
+            });
+        }
+    }
+    package
+        .sources
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(package)
+}
 
 const MAX_HEADER: usize = 8192;
 const MAX_BODY: usize = 8 * 1_048_576;
@@ -193,12 +239,16 @@ impl<'a> SourcePositions<'a> {
     }
 
     fn position(&self, byte: usize) -> Value {
-        let mut byte = byte.min(self.text.len());
-        while !self.text.is_char_boundary(byte) {
+        Self::position_in(self.text, &self.lines, byte)
+    }
+
+    fn position_in(text: &str, lines: &[usize], byte: usize) -> Value {
+        let mut byte = byte.min(text.len());
+        while !text.is_char_boundary(byte) {
             byte -= 1;
         }
-        let line = self.lines.partition_point(|start| *start <= byte) - 1;
-        let character = self.text[self.lines[line]..byte].encode_utf16().count();
+        let line = lines.partition_point(|start| *start <= byte) - 1;
+        let character = text[lines[line]..byte].encode_utf16().count();
         json!({"line": line, "character": character})
     }
 }
@@ -271,6 +321,7 @@ struct Server {
     symbols: Vec<Symbol>,
     contexts: BTreeMap<PathBuf, Context>,
     definitions: BTreeMap<PathBuf, Vec<ResolvedDefinition>>,
+    snapshot: Option<Arc<refactor::Snapshot>>,
     generation: u64,
     analyzed_generation: u64,
     analysis_dirty: bool,
@@ -287,6 +338,7 @@ struct CompletedAnalysis {
     symbols: Vec<Symbol>,
     contexts: BTreeMap<PathBuf, Context>,
     definitions: BTreeMap<PathBuf, Vec<ResolvedDefinition>>,
+    snapshot: Option<Arc<refactor::Snapshot>>,
     diagnostics: BTreeMap<String, Vec<Value>>,
 }
 
@@ -296,13 +348,41 @@ enum Event {
         generation: u64,
         result: Result<CompletedAnalysis, ()>,
     },
+    Query {
+        ticket: u64,
+        generation: u64,
+        result: refactor::QueryResult,
+    },
+}
+
+struct QueryJob {
+    ticket: u64,
+    generation: u64,
+    snapshot: Arc<refactor::Snapshot>,
+    method: String,
+    params: Value,
+    path: PathBuf,
+    at: usize,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct WorkQueue {
+    analysis: Option<AnalysisJob>,
+    queries: VecDeque<QueryJob>,
+}
+
+enum Work {
+    Analysis(AnalysisJob),
+    Query(QueryJob),
 }
 
 struct AnalysisQueue {
     latest: AtomicU64,
     active: AtomicU64,
     stopped: AtomicBool,
-    pending: Mutex<Option<AnalysisJob>>,
+    pending: Mutex<WorkQueue>,
+    active_query: AtomicU64,
     ready: Condvar,
 }
 
@@ -313,6 +393,20 @@ struct AnalysisWorker {
 struct GenerationControl<'a> {
     queue: &'a AnalysisQueue,
     generation: u64,
+}
+
+struct QueryControl<'a> {
+    generation: GenerationControl<'a>,
+    cancelled: &'a AtomicBool,
+}
+
+impl CompileControl for QueryControl<'_> {
+    fn observe(&self, work: u64) -> Result<(), CompileAbort> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(CompileAbort::Cancelled);
+        }
+        self.generation.observe(work)
+    }
 }
 
 impl CompileControl for GenerationControl<'_> {
@@ -333,7 +427,8 @@ impl AnalysisWorker {
             latest: AtomicU64::new(0),
             active: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
-            pending: Mutex::new(None),
+            pending: Mutex::new(WorkQueue::default()),
+            active_query: AtomicU64::new(0),
             ready: Condvar::new(),
         });
         let shared = queue.clone();
@@ -346,13 +441,58 @@ impl AnalysisWorker {
                 loop {
                     let job = {
                         let mut pending = shared.pending.lock().unwrap();
-                        while pending.is_none() && !shared.stopped.load(Ordering::Acquire) {
+                        loop {
+                            if shared.stopped.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Some(job) = pending.analysis.take() {
+                                break Work::Analysis(job);
+                            }
+                            if let Some(job) = pending.queries.pop_front() {
+                                break Work::Query(job);
+                            }
                             pending = shared.ready.wait(pending).unwrap();
                         }
-                        if shared.stopped.load(Ordering::Acquire) {
-                            return;
+                    };
+                    let job = match job {
+                        Work::Analysis(job) => job,
+                        Work::Query(job) => {
+                            let control = QueryControl {
+                                generation: GenerationControl {
+                                    queue: &shared,
+                                    generation: job.generation,
+                                },
+                                cancelled: &job.cancelled,
+                            };
+                            if control.observe(0).is_err() {
+                                continue;
+                            }
+                            shared.active_query.store(job.ticket, Ordering::Release);
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    job.snapshot.request(
+                                        &job.method,
+                                        &job.path,
+                                        job.at,
+                                        &job.params,
+                                        &control,
+                                    )
+                                }))
+                                .unwrap_or(Err((-32603, "editor query failed")));
+                            shared.active_query.store(0, Ordering::Release);
+                            if control.observe(0).is_ok()
+                                && sender
+                                    .send(Event::Query {
+                                        ticket: job.ticket,
+                                        generation: job.generation,
+                                        result,
+                                    })
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            continue;
                         }
-                        pending.take().unwrap()
                     };
                     let generation = job.generation;
                     shared.active.store(generation, Ordering::Release);
@@ -370,6 +510,7 @@ impl AnalysisWorker {
                             symbols: analysis.symbols.clone(),
                             contexts: analysis.contexts.clone(),
                             definitions: analysis.definitions.clone(),
+                            snapshot: analysis.snapshot.clone(),
                             diagnostics,
                         }),
                         Ok(None) => {
@@ -397,7 +538,9 @@ impl AnalysisWorker {
         self.queue
             .latest
             .store(server.generation, Ordering::Release);
-        *self.queue.pending.lock().unwrap() = Some(AnalysisJob {
+        let mut pending = self.queue.pending.lock().unwrap();
+        pending.queries.clear();
+        pending.analysis = Some(AnalysisJob {
             generation: server.generation,
             root: server.root.clone(),
             documents: server.documents.clone(),
@@ -407,18 +550,50 @@ impl AnalysisWorker {
 
     fn stop(&self) {
         self.queue.stopped.store(true, Ordering::Release);
-        self.queue.pending.lock().unwrap().take();
+        let mut pending = self.queue.pending.lock().unwrap();
+        pending.analysis.take();
+        pending.queries.clear();
         self.queue.ready.notify_one();
     }
 
     fn status(&self, server: &Server, pending_queries: usize) -> Value {
+        let pending = self.queue.pending.lock().unwrap();
         json!({
             "generation": server.generation, "analyzedGeneration": server.analyzed_generation,
             "activeGeneration": self.queue.active.load(Ordering::Acquire),
-            "queuedGeneration": self.queue.pending.lock().unwrap().as_ref().map(|job| job.generation),
+            "queuedGeneration": pending.analysis.as_ref().map(|job| job.generation),
+            "activeQuery": self.queue.active_query.load(Ordering::Acquire), "queuedQueries": pending.queries.len(),
             "pendingQueries": pending_queries, "maxPendingQueries": MAX_PENDING_QUERIES,
             "maxPendingQueryBytes": MAX_PENDING_QUERY_BYTES,
         })
+    }
+
+    fn query(&self, server: &Server, query: &PendingQuery) -> Result<(), (i64, &'static str)> {
+        let (path, document, _) = server
+            .selected(&query.params)
+            .ok_or((-32602, "document or UTF-16 position is invalid"))?;
+        let at = offset(&document.text, &query.params["position"]).unwrap();
+        let snapshot = server
+            .snapshot
+            .clone()
+            .ok_or((-32803, "the current project has no checked source snapshot"))?;
+        let mut pending = self.queue.pending.lock().unwrap();
+        // Cancelled queued jobs are removed before accepting another request.
+        pending
+            .queries
+            .retain(|job| !job.cancelled.load(Ordering::Acquire));
+        pending.queries.push_back(QueryJob {
+            ticket: query.ticket,
+            generation: server.generation,
+            snapshot,
+            method: query.method.clone(),
+            params: query.params.clone(),
+            path: path.clone(),
+            at,
+            cancelled: query.cancelled.clone(),
+        });
+        self.queue.ready.notify_one();
+        Ok(())
     }
 }
 
@@ -429,10 +604,13 @@ impl Drop for AnalysisWorker {
 }
 
 struct PendingQuery {
+    ticket: u64,
     id: Value,
     method: String,
     params: Value,
     bytes: usize,
+    cancelled: Arc<AtomicBool>,
+    dispatched: bool,
 }
 
 fn module_name(file: &QiSourceFile, declared: Option<&str>) -> (String, bool) {
@@ -525,6 +703,7 @@ impl Server {
             symbols: Vec::new(),
             contexts: BTreeMap::new(),
             definitions: BTreeMap::new(),
+            snapshot: None,
             generation: 0,
             analyzed_generation: 0,
             analysis_dirty: false,
@@ -575,6 +754,7 @@ impl Server {
             let flat = context.flat;
             self.contexts.insert(path.clone(), context);
             let positions = SourcePositions::new(&file.text);
+            let uri = file_uri(&path);
             for function in unit.functions {
                 if control.observe(0).is_err() {
                     return false;
@@ -589,7 +769,7 @@ impl Server {
                     module: module.clone(),
                     path: path.clone(),
                     detail,
-                    location: json!({"uri": file_uri(&path), "range": range}),
+                    location: json!({"uri": uri, "range": range}),
                     kind: 3,
                     flat,
                 });
@@ -608,7 +788,7 @@ impl Server {
                     name: declaration.name,
                     module: module.clone(),
                     path: path.clone(),
-                    location: json!({"uri": file_uri(&path), "range": range}),
+                    location: json!({"uri": uri, "range": range}),
                     kind: 7,
                     flat,
                 });
@@ -622,38 +802,13 @@ impl Server {
         for document in self.documents.values() {
             diagnostics.entry(document.uri.clone()).or_default();
         }
-        match project::load(&self.root) {
+        match load_project_sources(&self.root, &self.documents) {
             Ok(package) => {
                 if control.observe(0).is_err() {
                     return None;
                 }
-                let mut files = package.sources;
-                let mut paths = package.physical_paths;
-                for file in &mut files {
-                    if let Some(document) = paths
-                        .get(&file.name)
-                        .and_then(|path| self.documents.get(&normalize_path(path)))
-                    {
-                        file.text = document.text.clone();
-                    }
-                }
-                for (path, document) in &self.documents {
-                    if paths.values().any(|loaded| normalize_path(loaded) == *path) {
-                        continue;
-                    }
-                    let Ok(relative) = path.strip_prefix(normalize_path(&self.root)) else {
-                        continue;
-                    };
-                    let name = relative.to_string_lossy().replace('\\', "/");
-                    if name.starts_with("src/") && name.ends_with(".qi") {
-                        paths.insert(name.clone(), path.clone());
-                        files.push(QiSourceFile {
-                            name,
-                            text: document.text.clone(),
-                        });
-                    }
-                }
-                files.sort_by(|left, right| left.name.cmp(&right.name));
+                let files = package.sources;
+                let paths = package.physical_paths;
                 if !self.index(&files, &paths, control) {
                     return None;
                 }
@@ -667,32 +822,47 @@ impl Server {
                     .copied()
                     .zip(files.iter().map(|file| SourcePositions::new(&file.text)))
                     .collect();
-                let (analysis, definitions) =
-                    analyze_with_definitions_controlled(&files, &ids, control);
-                self.definitions.clear();
-                for definition in definitions {
-                    let Some(source) = map.source(definition.occurrence.source_id()) else {
+                let (analysis, navigation) =
+                    analyze_with_navigation_controlled(&files, &ids, control);
+                if let Err(ControlledCompileError::Abort(_)) = &analysis {
+                    return None;
+                }
+                let valid = analysis.is_ok();
+                // Filesystem identities belong to source files, so resolve them
+                // once instead of performing I/O for each identifier binding.
+                let mut source_locations = HashMap::new();
+                for (file, id) in files.iter().zip(&ids) {
+                    if control.observe(1).is_err() {
+                        return None;
+                    }
+                    let Some(path) = paths.get(&file.name) else {
                         continue;
                     };
-                    let Some(target) = map.source(definition.declaration.source_id()) else {
-                        continue;
-                    };
-                    let (Some(source_path), Some(target_path)) =
-                        (paths.get(source.name()), paths.get(target.name()))
-                    else {
-                        continue;
-                    };
+                    let path = normalize_path(path);
                     let uri = self
                         .documents
-                        .get(&normalize_path(target_path))
+                        .get(&path)
                         .map(|document| document.uri.clone())
-                        .unwrap_or_else(|| file_uri(target_path));
+                        .unwrap_or_else(|| file_uri(&path));
+                    source_locations.insert(*id, (path, uri));
+                }
+                self.definitions.clear();
+                for definition in &navigation.definitions {
+                    if control.observe(1).is_err() {
+                        return None;
+                    }
+                    let (Some((source_path, _)), Some((_, uri))) = (
+                        source_locations.get(&definition.occurrence.source_id()),
+                        source_locations.get(&definition.declaration.source_id()),
+                    ) else {
+                        continue;
+                    };
                     let range = json!({
                         "start": positions[&definition.declaration.source_id()].position(definition.declaration.start() as usize),
                         "end": positions[&definition.declaration.source_id()].position(definition.declaration.end() as usize),
                     });
                     self.definitions
-                        .entry(normalize_path(source_path))
+                        .entry(source_path.clone())
                         .or_default()
                         .push(ResolvedDefinition {
                             start: definition.occurrence.start() as usize,
@@ -700,11 +870,11 @@ impl Server {
                             location: json!({"uri": uri, "range": range}),
                         });
                 }
-                if let Err(ControlledCompileError::Abort(_)) = &analysis {
-                    return None;
-                }
                 if let Err(ControlledCompileError::Diagnostics(errors)) = analysis {
                     for error in errors {
+                        if control.observe(1).is_err() {
+                            return None;
+                        }
                         let label = error
                             .labels()
                             .iter()
@@ -714,29 +884,33 @@ impl Server {
                             continue;
                         };
                         let span = label.span();
-                        let Some(source) = map.source(span.source_id()) else {
+                        let Some((_, uri)) = source_locations.get(&span.source_id()) else {
                             continue;
                         };
-                        let Some(path) = paths.get(source.name()) else {
-                            continue;
-                        };
-                        let normalized = normalize_path(path);
-                        let uri = self
-                            .documents
-                            .get(&normalized)
-                            .map(|document| document.uri.clone())
-                            .unwrap_or_else(|| file_uri(path));
-                        diagnostics.entry(uri).or_default().push(json!({
+                        diagnostics.entry(uri.clone()).or_default().push(json!({
                             "range": {"start": positions[&span.source_id()].position(span.start() as usize), "end": positions[&span.source_id()].position(span.end() as usize)},
                             "severity": 1, "source": "qi", "code": error.code(), "message": error.message(),
                         }));
                     }
                 }
+                drop(positions);
+                self.snapshot = Some(Arc::new(refactor::Snapshot::new(
+                    &self.root,
+                    files,
+                    ids,
+                    &paths,
+                    &self.documents,
+                    &package.manifests,
+                    navigation,
+                    valid,
+                    control,
+                )?));
             }
             Err(error) => {
                 self.symbols.clear();
                 self.contexts.clear();
                 self.definitions.clear();
+                self.snapshot = None;
                 for values in diagnostics.values_mut() {
                     values.push(json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "severity": 1, "source": "qi", "code": "QI0002", "message": error.render()}));
                 }
@@ -851,7 +1025,8 @@ impl Server {
             self.initialized = true;
             return Ok(
                 json!({"capabilities": {"positionEncoding": "utf-16", "textDocumentSync": {"openClose": true, "change": 1},
-                "completionProvider": {"triggerCharacters": ["."]}, "hoverProvider": true, "definitionProvider": true},
+                "completionProvider": {"triggerCharacters": ["."]}, "hoverProvider": true, "definitionProvider": true,
+                "referencesProvider": true, "renameProvider": {"prepareProvider": true}},
                 "serverInfo": {"name": "qi", "version": env!("CARGO_PKG_VERSION")}}),
             );
         }
@@ -1096,21 +1271,69 @@ fn response(
     let result = if server.analysis_failed
         && server.initialized
         && !server.shutdown
-        && matches!(
-            method,
-            "textDocument/completion" | "textDocument/hover" | "textDocument/definition"
-        ) {
+        && is_editor_query(method)
+    {
         Err((-32603, "editor analysis failed"))
     } else {
         server.request(method, params)
     };
-    let message = match result {
+    send_result(id, result, writer)
+}
+
+fn send_result(
+    id: &Value,
+    result: refactor::QueryResult,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    let mut message = match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err((code, detail)) => {
             json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": detail}})
         }
     };
+    if serde_json::to_vec(&message).map_or(true, |bytes| bytes.len() > MAX_BODY) {
+        message = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32803, "message": "editor result exceeds the response size limit"}});
+    }
     send(writer, &message)
+}
+
+fn is_refactoring_query(method: &str) -> bool {
+    matches!(
+        method,
+        "textDocument/references" | "textDocument/prepareRename" | "textDocument/rename"
+    )
+}
+
+fn is_editor_query(method: &str) -> bool {
+    is_refactoring_query(method)
+        || matches!(
+            method,
+            "textDocument/completion" | "textDocument/hover" | "textDocument/definition"
+        )
+}
+
+fn dispatch_queries(
+    server: &mut Server,
+    worker: &AnalysisWorker,
+    pending: &mut Vec<PendingQuery>,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    for mut query in std::mem::take(pending) {
+        if query.dispatched {
+            pending.push(query);
+        } else if is_refactoring_query(&query.method) {
+            match worker.query(server, &query) {
+                Ok(()) => {
+                    query.dispatched = true;
+                    pending.push(query);
+                }
+                Err(error) => send_result(&query.id, Err(error), writer)?,
+            }
+        } else {
+            response(server, &query.id, &query.method, &query.params, writer)?;
+        }
+    }
+    Ok(())
 }
 
 fn reject_queries(
@@ -1120,10 +1343,30 @@ fn reject_queries(
     writer: &mut impl Write,
 ) -> io::Result<()> {
     for query in pending.drain(..) {
+        query.cancelled.store(true, Ordering::Release);
         send(
             writer,
             &json!({"jsonrpc": "2.0", "id": query.id, "error": {"code": code, "message": detail}}),
         )?;
+    }
+    Ok(())
+}
+
+fn submit_analysis(
+    server: &mut Server,
+    worker: &AnalysisWorker,
+    pending: &mut Vec<PendingQuery>,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    if server.analysis_dirty {
+        server.analysis_dirty = false;
+        server.generation = server
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| protocol_error("analysis generation exhausted"))?;
+        server.analysis_failed = false;
+        reject_queries(pending, -32801, "document content changed", writer)?;
+        worker.submit(server);
     }
     Ok(())
 }
@@ -1148,8 +1391,27 @@ fn protocol_loop(
         })?;
     let worker = AnalysisWorker::new(server.root.clone(), sender)?;
     let mut pending: Vec<PendingQuery> = Vec::new();
+    let mut next_ticket = 0u64;
     while let Ok(event) = receiver.recv() {
         let body = match event {
+            Event::Query {
+                ticket,
+                generation,
+                result,
+            } => {
+                if generation == server.generation && !server.shutdown {
+                    if let Some(index) = pending.iter().position(|query| query.ticket == ticket) {
+                        let query = pending.remove(index);
+                        let refresh = matches!(&result, Err((-32801, _)));
+                        send_result(&query.id, result, writer)?;
+                        if refresh {
+                            server.analysis_dirty = true;
+                            submit_analysis(&mut server, &worker, &mut pending, writer)?;
+                        }
+                    }
+                }
+                continue;
+            }
             Event::Analysis { generation, result } => {
                 if generation != server.generation || server.shutdown {
                     continue;
@@ -1161,6 +1423,7 @@ fn protocol_loop(
                         server.symbols = analysis.symbols;
                         server.contexts = analysis.contexts;
                         server.definitions = analysis.definitions;
+                        server.snapshot = analysis.snapshot;
                         server.publish(analysis.diagnostics, writer)?;
                     }
                     Err(()) => {
@@ -1168,6 +1431,7 @@ fn protocol_loop(
                         server.symbols.clear();
                         server.contexts.clear();
                         server.definitions.clear();
+                        server.snapshot = None;
                         let diagnostics = server.documents.values().map(|document| (
                             document.uri.clone(), vec![json!({
                                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
@@ -1176,9 +1440,7 @@ fn protocol_loop(
                         server.publish(diagnostics, writer)?;
                     }
                 }
-                for query in pending.drain(..) {
-                    response(&mut server, &query.id, &query.method, &query.params, writer)?;
-                }
+                dispatch_queries(&mut server, &worker, &mut pending, writer)?;
                 continue;
             }
             Event::Input(frame) => match frame? {
@@ -1213,14 +1475,11 @@ fn protocol_loop(
                 )?;
                 continue;
             }
-            let query = matches!(
-                method,
-                "textDocument/completion" | "textDocument/hover" | "textDocument/definition"
-            );
+            let query = is_editor_query(method);
             if query
                 && server.initialized
                 && !server.shutdown
-                && server.analyzed_generation != server.generation
+                && (server.analyzed_generation != server.generation || is_refactoring_query(method))
             {
                 if server.selected(params).is_none() {
                     send(
@@ -1241,12 +1500,21 @@ fn protocol_loop(
                         &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "duplicate pending request id"}}),
                     )?;
                 } else {
+                    next_ticket = next_ticket
+                        .checked_add(1)
+                        .ok_or_else(|| protocol_error("editor query ticket exhausted"))?;
                     pending.push(PendingQuery {
+                        ticket: next_ticket,
                         id: id.clone(),
                         method: method.into(),
                         params: params.clone(),
                         bytes: body.len(),
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        dispatched: false,
                     });
+                    if server.analyzed_generation == server.generation {
+                        dispatch_queries(&mut server, &worker, &mut pending, writer)?;
+                    }
                 }
                 continue;
             }
@@ -1258,6 +1526,7 @@ fn protocol_loop(
         } else if method == "$/cancelRequest" {
             if let Some(index) = pending.iter().position(|query| query.id == params["id"]) {
                 let query = pending.remove(index);
+                query.cancelled.store(true, Ordering::Release);
                 send(
                     writer,
                     &json!({"jsonrpc": "2.0", "id": query.id, "error": {"code": -32800, "message": "request cancelled"}}),
@@ -1266,16 +1535,7 @@ fn protocol_loop(
         } else if let Some(status) = server.notify(method, params, writer)? {
             return Ok(status);
         }
-        if server.analysis_dirty {
-            server.analysis_dirty = false;
-            server.generation = server
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| protocol_error("analysis generation exhausted"))?;
-            server.analysis_failed = false;
-            reject_queries(&mut pending, -32801, "document content changed", writer)?;
-            worker.submit(&server);
-        }
+        submit_analysis(&mut server, &worker, &mut pending, writer)?;
     }
     Ok(if server.shutdown { 0 } else { 1 })
 }

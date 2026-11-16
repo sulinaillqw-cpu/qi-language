@@ -1,0 +1,104 @@
+name: Qi Android UI acceptance
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qi-android-ui-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+env:
+  RUSTUP_TOOLCHAIN: '1.95.0'
+  CARGO_TERM_COLOR: never
+  LYI_REPOSITORY: ${{ vars.LYI_REPOSITORY }}
+  LYI_REVISION: ${{ vars.LYI_REVISION }}
+  CI_SOURCE_PREFIX: source-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  android-ui:
+    name: API35 x86_64 complete 16-stage UI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out Qi
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ${{ env.CI_SOURCE_PREFIX }}/android/qi
+          persist-credentials: false
+
+      - name: Check out explicitly configured shared Lyi
+        if: env.LYI_REPOSITORY != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ vars.LYI_REPOSITORY }}
+          ref: ${{ vars.LYI_REVISION }}
+          path: ${{ env.CI_SOURCE_PREFIX }}/android/lianyi编程语言
+          token: ${{ secrets.LYI_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Verify shared snapshot and prepare sibling layout
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/scripts/ci-prepare-shared.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/target/verification/ci-prepare-android"
+
+      - name: Prepare official SDK and fixed Rust Android targets
+        shell: bash
+        working-directory: ${{ env.CI_SOURCE_PREFIX }}/android/qi
+        run: |
+          set -euo pipefail
+          mkdir -p target/verification/ci-android
+          python3 - <<'PY'
+          import json, os, platform
+          from pathlib import Path
+          data = {key: os.environ.get(key) for key in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_SHA', 'GITHUB_EVENT_NAME', 'ImageOS', 'ImageVersion', 'ANDROID_HOME', 'JAVA_HOME_17_X64')}
+          data['host'] = platform.platform()
+          Path('target/verification/ci-android/setup.json').write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+          PY
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          printf 'JAVA_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          manager = Path(os.environ['ANDROID_HOME']) / 'cmdline-tools/latest/bin/sdkmanager'
+          with Path('target/verification/ci-android/sdk-licenses.log').open('wb') as log:
+              subprocess.run([str(manager), '--licenses'], input=b'y\n' * 100, stdout=log, stderr=subprocess.STDOUT, check=True)
+          PY
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.3.13750724" "emulator" "system-images;android-35;google_apis;x86_64" > target/verification/ci-android/sdk-install.log 2>&1
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal > target/verification/ci-android/rust-install.log 2>&1
+          rustup target add --toolchain "$RUSTUP_TOOLCHAIN" aarch64-linux-android x86_64-linux-android >> target/verification/ci-android/rust-install.log 2>&1
+
+      - name: Enable hosted Linux KVM
+        shell: bash
+        working-directory: ${{ env.CI_SOURCE_PREFIX }}/android/qi
+        run: |
+          set -euo pipefail
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+          ls -l /dev/kvm > target/verification/ci-android/kvm.log
+
+      - name: Build both ABIs, boot API35 and run all 16 UI stages
+        shell: bash
+        working-directory: ${{ env.CI_SOURCE_PREFIX }}/android/qi
+        run: |
+          python3 scripts/ci-android.py --requirements-version 431 --sdk-root "$ANDROID_HOME" --java-home "$JAVA_HOME_17_X64" --output target/verification/ci-android/run
+
+      - name: Upload APK, original screenshots, SQLite and receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qi-android-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.CI_SOURCE_PREFIX }}/android/qi/target/verification/ci-android
+            ${{ env.CI_SOURCE_PREFIX }}/android/qi/target/verification/ci-prepare-android
+            !${{ env.CI_SOURCE_PREFIX }}/android/qi/target/verification/ci-android/native-build/**
+            !${{ env.CI_SOURCE_PREFIX }}/android/qi/target/verification/ci-android/run/android-project/**
+          if-no-files-found: error
+          retention-days: 14

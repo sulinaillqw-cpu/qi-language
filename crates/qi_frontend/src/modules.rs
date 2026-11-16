@@ -18,19 +18,42 @@ struct Namespace {
 pub(super) fn resolve_units(
     units: &[SourceUnit],
     observe: Option<&dyn Fn(u64) -> bool>,
+    definitions: Option<&DefinitionIndex>,
 ) -> Result<Option<Vec<SourceUnit>>, SemanticError> {
     let paths: Vec<_> = units
         .iter()
         .map(|unit| source_module(unit))
         .collect::<Result<_, _>>()?;
-    if units.iter().zip(&paths).all(|(unit, (_, package))| {
+    let flat = units.iter().zip(&paths).all(|(unit, (_, package))| {
         unit.module.is_none()
             && unit.imports.is_empty()
             && package.is_none()
             && !implicit_nested(unit)
-    }) {
+    });
+    if flat && definitions.is_none() {
         return Ok(None);
     }
+    let resolved = resolve_namespaces(units, paths, observe, definitions);
+    // Legacy compilation does not run the namespace rewrite. Optional editor
+    // recording can visit the same resolver without changing that compiler path
+    // or replacing its existing diagnostics.
+    if flat {
+        if resolved.is_err() {
+            if let Some(index) = definitions {
+                index.mark_incomplete();
+            }
+        }
+        return Ok(None);
+    }
+    resolved.map(Some)
+}
+
+fn resolve_namespaces(
+    units: &[SourceUnit],
+    paths: Vec<(String, Option<String>)>,
+    observe: Option<&dyn Fn(u64) -> bool>,
+    definitions: Option<&DefinitionIndex>,
+) -> Result<Vec<SourceUnit>, SemanticError> {
     let mut namespaces = Vec::new();
     let mut by_name = BTreeMap::new();
     let mut legacy = BTreeMap::new();
@@ -82,6 +105,9 @@ pub(super) fn resolve_units(
             } else {
                 format!("{name}.{short}")
             };
+            if let Some(definitions) = definitions {
+                definitions.declare(&canonical, span);
+            }
             if symbols
                 .insert(
                     short.clone(),
@@ -119,6 +145,7 @@ pub(super) fn resolve_units(
     for (index, unit) in resolved.iter_mut().enumerate() {
         let namespace = &namespaces[index];
         let mut imports = BTreeMap::new();
+        let mut aliases = BTreeMap::new();
         for import in &unit.imports {
             observe_semantic(observe, import.span)?;
             let relative = namespace
@@ -149,31 +176,39 @@ pub(super) fn resolve_units(
                     import.span,
                 ));
             }
+            if let Some(span) = definitions.and_then(|index| index.import(import.span)) {
+                aliases.insert(import.alias.clone(), span);
+            }
         }
         let mut resolver = Resolver {
             namespace,
             namespaces: &namespaces,
             imports,
+            aliases,
             legacy: &legacy,
             observe,
+            definitions,
             type_params: std::collections::HashSet::new(),
+            type_definitions: None,
             local_names: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         for declaration in &mut unit.types {
-            resolver.type_params = declaration
-                .type_params
-                .iter()
-                .map(|parameter| parameter.name.clone())
-                .collect();
+            resolver.set_type_parameters(&declaration.type_params);
             declaration.name = namespace.symbols[&declaration.name].canonical.clone();
             match &mut declaration.kind {
                 TypeDeclKind::Struct(fields) => {
                     for field in fields {
+                        if let Some(index) = definitions {
+                            index.member_declaration(field.span);
+                        }
                         resolver.ty(&mut field.ty)?;
                     }
                 }
                 TypeDeclKind::Enum(variants) => {
                     for variant in variants {
+                        if let Some(index) = definitions {
+                            index.member_declaration(variant.span);
+                        }
                         for ty in &mut variant.payloads {
                             resolver.ty(ty)?;
                         }
@@ -183,11 +218,7 @@ pub(super) fn resolve_units(
         }
         for function in &mut unit.functions {
             resolver.local_names.borrow_mut().clear();
-            resolver.type_params = function
-                .type_params
-                .iter()
-                .map(|parameter| parameter.name.clone())
-                .collect();
+            resolver.set_type_parameters(&function.type_params);
             function.name = namespace.symbols[&function.name].canonical.clone();
             for parameter in &mut function.params {
                 resolver.ty(&mut parameter.ty)?;
@@ -208,7 +239,7 @@ pub(super) fn resolve_units(
             });
         }
     }
-    Ok(Some(resolved))
+    Ok(resolved)
 }
 
 fn source_module(unit: &SourceUnit) -> Result<(String, Option<String>), SemanticError> {
@@ -285,13 +316,50 @@ struct Resolver<'a> {
     namespace: &'a Namespace,
     namespaces: &'a [Namespace],
     imports: BTreeMap<String, usize>,
+    aliases: BTreeMap<String, Span>,
     legacy: &'a BTreeMap<String, (String, bool)>,
     observe: Option<&'a dyn Fn(u64) -> bool>,
+    definitions: Option<&'a DefinitionIndex>,
     type_params: std::collections::HashSet<String>,
+    type_definitions: Option<HashMap<String, Span>>,
     local_names: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
 impl Resolver<'_> {
+    fn set_type_parameters(&mut self, parameters: &[TypeParam]) {
+        self.type_params = parameters
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .collect();
+        self.type_definitions = self.definitions.map(|index| {
+            parameters
+                .iter()
+                .map(|parameter| {
+                    index.record(parameter.span, parameter.span);
+                    (parameter.name.clone(), parameter.span)
+                })
+                .collect()
+        });
+    }
+
+    fn record_name(&self, original: &str, canonical: &str, span: Span) {
+        if let Some(index) = self.definitions {
+            index.named(canonical, span);
+            if let Some((alias, member)) = original.split_once('.') {
+                let uses_alias = self.imports.get(alias).is_some_and(|namespace| {
+                    self.namespaces[*namespace].symbols.contains_key(member)
+                });
+                if uses_alias {
+                    if let (Some(declaration), Some(token)) =
+                        (self.aliases.get(alias), index.identifier(span, false))
+                    {
+                        index.record(token, *declaration);
+                    }
+                }
+            }
+        }
+    }
+
     fn name(&self, name: &mut String, span: Span, require_type: bool) -> Result<(), SemanticError> {
         observe_semantic(self.observe, span)?;
         if !require_type
@@ -300,9 +368,17 @@ impl Resolver<'_> {
                 .borrow()
                 .contains(name.split('.').next().unwrap_or(name))
         {
+            if let Some(index) = self.definitions {
+                index.call_members(span);
+            }
             return Ok(());
         }
         if require_type && self.type_params.contains(name.as_str()) {
+            if let (Some(index), Some(parameters)) = (self.definitions, &self.type_definitions) {
+                if let Some(declaration) = parameters.get(name.as_str()) {
+                    index.record(span, *declaration);
+                }
+            }
             return Ok(());
         }
         let symbol = if let Some((prefix, member)) = name.split_once('.') {
@@ -322,6 +398,7 @@ impl Resolver<'_> {
             if require_type && !*is_type {
                 return Err(semantic("QI4101", format!("`{name}` is not a type"), span));
             }
+            self.record_name(name, canonical, span);
             *name = canonical.clone();
             return Ok(());
         } else if is_reserved_name(name) || is_scalar_type_name(name) {
@@ -344,6 +421,7 @@ impl Resolver<'_> {
                 span,
             ));
         }
+        self.record_name(name, &symbol.canonical, span);
         *name = symbol.canonical.clone();
         Ok(())
     }
@@ -446,9 +524,13 @@ impl Resolver<'_> {
                             ty_span,
                             type_args,
                             bindings,
+                            variant_span,
                             ..
                         } = &mut arm.pattern
                         {
+                            if let Some(index) = self.definitions {
+                                index.member(*variant_span);
+                            }
                             self.name(ty, *ty_span, true)?;
                             for argument in type_args {
                                 self.ty(argument)?;
@@ -537,24 +619,37 @@ impl Resolver<'_> {
                 fields,
             } => {
                 self.name(name, *name_span, true)?;
-                for (_, _, value) in fields {
+                for (_, span, value) in fields {
+                    if let Some(index) = self.definitions {
+                        index.member(*span);
+                    }
                     self.expression(value, depth + 1)?;
                 }
             }
             ExprKind::EnumConstruct {
                 name,
                 name_span,
+                variant_span,
                 payloads,
                 ..
             } => {
                 self.name(name, *name_span, true)?;
+                if let Some(index) = self.definitions {
+                    index.member(*variant_span);
+                }
                 for value in payloads.iter_mut().flatten() {
                     self.expression(value, depth + 1)?;
                 }
             }
-            ExprKind::Unary { expr, .. } | ExprKind::FieldRead { value: expr, .. } => {
-                self.expression(expr, depth + 1)?
+            ExprKind::FieldRead {
+                value, field_span, ..
+            } => {
+                if let Some(index) = self.definitions {
+                    index.member(*field_span);
+                }
+                self.expression(value, depth + 1)?;
             }
+            ExprKind::Unary { expr, .. } => self.expression(expr, depth + 1)?,
             ExprKind::Binary { left, right, .. } => {
                 self.expression(left, depth + 1)?;
                 self.expression(right, depth + 1)?;

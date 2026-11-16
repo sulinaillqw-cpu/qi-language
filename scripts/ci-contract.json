@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "requirements_version": 424,
-  "minimum_total_passed": 378,
-  "editor_protocol_minimum_passed": 2,
+  "requirements_version": 431,
+  "minimum_total_passed": 401,
+  "editor_protocol_minimum_passed": 3,
   "shared_vm": {
     "name": "lyi_vm",
     "host_test_scope": "Shared checked execution and text scan limits",
@@ -119,7 +119,7 @@
       "targets": [
         {
           "name": "bin",
-          "minimum_passed": 1
+          "minimum_passed": 6
         },
         {
           "name": "test:aggregate_cli",
@@ -139,7 +139,7 @@
         },
         {
           "name": "test:remote_dependency_cli",
-          "minimum_passed": 8
+          "minimum_passed": 17
         },
         {
           "name": "test:function_values_cli",
@@ -151,7 +151,7 @@
         },
         {
           "name": "test:lsp_cli",
-          "minimum_passed": 12
+          "minimum_passed": 19
         },
         {
           "name": "test:toolchain_cli",
@@ -202,7 +202,7 @@
         },
         {
           "name": "test:navigation",
-          "minimum_passed": 4
+          "minimum_passed": 6
         },
         {
           "name": "test:list_frontend",

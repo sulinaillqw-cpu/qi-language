@@ -10,6 +10,8 @@ use ring::{
 
 use super::*;
 
+pub(super) mod keyring;
+
 const SIGNATURE_FILE: &str = "bundle-signature.json";
 const DOMAIN: &[u8] = b"Qi signed dependency bundle\0v1\0Ed25519\0";
 const MAX_METADATA: usize = 4 * MAX_TEXT;
@@ -259,10 +261,15 @@ pub(super) fn verify_graph(
     public: &Path,
     graph: &LockedGraph,
 ) -> Result<(), CliError> {
-    let entries = parse_manifest(
+    verify_graph_data(
         &bytes(&bundle.join(SIGNATURE_FILE), MAX_METADATA)?,
         &key_bytes(public)?,
-    )?;
+        graph,
+    )
+}
+
+fn verify_graph_data(metadata: &[u8], public: &[u8], graph: &LockedGraph) -> Result<(), CliError> {
+    let entries = parse_manifest(metadata, public)?;
     // These are the exact bytes consumed by install_prepared, not fresh reads of
     // an untrusted directory that may have changed after signature verification.
     let mut consumed = BTreeMap::from([("qi.lock".to_owned(), graph.text.as_bytes())]);
@@ -294,6 +301,74 @@ pub(super) fn verify_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+
+    struct HttpFixture {
+        stop: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl HttpFixture {
+        fn serve(listener: TcpListener, files: BTreeMap<String, Vec<u8>>) -> Self {
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = Arc::clone(&stop);
+            let worker = thread::spawn(move || {
+                while !worker_stop.load(Ordering::Relaxed) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("HTTP fixture accept: {error}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        let mut block = [0; 1024];
+                        let count = stream.read(&mut block).unwrap();
+                        assert!(count > 0 && request.len() + count <= 16_384);
+                        request.extend_from_slice(&block[..count]);
+                    }
+                    let request = std::str::from_utf8(&request).unwrap();
+                    let path = request
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .trim_start_matches('/');
+                    let data = files
+                        .get(path)
+                        .unwrap_or_else(|| panic!("unexpected request {path}"));
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    )
+                    .unwrap();
+                    stream.write_all(data).unwrap();
+                }
+            });
+            Self {
+                stop,
+                worker: Some(worker),
+            }
+        }
+    }
+
+    impl Drop for HttpFixture {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.worker.take().unwrap().join().unwrap();
+        }
+    }
 
     struct Fixture {
         root: PathBuf,
@@ -382,6 +457,125 @@ mod tests {
         let source = &installed.contents["math"]["src/lib.qi"];
         assert!(std::str::from_utf8(source).unwrap().contains("return 42"));
         assert!(!std::str::from_utf8(source).unwrap().contains("return 99"));
+    }
+
+    fn online_install_retains_authenticated_snapshot(root_trust: bool) {
+        let fixture = Fixture::new();
+        let manifest = b"[project]\nname=\"consumer\"\n[dependencies]\nmath={registry=\"catalog\",version=\"^1\"}\n";
+        fs::write(fixture.root.join("qi.toml"), manifest).unwrap();
+        let signed_lock = fixture.bundle("bundle", 42, manifest);
+        let unsigned_lock = fixture.bundle("replacement", 99, manifest);
+        let bundle = fixture.root.join("bundle");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (private, public) = if root_trust {
+            let publisher = fixture.root.join("publisher");
+            keyring::dispatch(&[
+                "init".into(),
+                "--dir".into(),
+                publisher.to_string_lossy().into_owned(),
+                "--source".into(),
+                url.clone(),
+            ])
+            .unwrap_or_else(|error| panic!("{}", error.render()));
+            keyring::dispatch(&[
+                "export".into(),
+                "--dir".into(),
+                publisher.to_string_lossy().into_owned(),
+                "--out".into(),
+                bundle
+                    .join(keyring::KEYRING_FILE)
+                    .to_string_lossy()
+                    .into_owned(),
+            ])
+            .unwrap_or_else(|error| panic!("{}", error.render()));
+            let metadata: Value =
+                serde_json::from_slice(&fs::read(bundle.join(keyring::KEYRING_FILE)).unwrap())
+                    .unwrap();
+            let active = decode_hex(metadata["active_key"].as_str().unwrap(), 32)
+                .unwrap_or_else(|error| panic!("{}", error.render()));
+            (
+                publisher.join(format!("signer-{}.pk8", fingerprint(&active))),
+                publisher.join("root.pub"),
+            )
+        } else {
+            let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+            let pair = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let private = fixture.root.join("private.pk8");
+            let public = fixture.root.join("trusted.pub");
+            fs::write(&private, pkcs8.as_ref()).unwrap();
+            fs::write(&public, pair.public_key().as_ref()).unwrap();
+            (private, public)
+        };
+        sign_bundle(&bundle, &private).unwrap_or_else(|error| panic!("{}", error.render()));
+        let metadata = fs::read(bundle.join(SIGNATURE_FILE)).unwrap();
+        let signing_key =
+            signature::Ed25519KeyPair::from_pkcs8(&fs::read(&private).unwrap()).unwrap();
+        let entries = parse_manifest(&metadata, signing_key.public_key().as_ref())
+            .unwrap_or_else(|error| panic!("{}", error.render()));
+        let mut files: BTreeMap<String, Vec<u8>> = entries
+            .into_iter()
+            .map(|entry| {
+                let data = fs::read(bundle.join(&entry.path)).unwrap();
+                (entry.path, data)
+            })
+            .collect();
+        files.insert(SIGNATURE_FILE.into(), metadata);
+        if root_trust {
+            files.insert(
+                keyring::KEYRING_FILE.into(),
+                fs::read(bundle.join(keyring::KEYRING_FILE)).unwrap(),
+            );
+        }
+        let _server = HttpFixture::serve(listener, files);
+        let deadline = Instant::now() + DOWNLOAD_DEADLINE;
+        let authentication =
+            Authentication::online(&fixture.root, &url, &public, false, root_trust, deadline)
+                .unwrap_or_else(|error| panic!("{}", error.render()));
+        let downloaded = download(&authentication, &fixture.root, manifest, deadline)
+            .unwrap_or_else(|error| panic!("{}", error.render()));
+        let stage = downloaded.stage.clone();
+
+        // Replace all downloaded lock/package bytes after the real online
+        // authentication boundary, keeping a valid but unsigned alternative.
+        fs::rename(&stage, fixture.root.join("old-download")).unwrap();
+        fs::rename(fixture.root.join("replacement"), &stage).unwrap();
+        assert!(validate_lock(manifest, &unsigned_lock, &stage.join("packages")).is_ok());
+        assert!(!stage.join(SIGNATURE_FILE).exists());
+        if root_trust {
+            let competing = keyring::Session::offline(&fixture.root, &url, &public, &bundle);
+            assert!(competing.err().unwrap().render().contains("busy"));
+        }
+        install_downloaded(&fixture.root, downloaded)
+            .unwrap_or_else(|error| panic!("{}", error.render()));
+        assert!(!stage.exists());
+        assert_eq!(fs::read(fixture.root.join("qi.lock")).unwrap(), signed_lock);
+        assert_ne!(signed_lock, unsigned_lock);
+        let installed = load_lock(&fixture.root)
+            .unwrap_or_else(|error| panic!("{}", error.render()))
+            .unwrap();
+        let source = std::str::from_utf8(&installed.contents["math"]["src/lib.qi"]).unwrap();
+        assert!(source.contains("return 42"));
+        assert!(!source.contains("return 99"));
+        if root_trust {
+            let competing = keyring::Session::offline(&fixture.root, &url, &public, &bundle);
+            assert!(competing.err().unwrap().render().contains("busy"));
+        }
+        drop(authentication);
+        if root_trust {
+            keyring::Session::offline(&fixture.root, &url, &public, &bundle)
+                .unwrap_or_else(|error| panic!("{}", error.render()));
+        }
+    }
+
+    #[test]
+    fn signed_online_install_consumes_verified_snapshot_after_download_replacement() {
+        online_install_retains_authenticated_snapshot(false);
+    }
+
+    #[test]
+    fn root_trusted_online_install_consumes_verified_snapshot_and_holds_session() {
+        online_install_retains_authenticated_snapshot(true);
     }
 }
 
@@ -500,24 +694,26 @@ fn cleanup(stage: &Path, parent: &Path) {
     }
 }
 
+struct DownloadedBundle {
+    stage: PathBuf,
+    prepared: OfflineInstall,
+}
+
 fn download(
-    url: &str,
-    public: &Path,
+    authentication: &Authentication,
     parent: &Path,
     original: &[u8],
-    allow_http: bool,
-) -> Result<PathBuf, CliError> {
-    let base = base_url(url, allow_http)?;
-    let public = key_bytes(public)?;
-    let deadline = Instant::now() + DOWNLOAD_DEADLINE;
-    let metadata = get(&base, SIGNATURE_FILE, MAX_METADATA, deadline)?;
+    deadline: Instant,
+) -> Result<DownloadedBundle, CliError> {
+    let base = &authentication.base;
+    let metadata = get(base, SIGNATURE_FILE, MAX_METADATA, deadline)?;
     // An untrusted server cannot choose files until its manifest authenticates.
-    let entries = parse_manifest(&metadata, &public)?;
+    let entries = parse_manifest(&metadata, &authentication.public)?;
     let stage = unique(parent, ".qi-download");
     fs::create_dir(&stage).map_err(|error| io_error(&stage, error))?;
-    let result: Result<(), CliError> = (|| {
+    let result: Result<OfflineInstall, CliError> = (|| {
         for entry in &entries {
-            let data = get(&base, &entry.path, entry.bytes, deadline)?;
+            let data = get(base, &entry.path, entry.bytes, deadline)?;
             if data.len() != entry.bytes || fingerprint(&data) != entry.sha256 {
                 return Err(signature_error(format!(
                     "downloaded size/SHA256 mismatch for `{}`",
@@ -529,15 +725,61 @@ fn download(
             fs::write(&path, data).map_err(|error| io_error(&path, error))?;
         }
         let lock = bytes(&stage.join("qi.lock"), MAX_TEXT)?;
-        validate_lock(original, &lock, &stage.join("packages"))?;
-        fs::write(stage.join(SIGNATURE_FILE), metadata).map_err(|error| io_error(&stage, error))?;
-        Ok(())
+        let graph = validate_lock(original, &lock, &stage.join("packages"))?;
+        // Bind the actual installation snapshot to the authenticated metadata
+        // retained from the response. Neither metadata nor package files are
+        // read from this mutable directory again when installing.
+        verify_graph_data(&metadata, &authentication.public, &graph)?;
+        fs::write(stage.join(SIGNATURE_FILE), &metadata)
+            .map_err(|error| io_error(&stage, error))?;
+        if let Some(session) = &authentication.session {
+            fs::write(stage.join(keyring::KEYRING_FILE), &session.metadata)
+                .map_err(|error| io_error(&stage, error))?;
+        }
+        Ok(OfflineInstall {
+            original_manifest: original.to_vec(),
+            graph,
+        })
     })();
-    if let Err(error) = result {
-        cleanup(&stage, parent);
-        return Err(error);
+    match result {
+        Ok(prepared) => Ok(DownloadedBundle { stage, prepared }),
+        Err(error) => {
+            cleanup(&stage, parent);
+            Err(error)
+        }
     }
-    Ok(stage)
+}
+
+struct Authentication {
+    base: String,
+    public: Vec<u8>,
+    session: Option<keyring::Session>,
+}
+
+impl Authentication {
+    fn online(
+        root: &Path,
+        url: &str,
+        public: &Path,
+        allow_http: bool,
+        root_trust: bool,
+        deadline: Instant,
+    ) -> Result<Self, CliError> {
+        if root_trust {
+            let session = keyring::Session::online(root, url, public, allow_http, deadline)?;
+            Ok(Self {
+                base: session.source.clone(),
+                public: session.active_key()?.to_vec(),
+                session: Some(session),
+            })
+        } else {
+            Ok(Self {
+                base: base_url(url, allow_http)?,
+                public: key_bytes(public)?,
+                session: None,
+            })
+        }
+    }
 }
 
 pub(super) fn fetch(
@@ -545,6 +787,7 @@ pub(super) fn fetch(
     public: &Path,
     destination: &Path,
     allow_http: bool,
+    root_trust: bool,
 ) -> Result<String, CliError> {
     if fs::symlink_metadata(destination).is_ok() {
         return Err(signature_error("fetch destination already exists"));
@@ -557,7 +800,10 @@ pub(super) fn fetch(
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
     let parent = fs::canonicalize(parent).map_err(|error| io_error(parent, error))?;
-    let stage = download(url, public, &parent, &original, allow_http)?;
+    let deadline = Instant::now() + DOWNLOAD_DEADLINE;
+    let authentication =
+        Authentication::online(&root, url, public, allow_http, root_trust, deadline)?;
+    let DownloadedBundle { stage, .. } = download(&authentication, &parent, &original, deadline)?;
     let result: Result<(), CliError> = (|| {
         if bytes(&root.join("qi.toml"), MAX_TEXT)? != original {
             return Err(signature_error("root manifest changed during download"));
@@ -575,17 +821,47 @@ pub(super) fn fetch(
     ))
 }
 
-pub(super) fn install(url: &str, public: &Path, allow_http: bool) -> Result<String, CliError> {
+pub(super) fn install(
+    url: &str,
+    public: &Path,
+    allow_http: bool,
+    root_trust: bool,
+) -> Result<String, CliError> {
     let root = fs::canonicalize(".").map_err(|error| io_error(Path::new("."), error))?;
     let original = bytes(&root.join("qi.toml"), MAX_TEXT)?;
     // Downloads stage beside the project, before any formal cache/lock writes.
-    let stage = download(url, public, &root, &original, allow_http)?;
+    let deadline = Instant::now() + DOWNLOAD_DEADLINE;
+    let authentication =
+        Authentication::online(&root, url, public, allow_http, root_trust, deadline)?;
+    let downloaded = download(&authentication, &root, &original, deadline)?;
+    let result = install_downloaded(&root, downloaded);
+    // Keep the per-source Session lock through cache/lock publication and
+    // cleanup, so another operation cannot supersede its trust decision.
+    drop(authentication);
+    result
+}
+
+fn install_downloaded(root: &Path, downloaded: DownloadedBundle) -> Result<String, CliError> {
+    let DownloadedBundle { stage, prepared } = downloaded;
     let result = (|| {
-        if bytes(&root.join("qi.toml"), MAX_TEXT)? != original {
+        if bytes(&root.join("qi.toml"), MAX_TEXT)? != prepared.original_manifest {
             return Err(signature_error("root manifest changed during download"));
         }
-        install_offline(&stage)
+        install_prepared(root, prepared)
     })();
-    cleanup(&stage, &root);
+    cleanup(&stage, root);
     result.map(|_| "Downloaded, verified and installed signed dependencies".into())
+}
+
+pub(super) fn install_root_offline(
+    bundle: &Path,
+    public: &Path,
+    source: &str,
+) -> Result<String, CliError> {
+    let root = fs::canonicalize(".").map_err(|error| io_error(Path::new("."), error))?;
+    let session = keyring::Session::offline(&root, source, public, bundle)?;
+    let prepared = prepare_offline(&root, bundle)?;
+    let metadata = bytes(&bundle.join(SIGNATURE_FILE), MAX_METADATA)?;
+    verify_graph_data(&metadata, session.active_key()?, &prepared.graph)?;
+    install_prepared(&root, prepared)
 }

@@ -29,7 +29,7 @@ use ast::SourceUnit;
 use lexer::LexError;
 use parser::ParseError;
 use sema::SemanticError;
-pub use sema::SourceDefinition;
+pub use sema::{SourceDefinition, SourceImportAlias, SourceNavigation};
 
 /// One input source file, in project-relative path form (`src/main.qi`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,14 +176,27 @@ pub fn analyze_with_definitions_controlled(
     Result<(lyi_hir::TypedProgram, usize), ControlledCompileError>,
     Vec<SourceDefinition>,
 ) {
+    let (result, navigation) = analyze_with_navigation_controlled(files, source_ids, control);
+    (result, navigation.definitions)
+}
+
+/// Checked source bindings and import-alias metadata for editor refactorings.
+pub fn analyze_with_navigation_controlled(
+    files: &[QiSourceFile],
+    source_ids: &[SourceId],
+    control: &dyn CompileControl,
+) -> (
+    Result<(lyi_hir::TypedProgram, usize), ControlledCompileError>,
+    SourceNavigation,
+) {
     let definitions = sema::DefinitionIndex::default();
     let result = with_compile_control(control, |observe| {
         analyze_profile_indexed(files, source_ids, false, Some(observe), Some(&definitions))
     });
     if matches!(result, Err(ControlledCompileError::Abort(_))) {
-        return (result, Vec::new());
+        return (result, SourceNavigation::default());
     }
-    (result, definitions.into_definitions())
+    (result, definitions.into_navigation())
 }
 
 /// Explicit application profile: same-schema system prelude and app_main entry.

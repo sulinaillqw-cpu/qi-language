@@ -14,6 +14,7 @@ class QiClient {
         this.open = new Set();
         this.buffer = Buffer.alloc(0);
         this.sequence = 0;
+        this.revision = 0;
         this.disposed = false;
     }
 
@@ -70,6 +71,7 @@ class QiClient {
             const uri = params?.textDocument?.uri;
             const requestedDocument = vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri);
             const requestedVersion = requestedDocument?.version;
+            const snapshotRevision = ["textDocument/references", "textDocument/prepareRename", "textDocument/rename"].includes(method) ? this.revision : undefined;
             const timer = setTimeout(() => {
                 this.pending.delete(id);
                 cancellation?.dispose();
@@ -86,8 +88,10 @@ class QiClient {
             this.pending.set(id, {
                 resolve: (value) => {
                     const current = vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri);
-                    finish(resolve, requestedVersion !== undefined &&
-                        (!this.open.has(uri) || current?.version !== requestedVersion) ? null : value);
+                    const stale = (requestedVersion !== undefined &&
+                        (!this.open.has(uri) || current?.version !== requestedVersion)) ||
+                        (snapshotRevision !== undefined && snapshotRevision !== this.revision);
+                    finish(resolve, stale ? null : value);
                 },
                 reject: (error) => finish(reject, error),
             });
@@ -159,17 +163,20 @@ class QiClient {
         if (this.open.has(uri)) return;
         this.notify("textDocument/didOpen", { textDocument: { uri, languageId: "qi", version: document.version, text: document.getText() } });
         this.open.add(uri);
+        this.revision++;
     }
 
     didChange(document) {
         if (document.languageId !== "qi" || document.uri.scheme !== "file") return;
         if (!this.open.has(document.uri.toString())) { this.didOpen(document); return; }
         this.notify("textDocument/didChange", { textDocument: { uri: document.uri.toString(), version: document.version }, contentChanges: [{ text: document.getText() }] });
+        this.revision++;
     }
 
     didClose(document) {
         const uri = document.uri.toString();
         if (!this.open.delete(uri)) return;
+        this.revision++;
         this.notify("textDocument/didClose", { textDocument: { uri } });
         this.diagnostics.delete(document.uri);
     }
@@ -192,6 +199,20 @@ class QiClient {
 
 function toRange(range) {
     return new vscode.Range(range.start.line, range.start.character, range.end.line, range.end.character);
+}
+
+function toWorkspaceEdit(result) {
+    if (!result?.documentChanges) return undefined;
+    const edit = new vscode.WorkspaceEdit();
+    for (const change of result.documentChanges) {
+        const uri = vscode.Uri.parse(change.textDocument.uri);
+        const document = vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri.toString());
+        if (change.textDocument.version === null ? document !== undefined : document?.version !== change.textDocument.version) {
+            return undefined;
+        }
+        edit.set(uri, change.edits.map((item) => new vscode.TextEdit(toRange(item.range), item.newText)));
+    }
+    return edit;
 }
 
 function activate(context) {
@@ -269,6 +290,29 @@ function activate(context) {
                 const result = await active.request("textDocument/definition", params(document, position), token);
                 return result?.map((location) => new vscode.Location(vscode.Uri.parse(location.uri), toRange(location.range)));
             });
+        },
+    }));
+    context.subscriptions.push(vscode.languages.registerReferenceProvider(selector, {
+        provideReferences(document, position, context, token) {
+            return withClient(async (active) => {
+                const result = await active.request("textDocument/references", {
+                    ...params(document, position), context: { includeDeclaration: context.includeDeclaration },
+                }, token);
+                return result?.map((location) => new vscode.Location(vscode.Uri.parse(location.uri), toRange(location.range)));
+            });
+        },
+    }));
+    context.subscriptions.push(vscode.languages.registerRenameProvider(selector, {
+        prepareRename(document, position, token) {
+            return withClient(async (active) => {
+                const result = await active.request("textDocument/prepareRename", params(document, position), token);
+                return result ? { range: toRange(result.range), placeholder: result.placeholder } : undefined;
+            });
+        },
+        provideRenameEdits(document, position, newName, token) {
+            return withClient(async (active) => toWorkspaceEdit(await active.request("textDocument/rename", {
+                ...params(document, position), newName,
+            }, token)));
         },
     }));
     restart();

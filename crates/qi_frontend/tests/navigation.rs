@@ -261,3 +261,52 @@ fn forbidden_shadowing_has_a_diagnostic_and_keeps_only_observed_valid_bindings()
         .iter()
         .any(|entry| entry.declaration == Span::new(id, rejected, rejected + 5)));
 }
+
+#[test]
+fn module_members_aliases_and_variants_keep_distinct_source_identities() {
+    let model = "module geometry\nstruct Item { value: Int }\nenum Choice { Some(Int)\nNone }\nfun make(value: Int) -> Item { return Item(value: value) }\n";
+    let main = "module app\nimport geometry as geo\nfun main() {\nlet item = geo.make(3)\nprintln(item.value)\nmatch geo.Choice::Some(2) {\ngeo.Choice::Some(payload) => { println(payload) }\ngeo.Choice::None => { println(0) }\n}\n}\n";
+    let definitions = indexed(&[("src/model.qi", model), ("src/main.qi", main)]);
+    let resolves = |occurrence: &str, token: &str, declaration: &str, target: &str, source: u32| {
+        let occurrence = span(main, occurrence, token);
+        let declaration = span(target, declaration, token);
+        assert!(
+            definitions.iter().any(|definition| {
+                definition.occurrence.source_id() == lyi_diagnostics::SourceId::new(1)
+                    && (definition.occurrence.start(), definition.occurrence.end()) == occurrence
+                    && definition.declaration.source_id() == lyi_diagnostics::SourceId::new(source)
+                    && (definition.declaration.start(), definition.declaration.end()) == declaration
+            }),
+            "missing binding for {occurrence:?}"
+        );
+    };
+    resolves("geo.make(3)", "make", "fun make", model, 0);
+    resolves("geo.make(3)", "geo", "as geo", main, 1);
+    resolves("item.value)", "value", "Item { value", model, 0);
+    resolves("geo.Choice::Some(2)", "Choice", "enum Choice", model, 0);
+    resolves("geo.Choice::Some(2)", "Some", "Choice { Some", model, 0);
+    resolves(
+        "geo.Choice::Some(payload)",
+        "Some",
+        "Choice { Some",
+        model,
+        0,
+    );
+}
+
+#[test]
+fn generic_names_and_template_type_parameters_are_recorded_before_specialization() {
+    let source = "struct Box<T> { value: T }\nfun identity<U>(value: U) -> U { return value }\nfun main() {\nlet box = Box<Int>(value: identity<Int>(3))\nprintln(box.value)\n}\n";
+    let definitions = indexed(&[("src/main.qi", source)]);
+    assert_resolution(&definitions, source, "Box<Int>", "struct Box", "Box");
+    assert_resolution(
+        &definitions,
+        source,
+        "identity<Int>",
+        "fun identity",
+        "identity",
+    );
+    assert_resolution(&definitions, source, "value: T", "Box<T>", "T");
+    assert_resolution(&definitions, source, "value: U", "identity<U>", "U");
+    assert_resolution(&definitions, source, "-> U", "identity<U>", "U");
+}

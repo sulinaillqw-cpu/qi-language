@@ -2,7 +2,7 @@
 name = "qi_cli"
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.89"
 publish = false
 description = "Qi Language projects, checked artifacts, tests and standalone packages"
 

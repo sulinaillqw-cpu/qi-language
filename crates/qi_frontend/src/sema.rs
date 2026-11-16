@@ -40,7 +40,7 @@ mod navigation;
 #[path = "operators.rs"]
 mod operators;
 pub(crate) use navigation::DefinitionIndex;
-pub use navigation::SourceDefinition;
+pub use navigation::{SourceDefinition, SourceImportAlias, SourceNavigation};
 
 /// Semantic failure converted later into one rendered diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,7 +169,8 @@ fn analyze_units_profile(
     observe: Option<&dyn Fn(u64) -> bool>,
     definitions: Option<&DefinitionIndex>,
 ) -> Result<TypedProgram, Vec<SemanticError>> {
-    let normalized = modules::resolve_units(units, observe).map_err(|error| vec![error])?;
+    let normalized =
+        modules::resolve_units(units, observe, definitions).map_err(|error| vec![error])?;
     let units = normalized.as_deref().unwrap_or(units);
     let specialized = generics::specialize_units(units, observe).map_err(|error| vec![error])?;
     let units = specialized.as_deref().unwrap_or(units);
@@ -899,6 +900,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     variant_span,
                 )
             })?;
+        self.record_variant(&declaration.name, variant, variant_span);
         if member.payloads.is_empty() != payloads.is_none()
             || member.payloads.len() != payloads.map_or(0, <[Expr]>::len)
         {
@@ -1017,6 +1019,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                                 *variant_span,
                             )
                         })?;
+                    self.record_variant(&declaration.name, variant, *variant_span);
                     if covered[index] {
                         return Err(semantic("QI4104", "duplicate match variant", *variant_span));
                     }

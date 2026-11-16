@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -20,11 +21,28 @@ PACKAGE = "dev.qi.inspection"
 ACTIVITY = PACKAGE + "/.MainActivity"
 
 
+def default_sdk_root(project: Path) -> Path:
+    configured = os.environ.get("QI_ANDROID_SDK_ROOT")
+    local = project / "target/android-toolchain/sdk"
+    if configured:
+        return Path(configured)
+    if local.is_dir():
+        return local
+    return Path(os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME") or local)
+
+
+def sdk_tool(sdk: Path, directory: str, name: str) -> Path:
+    suffix = ".exe" if os.name == "nt" else ""
+    return sdk / directory / (name + suffix)
+
+
 class AndroidSmoke:
-    def __init__(self, project: Path, output: Path, device: str = DEVICE, adb: Path | None = None) -> None:
+    def __init__(self, project: Path, output: Path, device: str = DEVICE, adb: Path | None = None,
+                 sdk_root: Path | None = None) -> None:
         self.project = project
         self.output = output
-        self.adb = adb or project / "target/android-toolchain/sdk/platform-tools/adb.exe"
+        self.sdk_root = sdk_root or default_sdk_root(project)
+        self.adb = adb or sdk_tool(self.sdk_root, "platform-tools", "adb")
         self.serial = device
         self.device_facts: dict = {}
         self.apk_facts: dict = {}
@@ -421,9 +439,11 @@ def main() -> int:
     parser.add_argument("--apk", type=Path, default=project / "platforms/inspection-android/app/build/outputs/apk/debug/app-debug.apk",
                         help="Debuggable inspection APK; its actual minSdk and ABIs are inspected")
     parser.add_argument("--device", default=DEVICE, help=f"Explicit adb serial (default: {DEVICE}, API 35)")
-    parser.add_argument("--adb", type=Path, default=project / "target/android-toolchain/sdk/platform-tools/adb.exe",
+    parser.add_argument("--sdk-root", type=Path, default=default_sdk_root(project),
+                        help="SDK root; defaults to QI_ANDROID_SDK_ROOT, the existing local SDK, then standard Android SDK environment variables")
+    parser.add_argument("--adb", type=Path,
                         help="adb executable; no device discovery or emulator launch is performed")
-    parser.add_argument("--aapt", type=Path, default=project / "target/android-toolchain/sdk/build-tools/35.0.0/aapt.exe",
+    parser.add_argument("--aapt", type=Path,
                         help="Android build-tools aapt used to read the selected APK metadata")
     parser.add_argument("--physical-arm64", action="store_true",
                         help="Require a non-emulator target, qemu flags absent/0, and arm64-v8a support in device and APK")
@@ -434,7 +454,7 @@ def main() -> int:
     arguments = parser.parse_args()
     output = arguments.output or project / "target/verification" / ("android-ui-smoke-" + uuid.uuid4().hex)
     output.mkdir(parents=True, exist_ok=False)
-    smoke = AndroidSmoke(project, output, arguments.device, arguments.adb)
+    smoke = AndroidSmoke(project, output, arguments.device, arguments.adb, arguments.sdk_root)
     started = datetime.now(timezone.utc).isoformat()
     rotation = None
     automatic = None
@@ -444,7 +464,8 @@ def main() -> int:
     error = None
     cleanup_errors = []
     try:
-        smoke.preflight(arguments.apk, arguments.aapt, arguments.physical_arm64)
+        aapt = arguments.aapt or sdk_tool(arguments.sdk_root, "build-tools/35.0.0", "aapt")
+        smoke.preflight(arguments.apk, aapt, arguments.physical_arm64)
         preflight_passed = True
         if not arguments.preflight:
             rotation = smoke.device("shell", "settings", "get", "system", "user_rotation").decode().strip()

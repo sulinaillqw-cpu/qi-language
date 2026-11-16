@@ -8,7 +8,9 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import struct
 import sys
+import zipfile
 
 
 BASE_PATH = Path(__file__).with_name("android-ui-smoke.py")
@@ -129,7 +131,40 @@ class DeletionSmoke(BASE.AndroidSmoke):
     def restore_permissions(self) -> None:
         if self.permission_restore is not None:
             self.device("shell", "run-as", BASE.PACKAGE, "chmod", self.permission_restore, "files")
+            current = self.device("shell", "run-as", BASE.PACKAGE, "stat", "-c", "%a", "files").decode().strip()
+            if current != self.permission_restore:
+                raise AssertionError("App files directory permissions were not restored")
             self.permission_restore = None
+
+
+def verify_native_mappings(apk: Path, build: dict, maps: bytes, installed_path: str, page_size: int) -> dict:
+    with zipfile.ZipFile(apk) as archive:
+        entry = archive.getinfo("lib/x86_64/libqi_inspection_android.so")
+        data = archive.read(entry)
+    library_hash = hashlib.sha256(data).hexdigest()
+    expected = next(library for library in build["libraries"] if library["abi"] == "x86_64")
+    if library_hash != expected["sha256"]:
+        raise AssertionError("Installed APK native library differs from the source-bound build receipt")
+    raw_apk = apk.read_bytes()
+    name_length, extra_length = struct.unpack_from("<HH", raw_apk, entry.header_offset + 26)
+    zip_offset = entry.header_offset + 30 + name_length + extra_length
+    program_offset = struct.unpack_from("<Q", data, 32)[0]
+    program_size, program_count = struct.unpack_from("<HH", data, 54)
+    mappings = []
+    lines = maps.decode("utf-8").splitlines()
+    for index in range(program_count):
+        header = struct.unpack_from("<IIQQQQQQ", data, program_offset + index * program_size)
+        if header[0] != 1:
+            continue
+        offset = (zip_offset + header[2]) // page_size * page_size
+        matches = [line for line in lines if len(line.split()) >= 6 and line.split()[5] == installed_path
+                   and int(line.split()[2], 16) == offset]
+        if not matches:
+            raise AssertionError("A native PT_LOAD segment was not observed in the installed APK process mappings")
+        mappings.append({"elf_p_offset": header[2], "apk_map_offset": offset, "process_maps": matches})
+    if not mappings:
+        raise AssertionError("Native library has no PT_LOAD segments")
+    return {"sha256": library_hash, "abi": "x86_64", "pt_load_mappings": mappings}
 
 
 def main() -> int:
@@ -140,22 +175,27 @@ def main() -> int:
     parser.add_argument("--build-receipt", required=True, type=Path)
     parser.add_argument("--requirements-version", required=True, type=int)
     parser.add_argument("--device", default=BASE.DEVICE)
+    parser.add_argument("--sdk-root", type=Path, default=BASE.default_sdk_root(project))
+    parser.add_argument("--adb", type=Path)
+    parser.add_argument("--aapt", type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    smoke = DeletionSmoke(project, args.output, args.device)
+    smoke = DeletionSmoke(project, args.output, args.device, args.adb, args.sdk_root)
     started = datetime.now(timezone.utc).isoformat()
     success = False
     error = None
     cleanup_errors = []
     rotation = automatic = None
     build = None
+    runtime_library = None
+    cleanup_facts = {}
     try:
         build = json.loads(args.build_receipt.read_text(encoding="utf-8"))
         if build["status"] != "passed" or build["requirements_version"] != args.requirements_version:
             raise AssertionError("Selected build receipt is incomplete or belongs to different requirements")
         if build["apk"]["sha256"] != identity(args.apk)["sha256"]:
             raise AssertionError("Selected APK differs from the source-bound build receipt")
-        smoke.preflight(args.apk, project / "target/android-toolchain/sdk/build-tools/35.0.0/aapt.exe", False)
+        smoke.preflight(args.apk, args.aapt or BASE.sdk_tool(args.sdk_root, "build-tools/35.0.0", "aapt"), False)
         if smoke.device_facts["physical"] is not False or smoke.device_facts["api"] != 35:
             raise AssertionError("This failure-injection runner requires the selected API-35 emulator")
         smoke.device_facts["page_size_bytes"] = int(smoke.device("shell", "getconf", "PAGESIZE").decode().strip())
@@ -180,6 +220,8 @@ def main() -> int:
         if smoke.apk_facts["installed_primary_cpu_abi"] != "x86_64":
             raise AssertionError("The installed emulator package did not select its x86_64 native library")
         smoke.run()
+        if len(smoke.stages) != 16:
+            raise AssertionError("Android deletion acceptance must complete all 16 stages")
         pid = smoke.device("shell", "pidof", BASE.PACKAGE).decode().strip()
         if not re.fullmatch(r"\d+", pid):
             raise AssertionError("Expected one running application process")
@@ -189,6 +231,8 @@ def main() -> int:
             raise AssertionError("Process mappings did not expose the installed APK or native library")
         smoke.apk_facts["running_pid"] = pid
         smoke.apk_facts["process_maps"] = identity(args.output / "running-process-maps.txt")
+        runtime_library = verify_native_mappings(args.apk, build, maps, installed_path.removeprefix("package:"),
+                                                  smoke.device_facts["page_size_bytes"])
         success = True
     except (Exception, KeyboardInterrupt) as failure:
         error = {"type": type(failure).__name__, "message": str(failure)}
@@ -205,6 +249,23 @@ def main() -> int:
                 operation()
             except Exception as failure:
                 cleanup_errors.append({"operation": name, "message": str(failure)})
+        if success:
+            try:
+                cleanup_facts["files_mode"] = smoke.device("shell", "run-as", BASE.PACKAGE, "stat", "-c", "%a", "files").decode().strip()
+                original_mode = next(stage["original_mode"] for stage in smoke.stages if stage["stage"] == "delete-storage-failure-feedback")
+                if cleanup_facts["files_mode"] != original_mode:
+                    raise AssertionError("Final app files directory permissions differ from the original mode")
+                cleanup_facts["pending_export_candidates"] = smoke.caches()
+                if cleanup_facts["pending_export_candidates"]:
+                    raise AssertionError("Final private export cache is not empty")
+                cleanup_facts["rotation"] = {
+                    name: smoke.device("shell", "settings", "get", "system", name).decode().strip()
+                    for name in ("user_rotation", "accelerometer_rotation")
+                }
+                if cleanup_facts["rotation"] != {"user_rotation": rotation, "accelerometer_rotation": automatic}:
+                    raise AssertionError("Final rotation settings differ from the original settings")
+            except Exception as failure:
+                cleanup_errors.append({"operation": "verify_cleanup", "message": str(failure)})
         success = success and not cleanup_errors
         result = {"requirements_version": args.requirements_version, "passed": success,
                   "status": "passed" if success else "failed", "mode": "android_ui_delete_smoke",
@@ -213,6 +274,7 @@ def main() -> int:
                   "build_source_digest": build.get("source_digest") if build else None,
                   "helpers": [identity(Path(__file__)), identity(BASE_PATH)],
                   "device_facts": smoke.device_facts, "apk_facts": smoke.apk_facts,
+                  "runtime_native_library": runtime_library, "cleanup_facts": cleanup_facts,
                   "physical_arm64_validation": "not_run", "actual_16k_device": "not_run",
                   "marker": smoke.marker, "stages": smoke.stages, "commands": smoke.commands,
                   "error": error, "cleanup_errors": cleanup_errors}

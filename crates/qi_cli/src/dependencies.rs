@@ -763,10 +763,18 @@ fn bundle_with_signature(
     destination: &Path,
     signing_key: Option<&Path>,
 ) -> Result<String, CliError> {
+    bundle_with_metadata(destination, signing_key, None)
+}
+
+fn bundle_with_metadata(
+    destination: &Path,
+    signing_key: Option<&Path>,
+    keyring: Option<&[u8]>,
+) -> Result<String, CliError> {
     let root = fs::canonicalize(".").map_err(|error| io_error(Path::new("."), error))?;
     let graph = load_lock(&root)?
         .ok_or_else(|| problem("run `qi deps lock` before bundling dependencies"))?;
-    if destination.exists() {
+    if fs::symlink_metadata(destination).is_ok() {
         return Err(problem("offline bundle destination already exists"));
     }
     let parent = destination
@@ -786,6 +794,13 @@ fn bundle_with_signature(
         fs::write(stage.join("qi.lock"), graph.text).map_err(|error| io_error(&stage, error))?;
         if let Some(key) = signing_key {
             remote::sign_bundle(&stage, key)?;
+        }
+        if let Some(metadata) = keyring {
+            fs::write(stage.join(remote::keyring::KEYRING_FILE), metadata)
+                .map_err(|error| io_error(&stage, error))?;
+        }
+        if fs::symlink_metadata(destination).is_ok() {
+            return Err(problem("offline bundle destination already exists"));
         }
         fs::rename(&stage, destination).map_err(|error| io_error(destination, error))
     })();
@@ -858,12 +873,28 @@ fn install_prepared(root: &Path, prepared: OfflineInstall) -> Result<String, Cli
 
 /// Keep option validation together so equivalent flag orders share one path.
 pub(crate) fn dispatch(action: &str, args: &[String]) -> Result<String, CliError> {
+    if action == "publisher" {
+        return remote::keyring::dispatch(args);
+    }
     let allowed: &[&str] = match action {
         "lock" | "update" => &[],
-        "bundle" => &["--out", "--sign-key"],
+        "bundle" => &["--out", "--sign-key", "--publisher"],
         "keygen" => &["--private", "--public"],
-        "fetch" => &["--from", "--trusted-key", "--out", "--allow-http"],
-        "install" => &["--from", "--trusted-key", "--offline", "--allow-http"],
+        "fetch" => &[
+            "--from",
+            "--trusted-key",
+            "--trust-root",
+            "--out",
+            "--allow-http",
+        ],
+        "install" => &[
+            "--from",
+            "--trusted-key",
+            "--trust-root",
+            "--source",
+            "--offline",
+            "--allow-http",
+        ],
         _ => {
             return Err(CliError::Usage(format!(
                 "unknown dependency action `{action}`"
@@ -898,9 +929,37 @@ pub(crate) fn dispatch(action: &str, args: &[String]) -> Result<String, CliError
             .copied()
             .ok_or_else(|| CliError::Usage(format!("`qi deps {action}` requires `{flag}`")))
     };
+    if options.contains_key("--trusted-key") && options.contains_key("--trust-root") {
+        return Err(CliError::Usage(
+            "choose exactly one of --trusted-key and --trust-root".into(),
+        ));
+    }
+    if options.contains_key("--source")
+        && !(options.contains_key("--offline") && options.contains_key("--trust-root"))
+    {
+        return Err(CliError::Usage(
+            "--source applies to offline --trust-root installation".into(),
+        ));
+    }
+    let trust = || -> Result<&str, CliError> {
+        options
+            .get("--trust-root")
+            .copied()
+            .map(Ok)
+            .unwrap_or_else(|| required("--trusted-key"))
+    };
     match action {
         "lock" => lock(false),
         "update" => lock(true),
+        "bundle" if options.contains_key("--publisher") => {
+            if options.contains_key("--sign-key") {
+                return Err(CliError::Usage("choose --publisher or --sign-key".into()));
+            }
+            remote::keyring::bundle(
+                Path::new(required("--publisher")?),
+                Path::new(required("--out")?),
+            )
+        }
         "bundle" => match options.get("--sign-key") {
             Some(key) => bundle_with_signature(Path::new(required("--out")?), Some(Path::new(key))),
             None => bundle(Path::new(required("--out")?)),
@@ -911,9 +970,10 @@ pub(crate) fn dispatch(action: &str, args: &[String]) -> Result<String, CliError
         ),
         "fetch" => remote::fetch(
             required("--from")?,
-            Path::new(required("--trusted-key")?),
+            Path::new(trust()?),
             Path::new(required("--out")?),
             options.contains_key("--allow-http"),
+            options.contains_key("--trust-root"),
         ),
         "install" if options.contains_key("--offline") => {
             if options.contains_key("--allow-http") {
@@ -922,7 +982,9 @@ pub(crate) fn dispatch(action: &str, args: &[String]) -> Result<String, CliError
                 ));
             }
             let bundle = Path::new(required("--from")?);
-            if let Some(key) = options.get("--trusted-key") {
+            if let Some(key) = options.get("--trust-root") {
+                remote::install_root_offline(bundle, Path::new(key), required("--source")?)
+            } else if let Some(key) = options.get("--trusted-key") {
                 install_offline_signed(bundle, Path::new(key))
             } else {
                 install_offline(bundle)
@@ -930,8 +992,9 @@ pub(crate) fn dispatch(action: &str, args: &[String]) -> Result<String, CliError
         }
         "install" => remote::install(
             required("--from")?,
-            Path::new(required("--trusted-key")?),
+            Path::new(trust()?),
             options.contains_key("--allow-http"),
+            options.contains_key("--trust-root"),
         ),
         _ => unreachable!(),
     }

@@ -69,7 +69,48 @@ test("VS Code client discards changed and closed document responses and handles 
         assert.equal(await cancelled, null);
         assert.equal(sent.at(-1).method, "$/cancelRequest");
         assert.equal(client.pending.size, 0);
+        const other = { uri: { toString: () => "file:///tmp/qi-client-other.qi", scheme: "file" },
+            version: 1, languageId: "qi", getText: () => "fun value() -> Int { return 1 }" };
+        vscode.workspace.textDocuments.push(other);
+        client.open.add(other.uri.toString());
+        const rename = client.request("textDocument/rename", { ...params, newName: "renamed" });
+        const renameId = sent.at(-1).id;
+        other.version = 2;
+        client.didChange(other);
+        client.message({ id: renameId, result: { documentChanges: [] } });
+        assert.equal(await rename, null);
     } finally { client.dispose(); }
+});
+
+test("rename WorkspaceEdit conversion verifies every affected open document version", () => {
+    const target = "file:///tmp/rename-main.qi";
+    const other = "file:///tmp/rename-model.qi";
+    const uri = (value) => ({ toString: () => value });
+    class WorkspaceEdit { constructor() { this.changes = new Map(); } set(target, edits) { this.changes.set(target.toString(), edits); } }
+    class TextEdit { constructor(range, newText) { Object.assign(this, { range, newText }); } }
+    class Range { constructor(...values) { this.values = values; } }
+    const documents = [{ uri: uri(target), version: 3 }, { uri: uri(other), version: 7 }];
+    const vscode = { WorkspaceEdit, TextEdit, Range, Uri: { parse: uri }, workspace: { textDocuments: documents } };
+    const extensionModule = { exports: {} };
+    const source = fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8");
+    vm.runInNewContext(`${source}\nmodule.exports.convertForTest = toWorkspaceEdit;`, {
+        module: extensionModule, exports: extensionModule.exports,
+        require: (name) => name === "vscode" ? vscode : require(name), Buffer, process, setTimeout, clearTimeout,
+    });
+    const range = { start: { line: 0, character: 4 }, end: { line: 0, character: 9 } };
+    const result = { documentChanges: [
+        { textDocument: { uri: target, version: 3 }, edits: [{ range, newText: "compute" }] },
+        { textDocument: { uri: other, version: 7 }, edits: [{ range, newText: "compute" }] },
+    ] };
+    const convert = extensionModule.exports.convertForTest;
+    assert.equal(convert(result).changes.size, 2);
+    documents[1].version = 8;
+    assert.equal(convert(result), undefined);
+    documents.pop();
+    result.documentChanges[1].textDocument.version = null;
+    assert.equal(convert(result).changes.size, 2);
+    documents.push({ uri: uri(other), version: 1 });
+    assert.equal(convert(result), undefined);
 });
 
 async function until(check, description) {
@@ -108,8 +149,14 @@ test("VS Code client synchronizes unsaved text and uses real Qi editor responses
     class MarkdownString { appendCodeblock(value) { this.value = value; return this; } }
     class Hover { constructor(contents) { this.contents = contents; } }
     class Location { constructor(uri, range) { Object.assign(this, { uri, range }); } }
+    class TextEdit { constructor(range, newText) { Object.assign(this, { range, newText }); } }
+    class WorkspaceEdit {
+        constructor() { this.changes = new Map(); }
+        set(target, edits) { this.changes.set(target.toString(), edits); }
+        get(target) { return this.changes.get(target.toString()); }
+    }
     const vscode = {
-        Range, Diagnostic, CompletionItem, MarkdownString, Hover, Location,
+        Range, Diagnostic, CompletionItem, MarkdownString, Hover, Location, TextEdit, WorkspaceEdit,
         Uri: { parse: uri },
         window: { createOutputChannel: () => ({ append: (value) => messages.push(value), appendLine: (value) => messages.push(value), dispose() {} }) },
         workspace: {
@@ -134,6 +181,8 @@ test("VS Code client synchronizes unsaved text and uses real Qi editor responses
             registerCompletionItemProvider: (_, provider) => { providers.completion = provider; return disposable; },
             registerHoverProvider: (_, provider) => { providers.hover = provider; return disposable; },
             registerDefinitionProvider: (_, provider) => { providers.definition = provider; return disposable; },
+            registerReferenceProvider: (_, provider) => { providers.references = provider; return disposable; },
+            registerRenameProvider: (_, provider) => { providers.rename = provider; return disposable; },
         },
     };
     const extensionModule = { exports: {} };
@@ -174,6 +223,33 @@ test("VS Code client synchronizes unsaved text and uses real Qi editor responses
         assert.equal(process.platform === "win32" ? actualDefinitionPath.toLowerCase() : actualDefinitionPath,
             process.platform === "win32" ? expectedDefinitionPath.toLowerCase() : expectedDefinitionPath);
         assert.equal(definitions[0].range.start.line, 0);
+        const references = await providers.references.provideReferences(document, position, { includeDeclaration: true });
+        assert.equal(references.length, 2);
+        const prepare = await providers.rename.prepareRename(document, position);
+        assert.equal(prepare.placeholder, "helper");
+        const renamed = await providers.rename.provideRenameEdits(document, position, "calculate");
+        assert.equal(renamed.get(document.uri).length, 2);
+        assert.ok(renamed.get(document.uri).every((edit) => edit.newText === "calculate"));
+
+        const modelPath = path.join(root, "src", "model.qi");
+        const modelDisk = "module model\nfun external(value: Int) -> Int { return value }\n";
+        fs.writeFileSync(modelPath, modelDisk);
+        const model = { uri: uri(pathToFileURL(modelPath).toString()), languageId: "qi", version: 9,
+            text: "module model\n\nfun external(value: Int) -> Int { return value + 1 }\n", getText() { return this.text; } };
+        vscode.workspace.textDocuments.push(model);
+        callbacks.open(model);
+        document.version = 3;
+        document.text = "import model as lib\nfun main() { println(\"😀\" + int_to_string(lib.external(3))) }\n";
+        callbacks.change({ document });
+        const crossPosition = { line: 1, character: document.text.split("\n")[1].indexOf("external") };
+        const crossReferences = await providers.references.provideReferences(document, crossPosition, { includeDeclaration: true });
+        assert.equal(crossReferences.length, 2, messages.join("\n"));
+        assert.ok(crossReferences.some((location) => fs.realpathSync.native(fileURLToPath(location.uri.toString())) === fs.realpathSync.native(modelPath)));
+        const crossRename = await providers.rename.provideRenameEdits(document, crossPosition, "compute");
+        assert.equal(crossRename.changes.size, 2, messages.join("\n"));
+        assert.equal(crossRename.get(model.uri)[0].range.start.line, 2);
+        assert.equal(crossRename.get(document.uri)[0].range.start.character, crossPosition.character);
+        assert.equal(fs.readFileSync(modelPath, "utf8"), modelDisk);
         callbacks.close(document);
         // The client deletes its collection entry, and the server can then
         // acknowledge the close with an empty diagnostics publication.

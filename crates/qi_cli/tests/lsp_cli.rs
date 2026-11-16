@@ -1,7 +1,7 @@
 //! JSON-RPC acceptance using a real qi lsp subprocess and unsaved source text.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -73,6 +73,8 @@ struct Client {
     next_id: i64,
     backlog: RefCell<VecDeque<Value>>,
     history: RefCell<Vec<Value>>,
+    stage: &'static str,
+    stage_started: Instant,
 }
 impl Client {
     fn new(project: &Project) -> Self {
@@ -118,7 +120,19 @@ impl Client {
             next_id: 0,
             backlog: RefCell::new(VecDeque::new()),
             history: RefCell::new(Vec::new()),
+            stage: "client startup",
+            stage_started: Instant::now(),
         }
+    }
+    fn stage(&mut self, stage: &'static str) {
+        eprintln!(
+            "{} completed in {:?}",
+            self.stage,
+            self.stage_started.elapsed()
+        );
+        self.stage = stage;
+        self.stage_started = Instant::now();
+        eprintln!("starting {stage}");
     }
     fn raw(&mut self, body: &[u8]) {
         let stdin = self.stdin.as_mut().unwrap();
@@ -139,10 +153,13 @@ impl Client {
         self.receive(Duration::from_secs(10))
     }
     fn receive(&self, timeout: Duration) -> Value {
-        let message = self
-            .messages
-            .recv_timeout(timeout)
-            .expect("timely framed language server response");
+        let message = self.messages.recv_timeout(timeout).unwrap_or_else(|error| {
+            panic!(
+                "timely framed language server response during {} after {:?}: {error:?}",
+                self.stage,
+                self.stage_started.elapsed()
+            )
+        });
         self.history.borrow_mut().push(message.clone());
         message
     }
@@ -741,6 +758,689 @@ fn write_async_evidence(name: &str, report: Value) {
         )
         .unwrap();
     }
+}
+
+fn refactoring_params(document_uri: &str, text: &str, context: &str, token: &str) -> Value {
+    json!({"textDocument": {"uri": document_uri}, "position": token_position(text, context, token, false)})
+}
+
+fn references_at(client: &mut Client, params: Value, include_declaration: bool) -> Value {
+    let mut params = params;
+    params["context"] = json!({"includeDeclaration": include_declaration});
+    let response = client.request("textDocument/references", params);
+    assert!(response.get("error").is_none(), "{response}");
+    response["result"].clone()
+}
+
+fn rename_at(client: &mut Client, params: Value, name: &str) -> Value {
+    let mut params = params;
+    params["newName"] = json!(name);
+    client.request("textDocument/rename", params)
+}
+
+fn edit_byte(text: &str, position: &Value) -> usize {
+    let line = position["line"].as_u64().unwrap() as usize;
+    let character = position["character"].as_u64().unwrap() as usize;
+    let start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
+    let mut units = 0;
+    for (byte, value) in text[start..].char_indices() {
+        if units == character {
+            return start + byte;
+        }
+        units += value.len_utf16();
+    }
+    assert_eq!(units, character);
+    text.len()
+}
+
+fn apply_workspace_edit(
+    result: &Value,
+    sources: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut edited = sources.clone();
+    for document in result["documentChanges"].as_array().unwrap() {
+        let uri = document["textDocument"]["uri"].as_str().unwrap();
+        let before = &sources[uri];
+        let mut replacements: Vec<_> = document["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edit| {
+                (
+                    edit_byte(before, &edit["range"]["start"]),
+                    edit_byte(before, &edit["range"]["end"]),
+                    edit["newText"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        replacements.sort_by_key(|edit| edit.0);
+        for (start, end, text) in replacements.into_iter().rev() {
+            edited.get_mut(uri).unwrap().replace_range(start..end, text);
+        }
+    }
+    edited
+}
+
+#[test]
+fn references_and_rename_use_all_unsaved_files_versions_and_exact_utf16_ranges() {
+    let project = Project::new();
+    let main_path = project.root.join("src/main.qi");
+    let model_path = project.root.join("src/model.qi");
+    let disk_model = "module model\nfun compute(value: Int) -> Int { return value }\n";
+    fs::write(&model_path, disk_model).unwrap();
+    let main_uri = uri(&main_path);
+    let model_uri = uri(&model_path);
+    let main = "module app\nimport model as lib\nfun main() {\nprintln(\"😀\" + int_to_string(lib.compute(3)))\nlet action = lib.compute\nprintln(action(4))\n}\n";
+    let model = "module model\n\nfun compute(value: Int) -> Int { return value + 2 }\n";
+    let mut client = Client::new(&project);
+    client.initialize(&project);
+    for (document_uri, source, version) in [(&main_uri, main, 3), (&model_uri, model, 7)] {
+        client.notification(
+            "textDocument/didOpen",
+            json!({"textDocument": {"uri": document_uri, "version": version, "text": source}}),
+        );
+    }
+    assert_eq!(client.diagnostics(&main_uri, 3), json!([]));
+    let params = refactoring_params(&main_uri, main, "lib.compute(3)", "compute");
+    let references = references_at(&mut client, params.clone(), true);
+    assert_eq!(references.as_array().unwrap().len(), 3);
+    let actual: BTreeSet<_> = references
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(Value::to_string)
+        .collect();
+    let expected: BTreeSet<_> = [
+        expected_definition(&main_uri, main, "lib.compute(3)", "compute")[0].to_string(),
+        expected_definition(&main_uri, main, "let action = lib.compute", "compute")[0].to_string(),
+        expected_definition(&model_uri, model, "fun compute", "compute")[0].to_string(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        references_at(&mut client, params.clone(), false)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let prepare = client.request("textDocument/prepareRename", params.clone());
+    assert_eq!(prepare["result"]["placeholder"], "compute");
+    assert_eq!(
+        prepare["result"]["range"],
+        expected_definition(&main_uri, main, "lib.compute(3)", "compute")[0]["range"]
+    );
+    let renamed = rename_at(&mut client, params, "calculate");
+    assert!(renamed.get("error").is_none(), "{renamed}");
+    let changes = renamed["result"]["documentChanges"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    for change in changes {
+        assert_eq!(
+            change["textDocument"]["version"],
+            if change["textDocument"]["uri"] == main_uri {
+                json!(3)
+            } else {
+                json!(7)
+            }
+        );
+    }
+    let edited = apply_workspace_edit(
+        &renamed["result"],
+        &BTreeMap::from([
+            (main_uri.clone(), main.into()),
+            (model_uri.clone(), model.into()),
+        ]),
+    );
+    for (document_uri, version) in [(&model_uri, 8), (&main_uri, 4)] {
+        client.notification("textDocument/didChange", json!({"textDocument": {"uri": document_uri, "version": version}, "contentChanges": [{"text": edited[document_uri]}]}));
+    }
+    assert_eq!(client.diagnostics(&main_uri, 4), json!([]));
+    let latest = refactoring_params(
+        &main_uri,
+        &edited[&main_uri],
+        "lib.calculate(3)",
+        "calculate",
+    );
+    assert_eq!(
+        references_at(&mut client, latest, true)
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(fs::read_to_string(model_path).unwrap(), disk_model);
+    assert!(fs::read_to_string(main_path).unwrap().contains("disk"));
+    client.shutdown();
+}
+
+#[test]
+fn rename_keeps_nominal_fields_lexical_scopes_closures_patterns_and_templates_distinct() {
+    let project = Project::new();
+    let document_uri = uri(&project.root.join("src/main.qi"));
+    let source = "struct Left { value: Int }\nstruct Right { value: String }\nstruct Box<T> { value: T }\nenum Choice { Some(Int)\nNone }\nfun identity<U>(value: U) -> U { return value }\nfun capture(base: Int) -> fun(Int) -> Int {\nlet adjustment = base\nreturn fun(amount: Int) { return adjustment + base + amount }\n}\nfun main() {\nlet left = Left(value: 3)\nlet right = Right(value: \"x\")\nlet box = Box<Int>(value: identity<Int>(3))\nprintln(left.value)\nprintln(\"😀\" + right.value)\nprintln(box.value)\nlet callback = capture(2)\nprintln(callback(3))\nif true { let item = 1\nprintln(item)\n} else { let item = 2\nprintln(item + 1)\n}\nfor index in 0..2 { println(index) }\nmatch Choice::Some(1) {\nChoice::Some(payload) => { println(payload) }\nChoice::None => { println(0) }\n}\n}\n";
+    let mut client = Client::new(&project);
+    client.initialize(&project);
+    client.notification(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": document_uri, "version": 1, "text": source}}),
+    );
+    assert_eq!(client.diagnostics(&document_uri, 1), json!([]));
+    for (context, token, replacement, expected_edits) in [
+        ("left.value)", "value", "count", 3),
+        ("right.value)", "value", "text", 3),
+        ("return adjustment + base", "base", "seed", 3),
+        ("+ amount }", "amount", "delta", 2),
+        ("println(item)", "item", "first", 2),
+        ("println(index)", "index", "step", 2),
+        ("println(payload)", "payload", "found", 2),
+        ("Choice::Some(1)", "Some", "Found", 3),
+        ("Box<Int>", "Box", "Container", 2),
+        ("value: T", "T", "Element", 2),
+        ("value: U", "U", "ResultType", 3),
+    ] {
+        let params = refactoring_params(&document_uri, source, context, token);
+        let refs = references_at(&mut client, params.clone(), true);
+        assert_eq!(refs.as_array().unwrap().len(), expected_edits, "{context}");
+        let response = rename_at(&mut client, params, replacement);
+        assert!(response.get("error").is_none(), "{context}: {response}");
+        assert_eq!(
+            response["result"]["documentChanges"][0]["edits"]
+                .as_array()
+                .unwrap()
+                .len(),
+            expected_edits,
+            "{context}"
+        );
+        let edited = apply_workspace_edit(
+            &response["result"],
+            &BTreeMap::from([(document_uri.clone(), source.into())]),
+        );
+        if context == "left.value)" {
+            assert!(edited[&document_uri].contains("Right { value: String }"));
+            assert!(edited[&document_uri].contains("right.value"));
+        }
+        if context == "println(item)" {
+            assert!(edited[&document_uri].contains("let item = 2"));
+        }
+    }
+    client.shutdown();
+}
+
+#[test]
+fn explicit_and_implicit_import_aliases_rename_without_changing_module_paths() {
+    let project = Project::new();
+    for module in ["model", "tools"] {
+        fs::write(
+            project.root.join(format!("src/{module}.qi")),
+            format!("module {module}\nfun value(input: Int) -> Int {{ return input }}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        project.root.join("src/math.qi"),
+        "module pkg.math\nfun value(input: Int) -> Int { return input }\n",
+    )
+    .unwrap();
+    let document_uri = uri(&project.root.join("src/main.qi"));
+    let source = "module app\nimport model as lib\nimport tools\nimport pkg.math as pkg\nfun main() {\nprintln(lib.value(1))\nprintln(tools.value(2))\nprintln(pkg.value(3))\nprintln(pkg.math.value(4))\n}\n";
+    let mut client = Client::new(&project);
+    client.initialize(&project);
+    client.notification(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": document_uri, "version": 1, "text": source}}),
+    );
+    assert_eq!(client.diagnostics(&document_uri, 1), json!([]));
+    let explicit = refactoring_params(&document_uri, source, "lib.value(1)", "lib");
+    let result = rename_at(&mut client, explicit.clone(), "worker");
+    assert!(result.get("error").is_none(), "{result}");
+    let sources = BTreeMap::from([(document_uri.clone(), source.into())]);
+    let edited = apply_workspace_edit(&result["result"], &sources);
+    assert!(edited[&document_uri].contains("import model as worker\n"));
+    assert!(edited[&document_uri].contains("worker.value(1)"));
+    assert_eq!(
+        references_at(&mut client, explicit, true)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let alias = refactoring_params(&document_uri, source, "pkg.value(3)", "pkg");
+    assert_eq!(
+        references_at(&mut client, alias.clone(), true)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let renamed_alias = rename_at(&mut client, alias, "calculation");
+    assert!(renamed_alias.get("error").is_none(), "{renamed_alias}");
+    let full_path = apply_workspace_edit(&renamed_alias["result"], &sources);
+    assert!(full_path[&document_uri].contains("calculation.value(3)"));
+    assert!(full_path[&document_uri].contains("pkg.math.value(4)"));
+    let implicit = refactoring_params(&document_uri, source, "tools.value(2)", "tools");
+    assert_eq!(
+        rename_at(&mut client, implicit.clone(), "lib")["error"]["code"],
+        -32803
+    );
+    let result = rename_at(&mut client, implicit, "math");
+    assert!(result.get("error").is_none(), "{result}");
+    let edited = apply_workspace_edit(&result["result"], &sources);
+    assert!(edited[&document_uri].contains("import tools as math\n"));
+    assert!(edited[&document_uri].contains("math.value(2)"));
+    assert!(result["result"]["documentChanges"][0]["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(
+            |edit| edit["newText"] == " as math" && edit["range"]["start"] == edit["range"]["end"]
+        ));
+    client.notification("textDocument/didChange", json!({"textDocument": {"uri": document_uri, "version": 2}, "contentChanges": [{"text": edited[&document_uri]}]}));
+    assert_eq!(client.diagnostics(&document_uri, 2), json!([]));
+    let latest = refactoring_params(
+        &document_uri,
+        &edited[&document_uri],
+        "math.value(2)",
+        "math",
+    );
+    assert_eq!(
+        references_at(&mut client, latest, true)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    client.shutdown();
+}
+
+#[test]
+fn rename_rejects_compiler_conflicts_and_successfully_typed_name_capture() {
+    let project = Project::new();
+    let document_uri = uri(&project.root.join("src/main.qi"));
+    let source = "struct Item { first: Int\nsecond: Int }\nfun chosen() -> Int { return 1 }\nfun main() {\nlet original = chosen\nprintln(original())\nprintln(chosen())\nlet item = Item(first: 1, second: 2)\nprintln(item.first)\n}\n";
+    let mut client = Client::new(&project);
+    client.initialize(&project);
+    client.notification(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": document_uri, "version": 1, "text": source}}),
+    );
+    assert_eq!(client.diagnostics(&document_uri, 1), json!([]));
+    let binding = refactoring_params(&document_uri, source, "let original", "original");
+    let capture = rename_at(&mut client, binding.clone(), "chosen");
+    assert_eq!(capture["error"]["code"], -32803);
+    assert!(
+        capture["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("binding"),
+        "{capture}"
+    );
+    let field = refactoring_params(&document_uri, source, "item.first", "first");
+    assert_eq!(
+        rename_at(&mut client, field, "second")["error"]["code"],
+        -32803
+    );
+    for invalid in ["fun", "two names", "x.y", "", "😀"] {
+        assert_eq!(
+            rename_at(&mut client, binding.clone(), invalid)["error"]["code"],
+            -32602
+        );
+    }
+    assert_eq!(
+        rename_at(&mut client, binding, "println")["error"]["code"],
+        -32803
+    );
+    let builtin = refactoring_params(&document_uri, source, "println(original())", "println");
+    assert!(client.request("textDocument/prepareRename", builtin)["result"].is_null());
+    let unused = "struct Item { value: Int }\nfun read<T>(item: T) -> Int { return item.value }\nfun main() { let item = Item(value: 1)\nprintln(item.value) }\n";
+    client.notification("textDocument/didChange", json!({"textDocument": {"uri": document_uri, "version": 2}, "contentChanges": [{"text": unused}]}));
+    assert_eq!(client.diagnostics(&document_uri, 2), json!([]));
+    let field = refactoring_params(&document_uri, unused, "println(item.value)", "value");
+    assert!(client.request("textDocument/prepareRename", field.clone())["result"].is_null());
+    let mut refs = field.clone();
+    refs["context"] = json!({"includeDeclaration": true});
+    assert_eq!(
+        client.request("textDocument/references", refs)["error"]["code"],
+        -32803
+    );
+    assert_eq!(
+        rename_at(&mut client, field, "count")["error"]["code"],
+        -32803
+    );
+    let instantiated = "struct Item { value: Int }\nfun read<T>(item: T) -> Int { return item.value }\nfun main() { let item = Item(value: 1)\nprintln(read<Item>(item)) }\n";
+    client.notification("textDocument/didChange", json!({"textDocument": {"uri": document_uri, "version": 3}, "contentChanges": [{"text": instantiated}]}));
+    assert_eq!(client.diagnostics(&document_uri, 3), json!([]));
+    let field = refactoring_params(&document_uri, instantiated, "Item(value: 1)", "value");
+    assert_eq!(
+        references_at(&mut client, field.clone(), true)
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(rename_at(&mut client, field, "count")
+        .get("error")
+        .is_none());
+    client.shutdown();
+}
+
+#[test]
+fn cached_dependency_references_are_readable_and_rename_cannot_modify_consumed_sources() {
+    let project = Project::new();
+    fs::write(
+        project.root.join("qi.toml"),
+        "[project]\nname = \"lsp_fixture\"\n[dependencies]\nmath = { path = \"library\" }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(project.root.join("library/src")).unwrap();
+    fs::write(
+        project.root.join("library/qi.toml"),
+        "[project]\nname = \"math_library\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project.root.join("library/src/lib.qi"),
+        "module lib\nfun twice(value: Int) -> Int { return value * 2 }\n",
+    )
+    .unwrap();
+    let locked = Command::new(env!("CARGO_BIN_EXE_qi"))
+        .args(["deps", "lock"])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    assert!(
+        locked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&locked.stderr)
+    );
+    let cache = fs::read_dir(project.root.join(".qi/packages"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("src/lib.qi");
+    let before = fs::read(&cache).unwrap();
+    let lock = fs::read(project.root.join("qi.lock")).unwrap();
+    let document_uri = uri(&project.root.join("src/main.qi"));
+    let source = "import math.lib as math\nfun main() { println(math.twice(2)) }\n";
+    let mut client = Client::new(&project);
+    client.initialize(&project);
+    client.notification(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": document_uri, "version": 1, "text": source}}),
+    );
+    assert_eq!(client.diagnostics(&document_uri, 1), json!([]));
+    let params = refactoring_params(&document_uri, source, "math.twice(2)", "twice");
+    let refs = references_at(&mut client, params.clone(), true);
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    assert!(refs
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|location| location["uri"] == uri(&cache)));
+    assert!(client.request("textDocument/prepareRename", params.clone())["result"].is_null());
+    assert_eq!(
+        rename_at(&mut client, params, "double")["error"]["code"],
+        -32803
+    );
+    // The caller's alias belongs to its own source and remains editable.
+    let alias = refactoring_params(&document_uri, source, "math.twice(2)", "math");
+    assert!(rename_at(&mut client, alias, "arithmetic")
+        .get("error")
+        .is_none());
+    assert_eq!(fs::read(cache).unwrap(), before);
+    assert_eq!(fs::read(project.root.join("qi.lock")).unwrap(), lock);
+    client.shutdown();
+}
+
+#[test]
+fn rename_rejects_closed_file_changes_and_incomplete_current_projects() {
+    let project = Project::new();
+    let model_path = project.root.join("src/model.qi");
+    let unrelated_path = project.root.join("src/unrelated.qi");
+    fs::write(
+        &model_path,
+        "module model\nfun value() -> Int { return 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        &unrelated_path,
+        "module unrelated\nfun other() -> Int { return 1 }\n",
+    )
+    .unwrap();
+    let document_uri = uri(&project.root.join("src/main.qi"));
+    let source = "import model\nfun main() { println(model.value()) }\n";
+    let mut client = Client::new(&project);
+    client.initialize(&project);
+    client.notification(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": document_uri, "version": 1, "text": source}}),
+    );
+    assert_eq!(client.diagnostics(&document_uri, 1), json!([]));
+    fs::write(
+        &unrelated_path,
+        "module unrelated\n\nfun other() -> Int { return 2 }\n",
+    )
+    .unwrap();
+    let alias = refactoring_params(&document_uri, source, "model.value()", "model");
+    assert_eq!(
+        rename_at(&mut client, alias.clone(), "data")["error"]["code"],
+        -32801
+    );
+    assert_eq!(
+        references_at(&mut client, alias, true)
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    fs::write(
+        &model_path,
+        "module model\n\nfun value() -> Int { return 2 }\n",
+    )
+    .unwrap();
+    let params = refactoring_params(&document_uri, source, "model.value()", "value");
+    assert_eq!(
+        rename_at(&mut client, params.clone(), "current")["error"]["code"],
+        -32801
+    );
+    let latest = references_at(&mut client, params.clone(), true);
+    assert!(latest
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|location| location["uri"] == uri(&model_path)
+            && location["range"]["start"]["line"] == 2));
+    // A source created outside the editor has no didOpen/didChange event. The
+    // old source census must expire before returning a partial WorkspaceEdit.
+    let extra_path = project.root.join("src/extra.qi");
+    let extra = "module extra\nimport model\nfun extra() -> Int { return model.value() }\n";
+    fs::write(&extra_path, extra).unwrap();
+    assert_eq!(
+        rename_at(&mut client, params.clone(), "current")["error"]["code"],
+        -32801
+    );
+    let latest = references_at(&mut client, params.clone(), true);
+    assert_eq!(latest.as_array().unwrap().len(), 3, "{latest}");
+    assert!(
+        latest.as_array().unwrap().iter().any(|location| {
+            location["uri"] == uri(&extra_path)
+                && location["range"]["start"]
+                    == token_position(extra, "model.value()", "value", false)
+        }),
+        "{latest}"
+    );
+    let renamed = rename_at(&mut client, params.clone(), "current");
+    assert!(renamed.get("error").is_none(), "{renamed}");
+    let changes = renamed["result"]["documentChanges"].as_array().unwrap();
+    assert_eq!(changes.len(), 3, "{renamed}");
+    for (changed_uri, version) in [
+        (document_uri.clone(), json!(1)),
+        (uri(&model_path), Value::Null),
+        (uri(&extra_path), Value::Null),
+    ] {
+        assert!(
+            changes
+                .iter()
+                .any(|change| change["textDocument"]["uri"] == changed_uri
+                    && change["textDocument"]["version"] == version),
+            "{renamed}"
+        );
+    }
+    let originals = BTreeMap::from([
+        (document_uri.clone(), source.to_owned()),
+        (uri(&model_path), fs::read_to_string(&model_path).unwrap()),
+        (uri(&extra_path), extra.to_owned()),
+    ]);
+    let edited = apply_workspace_edit(&renamed["result"], &originals);
+    assert_eq!(
+        edited[&document_uri],
+        "import model\nfun main() { println(model.current()) }\n"
+    );
+    assert_eq!(
+        edited[&uri(&model_path)],
+        "module model\n\nfun current() -> Int { return 2 }\n"
+    );
+    assert_eq!(
+        edited[&uri(&extra_path)],
+        "module extra\nimport model\nfun extra() -> Int { return model.current() }\n"
+    );
+    assert_eq!(fs::read_to_string(&extra_path).unwrap(), extra);
+
+    // Reuse the complete package loader: a manifest can introduce a dependency,
+    // and a new source in that dependency must also invalidate the snapshot.
+    fs::create_dir_all(project.root.join("support/src")).unwrap();
+    fs::write(
+        project.root.join("support/qi.toml"),
+        "[project]\nname = \"support\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project.root.join("support/src/lib.qi"),
+        "module lib\nfun helper() -> Int { return 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        project.root.join("qi.toml"),
+        "[project]\nname = \"lsp_fixture\"\n[dependencies]\nsupport = { path = \"support\" }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        rename_at(&mut client, params.clone(), "current")["error"]["code"],
+        -32801
+    );
+    assert_eq!(
+        references_at(&mut client, params.clone(), true)
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let dependency_extra = project.root.join("support/src/extra.qi");
+    fs::write(
+        &dependency_extra,
+        "module extra\nfun added() -> Int { return 3 }\n",
+    )
+    .unwrap();
+    let mut references = params.clone();
+    references["context"] = json!({"includeDeclaration": true});
+    assert_eq!(
+        client.request("textDocument/references", references)["error"]["code"],
+        -32801
+    );
+    assert_eq!(
+        references_at(&mut client, params.clone(), true)
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(rename_at(&mut client, params, "current")
+        .get("error")
+        .is_none());
+    let broken = "fun main() { let value = 1\nprintln(value + missing) }\n";
+    client.notification("textDocument/didChange", json!({"textDocument": {"uri": document_uri, "version": 2}, "contentChanges": [{"text": broken}]}));
+    assert!(!client
+        .diagnostics(&document_uri, 2)
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let params = refactoring_params(&document_uri, broken, "let value", "value");
+    assert_eq!(
+        rename_at(&mut client, params, "current")["error"]["code"],
+        -32803
+    );
+    client.shutdown();
+}
+
+fn refactoring_active(client: &mut Client) -> (Value, Duration) {
+    let deadline = Instant::now();
+    let mut longest = Duration::ZERO;
+    loop {
+        let started = Instant::now();
+        let status = client.request("qi/analysisStatus", json!({}))["result"].clone();
+        longest = longest.max(started.elapsed());
+        assert!(
+            longest < Duration::from_secs(2),
+            "rename heartbeat stalled: {longest:?}"
+        );
+        if status["activeQuery"].as_u64().unwrap() != 0 {
+            return (status, longest);
+        }
+        assert!(
+            deadline.elapsed() < Duration::from_secs(10),
+            "rename never became active: {status}"
+        );
+    }
+}
+
+#[test]
+fn large_project_rename_is_background_cancellable_versioned_and_shutdown_safe() {
+    let project = Project::new();
+    let document_uri = uri(&project.root.join("src/main.qi"));
+    let source = large_source(50_000);
+    let mut client = Client::new(&project);
+    client.stage("initialize large rename project");
+    client.initialize(&project);
+    client.stage("initial 50000-function analysis diagnostics");
+    client.notification(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": document_uri, "version": 1, "text": source}}),
+    );
+    assert_eq!(client.diagnostics(&document_uri, 1), json!([]));
+    client.stage("first rename active heartbeat");
+    let mut params = refactoring_params(&document_uri, &source, "let current", "current");
+    params["newName"] = json!("renamed");
+    let cancelled = client.begin_request("textDocument/rename", params.clone());
+    let (active, mut longest) = refactoring_active(&mut client);
+    client.stage("cancel active rename response");
+    client.notification("$/cancelRequest", json!({"id": cancelled}));
+    assert_eq!(client.response_for(cancelled)["error"]["code"], -32800);
+    client.stage("second rename active heartbeat");
+    let stale = client.begin_request("textDocument/rename", params.clone());
+    let (_, elapsed) = refactoring_active(&mut client);
+    longest = longest.max(elapsed);
+    client.stage("invalidate active rename response");
+    client.notification("textDocument/didChange", json!({"textDocument": {"uri": document_uri, "version": 2}, "contentChanges": [{"text": source}]}));
+    assert_eq!(client.response_for(stale)["error"]["code"], -32801);
+    client.stage("version 2 50000-function analysis diagnostics");
+    assert_eq!(client.diagnostics(&document_uri, 2), json!([]));
+    client.stage("shutdown rename active heartbeat");
+    let shutdown_query = client.begin_request("textDocument/rename", params);
+    let (_, elapsed) = refactoring_active(&mut client);
+    longest = longest.max(elapsed);
+    client.stage("shutdown response and cancelled rename");
+    let started = Instant::now();
+    assert!(client.request("shutdown", Value::Null)["result"].is_null());
+    assert_eq!(client.response_for(shutdown_query)["error"]["code"], -32800);
+    client.stage("exit after active rename shutdown");
+    client.notification("exit", Value::Null);
+    assert_eq!(client.exit_code(), 0);
+    write_async_evidence(
+        "rename-431",
+        json!({"functions": 50_000, "source_bytes": source.len(), "active_status": active, "max_heartbeat_ms": longest.as_secs_f64() * 1000.0, "shutdown_ms": started.elapsed().as_secs_f64() * 1000.0, "cancelled_code": -32800, "stale_code": -32801, "exit_code": 0}),
+    );
 }
 
 #[test]

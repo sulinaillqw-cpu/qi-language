@@ -29,7 +29,7 @@ function Get-CISourceInventory([string]$ProjectRoot, [string]$SharedRoot) {
         @{ group = 'qi'; root = $ProjectRoot; paths = @('crates/qi_frontend','crates/qi_cli','crates/qi_app_runner','crates/qi_host_sdk','crates/qi_inspection_core','crates/qi_inspection_desktop','crates/qi_inspection_android','apps/inspection-records','apps/config-checker','libraries/qi_std','verification/artifact-v10','verification/config-checker/fixtures','verification/for-semantics','verification/inspection-records/fixtures','verification/inspection-records/upgrade-v1/fixtures','verification/inspection-records/windows-acceptance','platforms/inspection-android/app/src/main','platforms/inspection-android/app/src/androidTest','platforms/inspection-android/gradle','scripts','verification/compatibility','verification/ci-394','_ci/shared-source','.github/workflows') },
         @{ group = 'shared'; root = $SharedRoot; paths = @('crates') }
     )
-    $roots[0].paths += @('editors/vscode-qi','verification/releases/424','verification/ci-424')
+    $roots[0].paths += @('editors/vscode-qi','verification/releases/424','verification/releases/431','verification/ci-424')
     foreach ($workspace in $roots) {
         $files = [Collections.Generic.List[object]]::new()
         foreach ($relative in @('Cargo.toml','Cargo.lock')) { $files.Add((Get-Item -LiteralPath (Join-Path $workspace.root $relative) -ErrorAction Stop)) }
