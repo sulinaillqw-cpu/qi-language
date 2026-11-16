@@ -3,8 +3,12 @@ package dev.qi.inspection
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -57,12 +61,27 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val scroll = ScrollView(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+            scroll.setOnApplyWindowInsetsListener { view, insets ->
+                val appearance = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                view.windowInsetsController?.setSystemBarsAppearance(appearance, appearance)
+                val safe = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()
+                )
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+                insets
+            }
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 20, 24, 24)
         }
         scroll.addView(root)
         setContentView(scroll)
+        scroll.requestApplyInsets()
         root.addView(TextView(this).apply { text = "巡检记录"; textSize = 26f })
         status = TextView(this).apply { text = "正在打开记录库…"; textSize = 15f }
         root.addView(status)
@@ -296,6 +315,22 @@ class MainActivity : Activity() {
                         categoryInput.setText(record.getString("category"))
                         notesInput.setText(record.getString("notes"))
                         recordStatus.setSelection(if (record.getString("status") == "open") 0 else 1)
+                    }
+                }
+            })
+            card.addView(Button(this).apply {
+                text = "删除"
+                isEnabled = canInteract()
+                recordButtons.add(this)
+                setOnClickListener {
+                    if (canInteract()) {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("删除记录")
+                            .setMessage("确认删除记录 #" + record.getLong("id") + "  " + record.getString("title") + "？")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("确认删除") { _, _ ->
+                                submit(JSONObject().put("operation", "delete").put("id", record.getLong("id")))
+                            }.show()
                     }
                 }
             })

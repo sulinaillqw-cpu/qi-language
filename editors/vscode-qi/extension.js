@@ -67,9 +67,13 @@ class QiClient {
     request(method, params, token) {
         return new Promise((resolve, reject) => {
             const id = ++this.sequence;
+            const uri = params?.textDocument?.uri;
+            const requestedDocument = vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri);
+            const requestedVersion = requestedDocument?.version;
             const timer = setTimeout(() => {
                 this.pending.delete(id);
                 cancellation?.dispose();
+                try { this.notify("$/cancelRequest", { id }); } catch (_) { /* process already closed */ }
                 reject(new Error(`Qi request timed out: ${method}`));
             }, 30000);
             let cancellation;
@@ -79,7 +83,14 @@ class QiClient {
                 this.pending.delete(id);
                 callback(value);
             };
-            this.pending.set(id, { resolve: (value) => finish(resolve, value), reject: (error) => finish(reject, error) });
+            this.pending.set(id, {
+                resolve: (value) => {
+                    const current = vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri);
+                    finish(resolve, requestedVersion !== undefined &&
+                        (!this.open.has(uri) || current?.version !== requestedVersion) ? null : value);
+                },
+                reject: (error) => finish(reject, error),
+            });
             cancellation = token?.onCancellationRequested(() => {
                 try { this.notify("$/cancelRequest", { id }); } catch (_) { /* process already closed */ }
                 finish(resolve, null);
@@ -122,7 +133,8 @@ class QiClient {
         this.trace(`receive ${message.method ?? "response"}`);
         if (Object.prototype.hasOwnProperty.call(message, "id")) {
             const pending = this.pending.get(message.id);
-            if (message.error) pending?.reject(new Error(message.error.message));
+            if (message.error?.code === -32800 || message.error?.code === -32801) pending?.resolve(null);
+            else if (message.error) pending?.reject(new Error(message.error.message));
             else pending?.resolve(message.result);
             return;
         }
@@ -130,7 +142,8 @@ class QiClient {
         const params = message.params;
         const uri = vscode.Uri.parse(params.uri);
         const document = vscode.workspace.textDocuments.find((document) => document.uri.toString() === uri.toString());
-        if (document && Number.isInteger(params.version) && document.version !== params.version) return;
+        if (Number.isInteger(params.version) &&
+            (!this.open.has(uri.toString()) || !document || document.version !== params.version)) return;
         const diagnostics = params.diagnostics.map((item) => {
             const diagnostic = new vscode.Diagnostic(toRange(item.range), item.message, Math.max(0, (item.severity ?? 1) - 1));
             diagnostic.source = item.source ?? "qi";

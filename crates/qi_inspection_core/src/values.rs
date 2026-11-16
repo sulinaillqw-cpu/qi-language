@@ -79,6 +79,7 @@ impl Bindings {
                 ("Add", vec![named("Draft")]),
                 ("Edit", vec![int, named("Draft")]),
                 ("ImportReplace", vec![named("State")]),
+                ("Delete", vec![int]),
             ],
         )?;
         bindings.schema.check_enum(
@@ -233,6 +234,10 @@ impl Bindings {
                     .enumeration(context, "Command", "Edit", &[id, draft])
             }
             Command::ImportReplace(snapshot) => self.encode_import(context, snapshot, limits),
+            Command::Delete(id) => {
+                let id = context.integer(*id)?;
+                self.schema.enumeration(context, "Command", "Delete", &[id])
+            }
         }
     }
 

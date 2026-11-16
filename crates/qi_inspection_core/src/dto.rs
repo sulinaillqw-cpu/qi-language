@@ -67,6 +67,7 @@ pub enum Command {
     Add(Draft),
     Edit(i64, Draft),
     ImportReplace(Snapshot),
+    Delete(i64),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

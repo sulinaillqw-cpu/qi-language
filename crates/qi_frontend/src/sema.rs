@@ -35,8 +35,12 @@ mod function_values;
 mod generics;
 #[path = "modules.rs"]
 mod modules;
+#[path = "navigation.rs"]
+mod navigation;
 #[path = "operators.rs"]
 mod operators;
+pub(crate) use navigation::DefinitionIndex;
+pub use navigation::SourceDefinition;
 
 /// Semantic failure converted later into one rendered diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +79,7 @@ enum TypedState {
 struct Analyzer<'u, 'o> {
     application: bool,
     observe: Option<&'o dyn Fn(u64) -> bool>,
+    definitions: Option<&'o DefinitionIndex>,
     recursion_depth: usize,
     schema: Option<Schema>,
     type_names: HashMap<String, u32>,
@@ -119,6 +124,8 @@ struct FnContext {
     module: ModuleId,
     /// Resolved parameters in declaration order.
     params: Vec<TypedParameter>,
+    /// Source declarations of generated closure capture parameters.
+    capture_definitions: HashMap<ParameterId, Span>,
     /// Function-flat local table in source declaration order.
     locals: Vec<TypedLocal>,
     /// Next `LocalId` raw value.
@@ -133,31 +140,42 @@ struct FnContext {
 
 /// Runs the full semantic pass and lowers to the shared typed program.
 pub fn analyze_units(units: &[SourceUnit]) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, false, None)
+    analyze_units_profile(units, false, None, None)
+}
+
+pub(crate) fn analyze_units_indexed(
+    units: &[SourceUnit],
+    observe: Option<&dyn Fn(u64) -> bool>,
+    definitions: Option<&DefinitionIndex>,
+) -> Result<TypedProgram, Vec<SemanticError>> {
+    analyze_units_profile(units, false, observe, definitions)
 }
 
 /// Explicit system/application analysis; no implicit changes to ordinary main.
 pub fn analyze_application_units(units: &[SourceUnit]) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, true, None)
+    analyze_units_profile(units, true, None, None)
 }
 
 pub(crate) fn analyze_application_units_observed(
     units: &[SourceUnit],
     observe: Option<&dyn Fn(u64) -> bool>,
 ) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, true, observe)
+    analyze_units_profile(units, true, observe, None)
 }
 
 fn analyze_units_profile(
     units: &[SourceUnit],
     application: bool,
     observe: Option<&dyn Fn(u64) -> bool>,
+    definitions: Option<&DefinitionIndex>,
 ) -> Result<TypedProgram, Vec<SemanticError>> {
     let normalized = modules::resolve_units(units, observe).map_err(|error| vec![error])?;
     let units = normalized.as_deref().unwrap_or(units);
     let specialized = generics::specialize_units(units, observe).map_err(|error| vec![error])?;
     let units = specialized.as_deref().unwrap_or(units);
-    match Analyzer::new(units, application, observe).and_then(|analyzer| analyzer.run()) {
+    match Analyzer::new(units, application, observe, definitions)
+        .and_then(|analyzer| analyzer.run())
+    {
         Ok(program) => Ok(program),
         Err(error) => Err(vec![error]),
     }
@@ -190,6 +208,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         units: &'u [SourceUnit],
         application: bool,
         observe: Option<&'o dyn Fn(u64) -> bool>,
+        definitions: Option<&'o DefinitionIndex>,
     ) -> Result<Self, SemanticError> {
         let (schema, type_names) = collect_schema(units, application, observe)?;
         let mut signatures = Vec::new();
@@ -251,6 +270,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         Ok(Self {
             application,
             observe,
+            definitions,
             recursion_depth: 0,
             schema,
             type_names,
@@ -405,6 +425,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         let mut context = FnContext {
             module: module_id,
             params: Vec::new(),
+            capture_definitions: HashMap::new(),
             locals: Vec::new(),
             next_local: 0,
             scopes: vec![HashMap::new()],
@@ -444,6 +465,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             context
                 .params
                 .push(TypedParameter::new(id, param.name, param.span, ty));
+            self.record_definition(param.span, param.span);
         }
 
         let body_decls: Vec<Stmt> = self
@@ -571,6 +593,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 ));
                 let scope = context.scopes.last_mut().unwrap();
                 scope.insert(name.clone(), (Binding::Local(id), typed_value.ty.clone()));
+                self.record_definition(*name_span, *name_span);
                 Ok(TypedStmt::let_binding(*span, id, typed_value))
             }
             Stmt::Return { span, value } => {
@@ -718,6 +741,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                         });
                     }
                 };
+                self.record_binding(context, binding, *name_span);
                 let typed_value = self.type_expr(context, value)?;
                 if typed_value.ty != expected {
                     return Err(SemanticError {
@@ -807,6 +831,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 ));
             }
             seen[index] = true;
+            self.record_field(&declaration.name, name, *field_span);
             let typed = self.type_expr(context, value)?;
             let expected = member_type(member.ty, self.schema.as_ref().unwrap());
             if typed.ty != expected {
@@ -1046,6 +1071,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                             .unwrap()
                             .insert(name.clone(), (Binding::Pattern(id), ty));
                         slots.push(Some(id));
+                        self.record_definition(*name_span, *name_span);
                     }
                     TypedMatchPattern::Variant {
                         variant: index,
@@ -1145,6 +1171,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         context.scopes.push(HashMap::new());
         let scope = context.scopes.last_mut().unwrap();
         scope.insert(var.to_string(), (Binding::Local(local), Type::Int));
+        self.record_definition(var_span, var_span);
 
         let typed_end = self.type_expr(context, end)?;
         if typed_end.ty != Type::Int {
@@ -1326,6 +1353,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                         expr.span,
                     ));
                 };
+                self.record_binding(context, binding, expr.span);
                 Ok(match binding {
                     Binding::Param(id) => TypedExpr::parameter(expr.span, id, ty),
                     Binding::Local(id) | Binding::Pattern(id) => {
@@ -1388,6 +1416,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                         semantic("QI4101", format!("unknown field `{field}`"), *field_span)
                     })?;
                 let ty = member_type(member.ty, schema);
+                self.record_field(&declaration.name, field, *field_span);
                 Ok(TypedExpr {
                     span: expr.span,
                     ty,
@@ -1631,7 +1660,12 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     },
                 };
             }
-            return self.type_indirect_call(context, &value, args, call_span);
+            let first_definition = self.definitions.map(|index| index.len()).unwrap_or(0);
+            let result = self.type_indirect_call(context, &value, args, call_span);
+            if let Some(index) = self.definitions {
+                index.resolve_call_components(callee_span, first_definition);
+            }
+            return result;
         }
         if matches!(
             callee,

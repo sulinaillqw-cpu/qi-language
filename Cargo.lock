@@ -2667,9 +2667,12 @@ dependencies = [
  "lyi_hir",
  "lyi_vm",
  "qi_frontend",
+ "ring",
+ "semver",
  "serde_json",
  "sha2",
  "toml",
+ "ureq",
 ]
 
 [[package]]

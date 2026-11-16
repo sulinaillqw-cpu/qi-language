@@ -30,6 +30,7 @@ pub struct InspectionApp {
     session: Option<Session>,
     records: Vec<Record>,
     draft: Option<(Option<i64>, Draft)>,
+    delete_candidate: Option<(i64, String)>,
     title_filter: String,
     category_filter: String,
     status_filter: u8,
@@ -75,6 +76,7 @@ impl InspectionApp {
             session: None,
             records: Vec::new(),
             draft: None,
+            delete_candidate: None,
             title_filter: String::new(),
             category_filter: String::new(),
             status_filter: 0,
@@ -172,8 +174,15 @@ impl InspectionApp {
                     self.records = snapshot.records;
                     self.draft = None;
                     self.preview = None;
+                    let deleted = self.delete_candidate.take().is_some();
                     self.message = if response.late_cancelled {
-                        "保存已经完成，取消请求到达时数据已提交".into()
+                        if deleted {
+                            "删除已经完成，取消请求到达时数据已提交".into()
+                        } else {
+                            "保存已经完成，取消请求到达时数据已提交".into()
+                        }
+                    } else if deleted {
+                        "已删除".into()
                     } else {
                         "已保存".into()
                     };
@@ -182,6 +191,7 @@ impl InspectionApp {
                 Outcome::Reloaded(snapshot) => {
                     self.records = snapshot.records;
                     self.preview = None;
+                    self.delete_candidate = None;
                     self.message = "已重新载入".into();
                     self.query_after_commit = true;
                 }
@@ -201,25 +211,37 @@ impl InspectionApp {
                 }
                 Outcome::Export(bytes) => self.export_file(bytes),
                 Outcome::BusinessRejected(error) => {
+                    self.delete_candidate = None;
                     self.show_error(
                         &error.message,
                         format!("{}\n{:?}", error.code, error.target),
                     );
                 }
-                Outcome::Cancelled => self.message = "操作已取消".into(),
+                Outcome::Cancelled => {
+                    self.delete_candidate = None;
+                    self.message = "操作已取消".into();
+                }
                 Outcome::Conflict { .. } => {
+                    self.delete_candidate = None;
                     self.show_error(
                         "记录已被其他窗口更新，请重新载入后再保存",
                         format!("{:?}", response.outcome),
                     );
                 }
-                other => self.show_error(
-                    "操作未完成，请查看详情后重试或重新载入",
-                    format!("{other:?}"),
-                ),
+                Outcome::StorageFailed(error) if self.delete_candidate.is_some() => {
+                    self.show_error("删除未完成，请重试或取消删除", format!("{error:?}"));
+                }
+                other => {
+                    self.delete_candidate = None;
+                    self.show_error(
+                        "操作未完成，请查看详情后重试或重新载入",
+                        format!("{other:?}"),
+                    );
+                }
             }
         } else if let Some(PollResult::UnknownRequest) = result {
             self.pending = None;
+            self.delete_candidate = None;
             self.show_error("请求状态已过期，请重新载入", format!("request_id={id}"));
         }
         if self.pending.is_none() && self.query_after_commit {
@@ -379,7 +401,7 @@ impl eframe::App for InspectionApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
         let busy = self.pending.is_some() || self.file_active;
-        let ready = self.session.is_some() && !busy;
+        let ready = self.session.is_some() && !busy && self.delete_candidate.is_none();
         if busy || (self.session.is_none() && !self.opening_failed) {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
         }
@@ -480,6 +502,25 @@ impl eframe::App for InspectionApp {
                     });
                 });
             }
+            if let Some((id, title)) = self.delete_candidate.clone() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(format!("确认删除记录 #{id}  {title}？"));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("确认删除"))
+                            .clicked()
+                        {
+                            self.submit(Operation::Delete { id });
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("取消删除"))
+                            .clicked()
+                        {
+                            self.delete_candidate = None;
+                        }
+                    });
+                });
+            }
             ui.horizontal(|ui| {
                 let title_label = ui.label("标题包含");
                 let mut title = ui
@@ -529,6 +570,11 @@ impl eframe::App for InspectionApp {
                                     if ui.add_enabled(ready, egui::Button::new("编辑")).clicked()
                                     {
                                         selected = Some(record.clone());
+                                    }
+                                    if ui.add_enabled(ready, egui::Button::new("删除")).clicked()
+                                    {
+                                        self.delete_candidate =
+                                            Some((record.id, record.title.clone()));
                                     }
                                 });
                                 ui.label(format!(

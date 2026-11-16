@@ -27,6 +27,7 @@ use qi_frontend::{analyze_with_source_function_count, QiSourceFile};
 mod artifact;
 mod commands;
 mod debug_adapter;
+mod dependencies;
 mod formatter;
 mod language_server;
 mod project;
@@ -86,6 +87,15 @@ fn help_text() -> String {
         "    qi editor              Create .vscode/tasks.json for this project\n",
         "    qi lsp                 Run the stdio language server\n",
         "    qi dap                 Run the checked VM debug adapter\n",
+        "    qi deps lock           Resolve local catalogs and install locked snapshots\n",
+        "    qi deps update         Re-resolve dependency versions and replace qi.lock\n",
+        "    qi deps bundle --out DIR  Create a portable offline dependency bundle\n",
+        "    qi deps bundle --out DIR --sign-key FILE  Sign a bundle using Ed25519 PKCS8\n",
+        "    qi deps keygen --private FILE --public FILE  Create a new Ed25519 key pair\n",
+        "    qi deps fetch --from URL --trusted-key FILE --out DIR  Download a signed bundle\n",
+        "    qi deps install --from URL --trusted-key FILE  Verify, download and install\n",
+        "    qi deps install --offline --from DIR  Verify and install an offline bundle\n",
+        "        Add --trusted-key FILE for offline signatures; --allow-http for HTTP URLs\n",
         "    qi --version     Print the toolchain version\n",
         "    qi --help        Print this help\n",
         "\n",
@@ -158,6 +168,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command] if command == "debug" => commands::debug_project(),
         [command, code] if command == "explain" => commands::explain(code),
         [command] if command == "editor" => commands::editor(),
+        [command, action, rest @ ..] if command == "deps" => dependencies::dispatch(action, rest),
         [command, ..] => Err(CliError::Usage(format!(
             "unknown command or arguments for `{command}`; see qi --help"
         ))),

@@ -9,13 +9,13 @@
 3. 打开包含 `qi.toml` 的工程目录，在设置中把 `qi.executablePath` 指向实际 `qi.exe` 或 `qi`。默认值通过 PATH 查找。
 4. 打开 `.qi` 文件，通过 Problems 面板查看诊断，通过补全、Hover 和 Go to Definition 使用语言服务。
 
-本轮同时生成可直接安装的 `dist/qi-language-0.1.0-379.vsix`。在 VS Code 的扩展视图执行 Install from VSIX，或使用以下命令。
+需求417的Windows包包含可直接安装的 `qi-language-0.1.0-417.vsix`。在 VS Code 的扩展视图执行 Install from VSIX，或使用以下命令。
 
 ```powershell
-code --install-extension 'F:\qi语言\dist\qi-language-0.1.0-379.vsix'
+code --install-extension 'F:\qi语言\dist\qi-inspection-417-r2\qi-language-0.1.0-417.vsix'
 ```
 
-该包由官方 `@vscode/vsce@4.1.1` 打包，并已在独立 VS Code 1.146.0 profile 中实际安装成功，安装清单确认 `qi-local.qi-language@0.1.0`。证据位于项目的 `target/verification/vscode-qi-smoke/install-20261114-379-first`。
+历史379包由官方 `@vscode/vsce@4.1.1` 打包，并在独立 VS Code 1.146.0 profile 中实际安装成功，安装清单确认 `qi-local.qi-language@0.1.0`。该历史证据位于 `target/verification/vscode-qi-smoke/install-20261114-379-first`。417包采用标准VSIX容器组装当前扩展源码，文件身份记录在417发行收据中。
 
 本地目录安装和用户扩展目录加载方式可参照 VS Code 官方说明。[本地目录安装](https://code.visualstudio.com/updates/v1_74), [扩展目录加载](https://code.visualstudio.com/api/working-with-extensions/publishing-extension)。
 
@@ -34,7 +34,7 @@ code --install-extension 'F:\qi语言\dist\qi-language-0.1.0-379.vsix'
 
 语言服务使用当前工作区第一个文件夹，读取本地工程及 path 依赖，未保存的已打开文件通过内存 overlay 参与分析。位置采用 UTF-16。源码诊断复用真实 Qi 前端。
 
-补全提供已解析的顶层函数、类型、import alias 和一组常用内建函数。Hover 与定义跳转针对顶层声明和 import 限定成员，内建函数提供签名说明。局部变量、参数、字段和 pattern binding 的精确语义索引仍需扩展。未保存内容保留在内存中，关闭文档后重新使用磁盘文本。
+补全与 Hover 提供已解析的顶层函数、类型、import 限定成员和一组常用内建函数的签名说明。定义跳转还支持局部变量、赋值目标、函数与闭包参数、捕获变量、for 变量、match 载荷绑定及结构体字段。字段按编译器推导的所属类型定位，泛型字段定位到模板声明。未保存修改参与分析，返回位置采用 UTF-16，依赖定义返回实际包路径的 file URI。关闭文档后重新使用磁盘文本。
 
 帧体上限为 8 MiB，header 上限为 8 KiB。一次前端分析同步完成，客户端取消会丢弃对应查询结果。服务当前采用单根工作区和 full-document 同步。
 

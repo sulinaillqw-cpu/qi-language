@@ -29,6 +29,7 @@ use ast::SourceUnit;
 use lexer::LexError;
 use parser::ParseError;
 use sema::SemanticError;
+pub use sema::SourceDefinition;
 
 /// One input source file, in project-relative path form (`src/main.qi`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +107,85 @@ pub fn analyze_with_source_function_count(
     analyze_profile(files, source_ids, false, None)
 }
 
+/// Performs ordinary analysis and records exact source binding resolutions.
+/// Resolutions observed before a semantic error remain available to editors.
+pub fn analyze_with_definitions(
+    files: &[QiSourceFile],
+    source_ids: &[SourceId],
+) -> (
+    Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>>,
+    Vec<SourceDefinition>,
+) {
+    let definitions = sema::DefinitionIndex::default();
+    let result = analyze_profile_indexed(files, source_ids, false, None, Some(&definitions));
+    (result, definitions.into_definitions())
+}
+
+/// Source syntax retained for editor indexing even when a body is incomplete.
+pub struct SourceSyntax {
+    pub tokens: Vec<lexer::Token>,
+    pub unit: Result<SourceUnit, parser::ParseError>,
+}
+
+/// Lexes and parses one source under the caller's cooperative control.
+pub fn syntax_controlled(
+    source: SourceId,
+    path: &str,
+    text: &str,
+    control: &dyn CompileControl,
+) -> Result<SourceSyntax, ControlledCompileError> {
+    with_compile_control(control, |observe| {
+        let tokens = lexer::lex_observed(source, text, Some(observe))
+            .map_err(|error| vec![lex_diagnostic(&error)])?;
+        let unit = parser::parse_observed(source, path, &tokens, Some(observe));
+        Ok(SourceSyntax { tokens, unit })
+    })
+}
+
+fn with_compile_control<T>(
+    control: &dyn CompileControl,
+    run: impl FnOnce(&dyn Fn(u64) -> bool) -> Result<T, Vec<Diagnostic>>,
+) -> Result<T, ControlledCompileError> {
+    let first_abort = Cell::new(None);
+    let observe = |work| {
+        if first_abort.get().is_some() {
+            return false;
+        }
+        match control.observe(work) {
+            Ok(()) => true,
+            Err(abort) => {
+                first_abort.set(Some(abort));
+                false
+            }
+        }
+    };
+    let result = run(&observe);
+    if let Some(abort) = first_abort.get() {
+        return Err(ControlledCompileError::Abort(abort));
+    }
+    result.map_err(ControlledCompileError::Diagnostics)
+}
+
+/// Editor analysis sharing the host's cancellation control. Controlled parsing
+/// and semantic traversal use the existing 128-level recursion boundary.
+pub fn analyze_with_definitions_controlled(
+    files: &[QiSourceFile],
+    source_ids: &[SourceId],
+    control: &dyn CompileControl,
+) -> (
+    Result<(lyi_hir::TypedProgram, usize), ControlledCompileError>,
+    Vec<SourceDefinition>,
+) {
+    let definitions = sema::DefinitionIndex::default();
+    let result = with_compile_control(control, |observe| {
+        analyze_profile_indexed(files, source_ids, false, Some(observe), Some(&definitions))
+    });
+    if matches!(result, Err(ControlledCompileError::Abort(_))) {
+        return (result, Vec::new());
+    }
+    (result, definitions.into_definitions())
+}
+
 /// Explicit application profile: same-schema system prelude and app_main entry.
 /// Ordinary analyze continues to require the zero-parameter Unit main.
 pub fn analyze_application(
@@ -128,26 +208,10 @@ pub fn analyze_application_controlled(
     source_ids: &[SourceId],
     control: &dyn CompileControl,
 ) -> Result<lyi_hir::TypedProgram, ControlledCompileError> {
-    let first_abort = Cell::new(None);
-    let observe = |work| {
-        if first_abort.get().is_some() {
-            return false;
-        }
-        match control.observe(work) {
-            Ok(()) => true,
-            Err(abort) => {
-                first_abort.set(Some(abort));
-                false
-            }
-        }
-    };
-    let result = analyze_profile(files, source_ids, true, Some(&observe));
-    if let Some(abort) = first_abort.get() {
-        return Err(ControlledCompileError::Abort(abort));
-    }
-    result
-        .map(|(program, _)| program)
-        .map_err(ControlledCompileError::Diagnostics)
+    with_compile_control(control, |observe| {
+        analyze_profile(files, source_ids, true, Some(observe))
+    })
+    .map(|(program, _)| program)
 }
 
 fn analyze_profile(
@@ -155,6 +219,16 @@ fn analyze_profile(
     source_ids: &[SourceId],
     application: bool,
     observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>> {
+    analyze_profile_indexed(files, source_ids, application, observe, None)
+}
+
+fn analyze_profile_indexed(
+    files: &[QiSourceFile],
+    source_ids: &[SourceId],
+    application: bool,
+    observe: Option<&dyn Fn(u64) -> bool>,
+    definitions: Option<&sema::DefinitionIndex>,
 ) -> Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>> {
     if observe.is_some_and(|observe| !observe(1)) {
         return Err(Vec::new());
@@ -177,6 +251,9 @@ fn analyze_profile(
                 continue;
             }
         };
+        if let Some(definitions) = definitions {
+            definitions.record_tokens(*source_id, &tokens);
+        }
         match parser::parse_observed(*source_id, &file.name, &tokens, observe) {
             Ok(unit) => units.push(unit),
             Err(error) => diagnostics.push(parse_diagnostic(&error)),
@@ -191,7 +268,7 @@ fn analyze_profile(
     let result = if application {
         sema::analyze_application_units_observed(&units, observe)
     } else {
-        sema::analyze_units(&units)
+        sema::analyze_units_indexed(&units, observe, definitions)
     };
     result
         .map(|program| (program, source_function_count))

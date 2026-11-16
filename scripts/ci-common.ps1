@@ -29,12 +29,14 @@ function Get-CISourceInventory([string]$ProjectRoot, [string]$SharedRoot) {
         @{ group = 'qi'; root = $ProjectRoot; paths = @('crates/qi_frontend','crates/qi_cli','crates/qi_app_runner','crates/qi_host_sdk','crates/qi_inspection_core','crates/qi_inspection_desktop','crates/qi_inspection_android','apps/inspection-records','apps/config-checker','libraries/qi_std','verification/artifact-v10','verification/config-checker/fixtures','verification/for-semantics','verification/inspection-records/fixtures','verification/inspection-records/upgrade-v1/fixtures','verification/inspection-records/windows-acceptance','platforms/inspection-android/app/src/main','platforms/inspection-android/app/src/androidTest','platforms/inspection-android/gradle','scripts','verification/compatibility','verification/ci-394','_ci/shared-source','.github/workflows') },
         @{ group = 'shared'; root = $SharedRoot; paths = @('crates') }
     )
+    $roots[0].paths += @('editors/vscode-qi','verification/releases/424','verification/ci-424')
     foreach ($workspace in $roots) {
         $files = [Collections.Generic.List[object]]::new()
         foreach ($relative in @('Cargo.toml','Cargo.lock')) { $files.Add((Get-Item -LiteralPath (Join-Path $workspace.root $relative) -ErrorAction Stop)) }
         if ($workspace.group -eq 'qi') {
             $files.Add((Get-Item -LiteralPath (Join-Path $workspace.root '.gitattributes') -ErrorAction Stop))
-            foreach ($relative in @('verification/inspection-records/windows-check-388.ps1','verification/inspection-records/windows-rules-check.ps1','verification/inspection-records/android-ui-smoke.py','platforms/inspection-android/build.gradle.kts','platforms/inspection-android/settings.gradle.kts','platforms/inspection-android/gradle.properties','platforms/inspection-android/gradlew','platforms/inspection-android/gradlew.bat','platforms/inspection-android/app/build.gradle.kts')) {
+            $files.Add((Get-Item -LiteralPath (Join-Path $workspace.root 'verification/inspection-records/android-delete-ui-smoke.py') -ErrorAction Stop))
+            foreach ($relative in @('verification/inspection-records/windows-check-388.ps1','verification/inspection-records/windows-rules-check.ps1','verification/inspection-records/windows-delete-check.ps1','verification/inspection-records/sqlite-operation-probe.py','verification/inspection-records/windows-notes-capacity-check.ps1','verification/inspection-records/notes-capacity-gui.py','verification/inspection-records/android-ui-smoke.py','platforms/inspection-android/build.gradle.kts','platforms/inspection-android/settings.gradle.kts','platforms/inspection-android/gradle.properties','platforms/inspection-android/gradlew','platforms/inspection-android/gradlew.bat','platforms/inspection-android/app/build.gradle.kts')) {
                 $files.Add((Get-Item -LiteralPath (Join-Path $workspace.root $relative) -ErrorAction Stop))
             }
         }
@@ -90,13 +92,19 @@ function Assert-CIAndroidEmulator($Preflight, [string]$Serial, [string]$ApkSha25
 function Read-CITestOutput([string[]]$Lines, [string]$Package, $Contract) {
     $targets = [Collections.Generic.List[object]]::new()
     $ignored = [Collections.Generic.List[object]]::new()
-    $current = $null
+    # Cargo target names use stderr while libtest results use stdout. Their
+    # relative arrival can differ, but each stream preserves target order.
+    $names = [Collections.Generic.List[string]]::new()
     foreach ($line in $Lines) {
-        if ($line -match '^\s*Running unittests src[\\/]lib\.rs ') { $current = 'lib' }
-        elseif ($line -match '^\s*Running unittests src[\\/]main\.rs ') { $current = 'bin' }
-        elseif ($line -match '^\s*Running tests[\\/](?<name>[^\\/]+)\.rs ') { $current = 'test:' + $Matches.name }
-        elseif ($line -match '^\s*Doc-tests ') { $current = 'doc' }
-        elseif ($line -match '^test (?<name>\S+) \.\.\. ignored(?:, (?<reason>.*))?$') {
+        if ($line -match '^\s*Running unittests src[\\/]lib\.rs ') { $names.Add('lib') }
+        elseif ($line -match '^\s*Running unittests src[\\/]main\.rs ') { $names.Add('bin') }
+        elseif ($line -match '^\s*Running tests[\\/](?<name>[^\\/]+)\.rs ') { $names.Add('test:' + $Matches.name) }
+        elseif ($line -match '^\s*Doc-tests ') { $names.Add('doc') }
+    }
+    foreach ($line in $Lines) {
+        $current = if ($targets.Count -lt $names.Count) { $names[$targets.Count] } else { $null }
+        if ($line -match '^test (?<name>\S+) \.\.\. ignored(?:, (?<reason>.*))?$') {
+            if (-not $current) { throw "Unassociated ignored test in $Package" }
             $ignored.Add([pscustomobject]@{target=$current;name=$Matches.name;reason=$Matches.reason})
         }
         elseif ($line -match '^test result: (?<status>ok|FAILED)\. (?<passed>\d+) passed; (?<failed>\d+) failed; (?<ignored>\d+) ignored; .*?(?<filtered>\d+) filtered out;') {
@@ -104,10 +112,10 @@ function Read-CITestOutput([string[]]$Lines, [string]$Package, $Contract) {
             if ($Matches.status -ne 'ok' -or [int]$Matches.failed -ne 0 -or [int]$Matches.filtered -ne 0) { throw "Failed or filtered test target in $Package/$current" }
             if (@($targets | Where-Object target -eq $current).Count) { throw "Duplicate test summary in $Package/$current" }
             $targets.Add([pscustomobject]@{target=$current;passed=[int]$Matches.passed;failed=[int]$Matches.failed;ignored=[int]$Matches.ignored;filtered=[int]$Matches.filtered})
-            $current = $null
         }
     }
     if (-not $targets.Count) { throw "No libtest summaries in $Package" }
+    if ($targets.Count -ne $names.Count) { throw "Missing libtest summary in $Package" }
     foreach ($required in $Contract.targets) {
         $actual = @($targets | Where-Object target -eq $required.name)
         if ($actual.Count -ne 1 -or $actual[0].passed -lt $required.minimum_passed) { throw "Missing or insufficient tests in $Package/$($required.name)" }

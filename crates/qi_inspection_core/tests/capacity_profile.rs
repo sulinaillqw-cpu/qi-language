@@ -98,7 +98,7 @@ impl Evidence {
                     "checkpoint_batch_elements": profile.lists.checkpoint_batch_elements
                 }
             },
-            "delete_operation": "absent in the existing Qi Command and session Operation contracts",
+            "delete_operation": "Command::Delete(Int) through Session::Apply; covered by delete_operations",
             "steps": self.steps,
             "failures": self.failures
         });

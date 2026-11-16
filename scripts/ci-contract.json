@@ -1,7 +1,8 @@
 {
   "schema_version": 1,
-  "requirements_version": 408,
-  "minimum_total_passed": 342,
+  "requirements_version": 424,
+  "minimum_total_passed": 378,
+  "editor_protocol_minimum_passed": 2,
   "shared_vm": {
     "name": "lyi_vm",
     "host_test_scope": "Shared checked execution and text scan limits",
@@ -118,7 +119,7 @@
       "targets": [
         {
           "name": "bin",
-          "minimum_passed": 0
+          "minimum_passed": 1
         },
         {
           "name": "test:aggregate_cli",
@@ -133,6 +134,14 @@
           "minimum_passed": 4
         },
         {
+          "name": "test:dependency_cli",
+          "minimum_passed": 9
+        },
+        {
+          "name": "test:remote_dependency_cli",
+          "minimum_passed": 8
+        },
+        {
           "name": "test:function_values_cli",
           "minimum_passed": 14
         },
@@ -142,7 +151,7 @@
         },
         {
           "name": "test:lsp_cli",
-          "minimum_passed": 6
+          "minimum_passed": 12
         },
         {
           "name": "test:toolchain_cli",
@@ -190,6 +199,10 @@
         {
           "name": "test:generics",
           "minimum_passed": 9
+        },
+        {
+          "name": "test:navigation",
+          "minimum_passed": 4
         },
         {
           "name": "test:list_frontend",
@@ -268,6 +281,10 @@
         {
           "name": "lib",
           "minimum_passed": 11
+        },
+        {
+          "name": "test:delete_operations",
+          "minimum_passed": 8
         },
         {
           "name": "test:engine_roundtrip",

@@ -4,6 +4,7 @@ param(
     [string]$CargoPath = 'cargo',
     [string]$RustcPath = 'rustc',
     [string]$PythonPath = '',
+    [string]$NodePath = 'node',
     [string]$OutputDirectory = '',
     [int]$RequirementsVersion = 391
 )
@@ -31,17 +32,25 @@ $result = [ordered]@{
 $before = $null
 $exitCode = 0
 $oldRecoveryEvidence = $env:QI_STORAGE_RECOVERY_EVIDENCE
+$oldEditorCli = $env:QI_TEST_BIN
+$oldAsyncEvidence = $env:QI_ASYNC_LSP_EVIDENCE_DIR
 $env:QI_STORAGE_RECOVERY_EVIDENCE = Join-Path $output 'storage-recovery'
+$env:QI_ASYNC_LSP_EVIDENCE_DIR = Join-Path $output 'async-lsp'
 Push-Location -LiteralPath $project
 try {
-    $cargo = (Get-Command $CargoPath -CommandType Application -ErrorAction Stop).Source
-    $rustc = (Get-Command $RustcPath -CommandType Application -ErrorAction Stop).Source
+    $cargo = (Get-Command $CargoPath -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $rustc = (Get-Command $RustcPath -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $python = Resolve-CIPythonPath $PythonPath
-    foreach ($tool in @(@{name='cargo';path=$cargo},@{name='rustc';path=$rustc},@{name='python';path=$python})) {
+    $node = (Get-Command $NodePath -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    foreach ($tool in @(@{name='cargo';path=$cargo},@{name='rustc';path=$rustc},@{name='python';path=$python},@{name='node';path=$node})) {
         $probe = Invoke-CINative $tool.path @('--version') (Join-Path $output ($tool.name + '-version.log'))
         $result.processes.Add(($probe | Select-Object * -ExcludeProperty lines))
         Assert-CINative $probe $tool.name
     }
+    $parserCheck = & (Join-Path $project 'verification/ci-424/log-order-test.ps1')
+    if ($parserCheck.status -ne 'passed') { throw 'CI parser regression failed' }
+    Write-CIJson (Join-Path $output 'ci-parser-self-test.json') $parserCheck
+    $result.ci_log_parser = $parserCheck
     $before = Get-CISourceInventory $project $shared
     Write-CIJson (Join-Path $output 'source-before.json') $before
     $result.source_before_sha256 = $before.sha256
@@ -65,6 +74,20 @@ try {
         Assert-CINative $process $package.name
         $result.packages.Add((Read-CITestOutput $process.lines $package.name $package))
     }
+    $targetDirectory = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $project 'target' }
+    if (-not [IO.Path]::IsPathRooted($targetDirectory)) { $targetDirectory = Join-Path $project $targetDirectory }
+    $cliName = if ($IsWindows) { 'qi.exe' } else { 'qi' }
+    $editorCli = Join-Path $targetDirectory ('debug/' + $cliName)
+    $env:QI_TEST_BIN = (Get-Item -LiteralPath $editorCli -ErrorAction Stop).FullName
+    $editorProcess = Invoke-CINative $node @('--test','--test-reporter=tap',(Join-Path $project 'editors/vscode-qi/test/protocol.test.cjs')) (Join-Path $output 'editor-protocol.log')
+    $result.processes.Add(($editorProcess | Select-Object * -ExcludeProperty lines))
+    Assert-CINative $editorProcess 'editor protocol'
+    $editorSummary = $editorProcess.lines -join "`n"
+    if ($editorSummary -notmatch '(?m)^# pass ([1-9][0-9]*)\s*$') { throw 'Editor protocol did not report passing tests' }
+    $editorPassed = [int]$Matches[1]
+    if ($editorPassed -lt $contract.editor_protocol_minimum_passed) { throw 'Editor protocol pass minimum was not reached' }
+    if ($editorSummary -notmatch '(?m)^# fail 0\s*$' -or $editorSummary -notmatch '(?m)^# skipped 0\s*$') { throw 'Editor protocol reported failures or skipped tests' }
+    $result.editor_protocol = [pscustomobject]@{passed=$editorPassed;failed=0;skipped=0;selected_cli=(Get-CIIdentity $env:QI_TEST_BIN);node=(Get-CIIdentity $node)}
     $result.passed = [int](($result.packages | Measure-Object passed -Sum).Sum)
     $result.failed = 0
     $result.ignored = @($result.packages | ForEach-Object { $_.ignored }).Count
@@ -89,6 +112,8 @@ finally {
     $result.completed_utc = [DateTime]::UtcNow.ToString('o')
     Write-CIJson (Join-Path $output 'result.json') $result
     $env:QI_STORAGE_RECOVERY_EVIDENCE = $oldRecoveryEvidence
+    $env:QI_TEST_BIN = $oldEditorCli
+    $env:QI_ASYNC_LSP_EVIDENCE_DIR = $oldAsyncEvidence
     Pop-Location
 }
 Write-Host ("CI {0} evidence {1}" -f $result.status,$output)

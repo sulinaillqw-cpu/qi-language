@@ -13,7 +13,8 @@ struct Draft { title: String
     notes: String }
 enum Command { Add(Draft)
     Edit(Int, Draft)
-    ImportReplace(State) }
+    ImportReplace(State)
+    Delete(Int) }
 enum ErrorTarget { Document
     Field(String)
     RecordField(Int, String) }
@@ -208,6 +209,21 @@ fun inspection_apply(state: State, command: Command) -> ApplyResult {
                 ValidationResult::Invalid(error) => { return ApplyResult::Rejected(error) }
             }
         }
+        Command::Delete(id) => {
+            let records = sorted_records(state.records)
+            let retained = List<Record>()
+            let found = false
+            for i in 0..list_length(records) {
+                let record = list_get(records, i)
+                if record.id == id {
+                    found = true
+                } else { retained = list_append(retained, record) }
+            }
+            if found == false {
+                return ApplyResult::Rejected(BusinessError(code: "RecordNotFound", target: ErrorTarget::RecordField(id, "id"), message: "找不到记录"))
+            }
+            return ApplyResult::Accepted(State(next_id: state.next_id, records: retained))
+        }
     }
 }
 
@@ -271,6 +287,7 @@ fun inspection_apply_with_rule(state: State, command: Command, rule: fun(Draft) 
                         }
                     }
                 }
+                Command::Delete(id) => {}
             }
             return ApplyResult::Accepted(candidate)
         }

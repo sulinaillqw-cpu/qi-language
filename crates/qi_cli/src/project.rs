@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use lyi_diagnostics::SourceMap;
 use qi_frontend::QiSourceFile;
 
-use crate::{CliError, LoadedProject, LoadedSource};
+use crate::{dependencies, CliError, LoadedProject, LoadedSource};
 
 pub(crate) struct Package {
     pub name: String,
@@ -47,7 +47,13 @@ pub(crate) fn source_paths(root: &Path, directory: &Path) -> Result<Vec<PathBuf>
         directory: &Path,
         seen: &mut BTreeSet<PathBuf>,
         paths: &mut Vec<PathBuf>,
+        depth: usize,
     ) -> Result<(), CliError> {
+        if depth > 64 || seen.len() >= 4096 {
+            return Err(problem(
+                "source discovery exceeds 64 levels or 4096 directories",
+            ));
+        }
         let resolved = fs::canonicalize(directory)
             .map_err(|error| problem(format!("cannot read `{}`: {error}", directory.display())))?;
         if !resolved.starts_with(root) {
@@ -63,10 +69,17 @@ pub(crate) fn source_paths(root: &Path, directory: &Path) -> Result<Vec<PathBuf>
                 directory.display()
             )));
         }
-        let mut entries = fs::read_dir(directory)
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(directory)
             .map_err(|error| problem(format!("cannot list `{}`: {error}", directory.display())))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| problem(format!("cannot read source directory entry: {error}")))?;
+        {
+            if entries.len() >= 16384 {
+                return Err(problem("source directory exceeds 16384 entries"));
+            }
+            entries.push(entry.map_err(|error| {
+                problem(format!("cannot read source directory entry: {error}"))
+            })?);
+        }
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let path = entry.path();
@@ -81,20 +94,26 @@ pub(crate) fn source_paths(root: &Path, directory: &Path) -> Result<Vec<PathBuf>
                 )));
             }
             if resolved.is_dir() {
-                visit(root, &path, seen, paths)?;
+                visit(root, &path, seen, paths, depth + 1)?;
             } else if path.extension().is_some_and(|extension| extension == "qi") {
+                if paths.len() >= 4096 {
+                    return Err(problem("package exceeds 4096 source files"));
+                }
                 paths.push(path);
             }
         }
         Ok(())
     }
     let mut paths = Vec::new();
-    visit(root, directory, &mut BTreeSet::new(), &mut paths)?;
+    visit(root, directory, &mut BTreeSet::new(), &mut paths, 0)?;
     paths.sort();
     Ok(paths)
 }
 
 struct Resolver {
+    locked_roots: Option<BTreeMap<String, PathBuf>>,
+    locked_contents: BTreeMap<String, dependencies::Snapshot>,
+    locked_root_manifest: Option<String>,
     active: Vec<PathBuf>,
     aliases: BTreeMap<String, PathBuf>,
     packages: BTreeSet<(PathBuf, String)>,
@@ -142,7 +161,25 @@ impl Resolver {
                 )));
             }
         }
-        let (manifest, manifest_text) = manifest(&root)?;
+        let locked_text = match alias {
+            Some(alias) => self
+                .locked_contents
+                .get(alias)
+                .map(|contents| {
+                    String::from_utf8(contents["qi.toml"].clone())
+                        .map_err(|error| problem(error.to_string()))
+                })
+                .transpose()?,
+            None => self.locked_root_manifest.clone(),
+        };
+        let (manifest, manifest_text) = match locked_text {
+            Some(text) => (
+                text.parse::<toml::Table>()
+                    .map_err(|error| problem(error.to_string()))?,
+                text,
+            ),
+            None => manifest(&root)?,
+        };
         let manifest_name = alias
             .map(|alias| format!("deps/{alias}/qi.toml"))
             .unwrap_or_else(|| "qi.toml".to_owned());
@@ -171,35 +208,26 @@ impl Resolver {
                 if !alias_valid(dependency_alias) {
                     return Err(problem(format!("invalid dependency alias `{dependency_alias}`; expected an ASCII identifier")));
                 }
-                let declaration = declaration.as_table().ok_or_else(|| {
-                    problem(format!(
-                        "dependency `{dependency_alias}` needs {{ path = \"...\" }}"
-                    ))
-                })?;
-                if declaration.len() != 1 || !declaration.contains_key("path") {
-                    return Err(problem(format!(
-                        "dependency `{dependency_alias}` supports exactly one local `path` field"
-                    )));
-                }
-                let path = declaration["path"]
-                    .as_str()
-                    .filter(|path| !path.is_empty())
-                    .ok_or_else(|| {
+                let resolved = match &self.locked_roots {
+                    Some(roots) => roots.get(dependency_alias).cloned().ok_or_else(|| {
                         problem(format!(
-                            "dependency `{dependency_alias}` path must be nonempty text"
+                            "qi.lock is missing dependency `{dependency_alias}`"
                         ))
-                    })?;
-                let path = root.join(path);
-                let resolved = fs::canonicalize(&path).map_err(|error| {
-                    problem(format!(
-                        "cannot resolve dependency `{dependency_alias}` at `{}`: {error}",
-                        path.display()
-                    ))
-                })?;
+                    })?,
+                    None => dependencies::unlocked_path(&root, dependency_alias, declaration)?,
+                };
                 self.package(resolved, Some(dependency_alias))?;
             }
         }
-        let paths = source_paths(&root, &root.join("src"))?;
+        let locked_contents = alias.and_then(|alias| self.locked_contents.get(alias));
+        let paths = match locked_contents {
+            Some(contents) => contents
+                .keys()
+                .filter(|path| path.as_str() != "qi.toml")
+                .map(|relative| root.join(relative))
+                .collect(),
+            None => source_paths(&root, &root.join("src"))?,
+        };
         if paths.is_empty() {
             return Err(problem(format!(
                 "`{}/src` contains no `.qi` files",
@@ -222,10 +250,18 @@ impl Resolver {
             }
             let source_name = match alias {
                 Some(alias) => format!("deps/{alias}/{relative}"),
-                None => relative,
+                None => relative.clone(),
             };
-            let text = fs::read_to_string(path)
-                .map_err(|error| problem(format!("cannot read `{}`: {error}", path.display())))?;
+            let text = match locked_contents {
+                Some(contents) => {
+                    String::from_utf8(contents[&relative].clone()).map_err(|error| {
+                        problem(format!("invalid UTF-8 in `{}`: {error}", path.display()))
+                    })?
+                }
+                None => fs::read_to_string(path).map_err(|error| {
+                    problem(format!("cannot read `{}`: {error}", path.display()))
+                })?,
+            };
             if text.len() > u32::MAX as usize {
                 return Err(problem(format!(
                     "source `{source_name}` exceeds the source-span byte range"
@@ -246,7 +282,17 @@ impl Resolver {
 pub(crate) fn load(root: &Path) -> Result<Package, CliError> {
     let root = fs::canonicalize(root)
         .map_err(|error| problem(format!("cannot resolve project root: {error}")))?;
+    let locked = dependencies::load_lock(&root)?;
+    let lock_text = locked.as_ref().map(|graph| graph.text.clone());
+    let locked_root_manifest = locked.as_ref().map(|graph| graph.root_manifest.clone());
+    let locked_contents = locked
+        .as_ref()
+        .map(|graph| graph.contents.clone())
+        .unwrap_or_default();
     let mut resolver = Resolver {
+        locked_roots: locked.map(|graph| graph.roots),
+        locked_contents,
+        locked_root_manifest,
         active: Vec::new(),
         aliases: BTreeMap::new(),
         packages: BTreeSet::new(),
@@ -255,6 +301,9 @@ pub(crate) fn load(root: &Path) -> Result<Package, CliError> {
         physical_paths: BTreeMap::new(),
     };
     let (name, own_paths) = resolver.package(root, None)?;
+    if let Some(text) = lock_text {
+        resolver.manifests.push(("qi.lock".to_owned(), text));
+    }
     resolver
         .sources
         .sort_by(|left, right| left.name.cmp(&right.name));

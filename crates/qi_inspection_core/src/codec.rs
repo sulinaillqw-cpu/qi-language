@@ -173,6 +173,9 @@ pub fn decode_request(
             id: wire.id.ok_or_else(|| missing("id"))?,
             draft: wire.draft.ok_or_else(|| missing("draft"))?.edit()?,
         },
+        "delete" => Operation::Delete {
+            id: wire.id.ok_or_else(|| missing("id"))?,
+        },
         "query" => Operation::Query(wire.query.ok_or_else(|| missing("query"))?.into()),
         "preview_import" => Operation::PreviewImport(attachment.to_vec()),
         "import_replace" => Operation::ImportReplace {
@@ -186,6 +189,7 @@ pub fn decode_request(
     let expected = match wire.operation.as_str() {
         "add" => (true, false, false, false, false),
         "edit" => (true, true, false, false, false),
+        "delete" => (false, true, false, false, false),
         "query" => (false, false, true, false, false),
         "import_replace" => (false, false, false, true, false),
         "configure_rules" => (false, false, false, false, true),

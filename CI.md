@@ -1,5 +1,9 @@
 # Qi 持续验证
 
+需求424的默认核心入口验证七Qi包至少378项、共享VM15项和真实CLI扩展协议2项。LSP的12项回归包含后台分析响应与取消，远程依赖8项回归使用真实TCP传输和Ed25519签名，另有签名内容快照的目录替换回归。源码与原始日志随GitHub Actions核心制品上传，异步测量保存在`async-lsp`子目录。
+
+当前环境需要PowerShell7、Rust1.95.0、Python3.11及以上和Node.js。本机可执行`./scripts/ci.ps1 -RequirementsVersion 424 -OutputDirectory ./target/verification/ci-424-my-run`，可用`-NodePath`指定Node程序。运行时扩展测试明确使用本次编译的`qi.exe`，回执记录程序身份。GitHub默认执行核心回归，两个设备UI任务由已有workflow_dispatch参数启用。本轮Android实际验收使用本机API35模拟器，包含删除流程。
+
 需求394在391的七包与平台入口上增加同仓共享源码准备和完整输入核对，2026-11-15。`scripts/ci.ps1`执行兼容策略检查和完整七包回归。每个目标的通过数、忽略项、原生退出码、源文件身份及原始日志写入独立证据目录。Windows与Android的实际UI流程有各自平台入口和工作流任务。
 
 ## 本机核心检查
@@ -14,16 +18,16 @@
 
 ```powershell
 & .\scripts\ci-prepare-shared.ps1 -OutputDirectory .\target\verification\ci-prepare-my-run
-& .\scripts\ci.ps1 -RequirementsVersion 394 -OutputDirectory .\target\verification\ci-my-run
+& .\scripts\ci.ps1 -RequirementsVersion 424 -OutputDirectory .\target\verification\ci-my-run
 ```
 
-准备入口验证MANIFEST schema、精确文件集合、相对路径、逐文件字节数和SHA256，以及`source_snapshot`。清单按路径Ordinal升序排列，每条使用UTF8无BOM编码的`path<TAB>bytes<TAB>lowercase_sha256<LF>`，拼接后计算SHA256。当前快照为`e4ce4212268eaada59ab026078ee6746ec0f3ea62aaaff823a963930096b9734`。它标识当前共享源码内容。
+准备入口验证MANIFEST schema、精确文件集合、相对路径、逐文件字节数和SHA256，以及`source_snapshot`。清单按路径Ordinal升序排列，每条使用UTF8无BOM编码的`path<TAB>bytes<TAB>lowercase_sha256<LF>`，拼接后计算SHA256。当前快照为`197cceb47e9438932a1b92d4ed586ac8bf6f6dc9c1402387cf9aafdc756078ff`。它标识当前共享源码内容。
 
 创建相邻目录时，入口先在本次临时目录复制并验证全部字节，再移动到最终路径。已有相邻源码相同时复用，存在不同源码时返回失败并保留原文件。`-VerifyOnly`可以仅核对现有相邻源码，准备结果写入独立`result.json`。项目中的`.gitattributes`保留共享快照和配置夹具的原始字节，固定兼容调用者与制品继续按各自规则检出。
 
 可以显式传入`-CargoPath`、`-RustcPath`、`-PythonPath`。Python默认先通过`py -3`查找实际解释器，再尝试`python`和`python3`。每次选择新输出目录，省略路径会自动创建GUID目录。入口从脚本位置确定工程根目录，可从其他工作目录调用。
 
-核心与平台入口的`-RequirementsVersion`默认值为391，本轮工作流显式传入394。该参数写入外层`result.json`并用于默认输出目录前缀，Android预检与九阶段入口同步接收该参数。
+核心与平台入口的`-RequirementsVersion`默认值为391，当前工作流显式传入424。该参数写入外层`result.json`并用于默认输出目录前缀，Android预检与九阶段入口同步接收该参数。
 
 核心入口依次记录工具版本和源码身份，运行`verification/compatibility/check-policy.py --output ...`及共享VM的15项checked_execution_limits回归，再对下列包执行`cargo test -p 包名 --locked --color never -- --test-threads=1`。巡检核心采用`--release`验证产品优化构建和容量时限，其余包使用默认test profile。共享VM计数与七包总数分别登记在结果中。
 
@@ -37,7 +41,7 @@
 | qi_inspection_android | 0 | 主机目标编译，当前主机单测为零 |
 | qi_inspection_desktop | 0 | 主机目标编译，实际界面交由Windows平台任务 |
 
-当前合同最低总数为342。需求401加入3项执行控制组合、2项历史v1数据接收和1项产品容量验收，历史394的核心数量为336。合同逐目标记录下限，零单测或零doc-test目标也单独列出。入口拒绝缺失、重复、失败、过滤后的摘要，拒绝未登记的ignored项，并在结束时重新核对同一输入集合。七包日志和`result.json`记录实际数量。合同文件中的全部十项ignored有完整名称和用途，其中子进程helper由父测试显式启动，其余大型测量保留显式执行方式。[目标合同](scripts/ci-contract.json)
+当前合同最低总数为366。需求417加入8项删除、4项语义索引、3项LSP跳转和9项依赖管理回归，需求401的342项及394的336项保留各次历史结果。合同逐目标记录下限，零单测或零doc-test目标也单独列出。入口拒绝缺失、重复、失败、过滤后的摘要，拒绝未登记的ignored项，并在结束时重新核对同一输入集合。七包日志和`result.json`记录实际数量。合同文件中的全部十项ignored有完整名称和用途，其中子进程helper由父测试显式启动，其余大型测量保留显式执行方式。[目标合同](scripts/ci-contract.json)
 
 `source-before.json`和`source-after.json`包括七包源码、巡检与配置检查Qi业务、配置夹具、for语义夹具、标准库、平台源码、CI与兼容脚本、394控制脚本、旧v10黄金完整目录、同仓共享快照及MANIFEST、实际共享crates以及两边的清单和锁文件。该检查记录本次实际输入并检测运行期间的漂移。各层的`CODEX_CONTEXT.txt`、`EXECUTION_BRIEF.en.md`和`AGENTS.md`按文件名排除。生成文件的排除规则相对于每个工程根目录应用，完整源码放在`target/verification`中的验收副本也会被完整记录。旧source baseline及v10黄金工具继续由历史入口使用。
 

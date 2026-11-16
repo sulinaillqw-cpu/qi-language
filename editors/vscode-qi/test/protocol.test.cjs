@@ -13,6 +13,65 @@ const { pathToFileURL, fileURLToPath } = require("node:url");
 
 const executable = process.env.QI_TEST_BIN;
 
+test("VS Code client discards changed and closed document responses and handles cancellation", async () => {
+    const target = "file:///tmp/qi-client-version.qi";
+    const document = { uri: { toString: () => target }, version: 1 };
+    const sent = [];
+    const published = [];
+    const vscode = {
+        workspace: { textDocuments: [document], getConfiguration: () => ({ get: (_, fallback) => fallback }) },
+        Uri: { parse: (value) => ({ toString: () => value }) },
+    };
+    const extensionModule = { exports: {} };
+    const sandbox = {
+        module: extensionModule, exports: extensionModule.exports,
+        require: (name) => name === "vscode" ? vscode : require(name),
+        Buffer, process, setTimeout, clearTimeout, console,
+    };
+    const source = fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8");
+    vm.runInNewContext(`${source}\nmodule.exports.QiClientForTest = QiClient;`, sandbox);
+    const client = new extensionModule.exports.QiClientForTest({ appendLine() {} }, {
+        set: (_, values) => published.push(values), clear() {},
+    });
+    client.process = { stdin: { writable: true, write(frame) {
+        const headerEnd = frame.indexOf("\r\n\r\n");
+        sent.push(JSON.parse(frame.subarray(headerEnd + 4).toString("utf8")));
+    } }, kill() {} };
+    client.open.add(target);
+    const params = { textDocument: { uri: target }, position: { line: 0, character: 0 } };
+    try {
+        const changed = client.request("textDocument/definition", params);
+        document.version = 2;
+        client.message({ id: sent.at(-1).id, result: [{ uri: target, range: {} }] });
+        assert.equal(await changed, null);
+        client.message({ method: "textDocument/publishDiagnostics", params: {
+            uri: target, version: 1, diagnostics: [{ message: "obsolete" }],
+        } });
+        assert.equal(published.length, 0);
+        const superseded = client.request("textDocument/definition", params);
+        client.message({ id: sent.at(-1).id, error: { code: -32801, message: "document content changed" } });
+        assert.equal(await superseded, null);
+        const closed = client.request("textDocument/definition", params);
+        client.open.delete(target);
+        client.message({ id: sent.at(-1).id, result: [] });
+        assert.equal(await closed, null);
+        client.message({ method: "textDocument/publishDiagnostics", params: {
+            uri: target, version: 2, diagnostics: [{ message: "closed document" }],
+        } });
+        assert.equal(published.length, 0);
+        client.open.add(target);
+        let cancel;
+        const cancelled = client.request("textDocument/definition", params, {
+            onCancellationRequested(callback) { cancel = callback; return { dispose() {} }; },
+            isCancellationRequested: false,
+        });
+        cancel();
+        assert.equal(await cancelled, null);
+        assert.equal(sent.at(-1).method, "$/cancelRequest");
+        assert.equal(client.pending.size, 0);
+    } finally { client.dispose(); }
+});
+
 async function until(check, description) {
     const deadline = Date.now() + 10000;
     while (!check()) {

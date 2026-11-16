@@ -70,6 +70,7 @@ pub struct Request {
 pub enum Operation {
     Add(Draft),
     Edit { id: i64, draft: Draft },
+    Delete { id: i64 },
     Query(Filter),
     PreviewImport(Vec<u8>),
     ImportReplace { preview_id: i64 },
@@ -446,6 +447,7 @@ impl Worker {
         match operation {
             Operation::Add(draft) => self.apply(Command::Add(draft), limits),
             Operation::Edit { id, draft } => self.apply(Command::Edit(id, draft), limits),
+            Operation::Delete { id } => self.apply(Command::Delete(id), limits),
             Operation::Query(query) => match self.engine.filter(&self.state, &query, limits) {
                 Ok(result) => Outcome::View(result.value),
                 Err(error) => host_outcome(error),

@@ -15,6 +15,9 @@ lyi_vm = { path = "../../../lianyi编程语言/crates/lyi_vm" }
 lyi_build = { path = "../../../lianyi编程语言/crates/lyi_build" }
 serde_json = "1.0"
 sha2 = "0.10"
+semver = "1.0"
+ring = "0.17.14"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 toml = "0.8"
 
 [[bin]]

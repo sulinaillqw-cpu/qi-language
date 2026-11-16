@@ -392,6 +392,7 @@ impl Analyzer<'_, '_> {
         let mut nested = FnContext {
             module: context.module,
             params: Vec::new(),
+            capture_definitions: HashMap::new(),
             locals: Vec::new(),
             next_local: 0,
             scopes: vec![HashMap::new()],
@@ -414,6 +415,11 @@ impl Analyzer<'_, '_> {
                 }
             };
             let id = ParameterId::new(nested.params.len() as u32);
+            if self.definitions.is_some() {
+                nested
+                    .capture_definitions
+                    .insert(id, Self::binding_definition(context, binding));
+            }
             nested
                 .params
                 .push(TypedParameter::new(id, &name, expression.span, ty.clone()));
@@ -445,6 +451,7 @@ impl Analyzer<'_, '_> {
                 ty.clone(),
             ));
             nested.scopes[0].insert(parameter.name.clone(), (Binding::Param(id), ty.clone()));
+            self.record_definition(parameter.span, parameter.span);
             parameters.push(ty);
         }
         let slot = self.comparison_helpers.len();

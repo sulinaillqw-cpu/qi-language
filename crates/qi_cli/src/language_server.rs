@@ -1,18 +1,26 @@
 //! Bounded stdio JSON-RPC and in-memory source-oriented editor services.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread;
 
 use lyi_diagnostics::{LabelStyle, SourceId, SourceMap};
-use qi_frontend::{analyze_with_source_function_count, lexer, parser, QiSourceFile};
+use qi_frontend::{
+    analyze_with_definitions_controlled, lexer, parser, syntax_controlled, CompileAbort,
+    CompileControl, ControlledCompileError, QiSourceFile,
+};
 use serde_json::{json, Value};
 
 use crate::project;
 
 const MAX_HEADER: usize = 8192;
 const MAX_BODY: usize = 8 * 1_048_576;
+const MAX_PENDING_QUERIES: usize = 64;
+const MAX_PENDING_QUERY_BYTES: usize = 1_048_576;
 
 fn protocol_error(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
@@ -168,15 +176,31 @@ fn file_uri(path: &Path) -> String {
 }
 
 /// LSP characters count UTF-16 code units. Compiler spans count UTF-8 bytes.
-fn position(text: &str, byte: usize) -> Value {
-    let mut byte = byte.min(text.len());
-    while !text.is_char_boundary(byte) {
-        byte -= 1;
+struct SourcePositions<'a> {
+    text: &'a str,
+    lines: Vec<usize>,
+}
+
+impl<'a> SourcePositions<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut lines = vec![0];
+        lines.extend(
+            text.bytes()
+                .enumerate()
+                .filter_map(|(index, byte)| (byte == b'\n').then_some(index + 1)),
+        );
+        Self { text, lines }
     }
-    let prefix = &text[..byte];
-    let line = prefix.bytes().filter(|byte| *byte == b'\n').count();
-    let tail = prefix.rsplit('\n').next().unwrap_or("");
-    json!({"line": line, "character": tail.encode_utf16().count()})
+
+    fn position(&self, byte: usize) -> Value {
+        let mut byte = byte.min(self.text.len());
+        while !self.text.is_char_boundary(byte) {
+            byte -= 1;
+        }
+        let line = self.lines.partition_point(|start| *start <= byte) - 1;
+        let character = self.text[self.lines[line]..byte].encode_utf16().count();
+        json!({"line": line, "character": character})
+    }
 }
 
 fn offset(text: &str, value: &Value) -> Option<usize> {
@@ -231,14 +255,184 @@ struct Symbol {
     flat: bool,
 }
 
+#[derive(Clone)]
+struct ResolvedDefinition {
+    start: usize,
+    end: usize,
+    location: Value,
+}
+
 struct Server {
     root: PathBuf,
     initialized: bool,
     shutdown: bool,
-    documents: BTreeMap<PathBuf, Document>,
+    documents: BTreeMap<PathBuf, Arc<Document>>,
     published: BTreeSet<String>,
     symbols: Vec<Symbol>,
     contexts: BTreeMap<PathBuf, Context>,
+    definitions: BTreeMap<PathBuf, Vec<ResolvedDefinition>>,
+    generation: u64,
+    analyzed_generation: u64,
+    analysis_dirty: bool,
+    analysis_failed: bool,
+}
+
+struct AnalysisJob {
+    generation: u64,
+    root: PathBuf,
+    documents: BTreeMap<PathBuf, Arc<Document>>,
+}
+
+struct CompletedAnalysis {
+    symbols: Vec<Symbol>,
+    contexts: BTreeMap<PathBuf, Context>,
+    definitions: BTreeMap<PathBuf, Vec<ResolvedDefinition>>,
+    diagnostics: BTreeMap<String, Vec<Value>>,
+}
+
+enum Event {
+    Input(io::Result<Option<Vec<u8>>>),
+    Analysis {
+        generation: u64,
+        result: Result<CompletedAnalysis, ()>,
+    },
+}
+
+struct AnalysisQueue {
+    latest: AtomicU64,
+    active: AtomicU64,
+    stopped: AtomicBool,
+    pending: Mutex<Option<AnalysisJob>>,
+    ready: Condvar,
+}
+
+struct AnalysisWorker {
+    queue: Arc<AnalysisQueue>,
+}
+
+struct GenerationControl<'a> {
+    queue: &'a AnalysisQueue,
+    generation: u64,
+}
+
+impl CompileControl for GenerationControl<'_> {
+    fn observe(&self, _work: u64) -> Result<(), CompileAbort> {
+        if self.queue.stopped.load(Ordering::Acquire)
+            || self.queue.latest.load(Ordering::Acquire) != self.generation
+        {
+            Err(CompileAbort::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl AnalysisWorker {
+    fn new(root: PathBuf, sender: mpsc::SyncSender<Event>) -> io::Result<Self> {
+        let queue = Arc::new(AnalysisQueue {
+            latest: AtomicU64::new(0),
+            active: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+            pending: Mutex::new(None),
+            ready: Condvar::new(),
+        });
+        let shared = queue.clone();
+        // Workers only read project data. The executable may finish while stdin
+        // or an OS file read is blocked, so process shutdown never joins them.
+        thread::Builder::new()
+            .name("qi-lsp-analysis".into())
+            .spawn(move || {
+                let mut analysis = Server::at_root(root);
+                loop {
+                    let job = {
+                        let mut pending = shared.pending.lock().unwrap();
+                        while pending.is_none() && !shared.stopped.load(Ordering::Acquire) {
+                            pending = shared.ready.wait(pending).unwrap();
+                        }
+                        if shared.stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        pending.take().unwrap()
+                    };
+                    let generation = job.generation;
+                    shared.active.store(generation, Ordering::Release);
+                    analysis.root = job.root;
+                    analysis.documents = job.documents;
+                    let control = GenerationControl {
+                        queue: &shared,
+                        generation,
+                    };
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        analysis.analyze(&control)
+                    }));
+                    let result = match outcome {
+                        Ok(Some(diagnostics)) => Ok(CompletedAnalysis {
+                            symbols: analysis.symbols.clone(),
+                            contexts: analysis.contexts.clone(),
+                            definitions: analysis.definitions.clone(),
+                            diagnostics,
+                        }),
+                        Ok(None) => {
+                            shared.active.store(0, Ordering::Release);
+                            continue;
+                        }
+                        Err(_) => {
+                            analysis = Server::at_root(analysis.root.clone());
+                            Err(())
+                        }
+                    };
+                    shared.active.store(0, Ordering::Release);
+                    if control.observe(0).is_err() {
+                        continue;
+                    }
+                    if sender.send(Event::Analysis { generation, result }).is_err() {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Self { queue })
+    }
+
+    fn submit(&self, server: &Server) {
+        self.queue
+            .latest
+            .store(server.generation, Ordering::Release);
+        *self.queue.pending.lock().unwrap() = Some(AnalysisJob {
+            generation: server.generation,
+            root: server.root.clone(),
+            documents: server.documents.clone(),
+        });
+        self.queue.ready.notify_one();
+    }
+
+    fn stop(&self) {
+        self.queue.stopped.store(true, Ordering::Release);
+        self.queue.pending.lock().unwrap().take();
+        self.queue.ready.notify_one();
+    }
+
+    fn status(&self, server: &Server, pending_queries: usize) -> Value {
+        json!({
+            "generation": server.generation, "analyzedGeneration": server.analyzed_generation,
+            "activeGeneration": self.queue.active.load(Ordering::Acquire),
+            "queuedGeneration": self.queue.pending.lock().unwrap().as_ref().map(|job| job.generation),
+            "pendingQueries": pending_queries, "maxPendingQueries": MAX_PENDING_QUERIES,
+            "maxPendingQueryBytes": MAX_PENDING_QUERY_BYTES,
+        })
+    }
+}
+
+impl Drop for AnalysisWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct PendingQuery {
+    id: Value,
+    method: String,
+    params: Value,
+    bytes: usize,
 }
 
 fn module_name(file: &QiSourceFile, declared: Option<&str>) -> (String, bool) {
@@ -318,31 +512,48 @@ fn incomplete_context(
 
 impl Server {
     fn new() -> io::Result<Self> {
-        Ok(Self {
-            root: std::env::current_dir()?,
+        Ok(Self::at_root(std::env::current_dir()?))
+    }
+
+    fn at_root(root: PathBuf) -> Self {
+        Self {
+            root,
             initialized: false,
             shutdown: false,
             documents: BTreeMap::new(),
             published: BTreeSet::new(),
             symbols: Vec::new(),
             contexts: BTreeMap::new(),
-        })
+            definitions: BTreeMap::new(),
+            generation: 0,
+            analyzed_generation: 0,
+            analysis_dirty: false,
+            analysis_failed: false,
+        }
     }
 
-    fn index(&mut self, files: &[QiSourceFile], paths: &BTreeMap<String, PathBuf>) {
+    fn index(
+        &mut self,
+        files: &[QiSourceFile],
+        paths: &BTreeMap<String, PathBuf>,
+        control: &dyn CompileControl,
+    ) -> bool {
         let previous_symbols = std::mem::take(&mut self.symbols);
         let previous_contexts = std::mem::take(&mut self.contexts);
         for (index, file) in files.iter().enumerate() {
+            if control.observe(0).is_err() {
+                return false;
+            }
             let Some(path) = paths.get(&file.name) else {
                 continue;
             };
             let path = normalize_path(path);
             let id = SourceId::new(index as u32);
-            let tokens = lexer::lex(id, &file.text);
-            let unit = tokens
-                .as_ref()
-                .ok()
-                .and_then(|tokens| parser::parse(id, &file.name, tokens).ok());
+            let (tokens, unit) = match syntax_controlled(id, &file.name, &file.text, control) {
+                Ok(syntax) => (Some(syntax.tokens), syntax.unit.ok()),
+                Err(ControlledCompileError::Abort(_)) => return false,
+                Err(ControlledCompileError::Diagnostics(_)) => (None, None),
+            };
             let Some(unit) = unit else {
                 self.symbols.extend(
                     previous_symbols
@@ -352,7 +563,6 @@ impl Server {
                 );
                 let context = tokens
                     .as_ref()
-                    .ok()
                     .and_then(|tokens| incomplete_context(file, id, tokens))
                     .or_else(|| previous_contexts.get(&path).cloned());
                 if let Some(context) = context {
@@ -364,12 +574,16 @@ impl Server {
             let module = context.module.clone();
             let flat = context.flat;
             self.contexts.insert(path.clone(), context);
+            let positions = SourcePositions::new(&file.text);
             for function in unit.functions {
+                if control.observe(0).is_err() {
+                    return false;
+                }
                 let detail = file.text
                     [function.span.start() as usize..function.body.span.start() as usize]
                     .trim()
                     .to_owned();
-                let range = json!({"start": position(&file.text, function.name_span.start() as usize), "end": position(&file.text, function.name_span.end() as usize)});
+                let range = json!({"start": positions.position(function.name_span.start() as usize), "end": positions.position(function.name_span.end() as usize)});
                 self.symbols.push(Symbol {
                     name: function.name,
                     module: module.clone(),
@@ -381,11 +595,14 @@ impl Server {
                 });
             }
             for declaration in unit.types {
+                if control.observe(0).is_err() {
+                    return false;
+                }
                 let kind = match declaration.kind {
                     qi_frontend::ast::TypeDeclKind::Struct(_) => "struct",
                     qi_frontend::ast::TypeDeclKind::Enum(_) => "enum",
                 };
-                let range = json!({"start": position(&file.text, declaration.name_span.start() as usize), "end": position(&file.text, declaration.name_span.end() as usize)});
+                let range = json!({"start": positions.position(declaration.name_span.start() as usize), "end": positions.position(declaration.name_span.end() as usize)});
                 self.symbols.push(Symbol {
                     detail: format!("{kind} {}", declaration.name),
                     name: declaration.name,
@@ -397,15 +614,19 @@ impl Server {
                 });
             }
         }
+        control.observe(0).is_ok()
     }
 
-    fn refresh(&mut self, writer: &mut impl Write) -> io::Result<()> {
+    fn analyze(&mut self, control: &dyn CompileControl) -> Option<BTreeMap<String, Vec<Value>>> {
         let mut diagnostics: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for document in self.documents.values() {
             diagnostics.entry(document.uri.clone()).or_default();
         }
         match project::load(&self.root) {
             Ok(package) => {
+                if control.observe(0).is_err() {
+                    return None;
+                }
                 let mut files = package.sources;
                 let mut paths = package.physical_paths;
                 for file in &mut files {
@@ -433,13 +654,56 @@ impl Server {
                     }
                 }
                 files.sort_by(|left, right| left.name.cmp(&right.name));
-                self.index(&files, &paths);
+                if !self.index(&files, &paths, control) {
+                    return None;
+                }
                 let mut map = SourceMap::new();
                 let ids: Vec<_> = files
                     .iter()
                     .map(|file| map.add_source(&file.name, &file.text))
                     .collect();
-                if let Err(errors) = analyze_with_source_function_count(&files, &ids) {
+                let positions: HashMap<_, _> = ids
+                    .iter()
+                    .copied()
+                    .zip(files.iter().map(|file| SourcePositions::new(&file.text)))
+                    .collect();
+                let (analysis, definitions) =
+                    analyze_with_definitions_controlled(&files, &ids, control);
+                self.definitions.clear();
+                for definition in definitions {
+                    let Some(source) = map.source(definition.occurrence.source_id()) else {
+                        continue;
+                    };
+                    let Some(target) = map.source(definition.declaration.source_id()) else {
+                        continue;
+                    };
+                    let (Some(source_path), Some(target_path)) =
+                        (paths.get(source.name()), paths.get(target.name()))
+                    else {
+                        continue;
+                    };
+                    let uri = self
+                        .documents
+                        .get(&normalize_path(target_path))
+                        .map(|document| document.uri.clone())
+                        .unwrap_or_else(|| file_uri(target_path));
+                    let range = json!({
+                        "start": positions[&definition.declaration.source_id()].position(definition.declaration.start() as usize),
+                        "end": positions[&definition.declaration.source_id()].position(definition.declaration.end() as usize),
+                    });
+                    self.definitions
+                        .entry(normalize_path(source_path))
+                        .or_default()
+                        .push(ResolvedDefinition {
+                            start: definition.occurrence.start() as usize,
+                            end: definition.occurrence.end() as usize,
+                            location: json!({"uri": uri, "range": range}),
+                        });
+                }
+                if let Err(ControlledCompileError::Abort(_)) = &analysis {
+                    return None;
+                }
+                if let Err(ControlledCompileError::Diagnostics(errors)) = analysis {
                     for error in errors {
                         let label = error
                             .labels()
@@ -463,7 +727,7 @@ impl Server {
                             .map(|document| document.uri.clone())
                             .unwrap_or_else(|| file_uri(path));
                         diagnostics.entry(uri).or_default().push(json!({
-                            "range": {"start": position(source.text(), span.start() as usize), "end": position(source.text(), span.end() as usize)},
+                            "range": {"start": positions[&span.source_id()].position(span.start() as usize), "end": positions[&span.source_id()].position(span.end() as usize)},
                             "severity": 1, "source": "qi", "code": error.code(), "message": error.message(),
                         }));
                     }
@@ -472,11 +736,23 @@ impl Server {
             Err(error) => {
                 self.symbols.clear();
                 self.contexts.clear();
+                self.definitions.clear();
                 for values in diagnostics.values_mut() {
                     values.push(json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "severity": 1, "source": "qi", "code": "QI0002", "message": error.render()}));
                 }
             }
         }
+        if control.observe(0).is_err() {
+            return None;
+        }
+        Some(diagnostics)
+    }
+
+    fn publish(
+        &mut self,
+        mut diagnostics: BTreeMap<String, Vec<Value>>,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
         for old in &self.published {
             diagnostics.entry(old.clone()).or_default();
         }
@@ -511,7 +787,11 @@ impl Server {
         while end < bytes.len() && part(bytes[end]) {
             end += 1;
         }
-        Some((stored, document, document.text.get(start..end)?.to_owned()))
+        Some((
+            stored,
+            document.as_ref(),
+            document.text.get(start..end)?.to_owned(),
+        ))
     }
 
     fn imported_module(&self, context: &Context, alias: &str) -> Option<String> {
@@ -634,9 +914,38 @@ impl Server {
                     .unwrap_or(Value::Null))
             }
             "textDocument/definition" => {
-                let (path, _, word) = self
+                let (path, document, word) = self
                     .selected(params)
                     .ok_or((-32602, "document or UTF-16 position is invalid"))?;
+                let at = offset(&document.text, &params["position"]).unwrap();
+                let word_start = document.text.as_bytes()[..at]
+                    .iter()
+                    .rposition(|byte| {
+                        !(byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'.')
+                    })
+                    .map_or(0, |previous| previous + 1);
+                if let Some(resolutions) = self.definitions.get(path) {
+                    let resolution = resolutions
+                        .iter()
+                        .find(|resolution| resolution.start <= at && at < resolution.end)
+                        .or_else(|| resolutions.iter().find(|resolution| resolution.end == at));
+                    if let Some(resolution) = resolution {
+                        return Ok(json!([resolution.location]));
+                    }
+                    // A checked local qualifier takes precedence over an import
+                    // alias, including when its requested field is invalid.
+                    if let Some((root, _)) = word.split_once('.') {
+                        if resolutions.iter().any(|resolution| {
+                            resolution.start == word_start
+                                && resolution.end == word_start + root.len()
+                        }) {
+                            return Ok(json!([]));
+                        }
+                    }
+                }
+                if document.text[..word_start].trim_end().ends_with('.') {
+                    return Ok(json!([]));
+                }
                 Ok(Value::Array(
                     self.candidates(path, &word)
                         .iter()
@@ -669,15 +978,22 @@ impl Server {
                     document["version"].as_i64(),
                 ) {
                     if let Some(path) = uri_path(uri) {
+                        if self
+                            .documents
+                            .get(&path)
+                            .is_some_and(|current| version <= current.version)
+                        {
+                            return Ok(None);
+                        }
                         self.documents.insert(
                             path,
-                            Document {
+                            Arc::new(Document {
                                 uri: uri.to_owned(),
                                 text: text.to_owned(),
                                 version,
-                            },
+                            }),
                         );
-                        self.refresh(writer)?;
+                        self.analysis_dirty = true;
                     }
                 }
             }
@@ -687,7 +1003,7 @@ impl Server {
                 if let (Some(path), Some(version), Some(changes)) =
                     (path, version, params["contentChanges"].as_array())
                 {
-                    if let Some(document) = self.documents.get_mut(&path) {
+                    if let Some(document) = self.documents.get(&path) {
                         if version <= document.version {
                             return Ok(None);
                         }
@@ -714,9 +1030,16 @@ impl Server {
                                 return Ok(None);
                             }
                         }
-                        document.text = candidate;
-                        document.version = version;
-                        self.refresh(writer)?;
+                        let uri = document.uri.clone();
+                        self.documents.insert(
+                            path,
+                            Arc::new(Document {
+                                uri,
+                                text: candidate,
+                                version,
+                            }),
+                        );
+                        self.analysis_dirty = true;
                     }
                 }
             }
@@ -729,7 +1052,7 @@ impl Server {
                         writer,
                         &json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": []}}),
                     )?;
-                    self.refresh(writer)?;
+                    self.analysis_dirty = true;
                 }
             }
             _ => {}
@@ -763,9 +1086,106 @@ const BUILTINS: &[(&str, &str)] = &[
     ),
 ];
 
-fn protocol_loop(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Result<u8> {
+fn response(
+    server: &mut Server,
+    id: &Value,
+    method: &str,
+    params: &Value,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    let result = if server.analysis_failed
+        && server.initialized
+        && !server.shutdown
+        && matches!(
+            method,
+            "textDocument/completion" | "textDocument/hover" | "textDocument/definition"
+        ) {
+        Err((-32603, "editor analysis failed"))
+    } else {
+        server.request(method, params)
+    };
+    let message = match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, detail)) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": detail}})
+        }
+    };
+    send(writer, &message)
+}
+
+fn reject_queries(
+    pending: &mut Vec<PendingQuery>,
+    code: i64,
+    detail: &str,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    for query in pending.drain(..) {
+        send(
+            writer,
+            &json!({"jsonrpc": "2.0", "id": query.id, "error": {"code": code, "message": detail}}),
+        )?;
+    }
+    Ok(())
+}
+
+fn protocol_loop(
+    mut reader: impl BufRead + Send + 'static,
+    writer: &mut impl Write,
+) -> io::Result<u8> {
     let mut server = Server::new()?;
-    while let Some(body) = read_message(reader)? {
+    // One queued frame applies input backpressure while allowing analysis
+    // completion to wake the protocol loop without another stdin message.
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let input_sender = sender.clone();
+    thread::Builder::new()
+        .name("qi-lsp-input".into())
+        .spawn(move || loop {
+            let frame = read_message(&mut reader);
+            let finished = !matches!(&frame, Ok(Some(_)));
+            if input_sender.send(Event::Input(frame)).is_err() || finished {
+                break;
+            }
+        })?;
+    let worker = AnalysisWorker::new(server.root.clone(), sender)?;
+    let mut pending: Vec<PendingQuery> = Vec::new();
+    while let Ok(event) = receiver.recv() {
+        let body = match event {
+            Event::Analysis { generation, result } => {
+                if generation != server.generation || server.shutdown {
+                    continue;
+                }
+                server.analyzed_generation = generation;
+                match result {
+                    Ok(analysis) => {
+                        server.analysis_failed = false;
+                        server.symbols = analysis.symbols;
+                        server.contexts = analysis.contexts;
+                        server.definitions = analysis.definitions;
+                        server.publish(analysis.diagnostics, writer)?;
+                    }
+                    Err(()) => {
+                        server.analysis_failed = true;
+                        server.symbols.clear();
+                        server.contexts.clear();
+                        server.definitions.clear();
+                        let diagnostics = server.documents.values().map(|document| (
+                            document.uri.clone(), vec![json!({
+                                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                                "severity": 1, "source": "qi", "code": "QI0002", "message": "editor analysis failed",
+                            })])).collect();
+                        server.publish(diagnostics, writer)?;
+                    }
+                }
+                for query in pending.drain(..) {
+                    response(&mut server, &query.id, &query.method, &query.params, writer)?;
+                }
+                continue;
+            }
+            Event::Input(frame) => match frame? {
+                Some(body) => body,
+                None => break,
+            },
+        };
         let message: Value = match serde_json::from_slice(&body) {
             Ok(message) => message,
             Err(_) => {
@@ -786,22 +1206,82 @@ fn protocol_loop(reader: &mut impl BufRead, writer: &mut impl Write) -> io::Resu
         let method = message["method"].as_str().unwrap();
         let params = &message["params"];
         if let Some(id) = message.get("id") {
-            let response = match server.request(method, params) {
-                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                Err((code, detail)) => {
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": detail}})
+            if method == "qi/analysisStatus" && server.initialized && !server.shutdown {
+                send(
+                    writer,
+                    &json!({"jsonrpc": "2.0", "id": id, "result": worker.status(&server, pending.len())}),
+                )?;
+                continue;
+            }
+            let query = matches!(
+                method,
+                "textDocument/completion" | "textDocument/hover" | "textDocument/definition"
+            );
+            if query
+                && server.initialized
+                && !server.shutdown
+                && server.analyzed_generation != server.generation
+            {
+                if server.selected(params).is_none() {
+                    send(
+                        writer,
+                        &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "document or UTF-16 position is invalid"}}),
+                    )?;
+                } else if pending.len() == MAX_PENDING_QUERIES
+                    || pending.iter().map(|query| query.bytes).sum::<usize>() + body.len()
+                        > MAX_PENDING_QUERY_BYTES
+                {
+                    send(
+                        writer,
+                        &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32803, "message": "editor query queue is full"}}),
+                    )?;
+                } else if pending.iter().any(|query| query.id == *id) {
+                    send(
+                        writer,
+                        &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "duplicate pending request id"}}),
+                    )?;
+                } else {
+                    pending.push(PendingQuery {
+                        id: id.clone(),
+                        method: method.into(),
+                        params: params.clone(),
+                        bytes: body.len(),
+                    });
                 }
-            };
-            send(writer, &response)?;
+                continue;
+            }
+            response(&mut server, id, method, params, writer)?;
+            if server.shutdown {
+                worker.stop();
+                reject_queries(&mut pending, -32800, "server is shutting down", writer)?;
+            }
+        } else if method == "$/cancelRequest" {
+            if let Some(index) = pending.iter().position(|query| query.id == params["id"]) {
+                let query = pending.remove(index);
+                send(
+                    writer,
+                    &json!({"jsonrpc": "2.0", "id": query.id, "error": {"code": -32800, "message": "request cancelled"}}),
+                )?;
+            }
         } else if let Some(status) = server.notify(method, params, writer)? {
             return Ok(status);
+        }
+        if server.analysis_dirty {
+            server.analysis_dirty = false;
+            server.generation = server
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| protocol_error("analysis generation exhausted"))?;
+            server.analysis_failed = false;
+            reject_queries(&mut pending, -32801, "document content changed", writer)?;
+            worker.submit(&server);
         }
     }
     Ok(if server.shutdown { 0 } else { 1 })
 }
 
 pub(crate) fn serve() -> u8 {
-    match protocol_loop(&mut io::stdin().lock(), &mut io::stdout().lock()) {
+    match protocol_loop(io::BufReader::new(io::stdin()), &mut io::stdout().lock()) {
         Ok(status) => status,
         Err(error) => {
             eprintln!("qi lsp: {error}");

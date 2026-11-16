@@ -1,8 +1,10 @@
 # Qi Language
 
+需求417已完成新版Windows便携包、巡检删除、精确编辑器跳转和版本锁定/离线包管理。本地CI七Qi包366项及共享VM15项通过，最终发行包实际巡检窗口30个阶段通过。下载[417-r2 Windows包](dist/qi-inspection-417-r2.zip)，结果见[417交付报告](docs/CONTINUATION_417_RESULTS.md)及[417剩余缺口](docs/STABLE_RELEASE_GAPS_417.md)。
+
 需求408已修复备注规则容量并校准巡检产品profile，私有仓库真实云端CI通过七包342项及共享VM15项验收。用户已取消独立云电脑验收。完整结果见[408报告](docs/CONTINUATION_408_RESULTS.md)和[408缺口清单](docs/STABLE_RELEASE_GAPS_408.md)。需求401已完成历史v1数据接收与备份恢复、执行控制矩阵及默认容量验收，详见[401验收报告](docs/CONTINUATION_401_RESULTS.md)。
 
-Qi 使用 `.qi` 源文件，拥有独立语法前端，并复用相邻 Lianyi 工程的受检字节码与虚拟机。当前候选交付为需求394，涵盖新发行物、成套源码接收、托管CI接入和Java系统I/O诊断，范围见[394计划](docs/CONTINUATION_394_PLAN.md)，当前状态见[发布缺口清单](docs/STABLE_RELEASE_GAPS_394.md)。CI、兼容政策和SQLite恢复基线见[需求391结果](docs/CONTINUATION_391_RESULTS.md)；独立Windows云电脑的历史验收见[需求385结果](docs/CONTINUATION_385_RESULTS.md)，语言选型比较见[需求388结果](docs/CONTINUATION_388_RESULTS.md)。
+Qi 使用 `.qi` 源文件，拥有独立语法前端，并复用相邻 Lianyi 工程的受检字节码与虚拟机。394源码交付、托管CI接入和Java系统I/O诊断保留为历史阶段，见[394结果](docs/CONTINUATION_394_RESULTS.md)。CI、兼容政策和SQLite恢复基线见[需求391结果](docs/CONTINUATION_391_RESULTS.md)；独立Windows云电脑的历史验收见[需求385结果](docs/CONTINUATION_385_RESULTS.md)，语言选型比较见[需求388结果](docs/CONTINUATION_388_RESULTS.md)。
 
 - [CI入口、七包数量和平台运行条件](CI.md)
 - [版本兼容、升级与回滚政策](docs/RELEASE_COMPATIBILITY_391.md)
