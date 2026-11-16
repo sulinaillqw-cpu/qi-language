@@ -1,5 +1,7 @@
 # Qi Language
 
+需求424已完成私有源码同步及真实Actions、异步编辑分析、远程签名包下载与恢复、新Android APK和模拟器16阶段验收。本地及托管核心CI七Qi包378项、共享VM15项、扩展协议2项通过。交付和范围见[424结果](docs/CONTINUATION_424_RESULTS.md)，新APK见[424-r3](dist/qi-inspection-android-424-r3.apk)。
+
 需求417已完成新版Windows便携包、巡检删除、精确编辑器跳转和版本锁定/离线包管理。本地CI七Qi包366项及共享VM15项通过，最终发行包实际巡检窗口30个阶段通过。下载[417-r2 Windows包](dist/qi-inspection-417-r2.zip)，结果见[417交付报告](docs/CONTINUATION_417_RESULTS.md)及[417剩余缺口](docs/STABLE_RELEASE_GAPS_417.md)。
 
 需求408已修复备注规则容量并校准巡检产品profile，私有仓库真实云端CI通过七包342项及共享VM15项验收。用户已取消独立云电脑验收。完整结果见[408报告](docs/CONTINUATION_408_RESULTS.md)和[408缺口清单](docs/STABLE_RELEASE_GAPS_408.md)。需求401已完成历史v1数据接收与备份恢复、执行控制矩阵及默认容量验收，详见[401验收报告](docs/CONTINUATION_401_RESULTS.md)。
