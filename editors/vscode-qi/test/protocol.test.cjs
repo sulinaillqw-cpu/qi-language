@@ -81,8 +81,8 @@ async function until(check, description) {
 }
 
 test("VS Code client synchronizes unsaved text and uses real Qi editor responses", { skip: !executable }, async () => {
-    const parent = fs.realpathSync(os.tmpdir());
-    const root = fs.mkdtempSync(path.join(parent, "qi-vscode-client-"));
+    const parent = fs.realpathSync.native(os.tmpdir());
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(parent, "qi-vscode-client-")));
     fs.mkdirSync(path.join(root, "src"));
     fs.writeFileSync(path.join(root, "qi.toml"), '[project]\nname = "vscode_client"\n');
     const sourcePath = path.join(root, "src", "main.qi");
@@ -169,8 +169,8 @@ test("VS Code client synchronizes unsaved text and uses real Qi editor responses
         const hover = await providers.hover.provideHover(document, position);
         assert.match(hover.contents.value, /fun helper\(value: Int\) -> Int/);
         const definitions = await providers.definition.provideDefinition(document, position);
-        const actualDefinitionPath = fs.realpathSync(fileURLToPath(definitions[0].uri.toString()));
-        const expectedDefinitionPath = fs.realpathSync(sourcePath);
+        const actualDefinitionPath = fs.realpathSync.native(fileURLToPath(definitions[0].uri.toString()));
+        const expectedDefinitionPath = fs.realpathSync.native(sourcePath);
         assert.equal(process.platform === "win32" ? actualDefinitionPath.toLowerCase() : actualDefinitionPath,
             process.platform === "win32" ? expectedDefinitionPath.toLowerCase() : expectedDefinitionPath);
         assert.equal(definitions[0].range.start.line, 0);
@@ -184,6 +184,6 @@ test("VS Code client synchronizes unsaved text and uses real Qi editor responses
         for (const subscription of subscriptions) subscription.dispose();
         await until(() => children.every((child) => child.exitCode !== null || child.signalCode !== null), "language server process should stop before temporary directory cleanup");
         // Only remove the specific temporary direct child created by this test.
-        if (fs.realpathSync(root) === root && path.dirname(root) === parent) fs.rmSync(root, { recursive: true, force: true });
+        if (fs.realpathSync.native(root) === root && path.dirname(root) === parent) fs.rmSync(root, { recursive: true, force: true });
     }
 });
