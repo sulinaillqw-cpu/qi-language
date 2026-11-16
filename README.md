@@ -1,6 +1,6 @@
 # Qi Language
 
-需求431已完成Windows工具链和真实VSCode安装验收、语义引用与跨文件重命名、签名密钥自动轮换及撤销，以及自动托管Android16阶段。最终本地与托管核心CI均401项通过，Windows独立核验864项、Android独立核验928项通过。下载[431-r2 Windows工具链](dist/qi-toolchain-431-r2.zip)和[431 Android APK](dist/qi-inspection-android-431.apk)，范围与原始证据见[431交付结果](docs/CONTINUATION_431_RESULTS.md)。
+需求431已实现Windows工具链、语义引用与跨文件重命名、签名密钥自动轮换及撤销，以及自动托管Android16阶段。Windows r3与扩展0.1.432已完成真实VSCode安装升级、编辑与关闭验收，本地及对应托管核心CI均401项通过，扩展协议4项通过。Android模拟器空间修复后的最终自动验收正在进行，历史候选16阶段及928项核验已保留。下载[431-r3 Windows工具链](dist/qi-toolchain-431-r3.zip)，当前范围与原始证据见[431交付结果](docs/CONTINUATION_431_RESULTS.md)。
 
 需求424已完成私有源码同步及真实Actions、异步编辑分析、远程签名包下载与恢复、新Android APK和模拟器16阶段验收。本地及托管核心CI七Qi包378项、共享VM15项、扩展协议2项通过。交付和范围见[424结果](docs/CONTINUATION_424_RESULTS.md)，新APK见[424-r3](dist/qi-inspection-android-424-r3.apk)。
 

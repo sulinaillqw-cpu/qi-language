@@ -99,4 +99,6 @@ Android平台入口使用Windows runner，要求JDK17、Rust1.95.0及`x86_64-lin
 
 ## 需求431实际托管结果
 
-最终代码 `24995371d8810866c215f2196e45b4b9210f3e07` 的核心自动运行43867930004完成401/0/10、共享VM15、Node3及policy103检查，499个输入逐项匹配本地第三轮。独立Android自动运行43867930002实际完成16阶段，928项制品核验通过，79项Android源码全部匹配核心清单。Ubuntu模拟器运行依赖libpulse0由SDK准备步骤安装，实际包版本随apt日志记录。Debug APK、16张原始阶段截图、11份SQLite、3份导出与完整日志已下载保存在本地验收目录。[核心运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43867930004) · [Android运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43867930002) · [完整交付结果](docs/CONTINUATION_431_RESULTS.md)
+Windows r3基线代码 `556aba4e19dd61ad467557b94fa3026ace19cf80` 的核心自动运行43883893766完成401/0/10、共享VM15、Node4及policy103检查，499个输入逐项匹配本地第四轮。同代码Android运行43883894431完成构建后因模拟器userdata空间不足失败，完整失败制品及源码绑定已核验。CI现将本次调用的构建中间文件放入独占目录，在归档并核对APK、双ABI库及构建收据后释放该目录，记录实际磁盘空间及6GiB userdata配置。修复后的新代码和最终自动验收待完成。[核心运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43883893766) · [失败Android运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43883894431) · [完整交付结果](docs/CONTINUATION_431_RESULTS.md)
+
+历史候选代码 `24995371d8810866c215f2196e45b4b9210f3e07` 的核心自动运行43867930004完成401/0/10、共享VM15、Node3及policy103检查，独立Android运行43867930002实际完成16阶段，928项制品核验通过。Debug APK、16张原始阶段截图、11份SQLite、3份导出与完整日志保存在本地验收目录。Ubuntu模拟器运行依赖libpulse0由SDK准备步骤安装，实际包版本随apt日志记录。[历史核心运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43867930004) · [历史Android运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43867930002)

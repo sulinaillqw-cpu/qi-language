@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SHARED = ROOT.parent / "lianyi编程语言"
 IMAGE = "system-images;android-35;google_apis;x86_64"
 NDK_VERSION = "27.3.13750724"
+USERDATA_BYTES = 6 * 1024 ** 3
+DISK_MARGIN_BYTES = 512 * 1024 ** 2
 STAGES = ["add", "edit", "filter-match", "filter-empty", "restart", "picker-landscape",
           "export-rotation", "export-process-recreation", "export-cancel-cleanup", "delete-cancel-dialog",
           "delete-cancel-keeps-record", "delete-storage-failure-feedback", "delete-confirmed",
@@ -93,19 +95,37 @@ def elf_alignments(data):
     return alignments
 
 
+def userdata_size(configuration: Path) -> int:
+    values = [line.partition("=")[2].strip() for line in configuration.read_text(encoding="utf-8").splitlines()
+              if line.partition("=")[0].strip() == "disk.dataPartition.size"]
+    if values != [str(USERDATA_BYTES)]:
+        raise AssertionError("The owned AVD must have one explicit 6GiB userdata size entry")
+    return USERDATA_BYTES
+
+
+def configure_avd(configuration: Path) -> int:
+    settings = {"hw.keyboard": "no", "showDeviceFrame": "no", "disk.dataPartition.size": str(USERDATA_BYTES)}
+    lines = [line for line in configuration.read_text(encoding="utf-8").splitlines()
+             if line.partition("=")[0].strip() not in settings]
+    lines.extend(key + "=" + value for key, value in settings.items())
+    configuration.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return userdata_size(configuration)
+
+
 class AndroidCI:
     def __init__(self, args):
         self.args = args
         self.output = args.output.resolve()
         self.sdk = args.sdk_root.resolve()
         self.ndk = (args.ndk or self.sdk / "ndk" / NDK_VERSION).resolve()
+        self.workspace = Path(tempfile.mkdtemp(prefix="qi-ci-build-", dir=ROOT / "target"))
         self.env = os.environ.copy()
         java = args.java_home or self.env.get("JAVA_HOME_17_X64") or self.env.get("JAVA_HOME")
         if java:
             self.env["JAVA_HOME"] = str(java)
         self.env.update({"ANDROID_HOME": str(self.sdk), "ANDROID_SDK_ROOT": str(self.sdk),
-                         "CARGO_TARGET_DIR": str(self.output.parent / "native-build"),
-                         "GRADLE_USER_HOME": str(ROOT / "target/gradle-home")})
+                         "CARGO_TARGET_DIR": str(self.workspace / "native-build"),
+                         "GRADLE_USER_HOME": str(self.workspace / "gradle-home")})
         self.exe = ".exe" if os.name == "nt" else ""
         self.adb = self.sdk / "platform-tools" / ("adb" + self.exe)
         self.processes = []
@@ -173,7 +193,7 @@ class AndroidCI:
             libraries.append({"abi": abi, **identity(destination), "elf_machine": machine,
                               "pt_load_alignments": elf_alignments(data)})
         receipt["libraries"] = libraries
-        staged = self.output / "android-project"
+        staged = self.workspace / "android-project"
         android = ROOT / "platforms/inspection-android"
         staged_files = []
         for entry in sources:
@@ -225,14 +245,64 @@ class AndroidCI:
         build_path.write_text(json.dumps({**receipt, "status": "passed"}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return apk, build_path
 
+    def release_build_space(self, receipt):
+        workspace = self.workspace.resolve()
+        if (workspace.parent != (ROOT / "target").resolve() or not workspace.name.startswith("qi-ci-build-")
+                or self.workspace.is_symlink()):
+            raise AssertionError("Build cleanup must stay inside this invocation's owned temporary workspace")
+        archived = [receipt["apk"], *receipt["libraries"]]
+        for item in archived:
+            path = Path(item["path"]).resolve()
+            actual = identity(path)
+            if not path.is_relative_to(self.output) or any(actual[key] != item[key] for key in ("path", "bytes", "sha256")):
+                raise AssertionError("Verified APK/native evidence must be archived before build cleanup")
+        if not (self.output / "build-result.json").is_file():
+            raise AssertionError("Build receipt must be archived before build cleanup")
+        directories = []
+        for name in ("native-build", "gradle-home", "android-project"):
+            directory = workspace / name
+            files = [path for path in directory.rglob("*") if path.is_file()]
+            directories.append({"path": str(directory), "file_count": len(files),
+                                "logical_bytes": sum(path.stat().st_size for path in files)})
+        storage = {"owned_workspace": str(workspace), "directories": directories,
+                   "free_before_bytes": shutil.disk_usage(workspace).free,
+                   "archived_artifacts": archived, "build_receipt": identity(self.output / "build-result.json")}
+        receipt["build_space_recovery"] = storage
+        shutil.rmtree(workspace)
+        storage.update({"removed": not workspace.exists(), "free_after_bytes": shutil.disk_usage(ROOT / "target").free})
+        (self.output / "build-space-recovery.json").write_text(json.dumps(storage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
     def start_emulator(self, receipt):
+        self.release_build_space(receipt)
         emulator_path = self.sdk / "emulator" / ("emulator" + self.exe)
         self.run([emulator_path, "-version"], "emulator-version", timeout=60)
         self.run([emulator_path, "-accel-check"], "emulator-acceleration", timeout=60)
         self.device("get-state", name="selected-target-before-start", check=False)
         if self.processes[-1]["exit_code"] == 0:
             raise RuntimeError("The selected serial already exists; CI only operates on its own fresh AVD")
-        avd_directory = Path(tempfile.mkdtemp(prefix="qi-ci-avd-", dir=ROOT / "target"))
+        required_free = (USERDATA_BYTES * 6 + 4) // 5 + DISK_MARGIN_BYTES
+        candidates = []
+        project_device = (ROOT / "target").stat().st_dev
+        for directory in (ROOT / "target", Path("/mnt")):
+            if not directory.is_dir() or (directory == Path("/mnt") and os.name == "nt"):
+                continue
+            device = directory.stat().st_dev
+            writable = os.access(directory, os.W_OK | os.X_OK)
+            disk = shutil.disk_usage(directory)
+            eligible = writable and (directory == ROOT / "target" or device != project_device)
+            candidates.append({"path": str(directory.resolve()), "device": device, "writable": writable,
+                               "distinct_mount": device != project_device, "free_bytes": disk.free,
+                               "total_bytes": disk.total, "eligible": eligible})
+        storage = {"userdata_size_bytes": USERDATA_BYTES, "sdk_safety_factor": 1.2,
+                   "extra_margin_bytes": DISK_MARGIN_BYTES, "required_free_bytes": required_free, "candidates": candidates}
+        receipt["avd_storage"] = storage
+        available = [row for row in candidates if row["eligible"] and row["free_bytes"] >= required_free]
+        if not available:
+            (self.output / "avd-storage.json").write_text(json.dumps(storage, indent=2) + "\n", encoding="utf-8")
+            raise RuntimeError("Insufficient measured space for emulator userdata after releasing owned build intermediates")
+        selected = available[0]
+        avd_directory = Path(tempfile.mkdtemp(prefix="qi-ci-avd-", dir=selected["path"]))
+        storage.update({"selected_parent": selected["path"], "avd_directory": str(avd_directory)})
         self.env["ANDROID_AVD_HOME"] = str(avd_directory / "avd")
         self.env["ANDROID_USER_HOME"] = str(avd_directory / "user")
         Path(self.env["ANDROID_AVD_HOME"]).mkdir()
@@ -241,13 +311,19 @@ class AndroidCI:
         self.run([manager, "create", "avd", "--name", self.avd_name, "--package", IMAGE, "--device", "pixel_6"],
                  "create-avd", input=b"no\n")
         configuration = Path(self.env["ANDROID_AVD_HOME"]) / (self.avd_name + ".avd/config.ini")
-        with configuration.open("a", encoding="utf-8") as stream:
-            stream.write("\nhw.keyboard=no\nshowDeviceFrame=no\n")
+        storage["configured_userdata_size_bytes"] = configure_avd(configuration)
+        config_copy = self.output / "avd-config.ini"
+        shutil.copy2(configuration, config_copy)
+        storage["configuration"] = identity(config_copy)
         command = [str(emulator_path), "-avd", self.avd_name, "-port", self.args.device.split("-")[1],
                    "-no-window", "-no-audio", "-no-snapshot", "-no-boot-anim", "-gpu", "swiftshader",
                    "-accel", "on", "-memory", "2048", "-cores", "2", "-camera-front", "none", "-camera-back", "none"]
         self.emulator_stdout = (self.output / "emulator.stdout.log").open("wb")
         self.emulator_stderr = (self.output / "emulator.stderr.log").open("wb")
+        storage["free_immediately_before_boot_bytes"] = shutil.disk_usage(avd_directory).free
+        (self.output / "avd-storage.json").write_text(json.dumps(storage, indent=2) + "\n", encoding="utf-8")
+        if storage["free_immediately_before_boot_bytes"] < required_free:
+            raise RuntimeError("Available userdata space fell below the recorded boot requirement")
         self.emulator = subprocess.Popen(command, env=self.env, stdout=self.emulator_stdout, stderr=self.emulator_stderr)
         receipt["emulator_launch"] = {"arguments": command, "pid": self.emulator.pid, "avd": self.avd_name,
                                       "configuration": identity(configuration), "image": IMAGE}
@@ -263,6 +339,12 @@ class AndroidCI:
             time.sleep(2)
         else:
             raise TimeoutError("Owned Android emulator did not boot within 240 seconds")
+        storage["booted_userdata_size_bytes"] = userdata_size(configuration)
+        config_after = self.output / "avd-config-after-boot.ini"
+        shutil.copy2(configuration, config_after)
+        storage["configuration_after_boot"] = identity(config_after)
+        storage["free_after_boot_bytes"] = shutil.disk_usage(avd_directory).free
+        (self.output / "avd-storage.json").write_text(json.dumps(storage, indent=2) + "\n", encoding="utf-8")
         for index, setting in enumerate(("window_animation_scale", "transition_animation_scale", "animator_duration_scale")):
             self.device("shell", "settings", "put", "global", setting, "0", name="animation-" + str(index))
         receipt["sdk_packages"] = [identity(path) for path in
