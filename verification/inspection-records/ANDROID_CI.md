@@ -8,6 +8,8 @@
 
 SDK 工具从 GitHub 官方 runner 镜像和 Android 官方 SDK manager 安装。镜像清单列有 JDK 17、PowerShell、Android SDK 和 NDK，运行回执保存实际工具版本、SDK package 属性与源码摘要。[官方 runner 镜像清单](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md) · [SDK manager 用法](https://developer.android.com/tools/sdkmanager)
 
+Ubuntu 24.04 上的模拟器需要 `libpulse.so.0`，工作流在准备 SDK 时通过系统包管理器安装 `libpulse0`。制品中的 `apt-update.log`、`apt-install.log` 保存安装过程，`apt-libpulse0-version.log` 记录 `dpkg-query` 回读的实际包名和版本。Ubuntu 官方包清单列有该共享库。[Ubuntu libpulse0 文件清单](https://packages.ubuntu.com/noble/amd64/libpulse0/filelist)
+
 `scripts/ci-android.py` 从当前 checkout 构建 arm64-v8a 和 x86_64 两份 native 库，校验 ELF PT_LOAD 16KB 对齐，复制到独立 staged Android 工程，再运行 Gradle、aapt、zipalign 与 apksigner。源码清单覆盖 native production path 依赖、内嵌 Qi 业务源、Android 源码和实际 CI recipe。每次 native 构建及完整验收后都复核输入摘要。
 
 ## 自动验收内容

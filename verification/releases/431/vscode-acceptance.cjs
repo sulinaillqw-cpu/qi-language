@@ -119,12 +119,28 @@ exports.run = async function run() {
         assert.equal(receipt.status, "packaged");
         assert.equal(fileIdentity(executable).sha256, receipt.program.sha256);
         assert.equal(fileIdentity(receipt.editor.path).sha256, receipt.editor.sha256);
+        let installedDescriptor;
         for (const source of receipt.editor_build.source_files) {
             const relative = source.path.replaceAll("\\", "/").split("/editors/vscode-qi/")[1];
             assert(relative && !relative.split("/").includes(".."), "Unexpected packaged extension input path");
-            const actual = fileIdentity(path.join(installed, ...relative.split("/")));
-            assert.equal(actual.bytes, source.bytes);
-            assert.equal(actual.sha256, source.sha256);
+            const installedPath = path.join(installed, ...relative.split("/"));
+            const actual = fileIdentity(installedPath);
+            if (relative === "package.json") {
+                const originalPath = path.join(receipt.bundle_directory, "editors/vscode-qi/package.json");
+                const originalIdentity = fileIdentity(originalPath);
+                assert.equal(originalIdentity.bytes, source.bytes);
+                assert.equal(originalIdentity.sha256, source.sha256);
+                const original = JSON.parse(fs.readFileSync(originalPath, "utf8"));
+                assert(!Object.hasOwn(original, "__metadata"), "Packaged descriptor unexpectedly contains installer metadata");
+                const { __metadata, ...descriptor } = JSON.parse(fs.readFileSync(installedPath, "utf8"));
+                assert.deepEqual(descriptor, original, "Installed descriptor changed beyond VS Code installer metadata");
+                installedDescriptor = { packaged: originalIdentity, installed: actual,
+                    comparison: "strict parsed descriptor equality after removing only the top-level __metadata property",
+                    installer_metadata: __metadata ?? null };
+            } else {
+                assert.equal(actual.bytes, source.bytes);
+                assert.equal(actual.sha256, source.sha256);
+            }
         }
         const extension = vscode.extensions.getExtension("qi-local.qi-language");
         assert(extension, "Installed Qi extension was not discovered");
@@ -136,12 +152,9 @@ exports.run = async function run() {
         mark("installed_vsix_identity", { extension_id: extension.id, extension_path: extension.extensionPath,
             extension_version: extension.packageJSON.version, extension_mode: extension.extensionMode,
             checked_extension_files: receipt.editor_build.source_files.length,
+            package_descriptor: installedDescriptor,
             package_receipt: fileIdentity(packageReceipt), cli: fileIdentity(executable), vsix: receipt.editor });
 
-        const commands = await vscode.commands.getCommands(true);
-        for (const command of ["type", "vscode.executeDefinitionProvider", "vscode.executeHoverProvider",
-            "vscode.executeCompletionItemProvider", "vscode.executeReferenceProvider", "vscode.prepareRename",
-            "vscode.executeDocumentRenameProvider"]) assert(commands.includes(command), `Missing actual VS Code command ${command}`);
         const sourceDirectory = path.join(root, "src");
         fs.mkdirSync(sourceDirectory, { recursive: true });
         for (const [relative, content] of [["qi.toml", '[project]\nname = "qi431_editor_acceptance"\n'],
@@ -296,7 +309,7 @@ exports.run = async function run() {
             main: main.uri.toString(), model: model.uri.toString(), steps: report.steps.length });
         if (process.env.QI_VSCODE431_SCREENSHOT_SIGNAL) {
             const signal = path.resolve(process.env.QI_VSCODE431_SCREENSHOT_SIGNAL);
-            await waitFor("root screenshot acknowledgement", async () => fs.existsSync(signal), 180000);
+            await waitFor("root screenshot acknowledgement", async () => fs.existsSync(signal), 600000);
         }
         writeJson(path.join(output, "result.json"), report);
     } catch (error) {

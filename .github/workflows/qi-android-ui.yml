@@ -52,6 +52,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/verification/ci-android
+          sudo apt-get update > target/verification/ci-android/apt-update.log 2>&1
+          sudo apt-get install -y --no-install-recommends libpulse0 > target/verification/ci-android/apt-install.log 2>&1
+          dpkg-query --show --showformat='${Package}\t${Version}\n' libpulse0 > target/verification/ci-android/apt-libpulse0-version.log
           python3 - <<'PY'
           import json, os, platform
           from pathlib import Path

@@ -38,10 +38,12 @@ python verification/releases/431/package-toolchain.py `
 --extensionTestsPath=<本目录下vscode-acceptance.cjs的绝对路径>
 ```
 
-harness 在真实 extension host 内调用 VS Code 命令和文档 API，逐文件核对已安装扩展与包内源码的摘要，并核对实际加载路径。验收包含未保存的跨文件导航、UTF-16 诊断、查找引用、prepareRename、实际应用两文件三处修改、50,000 函数分析期间真实 `type` 输入及心跳，最后保存并执行包内 `qi.exe check`。
+harness 在真实 extension host 内调用 VS Code 命令和文档 API，逐文件核对已安装扩展与包内源码的摘要，并核对实际加载路径。VS Code 安装器会重排 package.json 并追加顶层 `__metadata`。该文件先核验包内原始字节摘要，再对已安装版本只移除这个安装器属性，严格比较完整 JSON 内容。原始与已安装文件的摘要及实际 metadata 均写入验收结果。其余源码继续核对字节数和 SHA256。
+
+验收包含未保存的跨文件导航、UTF-16 诊断、查找引用、prepareRename、实际应用两文件三处修改、50,000 函数分析期间真实 `type` 输入及心跳，最后保存并执行包内 `qi.exe check`。
 
 重命名协议的 documentChanges 版本绑定由 Rust 与协议回归检验。实际编辑器验收会记录请求前后文档版本和已应用的 WorkspaceEdit。
 
-设置截图确认文件路径后，harness 完成断言会写 `ready-for-screenshot.json`，保留双栏窗口最多 180 秒。执行者取得真实窗口截图后创建该确认文件，harness 随即保存 `result.json`。失败也会保存包含异常和已完成阶段的 result，首次失败应保留在原目录。
+设置截图确认文件路径后，harness 完成断言会写 `ready-for-screenshot.json`，保留双栏窗口最多 600 秒。执行者取得真实窗口截图后创建该确认文件，harness 随即保存 `result.json`。失败也会保存包含异常和已完成阶段的 result，首次失败应保留在原目录。
 
 本目录只包含打包与验收源码。实际安装、GUI 执行、截图和运行结果由主执行流程产生。
