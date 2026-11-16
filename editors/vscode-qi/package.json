@@ -2,7 +2,7 @@
   "name": "qi-language",
   "displayName": "Qi Language",
   "description": "Qi source highlighting, snippets and the qi stdio language server",
-  "version": "0.1.431",
+  "version": "0.1.432",
   "publisher": "qi-local",
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Programming Languages"],

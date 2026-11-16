@@ -1,6 +1,6 @@
 # Qi 持续验证
 
-需求431的默认核心入口要求七Qi包至少401项、共享VM15项和真实CLI扩展协议3项。LSP的19项回归包含后台分析、语义引用和跨文件重命名，远程依赖17项回归使用真实TCP传输和Ed25519签名，包含轮换、撤销和失败后的防回滚状态。源码与原始日志随GitHub Actions核心制品上传，异步测量保存在`async-lsp`子目录。
+需求431的默认核心入口要求七Qi包至少401项、共享VM15项和真实CLI扩展协议4项。LSP的19项回归包含后台分析、语义引用和跨文件重命名，远程依赖17项回归使用真实TCP传输和Ed25519签名，包含轮换、撤销和失败后的防回滚状态。源码与原始日志随GitHub Actions核心制品上传，异步测量保存在`async-lsp`子目录。
 
 当前环境需要PowerShell7、Rust1.95.0、Python3.11及以上和Node.js。本机可执行`./scripts/ci.ps1 -RequirementsVersion 431 -OutputDirectory ./target/verification/ci-431-my-run`，可用`-NodePath`指定Node程序。运行时扩展测试明确使用本次编译的`qi.exe`，回执记录程序身份。GitHub默认执行核心回归及独立Ubuntu Android工作流，后者构建两ABI并在API35 x86_64模拟器执行16阶段。既有自托管UI任务继续支持workflow_dispatch参数。[Android托管入口](verification/inspection-records/ANDROID_CI.md)
 

@@ -5,13 +5,13 @@
 ```powershell
 python verification/releases/431/package-toolchain.py `
   --qi-executable target/verification/continuation-431-build/qi.exe `
-  --output-directory dist/qi-toolchain-431 `
+  --output-directory dist/qi-toolchain-431-r3 `
   --editor-template dist/qi-inspection-417-r2/qi-language-0.1.0-417.vsix `
   --source-inventory target/verification/continuation-431-core-ci/source-before.json `
   --toolchain-receipt target/verification/continuation-431-build/toolchain-receipt.json
 ```
 
-实际构建路径由执行者传入。包内有 qi.exe、qi-language-0.1.431.vsix、标准库、语言及 SDK 说明、v10 至 v13 兼容制品和冻结调用者。外部 `.package-receipt.json` 的 `runtime_validation` 初始为 pending，后续运行结果保存在独立验收目录。
+实际构建路径由执行者传入。包内有 qi.exe、qi-language-0.1.432.vsix、标准库、语言及 SDK 说明、v10 至 v13 兼容制品和冻结调用者。外部 `.package-receipt.json` 的 `runtime_validation` 初始为 pending，后续运行结果保存在独立验收目录。
 
 ## 真实 VS Code
 
@@ -23,7 +23,7 @@ python verification/releases/431/package-toolchain.py `
 | --- | --- |
 | `QI_VSCODE431_OUTPUT` | 新验收证据目录 |
 | `QI_VSCODE431_WORKSPACE` | 本次唯一工作区根目录 |
-| `QI_VSCODE431_EXTENSION` | VS Code 实际安装的 qi-local.qi-language-0.1.431 文件夹 |
+| `QI_VSCODE431_EXTENSION` | VS Code 实际安装的 qi-local.qi-language-0.1.432 文件夹 |
 | `QI_VSCODE431_CLI` | 包内 qi.exe |
 | `QI_VSCODE431_PACKAGE_RECEIPT` | 新包的外部 package-receipt.json |
 | `QI_VSCODE431_SCREENSHOT_SIGNAL` | 可选的新截图确认文件路径 |

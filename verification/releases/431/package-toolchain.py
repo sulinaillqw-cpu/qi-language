@@ -127,8 +127,10 @@ def main() -> int:
         raise ValueError("Invalid executable name or overlapping output path")
     editor = ROOT / "editors/vscode-qi"
     package = json.loads((editor / "package.json").read_text(encoding="utf-8-sig"))
-    if (package.get("publisher"), package.get("name"), package.get("version")) != ("qi-local", "qi-language", "0.1.431"):
-        raise ValueError("Expected qi-local.qi-language version 0.1.431")
+    if (package.get("publisher"), package.get("name")) != ("qi-local", "qi-language"):
+        raise ValueError("Expected the Qi extension identity")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", str(package.get("version", ""))):
+        raise ValueError("Expected a numeric VSIX semantic version")
     selected_editor = LEGACY.editor_inputs(editor, package)
     inventory = verified_inventory(args.source_inventory, selected_editor)
     build = verified_build(args.toolchain_receipt, executable)

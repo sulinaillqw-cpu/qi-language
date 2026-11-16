@@ -144,7 +144,7 @@ exports.run = async function run() {
         }
         const extension = vscode.extensions.getExtension("qi-local.qi-language");
         assert(extension, "Installed Qi extension was not discovered");
-        assert.equal(extension.packageJSON.version, "0.1.431");
+        assert.equal(extension.packageJSON.version, receipt.editor_build.version);
         assert(samePath(extension.extensionPath, installed), "VS Code loaded an unexpected extension directory");
         await vscode.workspace.getConfiguration("qi").update("executablePath", executable, vscode.ConfigurationTarget.Workspace);
         await vscode.workspace.getConfiguration("qi").update("traceServer", true, vscode.ConfigurationTarget.Workspace);

@@ -9,10 +9,10 @@
 3. 打开包含 `qi.toml` 的工程目录，在设置中把 `qi.executablePath` 指向实际 `qi.exe` 或 `qi`。默认值通过 PATH 查找。
 4. 打开 `.qi` 文件，通过 Problems 面板查看诊断，通过补全、Hover 和 Go to Definition 使用语言服务。
 
-需求431的Windows工具链包包含可直接安装的 `qi-language-0.1.431.vsix`。在 VS Code 的扩展视图执行 Install from VSIX，或使用以下命令。
+需求431的Windows工具链包包含可直接安装的 `qi-language-0.1.432.vsix`。在 VS Code 的扩展视图执行 Install from VSIX，或使用以下命令。
 
 ```powershell
-code --install-extension 'F:\qi语言\dist\qi-toolchain-431\qi-language-0.1.431.vsix'
+code --install-extension 'F:\qi语言\dist\qi-toolchain-431-r3\qi-language-0.1.432.vsix'
 ```
 
 历史379包由官方 `@vscode/vsce@4.1.1` 打包，并在独立 VS Code 1.146.0 profile 中实际安装成功，安装清单确认 `qi-local.qi-language@0.1.0`。该历史证据位于 `target/verification/vscode-qi-smoke/install-20261114-379-first`。417包采用标准VSIX容器组装当前扩展源码，文件身份记录在417发行收据中。
@@ -23,7 +23,7 @@ code --install-extension 'F:\qi语言\dist\qi-toolchain-431\qi-language-0.1.431.
 
 ```json
 {
-    "qi.executablePath": "F:\\qi语言\\dist\\qi-toolchain-431\\qi.exe",
+    "qi.executablePath": "F:\\qi语言\\dist\\qi-toolchain-431-r3\\qi.exe",
   "qi.traceServer": false
 }
 ```
@@ -66,7 +66,7 @@ $env:QI_TEST_BIN = 'F:\qi语言\target\verification\inspection-p1-build\debug\qi
 node --test 'F:\qi语言\editors\vscode-qi\test\protocol.test.cjs'
 ```
 
-QI_TEST_BIN 需要指向本轮工具链。未提供该变量时，测试明确报告 skip。需求431的客户端协议回归包含3项，实际 VS Code 宿主验收结果由本轮发行收据记录。
+QI_TEST_BIN 需要指向本轮工具链。未提供该变量时，测试明确报告 skip。需求431的客户端协议回归包含4项，实际 VS Code 宿主验收结果由本轮发行收据记录。
 
 ## 真实扩展宿主 smoke
 

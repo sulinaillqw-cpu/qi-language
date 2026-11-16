@@ -19,12 +19,13 @@ class QiClient {
     }
 
     trace(message) {
-        if (vscode.workspace.getConfiguration("qi").get("traceServer", false)) {
+        if (!this.disposed && vscode.workspace.getConfiguration("qi").get("traceServer", false)) {
             this.output.appendLine(message);
         }
     }
 
     async start() {
+        if (this.disposed) return false;
         const executable = vscode.workspace.getConfiguration("qi").get("executablePath", "qi");
         const folder = vscode.workspace.workspaceFolders?.[0];
         this.process = spawn(executable, ["lsp"], {
@@ -33,7 +34,9 @@ class QiClient {
             stdio: ["pipe", "pipe", "pipe"],
         });
         this.process.stdout.on("data", (chunk) => this.receive(chunk));
-        this.process.stderr.on("data", (chunk) => this.output.append(chunk.toString("utf8")));
+        this.process.stderr.on("data", (chunk) => {
+            if (!this.disposed) this.output.append(chunk.toString("utf8"));
+        });
         this.process.stdin.on("error", (error) => this.fail(error));
         this.process.on("error", (error) => this.fail(error));
         this.process.on("exit", (code) => this.fail(new Error(`qi lsp exited with code ${code}`)));
@@ -43,6 +46,7 @@ class QiClient {
             workspaceFolders: folder ? [{ uri: folder.uri.toString(), name: folder.name }] : null,
             capabilities: { general: { positionEncodings: ["utf-16"] } },
         });
+        if (this.disposed) return false;
         if (result.capabilities?.positionEncoding !== "utf-16") {
             throw new Error("qi lsp must use UTF-16 positions");
         }
@@ -66,6 +70,7 @@ class QiClient {
     }
 
     request(method, params, token) {
+        if (this.disposed) return Promise.reject(new Error("Qi language server stopped"));
         return new Promise((resolve, reject) => {
             const id = ++this.sequence;
             const uri = params?.textDocument?.uri;
@@ -109,6 +114,7 @@ class QiClient {
     }
 
     receive(chunk) {
+        if (this.disposed) return;
         try {
             if (this.buffer.length + chunk.length > MAX_BODY + MAX_HEADER) throw new Error("Qi server frame exceeds client bounds");
             this.buffer = Buffer.concat([this.buffer, chunk]);
@@ -134,6 +140,7 @@ class QiClient {
     }
 
     message(message) {
+        if (this.disposed) return;
         this.trace(`receive ${message.method ?? "response"}`);
         if (Object.prototype.hasOwnProperty.call(message, "id")) {
             const pending = this.pending.get(message.id);
@@ -158,7 +165,7 @@ class QiClient {
     }
 
     didOpen(document) {
-        if (document.languageId !== "qi" || document.uri.scheme !== "file") return;
+        if (this.disposed || document.languageId !== "qi" || document.uri.scheme !== "file") return;
         const uri = document.uri.toString();
         if (this.open.has(uri)) return;
         this.notify("textDocument/didOpen", { textDocument: { uri, languageId: "qi", version: document.version, text: document.getText() } });
@@ -167,13 +174,14 @@ class QiClient {
     }
 
     didChange(document) {
-        if (document.languageId !== "qi" || document.uri.scheme !== "file") return;
+        if (this.disposed || document.languageId !== "qi" || document.uri.scheme !== "file") return;
         if (!this.open.has(document.uri.toString())) { this.didOpen(document); return; }
         this.notify("textDocument/didChange", { textDocument: { uri: document.uri.toString(), version: document.version }, contentChanges: [{ text: document.getText() }] });
         this.revision++;
     }
 
     didClose(document) {
+        if (this.disposed) return;
         const uri = document.uri.toString();
         if (!this.open.delete(uri)) return;
         this.revision++;
@@ -192,6 +200,8 @@ class QiClient {
         this.disposed = true;
         for (const pending of this.pending.values()) pending.reject(new Error("Qi language server stopped"));
         this.pending.clear();
+        this.open.clear();
+        this.buffer = Buffer.alloc(0);
         this.process?.kill();
         this.diagnostics.clear();
     }
@@ -220,7 +230,9 @@ function activate(context) {
     const diagnostics = vscode.languages.createDiagnosticCollection("qi");
     let client;
     let ready;
+    let disposed = false;
     const restart = () => {
+        if (disposed) return;
         client?.dispose();
         const next = new QiClient(output, diagnostics);
         client = next;
@@ -228,14 +240,29 @@ function activate(context) {
     };
     const withClient = async (callback) => {
         const active = client;
-        await ready;
-        if (!active || active !== client || active.disposed) return undefined;
-        try { return await callback(active); }
-        catch (error) { output.appendLine(String(error.message ?? error)); return undefined; }
+        try {
+            await ready;
+            if (disposed || !active || active !== client || active.disposed) return undefined;
+            const result = await callback(active);
+            return !disposed && active === client && !active.disposed ? result : undefined;
+        } catch (error) {
+            if (!disposed && active && active === client && !active.disposed) {
+                output.appendLine(String(error.message ?? error));
+            }
+            return undefined;
+        }
     };
     const selector = { language: "qi", scheme: "file" };
     const params = (document, position) => ({ textDocument: { uri: document.uri.toString() }, position: { line: position.line, character: position.character } });
-    context.subscriptions.push(output, diagnostics, { dispose: () => client?.dispose() });
+    // Own the related resources together so VS Code's subscription disposal
+    // order cannot release diagnostics or output before the client stops.
+    context.subscriptions.push({ dispose() {
+        if (disposed) return;
+        disposed = true;
+        client?.dispose();
+        diagnostics.dispose();
+        output.dispose();
+    } });
     context.subscriptions.push(vscode.commands.registerCommand("qi.restartLanguageServer", restart));
     context.subscriptions.push(vscode.debug.registerDebugAdapterDescriptorFactory("qi", {
         createDebugAdapterDescriptor(session) {

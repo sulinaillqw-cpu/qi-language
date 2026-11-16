@@ -9,9 +9,37 @@ const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const childProcess = require("node:child_process");
+const { EventEmitter } = require("node:events");
 const { pathToFileURL, fileURLToPath } = require("node:url");
 
 const executable = process.env.QI_TEST_BIN;
+
+function checkedResource(name, operations, events, invalidAccesses = []) {
+    const resource = {
+        disposed: false,
+        dispose() {
+            if (this.disposed) return;
+            events.push(`${name}.dispose`);
+            this.disposed = true;
+        },
+    };
+    for (const [method, operation] of Object.entries(operations)) {
+        resource[method] = (...args) => {
+            if (resource.disposed) {
+                invalidAccesses.push(`${name}.${method}`);
+                throw new Error(`illegal state - ${name} is disposed`);
+            }
+            events.push(`${name}.${method}`);
+            return operation(...args);
+        };
+    }
+    return resource;
+}
+
+function frame(message) {
+    const body = Buffer.from(JSON.stringify(message));
+    return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]);
+}
 
 test("VS Code client discards changed and closed document responses and handles cancellation", async () => {
     const target = "file:///tmp/qi-client-version.qi";
@@ -121,6 +149,112 @@ async function until(check, description) {
     }
 }
 
+test("extension disposal stops clients before resources and ignores late process callbacks", async () => {
+    for (const initialized of [true, false]) {
+        const events = [];
+        const invalidAccesses = [];
+        const sent = [];
+        const providers = {};
+        const callbacks = {};
+        const subscriptions = [];
+        const children = [];
+        const disposable = () => ({ dispose() {} });
+        const document = { uri: { toString: () => "file:///tmp/qi-disposal.qi", scheme: "file" },
+            languageId: "qi", version: 1, getText: () => "fun main() {}\n" };
+        const output = checkedResource("output", { append() {}, appendLine() {} }, events, invalidAccesses);
+        const diagnostics = checkedResource("diagnostics", { set() {}, clear() {}, delete() {} }, events, invalidAccesses);
+        const vscode = {
+            window: { createOutputChannel: () => output },
+            workspace: {
+                textDocuments: [document],
+                getConfiguration: () => ({ get: (name, fallback) => name === "traceServer" ? true : fallback }),
+                onDidChangeConfiguration: (callback) => { callbacks.configuration = callback; return disposable(); },
+                onDidOpenTextDocument: (callback) => { callbacks.open = callback; return disposable(); },
+                onDidChangeTextDocument: (callback) => { callbacks.change = callback; return disposable(); },
+                onDidCloseTextDocument: (callback) => { callbacks.close = callback; return disposable(); },
+            },
+            commands: { registerCommand: (_, callback) => { callbacks.restart = callback; return disposable(); } },
+            debug: { registerDebugAdapterDescriptorFactory: disposable, registerDebugConfigurationProvider: disposable },
+            languages: {
+                createDiagnosticCollection: () => diagnostics,
+                registerCompletionItemProvider: disposable,
+                registerHoverProvider: disposable,
+                registerDefinitionProvider: (_, provider) => { providers.definition = provider; return disposable(); },
+                registerReferenceProvider: disposable,
+                registerRenameProvider: disposable,
+            },
+        };
+        const extensionModule = { exports: {} };
+        vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8"), {
+            module: extensionModule, exports: extensionModule.exports,
+            require: (name) => {
+                if (name === "vscode") return vscode;
+                if (name !== "node:child_process") return require(name);
+                return { spawn() {
+                    const child = new EventEmitter();
+                    child.stdout = new EventEmitter();
+                    child.stderr = new EventEmitter();
+                    child.stdin = new EventEmitter();
+                    child.stdin.writable = true;
+                    child.stdin.write = (buffer) => sent.push(JSON.parse(buffer.subarray(buffer.indexOf("\r\n\r\n") + 4)));
+                    child.kill = () => { events.push("client.kill"); child.stdin.writable = false; };
+                    children.push(child);
+                    return child;
+                } };
+            },
+            Buffer, process, setTimeout, clearTimeout,
+        }, { filename: "extension.js" });
+        extensionModule.exports.activate({ subscriptions });
+        const child = children[0];
+        if (initialized) {
+            child.stdout.emit("data", frame({ id: sent[0].id, result: { capabilities: { positionEncoding: "utf-16" } } }));
+            await until(() => sent.some((message) => message.method === "textDocument/didOpen"), "initialization should synchronize the document");
+        }
+        // Keep a provider waiting on initialization or on its server response.
+        const pending = providers.definition.provideDefinition(document, { line: 0, character: 4 })
+            .then((value) => ({ value }), (error) => ({ error }));
+        if (initialized) {
+            await until(() => sent.some((message) => message.method === "textDocument/definition"), "provider request should reach the client");
+        }
+        try {
+            assert.doesNotThrow(() => { for (const subscription of subscriptions) subscription.dispose(); });
+            const outcome = await pending;
+            assert.equal(outcome.error, undefined);
+            assert.equal(outcome.value, undefined);
+            assert.equal(output.disposed, true);
+            assert.equal(diagnostics.disposed, true);
+            assert.ok(events.indexOf("client.kill") < events.indexOf("diagnostics.dispose"));
+            assert.ok(events.indexOf("diagnostics.clear") < events.indexOf("diagnostics.dispose"));
+            assert.ok(events.indexOf("diagnostics.dispose") < events.indexOf("output.dispose"));
+            const stoppedEvents = events.slice();
+            assert.doesNotThrow(() => {
+                child.stdout.emit("data", frame({ method: "textDocument/publishDiagnostics", params: {
+                    uri: document.uri.toString(), version: 1, diagnostics: [],
+                } }));
+                child.stdout.emit("data", frame({ id: sent[0].id, result: {} }));
+                child.stdout.emit("data", Buffer.from("Content-Length: invalid\r\n\r\n"));
+                child.stderr.emit("data", Buffer.from("late stderr"));
+                child.stdin.emit("error", new Error("late stdin error"));
+                child.emit("error", new Error("late process error"));
+                child.emit("exit", 0);
+                callbacks.restart();
+                callbacks.configuration({ affectsConfiguration: () => true });
+                callbacks.open(document);
+                callbacks.change({ document });
+                callbacks.close(document);
+                for (const subscription of subscriptions) subscription.dispose();
+            });
+            assert.equal(await providers.definition.provideDefinition(document, { line: 0, character: 4 }), undefined);
+            assert.equal(children.length, 1, "disposing the extension must prevent a restart");
+            assert.deepEqual(events, stoppedEvents, "late callbacks must not touch released resources");
+            assert.deepEqual(invalidAccesses, [], "resource accesses after disposal must not be swallowed");
+        } finally {
+            // Rejections are observed even when an assertion exposes a lifecycle failure.
+            await pending;
+        }
+    }
+});
+
 test("VS Code client synchronizes unsaved text and uses real Qi editor responses", { skip: !executable }, async () => {
     const parent = fs.realpathSync.native(os.tmpdir());
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(parent, "qi-vscode-client-")));
@@ -158,7 +292,9 @@ test("VS Code client synchronizes unsaved text and uses real Qi editor responses
     const vscode = {
         Range, Diagnostic, CompletionItem, MarkdownString, Hover, Location, TextEdit, WorkspaceEdit,
         Uri: { parse: uri },
-        window: { createOutputChannel: () => ({ append: (value) => messages.push(value), appendLine: (value) => messages.push(value), dispose() {} }) },
+        window: { createOutputChannel: () => checkedResource("output", {
+            append: (value) => messages.push(value), appendLine: (value) => messages.push(value),
+        }, []) },
         workspace: {
             workspaceFolders: [{ uri: uri(pathToFileURL(root).toString()), name: "fixture" }],
             textDocuments: [document],
@@ -174,10 +310,10 @@ test("VS Code client synchronizes unsaved text and uses real Qi editor responses
             registerDebugConfigurationProvider: (_, provider) => { providers.debugConfiguration = provider; return disposable; },
         },
         languages: {
-            createDiagnosticCollection: () => ({
+            createDiagnosticCollection: () => checkedResource("diagnostics", {
                 set: (target, values) => published.set(target.toString(), values),
-                delete: (target) => { closed.add(target.toString()); published.delete(target.toString()); }, clear: () => published.clear(), dispose() {},
-            }),
+                delete: (target) => { closed.add(target.toString()); published.delete(target.toString()); }, clear: () => published.clear(),
+            }, []),
             registerCompletionItemProvider: (_, provider) => { providers.completion = provider; return disposable; },
             registerHoverProvider: (_, provider) => { providers.hover = provider; return disposable; },
             registerDefinitionProvider: (_, provider) => { providers.definition = provider; return disposable; },
