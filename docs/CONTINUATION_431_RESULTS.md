@@ -1,15 +1,15 @@
 # Qi 需求 431 交付结果
 
-本轮交付包含 Windows 工具链与真实编辑器验收、语义引用与跨文件重命名、包签名密钥自动轮换及撤销，以及 Android 自动 UI CI。Windows r3 已完成 CLI、真实编辑器和普通安装升级验收，对应代码的核心托管运行也已通过。Android 运行因模拟器 userdata 空间不足失败，后续修复代码、本地 CI、托管验收和整体独立审计仍待补齐。
+本轮交付包含 Windows 工具链与真实编辑器验收、语义引用与跨文件重命名、包签名密钥自动轮换及撤销，以及 Android 自动 UI CI。Windows r3 已完成 CLI、真实编辑器和普通安装升级验收。Android 空间修复已发布，第五轮本地 CI 和 Windows 独立组件绑定通过，最新核心与 Android 托管运行及整体独立审计仍待补齐。
 
-Windows r3 已验收代码基线为 `556aba4e19dd61ad467557b94fa3026ace19cf80`。该基线本地核心 CI 通过 401 项、失败 0 项，另有 10 项已逐项说明用途的忽略项。共享 VM 通过 15 项，编辑器 Node 协议通过 4 项，兼容性策略检查通过 103 项，CI 日志解析器检查通过 5 项。运行前后 499 个源码文件的总摘要均为 `632db70f73d6f424df234e47f177ef5e7a83a4223c66575b15cd89559e6da5ff`。Android CI helper 修复后的最终代码与源码摘要列入待补项。[本地 CI 收据](../target/verification/continuation-431-core-ci-fourth/result.json)
+当前最终代码为 `c8ab5990ef0ef4a93a22b8abd414fde2987cf69b`，父提交为 `556aba4e19dd61ad467557b94fa3026ace19cf80`。第五轮本地核心 CI 通过 401 项、失败 0 项，另有 10 项已逐项说明用途的忽略项。共享 VM 通过 15 项，编辑器 Node 协议通过 4 项，兼容性策略检查通过 103 项，CI 日志解析器检查通过 5 项。运行前后 499 个源码文件的总摘要均为 `a93bf680747f51dfe7a408180dd61838c3884bc869e259c85631f413fd470048`。[最终本地 CI 收据](../target/verification/continuation-431-core-ci-fifth/result.json) · [代码发布收据](../target/verification/continuation-431-publication/continuation-431-code-fourth/result.json)
 
 | 工作 | 当前可确认结果 |
 | --- | --- |
-| Windows CLI 与 VSIX | r3 CLI 11 项通过，真实 VS Code 6 阶段通过，普通安装升级及关闭验收通过 |
+| Windows CLI 与 VSIX | r3 CLI 11 项通过，真实 VS Code 6 阶段通过，普通安装升级及关闭验收通过，最终组件绑定 1,274 项通过 |
 | 引用与跨文件重命名 | 语义绑定、候选重分析、版本失效和项目变化回归通过 |
 | 发布密钥自动轮换与撤销 | 发布者管理、根签目录、回滚保护、离线快照和安装竞态回归通过 |
-| Android 自动 UI CI | 历史候选实际 16 阶段通过，代码 `556aba4e` 的运行因 userdata 空间不足失败，修复后验收待补 |
+| Android 自动 UI CI | 历史候选实际 16 阶段通过，空间修复已发布且本地 10 项控制通过，最新托管验收待补 |
 
 ## Windows 工具链与真实编辑器
 
@@ -29,7 +29,7 @@ Windows 交付目录为 `dist/qi-toolchain-431-r3`，包含 54 个文件。ZIP �
 
 r2 历史候选的独立 Windows 审计通过 864 项、失败 0 项，复核该包的 54 个文件、6 个扩展源码文件、499 个 CI 源码、7 个 DLL 导入、静态 CRT、CLI 11 项、真实编辑器 6 阶段与 5 个历史保护制品。r3 中的 CLI 字节与 r2 相同，原构建收据保存该 CLI 的源码绑定与 PE 导入检查。当前 Windows 验收使用现有 x64 环境，新增独立机器验收仍待完成，r3 最终整体审计也列入待补项。[r2 历史审计](../target/verification/continuation-431-windows-independent-audit/result.json) · [CLI 构建](../target/verification/continuation-431-build-windows-second/result.json) · [工具链与 PE 导入](../target/verification/continuation-431-build-windows-second/toolchain-receipt.json)
 
-r3 的 CLI、VSIX 和真实 Windows 验收对应上述代码基线及 499 文件摘要。后续 Android CI helper 调整后的独立组件绑定，将核对 Windows 组件与其构建输入，最终收据待补。
+r3 的 CLI、VSIX 和真实 Windows 验收对应代码 `556aba4e19dd61ad467557b94fa3026ace19cf80`，当时 499 文件摘要为 `632db70f73d6f424df234e47f177ef5e7a83a4223c66575b15cd89559e6da5ff`。独立组件绑定通过 1,274 项、失败 0 项，将该基线与最终第五轮 CI 的 499 项源码逐项核对。清单中唯一变化为 `scripts/ci-android.py`，另 498 项完全一致，收据同时核对 r3 CLI、VSIX 和 ZIP 的实际身份。该绑定记录原 Windows 构建来源和最终源码之间的关系。[Windows 组件绑定](../target/verification/continuation-431-windows-component-binding/result.json)
 
 ## 语义引用与跨文件重命名
 
@@ -37,7 +37,7 @@ r3 的 CLI、VSIX 和真实 Windows 验收对应上述代码基线及 499 文件
 
 服务器返回带版本的 `documentChanges`，客户端核验所有受影响的已打开文档。候选修改在内存中重新编译，并比较全部声明绑定边，拒绝重复声明、类型错误及编译仍能通过的名称捕获。请求前后核对完整加载图、源码集合、清单和锁文件，覆盖外部新增关闭文件、新路径依赖及依赖文件变化。变化使请求返回 `-32801` 并自动重新分析。后台查询共用 64 项、1 MiB 队列上限，并支持取消、版本失效与关闭。[功能与边界说明](language-toolchain/RENAME_431.md)
 
-依赖源码可以查询引用，涉及依赖声明或依赖文件的重命名会整次拒绝。泛型成员缺少可确定的所属类型时，受影响字段的引用与重命名会拒绝。尚未实例化、没有已检查绑定的泛型局部变量和参数没有可准备的重命名结果。当前定向回归为导航 6 项、LSP 19 项和 Node 协议 4 项，另有上述真实编辑器应用修改的验收。[本地 CI 收据](../target/verification/continuation-431-core-ci-fourth/result.json) · [真实编辑器收据](../target/verification/continuation-431-vscode-sixth/run/result.json)
+依赖源码可以查询引用，涉及依赖声明或依赖文件的重命名会整次拒绝。泛型成员缺少可确定的所属类型时，受影响字段的引用与重命名会拒绝。尚未实例化、没有已检查绑定的泛型局部变量和参数没有可准备的重命名结果。当前定向回归为导航 6 项、LSP 19 项和 Node 协议 4 项，另有上述真实编辑器应用修改的验收。[最终本地 CI 收据](../target/verification/continuation-431-core-ci-fifth/result.json) · [真实编辑器收据](../target/verification/continuation-431-vscode-sixth/run/result.json)
 
 ## 发布密钥生命周期
 
@@ -45,15 +45,17 @@ r3 的 CLI、VSIX 和真实 Windows 验收对应上述代码基线及 499 文件
 
 接收端先持久保存已验证的新目录与撤销状态，再下载包。下载失败后仍保留回滚保护，当前元数据失败时不会回退使用旧授权。显式离线安装需要源地址、信任根和未过期的快照，并受本地最高版本约束。离线期间发生的新撤销须经新快照送达。发布者状态和消费者安装采用操作系统锁，消费者锁覆盖认证安装与清理过程。[命令与信任边界](language-toolchain/REMOTE_KEY_LIFECYCLE_431.md)
 
-在线与签名离线安装都消费同一份已验证的内存 `OfflineInstall` 依赖图，关闭签名验证后暂存目录被替换的竞态。32 项定向测试由 CLI 单元 6 项、依赖 9 项和远程依赖 17 项组成，包含真实 TCP 传输、轮换、撤销、失败重试，以及旧可信公钥和根信任两条路径的目录替换负向控制。密钥生命周期复用 `ring`、`ureq` 和既有锁定版本。由于使用标准库 `File::try_lock`，CLI 最低 Rust 版本由 1.70 调整到 1.89，本轮实际工具链为 1.95.0。[本地 CI 收据](../target/verification/continuation-431-core-ci-fourth/result.json) · [生命周期说明](language-toolchain/REMOTE_KEY_LIFECYCLE_431.md)
+在线与签名离线安装都消费同一份已验证的内存 `OfflineInstall` 依赖图，关闭签名验证后暂存目录被替换的竞态。32 项定向测试由 CLI 单元 6 项、依赖 9 项和远程依赖 17 项组成，包含真实 TCP 传输、轮换、撤销、失败重试，以及旧可信公钥和根信任两条路径的目录替换负向控制。密钥生命周期复用 `ring`、`ureq` 和既有锁定版本。由于使用标准库 `File::try_lock`，CLI 最低 Rust 版本由 1.70 调整到 1.89，本轮实际工具链为 1.95.0。[最终本地 CI 收据](../target/verification/continuation-431-core-ci-fifth/result.json) · [生命周期说明](language-toolchain/REMOTE_KEY_LIFECYCLE_431.md)
 
 ## 托管 CI 与 Android 状态
 
-代码 `556aba4e19dd61ad467557b94fa3026ace19cf80` 的核心运行 `43883893766` 已完成。核心通过 401 项、忽略 10 项，共享 VM 通过 15 项，Node 协议通过 4 项，499 文件摘要为 `632db70f73d6f424df234e47f177ef5e7a83a4223c66575b15cd89559e6da5ff`。独立捕获验证通过 141 项、失败 0 项，制品 SHA256 为 `70af0aa1ed028f0a004605f46816c3c66937afd2a7d8ac548a18a9fc0756cf4c`。[核心托管收据](../target/verification/continuation-431-hosted/third-final/run-43883893766/verification.json) · [核心运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43883893766)
+代码 `c8ab5990ef0ef4a93a22b8abd414fde2987cf69b` 已自动触发核心运行 `43889513327` 和 Android 运行 `43889513762`，当前均在进行。实际完成状态、制品身份和完整验收结果待补。[当前核心运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43889513327) · [当前 Android 运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43889513762)
+
+Windows r3 基线代码 `556aba4e19dd61ad467557b94fa3026ace19cf80` 的核心运行 `43883893766` 已完成。核心通过 401 项、忽略 10 项，共享 VM 通过 15 项，Node 协议通过 4 项，499 文件摘要为 `632db70f73d6f424df234e47f177ef5e7a83a4223c66575b15cd89559e6da5ff`。独立捕获验证通过 141 项、失败 0 项，制品 SHA256 为 `70af0aa1ed028f0a004605f46816c3c66937afd2a7d8ac548a18a9fc0756cf4c`。[基线核心托管收据](../target/verification/continuation-431-hosted/third-final/run-43883893766/verification.json) · [基线核心运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43883893766)
 
 同一代码的 Android 运行 `43883894431` 第一次尝试在创建模拟器 userdata 时失败。FATAL 日志记录需要 7,372.80 MiB，可用空间为 6,021.10 MiB。构建状态通过，UI 为 `not_run`，完成阶段为 0。始终上传的失败制品完整取回后为 9,816,961 字节，SHA256 为 `6804e882bddf895ad2f927eab62404f4b8656f486e622f24b22451e793685f37`，与 API 摘要一致。79 项 Android 输入与该基线 499 项核心清单逐项匹配，原始日志和失败核验收据保留。[空间不足失败收据](../target/verification/continuation-431-android-monitor/failed-run-43883894431-attempt1-verification.json) · [失败运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43883894431)
 
-后续修复准备在当前 CI job 内回收已归档的可再生构建中间文件，释放模拟器创建所需空间。CI helper 修复后的第五轮本地 CI、新代码提交、托管运行及完整 Android UI 结果待补。
+空间修复已进入最终代码。CI helper 在归档并核验构建证据后，回收当前 job 所拥有的可再生构建中间目录，userdata 配置为 6 GiB，启动前所需可用空间门槛为 8,267,812,045 字节，并记录实际 free 值、启动前配置及启动后配置。helper 为 27,101 字节，SHA256 为 `258ab0b0beac78e939fa6eef0c07ad57cb08677286223c0b5ae990f6eb1d2774`。本地 10 项控制检查通过，覆盖配置规范化、重复值、系统分区隔离、目录所有权、归档前提、清理记录及空间余量。真实托管空间值和模拟器启动后的配置待新运行核验。[空间控制收据](../target/verification/continuation-431-android-storage-controls/result.json) · [CI helper](../scripts/ci-android.py) · [运行说明](../verification/inspection-records/ANDROID_CI.md)
 
 历史首个代码提交 `ddc98c87b9507abdece96248df36c2c7dbe69c06` 的核心托管运行 `43863812875` 通过 401 项、失败 0 项、忽略 10 项。该轮 499 文件摘要为 `adf8a5f306e723244a66a7746554ba15d9cdcdda4dca0c64779ecf145a78a193`。[首轮核心证据](../target/verification/continuation-431-hosted/first/run-43863812875/verification.json)
 
@@ -69,10 +71,8 @@ r3 的 CLI、VSIX 和真实 Windows 验收对应上述代码基线及 499 文件
 
 | 待补字段 | 证据位置 |
 | --- | --- |
-| 空间修复后的最终代码、第五轮本地 CI 和源码摘要 | 待实际执行后填写提交与收据 |
-| 修复后最终核心托管运行的状态、计数、源码绑定和制品摘要 | 待实际运行及独立核验后填写 |
-| 修复后最终 Android 托管运行的 UI 阶段和完整制品核验 | 待实际运行及独立核验后填写 |
-| Windows r3 与最终源码的独立组件绑定 | 待核对 Windows 组件和构建输入后填写收据 |
+| 最终核心 `43889513327` 的状态、计数、源码绑定和制品摘要 | 待完整取回及独立核验后填写 |
+| 最终 Android `43889513762` 的 UI 阶段和完整制品核验 | 待完整取回及独立核验后填写 |
 | 最终代码的新 APK 路径、字节数和 SHA256 | 待本轮 Android 制品核验后填写 |
 | 更新后的最终证据主索引 | [待生成索引](../target/verification/continuation-431-evidence-r2.json) |
 | 修复后的最终整体独立审计 | [待生成收据](../target/verification/continuation-431-final-independent-audit-r2/result.json) |
@@ -91,4 +91,4 @@ r3 的 CLI、VSIX 和真实 Windows 验收对应上述代码基线及 499 文件
 
 五份历史 394、417、424 交付均按各自冻结摘要复核。[保护制品清单](../target/verification/continuation-431-protected-deliverables.json)
 
-历史候选核心制品取证首轮遇到 TLS 握手超时，第二次独立捕获已完整通过。该候选 Android 制品使用分块 Range 恢复传输，组装后的 24,317,807 字节与 API 摘要精确匹配，取证原始失败及传输回执均保留。结果文档待空间修复后的最终代码、托管证据和整体审计补齐后发表。
+历史候选核心制品取证首轮遇到 TLS 握手超时，第二次独立捕获已完整通过。该候选 Android 制品使用分块 Range 恢复传输，组装后的 24,317,807 字节与 API 摘要精确匹配，取证原始失败及传输回执均保留。结果文档待当前托管证据和最终整体审计补齐后发表。

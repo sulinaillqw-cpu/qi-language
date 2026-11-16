@@ -25,7 +25,8 @@ SHARED = ROOT.parent / "lianyi编程语言"
 IMAGE = "system-images;android-35;google_apis;x86_64"
 NDK_VERSION = "27.3.13750724"
 USERDATA_BYTES = 6 * 1024 ** 3
-DISK_MARGIN_BYTES = 512 * 1024 ** 2
+PROTECTED_SDK_PACKAGES = {"ndk;" + NDK_VERSION, "platforms;android-35", "build-tools;35.0.0",
+                          "emulator", "platform-tools", IMAGE}
 STAGES = ["add", "edit", "filter-match", "filter-empty", "restart", "picker-landscape",
           "export-rotation", "export-process-recreation", "export-cancel-cleanup", "delete-cancel-dialog",
           "delete-cancel-keeps-record", "delete-storage-failure-feedback", "delete-confirmed",
@@ -110,6 +111,30 @@ def configure_avd(configuration: Path) -> int:
     lines.extend(key + "=" + value for key, value in settings.items())
     configuration.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return userdata_size(configuration)
+
+
+def hosted_sdk_cleanup_allowed(env):
+    return (os.name == "posix" and env.get("GITHUB_ACTIONS") == "true"
+            and env.get("RUNNER_ENVIRONMENT") == "github-hosted" and env.get("RUNNER_OS") == "Linux")
+
+
+def sdk_cleanup_path(sdk: Path, selected_ndk: Path, package: str) -> Path:
+    if package in PROTECTED_SDK_PACKAGES or not re.fullmatch(
+            r"(?:ndk;\d+\.\d+\.\d+|platforms;android-\d+|build-tools;\d+\.\d+\.\d+)", package):
+        raise AssertionError("SDK cleanup must select an explicit unused NDK, platform or build-tools package")
+    category, version = package.split(";")
+    base, path = sdk / category, sdk / category / version
+    if (base.is_symlink() or path.is_symlink() or base.resolve() != sdk.resolve() / category
+            or path.resolve().parent != base.resolve() or not path.is_dir() or path.resolve() == selected_ndk.resolve()):
+        raise AssertionError("SDK cleanup path is outside the permitted unselected component directory")
+    properties = dict(line.split("=", 1) for line in (path / "source.properties").read_text(encoding="utf-8").splitlines()
+                      if "=" in line and not line.lstrip().startswith("#"))
+    properties = {key.strip(): value.strip() for key, value in properties.items()}
+    expected = version.removeprefix("android-") if category == "platforms" else version
+    actual = properties.get("AndroidVersion.ApiLevel") if category == "platforms" else properties.get("Pkg.Revision")
+    if actual != expected:
+        raise AssertionError("SDK component metadata differs from its explicit package identifier")
+    return path.resolve()
 
 
 class AndroidCI:
@@ -272,6 +297,83 @@ class AndroidCI:
         storage.update({"removed": not workspace.exists(), "free_after_bytes": shutil.disk_usage(ROOT / "target").free})
         (self.output / "build-space-recovery.json").write_text(json.dumps(storage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    def recover_sdk_space(self, required_free, receipt):
+        target = ROOT / "target"
+        storage = {"status": "skipped", "required_free_bytes": required_free,
+                   "free_before_bytes": shutil.disk_usage(target).free, "protected_packages": sorted(PROTECTED_SDK_PACKAGES),
+                   "selected_ndk": str(self.ndk), "environment": {key: self.env.get(key) for key in
+                       ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS")}, "inventory": [], "operations": []}
+        receipt["sdk_space_recovery"] = storage
+        evidence = self.output / "sdk-space-recovery.json"
+
+        def save():
+            storage["free_after_bytes"] = shutil.disk_usage(target).free
+            evidence.write_text(json.dumps(storage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        if not hosted_sdk_cleanup_allowed(self.env) or self.sdk.stat().st_dev != target.stat().st_dev:
+            storage["reason"] = "SDK recovery requires this GitHub-hosted Linux job and the same filesystem"
+            save()
+            return
+        manager = self.sdk / "cmdline-tools/latest/bin/sdkmanager"
+        raw = self.run([manager, "--list_installed"], "sdk-space-inventory", timeout=180)
+        installed = {line.split("|", 1)[0].strip() for line in raw.decode("utf-8").splitlines() if "|" in line}
+        protected_paths = [self.ndk / "source.properties", self.sdk / "ndk" / NDK_VERSION / "source.properties",
+                           self.sdk / "platforms/android-35/source.properties", self.sdk / "build-tools/35.0.0/source.properties",
+                           self.sdk / "emulator/source.properties", self.sdk / "platform-tools/source.properties",
+                           self.sdk / "system-images/android-35/google_apis/x86_64/source.properties"]
+        storage["protected_before"] = [identity(path) for path in sorted(set(protected_paths))]
+        for category in ("ndk", "platforms", "build-tools"):
+            base = self.sdk / category
+            if not base.is_dir():
+                continue
+            for path in sorted(base.iterdir()):
+                if not path.is_dir() or path.is_symlink() or not (path / "source.properties").is_file():
+                    continue
+                package = category + ";" + path.name
+                props = (path / "source.properties").read_text(encoding="utf-8")
+                revision = re.search(r"^Pkg.Revision\s*=\s*(.+)$", props, re.MULTILINE)
+                api_level = re.search(r"^AndroidVersion.ApiLevel\s*=\s*(.+)$", props, re.MULTILINE)
+                files = [file for file in path.rglob("*") if file.is_file()]
+                row = {"package": package, "path": str(path.resolve()), "properties": identity(path / "source.properties"),
+                       "pkg_revision": revision[1].strip() if revision else None,
+                       "android_api_level": api_level[1].strip() if api_level else None, "file_count": len(files),
+                       "logical_bytes": sum(file.stat().st_size for file in files), "installed": package in installed}
+                try:
+                    sdk_cleanup_path(self.sdk, self.ndk, package)
+                    row["eligible"] = row["installed"]
+                except (AssertionError, OSError):
+                    row["eligible"] = False
+                storage["inventory"].append(row)
+        storage["status"] = "inventoried"
+        save()
+        priority = {"ndk": 0, "platforms": 1, "build-tools": 2}
+        candidates = sorted((row for row in storage["inventory"] if row["eligible"]),
+                            key=lambda row: (priority[row["package"].split(";")[0]], -row["logical_bytes"]))
+        for index, row in enumerate(candidates[:3], 1):
+            if shutil.disk_usage(target).free >= required_free:
+                break
+            path = sdk_cleanup_path(self.sdk, self.ndk, row["package"])
+            if identity(path / "source.properties") != row["properties"]:
+                raise AssertionError("SDK component identity changed after the archived inventory")
+            operation = {"package": row["package"], "path": str(path), "free_before_bytes": shutil.disk_usage(target).free}
+            storage["operations"].append(operation)
+            save()
+            self.run([manager, "--uninstall", row["package"]], f"sdk-space-uninstall-{index:02d}", timeout=600, check=False)
+            operation.update({"exit_code": self.processes[-1]["exit_code"], "stdout": self.processes[-1]["stdout"],
+                              "stderr": self.processes[-1]["stderr"], "free_after_bytes": shutil.disk_usage(target).free,
+                              "component_directory_removed": not path.exists()})
+            self.run([manager, "--list_installed"], f"sdk-space-after-{index:02d}", timeout=180)
+            current_protected = [identity(path) for path in sorted(set(protected_paths))]
+            if current_protected != storage["protected_before"]:
+                raise AssertionError("A protected SDK component changed during space recovery")
+            storage["protected_after"] = current_protected
+            save()
+        storage["status"] = "sufficient" if shutil.disk_usage(target).free >= required_free else "insufficient"
+        storage["protected_after"] = [identity(path) for path in sorted(set(protected_paths))]
+        if storage["protected_after"] != storage["protected_before"]:
+            raise AssertionError("A protected SDK component changed during space recovery")
+        save()
+
     def start_emulator(self, receipt):
         self.release_build_space(receipt)
         emulator_path = self.sdk / "emulator" / ("emulator" + self.exe)
@@ -280,7 +382,7 @@ class AndroidCI:
         self.device("get-state", name="selected-target-before-start", check=False)
         if self.processes[-1]["exit_code"] == 0:
             raise RuntimeError("The selected serial already exists; CI only operates on its own fresh AVD")
-        required_free = (USERDATA_BYTES * 6 + 4) // 5 + DISK_MARGIN_BYTES
+        required_free = (USERDATA_BYTES * 6 + 4) // 5
         candidates = []
         project_device = (ROOT / "target").stat().st_dev
         for directory in (ROOT / "target", Path("/mnt")):
@@ -294,9 +396,15 @@ class AndroidCI:
                                "distinct_mount": device != project_device, "free_bytes": disk.free,
                                "total_bytes": disk.total, "eligible": eligible})
         storage = {"userdata_size_bytes": USERDATA_BYTES, "sdk_safety_factor": 1.2,
-                   "extra_margin_bytes": DISK_MARGIN_BYTES, "required_free_bytes": required_free, "candidates": candidates}
+                   "extra_margin_bytes": 0, "required_free_bytes": required_free, "candidates": candidates}
         receipt["avd_storage"] = storage
         available = [row for row in candidates if row["eligible"] and row["free_bytes"] >= required_free]
+        if not available:
+            storage["candidates_before_sdk_recovery"] = [dict(row) for row in candidates]
+            self.recover_sdk_space(required_free, receipt)
+            for row in candidates:
+                row["free_bytes"] = shutil.disk_usage(row["path"]).free
+            available = [row for row in candidates if row["eligible"] and row["free_bytes"] >= required_free]
         if not available:
             (self.output / "avd-storage.json").write_text(json.dumps(storage, indent=2) + "\n", encoding="utf-8")
             raise RuntimeError("Insufficient measured space for emulator userdata after releasing owned build intermediates")

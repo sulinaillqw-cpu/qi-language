@@ -12,7 +12,9 @@ Ubuntu 24.04 上的模拟器需要 `libpulse.so.0`，工作流在准备 SDK 时�
 
 `scripts/ci-android.py` 从当前 checkout 构建 arm64-v8a 和 x86_64 两份 native 库，校验 ELF PT_LOAD 16KB 对齐，复制到独立 staged Android 工程，再运行 Gradle、aapt、zipalign 与 apksigner。源码清单覆盖 native production path 依赖、内嵌 Qi 业务源、Android 源码和实际 CI recipe。每次 native 构建及完整验收后都复核输入摘要。
 
-Cargo、Gradle 缓存和 staged 工程位于本次调用新建的独占临时目录。APK、两 ABI 库与构建回执完成归档并校验身份后，helper 记录各中间目录大小和磁盘余量，再回收该临时目录。API 35 首次启动会将 userdata 最小容量提升至 6GiB，配置中使用唯一的 `disk.dataPartition.size=6442450944`。启动前实测可用空间须覆盖模拟器的 1.2 倍空间检查及 512MiB 余量。helper 同时核对项目目录与可写独立 `/mnt` 挂载的实际容量，再选择符合条件的 AVD 路径。`build-space-recovery.json`、`avd-storage.json` 和启动前后配置原文随制品保存。[Android Emulator userdata 初始化与空间检查](https://android.googlesource.com/platform/external/qemu/+/emu-master-dev/android-qemu2-glue/main.cpp)
+Cargo、Gradle 缓存和 staged 工程位于本次调用新建的独占临时目录。APK、两 ABI 库与构建回执完成归档并校验身份后，helper 记录各中间目录大小和磁盘余量，再回收该临时目录。API 35 首次启动会将 userdata 最小容量提升至 6GiB，配置中使用唯一的 `disk.dataPartition.size=6442450944`。启动前实测可用空间须覆盖模拟器实际的 1.2 倍空间检查。helper 同时核对项目目录与可写独立 `/mnt` 挂载的实际容量，再选择符合条件的 AVD 路径。`build-space-recovery.json`、`avd-storage.json` 和启动前后配置原文随制品保存。[Android Emulator userdata 初始化与空间检查](https://android.googlesource.com/platform/external/qemu/+/emu-master-dev/android-qemu2-glue/main.cpp)
+
+空间仍不足时，helper 仅在明确的 Linux GitHub-hosted job 中，通过 `sdkmanager --list_installed` 与组件属性、路径及大小建立真实清单，再用原生 `sdkmanager --uninstall` 有界回收最多三个非选定 SDK 组件。优先选择未用的 NDK，固定 NDK、API35、build-tools35、模拟器、platform-tools 和系统镜像均受保护。每次卸载的退出码、日志及磁盘回读保存在 `sdk-space-recovery.json` 和原始命令日志中，其他环境保留其 SDK。环境判定使用 GitHub 官方的 `RUNNER_ENVIRONMENT`、`RUNNER_OS` 和 `GITHUB_ACTIONS`。[GitHub runner 环境变量](https://docs.github.com/en/actions/reference/workflows-and-actions/variables) · [SDK manager 卸载语义](https://developer.android.com/tools/sdkmanager)
 
 ## 自动验收内容
 
