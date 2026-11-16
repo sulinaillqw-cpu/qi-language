@@ -95,3 +95,8 @@ Android平台入口使用Windows runner，要求JDK17、Rust1.95.0及`x86_64-lin
 391的`verification/ci-391/self-test.ps1`及其既有运行证据保留为历史记录。该版本验证七包目标解析、零测试、缺失或重复摘要、过滤、失败、ignored名单、原生exit37以及源码漂移，使用对应391源码布局复现。
 
 原`ci.ps1`已按字节保存为`scripts/ci-legacy.ps1`，SHA256为`f588377f9a1261322e37798b8c2a88939e46ab9cd6f285860ec2fd82d04f7b18`。该历史入口保留原source/v10门禁、固定工具版本与旧三目标的调用功能。旧黄金producer记录的绝对路径、初始源码和rlib身份继续约束其复现。历史入口和原`verification/local-ci/self-test.ps1`适用于对应历史输入布局。[旧门禁说明](verification/artifact-v10/README.md)
+
+
+## 需求431实际托管结果
+
+最终代码 `24995371d8810866c215f2196e45b4b9210f3e07` 的核心自动运行43867930004完成401/0/10、共享VM15、Node3及policy103检查，499个输入逐项匹配本地第三轮。独立Android自动运行43867930002实际完成16阶段，928项制品核验通过，79项Android源码全部匹配核心清单。Ubuntu模拟器运行依赖libpulse0由SDK准备步骤安装，实际包版本随apt日志记录。Debug APK、16张原始阶段截图、11份SQLite、3份导出与完整日志已下载保存在本地验收目录。[核心运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43867930004) · [Android运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43867930002) · [完整交付结果](docs/CONTINUATION_431_RESULTS.md)
