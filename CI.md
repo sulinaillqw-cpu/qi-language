@@ -99,6 +99,12 @@ Android平台入口使用Windows runner，要求JDK17、Rust1.95.0及`x86_64-lin
 
 ## 需求431实际托管结果
 
-Windows r3基线代码 `556aba4e19dd61ad467557b94fa3026ace19cf80` 的核心自动运行43883893766完成401/0/10、共享VM15、Node4及policy103检查，499个输入逐项匹配本地第四轮。同代码Android运行43883894431完成构建后因模拟器userdata空间不足失败，完整失败制品及源码绑定已核验。CI现将本次调用的构建中间文件放入独占目录，在归档并核对APK、双ABI库及构建收据后释放该目录，记录实际磁盘空间及6GiB userdata配置。修复后的新代码和最终自动验收待完成。[核心运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43883893766) · [失败Android运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43883894431) · [完整交付结果](docs/CONTINUATION_431_RESULTS.md)
+最终代码 `e94b7117b38e285d9eaa02c4ae74df92f1411734` 的核心自动运行43894474439完成401/0/10、共享VM15、Node4及policy103检查，499个输入逐项匹配本地第六轮，前后摘要均为 `ebf7f1e609e5506f8a72f24e85b60ece85c4bbc8a2c3a29ec75cc909fbeb85b5`。核心制品独立核验141/0通过。同代码的Android托管运行43894474434完成真实16阶段，完整制品与独立核验收据保存在交付报告。核心工作流中的两个self-hosted UI作业为skipped，独立Ubuntu Android作业为success。[最终核心运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43894474439) · [最终Android运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43894474434) · [完整交付结果](docs/CONTINUATION_431_RESULTS.md)
+
+CI将本次调用的构建中间文件放入独占目录，在归档并核对APK、双ABI库及构建收据后释放该目录，并记录实际磁盘空间和6GiB userdata配置。空间仍不足时，仅明确GitHub-hosted Linux临时job且SDK位于同一文件系统，才先归档真实SDK清单，再经sdkmanager有界回收非选定组件。固定NDK、API35、build-tools35.0.0、platform-tools、emulator和运行镜像均受保护。可用空间按SDK实际1.2倍要求检查，启动后再次读取配置与空间事实。[Android入口与范围](verification/inspection-records/ANDROID_CI.md)
+
+最终运行实际经sdkmanager卸载一个未使用的 `ndk;29.0.14206865`，原生退出0，目录移除。可用空间由7676682240增至10196447232字节，受保护SDK组件的身份前后完全一致。使用中的NDK仍为27.3.13750724，资源清单、原生日志、配置原文及启动后的回读均随制品保留。
+
+Windows r3真实构建保留499摘要 `632db70f73d6f424df234e47f177ef5e7a83a4223c66575b15cd89559e6da5ff`。独立组件绑定1274/0通过，核对原135份Windows实物及收据，原499输入与最终清单仅Android CI helper一项变化，其余498项逐条一致。代码556aba4e19dd61ad467557b94fa3026ace19cf80的核心43883893766同样401/0/10、VM15及Node4通过，同代码Android43883894431因userdata空间不足失败。后继c8ab5990ef0ef4a93a22b8abd414fde2987cf69b的核心43889513327通过，Android43889513762归档后回收中间文件仍差约53MiB空间。两次完整失败制品与修复证据均保留在最终报告。
 
 历史候选代码 `24995371d8810866c215f2196e45b4b9210f3e07` 的核心自动运行43867930004完成401/0/10、共享VM15、Node3及policy103检查，独立Android运行43867930002实际完成16阶段，928项制品核验通过。Debug APK、16张原始阶段截图、11份SQLite、3份导出与完整日志保存在本地验收目录。Ubuntu模拟器运行依赖libpulse0由SDK准备步骤安装，实际包版本随apt日志记录。[历史核心运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43867930004) · [历史Android运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43867930002)

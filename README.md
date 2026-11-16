@@ -1,6 +1,6 @@
 # Qi Language
 
-需求431已实现Windows工具链、语义引用与跨文件重命名、签名密钥自动轮换及撤销，以及自动托管Android16阶段。Windows r3与扩展0.1.432已完成真实VSCode安装升级、编辑与关闭验收，本地及对应托管核心CI均401项通过，扩展协议4项通过。Android模拟器空间修复后的最终自动验收正在进行，历史候选16阶段及928项核验已保留。下载[431-r3 Windows工具链](dist/qi-toolchain-431-r3.zip)，当前范围与原始证据见[431交付结果](docs/CONTINUATION_431_RESULTS.md)。
+需求431已实现Windows工具链、语义引用与跨文件重命名、签名密钥自动轮换及撤销，以及自动托管Android16阶段。Windows r3与扩展0.1.432已完成真实VSCode安装升级、编辑与关闭验收，最终本地及托管核心CI均401项通过，扩展协议4项通过。Android托管16阶段成功，原始制品与平台范围保存在交付报告。下载[431-r3 Windows工具链](dist/qi-toolchain-431-r3.zip)和[431-r2 Android APK](dist/qi-inspection-android-431-r2.apk)，原始证据见[431交付结果](docs/CONTINUATION_431_RESULTS.md)。
 
 需求424已完成私有源码同步及真实Actions、异步编辑分析、远程签名包下载与恢复、新Android APK和模拟器16阶段验收。本地及托管核心CI七Qi包378项、共享VM15项、扩展协议2项通过。交付和范围见[424结果](docs/CONTINUATION_424_RESULTS.md)，新APK见[424-r3](dist/qi-inspection-android-424-r3.apk)。
 
@@ -9,6 +9,8 @@
 需求408已修复备注规则容量并校准巡检产品profile，私有仓库真实云端CI通过七包342项及共享VM15项验收。用户已取消独立云电脑验收。完整结果见[408报告](docs/CONTINUATION_408_RESULTS.md)和[408缺口清单](docs/STABLE_RELEASE_GAPS_408.md)。需求401已完成历史v1数据接收与备份恢复、执行控制矩阵及默认容量验收，详见[401验收报告](docs/CONTINUATION_401_RESULTS.md)。
 
 Qi 使用 `.qi` 源文件，拥有独立语法前端，并复用相邻 Lianyi 工程的受检字节码与虚拟机。394源码交付、托管CI接入和Java系统I/O诊断保留为历史阶段，见[394结果](docs/CONTINUATION_394_RESULTS.md)。CI、兼容政策和SQLite恢复基线见[需求391结果](docs/CONTINUATION_391_RESULTS.md)；独立Windows云电脑的历史验收见[需求385结果](docs/CONTINUATION_385_RESULTS.md)，语言选型比较见[需求388结果](docs/CONTINUATION_388_RESULTS.md)。
+
+实际平台验收覆盖Windows和Android API35 x86_64模拟器。macOS还需补齐应用运行器的本地I/O与工件绑定后端并完成构建运行验收，iPhone与iPad需要原生宿主桥接及Xcode构建验收。苹果平台的具体缺口见[431交付结果](docs/CONTINUATION_431_RESULTS.md)。
 
 - [CI入口、七包数量和平台运行条件](CI.md)
 - [版本兼容、升级与回滚政策](docs/RELEASE_COMPATIBILITY_391.md)
