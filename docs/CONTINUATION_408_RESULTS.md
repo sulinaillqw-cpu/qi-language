@@ -22,6 +22,12 @@ checked VM为连续StringCharAt保留一个有界游标，字符串所有权保�
 
 ## CI与当前清单
 
-401新增6项已进入常规七包合同，最低342项，408增加共享VM的15项前置门禁。巡检核心以release profile运行容量与其他核心测试。当前本机完整CI及真实hosted结果正在归集，最终提交和run身份将在后续记录中回填。
+401新增6项已进入常规七包合同，最低342项，408增加共享VM的15项前置门禁。巡检核心以release profile运行容量与其他核心测试。本机完整CI与真实托管run43804867466 attempt1均通过，七Qi包342通过、0失败、10项登记ignored，共享VM15项通过，兼容政策103项通过。[真实托管运行](https://github.com/sulinaillqw-cpu/qi-language/actions/runs/43804867466)
+
+实测代码提交为`fb28104893e96b7767db896f7d36f947d2938761`，其parent为`99de5bb54b4b60655a2862ef3d168d7779c1d68b`。469份CI输入逐项及执行前后聚合均为`1270601f50fd09abe59dc15cc34e8f7c493787ec58709a32e20c5b68a76fb408`。共享62文件快照为`197cceb47e9438932a1b92d4ed586ac8bf6f6dc9c1402387cf9aafdc756078ff`。artifact14198885208包含113条目，123834字节，下载SHA256 `860a1a4da4454612ef73f2750beb6fe5e71e5325dd48000b9383c45717a08cc2`与服务摘要一致，43项捕获核验通过。两UI job按push配置为skipped。原始日志、API及服务制品已归档。[托管收据](../target/verification/continuation-408-hosted-receipts/result.json)
+
+首次推送的两次连接reset保留原日志，采用本次查询的备用解析地址与正常TLS校验后，第三次推送成功。源码候选使用隔离index建立子提交，1352份来源材料与1289个仓内blob逐项匹配，独立候选核验17项通过。[发布回执](../target/verification/continuation-408-push-3/result.json)、[候选核验](../target/verification/continuation-408-hosted-receipts/candidate-independent.json)
+
+文档收尾提交只包含README、本报告和408缺口表，使用`[skip ci]`并在推送前核对运行源码摘要与实测提交一致。该提交用于回填已经完成的云端结果。GitHub支持通过提交消息控制push触发的工作流。[GitHub工作流说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs)
 
 新版缺口表沿用394十一项主题，回填401历史数据、执行控制、默认容量以及408产品profile选择。用户取消的独立云电脑按当前范围登记，物理arm64沿用暂缓安排。[408缺口表](STABLE_RELEASE_GAPS_408.md)
