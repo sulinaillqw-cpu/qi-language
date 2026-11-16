@@ -7,9 +7,10 @@ use lyi_bytecode::{
 };
 use lyi_diagnostics::{SourceId, Span};
 use lyi_vm::{
-    run_checked, CheckedExecutionLimitKind as Limit, CheckedExecutionLimits, CheckedRuntimeError,
-    CheckedRuntimeErrorKind as Error, ExecutionLimits, ValueContext, ValueError, ValueLimitKind,
-    ValueLimits,
+    run_checked, run_checked_function, run_checked_function_with_observer,
+    CheckedExecutionLimitKind as Limit, CheckedExecutionLimits, CheckedRuntimeError,
+    CheckedRuntimeErrorKind as Error, CheckedValue, DebugAction, DebugState, ExecutionLimits,
+    ExecutionObserver, RuntimeError, ValueContext, ValueError, ValueLimitKind, ValueLimits,
 };
 
 fn span() -> Span {
@@ -432,6 +433,278 @@ fn text_scans_charge_internal_work_beyond_instruction_count() {
         policy.max_work = large.execution_usage.work - 1;
         vm_error(&proof, &policy, Limit::Work);
     }
+}
+
+fn char_at_queries(parameter_count: usize, queries: &[(usize, i64)]) -> VerifiedProgram {
+    let mut code = vec![int(0)];
+    for &(parameter, index) in queries {
+        code.extend([
+            Instruction::LoadParam {
+                index: parameter,
+                span: span(),
+            },
+            int(index),
+            op!(StringCharAt),
+            op!(IntAdd),
+        ]);
+    }
+    code.push(op!(ReturnValue));
+    prepare(vec![
+        (
+            FunctionSignature::new(vec![], Type::Unit, vec![]),
+            vec![op!(Return)],
+        ),
+        (
+            FunctionSignature::new(vec![Type::String; parameter_count], Type::Int, vec![]),
+            code,
+        ),
+    ])
+}
+
+fn string_arguments(texts: &[&str], policy: &CheckedExecutionLimits) -> Vec<CheckedValue> {
+    let mut values = ValueContext::scalar_only(policy.values);
+    texts
+        .iter()
+        .map(|text| values.string(text).unwrap())
+        .collect()
+}
+
+#[test]
+fn sequential_unicode_char_at_is_linear_with_exact_work_and_fresh_invocations() {
+    let mut policy = limits();
+    let text = "aé你🙂".repeat(128);
+    let arguments = string_arguments(&[&text], &policy);
+    let mut work = Vec::new();
+    for count in [0, 256, 512] {
+        let queries: Vec<_> = (0..count).map(|index| (0, index)).collect();
+        let proof = char_at_queries(1, &queries);
+        let full = run_checked_function(&proof, FunctionId::new(1), &arguments, &policy).unwrap();
+        let expected: i64 = text
+            .chars()
+            .take(count as usize)
+            .map(|c| i64::from(u32::from(c)))
+            .sum();
+        let mut read = ValueContext::scalar_only(policy.values);
+        assert_eq!(
+            read.as_int(full.return_value.as_ref().unwrap()).unwrap(),
+            expected
+        );
+        // Retaining the popped owner adds no metered reference copies.
+        assert_eq!(full.value_usage.reference_copies, count as u64 + 1);
+        work.push(full.execution_usage.work);
+        policy.max_work = full.execution_usage.work;
+        for _ in 0..2 {
+            let repeated =
+                run_checked_function(&proof, FunctionId::new(1), &arguments, &policy).unwrap();
+            assert_eq!(repeated.execution_usage, full.execution_usage);
+            assert_eq!(repeated.value_usage, full.value_usage);
+        }
+        policy.max_work -= 1;
+        let failure =
+            run_checked_function(&proof, FunctionId::new(1), &arguments, &policy).unwrap_err();
+        assert_eq!(failure.kind, Error::LimitExceeded { kind: Limit::Work });
+        assert!(failure.execution_usage.work <= policy.max_work);
+        policy = limits();
+    }
+    assert_eq!(work[2] - work[0], 2 * (work[1] - work[0]));
+}
+
+#[test]
+fn char_at_restarts_for_backward_repeated_and_different_buffers() {
+    let policy = limits();
+    let texts = ["aé你🙂", "🙂你éa", "aé你🙂"];
+    let arguments = string_arguments(&texts, &policy);
+    let mut read = ValueContext::scalar_only(policy.values);
+    assert_ne!(
+        read.as_string(&arguments[0]).unwrap().as_ptr(),
+        read.as_string(&arguments[2]).unwrap().as_ptr()
+    );
+    let queries = [
+        (0, 0),
+        (0, 3),
+        (0, 2),
+        (0, 2),
+        (1, 3),
+        (0, 0),
+        (2, 3),
+        (2, 0),
+        (2, 2),
+    ];
+    let proof = char_at_queries(3, &queries);
+    let full = run_checked_function(&proof, FunctionId::new(1), &arguments, &policy).unwrap();
+    let expected: i64 = queries
+        .iter()
+        .map(|&(parameter, index)| {
+            i64::from(u32::from(
+                texts[parameter].chars().nth(index as usize).unwrap(),
+            ))
+        })
+        .sum();
+    assert_eq!(
+        read.as_int(full.return_value.as_ref().unwrap()).unwrap(),
+        expected
+    );
+    let baseline = char_at_queries(3, &[(0, 0); 9]);
+    let baseline =
+        run_checked_function(&baseline, FunctionId::new(1), &arguments, &policy).unwrap();
+    // The requests decode 1+3+3+3+4+1+4+1+2 scalars. The baseline decodes nine.
+    assert_eq!(
+        full.execution_usage.work - baseline.execution_usage.work,
+        4 * (22 - 9)
+    );
+}
+
+#[test]
+fn char_at_errors_preserve_fields_and_meter_the_remaining_scalar_scan() {
+    let mut policy = limits();
+    let mut nonempty_work = None;
+    let mut empty_work = None;
+    for (text, index) in [
+        ("", -1),
+        ("", 0),
+        ("aé你🙂", -1),
+        ("aé你🙂", 4),
+        ("aé你🙂", i64::MIN),
+        ("aé你🙂", i64::MAX),
+    ] {
+        let arguments = string_arguments(&[text], &policy);
+        let proof = char_at_queries(1, &[(0, index)]);
+        let failure =
+            run_checked_function(&proof, FunctionId::new(1), &arguments, &policy).unwrap_err();
+        assert_eq!(failure.code(), Some("LYI5019"));
+        assert_eq!(failure.span, Some(span()));
+        assert_eq!(
+            failure.kind,
+            Error::Runtime(RuntimeError::StringIndexOutOfBounds {
+                function: lyi_stdlib::STRING_CHAR_AT_NAME,
+                index,
+                length: text.chars().count() as i64,
+                span: span(),
+            })
+        );
+        let recorded = if text.is_empty() {
+            &mut empty_work
+        } else {
+            &mut nonempty_work
+        };
+        assert_eq!(
+            *recorded.get_or_insert(failure.execution_usage.work),
+            failure.execution_usage.work
+        );
+        if !text.is_empty() {
+            policy.max_work = failure.execution_usage.work;
+            let exact =
+                run_checked_function(&proof, FunctionId::new(1), &arguments, &policy).unwrap_err();
+            assert_eq!(exact.kind, failure.kind);
+            policy.max_work -= 1;
+            let limited =
+                run_checked_function(&proof, FunctionId::new(1), &arguments, &policy).unwrap_err();
+            assert_eq!(limited.kind, Error::LimitExceeded { kind: Limit::Work });
+            assert_eq!(
+                limited.execution_usage.work,
+                failure.execution_usage.work - 4
+            );
+            policy = limits();
+        }
+    }
+    assert_eq!(nonempty_work.unwrap() - empty_work.unwrap(), 4 * 4);
+
+    let arguments = string_arguments(&["aé你🙂"], &policy);
+    for index in [-1, 4, i64::MAX] {
+        let proof = char_at_queries(1, &[(0, 1), (0, index)]);
+        let failure =
+            run_checked_function(&proof, FunctionId::new(1), &arguments, &policy).unwrap_err();
+        assert_eq!(
+            failure.kind,
+            Error::Runtime(RuntimeError::StringIndexOutOfBounds {
+                function: lyi_stdlib::STRING_CHAR_AT_NAME,
+                index,
+                length: 4,
+                span: span(),
+            })
+        );
+        let earlier_cursor = char_at_queries(1, &[(0, 0), (0, index)]);
+        let earlier_cursor =
+            run_checked_function(&earlier_cursor, FunctionId::new(1), &arguments, &policy)
+                .unwrap_err();
+        // Either prefix plus its remaining tail decodes exactly four scalars.
+        assert_eq!(
+            failure.execution_usage.work,
+            earlier_cursor.execution_usage.work
+        );
+    }
+}
+
+struct BeforeCharScan<F>(F);
+
+impl<F: FnMut(&DebugState<'_>)> ExecutionObserver for BeforeCharScan<F> {
+    fn before_instruction(&mut self, state: &DebugState<'_>) -> DebugAction {
+        if state.frames.last().unwrap().pc == 3 {
+            (self.0)(state);
+        }
+        DebugAction::Continue
+    }
+}
+
+#[test]
+fn char_at_scan_observes_cancellation_and_deadlines_inside_one_instruction() {
+    const BYTES: usize = 8 * 1024 * 1024;
+    let mut policy = limits();
+    policy.execution.max_string_bytes = BYTES;
+    policy.values.max_string_bytes = BYTES;
+    policy.values.max_logical_string_bytes = BYTES;
+    policy.values.max_stored_string_bytes = BYTES as u64;
+    let arguments = string_arguments(&[&"x".repeat(BYTES)], &policy);
+    let proof = char_at_queries(1, &[(0, BYTES as i64 - 1)]);
+    let short = char_at_queries(1, &[(0, 0)]);
+    let short = run_checked_function(&short, FunctionId::new(1), &arguments, &policy).unwrap();
+
+    policy.execution.deadline = Some(Instant::now() + Duration::from_secs(5));
+    let token = policy.execution.cancellation.clone();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+    let worker = thread::spawn(move || {
+        receiver.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+        token.cancel();
+    });
+    let mut observer = BeforeCharScan(|_: &DebugState<'_>| sender.send(()).unwrap());
+    let cancelled = run_checked_function_with_observer(
+        &proof,
+        FunctionId::new(1),
+        &arguments,
+        &policy,
+        None,
+        &mut observer,
+    );
+    worker.join().unwrap();
+    let cancelled = cancelled.unwrap_err();
+    assert_eq!(cancelled.kind, Error::Cancelled);
+    assert_eq!(cancelled.execution_usage.instructions, 4);
+    assert_eq!(cancelled.span, Some(span()));
+    assert!(cancelled.execution_usage.work > short.execution_usage.work);
+
+    policy.execution.cancellation = Default::default();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    policy.execution.deadline = Some(deadline);
+    let mut observer = BeforeCharScan(|_: &DebugState<'_>| {
+        let start_scan = deadline - Duration::from_millis(20);
+        while let Some(remaining) = start_scan.checked_duration_since(Instant::now()) {
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+    });
+    let expired = run_checked_function_with_observer(
+        &proof,
+        FunctionId::new(1),
+        &arguments,
+        &policy,
+        None,
+        &mut observer,
+    )
+    .unwrap_err();
+    assert_eq!(expired.kind, Error::DeadlineExceeded);
+    assert_eq!(expired.execution_usage.instructions, 4);
+    assert_eq!(expired.span, Some(span()));
+    assert!(expired.execution_usage.work > short.execution_usage.work);
 }
 
 #[test]

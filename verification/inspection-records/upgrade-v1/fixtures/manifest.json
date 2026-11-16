@@ -1,0 +1,32 @@
+{
+  "requirements_version": 401,
+  "acceptance": "Historical v1 storage opened by the current Qi Session, followed by writes, export, reopen, backup rollback and exported-snapshot restoration",
+  "storage_version": 1,
+  "exchange_format_version": 1,
+  "fixtures": [
+    {
+      "name": "historical-379",
+      "historical_requirements_version": 379,
+      "database": "historical-379.sqlite3",
+      "expected": "historical-379.expected.json",
+      "bytes": 8192,
+      "sha256": "eb76f17301ac226283d458d4919f0b8db5558c0bd05068d36cdb2fb830fa58cc",
+      "source_database": "target/verification/windows-ui-379-storage-retry-final-second/data-17451c3697ba4094b62e2b9cd223b693/inspection.sqlite3",
+      "source_result": "target/verification/windows-ui-379-storage-retry-final-second/result.json",
+      "source_expected_step": "android-preview-confirm-export-exact-fields",
+      "provenance": "Synthetic database created by the requirements-379 Windows UI acceptance run, including the Android round-trip record"
+    },
+    {
+      "name": "historical-394",
+      "historical_requirements_version": 394,
+      "database": "historical-394.sqlite3",
+      "expected": "historical-394.expected.json",
+      "bytes": 8192,
+      "sha256": "a0f6e69d534321cbec63373f20fca2c6d215f4617b3dc99e2abde41cb320da97",
+      "source_database": "target/verification/continuation-394-windows-receiver-first/rules/data-e0a199be002142279a45d2a303912413/inspection.sqlite3",
+      "source_result": "target/verification/continuation-394-windows-receiver-first/rules/result.json",
+      "source_expected_step": "restart-default-off-recovers-existing-resolved-record",
+      "provenance": "Synthetic database created by the requirements-394 customer-package Windows UI rule acceptance run, including an existing resolved record with empty notes"
+    }
+  ]
+}

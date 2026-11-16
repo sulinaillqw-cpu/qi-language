@@ -50,8 +50,17 @@ try {
     Assert-CINative $compatibility 'compatibility policy'
     $policyResult = Get-Content -LiteralPath (Join-Path $output 'compatibility-result.json') -Raw | ConvertFrom-Json
     if ($policyResult.status -ne 'passed') { throw 'Compatibility policy did not report passed' }
+    if ($contract.shared_vm) {
+        $vmProcess = Invoke-CINative $cargo @('test','--manifest-path',(Join-Path $shared 'Cargo.toml'),'-p',$contract.shared_vm.name,'--test','checked_execution_limits','--locked','--color','never','--','--test-threads=1') (Join-Path $output 'shared-vm-limits.log')
+        $result.processes.Add(($vmProcess | Select-Object * -ExcludeProperty lines))
+        Assert-CINative $vmProcess 'shared checked VM limits'
+        $result.shared_vm = Read-CITestOutput $vmProcess.lines $contract.shared_vm.name $contract.shared_vm
+    }
     foreach ($package in $contract.packages) {
-        $process = Invoke-CINative $cargo @('test','-p',$package.name,'--locked','--color','never','--','--test-threads=1') (Join-Path $output ($package.name + '.log'))
+        $arguments = @('test','-p',$package.name,'--locked','--color','never')
+        if ($package.cargo_profile -eq 'release') { $arguments += '--release' }
+        $arguments += @('--','--test-threads=1')
+        $process = Invoke-CINative $cargo $arguments (Join-Path $output ($package.name + '.log'))
         $result.processes.Add(($process | Select-Object * -ExcludeProperty lines))
         Assert-CINative $process $package.name
         $result.packages.Add((Read-CITestOutput $process.lines $package.name $package))

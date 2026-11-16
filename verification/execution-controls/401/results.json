@@ -1,0 +1,60 @@
+{
+  "requirement": 401,
+  "status": "passed",
+  "command": "cargo test --locked -p qi_host_sdk --test execution_control_boundaries",
+  "exit_code": 0,
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+  "started_utc": "2026-11-16T02:06:03.091767Z",
+  "finished_utc": "2026-11-16T02:06:25.9533413Z",
+  "tests_passed": 3,
+  "tests_failed": 0,
+  "test_seconds": 0.02,
+  "test_names": [
+    "cancelled_input_and_expired_entry_skip_later_stages_and_allow_fresh_invocation",
+    "vm_limit_and_cancelled_output_preserve_completed_usage_without_success_result",
+    "cancellation_after_sql_insert_rolls_back_before_commit_and_connection_is_reusable"
+  ],
+  "production_source_changed": false,
+  "post_test_source_change": "rustfmt formatting only; no semantic edits",
+  "existing_test_targets_rerun_by_this_command": [],
+  "document_links": {
+    "requirement": 401,
+    "checked_links": 44,
+    "missing": [],
+    "exit_code": 0,
+    "checked_utc": "2026-11-16T02:10:58.0588104Z"
+  },
+  "files": [
+    {
+      "path": "crates/qi_host_sdk/tests/execution_control_boundaries.rs",
+      "sha256": "2a201ac6b8448161b536a169662c220e87ba3aaa95f8d2231ca573482a75ece7"
+    },
+    {
+      "path": "docs/EXECUTION_CONTROL_MATRIX_401.md",
+      "sha256": "f65c0d32e9aa4364f594489cf5c640bcbcbbbcc327ac84e00f0246fdd1c05862"
+    },
+    {
+      "path": "verification/execution-controls/401/README.md",
+      "sha256": "01f692c028ee65a2e2327ad4ab41fa29ced08e43f37468910b4450762a9ebd69"
+    },
+    {
+      "path": "target/verification/continuation-401-execution-controls/new-boundaries.log",
+      "sha256": "96b42b5fb2c711f06dda1e8f2b3740f9fe4a7b59cbcfd0f748affc42ed4ea0dc"
+    },
+    {
+      "path": "target/verification/continuation-401-execution-controls/new-boundaries-result.json",
+      "sha256": "06666d887f66a1107ce01733b1c76e3bc75093002bb48009e0722b0ea145ab21"
+    },
+    {
+      "path": "target/verification/continuation-401-execution-controls/document-links-result.json",
+      "sha256": "840f6ec6ad6602dcd8ca893d131d205d2ae25abe5dd1302f97866d7615d19316"
+    }
+  ],
+  "unclaimed_fault_injection": [
+    "codec file write/sync failure after creation",
+    "ordinary file write/sync partial failure",
+    "SQLite CommitUnknown/RollbackUnknown",
+    "process crash or power loss"
+  ]
+}

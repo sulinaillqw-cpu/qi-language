@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_snapshot": "e4ce4212268eaada59ab026078ee6746ec0f3ea62aaaff823a963930096b9734",
-  "source_scope": "Exact62 shared Cargo manifests, lockfile and crate inputs used by391 actual CI; current source bytes, not a claim about obsolete GitHEAD.",
+  "source_snapshot": "197cceb47e9438932a1b92d4ed586ac8bf6f6dc9c1402387cf9aafdc756078ff",
+  "source_scope": "Exact current shared manifests, lockfile and crate inputs for requirement408.",
   "files": [
     {
       "path": "Cargo.lock",
@@ -230,8 +230,8 @@
     },
     {
       "path": "crates/lyi_vm/src/checked_vm.rs",
-      "bytes": 70514,
-      "sha256": "b860dec5d01d6a2cc30da3b64b58ba78f170523638b057c185862e0753311779"
+      "bytes": 72648,
+      "sha256": "bd3d9fec0db2bc359f4ca6408164d857c89808d3663b33403176c5db81e8f48f"
     },
     {
       "path": "crates/lyi_vm/src/control.rs",
@@ -265,8 +265,8 @@
     },
     {
       "path": "crates/lyi_vm/tests/checked_execution_limits.rs",
-      "bytes": 17023,
-      "sha256": "cd185dbefe8d455291284f01c3f2151374614318a4f518ee267f473d691ffbf1"
+      "bytes": 27102,
+      "sha256": "578b536bcc7dc32f181e7d5a7e639ed3e9e91ebbd7d3daa2b282bffeede2598e"
     },
     {
       "path": "crates/lyi_vm/tests/checked_values.rs",

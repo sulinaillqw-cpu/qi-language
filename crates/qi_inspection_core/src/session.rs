@@ -32,7 +32,7 @@ impl SessionConfig {
             data_dir: data_dir.into(),
             database_name: "inspection.sqlite3".into(),
             operation_timeout: Duration::from_secs(60),
-            profile: OperationLimits::default(),
+            profile: crate::limits::product_profile(),
             rules: RuleConfig::default(),
             commit_observer: None,
         }

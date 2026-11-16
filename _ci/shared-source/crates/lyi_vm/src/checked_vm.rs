@@ -265,6 +265,7 @@ fn run_entry(
             frames: Vec::new(),
             frame_slots: 0,
             stdout: String::new(),
+            char_cursor: None,
             system: gateway,
             observer,
         };
@@ -327,6 +328,17 @@ struct Frame {
     locals: Vec<Option<CheckedValue>>,
 }
 
+// A single immutable buffer stays alive while its scan position is cached. The
+// address is only compared, never dereferenced, and cannot be reused while the
+// owner is retained. This adds fixed storage and performs no value copies.
+struct StringCharCursor {
+    _owner: CheckedValue,
+    buffer_address: usize,
+    byte_len: usize,
+    next_scalar: usize,
+    next_byte: usize,
+}
+
 struct Engine<'p, 'c, 'l, 's, 'o> {
     verified: &'p VerifiedProgram,
     program: &'p BytecodeProgram,
@@ -337,6 +349,7 @@ struct Engine<'p, 'c, 'l, 's, 'o> {
     frames: Vec<Frame>,
     frame_slots: usize,
     stdout: String,
+    char_cursor: Option<StringCharCursor>,
     system: Option<&'s mut dyn SystemGateway>,
     observer: Option<&'o mut dyn ExecutionObserver>,
 }
@@ -949,14 +962,54 @@ impl Engine<'_, '_, '_, '_, '_> {
         let index = self.integer(span)?;
         let value = self.pop(span)?;
         let text = self.string(&value, span)?;
-        self.char_scan_work(text.len(), span)?;
-        let Ok(position) = usize::try_from(index) else {
-            return Err(self.index_error(STRING_CHAR_AT_NAME, index, text, span)?);
-        };
-        let Some(code) = lyi_stdlib::string_char_at(text, position) else {
-            return Err(self.index_error(STRING_CHAR_AT_NAME, index, text, span)?);
-        };
-        self.produce(span, |values| values.integer(i64::from(code)))
+        let position = usize::try_from(index).ok();
+        let buffer_address = text.as_ptr() as usize;
+        let byte_len = text.len();
+        let (mut next_scalar, mut next_byte) = self
+            .char_cursor
+            .as_ref()
+            .filter(|cursor| {
+                cursor.buffer_address == buffer_address
+                    && cursor.byte_len == byte_len
+                    && position.map_or(true, |position| position >= cursor.next_scalar)
+            })
+            .map_or((0, 0), |cursor| (cursor.next_scalar, cursor.next_byte));
+        while next_byte < byte_len {
+            // Four units cover the maximum UTF-8 scalar width. Charging before
+            // decoding also checks cancellation and the invocation's deadline.
+            self.control.charge_work(4, Some(span))?;
+            let character = text
+                .get(next_byte..)
+                .and_then(|remaining| remaining.chars().next())
+                .ok_or_else(|| invalid(Some(span)))?;
+            let current = next_scalar;
+            // Both positions are bounded by the immutable buffer's byte length.
+            next_scalar += 1;
+            next_byte += character.len_utf8();
+            if position == Some(current) {
+                self.char_cursor = Some(StringCharCursor {
+                    _owner: value,
+                    buffer_address,
+                    byte_len,
+                    next_scalar,
+                    next_byte,
+                });
+                return self.produce(span, |values| {
+                    values.integer(i64::from(u32::from(character)))
+                });
+            }
+        }
+        // Invalid indices finish the same metered scan to obtain the scalar
+        // length. No separate, unmetered error-reporting rescan is required.
+        let length = i64::try_from(next_scalar).map_err(|_| overflow(Some(span)))?;
+        Err(CheckedFailure::runtime(
+            RuntimeError::StringIndexOutOfBounds {
+                function: STRING_CHAR_AT_NAME,
+                index,
+                length,
+                span,
+            },
+        ))
     }
 
     fn char_from(&mut self, span: Span) -> Result<(), CheckedFailure> {

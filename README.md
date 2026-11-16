@@ -1,5 +1,7 @@
 # Qi Language
 
+需求408修复备注规则容量并校准巡检产品profile，正在验证发布后的私有仓库CI。用户已取消独立云电脑验收。当前进度见[408计划](docs/CONTINUATION_408_PLAN.md)和[408缺口清单](docs/STABLE_RELEASE_GAPS_408.md)。需求401已完成历史v1数据接收与备份恢复、执行控制矩阵及默认容量验收，本机七包342项通过，详见[401验收报告](docs/CONTINUATION_401_RESULTS.md)。
+
 Qi 使用 `.qi` 源文件，拥有独立语法前端，并复用相邻 Lianyi 工程的受检字节码与虚拟机。当前候选交付为需求394，涵盖新发行物、成套源码接收、托管CI接入和Java系统I/O诊断，范围见[394计划](docs/CONTINUATION_394_PLAN.md)，当前状态见[发布缺口清单](docs/STABLE_RELEASE_GAPS_394.md)。CI、兼容政策和SQLite恢复基线见[需求391结果](docs/CONTINUATION_391_RESULTS.md)；独立Windows云电脑的历史验收见[需求385结果](docs/CONTINUATION_385_RESULTS.md)，语言选型比较见[需求388结果](docs/CONTINUATION_388_RESULTS.md)。
 
 - [CI入口、七包数量和平台运行条件](CI.md)
@@ -7,6 +9,7 @@ Qi 使用 `.qi` 源文件，拥有独立语法前端，并复用相邻 Lianyi �
 - [Java首轮耗时诊断](verification/inspection-records/comparisons/JAVA_LATENCY_391.md)
 - [394 Java系统I/O观测](verification/inspection-records/comparisons/java-system-io/JAVA_SYSTEM_IO_394.md)
 - [394候选包与接收入口](verification/releases/394/README.md)
+- [394交付、源码接收与真实托管CI结果](docs/CONTINUATION_394_RESULTS.md)
 - [SQLite强杀、WAL保全和CommitUnknown恢复](docs/inspection-records/STORAGE_RECOVERY_391.md)
 
 - [Qi 与 C、Rust、Go、Java、C#/.NET 的选择对照](docs/LANGUAGE_COMPARISON_388.md)

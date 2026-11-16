@@ -72,7 +72,7 @@ jobs:
       - name: Run compatibility policy and all seven packages
         run: |
           Write-Host ("Runtime temporary directory: {0}" -f [IO.Path]::GetTempPath())
-          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/scripts/ci.ps1" -RequirementsVersion 394 -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/target/verification/ci-core"
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/scripts/ci.ps1" -RequirementsVersion 408 -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/target/verification/ci-core"
       - name: Upload core receipts and fault-recovery fixtures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -113,7 +113,7 @@ jobs:
         run: |
           & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/windows/qi/scripts/ci-prepare-shared.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/windows/qi/target/verification/ci-prepare"
       - name: Build current source and run twelve generic plus eight rule stages
-        run: '& "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/windows/qi/scripts/ci-platform.ps1" -RequirementsVersion 394 -Platform Windows -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/windows/qi/target/verification/ci-windows"'
+        run: '& "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/windows/qi/scripts/ci-platform.ps1" -RequirementsVersion 408 -Platform Windows -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/windows/qi/target/verification/ci-windows"'
       - name: Upload Windows UI evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -157,7 +157,7 @@ jobs:
         run: |
           & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/scripts/ci-prepare-shared.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/target/verification/ci-prepare"
       - name: Build fresh emulator APK and run nine UI stages
-        run: '& "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/scripts/ci-platform.ps1" -RequirementsVersion 394 -Platform Android -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/target/verification/ci-android"'
+        run: '& "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/scripts/ci-platform.ps1" -RequirementsVersion 408 -Platform Android -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/target/verification/ci-android"'
       - name: Upload Android UI evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

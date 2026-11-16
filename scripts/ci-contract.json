@@ -1,7 +1,13 @@
 {
   "schema_version": 1,
-  "requirements_version": 391,
-  "minimum_total_passed": 336,
+  "requirements_version": 408,
+  "minimum_total_passed": 342,
+  "shared_vm": {
+    "name": "lyi_vm",
+    "host_test_scope": "Shared checked execution and text scan limits",
+    "targets": [{"name": "test:checked_execution_limits", "minimum_passed": 15}],
+    "ignored": []
+  },
   "packages": [
     {
       "name": "qi_app_runner",
@@ -235,6 +241,10 @@
         {
           "name": "test:release_consumer_v0",
           "minimum_passed": 1
+        },
+        {
+          "name": "test:execution_control_boundaries",
+          "minimum_passed": 3
         }
       ],
       "ignored": []
@@ -252,6 +262,7 @@
     },
     {
       "name": "qi_inspection_core",
+      "cargo_profile": "release",
       "host_test_scope": "Host business and runtime tests",
       "targets": [
         {
@@ -273,6 +284,14 @@
         {
           "name": "test:protocol",
           "minimum_passed": 4
+        },
+        {
+          "name": "test:upgrade_v1",
+          "minimum_passed": 2
+        },
+        {
+          "name": "test:capacity_profile",
+          "minimum_passed": 1
         },
         {
           "name": "doc",

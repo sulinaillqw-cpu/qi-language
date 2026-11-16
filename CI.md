@@ -25,19 +25,19 @@
 
 核心与平台入口的`-RequirementsVersion`默认值为391，本轮工作流显式传入394。该参数写入外层`result.json`并用于默认输出目录前缀，Android预检与九阶段入口同步接收该参数。
 
-核心入口依次记录工具版本和源码身份，运行`verification/compatibility/check-policy.py --output ...`，然后对下面每个包执行`cargo test -p 包名 --locked --color never -- --test-threads=1`。
+核心入口依次记录工具版本和源码身份，运行`verification/compatibility/check-policy.py --output ...`及共享VM的15项checked_execution_limits回归，再对下列包执行`cargo test -p 包名 --locked --color never -- --test-threads=1`。巡检核心采用`--release`验证产品优化构建和容量时限，其余包使用默认test profile。共享VM计数与七包总数分别登记在结果中。
 
 | 包 | 既有通过数下限 | 当前覆盖 |
 | --- | --- | --- |
 | qi_app_runner | 79 | Application运行、配置检查、CLI参数、发布与故障路径 |
 | qi_cli | 84加7项兼容测试 | CLI、List、函数值、LSP/DAP、工程工具及固定旧制品读取 |
 | qi_frontend | 99 | 原有回归、模块、容器、泛型、Float、函数值及受限调用 |
-| qi_host_sdk | 17加1项固定消费者测试 | SDK调用、HTTP、应用服务与公共API消费者 |
-| qi_inspection_core | 38加11项故障恢复测试 | 业务、协议、SQLite会话、真实子进程强杀及提交恢复 |
+| qi_host_sdk | 17加1项固定消费者和3项执行控制测试 | SDK调用、HTTP、应用服务、公共API消费者与阶段取消 |
+| qi_inspection_core | 38加11项故障恢复和3项升级/容量测试 | 业务、协议、SQLite会话、真实子进程强杀、提交恢复、历史v1与容量边界 |
 | qi_inspection_android | 0 | 主机目标编译，当前主机单测为零 |
 | qi_inspection_desktop | 0 | 主机目标编译，实际界面交由Windows平台任务 |
 
-当前合同最低总数为336。合同逐目标记录下限，零单测或零doc-test目标也单独列出。入口拒绝缺失、重复、失败、过滤后的摘要，拒绝未登记的ignored项，并在结束时重新核对同一输入集合。七包日志和`result.json`记录实际数量。合同文件中的全部十项ignored有完整名称和用途，其中子进程helper由父测试显式启动，其余大型测量保留显式执行方式。[目标合同](scripts/ci-contract.json)
+当前合同最低总数为342。需求401加入3项执行控制组合、2项历史v1数据接收和1项产品容量验收，历史394的核心数量为336。合同逐目标记录下限，零单测或零doc-test目标也单独列出。入口拒绝缺失、重复、失败、过滤后的摘要，拒绝未登记的ignored项，并在结束时重新核对同一输入集合。七包日志和`result.json`记录实际数量。合同文件中的全部十项ignored有完整名称和用途，其中子进程helper由父测试显式启动，其余大型测量保留显式执行方式。[目标合同](scripts/ci-contract.json)
 
 `source-before.json`和`source-after.json`包括七包源码、巡检与配置检查Qi业务、配置夹具、for语义夹具、标准库、平台源码、CI与兼容脚本、394控制脚本、旧v10黄金完整目录、同仓共享快照及MANIFEST、实际共享crates以及两边的清单和锁文件。该检查记录本次实际输入并检测运行期间的漂移。各层的`CODEX_CONTEXT.txt`、`EXECUTION_BRIEF.en.md`和`AGENTS.md`按文件名排除。生成文件的排除规则相对于每个工程根目录应用，完整源码放在`target/verification`中的验收副本也会被完整记录。旧source baseline及v10黄金工具继续由历史入口使用。
 
