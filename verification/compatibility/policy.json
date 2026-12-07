@@ -14,8 +14,8 @@
     "qi_std": "libraries/qi_std/qi.toml"
   },
   "component_versions": {
-    "qi_cli": "0.4.0",
-    "qi_frontend": "0.4.0",
+    "qi_cli": "0.5.0",
+    "qi_frontend": "0.5.0",
     "qi_host_sdk": "0.1.0",
     "qi_app_runner": "0.1.0",
     "qi_inspection_core": "0.1.0",

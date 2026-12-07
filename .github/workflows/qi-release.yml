@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 0.4.0)'
+        description: 'Release version label (e.g. 0.5.0)'
         required: false
-        default: '0.4.0'
+        default: '0.5.0'
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
         include:
           - os: windows-latest
             target: windows-x64
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: linux-x64
           - os: macos-latest
             target: macos-arm64
@@ -48,13 +48,27 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustup default "$RUSTUP_TOOLCHAIN"
-      - name: Build release CLI and native libraries
+          if [ "${{ matrix.target }}" = "linux-x64" ]; then
+            rustup target add x86_64-unknown-linux-musl
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq musl-tools
+          fi
+      - name: Build release CLI and native libraries (zero-env static CLI on Windows & Linux)
         working-directory: rel/qi
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --locked
-          if [ "${{ matrix.target }}" = "macos-arm64" ]; then
+          if [ "${{ matrix.target }}" = "windows-x64" ]; then
+            RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --locked
+          elif [ "${{ matrix.target }}" = "linux-x64" ]; then
+            # Static musl CLI binary (zero glibc dependency across Linux distros)
+            CC_x86_64_unknown_linux_musl=musl-gcc RUSTFLAGS="-C target-feature=+crt-static" \
+              cargo build --release -j 2 --target x86_64-unknown-linux-musl -p qi_cli --locked
+            # glibc 2.35 (ubuntu-22.04) dynamic shared libraries for Python/Node/Java/Go hosts
+            cargo build --release -j 2 -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --locked
+            cp target/x86_64-unknown-linux-musl/release/qi target/release/qi
+          else
+            cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --locked
             install_name_tool -id @rpath/libqi_runtime_capi.dylib target/release/libqi_runtime_capi.dylib
           fi
       - name: Stage enterprise bundle, Python wheel, and Node prebuilt tarball
@@ -65,14 +79,20 @@ jobs:
           VER="${{ inputs.version || github.ref_name }}"
           if [ "${{ matrix.target }}" = "windows-x64" ]; then
             PYTHON_BIN="python"
+            EXT="zip"
           else
             PYTHON_BIN="python3"
+            EXT="tar.gz"
           fi
           "$PYTHON_BIN" scripts/stage-release-archive.py \
             --version "$VER" \
             --target "${{ matrix.target }}" \
             --package-sdks \
             --verify-wheel
+          CLEAN_VER="${VER#v}"
+          "$PYTHON_BIN" scripts/verify-zero-env-package.py \
+            --archive "target/release-bundle/qi-enterprise-${CLEAN_VER}-${{ matrix.target }}.${EXT}" \
+            --target "${{ matrix.target }}"
       - name: Upload ${{ matrix.target }} release assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -118,32 +138,38 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           sed 's/^          //' <<'EOF' > release-notes.md
-          ## Qi Language Cross-Platform Release
+          ## Qi（鳍）Cross-Platform Zero-Dependency Release
 
-          Prebuilt zero-Rust runtime packages, interactive CLI/Playground, and signed rule-governance bundles for **Windows x64**, **Linux x64**, and **macOS arm64**.
+          Prebuilt **zero-dependency** runtime packages, interactive CLI/Playground, standard library (`qi_std`), and signed rule-governance bundles for **Windows x64**, **Linux x64**, and **macOS arm64**.
+
+          ### Zero-Environment Ready (Fresh Machine Verified)
+          - **Windows x64**: statically linked CRT (`+crt-static`) — **zero `VCRUNTIME140.dll` / VC++ Redistributable dependency**, runs out of the box on a brand-new Windows PC.
+          - **Linux x64**: `x86_64-unknown-linux-musl` **100% statically linked `qi` CLI binary** (zero glibc version dependency across Ubuntu / Debian / CentOS / Alpine), plus Ubuntu 22.04-compatible native `.so` libraries for host SDKs.
+          - **macOS arm64**: links exclusively to Apple system libraries.
+          - Verified automatically in CI via `scripts/verify-zero-env-package.py` (dependency table audit + clean-room execution with OS-only `PATH`).
 
           ### Included Assets
-          - **Platform enterprise bundles** (`qi-enterprise-*.zip` / `.tar.gz`): `qi` CLI (single-file `check`/`run`/`fmt`, `qi eval`, `qi playground`, `qi replay`, `qi cartridge`, `qi hub`, `qi lsp`, `qi dap`), native C ABI / JNI / N-API libraries, `qi_std`, official AI security policy packs (`policies/`), multi-language SDKs, MCP guardrail gateways, VS Code extension, and `docs/QUICKSTART.md`.
+          - **Platform bundles** (`qi-enterprise-*.zip` / `.tar.gz`): `qi` CLI (with embedded `qi_std`, single-file `check`/`run`/`fmt`, `qi eval`, `qi playground`, `qi replay`, `qi cartridge`, `qi hub`, `qi lsp`, `qi dap`), native C ABI / JNI / N-API libraries, official AI security policy packs (`policies/`), multi-language SDKs, MCP guardrail gateways, VS Code extension, `LICENSE`, and `docs/QUICKSTART.md`.
           - **Zero-Rust Python wheels** (`qi_runtime-*.whl`): self-contained `pip install` packages with bundled native `qi_runtime_capi` libraries (`win_amd64`, `manylinux2014_x86_64`, `macosx_13_0_arm64`).
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
-          - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release archive, wheel, tarball, and platform manifest.
+          - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
 
-          ### Highlights
-          - **Language & Standard Library**: list/map literals (`[a, b, c]`, `Map { k: v }`), list indexing (`xs[i]`), compound assignments (`+=`/`-=`/`*=`/`/=`), inline `(?i)` / `(?-i)` / `(?i:...)` / `(?:...)` in anti-ReDoS `qi_std.pattern`, expanded `qi_std.text`, and pure-Qi `qi_std.net` URL/IPv4/CIDR/SSRF egress guardrails.
-          - **Zero-Friction Developer Experience**: standalone single-file `qi check/run/fmt <FILE.qi>` and `qi eval <EXPR>` with auto-attached `qi_std`, standalone `.qi` LSP with embedded `qi_std` completions and document formatting, and zero-dependency local Web Playground (`qi playground`).
-          - **AI Agent & Enterprise Governance**: 3-minute zero-Rust Quickstart (`docs/QUICKSTART.md`), OpenAI / Anthropic / LangGraph & Cursor / Claude Desktop MCP adapters (`examples/integrations/`), modular security policy packs (`policies/packs/` + 26-case `ai_agent_security_pack.qi`), and root-signed `keys.json` Ed25519 key rotation, anti-rollback, and SIEM JSONL/Webhook audit export (`qi cartridge` / `qi hub`).
+          ### What's New in v0.5.0
+          - **Language Ergonomics (Zero VM Changes)**: `for item in list` element iteration, checked remainder `%` / `%=`, raw string literals `r"..."` / `r#"..."#`, safe format string interpolation `f"hello {name}"`, and compiler `did you mean` spell-check diagnostics.
+          - **Standard Library (`qi_std`)**: brand-new pure-Qi bounded RFC 8259 **`qi_std.json`** parser & dot-path extractor (rejects duplicate object keys, explicit depth/node/char limits, UTF-16 surrogates, compact `stringify`), plus expanded **`qi_std.list`** closure higher-order helpers (`map`/`filter`/`any`/`all`/`fold`/`find_or`/`dedup`/`sort_int`), all auto-attached in SDK, CLI, and LSP.
+          - **Zero-Dependency Packaging**: static CRT on Windows, static musl `qi` on Linux, and automated clean-room zero-env verification in release CI.
           EOF
           if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$TAG" dist-all/* --repo "${GITHUB_REPOSITORY}" --clobber
           elif [[ "$TAG" == *-* ]]; then
             gh release create "$TAG" dist-all/* \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "Qi Language $TAG" \
+              --title "Qi（鳍） $TAG" \
               --notes-file release-notes.md \
               --prerelease
           else
             gh release create "$TAG" dist-all/* \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "Qi Language $TAG" \
+              --title "Qi（鳍） $TAG" \
               --notes-file release-notes.md
           fi

@@ -5,7 +5,7 @@ into `target/release-bundle/` (leaving historical `dist/` untouched), with
 a deterministic `SHA256SUMS.txt` manifest and zip archive.
 #>
 param(
-    [string]$Version = "0.4.0",
+    [string]$Version = "0.5.0",
     [switch]$Offline,
     [switch]$SkipBuild
 )
@@ -21,8 +21,14 @@ $CargoMode = if ($Offline) { "--offline" } else { "--locked" }
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
     try {
-        cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi $CargoMode
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $prevRustflags = $env:RUSTFLAGS
+        $env:RUSTFLAGS = "-C target-feature=+crt-static"
+        try {
+            cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi $CargoMode
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        } finally {
+            $env:RUSTFLAGS = $prevRustflags
+        }
     } finally {
         Pop-Location
     }
@@ -75,6 +81,9 @@ Copy-FilteredTree (Join-Path $RepoRoot "examples") (Join-Path $StageDir "example
 Copy-FilteredTree (Join-Path $RepoRoot "editors\vscode-qi") (Join-Path $StageDir "editors\vscode-qi")
 
 Copy-RequiredFile (Join-Path $RepoRoot "README.md") $StageDir
+if (Test-Path (Join-Path $RepoRoot "LICENSE")) {
+    Copy-RequiredFile (Join-Path $RepoRoot "LICENSE") $StageDir
+}
 Copy-RequiredFile (Join-Path $RepoRoot "docs\QUICKSTART.md") (Join-Path $StageDir "docs")
 Copy-RequiredFile (Join-Path $RepoRoot "docs\QI_NEXT_STAGE_GOALS_20261207.md") (Join-Path $StageDir "docs")
 Copy-RequiredFile (Join-Path $RepoRoot "docs\LANGUAGE_STRATEGY_AND_SELECTION_GUIDE_20261207.md") (Join-Path $StageDir "docs")
