@@ -613,6 +613,8 @@ fun parse_value(st: ParseState, depth: Int) -> ParseStep {
     return ParseStep::Err("unexpected token in JSON input")
 }
 
+/// Parses an RFC 8259 JSON string with explicit depth and node-count caps.
+/// Rejects duplicate object keys, invalid surrogate pairs, and trailing tokens.
 fun parse_with_limits(raw: String, max_depth: Int, max_nodes: Int) -> JsonParseResult {
     let capped_depth = max_depth
     if capped_depth < 1 {
@@ -651,10 +653,12 @@ fun parse_with_limits(raw: String, max_depth: Int, max_nodes: Int) -> JsonParseR
     }
 }
 
+/// Parses an RFC 8259 JSON string using default safety limits (max depth 32, max nodes 2048).
 fun parse(raw: String) -> JsonParseResult {
     return parse_with_limits(raw, default_max_depth(), default_max_nodes())
 }
 
+/// Returns `true` if `raw` is valid RFC 8259 JSON within default safety limits.
 fun is_valid(raw: String) -> Bool {
     match parse(raw) {
         JsonParseResult::Ok(_) => { return true }
@@ -687,6 +691,7 @@ fun is_null(doc: JsonDoc, node_id: Int) -> Bool {
     }
 }
 
+/// Looks up an object field by key on `node_id`; returns its child node ID or `-1`.
 fun get_field(doc: JsonDoc, node_id: Int, key: String) -> Int {
     if !valid_node(doc, node_id) {
         return -1
@@ -705,6 +710,7 @@ fun get_field(doc: JsonDoc, node_id: Int, key: String) -> Int {
     }
 }
 
+/// Looks up an array element by 0-based `index` on `node_id`; returns its node ID or `-1`.
 fun get_index(doc: JsonDoc, node_id: Int, index: Int) -> Int {
     if !valid_node(doc, node_id) || index < 0 {
         return -1
@@ -770,8 +776,8 @@ fun parse_nonneg_index(segment: String) -> Int {
     return acc
 }
 
-// Navigates a dot-separated path from the document root (e.g. "tool.args.queries.0").
-// Returns the matching node_id (>= 0), or -1 if any segment is missing.
+/// Navigates a dot-separated path from the document root (e.g. `"tool.args.queries.0"`).
+/// Returns the matching node ID (`>= 0`), or `-1` if any segment is missing.
 fun get_path(doc: JsonDoc, dot_path: String) -> Int {
     if string_is_empty(dot_path) {
         return doc.root
@@ -800,6 +806,7 @@ fun get_path(doc: JsonDoc, dot_path: String) -> Int {
     return cur
 }
 
+/// Returns `true` if `dot_path` resolves to an existing node in `doc`.
 fun path_exists(doc: JsonDoc, dot_path: String) -> Bool {
     return get_path(doc, dot_path) >= 0
 }
@@ -849,18 +856,22 @@ fun as_bool_or(doc: JsonDoc, node_id: Int, fallback: Bool) -> Bool {
     }
 }
 
+/// Reads a String value at `dot_path`, or returns `fallback` if missing or another type.
 fun path_string_or(doc: JsonDoc, dot_path: String, fallback: String) -> String {
     return as_string_or(doc, get_path(doc, dot_path), fallback)
 }
 
+/// Reads an Int value at `dot_path`, or returns `fallback` if missing or another type.
 fun path_int_or(doc: JsonDoc, dot_path: String, fallback: Int) -> Int {
     return as_int_or(doc, get_path(doc, dot_path), fallback)
 }
 
+/// Reads a Float value (or widened Int) at `dot_path`, or returns `fallback`.
 fun path_float_or(doc: JsonDoc, dot_path: String, fallback: Float) -> Float {
     return as_float_or(doc, get_path(doc, dot_path), fallback)
 }
 
+/// Reads a Bool value at `dot_path`, or returns `fallback` if missing or another type.
 fun path_bool_or(doc: JsonDoc, dot_path: String, fallback: Bool) -> Bool {
     return as_bool_or(doc, get_path(doc, dot_path), fallback)
 }
@@ -872,7 +883,7 @@ fun hex_char(nibble: Int) -> String {
     return string_from_char(87 + nibble)
 }
 
-// Encodes an arbitrary UTF-8 string into a quoted RFC 8259 JSON string literal.
+/// Encodes an arbitrary UTF-8 string into a quoted RFC 8259 JSON string literal.
 fun escape_string(value: String) -> String {
     let n = string_length(value)
     let out = "\""
@@ -951,6 +962,7 @@ fun stringify_rec(doc: JsonDoc, node_id: Int, depth: Int) -> String {
     }
 }
 
+/// Serializes a parsed `JsonDoc` back to compact RFC 8259 JSON text.
 fun stringify(doc: JsonDoc) -> String {
     return stringify_rec(doc, doc.root, 0)
 }

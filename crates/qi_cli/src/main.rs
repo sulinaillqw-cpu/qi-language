@@ -35,6 +35,7 @@ mod language_server;
 mod playground;
 mod project;
 mod release;
+mod repl;
 mod replay;
 
 /// CLI usage failures (`QI0001`) and template/validation failures.
@@ -78,12 +79,13 @@ fn help_text() -> String {
         "USAGE:\n",
         "    qi new <name> [--template crm|cmdb|guardrail]  Create a new Qi project (never overwrites)\n",
         "    qi check [FILE.qi] [--json]  Analyze current project or standalone .qi file\n",
-        "    qi run [FILE.qi] [--bounded [--metrics]]  Execute project or standalone .qi file\n",
+        "    qi run [FILE.qi] [--bounded [--metrics] | --profile [--json] [--max-instructions N]]  Execute or profile project / .qi file\n",
         "    qi eval EXPR           Evaluate a Qi expression or snippet immediately\n",
+        "    qi repl                Launch interactive Qi terminal REPL (auto-attaches qi_std)\n",
         "    qi playground [--bind ADDR] [--file FILE.qi]  Launch local interactive Qi Web Playground\n",
         "    qi build [--out FILE]  Compile a verified artifact and source identity\n",
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
-        "    qi test                Compile and run each tests/*.qi entry\n",
+        "    qi test [--filter SUBSTR] [--metrics] [--json]  Compile and run tests/*.qi entries\n",
         "    qi replay --dataset FILE.jsonl [--golden FILE.jsonl] [--record] [--source FILE.qi] [--artifact FILE.lybc] [--project DIR] [--function NAME] [--max-instructions N] [--timeout-ms N] [--json]\n",
         "    qi cartridge keygen --private FILE --public FILE [--force] [--json]\n",
         "    qi cartridge sign --tenant ID --version V (--sign-key FILE | --publisher DIR) --out FILE [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--force] [--json]\n",
@@ -138,6 +140,9 @@ fn main() -> ExitCode {
     if args.as_slice() == ["dap"] {
         return ExitCode::from(debug_adapter::serve());
     }
+    if args.as_slice() == ["repl"] {
+        return ExitCode::from(repl::run());
+    }
     match dispatch(&args) {
         Ok(message) => {
             println!("{message}");
@@ -183,44 +188,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         {
             commands::check_json_file(Path::new(file))
         }
-        [command] if command == "run" => run_current_project(RunMode::Interactive),
-        [command, flag] if command == "run" && flag == "--bounded" => {
-            run_current_project(RunMode::Bounded)
-        }
-        [command, bounded, metrics]
-            if command == "run" && bounded == "--bounded" && metrics == "--metrics" =>
-        {
-            commands::run_metrics()
-        }
-        [command, file] if command == "run" && is_qi_file_arg(file) => {
-            run_single_file(Path::new(file), RunMode::Interactive)
-        }
-        [command, file, flag]
-            if command == "run" && is_qi_file_arg(file) && flag == "--bounded" =>
-        {
-            run_single_file(Path::new(file), RunMode::Bounded)
-        }
-        [command, flag, file]
-            if command == "run" && flag == "--bounded" && is_qi_file_arg(file) =>
-        {
-            run_single_file(Path::new(file), RunMode::Bounded)
-        }
-        [command, file, bounded, metrics]
-            if command == "run"
-                && is_qi_file_arg(file)
-                && bounded == "--bounded"
-                && metrics == "--metrics" =>
-        {
-            commands::run_metrics_file(Path::new(file))
-        }
-        [command, bounded, metrics, file]
-            if command == "run"
-                && bounded == "--bounded"
-                && metrics == "--metrics"
-                && is_qi_file_arg(file) =>
-        {
-            commands::run_metrics_file(Path::new(file))
-        }
+        [command, rest @ ..] if command == "run" => dispatch_run(rest),
         [command, expr] if command == "eval" && !expr.starts_with('-') => {
             run_inline_eval(expr)
         }
@@ -236,7 +204,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command, flag, path] if command == "pack" && flag == "--out" => {
             artifact::pack(Some(Path::new(path)))
         }
-        [command] if command == "test" => commands::test_project(),
+        [command, rest @ ..] if command == "test" => commands::test_project_with_args(rest),
         [command] if command == "fmt" => formatter::format_project(false),
         [command, flag] if command == "fmt" && flag == "--check" => formatter::format_project(true),
         [command, file] if command == "fmt" && is_qi_file_arg(file) => {
@@ -508,6 +476,117 @@ fn check_loaded_project(loaded: LoadedProject) -> Result<String, CliError> {
         program.modules.len(),
         analyzed.source_function_count
     ))
+}
+
+/// `qi run [FILE.qi] [--bounded [--metrics] | --profile [--json] [--max-instructions N]]`
+fn dispatch_run(args: &[String]) -> Result<String, CliError> {
+    let mut file: Option<&Path> = None;
+    let mut bounded = false;
+    let mut metrics = false;
+    let mut profile = false;
+    let mut as_json = false;
+    let mut max_instructions: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bounded" => {
+                if bounded {
+                    return Err(CliError::Usage("duplicate `--bounded` flag".into()));
+                }
+                bounded = true;
+                i += 1;
+            }
+            "--metrics" => {
+                if metrics {
+                    return Err(CliError::Usage("duplicate `--metrics` flag".into()));
+                }
+                metrics = true;
+                i += 1;
+            }
+            "--profile" => {
+                if profile {
+                    return Err(CliError::Usage("duplicate `--profile` flag".into()));
+                }
+                profile = true;
+                i += 1;
+            }
+            "--json" => {
+                if as_json {
+                    return Err(CliError::Usage("duplicate `--json` flag".into()));
+                }
+                as_json = true;
+                i += 1;
+            }
+            "--max-instructions" => {
+                if max_instructions.is_some() {
+                    return Err(CliError::Usage("duplicate `--max-instructions` flag".into()));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage("`--max-instructions` requires a positive integer".into())
+                })?;
+                let parsed = raw.parse::<u64>().map_err(|_| {
+                    CliError::Usage(format!(
+                        "`--max-instructions` expects a positive integer, got `{raw}`"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(CliError::Usage(
+                        "`--max-instructions` must be greater than 0".into(),
+                    ));
+                }
+                max_instructions = Some(parsed);
+                i += 2;
+            }
+            arg if is_qi_file_arg(arg) => {
+                if file.is_some() {
+                    return Err(CliError::Usage(
+                        "`qi run` accepts at most one .qi file path".into(),
+                    ));
+                }
+                file = Some(Path::new(arg));
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown argument `{other}` for `qi run`; see qi --help"
+                )));
+            }
+        }
+    }
+
+    if profile {
+        if metrics {
+            return Err(CliError::Usage(
+                "`--profile` cannot be combined with `--metrics`; use `--profile --json`".into(),
+            ));
+        }
+        return commands::run_profile(file, as_json, max_instructions);
+    }
+    if as_json || max_instructions.is_some() {
+        return Err(CliError::Usage(
+            "`--json` and `--max-instructions` on `qi run` require `--profile`".into(),
+        ));
+    }
+    if metrics {
+        if !bounded {
+            return Err(CliError::Usage(
+                "`qi run --metrics` requires `--bounded`".into(),
+            ));
+        }
+        return match file {
+            Some(path) => commands::run_metrics_file(path),
+            None => commands::run_metrics(),
+        };
+    }
+    let mode = if bounded {
+        RunMode::Bounded
+    } else {
+        RunMode::Interactive
+    };
+    match file {
+        Some(path) => run_single_file(path, mode),
+        None => run_current_project(mode),
+    }
 }
 
 /// `qi run [--bounded]`: frontend -> shared bytecode -> selected VM mode.

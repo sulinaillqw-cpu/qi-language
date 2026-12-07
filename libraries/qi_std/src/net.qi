@@ -104,6 +104,7 @@ fun ipv4_from_u32(val: Int) -> Ipv4 {
     return Ipv4(a: a, b: b, c: c, d: d, u32_val: val)
 }
 
+/// Parses a strict canonical dotted-quad IPv4 address (`a.b.c.d`).
 fun parse_ipv4(host: String) -> Ipv4Result {
     let parts = text.split(host, ".")
     if list_length(parts) != 4 {
@@ -119,8 +120,8 @@ fun parse_ipv4(host: String) -> Ipv4Result {
     return Ipv4Result::Ok(make_ipv4(a, b, c, d))
 }
 
-// Parses both canonical dotted-quad and legacy inet_aton forms used in SSRF
-// bypasses (decimal uint32, hex 0x7f000001, octal 0177.0.0.1, short 127.1).
+/// Parses both canonical dotted-quad and legacy `inet_aton` forms used in SSRF
+/// bypasses (decimal uint32, hex `0x7f000001`, octal `0177.0.0.1`, short `127.1`).
 fun parse_ipv4_lenient(host: String) -> Ipv4Result {
     let parts = text.split(host, ".")
     let count = list_length(parts)
@@ -161,6 +162,8 @@ fun parse_ipv4_lenient(host: String) -> Ipv4Result {
     return Ipv4Result::Err("not an IPv4 address")
 }
 
+/// Returns `true` for RFC 1918 private, loopback (`127/8`), link-local (`169.254/16`),
+/// CGNAT (`100.64/10`), and multicast/reserved IPv4 addresses.
 fun is_private_or_loopback_ipv4(ip: Ipv4) -> Bool {
     if ip.a == 0 { return true }
     if ip.a == 10 { return true }
@@ -224,6 +227,8 @@ fun is_blocked_ipv6_literal(host: String) -> Bool {
     return false
 }
 
+/// Returns `true` if `host` targets localhost, `.local`/`.internal`, blocked IPv6,
+/// or any private/loopback/metadata IPv4 address (including hex/octal/uint32 forms).
 fun is_blocked_egress_host(host: String) -> Bool {
     let h = strip_trailing_dots(text.to_lower_ascii(host))
     if string_is_empty(h) {
@@ -241,6 +246,8 @@ fun is_blocked_egress_host(host: String) -> Bool {
     }
 }
 
+/// Strictly parses a URL (`scheme://host[:port][/path]`), rejecting whitespace,
+/// control characters, backslashes, and malformed authorities.
 fun parse_url(raw: String) -> UrlResult {
     let n = string_length(raw)
     if n == 0 {

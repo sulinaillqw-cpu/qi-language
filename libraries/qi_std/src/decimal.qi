@@ -8,6 +8,7 @@ enum RoundingMode {
     Ceil
 }
 
+/// Exact base-10 fixed-scale decimal (`mantissa * 10^-scale`, scale 0..=12, checked overflow).
 struct Decimal {
     mantissa: Int
     scale: Int
@@ -87,6 +88,7 @@ fun zero(scale: Int) -> DecimalResult {
     return from_parts(0, scale)
 }
 
+/// Parses a decimal string (e.g. `"19.99"`, `"-0.005"`) without floating-point rounding error.
 fun parse(text: String) -> DecimalResult {
     let length = string_length(text)
     if length == 0 {
@@ -661,6 +663,7 @@ fun rescale(value: Decimal, target_scale: Int, mode: RoundingMode) -> DecimalRes
     return DecimalResult::Ok(Decimal(mantissa: signed_from_u63(q, neg), scale: target_scale))
 }
 
+/// Exact checked decimal addition; aligns scales automatically and reports overflow.
 fun add(left: Decimal, right: Decimal) -> DecimalResult {
     if !validate_scale(left.scale) {
         return DecimalResult::Err("Decimal scale must be between 0 and 12")
@@ -730,6 +733,7 @@ fun add(left: Decimal, right: Decimal) -> DecimalResult {
     return finish_unsigned_result(big_sub(b, a), neg_b, target_scale)
 }
 
+/// Exact checked decimal subtraction; aligns scales automatically and reports overflow.
 fun sub(left: Decimal, right: Decimal) -> DecimalResult {
     match negate(right) {
         DecimalResult::Err(msg) => {
@@ -741,6 +745,7 @@ fun sub(left: Decimal, right: Decimal) -> DecimalResult {
     }
 }
 
+/// Exact decimal multiplication rounded to `target_scale` using `mode`.
 fun mul(left: Decimal, right: Decimal, target_scale: Int, mode: RoundingMode) -> DecimalResult {
     if !validate_scale(left.scale) {
         return DecimalResult::Err("Decimal scale must be between 0 and 12")
@@ -798,6 +803,7 @@ fun mul(left: Decimal, right: Decimal, target_scale: Int, mode: RoundingMode) ->
     return div_and_round(prod, den, neg, target_scale, mode)
 }
 
+/// Exact decimal division rounded to `target_scale` using `mode`; rejects division by zero.
 fun div(left: Decimal, right: Decimal, target_scale: Int, mode: RoundingMode) -> DecimalResult {
     if !validate_scale(left.scale) {
         return DecimalResult::Err("Decimal scale must be between 0 and 12")

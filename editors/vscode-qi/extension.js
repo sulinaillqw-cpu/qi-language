@@ -356,6 +356,16 @@ function activate(context) {
                     const completion = new vscode.CompletionItem(item.label, Math.max(0, (item.kind ?? 1) - 1));
                     completion.detail = item.detail;
                     completion.insertText = item.insertText ?? item.label;
+                    if (item.documentation) {
+                        const docValue = typeof item.documentation === "string"
+                            ? item.documentation
+                            : item.documentation.value;
+                        if (typeof docValue === "string" && docValue.length > 0) {
+                            const md = new vscode.MarkdownString(docValue);
+                            if (md.value === undefined) md.value = docValue;
+                            completion.documentation = md;
+                        }
+                    }
                     return completion;
                 });
             });
@@ -367,7 +377,15 @@ function activate(context) {
                 const result = await active.request("textDocument/hover", params(document, position), token);
                 if (!result?.contents) return undefined;
                 const content = new vscode.MarkdownString();
-                content.appendCodeblock(result.contents.value ?? String(result.contents), "qi");
+                if (result.contents.kind === "markdown" && typeof result.contents.value === "string") {
+                    if (typeof content.appendMarkdown === "function") {
+                        content.appendMarkdown(result.contents.value);
+                    } else {
+                        content.value = result.contents.value;
+                    }
+                } else {
+                    content.appendCodeblock(result.contents.value ?? String(result.contents), "qi");
+                }
                 return new vscode.Hover(content);
             });
         },

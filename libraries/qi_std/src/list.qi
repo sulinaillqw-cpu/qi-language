@@ -1,5 +1,6 @@
 module list
 
+/// Returns `true` if `values` contains an element equal to `needle`.
 fun contains<T>(values: List<T>, needle: T) -> Bool {
     for index in 0..list_length(values) {
         if list_get(values, index) == needle { return true }
@@ -69,6 +70,7 @@ fun index_of<T>(values: List<T>, needle: T) -> Int {
     return -1
 }
 
+/// Applies `transform` to every element and returns a new `List<U>`.
 fun map<T, U>(values: List<T>, transform: fun(T) -> U) -> List<U> {
     let out = List<U>()
     for item in values {
@@ -77,6 +79,7 @@ fun map<T, U>(values: List<T>, transform: fun(T) -> U) -> List<U> {
     return out
 }
 
+/// Returns a new `List<T>` containing only elements where `pred(item)` is `true`.
 fun filter<T>(values: List<T>, pred: fun(T) -> Bool) -> List<T> {
     let out = List<T>()
     for item in values {
@@ -87,6 +90,7 @@ fun filter<T>(values: List<T>, pred: fun(T) -> Bool) -> List<T> {
     return out
 }
 
+/// Returns `true` if `pred` holds for at least one element (short-circuits on first match).
 fun any<T>(values: List<T>, pred: fun(T) -> Bool) -> Bool {
     for item in values {
         if pred(item) {
@@ -96,6 +100,7 @@ fun any<T>(values: List<T>, pred: fun(T) -> Bool) -> Bool {
     return false
 }
 
+/// Returns `true` if `pred` holds for every element (vacuously `true` for empty lists).
 fun all<T>(values: List<T>, pred: fun(T) -> Bool) -> Bool {
     for item in values {
         if !pred(item) {
@@ -105,6 +110,7 @@ fun all<T>(values: List<T>, pred: fun(T) -> Bool) -> Bool {
     return true
 }
 
+/// Left-folds `values` from `init` using `combine(acc, item)`.
 fun fold<T, Acc>(values: List<T>, init: Acc, combine: fun(Acc, T) -> Acc) -> Acc {
     let acc = init
     for item in values {
@@ -113,6 +119,7 @@ fun fold<T, Acc>(values: List<T>, init: Acc, combine: fun(Acc, T) -> Acc) -> Acc
     return acc
 }
 
+/// Returns the first element matching `pred`, or `fallback` if none match.
 fun find_or<T>(values: List<T>, pred: fun(T) -> Bool, fallback: T) -> T {
     for item in values {
         if pred(item) {
@@ -139,6 +146,7 @@ fun concat<T>(left: List<T>, right: List<T>) -> List<T> {
     return out
 }
 
+/// Returns a new list with duplicate elements removed, preserving first-seen order.
 fun dedup<T>(values: List<T>) -> List<T> {
     let out = List<T>()
     for item in values {
@@ -179,7 +187,7 @@ fun max_int_or(values: List<Int>, fallback: Int) -> Int {
     return best
 }
 
-// Deterministic bottom-up merge sort (O(n log n) worst-case, zero recursion).
+/// Deterministic bottom-up merge sort (`O(n log n)` worst-case, zero recursion).
 fun sort_int(values: List<Int>) -> List<Int> {
     let n = list_length(values)
     if n <= 1 {

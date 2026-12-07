@@ -335,9 +335,53 @@ struct Symbol {
     module: String,
     path: PathBuf,
     detail: String,
+    doc: Option<String>,
     location: Value,
     kind: u32,
     flat: bool,
+}
+
+/// Extracts contiguous `///` doc-comment lines immediately preceding the
+/// declaration line at `decl_offset` (UTF-8 byte offset inside `text`).
+fn extract_doc_comment(text: &str, decl_offset: usize) -> Option<String> {
+    let clamped = decl_offset.min(text.len());
+    let prefix = text.get(..clamped)?;
+    let line_start = prefix.rfind('\n').map_or(0, |pos| pos + 1);
+    let before = text.get(..line_start)?;
+    let mut lines: Vec<&str> = Vec::new();
+    for raw_line in before.lines().rev() {
+        let trimmed = raw_line.trim_start_matches([' ', '\t']).trim_end_matches('\r');
+        if let Some(rest) = trimmed.strip_prefix("///") {
+            if rest.starts_with('/') {
+                break;
+            }
+            lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        } else {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    let doc = lines.join("\n").trim().to_owned();
+    if doc.is_empty() {
+        None
+    } else {
+        Some(doc)
+    }
+}
+
+fn completion_item(symbol: &Symbol) -> Value {
+    let mut item = json!({
+        "label": symbol.name,
+        "kind": symbol.kind,
+        "detail": symbol.detail,
+    });
+    if let Some(doc) = &symbol.doc {
+        item["documentation"] = json!({"kind": "markdown", "value": doc});
+    }
+    item
 }
 
 #[derive(Clone)]
@@ -804,11 +848,13 @@ impl Server {
                     .trim()
                     .to_owned();
                 let range = json!({"start": positions.position(function.name_span.start() as usize), "end": positions.position(function.name_span.end() as usize)});
+                let doc = extract_doc_comment(&file.text, function.span.start() as usize);
                 self.symbols.push(Symbol {
                     name: function.name,
                     module: module.clone(),
                     path: path.clone(),
                     detail,
+                    doc,
                     location: json!({"uri": uri, "range": range}),
                     kind: 3,
                     flat,
@@ -823,8 +869,10 @@ impl Server {
                     qi_frontend::ast::TypeDeclKind::Enum(_) => "enum",
                 };
                 let range = json!({"start": positions.position(declaration.name_span.start() as usize), "end": positions.position(declaration.name_span.end() as usize)});
+                let doc = extract_doc_comment(&file.text, declaration.name_span.start() as usize);
                 self.symbols.push(Symbol {
                     detail: format!("{kind} {}", declaration.name),
+                    doc,
                     name: declaration.name,
                     module: module.clone(),
                     path: path.clone(),
@@ -1090,7 +1138,12 @@ impl Server {
                 if let Some((alias, _)) = word.split_once('.') {
                     if let Some(context) = self.contexts.get(path) {
                         if let Some(module) = self.imported_module(context, alias) {
-                            items.extend(self.symbols.iter().filter(|symbol| symbol.module == module).map(|symbol| json!({"label": symbol.name, "kind": symbol.kind, "detail": symbol.detail})));
+                            items.extend(
+                                self.symbols
+                                    .iter()
+                                    .filter(|symbol| symbol.module == module)
+                                    .map(completion_item),
+                            );
                         }
                     }
                 } else {
@@ -1099,7 +1152,12 @@ impl Server {
                             |(name, detail)| json!({"label": name, "kind": 3, "detail": detail}),
                         ),
                     );
-                    items.extend(self.symbols.iter().filter(|symbol| symbol.path == *path || symbol.flat).map(|symbol| json!({"label": symbol.name, "kind": symbol.kind, "detail": symbol.detail})));
+                    items.extend(
+                        self.symbols
+                            .iter()
+                            .filter(|symbol| symbol.path == *path || symbol.flat)
+                            .map(completion_item),
+                    );
                     if let Some(context) = self.contexts.get(path) {
                         items.extend(context.imports.iter().map(|(alias, module)| json!({"label": alias, "kind": 9, "detail": format!("import {module}")})));
                     }
@@ -1112,22 +1170,33 @@ impl Server {
                 let (path, _, word) = self
                     .selected(params)
                     .ok_or((-32602, "document or UTF-16 position is invalid"))?;
-                let details: Vec<_> = self
-                    .candidates(path, &word)
-                    .into_iter()
-                    .map(|symbol| symbol.detail.as_str())
-                    .collect();
-                let detail = if details.is_empty() {
-                    BUILTINS
+                let matched = self.candidates(path, &word);
+                if matched.is_empty() {
+                    let detail = BUILTINS
                         .iter()
                         .find(|(name, _)| *name == word)
-                        .map(|(_, detail)| (*detail).to_owned())
+                        .map(|(_, detail)| (*detail).to_owned());
+                    return Ok(detail
+                        .map(|detail| json!({"contents": {"kind": "plaintext", "value": detail}}))
+                        .unwrap_or(Value::Null));
+                }
+                let has_doc = matched.iter().any(|symbol| symbol.doc.is_some());
+                if has_doc {
+                    let sections: Vec<String> = matched
+                        .iter()
+                        .map(|symbol| match &symbol.doc {
+                            Some(doc) => format!("```qi\n{}\n```\n\n{doc}", symbol.detail),
+                            None => format!("```qi\n{}\n```", symbol.detail),
+                        })
+                        .collect();
+                    Ok(json!({"contents": {"kind": "markdown", "value": sections.join("\n\n---\n\n")}}))
                 } else {
-                    Some(details.join("\n"))
-                };
-                Ok(detail
-                    .map(|detail| json!({"contents": {"kind": "plaintext", "value": detail}}))
-                    .unwrap_or(Value::Null))
+                    let details: Vec<_> = matched
+                        .iter()
+                        .map(|symbol| symbol.detail.as_str())
+                        .collect();
+                    Ok(json!({"contents": {"kind": "plaintext", "value": details.join("\n")}}))
+                }
             }
             "textDocument/definition" => {
                 let (path, document, word) = self

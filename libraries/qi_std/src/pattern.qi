@@ -932,10 +932,12 @@ fun compile_with_flags(regex: String, ignore_case: Bool) -> CompileResult {
     ))
 }
 
+/// Compiles a regular expression into a linear-time Thompson NFA (`O(n * m)`, anti-ReDoS).
 fun compile(regex: String) -> CompileResult {
     return compile_with_flags(regex, false)
 }
 
+/// Compiles a case-insensitive ASCII regular expression into a linear-time Thompson NFA.
 fun compile_icase(regex: String) -> CompileResult {
     return compile_with_flags(regex, true)
 }
@@ -1298,6 +1300,7 @@ fun step_start_candidates(
 
 // Single-pass Thompson NFA search: O(|states| * |text|) worst-case time, immune to ReDoS.
 // Precomputes interior start closure + ASCII start dispatch table to skip non-matching runs in O(1).
+/// Tests whether `pat` matches anywhere in `text` in guaranteed linear time (no backtracking).
 fun is_match(pat: Pattern, text: String) -> Bool {
     let nstates = list_length(pat.states)
     let text_len = string_length(text)
@@ -1513,6 +1516,7 @@ fun prepare_compiled(pat: Pattern) -> PreparedPattern {
     )
 }
 
+/// Compiles and precomputes start-state transition tables for high-throughput matching.
 fun prepare(regex: String) -> PreparedResult {
     match compile(regex) {
         CompileResult::Err(msg) => {
@@ -1535,6 +1539,7 @@ fun prepare_icase(regex: String) -> PreparedResult {
     }
 }
 
+/// Matches a precomputed `PreparedPattern` against `text` in linear time.
 fun is_match_prepared(prep: PreparedPattern, text: String) -> Bool {
     let pat = prep.pat
     let nstates = list_length(pat.states)
