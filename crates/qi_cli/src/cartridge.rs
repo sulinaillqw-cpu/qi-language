@@ -174,6 +174,7 @@ fn cmd_sign(args: &[String]) -> Result<String, CliError> {
     let mut tenant: Option<String> = None;
     let mut version: Option<String> = None;
     let mut sign_key: Option<PathBuf> = None;
+    let mut publisher_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut artifact_path: Option<PathBuf> = None;
     let mut project_dir: Option<PathBuf> = None;
@@ -195,6 +196,7 @@ fn cmd_sign(args: &[String]) -> Result<String, CliError> {
             "--tenant" => tenant = Some(next_val(&mut i, "--tenant")?),
             "--version" => version = Some(next_val(&mut i, "--version")?),
             "--sign-key" => sign_key = Some(PathBuf::from(next_val(&mut i, "--sign-key")?)),
+            "--publisher" => publisher_dir = Some(PathBuf::from(next_val(&mut i, "--publisher")?)),
             "--out" => out_path = Some(PathBuf::from(next_val(&mut i, "--out")?)),
             "--artifact" => artifact_path = Some(PathBuf::from(next_val(&mut i, "--artifact")?)),
             "--project" => project_dir = Some(PathBuf::from(next_val(&mut i, "--project")?)),
@@ -209,8 +211,14 @@ fn cmd_sign(args: &[String]) -> Result<String, CliError> {
 
     let tenant = tenant.ok_or_else(|| usage("`qi cartridge sign` requires `--tenant <ID>`"))?;
     let version = version.ok_or_else(|| usage("`qi cartridge sign` requires `--version <VER>`"))?;
-    let sign_key =
-        sign_key.ok_or_else(|| usage("`qi cartridge sign` requires `--sign-key <PRIV_FILE>`"))?;
+    if sign_key.is_some() && publisher_dir.is_some() {
+        return Err(usage("`--sign-key` and `--publisher` are mutually exclusive"));
+    }
+    if sign_key.is_none() && publisher_dir.is_none() {
+        return Err(usage(
+            "`qi cartridge sign` requires `--sign-key <PRIV_FILE>` or `--publisher <DIR>`",
+        ));
+    }
     let out_path =
         out_path.ok_or_else(|| usage("`qi cartridge sign` requires `--out <ENVELOPE.json>`"))?;
 
@@ -282,13 +290,19 @@ fn cmd_sign(args: &[String]) -> Result<String, CliError> {
         (prog, bytes)
     };
 
-    let raw_key = fs::read_to_string(&sign_key).map_err(|err| {
-        CliError::InvalidProject(format!(
-            "cannot read signing key `{}`: {err}",
-            sign_key.display()
-        ))
-    })?;
-    let priv_bytes = decode_hex_str(&raw_key)?;
+    let (priv_bytes, signer_key_id) = if let Some(pub_dir) = publisher_dir {
+        let (pk8, _, key_id) = crate::release::load_publisher_active_signer(&pub_dir)?;
+        (pk8, Some(key_id))
+    } else {
+        let key_path = sign_key.expect("checked above");
+        let raw_key = fs::read_to_string(&key_path).map_err(|err| {
+            CliError::InvalidProject(format!(
+                "cannot read signing key `{}`: {err}",
+                key_path.display()
+            ))
+        })?;
+        (decode_hex_str(&raw_key)?, None)
+    };
 
     let envelope = sign_artifact_envelope(&priv_bytes, &tenant, &version, &artifact_bytes)
         .map_err(CliError::InvalidProject)?;
@@ -311,18 +325,23 @@ fn cmd_sign(args: &[String]) -> Result<String, CliError> {
             "artifact_bytes": artifact_bytes.len(),
             "artifact_sha256": verified_prog.sha256(),
             "source_sha256": program.sha256(),
+            "signer_key_id": signer_key_id,
             "out": out_path.display().to_string(),
         })
         .to_string())
     } else {
         Ok(format!(
-            "signed rule cartridge `{}` -> {}\n  tenant={} version={} artifact_bytes={} sha256={}",
+            "signed rule cartridge `{}` -> {}\n  tenant={} version={} artifact_bytes={} sha256={}{}",
             version,
             out_path.display(),
             tenant,
             version,
             artifact_bytes.len(),
-            verified_prog.sha256()
+            verified_prog.sha256(),
+            signer_key_id
+                .as_deref()
+                .map(|id| format!(" signer_key_id={id}"))
+                .unwrap_or_default()
         ))
     }
 }
@@ -330,6 +349,9 @@ fn cmd_sign(args: &[String]) -> Result<String, CliError> {
 fn cmd_verify(args: &[String]) -> Result<String, CliError> {
     let mut env_path: Option<PathBuf> = None;
     let mut pub_spec: Option<String> = None;
+    let mut trust_root: Option<PathBuf> = None;
+    let mut keys_path: Option<PathBuf> = None;
+    let mut expected_source: Option<String> = None;
     let mut json_output = false;
 
     let mut i = 0;
@@ -350,6 +372,28 @@ fn cmd_verify(args: &[String]) -> Result<String, CliError> {
                         .ok_or_else(|| usage("`qi cartridge verify --public-key` requires a path or hex"))?,
                 );
             }
+            "--trust-root" => {
+                i += 1;
+                trust_root = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| usage("`qi cartridge verify --trust-root` requires a path"))?,
+                ));
+            }
+            "--keys" => {
+                i += 1;
+                keys_path = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| usage("`qi cartridge verify --keys` requires a path"))?,
+                ));
+            }
+            "--source" => {
+                i += 1;
+                expected_source = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| usage("`qi cartridge verify --source` requires a URL"))?,
+                );
+            }
             "--json" => json_output = true,
             other => return Err(usage(format!("unknown `qi cartridge verify` flag `{other}`"))),
         }
@@ -358,8 +402,36 @@ fn cmd_verify(args: &[String]) -> Result<String, CliError> {
 
     let env_path =
         env_path.ok_or_else(|| usage("`qi cartridge verify` requires `--envelope <FILE.json>`"))?;
-    let pub_spec = pub_spec
-        .ok_or_else(|| usage("`qi cartridge verify` requires `--public-key <FILE|HEX>`"))?;
+
+    let pub_bytes = if let Some(root_path) = trust_root {
+        if pub_spec.is_some() {
+            return Err(usage("`--public-key` and `--trust-root` are mutually exclusive"));
+        }
+        let keys_file = keys_path.ok_or_else(|| {
+            usage("`qi cartridge verify --trust-root` also requires `--keys <keys.json>`")
+        })?;
+        let source = expected_source.ok_or_else(|| {
+            usage("`qi cartridge verify --trust-root` also requires `--source <URL>`")
+        })?;
+        let root_pub = crate::release::read_root_public_key_bytes(&root_path)?;
+        let keys_data = fs::read(&keys_file).map_err(|err| {
+            CliError::InvalidProject(format!("cannot read `{}`: {err}", keys_file.display()))
+        })?;
+        let verified_keys = crate::release::verify_keys_json(&keys_data, &root_pub, &source)?;
+        verified_keys.active_key
+    } else {
+        let pub_spec = pub_spec.ok_or_else(|| {
+            usage("`qi cartridge verify` requires `--public-key <FILE|HEX>` or `--trust-root <FILE> --keys <FILE> --source <URL>`")
+        })?;
+        let pub_hex = if Path::new(&pub_spec).is_file() {
+            fs::read_to_string(&pub_spec).map_err(|err| {
+                CliError::InvalidProject(format!("cannot read public key `{pub_spec}`: {err}"))
+            })?
+        } else {
+            pub_spec
+        };
+        decode_hex_str(&pub_hex)?
+    };
 
     let raw_env = fs::read_to_string(&env_path).map_err(|err| {
         CliError::InvalidProject(format!("cannot read envelope `{}`: {err}", env_path.display()))
@@ -369,15 +441,6 @@ fn cmd_verify(args: &[String]) -> Result<String, CliError> {
             rendered: format!("invalid envelope JSON `{}`: {err}", env_path.display()),
         }
     })?;
-
-    let pub_hex = if Path::new(&pub_spec).is_file() {
-        fs::read_to_string(&pub_spec).map_err(|err| {
-            CliError::InvalidProject(format!("cannot read public key `{pub_spec}`: {err}"))
-        })?
-    } else {
-        pub_spec
-    };
-    let pub_bytes = decode_hex_str(&pub_hex)?;
 
     if let Err(err) = envelope.verify_ed25519(&pub_bytes) {
         let msg = if json_output {

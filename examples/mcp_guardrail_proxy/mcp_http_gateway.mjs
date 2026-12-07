@@ -41,6 +41,8 @@ function parseArgs(argv) {
     fixedUtc: null,
     failClosed: true,
     adminToken: process.env.QI_ADMIN_TOKEN || null,
+    auditJsonl: null,
+    auditWebhook: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
@@ -85,6 +87,12 @@ function parseArgs(argv) {
       case "--admin-token":
         cfg.adminToken = next();
         break;
+      case "--audit-jsonl":
+        cfg.auditJsonl = next();
+        break;
+      case "--audit-webhook":
+        cfg.auditWebhook = next();
+        break;
       case "--fail-open":
         cfg.failClosed = false;
         break;
@@ -112,6 +120,31 @@ function isAuthorizedAdmin(req, expectedToken) {
   const expected = Buffer.from(expectedToken, "utf8");
   if (provided.length !== expected.length) return false;
   return crypto.timingSafeEqual(provided, expected);
+}
+
+function emitAudit(cfg, event, details) {
+  if (!cfg.auditJsonl && !cfg.auditWebhook) return;
+  const line = JSON.stringify({
+    schema: 1,
+    ts_unix_ms: Date.now(),
+    service: "qi-mcp-http-gateway",
+    event,
+    details,
+  });
+  if (cfg.auditJsonl) {
+    try {
+      fs.mkdirSync(path.dirname(path.resolve(cfg.auditJsonl)), { recursive: true });
+      fs.appendFileSync(cfg.auditJsonl, `${line}\n`, "utf8");
+    } catch {}
+  }
+  if (cfg.auditWebhook) {
+    fetch(cfg.auditWebhook, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: line,
+      signal: AbortSignal.timeout(3000),
+    }).catch(() => {});
+  }
 }
 
 function normalizeToolCall(toolName, args, nowUtc) {
@@ -242,6 +275,14 @@ async function main() {
               reason: `Qi guardrail aborted (${outcome}): ${err.message}`,
             };
           }
+          emitAudit(cfg, "tool_call", {
+            tenant_id: tenantId,
+            tool_name: String(params.name ?? ""),
+            allow: Boolean(decision?.allow),
+            rule_id: decision?.rule_id ?? null,
+            risk_level: decision?.risk_level ?? null,
+            shadow_matched: shadow ? shadow.matched : null,
+          });
           if (!decision?.allow) {
             return {
               allowed: false,

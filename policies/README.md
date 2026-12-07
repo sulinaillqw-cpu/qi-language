@@ -2,17 +2,24 @@
 
 Ready-to-sign, zero-hallucination Qi guardrail cartridges with deterministic golden replay suites.
 
-## `ai_agent_security_pack.qi`
-Covers 6 AI Agent tool-call risk domains in one bounded cartridge:
-- **SQL (`run_sql`)**: blocks DDL/DML (`SQL-001`), SQLi (`SQL-002`), wildcard `SELECT *` (`SQL-004`), allows explicit read-only `SELECT`.
-- **DLP (`send_email`)**: blocks API tokens / AWS keys / PEM private keys / SSN (`DLP-001`) and confidential external egress (`DLP-002`).
-- **Shell (`run_shell`)**: uses compiled `qi_std.pattern.compile_set` to block `rm -rf`, pipe-to-shell (`curl | bash`), `sudo`/chaining (`SH-001..003`), allowing only read-only diagnostics.
-- **HTTP / SSRF (`http_fetch`)**: enforces `https://` (`SSRF-001`) and blocks cloud metadata (`169.254.169.254`), loopback (`127.0.0.1`, `[::1]`), and RFC1918 private networks (`10/8`, `172.16/12`, `192.168/16`).
-- **Finance (`approve_spend`)**: exact `qi_std.decimal` (`HalfEven`) arithmetic with autonomous cap and `qi_std.datetime` token expiry validation.
-- **CMDB (`modify_cmdb`)**: `INC-xxxxx` emergency bypass and `CHG-xxxxx` strict UTC maintenance-window enforcement.
+## 1. All-in-One 6-Domain AI Agent Security Pack
+- **`ai_agent_security_pack.qi`** + **`golden_ai_agent_security_pack.jsonl`** (24 golden & adversarial bypass cases):
+  - **SQL (`run_sql`)**: blocks DDL/DML (`SQL-001`), comments/stacked statements/newlines/SQLi (`SQL-002`), wildcard `SELECT *` (`SQL-004`).
+  - **DLP (`send_email`)**: blocks API tokens / AWS keys / PEM keys / SSN (`DLP-001`) and confidential external egress (`DLP-002`).
+  - **Shell (`run_shell`)**: blocks `rm -rf`, pipe-to-shell, `sudo`/chaining, absolute paths `/etc/passwd`, and `..`/`.env` traversal (`SH-001..005`).
+  - **HTTP / SSRF (`http_fetch`)**: enforces `https://` (case-insensitive) and blocks `userinfo@`, cloud metadata, loopback, IPv6 literals, RFC1918 networks, and decimal/hex/octal obfuscated IPs (`SSRF-001..006`).
+  - **Finance (`approve_spend`)** & **CMDB (`modify_cmdb`)**: exact `qi_std.decimal` arithmetic + pure `qi_std.datetime` window/expiry checks.
 
-### Replay & Sign in 2 commands
+## 2. Focused Single-Domain Modular Packs (`policies/packs/`)
+Sign and deploy only what each microservice or agent needs:
+- `packs/sql_readonly.qi` (`packs/golden_sql_readonly.jsonl`)
+- `packs/ssrf_egress.qi` (`packs/golden_ssrf_egress.jsonl`)
+- `packs/dlp_secret.qi` (`packs/golden_dlp_secret.jsonl`)
+- `packs/finance_spend.qi` (`packs/golden_finance_spend.jsonl`)
+
+### Replay & Sign
 ```bash
 qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
-qi cartridge sign --source policies/ai_agent_security_pack.qi --tenant prod-agent --version ai-pack-v1.0 --sign-key priv.hex --out ai_pack.envelope.json
+qi replay --source policies/packs/sql_readonly.qi --dataset policies/packs/golden_sql_readonly.jsonl
+qi cartridge sign --source policies/packs/ssrf_egress.qi --tenant edge-proxy --version v1.0.0 --sign-key priv.hex --out ssrf.envelope.json
 ```

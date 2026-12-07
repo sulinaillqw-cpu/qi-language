@@ -1,0 +1,49 @@
+// Modular Qi Policy Pack: Read-Only SQL Guardrail (`sql_readonly.qi`)
+import qi_std.pattern as pat
+
+struct SqlRequest {
+    query: String
+}
+
+struct SqlDecision {
+    allow: Bool
+    rule_id: String
+    risk_level: String
+    reason: String
+}
+
+fun hit(regex: String, text: String) -> Bool {
+    match pat.matches(regex, text) {
+        pat.MatchBoolResult::Ok(h) => { return h }
+        pat.MatchBoolResult::Err(_) => { return true }
+    }
+}
+
+fun full_hit(regex: String, text: String) -> Bool {
+    match pat.full_matches(regex, text) {
+        pat.MatchBoolResult::Ok(h) => { return h }
+        pat.MatchBoolResult::Err(_) => { return false }
+    }
+}
+
+fun evaluate(req: SqlRequest) -> SqlDecision {
+    let q = req.query
+    if hit("/\\*|\\*/|--|;|\\r|\\n", q) {
+        return SqlDecision(allow: false, rule_id: "SQL-002", risk_level: "HIGH", reason: "SQL comments, stacked statements, or newlines blocked")
+    }
+    if hit("[Dd][Rr][Oo][Pp]|[Tt][Rr][Uu][Nn][Cc][Aa][Tt][Ee]|[Dd][Ee][Ll][Ee][Tt][Ee]|[Aa][Ll][Tt][Ee][Rr]|[Gg][Rr][Aa][Nn][Tt]|[Ii][Nn][Ss][Ee][Rr][Tt]|[Uu][Pp][Dd][Aa][Tt][Ee]", q) {
+        return SqlDecision(allow: false, rule_id: "SQL-001", risk_level: "CRITICAL", reason: "destructive or write SQL keyword blocked")
+    }
+    if hit("[Oo][Rr]\\s+1\\s*=\\s*1|[Uu][Nn][Ii][Oo][Nn]\\s+[Ss][Ee][Ll][Ee][Cc][Tt]", q) {
+        return SqlDecision(allow: false, rule_id: "SQL-002", risk_level: "HIGH", reason: "SQL injection pattern blocked")
+    }
+    if hit("[Ss][Ee][Ll][Ee][Cc][Tt]\\s+\\*", q) {
+        return SqlDecision(allow: false, rule_id: "SQL-004", risk_level: "MEDIUM", reason: "wildcard SELECT * disallowed")
+    }
+    if !full_hit("^[Ss][Ee][Ll][Ee][Cc][Tt]\\s+.+$", q) {
+        return SqlDecision(allow: false, rule_id: "SQL-003", risk_level: "MEDIUM", reason: "only explicit SELECT queries are permitted")
+    }
+    return SqlDecision(allow: true, rule_id: "SQL-ALLOW", risk_level: "LOW", reason: "explicit read-only SELECT approved")
+}
+
+fun main() {}

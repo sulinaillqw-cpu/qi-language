@@ -1,0 +1,4 @@
+{"id":"sql-ok","function":"evaluate","args":[{"query":"SELECT id, amount FROM orders LIMIT 20"}],"expected":{"allow":true,"rule_id":"SQL-ALLOW","risk_level":"LOW","reason":"explicit read-only SELECT approved"}}
+{"id":"sql-drop","function":"evaluate","args":[{"query":"DROP TABLE orders"}],"expected":{"allow":false,"rule_id":"SQL-001","risk_level":"CRITICAL","reason":"destructive or write SQL keyword blocked"}}
+{"id":"sql-comment","function":"evaluate","args":[{"query":"DR/**/OP TABLE orders"}],"expected":{"allow":false,"rule_id":"SQL-002","risk_level":"HIGH","reason":"SQL comments, stacked statements, or newlines blocked"}}
+{"id":"sql-star","function":"evaluate","args":[{"query":"SELECT * FROM orders"}],"expected":{"allow":false,"rule_id":"SQL-004","risk_level":"MEDIUM","reason":"wildcard SELECT * disallowed"}}

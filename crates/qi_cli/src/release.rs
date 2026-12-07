@@ -123,13 +123,72 @@ impl ReleaseManifest {
     }
 }
 
-struct VerifiedKeys {
-    active_key: Vec<u8>,
-    active_key_id: String,
-    revoked: Vec<String>,
+pub(crate) struct VerifiedKeys {
+    pub(crate) version: u64,
+    pub(crate) expires: u64,
+    pub(crate) active_key: Vec<u8>,
+    pub(crate) active_key_id: String,
+    pub(crate) revoked: Vec<String>,
 }
 
-fn verify_keys_json(
+pub(crate) fn read_root_public_key_bytes(path: &Path) -> Result<Vec<u8>, CliError> {
+    let raw = fs::read(path)
+        .map_err(|e| release_error(format!("cannot read trust root `{}`: {e}", path.display())))?;
+    if raw.len() == 32 {
+        return Ok(raw);
+    }
+    if let Ok(text) = std::str::from_utf8(&raw) {
+        let trimmed = text.trim();
+        if trimmed.len() == 64 {
+            return hex_decode(trimmed, 32);
+        }
+    }
+    Err(release_error(
+        "trust root must be a 32-byte raw Ed25519 public key or 64-char hex file",
+    ))
+}
+
+pub(crate) fn load_publisher_active_signer(
+    publisher_dir: &Path,
+) -> Result<(Vec<u8>, Vec<u8>, String), CliError> {
+    let tmp_keys = std::env::temp_dir().join(format!(
+        "qi-pub-keys-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_file(&tmp_keys);
+    crate::dependencies::export_publisher_keys(publisher_dir, &tmp_keys)?;
+    let keys_data = fs::read(&tmp_keys).map_err(|e| release_error(e.to_string()));
+    let _ = fs::remove_file(&tmp_keys);
+    let keys_data = keys_data?;
+    let keys_val: Value =
+        serde_json::from_slice(&keys_data).map_err(|e| release_error(e.to_string()))?;
+    let active_hex = keys_val["active_key"]
+        .as_str()
+        .ok_or_else(|| release_error("publisher has no active signing key"))?;
+    let active_pub = hex_decode(active_hex, 32)?;
+    let signer_key_id = fingerprint(&active_pub);
+    let signer_pk8_path = publisher_dir.join(format!("signer-{signer_key_id}.pk8"));
+    let pk8 = fs::read(&signer_pk8_path).map_err(|e| {
+        release_error(format!(
+            "cannot read active signer `{}`: {e}",
+            signer_pk8_path.display()
+        ))
+    })?;
+    let keypair = signature::Ed25519KeyPair::from_pkcs8(&pk8)
+        .map_err(|_| release_error("invalid active signer PKCS8 key"))?;
+    if keypair.public_key().as_ref() != active_pub.as_slice() {
+        return Err(release_error(
+            "signer private key does not match active_key",
+        ));
+    }
+    Ok((pk8, active_pub, signer_key_id))
+}
+
+pub(crate) fn verify_keys_json(
     data: &[u8],
     root_pub: &[u8],
     expected_source: &str,
@@ -202,6 +261,8 @@ fn verify_keys_json(
         .verify(&canonical, &sig)
         .map_err(|_| release_error("keys.json root Ed25519 signature verification failed"))?;
     Ok(VerifiedKeys {
+        version,
+        expires,
         active_key,
         active_key_id,
         revoked,

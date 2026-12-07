@@ -74,6 +74,7 @@ Copy-FilteredTree (Join-Path $RepoRoot "examples") (Join-Path $StageDir "example
 Copy-FilteredTree (Join-Path $RepoRoot "editors\vscode-qi") (Join-Path $StageDir "editors\vscode-qi")
 
 Copy-RequiredFile (Join-Path $RepoRoot "README.md") $StageDir
+Copy-RequiredFile (Join-Path $RepoRoot "docs\QUICKSTART.md") (Join-Path $StageDir "docs")
 Copy-RequiredFile (Join-Path $RepoRoot "docs\QI_NEXT_STAGE_GOALS_20261207.md") (Join-Path $StageDir "docs")
 Copy-RequiredFile (Join-Path $RepoRoot "docs\LANGUAGE_STRATEGY_AND_SELECTION_GUIDE_20261207.md") (Join-Path $StageDir "docs")
 

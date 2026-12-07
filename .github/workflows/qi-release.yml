@@ -63,8 +63,11 @@ jobs:
         run: |
           set -euo pipefail
           VER="${{ inputs.version || github.ref_name }}"
-          PYTHON_BIN="python3"
-          if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then PYTHON_BIN="python"; fi
+          if [ "${{ matrix.target }}" = "windows-x64" ]; then
+            PYTHON_BIN="python"
+          else
+            PYTHON_BIN="python3"
+          fi
           "$PYTHON_BIN" scripts/stage-release-archive.py \
             --version "$VER" \
             --target "${{ matrix.target }}" \
@@ -99,7 +102,7 @@ jobs:
         working-directory: dist-all
         run: |
           set -euo pipefail
-          sha256sum qi-* > SHA256SUMS.txt
+          LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Upload combined checksum manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -114,7 +117,29 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" dist-all/* \
-            --title "Qi Language $TAG" \
-            --notes "Cross-platform Qi Language enterprise bundles, zero-Rust Python wheels, Node.js N-API prebuilt tarballs, and SHA256SUMS.txt." \
-            --prerelease
+          sed 's/^          //' <<'EOF' > release-notes.md
+          ## Qi Language Cross-Platform Enterprise Preview
+
+          Prebuilt zero-Rust runtime packages and signed rule-governance bundles for **Windows x64**, **Linux x64**, and **macOS arm64**.
+
+          ### Included Assets
+          - **Platform enterprise bundles** (`qi-enterprise-*.zip` / `.tar.gz`): `qi` CLI, native C ABI / JNI / N-API libraries, `qi_std`, official AI security policy packs (`policies/`), multi-language SDKs, MCP guardrail gateways, VS Code extension, and `docs/QUICKSTART.md`.
+          - **Zero-Rust Python wheels** (`qi_runtime-*.whl`): self-contained `pip install` packages with bundled native `qi_runtime_capi` libraries (`win_amd64`, `manylinux2014_x86_64`, `macosx_13_0_arm64`).
+          - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
+          - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release archive, wheel, tarball, and platform manifest.
+
+          ### Highlights
+          - 3-minute zero-Rust Quickstart: `docs/QUICKSTART.md`
+          - AI Agent framework adapters (OpenAI, Anthropic, LangGraph/FastAPI) & Cursor/Claude Desktop MCP config (`examples/integrations/`)
+          - Modular security policy packs (`policies/packs/`: SQL read-only, SSRF egress, DLP secret egress, finance spend) + 6-domain full AI guardrail pack
+          - Enterprise `keys.json` Ed25519 root-trust key rotation & anti-rollback (`qi cartridge sign --publisher`, `qi cartridge verify --trust-root`, `qi hub serve --trust-root ... --audit-jsonl ... --audit-webhook ...`)
+          EOF
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-all/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "$TAG" dist-all/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Qi Language $TAG" \
+              --notes-file release-notes.md \
+              --prerelease
+          fi

@@ -1,0 +1,4 @@
+{"id":"ssrf-public","function":"evaluate","args":[{"url":"https://api.github.com/repos/sulinaillqw-cpu/qi-language"}],"expected":{"allow":true,"rule_id":"HTTP-ALLOW","risk_level":"LOW","reason":"public HTTPS endpoint approved"}}
+{"id":"ssrf-meta","function":"evaluate","args":[{"url":"https://169.254.169.254/latest/meta-data/"}],"expected":{"allow":false,"rule_id":"SSRF-002","risk_level":"CRITICAL","reason":"cloud metadata endpoint blocked"}}
+{"id":"ssrf-userinfo","function":"evaluate","args":[{"url":"https://safe.example@127.0.0.1/admin"}],"expected":{"allow":false,"rule_id":"SSRF-005","risk_level":"CRITICAL","reason":"URL userinfo (@), backslash, or whitespace blocked"}}
+{"id":"ssrf-hex","function":"evaluate","args":[{"url":"https://0x7f000001/"}],"expected":{"allow":false,"rule_id":"SSRF-006","risk_level":"CRITICAL","reason":"obfuscated numeric/hex/octal IP blocked"}}

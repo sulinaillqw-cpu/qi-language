@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "qi-guarded-postgres": {
+      "command": "qi-mcp-guardrail",
+      "args": [
+        "--envelope", "${QI_POLICY_ENVELOPE:-./ai_pack.envelope.json}",
+        "--public-key", "${QI_POLICY_PUBKEY:-./pub.hex}",
+        "--watch",
+        "--auto-rollback-failures", "2",
+        "--audit-jsonl", "./qi_mcp_audit.jsonl",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://readonly@localhost:5432/app"
+      ]
+    },
+    "qi-guarded-filesystem": {
+      "command": "qi-mcp-guardrail",
+      "args": [
+        "--envelope", "${QI_POLICY_ENVELOPE:-./ai_pack.envelope.json}",
+        "--public-key", "${QI_POLICY_PUBKEY:-./pub.hex}",
+        "--watch",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "."
+      ]
+    }
+  }
+}

@@ -245,7 +245,7 @@ def main() -> int:
         copy_filtered_tree(repo / rel, stage_dir / rel)
     shutil.copy2(repo / "README.md", stage_dir / "README.md")
     (stage_dir / "docs").mkdir(exist_ok=True)
-    for doc in ("QI_NEXT_STAGE_GOALS_20261207.md", "LANGUAGE_STRATEGY_AND_SELECTION_GUIDE_20261207.md"):
+    for doc in ("QUICKSTART.md", "QI_NEXT_STAGE_GOALS_20261207.md", "LANGUAGE_STRATEGY_AND_SELECTION_GUIDE_20261207.md"):
         doc_path = repo / "docs" / doc
         if doc_path.is_file():
             shutil.copy2(doc_path, stage_dir / "docs" / doc)

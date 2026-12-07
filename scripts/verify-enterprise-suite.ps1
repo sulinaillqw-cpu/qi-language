@@ -141,6 +141,20 @@ try {
             --dataset (Join-Path $RepoRoot "policies\golden_ai_agent_security_pack.jsonl")
     }
 
+    Invoke-GateStep "modular_policy_packs_replay" {
+        $qiExe = Join-Path $RepoRoot "target\release\qi.exe"
+        foreach ($pack in @("sql_readonly", "ssrf_egress", "dlp_secret", "finance_spend")) {
+            & $qiExe replay `
+                --source (Join-Path $RepoRoot "policies\packs\$pack.qi") `
+                --dataset (Join-Path $RepoRoot "policies\packs\golden_$pack.jsonl")
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+    }
+
+    Invoke-GateStep "ai_framework_integrations_e2e" {
+        python (Join-Path $RepoRoot "examples\integrations\test_integrations.py")
+    }
+
     Invoke-GateStep "prebuilt_sdk_wheel_and_tarball_verify" {
         python (Join-Path $RepoRoot "scripts\stage-release-archive.py") `
             --version 0.4.0-preview --target windows-x64 --package-sdks --verify-wheel

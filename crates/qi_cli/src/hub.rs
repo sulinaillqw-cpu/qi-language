@@ -7,14 +7,14 @@
 //! - Prometheus `/metrics` exposition and a zero-dependency web operations console (`GET /`)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
@@ -28,11 +28,185 @@ use qi_host_sdk::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::artifact::fingerprint;
 use crate::CliError;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
+const MAX_AUDIT_WEBHOOK_INFLIGHT: usize = 8;
+
+#[derive(Clone)]
+enum HubTrust {
+    StaticKey {
+        active_key: Vec<u8>,
+        key_id: String,
+    },
+    RootTrust {
+        root_pub: Vec<u8>,
+        expected_source: String,
+        version: u64,
+        expires: u64,
+        active_key: Vec<u8>,
+        active_key_id: String,
+        revoked_key_ids: BTreeSet<String>,
+    },
+}
+
+impl HubTrust {
+    fn from_static_key(active_key: Vec<u8>) -> Self {
+        let key_id = fingerprint(&active_key);
+        Self::StaticKey { active_key, key_id }
+    }
+
+    fn from_root_trust(
+        root_pub: Vec<u8>,
+        expected_source: String,
+        keys_data: &[u8],
+    ) -> Result<Self, CliError> {
+        let verified = crate::release::verify_keys_json(keys_data, &root_pub, &expected_source)?;
+        Ok(Self::RootTrust {
+            root_pub,
+            expected_source,
+            version: verified.version,
+            expires: verified.expires,
+            active_key: verified.active_key,
+            active_key_id: verified.active_key_id,
+            revoked_key_ids: verified.revoked.into_iter().collect(),
+        })
+    }
+
+    fn verify_envelope(&self, envelope: &SignedRuleEnvelope) -> Result<String, (u16, String)> {
+        match self {
+            Self::StaticKey { active_key, key_id } => {
+                envelope
+                    .verify_ed25519(active_key)
+                    .map_err(|e| (403, e.to_string()))?;
+                Ok(key_id.clone())
+            }
+            Self::RootTrust {
+                expires,
+                active_key,
+                active_key_id,
+                ..
+            } => {
+                let now = now_unix_secs();
+                if now >= *expires {
+                    return Err((
+                        403,
+                        "trusted keys.json has expired; push refreshed keys.json via POST /api/v1/keys"
+                            .into(),
+                    ));
+                }
+                envelope
+                    .verify_ed25519(active_key)
+                    .map_err(|e| (403, e.to_string()))?;
+                Ok(active_key_id.clone())
+            }
+        }
+    }
+
+    fn summary_json(&self) -> Value {
+        match self {
+            Self::StaticKey { key_id, .. } => json!({
+                "mode": "static_key",
+                "active_key_id": key_id,
+            }),
+            Self::RootTrust {
+                expected_source,
+                version,
+                expires,
+                active_key_id,
+                revoked_key_ids,
+                ..
+            } => json!({
+                "mode": "root_trust",
+                "source": expected_source,
+                "keys_version": version,
+                "expires": expires,
+                "active_key_id": active_key_id,
+                "revoked_key_count": revoked_key_ids.len(),
+                "revoked_key_ids": revoked_key_ids,
+            }),
+        }
+    }
+}
+
+struct AuditSink {
+    jsonl_path: Option<PathBuf>,
+    jsonl_lock: Mutex<()>,
+    webhook_url: Option<String>,
+    webhook_inflight: Arc<AtomicUsize>,
+}
+
+impl AuditSink {
+    fn new(jsonl_path: Option<PathBuf>, webhook_url: Option<String>) -> Self {
+        Self {
+            jsonl_path,
+            jsonl_lock: Mutex::new(()),
+            webhook_url,
+            webhook_inflight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn emit(&self, event: &str, details: Value) {
+        if self.jsonl_path.is_none() && self.webhook_url.is_none() {
+            return;
+        }
+        let record = json!({
+            "schema": 1,
+            "ts_unix_ms": now_unix_ms(),
+            "service": "qi-hub",
+            "event": event,
+            "details": details,
+        });
+        let line = record.to_string();
+        if let Some(path) = &self.jsonl_path {
+            let _guard = self.jsonl_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+        if let Some(url) = &self.webhook_url {
+            let prev = self.webhook_inflight.fetch_add(1, Ordering::SeqCst);
+            if prev < MAX_AUDIT_WEBHOOK_INFLIGHT {
+                let url_cl = url.clone();
+                let payload = line.into_bytes();
+                let counter = Arc::clone(&self.webhook_inflight);
+                thread::spawn(move || {
+                    let config = ureq::Agent::config_builder()
+                        .timeout_global(Some(Duration::from_secs(3)))
+                        .build();
+                    let agent = ureq::Agent::new_with_config(config);
+                    let _ = agent
+                        .post(&url_cl)
+                        .header("Content-Type", "application/json")
+                        .send(payload.as_slice());
+                    counter.fetch_sub(1, Ordering::SeqCst);
+                });
+            } else {
+                self.webhook_inflight.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Default)]
 struct TenantEnvelopes {
@@ -43,24 +217,28 @@ struct TenantEnvelopes {
 
 struct HubState {
     registry: MultiTenantRuleRegistry,
-    trusted_public_key: Vec<u8>,
+    trust: RwLock<HubTrust>,
     admin_token: Option<String>,
     storage_dir: Option<PathBuf>,
+    audit: AuditSink,
     envelopes: RwLock<BTreeMap<String, TenantEnvelopes>>,
     revoked_sha256: RwLock<BTreeSet<String>>,
 }
 
 impl HubState {
     fn new(
-        trusted_public_key: Vec<u8>,
+        trust: HubTrust,
         storage_dir: Option<PathBuf>,
         admin_token: Option<String>,
+        audit_jsonl: Option<PathBuf>,
+        audit_webhook: Option<String>,
     ) -> Result<Self, CliError> {
         let state = Self {
             registry: MultiTenantRuleRegistry::new(),
-            trusted_public_key,
+            trust: RwLock::new(trust),
             admin_token,
             storage_dir,
+            audit: AuditSink::new(audit_jsonl, audit_webhook),
             envelopes: RwLock::new(BTreeMap::new()),
             revoked_sha256: RwLock::new(BTreeSet::new()),
         };
@@ -81,6 +259,79 @@ impl HubState {
         constant_time_eq(provided.as_bytes(), expected.as_bytes())
     }
 
+    fn rotate_keys_json(&self, raw_keys: &[u8], persist: bool) -> Result<Value, (u16, String)> {
+        let mut trust_guard = self.trust.write().unwrap_or_else(|e| e.into_inner());
+        let HubTrust::RootTrust {
+            root_pub,
+            expected_source,
+            version,
+            expires,
+            active_key,
+            active_key_id,
+            revoked_key_ids,
+        } = &mut *trust_guard
+        else {
+            return Err((
+                400,
+                "hub is running in static --public-key mode; start with --trust-root to rotate keys.json"
+                    .into(),
+            ));
+        };
+
+        let incoming = crate::release::verify_keys_json(raw_keys, root_pub, expected_source)
+            .map_err(|e| (403, e.render()))?;
+        let incoming_revoked: BTreeSet<String> = incoming.revoked.into_iter().collect();
+
+        if incoming.version < *version {
+            return Err((
+                403,
+                format!(
+                    "keys.json version rollback rejected: incoming v{} < current v{}",
+                    incoming.version, *version
+                ),
+            ));
+        }
+        if incoming.version == *version && incoming.active_key_id != *active_key_id {
+            return Err((
+                403,
+                "keys.json active_key changed without a version increment".into(),
+            ));
+        }
+        if !revoked_key_ids.is_subset(&incoming_revoked) {
+            return Err((
+                403,
+                "keys.json dropped previously revoked key IDs".into(),
+            ));
+        }
+        if incoming.active_key_id != *active_key_id && !incoming_revoked.contains(active_key_id) {
+            return Err((
+                403,
+                format!(
+                    "rotated-out signing key `{active_key_id}` must remain listed in revoked"
+                ),
+            ));
+        }
+
+        if persist {
+            if let Some(root) = &self.storage_dir {
+                fs::create_dir_all(root).map_err(|e| (500, format!("cannot create hub dir: {e}")))?;
+                fs::write(root.join("keys.json"), raw_keys)
+                    .map_err(|e| (500, format!("failed to persist keys.json: {e}")))?;
+            }
+        }
+
+        *version = incoming.version;
+        *expires = incoming.expires;
+        *active_key = incoming.active_key;
+        *active_key_id = incoming.active_key_id;
+        *revoked_key_ids = incoming_revoked;
+
+        Ok(json!({
+            "ok": true,
+            "trust": trust_guard.summary_json(),
+        }))
+    }
+
     fn load_from_disk(&self) -> Result<(), CliError> {
         let Some(root) = &self.storage_dir else {
             return Ok(());
@@ -88,6 +339,14 @@ impl HubState {
         fs::create_dir_all(root.join("tenants")).map_err(|e| {
             CliError::InvalidProject(format!("cannot create hub dir `{}`: {e}", root.display()))
         })?;
+        // Reload persisted keys.json if it is a valid newer successor so restarts
+        // never roll back live key rotations.
+        let persisted_keys = root.join("keys.json");
+        if persisted_keys.is_file() {
+            if let Ok(data) = fs::read(&persisted_keys) {
+                let _ = self.rotate_keys_json(&data, false);
+            }
+        }
         let revoked_path = root.join("revoked.json");
         if revoked_path.is_file() {
             let text = fs::read_to_string(&revoked_path).map_err(|e| {
@@ -174,9 +433,10 @@ impl HubState {
         if slot != "active" && slot != "shadow" {
             return Err((400, "slot must be `active` or `shadow`".into()));
         }
-        envelope
-            .verify_ed25519(&self.trusted_public_key)
-            .map_err(|e| (403, e.to_string()))?;
+        let verified_key_id = {
+            let trust = self.trust.read().unwrap_or_else(|e| e.into_inner());
+            trust.verify_envelope(&envelope)?
+        };
 
         let env_sha = sha256_hex(&envelope.canonical_bytes());
         let payload_sha = sha256_hex(envelope.payload_utf8.as_bytes());
@@ -246,6 +506,7 @@ impl HubState {
             "ok": true,
             "slot": slot,
             "envelope_sha256": env_sha,
+            "signer_key_id": verified_key_id,
             "deployment": dep,
         }))
     }
@@ -374,7 +635,12 @@ pub(crate) fn dispatch(action: &str, args: &[String]) -> Result<String, CliError
 fn cmd_serve(args: &[String]) -> Result<String, CliError> {
     let mut bind = "127.0.0.1:8787".to_owned();
     let mut pub_spec: Option<String> = None;
+    let mut trust_root: Option<PathBuf> = None;
+    let mut keys_path: Option<PathBuf> = None;
+    let mut expected_source: Option<String> = None;
     let mut storage_dir: Option<PathBuf> = None;
+    let mut audit_jsonl: Option<PathBuf> = None;
+    let mut audit_webhook: Option<String> = None;
     let mut max_requests: Option<usize> = None;
     let mut admin_token: Option<String> = std::env::var("QI_HUB_ADMIN_TOKEN")
         .ok()
@@ -400,11 +666,54 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
                         .clone(),
                 );
             }
+            "--trust-root" => {
+                i += 1;
+                trust_root = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi hub serve --trust-root` requires FILE".into())
+                })?));
+            }
+            "--keys" => {
+                i += 1;
+                keys_path = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi hub serve --keys` requires keys.json FILE".into())
+                })?));
+            }
+            "--source" => {
+                i += 1;
+                expected_source = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            CliError::Usage("`qi hub serve --source` requires URL".into())
+                        })?
+                        .clone(),
+                );
+            }
             "--dir" => {
                 i += 1;
                 storage_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| {
                     CliError::Usage("`qi hub serve --dir` requires a directory".into())
                 })?));
+            }
+            "--audit-jsonl" => {
+                i += 1;
+                audit_jsonl = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi hub serve --audit-jsonl` requires FILE".into())
+                })?));
+            }
+            "--audit-webhook" => {
+                i += 1;
+                let url = args
+                    .get(i)
+                    .ok_or_else(|| {
+                        CliError::Usage("`qi hub serve --audit-webhook` requires URL".into())
+                    })?
+                    .clone();
+                if !url.starts_with("https://") && !url.starts_with("http://") {
+                    return Err(CliError::Usage(
+                        "`--audit-webhook` must start with https:// or http://".into(),
+                    ));
+                }
+                audit_webhook = Some(url);
             }
             "--admin-token" => {
                 i += 1;
@@ -434,9 +743,32 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
         i += 1;
     }
 
-    let pub_spec = pub_spec
-        .ok_or_else(|| CliError::Usage("`qi hub serve` requires `--public-key <FILE|HEX>`".into()))?;
-    let pub_key = decode_hex_key(&pub_spec)?;
+    let trust = if let Some(root_path) = trust_root {
+        if pub_spec.is_some() {
+            return Err(CliError::Usage(
+                "`--public-key` and `--trust-root` are mutually exclusive".into(),
+            ));
+        }
+        let keys_file = keys_path.ok_or_else(|| {
+            CliError::Usage("`qi hub serve --trust-root` also requires `--keys <keys.json>`".into())
+        })?;
+        let source = expected_source.ok_or_else(|| {
+            CliError::Usage("`qi hub serve --trust-root` also requires `--source <URL>`".into())
+        })?;
+        let root_pub = crate::release::read_root_public_key_bytes(&root_path)?;
+        let keys_data = fs::read(&keys_file).map_err(|e| {
+            CliError::InvalidProject(format!("cannot read `{}`: {e}", keys_file.display()))
+        })?;
+        HubTrust::from_root_trust(root_pub, source, &keys_data)?
+    } else {
+        let pub_spec = pub_spec.ok_or_else(|| {
+            CliError::Usage(
+                "`qi hub serve` requires `--public-key <FILE|HEX>` or `--trust-root <FILE> --keys <FILE> --source <URL>`"
+                    .into(),
+            )
+        })?;
+        HubTrust::from_static_key(decode_hex_key(&pub_spec)?)
+    };
 
     let listener = TcpListener::bind(&bind).map_err(|e| {
         CliError::InvalidProject(format!("cannot bind qi hub on `{bind}`: {e}"))
@@ -450,7 +782,13 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
         ));
     }
 
-    let state = Arc::new(HubState::new(pub_key, storage_dir, admin_token)?);
+    let state = Arc::new(HubState::new(
+        trust,
+        storage_dir,
+        admin_token,
+        audit_jsonl,
+        audit_webhook,
+    )?);
 
     println!("QI_HUB_LISTENING http://{actual_addr}");
     let _ = std::io::stdout().flush();
@@ -645,6 +983,7 @@ fn route_request(req: &HttpRequest, state: &HubState) -> (u16, &'static str, Vec
         (req.method.as_str(), segments.as_slice()),
         ("POST", ["api", "v1", "deploy"])
             | ("POST", ["api", "v1", "revoke"])
+            | ("POST", ["api", "v1", "keys"])
             | ("POST", ["api", "v1", "tenants", _, "shadow-config"])
             | ("POST", ["api", "v1", "tenants", _, "promote"])
             | ("POST", ["api", "v1", "tenants", _, "rollback"])
@@ -680,6 +1019,20 @@ fn route_request(req: &HttpRequest, state: &HubState) -> (u16, &'static str, Vec
         ("GET", ["api", "v1", "tenants"]) => {
             json_resp(200, json!({"ok": true, "tenants": state.registry.list_tenants()}))
         }
+        ("GET", ["api", "v1", "trust"]) => {
+            let trust = state.trust.read().unwrap_or_else(|e| e.into_inner());
+            json_resp(200, json!({"ok": true, "trust": trust.summary_json()}))
+        }
+        ("POST", ["api", "v1", "keys"]) => match state.rotate_keys_json(&req.body, true) {
+            Ok(val) => {
+                state.audit.emit("keys_rotate", json!({"ok": true, "trust": val["trust"]}));
+                json_resp(200, val)
+            }
+            Err((code, msg)) => {
+                state.audit.emit("keys_rotate", json!({"ok": false, "status": code, "error": msg}));
+                json_resp(code, json!({"ok": false, "error": msg}))
+            }
+        },
         ("GET", ["api", "v1", "envelopes", tenant, slot]) => {
             if !is_valid_tenant_id(tenant) {
                 return json_resp(400, json!({"ok": false, "error": "invalid tenant_id"}));
@@ -763,9 +1116,37 @@ fn route_request(req: &HttpRequest, state: &HubState) -> (u16, &'static str, Vec
                     )
                 }
             };
+            let audit_tenant = envelope.tenant_id.clone();
+            let audit_version = envelope.rule_version.clone();
             match state.deploy_envelope_internal(envelope, slot, true) {
-                Ok(val) => json_resp(200, val),
-                Err((code, msg)) => json_resp(code, json!({"ok": false, "error": msg})),
+                Ok(val) => {
+                    state.audit.emit(
+                        "deploy",
+                        json!({
+                            "ok": true,
+                            "tenant_id": audit_tenant,
+                            "slot": slot,
+                            "rule_version": audit_version,
+                            "envelope_sha256": val["envelope_sha256"],
+                            "signer_key_id": val["signer_key_id"],
+                        }),
+                    );
+                    json_resp(200, val)
+                }
+                Err((code, msg)) => {
+                    state.audit.emit(
+                        "deploy",
+                        json!({
+                            "ok": false,
+                            "status": code,
+                            "tenant_id": audit_tenant,
+                            "slot": slot,
+                            "rule_version": audit_version,
+                            "error": msg,
+                        }),
+                    );
+                    json_resp(code, json!({"ok": false, "error": msg}))
+                }
             }
         }
         ("POST", ["api", "v1", "revoke"]) => {
@@ -791,6 +1172,7 @@ fn route_request(req: &HttpRequest, state: &HubState) -> (u16, &'static str, Vec
             if let Err(err) = state.persist_revoked() {
                 return json_resp(500, json!({"ok": false, "error": err}));
             }
+            state.audit.emit("revoke", json!({"ok": true, "sha256": sha}));
             json_resp(200, json!({"ok": true, "revoked_sha256": sha}))
         }
         ("POST", ["api", "v1", "tenants", tenant, "shadow-config"]) => {
@@ -847,6 +1229,10 @@ fn route_request(req: &HttpRequest, state: &HubState) -> (u16, &'static str, Vec
                         }
                     }
                     let _ = state.persist_tenant(tenant);
+                    state.audit.emit(
+                        "promote",
+                        json!({"ok": true, "tenant_id": tenant, "rule_version": dep.rule_version, "bundle_sha256": dep.bundle_sha256}),
+                    );
                     json_resp(200, json!({"ok": true, "deployment": dep}))
                 }
                 Err(e) => json_resp(400, json!({"ok": false, "error": e.to_string()})),
@@ -865,6 +1251,10 @@ fn route_request(req: &HttpRequest, state: &HubState) -> (u16, &'static str, Vec
                         }
                     }
                     let _ = state.persist_tenant(tenant);
+                    state.audit.emit(
+                        "rollback",
+                        json!({"ok": true, "tenant_id": tenant, "rule_version": dep.rule_version, "bundle_sha256": dep.bundle_sha256}),
+                    );
                     json_resp(200, json!({"ok": true, "deployment": dep}))
                 }
                 Err(e) => json_resp(400, json!({"ok": false, "error": e.to_string()})),
@@ -916,17 +1306,46 @@ fn route_request(req: &HttpRequest, state: &HubState) -> (u16, &'static str, Vec
             {
                 Ok(Ok(success)) => {
                     let mut v = format_invocation_success_json(&success.invocation);
-                    v["rule_version"] = Value::String(success.rule_version);
-                    v["bundle_sha256"] = Value::String(success.bundle_sha256);
+                    let rule_version = success.rule_version;
+                    let bundle_sha256 = success.bundle_sha256;
+                    let shadow_matched = success.shadow.as_ref().map(|s| s.matched);
+                    v["rule_version"] = Value::String(rule_version.clone());
+                    v["bundle_sha256"] = Value::String(bundle_sha256.clone());
                     if let Some(shadow) = success.shadow {
                         v["shadow"] = serde_json::to_value(shadow).unwrap_or(Value::Null);
                     }
+                    state.audit.emit(
+                        "invoke",
+                        json!({
+                            "ok": true,
+                            "tenant_id": tenant,
+                            "function": func,
+                            "rule_version": rule_version,
+                            "bundle_sha256": bundle_sha256,
+                            "instructions": success.invocation.usage.execution.map(|e| e.instructions).unwrap_or(0),
+                            "total_us": success.invocation.timings.total_us,
+                            "shadow_matched": shadow_matched,
+                        }),
+                    );
                     json_resp(200, v)
                 }
                 Ok(Err(failure)) => {
                     let mut v = format_host_error_json(&failure.error, None);
-                    v["rule_version"] = Value::String(failure.rule_version);
-                    v["bundle_sha256"] = Value::String(failure.bundle_sha256);
+                    let rule_version = failure.rule_version;
+                    let bundle_sha256 = failure.bundle_sha256;
+                    v["rule_version"] = Value::String(rule_version.clone());
+                    v["bundle_sha256"] = Value::String(bundle_sha256.clone());
+                    state.audit.emit(
+                        "invoke",
+                        json!({
+                            "ok": false,
+                            "tenant_id": tenant,
+                            "function": func,
+                            "rule_version": rule_version,
+                            "bundle_sha256": bundle_sha256,
+                            "error_code": failure.error.code(),
+                        }),
+                    );
                     json_resp(200, v)
                 }
                 Err(e) => json_resp(404, json!({"ok": false, "error": e.to_string()})),
@@ -960,7 +1379,8 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <h1>Qi Rule Hub — Signed Cartridge Control Plane</h1>
-  <p class="sub">Ed25519 verified multi-tenant rules · Shadow dual-run diffing · <a href="/metrics">/metrics</a> · <a href="/api/v1/shadow-diffs?format=jsonl">Export Replay JSONL</a></p>
+  <p class="sub">Ed25519 verified multi-tenant rules · Shadow dual-run diffing · <a href="/api/v1/trust">/api/v1/trust</a> · <a href="/metrics">/metrics</a> · <a href="/api/v1/shadow-diffs?format=jsonl">Export Replay JSONL</a></p>
+  <p id="trust-bar" class="sub">Trust: loading...</p>
   <div class="grid">
     <div class="card">
       <strong>Tenants</strong>
@@ -984,10 +1404,18 @@ function authHeaders() {
 async function act(url) { await fetch(url, { method:'POST', headers: authHeaders() }); await refresh(); }
 async function refresh() {
   const headers = authHeaders();
-  const [tRes, dRes] = await Promise.all([
+  const [tRes, dRes, trustRes] = await Promise.all([
     fetch('/api/v1/tenants', { headers }).then(r=>r.json()),
-    fetch('/api/v1/shadow-diffs?limit=30', { headers }).then(r=>r.json()).catch(()=>({shadow_diffs:[]}))
+    fetch('/api/v1/shadow-diffs?limit=30', { headers }).then(r=>r.json()).catch(()=>({shadow_diffs:[]})),
+    fetch('/api/v1/trust').then(r=>r.json()).catch(()=>({trust:null}))
   ]);
+  if (trustRes && trustRes.trust) {
+    const tr = trustRes.trust;
+    const tb = document.getElementById('trust-bar');
+    tb.textContent = tr.mode === 'root_trust'
+      ? `Trust: root_trust (keys v${tr.keys_version}, active=${tr.active_key_id}, revoked=${tr.revoked_key_count}, source=${tr.source})`
+      : `Trust: static_key (active=${tr.active_key_id})`;
+  }
   document.getElementById('tenants').innerHTML = (tRes.tenants||[]).map(t => {
     const tid = encodeURIComponent(t.tenant_id);
     return `<tr>
@@ -1064,9 +1492,11 @@ mod tests {
                 .as_nanos()
         ));
         let state = HubState::new(
-            pub_key.clone(),
+            HubTrust::from_static_key(pub_key.clone()),
             Some(tmp.clone()),
             Some("hub-secret-token".into()),
+            None,
+            None,
         )
         .unwrap_or_else(|e| panic!("{}", e.render()));
         let auth = Some("Bearer hub-secret-token".to_owned());
@@ -1309,9 +1739,315 @@ mod tests {
         assert_eq!(st, 403);
 
         // 7. Verify cold restart reloads persisted active/previous envelopes and revocation list
-        let reloaded = HubState::new(pub_key, Some(tmp.clone()), None)
-            .unwrap_or_else(|e| panic!("{}", e.render()));
+        let reloaded = HubState::new(
+            HubTrust::from_static_key(pub_key),
+            Some(tmp.clone()),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render()));
         assert_eq!(reloaded.registry.active_info("acme").unwrap().rule_version, "v1");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hub_root_trust_keys_rotation_anti_rollback_and_audit_jsonl() {
+        let tmp = std::env::temp_dir().join(format!(
+            "qi-hub-root-trust-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pub_dir = tmp.join("publisher");
+        let hub_dir = tmp.join("hub_data");
+        let audit_path = tmp.join("audit.jsonl");
+        let source_url = "https://policies.example.test/enterprise";
+        fs::create_dir_all(&tmp).unwrap();
+
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+
+        // 1. Initialize Ed25519 publisher root + initial signer and export keys.json v1
+        crate::dependencies::dispatch(
+            "publisher",
+            &s(&[
+                "init",
+                "--dir",
+                &pub_dir.to_string_lossy(),
+                "--source",
+                source_url,
+            ]),
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render()));
+        let keys_v1_path = tmp.join("keys-v1.json");
+        crate::dependencies::dispatch(
+            "publisher",
+            &s(&[
+                "export",
+                "--dir",
+                &pub_dir.to_string_lossy(),
+                "--out",
+                &keys_v1_path.to_string_lossy(),
+            ]),
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render()));
+
+        // 2. Write rule source and sign cartridge v1 using `--publisher`
+        let rule_src = tmp.join("policy.qi");
+        fs::write(
+            &rule_src,
+            "fun eval(x: Int) -> Int { return x + 1 }\nfun main() {}\n",
+        )
+        .unwrap();
+        let env_v1_path = tmp.join("env-v1.json");
+        crate::cartridge::dispatch(
+            "sign",
+            &s(&[
+                "--source",
+                &rule_src.to_string_lossy(),
+                "--include-std",
+                "none",
+                "--tenant",
+                "corp",
+                "--version",
+                "v1",
+                "--publisher",
+                &pub_dir.to_string_lossy(),
+                "--out",
+                &env_v1_path.to_string_lossy(),
+                "--json",
+            ]),
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render()));
+
+        // Verify cartridge v1 via CLI root-trust mode
+        let root_pub_path = pub_dir.join("root.pub");
+        crate::cartridge::dispatch(
+            "verify",
+            &s(&[
+                "--envelope",
+                &env_v1_path.to_string_lossy(),
+                "--trust-root",
+                &root_pub_path.to_string_lossy(),
+                "--keys",
+                &keys_v1_path.to_string_lossy(),
+                "--source",
+                source_url,
+                "--json",
+            ]),
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render()));
+
+        // 3. Boot HubState in RootTrust mode with audit JSONL sink
+        let root_pub = crate::release::read_root_public_key_bytes(&root_pub_path)
+            .unwrap_or_else(|e| panic!("{}", e.render()));
+        let keys_v1_bytes = fs::read(&keys_v1_path).unwrap();
+        let trust_v1 =
+            HubTrust::from_root_trust(root_pub.clone(), source_url.into(), &keys_v1_bytes)
+                .unwrap_or_else(|e| panic!("{}", e.render()));
+        let state = HubState::new(
+            trust_v1,
+            Some(hub_dir.clone()),
+            Some("root-admin-secret".into()),
+            Some(audit_path.clone()),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render()));
+        let auth = Some("Bearer root-admin-secret".to_owned());
+
+        // Inspect GET /api/v1/trust -> version 1
+        let (st, _, trust_body) = route_request(
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/trust".into(),
+                query: String::new(),
+                authorization: None,
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200);
+        let trust_json: Value = serde_json::from_slice(&trust_body).unwrap();
+        assert_eq!(trust_json["trust"]["mode"], "root_trust");
+        assert_eq!(trust_json["trust"]["keys_version"], 1);
+        assert_eq!(trust_json["trust"]["revoked_key_count"], 0);
+
+        // Deploy env_v1 -> 200 and invoke -> 42
+        let env_v1_bytes = fs::read(&env_v1_path).unwrap();
+        let (st, _, body) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/deploy".into(),
+                query: String::new(),
+                authorization: auth.clone(),
+                body: env_v1_bytes.clone(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+        let (st, _, inv_body) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/tenants/corp/invoke".into(),
+                query: String::new(),
+                authorization: None,
+                body: serde_json::to_vec(&json!({"function": "eval", "args": [41]})).unwrap(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&inv_body).unwrap()["value"],
+            42
+        );
+
+        // 4. Rotate publisher key (revokes key v1 automatically) and export keys-v2.json
+        crate::dependencies::dispatch(
+            "publisher",
+            &s(&["rotate", "--dir", &pub_dir.to_string_lossy()]),
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render()));
+        let keys_v2_path = tmp.join("keys-v2.json");
+        crate::dependencies::dispatch(
+            "publisher",
+            &s(&[
+                "export",
+                "--dir",
+                &pub_dir.to_string_lossy(),
+                "--out",
+                &keys_v2_path.to_string_lossy(),
+            ]),
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render()));
+        let keys_v2_bytes = fs::read(&keys_v2_path).unwrap();
+
+        // Unauthenticated POST /api/v1/keys -> 401
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/keys".into(),
+                query: String::new(),
+                authorization: None,
+                body: keys_v2_bytes.clone(),
+            },
+            &state,
+        );
+        assert_eq!(st, 401);
+
+        // Authenticated POST /api/v1/keys -> 200 (version 2, 1 revoked key)
+        let (st, _, rot_body) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/keys".into(),
+                query: String::new(),
+                authorization: auth.clone(),
+                body: keys_v2_bytes,
+            },
+            &state,
+        );
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&rot_body));
+        let rot_json: Value = serde_json::from_slice(&rot_body).unwrap();
+        assert_eq!(rot_json["trust"]["keys_version"], 2);
+        assert_eq!(rot_json["trust"]["revoked_key_count"], 1);
+
+        // 5. Anti-rollback: replaying keys-v1.json -> 403!
+        let (st, _, rb_body) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/keys".into(),
+                query: String::new(),
+                authorization: auth.clone(),
+                body: keys_v1_bytes.clone(),
+            },
+            &state,
+        );
+        assert_eq!(st, 403, "{}", String::from_utf8_lossy(&rb_body));
+
+        // 6. Cartridge signed by OLD revoked key is now rejected -> 403!
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/deploy".into(),
+                query: String::new(),
+                authorization: auth.clone(),
+                body: env_v1_bytes,
+            },
+            &state,
+        );
+        assert_eq!(st, 403);
+
+        // 7. Sign cartridge v2 with rotated publisher key -> deploy succeeds -> 200!
+        let env_v2_path = tmp.join("env-v2.json");
+        crate::cartridge::dispatch(
+            "sign",
+            &s(&[
+                "--source",
+                &rule_src.to_string_lossy(),
+                "--include-std",
+                "none",
+                "--tenant",
+                "corp",
+                "--version",
+                "v2",
+                "--publisher",
+                &pub_dir.to_string_lossy(),
+                "--out",
+                &env_v2_path.to_string_lossy(),
+                "--json",
+            ]),
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render()));
+        let env_v2_bytes = fs::read(&env_v2_path).unwrap();
+        let (st, _, body) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/deploy".into(),
+                query: String::new(),
+                authorization: auth,
+                body: env_v2_bytes,
+            },
+            &state,
+        );
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+
+        // 8. Cold restart with stale startup keys-v1.json STILL preserves persisted keys-v2.json!
+        let stale_trust =
+            HubTrust::from_root_trust(root_pub, source_url.into(), &keys_v1_bytes)
+                .unwrap_or_else(|e| panic!("{}", e.render()));
+        let restarted = HubState::new(stale_trust, Some(hub_dir), None, None, None)
+            .unwrap_or_else(|e| panic!("{}", e.render()));
+        let (_, _, restart_trust) = route_request(
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/trust".into(),
+                query: String::new(),
+                authorization: None,
+                body: Vec::new(),
+            },
+            &restarted,
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&restart_trust).unwrap()["trust"]["keys_version"],
+            2
+        );
+        assert_eq!(
+            restarted.registry.active_info("corp").unwrap().rule_version,
+            "v2"
+        );
+
+        // 9. Verify structured audit JSONL contains deploy, invoke, keys_rotate (accept + reject)
+        let audit_text = fs::read_to_string(&audit_path).unwrap();
+        let events: Vec<Value> = audit_text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(events.iter().any(|e| e["event"] == "deploy" && e["details"]["ok"] == true));
+        assert!(events.iter().any(|e| e["event"] == "deploy" && e["details"]["ok"] == false));
+        assert!(events.iter().any(|e| e["event"] == "invoke" && e["details"]["ok"] == true));
+        assert!(events.iter().any(|e| e["event"] == "keys_rotate" && e["details"]["ok"] == true));
+        assert!(events.iter().any(|e| e["event"] == "keys_rotate" && e["details"]["ok"] == false));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -71,7 +71,7 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 ---
 
-## 快速开始（Windows PowerShell）
+## 快速开始（[免 Rust 3 分钟上手指南](docs/QUICKSTART.md) · Windows PowerShell 源码构建）
 
 需保证相邻共享运行时目录 `F:\lianyi编程语言` 位于同级路径。
 

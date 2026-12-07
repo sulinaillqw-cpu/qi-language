@@ -92,7 +92,11 @@ jobs:
           set -euo pipefail
           (cd libraries/qi_std && ../../target/release/qi test)
           ./target/release/qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
+          for pack in sql_readonly ssrf_egress dlp_secret finance_spend; do
+            ./target/release/qi replay --source "policies/packs/${pack}.qi" --dataset "policies/packs/golden_${pack}.jsonl"
+          done
           python3 sdk/python/test_qi_runtime.py
+          python3 examples/integrations/test_integrations.py
           node sdk/node/test_qi_runtime.mjs
           mkdir -p sdk/java/out
           javac -d sdk/java/out sdk/java/src/dev/qi/runtime/*.java
@@ -159,7 +163,11 @@ jobs:
           set -euo pipefail
           (cd libraries/qi_std && ../../target/release/qi test)
           ./target/release/qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
+          for pack in sql_readonly ssrf_egress dlp_secret finance_spend; do
+            ./target/release/qi replay --source "policies/packs/${pack}.qi" --dataset "policies/packs/golden_${pack}.jsonl"
+          done
           python3 sdk/python/test_qi_runtime.py
+          python3 examples/integrations/test_integrations.py
           node sdk/node/test_qi_runtime.mjs
           (
             cd sdk/go/qi_runtime

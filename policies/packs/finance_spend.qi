@@ -1,0 +1,65 @@
+// Modular Qi Policy Pack: Deterministic Finance Spend Approval (`finance_spend.qi`)
+import qi_std.decimal as dec
+import qi_std.datetime as dt
+
+struct SpendRequest {
+    unit_amount_usd: String
+    quantity: Int
+    cap_usd: String
+    now_utc: String
+    expires_utc: String
+}
+
+struct SpendDecision {
+    allow: Bool
+    rule_id: String
+    risk_level: String
+    computed_total_usd: String
+    reason: String
+}
+
+fun evaluate(req: SpendRequest) -> SpendDecision {
+    if req.quantity <= 0 {
+        return SpendDecision(allow: false, rule_id: "FIN-001", risk_level: "MEDIUM", computed_total_usd: "0.00", reason: "quantity must be positive")
+    }
+    let unit = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.parse(req.unit_amount_usd) {
+        dec.DecimalResult::Ok(v) => { unit = v }
+        dec.DecimalResult::Err(m) => { return SpendDecision(allow: false, rule_id: "FIN-002", risk_level: "MEDIUM", computed_total_usd: "0.00", reason: m) }
+    }
+    let cap = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.parse(req.cap_usd) {
+        dec.DecimalResult::Ok(v) => { cap = v }
+        dec.DecimalResult::Err(m) => { return SpendDecision(allow: false, rule_id: "FIN-002", risk_level: "MEDIUM", computed_total_usd: "0.00", reason: m) }
+    }
+    let qty_d = dec.Decimal(mantissa: 0, scale: 0)
+    match dec.from_int(req.quantity, 0) {
+        dec.DecimalResult::Ok(v) => { qty_d = v }
+        dec.DecimalResult::Err(m) => { return SpendDecision(allow: false, rule_id: "FIN-003", risk_level: "MEDIUM", computed_total_usd: "0.00", reason: m) }
+    }
+    let total = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.mul(unit, qty_d, 2, dec.RoundingMode::HalfEven) {
+        dec.DecimalResult::Ok(v) => { total = v }
+        dec.DecimalResult::Err(m) => { return SpendDecision(allow: false, rule_id: "FIN-004", risk_level: "HIGH", computed_total_usd: "0.00", reason: m) }
+    }
+    let total_str = dec.to_string(total)
+    if dec.cmp(total, cap) > 0 {
+        return SpendDecision(allow: false, rule_id: "FIN-005", risk_level: "HIGH", computed_total_usd: total_str, reason: "spend exceeds deterministic cap")
+    }
+    match dt.parse_rfc3339(req.now_utc) {
+        dt.DateTimeResult::Ok(now_ts) => {
+            match dt.parse_rfc3339(req.expires_utc) {
+                dt.DateTimeResult::Ok(exp_ts) => {
+                    if dt.is_expired(now_ts, exp_ts) {
+                        return SpendDecision(allow: false, rule_id: "FIN-006", risk_level: "HIGH", computed_total_usd: total_str, reason: "approval token is expired")
+                    }
+                }
+                dt.DateTimeResult::Err(m) => { return SpendDecision(allow: false, rule_id: "FIN-007", risk_level: "MEDIUM", computed_total_usd: total_str, reason: m) }
+            }
+        }
+        dt.DateTimeResult::Err(m) => { return SpendDecision(allow: false, rule_id: "FIN-007", risk_level: "MEDIUM", computed_total_usd: total_str, reason: m) }
+    }
+    return SpendDecision(allow: true, rule_id: "FIN-ALLOW", risk_level: "LOW", computed_total_usd: total_str, reason: "spend within deterministic cap")
+}
+
+fun main() {}
