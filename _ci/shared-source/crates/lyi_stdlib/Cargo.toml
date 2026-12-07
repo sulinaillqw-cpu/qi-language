@@ -1,0 +1,10 @@
+[package]
+name = "lyi_stdlib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Host-independent standard-library prelude for the Lianyi toolchain"
+
+[lib]
+path = "src/lib.rs"

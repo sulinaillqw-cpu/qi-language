@@ -1,0 +1,7 @@
+fun main() {
+    print("界")
+    println("Qi")
+    println("界" == "界")
+    println("a" == "A")
+    println(int_to_string(-9))
+}

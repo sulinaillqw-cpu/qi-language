@@ -1,0 +1,14 @@
+{
+  "key": "pair2",
+  "phase": "remove",
+  "entries": 46,
+  "key_shape": {
+    "kind": "nominal_struct",
+    "struct_nodes": 1,
+    "field_slots": 2,
+    "int_leaves": 2,
+    "maximum_struct_depth": 1,
+    "varying_leaf": "id"
+  },
+  "source_sha256": "acc6878745a136f9bb6148e84f090c9446f535aeeb626310f6287efbf6dc5114"
+}

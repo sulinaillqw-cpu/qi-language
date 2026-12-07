@@ -1,0 +1,22 @@
+{
+  "schema": "qi-bounded-desktop-ui-v1",
+  "date": "2026-11-12",
+  "backend": "dx12",
+  "executable": "target/debug/qi_gomoku.exe",
+  "executable_sha256": "CAEAFF39EC1D97E5C7155F1153926EDEA656D86D4DD5BC9C5E829762D4744EBC",
+  "startup_without_runtime_error": true,
+  "alternating_and_occupied_cell_passed": true,
+  "horizontal_black_win_and_terminal_rejection_passed": true,
+  "reset_after_replayed_win_then_single_center_black_stone_passed": true,
+  "last_owned_window_normal_close": true,
+  "process_ids": [
+    78144,
+    55640
+  ],
+  "raw_client_only_captures": true,
+  "ui_automation_state_read_timed_out": true,
+  "earlier_session_ended_before_reset_cause_undetermined": true,
+  "interaction_method": "Native Windows mouse input; cursor restored; no image editing",
+  "window_cancel_race_stress_tested": false,
+  "cross_platform_tested": false
+}

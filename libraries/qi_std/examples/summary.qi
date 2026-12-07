@@ -1,0 +1,13 @@
+// Host services supply bounded JSON data as ordinary checked values.
+struct Summary { count: Int
+    total: Int }
+
+fun summarize(values: List<Int>) -> Summary {
+    let total = 0
+    for index in 0..list_length(values) {
+        total = total + list_get(values, index)
+    }
+    return Summary(count: list_length(values), total: total)
+}
+
+fun main() {}

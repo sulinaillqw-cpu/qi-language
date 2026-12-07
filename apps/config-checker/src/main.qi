@@ -1,0 +1,821 @@
+// All product parsing, classification, ordering and JSONL live in Qi.
+// Experimental policy: 64 inputs, 128 rules, 4096 scalar/line,
+// 1000 diagnostics, 1MiB input bytes and 1MiB report bytes.
+struct Arguments {
+    valid: Bool
+    rules_path: String
+    report_path: String
+    inputs: List<String>
+    error: String
+}
+struct Rule {
+    key: String
+    kind: Int
+    required: Bool
+    lower: Int
+    upper: Int
+}
+struct RuleSet {
+    valid: Bool
+    rules: List<Rule>
+    line: Int
+    column: Int
+    error: String
+}
+struct Seen {
+    rule_index: Int
+    line: Int
+    column: Int
+}
+struct ReportBuilder {
+    chunks: List<String>
+    blocks: List<String>
+    small: String
+    small_bytes: Int
+    fill_bytes: Int
+    total_bytes: Int
+    limit: Int
+    valid: Bool
+}
+struct Record {
+    chunks: List<String>
+    bytes: Int
+    valid: Bool
+}
+struct DiagnosticInfo {
+    file: String
+    line: Int
+    column: Int
+    key: String
+    has_key: Bool
+    code: String
+    message: String
+    related_line: Int
+    related_column: Int
+}
+struct CheckState {
+    report: ReportBuilder
+    diagnostics: Int
+    halted: Bool
+    context: ReportContext
+    checkpoint: PartialCheckpoint
+}
+struct ReportContext {
+    file: String
+    next_input: Int
+    requested: Int
+    future_bytes: Int
+    before: Int
+    processed: Int
+    passed: Int
+    failed: Int
+    unreadable: Int
+    not_checked: Int
+    current_unreadable: Bool
+}
+struct PartialCheckpoint {
+    report: ReportBuilder
+    current: Record
+    summary: Record
+    next_input: Int
+    valid: Bool
+}
+struct FileOutcome {
+    state: CheckState
+    status: String
+    diagnostics: Int
+    complete: Bool
+}
+
+fun smaller(a: Int, b: Int) -> Int {
+    if a < b { return a }
+    return b
+}
+fun ascii_space(c: Int) -> Bool {
+    if c == 32 { return true }
+    return c == 9
+}
+fun ascii_digit(c: Int) -> Bool {
+    if c < 48 { return false }
+    return c <= 57
+}
+fun ascii_letter(c: Int) -> Bool {
+    if c >= 65 { if c <= 90 { return true } }
+    if c >= 97 { if c <= 122 { return true } }
+    return false
+}
+fun key_bad_offset(key: String) -> Int {
+    let n = string_length(key)
+    if n == 0 { return 0 }
+    let start = 0
+    while start < n {
+        let end = smaller(n, start + 256)
+        let window = string_slice(key, start, end)
+        let i = 0
+        while i < end - start {
+            let c = string_char_at(window, i)
+            let good = ascii_letter(c)
+            if c == 95 { good = true }
+            if start + i > 0 {
+                if ascii_digit(c) { good = true }
+                if c == 46 { good = true }
+                if c == 45 { good = true }
+            }
+            if good == false { return start + i }
+            i = i + 1
+        }
+        start = end
+    }
+    return -1
+}
+fun trim_left_at(text: String, start: Int, end: Int) -> Int {
+    let i = start
+    while i < end {
+        let next = smaller(end, i + 256)
+        let window = string_slice(text, i, next)
+        let j = 0
+        while j < next - i {
+            if ascii_space(string_char_at(window, j)) == false { return i + j }
+            j = j + 1
+        }
+        i = next
+    }
+    return i
+}
+fun trim_right_at(text: String, start: Int, end: Int) -> Int {
+    let i = end
+    while i > start {
+        let begin = i - 256
+        if begin < start { begin = start }
+        let window = string_slice(text, begin, i)
+        let j = i - begin
+        while j > 0 {
+            if ascii_space(string_char_at(window, j - 1)) == false { return begin + j }
+            j = j - 1
+        }
+        i = begin
+    }
+    return i
+}
+fun ascii_trim(text: String) -> String {
+    let n = string_length(text)
+    let first = trim_left_at(text, 0, n)
+    let last = trim_right_at(text, first, n)
+    return string_slice(text, first, last)
+}
+fun strip_initial_bom(text: String) -> String {
+    let n = string_length(text)
+    if n > 0 {
+        if string_char_at(text, 0) == 65279 { return string_slice(text, 1, n) }
+    }
+    return text
+}
+fun logical_line(text: String, has_lf: Bool) -> String {
+    let n = string_length(text)
+    if has_lf {
+        if n > 0 {
+            if string_char_at(text, n - 1) == 13 { return string_slice(text, 0, n - 1) }
+        }
+    }
+    return text
+}
+fun find_scalar(text: String, scalar: Int, start: Int, end: Int) -> Int {
+    if start == end { return -1 }
+    let separator = string_from_char(scalar)
+    if string_contains(string_slice(text, start, end), separator) == false { return -1 }
+    // The first match stays in [low, high); each search copies a bounded half.
+    let low = start
+    let high = end
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if string_contains(string_slice(text, low, middle), separator) { high = middle } else { low = middle }
+    }
+    return low
+}
+fun integer_grammar(text: String) -> Bool {
+    let n = string_length(text)
+    if n == 0 { return false }
+    let i = 0
+    if string_char_at(text, 0) == 45 { i = 1 }
+    if i == n { return false }
+    while i < n {
+        let end = smaller(n, i + 256)
+        let window = string_slice(text, i, end)
+        let j = 0
+        while j < end - i {
+            if ascii_digit(string_char_at(window, j)) == false { return false }
+            j = j + 1
+        }
+        i = end
+    }
+    return true
+}
+
+fun parse_arguments(args: List<String>) -> Arguments {
+    let rules_path = ""
+    let report_path = ""
+    let inputs = List<String>()
+    let seen_rules = false
+    let seen_report = false
+    let positional = false
+    let error = ""
+    let i = 0
+    let n = list_length(args)
+    while i < n {
+        let arg = list_get(args, i)
+        if positional {
+            inputs = list_append(inputs, arg)
+        } else {
+            if arg == "--" {
+                positional = true
+            } else {
+                if arg == "--rules" {
+                    if seen_rules { error = "duplicate --rules" } else {
+                        if i + 1 >= n { error = "missing --rules path" } else {
+                            i = i + 1
+                            rules_path = list_get(args, i)
+                            seen_rules = true
+                        }
+                    }
+                } else {
+                    if arg == "--report-new" {
+                        if seen_report { error = "duplicate --report-new" } else {
+                            if i + 1 >= n { error = "missing --report-new path" } else {
+                                i = i + 1
+                                report_path = list_get(args, i)
+                                seen_report = true
+                            }
+                        }
+                    } else {
+                        let size = string_length(arg)
+                        let option = false
+                        if size >= 2 { if string_slice(arg, 0, 2) == "--" { option = true } }
+                        if option { error = "unknown application option" } else { inputs = list_append(inputs, arg) }
+                    }
+                }
+            }
+        }
+        if error != "" { break }
+        if list_length(inputs) > 64 { error = "input request limit exceeded" }
+        if error != "" { break }
+        i = i + 1
+    }
+    if seen_rules == false { error = "--rules is required" }
+    if seen_report == false { error = "--report-new is required" }
+    if rules_path == "" { error = "rules path must not be empty" }
+    if report_path == "" { error = "report path must not be empty" }
+    if list_length(inputs) == 0 { error = "at least one input is required" }
+    return Arguments(valid: error == "", rules_path: rules_path, report_path: report_path, inputs: inputs, error: error)
+}
+fun rule_failure(rules: List<Rule>, line: Int, column: Int, message: String) -> RuleSet {
+    return RuleSet(valid: false, rules: rules, line: line, column: column, error: message)
+}
+fun find_rule(rules: List<Rule>, key: String) -> Int {
+    let i = 0
+    let n = list_length(rules)
+    while i < n {
+        if list_get(rules, i).key == key { return i }
+        i = i + 1
+    }
+    return -1
+}
+fun parse_rules(text: String) -> RuleSet {
+    let rules = List<Rule>()
+    let lines = string_split(strip_initial_bom(text), "\n")
+    let count = list_length(lines)
+    let header = 0
+    let i = 0
+    while i < count {
+        let line = logical_line(list_get(lines, i), i + 1 < count)
+        let width = string_length(line)
+        if width > 4096 { return rule_failure(rules, i + 1, 4097, "rule line exceeds scalar limit") }
+        let cr = find_scalar(line, 13, 0, width)
+        if cr >= 0 { return rule_failure(rules, i + 1, cr + 1, "bare CR in rules") }
+        let first = trim_left_at(line, 0, width)
+        if first < width {
+            if string_char_at(line, first) != 35 {
+                let clean = ascii_trim(line)
+                if header == 0 {
+                    if clean != "rules 1" { return rule_failure(rules, i + 1, first + 1, "expected rules 1 header") }
+                    header = 1
+                } else {
+                    if header == 1 {
+                        if clean != "unknown error" { return rule_failure(rules, i + 1, first + 1, "expected unknown error policy") }
+                        header = 2
+                    } else {
+                        if list_length(rules) >= 128 { return rule_failure(rules, i + 1, first + 1, "rule count limit exceeded") }
+                        let columns = string_split(line, "|")
+                        if list_length(columns) != 5 { return rule_failure(rules, i + 1, first + 1, "rule requires five columns") }
+                        let key = ascii_trim(list_get(columns, 0))
+                        let name = ascii_trim(list_get(columns, 1))
+                        let presence = ascii_trim(list_get(columns, 2))
+                        let low_text = ascii_trim(list_get(columns, 3))
+                        let high_text = ascii_trim(list_get(columns, 4))
+                        if key_bad_offset(key) >= 0 { return rule_failure(rules, i + 1, first + 1, "invalid rule key") }
+                        if find_rule(rules, key) >= 0 { return rule_failure(rules, i + 1, first + 1, "duplicate rule key") }
+                        let required = false
+                        if presence == "required" { required = true } else {
+                            if presence != "optional" { return rule_failure(rules, i + 1, first + 1, "invalid rule presence") }
+                        }
+                        let kind = -1
+                        if name == "String" { kind = 0 }
+                        if name == "Bool" { kind = 1 }
+                        if name == "Int" { kind = 2 }
+                        if kind < 0 { return rule_failure(rules, i + 1, first + 1, "invalid rule type") }
+                        let lower = 0
+                        let upper = 0
+                        if kind == 1 {
+                            if low_text != "-" { return rule_failure(rules, i + 1, first + 1, "Bool bounds must be dashes") }
+                            if high_text != "-" { return rule_failure(rules, i + 1, first + 1, "Bool bounds must be dashes") }
+                        } else {
+                            if integer_grammar(low_text) == false { return rule_failure(rules, i + 1, first + 1, "invalid rule lower bound") }
+                            if integer_grammar(high_text) == false { return rule_failure(rules, i + 1, first + 1, "invalid rule upper bound") }
+                            let low_result = int_from_string(low_text)
+                            let high_result = int_from_string(high_text)
+                            if result_is_ok_int(low_result) == false { return rule_failure(rules, i + 1, first + 1, "rule lower bound outside i64") }
+                            if result_is_ok_int(high_result) == false { return rule_failure(rules, i + 1, first + 1, "rule upper bound outside i64") }
+                            lower = result_unwrap_or_int(low_result, 0)
+                            upper = result_unwrap_or_int(high_result, 0)
+                            if kind == 0 {
+                                if lower < 0 { return rule_failure(rules, i + 1, first + 1, "String lower bound is negative") }
+                                if upper < 0 { return rule_failure(rules, i + 1, first + 1, "String upper bound is negative") }
+                            }
+                            if lower > upper { return rule_failure(rules, i + 1, first + 1, "rule lower bound exceeds upper bound") }
+                        }
+                        rules = list_append(rules, Rule(key: key, kind: kind, required: required, lower: lower, upper: upper))
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    if header != 2 { return rule_failure(rules, 1, 1, "missing rule headers") }
+    return RuleSet(valid: true, rules: rules, line: 0, column: 0, error: "")
+}
+
+// Reusable UTF-8 packer. It accepts fragments of a record without requiring
+// that record to fit one String. Non-final chunks have at least 65533 bytes.
+// Small strings stay <=1024B; completed blocks are joined with a balanced tree.
+fun report_new(limit: Int) -> ReportBuilder {
+    return ReportBuilder(chunks: List<String>(), blocks: List<String>(), small: "", small_bytes: 0, fill_bytes: 0, total_bytes: 0, limit: limit, valid: true)
+}
+fun join_blocks(blocks: List<String>, start: Int, end: Int) -> String {
+    if end == start { return "" }
+    if end - start == 1 { return list_get(blocks, start) }
+    let middle = start + (end - start) / 2
+    return string_concat(join_blocks(blocks, start, middle), join_blocks(blocks, middle, end))
+}
+fun prefix_that_fits(text: String, start: Int, end: Int, bytes: Int) -> Int {
+    let low = start
+    let high = end
+    while low < high {
+        let middle = low + (high - low + 1) / 2
+        if string_utf8_length(string_slice(text, start, middle)) <= bytes { low = middle } else { high = middle - 1 }
+    }
+    return low
+}
+fun report_put(builder: ReportBuilder, text: String) -> ReportBuilder {
+    if builder.valid == false { return builder }
+    let added = string_utf8_length(text)
+    if added > builder.limit - builder.total_bytes {
+        return ReportBuilder(chunks: builder.chunks, blocks: builder.blocks, small: builder.small, small_bytes: builder.small_bytes, fill_bytes: builder.fill_bytes, total_bytes: builder.total_bytes, limit: builder.limit, valid: false)
+    }
+    let chunks = builder.chunks
+    let blocks = builder.blocks
+    let small = builder.small
+    let small_bytes = builder.small_bytes
+    let fill = builder.fill_bytes
+    let total = builder.total_bytes
+    let start = 0
+    let n = string_length(text)
+    while start < n {
+        let available = smaller(1024 - small_bytes, 65536 - fill)
+        // Restrict binary search to at most 1024 scalars; do not allocate an
+        // entire long suffix merely to decide the next bounded piece.
+        let end = prefix_that_fits(text, start, smaller(n, start + available), available)
+        if end == start {
+            let next = string_slice(text, start, start + 1)
+            if string_utf8_length(next) > 65536 - fill {
+                if small_bytes > 0 { blocks = list_append(blocks, small) }
+                let chunk = join_blocks(blocks, 0, list_length(blocks))
+                chunks = list_append(chunks, chunk)
+                blocks = List<String>()
+                small = ""
+                small_bytes = 0
+                fill = 0
+            } else {
+                if small_bytes > 0 { blocks = list_append(blocks, small) }
+                small = ""
+                small_bytes = 0
+            }
+        } else {
+            let piece = string_slice(text, start, end)
+            let bytes = string_utf8_length(piece)
+            small = string_concat(small, piece)
+            small_bytes = small_bytes + bytes
+            fill = fill + bytes
+            total = total + bytes
+            start = end
+        }
+    }
+    return ReportBuilder(chunks: chunks, blocks: blocks, small: small, small_bytes: small_bytes, fill_bytes: fill, total_bytes: total, limit: builder.limit, valid: true)
+}
+fun report_finish(builder: ReportBuilder) -> ReportBuilder {
+    let chunks = builder.chunks
+    if builder.fill_bytes > 0 {
+        let blocks = builder.blocks
+        if builder.small_bytes > 0 { blocks = list_append(blocks, builder.small) }
+        chunks = list_append(chunks, join_blocks(blocks, 0, list_length(blocks)))
+    }
+    return ReportBuilder(chunks: chunks, blocks: List<String>(), small: "", small_bytes: 0, fill_bytes: 0, total_bytes: builder.total_bytes, limit: builder.limit, valid: builder.valid)
+}
+fun json_quote(builder: ReportBuilder, text: String) -> ReportBuilder {
+    let out = report_put(builder, "\"")
+    let n = string_length(text)
+    let start = 0
+    while start < n {
+        let end = smaller(n, start + 256)
+        let window = string_slice(text, start, end)
+        let width = end - start
+        let run = 0
+        let i = 0
+        while i < width {
+            let c = string_char_at(window, i)
+            let escape = ""
+            if c == 34 { escape = "\\\"" }
+            if c == 92 { escape = "\\\\" }
+            if c < 32 {
+                let hex = "0123456789abcdef"
+                escape = "\\u00" + string_from_char(string_char_at(hex, c / 16)) + string_from_char(string_char_at(hex, c - (c / 16) * 16))
+            }
+            if escape != "" {
+                if run < i { out = report_put(out, string_slice(window, run, i)) }
+                out = report_put(out, escape)
+                run = i + 1
+            }
+            i = i + 1
+        }
+        if run < width { out = report_put(out, string_slice(window, run, width)) }
+        start = end
+    }
+    return report_put(out, "\"")
+}
+fun json_size(text: String) -> Int {
+    let n = string_length(text)
+    let total = string_utf8_length(text) + 2
+    let start = 0
+    while start < n {
+        let end = smaller(n, start + 256)
+        let window = string_slice(text, start, end)
+        let i = 0
+        while i < end - start {
+            let c = string_char_at(window, i)
+            if c < 32 { total = total + 5 } else {
+                if c == 34 { total = total + 1 }
+                if c == 92 { total = total + 1 }
+            }
+            i = i + 1
+        }
+        start = end
+    }
+    return total
+}
+fun finish_record(builder: ReportBuilder) -> Record {
+    let complete = report_finish(report_put(builder, "\n"))
+    return Record(chunks: complete.chunks, bytes: complete.total_bytes, valid: complete.valid)
+}
+fun header_record() -> Record {
+    return finish_record(report_put(report_new(1048576), "{\"record\":\"header\",\"schema\":\"qi-config-check-report-candidate-1\"}"))
+}
+fun diagnostic_record(info: DiagnosticInfo) -> Record {
+    let b = report_put(report_new(1048576), "{\"record\":\"diagnostic\",\"file\":")
+    b = json_quote(b, info.file)
+    b = report_put(b, ",\"line\":")
+    if info.line == 0 { b = report_put(b, "null") } else { b = report_put(b, int_to_string(info.line)) }
+    b = report_put(b, ",\"column\":")
+    if info.column == 0 { b = report_put(b, "null") } else { b = report_put(b, int_to_string(info.column)) }
+    b = report_put(b, ",\"key\":")
+    if info.has_key { b = json_quote(b, info.key) } else { b = report_put(b, "null") }
+    b = report_put(b, ",\"code\":")
+    b = json_quote(b, info.code)
+    if info.related_line > 0 {
+        b = report_put(b, ",\"related_line\":" + int_to_string(info.related_line) + ",\"related_column\":" + int_to_string(info.related_column))
+    }
+    b = report_put(b, ",\"message\":")
+    b = json_quote(b, info.message)
+    return finish_record(report_put(b, "}"))
+}
+fun file_record(file: String, status: String, diagnostics: Int) -> Record {
+    let b = report_put(report_new(1048576), "{\"record\":\"file_result\",\"file\":")
+    b = json_quote(b, file)
+    b = report_put(b, ",\"status\":")
+    b = json_quote(b, status)
+    return finish_record(report_put(b, ",\"diagnostics\":" + int_to_string(diagnostics) + "}"))
+}
+fun summary_record(status: String, requested: Int, processed: Int, passed: Int, failed: Int, unreadable: Int, not_checked: Int, diagnostics: Int) -> Record {
+    let b = report_put(report_new(1048576), "{\"record\":\"summary\",\"status\":")
+    b = json_quote(b, status)
+    b = report_put(b, ",\"complete\":")
+    if status == "partial" { b = report_put(b, "false") } else { b = report_put(b, "true") }
+    b = report_put(b, ",\"files_requested\":" + int_to_string(requested))
+    b = report_put(b, ",\"files_processed\":" + int_to_string(processed))
+    b = report_put(b, ",\"files_passed\":" + int_to_string(passed))
+    b = report_put(b, ",\"files_failed\":" + int_to_string(failed))
+    b = report_put(b, ",\"files_unreadable\":" + int_to_string(unreadable))
+    b = report_put(b, ",\"files_not_checked\":" + int_to_string(not_checked))
+    return finish_record(report_put(b, ",\"diagnostics\":" + int_to_string(diagnostics) + "}"))
+}
+fun append_record(builder: ReportBuilder, record: Record) -> ReportBuilder {
+    if record.valid == false {
+        return ReportBuilder(chunks: builder.chunks, blocks: builder.blocks, small: builder.small, small_bytes: builder.small_bytes, fill_bytes: builder.fill_bytes, total_bytes: builder.total_bytes, limit: builder.limit, valid: false)
+    }
+    let out = builder
+    let i = 0
+    let n = list_length(record.chunks)
+    while i < n { out = report_put(out, list_get(record.chunks, i))
+        i = i + 1 }
+    return out
+}
+fun with_report(state: CheckState, report: ReportBuilder) -> CheckState {
+    let halted = state.halted
+    if report.valid == false { halted = true }
+    return CheckState(report: report, diagnostics: state.diagnostics, halted: halted, context: state.context, checkpoint: state.checkpoint)
+}
+fun halt_state(state: CheckState) -> CheckState {
+    return CheckState(report: state.report, diagnostics: state.diagnostics, halted: true, context: state.context, checkpoint: state.checkpoint)
+}
+// Keep an exact, independently publishable partial prefix while the candidate
+// may still finish completely. A later limit can roll back across file results.
+fun remember_partial(state: CheckState) -> CheckState {
+    let c = state.context
+    let status = "not_checked"
+    let unreadable = c.unreadable
+    let not_checked = c.not_checked + c.requested - c.next_input
+    if c.current_unreadable { status = "unreadable"
+        unreadable = unreadable + 1
+    } else { not_checked = not_checked + 1 }
+    let current = file_record(c.file, status, state.diagnostics - c.before)
+    let summary = summary_record("partial", c.requested, c.processed, c.passed, c.failed, unreadable, not_checked, state.diagnostics)
+    let checkpoint = state.checkpoint
+    if state.report.total_bytes + current.bytes + c.future_bytes + summary.bytes <= 1048576 {
+        checkpoint = PartialCheckpoint(report: state.report, current: current, summary: summary, next_input: c.next_input, valid: true)
+    }
+    return CheckState(report: state.report, diagnostics: state.diagnostics, halted: state.halted, context: state.context, checkpoint: checkpoint)
+}
+fun partial_report(checkpoint: PartialCheckpoint, inputs: List<String>) -> ReportBuilder {
+    let report = append_record(checkpoint.report, checkpoint.current)
+    let i = checkpoint.next_input
+    while i < list_length(inputs) {
+        report = append_record(report, file_record(list_get(inputs, i), "not_checked", 0))
+        i = i + 1
+    }
+    return report_finish(append_record(report, checkpoint.summary))
+}
+fun emit_diagnostic(state: CheckState, info: DiagnosticInfo) -> CheckState {
+    if state.halted { return state }
+    if state.diagnostics >= 1000 { return halt_state(state) }
+    let record = diagnostic_record(info)
+    if record.valid == false { return halt_state(state) }
+    if record.bytes > 1048576 - state.report.total_bytes { return halt_state(state) }
+    return remember_partial(CheckState(report: append_record(state.report, record), diagnostics: state.diagnostics + 1, halted: false, context: state.context, checkpoint: state.checkpoint))
+}
+fun problem(file: String, line: Int, column: Int, key: String, has_key: Bool, code: String, message: String) -> DiagnosticInfo {
+    return DiagnosticInfo(file: file, line: line, column: column, key: key, has_key: has_key, code: code, message: message, related_line: 0, related_column: 0)
+}
+fun first_seen(seen: List<Seen>, rule_index: Int) -> Int {
+    let i = 0
+    let n = list_length(seen)
+    while i < n {
+        if list_get(seen, i).rule_index == rule_index { return i }
+        i = i + 1
+    }
+    return -1
+}
+fun validate_value(state: CheckState, rule: Rule, file: String, line: Int, column: Int, value: String) -> CheckState {
+    if rule.kind == 0 {
+        let length = string_length(value)
+        let invalid = length < rule.lower
+        if length > rule.upper { invalid = true }
+        if invalid { return emit_diagnostic(state, problem(file, line, column, rule.key, true, "KV_STRING_LENGTH", "字符串长度不符合规则")) }
+    }
+    if rule.kind == 1 {
+        if value != "true" { if value != "false" { return emit_diagnostic(state, problem(file, line, column, rule.key, true, "KV_BOOL_TYPE", "布尔值必须为true或false")) } }
+    }
+    if rule.kind == 2 {
+        if integer_grammar(value) == false { return emit_diagnostic(state, problem(file, line, column, rule.key, true, "KV_INT_SYNTAX", "整数格式不符合规则")) }
+        let parsed = int_from_string(value)
+        if result_is_ok_int(parsed) == false { return emit_diagnostic(state, problem(file, line, column, rule.key, true, "KV_INT_OVERFLOW", "整数超出i64表示范围")) }
+        let number = result_unwrap_or_int(parsed, 0)
+        let invalid = number < rule.lower
+        if number > rule.upper { invalid = true }
+        if invalid { return emit_diagnostic(state, problem(file, line, column, rule.key, true, "KV_INT_RANGE", "整数超出规则范围")) }
+    }
+    return state
+}
+fun check_file(initial: CheckState, rules: List<Rule>, file: String, text: String) -> FileOutcome {
+    let state = initial
+    let seen = List<Seen>()
+    let lines = string_split(strip_initial_bom(text), "\n")
+    let count = list_length(lines)
+    let i = 0
+    while i < count {
+        let line = logical_line(list_get(lines, i), i + 1 < count)
+        let n = string_length(line)
+        if n > 4096 {
+            state = emit_diagnostic(state, problem(file, i + 1, 4097, "", false, "KV_LINE_TOO_LONG", "行超过Unicode scalar上限"))
+            state = halt_state(state)
+            break
+        }
+        let cr = find_scalar(line, 13, 0, n)
+        if cr >= 0 {
+            state = emit_diagnostic(state, problem(file, i + 1, cr + 1, "", false, "KV_BARE_CR", "不接受裸CR"))
+        } else {
+            let first = trim_left_at(line, 0, n)
+            if first < n {
+                if string_char_at(line, first) != 35 {
+                    let equal = find_scalar(line, 61, first, n)
+                    if equal < 0 {
+                        state = emit_diagnostic(state, problem(file, i + 1, first + 1, "", false, "KV_SYNTAX", "配置行缺少等号"))
+                    } else {
+                        let key_end = trim_right_at(line, first, equal)
+                        let key = string_slice(line, first, key_end)
+                        let bad = key_bad_offset(key)
+                        if bad >= 0 {
+                            state = emit_diagnostic(state, problem(file, i + 1, first + bad + 1, "", false, "KV_INVALID_KEY", "配置键不合法"))
+                        } else {
+                            let rule_index = find_rule(rules, key)
+                            if rule_index < 0 {
+                                state = emit_diagnostic(state, problem(file, i + 1, first + 1, key, true, "KV_UNKNOWN_KEY", "规则未声明此键"))
+                            } else {
+                                let old = first_seen(seen, rule_index)
+                                if old >= 0 {
+                                    let related = list_get(seen, old)
+                                    let info = DiagnosticInfo(file: file, line: i + 1, column: first + 1, key: key, has_key: true, code: "KV_DUPLICATE_KEY", message: "键重复出现", related_line: related.line, related_column: related.column)
+                                    state = emit_diagnostic(state, info)
+                                } else {
+                                    seen = list_append(seen, Seen(rule_index: rule_index, line: i + 1, column: first + 1))
+                                    let value_start = trim_left_at(line, equal + 1, n)
+                                    let value_end = trim_right_at(line, value_start, n)
+                                    let value = string_slice(line, value_start, value_end)
+                                    state = validate_value(state, list_get(rules, rule_index), file, i + 1, value_start + 1, value)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if state.halted { break }
+        i = i + 1
+    }
+    if state.halted == false {
+        let r = 0
+        let total_rules = list_length(rules)
+        while r < total_rules {
+            let rule = list_get(rules, r)
+            if rule.required {
+                if first_seen(seen, r) < 0 { state = emit_diagnostic(state, problem(file, 0, 0, rule.key, true, "KV_MISSING_KEY", "缺少必需键")) }
+            }
+            if state.halted { break }
+            r = r + 1
+        }
+    }
+    let diagnostics = state.diagnostics - initial.diagnostics
+    let status = "passed"
+    if diagnostics > 0 { status = "failed" }
+    if state.halted { status = "not_checked" }
+    return FileOutcome(state: state, status: status, diagnostics: diagnostics, complete: state.halted == false)
+}
+fun io_category(error: IoError) -> String {
+    match error {
+        IoError::NotFound(_) => { return "KV_IO_NOT_FOUND" }
+        IoError::Denied(_) => { return "KV_IO_DENIED" }
+        IoError::InvalidPath(_) => { return "KV_IO_INVALID_PATH" }
+        IoError::UnsupportedPath(_) => { return "KV_IO_UNSUPPORTED_PATH" }
+        IoError::NotRegularFile(_) => { return "KV_IO_NOT_REGULAR_FILE" }
+        IoError::Changed(_) => { return "KV_IO_CHANGED" }
+        IoError::InvalidUtf8(_, _) => { return "KV_IO_INVALID_UTF8" }
+        IoError::TooLarge(_) => { return "KV_IO_TOO_LARGE" }
+        IoError::IoFailure(_, _) => { return "KV_IO_FAILURE" }
+    }
+}
+fun output_category(error: OutputError) -> String {
+    match error {
+        OutputError::ParentNotFound(_) => { return "ParentNotFound" }
+        OutputError::Denied(_) => { return "Denied" }
+        OutputError::InvalidPath(_) => { return "InvalidPath" }
+        OutputError::UnsupportedPath(_) => { return "UnsupportedPath" }
+        OutputError::NotDirectory(_) => { return "NotDirectory" }
+        OutputError::AlreadyExists(_) => { return "AlreadyExists" }
+        OutputError::ProtectedPath(_) => { return "ProtectedPath" }
+        OutputError::Changed(_) => { return "Changed" }
+        OutputError::IoFailure(_, _) => { return "IoFailure" }
+    }
+}
+fun no_report(message: String) -> AppResult {
+    return AppResult(exit_code: 2, stdout: "", stderr: message + "\n", output: OutputPlan::None)
+}
+fun app_main(args: List<String>) -> AppResult {
+    let options = parse_arguments(args)
+    if options.valid == false { return no_report("usage: " + options.error) }
+    let protected_paths = list_append(List<String>(), options.rules_path)
+    let requested = list_length(options.inputs)
+    let i = 0
+    let future_bytes = 0
+    while i < requested {
+        let path = list_get(options.inputs, i)
+        protected_paths = list_append(protected_paths, path)
+        future_bytes = future_bytes + file_record(path, "not_checked", 0).bytes
+        i = i + 1
+    }
+    let empty_summary = summary_record("partial", requested, 0, 0, 0, 0, requested, 0)
+    let report = append_record(report_new(1048576), header_record())
+    if report.total_bytes + future_bytes + empty_summary.bytes > 1048576 { return no_report("report capacity cannot hold required file results") }
+    match sys_preflight_new_utf8(options.report_path, protected_paths) {
+        OutputPreflight::Clear => {}
+        OutputPreflight::Err(error) => { return no_report("output preflight failed: " + output_category(error)) }
+    }
+    let rule_set = RuleSet(valid: false, rules: List<Rule>(), line: 0, column: 0, error: "rules not read")
+    match sys_read_utf8(options.rules_path) {
+        ReadText::Ok(text) => { rule_set = parse_rules(text) }
+        ReadText::Err(error) => { return no_report("rules read failed: " + io_category(error)) }
+    }
+    if rule_set.valid == false {
+        return no_report("invalid rules at " + options.rules_path + ":" + int_to_string(rule_set.line) + ":" + int_to_string(rule_set.column) + ": " + rule_set.error)
+    }
+    let empty_record = Record(chunks: List<String>(), bytes: 0, valid: true)
+    let checkpoint = PartialCheckpoint(report: report, current: empty_record, summary: empty_summary, next_input: 0, valid: true)
+    let initial_context = ReportContext(file: "", next_input: 0, requested: requested, future_bytes: future_bytes, before: 0, processed: 0, passed: 0, failed: 0, unreadable: 0, not_checked: 0, current_unreadable: false)
+    let state = CheckState(report: report, diagnostics: 0, halted: false, context: initial_context, checkpoint: checkpoint)
+    let processed = 0
+    let passed = 0
+    let failed = 0
+    let unreadable = 0
+    let not_checked = 0
+    let input_bytes = 0
+    i = 0
+    while i < requested {
+        let path = list_get(options.inputs, i)
+        let status = "not_checked"
+        let before = state.diagnostics
+        future_bytes = future_bytes - file_record(path, "not_checked", 0).bytes
+        let context = ReportContext(file: path, next_input: i + 1, requested: requested, future_bytes: future_bytes, before: before, processed: processed, passed: passed, failed: failed, unreadable: unreadable, not_checked: not_checked, current_unreadable: false)
+        state = CheckState(report: state.report, diagnostics: state.diagnostics, halted: state.halted, context: context, checkpoint: state.checkpoint)
+        if state.halted == false { state = remember_partial(state) }
+        if state.halted { not_checked = not_checked + 1 } else {
+            match sys_read_utf8(path) {
+                ReadText::Err(error) => {
+                    let error_context = ReportContext(file: path, next_input: i + 1, requested: requested, future_bytes: future_bytes, before: before, processed: processed, passed: passed, failed: failed, unreadable: unreadable, not_checked: not_checked, current_unreadable: true)
+                    state = CheckState(report: state.report, diagnostics: state.diagnostics, halted: state.halted, context: error_context, checkpoint: state.checkpoint)
+                    state = remember_partial(state)
+                    unreadable = unreadable + 1
+                    status = "unreadable"
+                    state = emit_diagnostic(state, problem(path, 0, 0, "", false, io_category(error), "无法完整读取输入文件"))
+                }
+                ReadText::Ok(text) => {
+                    let bytes = string_utf8_length(text)
+                    if bytes > 1048576 - input_bytes {
+                        state = halt_state(state)
+                        not_checked = not_checked + 1
+                    } else {
+                        input_bytes = input_bytes + bytes
+                        let outcome = check_file(state, rule_set.rules, path, text)
+                        state = outcome.state
+                        status = outcome.status
+                        if outcome.complete {
+                            processed = processed + 1
+                            if status == "passed" { passed = passed + 1 } else { failed = failed + 1 }
+                        } else { not_checked = not_checked + 1 }
+                    }
+                }
+            }
+        }
+        let result = file_record(path, status, state.diagnostics - before)
+        let next_report = append_record(state.report, result)
+        state = with_report(state, next_report)
+        i = i + 1
+    }
+    let status = "passed"
+    let exit_code = 0
+    if failed > 0 { status = "failed"
+        exit_code = 1 }
+    if unreadable > 0 { status = "partial"
+        exit_code = 2 }
+    if not_checked > 0 { status = "partial"
+        exit_code = 2 }
+    if state.halted { status = "partial"
+        exit_code = 2 }
+    let final_report = append_record(state.report, summary_record(status, requested, processed, passed, failed, unreadable, not_checked, state.diagnostics))
+    let finished = report_finish(final_report)
+    if finished.valid == false {
+        if state.checkpoint.valid == false { return no_report("report capacity exceeded before complete JSONL publication") }
+        finished = partial_report(state.checkpoint, options.inputs)
+        status = "partial"
+        exit_code = 2
+        state = halt_state(state)
+    }
+    if finished.valid == false { return no_report("report capacity exceeded before complete JSONL publication") }
+    let stderr = ""
+    if state.halted { stderr = "partial: application limit reached\n" }
+    return AppResult(exit_code: exit_code, stdout: status + ": report saved to " + options.report_path + "\n", stderr: stderr, output: OutputPlan::NewUtf8(options.report_path, finished.chunks, protected_paths))
+}

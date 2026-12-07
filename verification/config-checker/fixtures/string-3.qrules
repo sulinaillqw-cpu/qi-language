@@ -1,0 +1,5 @@
+rules 1
+unknown error
+app_name | String | required | 0 | 3
+enabled | Bool | optional | - | -
+retries | Int | optional | 0 | 10

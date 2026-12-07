@@ -23,6 +23,7 @@ pub struct LexError {
 /// Token kinds produced for qi v0.3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
+    Float(String),
     /// Identifier or contextual keyword spelled as a word.
     Ident(String),
     /// Decimal integer literal. `overflow_min` marks the one out-of-range
@@ -49,6 +50,12 @@ pub enum TokenKind {
     Comma,
     /// `:`
     Colon,
+    /// `::`
+    ColonColon,
+    /// `.`
+    Dot,
+    /// `=>`
+    FatArrow,
     /// `->`
     Arrow,
     /// `..` range separator in `for i in a..b`
@@ -73,10 +80,21 @@ pub enum TokenKind {
     EqEq,
     /// `!=`
     BangEq,
+    /// `!`
+    Bang,
+    /// `&&`
+    AndAnd,
+    /// `||`
+    OrOr,
     /// `=`
     Eq,
     /// `fun`
     KwFun,
+    KwModule,
+    KwImport,
+    KwStruct,
+    KwEnum,
+    KwMatch,
     /// `let`
     KwLet,
     /// `return`
@@ -123,6 +141,14 @@ pub fn lex_error_diagnostic(error: &LexError) -> Diagnostic {
 /// Tokenizes one source file. Comments (`//`) and whitespace between tokens
 /// are skipped; every line break becomes one [`TokenKind::Newline`].
 pub fn lex(source_id: SourceId, text: &str) -> Result<Vec<Token>, LexError> {
+    lex_observed(source_id, text, None)
+}
+
+pub(crate) fn lex_observed(
+    source_id: SourceId,
+    text: &str,
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<Vec<Token>, LexError> {
     let mut tokens = Vec::new();
     let bytes = text.as_bytes();
     let mut index = 0usize;
@@ -130,6 +156,7 @@ pub fn lex(source_id: SourceId, text: &str) -> Result<Vec<Token>, LexError> {
     // Scan loop: whitespace and comments fall through, everything else is
     // matched longest-first so `==` wins over `=` and `->` wins over `-`.
     while index < bytes.len() {
+        observe_scan(observe, source_id, index, 1)?;
         let start = index;
         let byte = bytes[index];
 
@@ -148,36 +175,124 @@ pub fn lex(source_id: SourceId, text: &str) -> Result<Vec<Token>, LexError> {
                 // Comment: consume up to but not including the line break so
                 // the newline still separates statements.
                 while index < bytes.len() && bytes[index] != b'\n' {
+                    observe_scan(observe, source_id, index, 1)?;
                     index += 1;
                 }
             }
-            b'(' => push(&mut tokens, TokenKind::LParen, source_id, start, &mut index, 1),
-            b')' => push(&mut tokens, TokenKind::RParen, source_id, start, &mut index, 1),
-            b'{' => push(&mut tokens, TokenKind::LBrace, source_id, start, &mut index, 1),
-            b'}' => push(&mut tokens, TokenKind::RBrace, source_id, start, &mut index, 1),
-            b',' => push(&mut tokens, TokenKind::Comma, source_id, start, &mut index, 1),
-            b':' => push(&mut tokens, TokenKind::Colon, source_id, start, &mut index, 1),
+            b'(' => push(
+                &mut tokens,
+                TokenKind::LParen,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
+            b')' => push(
+                &mut tokens,
+                TokenKind::RParen,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
+            b'{' => push(
+                &mut tokens,
+                TokenKind::LBrace,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
+            b'}' => push(
+                &mut tokens,
+                TokenKind::RBrace,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
+            b',' => push(
+                &mut tokens,
+                TokenKind::Comma,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
+            b':' => {
+                let double = bytes.get(index + 1) == Some(&b':');
+                push(
+                    &mut tokens,
+                    if double {
+                        TokenKind::ColonColon
+                    } else {
+                        TokenKind::Colon
+                    },
+                    source_id,
+                    start,
+                    &mut index,
+                    if double { 2 } else { 1 },
+                );
+            }
             b'.' => {
                 if index + 1 < bytes.len() && bytes[index + 1] == b'.' {
-                    push(&mut tokens, TokenKind::DotDot, source_id, start, &mut index, 2);
+                    push(
+                        &mut tokens,
+                        TokenKind::DotDot,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
                 } else {
-                    return Err(LexError {
-                        code: "QI3001",
-                        message: "unexpected `.`; qi has no floats (did you mean `..`?)".into(),
-                        span: Span::new(source_id, start as u32, (start + 1) as u32),
-                    });
+                    push(&mut tokens, TokenKind::Dot, source_id, start, &mut index, 1);
                 }
             }
-            b'+' => push(&mut tokens, TokenKind::Plus, source_id, start, &mut index, 1),
-            b'*' => push(&mut tokens, TokenKind::Star, source_id, start, &mut index, 1),
+            b'+' => push(
+                &mut tokens,
+                TokenKind::Plus,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
+            b'*' => push(
+                &mut tokens,
+                TokenKind::Star,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
             b'-' => {
                 if index + 1 < bytes.len() && bytes[index + 1] == b'>' {
-                    push(&mut tokens, TokenKind::Arrow, source_id, start, &mut index, 2);
+                    push(
+                        &mut tokens,
+                        TokenKind::Arrow,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
                 } else {
-                    push(&mut tokens, TokenKind::Minus, source_id, start, &mut index, 1);
+                    push(
+                        &mut tokens,
+                        TokenKind::Minus,
+                        source_id,
+                        start,
+                        &mut index,
+                        1,
+                    );
                 }
             }
-            b'/' => push(&mut tokens, TokenKind::Slash, source_id, start, &mut index, 1),
+            b'/' => push(
+                &mut tokens,
+                TokenKind::Slash,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
             b'<' => {
                 if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
                     push(&mut tokens, TokenKind::Le, source_id, start, &mut index, 2);
@@ -193,48 +308,125 @@ pub fn lex(source_id: SourceId, text: &str) -> Result<Vec<Token>, LexError> {
                 }
             }
             b'=' => {
-                if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
-                    push(&mut tokens, TokenKind::EqEq, source_id, start, &mut index, 2);
+                if bytes.get(index + 1) == Some(&b'>') {
+                    push(
+                        &mut tokens,
+                        TokenKind::FatArrow,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
+                } else if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
+                    push(
+                        &mut tokens,
+                        TokenKind::EqEq,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
                 } else {
                     push(&mut tokens, TokenKind::Eq, source_id, start, &mut index, 1);
                 }
             }
             b'!' => {
                 if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
-                    push(&mut tokens, TokenKind::BangEq, source_id, start, &mut index, 2);
+                    push(
+                        &mut tokens,
+                        TokenKind::BangEq,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
                 } else {
-                    return Err(LexError {
-                        code: "QI3001",
-                        message: "unexpected character `!`; only `!=` is valid in qi".into(),
-                        span: Span::new(source_id, start as u32, (start + 1) as u32),
-                    });
+                    push(
+                        &mut tokens,
+                        TokenKind::Bang,
+                        source_id,
+                        start,
+                        &mut index,
+                        1,
+                    );
                 }
             }
+            b'&' if bytes.get(index + 1) == Some(&b'&') => {
+                push(
+                    &mut tokens,
+                    TokenKind::AndAnd,
+                    source_id,
+                    start,
+                    &mut index,
+                    2,
+                );
+            }
+            b'|' if bytes.get(index + 1) == Some(&b'|') => {
+                push(
+                    &mut tokens,
+                    TokenKind::OrOr,
+                    source_id,
+                    start,
+                    &mut index,
+                    2,
+                );
+            }
             b'"' => {
-                let (token, next_index) = lex_string(source_id, text, start)?;
+                let (token, next_index) = lex_string(source_id, text, start, observe)?;
                 index = next_index;
                 tokens.push(token);
             }
             b'0'..=b'9' => {
-                let mut value: u64 = 0;
                 while index < bytes.len() && bytes[index].is_ascii_digit() {
-                    // Keep the magnitude in u64 so the single legal overflow
-                    // value `i64::MIN`'s magnitude survives for the parser.
-                    value = match value
-                        .checked_mul(10)
-                        .and_then(|shifted| shifted.checked_add((bytes[index] - b'0') as u64))
-                    {
-                        Some(next) => next,
-                        None => {
-                            return Err(LexError {
-                                code: "QI3001",
-                                message: "integer literal is too large for qi Int".into(),
-                                span: Span::new(source_id, start as u32, index as u32),
-                            });
-                        }
-                    };
+                    observe_scan(observe, source_id, index, 1)?;
                     index += 1;
                 }
+                let mut floating = false;
+                if bytes.get(index) == Some(&b'.')
+                    && bytes.get(index + 1).is_some_and(u8::is_ascii_digit)
+                {
+                    floating = true;
+                    index += 1;
+                    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                        observe_scan(observe, source_id, index, 1)?;
+                        index += 1;
+                    }
+                }
+                if matches!(bytes.get(index), Some(b'e' | b'E')) {
+                    floating = true;
+                    index += 1;
+                    if matches!(bytes.get(index), Some(b'+' | b'-')) {
+                        index += 1;
+                    }
+                    let first = index;
+                    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                        observe_scan(observe, source_id, index, 1)?;
+                        index += 1;
+                    }
+                    if index == first {
+                        return Err(LexError {
+                            code: "QI3001",
+                            message: "Float exponent requires decimal digits".into(),
+                            span: Span::new(source_id, start as u32, index as u32),
+                        });
+                    }
+                }
+                if floating {
+                    tokens.push(Token {
+                        kind: TokenKind::Float(text[start..index].to_owned()),
+                        span: Span::new(source_id, start as u32, index as u32),
+                    });
+                    continue;
+                }
+                let value = text[start..index]
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| *value <= i64::MAX as u64 + 1)
+                    .ok_or_else(|| LexError {
+                        code: "QI3001",
+                        message: "integer literal is too large for qi Int".into(),
+                        span: Span::new(source_id, start as u32, index as u32),
+                    })?;
                 let overflow_min = value == (i64::MAX as u64) + 1;
                 tokens.push(Token {
                     kind: TokenKind::Int {
@@ -246,9 +438,19 @@ pub fn lex(source_id: SourceId, text: &str) -> Result<Vec<Token>, LexError> {
             }
             _ if is_ident_start(byte) => {
                 while index < bytes.len() && is_ident_continue(bytes[index]) {
+                    observe_scan(observe, source_id, index, 1)?;
                     index += 1;
                 }
                 let word = &text[start..index];
+                if word.starts_with("_qi_generic_type_") {
+                    return Err(LexError {
+                        code: "QI3001",
+                        message:
+                            "`_qi_generic_type_` is reserved for compiler-generated concrete types"
+                                .into(),
+                        span: Span::new(source_id, start as u32, index as u32),
+                    });
+                }
                 let kind = keyword_or_ident(word);
                 tokens.push(Token {
                     kind,
@@ -298,12 +500,18 @@ fn push(
 
 /// Reads a double-quoted string literal starting at `open`. Returns the token
 /// plus the byte index just past its closing quote.
-fn lex_string(source_id: SourceId, text: &str, open: usize) -> Result<(Token, usize), LexError> {
+fn lex_string(
+    source_id: SourceId,
+    text: &str,
+    open: usize,
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<(Token, usize), LexError> {
     let bytes = text.as_bytes();
     let mut value = String::new();
     let mut index = open + 1;
 
     while index < bytes.len() {
+        observe_scan(observe, source_id, index, 1)?;
         let byte = bytes[index];
         match byte {
             b'"' => {
@@ -317,15 +525,24 @@ fn lex_string(source_id: SourceId, text: &str, open: usize) -> Result<(Token, us
             b'\\' => {
                 let escape_start = index;
                 index += 1;
+                observe_scan(observe, source_id, index, 1)?;
                 let resolved = match bytes.get(index) {
                     Some(b'"') => '"',
                     Some(b'\\') => '\\',
                     Some(b'n') => '\n',
+                    Some(b'r') => '\r',
                     Some(b't') => '\t',
+                    Some(b'u') => {
+                        let (character, next) =
+                            lex_unicode_escape(source_id, text, escape_start, observe)?;
+                        value.push(character);
+                        index = next;
+                        continue;
+                    }
                     _ => {
                         return Err(LexError {
                             code: "QI3001",
-                            message: "unknown string escape; qi supports \\\" \\\\ \\n \\t".into(),
+                            message: "unknown string escape; qi supports \\\" \\\\ \\n \\r \\t and Unicode escapes".into(),
                             span: Span::new(
                                 source_id,
                                 escape_start as u32,
@@ -341,6 +558,7 @@ fn lex_string(source_id: SourceId, text: &str, open: usize) -> Result<(Token, us
                 // Copy one whole UTF-8 character.
                 let mut end = index + 1;
                 while end < bytes.len() && !text.is_char_boundary(end) {
+                    observe_scan(observe, source_id, end, 1)?;
                     end += 1;
                 }
                 value.push_str(&text[index..end]);
@@ -356,6 +574,103 @@ fn lex_string(source_id: SourceId, text: &str, open: usize) -> Result<(Token, us
     })
 }
 
+/// Accepts `\uXXXX` (including paired UTF-16 surrogates) and `\u{H...}`.
+/// Both spellings produce exactly one Unicode scalar and preserve source spans.
+fn lex_unicode_escape(
+    source_id: SourceId,
+    text: &str,
+    start: usize,
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<(char, usize), LexError> {
+    let bytes = text.as_bytes();
+    let error = |end: usize| {
+        let mut end = end.min(text.len());
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+        LexError {
+            code: "QI3001",
+            message: "invalid Unicode escape; expected a Unicode scalar in \\uXXXX or \\u{H...}"
+                .into(),
+            span: Span::new(source_id, start as u32, end as u32),
+        }
+    };
+    let mut index = start + 2;
+    let braced = bytes.get(index) == Some(&b'{');
+    if braced {
+        index += 1;
+    }
+    let mut scalar = 0u32;
+    let mut digits = 0;
+    while let Some(byte) = bytes.get(index) {
+        if braced && *byte == b'}' {
+            break;
+        }
+        if !braced && digits == 4 {
+            break;
+        }
+        observe_scan(observe, source_id, index, 1)?;
+        let digit = (*byte as char)
+            .to_digit(16)
+            .ok_or_else(|| error(index + 1))?;
+        digits += 1;
+        if digits > 6 {
+            return Err(error(index + 1));
+        }
+        scalar = scalar * 16 + digit;
+        index += 1;
+    }
+    if braced {
+        if digits == 0 || bytes.get(index) != Some(&b'}') {
+            return Err(error(index));
+        }
+        index += 1;
+    } else {
+        if digits != 4 {
+            return Err(error(index));
+        }
+        if (0xD800..=0xDBFF).contains(&scalar) {
+            if bytes.get(index..index + 2) != Some(b"\\u") {
+                return Err(error(index));
+            }
+            index += 2;
+            let mut low = 0u32;
+            for _ in 0..4 {
+                observe_scan(observe, source_id, index, 1)?;
+                let digit = bytes
+                    .get(index)
+                    .and_then(|byte| (*byte as char).to_digit(16))
+                    .ok_or_else(|| error(index + 1))?;
+                low = low * 16 + digit;
+                index += 1;
+            }
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(error(index));
+            }
+            scalar = 0x10000 + ((scalar - 0xD800) << 10) + low - 0xDC00;
+        }
+    }
+    char::from_u32(scalar)
+        .map(|character| (character, index))
+        .ok_or_else(|| error(index))
+}
+
+fn observe_scan(
+    observe: Option<&dyn Fn(u64) -> bool>,
+    source_id: SourceId,
+    index: usize,
+    work: u64,
+) -> Result<(), LexError> {
+    if observe.is_some_and(|observe| !observe(work)) {
+        return Err(LexError {
+            code: "QI3001",
+            message: "compilation control aborted lexical analysis".into(),
+            span: Span::empty(source_id, index as u32),
+        });
+    }
+    Ok(())
+}
+
 fn is_ident_start(byte: u8) -> bool {
     byte == b'_' || byte.is_ascii_alphabetic()
 }
@@ -369,6 +684,11 @@ fn is_ident_continue(byte: u8) -> bool {
 fn keyword_or_ident(word: &str) -> TokenKind {
     match word {
         "fun" => TokenKind::KwFun,
+        "module" => TokenKind::KwModule,
+        "import" => TokenKind::KwImport,
+        "struct" => TokenKind::KwStruct,
+        "enum" => TokenKind::KwEnum,
+        "match" => TokenKind::KwMatch,
         "let" => TokenKind::KwLet,
         "return" => TokenKind::KwReturn,
         "if" => TokenKind::KwIf,
@@ -392,6 +712,7 @@ pub fn describe(kind: Option<&TokenKind>) -> String {
         Some(TokenKind::Newline) => "end of line".to_string(),
         Some(TokenKind::Ident(name)) => format!("`{name}`"),
         Some(TokenKind::Int { value, .. }) => format!("`{value}`"),
+        Some(TokenKind::Float(value)) => format!("`{value}`"),
         Some(TokenKind::Str(_)) => "a string literal".to_string(),
         Some(TokenKind::KwReserved(word)) => format!("reserved word `{word}`"),
         Some(other) => format!("`{}`", punctuation_spelling(other)),
@@ -406,6 +727,9 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::RBrace => "}",
         TokenKind::Comma => ",",
         TokenKind::Colon => ":",
+        TokenKind::ColonColon => "::",
+        TokenKind::Dot => ".",
+        TokenKind::FatArrow => "=>",
         TokenKind::Arrow => "->",
         TokenKind::DotDot => "..",
         TokenKind::Plus => "+",
@@ -418,8 +742,16 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::Ge => ">=",
         TokenKind::EqEq => "==",
         TokenKind::BangEq => "!=",
+        TokenKind::Bang => "!",
+        TokenKind::AndAnd => "&&",
+        TokenKind::OrOr => "||",
         TokenKind::Eq => "=",
         TokenKind::KwFun => "fun",
+        TokenKind::KwModule => "module",
+        TokenKind::KwImport => "import",
+        TokenKind::KwStruct => "struct",
+        TokenKind::KwEnum => "enum",
+        TokenKind::KwMatch => "match",
         TokenKind::KwLet => "let",
         TokenKind::KwReturn => "return",
         TokenKind::KwIf => "if",

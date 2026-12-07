@@ -1,0 +1,6 @@
+{
+  "schema": "qi-window-capture-manual-review-v1",
+  "cancel_and_close_counts_valid": true,
+  "win_capture_validated": false,
+  "reason": "Rapid input missed a move while busy; win-terminal.png contains an unfinished game. Do not treat it as win/terminal evidence. The verification script now confirms each expected stone before advancing."
+}

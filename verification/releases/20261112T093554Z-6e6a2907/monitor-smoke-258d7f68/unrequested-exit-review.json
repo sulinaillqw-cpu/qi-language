@@ -1,0 +1,17 @@
+{
+  "schema": "qi-monitor-unrequested-exit-review-v1",
+  "status": "exit_captured_cause_undetermined",
+  "app_pid": 87840,
+  "run_directory": "F:\\qi语言\\verification\\gomoku-monitor\\runs\\337903edb31a4c4085f5a6411bfc6fe8",
+  "initial_verification_script": "stopped after first unconfirmed click at empty cell",
+  "continuation": "one further click confirmed black stone in raw screenshot",
+  "input_retries": 1,
+  "root_close_request_issued": false,
+  "exit_signed": 0,
+  "exit_hex": "0x00000000",
+  "matched_application_events": 0,
+  "events_status": "available",
+  "cause": "not_determined",
+  "limit": "Zero exit does not prove user close; no root close request had occurred.",
+  "reviewed_utc": "2026-11-12T10:34:59.3025267Z"
+}

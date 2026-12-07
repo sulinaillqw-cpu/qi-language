@@ -1,0 +1,10 @@
+fun main() {
+    let entries = Map<Int,Int>()
+    for key in 0..10 {
+        entries = map_put(entries, key, key * 2)
+    }
+    assert(map_length(entries) == 10)
+    assert(map_get(entries, 0, -1) == 0)
+    assert(map_get(entries, 9, -1) == 18)
+    assert(map_get(entries, 10, -1) == -1)
+}

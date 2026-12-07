@@ -1,0 +1,6 @@
+fun greeting() {
+    return "跨文件"
+}
+fun twice(value: Int) -> Int {
+    return value + value
+}

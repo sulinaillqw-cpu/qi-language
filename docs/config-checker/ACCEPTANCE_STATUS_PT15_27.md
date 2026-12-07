@@ -1,0 +1,114 @@
+# PT-01～34 独立状态快照（需求367：PT-15/26/27完成）
+
+核对日期：2026-11-14。本页依据[本轮实施登记](CONTINUATION_PT15_27_REGISTRY.md)及[最终结果](CONTINUATION_PT15_27_RESULTS.md)，沿用[历史364快照](ACCEPTANCE_STATUS_364.md)的其他有效证据，补齐PT-15/26/27，并记录输出创建故障出口修复。原[PT表](../../PRACTICAL_TOOL_ACCEPTANCE.md)、[产品SPEC](SPEC.md)、C0/C1、旧结果及329-r2包保持原样。下表34行的ID、原场景、原通过判据逐字保留，不重定义要求。
+
+**当前为26完整、6部分、2未验。** PT-15/26/27已在正常限额下完成真实原Qi入口及本地I/O验证；完整结论限定行内模式及合成矩阵，不等于全产品通过。独立Windows PT-31、缺依赖/不支持平台PT-32仍未验；PT-34仍缺独立运行引用。
+
+最终[CLI矩阵](../../target/verification/continuation-pt15-27-cli-result.json)补充99个真实独立OS进程：76规则案、23资源/报告案，全部通过；每案保留完整命令向量、OS退出、原始stdout/stderr、报告和原文件身份/SHA256。以下PT-15/26/27模式已据此更新，仍是开发机本地验收。
+
+## 证据模式、版本与最终测试
+
+- **完整**限于行内明确环境、模式和样例；**部分**仍有具体判据缺口；**未验**表示目标实验未发生。测试源码和测试数量不能替代逐项实证。
+- **本机Qi库**使用`compile_application + execute`、真实原`app_main`、原开发限额和Windows本地文件I/O，核对AppResult出口/终端文本、发布状态、完整报告、读取计数及原文件身份。新增规则/边界共99案在此模式下全通过；不将它们写成99次CLI OS进程已经通过。
+- **真实CLI**启动OS进程并保留OS退出、stdout/stderr和磁盘事实。已测CreateFiles拒绝出口2、Published后的stdout断管道70，以及报告错误时stderr自身失效70分别记；329-r2同机六案七进程也不是第二台机器。
+- [Qi最终收据](../../target/verification/continuation-pt15-27-qi-verified.json)159 passed/5 ignored、[release收据](../../target/verification/continuation-pt15-27-release-verified.json)23 passed/0 ignored、[shared收据](../../target/verification/continuation-pt15-27-shared-verified.json)464 passed；release有4项额外heavy测试，其余与常规测试去重，合计**627项唯一通过、0失败、0 warning**。先前失败/编译绑定/夹具前缀修复日志保留，最终结论不删除或覆盖首失败。
+- [最终证据索引](../../target/verification/continuation-pt15-27-evidence.json)及[92条源码库存](../../target/verification/continuation-pt15-27-source-hashes.json)与三份最终收据绑定；库存SHA256为`A68067C9A7779A51D74763F0F669ABE857DE09D283CAEB618A442D786AF3E595`。历史329[证据](../../target/verification/continuation-four-final-evidence.json)、[语义矩阵](../../verification/config-checker/fixtures/SEMANTIC_MATRIX.md)及历史364[证据](../../target/verification/continuation-364-evidence.json)保持各自构建/环境范围。
+- 后端仍限Windows AMD64、受限本地NTFS与精确路径能力；本轮未提高上限、未新增外部依赖或新便携包。独立目标可为已有电脑/现成干净VM，**无需云端**；信息见[三字段模板](INDEPENDENT_WINDOWS_MINIMUM.md)。
+
+## 34项原判据与当前状态
+
+| 原ID | 原场景（逐字） | 原通过判据（逐字） | 367核对状态 | 现有实证、适用范围与剩余缺口 |
+| --- | --- | --- | --- | --- |
+| PT-01 | 使用候选稿完整三文件及规则样例 | 1 文件通过、2 文件失败、5 条诊断；完整 failed 汇总；退出 1；JSONL 顺序及位置与样例一致 | 完整／本机CLI | [329-r2实进程证据](../../target/verification/independent-delivery-329-r2-result.json)的三文件案：退出1；1251B实际报告等于原golden，1 passed、2 failed、5诊断；保留原始终端流。范围为同一开发机的新解压目录。 |
+| PT-02 | 所有文件合法 | 每份文件 passed；complete=true、零诊断；退出 0 | 完整／本机CLI | [329-r2实进程证据](../../target/verification/independent-delivery-329-r2-result.json)的仅good案：退出0、passed、complete=true、零诊断；[语义矩阵](../../verification/config-checker/fixtures/SEMANTIC_MATRIX.md)另含多文件全合法。独立机仍属PT-31。 |
+| PT-03 | 将样例规则 retries 上界从 10 改为 12，再处理原三文件 | 仍为 1 文件通过、2 文件失败；范围问题消失，诊断从 5 减至 4，重复/未知/缺项等其他问题保留；退出仍为 1；Rust/运行器不改，规则解释发生在 Qi | 完整／本机库 | [实际规则变更报告](../../target/verification/config-checker-acceptance-81288-4/rule-change.jsonl)、[usage/出口1](../../target/verification/config-checker-acceptance-81288-4/rule-change-usage.json)，对比[原三文件golden](../../verification/config-checker/fixtures/original-three.expected.jsonl)及[upper12固定预期](../../verification/config-checker/fixtures/upper12.expected.jsonl)；同一编译结果只换规则，诊断5→4、计数1/2不变。[测试断言](../../crates/qi_app_runner/tests/config_checker.rs)及下方职责审阅支持Qi归属；该案不是独立OS进程。 |
+| PT-04 | 重复键：首次值错误、第二次合法 | 保留首次值的类型/范围问题，再报重复；不覆盖首次、不补报 missing | 完整／本机库语义 | [实际报告](../../target/verification/config-checker-semantics-pt04-116620-7/pt04-duplicates.jsonl)：两输入五诊断；首次Bool/Int错误后只报重复，首次位置及无missing逐字比对；另覆盖首次合法、重复非法。模式与共同断言见[矩阵](../../verification/config-checker/fixtures/SEMANTIC_MATRIX.md)。 |
+| PT-05 | 必需键缺失、optional 缺失、同一未知键多次出现 | 必需键报 null 位置的 missing；optional 不报；未知键每行仅报一次 unknown，跳过去重/类型检查，不另报 duplicate，不泄露值 | 完整／本机库语义 | [实际报告](../../target/verification/config-checker-semantics-pt05-116620-0/pt05-presence.jsonl)：required_z先于required_a的null位置missing、optional无诊断、重复未知逐行unknown及大小写；固定预期和canary断言见[矩阵](../../verification/config-checker/fixtures/SEMANTIC_MATRIX.md)。 |
+| PT-06 | 缺 =、空键、非法键；值包含后续 = 或 # | 畸形行报语法错误并继续；后续 =/# 保持值内容；整行 # 才为注释 | 完整／本机库语义 | [语法实际报告](../../target/verification/config-checker-semantics-pt06-116620-2/pt06-syntax.jsonl)与[字面值实际报告](../../target/verification/config-checker-semantics-pt06-116620-2/pt06-literals.jsonl)：缺=、空键、非法键之后继续；后续=/#、引号及内部空白的精确长度证明未截断；只整行#为注释。 |
+| PT-07 | 空文件、空白行、注释行、文件中间空行 | 空白不作为 EOF；所有缺失必需键完整列出；中间空行之后仍被检查 | 完整／本机库语义 | [实际报告](../../target/verification/config-checker-semantics-pt07-116620-9/pt07-blank-lines.jsonl)：空/空白/注释各三条missing；中间空行后的7:9错误仍检查；四输入十诊断，未计unreadable。 |
+| PT-08 | LF、CRLF、末行无换行的等价内容 | 业务结果、逻辑行列一致；末行完整处理 | 完整／本机库语义 | [合法换行报告](../../target/verification/config-checker-semantics-pt08-116620-3/pt08-valid-encodings.jsonl)与[含错误换行报告](../../target/verification/config-checker-semantics-pt08-116620-3/pt08-error-encodings.jsonl)：LF/CRLF/无末尾LF共六输入，后者同一三条诊断及逻辑行列；不再沿用312时仅部分编码覆盖的状态。 |
+| PT-09 | 一个开头 UTF-8 BOM；中间 BOM；裸 CR | 开头 BOM 忽略且首列为 1；中间 BOM 按普通字符/键规则处理；裸 CR 明确报语法问题 | 完整／本机库语义 | [实际报告](../../target/verification/config-checker-semantics-pt09-116620-4/pt09-bom-and-cr.jsonl)：五输入九诊断；一个初始BOM忽略、中间/重复BOM及裸CR均按固定行列验证，含首列1。 |
+| PT-10 | 坏 UTF-8、截断多字节序列 | 与空文件或正常 EOF 区别；该文件 unreadable；继续其他文件后只得 partial/退出 2 | 完整／本机库，CLI补证 | [矩阵实际报告](../../target/verification/config-checker-semantics-pt10-116620-5/pt10-utf8-continues.jsonl)：good→坏UTF-8→截断UTF-8→good，2 passed、2 unreadable，partial/complete=false/出口2；[329-r2进程](../../target/verification/independent-delivery-329-r2-result.json)另保存坏/截断后继续good的OS退出2和原始流。 |
+| PT-11 | 中文、补充平面字符、组合字符、Tab 后出错 | 列按 Unicode scalar、Tab 一个位置；不按字节或终端显示宽度；不做隐式规范化 | 完整／本机库语义 | [scalar位置](../../target/verification/config-checker-semantics-pt11-116620-6/pt11-scalar-column.jsonl)、[Tab位置](../../target/verification/config-checker-semantics-pt11-116620-6/pt11-tab-value-column.jsonl)、[不规范化](../../target/verification/config-checker-semantics-pt11-116620-6/pt11-no-normalization.jsonl)逐字比较；例如裸CR为1:10，不能误算字节16或UTF-16列11；人工标定见[矩阵](../../verification/config-checker/fixtures/SEMANTIC_MATRIX.md)。 |
+| PT-12 | 空值、String 长度恰好上下界及越界 | 类型和长度规则准确；空值位置允许行末后一列；报告不回显值 | 完整／本机库语义 | [上下界/空值实际报告](../../target/verification/config-checker-semantics-pt12-116620-1/pt12-string-bounds.jsonl)和[允许空值案](../../target/verification/config-checker-semantics-pt12-116620-1/pt12-empty-allowed.jsonl)：共十输入，精确端点、越界、行末后一列及不回显值均比较。 |
+| PT-13 | Bool 大小写变体、1/0；Int 负号、前导零、负零、加号、小数、指数 | 仅候选 grammar 指定形式接受；无隐式转换 | 完整／本机库语义 | [Bool实际报告](../../target/verification/config-checker-semantics-pt13-116620-8/pt13-bool.jsonl)十种形式2合法8错误；[Int实际报告](../../target/verification/config-checker-semantics-pt13-116620-8/pt13-int.jsonl)十七种形式7合法10错误；正负号、前导零、负零、小数、指数、全角字符等固定矩阵，无隐式转换。 |
+| PT-14 | Int 恰好有符号 64 位上下界、超界及规则边界 | 数字语法/表示溢出/规则范围可区分；上下界含端点；不会 panic 或误接受 | 完整／已列本机库样例 | [实际i64报告](../../target/verification/config-checker-acceptance-81288-4/i64.jsonl)及[usage/出口1](../../target/verification/config-checker-acceptance-81288-4/i64-usage.json)：两端点passed，正向超i64为KV_INT_OVERFLOW；[PT-13矩阵](../../target/verification/config-checker-semantics-pt13-116620-8/pt13-int.jsonl)区分语法，原golden区分KV_INT_RANGE；[规则变更](../../target/verification/config-checker-acceptance-81288-4/rule-change.jsonl)验证规则上界12含端点。该结论只覆盖已列极值与边界样例，未声称穷举所有整数。 |
+| PT-15 | 规则头部错误、列数错误、重复规则、非法类型/界限 | Qi 拒绝规则；不开始输入业务检查、不发布请求报告、退出 2 | 完整／本机Qi库及CLI | [最终release收据](../../target/verification/continuation-pt15-27-release-verified.json)及[实际日志](../../target/verification/continuation-pt15-27-release-verified.log)：[规则矩阵](../../crates/qi_app_runner/tests/config_checker_rules_rejection.rs)五项测试、76案全通过，59 invalid/17 valid。结构/头部/列数/重复/类型/presence、界限grammar/i64/次序、坏UTF-8/截断/超量规则及有效对照均有固定精确预期；拒绝时仅读规则、不读业务输入、AppResult出口2、OutputPlan::None、无报告，原文件字节/身份不变；有效对照实际读业务输入并发布。另补规则域4096 scalar及65536B各±1六案，原限额未提高；五份实际manifest见下节。模式为compile_application+execute、真实原app_main和本地I/O，不冒充逐案CLI。 最终[99案CLI矩阵](../../target/verification/continuation-pt15-27-cli-result.json)另逐案核对真实OS出口、原始流和报告，76规则案与23边界/回退案全通过；同机进程不等于独立Windows。 |
+| PT-16 | 一个缺文件或不可读文件，前后各有合法文件 | 仍检查可读文件；失败文件计 unreadable；最终 partial、complete=false、退出 2 | 完整／本机库及真实CLI拒绝 | [UTF-8矩阵](../../target/verification/config-checker-semantics-pt10-116620-5/pt10-utf8-continues.jsonl)与[缺文件报告](../../target/verification/config-checker-acceptance-81288-4/read-errors.jsonl)继续有效；364的[正式CLI故障证据](../../target/verification/continuation-364-evidence.json)另外验证真实ReadData ACL拒绝（OS 5），产生KV_IO_DENIED后继续good，partial/退出2。原始文件身份和完整字节保持，原DACL二进制恢复；自动继承元数据差异见下节。 |
+| PT-17 | 检查 input 顺序与重复/缺失诊断顺序 | 给定文件顺序；扫描问题先于该文件缺失键，后者按规则顺序；summary 最后 | 完整／本机库语义 | [原golden实际报告](../../target/verification/config-checker-acceptance-81288-4/golden.jsonl)与[PT-05实际报告](../../target/verification/config-checker-semantics-pt05-116620-0/pt05-presence.jsonl)逐字比较完整序列：请求输入顺序、扫描诊断先行、required_z后required_a、summary最后；[PT-04](../../target/verification/config-checker-semantics-pt04-116620-7/pt04-duplicates.jsonl)覆盖重复相关位置。 |
+| PT-18 | 使用特殊但合法的文件名和参数边界 | 不按配置内容执行命令；每个显式参数只代表其目标；路径显示与实际身份对应 | 部分 | [原参数测试](../../crates/qi_app_runner/tests/application_runner.rs)、[新工件参数测试](../../crates/qi_app_runner/tests/artifact_arguments.rs)与[364通过日志](../../target/verification/continuation-364-qi-tests-verified.log)覆盖首个--边界、重复/缺值/非法Unicode及绝对工件路径、原始参数上限和工件不授予业务读取权；[329-r2](../../target/verification/independent-delivery-329-r2-result.json)覆盖中文空格目录。仍缺产品CLI特殊合法文件名、全部业务参数及注入样式值集中矩阵。 |
+| PT-19 | 新报告路径正常写出 | UTF-8 无 BOM、LF、一行一对象，无额外空白记录；返回路径只有发布成功才显示成功 | 完整／本机CLI及库 | [329-r2实际CLI报告/终端证据](../../target/verification/independent-delivery-329-r2-result.json)保存原字节和真实退出；[语义共同断言](../../verification/config-checker/fixtures/SEMANTIC_MATRIX.md)验证严格UTF-8、无BOM、LF、一对象一行、无额外空白及chunks与磁盘相等。成功路径仅在Published后交给终端；门限竞态另见PT-22/23。 |
+| PT-20 | 报告已存在，或目标与输入/规则同身份 | 拒绝覆盖，输入、规则和原报告字节均保持；退出 2 | 完整／本机CLI，硬链接为库补证 | [329-r2三种拒绝实进程](../../target/verification/independent-delivery-329-r2-result.json)：已有报告、输出同输入、输出同规则均退出2，stdout为空，SHA及volume/file-index保持；[后端硬链接测试](../../crates/qi_app_runner/tests/application_runner.rs)及[通过日志](../../target/verification/continuation-four-qi-final-tests.log)另验证不同路径同身份受保护。 |
+| PT-21 | 输出父目录不允许、含被拒链接、无权限或写入失败 | 拒绝/失败可定位；无最终成功报告，不由 Rust 补造业务报告；退出 2 | 部分／已修复所测输出创建出口 | [本轮实际CLI ACL证据](../../target/verification/continuation-pt15-27-failure-acl-create-124816-1794630569956329100-3/evidence.json)确认CreateFiles拒绝、OS探针5、出口2、无最终报告/临时文件，原文件字节/身份保持；[定点通过日志](../../target/verification/continuation-pt15-27-targeted-third.log)可查。历史364同场景出口70的[旧记录](../../target/verification/continuation-364-evidence.json)保留，不改写历史。该修复不完成所有路径/链接/写入/发布故障矩阵，仍部分。[stdout断管道案](../../target/verification/continuation-pt15-27-failure-broken-stdout-124816-1794630569956079300-2/evidence.json)是Published后终端232/出口70且完整报告保留，须与无报告的输出故障区别；[stderr断管道案](../../target/verification/continuation-pt15-27-failure-broken-stderr-output-error-124816-1794630569955846600-0/evidence.json)同样按终端失败70记录。 |
+| PT-22 | 临时写入成功但无覆盖发布失败 | 不覆盖目标、不声称已保存；已有文件保持；清楚记录未完成临时文件 | 完整／本机库竞态，终止补证 | [实际OS竞态](../../crates/qi_app_runner/src/publication_races.rs)及[364最终通过日志](../../target/verification/continuation-364-qi-tests-verified.log)验证临时文件sync后竞争目标，重命名失败、竞争文件身份/字节保持、只清理自有临时；真实清理失败记录自有残留路径/身份/错误。新增[三个实际子进程终止证据](../../target/verification/continuation-364-evidence.json)：sync/授权后尚未改名时保留完整临时、无最终；OS改名完成后最终完整、旧临时名消失。范围为本机实际OS与受检宿主；不声称断电持久性、自动崩溃清理或已制造PublicationUnknown。 |
+| PT-23 | 发布授权门限前的 Qi 运行错误、取消、VM 指令预算或期限超限；另验证门限后的取消竞争 | 门限前拒绝发布、保留实际运行类别/可信来源、退出 2；若已进入发布授权阶段，按平台实际结果记录 Published/Failed/PublicationUnknown，不能把后到取消伪报为未发布 | 部分 | [门限两侧取消及三阶段终止](../../target/verification/continuation-364-qi-tests-verified.log)保留Pending/Publishing/Published的实际区别；[工件测试](../../crates/qi_app_runner/tests/artifact_cli.rs)补证同一control下加载前取消/期限、加载后取消执行。完整Qi运行错误、VM指令预算、期限、可信来源和CLI退出2组合仍缺。子进程kill不等于合作取消；OS改名后内存仍Publishing的窗口按物理完整最终报告记录。 |
+| PT-24 | 合成敏感值出现在错误配置中 | 报告与终端仅路径、键、位置和分类，不含值或整行 | 完整／合成本机库样例 | [语义矩阵共同canary断言](../../verification/config-checker/fixtures/SEMANTIC_MATRIX.md)及[实际测试](../../crates/qi_app_runner/tests/config_checker_semantics.rs)检查报告、AppResult.stdout/stderr均无合成值/整行；诊断只含路径/键/位置/分类。保存的是人工合成输入及通过断言，未读取或保存私有配置；不把合成样例结论扩大为任意异常消息渠道。 |
+| PT-25 | 任一文件失败或未完成 | requested、processed、passed、failed、unreadable、not_checked 定义一致；partial 不能算产品成功 | 完整／已列本机库与CLI状态 | [十六批固定矩阵](../../verification/config-checker/fixtures/SEMANTIC_MATRIX.md)逐批验证processed=P+F、requested=processed+U+not_checked；[输入预算partial](../../target/verification/config-checker-capacity-81288-0/total-input-partial.jsonl)覆盖not_checked=2，[诊断截断](../../target/verification/config-checker-policy-boundaries-81288-2/128-rules-1000-diagnostics.jsonl)覆盖未完成文件；[实际CLI](../../target/verification/independent-delivery-329-r2-result.json)出口0/1/2与相应状态吻合。 |
+| PT-26 | 64 文件、单文件 64 KiB、总量 1 MiB、128 规则及各上限 ±1 | 每个边界单独验证；不越界分配或无限处理；不静默略过超量文件 | 完整／本机Qi库及CLI | [ordinary实际manifest](../../target/verification/continuation-pt15-27-edges-ordinary-56564-1794631009640840100-2/manifest.json)的15案全部通过，其中四组三点为63/64/65请求、65535/65536/65537B单文件、1048575/1048576/1048577B总输入、127/128/129规则；另三点行长属PT-27。[规则域六案manifest](../../target/verification/continuation-pt15-27-rules-rule-domain-policy-edges-96348-1794631023338895700-4/manifest.json)另补规则文件大小和规则行长。完整报告、明确无报告/partial、逐请求file_result、读取计数及原文件字节/身份固定比较，未静默漏超量项。[最终release](../../target/verification/continuation-pt15-27-release-verified.json)包含全部原限额边界；模式为真实Qi execute及本地I/O。 最终[99案CLI矩阵](../../target/verification/continuation-pt15-27-cli-result.json)另逐案核对真实OS出口、原始流和报告，76规则案与23边界/回退案全通过；同机进程不等于独立Windows。 |
+| PT-27 | 4,096 scalar 行长、1,000 诊断、1 MiB 报告及各上限 ±1 | 单位正确；若截断则 partial/退出 2、列未完成数；不得 complete=true | 完整／本机Qi库及CLI | [ordinary实际manifest](../../target/verification/continuation-pt15-27-edges-ordinary-56564-1794631009640840100-2/manifest.json)覆盖4095/4096/4097 scalar；[diagnostics实际manifest](../../target/verification/continuation-pt15-27-edges-diagnostics-56564-1794631009640763300-1/manifest.json)覆盖999/1000/1001诊断；[report实际manifest](../../target/verification/continuation-pt15-27-edges-report-56564-1794631009640753000-0/manifest.json)覆盖完整候选报告1048575/1048576/1048577 UTF-8字节及两个跨文件回退案，全通过。七组共21个±1坐标，加2个跨文件案=23案；超限发布的是完整有界partial，非半条JSONL，AppResult出口2/complete=false/not_checked准确。保留已完成前文件案报告1048453B、requested2/processed1/failed1/not_checked1/diagnostics900；不能把该文件误回退。各案真实原入口execute/本地I/O，通用packer另列。 最终[99案CLI矩阵](../../target/verification/continuation-pt15-27-cli-result.json)另逐案核对真实OS出口、原始流和报告，76规则案与23边界/回退案全通过；同机进程不等于独立Windows。 |
+| PT-28 | 32 文件、256 KiB 合成代表批次 | 测 release 全流程；5 秒内为候选目标，未确认/未实测不得写“性能通过” | 部分；旧版实测有效 | [312实际独立release进程三次测量](../../target/verification/config-checker-capacity-125272-0/release-process-20261113-155947-501.json)：32文件256KiB，0.293/0.180/0.172秒，采样peak working set约6.45–6.58MiB，含启动/编译/准备/执行/发布/终端。其二进制是312身份；329的[release测试重跑](../../target/verification/continuation-four-release-boundaries.log)不是相同的独立进程测量。329-r2及364新CLI未补同口径测量，5秒仍按原表候选措辞记录，不宣布当前包性能整项通过。 |
+| PT-29 | 审阅 Qi 源、Rust 宿主和边界调用 | 规则、类型/范围、去重、汇总和报告在 Qi；Rust 仅通用 I/O/执行能力，不含此工具专用业务兜底 | 完整／职责审阅及本轮回归 | 历史364的[独立职责表](ACCEPTANCE_STATUS_364.md)对照[Qi业务源](../../apps/config-checker/src/main.qi)、[通用runner](../../crates/qi_app_runner/src/lib.rs)和[本地I/O](../../crates/qi_app_runner/src/local_io.rs)，规则/类型/范围/去重/计数/JSONL在Qi；[只换规则实际对照](../../target/verification/config-checker-acceptance-81288-4/rule-change.jsonl)支持动态归属。本轮报告容量/checkpoint修复仍在Qi，宿主仅修正结构化输出失败出口，无Rust业务替算；[92条源码库存](../../target/verification/continuation-pt15-27-source-hashes.json)与[最终结果](CONTINUATION_PT15_27_RESULTS.md)绑定实际变更/回归。结论限该调用链职责归属，不扩大为全Rust安全审计。 |
+| PT-30 | Qi 返回错误业务结果或无法生成报告的受控故障 | 测试失败暴露在验收中，不能让 Rust 重新解析文件或替算正确结果 | 部分 | [实际结果导出预算失败测试](../../crates/qi_app_runner/tests/config_checker.rs)保留根因/usage而不补造报告；[364工件CLI拒绝矩阵](../../crates/qi_app_runner/tests/artifact_cli.rs)和[最终日志](../../target/verification/continuation-364-release-verified.log)证明损坏/v10/Typed/超量工件在业务base绑定前退出70，无源码回退。仍缺故意错误业务结果使golden验收失败的完整前后对照，不能凭正常往返升级本行。 |
+| PT-31 | 在第二台独立 Windows 机器或独立干净虚拟机运行交付物 | 仅交付物+规则+输入即可完成 PT-01/02/10/20；不依赖开发 target、相邻源码、Cargo、Git 或缓存 | 未验／仍缺独立目标 | [329-r2结果](../../target/verification/independent-delivery-329-r2-result.json)仍为local-rehearsal；[独立验收脚本/约定](../../verification/config-checker/INDEPENDENT_ACCEPTANCE.md)已齐。补充[最少目标信息及三字段模板](INDEPENDENT_WINDOWS_MINIMUM.md)：现有第二Windows AMD64电脑或已就绪干净VM即可，无需云端；目标身份/现有入口/客户系统本地NTFS目录仍缺。本轮不重新环境发现、不远程运行、不启动VM、不新打包；历史范围未发现可用目标不能代替PT-31六案七进程实测。 |
+| PT-32 | 独立机缺少必需运行依赖或不支持该平台 | 明确失败；不能静默回读开发绝对路径或下载依赖后称“独立运行” | 未验／缺实际缺依赖或不支持平台实验 | [329-r2 PE导入记录](../../target/verification/independent-delivery-329-r2-result.json)仅列直接import/delay-import，不是传递依赖闭包；本机运行成功不证明缺运行库时正确失败。未在独立Windows目标做真实缺依赖/不支持平台试验；未静默下载DLL或改系统以制造通过。 |
+| PT-33 | 同机空目录搬移测试 | 可作补充搬移证据，不能替代 PT-31 或记为干净机器通过 | 完整／仅同机搬移补充 | [329-r2实际解压验收](<../../target/verification/本机 解压演练329-r2-20261114-021121-110/实际 验收证据/acceptance-result.json>)与[环境/依赖/身份汇总](../../target/verification/independent-delivery-329-r2-result.json)：全新中文空格目录运行六案七CLI进程、原始流及OS退出1/0/2/0/2/2/2；开发机依赖仍可见，明确不替代PT-31。 |
+| PT-34 | 交付内容及运行结果一致性核对 | 对应已审阅 Qi 业务和通用运行器；无开发会话/私有资料；与本轮实际构建身份一致 | 部分／本轮构建已绑定，独立引用仍缺 | [329最终证据](../../target/verification/continuation-four-final-evidence.json)、[r2包验收](../../target/verification/independent-delivery-329-r2-result.json)及[历史364 release收据](../../target/verification/continuation-364-release-verified.json)保留各自身份。[本轮最终结果](CONTINUATION_PT15_27_RESULTS.md)、[最终证据索引](../../target/verification/continuation-pt15-27-evidence.json)、[92条源码哈希](../../target/verification/continuation-pt15-27-source-hashes.json)及[release收据](../../target/verification/continuation-pt15-27-release-verified.json)绑定新exe（完整SHA256见下节）。旧r2包不覆盖，不自动代表本轮新Qi/CLI；本轮没有新便携包，亦缺真实独立运行引用，整行仍部分。 |
+
+## PT-15：五组76案已完成
+
+[最终release日志](../../target/verification/continuation-pt15-27-release-verified.log)记录五项规则测试全部通过；逐案manifest均为passed。合计76案，其中59个invalid、17个valid；后者是实际可读取业务输入并发布报告的对照，不能把全部规则都拒绝当作成功。
+
+| 规则组及实际manifest | 案数 | invalid / valid | 已核对内容 |
+| --- | ---: | ---: | --- |
+| [structure](../../target/verification/continuation-pt15-27-rules-structure-96348-1794631023338698800-3/manifest.json) | 32 | 32 / 0 | 头部、列数、重复、键、类型、presence等，精确规则行列与错误文本 |
+| [bounds](../../target/verification/continuation-pt15-27-rules-bounds-96348-1794631023338019500-0/manifest.json) | 22 | 22 / 0 | 上下界grammar、i64表示、String非负、上下界次序及Bool界限 |
+| [read-errors](../../target/verification/continuation-pt15-27-rules-read-errors-96348-1794631023338027000-1/manifest.json) | 3 | 3 / 0 | 坏UTF-8、截断、超65536B规则，业务输入零读取 |
+| [valid-controls](../../target/verification/continuation-pt15-27-rules-valid-controls-96348-1794631023338690400-2/manifest.json) | 13 | 0 / 13 | 合法规则实际读取输入并生成完整固定报告 |
+| [rule-domain-policy-edges](../../target/verification/continuation-pt15-27-rules-rule-domain-policy-edges-96348-1794631023338895700-4/manifest.json) | 6 | 2 / 4 | 规则行4095/4096/4097 scalar、规则文件65535/65536/65537B |
+
+[测试源码](../../crates/qi_app_runner/tests/config_checker_rules_rejection.rs)使用固定精确expected、actual、usage及原文件身份前后证据；拒绝时单规则read、业务输入零read、无报告、AppResult出口2。合成原始规则/输入字节保持。此处为本机真实Qi execute验收，不把AppResult出口冒充逐case OS退出码。
+
+## PT-26/27：七组21个坐标及两个跨文件案已完成
+
+三项边界测试全部通过，[最终release日志](../../target/verification/continuation-pt15-27-release-verified.log)给出实际执行路径与每案结果；23案manifest全passed。正常限额保持不变，完整报告字节/终端文本、读取及预检计数、发布状态、原文件字节和身份固定比较。
+
+| 实际manifest | 案数 | 精确覆盖 |
+| --- | ---: | --- |
+| [ordinary](../../target/verification/continuation-pt15-27-edges-ordinary-56564-1794631009640840100-2/manifest.json) | 15 | 请求63/64/65；单文件65535/65536/65537B；总输入1048575/1048576/1048577B；规则127/128/129；行4095/4096/4097 scalar |
+| [diagnostics](../../target/verification/continuation-pt15-27-edges-diagnostics-56564-1794631009640763300-1/manifest.json) | 3 | 诊断999/1000/1001；超限为完整partial、not_checked、AppResult出口2 |
+| [report](../../target/verification/continuation-pt15-27-edges-report-56564-1794631009640753000-0/manifest.json) | 5 | 完整候选报告1048575/1048576/1048577 UTF-8字节，以及两个跨文件checkpoint回退案 |
+
+报告+1坐标是独立固定完整候选报告的长度；实际发布的是不超1048576B、UTF-8及JSONL均完整的partial。它不表示允许发布超限字节，也不以截断一行JSON替代产品结果。scalar案例明确区别UTF-8字节、UTF-16单元与Unicode scalar。
+
+两个跨文件回归分别证明：
+
+- [回退影响后续文件](../../target/verification/continuation-pt15-27-edges-report-56564-1794631009640753000-0/report-rollback-across-future-file/actual.report.jsonl)：后续文件已经读取，仍须按实际checkpoint把两文件列not_checked；summary为requested=2、processed=0、not_checked=2、diagnostics=899、complete=false。
+- [保留已完成前文件](../../target/verification/continuation-pt15-27-edges-report-56564-1794631009640753000-0/report-rollback-keeps-completed-file/actual.json)及[完整报告](../../target/verification/continuation-pt15-27-edges-report-56564-1794631009640753000-0/report-rollback-keeps-completed-file/actual.report.jsonl)：报告1048453B，前文件failed/900诊断不被错误回退，仅后文件not_checked；summary为requested=2、processed=1、passed=0、failed=1、unreadable=0、not_checked=1、diagnostics=900、partial/complete=false/出口2。
+
+上述23案以及规则域6案均调用真实业务入口/本地I/O。[原通用packer案例](../../target/verification/config-checker-packing-1m-7444-1/packing-usage.json)在同次release单独回归，但不拿它替代真实业务报告边界。正常CLI进程的证据与库执行分开记；本页三个新增完整状态以已核对的本机Qi库模式成立。
+
+## 输出创建与终端错误分流
+
+本轮[定点通过日志](../../target/verification/continuation-pt15-27-targeted-third.log)及[最终release收据](../../target/verification/continuation-pt15-27-release-verified.json)保留修复后的实际执行；历史364的同样例出口70不改写。PT-21仅补齐CreateFiles拒绝的所测出口差异，其他完整输出失败矩阵仍缺，维持部分。
+
+| 实际场景 | 实际结果 | 判据边界 |
+| --- | --- | --- |
+| 输出目录CreateFiles被ACL拒绝 | [正式CLI记录](../../target/verification/continuation-pt15-27-failure-acl-create-124816-1794630569956329100-3/evidence.json)：OS探针5、出口2、无最终/临时、原文件不变；DACL字节恢复，Windows自动继承元数据重算差异如实记录 | 已修复历史364该场景70与原行要求2的差异；尚不保证所有输出写入/发布失败均已逐案覆盖。 |
+| 完整报告已Published后stdout断管道 | [正式CLI记录](../../target/verification/continuation-pt15-27-failure-broken-stdout-124816-1794630569956079300-2/evidence.json)：真实终端错误232、出口70、完整报告保持、无临时 | 是发布后的终端失败，不能宣称未发布或改成普通输出创建失败2。 |
+| 报告输出错误时stderr也断管道 | [正式CLI记录](../../target/verification/continuation-pt15-27-failure-broken-stderr-output-error-124816-1794630569955846600-0/evidence.json)：普通输出错误对照2，stderr失效70；无报告/临时 | 保留终端自身失败；不将所有runner/Application错误粗暴映射为2。 |
+
+## 构建身份与仍未完成的判据
+
+[release收据](../../target/verification/continuation-pt15-27-release-verified.json)绑定本轮`continuation-pt15-27-build/release/qi-config-check.exe`，SHA256为：
+
+```text
+01FE1358A18E65ACF75F755489B18CBB4DECFF6B7F0351B72E8275C4811B79F7
+```
+
+该构建与[92条源码哈希](../../target/verification/continuation-pt15-27-source-hashes.json)、[最终结果](CONTINUATION_PT15_27_RESULTS.md)及[证据索引](../../target/verification/continuation-pt15-27-evidence.json)相互绑定。只有哈希元数据，不保存源码副本；原329-r2包及历史364记录保留，不被当前exe覆盖。首失败、编译绑定及夹具前缀修复过程见结果页和[首定点日志](../../target/verification/continuation-pt15-27-first-targeted.log)，不把失败过程删除成“首跑全过”。
+
+- PT-31/32仍未验、PT-34部分。本轮未重新环境发现、远程执行、启动VM或重新打包；[最少信息页](INDEPENDENT_WINDOWS_MINIMUM.md)已列现有包/可信哈希和目标身份、已有入口、客户系统内自有NTFS目录三字段，**无需云端**，不重复索要开发侧已知资料。
+- 真实独立目标齐备后，才可按[独立验收约定](../../verification/config-checker/INDEPENDENT_ACCEPTANCE.md)执行PT-01/02/10/20六案七次CLI。正常运行成功不自动完成PT-32真实缺依赖/不支持平台实验；不同hostname也不是独立性证明。
+- PT-18特殊合法路径/参数矩阵、PT-21其他输出故障、PT-23业务运行错误/VM指令预算/期限及可信来源组合、PT-30故意错误业务结果的前后反例仍缺，不随此次三项通过自动升级。
+- PT-28保留312身份的独立release进程三次历史测量；本轮库矩阵或测试总耗时不替代当前exe完整进程性能测量。
+

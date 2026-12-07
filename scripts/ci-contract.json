@@ -1,0 +1,348 @@
+{
+  "schema_version": 1,
+  "requirements_version": 431,
+  "minimum_total_passed": 401,
+  "editor_protocol_minimum_passed": 4,
+  "shared_vm": {
+    "name": "lyi_vm",
+    "host_test_scope": "Shared checked execution and text scan limits",
+    "targets": [{"name": "test:checked_execution_limits", "minimum_passed": 15}],
+    "ignored": []
+  },
+  "packages": [
+    {
+      "name": "qi_app_runner",
+      "host_test_scope": "Host business and runtime tests",
+      "targets": [
+        {
+          "name": "lib",
+          "minimum_passed": 14
+        },
+        {
+          "name": "bin",
+          "minimum_passed": 0
+        },
+        {
+          "name": "test:application_codec",
+          "minimum_passed": 2
+        },
+        {
+          "name": "test:application_runner",
+          "minimum_passed": 14
+        },
+        {
+          "name": "test:artifact_arguments",
+          "minimum_passed": 4
+        },
+        {
+          "name": "test:artifact_cli",
+          "minimum_passed": 6
+        },
+        {
+          "name": "test:config_checker",
+          "minimum_passed": 3
+        },
+        {
+          "name": "test:config_checker_cli_arguments",
+          "minimum_passed": 4
+        },
+        {
+          "name": "test:config_checker_fault_controls",
+          "minimum_passed": 8
+        },
+        {
+          "name": "test:config_checker_negative_controls",
+          "minimum_passed": 3
+        },
+        {
+          "name": "test:config_checker_policy_edges",
+          "minimum_passed": 1
+        },
+        {
+          "name": "test:config_checker_rules_rejection",
+          "minimum_passed": 5
+        },
+        {
+          "name": "test:config_checker_semantics",
+          "minimum_passed": 11
+        },
+        {
+          "name": "test:failure_acceptance",
+          "minimum_passed": 4
+        },
+        {
+          "name": "doc",
+          "minimum_passed": 0
+        }
+      ],
+      "ignored": [
+        {
+          "target": "lib",
+          "name": "publication_races::continuation_364_crashes::continuation_364_crash_child_process",
+          "reason": "only launched by the parent test with a fresh owned fixture"
+        },
+        {
+          "target": "lib",
+          "name": "publication_races::continuation_pt18_faults::continuation_pt18_fault_child",
+          "reason": "parent launches a fresh owned test-only child and checks OS exit"
+        },
+        {
+          "target": "test:config_checker",
+          "name": "measure_exact_1m_report_and_unicode_chunks",
+          "reason": "explicit release report boundary measurement"
+        },
+        {
+          "target": "test:config_checker",
+          "name": "measure_full_lf_split_64_inputs_and_128_rules_1000_diagnostics",
+          "reason": "explicit release input and diagnostic boundary measurement"
+        },
+        {
+          "target": "test:config_checker_negative_controls",
+          "name": "golden_comparator_child",
+          "reason": "fixed comparator subprocess used by the PT30 parent tests"
+        },
+        {
+          "target": "test:config_checker_policy_edges",
+          "name": "pt26_pt27_diagnostic_count_edges_have_exact_n_minus_1_n_n_plus_1_evidence",
+          "reason": "large finite diagnostic matrix; run explicitly in release mode"
+        },
+        {
+          "target": "test:config_checker_policy_edges",
+          "name": "pt26_pt27_report_byte_edges_have_exact_n_minus_1_n_n_plus_1_evidence",
+          "reason": "large finite report-byte matrix; run explicitly in release mode"
+        }
+      ]
+    },
+    {
+      "name": "qi_cli",
+      "host_test_scope": "Host business and runtime tests",
+      "targets": [
+        {
+          "name": "bin",
+          "minimum_passed": 6
+        },
+        {
+          "name": "test:aggregate_cli",
+          "minimum_passed": 4
+        },
+        {
+          "name": "test:cli_regressions",
+          "minimum_passed": 33
+        },
+        {
+          "name": "test:dap_cli",
+          "minimum_passed": 4
+        },
+        {
+          "name": "test:dependency_cli",
+          "minimum_passed": 9
+        },
+        {
+          "name": "test:remote_dependency_cli",
+          "minimum_passed": 17
+        },
+        {
+          "name": "test:function_values_cli",
+          "minimum_passed": 14
+        },
+        {
+          "name": "test:list_cli",
+          "minimum_passed": 6
+        },
+        {
+          "name": "test:lsp_cli",
+          "minimum_passed": 19
+        },
+        {
+          "name": "test:toolchain_cli",
+          "minimum_passed": 17
+        },
+        {
+          "name": "test:release_compatibility",
+          "minimum_passed": 7
+        }
+      ],
+      "ignored": []
+    },
+    {
+      "name": "qi_frontend",
+      "host_test_scope": "Host business and runtime tests",
+      "targets": [
+        {
+          "name": "lib",
+          "minimum_passed": 0
+        },
+        {
+          "name": "test:aggregate_frontend",
+          "minimum_passed": 7
+        },
+        {
+          "name": "test:application_control",
+          "minimum_passed": 9
+        },
+        {
+          "name": "test:application_extensions",
+          "minimum_passed": 3
+        },
+        {
+          "name": "test:bulk_lists",
+          "minimum_passed": 2
+        },
+        {
+          "name": "test:float_frontend",
+          "minimum_passed": 3
+        },
+        {
+          "name": "test:function_values",
+          "minimum_passed": 11
+        },
+        {
+          "name": "test:generics",
+          "minimum_passed": 9
+        },
+        {
+          "name": "test:navigation",
+          "minimum_passed": 6
+        },
+        {
+          "name": "test:list_frontend",
+          "minimum_passed": 14
+        },
+        {
+          "name": "test:modules",
+          "minimum_passed": 10
+        },
+        {
+          "name": "test:operators",
+          "minimum_passed": 5
+        },
+        {
+          "name": "test:regressions",
+          "minimum_passed": 26
+        },
+        {
+          "name": "doc",
+          "minimum_passed": 0
+        }
+      ],
+      "ignored": []
+    },
+    {
+      "name": "qi_host_sdk",
+      "host_test_scope": "Host business and runtime tests",
+      "targets": [
+        {
+          "name": "lib",
+          "minimum_passed": 0
+        },
+        {
+          "name": "test:application_services",
+          "minimum_passed": 3
+        },
+        {
+          "name": "test:http",
+          "minimum_passed": 3
+        },
+        {
+          "name": "test:sdk",
+          "minimum_passed": 11
+        },
+        {
+          "name": "doc",
+          "minimum_passed": 0
+        },
+        {
+          "name": "test:release_consumer_v0",
+          "minimum_passed": 1
+        },
+        {
+          "name": "test:execution_control_boundaries",
+          "minimum_passed": 3
+        }
+      ],
+      "ignored": []
+    },
+    {
+      "name": "qi_inspection_android",
+      "host_test_scope": "Host compilation with zero host tests; platform UI executes in its dedicated job",
+      "targets": [
+        {
+          "name": "lib",
+          "minimum_passed": 0
+        }
+      ],
+      "ignored": []
+    },
+    {
+      "name": "qi_inspection_core",
+      "cargo_profile": "release",
+      "host_test_scope": "Host business and runtime tests",
+      "targets": [
+        {
+          "name": "lib",
+          "minimum_passed": 11
+        },
+        {
+          "name": "test:delete_operations",
+          "minimum_passed": 8
+        },
+        {
+          "name": "test:engine_roundtrip",
+          "minimum_passed": 18
+        },
+        {
+          "name": "test:persistence_sessions",
+          "minimum_passed": 14
+        },
+        {
+          "name": "test:product_fixtures",
+          "minimum_passed": 2
+        },
+        {
+          "name": "test:protocol",
+          "minimum_passed": 4
+        },
+        {
+          "name": "test:upgrade_v1",
+          "minimum_passed": 2
+        },
+        {
+          "name": "test:capacity_profile",
+          "minimum_passed": 1
+        },
+        {
+          "name": "doc",
+          "minimum_passed": 0
+        }
+      ],
+      "ignored": [
+        {
+          "target": "test:engine_roundtrip",
+          "name": "capacity_resource_profiles",
+          "reason": "explicit P0 capacity measurement, prints per-stage resource counters"
+        },
+        {
+          "target": "test:persistence_sessions",
+          "name": "interruption_child",
+          "reason": "child process for actual interrupted database recovery"
+        },
+        {
+          "target": "lib",
+          "name": "store::recovery_tests::storage_fault_child",
+          "reason": "Parent-controlled crash/recovery child launched with --exact --ignored"
+        }
+      ]
+    },
+    {
+      "name": "qi_inspection_desktop",
+      "host_test_scope": "Host compilation with zero host tests; platform UI executes in its dedicated job",
+      "targets": [
+        {
+          "name": "bin",
+          "minimum_passed": 0
+        }
+      ],
+      "ignored": []
+    }
+  ]
+}

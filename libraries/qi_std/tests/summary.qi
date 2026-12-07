@@ -1,0 +1,9 @@
+import lib as std
+
+fun main() {
+    let empty = std.summarize(List<Int>())
+    assert(empty.count == 0 && empty.total == 0)
+    let values = list_append(list_append(List<Int>(), -3), 7)
+    let summary = std.summarize(values)
+    assert(summary.count == 2 && summary.total == 4)
+}

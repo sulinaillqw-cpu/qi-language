@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "helper_pid": 55800,
+  "helper_start_utc": "2026-11-12T10:35:05.1742729Z",
+  "recorded_utc": "2026-11-12T10:35:05.1892199Z",
+  "state": "helper_started_not_yet_app_started"
+}

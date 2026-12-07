@@ -1,0 +1,14 @@
+{
+  "key": "pair2",
+  "phase": "update",
+  "entries": 1,
+  "key_shape": {
+    "kind": "nominal_struct",
+    "struct_nodes": 1,
+    "field_slots": 2,
+    "int_leaves": 2,
+    "maximum_struct_depth": 1,
+    "varying_leaf": "id"
+  },
+  "source_sha256": "eef013a963d029cf574b1c85764adb2bf30fa3af365e713137b04231aa2b9b1c"
+}

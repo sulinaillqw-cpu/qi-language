@@ -1,0 +1,9 @@
+{
+  "Main": { "prefix": "main", "body": ["fun main() {", "    ${0}", "}"], "description": "Qi application or test entry" },
+  "Function": { "prefix": "fun", "body": ["fun ${1:name}(${2:value}: ${3:Int}) -> ${4:Int} {", "    return ${0:value}", "}"], "description": "Value-returning function" },
+  "Struct": { "prefix": "struct", "body": ["struct ${1:Record} {", "    ${2:title}: ${3:String}", "}"], "description": "Nominal struct declaration" },
+  "Enum": { "prefix": "enum", "body": ["enum ${1:Event} {", "    ${2:Empty}", "    ${3:Value}(Int)", "}"], "description": "Enum declaration with a payload" },
+  "Assert": { "prefix": "assert", "body": "assert(${1:actual} == ${0:expected})", "description": "Qi assertion" },
+  "Module import": { "prefix": "import", "body": "import ${1:package.lib} as ${0:library}", "description": "Import a Qi module" },
+  "List": { "prefix": "list", "body": "let ${1:values} = List<${0:Int}>()", "description": "Create an immutable List" }
+}

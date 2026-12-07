@@ -1,0 +1,16 @@
+fun make_key(id: Int) -> String { return "aaaaaaaaaa" + int_to_string(100000 + id) }
+
+fun main() {
+    let entries = Map<String,Int>()
+    for id in 0..531 { entries = map_put(entries, make_key(id), id) }
+    assert(map_length(entries) == 531)
+    assert(map_get(entries, make_key(0), -1) == 0)
+    assert(map_get(entries, make_key(530), -1) == 530)
+    assert(map_get(entries, make_key(531), -1) == -1)
+    assert(!map_contains(entries, make_key(531)))
+    let changed = entries
+    for iteration in 0..531 { changed = map_put(changed, make_key(530), -iteration - 1) }
+    assert(map_length(changed) == 531)
+    assert(map_get(changed, make_key(530), 0) == -531)
+    assert(map_get(entries, make_key(530), -1) == 530)
+}

@@ -2,22 +2,45 @@
 
 //! Qi semantic analysis and lowering to the shared typed IR.
 //!
-//! Pipeline: collect function signatures (one global namespace across all
-//! `src/*.qi` modules) -> type bodies on demand with memoized return-type
-//! inference (this is what admits recursion) -> build `lyi_hir::TypedProgram`.
-//! qi owns none of the bytecode work: the CLI feeds the typed program to
-//! `lyi_bytecode::lower_typed_program` and `lyi_vm::run` unchanged.
+//! Pipeline: collect nominal declarations across all `src/*.qi` modules into
+//! one validated schema -> collect function signatures in the same top-level
+//! namespace -> type bodies on demand with memoized return-type inference ->
+//! build `lyi_hir::TypedProgram`. The CLI routes schema-bearing programs through
+//! bounded typed lowering, preparation, and checked execution; scalar programs
+//! retain their existing shared bytecode and VM path.
 
 use std::collections::HashMap;
 
 use lyi_diagnostics::Span;
+use lyi_hir::schema::{
+    ListSchemaLimits, RawDecl, RawDeclKind, RawField, RawList, RawListElement, RawType, RawVariant,
+    Schema, SchemaError, SchemaLimits, SchemaTypeId,
+};
 use lyi_hir::{
-    BinaryOperator, Builtin, CallTarget, FunctionId, LocalId, ModuleId, ParameterId, StdlibFunction,
-    Type, TypedBlock, TypedExpr, TypedFunction, TypedLocal, TypedModule, TypedParameter,
-    TypedProgram, TypedStmt, UnaryOperator,
+    BinaryOperator, Builtin, CallTarget, FiniteFloat, FunctionId, LocalId, ModuleId, ParameterId,
+    StdlibFunction, SystemOperation, Type, TypedBlock, TypedExpr, TypedExprKind,
+    TypedFieldInitializer, TypedFunction, TypedLocal, TypedMatchArm, TypedMatchPattern,
+    TypedModule, TypedParameter, TypedProgram, TypedStmt, TypedStmtKind, UnaryOperator,
 };
 
 use crate::ast::*;
+
+#[path = "application_extensions.rs"]
+mod application_extensions;
+#[path = "closures.rs"]
+mod closures;
+#[path = "function_values.rs"]
+mod function_values;
+#[path = "generics.rs"]
+mod generics;
+#[path = "modules.rs"]
+mod modules;
+#[path = "navigation.rs"]
+mod navigation;
+#[path = "operators.rs"]
+mod operators;
+pub(crate) use navigation::DefinitionIndex;
+pub use navigation::{SourceDefinition, SourceImportAlias, SourceNavigation};
 
 /// Semantic failure converted later into one rendered diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +65,7 @@ struct FnSig {
 }
 
 /// Memo state for on-demand body typing and return-type inference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TypedState {
     /// Not visited yet.
     Pending,
@@ -53,7 +76,13 @@ enum TypedState {
 }
 
 /// Semantic analyzer for one whole program.
-struct Analyzer<'u> {
+struct Analyzer<'u, 'o> {
+    application: bool,
+    observe: Option<&'o dyn Fn(u64) -> bool>,
+    definitions: Option<&'o DefinitionIndex>,
+    recursion_depth: usize,
+    schema: Option<Schema>,
+    type_names: HashMap<String, u32>,
     /// All parsed units, in CLI-provided (sorted path) order.
     units: &'u [SourceUnit],
     /// One signature per global function, aligned with `all_decls`.
@@ -66,6 +95,16 @@ struct Analyzer<'u> {
     states: Vec<TypedState>,
     /// Typed functions in global order; filled as bodies complete.
     typed: Vec<Option<TypedFunction>>,
+    /// Per-operation internal functions, never entered in source name lookup
+    /// or recursive source-return inference. Appended after all source IDs.
+    comparison_helpers: Vec<TypedFunction>,
+}
+
+/// Existing typed control flow implements these without shared IR changes.
+#[derive(Clone, Copy)]
+enum ComparisonHelper {
+    Equal,
+    Not,
 }
 
 /// One resolved name inside a function scope.
@@ -75,12 +114,18 @@ enum Binding {
     Param(ParameterId),
     /// Immutable `let` slot, allocated from the function-flat local table.
     Local(LocalId),
+    /// Read-only payload slot, scoped to its match arm.
+    Pattern(LocalId),
 }
 
 /// Per-function typing context.
 struct FnContext {
+    /// Source module that owns this body and its generated helpers.
+    module: ModuleId,
     /// Resolved parameters in declaration order.
     params: Vec<TypedParameter>,
+    /// Source declarations of generated closure capture parameters.
+    capture_definitions: HashMap<ParameterId, Span>,
     /// Function-flat local table in source declaration order.
     locals: Vec<TypedLocal>,
     /// Next `LocalId` raw value.
@@ -95,21 +140,86 @@ struct FnContext {
 
 /// Runs the full semantic pass and lowers to the shared typed program.
 pub fn analyze_units(units: &[SourceUnit]) -> Result<TypedProgram, Vec<SemanticError>> {
-    match Analyzer::new(units).and_then(|analyzer| analyzer.run()) {
+    analyze_units_profile(units, false, None, None)
+}
+
+pub(crate) fn analyze_units_indexed(
+    units: &[SourceUnit],
+    observe: Option<&dyn Fn(u64) -> bool>,
+    definitions: Option<&DefinitionIndex>,
+) -> Result<TypedProgram, Vec<SemanticError>> {
+    analyze_units_profile(units, false, observe, definitions)
+}
+
+/// Explicit system/application analysis; no implicit changes to ordinary main.
+pub fn analyze_application_units(units: &[SourceUnit]) -> Result<TypedProgram, Vec<SemanticError>> {
+    analyze_units_profile(units, true, None, None)
+}
+
+pub(crate) fn analyze_application_units_observed(
+    units: &[SourceUnit],
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<TypedProgram, Vec<SemanticError>> {
+    analyze_units_profile(units, true, observe, None)
+}
+
+fn analyze_units_profile(
+    units: &[SourceUnit],
+    application: bool,
+    observe: Option<&dyn Fn(u64) -> bool>,
+    definitions: Option<&DefinitionIndex>,
+) -> Result<TypedProgram, Vec<SemanticError>> {
+    let normalized =
+        modules::resolve_units(units, observe, definitions).map_err(|error| vec![error])?;
+    let units = normalized.as_deref().unwrap_or(units);
+    let specialized = generics::specialize_units(units, observe).map_err(|error| vec![error])?;
+    let units = specialized.as_deref().unwrap_or(units);
+    match Analyzer::new(units, application, observe, definitions)
+        .and_then(|analyzer| analyzer.run())
+    {
         Ok(program) => Ok(program),
         Err(error) => Err(vec![error]),
     }
 }
 
-impl<'u> Analyzer<'u> {
-    fn new(units: &'u [SourceUnit]) -> Result<Self, SemanticError> {
+impl<'u, 'o> Analyzer<'u, 'o> {
+    fn observe(&self) -> Result<(), SemanticError> {
+        observe_semantic(self.observe, control_span())
+    }
+
+    fn with_depth<T>(
+        &mut self,
+        visit: impl FnOnce(&mut Self) -> Result<T, SemanticError>,
+    ) -> Result<T, SemanticError> {
+        self.observe()?;
+        if self.observe.is_some() && self.recursion_depth >= 128 {
+            return Err(semantic(
+                "QI4102",
+                "controlled semantic recursion exceeds 128",
+                control_span(),
+            ));
+        }
+        self.recursion_depth += 1;
+        let result = visit(self);
+        self.recursion_depth -= 1;
+        result
+    }
+
+    fn new(
+        units: &'u [SourceUnit],
+        application: bool,
+        observe: Option<&'o dyn Fn(u64) -> bool>,
+        definitions: Option<&'o DefinitionIndex>,
+    ) -> Result<Self, SemanticError> {
+        let (schema, type_names) = collect_schema(units, application, observe)?;
         let mut signatures = Vec::new();
         let mut decl_order = Vec::new();
         let mut by_name = HashMap::new();
 
         for (unit_index, unit) in units.iter().enumerate() {
             for (fn_index, decl) in unit.functions.iter().enumerate() {
-                if is_reserved_name(&decl.name) {
+                observe_semantic(observe, decl.span)?;
+                if is_reserved_name(&decl.name) || is_scalar_type_name(&decl.name) {
                     return Err(SemanticError {
                         code: "QI4005",
                         message: format!(
@@ -119,7 +229,7 @@ impl<'u> Analyzer<'u> {
                         span: decl.name_span,
                     });
                 }
-                if by_name.contains_key(&decl.name) {
+                if by_name.contains_key(&decl.name) || type_names.contains_key(&decl.name) {
                     return Err(SemanticError {
                         code: "QI4003",
                         message: format!("duplicate function name `{}`", decl.name),
@@ -127,37 +237,70 @@ impl<'u> Analyzer<'u> {
                     });
                 }
                 let index = signatures.len();
+                checked_function_id(index, decl.name_span)?;
                 by_name.insert(decl.name.clone(), index);
                 decl_order.push((unit_index, fn_index));
                 signatures.push(FnSig {
                     name: decl.name.clone(),
-                    params: decl.params.iter().map(|param| type_of(param.ty)).collect(),
-                    declared_return: decl.declared_return.map(type_of),
+                    params: decl
+                        .params
+                        .iter()
+                        .map(|param| {
+                            observe_semantic(observe, param.span)?;
+                            let ty = resolve_type(&param.ty, schema.as_ref(), &type_names)?;
+                            if ty == Type::Unit {
+                                return Err(semantic(
+                                    "QI4102",
+                                    "Unit cannot be a function parameter",
+                                    param.span,
+                                ));
+                            }
+                            Ok(ty)
+                        })
+                        .collect::<Result<_, _>>()?,
+                    declared_return: decl
+                        .declared_return
+                        .as_ref()
+                        .map(|ty| resolve_type(ty, schema.as_ref(), &type_names))
+                        .transpose()?,
                 });
             }
         }
 
         let count = signatures.len();
         Ok(Self {
+            application,
+            observe,
+            definitions,
+            recursion_depth: 0,
+            schema,
+            type_names,
             units,
             signatures,
             decl_order,
             by_name,
             states: vec![TypedState::Pending; count],
             typed: vec![None; count],
+            comparison_helpers: Vec::new(),
         })
     }
 
     fn run(mut self) -> Result<TypedProgram, SemanticError> {
+        self.observe()?;
         // Type every body (recursion types callees on demand), then require
         // the zero-parameter unit `main` entry.
         for index in 0..self.signatures.len() {
             self.ensure_typed(index)?;
         }
 
-        let entry = *self.by_name.get("main").ok_or(SemanticError {
+        let entry_name = if self.application { "app_main" } else { "main" };
+        let entry = *self.by_name.get(entry_name).ok_or(SemanticError {
             code: "QI4001",
-            message: "the project has no `main` function; add `fun main() { ... }`".into(),
+            message: if self.application {
+                "the application has no `app_main` function".into()
+            } else {
+                "the project has no `main` function; add `fun main() { ... }`".into()
+            },
             span: Span::empty(lyi_diagnostics::SourceId::new(0), 0),
         })?;
         {
@@ -166,12 +309,23 @@ impl<'u> Analyzer<'u> {
                 .decl_of(entry)
                 .map(|decl| decl.span)
                 .unwrap_or_else(|| Span::empty(lyi_diagnostics::SourceId::new(0), 0));
-            if !entry_sig.params.is_empty()
-                || self.typed[entry].as_ref().unwrap().return_type != Type::Unit
-            {
+            let return_type = &self.typed[entry].as_ref().unwrap().return_type;
+            let valid = if self.application {
+                let schema = self.schema.as_ref().unwrap();
+                let args = Type::List(schema.list_type(RawListElement::String).unwrap());
+                let result = Type::Named(schema.type_id(self.type_names["AppResult"]).unwrap());
+                entry_sig.params == [args] && *return_type == result
+            } else {
+                entry_sig.params.is_empty() && *return_type == Type::Unit
+            };
+            if !valid {
                 return Err(SemanticError {
                     code: "QI4002",
-                    message: "`main` must take zero parameters and return Unit".into(),
+                    message: if self.application {
+                        "`app_main` must take List<String> and return AppResult".into()
+                    } else {
+                        "`main` must take zero parameters and return Unit".into()
+                    },
                     span: entry_decl_span,
                 });
             }
@@ -181,14 +335,29 @@ impl<'u> Analyzer<'u> {
         let mut modules = Vec::new();
         let mut functions = Vec::with_capacity(self.typed.len());
         for (unit_index, unit) in self.units.iter().enumerate() {
+            self.observe()?;
             let module_id = ModuleId::new(unit_index as u32);
             let mut module_functions = Vec::new();
             for (global_index, (decl_unit, _)) in self.decl_order.iter().enumerate() {
+                self.observe()?;
                 if *decl_unit == unit_index {
                     module_functions.push(FunctionId::new(global_index as u32));
                 }
             }
-            let name = module_stem(&unit.path);
+            // Keep the original module-member prefix stable. Helpers belong
+            // to the comparison's actual source module, even when inference
+            // typed a callee in another module before its caller finished.
+            module_functions.extend(
+                self.comparison_helpers
+                    .iter()
+                    .filter(|helper| helper.module == module_id)
+                    .map(|helper| helper.id),
+            );
+            let name = unit
+                .module
+                .as_ref()
+                .map(|module| module.name.clone())
+                .unwrap_or_else(|| module_stem(&unit.path));
             modules.push(TypedModule::new(
                 module_id,
                 name,
@@ -200,12 +369,14 @@ impl<'u> Analyzer<'u> {
         for typed in self.typed.into_iter().flatten() {
             functions.push(typed);
         }
+        functions.extend(self.comparison_helpers);
 
-        Ok(TypedProgram::new(
-            FunctionId::new(entry as u32),
-            modules,
-            functions,
-        ))
+        Ok(match self.schema {
+            Some(schema) => {
+                TypedProgram::with_schema(FunctionId::new(entry as u32), modules, functions, schema)
+            }
+            None => TypedProgram::new(FunctionId::new(entry as u32), modules, functions),
+        })
     }
 
     fn decl_of(&self, index: usize) -> Option<&'u FnDecl> {
@@ -217,8 +388,13 @@ impl<'u> Analyzer<'u> {
     /// `InProgress` are resolving its own return type through recursion
     /// without an annotation, which qi rejects with `QI4109`.
     fn ensure_typed(&mut self, index: usize) -> Result<Type, SemanticError> {
-        match self.states[index] {
-            TypedState::Done(return_type) => Ok(return_type),
+        self.with_depth(|analyzer| analyzer.ensure_typed_inner(index))
+    }
+
+    fn ensure_typed_inner(&mut self, index: usize) -> Result<Type, SemanticError> {
+        self.observe()?;
+        match &self.states[index] {
+            TypedState::Done(return_type) => Ok(return_type.clone()),
             TypedState::InProgress => Err(SemanticError {
                 code: "QI4109",
                 message: format!(
@@ -233,9 +409,9 @@ impl<'u> Analyzer<'u> {
             TypedState::Pending => {
                 self.states[index] = TypedState::InProgress;
                 let typed = self.type_body(index)?;
-                let return_type = typed.return_type;
+                let return_type = typed.return_type.clone();
                 self.typed[index] = Some(typed);
-                self.states[index] = TypedState::Done(return_type);
+                self.states[index] = TypedState::Done(return_type.clone());
                 Ok(return_type)
             }
         }
@@ -243,15 +419,18 @@ impl<'u> Analyzer<'u> {
 
     /// Types one function body and builds its shared-IR record.
     fn type_body(&mut self, index: usize) -> Result<TypedFunction, SemanticError> {
+        self.observe()?;
         let span = self.decl_of(index).map(|decl| decl.span).unwrap();
         let module_id = ModuleId::new(self.decl_order[index].0 as u32);
 
         let mut context = FnContext {
+            module: module_id,
             params: Vec::new(),
+            capture_definitions: HashMap::new(),
             locals: Vec::new(),
             next_local: 0,
             scopes: vec![HashMap::new()],
-            return_type: self.signatures[index].declared_return,
+            return_type: self.signatures[index].declared_return.clone(),
             loop_depth: 0,
         };
 
@@ -261,6 +440,8 @@ impl<'u> Analyzer<'u> {
             .map(|decl| decl.params.clone())
             .unwrap_or_default();
         for param in param_decls {
+            self.observe()?;
+            let ty = resolve_type(&param.ty, self.schema.as_ref(), &self.type_names)?;
             if is_reserved_name(&param.name) {
                 return Err(SemanticError {
                     code: "QI4005",
@@ -273,7 +454,7 @@ impl<'u> Analyzer<'u> {
             }
             let id = ParameterId::new(context.params.len() as u32);
             if context.scopes[0]
-                .insert(param.name.clone(), (Binding::Param(id), type_of(param.ty)))
+                .insert(param.name.clone(), (Binding::Param(id), ty.clone()))
                 .is_some()
             {
                 return Err(SemanticError {
@@ -284,7 +465,8 @@ impl<'u> Analyzer<'u> {
             }
             context
                 .params
-                .push(TypedParameter::new(id, param.name, param.span, type_of(param.ty)));
+                .push(TypedParameter::new(id, param.name, param.span, ty));
+            self.record_definition(param.span, param.span);
         }
 
         let body_decls: Vec<Stmt> = self
@@ -326,8 +508,18 @@ impl<'u> Analyzer<'u> {
         context: &mut FnContext,
         stmts: &[Stmt],
     ) -> Result<Vec<TypedStmt>, SemanticError> {
+        self.with_depth(|analyzer| analyzer.type_stmts_inner(context, stmts))
+    }
+
+    fn type_stmts_inner(
+        &mut self,
+        context: &mut FnContext,
+        stmts: &[Stmt],
+    ) -> Result<Vec<TypedStmt>, SemanticError> {
+        self.observe()?;
         let mut typed = Vec::with_capacity(stmts.len());
         for stmt in stmts {
+            self.observe()?;
             match stmt {
                 // `for` desugars into two shared-IR statements: the variable
                 // initialization plus a condition-controlled loop whose body
@@ -339,15 +531,7 @@ impl<'u> Analyzer<'u> {
                     start,
                     end,
                     body,
-                } => typed.extend(self.type_for(
-                    context,
-                    *span,
-                    var,
-                    *var_span,
-                    start,
-                    end,
-                    body,
-                )?),
+                } => typed.extend(self.type_for(context, *span, var, *var_span, start, end, body)?),
                 other => typed.push(self.type_stmt(context, other)?),
             }
         }
@@ -359,7 +543,13 @@ impl<'u> Analyzer<'u> {
         context: &mut FnContext,
         stmt: &Stmt,
     ) -> Result<TypedStmt, SemanticError> {
+        self.observe()?;
         match stmt {
+            Stmt::Match {
+                span,
+                scrutinee,
+                arms,
+            } => self.type_match(context, *span, scrutinee, arms),
             Stmt::Let {
                 name,
                 name_span,
@@ -370,7 +560,9 @@ impl<'u> Analyzer<'u> {
                 if typed_value.ty == Type::Unit {
                     return Err(SemanticError {
                         code: "QI4102",
-                        message: "`let` bindings cannot hold Unit; this expression produces no value".into(),
+                        message:
+                            "`let` bindings cannot hold Unit; this expression produces no value"
+                                .into(),
                         span: value.span,
                     });
                 }
@@ -398,14 +590,15 @@ impl<'u> Analyzer<'u> {
                     id,
                     name.clone(),
                     *name_span,
-                    typed_value.ty,
+                    typed_value.ty.clone(),
                 ));
                 let scope = context.scopes.last_mut().unwrap();
-                scope.insert(name.clone(), (Binding::Local(id), typed_value.ty));
+                scope.insert(name.clone(), (Binding::Local(id), typed_value.ty.clone()));
+                self.record_definition(*name_span, *name_span);
                 Ok(TypedStmt::let_binding(*span, id, typed_value))
             }
             Stmt::Return { span, value } => {
-                let expected = context.return_type;
+                let expected = context.return_type.clone();
                 match (value, expected) {
                     // The shared IR has no unit-return statement (the bounded
                     // Jin subset never had bare returns), so qi rejects them
@@ -425,7 +618,7 @@ impl<'u> Analyzer<'u> {
                     }
                     (Some(expr), None) => {
                         let typed = self.type_expr(context, expr)?;
-                        context.return_type = Some(typed.ty);
+                        context.return_type = Some(typed.ty.clone());
                         Ok(TypedStmt::return_value(*span, typed))
                     }
                     (Some(expr), Some(expected)) => {
@@ -474,7 +667,9 @@ impl<'u> Analyzer<'u> {
                     }
                     None => None,
                 };
-                Ok(TypedStmt::conditional(*span, typed_cond, typed_then, typed_else))
+                Ok(TypedStmt::conditional(
+                    *span, typed_cond, typed_then, typed_else,
+                ))
             }
             Stmt::While { span, cond, body } => {
                 let typed_cond = self.type_expr(context, cond)?;
@@ -524,25 +719,30 @@ impl<'u> Analyzer<'u> {
                 // Only an existing local may be assigned; parameters and
                 // undeclared names are rejected. The shared lowering re-checks
                 // the value type against the declared slot type.
-                let (binding, expected) = self
-                    .lookup(context, name)
-                    .ok_or_else(|| SemanticError {
+                let (binding, expected) =
+                    self.lookup(context, name).ok_or_else(|| SemanticError {
                         code: "QI4101",
                         message: format!("cannot assign to unknown name `{name}`"),
                         span: *name_span,
                     })?;
                 let local = match binding {
                     Binding::Local(local) => local,
-                    Binding::Param(_) => {
+                    Binding::Param(_) | Binding::Pattern(_) => {
+                        let kind = if matches!(binding, Binding::Param(_)) {
+                            "parameter"
+                        } else {
+                            "pattern binding"
+                        };
                         return Err(SemanticError {
                             code: "QI4110",
                             message: format!(
-                                "parameter `{name}` is immutable; introduce a `let` binding instead"
+                                "{kind} `{name}` is immutable; introduce a `let` binding instead"
                             ),
                             span: *name_span,
                         });
                     }
                 };
+                self.record_binding(context, binding, *name_span);
                 let typed_value = self.type_expr(context, value)?;
                 if typed_value.ty != expected {
                     return Err(SemanticError {
@@ -581,11 +781,337 @@ impl<'u> Analyzer<'u> {
         }
     }
 
+    fn named_declaration(
+        &self,
+        name: &str,
+        span: Span,
+    ) -> Result<(SchemaTypeId, RawDecl), SemanticError> {
+        self.observe()?;
+        let raw = self
+            .type_names
+            .get(name)
+            .ok_or_else(|| semantic("QI4101", format!("unknown type `{name}`"), span))?;
+        let schema = self.schema.as_ref().unwrap();
+        let id = schema.type_id(*raw).unwrap();
+        let declaration = schema.declaration(&id).unwrap().clone();
+        Ok((id, declaration))
+    }
+
+    fn type_structure(
+        &mut self,
+        context: &mut FnContext,
+        name: &str,
+        name_span: Span,
+        fields: &[(String, Span, Expr)],
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
+        let (id, declaration) = self.named_declaration(name, name_span)?;
+        let RawDeclKind::Struct(members) = declaration.kind else {
+            return Err(semantic(
+                "QI4102",
+                "struct construction requires a struct type, found enum",
+                name_span,
+            ));
+        };
+        let mut seen = vec![false; members.len()];
+        let mut typed_fields = Vec::new();
+        for (name, field_span, value) in fields {
+            let (index, member) = members
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.name == *name)
+                .ok_or_else(|| {
+                    semantic("QI4101", format!("unknown field `{name}`"), *field_span)
+                })?;
+            if seen[index] {
+                return Err(semantic(
+                    "QI4104",
+                    format!("duplicate field argument `{name}`"),
+                    *field_span,
+                ));
+            }
+            seen[index] = true;
+            self.record_field(&declaration.name, name, *field_span);
+            let typed = self.type_expr(context, value)?;
+            let expected = member_type(member.ty, self.schema.as_ref().unwrap());
+            if typed.ty != expected {
+                return Err(semantic(
+                    "QI4102",
+                    format!(
+                        "field `{name}` requires {}, found {}",
+                        expected.name(),
+                        typed.ty.name()
+                    ),
+                    value.span,
+                ));
+            }
+            typed_fields.push(TypedFieldInitializer {
+                field: index,
+                span: *field_span,
+                value: typed,
+            });
+        }
+        if let Some(index) = seen.iter().position(|seen| !seen) {
+            return Err(semantic(
+                "QI4006",
+                format!("missing field argument `{}`", members[index].name),
+                name_span,
+            ));
+        }
+        Ok(TypedExpr {
+            span,
+            ty: Type::Named(id.clone()),
+            kind: TypedExprKind::StructConstruct {
+                ty: id,
+                fields: typed_fields,
+            },
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn type_enumeration(
+        &mut self,
+        context: &mut FnContext,
+        name: &str,
+        name_span: Span,
+        variant: &str,
+        variant_span: Span,
+        payloads: Option<&[Expr]>,
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
+        let (id, declaration) = self.named_declaration(name, name_span)?;
+        let RawDeclKind::Enum(variants) = declaration.kind else {
+            return Err(semantic(
+                "QI4102",
+                "variant construction requires an enum type, found struct",
+                name_span,
+            ));
+        };
+        let (index, member) = variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.name == variant)
+            .ok_or_else(|| {
+                semantic(
+                    "QI4101",
+                    format!("unknown variant `{variant}`"),
+                    variant_span,
+                )
+            })?;
+        self.record_variant(&declaration.name, variant, variant_span);
+        if member.payloads.is_empty() != payloads.is_none()
+            || member.payloads.len() != payloads.map_or(0, <[Expr]>::len)
+        {
+            return Err(semantic(
+                "QI4006",
+                "variant payload count or parentheses do not match its declaration",
+                variant_span,
+            ));
+        }
+        let mut typed_payloads = Vec::new();
+        for (value, raw) in payloads.unwrap_or(&[]).iter().zip(&member.payloads) {
+            let typed = self.type_expr(context, value)?;
+            let expected = member_type(*raw, self.schema.as_ref().unwrap());
+            if typed.ty != expected {
+                return Err(semantic(
+                    "QI4102",
+                    format!(
+                        "variant payload requires {}, found {}",
+                        expected.name(),
+                        typed.ty.name()
+                    ),
+                    value.span,
+                ));
+            }
+            typed_payloads.push(typed);
+        }
+        Ok(TypedExpr {
+            span,
+            ty: Type::Named(id.clone()),
+            kind: TypedExprKind::EnumConstruct {
+                ty: id,
+                variant: index,
+                payloads: typed_payloads,
+                variant_span,
+            },
+        })
+    }
+
+    fn type_match(
+        &mut self,
+        context: &mut FnContext,
+        span: Span,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+    ) -> Result<TypedStmt, SemanticError> {
+        self.observe()?;
+        let value = self.type_expr(context, scrutinee)?;
+        let Type::Named(enum_ty) = &value.ty else {
+            return Err(semantic(
+                "QI4102",
+                "match requires an enum value",
+                scrutinee.span,
+            ));
+        };
+        let declaration = self
+            .schema
+            .as_ref()
+            .unwrap()
+            .declaration(enum_ty)
+            .unwrap()
+            .clone();
+        let RawDeclKind::Enum(variants) = declaration.kind else {
+            return Err(semantic(
+                "QI4102",
+                "match requires an enum value, found struct",
+                scrutinee.span,
+            ));
+        };
+        let mut covered = vec![false; variants.len()];
+        let mut typed_arms = Vec::new();
+        for (arm_index, arm) in arms.iter().enumerate() {
+            if covered.iter().all(|covered| *covered) {
+                return Err(semantic(
+                    "QI4104",
+                    "unreachable match arm after complete coverage",
+                    arm.span,
+                ));
+            }
+            context.scopes.push(HashMap::new());
+            let pattern = match &arm.pattern {
+                MatchPattern::Wildcard => {
+                    if arm_index + 1 != arms.len() {
+                        return Err(semantic(
+                            "QI4104",
+                            "wildcard match arm must be last",
+                            arm.span,
+                        ));
+                    }
+                    covered.fill(true);
+                    TypedMatchPattern::Wildcard
+                }
+                MatchPattern::Variant {
+                    ty,
+                    ty_span,
+                    variant,
+                    variant_span,
+                    bindings,
+                    ..
+                } => {
+                    let (pattern_ty, _) = self.named_declaration(ty, *ty_span)?;
+                    if &pattern_ty != enum_ty {
+                        return Err(semantic(
+                            "QI4102",
+                            "pattern enum type does not match the scrutinee",
+                            *ty_span,
+                        ));
+                    }
+                    let (index, member) = variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.name == *variant)
+                        .ok_or_else(|| {
+                            semantic(
+                                "QI4101",
+                                format!("unknown variant `{variant}`"),
+                                *variant_span,
+                            )
+                        })?;
+                    self.record_variant(&declaration.name, variant, *variant_span);
+                    if covered[index] {
+                        return Err(semantic("QI4104", "duplicate match variant", *variant_span));
+                    }
+                    covered[index] = true;
+                    if member.payloads.is_empty() != bindings.is_none()
+                        || member.payloads.len() != bindings.as_ref().map_or(0, Vec::len)
+                    {
+                        return Err(semantic(
+                            "QI4006",
+                            "pattern payload count or parentheses do not match its variant",
+                            *variant_span,
+                        ));
+                    }
+                    let mut slots = Vec::new();
+                    for (payload, (name, name_span)) in
+                        bindings.as_deref().unwrap_or(&[]).iter().enumerate()
+                    {
+                        if name == "_" {
+                            slots.push(None);
+                            continue;
+                        }
+                        if is_reserved_name(name) {
+                            return Err(semantic(
+                                "QI4005",
+                                format!("pattern binding `{name}` collides with a reserved name"),
+                                *name_span,
+                            ));
+                        }
+                        if self.lookup(context, name).is_some() {
+                            return Err(semantic(
+                                "QI4104",
+                                format!("duplicate binding name `{name}` in this function"),
+                                *name_span,
+                            ));
+                        }
+                        let ty =
+                            member_type(member.payloads[payload], self.schema.as_ref().unwrap());
+                        let id = LocalId::new(context.next_local);
+                        context.next_local += 1;
+                        context.locals.push(TypedLocal::pattern(
+                            id,
+                            name.clone(),
+                            *name_span,
+                            ty.clone(),
+                            enum_ty.clone(),
+                            index,
+                            payload,
+                        ));
+                        context
+                            .scopes
+                            .last_mut()
+                            .unwrap()
+                            .insert(name.clone(), (Binding::Pattern(id), ty));
+                        slots.push(Some(id));
+                        self.record_definition(*name_span, *name_span);
+                    }
+                    TypedMatchPattern::Variant {
+                        variant: index,
+                        bindings: slots,
+                    }
+                }
+            };
+            let body = self.type_block(context, &arm.body)?;
+            context.scopes.pop();
+            typed_arms.push(TypedMatchArm {
+                span: arm.span,
+                pattern,
+                body,
+            });
+        }
+        if covered.iter().any(|covered| !covered) {
+            return Err(semantic(
+                "QI4108",
+                "match does not cover every enum variant",
+                span,
+            ));
+        }
+        Ok(TypedStmt {
+            span,
+            kind: TypedStmtKind::Match {
+                scrutinee: value,
+                arms: typed_arms,
+            },
+        })
+    }
+
     fn type_block(
         &mut self,
         context: &mut FnContext,
         block: &Block,
     ) -> Result<TypedBlock, SemanticError> {
+        self.observe()?;
         let statements = self.type_stmts(context, &block.stmts)?;
         Ok(TypedBlock::new(block.span, statements))
     }
@@ -609,6 +1135,7 @@ impl<'u> Analyzer<'u> {
         end: &Expr,
         body: &Block,
     ) -> Result<Vec<TypedStmt>, SemanticError> {
+        self.observe()?;
         let typed_start = self.type_expr(context, start)?;
         if typed_start.ty != Type::Int {
             return Err(SemanticError {
@@ -647,15 +1174,13 @@ impl<'u> Analyzer<'u> {
         context.scopes.push(HashMap::new());
         let scope = context.scopes.last_mut().unwrap();
         scope.insert(var.to_string(), (Binding::Local(local), Type::Int));
+        self.record_definition(var_span, var_span);
 
         let typed_end = self.type_expr(context, end)?;
         if typed_end.ty != Type::Int {
             return Err(SemanticError {
                 code: "QI4102",
-                message: format!(
-                    "`for` range end must be Int, found {}",
-                    typed_end.ty.name()
-                ),
+                message: format!("`for` range end must be Int, found {}", typed_end.ty.name()),
                 span: end.span,
             });
         }
@@ -693,29 +1218,150 @@ impl<'u> Analyzer<'u> {
         )
     }
 
-    /// Types one expression. String `+` String and String `==` String are
-    /// deliberate qi sugar: they desugar to the shared stdlib calls, so no
-    /// extra bytecode is required.
+    /// Calls an internal Boolean helper owned by this operation's source
+    /// module. Every generated node uses the comparison span, while argument
+    /// expressions keep their original spans and left-to-right evaluation.
+    fn comparison_helper_call(
+        &mut self,
+        module: ModuleId,
+        span: Span,
+        helper: ComparisonHelper,
+        args: Vec<TypedExpr>,
+    ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
+        let index = self
+            .signatures
+            .len()
+            .checked_add(self.comparison_helpers.len())
+            .ok_or_else(|| function_id_limit_error(span))?;
+        let id = checked_function_id(index, span)?;
+        let parameter = |raw| TypedExpr::parameter(span, ParameterId::new(raw), Type::Bool);
+        let boolean = |value| TypedExpr::boolean(span, value);
+        let branch = |condition, value| {
+            TypedStmt::conditional(
+                span,
+                condition,
+                TypedBlock::new(span, vec![TypedStmt::return_value(span, value)]),
+                None,
+            )
+        };
+        let (name, arity, body) = match helper {
+            ComparisonHelper::Equal => (
+                "eq",
+                2,
+                vec![
+                    branch(parameter(0), parameter(1)),
+                    branch(parameter(1), boolean(false)),
+                    TypedStmt::return_value(span, boolean(true)),
+                ],
+            ),
+            ComparisonHelper::Not => (
+                "not",
+                1,
+                vec![
+                    branch(parameter(0), boolean(false)),
+                    TypedStmt::return_value(span, boolean(true)),
+                ],
+            ),
+        };
+        let parameters = (0..arity)
+            .map(|raw| {
+                TypedParameter::new(ParameterId::new(raw), format!("p{raw}"), span, Type::Bool)
+            })
+            .collect();
+        // '$' is not a Qi identifier character. Keep this name out of the
+        // source lookup map; VM host reflection is a separate public API.
+        self.comparison_helpers.push(TypedFunction::new(
+            id,
+            module,
+            format!("$qi${name}${}", id.raw()),
+            span,
+            parameters,
+            Type::Bool,
+            body,
+        ));
+        Ok(TypedExpr::call_with_type(
+            span,
+            Type::Bool,
+            CallTarget::Function(id),
+            args,
+        ))
+    }
+
+    /// Types one expression, expressing string and Boolean comparison sugar
+    /// entirely through existing shared calls and typed control flow.
     fn type_expr(
         &mut self,
         context: &mut FnContext,
         expr: &Expr,
     ) -> Result<TypedExpr, SemanticError> {
+        self.with_depth(|analyzer| analyzer.type_expr_inner(context, expr))
+    }
+
+    fn type_expr_inner(
+        &mut self,
+        context: &mut FnContext,
+        expr: &Expr,
+    ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
         match &expr.kind {
+            ExprKind::Invoke { callee, args } => {
+                self.type_indirect_call(context, callee, args, expr.span)
+            }
+            ExprKind::Specialize { .. } => Err(semantic(
+                "QI4401",
+                "generic application was not instantiated",
+                expr.span,
+            )),
+            ExprKind::Closure { .. } => self.type_closure_value(context, expr),
+            ExprKind::ListNew { ty } => {
+                let Type::List(id) = resolve_type(ty, self.schema.as_ref(), &self.type_names)?
+                else {
+                    return Err(semantic(
+                        "QI4102",
+                        "List constructor requires an explicit element type",
+                        expr.span,
+                    ));
+                };
+                Ok(TypedExpr {
+                    span: expr.span,
+                    ty: Type::List(id.clone()),
+                    kind: TypedExprKind::ListNew { ty: id },
+                })
+            }
             ExprKind::Str(value) => Ok(TypedExpr::string(expr.span, value.clone())),
             ExprKind::Int(value) => Ok(TypedExpr::integer(expr.span, *value)),
             ExprKind::Bool(value) => Ok(TypedExpr::boolean(expr.span, *value)),
+            ExprKind::Float(value) => {
+                let value = FiniteFloat::parse(value).map_err(|error| {
+                    semantic(
+                        "QI4202",
+                        format!("invalid finite Float literal: {error}"),
+                        expr.span,
+                    )
+                })?;
+                Ok(TypedExpr::float(expr.span, value))
+            }
             ExprKind::Ident(name) => {
-                let (binding, ty) = self
-                    .lookup(context, name)
-                    .ok_or_else(|| SemanticError {
-                        code: "QI4101",
-                        message: format!("unknown name `{name}`"),
-                        span: expr.span,
-                    })?;
+                let Some((binding, ty)) = self.lookup(context, name) else {
+                    if self.by_name.contains_key(name)
+                        || StdlibFunction::from_name(name).is_some()
+                        || builtin_by_name(name).is_some()
+                    {
+                        return self.type_function_reference(context, name, expr.span);
+                    }
+                    return Err(semantic(
+                        "QI4101",
+                        format!("unknown name `{name}`"),
+                        expr.span,
+                    ));
+                };
+                self.record_binding(context, binding, expr.span);
                 Ok(match binding {
                     Binding::Param(id) => TypedExpr::parameter(expr.span, id, ty),
-                    Binding::Local(id) => TypedExpr::local(expr.span, id, ty),
+                    Binding::Local(id) | Binding::Pattern(id) => {
+                        TypedExpr::local(expr.span, id, ty)
+                    }
                 })
             }
             ExprKind::Call {
@@ -723,8 +1369,91 @@ impl<'u> Analyzer<'u> {
                 callee_span,
                 args,
             } => self.type_call(context, callee, *callee_span, args, expr.span),
+            ExprKind::StructConstruct {
+                name,
+                name_span,
+                fields,
+            } => self.type_structure(context, name, *name_span, fields, expr.span),
+            ExprKind::EnumConstruct {
+                name,
+                name_span,
+                variant,
+                variant_span,
+                payloads,
+            } => self.type_enumeration(
+                context,
+                name,
+                *name_span,
+                variant,
+                *variant_span,
+                payloads.as_deref(),
+                expr.span,
+            ),
+            ExprKind::FieldRead {
+                value,
+                field,
+                field_span,
+            } => {
+                let typed = self.type_expr(context, value)?;
+                let Type::Named(id) = &typed.ty else {
+                    return Err(semantic(
+                        "QI4102",
+                        "field access requires a struct value",
+                        *field_span,
+                    ));
+                };
+                let schema = self.schema.as_ref().unwrap();
+                let declaration = schema.declaration(id).unwrap();
+                let RawDeclKind::Struct(fields) = &declaration.kind else {
+                    return Err(semantic(
+                        "QI4102",
+                        "field access requires a struct, found enum",
+                        *field_span,
+                    ));
+                };
+                let (index, member) = fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| f.name == *field)
+                    .ok_or_else(|| {
+                        semantic("QI4101", format!("unknown field `{field}`"), *field_span)
+                    })?;
+                let ty = member_type(member.ty, schema);
+                self.record_field(&declaration.name, field, *field_span);
+                Ok(TypedExpr {
+                    span: expr.span,
+                    ty,
+                    kind: TypedExprKind::FieldRead {
+                        value: Box::new(typed),
+                        field: index,
+                        field_span: *field_span,
+                    },
+                })
+            }
             ExprKind::Unary { op, expr: operand } => {
                 let typed = self.type_expr(context, operand)?;
+                if *op == UnOp::Not {
+                    if typed.ty != Type::Bool {
+                        return Err(semantic(
+                            "QI4201",
+                            "unary `!` needs a Bool operand",
+                            operand.span,
+                        ));
+                    }
+                    return self.comparison_helper_call(
+                        context.module,
+                        expr.span,
+                        ComparisonHelper::Not,
+                        vec![typed],
+                    );
+                }
+                if typed.ty == Type::Float {
+                    return Ok(TypedExpr::unary(
+                        expr.span,
+                        UnaryOperator::FloatNegate,
+                        typed,
+                    ));
+                }
                 if typed.ty != Type::Int {
                     return Err(SemanticError {
                         code: "QI4201",
@@ -737,12 +1466,75 @@ impl<'u> Analyzer<'u> {
                 }
                 let operator = match op {
                     UnOp::Neg => UnaryOperator::Negate,
+                    UnOp::Not => unreachable!("Boolean negation was handled above"),
                 };
                 Ok(TypedExpr::unary(expr.span, operator, typed))
             }
             ExprKind::Binary { op, left, right } => {
                 let typed_left = self.type_expr(context, left)?;
                 let typed_right = self.type_expr(context, right)?;
+
+                if typed_left.ty == Type::Float && typed_right.ty == Type::Float {
+                    let operator = match op {
+                        BinOp::Add => Some(BinaryOperator::FloatAdd),
+                        BinOp::Sub => Some(BinaryOperator::FloatSubtract),
+                        BinOp::Mul => Some(BinaryOperator::FloatMultiply),
+                        BinOp::Div => Some(BinaryOperator::FloatDivide),
+                        BinOp::Lt => Some(BinaryOperator::FloatLessThan),
+                        BinOp::Le => Some(BinaryOperator::FloatLessOrEqual),
+                        BinOp::Gt => Some(BinaryOperator::FloatGreaterThan),
+                        BinOp::Ge => Some(BinaryOperator::FloatGreaterOrEqual),
+                        BinOp::Eq => Some(BinaryOperator::FloatEqual),
+                        BinOp::Ne => Some(BinaryOperator::FloatNotEqual),
+                        BinOp::And | BinOp::Or => None,
+                    };
+                    if let Some(operator) = operator {
+                        return Ok(TypedExpr::binary(
+                            expr.span,
+                            operator,
+                            typed_left,
+                            typed_right,
+                        ));
+                    }
+                }
+
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    if typed_left.ty != Type::Bool || typed_right.ty != Type::Bool {
+                        return Err(semantic(
+                            "QI4201",
+                            "logical operators require two Bool operands",
+                            expr.span,
+                        ));
+                    }
+                    return self.short_circuit_call(
+                        context.module,
+                        expr.span,
+                        *op,
+                        typed_left,
+                        typed_right,
+                    );
+                }
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && typed_left.ty == typed_right.ty
+                    && matches!(typed_left.ty, Type::Named(_) | Type::List(_))
+                {
+                    let equal = self.aggregate_equality_call(
+                        context.module,
+                        expr.span,
+                        typed_left,
+                        typed_right,
+                    )?;
+                    return if *op == BinOp::Eq {
+                        Ok(equal)
+                    } else {
+                        self.comparison_helper_call(
+                            context.module,
+                            expr.span,
+                            ComparisonHelper::Not,
+                            vec![equal],
+                        )
+                    };
+                }
 
                 // qi sugar: String + String concatenates through the shared
                 // stdlib, so no extra bytecode is required.
@@ -757,22 +1549,53 @@ impl<'u> Analyzer<'u> {
                         vec![typed_left, typed_right],
                     ));
                 }
-                // qi sugar: String == String compares exact text through the
-                // shared stdlib. String != String stays unsupported until the
-                // language has a Bool negation to desugar it to.
-                if *op == BinOp::Eq
+                // Keep String == as its existing direct stdlib call; String
+                // != negates that result through one per-location helper.
+                if matches!(op, BinOp::Eq | BinOp::Ne)
                     && typed_left.ty == Type::String
                     && typed_right.ty == Type::String
                 {
-                    return Ok(TypedExpr::call_with_type(
+                    let equal = TypedExpr::call_with_type(
                         expr.span,
                         Type::Bool,
                         CallTarget::Stdlib(StdlibFunction::StringEquals),
                         vec![typed_left, typed_right],
-                    ));
+                    );
+                    return if *op == BinOp::Eq {
+                        Ok(equal)
+                    } else {
+                        self.comparison_helper_call(
+                            context.module,
+                            expr.span,
+                            ComparisonHelper::Not,
+                            vec![equal],
+                        )
+                    };
+                }
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && typed_left.ty == Type::Bool
+                    && typed_right.ty == Type::Bool
+                {
+                    let equal = self.comparison_helper_call(
+                        context.module,
+                        expr.span,
+                        ComparisonHelper::Equal,
+                        vec![typed_left, typed_right],
+                    )?;
+                    return if *op == BinOp::Eq {
+                        Ok(equal)
+                    } else {
+                        self.comparison_helper_call(
+                            context.module,
+                            expr.span,
+                            ComparisonHelper::Not,
+                            vec![equal],
+                        )
+                    };
                 }
 
                 let operator = match op {
+                    BinOp::And | BinOp::Or => unreachable!("logical operators were handled above"),
                     BinOp::Add => BinaryOperator::Add,
                     BinOp::Sub => BinaryOperator::Subtract,
                     BinOp::Mul => BinaryOperator::Multiply,
@@ -785,11 +1608,11 @@ impl<'u> Analyzer<'u> {
                     BinOp::Ne => BinaryOperator::NotEqual,
                 };
                 if typed_left.ty != Type::Int || typed_right.ty != Type::Int {
-                    let hint = matches!(op, BinOp::Eq | BinOp::Ne)
-                        .then(|| {
-                            " (String supports == via string_equals; != is not available yet)"
-                        })
-                        .unwrap_or("");
+                    let hint = if matches!(op, BinOp::Eq | BinOp::Ne) {
+                        " (== and != also accept two String operands or two Bool operands)"
+                    } else {
+                        ""
+                    };
                     return Err(SemanticError {
                         code: "QI4201",
                         message: format!(
@@ -802,7 +1625,12 @@ impl<'u> Analyzer<'u> {
                         span: expr.span,
                     });
                 }
-                Ok(TypedExpr::binary(expr.span, operator, typed_left, typed_right))
+                Ok(TypedExpr::binary(
+                    expr.span,
+                    operator,
+                    typed_left,
+                    typed_right,
+                ))
             }
         }
     }
@@ -817,6 +1645,73 @@ impl<'u> Analyzer<'u> {
         args: &[Expr],
         call_span: Span,
     ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
+        let mut parts = callee.split('.');
+        let root = parts.next().unwrap_or(callee);
+        if self.lookup(context, root).is_some() {
+            let mut value = Expr {
+                span: callee_span,
+                kind: ExprKind::Ident(root.to_owned()),
+            };
+            for field in parts {
+                value = Expr {
+                    span: callee_span,
+                    kind: ExprKind::FieldRead {
+                        value: Box::new(value),
+                        field: field.to_owned(),
+                        field_span: callee_span,
+                    },
+                };
+            }
+            let first_definition = self.definitions.map(|index| index.len()).unwrap_or(0);
+            let result = self.type_indirect_call(context, &value, args, call_span);
+            if let Some(index) = self.definitions {
+                index.resolve_call_components(callee_span, first_definition);
+            }
+            return result;
+        }
+        if matches!(
+            callee,
+            "list_length"
+                | "list_get"
+                | "list_append"
+                | "list_set"
+                | "list_remove"
+                | "$qi$map_find_key"
+        ) {
+            return self.type_list_call(context, callee, args, call_span);
+        }
+        if matches!(
+            callee,
+            "sys_read_utf8"
+                | "sys_preflight_new_utf8"
+                | "string_split"
+                | "string_utf8_length"
+                | "string_slice"
+        ) || application_extensions::is_operation(callee)
+        {
+            return self.type_system_call(context, callee, args, call_span);
+        }
+        if self.application && matches!(callee, "print" | "println" | "read_line") {
+            return Err(semantic("QI4005", "application output is only delivered through AppResult; print/println/read_line are disabled", callee_span));
+        }
+        if callee == "List" {
+            return Err(semantic(
+                "QI4102",
+                "empty List construction requires List<T>()",
+                call_span,
+            ));
+        }
+        if self.type_names.contains_key(callee) {
+            if !args.is_empty() {
+                return Err(semantic(
+                    "QI4006",
+                    "struct constructors require named field arguments",
+                    call_span,
+                ));
+            }
+            return self.type_structure(context, callee, callee_span, &[], call_span);
+        }
         if let Some(builtin) = builtin_by_name(callee) {
             return self.type_builtin(context, builtin, args, call_span);
         }
@@ -875,6 +1770,257 @@ impl<'u> Analyzer<'u> {
         ))
     }
 
+    fn type_list_call(
+        &mut self,
+        context: &mut FnContext,
+        callee: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
+        let arity = match callee {
+            "list_length" => 1,
+            "list_set" => 3,
+            _ => 2,
+        };
+        if args.len() != arity {
+            return Err(semantic(
+                "QI4006",
+                format!("`{callee}` takes {arity} argument(s), found {}", args.len()),
+                span,
+            ));
+        }
+        let value = self.type_expr(context, &args[0])?;
+        let Type::List(ty) = &value.ty else {
+            return Err(semantic(
+                "QI4102",
+                format!("`{callee}` requires a List as its first argument"),
+                args[0].span,
+            ));
+        };
+        let ty = ty.clone();
+        let (result_type, kind) = match callee {
+            "$qi$map_find_key" => {
+                let key = self.type_expr(context, &args[1])?;
+                let schema = self.schema.as_ref().unwrap();
+                let Type::Named(entry) =
+                    list_element_type(schema.list_element(&ty).unwrap(), schema)
+                else {
+                    return Err(semantic(
+                        "QI4102",
+                        "Map entries must be nominal structs",
+                        span,
+                    ));
+                };
+                let declaration = schema.declaration(&entry).unwrap();
+                let RawDeclKind::Struct(fields) = &declaration.kind else {
+                    return Err(semantic("QI4102", "Map entries must be structs", span));
+                };
+                let expected = fields.first().map(|field| member_type(field.ty, schema));
+                if expected.as_ref() != Some(&key.ty)
+                    || !matches!(key.ty, Type::Int | Type::Float | Type::Bool | Type::String)
+                {
+                    return Err(semantic(
+                        "QI4102",
+                        "primitive Map lookup requires an exactly matching scalar key",
+                        args[1].span,
+                    ));
+                }
+                (
+                    Type::Int,
+                    TypedExprKind::ListFindKey {
+                        ty,
+                        field: 0,
+                        value: Box::new(value),
+                        key: Box::new(key),
+                    },
+                )
+            }
+            "list_length" => (
+                Type::Int,
+                TypedExprKind::ListLength {
+                    ty,
+                    value: Box::new(value),
+                },
+            ),
+            "list_get" => {
+                let index = self.type_expr(context, &args[1])?;
+                if index.ty != Type::Int {
+                    return Err(semantic(
+                        "QI4102",
+                        "list_get index must be Int",
+                        args[1].span,
+                    ));
+                }
+                let schema = self.schema.as_ref().unwrap();
+                let element = list_element_type(schema.list_element(&ty).unwrap(), schema);
+                (
+                    element,
+                    TypedExprKind::ListGet {
+                        ty,
+                        value: Box::new(value),
+                        index: Box::new(index),
+                    },
+                )
+            }
+            "list_set" | "list_remove" => {
+                let index = self.type_expr(context, &args[1])?;
+                if index.ty != Type::Int {
+                    return Err(semantic(
+                        "QI4102",
+                        format!("{callee} index must be Int"),
+                        args[1].span,
+                    ));
+                }
+                let kind = if callee == "list_remove" {
+                    TypedExprKind::ListRemove {
+                        ty: ty.clone(),
+                        value: Box::new(value),
+                        index: Box::new(index),
+                    }
+                } else {
+                    let item = self.type_expr(context, &args[2])?;
+                    let schema = self.schema.as_ref().unwrap();
+                    let element = list_element_type(schema.list_element(&ty).unwrap(), schema);
+                    if item.ty != element {
+                        return Err(semantic(
+                            "QI4102",
+                            "list_set item must exactly match the List element type",
+                            args[2].span,
+                        ));
+                    }
+                    TypedExprKind::ListSet {
+                        ty: ty.clone(),
+                        value: Box::new(value),
+                        index: Box::new(index),
+                        item: Box::new(item),
+                    }
+                };
+                (Type::List(ty), kind)
+            }
+            _ => {
+                let item = self.type_expr(context, &args[1])?;
+                let schema = self.schema.as_ref().unwrap();
+                let element = list_element_type(schema.list_element(&ty).unwrap(), schema);
+                if item.ty != element {
+                    return Err(semantic(
+                        "QI4102",
+                        "list_append item must exactly match the List element type",
+                        args[1].span,
+                    ));
+                }
+                (
+                    Type::List(ty.clone()),
+                    TypedExprKind::ListAppend {
+                        ty,
+                        value: Box::new(value),
+                        item: Box::new(item),
+                    },
+                )
+            }
+        };
+        Ok(TypedExpr {
+            span,
+            ty: result_type,
+            kind,
+        })
+    }
+
+    fn type_system_call(
+        &mut self,
+        context: &mut FnContext,
+        callee: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
+        if !self.application {
+            return Err(semantic(
+                "QI4005",
+                "system calls require the explicit application profile",
+                span,
+            ));
+        }
+        let schema = self.schema.as_ref().unwrap();
+        let strings = Type::List(schema.list_type(RawListElement::String).unwrap());
+        let named = |name: &str| Type::Named(schema.type_id(self.type_names[name]).unwrap());
+        let (operation, expected, result_type) = match callee {
+            "sys_now_millis" => (SystemOperation::NowMillis, vec![], named("SysTimeResult")),
+            "sys_json_get" => (
+                SystemOperation::JsonGet,
+                vec![Type::String, Type::String],
+                named("SysJsonResult"),
+            ),
+            "sys_http_get" => (
+                SystemOperation::HttpGet,
+                vec![Type::String],
+                named("SysHttpResult"),
+            ),
+            "sys_db_query" => (
+                SystemOperation::DbQuery,
+                vec![Type::String, Type::String, Type::String],
+                named("SysDbResult"),
+            ),
+            "sys_read_utf8" => (
+                SystemOperation::ReadUtf8,
+                vec![Type::String],
+                named("ReadText"),
+            ),
+            "sys_preflight_new_utf8" => (
+                SystemOperation::PreflightNewUtf8,
+                vec![Type::String, strings],
+                named("OutputPreflight"),
+            ),
+            "string_utf8_length" => (
+                SystemOperation::StringUtf8Length,
+                vec![Type::String],
+                Type::Int,
+            ),
+            "string_slice" => (
+                SystemOperation::StringSlice,
+                vec![Type::String, Type::Int, Type::Int],
+                Type::String,
+            ),
+            _ => (
+                SystemOperation::StringSplit,
+                vec![Type::String, Type::String],
+                strings,
+            ),
+        };
+        if args.len() != expected.len() {
+            return Err(semantic(
+                "QI4006",
+                format!(
+                    "`{callee}` takes {} argument(s), found {}",
+                    expected.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let mut arguments = Vec::with_capacity(args.len());
+        for (arg, ty) in args.iter().zip(expected) {
+            let value = self.type_expr(context, arg)?;
+            if value.ty != ty {
+                return Err(semantic(
+                    "QI4102",
+                    format!("invalid argument type for `{callee}`"),
+                    arg.span,
+                ));
+            }
+            arguments.push(value);
+        }
+        Ok(TypedExpr {
+            span,
+            ty: result_type.clone(),
+            kind: TypedExprKind::SystemCall {
+                operation,
+                arguments,
+                result_type,
+            },
+        })
+    }
+
     fn type_builtin(
         &mut self,
         context: &mut FnContext,
@@ -882,15 +2028,20 @@ impl<'u> Analyzer<'u> {
         args: &[Expr],
         call_span: Span,
     ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
         if args.len() != builtin.arity() {
             return Err(SemanticError {
                 code: "QI4006",
-                message: format!("`{}` takes exactly {} argument", builtin.name(), builtin.arity()),
+                message: format!(
+                    "`{}` takes exactly {} argument",
+                    builtin.name(),
+                    builtin.arity()
+                ),
                 span: call_span,
             });
         }
         let typed = self.type_expr(context, &args[0])?;
-        if !builtin.accepts_argument_type(typed.ty) {
+        if !builtin.accepts_argument_type(&typed.ty) {
             return Err(SemanticError {
                 code: "QI4102",
                 message: format!(
@@ -917,6 +2068,7 @@ impl<'u> Analyzer<'u> {
         args: &[Expr],
         call_span: Span,
     ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
         if args.len() != stdlib.arity() {
             return Err(SemanticError {
                 code: "QI4006",
@@ -932,7 +2084,7 @@ impl<'u> Analyzer<'u> {
         let mut typed_args = Vec::with_capacity(args.len());
         for (position, arg) in args.iter().enumerate() {
             let typed = self.type_expr(context, arg)?;
-            if !stdlib.accepts_argument_at(position, typed.ty) {
+            if !stdlib.accepts_argument_at(position, &typed.ty) {
                 return Err(SemanticError {
                     code: "QI4102",
                     message: format!(
@@ -941,7 +2093,7 @@ impl<'u> Analyzer<'u> {
                         stdlib.name(),
                         stdlib
                             .argument_type(position)
-                            .map(Type::name)
+                            .map(|ty| ty.name())
                             .unwrap_or("no value"),
                         typed.ty.name()
                     ),
@@ -962,10 +2114,26 @@ impl<'u> Analyzer<'u> {
     fn lookup(&self, context: &FnContext, name: &str) -> Option<(Binding, Type)> {
         for scope in context.scopes.iter().rev() {
             if let Some((binding, ty)) = scope.get(name) {
-                return Some((*binding, *ty));
+                return Some((*binding, ty.clone()));
             }
         }
         None
+    }
+}
+
+/// Guard the shared u32 identity boundary instead of wrapping source/helper
+/// IDs into an existing function. This code is distinct from type errors.
+fn checked_function_id(index: usize, span: Span) -> Result<FunctionId, SemanticError> {
+    u32::try_from(index)
+        .map(FunctionId::new)
+        .map_err(|_| function_id_limit_error(span))
+}
+
+fn function_id_limit_error(span: Span) -> SemanticError {
+    SemanticError {
+        code: "QI4007",
+        message: "too many source or internal functions for the shared IR function ID space".into(),
+        span,
     }
 }
 
@@ -1019,46 +2187,784 @@ fn rewrite_for_continue(stmts: &[Stmt], var: &str, var_span: Span) -> Vec<Stmt> 
                     stmts: rewrite_for_continue(&block.stmts, var, var_span),
                 }),
             }),
+            Stmt::Match {
+                span,
+                scrutinee,
+                arms,
+            } => rewritten.push(Stmt::Match {
+                span: *span,
+                scrutinee: scrutinee.clone(),
+                arms: arms
+                    .iter()
+                    .map(|arm| MatchArm {
+                        span: arm.span,
+                        pattern: arm.pattern.clone(),
+                        body: Block {
+                            span: arm.body.span,
+                            stmts: rewrite_for_continue(&arm.body.stmts, var, var_span),
+                        },
+                    })
+                    .collect(),
+            }),
             other => rewritten.push(other.clone()),
         }
     }
     rewritten
 }
 
-/// A statement list guarantees a value on every path when it contains a bare
-/// `return <value>`, an `if/else` whose two branches both guarantee one, or a
-/// `while true` whose body guarantees one (the constant condition means the
-/// body always runs at least once). This mirrors the shared lowering's proof.
-fn block_returns(stmts: &[Stmt]) -> bool {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Return { value: Some(_), .. } => return true,
-            Stmt::If {
-                then_block,
-                else_block: Some(else_block),
-                ..
-            } => {
-                if block_returns(&then_block.stmts) && block_returns(&else_block.stmts) {
-                    return true;
-                }
-            }
-            Stmt::While { cond, body, .. }
-                if cond.kind == ExprKind::Bool(true) && block_returns(&body.stmts) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+/// Possible exits from one statement list. Only normal paths reach the next
+/// statement; returns and loop control survive branch merges independently.
+#[derive(Clone, Copy, Default)]
+struct Flow {
+    normal: bool,
+    returns: bool,
+    breaks: bool,
+    continues: bool,
 }
 
-fn type_of(ty: TypeName) -> Type {
-    match ty {
+impl Flow {
+    fn normal() -> Self {
+        Self {
+            normal: true,
+            ..Self::default()
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            normal: self.normal || other.normal,
+            returns: self.returns || other.returns,
+            breaks: self.breaks || other.breaks,
+            continues: self.continues || other.continues,
+        }
+    }
+
+    fn only_returns(self) -> bool {
+        self.returns && !self.normal && !self.breaks && !self.continues
+    }
+}
+
+fn block_flow(stmts: &[Stmt]) -> Flow {
+    let mut flow = Flow::normal();
+    for stmt in stmts {
+        if !flow.normal {
+            break;
+        }
+        let next = match stmt {
+            Stmt::Return { value: Some(_), .. } => Flow {
+                returns: true,
+                ..Flow::default()
+            },
+            Stmt::Break { .. } => Flow {
+                breaks: true,
+                ..Flow::default()
+            },
+            Stmt::Continue { .. } => Flow {
+                continues: true,
+                ..Flow::default()
+            },
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => block_flow(&then_block.stmts).union(
+                else_block
+                    .as_ref()
+                    .map_or_else(Flow::normal, |block| block_flow(&block.stmts)),
+            ),
+            Stmt::Match { arms, .. } if !arms.is_empty() => {
+                arms.iter().fold(Flow::default(), |flow, arm| {
+                    flow.union(block_flow(&arm.body.stmts))
+                })
+            }
+            Stmt::While { cond, body, .. } => {
+                let body = block_flow(&body.stmts);
+                if cond.kind == ExprKind::Bool(true) && body.only_returns() {
+                    body
+                } else {
+                    // Consume control for this loop. Keep the previous conservative
+                    // requirement: a loop that does not prove a return needs a
+                    // subsequent return, even when it might continue indefinitely.
+                    Flow {
+                        normal: true,
+                        returns: body.returns,
+                        ..Flow::default()
+                    }
+                }
+            }
+            Stmt::For { body, .. } => Flow {
+                normal: true,
+                returns: block_flow(&body.stmts).returns,
+                ..Flow::default()
+            },
+            _ => Flow::normal(),
+        };
+        flow.normal = false;
+        flow = flow.union(next);
+    }
+    flow
+}
+
+fn block_returns(stmts: &[Stmt]) -> bool {
+    block_flow(stmts).only_returns()
+}
+
+fn resolve_type(
+    ty: &TypeName,
+    schema: Option<&Schema>,
+    names: &HashMap<String, u32>,
+) -> Result<Type, SemanticError> {
+    Ok(match ty {
+        TypeName::Function { span, .. } => {
+            let raw = names
+                .get(&function_values::signature_key(ty))
+                .ok_or_else(|| semantic("QI4102", "function signature was not collected", *span))?;
+            Type::Function(
+                schema
+                    .and_then(|schema| schema.type_id(*raw))
+                    .ok_or_else(|| {
+                        semantic(
+                            "QI4102",
+                            "function signature belongs to an unavailable schema",
+                            *span,
+                        )
+                    })?,
+            )
+        }
+        TypeName::Applied { span, .. } => {
+            return Err(semantic(
+                "QI4401",
+                "generic type was not instantiated",
+                *span,
+            ))
+        }
+        TypeName::List { element, span } => {
+            let element = raw_list_element(element, names)?;
+            let id = schema
+                .and_then(|schema| schema.list_type(element))
+                .ok_or_else(|| {
+                    semantic(
+                        "QI4102",
+                        "List type was not collected into this schema",
+                        *span,
+                    )
+                })?;
+            Type::List(id)
+        }
         TypeName::String => Type::String,
         TypeName::Bool => Type::Bool,
         TypeName::Int => Type::Int,
+        TypeName::Float => Type::Float,
+        TypeName::Named { name, .. } if name == "Unit" => Type::Unit,
+        TypeName::Named { name, .. } if name == "OptionInt" => Type::OptionInt,
+        TypeName::Named { name, .. } if name == "ResultInt" => Type::ResultInt,
+        TypeName::Named { name, span } => {
+            let raw = names
+                .get(name)
+                .ok_or_else(|| semantic("QI4101", format!("unknown type `{name}`"), *span))?;
+            Type::Named(schema.unwrap().type_id(*raw).unwrap())
+        }
+    })
+}
+
+fn member_type(ty: RawType, schema: &Schema) -> Type {
+    match ty {
+        RawType::String => Type::String,
+        RawType::Bool => Type::Bool,
+        RawType::Int => Type::Int,
+        RawType::Float => Type::Float,
+        RawType::OptionInt => Type::OptionInt,
+        RawType::ResultInt => Type::ResultInt,
+        RawType::Function(raw) => Type::Function(schema.type_id(raw).unwrap()),
+        RawType::Named(raw) => Type::Named(schema.type_id(raw).unwrap()),
+        RawType::List(element) => Type::List(schema.list_type(element).unwrap()),
     }
+}
+
+fn list_element_type(element: RawListElement, schema: &Schema) -> Type {
+    match element {
+        RawListElement::String => Type::String,
+        RawListElement::Bool => Type::Bool,
+        RawListElement::Int => Type::Int,
+        RawListElement::Float => Type::Float,
+        RawListElement::OptionInt => Type::OptionInt,
+        RawListElement::ResultInt => Type::ResultInt,
+        RawListElement::Function(raw) => Type::Function(schema.type_id(raw).unwrap()),
+        RawListElement::Named(raw) => Type::Named(schema.type_id(raw).unwrap()),
+    }
+}
+
+fn semantic(code: &'static str, message: impl Into<String>, span: Span) -> SemanticError {
+    SemanticError {
+        code,
+        message: message.into(),
+        span,
+    }
+}
+
+fn is_scalar_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "String" | "Bool" | "Int" | "Float" | "Unit" | "OptionInt" | "ResultInt"
+    )
+}
+
+fn raw_type(ty: &TypeName, names: &HashMap<String, u32>) -> Result<RawType, SemanticError> {
+    Ok(match ty {
+        TypeName::Function { span, .. } => RawType::Function(
+            *names
+                .get(&function_values::signature_key(ty))
+                .ok_or_else(|| semantic("QI4102", "function signature was not collected", *span))?,
+        ),
+        TypeName::Applied { span, .. } => {
+            return Err(semantic(
+                "QI4401",
+                "generic type was not instantiated",
+                *span,
+            ))
+        }
+        TypeName::List { element, .. } => RawType::List(raw_list_element(element, names)?),
+        TypeName::String => RawType::String,
+        TypeName::Bool => RawType::Bool,
+        TypeName::Int => RawType::Int,
+        TypeName::Float => RawType::Float,
+        TypeName::Named { name, .. } if name == "OptionInt" => RawType::OptionInt,
+        TypeName::Named { name, .. } if name == "ResultInt" => RawType::ResultInt,
+        TypeName::Named { name, span } if name == "Unit" => {
+            return Err(semantic("QI4101", "unknown type `Unit`", *span));
+        }
+        TypeName::Named { name, span } => RawType::Named(
+            *names
+                .get(name)
+                .ok_or_else(|| semantic("QI4101", format!("unknown type `{name}`"), *span))?,
+        ),
+    })
+}
+
+fn raw_list_element(
+    ty: &TypeName,
+    names: &HashMap<String, u32>,
+) -> Result<RawListElement, SemanticError> {
+    if let TypeName::List { span, .. } = ty {
+        return Err(semantic(
+            "QI4102",
+            "direct List<List<T>> is not supported",
+            *span,
+        ));
+    }
+    Ok(match raw_type(ty, names)? {
+        RawType::String => RawListElement::String,
+        RawType::Bool => RawListElement::Bool,
+        RawType::Int => RawListElement::Int,
+        RawType::Float => RawListElement::Float,
+        RawType::OptionInt | RawType::ResultInt => {
+            let TypeName::Named { name, span } = ty else {
+                unreachable!()
+            };
+            return Err(semantic("QI4101", format!("unknown type `{name}`"), *span));
+        }
+        RawType::Function(raw) => RawListElement::Function(raw),
+        RawType::Named(raw) => RawListElement::Named(raw),
+        RawType::List(_) => {
+            let TypeName::List { span, .. } = ty else {
+                unreachable!()
+            };
+            return Err(semantic(
+                "QI4102",
+                "direct List<List<T>> is not supported",
+                *span,
+            ));
+        }
+    })
+}
+
+fn control_span() -> Span {
+    Span::empty(lyi_diagnostics::SourceId::new(0), 0)
+}
+
+fn observe_semantic(
+    observe: Option<&dyn Fn(u64) -> bool>,
+    span: Span,
+) -> Result<(), SemanticError> {
+    if observe.is_some_and(|observe| !observe(1)) {
+        return Err(semantic(
+            "QI4102",
+            "compilation control aborted semantic analysis",
+            span,
+        ));
+    }
+    Ok(())
+}
+
+fn collect_schema(
+    units: &[SourceUnit],
+    application: bool,
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<(Option<Schema>, HashMap<String, u32>), SemanticError> {
+    observe_semantic(observe, control_span())?;
+    let user_count: usize = units.iter().map(|unit| unit.types.len()).sum();
+    let prelude = if application {
+        let mut prelude = system_prelude();
+        if application_extensions::needed(units, observe)? {
+            prelude.extend(application_extensions::prelude());
+        }
+        prelude
+    } else {
+        Vec::new()
+    };
+    let declarations: Vec<_> = units
+        .iter()
+        .flat_map(|unit| &unit.types)
+        .chain(prelude.iter())
+        .collect();
+    let mut names = HashMap::new();
+    for (index, declaration) in declarations.iter().enumerate() {
+        observe_semantic(observe, declaration.name_span)?;
+        if index < user_count
+            && (is_reserved_name(&declaration.name) || is_scalar_type_name(&declaration.name))
+        {
+            return Err(semantic(
+                "QI4005",
+                format!(
+                    "type name `{}` collides with a reserved name",
+                    declaration.name
+                ),
+                declaration.name_span,
+            ));
+        }
+        if names
+            .insert(declaration.name.clone(), index as u32)
+            .is_some()
+        {
+            return Err(semantic(
+                "QI4003",
+                format!("duplicate type name `{}`", declaration.name),
+                declaration.name_span,
+            ));
+        }
+    }
+    let (mentions, function_mentions) = collect_schema_mentions(units, &prelude, observe)?;
+    let function_declarations = function_values::reserve_signatures(
+        &function_mentions,
+        declarations.len(),
+        &mut names,
+        observe,
+    )?;
+    let mut raw = Vec::new();
+    for (index, declaration) in declarations.iter().enumerate() {
+        observe_semantic(observe, declaration.name_span)?;
+        let kind = match &declaration.kind {
+            TypeDeclKind::Struct(fields) => RawDeclKind::Struct(
+                fields
+                    .iter()
+                    .map(|field| {
+                        observe_semantic(observe, field.span)?;
+                        Ok(RawField {
+                            name: field.name.clone(),
+                            ty: raw_type(&field.ty, &names)?,
+                        })
+                    })
+                    .collect::<Result<_, SemanticError>>()?,
+            ),
+            TypeDeclKind::Enum(variants) => RawDeclKind::Enum(
+                variants
+                    .iter()
+                    .map(|variant| {
+                        observe_semantic(observe, variant.span)?;
+                        Ok(RawVariant {
+                            name: variant.name.clone(),
+                            payloads: variant
+                                .payloads
+                                .iter()
+                                .map(|ty| {
+                                    observe_semantic(observe, variant.span)?;
+                                    raw_type(ty, &names)
+                                })
+                                .collect::<Result<_, _>>()?,
+                        })
+                    })
+                    .collect::<Result<_, SemanticError>>()?,
+            ),
+        };
+        raw.push(RawDecl {
+            id: index as u32,
+            name: declaration.name.clone(),
+            kind,
+        });
+    }
+    function_values::append_signatures(&function_declarations, &mut raw, &names, observe)?;
+    let limits = function_values::schema_limits();
+    let lists: Vec<_> = mentions
+        .iter()
+        .map(|ty| {
+            observe_semantic(observe, control_span())?;
+            let TypeName::List { element, .. } = ty else {
+                unreachable!()
+            };
+            Ok(RawList {
+                element: raw_list_element(element, &names)?,
+            })
+        })
+        .collect::<Result<_, SemanticError>>()?;
+    if raw.is_empty() && lists.is_empty() {
+        return Ok((None, names));
+    }
+    observe_semantic(observe, control_span())?;
+    let validated = if lists.is_empty() {
+        Schema::validate(&raw, &limits)
+    } else {
+        Schema::validate_with_lists(
+            &raw,
+            &lists,
+            &limits,
+            &function_values::list_schema_limits(),
+        )
+    };
+    observe_semantic(observe, control_span())?;
+    let schema = validated.map_err(|error| {
+        let (type_id, member_index) = match &error {
+            SchemaError::InvalidName {
+                type_id,
+                member_index,
+            } => (*type_id, *member_index),
+            SchemaError::DuplicateField {
+                type_id,
+                member_index,
+            }
+            | SchemaError::DuplicateVariant {
+                type_id,
+                member_index,
+            } => (*type_id, Some(*member_index)),
+            SchemaError::EmptyEnum { type_id } | SchemaError::RecursiveType { type_id } => {
+                (*type_id, None)
+            }
+            _ => (0, None),
+        };
+        let list_span = match &error {
+            SchemaError::UnknownListElement { list_index, .. } => mentions.get(*list_index),
+            SchemaError::ListLimitExceeded { .. } | SchemaError::ListPolicyRequired => {
+                mentions.first()
+            }
+            _ => None,
+        }
+        .map(|ty| {
+            let TypeName::List { span, .. } = ty else {
+                unreachable!()
+            };
+            *span
+        });
+        let declaration = declarations.get(type_id as usize).copied();
+        let span = list_span
+            .or_else(|| {
+                declaration.and_then(|declaration| {
+                    member_index
+                        .and_then(|index| match &declaration.kind {
+                            TypeDeclKind::Struct(fields) => {
+                                fields.get(index).map(|field| field.span)
+                            }
+                            TypeDeclKind::Enum(variants) => {
+                                variants.get(index).map(|variant| variant.span)
+                            }
+                        })
+                        .or(Some(declaration.name_span))
+                })
+            })
+            .or_else(|| {
+                mentions.first().map(|ty| {
+                    let TypeName::List { span, .. } = ty else {
+                        unreachable!()
+                    };
+                    *span
+                })
+            })
+            .unwrap_or_else(|| Span::empty(lyi_diagnostics::SourceId::new(0), 0));
+        semantic("QI4102", format!("invalid aggregate schema: {error}"), span)
+    })?;
+    Ok((Some(schema), names))
+}
+
+/// Includes signatures, dead statements, members, and constructor-only types.
+/// Named references are all collected before any List element is resolved.
+fn collect_schema_mentions<'a>(
+    units: &'a [SourceUnit],
+    prelude: &'a [TypeDecl],
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<(Vec<&'a TypeName>, Vec<&'a TypeName>), SemanticError> {
+    enum Visit<'a> {
+        Unit(&'a SourceUnit),
+        Declaration(&'a TypeDecl),
+        Function(&'a FnDecl),
+        Type(&'a TypeName),
+        Block(&'a Block),
+        Statement(&'a Stmt),
+        Expression(&'a Expr),
+    }
+    let mut out = Vec::new();
+    let mut functions = Vec::new();
+    let mut pending = Vec::new();
+    pending.extend(prelude.iter().rev().map(Visit::Declaration));
+    pending.extend(units.iter().rev().map(Visit::Unit));
+    while let Some(visit) = pending.pop() {
+        observe_semantic(observe, control_span())?;
+        match visit {
+            Visit::Unit(unit) => {
+                pending.extend(unit.functions.iter().rev().map(Visit::Function));
+                pending.extend(unit.types.iter().rev().map(Visit::Declaration));
+            }
+            Visit::Declaration(declaration) => match &declaration.kind {
+                TypeDeclKind::Struct(fields) => {
+                    pending.extend(fields.iter().rev().map(|field| Visit::Type(&field.ty)));
+                }
+                TypeDeclKind::Enum(variants) => {
+                    for variant in variants.iter().rev() {
+                        observe_semantic(observe, variant.span)?;
+                        pending.extend(variant.payloads.iter().rev().map(Visit::Type));
+                    }
+                }
+            },
+            Visit::Function(function) => {
+                pending.push(Visit::Block(&function.body));
+                if let Some(ty) = &function.declared_return {
+                    pending.push(Visit::Type(ty));
+                }
+                pending.extend(
+                    function
+                        .params
+                        .iter()
+                        .rev()
+                        .map(|param| Visit::Type(&param.ty)),
+                );
+            }
+            Visit::Type(ty) => {
+                if let TypeName::Function {
+                    parameters,
+                    return_type,
+                    ..
+                } = ty
+                {
+                    functions.push(ty);
+                    pending.extend(parameters.iter().rev().map(Visit::Type));
+                    if let Some(ty) = return_type {
+                        pending.push(Visit::Type(ty));
+                    }
+                }
+                if let TypeName::Applied { args, .. } = ty {
+                    pending.extend(args.iter().map(Visit::Type));
+                }
+                if let TypeName::List { element, .. } = ty {
+                    out.push(ty);
+                    pending.push(Visit::Type(element));
+                }
+            }
+            Visit::Block(block) => {
+                pending.extend(block.stmts.iter().rev().map(Visit::Statement));
+            }
+            Visit::Statement(statement) => match statement {
+                Stmt::Let { value, .. }
+                | Stmt::Assign { value, .. }
+                | Stmt::Expr { expr: value, .. } => pending.push(Visit::Expression(value)),
+                Stmt::Return { value, .. } => {
+                    if let Some(value) = value {
+                        pending.push(Visit::Expression(value));
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    if let Some(block) = else_block {
+                        pending.push(Visit::Block(block));
+                    }
+                    pending.push(Visit::Block(then_block));
+                    pending.push(Visit::Expression(cond));
+                }
+                Stmt::While { cond, body, .. } => {
+                    pending.push(Visit::Block(body));
+                    pending.push(Visit::Expression(cond));
+                }
+                Stmt::For {
+                    start, end, body, ..
+                } => {
+                    pending.push(Visit::Block(body));
+                    pending.push(Visit::Expression(end));
+                    pending.push(Visit::Expression(start));
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    pending.extend(arms.iter().rev().map(|arm| Visit::Block(&arm.body)));
+                    pending.push(Visit::Expression(scrutinee));
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            },
+            Visit::Expression(expression) => match &expression.kind {
+                ExprKind::Specialize { value, .. } => pending.push(Visit::Expression(value)),
+                ExprKind::Closure {
+                    params,
+                    declared_return,
+                    body,
+                } => {
+                    pending.push(Visit::Block(body));
+                    pending.extend(params.iter().map(|parameter| Visit::Type(&parameter.ty)));
+                    if let Some(ty) = declared_return {
+                        pending.push(Visit::Type(ty));
+                    }
+                }
+                ExprKind::ListNew { ty } => pending.push(Visit::Type(ty)),
+                ExprKind::Call { args, .. } => {
+                    pending.extend(args.iter().rev().map(Visit::Expression));
+                }
+                ExprKind::Invoke { callee, args } => {
+                    pending.push(Visit::Expression(callee));
+                    pending.extend(args.iter().rev().map(Visit::Expression));
+                }
+                ExprKind::StructConstruct { fields, .. } => {
+                    pending.extend(
+                        fields
+                            .iter()
+                            .rev()
+                            .map(|(_, _, value)| Visit::Expression(value)),
+                    );
+                }
+                ExprKind::EnumConstruct { payloads, .. } => {
+                    pending.extend(payloads.iter().flatten().rev().map(Visit::Expression));
+                }
+                ExprKind::FieldRead { value, .. } | ExprKind::Unary { expr: value, .. } => {
+                    pending.push(Visit::Expression(value));
+                }
+                ExprKind::Binary { left, right, .. } => {
+                    pending.push(Visit::Expression(right));
+                    pending.push(Visit::Expression(left));
+                }
+                ExprKind::Str(_)
+                | ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Ident(_) => {}
+            },
+        }
+    }
+    Ok((out, functions))
+}
+/// Trusted declarations participate in the same raw-schema validation as user
+/// declarations. They are never imported as values from another schema.
+fn system_prelude() -> Vec<TypeDecl> {
+    let span = Span::empty(lyi_diagnostics::SourceId::new(0), 0);
+    let named = |name: &str| TypeName::Named {
+        name: name.into(),
+        span,
+    };
+    let strings = || TypeName::List {
+        element: Box::new(TypeName::String),
+        span,
+    };
+    let enumeration = |name: &str, variants: Vec<(&str, Vec<TypeName>)>| TypeDecl {
+        name: name.into(),
+        name_span: span,
+        type_params: Vec::new(),
+        kind: TypeDeclKind::Enum(
+            variants
+                .into_iter()
+                .map(|(name, payloads)| VariantDecl {
+                    name: name.into(),
+                    span,
+                    payloads,
+                })
+                .collect(),
+        ),
+    };
+    let io_errors = [
+        "NotFound",
+        "Denied",
+        "InvalidPath",
+        "UnsupportedPath",
+        "NotRegularFile",
+        "Changed",
+        "InvalidUtf8",
+        "TooLarge",
+        "IoFailure",
+    ];
+    let output_errors = [
+        "ParentNotFound",
+        "Denied",
+        "InvalidPath",
+        "UnsupportedPath",
+        "NotDirectory",
+        "AlreadyExists",
+        "ProtectedPath",
+        "Changed",
+        "IoFailure",
+    ];
+    let error_payload = |name: &str| {
+        if matches!(name, "InvalidUtf8" | "IoFailure") {
+            vec![TypeName::String, TypeName::Int]
+        } else {
+            vec![TypeName::String]
+        }
+    };
+    vec![
+        enumeration(
+            "IoError",
+            io_errors
+                .iter()
+                .map(|name| (*name, error_payload(name)))
+                .collect(),
+        ),
+        enumeration(
+            "ReadText",
+            vec![
+                ("Ok", vec![TypeName::String]),
+                ("Err", vec![named("IoError")]),
+            ],
+        ),
+        enumeration(
+            "OutputError",
+            output_errors
+                .iter()
+                .map(|name| (*name, error_payload(name)))
+                .collect(),
+        ),
+        enumeration(
+            "OutputPreflight",
+            vec![("Clear", vec![]), ("Err", vec![named("OutputError")])],
+        ),
+        enumeration(
+            "OutputPlan",
+            vec![
+                ("None", vec![]),
+                ("NewUtf8", vec![TypeName::String, strings(), strings()]),
+            ],
+        ),
+        TypeDecl {
+            name: "AppResult".into(),
+            name_span: span,
+            type_params: Vec::new(),
+            kind: TypeDeclKind::Struct(vec![
+                FieldDecl {
+                    name: "exit_code".into(),
+                    span,
+                    ty: TypeName::Int,
+                },
+                FieldDecl {
+                    name: "stdout".into(),
+                    span,
+                    ty: TypeName::String,
+                },
+                FieldDecl {
+                    name: "stderr".into(),
+                    span,
+                    ty: TypeName::String,
+                },
+                FieldDecl {
+                    name: "output".into(),
+                    span,
+                    ty: named("OutputPlan"),
+                },
+            ]),
+        },
+    ]
 }
 
 fn builtin_by_name(name: &str) -> Option<Builtin> {
@@ -1073,11 +2979,44 @@ fn builtin_by_name(name: &str) -> Option<Builtin> {
 /// Reserved names cannot be shadowed by qi declarations, mirroring the
 /// shared toolchain's `LYI4005` rule.
 fn is_reserved_name(name: &str) -> bool {
-    builtin_by_name(name).is_some() || StdlibFunction::from_name(name).is_some()
+    builtin_by_name(name).is_some()
+        || StdlibFunction::from_name(name).is_some()
+        || application_extensions::is_symbol(name)
+        || matches!(
+            name,
+            "List"
+                | "Map"
+                | "MapEntry"
+                | "map_new"
+                | "map_length"
+                | "map_contains"
+                | "map_get"
+                | "map_put"
+                | "map_remove"
+                | "list_length"
+                | "list_get"
+                | "list_append"
+                | "list_set"
+                | "list_remove"
+                | "sys_read_utf8"
+                | "sys_preflight_new_utf8"
+                | "string_split"
+                | "string_utf8_length"
+                | "string_slice"
+                | "ReadText"
+                | "IoError"
+                | "OutputError"
+                | "OutputPreflight"
+                | "OutputPlan"
+                | "AppResult"
+        )
 }
 
 /// Extracts the module name from a `src/<stem>.qi` path.
 fn module_stem(path: &str) -> String {
     let after_slash = path.rsplit('/').next().unwrap_or(path);
-    after_slash.strip_suffix(".qi").unwrap_or(after_slash).to_string()
+    after_slash
+        .strip_suffix(".qi")
+        .unwrap_or(after_slash)
+        .to_string()
 }

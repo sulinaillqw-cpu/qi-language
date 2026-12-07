@@ -1,0 +1,8 @@
+# whole line comment
+ 	# indented whole line comment
+ 	eq_hash 	= 	a=b#c 	
+quoted="a"
+internal=a b
+nbsp= x 
+valid.key-2=x
+_under=x

@@ -1,0 +1,20 @@
+{
+  "format_version": 1,
+  "next_id": 8,
+  "records": [
+    {
+      "id": 7,
+      "title": "Air filter",
+      "category": "设备",
+      "status": "resolved",
+      "notes": "ID gap"
+    },
+    {
+      "id": 2,
+      "title": "air filter",
+      "category": "巡检",
+      "status": "open",
+      "notes": "编号顺序可变"
+    }
+  ]
+}

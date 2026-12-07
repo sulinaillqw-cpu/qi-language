@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "state": "exited",
+  "app_pid": 80036,
+  "app_start_utc": "2026-11-12T10:30:50.6345425Z",
+  "exit_utc": "2026-11-12T10:30:51.2345820Z",
+  "exit_time_source": "process_exit_time",
+  "monitor_observed_exit_utc": "2026-11-12T10:30:51.2443047Z",
+  "window_seen": false,
+  "window_sampling_ms": 100,
+  "exit_signed": -1073741819,
+  "exit_hex": "0xC0000005",
+  "cause": "not_determined",
+  "zero_exit_does_not_prove_user_close": true
+}

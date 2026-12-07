@@ -1,0 +1,42 @@
+{
+  "schema": "qi-gomoku-budget-inputs-v1",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "library_profile": "existing Qi debug dependency rlibs; measurement harness optimized",
+  "input_hashes": [
+    {
+      "Path": "F:\\qi语言\\verification\\gomoku-budget\\measure.rs",
+      "Hash": "714059B4CA2CACDC64E502C730AA6DEB3E65AC5D657F1F9CE0B6E64F5D2B4785"
+    },
+    {
+      "Path": "F:\\qi语言\\crates\\qi_gomoku_app\\src\\game.qi",
+      "Hash": "7D6CBCFE9BCB75B465D61B0BF716CECB089238C36EA1D1B0E90C5BA34D657CEC"
+    },
+    {
+      "Path": "F:\\qi语言\\target\\debug\\deps\\libqi_frontend-2225c2f880fb39ab.rlib",
+      "Hash": "B54522BEC6C19A472D9581590EBC95EBC744E5F114E50416A0A0ED65F340CE58"
+    },
+    {
+      "Path": "F:\\qi语言\\target\\debug\\deps\\liblyi_bytecode-890e84a422464b17.rlib",
+      "Hash": "D9369AB495CB376B8EA9B7D7D6A6045EC3C1731EC956DE6D2177AB451B713B20"
+    },
+    {
+      "Path": "F:\\qi语言\\target\\debug\\deps\\liblyi_diagnostics-9328bd891c6bdfad.rlib",
+      "Hash": "10958AD67D76B84064DD96FAA6CB357C3B21930D38793E462CEA6BD54C900993"
+    },
+    {
+      "Path": "F:\\qi语言\\target\\debug\\deps\\liblyi_vm-2194dc4a6cf2210d.rlib",
+      "Hash": "DA80044915BE46099492A91A566B0104C7D83664F7BD61CA2E69E34925F2A84D"
+    },
+    {
+      "Path": "F:\\qi语言\\target\\debug\\deps\\liblyi_hir-53bd48baa325242a.rlib",
+      "Hash": "8EE95989D8813C95864F1F93BBD48BA2F2B894B94957E794EFD90CD9DDD24913"
+    },
+    {
+      "Path": "F:\\qi语言\\target\\debug\\deps\\liblyi_stdlib-ef84bd5d6d4b899b.rlib",
+      "Hash": "C1399730B400B150414C85711045A1E2796DCCD7D180CA8B92EA3E5A718E712D"
+    }
+  ],
+  "inputs_unchanged": true,
+  "recorded_inputs_matched": true,
+  "result_sha256": "EBC0A00DEC725CD299957EE66EC1D26B43B6B0E6998F30E93DE705E2870FF532"
+}

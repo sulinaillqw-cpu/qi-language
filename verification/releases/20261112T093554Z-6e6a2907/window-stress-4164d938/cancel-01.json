@@ -1,0 +1,15 @@
+{
+  "case": "cancel",
+  "cycle": 1,
+  "process_id": 109352,
+  "button_observed": true,
+  "button_detected_at_ms": 28.6799,
+  "controlled_pause_sequence_ms": 122.3204,
+  "capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-4164d938\\cancel-01.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+  },
+  "cancel_message_and_all_empty_cells_match": true
+}

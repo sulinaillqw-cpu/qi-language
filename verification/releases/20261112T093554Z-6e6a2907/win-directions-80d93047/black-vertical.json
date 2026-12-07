@@ -1,0 +1,22 @@
+{
+  "case": "black-vertical",
+  "winner": "black",
+  "direction": "vertical",
+  "moves": 9,
+  "input_retries": 0,
+  "all_81_cells_match": true,
+  "terminal_empty_cell_rejected": true,
+  "reset_all_cells_empty": true,
+  "win_capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\black-vertical-win-terminal.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "3505A51E34DB2DE7DA69C84CB05B638A709F59549CF9B2C1361F278273091B39"
+  },
+  "reset_capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\black-vertical-reset.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "99F5BE6FC341189CA25AFFECDA952566071342747DB30B8409C437E83FAD805F"
+  }
+}

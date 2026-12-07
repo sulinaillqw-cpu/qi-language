@@ -1,0 +1,416 @@
+{
+  "schema": "qi-release-window-stress-v1",
+  "executable": "F:\\qi语言\\五子棋.exe",
+  "executable_sha256": "F3F5E6EB546AECC5162AB8C301AB687001E422A2BC9B46094AC9A5A5B63754F1",
+  "started_at_utc": "2026-11-12T09:40:14.4992011Z",
+  "run_root": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601",
+  "cancel_input": "Exact owned HWND mouse messages after observing rendered Cancel button",
+  "fault_injection": "Only exact named VM worker suspended; always resumed in finally",
+  "cancel_cycles_requested": 20,
+  "cancel_cycles_passed": 20,
+  "restart_input_clicks": 40,
+  "close_cycles_requested": 8,
+  "close_cycles_passed": 8,
+  "close_while_pending_observed": 4,
+  "unexpected_exits": 0,
+  "status": "passed",
+  "error": null,
+  "job_query_succeeded": true,
+  "process_in_job": true,
+  "restart_final_capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\restart-final.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "9C623A3BBD2BA6FACC23138535C34C3389E20EE199520D57405305D41FB8493B"
+  },
+  "recovery_move_capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\recovery-move.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "F31197F6CBD187941CD26EC0B2FC5F8A2EB61786C51587DADF77F5537D046DBE"
+  },
+  "finished_at_utc": "2026-11-12T09:40:50.7100457Z",
+  "events": [
+    {
+      "case": "cancel",
+      "cycle": 1,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 28.9779,
+      "controlled_pause_sequence_ms": 107.4921,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-01.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 2,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 28.7561,
+      "controlled_pause_sequence_ms": 123.8678,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-02.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 3,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 42.865,
+      "controlled_pause_sequence_ms": 136.7881,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-03.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 4,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 30.8884,
+      "controlled_pause_sequence_ms": 124.6522,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-04.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 5,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 30.2174,
+      "controlled_pause_sequence_ms": 122.5513,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-05.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 6,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 28.5958,
+      "controlled_pause_sequence_ms": 109.988,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-06.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 7,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 29.2591,
+      "controlled_pause_sequence_ms": 123.9802,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-07.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 8,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 32.4235,
+      "controlled_pause_sequence_ms": 125.1747,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-08.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 9,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 31.6641,
+      "controlled_pause_sequence_ms": 122.8233,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-09.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 10,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 29.1703,
+      "controlled_pause_sequence_ms": 109.0828,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-10.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 11,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 33.1376,
+      "controlled_pause_sequence_ms": 124.1427,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-11.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 12,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 30.4959,
+      "controlled_pause_sequence_ms": 123.6319,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-12.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 13,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 31.7472,
+      "controlled_pause_sequence_ms": 109.2562,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-13.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 14,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 31.1289,
+      "controlled_pause_sequence_ms": 109.2443,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-14.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 15,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 31.0851,
+      "controlled_pause_sequence_ms": 120.8344,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-15.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 16,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 31.3165,
+      "controlled_pause_sequence_ms": 121.1604,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-16.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 17,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 32.0871,
+      "controlled_pause_sequence_ms": 109.0589,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-17.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 18,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 32.2935,
+      "controlled_pause_sequence_ms": 109.7972,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-18.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 19,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 30.4628,
+      "controlled_pause_sequence_ms": 109.5475,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-19.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "cancel",
+      "cycle": 20,
+      "process_id": 60392,
+      "button_observed": true,
+      "button_detected_at_ms": 30.2687,
+      "controlled_pause_sequence_ms": 107.3749,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-23259601\\cancel-20.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "68C54BACA9406AF81EFD8A3D7A3E90DF44673D1BC40E13C580257B56B7586670"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "after-cancel-restart",
+      "process_id": 60392,
+      "intentional_close_at_utc": "2026-11-12T09:40:30.5620893Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 351.0903,
+      "exit_code": 0
+    },
+    {
+      "case": "ordinary-close-1",
+      "process_id": 115072,
+      "intentional_close_at_utc": "2026-11-12T09:40:33.2907800Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 421.7286,
+      "exit_code": 0
+    },
+    {
+      "case": "pending-close-2",
+      "process_id": 99848,
+      "intentional_close_at_utc": "2026-11-12T09:40:35.6590956Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 354.6522,
+      "exit_code": 0
+    },
+    {
+      "case": "ordinary-close-3",
+      "process_id": 77972,
+      "intentional_close_at_utc": "2026-11-12T09:40:38.2260410Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 433.1653,
+      "exit_code": 0
+    },
+    {
+      "case": "pending-close-4",
+      "process_id": 66808,
+      "intentional_close_at_utc": "2026-11-12T09:40:40.5551851Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 329.367,
+      "exit_code": 0
+    },
+    {
+      "case": "ordinary-close-5",
+      "process_id": 25604,
+      "intentional_close_at_utc": "2026-11-12T09:40:43.1055561Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 444.8436,
+      "exit_code": 0
+    },
+    {
+      "case": "pending-close-6",
+      "process_id": 71596,
+      "intentional_close_at_utc": "2026-11-12T09:40:45.4079249Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 338.9088,
+      "exit_code": 0
+    },
+    {
+      "case": "ordinary-close-7",
+      "process_id": 87984,
+      "intentional_close_at_utc": "2026-11-12T09:40:47.9817814Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 398.1668,
+      "exit_code": 0
+    },
+    {
+      "case": "pending-close-8",
+      "process_id": 111388,
+      "intentional_close_at_utc": "2026-11-12T09:40:50.3286607Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 380.1859,
+      "exit_code": 0
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+struct Pair {
+    prefix: Int
+    id: Int
+}
+fun make_key(id: Int) -> Pair { return Pair(prefix: 7, id: id) }
+
+fun main() {
+    let entries = Map<Pair,Int>()
+    for id in 0..37 { entries = map_put(entries, make_key(id), id) }
+    assert(map_length(entries) == 37)
+    assert(map_get(entries, make_key(0), -1) == 0)
+    assert(map_get(entries, make_key(36), -1) == 36)
+    assert(map_get(entries, make_key(37), -1) == -1)
+    assert(!map_contains(entries, make_key(37)))
+    for iteration in 0..37 {
+        assert(map_get(entries, make_key(36), -1) == 36)
+        assert(map_get(entries, make_key(37 + iteration), -1) == -1)
+    }
+}

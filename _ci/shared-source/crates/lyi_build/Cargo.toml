@@ -1,0 +1,14 @@
+[package]
+name = "lyi_build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Deterministic versioned artifact writer for Lianyi bytecode"
+
+[dependencies]
+lyi_bytecode = { path = "../lyi_bytecode" }
+lyi_diagnostics = { path = "../lyi_diagnostics" }
+
+[lib]
+path = "src/lib.rs"

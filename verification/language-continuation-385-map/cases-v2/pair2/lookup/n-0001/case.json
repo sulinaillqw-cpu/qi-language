@@ -1,0 +1,14 @@
+{
+  "key": "pair2",
+  "phase": "lookup",
+  "entries": 1,
+  "key_shape": {
+    "kind": "nominal_struct",
+    "struct_nodes": 1,
+    "field_slots": 2,
+    "int_leaves": 2,
+    "maximum_struct_depth": 1,
+    "varying_leaf": "id"
+  },
+  "source_sha256": "183c396894e7f21d1fdcc77f4c91cb936adf87ae5071721815680cfb8eb0a227"
+}

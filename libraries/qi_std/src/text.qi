@@ -1,0 +1,63 @@
+module text
+
+fun join(values: List<String>, separator: String) -> String {
+    let result = ""
+    for index in 0..list_length(values) {
+        if index > 0 { result = result + separator }
+        result = result + list_get(values, index)
+    }
+    return result
+}
+
+fun repeat(value: String, count: Int) -> String {
+    let result = ""
+    for index in 0..count { result = result + value }
+    return result
+}
+
+fun slice_chars(value: String, start: Int, end: Int) -> String {
+    let first = start
+    let last = end
+    if first < 0 { first = 0 }
+    if last > string_length(value) { last = string_length(value) }
+    let result = ""
+    for index in first..last {
+        result = result + string_from_char(string_char_at(value, index))
+    }
+    return result
+}
+
+fun trim_ascii(value: String) -> String {
+    let first = 0
+    let last = string_length(value)
+    while first < last {
+        let character = string_char_at(value, first)
+        if character != 32 && character != 9 && character != 10 && character != 13 { break }
+        first = first + 1
+    }
+    while last > first {
+        let character = string_char_at(value, last - 1)
+        if character != 32 && character != 9 && character != 10 && character != 13 { break }
+        last = last - 1
+    }
+    return slice_chars(value, first, last)
+}
+
+fun starts_with(value: String, prefix: String) -> Bool {
+    let length = string_length(prefix)
+    if length > string_length(value) { return false }
+    for index in 0..length {
+        if string_char_at(value, index) != string_char_at(prefix, index) { return false }
+    }
+    return true
+}
+
+fun ends_with(value: String, suffix: String) -> Bool {
+    let length = string_length(suffix)
+    let offset = string_length(value) - length
+    if offset < 0 { return false }
+    for index in 0..length {
+        if string_char_at(value, offset + index) != string_char_at(suffix, index) { return false }
+    }
+    return true
+}

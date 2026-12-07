@@ -1,0 +1,2 @@
+fun main() { let values = list_append(List<Int>(), 7)
+ println(int_to_string(list_get(values, 0))) }

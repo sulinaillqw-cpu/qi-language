@@ -1,0 +1,87 @@
+{
+  "schema": "qi-artifact-v10-golden-v1",
+  "envelope_version": 10,
+  "internal_version": 1,
+  "baseline_kind": "First approved baseline from current Qi A0 producer; not a historical compiler golden or reader interoperability result",
+  "created_date": "2026-11-12",
+  "source_order": "src/*.qi sorted by relative path; SourceId assigned from zero in that order; UTF-8 LF fixtures",
+  "cases": [
+    {
+      "name": "minimal",
+      "sources": [
+        {
+          "path": "fixtures/minimal/src/main.qi",
+          "sha256": "40BD5BBBB363CB85BD9C956D832368AD2CA973559EAC3FD336955CAE28313650"
+        }
+      ],
+      "artifact": "golden/minimal.lybc",
+      "sha256": "B5B2B328E92F20BC190F381338DCAB4F0EFFDA2C2362BDC790FF0ACA5694930E",
+      "expected_stdout": ""
+    },
+    {
+      "name": "int-controlflow",
+      "sources": [
+        {
+          "path": "fixtures/int-controlflow/src/main.qi",
+          "sha256": "51CD0D234582C9AF7BA2785BFC86B677CE3216DCC522828E0D9AA04A854A679B"
+        }
+      ],
+      "artifact": "golden/int-controlflow.lybc",
+      "sha256": "BC3740102CE6902FEAB23D356EF195B50E140822617176A76CE161BF39566F17",
+      "expected_stdout": "4\n"
+    },
+    {
+      "name": "string-equality",
+      "sources": [
+        {
+          "path": "fixtures/string-equality/src/main.qi",
+          "sha256": "798B74FCF9289E460034E81A714BAA58F8863371FC2F2894D1964E2B9D5B1BE1"
+        }
+      ],
+      "artifact": "golden/string-equality.lybc",
+      "sha256": "8966A545C75DC3CBC27656D32E47C33E38DC191C0C7CAA6584D25406A1B11B0E",
+      "expected_stdout": "界Qi\ntrue\nfalse\n-9\n"
+    },
+    {
+      "name": "cross-file",
+      "sources": [
+        {
+          "path": "fixtures/cross-file/src/a_helpers.qi",
+          "sha256": "5B59D960ECDB375AB1260908D651F827745B485E0AA08D42FFD0F9F3305F6617"
+        },
+        {
+          "path": "fixtures/cross-file/src/main.qi",
+          "sha256": "9844F267325F0DF31DAE9138A5FA58941EA947777CC31AF088DF129F7972D1E1"
+        }
+      ],
+      "artifact": "golden/cross-file.lybc",
+      "sha256": "9AC44DB24D9B5E06138A504403EFBC56BDE45743B3C72339701C8AE0FB5F7C5D",
+      "expected_stdout": "跨文件\n6\n"
+    },
+    {
+      "name": "a0-truth-unicode",
+      "sources": [
+        {
+          "path": "fixtures/a0-truth-unicode/src/main.qi",
+          "sha256": "B82055ECFB5B01C1AC1EFD8AE8BFF8C0906C7854E584158508F995D6DC520983"
+        }
+      ],
+      "artifact": "golden/a0-truth-unicode.lybc",
+      "sha256": "8C4A8C8198F8284FCC4E10A905DB818DDCF6B69B4DF5C9F8A4359CC5E39A0400",
+      "expected_stdout": "a0 ok\n"
+    },
+    {
+      "name": "a0-order",
+      "sources": [
+        {
+          "path": "fixtures/a0-order/src/main.qi",
+          "sha256": "DC0E016011CE41DB77584C39296D97A908B34028077FA1E2D3839F142262EBCC"
+        }
+      ],
+      "artifact": "golden/a0-order.lybc",
+      "sha256": "326E68034DA9BCE8523918AB7C83BBC06CA6605F7B86EF97F55BB86CCD3CB18C",
+      "expected_stdout": "LRtrue\nABtrue\nLRtrue\n"
+    }
+  ],
+  "baseline_producer_sha256": "E468F387692631345017DE28C71B794D3D80AB688A065791568026533ACFF2FC"
+}

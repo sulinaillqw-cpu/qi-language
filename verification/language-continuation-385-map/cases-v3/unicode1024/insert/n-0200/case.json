@@ -1,0 +1,19 @@
+{
+  "key": "unicode1024",
+  "phase": "insert",
+  "entries": 200,
+  "key_shape": {
+    "kind": "string",
+    "key_utf8_bytes": 1024,
+    "key_unicode_scalars": 346,
+    "prefix_utf8_bytes": 1018,
+    "prefix_unicode_scalars": 340,
+    "suffix": "six ASCII decimal digits",
+    "construction": "prefix literal + int_to_string(100000 + id)",
+    "suffix_id_domain": [
+      0,
+      899999
+    ]
+  },
+  "source_sha256": "950a26db60d289189c3ae9a0a37b30da418bb4fee5dd116bb063f61fa69200d1"
+}

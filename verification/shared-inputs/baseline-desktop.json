@@ -1,0 +1,319 @@
+{
+  "schema": "qi-shared-inputs-v1",
+  "sha256": "1BE0FEF638E66E02F5506094899010800647F8349BAB36222271C606390EC62A",
+  "shared_sha256": "F127F373B6937AC2A9A6C58F93BF9ED26B435F529335E2599EFF8D6AA817B595",
+  "qi_producer_sha256": "2F0CB8AF2F118F6136257B23DF40C5F90141D30483E054271A1F9223E3D0EDF7",
+  "crates": [
+    {
+      "group": "qi",
+      "name": "qi_cli",
+      "manifest": "crates/qi_cli/Cargo.toml"
+    },
+    {
+      "group": "qi",
+      "name": "qi_frontend",
+      "manifest": "crates/qi_frontend/Cargo.toml"
+    },
+    {
+      "group": "qi",
+      "name": "qi_gomoku_app",
+      "manifest": "crates/qi_gomoku_app/Cargo.toml"
+    },
+    {
+      "group": "shared",
+      "name": "lyi_build",
+      "manifest": "crates/lyi_build/Cargo.toml"
+    },
+    {
+      "group": "shared",
+      "name": "lyi_bytecode",
+      "manifest": "crates/lyi_bytecode/Cargo.toml"
+    },
+    {
+      "group": "shared",
+      "name": "lyi_diagnostics",
+      "manifest": "crates/lyi_diagnostics/Cargo.toml"
+    },
+    {
+      "group": "shared",
+      "name": "lyi_hir",
+      "manifest": "crates/lyi_hir/Cargo.toml"
+    },
+    {
+      "group": "shared",
+      "name": "lyi_stdlib",
+      "manifest": "crates/lyi_stdlib/Cargo.toml"
+    },
+    {
+      "group": "shared",
+      "name": "lyi_vm",
+      "manifest": "crates/lyi_vm/Cargo.toml"
+    }
+  ],
+  "files": [
+    {
+      "group": "qi",
+      "path": "Cargo.lock",
+      "bytes": 106459,
+      "sha256": "57DFE4DFD2551FDDF2CB187B2AB420DC04CBC7E0B077C8C388502CA9DF254B39"
+    },
+    {
+      "group": "qi",
+      "path": "Cargo.toml",
+      "bytes": 50,
+      "sha256": "EBDA83DC3EC8C97CE407A3B26C6FBA3D5CD45CEA1403B35C15FE4F61B44AFB38"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_cli/Cargo.toml",
+      "bytes": 576,
+      "sha256": "87C94BF83818B5EB05604D3F77641DCBA0945262A76344B9588A53F0809A7826"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_cli/src/main.rs",
+      "bytes": 12185,
+      "sha256": "A4D63D2685114B2E4ED095F96296981DFC869DAA5A1067FC3EF8C45D6DBE4ED9"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_cli/tests/cli_regressions.rs",
+      "bytes": 31429,
+      "sha256": "FB1DF1FA72C92ED79B3C0F618F9477F98FAD4E086F3C8831663A9E97F0B0D001"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_frontend/Cargo.toml",
+      "bytes": 639,
+      "sha256": "0168CBDB1DBDCDC83B918E680C683AC518691D6B465C17B433BD276475AE0C31"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_frontend/src/ast.rs",
+      "bytes": 6982,
+      "sha256": "CF7082DF5E0F04F8C9E60638617AC60060629478156BE31E7BE21D37D152F210"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_frontend/src/lexer.rs",
+      "bytes": 17277,
+      "sha256": "9F9CF3CA7B838C5108E47415A763CF6A7A022F76DEABE82C959F862C7FF81F79"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_frontend/src/lib.rs",
+      "bytes": 3896,
+      "sha256": "53FC7BC221332E171621D0714834724DBDFF2D4FC331B5D012706018E90A6FB0"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_frontend/src/parser.rs",
+      "bytes": 21957,
+      "sha256": "2CE73A225F511A80C00874198AA81B8E258E0BD51A27A489C54F660ED69854FF"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_frontend/src/sema.rs",
+      "bytes": 47170,
+      "sha256": "5EC41AF1EC32A7EDC260D5A0BF4B477352F86E9760CC4A28DBE3EA83B9402B3D"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_frontend/tests/regressions.rs",
+      "bytes": 15282,
+      "sha256": "71CE91F34181FB89950E7059D19E4702921D266F009995FDC74F74F305849BAC"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_gomoku_app/Cargo.toml",
+      "bytes": 590,
+      "sha256": "AA30D32B5AE1DC3995AA026C1FDFA5BC89A9363F16C022C96F5B5C920581303D"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_gomoku_app/src/engine.rs",
+      "bytes": 19535,
+      "sha256": "5EC7B7140DF1D08008E3F90FA3BA06FFF10BE2720A9154FE25CFA93C247F1FDA"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_gomoku_app/src/engine/tests.rs",
+      "bytes": 19218,
+      "sha256": "4FD53D7D09A1E1528EC2F3519EA0936D35BA8056E95EE666476746FAD2E2F600"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_gomoku_app/src/game.qi",
+      "bytes": 2160,
+      "sha256": "7D6CBCFE9BCB75B465D61B0BF716CECB089238C36EA1D1B0E90C5BA34D657CEC"
+    },
+    {
+      "group": "qi",
+      "path": "crates/qi_gomoku_app/src/main.rs",
+      "bytes": 10661,
+      "sha256": "A8D185BC53C0FAC8ACB3E9B4A27B57E290A92E85AD9162852FD906A289AF21C3"
+    },
+    {
+      "group": "qi",
+      "path": "verification/for-semantics/assigned-counter/src/main.qi",
+      "bytes": 146,
+      "sha256": "0A91AE64DB73DCDE8E6D3DB08A24BFA41EE40BB8902DA7F99442051A521B2467"
+    },
+    {
+      "group": "qi",
+      "path": "verification/for-semantics/end-rechecked/src/main.qi",
+      "bytes": 194,
+      "sha256": "F6B2F2DF969D25E044A08E0024227FB7AEBB1A2808E95B346196BF6A3E789C01"
+    },
+    {
+      "group": "qi",
+      "path": "verification/for-semantics/endpoint-effects/src/main.qi",
+      "bytes": 207,
+      "sha256": "178797B13CD94B80556553F34CA987C9ABC2F87523A93B1939B7B0C09F83DAEE"
+    },
+    {
+      "group": "shared",
+      "path": "Cargo.lock",
+      "bytes": 739,
+      "sha256": "AB25F3DC15ABCF03ECAF5FF073ED2CDAF9A4B1774FBBA0B698AD466FDFB4B487"
+    },
+    {
+      "group": "shared",
+      "path": "Cargo.toml",
+      "bytes": 290,
+      "sha256": "2E28713DEC571831F6CCEAE71CB599A32211C055014FEBC3D2F1D4BE620692BA"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_build/Cargo.toml",
+      "bytes": 338,
+      "sha256": "8891FB0AD06C9F7A0C73FAEC4A8EC5BD314C2EFDA3ECA5E56B4FC8A288D43C4E"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_build/src/lib.rs",
+      "bytes": 14152,
+      "sha256": "AF8C408CAB0E7CFA8195B2CF2CEA67F4123CA1213133342095E416CED0A4A377"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_bytecode/Cargo.toml",
+      "bytes": 333,
+      "sha256": "0F26E56BEBB40C6F4E5D56F8924833E4C91D54719B74FDB9DF6103577D89A31A"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_bytecode/src/lib.rs",
+      "bytes": 517,
+      "sha256": "65313ADAF1F56F11D4ECAFD4A88D67EFE75131354BF6A5FD69A5A87CC011F468"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_bytecode/src/lowering.rs",
+      "bytes": 51376,
+      "sha256": "5D858748BA2888FEB1E1896C921991CB991D12FF81EA6A82A7DA5DF1832643AA"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_bytecode/src/model.rs",
+      "bytes": 26019,
+      "sha256": "85C1EF6B1364549119F98CBD412EB17F5250E0B7F9D66D393824BDF055FE32AD"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_diagnostics/Cargo.toml",
+      "bytes": 242,
+      "sha256": "E5778122E969A526EC2674404397409356206DA48A8CFCF08B83A7A110507DCB"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_diagnostics/src/catalog.rs",
+      "bytes": 25667,
+      "sha256": "2B653EC170A8D86CA3E3DD94ABCADFA8DD397A96B488BED6EC905FE0169741F3"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_diagnostics/src/lib.rs",
+      "bytes": 15065,
+      "sha256": "84FB2FDD92DFD863B1CD195C5B23A81653893C58D46DC2616154D7D8887BDC64"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_hir/Cargo.toml",
+      "bytes": 342,
+      "sha256": "96E4D97336276BDBBA9BA6F9EF163DB5701E1CC19684F2A72CD9D136B006BBE7"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_hir/src/lib.rs",
+      "bytes": 57619,
+      "sha256": "F454D366E6BB128F836113A1E607EED7ACB5FD37745EB0F001D3E6BF52E91965"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_stdlib/Cargo.toml",
+      "bytes": 236,
+      "sha256": "AF18D8A257758C1A89CAFADA5FB9D926B7393C22CC6C58997CE31FFF32CDF02A"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_stdlib/src/lib.rs",
+      "bytes": 10346,
+      "sha256": "2EA8E22DEF84D4256A5572EBDFCADCB65BA4F0E92DAC78EB897EDD49EDA8C128"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_vm/Cargo.toml",
+      "bytes": 419,
+      "sha256": "493961BE4ACA5FD6E9074230FCC8952CE1E428D043791CCAC01E47B3D8D42624"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_vm/src/control.rs",
+      "bytes": 2349,
+      "sha256": "6B314CF9EB755C3A36A404CB4D98725AE5548173603BF9493FBD580B9BC55432"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_vm/src/lib.rs",
+      "bytes": 525,
+      "sha256": "7BF822E38B2C06CC0D5493DAF3E41C130ED9AC9AC79BE84433C502B009315B31"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_vm/src/vm.rs",
+      "bytes": 76673,
+      "sha256": "1EBC5672CA7AEB4A750796637D8C53587F72742DEBD08E5461A457111F16EC2A"
+    },
+    {
+      "group": "shared",
+      "path": "crates/lyi_vm/tests/execution_limits.rs",
+      "bytes": 6217,
+      "sha256": "A8C6DAA2D675B9522515FF1B18E0AB626992768AA18F53FBBF6B978B17D64166"
+    }
+  ],
+  "recorded_at_utc": "2026-11-12T08:43:49.8786925Z",
+  "provenance": {
+    "qi_root": "F:\\qi语言",
+    "shared_root": "F:\\lianyi编程语言",
+    "qi_git": {
+      "head": "c3ac8b1ab0dcd1cafcbd7fc0cd245c3bf599813f",
+      "dirty": true,
+      "changed_entry_count": 34,
+      "status_sha256": "A6A0AA5758848B995E2DC53F95A3BFDADB53E8597AA7F4371B44BF19674336F1"
+    },
+    "shared_git": {
+      "head": "d01b37acebf40918f3afff1bf5f6bad3788ffca1",
+      "dirty": true,
+      "changed_entry_count": 24,
+      "status_sha256": "54E67F43101FB847CF234E875461A5D47163D2F4CC6DFA7532DB41DA9BD39E9A"
+    },
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+    "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+    "os": "Microsoft Windows NT 10.0.26300.0",
+    "process_architecture": "X64",
+    "metadata_mode": "no-deps offline locked; local dependency paths conservatively union all manifest features/targets/dev/build kinds; no build/test invoked",
+    "inventory_policy": "All local dependency Rust files and src resources, declared targets, literal include/path/module references; links, outside paths, dynamic includes, and unreviewed build scripts fail closed.",
+    "identity_limit": "Fingerprints identify source bytes, not immutable snapshots or proof of successful compilation. Cargo.lock does not lock path dependency contents."
+  }
+}

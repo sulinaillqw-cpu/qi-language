@@ -1,0 +1,32 @@
+[
+  {
+    "event_id": 1000,
+    "record_id": 1,
+    "time_utc": "2026-11-12T10:29:56.4521051Z",
+    "app_pid": 123456,
+    "app_start_utc": "2026-11-12T10:29:56.4521051Z",
+    "app_name": "五子棋.exe",
+    "match": "pid_creation_time_executable",
+    "report_id": "a9c4f55c-1683-4724-8d08-66f023bd54af",
+    "exception_code": "0xC0000005"
+  },
+  {
+    "event_id": 1001,
+    "record_id": 2,
+    "time_utc": "2026-11-12T10:29:56.4521051Z",
+    "app_pid": 123456,
+    "app_start_utc": "2026-11-12T10:29:56.4521051Z",
+    "app_name": "五子棋.exe",
+    "match": "report_id_linked_to_direct_match",
+    "report_id": "a9c4f55c-1683-4724-8d08-66f023bd54af"
+  },
+  {
+    "event_id": 1002,
+    "record_id": 7,
+    "time_utc": "2026-11-12T10:29:56.4521051Z",
+    "app_pid": 123456,
+    "app_start_utc": "2026-11-12T10:29:56.4521051Z",
+    "app_name": "五子棋.exe",
+    "match": "pid_creation_time_executable"
+  }
+]

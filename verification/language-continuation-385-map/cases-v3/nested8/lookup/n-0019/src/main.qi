@@ -1,0 +1,30 @@
+struct Block {
+    a: Int
+    b: Int
+    c: Int
+    d: Int
+}
+struct WideKey {
+    left: Block
+    right: Block
+}
+fun make_key(id: Int) -> WideKey {
+    return WideKey(
+        left: Block(a: 1, b: 2, c: 3, d: 4),
+        right: Block(a: 5, b: 6, c: 7, d: id)
+    )
+}
+
+fun main() {
+    let entries = Map<WideKey,Int>()
+    for id in 0..19 { entries = map_put(entries, make_key(id), id) }
+    assert(map_length(entries) == 19)
+    assert(map_get(entries, make_key(0), -1) == 0)
+    assert(map_get(entries, make_key(18), -1) == 18)
+    assert(map_get(entries, make_key(19), -1) == -1)
+    assert(!map_contains(entries, make_key(19)))
+    for iteration in 0..19 {
+        assert(map_get(entries, make_key(18), -1) == 18)
+        assert(map_get(entries, make_key(19 + iteration), -1) == -1)
+    }
+}

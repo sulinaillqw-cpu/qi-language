@@ -1,0 +1,24 @@
+{
+  "process_id": 113760,
+  "executable_sha256": "F3F5E6EB546AECC5162AB8C301AB687001E422A2BC9B46094AC9A5A5B63754F1",
+  "backend": "default, child WGPU_BACKEND unset",
+  "has_exited": false,
+  "title": "Qi 五子棋",
+  "run_root": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-evidence",
+  "startup_capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-evidence\\default-startup.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "9563044E4E8B00C01F2AAFCE70C269E66B54841AB44CF05A6207B23E70CBCB20"
+  },
+  "first_move_capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-evidence\\default-first-move.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "19046BBCEFBD7AAD882C4FA61374A07F3D7F77FE1BB4AAF5737D184828033A84"
+  },
+  "close_requested_at_utc": "2026-11-12T09:37:50.7831331Z",
+  "close_requested": true,
+  "exited_within_3s": true,
+  "exit_code": 0
+}

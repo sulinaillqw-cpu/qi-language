@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "run_id": "337903edb31a4c4085f5a6411bfc6fe8",
+  "requested_utc": "2026-11-12T10:31:56.0588423Z",
+  "mode": "background",
+  "app_path": "F:\\qi语言\\五子棋.exe",
+  "app_sha256": "F3F5E6EB546AECC5162AB8C301AB687001E422A2BC9B46094AC9A5A5B63754F1",
+  "state": "requested",
+  "missing_exit_means": "observation_gap_or_still_running_not_proof_of_app_crash"
+}

@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "status": "available",
+  "log": "Application",
+  "requested_event_ids": [
+    1000,
+    1001,
+    1002
+  ],
+  "from_utc": "2026-11-12T10:35:05.9518157Z",
+  "to_utc": "2026-11-12T10:35:16.2818039Z",
+  "query_limit": 256,
+  "unmatched_records_not_saved": true,
+  "raw_message_xml_not_saved": true,
+  "events": []
+}

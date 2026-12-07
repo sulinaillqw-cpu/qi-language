@@ -1,0 +1,16 @@
+[package]
+name = "lyi_vm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "CPU reference virtual machine for Lianyi bytecode"
+
+[dependencies]
+lyi_bytecode = { path = "../lyi_bytecode" }
+lyi_diagnostics = { path = "../lyi_diagnostics" }
+lyi_hir = { path = "../lyi_hir" }
+lyi_stdlib = { path = "../lyi_stdlib" }
+
+[lib]
+path = "src/lib.rs"

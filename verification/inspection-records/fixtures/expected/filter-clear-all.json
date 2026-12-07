@@ -1,0 +1,23 @@
+[
+  {
+    "id": 1,
+    "title": "检查配电柜",
+    "category": "设备",
+    "status": "resolved",
+    "notes": "已完成\r\n复核 😀"
+  },
+  {
+    "id": 2,
+    "title": "Air filter",
+    "category": "设备",
+    "status": "open",
+    "notes": "大小写筛选"
+  },
+  {
+    "id": 3,
+    "title": "air filter",
+    "category": "巡检",
+    "status": "open",
+    "notes": "组合 é"
+  }
+]

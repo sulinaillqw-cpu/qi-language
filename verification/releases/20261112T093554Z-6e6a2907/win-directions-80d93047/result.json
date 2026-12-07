@@ -1,0 +1,197 @@
+{
+  "schema": "qi-release-win-directions-v1",
+  "run_root": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047",
+  "started_at_utc": "2026-11-12T10:23:04.1931787Z",
+  "executable": "F:\\qi语言\\五子棋.exe",
+  "executable_sha256": "F3F5E6EB546AECC5162AB8C301AB687001E422A2BC9B46094AC9A5A5B63754F1",
+  "backend": "inherited default, no backend override",
+  "cases_requested": 8,
+  "cases_passed": 8,
+  "status": "passed",
+  "error": null,
+  "close_requested": true,
+  "exit_code": 0,
+  "process_id": 114372,
+  "process_start_utc": "2026-11-12T10:23:04.5955127Z",
+  "close_requested_at_utc": "2026-11-12T10:23:45.3386221Z",
+  "exited_within_3s": true,
+  "finished_at_utc": "2026-11-12T10:23:45.8516431Z",
+  "cases": [
+    {
+      "case": "black-horizontal",
+      "winner": "black",
+      "direction": "horizontal",
+      "moves": 9,
+      "input_retries": 0,
+      "all_81_cells_match": true,
+      "terminal_empty_cell_rejected": true,
+      "reset_all_cells_empty": true,
+      "win_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\black-horizontal-win-terminal.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "03BF65CC2CE9095F5216E7CE9420A9F9C5962B11A2EF17A4AD8914AB9554FB91"
+      },
+      "reset_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\black-horizontal-reset.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "99F5BE6FC341189CA25AFFECDA952566071342747DB30B8409C437E83FAD805F"
+      }
+    },
+    {
+      "case": "white-horizontal",
+      "winner": "white",
+      "direction": "horizontal",
+      "moves": 10,
+      "input_retries": 0,
+      "all_81_cells_match": true,
+      "terminal_empty_cell_rejected": true,
+      "reset_all_cells_empty": true,
+      "win_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\white-horizontal-win-terminal.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "843FB5C8168F8734207BFA0470EB3E649FE22BBB8D6C694D32546245DCCDC1D8"
+      },
+      "reset_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\white-horizontal-reset.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "99F5BE6FC341189CA25AFFECDA952566071342747DB30B8409C437E83FAD805F"
+      }
+    },
+    {
+      "case": "black-vertical",
+      "winner": "black",
+      "direction": "vertical",
+      "moves": 9,
+      "input_retries": 0,
+      "all_81_cells_match": true,
+      "terminal_empty_cell_rejected": true,
+      "reset_all_cells_empty": true,
+      "win_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\black-vertical-win-terminal.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "3505A51E34DB2DE7DA69C84CB05B638A709F59549CF9B2C1361F278273091B39"
+      },
+      "reset_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\black-vertical-reset.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "99F5BE6FC341189CA25AFFECDA952566071342747DB30B8409C437E83FAD805F"
+      }
+    },
+    {
+      "case": "white-vertical",
+      "winner": "white",
+      "direction": "vertical",
+      "moves": 10,
+      "input_retries": 0,
+      "all_81_cells_match": true,
+      "terminal_empty_cell_rejected": true,
+      "reset_all_cells_empty": true,
+      "win_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\white-vertical-win-terminal.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "54BE58B2FFC28A52F042C6193F70B9E4ACAA35E8DEE9598D8711A8EF9D739333"
+      },
+      "reset_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\white-vertical-reset.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "99F5BE6FC341189CA25AFFECDA952566071342747DB30B8409C437E83FAD805F"
+      }
+    },
+    {
+      "case": "black-diagonal_down",
+      "winner": "black",
+      "direction": "diagonal_down",
+      "moves": 9,
+      "input_retries": 0,
+      "all_81_cells_match": true,
+      "terminal_empty_cell_rejected": true,
+      "reset_all_cells_empty": true,
+      "win_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\black-diagonal_down-win-terminal.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "6DAA1805B9CBBE809F77C304FFEB7035B8F6DBC460668C818CEA3DF7E2125B63"
+      },
+      "reset_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\black-diagonal_down-reset.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "9563044E4E8B00C01F2AAFCE70C269E66B54841AB44CF05A6207B23E70CBCB20"
+      }
+    },
+    {
+      "case": "white-diagonal_down",
+      "winner": "white",
+      "direction": "diagonal_down",
+      "moves": 10,
+      "input_retries": 0,
+      "all_81_cells_match": true,
+      "terminal_empty_cell_rejected": true,
+      "reset_all_cells_empty": true,
+      "win_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\white-diagonal_down-win-terminal.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "C2C894766C7CD1C6E3C8CC17B7E1EBB88555AD7E150CA272698535B7163E0EA7"
+      },
+      "reset_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\white-diagonal_down-reset.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "99F5BE6FC341189CA25AFFECDA952566071342747DB30B8409C437E83FAD805F"
+      }
+    },
+    {
+      "case": "black-diagonal_up",
+      "winner": "black",
+      "direction": "diagonal_up",
+      "moves": 9,
+      "input_retries": 0,
+      "all_81_cells_match": true,
+      "terminal_empty_cell_rejected": true,
+      "reset_all_cells_empty": true,
+      "win_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\black-diagonal_up-win-terminal.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "861C9C49CA5B7FE1C91DE6AE5690298B96E40AE8201D5D6875D03308B7AEF2BE"
+      },
+      "reset_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\black-diagonal_up-reset.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "99F5BE6FC341189CA25AFFECDA952566071342747DB30B8409C437E83FAD805F"
+      }
+    },
+    {
+      "case": "white-diagonal_up",
+      "winner": "white",
+      "direction": "diagonal_up",
+      "moves": 10,
+      "input_retries": 0,
+      "all_81_cells_match": true,
+      "terminal_empty_cell_rejected": true,
+      "reset_all_cells_empty": true,
+      "win_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\white-diagonal_up-win-terminal.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "0E9CF17D48D38A7F2ED24D654E0D9B6A47D4A7A5D81EDFC9EE4C848B9E86B960"
+      },
+      "reset_capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\win-directions-80d93047\\white-diagonal_up-reset.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "9563044E4E8B00C01F2AAFCE70C269E66B54841AB44CF05A6207B23E70CBCB20"
+      }
+    }
+  ]
+}

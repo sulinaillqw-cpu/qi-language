@@ -1,0 +1,1350 @@
+//! Budgeted source monomorphization, before the immutable shared schema closes.
+use super::*;
+use std::collections::{BTreeMap, HashSet};
+
+#[path = "maps.rs"]
+mod maps;
+
+const MAX_INSTANCES: usize = 4096;
+const MAX_INSTANCE_DEPTH: usize = 32;
+const MAX_EXPANSION_WORK: u64 = 1_000_000;
+
+#[derive(Clone)]
+struct Template<T> {
+    owner: usize,
+    declaration: T,
+    builtin: bool,
+}
+
+pub(super) fn specialize_units(
+    units: &[SourceUnit],
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<Option<Vec<SourceUnit>>, SemanticError> {
+    if !needs_specialization(units, observe)? {
+        return Ok(None);
+    }
+    let mut expander = Expander {
+        units: units
+            .iter()
+            .map(|unit| SourceUnit {
+                functions: Vec::new(),
+                types: Vec::new(),
+                ..unit.clone()
+            })
+            .collect(),
+        types: BTreeMap::new(),
+        functions: BTreeMap::new(),
+        concrete_types: BTreeMap::new(),
+        returns: BTreeMap::new(),
+        function_types: BTreeMap::new(),
+        primitive_map_bodies: BTreeMap::new(),
+        type_instances: BTreeMap::new(),
+        function_instances: BTreeMap::new(),
+        origins: BTreeMap::new(),
+        observe,
+        work: 0,
+        depth: 0,
+    };
+    let mut declarations = HashSet::new();
+    for (owner, unit) in units.iter().enumerate() {
+        for declaration in &unit.types {
+            if !declarations.insert(declaration.name.clone()) {
+                return Err(semantic(
+                    "QI4003",
+                    "duplicate source declaration",
+                    declaration.name_span,
+                ));
+            }
+            validate_parameters(&declaration.type_params)?;
+            if declaration.name == "Map" || declaration.name == "MapEntry" {
+                return Err(semantic(
+                    "QI4005",
+                    "Map and MapEntry are reserved collection declarations",
+                    declaration.name_span,
+                ));
+            }
+            if !declaration.type_params.is_empty() {
+                if expander
+                    .types
+                    .insert(
+                        declaration.name.clone(),
+                        Template {
+                            owner,
+                            declaration: declaration.clone(),
+                            builtin: false,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(semantic(
+                        "QI4003",
+                        "duplicate generic type",
+                        declaration.name_span,
+                    ));
+                }
+            }
+        }
+        for function in &unit.functions {
+            if !declarations.insert(function.name.clone()) {
+                return Err(semantic(
+                    "QI4003",
+                    "duplicate source declaration",
+                    function.name_span,
+                ));
+            }
+            validate_parameters(&function.type_params)?;
+            if maps::is_function(&function.name) {
+                return Err(semantic(
+                    "QI4005",
+                    "map operation names are reserved",
+                    function.name_span,
+                ));
+            }
+            if !function.type_params.is_empty() {
+                if expander
+                    .functions
+                    .insert(
+                        function.name.clone(),
+                        Template {
+                            owner,
+                            declaration: function.clone(),
+                            builtin: false,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(semantic(
+                        "QI4003",
+                        "duplicate generic function",
+                        function.name_span,
+                    ));
+                }
+            }
+        }
+    }
+    let source_id = units
+        .first()
+        .and_then(|unit| unit.functions.first())
+        .map(|function| function.span.source_id())
+        .unwrap_or(lyi_diagnostics::SourceId::new(0));
+    let tokens = crate::lexer::lex(source_id, maps::SOURCE)
+        .map_err(|error| semantic(error.code, error.message, error.span))?;
+    let builtins = crate::parser::parse(source_id, "<Map prelude>", &tokens)
+        .map_err(|error| semantic(error.code, error.message, error.span))?;
+    let tokens = crate::lexer::lex(source_id, maps::PRIMITIVE_SOURCE)
+        .map_err(|error| semantic(error.code, error.message, error.span))?;
+    let primitive = crate::parser::parse(source_id, "<primitive Map prelude>", &tokens)
+        .map_err(|error| semantic(error.code, error.message, error.span))?;
+    for mut declaration in primitive.functions {
+        let Some(Stmt::Let { value, .. }) = declaration.body.stmts.first_mut() else {
+            unreachable!()
+        };
+        let ExprKind::Call { callee, .. } = &mut value.kind else {
+            unreachable!()
+        };
+        *callee = "$qi$map_find_key".into();
+        expander
+            .primitive_map_bodies
+            .insert(declaration.name, declaration.body);
+    }
+    for declaration in builtins.types {
+        expander.types.insert(
+            declaration.name.clone(),
+            Template {
+                owner: 0,
+                declaration,
+                builtin: true,
+            },
+        );
+    }
+    for declaration in builtins.functions {
+        expander.functions.insert(
+            declaration.name.clone(),
+            Template {
+                owner: 0,
+                declaration,
+                builtin: true,
+            },
+        );
+    }
+    for (owner, unit) in units.iter().enumerate() {
+        for declaration in unit
+            .types
+            .iter()
+            .filter(|declaration| declaration.type_params.is_empty())
+        {
+            let mut declaration = declaration.clone();
+            expander.declaration(&mut declaration, &BTreeMap::new(), None)?;
+            expander
+                .concrete_types
+                .insert(declaration.name.clone(), declaration.clone());
+            expander.units[owner].types.push(declaration);
+        }
+    }
+    let mut pending = Vec::new();
+    for (owner, unit) in units.iter().enumerate() {
+        for function in unit
+            .functions
+            .iter()
+            .filter(|function| function.type_params.is_empty())
+        {
+            let mut function = function.clone();
+            expander.signature(&mut function, &BTreeMap::new(), None)?;
+            expander
+                .returns
+                .insert(function.name.clone(), function.declared_return.clone());
+            if function.declared_return.is_some() {
+                expander
+                    .function_types
+                    .insert(function.name.clone(), function_type(&function));
+            }
+            pending.push((owner, function));
+        }
+    }
+    for (owner, mut function) in pending {
+        let mut environment = function
+            .params
+            .iter()
+            .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
+            .collect();
+        expander.block(&mut function.body, &BTreeMap::new(), &mut environment, None)?;
+        expander.units[owner].functions.push(function);
+    }
+    Ok(Some(expander.units))
+}
+
+struct Expander<'a> {
+    units: Vec<SourceUnit>,
+    types: BTreeMap<String, Template<TypeDecl>>,
+    functions: BTreeMap<String, Template<FnDecl>>,
+    concrete_types: BTreeMap<String, TypeDecl>,
+    returns: BTreeMap<String, Option<TypeName>>,
+    function_types: BTreeMap<String, TypeName>,
+    primitive_map_bodies: BTreeMap<String, Block>,
+    type_instances: BTreeMap<String, String>,
+    function_instances: BTreeMap<String, String>,
+    origins: BTreeMap<String, (String, Vec<TypeName>)>,
+    observe: Option<&'a dyn Fn(u64) -> bool>,
+    work: u64,
+    depth: usize,
+}
+
+impl Expander<'_> {
+    fn step(&mut self, span: Span) -> Result<(), SemanticError> {
+        observe_semantic(self.observe, span)?;
+        self.work = self
+            .work
+            .checked_add(1)
+            .ok_or_else(|| semantic("QI4403", "generic expansion work overflow", span))?;
+        if self.work > MAX_EXPANSION_WORK
+            || self.depth >= MAX_INSTANCE_DEPTH
+            || self.type_instances.len() + self.function_instances.len() > MAX_INSTANCES
+        {
+            return Err(semantic(
+                "QI4403",
+                "generic expansion exceeds its work, depth, or instance budget",
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn ty(
+        &mut self,
+        ty: &mut TypeName,
+        substitutions: &BTreeMap<String, TypeName>,
+        origin: Option<Span>,
+    ) -> Result<(), SemanticError> {
+        self.step(type_span(ty))?;
+        if origin.is_none()
+            && matches!(ty, TypeName::Named { name, .. } | TypeName::Applied { name, .. } if name == "MapEntry")
+        {
+            return Err(semantic(
+                "QI4401",
+                "MapEntry is private to the Map implementation",
+                type_span(ty),
+            ));
+        }
+        if let TypeName::Named { name, .. } = ty {
+            if let Some(concrete) = substitutions.get(name) {
+                *ty = concrete.clone();
+            }
+        }
+        if let TypeName::Named { name, span } = ty {
+            if self.types.contains_key(name) {
+                return Err(semantic(
+                    "QI4402",
+                    format!("generic type `{name}` requires explicit type arguments"),
+                    *span,
+                ));
+            }
+        }
+        match ty {
+            TypeName::Function {
+                parameters,
+                return_type,
+                span,
+            } => {
+                if let Some(origin) = origin {
+                    *span = origin;
+                }
+                for parameter in parameters {
+                    self.ty(parameter, substitutions, origin)?;
+                }
+                if let Some(ty) = return_type {
+                    self.ty(ty, substitutions, origin)?;
+                }
+            }
+            TypeName::List { element, span } => {
+                if let Some(origin) = origin {
+                    *span = origin;
+                }
+                self.ty(element, substitutions, origin)?;
+            }
+            TypeName::Applied {
+                name, args, span, ..
+            } => {
+                if let Some(origin) = origin {
+                    *span = origin;
+                }
+                for argument in args.iter_mut() {
+                    self.ty(argument, substitutions, origin)?;
+                }
+                let concrete = self.instantiate_type(name, args, *span)?;
+                *ty = TypeName::Named {
+                    name: concrete,
+                    span: *span,
+                };
+            }
+            TypeName::Named { span, .. } => {
+                if let Some(origin) = origin {
+                    *span = origin;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn instantiate_type(
+        &mut self,
+        name: &str,
+        arguments: &[TypeName],
+        span: Span,
+    ) -> Result<String, SemanticError> {
+        self.step(span)?;
+        let key = instance_key(name, arguments);
+        if let Some(name) = self.type_instances.get(&key) {
+            return Ok(name.clone());
+        }
+        if self.type_instances.len() + self.function_instances.len() >= MAX_INSTANCES {
+            return Err(semantic(
+                "QI4403",
+                "generic instance count exceeds 4096",
+                span,
+            ));
+        }
+        let template =
+            self.types.get(name).cloned().ok_or_else(|| {
+                semantic("QI4401", format!("`{name}` is not a generic type"), span)
+            })?;
+        let substitutions = substitutions(&template.declaration.type_params, arguments, span)?;
+        let mut ordinal = self.type_instances.len();
+        let concrete = loop {
+            let name = if template.builtin && template.declaration.name == "Map" {
+                format!("_qi_generic_type_map_{ordinal}")
+            } else {
+                format!("_qi_generic_type_{ordinal}")
+            };
+            if !self.concrete_types.contains_key(&name) && !self.types.contains_key(&name) {
+                break name;
+            }
+            ordinal += 1;
+        };
+        self.type_instances.insert(key, concrete.clone());
+        self.origins
+            .insert(concrete.clone(), (name.to_owned(), arguments.to_vec()));
+        let mut declaration = template.declaration;
+        declaration.name = concrete.clone();
+        declaration.type_params.clear();
+        self.depth += 1;
+        let result = self.declaration(
+            &mut declaration,
+            &substitutions,
+            template.builtin.then_some(span),
+        );
+        self.depth -= 1;
+        result?;
+        self.concrete_types
+            .insert(concrete.clone(), declaration.clone());
+        self.units[template.owner].types.push(declaration);
+        Ok(concrete)
+    }
+
+    fn declaration(
+        &mut self,
+        declaration: &mut TypeDecl,
+        substitutions: &BTreeMap<String, TypeName>,
+        origin: Option<Span>,
+    ) -> Result<(), SemanticError> {
+        if let Some(origin) = origin {
+            declaration.name_span = origin;
+        }
+        match &mut declaration.kind {
+            TypeDeclKind::Struct(fields) => {
+                for field in fields {
+                    if let Some(origin) = origin {
+                        field.span = origin;
+                    }
+                    self.ty(&mut field.ty, substitutions, origin)?;
+                }
+            }
+            TypeDeclKind::Enum(variants) => {
+                for variant in variants {
+                    if let Some(origin) = origin {
+                        variant.span = origin;
+                    }
+                    for payload in &mut variant.payloads {
+                        self.ty(payload, substitutions, origin)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn signature(
+        &mut self,
+        function: &mut FnDecl,
+        substitutions: &BTreeMap<String, TypeName>,
+        origin: Option<Span>,
+    ) -> Result<(), SemanticError> {
+        if let Some(origin) = origin {
+            function.span = origin;
+            function.name_span = origin;
+        }
+        for parameter in &mut function.params {
+            if let Some(origin) = origin {
+                parameter.span = origin;
+            }
+            self.ty(&mut parameter.ty, substitutions, origin)?;
+        }
+        if let Some(ty) = &mut function.declared_return {
+            self.ty(ty, substitutions, origin)?;
+        }
+        Ok(())
+    }
+
+    fn instantiate_function(
+        &mut self,
+        name: &str,
+        arguments: &[TypeName],
+        span: Span,
+    ) -> Result<String, SemanticError> {
+        self.step(span)?;
+        let key = instance_key(name, arguments);
+        if let Some(name) = self.function_instances.get(&key) {
+            return Ok(name.clone());
+        }
+        if self.type_instances.len() + self.function_instances.len() >= MAX_INSTANCES {
+            return Err(semantic(
+                "QI4403",
+                "generic instance count exceeds 4096",
+                span,
+            ));
+        }
+        let template = self.functions.get(name).cloned().ok_or_else(|| {
+            semantic(
+                "QI4401",
+                format!("`{name}` is not a generic function"),
+                span,
+            )
+        })?;
+        let substitutions = substitutions(&template.declaration.type_params, arguments, span)?;
+        let concrete = format!("$qi$generic${}${}", self.function_instances.len(), name);
+        self.function_instances.insert(key, concrete.clone());
+        let mut function = template.declaration;
+        if template.builtin
+            && arguments.first().is_some_and(|ty| {
+                matches!(
+                    ty,
+                    TypeName::Int | TypeName::Float | TypeName::Bool | TypeName::String
+                )
+            })
+        {
+            if let Some(body) = self.primitive_map_bodies.get(name) {
+                function.body = body.clone();
+            }
+        }
+        function.name = concrete.clone();
+        function.type_params.clear();
+        let origin = template.builtin.then_some(span);
+        self.depth += 1;
+        let result = (|| {
+            self.signature(&mut function, &substitutions, origin)?;
+            self.returns
+                .insert(concrete.clone(), function.declared_return.clone());
+            if function.declared_return.is_some() {
+                self.function_types
+                    .insert(concrete.clone(), function_type(&function));
+            }
+            let mut environment = function
+                .params
+                .iter()
+                .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
+                .collect();
+            self.block(&mut function.body, &substitutions, &mut environment, origin)
+        })();
+        self.depth -= 1;
+        result?;
+        self.units[template.owner].functions.push(function);
+        Ok(concrete)
+    }
+
+    fn block(
+        &mut self,
+        block: &mut Block,
+        substitutions: &BTreeMap<String, TypeName>,
+        environment: &mut BTreeMap<String, TypeName>,
+        origin: Option<Span>,
+    ) -> Result<(), SemanticError> {
+        self.step(origin.unwrap_or(block.span))?;
+        if let Some(origin) = origin {
+            block.span = origin;
+        }
+        for statement in &mut block.stmts {
+            if let Some(origin) = origin {
+                *statement_span(statement) = origin;
+            }
+            match statement {
+                Stmt::Let {
+                    name,
+                    name_span,
+                    value,
+                    ..
+                } => {
+                    if let Some(origin) = origin {
+                        *name_span = origin;
+                    }
+                    self.expression(value, substitutions, environment, origin)?;
+                    if let Some(ty) = self.infer(value, environment) {
+                        environment.insert(name.clone(), ty);
+                    } else {
+                        environment.insert(
+                            name.clone(),
+                            TypeName::Named {
+                                name: "$qi$unknown_local".into(),
+                                span: value.span,
+                            },
+                        );
+                    }
+                }
+                Stmt::Assign { value, .. } | Stmt::Expr { expr: value, .. } => {
+                    self.expression(value, substitutions, environment, origin)?
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(value) = value {
+                        self.expression(value, substitutions, environment, origin)?;
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    self.expression(cond, substitutions, environment, origin)?;
+                    self.block(then_block, substitutions, &mut environment.clone(), origin)?;
+                    if let Some(block) = else_block {
+                        self.block(block, substitutions, &mut environment.clone(), origin)?;
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    self.expression(cond, substitutions, environment, origin)?;
+                    self.block(body, substitutions, &mut environment.clone(), origin)?;
+                }
+                Stmt::For {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                } => {
+                    self.expression(start, substitutions, environment, origin)?;
+                    self.expression(end, substitutions, environment, origin)?;
+                    let mut nested = environment.clone();
+                    nested.insert(var.clone(), TypeName::Int);
+                    self.block(body, substitutions, &mut nested, origin)?;
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    self.expression(scrutinee, substitutions, environment, origin)?;
+                    let scrutinee_type = self.infer(scrutinee, environment);
+                    for arm in arms {
+                        let mut nested = environment.clone();
+                        if let MatchPattern::Variant {
+                            ty,
+                            ty_span,
+                            type_args,
+                            ..
+                        } = &mut arm.pattern
+                        {
+                            for argument in type_args.iter_mut() {
+                                self.ty(argument, substitutions, origin)?;
+                            }
+                            if !type_args.is_empty() {
+                                *ty = self.instantiate_type(ty, type_args, *ty_span)?;
+                                type_args.clear();
+                            } else if self.types.contains_key(ty) {
+                                if let Some(TypeName::Named { name, .. }) = &scrutinee_type {
+                                    if self
+                                        .origins
+                                        .get(name)
+                                        .is_some_and(|(template, _)| template == ty)
+                                    {
+                                        *ty = name.clone();
+                                    }
+                                }
+                            }
+                        }
+                        self.bind_pattern_types(&arm.pattern, &mut nested);
+                        self.block(&mut arm.body, substitutions, &mut nested, origin)?;
+                    }
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn expression(
+        &mut self,
+        expression: &mut Expr,
+        substitutions: &BTreeMap<String, TypeName>,
+        environment: &BTreeMap<String, TypeName>,
+        origin: Option<Span>,
+    ) -> Result<(), SemanticError> {
+        self.step(origin.unwrap_or(expression.span))?;
+        if let Some(origin) = origin {
+            expression.span = origin;
+        }
+        if let ExprKind::Specialize { type_args, value } = &mut expression.kind {
+            for argument in type_args.iter_mut() {
+                self.ty(argument, substitutions, origin)?;
+            }
+            match &mut value.kind {
+                ExprKind::Ident(name) => {
+                    *name = self.instantiate_function(name, type_args, expression.span)?;
+                }
+                ExprKind::Call { callee, .. } => {
+                    if callee == "Map" {
+                        *callee = "map_new".into();
+                    }
+                    *callee = if self.types.contains_key(callee) {
+                        self.instantiate_type(callee, type_args, expression.span)?
+                    } else {
+                        self.instantiate_function(callee, type_args, expression.span)?
+                    };
+                }
+                ExprKind::StructConstruct { name, .. } | ExprKind::EnumConstruct { name, .. } => {
+                    if origin.is_none() && matches!(name.as_str(), "Map" | "MapEntry") {
+                        return Err(semantic(
+                            "QI4401",
+                            "use Map<K,V>() and map operations to construct a Map",
+                            expression.span,
+                        ));
+                    }
+                    *name = self.instantiate_type(name, type_args, expression.span)?;
+                }
+                _ => {
+                    return Err(semantic(
+                        "QI4401",
+                        "type arguments require a function or nominal constructor",
+                        expression.span,
+                    ))
+                }
+            }
+            let mut concrete = (**value).clone();
+            concrete.span = expression.span;
+            self.expression(&mut concrete, substitutions, environment, origin)?;
+            *expression = concrete;
+            return Ok(());
+        }
+        match &mut expression.kind {
+            ExprKind::ListNew { ty } => self.ty(ty, substitutions, origin)?,
+            ExprKind::Call {
+                callee,
+                callee_span,
+                args,
+            } => {
+                if let Some(origin) = origin {
+                    *callee_span = origin;
+                }
+                for argument in args.iter_mut() {
+                    self.expression(argument, substitutions, environment, origin)?;
+                }
+                if self.functions.contains_key(callee) && !environment.contains_key(callee) {
+                    let template = &self.functions[callee].declaration;
+                    if args.len() != template.params.len() {
+                        return Err(semantic(
+                            "QI4006",
+                            format!(
+                                "`{callee}` takes {} arguments, found {}",
+                                template.params.len(),
+                                args.len()
+                            ),
+                            expression.span,
+                        ));
+                    }
+                    let mut inferred = BTreeMap::new();
+                    for (parameter, argument) in template.params.iter().zip(args.iter()) {
+                        if let Some(actual) = self.infer(argument, environment) {
+                            self.unify(
+                                &parameter.ty,
+                                &actual,
+                                &template.type_params,
+                                &mut inferred,
+                            );
+                        }
+                    }
+                    let arguments = template
+                        .type_params
+                        .iter()
+                        .map(|parameter| {
+                            inferred.get(&parameter.name).cloned().ok_or_else(|| {
+                                semantic(
+                                    "QI4402",
+                                    format!(
+                                        "cannot infer `{}`; supply explicit type arguments",
+                                        parameter.name
+                                    ),
+                                    expression.span,
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    *callee = self.instantiate_function(callee, &arguments, expression.span)?;
+                }
+            }
+            ExprKind::Invoke { callee, args } => {
+                self.expression(callee, substitutions, environment, origin)?;
+                for argument in args {
+                    self.expression(argument, substitutions, environment, origin)?;
+                }
+            }
+            ExprKind::StructConstruct {
+                name_span, fields, ..
+            } => {
+                if let Some(origin) = origin {
+                    *name_span = origin;
+                }
+                for (_, span, value) in fields {
+                    if let Some(origin) = origin {
+                        *span = origin;
+                    }
+                    self.expression(value, substitutions, environment, origin)?;
+                }
+            }
+            ExprKind::EnumConstruct {
+                name_span,
+                variant_span,
+                payloads,
+                ..
+            } => {
+                if let Some(origin) = origin {
+                    *name_span = origin;
+                    *variant_span = origin;
+                }
+                for value in payloads.iter_mut().flatten() {
+                    self.expression(value, substitutions, environment, origin)?;
+                }
+            }
+            ExprKind::FieldRead {
+                value, field_span, ..
+            } => {
+                if let Some(origin) = origin {
+                    *field_span = origin;
+                }
+                self.expression(value, substitutions, environment, origin)?;
+            }
+            ExprKind::Unary { expr, .. } => {
+                self.expression(expr, substitutions, environment, origin)?
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.expression(left, substitutions, environment, origin)?;
+                self.expression(right, substitutions, environment, origin)?;
+            }
+            ExprKind::Closure {
+                params,
+                declared_return,
+                body,
+            } => {
+                let mut nested = environment.clone();
+                for parameter in params {
+                    self.ty(&mut parameter.ty, substitutions, origin)?;
+                    nested.insert(parameter.name.clone(), parameter.ty.clone());
+                }
+                if let Some(ty) = declared_return {
+                    self.ty(ty, substitutions, origin)?;
+                }
+                self.block(body, substitutions, &mut nested, origin)?;
+            }
+            ExprKind::Str(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Ident(_) => {}
+            ExprKind::Specialize { .. } => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn infer(
+        &self,
+        expression: &Expr,
+        environment: &BTreeMap<String, TypeName>,
+    ) -> Option<TypeName> {
+        let named = |name: &str| TypeName::Named {
+            name: name.into(),
+            span: expression.span,
+        };
+        match &expression.kind {
+            ExprKind::Int(_) => Some(TypeName::Int),
+            ExprKind::Float(_) => Some(TypeName::Float),
+            ExprKind::Str(_) => Some(TypeName::String),
+            ExprKind::Bool(_) => Some(TypeName::Bool),
+            ExprKind::Ident(name) => environment
+                .get(name)
+                .or_else(|| self.function_types.get(name))
+                .filter(
+                    |ty| !matches!(ty, TypeName::Named { name, .. } if name == "$qi$unknown_local"),
+                )
+                .cloned(),
+            ExprKind::Closure {
+                params,
+                declared_return,
+                body,
+            } => {
+                let mut nested = environment.clone();
+                for parameter in params {
+                    nested.insert(parameter.name.clone(), parameter.ty.clone());
+                }
+                let return_type = match declared_return {
+                    Some(ty) => Some(ty.clone()),
+                    None => self.infer_block_return(body, &nested)?,
+                };
+                Some(TypeName::Function {
+                    parameters: params
+                        .iter()
+                        .map(|parameter| parameter.ty.clone())
+                        .collect(),
+                    return_type: return_type.map(Box::new),
+                    span: expression.span,
+                })
+            }
+            ExprKind::ListNew { ty } => Some(ty.clone()),
+            ExprKind::StructConstruct { name, .. } | ExprKind::EnumConstruct { name, .. } => {
+                Some(named(name))
+            }
+            ExprKind::Call { callee, args, .. } => match callee.as_str() {
+                "list_append" | "list_set" | "list_remove" => args
+                    .first()
+                    .and_then(|value| self.infer(value, environment)),
+                "list_get" => match args
+                    .first()
+                    .and_then(|value| self.infer(value, environment))
+                {
+                    Some(TypeName::List { element, .. }) => Some(*element),
+                    _ => None,
+                },
+                "list_length" | "string_length" | "string_char_at" | "float_to_int" => {
+                    Some(TypeName::Int)
+                }
+                "float_from_string" | "int_to_float" => Some(TypeName::Float),
+                "string_concat" | "string_from_char" | "int_to_string" | "float_to_string"
+                | "read_line" => Some(TypeName::String),
+                "string_equals" | "string_is_empty" | "string_contains" | "path_is_absolute" => {
+                    Some(TypeName::Bool)
+                }
+                _ => {
+                    let mut parts = callee.split('.');
+                    let root = parts.next().unwrap_or(callee);
+                    if environment.contains_key(root) {
+                        let mut value = Expr {
+                            span: expression.span,
+                            kind: ExprKind::Ident(root.into()),
+                        };
+                        for field in parts {
+                            value = Expr {
+                                span: expression.span,
+                                kind: ExprKind::FieldRead {
+                                    value: Box::new(value),
+                                    field: field.into(),
+                                    field_span: expression.span,
+                                },
+                            };
+                        }
+                        let TypeName::Function { return_type, .. } =
+                            self.infer(&value, environment)?
+                        else {
+                            return None;
+                        };
+                        return_type.map(|ty| *ty)
+                    } else {
+                        self.returns.get(callee).cloned().flatten()
+                    }
+                }
+            },
+            ExprKind::Invoke { callee, .. } => {
+                let TypeName::Function { return_type, .. } = self.infer(callee, environment)?
+                else {
+                    return None;
+                };
+                return_type.map(|ty| *ty)
+            }
+            ExprKind::FieldRead { value, field, .. } => {
+                let TypeName::Named { name, .. } = self.infer(value, environment)? else {
+                    return None;
+                };
+                let declaration = self.concrete_types.get(&name)?;
+                let TypeDeclKind::Struct(fields) = &declaration.kind else {
+                    return None;
+                };
+                fields
+                    .iter()
+                    .find(|member| member.name == *field)
+                    .map(|member| member.ty.clone())
+            }
+            ExprKind::Unary { op: UnOp::Not, .. } => Some(TypeName::Bool),
+            ExprKind::Unary { expr, .. } => self.infer(expr, environment),
+            ExprKind::Binary { op, left, .. } => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => self.infer(left, environment),
+                _ => Some(TypeName::Bool),
+            },
+            _ => None,
+        }
+    }
+
+    fn infer_block_return(
+        &self,
+        body: &Block,
+        environment: &BTreeMap<String, TypeName>,
+    ) -> Option<Option<TypeName>> {
+        let mut pending = vec![(body, environment.clone())];
+        let mut inferred = None;
+        while let Some((block, mut environment)) = pending.pop() {
+            for statement in &block.stmts {
+                if self.observe.is_some_and(|observe| !observe(1)) {
+                    return None;
+                }
+                match statement {
+                    Stmt::Let { name, value, .. } => {
+                        if let Some(ty) = self.infer(value, &environment) {
+                            environment.insert(name.clone(), ty);
+                        }
+                    }
+                    Stmt::Return {
+                        value: Some(value), ..
+                    } => {
+                        let ty = self.infer(value, &environment)?;
+                        if inferred
+                            .as_ref()
+                            .is_some_and(|existing| type_key(existing) != type_key(&ty))
+                        {
+                            return None;
+                        }
+                        inferred = Some(ty);
+                    }
+                    Stmt::If {
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        pending.push((then_block, environment.clone()));
+                        if let Some(block) = else_block {
+                            pending.push((block, environment.clone()));
+                        }
+                    }
+                    Stmt::While { body, .. } => pending.push((body, environment.clone())),
+                    Stmt::For { var, body, .. } => {
+                        let mut nested = environment.clone();
+                        nested.insert(var.clone(), TypeName::Int);
+                        pending.push((body, nested));
+                    }
+                    Stmt::Match { arms, .. } => {
+                        for arm in arms {
+                            let mut nested = environment.clone();
+                            self.bind_pattern_types(&arm.pattern, &mut nested);
+                            pending.push((&arm.body, nested));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(inferred)
+    }
+
+    fn bind_pattern_types(
+        &self,
+        pattern: &MatchPattern,
+        environment: &mut BTreeMap<String, TypeName>,
+    ) {
+        let MatchPattern::Variant {
+            ty,
+            variant,
+            bindings,
+            ..
+        } = pattern
+        else {
+            return;
+        };
+        let Some(declaration) = self.concrete_types.get(ty) else {
+            return;
+        };
+        let TypeDeclKind::Enum(variants) = &declaration.kind else {
+            return;
+        };
+        let Some(member) = variants.iter().find(|member| member.name == *variant) else {
+            return;
+        };
+        for ((name, _), payload) in bindings.iter().flatten().zip(&member.payloads) {
+            environment.insert(name.clone(), payload.clone());
+        }
+    }
+
+    fn unify(
+        &self,
+        parameter: &TypeName,
+        actual: &TypeName,
+        parameters: &[TypeParam],
+        inferred: &mut BTreeMap<String, TypeName>,
+    ) {
+        match parameter {
+            TypeName::Function {
+                parameters: expected,
+                return_type: expected_return,
+                ..
+            } => {
+                if let TypeName::Function {
+                    parameters: actual,
+                    return_type: actual_return,
+                    ..
+                } = actual
+                {
+                    if expected.len() == actual.len() {
+                        for (parameter, actual) in expected.iter().zip(actual) {
+                            self.unify(parameter, actual, parameters, inferred);
+                        }
+                        let unit = TypeName::Named {
+                            name: "Unit".into(),
+                            span: control_span(),
+                        };
+                        self.unify(
+                            expected_return.as_deref().unwrap_or(&unit),
+                            actual_return.as_deref().unwrap_or(&unit),
+                            parameters,
+                            inferred,
+                        );
+                    }
+                }
+            }
+            TypeName::Named { name, .. }
+                if parameters.iter().any(|parameter| parameter.name == *name) =>
+            {
+                inferred
+                    .entry(name.clone())
+                    .or_insert_with(|| actual.clone());
+            }
+            TypeName::List { element, .. } => {
+                if let TypeName::List {
+                    element: actual, ..
+                } = actual
+                {
+                    self.unify(element, actual, parameters, inferred);
+                }
+            }
+            TypeName::Applied { name, args, .. } => {
+                if let TypeName::Named { name: actual, .. } = actual {
+                    if let Some((template, actual_args)) = self.origins.get(actual) {
+                        if template == name {
+                            for (parameter, actual) in args.iter().zip(actual_args) {
+                                self.unify(parameter, actual, parameters, inferred);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn function_type(function: &FnDecl) -> TypeName {
+    TypeName::Function {
+        parameters: function
+            .params
+            .iter()
+            .map(|parameter| parameter.ty.clone())
+            .collect(),
+        return_type: function.declared_return.clone().map(Box::new),
+        span: function.span,
+    }
+}
+
+fn validate_parameters(parameters: &[TypeParam]) -> Result<(), SemanticError> {
+    let mut seen = HashSet::new();
+    for parameter in parameters {
+        if is_scalar_type_name(&parameter.name)
+            || is_reserved_name(&parameter.name)
+            || !seen.insert(&parameter.name)
+        {
+            return Err(semantic(
+                "QI4401",
+                format!("invalid or duplicate type parameter `{}`", parameter.name),
+                parameter.span,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn substitutions(
+    parameters: &[TypeParam],
+    arguments: &[TypeName],
+    span: Span,
+) -> Result<BTreeMap<String, TypeName>, SemanticError> {
+    if parameters.len() != arguments.len() {
+        return Err(semantic(
+            "QI4402",
+            format!(
+                "generic declaration expects {} type arguments, found {}",
+                parameters.len(),
+                arguments.len()
+            ),
+            span,
+        ));
+    }
+    Ok(parameters
+        .iter()
+        .zip(arguments)
+        .map(|(parameter, argument)| (parameter.name.clone(), argument.clone()))
+        .collect())
+}
+
+fn instance_key(name: &str, arguments: &[TypeName]) -> String {
+    format!(
+        "{name}<{}>",
+        arguments.iter().map(type_key).collect::<Vec<_>>().join(",")
+    )
+}
+
+pub(super) fn type_key(ty: &TypeName) -> String {
+    match ty {
+        TypeName::Function {
+            parameters,
+            return_type,
+            ..
+        } => format!(
+            "fun({})->{}",
+            parameters
+                .iter()
+                .map(type_key)
+                .collect::<Vec<_>>()
+                .join(","),
+            return_type
+                .as_deref()
+                .map(type_key)
+                .unwrap_or_else(|| "Unit".into()),
+        ),
+        TypeName::String => "String".into(),
+        TypeName::Bool => "Bool".into(),
+        TypeName::Int => "Int".into(),
+        TypeName::Float => "Float".into(),
+        TypeName::Named { name, .. } => name.clone(),
+        TypeName::List { element, .. } => format!("List<{}>", type_key(element)),
+        TypeName::Applied { name, args, .. } => instance_key(name, args),
+    }
+}
+
+fn type_span(ty: &TypeName) -> Span {
+    match ty {
+        TypeName::Applied { span, .. }
+        | TypeName::Function { span, .. }
+        | TypeName::Named { span, .. }
+        | TypeName::List { span, .. } => *span,
+        _ => control_span(),
+    }
+}
+
+fn statement_span(statement: &mut Stmt) -> &mut Span {
+    match statement {
+        Stmt::Let { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::Expr { span, .. }
+        | Stmt::Return { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::For { span, .. }
+        | Stmt::Match { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span } => span,
+    }
+}
+
+fn needs_specialization(
+    units: &[SourceUnit],
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<bool, SemanticError> {
+    enum Visit<'a> {
+        Type(&'a TypeName),
+        Block(&'a Block),
+        Expression(&'a Expr),
+    }
+    let mut pending = Vec::new();
+    for unit in units {
+        for declaration in &unit.types {
+            if !declaration.type_params.is_empty() {
+                return Ok(true);
+            }
+            match &declaration.kind {
+                TypeDeclKind::Struct(fields) => {
+                    pending.extend(fields.iter().map(|field| Visit::Type(&field.ty)))
+                }
+                TypeDeclKind::Enum(variants) => {
+                    for variant in variants {
+                        pending.extend(variant.payloads.iter().map(Visit::Type));
+                    }
+                }
+            }
+        }
+        for function in &unit.functions {
+            if !function.type_params.is_empty() {
+                return Ok(true);
+            }
+            pending.extend(
+                function
+                    .params
+                    .iter()
+                    .map(|parameter| Visit::Type(&parameter.ty)),
+            );
+            if let Some(ty) = &function.declared_return {
+                pending.push(Visit::Type(ty));
+            }
+            pending.push(Visit::Block(&function.body));
+        }
+    }
+    while let Some(visit) = pending.pop() {
+        observe_semantic(observe, control_span())?;
+        match visit {
+            Visit::Type(TypeName::Applied { .. })
+            | Visit::Expression(Expr {
+                kind: ExprKind::Specialize { .. },
+                ..
+            }) => return Ok(true),
+            Visit::Type(TypeName::List { element, .. }) => pending.push(Visit::Type(element)),
+            Visit::Type(TypeName::Function {
+                parameters,
+                return_type,
+                ..
+            }) => {
+                pending.extend(parameters.iter().map(Visit::Type));
+                if let Some(ty) = return_type {
+                    pending.push(Visit::Type(ty));
+                }
+            }
+            Visit::Type(_) => {}
+            Visit::Block(block) => {
+                for statement in &block.stmts {
+                    match statement {
+                        Stmt::Let { value, .. }
+                        | Stmt::Assign { value, .. }
+                        | Stmt::Expr { expr: value, .. } => pending.push(Visit::Expression(value)),
+                        Stmt::Return { value, .. } => {
+                            if let Some(value) = value {
+                                pending.push(Visit::Expression(value));
+                            }
+                        }
+                        Stmt::If {
+                            cond,
+                            then_block,
+                            else_block,
+                            ..
+                        } => {
+                            pending.push(Visit::Expression(cond));
+                            pending.push(Visit::Block(then_block));
+                            if let Some(block) = else_block {
+                                pending.push(Visit::Block(block));
+                            }
+                        }
+                        Stmt::While { cond, body, .. } => {
+                            pending.push(Visit::Expression(cond));
+                            pending.push(Visit::Block(body));
+                        }
+                        Stmt::For {
+                            start, end, body, ..
+                        } => {
+                            pending.push(Visit::Expression(start));
+                            pending.push(Visit::Expression(end));
+                            pending.push(Visit::Block(body));
+                        }
+                        Stmt::Match {
+                            scrutinee, arms, ..
+                        } => {
+                            pending.push(Visit::Expression(scrutinee));
+                            for arm in arms {
+                                if let MatchPattern::Variant { type_args, .. } = &arm.pattern {
+                                    if !type_args.is_empty() {
+                                        return Ok(true);
+                                    }
+                                }
+                                pending.push(Visit::Block(&arm.body));
+                            }
+                        }
+                        Stmt::Break { .. } | Stmt::Continue { .. } => {}
+                    }
+                }
+            }
+            Visit::Expression(expression) => match &expression.kind {
+                ExprKind::Call { callee, args, .. } => {
+                    if maps::is_function(callee) || callee == "Map" {
+                        return Ok(true);
+                    }
+                    pending.extend(args.iter().map(Visit::Expression));
+                }
+                ExprKind::Invoke { callee, args } => {
+                    pending.push(Visit::Expression(callee));
+                    pending.extend(args.iter().map(Visit::Expression));
+                }
+                ExprKind::ListNew { ty } => pending.push(Visit::Type(ty)),
+                ExprKind::StructConstruct { fields, .. } => {
+                    pending.extend(fields.iter().map(|(_, _, value)| Visit::Expression(value)))
+                }
+                ExprKind::EnumConstruct { payloads, .. } => {
+                    pending.extend(payloads.iter().flatten().map(Visit::Expression))
+                }
+                ExprKind::Unary { expr, .. } | ExprKind::FieldRead { value: expr, .. } => {
+                    pending.push(Visit::Expression(expr))
+                }
+                ExprKind::Binary { left, right, .. } => {
+                    pending.push(Visit::Expression(left));
+                    pending.push(Visit::Expression(right));
+                }
+                ExprKind::Closure {
+                    params,
+                    declared_return,
+                    body,
+                } => {
+                    pending.extend(params.iter().map(|parameter| Visit::Type(&parameter.ty)));
+                    if let Some(ty) = declared_return {
+                        pending.push(Visit::Type(ty));
+                    }
+                    pending.push(Visit::Block(body));
+                }
+                _ => {}
+            },
+        }
+    }
+    Ok(false)
+}

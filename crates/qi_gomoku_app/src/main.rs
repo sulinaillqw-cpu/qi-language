@@ -6,20 +6,17 @@
 //! - game.qi (embedded source) owns the RULES: board, placement, win check.
 //!   It is compiled to shared lyi bytecode at startup and runs on lyi_vm.
 //! - this shell owns the WINDOW: egui rendering, mouse clicks, status text.
-//!   Every click is a `Vm::run_function` call into the qi rules engine.
+//!   One bounded background worker derives and publishes complete candidates.
+
+mod engine;
 
 use eframe::egui;
-use lyi_bytecode::lower_typed_program;
-use lyi_diagnostics::SourceMap;
-use lyi_vm::{Value, Vm};
-use qi_frontend::{analyze, QiSourceFile};
+use engine::{CompiledRules, GameController, GameState, BLACK, EMPTY_CELL, WHITE};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// The qi rules engine, embedded at compile time and compiled at startup.
 const GAME_QI: &str = include_str!("game.qi");
-
-const EMPTY_CELL: i64 = 46; // '.'
-const BLACK: i64 = 88; // 'X'
-const WHITE: i64 = 79; // 'O'
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -34,7 +31,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|creation_context| {
             install_cjk_font(&creation_context.egui_ctx);
-            Ok(Box::new(GomokuApp::new()))
+            Ok(Box::new(GomokuApp::new(&creation_context.egui_ctx)))
         }),
     )
 }
@@ -47,9 +44,10 @@ fn install_cjk_font(context: &egui::Context) {
         let path = format!("C:\\Windows\\Fonts\\{file}");
         if let Ok(bytes) = std::fs::read(&path) {
             let mut fonts = egui::FontDefinitions::default();
-            fonts
-                .font_data
-                .insert("qi_cjk".to_owned(), egui::FontData::from_owned(bytes).into());
+            fonts.font_data.insert(
+                "qi_cjk".to_owned(),
+                egui::FontData::from_owned(bytes).into(),
+            );
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
@@ -61,114 +59,99 @@ fn install_cjk_font(context: &egui::Context) {
     }
 }
 
+/// Defer automatic initialization until one placeholder frame has completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupReset {
+    AwaitFirstFrame,
+    AwaitNextFrame(u64),
+    Done,
+}
+
+impl StartupReset {
+    fn pending(self) -> bool {
+        self != Self::Done
+    }
+
+    fn advance(&mut self, frame: u64) -> bool {
+        match *self {
+            Self::AwaitFirstFrame => {
+                *self = Self::AwaitNextFrame(frame);
+                false
+            }
+            Self::AwaitNextFrame(first) if frame > first => {
+                *self = Self::Done;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn finish(&mut self) {
+        *self = Self::Done;
+    }
+}
+
 /// One running game: qi-compiled rules plus Rust-side view state.
 struct GomokuApp {
-    vm: Vm,
-    program: Option<lyi_bytecode::BytecodeProgram>,
+    controller: Option<GameController>,
     startup_error: Option<String>,
-    runtime_error: Option<String>,
-    board: String,
-    player: i64,
-    winner: Option<i64>,
-    moves: usize,
-    last_move: Option<usize>,
+    fallback: GameState,
+    startup_reset: StartupReset,
 }
 
 impl GomokuApp {
-    fn new() -> Self {
-        let (program, startup_error) = match compile_rules() {
-            Ok(program) => (Some(program), None),
+    fn new(context: &egui::Context) -> Self {
+        let wake = context.clone();
+        let (controller, startup_error) = match CompiledRules::compile(GAME_QI)
+            .and_then(|rules| GameController::new(Arc::new(rules), move || wake.request_repaint()))
+        {
+            Ok(controller) => (Some(controller), None),
             Err(error) => (None, Some(error)),
         };
-        let mut app = Self {
-            vm: Vm::default(),
-            program,
-            startup_error,
-            runtime_error: None,
-            board: ".".repeat(81),
-            player: BLACK,
-            winner: None,
-            moves: 0,
-            last_move: None,
+        let startup_reset = if controller.is_some() {
+            StartupReset::AwaitFirstFrame
+        } else {
+            StartupReset::Done
         };
-        app.reset();
-        app
+        Self {
+            controller,
+            startup_error,
+            fallback: GameState::default(),
+            startup_reset,
+        }
     }
 
-    /// Calls one qi rules function; failures land in the status line instead
-    /// of panicking so a bad move can never take the window down.
-    fn call(&mut self, name: &str, arguments: &[Value]) -> Option<Value> {
-        let Some(program) = self.program.as_ref() else {
-            return None;
-        };
-        match self.vm.run_function(program, name, arguments) {
-            Ok(execution) => execution.return_value,
-            Err(error) => {
-                self.runtime_error = Some(format!("{error}"));
-                None
-            }
-        }
+    fn game_state(&self) -> &GameState {
+        self.controller
+            .as_ref()
+            .map(GameController::state)
+            .unwrap_or(&self.fallback)
+    }
+
+    fn busy(&self) -> bool {
+        self.startup_reset.pending() || self.controller.as_ref().is_some_and(GameController::busy)
     }
 
     fn reset(&mut self) {
-        self.runtime_error = None;
-        self.winner = None;
-        self.moves = 0;
-        self.last_move = None;
-        self.player = BLACK;
-        if let Some(Value::String(board)) = self.call("initial_board", &[]) {
-            self.board = board;
-        } else if self.program.is_some() {
-            self.runtime_error = Some("initial_board 未返回棋盘".to_string());
+        self.startup_reset.finish();
+        if let Some(controller) = &mut self.controller {
+            controller.reset();
         }
     }
 
-    /// One clicked cell: the qi engine validates, places, and reports a win.
     fn play(&mut self, index: usize) {
-        if self.program.is_none() || self.winner.is_some() || self.moves >= 81 {
+        if self.busy() {
             return;
         }
-        self.runtime_error = None;
-        let empty = self.call(
-            "cell_empty",
-            &[Value::String(self.board.clone()), Value::Int(index as i64)],
-        );
-        if empty != Some(Value::Bool(true)) {
-            return;
+        if let Some(controller) = &mut self.controller {
+            controller.play(index);
         }
-        let placed = self.call(
-            "place",
-            &[
-                Value::String(self.board.clone()),
-                Value::Int(index as i64),
-                Value::Int(self.player),
-            ],
-        );
-        let Some(Value::String(board)) = placed else {
-            return;
-        };
-        self.board = board;
-        self.last_move = Some(index);
-        self.moves += 1;
+    }
 
-        let won = self.call(
-            "won",
-            &[
-                Value::String(self.board.clone()),
-                Value::Int(index as i64),
-                Value::Int(self.player),
-            ],
-        );
-        if won == Some(Value::Bool(true)) {
-            self.winner = Some(self.player);
-        } else if self.moves < 81 {
-            let Value::Int(next) = self
-                .call("next_player", &[Value::Int(self.player)])
-                .unwrap_or(Value::Int(self.player))
-            else {
-                return;
-            };
-            self.player = next;
+    fn cancel(&mut self) {
+        self.startup_reset.finish();
+        if let Some(controller) = &mut self.controller {
+            controller.cancel();
         }
     }
 
@@ -199,7 +182,8 @@ impl GomokuApp {
         }
 
         // Stones: dark for X, off-white with an outline for O.
-        let board_bytes = self.board.as_bytes();
+        let state = self.game_state().clone();
+        let board_bytes = state.board.as_bytes();
         let stone_radius = cell * 0.40;
         for index in 0..81usize {
             let stone = board_bytes[index] as i64;
@@ -220,7 +204,7 @@ impl GomokuApp {
         }
 
         // Small red ring marking the most recent placement.
-        if let Some(last) = self.last_move {
+        if let Some(last) = state.last_move {
             painter.circle_stroke(
                 cell_center(rect, cell, last),
                 stone_radius * 0.45,
@@ -229,12 +213,12 @@ impl GomokuApp {
         }
 
         // Hover ghost of the current player's stone on an empty cell.
-        if self.winner.is_none() && self.moves < 81 {
+        if self.controller.is_some() && !self.busy() && !state.finished() {
             if let Some(hover) = response.hover_pos() {
                 if let Some(index) = cell_at(rect, cell, hover) {
                     if board_bytes[index] == EMPTY_CELL as u8 {
                         let center = cell_center(rect, cell, index);
-                        let ghost = if self.player == WHITE {
+                        let ghost = if state.player == WHITE {
                             egui::Color32::from_rgba_unmultiplied(248, 246, 240, 110)
                         } else {
                             egui::Color32::from_rgba_unmultiplied(38, 38, 42, 70)
@@ -257,16 +241,37 @@ impl GomokuApp {
 
 impl eframe::App for GomokuApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Draw and present the placeholder frame before accepting a VM action.
+        // egui can repeat passes within one frame, so track actual frame numbers.
+        if self.startup_reset.advance(ui.ctx().cumulative_frame_nr()) {
+            self.reset();
+        }
+        if let Some(controller) = &mut self.controller {
+            controller.poll();
+        }
+        if self.busy() {
+            ui.ctx().request_repaint_after(Duration::from_millis(10));
+        }
+        let state = self.game_state().clone();
         // Status row: title, restart, hint, and any engine diagnostics.
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.heading(status_title(self.winner, self.moves, self.player));
+            ui.heading(status_title(state.winner, state.moves, state.player));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("重新开局").clicked() {
                     self.reset();
                 }
+                if self.busy() && ui.button("取消").clicked() {
+                    self.cancel();
+                }
             });
         });
+        if self.busy() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("正在处理…");
+            });
+        }
         ui.add_space(2.0);
         ui.label(
             egui::RichText::new("点击棋盘落子；黑白轮流，先连成五子者胜")
@@ -277,9 +282,14 @@ impl eframe::App for GomokuApp {
             ui.label(
                 egui::RichText::new(format!("规则引擎编译失败：{error}")).color(egui::Color32::RED),
             );
-        } else if let Some(error) = &self.runtime_error {
+        } else if let Some(error) = self
+            .controller
+            .as_ref()
+            .and_then(|controller| controller.error.as_ref())
+        {
             ui.label(
-                egui::RichText::new(format!("规则调用失败：{error}")).color(egui::Color32::RED),
+                egui::RichText::new(format!("规则调用失败：{}", error.display()))
+                    .color(egui::Color32::RED),
             );
         }
         ui.add_space(4.0);
@@ -292,6 +302,51 @@ impl eframe::App for GomokuApp {
         let top = area.top() + (area.height() - side) * 0.5;
         let rect = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(side, side));
         self.board_ui(ui, rect, cell);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn initialization_waits_for_the_next_frame_and_ignores_repeated_passes() {
+        let mut startup = StartupReset::AwaitFirstFrame;
+        assert!(startup.pending());
+        assert!(!startup.advance(0));
+        assert!(!startup.advance(0));
+        assert!(startup.pending());
+        assert!(startup.advance(1));
+        assert!(!startup.pending());
+        assert!(!startup.advance(1));
+        assert!(!startup.advance(2));
+    }
+
+    #[test]
+    fn explicit_placeholder_actions_are_not_followed_by_automatic_reset() {
+        for first_frame_seen in [false, true] {
+            let mut app = GomokuApp {
+                controller: None,
+                startup_error: None,
+                fallback: GameState::default(),
+                startup_reset: StartupReset::AwaitFirstFrame,
+            };
+            if first_frame_seen {
+                assert!(!app.startup_reset.advance(0));
+            }
+            assert!(app.busy());
+            app.play(0);
+            assert!(app.startup_reset.pending());
+            app.reset();
+            assert!(!app.busy());
+            assert!(!app.startup_reset.advance(1));
+
+            app.startup_reset = StartupReset::AwaitNextFrame(0);
+            app.cancel();
+            assert!(!app.busy());
+            assert!(!app.startup_reset.advance(1));
+            assert_eq!(app.game_state(), &GameState::default());
+        }
     }
 }
 
@@ -328,23 +383,4 @@ fn cell_at(board: egui::Rect, cell: f32, pointer: egui::Pos2) -> Option<usize> {
     let col = (((pointer.x - board.left()) / cell) as usize).min(8);
     let row = (((pointer.y - board.top()) / cell) as usize).min(8);
     Some(row * 9 + col)
-}
-
-/// Compiles the embedded qi rules into shared bytecode; any qi diagnostic
-/// surfaces in the window instead of aborting the process.
-fn compile_rules() -> Result<lyi_bytecode::BytecodeProgram, String> {
-    let mut source_map = SourceMap::new();
-    let source_id = source_map.add_source("src/game.qi", GAME_QI);
-    let files = [QiSourceFile {
-        name: "src/game.qi".to_string(),
-        text: GAME_QI.to_string(),
-    }];
-    let typed = analyze(&files, &[source_id]).map_err(|diagnostics| {
-        diagnostics
-            .iter()
-            .map(|diagnostic| diagnostic.render(&source_map))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
-    lower_typed_program(&typed).map_err(|error| error.to_string())
 }

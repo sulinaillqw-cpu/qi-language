@@ -1,0 +1,56 @@
+{
+  "name": "qi-language",
+  "displayName": "Qi Language",
+  "description": "Qi source highlighting, snippets and the qi stdio language server",
+  "version": "0.1.432",
+  "publisher": "qi-local",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "scripts": { "test": "node --test test/protocol.test.cjs" },
+  "activationEvents": ["onLanguage:qi", "onCommand:qi.restartLanguageServer", "onDebug:qi"],
+  "contributes": {
+    "languages": [{
+      "id": "qi",
+      "aliases": ["Qi", "qi"],
+      "extensions": [".qi"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{ "language": "qi", "scopeName": "source.qi", "path": "./syntaxes/qi.tmLanguage.json" }],
+    "snippets": [{ "language": "qi", "path": "./snippets/qi.code-snippets" }],
+    "commands": [{ "command": "qi.restartLanguageServer", "title": "Qi Restart Language Server" }],
+    "debuggers": [{
+      "type": "qi",
+      "label": "Qi",
+      "languages": ["qi"],
+      "configurationAttributes": {
+        "launch": {
+          "required": ["project"],
+          "properties": {
+            "project": { "type": "string", "description": "Directory containing qi.toml", "default": "${workspaceFolder}" },
+            "stopOnEntry": { "type": "boolean", "default": true, "description": "Pause before executing the first checked instruction" }
+          }
+        }
+      },
+      "initialConfigurations": [{ "type": "qi", "request": "launch", "name": "Debug Qi project", "project": "${workspaceFolder}", "stopOnEntry": true }],
+      "configurationSnippets": [{
+        "label": "Qi project",
+        "description": "Launch the checked Qi VM with source breakpoints",
+        "body": { "type": "qi", "request": "launch", "name": "Debug Qi project", "project": "${workspaceFolder}", "stopOnEntry": true }
+      }]
+    }],
+    "configuration": {
+      "title": "Qi",
+      "properties": {
+        "qi.executablePath": {
+          "type": "string",
+          "default": "qi",
+          "scope": "machine-overridable",
+          "description": "Path to the qi executable that provides qi lsp. Restart the language server after changes."
+        },
+        "qi.traceServer": { "type": "boolean", "default": false, "description": "Log language server method names and lifecycle events to the Qi output channel." }
+      }
+    }
+  },
+  "files": ["extension.js", "language-configuration.json", "syntaxes/**", "snippets/**", "README.md"]
+}

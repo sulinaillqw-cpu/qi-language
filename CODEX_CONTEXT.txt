@@ -1,21 +1,21 @@
 PROJECT: Qi Language (workspace: F:\qi语言)
-STATUS: v0.3, RECONSTRUCTED 2026-10-31. The original workspace (built
-2026-09-04/05) was lost in the late-October disk cleanup. This tree is a
-faithful rebuild: architecture, contracts, error codes, and CLI behavior
-restored to the documented v0.3 state; git history restarts at this baseline.
+STATUS: v0.3; desktop delivered at 128; C1 architecture accepted at 141; registry draft at 158, unimplemented.
+HISTORICAL NOTE (2026-10-31): The original September workspace was lost
+in disk cleanup. The following notes describe that reconstruction; original
+specification wording is unavailable. See SPEC.md and the recovery addendum.
 Shared bytecode v10 landed in the lyi workspace (13 test suites green).
 GOMOKU MILESTONE holds: gomoku/ console game in pure qi AND 五子棋.exe
 double-clickable GUI app (rules = pure qi via lyi_vm::run_function).
-ROADMAP: SPEC section 6 ladder P3 data-core (current) -> P4 collections+heap
+HISTORICAL ROADMAP: P3 data-core -> P4 collections+heap
 -> P5 FFI -> P6 toolchain -> P7 AI/mobile; P3b DataCore (struct/enum/match)
-is the next major slice, lighthouse app = qi JSON parser.
+was the planned next major slice, lighthouse app = qi JSON parser (D09 pending).
 
 IDENTITY BOUNDARY
 - Formal name: Qi Language (Qi 语言). CLI `qi`, crates `qi_*`, extension
   `.qi`, manifest `qi.toml`. Separate namespace from Jin's `lyi` family.
 
 OWNERSHIP / LAYOUT (all files verified rebuilt)
-- SPEC.md: decisions + ladder roadmap; README.md: architecture + rebuild note.
+- SPEC.md: restored v0.3 baseline + historical appendix; README.md: usage.
 - crates/qi_frontend (the source-shaped half):
   - src/lexer.rs: newline-significant tokens; trailing Eof sentinel at
     (len,len); i64::MIN magnitude via overflow_min flag under unary minus;
@@ -37,15 +37,15 @@ OWNERSHIP / LAYOUT (all files verified rebuilt)
 - crates/qi_cli: `qi` binary; new (never overwrites; v0.3 template with for
   loop), check, run (frontend -> lower_typed_program -> lyi_vm::run).
   Exit 0/1/2. SourceMap built in sorted src/*.qi order.
-- crates/qi_gomoku_app: the double-clickable GUI app (bin qi_gomoku, shipped
-  as F:\qi语言\五子棋.exe). eframe/egui 0.36 window shell; embeds src/game.qi
-  (pure rules) via include_str!, compiles at startup with qi_frontend +
-  lowering, serves every mouse click through Vm::run_function. egui 0.36
+- crates/qi_gomoku_app: GUI app, development bin target/debug/qi_gomoku.exe;
+  F:\qi语言\五子棋.exe updated to local release at 141. eframe/egui 0.36 embeds
+  src/game.qi via include_str!, compiles once, retains SourceMap, and runs
+  rules on one worker through Vm::run_function_with_limits. egui 0.36
   notes: App trait method is `ui(&mut self, ui, frame)` (not update); no
   TopBottomPanel at root; circle_filled returns ShapeIdx while
-  circle_stroke returns () (do not mix in one match). Rebuild:
-  cargo build --release -p qi_gomoku_app, then copy
-  target/release/qi_gomoku.exe to 五子棋.exe.
+  circle_stroke returns () (do not mix in one match). Development build:
+  cargo build -p qi_gomoku_app --bin qi_gomoku --locked, then launch
+  target/debug/qi_gomoku.exe; delivered root release has an archived prior exe.
 - demo/: qi new template sample (recursion + for loop + string sugar).
 - gomoku/: console milestone program. 9x9 board as one 81-char String
   ('.'=46 empty, 'X'=88, 'O'=79), index = row*9+col; 14 functions.
@@ -126,3 +126,477 @@ CPU_FIXTURE_V1 only, not production model, Tensor, Float or body-learning
 capabilities. No model weights were opened and no CUDA/training occurred.
 See that delivery README and VERIFICATION.json for actual evidence and the
 separate, unexecuted real-model CUDA integration plan.
+
+SPECIFICATION RECOVERY - 2026-11-12
+- The user explicitly selected D01-D04 using the four numbered statements.
+- D01: Restore current v0.3 behavior; historical plans belong in an appendix.
+- D02: Local let bindings keep a fixed type but allow reassignment;
+  function parameters remain immutable. Shadowing an active binding is now
+  explicitly prohibited as a confirmed long-term rule.
+- D03: Preserve existing Unit and return restrictions without new syntax.
+- D04: Diagnostic codes and source locations are compatible contracts;
+  exact wording, ordering, and runtime Debug text are not newly guaranteed.
+- SPEC.md is a current reconstruction, not a byte-for-byte recovered original.
+  SPEC_RECOVERY.md records evidence and decisions. The local requirements
+  confirmation gate recorded this selection at ledger version 66.
+- D05 is now confirmed: ascending half-open for ranges, one start evaluation,
+  repeated end evaluation, assignable counter, and one increment on continue.
+- D06 is confirmed for the current stage: top-level sorted source loading and
+  manifest existence check; no manifest parser or module system is added.
+- D07 candidate B is approved and implemented: qi run --bounded, with fixed
+  instruction, deadline, stdout and string limits, input refusal and located
+  runtime diagnostics. Desktop bounded execution was approved at 128; long-term shared-version policy remains open.
+- D08 A0 is implemented; the eight D09 DataCore contracts are confirmed but unimplemented.
+- Confirmed behavior includes repeated for-end evaluation and assignable
+  loop variables, top-level sorted source loading and a manifest existence
+  check. Ordinary CLI run remains; desktop uses a bounded background worker.
+- The local regression entry point adds 19 desktop cases to 24 frontend and 33 CLI
+  cases. Earlier shared-workspace evidence counted 49 tests; the historical
+  phrase "13 test suites" is not the current test-case count.
+- Development uses the local sibling dependency layout; no hosted repository
+  is required. Manual scripts remain active; automatic Git hooks were not enabled.
+- No historical roadmap feature was implemented by this specification recovery.
+- The later D05/D06 confirmation and the authorized D07-D09 analysis tasks
+  passed the local requirements confirmation gate at version 80. Earlier
+  pending statements in ledger history are superseded for D05/D06 only.
+- The earlier selection approved B implementation and the no-shadowing rule
+  at ledger version 93. OPERATOR_LOWERING.md contains analysis and independent
+  bytecode-recipe evidence plus the later A0 implementation. DATACORE_C0.md
+  contains accepted future contracts, not implemented data syntax.
+- DECISION_OPTIONS.md records B/A0/desktop delivered, C0 and C1 design accepted.
+A0 AND CONTRACT FOLLOW-UP - 2026-11-12 (VERSION 104 SNAPSHOT)
+- The A0/C0 user selection was confirmed at ledger version 104: implement A0, adopt
+  all eight C0 contracts, and deliver desktop bounded and compatibility plans.
+- Qi now supports Bool equality/inequality and string inequality through
+  per-operation internal functions, with no shared source or opcode changes.
+- Source identifiers/module prefixes and CLI source function counts remain;
+  helper calls consume instructions and add one peak call frame.
+- A strict regression exposed the existing call-span end bug; argument parsing
+  now returns the actual closing-parenthesis span without changing syntax.
+- The local gate passed 24 frontend plus 33 CLI cases, 57 total; all-target
+  workspace build passed. Shared and GUI evidence retain their earlier dates.
+- DATACORE_C0.md is accepted future behavior, not implemented data syntax.
+- DESKTOP_BOUNDED_PLAN.md and SHARED_COMPATIBILITY.md contain the requested
+  plans. GUI budgets remain recommendations; dependencies were not upgraded.
+- Shared source identity is not pinned by Cargo.lock for path dependencies.
+  The shared build crate currently has a writer, no artifact reader.
+- CHECK_REPORT.md section 21 and CONSTRUCTION_LOG.md contain delivery evidence.
+
+LOCAL VERIFICATION AND C1 DESIGN FOLLOW-UP - 2026-11-12 (VERSION 115 SNAPSHOT)
+- Confirmation for this tool-only round was ledger version 115: prepare C1 detailed design and
+  implement source fingerprints, v10 golden verification, and rule measurement.
+- C0 adoption remains version 104. DATACORE_C1_DESIGN.md is an unaccepted
+  proposal, not shared implementation or allocation of versions/opcodes/limits.
+- verification/shared-inputs/README.md describes the 38-file baseline:
+  20 shared and 18 Qi producer inputs, with 14 isolated script checks passed.
+  Verify never refreshes the baseline; source fingerprints are not snapshots
+  and do not independently prove that an existing rlib is fresh.
+- verification/artifact-v10/README.md documents six fixed suites and eight
+  isolated negative checks passed with the current A0 producer. These are
+  not historical old-compiler goldens.
+  No artifact reader exists; file decode and cross-version interoperability
+  remain unverified. Final safeguards and results belong to the tool records.
+- verification/gomoku-budget/README.md records 1650 cases, each checked at
+  minimal successful instruction budget N and failing N-1. Sample maxima:
+  cell_empty 6, place 5, won 1203, next_player 6, initial_board 1144.
+  These are neither global worst-case bounds nor adopted GUI execution limits.
+- The 57 Cargo regressions and all-target build are the previous product
+  producer evidence. This tool-only round did not rerun Cargo build/test;
+  independent tool cases are not added to the Cargo test count.
+- GUI, shared sources, product manifests, lockfiles, and the distributed exe
+  remain unchanged. No hooks, commits, packaging, or remote writes occurred.
+- Evidence for this round is in CHECK_REPORT.md section 22 and its
+  CONSTRUCTION_LOG.md entry; older sections retain their original evidence dates.
+
+DESKTOP BOUNDED HOST AND LOCAL CI - 2026-11-12 (VERSION 128)
+- Latest confirmation 128 authorizes desktop bounded execution, a C1 decision
+  sheet, a local snapshot plan, and fingerprint/golden integration into local CI.
+  DATACORE_C1_DECISIONS.md contains nine unaccepted recommendations.
+  LOCAL_SNAPSHOT_PLAN.md is a plan only; no copy or restoration was performed.
+- engine.rs owns one bounded worker and channels; the UI uses nonblocking
+  polling and never waits for VM execution. Busy state blocks moves but allows
+  restart, cancellation, and close. Rapid restart retains only the latest
+  deferred action; generation/version/sequence reject late results.
+- Per-call instruction limits: cell_empty 5000, place 5000, won 85000,
+  next_player 5000, initial_board 10000. One accepted action shares a fresh
+  token and an absolute 100 ms deadline through all calls and UI publication.
+  Strings are limited to 4096 UTF-8 bytes; VM output limit is zero; stdin is
+  rejected before reading. These limits were explicitly adopted at 128.
+- Each stage checks return type/value and board changes; board/player/winner/
+  moves/last_move publish together only after validation. Failure, cancellation,
+  expiry, and stale replies preserve the last committed state. Runtime errors
+  retain actual code/span and SourceMap; host errors invent no LYI code.
+- A real DX12 cold start exposed that accepting reset in the first UI frame
+  included first-presentation work in its deadline. The fix draws a safe
+  placeholder first and accepts automatic reset on the next actual frame,
+  not another pass in the same frame; explicit restart/cancel suppresses it.
+  Pending initialization blocks moves and does not extend the 100 ms deadline.
+- The first candidate passed 17 desktop and 74 integrated Cargo cases; its
+  records remain. After two startup regressions were added, final CI passed
+  24 frontend + 33 CLI + 19 desktop = 76 cases, plus six fixed golden suites.
+  Full workspace all-target build passed without warnings (2m05s).
+  Logs: target/verification/desktop-ci-final.log and desktop-build-final.log.
+- The original 38-file baseline, first-candidate baseline-desktop.json, fixed
+  goldens, and producer records remain unchanged. Final baseline is separately
+  recorded as verification/shared-inputs/baseline-desktop-verified.json with
+  40 files (20 shared, 20 Qi); before/after full fingerprints match:
+  54C997FF2E9CF19345EF178381F5FAC3D3449CA8BBEA22E5C8D28C9F1E5F1FF0.
+  Shared fingerprint remains F127F373B6937AC2A9A6C58F93BF9ED26B435F529335E2599EFF8D6AA817B595.
+  All 37 non-GUI protected inputs remain byte-identical; verify never refreshes.
+- Actual DX12 interaction passed startup without deadline errors, alternating
+  turns, occupied-cell rejection, horizontal black five-in-row, terminal move
+  rejection, reset then a single center black stone and white's turn; last
+  owned window closed normally. Four raw 690x870 client-area captures and
+  result.json are in verification/2026-11-12/gomoku-bounded/.
+  One earlier window disappeared before reset for an undetermined reason;
+  reset was rechecked in a fresh window. Window stability, GUI cancellation
+  race stress, and cross-platform behavior remain unverified. Automated
+  cancellation and other action-boundary coverage belongs to the 19 tests.
+  Final evidence and limits are in CHECK_REPORT.md section 23.
+- game.qi, frontend, CLI, shared sources, manifests, lockfiles, and the root
+  distributed exe stay unchanged this round; GUI Rust host/module/tests change.
+  At this 128 snapshot, target/debug/qi_gomoku.exe was the new developer build.
+
+C1 DESIGN DECISIONS AND IMPLEMENTATION PLAN - 2026-11-12 (VERSION 141)
+- Latest confirmation 141 accepts all nine DATACORE_C1_DECISIONS.md directions:
+  opaque IDs/schema-owned immutable Arc values and checked factories; structured
+  Match with typed temporary slots; conservative finite variant/source proof;
+  immutable prepare-once credentials and legacy API adaptation; v10 writer plus
+  a new decoder/type-stack recovery; full four-section format; separate registry;
+  explicit validation/aggregate resource policy; diagnostic categories/provenance.
+- Same-schema nominal host equality, cross-schema refusal, temporary-instruction
+  costs, and refusal of unprovable handwritten bytecode are accepted tradeoffs.
+  This does not enable source-level aggregate equality, printing, or new syntax.
+- Envelope 11, internal 2, opcodes 52-56, tag/diagnostic assignments and all new
+  resource numbers, coefficients and default profiles remain unregistered
+  candidates. Concrete API signatures, legacy retention periods, consumer diffs
+  and exact verifier/legacy acceptance sets must be registered before coding.
+- DATACORE_C1_IMPLEMENTATION_PLAN.md names future owners, dependencies, API
+  migration and acceptance/rejection matrices. C1-REG comes first, followed by
+  schema, values, HIR/lowering, verifier/VM, codec/legacy, then consumers.
+  Resource checks begin in the relevant slice, not as an end-of-project patch.
+- No shared source, C2 parser or C3 lighthouse implementation is performed by
+  this document round. No C1 tests or reader interoperability have passed yet.
+  Prior 104/115/128 records and golden/baseline identities remain historical.
+- Separate release build passed in 25.40s without warnings; local root exe was
+  updated (14712832 bytes), SHA256:
+  F3F5E6EB546AECC5162AB8C301AB687001E422A2BC9B46094AC9A5A5B63754F1.
+  Prior exe backup (14603776 bytes):
+  verification/releases/20261112T093554Z-6e6a2907/五子棋.previous.exe,
+  SHA256 0AC6C4701126C6103B50C1437DF66D2F4B1BBB712AB9BA3D3C8EE32F25B7E0A8.
+  delivery.json in the same folder records equality checks; no remote release.
+- Root release default backend passed startup, a center black stone, and
+  close exit 0. window-stress-23259601/result.json in the release folder
+  records 20/20 cancellations, 40 restart inputs, 8/8 closes (4 after pending
+  was observed), all close exit codes 0 and no unexpected exits. Cancellation
+  uses a brief pause of the exact named VM worker, actual HWND input, and
+  error-region plus all 81 empty-cell pixel checks; worker always resumes.
+  This does not establish arbitrary scheduling or cross-platform stability.
+- Separate final smoke in window-stress-4164d938/result.json confirmed all
+  nine stones step by step (five black on row one, four white on row two),
+  with zero retries. Black win, terminal empty-cell rejection, and reset to
+  81 empty cells passed; both windows closed with exit 0. Its cancellation,
+  restart inputs and closes are not added to the main stress counts.
+- Debug PID43248 survived about 11 minutes across tool calls using the old
+  launch method, then intentionally closed with exit 0. PID78144 still lacks
+  an exit code; its historical early disappearance is not diagnosed or fixed.
+  GUI source is unchanged, no replacement source baseline was created.
+- Real snapshot preview exited 0 with observation_stable=true: 425 safe
+  worktree candidates (138 Qi/287 shared), 42 safe index versions (18/24),
+  18 recovery gaps. Index bytes unchanged; source/index payload and restore
+  are all false. Conservative key-name matching excluded nine paths; this is
+  not evidence of nine real credentials. Gaps remain unmodified.
+  Tool isolation tests passed 29/29, separate from Rust tests. Summary:
+  target/verification/real-snapshot-preview-summary.json; usage in
+  verification/snapshot-preview/README.md. No source snapshot was created.
+- The 76 Rust cases and six goldens retain their 128 execution date; they were
+  not rerun in 141. The 40-file source fingerprint remains
+  54C997FF2E9CF19345EF178381F5FAC3D3449CA8BBEA22E5C8D28C9F1E5F1FF0.
+  CHECK_REPORT.md section 24 records the separate 141 evidence and limits.
+
+C1 REGISTRY DRAFT - 2026-11-12 (VERSION 158)
+- DATACORE_C1_REGISTRY_DRAFT.md records current source facts, eight shared
+  source SHA256 values, protocol/tag candidates, explicit resource profiles,
+  proposed API signatures, legacy/CFG acceptance sets and diagnostic mapping.
+- All new numbers, resource coefficients, API details and diagnostic codes are
+  DRAFT, pending confirmation. No formal allocation or C1 implementation exists.
+  The nine architecture decisions remain accepted at 141, without reopening.
+- Current model is 1; artifact envelope is 10 and does not serialize the model
+  version. Magic has six bytes. Opcodes 1-51 include historical reserved call 3.
+  LYI0009 is used by Qi CLI but absent from shared catalog entries; source use
+  and catalog allocation were checked separately.
+- No shared source, C2/C3, GUI/game.qi, manifests, lockfiles or root exe changes
+  belong to this document task. No Cargo or C1 tests were run. Other 158 tool
+  and window verification results require their separate actual evidence.
+
+PRACTICAL SOFTWARE PLANNING - 2026-11-12 (VERSION 178)
+- The user stopped further Gomoku work and selected four non-game planning tasks:
+  source-backed capability audit, first useful application proposal, batch text
+  validation input/output acceptance, and data/I/O/distribution priorities.
+- QI_CAPABILITY_AUDIT.md separates existing language behavior and historical
+  evidence from missing features. Rust implementing the runtime is normal;
+  product parsing, validation and reporting must remain in Qi.
+- read_line does not reliably distinguish EOF, blank input and I/O failure.
+  Limited execution rejects stdin. VM stdout is buffered until successful
+  execution; assertion failure is not a business-report/exit-status mechanism.
+- PRACTICAL_TOOL_PROPOSAL.md and PRACTICAL_TOOL_ACCEPTANCE.md propose a local
+  batch key/value configuration checker. Product details and new APIs are
+  candidates, not confirmed requirements or implemented capabilities.
+- QI_PRACTICAL_ROADMAP.md prioritizes system contracts, DataCore plus separately
+  scoped collections, generic file/program-result interfaces, Qi business logic
+  and independent distribution. C1 does not automatically include collections
+  or expose aggregate syntax in Qi. Existing C0/C1 decisions remain unchanged.
+- A generic runner embedding Qi source is a proposed first distribution path,
+  not an existing pack command or artifact-reader implementation.
+- This round changes planning documents and local metadata only. Formal SPEC,
+  product sources, manifests, locks, shared sources, binaries and old evidence
+  remain unchanged. No games, Cargo tests or application fixtures were run.
+
+CONFIGURATION CHECKER SPECIFICATION AND CONTRACTS - 2026-11-12 (VERSION 191)
+- The user adopted the batch key/value configuration checker and selected all
+  four follow-ups: separate product SPEC, concrete proposed sequence/system
+  interfaces, bounded implementation tasks, and source-embedding runner design.
+- docs/config-checker/SPEC.md is the adopted product specification; root SPEC.md
+  remains the unchanged language specification. Product grammar, rule/report
+  behavior and failure semantics are adopted. Resource numbers remain unmeasured
+  engineering candidates, and the program is not implemented.
+- QI_SYSTEM_CONTRACT_DRAFT.md contains proposed concrete interfaces and migration
+  impacts. These new APIs and actual shared/Qi code-editing scope are not yet
+  approved by the product-scope adoption.
+- docs/config-checker/ARCHITECTURE.md describes the generic runner; business
+  argument parsing, rule interpretation, validation and reports stay in Qi.
+  Embedded source does not mean an existing artifact reader or pack command.
+- docs/config-checker/DELIVERY_PLAN.md names owners, future paths, dependencies,
+  positive/negative checks and one implementation-confirmation checklist.
+- C1 architecture remains adopted, but protocol/resource registrations are not
+  silently allocated. Collections are additional work and Qi aggregate syntax
+  needs frontend wiring. Early memory-execution/consumer slices require an
+  explicit split; full C1 codec and consumer acceptance remain unfinished.
+- Only documents and local metadata changed. Product and shared source, tests,
+  manifests, locks, binaries, backups, source baselines and old goldens remain
+  intact. No games, Cargo or business probes were run; all 34 application
+  acceptance items are still unexecuted.
+
+Latest implementation update, confirmed scope version 208 (2026-11-13):
+- The user adopted the S1a minimum registry contract and authorized exactly three
+  shared files: lyi_hir/src/lib.rs module export only, src/schema.rs, and
+  tests/config_tool_types.rs. This overrides the old shared read-only boundary
+  only at those files; other source, manifests, locks and original evidence stay.
+- S1a is implemented. Targeted lyi_hir Cargo tests passed: 40 new integration,
+  3 private arithmetic/allocation-size, and 9 existing HIR tests, total 52.
+  The two new Rust files passed formatting. Independent review found no blocker.
+- Schema clones and IDs share immutable Arc identity; independent validations
+  cannot exchange nominal IDs. Validation uses explicit required limits and
+  bounded iterative graph and copy work. Later public type_id lookups are
+  separately O(N), not charged to the completed validation budget.
+- docs/config-checker/S1A_RESULT.md records actual evidence and limits.
+- docs/config-checker/NEXT_MODEL_INTEGRATION.md proposes exact subsequent files
+  and the non-Copy Type migration. That next slice has not been implemented or
+  authorized. VM, codec, List, system APIs, Qi aggregate syntax and runner remain.
+- Original baselines and goldens are unchanged. The authorized HIR export is
+  recorded as an expected difference in the old forty-input set, not hidden by
+  refreshing a baseline. No game runs/builds, snapshots, restores or remote work.
+- The configuration-checker product is still unimplemented; all thirty-four
+  product acceptance cases and independent-machine acceptance are unexecuted.
+
+Latest implementation update, confirmed scope version 225 (2026-11-13):
+- The user selected the seven-file HIR/schema integration and compatibility
+  recommendation, concrete registry, all type-site rejection tests, targeted
+  HIR/bytecode/frontend/CLI regressions, and a next-slice proposal only.
+- Type::Named is implemented, Copy is removed, Eq/Ord/Hash use live schema
+  identity and index, and real names resolve through a bound schema. Existing
+  scalar constructors and behavior stay; argument checks now borrow Type.
+- TypedProgram keeps legacy new, adds with_schema/schema/type_name and a full
+  iterative type-binding pass, including unused/unreachable nested nodes.
+  Explicit work/pending limits cover only that pass. Legacy validation uses
+  representable counter maxima, not a new finite production sandbox.
+- Legacy lowering rejects any schema first and maps unbound Named to explicit
+  unsupported errors before erasing type metadata. Bytecode model, Instruction,
+  VM, writer, parser/AST, manifests and locks were not changed.
+- Final targeted tests: shared 99 plus Qi 59, total 158 passed, zero failed.
+  One new Qi fixture initially omitted the existing fallback argument; only that
+  fixture was fixed, Qi was rerun, and the first failure log remains preserved.
+- docs/config-checker/HIR_SCHEMA_REGISTRY.md records exact interfaces;
+  HIR_SCHEMA_RESULT.md records changes/evidence; NEXT_CHECKED_EXECUTION.md lists
+  future checked-value, metadata/preparation and execution stages. None of those
+  future implementations is authorized by this completed slice.
+- Exactly five existing source files changed and two test files were added;
+  fifty other source/manifest/lock inputs and original artifacts/goldens remain.
+  S1a validation algorithms and its original forty tests stay. Historical source
+  baselines were not refreshed. No games, snapshots, restores or remote work.
+- The application, its thirty-four acceptance cases and independent-machine
+  delivery remain unimplemented or unexecuted; HIR binding is not VM verification.
+
+Latest implementation update, confirmed scope version 238 (2026-11-13):
+- V1 independent checked values are implemented in exactly four shared files:
+  new lyi_vm/src/checked_value.rs, existing src/lib.rs exports, existing
+  Cargo.toml dependency promotion, and new tests/checked_values.rs. The existing
+  lyi_hir path dependency moved from dev to normal; no external package was added.
+- CheckedValue supports String/Bool/Int and verified-schema struct/enum, private
+  immutable shared payloads and checked access. ValueContext requires ten
+  explicit limits without Default. Logical nodes/slots/string bytes count each
+  shared subtree occurrence; depth is one plus the longest child path. Storage,
+  reference copies and work accumulate separately.
+- Ordinary host Clone is external O(1) sharing. Metered copy/field/payload use
+  the context, and accesses check the complete parent before returning a child.
+  Failed operations retain spent work, never exceed its cap, and do not partially
+  commit the four storage/reference counters. Release, arbitrary new contexts
+  and whole-process memory are outside this policy.
+- Normal-dependency cargo check --lib passed. The actual locked/offline VM suite
+  passed 68 cases with zero failures: 47 new interface integration, 3 private
+  arithmetic/allocation-size, 9 existing VM and 9 existing execution-limit cases.
+  Evidence is target/verification/checked-value-tests.json. Review then strengthened
+  the existing same-schema/different-ID case to use the same shape; only that
+  filtered case was rerun, passing 1/0, with production code unchanged. Evidence:
+  target/verification/checked-value-nominal-test.json. The full suite was not rerun;
+  integration still contains 47 cases and the filtered rerun is not a 69th case.
+  Final rustfmt --check passed for the three Rust files; 225 results are separate.
+- docs/config-checker/CHECKED_VALUE_REGISTRY.md freezes this slice;
+  docs/config-checker/CHECKED_VALUE_RESULT.md records its implementation.
+  docs/config-checker/V2_PREPARATION_REGISTRY.md is a candidate contract document
+  only. No V2 metadata, preparation credential,
+  checked VM entry, new opcode, reader or codec was implemented by V1.
+- Legacy Value/Vm/control/Instruction/writer and locks are outside this source
+  edit scope. Final verification passed: 55 other source/manifest/lock inputs,
+  six protected language/C1/baseline documents, 12 original artifacts and 10
+  fixed evidence items retain their hashes. Forty-three documents and 939 local
+  links have no problems. See target/verification/checked-value-final-checks.json.
+  Historical source baselines were not refreshed to hide authorized candidate
+  differences. Other contributors' edits remain preserved.
+- No game was run or built. The configuration-checker application, its 34 product
+  acceptance cases and independent-machine delivery remain unimplemented or
+  unexecuted. V1 is a data layer, not full C1 or executable aggregate support.
+
+Latest implementation update, confirmed scope version 253 ready (2026-11-13):
+- V2 static preparation is implemented in exactly nine shared files: existing
+  bytecode/src/model.rs, lib.rs and lowering.rs; new bytecode/src/verifier.rs and
+  tests/preparation.rs; existing vm/src/vm.rs and new tests/profile_rejection.rs;
+  existing build/src/lib.rs and new tests/schema_rejection.rs. Prefixes identify
+  the corresponding crates/lyi_bytecode, lyi_vm and lyi_build directories.
+- Typed raw programs retain the same schema identity and complete parameter,
+  return and local signatures. Owned preparation produces an immutable
+  VerifiedProgram and checks all 50 existing instruction variants, every
+  function, conservative CFG edges, local initialization intersections, nominal
+  stack types, strict returns, Try outcomes and unreachable instructions.
+- The independent bounded lowerer checks every original HIR structure,
+  declaration, reference and expression annotation, including unused functions,
+  both branches and statements after return, before emission and CFG pruning
+  with branch relocation. It uses seven explicit limits; preparation uses nine.
+  Workspace capacity requests and work are cumulative abstract budgets, not CPU
+  time or a whole-process memory sandbox. The legacy lowerer retains its rules.
+- The five old VM entry points and writer share a legacy-shape early gate. New
+  profiles, schemas and metadata are rejected before execution or program I/O;
+  the writer rejects them before filesystem writes. No instruction, wire number,
+  aggregate execution entry, reader or codec was added. V1 remains independent.
+- Production libraries and the selected shared bytecode/VM/build/CLI all-targets
+  compilation passed. Actual shared tests passed 179/0: build unit 1, new writer
+  6, bytecode units 53 (old 8 + lowerer 44 + verifier private boundary 1),
+  preparation 34, old bytecode schema_rejection 11, VM units 12, V1 checked_values
+  47, old execution_limits 9, and new VM profile rejection 6. Historical V1
+  counts are not added again to this new run.
+- The original Qi locked/offline test command exited 101 before running tests:
+  its original lock lacks the VM-to-HIR dependency entry required after V1 moved
+  the existing path dependency from dev to normal. Original manifests and locks
+  are outside this scope. Preserve target/verification/v2-qi-tests.json and .log;
+  do not report this command as passed or as 59 executed test failures.
+- A separate thin workspace at target/verification/v2-qi-compat directly points
+  its lib/bin/test paths to the original Qi source and has its own new lock;
+  source was not copied or changed. The same Qi suite passed 59/0 there. Evidence:
+  target/verification/v2-qi-isolated-tests.json and
+  target/verification/v2-qi-compatibility-note.json. Total independent test cases
+  are 179 + 59 = 238. This compatibility result does not fix the original locked
+  workflow. target/verification/v2-qi-lock-update.patch adds only the VM-to-HIR
+  line and passed git apply --check; it has not been applied.
+- docs/config-checker/V2_IMPLEMENTATION_REGISTRY.md freezes this implementation;
+  V2_RESULT.md records actual evidence. NEXT_CHECKED_EXECUTION_V3.md is only a
+  subsequent scope proposal, not implemented aggregate execution. V2 is not full
+  C1 or delivery of the configuration-checker application.
+- Final scope/hash/link verification passed: 54 other inputs, all four V1 files,
+  six protected documents, 12 original artifacts, 10 fixed evidence items and
+  historical source baselines retain their identities. Forty-six documents and
+  991 local links have no problems. target/verification/v2-final-checks.json also
+  records the original Qi locked-workflow blockage; its patch remains unapplied.
+  Other contributors' edits and historical records remain preserved in place.
+- No game was run or built; no source snapshot, restore, commit, publication or
+  remote write occurred. All 34 product acceptance cases and independent-machine
+  delivery remain unexecuted.
+
+Latest implementation update, confirmed scope version 266 ready (2026-11-13):
+- This appended update supersedes the current-state claims in the historical
+  253 section without changing what happened then. V3a implements checked
+  execution, and this round alone repairs the original Qi lock's VM-to-HIR line.
+  See docs/config-checker/V3_IMPLEMENTATION_REGISTRY.md and V3_RESULT.md.
+- The authorized source scope is eight shared VM paths plus one Qi Cargo.lock
+  line: checked_control.rs, checked_vm.rs, three new execution integration test
+  files, and the existing checked_value.rs, lib.rs and tests/checked_values.rs.
+  Legacy VM/control, HIR, bytecode, stdlib, dependency manifests and shared lock
+  are unchanged in this slice.
+- run_checked and run_checked_function accept genuine VerifiedProgram only;
+  there is no raw entry, metadata erasure or fallback to the old VM. All 50
+  existing instruction variants have handling and tests. InputLine is denied
+  before stdin access; the other 49 retain existing semantics. Fixed OptionInt
+  and ResultInt are supported. Try drops the failing frame's prefix and retains
+  the original Err span. Host-built nominal structs/enums can pass through
+  parameters, locals, calls, returns and Pop; aggregate construction/field/match
+  instructions and Qi aggregate source syntax remain absent.
+- Host arguments undergo complete signature, same-schema identity and cached
+  logical-policy validation before any argument copy. Batch reference/work and
+  initial frame/slot/capacity preflight also precede copying or frame creation.
+  Late invalid arguments and preflight failures expose zero reference_copies,
+  peak_frames and instructions. These are public accounting assertions, not
+  physical allocator tracing or observation of host-side Clone.
+- One invocation shares cumulative execution/value budgets across all calls.
+  Operand/frame slot limits include every simultaneously live frame. Work,
+  requested workspace capacity, stored values and references are monotonic;
+  text scans, generation and output are charged before work. Cancellation and
+  absolute deadlines remain cooperative, without an OS hard-preemption or
+  whole-process memory guarantee. Errors return counters, not partial stdout or
+  a successful value.
+- Production library checks passed. Actual shared tests passed 229/0: the
+  previous 179 plus 22 value tests, 27 execution/host/limit tests and one private
+  control test. The original Qi locked/offline workflow now passed 59/0 after
+  only the authorized one-line lock repair. Total independent tests: 288/0.
+  The strengthened real-Named-callee host rerun passed 9/0 but adds no new test
+  cases; do not report 297. Likewise instruction-matrix rows are not extra Rust
+  tests. The historical 253 locked exit 101 and isolated 59/0 remain accurate.
+- Final verification passed with status
+  v3a_checked_execution_verified_original_qi_locked_workflow_repaired.
+  The nine paths are four existing files and five new files. All 59 other
+  inputs, six protected documents, 12 original artifacts, 10 fixed golden
+  items and V2 failure evidence retain their identities. Eight Rust files
+  pass formatting, and the final selected shared all-targets check passes.
+  Forty-nine documents and 1,033 local links have zero problems. Evidence:
+  target/verification/v3-final-checks.json.
+  Historical baselines and other contributors' edits remain preserved in place.
+- docs/config-checker/NEXT_PRODUCT_DEPENDENCY_V3B.md is a proposal only. Full C1,
+  Qi aggregate syntax, List, system I/O, a generic runner, codec/reader and the
+  configuration-checker product are not delivered. All 34 product acceptance
+  cases and independent-machine acceptance remain unexecuted. No game was run
+  or built in this round.
+
+CURRENT V3B STATUS 2026-11-13, requirements confirmed 277 ready.
+- Real .qi struct/enum/named constructors/fields/exhaustive statement match now pass the original CLI through typed lowering, preparation, and checked VM.
+- Nineteen source paths: thirteen existing plus six new tests; manifests and locks unchanged. Source argument order, single scrutinee, nominal identity, readonly scoped patterns, proved variant decomposition and explicit budgets are enforced.
+- Final shared tests 348 plus Qi 70 = 418 passed, zero failed; fifty new tests. Existing HIR eighty are now explicitly included. Do not repeat-count intermediate suites.
+- Review found and fixed a match break/later return flow error; final Qi seventy reran after the fix. Four-exit flow analysis preserves loop boundaries.
+- Real source demo check/run/run --bounded succeeds with output 5. See target/verification/v3b-source-demo.json.
+- See docs/config-checker/V3B_RESULT.md and target/verification/v3b-final-checks.json for identities, limits, preserved evidence and failures.
+- No games, snapshots, restore, commits, publishing or remote writes. Lists, system IO, runner, codec/reader, full C1, product acceptance thirty-four and independent machine delivery remain unfinished.
+- Earlier 253/266 sections describe their historical slices. Root SPEC and original C0/C1 files remain unchanged.
+
+HISTORICAL DOCUMENTATION STATUS 2026-11-13, requirements 286 ready.
+- User selected example commands, remaining delivery order, minimal List design and local IO acceptance scope. This turn authorizes documentation and existing example validation only, not adoption or implementation of new contracts.
+- Four new documents under docs/config-checker: QI_AGGREGATE_QUICKSTART, POST_V3B_DELIVERY_ORDER, LIST_V1_DESIGN, LOCAL_IO_ACCEPTANCE_SCOPE. System contract draft remains canonical candidate interface source.
+- Existing example check/run/run --bounded exit zero; both runs output 5 plus two LF characters. See target/verification/post-v3b-example.json. No Cargo suite rerun; 418 remains historical V3b count.
+- List proposal uses exact static element types, Named members, complete acyclic schema graph, immutable handles and cumulative nonrefundable counters. Append array copies are quadratic when building element by element; no production AppLimits chosen.
+- Independent review corrected incremental List depth to max(old.depth,item.depth+1). New operation fees remain proposals, not current code behavior.
+- IO proposal retains fixed ReadText/AppResult, explicit capabilities and delayed no-overwrite publication. Output preflight timing, capability configuration, limits/reclamation and early C1 consumption remain unadopted decisions.
+- All 34 product acceptance cases remain unexecuted. Source, manifests, locks, original specifications, evidence and artifacts are preserved. See target/verification/post-v3b-final-checks.json.
+
+CURRENT DESIGN REGISTRATION STATUS 2026-11-13, requirements 301 ready.
+- User adopted recommended List V1 design and output preflight B. This turn completed documentation and arithmetic only, without source implementation.
+- Three new details: LIST_V1_IMPLEMENTATION_REGISTRY, LOCAL_IO_LAUNCH_AND_PREFLIGHT, LIST_V1_RESOURCE_BUDGET under docs/config-checker. Nine existing design and status documents aligned; QI_SYSTEM_CONTRACT_DRAFT remains canonical.
+- Exact future List scope: sixteen existing production files plus twelve new test files. No reconstructed Jin frontend exists; do not invent its paths. Keep old public struct fields and old entry signatures, add explicit List policies and wrappers, reject nested Lists on old paths.
+- New generic flags, fixed preflight result and host private receipt are concrete engineering proposals. First standalone separator preserves business argv. Full immutable read allowlist protects even missing or unread locations; preflight reserves no file and final publication rechecks.
+- Known conditional slot components total 1628019 with bulk split and cross-record UTF8 packing. This excludes Named member slots, dynamic references and intermediate text. No complete production AppLimits is measured or adopted.
+- All seventy four source, manifest and lock inputs preserved. No Cargo or example rerun; 418 tests remains historical. Thirty four product cases and independent machine verification remain unexecuted. See target/verification/list-v1-registry-final-checks.json.

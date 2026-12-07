@@ -1,0 +1,112 @@
+{
+  "policy_schema": 1,
+  "requirements_version": 391,
+  "change_event": 389,
+  "support_status": "Pre-1.0 source-bound development release; not a published stable ABI",
+  "component_manifests": {
+    "qi_cli": "crates/qi_cli/Cargo.toml",
+    "qi_frontend": "crates/qi_frontend/Cargo.toml",
+    "qi_host_sdk": "crates/qi_host_sdk/Cargo.toml",
+    "qi_app_runner": "crates/qi_app_runner/Cargo.toml",
+    "qi_inspection_core": "crates/qi_inspection_core/Cargo.toml",
+    "qi_inspection_desktop": "crates/qi_inspection_desktop/Cargo.toml",
+    "qi_inspection_android": "crates/qi_inspection_android/Cargo.toml",
+    "qi_std": "libraries/qi_std/qi.toml"
+  },
+  "component_versions": {
+    "qi_cli": "0.3.0",
+    "qi_frontend": "0.3.0",
+    "qi_host_sdk": "0.1.0",
+    "qi_app_runner": "0.1.0",
+    "qi_inspection_core": "0.1.0",
+    "qi_inspection_desktop": "0.1.0",
+    "qi_inspection_android": "0.1.0",
+    "qi_std": "0.1.0"
+  },
+  "identity_required": [
+    "Qi and shared source identities",
+    "both Cargo.lock identities",
+    "toolchain and target",
+    "profile and limits",
+    "artifact and package SHA256"
+  ],
+  "artifact": {
+    "magic_hex": "4c5949424300",
+    "read_versions": [
+      10,
+      11,
+      12,
+      13
+    ],
+    "default_writer_version": 13,
+    "legacy_writer_version": 10,
+    "typed_writer_version": 11,
+    "float_writer_version": 12,
+    "legacy_model_version": 1,
+    "unknown_version_action": "reject before execution",
+    "old_reader_forward_compatibility": "not promised"
+  },
+  "storage": {
+    "version": 1,
+    "exchange_version": 1,
+    "request_version": 1,
+    "journal_mode": "DELETE",
+    "synchronous": "FULL",
+    "nonempty_wal_action": "UnexpectedWal; preserve main/WAL/SHM; explicit recovery required",
+    "wal_metadata_failure_action": "InspectWalFailed",
+    "unknown_commit_action": "stop writes; reload and confirm committed revision"
+  },
+  "sdk": {
+    "rust_abi": "not stable",
+    "program_identity": "per compiled Program instance; rebind functions and rebuild values after recompile",
+    "source_compatibility": "registered public caller and documented API; breaking changes require minor version bump while 0.x"
+  },
+  "standard_library": {
+    "distribution": "local path only",
+    "version_constraint_resolution": false,
+    "compatibility": "registered qi_std public consumer and library assertions"
+  },
+  "change_policy": {
+    "patch": "preserve supported valid-input semantics, data shape, error codes and registered callers; document correctness fixes and resource-profile changes",
+    "minor_pre_1_0": "breaking source or public API changes require migration notes and frozen-input compatibility review",
+    "wire": "any incompatible bytecode/JSON/storage change requires a new explicit wire version and negative old-reader behavior",
+    "rollback": "retain old binary/source package and backup before migration; never run old binaries on new storage without declared reader support"
+  },
+  "fixture_manifest_sha256": "61a9f35cd4ef491464d949d88a478bb922d5bdd2e485e1018b320097836c3050",
+  "frozen_callers": [
+    {
+      "path": "crates/qi_cli/tests/release_compatibility.rs",
+      "sha256": "eb237d6cb4940a73cb945551496f079c55885d07f0a13cf059b61738eab2ffac"
+    },
+    {
+      "path": "crates/qi_host_sdk/tests/release_consumer_v0.rs",
+      "sha256": "1b08fd6ce2904d6a524199648e9ef686f45b3839545d719450cb34897efc75ef"
+    },
+    {
+      "path": "libraries/qi_std/examples/consumer/qi.toml",
+      "sha256": "28a28d1c02283922ae500f3c179bc572682d51b709de17e3ca30bb530b80ef9f"
+    },
+    {
+      "path": "libraries/qi_std/examples/consumer/src/main.qi",
+      "sha256": "5ab40a2123c33fc21c5b08e0c96d88d575195b298085c36d435785a787d8a36a"
+    }
+  ],
+  "execution_gates": [
+    "qi_cli/release_compatibility",
+    "qi_host_sdk/release_consumer_v0",
+    "qi_inspection_core protocol/product/persistence and fault tests"
+  ],
+  "platform_support": {
+    "verified": "Windows x64 development host; prior independent Windows 10; Android API35 x86_64 emulator",
+    "physical_arm64": "deferred by user",
+    "msrv": "manifest claim only; not validated at Rust 1.70"
+  },
+  "official_references": [
+    "https://doc.rust-lang.org/cargo/reference/semver.html",
+    "https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html",
+    "https://www.sqlite.org/wal.html",
+    "https://www.sqlite.org/atomiccommit.html"
+  ],
+  "legacy_golden_manifest_sha256": "f9e1eaddb8876ed311c983ed4cb079b512e8c4680b6efd6de0c56e72c1cf8d78",
+  "checkout_attributes": ".gitattributes preserves registered caller and fixture bytes"
+}

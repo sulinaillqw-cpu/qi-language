@@ -1,0 +1,22 @@
+{
+  "schema": "qi-monitored-real-window-v1",
+  "status": "passed",
+  "run_directory": "F:\\qi语言\\verification\\gomoku-monitor\\runs\\16d4dff700324f8eb3785ca8d840d4e9",
+  "evidence_directory": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\monitor-smoke-ca70ffc1",
+  "app_pid": 114836,
+  "app_start_utc": "2026-11-12T10:35:07.9518157Z",
+  "backend": "inherited default, no override",
+  "startup": true,
+  "black_move": true,
+  "reset": true,
+  "close_requested": true,
+  "close_intent_utc": "2026-11-12T10:35:13.9315237Z",
+  "observed_exit_code": 0,
+  "input_retries": 1,
+  "monitor_exit_signed": 0,
+  "monitor_exit_hex": "0x00000000",
+  "monitor_window_seen": true,
+  "events_status": "available",
+  "matched_events": 0,
+  "completed_utc": "2026-11-12T10:35:17.3751043Z"
+}

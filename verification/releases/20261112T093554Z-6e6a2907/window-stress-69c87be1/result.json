@@ -1,0 +1,80 @@
+{
+  "schema": "qi-release-window-stress-v1",
+  "executable": "F:\\qi语言\\五子棋.exe",
+  "executable_sha256": "F3F5E6EB546AECC5162AB8C301AB687001E422A2BC9B46094AC9A5A5B63754F1",
+  "started_at_utc": "2026-11-12T09:43:41.8064537Z",
+  "run_root": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-69c87be1",
+  "cancel_input": "Exact owned HWND mouse messages after observing rendered Cancel button",
+  "fault_injection": "Only exact named VM worker suspended; always resumed in finally",
+  "cancel_cycles_requested": 1,
+  "cancel_cycles_passed": 1,
+  "restart_input_clicks": 40,
+  "close_cycles_requested": 1,
+  "close_cycles_passed": 1,
+  "close_while_pending_observed": 0,
+  "unexpected_exits": 0,
+  "status": "passed",
+  "error": null,
+  "job_query_succeeded": true,
+  "process_in_job": true,
+  "restart_final_capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-69c87be1\\restart-final.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "E90A6508042A4E5BD950042E9D79C58ADAB464B1DABF968A79C5EBBFA8E2ED3F"
+  },
+  "recovery_move_capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-69c87be1\\recovery-move.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "F31197F6CBD187941CD26EC0B2FC5F8A2EB61786C51587DADF77F5537D046DBE"
+  },
+  "win_terminal_capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-69c87be1\\win-terminal.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "4B606B40EECF5E71D6FD6293196665503BA47B7A3C073154CA882651DB32E76D"
+  },
+  "reset_after_win_capture": {
+    "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-69c87be1\\reset-after-win.png",
+    "width": 690,
+    "height": 870,
+    "sha256": "9C623A3BBD2BA6FACC23138535C34C3389E20EE199520D57405305D41FB8493B"
+  },
+  "finished_at_utc": "2026-11-12T09:43:51.7491653Z",
+  "events": [
+    {
+      "case": "cancel",
+      "cycle": 1,
+      "process_id": 81200,
+      "button_observed": true,
+      "button_detected_at_ms": 26.4871,
+      "controlled_pause_sequence_ms": 119.8722,
+      "capture": {
+        "path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\window-stress-69c87be1\\cancel-01.png",
+        "width": 690,
+        "height": 870,
+        "sha256": "205AB2F3FA7434B95D27BDB4EFEA71F8FD7B84FEC111F551F263F7076AEFB67D"
+      },
+      "cancel_message_and_all_empty_cells_match": true
+    },
+    {
+      "case": "after-cancel-restart",
+      "process_id": 81200,
+      "intentional_close_at_utc": "2026-11-12T09:43:48.7180036Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 387.8586,
+      "exit_code": 0
+    },
+    {
+      "case": "ordinary-close-1",
+      "process_id": 50232,
+      "intentional_close_at_utc": "2026-11-12T09:43:51.3074953Z",
+      "close_requested": true,
+      "exited_within_3s": true,
+      "elapsed_ms": 439.0033,
+      "exit_code": 0
+    }
+  ]
+}

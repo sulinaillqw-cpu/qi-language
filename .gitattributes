@@ -1,0 +1,10 @@
+# Byte-precise compatibility inputs must survive Windows checkout unchanged.
+* -text
+/_ci/shared-source/** -text
+/verification/config-checker/fixtures/** -text
+/verification/compatibility/** -text
+/verification/compatibility/fixtures/*.lybc binary
+/crates/qi_cli/tests/release_compatibility.rs -text
+/crates/qi_host_sdk/tests/release_consumer_v0.rs -text
+/libraries/qi_std/examples/consumer/qi.toml -text
+/libraries/qi_std/examples/consumer/src/main.qi -text

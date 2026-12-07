@@ -2,7 +2,7 @@
 
 //! Qi abstract syntax tree.
 //!
-//! Deliberately small: qi v0.3 admits functions, immutable `let`, assignment
+//! Deliberately small: qi v0.3 admits functions, fixed-type `let`, assignment
 //! to existing locals, `if/else`, `while`, `for-in` ranges, `break`/`continue`,
 //! `return`, literals, calls, and checked integer/string operators. Anything
 //! the shared lyi typed IR cannot express is kept out of the AST so the
@@ -10,14 +10,61 @@
 
 use lyi_diagnostics::Span;
 
-/// One parsed `src/*.qi` source unit. Module identity comes from the file
-/// path, so the AST itself carries only declarations.
+/// One parsed source unit with declarations and optional namespace headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceUnit {
     /// Project-relative source path such as `src/main.qi`.
     pub path: String,
+    /// Optional explicit namespace. Direct legacy source files remain flat.
+    pub module: Option<ModuleDecl>,
+    /// Explicit module imports, scoped to this source unit.
+    pub imports: Vec<ImportDecl>,
     /// Functions declared at the top level, in source order.
     pub functions: Vec<FnDecl>,
+    /// Nominal type declarations, in source order.
+    pub types: Vec<TypeDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleDecl {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub module: String,
+    pub alias: String,
+    pub span: Span,
+}
+
+/// One nominal aggregate declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub type_params: Vec<TypeParam>,
+    pub kind: TypeDeclKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeDeclKind {
+    Struct(Vec<FieldDecl>),
+    Enum(Vec<VariantDecl>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDecl {
+    pub name: String,
+    pub span: Span,
+    pub ty: TypeName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantDecl {
+    pub name: String,
+    pub span: Span,
+    pub payloads: Vec<TypeName>,
 }
 
 /// One top-level `fun` declaration.
@@ -27,6 +74,8 @@ pub struct FnDecl {
     pub name: String,
     /// Name token span, used by collision and inference diagnostics.
     pub name_span: Span,
+    /// Explicit template parameters, instantiated before shared HIR typing.
+    pub type_params: Vec<TypeParam>,
     /// Complete declaration span, from `fun` to the closing brace.
     pub span: Span,
     /// Positional parameters in declaration order.
@@ -35,6 +84,12 @@ pub struct FnDecl {
     pub declared_return: Option<TypeName>,
     /// Function body block.
     pub body: Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeParam {
+    pub name: String,
+    pub span: Span,
 }
 
 /// One `name: Type` parameter.
@@ -49,14 +104,37 @@ pub struct Param {
 }
 
 /// The closed qi type vocabulary; mirrors `lyi_hir::Type` scalar variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeName {
+    /// A structural callable signature. An omitted return type denotes Unit.
+    Function {
+        parameters: Vec<TypeName>,
+        return_type: Option<Box<TypeName>>,
+        span: Span,
+    },
+    Float,
+    Applied {
+        name: String,
+        name_span: Span,
+        args: Vec<TypeName>,
+        span: Span,
+    },
+    /// Closed built-in sequence constructor; not user-defined generics.
+    List {
+        element: Box<TypeName>,
+        span: Span,
+    },
     /// Immutable UTF-8 text.
     String,
     /// Boolean truth value.
     Bool,
     /// Signed checked 64-bit integer.
     Int,
+    /// A source-spanned nominal reference, resolved across all units.
+    Named {
+        name: String,
+        span: Span,
+    },
 }
 
 /// A braced block; newlines inside are statement separators.
@@ -68,11 +146,17 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
-/// One statement. `let` bindings are immutable by design; re-assignment goes
+/// One statement. `let` bindings have fixed types and may be reassigned
 /// through the dedicated [`Stmt::Assign`] form so the distinction stays
 /// visible in diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stmt {
+    /// Exhaustive enum statement; each arm owns a separate lexical scope.
+    Match {
+        span: Span,
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+    },
     /// `let name = initializer`.
     Let {
         /// Binding name.
@@ -89,7 +173,7 @@ pub enum Stmt {
     Return {
         /// Whole-statement span, including the keyword.
         span: Span,
-        /// Returned expression, absent for unit returns.
+        /// Returned expression, absent for a bare return rejected by sema.
         value: Option<Expr>,
     },
     /// `if <cond> { } else { }`; `else if` desugars to a nested block.
@@ -161,11 +245,35 @@ pub enum Stmt {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub span: Span,
+    pub pattern: MatchPattern,
+    pub body: Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchPattern {
+    Variant {
+        ty: String,
+        ty_span: Span,
+        type_args: Vec<TypeName>,
+        variant: String,
+        variant_span: Span,
+        bindings: Option<Vec<(String, Span)>>,
+    },
+    Wildcard,
+}
+
 /// Binary operators as spelled in source. Type rules are applied by sema:
 /// Int arithmetic/comparison directly, String `+` desugared to the shared
 /// stdlib concatenation call, and String `==` to the shared equality call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
+    /// Short-circuit Boolean conjunction.
+    And,
+    /// Short-circuit Boolean disjunction.
+    Or,
     /// `+`
     Add,
     /// `-`
@@ -188,9 +296,11 @@ pub enum BinOp {
     Ne,
 }
 
-/// Unary operators; v0.3 admits checked integer negation only.
+/// Checked integer negation and Boolean negation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
+    /// Boolean negation.
+    Not,
     /// `-`
     Neg,
 }
@@ -207,6 +317,39 @@ pub struct Expr {
 /// Expression variants admitted by qi v0.3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprKind {
+    /// Decimal/scientific source spelling, validated as finite during typing.
+    Float(String),
+    /// Explicit generic call or nominal constructor application.
+    Specialize {
+        type_args: Vec<TypeName>,
+        value: Box<Expr>,
+    },
+    /// A function value with immutable captures taken when it is created.
+    Closure {
+        params: Vec<Param>,
+        declared_return: Option<TypeName>,
+        body: Block,
+    },
+    /// Explicitly typed empty sequence, `List<T>()`.
+    ListNew { ty: TypeName },
+    /// Named arguments retain their source evaluation order.
+    StructConstruct {
+        name: String,
+        name_span: Span,
+        fields: Vec<(String, Span, Expr)>,
+    },
+    FieldRead {
+        value: Box<Expr>,
+        field: String,
+        field_span: Span,
+    },
+    EnumConstruct {
+        name: String,
+        name_span: Span,
+        variant: String,
+        variant_span: Span,
+        payloads: Option<Vec<Expr>>,
+    },
     /// `"text"` literal with escapes already resolved.
     Str(String),
     /// `123` literal, always in `i64` range after parser normalization.
@@ -224,6 +367,8 @@ pub enum ExprKind {
         /// Arguments in source order.
         args: Vec<Expr>,
     },
+    /// Calls the value of an arbitrary expression, evaluated before arguments.
+    Invoke { callee: Box<Expr>, args: Vec<Expr> },
     /// One unary operation.
     Unary {
         /// The operator.

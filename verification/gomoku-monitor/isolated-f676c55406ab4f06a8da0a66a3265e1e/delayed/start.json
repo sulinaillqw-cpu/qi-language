@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "state": "observing",
+  "mode": "synthetic",
+  "app_path": "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+  "app_sha256": "synthetic",
+  "app_pid": 116296,
+  "app_start_utc": "2026-11-12T10:29:54.2396351Z",
+  "monitor_observed_start_utc": "2026-11-12T10:29:54.2548979Z",
+  "monitor_pid": 19236,
+  "monitor_start_utc": "2026-11-12T10:29:51.2305907Z",
+  "environment": "inherited_without_changes",
+  "stdout_stderr": "not_redirected_or_captured"
+}

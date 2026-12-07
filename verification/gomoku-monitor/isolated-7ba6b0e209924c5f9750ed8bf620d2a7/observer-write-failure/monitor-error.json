@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "state": "observation_gap",
+  "time_utc": "2026-11-12T10:30:53.3601235Z",
+  "error": {
+    "type": "System.Management.Automation.MethodInvocationException",
+    "hresult": "0x80131501"
+  },
+  "app_termination_requested": false
+}

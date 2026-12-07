@@ -1,0 +1,4 @@
+bad key = INVALID_KEY_CANARY
+app_name = ok
+enabled = true
+retries = 3

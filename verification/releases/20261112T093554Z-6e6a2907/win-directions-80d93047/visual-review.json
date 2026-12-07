@@ -1,0 +1,19 @@
+{
+  "schema": "qi-release-win-directions-visual-review-v1",
+  "result": "verification/releases/20261112T093554Z-6e6a2907/win-directions-80d93047/result.json",
+  "winning_headers_visually_confirmed": 8,
+  "colors": [
+    "black",
+    "white"
+  ],
+  "directions": [
+    "horizontal",
+    "vertical",
+    "diagonal_down",
+    "diagonal_up"
+  ],
+  "all_expected_boards_and_terminal_reset_checks_passed": true,
+  "input_retries": 0,
+  "no_image_editing": true,
+  "root_executable_sha256": "F3F5E6EB546AECC5162AB8C301AB687001E422A2BC9B46094AC9A5A5B63754F1"
+}

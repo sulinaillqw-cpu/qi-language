@@ -1,0 +1,14 @@
+[package]
+name = "lyi_hir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Typed high-level intermediate representation for the Lianyi toolchain"
+
+[dependencies]
+lyi_diagnostics = { path = "../lyi_diagnostics" }
+lyi_stdlib = { path = "../lyi_stdlib" }
+
+[lib]
+path = "src/lib.rs"

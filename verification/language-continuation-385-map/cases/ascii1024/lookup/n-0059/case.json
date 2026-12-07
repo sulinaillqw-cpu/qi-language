@@ -1,0 +1,19 @@
+{
+  "key": "ascii1024",
+  "phase": "lookup",
+  "entries": 59,
+  "key_shape": {
+    "kind": "string",
+    "key_utf8_bytes": 1024,
+    "key_unicode_scalars": 1024,
+    "prefix_utf8_bytes": 1018,
+    "prefix_unicode_scalars": 1018,
+    "suffix": "six ASCII decimal digits",
+    "construction": "prefix literal + int_to_string(100000 + id)",
+    "suffix_id_domain": [
+      0,
+      899999
+    ]
+  },
+  "source_sha256": "8abc6cb6201a21875f8d04be00f0dc4cebcc2c7dc841f37ab73e0664b4d0cb98"
+}

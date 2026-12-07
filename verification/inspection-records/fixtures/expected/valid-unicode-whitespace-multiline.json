@@ -1,0 +1,13 @@
+{
+  "format_version": 1,
+  "next_id": 2,
+  "records": [
+    {
+      "id": 1,
+      "title": "  检查\t配电柜😀  ",
+      "category": "\t设备  ",
+      "status": "open",
+      "notes": "第一行\r\n第二行 😀\n组合 é\t尾部  "
+    }
+  ]
+}

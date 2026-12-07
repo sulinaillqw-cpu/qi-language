@@ -1,0 +1,46 @@
+{
+  "fixtures": [
+    {
+      "bytes": 101,
+      "expected_stdout": "compat-v10\n",
+      "origin": "Explicit current shared version-specific writer on requirement 391; not an old compiler release or old-reader test",
+      "path": "v10.lybc",
+      "sha256": "4222f4ff418b817fc13942d72f7a66958793c5eeae4be784165b964bfab5c73f",
+      "source": "v10.qi",
+      "source_sha256": "57733a203d507baba5f8d0f97f33a0035ad17d92e482dc7a92c06f806e5b35da",
+      "version": 10
+    },
+    {
+      "bytes": 400,
+      "expected_stdout": "7\n",
+      "origin": "Explicit current shared version-specific writer on requirement 391; not an old compiler release or old-reader test",
+      "path": "v11.lybc",
+      "sha256": "61c5af3b51de58e5861167f27787e3b902b8187e06af8055bee5435f1688aba8",
+      "source": "v11.qi",
+      "source_sha256": "446aa455dfd57c4dc993aee026cf7e2ca531788e5290997d7884efe610d8a05c",
+      "version": 11
+    },
+    {
+      "bytes": 305,
+      "expected_stdout": "3.75\n",
+      "origin": "Explicit current shared version-specific writer on requirement 391; not an old compiler release or old-reader test",
+      "path": "v12.lybc",
+      "sha256": "366147b8ad3f4be3fa7adc447528289eeaec9de596d6d274a25fd59065a26e4b",
+      "source": "v12.qi",
+      "source_sha256": "0fa5a6a3b4ff47770e8a5a445447308451d832cee40545762a5f6ae060cc2d5e",
+      "version": 12
+    },
+    {
+      "bytes": 679,
+      "expected_stdout": "42\n",
+      "origin": "Explicit current shared version-specific writer on requirement 391; not an old compiler release or old-reader test",
+      "path": "v13.lybc",
+      "sha256": "c45acdaf6df8a4ff5fc1e6a92ca85b461d811a69a0b02f5d15305dc409718b8c",
+      "source": "v13.qi",
+      "source_sha256": "aa60f0ae0fe71627d6689edc4c648258fde12b538f88bb5f873c5331a784529f",
+      "version": 13
+    }
+  ],
+  "format_version": 1,
+  "requirements_version": 391
+}

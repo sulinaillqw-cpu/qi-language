@@ -1,0 +1,22 @@
+import lib as std
+
+struct Item { label: String }
+
+fun main() {
+    let empty = List<Int>()
+    assert(std.list_first_or(empty, -1) == -1)
+    assert(std.list_last_or(empty, -1) == -1)
+    let values = list_append(list_append(list_append(empty, 2), 4), 2)
+    assert(std.list_count(values, 2) == 2)
+    assert(std.list_contains(values, 4))
+    assert(!std.list_contains(values, 3))
+    assert(std.list_take(values, -1) == empty)
+    assert(std.list_take(values, 100) == values)
+    assert(std.list_drop(values, -1) == values)
+    assert(std.list_drop(values, 100) == empty)
+    assert(std.list_first_or(std.list_drop(values, 1), 0) == 4)
+    assert(std.list_reverse(std.list_reverse(values)) == values)
+    let items = list_append(List<Item>(), Item(label: "界"))
+    assert(std.list_contains(items, Item(label: "界")))
+    assert(std.list_take(items, 1) == items)
+}

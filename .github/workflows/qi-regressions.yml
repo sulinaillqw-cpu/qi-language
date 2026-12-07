@@ -1,0 +1,172 @@
+name: Qi regression tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      windows_ui:
+        description: Run Windows UI on a dedicated unlocked interactive runner
+        type: boolean
+        default: false
+      android_ui:
+        description: Run Android UI on a dedicated prestarted x86_64 emulator
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qi-regressions-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+env:
+  RUSTUP_TOOLCHAIN: '1.95.0'
+  CARGO_TERM_COLOR: never
+  LYI_REPOSITORY: ${{ vars.LYI_REPOSITORY }}
+  LYI_REVISION: ${{ vars.LYI_REVISION }}
+  CI_SOURCE_PREFIX: source-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  regressions:
+    name: Complete seven-package regressions (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Validate optional external shared configuration
+        run: |
+          if ([bool]$env:LYI_REPOSITORY -ne [bool]$env:LYI_REVISION) {
+            throw 'Set both LYI_REPOSITORY and LYI_REVISION, or leave both empty for the bundled snapshot.'
+          }
+          if ($env:LYI_REPOSITORY -and $env:LYI_REPOSITORY -notmatch '^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$') {
+            throw 'Set LYI_REPOSITORY to the actual owner/repository.'
+          }
+          if ($env:LYI_REVISION -and $env:LYI_REVISION -notmatch '^[0-9a-fA-F]{40}$') {
+            throw 'Set LYI_REVISION to the verified full shared commit SHA.'
+          }
+      - name: Check out Qi
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ${{ env.CI_SOURCE_PREFIX }}/core/qi
+          persist-credentials: false
+      - name: Check out explicitly configured shared Lyi
+        if: env.LYI_REPOSITORY != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ vars.LYI_REPOSITORY }}
+          ref: ${{ vars.LYI_REVISION }}
+          path: ${{ env.CI_SOURCE_PREFIX }}/core/lianyi编程语言
+          token: ${{ secrets.LYI_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Verify shared source and prepare its sibling directory
+        run: |
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/scripts/ci-prepare-shared.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/target/verification/ci-prepare"
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run compatibility policy and all seven packages
+        run: |
+          Write-Host ("Runtime temporary directory: {0}" -f [IO.Path]::GetTempPath())
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/scripts/ci.ps1" -RequirementsVersion 431 -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/core/qi/target/verification/ci-core"
+      - name: Upload core receipts and fault-recovery fixtures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qi-core-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.CI_SOURCE_PREFIX }}/core/qi/target/verification/ci-core
+            ${{ env.CI_SOURCE_PREFIX }}/core/qi/target/verification/ci-prepare
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-ui:
+    name: Inspection Windows UI (interactive runner)
+    needs: regressions
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_ui
+    runs-on: [self-hosted, Windows, X64, qi-interactive]
+    timeout-minutes: 60
+    concurrency:
+      group: qi-windows-interactive
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ${{ env.CI_SOURCE_PREFIX }}/windows/qi
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: env.LYI_REPOSITORY != ''
+        with:
+          repository: ${{ vars.LYI_REPOSITORY }}
+          ref: ${{ vars.LYI_REVISION }}
+          path: ${{ env.CI_SOURCE_PREFIX }}/windows/lianyi编程语言
+          token: ${{ secrets.LYI_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Verify shared source and prepare its sibling directory
+        run: |
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/windows/qi/scripts/ci-prepare-shared.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/windows/qi/target/verification/ci-prepare"
+      - name: Build current source and run twelve generic plus eight rule stages
+        run: '& "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/windows/qi/scripts/ci-platform.ps1" -RequirementsVersion 431 -Platform Windows -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/windows/qi/target/verification/ci-windows"'
+      - name: Upload Windows UI evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qi-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.CI_SOURCE_PREFIX }}/windows/qi/target/verification/ci-windows
+            ${{ env.CI_SOURCE_PREFIX }}/windows/qi/target/verification/ci-prepare
+            !${{ env.CI_SOURCE_PREFIX }}/windows/qi/target/verification/ci-windows/build/**
+          if-no-files-found: error
+          retention-days: 14
+
+  android-ui:
+    name: Inspection Android UI (emulator runner)
+    needs: regressions
+    if: github.event_name == 'workflow_dispatch' && inputs.android_ui
+    runs-on: [self-hosted, Windows, X64, qi-android-emulator]
+    timeout-minutes: 60
+    concurrency:
+      group: qi-android-emulator
+      cancel-in-progress: false
+    env:
+      QI_ANDROID_SERIAL: ${{ vars.QI_ANDROID_SERIAL }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ${{ env.CI_SOURCE_PREFIX }}/android/qi
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: env.LYI_REPOSITORY != ''
+        with:
+          repository: ${{ vars.LYI_REPOSITORY }}
+          ref: ${{ vars.LYI_REVISION }}
+          path: ${{ env.CI_SOURCE_PREFIX }}/android/lianyi编程语言
+          token: ${{ secrets.LYI_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Verify shared source and prepare its sibling directory
+        run: |
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/scripts/ci-prepare-shared.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/target/verification/ci-prepare"
+      - name: Build fresh emulator APK and run nine UI stages
+        run: '& "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/scripts/ci-platform.ps1" -RequirementsVersion 431 -Platform Android -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/android/qi/target/verification/ci-android"'
+      - name: Upload Android UI evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qi-android-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.CI_SOURCE_PREFIX }}/android/qi/target/verification/ci-android
+            ${{ env.CI_SOURCE_PREFIX }}/android/qi/target/verification/ci-prepare
+            !${{ env.CI_SOURCE_PREFIX }}/android/qi/target/verification/ci-android/build/**
+            !${{ env.CI_SOURCE_PREFIX }}/android/qi/target/verification/ci-android/android-project/**
+          if-no-files-found: error
+          retention-days: 14

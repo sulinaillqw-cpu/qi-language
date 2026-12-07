@@ -1,0 +1,5 @@
+module CQiInspection [system] {
+    header "../../../crates/qi_inspection_apple/include/qi_inspection_apple.h"
+    link "qi_inspection_apple"
+    export *
+}

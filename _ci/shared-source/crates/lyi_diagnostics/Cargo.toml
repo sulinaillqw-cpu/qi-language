@@ -1,0 +1,10 @@
+[package]
+name = "lyi_diagnostics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Source spans and deterministic diagnostics for the Lianyi toolchain"
+
+[lib]
+path = "src/lib.rs"

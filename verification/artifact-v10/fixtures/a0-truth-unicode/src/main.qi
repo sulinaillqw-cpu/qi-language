@@ -1,0 +1,16 @@
+fun main() {
+    assert(false == false)
+    assert((false == true) == false)
+    assert((true == false) == false)
+    assert(true == true)
+    assert((false != false) == false)
+    assert(false != true)
+    assert(true != false)
+    assert((true != true) == false)
+    assert(("" != "") == false)
+    assert(("界" != "界") == false)
+    assert("界" != "文")
+    assert("a" != "A")
+    assert((false == true) != (false != true))
+    println("a0 ok")
+}

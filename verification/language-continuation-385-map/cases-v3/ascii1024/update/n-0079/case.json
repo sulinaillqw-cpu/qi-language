@@ -1,0 +1,19 @@
+{
+  "key": "ascii1024",
+  "phase": "update",
+  "entries": 79,
+  "key_shape": {
+    "kind": "string",
+    "key_utf8_bytes": 1024,
+    "key_unicode_scalars": 1024,
+    "prefix_utf8_bytes": 1018,
+    "prefix_unicode_scalars": 1018,
+    "suffix": "six ASCII decimal digits",
+    "construction": "prefix literal + int_to_string(100000 + id)",
+    "suffix_id_domain": [
+      0,
+      899999
+    ]
+  },
+  "source_sha256": "0ca15976c265026b64f1eebd744287ac887a7d56c69735fe31776785f3c3de97"
+}

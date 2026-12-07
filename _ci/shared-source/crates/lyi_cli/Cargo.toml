@@ -1,0 +1,14 @@
+[package]
+name = "lyi_cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Lianyi command-line toolchain entry point"
+
+[dependencies]
+lyi_diagnostics = { path = "../lyi_diagnostics" }
+
+[[bin]]
+name = "lyi"
+path = "src/main.rs"

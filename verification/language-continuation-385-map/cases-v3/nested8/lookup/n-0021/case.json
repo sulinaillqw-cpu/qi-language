@@ -1,0 +1,14 @@
+{
+  "key": "nested8",
+  "phase": "lookup",
+  "entries": 21,
+  "key_shape": {
+    "kind": "nominal_nested_struct",
+    "struct_nodes": 3,
+    "field_slots": 10,
+    "int_leaves": 8,
+    "maximum_struct_depth": 2,
+    "varying_leaf": "right.d"
+  },
+  "source_sha256": "f35456b596e052e362fe6ae6e461f07a35d2dfef611fc765436af9282f17c3bb"
+}

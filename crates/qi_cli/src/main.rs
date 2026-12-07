@@ -1,20 +1,37 @@
 #![forbid(unsafe_code)]
 
-//! `qi` command-line toolchain (v0.3): `new`, `check`, `run`.
+//! Qi project toolchain and shared checked-artifact runtime.
 //!
-//! Pipeline per invocation: read `qi.toml` + sorted `src/*.qi` -> qi frontend
+//! Source pipeline: read `qi.toml` + sorted local package sources -> qi frontend
 //! (lex/parse/sema, `QI####` diagnostics) -> `lyi_bytecode::lower_typed_program`
-//! -> `lyi_vm::run`. Exit codes: 0 success, 1 diagnostics/runtime failure,
-//! 2 usage errors. Runtime failures keep the shared VM's `LYI5xxx` codes.
+//! -> shared VM execution, optionally with fixed cooperative limits.
+//! Exit codes: 0 success, 1 diagnostics/runtime failure, 2 usage errors.
 
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use lyi_bytecode::lower_typed_program;
-use lyi_diagnostics::{Diagnostic, SourceId, SourceMap};
-use lyi_vm::run;
-use qi_frontend::{analyze, QiSourceFile};
+use lyi_bytecode::{
+    lower_typed_program, lower_typed_program_for_preparation, prepare_program,
+    BytecodeLoweringError, PreparationLimits, TypedLoweringOptions,
+};
+use lyi_diagnostics::{Diagnostic, Label, SourceId, SourceMap};
+use lyi_vm::{
+    run, run_checked, run_checked_with_lists, CancellationToken, CheckedExecutionLimitKind,
+    CheckedExecutionLimits, CheckedRuntimeErrorKind, ExecutionLimits, ListPolicy, RuntimeError,
+    ValueLimits, Vm,
+};
+use qi_frontend::{analyze_with_source_function_count, QiSourceFile};
+
+mod artifact;
+mod commands;
+mod debug_adapter;
+mod dependencies;
+mod formatter;
+mod language_server;
+mod project;
+mod release;
 
 /// CLI usage failures (`QI0001`) and template/validation failures.
 enum CliError {
@@ -58,14 +75,60 @@ fn help_text() -> String {
         "    qi new <name>    Create <name>/qi.toml and <name>/src/main.qi (never overwrites)\n",
         "    qi check         Analyze the project in the current directory\n",
         "    qi run           Check, then execute on the shared lyi VM\n",
+        "    qi run --bounded Check, then execute without stdin using fixed limits\n",
+        "    qi run --bounded --metrics  Emit checked execution counters as JSON\n",
+        "    qi build [--out FILE]  Compile a verified artifact and source identity\n",
+        "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
+        "    qi test                Compile and run each tests/*.qi entry\n",
+        "    qi fmt [--check]       Normalize indentation while preserving tokens\n",
+        "    qi pack [--out DIR]    Create a new standalone runtime package\n",
+        "    qi check --json        Emit editor-friendly structured diagnostics\n",
+        "    qi debug               Print prepared instructions with source origins\n",
+        "    qi explain CODE        Explain a Qi or shared runtime diagnostic\n",
+        "    qi editor              Create .vscode/tasks.json for this project\n",
+        "    qi lsp                 Run the stdio language server\n",
+        "    qi dap                 Run the checked VM debug adapter\n",
+        "    qi deps lock           Resolve local catalogs and install locked snapshots\n",
+        "    qi deps update         Re-resolve dependency versions and replace qi.lock\n",
+        "    qi deps bundle --out DIR  Create a portable offline dependency bundle\n",
+        "    qi deps bundle --out DIR --sign-key FILE  Sign a bundle using Ed25519 PKCS8\n",
+        "    qi deps publisher init --dir DIR --source URL  Create a root and automatic signer\n",
+        "        Set --rotate-after SECONDS and --valid-for SECONDS (default 604800)\n",
+        "    qi deps publisher rotate|renew --dir DIR  Manage the signing key directory\n",
+        "    qi deps publisher revoke --dir DIR --key-id SHA256  Revoke a signing key\n",
+        "    qi deps publisher export --dir DIR --out FILE  Export root-signed keys.json\n",
+        "    qi deps bundle --publisher DIR --out DIR  Rotate aged keys and sign a new bundle\n",
+        "    qi deps keygen --private FILE --public FILE  Create a new Ed25519 key pair\n",
+        "    qi deps fetch --from URL --trusted-key FILE --out DIR  Download a signed bundle\n",
+        "    qi deps install --from URL --trusted-key FILE  Verify, download and install\n",
+        "    qi deps install --offline --from DIR  Verify and install an offline bundle\n",
+        "        Add --trusted-key FILE for offline signatures; --allow-http for HTTP URLs\n",
+        "        Use --trust-root FILE for automatic keys.json rotation and revocation\n",
+        "        Offline --trust-root also requires --source URL and an unexpired keys.json\n",
+        "    qi deps publish --publisher DIR --registry DIR [--channel NAME]  Publish signed bundle to registry\n",
+        "    qi deps serve --dir DIR [--bind ADDR] [--max-requests N]  Serve signed HTTP package registry\n",
+        "    qi release sign --publisher DIR --version V --artifact FILE --target T --url U --out DIR\n",
+        "    qi release verify --dir DIR --trust-root FILE --source URL [--artifact FILE] [--min-version V]\n",
+        "    qi self-update --check --from URL --trust-root FILE [--current-version V] [--target T]\n",
         "    qi --version     Print the toolchain version\n",
         "    qi --help        Print this help\n",
+        "\n",
+        "BOUNDED LIMITS:\n",
+        "    100,000 instructions; 1,000 ms execution deadline; 65,536 UTF-8 bytes\n",
+        "    each for VM stdout and one string. read_line is rejected.\n",
+        "    Limits are cooperative and do not cover compilation or total memory.\n",
     ]
     .concat()
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["lsp"] {
+        return ExitCode::from(language_server::serve());
+    }
+    if args.as_slice() == ["dap"] {
+        return ExitCode::from(debug_adapter::serve());
+    }
     match dispatch(&args) {
         Ok(message) => {
             println!("{message}");
@@ -83,17 +146,49 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
     match args {
         [] => Err(CliError::Usage("a command is required".into())),
         [flag] if flag == "--help" || flag == "-h" => Ok(help_text()),
-        [flag] if flag == "--version" || flag == "-V" => {
-            Ok("qi 0.3.0 (shared lyi VM, artifact envelope v10)".into())
-        }
+        [flag] if flag == "--version" || flag == "-V" => Ok(format!(
+            "qi {} (shared lyi VM, latest artifact v{}, reads v10/v11/v12/v{})",
+            env!("CARGO_PKG_VERSION"),
+            lyi_build::LATEST_ARTIFACT_FORMAT_VERSION,
+            lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
+        )),
         [command, name] if command == "new" => new_project(name),
         [command] if command == "new" => {
             Err(CliError::Usage("`qi new` needs a project name".into()))
         }
         [command] if command == "check" => check_current_project(),
-        [command] if command == "run" => run_current_project(),
+        [command] if command == "run" => run_current_project(RunMode::Interactive),
+        [command, flag] if command == "run" && flag == "--bounded" => {
+            run_current_project(RunMode::Bounded)
+        }
+        [command, bounded, metrics]
+            if command == "run" && bounded == "--bounded" && metrics == "--metrics" =>
+        {
+            commands::run_metrics()
+        }
+        [command, flag] if command == "check" && flag == "--json" => commands::check_json(),
+        [command] if command == "build" => artifact::build(None),
+        [command, flag, path] if command == "build" && flag == "--out" => {
+            artifact::build(Some(Path::new(path)))
+        }
+        [command, path] if command == "run-artifact" => artifact::run_artifact(Path::new(path)),
+        [command] if command == "pack" => artifact::pack(None),
+        [command, flag, path] if command == "pack" && flag == "--out" => {
+            artifact::pack(Some(Path::new(path)))
+        }
+        [command] if command == "test" => commands::test_project(),
+        [command] if command == "fmt" => formatter::format_project(false),
+        [command, flag] if command == "fmt" && flag == "--check" => formatter::format_project(true),
+        [command] if command == "debug" => commands::debug_project(),
+        [command, code] if command == "explain" => commands::explain(code),
+        [command] if command == "editor" => commands::editor(),
+        [command, action, rest @ ..] if command == "deps" => dependencies::dispatch(action, rest),
+        [command, action, rest @ ..] if command == "release" => {
+            release::dispatch_release(action, rest)
+        }
+        [command, rest @ ..] if command == "self-update" => release::dispatch_self_update(rest),
         [command, ..] => Err(CliError::Usage(format!(
-            "unknown command `{command}`; supported commands: new, check, run"
+            "unknown command or arguments for `{command}`; see qi --help"
         ))),
     }
 }
@@ -146,10 +241,13 @@ fn new_project(name: &str) -> Result<String, CliError> {
         format!("[project]\nname = \"{name}\"\n"),
     )
     .map_err(|error| CliError::InvalidProject(format!("cannot write `qi.toml`: {error}")))?;
-    fs::write(root.join("src").join("main.qi"), template)
-        .map_err(|error| CliError::InvalidProject(format!("cannot write `src/main.qi`: {error}")))?;
+    fs::write(root.join("src").join("main.qi"), template).map_err(|error| {
+        CliError::InvalidProject(format!("cannot write `src/main.qi`: {error}"))
+    })?;
 
-    Ok(format!("created project `{name}`; next: cd {name} then qi run"))
+    Ok(format!(
+        "created project `{name}`; next: cd {name} then qi run"
+    ))
 }
 
 /// ASCII-only project names keep folder and manifest handling boring and
@@ -175,47 +273,24 @@ struct LoadedProject {
     map: SourceMap,
 }
 
+/// Keep the exact source map alive for runtime instruction-origin diagnostics.
+struct AnalyzedProject {
+    program: lyi_hir::TypedProgram,
+    map: SourceMap,
+    source_function_count: usize,
+}
+
+enum RunMode {
+    Interactive,
+    Bounded,
+}
+
 /// Loads `./qi.toml` and every sorted `src/*.qi` into one source map.
 ///
 /// The map must be built in the same sorted order as the file list so each
 /// `SourceId` points at the exact text its spans refer to.
 fn load_current_project() -> Result<LoadedProject, CliError> {
-    if !Path::new("qi.toml").is_file() {
-        return Err(CliError::InvalidProject(
-            "no `qi.toml` here; run qi from inside a project folder (create one with `qi new <name>`)".into(),
-        ));
-    }
-    let entries =
-        fs::read_dir("src").map_err(|_| {
-            CliError::InvalidProject("no `src` folder here; expected `<project>/src/*.qi`".into())
-        })?;
-
-    let mut paths: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().map(|ext| ext == "qi").unwrap_or(false))
-        .map(|path| path.to_string_lossy().to_string().replace('\\', "/"))
-        .collect();
-    paths.sort();
-    if paths.is_empty() {
-        return Err(CliError::InvalidProject("`src` contains no `.qi` files".into()));
-    }
-
-    let mut map = SourceMap::new();
-    let mut sources = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let text = fs::read_to_string(path)
-            .map_err(|error| CliError::InvalidProject(format!("cannot read `{path}`: {error}")))?;
-        let source_id = map.add_source(path.clone(), text.clone());
-        sources.push(LoadedSource {
-            file: QiSourceFile {
-                name: path.clone(),
-                text,
-            },
-            source_id,
-        });
-    }
-    Ok(LoadedProject { sources, map })
+    Ok(project::register(project::load(Path::new("."))?.sources))
 }
 
 /// Renders frontend diagnostics against the project's own source map.
@@ -228,8 +303,12 @@ fn render_diagnostics(map: &SourceMap, diagnostics: &[Diagnostic]) -> String {
 }
 
 /// Full frontend pass; returns the typed program for lowering.
-fn frontend_pass() -> Result<lyi_hir::TypedProgram, CliError> {
+fn frontend_pass() -> Result<AnalyzedProject, CliError> {
     let project = load_current_project()?;
+    analyze_loaded_project(project)
+}
+
+fn analyze_loaded_project(project: LoadedProject) -> Result<AnalyzedProject, CliError> {
     let files: Vec<QiSourceFile> = project
         .sources
         .iter()
@@ -237,31 +316,222 @@ fn frontend_pass() -> Result<lyi_hir::TypedProgram, CliError> {
         .collect();
     let ids: Vec<SourceId> = project.sources.iter().map(|item| item.source_id).collect();
 
-    analyze(&files, &ids).map_err(|diagnostics| CliError::Diagnostics {
-        rendered: render_diagnostics(&project.map, &diagnostics),
+    let (program, source_function_count) = analyze_with_source_function_count(&files, &ids)
+        .map_err(|diagnostics| CliError::Diagnostics {
+            rendered: render_diagnostics(&project.map, &diagnostics),
+        })?;
+    Ok(AnalyzedProject {
+        program,
+        map: project.map,
+        source_function_count,
     })
 }
 
 /// `qi check`: frontend only; no bytecode, no execution.
 fn check_current_project() -> Result<String, CliError> {
-    let program = frontend_pass()?;
+    let analyzed = frontend_pass()?;
+    let program = &analyzed.program;
     Ok(format!(
         "check ok: {} module(s), {} function(s), entry `main`",
         program.modules.len(),
-        program.functions.len()
+        analyzed.source_function_count
     ))
 }
 
-/// `qi run`: frontend -> shared bytecode -> shared VM.
-fn run_current_project() -> Result<String, CliError> {
-    let program = frontend_pass()?;
-    let bytecode = lower_typed_program(&program).map_err(|error| CliError::Diagnostics {
-        rendered: format!(
-            "error (LYI0009): shared bytecode lowering rejected the typed program: {error}"
-        ),
-    })?;
-    let execution = run(&bytecode).map_err(|error| CliError::Runtime {
-        rendered: format!("runtime error from the shared lyi VM ({error:?})"),
-    })?;
+/// `qi run [--bounded]`: frontend -> shared bytecode -> selected VM mode.
+fn run_current_project(mode: RunMode) -> Result<String, CliError> {
+    let analyzed = frontend_pass()?;
+    if analyzed.program.schema().is_some() {
+        return run_aggregate_project(&analyzed);
+    }
+    let bytecode =
+        lower_typed_program(&analyzed.program).map_err(|error| CliError::Diagnostics {
+            rendered: format!(
+                "error (LYI0009): shared bytecode lowering rejected the typed program: {error}"
+            ),
+        })?;
+    let execution = match mode {
+        RunMode::Interactive => run(&bytecode).map_err(|error| CliError::Runtime {
+            rendered: format!("runtime error from the shared lyi VM ({error:?})"),
+        })?,
+        RunMode::Bounded => {
+            let vm = Vm::default();
+            // Create fresh limits after analysis and lowering. Keep these values
+            // explicit so shared API default changes cannot change the CLI contract.
+            let limits = ExecutionLimits {
+                max_instructions: 100_000,
+                deadline: Some(Instant::now() + Duration::from_millis(1_000)),
+                cancellation: CancellationToken::default(),
+                max_stdout_bytes: 65_536,
+                max_string_bytes: 65_536,
+            };
+            vm.run_with_limits(&bytecode, &limits)
+                .map_err(|error| CliError::Runtime {
+                    rendered: render_runtime_error(&analyzed.map, &error),
+                })?
+        }
+    };
     Ok(execution.stdout)
+}
+
+/// Schema programs always use the finite typed preparation and checked VM path.
+fn run_aggregate_project(analyzed: &AnalyzedProject) -> Result<String, CliError> {
+    let bytecode = lower_typed_program_for_preparation(
+        &analyzed.program,
+        &TypedLoweringOptions {
+            max_functions: 4096,
+            max_instructions: 100_000,
+            max_type_slots: 100_000,
+            max_text_bytes: 1_048_576,
+            max_pending_nodes: 100_000,
+            max_workspace_bytes: 67_108_864,
+            max_work: 10_000_000,
+        },
+    )
+    .map_err(|error| {
+        let span = match &error {
+            BytecodeLoweringError::Typed { span, .. } => *span,
+            _ => None,
+        };
+        shared_diagnostic(&analyzed.map, "LYI0009", error.to_string(), span)
+    })?;
+    let verified = prepare_program(
+        bytecode,
+        &PreparationLimits {
+            max_functions: 4096,
+            max_instructions: 100_000,
+            max_type_slots: 100_000,
+            max_stack_depth: 4096,
+            max_pending_nodes: 100_000,
+            max_input_text_bytes: 1_048_576,
+            max_saved_state_slots: 1_000_000,
+            max_workspace_bytes: 67_108_864,
+            max_work: 10_000_000,
+        },
+    )
+    .map_err(|error| shared_diagnostic(&analyzed.map, "LYI0009", error.to_string(), error.span))?;
+    execute_prepared(&verified, &analyzed.map)
+}
+
+fn checked_limits() -> CheckedExecutionLimits {
+    CheckedExecutionLimits {
+        execution: ExecutionLimits {
+            max_instructions: 100_000,
+            deadline: Some(Instant::now() + Duration::from_millis(1_000)),
+            cancellation: CancellationToken::default(),
+            max_stdout_bytes: 65_536,
+            max_string_bytes: 65_536,
+        },
+        values: ValueLimits {
+            max_string_bytes: 65_536,
+            max_logical_nodes: 100_000,
+            max_logical_slots: 100_000,
+            max_logical_string_bytes: 1_048_576,
+            max_depth: 64,
+            max_stored_nodes: 1_000_000,
+            max_stored_slots: 1_000_000,
+            max_stored_string_bytes: 16_777_216,
+            max_reference_copies: 1_000_000,
+            max_work: 10_000_000,
+        },
+        max_call_depth: 1024,
+        max_operand_slots: 4096,
+        max_frame_slots: 65_536,
+        max_workspace_bytes: 67_108_864,
+        max_work: 10_000_000,
+    }
+}
+
+fn execute_prepared(
+    verified: &lyi_bytecode::VerifiedProgram,
+    map: &SourceMap,
+) -> Result<String, CliError> {
+    let limits = checked_limits();
+    let execution =
+        execute_checked(verified, &limits).map_err(|error| checked_error(map, &error))?;
+    Ok(execution.stdout)
+}
+
+fn execute_checked(
+    verified: &lyi_bytecode::VerifiedProgram,
+    limits: &CheckedExecutionLimits,
+) -> Result<lyi_vm::CheckedExecution, lyi_vm::CheckedRuntimeError> {
+    if verified
+        .program()
+        .schema()
+        .is_some_and(|schema| schema.list_type_count() > 0)
+    {
+        // Development CLI policy, separate from any application/product profile.
+        // Legacy Named-only execution retains the existing entry and fees.
+        run_checked_with_lists(
+            verified,
+            limits,
+            &ListPolicy {
+                max_list_elements: 100_000,
+                max_array_request_bytes: 67_108_864,
+                checkpoint_batch_elements: 256,
+            },
+        )
+        .map(|result| result.execution)
+        .map_err(|failure| failure.error)
+    } else {
+        run_checked(verified, limits)
+    }
+}
+
+fn checked_error(map: &SourceMap, error: &lyi_vm::CheckedRuntimeError) -> CliError {
+    let code = match &error.kind {
+        CheckedRuntimeErrorKind::Runtime(runtime) => {
+            return CliError::Runtime {
+                rendered: render_runtime_error(map, runtime),
+            }
+        }
+        CheckedRuntimeErrorKind::InputDisabled => "LYI5024",
+        CheckedRuntimeErrorKind::Cancelled
+        | CheckedRuntimeErrorKind::Value {
+            error: lyi_vm::ValueError::Cancelled,
+        } => "LYI5022",
+        CheckedRuntimeErrorKind::DeadlineExceeded
+        | CheckedRuntimeErrorKind::Value {
+            error: lyi_vm::ValueError::DeadlineExceeded,
+        } => "LYI5023",
+        CheckedRuntimeErrorKind::LimitExceeded {
+            kind: CheckedExecutionLimitKind::Instructions,
+        } => "LYI5021",
+        CheckedRuntimeErrorKind::LimitExceeded {
+            kind: CheckedExecutionLimitKind::CallDepth,
+        } => "LYI5006",
+        CheckedRuntimeErrorKind::LimitExceeded { .. } | CheckedRuntimeErrorKind::Value { .. } => {
+            "LYI5025"
+        }
+        _ => "LYI5001",
+    };
+    shared_diagnostic(map, code, error.to_string(), error.span)
+}
+
+fn shared_diagnostic(
+    map: &SourceMap,
+    code: &'static str,
+    message: String,
+    span: Option<lyi_diagnostics::Span>,
+) -> CliError {
+    let mut diagnostic = Diagnostic::error(code, message);
+    if let Some(span) = span {
+        diagnostic = diagnostic.with_label(Label::primary(span));
+    }
+    CliError::Diagnostics {
+        rendered: diagnostic.render(map),
+    }
+}
+
+/// Bounded errors expose the shared code and source origin when available.
+fn render_runtime_error(map: &SourceMap, error: &RuntimeError) -> String {
+    let display = error.to_string();
+    let prefix = format!("{}: ", error.code());
+    let message = display.strip_prefix(prefix.as_str()).unwrap_or(&display);
+    let mut diagnostic = Diagnostic::error(error.code(), message);
+    if let Some(span) = error.span() {
+        diagnostic = diagnostic.with_label(Label::primary(span));
+    }
+    diagnostic.render(map)
 }

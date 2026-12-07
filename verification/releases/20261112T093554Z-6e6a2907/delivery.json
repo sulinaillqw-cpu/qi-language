@@ -1,0 +1,19 @@
+{
+  "schema": "qi-release-delivery-v1",
+  "delivered_at_utc": "2026-11-12T09:36:32.5183015Z",
+  "release_source": "F:\\qi语言\\target\\release\\qi_gomoku.exe",
+  "root_executable": "F:\\qi语言\\五子棋.exe",
+  "release_sha256": "F3F5E6EB546AECC5162AB8C301AB687001E422A2BC9B46094AC9A5A5B63754F1",
+  "release_bytes": 14712832,
+  "backup_path": "F:\\qi语言\\verification\\releases\\20261112T093554Z-6e6a2907\\五子棋.previous.exe",
+  "backup_sha256": "0AC6C4701126C6103B50C1437DF66D2F4B1BBB712AB9BA3D3C8EE32F25B7E0A8",
+  "backup_bytes": 14603776,
+  "old_root_matches_backup": true,
+  "root_matches_release": true,
+  "source_baseline": "verification/shared-inputs/baseline-desktop-verified.json",
+  "build_log": "target/verification/gomoku-release-build.log",
+  "build_exit_code": 0,
+  "requirements_version": 141,
+  "source_snapshot_created": false,
+  "release_published": false
+}

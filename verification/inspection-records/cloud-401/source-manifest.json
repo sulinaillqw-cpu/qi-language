@@ -1,0 +1,70 @@
+{
+  "requirements_version": 401,
+  "candidate_requirements_version": 394,
+  "created_utc": "2026-11-16T02:24:50.5283196Z",
+  "files": [
+    {
+      "package_path": "harness/dist/qi-inspection-394.zip",
+      "source_project_path": "dist/qi-inspection-394.zip",
+      "origin": "preserved_existing_file",
+      "bytes": 6753173,
+      "sha256": "18a6537a010d0ecb6753a4cc71cf838f068b5fcc9a9df8b064c32ed7c1210a68"
+    },
+    {
+      "package_path": "harness/dist/qi-inspection-394.package-receipt.json",
+      "source_project_path": "dist/qi-inspection-394.package-receipt.json",
+      "origin": "preserved_existing_file",
+      "bytes": 13473,
+      "sha256": "3919bfda951ecf28e516e81d227bc8a8bce0b66b5aa160858d17cc409ac27e40"
+    },
+    {
+      "package_path": "harness/verification/releases/394/verify-windows-candidate.ps1",
+      "source_project_path": "verification/releases/394/verify-windows-candidate.ps1",
+      "origin": "preserved_existing_file",
+      "bytes": 18953,
+      "sha256": "3b8b53e474ec5d3ef73410118ca026090518f191da7e736413673ec28adc388c"
+    },
+    {
+      "package_path": "harness/verification/releases/394/verify-candidate-cli.py",
+      "source_project_path": "verification/releases/394/verify-candidate-cli.py",
+      "origin": "preserved_existing_file",
+      "bytes": 14375,
+      "sha256": "a9da8c812336be11b71c6f75dfb4347b3c0550c01ea1f45d9a9c9fa8a577327e"
+    },
+    {
+      "package_path": "harness/verification/inspection-records/windows-check-388.ps1",
+      "source_project_path": "verification/inspection-records/windows-check-388.ps1",
+      "origin": "preserved_existing_file",
+      "bytes": 48359,
+      "sha256": "c0cb0aa79edce8c7f966935bece74c74f906c3d4eb45c6b0bf2cadae407e6949"
+    },
+    {
+      "package_path": "harness/verification/inspection-records/windows-rules-check.ps1",
+      "source_project_path": "verification/inspection-records/windows-rules-check.ps1",
+      "origin": "preserved_existing_file",
+      "bytes": 18499,
+      "sha256": "91a4401c8576c00e5147d5aa9918f87b5d7d46c365b1e3fa27bc5577b9406643"
+    },
+    {
+      "package_path": "harness/verification/inspection-records/windows-acceptance/android-export-379.json",
+      "source_project_path": "verification/inspection-records/windows-acceptance/android-export-379.json",
+      "origin": "preserved_existing_file",
+      "bytes": 167,
+      "sha256": "5b6ebaddb36c02805d033c90d202fb4dd1c0c023952550bbd80e6dd4bbe0ee2b"
+    },
+    {
+      "package_path": "receiver.ps1",
+      "source_project_path": "verification/inspection-records/cloud-401/receiver.ps1",
+      "origin": "created_for_requirement_401",
+      "bytes": 11378,
+      "sha256": "4f93bc7ec095c4a9eb8c842658c4141391b04f4eb7fa22e6095f49a862ae4623"
+    },
+    {
+      "package_path": "README.md",
+      "source_project_path": "verification/inspection-records/cloud-401/README.md",
+      "origin": "created_for_requirement_401",
+      "bytes": 2364,
+      "sha256": "af60c1203bd5d92ea5ecdac75b6f42b9fcfe280235aff85cd7a926ceb444f15d"
+    }
+  ]
+}
