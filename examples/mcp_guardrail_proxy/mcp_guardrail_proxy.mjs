@@ -2,10 +2,13 @@
 /**
  * Zero-dependency Stdio MCP Security Guardrail Proxy powered by Qi Language.
  *
- * Wraps any downstream MCP stdio server (`-- <cmd> [args...]`), verifies every
- * `tools/call` JSON-RPC 2.0 request against an Ed25519-signed `.lybc` Qi policy
- * cartridge (or `.qi` source in dev mode), fails closed on timeout/budget errors,
- * and appends every decision to a `qi replay`-compatible JSONL audit trail.
+ * Features:
+ * - Verifies Ed25519-signed `.lybc` policy cartridges (`--envelope` + `--public-key`)
+ *   or compiles `.qi` policies (`--policy`) via `@qi-lang/runtime` N-API addon.
+ * - Zero-downtime policy hot-reload (`--watch` on envelope file or `--envelope-url` HTTP poll).
+ * - Health-based automatic rollback (`--auto-rollback-failures N`) on runaway/faulty updates.
+ * - Zero-code adapter for arbitrary third-party MCP servers via `--map-file <mapping.json>`.
+ * - Fail-closed bounded execution + append-only `qi replay`-compatible JSONL audit export.
  */
 
 import { spawn } from "node:child_process";
@@ -24,12 +27,17 @@ function parseArgs(argv) {
 
   const cfg = {
     envelopePath: null,
+    envelopeUrl: null,
     publicKeySpec: null,
     policyPath: null,
+    mapFilePath: null,
     tenantId: null,
     policyFunction: "check_tool_call",
     timeoutMs: 50,
     maxInstructions: 2_000_000,
+    autoRollbackFailures: 2,
+    watch: false,
+    pollSeconds: 0,
     auditJsonlPath: null,
     fixedUtc: null,
     failClosed: true,
@@ -46,11 +54,17 @@ function parseArgs(argv) {
       case "--envelope":
         cfg.envelopePath = next();
         break;
+      case "--envelope-url":
+        cfg.envelopeUrl = next();
+        break;
       case "--public-key":
         cfg.publicKeySpec = next();
         break;
       case "--policy":
         cfg.policyPath = next();
+        break;
+      case "--map-file":
+        cfg.mapFilePath = next();
         break;
       case "--tenant":
         cfg.tenantId = next();
@@ -63,6 +77,15 @@ function parseArgs(argv) {
         break;
       case "--max-instructions":
         cfg.maxInstructions = Number(next());
+        break;
+      case "--auto-rollback-failures":
+        cfg.autoRollbackFailures = Number(next());
+        break;
+      case "--watch":
+        cfg.watch = true;
+        break;
+      case "--poll-seconds":
+        cfg.pollSeconds = Number(next());
         break;
       case "--audit-jsonl":
         cfg.auditJsonlPath = next();
@@ -81,11 +104,11 @@ function parseArgs(argv) {
   if (cfg.downstreamCmd.length === 0) {
     throw new Error("Missing downstream command after `--` (e.g. `-- node server.mjs`)");
   }
-  if (!cfg.envelopePath && !cfg.policyPath) {
-    throw new Error("Provide either `--envelope <FILE> --public-key <FILE|HEX>` or `--policy <FILE.qi>`");
+  if (!cfg.envelopePath && !cfg.envelopeUrl && !cfg.policyPath) {
+    throw new Error("Provide `--envelope` / `--envelope-url` (with `--public-key`) or `--policy <FILE.qi>`");
   }
-  if (cfg.envelopePath && !cfg.publicKeySpec) {
-    throw new Error("`--envelope` requires `--public-key <FILE|HEX>`");
+  if ((cfg.envelopePath || cfg.envelopeUrl) && !cfg.publicKeySpec) {
+    throw new Error("Signed envelope modes require `--public-key <FILE|HEX>`");
   }
   return cfg;
 }
@@ -107,7 +130,6 @@ class JsonRpcStreamReader {
         } else if (preview.trimStart().startsWith("{")) {
           this.mode = "ndjson";
         } else {
-          // Strip leading whitespace/newlines before first message
           const idx = this.buf.findIndex((b) => b !== 10 && b !== 13 && b !== 32 && b !== 9);
           if (idx === -1) {
             this.buf = Buffer.alloc(0);
@@ -159,44 +181,136 @@ function writeFramed(stream, msg, mode) {
   }
 }
 
-function normalizeToolCall(toolName, args, nowUtc) {
-  const a = args && typeof args === "object" ? args : {};
+function resolveField(args, spec, fallback) {
+  if (typeof spec === "string" && args[spec] !== undefined) {
+    return args[spec];
+  }
+  if (Array.isArray(spec)) {
+    for (const key of spec) {
+      if (args[key] !== undefined) return args[key];
+    }
+  }
+  return fallback;
+}
+
+function normalizeToolCall(toolName, args, nowUtc, toolMap) {
+  const raw = args && typeof args === "object" ? args : {};
+  const rule = (toolMap && toolMap[toolName]) || {};
+  const defaults = rule.defaults && typeof rule.defaults === "object" ? rule.defaults : {};
+  const mappedTool = String(rule.tool ?? toolName ?? "");
+
+  const target = resolveField(raw, rule.target ?? ["target", "to", "recipient", "channel", "path"], defaults.target ?? "");
+  const payload = resolveField(
+    raw,
+    rule.payload ?? ["payload", "query", "sql", "body", "command", "cmd", "content"],
+    defaults.payload ?? ""
+  );
+  const amountUsd = resolveField(raw, rule.amount_usd ?? ["amount_usd", "amount"], defaults.amount_usd ?? "0.00");
+  const quantity = resolveField(raw, rule.quantity ?? ["quantity", "qty"], defaults.quantity ?? 1);
+  const ticketId = resolveField(raw, rule.ticket_id ?? ["ticket_id", "ticket"], defaults.ticket_id ?? "");
+  const effectiveNow = String(resolveField(raw, rule.now_utc ?? "now_utc", defaults.now_utc ?? nowUtc));
+  const expiresUtc = String(resolveField(raw, rule.expires_utc ?? "expires_utc", defaults.expires_utc ?? effectiveNow));
+  const classification = String(
+    resolveField(raw, rule.classification ?? "classification", defaults.classification ?? "internal")
+  );
+
   return {
-    tool: String(toolName ?? ""),
-    target: String(a.target ?? ""),
-    payload: String(a.payload ?? a.query ?? a.sql ?? a.body ?? ""),
-    amount_usd: String(a.amount_usd ?? "0.00"),
-    quantity: Number(a.quantity ?? 1),
-    ticket_id: String(a.ticket_id ?? ""),
-    now_utc: String(a.now_utc ?? nowUtc),
-    expires_utc: String(a.expires_utc ?? a.now_utc ?? nowUtc),
-    classification: String(a.classification ?? "internal"),
+    tool: mappedTool,
+    target: String(target),
+    payload: String(payload),
+    amount_usd: String(amountUsd),
+    quantity: Number(quantity),
+    ticket_id: String(ticketId),
+    now_utc: effectiveNow,
+    expires_utc: expiresUtc,
+    classification,
   };
 }
 
-function main() {
+async function fetchJson(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
+  return await resp.json();
+}
+
+async function main() {
   const cfg = parseArgs(process.argv.slice(2));
+  const toolMap = cfg.mapFilePath ? JSON.parse(fs.readFileSync(cfg.mapFilePath, "utf8")) : {};
+  const pubHex = cfg.publicKeySpec
+    ? fs.existsSync(cfg.publicKeySpec)
+      ? fs.readFileSync(cfg.publicKeySpec, "utf8").trim()
+      : cfg.publicKeySpec.trim()
+    : null;
+
   const rt = new QiRuntime();
   const reg = rt.registry();
 
   let tenantId = cfg.tenantId;
-  if (cfg.envelopePath) {
-    const envelope = JSON.parse(fs.readFileSync(cfg.envelopePath, "utf8"));
-    const pubHex = fs.existsSync(cfg.publicKeySpec)
-      ? fs.readFileSync(cfg.publicKeySpec, "utf8").trim()
-      : cfg.publicKeySpec.trim();
+  let lastEnvelopeRaw = null;
+  let lastEnvelopeSig = null;
+
+  function applySignedEnvelope(envelope, sourceLabel) {
+    const sig = String(envelope?.signature_hex ?? "");
+    if (sig && sig === lastEnvelopeSig) return false;
     const dep = reg.deploySignedArtifact(envelope, pubHex);
     tenantId = tenantId ?? dep.tenant_id;
+    lastEnvelopeSig = sig;
+    if (cfg.autoRollbackFailures > 0) {
+      reg.setAutoRollback(tenantId, {
+        maxConsecutiveFailures: cfg.autoRollbackFailures,
+        rollbackOnLimitExceeded: true,
+        rollbackOnSourceFailure: true,
+      });
+    }
     process.stderr.write(
-      `[qi-mcp-proxy] verified signed .lybc tenant=${dep.tenant_id} version=${dep.rule_version} sha=${dep.bundle_sha256.slice(0, 12)}\n`
+      `[qi-mcp-proxy] active signed .lybc (${sourceLabel}) tenant=${dep.tenant_id} version=${dep.rule_version} sha=${dep.bundle_sha256.slice(0, 12)}\n`
     );
+    return true;
+  }
+
+  function tryReloadEnvelopeFile() {
+    if (!cfg.envelopePath) return;
+    try {
+      const raw = fs.readFileSync(cfg.envelopePath, "utf8");
+      if (raw === lastEnvelopeRaw) return;
+      const envelope = JSON.parse(raw);
+      lastEnvelopeRaw = raw;
+      applySignedEnvelope(envelope, "hot-reload");
+    } catch (err) {
+      process.stderr.write(`[qi-mcp-proxy] REJECTED envelope reload: ${err.message}\n`);
+    }
+  }
+
+  if (cfg.envelopePath) {
+    const raw = fs.readFileSync(cfg.envelopePath, "utf8");
+    lastEnvelopeRaw = raw;
+    applySignedEnvelope(JSON.parse(raw), "startup-file");
+  } else if (cfg.envelopeUrl) {
+    const env = await fetchJson(cfg.envelopeUrl);
+    applySignedEnvelope(env, "startup-http");
   } else {
     tenantId = tenantId ?? "mcp-proxy";
     const src = fs.readFileSync(cfg.policyPath, "utf8");
     const dep = reg.deploy(tenantId, "dev-source", src, { name: path.basename(cfg.policyPath) });
+    if (cfg.autoRollbackFailures > 0) {
+      reg.setAutoRollback(tenantId, { maxConsecutiveFailures: cfg.autoRollbackFailures });
+    }
     process.stderr.write(
       `[qi-mcp-proxy] loaded dev policy tenant=${dep.tenant_id} sha=${dep.bundle_sha256.slice(0, 12)}\n`
     );
+  }
+
+  let pollTimer = null;
+  if (cfg.envelopeUrl && cfg.pollSeconds > 0) {
+    pollTimer = setInterval(async () => {
+      try {
+        const env = await fetchJson(cfg.envelopeUrl);
+        applySignedEnvelope(env, "http-poll");
+      } catch (err) {
+        process.stderr.write(`[qi-mcp-proxy] REJECTED HTTP policy poll: ${err.message}\n`);
+      }
+    }, Math.max(1, cfg.pollSeconds) * 1000);
+    pollTimer.unref();
   }
 
   const [cmd, ...cmdArgs] = cfg.downstreamCmd;
@@ -228,16 +342,19 @@ function main() {
     clientMode = detectedMode;
 
     if (msg && msg.method === "tools/call") {
+      if (cfg.watch && cfg.envelopePath) {
+        tryReloadEnvelopeFile();
+      }
       const params = msg.params ?? {};
       const toolName = params.name ?? "";
       const nowUtc = cfg.fixedUtc ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
-      const callStruct = normalizeToolCall(toolName, params.arguments, nowUtc);
+      const callStruct = normalizeToolCall(toolName, params.arguments, nowUtc, toolMap);
       auditSeq += 1;
       const caseId = `mcp-${msg.id ?? auditSeq}`;
 
       let decision;
       let outcome = "ok";
-      let meta = { tenant_id: tenantId, tool: toolName };
+      let meta = { tenant_id: tenantId, original_tool: toolName, mapped_tool: callStruct.tool };
       try {
         const res = reg.invoke(tenantId, cfg.policyFunction, [callStruct], {
           timeoutMs: cfg.timeoutMs,
@@ -251,6 +368,7 @@ function main() {
         if (err instanceof QiInvocationError) {
           outcome = err.outcome;
           meta.code = err.payload?.code;
+          meta.auto_rollback_triggered = err.payload?.audit?.auto_rollback_triggered ?? null;
           appendAudit(caseId, callStruct, outcome, null, meta);
           decision = {
             allow: !cfg.failClosed,
@@ -296,12 +414,9 @@ function main() {
         return;
       }
 
-      process.stderr.write(
-        `[qi-mcp-proxy] ALLOWED tool=${toolName} rule=${decision.rule_id}\n`
-      );
+      process.stderr.write(`[qi-mcp-proxy] ALLOWED tool=${toolName} rule=${decision.rule_id}\n`);
     }
 
-    // Forward allowed tool calls and all non-tools/call MCP messages to downstream
     writeFramed(child.stdin, msg, "ndjson");
   });
 
@@ -309,6 +424,7 @@ function main() {
   function shutdown(exitCode = 0) {
     if (closed) return;
     closed = true;
+    if (pollTimer) clearInterval(pollTimer);
     try {
       child.stdin.end();
     } catch {}
@@ -334,4 +450,7 @@ function main() {
   process.on("SIGTERM", () => shutdown(0));
 }
 
-main();
+main().catch((err) => {
+  process.stderr.write(`[qi-mcp-proxy] FATAL: ${err.message}\n`);
+  process.exit(1);
+});

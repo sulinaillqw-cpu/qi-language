@@ -38,7 +38,7 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
   - `qi` CLI：`new [--template crm|cmdb|guardrail]`、`check`、`run`、`run --bounded [--metrics]`、`build`、`run-artifact`、`test`、`replay`（历史单据 JSONL 黄金回归录制与字段级 Diff 对比）、`cartridge keygen|sign|verify`（一键产出与验签便携 `.lybc` Ed25519 规则卡带信封）、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
   - 包管理与签名分发：`qi deps lock|update|bundle|publish|serve|fetch|install|keygen|publisher init|rotate|revoke|renew|export`；支持本地/自建 HTTP 签名 Registry、Ed25519 根签 `keys.json` 自动密钥轮换、防回滚与撤销清单。
   - 发布校验与更新检查：`qi release sign|verify` 与 `qi self-update --check`（Ed25519 根信任校验、防降级版本下限与工件 SHA-256 校验）。
-  - VS Code 扩展 `0.1.432`（`editors/vscode-qi`）：语法高亮、异步分析、精确跳转、语义引用查找、跨文件重命名与 DAP 调试。
+  - VS Code 扩展 `0.1.432`（`editors/vscode-qi`）：语法高亮、异步分析、精确跳转、语义引用查找、跨文件重命名、DAP 调试、`qi_std` 企业规则片段及一键 `Qi: Replay Golden Dataset` / `Qi: Verify Signed Cartridge` 命令。
 - **跨端共享业务示例（巡检记录）**：同一份 Qi 业务源码（[apps/inspection-records/src/main.qi](apps/inspection-records/src/main.qi)）经 Rust `qi_inspection_core`（SQLite `DELETE`/`FULL` 安全模式 + 事务化 v1→v2 迁移与冷备份回滚）接入 Windows 桌面、Android（JNI/Kotlin）与 Apple（C ABI + Swift Package）。
 
 ---
@@ -54,8 +54,10 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 | `crates/qi_runtime_jni` | 通用 Java JNI 动态库桥接层（零 `unsafe` 块，透传 `qi_runtime_capi::api`） |
 | `crates/qi_runtime_napi` | 零外部依赖 Node-API（N-API v6+）原生模块桥接层，直接支持 Node.js 18–24+ / TypeScript |
 | `sdk/` | 多语言宿主标准 SDK：`python`（`pyproject.toml` + `QiToolGuard`）、`node`（`@qi-lang/runtime` + `.d.ts` + `QiToolGuard`）、`dotnet`（.NET 9 NuGet 元数据）、`java`（Maven `pom.xml` + JNI）、`go`（cgo 源码） |
-| `examples/` | 端到端旗舰样板：`mcp_guardrail_proxy`（零依赖 Stdio MCP 安全护栏代理）、`python_ai_agent_guardrail`（含 `QiToolGuard` 中间件与审计→`qi replay` 回流）与 `python_crm_cmdb_gateway`（含 HTTP 签名 `.lybc` 拉取与自动健康回滚） |
-| `scripts/verify-enterprise-suite.ps1` | 一键离线全量企业回归门禁（Rust 全工作区 + Release 构建 + `qi_std` + Python/Node/.NET/Java 四语言全特性 + 旗舰样板 + MCP 代理 + 1 万条 replay/4 万次压测，输出 `result.json` 回执） |
+| `examples/` | 端到端旗舰样板：`mcp_guardrail_proxy`（零依赖 Stdio MCP 安全护栏代理，支持签名 `.lybc` 热更新/自动回滚/工具参数映射）、`python_ai_agent_guardrail`（含 `QiToolGuard` 中间件与审计→`qi replay` 回流）与 `python_crm_cmdb_gateway`（含 HTTP 签名 `.lybc` 拉取与自动健康回滚） |
+| `scripts/verify-enterprise-suite.ps1` | 一键离线 14 阶段全量企业回归门禁（Rust 全工作区 + Release 构建 + `qi_std` + Python/Node/.NET/Java 四语言 + 旗舰样板 + MCP 代理 + VS Code 扩展 + 1 万条 replay/4 万次压测，输出 `result.json` 回执） |
+| `scripts/package-enterprise-bundle.ps1` | 离线预发行打包脚本，在 `target/release-bundle/` 生成自包含企业发行包与 `SHA256SUMS.txt`（不修改历史 `dist/`） |
+| `.github/workflows/qi-enterprise-sdk.yml` | 跨平台多语言 CI 工作流（Windows + Ubuntu + macOS，覆盖 Linux `.so` / macOS `.dylib` 与 Go cgo 自动验证） |
 | `crates/qi_app_runner` | 能力受限本地应用运行器（Windows NTFS + Unix/macOS POSIX `O_NOFOLLOW`/原子无覆盖发布后端） |
 | `crates/qi_inspection_core` | 巡检记录共享核心：Qi 业务调用编排、严格 JSON 编解码、SQLite 持久化与 v1→v2 迁移引擎（`#![forbid(unsafe_code)]`） |
 | `crates/qi_inspection_desktop` | 巡检记录 Windows 桌面端（`eframe` + `rfd`） |

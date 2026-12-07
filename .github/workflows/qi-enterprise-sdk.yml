@@ -1,0 +1,135 @@
+name: Qi enterprise multi-language SDK & MCP guardrail CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qi-enterprise-sdk-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+env:
+  RUSTUP_TOOLCHAIN: '1.95.0'
+  CARGO_TERM_COLOR: never
+  CI_SOURCE_PREFIX: ent-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  windows-enterprise:
+    name: Windows x64 full enterprise gate (Rust + Python + Node + .NET + Java + MCP + VS Code)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out Qi
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ${{ env.CI_SOURCE_PREFIX }}/qi
+          persist-credentials: false
+      - name: Prepare sibling lianyi shared VM snapshot
+        run: |
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/scripts/ci-prepare-shared.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/target/verification/ci-prepare"
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          rustup default $env:RUSTUP_TOOLCHAIN
+      - name: Run 14-stage enterprise verification suite
+        run: |
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/scripts/verify-enterprise-suite.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/target/verification/enterprise-suite"
+      - name: Stage Windows x64 enterprise bundle
+        run: |
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/scripts/package-enterprise-bundle.ps1" -SkipBuild
+      - name: Upload Windows enterprise receipt and bundle
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qi-enterprise-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.CI_SOURCE_PREFIX }}/qi/target/verification/enterprise-suite
+            ${{ env.CI_SOURCE_PREFIX }}/qi/target/release-bundle/*.zip
+            ${{ env.CI_SOURCE_PREFIX }}/qi/target/release-bundle/*/SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  ubuntu-enterprise:
+    name: Ubuntu x64 native libs + Python + Node + Java + Go cgo + MCP Proxy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out Qi
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ${{ env.CI_SOURCE_PREFIX }}/qi
+          persist-credentials: false
+      - name: Prepare sibling lianyi shared VM snapshot
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/scripts/ci-prepare-shared.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/target/verification/ci-prepare"
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup default "$RUSTUP_TOOLCHAIN"
+      - name: Build release CLI and native libraries (.so)
+        working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
+        run: |
+          cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --offline
+      - name: Verify qi_std, Python, Node N-API, Java JNI, Go cgo, MCP Proxy, and VS Code tests
+        working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
+        run: |
+          set -euo pipefail
+          (cd libraries/qi_std && ../../target/release/qi test)
+          python3 sdk/python/test_qi_runtime.py
+          node sdk/node/test_qi_runtime.mjs
+          mkdir -p sdk/java/out
+          javac -d sdk/java/out sdk/java/src/dev/qi/runtime/*.java
+          java -cp sdk/java/out dev.qi.runtime.QiSmokeTest
+          (
+            cd sdk/go/qi_runtime
+            export LD_LIBRARY_PATH="$(pwd)/../../../target/release:${LD_LIBRARY_PATH:-}"
+            export CGO_LDFLAGS="-L$(pwd)/../../../target/release -lqi_runtime_capi -Wl,-rpath,$(pwd)/../../../target/release"
+            go test -v ./...
+          )
+          node examples/mcp_guardrail_proxy/test_mcp_proxy.mjs
+          QI_TEST_BIN="$(pwd)/target/release/qi" node --test editors/vscode-qi/test/protocol.test.cjs editors/vscode-qi/test/commands.test.cjs
+
+  macos-enterprise:
+    name: macOS arm64 native libs + Python + Node + Go cgo + MCP Proxy
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out Qi
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ${{ env.CI_SOURCE_PREFIX }}/qi
+          persist-credentials: false
+      - name: Prepare sibling lianyi shared VM snapshot
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/scripts/ci-prepare-shared.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/target/verification/ci-prepare"
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup default "$RUSTUP_TOOLCHAIN"
+      - name: Build release CLI and native libraries (.dylib)
+        working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
+        run: |
+          cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --offline
+      - name: Verify qi_std, Python, Node N-API, Go cgo, and MCP Proxy
+        working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
+        run: |
+          set -euo pipefail
+          (cd libraries/qi_std && ../../target/release/qi test)
+          python3 sdk/python/test_qi_runtime.py
+          node sdk/node/test_qi_runtime.mjs
+          (
+            cd sdk/go/qi_runtime
+            export DYLD_LIBRARY_PATH="$(pwd)/../../../target/release:${DYLD_LIBRARY_PATH:-}"
+            export CGO_LDFLAGS="-L$(pwd)/../../../target/release -lqi_runtime_capi -Wl,-rpath,$(pwd)/../../../target/release"
+            go test -v ./...
+          )
+          node examples/mcp_guardrail_proxy/test_mcp_proxy.mjs

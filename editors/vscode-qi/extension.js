@@ -263,7 +263,68 @@ function activate(context) {
         diagnostics.dispose();
         output.dispose();
     } });
+    const runQiCliCommand = (cliArgs, label) => new Promise((resolve) => {
+        const executable = vscode.workspace.getConfiguration("qi").get("executablePath", "qi");
+        const folder = vscode.workspace.workspaceFolders?.[0];
+        const cwd = folder?.uri.fsPath;
+        if (typeof output.show === "function") output.show(true);
+        output.appendLine(`\n=== ${label}: ${executable} ${cliArgs.join(" ")} ===`);
+        const proc = spawn(executable, cliArgs, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        proc.stdout?.on("data", (chunk) => {
+            const text = chunk.toString("utf8");
+            stdout += text;
+            output.append(text);
+        });
+        proc.stderr?.on("data", (chunk) => {
+            const text = chunk.toString("utf8");
+            stderr += text;
+            output.append(text);
+        });
+        proc.on("error", (err) => {
+            output.appendLine(String(err.message ?? err));
+            resolve({ code: -1, stdout, stderr: String(err.message ?? err) });
+        });
+        proc.on("close", (code) => {
+            const exitCode = code ?? -1;
+            if (exitCode === 0) {
+                vscode.window.showInformationMessage?.(`${label} succeeded`);
+            } else {
+                vscode.window.showErrorMessage?.(`${label} failed (exit ${exitCode}); see Qi output channel`);
+            }
+            resolve({ code: exitCode, stdout, stderr });
+        });
+    });
+
     context.subscriptions.push(vscode.commands.registerCommand("qi.restartLanguageServer", restart));
+    context.subscriptions.push(vscode.commands.registerCommand("qi.replayGolden", async (datasetPath) => {
+        const dataset = typeof datasetPath === "string" && datasetPath.trim()
+            ? datasetPath.trim()
+            : await vscode.window.showInputBox?.({
+                prompt: "Golden JSONL dataset path (relative to workspace root)",
+                value: "golden.jsonl",
+            });
+        if (!dataset) return undefined;
+        return runQiCliCommand(["replay", "--dataset", dataset], "Qi Replay");
+    }));
+    context.subscriptions.push(vscode.commands.registerCommand("qi.verifyCartridge", async (envelopePath, publicKeySpec) => {
+        const envelope = typeof envelopePath === "string" && envelopePath.trim()
+            ? envelopePath.trim()
+            : await vscode.window.showInputBox?.({
+                prompt: "Signed cartridge envelope JSON path",
+                value: "cartridge.envelope.json",
+            });
+        if (!envelope) return undefined;
+        const pubKey = typeof publicKeySpec === "string" && publicKeySpec.trim()
+            ? publicKeySpec.trim()
+            : await vscode.window.showInputBox?.({
+                prompt: "Trusted Ed25519 public key file path or 64-char hex",
+                value: "pub.hex",
+            });
+        if (!pubKey) return undefined;
+        return runQiCliCommand(["cartridge", "verify", "--envelope", envelope, "--public-key", pubKey], "Qi Verify Cartridge");
+    }));
     context.subscriptions.push(vscode.debug.registerDebugAdapterDescriptorFactory("qi", {
         createDebugAdapterDescriptor(session) {
             const executable = vscode.workspace.getConfiguration("qi").get("executablePath", "qi");

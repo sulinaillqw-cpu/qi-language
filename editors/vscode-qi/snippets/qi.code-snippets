@@ -5,5 +5,80 @@
   "Enum": { "prefix": "enum", "body": ["enum ${1:Event} {", "    ${2:Empty}", "    ${3:Value}(Int)", "}"], "description": "Enum declaration with a payload" },
   "Assert": { "prefix": "assert", "body": "assert(${1:actual} == ${0:expected})", "description": "Qi assertion" },
   "Module import": { "prefix": "import", "body": "import ${1:package.lib} as ${0:library}", "description": "Import a Qi module" },
-  "List": { "prefix": "list", "body": "let ${1:values} = List<${0:Int}>()", "description": "Create an immutable List" }
+  "List": { "prefix": "list", "body": "let ${1:values} = List<${0:Int}>()", "description": "Create an immutable List" },
+  "Decimal Money Calc": {
+    "prefix": "qi-decimal",
+    "body": [
+      "import qi_std.decimal as dec",
+      "",
+      "match dec.parse(${1:price_str}) {",
+      "    dec.DecimalResult::Ok(price) => {",
+      "        match dec.mul(price, dec.Decimal(mantissa: ${2:100}, scale: 2), 2, dec.RoundingMode::HalfEven) {",
+      "            dec.DecimalResult::Ok(total) => { ${0} }",
+      "            dec.DecimalResult::Err(msg) => {}",
+      "        }",
+      "    }",
+      "    dec.DecimalResult::Err(msg) => {}",
+      "}"
+    ],
+    "description": "Checked fixed-point Decimal parse and multiply (HalfEven)"
+  },
+  "Linear-Time Pattern Match": {
+    "prefix": "qi-pattern",
+    "body": [
+      "import qi_std.pattern as pat",
+      "",
+      "match pat.matches(\"${1:[Dd][Rr][Oo][Pp]}\", ${2:input}) {",
+      "    pat.MatchBoolResult::Ok(hit) => {",
+      "        if hit {",
+      "            ${0}",
+      "        }",
+      "    }",
+      "    pat.MatchBoolResult::Err(msg) => {}",
+      "}"
+    ],
+    "description": "Anti-ReDoS Thompson NFA linear-time pattern search"
+  },
+  "Pure DateTime Change Window": {
+    "prefix": "qi-datetime",
+    "body": [
+      "import qi_std.datetime as dt",
+      "",
+      "match dt.parse_rfc3339(${1:now_utc}) {",
+      "    dt.DateTimeResult::Ok(ts) => {",
+      "        if dt.is_within_change_window(ts, ${2:0}, ${3:6}, true, List<String>()) {",
+      "            ${0}",
+      "        }",
+      "    }",
+      "    dt.DateTimeResult::Err(msg) => {}",
+      "}"
+    ],
+    "description": "Deterministic RFC3339 parse and maintenance window check"
+  },
+  "AI Tool Guardrail Rule": {
+    "prefix": "qi-guardrail",
+    "body": [
+      "import qi_std.decimal as dec",
+      "import qi_std.pattern as pat",
+      "",
+      "struct ToolCall {",
+      "    tool: String",
+      "    payload: String",
+      "    amount_usd: String",
+      "}",
+      "",
+      "struct GuardDecision {",
+      "    allow: Bool",
+      "    rule_id: String",
+      "    reason: String",
+      "}",
+      "",
+      "fun check_tool_call(call: ToolCall) -> GuardDecision {",
+      "    ${0:return GuardDecision(allow: false, rule_id: \"DEFAULT-DENY\", reason: \"denied\")}",
+      "}",
+      "",
+      "fun main() {}"
+    ],
+    "description": "Deterministic fail-closed AI Agent guardrail rule skeleton"
+  }
 }

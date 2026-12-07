@@ -8,7 +8,13 @@
   "categories": ["Programming Languages"],
   "main": "./extension.js",
   "scripts": { "test": "node --test test/protocol.test.cjs" },
-  "activationEvents": ["onLanguage:qi", "onCommand:qi.restartLanguageServer", "onDebug:qi"],
+  "activationEvents": [
+    "onLanguage:qi",
+    "onCommand:qi.restartLanguageServer",
+    "onCommand:qi.replayGolden",
+    "onCommand:qi.verifyCartridge",
+    "onDebug:qi"
+  ],
   "contributes": {
     "languages": [{
       "id": "qi",
@@ -18,7 +24,11 @@
     }],
     "grammars": [{ "language": "qi", "scopeName": "source.qi", "path": "./syntaxes/qi.tmLanguage.json" }],
     "snippets": [{ "language": "qi", "path": "./snippets/qi.code-snippets" }],
-    "commands": [{ "command": "qi.restartLanguageServer", "title": "Qi Restart Language Server" }],
+    "commands": [
+      { "command": "qi.restartLanguageServer", "title": "Qi Restart Language Server" },
+      { "command": "qi.replayGolden", "title": "Qi: Replay Golden Dataset" },
+      { "command": "qi.verifyCartridge", "title": "Qi: Verify Signed Cartridge" }
+    ],
     "debuggers": [{
       "type": "qi",
       "label": "Qi",

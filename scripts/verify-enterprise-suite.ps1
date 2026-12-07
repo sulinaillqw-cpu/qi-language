@@ -118,6 +118,18 @@ try {
         node (Join-Path $RepoRoot "examples\mcp_guardrail_proxy\test_mcp_proxy.mjs")
     }
 
+    Invoke-GateStep "vscode_extension_protocol_and_commands" {
+        $prevBin = $env:QI_TEST_BIN
+        $env:QI_TEST_BIN = (Join-Path $RepoRoot "target\release\qi.exe")
+        try {
+            node --test `
+                (Join-Path $RepoRoot "editors\vscode-qi\test\protocol.test.cjs") `
+                (Join-Path $RepoRoot "editors\vscode-qi\test\commands.test.cjs")
+        } finally {
+            $env:QI_TEST_BIN = $prevBin
+        }
+    }
+
     if (-not $SkipSoakBenchmark) {
         Invoke-GateStep "benchmark_10k_replay_and_40k_soak" {
             python (Join-Path $RepoRoot "verification\benchmark_10k_soak.py")

@@ -54,6 +54,7 @@ function handle(msg) {
       result: {
         tools: [
           { name: "run_sql", description: "Execute SQL against ERP DB" },
+          { name: "postgres_query", description: "Third-party Postgres MCP query tool" },
           { name: "send_email", description: "Send corporate email" },
           { name: "approve_spend", description: "Approve purchase order spend" },
           { name: "modify_cmdb", description: "Modify CMDB service record" },
