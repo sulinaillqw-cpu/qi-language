@@ -109,7 +109,8 @@ int64_t qi_runtime_registry_create(void);
 
 /**
  * Atomically deploys or hot-swaps a tenant rule package into the registry.
- * Request JSON supports `"mode": "sources" | "signed_sources" | "artifact_hex" | "signed_artifact"`.
+ * Request JSON supports `"mode": "sources" | "signed_sources" | "artifact_hex" | "signed_artifact" | "promote_shadow" | "clear_shadow"`
+ * and optional `"slot": "active" | "shadow"` (defaults to `"active"`).
  */
 QiByteBuffer qi_runtime_registry_deploy(
     int64_t registry_handle,
@@ -118,8 +119,9 @@ QiByteBuffer qi_runtime_registry_deploy(
 );
 
 /**
- * Configures per-tenant automatic rollback policy when consecutive runtime failures occur.
- * Request JSON: `{"tenant_id":"...","max_consecutive_failures":2,"rollback_on_limit_exceeded":true,"rollback_on_source_failure":true}`.
+ * Configures per-tenant automatic rollback and/or shadow dual-run policy.
+ * Request JSON supports:
+ *   `{"tenant_id":"...","max_consecutive_failures":2,"rollback_on_limit_exceeded":true,"rollback_on_source_failure":true,"shadow":{"sample_percent":100,"max_instructions":50000,"timeout_ms":20}}`.
  */
 QiByteBuffer qi_runtime_registry_set_policy(
     int64_t registry_handle,

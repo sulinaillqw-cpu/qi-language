@@ -1,12 +1,12 @@
 //! Multi-tenant rule routing, atomic hot-swap, Ed25519 signature verification,
 //! structured audit events, and Prometheus metrics export.
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, RwLock,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use qi_frontend::QiSourceFile;
@@ -22,6 +22,7 @@ use crate::{
 };
 
 const MAX_RETAINED_AUDITS: usize = 4096;
+const MAX_RETAINED_SHADOW_DIFFS: usize = 2048;
 const RULE_CARTRIDGE_DOMAIN: &[u8] = b"Qi signed rule cartridge\0v1\0Ed25519\0";
 
 #[derive(Debug, Clone, Serialize)]
@@ -31,6 +32,91 @@ pub struct DeploymentInfo {
     pub bundle_sha256: String,
     pub deployed_at_ms: u64,
     pub has_previous: bool,
+    pub has_shadow: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShadowConfig {
+    /// Percentage (`0..=100`) of live invocations mirrored to the shadow rule.
+    /// Uses a deterministic per-tenant counter (`call_index % 100 < sample_percent`).
+    pub sample_percent: u8,
+    /// Optional isolated instruction budget cap for shadow executions.
+    pub max_instructions: Option<u64>,
+    /// Optional isolated timeout cap (ms) for shadow executions.
+    pub timeout_ms: Option<u64>,
+}
+
+impl Default for ShadowConfig {
+    fn default() -> Self {
+        Self {
+            sample_percent: 100,
+            max_instructions: None,
+            timeout_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShadowComparison {
+    pub shadow_version: String,
+    pub shadow_sha256: String,
+    pub outcome: String,
+    pub matched: bool,
+    pub diff_fields: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_value: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_error_code: Option<String>,
+    pub shadow_instructions: u64,
+    pub instruction_delta: i64,
+    pub shadow_total_us: u64,
+    pub duration_us_delta: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShadowDiffEvent {
+    pub seq: u64,
+    pub timestamp_unix_ms: u64,
+    pub tenant_id: String,
+    pub function_name: String,
+    pub active_version: String,
+    pub active_sha256: String,
+    pub shadow_version: String,
+    pub shadow_sha256: String,
+    pub matched: bool,
+    pub diff_fields: Vec<String>,
+    pub args: Value,
+    pub active_value: Option<Value>,
+    pub shadow_value: Option<Value>,
+    pub shadow_outcome: String,
+    pub shadow_error_code: Option<String>,
+    pub active_instructions: u64,
+    pub shadow_instructions: u64,
+    pub active_total_us: u64,
+    pub shadow_total_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TenantSummary {
+    pub tenant_id: String,
+    pub active_version: Option<String>,
+    pub active_sha256: Option<String>,
+    pub previous_version: Option<String>,
+    pub shadow_version: Option<String>,
+    pub shadow_sha256: Option<String>,
+    pub shadow_config: ShadowConfig,
+    pub auto_rollback_policy: AutoRollbackPolicy,
+    pub hot_swaps: u64,
+    pub rollbacks: u64,
+    pub auto_rollbacks: u64,
+    pub calls_total: u64,
+    pub calls_ok: u64,
+    pub shadow_runs_total: u64,
+    pub shadow_matched_total: u64,
+    pub shadow_diff_total: u64,
+    pub shadow_errors_total: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,12 +149,15 @@ pub struct AuditEvent {
     pub run_us: u64,
     pub output_us: u64,
     pub total_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<ShadowComparison>,
 }
 
 #[derive(Debug)]
 pub enum RegistryError {
     MissingTenant(String),
     NoPreviousVersion(String),
+    NoShadowVersion(String),
     SignatureRejected(String),
     CompileFailed(HostError),
     InvalidInvocation(String),
@@ -80,6 +169,9 @@ impl std::fmt::Display for RegistryError {
             Self::MissingTenant(t) => write!(formatter, "no active rule deployed for tenant `{t}`"),
             Self::NoPreviousVersion(t) => {
                 write!(formatter, "no previous rule version available to rollback for `{t}`")
+            }
+            Self::NoShadowVersion(t) => {
+                write!(formatter, "no shadow rule version deployed for `{t}`")
             }
             Self::SignatureRejected(msg) => write!(formatter, "Ed25519 verification failed: {msg}"),
             Self::CompileFailed(err) => write!(formatter, "{}", err.describe(None)),
@@ -216,6 +308,8 @@ struct ActiveSlot {
 struct TenantEntry {
     active: Option<Arc<ActiveSlot>>,
     previous: Option<Arc<ActiveSlot>>,
+    shadow: Option<Arc<ActiveSlot>>,
+    shadow_config: ShadowConfig,
     hot_swaps: u64,
     rollbacks: u64,
     auto_rollbacks: u64,
@@ -232,6 +326,11 @@ struct TenantCounters {
     calls_source_failure: AtomicU64,
     instructions_total: AtomicU64,
     duration_us_total: AtomicU64,
+    shadow_sample_seq: AtomicU64,
+    shadow_runs_total: AtomicU64,
+    shadow_matched_total: AtomicU64,
+    shadow_diff_total: AtomicU64,
+    shadow_errors_total: AtomicU64,
 }
 
 fn now_unix_ms() -> u64 {
@@ -247,6 +346,7 @@ pub struct MultiTenantInvokeSuccess {
     pub bundle_sha256: String,
     pub invocation: MeasuredInvocation<Value>,
     pub audit: AuditEvent,
+    pub shadow: Option<ShadowComparison>,
 }
 
 #[derive(Debug)]
@@ -259,14 +359,18 @@ pub struct MultiTenantInvokeFailure {
 
 /// Thread-safe multi-tenant rule router supporting atomic hot-swap, graceful
 /// drain of in-flight invocations via `Arc<Program>`, instant rollback,
-/// Ed25519 signature verification, audit trail, and Prometheus metrics export.
+/// shadow dual-run evaluation, Ed25519 signature verification, audit trail,
+/// and Prometheus metrics export.
 #[derive(Debug, Default)]
 pub struct MultiTenantRuleRegistry {
     tenants: RwLock<BTreeMap<String, TenantEntry>>,
     counters: RwLock<BTreeMap<String, Arc<TenantCounters>>>,
     audits: RwLock<VecDeque<AuditEvent>>,
+    shadow_diffs: RwLock<VecDeque<ShadowDiffEvent>>,
     next_seq: AtomicU64,
+    next_shadow_seq: AtomicU64,
     max_audits: usize,
+    max_shadow_diffs: usize,
 }
 
 impl MultiTenantRuleRegistry {
@@ -275,8 +379,11 @@ impl MultiTenantRuleRegistry {
             tenants: RwLock::new(BTreeMap::new()),
             counters: RwLock::new(BTreeMap::new()),
             audits: RwLock::new(VecDeque::with_capacity(256)),
+            shadow_diffs: RwLock::new(VecDeque::with_capacity(256)),
             next_seq: AtomicU64::new(1),
+            next_shadow_seq: AtomicU64::new(1),
             max_audits: MAX_RETAINED_AUDITS,
+            max_shadow_diffs: MAX_RETAINED_SHADOW_DIFFS,
         }
     }
 
@@ -359,10 +466,142 @@ impl MultiTenantRuleRegistry {
         self.deploy_artifact(&envelope.tenant_id, &envelope.rule_version, &bytes)
     }
 
+    pub fn deploy_shadow_sources(
+        &self,
+        tenant_id: &str,
+        rule_version: &str,
+        files: &[QiSourceFile],
+        std_mode: StdAttachmentMode,
+    ) -> Result<DeploymentInfo, RegistryError> {
+        let program = Program::compile_with_std(files, std_mode)
+            .map_err(RegistryError::CompileFailed)?;
+        Ok(self.commit_shadow_program(tenant_id, rule_version, Arc::new(program)))
+    }
+
+    pub fn deploy_shadow_artifact(
+        &self,
+        tenant_id: &str,
+        rule_version: &str,
+        artifact_bytes: &[u8],
+    ) -> Result<DeploymentInfo, RegistryError> {
+        let program = Program::from_artifact_bytes(artifact_bytes)
+            .map_err(RegistryError::CompileFailed)?;
+        Ok(self.commit_shadow_program(tenant_id, rule_version, Arc::new(program)))
+    }
+
+    pub fn deploy_shadow_signed_sources(
+        &self,
+        envelope: &SignedRuleEnvelope,
+        trusted_public_key: &[u8],
+        std_mode: StdAttachmentMode,
+    ) -> Result<DeploymentInfo, RegistryError> {
+        envelope.verify_ed25519(trusted_public_key)?;
+        if envelope.payload_kind != "sources" {
+            return Err(RegistryError::SignatureRejected(format!(
+                "expected payload_kind `sources`, got `{}`",
+                envelope.payload_kind
+            )));
+        }
+        let files = parse_envelope_sources(&envelope.payload_utf8)?;
+        self.deploy_shadow_sources(&envelope.tenant_id, &envelope.rule_version, &files, std_mode)
+    }
+
+    pub fn deploy_shadow_signed_artifact(
+        &self,
+        envelope: &SignedRuleEnvelope,
+        trusted_public_key: &[u8],
+    ) -> Result<DeploymentInfo, RegistryError> {
+        envelope.verify_ed25519(trusted_public_key)?;
+        if envelope.payload_kind != "artifact_hex" {
+            return Err(RegistryError::SignatureRejected(format!(
+                "expected payload_kind `artifact_hex`, got `{}`",
+                envelope.payload_kind
+            )));
+        }
+        let bytes = decode_hex_any(&envelope.payload_utf8)
+            .map_err(RegistryError::SignatureRejected)?;
+        self.deploy_shadow_artifact(&envelope.tenant_id, &envelope.rule_version, &bytes)
+    }
+
+    pub fn set_shadow_config(&self, tenant_id: &str, mut config: ShadowConfig) {
+        config.sample_percent = config.sample_percent.min(100);
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants.entry(tenant_id.to_owned()).or_default();
+        entry.shadow_config = config;
+    }
+
+    pub fn promote_shadow(&self, tenant_id: &str) -> Result<DeploymentInfo, RegistryError> {
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants
+            .get_mut(tenant_id)
+            .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
+        let shadow = entry
+            .shadow
+            .take()
+            .ok_or_else(|| RegistryError::NoShadowVersion(tenant_id.to_owned()))?;
+        shadow.consecutive_failures.store(0, Ordering::SeqCst);
+        if let Some(old_active) = entry.active.replace(shadow.clone()) {
+            entry.previous = Some(old_active);
+            entry.hot_swaps += 1;
+        }
+        Ok(DeploymentInfo {
+            tenant_id: shadow.tenant_id.clone(),
+            rule_version: shadow.rule_version.clone(),
+            bundle_sha256: shadow.program.sha256().to_owned(),
+            deployed_at_ms: shadow.deployed_at_ms,
+            has_previous: entry.previous.is_some(),
+            has_shadow: false,
+            shadow_version: None,
+        })
+    }
+
+    pub fn clear_shadow(&self, tenant_id: &str) -> bool {
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        tenants
+            .get_mut(tenant_id)
+            .and_then(|e| e.shadow.take())
+            .is_some()
+    }
+
     pub fn set_auto_rollback(&self, tenant_id: &str, policy: AutoRollbackPolicy) {
         let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
         let entry = tenants.entry(tenant_id.to_owned()).or_default();
         entry.auto_rollback_policy = policy;
+    }
+
+    fn commit_shadow_program(
+        &self,
+        tenant_id: &str,
+        rule_version: &str,
+        program: Arc<Program>,
+    ) -> DeploymentInfo {
+        let sha = program.sha256().to_owned();
+        let now = now_unix_ms();
+        let slot = Arc::new(ActiveSlot {
+            tenant_id: tenant_id.to_owned(),
+            rule_version: rule_version.to_owned(),
+            program,
+            deployed_at_ms: now,
+            consecutive_failures: AtomicU64::new(0),
+        });
+        {
+            let mut counters = self.counters.write().unwrap_or_else(|e| e.into_inner());
+            counters
+                .entry(tenant_id.to_owned())
+                .or_insert_with(|| Arc::new(TenantCounters::default()));
+        }
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants.entry(tenant_id.to_owned()).or_default();
+        entry.shadow = Some(slot);
+        DeploymentInfo {
+            tenant_id: tenant_id.to_owned(),
+            rule_version: rule_version.to_owned(),
+            bundle_sha256: sha,
+            deployed_at_ms: now,
+            has_previous: entry.previous.is_some(),
+            has_shadow: true,
+            shadow_version: Some(rule_version.to_owned()),
+        }
     }
 
     fn commit_program(
@@ -393,6 +632,8 @@ impl MultiTenantRuleRegistry {
             entry.hot_swaps += 1;
         }
         let has_previous = entry.previous.is_some();
+        let shadow_version = entry.shadow.as_ref().map(|s| s.rule_version.clone());
+        let has_shadow = shadow_version.is_some();
         entry.active = Some(slot);
         DeploymentInfo {
             tenant_id: tenant_id.to_owned(),
@@ -400,6 +641,8 @@ impl MultiTenantRuleRegistry {
             bundle_sha256: sha,
             deployed_at_ms: now,
             has_previous,
+            has_shadow,
+            shadow_version,
         }
     }
 
@@ -417,12 +660,15 @@ impl MultiTenantRuleRegistry {
             entry.previous = Some(old);
         }
         entry.rollbacks += 1;
+        let shadow_version = entry.shadow.as_ref().map(|s| s.rule_version.clone());
         Ok(DeploymentInfo {
             tenant_id: previous.tenant_id.clone(),
             rule_version: previous.rule_version.clone(),
             bundle_sha256: previous.program.sha256().to_owned(),
             deployed_at_ms: previous.deployed_at_ms,
             has_previous: entry.previous.is_some(),
+            has_shadow: shadow_version.is_some(),
+            shadow_version,
         })
     }
 
@@ -430,31 +676,78 @@ impl MultiTenantRuleRegistry {
         let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
         let entry = tenants.get(tenant_id)?;
         let active = entry.active.as_ref()?;
+        let shadow_version = entry.shadow.as_ref().map(|s| s.rule_version.clone());
         Some(DeploymentInfo {
             tenant_id: active.tenant_id.clone(),
             rule_version: active.rule_version.clone(),
             bundle_sha256: active.program.sha256().to_owned(),
             deployed_at_ms: active.deployed_at_ms,
             has_previous: entry.previous.is_some(),
+            has_shadow: shadow_version.is_some(),
+            shadow_version,
         })
     }
 
-    fn tenant_slot_and_counters(
+    pub fn list_tenants(&self) -> Vec<TenantSummary> {
+        let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
+        let counters = self.counters.read().unwrap_or_else(|e| e.into_inner());
+        tenants
+            .iter()
+            .map(|(tenant_id, entry)| {
+                let c = counters.get(tenant_id);
+                TenantSummary {
+                    tenant_id: tenant_id.clone(),
+                    active_version: entry.active.as_ref().map(|s| s.rule_version.clone()),
+                    active_sha256: entry.active.as_ref().map(|s| s.program.sha256().to_owned()),
+                    previous_version: entry.previous.as_ref().map(|s| s.rule_version.clone()),
+                    shadow_version: entry.shadow.as_ref().map(|s| s.rule_version.clone()),
+                    shadow_sha256: entry.shadow.as_ref().map(|s| s.program.sha256().to_owned()),
+                    shadow_config: entry.shadow_config,
+                    auto_rollback_policy: entry.auto_rollback_policy,
+                    hot_swaps: entry.hot_swaps,
+                    rollbacks: entry.rollbacks,
+                    auto_rollbacks: entry.auto_rollbacks,
+                    calls_total: c.map(|x| x.calls_total.load(Ordering::Relaxed)).unwrap_or(0),
+                    calls_ok: c.map(|x| x.calls_ok.load(Ordering::Relaxed)).unwrap_or(0),
+                    shadow_runs_total: c
+                        .map(|x| x.shadow_runs_total.load(Ordering::Relaxed))
+                        .unwrap_or(0),
+                    shadow_matched_total: c
+                        .map(|x| x.shadow_matched_total.load(Ordering::Relaxed))
+                        .unwrap_or(0),
+                    shadow_diff_total: c
+                        .map(|x| x.shadow_diff_total.load(Ordering::Relaxed))
+                        .unwrap_or(0),
+                    shadow_errors_total: c
+                        .map(|x| x.shadow_errors_total.load(Ordering::Relaxed))
+                        .unwrap_or(0),
+                }
+            })
+            .collect()
+    }
+
+    fn tenant_slots_and_counters(
         &self,
         tenant_id: &str,
-    ) -> Result<(Arc<ActiveSlot>, Arc<TenantCounters>), RegistryError> {
-        let slot = {
+    ) -> Result<(Arc<ActiveSlot>, Option<(Arc<ActiveSlot>, ShadowConfig)>, Arc<TenantCounters>), RegistryError>
+    {
+        let (slot, shadow_pair) = {
             let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
-            tenants
+            let entry = tenants
                 .get(tenant_id)
-                .and_then(|e| e.active.clone())
-                .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?
+                .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
+            let active = entry
+                .active
+                .clone()
+                .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
+            let shadow = entry.shadow.clone().map(|s| (s, entry.shadow_config));
+            (active, shadow)
         };
         let counters = {
             let counters = self.counters.read().unwrap_or_else(|e| e.into_inner());
             counters.get(tenant_id).cloned().unwrap_or_default()
         };
-        Ok((slot, counters))
+        Ok((slot, shadow_pair, counters))
     }
 
     pub fn invoke_json(
@@ -465,7 +758,7 @@ impl MultiTenantRuleRegistry {
         limits: &OperationLimits,
         service_limits: &ServiceLimits,
     ) -> Result<Result<MultiTenantInvokeSuccess, MultiTenantInvokeFailure>, RegistryError> {
-        let (slot, counters) = self.tenant_slot_and_counters(tenant_id)?;
+        let (slot, shadow_pair, counters) = self.tenant_slots_and_counters(tenant_id)?;
         // Note: `slot` holds an `Arc<Program>`. Even if another thread hot-swaps
         // or rolls back this tenant mid-flight, this invocation drains safely
         // on the snapshot it acquired at entry.
@@ -487,12 +780,36 @@ impl MultiTenantRuleRegistry {
             .invoke_json_bytes(&bound, args_json, limits, service_limits)
         {
             Ok(invocation) => {
-                let audit = self.record_success(&slot, &counters, function_name, &invocation);
+                let shadow = if let Some((shadow_slot, shadow_cfg)) = shadow_pair {
+                    let sample_idx = counters.shadow_sample_seq.fetch_add(1, Ordering::Relaxed);
+                    if shadow_cfg.sample_percent > 0
+                        && (sample_idx % 100) < u64::from(shadow_cfg.sample_percent)
+                    {
+                        Some(self.execute_shadow(
+                            &slot,
+                            &shadow_slot,
+                            shadow_cfg,
+                            &counters,
+                            function_name,
+                            args_json,
+                            &invocation,
+                            limits,
+                            service_limits,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let audit =
+                    self.record_success(&slot, &counters, function_name, &invocation, shadow.clone());
                 Ok(Ok(MultiTenantInvokeSuccess {
                     rule_version: slot.rule_version.clone(),
                     bundle_sha256: slot.program.sha256().to_owned(),
                     invocation,
                     audit,
+                    shadow,
                 }))
             }
             Err(error) => {
@@ -505,6 +822,106 @@ impl MultiTenantRuleRegistry {
                 }))
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_shadow(
+        &self,
+        active_slot: &Arc<ActiveSlot>,
+        shadow_slot: &Arc<ActiveSlot>,
+        shadow_cfg: ShadowConfig,
+        counters: &TenantCounters,
+        function_name: &str,
+        args_json: &[u8],
+        active_inv: &MeasuredInvocation<Value>,
+        base_limits: &OperationLimits,
+        service_limits: &ServiceLimits,
+    ) -> ShadowComparison {
+        counters.shadow_runs_total.fetch_add(1, Ordering::Relaxed);
+        let active_instructions = active_inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
+        let active_total_us = active_inv.timings.total_us;
+        let shadow_limits = build_shadow_limits(base_limits, shadow_cfg);
+
+        let shadow_outcome_res = match shadow_slot.program.bind_any(function_name) {
+            Ok(bound) => shadow_slot
+                .program
+                .invoke_json_bytes(&bound, args_json, &shadow_limits, service_limits),
+            Err(err) => Err(err),
+        };
+
+        let comparison = match shadow_outcome_res {
+            Ok(shadow_inv) => {
+                let shadow_instructions = shadow_inv
+                    .usage
+                    .execution
+                    .map(|e| e.instructions)
+                    .unwrap_or(0);
+                let shadow_total_us = shadow_inv.timings.total_us;
+                let diff_fields = diff_json_fields(&active_inv.value, &shadow_inv.value);
+                let matched = diff_fields.is_empty();
+                if matched {
+                    counters.shadow_matched_total.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    counters.shadow_diff_total.fetch_add(1, Ordering::Relaxed);
+                }
+                ShadowComparison {
+                    shadow_version: shadow_slot.rule_version.clone(),
+                    shadow_sha256: shadow_slot.program.sha256().to_owned(),
+                    outcome: "ok".into(),
+                    matched,
+                    diff_fields,
+                    shadow_value: Some(shadow_inv.value),
+                    shadow_error_code: None,
+                    shadow_instructions,
+                    instruction_delta: shadow_instructions as i64 - active_instructions as i64,
+                    shadow_total_us,
+                    duration_us_delta: shadow_total_us as i64 - active_total_us as i64,
+                }
+            }
+            Err(err) => {
+                counters.shadow_errors_total.fetch_add(1, Ordering::Relaxed);
+                counters.shadow_diff_total.fetch_add(1, Ordering::Relaxed);
+                let shadow_instructions = err.usage.execution.map(|e| e.instructions).unwrap_or(0);
+                ShadowComparison {
+                    shadow_version: shadow_slot.rule_version.clone(),
+                    shadow_sha256: shadow_slot.program.sha256().to_owned(),
+                    outcome: err.category().to_owned(),
+                    matched: false,
+                    diff_fields: vec!["$error".into()],
+                    shadow_value: None,
+                    shadow_error_code: Some(err.code()),
+                    shadow_instructions,
+                    instruction_delta: shadow_instructions as i64 - active_instructions as i64,
+                    shadow_total_us: 0,
+                    duration_us_delta: -(active_total_us as i64),
+                }
+            }
+        };
+
+        let parsed_args = serde_json::from_slice::<Value>(args_json).unwrap_or(Value::Null);
+        let diff_event = ShadowDiffEvent {
+            seq: self.next_shadow_seq.fetch_add(1, Ordering::Relaxed),
+            timestamp_unix_ms: now_unix_ms(),
+            tenant_id: active_slot.tenant_id.clone(),
+            function_name: function_name.to_owned(),
+            active_version: active_slot.rule_version.clone(),
+            active_sha256: active_slot.program.sha256().to_owned(),
+            shadow_version: comparison.shadow_version.clone(),
+            shadow_sha256: comparison.shadow_sha256.clone(),
+            matched: comparison.matched,
+            diff_fields: comparison.diff_fields.clone(),
+            args: parsed_args,
+            active_value: Some(active_inv.value.clone()),
+            shadow_value: comparison.shadow_value.clone(),
+            shadow_outcome: comparison.outcome.clone(),
+            shadow_error_code: comparison.shadow_error_code.clone(),
+            active_instructions,
+            shadow_instructions: comparison.shadow_instructions,
+            active_total_us,
+            shadow_total_us: comparison.shadow_total_us,
+        };
+        self.push_shadow_diff(diff_event);
+        comparison
     }
 
     fn maybe_auto_rollback(&self, failing_slot: &Arc<ActiveSlot>, category: &str) -> Option<String> {
@@ -551,6 +968,7 @@ impl MultiTenantRuleRegistry {
         counters: &TenantCounters,
         function_name: &str,
         inv: &MeasuredInvocation<Value>,
+        shadow: Option<ShadowComparison>,
     ) -> AuditEvent {
         slot.consecutive_failures.store(0, Ordering::Relaxed);
         let instructions = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
@@ -582,6 +1000,7 @@ impl MultiTenantRuleRegistry {
             run_us: inv.timings.run_us,
             output_us: inv.timings.output_us,
             total_us: inv.timings.total_us,
+            shadow,
         };
         self.push_audit(event.clone());
         event
@@ -635,9 +1054,36 @@ impl MultiTenantRuleRegistry {
             run_us: 0,
             output_us: 0,
             total_us: 0,
+            shadow: None,
         };
         self.push_audit(event.clone());
         event
+    }
+
+    fn push_shadow_diff(&self, event: ShadowDiffEvent) {
+        let mut diffs = self.shadow_diffs.write().unwrap_or_else(|e| e.into_inner());
+        while diffs.len() >= self.max_shadow_diffs {
+            diffs.pop_front();
+        }
+        diffs.push_back(event);
+    }
+
+    pub fn recent_shadow_diffs(
+        &self,
+        tenant_id: Option<&str>,
+        only_mismatches: bool,
+        limit: usize,
+    ) -> Vec<ShadowDiffEvent> {
+        let diffs = self.shadow_diffs.read().unwrap_or_else(|e| e.into_inner());
+        let filtered: Vec<ShadowDiffEvent> = diffs
+            .iter()
+            .filter(|e| tenant_id.is_none_or(|t| e.tenant_id == t))
+            .filter(|e| !only_mismatches || !e.matched)
+            .cloned()
+            .collect();
+        let len = filtered.len();
+        let take = limit.min(len);
+        filtered.into_iter().skip(len - take).collect()
     }
 
     fn push_audit(&self, event: AuditEvent) {
@@ -720,7 +1166,103 @@ impl MultiTenantRuleRegistry {
                 entry.auto_rollbacks
             ));
         }
+        out.push_str("# HELP qi_shadow_runs_total Total shadow dual-run evaluations per tenant\n");
+        out.push_str("# TYPE qi_shadow_runs_total counter\n");
+        for (tenant, c) in counters.iter() {
+            let t = escape_prom_label(tenant);
+            out.push_str(&format!(
+                "qi_shadow_runs_total{{tenant=\"{t}\"}} {}\n",
+                c.shadow_runs_total.load(Ordering::Relaxed)
+            ));
+        }
+        out.push_str("# HELP qi_shadow_matched_total Shadow evaluations matching active output per tenant\n");
+        out.push_str("# TYPE qi_shadow_matched_total counter\n");
+        for (tenant, c) in counters.iter() {
+            let t = escape_prom_label(tenant);
+            out.push_str(&format!(
+                "qi_shadow_matched_total{{tenant=\"{t}\"}} {}\n",
+                c.shadow_matched_total.load(Ordering::Relaxed)
+            ));
+        }
+        out.push_str("# HELP qi_shadow_diff_total Shadow evaluations differing from active output (including shadow errors) per tenant\n");
+        out.push_str("# TYPE qi_shadow_diff_total counter\n");
+        for (tenant, c) in counters.iter() {
+            let t = escape_prom_label(tenant);
+            out.push_str(&format!(
+                "qi_shadow_diff_total{{tenant=\"{t}\"}} {}\n",
+                c.shadow_diff_total.load(Ordering::Relaxed)
+            ));
+        }
+        out.push_str("# HELP qi_shadow_errors_total Shadow evaluations aborted by limit/error without affecting active traffic\n");
+        out.push_str("# TYPE qi_shadow_errors_total counter\n");
+        for (tenant, c) in counters.iter() {
+            let t = escape_prom_label(tenant);
+            out.push_str(&format!(
+                "qi_shadow_errors_total{{tenant=\"{t}\"}} {}\n",
+                c.shadow_errors_total.load(Ordering::Relaxed)
+            ));
+        }
         out
+    }
+}
+
+fn parse_envelope_sources(payload_utf8: &str) -> Result<Vec<QiSourceFile>, RegistryError> {
+    if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(payload_utf8) {
+        parsed
+            .into_iter()
+            .map(|item| {
+                Ok(QiSourceFile {
+                    name: item["name"]
+                        .as_str()
+                        .ok_or_else(|| RegistryError::SignatureRejected("missing source name".into()))?
+                        .to_owned(),
+                    text: item["text"]
+                        .as_str()
+                        .ok_or_else(|| RegistryError::SignatureRejected("missing source text".into()))?
+                        .to_owned(),
+                })
+            })
+            .collect()
+    } else {
+        Ok(vec![QiSourceFile {
+            name: "src/main.qi".into(),
+            text: payload_utf8.to_owned(),
+        }])
+    }
+}
+
+fn build_shadow_limits(base: &OperationLimits, cfg: ShadowConfig) -> OperationLimits {
+    let mut shadow = base.clone();
+    shadow.execution.execution.cancellation = lyi_vm::CancellationToken::default();
+    if let Some(max_ins) = cfg.max_instructions {
+        shadow.execution.execution.max_instructions =
+            shadow.execution.execution.max_instructions.min(max_ins);
+    }
+    if let Some(ms) = cfg.timeout_ms {
+        shadow.execution.execution.deadline = Some(Instant::now() + Duration::from_millis(ms));
+    }
+    shadow
+}
+
+fn diff_json_fields(active: &Value, shadow: &Value) -> Vec<String> {
+    if active == shadow {
+        return Vec::new();
+    }
+    match (active, shadow) {
+        (Value::Object(a), Value::Object(b)) => {
+            let mut keys = BTreeSet::new();
+            for k in a.keys() {
+                keys.insert(k.as_str());
+            }
+            for k in b.keys() {
+                keys.insert(k.as_str());
+            }
+            keys.into_iter()
+                .filter(|k| a.get(*k) != b.get(*k))
+                .map(str::to_owned)
+                .collect()
+        }
+        _ => vec!["$".to_owned()],
     }
 }
 

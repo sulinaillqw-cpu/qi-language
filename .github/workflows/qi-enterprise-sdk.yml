@@ -86,11 +86,12 @@ jobs:
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |
           cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --locked
-      - name: Verify qi_std, Python, Node N-API, Java JNI, Go cgo, MCP Proxy, and VS Code tests
+      - name: Verify qi_std, Python, Node N-API, Java JNI, Go cgo + Gateway, MCP Gateways, Policy Pack, Wheel, and VS Code tests
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |
           set -euo pipefail
           (cd libraries/qi_std && ../../target/release/qi test)
+          ./target/release/qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
           python3 sdk/python/test_qi_runtime.py
           node sdk/node/test_qi_runtime.mjs
           mkdir -p sdk/java/out
@@ -102,7 +103,15 @@ jobs:
             export CGO_LDFLAGS="-L$(pwd)/../../../target/release -lqi_runtime_capi -Wl,-rpath,$(pwd)/../../../target/release"
             go test -v ./...
           )
+          (
+            cd examples/go_crm_cmdb_gateway
+            export LD_LIBRARY_PATH="$(pwd)/../../target/release:${LD_LIBRARY_PATH:-}"
+            export CGO_LDFLAGS="-L$(pwd)/../../target/release -lqi_runtime_capi -Wl,-rpath,$(pwd)/../../target/release"
+            go test -v ./...
+          )
           node examples/mcp_guardrail_proxy/test_mcp_proxy.mjs
+          node examples/mcp_guardrail_proxy/test_mcp_http_gateway.mjs
+          python3 scripts/stage-release-archive.py --version 0.4.0-preview --target linux-x64 --package-sdks --verify-wheel
           QI_TEST_BIN="$(pwd)/target/release/qi" node --test editors/vscode-qi/test/protocol.test.cjs editors/vscode-qi/test/commands.test.cjs
 
   macos-enterprise:
@@ -137,16 +146,19 @@ jobs:
             fi
           fi
           go version
-      - name: Build release CLI and native libraries (.dylib)
+      - name: Build release CLI, native libraries (.dylib), and Apple inspection bridge
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |
-          cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --locked
+          set -euo pipefail
+          cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi -p qi_inspection_apple --locked
           install_name_tool -id @rpath/libqi_runtime_capi.dylib target/release/libqi_runtime_capi.dylib
-      - name: Verify qi_std, Python, Node N-API, Go cgo, and MCP Proxy
+          install_name_tool -id @rpath/libqi_inspection_apple.dylib target/release/libqi_inspection_apple.dylib
+      - name: Verify qi_std, Python, Node N-API, Go cgo + Gateway, MCP Gateways, Policy Pack, Wheel, and macOS Swift/XCFramework
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |
           set -euo pipefail
           (cd libraries/qi_std && ../../target/release/qi test)
+          ./target/release/qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
           python3 sdk/python/test_qi_runtime.py
           node sdk/node/test_qi_runtime.mjs
           (
@@ -155,4 +167,23 @@ jobs:
             export CGO_LDFLAGS="-L$(pwd)/../../../target/release -lqi_runtime_capi -Wl,-rpath,$(pwd)/../../../target/release"
             go test -v ./...
           )
+          (
+            cd examples/go_crm_cmdb_gateway
+            export DYLD_LIBRARY_PATH="$(pwd)/../../target/release:${DYLD_LIBRARY_PATH:-}"
+            export CGO_LDFLAGS="-L$(pwd)/../../target/release -lqi_runtime_capi -Wl,-rpath,$(pwd)/../../target/release"
+            go test -v ./...
+          )
           node examples/mcp_guardrail_proxy/test_mcp_proxy.mjs
+          node examples/mcp_guardrail_proxy/test_mcp_http_gateway.mjs
+          python3 scripts/stage-release-archive.py --version 0.4.0-preview --target macos-arm64 --package-sdks --verify-wheel
+          (
+            cd platforms/inspection-apple
+            swift test -Xlinker -L"$(pwd)/../../target/release" -Xlinker -rpath -Xlinker "$(pwd)/../../target/release"
+          )
+          rm -rf target/apple-xcframework
+          mkdir -p target/apple-xcframework
+          xcodebuild -create-xcframework \
+            -library target/release/libqi_inspection_apple.a \
+            -headers crates/qi_inspection_apple/include \
+            -output target/apple-xcframework/QiInspectionApple-macOS.xcframework
+          test -f target/apple-xcframework/QiInspectionApple-macOS.xcframework/Info.plist

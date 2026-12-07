@@ -15,7 +15,7 @@ use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
     governance::{
         format_host_error_json, format_invocation_success_json, sign_rule_envelope,
-        AutoRollbackPolicy, MultiTenantRuleRegistry, SignedRuleEnvelope,
+        AutoRollbackPolicy, MultiTenantRuleRegistry, ShadowConfig, SignedRuleEnvelope,
     },
     schema_json::describe_type,
     services::ServiceLimits,
@@ -578,6 +578,29 @@ pub mod api {
             }
         };
         let mode = req.get("mode").and_then(Value::as_str).unwrap_or("sources");
+        let slot = req.get("slot").and_then(Value::as_str).unwrap_or("active");
+        if slot != "active" && slot != "shadow" {
+            return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "InvalidSlot", "message": format!("unsupported slot `{slot}` (expected `active` or `shadow`)")});
+        }
+        let is_shadow = slot == "shadow";
+
+        if mode == "promote_shadow" {
+            let Some(tenant) = req.get("tenant_id").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
+                return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "MissingTenant", "message": "missing tenant_id"});
+            };
+            return match reg.promote_shadow(tenant) {
+                Ok(info) => json!({"ok": true, "deployment": info}),
+                Err(err) => json!({"ok": false, "outcome": "deploy_rejected", "stage": "deploy", "code": "PromoteShadowFailed", "message": err.to_string()}),
+            };
+        }
+        if mode == "clear_shadow" {
+            let Some(tenant) = req.get("tenant_id").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
+                return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "MissingTenant", "message": "missing tenant_id"});
+            };
+            let cleared = reg.clear_shadow(tenant);
+            return json!({"ok": true, "tenant_id": tenant, "cleared": cleared});
+        }
+
         let deploy_res = match mode {
             "signed_artifact" => {
                 let envelope: SignedRuleEnvelope = match serde_json::from_value(req["envelope"].clone()) {
@@ -593,7 +616,11 @@ pub mod api {
                         return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "InvalidPublicKey", "message": msg})
                     }
                 };
-                reg.deploy_signed_artifact(&envelope, &pub_bytes)
+                if is_shadow {
+                    reg.deploy_shadow_signed_artifact(&envelope, &pub_bytes)
+                } else {
+                    reg.deploy_signed_artifact(&envelope, &pub_bytes)
+                }
             }
             "artifact_hex" => {
                 let tenant = match req["tenant_id"].as_str() {
@@ -610,7 +637,11 @@ pub mod api {
                         return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "InvalidArtifactHex", "message": msg})
                     }
                 };
-                reg.deploy_artifact(tenant, version, &bytes)
+                if is_shadow {
+                    reg.deploy_shadow_artifact(tenant, version, &bytes)
+                } else {
+                    reg.deploy_artifact(tenant, version, &bytes)
+                }
             }
             "signed_sources" => {
                 let envelope: SignedRuleEnvelope = match serde_json::from_value(req["envelope"].clone()) {
@@ -626,7 +657,11 @@ pub mod api {
                         return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "InvalidPublicKey", "message": msg})
                     }
                 };
-                reg.deploy_signed_sources(&envelope, &pub_bytes, std_mode)
+                if is_shadow {
+                    reg.deploy_shadow_signed_sources(&envelope, &pub_bytes, std_mode)
+                } else {
+                    reg.deploy_signed_sources(&envelope, &pub_bytes, std_mode)
+                }
             }
             "sources" => {
                 let tenant = match req["tenant_id"].as_str() {
@@ -651,14 +686,18 @@ pub mod api {
                 } else {
                     return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "MissingSource", "message": "deploy requires source or files"});
                 };
-                reg.deploy_sources(tenant, version, &files, std_mode)
+                if is_shadow {
+                    reg.deploy_shadow_sources(tenant, version, &files, std_mode)
+                } else {
+                    reg.deploy_sources(tenant, version, &files, std_mode)
+                }
             }
             other => {
                 return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "UnsupportedMode", "message": format!("unsupported deploy mode `{other}`")})
             }
         };
         match deploy_res {
-            Ok(info) => json!({"ok": true, "deployment": info}),
+            Ok(info) => json!({"ok": true, "slot": slot, "deployment": info}),
             Err(err) => json!({"ok": false, "outcome": "deploy_rejected", "stage": "deploy", "code": "DeployRejected", "message": err.to_string()}),
         }
     }
@@ -679,22 +718,43 @@ pub mod api {
         let Some(tenant) = req.get("tenant_id").and_then(Value::as_str) else {
             return json!({"ok": false, "outcome": "invalid_input", "stage": "policy", "code": "MissingTenant", "message": "missing tenant_id"});
         };
-        let policy = AutoRollbackPolicy {
-            max_consecutive_failures: req
-                .get("max_consecutive_failures")
+        let mut resp = json!({"ok": true, "tenant_id": tenant});
+        let has_rollback_fields = req.get("max_consecutive_failures").is_some()
+            || req.get("rollback_on_limit_exceeded").is_some()
+            || req.get("rollback_on_source_failure").is_some();
+        if has_rollback_fields || req.get("shadow").is_none() {
+            let policy = AutoRollbackPolicy {
+                max_consecutive_failures: req
+                    .get("max_consecutive_failures")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                rollback_on_limit_exceeded: req
+                    .get("rollback_on_limit_exceeded")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                rollback_on_source_failure: req
+                    .get("rollback_on_source_failure")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            };
+            reg.set_auto_rollback(tenant, policy);
+            resp["auto_rollback"] = serde_json::to_value(policy).unwrap_or(Value::Null);
+        }
+        if let Some(shadow_obj) = req.get("shadow").and_then(Value::as_object) {
+            let sample = shadow_obj
+                .get("sample_percent")
                 .and_then(Value::as_u64)
-                .unwrap_or(0),
-            rollback_on_limit_exceeded: req
-                .get("rollback_on_limit_exceeded")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            rollback_on_source_failure: req
-                .get("rollback_on_source_failure")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-        };
-        reg.set_auto_rollback(tenant, policy);
-        json!({"ok": true, "tenant_id": tenant, "auto_rollback": policy})
+                .unwrap_or(100)
+                .min(100) as u8;
+            let cfg = ShadowConfig {
+                sample_percent: sample,
+                max_instructions: shadow_obj.get("max_instructions").and_then(Value::as_u64),
+                timeout_ms: shadow_obj.get("timeout_ms").and_then(Value::as_u64),
+            };
+            reg.set_shadow_config(tenant, cfg);
+            resp["shadow"] = serde_json::to_value(cfg).unwrap_or(Value::Null);
+        }
+        resp
     }
 
     pub fn registry_rollback(reg_handle: i64, tenant_id: &str) -> Value {
@@ -749,6 +809,9 @@ pub mod api {
                 v["rule_version"] = Value::String(success.rule_version);
                 v["bundle_sha256"] = Value::String(success.bundle_sha256);
                 v["audit"] = serde_json::to_value(success.audit).unwrap_or(Value::Null);
+                if let Some(shadow) = success.shadow {
+                    v["shadow"] = serde_json::to_value(shadow).unwrap_or(Value::Null);
+                }
                 v
             }
             Ok(Err(failure)) => {
@@ -773,7 +836,11 @@ pub mod api {
 
     pub fn registry_audits(reg_handle: i64, limit: usize) -> Value {
         match state().registries.get(reg_handle) {
-            Ok(reg) => json!({"ok": true, "audits": reg.recent_audits(limit)}),
+            Ok(reg) => json!({
+                "ok": true,
+                "audits": reg.recent_audits(limit),
+                "shadow_diffs": reg.recent_shadow_diffs(None, false, limit),
+            }),
             Err(msg) => json!({"ok": false, "outcome": "invalid_handle", "code": "InvalidRegistryHandle", "message": msg}),
         }
     }
@@ -1401,6 +1468,120 @@ fun main() {}
                 assert_eq!(qi_runtime_function_free(f), 0);
                 assert_eq!(qi_runtime_program_free(p), 0);
             }
+            assert_eq!(qi_runtime_live_handle_count(), base_handles);
+        }
+    }
+
+    #[test]
+    fn c_abi_shadow_dual_run_diff_isolation_and_promote() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let base_handles = qi_runtime_live_handle_count();
+        unsafe {
+            let reg = qi_runtime_registry_create();
+            assert!(reg > 0);
+
+            let v1 = r#"
+                struct Decision {
+                    allow: Bool
+                    price: Int
+                }
+                fun eval(x: Int) -> Decision { return Decision(allow: true, price: x * 10) }
+                fun main() {}
+            "#;
+            let v2 = r#"
+                struct Decision {
+                    allow: Bool
+                    price: Int
+                }
+                fun eval(x: Int) -> Decision { return Decision(allow: x < 50, price: x * 9) }
+                fun main() {}
+            "#;
+            let bad_shadow = r#"
+                struct Decision {
+                    allow: Bool
+                    price: Int
+                }
+                fun eval(x: Int) -> Decision {
+                    let i = 0
+                    while true { i = i + 1 }
+                    return Decision(allow: false, price: x)
+                }
+                fun main() {}
+            "#;
+
+            // Deploy active v1
+            let dep_v1 = serde_json::to_vec(&json!({
+                "mode": "sources", "tenant_id": "t1", "rule_version": "v1", "source": v1
+            })).unwrap();
+            assert_eq!(take_json(qi_runtime_registry_deploy(reg, dep_v1.as_ptr(), dep_v1.len()))["ok"], true);
+
+            // Deploy shadow v2
+            let dep_v2 = serde_json::to_vec(&json!({
+                "mode": "sources", "slot": "shadow", "tenant_id": "t1", "rule_version": "v2-shadow", "source": v2
+            })).unwrap();
+            let d2 = take_json(qi_runtime_registry_deploy(reg, dep_v2.as_ptr(), dep_v2.len()));
+            assert_eq!(d2["ok"], true);
+            assert_eq!(d2["slot"], "shadow");
+            assert_eq!(d2["deployment"]["has_shadow"], true);
+
+            // Invoke with x=60 -> active returns allow=true,price=600; shadow detects diff on ["allow", "price"]
+            let inv_req = serde_json::to_vec(&json!({
+                "tenant_id": "t1", "function": "eval", "args": [60]
+            })).unwrap();
+            let r1 = take_json(qi_runtime_registry_invoke(reg, inv_req.as_ptr(), inv_req.len(), 0));
+            assert_eq!(r1["ok"], true);
+            assert_eq!(r1["value"]["allow"], true);
+            assert_eq!(r1["value"]["price"], 600);
+            assert_eq!(r1["shadow"]["matched"], false);
+            assert_eq!(r1["shadow"]["shadow_version"], "v2-shadow");
+            assert_eq!(r1["shadow"]["diff_fields"], json!(["allow", "price"]));
+            assert_eq!(r1["shadow"]["shadow_value"]["price"], 540);
+
+            // Deploy hostile infinite-loop shadow with tight isolated budget -> active STILL succeeds!
+            let pol = serde_json::to_vec(&json!({
+                "tenant_id": "t1",
+                "shadow": {"sample_percent": 100, "max_instructions": 5000, "timeout_ms": 50}
+            })).unwrap();
+            assert_eq!(take_json(qi_runtime_registry_set_policy(reg, pol.as_ptr(), pol.len()))["ok"], true);
+
+            let dep_bad = serde_json::to_vec(&json!({
+                "mode": "sources", "slot": "shadow", "tenant_id": "t1", "rule_version": "v3-bad", "source": bad_shadow
+            })).unwrap();
+            assert_eq!(take_json(qi_runtime_registry_deploy(reg, dep_bad.as_ptr(), dep_bad.len()))["ok"], true);
+
+            let r2 = take_json(qi_runtime_registry_invoke(reg, inv_req.as_ptr(), inv_req.len(), 0));
+            assert_eq!(r2["ok"], true, "hostile shadow must never fail active traffic");
+            assert_eq!(r2["value"]["price"], 600);
+            assert_eq!(r2["shadow"]["outcome"], "limit_exceeded");
+            assert_eq!(r2["shadow"]["matched"], false);
+
+            // Re-deploy healthy v2 shadow and promote atomically to active!
+            assert_eq!(take_json(qi_runtime_registry_deploy(reg, dep_v2.as_ptr(), dep_v2.len()))["ok"], true);
+            let promote = serde_json::to_vec(&json!({
+                "mode": "promote_shadow", "tenant_id": "t1"
+            })).unwrap();
+            let pr = take_json(qi_runtime_registry_deploy(reg, promote.as_ptr(), promote.len()));
+            assert_eq!(pr["ok"], true);
+            assert_eq!(pr["deployment"]["rule_version"], "v2-shadow");
+            assert_eq!(pr["deployment"]["has_previous"], true);
+            assert_eq!(pr["deployment"]["has_shadow"], false);
+
+            let r3 = take_json(qi_runtime_registry_invoke(reg, inv_req.as_ptr(), inv_req.len(), 0));
+            assert_eq!(r3["ok"], true);
+            assert_eq!(r3["value"]["allow"], false);
+            assert_eq!(r3["value"]["price"], 540);
+            assert!(r3.get("shadow").is_none());
+
+            let metrics = take_json(qi_runtime_registry_metrics(reg));
+            let prom = metrics["prometheus"].as_str().unwrap();
+            assert!(prom.contains("qi_shadow_runs_total{tenant=\"t1\"} 2"));
+            assert!(prom.contains("qi_shadow_diff_total{tenant=\"t1\"} 2"));
+            assert!(prom.contains("qi_shadow_errors_total{tenant=\"t1\"} 1"));
+
+            let audits = take_json(qi_runtime_registry_audits(reg, 20));
+            assert_eq!(audits["shadow_diffs"].as_array().unwrap().len(), 2);
+
+            assert_eq!(qi_runtime_registry_free(reg), 0);
             assert_eq!(qi_runtime_live_handle_count(), base_handles);
         }
     }

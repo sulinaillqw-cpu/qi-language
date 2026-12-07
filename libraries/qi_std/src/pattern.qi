@@ -1334,3 +1334,154 @@ fun full_matches(regex: String, text: String) -> MatchBoolResult {
         }
     }
 }
+
+// Precomputed reusable NFA with cached interior start closure and 128-entry ASCII
+// dispatch table so multi-input batches and policy packs skip repeated setup work.
+struct PreparedPattern {
+    pat: Pattern
+    start_mid: List<Int>
+    start_ascii: List<Int>
+    use_ascii: Bool
+    mid_matched: Bool
+}
+
+enum PreparedResult {
+    Ok(PreparedPattern)
+    Err(String)
+}
+
+struct PatternSet {
+    patterns: List<PreparedPattern>
+}
+
+enum PatternSetResult {
+    Ok(PatternSet)
+    Err(String)
+}
+
+fun prepare_compiled(pat: Pattern) -> PreparedPattern {
+    let nstates = list_length(pat.states)
+    let visited = init_visited(nstates)
+    let mid_init = add_state_closure(pat.states, pat.start, 1, 1000000, 1, List<Int>(), visited)
+    let start_mid = mid_init.active
+    let start_mid_len = list_length(start_mid)
+    let use_ascii = false
+    let start_ascii = List<Int>()
+    if start_mid_len > 0 {
+        if start_mid_len <= 24 {
+            use_ascii = true
+            start_ascii = build_start_ascii_table(pat, start_mid)
+        }
+    }
+    return PreparedPattern(
+        pat: pat,
+        start_mid: start_mid,
+        start_ascii: start_ascii,
+        use_ascii: use_ascii,
+        mid_matched: mid_init.matched
+    )
+}
+
+fun prepare(regex: String) -> PreparedResult {
+    match compile(regex) {
+        CompileResult::Err(msg) => {
+            return PreparedResult::Err(msg)
+        }
+        CompileResult::Ok(pat) => {
+            return PreparedResult::Ok(prepare_compiled(pat))
+        }
+    }
+}
+
+fun is_match_prepared(prep: PreparedPattern, text: String) -> Bool {
+    let pat = prep.pat
+    let nstates = list_length(pat.states)
+    let text_len = string_length(text)
+    let visited = init_visited(nstates)
+    let init0 = add_state_closure(pat.states, pat.start, 0, text_len, 1, List<Int>(), visited)
+    if init0.matched {
+        return true
+    }
+    if text_len == 0 {
+        return false
+    }
+    if prep.mid_matched {
+        return true
+    }
+    let start_mid = prep.start_mid
+    let start_mid_len = list_length(start_mid)
+    let start_ascii = prep.start_ascii
+    let use_ascii = prep.use_ascii
+    visited = init0.visited
+    let epoch = 1
+    let partial = init0.active
+    for pos in 0..text_len {
+        let ch = string_char_at(text, pos)
+        let plen = list_length(partial)
+        if pos > 0 {
+            if plen == 0 {
+                if start_mid_len == 0 {
+                    return false
+                }
+                if use_ascii {
+                    if ch < 128 {
+                        if list_get(start_ascii, ch) == -1 {
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        epoch = epoch + 1
+        let stepped = step_state_list(pat, partial, ch, pos + 1, text_len, epoch, List<Int>(), visited)
+        if stepped.matched {
+            return true
+        }
+        partial = stepped.active
+        visited = stepped.visited
+        if pos > 0 {
+            if start_mid_len > 0 {
+                let seeded = step_start_candidates(pat, start_mid, start_ascii, use_ascii, ch, pos + 1, text_len, epoch, partial, visited)
+                if seeded.matched {
+                    return true
+                }
+                partial = seeded.active
+                visited = seeded.visited
+            }
+        }
+    }
+    let end_check = add_state_closure(pat.states, pat.start, text_len, text_len, epoch + 1, List<Int>(), visited)
+    return end_check.matched
+}
+
+fun batch_is_match(prep: PreparedPattern, texts: List<String>) -> List<Bool> {
+    let out = List<Bool>()
+    for i in 0..list_length(texts) {
+        out = list_append(out, is_match_prepared(prep, list_get(texts, i)))
+    }
+    return out
+}
+
+fun compile_set(regexes: List<String>) -> PatternSetResult {
+    let compiled = List<PreparedPattern>()
+    for i in 0..list_length(regexes) {
+        match prepare(list_get(regexes, i)) {
+            PreparedResult::Err(msg) => {
+                return PatternSetResult::Err(msg)
+            }
+            PreparedResult::Ok(prep) => {
+                compiled = list_append(compiled, prep)
+            }
+        }
+    }
+    return PatternSetResult::Ok(PatternSet(patterns: compiled))
+}
+
+fun set_first_match_index(set: PatternSet, text: String) -> Int {
+    for i in 0..list_length(set.patterns) {
+        if is_match_prepared(list_get(set.patterns, i), text) {
+            return i
+        }
+    }
+    return -1
+}

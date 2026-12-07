@@ -71,15 +71,21 @@ export class Program {
 }
 
 export class RuleRegistry {
-  deploy(tenantId: string, ruleVersion: string, source: string, options?: { name?: string; includeStd?: "auto" | "all" | "none" }): DeploymentInfo;
-  deploySigned(envelope: SignedRuleEnvelope, trustedPublicKeyHex: string, options?: { includeStd?: "auto" | "all" | "none" }): DeploymentInfo;
-  deployArtifact(tenantId: string, ruleVersion: string, artifactBytes: Uint8Array): DeploymentInfo;
-  deploySignedArtifact(envelope: SignedRuleEnvelope, trustedPublicKeyHex: string): DeploymentInfo;
+  deploy(tenantId: string, ruleVersion: string, source: string, options?: { name?: string; includeStd?: "auto" | "all" | "none"; slot?: "active" | "shadow" }): DeploymentInfo;
+  deploySigned(envelope: SignedRuleEnvelope, trustedPublicKeyHex: string, options?: { includeStd?: "auto" | "all" | "none"; slot?: "active" | "shadow" }): DeploymentInfo;
+  deployArtifact(tenantId: string, ruleVersion: string, artifactBytes: Uint8Array, options?: { slot?: "active" | "shadow" }): DeploymentInfo;
+  deploySignedArtifact(envelope: SignedRuleEnvelope, trustedPublicKeyHex: string, options?: { slot?: "active" | "shadow" }): DeploymentInfo;
+  deployShadow(tenantId: string, ruleVersion: string, source: string, options?: { name?: string; includeStd?: "auto" | "all" | "none" }): DeploymentInfo;
+  deployShadowSignedArtifact(envelope: SignedRuleEnvelope, trustedPublicKeyHex: string): DeploymentInfo;
+  setShadowConfig(tenantId: string, options?: { samplePercent?: number; maxInstructions?: number; timeoutMs?: number }): Record<string, unknown>;
+  promoteShadow(tenantId: string): DeploymentInfo;
+  clearShadow(tenantId: string): boolean;
   setAutoRollback(tenantId: string, options?: { maxConsecutiveFailures?: number; rollbackOnLimitExceeded?: boolean; rollbackOnSourceFailure?: boolean }): Record<string, unknown>;
   rollback(tenantId: string): DeploymentInfo;
   invoke<T = unknown>(tenantId: string, fnName: string, args?: unknown, options?: InvokeOptions): InvocationResult<T>;
   prometheusMetrics(): string;
   recentAudits(limit?: number): Array<Record<string, unknown>>;
+  recentShadowDiffs(limit?: number): Array<Record<string, unknown>>;
   close(): void;
 }
 

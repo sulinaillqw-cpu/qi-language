@@ -131,6 +131,43 @@ try {
   assert.equal(recovered.allow, true);
   assert.equal(recovered.policy_version, "guardrail-v1");
   assert.ok(guard.registry.prometheusMetrics().includes('qi_rule_auto_rollbacks_total{tenant="mcp-node"} 1'));
+
+  // Shadow Dual-Run over N-API: run v2 in shadow against active v1 without blocking live call
+  const v2Src = fs.readFileSync(path.join(repoRoot, "examples", "python_ai_agent_guardrail", "policy_v2.qi"), "utf8");
+  const v2Art = rt.compileToArtifact(v2Src, { name: "policy_v2.qi" });
+  const v2Env = rt.signArtifact(keys.privatePkcs8Hex, "mcp-node", "guardrail-v2-shadow", v2Art);
+  guard.registry.deployShadowSignedArtifact(v2Env, keys.publicKeyHex);
+  guard.registry.setShadowConfig("mcp-node", { samplePercent: 100, maxInstructions: 500_000, timeoutMs: 250 });
+  const shadowCheck = guard.registry.invoke("mcp-node", "check_tool_call", [{
+    tool: "approve_spend",
+    target: "",
+    payload: "",
+    amount_usd: "1250.00",
+    quantity: 2,
+    ticket_id: "",
+    now_utc: "2026-12-07T02:00:00Z",
+    expires_utc: "2026-12-08T00:00:00Z",
+    classification: "internal",
+  }], { timeoutMs: 250, maxInstructions: 500_000 });
+  assert.equal(shadowCheck.value.allow, true);
+  assert.equal(shadowCheck.shadow.matched, false);
+  assert.equal(shadowCheck.shadow.shadow_value.allow, false);
+  assert.ok(shadowCheck.shadow.diff_fields.includes("allow"));
+  assert.ok(guard.registry.recentShadowDiffs(5).length >= 1);
+  guard.registry.promoteShadow("mcp-node");
+  const afterPromote = guard.registry.invoke("mcp-node", "check_tool_call", [{
+    tool: "approve_spend",
+    target: "",
+    payload: "",
+    amount_usd: "1250.00",
+    quantity: 2,
+    ticket_id: "",
+    now_utc: "2026-12-07T02:00:00Z",
+    expires_utc: "2026-12-08T00:00:00Z",
+    classification: "internal",
+  }], { timeoutMs: 250, maxInstructions: 500_000 });
+  assert.equal(afterPromote.value.allow, false);
+  assert.equal(afterPromote.value.rule_id, "FIN-V2-005");
 } finally {
   guard.close();
 }

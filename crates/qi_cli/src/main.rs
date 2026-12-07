@@ -30,6 +30,7 @@ mod commands;
 mod debug_adapter;
 mod dependencies;
 mod formatter;
+mod hub;
 mod language_server;
 mod project;
 mod release;
@@ -86,6 +87,7 @@ fn help_text() -> String {
         "    qi cartridge keygen --private FILE --public FILE [--force] [--json]\n",
         "    qi cartridge sign --tenant ID --version V --sign-key FILE --out FILE [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--force] [--json]\n",
         "    qi cartridge verify --envelope FILE --public-key FILE|HEX [--json]\n",
+        "    qi hub serve --public-key FILE|HEX [--bind ADDR] [--dir DIR] [--max-requests N]  Run signed cartridge control plane\n",
         "    qi fmt [--check]       Normalize indentation while preserving tokens\n",
         "    qi pack [--out DIR]    Create a new standalone runtime package\n",
         "    qi check --json        Emit editor-friendly structured diagnostics\n",
@@ -196,6 +198,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command, action, rest @ ..] if command == "cartridge" => {
             cartridge::dispatch(action, rest)
         }
+        [command, action, rest @ ..] if command == "hub" => hub::dispatch(action, rest),
         [command, action, rest @ ..] if command == "release" => {
             release::dispatch_release(action, rest)
         }

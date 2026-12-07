@@ -14,14 +14,19 @@ function resolveAddonPath(explicitPath) {
   if (explicitPath) return explicitPath;
   const envPath = process.env.QI_RUNTIME_NAPI_LIB;
   if (envPath && fs.existsSync(envPath)) return envPath;
+  const bundledCandidates = [
+    path.join(__dirname, "native", "qi_runtime_napi.node"),
+    path.join(__dirname, "qi_runtime_napi.node"),
+  ];
+  for (const candidate of bundledCandidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
   const repoRoot = path.resolve(__dirname, "..", "..");
   const fileName = defaultAddonFile();
   for (const profile of ["release", "debug"]) {
     const candidate = path.join(repoRoot, "target", profile, fileName);
     if (fs.existsSync(candidate)) return candidate;
   }
-  const localNode = path.join(__dirname, "qi_runtime_napi.node");
-  if (fs.existsSync(localNode)) return localNode;
   throw new Error(
     `Cannot locate ${fileName}. Build with \`cargo build --release -p qi_runtime_napi --offline\` or set QI_RUNTIME_NAPI_LIB.`
   );
@@ -173,6 +178,7 @@ export class RuleRegistry {
         this._handle,
         toBuf({
           mode: "sources",
+          slot: options.slot ?? "active",
           tenant_id: tenantId,
           rule_version: ruleVersion,
           name: options.name ?? "src/main.qi",
@@ -190,6 +196,7 @@ export class RuleRegistry {
         this._handle,
         toBuf({
           mode: "signed_sources",
+          slot: options.slot ?? "active",
           envelope,
           trusted_public_key_hex: trustedPublicKeyHex,
           include_std: options.includeStd ?? "auto",
@@ -199,12 +206,13 @@ export class RuleRegistry {
     if (!res.ok) throw new QiRuntimeError(res);
     return res.deployment;
   }
-  deployArtifact(tenantId, ruleVersion, artifactBytes) {
+  deployArtifact(tenantId, ruleVersion, artifactBytes, options = {}) {
     const res = fromJsonBuf(
       this._addon.registryDeploy(
         this._handle,
         toBuf({
           mode: "artifact_hex",
+          slot: options.slot ?? "active",
           tenant_id: tenantId,
           rule_version: ruleVersion,
           artifact_hex: Buffer.from(artifactBytes).toString("hex"),
@@ -214,12 +222,13 @@ export class RuleRegistry {
     if (!res.ok) throw new QiRuntimeError(res);
     return res.deployment;
   }
-  deploySignedArtifact(envelope, trustedPublicKeyHex) {
+  deploySignedArtifact(envelope, trustedPublicKeyHex, options = {}) {
     const res = fromJsonBuf(
       this._addon.registryDeploy(
         this._handle,
         toBuf({
           mode: "signed_artifact",
+          slot: options.slot ?? "active",
           envelope,
           trusted_public_key_hex: trustedPublicKeyHex,
         })
@@ -227,6 +236,36 @@ export class RuleRegistry {
     );
     if (!res.ok) throw new QiRuntimeError(res);
     return res.deployment;
+  }
+  deployShadow(tenantId, ruleVersion, source, options = {}) {
+    return this.deploy(tenantId, ruleVersion, source, { ...options, slot: "shadow" });
+  }
+  deployShadowSignedArtifact(envelope, trustedPublicKeyHex) {
+    return this.deploySignedArtifact(envelope, trustedPublicKeyHex, { slot: "shadow" });
+  }
+  setShadowConfig(tenantId, options = {}) {
+    const shadow = { sample_percent: options.samplePercent ?? 100 };
+    if (options.maxInstructions !== undefined) shadow.max_instructions = options.maxInstructions;
+    if (options.timeoutMs !== undefined) shadow.timeout_ms = options.timeoutMs;
+    const res = fromJsonBuf(
+      this._addon.registrySetPolicy(this._handle, toBuf({ tenant_id: tenantId, shadow }))
+    );
+    if (!res.ok) throw new QiRuntimeError(res);
+    return res;
+  }
+  promoteShadow(tenantId) {
+    const res = fromJsonBuf(
+      this._addon.registryDeploy(this._handle, toBuf({ mode: "promote_shadow", tenant_id: tenantId }))
+    );
+    if (!res.ok) throw new QiRuntimeError(res);
+    return res.deployment;
+  }
+  clearShadow(tenantId) {
+    const res = fromJsonBuf(
+      this._addon.registryDeploy(this._handle, toBuf({ mode: "clear_shadow", tenant_id: tenantId }))
+    );
+    if (!res.ok) throw new QiRuntimeError(res);
+    return Boolean(res.cleared);
   }
   setAutoRollback(tenantId, options = {}) {
     const res = fromJsonBuf(
@@ -272,6 +311,11 @@ export class RuleRegistry {
     const res = fromJsonBuf(this._addon.registryAudits(this._handle, limit >>> 0));
     if (!res.ok) throw new QiRuntimeError(res);
     return res.audits ?? [];
+  }
+  recentShadowDiffs(limit = 50) {
+    const res = fromJsonBuf(this._addon.registryAudits(this._handle, limit >>> 0));
+    if (!res.ok) throw new QiRuntimeError(res);
+    return res.shadow_diffs ?? [];
   }
   close() {
     if (this._handle > 0n) {

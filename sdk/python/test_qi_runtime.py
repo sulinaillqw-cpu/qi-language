@@ -123,6 +123,18 @@ def main() -> None:
         assert reg.invoke("t1", "tax", [100])["value"] == 105
         assert 'qi_rule_rollbacks_total{tenant="t1"} 1' in reg.prometheus_metrics()
 
+        # 3b. Shadow Dual-Run: mirror v2 against active v1, verify diff & promote atomically
+        reg.deploy_shadow("t1", "v2-shadow", "fun tax(x: Int) -> Int { return x + 12 }\nfun main() {}")
+        reg.set_shadow_config("t1", sample_percent=100, max_instructions=50_000, timeout_ms=50)
+        sh_res = reg.invoke("t1", "tax", [100])
+        assert sh_res["value"] == 105  # active stays authoritative
+        assert sh_res["shadow"]["matched"] is False
+        assert sh_res["shadow"]["shadow_value"] == 112
+        assert 'qi_shadow_diff_total{tenant="t1"} 1' in reg.prometheus_metrics()
+        assert len(reg.recent_shadow_diffs(10)) == 1
+        reg.promote_shadow("t1")
+        assert reg.invoke("t1", "tax", [100])["value"] == 112
+
     # 4. Zero handle-leak & memory-growth check across 200 cycles
     gc.collect()
     tracemalloc.start()

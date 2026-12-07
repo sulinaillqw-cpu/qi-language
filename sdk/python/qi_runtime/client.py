@@ -56,11 +56,16 @@ def _find_library(explicit_path: Optional[str] = None) -> str:
     if env_path and os.path.exists(env_path):
         return env_path
     name = _default_lib_name()
-    repo_root = Path(__file__).resolve().parents[3]
-    for profile in ("release", "debug"):
-        candidate = repo_root / "target" / profile / name
-        if candidate.exists():
-            return str(candidate)
+    pkg_native = Path(__file__).resolve().parent / "_native" / name
+    if pkg_native.exists():
+        return str(pkg_native)
+    resolved = Path(__file__).resolve()
+    if len(resolved.parents) > 3:
+        repo_root = resolved.parents[3]
+        for profile in ("release", "debug"):
+            candidate = repo_root / "target" / profile / name
+            if candidate.exists():
+                return str(candidate)
     return name
 
 
@@ -359,9 +364,11 @@ class RuleRegistry:
         *,
         name: str = "src/main.qi",
         include_std: str = "auto",
+        slot: str = "active",
     ) -> Dict[str, Any]:
         req = json.dumps({
             "mode": "sources",
+            "slot": slot,
             "tenant_id": tenant_id,
             "rule_version": rule_version,
             "name": name,
@@ -379,9 +386,11 @@ class RuleRegistry:
         trusted_public_key_hex: str,
         *,
         include_std: str = "auto",
+        slot: str = "active",
     ) -> Dict[str, Any]:
         req = json.dumps({
             "mode": "signed_sources",
+            "slot": slot,
             "envelope": envelope,
             "trusted_public_key_hex": trusted_public_key_hex,
             "include_std": include_std,
@@ -396,9 +405,12 @@ class RuleRegistry:
         tenant_id: str,
         rule_version: str,
         artifact_bytes: bytes,
+        *,
+        slot: str = "active",
     ) -> Dict[str, Any]:
         req = json.dumps({
             "mode": "artifact_hex",
+            "slot": slot,
             "tenant_id": tenant_id,
             "rule_version": rule_version,
             "artifact_hex": artifact_bytes.hex(),
@@ -412,9 +424,12 @@ class RuleRegistry:
         self,
         envelope: Dict[str, Any],
         trusted_public_key_hex: str,
+        *,
+        slot: str = "active",
     ) -> Dict[str, Any]:
         req = json.dumps({
             "mode": "signed_artifact",
+            "slot": slot,
             "envelope": envelope,
             "trusted_public_key_hex": trusted_public_key_hex,
         }).encode("utf-8")
@@ -422,6 +437,57 @@ class RuleRegistry:
         if not res.get("ok"):
             raise QiRuntimeError(res)
         return res["deployment"]
+
+    def deploy_shadow(
+        self,
+        tenant_id: str,
+        rule_version: str,
+        source: str,
+        *,
+        name: str = "src/main.qi",
+        include_std: str = "auto",
+    ) -> Dict[str, Any]:
+        return self.deploy(tenant_id, rule_version, source, name=name, include_std=include_std, slot="shadow")
+
+    def deploy_shadow_signed_artifact(
+        self,
+        envelope: Dict[str, Any],
+        trusted_public_key_hex: str,
+    ) -> Dict[str, Any]:
+        return self.deploy_signed_artifact(envelope, trusted_public_key_hex, slot="shadow")
+
+    def set_shadow_config(
+        self,
+        tenant_id: str,
+        *,
+        sample_percent: int = 100,
+        max_instructions: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        shadow_cfg: Dict[str, Any] = {"sample_percent": sample_percent}
+        if max_instructions is not None:
+            shadow_cfg["max_instructions"] = max_instructions
+        if timeout_ms is not None:
+            shadow_cfg["timeout_ms"] = timeout_ms
+        req = json.dumps({"tenant_id": tenant_id, "shadow": shadow_cfg}).encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_set_policy(self._handle, req, len(req)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return res
+
+    def promote_shadow(self, tenant_id: str) -> Dict[str, Any]:
+        req = json.dumps({"mode": "promote_shadow", "tenant_id": tenant_id}).encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_deploy(self._handle, req, len(req)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return res["deployment"]
+
+    def clear_shadow(self, tenant_id: str) -> bool:
+        req = json.dumps({"mode": "clear_shadow", "tenant_id": tenant_id}).encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_deploy(self._handle, req, len(req)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return bool(res.get("cleared", False))
 
     def set_auto_rollback(
         self,
@@ -488,6 +554,12 @@ class RuleRegistry:
         if not res.get("ok"):
             raise QiRuntimeError(res)
         return list(res["audits"])
+
+    def recent_shadow_diffs(self, limit: int = 50) -> List[Dict[str, Any]]:
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_audits(self._handle, limit))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return list(res.get("shadow_diffs", []))
 
     def close(self) -> None:
         if self._handle > 0:

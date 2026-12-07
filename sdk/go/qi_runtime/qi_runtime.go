@@ -1,6 +1,4 @@
 // Package qi_runtime provides Go cgo bindings for Qi's universal C ABI (`qi_runtime_capi`).
-// Note: Go compiler toolchain was not present on the Windows build host used during initial authoring,
-// so Go cgo tests were not compiled/executed locally; the binding maps 1:1 to `qi_runtime_capi.h`.
 package qi_runtime
 
 /*
@@ -11,20 +9,30 @@ package qi_runtime
 */
 import "C"
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"unsafe"
 )
 
+// RuntimeError represents a structured error returned across the Qi C ABI.
 type RuntimeError struct {
-	Outcome string `json:"outcome"`
-	Stage   string `json:"stage"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Outcome string         `json:"outcome"`
+	Stage   string         `json:"stage"`
+	Code    string         `json:"code"`
+	Message string         `json:"message"`
+	Payload map[string]any `json:"-"`
 }
 
 func (e *RuntimeError) Error() string {
 	return fmt.Sprintf("[%s:%s] %s", e.Stage, e.Code, e.Message)
+}
+
+func bytesPtr(b []byte) *C.uint8_t {
+	if len(b) == 0 {
+		return nil
+	}
+	return (*C.uint8_t)(unsafe.Pointer(&b[0]))
 }
 
 func takeBuffer(buf C.QiByteBuffer) ([]byte, error) {
@@ -33,6 +41,23 @@ func takeBuffer(buf C.QiByteBuffer) ([]byte, error) {
 		return []byte("{}"), nil
 	}
 	return C.GoBytes(unsafe.Pointer(buf.ptr), C.int(buf.len)), nil
+}
+
+func parsePayload(raw []byte) (map[string]any, error) {
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	if ok, _ := payload["ok"].(bool); !ok {
+		var rerr RuntimeError
+		_ = json.Unmarshal(raw, &rerr)
+		rerr.Payload = payload
+		if rerr.Message == "" {
+			rerr.Message = string(raw)
+		}
+		return nil, &rerr
+	}
+	return payload, nil
 }
 
 func AbiVersion() uint32 {
@@ -56,6 +81,10 @@ type CancelToken struct {
 	handle int64
 }
 
+type RuleRegistry struct {
+	handle int64
+}
+
 func Compile(source string) (*Program, error) {
 	req, err := json.Marshal(map[string]any{
 		"name":        "src/main.qi",
@@ -66,21 +95,103 @@ func Compile(source string) (*Program, error) {
 		return nil, err
 	}
 	var outHandle C.int64_t
-	buf := C.qi_runtime_compile((*C.uint8_t)(unsafe.Pointer(&req[0])), C.size_t(len(req)), &outHandle)
+	buf := C.qi_runtime_compile(bytesPtr(req), C.size_t(len(req)), &outHandle)
 	raw, err := takeBuffer(buf)
 	if err != nil {
 		return nil, err
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	if _, err := parsePayload(raw); err != nil {
 		return nil, err
 	}
-	if ok, _ := payload["ok"].(bool); !ok || outHandle <= 0 {
-		var rerr RuntimeError
-		_ = json.Unmarshal(raw, &rerr)
-		return nil, &rerr
+	if outHandle <= 0 {
+		return nil, fmt.Errorf("compile returned invalid program handle")
 	}
 	return &Program{handle: int64(outHandle)}, nil
+}
+
+func CompileToArtifact(source, name, includeStd string) ([]byte, error) {
+	if name == "" {
+		name = "src/main.qi"
+	}
+	if includeStd == "" {
+		includeStd = "auto"
+	}
+	req, err := json.Marshal(map[string]any{
+		"name":        name,
+		"source":      source,
+		"include_std": includeStd,
+	})
+	if err != nil {
+		return nil, err
+	}
+	buf := C.qi_runtime_compile_to_artifact(bytesPtr(req), C.size_t(len(req)))
+	raw, err := takeBuffer(buf)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := parsePayload(raw)
+	if err != nil {
+		return nil, err
+	}
+	hexStr, _ := payload["artifact_hex"].(string)
+	return hex.DecodeString(hexStr)
+}
+
+func LoadArtifact(artifact []byte) (*Program, error) {
+	var outHandle C.int64_t
+	buf := C.qi_runtime_load_artifact(bytesPtr(artifact), C.size_t(len(artifact)), &outHandle)
+	raw, err := takeBuffer(buf)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := parsePayload(raw); err != nil {
+		return nil, err
+	}
+	if outHandle <= 0 {
+		return nil, fmt.Errorf("load_artifact returned invalid program handle")
+	}
+	return &Program{handle: int64(outHandle)}, nil
+}
+
+func Keygen() (privatePkcs8Hex string, publicKeyHex string, err error) {
+	raw, err := takeBuffer(C.qi_runtime_keygen())
+	if err != nil {
+		return "", "", err
+	}
+	payload, err := parsePayload(raw)
+	if err != nil {
+		return "", "", err
+	}
+	priv, _ := payload["private_pkcs8_hex"].(string)
+	pub, _ := payload["public_key_hex"].(string)
+	return priv, pub, nil
+}
+
+func SignRule(privatePkcs8Hex, tenantID, ruleVersion, payloadKind, payloadUTF8 string) (map[string]any, error) {
+	req, err := json.Marshal(map[string]any{
+		"private_pkcs8_hex": privatePkcs8Hex,
+		"tenant_id":         tenantID,
+		"rule_version":      ruleVersion,
+		"payload_kind":      payloadKind,
+		"payload_utf8":      payloadUTF8,
+	})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := takeBuffer(C.qi_runtime_sign_rule(bytesPtr(req), C.size_t(len(req))))
+	if err != nil {
+		return nil, err
+	}
+	payload, err := parsePayload(raw)
+	if err != nil {
+		return nil, err
+	}
+	env, _ := payload["envelope"].(map[string]any)
+	return env, nil
+}
+
+func SignArtifact(privatePkcs8Hex, tenantID, ruleVersion string, artifact []byte) (map[string]any, error) {
+	return SignRule(privatePkcs8Hex, tenantID, ruleVersion, "artifact_hex", hex.EncodeToString(artifact))
 }
 
 func (p *Program) Bind(name string) (*BoundFunction, error) {
@@ -88,7 +199,7 @@ func (p *Program) Bind(name string) (*BoundFunction, error) {
 	var fnHandle C.int64_t
 	buf := C.qi_runtime_bind_function(
 		C.int64_t(p.handle),
-		(*C.uint8_t)(unsafe.Pointer(&nameBytes[0])),
+		bytesPtr(nameBytes),
 		C.size_t(len(nameBytes)),
 		nil,
 		0,
@@ -98,14 +209,11 @@ func (p *Program) Bind(name string) (*BoundFunction, error) {
 	if err != nil {
 		return nil, err
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	if _, err := parsePayload(raw); err != nil {
 		return nil, err
 	}
-	if ok, _ := payload["ok"].(bool); !ok || fnHandle <= 0 {
-		var rerr RuntimeError
-		_ = json.Unmarshal(raw, &rerr)
-		return nil, &rerr
+	if fnHandle <= 0 {
+		return nil, fmt.Errorf("bind returned invalid function handle")
 	}
 	return &BoundFunction{programHandle: p.handle, fnHandle: int64(fnHandle)}, nil
 }
@@ -122,10 +230,14 @@ func (f *BoundFunction) Invoke(args any, timeoutMs int64, maxInstructions uint64
 	if err != nil {
 		return nil, err
 	}
-	limBytes, err := json.Marshal(map[string]any{
-		"timeout_ms":       timeoutMs,
-		"max_instructions": maxInstructions,
-	})
+	lim := map[string]any{}
+	if timeoutMs > 0 {
+		lim["timeout_ms"] = timeoutMs
+	}
+	if maxInstructions > 0 {
+		lim["max_instructions"] = maxInstructions
+	}
+	limBytes, err := json.Marshal(lim)
 	if err != nil {
 		return nil, err
 	}
@@ -136,9 +248,9 @@ func (f *BoundFunction) Invoke(args any, timeoutMs int64, maxInstructions uint64
 	buf := C.qi_runtime_invoke(
 		C.int64_t(f.programHandle),
 		C.int64_t(f.fnHandle),
-		(*C.uint8_t)(unsafe.Pointer(&argsBytes[0])),
+		bytesPtr(argsBytes),
 		C.size_t(len(argsBytes)),
-		(*C.uint8_t)(unsafe.Pointer(&limBytes[0])),
+		bytesPtr(limBytes),
 		C.size_t(len(limBytes)),
 		cancelH,
 	)
@@ -146,16 +258,7 @@ func (f *BoundFunction) Invoke(args any, timeoutMs int64, maxInstructions uint64
 	if err != nil {
 		return nil, err
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, err
-	}
-	if ok, _ := payload["ok"].(bool); !ok {
-		var rerr RuntimeError
-		_ = json.Unmarshal(raw, &rerr)
-		return nil, &rerr
-	}
-	return payload, nil
+	return parsePayload(raw)
 }
 
 func (f *BoundFunction) Close() {
@@ -179,5 +282,225 @@ func (t *CancelToken) Close() {
 	if t.handle > 0 {
 		C.qi_runtime_cancel_token_free(C.int64_t(t.handle))
 		t.handle = 0
+	}
+}
+
+func NewRegistry() (*RuleRegistry, error) {
+	h := int64(C.qi_runtime_registry_create())
+	if h <= 0 {
+		return nil, fmt.Errorf("failed to create multi-tenant registry")
+	}
+	return &RuleRegistry{handle: h}, nil
+}
+
+func (r *RuleRegistry) deployRaw(body map[string]any) (map[string]any, error) {
+	req, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := takeBuffer(C.qi_runtime_registry_deploy(C.int64_t(r.handle), bytesPtr(req), C.size_t(len(req))))
+	if err != nil {
+		return nil, err
+	}
+	payload, err := parsePayload(raw)
+	if err != nil {
+		return nil, err
+	}
+	if dep, ok := payload["deployment"].(map[string]any); ok {
+		return dep, nil
+	}
+	return payload, nil
+}
+
+func (r *RuleRegistry) DeploySources(tenantID, ruleVersion, source, includeStd, slot string) (map[string]any, error) {
+	if includeStd == "" {
+		includeStd = "auto"
+	}
+	if slot == "" {
+		slot = "active"
+	}
+	return r.deployRaw(map[string]any{
+		"mode":         "sources",
+		"slot":         slot,
+		"tenant_id":    tenantID,
+		"rule_version": ruleVersion,
+		"source":       source,
+		"include_std":  includeStd,
+	})
+}
+
+func (r *RuleRegistry) DeployArtifact(tenantID, ruleVersion string, artifact []byte, slot string) (map[string]any, error) {
+	if slot == "" {
+		slot = "active"
+	}
+	return r.deployRaw(map[string]any{
+		"mode":         "artifact_hex",
+		"slot":         slot,
+		"tenant_id":    tenantID,
+		"rule_version": ruleVersion,
+		"artifact_hex": hex.EncodeToString(artifact),
+	})
+}
+
+func (r *RuleRegistry) DeploySignedArtifact(envelope map[string]any, trustedPublicKeyHex, slot string) (map[string]any, error) {
+	if slot == "" {
+		slot = "active"
+	}
+	return r.deployRaw(map[string]any{
+		"mode":                   "signed_artifact",
+		"slot":                   slot,
+		"envelope":               envelope,
+		"trusted_public_key_hex": trustedPublicKeyHex,
+	})
+}
+
+func (r *RuleRegistry) PromoteShadow(tenantID string) (map[string]any, error) {
+	return r.deployRaw(map[string]any{
+		"mode":      "promote_shadow",
+		"tenant_id": tenantID,
+	})
+}
+
+func (r *RuleRegistry) ClearShadow(tenantID string) (bool, error) {
+	res, err := r.deployRaw(map[string]any{
+		"mode":      "clear_shadow",
+		"tenant_id": tenantID,
+	})
+	if err != nil {
+		return false, err
+	}
+	cleared, _ := res["cleared"].(bool)
+	return cleared, nil
+}
+
+func (r *RuleRegistry) SetAutoRollback(tenantID string, maxConsecutiveFailures uint64, onLimit, onSource bool) error {
+	req, err := json.Marshal(map[string]any{
+		"tenant_id":                  tenantID,
+		"max_consecutive_failures":   maxConsecutiveFailures,
+		"rollback_on_limit_exceeded": onLimit,
+		"rollback_on_source_failure": onSource,
+	})
+	if err != nil {
+		return err
+	}
+	raw, err := takeBuffer(C.qi_runtime_registry_set_policy(C.int64_t(r.handle), bytesPtr(req), C.size_t(len(req))))
+	if err != nil {
+		return err
+	}
+	_, err = parsePayload(raw)
+	return err
+}
+
+func (r *RuleRegistry) SetShadowConfig(tenantID string, samplePercent uint8, maxInstructions, timeoutMs uint64) error {
+	shadow := map[string]any{"sample_percent": samplePercent}
+	if maxInstructions > 0 {
+		shadow["max_instructions"] = maxInstructions
+	}
+	if timeoutMs > 0 {
+		shadow["timeout_ms"] = timeoutMs
+	}
+	req, err := json.Marshal(map[string]any{
+		"tenant_id": tenantID,
+		"shadow":    shadow,
+	})
+	if err != nil {
+		return err
+	}
+	raw, err := takeBuffer(C.qi_runtime_registry_set_policy(C.int64_t(r.handle), bytesPtr(req), C.size_t(len(req))))
+	if err != nil {
+		return err
+	}
+	_, err = parsePayload(raw)
+	return err
+}
+
+func (r *RuleRegistry) Rollback(tenantID string) (map[string]any, error) {
+	tb := []byte(tenantID)
+	raw, err := takeBuffer(C.qi_runtime_registry_rollback(C.int64_t(r.handle), bytesPtr(tb), C.size_t(len(tb))))
+	if err != nil {
+		return nil, err
+	}
+	payload, err := parsePayload(raw)
+	if err != nil {
+		return nil, err
+	}
+	dep, _ := payload["deployment"].(map[string]any)
+	return dep, nil
+}
+
+func (r *RuleRegistry) Invoke(tenantID, fnName string, args any, timeoutMs int64, maxInstructions uint64, cancel *CancelToken) (map[string]any, error) {
+	lim := map[string]any{}
+	if timeoutMs > 0 {
+		lim["timeout_ms"] = timeoutMs
+	}
+	if maxInstructions > 0 {
+		lim["max_instructions"] = maxInstructions
+	}
+	if args == nil {
+		args = []any{}
+	}
+	req, err := json.Marshal(map[string]any{
+		"tenant_id": tenantID,
+		"function":  fnName,
+		"args":      args,
+		"limits":    lim,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var cancelH C.int64_t
+	if cancel != nil {
+		cancelH = C.int64_t(cancel.handle)
+	}
+	raw, err := takeBuffer(C.qi_runtime_registry_invoke(C.int64_t(r.handle), bytesPtr(req), C.size_t(len(req)), cancelH))
+	if err != nil {
+		return nil, err
+	}
+	return parsePayload(raw)
+}
+
+func (r *RuleRegistry) PrometheusMetrics() (string, error) {
+	raw, err := takeBuffer(C.qi_runtime_registry_metrics(C.int64_t(r.handle)))
+	if err != nil {
+		return "", err
+	}
+	payload, err := parsePayload(raw)
+	if err != nil {
+		return "", err
+	}
+	prom, _ := payload["prometheus"].(string)
+	return prom, nil
+}
+
+func (r *RuleRegistry) RecentAudits(limit int) ([]map[string]any, []map[string]any, error) {
+	raw, err := takeBuffer(C.qi_runtime_registry_audits(C.int64_t(r.handle), C.size_t(limit)))
+	if err != nil {
+		return nil, nil, err
+	}
+	payload, err := parsePayload(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	return toMapSlice(payload["audits"]), toMapSlice(payload["shadow_diffs"]), nil
+}
+
+func toMapSlice(v any) []map[string]any {
+	items, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		if m, ok := item.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (r *RuleRegistry) Close() {
+	if r.handle > 0 {
+		C.qi_runtime_registry_free(C.int64_t(r.handle))
+		r.handle = 0
 	}
 }

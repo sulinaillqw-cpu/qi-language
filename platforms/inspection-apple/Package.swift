@@ -20,5 +20,10 @@ let package = Package(
             dependencies: ["CQiInspection"],
             path: "Sources/QiInspectionBridge"
         ),
+        .testTarget(
+            name: "QiInspectionBridgeTests",
+            dependencies: ["QiInspectionBridge", "CQiInspection"],
+            path: "Tests/QiInspectionBridgeTests"
+        ),
     ]
 )

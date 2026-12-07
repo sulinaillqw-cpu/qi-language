@@ -17,7 +17,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const sdkPath = path.resolve(__dirname, "..", "..", "sdk", "node", "index.mjs");
+const sdkCandidates = [
+  path.resolve(__dirname, "..", "index.mjs"),
+  path.resolve(__dirname, "..", "..", "sdk", "node", "index.mjs"),
+];
+const sdkPath = sdkCandidates.find((p) => fs.existsSync(p));
+if (!sdkPath) {
+  throw new Error("Cannot locate @qi-lang/runtime SDK index.mjs");
+}
 const { QiInvocationError, QiRuntime } = await import(`file://${sdkPath.replace(/\\/g, "/")}`);
 
 function parseArgs(argv) {

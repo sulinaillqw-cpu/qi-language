@@ -1,0 +1,38 @@
+import pattern as pat
+
+fun main() {
+    // Reusable PreparedPattern + batch_is_match
+    match pat.prepare("sk-[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}") {
+        pat.PreparedResult::Ok(prep) => {
+            let batch = List<String>()
+            batch = list_append(batch, "normal body text without secrets")
+            batch = list_append(batch, "leaked token sk-AbCd1234EfGh")
+            batch = list_append(batch, "aws key AKIAIOSFODNN7EXAMPLE")
+            let hits = pat.batch_is_match(prep, batch)
+            assert(list_length(hits) == 3)
+            assert(!list_get(hits, 0))
+            assert(list_get(hits, 1))
+            assert(list_get(hits, 2))
+        }
+        pat.PreparedResult::Err(_) => {
+            assert(false)
+        }
+    }
+
+    // Multi-rule compiled PatternSet first-hit index
+    let rules = List<String>()
+    rules = list_append(rules, "169\\.254\\.169\\.254")
+    rules = list_append(rules, "rm\\s+-rf")
+    rules = list_append(rules, "DROP\\s+TABLE")
+    match pat.compile_set(rules) {
+        pat.PatternSetResult::Ok(pset) => {
+            assert(pat.set_first_match_index(pset, "http://169.254.169.254/latest/meta-data") == 0)
+            assert(pat.set_first_match_index(pset, "sudo rm -rf /") == 1)
+            assert(pat.set_first_match_index(pset, "DROP TABLE users") == 2)
+            assert(pat.set_first_match_index(pset, "SELECT id FROM users") == -1)
+        }
+        pat.PatternSetResult::Err(_) => {
+            assert(false)
+        }
+    }
+}

@@ -28,14 +28,15 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 ## 核心特性与当前能力
 
 - **语言能力**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`）、`Float`（有限 `f64`）、`Bool`、`String`（UTF-8 Unicode scalar）、`Unit`、名义 `struct`/`enum`、穷尽 `match`、不可变结构共享 `List<T>` 与 `Map<K, V>`、`module`/`import`、泛型单态化、一等函数值与按值捕获闭包、短路逻辑与结构相等。
-- **受控与可计量执行及多租户治理**（[宿主 SDK](docs/host-sdk/README.md)）：`qi_host_sdk` 对输入构造、VM 运行与输出解码分阶段记账，支持指令/工作量/槽位/深度预算、取消 token 与绝对 deadline，失败时不泄露部分输出且保留旧状态；内置 JSON ↔ Qi 强类型 Schema 编解码器与 `MultiTenantRuleRegistry`（Ed25519 签名源码与 `.lybc` 预编译制品零编译部署、`Arc` 原子热切换、一键回滚与连续故障自动健康回滚、结构化审计队列与 Prometheus 指标导出）。
-- **通用 C ABI / JNI / Node-API 与多语言宿主 SDK**：`qi_runtime_capi`（63-bit 代际检查句柄隔离、`#![forbid(unsafe_code)]` 核心不变、`unsafe` 仅收敛于 C 边界）、`qi_runtime_jni`（零 `unsafe` 块）与 `qi_runtime_napi`（零外部依赖 N-API v6+ 原生模块）已为 **Python (`ctypes` + `QiToolGuard` AI 护栏中间件)、Node.js/TypeScript (`N-API` + `QiToolGuard`)、C# / .NET 9 (`P/Invoke`)、Java (`JNI`)** 提供标准打包与零泄漏实测，并提供 **Go (`cgo`)** 源码绑定。
-- **企业规则标准库三件套（`libraries/qi_std`）**：
+- **受控与可计量执行及多租户治理**（[宿主 SDK](docs/host-sdk/README.md)）：`qi_host_sdk` 对输入构造、VM 运行与输出解码分阶段记账，支持指令/工作量/槽位/深度预算、取消 token 与绝对 deadline，失败时不泄露部分输出且保留旧状态；内置 JSON ↔ Qi 强类型 Schema 编解码器与 `MultiTenantRuleRegistry`（Ed25519 签名源码与 `.lybc` 预编译制品零编译部署、`Arc` 原子热切换、一键回滚与连续故障自动健康回滚、**隔离预算影子双跑 Shadow Dual-Run 与字段级 diff / 一键 Promote**、结构化审计队列与 Prometheus 指标导出）。
+- **通用 C ABI / JNI / Node-API 与多语言宿主 SDK**：`qi_runtime_capi`（63-bit 代际检查句柄隔离、`#![forbid(unsafe_code)]` 核心不变、`unsafe` 仅收敛于 C 边界）、`qi_runtime_jni`（零 `unsafe` 块）与 `qi_runtime_napi`（零外部依赖 N-API v6+ 原生模块）已为 **Python (`ctypes` + `QiToolGuard` + 免 Rust 预编译 `.whl`)、Node.js/TypeScript (`N-API` + `QiToolGuard` + 预编译 `.tgz`)、Go (`cgo` 含完整多租户/Shadow/网关样板，Linux & macOS CI 实测)、C# / .NET 9 (`P/Invoke`)、Java (`JNI`)** 提供全功能绑定与零泄漏验证。
+- **企业规则标准库三件套（`libraries/qi_std`）与官方安全策略包（`policies/`）**：
   - `qi_std.decimal`：受检定点数（scale `0..=12`、五种显式舍入模式、防溢出与除零保护）；
-  - `qi_std.pattern`：Thompson NFA 线性时间正则匹配（`O(|states|*|text|)`，防 ReDoS 指数回溯）；
-  - `qi_std.datetime`：无隐式时钟依赖的纯逻辑 RFC3339 / 工作日 / 有效期 / 变更窗口计算。
+  - `qi_std.pattern`：Thompson NFA 线性时间正则匹配（`O(|states|*|text|)`，防 ReDoS，支持 `prepare` / `batch_is_match` / `compile_set` 编译态 NFA 复用）；
+  - `qi_std.datetime`：无隐式时钟依赖的纯逻辑 RFC3339 / 工作日 / 有效期 / 变更窗口计算；
+  - `policies/ai_agent_security_pack.qi`：开箱即用 AI Agent 六大安全域护栏卡带（SQL / DLP / Shell / SSRF / Finance / CMDB）及 14 条黄金回放用例。
 - **完整工具链与编辑器**（[工具指南](docs/language-toolchain/README.md)）：
-  - `qi` CLI：`new [--template crm|cmdb|guardrail]`、`check`、`run`、`run --bounded [--metrics]`、`build`、`run-artifact`、`test`、`replay`（历史单据 JSONL 黄金回归录制与字段级 Diff 对比）、`cartridge keygen|sign|verify`（一键产出与验签便携 `.lybc` Ed25519 规则卡带信封）、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
+  - `qi` CLI：`new [--template crm|cmdb|guardrail]`、`check`、`run`、`run --bounded [--metrics]`、`build`、`run-artifact`、`test`、`replay`（历史单据 JSONL 黄金回归录制与字段级 Diff 对比）、`cartridge keygen|sign|verify`（一键产出与验签便携 `.lybc` Ed25519 规则卡带信封）、`hub serve`（零 `unsafe` 多租户签名卡带控制面：Ed25519 校验、吊销清单、Shadow Diff 导出 `qi replay` JSONL、Prometheus `/metrics` 与 Web 运维台）、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
   - 包管理与签名分发：`qi deps lock|update|bundle|publish|serve|fetch|install|keygen|publisher init|rotate|revoke|renew|export`；支持本地/自建 HTTP 签名 Registry、Ed25519 根签 `keys.json` 自动密钥轮换、防回滚与撤销清单。
   - 发布校验与更新检查：`qi release sign|verify` 与 `qi self-update --check`（Ed25519 根信任校验、防降级版本下限与工件 SHA-256 校验）。
   - VS Code 扩展 `0.1.432`（`editors/vscode-qi`）：语法高亮、异步分析、精确跳转、语义引用查找、跨文件重命名、DAP 调试、`qi_std` 企业规则片段及一键 `Qi: Replay Golden Dataset` / `Qi: Verify Signed Cartridge` 命令。
@@ -54,10 +55,11 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 | `crates/qi_runtime_jni` | 通用 Java JNI 动态库桥接层（零 `unsafe` 块，透传 `qi_runtime_capi::api`） |
 | `crates/qi_runtime_napi` | 零外部依赖 Node-API（N-API v6+）原生模块桥接层，直接支持 Node.js 18–24+ / TypeScript |
 | `sdk/` | 多语言宿主标准 SDK：`python`（`pyproject.toml` + `QiToolGuard`）、`node`（`@qi-lang/runtime` + `.d.ts` + `QiToolGuard`）、`dotnet`（.NET 9 NuGet 元数据）、`java`（Maven `pom.xml` + JNI）、`go`（cgo 源码） |
-| `examples/` | 端到端旗舰样板：`mcp_guardrail_proxy`（零依赖 Stdio MCP 安全护栏代理，支持签名 `.lybc` 热更新/自动回滚/工具参数映射）、`python_ai_agent_guardrail`（含 `QiToolGuard` 中间件与审计→`qi replay` 回流）与 `python_crm_cmdb_gateway`（含 HTTP 签名 `.lybc` 拉取与自动健康回滚） |
-| `scripts/verify-enterprise-suite.ps1` | 一键离线 14 阶段全量企业回归门禁（Rust 全工作区 + Release 构建 + `qi_std` + Python/Node/.NET/Java 四语言 + 旗舰样板 + MCP 代理 + VS Code 扩展 + 1 万条 replay/4 万次压测，输出 `result.json` 回执） |
-| `scripts/package-enterprise-bundle.ps1` | 离线预发行打包脚本，在 `target/release-bundle/` 生成自包含企业发行包与 `SHA256SUMS.txt`（不修改历史 `dist/`） |
-| `.github/workflows/qi-enterprise-sdk.yml` | 跨平台多语言 CI 工作流（Windows + Ubuntu + macOS，覆盖 Linux `.so` / macOS `.dylib` 与 Go cgo 自动验证） |
+| `examples/` | 端到端旗舰样板：`mcp_guardrail_proxy`（零依赖 Stdio MCP 安全护栏代理 + Streamable HTTP/SSE MCP 网关，支持签名 `.lybc` 热更新/影子双跑/自动回滚）、`go_crm_cmdb_gateway`（Go 高并发多租户 CRM/CMDB HTTP 网关）、`python_ai_agent_guardrail` 与 `python_crm_cmdb_gateway` |
+| `policies/` | 官方开箱即用企业安全策略包（`ai_agent_security_pack.qi`：SQL/DLP/Shell/SSRF/Finance/CMDB）与 `qi replay` 黄金用例集 |
+| `scripts/verify-enterprise-suite.ps1` | 一键离线全量企业回归门禁（Rust 全工作区 + `qi_inspection_core --release` + Release 构建 + `qi_std` + Python/Node/.NET/Java 四语言 + 旗舰样板 + Stdio/HTTP MCP 网关 + 官方策略包回放 + 预编译 wheel 独立验包 + VS Code 扩展 + 1 万条 replay/4 万次压测） |
+| `scripts/stage-release-archive.py` | 跨平台发版打包脚本（Windows/Linux/macOS 自包含归档、PEP 427 免 Rust Python `.whl` 与 `@qi-lang/runtime` 预编译 `.tgz`，配套 `.github/workflows/qi-release.yml` 自动发版） |
+| `.github/workflows/qi-enterprise-sdk.yml` | 跨平台多语言 CI 工作流（Windows + Ubuntu + macOS arm64，覆盖 Go cgo 网关、macOS Swift/XCFramework 桥接实测与预编译 wheel 独立验包） |
 | `crates/qi_app_runner` | 能力受限本地应用运行器（Windows NTFS + Unix/macOS POSIX `O_NOFOLLOW`/原子无覆盖发布后端） |
 | `crates/qi_inspection_core` | 巡检记录共享核心：Qi 业务调用编排、严格 JSON 编解码、SQLite 持久化与 v1→v2 迁移引擎（`#![forbid(unsafe_code)]`） |
 | `crates/qi_inspection_desktop` | 巡检记录 Windows 桌面端（`eframe` + `rfd`） |

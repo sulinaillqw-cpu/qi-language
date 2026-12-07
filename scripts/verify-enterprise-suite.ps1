@@ -131,6 +131,21 @@ try {
         node (Join-Path $RepoRoot "examples\mcp_guardrail_proxy\test_mcp_proxy.mjs")
     }
 
+    Invoke-GateStep "mcp_http_sse_gateway_e2e" {
+        node (Join-Path $RepoRoot "examples\mcp_guardrail_proxy\test_mcp_http_gateway.mjs")
+    }
+
+    Invoke-GateStep "official_ai_security_policy_pack_replay" {
+        & (Join-Path $RepoRoot "target\release\qi.exe") replay `
+            --source (Join-Path $RepoRoot "policies\ai_agent_security_pack.qi") `
+            --dataset (Join-Path $RepoRoot "policies\golden_ai_agent_security_pack.jsonl")
+    }
+
+    Invoke-GateStep "prebuilt_sdk_wheel_and_tarball_verify" {
+        python (Join-Path $RepoRoot "scripts\stage-release-archive.py") `
+            --version 0.4.0-preview --target windows-x64 --package-sdks --verify-wheel
+    }
+
     Invoke-GateStep "vscode_extension_protocol_and_commands" {
         $prevBin = $env:QI_TEST_BIN
         $env:QI_TEST_BIN = (Join-Path $RepoRoot "target\release\qi.exe")
