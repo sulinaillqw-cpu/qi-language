@@ -49,6 +49,10 @@ public final class QiRuntime {
         return new CancelToken();
     }
 
+    public RuleRegistry createRegistry() {
+        return new RuleRegistry();
+    }
+
     public Program compile(String source) {
         return compile(source, "src/main.qi", "auto");
     }
@@ -64,6 +68,88 @@ public final class QiRuntime {
         }
         long handle = ((Number) res.get("program_handle")).longValue();
         return new Program(handle);
+    }
+
+    public byte[] compileToArtifact(String source) {
+        return compileToArtifact(source, "src/main.qi", "auto");
+    }
+
+    public byte[] compileToArtifact(String source, String name, String includeStd) {
+        Map<String, Object> req = new LinkedHashMap<String, Object>();
+        req.put("name", name);
+        req.put("source", source);
+        req.put("include_std", includeStd);
+        Map<String, Object> res = decode(NativeBridge.compileToArtifact(encode(req)));
+        if (!Boolean.TRUE.equals(res.get("ok"))) {
+            throw toException(res);
+        }
+        return fromHex(String.valueOf(res.get("artifact_hex")));
+    }
+
+    public Program loadArtifact(byte[] artifactBytes) {
+        Map<String, Object> res = decode(NativeBridge.loadArtifact(artifactBytes));
+        if (!Boolean.TRUE.equals(res.get("ok"))) {
+            throw toException(res);
+        }
+        long handle = ((Number) res.get("program_handle")).longValue();
+        return new Program(handle);
+    }
+
+    public Map<String, Object> keygen() {
+        Map<String, Object> res = decode(NativeBridge.keygen());
+        if (!Boolean.TRUE.equals(res.get("ok"))) {
+            throw toException(res);
+        }
+        return res;
+    }
+
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> signRule(
+            String privatePkcs8Hex,
+            String tenantId,
+            String ruleVersion,
+            String payloadUtf8,
+            String payloadKind) {
+        Map<String, Object> req = new LinkedHashMap<String, Object>();
+        req.put("private_pkcs8_hex", privatePkcs8Hex);
+        req.put("tenant_id", tenantId);
+        req.put("rule_version", ruleVersion);
+        req.put("payload_kind", payloadKind);
+        req.put("payload_utf8", payloadUtf8);
+        Map<String, Object> res = decode(NativeBridge.signRule(encode(req)));
+        if (!Boolean.TRUE.equals(res.get("ok"))) {
+            throw toException(res);
+        }
+        return (Map<String, Object>) res.get("envelope");
+    }
+
+    public Map<String, Object> signArtifact(
+            String privatePkcs8Hex,
+            String tenantId,
+            String ruleVersion,
+            byte[] artifactBytes) {
+        return signRule(privatePkcs8Hex, tenantId, ruleVersion, toHex(artifactBytes), "artifact_hex");
+    }
+
+    static String toHex(byte[] bytes) {
+        char[] hex = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = hex[v >>> 4];
+            out[i * 2 + 1] = hex[v & 0x0F];
+        }
+        return new String(out);
+    }
+
+    static byte[] fromHex(String hex) {
+        int len = hex.length();
+        byte[] out = new byte[len / 2];
+        for (int i = 0; i < len; i += 2) {
+            out[i / 2] = (byte) ((Character.digit(hex.charAt(i), 16) << 4)
+                    + Character.digit(hex.charAt(i + 1), 16));
+        }
+        return out;
     }
 
     static byte[] encode(Object val) {
@@ -184,6 +270,130 @@ public final class QiRuntime {
             bound.clear();
             if (handle > 0) {
                 NativeBridge.freeProgram(handle);
+                handle = 0;
+            }
+        }
+    }
+
+    public static final class RuleRegistry implements AutoCloseable {
+        private long handle;
+
+        RuleRegistry() {
+            this.handle = NativeBridge.registryCreate();
+            if (this.handle <= 0) {
+                throw new QiException("resource_error", "init", "RegistryCreateFailed", "Failed to create registry");
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        public Map<String, Object> deploy(String tenantId, String ruleVersion, String source, String includeStd) {
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("mode", "sources");
+            req.put("tenant_id", tenantId);
+            req.put("rule_version", ruleVersion);
+            req.put("name", "src/main.qi");
+            req.put("source", source);
+            req.put("include_std", includeStd == null ? "auto" : includeStd);
+            Map<String, Object> res = decode(NativeBridge.registryDeploy(handle, encode(req)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return (Map<String, Object>) res.get("deployment");
+        }
+
+        @SuppressWarnings("unchecked")
+        public Map<String, Object> deploySigned(Map<String, Object> envelope, String trustedPublicKeyHex, String includeStd) {
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("mode", "signed_sources");
+            req.put("envelope", envelope);
+            req.put("trusted_public_key_hex", trustedPublicKeyHex);
+            req.put("include_std", includeStd == null ? "auto" : includeStd);
+            Map<String, Object> res = decode(NativeBridge.registryDeploy(handle, encode(req)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return (Map<String, Object>) res.get("deployment");
+        }
+
+        @SuppressWarnings("unchecked")
+        public Map<String, Object> deployArtifact(String tenantId, String ruleVersion, byte[] artifactBytes) {
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("mode", "artifact_hex");
+            req.put("tenant_id", tenantId);
+            req.put("rule_version", ruleVersion);
+            req.put("artifact_hex", toHex(artifactBytes));
+            Map<String, Object> res = decode(NativeBridge.registryDeploy(handle, encode(req)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return (Map<String, Object>) res.get("deployment");
+        }
+
+        @SuppressWarnings("unchecked")
+        public Map<String, Object> deploySignedArtifact(Map<String, Object> envelope, String trustedPublicKeyHex) {
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("mode", "signed_artifact");
+            req.put("envelope", envelope);
+            req.put("trusted_public_key_hex", trustedPublicKeyHex);
+            Map<String, Object> res = decode(NativeBridge.registryDeploy(handle, encode(req)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return (Map<String, Object>) res.get("deployment");
+        }
+
+        public Map<String, Object> setAutoRollback(
+                String tenantId,
+                long maxConsecutiveFailures,
+                boolean rollbackOnLimitExceeded,
+                boolean rollbackOnSourceFailure) {
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("tenant_id", tenantId);
+            req.put("max_consecutive_failures", maxConsecutiveFailures);
+            req.put("rollback_on_limit_exceeded", rollbackOnLimitExceeded);
+            req.put("rollback_on_source_failure", rollbackOnSourceFailure);
+            Map<String, Object> res = decode(NativeBridge.registrySetPolicy(handle, encode(req)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return res;
+        }
+
+        @SuppressWarnings("unchecked")
+        public Map<String, Object> rollback(String tenantId) {
+            Map<String, Object> res = decode(NativeBridge.registryRollback(handle, tenantId.getBytes(StandardCharsets.UTF_8)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return (Map<String, Object>) res.get("deployment");
+        }
+
+        public Map<String, Object> invoke(
+                String tenantId,
+                String fnName,
+                Object args,
+                Long timeoutMs,
+                Long maxInstructions,
+                CancelToken cancelToken) {
+            Map<String, Object> lim = new LinkedHashMap<String, Object>();
+            if (timeoutMs != null) lim.put("timeout_ms", timeoutMs);
+            if (maxInstructions != null) lim.put("max_instructions", maxInstructions);
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("tenant_id", tenantId);
+            req.put("function", fnName);
+            req.put("args", args == null ? Collections.emptyList() : args);
+            req.put("limits", lim);
+            long cancelH = cancelToken == null ? 0L : cancelToken.handle;
+            Map<String, Object> res = decode(NativeBridge.registryInvoke(handle, encode(req), cancelH));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return res;
+        }
+
+        public String prometheusMetrics() {
+            Map<String, Object> res = decode(NativeBridge.registryMetrics(handle));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return String.valueOf(res.get("prometheus"));
+        }
+
+        @SuppressWarnings("unchecked")
+        public List<Map<String, Object>> recentAudits(int limit) {
+            Map<String, Object> res = decode(NativeBridge.registryAudits(handle, limit));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return (List<Map<String, Object>>) res.get("audits");
+        }
+
+        @Override
+        public void close() {
+            if (handle > 0) {
+                NativeBridge.registryFree(handle);
                 handle = 0;
             }
         }

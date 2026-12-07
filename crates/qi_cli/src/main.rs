@@ -25,6 +25,7 @@ use lyi_vm::{
 use qi_frontend::{analyze_with_source_function_count, QiSourceFile};
 
 mod artifact;
+mod cartridge;
 mod commands;
 mod debug_adapter;
 mod dependencies;
@@ -73,7 +74,7 @@ fn help_text() -> String {
         "Qi Language toolchain (v0.3)\n",
         "\n",
         "USAGE:\n",
-        "    qi new <name>    Create <name>/qi.toml and <name>/src/main.qi (never overwrites)\n",
+        "    qi new <name> [--template crm|cmdb|guardrail]  Create a new Qi project (never overwrites)\n",
         "    qi check         Analyze the project in the current directory\n",
         "    qi run           Check, then execute on the shared lyi VM\n",
         "    qi run --bounded Check, then execute without stdin using fixed limits\n",
@@ -82,6 +83,9 @@ fn help_text() -> String {
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
         "    qi test                Compile and run each tests/*.qi entry\n",
         "    qi replay --dataset FILE.jsonl [--golden FILE.jsonl] [--record] [--source FILE.qi] [--artifact FILE.lybc] [--project DIR] [--function NAME] [--max-instructions N] [--timeout-ms N] [--json]\n",
+        "    qi cartridge keygen --private FILE --public FILE [--force] [--json]\n",
+        "    qi cartridge sign --tenant ID --version V --sign-key FILE --out FILE [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--force] [--json]\n",
+        "    qi cartridge verify --envelope FILE --public-key FILE|HEX [--json]\n",
         "    qi fmt [--check]       Normalize indentation while preserving tokens\n",
         "    qi pack [--out DIR]    Create a new standalone runtime package\n",
         "    qi check --json        Emit editor-friendly structured diagnostics\n",
@@ -155,6 +159,9 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
             lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
         )),
         [command, name] if command == "new" => new_project(name),
+        [command, name, flag, template] if command == "new" && flag == "--template" => {
+            cartridge::new_template_project(name, template)
+        }
         [command] if command == "new" => {
             Err(CliError::Usage("`qi new` needs a project name".into()))
         }
@@ -186,6 +193,9 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command] if command == "editor" => commands::editor(),
         [command, action, rest @ ..] if command == "deps" => dependencies::dispatch(action, rest),
         [command, rest @ ..] if command == "replay" => replay::dispatch(rest),
+        [command, action, rest @ ..] if command == "cartridge" => {
+            cartridge::dispatch(action, rest)
+        }
         [command, action, rest @ ..] if command == "release" => {
             release::dispatch_release(action, rest)
         }

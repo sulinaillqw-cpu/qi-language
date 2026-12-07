@@ -35,7 +35,7 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
   - `qi_std.pattern`：Thompson NFA 线性时间正则匹配（`O(|states|*|text|)`，防 ReDoS 指数回溯）；
   - `qi_std.datetime`：无隐式时钟依赖的纯逻辑 RFC3339 / 工作日 / 有效期 / 变更窗口计算。
 - **完整工具链与编辑器**（[工具指南](docs/language-toolchain/README.md)）：
-  - `qi` CLI：`new`、`check`、`run`、`run --bounded [--metrics]`、`build`、`run-artifact`、`test`、`replay`（历史单据 JSONL 黄金回归录制与字段级 Diff 对比）、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
+  - `qi` CLI：`new [--template crm|cmdb|guardrail]`、`check`、`run`、`run --bounded [--metrics]`、`build`、`run-artifact`、`test`、`replay`（历史单据 JSONL 黄金回归录制与字段级 Diff 对比）、`cartridge keygen|sign|verify`（一键产出与验签便携 `.lybc` Ed25519 规则卡带信封）、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
   - 包管理与签名分发：`qi deps lock|update|bundle|publish|serve|fetch|install|keygen|publisher init|rotate|revoke|renew|export`；支持本地/自建 HTTP 签名 Registry、Ed25519 根签 `keys.json` 自动密钥轮换、防回滚与撤销清单。
   - 发布校验与更新检查：`qi release sign|verify` 与 `qi self-update --check`（Ed25519 根信任校验、防降级版本下限与工件 SHA-256 校验）。
   - VS Code 扩展 `0.1.432`（`editors/vscode-qi`）：语法高亮、异步分析、精确跳转、语义引用查找、跨文件重命名与 DAP 调试。
@@ -54,7 +54,8 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 | `crates/qi_runtime_jni` | 通用 Java JNI 动态库桥接层（零 `unsafe` 块，透传 `qi_runtime_capi::api`） |
 | `crates/qi_runtime_napi` | 零外部依赖 Node-API（N-API v6+）原生模块桥接层，直接支持 Node.js 18–24+ / TypeScript |
 | `sdk/` | 多语言宿主标准 SDK：`python`（`pyproject.toml` + `QiToolGuard`）、`node`（`@qi-lang/runtime` + `.d.ts` + `QiToolGuard`）、`dotnet`（.NET 9 NuGet 元数据）、`java`（Maven `pom.xml` + JNI）、`go`（cgo 源码） |
-| `examples/` | 端到端旗舰样板：`python_ai_agent_guardrail`（含 `QiToolGuard` 中间件与审计→`qi replay` 回流）与 `python_crm_cmdb_gateway`（含 HTTP 签名 `.lybc` 拉取与自动健康回滚） |
+| `examples/` | 端到端旗舰样板：`mcp_guardrail_proxy`（零依赖 Stdio MCP 安全护栏代理）、`python_ai_agent_guardrail`（含 `QiToolGuard` 中间件与审计→`qi replay` 回流）与 `python_crm_cmdb_gateway`（含 HTTP 签名 `.lybc` 拉取与自动健康回滚） |
+| `scripts/verify-enterprise-suite.ps1` | 一键离线全量企业回归门禁（Rust 全工作区 + Release 构建 + `qi_std` + Python/Node/.NET/Java 四语言全特性 + 旗舰样板 + MCP 代理 + 1 万条 replay/4 万次压测，输出 `result.json` 回执） |
 | `crates/qi_app_runner` | 能力受限本地应用运行器（Windows NTFS + Unix/macOS POSIX `O_NOFOLLOW`/原子无覆盖发布后端） |
 | `crates/qi_inspection_core` | 巡检记录共享核心：Qi 业务调用编排、严格 JSON 编解码、SQLite 持久化与 v1→v2 迁移引擎（`#![forbid(unsafe_code)]`） |
 | `crates/qi_inspection_desktop` | 巡检记录 Windows 桌面端（`eframe` + `rfd`） |
@@ -98,13 +99,17 @@ node sdk\node\test_qi_runtime.mjs
 dotnet run --project sdk\dotnet\QiRuntime\QiRuntime.csproj
 javac -d sdk\java\out sdk\java\src\dev\qi\runtime\*.java; java -cp sdk\java\out dev.qi.runtime.QiSmokeTest
 
-# 旗舰样板、HTTP 签名 .lybc 自动回滚、审计回流 replay 与 1 万条压测
+# 旗舰样板、MCP 安全代理、HTTP 签名 .lybc 自动回滚、审计回流 replay 与 1 万条压测
 python examples\python_ai_agent_guardrail\demo_guardrail.py
 python examples\python_ai_agent_guardrail\demo_middleware_replay.py
 python examples\python_crm_cmdb_gateway\demo_gateway.py
 python examples\python_crm_cmdb_gateway\demo_http_pull_hotswap.py
+node examples\mcp_guardrail_proxy\test_mcp_proxy.mjs
 python verification\benchmark_10k_soak.py
 .\target\release\qi.exe replay --source examples/python_crm_cmdb_gateway/tenant_acme_v1.qi --dataset examples/python_crm_cmdb_gateway/golden_crm_quotes.jsonl
+
+# 或一键执行全部离线企业回归门禁（生成 target\verification\enterprise-suite\result.json 回执）
+.\scripts\verify-enterprise-suite.ps1
 
 # 验证 Unix / macOS local_io 后端编译（通过已安装的 Unix 目标）
 cargo check -p qi_app_runner --target x86_64-linux-android --offline

@@ -298,6 +298,61 @@ pub extern "system" fn Java_dev_qi_runtime_NativeBridge_registryAudits<'caller>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_dev_qi_runtime_NativeBridge_compileToArtifact<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    req_json: JByteArray<'caller>,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env| -> NativeResult<JByteArray<'caller>> {
+            let bytes = read_bytes(env, &req_json)?;
+            json_bytes(env, &api::compile_to_artifact_json(&bytes))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_qi_runtime_NativeBridge_registrySetPolicy<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    registry_handle: jlong,
+    req_json: JByteArray<'caller>,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env| -> NativeResult<JByteArray<'caller>> {
+            let bytes = read_bytes(env, &req_json)?;
+            json_bytes(env, &api::registry_set_policy(registry_handle, &bytes))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_qi_runtime_NativeBridge_keygen<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env| -> NativeResult<JByteArray<'caller>> {
+            json_bytes(env, &api::keygen())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_qi_runtime_NativeBridge_signRule<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    req_json: JByteArray<'caller>,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env| -> NativeResult<JByteArray<'caller>> {
+            let bytes = read_bytes(env, &req_json)?;
+            json_bytes(env, &api::sign_rule(&bytes))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_dev_qi_runtime_NativeBridge_registryFree<'caller>(
     _unowned: EnvUnowned<'caller>,
     _this: JObject<'caller>,

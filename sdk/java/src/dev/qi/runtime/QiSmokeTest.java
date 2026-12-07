@@ -68,6 +68,89 @@ public final class QiSmokeTest {
             }
         }
 
+        // Full multi-tenant signed .lybc zero-compile hot-swap + tamper rejection + health auto-rollback
+        Map<String, Object> keys = rt.keygen();
+        String privHex = String.valueOf(keys.get("private_pkcs8_hex"));
+        String pubHex = String.valueOf(keys.get("public_key_hex"));
+
+        byte[] v1Art = rt.compileToArtifact(
+            "import qi_std.decimal as dec\n" +
+            "fun quote(price: String, qty: Int) -> String {\n" +
+            "    match dec.parse(price) {\n" +
+            "        dec.DecimalResult::Ok(p) => {\n" +
+            "            match dec.from_int(qty, 0) {\n" +
+            "                dec.DecimalResult::Ok(q) => {\n" +
+            "                    match dec.mul(p, q, 2, dec.RoundingMode::HalfEven) {\n" +
+            "                        dec.DecimalResult::Ok(t) => { return dec.to_string(t) }\n" +
+            "                        _ => { return \"ERR\" }\n" +
+            "                    }\n" +
+            "                }\n" +
+            "                _ => { return \"ERR\" }\n" +
+            "            }\n" +
+            "        }\n" +
+            "        _ => { return \"ERR\" }\n" +
+            "    }\n" +
+            "}\n" +
+            "fun main() {}\n"
+        );
+        byte[] badArt = rt.compileToArtifact(
+            "fun quote(price: String, qty: Int) -> String {\n" +
+            "    let x = qty\n" +
+            "    while true { x = x + 1 }\n" +
+            "    return price\n" +
+            "}\n" +
+            "fun main() {}\n",
+            "bad.qi",
+            "none"
+        );
+
+        Map<String, Object> envV1 = rt.signArtifact(privHex, "bank-java", "lybc-v1", v1Art);
+        Map<String, Object> envBad = rt.signArtifact(privHex, "bank-java", "lybc-v2-bad", badArt);
+
+        try (QiRuntime.RuleRegistry reg = rt.createRegistry()) {
+            // Tamper rejection
+            Map<String, Object> tampered = new java.util.LinkedHashMap<String, Object>(envV1);
+            String origPayload = String.valueOf(envV1.get("payload_utf8"));
+            tampered.put("payload_utf8", (origPayload.startsWith("ff") ? "00" : "ff") + origPayload.substring(2));
+            boolean tamperRejected = false;
+            try {
+                reg.deploySignedArtifact(tampered, pubHex);
+            } catch (QiRuntime.QiException ex) {
+                tamperRejected = true;
+            }
+            if (!tamperRejected) throw new AssertionError("Tampered signed artifact was not rejected");
+
+            reg.setAutoRollback("bank-java", 2L, true, true);
+            reg.deploySignedArtifact(envV1, pubHex);
+            Map<String, Object> r1 = reg.invoke("bank-java", "quote", Arrays.asList("19.99", 3L), 50L, 500000L, null);
+            if (!"59.97".equals(r1.get("value"))) throw new AssertionError("Unexpected v1 registry result: " + r1);
+
+            // Deploy defective v2 -> 2 consecutive 2ms timeouts trigger automatic health rollback to lybc-v1
+            reg.deploySignedArtifact(envBad, pubHex);
+            for (int attempt = 0; attempt < 2; attempt++) {
+                boolean hit = false;
+                try {
+                    reg.invoke("bank-java", "quote", Arrays.asList("19.99", 3L), 2L, 50000L, null);
+                } catch (QiRuntime.QiException ex) {
+                    if ("limit_exceeded".equals(ex.outcome)) hit = true;
+                }
+                if (!hit) throw new AssertionError("Expected limit_exceeded on defective v2 attempt " + attempt);
+            }
+
+            // Next call self-heals automatically on restored lybc-v1!
+            Map<String, Object> recovered = reg.invoke("bank-java", "quote", Arrays.asList("19.99", 3L), 50L, 500000L, null);
+            if (!"lybc-v1".equals(recovered.get("rule_version")) || !"59.97".equals(recovered.get("value"))) {
+                throw new AssertionError("Auto-rollback failed: " + recovered);
+            }
+            String prom = reg.prometheusMetrics();
+            if (!prom.contains("qi_rule_auto_rollbacks_total{tenant=\"bank-java\"} 1")) {
+                throw new AssertionError("Missing auto-rollback Prometheus metric:\n" + prom);
+            }
+            if (reg.recentAudits(10).isEmpty()) {
+                throw new AssertionError("Expected non-empty audit events");
+            }
+        }
+
         long finalHandles = rt.liveHandleCount();
         if (finalHandles != baseHandles) {
             throw new AssertionError("Handle leak: base=" + baseHandles + " final=" + finalHandles);

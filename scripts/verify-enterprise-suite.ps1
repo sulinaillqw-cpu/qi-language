@@ -1,0 +1,152 @@
+<#
+.SYNOPSIS
+Unified offline enterprise verification gate for Qi Language:
+Rust workspace + release binaries/DLLs + qi_std + Python/Node/.NET/Java SDKs +
+flagship enterprise demos + MCP Guardrail Proxy + 10k replay / 40k soak benchmark.
+#>
+param(
+    [string]$OutputDirectory = "",
+    [switch]$SkipRustWorkspaceTests,
+    [switch]$SkipSoakBenchmark
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$env:PATH = "C:\Users\Xiao Lin\.cargo\bin;" + $env:PATH
+
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    $OutputDirectory = Join-Path $RepoRoot "target\verification\enterprise-suite"
+}
+New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+
+$Results = [System.Collections.Generic.List[object]]::new()
+$AllPassed = $true
+
+function Invoke-GateStep {
+    param(
+        [string]$Name,
+        [scriptblock]$Action
+    )
+    Write-Host "==> [$Name]" -ForegroundColor Cyan
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $exitCode = 0
+    $logPath = Join-Path $OutputDirectory ($Name -replace '[^A-Za-z0-9_-]', '_')
+    $logFile = "$logPath.log"
+    try {
+        & $Action 2>&1 | Tee-Object -FilePath $logFile | Out-Null
+        if ($null -ne $LASTEXITCODE) {
+            $exitCode = $LASTEXITCODE
+        }
+    } catch {
+        $_ | Out-File -FilePath $logFile -Append -Encoding utf8
+        $exitCode = 1
+    }
+    $sw.Stop()
+    $ok = ($exitCode -eq 0)
+    if (-not $ok) { $script:AllPassed = $false }
+    $status = if ($ok) { "PASS" } else { "FAIL (exit $exitCode)" }
+    $color = if ($ok) { "Green" } else { "Red" }
+    Write-Host "    $status ($([math]::Round($sw.Elapsed.TotalSeconds, 2))s) -> $logFile" -ForegroundColor $color
+    $Results.Add([PSCustomObject]@{
+        name        = $Name
+        passed      = $ok
+        exit_code   = $exitCode
+        duration_s  = [math]::Round($sw.Elapsed.TotalSeconds, 3)
+        log_file    = $logFile
+    })
+}
+
+Push-Location $RepoRoot
+try {
+    if (-not $SkipRustWorkspaceTests) {
+        Invoke-GateStep "rust_workspace_tests" {
+            cargo test --workspace -j 2 --offline
+        }
+    }
+
+    Invoke-GateStep "rust_release_builds" {
+        cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --offline
+    }
+
+    Invoke-GateStep "qi_std_tests" {
+        Push-Location (Join-Path $RepoRoot "libraries\qi_std")
+        try {
+            & (Join-Path $RepoRoot "target\release\qi.exe") test
+        } finally {
+            Pop-Location
+        }
+    }
+
+    Invoke-GateStep "sdk_python_ctypes" {
+        python (Join-Path $RepoRoot "sdk\python\test_qi_runtime.py")
+    }
+
+    Invoke-GateStep "sdk_node_napi" {
+        node (Join-Path $RepoRoot "sdk\node\test_qi_runtime.mjs")
+    }
+
+    Invoke-GateStep "sdk_dotnet_pinvoke" {
+        dotnet run --project (Join-Path $RepoRoot "sdk\dotnet\QiRuntime\QiRuntime.csproj")
+    }
+
+    Invoke-GateStep "sdk_java_jni" {
+        $outDir = Join-Path $RepoRoot "sdk\java\out"
+        New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+        javac -d $outDir (Get-ChildItem (Join-Path $RepoRoot "sdk\java\src\dev\qi\runtime\*.java")).FullName
+        if ($LASTEXITCODE -eq 0) {
+            java -cp $outDir dev.qi.runtime.QiSmokeTest
+        }
+    }
+
+    Invoke-GateStep "demo_ai_guardrail" {
+        python (Join-Path $RepoRoot "examples\python_ai_agent_guardrail\demo_guardrail.py")
+    }
+
+    Invoke-GateStep "demo_guardrail_middleware_replay" {
+        python (Join-Path $RepoRoot "examples\python_ai_agent_guardrail\demo_middleware_replay.py")
+    }
+
+    Invoke-GateStep "demo_crm_cmdb_gateway" {
+        python (Join-Path $RepoRoot "examples\python_crm_cmdb_gateway\demo_gateway.py")
+    }
+
+    Invoke-GateStep "demo_http_signed_lybc_autorollback" {
+        python (Join-Path $RepoRoot "examples\python_crm_cmdb_gateway\demo_http_pull_hotswap.py")
+    }
+
+    Invoke-GateStep "mcp_guardrail_proxy_e2e" {
+        node (Join-Path $RepoRoot "examples\mcp_guardrail_proxy\test_mcp_proxy.mjs")
+    }
+
+    if (-not $SkipSoakBenchmark) {
+        Invoke-GateStep "benchmark_10k_replay_and_40k_soak" {
+            python (Join-Path $RepoRoot "verification\benchmark_10k_soak.py")
+        }
+    }
+} finally {
+    Pop-Location
+}
+
+$Receipt = [PSCustomObject]@{
+    timestamp_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    repo_root     = $RepoRoot
+    all_passed    = $AllPassed
+    unverified_on_this_host = @(
+        "Go cgo SDK (go toolchain not installed on host)",
+        "Physical ARM64 / 16 KiB Android device",
+        "macOS / iOS Xcode XCFramework runtime"
+    )
+    steps         = $Results
+}
+
+$ReceiptPath = Join-Path $OutputDirectory "result.json"
+$Receipt | ConvertTo-Json -Depth 6 | Set-Content -Path $ReceiptPath -Encoding utf8
+Write-Host ""
+Write-Host "Enterprise verification receipt written to: $ReceiptPath" -ForegroundColor Yellow
+
+if (-not $AllPassed) {
+    Write-Error "One or more enterprise verification gates failed."
+    exit 1
+}
+Write-Host "ENTERPRISE_SUITE_ALL_GREEN" -ForegroundColor Green
+exit 0

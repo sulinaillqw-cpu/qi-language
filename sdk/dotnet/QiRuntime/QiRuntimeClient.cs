@@ -27,6 +27,12 @@ internal static partial class NativeMethods
     );
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_compile_to_artifact(
+        byte[] reqJsonPtr,
+        UIntPtr reqJsonLen
+    );
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     public static extern QiByteBuffer qi_runtime_load_artifact(
         byte[] artifactPtr,
         UIntPtr artifactLen,
@@ -71,6 +77,53 @@ internal static partial class NativeMethods
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int qi_runtime_function_free(long fnHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern long qi_runtime_registry_create();
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_registry_deploy(
+        long registryHandle,
+        byte[] reqJsonPtr,
+        UIntPtr reqJsonLen
+    );
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_registry_set_policy(
+        long registryHandle,
+        byte[] reqJsonPtr,
+        UIntPtr reqJsonLen
+    );
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_registry_rollback(
+        long registryHandle,
+        byte[] tenantUtf8,
+        UIntPtr tenantLen
+    );
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_registry_invoke(
+        long registryHandle,
+        byte[] reqJsonPtr,
+        UIntPtr reqJsonLen,
+        long cancelHandle
+    );
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_registry_metrics(long registryHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_registry_audits(long registryHandle, UIntPtr limit);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int qi_runtime_registry_free(long registryHandle);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_keygen();
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_sign_rule(byte[] reqJsonPtr, UIntPtr reqJsonLen);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     public static extern ulong qi_runtime_live_handle_count();
@@ -250,6 +303,7 @@ public sealed class QiRuntime
     public uint AbiVersion => NativeMethods.qi_runtime_abi_version();
     public ulong LiveHandleCount() => NativeMethods.qi_runtime_live_handle_count();
     public QiCancelToken CreateCancelToken() => new();
+    public QiRuleRegistry CreateRegistry() => new();
 
     public QiProgram Compile(string source, string name = "src/main.qi", string includeStd = "auto")
     {
@@ -258,6 +312,71 @@ public sealed class QiRuntime
         if (!doc.RootElement.TryGetProperty("ok", out var okProp) || !okProp.GetBoolean() || handle <= 0)
             throw BuildException(doc.RootElement);
         return new QiProgram(handle);
+    }
+
+    public byte[] CompileToArtifact(string source, string name = "src/main.qi", string includeStd = "auto")
+    {
+        var req = JsonSerializer.SerializeToUtf8Bytes(new { name, source, include_std = includeStd });
+        using var doc = TakeJson(NativeMethods.qi_runtime_compile_to_artifact(req, (UIntPtr)req.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var okProp) || !okProp.GetBoolean())
+            throw BuildException(doc.RootElement);
+        var hex = doc.RootElement.GetProperty("artifact_hex").GetString() ?? "";
+        return Convert.FromHexString(hex);
+    }
+
+    public QiProgram LoadArtifact(byte[] artifactBytes)
+    {
+        using var doc = TakeJson(NativeMethods.qi_runtime_load_artifact(artifactBytes, (UIntPtr)artifactBytes.Length, out var handle));
+        if (!doc.RootElement.TryGetProperty("ok", out var okProp) || !okProp.GetBoolean() || handle <= 0)
+            throw BuildException(doc.RootElement);
+        return new QiProgram(handle);
+    }
+
+    public (string PrivatePkcs8Hex, string PublicKeyHex) Keygen()
+    {
+        using var doc = TakeJson(NativeMethods.qi_runtime_keygen());
+        if (!doc.RootElement.TryGetProperty("ok", out var okProp) || !okProp.GetBoolean())
+            throw BuildException(doc.RootElement);
+        return (
+            doc.RootElement.GetProperty("private_pkcs8_hex").GetString()!,
+            doc.RootElement.GetProperty("public_key_hex").GetString()!
+        );
+    }
+
+    public JsonDocument SignRule(
+        string privatePkcs8Hex,
+        string tenantId,
+        string ruleVersion,
+        string payloadUtf8,
+        string payloadKind = "sources")
+    {
+        var req = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            private_pkcs8_hex = privatePkcs8Hex,
+            tenant_id = tenantId,
+            rule_version = ruleVersion,
+            payload_kind = payloadKind,
+            payload_utf8 = payloadUtf8
+        });
+        using var doc = TakeJson(NativeMethods.qi_runtime_sign_rule(req, (UIntPtr)req.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var okProp) || !okProp.GetBoolean())
+            throw BuildException(doc.RootElement);
+        return JsonDocument.Parse(doc.RootElement.GetProperty("envelope").GetRawText());
+    }
+
+    public JsonDocument SignArtifact(
+        string privatePkcs8Hex,
+        string tenantId,
+        string ruleVersion,
+        byte[] artifactBytes)
+    {
+        return SignRule(
+            privatePkcs8Hex,
+            tenantId,
+            ruleVersion,
+            Convert.ToHexString(artifactBytes).ToLowerInvariant(),
+            "artifact_hex"
+        );
     }
 
     internal static JsonDocument TakeJson(QiByteBuffer buffer)
@@ -285,4 +404,164 @@ public sealed class QiRuntime
         var msg = root.TryGetProperty("message", out var m) ? m.GetString() ?? "unknown error" : "unknown error";
         return new QiRuntimeException(outcome, stage, code, msg);
     }
+}
+
+public sealed class QiRuleRegistry : IDisposable
+{
+    private long _handle;
+
+    internal QiRuleRegistry()
+    {
+        _handle = NativeMethods.qi_runtime_registry_create();
+        if (_handle <= 0)
+            throw new QiRuntimeException("resource_error", "init", "RegistryCreateFailed", "Failed to create registry");
+    }
+
+    public JsonDocument Deploy(string tenantId, string ruleVersion, string source, string includeStd = "auto")
+    {
+        EnsureOpen();
+        var req = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            mode = "sources",
+            tenant_id = tenantId,
+            rule_version = ruleVersion,
+            name = "src/main.qi",
+            source,
+            include_std = includeStd
+        });
+        var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_deploy(_handle, req, (UIntPtr)req.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+        {
+            using (doc) throw QiRuntime.BuildException(doc.RootElement);
+        }
+        return doc;
+    }
+
+    public JsonDocument DeployArtifact(string tenantId, string ruleVersion, byte[] artifactBytes)
+    {
+        EnsureOpen();
+        var req = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            mode = "artifact_hex",
+            tenant_id = tenantId,
+            rule_version = ruleVersion,
+            artifact_hex = Convert.ToHexString(artifactBytes).ToLowerInvariant()
+        });
+        var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_deploy(_handle, req, (UIntPtr)req.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+        {
+            using (doc) throw QiRuntime.BuildException(doc.RootElement);
+        }
+        return doc;
+    }
+
+    public JsonDocument DeploySignedArtifact(JsonElement envelope, string trustedPublicKeyHex)
+    {
+        EnsureOpen();
+        var req = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            mode = "signed_artifact",
+            envelope,
+            trusted_public_key_hex = trustedPublicKeyHex
+        });
+        var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_deploy(_handle, req, (UIntPtr)req.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+        {
+            using (doc) throw QiRuntime.BuildException(doc.RootElement);
+        }
+        return doc;
+    }
+
+    public void SetAutoRollback(
+        string tenantId,
+        ulong maxConsecutiveFailures = 2,
+        bool rollbackOnLimitExceeded = true,
+        bool rollbackOnSourceFailure = true)
+    {
+        EnsureOpen();
+        var req = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            tenant_id = tenantId,
+            max_consecutive_failures = maxConsecutiveFailures,
+            rollback_on_limit_exceeded = rollbackOnLimitExceeded,
+            rollback_on_source_failure = rollbackOnSourceFailure
+        });
+        using var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_set_policy(_handle, req, (UIntPtr)req.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+            throw QiRuntime.BuildException(doc.RootElement);
+    }
+
+    public JsonDocument Rollback(string tenantId)
+    {
+        EnsureOpen();
+        var tenant = Encoding.UTF8.GetBytes(tenantId);
+        var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_rollback(_handle, tenant, (UIntPtr)tenant.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+        {
+            using (doc) throw QiRuntime.BuildException(doc.RootElement);
+        }
+        return doc;
+    }
+
+    public JsonDocument Invoke(
+        string tenantId,
+        string functionName,
+        object? args = null,
+        ulong? timeoutMs = null,
+        ulong? maxInstructions = null,
+        QiCancelToken? cancelToken = null)
+    {
+        EnsureOpen();
+        var limits = new Dictionary<string, object>();
+        if (timeoutMs.HasValue) limits["timeout_ms"] = timeoutMs.Value;
+        if (maxInstructions.HasValue) limits["max_instructions"] = maxInstructions.Value;
+        var req = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            tenant_id = tenantId,
+            function = functionName,
+            args = args ?? Array.Empty<object>(),
+            limits
+        });
+        var cancelH = cancelToken?.Handle ?? 0;
+        var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_invoke(_handle, req, (UIntPtr)req.Length, cancelH));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+        {
+            using (doc) throw QiRuntime.BuildException(doc.RootElement);
+        }
+        return doc;
+    }
+
+    public string PrometheusMetrics()
+    {
+        EnsureOpen();
+        using var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_metrics(_handle));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+            throw QiRuntime.BuildException(doc.RootElement);
+        return doc.RootElement.GetProperty("prometheus").GetString() ?? "";
+    }
+
+    public JsonDocument RecentAudits(int limit = 50)
+    {
+        EnsureOpen();
+        var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_audits(_handle, (UIntPtr)Math.Max(0, limit)));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+        {
+            using (doc) throw QiRuntime.BuildException(doc.RootElement);
+        }
+        return doc;
+    }
+
+    private void EnsureOpen()
+    {
+        if (_handle <= 0) throw new ObjectDisposedException(nameof(QiRuleRegistry));
+    }
+
+    public void Dispose()
+    {
+        var h = Interlocked.Exchange(ref _handle, 0);
+        if (h > 0) NativeMethods.qi_runtime_registry_free(h);
+        GC.SuppressFinalize(this);
+    }
+
+    ~QiRuleRegistry() => Dispose();
 }
