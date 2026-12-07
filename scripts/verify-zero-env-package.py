@@ -216,33 +216,55 @@ def main() -> int:
             'import qi_std.json as json\n'
             'import qi_std.list as list\n'
             'import qi_std.pattern as pat\n'
+            'enum Risk {\n'
+            '    Score(Int)\n'
+            '    Low\n'
+            '    None\n'
+            '}\n'
+            'fun tag(r: Risk) -> String {\n'
+            '    match r {\n'
+            '        Risk::Score(n) if n >= 6 => { return "hi" }\n'
+            '        Risk::Score(_) => { return "mid" }\n'
+            '        Risk::Low | Risk::None => { return "ok" }\n'
+            '    }\n'
+            '}\n'
             'fun main() {\n'
             '    let raw = r#"{"user":"qi","nums":[3,1,2]}"#\n'
-            '    match json.parse(raw) {\n'
-            '        json.JsonParseResult::Ok(d) => {\n'
-            '            let xs = list.sort_int([\n'
-            '                json.path_int_or(d, "nums.0", 0),\n'
-            '                json.path_int_or(d, "nums.1", 0),\n'
-            '                json.path_int_or(d, "nums.2", 0),\n'
-            '            ])\n'
-            '            let total = 0\n'
-            '            for n in xs { total += n }\n'
-            '            let ok = false\n'
-            '            match pat.compile(r"(?i)^qi$") {\n'
-            '                pat.CompileResult::Ok(p) => { ok = pat.is_match(p, json.path_string_or(d, "user", "")) }\n'
-            '                pat.CompileResult::Err(_) => { ok = false }\n'
-            '            }\n'
-            '            println(f"ok={ok},sum={total},rem={total % 4}")\n'
+            '    if let json.JsonParseResult::Ok(d) = json.parse(raw) {\n'
+            '        let xs = list.sort_int([\n'
+            '            json.path_int_or(d, "nums.0", 0),\n'
+            '            json.path_int_or(d, "nums.1", 0),\n'
+            '            json.path_int_or(d, "nums.2", 0),\n'
+            '        ])\n'
+            '        let total = 0\n'
+            '        for n in xs { total += n }\n'
+            '        let ok = false\n'
+            '        if let pat.CompileResult::Ok(p) = pat.compile(r"(?i)^qi$") {\n'
+            '            ok = pat.is_match(p, json.path_string_or(d, "user", ""))\n'
             '        }\n'
-            '        json.JsonParseResult::Err(e) => { println(e) }\n'
+            '        println(f"ok={ok},sum={total},rem={total % 4},tag={tag(Risk::Score(total))}")\n'
             '    }\n'
             '}\n',
             encoding="utf-8",
         )
         run_out = run_checked([str(qi_bin), "run", str(sample)], sandbox, env)
-        if run_out != "ok=true,sum=6,rem=2":
+        if run_out != "ok=true,sum=6,rem=2,tag=hi":
             raise RuntimeError(f"Unexpected standalone run output: {run_out!r}")
         print(f"[zero-env] standalone run => {run_out}")
+
+        prof_out = run_checked([str(qi_bin), "run", str(sample), "--profile", "--json"], sandbox, env)
+        if '"profile_format_version":1' not in prof_out.replace(" ", ""):
+            raise RuntimeError(f"Unexpected --profile --json output: {prof_out!r}")
+        print("[zero-env] run --profile --json => ok")
+
+        bench_out = run_checked(
+            [str(qi_bin), "bench", "--source", str(sample), "--iterations", "5", "--warmup", "1", "--json"],
+            sandbox,
+            env,
+        )
+        if '"bench_format_version":1' not in bench_out.replace(" ", ""):
+            raise RuntimeError(f"Unexpected bench --json output: {bench_out!r}")
+        print("[zero-env] bench --json => ok")
 
         replay_out = run_checked(
             [

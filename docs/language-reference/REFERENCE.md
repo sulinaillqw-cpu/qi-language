@@ -55,7 +55,7 @@ fun main() {
 }
 ```
 
-`for` 同时支持左闭右开整数范围（`for i in 0..n`）与直接遍历 `List<T>` 元素（`for item in items`）。范围循环起点求值一次、终点逐轮求值；集合循环先对列表表达式求值一次，再按序绑定元素且与 `break`/`continue` 兼容。if/while 条件必须为 Bool。match 是语句，枚举分支需穷尽，`_` 分支放在末尾。
+`for` 同时支持左闭右开整数范围（`for i in 0..n`）与直接遍历 `List<T>` 元素（`for item in items`）。范围循环起点求值一次、终点逐轮求值；集合循环先对列表表达式求值一次，再按序绑定元素且与 `break`/`continue` 兼容。`if`/`while` 条件必须为 `Bool`。`match` 是语句，支持枚举分支穷尽匹配、多模式合并（`Enum::A | Enum::B => { ... }`，无绑定变量）与 `Bool` 条件守卫（`Enum::Code(n) if n >= 500 => { ... }`，带守卫的分支不计入穷尽覆盖，仍需无守卫兜底或末尾 `_`）。`if let Pattern = expr { ... } [else { ... } | else if ...]` 为枚举解构语法糖（同样支持 `|` 多模式），在前端直接降级为 `match`。
 
 ## 文本与数值
 
@@ -118,6 +118,6 @@ Application 使用 `app_main(List<String>) -> AppResult`，通过结果返回 st
 
 ## 运行与工具
 
-当前 CLI 提供 new、check、run、build、run-artifact、test、fmt、pack、debug、explain、editor、lsp 和 dap。`check --json` 提供结构化诊断，源位置使用 UTF-8 字节偏移及可得行列。
+当前 CLI 提供 `new`、`check`、`run`（含 `--bounded`、`--metrics`、`--profile [--json]`）、`eval`、`repl`、`bench`、`playground`、`build`、`run-artifact`、`test`（含 `--filter`、`--metrics`、`--json`）、`replay`、`cartridge`、`hub`、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`（含 `///` 文档注释 Hover 与补全）和 `dap`。`check --json` 提供结构化诊断，源位置使用 UTF-8 字节偏移及可得行列。
 
 运行资源限制采用协作检查。compile、lower、prepare、input、run、output 各阶段的覆盖范围和用量应分别记录。普通 Typed 启动编译尚无硬抢占保证。源码模块与泛型 helper 继续使用既有共享 IR，Float 与新服务使用共享 v12 契约，旧制品由对应版本兼容路径处理。

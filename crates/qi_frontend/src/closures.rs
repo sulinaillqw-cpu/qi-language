@@ -79,6 +79,9 @@ pub(super) fn collect_free_block(
                             nested.insert(name.clone());
                         }
                     }
+                    if let Some(guard) = &arm.guard {
+                        collect_free_expression(guard, &nested, free, observe)?;
+                    }
                     collect_free_block(&arm.body, &nested, free, observe)?;
                 }
             }

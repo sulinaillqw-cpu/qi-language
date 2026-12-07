@@ -683,6 +683,95 @@ impl<'t> Parser<'t, '_> {
         }
     }
 
+    fn parse_match_pattern(&mut self) -> Result<(MatchPattern, Span), ParseError> {
+        let (ty, mut ty_span) = self.qualified_name("enum pattern or `_`")?;
+        let type_args = if matches!(self.peek_kind(), Some(TokenKind::Lt)) {
+            let args = self.parse_type_arguments()?;
+            ty_span = ty_span
+                .cover(self.tokens[self.pos - 1].span)
+                .unwrap_or(ty_span);
+            args
+        } else {
+            Vec::new()
+        };
+        if ty == "_" {
+            return Ok((MatchPattern::Wildcard, ty_span));
+        }
+        self.expect(TokenKind::ColonColon, "`::` in enum pattern")?;
+        let (variant, variant_span) = self.expect_ident("variant name")?;
+        let mut pat_span = ty_span.cover(variant_span).unwrap_or(ty_span);
+        let bindings = if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
+            self.pos += 1;
+            self.skip_newlines()?;
+            let mut names = Vec::new();
+            if !matches!(self.peek_kind(), Some(TokenKind::RParen)) {
+                loop {
+                    names.push(self.expect_ident("payload binding or `_`")?);
+                    self.skip_newlines()?;
+                    if !matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                        break;
+                    }
+                    self.pos += 1;
+                    self.skip_newlines()?;
+                }
+            }
+            let rparen = self.expect(TokenKind::RParen, "`)` after payload bindings")?;
+            pat_span = pat_span.cover(rparen).unwrap_or(pat_span);
+            Some(names)
+        } else {
+            None
+        };
+        Ok((
+            MatchPattern::Variant {
+                ty,
+                ty_span,
+                type_args,
+                variant,
+                variant_span,
+                bindings,
+            },
+            pat_span,
+        ))
+    }
+
+    fn parse_match_patterns(&mut self) -> Result<(Vec<(MatchPattern, Span)>, Span), ParseError> {
+        let first = self.parse_match_pattern()?;
+        let mut combined_span = first.1;
+        let mut patterns = vec![first];
+        while matches!(self.peek_kind(), Some(TokenKind::Pipe)) {
+            self.pos += 1;
+            self.skip_newlines()?;
+            let next = self.parse_match_pattern()?;
+            combined_span = combined_span.cover(next.1).unwrap_or(combined_span);
+            patterns.push(next);
+        }
+        if patterns.len() > 1 {
+            for (pat, span) in &patterns {
+                match pat {
+                    MatchPattern::Wildcard => {
+                        return Err(ParseError {
+                            code: "QI3002",
+                            message: "wildcard `_` cannot be combined inside an or-pattern (`|`)".into(),
+                            span: *span,
+                        });
+                    }
+                    MatchPattern::Variant { bindings, .. } => {
+                        if let Some(names) = bindings {
+                            if let Some((_, bind_span)) = names.iter().find(|(n, _)| n != "_") {
+                                return Err(ParseError {
+                                    code: "QI3002",
+                                    message: "or-pattern alternatives (`|`) cannot bind variables; use `_` for ignored payloads or separate arms".into(),
+                                    span: *bind_span,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((patterns, combined_span))
+    }
+
     fn parse_match(&mut self) -> Result<Stmt, ParseError> {
         self.observe()?;
         let start = self.expect(TokenKind::KwMatch, "`match`")?;
@@ -700,57 +789,24 @@ impl<'t> Parser<'t, '_> {
                     arms,
                 });
             }
-            let (ty, mut ty_span) = self.qualified_name("enum pattern or `_`")?;
-            let type_args = if matches!(self.peek_kind(), Some(TokenKind::Lt)) {
-                let args = self.parse_type_arguments()?;
-                ty_span = ty_span
-                    .cover(self.tokens[self.pos - 1].span)
-                    .unwrap_or(ty_span);
-                args
+            let (patterns, _) = self.parse_match_patterns()?;
+            let guard = if matches!(self.peek_kind(), Some(TokenKind::KwIf)) {
+                self.pos += 1;
+                Some(self.parse_expr()?)
             } else {
-                Vec::new()
-            };
-            let pattern = if ty == "_" {
-                MatchPattern::Wildcard
-            } else {
-                self.expect(TokenKind::ColonColon, "`::` in enum pattern")?;
-                let (variant, variant_span) = self.expect_ident("variant name")?;
-                let bindings = if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
-                    self.pos += 1;
-                    self.skip_newlines()?;
-                    let mut names = Vec::new();
-                    if !matches!(self.peek_kind(), Some(TokenKind::RParen)) {
-                        loop {
-                            names.push(self.expect_ident("payload binding or `_`")?);
-                            self.skip_newlines()?;
-                            if !matches!(self.peek_kind(), Some(TokenKind::Comma)) {
-                                break;
-                            }
-                            self.pos += 1;
-                            self.skip_newlines()?;
-                        }
-                    }
-                    self.expect(TokenKind::RParen, "`)` after payload bindings")?;
-                    Some(names)
-                } else {
-                    None
-                };
-                MatchPattern::Variant {
-                    ty,
-                    ty_span,
-                    type_args,
-                    variant,
-                    variant_span,
-                    bindings,
-                }
+                None
             };
             self.expect(TokenKind::FatArrow, "`=>` after match pattern")?;
             let body = self.parse_block()?;
-            arms.push(MatchArm {
-                span: ty_span.cover(body.span).unwrap_or(ty_span),
-                pattern,
-                body,
-            });
+            for (pattern, pat_span) in patterns {
+                arms.push(MatchArm {
+                    span: pat_span.cover(body.span).unwrap_or(pat_span),
+                    pattern,
+                    guard: guard.clone(),
+                    body: body.clone(),
+                    synthetic_fallback: false,
+                });
+            }
         }
     }
 
@@ -840,6 +896,56 @@ impl<'t> Parser<'t, '_> {
     fn parse_if_inner(&mut self) -> Result<Stmt, ParseError> {
         self.observe()?;
         let start = self.expect(TokenKind::KwIf, "`if`")?;
+        if matches!(self.peek_kind(), Some(TokenKind::KwLet)) {
+            self.pos += 1;
+            let (patterns, _) = self.parse_match_patterns()?;
+            self.expect(TokenKind::Eq, "`=` after `if let` pattern")?;
+            let scrutinee = self.parse_expr()?;
+            let then_block = self.parse_block()?;
+            let mut span = start.cover(then_block.span).unwrap_or(start);
+            let else_block = if matches!(self.peek_kind(), Some(TokenKind::KwElse)) {
+                self.pos += 1;
+                if matches!(self.peek_kind(), Some(TokenKind::KwIf)) {
+                    let nested = self.parse_if()?;
+                    let nested_span = stmt_span(&nested);
+                    Block {
+                        span: nested_span,
+                        stmts: vec![nested],
+                    }
+                } else {
+                    self.parse_block()?
+                }
+            } else {
+                Block {
+                    span: then_block.span,
+                    stmts: Vec::new(),
+                }
+            };
+            span = span.cover(else_block.span).unwrap_or(span);
+            let mut arms: Vec<MatchArm> = patterns
+                .into_iter()
+                .map(|(pattern, pat_span)| MatchArm {
+                    span: pat_span.cover(then_block.span).unwrap_or(pat_span),
+                    pattern,
+                    guard: None,
+                    body: then_block.clone(),
+                    synthetic_fallback: false,
+                })
+                .collect();
+            let fallback_span = else_block.span;
+            arms.push(MatchArm {
+                span: fallback_span,
+                pattern: MatchPattern::Wildcard,
+                guard: None,
+                body: else_block,
+                synthetic_fallback: true,
+            });
+            return Ok(Stmt::Match {
+                span,
+                scrutinee,
+                arms,
+            });
+        }
         let cond = self.parse_expr()?;
         let then_block = self.parse_block()?;
 

@@ -262,7 +262,11 @@ pub enum Stmt {
 pub struct MatchArm {
     pub span: Span,
     pub pattern: MatchPattern,
+    pub guard: Option<Expr>,
     pub body: Block,
+    /// True for the compiler-generated fallback arm of `if let` so an
+    /// exhaustive pattern (e.g. a 1-variant enum) does not fail with QI4104.
+    pub synthetic_fallback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

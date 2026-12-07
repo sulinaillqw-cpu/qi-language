@@ -239,3 +239,68 @@ fn foreach_rem_format_and_did_you_mean_diagnostics() {
         "did you mean `email`?",
     );
 }
+
+#[test]
+fn v06_if_let_match_guards_and_or_patterns() {
+    check_ok(
+        r#"
+enum Res {
+    Ok(Int)
+    Warn(Int)
+    Err(String)
+    Empty
+}
+
+fun classify(r: Res) -> Int {
+    match r {
+        Res::Ok(n) if n > 100 => { return 3 }
+        Res::Ok(n) if n > 0 => { return 2 }
+        Res::Ok(_) => { return 1 }
+        Res::Warn(_) | Res::Empty => { return 0 }
+        Res::Err(_) => { return -1 }
+    }
+}
+
+fun main() {
+    let x = Res::Ok(42)
+    let out = 0
+    if let Res::Ok(v) = x {
+        out = v
+    } else if let Res::Warn(w) = x {
+        out = w
+    } else {
+        out = -1
+    }
+    println(classify(x) + out)
+}
+"#,
+    );
+
+    // Non-Bool guard rejected with QI4103
+    check_err(
+        "enum E { A(Int)\n B }\nfun main() { let e = E::A(1)\nmatch e {\n E::A(n) if n => {}\n _ => {}\n} }",
+        "QI4103",
+        "match guard must be Bool",
+    );
+
+    // Guarded arm alone does not satisfy exhaustiveness (QI4108)
+    check_err(
+        "enum E { A(Int)\n B }\nfun main() { let e = E::A(1)\nmatch e {\n E::A(n) if n > 0 => {}\n E::B => {}\n} }",
+        "QI4108",
+        "match does not cover every enum variant",
+    );
+
+    // Or-pattern with variable binding rejected clearly (QI3002)
+    check_err(
+        "enum E { A(Int)\n B(Int) }\nfun main() { let e = E::A(1)\nmatch e {\n E::A(x) | E::B(x) => {}\n} }",
+        "QI3002",
+        "cannot bind variables",
+    );
+
+    // Duplicate variant inside or-pattern rejected (QI4104)
+    check_err(
+        "enum E { A\n B }\nfun main() { let e = E::A\nmatch e {\n E::A | E::A => {}\n E::B => {}\n} }",
+        "QI4104",
+        "duplicate match variant",
+    );
+}

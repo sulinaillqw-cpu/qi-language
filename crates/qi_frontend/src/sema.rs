@@ -558,7 +558,13 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 span,
                 scrutinee,
                 arms,
-            } => self.type_match(context, *span, scrutinee, arms),
+            } => {
+                if arms.iter().any(|arm| arm.guard.is_some()) {
+                    self.type_guarded_match(context, *span, scrutinee, arms)
+                } else {
+                    self.type_match(context, *span, scrutinee, arms)
+                }
+            }
             Stmt::Let {
                 name,
                 name_span,
@@ -985,6 +991,9 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         let mut typed_arms = Vec::new();
         for (arm_index, arm) in arms.iter().enumerate() {
             if covered.iter().all(|covered| *covered) {
+                if arm.synthetic_fallback && arm.body.stmts.is_empty() {
+                    continue;
+                }
                 return Err(semantic(
                     "QI4104",
                     "unreachable match arm after complete coverage",
@@ -1116,6 +1125,305 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 arms: typed_arms,
             },
         })
+    }
+
+    #[inline(never)]
+    fn type_guarded_match(
+        &mut self,
+        context: &mut FnContext,
+        span: Span,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+    ) -> Result<TypedStmt, SemanticError> {
+        self.observe()?;
+        let value = self.type_expr(context, scrutinee)?;
+        let Type::Named(enum_ty) = value.ty.clone() else {
+            return Err(semantic(
+                "QI4102",
+                "match requires an enum value",
+                scrutinee.span,
+            ));
+        };
+        let declaration = self
+            .schema
+            .as_ref()
+            .unwrap()
+            .declaration(&enum_ty)
+            .unwrap()
+            .clone();
+        let RawDeclKind::Enum(variants) = declaration.kind else {
+            return Err(semantic(
+                "QI4102",
+                "match requires an enum value, found struct",
+                scrutinee.span,
+            ));
+        };
+
+        // Pass 1: validate every arm pattern, variant arity, duplicate/unreachable
+        // coverage, and unguarded exhaustiveness.
+        let mut covered = vec![false; variants.len()];
+        let mut arm_targets: Vec<Option<usize>> = Vec::with_capacity(arms.len());
+        let mut explicit_order: Vec<usize> = Vec::new();
+        for (arm_index, arm) in arms.iter().enumerate() {
+            if covered.iter().all(|c| *c) {
+                if arm.synthetic_fallback && arm.body.stmts.is_empty() {
+                    continue;
+                }
+                return Err(semantic(
+                    "QI4104",
+                    "unreachable match arm after complete coverage",
+                    arm.span,
+                ));
+            }
+            match &arm.pattern {
+                MatchPattern::Wildcard => {
+                    if arm.guard.is_none() {
+                        if arm_index + 1 != arms.len() {
+                            return Err(semantic(
+                                "QI4104",
+                                "wildcard match arm must be last",
+                                arm.span,
+                            ));
+                        }
+                        covered.fill(true);
+                    }
+                    arm_targets.push(None);
+                }
+                MatchPattern::Variant {
+                    ty,
+                    ty_span,
+                    variant,
+                    variant_span,
+                    bindings,
+                    ..
+                } => {
+                    let (pattern_ty, _) = self.named_declaration(ty, *ty_span)?;
+                    if pattern_ty != enum_ty {
+                        return Err(semantic(
+                            "QI4102",
+                            "pattern enum type does not match the scrutinee",
+                            *ty_span,
+                        ));
+                    }
+                    let (index, member) = variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.name == *variant)
+                        .ok_or_else(|| {
+                            semantic(
+                                "QI4101",
+                                format!("unknown variant `{variant}`"),
+                                *variant_span,
+                            )
+                        })?;
+                    self.record_variant(&declaration.name, variant, *variant_span);
+                    if covered[index] {
+                        return Err(semantic("QI4104", "duplicate match variant", *variant_span));
+                    }
+                    if arm.guard.is_none() {
+                        covered[index] = true;
+                    }
+                    if member.payloads.is_empty() != bindings.is_none()
+                        || member.payloads.len() != bindings.as_ref().map_or(0, Vec::len)
+                    {
+                        return Err(semantic(
+                            "QI4006",
+                            "pattern payload count or parentheses do not match its variant",
+                            *variant_span,
+                        ));
+                    }
+                    if !explicit_order.contains(&index) {
+                        explicit_order.push(index);
+                    }
+                    arm_targets.push(Some(index));
+                }
+            }
+        }
+        if covered.iter().any(|c| !*c) {
+            return Err(semantic(
+                "QI4108",
+                "match does not cover every enum variant",
+                span,
+            ));
+        }
+
+        let active_arms = &arms[..arm_targets.len()];
+        let mut typed_arms = Vec::with_capacity(explicit_order.len() + 1);
+
+        // Pass 2: emit ONE TypedMatchArm per explicitly mentioned variant, nesting
+        // its applicable guarded arms into an `if guard { ... } else { ... }` chain.
+        for &variant_index in &explicit_order {
+            let member = &variants[variant_index];
+            let mut chain: Vec<&MatchArm> = Vec::new();
+            for (arm, target) in active_arms.iter().zip(arm_targets.iter()) {
+                if *target == Some(variant_index) || target.is_none() {
+                    chain.push(arm);
+                    if arm.guard.is_none() {
+                        break;
+                    }
+                }
+            }
+
+            // Allocate canonical payload LocalIds for any payload position bound by
+            // at least one arm in this variant's chain.
+            let mut slots: Vec<Option<LocalId>> = vec![None; member.payloads.len()];
+            let mut slot_types: Vec<Type> = Vec::with_capacity(member.payloads.len());
+            for payload_idx in 0..member.payloads.len() {
+                let ty = member_type(member.payloads[payload_idx], self.schema.as_ref().unwrap());
+                slot_types.push(ty.clone());
+                let first_bind = chain.iter().find_map(|arm| match &arm.pattern {
+                    MatchPattern::Variant {
+                        bindings: Some(names),
+                        ..
+                    } => names
+                        .get(payload_idx)
+                        .filter(|(name, _)| name != "_")
+                        .cloned(),
+                    _ => None,
+                });
+                if let Some((first_name, first_span)) = first_bind {
+                    let id = LocalId::new(context.next_local);
+                    context.next_local += 1;
+                    context.locals.push(TypedLocal::pattern(
+                        id,
+                        first_name,
+                        first_span,
+                        ty,
+                        enum_ty.clone(),
+                        variant_index,
+                        payload_idx,
+                    ));
+                    slots[payload_idx] = Some(id);
+                }
+            }
+
+            let arm_span = chain[0].span;
+            let body = self.type_guarded_chain(
+                context,
+                &chain,
+                Some((&slots, &slot_types)),
+                arm_span,
+            )?;
+            typed_arms.push(TypedMatchArm {
+                span: arm_span,
+                pattern: TypedMatchPattern::Variant {
+                    variant: variant_index,
+                    bindings: slots,
+                },
+                body,
+            });
+        }
+
+        // Pass 3: if any variants were not explicitly listed, collapse all remaining
+        // variants into ONE `Wildcard` arm containing the wildcard chain.
+        if explicit_order.len() < variants.len() {
+            let wildcard_chain: Vec<&MatchArm> = active_arms
+                .iter()
+                .zip(arm_targets.iter())
+                .filter(|(_, target)| target.is_none())
+                .map(|(arm, _)| arm)
+                .collect();
+            let wc_span = wildcard_chain
+                .first()
+                .map(|a| a.span)
+                .unwrap_or(span);
+            let body = self.type_guarded_chain(context, &wildcard_chain, None, wc_span)?;
+            typed_arms.push(TypedMatchArm {
+                span: wc_span,
+                pattern: TypedMatchPattern::Wildcard,
+                body,
+            });
+        }
+
+        Ok(TypedStmt {
+            span,
+            kind: TypedStmtKind::Match {
+                scrutinee: value,
+                arms: typed_arms,
+            },
+        })
+    }
+
+    fn type_guarded_chain(
+        &mut self,
+        context: &mut FnContext,
+        chain: &[&MatchArm],
+        variant_slots: Option<(&[Option<LocalId>], &[Type])>,
+        fallback_span: Span,
+    ) -> Result<TypedBlock, SemanticError> {
+        let Some((&head, tail)) = chain.split_first() else {
+            return Ok(TypedBlock::new(fallback_span, Vec::new()));
+        };
+        context.scopes.push(HashMap::new());
+        if let (
+            Some((slots, slot_types)),
+            MatchPattern::Variant {
+                bindings: Some(names),
+                ..
+            },
+        ) = (variant_slots, &head.pattern)
+        {
+            for (payload_idx, (name, name_span)) in names.iter().enumerate() {
+                if name == "_" {
+                    continue;
+                }
+                if is_reserved_name(name) {
+                    return Err(semantic(
+                        "QI4005",
+                        format!("pattern binding `{name}` collides with a reserved name"),
+                        *name_span,
+                    ));
+                }
+                if self.lookup(context, name).is_some() {
+                    return Err(semantic(
+                        "QI4104",
+                        format!("duplicate binding name `{name}` in this function"),
+                        *name_span,
+                    ));
+                }
+                let id = slots[payload_idx].expect("canonical payload slot");
+                context
+                    .scopes
+                    .last_mut()
+                    .unwrap()
+                    .insert(name.clone(), (Binding::Pattern(id), slot_types[payload_idx].clone()));
+                self.record_definition(*name_span, *name_span);
+            }
+        }
+
+        let typed_guard = match &head.guard {
+            Some(guard_expr) => {
+                let typed = self.type_expr(context, guard_expr)?;
+                if typed.ty != Type::Bool {
+                    return Err(semantic(
+                        "QI4103",
+                        format!("match guard must be Bool, found {}", typed.ty.name()),
+                        guard_expr.span,
+                    ));
+                }
+                Some(typed)
+            }
+            None => None,
+        };
+        let then_block = self.type_block(context, &head.body)?;
+        context.scopes.pop();
+
+        match typed_guard {
+            None => Ok(then_block),
+            Some(guard_cond) => {
+                let else_block =
+                    self.type_guarded_chain(context, tail, variant_slots, fallback_span)?;
+                Ok(TypedBlock::new(
+                    head.span,
+                    vec![TypedStmt::conditional(
+                        head.span,
+                        guard_cond,
+                        then_block,
+                        Some(else_block),
+                    )],
+                ))
+            }
+        }
     }
 
     fn type_block(
@@ -2795,10 +3103,12 @@ fn rewrite_for_continue(stmts: &[Stmt], var: &str, var_span: Span) -> Vec<Stmt> 
                     .map(|arm| MatchArm {
                         span: arm.span,
                         pattern: arm.pattern.clone(),
+                        guard: arm.guard.clone(),
                         body: Block {
                             span: arm.body.span,
                             stmts: rewrite_for_continue(&arm.body.stmts, var, var_span),
                         },
+                        synthetic_fallback: arm.synthetic_fallback,
                     })
                     .collect(),
             }),
@@ -3394,7 +3704,12 @@ fn collect_schema_mentions<'a>(
                 Stmt::Match {
                     scrutinee, arms, ..
                 } => {
-                    pending.extend(arms.iter().rev().map(|arm| Visit::Block(&arm.body)));
+                    for arm in arms.iter().rev() {
+                        pending.push(Visit::Block(&arm.body));
+                        if let Some(guard) = &arm.guard {
+                            pending.push(Visit::Expression(guard));
+                        }
+                    }
                     pending.push(Visit::Expression(scrutinee));
                 }
                 Stmt::Break { .. } | Stmt::Continue { .. } => {}

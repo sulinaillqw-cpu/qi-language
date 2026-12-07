@@ -115,7 +115,7 @@ jobs:
           )
           node examples/mcp_guardrail_proxy/test_mcp_proxy.mjs
           node examples/mcp_guardrail_proxy/test_mcp_http_gateway.mjs
-          python3 scripts/stage-release-archive.py --version 0.5.0 --target linux-x64 --package-sdks --verify-wheel
+          python3 scripts/stage-release-archive.py --version 0.6.0 --target linux-x64 --package-sdks --verify-wheel
           QI_TEST_BIN="$(pwd)/target/release/qi" node --test editors/vscode-qi/test/protocol.test.cjs editors/vscode-qi/test/commands.test.cjs
 
   macos-enterprise:
@@ -183,7 +183,7 @@ jobs:
           )
           node examples/mcp_guardrail_proxy/test_mcp_proxy.mjs
           node examples/mcp_guardrail_proxy/test_mcp_http_gateway.mjs
-          python3 scripts/stage-release-archive.py --version 0.5.0 --target macos-arm64 --package-sdks --verify-wheel
+          python3 scripts/stage-release-archive.py --version 0.6.0 --target macos-arm64 --package-sdks --verify-wheel
           (
             cd platforms/inspection-apple
             swift test -Xlinker -L"$(pwd)/../../target/release" -Xlinker -rpath -Xlinker "$(pwd)/../../target/release"

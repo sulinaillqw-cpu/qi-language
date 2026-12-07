@@ -233,3 +233,131 @@ fun sort_int(values: List<Int>) -> List<Int> {
     }
     return cur
 }
+
+/// Returns elements in half-open range `[start, end)` with bounds safely clamped.
+fun slice<T>(values: List<T>, start: Int, end: Int) -> List<T> {
+    let n = list_length(values)
+    let lo = start
+    if lo < 0 { lo = 0 }
+    if lo > n { lo = n }
+    let hi = end
+    if hi < lo { hi = lo }
+    if hi > n { hi = n }
+    let out = List<T>()
+    for i in lo..hi {
+        out = list_append(out, values[i])
+    }
+    return out
+}
+
+/// Counts how many elements satisfy `pred`.
+fun count_where<T>(values: List<T>, pred: fun(T) -> Bool) -> Int {
+    let total = 0
+    for item in values {
+        if pred(item) {
+            total += 1
+        }
+    }
+    return total
+}
+
+/// Takes leading elements while `pred(item)` remains `true`.
+fun take_while<T>(values: List<T>, pred: fun(T) -> Bool) -> List<T> {
+    let out = List<T>()
+    for item in values {
+        if !pred(item) {
+            break
+        }
+        out = list_append(out, item)
+    }
+    return out
+}
+
+/// Drops leading elements while `pred(item)` remains `true` and returns the suffix.
+fun drop_while<T>(values: List<T>, pred: fun(T) -> Bool) -> List<T> {
+    let n = list_length(values)
+    let start = 0
+    while start < n && pred(values[start]) {
+        start += 1
+    }
+    return slice<T>(values, start, n)
+}
+
+/// Maps each element to a `List<U>` and flattens all results in order.
+fun flat_map<T, U>(values: List<T>, transform: fun(T) -> List<U>) -> List<U> {
+    let out = List<U>()
+    for item in values {
+        let sub = transform(item)
+        for sub_item in sub {
+            out = list_append(out, sub_item)
+        }
+    }
+    return out
+}
+
+fun cmp_string_le(a: String, b: String) -> Bool {
+    let la = string_length(a)
+    let lb = string_length(b)
+    let limit = la
+    if lb < limit {
+        limit = lb
+    }
+    for i in 0..limit {
+        let ca = string_char_at(a, i)
+        let cb = string_char_at(b, i)
+        if ca < cb {
+            return true
+        }
+        if ca > cb {
+            return false
+        }
+    }
+    return la <= lb
+}
+
+/// Deterministic bottom-up lexicographic merge sort for strings (`O(n log n)` worst-case).
+fun sort_string(values: List<String>) -> List<String> {
+    let n = list_length(values)
+    if n <= 1 {
+        return values
+    }
+    let cur = values
+    let width = 1
+    while width < n {
+        let next = List<String>()
+        let left = 0
+        while left < n {
+            let mid = left + width
+            if mid > n {
+                mid = n
+            }
+            let right = left + width * 2
+            if right > n {
+                right = n
+            }
+            let i = left
+            let j = mid
+            while i < mid && j < right {
+                if cmp_string_le(cur[i], cur[j]) {
+                    next = list_append(next, cur[i])
+                    i += 1
+                } else {
+                    next = list_append(next, cur[j])
+                    j += 1
+                }
+            }
+            while i < mid {
+                next = list_append(next, cur[i])
+                i += 1
+            }
+            while j < right {
+                next = list_append(next, cur[j])
+                j += 1
+            }
+            left += width * 2
+        }
+        cur = next
+        width *= 2
+    }
+    return cur
+}

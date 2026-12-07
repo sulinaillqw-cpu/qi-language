@@ -630,6 +630,9 @@ impl Expander<'_> {
                             }
                         }
                         self.bind_pattern_types(&arm.pattern, &mut nested);
+                        if let Some(guard) = &mut arm.guard {
+                            self.expression(guard, substitutions, &nested, origin)?;
+                        }
                         self.block(&mut arm.body, substitutions, &mut nested, origin)?;
                     }
                 }
@@ -1483,6 +1486,9 @@ fn needs_specialization(
                                     if !type_args.is_empty() {
                                         return Ok(true);
                                     }
+                                }
+                                if let Some(guard) = &arm.guard {
+                                    pending.push(Visit::Expression(guard));
                                 }
                                 pending.push(Visit::Block(&arm.body));
                             }

@@ -6,7 +6,7 @@
 //! - SHA-256 cartridge revocation enforcement
 //! - Prometheus `/metrics` exposition and a zero-dependency web operations console (`GET /`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -132,11 +132,14 @@ impl HubTrust {
     }
 }
 
+const MAX_AUDIT_RING_EVENTS: usize = 256;
+
 struct AuditSink {
     jsonl_path: Option<PathBuf>,
     jsonl_lock: Mutex<()>,
     webhook_url: Option<String>,
     webhook_inflight: Arc<AtomicUsize>,
+    recent: Mutex<VecDeque<Value>>,
 }
 
 impl AuditSink {
@@ -146,13 +149,17 @@ impl AuditSink {
             jsonl_lock: Mutex::new(()),
             webhook_url,
             webhook_inflight: Arc::new(AtomicUsize::new(0)),
+            recent: Mutex::new(VecDeque::new()),
         }
     }
 
+    fn recent_events(&self, limit: usize) -> Vec<Value> {
+        let guard = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = limit.min(MAX_AUDIT_RING_EVENTS);
+        guard.iter().rev().take(cap).cloned().collect()
+    }
+
     fn emit(&self, event: &str, details: Value) {
-        if self.jsonl_path.is_none() && self.webhook_url.is_none() {
-            return;
-        }
         let record = json!({
             "schema": 1,
             "ts_unix_ms": now_unix_ms(),
@@ -160,6 +167,16 @@ impl AuditSink {
             "event": event,
             "details": details,
         });
+        {
+            let mut ring = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+            if ring.len() >= MAX_AUDIT_RING_EVENTS {
+                ring.pop_front();
+            }
+            ring.push_back(record.clone());
+        }
+        if self.jsonl_path.is_none() && self.webhook_url.is_none() {
+            return;
+        }
         let line = record.to_string();
         if let Some(path) = &self.jsonl_path {
             let _guard = self.jsonl_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1006,6 +1023,7 @@ fn route_request(req: &HttpRequest, state: &HubState) -> (u16, &'static str, Vec
             | ("POST", ["api", "v1", "tenants", _, "rollback"])
             | ("POST", ["api", "v1", "tenants", _, "clear-shadow"])
             | ("GET", ["api", "v1", "shadow-diffs"])
+            | ("GET", ["api", "v1", "audit"])
     );
     if needs_admin && !state.is_admin_authorized(req.authorization.as_deref()) {
         return json_resp(
@@ -1039,6 +1057,21 @@ fn route_request(req: &HttpRequest, state: &HubState) -> (u16, &'static str, Vec
         ("GET", ["api", "v1", "trust"]) => {
             let trust = state.trust.read().unwrap_or_else(|e| e.into_inner());
             json_resp(200, json!({"ok": true, "trust": trust.summary_json()}))
+        }
+        ("GET", ["api", "v1", "audit"]) => {
+            let params = parse_query_params(&req.query);
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50)
+                .min(MAX_AUDIT_RING_EVENTS);
+            json_resp(
+                200,
+                json!({
+                    "ok": true,
+                    "events": state.audit.recent_events(limit),
+                }),
+            )
         }
         ("POST", ["api", "v1", "keys"]) => match state.rotate_keys_json(&req.body, true) {
             Ok(val) => {
@@ -1377,40 +1410,72 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Qi Rule Hub — Control Plane</title>
+<title>Qi Rule Hub — Control Plane (Qi（鳍）)</title>
 <style>
-  :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --line:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
+  :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --card2:#1c2330; --line:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
   body { margin:0; font:14px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; background:var(--bg); color:var(--fg); padding:24px; }
   h1 { margin:0 0 8px; font-size:20px; }
-  p.sub { margin:0 0 20px; color:var(--muted); }
+  p.sub { margin:0 0 14px; color:var(--muted); }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:16px; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }
+  .kpi .label { font-size:12px; color:var(--muted); }
+  .kpi .val { font-size:18px; font-weight:700; margin-top:4px; }
   .grid { display:grid; gap:16px; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; }
+  .toolbar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th,td { text-align:left; padding:8px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { color:var(--muted); font-weight:600; }
-  button { background:#21262d; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:4px 10px; cursor:pointer; margin-right:6px; font:inherit; }
+  input, select, textarea, button { background:#0d1117; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; font:inherit; }
+  button { background:#21262d; cursor:pointer; }
+  button.primary { background:#1f6feb; border-color:#388bfd; font-weight:600; }
   button:hover { border-color:var(--accent); }
-  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); } .muted { color:var(--muted); }
   a { color:var(--accent); text-decoration:none; }
+  pre.out { background:#0b0f14; border:1px solid var(--line); border-radius:6px; padding:10px; margin:10px 0 0; overflow:auto; max-height:220px; font-size:12px; }
 </style>
 </head>
 <body>
-  <h1>Qi Rule Hub — Signed Cartridge Control Plane</h1>
+  <h1>Qi（鳍） Rule Hub — Signed Cartridge Control Plane</h1>
   <p class="sub">Ed25519 verified multi-tenant rules · Shadow dual-run diffing · <a href="/api/v1/trust">/api/v1/trust</a> · <a href="/metrics">/metrics</a> · <a href="/api/v1/shadow-diffs?format=jsonl">Export Replay JSONL</a></p>
   <p id="trust-bar" class="sub">Trust: loading...</p>
+  <div class="kpis">
+    <div class="kpi"><div class="label">Deployed Tenants</div><div id="kpi-tenants" class="val">-</div></div>
+    <div class="kpi"><div class="label">Total Calls (OK / Total)</div><div id="kpi-calls" class="val">-</div></div>
+    <div class="kpi"><div class="label">Shadow Divergence Rate</div><div id="kpi-div" class="val">-</div></div>
+    <div class="kpi"><div class="label">Recent Audit Events</div><div id="kpi-audit" class="val">-</div></div>
+  </div>
   <div class="grid">
     <div class="card">
-      <strong>Tenants</strong>
-      <input id="tok" type="password" placeholder="Optional Bearer admin token" style="margin:0 8px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:4px 8px;font:inherit;" />
-      <button onclick="refresh()">Refresh</button>
+      <div class="toolbar">
+        <strong>Tenants</strong>
+        <input id="tok" type="password" placeholder="Optional Bearer admin token" style="width:230px;" />
+        <button onclick="refresh()">Refresh</button>
+        <label class="muted"><input id="auto-ref" type="checkbox" onchange="toggleAuto()" /> Auto-refresh (5s)</label>
+      </div>
       <table><thead><tr><th>Tenant</th><th>Active</th><th>Previous</th><th>Shadow</th><th>Calls (OK/Total)</th><th>Shadow (Match/Diff/Err)</th><th>Actions</th></tr></thead><tbody id="tenants"></tbody></table>
+    </div>
+    <div class="card">
+      <div class="toolbar">
+        <strong>Live Tenant Invoke Sandbox</strong>
+        <select id="inv-tenant"></select>
+        <input id="inv-fn" placeholder="function name" value="eval" style="width:160px;" />
+        <button class="primary" onclick="invokeTenant()">Invoke</button>
+      </div>
+      <textarea id="inv-args" style="width:100%;min-height:60px;" spellcheck="false">[10]</textarea>
+      <pre id="inv-out" class="out"><span class="muted">Select a deployed tenant and click Invoke to test live Active + Shadow execution.</span></pre>
     </div>
     <div class="card">
       <strong>Recent Shadow Diffs</strong>
       <table><thead><tr><th>Seq</th><th>Tenant</th><th>Fn</th><th>Active -&gt; Shadow</th><th>Status</th><th>Diff Fields</th><th>Delta (ins / us)</th></tr></thead><tbody id="diffs"></tbody></table>
     </div>
+    <div class="card">
+      <strong>Recent Control-Plane Audit Events</strong>
+      <table><thead><tr><th>Timestamp</th><th>Event</th><th>Details</th></tr></thead><tbody id="audit"></tbody></table>
+    </div>
   </div>
 <script>
+let autoTimer = null;
 function esc(v) {
   return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
@@ -1418,13 +1483,36 @@ function authHeaders() {
   const t = (document.getElementById('tok')?.value || '').trim();
   return t ? { Authorization: 'Bearer ' + t } : {};
 }
+function toggleAuto() {
+  if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+  if (document.getElementById('auto-ref')?.checked) {
+    autoTimer = setInterval(refresh, 5000);
+  }
+}
 async function act(url) { await fetch(url, { method:'POST', headers: authHeaders() }); await refresh(); }
+async function invokeTenant() {
+  const tid = document.getElementById('inv-tenant').value;
+  const fn = (document.getElementById('inv-fn').value || '').trim();
+  const out = document.getElementById('inv-out');
+  if (!tid || !fn) { out.textContent = 'Select a tenant and enter a function name.'; return; }
+  let args;
+  try { args = JSON.parse(document.getElementById('inv-args').value || '[]'); }
+  catch (e) { out.textContent = 'Invalid JSON args: ' + e.message; return; }
+  const res = await fetch('/api/v1/tenants/' + encodeURIComponent(tid) + '/invoke', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ function: fn, args })
+  }).then(r => r.json());
+  out.textContent = JSON.stringify(res, null, 2);
+  await refresh();
+}
 async function refresh() {
   const headers = authHeaders();
-  const [tRes, dRes, trustRes] = await Promise.all([
+  const [tRes, dRes, trustRes, aRes] = await Promise.all([
     fetch('/api/v1/tenants', { headers }).then(r=>r.json()),
     fetch('/api/v1/shadow-diffs?limit=30', { headers }).then(r=>r.json()).catch(()=>({shadow_diffs:[]})),
-    fetch('/api/v1/trust').then(r=>r.json()).catch(()=>({trust:null}))
+    fetch('/api/v1/trust').then(r=>r.json()).catch(()=>({trust:null})),
+    fetch('/api/v1/audit?limit=25', { headers }).then(r=>r.json()).catch(()=>({events:[]}))
   ]);
   if (trustRes && trustRes.trust) {
     const tr = trustRes.trust;
@@ -1433,7 +1521,28 @@ async function refresh() {
       ? `Trust: root_trust (keys v${tr.keys_version}, active=${tr.active_key_id}, revoked=${tr.revoked_key_count}, source=${tr.source})`
       : `Trust: static_key (active=${tr.active_key_id})`;
   }
-  document.getElementById('tenants').innerHTML = (tRes.tenants||[]).map(t => {
+  const tenants = tRes.tenants || [];
+  let sumOk = 0, sumTotal = 0, sumMatch = 0, sumDiff = 0, sumErr = 0;
+  for (const t of tenants) {
+    sumOk += Number(t.calls_ok ?? 0);
+    sumTotal += Number(t.calls_total ?? 0);
+    sumMatch += Number(t.shadow_matched_total ?? 0);
+    sumDiff += Number(t.shadow_diff_total ?? 0);
+    sumErr += Number(t.shadow_errors_total ?? 0);
+  }
+  const shadowTotal = sumMatch + sumDiff + sumErr;
+  const divPct = shadowTotal > 0 ? ((sumDiff / shadowTotal) * 100).toFixed(1) + '%' : '0.0%';
+  document.getElementById('kpi-tenants').textContent = String(tenants.length);
+  document.getElementById('kpi-calls').textContent = `${sumOk} / ${sumTotal}`;
+  document.getElementById('kpi-div').textContent = `${divPct} (${sumDiff}/${shadowTotal})`;
+  document.getElementById('kpi-audit').textContent = String((aRes.events || []).length);
+
+  const sel = document.getElementById('inv-tenant');
+  const prevSel = sel.value;
+  sel.innerHTML = tenants.map(t => `<option value="${esc(t.tenant_id)}">${esc(t.tenant_id)}</option>`).join('') || '<option value="">(none)</option>';
+  if (prevSel && tenants.some(t => t.tenant_id === prevSel)) sel.value = prevSel;
+
+  document.getElementById('tenants').innerHTML = tenants.map(t => {
     const tid = encodeURIComponent(t.tenant_id);
     return `<tr>
     <td>${esc(t.tenant_id)}</td>
@@ -1455,6 +1564,11 @@ async function refresh() {
     <td>${esc((d.diff_fields||[]).join(', ')||'-')}</td>
     <td>${Number(d.shadow_instructions ?? 0)-Number(d.active_instructions ?? 0)} / ${Number(d.shadow_total_us ?? 0)-Number(d.active_total_us ?? 0)}</td>
   </tr>`).join('') || '<tr><td colspan="7">No shadow runs recorded.</td></tr>';
+  document.getElementById('audit').innerHTML = (aRes.events||[]).map(ev => `<tr>
+    <td>${esc(new Date(Number(ev.ts_unix_ms||0)).toISOString())}</td>
+    <td><strong>${esc(ev.event)}</strong></td>
+    <td>${esc(JSON.stringify(ev.details || {}))}</td>
+  </tr>`).join('') || '<tr><td colspan="3">No audit events recorded yet.</td></tr>';
 }
 refresh();
 </script>
@@ -2064,6 +2178,55 @@ mod tests {
         assert!(events.iter().any(|e| e["event"] == "invoke" && e["details"]["ok"] == true));
         assert!(events.iter().any(|e| e["event"] == "keys_rotate" && e["details"]["ok"] == true));
         assert!(events.iter().any(|e| e["event"] == "keys_rotate" && e["details"]["ok"] == false));
+
+        // In-memory audit ring endpoint requires admin token and exposes recent events
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/audit".into(),
+                query: "limit=10".into(),
+                authorization: None,
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(st, 401);
+        let (st, _, audit_body) = route_request(
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/audit".into(),
+                query: "limit=10".into(),
+                authorization: Some("Bearer root-admin-secret".into()),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200);
+        let audit_json: Value = serde_json::from_slice(&audit_body).unwrap();
+        assert_eq!(audit_json["ok"], true);
+        assert!(audit_json["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"] == "keys_rotate"));
+
+        // Dashboard HTML serves updated live invoke sandbox and audit panel
+        let (st, ct, html_body) = route_request(
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/".into(),
+                query: String::new(),
+                authorization: None,
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200);
+        assert!(ct.contains("text/html"));
+        let html = String::from_utf8_lossy(&html_body);
+        assert!(html.contains("Qi Rule Hub"));
+        assert!(html.contains("Live Tenant Invoke Sandbox"));
+        assert!(html.contains("/api/v1/audit"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

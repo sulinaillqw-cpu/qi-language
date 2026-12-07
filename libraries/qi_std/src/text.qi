@@ -1,5 +1,6 @@
 module text
 
+/// Joins `values` into a single string separated by `separator`.
 fun join(values: List<String>, separator: String) -> String {
     let result = ""
     for index in 0..list_length(values) {
@@ -27,6 +28,7 @@ fun slice_chars(value: String, start: Int, end: Int) -> String {
     return result
 }
 
+/// Trims leading and trailing ASCII whitespace (` `, `\t`, `\n`, `\r`).
 fun trim_ascii(value: String) -> String {
     let first = 0
     let last = string_length(value)
@@ -167,6 +169,7 @@ fun index_of(haystack: String, needle: String) -> Int {
     return index_of_from(haystack, needle, 0)
 }
 
+/// Splits `value` by `sep` (or into single-character strings when `sep` is empty).
 fun split(value: String, sep: String) -> List<String> {
     let out = List<String>()
     let vlen = string_length(value)
@@ -190,6 +193,7 @@ fun split(value: String, sep: String) -> List<String> {
     return out
 }
 
+/// Replaces every non-overlapping occurrence of `from` with `to`.
 fun replace_all(value: String, from: String, to: String) -> String {
     let flen = string_length(from)
     if flen == 0 {
@@ -218,9 +222,63 @@ fun strip_prefix(value: String, prefix: String) -> String {
     return slice_chars(value, string_length(prefix), string_length(value))
 }
 
+/// Removes a single trailing `suffix` if present.
 fun strip_suffix(value: String, suffix: String) -> String {
     if !ends_with(value, suffix) {
         return value
     }
     return slice_chars(value, 0, string_length(value) - string_length(suffix))
+}
+
+/// Pads `value` on the left with `pad` until its character length is at least `width`.
+fun pad_left(value: String, width: Int, pad: String) -> String {
+    let cur = string_length(value)
+    if cur >= width || string_is_empty(pad) {
+        return value
+    }
+    let out = ""
+    let needed = width - cur
+    let plen = string_length(pad)
+    let added = 0
+    while added + plen <= needed {
+        out += pad
+        added += plen
+    }
+    if added < needed {
+        out += slice_chars(pad, 0, needed - added)
+    }
+    return out + value
+}
+
+/// Pads `value` on the right with `pad` until its character length is at least `width`.
+fun pad_right(value: String, width: Int, pad: String) -> String {
+    let cur = string_length(value)
+    if cur >= width || string_is_empty(pad) {
+        return value
+    }
+    let out = value
+    let needed = width - cur
+    let plen = string_length(pad)
+    let added = 0
+    while added + plen <= needed {
+        out += pad
+        added += plen
+    }
+    if added < needed {
+        out += slice_chars(pad, 0, needed - added)
+    }
+    return out
+}
+
+/// Splits text into lines on `\n`, stripping trailing `\r` from CRLF line endings.
+fun lines(value: String) -> List<String> {
+    if string_is_empty(value) {
+        return List<String>()
+    }
+    let raw = split(value, "\n")
+    let out = List<String>()
+    for line in raw {
+        out = list_append(out, strip_suffix(line, "\r"))
+    }
+    return out
 }

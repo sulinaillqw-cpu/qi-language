@@ -213,6 +213,9 @@ pub(super) fn needed(
                                     }
                                     pending.extend(type_args.iter().map(Visit::Type));
                                 }
+                                if let Some(guard) = &arm.guard {
+                                    pending.push(Visit::Expression(guard));
+                                }
                                 pending.push(Visit::Block(&arm.body));
                             }
                         }

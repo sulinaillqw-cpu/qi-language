@@ -1,0 +1,121 @@
+import json as json
+import list as list
+import text as text
+
+enum HttpEvent {
+    Status(Int, String)
+    Ping
+    Pong
+    Closed
+}
+
+enum Single {
+    Only(Int)
+}
+
+fun classify(ev: HttpEvent, strict: Bool) -> String {
+    match ev {
+        HttpEvent::Status(code, host) if code >= 500 => {
+            return f"5xx:{host}:{code}"
+        }
+        HttpEvent::Status(code, _) if code >= 400 && strict => {
+            return f"4xx-strict:{code}"
+        }
+        HttpEvent::Status(code, _) if code >= 400 => {
+            return f"4xx:{code}"
+        }
+        HttpEvent::Status(c, _) => {
+            return f"ok:{c}"
+        }
+        HttpEvent::Ping | HttpEvent::Pong => {
+            return "heartbeat"
+        }
+        HttpEvent::Closed => {
+            return "closed"
+        }
+    }
+}
+
+fun classify_with_wildcard_guard(ev: HttpEvent, panic_mode: Bool) -> String {
+    match ev {
+        HttpEvent::Ping | HttpEvent::Pong => { return "hb" }
+        _ if panic_mode => { return "panic" }
+        _ => { return "other" }
+    }
+}
+
+fun extract_port(raw_json: String) -> Int {
+    if let json.JsonParseResult::Ok(doc) = json.parse(raw_json) {
+        return json.path_int_or(doc, "port", -1)
+    } else {
+        return -99
+    }
+}
+
+fun unwrap_single(s: Single) -> Int {
+    let out = 0
+    if let Single::Only(v) = s {
+        out = v + 10
+    }
+    return out
+}
+
+fun main() {
+    // 1. Guarded match + or-patterns
+    assert(classify(HttpEvent::Status(503, "api"), true) == "5xx:api:503")
+    assert(classify(HttpEvent::Status(404, "api"), true) == "4xx-strict:404")
+    assert(classify(HttpEvent::Status(404, "api"), false) == "4xx:404")
+    assert(classify(HttpEvent::Status(200, "api"), true) == "ok:200")
+    assert(classify(HttpEvent::Ping, false) == "heartbeat")
+    assert(classify(HttpEvent::Pong, false) == "heartbeat")
+    assert(classify(HttpEvent::Closed, false) == "closed")
+
+    // 2. Wildcard guard
+    assert(classify_with_wildcard_guard(HttpEvent::Ping, true) == "hb")
+    assert(classify_with_wildcard_guard(HttpEvent::Closed, true) == "panic")
+    assert(classify_with_wildcard_guard(HttpEvent::Closed, false) == "other")
+
+    // 3. `if let` with `qi_std.json` + 1-variant enum + `else if let` + or-pattern `if let`
+    assert(extract_port(r#"{"port":8443}"#) == 8443)
+    assert(extract_port("{bad") == -99)
+    assert(unwrap_single(Single::Only(32)) == 42)
+
+    let hb_count = 0
+    let events = [HttpEvent::Ping, HttpEvent::Closed, HttpEvent::Pong, HttpEvent::Status(200, "x")]
+    for ev in events {
+        if let HttpEvent::Ping | HttpEvent::Pong = ev {
+            hb_count += 1
+        }
+    }
+    assert(hb_count == 2)
+
+    // 4. Loop continue/break inside guarded match
+    let sum_2xx = 0
+    let codes = [HttpEvent::Status(500, "a"), HttpEvent::Status(201, "b"), HttpEvent::Closed, HttpEvent::Status(200, "c")]
+    for ev in codes {
+        match ev {
+            HttpEvent::Status(n, _) if n >= 500 => { continue }
+            HttpEvent::Status(n, _) => { sum_2xx += n }
+            HttpEvent::Closed => { break }
+            _ => {}
+        }
+    }
+    assert(sum_2xx == 201)
+
+    // 5. New qi_std.list helpers
+    assert(list.slice<Int>([10, 20, 30, 40, 50], 1, 4) == [20, 30, 40])
+    assert(list.slice<Int>([10, 20], -5, 99) == [10, 20])
+    assert(list.count_where<Int>([1, 2, 3, 4, 5, 6], fun(x: Int) -> Bool { return x % 2 == 0 }) == 3)
+    assert(list.take_while<Int>([2, 4, 5, 6], fun(x: Int) -> Bool { return x % 2 == 0 }) == [2, 4])
+    assert(list.drop_while<Int>([2, 4, 5, 6], fun(x: Int) -> Bool { return x % 2 == 0 }) == [5, 6])
+    let expanded = list.flat_map<Int, Int>([1, 2, 3], fun(x: Int) -> List<Int> { return [x, x * 10] })
+    assert(expanded == [1, 10, 2, 20, 3, 30])
+    assert(list.sort_string(["zebra", "alpha", "beta", "alpha", "apple"]) == ["alpha", "alpha", "apple", "beta", "zebra"])
+
+    // 6. New qi_std.text helpers
+    assert(text.pad_left("42", 5, "0") == "00042")
+    assert(text.pad_right("qi", 5, ".") == "qi...")
+    assert(text.pad_left("hello", 3, "0") == "hello")
+    assert(text.lines("a\r\nb\nc") == ["a", "b", "c"])
+    assert(text.lines("") == List<String>())
+}

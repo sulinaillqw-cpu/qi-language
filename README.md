@@ -22,27 +22,32 @@
 
 前往 **[GitHub Releases（Latest）](https://github.com/sulinaillqw-cpu/qi-language/releases/latest)** 下载对应系统压缩包并解压：
 
-- **Windows x64**：`qi-enterprise-0.5.0-windows-x64.zip`（静态 CRT，无需 Rust 与 VC++ 运行库）
-- **Linux x64**：`qi-enterprise-0.5.0-linux-x64.tar.gz`（`musl` 全静态主程序，任意主流发行版解压即跑）
-- **macOS arm64**：`qi-enterprise-0.5.0-macos-arm64.tar.gz`（仅依赖系统自带基础库）
+- **Windows x64**：`qi-enterprise-0.6.0-windows-x64.zip`（静态 CRT，无需 Rust 与 VC++ 运行库）
+- **Linux x64**：`qi-enterprise-0.6.0-linux-x64.tar.gz`（`musl` 全静态主程序，任意主流发行版解压即跑）
+- **macOS arm64**：`qi-enterprise-0.6.0-macos-arm64.tar.gz`（仅依赖系统自带基础库）
 
 解压后在目录内直接运行（无需任何额外依赖或 `qi.toml` 工程配置）：
 
 ```bash
-# 1. 5 秒命令行即时求值
+# 1. 5 秒命令行即时求值 & 交互式终端 REPL
 ./bin/qi eval "[10, 20, 30][1] + 22"                  # -> 42
 ./bin/qi eval 'f"7 % 3 = {7 % 3}"'                    # -> 7 % 3 = 1
+./bin/qi repl                                         # 交互式持久会话（自动挂载 qi_std）
 
-# 2. 直接运行单文件 .qi 规则（自动挂载内置 qi_std 标准库）
+# 2. 直接运行单文件 .qi 规则，或输出函数级指令热点剖析
 ./bin/qi run policies/packs/sql_readonly.qi
+./bin/qi run policies/packs/sql_readonly.qi --profile
 
-# 3. 启动零依赖本地交互式 Web Playground（浏览器访问 http://127.0.0.1:8788）
+# 3. 启动零依赖本地交互式 Web Playground（Shadow 双跑 Diff + 热点条形图，http://127.0.0.1:8788）
 ./bin/qi playground
 
-# 4. 离线回放验证官方 6 大安全域 AI Agent 护栏策略（26 条黄金与对抗用例）
+# 4. 离线回放与确定性指令预算基准测试（26 条官方 AI Agent 护栏用例）
 ./bin/qi replay \
   --source policies/ai_agent_security_pack.qi \
   --dataset policies/golden_ai_agent_security_pack.jsonl
+./bin/qi bench \
+  --source policies/ai_agent_security_pack.qi \
+  --dataset policies/golden_ai_agent_security_pack.jsonl --iterations 20
 ```
 
 > Windows PowerShell 下把 `./bin/qi` 替换为 `.\bin\qi.exe` 即可。想用 **Python 免编译 `.whl`** 或 **Node.js / Claude Desktop / Cursor MCP 安全护栏代理 `.tgz`**，详见 [3 分钟零 Rust 上手指南](docs/QUICKSTART.md)。
@@ -53,8 +58,8 @@
 
 | 能力模块 | 包内对应位置 | 具体作用与适用场景 |
 | --- | --- | --- |
-| **零依赖单文件 `qi` 工具链** | `bin/qi` / `bin/qi.exe` | 单文件 `check`/`run`/`fmt`、`qi eval`、`qi playground` 本地可视化试玩、`qi test`、`qi replay` 黄金回归 Diff、`qi cartridge` Ed25519 签名/验签、`qi hub serve` 多租户规则控制面、`qi lsp`/`qi dap` |
-| **内置标准库 `qi_std`** | 已内嵌于 `qi` 与 `libraries/qi_std/` | `decimal`（受检定点数，5 种舍入）、`pattern`（Thompson NFA 线性防 ReDoS 正则，支持 `(?i)`/`(?:...)`）、`json`（有界 RFC 8259 解析、拒收重复键与点路径提取）、`net`（URL/IPv4/CIDR/混淆 IP SSRF 防护）、`datetime`（纯逻辑 UTC/工作日/变更窗）、`text`、`list`（含闭包 `map`/`filter`/`any`/`all`/`fold`/`sort_int`） |
+| **零依赖单文件 `qi` 工具链** | `bin/qi` / `bin/qi.exe` | 单文件 `check`/`run`/`fmt`、`qi eval`、`qi repl` 交互会话、`qi run --profile` 函数级指令热点剖析、`qi bench` 确定性指令回归基准、`qi playground`（含 Shadow 双跑 Diff 与热点可视化）、`qi test --filter/--metrics/--json`、`qi replay`、`qi cartridge` Ed25519 签名/验签、`qi hub serve` 多租户控制面（含实时审计与在线调用沙盒）、`qi lsp`（支持 `///` 文档注释 Hover/补全）/`qi dap` |
+| **内置标准库 `qi_std`** | 已内嵌于 `qi` 与 `libraries/qi_std/` | `decimal`（受检定点数，5 种舍入）、`pattern`（Thompson NFA 线性防 ReDoS 正则，支持 `(?i)`/`(?:...)`）、`json`（有界 RFC 8259 解析、拒收重复键与点路径提取）、`net`（URL/IPv4/CIDR/混淆 IP SSRF 防护）、`datetime`（纯逻辑 UTC/工作日/变更窗）、`text`（含 `split`/`replace_all`/`pad_left`/`pad_right`/`lines`）、`list`（含闭包 `map`/`filter`/`any`/`all`/`fold`/`flat_map`/`take_while`/`drop_while`/`slice`/`count_where`/`dedup`/`sort_int`/`sort_string`） |
 | **开箱即用 AI 安全策略包** | `policies/` | 6 大安全域总策略包（SQL / SSRF / DLP / Shell / Finance / CMDB，26 条黄金用例）+ 4 个可独立组合的模块化策略包（`policies/packs/`） |
 | **多语言原生 SDK** | `sdk/`、`native/`、独立 `.whl` / `.tgz` | Python (`ctypes` + `QiToolGuard` + 免 Rust 预编译 `.whl`)、Node.js/TS (`N-API` + `qi-mcp-guardrail` 预编译 `.tgz`)、Go (`cgo` 高并发网关)、C#/.NET 9 (`P/Invoke`)、Java (`JNI`) |
 | **MCP 代理与 AI 框架集成** | `examples/mcp_guardrail_proxy/`、`examples/integrations/` | 零依赖 Stdio MCP 安全护栏代理、Streamable HTTP/SSE MCP 网关、Cursor / Claude Desktop 配置模板、OpenAI / Anthropic / LangGraph 适配器 |
@@ -85,7 +90,7 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
      Release)                                                      Win  And Apple
 ```
 
-- **现代强类型语法**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`，支持受检 `%`/`%=`）、`Float`（有限 `f64`）、`Bool`、`String`（UTF-8 Unicode scalar、原始字符串 `r"..."`/`r#"..."#`、安全插值 `f"hello {name}"`）、`Unit`、名义 `struct`/`enum`、穷尽 `match`、不可变结构共享 `List<T>` 与 `Map<K, V>`、字面量 `[a, b, c]` / `Map { k: v }`、列表下标 `xs[i]`、`for item in list` 直接遍历、复合赋值 `+=`/`-=`/`*=`/`/=`/`%=`、`module`/`import`、泛型单态化、一等函数值与按值捕获闭包、编译器拼写纠错提示（`did you mean`）。
+- **现代强类型语法**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`，支持受检 `%`/`%=`）、`Float`（有限 `f64`）、`Bool`、`String`（UTF-8 Unicode scalar、原始字符串 `r"..."`/`r#"..."#`、安全插值 `f"hello {name}"`）、`Unit`、名义 `struct`/`enum`、穷尽 `match`（支持 `A | B =>` 多模式合并与 `Pat if cond =>` 守卫条件）、`if let` 枚举解构（支持 `else` / `else if let` 与 `|` 多模式）、不可变结构共享 `List<T>` 与 `Map<K, V>`、字面量 `[a, b, c]` / `Map { k: v }`、列表下标 `xs[i]`、`for item in list` 直接遍历、复合赋值 `+=`/`-=`/`*=`/`/=`/`%=`、`module`/`import`、泛型单态化、一等函数值与按值捕获闭包、`///` 文档注释、编译器拼写纠错提示（`did you mean`）。
 - **多租户受控治理**（[宿主 SDK](docs/host-sdk/README.md)）：`qi_host_sdk` 对输入构造、VM 执行与输出解码分阶段记账；`MultiTenantRuleRegistry` 支持 Ed25519 根信任 `keys.json` 密钥轮换与防回滚、`Arc` 原子热切、隔离预算 Shadow 双跑与一键 Promote、SIEM JSONL/Webhook 审计与 Prometheus 指标导出。
 - **跨端共享业务与安全存储**（`qi_inspection_core`）：同一份 Qi 业务源码（[apps/inspection-records/src/main.qi](apps/inspection-records/src/main.qi)）经 Rust `qi_inspection_core`（SQLite `journal_mode=DELETE`、`synchronous=FULL`、孤儿 WAL 拒开、SHA-256 冷备与 `BEGIN IMMEDIATE` 原子 v1→v2 迁移及故障回滚）接入 Windows 桌面、Android（JNI/Kotlin）与 Apple（C ABI + Swift Package）。
 
@@ -112,13 +117,21 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 > 客观边界：Qi（鳍）当前采用受检字节码解释执行，绝对延迟仍高于原生编译的 Go / .NET JIT；其核心取舍在于极低内存（~9 MiB）、强确定性与细粒度指令/工作量/取消控制。完整对照见 [QI_COMPARISON_PILOT_20261117.md](docs/QI_COMPARISON_PILOT_20261117.md)。
 
+### 决策系统吞吐与多租户压测实测（v0.6.0，Windows x64 Release）
+
+| 基准项目 | 实测规模与配置 | 确定性指令数 | 吞吐 / 延迟（P50 / P95） | 内存与隔离结果 |
+| --- | --- | ---: | --- | --- |
+| **10k 黄金决策回放**（`qi replay`） | 10,000 条规则用例（单线程） | `95,765,692`（均值 `9,576`） | **1,962 – 2,295 RPS** · **458 – 481 µs** / **679 – 735 µs** | 10,000/10,000 全匹配，0 差异 |
+| **40k 多租户 C ABI 压测**（`benchmark_10k_soak.py`） | 40,000 次调用 · 8 并发 · 80 次签名热切 · 120 次死循环熔断 | 硬熔断精准隔离 | **9,445 – 10,314 RPS** · **758 – 772 µs** / **1.13 – 1.17 ms** | 稳态 RSS `36.2 MiB`（`+1.4–1.9 MiB`），**`live_handles = 0`** |
+| **AI 护栏专项决策**（`qi bench`，50 轮） | 官方 6 大安全域 26 条用例（1,300 次调用） | `2,064,643`（单轮） | 金融定点数 **150 µs** · SQL 绕过 **391 µs** · CMDB 变更窗 **647 µs** · 快速拒绝 **10 µs** | 跨版本指令漂移 `±0` |
+
 ---
 
 ## 六、平台验证矩阵（如实声明边界）
 
 | 平台 / 目标 | 当前已实现内容 | 已验证范围 | 仍需目标硬件/外部环境的验收项 |
 | --- | --- | --- | --- |
-| **Windows x64** | 静态 CRT 零依赖 `qi.exe`、C ABI / JNI / N-API 原生库、Python/Node/.NET 9/Java SDK、AI/MCP 样板、VS Code 扩展、桌面巡检应用、SQLite v1/v2 迁移 | 全工作区测试、`qi_inspection_core --release`、103 项兼容契约、`qi_std` 15 项测试、四语言熔断与零泄漏、静态导入表与零环境隔离实测、445/446 性能对比 | Go cgo 本地未装 Go（已由 Ubuntu/macOS CI 实测）；商业 EV 代码签名 |
+| **Windows x64** | 静态 CRT 零依赖 `qi.exe`、C ABI / JNI / N-API 原生库、Python/Node/.NET 9/Java SDK、AI/MCP 样板、VS Code 扩展、桌面巡检应用、SQLite v1/v2 迁移 | 全工作区测试、`qi_inspection_core --release`（64 项）、103 项兼容契约、`qi_std` 16 项测试、四语言熔断与零泄漏、静态导入表与零环境隔离实测、10k/40k 压测与 445/446 性能对比 | Go cgo 本地未装 Go（已由 Ubuntu/macOS CI 实测）；商业 EV 代码签名 |
 | **Linux x64 & macOS arm64** | Linux `musl` 全静态 `qi` + Ubuntu 22.04 兼容 `.so`、macOS arm64 `qi` + `.dylib`、Go cgo 网关、Python `.whl` / Node `.tgz`、`qi_inspection_apple` + Swift Package / XCFramework | GitHub Actions Ubuntu & macOS arm64 CI：全量原生构建、零环境包验证、`qi_std`、策略包回放、Python/Node/Java/Go cgo 网关、MCP 网关、预编译 wheel 独立验包、macOS `swift test` 与 XCFramework | iOS / iPadOS 真机签名与 SwiftUI 界面运行 |
 | **Android** | JNI 桥接、Kotlin/Gradle 工程、16 KiB ELF 对齐、Release 签名与 ProGuard 配置、真机核验脚本 | API 35 x86_64 模拟器托管 CI 16 阶段 UI 验收、离线双 ABI 16 KiB 对齐核验 | 物理 arm64 手机与真实 16 KiB 页设备实机运行、正式 Release Keystore 签名归档 |
 | **公共生态** | 自建签名 HTTP Registry（`qi deps publish/serve`）、`qi release sign/verify`、`qi self-update --check` | 本地真实 TCP/HTTP 端到端测试、防降级/防篡改测试、v1→v2 迁移与故障回滚测试 | 公网域名托管服务、PyPI/npm 官方源发布、外部长期生产数据 |
@@ -140,8 +153,8 @@ cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_
 .\scripts\verify-enterprise-suite.ps1 -Offline
 
 # 打包并执行零环境裸机包验证
-python scripts\stage-release-archive.py --version 0.5.0 --target windows-x64 --package-sdks --verify-wheel
-python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-0.5.0-windows-x64.zip --target windows-x64
+python scripts\stage-release-archive.py --version 0.6.0 --target windows-x64 --package-sdks --verify-wheel
+python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-0.6.0-windows-x64.zip --target windows-x64
 ```
 
 ### 工作区目录与关键文档

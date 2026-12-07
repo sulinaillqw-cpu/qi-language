@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 0.5.0)'
+        description: 'Release version label (e.g. 0.6.0)'
         required: false
-        default: '0.5.0'
+        default: '0.6.0'
 
 permissions:
   contents: read
@@ -149,15 +149,24 @@ jobs:
           - Verified automatically in CI via `scripts/verify-zero-env-package.py` (dependency table audit + clean-room execution with OS-only `PATH`).
 
           ### Included Assets
-          - **Platform bundles** (`qi-enterprise-*.zip` / `.tar.gz`): `qi` CLI (with embedded `qi_std`, single-file `check`/`run`/`fmt`, `qi eval`, `qi playground`, `qi replay`, `qi cartridge`, `qi hub`, `qi lsp`, `qi dap`), native C ABI / JNI / N-API libraries, official AI security policy packs (`policies/`), multi-language SDKs, MCP guardrail gateways, VS Code extension, `LICENSE`, and `docs/QUICKSTART.md`.
+          - **Platform bundles** (`qi-enterprise-*.zip` / `.tar.gz`): `qi` CLI (with embedded `qi_std`, single-file `check`/`run`/`fmt`, `qi eval`, `qi repl`, `qi run --profile`, `qi bench`, `qi playground`, `qi test`, `qi replay`, `qi cartridge`, `qi hub`, `qi lsp`, `qi dap`), native C ABI / JNI / N-API libraries, official AI security policy packs (`policies/`), multi-language SDKs, MCP guardrail gateways, VS Code extension, `LICENSE`, and `docs/QUICKSTART.md`.
           - **Zero-Rust Python wheels** (`qi_runtime-*.whl`): self-contained `pip install` packages with bundled native `qi_runtime_capi` libraries (`win_amd64`, `manylinux2014_x86_64`, `macosx_13_0_arm64`).
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
           - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
 
-          ### What's New in v0.5.0
-          - **Language Ergonomics (Zero VM Changes)**: `for item in list` element iteration, checked remainder `%` / `%=`, raw string literals `r"..."` / `r#"..."#`, safe format string interpolation `f"hello {name}"`, and compiler `did you mean` spell-check diagnostics.
-          - **Standard Library (`qi_std`)**: brand-new pure-Qi bounded RFC 8259 **`qi_std.json`** parser & dot-path extractor (rejects duplicate object keys, explicit depth/node/char limits, UTF-16 surrogates, compact `stringify`), plus expanded **`qi_std.list`** closure higher-order helpers (`map`/`filter`/`any`/`all`/`fold`/`find_or`/`dedup`/`sort_int`), all auto-attached in SDK, CLI, and LSP.
-          - **Zero-Dependency Packaging**: static CRT on Windows, static musl `qi` on Linux, and automated clean-room zero-env verification in release CI.
+          ### What's New in v0.6.0
+          - **Core Language Expressiveness (Zero VM Changes)**: `if let` pattern destructuring (with `else` / `else if let` and or-patterns), `match` guards (`Variant(x) if cond =>`) lowered into a single jump-table `Match` with zero extra dispatch overhead and full exhaustiveness verification, and `|` multi-pattern `match` arms (`A | B =>`).
+          - **Expanded `qi_std` Standard Library**: pure-Qi bounded RFC 8259 `qi_std.json`, higher-order `qi_std.list` (`map`/`filter`/`any`/`all`/`fold`/`find_or`/`dedup`/`sort_int`/`sort_string`/`flat_map`/`take_while`/`drop_while`/`slice`/`count_where`), `qi_std.text` (`pad_left`/`pad_right`/`lines`), and `///` docstrings surfaced in LSP Hover & Completion.
+          - **Deep Developer Tooling**:
+            - `qi run [FILE.qi] --profile [--json]`: per-function instruction hotspot profiler (with partial hotspot output even on `LYI5021` budget faults).
+            - `qi bench [--dataset FILE.jsonl] [--save] [--baseline] [--max-instruction-regression-pct]`: deterministic VM instruction-budget & P50/P95/P99 latency benchmark with CI regression gating.
+            - `qi repl`: persistent interactive terminal REPL with auto-attached `qi_std`, multi-line continuation, full structured value printing, `:load`/`:show`/`:limit`/`:reset`, and infinite-loop protection.
+            - `qi test [--filter SUBSTR] [--metrics] [--json]`: filtered test execution with per-case instruction/latency metrics and JSON output.
+            - `qi lsp`: `///` doc-comment extraction for Hover Markdown and Completion docs across user code and embedded `qi_std`.
+          - **Visual Rule Operations**:
+            - `qi playground`: upgraded offline Web IDE with **Shadow Dual-Run Diff** (single & batch JSONL Baseline vs Candidate diff + instruction delta), visual **Per-Function Hotspot Profiler**, and built-in **MCP JSON Payload Audit** policy preset.
+            - `qi hub serve`: upgraded operations console with in-memory `/api/v1/audit` stream, live tenant invoke sandbox, KPI divergence cards, and auto-refresh.
+          - **Zero-Dependency Packaging**: static CRT on Windows, static musl `qi` on Linux, Apple system libs on macOS, verified in clean-room CI across all 3 platforms.
           EOF
           if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$TAG" dist-all/* --repo "${GITHUB_REPOSITORY}" --clobber

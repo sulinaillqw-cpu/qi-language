@@ -103,6 +103,8 @@ pub enum TokenKind {
     AndAnd,
     /// `||`
     OrOr,
+    /// `|` (match or-pattern separator)
+    Pipe,
     /// `=`
     Eq,
     /// `+=`
@@ -481,6 +483,16 @@ pub(crate) fn lex_observed(
                     start,
                     &mut index,
                     2,
+                );
+            }
+            b'|' => {
+                push(
+                    &mut tokens,
+                    TokenKind::Pipe,
+                    source_id,
+                    start,
+                    &mut index,
+                    1,
                 );
             }
             b'"' => {
@@ -1123,6 +1135,7 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::Bang => "!",
         TokenKind::AndAnd => "&&",
         TokenKind::OrOr => "||",
+        TokenKind::Pipe => "|",
         TokenKind::Eq => "=",
         TokenKind::PlusEq => "+=",
         TokenKind::MinusEq => "-=",

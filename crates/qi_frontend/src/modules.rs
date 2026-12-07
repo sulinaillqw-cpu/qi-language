@@ -551,6 +551,9 @@ impl Resolver<'_> {
                                 self.local_names.borrow_mut().insert(name.clone());
                             }
                         }
+                        if let Some(guard) = &mut arm.guard {
+                            self.expression(guard, depth + 1)?;
+                        }
                         self.block(&mut arm.body, depth + 1)?;
                         *self.local_names.borrow_mut() = before;
                     }

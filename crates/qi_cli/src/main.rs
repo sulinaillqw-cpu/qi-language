@@ -25,6 +25,7 @@ use lyi_vm::{
 use qi_frontend::{analyze_with_source_function_count, QiSourceFile};
 
 mod artifact;
+mod bench;
 mod cartridge;
 mod commands;
 mod debug_adapter;
@@ -87,6 +88,7 @@ fn help_text() -> String {
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
         "    qi test [--filter SUBSTR] [--metrics] [--json]  Compile and run tests/*.qi entries\n",
         "    qi replay --dataset FILE.jsonl [--golden FILE.jsonl] [--record] [--source FILE.qi] [--artifact FILE.lybc] [--project DIR] [--function NAME] [--max-instructions N] [--timeout-ms N] [--json]\n",
+        "    qi bench [--dataset FILE.jsonl] [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--function NAME] [--iterations N] [--warmup N] [--save FILE.json] [--baseline FILE.json] [--max-instruction-regression-pct P] [--json]\n",
         "    qi cartridge keygen --private FILE --public FILE [--force] [--json]\n",
         "    qi cartridge sign --tenant ID --version V (--sign-key FILE | --publisher DIR) --out FILE [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--force] [--json]\n",
         "    qi cartridge verify --envelope FILE (--public-key FILE|HEX | --trust-root FILE --keys FILE --source URL) [--json]\n",
@@ -225,6 +227,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command] if command == "editor" => commands::editor(),
         [command, action, rest @ ..] if command == "deps" => dependencies::dispatch(action, rest),
         [command, rest @ ..] if command == "replay" => replay::dispatch(rest),
+        [command, rest @ ..] if command == "bench" => bench::dispatch(rest),
         [command, action, rest @ ..] if command == "cartridge" => {
             cartridge::dispatch(action, rest)
         }

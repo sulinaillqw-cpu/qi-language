@@ -7,25 +7,28 @@
 ## 方式一：全新电脑直接运行 `qi`（零环境依赖，最快体验）
 
 前往 [GitHub Releases（Latest）](https://github.com/sulinaillqw-cpu/qi-language/releases/latest) 下载对应系统的预编译压缩包并解压：
-- **Windows x64**：`qi-enterprise-0.5.0-windows-x64.zip`（静态 CRT，无需 Rust、无需 VC++ 运行库）
-- **Linux x64**：`qi-enterprise-0.5.0-linux-x64.tar.gz`（`musl` 全静态主程序，无需匹配宿主机 glibc 版本）
-- **macOS arm64**：`qi-enterprise-0.5.0-macos-arm64.tar.gz`（仅依赖系统库）
+- **Windows x64**：`qi-enterprise-0.6.0-windows-x64.zip`（静态 CRT，无需 Rust、无需 VC++ 运行库）
+- **Linux x64**：`qi-enterprise-0.6.0-linux-x64.tar.gz`（`musl` 全静态主程序，无需匹配宿主机 glibc 版本）
+- **macOS arm64**：`qi-enterprise-0.6.0-macos-arm64.tar.gz`（仅依赖系统库）
 
 无需 `qi.toml` 工程配置，解压后即可运行：
 
 ```bash
-# 1. 5 秒命令行即时求值
+# 1. 5 秒命令行即时求值 & 交互式终端 REPL
 ./bin/qi eval "[10, 20, 30][1] + 22"               # -> 42
 ./bin/qi eval 'f"7 % 3 = {7 % 3}"'                 # -> 7 % 3 = 1
+./bin/qi repl                                      # 进入交互式会话（自动挂载 qi_std）
 
-# 2. 直接运行单文件 .qi 规则（自动挂载内置 qi_std 标准库，含 json/pattern/net/decimal/list）
+# 2. 直接运行单文件 .qi 规则，或输出函数级指令热点剖析
 ./bin/qi run policies/packs/sql_readonly.qi
+./bin/qi run policies/packs/sql_readonly.qi --profile
 
-# 3. 启动零依赖本地交互式 Web Playground（浏览器打开 http://127.0.0.1:8788）
+# 3. 启动零依赖本地交互式 Web Playground（内置 Shadow 双跑 Diff 与热点可视化，http://127.0.0.1:8788）
 ./bin/qi playground
 
-# 4. 离线回放验证官方 6 大安全域 AI Agent 护栏策略（26 条黄金与对抗用例）
+# 4. 离线回放与确定性指令预算基准测试（26 条官方 AI 安全护栏用例）
 ./bin/qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
+./bin/qi bench  --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl --iterations 20
 ```
 
 ### 编译签名卡带与启动多租户规则控制面（`qi hub`）
@@ -59,10 +62,10 @@
 
 ## 方式二：Python 宿主免 Rust 安装预编译 Wheel
 
-从 [GitHub Releases](https://github.com/sulinaillqw-cpu/qi-language/releases/latest) 下载对应平台的 `qi_runtime-0.5.0-py3-none-<platform>.whl`：
+从 [GitHub Releases](https://github.com/sulinaillqw-cpu/qi-language/releases/latest) 下载对应平台的 `qi_runtime-0.6.0-py3-none-<platform>.whl`：
 
 ```bash
-pip install qi_runtime-0.5.0-py3-none-win_amd64.whl   # 或 manylinux2014_x86_64 / macosx_13_0_arm64
+pip install qi_runtime-0.6.0-py3-none-win_amd64.whl   # 或 manylinux2014_x86_64 / macosx_13_0_arm64
 ```
 
 15 行 Python 即可启用限额保护与 Shadow 影子双跑：
@@ -86,10 +89,10 @@ with QiRuntime() as rt, rt.registry() as reg:
 
 ## 方式三：60 秒为 Claude Desktop / Cursor MCP 工具套上安全护栏
 
-下载对应平台的 `qi-lang-runtime-0.5.0-<target>.tgz`（内置预编译 N-API 原生模块与 `qi-mcp-guardrail` 命令）：
+下载对应平台的 `qi-lang-runtime-0.6.0-<target>.tgz`（内置预编译 N-API 原生模块与 `qi-mcp-guardrail` 命令）：
 
 ```bash
-npm install -g ./qi-lang-runtime-0.5.0-windows-x64.tgz   # 或 linux-x64 / macos-arm64
+npm install -g ./qi-lang-runtime-0.6.0-windows-x64.tgz   # 或 linux-x64 / macos-arm64
 ```
 
 在 Claude Desktop（`claude_desktop_config.json`）或 Cursor（`.cursor/mcp.json`）中包裹任意下游 Stdio MCP 服务：
