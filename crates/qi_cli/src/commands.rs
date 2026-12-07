@@ -58,17 +58,17 @@ fn run_metrics_loaded(loaded: LoadedProject) -> Result<String, CliError> {
     }
 }
 
-struct ProfileObserver {
-    self_instructions: Vec<u64>,
-    inclusive_instructions: Vec<u64>,
-    calls: Vec<u64>,
+pub(crate) struct ProfileObserver {
+    pub(crate) self_instructions: Vec<u64>,
+    pub(crate) inclusive_instructions: Vec<u64>,
+    pub(crate) calls: Vec<u64>,
     seen_stamp: Vec<u64>,
     tick: u64,
     prev_depth: usize,
 }
 
 impl ProfileObserver {
-    fn new(function_count: usize) -> Self {
+    pub(crate) fn new(function_count: usize) -> Self {
         Self {
             self_instructions: vec![0; function_count],
             inclusive_instructions: vec![0; function_count],
@@ -77,6 +77,59 @@ impl ProfileObserver {
             tick: 0,
             prev_depth: 0,
         }
+    }
+
+    pub(crate) fn total_observed(&self) -> u64 {
+        self.self_instructions.iter().copied().sum()
+    }
+
+    pub(crate) fn sorted_entries(&self, function_names: &[String]) -> Vec<(String, u64, u64, u64)> {
+        let mut entries: Vec<(String, u64, u64, u64)> = function_names
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, name)| {
+                let self_instr = self.self_instructions.get(idx).copied().unwrap_or(0);
+                let incl_instr = self.inclusive_instructions.get(idx).copied().unwrap_or(0);
+                let calls = self.calls.get(idx).copied().unwrap_or(0);
+                if self_instr == 0 && calls == 0 {
+                    None
+                } else {
+                    Some((name.clone(), calls, self_instr, incl_instr))
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        entries
+    }
+
+    pub(crate) fn functions_json(&self, function_names: &[String], total_instructions: u64) -> Vec<Value> {
+        self.sorted_entries(function_names)
+            .into_iter()
+            .map(|(name, calls, self_instr, incl_instr)| {
+                let self_pct = if total_instructions > 0 {
+                    (self_instr as f64 / total_instructions as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let incl_pct = if total_instructions > 0 {
+                    (incl_instr as f64 / total_instructions as f64) * 100.0
+                } else {
+                    0.0
+                };
+                json!({
+                    "name": name,
+                    "calls": calls,
+                    "self_instructions": self_instr,
+                    "self_percent": (self_pct * 100.0).round() / 100.0,
+                    "inclusive_instructions": incl_instr,
+                    "inclusive_percent": (incl_pct * 100.0).round() / 100.0,
+                })
+            })
+            .collect()
     }
 }
 

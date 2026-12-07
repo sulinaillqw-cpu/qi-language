@@ -25,6 +25,7 @@ use qi_host_sdk::{
 };
 use serde_json::{json, Value};
 
+use crate::commands::ProfileObserver;
 use crate::CliError;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -52,9 +53,19 @@ impl PlaygroundState {
             }));
         }
         presets.push(json!({
+            "id": "json_mcp_audit",
+            "title": "MCP JSON Payload Audit + Shadow Diff (qi_std.json)",
+            "source": PRESET_JSON_MCP_AUDIT,
+            "candidate_source": PRESET_JSON_MCP_AUDIT_CANDIDATE,
+            "function": "audit_mcp_payload",
+            "args_json": "[\"{\\\"tool\\\":\\\"http_fetch\\\",\\\"args\\\":{\\\"url\\\":\\\"https://api.github.com/repos\\\",\\\"limit\\\":250,\\\"scopes\\\":[\\\"read\\\"]}}\"]",
+            "replay_jsonl": PRESET_JSON_MCP_AUDIT_REPLAY,
+        }));
+        presets.push(json!({
             "id": "ai_guardrail",
             "title": "AI Agent Security Guardrail",
             "source": PRESET_AI_GUARDRAIL,
+            "candidate_source": PRESET_AI_GUARDRAIL,
             "function": "check_tool",
             "args_json": "[{\"tool\":\"http_fetch\",\"target\":\"https://169.254.169.254/latest/meta-data/\",\"payload\":\"\"}]",
             "replay_jsonl": PRESET_AI_GUARDRAIL_REPLAY,
@@ -63,6 +74,7 @@ impl PlaygroundState {
             "id": "finance_decimal",
             "title": "Exact Financial Discount (qi_std.decimal)",
             "source": PRESET_FINANCE_DECIMAL,
+            "candidate_source": PRESET_FINANCE_DECIMAL,
             "function": "quote_order",
             "args_json": "[{\"tier\":\"vip\",\"unit_price\":\"199.95\",\"quantity\":3}]",
             "replay_jsonl": PRESET_FINANCE_REPLAY,
@@ -71,14 +83,16 @@ impl PlaygroundState {
             "id": "net_ssrf",
             "title": "URL / IPv4 / CIDR / SSRF Inspector (qi_std.net)",
             "source": PRESET_NET_SSRF,
+            "candidate_source": PRESET_NET_SSRF,
             "function": "inspect_url",
             "args_json": "[\"https://0x7f000001/admin\"]",
             "replay_jsonl": PRESET_NET_REPLAY,
         }));
         presets.push(json!({
             "id": "ergonomics",
-            "title": "Qi Ergonomics Showcase (main)",
+            "title": "Qi v0.5 Ergonomics Showcase (main)",
             "source": PRESET_ERGONOMICS,
+            "candidate_source": PRESET_ERGONOMICS,
             "function": "main",
             "args_json": "[]",
             "replay_jsonl": "",
@@ -665,9 +679,444 @@ fn route_request(req: &HttpRequest, state: &PlaygroundState) -> (u16, &'static s
                 }),
             )
         }
+        ("POST", "/api/profile") => handle_profile(&req.body),
+        ("POST", "/api/shadow") => handle_shadow(&req.body),
         _ => json_resp(404, json!({"ok": false, "error": "endpoint not found"})),
     }
 }
+
+fn delta_percent(baseline: u64, candidate: u64) -> f64 {
+    if baseline == 0 {
+        return 0.0;
+    }
+    let delta = candidate as f64 - baseline as f64;
+    ((delta / baseline as f64) * 10000.0).round() / 100.0
+}
+
+fn handle_profile(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_resp(400, json!({"ok": false, "error": format!("invalid JSON: {e}")}))
+        }
+    };
+    let Some(source) = parsed.get("source").and_then(Value::as_str) else {
+        return json_resp(400, json!({"ok": false, "error": "missing `source`"}));
+    };
+    let func = parsed
+        .get("function")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("main");
+    let args_bytes = parsed
+        .get("args")
+        .map(|v| serde_json::to_vec(v).unwrap_or_default())
+        .unwrap_or_else(|| b"[]".to_vec());
+    let limits = build_limits(&parsed);
+    let program = match compile_playground_source(source) {
+        Ok(p) => p,
+        Err(err_json) => return json_resp(200, err_json),
+    };
+    let bound = match program.bind_any(func) {
+        Ok(b) => b,
+        Err(err) => {
+            let mut val = format_host_error_json(&err, None);
+            val["error"] = Value::String(err.describe(None));
+            return json_resp(200, val);
+        }
+    };
+    let fn_names = program.function_names();
+    let mut observer = ProfileObserver::new(fn_names.len());
+    let started = Instant::now();
+    match program.invoke_json_bytes_with_observer(
+        &bound,
+        &args_bytes,
+        &limits,
+        &ServiceLimits::default(),
+        &mut observer,
+    ) {
+        Ok(inv) => {
+            let elapsed_ms = (started.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+            let exec_ins = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
+            let observed = observer.total_observed();
+            let total_instructions = if observed > 0 { observed } else { exec_ins };
+            let hotspots = observer.functions_json(&fn_names, total_instructions);
+            let mut val = format_invocation_success_json(&inv);
+            val["profile_format_version"] = json!(1);
+            val["function"] = Value::String(func.to_owned());
+            val["sha256"] = Value::String(program.sha256().to_owned());
+            val["elapsed_ms"] = json!(elapsed_ms);
+            val["total_instructions"] = json!(total_instructions);
+            val["instructions"] = json!(total_instructions);
+            val["total_us"] = json!(inv.timings.total_us);
+            val["peak_frames"] = json!(inv.usage.execution.map(|e| e.peak_frames).unwrap_or(0));
+            val["value_work"] = json!(inv.usage.runtime_values.map(|v| v.work).unwrap_or(0));
+            val["functions"] = Value::Array(hotspots);
+            val["declared_functions"] = Value::Array(extract_functions(source));
+            json_resp(200, val)
+        }
+        Err(err) => {
+            let elapsed_ms = (started.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+            let exec_ins = err.usage.execution.map(|e| e.instructions).unwrap_or(0);
+            let observed = observer.total_observed();
+            let total_instructions = if observed > 0 { observed } else { exec_ins };
+            let hotspots = observer.functions_json(&fn_names, total_instructions);
+            let mut val = format_host_error_json(&err, None);
+            val["profile_format_version"] = json!(1);
+            val["error"] = Value::String(err.describe(None));
+            val["function"] = Value::String(func.to_owned());
+            val["sha256"] = Value::String(program.sha256().to_owned());
+            val["elapsed_ms"] = json!(elapsed_ms);
+            val["total_instructions"] = json!(total_instructions);
+            val["instructions"] = json!(total_instructions);
+            val["peak_frames"] = json!(err.usage.execution.map(|e| e.peak_frames).unwrap_or(0));
+            val["value_work"] = json!(err.usage.runtime_values.map(|v| v.work).unwrap_or(0));
+            val["functions"] = Value::Array(hotspots);
+            json_resp(200, val)
+        }
+    }
+}
+
+fn invoke_shadow_one(
+    program: &Program,
+    func: &str,
+    args_bytes: &[u8],
+    limits: &OperationLimits,
+) -> Value {
+    let bound = match program.bind_any(func) {
+        Ok(b) => b,
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "sha256": program.sha256(),
+                "value": Value::Null,
+                "stdout": "",
+                "error": err.describe(None),
+                "instructions": 0,
+                "total_us": 0,
+            });
+        }
+    };
+    match program.invoke_json_bytes(&bound, args_bytes, limits, &ServiceLimits::default()) {
+        Ok(inv) => json!({
+            "ok": true,
+            "sha256": program.sha256(),
+            "value": inv.value,
+            "stdout": inv.stdout,
+            "error": Value::Null,
+            "instructions": inv.usage.execution.map(|e| e.instructions).unwrap_or(0),
+            "total_us": inv.timings.total_us,
+        }),
+        Err(err) => json!({
+            "ok": false,
+            "sha256": program.sha256(),
+            "value": Value::Null,
+            "stdout": "",
+            "error": err.describe(None),
+            "instructions": err.usage.execution.map(|e| e.instructions).unwrap_or(0),
+            "total_us": 0,
+        }),
+    }
+}
+
+fn handle_shadow(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_resp(400, json!({"ok": false, "error": format!("invalid JSON: {e}")}))
+        }
+    };
+    let Some(baseline_source) = parsed.get("baseline_source").and_then(Value::as_str) else {
+        return json_resp(400, json!({"ok": false, "error": "missing `baseline_source`"}));
+    };
+    let Some(candidate_source) = parsed.get("candidate_source").and_then(Value::as_str) else {
+        return json_resp(400, json!({"ok": false, "error": "missing `candidate_source`"}));
+    };
+    let default_fn = parsed
+        .get("function")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("main");
+    let baseline = match compile_playground_source(baseline_source) {
+        Ok(p) => p,
+        Err(mut err_json) => {
+            err_json["side"] = Value::String("baseline".into());
+            return json_resp(200, err_json);
+        }
+    };
+    let candidate = match compile_playground_source(candidate_source) {
+        Ok(p) => p,
+        Err(mut err_json) => {
+            err_json["side"] = Value::String("candidate".into());
+            return json_resp(200, err_json);
+        }
+    };
+
+    let dataset = parsed
+        .get("dataset_jsonl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+
+    if dataset.is_empty() {
+        let args_bytes = parsed
+            .get("args")
+            .map(|v| serde_json::to_vec(v).unwrap_or_default())
+            .unwrap_or_else(|| b"[]".to_vec());
+        let base_res = invoke_shadow_one(&baseline, default_fn, &args_bytes, &build_limits(&parsed));
+        let cand_res =
+            invoke_shadow_one(&candidate, default_fn, &args_bytes, &build_limits(&parsed));
+        let base_ok = base_res["ok"].as_bool().unwrap_or(false);
+        let cand_ok = cand_res["ok"].as_bool().unwrap_or(false);
+        let base_ins = base_res["instructions"].as_u64().unwrap_or(0);
+        let cand_ins = cand_res["instructions"].as_u64().unwrap_or(0);
+        let (identical, diff_fields) = if base_ok && cand_ok {
+            let mut diffs = collect_diff_fields(&base_res["value"], &cand_res["value"]);
+            if base_res["stdout"] != cand_res["stdout"] {
+                diffs.push("$stdout".to_owned());
+            }
+            (diffs.is_empty(), diffs)
+        } else {
+            (false, vec!["$status".to_owned()])
+        };
+        return json_resp(
+            200,
+            json!({
+                "ok": base_ok && cand_ok,
+                "mode": "single",
+                "function": default_fn,
+                "identical": identical,
+                "diff_fields": diff_fields,
+                "baseline": base_res,
+                "candidate": cand_res,
+                "delta_instructions": cand_ins as i64 - base_ins as i64,
+                "delta_percent": delta_percent(base_ins, cand_ins),
+            }),
+        );
+    }
+
+    let mut results = Vec::new();
+    let mut identical_count = 0usize;
+    let mut diverged_count = 0usize;
+    let mut error_count = 0usize;
+    let mut baseline_total_ins = 0u64;
+    let mut candidate_total_ins = 0u64;
+
+    for (idx, raw_line) in dataset
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(MAX_PLAYGROUND_REPLAY_CASES)
+        .enumerate()
+    {
+        let case: Value = match serde_json::from_str(raw_line) {
+            Ok(v) => v,
+            Err(e) => {
+                error_count += 1;
+                results.push(json!({
+                    "id": format!("line-{}", idx + 1),
+                    "status": "error",
+                    "error": format!("invalid JSONL case: {e}"),
+                }));
+                continue;
+            }
+        };
+        let case_id = case
+            .get("id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("case-{}", idx + 1));
+        let func = case
+            .get("function")
+            .and_then(Value::as_str)
+            .unwrap_or(default_fn);
+        let args_bytes = case
+            .get("args")
+            .map(|v| serde_json::to_vec(v).unwrap_or_default())
+            .unwrap_or_else(|| b"[]".to_vec());
+
+        let base_res = invoke_shadow_one(&baseline, func, &args_bytes, &build_limits(&parsed));
+        let cand_res = invoke_shadow_one(&candidate, func, &args_bytes, &build_limits(&parsed));
+        let base_ok = base_res["ok"].as_bool().unwrap_or(false);
+        let cand_ok = cand_res["ok"].as_bool().unwrap_or(false);
+        let base_ins = base_res["instructions"].as_u64().unwrap_or(0);
+        let cand_ins = cand_res["instructions"].as_u64().unwrap_or(0);
+        baseline_total_ins = baseline_total_ins.saturating_add(base_ins);
+        candidate_total_ins = candidate_total_ins.saturating_add(cand_ins);
+
+        let (status, diff_fields) = if !base_ok || !cand_ok {
+            error_count += 1;
+            ("error", vec!["$status".to_owned()])
+        } else {
+            let mut diffs = collect_diff_fields(&base_res["value"], &cand_res["value"]);
+            if base_res["stdout"] != cand_res["stdout"] {
+                diffs.push("$stdout".to_owned());
+            }
+            if diffs.is_empty() {
+                identical_count += 1;
+                ("identical", diffs)
+            } else {
+                diverged_count += 1;
+                ("diverged", diffs)
+            }
+        };
+
+        results.push(json!({
+            "id": case_id,
+            "function": func,
+            "status": status,
+            "diff_fields": diff_fields,
+            "baseline_value": base_res["value"],
+            "candidate_value": cand_res["value"],
+            "baseline_error": base_res["error"],
+            "candidate_error": cand_res["error"],
+            "baseline_instructions": base_ins,
+            "candidate_instructions": cand_ins,
+            "delta_instructions": cand_ins as i64 - base_ins as i64,
+        }));
+    }
+
+    json_resp(
+        200,
+        json!({
+            "ok": error_count == 0,
+            "mode": "batch",
+            "baseline_sha256": baseline.sha256(),
+            "candidate_sha256": candidate.sha256(),
+            "total": results.len(),
+            "identical": identical_count,
+            "diverged": diverged_count,
+            "errors": error_count,
+            "baseline_total_instructions": baseline_total_ins,
+            "candidate_total_instructions": candidate_total_ins,
+            "delta_instructions": candidate_total_ins as i64 - baseline_total_ins as i64,
+            "delta_percent": delta_percent(baseline_total_ins, candidate_total_ins),
+            "results": results,
+        }),
+    )
+}
+
+const PRESET_JSON_MCP_AUDIT: &str = r#"import qi_std.json as json
+import qi_std.net as net
+import qi_std.list as list
+
+struct AuditDecision {
+    allow: Bool
+    rule_id: String
+    tool: String
+    reason: String
+}
+
+fun audit_mcp_payload(raw_json: String) -> AuditDecision {
+    match json.parse(raw_json) {
+        json.JsonParseResult::Err(msg) => {
+            return AuditDecision(allow: false, rule_id: "JSON-INVALID", tool: "", reason: msg)
+        }
+        json.JsonParseResult::Ok(doc) => {
+            let tool = json.path_string_or(doc, "tool", "")
+            if string_is_empty(tool) {
+                return AuditDecision(allow: false, rule_id: "MCP-MISSING-TOOL", tool: "", reason: "missing tool field")
+            }
+            let limit = json.path_int_or(doc, "args.limit", 0)
+            if limit > 500 {
+                return AuditDecision(allow: false, rule_id: "LIMIT-CAP", tool: tool, reason: f"limit {limit} exceeds baseline cap 500")
+            }
+            let blocked_scopes = ["admin", "root"]
+            let scopes_id = json.get_path(doc, "args.scopes")
+            let sc_len = json.array_len(doc, scopes_id)
+            if sc_len > 0 {
+                for i in 0..sc_len {
+                    let scope = json.as_string_or(doc, json.get_index(doc, scopes_id, i), "")
+                    if list.contains<String>(blocked_scopes, scope) {
+                        return AuditDecision(allow: false, rule_id: "SCOPE-DENY", tool: tool, reason: f"privileged scope `{scope}` denied")
+                    }
+                }
+            }
+            if tool == "http_fetch" {
+                let url = json.path_string_or(doc, "args.url", "")
+                match net.parse_url(url) {
+                    net.UrlResult::Err(msg) => {
+                        return AuditDecision(allow: false, rule_id: "SSRF-MALFORMED", tool: tool, reason: msg)
+                    }
+                    net.UrlResult::Ok(u) => {
+                        if u.scheme != "https" || u.has_userinfo || net.is_blocked_egress_host(u.host) {
+                            return AuditDecision(allow: false, rule_id: "SSRF-BLOCK", tool: tool, reason: f"blocked egress host `{u.host}`")
+                        }
+                    }
+                }
+            }
+            return AuditDecision(allow: true, rule_id: "MCP-ALLOW", tool: tool, reason: "JSON payload passed all audit checks")
+        }
+    }
+}
+
+fun main() {}
+"#;
+
+const PRESET_JSON_MCP_AUDIT_CANDIDATE: &str = r#"import qi_std.json as json
+import qi_std.net as net
+import qi_std.list as list
+
+struct AuditDecision {
+    allow: Bool
+    rule_id: String
+    tool: String
+    reason: String
+}
+
+// Candidate v2 policy: tightens max batch limit 500 -> 100 and denies `write:prod`.
+fun audit_mcp_payload(raw_json: String) -> AuditDecision {
+    match json.parse(raw_json) {
+        json.JsonParseResult::Err(msg) => {
+            return AuditDecision(allow: false, rule_id: "JSON-INVALID", tool: "", reason: msg)
+        }
+        json.JsonParseResult::Ok(doc) => {
+            let tool = json.path_string_or(doc, "tool", "")
+            if string_is_empty(tool) {
+                return AuditDecision(allow: false, rule_id: "MCP-MISSING-TOOL", tool: "", reason: "missing tool field")
+            }
+            let limit = json.path_int_or(doc, "args.limit", 0)
+            if limit > 100 {
+                return AuditDecision(allow: false, rule_id: "LIMIT-CAP-V2", tool: tool, reason: f"limit {limit} exceeds v2 cap 100")
+            }
+            let blocked_scopes = ["admin", "root", "write:prod"]
+            let scopes_id = json.get_path(doc, "args.scopes")
+            let sc_len = json.array_len(doc, scopes_id)
+            if sc_len > 0 {
+                for i in 0..sc_len {
+                    let scope = json.as_string_or(doc, json.get_index(doc, scopes_id, i), "")
+                    if list.contains<String>(blocked_scopes, scope) {
+                        return AuditDecision(allow: false, rule_id: "SCOPE-DENY", tool: tool, reason: f"privileged scope `{scope}` denied")
+                    }
+                }
+            }
+            if tool == "http_fetch" {
+                let url = json.path_string_or(doc, "args.url", "")
+                match net.parse_url(url) {
+                    net.UrlResult::Err(msg) => {
+                        return AuditDecision(allow: false, rule_id: "SSRF-MALFORMED", tool: tool, reason: msg)
+                    }
+                    net.UrlResult::Ok(u) => {
+                        if u.scheme != "https" || u.has_userinfo || net.is_blocked_egress_host(u.host) {
+                            return AuditDecision(allow: false, rule_id: "SSRF-BLOCK", tool: tool, reason: f"blocked egress host `{u.host}`")
+                        }
+                    }
+                }
+            }
+            return AuditDecision(allow: true, rule_id: "MCP-ALLOW", tool: tool, reason: "JSON payload passed all audit checks")
+        }
+    }
+}
+
+fun main() {}
+"#;
+
+const PRESET_JSON_MCP_AUDIT_REPLAY: &str = r#"{"id":"dup-key-json","function":"audit_mcp_payload","args":["{\"tool\":\"http_fetch\",\"tool\":\"override\"}"],"expected":{"allow":false,"rule_id":"JSON-INVALID","tool":"","reason":"duplicate key 'tool' in JSON object"}}
+{"id":"ssrf-metadata","function":"audit_mcp_payload","args":["{\"tool\":\"http_fetch\",\"args\":{\"url\":\"https://169.254.169.254/latest/meta-data/\",\"limit\":10}}"],"expected":{"allow":false,"rule_id":"SSRF-BLOCK","tool":"http_fetch","reason":"blocked egress host `169.254.169.254`"}}
+{"id":"limit-250","function":"audit_mcp_payload","args":["{\"tool\":\"http_fetch\",\"args\":{\"url\":\"https://api.github.com/repos\",\"limit\":250,\"scopes\":[\"read\"]}}"],"expected":{"allow":true,"rule_id":"MCP-ALLOW","tool":"http_fetch","reason":"JSON payload passed all audit checks"}}
+{"id":"scope-write-prod","function":"audit_mcp_payload","args":["{\"tool\":\"db_query\",\"args\":{\"limit\":20,\"scopes\":[\"read\",\"write:prod\"]}}"],"expected":{"allow":true,"rule_id":"MCP-ALLOW","tool":"db_query","reason":"JSON payload passed all audit checks"}}
+{"id":"public-safe","function":"audit_mcp_payload","args":["{\"tool\":\"http_fetch\",\"args\":{\"url\":\"https://api.github.com/repos\",\"limit\":50,\"scopes\":[\"read\"]}}"],"expected":{"allow":true,"rule_id":"MCP-ALLOW","tool":"http_fetch","reason":"JSON payload passed all audit checks"}}
+"#;
 
 const PRESET_AI_GUARDRAIL: &str = r#"import qi_std.pattern as pat
 import qi_std.net as net
@@ -837,6 +1286,7 @@ const PRESET_NET_REPLAY: &str = r#"{"id":"hex-loopback","function":"inspect_url"
 "#;
 
 const PRESET_ERGONOMICS: &str = r#"import qi_std.text as text
+import qi_std.list as list
 
 fun main() {
     let items = ["sql", "ssrf", "dlp", "finance"]
@@ -847,13 +1297,14 @@ fun main() {
         "finance": 85,
     }
     let total = 0
-    for i in 0..list_length(items) {
-        let name = items[i]
+    for name in items {
         let w = map_get(weights, name, 0)
         total += w
-        println(text.to_upper_ascii(name) + " => " + int_to_string(w))
+        println(f"{text.to_upper_ascii(name)} => {w}")
     }
-    println("Total risk weight = " + int_to_string(total))
+    let sorted = list.sort_int([100, 85, 95, 90])
+    println(f"Sorted min={sorted[0]}, max={sorted[3]}, mod7={total % 7}")
+    println(f"Total risk weight = {total}")
 }
 "#;
 
@@ -862,53 +1313,68 @@ const PLAYGROUND_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Qi Language Playground</title>
+<title>Qi Playground — Qi（鳍）</title>
 <style>
-  :root { color-scheme: dark; --bg:#0b0f14; --panel:#131922; --panel2:#192230; --line:#273244; --fg:#e6edf3; --muted:#8b9bb0; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
+  :root { color-scheme: dark; --bg:#0b0f14; --panel:#131922; --panel2:#192230; --line:#273244; --fg:#e6edf3; --muted:#8b9bb0; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --bar-bg:#1c2636; }
   * { box-sizing:border-box; }
   body { margin:0; font:14px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; background:var(--bg); color:var(--fg); height:100vh; display:flex; flex-direction:column; }
-  header { display:flex; align-items:center; gap:10px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
-  header h1 { margin:0; font-size:16px; letter-spacing:0.3px; margin-right:8px; }
+  header { display:flex; align-items:center; gap:8px; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  header h1 { margin:0; font-size:16px; letter-spacing:0.3px; margin-right:6px; }
   select, input, button, textarea { font:inherit; color:var(--fg); background:var(--panel2); border:1px solid var(--line); border-radius:6px; }
   select, input { padding:5px 8px; }
-  button { padding:5px 12px; cursor:pointer; }
+  button { padding:5px 11px; cursor:pointer; }
   button.primary { background:#1f6feb; border-color:#388bfd; font-weight:600; }
+  button.accent { background:#1b324d; border-color:#388bfd; color:#a5d6ff; }
   button:hover { border-color:var(--accent); }
   .spacer { flex:1; }
-  .pill { font-size:12px; color:var(--muted); padding:3px 8px; border:1px solid var(--line); border-radius:999px; }
-  main { flex:1; display:grid; grid-template-columns:1.25fr 1fr; min-height:0; }
-  @media (max-width:900px) { main { grid-template-columns:1fr; } }
+  .pill { font-size:12px; color:var(--muted); padding:3px 9px; border:1px solid var(--line); border-radius:999px; }
+  main { flex:1; display:grid; grid-template-columns:1.15fr 1.15fr; min-height:0; }
+  @media (max-width:960px) { main { grid-template-columns:1fr; } }
   .pane { display:flex; flex-direction:column; min-height:0; border-right:1px solid var(--line); }
   .pane:last-child { border-right:none; }
   .bar { display:flex; align-items:center; gap:8px; padding:8px 12px; border-bottom:1px solid var(--line); background:var(--panel); font-size:12px; flex-wrap:wrap; }
   textarea.code { flex:1; width:100%; border:none; border-radius:0; background:var(--bg); padding:12px 14px; resize:none; outline:none; tab-size:4; line-height:1.55; }
-  textarea.args { width:100%; min-height:84px; padding:8px 10px; background:var(--bg); resize:vertical; }
-  .tabs { display:flex; gap:6px; }
-  .tab { padding:4px 10px; font-size:12px; border-radius:6px; cursor:pointer; border:1px solid var(--line); background:transparent; }
-  .tab.active { background:var(--panel2); border-color:var(--accent); color:var(--accent); }
+  textarea.args { width:100%; min-height:78px; padding:8px 10px; background:var(--bg); resize:vertical; font-size:13px; }
+  .tabs { display:flex; gap:5px; flex-wrap:wrap; }
+  .tab { padding:4px 9px; font-size:12px; border-radius:6px; cursor:pointer; border:1px solid var(--line); background:transparent; }
+  .tab.active { background:var(--panel2); border-color:var(--accent); color:var(--accent); font-weight:600; }
   .section { padding:10px 12px; border-bottom:1px solid var(--line); }
   .output { flex:1; overflow:auto; padding:12px; background:var(--bg); white-space:pre-wrap; word-break:break-word; }
   .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); } .muted { color:var(--muted); }
+  .badge { display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; border:1px solid var(--line); }
+  .badge.ok { border-color:rgba(63,185,80,0.45); background:rgba(63,185,80,0.12); color:var(--ok); }
+  .badge.warn { border-color:rgba(210,153,34,0.5); background:rgba(210,153,34,0.14); color:var(--warn); }
+  .badge.bad { border-color:rgba(248,81,73,0.5); background:rgba(248,81,73,0.14); color:var(--bad); }
+  .summary-row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; padding:8px 10px; background:var(--panel); border:1px solid var(--line); border-radius:8px; font-size:12px; }
+  .diff-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:8px; }
+  @media (max-width:700px) { .diff-grid { grid-template-columns:1fr; } }
+  .diff-card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px; font-size:12px; }
+  .diff-card pre { margin:6px 0 0; white-space:pre-wrap; word-break:break-word; }
+  .bar-track { width:100%; min-width:90px; height:10px; background:var(--bar-bg); border-radius:4px; overflow:hidden; }
+  .bar-fill { height:100%; background:linear-gradient(90deg, #1f6feb, #58a6ff); border-radius:4px; }
+  .bar-fill.hot { background:linear-gradient(90deg, #d29922, #f85149); }
   table { width:100%; border-collapse:collapse; font-size:12px; margin-top:8px; }
-  th, td { text-align:left; padding:6px; border-bottom:1px solid var(--line); vertical-align:top; }
-  th { color:var(--muted); }
+  th, td { text-align:left; padding:6px 7px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  td.num, th.num { text-align:right; white-space:nowrap; }
 </style>
 </head>
 <body>
   <header>
-    <h1>Qi Playground</h1>
+    <h1>Qi（鳍） <span class="muted" style="font-weight:400;font-size:13px">Playground</span></h1>
     <select id="preset" title="Preset example"></select>
     <button onclick="doFormat()">Format</button>
     <button onclick="doCheck()">Check</button>
+    <button class="accent" onclick="switchTab('profile'); doProfile()">Profile</button>
     <button class="primary" onclick="doActiveRun()" title="Ctrl+Enter">Run (Ctrl+Enter)</button>
     <span class="spacer"></span>
-    <span id="telemetry" class="pill">Ready · Sandboxed VM</span>
+    <span id="telemetry" class="pill">Ready · Checked VM</span>
   </header>
   <main>
     <div class="pane">
       <div class="bar">
-        <strong>Source (.qi)</strong>
-        <span class="muted">Auto-attaches qi_std.{decimal,pattern,datetime,net,text,list}</span>
+        <strong>Baseline Source (.qi)</strong>
+        <span class="muted">Auto-attaches qi_std.{json,decimal,pattern,datetime,net,text,list}</span>
       </div>
       <textarea id="source" class="code" spellcheck="false"></textarea>
     </div>
@@ -916,7 +1382,9 @@ const PLAYGROUND_HTML: &str = r#"<!doctype html>
       <div class="bar">
         <div class="tabs">
           <button id="tab-single" class="tab active" onclick="switchTab('single')">Single Run</button>
-          <button id="tab-replay" class="tab" onclick="switchTab('replay')">Batch Replay (JSONL)</button>
+          <button id="tab-profile" class="tab" onclick="switchTab('profile')">Profiler</button>
+          <button id="tab-replay" class="tab" onclick="switchTab('replay')">Batch Replay</button>
+          <button id="tab-shadow" class="tab" onclick="switchTab('shadow')">Shadow Diff</button>
         </div>
         <span class="spacer"></span>
         <label class="muted">Max Ins:</label>
@@ -925,19 +1393,38 @@ const PLAYGROUND_HTML: &str = r#"<!doctype html>
         <input id="timeout-ms" type="number" value="500" min="10" max="2000" style="width:68px" />
       </div>
       <div id="panel-single" class="section">
-        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
           <label class="muted">Function:</label>
-          <input id="fn-name" value="check_tool" style="width:180px" />
+          <input id="fn-name" value="audit_mcp_payload" style="width:180px" />
           <select id="fn-list" onchange="if(this.value)document.getElementById('fn-name').value=this.value" title="Detected functions"></select>
         </div>
         <label class="muted" style="display:block;margin-bottom:4px;">JSON Arguments Array (for typed functions; use <code>[]</code> for <code>main</code>):</label>
         <textarea id="args" class="args" spellcheck="false">[]</textarea>
       </div>
+      <div id="panel-profile" class="section" style="display:none;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span class="muted">Profiles the selected Function &amp; JSON Arguments from Single Run inside the checked VM observer (zero overhead on normal runs).</span>
+          <span class="spacer"></span>
+          <button class="accent" onclick="doProfile()">Run Hotspot Profile</button>
+        </div>
+      </div>
       <div id="panel-replay" class="section" style="display:none;">
         <label class="muted" style="display:block;margin-bottom:4px;">Golden Replay JSONL (one <code>{"id","function","args","expected"}</code> per line):</label>
         <textarea id="replay-jsonl" class="args" style="min-height:130px" spellcheck="false"></textarea>
       </div>
-      <div class="bar"><strong>Output &amp; Diagnostics</strong></div>
+      <div id="panel-shadow" class="section" style="display:none;">
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
+          <strong>Candidate Source (.qi)</strong>
+          <button onclick="copyBaselineToCandidate()">Copy Baseline</button>
+          <button onclick="swapBaselineCandidate()">Swap</button>
+          <span class="spacer"></span>
+          <label class="muted"><input type="radio" name="shadow-mode" value="batch" checked /> Batch JSONL</label>
+          <label class="muted"><input type="radio" name="shadow-mode" value="single" /> Single Args</label>
+          <button class="primary" onclick="doShadow()">Run Shadow Diff</button>
+        </div>
+        <textarea id="candidate-source" class="args" style="min-height:145px;font-size:12px;" spellcheck="false"></textarea>
+      </div>
+      <div class="bar"><strong id="out-title">Output &amp; Diagnostics</strong></div>
       <div id="out" class="output"><span class="muted">Press Run (Ctrl+Enter) to compile and execute inside the checked Qi VM.</span></div>
     </div>
   </main>
@@ -949,12 +1436,38 @@ function esc(v) {
   return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
+function fmtDelta(delta, pct) {
+  const sign = delta > 0 ? '+' : '';
+  const pSign = pct > 0 ? '+' : '';
+  return `${sign}${delta} ins (${pSign}${pct}%)`;
+}
+
 function switchTab(tab) {
   activeTab = tab;
-  document.getElementById('tab-single').classList.toggle('active', tab === 'single');
-  document.getElementById('tab-replay').classList.toggle('active', tab === 'replay');
-  document.getElementById('panel-single').style.display = tab === 'single' ? '' : 'none';
-  document.getElementById('panel-replay').style.display = tab === 'replay' ? '' : 'none';
+  for (const name of ['single', 'profile', 'replay', 'shadow']) {
+    document.getElementById('tab-' + name).classList.toggle('active', tab === name);
+    document.getElementById('panel-' + name).style.display = tab === name ? '' : 'none';
+  }
+  const titles = {
+    single: 'Output & Diagnostics',
+    profile: 'Per-Function Instruction Hotspot Profile',
+    replay: 'Golden Replay Results',
+    shadow: 'Shadow Dual-Run Diff (Baseline vs Candidate)',
+  };
+  document.getElementById('out-title').textContent = titles[tab] || 'Output & Diagnostics';
+}
+
+function copyBaselineToCandidate() {
+  document.getElementById('candidate-source').value = document.getElementById('source').value;
+}
+
+function swapBaselineCandidate() {
+  const s = document.getElementById('source');
+  const c = document.getElementById('candidate-source');
+  const tmp = s.value;
+  s.value = c.value;
+  c.value = tmp;
+  doCheck();
 }
 
 function populateFunctions(fns) {
@@ -968,6 +1481,7 @@ function loadPreset(idx) {
   const p = presets[idx];
   if (!p) return;
   document.getElementById('source').value = p.source;
+  document.getElementById('candidate-source').value = p.candidate_source || p.source;
   document.getElementById('fn-name').value = p.function || 'main';
   document.getElementById('args').value = p.args_json || '[]';
   document.getElementById('replay-jsonl').value = p.replay_jsonl || '';
@@ -1041,6 +1555,53 @@ async function doRun() {
   }
 }
 
+async function doProfile() {
+  const source = document.getElementById('source').value;
+  const fnName = document.getElementById('fn-name').value.trim() || 'main';
+  let args;
+  try {
+    args = JSON.parse(document.getElementById('args').value || '[]');
+  } catch (e) {
+    document.getElementById('out').innerHTML = `<span class="bad">Invalid JSON arguments: ${esc(e.message)}</span>`;
+    return;
+  }
+  const max_instructions = Number(document.getElementById('max-ins').value || 500000);
+  const timeout_ms = Number(document.getElementById('timeout-ms').value || 500);
+  const res = await fetch('/api/profile', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ source, function: fnName, args, max_instructions, timeout_ms })
+  }).then(r => r.json());
+  if (res.declared_functions) populateFunctions(res.declared_functions);
+  const fns = res.functions || [];
+  document.getElementById('telemetry').textContent = res.ok
+    ? `Profile OK · ${res.total_instructions} ins · ${res.elapsed_ms} ms · ${fns.length} fn(s)`
+    : `Profile FAULT · ${res.total_instructions || 0} ins before stop`;
+  const badge = res.ok
+    ? `<span class="badge ok">OK</span>`
+    : `<span class="badge bad">${esc(res.code || 'FAULT')}</span>`;
+  let html = `<div class="summary-row">${badge}<strong>${esc(res.function || fnName)}</strong>`
+    + `<span>Total: <strong>${Number(res.total_instructions || 0)}</strong> ins</span>`
+    + `<span>Elapsed: <strong>${Number(res.elapsed_ms || 0)}</strong> ms</span>`
+    + `<span>Peak Frames: <strong>${Number(res.peak_frames || 0)}</strong></span>`
+    + `<span>Value Work: <strong>${Number(res.value_work || 0)}</strong></span></div>`;
+  if (!res.ok && res.error) {
+    html += `<div class="bad" style="margin-bottom:8px;">${esc(res.error)}</div>`;
+  }
+  if (fns.length > 0) {
+    const rows = fns.map(f => {
+      const pct = Math.max(0, Math.min(100, Number(f.self_percent || 0)));
+      const hotCls = pct >= 35 ? ' hot' : '';
+      return `<tr><td>${esc(f.name)}</td><td class="num">${Number(f.calls||0)}</td><td class="num">${Number(f.self_instructions||0)}</td><td class="num">${pct.toFixed(1)}%</td><td class="num">${Number(f.inclusive_instructions||0)}</td><td><div class="bar-track"><div class="bar-fill${hotCls}" style="width:${pct}%"></div></div></td></tr>`;
+    }).join('');
+    html += `<table><thead><tr><th>Function</th><th class="num">Calls</th><th class="num">Self Ins</th><th class="num">Self %</th><th class="num">Incl Ins</th><th>Hotspot</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  if (res.ok && res.value !== undefined) {
+    html += `<div class="muted" style="margin-top:10px;">return value:</div><div>${esc(JSON.stringify(res.value, null, 2))}</div>`;
+  }
+  document.getElementById('out').innerHTML = html;
+}
+
 async function doReplay() {
   const source = document.getElementById('source').value;
   const fnName = document.getElementById('fn-name').value.trim() || 'main';
@@ -1069,22 +1630,93 @@ async function doReplay() {
     `<table><thead><tr><th>Case</th><th>Status</th><th>Diff Fields</th><th>Budget</th><th>Output / Error</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
-function doActiveRun() {
-  if (activeTab === 'replay') doReplay(); else doRun();
+async function doShadow() {
+  const baseline_source = document.getElementById('source').value;
+  const candidate_source = document.getElementById('candidate-source').value;
+  const fnName = document.getElementById('fn-name').value.trim() || 'main';
+  const modeEl = document.querySelector('input[name="shadow-mode"]:checked');
+  const mode = modeEl ? modeEl.value : 'batch';
+  const max_instructions = Number(document.getElementById('max-ins').value || 500000);
+  const timeout_ms = Number(document.getElementById('timeout-ms').value || 500);
+  const payload = { baseline_source, candidate_source, function: fnName, max_instructions, timeout_ms };
+  if (mode === 'batch' && (document.getElementById('replay-jsonl').value || '').trim().length > 0) {
+    payload.dataset_jsonl = document.getElementById('replay-jsonl').value;
+  } else {
+    try {
+      payload.args = JSON.parse(document.getElementById('args').value || '[]');
+    } catch (e) {
+      document.getElementById('out').innerHTML = `<span class="bad">Invalid JSON arguments: ${esc(e.message)}</span>`;
+      return;
+    }
+  }
+  const res = await fetch('/api/shadow', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(payload)
+  }).then(r => r.json());
+  if (res.error) {
+    const side = res.side ? ` [${esc(res.side)}]` : '';
+    document.getElementById('telemetry').textContent = `Shadow compile error${side}`;
+    document.getElementById('out').innerHTML = `<span class="bad">Shadow error${side}: ${esc(res.error)}</span>`;
+    return;
+  }
+  if (res.mode === 'single') {
+    const badge = res.identical
+      ? `<span class="badge ok">IDENTICAL</span>`
+      : `<span class="badge warn">DIVERGED</span>`;
+    const deltaStr = fmtDelta(Number(res.delta_instructions || 0), Number(res.delta_percent || 0));
+    document.getElementById('telemetry').textContent = `Shadow Single · ${res.identical ? 'IDENTICAL' : 'DIVERGED'} · ${deltaStr}`;
+    const diffs = (res.diff_fields || []).length ? esc(res.diff_fields.join(', ')) : 'none';
+    const b = res.baseline || {};
+    const c = res.candidate || {};
+    document.getElementById('out').innerHTML =
+      `<div class="summary-row">${badge}<span>Diff Fields: <strong>${diffs}</strong></span><span>Budget Δ: <strong>${esc(deltaStr)}</strong></span></div>` +
+      `<div class="diff-grid">` +
+        `<div class="diff-card"><div class="muted">Baseline (${Number(b.instructions||0)} ins · ${Number(b.total_us||0)} us)</div><pre>${esc(b.error || JSON.stringify(b.value, null, 2))}</pre></div>` +
+        `<div class="diff-card"><div class="muted">Candidate (${Number(c.instructions||0)} ins · ${Number(c.total_us||0)} us)</div><pre>${esc(c.error || JSON.stringify(c.value, null, 2))}</pre></div>` +
+      `</div>`;
+    return;
+  }
+  const deltaStr = fmtDelta(Number(res.delta_instructions || 0), Number(res.delta_percent || 0));
+  document.getElementById('telemetry').textContent = `Shadow Batch · ${res.identical} identical, ${res.diverged} diverged · ${deltaStr}`;
+  const badge = res.errors > 0
+    ? `<span class="badge bad">${res.errors} ERROR(S)</span>`
+    : (res.diverged > 0 ? `<span class="badge warn">${res.diverged} DIVERGED</span>` : `<span class="badge ok">100% IDENTICAL</span>`);
+  const rows = (res.results || []).map(r => {
+    const cls = r.status === 'identical' ? 'ok' : (r.status === 'diverged' ? 'warn' : 'bad');
+    const diffs = (r.diff_fields || []).length ? esc(r.diff_fields.join(', ')) : '-';
+    const dIns = Number(r.delta_instructions || 0);
+    const dLabel = (dIns > 0 ? '+' : '') + dIns;
+    const baseText = r.baseline_error ? esc(r.baseline_error) : esc(JSON.stringify(r.baseline_value));
+    const candText = r.candidate_error ? esc(r.candidate_error) : esc(JSON.stringify(r.candidate_value));
+    return `<tr><td>${esc(r.id)}</td><td class="${cls}">${esc(r.status)}</td><td>${diffs}</td><td class="num">${Number(r.baseline_instructions||0)} → ${Number(r.candidate_instructions||0)} (${dLabel})</td><td><div class="muted">Base:</div>${baseText}<div class="muted" style="margin-top:4px;">Cand:</div>${candText}</td></tr>`;
+  }).join('');
+  document.getElementById('out').innerHTML =
+    `<div class="summary-row">${badge}<span>Total: <strong>${res.total}</strong></span><span>Identical: <strong class="ok">${res.identical}</strong></span><span>Diverged: <strong class="warn">${res.diverged}</strong></span><span>Budget Δ: <strong>${esc(deltaStr)}</strong></span></div>` +
+    `<table><thead><tr><th>Case</th><th>Status</th><th>Diff Fields</th><th class="num">Instructions (Base → Cand)</th><th>Baseline vs Candidate</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
-document.getElementById('source').addEventListener('keydown', (e) => {
-  if (e.key === 'Tab') {
-    e.preventDefault();
-    const el = e.target;
-    const s = el.selectionStart, end = el.selectionEnd;
-    el.value = el.value.slice(0, s) + '    ' + el.value.slice(end);
-    el.selectionStart = el.selectionEnd = s + 4;
-  } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-    e.preventDefault();
-    doActiveRun();
-  }
-});
+function doActiveRun() {
+  if (activeTab === 'replay') doReplay();
+  else if (activeTab === 'profile') doProfile();
+  else if (activeTab === 'shadow') doShadow();
+  else doRun();
+}
+
+for (const id of ['source', 'candidate-source']) {
+  document.getElementById(id).addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const el = e.target;
+      const s = el.selectionStart, end = el.selectionEnd;
+      el.value = el.value.slice(0, s) + '    ' + el.value.slice(end);
+      el.selectionStart = el.selectionEnd = s + 4;
+    } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      doActiveRun();
+    }
+  });
+}
 
 init();
 </script>
@@ -1202,8 +1834,14 @@ mod tests {
         let loop_json: Value = serde_json::from_slice(&run_loop).unwrap();
         assert_eq!(loop_json["ok"], false);
 
-        // 5. Batch replay endpoint on AI Guardrail, Finance Decimal, and Net SSRF presets
+        // 5. Batch replay endpoint on MCP JSON Audit, AI Guardrail, Finance Decimal, and Net SSRF presets
         for (source, func, dataset, expected_count) in [
+            (
+                PRESET_JSON_MCP_AUDIT,
+                "audit_mcp_payload",
+                PRESET_JSON_MCP_AUDIT_REPLAY,
+                5,
+            ),
             (PRESET_AI_GUARDRAIL, "check_tool", PRESET_AI_GUARDRAIL_REPLAY, 4),
             (PRESET_FINANCE_DECIMAL, "quote_order", PRESET_FINANCE_REPLAY, 2),
             (PRESET_NET_SSRF, "inspect_url", PRESET_NET_REPLAY, 3),
@@ -1261,7 +1899,14 @@ mod tests {
 
         // Route-level malformed JSON, missing fields, unknown path
         let state = PlaygroundState::new(None);
-        for endpoint in ["/api/fmt", "/api/check", "/api/run", "/api/replay"] {
+        for endpoint in [
+            "/api/fmt",
+            "/api/check",
+            "/api/run",
+            "/api/replay",
+            "/api/profile",
+            "/api/shadow",
+        ] {
             let (st, _, _) = route_request(
                 &HttpRequest {
                     method: "POST".into(),
@@ -1292,5 +1937,141 @@ mod tests {
             &state,
         );
         assert_eq!(st, 404);
+    }
+
+    #[test]
+    fn playground_profile_and_shadow_dual_run_single_and_batch() {
+        let state = PlaygroundState::new(None);
+
+        // 1. Profile a typed qi_std.json function with JSON argument
+        let sample_payload = r#"{"tool":"http_fetch","args":{"url":"https://api.github.com/repos","limit":50,"scopes":["read"]}}"#;
+        let (st, _, prof_body) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/profile".into(),
+                body: serde_json::to_vec(&json!({
+                    "source": PRESET_JSON_MCP_AUDIT,
+                    "function": "audit_mcp_payload",
+                    "args": [sample_payload],
+                }))
+                .unwrap(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200);
+        let prof: Value = serde_json::from_slice(&prof_body).unwrap();
+        assert_eq!(prof["ok"], true, "{prof}");
+        assert_eq!(prof["profile_format_version"], 1);
+        assert_eq!(prof["value"]["allow"], true);
+        let total_ins = prof["total_instructions"].as_u64().unwrap();
+        assert!(total_ins > 100);
+        let funcs = prof["functions"].as_array().unwrap();
+        assert!(!funcs.is_empty());
+        let sum_self: u64 = funcs
+            .iter()
+            .map(|f| f["self_instructions"].as_u64().unwrap())
+            .sum();
+        assert_eq!(sum_self, total_ins);
+        assert!(funcs.iter().any(|f| f["name"] == "audit_mcp_payload"));
+
+        // 2. Profile still returns partial hotspots on budget-exceeded infinite loop
+        let (st, _, fault_body) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/profile".into(),
+                body: serde_json::to_vec(&json!({
+                    "source": "fun spin() -> Int {\n    while true {}\n    return 0\n}\nfun main() {}\n",
+                    "function": "spin",
+                    "args": [],
+                    "max_instructions": 3000,
+                    "timeout_ms": 200,
+                }))
+                .unwrap(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200);
+        let fault: Value = serde_json::from_slice(&fault_body).unwrap();
+        assert_eq!(fault["ok"], false, "{fault}");
+        assert!(
+            fault["total_instructions"].as_u64().unwrap_or(0) >= 2000,
+            "expected runtime budget exhaustion with partial hotspots: {fault}"
+        );
+        assert!(fault["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "spin"));
+
+        // 3. Shadow single mode: identical on limit=50, diverged on limit=250
+        let (st, _, sh_same) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/shadow".into(),
+                body: serde_json::to_vec(&json!({
+                    "baseline_source": PRESET_JSON_MCP_AUDIT,
+                    "candidate_source": PRESET_JSON_MCP_AUDIT_CANDIDATE,
+                    "function": "audit_mcp_payload",
+                    "args": [sample_payload],
+                }))
+                .unwrap(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200);
+        let sh_same_json: Value = serde_json::from_slice(&sh_same).unwrap();
+        assert_eq!(sh_same_json["ok"], true, "{sh_same_json}");
+        assert_eq!(sh_same_json["mode"], "single");
+        assert_eq!(sh_same_json["identical"], true);
+        assert!(sh_same_json["diff_fields"].as_array().unwrap().is_empty());
+
+        let diverged_payload = r#"{"tool":"http_fetch","args":{"url":"https://api.github.com/repos","limit":250,"scopes":["read"]}}"#;
+        let (st, _, sh_diff) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/shadow".into(),
+                body: serde_json::to_vec(&json!({
+                    "baseline_source": PRESET_JSON_MCP_AUDIT,
+                    "candidate_source": PRESET_JSON_MCP_AUDIT_CANDIDATE,
+                    "function": "audit_mcp_payload",
+                    "args": [diverged_payload],
+                }))
+                .unwrap(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200);
+        let sh_diff_json: Value = serde_json::from_slice(&sh_diff).unwrap();
+        assert_eq!(sh_diff_json["ok"], true);
+        assert_eq!(sh_diff_json["identical"], false);
+        assert_eq!(sh_diff_json["baseline"]["value"]["allow"], true);
+        assert_eq!(sh_diff_json["candidate"]["value"]["allow"], false);
+        assert_eq!(sh_diff_json["candidate"]["value"]["rule_id"], "LIMIT-CAP-V2");
+
+        // 4. Shadow batch JSONL mode: 5 cases -> 3 identical, 2 diverged, 0 errors
+        let (st, _, sh_batch) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/shadow".into(),
+                body: serde_json::to_vec(&json!({
+                    "baseline_source": PRESET_JSON_MCP_AUDIT,
+                    "candidate_source": PRESET_JSON_MCP_AUDIT_CANDIDATE,
+                    "function": "audit_mcp_payload",
+                    "dataset_jsonl": PRESET_JSON_MCP_AUDIT_REPLAY,
+                }))
+                .unwrap(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200);
+        let batch_json: Value = serde_json::from_slice(&sh_batch).unwrap();
+        assert_eq!(batch_json["ok"], true, "{batch_json}");
+        assert_eq!(batch_json["mode"], "batch");
+        assert_eq!(batch_json["total"], 5);
+        assert_eq!(batch_json["identical"], 3);
+        assert_eq!(batch_json["diverged"], 2);
+        assert_eq!(batch_json["errors"], 0);
+        assert!(batch_json["baseline_total_instructions"].as_u64().unwrap() > 0);
+        assert!(batch_json["candidate_total_instructions"].as_u64().unwrap() > 0);
     }
 }
