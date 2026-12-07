@@ -1,0 +1,152 @@
+import pattern
+import net
+import text
+import decimal
+
+fun is_pattern_err(r: pattern.CompileResult) -> Bool {
+    match r {
+        pattern.CompileResult::Err(_) => { return true }
+        pattern.CompileResult::Ok(_) => { return false }
+    }
+}
+
+fun is_url_err(r: net.UrlResult) -> Bool {
+    match r {
+        net.UrlResult::Err(_) => { return true }
+        net.UrlResult::Ok(_) => { return false }
+    }
+}
+
+fun is_cidr_err(r: net.CidrResult) -> Bool {
+    match r {
+        net.CidrResult::Err(_) => { return true }
+        net.CidrResult::Ok(_) => { return false }
+    }
+}
+
+fun is_dec_err(r: decimal.DecimalResult) -> Bool {
+    match r {
+        decimal.DecimalResult::Err(_) => { return true }
+        decimal.DecimalResult::Ok(_) => { return false }
+    }
+}
+
+fun test_pattern_adversarial() {
+    // Nested inline flag scoping: (?i:foo(?-i:Bar)baz)
+    match pattern.compile("^(?i:foo(?-i:Bar)baz)$") {
+        pattern.CompileResult::Ok(p) => {
+            assert(pattern.full_match(p, "FOOBarBAZ"))
+            assert(!pattern.full_match(p, "FOObarBAZ"))
+            assert(!pattern.full_match(p, "FOOBARBAZ"))
+        }
+        pattern.CompileResult::Err(_) => { assert(false) }
+    }
+
+    // Classic ReDoS backtracking trap under (?i) executes in linear time
+    match pattern.compile("(?i)^(a+)+b$") {
+        pattern.CompileResult::Ok(p) => {
+            assert(!pattern.full_match(p, "AaAaAaAaAaAaAaAaX"))
+            assert(pattern.full_match(p, "AaAaAaB"))
+        }
+        pattern.CompileResult::Err(_) => { assert(false) }
+    }
+
+    // Malformed regexes fail cleanly with Err rather than trapping
+    assert(is_pattern_err(pattern.compile("(?z)abc")))
+    assert(is_pattern_err(pattern.compile("(?i:abc")))
+    assert(is_pattern_err(pattern.compile("[a-")))
+    assert(is_pattern_err(pattern.compile("abc\\")))
+    assert(is_pattern_err(pattern.compile("*abc")))
+}
+
+fun test_net_adversarial() {
+    // Malformed URLs with control chars, backslashes, bad schemes, invalid ports
+    assert(is_url_err(net.parse_url("")))
+    assert(is_url_err(net.parse_url("http://example.com/a\nb")))
+    assert(is_url_err(net.parse_url("http://example.com\\admin")))
+    assert(is_url_err(net.parse_url("1http://example.com")))
+    assert(is_url_err(net.parse_url("http://")))
+    assert(is_url_err(net.parse_url("http://example.com:0/")))
+    assert(is_url_err(net.parse_url("http://example.com:65536/")))
+    assert(is_url_err(net.parse_url("http://example.com:abc/")))
+    assert(is_url_err(net.parse_url("http://[::1/bad")))
+    assert(is_url_err(net.parse_url("http://a:b:c/")))
+
+    // SSRF obfuscated / private / IPv6 edge cases
+    assert(net.is_blocked_egress_host(""))
+    assert(net.is_blocked_egress_host("0.0.0.0"))
+    assert(net.is_blocked_egress_host("100.64.0.1"))
+    assert(net.is_blocked_egress_host("224.0.0.1"))
+    assert(net.is_blocked_egress_host("169.254.169.254"))
+    assert(net.is_blocked_egress_host("0x7f000001"))
+    assert(net.is_blocked_egress_host("0177.0.0.1"))
+    assert(net.is_blocked_egress_host("2130706433"))
+    assert(net.is_blocked_egress_host("127.1"))
+    assert(net.is_blocked_egress_host("LOCALHOST."))
+    assert(net.is_blocked_egress_host("meta.internal."))
+    assert(net.is_blocked_egress_host("::ffff:127.0.0.1"))
+    assert(net.is_blocked_egress_host("fe80::1"))
+    assert(net.is_blocked_egress_host("fd12::1"))
+
+    // Legitimate public targets remain allowed
+    assert(!net.is_blocked_egress_host("1.1.1.1"))
+    assert(!net.is_blocked_egress_host("100.63.255.255"))
+    assert(!net.is_blocked_egress_host("172.32.0.1"))
+    assert(!net.is_blocked_egress_host("api.github.com"))
+
+    // CIDR boundary validation
+    match net.parse_ipv4("10.1.2.3") {
+        net.Ipv4Result::Ok(ip) => {
+            assert(is_cidr_err(net.ipv4_in_cidr(ip, "10.0.0.0/33")))
+            assert(is_cidr_err(net.ipv4_in_cidr(ip, "10.0.0.0/-1")))
+            assert(is_cidr_err(net.ipv4_in_cidr(ip, "10.0.0.0")))
+            match net.ipv4_in_cidr(ip, "0.0.0.0/0") {
+                net.CidrResult::Ok(m) => { assert(m) }
+                net.CidrResult::Err(_) => { assert(false) }
+            }
+            match net.ipv4_in_cidr(ip, "10.1.2.3/32") {
+                net.CidrResult::Ok(m) => { assert(m) }
+                net.CidrResult::Err(_) => { assert(false) }
+            }
+        }
+        net.Ipv4Result::Err(_) => { assert(false) }
+    }
+}
+
+fun test_text_and_decimal_adversarial() {
+    // Unicode scalars preserved through ASCII case folding
+    assert(text.to_lower_ascii("Qi奇😀ABC") == "qi奇😀abc")
+    assert(text.to_upper_ascii("qi奇😀abc") == "QI奇😀ABC")
+    assert(text.replace_all("aaa", "aa", "b") == "ba")
+    assert(text.replace_all("abc", "", "x") == "abc")
+    assert(list_length(text.split("abc", ",")) == 1)
+    assert(text.strip_prefix("hello", "world") == "hello")
+    assert(text.strip_suffix("hello", "world") == "hello")
+
+    // Decimal boundary and error cases
+    assert(is_dec_err(decimal.from_parts(1, -1)))
+    assert(is_dec_err(decimal.from_parts(1, 13)))
+    assert(is_dec_err(decimal.from_int(9223372036854775807, 1)))
+    assert(is_dec_err(decimal.parse("")))
+    assert(is_dec_err(decimal.parse("-")))
+    assert(is_dec_err(decimal.parse("1.2.3")))
+    assert(is_dec_err(decimal.parse("abc")))
+
+    match decimal.parse("10.00") {
+        decimal.DecimalResult::Ok(ten) => {
+            match decimal.zero(2) {
+                decimal.DecimalResult::Ok(z) => {
+                    assert(is_dec_err(decimal.div(ten, z, 2, decimal.RoundingMode::HalfEven)))
+                }
+                decimal.DecimalResult::Err(_) => { assert(false) }
+            }
+        }
+        decimal.DecimalResult::Err(_) => { assert(false) }
+    }
+}
+
+fun main() {
+    test_pattern_adversarial()
+    test_net_adversarial()
+    test_text_and_decimal_adversarial()
+}

@@ -215,21 +215,36 @@ fn is_loopback_addr(addr: SocketAddr) -> bool {
     addr.ip().is_loopback()
 }
 
+#[derive(Debug)]
 struct HttpRequest {
     method: String,
     path: String,
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_remaining: usize,
+) -> Result<Option<String>, (u16, String)> {
+    let mut line = String::new();
+    let bytes = reader
+        .take((max_remaining + 1) as u64)
+        .read_line(&mut line)
         .map_err(|e| (400, format!("read failed: {e}")))?;
-    if n == 0 {
-        return Err((400, "empty request".into()));
+    if bytes == 0 {
+        return Ok(None);
     }
+    if bytes > max_remaining {
+        return Err((431, "headers exceed 64 KiB limit".into()));
+    }
+    Ok(Some(line))
+}
+
+fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, (u16, String)> {
+    let mut reader = BufReader::new(stream);
+    let Some(request_line) = read_bounded_line(&mut reader, MAX_HEADER_BYTES)? else {
+        return Err((400, "empty request".into()));
+    };
     let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
     if parts.len() < 2 {
         return Err((400, "malformed HTTP request line".into()));
@@ -242,32 +257,34 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
         .to_owned();
 
     let mut header_bytes = request_line.len();
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     loop {
-        let mut line = String::new();
-        let bytes = reader
-            .read_line(&mut line)
-            .map_err(|e| (400, format!("header read failed: {e}")))?;
-        header_bytes += bytes;
-        if header_bytes > MAX_HEADER_BYTES {
-            return Err((431, "headers exceed 64 KiB limit".into()));
-        }
-        if bytes == 0 || line == "\r\n" || line == "\n" {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        let Some(line) = read_bounded_line(&mut reader, remaining)? else {
+            break;
+        };
+        header_bytes += line.len();
+        if line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((name, val)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = val
+                if content_length.is_some() {
+                    return Err((400, "duplicate Content-Length header".into()));
+                }
+                let parsed = val
                     .trim()
                     .parse::<usize>()
                     .map_err(|_| (400, "invalid Content-Length".into()))?;
-                if content_length > MAX_BODY_BYTES {
+                if parsed > MAX_BODY_BYTES {
                     return Err((413, "request body exceeds 2 MiB limit".into()));
                 }
+                content_length = Some(parsed);
             }
         }
     }
 
+    let content_length = content_length.unwrap_or(0);
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         reader
@@ -305,7 +322,7 @@ fn json_resp(status: u16, val: Value) -> (u16, &'static str, Vec<u8>) {
 }
 
 fn handle_connection(stream: &mut TcpStream, state: &PlaygroundState) {
-    let req = match read_http_request(stream) {
+    let req = match read_http_request(&mut *stream) {
         Ok(r) => r,
         Err((code, msg)) => {
             let body = json!({"ok": false, "error": msg}).to_string();
@@ -1212,5 +1229,68 @@ mod tests {
             assert_eq!(rep_json["changed"], 0);
             assert_eq!(rep_json["errors"], 0);
         }
+    }
+
+    #[test]
+    fn playground_rejects_malformed_http_and_invalid_json_boundaries() {
+        // Wire-level HTTP hardening
+        assert_eq!(read_http_request(&b""[..]).unwrap_err().0, 400);
+        assert_eq!(read_http_request(&b"BADLINE\r\n\r\n"[..]).unwrap_err().0, 400);
+        assert_eq!(
+            read_http_request(&b"POST /api/run HTTP/1.1\r\nContent-Length: nope\r\n\r\n"[..])
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            read_http_request(
+                &b"POST /api/run HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"[..]
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+        assert_eq!(
+            read_http_request(&b"POST /api/run HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n"[..])
+                .unwrap_err()
+                .0,
+            413
+        );
+        let flood = vec![b'X'; MAX_HEADER_BYTES + 64];
+        assert_eq!(read_http_request(flood.as_slice()).unwrap_err().0, 431);
+
+        // Route-level malformed JSON, missing fields, unknown path
+        let state = PlaygroundState::new(None);
+        for endpoint in ["/api/fmt", "/api/check", "/api/run", "/api/replay"] {
+            let (st, _, _) = route_request(
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: endpoint.into(),
+                    body: b"{broken json".to_vec(),
+                },
+                &state,
+            );
+            assert_eq!(st, 400, "{endpoint} should reject invalid JSON");
+
+            let (st, _, _) = route_request(
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: endpoint.into(),
+                    body: b"{}".to_vec(),
+                },
+                &state,
+            );
+            assert_eq!(st, 400, "{endpoint} should reject missing source");
+        }
+
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/../../etc/passwd".into(),
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(st, 404);
     }
 }

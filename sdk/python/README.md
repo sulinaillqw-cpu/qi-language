@@ -8,9 +8,8 @@ Zero-dependency Python `ctypes` SDK backed by `crates/qi_runtime_capi`, includin
 
 ## Quickstart
 
-```powershell
-$env:PATH = 'C:\Users\Xiao Lin\.cargo\bin;' + $env:PATH
+```bash
 cargo build --release -j 2 -p qi_runtime_capi --offline
-python F:\qi语言\sdk\python\test_qi_runtime.py
-python F:\qi语言\examples\python_ai_agent_guardrail\demo_middleware_replay.py
+python sdk/python/test_qi_runtime.py
+python examples/python_ai_agent_guardrail/demo_middleware_replay.py
 ```

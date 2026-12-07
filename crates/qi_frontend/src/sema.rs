@@ -192,7 +192,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         visit: impl FnOnce(&mut Self) -> Result<T, SemanticError>,
     ) -> Result<T, SemanticError> {
         self.observe()?;
-        if self.observe.is_some() && self.recursion_depth >= 128 {
+        if self.recursion_depth >= 128 {
             return Err(semantic(
                 "QI4102",
                 "controlled semantic recursion exceeds 128",
@@ -1295,7 +1295,18 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         context: &mut FnContext,
         expr: &Expr,
     ) -> Result<TypedExpr, SemanticError> {
-        self.with_depth(|analyzer| analyzer.type_expr_inner(context, expr))
+        self.observe()?;
+        if self.recursion_depth >= 128 {
+            return Err(semantic(
+                "QI4102",
+                "controlled semantic recursion exceeds 128",
+                control_span(),
+            ));
+        }
+        self.recursion_depth += 1;
+        let result = self.type_expr_inner(context, expr);
+        self.recursion_depth -= 1;
+        result
     }
 
     fn type_expr_inner(
@@ -1303,7 +1314,6 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         context: &mut FnContext,
         expr: &Expr,
     ) -> Result<TypedExpr, SemanticError> {
-        self.observe()?;
         match &expr.kind {
             ExprKind::Invoke { callee, args } => {
                 self.type_indirect_call(context, callee, args, expr.span)
@@ -1316,56 +1326,18 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 expr.span,
             )),
             ExprKind::Closure { .. } => self.type_closure_value(context, expr),
-            ExprKind::ListNew { ty } => {
-                let Type::List(id) = resolve_type(ty, self.schema.as_ref(), &self.type_names)?
-                else {
-                    return Err(semantic(
-                        "QI4102",
-                        "List constructor requires an explicit element type",
-                        expr.span,
-                    ));
-                };
-                Ok(TypedExpr {
-                    span: expr.span,
-                    ty: Type::List(id.clone()),
-                    kind: TypedExprKind::ListNew { ty: id },
-                })
+            ExprKind::ListNew { ty } => self.type_list_new(ty, expr.span),
+            ExprKind::ListInit { ty, elements } => {
+                self.type_list_init(context, ty, elements, expr.span)
+            }
+            ExprKind::MapInit(init) => {
+                self.type_map_init(context, &init.map_new, &init.map_put, &init.entries, expr.span)
             }
             ExprKind::Str(value) => Ok(TypedExpr::string(expr.span, value.clone())),
             ExprKind::Int(value) => Ok(TypedExpr::integer(expr.span, *value)),
             ExprKind::Bool(value) => Ok(TypedExpr::boolean(expr.span, *value)),
-            ExprKind::Float(value) => {
-                let value = FiniteFloat::parse(value).map_err(|error| {
-                    semantic(
-                        "QI4202",
-                        format!("invalid finite Float literal: {error}"),
-                        expr.span,
-                    )
-                })?;
-                Ok(TypedExpr::float(expr.span, value))
-            }
-            ExprKind::Ident(name) => {
-                let Some((binding, ty)) = self.lookup(context, name) else {
-                    if self.by_name.contains_key(name)
-                        || StdlibFunction::from_name(name).is_some()
-                        || builtin_by_name(name).is_some()
-                    {
-                        return self.type_function_reference(context, name, expr.span);
-                    }
-                    return Err(semantic(
-                        "QI4101",
-                        format!("unknown name `{name}`"),
-                        expr.span,
-                    ));
-                };
-                self.record_binding(context, binding, expr.span);
-                Ok(match binding {
-                    Binding::Param(id) => TypedExpr::parameter(expr.span, id, ty),
-                    Binding::Local(id) | Binding::Pattern(id) => {
-                        TypedExpr::local(expr.span, id, ty)
-                    }
-                })
-            }
+            ExprKind::Float(value) => self.type_float_literal(value, expr.span),
+            ExprKind::Ident(name) => self.type_ident(context, name, expr.span),
             ExprKind::Call {
                 callee,
                 callee_span,
@@ -1395,246 +1367,431 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 value,
                 field,
                 field_span,
-            } => {
-                let typed = self.type_expr(context, value)?;
-                let Type::Named(id) = &typed.ty else {
-                    return Err(semantic(
-                        "QI4102",
-                        "field access requires a struct value",
-                        *field_span,
-                    ));
-                };
-                let schema = self.schema.as_ref().unwrap();
-                let declaration = schema.declaration(id).unwrap();
-                let RawDeclKind::Struct(fields) = &declaration.kind else {
-                    return Err(semantic(
-                        "QI4102",
-                        "field access requires a struct, found enum",
-                        *field_span,
-                    ));
-                };
-                let (index, member) = fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| f.name == *field)
-                    .ok_or_else(|| {
-                        semantic("QI4101", format!("unknown field `{field}`"), *field_span)
-                    })?;
-                let ty = member_type(member.ty, schema);
-                self.record_field(&declaration.name, field, *field_span);
-                Ok(TypedExpr {
-                    span: expr.span,
-                    ty,
-                    kind: TypedExprKind::FieldRead {
-                        value: Box::new(typed),
-                        field: index,
-                        field_span: *field_span,
-                    },
-                })
-            }
+            } => self.type_field_read(context, value, field, *field_span, expr.span),
             ExprKind::Unary { op, expr: operand } => {
-                let typed = self.type_expr(context, operand)?;
-                if *op == UnOp::Not {
-                    if typed.ty != Type::Bool {
-                        return Err(semantic(
-                            "QI4201",
-                            "unary `!` needs a Bool operand",
-                            operand.span,
-                        ));
-                    }
-                    return self.comparison_helper_call(
-                        context.module,
-                        expr.span,
-                        ComparisonHelper::Not,
-                        vec![typed],
-                    );
-                }
-                if typed.ty == Type::Float {
-                    return Ok(TypedExpr::unary(
-                        expr.span,
-                        UnaryOperator::FloatNegate,
-                        typed,
-                    ));
-                }
-                if typed.ty != Type::Int {
-                    return Err(SemanticError {
-                        code: "QI4201",
-                        message: format!(
-                            "unary `-` needs an Int operand, found {}",
-                            typed.ty.name()
-                        ),
-                        span: operand.span,
-                    });
-                }
-                let operator = match op {
-                    UnOp::Neg => UnaryOperator::Negate,
-                    UnOp::Not => unreachable!("Boolean negation was handled above"),
-                };
-                Ok(TypedExpr::unary(expr.span, operator, typed))
+                self.type_unary(context, *op, operand, expr.span)
             }
             ExprKind::Binary { op, left, right } => {
-                let typed_left = self.type_expr(context, left)?;
-                let typed_right = self.type_expr(context, right)?;
-
-                if typed_left.ty == Type::Float && typed_right.ty == Type::Float {
-                    let operator = match op {
-                        BinOp::Add => Some(BinaryOperator::FloatAdd),
-                        BinOp::Sub => Some(BinaryOperator::FloatSubtract),
-                        BinOp::Mul => Some(BinaryOperator::FloatMultiply),
-                        BinOp::Div => Some(BinaryOperator::FloatDivide),
-                        BinOp::Lt => Some(BinaryOperator::FloatLessThan),
-                        BinOp::Le => Some(BinaryOperator::FloatLessOrEqual),
-                        BinOp::Gt => Some(BinaryOperator::FloatGreaterThan),
-                        BinOp::Ge => Some(BinaryOperator::FloatGreaterOrEqual),
-                        BinOp::Eq => Some(BinaryOperator::FloatEqual),
-                        BinOp::Ne => Some(BinaryOperator::FloatNotEqual),
-                        BinOp::And | BinOp::Or => None,
-                    };
-                    if let Some(operator) = operator {
-                        return Ok(TypedExpr::binary(
-                            expr.span,
-                            operator,
-                            typed_left,
-                            typed_right,
-                        ));
-                    }
-                }
-
-                if matches!(op, BinOp::And | BinOp::Or) {
-                    if typed_left.ty != Type::Bool || typed_right.ty != Type::Bool {
-                        return Err(semantic(
-                            "QI4201",
-                            "logical operators require two Bool operands",
-                            expr.span,
-                        ));
-                    }
-                    return self.short_circuit_call(
-                        context.module,
-                        expr.span,
-                        *op,
-                        typed_left,
-                        typed_right,
-                    );
-                }
-                if matches!(op, BinOp::Eq | BinOp::Ne)
-                    && typed_left.ty == typed_right.ty
-                    && matches!(typed_left.ty, Type::Named(_) | Type::List(_))
-                {
-                    let equal = self.aggregate_equality_call(
-                        context.module,
-                        expr.span,
-                        typed_left,
-                        typed_right,
-                    )?;
-                    return if *op == BinOp::Eq {
-                        Ok(equal)
-                    } else {
-                        self.comparison_helper_call(
-                            context.module,
-                            expr.span,
-                            ComparisonHelper::Not,
-                            vec![equal],
-                        )
-                    };
-                }
-
-                // qi sugar: String + String concatenates through the shared
-                // stdlib, so no extra bytecode is required.
-                if *op == BinOp::Add
-                    && typed_left.ty == Type::String
-                    && typed_right.ty == Type::String
-                {
-                    return Ok(TypedExpr::call_with_type(
-                        expr.span,
-                        Type::String,
-                        CallTarget::Stdlib(StdlibFunction::StringConcat),
-                        vec![typed_left, typed_right],
-                    ));
-                }
-                // Keep String == as its existing direct stdlib call; String
-                // != negates that result through one per-location helper.
-                if matches!(op, BinOp::Eq | BinOp::Ne)
-                    && typed_left.ty == Type::String
-                    && typed_right.ty == Type::String
-                {
-                    let equal = TypedExpr::call_with_type(
-                        expr.span,
-                        Type::Bool,
-                        CallTarget::Stdlib(StdlibFunction::StringEquals),
-                        vec![typed_left, typed_right],
-                    );
-                    return if *op == BinOp::Eq {
-                        Ok(equal)
-                    } else {
-                        self.comparison_helper_call(
-                            context.module,
-                            expr.span,
-                            ComparisonHelper::Not,
-                            vec![equal],
-                        )
-                    };
-                }
-                if matches!(op, BinOp::Eq | BinOp::Ne)
-                    && typed_left.ty == Type::Bool
-                    && typed_right.ty == Type::Bool
-                {
-                    let equal = self.comparison_helper_call(
-                        context.module,
-                        expr.span,
-                        ComparisonHelper::Equal,
-                        vec![typed_left, typed_right],
-                    )?;
-                    return if *op == BinOp::Eq {
-                        Ok(equal)
-                    } else {
-                        self.comparison_helper_call(
-                            context.module,
-                            expr.span,
-                            ComparisonHelper::Not,
-                            vec![equal],
-                        )
-                    };
-                }
-
-                let operator = match op {
-                    BinOp::And | BinOp::Or => unreachable!("logical operators were handled above"),
-                    BinOp::Add => BinaryOperator::Add,
-                    BinOp::Sub => BinaryOperator::Subtract,
-                    BinOp::Mul => BinaryOperator::Multiply,
-                    BinOp::Div => BinaryOperator::Divide,
-                    BinOp::Lt => BinaryOperator::LessThan,
-                    BinOp::Le => BinaryOperator::LessOrEqual,
-                    BinOp::Gt => BinaryOperator::GreaterThan,
-                    BinOp::Ge => BinaryOperator::GreaterOrEqual,
-                    BinOp::Eq => BinaryOperator::Equal,
-                    BinOp::Ne => BinaryOperator::NotEqual,
-                };
-                if typed_left.ty != Type::Int || typed_right.ty != Type::Int {
-                    let hint = if matches!(op, BinOp::Eq | BinOp::Ne) {
-                        " (== and != also accept two String operands or two Bool operands)"
-                    } else {
-                        ""
-                    };
-                    return Err(SemanticError {
-                        code: "QI4201",
-                        message: format!(
-                            "operator `{}` needs two Int operands, found {} and {}{}",
-                            operator.symbol(),
-                            typed_left.ty.name(),
-                            typed_right.ty.name(),
-                            hint
-                        ),
-                        span: expr.span,
-                    });
-                }
-                Ok(TypedExpr::binary(
-                    expr.span,
-                    operator,
-                    typed_left,
-                    typed_right,
-                ))
+                self.type_binary(context, *op, left, right, expr.span)
             }
         }
+    }
+
+    #[inline(never)]
+    fn type_list_new(&self, ty: &TypeName, span: Span) -> Result<TypedExpr, SemanticError> {
+        let Type::List(id) = resolve_type(ty, self.schema.as_ref(), &self.type_names)? else {
+            return Err(semantic(
+                "QI4102",
+                "List constructor requires an explicit element type",
+                span,
+            ));
+        };
+        Ok(TypedExpr {
+            span,
+            ty: Type::List(id.clone()),
+            kind: TypedExprKind::ListNew { ty: id },
+        })
+    }
+
+    #[inline(never)]
+    fn type_list_init(
+        &mut self,
+        context: &mut FnContext,
+        ty: &TypeName,
+        elements: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let Type::List(id) = resolve_type(ty, self.schema.as_ref(), &self.type_names)? else {
+            return Err(semantic(
+                "QI4102",
+                "List literal requires an explicit element type",
+                span,
+            ));
+        };
+        let expected_elem = {
+            let schema = self.schema.as_ref().unwrap();
+            list_element_type(schema.list_element(&id).unwrap(), schema)
+        };
+        let mut acc = TypedExpr {
+            span,
+            ty: Type::List(id.clone()),
+            kind: TypedExprKind::ListNew { ty: id.clone() },
+        };
+        for elem in elements {
+            let typed_elem = self.type_expr(context, elem)?;
+            if typed_elem.ty != expected_elem {
+                return Err(semantic(
+                    "QI4102",
+                    "list_append item must exactly match the List element type",
+                    elem.span,
+                ));
+            }
+            acc = TypedExpr {
+                span,
+                ty: Type::List(id.clone()),
+                kind: TypedExprKind::ListAppend {
+                    ty: id.clone(),
+                    value: Box::new(acc),
+                    item: Box::new(typed_elem),
+                },
+            };
+        }
+        Ok(acc)
+    }
+
+    #[inline(never)]
+    fn type_map_init(
+        &mut self,
+        context: &mut FnContext,
+        map_new: &str,
+        map_put: &str,
+        entries: &[(Expr, Expr)],
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let new_idx = *self.by_name.get(map_new).ok_or_else(|| SemanticError {
+            code: "QI4004",
+            message: format!("unknown function `{map_new}`"),
+            span,
+        })?;
+        let put_idx = *self.by_name.get(map_put).ok_or_else(|| SemanticError {
+            code: "QI4004",
+            message: format!("unknown function `{map_put}`"),
+            span,
+        })?;
+        let new_sig = self.signatures[new_idx].clone();
+        let put_sig = self.signatures[put_idx].clone();
+        if !new_sig.params.is_empty() || put_sig.params.len() != 3 {
+            return Err(semantic(
+                "QI4006",
+                "internal Map literal helper arity mismatch",
+                span,
+            ));
+        }
+        let map_ty = match new_sig.declared_return {
+            Some(declared) => declared,
+            None => self.ensure_typed(new_idx)?,
+        };
+        let put_ret_ty = match put_sig.declared_return {
+            Some(declared) => declared,
+            None => self.ensure_typed(put_idx)?,
+        };
+        let mut acc = TypedExpr::call_with_type(
+            span,
+            map_ty,
+            CallTarget::Function(FunctionId::new(new_idx as u32)),
+            Vec::new(),
+        );
+        for (key_expr, val_expr) in entries {
+            let typed_k = self.type_expr(context, key_expr)?;
+            if typed_k.ty != put_sig.params[1] {
+                return Err(SemanticError {
+                    code: "QI4102",
+                    message: format!(
+                        "argument 2 of `{map_put}` must be {}, found {}",
+                        put_sig.params[1].name(),
+                        typed_k.ty.name()
+                    ),
+                    span: key_expr.span,
+                });
+            }
+            let typed_v = self.type_expr(context, val_expr)?;
+            if typed_v.ty != put_sig.params[2] {
+                return Err(SemanticError {
+                    code: "QI4102",
+                    message: format!(
+                        "argument 3 of `{map_put}` must be {}, found {}",
+                        put_sig.params[2].name(),
+                        typed_v.ty.name()
+                    ),
+                    span: val_expr.span,
+                });
+            }
+            acc = TypedExpr::call_with_type(
+                span,
+                put_ret_ty.clone(),
+                CallTarget::Function(FunctionId::new(put_idx as u32)),
+                vec![acc, typed_k, typed_v],
+            );
+        }
+        Ok(acc)
+    }
+
+    #[inline(never)]
+    fn type_float_literal(&self, value: &str, span: Span) -> Result<TypedExpr, SemanticError> {
+        let value = FiniteFloat::parse(value).map_err(|error| {
+            semantic(
+                "QI4202",
+                format!("invalid finite Float literal: {error}"),
+                span,
+            )
+        })?;
+        Ok(TypedExpr::float(span, value))
+    }
+
+    #[inline(never)]
+    fn type_ident(
+        &mut self,
+        context: &mut FnContext,
+        name: &str,
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let Some((binding, ty)) = self.lookup(context, name) else {
+            if self.by_name.contains_key(name)
+                || StdlibFunction::from_name(name).is_some()
+                || builtin_by_name(name).is_some()
+            {
+                return self.type_function_reference(context, name, span);
+            }
+            return Err(semantic("QI4101", format!("unknown name `{name}`"), span));
+        };
+        self.record_binding(context, binding, span);
+        Ok(match binding {
+            Binding::Param(id) => TypedExpr::parameter(span, id, ty),
+            Binding::Local(id) | Binding::Pattern(id) => TypedExpr::local(span, id, ty),
+        })
+    }
+
+    #[inline(never)]
+    fn type_field_read(
+        &mut self,
+        context: &mut FnContext,
+        value: &Expr,
+        field: &str,
+        field_span: Span,
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let typed = self.type_expr(context, value)?;
+        let Type::Named(id) = &typed.ty else {
+            return Err(semantic(
+                "QI4102",
+                "field access requires a struct value",
+                field_span,
+            ));
+        };
+        let schema = self.schema.as_ref().unwrap();
+        let declaration = schema.declaration(id).unwrap();
+        let RawDeclKind::Struct(fields) = &declaration.kind else {
+            return Err(semantic(
+                "QI4102",
+                "field access requires a struct, found enum",
+                field_span,
+            ));
+        };
+        let (index, member) = fields
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.name == field)
+            .ok_or_else(|| semantic("QI4101", format!("unknown field `{field}`"), field_span))?;
+        let ty = member_type(member.ty, schema);
+        self.record_field(&declaration.name, field, field_span);
+        Ok(TypedExpr {
+            span,
+            ty,
+            kind: TypedExprKind::FieldRead {
+                value: Box::new(typed),
+                field: index,
+                field_span,
+            },
+        })
+    }
+
+    #[inline(never)]
+    fn type_unary(
+        &mut self,
+        context: &mut FnContext,
+        op: UnOp,
+        operand: &Expr,
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let typed = self.type_expr(context, operand)?;
+        if op == UnOp::Not {
+            if typed.ty != Type::Bool {
+                return Err(semantic(
+                    "QI4201",
+                    "unary `!` needs a Bool operand",
+                    operand.span,
+                ));
+            }
+            return self.comparison_helper_call(
+                context.module,
+                span,
+                ComparisonHelper::Not,
+                vec![typed],
+            );
+        }
+        if typed.ty == Type::Float {
+            return Ok(TypedExpr::unary(span, UnaryOperator::FloatNegate, typed));
+        }
+        if typed.ty != Type::Int {
+            return Err(SemanticError {
+                code: "QI4201",
+                message: format!(
+                    "unary `-` needs an Int operand, found {}",
+                    typed.ty.name()
+                ),
+                span: operand.span,
+            });
+        }
+        Ok(TypedExpr::unary(span, UnaryOperator::Negate, typed))
+    }
+
+    #[inline(never)]
+    fn type_binary(
+        &mut self,
+        context: &mut FnContext,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let typed_left = self.type_expr(context, left)?;
+        let typed_right = self.type_expr(context, right)?;
+        self.finish_binary(context, op, typed_left, typed_right, span)
+    }
+
+    #[inline(never)]
+    fn finish_binary(
+        &mut self,
+        context: &mut FnContext,
+        op: BinOp,
+        typed_left: TypedExpr,
+        typed_right: TypedExpr,
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        if typed_left.ty == Type::Float && typed_right.ty == Type::Float {
+            let operator = match op {
+                BinOp::Add => Some(BinaryOperator::FloatAdd),
+                BinOp::Sub => Some(BinaryOperator::FloatSubtract),
+                BinOp::Mul => Some(BinaryOperator::FloatMultiply),
+                BinOp::Div => Some(BinaryOperator::FloatDivide),
+                BinOp::Lt => Some(BinaryOperator::FloatLessThan),
+                BinOp::Le => Some(BinaryOperator::FloatLessOrEqual),
+                BinOp::Gt => Some(BinaryOperator::FloatGreaterThan),
+                BinOp::Ge => Some(BinaryOperator::FloatGreaterOrEqual),
+                BinOp::Eq => Some(BinaryOperator::FloatEqual),
+                BinOp::Ne => Some(BinaryOperator::FloatNotEqual),
+                BinOp::And | BinOp::Or => None,
+            };
+            if let Some(operator) = operator {
+                return Ok(TypedExpr::binary(span, operator, typed_left, typed_right));
+            }
+        }
+
+        if matches!(op, BinOp::And | BinOp::Or) {
+            if typed_left.ty != Type::Bool || typed_right.ty != Type::Bool {
+                return Err(semantic(
+                    "QI4201",
+                    "logical operators require two Bool operands",
+                    span,
+                ));
+            }
+            return self.short_circuit_call(context.module, span, op, typed_left, typed_right);
+        }
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && typed_left.ty == typed_right.ty
+            && matches!(typed_left.ty, Type::Named(_) | Type::List(_))
+        {
+            let equal =
+                self.aggregate_equality_call(context.module, span, typed_left, typed_right)?;
+            return if op == BinOp::Eq {
+                Ok(equal)
+            } else {
+                self.comparison_helper_call(
+                    context.module,
+                    span,
+                    ComparisonHelper::Not,
+                    vec![equal],
+                )
+            };
+        }
+
+        // qi sugar: String + String concatenates through the shared
+        // stdlib, so no extra bytecode is required.
+        if op == BinOp::Add && typed_left.ty == Type::String && typed_right.ty == Type::String {
+            return Ok(TypedExpr::call_with_type(
+                span,
+                Type::String,
+                CallTarget::Stdlib(StdlibFunction::StringConcat),
+                vec![typed_left, typed_right],
+            ));
+        }
+        // Keep String == as its existing direct stdlib call; String
+        // != negates that result through one per-location helper.
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && typed_left.ty == Type::String
+            && typed_right.ty == Type::String
+        {
+            let equal = TypedExpr::call_with_type(
+                span,
+                Type::Bool,
+                CallTarget::Stdlib(StdlibFunction::StringEquals),
+                vec![typed_left, typed_right],
+            );
+            return if op == BinOp::Eq {
+                Ok(equal)
+            } else {
+                self.comparison_helper_call(
+                    context.module,
+                    span,
+                    ComparisonHelper::Not,
+                    vec![equal],
+                )
+            };
+        }
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && typed_left.ty == Type::Bool
+            && typed_right.ty == Type::Bool
+        {
+            let equal = self.comparison_helper_call(
+                context.module,
+                span,
+                ComparisonHelper::Equal,
+                vec![typed_left, typed_right],
+            )?;
+            return if op == BinOp::Eq {
+                Ok(equal)
+            } else {
+                self.comparison_helper_call(
+                    context.module,
+                    span,
+                    ComparisonHelper::Not,
+                    vec![equal],
+                )
+            };
+        }
+
+        let operator = match op {
+            BinOp::And | BinOp::Or => unreachable!("logical operators were handled above"),
+            BinOp::Add => BinaryOperator::Add,
+            BinOp::Sub => BinaryOperator::Subtract,
+            BinOp::Mul => BinaryOperator::Multiply,
+            BinOp::Div => BinaryOperator::Divide,
+            BinOp::Lt => BinaryOperator::LessThan,
+            BinOp::Le => BinaryOperator::LessOrEqual,
+            BinOp::Gt => BinaryOperator::GreaterThan,
+            BinOp::Ge => BinaryOperator::GreaterOrEqual,
+            BinOp::Eq => BinaryOperator::Equal,
+            BinOp::Ne => BinaryOperator::NotEqual,
+        };
+        if typed_left.ty != Type::Int || typed_right.ty != Type::Int {
+            let hint = if matches!(op, BinOp::Eq | BinOp::Ne) {
+                " (== and != also accept two String operands or two Bool operands)"
+            } else {
+                ""
+            };
+            return Err(SemanticError {
+                code: "QI4201",
+                message: format!(
+                    "operator `{}` needs two Int operands, found {} and {}{}",
+                    operator.symbol(),
+                    typed_left.ty.name(),
+                    typed_right.ty.name(),
+                    hint
+                ),
+                span,
+            });
+        }
+        Ok(TypedExpr::binary(span, operator, typed_left, typed_right))
     }
 
     /// Resolves and types one call against builtins, the shared stdlib
@@ -2818,11 +2975,22 @@ fn collect_schema_mentions<'a>(
                 ExprKind::ListLiteral { elements } => {
                     pending.extend(elements.iter().rev().map(Visit::Expression));
                 }
+                ExprKind::ListInit { ty, elements } => {
+                    pending.extend(elements.iter().rev().map(Visit::Expression));
+                    pending.push(Visit::Type(ty));
+                }
                 ExprKind::MapLiteral { entries } => {
                     for (key, value) in entries.iter().rev() {
                         pending.push(Visit::Expression(value));
                         pending.push(Visit::Expression(key));
                     }
+                }
+                ExprKind::MapInit(init) => {
+                    for (key, value) in init.entries.iter().rev() {
+                        pending.push(Visit::Expression(value));
+                        pending.push(Visit::Expression(key));
+                    }
+                    pending.push(Visit::Type(&init.ty));
                 }
                 ExprKind::Call { args, .. } => {
                     pending.extend(args.iter().rev().map(Visit::Expression));

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qi-runtime"
-version = "0.4.0rc0"
+version = "0.4.0"
 description = "Deterministic sandboxed Qi business rule & AI Agent guardrail SDK for Python (ctypes over qi_runtime_capi)"
 readme = "README.md"
 requires-python = ">=3.9"

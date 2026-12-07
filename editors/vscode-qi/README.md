@@ -12,7 +12,7 @@
 需求431的Windows工具链包包含可直接安装的 `qi-language-0.1.432.vsix`。在 VS Code 的扩展视图执行 Install from VSIX，或使用以下命令。
 
 ```powershell
-code --install-extension 'F:\qi语言\dist\qi-toolchain-431-r3\qi-language-0.1.432.vsix'
+code --install-extension '.\dist\qi-toolchain-431-r3\qi-language-0.1.432.vsix'
 ```
 
 历史379包由官方 `@vscode/vsce@4.1.1` 打包，并在独立 VS Code 1.146.0 profile 中实际安装成功，安装清单确认 `qi-local.qi-language@0.1.0`。该历史证据位于 `target/verification/vscode-qi-smoke/install-20261114-379-first`。417包采用标准VSIX容器组装当前扩展源码，文件身份记录在417发行收据中。
@@ -23,7 +23,7 @@ code --install-extension 'F:\qi语言\dist\qi-toolchain-431-r3\qi-language-0.1.4
 
 ```json
 {
-    "qi.executablePath": "F:\\qi语言\\dist\\qi-toolchain-431-r3\\qi.exe",
+  "qi.executablePath": "/path/to/qi",
   "qi.traceServer": false
 }
 ```
@@ -32,7 +32,7 @@ code --install-extension 'F:\qi语言\dist\qi-toolchain-431-r3\qi-language-0.1.4
 
 ## 支持范围
 
-语言服务使用当前工作区第一个文件夹，读取本地工程及 path 依赖，未保存的已打开文件通过内存 overlay 参与分析。位置采用 UTF-16。源码诊断复用真实 Qi 前端。
+语言服务同时支持含 `qi.toml` 的工程工作区与无 `qi.toml` 的独立 `.qi` 单文件（自动挂载内置 `qi_std` 符号用于补全与诊断），未保存的已打开文件通过内存 overlay 参与分析，并支持 `textDocument/formatting` 文档格式化。位置采用 UTF-16。源码诊断复用真实 Qi 前端。
 
 补全与 Hover 提供已解析的顶层函数、类型、import 限定成员和一组常用内建函数的签名说明。定义跳转还支持局部变量、赋值目标、函数与闭包参数、捕获变量、for 变量、match 载荷绑定及结构体字段。字段按编译器推导的所属类型定位，泛型字段定位到模板声明。未保存修改参与分析，返回位置采用 UTF-16，依赖定义返回实际包路径的 file URI。关闭文档后重新使用磁盘文本。
 
@@ -62,8 +62,8 @@ code --install-extension 'F:\qi语言\dist\qi-toolchain-431-r3\qi-language-0.1.4
 测试通过小型 VS Code API 替身加载真实 extension.js，并启动实际 qi lsp 子进程，覆盖未保存文本诊断、UTF-16、编辑清错、补全、Hover、定义跳转和磁盘内容保持。
 
 ```powershell
-$env:QI_TEST_BIN = 'F:\qi语言\target\verification\inspection-p1-build\debug\qi.exe'
-node --test 'F:\qi语言\editors\vscode-qi\test\protocol.test.cjs'
+$env:QI_TEST_BIN = (Resolve-Path '.\target\release\qi.exe').Path
+node --test '.\editors\vscode-qi\test\protocol.test.cjs' '.\editors\vscode-qi\test\commands.test.cjs'
 ```
 
 QI_TEST_BIN 需要指向本轮工具链。未提供该变量时，测试明确报告 skip。需求431的客户端协议回归包含4项，实际 VS Code 宿主验收结果由本轮发行收据记录。

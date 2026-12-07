@@ -5,15 +5,16 @@ into `target/release-bundle/` (leaving historical `dist/` untouched), with
 a deterministic `SHA256SUMS.txt` manifest and zip archive.
 #>
 param(
-    [string]$Version = "0.4.0-preview",
+    [string]$Version = "0.4.0",
     [switch]$Offline,
     [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-if (Test-Path "C:\Users\Xiao Lin\.cargo\bin") {
-    $env:PATH = "C:\Users\Xiao Lin\.cargo\bin;" + $env:PATH
+$UserCargoBin = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".cargo\bin" } else { "" }
+if ($UserCargoBin -and (Test-Path $UserCargoBin)) {
+    $env:PATH = "$UserCargoBin;" + $env:PATH
 }
 $CargoMode = if ($Offline) { "--offline" } else { "--locked" }
 

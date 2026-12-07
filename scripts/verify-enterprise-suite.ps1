@@ -13,8 +13,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-if (Test-Path "C:\Users\Xiao Lin\.cargo\bin") {
-    $env:PATH = "C:\Users\Xiao Lin\.cargo\bin;" + $env:PATH
+$UserCargoBin = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".cargo\bin" } else { "" }
+if ($UserCargoBin -and (Test-Path $UserCargoBin)) {
+    $env:PATH = "$UserCargoBin;" + $env:PATH
 }
 $CargoMode = if ($Offline) { "--offline" } else { "--locked" }
 
@@ -157,7 +158,7 @@ try {
 
     Invoke-GateStep "prebuilt_sdk_wheel_and_tarball_verify" {
         python (Join-Path $RepoRoot "scripts\stage-release-archive.py") `
-            --version 0.4.0-preview --target windows-x64 --package-sdks --verify-wheel
+            --version 0.4.0 --target windows-x64 --package-sdks --verify-wheel
     }
 
     Invoke-GateStep "vscode_extension_protocol_and_commands" {

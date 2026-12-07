@@ -228,11 +228,17 @@ pub(super) fn needed(
                     pending.extend(args.iter().map(Visit::Expression));
                 }
                 ExprKind::ListNew { ty } => pending.push(Visit::Type(ty)),
-                ExprKind::ListLiteral { elements } => {
+                ExprKind::ListLiteral { elements } | ExprKind::ListInit { elements, .. } => {
                     pending.extend(elements.iter().map(Visit::Expression));
                 }
                 ExprKind::MapLiteral { entries } => {
                     for (key, value) in entries {
+                        pending.push(Visit::Expression(key));
+                        pending.push(Visit::Expression(value));
+                    }
+                }
+                ExprKind::MapInit(init) => {
+                    for (key, value) in &init.entries {
                         pending.push(Visit::Expression(key));
                         pending.push(Visit::Expression(value));
                     }

@@ -1,6 +1,6 @@
 # Qi Language（奇语言）
 
-**Qi Language（奇语言，奇怪的奇）** 是一门面向企业级宿主与跨平台应用的**确定性受控业务规则与策略卡带引擎（Deterministic Sandboxed Policy & Business Cartridge Engine）**：使用 `.qi` 源文件，拥有独立手写前端、多语言 C ABI / JNI 运行时与开发工具链，复用相邻 `F:\lianyi编程语言` 工程的共享 Typed IR、受检字节码（v10–v13）与受检虚拟机（类比 Kotlin 之于 JVM）。
+**Qi Language（奇语言，奇怪的奇）** 是一门面向企业级宿主与跨平台应用的**确定性受控业务规则与策略卡带引擎（Deterministic Sandboxed Policy & Business Cartridge Engine）**：使用 `.qi` 源文件，拥有独立手写前端、多语言 C ABI / JNI / Node-API 运行时与开发工具链，复用相邻 `../lianyi编程语言` 工程的共享 Typed IR、受检字节码（v10–v13）与受检虚拟机（类比 Kotlin 之于 JVM）。
 
 ```text
 src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单态化 / 导航）
@@ -27,19 +27,21 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 ## 核心特性与当前能力
 
-- **语言能力**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`）、`Float`（有限 `f64`）、`Bool`、`String`（UTF-8 Unicode scalar）、`Unit`、名义 `struct`/`enum`、穷尽 `match`、不可变结构共享 `List<T>` 与 `Map<K, V>`、`module`/`import`、泛型单态化、一等函数值与按值捕获闭包、短路逻辑与结构相等。
+- **语言能力**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`）、`Float`（有限 `f64`）、`Bool`、`String`（UTF-8 Unicode scalar）、`Unit`、名义 `struct`/`enum`、穷尽 `match`、不可变结构共享 `List<T>` 与 `Map<K, V>`、字面量 `[a, b, c]` / `Map { k: v }`、列表下标 `xs[i]`、复合赋值 `+=`/`-=`/`*=`/`/=`、`module`/`import`、泛型单态化、一等函数值与按值捕获闭包、短路逻辑与结构相等。
 - **受控与可计量执行及多租户治理**（[宿主 SDK](docs/host-sdk/README.md)）：`qi_host_sdk` 对输入构造、VM 运行与输出解码分阶段记账，支持指令/工作量/槽位/深度预算、取消 token 与绝对 deadline，失败时不泄露部分输出且保留旧状态；内置 JSON ↔ Qi 强类型 Schema 编解码器与 `MultiTenantRuleRegistry`（Ed25519 签名源码与 `.lybc` 预编译制品零编译部署、`Arc` 原子热切换、一键回滚与连续故障自动健康回滚、**隔离预算影子双跑 Shadow Dual-Run 与字段级 diff / 一键 Promote**、结构化审计队列与 Prometheus 指标导出）。
 - **通用 C ABI / JNI / Node-API 与多语言宿主 SDK**：`qi_runtime_capi`（63-bit 代际检查句柄隔离、`#![forbid(unsafe_code)]` 核心不变、`unsafe` 仅收敛于 C 边界）、`qi_runtime_jni`（零 `unsafe` 块）与 `qi_runtime_napi`（零外部依赖 N-API v6+ 原生模块）已为 **Python (`ctypes` + `QiToolGuard` + 免 Rust 预编译 `.whl`)、Node.js/TypeScript (`N-API` + `QiToolGuard` + 预编译 `.tgz`)、Go (`cgo` 含完整多租户/Shadow/网关样板，Linux & macOS CI 实测)、C# / .NET 9 (`P/Invoke`)、Java (`JNI`)** 提供全功能绑定与零泄漏验证。
-- **企业规则标准库三件套（`libraries/qi_std`）与官方安全策略包（`policies/`）**：
+- **企业规则标准库（`libraries/qi_std`）与官方安全策略包（`policies/`）**：
   - `qi_std.decimal`：受检定点数（scale `0..=12`、五种显式舍入模式、防溢出与除零保护）；
-  - `qi_std.pattern`：Thompson NFA 线性时间正则匹配（`O(|states|*|text|)`，防 ReDoS，支持 `prepare` / `batch_is_match` / `compile_set` 编译态 NFA 复用）；
+  - `qi_std.pattern`：Thompson NFA 线性时间正则匹配（`O(|states|*|text|)`，防 ReDoS，支持内联 `(?i)`/`(?-i)`/`(?i:...)`/`(?:...)` 标志组与 `prepare` / `compile_icase` / `batch_is_match` / `compile_set` 编译态 NFA 复用）；
+  - `qi_std.text`：纯 Qi 字符串工具集（ASCII 大小写归一化、空白修剪、`contains` / `contains_icase_ascii`、`index_of`、`split`、`replace_all`、前后缀裁剪等）；
+  - `qi_std.net`：纯 Qi URL / IPv4 / CIDR / 混淆 IP（十六进制、八进制、十进制整数、简写点分、IPv6 loopback/ULA/link-local/mapped-v4）识别与 SSRF 出站防护模块；
   - `qi_std.datetime`：无隐式时钟依赖的纯逻辑 RFC3339 / 工作日 / 有效期 / 变更窗口计算；
-  - `policies/ai_agent_security_pack.qi`：开箱即用 AI Agent 六大安全域护栏卡带（SQL / DLP / Shell / SSRF / Finance / CMDB）及 14 条黄金回放用例。
+  - `policies/ai_agent_security_pack.qi` 与 `policies/packs/`：开箱即用 AI Agent 六大安全域护栏卡带（SQL / DLP / Shell / SSRF / Finance / CMDB，26 条黄金与对抗回放用例）及 4 个可独立组合的模块化策略包。
 - **完整工具链与编辑器**（[工具指南](docs/language-toolchain/README.md)）：
-  - `qi` CLI：`new [--template crm|cmdb|guardrail]`、`check`、`run`、`run --bounded [--metrics]`、`build`、`run-artifact`、`test`、`replay`（历史单据 JSONL 黄金回归录制与字段级 Diff 对比）、`cartridge keygen|sign|verify`（一键产出与验签便携 `.lybc` Ed25519 规则卡带信封）、`hub serve`（零 `unsafe` 多租户签名卡带控制面：Ed25519 校验、吊销清单、Shadow Diff 导出 `qi replay` JSONL、Prometheus `/metrics` 与 Web 运维台）、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
+  - `qi` CLI：支持**免 `qi.toml` 单文件执行与即时求值**（`qi check/run/fmt <FILE.qi>`、`qi eval <EXPR>`，自动挂载内置 `qi_std`）及**零外部依赖本地交互式 Web Playground（`qi playground`）**；工程命令涵盖 `new [--template crm|cmdb|guardrail]`、`check`、`run --bounded [--metrics]`、`build`、`run-artifact`、`test`、`replay`（历史单据 JSONL 黄金回归录制与字段级 Diff 对比）、`cartridge keygen|sign|verify`（支持 Ed25519 单钥及 `keys.json` 根信任轮换）、`hub serve`（零 `unsafe` 多租户签名卡带控制面：Ed25519 根信任轮换、吊销清单、Shadow Diff 导出、SIEM JSONL/Webhook 审计、Prometheus `/metrics` 与 Web 运维台）、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
   - 包管理与签名分发：`qi deps lock|update|bundle|publish|serve|fetch|install|keygen|publisher init|rotate|revoke|renew|export`；支持本地/自建 HTTP 签名 Registry、Ed25519 根签 `keys.json` 自动密钥轮换、防回滚与撤销清单。
   - 发布校验与更新检查：`qi release sign|verify` 与 `qi self-update --check`（Ed25519 根信任校验、防降级版本下限与工件 SHA-256 校验）。
-  - VS Code 扩展 `0.1.432`（`editors/vscode-qi`）：语法高亮、异步分析、精确跳转、语义引用查找、跨文件重命名、DAP 调试、`qi_std` 企业规则片段及一键 `Qi: Replay Golden Dataset` / `Qi: Verify Signed Cartridge` 命令。
+  - VS Code 扩展 `0.1.432`（`editors/vscode-qi`）：语法高亮、独立单文件与工程级异步分析、内置 `qi_std` 符号补全、文档格式化（`textDocument/formatting`）、精确跳转、语义引用查找、跨文件重命名、DAP 调试、`qi_std` 企业规则片段及一键 `Qi: Replay Golden Dataset` / `Qi: Verify Signed Cartridge` 命令。
 - **跨端共享业务示例（巡检记录）**：同一份 Qi 业务源码（[apps/inspection-records/src/main.qi](apps/inspection-records/src/main.qi)）经 Rust `qi_inspection_core`（SQLite `DELETE`/`FULL` 安全模式 + 事务化 v1→v2 迁移与冷备份回滚）接入 Windows 桌面、Android（JNI/Kotlin）与 Apple（C ABI + Swift Package）。
 
 ---
@@ -73,13 +75,19 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 ## 快速开始（[免 Rust 3 分钟上手指南](docs/QUICKSTART.md) · Windows PowerShell 源码构建）
 
-需保证相邻共享运行时目录 `F:\lianyi编程语言` 位于同级路径。
+需保证相邻共享运行时目录 `../lianyi编程语言` 位于同级路径。
 
 ```powershell
-$env:PATH = 'C:\Users\Xiao Lin\.cargo\bin;' + $env:PATH
+# 确保 Cargo 工具链在 PATH 中（默认位于用户目录 .cargo\bin）
+$env:PATH = (Join-Path $env:USERPROFILE '.cargo\bin') + ';' + $env:PATH
 
-# 构建 qi CLI 并运行 demo
+# 构建 qi CLI，体验单文件执行 / 即时求值 / 本地 Web Playground
 cargo build -p qi_cli --offline
+.\target\debug\qi.exe eval "[10, 20, 30][1] + 22"
+.\target\debug\qi.exe run policies\packs\sql_readonly.qi
+# .\target\debug\qi.exe playground   # 浏览器访问 http://127.0.0.1:8788
+
+# 运行 demo 工程
 Push-Location demo
 ..\target\debug\qi.exe check
 ..\target\debug\qi.exe run --bounded
@@ -152,9 +160,9 @@ python verification/inspection-records/android-device-16kib-check.py --apk dist/
 
 | 平台 / 目标 | 当前已实现内容 | 已验证范围 | 仍需目标硬件/外部环境的验收项 |
 | --- | --- | --- | --- |
-| **Windows x64** | 完整工具链（含 `qi replay`）、`qi_runtime_capi` / `qi_runtime_jni`、Python/.NET 9/Java 宿主 SDK 与 AI Agent/CRM 样板、VS Code 扩展、桌面巡检应用、HTTP Registry & Release 验签、SQLite v1/v2 迁移 | 全工作区测试、`qi_std` 8 项规则测试、Python 3.12 / .NET 9 / OpenJDK 8 实机熔断与零泄漏回归、旗舰 Python 样板与 `qi replay` 实测、445/446 性能对比 | Go cgo（当前宿主机未安装 Go 工具链，仅源码交付）；独立第二台 Windows 机器与商业 EV 代码签名 |
+| **Windows x64** | 完整工具链（含单文件执行、`qi eval`、`qi playground`、`qi replay`、`qi hub`）、`qi_runtime_capi` / `qi_runtime_jni` / `qi_runtime_napi`、Python/Node/.NET 9/Java 宿主 SDK 与 AI Agent/CRM/MCP 样板、VS Code 扩展、桌面巡检应用、HTTP Registry & Release 验签、SQLite v1/v2 迁移 | 全工作区测试、`qi_std` 全套标准库与对抗边界测试、Python 3.12 / Node.js / .NET 9 / OpenJDK 8 实机熔断与零泄漏回归、AI 框架适配器与 MCP Stdio/HTTP 网关、官方安全策略包回放与预编译 `.whl` 独立验包、445/446 性能对比 | Go cgo 本地未装 Go（已由 Ubuntu x64 / macOS arm64 GitHub CI 实测）；商业 EV 代码签名 |
+| **Linux x64 & macOS arm64** | 跨平台 CLI、C ABI / JNI / N-API 原生库、Go cgo SDK 与高并发网关、Python `.whl` / Node `.tgz` 预编译包、`qi_app_runner` POSIX 后端、`qi_inspection_apple` + Swift Package / XCFramework | GitHub Actions Ubuntu x64 & macOS arm64 CI：全量原生构建、`qi_std`、策略包回放、Python/Node/Java/Go cgo 网关、MCP 网关、预编译 wheel 独立验包、macOS `swift test` 与 `xcodebuild -create-xcframework` | iOS / iPadOS 真机签名与 SwiftUI 界面运行 |
 | **Android** | JNI 桥接、Kotlin/Gradle 工程、16 KiB ELF 对齐、Release 签名与 ProGuard 配置、真机核验脚本 | API 35 x86_64 模拟器托管 CI 16 阶段 UI 验收（`dist/qi-inspection-android-431-r2.apk`）、离线双 ABI 16 KiB 对齐核验 | 物理 arm64 手机与真实 16 KiB 页设备实机运行、正式 Release Keystore 签名归档 |
-| **macOS / iOS / iPadOS** | `qi_app_runner` Unix/POSIX `local_io` 后端、`qi_inspection_apple` C ABI 库与头文件、`platforms/inspection-apple` Swift Package 与 XCFramework 脚本 | `qi_app_runner` Unix 目标交叉编译检查（x86_64/aarch64）、POSIX 路径单测、Apple C ABI 全会话周期 Rust 集成测试 | macOS / Xcode 实机编译、SwiftUI 界面与真机签名运行 |
 | **公共生态** | 自建签名 HTTP Registry（`qi deps publish/serve`）、`qi release sign/verify`、`qi self-update --check`、SQLite v1→v2 迁移 | 本地真实 TCP/HTTP 端到端测试、防降级/防篡改测试、v1→v2 迁移与故障回滚测试 | 公网域名托管服务、外部团队长期生产运行数据 |
 
 ---

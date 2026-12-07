@@ -712,22 +712,13 @@ impl Expander<'_> {
                         element: Box::new(elem_ty),
                         span,
                     };
-                    let mut acc = Expr {
+                    *expression = Expr {
                         span,
-                        kind: ExprKind::ListNew { ty: list_ty },
+                        kind: ExprKind::ListInit {
+                            ty: Box::new(list_ty),
+                            elements,
+                        },
                     };
-                    for elem in elements {
-                        let elem_span = elem.span;
-                        acc = Expr {
-                            span,
-                            kind: ExprKind::Call {
-                                callee: "list_append".to_owned(),
-                                callee_span: elem_span,
-                                args: vec![acc, elem],
-                            },
-                        };
-                    }
-                    *expression = acc;
                     return Ok(());
                 }
                 ExprKind::MapLiteral { mut entries } => {
@@ -761,26 +752,22 @@ impl Expander<'_> {
                     let type_args = vec![key_ty, val_ty];
                     let map_new_fn = self.instantiate_function("map_new", &type_args, span)?;
                     let map_put_fn = self.instantiate_function("map_put", &type_args, span)?;
-                    let mut acc = Expr {
+                    let mut map_ty = TypeName::Applied {
+                        name: "Map".into(),
+                        name_span: span,
+                        args: type_args,
                         span,
-                        kind: ExprKind::Call {
-                            callee: map_new_fn,
-                            callee_span: span,
-                            args: Vec::new(),
-                        },
                     };
-                    for (k, v) in entries {
-                        let k_span = k.span;
-                        acc = Expr {
-                            span,
-                            kind: ExprKind::Call {
-                                callee: map_put_fn.clone(),
-                                callee_span: k_span,
-                                args: vec![acc, k, v],
-                            },
-                        };
-                    }
-                    *expression = acc;
+                    self.ty(&mut map_ty, &BTreeMap::new(), origin)?;
+                    *expression = Expr {
+                        span,
+                        kind: ExprKind::MapInit(Box::new(crate::ast::MapInitExpr {
+                            ty: map_ty,
+                            map_new: map_new_fn,
+                            map_put: map_put_fn,
+                            entries,
+                        })),
+                    };
                     return Ok(());
                 }
                 _ => unreachable!(),
@@ -788,6 +775,19 @@ impl Expander<'_> {
         }
         match &mut expression.kind {
             ExprKind::ListNew { ty } => self.ty(ty, substitutions, origin)?,
+            ExprKind::ListInit { ty, elements } => {
+                self.ty(ty, substitutions, origin)?;
+                for elem in elements {
+                    self.expression(elem, substitutions, environment, origin)?;
+                }
+            }
+            ExprKind::MapInit(init) => {
+                self.ty(&mut init.ty, substitutions, origin)?;
+                for (k, v) in &mut init.entries {
+                    self.expression(k, substitutions, environment, origin)?;
+                    self.expression(v, substitutions, environment, origin)?;
+                }
+            }
             ExprKind::ListLiteral { .. } | ExprKind::MapLiteral { .. } => unreachable!(),
             ExprKind::Call {
                 callee,
@@ -960,6 +960,8 @@ impl Expander<'_> {
                 })
             }
             ExprKind::ListNew { ty } => Some(ty.clone()),
+            ExprKind::ListInit { ty, .. } => Some((**ty).clone()),
+            ExprKind::MapInit(init) => Some(init.ty.clone()),
             ExprKind::ListLiteral { elements } => elements
                 .first()
                 .and_then(|elem| self.infer(elem, environment))

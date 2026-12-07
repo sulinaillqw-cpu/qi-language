@@ -71,7 +71,7 @@ The implementation uses a nominal wrapper around a List of entries. Lookup compa
 
 The frontend keeps Map entry construction private. Raw schema hosts that construct nominal values must preserve the Map key-uniqueness invariant, or construct maps through the typed Map operations.
 
-The requirements-382 Int-key insertion/lookup sample completes at 10, 100 and 1000 entries under the original CLI profile of 100,000 instructions and 1,000 ms. Instruction counts are 499, 4,189 and 41,089. At 1000 entries the completed invocation records 520,532 reference copies and 503,501 stored slots. The measurement document records the exact source, old failures, complete profiles and separate SDK runs. [Map measurements](F:/qi语言/docs/language-reference/MAP_MEASUREMENTS.md)
+The requirements-382 Int-key insertion/lookup sample completes at 10, 100 and 1000 entries under the original CLI profile of 100,000 instructions and 1,000 ms. Instruction counts are 499, 4,189 and 41,089. At 1000 entries the completed invocation records 520,532 reference copies and 503,501 stored slots. The measurement document records the exact source, old failures, complete profiles and separate SDK runs. [Map measurements](../../docs/language-reference/MAP_MEASUREMENTS.md)
 
 ## Function values and closures
 

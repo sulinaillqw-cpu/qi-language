@@ -73,7 +73,7 @@ impl CliError {
 
 fn help_text() -> String {
     [
-        "Qi Language toolchain (v0.3)\n",
+        concat!("Qi Language toolchain (v", env!("CARGO_PKG_VERSION"), ")\n"),
         "\n",
         "USAGE:\n",
         "    qi new <name> [--template crm|cmdb|guardrail]  Create a new Qi project (never overwrites)\n",

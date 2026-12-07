@@ -332,10 +332,14 @@ pub enum ExprKind {
     },
     /// Explicitly typed empty sequence, `List<T>()`.
     ListNew { ty: TypeName },
-    /// Non-empty list literal `[a, b, c]`; lowered to `list_append` chain during specialization.
+    /// Non-empty list literal `[a, b, c]`; resolved to `ListInit` during specialization.
     ListLiteral { elements: Vec<Expr> },
-    /// Non-empty map literal `Map { k1: v1, k2: v2 }`; lowered to `map_put` chain during specialization.
+    /// Monomorphized flat list literal lowered iteratively in semantic analysis.
+    ListInit { ty: Box<TypeName>, elements: Vec<Expr> },
+    /// Non-empty map literal `Map { k1: v1, k2: v2 }`; resolved to `MapInit` during specialization.
     MapLiteral { entries: Vec<(Expr, Expr)> },
+    /// Monomorphized flat map literal lowered iteratively in semantic analysis.
+    MapInit(Box<MapInitExpr>),
     /// Named arguments retain their source evaluation order.
     StructConstruct {
         name: String,
@@ -389,4 +393,13 @@ pub enum ExprKind {
         /// Right operand.
         right: Box<Expr>,
     },
+}
+
+/// Monomorphized flat map literal payload, boxed to keep `ExprKind` compact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapInitExpr {
+    pub ty: TypeName,
+    pub map_new: String,
+    pub map_put: String,
+    pub entries: Vec<(Expr, Expr)>,
 }

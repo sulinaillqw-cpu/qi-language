@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>Qi.Runtime</PackageId>
-    <Version>0.4.0-preview</Version>
+    <Version>0.4.0</Version>
     <Authors>Qi Language Contributors</Authors>
     <Description>Deterministic sandboxed Qi business rule engine P/Invoke SDK for .NET over qi_runtime_capi.</Description>
     <PackageTags>qi-lang;rules-engine;sandbox;policy;decimal</PackageTags>

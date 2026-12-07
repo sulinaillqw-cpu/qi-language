@@ -9,7 +9,7 @@ Qi Language is a **deterministic sandboxed business rule & AI Agent policy cartr
 Download `qi_runtime-*-py3-none-<platform>.whl` from [GitHub Releases](https://github.com/sulinaillqw-cpu/qi-language/releases):
 
 ```bash
-pip install qi_runtime-0.4.0rc0-py3-none-win_amd64.whl   # or manylinux2014_x86_64 / macosx_13_0_arm64
+pip install qi_runtime-0.4.0-py3-none-win_amd64.whl   # or manylinux2014_x86_64 / macosx_13_0_arm64
 ```
 
 Run your first bounded, timeout-protected rule + Shadow Dual-Run in 15 lines of Python:
@@ -33,10 +33,10 @@ with QiRuntime() as rt, rt.registry() as reg:
 
 ## Option 2: Protect Claude Desktop / Cursor MCP Tools in 60 Seconds
 
-Download `qi-lang-runtime-0.4.0-preview-<target>.tgz` (contains prebuilt N-API native addon + `qi-mcp-guardrail` CLI) and a signed cartridge (or compile one from `policies/ai_agent_security_pack.qi`):
+Download `qi-lang-runtime-0.4.0-<target>.tgz` (contains prebuilt N-API native addon + `qi-mcp-guardrail` CLI) and a signed cartridge (or compile one from `policies/ai_agent_security_pack.qi`):
 
 ```bash
-npm install -g ./qi-lang-runtime-0.4.0-preview-macos-arm64.tgz
+npm install -g ./qi-lang-runtime-0.4.0-macos-arm64.tgz
 ```
 
 Wrap any existing Stdio MCP server in Claude Desktop (`claude_desktop_config.json`) or Cursor (`.cursor/mcp.json`):
@@ -66,7 +66,7 @@ Every `tools/call` (including JSON-RPC 2.0 batch arrays) is evaluated fail-close
 
 ## Option 3: CLI, Instant Playground, Single-File Run, Replay & Control Plane (`qi hub`)
 
-Extract `qi-enterprise-0.4.0-preview-<target>.zip` (or `.tar.gz`), then run:
+Extract `qi-enterprise-0.4.0-<target>.zip` (or `.tar.gz`), then run:
 
 ```bash
 # 0. Try Qi in 5 seconds — no project folder or qi.toml needed!

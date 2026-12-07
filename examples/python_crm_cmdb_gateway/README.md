@@ -8,14 +8,13 @@ Multi-tenant Python rule gateway using Qi C ABI (`RuleRegistry`) + offline CI re
 
 ## Run
 
-```powershell
-$env:PATH = 'C:\Users\Xiao Lin\.cargo\bin;' + $env:PATH
-cargo build -p qi_cli -p qi_runtime_capi --offline
-python F:\qi语言\examples\python_crm_cmdb_gateway\demo_gateway.py
+```bash
+cargo build --release -p qi_cli -p qi_runtime_capi --offline
+python examples/python_crm_cmdb_gateway/demo_gateway.py
 
 # Verify historical golden dataset against v1 (exits 0)
-.\target\debug\qi.exe replay --source examples/python_crm_cmdb_gateway/tenant_acme_v1.qi --dataset examples/python_crm_cmdb_gateway/golden_crm_quotes.jsonl
+./target/release/qi replay --source examples/python_crm_cmdb_gateway/tenant_acme_v1.qi --dataset examples/python_crm_cmdb_gateway/golden_crm_quotes.jsonl
 
 # Detect breaking rule changes in v2 before rollout (exits 1 with field diffs)
-.\target\debug\qi.exe replay --source examples/python_crm_cmdb_gateway/tenant_acme_v2.qi --dataset examples/python_crm_cmdb_gateway/golden_crm_quotes.jsonl
+./target/release/qi replay --source examples/python_crm_cmdb_gateway/tenant_acme_v2.qi --dataset examples/python_crm_cmdb_gateway/golden_crm_quotes.jsonl
 ```

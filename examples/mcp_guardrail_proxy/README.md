@@ -11,9 +11,9 @@ Sits transparently between any MCP client (Claude Desktop, Cursor, Antigravity, 
 
 ## End-to-End Verification
 
-```powershell
-$env:PATH = 'C:\Users\Xiao Lin\.cargo\bin;' + $env:PATH
-node examples\mcp_guardrail_proxy\test_mcp_proxy.mjs
+```bash
+node examples/mcp_guardrail_proxy/test_mcp_proxy.mjs
+node examples/mcp_guardrail_proxy/test_mcp_http_gateway.mjs
 ```
 
 ## Example `mcp_config.json` Integration
@@ -24,16 +24,16 @@ node examples\mcp_guardrail_proxy\test_mcp_proxy.mjs
     "guarded-postgres": {
       "command": "node",
       "args": [
-        "F:/qi语言/examples/mcp_guardrail_proxy/mcp_guardrail_proxy.mjs",
-        "--envelope", "F:/policies/active_guardrail.envelope.json",
-        "--public-key", "F:/policies/pub.hex",
+        "/path/to/qi-language/examples/mcp_guardrail_proxy/mcp_guardrail_proxy.mjs",
+        "--envelope", "/path/to/policies/active_guardrail.envelope.json",
+        "--public-key", "/path/to/policies/pub.hex",
         "--watch",
         "--auto-rollback-failures", "2",
-        "--map-file", "F:/policies/postgres_tool_map.json",
-        "--audit-jsonl", "F:/logs/mcp_audit.jsonl",
+        "--map-file", "/path/to/policies/postgres_tool_map.json",
+        "--audit-jsonl", "/path/to/logs/mcp_audit.jsonl",
         "--timeout-ms", "50",
         "--",
-        "node", "F:/servers/postgres_mcp_server.mjs"
+        "node", "/path/to/servers/postgres_mcp_server.mjs"
       ]
     }
   }

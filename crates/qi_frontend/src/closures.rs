@@ -129,13 +129,19 @@ fn collect_free_expression(
             nested.extend(params.iter().map(|parameter| parameter.name.clone()));
             collect_free_block(body, &nested, free, observe)?;
         }
-        ExprKind::ListLiteral { elements } => {
+        ExprKind::ListLiteral { elements } | ExprKind::ListInit { elements, .. } => {
             for element in elements {
                 collect_free_expression(element, bound, free, observe)?;
             }
         }
         ExprKind::MapLiteral { entries } => {
             for (key, value) in entries {
+                collect_free_expression(key, bound, free, observe)?;
+                collect_free_expression(value, bound, free, observe)?;
+            }
+        }
+        ExprKind::MapInit(init) => {
+            for (key, value) in &init.entries {
                 collect_free_expression(key, bound, free, observe)?;
                 collect_free_expression(value, bound, free, observe)?;
             }

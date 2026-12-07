@@ -838,6 +838,7 @@ fn is_loopback_addr(addr: SocketAddr) -> bool {
     addr.ip().is_loopback()
 }
 
+#[derive(Debug)]
 struct HttpRequest {
     method: String,
     path: String,
@@ -846,15 +847,29 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_remaining: usize,
+) -> Result<Option<String>, (u16, String)> {
+    let mut line = String::new();
+    let bytes = reader
+        .take((max_remaining + 1) as u64)
+        .read_line(&mut line)
         .map_err(|e| (400, format!("read failed: {e}")))?;
-    if n == 0 {
-        return Err((400, "empty request".into()));
+    if bytes == 0 {
+        return Ok(None);
     }
+    if bytes > max_remaining {
+        return Err((431, "headers exceed 64 KiB limit".into()));
+    }
+    Ok(Some(line))
+}
+
+fn read_http_request<R: Read>(stream: R) -> Result<HttpRequest, (u16, String)> {
+    let mut reader = BufReader::new(stream);
+    let Some(request_line) = read_bounded_line(&mut reader, MAX_HEADER_BYTES)? else {
+        return Err((400, "empty request".into()));
+    };
     let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
     if parts.len() < 2 {
         return Err((400, "malformed HTTP request line".into()));
@@ -867,36 +882,38 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
     };
 
     let mut header_bytes = request_line.len();
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut authorization: Option<String> = None;
     loop {
-        let mut line = String::new();
-        let bytes = reader
-            .read_line(&mut line)
-            .map_err(|e| (400, format!("header read failed: {e}")))?;
-        header_bytes += bytes;
-        if header_bytes > MAX_HEADER_BYTES {
-            return Err((431, "headers exceed 64 KiB limit".into()));
-        }
-        if bytes == 0 || line == "\r\n" || line == "\n" {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        let Some(line) = read_bounded_line(&mut reader, remaining)? else {
+            break;
+        };
+        header_bytes += line.len();
+        if line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((name, val)) = line.split_once(':') {
             let trimmed_name = name.trim();
             if trimmed_name.eq_ignore_ascii_case("content-length") {
-                content_length = val
+                if content_length.is_some() {
+                    return Err((400, "duplicate Content-Length header".into()));
+                }
+                let parsed = val
                     .trim()
                     .parse::<usize>()
                     .map_err(|_| (400, "invalid Content-Length".into()))?;
-                if content_length > MAX_BODY_BYTES {
+                if parsed > MAX_BODY_BYTES {
                     return Err((413, "request body exceeds 16 MiB limit".into()));
                 }
+                content_length = Some(parsed);
             } else if trimmed_name.eq_ignore_ascii_case("authorization") {
                 authorization = Some(val.trim().to_owned());
             }
         }
     }
 
+    let content_length = content_length.unwrap_or(0);
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         reader
@@ -950,7 +967,7 @@ fn parse_query_params(query: &str) -> BTreeMap<String, String> {
 }
 
 fn handle_connection(stream: &mut TcpStream, state: &HubState) {
-    let req = match read_http_request(stream) {
+    let req = match read_http_request(&mut *stream) {
         Ok(r) => r,
         Err((code, msg)) => {
             let body = json!({"ok": false, "error": msg}).to_string();
@@ -2049,5 +2066,107 @@ mod tests {
         assert!(events.iter().any(|e| e["event"] == "keys_rotate" && e["details"]["ok"] == false));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hub_rejects_malformed_http_oversized_headers_and_path_traversal() {
+        // 1. Wire-level HTTP parser hardening
+        assert_eq!(read_http_request(&b""[..]).unwrap_err().0, 400);
+        assert_eq!(read_http_request(&b"GARBAGE\r\n\r\n"[..]).unwrap_err().0, 400);
+        assert_eq!(
+            read_http_request(&b"POST /api/v1/deploy HTTP/1.1\r\nContent-Length: -5\r\n\r\n"[..])
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            read_http_request(
+                &b"POST /api/v1/deploy HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}"[..]
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+        assert_eq!(
+            read_http_request(
+                &b"POST /api/v1/deploy HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n"[..]
+            )
+            .unwrap_err()
+            .0,
+            413
+        );
+        // Single-line flood without newline is capped at MAX_HEADER_BYTES -> 431
+        let oversized_line = vec![b'A'; MAX_HEADER_BYTES + 128];
+        assert_eq!(read_http_request(oversized_line.as_slice()).unwrap_err().0, 431);
+        // Truncated body -> 400
+        assert_eq!(
+            read_http_request(&b"POST /api/v1/deploy HTTP/1.1\r\nContent-Length: 50\r\n\r\n{}"[..])
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        // 2. Tenant ID path-traversal and invalid characters rejected
+        for bad_tenant in ["", ".", "..", "../etc", "a/b", "a\\b", "a b", "tenant$1"] {
+            assert!(
+                !is_valid_tenant_id(bad_tenant),
+                "expected `{bad_tenant}` to be rejected"
+            );
+        }
+        assert!(!is_valid_tenant_id(&"a".repeat(65)));
+        assert!(is_valid_tenant_id("tenant_01.prod-us"));
+
+        // 3. Route-level invalid JSON, missing admin auth, and unknown routes
+        let trust = HubTrust::from_static_key(vec![0u8; 32]);
+        let state = HubState::new(trust, None, Some("secret-token".into()), None, None)
+            .unwrap_or_else(|e| panic!("{}", e.render()));
+
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/deploy".into(),
+                query: String::new(),
+                authorization: None,
+                body: b"{}".to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(st, 401);
+
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/deploy".into(),
+                query: String::new(),
+                authorization: Some("Bearer secret-token".into()),
+                body: b"{not valid json".to_vec(),
+            },
+            &state,
+        );
+        assert_eq!(st, 400);
+
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/invoke/..%2Fetc/main".into(),
+                query: String::new(),
+                authorization: None,
+                body: b"{}".to_vec(),
+            },
+            &state,
+        );
+        assert!(st == 400 || st == 404);
+
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "DELETE".into(),
+                path: "/nonexistent".into(),
+                query: String::new(),
+                authorization: None,
+                body: Vec::new(),
+            },
+            &state,
+        );
+        assert_eq!(st, 404);
     }
 }

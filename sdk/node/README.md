@@ -4,8 +4,7 @@ Zero-dependency Node.js (v18+) / TypeScript SDK backed by `crates/qi_runtime_nap
 
 ## Build & Verify
 
-```powershell
-$env:PATH = 'C:\Users\Xiao Lin\.cargo\bin;' + $env:PATH
+```bash
 cargo build --release -j 2 -p qi_runtime_napi --offline
-node F:\qi语言\sdk\node\test_qi_runtime.mjs
+node sdk/node/test_qi_runtime.mjs
 ```

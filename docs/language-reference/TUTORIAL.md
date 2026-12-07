@@ -19,9 +19,9 @@ total=16
 
 ## 查看包关系
 
-消费者的 qi.toml 使用 `[dependencies]` 将 qi_std 指向 `../..`。库必须提供 src/lib.qi，消费者使用 `import qi_std.lib as std`。库内部 import list/text 会解析到同一依赖别名前缀中的模块。[消费者清单](F:/qi语言/libraries/qi_std/examples/consumer/qi.toml)、[库入口](F:/qi语言/libraries/qi_std/src/lib.qi)
+消费者的 qi.toml 使用 `[dependencies]` 将 qi_std 指向 `../..`。库必须提供 src/lib.qi，消费者使用 `import qi_std.lib as std`。库内部 import list/text 会解析到同一依赖别名前缀中的模块。[消费者清单](../../libraries/qi_std/examples/consumer/qi.toml)、[库入口](../../libraries/qi_std/src/lib.qi)
 
-消费者先用 list_append 建立三项 List，再把它交给库中的 summarize。库返回自己的名义 Summary，调用方可以读 count 和 total。泛型 list_contains 从参数推断 Int，list_reverse 建立新 List，text_join 连接两段 Unicode 文本。[消费者源码](F:/qi语言/libraries/qi_std/examples/consumer/src/main.qi)
+消费者先用 list_append 建立三项 List，再把它交给库中的 summarize。库返回自己的名义 Summary，调用方可以读 count 和 total。泛型 list_contains 从参数推断 Int，list_reverse 建立新 List，text_join 连接两段 Unicode 文本。[消费者源码](../../libraries/qi_std/examples/consumer/src/main.qi)
 
 ## 运行独立源码测试
 
@@ -73,4 +73,4 @@ multiplier = 100
 assert(calculate("巡检") == 6)
 ```
 
-闭包使用声明时保存的 multiplier。Map 与捕获均保持不可变值语义。后续扩大数据量时，应记录指令、work、List 复制、期限和错误结果，当前 Map 重建成本随规模增长。[语言参考](F:/qi语言/docs/language-reference/REFERENCE.md)、[前端与复杂度边界](F:/qi语言/crates/qi_frontend/README.md)
+闭包使用声明时保存的 multiplier。Map 与捕获均保持不可变值语义。后续扩大数据量时，应记录指令、work、List 复制、期限和错误结果，当前 Map 重建成本随规模增长。[语言参考](REFERENCE.md)、[前端与复杂度边界](../../crates/qi_frontend/README.md)

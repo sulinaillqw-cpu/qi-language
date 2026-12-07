@@ -10,8 +10,7 @@ This example runs an LLM Agent tool dispatcher in Python guarded by signed, dete
 
 ## Run
 
-```powershell
-$env:PATH = 'C:\Users\Xiao Lin\.cargo\bin;' + $env:PATH
-cargo build -p qi_runtime_capi --offline
-python F:\qi语言\examples\python_ai_agent_guardrail\demo_guardrail.py
+```bash
+cargo build --release -p qi_runtime_capi --offline
+python examples/python_ai_agent_guardrail/demo_guardrail.py
 ```

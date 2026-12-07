@@ -461,7 +461,7 @@ impl Resolver<'_> {
 
     fn block(&self, block: &mut Block, depth: usize) -> Result<(), SemanticError> {
         observe_semantic(self.observe, block.span)?;
-        if self.observe.is_some() && depth >= 128 {
+        if depth >= 128 {
             return Err(semantic(
                 "QI4102",
                 "module resolution recursion exceeds 128",
@@ -552,7 +552,7 @@ impl Resolver<'_> {
 
     fn expression(&self, expression: &mut Expr, depth: usize) -> Result<(), SemanticError> {
         observe_semantic(self.observe, expression.span)?;
-        if self.observe.is_some() && depth >= 128 {
+        if depth >= 128 {
             return Err(semantic(
                 "QI4102",
                 "module expression recursion exceeds 128",
@@ -602,8 +602,21 @@ impl Resolver<'_> {
                     self.expression(element, depth + 1)?;
                 }
             }
+            ExprKind::ListInit { ty, elements } => {
+                self.ty(ty)?;
+                for element in elements {
+                    self.expression(element, depth + 1)?;
+                }
+            }
             ExprKind::MapLiteral { entries } => {
                 for (key, value) in entries {
+                    self.expression(key, depth + 1)?;
+                    self.expression(value, depth + 1)?;
+                }
+            }
+            ExprKind::MapInit(init) => {
+                self.ty(&mut init.ty)?;
+                for (key, value) in &mut init.entries {
                     self.expression(key, depth + 1)?;
                     self.expression(value, depth + 1)?;
                 }
