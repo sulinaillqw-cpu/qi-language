@@ -198,6 +198,10 @@ pub(super) fn needed(
                             pending.push(Visit::Expression(end));
                             pending.push(Visit::Block(body));
                         }
+                        Stmt::ForEach { iterable, body, .. } => {
+                            pending.push(Visit::Expression(iterable));
+                            pending.push(Visit::Block(body));
+                        }
                         Stmt::Match {
                             scrutinee, arms, ..
                         } => {
@@ -241,6 +245,13 @@ pub(super) fn needed(
                     for (key, value) in &init.entries {
                         pending.push(Visit::Expression(key));
                         pending.push(Visit::Expression(value));
+                    }
+                }
+                ExprKind::FormatString { parts } => {
+                    for part in parts {
+                        if let crate::ast::FormatPart::Expr(inner) = part {
+                            pending.push(Visit::Expression(inner));
+                        }
                     }
                 }
                 ExprKind::StructConstruct { name, fields, .. } => {

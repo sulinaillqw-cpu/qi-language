@@ -214,6 +214,19 @@ pub enum Stmt {
         /// Loop body block.
         body: Block,
     },
+    /// `for var in iterable { ... }`: element-wise iteration over a `List<T>`.
+    ForEach {
+        /// Whole-statement span.
+        span: Span,
+        /// Loop element binding name.
+        var: String,
+        /// Element binding token span.
+        var_span: Span,
+        /// List expression evaluated once before the loop.
+        iterable: Expr,
+        /// Loop body block.
+        body: Block,
+    },
     /// `break`: leaves the innermost enclosing loop.
     Break {
         /// Whole-statement span.
@@ -282,6 +295,8 @@ pub enum BinOp {
     Mul,
     /// `/`
     Div,
+    /// `%`
+    Rem,
     /// `<`
     Lt,
     /// `<=`
@@ -360,6 +375,8 @@ pub enum ExprKind {
     },
     /// `"text"` literal with escapes already resolved.
     Str(String),
+    /// Formatted string literal `f"hello {expr}"`.
+    FormatString { parts: Vec<FormatPart> },
     /// `123` literal, always in `i64` range after parser normalization.
     Int(i64),
     /// `true` or `false`.
@@ -402,4 +419,11 @@ pub struct MapInitExpr {
     pub map_new: String,
     pub map_put: String,
     pub entries: Vec<(Expr, Expr)>,
+}
+
+/// One segment of a formatted string expression (`f"..."`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatPart {
+    Literal(String),
+    Expr(Expr),
 }

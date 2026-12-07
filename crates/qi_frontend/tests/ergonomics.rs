@@ -137,3 +137,105 @@ fn list_map_literal_and_compound_assign_diagnostics() {
         "Int",
     );
 }
+
+#[test]
+fn foreach_rem_raw_and_format_strings_typecheck() {
+    check_ok(
+        r###"
+struct Item {
+    name: String
+    price: Int
+}
+
+fun id<T>(x: T) -> T {
+    return x
+}
+
+fun main() {
+    // Raw strings r"..." and r#"..."# (plus normal identifier `r`)
+    let r = 10
+    let pat = r"(?i)(?:drop|truncate)\s+table"
+    let quoted = r#"say "hi" \d+"#
+    assert(string_length(pat) > 0 && string_length(quoted) > 0)
+
+    // Checked remainder `%` and `%=`
+    let rem = r % 3
+    let acc = 17
+    acc %= 5
+    assert(rem == 1 && acc == 2)
+
+    // `for item in list` with generics, structs, break, continue
+    let items = [
+        Item(name: "a", price: 10),
+        Item(name: "b", price: 25),
+    ]
+    let sum = 0
+    for it in items {
+        let same = id(it)
+        if same.price == 10 {
+            continue
+        }
+        sum += same.price
+        break
+    }
+
+    // Formatted string interpolation f"..." + escaped braces + normal string with ${IFS}
+    let shell_literal = "${IFS}"
+    let flag = true
+    let ratio = 1.5
+    let msg = f"sum={sum}, flag={flag}, ratio={ratio}, raw={r"\d+"}, {{ok}}={shell_literal}"
+    let empty_f = f""
+    assert(string_length(msg) > 0 && string_is_empty(empty_f))
+}
+"###,
+    );
+}
+
+#[test]
+fn foreach_rem_format_and_did_you_mean_diagnostics() {
+    // `for x in non_list` rejected clearly
+    check_err(
+        "fun main() { for x in 42 { println(x) } }",
+        "QI4102",
+        "must be a List",
+    );
+    // `%` requires Int operands
+    check_err(
+        "fun main() { let x = 1.5 % 0.5 }",
+        "QI4201",
+        "operator `%` needs two Int operands",
+    );
+    // `f"..."` rejects non-primitive interpolation explicitly (no implicit object reflection)
+    check_err(
+        "struct S { v: Int }\nfun main() { let s = S(v: 1)\nlet t = f\"{s}\" }",
+        "QI4102",
+        "format string interpolation supports String, Int, Float, and Bool",
+    );
+    // Empty `{}` and unmatched `}` rejected by lexer
+    check_err("fun main() { let t = f\"{}\" }", "QI3001", "empty `{}`");
+    check_err("fun main() { let t = f\"oops }\" }", "QI3001", "unmatched `}`");
+    // Unclosed raw string rejected cleanly
+    check_err("fun main() { let s = r#\"abc\" }", "QI3001", "closing quote");
+
+    // Smart "did you mean" suggestions on unknown variable, assignment target, function, field
+    check_err(
+        "fun main() { let total_amount = 10\nlet x = total_amout }",
+        "QI4101",
+        "did you mean `total_amount`?",
+    );
+    check_err(
+        "fun main() { let counter = 1\ncountr = 2 }",
+        "QI4101",
+        "did you mean `counter`?",
+    );
+    check_err(
+        "fun compute_tax(v: Int) -> Int { return v }\nfun main() { let x = comput_tax(1) }",
+        "QI4004",
+        "did you mean `compute_tax`?",
+    );
+    check_err(
+        "struct User { email: String }\nfun main() { let u = User(email: \"a\")\nlet e = u.emial }",
+        "QI4101",
+        "did you mean `email`?",
+    );
+}

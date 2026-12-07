@@ -1,4 +1,7 @@
-// Runtime execution test for Qi ergonomics: list/map literals, indexing, compound assign
+import pattern
+
+// Runtime execution test for Qi ergonomics: list/map literals, indexing,
+// compound assign, for-in list iteration, `%`/`%=`, raw strings, and f-strings.
 
 struct ScoreCard {
     tags: List<String>
@@ -22,10 +25,62 @@ fun main() {
     total /= 5
     assert(total == 20)
 
+    // Checked remainder `%` and `%=`
+    assert(7 % 3 == 1)
+    assert(-7 % 3 == -1)
+    assert(7 % -3 == 1)
+    assert(10 % 5 == 0)
+    let rem_acc = 29
+    rem_acc %= 6
+    assert(rem_acc == 5)
+
+    // `for item in list` with continue, break, and struct elements
+    let acc = 0
+    for n in [1, 2, 3, 4, 5, 6] {
+        if n % 2 == 0 {
+            continue
+        }
+        if n == 5 {
+            break
+        }
+        acc += n
+    }
+    assert(acc == 4)
+
+    let joined = ""
+    for tag in ["sql", "ssrf", "dlp"] {
+        if !string_is_empty(joined) {
+            joined += ","
+        }
+        joined += tag
+    }
+    assert(joined == "sql,ssrf,dlp")
+
+    // Raw strings `r"..."` and `r#"..."#` directly in regex policies
+    let raw_pat = r"(?i)(?:drop|truncate)\s+table"
+    match pattern.compile(raw_pat) {
+        pattern.CompileResult::Ok(p) => {
+            assert(pattern.is_match(p, "DrOp   TaBlE users"))
+            assert(!pattern.is_match(p, "SELECT * FROM users"))
+        }
+        pattern.CompileResult::Err(_) => { assert(false) }
+    }
+    let quoted = r#"key="value" \d+"#
+    assert(string_contains(quoted, "\\d+"))
+
+    // Formatted string interpolation `f"..."` (keeping normal `${IFS}` untouched)
+    let ok = true
+    let ratio = 2.5
+    let summary = f"total={total}, ok={ok}, rem={rem_acc}, ratio={ratio}, {{tags}}={joined}"
+    assert(summary == "total=20, ok=true, rem=5, ratio=2.5, {tags}=sql,ssrf,dlp")
+    assert(f"flag={!ok}" == "flag=false")
+    assert(f"" == "")
+    assert("${IFS}" == "${IFS}")
+
     let s = "Qi"
     s += " "
-    s += "v0.4"
-    assert(s == "Qi v0.4")
+    s += "v0.5"
+    assert(s == "Qi v0.5")
 
     let f = 1.5
     f += 2.5

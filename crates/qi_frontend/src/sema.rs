@@ -532,6 +532,15 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     end,
                     body,
                 } => typed.extend(self.type_for(context, *span, var, *var_span, start, end, body)?),
+                Stmt::ForEach {
+                    span,
+                    var,
+                    var_span,
+                    iterable,
+                    body,
+                } => typed.extend(self.type_foreach(
+                    context, *span, var, *var_span, iterable, body,
+                )?),
                 other => typed.push(self.type_stmt(context, other)?),
             }
         }
@@ -720,10 +729,13 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 // undeclared names are rejected. The shared lowering re-checks
                 // the value type against the declared slot type.
                 let (binding, expected) =
-                    self.lookup(context, name).ok_or_else(|| SemanticError {
-                        code: "QI4101",
-                        message: format!("cannot assign to unknown name `{name}`"),
-                        span: *name_span,
+                    self.lookup(context, name).ok_or_else(|| {
+                        let suggestion = self.suggest_name_in_context(context, name);
+                        SemanticError {
+                            code: "QI4101",
+                            message: format!("cannot assign to unknown name `{name}`{suggestion}"),
+                            span: *name_span,
+                        }
                     })?;
                 let local = match binding {
                     Binding::Local(local) => local,
@@ -773,7 +785,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
             // Intercepted by `type_stmts`, which desugars `for` into two
             // shared-IR statements before per-statement typing runs.
-            Stmt::For { span, .. } => Err(SemanticError {
+            Stmt::For { span, .. } | Stmt::ForEach { span, .. } => Err(SemanticError {
                 code: "QI4112",
                 message: "`for` reached per-statement typing un-desugared".into(),
                 span: *span,
@@ -1208,6 +1220,129 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         ])
     }
 
+    /// Desugars `for var in iterable { ... }` into an index-driven loop over
+    /// a `List<T>` evaluated exactly once before iteration.
+    #[inline(never)]
+    fn type_foreach(
+        &mut self,
+        context: &mut FnContext,
+        span: Span,
+        var: &str,
+        var_span: Span,
+        iterable: &Expr,
+        body: &Block,
+    ) -> Result<Vec<TypedStmt>, SemanticError> {
+        self.observe()?;
+        let typed_iter = self.type_expr(context, iterable)?;
+        let Type::List(list_id) = typed_iter.ty.clone() else {
+            return Err(SemanticError {
+                code: "QI4102",
+                message: format!(
+                    "`for ... in` collection must be a List, found {}",
+                    typed_iter.ty.name()
+                ),
+                span: iterable.span,
+            });
+        };
+        if is_reserved_name(var) {
+            return Err(SemanticError {
+                code: "QI4005",
+                message: format!(
+                    "loop variable `{var}` collides with a reserved builtin or standard-library name"
+                ),
+                span: var_span,
+            });
+        }
+        for scope in &context.scopes {
+            if scope.contains_key(var) {
+                return Err(SemanticError {
+                    code: "QI4104",
+                    message: format!("duplicate binding name `{var}` in this function"),
+                    span: var_span,
+                });
+            }
+        }
+        let elem_ty = {
+            let schema = self.schema.as_ref().unwrap();
+            list_element_type(schema.list_element(&list_id).unwrap(), schema)
+        };
+
+        let iter_local = LocalId::new(context.next_local);
+        context.next_local += 1;
+        context.locals.push(TypedLocal::new(
+            iter_local,
+            format!("$qi$iter${}", iter_local.raw()),
+            iterable.span,
+            Type::List(list_id.clone()),
+        ));
+
+        let idx_local = LocalId::new(context.next_local);
+        context.next_local += 1;
+        context.locals.push(TypedLocal::new(
+            idx_local,
+            format!("$qi$idx${}", idx_local.raw()),
+            span,
+            Type::Int,
+        ));
+
+        let var_local = LocalId::new(context.next_local);
+        context.next_local += 1;
+        context
+            .locals
+            .push(TypedLocal::new(var_local, var, var_span, elem_ty.clone()));
+
+        context.scopes.push(HashMap::new());
+        context
+            .scopes
+            .last_mut()
+            .unwrap()
+            .insert(var.to_string(), (Binding::Local(var_local), elem_ty.clone()));
+        self.record_definition(var_span, var_span);
+
+        context.loop_depth += 1;
+        let typed_body = self.type_stmts(context, &body.stmts)?;
+        context.loop_depth -= 1;
+        context.scopes.pop();
+
+        let list_ref = TypedExpr::local(span, iter_local, Type::List(list_id.clone()));
+        let idx_ref = TypedExpr::local(span, idx_local, Type::Int);
+        let get_elem = TypedExpr {
+            span: var_span,
+            ty: elem_ty,
+            kind: TypedExprKind::ListGet {
+                ty: list_id.clone(),
+                value: Box::new(list_ref.clone()),
+                index: Box::new(idx_ref.clone()),
+            },
+        };
+        let len_expr = TypedExpr {
+            span,
+            ty: Type::Int,
+            kind: TypedExprKind::ListLength {
+                ty: list_id,
+                value: Box::new(list_ref),
+            },
+        };
+        let condition = TypedExpr::binary(span, BinaryOperator::LessThan, idx_ref, len_expr);
+
+        // Bind element and advance index BEFORE user body so `continue` always
+        // progresses cleanly without skipping the index increment.
+        let mut loop_stmts = Vec::with_capacity(typed_body.len() + 2);
+        loop_stmts.push(TypedStmt::let_binding(var_span, var_local, get_elem));
+        loop_stmts.push(TypedStmt::let_binding(
+            span,
+            idx_local,
+            self.bump_expression(span, idx_local),
+        ));
+        loop_stmts.extend(typed_body);
+
+        Ok(vec![
+            TypedStmt::let_binding(span, iter_local, typed_iter),
+            TypedStmt::let_binding(span, idx_local, TypedExpr::integer(span, 0)),
+            TypedStmt::loop_stmt(span, condition, TypedBlock::new(body.span, loop_stmts)),
+        ])
+    }
+
     /// `var + 1` as a typed expression, used by for-loop bump assignments.
     fn bump_expression(&self, span: Span, local: LocalId) -> TypedExpr {
         TypedExpr::binary(
@@ -1288,6 +1423,104 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         ))
     }
 
+    /// Emits a checked signed remainder helper `$qi$int_rem$<id>(a, b) -> a - (a / b) * b`
+    /// so both operands are evaluated exactly once and `% 0` / `i64::MIN % -1`
+    /// trigger checked shared-VM runtime errors.
+    #[inline(never)]
+    fn int_rem_helper_call(
+        &mut self,
+        module: ModuleId,
+        span: Span,
+        left: TypedExpr,
+        right: TypedExpr,
+    ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
+        let index = self
+            .signatures
+            .len()
+            .checked_add(self.comparison_helpers.len())
+            .ok_or_else(|| function_id_limit_error(span))?;
+        let id = checked_function_id(index, span)?;
+        let a = TypedExpr::parameter(span, ParameterId::new(0), Type::Int);
+        let b = TypedExpr::parameter(span, ParameterId::new(1), Type::Int);
+        let quotient = TypedExpr::binary(span, BinaryOperator::Divide, a.clone(), b.clone());
+        let product = TypedExpr::binary(span, BinaryOperator::Multiply, quotient, b);
+        let remainder = TypedExpr::binary(span, BinaryOperator::Subtract, a, product);
+        let parameters = vec![
+            TypedParameter::new(ParameterId::new(0), "a", span, Type::Int),
+            TypedParameter::new(ParameterId::new(1), "b", span, Type::Int),
+        ];
+        self.comparison_helpers.push(TypedFunction::new(
+            id,
+            module,
+            format!("$qi$int_rem${}", id.raw()),
+            span,
+            parameters,
+            Type::Int,
+            vec![TypedStmt::return_value(span, remainder)],
+        ));
+        Ok(TypedExpr::call_with_type(
+            span,
+            Type::Int,
+            CallTarget::Function(id),
+            vec![left, right],
+        ))
+    }
+
+    /// Emits a tiny `$qi$bool_to_string$<id>(v: Bool) -> String` helper for `f"..."`.
+    #[inline(never)]
+    fn bool_to_string_helper_call(
+        &mut self,
+        module: ModuleId,
+        span: Span,
+        value: TypedExpr,
+    ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
+        let index = self
+            .signatures
+            .len()
+            .checked_add(self.comparison_helpers.len())
+            .ok_or_else(|| function_id_limit_error(span))?;
+        let id = checked_function_id(index, span)?;
+        let p0 = TypedExpr::parameter(span, ParameterId::new(0), Type::Bool);
+        let body = vec![
+            TypedStmt::conditional(
+                span,
+                p0,
+                TypedBlock::new(
+                    span,
+                    vec![TypedStmt::return_value(
+                        span,
+                        TypedExpr::string(span, "true"),
+                    )],
+                ),
+                None,
+            ),
+            TypedStmt::return_value(span, TypedExpr::string(span, "false")),
+        ];
+        let parameters = vec![TypedParameter::new(
+            ParameterId::new(0),
+            "v",
+            span,
+            Type::Bool,
+        )];
+        self.comparison_helpers.push(TypedFunction::new(
+            id,
+            module,
+            format!("$qi$bool_to_string${}", id.raw()),
+            span,
+            parameters,
+            Type::String,
+            body,
+        ));
+        Ok(TypedExpr::call_with_type(
+            span,
+            Type::String,
+            CallTarget::Function(id),
+            vec![value],
+        ))
+    }
+
     /// Types one expression, expressing string and Boolean comparison sugar
     /// entirely through existing shared calls and typed control flow.
     fn type_expr(
@@ -1334,6 +1567,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 self.type_map_init(context, &init.map_new, &init.map_put, &init.entries, expr.span)
             }
             ExprKind::Str(value) => Ok(TypedExpr::string(expr.span, value.clone())),
+            ExprKind::FormatString { parts } => self.type_format_string(context, parts, expr.span),
             ExprKind::Int(value) => Ok(TypedExpr::integer(expr.span, *value)),
             ExprKind::Bool(value) => Ok(TypedExpr::boolean(expr.span, *value)),
             ExprKind::Float(value) => self.type_float_literal(value, expr.span),
@@ -1517,6 +1751,68 @@ impl<'u, 'o> Analyzer<'u, 'o> {
     }
 
     #[inline(never)]
+    fn type_format_string(
+        &mut self,
+        context: &mut FnContext,
+        parts: &[crate::ast::FormatPart],
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let mut acc: Option<TypedExpr> = None;
+        for part in parts {
+            let piece = match part {
+                crate::ast::FormatPart::Literal(text) => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    TypedExpr::string(span, text.clone())
+                }
+                crate::ast::FormatPart::Expr(inner) => {
+                    let typed = self.type_expr(context, inner)?;
+                    let inner_span = inner.span;
+                    match typed.ty {
+                        Type::String => typed,
+                        Type::Int => TypedExpr::call_with_type(
+                            inner_span,
+                            Type::String,
+                            CallTarget::Stdlib(StdlibFunction::IntToString),
+                            vec![typed],
+                        ),
+                        Type::Float => TypedExpr::call_with_type(
+                            inner_span,
+                            Type::String,
+                            CallTarget::Stdlib(StdlibFunction::FloatToString),
+                            vec![typed],
+                        ),
+                        Type::Bool => {
+                            self.bool_to_string_helper_call(context.module, inner_span, typed)?
+                        }
+                        other => {
+                            return Err(SemanticError {
+                                code: "QI4102",
+                                message: format!(
+                                    "format string interpolation supports String, Int, Float, and Bool, found {}",
+                                    other.name()
+                                ),
+                                span: inner_span,
+                            });
+                        }
+                    }
+                }
+            };
+            acc = Some(match acc {
+                None => piece,
+                Some(prev) => TypedExpr::call_with_type(
+                    span,
+                    Type::String,
+                    CallTarget::Stdlib(StdlibFunction::StringConcat),
+                    vec![prev, piece],
+                ),
+            });
+        }
+        Ok(acc.unwrap_or_else(|| TypedExpr::string(span, String::new())))
+    }
+
+    #[inline(never)]
     fn type_float_literal(&self, value: &str, span: Span) -> Result<TypedExpr, SemanticError> {
         let value = FiniteFloat::parse(value).map_err(|error| {
             semantic(
@@ -1542,7 +1838,12 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             {
                 return self.type_function_reference(context, name, span);
             }
-            return Err(semantic("QI4101", format!("unknown name `{name}`"), span));
+            let suggestion = self.suggest_name_in_context(context, name);
+            return Err(semantic(
+                "QI4101",
+                format!("unknown name `{name}`{suggestion}"),
+                span,
+            ));
         };
         self.record_binding(context, binding, span);
         Ok(match binding {
@@ -1581,7 +1882,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             .iter()
             .enumerate()
             .find(|(_, f)| f.name == field)
-            .ok_or_else(|| semantic("QI4101", format!("unknown field `{field}`"), field_span))?;
+            .ok_or_else(|| {
+                let candidates = fields.iter().map(|f| f.name.as_str());
+                let suggestion = format_suggestion(suggest_closest(field, candidates));
+                semantic("QI4101", format!("unknown field `{field}`{suggestion}"), field_span)
+            })?;
         let ty = member_type(member.ty, schema);
         self.record_field(&declaration.name, field, field_span);
         Ok(TypedExpr {
@@ -1670,7 +1975,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 BinOp::Ge => Some(BinaryOperator::FloatGreaterOrEqual),
                 BinOp::Eq => Some(BinaryOperator::FloatEqual),
                 BinOp::Ne => Some(BinaryOperator::FloatNotEqual),
-                BinOp::And | BinOp::Or => None,
+                BinOp::And | BinOp::Or | BinOp::Rem => None,
             };
             if let Some(operator) = operator {
                 return Ok(TypedExpr::binary(span, operator, typed_left, typed_right));
@@ -1760,8 +2065,25 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             };
         }
 
+        if op == BinOp::Rem {
+            if typed_left.ty != Type::Int || typed_right.ty != Type::Int {
+                return Err(SemanticError {
+                    code: "QI4201",
+                    message: format!(
+                        "operator `%` needs two Int operands, found {} and {}",
+                        typed_left.ty.name(),
+                        typed_right.ty.name()
+                    ),
+                    span,
+                });
+            }
+            return self.int_rem_helper_call(context.module, span, typed_left, typed_right);
+        }
+
         let operator = match op {
-            BinOp::And | BinOp::Or => unreachable!("logical operators were handled above"),
+            BinOp::And | BinOp::Or | BinOp::Rem => {
+                unreachable!("logical and remainder operators were handled above")
+            }
             BinOp::Add => BinaryOperator::Add,
             BinOp::Sub => BinaryOperator::Subtract,
             BinOp::Mul => BinaryOperator::Multiply,
@@ -1877,10 +2199,13 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         if let Some(stdlib) = StdlibFunction::from_name(callee) {
             return self.type_stdlib(context, stdlib, args, call_span);
         }
-        let index = *self.by_name.get(callee).ok_or_else(|| SemanticError {
-            code: "QI4004",
-            message: format!("unknown function `{callee}`"),
-            span: callee_span,
+        let index = *self.by_name.get(callee).ok_or_else(|| {
+            let suggestion = self.suggest_function_name(callee);
+            SemanticError {
+                code: "QI4004",
+                message: format!("unknown function `{callee}`{suggestion}"),
+                span: callee_span,
+            }
         })?;
 
         let sig = self.signatures[index].clone();
@@ -2278,6 +2603,118 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         }
         None
     }
+
+    fn suggest_name_in_context(&self, context: &FnContext, target: &str) -> String {
+        let scope_names = context
+            .scopes
+            .iter()
+            .flat_map(|scope| scope.keys().map(String::as_str));
+        let fn_names = self.by_name.keys().map(String::as_str);
+        format_suggestion(suggest_closest(
+            target,
+            scope_names
+                .chain(fn_names)
+                .chain(KNOWN_BUILTIN_NAMES.iter().copied()),
+        ))
+    }
+
+    fn suggest_function_name(&self, target: &str) -> String {
+        let fn_names = self.by_name.keys().map(String::as_str);
+        format_suggestion(suggest_closest(
+            target,
+            fn_names.chain(KNOWN_BUILTIN_NAMES.iter().copied()),
+        ))
+    }
+}
+
+const KNOWN_BUILTIN_NAMES: &[&str] = &[
+    "println",
+    "assert",
+    "list_length",
+    "list_get",
+    "list_append",
+    "list_set",
+    "list_remove",
+    "map_new",
+    "map_length",
+    "map_contains",
+    "map_get",
+    "map_put",
+    "map_remove",
+    "string_length",
+    "string_char_at",
+    "string_from_char",
+    "string_concat",
+    "string_equals",
+    "string_is_empty",
+    "string_contains",
+    "int_to_string",
+    "int_to_float",
+    "float_to_int",
+    "float_to_string",
+    "float_from_string",
+];
+
+fn format_suggestion(candidate: Option<&str>) -> String {
+    match candidate {
+        Some(name) => format!("; did you mean `{name}`?"),
+        None => String::new(),
+    }
+}
+
+fn suggest_closest<'a>(
+    target: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    if target.len() < 2 || target.len() > 64 {
+        return None;
+    }
+    let mut best: Option<(usize, &'a str)> = None;
+    for candidate in candidates {
+        if candidate.is_empty()
+            || candidate == target
+            || candidate.starts_with("$qi$")
+            || candidate.starts_with("_qi_")
+            || candidate.len() > 64
+        {
+            continue;
+        }
+        let max_len = target.len().max(candidate.len());
+        let len_diff = target.len().abs_diff(candidate.len());
+        if len_diff > 2 {
+            continue;
+        }
+        let dist = levenshtein_ascii(target.as_bytes(), candidate.as_bytes());
+        if dist == 0 || dist > 2 || dist * 2 > max_len {
+            continue;
+        }
+        match best {
+            None => best = Some((dist, candidate)),
+            Some((best_dist, best_name))
+                if dist < best_dist || (dist == best_dist && candidate < best_name) =>
+            {
+                best = Some((dist, candidate));
+            }
+            _ => {}
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn levenshtein_ascii(a: &[u8], b: &[u8]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
 
 /// Guard the shared u32 identity boundary instead of wrapping source/helper
@@ -2451,7 +2888,7 @@ fn block_flow(stmts: &[Stmt]) -> Flow {
                     }
                 }
             }
-            Stmt::For { body, .. } => Flow {
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } => Flow {
                 normal: true,
                 returns: block_flow(&body.stmts).returns,
                 ..Flow::default()
@@ -2950,6 +3387,10 @@ fn collect_schema_mentions<'a>(
                     pending.push(Visit::Expression(end));
                     pending.push(Visit::Expression(start));
                 }
+                Stmt::ForEach { iterable, body, .. } => {
+                    pending.push(Visit::Block(body));
+                    pending.push(Visit::Expression(iterable));
+                }
                 Stmt::Match {
                     scrutinee, arms, ..
                 } => {
@@ -2991,6 +3432,13 @@ fn collect_schema_mentions<'a>(
                         pending.push(Visit::Expression(key));
                     }
                     pending.push(Visit::Type(&init.ty));
+                }
+                ExprKind::FormatString { parts } => {
+                    for part in parts.iter().rev() {
+                        if let crate::ast::FormatPart::Expr(inner) = part {
+                            pending.push(Visit::Expression(inner));
+                        }
+                    }
                 }
                 ExprKind::Call { args, .. } => {
                     pending.extend(args.iter().rev().map(Visit::Expression));

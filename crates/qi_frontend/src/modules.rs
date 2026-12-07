@@ -513,6 +513,18 @@ impl Resolver<'_> {
                     self.block(body, depth + 1)?;
                     *self.local_names.borrow_mut() = before;
                 }
+                Stmt::ForEach {
+                    var,
+                    iterable,
+                    body,
+                    ..
+                } => {
+                    self.expression(iterable, depth + 1)?;
+                    let before = self.local_names.borrow().clone();
+                    self.local_names.borrow_mut().insert(var.clone());
+                    self.block(body, depth + 1)?;
+                    *self.local_names.borrow_mut() = before;
+                }
                 Stmt::Match {
                     scrutinee, arms, ..
                 } => {
@@ -619,6 +631,13 @@ impl Resolver<'_> {
                 for (key, value) in &mut init.entries {
                     self.expression(key, depth + 1)?;
                     self.expression(value, depth + 1)?;
+                }
+            }
+            ExprKind::FormatString { parts } => {
+                for part in parts {
+                    if let crate::ast::FormatPart::Expr(inner) = part {
+                        self.expression(inner, depth + 1)?;
+                    }
                 }
             }
             ExprKind::Call {

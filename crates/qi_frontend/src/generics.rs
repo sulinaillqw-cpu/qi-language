@@ -576,6 +576,27 @@ impl Expander<'_> {
                     nested.insert(var.clone(), TypeName::Int);
                     self.block(body, substitutions, &mut nested, origin)?;
                 }
+                Stmt::ForEach {
+                    var,
+                    iterable,
+                    body,
+                    ..
+                } => {
+                    self.expression(iterable, substitutions, environment, origin)?;
+                    let mut nested = environment.clone();
+                    if let Some(TypeName::List { element, .. }) = self.infer(iterable, environment) {
+                        nested.insert(var.clone(), *element);
+                    } else {
+                        nested.insert(
+                            var.clone(),
+                            TypeName::Named {
+                                name: "$qi$unknown_local".into(),
+                                span: iterable.span,
+                            },
+                        );
+                    }
+                    self.block(body, substitutions, &mut nested, origin)?;
+                }
                 Stmt::Match {
                     scrutinee, arms, ..
                 } => {
@@ -906,6 +927,13 @@ impl Expander<'_> {
                 }
                 self.block(body, substitutions, &mut nested, origin)?;
             }
+            ExprKind::FormatString { parts } => {
+                for part in parts {
+                    if let crate::ast::FormatPart::Expr(inner) = part {
+                        self.expression(inner, substitutions, environment, origin)?;
+                    }
+                }
+            }
             ExprKind::Str(_)
             | ExprKind::Int(_)
             | ExprKind::Float(_)
@@ -928,7 +956,7 @@ impl Expander<'_> {
         match &expression.kind {
             ExprKind::Int(_) => Some(TypeName::Int),
             ExprKind::Float(_) => Some(TypeName::Float),
-            ExprKind::Str(_) => Some(TypeName::String),
+            ExprKind::Str(_) | ExprKind::FormatString { .. } => Some(TypeName::String),
             ExprKind::Bool(_) => Some(TypeName::Bool),
             ExprKind::Ident(name) => environment
                 .get(name)
@@ -1052,7 +1080,9 @@ impl Expander<'_> {
             ExprKind::Unary { op: UnOp::Not, .. } => Some(TypeName::Bool),
             ExprKind::Unary { expr, .. } => self.infer(expr, environment),
             ExprKind::Binary { op, left, .. } => match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => self.infer(left, environment),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    self.infer(left, environment)
+                }
                 _ => Some(TypeName::Bool),
             },
             _ => None,
@@ -1103,6 +1133,20 @@ impl Expander<'_> {
                     Stmt::For { var, body, .. } => {
                         let mut nested = environment.clone();
                         nested.insert(var.clone(), TypeName::Int);
+                        pending.push((body, nested));
+                    }
+                    Stmt::ForEach {
+                        var,
+                        iterable,
+                        body,
+                        ..
+                    } => {
+                        let mut nested = environment.clone();
+                        if let Some(TypeName::List { element, .. }) =
+                            self.infer(iterable, &environment)
+                        {
+                            nested.insert(var.clone(), *element);
+                        }
                         pending.push((body, nested));
                     }
                     Stmt::Match { arms, .. } => {
@@ -1320,6 +1364,7 @@ fn statement_span(statement: &mut Stmt) -> &mut Span {
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
         | Stmt::For { span, .. }
+        | Stmt::ForEach { span, .. }
         | Stmt::Match { span, .. }
         | Stmt::Break { span }
         | Stmt::Continue { span } => span,
@@ -1425,6 +1470,10 @@ fn needs_specialization(
                             pending.push(Visit::Expression(end));
                             pending.push(Visit::Block(body));
                         }
+                        Stmt::ForEach { iterable, body, .. } => {
+                            pending.push(Visit::Expression(iterable));
+                            pending.push(Visit::Block(body));
+                        }
                         Stmt::Match {
                             scrutinee, arms, ..
                         } => {
@@ -1466,6 +1515,13 @@ fn needs_specialization(
                 ExprKind::Binary { left, right, .. } => {
                     pending.push(Visit::Expression(left));
                     pending.push(Visit::Expression(right));
+                }
+                ExprKind::FormatString { parts } => {
+                    for part in parts {
+                        if let crate::ast::FormatPart::Expr(inner) = part {
+                            pending.push(Visit::Expression(inner));
+                        }
+                    }
                 }
                 ExprKind::Closure {
                     params,

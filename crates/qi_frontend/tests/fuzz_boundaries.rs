@@ -91,6 +91,10 @@ fn curated_adversarial_and_boundary_inputs_never_panic() {
         "module ..bad.. import . as fun main() {}".into(),
         "fun main() { match 1 { _ => {} } }".into(),
         "fun main() { for i in 0.. { break } }".into(),
+        "fun main() { for x in [1, 2] { continue } }".into(),
+        "fun main() { let s = r\"unclosed; let t = f\"bad { 1 + }\" }".into(),
+        "fun main() { let t = f\"{{}} {f\\\"nested {1 % 2}\\\"}\" }".into(),
+        "fun main() { let x = 1; x %= ; }".into(),
         "fun main() { while { continue } }".into(),
         // Moderately deep nesting of expressions, lists, blocks, and maps
         format!("fun main() {{ let x = {}0{} }}", "(".repeat(48), ")".repeat(48)),
@@ -177,8 +181,9 @@ fn deterministic_seeded_fuzz_mutations_never_panic() {
         "fun ", "let ", "struct ", "enum ", "match ", "module ", "import ", "as ",
         "if ", "else ", "while ", "for ", "in ", "return ", "Map ", "List<Int>",
         "(", ")", "{", "}", "[", "]", "<", ">", ":", "::", ",", ".", "..",
-        "+=", "-=", "*=", "/=", "==", "!=", "&&", "||", "=>", "->",
+        "+=", "-=", "*=", "/=", "%=", "%", "==", "!=", "&&", "||", "=>", "->",
         "0", "-1", "3.14", "1e9", "true", "false", "\"hi\"", "\"\\u{1F600}\"",
+        "r\"\\d+\"", "r#\"a\"b\"#", "f\"v={x}\"", "f\"{{}}\"",
         "x", "y", "_", "\n", " ", "/*", "*/", "//", "中文", "😀",
     ];
 

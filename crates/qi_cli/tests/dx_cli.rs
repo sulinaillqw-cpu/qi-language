@@ -181,6 +181,42 @@ println(text.to_upper_ascii(tags[0]) + "=" + int_to_string(total))
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "QI");
+
+    // 5. v0.5 syntax: for-in list, `%`, raw strings, f-strings, checked `% 0` & `i64::MIN % -1`, `qi fmt`
+    let v05_file = tmp.0.join("v05.qi");
+    fs::write(
+        &v05_file,
+        "fun main() {\nlet sum = 0\nfor x in [10, 20, 30] {\nif x % 20 == 0 { continue }\nsum += x\n}\nlet rx = r\"\\d+\"\nprintln(f\"sum={sum}, rx={rx}\")\n}\n",
+    )
+    .unwrap();
+    let out = Command::new(qi_bin())
+        .current_dir(&tmp.0)
+        .args(["fmt", "v05.qi"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(qi_bin())
+        .current_dir(&tmp.0)
+        .args(["run", "v05.qi"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "sum=40, rx=\\d+");
+
+    // Checked remainder runtime faults (division by zero & i64::MIN % -1 overflow)
+    let out = Command::new(qi_bin())
+        .current_dir(&tmp.0)
+        .args(["eval", "7 % 0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    let out = Command::new(qi_bin())
+        .current_dir(&tmp.0)
+        .args(["eval", "(-9223372036854775807 - 1) % -1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[test]

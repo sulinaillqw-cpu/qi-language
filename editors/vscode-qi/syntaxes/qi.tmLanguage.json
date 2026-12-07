@@ -4,6 +4,21 @@
   "patterns": [
     { "name": "comment.line.double-slash.qi", "match": "//.*$" },
     {
+      "name": "string.quoted.double.raw.qi",
+      "begin": "\\br(#*)\"",
+      "end": "\"\\1|$"
+    },
+    {
+      "name": "string.quoted.double.interpolated.qi",
+      "begin": "\\bf\"",
+      "end": "\"|$",
+      "patterns": [
+        { "name": "constant.character.escape.qi", "match": "\\{\\{|\\}\\}|\\\\(?:[\"\\\\nrt]|u(?:[0-9a-fA-F]{4}|\\{[0-9a-fA-F]+\\}))" },
+        { "name": "meta.interpolation.qi", "match": "\\{[^}\\n]+\\}" },
+        { "name": "invalid.illegal.escape.qi", "match": "\\\\." }
+      ]
+    },
+    {
       "name": "string.quoted.double.qi",
       "begin": "\"",
       "end": "\"|$",
@@ -18,6 +33,6 @@
     { "name": "entity.name.type.qi", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" },
     { "name": "entity.name.function.qi", "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()" },
     { "name": "constant.numeric.integer.qi", "match": "\\b[0-9]+\\b" },
-    { "name": "keyword.operator.qi", "match": "&&|\\|\\||==|!=|<=|>=|\\+=|-=|\\*=|/=|=>|->|::|\\.\\.|[+*/=!<>-]" }
+    { "name": "keyword.operator.qi", "match": "&&|\\|\\||==|!=|<=|>=|\\+=|-=|\\*=|/=|%=|=>|->|::|\\.\\.|[+*/%=!<>-]" }
   ]
 }

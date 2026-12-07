@@ -32,6 +32,7 @@ fn stmt_span(stmt: &Stmt) -> Span {
         | Stmt::Match { span, .. }
         | Stmt::While { span, .. }
         | Stmt::For { span, .. }
+        | Stmt::ForEach { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::Break { span }
         | Stmt::Continue { span }
@@ -128,6 +129,13 @@ impl<'t> Parser<'t, '_> {
                     for (k, v) in &init.entries {
                         pending.push((k, depth + 1));
                         pending.push((v, depth + 1));
+                    }
+                }
+                ExprKind::FormatString { parts } => {
+                    for part in parts {
+                        if let crate::ast::FormatPart::Expr(inner) = part {
+                            pending.push((inner, depth + 1));
+                        }
                     }
                 }
                 ExprKind::Call { args, .. } => {
@@ -746,7 +754,7 @@ impl<'t> Parser<'t, '_> {
         }
     }
 
-    /// Looks ahead one token past the cursor for `=`, `+=`, `-=`, `*=`, or `/=`.
+    /// Looks ahead one token past the cursor for `=`, `+=`, `-=`, `*=`, `/=`, or `%=`.
     fn next_is_assign_op(&self) -> bool {
         matches!(
             self.tokens.get(self.pos + 1).map(|token| &token.kind),
@@ -756,6 +764,7 @@ impl<'t> Parser<'t, '_> {
                     | TokenKind::MinusEq
                     | TokenKind::StarEq
                     | TokenKind::SlashEq
+                    | TokenKind::PercentEq
             )
         )
     }
@@ -784,6 +793,10 @@ impl<'t> Parser<'t, '_> {
             Some(TokenKind::SlashEq) => {
                 self.pos += 1;
                 Some(BinOp::Div)
+            }
+            Some(TokenKind::PercentEq) => {
+                self.pos += 1;
+                Some(BinOp::Rem)
             }
             _ => {
                 return Err(self.error(
@@ -869,25 +882,37 @@ impl<'t> Parser<'t, '_> {
         Ok(Stmt::While { span, cond, body })
     }
 
-    /// For := `for` Ident `in` Expr `..` Expr Block
+    /// For := `for` Ident `in` Expr (`..` Expr)? Block
     fn parse_for(&mut self) -> Result<Stmt, ParseError> {
         self.observe()?;
         let start = self.expect(TokenKind::KwFor, "`for`")?;
         let (var, var_span) = self.expect_ident("loop variable name")?;
         self.expect(TokenKind::KwIn, "`in` after the loop variable")?;
-        let range_start = self.parse_expr()?;
-        self.expect(TokenKind::DotDot, "`..` in the range")?;
-        let range_end = self.parse_expr()?;
-        let body = self.parse_block()?;
-        let span = start.cover(body.span).unwrap_or(start);
-        Ok(Stmt::For {
-            span,
-            var,
-            var_span,
-            start: range_start,
-            end: range_end,
-            body,
-        })
+        let first = self.parse_expr()?;
+        if matches!(self.peek_kind(), Some(TokenKind::DotDot)) {
+            self.pos += 1;
+            let range_end = self.parse_expr()?;
+            let body = self.parse_block()?;
+            let span = start.cover(body.span).unwrap_or(start);
+            Ok(Stmt::For {
+                span,
+                var,
+                var_span,
+                start: first,
+                end: range_end,
+                body,
+            })
+        } else {
+            let body = self.parse_block()?;
+            let span = start.cover(body.span).unwrap_or(start);
+            Ok(Stmt::ForEach {
+                span,
+                var,
+                var_span,
+                iterable: first,
+                body,
+            })
+        }
     }
 
     fn binary_op_prec(kind: Option<&TokenKind>) -> Option<(BinOp, u8)> {
@@ -904,6 +929,7 @@ impl<'t> Parser<'t, '_> {
             Some(TokenKind::Minus) => Some((BinOp::Sub, 4)),
             Some(TokenKind::Star) => Some((BinOp::Mul, 5)),
             Some(TokenKind::Slash) => Some((BinOp::Div, 5)),
+            Some(TokenKind::Percent) => Some((BinOp::Rem, 5)),
             _ => None,
         }
     }
@@ -1119,6 +1145,10 @@ impl<'t> Parser<'t, '_> {
                     kind: ExprKind::Str(value),
                 })
             }
+            Some(TokenKind::FStr(segments)) => {
+                self.pos += 1;
+                self.parse_format_string(segments, span)
+            }
             Some(TokenKind::KwTrue) => {
                 self.pos += 1;
                 Ok(Expr {
@@ -1159,6 +1189,74 @@ impl<'t> Parser<'t, '_> {
                 span,
             )),
         }
+    }
+
+    #[inline(never)]
+    fn parse_format_string(
+        &mut self,
+        segments: Vec<lexer::FStrSegment>,
+        span: Span,
+    ) -> Result<Expr, ParseError> {
+        if self.recursion_depth >= 128 {
+            return Err(self.error("controlled parser recursion exceeds 128", span));
+        }
+        let mut parts = Vec::with_capacity(segments.len());
+        for segment in segments {
+            match segment {
+                lexer::FStrSegment::Literal(text) => {
+                    parts.push(crate::ast::FormatPart::Literal(text));
+                }
+                lexer::FStrSegment::Expr { source, rel_offset } => {
+                    let start_offset = span.start().saturating_add(rel_offset);
+                    let mut sub_tokens =
+                        lexer::lex_observed(self.source_id, &source, self.observe).map_err(
+                            |err| {
+                                let shifted = Span::new(
+                                    self.source_id,
+                                    err.span.start().saturating_add(start_offset),
+                                    err.span.end().saturating_add(start_offset),
+                                );
+                                ParseError {
+                                    code: err.code,
+                                    message: err.message,
+                                    span: shifted,
+                                }
+                            },
+                        )?;
+                    for tok in &mut sub_tokens {
+                        tok.span = Span::new(
+                            self.source_id,
+                            tok.span.start().saturating_add(start_offset),
+                            tok.span.end().saturating_add(start_offset),
+                        );
+                    }
+                    let mut sub_parser = Parser {
+                        source_id: self.source_id,
+                        tokens: &sub_tokens,
+                        pos: 0,
+                        observe: self.observe,
+                        recursion_depth: self.recursion_depth + 1,
+                    };
+                    sub_parser.skip_newlines()?;
+                    let expr = sub_parser.parse_expr()?;
+                    sub_parser.skip_newlines()?;
+                    if !matches!(sub_parser.peek_kind(), Some(TokenKind::Eof) | None) {
+                        return Err(sub_parser.error(
+                            format!(
+                                "unexpected {} inside format string expression",
+                                lexer::describe(sub_parser.peek_kind())
+                            ),
+                            sub_parser.span_ahead(),
+                        ));
+                    }
+                    parts.push(crate::ast::FormatPart::Expr(expr));
+                }
+            }
+        }
+        Ok(Expr {
+            span,
+            kind: ExprKind::FormatString { parts },
+        })
     }
 
     #[inline(never)]

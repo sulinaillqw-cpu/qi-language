@@ -20,7 +20,16 @@ pub struct LexError {
     pub span: Span,
 }
 
-/// Token kinds produced for qi v0.3.
+/// One piece of an interpolated format string literal (`f"hello {name}"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FStrSegment {
+    /// Decoded literal text between `{...}` holes.
+    Literal(String),
+    /// Raw source slice inside `{...}`, with its byte offset relative to the `f"..."` token start.
+    Expr { source: String, rel_offset: u32 },
+}
+
+/// Token kinds produced by the Qi lexer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     Float(String),
@@ -34,8 +43,10 @@ pub enum TokenKind {
         /// Whether this is exactly `i64::MIN`'s magnitude.
         overflow_min: bool,
     },
-    /// String literal with escapes resolved.
+    /// String literal (regular or raw `r"..."` / `r#"..."#`) with escapes resolved.
     Str(String),
+    /// Formatted string literal `f"..."` with decoded text and `{expr}` slices.
+    FStr(Vec<FStrSegment>),
     /// Line break; statement separator.
     Newline,
     /// `(`
@@ -72,6 +83,8 @@ pub enum TokenKind {
     Star,
     /// `/`
     Slash,
+    /// `%`
+    Percent,
     /// `<`
     Lt,
     /// `<=`
@@ -100,6 +113,8 @@ pub enum TokenKind {
     StarEq,
     /// `/=`
     SlashEq,
+    /// `%=`
+    PercentEq,
     /// `fun`
     KwFun,
     KwModule,
@@ -369,6 +384,27 @@ pub(crate) fn lex_observed(
                     );
                 }
             }
+            b'%' => {
+                if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
+                    push(
+                        &mut tokens,
+                        TokenKind::PercentEq,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
+                } else {
+                    push(
+                        &mut tokens,
+                        TokenKind::Percent,
+                        source_id,
+                        start,
+                        &mut index,
+                        1,
+                    );
+                }
+            }
             b'<' => {
                 if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
                     push(&mut tokens, TokenKind::Le, source_id, start, &mut index, 2);
@@ -449,6 +485,30 @@ pub(crate) fn lex_observed(
             }
             b'"' => {
                 let (token, next_index) = lex_string(source_id, text, start, observe)?;
+                index = next_index;
+                tokens.push(token);
+            }
+            b'r' if matches!(bytes.get(index + 1), Some(b'"' | b'#')) => {
+                if let Some((token, next_index)) =
+                    try_lex_raw_string(source_id, text, start, observe)?
+                {
+                    index = next_index;
+                    tokens.push(token);
+                } else {
+                    while index < bytes.len() && is_ident_continue(bytes[index]) {
+                        observe_scan(observe, source_id, index, 1)?;
+                        index += 1;
+                    }
+                    let word = &text[start..index];
+                    let kind = keyword_or_ident(word);
+                    tokens.push(Token {
+                        kind,
+                        span: Span::new(source_id, start as u32, index as u32),
+                    });
+                }
+            }
+            b'f' if bytes.get(index + 1) == Some(&b'"') => {
+                let (token, next_index) = lex_format_string(source_id, text, start, observe)?;
                 index = next_index;
                 tokens.push(token);
             }
@@ -650,6 +710,244 @@ fn lex_string(
     })
 }
 
+/// Attempts to lex a raw string literal `r"..."` or `r#"..."#` starting at `start`.
+/// Returns `Ok(None)` if `r` + `#*` is not immediately followed by `"`.
+fn try_lex_raw_string(
+    source_id: SourceId,
+    text: &str,
+    start: usize,
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<Option<(Token, usize)>, LexError> {
+    let bytes = text.as_bytes();
+    let mut hashes = 0usize;
+    let mut index = start + 1;
+    while bytes.get(index) == Some(&b'#') {
+        hashes += 1;
+        if hashes > 16 {
+            return Err(LexError {
+                code: "QI3001",
+                message: "raw string delimiter exceeds 16 `#` characters".into(),
+                span: Span::new(source_id, start as u32, (index + 1) as u32),
+            });
+        }
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'"') {
+        return Ok(None);
+    }
+    index += 1;
+    let content_start = index;
+    while index < bytes.len() {
+        observe_scan(observe, source_id, index, 1)?;
+        let byte = bytes[index];
+        if byte == b'\n' {
+            break;
+        }
+        if byte == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(index + 1 + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                let value = text[content_start..index].to_owned();
+                let end = index + 1 + hashes;
+                return Ok(Some((
+                    Token {
+                        kind: TokenKind::Str(value),
+                        span: Span::new(source_id, start as u32, end as u32),
+                    },
+                    end,
+                )));
+            }
+        }
+        let mut next = index + 1;
+        while next < bytes.len() && !text.is_char_boundary(next) {
+            observe_scan(observe, source_id, next, 1)?;
+            next += 1;
+        }
+        index = next;
+    }
+    Err(LexError {
+        code: "QI3001",
+        message: "raw string literal is missing its closing quote".into(),
+        span: Span::new(source_id, start as u32, text.len() as u32),
+    })
+}
+
+/// Lexes an interpolated format string `f"hello {name}, {{braces}}"` starting at `start` (`f`).
+fn lex_format_string(
+    source_id: SourceId,
+    text: &str,
+    start: usize,
+    observe: Option<&dyn Fn(u64) -> bool>,
+) -> Result<(Token, usize), LexError> {
+    let bytes = text.as_bytes();
+    let mut segments = Vec::new();
+    let mut literal = String::new();
+    let mut index = start + 2; // skip `f"`
+
+    while index < bytes.len() {
+        observe_scan(observe, source_id, index, 1)?;
+        let byte = bytes[index];
+        match byte {
+            b'"' => {
+                if !literal.is_empty() {
+                    segments.push(FStrSegment::Literal(literal));
+                }
+                let end = index + 1;
+                return Ok((
+                    Token {
+                        kind: TokenKind::FStr(segments),
+                        span: Span::new(source_id, start as u32, end as u32),
+                    },
+                    end,
+                ));
+            }
+            b'\n' => break,
+            b'\\' => {
+                let escape_start = index;
+                index += 1;
+                observe_scan(observe, source_id, index, 1)?;
+                let resolved = match bytes.get(index) {
+                    Some(b'"') => '"',
+                    Some(b'\\') => '\\',
+                    Some(b'n') => '\n',
+                    Some(b'r') => '\r',
+                    Some(b't') => '\t',
+                    Some(b'u') => {
+                        let (character, next) =
+                            lex_unicode_escape(source_id, text, escape_start, observe)?;
+                        literal.push(character);
+                        index = next;
+                        continue;
+                    }
+                    _ => {
+                        return Err(LexError {
+                            code: "QI3001",
+                            message: "unknown string escape; qi supports \\\" \\\\ \\n \\r \\t and Unicode escapes".into(),
+                            span: Span::new(
+                                source_id,
+                                escape_start as u32,
+                                (escape_start + 2).min(text.len()) as u32,
+                            ),
+                        });
+                    }
+                };
+                literal.push(resolved);
+                index += 1;
+            }
+            b'{' => {
+                if bytes.get(index + 1) == Some(&b'{') {
+                    literal.push('{');
+                    index += 2;
+                    continue;
+                }
+                if !literal.is_empty() {
+                    segments.push(FStrSegment::Literal(std::mem::take(&mut literal)));
+                }
+                let open_brace = index;
+                index += 1;
+                let expr_start = index;
+                let mut brace_depth = 1usize;
+                let mut found_close = false;
+                while index < bytes.len() {
+                    observe_scan(observe, source_id, index, 1)?;
+                    let ch = bytes[index];
+                    if ch == b'\n' {
+                        break;
+                    }
+                    if ch == b'"' {
+                        // Skip over nested quoted string inside `{...}`
+                        let (_, next_idx) = lex_string(source_id, text, index, observe)?;
+                        index = next_idx;
+                        continue;
+                    }
+                    if ch == b'r' && matches!(bytes.get(index + 1), Some(b'"' | b'#')) {
+                        if let Some((_, next_idx)) =
+                            try_lex_raw_string(source_id, text, index, observe)?
+                        {
+                            index = next_idx;
+                            continue;
+                        }
+                    }
+                    if ch == b'{' {
+                        brace_depth += 1;
+                        index += 1;
+                        continue;
+                    }
+                    if ch == b'}' {
+                        brace_depth -= 1;
+                        if brace_depth == 0 {
+                            let expr_src = &text[expr_start..index];
+                            if expr_src.trim().is_empty() {
+                                return Err(LexError {
+                                    code: "QI3001",
+                                    message: "empty `{}` interpolation in format string".into(),
+                                    span: Span::new(
+                                        source_id,
+                                        open_brace as u32,
+                                        (index + 1) as u32,
+                                    ),
+                                });
+                            }
+                            segments.push(FStrSegment::Expr {
+                                source: expr_src.to_owned(),
+                                rel_offset: (expr_start - start) as u32,
+                            });
+                            index += 1;
+                            found_close = true;
+                            break;
+                        }
+                        index += 1;
+                        continue;
+                    }
+                    let mut next = index + 1;
+                    while next < bytes.len() && !text.is_char_boundary(next) {
+                        observe_scan(observe, source_id, next, 1)?;
+                        next += 1;
+                    }
+                    index = next;
+                }
+                if !found_close {
+                    return Err(LexError {
+                        code: "QI3001",
+                        message: "unclosed `{` interpolation in format string".into(),
+                        span: Span::new(source_id, open_brace as u32, index as u32),
+                    });
+                }
+            }
+            b'}' => {
+                if bytes.get(index + 1) == Some(&b'}') {
+                    literal.push('}');
+                    index += 2;
+                    continue;
+                }
+                return Err(LexError {
+                    code: "QI3001",
+                    message: "unmatched `}` in format string; write `}}` for a literal brace"
+                        .into(),
+                    span: Span::new(source_id, index as u32, (index + 1) as u32),
+                });
+            }
+            _ => {
+                let mut end = index + 1;
+                while end < bytes.len() && !text.is_char_boundary(end) {
+                    observe_scan(observe, source_id, end, 1)?;
+                    end += 1;
+                }
+                literal.push_str(&text[index..end]);
+                index = end;
+            }
+        }
+    }
+
+    Err(LexError {
+        code: "QI3001",
+        message: "format string literal is missing its closing quote".into(),
+        span: Span::new(source_id, start as u32, text.len() as u32),
+    })
+}
+
 /// Accepts `\uXXXX` (including paired UTF-16 surrogates) and `\u{H...}`.
 /// Both spellings produce exactly one Unicode scalar and preserve source spans.
 fn lex_unicode_escape(
@@ -790,6 +1088,7 @@ pub fn describe(kind: Option<&TokenKind>) -> String {
         Some(TokenKind::Int { value, .. }) => format!("`{value}`"),
         Some(TokenKind::Float(value)) => format!("`{value}`"),
         Some(TokenKind::Str(_)) => "a string literal".to_string(),
+        Some(TokenKind::FStr(_)) => "a format string literal".to_string(),
         Some(TokenKind::KwReserved(word)) => format!("reserved word `{word}`"),
         Some(other) => format!("`{}`", punctuation_spelling(other)),
     }
@@ -814,6 +1113,7 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::Minus => "-",
         TokenKind::Star => "*",
         TokenKind::Slash => "/",
+        TokenKind::Percent => "%",
         TokenKind::Lt => "<",
         TokenKind::Le => "<=",
         TokenKind::Gt => ">",
@@ -828,6 +1128,7 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::MinusEq => "-=",
         TokenKind::StarEq => "*=",
         TokenKind::SlashEq => "/=",
+        TokenKind::PercentEq => "%=",
         TokenKind::KwFun => "fun",
         TokenKind::KwModule => "module",
         TokenKind::KwImport => "import",

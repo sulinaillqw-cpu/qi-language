@@ -57,6 +57,17 @@ pub(super) fn collect_free_block(
                 nested.insert(var.clone());
                 collect_free_block(body, &nested, free, observe)?;
             }
+            Stmt::ForEach {
+                var,
+                iterable,
+                body,
+                ..
+            } => {
+                collect_free_expression(iterable, &bound, free, observe)?;
+                let mut nested = bound.clone();
+                nested.insert(var.clone());
+                collect_free_block(body, &nested, free, observe)?;
+            }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
@@ -144,6 +155,13 @@ fn collect_free_expression(
             for (key, value) in &init.entries {
                 collect_free_expression(key, bound, free, observe)?;
                 collect_free_expression(value, bound, free, observe)?;
+            }
+        }
+        ExprKind::FormatString { parts } => {
+            for part in parts {
+                if let crate::ast::FormatPart::Expr(inner) = part {
+                    collect_free_expression(inner, bound, free, observe)?;
+                }
             }
         }
         ExprKind::ListNew { .. }
