@@ -217,6 +217,18 @@ println(text.to_upper_ascii(tags[0]) + "=" + int_to_string(total))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
+
+    // 6. Auto-attached qi_std.json + qi_std.list higher-order functions in standalone eval
+    let out = Command::new(qi_bin())
+        .current_dir(&tmp.0)
+        .args([
+            "eval",
+            "import qi_std.json as j\nimport qi_std.list as l\nmatch j.parse(r#\"{\"xs\":[3,1,2]}\"#) { j.JsonParseResult::Ok(d) => { let s = l.sort_int([j.path_int_or(d, \"xs.0\", 0), j.path_int_or(d, \"xs.1\", 0), j.path_int_or(d, \"xs.2\", 0)])\nprintln(f\"{s[0]},{s[1]},{s[2]}\") } j.JsonParseResult::Err(e) => { println(e) } }",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1,2,3");
 }
 
 #[test]

@@ -37,6 +37,58 @@ fun list_last_or<T>(values: List<T>, fallback: T) -> T {
     return list.last_or<T>(values, fallback)
 }
 
+fun list_index_of<T>(values: List<T>, needle: T) -> Int {
+    return list.index_of<T>(values, needle)
+}
+
+fun list_map<T, U>(values: List<T>, transform: fun(T) -> U) -> List<U> {
+    return list.map<T, U>(values, transform)
+}
+
+fun list_filter<T>(values: List<T>, pred: fun(T) -> Bool) -> List<T> {
+    return list.filter<T>(values, pred)
+}
+
+fun list_any<T>(values: List<T>, pred: fun(T) -> Bool) -> Bool {
+    return list.any<T>(values, pred)
+}
+
+fun list_all<T>(values: List<T>, pred: fun(T) -> Bool) -> Bool {
+    return list.all<T>(values, pred)
+}
+
+fun list_fold<T, Acc>(values: List<T>, init: Acc, combine: fun(Acc, T) -> Acc) -> Acc {
+    return list.fold<T, Acc>(values, init, combine)
+}
+
+fun list_find_or<T>(values: List<T>, pred: fun(T) -> Bool, fallback: T) -> T {
+    return list.find_or<T>(values, pred, fallback)
+}
+
+fun list_find_index<T>(values: List<T>, pred: fun(T) -> Bool) -> Int {
+    return list.find_index<T>(values, pred)
+}
+
+fun list_concat<T>(left: List<T>, right: List<T>) -> List<T> {
+    return list.concat<T>(left, right)
+}
+
+fun list_dedup<T>(values: List<T>) -> List<T> {
+    return list.dedup<T>(values)
+}
+
+fun list_min_int_or(values: List<Int>, fallback: Int) -> Int {
+    return list.min_int_or(values, fallback)
+}
+
+fun list_max_int_or(values: List<Int>, fallback: Int) -> Int {
+    return list.max_int_or(values, fallback)
+}
+
+fun list_sort_int(values: List<Int>) -> List<Int> {
+    return list.sort_int(values)
+}
+
 fun text_join(values: List<String>, separator: String) -> String {
     return text.join(values, separator)
 }

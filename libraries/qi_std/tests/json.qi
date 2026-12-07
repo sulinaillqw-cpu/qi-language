@@ -1,0 +1,80 @@
+import json
+
+fun is_err(r: json.JsonParseResult) -> Bool {
+    match r {
+        json.JsonParseResult::Err(_) => { return true }
+        json.JsonParseResult::Ok(_) => { return false }
+    }
+}
+
+fun test_valid_payload_and_paths() {
+    let payload = r#"{"tool":"db_query","params":{"role":"analyst","limit":25,"dry_run":true,"ratio":1.25,"note":null,"queries":["SELECT 1","SELECT \"ok\" \uD83D\uDE00"]}}"#
+    match json.parse(payload) {
+        json.JsonParseResult::Err(_) => { assert(false) }
+        json.JsonParseResult::Ok(doc) => {
+            assert(json.path_string_or(doc, "tool", "") == "db_query")
+            assert(json.path_string_or(doc, "params.role", "") == "analyst")
+            assert(json.path_int_or(doc, "params.limit", 0) == 25)
+            assert(json.path_bool_or(doc, "params.dry_run", false))
+            assert(json.path_float_or(doc, "params.ratio", 0.0) == 1.25)
+            assert(json.is_null(doc, json.get_path(doc, "params.note")))
+            assert(json.path_string_or(doc, "params.queries.0", "") == "SELECT 1")
+            assert(json.path_string_or(doc, "params.queries.1", "") == "SELECT \"ok\" 😀")
+            assert(json.array_len(doc, json.get_path(doc, "params.queries")) == 2)
+            assert(json.object_len(doc, json.root(doc)) == 2)
+            assert(json.object_keys(doc, json.root(doc)) == ["tool", "params"])
+            assert(!json.path_exists(doc, "params.missing"))
+            assert(!json.path_exists(doc, "params.queries.9"))
+            assert(json.path_string_or(doc, "params.missing", "fallback") == "fallback")
+        }
+    }
+}
+
+fun test_int_extremes_and_stringify() {
+    match json.parse(r#"[-9223372036854775808, 0, 9223372036854775807]"#) {
+        json.JsonParseResult::Err(_) => { assert(false) }
+        json.JsonParseResult::Ok(doc) => {
+            assert(json.path_int_or(doc, "0", 0) == -9223372036854775807 - 1)
+            assert(json.path_int_or(doc, "1", -1) == 0)
+            assert(json.path_int_or(doc, "2", 0) == 9223372036854775807)
+            assert(json.stringify(doc) == "[-9223372036854775808,0,9223372036854775807]")
+        }
+    }
+
+    assert(json.escape_string("a\"b\\c\nd\te") == r#""a\"b\\c\nd\te""#)
+    match json.parse(r#"{"a": [true, false, null], "b": "hi"}"#) {
+        json.JsonParseResult::Err(_) => { assert(false) }
+        json.JsonParseResult::Ok(doc) => {
+            assert(json.stringify(doc) == r#"{"a":[true,false,null],"b":"hi"}"#)
+        }
+    }
+}
+
+fun test_adversarial_rejections() {
+    // Key smuggling via duplicate keys is strictly rejected
+    assert(is_err(json.parse(r#"{"role":"user","role":"admin"}"#)))
+
+    // Explicit depth & node limits prevent budget exhaustion
+    assert(is_err(json.parse_with_limits("[[[1]]]", 2, 64)))
+    assert(is_err(json.parse_with_limits("[1,2,3,4]", 8, 3)))
+
+    // RFC 8259 malformed inputs
+    assert(is_err(json.parse("")))
+    assert(is_err(json.parse("01")))
+    assert(is_err(json.parse("[1,]")))
+    assert(is_err(json.parse(r#"{"a":1,}"#)))
+    assert(is_err(json.parse("123 trailing")))
+    assert(is_err(json.parse("\"line1\nline2\"")))
+    assert(is_err(json.parse(r#""\uD800""#)))
+    assert(is_err(json.parse(r#""\uDC00""#)))
+    assert(is_err(json.parse("9223372036854775808")))
+    assert(is_err(json.parse("1e999")))
+    assert(!json.is_valid("{bad}"))
+    assert(json.is_valid(r#"{"ok":1}"#))
+}
+
+fun main() {
+    test_valid_payload_and_paths()
+    test_int_extremes_and_stringify()
+    test_adversarial_rejections()
+}

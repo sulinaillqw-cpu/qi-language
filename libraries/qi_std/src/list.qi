@@ -54,6 +54,174 @@ fun last_or<T>(values: List<T>, fallback: T) -> T {
 
 fun sum(values: List<Int>) -> Int {
     let result = 0
-    for index in 0..list_length(values) { result = result + list_get(values, index) }
+    for v in values {
+        result += v
+    }
     return result
+}
+
+fun index_of<T>(values: List<T>, needle: T) -> Int {
+    for i in 0..list_length(values) {
+        if values[i] == needle {
+            return i
+        }
+    }
+    return -1
+}
+
+fun map<T, U>(values: List<T>, transform: fun(T) -> U) -> List<U> {
+    let out = List<U>()
+    for item in values {
+        out = list_append(out, transform(item))
+    }
+    return out
+}
+
+fun filter<T>(values: List<T>, pred: fun(T) -> Bool) -> List<T> {
+    let out = List<T>()
+    for item in values {
+        if pred(item) {
+            out = list_append(out, item)
+        }
+    }
+    return out
+}
+
+fun any<T>(values: List<T>, pred: fun(T) -> Bool) -> Bool {
+    for item in values {
+        if pred(item) {
+            return true
+        }
+    }
+    return false
+}
+
+fun all<T>(values: List<T>, pred: fun(T) -> Bool) -> Bool {
+    for item in values {
+        if !pred(item) {
+            return false
+        }
+    }
+    return true
+}
+
+fun fold<T, Acc>(values: List<T>, init: Acc, combine: fun(Acc, T) -> Acc) -> Acc {
+    let acc = init
+    for item in values {
+        acc = combine(acc, item)
+    }
+    return acc
+}
+
+fun find_or<T>(values: List<T>, pred: fun(T) -> Bool, fallback: T) -> T {
+    for item in values {
+        if pred(item) {
+            return item
+        }
+    }
+    return fallback
+}
+
+fun find_index<T>(values: List<T>, pred: fun(T) -> Bool) -> Int {
+    for i in 0..list_length(values) {
+        if pred(values[i]) {
+            return i
+        }
+    }
+    return -1
+}
+
+fun concat<T>(left: List<T>, right: List<T>) -> List<T> {
+    let out = left
+    for item in right {
+        out = list_append(out, item)
+    }
+    return out
+}
+
+fun dedup<T>(values: List<T>) -> List<T> {
+    let out = List<T>()
+    for item in values {
+        if !contains<T>(out, item) {
+            out = list_append(out, item)
+        }
+    }
+    return out
+}
+
+fun min_int_or(values: List<Int>, fallback: Int) -> Int {
+    let n = list_length(values)
+    if n == 0 {
+        return fallback
+    }
+    let best = values[0]
+    for i in 1..n {
+        let v = values[i]
+        if v < best {
+            best = v
+        }
+    }
+    return best
+}
+
+fun max_int_or(values: List<Int>, fallback: Int) -> Int {
+    let n = list_length(values)
+    if n == 0 {
+        return fallback
+    }
+    let best = values[0]
+    for i in 1..n {
+        let v = values[i]
+        if v > best {
+            best = v
+        }
+    }
+    return best
+}
+
+// Deterministic bottom-up merge sort (O(n log n) worst-case, zero recursion).
+fun sort_int(values: List<Int>) -> List<Int> {
+    let n = list_length(values)
+    if n <= 1 {
+        return values
+    }
+    let cur = values
+    let width = 1
+    while width < n {
+        let next = List<Int>()
+        let left = 0
+        while left < n {
+            let mid = left + width
+            if mid > n {
+                mid = n
+            }
+            let right = left + width * 2
+            if right > n {
+                right = n
+            }
+            let i = left
+            let j = mid
+            while i < mid && j < right {
+                if cur[i] <= cur[j] {
+                    next = list_append(next, cur[i])
+                    i += 1
+                } else {
+                    next = list_append(next, cur[j])
+                    j += 1
+                }
+            }
+            while i < mid {
+                next = list_append(next, cur[i])
+                i += 1
+            }
+            while j < right {
+                next = list_append(next, cur[j])
+                j += 1
+            }
+            left += width * 2
+        }
+        cur = next
+        width *= 2
+    }
+    return cur
 }

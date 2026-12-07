@@ -1,0 +1,956 @@
+module json
+import text
+
+// Pure, deterministic, resource-bounded RFC 8259 JSON parser, path query engine,
+// and compact serializer for Qi policies and business rules.
+//
+// Security invariants:
+// - Explicit max_depth (default 32, hard ceiling 64), max_nodes (default 2048),
+//   and max_input_chars (default 65536) guardrails.
+// - Rejects duplicate object keys (prevents JSON key-smuggling bypasses).
+// - Rejects trailing commas, trailing garbage, leading-zero numbers, unescaped
+//   control chars (< 0x20), lone UTF-16 surrogates, and non-finite floats.
+// - Flat arena representation (List<JsonNode> + Int node IDs): zero recursive
+//   aggregate types, zero unsafe code, zero ambient state.
+
+enum JsonKind {
+    Null
+    Bool
+    Int
+    Float
+    String
+    Array
+    Object
+}
+
+struct JsonNode {
+    kind: JsonKind
+    bool_val: Bool
+    int_val: Int
+    float_val: Float
+    str_val: String
+    keys: List<String>
+    child_ids: List<Int>
+}
+
+struct JsonDoc {
+    nodes: List<JsonNode>
+    root: Int
+}
+
+enum JsonParseResult {
+    Ok(JsonDoc)
+    Err(String)
+}
+
+struct ParseState {
+    src: String
+    len: Int
+    pos: Int
+    nodes: List<JsonNode>
+    max_depth: Int
+    max_nodes: Int
+}
+
+enum ParseStep {
+    Ok(ParseState, Int)
+    Err(String)
+}
+
+enum StringStep {
+    Ok(Int, String)
+    Err(String)
+}
+
+fun default_max_depth() -> Int {
+    return 32
+}
+
+fun default_max_nodes() -> Int {
+    return 2048
+}
+
+fun default_max_chars() -> Int {
+    return 65536
+}
+
+fun make_node(
+    kind: JsonKind,
+    bool_val: Bool,
+    int_val: Int,
+    float_val: Float,
+    str_val: String,
+    keys: List<String>,
+    child_ids: List<Int>
+) -> JsonNode {
+    return JsonNode(
+        kind: kind,
+        bool_val: bool_val,
+        int_val: int_val,
+        float_val: float_val,
+        str_val: str_val,
+        keys: keys,
+        child_ids: child_ids
+    )
+}
+
+fun push_node(st: ParseState, node: JsonNode) -> ParseStep {
+    let count = list_length(st.nodes)
+    if count >= st.max_nodes {
+        return ParseStep::Err("JSON node limit exceeded")
+    }
+    let next = ParseState(
+        src: st.src,
+        len: st.len,
+        pos: st.pos,
+        nodes: list_append(st.nodes, node),
+        max_depth: st.max_depth,
+        max_nodes: st.max_nodes
+    )
+    return ParseStep::Ok(next, count)
+}
+
+fun with_pos(st: ParseState, new_pos: Int) -> ParseState {
+    return ParseState(
+        src: st.src,
+        len: st.len,
+        pos: new_pos,
+        nodes: st.nodes,
+        max_depth: st.max_depth,
+        max_nodes: st.max_nodes
+    )
+}
+
+fun skip_ws(src: String, len: Int, start: Int) -> Int {
+    let p = start
+    while p < len {
+        let ch = string_char_at(src, p)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            p += 1
+        } else {
+            break
+        }
+    }
+    return p
+}
+
+fun hex_digit(ch: Int) -> Int {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48
+    }
+    if ch >= 65 && ch <= 70 {
+        return ch - 55
+    }
+    if ch >= 97 && ch <= 102 {
+        return ch - 87
+    }
+    return -1
+}
+
+fun parse_hex4(src: String, len: Int, pos: Int) -> Int {
+    if pos + 4 > len {
+        return -1
+    }
+    let d0 = hex_digit(string_char_at(src, pos))
+    let d1 = hex_digit(string_char_at(src, pos + 1))
+    let d2 = hex_digit(string_char_at(src, pos + 2))
+    let d3 = hex_digit(string_char_at(src, pos + 3))
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+        return -1
+    }
+    return ((d0 * 16 + d1) * 16 + d2) * 16 + d3
+}
+
+fun scan_string(src: String, len: Int, start: Int) -> StringStep {
+    if start >= len || string_char_at(src, start) != 34 {
+        return StringStep::Err("expected '\"' to start JSON string")
+    }
+    let p = start + 1
+    let run_start = p
+    let out = ""
+    while p < len {
+        let ch = string_char_at(src, p)
+        if ch == 34 {
+            if p > run_start {
+                out += text.slice_chars(src, run_start, p)
+            }
+            return StringStep::Ok(p + 1, out)
+        }
+        if ch < 32 {
+            return StringStep::Err("unescaped control character in JSON string")
+        }
+        if ch == 92 {
+            if p > run_start {
+                out += text.slice_chars(src, run_start, p)
+            }
+            p += 1
+            if p >= len {
+                return StringStep::Err("unterminated escape sequence in JSON string")
+            }
+            let esc = string_char_at(src, p)
+            if esc == 34 {
+                out += "\""
+                p += 1
+            } else if esc == 92 {
+                out += "\\"
+                p += 1
+            } else if esc == 47 {
+                out += "/"
+                p += 1
+            } else if esc == 98 {
+                out += string_from_char(8)
+                p += 1
+            } else if esc == 102 {
+                out += string_from_char(12)
+                p += 1
+            } else if esc == 110 {
+                out += "\n"
+                p += 1
+            } else if esc == 114 {
+                out += "\r"
+                p += 1
+            } else if esc == 116 {
+                out += "\t"
+                p += 1
+            } else if esc == 117 {
+                let code = parse_hex4(src, len, p + 1)
+                if code < 0 {
+                    return StringStep::Err("invalid \\uXXXX escape in JSON string")
+                }
+                p += 5
+                if code >= 55296 && code <= 56319 {
+                    if p + 6 > len || string_char_at(src, p) != 92 || string_char_at(src, p + 1) != 117 {
+                        return StringStep::Err("unpaired high surrogate in JSON string")
+                    }
+                    let low = parse_hex4(src, len, p + 2)
+                    if low < 56320 || low > 57343 {
+                        return StringStep::Err("invalid low surrogate in JSON string")
+                    }
+                    let scalar = 65536 + (code - 55296) * 1024 + (low - 56320)
+                    out += string_from_char(scalar)
+                    p += 6
+                } else if code >= 56320 && code <= 57343 {
+                    return StringStep::Err("unpaired low surrogate in JSON string")
+                } else {
+                    out += string_from_char(code)
+                }
+            } else {
+                return StringStep::Err("invalid escape sequence in JSON string")
+            }
+            run_start = p
+        } else {
+            p += 1
+        }
+    }
+    return StringStep::Err("unterminated JSON string")
+}
+
+fun parse_checked_int(src: String, start: Int, end: Int) -> ParseStep {
+    let neg = false
+    let p = start
+    if string_char_at(src, p) == 45 {
+        neg = true
+        p += 1
+    }
+    let acc = 0
+    // Accumulate as negative magnitude to safely represent i64::MIN (-9223372036854775808).
+    let min_div10 = -922337203685477580
+    while p < end {
+        let digit = string_char_at(src, p) - 48
+        if acc < min_div10 {
+            return ParseStep::Err("JSON integer out of 64-bit signed range")
+        }
+        if acc == min_div10 && digit > 8 {
+            return ParseStep::Err("JSON integer out of 64-bit signed range")
+        }
+        acc = acc * 10 - digit
+        p += 1
+    }
+    let value = acc
+    if !neg {
+        if acc == -9223372036854775807 - 1 {
+            return ParseStep::Err("JSON integer out of 64-bit signed range")
+        }
+        value = -acc
+    }
+    let dummy_state = ParseState(
+        src: src,
+        len: end,
+        pos: end,
+        nodes: List<JsonNode>(),
+        max_depth: 0,
+        max_nodes: 0
+    )
+    return ParseStep::Ok(dummy_state, value)
+}
+
+fun parse_number(st: ParseState) -> ParseStep {
+    let src = st.src
+    let len = st.len
+    let start = st.pos
+    let p = start
+
+    if p < len && string_char_at(src, p) == 45 {
+        p += 1
+    }
+    if p >= len {
+        return ParseStep::Err("invalid JSON number")
+    }
+    let first = string_char_at(src, p)
+    if first == 48 {
+        p += 1
+        if p < len {
+            let next_ch = string_char_at(src, p)
+            if next_ch >= 48 && next_ch <= 57 {
+                return ParseStep::Err("leading zeros are not allowed in JSON numbers")
+            }
+        }
+    } else if first >= 49 && first <= 57 {
+        p += 1
+        while p < len {
+            let ch = string_char_at(src, p)
+            if ch >= 48 && ch <= 57 {
+                p += 1
+            } else {
+                break
+            }
+        }
+    } else {
+        return ParseStep::Err("invalid JSON number")
+    }
+
+    let is_float = false
+    if p < len && string_char_at(src, p) == 46 {
+        is_float = true
+        p += 1
+        let frac_start = p
+        while p < len {
+            let ch = string_char_at(src, p)
+            if ch >= 48 && ch <= 57 {
+                p += 1
+            } else {
+                break
+            }
+        }
+        if p == frac_start {
+            return ParseStep::Err("JSON decimal point must be followed by digits")
+        }
+    }
+
+    let exp_abs = 0
+    if p < len {
+        let ech = string_char_at(src, p)
+        if ech == 101 || ech == 69 {
+            is_float = true
+            p += 1
+            if p < len {
+                let sign = string_char_at(src, p)
+                if sign == 43 || sign == 45 {
+                    p += 1
+                }
+            }
+            let exp_start = p
+            while p < len {
+                let ch = string_char_at(src, p)
+                if ch >= 48 && ch <= 57 {
+                    if exp_abs < 10000 {
+                        exp_abs = exp_abs * 10 + (ch - 48)
+                    }
+                    p += 1
+                } else {
+                    break
+                }
+            }
+            if p == exp_start {
+                return ParseStep::Err("JSON exponent must contain digits")
+            }
+        }
+    }
+
+    let advanced = with_pos(st, p)
+    if !is_float {
+        match parse_checked_int(src, start, p) {
+            ParseStep::Err(msg) => { return ParseStep::Err(msg) }
+            ParseStep::Ok(_, int_val) => {
+                let node = make_node(
+                    JsonKind::Int,
+                    false,
+                    int_val,
+                    0.0,
+                    "",
+                    List<String>(),
+                    List<Int>()
+                )
+                return push_node(advanced, node)
+            }
+        }
+    }
+
+    if exp_abs > 300 || p - start > 64 {
+        return ParseStep::Err("JSON float out of safe finite range")
+    }
+    let slice = text.slice_chars(src, start, p)
+    let fv = float_from_string(slice)
+    let node = make_node(
+        JsonKind::Float,
+        false,
+        0,
+        fv,
+        "",
+        List<String>(),
+        List<Int>()
+    )
+    return push_node(advanced, node)
+}
+
+fun has_key(keys: List<String>, target: String) -> Bool {
+    for k in keys {
+        if k == target {
+            return true
+        }
+    }
+    return false
+}
+
+fun parse_array(st: ParseState, depth: Int) -> ParseStep {
+    let cur = with_pos(st, skip_ws(st.src, st.len, st.pos + 1))
+    let items = List<Int>()
+    if cur.pos < cur.len && string_char_at(cur.src, cur.pos) == 93 {
+        let node = make_node(
+            JsonKind::Array,
+            false,
+            0,
+            0.0,
+            "",
+            List<String>(),
+            items
+        )
+        return push_node(with_pos(cur, cur.pos + 1), node)
+    }
+
+    while true {
+        match parse_value(cur, depth + 1) {
+            ParseStep::Err(msg) => { return ParseStep::Err(msg) }
+            ParseStep::Ok(next_st, elem_id) => {
+                items = list_append(items, elem_id)
+                cur = with_pos(next_st, skip_ws(next_st.src, next_st.len, next_st.pos))
+                if cur.pos >= cur.len {
+                    return ParseStep::Err("unterminated JSON array")
+                }
+                let sep = string_char_at(cur.src, cur.pos)
+                if sep == 93 {
+                    let node = make_node(
+                        JsonKind::Array,
+                        false,
+                        0,
+                        0.0,
+                        "",
+                        List<String>(),
+                        items
+                    )
+                    return push_node(with_pos(cur, cur.pos + 1), node)
+                }
+                if sep == 44 {
+                    cur = with_pos(cur, skip_ws(cur.src, cur.len, cur.pos + 1))
+                } else {
+                    return ParseStep::Err("expected ',' or ']' in JSON array")
+                }
+            }
+        }
+    }
+    return ParseStep::Err("unreachable")
+}
+
+fun parse_object(st: ParseState, depth: Int) -> ParseStep {
+    let cur = with_pos(st, skip_ws(st.src, st.len, st.pos + 1))
+    let keys = List<String>()
+    let vals = List<Int>()
+    if cur.pos < cur.len && string_char_at(cur.src, cur.pos) == 125 {
+        let node = make_node(
+            JsonKind::Object,
+            false,
+            0,
+            0.0,
+            "",
+            keys,
+            vals
+        )
+        return push_node(with_pos(cur, cur.pos + 1), node)
+    }
+
+    while true {
+        if cur.pos >= cur.len || string_char_at(cur.src, cur.pos) != 34 {
+            return ParseStep::Err("expected string key in JSON object")
+        }
+        match scan_string(cur.src, cur.len, cur.pos) {
+            StringStep::Err(msg) => { return ParseStep::Err(msg) }
+            StringStep::Ok(after_key, key_text) => {
+                if has_key(keys, key_text) {
+                    return ParseStep::Err(f"duplicate key '{key_text}' in JSON object")
+                }
+                let p_colon = skip_ws(cur.src, cur.len, after_key)
+                if p_colon >= cur.len || string_char_at(cur.src, p_colon) != 58 {
+                    return ParseStep::Err("expected ':' after JSON object key")
+                }
+                cur = with_pos(cur, p_colon + 1)
+                match parse_value(cur, depth + 1) {
+                    ParseStep::Err(msg) => { return ParseStep::Err(msg) }
+                    ParseStep::Ok(next_st, val_id) => {
+                        keys = list_append(keys, key_text)
+                        vals = list_append(vals, val_id)
+                        cur = with_pos(next_st, skip_ws(next_st.src, next_st.len, next_st.pos))
+                        if cur.pos >= cur.len {
+                            return ParseStep::Err("unterminated JSON object")
+                        }
+                        let sep = string_char_at(cur.src, cur.pos)
+                        if sep == 125 {
+                            let node = make_node(
+                                JsonKind::Object,
+                                false,
+                                0,
+                                0.0,
+                                "",
+                                keys,
+                                vals
+                            )
+                            return push_node(with_pos(cur, cur.pos + 1), node)
+                        }
+                        if sep == 44 {
+                            cur = with_pos(cur, skip_ws(cur.src, cur.len, cur.pos + 1))
+                        } else {
+                            return ParseStep::Err("expected ',' or '}' in JSON object")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return ParseStep::Err("unreachable")
+}
+
+fun parse_value(st: ParseState, depth: Int) -> ParseStep {
+    if depth > st.max_depth {
+        return ParseStep::Err("JSON nesting depth exceeded")
+    }
+    let p = skip_ws(st.src, st.len, st.pos)
+    if p >= st.len {
+        return ParseStep::Err("unexpected end of JSON input")
+    }
+    let cur = with_pos(st, p)
+    let ch = string_char_at(cur.src, p)
+
+    if ch == 123 {
+        return parse_object(cur, depth)
+    }
+    if ch == 91 {
+        return parse_array(cur, depth)
+    }
+    if ch == 34 {
+        match scan_string(cur.src, cur.len, p) {
+            StringStep::Err(msg) => { return ParseStep::Err(msg) }
+            StringStep::Ok(after, s) => {
+                let node = make_node(
+                    JsonKind::String,
+                    false,
+                    0,
+                    0.0,
+                    s,
+                    List<String>(),
+                    List<Int>()
+                )
+                return push_node(with_pos(cur, after), node)
+            }
+        }
+    }
+    if ch == 116 {
+        if p + 4 <= cur.len && text.slice_chars(cur.src, p, p + 4) == "true" {
+            let node = make_node(
+                JsonKind::Bool,
+                true,
+                0,
+                0.0,
+                "",
+                List<String>(),
+                List<Int>()
+            )
+            return push_node(with_pos(cur, p + 4), node)
+        }
+        return ParseStep::Err("invalid JSON literal")
+    }
+    if ch == 102 {
+        if p + 5 <= cur.len && text.slice_chars(cur.src, p, p + 5) == "false" {
+            let node = make_node(
+                JsonKind::Bool,
+                false,
+                0,
+                0.0,
+                "",
+                List<String>(),
+                List<Int>()
+            )
+            return push_node(with_pos(cur, p + 5), node)
+        }
+        return ParseStep::Err("invalid JSON literal")
+    }
+    if ch == 110 {
+        if p + 4 <= cur.len && text.slice_chars(cur.src, p, p + 4) == "null" {
+            let node = make_node(
+                JsonKind::Null,
+                false,
+                0,
+                0.0,
+                "",
+                List<String>(),
+                List<Int>()
+            )
+            return push_node(with_pos(cur, p + 4), node)
+        }
+        return ParseStep::Err("invalid JSON literal")
+    }
+    if ch == 45 || (ch >= 48 && ch <= 57) {
+        return parse_number(cur)
+    }
+    return ParseStep::Err("unexpected token in JSON input")
+}
+
+fun parse_with_limits(raw: String, max_depth: Int, max_nodes: Int) -> JsonParseResult {
+    let capped_depth = max_depth
+    if capped_depth < 1 {
+        return JsonParseResult::Err("max_depth must be >= 1")
+    }
+    if capped_depth > 64 {
+        capped_depth = 64
+    }
+    if max_nodes < 1 {
+        return JsonParseResult::Err("max_nodes must be >= 1")
+    }
+    let len = string_length(raw)
+    if len == 0 {
+        return JsonParseResult::Err("JSON input is empty")
+    }
+    if len > default_max_chars() {
+        return JsonParseResult::Err("JSON input exceeds 65536 character limit")
+    }
+    let init = ParseState(
+        src: raw,
+        len: len,
+        pos: 0,
+        nodes: List<JsonNode>(),
+        max_depth: capped_depth,
+        max_nodes: max_nodes
+    )
+    match parse_value(init, 0) {
+        ParseStep::Err(msg) => { return JsonParseResult::Err(msg) }
+        ParseStep::Ok(final_st, root_id) => {
+            let end_pos = skip_ws(final_st.src, final_st.len, final_st.pos)
+            if end_pos != final_st.len {
+                return JsonParseResult::Err("trailing characters after JSON root value")
+            }
+            return JsonParseResult::Ok(JsonDoc(nodes: final_st.nodes, root: root_id))
+        }
+    }
+}
+
+fun parse(raw: String) -> JsonParseResult {
+    return parse_with_limits(raw, default_max_depth(), default_max_nodes())
+}
+
+fun is_valid(raw: String) -> Bool {
+    match parse(raw) {
+        JsonParseResult::Ok(_) => { return true }
+        JsonParseResult::Err(_) => { return false }
+    }
+}
+
+fun root(doc: JsonDoc) -> Int {
+    return doc.root
+}
+
+fun valid_node(doc: JsonDoc, node_id: Int) -> Bool {
+    return node_id >= 0 && node_id < list_length(doc.nodes)
+}
+
+fun kind_of(doc: JsonDoc, node_id: Int) -> JsonKind {
+    if !valid_node(doc, node_id) {
+        return JsonKind::Null
+    }
+    return doc.nodes[node_id].kind
+}
+
+fun is_null(doc: JsonDoc, node_id: Int) -> Bool {
+    if !valid_node(doc, node_id) {
+        return false
+    }
+    match doc.nodes[node_id].kind {
+        JsonKind::Null => { return true }
+        _ => { return false }
+    }
+}
+
+fun get_field(doc: JsonDoc, node_id: Int, key: String) -> Int {
+    if !valid_node(doc, node_id) {
+        return -1
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        JsonKind::Object => {
+            for i in 0..list_length(node.keys) {
+                if node.keys[i] == key {
+                    return node.child_ids[i]
+                }
+            }
+            return -1
+        }
+        _ => { return -1 }
+    }
+}
+
+fun get_index(doc: JsonDoc, node_id: Int, index: Int) -> Int {
+    if !valid_node(doc, node_id) || index < 0 {
+        return -1
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        JsonKind::Array => {
+            if index >= list_length(node.child_ids) {
+                return -1
+            }
+            return node.child_ids[index]
+        }
+        _ => { return -1 }
+    }
+}
+
+fun array_len(doc: JsonDoc, node_id: Int) -> Int {
+    if !valid_node(doc, node_id) {
+        return -1
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        JsonKind::Array => { return list_length(node.child_ids) }
+        _ => { return -1 }
+    }
+}
+
+fun object_len(doc: JsonDoc, node_id: Int) -> Int {
+    if !valid_node(doc, node_id) {
+        return -1
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        JsonKind::Object => { return list_length(node.keys) }
+        _ => { return -1 }
+    }
+}
+
+fun object_keys(doc: JsonDoc, node_id: Int) -> List<String> {
+    if !valid_node(doc, node_id) {
+        return List<String>()
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        JsonKind::Object => { return node.keys }
+        _ => { return List<String>() }
+    }
+}
+
+fun parse_nonneg_index(segment: String) -> Int {
+    let n = string_length(segment)
+    if n == 0 || n > 9 {
+        return -1
+    }
+    let acc = 0
+    for i in 0..n {
+        let ch = string_char_at(segment, i)
+        if ch < 48 || ch > 57 {
+            return -1
+        }
+        acc = acc * 10 + (ch - 48)
+    }
+    return acc
+}
+
+// Navigates a dot-separated path from the document root (e.g. "tool.args.queries.0").
+// Returns the matching node_id (>= 0), or -1 if any segment is missing.
+fun get_path(doc: JsonDoc, dot_path: String) -> Int {
+    if string_is_empty(dot_path) {
+        return doc.root
+    }
+    let segments = text.split(dot_path, ".")
+    let cur = doc.root
+    for seg in segments {
+        if !valid_node(doc, cur) {
+            return -1
+        }
+        let node = doc.nodes[cur]
+        match node.kind {
+            JsonKind::Object => {
+                cur = get_field(doc, cur, seg)
+            }
+            JsonKind::Array => {
+                let idx = parse_nonneg_index(seg)
+                if idx < 0 {
+                    return -1
+                }
+                cur = get_index(doc, cur, idx)
+            }
+            _ => { return -1 }
+        }
+    }
+    return cur
+}
+
+fun path_exists(doc: JsonDoc, dot_path: String) -> Bool {
+    return get_path(doc, dot_path) >= 0
+}
+
+fun as_string_or(doc: JsonDoc, node_id: Int, fallback: String) -> String {
+    if !valid_node(doc, node_id) {
+        return fallback
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        JsonKind::String => { return node.str_val }
+        _ => { return fallback }
+    }
+}
+
+fun as_int_or(doc: JsonDoc, node_id: Int, fallback: Int) -> Int {
+    if !valid_node(doc, node_id) {
+        return fallback
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        JsonKind::Int => { return node.int_val }
+        _ => { return fallback }
+    }
+}
+
+fun as_float_or(doc: JsonDoc, node_id: Int, fallback: Float) -> Float {
+    if !valid_node(doc, node_id) {
+        return fallback
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        JsonKind::Float => { return node.float_val }
+        JsonKind::Int => { return int_to_float(node.int_val) }
+        _ => { return fallback }
+    }
+}
+
+fun as_bool_or(doc: JsonDoc, node_id: Int, fallback: Bool) -> Bool {
+    if !valid_node(doc, node_id) {
+        return fallback
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        JsonKind::Bool => { return node.bool_val }
+        _ => { return fallback }
+    }
+}
+
+fun path_string_or(doc: JsonDoc, dot_path: String, fallback: String) -> String {
+    return as_string_or(doc, get_path(doc, dot_path), fallback)
+}
+
+fun path_int_or(doc: JsonDoc, dot_path: String, fallback: Int) -> Int {
+    return as_int_or(doc, get_path(doc, dot_path), fallback)
+}
+
+fun path_float_or(doc: JsonDoc, dot_path: String, fallback: Float) -> Float {
+    return as_float_or(doc, get_path(doc, dot_path), fallback)
+}
+
+fun path_bool_or(doc: JsonDoc, dot_path: String, fallback: Bool) -> Bool {
+    return as_bool_or(doc, get_path(doc, dot_path), fallback)
+}
+
+fun hex_char(nibble: Int) -> String {
+    if nibble < 10 {
+        return string_from_char(48 + nibble)
+    }
+    return string_from_char(87 + nibble)
+}
+
+// Encodes an arbitrary UTF-8 string into a quoted RFC 8259 JSON string literal.
+fun escape_string(value: String) -> String {
+    let n = string_length(value)
+    let out = "\""
+    let run_start = 0
+    for i in 0..n {
+        let ch = string_char_at(value, i)
+        if ch == 34 || ch == 92 || ch < 32 {
+            if i > run_start {
+                out += text.slice_chars(value, run_start, i)
+            }
+            if ch == 34 {
+                out += "\\\""
+            } else if ch == 92 {
+                out += "\\\\"
+            } else if ch == 8 {
+                out += "\\b"
+            } else if ch == 12 {
+                out += "\\f"
+            } else if ch == 10 {
+                out += "\\n"
+            } else if ch == 13 {
+                out += "\\r"
+            } else if ch == 9 {
+                out += "\\t"
+            } else {
+                out += "\\u00" + hex_char(ch / 16) + hex_char(ch % 16)
+            }
+            run_start = i + 1
+        }
+    }
+    if n > run_start {
+        out += text.slice_chars(value, run_start, n)
+    }
+    out += "\""
+    return out
+}
+
+fun stringify_rec(doc: JsonDoc, node_id: Int, depth: Int) -> String {
+    if !valid_node(doc, node_id) || depth > 64 {
+        return "null"
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        JsonKind::Null => { return "null" }
+        JsonKind::Bool => {
+            if node.bool_val {
+                return "true"
+            }
+            return "false"
+        }
+        JsonKind::Int => { return int_to_string(node.int_val) }
+        JsonKind::Float => { return float_to_string(node.float_val) }
+        JsonKind::String => { return escape_string(node.str_val) }
+        JsonKind::Array => {
+            let out = "["
+            for i in 0..list_length(node.child_ids) {
+                if i > 0 {
+                    out += ","
+                }
+                out += stringify_rec(doc, node.child_ids[i], depth + 1)
+            }
+            out += "]"
+            return out
+        }
+        JsonKind::Object => {
+            let out = "{"
+            for i in 0..list_length(node.keys) {
+                if i > 0 {
+                    out += ","
+                }
+                out += escape_string(node.keys[i]) + ":" + stringify_rec(doc, node.child_ids[i], depth + 1)
+            }
+            out += "}"
+            return out
+        }
+    }
+}
+
+fun stringify(doc: JsonDoc) -> String {
+    return stringify_rec(doc, doc.root, 0)
+}

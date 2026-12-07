@@ -1,0 +1,58 @@
+import list
+import lib as std
+
+struct RuleHit {
+    name: String
+    score: Int
+}
+
+fun main() {
+    let nums = [5, 1, 4, 2, 3]
+
+    // map with capturing closure (Int -> Int and Int -> String)
+    let scale = 10
+    let scaled = list.map<Int, Int>(nums, fun(x: Int) -> Int { return x * scale })
+    assert(scaled == [50, 10, 40, 20, 30])
+
+    let labels = std.list_map<Int, String>([1, 2], fun(x: Int) -> String { return f"n={x}" })
+    assert(labels == ["n=1", "n=2"])
+
+    // filter / any / all / find_or / find_index / index_of
+    let evens = list.filter<Int>(nums, fun(x: Int) -> Bool { return x % 2 == 0 })
+    assert(evens == [4, 2])
+    assert(list.any<Int>(nums, fun(x: Int) -> Bool { return x > 4 }))
+    assert(!list.any<Int>(nums, fun(x: Int) -> Bool { return x > 10 }))
+    assert(list.all<Int>(nums, fun(x: Int) -> Bool { return x >= 1 }))
+    assert(!list.all<Int>(nums, fun(x: Int) -> Bool { return x > 2 }))
+    assert(list.find_or<Int>(nums, fun(x: Int) -> Bool { return x > 3 }, -1) == 5)
+    assert(list.find_or<Int>(nums, fun(x: Int) -> Bool { return x > 99 }, -1) == -1)
+    assert(list.find_index<Int>(nums, fun(x: Int) -> Bool { return x == 4 }) == 2)
+    assert(list.index_of<Int>(nums, 2) == 3)
+    assert(list.index_of<Int>(nums, 99) == -1)
+
+    // fold over nominal structs
+    let hits = [
+        RuleHit(name: "sql", score: 40),
+        RuleHit(name: "ssrf", score: 35),
+        RuleHit(name: "dlp", score: 25),
+    ]
+    let total_score = list.fold<RuleHit, Int>(
+        hits,
+        0,
+        fun(acc: Int, h: RuleHit) -> Int { return acc + h.score }
+    )
+    assert(total_score == 100)
+
+    // concat / dedup / min / max / deterministic O(n log n) merge sort
+    assert(list.concat<Int>([1, 2], [3, 4]) == [1, 2, 3, 4])
+    assert(list.dedup<String>(["a", "b", "a", "c", "b"]) == ["a", "b", "c"])
+    assert(list.min_int_or(nums, 0) == 1)
+    assert(list.max_int_or(nums, 0) == 5)
+    assert(list.min_int_or(List<Int>(), -9) == -9)
+    assert(list.max_int_or(List<Int>(), -9) == -9)
+
+    assert(list.sort_int(List<Int>()) == List<Int>())
+    assert(list.sort_int([7]) == [7])
+    assert(list.sort_int([5, 1, 4, 2, 3]) == [1, 2, 3, 4, 5])
+    assert(std.list_sort_int([3, -1, 0, 3, -5, 2, 1]) == [-5, -1, 0, 1, 2, 3, 3])
+}

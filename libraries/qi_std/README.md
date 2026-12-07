@@ -1,6 +1,6 @@
 # qi_std 0.1.0
 
-这是可通过本地 path 依赖导入的 Qi 源码库（同时也内嵌于 `qi_host_sdk` 自动按 `import qi_std.*` 挂载）。公开入口在 `src/lib.qi`，集合实现位于 `src/list.qi`，文本实现位于 `src/text.qi`，企业业务规则核心模块位于 `src/decimal.qi`、`src/pattern.qi`、`src/datetime.qi` 与 `src/net.qi`。库源码使用普通 Typed profile。
+这是可通过本地 path 依赖导入的 Qi 源码库（同时也内嵌于 `qi_host_sdk` 自动按 `import qi_std.*` 挂载）。公开入口在 `src/lib.qi`，集合实现位于 `src/list.qi`，文本实现位于 `src/text.qi`，企业业务规则核心模块位于 `src/decimal.qi`、`src/pattern.qi`、`src/datetime.qi`、`src/net.qi` 与 `src/json.qi`。库源码使用普通 Typed profile。
 
 ## 企业规则核心模块
 
@@ -8,6 +8,7 @@
 - **`qi_std.pattern`**：基于 Thompson NFA 状态集合模拟的线性时间防 ReDoS 正则匹配（`O(|states| * |text|)` 最坏复杂度），支持字面量、`.`、`\d/\w/\s`、`[...]`/`[^...]`、`(...)`、非捕获组 `(?:...)`、内联大小写开关 `(?i)` / `(?-i)` / `(?i:...)` / `(?-i:...)`、`|`、`^`/`$`、`*`/`+`/`?`/`{m,n}`，以及 `compile_icase` / `matches_icase` / `full_matches_icase` / `prepare` / `compile_set` 编译态复用。
 - **`qi_std.datetime`**：无隐式系统时钟依赖的纯逻辑 UTC / 固定偏移日期时间与历法运算，支持 RFC3339 解析/格式化、闰年/平年校验、工作日/节假日推算及运维变更窗口判定。
 - **`qi_std.net`**：零 DNS / 零网络副作用的纯逻辑 URL / IPv4 / CIDR / SSRF 防护模块，提供 `parse_url`（识别 `userinfo@`、IPv6 `[...]`、控制字符/反斜杠拒绝）、`parse_ipv4`、`parse_ipv4_lenient`（覆盖十进制/十六进制 `0x7f000001`/八进制/短形式 `127.1` SSRF 混淆）、`is_private_or_loopback_ipv4`、`ipv4_in_cidr`（精确 `/0..=/32` 位前缀匹配）与 `is_blocked_egress_host`。
+- **`qi_std.json`**：纯 Qi 确定性有界 RFC 8259 JSON 解析与路径查询模块（扁平 Arena `JsonDoc`，零递归类型与零 `unsafe`），内置深度/节点数/长度上限、严格拒绝重复对象键防走私、UTF-16 代理对解码、点路径提取（`get_path` / `path_string_or` / `path_int_or` / `path_float_or` / `path_bool_or`）及紧凑序列化（`escape_string` / `stringify`）。适合规则侧结构化检查几 KB 级的 Agent/Webhook JSON 载荷；大规模强类型载荷仍优先通过宿主 `qi_host_sdk` 直接解码。
 
 消费者的 qi.toml 可写成下面的形式。路径相对消费者的项目目录解析。
 
@@ -45,6 +46,14 @@ fun main() {
 | list_reverse<T>(values) | 返回倒序的新 List，原值可继续使用 |
 | list_first_or<T>(values, fallback) | 空表返回 fallback，否则返回首项 |
 | list_last_or<T>(values, fallback) | 空表返回 fallback，否则返回末项 |
+| list_index_of<T>(values, needle) | 返回首个相等元素索引，未找到返回 `-1` |
+| list_map<T, U>(values, f) | 使用闭包 `fun(T) -> U` 逐项映射生成新 List |
+| list_filter<T>(values, pred) | 使用谓词闭包 `fun(T) -> Bool` 过滤生成新 List |
+| list_any<T> / list_all<T>(values, pred) | 短路存在性 / 全称性谓词判定 |
+| list_fold<T, Acc>(values, init, f) | 左折叠归约 |
+| list_find_or<T> / list_find_index<T> | 按谓词查找首个命中元素或索引 |
+| list_concat<T> / list_dedup<T> | 不可变拼接 / 保序去重 |
+| list_min_int_or / list_max_int_or / list_sort_int | 整数极值与 `O(n log n)` 确定性非递归归并排序 |
 | text_join(values, separator) | 连接 List<String>，仅在项之间插入 separator |
 | text_repeat(value, count) | 重复 count 次，count 小于等于 0 时返回空文本 |
 | text_slice_chars(value, start, end) | 按 Unicode scalar 截取左闭右开区间，负 start 按 0，end 过大按长度，倒置区间返回空文本 |
