@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qi-runtime"
+version = "0.3.0"
+description = "Deterministic sandboxed Qi business rule & AI Agent guardrail SDK for Python (ctypes over qi_runtime_capi)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["qi-lang", "rules-engine", "sandbox", "ai-guardrail", "mcp"]
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["qi_runtime*"]

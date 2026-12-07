@@ -1,0 +1,111 @@
+export interface InvokeOptions {
+  timeoutMs?: number;
+  maxInstructions?: number;
+  limits?: Record<string, unknown>;
+  cancelToken?: CancelToken;
+}
+
+export interface SignedRuleEnvelope {
+  tenant_id: string;
+  rule_version: string;
+  payload_kind: "sources" | "artifact_hex" | string;
+  payload_utf8: string;
+  signature_hex: string;
+}
+
+export interface DeploymentInfo {
+  tenant_id: string;
+  rule_version: string;
+  bundle_sha256: string;
+  deployed_at_ms: number;
+  has_previous: boolean;
+}
+
+export interface InvocationResult<T = unknown> {
+  ok: true;
+  outcome: "ok";
+  value: T;
+  stdout: string;
+  rule_version?: string;
+  bundle_sha256?: string;
+  usage: Record<string, unknown>;
+}
+
+export class QiRuntimeError extends Error {
+  readonly payload: Record<string, unknown>;
+  constructor(payload: Record<string, unknown>);
+}
+
+export class QiInvocationError extends QiRuntimeError {
+  readonly outcome: string;
+  readonly usage: Record<string, unknown>;
+  constructor(payload: Record<string, unknown>);
+}
+
+export class ToolBlockedError extends Error {
+  readonly decision: Record<string, unknown>;
+  constructor(decision: Record<string, unknown>);
+}
+
+export function liveHandleCount(addonPath?: string): bigint;
+
+export class CancelToken {
+  readonly handle: bigint;
+  cancel(): void;
+  isCancelled(): boolean;
+  close(): void;
+}
+
+export class BoundFunction {
+  readonly name: string;
+  readonly signature: Record<string, unknown>;
+  invoke<T = unknown>(args?: unknown, options?: InvokeOptions): InvocationResult<T>;
+  close(): void;
+}
+
+export class Program {
+  readonly sha256: string;
+  readonly functions: Array<Record<string, unknown>>;
+  bind(fnName: string, expectedSignature?: Record<string, unknown>): BoundFunction;
+  close(): void;
+}
+
+export class RuleRegistry {
+  deploy(tenantId: string, ruleVersion: string, source: string, options?: { name?: string; includeStd?: "auto" | "all" | "none" }): DeploymentInfo;
+  deploySigned(envelope: SignedRuleEnvelope, trustedPublicKeyHex: string, options?: { includeStd?: "auto" | "all" | "none" }): DeploymentInfo;
+  deployArtifact(tenantId: string, ruleVersion: string, artifactBytes: Uint8Array): DeploymentInfo;
+  deploySignedArtifact(envelope: SignedRuleEnvelope, trustedPublicKeyHex: string): DeploymentInfo;
+  setAutoRollback(tenantId: string, options?: { maxConsecutiveFailures?: number; rollbackOnLimitExceeded?: boolean; rollbackOnSourceFailure?: boolean }): Record<string, unknown>;
+  rollback(tenantId: string): DeploymentInfo;
+  invoke<T = unknown>(tenantId: string, fnName: string, args?: unknown, options?: InvokeOptions): InvocationResult<T>;
+  prometheusMetrics(): string;
+  recentAudits(limit?: number): Array<Record<string, unknown>>;
+  close(): void;
+}
+
+export class QiToolGuard {
+  readonly registry: RuleRegistry;
+  tenantId: string;
+  policyFunction: string;
+  timeoutMs: number;
+  maxInstructions: number;
+  failClosed: boolean;
+  constructor(runtime: QiRuntime, options?: { tenantId?: string; policyFunction?: string; timeoutMs?: number; maxInstructions?: number; failClosed?: boolean; clock?: () => string });
+  loadSignedArtifact(envelope: SignedRuleEnvelope, trustedPublicKeyHex: string): DeploymentInfo;
+  checkMcpCall(toolName: string, args?: Record<string, unknown>): Record<string, unknown>;
+  close(): void;
+}
+
+export class QiRuntime {
+  readonly abiVersion: number;
+  constructor(addonPath?: string);
+  compile(source: string, options?: { name?: string; includeStd?: "auto" | "all" | "none" }): Program;
+  compileToArtifact(source: string, options?: { name?: string; includeStd?: "auto" | "all" | "none" }): Buffer;
+  loadArtifact(artifactBytes: Uint8Array): Program;
+  cancelToken(): CancelToken;
+  registry(): RuleRegistry;
+  keygen(): { privatePkcs8Hex: string; publicKeyHex: string };
+  signRule(privatePkcs8Hex: string, tenantId: string, ruleVersion: string, payloadUtf8: string, payloadKind?: string): SignedRuleEnvelope;
+  signArtifact(privatePkcs8Hex: string, tenantId: string, ruleVersion: string, artifactBytes: Uint8Array): SignedRuleEnvelope;
+  liveHandleCount(): bigint;
+}

@@ -1,0 +1,139 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  QiInvocationError,
+  QiRuntime,
+  QiRuntimeError,
+  QiToolGuard,
+  ToolBlockedError,
+  liveHandleCount,
+} from "./index.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..", "..");
+
+const rt = new QiRuntime();
+assert.equal(rt.abiVersion, 1);
+
+// 1. Compile, bind, execute Decimal rule, circuit-break infinite loop, cancel token, zero leak
+const prog = rt.compile(`
+import qi_std.decimal as dec
+
+fun calc(price: String, qty: Int) -> String {
+    match dec.parse(price) {
+        dec.DecimalResult::Ok(p) => {
+            match dec.from_int(qty, 0) {
+                dec.DecimalResult::Ok(q) => {
+                    match dec.mul(p, q, 2, dec.RoundingMode::HalfEven) {
+                        dec.DecimalResult::Ok(t) => { return dec.to_string(t) }
+                        _ => { return "ERR" }
+                    }
+                }
+                _ => { return "ERR" }
+            }
+        }
+        _ => { return "ERR" }
+    }
+}
+
+fun spin(n: Int) -> Int {
+    let x = n
+    while true { x = x + 1 }
+    return x
+}
+
+fun main() {}
+`);
+
+const fnCalc = prog.bind("calc");
+const fnSpin = prog.bind("spin");
+const cancel = rt.cancelToken();
+
+try {
+  const ok = fnCalc.invoke(["19.99", 3], { timeoutMs: 100, maxInstructions: 500_000 });
+  assert.equal(ok.value, "59.97");
+
+  let tripped = false;
+  try {
+    fnSpin.invoke([1], { timeoutMs: 2, maxInstructions: 50_000 });
+  } catch (err) {
+    assert.ok(err instanceof QiInvocationError);
+    assert.equal(err.outcome, "limit_exceeded");
+    tripped = true;
+  }
+  assert.ok(tripped, "infinite loop must trip limit_exceeded");
+
+  cancel.cancel();
+  assert.equal(cancel.isCancelled(), true);
+  let cancelled = false;
+  try {
+    fnCalc.invoke(["19.99", 3], { cancelToken: cancel });
+  } catch (err) {
+    assert.ok(err instanceof QiInvocationError);
+    assert.equal(err.outcome, "cancelled");
+    cancelled = true;
+  }
+  assert.ok(cancelled, "pre-cancelled token must abort execution");
+} finally {
+  cancel.close();
+  fnSpin.close();
+  fnCalc.close();
+  prog.close();
+}
+
+// 2. Signed .lybc artifact hot-swap + auto-rollback + MCP QiToolGuard
+const guardrailDir = path.join(repoRoot, "examples", "python_ai_agent_guardrail");
+const v1Src = fs.readFileSync(path.join(guardrailDir, "policy_v1.qi"), "utf8");
+const badSrc = fs.readFileSync(path.join(guardrailDir, "policy_bad_loop.qi"), "utf8");
+
+const keys = rt.keygen();
+const v1Art = rt.compileToArtifact(v1Src, { name: "policy_v1.qi" });
+const badArt = rt.compileToArtifact(badSrc, { name: "policy_bad_loop.qi", includeStd: "none" });
+const envV1 = rt.signArtifact(keys.privatePkcs8Hex, "mcp-node", "guard-v1", v1Art);
+const envBad = rt.signArtifact(keys.privatePkcs8Hex, "mcp-node", "guard-bad", badArt);
+
+const guard = new QiToolGuard(rt, {
+  tenantId: "mcp-node",
+  clock: () => "2026-12-07T02:30:00Z",
+});
+try {
+  // Tamper check
+  const tampered = { ...envV1, payload_utf8: "ff" + envV1.payload_utf8.slice(2) };
+  assert.throws(() => guard.loadSignedArtifact(tampered, keys.publicKeyHex), QiRuntimeError);
+
+  guard.loadSignedArtifact(envV1, keys.publicKeyHex);
+  guard.registry.setAutoRollback("mcp-node", { maxConsecutiveFailures: 2 });
+
+  const allowed = guard.checkMcpCall("run_sql", { query: "SELECT id FROM orders LIMIT 5" });
+  assert.equal(allowed.allow, true);
+
+  assert.throws(
+    () => guard.checkMcpCall("run_sql", { query: "DROP TABLE orders" }),
+    (err) => err instanceof ToolBlockedError && err.decision.rule_id === "SQL-001"
+  );
+
+  // Deploy defective runaway .lybc -> 2 fail-closed timeouts trigger auto-rollback to guard-v1!
+  guard.loadSignedArtifact(envBad, keys.publicKeyHex);
+  guard.timeoutMs = 2;
+  guard.maxInstructions = 50_000;
+  for (let i = 0; i < 2; i++) {
+    assert.throws(
+      () => guard.checkMcpCall("run_sql", { query: "SELECT 1" }),
+      (err) => err instanceof ToolBlockedError && err.decision.rule_id === "GUARDRAIL-LIMIT_EXCEEDED"
+    );
+  }
+  // Automatically recovered to guard-v1!
+  guard.timeoutMs = 100;
+  guard.maxInstructions = 2_000_000;
+  const recovered = guard.checkMcpCall("run_sql", { query: "SELECT id FROM orders LIMIT 5" });
+  assert.equal(recovered.allow, true);
+  assert.equal(recovered.policy_version, "guardrail-v1");
+  assert.ok(guard.registry.prometheusMetrics().includes('qi_rule_auto_rollbacks_total{tenant="mcp-node"} 1'));
+} finally {
+  guard.close();
+}
+
+assert.equal(liveHandleCount(), 0n, `handle leak detected: ${liveHandleCount()}`);
+console.log(`NODE_NAPI_SDK_OK abi=${rt.abiVersion} live_handles=${liveHandleCount()}`);

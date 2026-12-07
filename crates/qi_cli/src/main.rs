@@ -407,7 +407,7 @@ fn run_aggregate_project(analyzed: &AnalyzedProject) -> Result<String, CliError>
             max_stack_depth: 4096,
             max_pending_nodes: 100_000,
             max_input_text_bytes: 1_048_576,
-            max_saved_state_slots: 1_000_000,
+            max_saved_state_slots: 4_000_000,
             max_workspace_bytes: 268_435_456,
             max_work: 100_000_000,
         },

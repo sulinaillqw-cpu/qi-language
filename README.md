@@ -28,8 +28,8 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 ## 核心特性与当前能力
 
 - **语言能力**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`）、`Float`（有限 `f64`）、`Bool`、`String`（UTF-8 Unicode scalar）、`Unit`、名义 `struct`/`enum`、穷尽 `match`、不可变结构共享 `List<T>` 与 `Map<K, V>`、`module`/`import`、泛型单态化、一等函数值与按值捕获闭包、短路逻辑与结构相等。
-- **受控与可计量执行及多租户治理**（[宿主 SDK](docs/host-sdk/README.md)）：`qi_host_sdk` 对输入构造、VM 运行与输出解码分阶段记账，支持指令/工作量/槽位/深度预算、取消 token 与绝对 deadline，失败时不泄露部分输出且保留旧状态；内置 JSON ↔ Qi 强类型 Schema 编解码器与 `MultiTenantRuleRegistry`（Ed25519 签名验证、`Arc` 原子热切换、一键回滚、结构化审计队列与 Prometheus 指标导出）。
-- **通用 C ABI / JNI 与多语言宿主 SDK**：`qi_runtime_capi`（63-bit 代际检查句柄隔离、`#![forbid(unsafe_code)]` 核心不变、`unsafe` 仅收敛于 C 边界）与 `qi_runtime_jni`（零 `unsafe` 块）已为 **Python (`ctypes`)、C# / .NET 9 (`P/Invoke`)、Java (`JNI`)** 提供轻量宿主 SDK 与零泄漏实测，并提供 **Go (`cgo`)** 源码绑定。
+- **受控与可计量执行及多租户治理**（[宿主 SDK](docs/host-sdk/README.md)）：`qi_host_sdk` 对输入构造、VM 运行与输出解码分阶段记账，支持指令/工作量/槽位/深度预算、取消 token 与绝对 deadline，失败时不泄露部分输出且保留旧状态；内置 JSON ↔ Qi 强类型 Schema 编解码器与 `MultiTenantRuleRegistry`（Ed25519 签名源码与 `.lybc` 预编译制品零编译部署、`Arc` 原子热切换、一键回滚与连续故障自动健康回滚、结构化审计队列与 Prometheus 指标导出）。
+- **通用 C ABI / JNI / Node-API 与多语言宿主 SDK**：`qi_runtime_capi`（63-bit 代际检查句柄隔离、`#![forbid(unsafe_code)]` 核心不变、`unsafe` 仅收敛于 C 边界）、`qi_runtime_jni`（零 `unsafe` 块）与 `qi_runtime_napi`（零外部依赖 N-API v6+ 原生模块）已为 **Python (`ctypes` + `QiToolGuard` AI 护栏中间件)、Node.js/TypeScript (`N-API` + `QiToolGuard`)、C# / .NET 9 (`P/Invoke`)、Java (`JNI`)** 提供标准打包与零泄漏实测，并提供 **Go (`cgo`)** 源码绑定。
 - **企业规则标准库三件套（`libraries/qi_std`）**：
   - `qi_std.decimal`：受检定点数（scale `0..=12`、五种显式舍入模式、防溢出与除零保护）；
   - `qi_std.pattern`：Thompson NFA 线性时间正则匹配（`O(|states|*|text|)`，防 ReDoS 指数回溯）；
@@ -52,8 +52,9 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 | `crates/qi_host_sdk` | 嵌入式宿主 SDK（可复用编译、内置 `qi_std`、JSON Schema 编解码、多租户签名热切与可观测性、分阶段资源控制、`#![forbid(unsafe_code)]`） |
 | `crates/qi_runtime_capi` | 通用多语言 C ABI 动态/静态库与头文件 `qi_runtime_capi.h`（63-bit 代际句柄隔离，支持编译/制品加载/限额熔断/取消/多租户热切） |
 | `crates/qi_runtime_jni` | 通用 Java JNI 动态库桥接层（零 `unsafe` 块，透传 `qi_runtime_capi::api`） |
-| `sdk/` | 多语言宿主轻量 SDK：`python`（ctypes）、`dotnet`（.NET 9 P/Invoke）、`java`（JDK 8+ JNI）、`go`（cgo 源码） |
-| `examples/` | 端到端旗舰样板：`python_ai_agent_guardrail`（AI Agent 确定性安全护栏）与 `python_crm_cmdb_gateway`（多租户 CRM 算价 & CMDB 变更闸门） |
+| `crates/qi_runtime_napi` | 零外部依赖 Node-API（N-API v6+）原生模块桥接层，直接支持 Node.js 18–24+ / TypeScript |
+| `sdk/` | 多语言宿主标准 SDK：`python`（`pyproject.toml` + `QiToolGuard`）、`node`（`@qi-lang/runtime` + `.d.ts` + `QiToolGuard`）、`dotnet`（.NET 9 NuGet 元数据）、`java`（Maven `pom.xml` + JNI）、`go`（cgo 源码） |
+| `examples/` | 端到端旗舰样板：`python_ai_agent_guardrail`（含 `QiToolGuard` 中间件与审计→`qi replay` 回流）与 `python_crm_cmdb_gateway`（含 HTTP 签名 `.lybc` 拉取与自动健康回滚） |
 | `crates/qi_app_runner` | 能力受限本地应用运行器（Windows NTFS + Unix/macOS POSIX `O_NOFOLLOW`/原子无覆盖发布后端） |
 | `crates/qi_inspection_core` | 巡检记录共享核心：Qi 业务调用编排、严格 JSON 编解码、SQLite 持久化与 v1→v2 迁移引擎（`#![forbid(unsafe_code)]`） |
 | `crates/qi_inspection_desktop` | 巡检记录 Windows 桌面端（`eframe` + `rfd`） |
@@ -83,22 +84,26 @@ Pop-Location
 cargo test --manifest-path ..\lianyi编程语言\Cargo.toml --workspace --offline
 cargo test --workspace -j 2 --offline
 
-# 构建 Release CLI 与多语言 C ABI / JNI 动态库
-cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni --offline
+# 构建 Release CLI 与多语言 C ABI / JNI / N-API 动态库
+cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --offline
 
 # 运行 qi_std 企业规则标准库全部测试（decimal / pattern / datetime / enterprise_rules 等）
 Push-Location libraries\qi_std
 ..\..\target\release\qi.exe test
 Pop-Location
 
-# 多语言宿主 SDK 实测（正常执行 + 死循环/超时熔断 + 零句柄泄漏）
+# 多语言宿主 SDK 实测（正常执行 + 死循环/超时熔断 + 取消 + 零句柄泄漏）
 python sdk\python\test_qi_runtime.py
+node sdk\node\test_qi_runtime.mjs
 dotnet run --project sdk\dotnet\QiRuntime\QiRuntime.csproj
 javac -d sdk\java\out sdk\java\src\dev\qi\runtime\*.java; java -cp sdk\java\out dev.qi.runtime.QiSmokeTest
 
-# 旗舰 Python 样板与 qi replay 黄金单据回归
+# 旗舰样板、HTTP 签名 .lybc 自动回滚、审计回流 replay 与 1 万条压测
 python examples\python_ai_agent_guardrail\demo_guardrail.py
+python examples\python_ai_agent_guardrail\demo_middleware_replay.py
 python examples\python_crm_cmdb_gateway\demo_gateway.py
+python examples\python_crm_cmdb_gateway\demo_http_pull_hotswap.py
+python verification\benchmark_10k_soak.py
 .\target\release\qi.exe replay --source examples/python_crm_cmdb_gateway/tenant_acme_v1.qi --dataset examples/python_crm_cmdb_gateway/golden_crm_quotes.jsonl
 
 # 验证 Unix / macOS local_io 后端编译（通过已安装的 Unix 目标）

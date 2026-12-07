@@ -37,6 +37,15 @@ QiByteBuffer qi_runtime_compile(
 );
 
 /**
+ * Compiles one or more Qi sources directly to portable `.lybc` bytes (returned hex-encoded in JSON).
+ * Enables zero-compile signing and deployment into production multi-tenant registries.
+ */
+QiByteBuffer qi_runtime_compile_to_artifact(
+    const uint8_t *req_json_ptr,
+    size_t req_json_len
+);
+
+/**
  * Loads and verifies a precompiled `.lybc` (v11-v13 typed) rule cartridge.
  * Writes a positive handle into `*program_handle_out` (if non-null) on success.
  */
@@ -100,9 +109,19 @@ int64_t qi_runtime_registry_create(void);
 
 /**
  * Atomically deploys or hot-swaps a tenant rule package into the registry.
- * Request JSON supports `"mode": "sources" | "signed_sources"`.
+ * Request JSON supports `"mode": "sources" | "signed_sources" | "artifact_hex" | "signed_artifact"`.
  */
 QiByteBuffer qi_runtime_registry_deploy(
+    int64_t registry_handle,
+    const uint8_t *req_json_ptr,
+    size_t req_json_len
+);
+
+/**
+ * Configures per-tenant automatic rollback policy when consecutive runtime failures occur.
+ * Request JSON: `{"tenant_id":"...","max_consecutive_failures":2,"rollback_on_limit_exceeded":true,"rollback_on_source_failure":true}`.
+ */
+QiByteBuffer qi_runtime_registry_set_policy(
     int64_t registry_handle,
     const uint8_t *req_json_ptr,
     size_t req_json_len

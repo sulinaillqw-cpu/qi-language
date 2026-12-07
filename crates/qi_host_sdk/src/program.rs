@@ -4,8 +4,9 @@ use crate::schema_json::{decode_value, describe_type, encode_value, JsonSchemaEr
 use crate::services::{json as bounded_json, ServiceError, ServiceLimits};
 use crate::stdlib::{attach_qi_std, StdAttachmentMode};
 use lyi_build::{
-    decode_artifact, CodecAbort, CodecControl, CodecError, CodecLimits, CodecOptions,
-    DecodedProgram,
+    decode_artifact, encode_latest_artifact, ArtifactMemberSpans, ArtifactMetadata,
+    ArtifactSource, ArtifactTypeSpans, CodecAbort, CodecControl, CodecError, CodecLimits,
+    CodecOptions, DecodedProgram,
 };
 use lyi_bytecode::{
     lower_application_for_preparation, lower_typed_program_for_preparation, prepare_application,
@@ -14,8 +15,8 @@ use lyi_bytecode::{
     BytecodeLoweringError, FunctionId, PreparationError, PreparationLimits, TypedLoweringOptions,
     VerifiedProgram,
 };
-use lyi_diagnostics::{Diagnostic, SourceMap, Span};
-use lyi_hir::Type;
+use lyi_diagnostics::{Diagnostic, SourceId, SourceMap, Span};
+use lyi_hir::{schema::RawDeclKind, Type};
 use lyi_vm::{
     run_checked_function_with_lists, CheckedRuntimeErrorKind, CheckedValue, ValueContext,
     ValueError,
@@ -293,7 +294,7 @@ fn default_preparation_limits() -> PreparationLimits {
         max_stack_depth: 4096,
         max_pending_nodes: 100_000,
         max_input_text_bytes: 16 * 1_048_576,
-        max_saved_state_slots: 1_000_000,
+        max_saved_state_slots: 4_000_000,
         max_workspace_bytes: 268_435_456,
         max_work: 100_000_000,
     }
@@ -327,6 +328,80 @@ impl Program {
             }],
             true,
         )
+    }
+
+    /// Serializes this verified typed program into a portable `.lybc` artifact
+    /// ready for Ed25519 signing and zero-compile production hot-swap.
+    pub fn to_artifact_bytes(&self) -> Result<Vec<u8>, HostError> {
+        let codec_limits = default_codec_limits();
+        let schema_limits = default_schema_limits();
+        let list_limits = default_list_schema_limits();
+        let prep_limits = default_preparation_limits();
+        let control = ContinueCodec;
+        let options = CodecOptions {
+            limits: &codec_limits,
+            schema: &schema_limits,
+            lists: &list_limits,
+            preparation: &prep_limits,
+            control: &control,
+        };
+        let unknown = Span::empty(SourceId::new(u32::MAX), 0);
+        let types = self
+            .verified
+            .program()
+            .schema()
+            .map(|schema| {
+                (0..schema.declaration_count())
+                    .map(|index| {
+                        let (_, declaration) = schema
+                            .declaration_at(index)
+                            .expect("validated schema declaration");
+                        let members = match &declaration.kind {
+                            RawDeclKind::Struct(fields) => fields
+                                .iter()
+                                .map(|_| ArtifactMemberSpans {
+                                    span: unknown,
+                                    payloads: Vec::new(),
+                                })
+                                .collect(),
+                            RawDeclKind::Enum(variants) => variants
+                                .iter()
+                                .map(|variant| ArtifactMemberSpans {
+                                    span: unknown,
+                                    payloads: vec![unknown; variant.payloads.len()],
+                                })
+                                .collect(),
+                            RawDeclKind::Function { .. } => Vec::new(),
+                        };
+                        ArtifactTypeSpans {
+                            declaration: unknown,
+                            members,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sources = (0..self.sources.len())
+            .map(|index| {
+                let id = SourceId::new(index as u32);
+                let source = self.sources.source(id).expect("registered source");
+                ArtifactSource {
+                    id,
+                    path: source.name().to_owned(),
+                    utf8_bytes: source.len_bytes() as u32,
+                }
+            })
+            .collect();
+        let metadata = ArtifactMetadata { sources, types };
+        encode_latest_artifact(&self.verified, &metadata, &options).map_err(|error| {
+            make_error(
+                &self.sources,
+                Stage::Prepare,
+                HostErrorKind::Artifact(error),
+                None,
+                OperationUsage::default(),
+            )
+        })
     }
 
     /// Decodes and verifies a precompiled `.lybc` (v11-v13 typed) rule cartridge.
@@ -455,7 +530,7 @@ impl Program {
                 max_stack_depth: 4096,
                 max_pending_nodes: 100_000,
                 max_input_text_bytes: 1_048_576,
-                max_saved_state_slots: 1_000_000,
+                max_saved_state_slots: 4_000_000,
                 max_workspace_bytes: 268_435_456,
                 max_work: 100_000_000,
             },

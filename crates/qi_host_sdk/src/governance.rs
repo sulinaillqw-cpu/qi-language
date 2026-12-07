@@ -33,6 +33,17 @@ pub struct DeploymentInfo {
     pub has_previous: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoRollbackPolicy {
+    /// Number of consecutive qualifying failures before automatically restoring
+    /// the previous rule version (`0` disables auto-rollback).
+    pub max_consecutive_failures: u64,
+    /// Whether `limit_exceeded` (timeout / instruction / memory cap) triggers rollback.
+    pub rollback_on_limit_exceeded: bool,
+    /// Whether `source_failure` (runtime trap / missing function) triggers rollback.
+    pub rollback_on_source_failure: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditEvent {
     pub seq: u64,
@@ -44,6 +55,7 @@ pub struct AuditEvent {
     pub outcome: String,
     pub failure_stage: Option<String>,
     pub failure_code: Option<String>,
+    pub auto_rollback_triggered: Option<String>,
     pub instructions: u64,
     pub execution_work: u64,
     pub value_work: u64,
@@ -130,6 +142,29 @@ fn decode_hex(text: &str, expected_bytes: usize) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+fn decode_hex_any(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() % 2 != 0
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || (b'A'..=b'F').contains(&b))
+    {
+        return Err("invalid hex encoding".into());
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| "invalid hex byte".into()))
+        .collect()
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 pub fn sign_rule_envelope(
     pkcs8_private_key: &[u8],
     tenant_id: &str,
@@ -148,8 +183,24 @@ pub fn sign_rule_envelope(
         signature_hex: String::new(),
     };
     let sig = key.sign(&env.canonical_bytes());
-    env.signature_hex = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    env.signature_hex = encode_hex_lower(sig.as_ref());
     Ok(env)
+}
+
+pub fn sign_artifact_envelope(
+    pkcs8_private_key: &[u8],
+    tenant_id: &str,
+    rule_version: &str,
+    artifact_bytes: &[u8],
+) -> Result<SignedRuleEnvelope, String> {
+    let payload_hex = encode_hex_lower(artifact_bytes);
+    sign_rule_envelope(
+        pkcs8_private_key,
+        tenant_id,
+        rule_version,
+        "artifact_hex",
+        &payload_hex,
+    )
 }
 
 #[derive(Debug)]
@@ -158,6 +209,7 @@ struct ActiveSlot {
     rule_version: String,
     program: Arc<Program>,
     deployed_at_ms: u64,
+    consecutive_failures: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -166,6 +218,8 @@ struct TenantEntry {
     previous: Option<Arc<ActiveSlot>>,
     hot_swaps: u64,
     rollbacks: u64,
+    auto_rollbacks: u64,
+    auto_rollback_policy: AutoRollbackPolicy,
 }
 
 #[derive(Debug, Default)]
@@ -288,6 +342,29 @@ impl MultiTenantRuleRegistry {
         self.deploy_sources(&envelope.tenant_id, &envelope.rule_version, &files, std_mode)
     }
 
+    pub fn deploy_signed_artifact(
+        &self,
+        envelope: &SignedRuleEnvelope,
+        trusted_public_key: &[u8],
+    ) -> Result<DeploymentInfo, RegistryError> {
+        envelope.verify_ed25519(trusted_public_key)?;
+        if envelope.payload_kind != "artifact_hex" {
+            return Err(RegistryError::SignatureRejected(format!(
+                "expected payload_kind `artifact_hex`, got `{}`",
+                envelope.payload_kind
+            )));
+        }
+        let bytes = decode_hex_any(&envelope.payload_utf8)
+            .map_err(RegistryError::SignatureRejected)?;
+        self.deploy_artifact(&envelope.tenant_id, &envelope.rule_version, &bytes)
+    }
+
+    pub fn set_auto_rollback(&self, tenant_id: &str, policy: AutoRollbackPolicy) {
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants.entry(tenant_id.to_owned()).or_default();
+        entry.auto_rollback_policy = policy;
+    }
+
     fn commit_program(
         &self,
         tenant_id: &str,
@@ -301,6 +378,7 @@ impl MultiTenantRuleRegistry {
             rule_version: rule_version.to_owned(),
             program,
             deployed_at_ms: now,
+            consecutive_failures: AtomicU64::new(0),
         });
         {
             let mut counters = self.counters.write().unwrap_or_else(|e| e.into_inner());
@@ -429,13 +507,52 @@ impl MultiTenantRuleRegistry {
         }
     }
 
+    fn maybe_auto_rollback(&self, failing_slot: &Arc<ActiveSlot>, category: &str) -> Option<String> {
+        let policy = {
+            let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
+            tenants.get(&failing_slot.tenant_id)?.auto_rollback_policy
+        };
+        if policy.max_consecutive_failures == 0 {
+            return None;
+        }
+        let qualifies = (category == "limit_exceeded" && policy.rollback_on_limit_exceeded)
+            || (category == "source_failure" && policy.rollback_on_source_failure);
+        if !qualifies {
+            return None;
+        }
+        let streak = failing_slot.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
+        if streak < policy.max_consecutive_failures {
+            return None;
+        }
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants.get_mut(&failing_slot.tenant_id)?;
+        let active_matches = entry
+            .active
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, failing_slot));
+        if !active_matches {
+            return None;
+        }
+        let previous = entry.previous.take()?;
+        previous.consecutive_failures.store(0, Ordering::SeqCst);
+        let restored_version = previous.rule_version.clone();
+        let old = entry.active.replace(previous);
+        if let Some(old_slot) = old {
+            entry.previous = Some(old_slot);
+        }
+        entry.rollbacks += 1;
+        entry.auto_rollbacks += 1;
+        Some(restored_version)
+    }
+
     fn record_success(
         &self,
-        slot: &ActiveSlot,
+        slot: &Arc<ActiveSlot>,
         counters: &TenantCounters,
         function_name: &str,
         inv: &MeasuredInvocation<Value>,
     ) -> AuditEvent {
+        slot.consecutive_failures.store(0, Ordering::Relaxed);
         let instructions = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
         let execution_work = inv.usage.execution.map(|e| e.work).unwrap_or(0);
         let value_work = inv.usage.runtime_values.map(|v| v.work).unwrap_or(0);
@@ -457,6 +574,7 @@ impl MultiTenantRuleRegistry {
             outcome: "ok".into(),
             failure_stage: None,
             failure_code: None,
+            auto_rollback_triggered: None,
             instructions,
             execution_work,
             value_work,
@@ -471,7 +589,7 @@ impl MultiTenantRuleRegistry {
 
     fn record_failure(
         &self,
-        slot: &ActiveSlot,
+        slot: &Arc<ActiveSlot>,
         counters: &TenantCounters,
         function_name: &str,
         error: &HostError,
@@ -498,6 +616,7 @@ impl MultiTenantRuleRegistry {
         counters
             .instructions_total
             .fetch_add(instructions, Ordering::Relaxed);
+        let auto_rollback_triggered = self.maybe_auto_rollback(slot, cat);
         let event = AuditEvent {
             seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
             timestamp_unix_ms: now_unix_ms(),
@@ -508,6 +627,7 @@ impl MultiTenantRuleRegistry {
             outcome: cat.to_owned(),
             failure_stage: Some(format!("{:?}", error.stage).to_lowercase()),
             failure_code: Some(error.code()),
+            auto_rollback_triggered,
             instructions,
             execution_work,
             value_work,
@@ -589,6 +709,15 @@ impl MultiTenantRuleRegistry {
             out.push_str(&format!(
                 "qi_rule_rollbacks_total{{tenant=\"{t}\"}} {}\n",
                 entry.rollbacks
+            ));
+        }
+        out.push_str("# HELP qi_rule_auto_rollbacks_total Health-triggered automatic rollbacks per tenant\n");
+        out.push_str("# TYPE qi_rule_auto_rollbacks_total counter\n");
+        for (tenant, entry) in tenants.iter() {
+            let t = escape_prom_label(tenant);
+            out.push_str(&format!(
+                "qi_rule_auto_rollbacks_total{{tenant=\"{t}\"}} {}\n",
+                entry.auto_rollbacks
             ));
         }
         out

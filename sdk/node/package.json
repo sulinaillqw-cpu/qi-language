@@ -1,0 +1,29 @@
+{
+  "name": "@qi-lang/runtime",
+  "version": "0.3.0",
+  "description": "Deterministic sandboxed Qi business rule & AI guardrail engine for Node.js and TypeScript (zero-dependency N-API native addon)",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node ./test_qi_runtime.mjs"
+  },
+  "keywords": [
+    "qi-lang",
+    "rules-engine",
+    "sandbox",
+    "ai-guardrail",
+    "mcp",
+    "policy-engine"
+  ],
+  "license": "MIT"
+}

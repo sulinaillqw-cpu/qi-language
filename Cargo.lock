@@ -2780,6 +2780,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qi_runtime_napi"
+version = "0.1.0"
+dependencies = [
+ "qi_runtime_capi",
+ "serde_json",
+]
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

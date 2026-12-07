@@ -89,7 +89,7 @@ impl Policy {
                 max_stack_depth: 4096,
                 max_pending_nodes: 100_000,
                 max_input_text_bytes: 16 * 1_048_576,
-                max_saved_state_slots: 1_000_000,
+                max_saved_state_slots: 4_000_000,
                 max_workspace_bytes: 256 * 1_048_576,
                 max_work: 100_000_000,
             },

@@ -2,7 +2,10 @@ use std::{sync::Arc, thread, time::{Duration, Instant}};
 
 use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
-    governance::{sign_rule_envelope, MultiTenantRuleRegistry, RegistryError},
+    governance::{
+        sign_artifact_envelope, sign_rule_envelope, AutoRollbackPolicy, MultiTenantRuleRegistry,
+        RegistryError,
+    },
     services::ServiceLimits,
     OperationLimits, Program, Stage, StdAttachmentMode,
 };
@@ -212,4 +215,109 @@ fn multi_tenant_hot_swap_rollback_ed25519_and_concurrent_drain() {
     assert!(prom.contains("qi_rule_hot_swaps_total{tenant=\"tenant_a\"} 1"));
     assert!(prom.contains("qi_rule_rollbacks_total{tenant=\"tenant_a\"} 1"));
     assert!(!registry.recent_audits(10).is_empty());
+}
+
+#[test]
+fn signed_artifact_zero_compile_hotswap_and_health_auto_rollback() {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let pub_key = keypair.public_key().as_ref().to_vec();
+
+    // Precompile v1 (healthy) and v2 (defective runaway loop) into portable `.lybc` artifacts.
+    let v1_prog = Program::compile(
+        "v1.qi",
+        "fun quote(price: Int) -> Int { return price - price / 10 }\nfun main() {}",
+    )
+    .unwrap();
+    let v1_art = v1_prog.to_artifact_bytes().unwrap();
+
+    let v2_bad_prog = Program::compile(
+        "v2_bad.qi",
+        "fun quote(price: Int) -> Int { let x = price\nwhile true { x = x + 1 }\nreturn x }\nfun main() {}",
+    )
+    .unwrap();
+    let v2_art = v2_bad_prog.to_artifact_bytes().unwrap();
+
+    let env_v1 = sign_artifact_envelope(pkcs8.as_ref(), "erp_eu", "art-v1", &v1_art).unwrap();
+    let env_v2 = sign_artifact_envelope(pkcs8.as_ref(), "erp_eu", "art-v2-bad", &v2_art).unwrap();
+
+    // Tampered binary artifact hex must fail signature verification before decoding.
+    let mut tampered = env_v1.clone();
+    tampered.payload_utf8.replace_range(0..2, "ff");
+    let registry = MultiTenantRuleRegistry::new();
+    assert!(matches!(
+        registry.deploy_signed_artifact(&tampered, &pub_key),
+        Err(RegistryError::SignatureRejected(_))
+    ));
+
+    // Configure automatic health-based rollback after 2 consecutive limit_exceeded/source failures.
+    registry.set_auto_rollback(
+        "erp_eu",
+        AutoRollbackPolicy {
+            max_consecutive_failures: 2,
+            rollback_on_limit_exceeded: true,
+            rollback_on_source_failure: true,
+        },
+    );
+
+    let d1 = registry.deploy_signed_artifact(&env_v1, &pub_key).unwrap();
+    assert_eq!(d1.rule_version, "art-v1");
+    let ok1 = registry
+        .invoke_json(
+            "erp_eu",
+            "quote",
+            b"[200]",
+            &OperationLimits::default(),
+            &ServiceLimits::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok1.invocation.value, 180);
+
+    // Hot-swap defective v2 `.lybc` artifact.
+    let d2 = registry.deploy_signed_artifact(&env_v2, &pub_key).unwrap();
+    assert_eq!(d2.rule_version, "art-v2-bad");
+    assert!(d2.has_previous);
+
+    let mut tight = OperationLimits::default();
+    tight.execution.execution.deadline = Some(Instant::now() + Duration::from_millis(5));
+    tight.execution.execution.max_instructions = 20_000;
+
+    // 1st failure: streak=1 (< threshold 2), remains on art-v2-bad.
+    let f1 = registry
+        .invoke_json("erp_eu", "quote", b"[200]", &tight, &ServiceLimits::default())
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(f1.error.category(), "limit_exceeded");
+    assert_eq!(f1.audit.auto_rollback_triggered, None);
+    assert_eq!(registry.active_info("erp_eu").unwrap().rule_version, "art-v2-bad");
+
+    // 2nd consecutive failure: hits threshold 2 -> automatically restores art-v1!
+    tight.execution.execution.deadline = Some(Instant::now() + Duration::from_millis(5));
+    let f2 = registry
+        .invoke_json("erp_eu", "quote", b"[200]", &tight, &ServiceLimits::default())
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(f2.error.category(), "limit_exceeded");
+    assert_eq!(f2.audit.auto_rollback_triggered.as_deref(), Some("art-v1"));
+    assert_eq!(registry.active_info("erp_eu").unwrap().rule_version, "art-v1");
+
+    // 3rd call succeeds automatically on restored healthy art-v1 with zero human intervention!
+    let recovered = registry
+        .invoke_json(
+            "erp_eu",
+            "quote",
+            b"[200]",
+            &OperationLimits::default(),
+            &ServiceLimits::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.rule_version, "art-v1");
+    assert_eq!(recovered.invocation.value, 180);
+
+    let prom = registry.prometheus_metrics();
+    assert!(prom.contains("qi_rule_auto_rollbacks_total{tenant=\"erp_eu\"} 1"));
+    assert!(prom.contains("qi_rule_rollbacks_total{tenant=\"erp_eu\"} 1"));
 }

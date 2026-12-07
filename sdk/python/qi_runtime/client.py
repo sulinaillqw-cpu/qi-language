@@ -77,6 +77,12 @@ def _load_capi(lib_path: Optional[str] = None) -> ctypes.CDLL:
     ]
     lib.qi_runtime_compile.restype = QiByteBuffer
 
+    lib.qi_runtime_compile_to_artifact.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.qi_runtime_compile_to_artifact.restype = QiByteBuffer
+
     lib.qi_runtime_load_artifact.argtypes = [
         ctypes.c_char_p,
         ctypes.c_size_t,
@@ -132,6 +138,13 @@ def _load_capi(lib_path: Optional[str] = None) -> ctypes.CDLL:
         ctypes.c_size_t,
     ]
     lib.qi_runtime_registry_deploy.restype = QiByteBuffer
+
+    lib.qi_runtime_registry_set_policy.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.qi_runtime_registry_set_policy.restype = QiByteBuffer
 
     lib.qi_runtime_registry_rollback.argtypes = [
         ctypes.c_int64,
@@ -378,6 +391,57 @@ class RuleRegistry:
             raise QiRuntimeError(res)
         return res["deployment"]
 
+    def deploy_artifact(
+        self,
+        tenant_id: str,
+        rule_version: str,
+        artifact_bytes: bytes,
+    ) -> Dict[str, Any]:
+        req = json.dumps({
+            "mode": "artifact_hex",
+            "tenant_id": tenant_id,
+            "rule_version": rule_version,
+            "artifact_hex": artifact_bytes.hex(),
+        }).encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_deploy(self._handle, req, len(req)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return res["deployment"]
+
+    def deploy_signed_artifact(
+        self,
+        envelope: Dict[str, Any],
+        trusted_public_key_hex: str,
+    ) -> Dict[str, Any]:
+        req = json.dumps({
+            "mode": "signed_artifact",
+            "envelope": envelope,
+            "trusted_public_key_hex": trusted_public_key_hex,
+        }).encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_deploy(self._handle, req, len(req)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return res["deployment"]
+
+    def set_auto_rollback(
+        self,
+        tenant_id: str,
+        *,
+        max_consecutive_failures: int = 2,
+        rollback_on_limit_exceeded: bool = True,
+        rollback_on_source_failure: bool = True,
+    ) -> Dict[str, Any]:
+        req = json.dumps({
+            "tenant_id": tenant_id,
+            "max_consecutive_failures": max_consecutive_failures,
+            "rollback_on_limit_exceeded": rollback_on_limit_exceeded,
+            "rollback_on_source_failure": rollback_on_source_failure,
+        }).encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_set_policy(self._handle, req, len(req)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return res
+
     def rollback(self, tenant_id: str) -> Dict[str, Any]:
         t = tenant_id.encode("utf-8")
         res = _take_json(self._lib, self._lib.qi_runtime_registry_rollback(self._handle, t, len(t)))
@@ -473,6 +537,34 @@ class QiRuntime:
         if not res.get("ok") or handle.value <= 0:
             raise QiRuntimeError(res)
         return Program(self._lib, int(handle.value), res)
+
+    def compile_to_artifact(
+        self,
+        source: str,
+        *,
+        name: str = "src/main.qi",
+        include_std: str = "auto",
+    ) -> bytes:
+        req = json.dumps({"name": name, "source": source, "include_std": include_std}).encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_compile_to_artifact(req, len(req)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return bytes.fromhex(res["artifact_hex"])
+
+    def sign_artifact(
+        self,
+        private_pkcs8_hex: str,
+        tenant_id: str,
+        rule_version: str,
+        artifact_bytes: bytes,
+    ) -> Dict[str, Any]:
+        return self.sign_rule(
+            private_pkcs8_hex,
+            tenant_id,
+            rule_version,
+            artifact_bytes.hex(),
+            payload_kind="artifact_hex",
+        )
 
     def load_artifact(self, artifact_bytes: bytes) -> Program:
         handle = ctypes.c_int64(0)

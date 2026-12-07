@@ -15,6 +15,8 @@ enum StateKind {
     Jump
     AnyChar
     Literal(Int)
+    LiteralPair(Int, Int)
+    CharRangeInline(Int, Int)
     CharDigit
     CharWord
     CharSpace
@@ -348,6 +350,36 @@ fun parse_char_class(ctx: CompileCtx) -> ParseStep {
     }
     if !closed {
         return ParseStep(ctx: ctx_fail(ctx, "Unterminated character class [...]"), frag: empty_frag())
+    }
+    let rlen = list_length(ranges)
+    if !negated {
+        if rlen == 1 {
+            let r0 = list_get(ranges, 0)
+            let fast_kind = StateKind::CharRangeInline(r0.lo, r0.hi)
+            if r0.lo == r0.hi {
+                fast_kind = StateKind::Literal(r0.lo)
+            }
+            let emitted = emit_state(set_pos(ctx, p), fast_kind, -1, -1)
+            if !string_is_empty(emitted.ctx.error) {
+                return ParseStep(ctx: emitted.ctx, frag: empty_frag())
+            }
+            let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: emitted.id, slot: 1))
+            return ParseStep(ctx: emitted.ctx, frag: Frag(start: emitted.id, outs: outs))
+        }
+        if rlen == 2 {
+            let r0 = list_get(ranges, 0)
+            let r1 = list_get(ranges, 1)
+            if r0.lo == r0.hi {
+                if r1.lo == r1.hi {
+                    let emitted = emit_state(set_pos(ctx, p), StateKind::LiteralPair(r0.lo, r1.lo), -1, -1)
+                    if !string_is_empty(emitted.ctx.error) {
+                        return ParseStep(ctx: emitted.ctx, frag: empty_frag())
+                    }
+                    let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: emitted.id, slot: 1))
+                    return ParseStep(ctx: emitted.ctx, frag: Frag(start: emitted.id, outs: outs))
+                }
+            }
+        }
     }
     let class_id = list_length(ctx.classes)
     let next_classes = list_append(ctx.classes, CharClassSpec(negated: negated, ranges: ranges))
@@ -824,6 +856,18 @@ fun state_matches_char(pat: Pattern, kind: StateKind, ch: Int) -> Bool {
         StateKind::Literal(expected) => {
             return ch == expected
         }
+        StateKind::LiteralPair(a, b) => {
+            if ch == a {
+                return true
+            }
+            return ch == b
+        }
+        StateKind::CharRangeInline(lo, hi) => {
+            if ch < lo {
+                return false
+            }
+            return ch <= hi
+        }
         StateKind::CharDigit => {
             return is_digit_char(ch)
         }
@@ -854,6 +898,7 @@ fun state_matches_char(pat: Pattern, kind: StateKind, ch: Int) -> Bool {
 struct ClosureState {
     active: List<Int>
     visited: List<Int>
+    matched: Bool
 }
 
 fun add_state_closure(
@@ -866,11 +911,12 @@ fun add_state_closure(
     visited: List<Int>
 ) -> ClosureState {
     if start_id < 0 {
-        return ClosureState(active: active, visited: visited)
+        return ClosureState(active: active, visited: visited, matched: false)
     }
     let work = list_append(List<Int>(), start_id)
     let out_active = active
     let out_visited = visited
+    let found_match = false
     let head = 0
     while head < list_length(work) {
         let sid = list_get(work, head)
@@ -911,12 +957,16 @@ fun add_state_closure(
                     }
                 }
             }
+            StateKind::Match => {
+                found_match = true
+                out_active = list_append(out_active, sid)
+            }
             _ => {
                 out_active = list_append(out_active, sid)
             }
         }
     }
-    return ClosureState(active: out_active, visited: out_visited)
+    return ClosureState(active: out_active, visited: out_visited, matched: found_match)
 }
 
 fun has_accepting(states: List<NfaState>, active: List<Int>) -> Bool {
@@ -960,16 +1010,86 @@ fun push_next_target(
     visited: List<Int>
 ) -> ClosureState {
     let target = list_get(states, target_id)
-    if !is_epsilon_or_anchor(target.kind) {
-        if list_get(visited, target_id) == epoch {
-            return ClosureState(active: active, visited: visited)
+    match target.kind {
+        StateKind::Match => {
+            return ClosureState(active: active, visited: visited, matched: true)
         }
-        return ClosureState(
-            active: list_append(active, target_id),
-            visited: list_set(visited, target_id, epoch)
-        )
+        StateKind::Jump => {
+            return add_state_closure(states, target_id, pos, text_len, epoch, active, visited)
+        }
+        StateKind::Split => {
+            return add_state_closure(states, target_id, pos, text_len, epoch, active, visited)
+        }
+        StateKind::AnchorStart => {
+            return add_state_closure(states, target_id, pos, text_len, epoch, active, visited)
+        }
+        StateKind::AnchorEnd => {
+            return add_state_closure(states, target_id, pos, text_len, epoch, active, visited)
+        }
+        _ => {
+            if list_get(visited, target_id) == epoch {
+                return ClosureState(active: active, visited: visited, matched: false)
+            }
+            return ClosureState(
+                active: list_append(active, target_id),
+                visited: list_set(visited, target_id, epoch),
+                matched: false
+            )
+        }
     }
-    return add_state_closure(states, target_id, pos, text_len, epoch, active, visited)
+}
+
+fun mark_ascii_slot(table: List<Int>, ch: Int, sid: Int) -> List<Int> {
+    if ch < 0 {
+        return table
+    }
+    if ch >= 128 {
+        return table
+    }
+    let cur = list_get(table, ch)
+    if cur == -1 {
+        return list_set(table, ch, sid)
+    }
+    if cur != sid {
+        return list_set(table, ch, -2)
+    }
+    return table
+}
+
+fun build_start_ascii_table(pat: Pattern, start_states: List<Int>) -> List<Int> {
+    let table = List<Int>()
+    for i in 0..128 {
+        table = list_append(table, -1)
+    }
+    for i in 0..list_length(start_states) {
+        let sid = list_get(start_states, i)
+        let st = list_get(pat.states, sid)
+        match st.kind {
+            StateKind::Literal(c) => {
+                table = mark_ascii_slot(table, c, sid)
+            }
+            StateKind::LiteralPair(a, b) => {
+                table = mark_ascii_slot(mark_ascii_slot(table, a, sid), b, sid)
+            }
+            StateKind::CharRangeInline(lo, hi) => {
+                let s = lo
+                if s < 0 { s = 0 }
+                let e = hi
+                if e > 127 { e = 127 }
+                for c in s..e + 1 {
+                    table = mark_ascii_slot(table, c, sid)
+                }
+            }
+            _ => {
+                for c in 0..128 {
+                    if state_matches_char(pat, st.kind, c) {
+                        table = mark_ascii_slot(table, c, sid)
+                    }
+                }
+            }
+        }
+    }
+    return table
 }
 
 fun full_match(pat: Pattern, text: String) -> Bool {
@@ -980,62 +1100,168 @@ fun full_match(pat: Pattern, text: String) -> Bool {
     let init = add_state_closure(pat.states, pat.start, 0, text_len, epoch, List<Int>(), visited)
     let active = init.active
     visited = init.visited
+    let last_matched = init.matched
     for pos in 0..text_len {
-        if list_length(active) == 0 {
+        let alen = list_length(active)
+        if alen == 0 {
             return false
         }
         let ch = string_char_at(text, pos)
         epoch = epoch + 1
         let next_active = List<Int>()
-        for i in 0..list_length(active) {
+        let step_matched = false
+        for i in 0..alen {
             let st = list_get(pat.states, list_get(active, i))
             if st.out1 >= 0 {
                 if state_matches_char(pat, st.kind, ch) {
                     let stepped = push_next_target(pat.states, st.out1, pos + 1, text_len, epoch, next_active, visited)
                     next_active = stepped.active
                     visited = stepped.visited
+                    if stepped.matched {
+                        step_matched = true
+                    }
                 }
             }
         }
         active = next_active
+        last_matched = step_matched
     }
-    return has_accepting(pat.states, active)
+    return last_matched
+}
+
+fun step_state_list(
+    pat: Pattern,
+    ids: List<Int>,
+    ch: Int,
+    next_pos: Int,
+    text_len: Int,
+    epoch: Int,
+    out_active: List<Int>,
+    visited: List<Int>
+) -> ClosureState {
+    let acc = out_active
+    let vis = visited
+    for i in 0..list_length(ids) {
+        let st = list_get(pat.states, list_get(ids, i))
+        if st.out1 >= 0 {
+            if state_matches_char(pat, st.kind, ch) {
+                let stepped = push_next_target(pat.states, st.out1, next_pos, text_len, epoch, acc, vis)
+                if stepped.matched {
+                    return stepped
+                }
+                acc = stepped.active
+                vis = stepped.visited
+            }
+        }
+    }
+    return ClosureState(active: acc, visited: vis, matched: false)
+}
+
+fun step_start_candidates(
+    pat: Pattern,
+    start_mid: List<Int>,
+    start_ascii: List<Int>,
+    use_ascii: Bool,
+    ch: Int,
+    next_pos: Int,
+    text_len: Int,
+    epoch: Int,
+    out_active: List<Int>,
+    visited: List<Int>
+) -> ClosureState {
+    if use_ascii {
+        if ch < 128 {
+            let slot = list_get(start_ascii, ch)
+            if slot == -1 {
+                return ClosureState(active: out_active, visited: visited, matched: false)
+            }
+            if slot >= 0 {
+                let sst = list_get(pat.states, slot)
+                if sst.out1 >= 0 {
+                    return push_next_target(pat.states, sst.out1, next_pos, text_len, epoch, out_active, visited)
+                }
+                return ClosureState(active: out_active, visited: visited, matched: false)
+            }
+        }
+    }
+    return step_state_list(pat, start_mid, ch, next_pos, text_len, epoch, out_active, visited)
 }
 
 // Single-pass Thompson NFA search: O(|states| * |text|) worst-case time, immune to ReDoS.
+// Precomputes interior start closure + ASCII start dispatch table to skip non-matching runs in O(1).
 fun is_match(pat: Pattern, text: String) -> Bool {
     let nstates = list_length(pat.states)
     let text_len = string_length(text)
     let visited = init_visited(nstates)
-    let epoch = 1
-    let init = add_state_closure(pat.states, pat.start, 0, text_len, epoch, List<Int>(), visited)
-    let active = init.active
-    visited = init.visited
-    if has_accepting(pat.states, active) {
+    let init0 = add_state_closure(pat.states, pat.start, 0, text_len, 1, List<Int>(), visited)
+    if init0.matched {
         return true
     }
+    if text_len == 0 {
+        return false
+    }
+    let mid_init = add_state_closure(pat.states, pat.start, 1, text_len + 2, 2, List<Int>(), init0.visited)
+    if mid_init.matched {
+        return true
+    }
+    let start_mid = mid_init.active
+    let start_mid_len = list_length(start_mid)
+    visited = mid_init.visited
+    let epoch = 2
+
+    let use_ascii = false
+    let start_ascii = List<Int>()
+    if text_len >= 24 {
+        if start_mid_len > 0 {
+            if start_mid_len <= 24 {
+                use_ascii = true
+                start_ascii = build_start_ascii_table(pat, start_mid)
+            }
+        }
+    }
+
+    let partial = init0.active
     for pos in 0..text_len {
         let ch = string_char_at(text, pos)
-        epoch = epoch + 1
-        let next_active = List<Int>()
-        for i in 0..list_length(active) {
-            let st = list_get(pat.states, list_get(active, i))
-            if st.out1 >= 0 {
-                if state_matches_char(pat, st.kind, ch) {
-                    let stepped = push_next_target(pat.states, st.out1, pos + 1, text_len, epoch, next_active, visited)
-                    next_active = stepped.active
-                    visited = stepped.visited
+        let plen = list_length(partial)
+
+        if pos > 0 {
+            if plen == 0 {
+                if start_mid_len == 0 {
+                    return false
+                }
+                if use_ascii {
+                    if ch < 128 {
+                        if list_get(start_ascii, ch) == -1 {
+                            continue
+                        }
+                    }
                 }
             }
         }
-        let seeded = push_next_target(pat.states, pat.start, pos + 1, text_len, epoch, next_active, visited)
-        active = seeded.active
-        visited = seeded.visited
-        if has_accepting(pat.states, active) {
+
+        epoch = epoch + 1
+        let stepped = step_state_list(pat, partial, ch, pos + 1, text_len, epoch, List<Int>(), visited)
+        if stepped.matched {
             return true
         }
+        partial = stepped.active
+        visited = stepped.visited
+
+        if pos > 0 {
+            if start_mid_len > 0 {
+                let seeded = step_start_candidates(pat, start_mid, start_ascii, use_ascii, ch, pos + 1, text_len, epoch, partial, visited)
+                if seeded.matched {
+                    return true
+                }
+                partial = seeded.active
+                visited = seeded.visited
+            }
+        }
     }
-    return false
+
+    let end_check = add_state_closure(pat.states, pat.start, text_len, text_len, epoch + 1, List<Int>(), visited)
+    return end_check.matched
 }
 
 fun slice_text(value: String, start: Int, end: Int) -> String {

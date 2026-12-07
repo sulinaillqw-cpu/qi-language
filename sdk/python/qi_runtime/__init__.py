@@ -8,6 +8,7 @@ from .client import (
     RuleRegistry,
     live_handle_count,
 )
+from .guardrail import QiToolGuard, ToolBlockedError
 
 __all__ = [
     "BoundFunction",
@@ -16,6 +17,8 @@ __all__ = [
     "QiInvocationError",
     "QiRuntime",
     "QiRuntimeError",
+    "QiToolGuard",
     "RuleRegistry",
+    "ToolBlockedError",
     "live_handle_count",
 ]

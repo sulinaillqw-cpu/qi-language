@@ -15,7 +15,7 @@ use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
     governance::{
         format_host_error_json, format_invocation_success_json, sign_rule_envelope,
-        MultiTenantRuleRegistry, SignedRuleEnvelope,
+        AutoRollbackPolicy, MultiTenantRuleRegistry, SignedRuleEnvelope,
     },
     schema_json::describe_type,
     services::ServiceLimits,
@@ -372,6 +372,45 @@ pub mod api {
         ))
     }
 
+    pub fn compile_to_artifact_json(req_bytes: &[u8]) -> Value {
+        if req_bytes.len() > MAX_REQUEST_JSON_BYTES {
+            return json!({"ok": false, "outcome": "invalid_input", "stage": "compile", "code": "InputTooLarge", "message": "compile request exceeds byte limit"});
+        }
+        let req: CompileRequest = match serde_json::from_slice(req_bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                return json!({"ok": false, "outcome": "invalid_input", "stage": "compile", "code": "InvalidJson", "message": e.to_string()})
+            }
+        };
+        let std_mode = match parse_std_mode(req.include_std.as_deref()) {
+            Ok(m) => m,
+            Err(msg) => {
+                return json!({"ok": false, "outcome": "invalid_input", "stage": "compile", "code": "InvalidStdMode", "message": msg})
+            }
+        };
+        let files = match build_sources(&req) {
+            Ok(f) => f,
+            Err(msg) => {
+                return json!({"ok": false, "outcome": "invalid_input", "stage": "compile", "code": "InvalidRequest", "message": msg})
+            }
+        };
+        let program = match Program::compile_with_std(&files, std_mode) {
+            Ok(p) => p,
+            Err(err) => return format_host_error_json(&err, None),
+        };
+        let bytes = match program.to_artifact_bytes() {
+            Ok(b) => b,
+            Err(err) => return format_host_error_json(&err, Some(program.source_map())),
+        };
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        json!({
+            "ok": true,
+            "program_sha256": program.sha256(),
+            "byte_len": bytes.len(),
+            "artifact_hex": hex,
+        })
+    }
+
     pub fn load_artifact_bytes(artifact: &[u8]) -> Result<(i64, Value), Value> {
         if artifact.len() > MAX_ARTIFACT_BYTES {
             return Err(json!({"ok": false, "outcome": "invalid_input", "stage": "prepare", "code": "ArtifactTooLarge", "message": "artifact exceeds 32 MiB limit"}));
@@ -540,6 +579,39 @@ pub mod api {
         };
         let mode = req.get("mode").and_then(Value::as_str).unwrap_or("sources");
         let deploy_res = match mode {
+            "signed_artifact" => {
+                let envelope: SignedRuleEnvelope = match serde_json::from_value(req["envelope"].clone()) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "InvalidEnvelope", "message": e.to_string()})
+                    }
+                };
+                let pub_hex = req["trusted_public_key_hex"].as_str().unwrap_or("");
+                let pub_bytes = match decode_hex_bytes(pub_hex, 32) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "InvalidPublicKey", "message": msg})
+                    }
+                };
+                reg.deploy_signed_artifact(&envelope, &pub_bytes)
+            }
+            "artifact_hex" => {
+                let tenant = match req["tenant_id"].as_str() {
+                    Some(t) if !t.is_empty() => t,
+                    _ => return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "MissingTenant", "message": "missing tenant_id"}),
+                };
+                let version = req["rule_version"].as_str().unwrap_or("v1");
+                let Some(hex) = req.get("artifact_hex").and_then(Value::as_str) else {
+                    return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "MissingArtifact", "message": "missing artifact_hex"});
+                };
+                let bytes = match decode_hex_unbounded(hex, MAX_ARTIFACT_BYTES) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        return json!({"ok": false, "outcome": "invalid_input", "stage": "deploy", "code": "InvalidArtifactHex", "message": msg})
+                    }
+                };
+                reg.deploy_artifact(tenant, version, &bytes)
+            }
             "signed_sources" => {
                 let envelope: SignedRuleEnvelope = match serde_json::from_value(req["envelope"].clone()) {
                     Ok(e) => e,
@@ -589,6 +661,40 @@ pub mod api {
             Ok(info) => json!({"ok": true, "deployment": info}),
             Err(err) => json!({"ok": false, "outcome": "deploy_rejected", "stage": "deploy", "code": "DeployRejected", "message": err.to_string()}),
         }
+    }
+
+    pub fn registry_set_policy(reg_handle: i64, req_bytes: &[u8]) -> Value {
+        let reg = match state().registries.get(reg_handle) {
+            Ok(r) => r,
+            Err(msg) => {
+                return json!({"ok": false, "outcome": "invalid_handle", "stage": "policy", "code": "InvalidRegistryHandle", "message": msg})
+            }
+        };
+        let req: Value = match serde_json::from_slice(req_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                return json!({"ok": false, "outcome": "invalid_input", "stage": "policy", "code": "InvalidJson", "message": e.to_string()})
+            }
+        };
+        let Some(tenant) = req.get("tenant_id").and_then(Value::as_str) else {
+            return json!({"ok": false, "outcome": "invalid_input", "stage": "policy", "code": "MissingTenant", "message": "missing tenant_id"});
+        };
+        let policy = AutoRollbackPolicy {
+            max_consecutive_failures: req
+                .get("max_consecutive_failures")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            rollback_on_limit_exceeded: req
+                .get("rollback_on_limit_exceeded")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            rollback_on_source_failure: req
+                .get("rollback_on_source_failure")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        };
+        reg.set_auto_rollback(tenant, policy);
+        json!({"ok": true, "tenant_id": tenant, "auto_rollback": policy})
     }
 
     pub fn registry_rollback(reg_handle: i64, tenant_id: &str) -> Value {
@@ -727,6 +833,16 @@ pub mod api {
 fn decode_hex_flexible(text: &str) -> Result<Vec<u8>, String> {
     if text.len() % 2 != 0 || text.is_empty() || text.len() > 8192 {
         return Err("invalid hex length".into());
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| "invalid hex".into()))
+        .collect()
+}
+
+fn decode_hex_unbounded(text: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if text.len() % 2 != 0 || text.is_empty() || text.len() / 2 > max_bytes {
+        return Err("invalid hex byte length".into());
     }
     (0..text.len())
         .step_by(2)
@@ -1016,6 +1132,41 @@ pub extern "C" fn qi_runtime_registry_free(registry_handle: i64) -> i32 {
         }
     }))
     .unwrap_or(2)
+}
+
+/// # Safety
+/// `req_json_ptr` must be valid for `req_json_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_compile_to_artifact(
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+) -> QiByteBuffer {
+    let result = catch_unwind(AssertUnwindSafe(|| -> QiByteBuffer {
+        let bytes = match read_slice(req_json_ptr, req_json_len, MAX_REQUEST_JSON_BYTES) {
+            Ok(b) => b,
+            Err(msg) => return QiByteBuffer::error_json("invalid_input", "compile", "BadInput", msg),
+        };
+        QiByteBuffer::json_value(&api::compile_to_artifact_json(bytes))
+    }));
+    result.unwrap_or_else(|_| QiByteBuffer::error_json("panic", "compile", "Panic", "panic in qi_runtime_compile_to_artifact"))
+}
+
+/// # Safety
+/// `req_json_ptr` must be valid for `req_json_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_registry_set_policy(
+    registry_handle: i64,
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+) -> QiByteBuffer {
+    let result = catch_unwind(AssertUnwindSafe(|| -> QiByteBuffer {
+        let req = match read_slice(req_json_ptr, req_json_len, MAX_REQUEST_JSON_BYTES) {
+            Ok(b) => b,
+            Err(msg) => return QiByteBuffer::error_json("invalid_input", "policy", "BadInput", msg),
+        };
+        QiByteBuffer::json_value(&api::registry_set_policy(registry_handle, req))
+    }));
+    result.unwrap_or_else(|_| QiByteBuffer::error_json("panic", "policy", "Panic", "panic in qi_runtime_registry_set_policy"))
 }
 
 #[no_mangle]
