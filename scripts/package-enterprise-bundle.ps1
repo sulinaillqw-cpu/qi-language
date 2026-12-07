@@ -6,17 +6,21 @@ a deterministic `SHA256SUMS.txt` manifest and zip archive.
 #>
 param(
     [string]$Version = "0.4.0-preview",
+    [switch]$Offline,
     [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$env:PATH = "C:\Users\Xiao Lin\.cargo\bin;" + $env:PATH
+if (Test-Path "C:\Users\Xiao Lin\.cargo\bin") {
+    $env:PATH = "C:\Users\Xiao Lin\.cargo\bin;" + $env:PATH
+}
+$CargoMode = if ($Offline) { "--offline" } else { "--locked" }
 
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
     try {
-        cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --offline
+        cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi $CargoMode
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally {
         Pop-Location

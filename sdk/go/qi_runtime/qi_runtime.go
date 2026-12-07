@@ -4,8 +4,8 @@
 package qi_runtime
 
 /*
-#cgo CFLAGS: -I../../../crates/qi_runtime_capi/include
-#cgo LDFLAGS: -L../../../target/release -L../../../target/debug -lqi_runtime_capi
+#cgo CFLAGS: -I${SRCDIR}/../../../crates/qi_runtime_capi/include
+#cgo LDFLAGS: -L${SRCDIR}/../../../target/release -L${SRCDIR}/../../../target/debug -lqi_runtime_capi
 #include <stdlib.h>
 #include "qi_runtime_capi.h"
 */

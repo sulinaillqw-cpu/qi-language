@@ -6,13 +6,17 @@ flagship enterprise demos + MCP Guardrail Proxy + 10k replay / 40k soak benchmar
 #>
 param(
     [string]$OutputDirectory = "",
+    [switch]$Offline,
     [switch]$SkipRustWorkspaceTests,
     [switch]$SkipSoakBenchmark
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$env:PATH = "C:\Users\Xiao Lin\.cargo\bin;" + $env:PATH
+if (Test-Path "C:\Users\Xiao Lin\.cargo\bin") {
+    $env:PATH = "C:\Users\Xiao Lin\.cargo\bin;" + $env:PATH
+}
+$CargoMode = if ($Offline) { "--offline" } else { "--locked" }
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = Join-Path $RepoRoot "target\verification\enterprise-suite"
@@ -47,6 +51,10 @@ function Invoke-GateStep {
     $status = if ($ok) { "PASS" } else { "FAIL (exit $exitCode)" }
     $color = if ($ok) { "Green" } else { "Red" }
     Write-Host "    $status ($([math]::Round($sw.Elapsed.TotalSeconds, 2))s) -> $logFile" -ForegroundColor $color
+    if (-not $ok -and (Test-Path $logFile)) {
+        Write-Host "    --- tail of $logFile ---" -ForegroundColor DarkYellow
+        Get-Content -Path $logFile -Tail 35 | ForEach-Object { Write-Host "    $_" }
+    }
     $Results.Add([PSCustomObject]@{
         name        = $Name
         passed      = $ok
@@ -60,12 +68,12 @@ Push-Location $RepoRoot
 try {
     if (-not $SkipRustWorkspaceTests) {
         Invoke-GateStep "rust_workspace_tests" {
-            cargo test --workspace -j 2 --offline
+            cargo test --workspace -j 2 $CargoMode
         }
     }
 
     Invoke-GateStep "rust_release_builds" {
-        cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --offline
+        cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi $CargoMode
     }
 
     Invoke-GateStep "qi_std_tests" {

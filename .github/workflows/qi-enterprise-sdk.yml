@@ -38,6 +38,14 @@ jobs:
         run: |
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
           rustup default $env:RUSTUP_TOOLCHAIN
+      - name: Print runner toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          python --version
+          node -v
+          dotnet --list-sdks
+          javac -version
       - name: Run 14-stage enterprise verification suite
         run: |
           & "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/scripts/verify-enterprise-suite.ps1" -OutputDirectory "$env:GITHUB_WORKSPACE/$env:CI_SOURCE_PREFIX/qi/target/verification/enterprise-suite"
@@ -77,7 +85,7 @@ jobs:
       - name: Build release CLI and native libraries (.so)
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |
-          cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --offline
+          cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --locked
       - name: Verify qi_std, Python, Node N-API, Java JNI, Go cgo, MCP Proxy, and VS Code tests
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |
@@ -118,7 +126,8 @@ jobs:
       - name: Build release CLI and native libraries (.dylib)
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |
-          cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --offline
+          cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --locked
+          install_name_tool -id @rpath/libqi_runtime_capi.dylib target/release/libqi_runtime_capi.dylib
       - name: Verify qi_std, Python, Node N-API, Go cgo, and MCP Proxy
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |

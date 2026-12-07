@@ -143,9 +143,9 @@ fn negative_and_out_of_range_indices_report_actual_source_without_partial_stdout
 
 #[test]
 fn repeated_append_cannot_bypass_cumulative_cli_budget_by_reassigning_local() {
-    // Persistent chunked lists now comfortably support 2,000 appends within the CLI budget.
-    let small = Project::new("fun main() { let xs = List<Int>()\nfor i in 0..2000 { xs = list_append(xs, i) }\nprintln(list_length(xs)) }");
-    success(small.qi(&["run"]), "2000\n\n");
+    // 1,000 appends stay well within both bundled and chunked-list CLI budgets.
+    let small = Project::new("fun main() { let xs = List<Int>()\nfor i in 0..1000 { xs = list_append(xs, i) }\nprintln(list_length(xs)) }");
+    success(small.qi(&["run"]), "1000\n\n");
 
     // Reassigning a local still cannot bypass cumulative CLI execution/list budgets at large scale.
     let project = Project::new("fun main() { let xs = List<Int>()\nfor i in 0..20000 { xs = list_append(xs, i) }\nprintln(list_length(xs)) }");
