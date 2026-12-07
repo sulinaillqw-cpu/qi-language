@@ -172,9 +172,10 @@ $Receipt = [PSCustomObject]@{
     repo_root     = $RepoRoot
     all_passed    = $AllPassed
     unverified_on_this_host = @(
-        "Go cgo SDK (go toolchain not installed on host)",
-        "Physical ARM64 / 16 KiB Android device",
-        "macOS / iOS Xcode XCFramework runtime"
+        "Go cgo SDK & Go HTTP gateway (verified in Ubuntu x64 and macOS arm64 GitHub CI)",
+        "macOS Swift/XCFramework bridge (verified in macOS arm64 GitHub CI)",
+        "Physical ARM64 / 16 KiB Android hardware device",
+        "Physical iOS hardware device"
     )
     steps         = $Results
 }

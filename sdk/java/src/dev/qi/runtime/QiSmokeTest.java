@@ -149,6 +149,28 @@ public final class QiSmokeTest {
             if (reg.recentAudits(10).isEmpty()) {
                 throw new AssertionError("Expected non-empty audit events");
             }
+
+            // Shadow Dual-Run parity over JNI: deploy v2 shadow, verify diff, promote atomically
+            reg.deployShadow("bank-java", "lybc-v2-shadow",
+                "fun quote(price: String, qty: Int) -> String { return \"55.00\" }\nfun main() {}", "none");
+            reg.setShadowConfig("bank-java", 100, 100000L, 100L);
+            Map<String, Object> shCall = reg.invoke("bank-java", "quote", Arrays.asList("19.99", 3L), 250L, 500000L, null);
+            if (!"59.97".equals(shCall.get("value"))) {
+                throw new AssertionError("Shadow run altered active result: " + shCall);
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> shMeta = (Map<String, Object>) shCall.get("shadow");
+            if (shMeta == null || Boolean.TRUE.equals(shMeta.get("matched")) || !"55.00".equals(shMeta.get("shadow_value"))) {
+                throw new AssertionError("Unexpected JNI shadow diff: " + shMeta);
+            }
+            if (reg.recentShadowDiffs(10).isEmpty()) {
+                throw new AssertionError("Expected JNI shadow diff record");
+            }
+            reg.promoteShadow("bank-java");
+            Map<String, Object> promoted = reg.invoke("bank-java", "quote", Arrays.asList("19.99", 3L), 250L, 500000L, null);
+            if (!"55.00".equals(promoted.get("value"))) {
+                throw new AssertionError("Promote shadow failed over JNI: " + promoted);
+            }
         }
 
         long finalHandles = rt.liveHandleCount();

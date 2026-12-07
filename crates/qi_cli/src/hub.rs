@@ -9,18 +9,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
     governance::{
         format_host_error_json, format_invocation_success_json, AutoRollbackPolicy,
         MultiTenantRuleRegistry, ShadowConfig, SignedRuleEnvelope,
     },
     services::ServiceLimits,
-    OperationLimits, StdAttachmentMode,
+    OperationLimits, Program, StdAttachmentMode,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -29,6 +32,7 @@ use crate::CliError;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 16;
 
 #[derive(Default)]
 struct TenantEnvelopes {
@@ -40,22 +44,41 @@ struct TenantEnvelopes {
 struct HubState {
     registry: MultiTenantRuleRegistry,
     trusted_public_key: Vec<u8>,
+    admin_token: Option<String>,
     storage_dir: Option<PathBuf>,
     envelopes: RwLock<BTreeMap<String, TenantEnvelopes>>,
     revoked_sha256: RwLock<BTreeSet<String>>,
 }
 
 impl HubState {
-    fn new(trusted_public_key: Vec<u8>, storage_dir: Option<PathBuf>) -> Result<Self, CliError> {
+    fn new(
+        trusted_public_key: Vec<u8>,
+        storage_dir: Option<PathBuf>,
+        admin_token: Option<String>,
+    ) -> Result<Self, CliError> {
         let state = Self {
             registry: MultiTenantRuleRegistry::new(),
             trusted_public_key,
+            admin_token,
             storage_dir,
             envelopes: RwLock::new(BTreeMap::new()),
             revoked_sha256: RwLock::new(BTreeSet::new()),
         };
         state.load_from_disk()?;
         Ok(state)
+    }
+
+    fn is_admin_authorized(&self, authorization_header: Option<&str>) -> bool {
+        let Some(expected) = &self.admin_token else {
+            return true;
+        };
+        let Some(header) = authorization_header else {
+            return false;
+        };
+        let Some(provided) = header.strip_prefix("Bearer ") else {
+            return false;
+        };
+        constant_time_eq(provided.as_bytes(), expected.as_bytes())
     }
 
     fn load_from_disk(&self) -> Result<(), CliError> {
@@ -165,44 +188,42 @@ impl HubState {
         }
 
         let is_shadow = slot == "shadow";
-        let dep = match (envelope.payload_kind.as_str(), is_shadow) {
-            ("artifact_hex", false) => self
-                .registry
-                .deploy_signed_artifact(&envelope, &self.trusted_public_key),
-            ("artifact_hex", true) => self
-                .registry
-                .deploy_shadow_signed_artifact(&envelope, &self.trusted_public_key),
-            ("sources", false) => self.registry.deploy_signed_sources(
-                &envelope,
-                &self.trusted_public_key,
-                StdAttachmentMode::Auto,
-            ),
-            ("sources", true) => self.registry.deploy_shadow_signed_sources(
-                &envelope,
-                &self.trusted_public_key,
-                StdAttachmentMode::Auto,
-            ),
-            (other, _) => {
+        let program = match envelope.payload_kind.as_str() {
+            "artifact_hex" => {
+                let bytes = decode_hex_bytes_any(&envelope.payload_utf8)
+                    .map_err(|e| (400, format!("invalid artifact hex: {e}")))?;
+                Program::from_artifact_bytes(&bytes).map_err(|e| (400, e.describe(None)))?
+            }
+            "sources" => {
+                let files = parse_envelope_source_files(&envelope.payload_utf8)
+                    .map_err(|e| (400, e))?;
+                Program::compile_with_std(&files, StdAttachmentMode::Auto)
+                    .map_err(|e| (400, e.describe(None)))?
+            }
+            other => {
                 return Err((
                     400,
                     format!("unsupported envelope payload_kind `{other}`"),
                 ));
             }
-        }
-        .map_err(|e| (400, e.to_string()))?;
+        };
 
+        // Check bundle_sha256 revocation BEFORE committing to registry so a
+        // first-time tenant deploy of a revoked bundle can NEVER enter memory.
         {
             let revoked = self.revoked_sha256.read().unwrap_or_else(|e| e.into_inner());
-            if revoked.contains(&dep.bundle_sha256) {
-                // Undo immediately if bundle digest itself was revoked.
-                if is_shadow {
-                    let _ = self.registry.clear_shadow(&envelope.tenant_id);
-                } else {
-                    let _ = self.registry.rollback(&envelope.tenant_id);
-                }
+            if revoked.contains(program.sha256()) {
                 return Err((403, "bundle_sha256 has been revoked".into()));
             }
         }
+
+        let dep = if is_shadow {
+            self.registry
+                .deploy_shadow_program(&envelope.tenant_id, &envelope.rule_version, program)
+        } else {
+            self.registry
+                .deploy_program(&envelope.tenant_id, &envelope.rule_version, program)
+        };
 
         let tenant_id = envelope.tenant_id.clone();
         {
@@ -242,6 +263,55 @@ fn write_or_remove(path: &Path, env: Option<&SignedRuleEnvelope>) -> Result<(), 
             }
             Ok(())
         }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn decode_hex_bytes_any(text: &str) -> Result<Vec<u8>, String> {
+    let trimmed = text.trim();
+    if trimmed.len() % 2 != 0
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("invalid hex encoding".into());
+    }
+    (0..trimmed.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&trimmed[i..i + 2], 16).map_err(|_| "invalid hex byte".into()))
+        .collect()
+}
+
+fn parse_envelope_source_files(payload_utf8: &str) -> Result<Vec<QiSourceFile>, String> {
+    if let Ok(parsed) = serde_json::from_str::<Vec<Value>>(payload_utf8) {
+        parsed
+            .into_iter()
+            .map(|item| {
+                Ok(QiSourceFile {
+                    name: item["name"]
+                        .as_str()
+                        .ok_or_else(|| "missing source name".to_owned())?
+                        .to_owned(),
+                    text: item["text"]
+                        .as_str()
+                        .ok_or_else(|| "missing source text".to_owned())?
+                        .to_owned(),
+                })
+            })
+            .collect()
+    } else {
+        Ok(vec![QiSourceFile {
+            name: "src/main.qi".into(),
+            text: payload_utf8.to_owned(),
+        }])
     }
 }
 
@@ -306,6 +376,9 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
     let mut pub_spec: Option<String> = None;
     let mut storage_dir: Option<PathBuf> = None;
     let mut max_requests: Option<usize> = None;
+    let mut admin_token: Option<String> = std::env::var("QI_HUB_ADMIN_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
 
     let mut i = 0;
     while i < args.len() {
@@ -333,6 +406,16 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
                     CliError::Usage("`qi hub serve --dir` requires a directory".into())
                 })?));
             }
+            "--admin-token" => {
+                i += 1;
+                let tok = args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi hub serve --admin-token` requires SECRET".into())
+                })?;
+                if tok.is_empty() {
+                    return Err(CliError::Usage("`--admin-token` must not be empty".into()));
+                }
+                admin_token = Some(tok.clone());
+            }
             "--max-requests" => {
                 i += 1;
                 let text = args.get(i).ok_or_else(|| {
@@ -354,7 +437,6 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
     let pub_spec = pub_spec
         .ok_or_else(|| CliError::Usage("`qi hub serve` requires `--public-key <FILE|HEX>`".into()))?;
     let pub_key = decode_hex_key(&pub_spec)?;
-    let state = Arc::new(HubState::new(pub_key, storage_dir)?);
 
     let listener = TcpListener::bind(&bind).map_err(|e| {
         CliError::InvalidProject(format!("cannot bind qi hub on `{bind}`: {e}"))
@@ -362,10 +444,19 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
     let actual_addr = listener
         .local_addr()
         .map_err(|e| CliError::InvalidProject(format!("cannot read bound address: {e}")))?;
+    if !is_loopback_addr(actual_addr) && admin_token.is_none() {
+        return Err(CliError::Usage(
+            "binding `qi hub serve` to a non-loopback address requires `--admin-token <SECRET>` (or `QI_HUB_ADMIN_TOKEN`)".into(),
+        ));
+    }
+
+    let state = Arc::new(HubState::new(pub_key, storage_dir, admin_token)?);
 
     println!("QI_HUB_LISTENING http://{actual_addr}");
     let _ = std::io::stdout().flush();
 
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
     let mut handled: usize = 0;
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -374,7 +465,23 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        handle_connection(&mut stream, &state);
+        let prev = active_conns.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_CONCURRENT_CONNS {
+            active_conns.fetch_sub(1, Ordering::SeqCst);
+            let body = json!({"ok": false, "error": "server busy: too many concurrent connections"}).to_string();
+            write_http_response(&mut stream, 503, "application/json; charset=utf-8", body.as_bytes());
+            continue;
+        }
+        let state_cl = Arc::clone(&state);
+        let active_cl = Arc::clone(&active_conns);
+        let jh = thread::spawn(move || {
+            handle_connection(&mut stream, &state_cl);
+            active_cl.fetch_sub(1, Ordering::SeqCst);
+        });
+        handles.push(jh);
+        if handles.len() > MAX_CONCURRENT_CONNS * 4 {
+            handles.retain(|h| !h.is_finished());
+        }
         handled += 1;
         if let Some(limit) = max_requests {
             if handled >= limit {
@@ -382,14 +489,22 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
             }
         }
     }
+    for jh in handles {
+        let _ = jh.join();
+    }
 
     Ok(format!("qi hub served {handled} request(s) on http://{actual_addr}"))
+}
+
+fn is_loopback_addr(addr: SocketAddr) -> bool {
+    addr.ip().is_loopback()
 }
 
 struct HttpRequest {
     method: String,
     path: String,
     query: String,
+    authorization: Option<String>,
     body: Vec<u8>,
 }
 
@@ -415,6 +530,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
 
     let mut header_bytes = request_line.len();
     let mut content_length: usize = 0;
+    let mut authorization: Option<String> = None;
     loop {
         let mut line = String::new();
         let bytes = reader
@@ -428,7 +544,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
             break;
         }
         if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
+            let trimmed_name = name.trim();
+            if trimmed_name.eq_ignore_ascii_case("content-length") {
                 content_length = val
                     .trim()
                     .parse::<usize>()
@@ -436,6 +553,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
                 if content_length > MAX_BODY_BYTES {
                     return Err((413, "request body exceeds 16 MiB limit".into()));
                 }
+            } else if trimmed_name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(val.trim().to_owned());
             }
         }
     }
@@ -450,6 +569,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
         method,
         path,
         query,
+        authorization,
         body,
     })
 }
@@ -458,11 +578,13 @@ fn write_http_response(stream: &mut TcpStream, status: u16, content_type: &str, 
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let header = format!(
@@ -518,6 +640,23 @@ fn route_request(req: &HttpRequest, state: &HubState) -> (u16, &'static str, Vec
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
+
+    let needs_admin = matches!(
+        (req.method.as_str(), segments.as_slice()),
+        ("POST", ["api", "v1", "deploy"])
+            | ("POST", ["api", "v1", "revoke"])
+            | ("POST", ["api", "v1", "tenants", _, "shadow-config"])
+            | ("POST", ["api", "v1", "tenants", _, "promote"])
+            | ("POST", ["api", "v1", "tenants", _, "rollback"])
+            | ("POST", ["api", "v1", "tenants", _, "clear-shadow"])
+            | ("GET", ["api", "v1", "shadow-diffs"])
+    );
+    if needs_admin && !state.is_admin_authorized(req.authorization.as_deref()) {
+        return json_resp(
+            401,
+            json!({"ok": false, "error": "unauthorized: Bearer admin token required"}),
+        );
+    }
 
     match (req.method.as_str(), segments.as_slice()) {
         ("GET", []) => (
@@ -824,36 +963,52 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
   <p class="sub">Ed25519 verified multi-tenant rules · Shadow dual-run diffing · <a href="/metrics">/metrics</a> · <a href="/api/v1/shadow-diffs?format=jsonl">Export Replay JSONL</a></p>
   <div class="grid">
     <div class="card">
-      <strong>Tenants</strong> <button onclick="refresh()">Refresh</button>
+      <strong>Tenants</strong>
+      <input id="tok" type="password" placeholder="Optional Bearer admin token" style="margin:0 8px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:4px 8px;font:inherit;" />
+      <button onclick="refresh()">Refresh</button>
       <table><thead><tr><th>Tenant</th><th>Active</th><th>Previous</th><th>Shadow</th><th>Calls (OK/Total)</th><th>Shadow (Match/Diff/Err)</th><th>Actions</th></tr></thead><tbody id="tenants"></tbody></table>
     </div>
     <div class="card">
       <strong>Recent Shadow Diffs</strong>
-      <table><thead><tr><th>Seq</th><th>Tenant</th><th>Fn</th><th>Active -> Shadow</th><th>Status</th><th>Diff Fields</th><th>Delta (ins / us)</th></tr></thead><tbody id="diffs"></tbody></table>
+      <table><thead><tr><th>Seq</th><th>Tenant</th><th>Fn</th><th>Active -&gt; Shadow</th><th>Status</th><th>Diff Fields</th><th>Delta (ins / us)</th></tr></thead><tbody id="diffs"></tbody></table>
     </div>
   </div>
 <script>
-async function act(url) { await fetch(url, { method:'POST' }); await refresh(); }
+function esc(v) {
+  return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+function authHeaders() {
+  const t = (document.getElementById('tok')?.value || '').trim();
+  return t ? { Authorization: 'Bearer ' + t } : {};
+}
+async function act(url) { await fetch(url, { method:'POST', headers: authHeaders() }); await refresh(); }
 async function refresh() {
-  const [tRes, dRes] = await Promise.all([fetch('/api/v1/tenants').then(r=>r.json()), fetch('/api/v1/shadow-diffs?limit=30').then(r=>r.json())]);
-  document.getElementById('tenants').innerHTML = (tRes.tenants||[]).map(t => `<tr>
-    <td>${t.tenant_id}</td>
-    <td>${t.active_version||'-'}</td>
-    <td>${t.previous_version||'-'}</td>
-    <td>${t.shadow_version||'-'} (${t.shadow_config.sample_percent}%)</td>
-    <td>${t.calls_ok}/${t.calls_total}</td>
-    <td><span class="ok">${t.shadow_matched_total}</span> / <span class="warn">${t.shadow_diff_total}</span> / <span class="bad">${t.shadow_errors_total}</span></td>
+  const headers = authHeaders();
+  const [tRes, dRes] = await Promise.all([
+    fetch('/api/v1/tenants', { headers }).then(r=>r.json()),
+    fetch('/api/v1/shadow-diffs?limit=30', { headers }).then(r=>r.json()).catch(()=>({shadow_diffs:[]}))
+  ]);
+  document.getElementById('tenants').innerHTML = (tRes.tenants||[]).map(t => {
+    const tid = encodeURIComponent(t.tenant_id);
+    return `<tr>
+    <td>${esc(t.tenant_id)}</td>
+    <td>${esc(t.active_version||'-')}</td>
+    <td>${esc(t.previous_version||'-')}</td>
+    <td>${esc(t.shadow_version||'-')} (${Number(t.shadow_config?.sample_percent ?? 0)}%)</td>
+    <td>${Number(t.calls_ok ?? 0)}/${Number(t.calls_total ?? 0)}</td>
+    <td><span class="ok">${Number(t.shadow_matched_total ?? 0)}</span> / <span class="warn">${Number(t.shadow_diff_total ?? 0)}</span> / <span class="bad">${Number(t.shadow_errors_total ?? 0)}</span></td>
     <td>
-      ${t.shadow_version ? `<button onclick="act('/api/v1/tenants/${t.tenant_id}/promote')">Promote Shadow</button><button onclick="act('/api/v1/tenants/${t.tenant_id}/clear-shadow')">Clear</button>` : ''}
-      ${t.previous_version ? `<button onclick="act('/api/v1/tenants/${t.tenant_id}/rollback')">Rollback</button>` : ''}
+      ${t.shadow_version ? `<button onclick="act('/api/v1/tenants/${tid}/promote')">Promote Shadow</button><button onclick="act('/api/v1/tenants/${tid}/clear-shadow')">Clear</button>` : ''}
+      ${t.previous_version ? `<button onclick="act('/api/v1/tenants/${tid}/rollback')">Rollback</button>` : ''}
     </td>
-  </tr>`).join('') || '<tr><td colspan="7">No tenants deployed yet.</td></tr>';
+  </tr>`;
+  }).join('') || '<tr><td colspan="7">No tenants deployed yet.</td></tr>';
   document.getElementById('diffs').innerHTML = (dRes.shadow_diffs||[]).reverse().map(d => `<tr>
-    <td>#${d.seq}</td><td>${d.tenant_id}</td><td>${d.function_name}</td>
-    <td>${d.active_version} → ${d.shadow_version}</td>
-    <td class="${d.matched?'ok':(d.shadow_outcome==='ok'?'warn':'bad')}">${d.matched?'MATCH':d.shadow_outcome}</td>
-    <td>${(d.diff_fields||[]).join(', ')||'-'}</td>
-    <td>${d.shadow_instructions-d.active_instructions} / ${d.shadow_total_us-d.active_total_us}</td>
+    <td>#${Number(d.seq ?? 0)}</td><td>${esc(d.tenant_id)}</td><td>${esc(d.function_name)}</td>
+    <td>${esc(d.active_version)} → ${esc(d.shadow_version)}</td>
+    <td class="${d.matched?'ok':(d.shadow_outcome==='ok'?'warn':'bad')}">${d.matched?'MATCH':esc(d.shadow_outcome)}</td>
+    <td>${esc((d.diff_fields||[]).join(', ')||'-')}</td>
+    <td>${Number(d.shadow_instructions ?? 0)-Number(d.active_instructions ?? 0)} / ${Number(d.shadow_total_us ?? 0)-Number(d.active_total_us ?? 0)}</td>
   </tr>`).join('') || '<tr><td colspan="7">No shadow runs recorded.</td></tr>';
 }
 refresh();
@@ -908,8 +1063,74 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let state = HubState::new(pub_key.clone(), Some(tmp.clone()))
-            .unwrap_or_else(|e| panic!("{}", e.render()));
+        let state = HubState::new(
+            pub_key.clone(),
+            Some(tmp.clone()),
+            Some("hub-secret-token".into()),
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render()));
+        let auth = Some("Bearer hub-secret-token".to_owned());
+
+        // 0. Unauthenticated admin deploy -> 401
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/deploy".into(),
+                query: String::new(),
+                authorization: None,
+                body: serde_json::to_vec(&env_v1).unwrap(),
+            },
+            &state,
+        );
+        assert_eq!(st, 401);
+
+        // 0b. Revoke bundle_sha256 BEFORE first-ever deploy for a new tenant -> 403 AND tenant stays absent!
+        let p_revoked = Program::compile_with_std(
+            &[QiSourceFile {
+                name: "rev.qi".into(),
+                text: "fun eval(x: Int) -> Int { return x }\nfun main() {}".into(),
+            }],
+            StdAttachmentMode::None,
+        )
+        .unwrap();
+        let revoked_art_bytes = p_revoked.to_artifact_bytes().unwrap();
+        let revoked_bundle_sha = Program::from_artifact_bytes(&revoked_art_bytes)
+            .unwrap()
+            .sha256()
+            .to_owned();
+        let env_revoked = sign_artifact_envelope(
+            pkcs8.as_ref(),
+            "revoked_tenant",
+            "v1",
+            &revoked_art_bytes,
+        )
+        .unwrap();
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/revoke".into(),
+                query: String::new(),
+                authorization: auth.clone(),
+                body: serde_json::to_vec(&json!({"sha256": revoked_bundle_sha})).unwrap(),
+            },
+            &state,
+        );
+        assert_eq!(st, 200);
+        let (st, _, _) = route_request(
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/deploy".into(),
+                query: String::new(),
+                authorization: auth.clone(),
+                body: serde_json::to_vec(&env_revoked).unwrap(),
+            },
+            &state,
+        );
+        assert_eq!(st, 403);
+        assert!(
+            state.registry.active_info("revoked_tenant").is_none(),
+            "revoked bundle must NEVER be committed on first-time tenant deploy"
+        );
 
         // 1. Tampered envelope -> 403
         let (st, _, _) = route_request(
@@ -917,6 +1138,7 @@ mod tests {
                 method: "POST".into(),
                 path: "/api/v1/deploy".into(),
                 query: String::new(),
+                authorization: auth.clone(),
                 body: serde_json::to_vec(&env_tampered).unwrap(),
             },
             &state,
@@ -929,6 +1151,7 @@ mod tests {
                 method: "POST".into(),
                 path: "/api/v1/deploy".into(),
                 query: String::new(),
+                authorization: auth.clone(),
                 body: serde_json::to_vec(&json!({"slot": "active", "envelope": env_v1})).unwrap(),
             },
             &state,
@@ -940,6 +1163,7 @@ mod tests {
                 method: "POST".into(),
                 path: "/api/v1/deploy".into(),
                 query: String::new(),
+                authorization: auth.clone(),
                 body: serde_json::to_vec(&json!({"slot": "shadow", "envelope": env_v2})).unwrap(),
             },
             &state,
@@ -954,6 +1178,7 @@ mod tests {
                 method: "POST".into(),
                 path: "/api/v1/tenants/acme/invoke".into(),
                 query: String::new(),
+                authorization: None,
                 body: serde_json::to_vec(&json!({"function": "eval", "args": [60]})).unwrap(),
             },
             &state,
@@ -964,12 +1189,13 @@ mod tests {
         assert_eq!(inv["shadow"]["matched"], false);
         assert_eq!(inv["shadow"]["diff_fields"], json!(["ok", "price"]));
 
-        // 4. Export shadow diffs as qi replay JSONL + Prometheus metrics + Console HTML
+        // 4. Export shadow diffs as qi replay JSONL + Prometheus metrics + Console HTML (XSS-escaped)
         let (st, ct, body) = route_request(
             &HttpRequest {
                 method: "GET".into(),
                 path: "/api/v1/shadow-diffs".into(),
                 query: "tenant=acme&only_mismatches=true&format=jsonl".into(),
+                authorization: auth.clone(),
                 body: Vec::new(),
             },
             &state,
@@ -985,6 +1211,7 @@ mod tests {
                 method: "GET".into(),
                 path: "/metrics".into(),
                 query: String::new(),
+                authorization: None,
                 body: Vec::new(),
             },
             &state,
@@ -997,12 +1224,14 @@ mod tests {
                 method: "GET".into(),
                 path: "/".into(),
                 query: String::new(),
+                authorization: None,
                 body: Vec::new(),
             },
             &state,
         );
         assert_eq!(st, 200);
-        assert!(String::from_utf8_lossy(&html_body).contains("Qi Rule Hub"));
+        let html_str = String::from_utf8_lossy(&html_body);
+        assert!(html_str.contains("Qi Rule Hub") && html_str.contains("function esc("));
 
         // 5. Promote shadow v2 -> active, verify served envelope & invoke, then rollback to v1
         let (st, _, _) = route_request(
@@ -1010,6 +1239,7 @@ mod tests {
                 method: "POST".into(),
                 path: "/api/v1/tenants/acme/promote".into(),
                 query: String::new(),
+                authorization: auth.clone(),
                 body: Vec::new(),
             },
             &state,
@@ -1021,6 +1251,7 @@ mod tests {
                 method: "GET".into(),
                 path: "/api/v1/envelopes/acme/active".into(),
                 query: String::new(),
+                authorization: None,
                 body: Vec::new(),
             },
             &state,
@@ -1034,6 +1265,7 @@ mod tests {
                 method: "POST".into(),
                 path: "/api/v1/tenants/acme/rollback".into(),
                 query: String::new(),
+                authorization: auth.clone(),
                 body: Vec::new(),
             },
             &state,
@@ -1044,6 +1276,7 @@ mod tests {
                 method: "POST".into(),
                 path: "/api/v1/tenants/acme/invoke".into(),
                 query: String::new(),
+                authorization: None,
                 body: serde_json::to_vec(&json!({"function": "eval", "args": [60]})).unwrap(),
             },
             &state,
@@ -1057,6 +1290,7 @@ mod tests {
                 method: "POST".into(),
                 path: "/api/v1/revoke".into(),
                 query: String::new(),
+                authorization: auth.clone(),
                 body: serde_json::to_vec(&json!({"sha256": env_v2_sha})).unwrap(),
             },
             &state,
@@ -1067,6 +1301,7 @@ mod tests {
                 method: "POST".into(),
                 path: "/api/v1/deploy".into(),
                 query: String::new(),
+                authorization: auth,
                 body: serde_json::to_vec(&json!({"slot": "shadow", "envelope": env_v2})).unwrap(),
             },
             &state,
@@ -1074,7 +1309,7 @@ mod tests {
         assert_eq!(st, 403);
 
         // 7. Verify cold restart reloads persisted active/previous envelopes and revocation list
-        let reloaded = HubState::new(pub_key, Some(tmp.clone()))
+        let reloaded = HubState::new(pub_key, Some(tmp.clone()), None)
             .unwrap_or_else(|e| panic!("{}", e.render()));
         assert_eq!(reloaded.registry.active_info("acme").unwrap().rule_version, "v1");
         let _ = fs::remove_dir_all(&tmp);

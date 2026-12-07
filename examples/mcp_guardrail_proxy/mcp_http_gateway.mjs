@@ -9,6 +9,7 @@
  * - Exposes `/healthz`, `/metrics` (Qi Prometheus exposition), `/shadow-diffs`, and `POST /admin/promote`.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -39,6 +40,7 @@ function parseArgs(argv) {
     shadowSamplePercent: 100,
     fixedUtc: null,
     failClosed: true,
+    adminToken: process.env.QI_ADMIN_TOKEN || null,
   };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
@@ -80,6 +82,9 @@ function parseArgs(argv) {
       case "--fixed-utc":
         cfg.fixedUtc = next();
         break;
+      case "--admin-token":
+        cfg.adminToken = next();
+        break;
       case "--fail-open":
         cfg.failClosed = false;
         break;
@@ -91,7 +96,22 @@ function parseArgs(argv) {
   if (!cfg.envelopePath || !cfg.publicKeySpec) {
     throw new Error("Requires `--envelope <FILE>` and `--public-key <FILE|HEX>`");
   }
+  const bindHost = (cfg.bind.split(":")[0] || "127.0.0.1").trim();
+  const isLoopback = bindHost === "127.0.0.1" || bindHost === "localhost" || bindHost === "::1";
+  if (!isLoopback && !cfg.adminToken) {
+    throw new Error("Non-loopback `--bind` requires `--admin-token <SECRET>` (or QI_ADMIN_TOKEN)");
+  }
   return cfg;
+}
+
+function isAuthorizedAdmin(req, expectedToken) {
+  if (!expectedToken) return true;
+  const auth = String(req.headers.authorization || "");
+  if (!auth.startsWith("Bearer ")) return false;
+  const provided = Buffer.from(auth.slice(7), "utf8");
+  const expected = Buffer.from(expectedToken, "utf8");
+  if (provided.length !== expected.length) return false;
+  return crypto.timingSafeEqual(provided, expected);
 }
 
 function normalizeToolCall(toolName, args, nowUtc) {
@@ -180,10 +200,18 @@ async function main() {
         return;
       }
       if (req.method === "GET" && url.pathname === "/shadow-diffs") {
+        if (!isAuthorizedAdmin(req, cfg.adminToken)) {
+          sendJson(res, 401, { ok: false, error: "unauthorized: Bearer admin token required" });
+          return;
+        }
         sendJson(res, 200, { ok: true, shadow_diffs: reg.recentShadowDiffs(100) });
         return;
       }
       if (req.method === "POST" && url.pathname === "/admin/promote") {
+        if (!isAuthorizedAdmin(req, cfg.adminToken)) {
+          sendJson(res, 401, { ok: false, error: "unauthorized: Bearer admin token required" });
+          return;
+        }
         const dep = reg.promoteShadow(tenantId);
         sendJson(res, 200, { ok: true, deployment: dep });
         return;
@@ -192,8 +220,8 @@ async function main() {
         const rawBody = await readBody(req);
         const msg = JSON.parse(rawBody.toString("utf8"));
 
-        if (msg && msg.method === "tools/call") {
-          const params = msg.params ?? {};
+        const evaluateToolCall = (item) => {
+          const params = item.params ?? {};
           const nowUtc = cfg.fixedUtc ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
           const callStruct = normalizeToolCall(params.name, params.arguments, nowUtc);
           let decision;
@@ -214,31 +242,84 @@ async function main() {
               reason: `Qi guardrail aborted (${outcome}): ${err.message}`,
             };
           }
-
           if (!decision?.allow) {
-            const blockedRpc = {
-              jsonrpc: "2.0",
-              id: msg.id ?? null,
-              result: {
-                isError: true,
-                content: [
-                  {
-                    type: "text",
-                    text: `[QI GUARDRAIL BLOCKED] rule=${decision?.rule_id ?? "DENY"} risk=${decision?.risk_level ?? "HIGH"} reason=${decision?.reason ?? "denied"}`,
-                  },
-                ],
-                _meta: { qi_decision: decision, qi_shadow: shadow },
+            return {
+              allowed: false,
+              blockedRpc: {
+                jsonrpc: "2.0",
+                id: item.id ?? null,
+                result: {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: `[QI GUARDRAIL BLOCKED] rule=${decision?.rule_id ?? "DENY"} risk=${decision?.risk_level ?? "HIGH"} reason=${decision?.reason ?? "denied"}`,
+                    },
+                  ],
+                  _meta: { qi_decision: decision, qi_shadow: shadow },
+                },
               },
             };
-            const wantsSse = String(req.headers.accept || "").includes("text/event-stream");
+          }
+          return { allowed: true, blockedRpc: null };
+        };
+
+        const wantsSse = String(req.headers.accept || "").includes("text/event-stream");
+
+        // Prevent JSON-RPC 2.0 batch array bypass: inspect every item in the batch!
+        if (Array.isArray(msg)) {
+          const blockedList = [];
+          const allowedList = [];
+          for (const item of msg) {
+            if (item && typeof item === "object" && item.method === "tools/call") {
+              const resEval = evaluateToolCall(item);
+              if (!resEval.allowed) {
+                blockedList.push(resEval.blockedRpc);
+                continue;
+              }
+            }
+            allowedList.push(item);
+          }
+          if (allowedList.length === 0) {
+            if (wantsSse) {
+              res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+              res.end(`event: message\ndata: ${JSON.stringify(blockedList)}\n\n`);
+            } else {
+              sendJson(res, 200, blockedList);
+            }
+            return;
+          }
+          // Forward only approved items to downstream and merge blocked responses back.
+          const merged = [...blockedList];
+          for (const allowedItem of allowedList) {
+            const fwd = await fetch(cfg.downstreamUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Accept: "application/json" },
+              body: JSON.stringify(allowedItem),
+            });
+            const downJson = await fwd.json();
+            merged.push(downJson);
+          }
+          if (wantsSse) {
+            res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+            res.end(`event: message\ndata: ${JSON.stringify(merged)}\n\n`);
+          } else {
+            sendJson(res, 200, merged);
+          }
+          return;
+        }
+
+        if (msg && typeof msg === "object" && msg.method === "tools/call") {
+          const resEval = evaluateToolCall(msg);
+          if (!resEval.allowed) {
             if (wantsSse) {
               res.writeHead(200, {
                 "Content-Type": "text/event-stream; charset=utf-8",
                 "Cache-Control": "no-cache",
               });
-              res.end(`event: message\ndata: ${JSON.stringify(blockedRpc)}\n\n`);
+              res.end(`event: message\ndata: ${JSON.stringify(resEval.blockedRpc)}\n\n`);
             } else {
-              sendJson(res, 200, blockedRpc);
+              sendJson(res, 200, resEval.blockedRpc);
             }
             return;
           }

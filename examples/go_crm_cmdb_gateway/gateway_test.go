@@ -15,13 +15,21 @@ import (
 	qi "qi.dev/sdk/go/qi_runtime"
 )
 
-func postJSON(t *testing.T, url string, body any) (int, map[string]any) {
+func postJSONAuth(t *testing.T, url, bearer string, body any) (int, map[string]any) {
 	t.Helper()
 	raw, err := json.Marshal(body)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	resp, err := http.Post(url, "application/json", bytes.NewReader(raw))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("new req %s: %v", url, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST %s: %v", url, err)
 	}
@@ -30,6 +38,10 @@ func postJSON(t *testing.T, url string, body any) (int, map[string]any) {
 	var out map[string]any
 	_ = json.Unmarshal(data, &out)
 	return resp.StatusCode, out
+}
+
+func postJSON(t *testing.T, url string, body any) (int, map[string]any) {
+	return postJSONAuth(t, url, "", body)
 }
 
 func TestGoMultiTenantCrmCmdbGatewayConcurrentAndShadow(t *testing.T) {
@@ -75,18 +87,23 @@ func TestGoMultiTenantCrmCmdbGatewayConcurrentAndShadow(t *testing.T) {
 	}
 	defer reg.Close()
 
-	gw := &Gateway{Registry: reg, PublicKeyHex: pub}
+	gw := &Gateway{Registry: reg, PublicKeyHex: pub, AdminToken: "go-admin-secret"}
 	srv := httptest.NewServer(gw.Handler())
 	defer srv.Close()
 
+	// 0. Unauthenticated admin call rejected with 401
+	if code, _ := postJSON(t, srv.URL+"/admin/deploy", map[string]any{"slot": "active", "envelope": envV1}); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated deploy, got %d", code)
+	}
+
 	// 1. Deploy active acme-v1, shadow acme-v2, and hostile beta-v1 over HTTP admin endpoint
-	if code, body := postJSON(t, srv.URL+"/admin/deploy", map[string]any{"slot": "active", "envelope": envV1}); code != 200 {
+	if code, body := postJSONAuth(t, srv.URL+"/admin/deploy", "go-admin-secret", map[string]any{"slot": "active", "envelope": envV1}); code != 200 {
 		t.Fatalf("deploy v1 failed (%d): %v", code, body)
 	}
-	if code, body := postJSON(t, srv.URL+"/admin/deploy", map[string]any{"slot": "shadow", "envelope": envV2}); code != 200 {
+	if code, body := postJSONAuth(t, srv.URL+"/admin/deploy", "go-admin-secret", map[string]any{"slot": "shadow", "envelope": envV2}); code != 200 {
 		t.Fatalf("deploy shadow v2 failed (%d): %v", code, body)
 	}
-	if code, body := postJSON(t, srv.URL+"/admin/deploy", map[string]any{"slot": "active", "envelope": envBeta}); code != 200 {
+	if code, body := postJSONAuth(t, srv.URL+"/admin/deploy", "go-admin-secret", map[string]any{"slot": "active", "envelope": envBeta}); code != 200 {
 		t.Fatalf("deploy beta failed (%d): %v", code, body)
 	}
 
@@ -157,7 +174,7 @@ func TestGoMultiTenantCrmCmdbGatewayConcurrentAndShadow(t *testing.T) {
 	}
 
 	// 3. Promote acme shadow v2 -> active over HTTP and confirm $44.98 immediately
-	if code, body := postJSON(t, srv.URL+"/admin/promote", map[string]any{"tenant_id": "acme"}); code != 200 {
+	if code, body := postJSONAuth(t, srv.URL+"/admin/promote", "go-admin-secret", map[string]any{"tenant_id": "acme"}); code != 200 {
 		t.Fatalf("promote failed (%d): %v", code, body)
 	}
 	code, afterPromote := postJSON(t, srv.URL+"/v1/quote", quoteReq)

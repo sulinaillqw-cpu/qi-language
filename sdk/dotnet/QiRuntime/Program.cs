@@ -146,6 +146,25 @@ using (var reg = rt.CreateRegistry())
     using var audits = reg.RecentAudits(10);
     if (audits.RootElement.GetProperty("audits").GetArrayLength() == 0)
         throw new Exception("Expected non-empty audits");
+
+    // Shadow Dual-Run parity over .NET P/Invoke
+    using (var _ = reg.DeployShadow("erp-dotnet", "tax-v2-shadow",
+        "fun calc_tax(amount: String, rate: String) -> String { return \"29.99\" }\nfun main() {}", includeStd: "none")) { }
+    reg.SetShadowConfig("erp-dotnet", samplePercent: 100, maxInstructions: 100_000, timeoutMs: 100);
+    using (var shCall = reg.Invoke("erp-dotnet", "calc_tax", new object[] { "199.95", "0.13" }, timeoutMs: 250, maxInstructions: 500_000))
+    {
+        if (shCall.RootElement.GetProperty("value").GetString() != "25.99")
+            throw new Exception("Shadow altered active .NET result");
+        var sh = shCall.RootElement.GetProperty("shadow");
+        if (sh.GetProperty("matched").GetBoolean() || sh.GetProperty("shadow_value").GetString() != "29.99")
+            throw new Exception("Unexpected .NET shadow comparison");
+    }
+    using (var _ = reg.PromoteShadow("erp-dotnet")) { }
+    using (var afterPromote = reg.Invoke("erp-dotnet", "calc_tax", new object[] { "199.95", "0.13" }, timeoutMs: 250, maxInstructions: 500_000))
+    {
+        if (afterPromote.RootElement.GetProperty("value").GetString() != "29.99")
+            throw new Exception("PromoteShadow failed in .NET SDK");
+    }
 }
 
 var finalHandles = rt.LiveHandleCount();

@@ -80,6 +80,7 @@ try {
       "--envelope", envV1,
       "--shadow-envelope", envPack,
       "--public-key", pubKey,
+      "--admin-token", "secret-ops-token",
       "--fixed-utc", "2026-12-07T02:30:00Z",
     ],
     { stdio: ["ignore", "pipe", "pipe"] }
@@ -118,16 +119,47 @@ try {
   assert.equal(r1.result.isError, false);
   assert.equal(r1.result.content[0].text, "HTTP_DOWNSTREAM_OK:run_sql");
 
-  // 5. Verify /shadow-diffs captured the v1 vs ai-pack-v1.0 difference on ["allow", ...]
-  const diffsResp = await fetch(`${gwUrl}/shadow-diffs`).then((r) => r.json());
+  // 5. Verify admin auth blocks unauthenticated requests (401) and allows Bearer token
+  const unauthStatus = await fetch(`${gwUrl}/shadow-diffs`).then((r) => r.status);
+  assert.equal(unauthStatus, 401);
+  const authHeaders = { Authorization: "Bearer secret-ops-token" };
+  const diffsResp = await fetch(`${gwUrl}/shadow-diffs`, { headers: authHeaders }).then((r) => r.json());
   assert.equal(diffsResp.shadow_diffs.length, 1);
   assert.equal(diffsResp.shadow_diffs[0].matched, false);
   assert.ok(diffsResp.shadow_diffs[0].diff_fields.includes("allow"));
 
-  // 6. Promote shadow ai-pack-v1.0 -> active and verify SSE response for blocked SSRF + allowed HTTPS!
-  const promResp = await fetch(`${gwUrl}/admin/promote`, { method: "POST" }).then((r) => r.json());
+  // 6. Promote shadow ai-pack-v1.0 -> active (requires Bearer token)
+  const unauthPromote = await fetch(`${gwUrl}/admin/promote`, { method: "POST" }).then((r) => r.status);
+  assert.equal(unauthPromote, 401);
+  const promResp = await fetch(`${gwUrl}/admin/promote`, { method: "POST", headers: authHeaders }).then((r) => r.json());
   assert.equal(promResp.ok, true);
   assert.equal(promResp.deployment.rule_version, "ai-pack-v1.0");
+
+  // 6b. Verify JSON-RPC 2.0 batch array CANNOT bypass guardrail!
+  const batchResp = await fetch(`${gwUrl}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify([
+      {
+        jsonrpc: "2.0",
+        id: 201,
+        method: "tools/call",
+        params: { name: "run_sql", arguments: { query: "DROP TABLE invoices" } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 202,
+        method: "tools/call",
+        params: { name: "http_fetch", arguments: { url: "https://safe.com@127.0.0.1/admin" } },
+      },
+    ]),
+  }).then((r) => r.json());
+  assert.equal(Array.isArray(batchResp), true);
+  assert.equal(batchResp.length, 2);
+  assert.equal(batchResp[0].result.isError, true);
+  assert.ok(batchResp[0].result.content[0].text.includes("rule=SQL-001"));
+  assert.equal(batchResp[1].result.isError, true);
+  assert.ok(batchResp[1].result.content[0].text.includes("rule=SSRF-"));
 
   // Blocked SSRF over SSE stream!
   const sseBlockedText = await fetch(`${gwUrl}/mcp`, {

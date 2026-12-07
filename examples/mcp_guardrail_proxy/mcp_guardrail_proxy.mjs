@@ -345,83 +345,129 @@ async function main() {
   });
   child.stdout.on("data", (chunk) => downstreamReader.feed(chunk));
 
+  function evaluateToolCall(msg) {
+    if (cfg.watch && cfg.envelopePath) {
+      tryReloadEnvelopeFile();
+    }
+    const params = msg.params ?? {};
+    const toolName = params.name ?? "";
+    const nowUtc = cfg.fixedUtc ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    const callStruct = normalizeToolCall(toolName, params.arguments, nowUtc, toolMap);
+    auditSeq += 1;
+    const caseId = `mcp-${msg.id ?? auditSeq}`;
+
+    let decision;
+    let outcome = "ok";
+    let meta = { tenant_id: tenantId, original_tool: toolName, mapped_tool: callStruct.tool };
+    try {
+      const res = reg.invoke(tenantId, cfg.policyFunction, [callStruct], {
+        timeoutMs: cfg.timeoutMs,
+        maxInstructions: cfg.maxInstructions,
+      });
+      decision = res.value;
+      meta.rule_version = res.rule_version;
+      meta.bundle_sha256 = res.bundle_sha256;
+      appendAudit(caseId, callStruct, "ok", decision, meta);
+    } catch (err) {
+      if (err instanceof QiInvocationError) {
+        outcome = err.outcome;
+        meta.code = err.payload?.code;
+        meta.auto_rollback_triggered = err.payload?.audit?.auto_rollback_triggered ?? null;
+        appendAudit(caseId, callStruct, outcome, null, meta);
+        decision = {
+          allow: !cfg.failClosed,
+          risk_level: "CRITICAL",
+          rule_id: `GUARDRAIL-${outcome.toUpperCase()}`,
+          reason: `Qi guardrail aborted (${outcome}): ${err.message}`,
+        };
+      } else {
+        appendAudit(caseId, callStruct, "internal_error", null, { ...meta, error: String(err) });
+        decision = {
+          allow: !cfg.failClosed,
+          risk_level: "CRITICAL",
+          rule_id: "GUARDRAIL-ERROR",
+          reason: `Qi guardrail internal error: ${String(err)}`,
+        };
+      }
+    }
+
+    if (!decision?.allow) {
+      process.stderr.write(
+        `[qi-mcp-proxy] BLOCKED tool=${toolName} rule=${decision?.rule_id} risk=${decision?.risk_level} reason=${decision?.reason}\n`
+      );
+      return {
+        allowed: false,
+        blockedResponse:
+          msg.id !== undefined
+            ? {
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: `[QI GUARDRAIL BLOCKED] rule=${decision?.rule_id ?? "DENY"} risk=${decision?.risk_level ?? "HIGH"} reason=${decision?.reason ?? "policy denied"}`,
+                    },
+                  ],
+                  _meta: { qi_decision: decision },
+                },
+              }
+            : null,
+      };
+    }
+
+    process.stderr.write(`[qi-mcp-proxy] ALLOWED tool=${toolName} rule=${decision.rule_id}\n`);
+    return { allowed: true, blockedResponse: null };
+  }
+
   const clientReader = new JsonRpcStreamReader((msg, detectedMode) => {
     clientMode = detectedMode;
 
-    if (msg && msg.method === "tools/call") {
-      if (cfg.watch && cfg.envelopePath) {
-        tryReloadEnvelopeFile();
-      }
-      const params = msg.params ?? {};
-      const toolName = params.name ?? "";
-      const nowUtc = cfg.fixedUtc ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
-      const callStruct = normalizeToolCall(toolName, params.arguments, nowUtc, toolMap);
-      auditSeq += 1;
-      const caseId = `mcp-${msg.id ?? auditSeq}`;
-
-      let decision;
-      let outcome = "ok";
-      let meta = { tenant_id: tenantId, original_tool: toolName, mapped_tool: callStruct.tool };
-      try {
-        const res = reg.invoke(tenantId, cfg.policyFunction, [callStruct], {
-          timeoutMs: cfg.timeoutMs,
-          maxInstructions: cfg.maxInstructions,
-        });
-        decision = res.value;
-        meta.rule_version = res.rule_version;
-        meta.bundle_sha256 = res.bundle_sha256;
-        appendAudit(caseId, callStruct, "ok", decision, meta);
-      } catch (err) {
-        if (err instanceof QiInvocationError) {
-          outcome = err.outcome;
-          meta.code = err.payload?.code;
-          meta.auto_rollback_triggered = err.payload?.audit?.auto_rollback_triggered ?? null;
-          appendAudit(caseId, callStruct, outcome, null, meta);
-          decision = {
-            allow: !cfg.failClosed,
-            risk_level: "CRITICAL",
-            rule_id: `GUARDRAIL-${outcome.toUpperCase()}`,
-            reason: `Qi guardrail aborted (${outcome}): ${err.message}`,
-          };
-        } else {
-          appendAudit(caseId, callStruct, "internal_error", null, { ...meta, error: String(err) });
-          decision = {
-            allow: !cfg.failClosed,
-            risk_level: "CRITICAL",
-            rule_id: "GUARDRAIL-ERROR",
-            reason: `Qi guardrail internal error: ${String(err)}`,
-          };
+    // Prevent JSON-RPC 2.0 batch array bypass: evaluate EVERY item in a batch independently.
+    if (Array.isArray(msg)) {
+      const blockedResponses = [];
+      const forwardItems = [];
+      for (const item of msg) {
+        if (item && typeof item === "object" && item.method === "tools/call") {
+          const check = evaluateToolCall(item);
+          if (!check.allowed) {
+            if (check.blockedResponse) blockedResponses.push(check.blockedResponse);
+            continue;
+          }
         }
+        forwardItems.push(item);
       }
-
-      if (!decision?.allow) {
-        process.stderr.write(
-          `[qi-mcp-proxy] BLOCKED tool=${toolName} rule=${decision?.rule_id} risk=${decision?.risk_level} reason=${decision?.reason}\n`
-        );
-        if (msg.id !== undefined) {
-          writeFramed(
-            process.stdout,
-            {
-              jsonrpc: "2.0",
-              id: msg.id,
-              result: {
-                isError: true,
-                content: [
-                  {
-                    type: "text",
-                    text: `[QI GUARDRAIL BLOCKED] rule=${decision?.rule_id ?? "DENY"} risk=${decision?.risk_level ?? "HIGH"} reason=${decision?.reason ?? "policy denied"}`,
-                  },
-                ],
-                _meta: { qi_decision: decision },
-              },
-            },
-            clientMode
-          );
+      if (forwardItems.length === 0) {
+        if (blockedResponses.length > 0) {
+          writeFramed(process.stdout, blockedResponses, clientMode);
         }
         return;
       }
+      if (blockedResponses.length > 0) {
+        // Emit individual blocked responses immediately and forward only approved items.
+        for (const resp of blockedResponses) {
+          writeFramed(process.stdout, resp, clientMode);
+        }
+        for (const item of forwardItems) {
+          writeFramed(child.stdin, item, "ndjson");
+        }
+        return;
+      }
+      for (const item of forwardItems) {
+        writeFramed(child.stdin, item, "ndjson");
+      }
+      return;
+    }
 
-      process.stderr.write(`[qi-mcp-proxy] ALLOWED tool=${toolName} rule=${decision.rule_id}\n`);
+    if (msg && typeof msg === "object" && msg.method === "tools/call") {
+      const check = evaluateToolCall(msg);
+      if (!check.allowed) {
+        if (check.blockedResponse) {
+          writeFramed(process.stdout, check.blockedResponse, clientMode);
+        }
+        return;
+      }
     }
 
     writeFramed(child.stdin, msg, "ndjson");

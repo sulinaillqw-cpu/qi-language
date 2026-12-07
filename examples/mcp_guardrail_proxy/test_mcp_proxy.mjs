@@ -101,7 +101,13 @@ try {
       stdoutBuf = stdoutBuf.slice(nl + 1);
       if (!line) continue;
       const msg = JSON.parse(line);
-      responses.set(msg.id, msg);
+      if (Array.isArray(msg)) {
+        for (const item of msg) {
+          if (item && item.id !== undefined) responses.set(item.id, item);
+        }
+      } else {
+        responses.set(msg.id, msg);
+      }
       for (const w of waiters) w();
     }
   });
@@ -184,6 +190,18 @@ try {
   const r32 = await waitResponse(32);
   assert.equal(r32.result.isError, false, `Expected auto-rollback recovery on id=32: ${JSON.stringify(r32)}`);
   assert.equal(r32.result.content[0].text, "DOWNSTREAM_EXECUTED:run_sql");
+
+  // Phase 5: JSON-RPC 2.0 batch array MUST NOT bypass guardrail!
+  sendReq([
+    { jsonrpc: "2.0", id: 40, method: "tools/call", params: { name: "run_sql", arguments: { query: "DROP TABLE invoices" } } },
+    { jsonrpc: "2.0", id: 41, method: "tools/call", params: { name: "run_sql", arguments: { query: "SELECT * FROM invoices" } } },
+  ]);
+  const r40 = await waitResponse(40);
+  const r41 = await waitResponse(41);
+  assert.equal(r40.result.isError, true);
+  assert.ok(r40.result.content[0].text.includes("rule=SQL-001"));
+  assert.equal(r41.result.isError, true);
+  assert.ok(r41.result.content[0].text.includes("rule=SQL-V2-004"));
 
   proxy.stdin.end();
   await new Promise((resolve) => proxy.on("exit", resolve));

@@ -387,6 +387,24 @@ impl MultiTenantRuleRegistry {
         }
     }
 
+    pub fn deploy_program(
+        &self,
+        tenant_id: &str,
+        rule_version: &str,
+        program: Program,
+    ) -> DeploymentInfo {
+        self.commit_program(tenant_id, rule_version, Arc::new(program))
+    }
+
+    pub fn deploy_shadow_program(
+        &self,
+        tenant_id: &str,
+        rule_version: &str,
+        program: Program,
+    ) -> DeploymentInfo {
+        self.commit_shadow_program(tenant_id, rule_version, Arc::new(program))
+    }
+
     pub fn deploy_sources(
         &self,
         tenant_id: &str,

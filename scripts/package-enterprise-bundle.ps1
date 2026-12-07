@@ -68,6 +68,7 @@ Copy-RequiredFile (Join-Path $RepoRoot "target\release\qi_runtime_napi.dll") (Jo
 Copy-RequiredFile (Join-Path $RepoRoot "crates\qi_runtime_capi\include\qi_runtime_capi.h") (Join-Path $StageDir "native")
 
 Copy-FilteredTree (Join-Path $RepoRoot "libraries\qi_std") (Join-Path $StageDir "libraries\qi_std")
+Copy-FilteredTree (Join-Path $RepoRoot "policies") (Join-Path $StageDir "policies")
 Copy-FilteredTree (Join-Path $RepoRoot "sdk") (Join-Path $StageDir "sdk")
 Copy-FilteredTree (Join-Path $RepoRoot "examples") (Join-Path $StageDir "examples")
 Copy-FilteredTree (Join-Path $RepoRoot "editors\vscode-qi") (Join-Path $StageDir "editors\vscode-qi")

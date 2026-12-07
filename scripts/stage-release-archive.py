@@ -158,8 +158,13 @@ def build_node_tarball(repo: Path, release_dir: Path, out_dir: Path, version: st
             repo / "examples" / "mcp_guardrail_proxy" / "mcp_guardrail_proxy.mjs",
             pkg_dir / "bin" / "qi-mcp-guardrail.mjs",
         )
+        def _tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo:
+            if info.name.endswith("bin/qi-mcp-guardrail.mjs"):
+                info.mode = 0o755
+            return info
+
         with tarfile.open(tgz_path, "w:gz") as tf:
-            tf.add(pkg_dir, arcname="package")
+            tf.add(pkg_dir, arcname="package", filter=_tar_filter)
 
     return tgz_path
 
@@ -236,7 +241,7 @@ def main() -> int:
         stage_dir / "native" / "qi_runtime_capi.h",
     )
 
-    for rel in ("libraries/qi_std", "sdk", "examples", "editors/vscode-qi"):
+    for rel in ("libraries/qi_std", "policies", "sdk", "examples", "editors/vscode-qi"):
         copy_filtered_tree(repo / rel, stage_dir / rel)
     shutil.copy2(repo / "README.md", stage_dir / "README.md")
     (stage_dir / "docs").mkdir(exist_ok=True)

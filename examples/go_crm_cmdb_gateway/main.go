@@ -3,11 +3,14 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"strings"
 
 	qi "qi.dev/sdk/go/qi_runtime"
 )
@@ -15,6 +18,24 @@ import (
 type Gateway struct {
 	Registry     *qi.RuleRegistry
 	PublicKeyHex string
+	AdminToken   string
+}
+
+func (g *Gateway) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if g.AdminToken == "" {
+		return true
+	}
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized: Bearer admin token required"})
+		return false
+	}
+	provided := strings.TrimPrefix(auth, "Bearer ")
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(g.AdminToken)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized: invalid admin token"})
+		return false
+	}
+	return true
 }
 
 func (g *Gateway) Handler() http.Handler {
@@ -84,6 +105,9 @@ func (g *Gateway) handleCmdb(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleDeploy(w http.ResponseWriter, r *http.Request) {
+	if !g.requireAdmin(w, r) {
+		return
+	}
 	var req struct {
 		Slot     string         `json:"slot"`
 		Envelope map[string]any `json:"envelope"`
@@ -101,6 +125,9 @@ func (g *Gateway) handleDeploy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handlePromote(w http.ResponseWriter, r *http.Request) {
+	if !g.requireAdmin(w, r) {
+		return
+	}
 	var req struct {
 		TenantID string `json:"tenant_id"`
 	}
@@ -117,6 +144,9 @@ func (g *Gateway) handlePromote(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleRollback(w http.ResponseWriter, r *http.Request) {
+	if !g.requireAdmin(w, r) {
+		return
+	}
 	var req struct {
 		TenantID string `json:"tenant_id"`
 	}
@@ -133,6 +163,9 @@ func (g *Gateway) handleRollback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleShadowDiffs(w http.ResponseWriter, r *http.Request) {
+	if !g.requireAdmin(w, r) {
+		return
+	}
 	_, diffs, err := g.Registry.RecentAudits(100)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -154,7 +187,17 @@ func (g *Gateway) handleMetrics(w http.ResponseWriter, r *http.Request) {
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8088", "HTTP listen address")
 	pubKeyFile := flag.String("public-key", "", "Path to 64-char Ed25519 hex public key")
+	adminToken := flag.String("admin-token", os.Getenv("QI_ADMIN_TOKEN"), "Bearer token protecting /admin/* endpoints (required for non-loopback bind)")
 	flag.Parse()
+
+	host, _, err := net.SplitHostPort(*addr)
+	if err == nil {
+		ip := net.ParseIP(host)
+		isLoopback := host == "localhost" || (ip != nil && ip.IsLoopback())
+		if !isLoopback && *adminToken == "" {
+			log.Fatalf("non-loopback listen address %q requires --admin-token or QI_ADMIN_TOKEN", *addr)
+		}
+	}
 
 	pubHex := ""
 	if *pubKeyFile != "" {
@@ -162,7 +205,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("cannot read public key: %v", err)
 		}
-		pubHex = string(b)
+		pubHex = strings.TrimSpace(string(b))
 	}
 	reg, err := qi.NewRegistry()
 	if err != nil {
@@ -170,7 +213,7 @@ func main() {
 	}
 	defer reg.Close()
 
-	gw := &Gateway{Registry: reg, PublicKeyHex: pubHex}
+	gw := &Gateway{Registry: reg, PublicKeyHex: pubHex, AdminToken: *adminToken}
 	log.Printf("Qi Go CRM/CMDB gateway listening on http://%s", *addr)
 	log.Fatal(http.ListenAndServe(*addr, gw.Handler()))
 }

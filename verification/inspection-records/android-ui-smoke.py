@@ -228,11 +228,20 @@ class AndroidSmoke:
     def set_node_text(self, node: ET.Element, value: str) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_. -]+", value):
             raise ValueError("ADB text input fixtures must use the supported ASCII subset")
-        self.tap(node)
-        self.device("shell", "input", "keycombination", "113", "29")
-        self.device("shell", "input", "text", value.replace(" ", "%s"))
-        self.hide_keyboard()
-        self.wait(lambda candidate: candidate.get("class") == "android.widget.EditText" and candidate.get("text") == value)
+        predicate = lambda candidate: candidate.get("class") == "android.widget.EditText" and candidate.get("text") == value
+        for attempt in range(3):
+            self.tap(node)
+            self.device("shell", "input", "keycombination", "113", "29")
+            self.device("shell", "input", "keyevent", "KEYCODE_DEL")
+            self.device("shell", "input", "text", value.replace(" ", "%s"))
+            self.hide_keyboard()
+            try:
+                self.wait(predicate, timeout=10 if attempt < 2 else 30)
+                return
+            except AssertionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.5)
 
     def ready(self) -> None:
         self.top()

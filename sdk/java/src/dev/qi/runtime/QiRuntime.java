@@ -334,6 +334,65 @@ public final class QiRuntime {
             return (Map<String, Object>) res.get("deployment");
         }
 
+        @SuppressWarnings("unchecked")
+        public Map<String, Object> deployShadow(String tenantId, String ruleVersion, String source, String includeStd) {
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("mode", "sources");
+            req.put("slot", "shadow");
+            req.put("tenant_id", tenantId);
+            req.put("rule_version", ruleVersion);
+            req.put("name", "src/main.qi");
+            req.put("source", source);
+            req.put("include_std", includeStd == null ? "auto" : includeStd);
+            Map<String, Object> res = decode(NativeBridge.registryDeploy(handle, encode(req)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return (Map<String, Object>) res.get("deployment");
+        }
+
+        @SuppressWarnings("unchecked")
+        public Map<String, Object> deployShadowSignedArtifact(Map<String, Object> envelope, String trustedPublicKeyHex) {
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("mode", "signed_artifact");
+            req.put("slot", "shadow");
+            req.put("envelope", envelope);
+            req.put("trusted_public_key_hex", trustedPublicKeyHex);
+            Map<String, Object> res = decode(NativeBridge.registryDeploy(handle, encode(req)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return (Map<String, Object>) res.get("deployment");
+        }
+
+        public Map<String, Object> setShadowConfig(String tenantId, int samplePercent, Long maxInstructions, Long timeoutMs) {
+            Map<String, Object> shadow = new LinkedHashMap<String, Object>();
+            shadow.put("sample_percent", samplePercent);
+            if (maxInstructions != null) shadow.put("max_instructions", maxInstructions);
+            if (timeoutMs != null) shadow.put("timeout_ms", timeoutMs);
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("tenant_id", tenantId);
+            req.put("shadow", shadow);
+            Map<String, Object> res = decode(NativeBridge.registrySetPolicy(handle, encode(req)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return res;
+        }
+
+        @SuppressWarnings("unchecked")
+        public Map<String, Object> promoteShadow(String tenantId) {
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("mode", "promote_shadow");
+            req.put("tenant_id", tenantId);
+            Map<String, Object> res = decode(NativeBridge.registryDeploy(handle, encode(req)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return (Map<String, Object>) res.get("deployment");
+        }
+
+        public boolean clearShadow(String tenantId) {
+            Map<String, Object> req = new LinkedHashMap<String, Object>();
+            req.put("mode", "clear_shadow");
+            req.put("tenant_id", tenantId);
+            Map<String, Object> res = decode(NativeBridge.registryDeploy(handle, encode(req)));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            return Boolean.TRUE.equals(res.get("cleared"));
+        }
+
         public Map<String, Object> setAutoRollback(
                 String tenantId,
                 long maxConsecutiveFailures,
@@ -388,6 +447,14 @@ public final class QiRuntime {
             Map<String, Object> res = decode(NativeBridge.registryAudits(handle, limit));
             if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
             return (List<Map<String, Object>>) res.get("audits");
+        }
+
+        @SuppressWarnings("unchecked")
+        public List<Map<String, Object>> recentShadowDiffs(int limit) {
+            Map<String, Object> res = decode(NativeBridge.registryAudits(handle, limit));
+            if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
+            Object diffs = res.get("shadow_diffs");
+            return diffs == null ? Collections.<Map<String, Object>>emptyList() : (List<Map<String, Object>>) diffs;
         }
 
         @Override

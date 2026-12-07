@@ -10,7 +10,7 @@ use qi_inspection_core::{
     codec,
     dto::{Command, Draft, Filter, Record, RuleConfig, Snapshot, Status},
     session::{Operation, Outcome, PollResult, Request, Response, Session, SessionConfig},
-    ApplyOutcome, Engine, HostError, OperationLimits, OperationUsage,
+    ApplyOutcome, Engine, HostError, OperationUsage,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};

@@ -455,12 +455,13 @@ public sealed class QiRuleRegistry : IDisposable
         return doc;
     }
 
-    public JsonDocument DeploySignedArtifact(JsonElement envelope, string trustedPublicKeyHex)
+    public JsonDocument DeploySignedArtifact(JsonElement envelope, string trustedPublicKeyHex, string slot = "active")
     {
         EnsureOpen();
         var req = JsonSerializer.SerializeToUtf8Bytes(new
         {
             mode = "signed_artifact",
+            slot,
             envelope,
             trusted_public_key_hex = trustedPublicKeyHex
         });
@@ -470,6 +471,64 @@ public sealed class QiRuleRegistry : IDisposable
             using (doc) throw QiRuntime.BuildException(doc.RootElement);
         }
         return doc;
+    }
+
+    public JsonDocument DeployShadow(string tenantId, string ruleVersion, string source, string includeStd = "auto")
+    {
+        EnsureOpen();
+        var req = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            mode = "sources",
+            slot = "shadow",
+            tenant_id = tenantId,
+            rule_version = ruleVersion,
+            name = "src/main.qi",
+            source,
+            include_std = includeStd
+        });
+        var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_deploy(_handle, req, (UIntPtr)req.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+        {
+            using (doc) throw QiRuntime.BuildException(doc.RootElement);
+        }
+        return doc;
+    }
+
+    public JsonDocument DeployShadowSignedArtifact(JsonElement envelope, string trustedPublicKeyHex)
+        => DeploySignedArtifact(envelope, trustedPublicKeyHex, "shadow");
+
+    public void SetShadowConfig(string tenantId, byte samplePercent = 100, ulong? maxInstructions = null, ulong? timeoutMs = null)
+    {
+        EnsureOpen();
+        var shadow = new Dictionary<string, object> { ["sample_percent"] = samplePercent };
+        if (maxInstructions.HasValue) shadow["max_instructions"] = maxInstructions.Value;
+        if (timeoutMs.HasValue) shadow["timeout_ms"] = timeoutMs.Value;
+        var req = JsonSerializer.SerializeToUtf8Bytes(new { tenant_id = tenantId, shadow });
+        using var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_set_policy(_handle, req, (UIntPtr)req.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+            throw QiRuntime.BuildException(doc.RootElement);
+    }
+
+    public JsonDocument PromoteShadow(string tenantId)
+    {
+        EnsureOpen();
+        var req = JsonSerializer.SerializeToUtf8Bytes(new { mode = "promote_shadow", tenant_id = tenantId });
+        var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_deploy(_handle, req, (UIntPtr)req.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+        {
+            using (doc) throw QiRuntime.BuildException(doc.RootElement);
+        }
+        return doc;
+    }
+
+    public bool ClearShadow(string tenantId)
+    {
+        EnsureOpen();
+        var req = JsonSerializer.SerializeToUtf8Bytes(new { mode = "clear_shadow", tenant_id = tenantId });
+        using var doc = QiRuntime.TakeJson(NativeMethods.qi_runtime_registry_deploy(_handle, req, (UIntPtr)req.Length));
+        if (!doc.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+            throw QiRuntime.BuildException(doc.RootElement);
+        return doc.RootElement.TryGetProperty("cleared", out var c) && c.GetBoolean();
     }
 
     public void SetAutoRollback(
