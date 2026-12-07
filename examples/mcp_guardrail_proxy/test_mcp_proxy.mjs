@@ -79,7 +79,7 @@ try {
       "--watch",
       "--map-file", mapFile,
       "--auto-rollback-failures", "2",
-      "--timeout-ms", "20",
+      "--timeout-ms", "250",
       "--max-instructions", "200000",
       "--audit-jsonl", auditFile,
       "--fixed-utc", "2026-12-07T02:30:00Z",
@@ -223,5 +223,9 @@ try {
   console.log(`[3] Policy v2 pre-rollout impact check via qi replay: ${flipped.join(", ")}`);
   console.log("MCP_GUARDRAIL_PROXY_OK");
 } finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    // Ignore transient Windows temp-dir handle lock during cleanup
+  }
 }

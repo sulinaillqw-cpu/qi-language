@@ -123,6 +123,20 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustup default "$RUSTUP_TOOLCHAIN"
+      - name: Ensure Go toolchain is on PATH
+        run: |
+          set -euo pipefail
+          if ! command -v go >/dev/null 2>&1; then
+            CACHED_GO="$(find /Users/runner/hostedtoolcache/go -maxdepth 4 -type f -path '*/bin/go' 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$CACHED_GO" ]; then
+              GO_BIN_DIR="$(dirname "$CACHED_GO")"
+              echo "$GO_BIN_DIR" >> "$GITHUB_PATH"
+              export PATH="$GO_BIN_DIR:$PATH"
+            else
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install go
+            fi
+          fi
+          go version
       - name: Build release CLI and native libraries (.dylib)
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |

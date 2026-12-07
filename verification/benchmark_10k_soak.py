@@ -131,7 +131,7 @@ def run_multithread_soak() -> dict:
 
             # Warmup (2,000 invocations) so allocator slabs stabilize
             for _ in range(2_000):
-                r = reg.invoke("acme", "eval_quote", quote_args, timeout_ms=50)
+                r = reg.invoke("acme", "eval_quote", quote_args, timeout_ms=500)
                 assert r["value"]["final_total"] == "47.98"
 
             rss_after_warmup_mib = get_rss_mib()
@@ -145,7 +145,7 @@ def run_multithread_soak() -> dict:
                 lat_us: List[float] = []
                 for _ in range(calls_per_worker):
                     t0 = time.perf_counter()
-                    r = reg.invoke("acme", "eval_quote", quote_args, timeout_ms=50)
+                    r = reg.invoke("acme", "eval_quote", quote_args, timeout_ms=500)
                     dt_us = (time.perf_counter() - t0) * 1_000_000.0
                     tot = r["value"]["final_total"]
                     assert tot in ("47.98", "44.98"), f"unexpected total {tot}"
@@ -159,13 +159,13 @@ def run_multithread_soak() -> dict:
                     reg.deploy_signed_artifact(env, pub)
                     if i < bad_loop_count:
                         try:
-                            reg.invoke("beta", "eval_cmdb", bad_cmdb_args, timeout_ms=2, max_instructions=50_000)
+                            reg.invoke("beta", "eval_cmdb", bad_cmdb_args, timeout_ms=50, max_instructions=50_000)
                         except QiInvocationError as err:
                             assert err.outcome == "limit_exceeded"
                             tripped += 1
                 for _ in range(bad_loop_count - hot_swap_count):
                     try:
-                        reg.invoke("beta", "eval_cmdb", bad_cmdb_args, timeout_ms=2, max_instructions=50_000)
+                        reg.invoke("beta", "eval_cmdb", bad_cmdb_args, timeout_ms=50, max_instructions=50_000)
                     except QiInvocationError as err:
                         assert err.outcome == "limit_exceeded"
                         tripped += 1

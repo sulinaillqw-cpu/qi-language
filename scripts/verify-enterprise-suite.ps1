@@ -68,7 +68,12 @@ Push-Location $RepoRoot
 try {
     if (-not $SkipRustWorkspaceTests) {
         Invoke-GateStep "rust_workspace_tests" {
-            cargo test --workspace -j 2 $CargoMode
+            cargo test --workspace --exclude qi_inspection_core -j 2 $CargoMode
+        }
+
+        # Match scripts/ci-contract.json: qi_inspection_core capacity_profile requires release optimization.
+        Invoke-GateStep "rust_inspection_core_release_tests" {
+            cargo test -p qi_inspection_core --release -j 2 $CargoMode
         }
     }
 

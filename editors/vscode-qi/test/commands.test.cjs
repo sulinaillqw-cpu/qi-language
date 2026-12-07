@@ -103,6 +103,10 @@ test("VS Code commands qi.replayGolden and qi.verifyCartridge invoke real qi CLI
         assert.ok(notifications.includes("info:Qi Verify Cartridge succeeded"));
     } finally {
         for (const s of subscriptions) s.dispose();
-        fs.rmSync(tmp, { recursive: true, force: true });
+        try {
+            fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        } catch {
+            // Ignore transient Windows Defender/process handle lock during temp cleanup
+        }
     }
 });

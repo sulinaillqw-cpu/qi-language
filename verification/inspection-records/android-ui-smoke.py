@@ -131,9 +131,32 @@ class AndroidSmoke:
             raise AssertionError("The default emulator-5580 target must retain its API-35 baseline")
 
     def dump(self) -> ET.Element:
-        self.device("shell", "uiautomator", "dump", "--compressed", self.dump_path)
-        data = self.device("exec-out", "cat", self.dump_path)
-        self.tree = ET.fromstring(data)
+        last_error: Exception | None = None
+        data = b""
+        for attempt in range(15):
+            dump_out = self.device("shell", "uiautomator", "dump", "--compressed", self.dump_path, check=False)
+            if dump_out.strip() and b"ERROR:" not in dump_out:
+                data = self.device("exec-out", "cat", self.dump_path, check=False)
+                if data.lstrip().startswith(b"<"):
+                    try:
+                        self.tree = ET.fromstring(data)
+                        break
+                    except ET.ParseError as error:
+                        last_error = error
+                else:
+                    last_error = ET.ParseError(
+                        "uiautomator dump did not produce XML: "
+                        + data.decode("utf-8", errors="replace").strip()[:200]
+                    )
+            else:
+                last_error = RuntimeError(
+                    "uiautomator dump failed transiently: "
+                    + dump_out.decode("utf-8", errors="replace").strip()[:200]
+                )
+            if attempt < 14:
+                time.sleep(1.0)
+        else:
+            raise last_error or RuntimeError("uiautomator dump failed after retries")
         self.xml_index += 1
         (self.output / f"ui-{self.xml_index:03d}.xml").write_bytes(data)
         bounds = [self.bounds(node) for node in self.tree.iter("node")]
