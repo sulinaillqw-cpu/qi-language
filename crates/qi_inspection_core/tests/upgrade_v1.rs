@@ -39,11 +39,13 @@ fn evidence_directory(name: &str) -> PathBuf {
     fs::create_dir_all(&base).unwrap();
     let base = base.canonicalize().unwrap();
     assert!(base.starts_with(&verification));
+    static NEXT_UPGRADE_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let directory = base.join(format!("{name}-{}-{nonce}", std::process::id()));
+    let seq = NEXT_UPGRADE_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let directory = base.join(format!("{name}-{}-{seq}-{nonce}", std::process::id()));
     fs::create_dir(&directory).unwrap();
     println!("v1 upgrade evidence {}", directory.display());
     directory

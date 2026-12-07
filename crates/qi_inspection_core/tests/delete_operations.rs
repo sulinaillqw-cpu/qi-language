@@ -16,12 +16,14 @@ use qi_inspection_core::{
     ApplyOutcome, Engine, EngineState,
 };
 
+static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "qi-inspection-delete-{}-{}",
+            "qi-inspection-delete-{}-{}-{}",
             std::process::id(),
+            NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
