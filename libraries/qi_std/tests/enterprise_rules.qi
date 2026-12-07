@@ -1,0 +1,222 @@
+import decimal as dec
+import pattern as pat
+import datetime as dt
+
+// --- 1. CRM Tiered Quote & Rebate Engine ---
+struct QuoteInput {
+    customer_tier: String
+    unit_price: String
+    quantity: Int
+    coupon_code: String
+    quote_time_utc: String
+    promo_expires_utc: String
+}
+
+struct QuoteOutput {
+    accepted: Bool
+    final_total: String
+    discount_rate: String
+    reason: String
+}
+
+fun eval_crm_quote(input: QuoteInput) -> QuoteOutput {
+    let price = dec.parse(input.unit_price)
+    let qty_dec = dec.from_int(input.quantity, 0)
+    let unit = dec.Decimal(mantissa: 0, scale: 2)
+    match price {
+        dec.DecimalResult::Ok(v) => { unit = v }
+        dec.DecimalResult::Err(msg) => {
+            return QuoteOutput(accepted: false, final_total: "0.00", discount_rate: "0.00", reason: msg)
+        }
+    }
+    if input.quantity <= 0 {
+        return QuoteOutput(accepted: false, final_total: "0.00", discount_rate: "0.00", reason: "Quantity must be positive")
+    }
+    let qty = dec.Decimal(mantissa: 0, scale: 0)
+    match qty_dec {
+        dec.DecimalResult::Ok(v) => { qty = v }
+        dec.DecimalResult::Err(msg) => {
+            return QuoteOutput(accepted: false, final_total: "0.00", discount_rate: "0.00", reason: msg)
+        }
+    }
+    let subtotal = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.mul(unit, qty, 2, dec.RoundingMode::HalfEven) {
+        dec.DecimalResult::Ok(v) => { subtotal = v }
+        dec.DecimalResult::Err(msg) => {
+            return QuoteOutput(accepted: false, final_total: "0.00", discount_rate: "0.00", reason: msg)
+        }
+    }
+    // Tier discount: VIP=15%, GOLD=10%, STD=0%
+    let rate_str = "0.00"
+    if input.customer_tier == "VIP" {
+        rate_str = "0.15"
+    } else if input.customer_tier == "GOLD" {
+        rate_str = "0.10"
+    }
+    // Additional 5% coupon if valid format & unexpired
+    if !string_is_empty(input.coupon_code) {
+        match pat.full_matches("^PROMO-[A-Z0-9]{4}$", input.coupon_code) {
+            pat.MatchBoolResult::Ok(promo_ok) => {
+                if promo_ok {
+                    match dt.parse_rfc3339(input.quote_time_utc) {
+                        dt.DateTimeResult::Ok(now_ts) => {
+                            match dt.parse_rfc3339(input.promo_expires_utc) {
+                                dt.DateTimeResult::Ok(exp_ts) => {
+                                    if !dt.is_expired(now_ts, exp_ts) {
+                                        if rate_str == "0.15" {
+                                            rate_str = "0.20"
+                                        } else if rate_str == "0.10" {
+                                            rate_str = "0.15"
+                                        } else {
+                                            rate_str = "0.05"
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let disc_rate = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.parse(rate_str) {
+        dec.DecimalResult::Ok(v) => { disc_rate = v }
+        dec.DecimalResult::Err(_) => {}
+    }
+    let one = dec.Decimal(mantissa: 100, scale: 2)
+    let pay_factor = dec.Decimal(mantissa: 100, scale: 2)
+    match dec.sub(one, disc_rate) {
+        dec.DecimalResult::Ok(v) => { pay_factor = v }
+        dec.DecimalResult::Err(_) => {}
+    }
+    match dec.mul(subtotal, pay_factor, 2, dec.RoundingMode::HalfEven) {
+        dec.DecimalResult::Ok(total) => {
+            return QuoteOutput(accepted: true, final_total: dec.to_string(total), discount_rate: rate_str, reason: "OK")
+        }
+        dec.DecimalResult::Err(msg) => {
+            return QuoteOutput(accepted: false, final_total: "0.00", discount_rate: rate_str, reason: msg)
+        }
+    }
+}
+
+// --- 2. ERP Expense Reimbursement Guard ---
+struct ExpenseClaim {
+    employee_id: String
+    invoice_no: String
+    amount: String
+    category: String
+    occurred_utc: String
+    submitted_utc: String
+}
+
+fun check_erp_expense(claim: ExpenseClaim) -> String {
+    match pat.full_matches("^EMP-[0-9]{5}$", claim.employee_id) {
+        pat.MatchBoolResult::Ok(emp_ok) => {
+            if !emp_ok { return "REJECT:InvalidEmployeeId" }
+        }
+        _ => { return "REJECT:InvalidEmployeeId" }
+    }
+    match pat.full_matches("^INV-[0-9]{8}$", claim.invoice_no) {
+        pat.MatchBoolResult::Ok(inv_ok) => {
+            if !inv_ok { return "REJECT:InvalidInvoiceFormat" }
+        }
+        _ => { return "REJECT:InvalidInvoiceFormat" }
+    }
+    let amt = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.parse(claim.amount) {
+        dec.DecimalResult::Ok(v) => { amt = v }
+        _ => { return "REJECT:InvalidAmount" }
+    }
+    let zero = dec.Decimal(mantissa: 0, scale: 2)
+    if dec.le(amt, zero) {
+        return "REJECT:NonPositiveAmount"
+    }
+    let cap = dec.Decimal(mantissa: 500000, scale: 2)
+    if claim.category == "MEAL" {
+        cap = dec.Decimal(mantissa: 50000, scale: 2)
+    }
+    if dec.gt(amt, cap) {
+        return "REJECT:ExceedsCategoryCap"
+    }
+    match dt.parse_rfc3339(claim.occurred_utc) {
+        dt.DateTimeResult::Ok(occ) => {
+            match dt.parse_rfc3339(claim.submitted_utc) {
+                dt.DateTimeResult::Ok(sub_dt) => {
+                    if dt.diff_seconds(sub_dt, occ) < 0 {
+                        return "REJECT:SubmittedBeforeOccurred"
+                    }
+                    // Must submit within 30 days (2592000 seconds)
+                    if dt.diff_seconds(sub_dt, occ) > 2592000 {
+                        return "REJECT:ClaimWindowExpired"
+                    }
+                }
+                _ => { return "REJECT:InvalidSubmitTime" }
+            }
+        }
+        _ => { return "REJECT:InvalidOccurredTime" }
+    }
+    return "ALLOW"
+}
+
+// --- 3. CMDB Change Admission Gate ---
+fun check_cmdb_change(host: String, change_time_local: String, risk_level: String) -> String {
+    match pat.full_matches("^(prod|stg)-(api|db|worker)-[0-9]{2,3}$", host) {
+        pat.MatchBoolResult::Ok(host_ok) => {
+            if !host_ok { return "DENY:NonCompliantHostname" }
+        }
+        _ => { return "DENY:NonCompliantHostname" }
+    }
+    let holidays = list_append(List<String>(), "2026-12-25")
+    match dt.parse_rfc3339(change_time_local) {
+        dt.DateTimeResult::Ok(ts) => {
+            if risk_level == "HIGH" {
+                // Production high-risk changes only during overnight maintenance window (22:00..06:00), no weekends/holidays
+                if !dt.is_within_change_window(ts, 22, 6, false, holidays) {
+                    return "DENY:OutsideMaintenanceWindow"
+                }
+            }
+        }
+        _ => { return "DENY:InvalidTimestamp" }
+    }
+    return "PERMIT"
+}
+
+fun main() {
+    let q = eval_crm_quote(QuoteInput(
+        customer_tier: "VIP",
+        unit_price: "199.95",
+        quantity: 3,
+        coupon_code: "PROMO-2026",
+        quote_time_utc: "2026-12-07T10:00:00Z",
+        promo_expires_utc: "2026-12-31T23:59:59Z"
+    ))
+    // 199.95 * 3 = 599.85; 20% off -> 599.85 * 0.80 = 479.88
+    assert(q.accepted && q.discount_rate == "0.20" && q.final_total == "479.88")
+
+    let e_ok = check_erp_expense(ExpenseClaim(
+        employee_id: "EMP-10042",
+        invoice_no: "INV-20261207",
+        amount: "320.50",
+        category: "MEAL",
+        occurred_utc: "2026-12-01T12:00:00Z",
+        submitted_utc: "2026-12-07T09:00:00Z"
+    ))
+    assert(e_ok == "ALLOW")
+    let e_cap = check_erp_expense(ExpenseClaim(
+        employee_id: "EMP-10042",
+        invoice_no: "INV-20261207",
+        amount: "650.00",
+        category: "MEAL",
+        occurred_utc: "2026-12-01T12:00:00Z",
+        submitted_utc: "2026-12-07T09:00:00Z"
+    ))
+    assert(e_cap == "REJECT:ExceedsCategoryCap")
+
+    assert(check_cmdb_change("prod-db-01", "2026-12-07T23:15:00+08:00", "HIGH") == "PERMIT")
+    assert(check_cmdb_change("prod-db-01", "2026-12-07T15:00:00+08:00", "HIGH") == "DENY:OutsideMaintenanceWindow")
+    assert(check_cmdb_change("bad_host", "2026-12-07T23:15:00+08:00", "HIGH") == "DENY:NonCompliantHostname")
+}

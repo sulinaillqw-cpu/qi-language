@@ -1,0 +1,14 @@
+[package]
+name = "qi_runtime_jni"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Zero-unsafe JNI bridge over qi_runtime_capi for Java / Kotlin / Android hosts"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qi_runtime_capi = { path = "../qi_runtime_capi" }
+jni = "=0.22.4"
+serde_json = "1.0"

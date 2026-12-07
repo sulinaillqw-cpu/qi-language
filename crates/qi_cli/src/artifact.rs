@@ -116,8 +116,8 @@ pub(crate) fn prepare(analyzed: &AnalyzedProject) -> Result<VerifiedProgram, Cli
             max_type_slots: 100_000,
             max_text_bytes: 1_048_576,
             max_pending_nodes: 100_000,
-            max_workspace_bytes: 67_108_864,
-            max_work: 10_000_000,
+            max_workspace_bytes: 268_435_456,
+            max_work: 100_000_000,
         },
     )
     .map_err(|error| {

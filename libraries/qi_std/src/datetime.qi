@@ -1,0 +1,486 @@
+module datetime
+
+struct Date {
+    year: Int
+    month: Int
+    day: Int
+}
+
+struct DateTime {
+    year: Int
+    month: Int
+    day: Int
+    hour: Int
+    minute: Int
+    second: Int
+    offset_minutes: Int
+}
+
+enum Weekday {
+    Monday
+    Tuesday
+    Wednesday
+    Thursday
+    Friday
+    Saturday
+    Sunday
+}
+
+enum DateResult {
+    Ok(Date)
+    Err(String)
+}
+
+enum DateTimeResult {
+    Ok(DateTime)
+    Err(String)
+}
+
+fun int_max_value() -> Int {
+    return 9223372036854775807
+}
+
+fun int_min_value() -> Int {
+    return -9223372036854775807 - 1
+}
+
+fun floor_div(a: Int, b: Int) -> Int {
+    let q = a / b
+    let r = a - q * b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q = q - 1
+    }
+    return q
+}
+
+fun floor_mod(a: Int, b: Int) -> Int {
+    return a - floor_div(a, b) * b
+}
+
+fun is_leap_year(year: Int) -> Bool {
+    if floor_mod(year, 4) != 0 {
+        return false
+    }
+    if floor_mod(year, 100) != 0 {
+        return true
+    }
+    return floor_mod(year, 400) == 0
+}
+
+fun days_in_month(year: Int, month: Int) -> Int {
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        return 31
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    if month == 2 {
+        if is_leap_year(year) {
+            return 29
+        }
+        return 28
+    }
+    return 0
+}
+
+fun is_valid_date(year: Int, month: Int, day: Int) -> Bool {
+    if year < 1 || year > 9999 {
+        return false
+    }
+    if month < 1 || month > 12 {
+        return false
+    }
+    let dim = days_in_month(year, month)
+    return day >= 1 && day <= dim
+}
+
+fun is_valid_offset(offset_minutes: Int) -> Bool {
+    return offset_minutes >= -1439 && offset_minutes <= 1439
+}
+
+fun make_date(year: Int, month: Int, day: Int) -> DateResult {
+    if !is_valid_date(year, month, day) {
+        return DateResult::Err("InvalidDate")
+    }
+    return DateResult::Ok(Date(year: year, month: month, day: day))
+}
+
+fun make_datetime(
+    year: Int,
+    month: Int,
+    day: Int,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    offset_minutes: Int
+) -> DateTimeResult {
+    if !is_valid_date(year, month, day) {
+        return DateTimeResult::Err("InvalidDate")
+    }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+        return DateTimeResult::Err("InvalidTime")
+    }
+    if !is_valid_offset(offset_minutes) {
+        return DateTimeResult::Err("InvalidOffset")
+    }
+    return DateTimeResult::Ok(DateTime(
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+        offset_minutes: offset_minutes
+    ))
+}
+
+// Howard Hinnant's proleptic Gregorian days_from_civil (1970-01-01 == 0).
+fun days_from_civil(year: Int, month: Int, day: Int) -> Int {
+    let y = year
+    if month <= 2 {
+        y = y - 1
+    }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let m_adj = month - 3
+    if month <= 2 {
+        m_adj = month + 9
+    }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+// Howard Hinnant's civil_from_days (1970-01-01 == 0).
+fun civil_from_days(days: Int) -> Date {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp - 9
+    if mp < 10 {
+        m = mp + 3
+    }
+    if m <= 2 {
+        y = y + 1
+    }
+    return Date(year: y, month: m, day: d)
+}
+
+fun from_unix_seconds(unix_seconds: Int, offset_minutes: Int) -> DateTimeResult {
+    if !is_valid_offset(offset_minutes) {
+        return DateTimeResult::Err("InvalidOffset")
+    }
+    let offset_secs = offset_minutes * 60
+    if offset_secs > 0 && unix_seconds > int_max_value() - offset_secs {
+        return DateTimeResult::Err("DateTimeOutOfRange")
+    }
+    if offset_secs < 0 && unix_seconds < int_min_value() - offset_secs {
+        return DateTimeResult::Err("DateTimeOutOfRange")
+    }
+    let local_secs = unix_seconds + offset_secs
+    let days = floor_div(local_secs, 86400)
+    let sod = floor_mod(local_secs, 86400)
+    let date = civil_from_days(days)
+    if date.year < 1 || date.year > 9999 {
+        return DateTimeResult::Err("DateTimeOutOfRange")
+    }
+    let hour = sod / 3600
+    let rem = sod - hour * 3600
+    let minute = rem / 60
+    let second = rem - minute * 60
+    return DateTimeResult::Ok(DateTime(
+        year: date.year,
+        month: date.month,
+        day: date.day,
+        hour: hour,
+        minute: minute,
+        second: second,
+        offset_minutes: offset_minutes
+    ))
+}
+
+fun to_unix_seconds(dt: DateTime) -> Int {
+    let days = days_from_civil(dt.year, dt.month, dt.day)
+    let local_secs = days * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second
+    return local_secs - dt.offset_minutes * 60
+}
+
+fun pad2(v: Int) -> String {
+    let s = int_to_string(v)
+    if string_length(s) == 1 {
+        return "0" + s
+    }
+    return s
+}
+
+fun pad4(v: Int) -> String {
+    let s = int_to_string(v)
+    let zeros = ""
+    for i in 0..(4 - string_length(s)) {
+        zeros = zeros + "0"
+    }
+    return zeros + s
+}
+
+fun format_date(d: Date) -> String {
+    return pad4(d.year) + "-" + pad2(d.month) + "-" + pad2(d.day)
+}
+
+fun format_rfc3339(dt: DateTime) -> String {
+    let base = pad4(dt.year) + "-" + pad2(dt.month) + "-" + pad2(dt.day) +
+        "T" + pad2(dt.hour) + ":" + pad2(dt.minute) + ":" + pad2(dt.second)
+    if dt.offset_minutes == 0 {
+        return base + "Z"
+    }
+    let sign = "+"
+    let abs_min = dt.offset_minutes
+    if abs_min < 0 {
+        sign = "-"
+        abs_min = -abs_min
+    }
+    let oh = abs_min / 60
+    let om = abs_min - oh * 60
+    return base + sign + pad2(oh) + ":" + pad2(om)
+}
+
+fun parse_uint_digits(text: String, start: Int, count: Int) -> Int {
+    if start < 0 || start + count > string_length(text) {
+        return -1
+    }
+    let acc = 0
+    for i in start..(start + count) {
+        let ch = string_char_at(text, i)
+        if ch < 48 || ch > 57 {
+            return -1
+        }
+        acc = acc * 10 + (ch - 48)
+    }
+    return acc
+}
+
+fun parse_date(text: String) -> DateResult {
+    if string_length(text) != 10 {
+        return DateResult::Err("InvalidDate: expected YYYY-MM-DD")
+    }
+    if string_char_at(text, 4) != 45 || string_char_at(text, 7) != 45 {
+        return DateResult::Err("InvalidDate: expected '-' separators")
+    }
+    let year = parse_uint_digits(text, 0, 4)
+    let month = parse_uint_digits(text, 5, 2)
+    let day = parse_uint_digits(text, 8, 2)
+    if year < 0 || month < 0 || day < 0 {
+        return DateResult::Err("InvalidDate: non-digit field")
+    }
+    return make_date(year, month, day)
+}
+
+fun parse_rfc3339(text: String) -> DateTimeResult {
+    let n = string_length(text)
+    if n < 20 || n > 64 {
+        return DateTimeResult::Err("InvalidDateTime: length out of range")
+    }
+    if string_char_at(text, 4) != 45 || string_char_at(text, 7) != 45 {
+        return DateTimeResult::Err("InvalidDateTime: invalid date separator")
+    }
+    let sep = string_char_at(text, 10)
+    if sep != 84 && sep != 116 {
+        return DateTimeResult::Err("InvalidDateTime: expected 'T' separator")
+    }
+    if string_char_at(text, 13) != 58 || string_char_at(text, 16) != 58 {
+        return DateTimeResult::Err("InvalidDateTime: invalid time separator")
+    }
+    let year = parse_uint_digits(text, 0, 4)
+    let month = parse_uint_digits(text, 5, 2)
+    let day = parse_uint_digits(text, 8, 2)
+    let hour = parse_uint_digits(text, 11, 2)
+    let minute = parse_uint_digits(text, 14, 2)
+    let second = parse_uint_digits(text, 17, 2)
+    if year < 0 || month < 0 || day < 0 || hour < 0 || minute < 0 || second < 0 {
+        return DateTimeResult::Err("InvalidDateTime: invalid numeric component")
+    }
+    let pos = 19
+    if pos < n && string_char_at(text, pos) == 46 {
+        pos = pos + 1
+        let frac_digits = 0
+        while pos < n {
+            let ch = string_char_at(text, pos)
+            if ch < 48 || ch > 57 {
+                break
+            }
+            frac_digits = frac_digits + 1
+            pos = pos + 1
+        }
+        if frac_digits == 0 || frac_digits > 9 {
+            return DateTimeResult::Err("InvalidDateTime: invalid fractional seconds")
+        }
+    }
+    if pos >= n {
+        return DateTimeResult::Err("InvalidDateTime: missing timezone offset")
+    }
+    let tz = string_char_at(text, pos)
+    let offset_minutes = 0
+    if tz == 90 || tz == 122 {
+        if pos + 1 != n {
+            return DateTimeResult::Err("InvalidDateTime: trailing characters after 'Z'")
+        }
+        offset_minutes = 0
+    } else if tz == 43 || tz == 45 {
+        if pos + 6 != n || string_char_at(text, pos + 3) != 58 {
+            return DateTimeResult::Err("InvalidDateTime: expected +HH:MM or -HH:MM offset")
+        }
+        let oh = parse_uint_digits(text, pos + 1, 2)
+        let om = parse_uint_digits(text, pos + 4, 2)
+        if oh < 0 || om < 0 || oh > 23 || om > 59 {
+            return DateTimeResult::Err("InvalidDateTime: offset out of range")
+        }
+        offset_minutes = oh * 60 + om
+        if tz == 45 {
+            offset_minutes = -offset_minutes
+        }
+    } else {
+        return DateTimeResult::Err("InvalidDateTime: invalid timezone designator")
+    }
+    return make_datetime(year, month, day, hour, minute, second, offset_minutes)
+}
+
+fun to_offset(dt: DateTime, target_offset_minutes: Int) -> DateTimeResult {
+    if !is_valid_offset(target_offset_minutes) {
+        return DateTimeResult::Err("InvalidOffset")
+    }
+    let unix_secs = to_unix_seconds(dt)
+    return from_unix_seconds(unix_secs, target_offset_minutes)
+}
+
+fun add_seconds(dt: DateTime, seconds: Int) -> DateTimeResult {
+    let base = to_unix_seconds(dt)
+    if seconds > 0 && base > int_max_value() - seconds {
+        return DateTimeResult::Err("DateTimeOutOfRange")
+    }
+    if seconds < 0 && base < int_min_value() - seconds {
+        return DateTimeResult::Err("DateTimeOutOfRange")
+    }
+    return from_unix_seconds(base + seconds, dt.offset_minutes)
+}
+
+fun add_days(dt: DateTime, days: Int) -> DateTimeResult {
+    if days > 3650000 || days < -3650000 {
+        return DateTimeResult::Err("DateTimeOutOfRange")
+    }
+    return add_seconds(dt, days * 86400)
+}
+
+fun diff_seconds(a: DateTime, b: DateTime) -> Int {
+    return to_unix_seconds(a) - to_unix_seconds(b)
+}
+
+// 1 = Monday .. 7 = Sunday (1970-01-01 was Thursday = 4).
+fun weekday_number(year: Int, month: Int, day: Int) -> Int {
+    let days = days_from_civil(year, month, day)
+    return floor_mod(days + 3, 7) + 1
+}
+
+fun weekday(dt: DateTime) -> Weekday {
+    let n = weekday_number(dt.year, dt.month, dt.day)
+    if n == 1 { return Weekday::Monday }
+    if n == 2 { return Weekday::Tuesday }
+    if n == 3 { return Weekday::Wednesday }
+    if n == 4 { return Weekday::Thursday }
+    if n == 5 { return Weekday::Friday }
+    if n == 6 { return Weekday::Saturday }
+    return Weekday::Sunday
+}
+
+fun is_weekend(dt: DateTime) -> Bool {
+    let n = weekday_number(dt.year, dt.month, dt.day)
+    return n == 6 || n == 7
+}
+
+fun contains_date_str(holidays: List<String>, date_str: String) -> Bool {
+    for i in 0..list_length(holidays) {
+        if list_get(holidays, i) == date_str {
+            return true
+        }
+    }
+    return false
+}
+
+fun is_business_day(dt: DateTime, holidays: List<String>) -> Bool {
+    if is_weekend(dt) {
+        return false
+    }
+    let key = format_date(Date(year: dt.year, month: dt.month, day: dt.day))
+    return !contains_date_str(holidays, key)
+}
+
+fun add_business_days(dt: DateTime, count: Int, holidays: List<String>) -> DateTimeResult {
+    if count > 10000 || count < -10000 {
+        return DateTimeResult::Err("BusinessDayCountOutOfRange")
+    }
+    let step = 1
+    let remaining = count
+    if count < 0 {
+        step = -1
+        remaining = -count
+    }
+    let cur = dt
+    let guard = 0
+    while remaining > 0 {
+        guard = guard + 1
+        if guard > 50000 {
+            return DateTimeResult::Err("BusinessDaySearchLimitExceeded")
+        }
+        match add_days(cur, step) {
+            DateTimeResult::Err(msg) => {
+                return DateTimeResult::Err(msg)
+            }
+            DateTimeResult::Ok(next_dt) => {
+                cur = next_dt
+                if is_business_day(cur, holidays) {
+                    remaining = remaining - 1
+                }
+            }
+        }
+    }
+    return DateTimeResult::Ok(cur)
+}
+
+fun in_window(ts: DateTime, start: DateTime, end: DateTime) -> Bool {
+    let t = to_unix_seconds(ts)
+    return t >= to_unix_seconds(start) && t <= to_unix_seconds(end)
+}
+
+fun is_expired(now_dt: DateTime, expires_at: DateTime) -> Bool {
+    return to_unix_seconds(now_dt) > to_unix_seconds(expires_at)
+}
+
+fun is_within_change_window(
+    dt: DateTime,
+    start_hour: Int,
+    end_hour: Int,
+    allow_weekend: Bool,
+    holidays: List<String>
+) -> Bool {
+    if start_hour < 0 || start_hour > 24 || end_hour < 0 || end_hour > 24 {
+        return false
+    }
+    if !allow_weekend && is_weekend(dt) {
+        return false
+    }
+    let date_key = format_date(Date(year: dt.year, month: dt.month, day: dt.day))
+    if contains_date_str(holidays, date_key) {
+        return false
+    }
+    if start_hour == end_hour {
+        return false
+    }
+    if start_hour < end_hour {
+        return dt.hour >= start_hour && dt.hour < end_hour
+    }
+    // Overnight window (e.g. 22..06).
+    return dt.hour >= start_hour || dt.hour < end_hour
+}

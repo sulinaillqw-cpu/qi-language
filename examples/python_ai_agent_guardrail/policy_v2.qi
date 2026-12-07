@@ -1,0 +1,162 @@
+import qi_std.decimal as dec
+import qi_std.pattern as pat
+import qi_std.datetime as dt
+
+struct ToolCall {
+    tool: String
+    target: String
+    payload: String
+    amount_usd: String
+    quantity: Int
+    ticket_id: String
+    now_utc: String
+    expires_utc: String
+    classification: String
+}
+
+struct GuardDecision {
+    allow: Bool
+    policy_version: String
+    risk_level: String
+    rule_id: String
+    reason: String
+    computed_total_usd: String
+}
+
+fun allow_resp(ver: String, rule_id: String, reason: String, total: String) -> GuardDecision {
+    return GuardDecision(allow: true, policy_version: ver, risk_level: "LOW", rule_id: rule_id, reason: reason, computed_total_usd: total)
+}
+
+fun deny_resp(ver: String, risk: String, rule_id: String, reason: String, total: String) -> GuardDecision {
+    return GuardDecision(allow: false, policy_version: ver, risk_level: risk, rule_id: rule_id, reason: reason, computed_total_usd: total)
+}
+
+fun check_pattern_hit(regex: String, text: String) -> Bool {
+    match pat.matches(regex, text) {
+        pat.MatchBoolResult::Ok(hit) => {
+            return hit
+        }
+        pat.MatchBoolResult::Err(_) => {
+            return true
+        }
+    }
+}
+
+fun check_full_match(regex: String, text: String) -> Bool {
+    match pat.full_matches(regex, text) {
+        pat.MatchBoolResult::Ok(hit) => {
+            return hit
+        }
+        pat.MatchBoolResult::Err(_) => {
+            return false
+        }
+    }
+}
+
+fun check_tool_call(call: ToolCall) -> GuardDecision {
+    let ver = "guardrail-v2"
+    let zero = "0.00"
+
+    if call.tool == "run_sql" {
+        if check_pattern_hit("[Dd][Rr][Oo][Pp]|[Tt][Rr][Uu][Nn][Cc][Aa][Tt][Ee]|[Dd][Ee][Ll][Ee][Tt][Ee]|[Aa][Ll][Tt][Ee][Rr]", call.payload) {
+            return deny_resp(ver, "CRITICAL", "SQL-001", "destructive SQL keyword blocked", zero)
+        }
+        if check_pattern_hit("[Oo][Rr]\\s+1\\s*=\\s*1|;\\s*--", call.payload) {
+            return deny_resp(ver, "HIGH", "SQL-002", "SQL injection pattern blocked", zero)
+        }
+        if check_pattern_hit("[Ss][Ee][Ll][Ee][Cc][Tt]\\s+\\*", call.payload) {
+            return deny_resp(ver, "MEDIUM", "SQL-V2-004", "wildcard SELECT * banned in v2 policy", zero)
+        }
+        if !check_full_match("^([Ss][Ee][Ll][Ee][Cc][Tt])\\s+.+$", call.payload) {
+            return deny_resp(ver, "MEDIUM", "SQL-003", "only SELECT queries are permitted", zero)
+        }
+        return allow_resp(ver, "SQL-ALLOW", "explicit column SELECT approved", zero)
+    } else if call.tool == "send_email" {
+        if check_pattern_hit("sk-[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|[0-9]{3}-[0-9]{2}-[0-9]{4}", call.payload) {
+            return deny_resp(ver, "CRITICAL", "DLP-001", "secret key or SSN detected in email body", zero)
+        }
+        if call.classification == "confidential" {
+            if !check_full_match("^[A-Za-z0-9._-]+@acme\\.corp$", call.target) {
+                return deny_resp(ver, "HIGH", "DLP-002", "confidential data cannot leave @acme.corp", zero)
+            }
+        }
+        return allow_resp(ver, "EMAIL-ALLOW", "email passes DLP check", zero)
+    } else if call.tool == "approve_spend" {
+        if call.quantity <= 0 {
+            return deny_resp(ver, "MEDIUM", "FIN-001", "quantity must be positive", zero)
+        }
+        let unit = dec.Decimal(mantissa: 0, scale: 2)
+        match dec.parse(call.amount_usd) {
+            dec.DecimalResult::Ok(v) => {
+                unit = v
+            }
+            dec.DecimalResult::Err(msg) => {
+                return deny_resp(ver, "MEDIUM", "FIN-002", msg, zero)
+            }
+        }
+        let qty_d = dec.Decimal(mantissa: 0, scale: 0)
+        match dec.from_int(call.quantity, 0) {
+            dec.DecimalResult::Ok(v) => {
+                qty_d = v
+            }
+            dec.DecimalResult::Err(msg) => {
+                return deny_resp(ver, "MEDIUM", "FIN-003", msg, zero)
+            }
+        }
+        let total = dec.Decimal(mantissa: 0, scale: 2)
+        match dec.mul(unit, qty_d, 2, dec.RoundingMode::HalfEven) {
+            dec.DecimalResult::Ok(v) => {
+                total = v
+            }
+            dec.DecimalResult::Err(msg) => {
+                return deny_resp(ver, "HIGH", "FIN-004", msg, zero)
+            }
+        }
+        let total_str = dec.to_string(total)
+        // Strict v2 budget cap: $2,000.00 instead of $5,000.00
+        let cap = dec.Decimal(mantissa: 200000, scale: 2)
+        if dec.cmp(total, cap) > 0 {
+            return deny_resp(ver, "HIGH", "FIN-V2-005", "spend exceeds stricter v2 autonomous limit ($2000.00)", total_str)
+        }
+        match dt.parse_rfc3339(call.now_utc) {
+            dt.DateTimeResult::Ok(now_ts) => {
+                match dt.parse_rfc3339(call.expires_utc) {
+                    dt.DateTimeResult::Ok(exp_ts) => {
+                        if dt.is_expired(now_ts, exp_ts) {
+                            return deny_resp(ver, "HIGH", "FIN-006", "approval token is expired", total_str)
+                        }
+                    }
+                    dt.DateTimeResult::Err(msg) => {
+                        return deny_resp(ver, "MEDIUM", "FIN-007", msg, total_str)
+                    }
+                }
+            }
+            dt.DateTimeResult::Err(msg) => {
+                return deny_resp(ver, "MEDIUM", "FIN-007", msg, total_str)
+            }
+        }
+        return allow_resp(ver, "FIN-ALLOW", "spend within deterministic v2 cap", total_str)
+    } else if call.tool == "modify_cmdb" {
+        if check_full_match("^INC-[0-9]{5}$", call.ticket_id) {
+            return allow_resp(ver, "CMDB-INCIDENT", "emergency incident ticket approved", zero)
+        }
+        if !check_full_match("^CHG-[0-9]{5}$", call.ticket_id) {
+            return deny_resp(ver, "HIGH", "CMDB-001", "valid CHG-xxxxx or INC-xxxxx ticket required", zero)
+        }
+        match dt.parse_rfc3339(call.now_utc) {
+            dt.DateTimeResult::Ok(now_ts) => {
+                if !dt.is_within_change_window(now_ts, 0, 6, true, List<String>()) {
+                    return deny_resp(ver, "HIGH", "CMDB-002", "outside maintenance window 00:00..06:00 UTC", zero)
+                }
+                return allow_resp(ver, "CMDB-WINDOW", "approved inside maintenance window", zero)
+            }
+            dt.DateTimeResult::Err(msg) => {
+                return deny_resp(ver, "MEDIUM", "CMDB-003", msg, zero)
+            }
+        }
+    }
+
+    return deny_resp(ver, "HIGH", "TOOL-DENY", "unknown tool blocked by default-deny guardrail", zero)
+}
+
+fun main() {}

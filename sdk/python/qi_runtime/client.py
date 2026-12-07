@@ -1,0 +1,527 @@
+"""Lightweight Python ctypes SDK for the Qi universal C ABI (`qi_runtime_capi`)."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+class QiByteBuffer(ctypes.Structure):
+    _fields_ = [
+        ("ptr", ctypes.POINTER(ctypes.c_uint8)),
+        ("len", ctypes.c_size_t),
+        ("cap", ctypes.c_size_t),
+    ]
+
+
+class QiRuntimeError(RuntimeError):
+    """Raised when loading, compiling, binding, or managing Qi handles fails."""
+
+    def __init__(self, payload: Dict[str, Any]):
+        self.payload = payload
+        code = payload.get("code", "QiError")
+        stage = payload.get("stage", "unknown")
+        msg = payload.get("message", "unknown error")
+        super().__init__(f"[{stage}:{code}] {msg}")
+
+
+class QiInvocationError(QiRuntimeError):
+    """Raised on rule execution failure (`limit_exceeded`, `cancelled`, `invalid_input`, etc.)."""
+
+    @property
+    def outcome(self) -> str:
+        return str(self.payload.get("outcome", "source_failure"))
+
+    @property
+    def usage(self) -> Dict[str, Any]:
+        return dict(self.payload.get("usage") or {})
+
+
+def _default_lib_name() -> str:
+    if sys.platform == "win32":
+        return "qi_runtime_capi.dll"
+    if sys.platform == "darwin":
+        return "libqi_runtime_capi.dylib"
+    return "libqi_runtime_capi.so"
+
+
+def _find_library(explicit_path: Optional[str] = None) -> str:
+    if explicit_path:
+        return explicit_path
+    env_path = os.environ.get("QI_RUNTIME_CAPI_LIB")
+    if env_path and os.path.exists(env_path):
+        return env_path
+    name = _default_lib_name()
+    repo_root = Path(__file__).resolve().parents[3]
+    for profile in ("release", "debug"):
+        candidate = repo_root / "target" / profile / name
+        if candidate.exists():
+            return str(candidate)
+    return name
+
+
+def _load_capi(lib_path: Optional[str] = None) -> ctypes.CDLL:
+    lib = ctypes.CDLL(_find_library(lib_path))
+
+    lib.qi_runtime_abi_version.argtypes = []
+    lib.qi_runtime_abi_version.restype = ctypes.c_uint32
+
+    lib.qi_runtime_compile.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.qi_runtime_compile.restype = QiByteBuffer
+
+    lib.qi_runtime_load_artifact.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.qi_runtime_load_artifact.restype = QiByteBuffer
+
+    lib.qi_runtime_bind_function.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.qi_runtime_bind_function.restype = QiByteBuffer
+
+    lib.qi_runtime_cancel_token_create.argtypes = []
+    lib.qi_runtime_cancel_token_create.restype = ctypes.c_int64
+
+    lib.qi_runtime_cancel_token_cancel.argtypes = [ctypes.c_int64]
+    lib.qi_runtime_cancel_token_cancel.restype = ctypes.c_int32
+
+    lib.qi_runtime_cancel_token_is_cancelled.argtypes = [ctypes.c_int64]
+    lib.qi_runtime_cancel_token_is_cancelled.restype = ctypes.c_int32
+
+    lib.qi_runtime_cancel_token_free.argtypes = [ctypes.c_int64]
+    lib.qi_runtime_cancel_token_free.restype = ctypes.c_int32
+
+    lib.qi_runtime_invoke.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_int64,
+    ]
+    lib.qi_runtime_invoke.restype = QiByteBuffer
+
+    lib.qi_runtime_program_free.argtypes = [ctypes.c_int64]
+    lib.qi_runtime_program_free.restype = ctypes.c_int32
+
+    lib.qi_runtime_function_free.argtypes = [ctypes.c_int64]
+    lib.qi_runtime_function_free.restype = ctypes.c_int32
+
+    lib.qi_runtime_registry_create.argtypes = []
+    lib.qi_runtime_registry_create.restype = ctypes.c_int64
+
+    lib.qi_runtime_registry_deploy.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.qi_runtime_registry_deploy.restype = QiByteBuffer
+
+    lib.qi_runtime_registry_rollback.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.qi_runtime_registry_rollback.restype = QiByteBuffer
+
+    lib.qi_runtime_registry_invoke.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_int64,
+    ]
+    lib.qi_runtime_registry_invoke.restype = QiByteBuffer
+
+    lib.qi_runtime_registry_metrics.argtypes = [ctypes.c_int64]
+    lib.qi_runtime_registry_metrics.restype = QiByteBuffer
+
+    lib.qi_runtime_registry_audits.argtypes = [ctypes.c_int64, ctypes.c_size_t]
+    lib.qi_runtime_registry_audits.restype = QiByteBuffer
+
+    lib.qi_runtime_registry_free.argtypes = [ctypes.c_int64]
+    lib.qi_runtime_registry_free.restype = ctypes.c_int32
+
+    lib.qi_runtime_keygen.argtypes = []
+    lib.qi_runtime_keygen.restype = QiByteBuffer
+
+    lib.qi_runtime_sign_rule.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    lib.qi_runtime_sign_rule.restype = QiByteBuffer
+
+    lib.qi_runtime_live_handle_count.argtypes = []
+    lib.qi_runtime_live_handle_count.restype = ctypes.c_uint64
+
+    lib.qi_runtime_buffer_free.argtypes = [QiByteBuffer]
+    lib.qi_runtime_buffer_free.restype = None
+
+    return lib
+
+
+def _take_json(lib: ctypes.CDLL, buf: QiByteBuffer) -> Dict[str, Any]:
+    try:
+        if not buf.ptr or buf.len == 0:
+            return {}
+        raw = ctypes.string_at(buf.ptr, buf.len)
+        return json.loads(raw.decode("utf-8"))
+    finally:
+        lib.qi_runtime_buffer_free(buf)
+
+
+def live_handle_count(lib_path: Optional[str] = None) -> int:
+    return int(_load_capi(lib_path).qi_runtime_live_handle_count())
+
+
+class CancelToken:
+    def __init__(self, lib: ctypes.CDLL):
+        self._lib = lib
+        self._handle = int(lib.qi_runtime_cancel_token_create())
+        if self._handle <= 0:
+            raise QiRuntimeError({"code": "CancelCreateFailed", "stage": "init", "message": "failed to create cancel token"})
+
+    @property
+    def handle(self) -> int:
+        return self._handle
+
+    def cancel(self) -> None:
+        if self._handle > 0:
+            self._lib.qi_runtime_cancel_token_cancel(self._handle)
+
+    def is_cancelled(self) -> bool:
+        return self._handle > 0 and self._lib.qi_runtime_cancel_token_is_cancelled(self._handle) == 1
+
+    def close(self) -> None:
+        if self._handle > 0:
+            self._lib.qi_runtime_cancel_token_free(self._handle)
+            self._handle = 0
+
+    def __enter__(self) -> "CancelToken":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class BoundFunction:
+    def __init__(self, lib: ctypes.CDLL, program_handle: int, fn_handle: int, signature: Dict[str, Any]):
+        self._lib = lib
+        self._program_handle = program_handle
+        self._fn_handle = fn_handle
+        self.signature = signature
+
+    def invoke(
+        self,
+        args: Any = None,
+        *,
+        timeout_ms: Optional[int] = None,
+        max_instructions: Optional[int] = None,
+        max_execution_work: Optional[int] = None,
+        max_value_work: Optional[int] = None,
+        limits: Optional[Dict[str, Any]] = None,
+        cancel_token: Optional[CancelToken] = None,
+    ) -> Dict[str, Any]:
+        if self._fn_handle <= 0:
+            raise QiRuntimeError({"code": "ClosedHandle", "stage": "invoke", "message": "function handle is closed"})
+        args_bytes = json.dumps([] if args is None else args).encode("utf-8")
+        lim = dict(limits or {})
+        if timeout_ms is not None:
+            lim["timeout_ms"] = timeout_ms
+        if max_instructions is not None:
+            lim["max_instructions"] = max_instructions
+        if max_execution_work is not None:
+            lim["max_execution_work"] = max_execution_work
+        if max_value_work is not None:
+            lim["max_value_work"] = max_value_work
+        limits_bytes = json.dumps(lim).encode("utf-8") if lim else b""
+        cancel_h = cancel_token.handle if cancel_token else 0
+        payload = _take_json(
+            self._lib,
+            self._lib.qi_runtime_invoke(
+                self._program_handle,
+                self._fn_handle,
+                args_bytes,
+                len(args_bytes),
+                limits_bytes if limits_bytes else None,
+                len(limits_bytes),
+                cancel_h,
+            ),
+        )
+        if not payload.get("ok"):
+            raise QiInvocationError(payload)
+        return payload
+
+    def close(self) -> None:
+        if self._fn_handle > 0:
+            self._lib.qi_runtime_function_free(self._fn_handle)
+            self._fn_handle = 0
+
+    def __enter__(self) -> "BoundFunction":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class Program:
+    def __init__(self, lib: ctypes.CDLL, handle: int, metadata: Dict[str, Any]):
+        self._lib = lib
+        self._handle = handle
+        self.sha256: str = metadata.get("program_sha256", "")
+        self.functions: List[Dict[str, Any]] = list(metadata.get("functions") or [])
+        self._owned_functions: List[BoundFunction] = []
+
+    def bind(self, name: str, signature: Optional[Dict[str, Any]] = None) -> BoundFunction:
+        if self._handle <= 0:
+            raise QiRuntimeError({"code": "ClosedHandle", "stage": "bind", "message": "program handle is closed"})
+        name_bytes = name.encode("utf-8")
+        sig_bytes = json.dumps(signature).encode("utf-8") if signature is not None else b""
+        fn_handle = ctypes.c_int64(0)
+        res = _take_json(
+            self._lib,
+            self._lib.qi_runtime_bind_function(
+                self._handle,
+                name_bytes,
+                len(name_bytes),
+                sig_bytes if sig_bytes else None,
+                len(sig_bytes),
+                ctypes.byref(fn_handle),
+            ),
+        )
+        if not res.get("ok") or fn_handle.value <= 0:
+            raise QiRuntimeError(res)
+        bound = BoundFunction(self._lib, self._handle, int(fn_handle.value), res.get("signature", {}))
+        self._owned_functions.append(bound)
+        return bound
+
+    def close(self) -> None:
+        for fn in self._owned_functions:
+            fn.close()
+        self._owned_functions.clear()
+        if self._handle > 0:
+            self._lib.qi_runtime_program_free(self._handle)
+            self._handle = 0
+
+    def __enter__(self) -> "Program":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class RuleRegistry:
+    def __init__(self, lib: ctypes.CDLL):
+        self._lib = lib
+        self._handle = int(lib.qi_runtime_registry_create())
+        if self._handle <= 0:
+            raise QiRuntimeError({"code": "RegistryCreateFailed", "stage": "init", "message": "failed to create registry"})
+
+    def deploy(
+        self,
+        tenant_id: str,
+        rule_version: str,
+        source: str,
+        *,
+        name: str = "src/main.qi",
+        include_std: str = "auto",
+    ) -> Dict[str, Any]:
+        req = json.dumps({
+            "mode": "sources",
+            "tenant_id": tenant_id,
+            "rule_version": rule_version,
+            "name": name,
+            "source": source,
+            "include_std": include_std,
+        }).encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_deploy(self._handle, req, len(req)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return res["deployment"]
+
+    def deploy_signed(
+        self,
+        envelope: Dict[str, Any],
+        trusted_public_key_hex: str,
+        *,
+        include_std: str = "auto",
+    ) -> Dict[str, Any]:
+        req = json.dumps({
+            "mode": "signed_sources",
+            "envelope": envelope,
+            "trusted_public_key_hex": trusted_public_key_hex,
+            "include_std": include_std,
+        }).encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_deploy(self._handle, req, len(req)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return res["deployment"]
+
+    def rollback(self, tenant_id: str) -> Dict[str, Any]:
+        t = tenant_id.encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_rollback(self._handle, t, len(t)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return res["deployment"]
+
+    def invoke(
+        self,
+        tenant_id: str,
+        function: str,
+        args: Any = None,
+        *,
+        timeout_ms: Optional[int] = None,
+        max_instructions: Optional[int] = None,
+        limits: Optional[Dict[str, Any]] = None,
+        cancel_token: Optional[CancelToken] = None,
+    ) -> Dict[str, Any]:
+        lim = dict(limits or {})
+        if timeout_ms is not None:
+            lim["timeout_ms"] = timeout_ms
+        if max_instructions is not None:
+            lim["max_instructions"] = max_instructions
+        req = json.dumps({
+            "tenant_id": tenant_id,
+            "function": function,
+            "args": [] if args is None else args,
+            "limits": lim,
+        }).encode("utf-8")
+        cancel_h = cancel_token.handle if cancel_token else 0
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_invoke(self._handle, req, len(req), cancel_h))
+        if not res.get("ok"):
+            raise QiInvocationError(res)
+        return res
+
+    def prometheus_metrics(self) -> str:
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_metrics(self._handle))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return str(res["prometheus"])
+
+    def recent_audits(self, limit: int = 50) -> List[Dict[str, Any]]:
+        res = _take_json(self._lib, self._lib.qi_runtime_registry_audits(self._handle, limit))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return list(res["audits"])
+
+    def close(self) -> None:
+        if self._handle > 0:
+            self._lib.qi_runtime_registry_free(self._handle)
+            self._handle = 0
+
+    def __enter__(self) -> "RuleRegistry":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class QiRuntime:
+    """Entry point for compiling/loading Qi rule cartridges in Python hosts."""
+
+    def __init__(self, lib_path: Optional[str] = None):
+        self._lib = _load_capi(lib_path)
+        self.abi_version = int(self._lib.qi_runtime_abi_version())
+
+    def compile(
+        self,
+        source: str,
+        *,
+        name: str = "src/main.qi",
+        include_std: str = "auto",
+    ) -> Program:
+        req = json.dumps({"name": name, "source": source, "include_std": include_std}).encode("utf-8")
+        handle = ctypes.c_int64(0)
+        res = _take_json(self._lib, self._lib.qi_runtime_compile(req, len(req), ctypes.byref(handle)))
+        if not res.get("ok") or handle.value <= 0:
+            raise QiRuntimeError(res)
+        return Program(self._lib, int(handle.value), res)
+
+    def compile_files(
+        self,
+        files: List[Dict[str, str]],
+        *,
+        include_std: str = "auto",
+    ) -> Program:
+        req = json.dumps({"files": files, "include_std": include_std}).encode("utf-8")
+        handle = ctypes.c_int64(0)
+        res = _take_json(self._lib, self._lib.qi_runtime_compile(req, len(req), ctypes.byref(handle)))
+        if not res.get("ok") or handle.value <= 0:
+            raise QiRuntimeError(res)
+        return Program(self._lib, int(handle.value), res)
+
+    def load_artifact(self, artifact_bytes: bytes) -> Program:
+        handle = ctypes.c_int64(0)
+        res = _take_json(
+            self._lib,
+            self._lib.qi_runtime_load_artifact(artifact_bytes, len(artifact_bytes), ctypes.byref(handle)),
+        )
+        if not res.get("ok") or handle.value <= 0:
+            raise QiRuntimeError(res)
+        return Program(self._lib, int(handle.value), res)
+
+    def cancel_token(self) -> CancelToken:
+        return CancelToken(self._lib)
+
+    def registry(self) -> RuleRegistry:
+        return RuleRegistry(self._lib)
+
+    def keygen(self) -> Dict[str, str]:
+        res = _take_json(self._lib, self._lib.qi_runtime_keygen())
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return {"private_pkcs8_hex": res["private_pkcs8_hex"], "public_key_hex": res["public_key_hex"]}
+
+    def sign_rule(
+        self,
+        private_pkcs8_hex: str,
+        tenant_id: str,
+        rule_version: str,
+        payload_utf8: str,
+        *,
+        payload_kind: str = "sources",
+    ) -> Dict[str, Any]:
+        req = json.dumps({
+            "private_pkcs8_hex": private_pkcs8_hex,
+            "tenant_id": tenant_id,
+            "rule_version": rule_version,
+            "payload_kind": payload_kind,
+            "payload_utf8": payload_utf8,
+        }).encode("utf-8")
+        res = _take_json(self._lib, self._lib.qi_runtime_sign_rule(req, len(req)))
+        if not res.get("ok"):
+            raise QiRuntimeError(res)
+        return res["envelope"]
+
+    def live_handle_count(self) -> int:
+        return int(self._lib.qi_runtime_live_handle_count())
+
+    def __enter__(self) -> "QiRuntime":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        pass

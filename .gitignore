@@ -10,6 +10,11 @@ verification/inspection-records/cloud-401/harness/dist/
 **/__pycache__/
 *.pyc
 
+# Host SDK build outputs
+sdk/dotnet/**/bin/
+sdk/dotnet/**/obj/
+sdk/java/out/
+
 # Android / Gradle caches, native build outputs & signing secrets
 platforms/inspection-android/.gradle/
 platforms/inspection-android/.kotlin/

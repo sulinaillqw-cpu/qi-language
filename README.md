@@ -1,6 +1,6 @@
-# Qi Language
+# Qi Language（奇语言）
 
-**Qi Language（Qi 语言）** 是一门面向嵌入式业务规则与跨平台应用的静态强类型高级语言：使用 `.qi` 源文件，拥有独立手写前端与开发工具链，复用相邻 `F:\lianyi编程语言` 工程的共享 Typed IR、受检字节码（v10–v13）与受检虚拟机（类比 Kotlin 之于 JVM）。
+**Qi Language（奇语言，奇怪的奇）** 是一门面向企业级宿主与跨平台应用的**确定性受控业务规则与策略卡带引擎（Deterministic Sandboxed Policy & Business Cartridge Engine）**：使用 `.qi` 源文件，拥有独立手写前端、多语言 C ABI / JNI 运行时与开发工具链，复用相邻 `F:\lianyi编程语言` 工程的共享 Typed IR、受检字节码（v10–v13）与受检虚拟机（类比 Kotlin 之于 JVM）。
 
 ```text
 src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单态化 / 导航）
@@ -14,15 +14,13 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
                 ▼
           lyi_vm（受检虚拟机：内联标量 / 32路持久化分块 List / 扁平调用栈 / 协作额度控制）
                 │
-        ┌───────┼───────────────┬─────────────────────┐
-        ▼       ▼               ▼                     ▼
-     qi_cli  qi_host_sdk   qi_app_runner     qi_inspection_core
-   (LSP/DAP  (嵌入式规则     (Windows & Unix    (SQLite v1/v2迁移)
-    Registry  计量与宿主      安全本地I/O)             │
-    Release)   服务)                        ┌─────────┼─────────┐
-                                            ▼         ▼         ▼
-                                         Windows   Android    Apple
-                                         eframe   JNI/Kotlin  C ABI/Swift
+        ┌───────┼──────────────────┬──────────────────┬──────────────────┐
+        ▼       ▼                  ▼                  ▼                  ▼
+     qi_cli  qi_host_sdk    qi_runtime_capi / jni  qi_app_runner  qi_inspection_core
+    (LSP/DAP (多租户治理      (Python / C# / Java   (Windows/Unix  (SQLite v1/v2迁移)
+     replay   Schema JSON     / Go 通用 C ABI)       安全本地I/O)        │
+     Registry 计量与热切)                                           ┌────┼────┐
+     Release)                                                      Win  And Apple
 ```
 
 ---
@@ -30,9 +28,14 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 ## 核心特性与当前能力
 
 - **语言能力**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`）、`Float`（有限 `f64`）、`Bool`、`String`（UTF-8 Unicode scalar）、`Unit`、名义 `struct`/`enum`、穷尽 `match`、不可变结构共享 `List<T>` 与 `Map<K, V>`、`module`/`import`、泛型单态化、一等函数值与按值捕获闭包、短路逻辑与结构相等。
-- **受控与可计量执行**（[宿主 SDK](docs/host-sdk/README.md)）：`qi_host_sdk` 对输入构造、VM 运行与输出解码分阶段记账，支持指令/工作量/槽位/深度预算、取消 token 与绝对 deadline，失败时不泄露部分输出且保留旧状态。
+- **受控与可计量执行及多租户治理**（[宿主 SDK](docs/host-sdk/README.md)）：`qi_host_sdk` 对输入构造、VM 运行与输出解码分阶段记账，支持指令/工作量/槽位/深度预算、取消 token 与绝对 deadline，失败时不泄露部分输出且保留旧状态；内置 JSON ↔ Qi 强类型 Schema 编解码器与 `MultiTenantRuleRegistry`（Ed25519 签名验证、`Arc` 原子热切换、一键回滚、结构化审计队列与 Prometheus 指标导出）。
+- **通用 C ABI / JNI 与多语言宿主 SDK**：`qi_runtime_capi`（63-bit 代际检查句柄隔离、`#![forbid(unsafe_code)]` 核心不变、`unsafe` 仅收敛于 C 边界）与 `qi_runtime_jni`（零 `unsafe` 块）已为 **Python (`ctypes`)、C# / .NET 9 (`P/Invoke`)、Java (`JNI`)** 提供轻量宿主 SDK 与零泄漏实测，并提供 **Go (`cgo`)** 源码绑定。
+- **企业规则标准库三件套（`libraries/qi_std`）**：
+  - `qi_std.decimal`：受检定点数（scale `0..=12`、五种显式舍入模式、防溢出与除零保护）；
+  - `qi_std.pattern`：Thompson NFA 线性时间正则匹配（`O(|states|*|text|)`，防 ReDoS 指数回溯）；
+  - `qi_std.datetime`：无隐式时钟依赖的纯逻辑 RFC3339 / 工作日 / 有效期 / 变更窗口计算。
 - **完整工具链与编辑器**（[工具指南](docs/language-toolchain/README.md)）：
-  - `qi` CLI：`new`、`check`、`run`、`run --bounded [--metrics]`、`build`、`run-artifact`、`test`、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
+  - `qi` CLI：`new`、`check`、`run`、`run --bounded [--metrics]`、`build`、`run-artifact`、`test`、`replay`（历史单据 JSONL 黄金回归录制与字段级 Diff 对比）、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
   - 包管理与签名分发：`qi deps lock|update|bundle|publish|serve|fetch|install|keygen|publisher init|rotate|revoke|renew|export`；支持本地/自建 HTTP 签名 Registry、Ed25519 根签 `keys.json` 自动密钥轮换、防回滚与撤销清单。
   - 发布校验与更新检查：`qi release sign|verify` 与 `qi self-update --check`（Ed25519 根信任校验、防降级版本下限与工件 SHA-256 校验）。
   - VS Code 扩展 `0.1.432`（`editors/vscode-qi`）：语法高亮、异步分析、精确跳转、语义引用查找、跨文件重命名与 DAP 调试。
@@ -45,8 +48,12 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 | 目录 / Crate | 说明 |
 | --- | --- |
 | `crates/qi_frontend` | 词法、语法、语义分析、模块、泛型单态化、闭包/函数值、List/Map 与声明级导航 |
-| `crates/qi_cli` | `qi` CLI、LSP、DAP、格式化、制品运行、签名依赖/HTTP Registry 与 Release 自更新检查（`#![forbid(unsafe_code)]`） |
-| `crates/qi_host_sdk` | 嵌入式宿主 SDK（可复用编译、分阶段资源控制、文件/时间/JSON/HTTP/SQLite 服务） |
+| `crates/qi_cli` | `qi` CLI（含 `qi replay` 黄金回归）、LSP、DAP、格式化、制品运行、签名依赖/HTTP Registry 与 Release 自更新检查（`#![forbid(unsafe_code)]`） |
+| `crates/qi_host_sdk` | 嵌入式宿主 SDK（可复用编译、内置 `qi_std`、JSON Schema 编解码、多租户签名热切与可观测性、分阶段资源控制、`#![forbid(unsafe_code)]`） |
+| `crates/qi_runtime_capi` | 通用多语言 C ABI 动态/静态库与头文件 `qi_runtime_capi.h`（63-bit 代际句柄隔离，支持编译/制品加载/限额熔断/取消/多租户热切） |
+| `crates/qi_runtime_jni` | 通用 Java JNI 动态库桥接层（零 `unsafe` 块，透传 `qi_runtime_capi::api`） |
+| `sdk/` | 多语言宿主轻量 SDK：`python`（ctypes）、`dotnet`（.NET 9 P/Invoke）、`java`（JDK 8+ JNI）、`go`（cgo 源码） |
+| `examples/` | 端到端旗舰样板：`python_ai_agent_guardrail`（AI Agent 确定性安全护栏）与 `python_crm_cmdb_gateway`（多租户 CRM 算价 & CMDB 变更闸门） |
 | `crates/qi_app_runner` | 能力受限本地应用运行器（Windows NTFS + Unix/macOS POSIX `O_NOFOLLOW`/原子无覆盖发布后端） |
 | `crates/qi_inspection_core` | 巡检记录共享核心：Qi 业务调用编排、严格 JSON 编解码、SQLite 持久化与 v1→v2 迁移引擎（`#![forbid(unsafe_code)]`） |
 | `crates/qi_inspection_desktop` | 巡检记录 Windows 桌面端（`eframe` + `rfd`） |
@@ -74,7 +81,25 @@ Pop-Location
 
 # 运行共享 VM 全部测试 + Qi 全工作区测试
 cargo test --manifest-path ..\lianyi编程语言\Cargo.toml --workspace --offline
-cargo test --workspace --offline
+cargo test --workspace -j 2 --offline
+
+# 构建 Release CLI 与多语言 C ABI / JNI 动态库
+cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni --offline
+
+# 运行 qi_std 企业规则标准库全部测试（decimal / pattern / datetime / enterprise_rules 等）
+Push-Location libraries\qi_std
+..\..\target\release\qi.exe test
+Pop-Location
+
+# 多语言宿主 SDK 实测（正常执行 + 死循环/超时熔断 + 零句柄泄漏）
+python sdk\python\test_qi_runtime.py
+dotnet run --project sdk\dotnet\QiRuntime\QiRuntime.csproj
+javac -d sdk\java\out sdk\java\src\dev\qi\runtime\*.java; java -cp sdk\java\out dev.qi.runtime.QiSmokeTest
+
+# 旗舰 Python 样板与 qi replay 黄金单据回归
+python examples\python_ai_agent_guardrail\demo_guardrail.py
+python examples\python_crm_cmdb_gateway\demo_gateway.py
+.\target\release\qi.exe replay --source examples/python_crm_cmdb_gateway/tenant_acme_v1.qi --dataset examples/python_crm_cmdb_gateway/golden_crm_quotes.jsonl
 
 # 验证 Unix / macOS local_io 后端编译（通过已安装的 Unix 目标）
 cargo check -p qi_app_runner --target x86_64-linux-android --offline
@@ -113,7 +138,7 @@ python verification/inspection-records/android-device-16kib-check.py --apk dist/
 
 | 平台 / 目标 | 当前已实现内容 | 已验证范围 | 仍需目标硬件/外部环境的验收项 |
 | --- | --- | --- | --- |
-| **Windows x64** | 完整工具链、VS Code 扩展、桌面巡检应用、HTTP Registry & Release 验签、SQLite v1/v2 迁移 | 全工作区测试、真实 VS Code 6 阶段与升级验收、巡检窗口 30 阶段、CLI 11 命令、445/446 性能对比 | 独立第二台 Windows 机器（此前云电脑计划已取消）；正式商业 EV 代码签名 |
+| **Windows x64** | 完整工具链（含 `qi replay`）、`qi_runtime_capi` / `qi_runtime_jni`、Python/.NET 9/Java 宿主 SDK 与 AI Agent/CRM 样板、VS Code 扩展、桌面巡检应用、HTTP Registry & Release 验签、SQLite v1/v2 迁移 | 全工作区测试、`qi_std` 8 项规则测试、Python 3.12 / .NET 9 / OpenJDK 8 实机熔断与零泄漏回归、旗舰 Python 样板与 `qi replay` 实测、445/446 性能对比 | Go cgo（当前宿主机未安装 Go 工具链，仅源码交付）；独立第二台 Windows 机器与商业 EV 代码签名 |
 | **Android** | JNI 桥接、Kotlin/Gradle 工程、16 KiB ELF 对齐、Release 签名与 ProGuard 配置、真机核验脚本 | API 35 x86_64 模拟器托管 CI 16 阶段 UI 验收（`dist/qi-inspection-android-431-r2.apk`）、离线双 ABI 16 KiB 对齐核验 | 物理 arm64 手机与真实 16 KiB 页设备实机运行、正式 Release Keystore 签名归档 |
 | **macOS / iOS / iPadOS** | `qi_app_runner` Unix/POSIX `local_io` 后端、`qi_inspection_apple` C ABI 库与头文件、`platforms/inspection-apple` Swift Package 与 XCFramework 脚本 | `qi_app_runner` Unix 目标交叉编译检查（x86_64/aarch64）、POSIX 路径单测、Apple C ABI 全会话周期 Rust 集成测试 | macOS / Xcode 实机编译、SwiftUI 界面与真机签名运行 |
 | **公共生态** | 自建签名 HTTP Registry（`qi deps publish/serve`）、`qi release sign/verify`、`qi self-update --check`、SQLite v1→v2 迁移 | 本地真实 TCP/HTTP 端到端测试、防降级/防篡改测试、v1→v2 迁移与故障回滚测试 | 公网域名托管服务、外部团队长期生产运行数据 |
@@ -122,7 +147,7 @@ python verification/inspection-records/android-device-16kib-check.py --apk dist/
 
 ## 关键文档与历史阶段归档
 
-- **项目介绍与定位**：[一页项目介绍](docs/QI_PROJECT_INTRO_20261117.md) · [三条产品定位](docs/QI_POSITIONING_20261117.md) · [438 受控执行实证](docs/QI_ADVANTAGE_EVIDENCE_20261117.md) · [Qi/Lua/Wasmtime 对照](docs/QI_LUA_WASMTIME_COMPARISON_20261117.md) · [Qi/Go/C# 先导实测](docs/QI_COMPARISON_PILOT_20261117.md)
+- **演进战略与项目定位**：[下一阶段演进目标（2026–2027）](docs/QI_NEXT_STAGE_GOALS_20261207.md) · [多语言对比与选型准则](docs/LANGUAGE_STRATEGY_AND_SELECTION_GUIDE_20261207.md) · [一页项目介绍](docs/QI_PROJECT_INTRO_20261117.md) · [三条产品定位](docs/QI_POSITIONING_20261117.md) · [438 受控执行实证](docs/QI_ADVANTAGE_EVIDENCE_20261117.md) · [Qi/Lua/Wasmtime 对照](docs/QI_LUA_WASMTIME_COMPARISON_20261117.md) · [Qi/Go/C# 先导实测](docs/QI_COMPARISON_PILOT_20261117.md)
 - **语言与工程规则**：[GEMINI.md](GEMINI.md) · [语言参考](docs/language-reference/REFERENCE.md) · [函数值与闭包](docs/language-reference/FUNCTION_VALUES.md) · [工具指南](docs/language-toolchain/README.md) · [宿主 SDK](docs/host-sdk/README.md) · [CI 入口说明](CI.md) · [版本兼容政策](docs/RELEASE_COMPATIBILITY_391.md) · [SQLite 恢复基线](docs/inspection-records/STORAGE_RECOVERY_391.md)
 - **里程碑交付记录**：
   - [需求 431 交付结果](docs/CONTINUATION_431_RESULTS.md)（Windows 工具链 `dist/qi-toolchain-431-r3.zip`、VS Code 0.1.432、Android APK `dist/qi-inspection-android-431-r2.apk`）

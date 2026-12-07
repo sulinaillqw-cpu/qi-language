@@ -1,0 +1,61 @@
+import datetime as dt
+
+fun unwrap_dt(res: dt.DateTimeResult) -> dt.DateTime {
+    match res {
+        dt.DateTimeResult::Ok(v) => {
+            return v
+        }
+        dt.DateTimeResult::Err(_) => {
+            assert(false)
+            return dt.DateTime(year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0, offset_minutes: 0)
+        }
+    }
+}
+
+fun is_dt_err(res: dt.DateTimeResult) -> Bool {
+    match res {
+        dt.DateTimeResult::Ok(_) => {
+            return false
+        }
+        dt.DateTimeResult::Err(_) => {
+            return true
+        }
+    }
+}
+
+fun main() {
+    // Leap day + timezone offset round-trip
+    let leap = unwrap_dt(dt.parse_rfc3339("2024-02-29T23:59:59+08:00"))
+    let next_sec = unwrap_dt(dt.add_seconds(leap, 1))
+    assert(dt.format_rfc3339(next_sec) == "2024-03-01T00:00:00+08:00")
+    let utc = unwrap_dt(dt.to_offset(next_sec, 0))
+    assert(dt.format_rfc3339(utc) == "2024-02-29T16:00:00Z")
+    assert(dt.diff_seconds(next_sec, leap) == 1)
+
+    // Invalid non-leap Feb 29 rejected
+    assert(is_dt_err(dt.parse_rfc3339("2023-02-29T00:00:00Z")))
+    assert(is_dt_err(dt.parse_rfc3339("2024-13-01T00:00:00Z")))
+
+    // Pre-1970 epoch support
+    let pre = unwrap_dt(dt.from_unix_seconds(-1, 0))
+    assert(dt.format_rfc3339(pre) == "1969-12-31T23:59:59Z")
+
+    // Weekday & business day calculations with holidays
+    // 2026-12-07 is Monday
+    let mon = unwrap_dt(dt.parse_rfc3339("2026-12-07T10:00:00+08:00"))
+    assert(dt.weekday(mon) == dt.Weekday::Monday)
+    assert(!dt.is_weekend(mon))
+    let holidays = list_append(List<String>(), "2026-12-08")
+    assert(!dt.is_business_day(unwrap_dt(dt.add_days(mon, 1)), holidays))
+    let plus2 = unwrap_dt(dt.add_business_days(mon, 2, holidays))
+    // Skips Tue 2026-12-08 (holiday) -> Wed 2026-12-09 (1), Thu 2026-12-10 (2)
+    assert(dt.format_rfc3339(plus2) == "2026-12-10T10:00:00+08:00")
+
+    // CMDB change window & expiry
+    let win_open = unwrap_dt(dt.parse_rfc3339("2026-12-07T23:30:00+08:00"))
+    let win_closed = unwrap_dt(dt.parse_rfc3339("2026-12-07T14:00:00+08:00"))
+    assert(dt.is_within_change_window(win_open, 22, 6, false, holidays))
+    assert(!dt.is_within_change_window(win_closed, 22, 6, false, holidays))
+    assert(dt.is_expired(plus2, mon))
+    assert(!dt.is_expired(mon, plus2))
+}

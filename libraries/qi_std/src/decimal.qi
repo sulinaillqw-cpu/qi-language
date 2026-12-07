@@ -1,0 +1,962 @@
+module decimal
+
+enum RoundingMode {
+    HalfUp
+    HalfEven
+    Trunc
+    Floor
+    Ceil
+}
+
+struct Decimal {
+    mantissa: Int
+    scale: Int
+}
+
+enum DecimalResult {
+    Ok(Decimal)
+    Err(String)
+}
+
+fun max_scale() -> Int {
+    return 12
+}
+
+fun limb_base() -> Int {
+    return 1000000000
+}
+
+fun int_min_value() -> Int {
+    return -9223372036854775807 - 1
+}
+
+fun int_max_value() -> Int {
+    return 9223372036854775807
+}
+
+fun mod_pos(value: Int, divisor: Int) -> Int {
+    return value - (value / divisor) * divisor
+}
+
+fun pow10(exp: Int) -> Int {
+    let result = 1
+    for i in 0..exp {
+        result = result * 10
+    }
+    return result
+}
+
+fun validate_scale(scale: Int) -> Bool {
+    return scale >= 0 && scale <= max_scale()
+}
+
+fun from_parts(mantissa: Int, scale: Int) -> DecimalResult {
+    if !validate_scale(scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if mantissa == int_min_value() {
+        return DecimalResult::Err("Decimal mantissa overflow")
+    }
+    return DecimalResult::Ok(Decimal(mantissa: mantissa, scale: scale))
+}
+
+fun from_int(value: Int, scale: Int) -> DecimalResult {
+    if !validate_scale(scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if value == int_min_value() {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    let neg = value < 0
+    let mag = value
+    if neg {
+        mag = -value
+    }
+    let factor = pow10(scale)
+    if mag > int_max_value() / factor {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    let scaled = mag * factor
+    if neg {
+        scaled = -scaled
+    }
+    return DecimalResult::Ok(Decimal(mantissa: scaled, scale: scale))
+}
+
+fun zero(scale: Int) -> DecimalResult {
+    return from_parts(0, scale)
+}
+
+fun parse(text: String) -> DecimalResult {
+    let length = string_length(text)
+    if length == 0 {
+        return DecimalResult::Err("InvalidDecimal: empty string")
+    }
+    let idx = 0
+    let neg = false
+    let first = string_char_at(text, 0)
+    if first == 45 {
+        neg = true
+        idx = 1
+    } else if first == 43 {
+        idx = 1
+    }
+    if idx >= length {
+        return DecimalResult::Err("InvalidDecimal: missing digits")
+    }
+    let saw_dot = false
+    let int_digits = 0
+    let frac_digits = 0
+    let mag = 0
+    let max_val = int_max_value()
+    while idx < length {
+        let ch = string_char_at(text, idx)
+        if ch == 46 {
+            if saw_dot {
+                return DecimalResult::Err("InvalidDecimal: multiple decimal points")
+            }
+            if int_digits == 0 {
+                return DecimalResult::Err("InvalidDecimal: missing leading integer digit")
+            }
+            saw_dot = true
+            idx = idx + 1
+            continue
+        }
+        if ch < 48 || ch > 57 {
+            return DecimalResult::Err("InvalidDecimal: unexpected character")
+        }
+        let digit = ch - 48
+        if saw_dot {
+            frac_digits = frac_digits + 1
+            if frac_digits > max_scale() {
+                return DecimalResult::Err("Decimal scale exceeds 12")
+            }
+        } else {
+            int_digits = int_digits + 1
+        }
+        if mag > (max_val - digit) / 10 {
+            return DecimalResult::Err("Decimal overflow")
+        }
+        mag = mag * 10 + digit
+        idx = idx + 1
+    }
+    if saw_dot && frac_digits == 0 {
+        return DecimalResult::Err("InvalidDecimal: trailing decimal point")
+    }
+    let signed_val = mag
+    if neg && mag > 0 {
+        signed_val = -mag
+    }
+    return DecimalResult::Ok(Decimal(mantissa: signed_val, scale: frac_digits))
+}
+
+fun to_string(value: Decimal) -> String {
+    let mantissa = value.mantissa
+    let scale = value.scale
+    if scale < 0 || scale > max_scale() {
+        return "InvalidDecimal"
+    }
+    if mantissa == int_min_value() {
+        return "OverflowDecimal"
+    }
+    let neg = mantissa < 0
+    let mag = mantissa
+    if neg {
+        mag = -mantissa
+    }
+    let prefix = ""
+    if neg {
+        prefix = "-"
+    }
+    if scale == 0 {
+        return prefix + int_to_string(mag)
+    }
+    let factor = pow10(scale)
+    let int_part = mag / factor
+    let frac_part = mod_pos(mag, factor)
+    let frac_str = int_to_string(frac_part)
+    let pad = scale - string_length(frac_str)
+    let zeros = ""
+    for i in 0..pad {
+        zeros = zeros + "0"
+    }
+    return prefix + int_to_string(int_part) + "." + zeros + frac_str
+}
+
+fun negate(value: Decimal) -> DecimalResult {
+    if !validate_scale(value.scale) {
+        return DecimalResult::Err("InvalidDecimal scale")
+    }
+    if value.mantissa == int_min_value() {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    return DecimalResult::Ok(Decimal(mantissa: -value.mantissa, scale: value.scale))
+}
+
+fun abs(value: Decimal) -> DecimalResult {
+    if !validate_scale(value.scale) {
+        return DecimalResult::Err("InvalidDecimal scale")
+    }
+    if value.mantissa == int_min_value() {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    let mag = value.mantissa
+    if mag < 0 {
+        mag = -mag
+    }
+    return DecimalResult::Ok(Decimal(mantissa: mag, scale: value.scale))
+}
+
+// Big unsigned integer represented as base-10^9 limbs (little-endian).
+fun big_trim(limbs: List<Int>) -> List<Int> {
+    let n = list_length(limbs)
+    while n > 0 && list_get(limbs, n - 1) == 0 {
+        n = n - 1
+    }
+    if n == list_length(limbs) {
+        return limbs
+    }
+    let out = List<Int>()
+    for i in 0..n {
+        out = list_append(out, list_get(limbs, i))
+    }
+    return out
+}
+
+fun big_from_u63(value: Int) -> List<Int> {
+    let out = List<Int>()
+    let v = value
+    let base = limb_base()
+    while v > 0 {
+        out = list_append(out, mod_pos(v, base))
+        v = v / base
+    }
+    return out
+}
+
+fun big_is_zero(limbs: List<Int>) -> Bool {
+    return list_length(big_trim(limbs)) == 0
+}
+
+fun big_cmp(a: List<Int>, b: List<Int>) -> Int {
+    let ta = big_trim(a)
+    let tb = big_trim(b)
+    let la = list_length(ta)
+    let lb = list_length(tb)
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    let i = la
+    while i > 0 {
+        i = i - 1
+        let va = list_get(ta, i)
+        let vb = list_get(tb, i)
+        if va < vb {
+            return -1
+        }
+        if va > vb {
+            return 1
+        }
+    }
+    return 0
+}
+
+fun big_add(a: List<Int>, b: List<Int>) -> List<Int> {
+    let la = list_length(a)
+    let lb = list_length(b)
+    let n = la
+    if lb > n {
+        n = lb
+    }
+    let base = limb_base()
+    let out = List<Int>()
+    let carry = 0
+    for i in 0..n {
+        let va = 0
+        if i < la {
+            va = list_get(a, i)
+        }
+        let vb = 0
+        if i < lb {
+            vb = list_get(b, i)
+        }
+        let sum = va + vb + carry
+        out = list_append(out, mod_pos(sum, base))
+        carry = sum / base
+    }
+    if carry > 0 {
+        out = list_append(out, carry)
+    }
+    return big_trim(out)
+}
+
+// Precondition: a >= b
+fun big_sub(a: List<Int>, b: List<Int>) -> List<Int> {
+    let la = list_length(a)
+    let lb = list_length(b)
+    let base = limb_base()
+    let out = List<Int>()
+    let borrow = 0
+    for i in 0..la {
+        let va = list_get(a, i)
+        let vb = 0
+        if i < lb {
+            vb = list_get(b, i)
+        }
+        let diff = va - vb - borrow
+        if diff < 0 {
+            diff = diff + base
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        out = list_append(out, diff)
+    }
+    return big_trim(out)
+}
+
+fun big_mul_small(a: List<Int>, k: Int) -> List<Int> {
+    if k == 0 || list_length(a) == 0 {
+        return List<Int>()
+    }
+    let base = limb_base()
+    let out = List<Int>()
+    let carry = 0
+    for i in 0..list_length(a) {
+        let prod = list_get(a, i) * k + carry
+        out = list_append(out, mod_pos(prod, base))
+        carry = prod / base
+    }
+    while carry > 0 {
+        out = list_append(out, mod_pos(carry, base))
+        carry = carry / base
+    }
+    return big_trim(out)
+}
+
+fun big_mul(a: List<Int>, b: List<Int>) -> List<Int> {
+    let ta = big_trim(a)
+    let tb = big_trim(b)
+    let la = list_length(ta)
+    let lb = list_length(tb)
+    if la == 0 || lb == 0 {
+        return List<Int>()
+    }
+    let base = limb_base()
+    let total_len = la + lb
+    let acc = List<Int>()
+    for k in 0..total_len {
+        acc = list_append(acc, 0)
+    }
+    for i in 0..la {
+        let va = list_get(ta, i)
+        let carry = 0
+        for j in 0..lb {
+            let idx = i + j
+            let cur = list_get(acc, idx) + va * list_get(tb, j) + carry
+            acc = list_set(acc, idx, mod_pos(cur, base))
+            carry = cur / base
+        }
+        let next_idx = i + lb
+        while carry > 0 {
+            let cur = list_get(acc, next_idx) + carry
+            acc = list_set(acc, next_idx, mod_pos(cur, base))
+            carry = cur / base
+            next_idx = next_idx + 1
+        }
+    }
+    return big_trim(acc)
+}
+
+struct BigDivSmallResult {
+    quot: List<Int>
+    rem: Int
+}
+
+fun big_div_small(a: List<Int>, d: Int) -> BigDivSmallResult {
+    let ta = big_trim(a)
+    let la = list_length(ta)
+    if la == 0 {
+        return BigDivSmallResult(quot: List<Int>(), rem: 0)
+    }
+    let base = limb_base()
+    let rev_q = List<Int>()
+    let rem = 0
+    let i = la
+    while i > 0 {
+        i = i - 1
+        let cur = rem * base + list_get(ta, i)
+        rev_q = list_append(rev_q, cur / d)
+        rem = mod_pos(cur, d)
+    }
+    let quot = List<Int>()
+    let j = list_length(rev_q)
+    while j > 0 {
+        j = j - 1
+        quot = list_append(quot, list_get(rev_q, j))
+    }
+    return BigDivSmallResult(quot: big_trim(quot), rem: rem)
+}
+
+fun big_mul_pow10(a: List<Int>, exp: Int) -> List<Int> {
+    let cur = big_trim(a)
+    let rem_exp = exp
+    while rem_exp >= 9 {
+        cur = big_mul_small(cur, limb_base())
+        rem_exp = rem_exp - 9
+    }
+    if rem_exp > 0 {
+        cur = big_mul_small(cur, pow10(rem_exp))
+    }
+    return cur
+}
+
+struct BigDivResult {
+    quot: List<Int>
+    rem: List<Int>
+}
+
+// Multi-limb unsigned division using base-10^9 digit-by-digit binary search.
+fun big_div(a: List<Int>, b: List<Int>) -> BigDivResult {
+    let ta = big_trim(a)
+    let tb = big_trim(b)
+    if big_cmp(ta, tb) < 0 {
+        return BigDivResult(quot: List<Int>(), rem: ta)
+    }
+    let base = limb_base()
+    let rem = List<Int>()
+    let rev_q = List<Int>()
+    let i = list_length(ta)
+    while i > 0 {
+        i = i - 1
+        let shifted = List<Int>()
+        shifted = list_append(shifted, list_get(ta, i))
+        for k in 0..list_length(rem) {
+            shifted = list_append(shifted, list_get(rem, k))
+        }
+        rem = big_trim(shifted)
+        let qdigit = 0
+        if big_cmp(rem, tb) >= 0 {
+            let lo = 1
+            let hi = base - 1
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2
+                let prod = big_mul_small(tb, mid)
+                let cmp_res = big_cmp(prod, rem)
+                if cmp_res <= 0 {
+                    qdigit = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if qdigit > 0 {
+                rem = big_sub(rem, big_mul_small(tb, qdigit))
+            }
+        }
+        rev_q = list_append(rev_q, qdigit)
+    }
+    let quot = List<Int>()
+    let j = list_length(rev_q)
+    while j > 0 {
+        j = j - 1
+        quot = list_append(quot, list_get(rev_q, j))
+    }
+    return BigDivResult(quot: big_trim(quot), rem: big_trim(rem))
+}
+
+fun big_to_u63(limbs: List<Int>) -> Int {
+    let t = big_trim(limbs)
+    let n = list_length(t)
+    if n == 0 {
+        return 0
+    }
+    if n > 3 {
+        return -1
+    }
+    let base = limb_base()
+    let acc = 0
+    let max_val = int_max_value()
+    let i = n
+    while i > 0 {
+        i = i - 1
+        let limb = list_get(t, i)
+        if acc > (max_val - limb) / base {
+            return -1
+        }
+        acc = acc * base + limb
+    }
+    return acc
+}
+
+fun big_is_odd(limbs: List<Int>) -> Bool {
+    let t = big_trim(limbs)
+    if list_length(t) == 0 {
+        return false
+    }
+    return mod_pos(list_get(t, 0), 2) == 1
+}
+
+fun should_increment_round(
+    quot: List<Int>,
+    rem: List<Int>,
+    den: List<Int>,
+    neg: Bool,
+    mode: RoundingMode
+) -> Bool {
+    if big_is_zero(rem) {
+        return false
+    }
+    let twice_rem = big_mul_small(rem, 2)
+    let half_cmp = big_cmp(twice_rem, den)
+    match mode {
+        RoundingMode::Trunc => {
+            return false
+        }
+        RoundingMode::HalfUp => {
+            return half_cmp >= 0
+        }
+        RoundingMode::HalfEven => {
+            if half_cmp > 0 {
+                return true
+            }
+            if half_cmp < 0 {
+                return false
+            }
+            return big_is_odd(quot)
+        }
+        RoundingMode::Floor => {
+            return neg
+        }
+        RoundingMode::Ceil => {
+            return !neg
+        }
+    }
+}
+
+fun finish_unsigned_result(mag: List<Int>, neg: Bool, target_scale: Int) -> DecimalResult {
+    let u63 = big_to_u63(mag)
+    if u63 < 0 {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    let signed_val = u63
+    if neg && u63 > 0 {
+        signed_val = -u63
+    }
+    return DecimalResult::Ok(Decimal(mantissa: signed_val, scale: target_scale))
+}
+
+fun div_and_round(
+    num: List<Int>,
+    den: List<Int>,
+    neg: Bool,
+    target_scale: Int,
+    mode: RoundingMode
+) -> DecimalResult {
+    let res = big_div(num, den)
+    let q = res.quot
+    if should_increment_round(q, res.rem, den, neg, mode) {
+        q = big_add(q, big_from_u63(1))
+    }
+    return finish_unsigned_result(q, neg, target_scale)
+}
+
+fun abs_limbs(value: Decimal) -> List<Int> {
+    let m = value.mantissa
+    if m == int_min_value() {
+        let limbs = List<Int>()
+        limbs = list_append(limbs, 854775808)
+        limbs = list_append(limbs, 223372036)
+        return list_append(limbs, 9)
+    }
+    if m < 0 {
+        m = -m
+    }
+    return big_from_u63(m)
+}
+
+fun round_i64_div(mag: Int, den: Int, neg: Bool, mode: RoundingMode) -> Int {
+    let q = mag / den
+    let rem = mag - q * den
+    if rem == 0 {
+        return q
+    }
+    let other = den - rem
+    match mode {
+        RoundingMode::Trunc => {
+            return q
+        }
+        RoundingMode::HalfUp => {
+            if rem >= other {
+                return q + 1
+            }
+            return q
+        }
+        RoundingMode::HalfEven => {
+            if rem > other {
+                return q + 1
+            }
+            if rem < other {
+                return q
+            }
+            if mod_pos(q, 2) == 1 {
+                return q + 1
+            }
+            return q
+        }
+        RoundingMode::Floor => {
+            if neg {
+                return q + 1
+            }
+            return q
+        }
+        RoundingMode::Ceil => {
+            if !neg {
+                return q + 1
+            }
+            return q
+        }
+    }
+}
+
+fun signed_from_u63(u63: Int, neg: Bool) -> Int {
+    if neg {
+        if u63 > 0 {
+            return -u63
+        }
+    }
+    return u63
+}
+
+fun rescale(value: Decimal, target_scale: Int, mode: RoundingMode) -> DecimalResult {
+    if !validate_scale(value.scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if !validate_scale(target_scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if value.mantissa == int_min_value() {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    if value.scale == target_scale {
+        return DecimalResult::Ok(value)
+    }
+    let neg = value.mantissa < 0
+    let mag_i64 = value.mantissa
+    if neg {
+        mag_i64 = -mag_i64
+    }
+    if target_scale > value.scale {
+        let factor = pow10(target_scale - value.scale)
+        if mag_i64 > int_max_value() / factor {
+            return DecimalResult::Err("Decimal overflow")
+        }
+        return DecimalResult::Ok(Decimal(mantissa: signed_from_u63(mag_i64 * factor, neg), scale: target_scale))
+    }
+    let den_i64 = pow10(value.scale - target_scale)
+    let q = round_i64_div(mag_i64, den_i64, neg, mode)
+    return DecimalResult::Ok(Decimal(mantissa: signed_from_u63(q, neg), scale: target_scale))
+}
+
+fun add(left: Decimal, right: Decimal) -> DecimalResult {
+    if !validate_scale(left.scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if !validate_scale(right.scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if left.mantissa == int_min_value() {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    if right.mantissa == int_min_value() {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    if left.scale == right.scale {
+        let a = left.mantissa
+        let b = right.mantissa
+        let max_v = int_max_value()
+        if b > 0 {
+            if a <= max_v - b {
+                return DecimalResult::Ok(Decimal(mantissa: a + b, scale: left.scale))
+            }
+            return DecimalResult::Err("Decimal overflow")
+        }
+        if a >= -max_v - b {
+            return DecimalResult::Ok(Decimal(mantissa: a + b, scale: left.scale))
+        }
+        return DecimalResult::Err("Decimal overflow")
+    }
+    let target_scale = left.scale
+    if right.scale > target_scale {
+        target_scale = right.scale
+    }
+    let fa = pow10(target_scale - left.scale)
+    let fb = pow10(target_scale - right.scale)
+    let mag_a = left.mantissa
+    if mag_a < 0 { mag_a = -mag_a }
+    let mag_b = right.mantissa
+    if mag_b < 0 { mag_b = -mag_b }
+    let max_v = int_max_value()
+    if mag_a <= max_v / fa {
+        if mag_b <= max_v / fb {
+            let sa = signed_from_u63(mag_a * fa, left.mantissa < 0)
+            let sb = signed_from_u63(mag_b * fb, right.mantissa < 0)
+            if sb > 0 {
+                if sa <= max_v - sb {
+                    return DecimalResult::Ok(Decimal(mantissa: sa + sb, scale: target_scale))
+                }
+            } else if sa >= -max_v - sb {
+                return DecimalResult::Ok(Decimal(mantissa: sa + sb, scale: target_scale))
+            }
+        }
+    }
+    let a = big_mul_pow10(abs_limbs(left), target_scale - left.scale)
+    let b = big_mul_pow10(abs_limbs(right), target_scale - right.scale)
+    let neg_a = left.mantissa < 0
+    let neg_b = right.mantissa < 0
+    if neg_a == neg_b {
+        return finish_unsigned_result(big_add(a, b), neg_a, target_scale)
+    }
+    let cmp_mag = big_cmp(a, b)
+    if cmp_mag == 0 {
+        return DecimalResult::Ok(Decimal(mantissa: 0, scale: target_scale))
+    }
+    if cmp_mag > 0 {
+        return finish_unsigned_result(big_sub(a, b), neg_a, target_scale)
+    }
+    return finish_unsigned_result(big_sub(b, a), neg_b, target_scale)
+}
+
+fun sub(left: Decimal, right: Decimal) -> DecimalResult {
+    match negate(right) {
+        DecimalResult::Err(msg) => {
+            return DecimalResult::Err(msg)
+        }
+        DecimalResult::Ok(neg_right) => {
+            return add(left, neg_right)
+        }
+    }
+}
+
+fun mul(left: Decimal, right: Decimal, target_scale: Int, mode: RoundingMode) -> DecimalResult {
+    if !validate_scale(left.scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if !validate_scale(right.scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if !validate_scale(target_scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if left.mantissa == int_min_value() {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    if right.mantissa == int_min_value() {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    if left.mantissa == 0 {
+        return DecimalResult::Ok(Decimal(mantissa: 0, scale: target_scale))
+    }
+    if right.mantissa == 0 {
+        return DecimalResult::Ok(Decimal(mantissa: 0, scale: target_scale))
+    }
+    let neg = (left.mantissa < 0) != (right.mantissa < 0)
+    let mag_a = left.mantissa
+    if mag_a < 0 { mag_a = -mag_a }
+    let mag_b = right.mantissa
+    if mag_b < 0 { mag_b = -mag_b }
+    let raw_scale = left.scale + right.scale
+    let max_v = int_max_value()
+    if mag_a <= max_v / mag_b {
+        let prod_i64 = mag_a * mag_b
+        if target_scale >= raw_scale {
+            let diff = target_scale - raw_scale
+            if diff <= 12 {
+                let f = pow10(diff)
+                if prod_i64 <= max_v / f {
+                    return DecimalResult::Ok(Decimal(mantissa: signed_from_u63(prod_i64 * f, neg), scale: target_scale))
+                }
+            }
+        } else {
+            let diff = raw_scale - target_scale
+            if diff <= 12 {
+                let den_i64 = pow10(diff)
+                let q = round_i64_div(prod_i64, den_i64, neg, mode)
+                return DecimalResult::Ok(Decimal(mantissa: signed_from_u63(q, neg), scale: target_scale))
+            }
+        }
+    }
+    let prod = big_mul(abs_limbs(left), abs_limbs(right))
+    if target_scale >= raw_scale {
+        let up = big_mul_pow10(prod, target_scale - raw_scale)
+        return finish_unsigned_result(up, neg, target_scale)
+    }
+    let den = big_mul_pow10(big_from_u63(1), raw_scale - target_scale)
+    return div_and_round(prod, den, neg, target_scale, mode)
+}
+
+fun div(left: Decimal, right: Decimal, target_scale: Int, mode: RoundingMode) -> DecimalResult {
+    if !validate_scale(left.scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if !validate_scale(right.scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if !validate_scale(target_scale) {
+        return DecimalResult::Err("Decimal scale must be between 0 and 12")
+    }
+    if left.mantissa == int_min_value() {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    if right.mantissa == int_min_value() {
+        return DecimalResult::Err("Decimal overflow")
+    }
+    if right.mantissa == 0 {
+        return DecimalResult::Err("DivisionByZero")
+    }
+    if left.mantissa == 0 {
+        return DecimalResult::Ok(Decimal(mantissa: 0, scale: target_scale))
+    }
+    let neg = (left.mantissa < 0) != (right.mantissa < 0)
+    let mag_a = left.mantissa
+    if mag_a < 0 { mag_a = -mag_a }
+    let mag_b = right.mantissa
+    if mag_b < 0 { mag_b = -mag_b }
+    let shift = target_scale + right.scale - left.scale
+    let max_v = int_max_value()
+    if shift >= 0 {
+        if shift <= 12 {
+            let f = pow10(shift)
+            if mag_a <= max_v / f {
+                let q = round_i64_div(mag_a * f, mag_b, neg, mode)
+                return DecimalResult::Ok(Decimal(mantissa: signed_from_u63(q, neg), scale: target_scale))
+            }
+        }
+    } else {
+        let neg_shift = -shift
+        if neg_shift <= 12 {
+            let f = pow10(neg_shift)
+            if mag_b <= max_v / f {
+                let q = round_i64_div(mag_a, mag_b * f, neg, mode)
+                return DecimalResult::Ok(Decimal(mantissa: signed_from_u63(q, neg), scale: target_scale))
+            }
+        }
+    }
+    let num = abs_limbs(left)
+    let den = abs_limbs(right)
+    if shift > 0 {
+        num = big_mul_pow10(num, shift)
+    } else if shift < 0 {
+        den = big_mul_pow10(den, -shift)
+    }
+    return div_and_round(num, den, neg, target_scale, mode)
+}
+
+fun cmp(left: Decimal, right: Decimal) -> Int {
+    let neg_a = left.mantissa < 0
+    let neg_b = right.mantissa < 0
+    if left.mantissa == 0 {
+        if right.mantissa == 0 {
+            return 0
+        }
+    }
+    if neg_a {
+        if !neg_b {
+            return -1
+        }
+    }
+    if !neg_a {
+        if neg_b {
+            return 1
+        }
+    }
+    if left.scale == right.scale {
+        if left.mantissa < right.mantissa { return -1 }
+        if left.mantissa > right.mantissa { return 1 }
+        return 0
+    }
+    let target_scale = left.scale
+    if right.scale > target_scale {
+        target_scale = right.scale
+    }
+    let fa = pow10(target_scale - left.scale)
+    let fb = pow10(target_scale - right.scale)
+    let mag_a = left.mantissa
+    if mag_a < 0 {
+        if mag_a == int_min_value() {
+            let a = big_mul_pow10(abs_limbs(left), target_scale - left.scale)
+            let b = big_mul_pow10(abs_limbs(right), target_scale - right.scale)
+            return -big_cmp(a, b)
+        }
+        mag_a = -mag_a
+    }
+    let mag_b = right.mantissa
+    if mag_b < 0 {
+        if mag_b == int_min_value() {
+            let a = big_mul_pow10(abs_limbs(left), target_scale - left.scale)
+            let b = big_mul_pow10(abs_limbs(right), target_scale - right.scale)
+            return -big_cmp(a, b)
+        }
+        mag_b = -mag_b
+    }
+    let max_v = int_max_value()
+    if mag_a <= max_v / fa {
+        if mag_b <= max_v / fb {
+            let sa = mag_a * fa
+            let sb = mag_b * fb
+            if sa < sb {
+                if neg_a { return 1 }
+                return -1
+            }
+            if sa > sb {
+                if neg_a { return -1 }
+                return 1
+            }
+            return 0
+        }
+    }
+    let a = big_mul_pow10(abs_limbs(left), target_scale - left.scale)
+    let b = big_mul_pow10(abs_limbs(right), target_scale - right.scale)
+    let c = big_cmp(a, b)
+    if neg_a {
+        return -c
+    }
+    return c
+}
+
+fun eq(left: Decimal, right: Decimal) -> Bool {
+    return cmp(left, right) == 0
+}
+
+fun lt(left: Decimal, right: Decimal) -> Bool {
+    return cmp(left, right) < 0
+}
+
+fun le(left: Decimal, right: Decimal) -> Bool {
+    return cmp(left, right) <= 0
+}
+
+fun gt(left: Decimal, right: Decimal) -> Bool {
+    return cmp(left, right) > 0
+}
+
+fun ge(left: Decimal, right: Decimal) -> Bool {
+    return cmp(left, right) >= 0
+}
+
+fun min(left: Decimal, right: Decimal) -> Decimal {
+    if cmp(left, right) <= 0 {
+        return left
+    }
+    return right
+}
+
+fun max(left: Decimal, right: Decimal) -> Decimal {
+    if cmp(left, right) >= 0 {
+        return left
+    }
+    return right
+}

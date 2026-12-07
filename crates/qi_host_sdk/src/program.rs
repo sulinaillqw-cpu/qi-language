@@ -1,24 +1,52 @@
 //! Reusable trusted Typed compilation and checked invocation through the shared VM.
 use crate::limits::{checkpoint, Measured, OperationLimits, OperationUsage, Stage};
+use crate::schema_json::{decode_value, describe_type, encode_value, JsonSchemaError};
+use crate::services::{json as bounded_json, ServiceError, ServiceLimits};
+use crate::stdlib::{attach_qi_std, StdAttachmentMode};
+use lyi_build::{
+    decode_artifact, CodecAbort, CodecControl, CodecError, CodecLimits, CodecOptions,
+    DecodedProgram,
+};
 use lyi_bytecode::{
     lower_application_for_preparation, lower_typed_program_for_preparation, prepare_application,
-    prepare_program, BytecodeLoweringError, FunctionId, PreparationError, PreparationLimits,
-    TypedLoweringOptions, VerifiedProgram,
+    prepare_program,
+    schema::{ListSchemaLimits, Schema, SchemaLimits},
+    BytecodeLoweringError, FunctionId, PreparationError, PreparationLimits, TypedLoweringOptions,
+    VerifiedProgram,
 };
 use lyi_diagnostics::{Diagnostic, SourceMap, Span};
-use lyi_hir::{schema::Schema, Type};
+use lyi_hir::Type;
 use lyi_vm::{
     run_checked_function_with_lists, CheckedRuntimeErrorKind, CheckedValue, ValueContext,
     ValueError,
 };
 use qi_frontend::QiSourceFile;
-use std::{fmt, sync::Arc};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{fmt, sync::Arc, time::Instant};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SourceLocation {
     pub source_name: String,
     pub line: usize,
     pub column: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct StageTimingsUs {
+    pub input_us: u64,
+    pub run_us: u64,
+    pub output_us: u64,
+    pub total_us: u64,
+}
+
+#[derive(Debug)]
+pub struct MeasuredInvocation<T> {
+    pub value: T,
+    pub stdout: String,
+    pub usage: OperationUsage,
+    pub timings: StageTimingsUs,
 }
 
 #[derive(Debug)]
@@ -26,9 +54,12 @@ pub enum HostErrorKind {
     Compile(Vec<Diagnostic>),
     Lower(BytecodeLoweringError),
     Prepare(PreparationError),
+    Artifact(CodecError),
     Binding(String),
     Value(ValueError),
     Runtime(CheckedRuntimeErrorKind),
+    SchemaCodec(String),
+    Service(ServiceError),
     MissingReturn,
 }
 
@@ -49,6 +80,7 @@ impl HostError {
             | HostErrorKind::Runtime(CheckedRuntimeErrorKind::Value {
                 error: ValueError::Cancelled,
             }) => "cancelled",
+            HostErrorKind::Service(service) if service.code == "Cancelled" => "cancelled",
             HostErrorKind::Value(
                 ValueError::DeadlineExceeded
                 | ValueError::LimitExceeded { .. }
@@ -66,8 +98,61 @@ impl HostError {
                     | ValueError::ListElementsExceeded
                     | ValueError::ArrayRequestBytesExceeded,
             }) => "limit_exceeded",
-            HostErrorKind::Value(_) if self.stage == Stage::Input => "invalid_input",
+            HostErrorKind::Service(service) if service.code.ends_with("Exceeded") => {
+                "limit_exceeded"
+            }
+            HostErrorKind::Value(_) | HostErrorKind::SchemaCodec(_) | HostErrorKind::Service(_)
+                if self.stage == Stage::Input =>
+            {
+                "invalid_input"
+            }
             _ => "source_failure",
+        }
+    }
+
+    pub fn code(&self) -> String {
+        match &self.kind {
+            HostErrorKind::Compile(diags) => diags
+                .first()
+                .map(|d| d.code().to_owned())
+                .unwrap_or_else(|| "QI_COMPILE".into()),
+            HostErrorKind::Lower(_) => "LYI_LOWER".into(),
+            HostErrorKind::Prepare(_) => "LYI_PREPARE".into(),
+            HostErrorKind::Artifact(_) => "LYI_ARTIFACT".into(),
+            HostErrorKind::Binding(_) => "QI_BIND".into(),
+            HostErrorKind::Value(err) => format!("{err:?}"),
+            HostErrorKind::Runtime(err) => format!("{err:?}"),
+            HostErrorKind::SchemaCodec(_) => "QI_SCHEMA_CODEC".into(),
+            HostErrorKind::Service(err) => err.code.clone(),
+            HostErrorKind::MissingReturn => "QI_MISSING_RETURN".into(),
+        }
+    }
+
+    pub fn describe(&self, sources: Option<&SourceMap>) -> String {
+        match &self.kind {
+            HostErrorKind::Compile(diags) => {
+                if let Some(map) = sources {
+                    diags
+                        .iter()
+                        .map(|d| d.render(map))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    diags
+                        .iter()
+                        .map(|d| format!("{}: {}", d.code(), d.message()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }
+            HostErrorKind::Lower(err) => err.to_string(),
+            HostErrorKind::Prepare(err) => err.to_string(),
+            HostErrorKind::Artifact(err) => err.to_string(),
+            HostErrorKind::Binding(msg) | HostErrorKind::SchemaCodec(msg) => msg.clone(),
+            HostErrorKind::Value(err) => err.to_string(),
+            HostErrorKind::Runtime(err) => format!("{err:?}"),
+            HostErrorKind::Service(err) => err.to_string(),
+            HostErrorKind::MissingReturn => "function did not return a value".into(),
         }
     }
 }
@@ -80,10 +165,54 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
+pub fn usage_to_json(usage: &OperationUsage, timings: Option<&StageTimingsUs>) -> Value {
+    let val = |v: Option<lyi_vm::ValueUsage>| {
+        v.map(|v| {
+            json!({
+                "stored_nodes": v.stored_nodes,
+                "stored_slots": v.stored_slots,
+                "stored_string_bytes": v.stored_string_bytes,
+                "reference_copies": v.reference_copies,
+                "work": v.work,
+            })
+        })
+    };
+    let list = |l: Option<lyi_vm::ListUsage>| {
+        l.map(|l| {
+            json!({
+                "array_request_bytes": l.array_request_bytes,
+                "checkpoints": l.checkpoints,
+            })
+        })
+    };
+    let exec = usage.execution.map(|e| {
+        json!({
+            "instructions": e.instructions,
+            "work": e.work,
+            "workspace_bytes": e.workspace_bytes,
+            "peak_operand_slots": e.peak_operand_slots,
+            "peak_frames": e.peak_frames,
+            "peak_frame_slots": e.peak_frame_slots,
+            "stdout_bytes": e.stdout_bytes,
+        })
+    });
+    json!({
+        "input_values": val(usage.input_values),
+        "input_lists": list(usage.input_lists),
+        "execution": exec,
+        "runtime_values": val(usage.runtime_values),
+        "runtime_lists": list(usage.runtime_lists),
+        "output_values": val(usage.output_values),
+        "output_lists": list(usage.output_lists),
+        "timings_us": timings,
+    })
+}
+
 #[derive(Debug)]
 pub struct Program {
     verified: VerifiedProgram,
     sources: SourceMap,
+    sha256: String,
     identity: Arc<()>,
 }
 
@@ -97,6 +226,79 @@ impl BoundFunction {
         self.function
     }
 }
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+struct ContinueCodec;
+impl CodecControl for ContinueCodec {
+    fn observe(&self, _: u64) -> Result<(), CodecAbort> {
+        Ok(())
+    }
+}
+
+fn default_codec_limits() -> CodecLimits {
+    CodecLimits {
+        max_file_bytes: 32 * 1_048_576,
+        max_sources: 4096,
+        max_source_path_bytes: 4096,
+        max_declared_source_bytes: 16 * 1_048_576,
+        max_one_text_bytes: 1_048_576,
+        max_text_bytes: 16 * 1_048_576,
+        max_named_types: 4096,
+        max_list_types: 4096,
+        max_members: 100_000,
+        max_functions: 4096,
+        max_parameters: 100_000,
+        max_locals: 100_000,
+        max_instructions: 100_000,
+        max_workspace_bytes: 268_435_456,
+        max_work: 100_000_000,
+        max_legacy_cells: 100_000,
+        checkpoint_bytes: 4096,
+    }
+}
+
+fn default_schema_limits() -> SchemaLimits {
+    SchemaLimits {
+        max_declarations: 4096,
+        max_fields_per_struct: 4096,
+        max_variants_per_enum: 4096,
+        max_payloads_per_variant: 4096,
+        max_total_members: 100_000,
+        max_name_bytes: 4096,
+        max_total_name_bytes: 1_048_576,
+        max_depth: 64,
+        max_validation_work: 10_000_000,
+    }
+}
+
+fn default_list_schema_limits() -> ListSchemaLimits {
+    ListSchemaLimits {
+        max_raw_list_descriptors: 4096,
+        max_list_descriptors: 4096,
+        max_combined_type_nodes: 8192,
+        max_combined_type_edges: 100_000,
+        max_combined_type_depth: 64,
+        max_list_resolution_work: 10_000_000,
+    }
+}
+
+fn default_preparation_limits() -> PreparationLimits {
+    PreparationLimits {
+        max_functions: 4096,
+        max_instructions: 100_000,
+        max_type_slots: 100_000,
+        max_stack_depth: 4096,
+        max_pending_nodes: 100_000,
+        max_input_text_bytes: 16 * 1_048_576,
+        max_saved_state_slots: 1_000_000,
+        max_workspace_bytes: 268_435_456,
+        max_work: 100_000_000,
+    }
+}
+
 impl Program {
     pub fn compile(name: &str, source: &str) -> Result<Self, HostError> {
         Self::compile_sources(&[QiSourceFile {
@@ -108,6 +310,15 @@ impl Program {
     pub fn compile_sources(files: &[QiSourceFile]) -> Result<Self, HostError> {
         Self::compile_profile(files, false)
     }
+
+    pub fn compile_with_std(
+        files: &[QiSourceFile],
+        std_mode: StdAttachmentMode,
+    ) -> Result<Self, HostError> {
+        let augmented = attach_qi_std(files, std_mode);
+        Self::compile_profile(&augmented, false)
+    }
+
     pub fn compile_application(name: &str, source: &str) -> Result<Self, HostError> {
         Self::compile_profile(
             &[QiSourceFile {
@@ -117,12 +328,71 @@ impl Program {
             true,
         )
     }
+
+    /// Decodes and verifies a precompiled `.lybc` (v11-v13 typed) rule cartridge.
+    pub fn from_artifact_bytes(bytes: &[u8]) -> Result<Self, HostError> {
+        let codec_limits = default_codec_limits();
+        let schema_limits = default_schema_limits();
+        let list_limits = default_list_schema_limits();
+        let prep_limits = default_preparation_limits();
+        let control = ContinueCodec;
+        let options = CodecOptions {
+            limits: &codec_limits,
+            schema: &schema_limits,
+            lists: &list_limits,
+            preparation: &prep_limits,
+            control: &control,
+        };
+        let empty = SourceMap::new();
+        let decoded = decode_artifact(bytes, &options).map_err(|error| {
+            make_error(
+                &empty,
+                Stage::Prepare,
+                HostErrorKind::Artifact(error),
+                None,
+                OperationUsage::default(),
+            )
+        })?;
+        let verified = match decoded.program {
+            DecodedProgram::Typed(verified) => verified,
+            DecodedProgram::Legacy(_) | DecodedProgram::Application(_) => {
+                return Err(make_error(
+                    &empty,
+                    Stage::Prepare,
+                    HostErrorKind::Binding(
+                        "artifact must be a Typed rule cartridge (build with `qi build`)".into(),
+                    ),
+                    None,
+                    OperationUsage::default(),
+                ));
+            }
+        };
+        let mut sources = SourceMap::new();
+        for src in &decoded.metadata.sources {
+            sources.add_source(&src.path, "");
+        }
+        Ok(Self {
+            verified,
+            sources,
+            sha256: sha256_hex(bytes),
+            identity: Arc::new(()),
+        })
+    }
+
     fn compile_profile(files: &[QiSourceFile], application: bool) -> Result<Self, HostError> {
         let mut sources = SourceMap::new();
+        let mut hasher = Sha256::new();
         let source_ids = files
             .iter()
-            .map(|file| sources.add_source(&file.name, &file.text))
+            .map(|file| {
+                hasher.update(&(file.name.len() as u32).to_le_bytes());
+                hasher.update(file.name.as_bytes());
+                hasher.update(&(file.text.len() as u64).to_le_bytes());
+                hasher.update(file.text.as_bytes());
+                sources.add_source(&file.name, &file.text)
+            })
             .collect::<Vec<_>>();
+        let sha256 = format!("{:x}", hasher.finalize());
         let analyze = if application {
             qi_frontend::analyze_application
         } else {
@@ -154,8 +424,8 @@ impl Program {
                 max_type_slots: 100_000,
                 max_text_bytes: 1_048_576,
                 max_pending_nodes: 100_000,
-                max_workspace_bytes: 67_108_864,
-                max_work: 10_000_000,
+                max_workspace_bytes: 268_435_456,
+                max_work: 100_000_000,
             },
         )
         .map_err(|error| {
@@ -186,8 +456,8 @@ impl Program {
                 max_pending_nodes: 100_000,
                 max_input_text_bytes: 1_048_576,
                 max_saved_state_slots: 1_000_000,
-                max_workspace_bytes: 67_108_864,
-                max_work: 10_000_000,
+                max_workspace_bytes: 268_435_456,
+                max_work: 100_000_000,
             },
         )
         .map_err(|error| {
@@ -203,8 +473,13 @@ impl Program {
         Ok(Self {
             verified,
             sources,
+            sha256,
             identity: Arc::new(()),
         })
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
     }
     pub fn schema(&self) -> Option<&Schema> {
         self.verified.program().schema()
@@ -232,6 +507,70 @@ impl Program {
             OperationUsage::default(),
         )
     }
+
+    /// Binds a function by name without requiring the host to construct Rust `Type`
+    /// values upfront (useful for C ABI / dynamic JSON hosts).
+    pub fn bind_any(&self, name: &str) -> Result<BoundFunction, HostError> {
+        let program = self.verified.program();
+        let function = program
+            .by_name(name)
+            .ok_or_else(|| self.binding_error(format!("missing function {name}")))?;
+        let _signature = program
+            .signatures()
+            .and_then(|signatures| signatures.get(function.index()))
+            .ok_or_else(|| self.binding_error(format!("missing signature {name}")))?;
+        Ok(BoundFunction {
+            function,
+            identity: self.identity.clone(),
+        })
+    }
+
+    pub fn function_signature(&self, function: &BoundFunction) -> Result<(Vec<Type>, Type), HostError> {
+        if !Arc::ptr_eq(&self.identity, &function.identity) {
+            return Err(self.binding_error("function belongs to another compiled program"));
+        }
+        let sig = self
+            .verified
+            .program()
+            .signatures()
+            .and_then(|sigs| sigs.get(function.function.index()))
+            .ok_or_else(|| self.binding_error("missing function signature"))?;
+        Ok((sig.parameter_types.clone(), sig.return_type.clone()))
+    }
+
+    pub fn functions_metadata(&self) -> Value {
+        let program = self.verified.program();
+        let schema = program.schema();
+        let signatures = program.signatures();
+        let items: Vec<Value> = program
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.name.starts_with("$qi$"))
+            .map(|(idx, f)| {
+                let sig = signatures.and_then(|s| s.get(idx));
+                let params: Vec<Value> = sig
+                    .map(|s| {
+                        s.parameter_types
+                            .iter()
+                            .map(|t| describe_type(schema, t))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ret = sig
+                    .map(|s| describe_type(schema, &s.return_type))
+                    .unwrap_or(Value::Null);
+                json!({
+                    "name": f.name,
+                    "arity": f.arity,
+                    "parameters": params,
+                    "return_type": ret,
+                })
+            })
+            .collect();
+        Value::Array(items)
+    }
+
     pub fn bind_function(
         &self,
         name: &str,
@@ -359,6 +698,219 @@ impl Program {
         Ok(Measured {
             value: decoded.map_err(|error| value_error(Stage::Output, error, usage.clone()))?,
             usage,
+        })
+    }
+
+    /// Invokes a bound function with strict UTF-8 JSON bytes input and returns
+    /// JSON output, stdout, 3-stage resource usage, and microsecond timings.
+    pub fn invoke_json_bytes(
+        &self,
+        function: &BoundFunction,
+        args_json: &[u8],
+        limits: &OperationLimits,
+        service_limits: &ServiceLimits,
+    ) -> Result<MeasuredInvocation<Value>, HostError> {
+        let total_start = Instant::now();
+        if !Arc::ptr_eq(&self.identity, &function.identity) {
+            return Err(self.binding_error("function belongs to another compiled program"));
+        }
+        let usage = OperationUsage::default();
+        let parsed = if args_json.is_empty() {
+            Value::Array(Vec::new())
+        } else {
+            bounded_json::parse(args_json, service_limits, limits)
+                .map_err(|error| {
+                    make_error(
+                        &self.sources,
+                        Stage::Input,
+                        HostErrorKind::Service(error),
+                        None,
+                        usage.clone(),
+                    )
+                })?
+                .value
+        };
+        self.invoke_json_value(function, &parsed, limits, service_limits, total_start, usage)
+    }
+
+    pub fn invoke_json_value(
+        &self,
+        function: &BoundFunction,
+        args_value: &Value,
+        limits: &OperationLimits,
+        service_limits: &ServiceLimits,
+        total_start: Instant,
+        mut usage: OperationUsage,
+    ) -> Result<MeasuredInvocation<Value>, HostError> {
+        if !Arc::ptr_eq(&self.identity, &function.identity) {
+            return Err(self.binding_error("function belongs to another compiled program"));
+        }
+        let (param_types, return_type) = self.function_signature(function)?;
+        let arg_items: Vec<&Value> = match args_value {
+            Value::Array(items) if param_types.len() == 1 && matches!(param_types[0], Type::List(_)) => {
+                if items.len() == 1 && items[0].is_array() {
+                    vec![&items[0]]
+                } else {
+                    vec![args_value]
+                }
+            }
+            Value::Array(items) => {
+                if items.len() != param_types.len() {
+                    return Err(make_error(
+                        &self.sources,
+                        Stage::Input,
+                        HostErrorKind::SchemaCodec(format!(
+                            "expected {} argument(s), got {}",
+                            param_types.len(),
+                            items.len()
+                        )),
+                        None,
+                        usage,
+                    ));
+                }
+                items.iter().collect()
+            }
+            Value::Null if param_types.is_empty() => Vec::new(),
+            Value::Object(obj) if param_types.is_empty() && obj.is_empty() => Vec::new(),
+            single if param_types.len() == 1 => vec![single],
+            _ => {
+                return Err(make_error(
+                    &self.sources,
+                    Stage::Input,
+                    HostErrorKind::SchemaCodec(format!(
+                        "expected JSON array of {} argument(s)",
+                        param_types.len()
+                    )),
+                    None,
+                    usage,
+                ));
+            }
+        };
+
+        let schema = self.schema();
+        let map_schema_err = |stage, error: JsonSchemaError, usage| {
+            let kind = match error {
+                JsonSchemaError::Value(v) => HostErrorKind::Value(v),
+                JsonSchemaError::Codec(msg) => HostErrorKind::SchemaCodec(msg),
+            };
+            make_error(&self.sources, stage, kind, None, usage)
+        };
+
+        let input_start = Instant::now();
+        let mut input = self.context(limits).map_err(|error| {
+            make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Value(error),
+                None,
+                usage.clone(),
+            )
+        })?;
+        let mut encoded_args = Vec::with_capacity(param_types.len());
+        let encode_res: Result<(), JsonSchemaError> = (|| {
+            for (idx, (ty, val)) in param_types.iter().zip(arg_items).enumerate() {
+                encoded_args.push(encode_value(
+                    &mut input,
+                    schema,
+                    ty,
+                    val,
+                    limits,
+                    service_limits,
+                    &format!("$arg[{idx}]"),
+                )?);
+            }
+            checkpoint(limits)?;
+            Ok(())
+        })();
+        usage.input_values = Some(input.usage());
+        usage.input_lists = Some(input.list_usage());
+        let input_us = input_start.elapsed().as_micros() as u64;
+        encode_res.map_err(|error| map_schema_err(Stage::Input, error, usage.clone()))?;
+        drop(input);
+
+        let run_start = Instant::now();
+        let result = run_checked_function_with_lists(
+            &self.verified,
+            function.function,
+            &encoded_args,
+            &limits.execution,
+            &limits.lists,
+        );
+        let run_us = run_start.elapsed().as_micros() as u64;
+        let execution = match result {
+            Ok(result) => {
+                usage.execution = Some(result.execution.execution_usage);
+                usage.runtime_values = Some(result.execution.value_usage);
+                usage.runtime_lists = Some(result.list_usage);
+                result.execution
+            }
+            Err(failure) => {
+                usage.execution = Some(failure.error.execution_usage);
+                usage.runtime_values = Some(failure.error.value_usage);
+                usage.runtime_lists = Some(failure.list_usage);
+                return Err(make_error(
+                    &self.sources,
+                    Stage::Run,
+                    HostErrorKind::Runtime(failure.error.kind),
+                    failure.error.span,
+                    usage,
+                ));
+            }
+        };
+
+        let output_start = Instant::now();
+        let decoded_value = if return_type == Type::Unit {
+            checkpoint(limits).map_err(|error| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Value(error),
+                    None,
+                    usage.clone(),
+                )
+            })?;
+            Value::Null
+        } else {
+            let value = execution.return_value.ok_or_else(|| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::MissingReturn,
+                    None,
+                    usage.clone(),
+                )
+            })?;
+            let mut output = self.context(limits).map_err(|error| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Value(error),
+                    None,
+                    usage.clone(),
+                )
+            })?;
+            let decoded = decode_value(&mut output, schema, &return_type, &value, limits, service_limits)
+                .and_then(|decoded| {
+                    checkpoint(limits)?;
+                    Ok(decoded)
+                });
+            usage.output_values = Some(output.usage());
+            usage.output_lists = Some(output.list_usage());
+            decoded.map_err(|error| map_schema_err(Stage::Output, error, usage.clone()))?
+        };
+        let output_us = output_start.elapsed().as_micros() as u64;
+        let total_us = total_start.elapsed().as_micros() as u64;
+
+        Ok(MeasuredInvocation {
+            value: decoded_value,
+            stdout: execution.stdout,
+            usage,
+            timings: StageTimingsUs {
+                input_us,
+                run_us,
+                output_us,
+                total_us,
+            },
         })
     }
 }

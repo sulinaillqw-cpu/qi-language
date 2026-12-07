@@ -32,6 +32,7 @@ mod formatter;
 mod language_server;
 mod project;
 mod release;
+mod replay;
 
 /// CLI usage failures (`QI0001`) and template/validation failures.
 enum CliError {
@@ -80,6 +81,7 @@ fn help_text() -> String {
         "    qi build [--out FILE]  Compile a verified artifact and source identity\n",
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
         "    qi test                Compile and run each tests/*.qi entry\n",
+        "    qi replay --dataset FILE.jsonl [--golden FILE.jsonl] [--record] [--source FILE.qi] [--artifact FILE.lybc] [--project DIR] [--function NAME] [--max-instructions N] [--timeout-ms N] [--json]\n",
         "    qi fmt [--check]       Normalize indentation while preserving tokens\n",
         "    qi pack [--out DIR]    Create a new standalone runtime package\n",
         "    qi check --json        Emit editor-friendly structured diagnostics\n",
@@ -183,6 +185,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command, code] if command == "explain" => commands::explain(code),
         [command] if command == "editor" => commands::editor(),
         [command, action, rest @ ..] if command == "deps" => dependencies::dispatch(action, rest),
+        [command, rest @ ..] if command == "replay" => replay::dispatch(rest),
         [command, action, rest @ ..] if command == "release" => {
             release::dispatch_release(action, rest)
         }
@@ -384,8 +387,8 @@ fn run_aggregate_project(analyzed: &AnalyzedProject) -> Result<String, CliError>
             max_type_slots: 100_000,
             max_text_bytes: 1_048_576,
             max_pending_nodes: 100_000,
-            max_workspace_bytes: 67_108_864,
-            max_work: 10_000_000,
+            max_workspace_bytes: 268_435_456,
+            max_work: 100_000_000,
         },
     )
     .map_err(|error| {
@@ -405,8 +408,8 @@ fn run_aggregate_project(analyzed: &AnalyzedProject) -> Result<String, CliError>
             max_pending_nodes: 100_000,
             max_input_text_bytes: 1_048_576,
             max_saved_state_slots: 1_000_000,
-            max_workspace_bytes: 67_108_864,
-            max_work: 10_000_000,
+            max_workspace_bytes: 268_435_456,
+            max_work: 100_000_000,
         },
     )
     .map_err(|error| shared_diagnostic(&analyzed.map, "LYI0009", error.to_string(), error.span))?;
@@ -437,8 +440,8 @@ fn checked_limits() -> CheckedExecutionLimits {
         max_call_depth: 1024,
         max_operand_slots: 4096,
         max_frame_slots: 65_536,
-        max_workspace_bytes: 67_108_864,
-        max_work: 10_000_000,
+        max_workspace_bytes: 268_435_456,
+        max_work: 100_000_000,
     }
 }
 

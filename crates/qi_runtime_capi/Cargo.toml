@@ -1,0 +1,22 @@
+[package]
+name = "qi_runtime_capi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Universal C ABI boundary for embedding Qi rule cartridges across Go, Python, C#, Java, Swift, and C/C++ hosts"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+qi_frontend = { path = "../qi_frontend" }
+qi_host_sdk = { path = "../qi_host_sdk" }
+lyi_hir = { path = "../../../lianyi编程语言/crates/lyi_hir" }
+ring = "0.17.14"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+lyi_build = { path = "../../../lianyi编程语言/crates/lyi_build" }
+lyi_bytecode = { path = "../../../lianyi编程语言/crates/lyi_bytecode" }
+lyi_diagnostics = { path = "../../../lianyi编程语言/crates/lyi_diagnostics" }

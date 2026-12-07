@@ -1,0 +1,633 @@
+//! Multi-tenant rule routing, atomic hot-swap, Ed25519 signature verification,
+//! structured audit events, and Prometheus metrics export.
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use qi_frontend::QiSourceFile;
+use ring::signature;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    limits::{OperationLimits, OperationUsage},
+    program::{usage_to_json, HostError, MeasuredInvocation, Program, SourceLocation, StageTimingsUs},
+    services::ServiceLimits,
+    stdlib::StdAttachmentMode,
+};
+
+const MAX_RETAINED_AUDITS: usize = 4096;
+const RULE_CARTRIDGE_DOMAIN: &[u8] = b"Qi signed rule cartridge\0v1\0Ed25519\0";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeploymentInfo {
+    pub tenant_id: String,
+    pub rule_version: String,
+    pub bundle_sha256: String,
+    pub deployed_at_ms: u64,
+    pub has_previous: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditEvent {
+    pub seq: u64,
+    pub timestamp_unix_ms: u64,
+    pub tenant_id: String,
+    pub rule_version: String,
+    pub bundle_sha256: String,
+    pub function_name: String,
+    pub outcome: String,
+    pub failure_stage: Option<String>,
+    pub failure_code: Option<String>,
+    pub instructions: u64,
+    pub execution_work: u64,
+    pub value_work: u64,
+    pub input_us: u64,
+    pub run_us: u64,
+    pub output_us: u64,
+    pub total_us: u64,
+}
+
+#[derive(Debug)]
+pub enum RegistryError {
+    MissingTenant(String),
+    NoPreviousVersion(String),
+    SignatureRejected(String),
+    CompileFailed(HostError),
+    InvalidInvocation(String),
+}
+
+impl std::fmt::Display for RegistryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingTenant(t) => write!(formatter, "no active rule deployed for tenant `{t}`"),
+            Self::NoPreviousVersion(t) => {
+                write!(formatter, "no previous rule version available to rollback for `{t}`")
+            }
+            Self::SignatureRejected(msg) => write!(formatter, "Ed25519 verification failed: {msg}"),
+            Self::CompileFailed(err) => write!(formatter, "{}", err.describe(None)),
+            Self::InvalidInvocation(msg) => formatter.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedRuleEnvelope {
+    pub tenant_id: String,
+    pub rule_version: String,
+    pub payload_kind: String, // "sources" | "artifact_base64"
+    pub payload_utf8: String,
+    pub signature_hex: String,
+}
+
+impl SignedRuleEnvelope {
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = RULE_CARTRIDGE_DOMAIN.to_vec();
+        for part in [
+            self.tenant_id.as_str(),
+            self.rule_version.as_str(),
+            self.payload_kind.as_str(),
+            self.payload_utf8.as_str(),
+        ] {
+            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            out.extend_from_slice(part.as_bytes());
+        }
+        out
+    }
+
+    pub fn verify_ed25519(&self, trusted_public_key: &[u8]) -> Result<(), RegistryError> {
+        if trusted_public_key.len() != 32 {
+            return Err(RegistryError::SignatureRejected(
+                "trusted Ed25519 public key must be 32 raw bytes".into(),
+            ));
+        }
+        let sig = decode_hex(&self.signature_hex, 64)
+            .map_err(RegistryError::SignatureRejected)?;
+        signature::UnparsedPublicKey::new(&signature::ED25519, trusted_public_key)
+            .verify(&self.canonical_bytes(), &sig)
+            .map_err(|_| RegistryError::SignatureRejected("Ed25519 signature mismatch".into()))
+    }
+}
+
+fn decode_hex(text: &str, expected_bytes: usize) -> Result<Vec<u8>, String> {
+    if text.len() != expected_bytes * 2
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || (b'A'..=b'F').contains(&b))
+    {
+        return Err("invalid hex encoding".into());
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| "invalid hex byte".into()))
+        .collect()
+}
+
+pub fn sign_rule_envelope(
+    pkcs8_private_key: &[u8],
+    tenant_id: &str,
+    rule_version: &str,
+    payload_kind: &str,
+    payload_utf8: &str,
+) -> Result<SignedRuleEnvelope, String> {
+    use ring::signature;
+    let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8_private_key)
+        .map_err(|_| "invalid Ed25519 PKCS8 private key".to_owned())?;
+    let mut env = SignedRuleEnvelope {
+        tenant_id: tenant_id.to_owned(),
+        rule_version: rule_version.to_owned(),
+        payload_kind: payload_kind.to_owned(),
+        payload_utf8: payload_utf8.to_owned(),
+        signature_hex: String::new(),
+    };
+    let sig = key.sign(&env.canonical_bytes());
+    env.signature_hex = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(env)
+}
+
+#[derive(Debug)]
+struct ActiveSlot {
+    tenant_id: String,
+    rule_version: String,
+    program: Arc<Program>,
+    deployed_at_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct TenantEntry {
+    active: Option<Arc<ActiveSlot>>,
+    previous: Option<Arc<ActiveSlot>>,
+    hot_swaps: u64,
+    rollbacks: u64,
+}
+
+#[derive(Debug, Default)]
+struct TenantCounters {
+    calls_total: AtomicU64,
+    calls_ok: AtomicU64,
+    calls_limit_exceeded: AtomicU64,
+    calls_cancelled: AtomicU64,
+    calls_invalid_input: AtomicU64,
+    calls_source_failure: AtomicU64,
+    instructions_total: AtomicU64,
+    duration_us_total: AtomicU64,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+pub struct MultiTenantInvokeSuccess {
+    pub rule_version: String,
+    pub bundle_sha256: String,
+    pub invocation: MeasuredInvocation<Value>,
+    pub audit: AuditEvent,
+}
+
+#[derive(Debug)]
+pub struct MultiTenantInvokeFailure {
+    pub rule_version: String,
+    pub bundle_sha256: String,
+    pub error: HostError,
+    pub audit: AuditEvent,
+}
+
+/// Thread-safe multi-tenant rule router supporting atomic hot-swap, graceful
+/// drain of in-flight invocations via `Arc<Program>`, instant rollback,
+/// Ed25519 signature verification, audit trail, and Prometheus metrics export.
+#[derive(Debug, Default)]
+pub struct MultiTenantRuleRegistry {
+    tenants: RwLock<BTreeMap<String, TenantEntry>>,
+    counters: RwLock<BTreeMap<String, Arc<TenantCounters>>>,
+    audits: RwLock<VecDeque<AuditEvent>>,
+    next_seq: AtomicU64,
+    max_audits: usize,
+}
+
+impl MultiTenantRuleRegistry {
+    pub fn new() -> Self {
+        Self {
+            tenants: RwLock::new(BTreeMap::new()),
+            counters: RwLock::new(BTreeMap::new()),
+            audits: RwLock::new(VecDeque::with_capacity(256)),
+            next_seq: AtomicU64::new(1),
+            max_audits: MAX_RETAINED_AUDITS,
+        }
+    }
+
+    pub fn deploy_sources(
+        &self,
+        tenant_id: &str,
+        rule_version: &str,
+        files: &[QiSourceFile],
+        std_mode: StdAttachmentMode,
+    ) -> Result<DeploymentInfo, RegistryError> {
+        let program = Program::compile_with_std(files, std_mode)
+            .map_err(RegistryError::CompileFailed)?;
+        Ok(self.commit_program(tenant_id, rule_version, Arc::new(program)))
+    }
+
+    pub fn deploy_artifact(
+        &self,
+        tenant_id: &str,
+        rule_version: &str,
+        artifact_bytes: &[u8],
+    ) -> Result<DeploymentInfo, RegistryError> {
+        let program = Program::from_artifact_bytes(artifact_bytes)
+            .map_err(RegistryError::CompileFailed)?;
+        Ok(self.commit_program(tenant_id, rule_version, Arc::new(program)))
+    }
+
+    pub fn deploy_signed_sources(
+        &self,
+        envelope: &SignedRuleEnvelope,
+        trusted_public_key: &[u8],
+        std_mode: StdAttachmentMode,
+    ) -> Result<DeploymentInfo, RegistryError> {
+        envelope.verify_ed25519(trusted_public_key)?;
+        if envelope.payload_kind != "sources" {
+            return Err(RegistryError::SignatureRejected(format!(
+                "expected payload_kind `sources`, got `{}`",
+                envelope.payload_kind
+            )));
+        }
+        let files: Vec<QiSourceFile> =
+            if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&envelope.payload_utf8) {
+                parsed
+                    .into_iter()
+                    .map(|item| {
+                        Ok(QiSourceFile {
+                            name: item["name"]
+                                .as_str()
+                                .ok_or_else(|| RegistryError::SignatureRejected("missing source name".into()))?
+                                .to_owned(),
+                            text: item["text"]
+                                .as_str()
+                                .ok_or_else(|| RegistryError::SignatureRejected("missing source text".into()))?
+                                .to_owned(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, RegistryError>>()?
+            } else {
+                vec![QiSourceFile {
+                    name: "src/main.qi".into(),
+                    text: envelope.payload_utf8.clone(),
+                }]
+            };
+        self.deploy_sources(&envelope.tenant_id, &envelope.rule_version, &files, std_mode)
+    }
+
+    fn commit_program(
+        &self,
+        tenant_id: &str,
+        rule_version: &str,
+        program: Arc<Program>,
+    ) -> DeploymentInfo {
+        let sha = program.sha256().to_owned();
+        let now = now_unix_ms();
+        let slot = Arc::new(ActiveSlot {
+            tenant_id: tenant_id.to_owned(),
+            rule_version: rule_version.to_owned(),
+            program,
+            deployed_at_ms: now,
+        });
+        {
+            let mut counters = self.counters.write().unwrap_or_else(|e| e.into_inner());
+            counters
+                .entry(tenant_id.to_owned())
+                .or_insert_with(|| Arc::new(TenantCounters::default()));
+        }
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants.entry(tenant_id.to_owned()).or_default();
+        if let Some(old) = entry.active.take() {
+            entry.previous = Some(old);
+            entry.hot_swaps += 1;
+        }
+        let has_previous = entry.previous.is_some();
+        entry.active = Some(slot);
+        DeploymentInfo {
+            tenant_id: tenant_id.to_owned(),
+            rule_version: rule_version.to_owned(),
+            bundle_sha256: sha,
+            deployed_at_ms: now,
+            has_previous,
+        }
+    }
+
+    pub fn rollback(&self, tenant_id: &str) -> Result<DeploymentInfo, RegistryError> {
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants
+            .get_mut(tenant_id)
+            .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
+        let previous = entry
+            .previous
+            .take()
+            .ok_or_else(|| RegistryError::NoPreviousVersion(tenant_id.to_owned()))?;
+        let old_active = entry.active.replace(previous.clone());
+        if let Some(old) = old_active {
+            entry.previous = Some(old);
+        }
+        entry.rollbacks += 1;
+        Ok(DeploymentInfo {
+            tenant_id: previous.tenant_id.clone(),
+            rule_version: previous.rule_version.clone(),
+            bundle_sha256: previous.program.sha256().to_owned(),
+            deployed_at_ms: previous.deployed_at_ms,
+            has_previous: entry.previous.is_some(),
+        })
+    }
+
+    pub fn active_info(&self, tenant_id: &str) -> Option<DeploymentInfo> {
+        let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants.get(tenant_id)?;
+        let active = entry.active.as_ref()?;
+        Some(DeploymentInfo {
+            tenant_id: active.tenant_id.clone(),
+            rule_version: active.rule_version.clone(),
+            bundle_sha256: active.program.sha256().to_owned(),
+            deployed_at_ms: active.deployed_at_ms,
+            has_previous: entry.previous.is_some(),
+        })
+    }
+
+    fn tenant_slot_and_counters(
+        &self,
+        tenant_id: &str,
+    ) -> Result<(Arc<ActiveSlot>, Arc<TenantCounters>), RegistryError> {
+        let slot = {
+            let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
+            tenants
+                .get(tenant_id)
+                .and_then(|e| e.active.clone())
+                .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?
+        };
+        let counters = {
+            let counters = self.counters.read().unwrap_or_else(|e| e.into_inner());
+            counters.get(tenant_id).cloned().unwrap_or_default()
+        };
+        Ok((slot, counters))
+    }
+
+    pub fn invoke_json(
+        &self,
+        tenant_id: &str,
+        function_name: &str,
+        args_json: &[u8],
+        limits: &OperationLimits,
+        service_limits: &ServiceLimits,
+    ) -> Result<Result<MultiTenantInvokeSuccess, MultiTenantInvokeFailure>, RegistryError> {
+        let (slot, counters) = self.tenant_slot_and_counters(tenant_id)?;
+        // Note: `slot` holds an `Arc<Program>`. Even if another thread hot-swaps
+        // or rolls back this tenant mid-flight, this invocation drains safely
+        // on the snapshot it acquired at entry.
+        let bound = match slot.program.bind_any(function_name) {
+            Ok(bound) => bound,
+            Err(error) => {
+                let audit = self.record_failure(&slot, &counters, function_name, &error);
+                return Ok(Err(MultiTenantInvokeFailure {
+                    rule_version: slot.rule_version.clone(),
+                    bundle_sha256: slot.program.sha256().to_owned(),
+                    error,
+                    audit,
+                }));
+            }
+        };
+
+        match slot
+            .program
+            .invoke_json_bytes(&bound, args_json, limits, service_limits)
+        {
+            Ok(invocation) => {
+                let audit = self.record_success(&slot, &counters, function_name, &invocation);
+                Ok(Ok(MultiTenantInvokeSuccess {
+                    rule_version: slot.rule_version.clone(),
+                    bundle_sha256: slot.program.sha256().to_owned(),
+                    invocation,
+                    audit,
+                }))
+            }
+            Err(error) => {
+                let audit = self.record_failure(&slot, &counters, function_name, &error);
+                Ok(Err(MultiTenantInvokeFailure {
+                    rule_version: slot.rule_version.clone(),
+                    bundle_sha256: slot.program.sha256().to_owned(),
+                    error,
+                    audit,
+                }))
+            }
+        }
+    }
+
+    fn record_success(
+        &self,
+        slot: &ActiveSlot,
+        counters: &TenantCounters,
+        function_name: &str,
+        inv: &MeasuredInvocation<Value>,
+    ) -> AuditEvent {
+        let instructions = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
+        let execution_work = inv.usage.execution.map(|e| e.work).unwrap_or(0);
+        let value_work = inv.usage.runtime_values.map(|v| v.work).unwrap_or(0);
+        counters.calls_total.fetch_add(1, Ordering::Relaxed);
+        counters.calls_ok.fetch_add(1, Ordering::Relaxed);
+        counters
+            .instructions_total
+            .fetch_add(instructions, Ordering::Relaxed);
+        counters
+            .duration_us_total
+            .fetch_add(inv.timings.total_us, Ordering::Relaxed);
+        let event = AuditEvent {
+            seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
+            timestamp_unix_ms: now_unix_ms(),
+            tenant_id: slot.tenant_id.clone(),
+            rule_version: slot.rule_version.clone(),
+            bundle_sha256: slot.program.sha256().to_owned(),
+            function_name: function_name.to_owned(),
+            outcome: "ok".into(),
+            failure_stage: None,
+            failure_code: None,
+            instructions,
+            execution_work,
+            value_work,
+            input_us: inv.timings.input_us,
+            run_us: inv.timings.run_us,
+            output_us: inv.timings.output_us,
+            total_us: inv.timings.total_us,
+        };
+        self.push_audit(event.clone());
+        event
+    }
+
+    fn record_failure(
+        &self,
+        slot: &ActiveSlot,
+        counters: &TenantCounters,
+        function_name: &str,
+        error: &HostError,
+    ) -> AuditEvent {
+        let instructions = error.usage.execution.map(|e| e.instructions).unwrap_or(0);
+        let execution_work = error.usage.execution.map(|e| e.work).unwrap_or(0);
+        let value_work = error.usage.runtime_values.map(|v| v.work).unwrap_or(0);
+        let cat = error.category();
+        counters.calls_total.fetch_add(1, Ordering::Relaxed);
+        match cat {
+            "limit_exceeded" => {
+                counters.calls_limit_exceeded.fetch_add(1, Ordering::Relaxed);
+            }
+            "cancelled" => {
+                counters.calls_cancelled.fetch_add(1, Ordering::Relaxed);
+            }
+            "invalid_input" => {
+                counters.calls_invalid_input.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                counters.calls_source_failure.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        counters
+            .instructions_total
+            .fetch_add(instructions, Ordering::Relaxed);
+        let event = AuditEvent {
+            seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
+            timestamp_unix_ms: now_unix_ms(),
+            tenant_id: slot.tenant_id.clone(),
+            rule_version: slot.rule_version.clone(),
+            bundle_sha256: slot.program.sha256().to_owned(),
+            function_name: function_name.to_owned(),
+            outcome: cat.to_owned(),
+            failure_stage: Some(format!("{:?}", error.stage).to_lowercase()),
+            failure_code: Some(error.code()),
+            instructions,
+            execution_work,
+            value_work,
+            input_us: 0,
+            run_us: 0,
+            output_us: 0,
+            total_us: 0,
+        };
+        self.push_audit(event.clone());
+        event
+    }
+
+    fn push_audit(&self, event: AuditEvent) {
+        let mut audits = self.audits.write().unwrap_or_else(|e| e.into_inner());
+        while audits.len() >= self.max_audits {
+            audits.pop_front();
+        }
+        audits.push_back(event);
+    }
+
+    pub fn recent_audits(&self, limit: usize) -> Vec<AuditEvent> {
+        let audits = self.audits.read().unwrap_or_else(|e| e.into_inner());
+        let len = audits.len();
+        let take = limit.min(len);
+        audits.iter().skip(len - take).cloned().collect()
+    }
+
+    pub fn prometheus_metrics(&self) -> String {
+        let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
+        let counters = self.counters.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = String::new();
+        out.push_str("# HELP qi_rule_calls_total Total Qi rule invocations by tenant and outcome\n");
+        out.push_str("# TYPE qi_rule_calls_total counter\n");
+        for (tenant, c) in counters.iter() {
+            let t = escape_prom_label(tenant);
+            for (outcome, val) in [
+                ("ok", c.calls_ok.load(Ordering::Relaxed)),
+                ("limit_exceeded", c.calls_limit_exceeded.load(Ordering::Relaxed)),
+                ("cancelled", c.calls_cancelled.load(Ordering::Relaxed)),
+                ("invalid_input", c.calls_invalid_input.load(Ordering::Relaxed)),
+                ("source_failure", c.calls_source_failure.load(Ordering::Relaxed)),
+            ] {
+                out.push_str(&format!(
+                    "qi_rule_calls_total{{tenant=\"{t}\",outcome=\"{outcome}\"}} {val}\n"
+                ));
+            }
+        }
+        out.push_str("# HELP qi_rule_instructions_total Cumulative VM instructions executed per tenant\n");
+        out.push_str("# TYPE qi_rule_instructions_total counter\n");
+        for (tenant, c) in counters.iter() {
+            let t = escape_prom_label(tenant);
+            out.push_str(&format!(
+                "qi_rule_instructions_total{{tenant=\"{t}\"}} {}\n",
+                c.instructions_total.load(Ordering::Relaxed)
+            ));
+        }
+        out.push_str("# HELP qi_rule_duration_microseconds_total Cumulative rule execution microseconds per tenant\n");
+        out.push_str("# TYPE qi_rule_duration_microseconds_total counter\n");
+        for (tenant, c) in counters.iter() {
+            let t = escape_prom_label(tenant);
+            out.push_str(&format!(
+                "qi_rule_duration_microseconds_total{{tenant=\"{t}\"}} {}\n",
+                c.duration_us_total.load(Ordering::Relaxed)
+            ));
+        }
+        out.push_str("# HELP qi_rule_hot_swaps_total Successful atomic hot-swaps per tenant\n");
+        out.push_str("# TYPE qi_rule_hot_swaps_total counter\n");
+        for (tenant, entry) in tenants.iter() {
+            let t = escape_prom_label(tenant);
+            out.push_str(&format!(
+                "qi_rule_hot_swaps_total{{tenant=\"{t}\"}} {}\n",
+                entry.hot_swaps
+            ));
+        }
+        out.push_str("# HELP qi_rule_rollbacks_total Rollbacks per tenant\n");
+        out.push_str("# TYPE qi_rule_rollbacks_total counter\n");
+        for (tenant, entry) in tenants.iter() {
+            let t = escape_prom_label(tenant);
+            out.push_str(&format!(
+                "qi_rule_rollbacks_total{{tenant=\"{t}\"}} {}\n",
+                entry.rollbacks
+            ));
+        }
+        out
+    }
+}
+
+fn escape_prom_label(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+pub fn format_invocation_success_json(inv: &MeasuredInvocation<Value>) -> Value {
+    serde_json::json!({
+        "ok": true,
+        "outcome": "ok",
+        "value": inv.value,
+        "stdout": inv.stdout,
+        "usage": usage_to_json(&inv.usage, Some(&inv.timings)),
+    })
+}
+
+pub fn format_host_error_json(error: &HostError, sources: Option<&lyi_diagnostics::SourceMap>) -> Value {
+    serde_json::json!({
+        "ok": false,
+        "outcome": error.category(),
+        "stage": format!("{:?}", error.stage).to_lowercase(),
+        "code": error.code(),
+        "message": error.describe(sources),
+        "location": error.location.as_ref().map(|loc: &SourceLocation| serde_json::json!({
+            "source_name": loc.source_name,
+            "line": loc.line,
+            "column": loc.column,
+        })),
+        "usage": usage_to_json(&error.usage, None),
+    })
+}
+
+pub fn format_usage_only(usage: &OperationUsage, timings: Option<&StageTimingsUs>) -> Value {
+    usage_to_json(usage, timings)
+}

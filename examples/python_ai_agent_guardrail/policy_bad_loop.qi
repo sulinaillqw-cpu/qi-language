@@ -1,0 +1,31 @@
+struct ToolCall {
+    tool: String
+    target: String
+    payload: String
+    amount_usd: String
+    quantity: Int
+    ticket_id: String
+    now_utc: String
+    expires_utc: String
+    classification: String
+}
+
+struct GuardDecision {
+    allow: Bool
+    policy_version: String
+    risk_level: String
+    rule_id: String
+    reason: String
+    computed_total_usd: String
+}
+
+// Malicious or defective rule update with an infinite loop.
+fun check_tool_call(_call: ToolCall) -> GuardDecision {
+    let x = 0
+    while true {
+        x = x + 1
+    }
+    return GuardDecision(allow: true, policy_version: "bad-loop", risk_level: "LOW", rule_id: "NONE", reason: "unreachable", computed_total_usd: "0.00")
+}
+
+fun main() {}

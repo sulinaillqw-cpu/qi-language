@@ -1,7 +1,7 @@
 # GEMINI.md — Qi Language Project Rules
 
 ## Workspace Topology & Identity
-- **Formal name**: Qi Language (`qi` CLI, `qi_*` crates, `.qi` source files, `qi.toml` manifests).
+- **Formal name**: Qi Language / 奇语言（奇怪的奇，`qi` CLI, `qi_*` crates, `.qi` source files, `qi.toml` manifests）.
 - **Shared VM dependency**: Adjacent workspace `F:\lianyi编程语言` provides `lyi_diagnostics`, `lyi_hir`, `lyi_bytecode`, `lyi_vm`, and `lyi_build` via local path dependencies. Never move or rename `F:\lianyi编程语言` without updating the crate `Cargo.toml` paths.
 - **Namespace boundary**: Keep Qi frontend/tooling (`qi_*`) decoupled from Jin's `lyi` frontend while sharing Typed IR, checked bytecode (v10–v13), and the checked VM.
 

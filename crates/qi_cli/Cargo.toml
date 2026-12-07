@@ -8,6 +8,7 @@ description = "Qi Language projects, checked artifacts, tests and standalone pac
 
 [dependencies]
 qi_frontend = { path = "../qi_frontend" }
+qi_host_sdk = { path = "../qi_host_sdk" }
 lyi_bytecode = { path = "../../../lianyi编程语言/crates/lyi_bytecode" }
 lyi_diagnostics = { path = "../../../lianyi编程语言/crates/lyi_diagnostics" }
 lyi_hir = { path = "../../../lianyi编程语言/crates/lyi_hir" }

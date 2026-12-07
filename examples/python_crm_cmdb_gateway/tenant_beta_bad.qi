@@ -1,0 +1,79 @@
+import qi_std.decimal as dec
+
+struct QuoteReq {
+    customer_tier: String
+    unit_price: String
+    quantity: Int
+    coupon_code: String
+    now_utc: String
+    promo_expires_utc: String
+}
+
+struct QuoteResp {
+    approved: Bool
+    version: String
+    subtotal: String
+    discount_rate: String
+    final_total: String
+    reason: String
+}
+
+struct ChangeReq {
+    ticket_id: String
+    service: String
+    risk_score: Int
+    now_utc: String
+}
+
+struct ChangeDecision {
+    allow: Bool
+    version: String
+    rule_id: String
+    reason: String
+}
+
+fun eval_quote(req: QuoteReq) -> QuoteResp {
+    let unit = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.parse(req.unit_price) {
+        dec.DecimalResult::Ok(v) => {
+            unit = v
+        }
+        _ => {
+            return QuoteResp(approved: false, version: "beta-v1", subtotal: "0.00", discount_rate: "0.00", final_total: "0.00", reason: "bad price")
+        }
+    }
+    let qty_d = dec.Decimal(mantissa: 0, scale: 0)
+    match dec.from_int(req.quantity, 0) {
+        dec.DecimalResult::Ok(v) => {
+            qty_d = v
+        }
+        _ => {}
+    }
+    let sub = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.mul(unit, qty_d, 2, dec.RoundingMode::HalfEven) {
+        dec.DecimalResult::Ok(v) => {
+            sub = v
+        }
+        _ => {}
+    }
+    let factor = dec.Decimal(mantissa: 95, scale: 2)
+    let net = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.mul(sub, factor, 2, dec.RoundingMode::HalfEven) {
+        dec.DecimalResult::Ok(v) => {
+            net = v
+        }
+        _ => {}
+    }
+    return QuoteResp(approved: true, version: "beta-v1", subtotal: dec.to_string(sub), discount_rate: "0.05", final_total: dec.to_string(net), reason: "beta flat 5%")
+}
+
+// Tenant Beta pushed an infinite loop bug into eval_cmdb
+fun eval_cmdb(_req: ChangeReq) -> ChangeDecision {
+    let spin = 0
+    while true {
+        spin = spin + 1
+    }
+    return ChangeDecision(allow: true, version: "beta-v1", rule_id: "NONE", reason: "unreachable")
+}
+
+fun main() {}

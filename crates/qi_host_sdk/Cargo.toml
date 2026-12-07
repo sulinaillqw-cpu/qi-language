@@ -8,14 +8,14 @@ publish = false
 qi_frontend = { path = "../qi_frontend" }
 lyi_hir = { path = "../../../lianyi编程语言/crates/lyi_hir" }
 lyi_bytecode = { path = "../../../lianyi编程语言/crates/lyi_bytecode" }
+lyi_build = { path = "../../../lianyi编程语言/crates/lyi_build" }
 lyi_vm = { path = "../../../lianyi编程语言/crates/lyi_vm" }
 lyi_diagnostics = { path = "../../../lianyi编程语言/crates/lyi_diagnostics" }
+ring = "0.17.14"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.10.9"
 rusqlite = { version = "0.42.0", features = ["bundled", "hooks"] }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "now"] }
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 url = "2.5.8"
-
-[dev-dependencies]
-lyi_build = { path = "../../../lianyi编程语言/crates/lyi_build" }

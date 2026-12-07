@@ -1,6 +1,12 @@
 # qi_std 0.1.0
 
-这是可通过本地 path 依赖导入的 Qi 源码库。公开入口在 `src/lib.qi`，集合实现位于 `src/list.qi`，文本实现位于 `src/text.qi`。库源码使用普通 Typed profile。
+这是可通过本地 path 依赖导入的 Qi 源码库。公开入口在 `src/lib.qi`，集合实现位于 `src/list.qi`，文本实现位于 `src/text.qi`，企业业务规则三件套位于 `src/decimal.qi`、`src/pattern.qi` 与 `src/datetime.qi`。库源码使用普通 Typed profile。
+
+## 企业规则三件套模块
+
+- **`qi_std.decimal`**：受检定点数 `Decimal(mantissa: Int, scale: Int)`（`scale` 支持 `0..=12`），支持 `RoundingMode::{HalfUp, HalfEven, Trunc, Floor, Ceil}`、溢出检查、`i64` 快速路径与 120-bit 多 limb 精确乘除。
+- **`qi_std.pattern`**：基于 Thompson NFA 状态集合模拟的线性时间防 ReDoS 正则匹配（`O(|states| * |text|)` 最坏复杂度），支持字面量、`.`、`\d/\w/\s`、`[...]`/`[^...]`、`(...)`、`|`、`^`/`$`、`*`/`+`/`?`/`{m,n}`。
+- **`qi_std.datetime`**：无隐式系统时钟依赖的纯逻辑 UTC / 固定偏移日期时间与历法运算，支持 RFC3339 解析/格式化、闰年/平年校验、工作日/节假日推算及运维变更窗口判定。
 
 消费者的 qi.toml 可写成下面的形式。路径相对消费者的项目目录解析。
 

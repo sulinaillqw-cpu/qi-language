@@ -1,0 +1,34 @@
+import pattern as pat
+
+fun repeat_a(count: Int) -> String {
+    let s = ""
+    for i in 0..count {
+        s = s + "a"
+    }
+    return s
+}
+
+fun main() {
+    // Classic catastrophic backtracking pattern `(a+)+b` vs 32-char non-matching input.
+    // Backtracking engines would take 2^32 steps; Thompson NFA completes linearly inside 100k instructions.
+    match pat.compile("(a+)+b") {
+        pat.CompileResult::Ok(p) => {
+            let s32 = repeat_a(32)
+            assert(!pat.full_match(p, s32 + "c"))
+            assert(pat.full_match(p, s32 + "b"))
+        }
+        pat.CompileResult::Err(_) => {
+            assert(false)
+        }
+    }
+    match pat.compile("(a|aa)+$") {
+        pat.CompileResult::Ok(p2) => {
+            let s30 = repeat_a(30)
+            assert(!pat.full_match(p2, s30 + "X"))
+            assert(pat.full_match(p2, s30))
+        }
+        pat.CompileResult::Err(_) => {
+            assert(false)
+        }
+    }
+}

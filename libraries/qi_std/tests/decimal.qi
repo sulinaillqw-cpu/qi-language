@@ -1,0 +1,74 @@
+import decimal as dec
+
+fun unwrap_ok(res: dec.DecimalResult) -> dec.Decimal {
+    match res {
+        dec.DecimalResult::Ok(v) => {
+            return v
+        }
+        dec.DecimalResult::Err(msg) => {
+            assert(false)
+            return dec.Decimal(mantissa: 0, scale: 0)
+        }
+    }
+}
+
+fun is_err(res: dec.DecimalResult) -> Bool {
+    match res {
+        dec.DecimalResult::Ok(_) => {
+            return false
+        }
+        dec.DecimalResult::Err(_) => {
+            return true
+        }
+    }
+}
+
+fun main() {
+    // Parsing and rendering precision (no float drift: 0.1 + 0.2 == 0.3)
+    let a = unwrap_ok(dec.parse("0.1"))
+    let b = unwrap_ok(dec.parse("0.2"))
+    let sum = unwrap_ok(dec.add(a, b))
+    assert(dec.to_string(sum) == "0.3")
+    assert(dec.eq(sum, unwrap_ok(dec.parse("0.300"))))
+
+    // Negative formatting & zero edge
+    let neg_small = unwrap_ok(dec.parse("-0.05"))
+    assert(dec.to_string(neg_small) == "-0.05")
+    let net = unwrap_ok(dec.add(neg_small, unwrap_ok(dec.parse("0.05"))))
+    assert(dec.to_string(net) == "0.00")
+
+    // Rounding modes: HalfUp vs HalfEven (Banker's rounding) vs Trunc vs Floor vs Ceil
+    let r25 = unwrap_ok(dec.parse("2.5"))
+    let r35 = unwrap_ok(dec.parse("3.5"))
+    let rneg25 = unwrap_ok(dec.parse("-2.5"))
+    assert(dec.to_string(unwrap_ok(dec.rescale(r25, 0, dec.RoundingMode::HalfUp))) == "3")
+    assert(dec.to_string(unwrap_ok(dec.rescale(r25, 0, dec.RoundingMode::HalfEven))) == "2")
+    assert(dec.to_string(unwrap_ok(dec.rescale(r35, 0, dec.RoundingMode::HalfEven))) == "4")
+    assert(dec.to_string(unwrap_ok(dec.rescale(rneg25, 0, dec.RoundingMode::HalfUp))) == "-3")
+    assert(dec.to_string(unwrap_ok(dec.rescale(rneg25, 0, dec.RoundingMode::HalfEven))) == "-2")
+    assert(dec.to_string(unwrap_ok(dec.rescale(rneg25, 0, dec.RoundingMode::Trunc))) == "-2")
+    assert(dec.to_string(unwrap_ok(dec.rescale(rneg25, 0, dec.RoundingMode::Floor))) == "-3")
+    assert(dec.to_string(unwrap_ok(dec.rescale(rneg25, 0, dec.RoundingMode::Ceil))) == "-2")
+
+    // High-value multiplication without intermediate i64 overflow (10^14 * 10^6 > i64::MAX, rescaled back to scale 2 fits!)
+    let big_amt = unwrap_ok(dec.parse("9000000000.0000"))
+    let rate = unwrap_ok(dec.parse("1.130000"))
+    let taxed = unwrap_ok(dec.mul(big_amt, rate, 2, dec.RoundingMode::HalfEven))
+    assert(dec.to_string(taxed) == "10170000000.00")
+
+    // Division & rounding
+    let one = unwrap_ok(dec.parse("100.00"))
+    let three = unwrap_ok(dec.parse("3"))
+    let third = unwrap_ok(dec.div(one, three, 2, dec.RoundingMode::HalfUp))
+    assert(dec.to_string(third) == "33.33")
+    let two_thirds = unwrap_ok(dec.div(unwrap_ok(dec.parse("200.00")), three, 2, dec.RoundingMode::HalfUp))
+    assert(dec.to_string(two_thirds) == "66.67")
+
+    // Error handling: division by zero, overflow, invalid syntax
+    assert(is_err(dec.div(one, unwrap_ok(dec.zero(2)), 2, dec.RoundingMode::HalfUp)))
+    assert(is_err(dec.parse("")))
+    assert(is_err(dec.parse("12.")))
+    assert(is_err(dec.parse("1.2.3")))
+    assert(is_err(dec.parse("99999999999999999999")))
+    assert(is_err(dec.from_parts(1, 13)))
+}

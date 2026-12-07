@@ -1,0 +1,1110 @@
+module pattern
+
+struct CharRange {
+    lo: Int
+    hi: Int
+}
+
+struct CharClassSpec {
+    negated: Bool
+    ranges: List<CharRange>
+}
+
+enum StateKind {
+    Split
+    Jump
+    AnyChar
+    Literal(Int)
+    CharDigit
+    CharWord
+    CharSpace
+    CharNonDigit
+    CharNonWord
+    CharNonSpace
+    CharClass(Int)
+    AnchorStart
+    AnchorEnd
+    Match
+}
+
+struct NfaState {
+    kind: StateKind
+    out1: Int
+    out2: Int
+}
+
+struct Pattern {
+    start: Int
+    states: List<NfaState>
+    classes: List<CharClassSpec>
+}
+
+enum CompileResult {
+    Ok(Pattern)
+    Err(String)
+}
+
+enum MatchResult {
+    Found(Int, Int, String)
+    NotFound
+    Err(String)
+}
+
+enum MatchBoolResult {
+    Ok(Bool)
+    Err(String)
+}
+
+struct PatchTarget {
+    state_idx: Int
+    slot: Int
+}
+
+struct Frag {
+    start: Int
+    outs: List<PatchTarget>
+}
+
+struct CompileCtx {
+    src: String
+    len: Int
+    pos: Int
+    states: List<NfaState>
+    classes: List<CharClassSpec>
+    depth: Int
+    error: String
+}
+
+struct ParseStep {
+    ctx: CompileCtx
+    frag: Frag
+}
+
+fun max_states() -> Int {
+    return 1024
+}
+
+fun max_depth() -> Int {
+    return 24
+}
+
+fun max_repeat_bound() -> Int {
+    return 64
+}
+
+fun ctx_fail(ctx: CompileCtx, msg: String) -> CompileCtx {
+    if !string_is_empty(ctx.error) {
+        return ctx
+    }
+    return CompileCtx(
+        src: ctx.src,
+        len: ctx.len,
+        pos: ctx.pos,
+        states: ctx.states,
+        classes: ctx.classes,
+        depth: ctx.depth,
+        error: msg
+    )
+}
+
+fun empty_frag() -> Frag {
+    return Frag(start: -1, outs: List<PatchTarget>())
+}
+
+struct EmitStateResult {
+    ctx: CompileCtx
+    id: Int
+}
+
+fun emit_state(ctx: CompileCtx, kind: StateKind, out1: Int, out2: Int) -> EmitStateResult {
+    if !string_is_empty(ctx.error) {
+        return EmitStateResult(ctx: ctx, id: -1)
+    }
+    let id = list_length(ctx.states)
+    if id >= 1024 {
+        return EmitStateResult(
+            ctx: ctx_fail(ctx, "Pattern exceeds 1024 NFA state limit"),
+            id: -1
+        )
+    }
+    let next_states = list_append(ctx.states, NfaState(kind: kind, out1: out1, out2: out2))
+    let next_ctx = CompileCtx(
+        src: ctx.src,
+        len: ctx.len,
+        pos: ctx.pos,
+        states: next_states,
+        classes: ctx.classes,
+        depth: ctx.depth,
+        error: ctx.error
+    )
+    return EmitStateResult(ctx: next_ctx, id: id)
+}
+
+fun patch_outs(ctx: CompileCtx, outs: List<PatchTarget>, target: Int) -> CompileCtx {
+    let states = ctx.states
+    for i in 0..list_length(outs) {
+        let p = list_get(outs, i)
+        let st = list_get(states, p.state_idx)
+        if p.slot == 1 {
+            states = list_set(states, p.state_idx, NfaState(kind: st.kind, out1: target, out2: st.out2))
+        } else {
+            states = list_set(states, p.state_idx, NfaState(kind: st.kind, out1: st.out1, out2: target))
+        }
+    }
+    return CompileCtx(
+        src: ctx.src,
+        len: ctx.len,
+        pos: ctx.pos,
+        states: states,
+        classes: ctx.classes,
+        depth: ctx.depth,
+        error: ctx.error
+    )
+}
+
+fun concat_outs(a: List<PatchTarget>, b: List<PatchTarget>) -> List<PatchTarget> {
+    let out = a
+    for i in 0..list_length(b) {
+        out = list_append(out, list_get(b, i))
+    }
+    return out
+}
+
+fun is_digit_char(ch: Int) -> Bool {
+    if ch < 48 { return false }
+    return ch <= 57
+}
+
+fun is_word_char(ch: Int) -> Bool {
+    if ch >= 48 { if ch <= 57 { return true } }
+    if ch >= 65 { if ch <= 90 { return true } }
+    if ch >= 97 { if ch <= 122 { return true } }
+    return ch == 95
+}
+
+fun is_space_char(ch: Int) -> Bool {
+    if ch == 32 { return true }
+    if ch == 9 { return true }
+    if ch == 10 { return true }
+    return ch == 13
+}
+
+fun is_meta_char(ch: Int) -> Bool {
+    // . * + ? ( ) [ ] { } | ^ $ \
+    return ch == 46 || ch == 42 || ch == 43 || ch == 63 ||
+        ch == 40 || ch == 41 || ch == 91 || ch == 93 ||
+        ch == 123 || ch == 125 || ch == 124 || ch == 94 ||
+        ch == 36 || ch == 92
+}
+
+fun set_pos(ctx: CompileCtx, pos: Int) -> CompileCtx {
+    return CompileCtx(
+        src: ctx.src,
+        len: ctx.len,
+        pos: pos,
+        states: ctx.states,
+        classes: ctx.classes,
+        depth: ctx.depth,
+        error: ctx.error
+    )
+}
+
+fun parse_escape_atom(ctx: CompileCtx) -> ParseStep {
+    let p = ctx.pos + 1
+    if p >= ctx.len {
+        return ParseStep(ctx: ctx_fail(ctx, "Trailing backslash in pattern"), frag: empty_frag())
+    }
+    let ch = string_char_at(ctx.src, p)
+    let next_ctx = set_pos(ctx, p + 1)
+    let kind = StateKind::Literal(ch)
+    if ch == 100 {
+        kind = StateKind::CharDigit
+    } else if ch == 119 {
+        kind = StateKind::CharWord
+    } else if ch == 115 {
+        kind = StateKind::CharSpace
+    } else if ch == 68 {
+        kind = StateKind::CharNonDigit
+    } else if ch == 87 {
+        kind = StateKind::CharNonWord
+    } else if ch == 83 {
+        kind = StateKind::CharNonSpace
+    } else if ch == 110 {
+        kind = StateKind::Literal(10)
+    } else if ch == 114 {
+        kind = StateKind::Literal(13)
+    } else if ch == 116 {
+        kind = StateKind::Literal(9)
+    }
+    let emitted = emit_state(next_ctx, kind, -1, -1)
+    if !string_is_empty(emitted.ctx.error) {
+        return ParseStep(ctx: emitted.ctx, frag: empty_frag())
+    }
+    let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: emitted.id, slot: 1))
+    return ParseStep(ctx: emitted.ctx, frag: Frag(start: emitted.id, outs: outs))
+}
+
+struct ClassCharStep {
+    pos: Int
+    ch: Int
+    is_shorthand: Bool
+    shorthand_kind: Int
+    error: String
+}
+
+fun read_class_item(src: String, len: Int, pos: Int) -> ClassCharStep {
+    if pos >= len {
+        return ClassCharStep(pos: pos, ch: 0, is_shorthand: false, shorthand_kind: 0, error: "Unterminated character class")
+    }
+    let ch = string_char_at(src, pos)
+    if ch != 92 {
+        return ClassCharStep(pos: pos + 1, ch: ch, is_shorthand: false, shorthand_kind: 0, error: "")
+    }
+    let next = pos + 1
+    if next >= len {
+        return ClassCharStep(pos: next, ch: 0, is_shorthand: false, shorthand_kind: 0, error: "Trailing backslash in character class")
+    }
+    let esc = string_char_at(src, next)
+    if esc == 100 {
+        return ClassCharStep(pos: next + 1, ch: 0, is_shorthand: true, shorthand_kind: 1, error: "")
+    }
+    if esc == 119 {
+        return ClassCharStep(pos: next + 1, ch: 0, is_shorthand: true, shorthand_kind: 2, error: "")
+    }
+    if esc == 115 {
+        return ClassCharStep(pos: next + 1, ch: 0, is_shorthand: true, shorthand_kind: 3, error: "")
+    }
+    if esc == 110 {
+        return ClassCharStep(pos: next + 1, ch: 10, is_shorthand: false, shorthand_kind: 0, error: "")
+    }
+    if esc == 114 {
+        return ClassCharStep(pos: next + 1, ch: 13, is_shorthand: false, shorthand_kind: 0, error: "")
+    }
+    if esc == 116 {
+        return ClassCharStep(pos: next + 1, ch: 9, is_shorthand: false, shorthand_kind: 0, error: "")
+    }
+    return ClassCharStep(pos: next + 1, ch: esc, is_shorthand: false, shorthand_kind: 0, error: "")
+}
+
+fun append_shorthand_ranges(ranges: List<CharRange>, kind: Int) -> List<CharRange> {
+    let out = ranges
+    if kind == 1 {
+        return list_append(out, CharRange(lo: 48, hi: 57))
+    }
+    if kind == 2 {
+        out = list_append(out, CharRange(lo: 48, hi: 57))
+        out = list_append(out, CharRange(lo: 65, hi: 90))
+        out = list_append(out, CharRange(lo: 95, hi: 95))
+        return list_append(out, CharRange(lo: 97, hi: 122))
+    }
+    out = list_append(out, CharRange(lo: 32, hi: 32))
+    out = list_append(out, CharRange(lo: 9, hi: 10))
+    return list_append(out, CharRange(lo: 13, hi: 13))
+}
+
+fun parse_char_class(ctx: CompileCtx) -> ParseStep {
+    let p = ctx.pos + 1
+    let negated = false
+    if p < ctx.len && string_char_at(ctx.src, p) == 94 {
+        negated = true
+        p = p + 1
+    }
+    let ranges = List<CharRange>()
+    let first_item = true
+    let closed = false
+    while p < ctx.len {
+        let cur = string_char_at(ctx.src, p)
+        if cur == 93 && !first_item {
+            p = p + 1
+            closed = true
+            break
+        }
+        first_item = false
+        let item = read_class_item(ctx.src, ctx.len, p)
+        if !string_is_empty(item.error) {
+            return ParseStep(ctx: ctx_fail(ctx, item.error), frag: empty_frag())
+        }
+        p = item.pos
+        if item.is_shorthand {
+            ranges = append_shorthand_ranges(ranges, item.shorthand_kind)
+            continue
+        }
+        if p + 1 < ctx.len && string_char_at(ctx.src, p) == 45 && string_char_at(ctx.src, p + 1) != 93 {
+            let hi_item = read_class_item(ctx.src, ctx.len, p + 1)
+            if !string_is_empty(hi_item.error) {
+                return ParseStep(ctx: ctx_fail(ctx, hi_item.error), frag: empty_frag())
+            }
+            if hi_item.is_shorthand {
+                return ParseStep(ctx: ctx_fail(ctx, "Invalid character range with shorthand"), frag: empty_frag())
+            }
+            if hi_item.ch < item.ch {
+                return ParseStep(ctx: ctx_fail(ctx, "Reversed character range in [...]"), frag: empty_frag())
+            }
+            ranges = list_append(ranges, CharRange(lo: item.ch, hi: hi_item.ch))
+            p = hi_item.pos
+        } else {
+            ranges = list_append(ranges, CharRange(lo: item.ch, hi: item.ch))
+        }
+    }
+    if !closed {
+        return ParseStep(ctx: ctx_fail(ctx, "Unterminated character class [...]"), frag: empty_frag())
+    }
+    let class_id = list_length(ctx.classes)
+    let next_classes = list_append(ctx.classes, CharClassSpec(negated: negated, ranges: ranges))
+    let next_ctx = CompileCtx(
+        src: ctx.src,
+        len: ctx.len,
+        pos: p,
+        states: ctx.states,
+        classes: next_classes,
+        depth: ctx.depth,
+        error: ctx.error
+    )
+    let emitted = emit_state(next_ctx, StateKind::CharClass(class_id), -1, -1)
+    if !string_is_empty(emitted.ctx.error) {
+        return ParseStep(ctx: emitted.ctx, frag: empty_frag())
+    }
+    let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: emitted.id, slot: 1))
+    return ParseStep(ctx: emitted.ctx, frag: Frag(start: emitted.id, outs: outs))
+}
+
+fun parse_atom(ctx: CompileCtx) -> ParseStep {
+    if !string_is_empty(ctx.error) {
+        return ParseStep(ctx: ctx, frag: empty_frag())
+    }
+    if ctx.pos >= ctx.len {
+        return ParseStep(ctx: ctx_fail(ctx, "Unexpected end of pattern"), frag: empty_frag())
+    }
+    let ch = string_char_at(ctx.src, ctx.pos)
+    if ch == 40 {
+        if ctx.depth >= max_depth() {
+            return ParseStep(ctx: ctx_fail(ctx, "Pattern group nesting exceeds 24"), frag: empty_frag())
+        }
+        let inner_ctx = CompileCtx(
+            src: ctx.src,
+            len: ctx.len,
+            pos: ctx.pos + 1,
+            states: ctx.states,
+            classes: ctx.classes,
+            depth: ctx.depth + 1,
+            error: ctx.error
+        )
+        let inner = parse_alt(inner_ctx)
+        if !string_is_empty(inner.ctx.error) {
+            return inner
+        }
+        if inner.ctx.pos >= inner.ctx.len || string_char_at(inner.ctx.src, inner.ctx.pos) != 41 {
+            return ParseStep(ctx: ctx_fail(inner.ctx, "Unmatched '(' in pattern"), frag: empty_frag())
+        }
+        let after_ctx = CompileCtx(
+            src: inner.ctx.src,
+            len: inner.ctx.len,
+            pos: inner.ctx.pos + 1,
+            states: inner.ctx.states,
+            classes: inner.ctx.classes,
+            depth: ctx.depth,
+            error: inner.ctx.error
+        )
+        return ParseStep(ctx: after_ctx, frag: inner.frag)
+    }
+    if ch == 91 {
+        return parse_char_class(ctx)
+    }
+    if ch == 92 {
+        return parse_escape_atom(ctx)
+    }
+    if ch == 46 {
+        let emitted = emit_state(set_pos(ctx, ctx.pos + 1), StateKind::AnyChar, -1, -1)
+        if !string_is_empty(emitted.ctx.error) {
+            return ParseStep(ctx: emitted.ctx, frag: empty_frag())
+        }
+        let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: emitted.id, slot: 1))
+        return ParseStep(ctx: emitted.ctx, frag: Frag(start: emitted.id, outs: outs))
+    }
+    if ch == 94 {
+        let emitted = emit_state(set_pos(ctx, ctx.pos + 1), StateKind::AnchorStart, -1, -1)
+        if !string_is_empty(emitted.ctx.error) {
+            return ParseStep(ctx: emitted.ctx, frag: empty_frag())
+        }
+        let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: emitted.id, slot: 1))
+        return ParseStep(ctx: emitted.ctx, frag: Frag(start: emitted.id, outs: outs))
+    }
+    if ch == 36 {
+        let emitted = emit_state(set_pos(ctx, ctx.pos + 1), StateKind::AnchorEnd, -1, -1)
+        if !string_is_empty(emitted.ctx.error) {
+            return ParseStep(ctx: emitted.ctx, frag: empty_frag())
+        }
+        let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: emitted.id, slot: 1))
+        return ParseStep(ctx: emitted.ctx, frag: Frag(start: emitted.id, outs: outs))
+    }
+    if ch == 42 || ch == 43 || ch == 63 || ch == 123 || ch == 125 || ch == 93 || ch == 41 || ch == 124 {
+        return ParseStep(ctx: ctx_fail(ctx, "Unexpected quantifier or delimiter in pattern"), frag: empty_frag())
+    }
+    let emitted = emit_state(set_pos(ctx, ctx.pos + 1), StateKind::Literal(ch), -1, -1)
+    if !string_is_empty(emitted.ctx.error) {
+        return ParseStep(ctx: emitted.ctx, frag: empty_frag())
+    }
+    let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: emitted.id, slot: 1))
+    return ParseStep(ctx: emitted.ctx, frag: Frag(start: emitted.id, outs: outs))
+}
+
+struct BraceSpec {
+    valid: Bool
+    next_pos: Int
+    min_count: Int
+    max_count: Int
+    unbounded: Bool
+    error: String
+}
+
+fun parse_brace_quantifier(src: String, len: Int, pos: Int) -> BraceSpec {
+    let p = pos + 1
+    if p >= len || !is_digit_char(string_char_at(src, p)) {
+        return BraceSpec(valid: false, next_pos: pos, min_count: 0, max_count: 0, unbounded: false, error: "Invalid '{...}' quantifier")
+    }
+    let m = 0
+    while p < len && is_digit_char(string_char_at(src, p)) {
+        m = m * 10 + (string_char_at(src, p) - 48)
+        if m > max_repeat_bound() {
+            return BraceSpec(valid: false, next_pos: p, min_count: 0, max_count: 0, unbounded: false, error: "Repeat bound exceeds 64")
+        }
+        p = p + 1
+    }
+    if p < len && string_char_at(src, p) == 125 {
+        return BraceSpec(valid: true, next_pos: p + 1, min_count: m, max_count: m, unbounded: false, error: "")
+    }
+    if p >= len || string_char_at(src, p) != 44 {
+        return BraceSpec(valid: false, next_pos: p, min_count: 0, max_count: 0, unbounded: false, error: "Invalid '{...}' quantifier")
+    }
+    p = p + 1
+    if p < len && string_char_at(src, p) == 125 {
+        return BraceSpec(valid: true, next_pos: p + 1, min_count: m, max_count: m, unbounded: true, error: "")
+    }
+    if p >= len || !is_digit_char(string_char_at(src, p)) {
+        return BraceSpec(valid: false, next_pos: p, min_count: 0, max_count: 0, unbounded: false, error: "Invalid '{m,n}' upper bound")
+    }
+    let n = 0
+    while p < len && is_digit_char(string_char_at(src, p)) {
+        n = n * 10 + (string_char_at(src, p) - 48)
+        if n > max_repeat_bound() {
+            return BraceSpec(valid: false, next_pos: p, min_count: 0, max_count: 0, unbounded: false, error: "Repeat bound exceeds 64")
+        }
+        p = p + 1
+    }
+    if p >= len || string_char_at(src, p) != 125 {
+        return BraceSpec(valid: false, next_pos: p, min_count: 0, max_count: 0, unbounded: false, error: "Unterminated '{m,n}' quantifier")
+    }
+    if n < m {
+        return BraceSpec(valid: false, next_pos: p, min_count: 0, max_count: 0, unbounded: false, error: "Invalid '{m,n}' with n < m")
+    }
+    return BraceSpec(valid: true, next_pos: p + 1, min_count: m, max_count: n, unbounded: false, error: "")
+}
+
+fun make_epsilon_step(ctx: CompileCtx) -> ParseStep {
+    let emitted = emit_state(ctx, StateKind::Jump, -1, -1)
+    if !string_is_empty(emitted.ctx.error) {
+        return ParseStep(ctx: emitted.ctx, frag: empty_frag())
+    }
+    let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: emitted.id, slot: 1))
+    return ParseStep(ctx: emitted.ctx, frag: Frag(start: emitted.id, outs: outs))
+}
+
+fun concat_frags(ctx: CompileCtx, first: Frag, second: Frag) -> ParseStep {
+    let patched = patch_outs(ctx, first.outs, second.start)
+    return ParseStep(ctx: patched, frag: Frag(start: first.start, outs: second.outs))
+}
+
+fun apply_star(ctx: CompileCtx, inner: Frag) -> ParseStep {
+    let split = emit_state(ctx, StateKind::Split, inner.start, -1)
+    if !string_is_empty(split.ctx.error) {
+        return ParseStep(ctx: split.ctx, frag: empty_frag())
+    }
+    let patched = patch_outs(split.ctx, inner.outs, split.id)
+    let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: split.id, slot: 2))
+    return ParseStep(ctx: patched, frag: Frag(start: split.id, outs: outs))
+}
+
+fun apply_plus(ctx: CompileCtx, inner: Frag) -> ParseStep {
+    let split = emit_state(ctx, StateKind::Split, inner.start, -1)
+    if !string_is_empty(split.ctx.error) {
+        return ParseStep(ctx: split.ctx, frag: empty_frag())
+    }
+    let patched = patch_outs(split.ctx, inner.outs, split.id)
+    let outs = list_append(List<PatchTarget>(), PatchTarget(state_idx: split.id, slot: 2))
+    return ParseStep(ctx: patched, frag: Frag(start: inner.start, outs: outs))
+}
+
+fun apply_opt(ctx: CompileCtx, inner: Frag) -> ParseStep {
+    let split = emit_state(ctx, StateKind::Split, inner.start, -1)
+    if !string_is_empty(split.ctx.error) {
+        return ParseStep(ctx: split.ctx, frag: empty_frag())
+    }
+    let outs = concat_outs(inner.outs, list_append(List<PatchTarget>(), PatchTarget(state_idx: split.id, slot: 2)))
+    return ParseStep(ctx: split.ctx, frag: Frag(start: split.id, outs: outs))
+}
+
+fun make_clone_frag(ctx: CompileCtx, base_start: Int, base_end: Int, orig: Frag) -> ParseStep {
+    let next_start = list_length(ctx.states)
+    let count = base_end - base_start
+    if next_start + count >= 1024 {
+        return ParseStep(ctx: ctx_fail(ctx, "Pattern exceeds 1024 NFA state limit"), frag: empty_frag())
+    }
+    let delta = next_start - base_start
+    let states = ctx.states
+    for i in base_start..base_end {
+        let st = list_get(states, i)
+        let o1 = st.out1
+        if o1 >= base_start {
+            if o1 < base_end {
+                o1 = o1 + delta
+            }
+        }
+        let o2 = st.out2
+        if o2 >= base_start {
+            if o2 < base_end {
+                o2 = o2 + delta
+            }
+        }
+        states = list_append(states, NfaState(kind: st.kind, out1: o1, out2: o2))
+    }
+    let outs = List<PatchTarget>()
+    for i in 0..list_length(orig.outs) {
+        let p = list_get(orig.outs, i)
+        outs = list_append(outs, PatchTarget(state_idx: p.state_idx + delta, slot: p.slot))
+    }
+    let next_ctx = CompileCtx(
+        src: ctx.src,
+        len: ctx.len,
+        pos: ctx.pos,
+        states: states,
+        classes: ctx.classes,
+        depth: ctx.depth,
+        error: ctx.error
+    )
+    return ParseStep(ctx: next_ctx, frag: Frag(start: orig.start + delta, outs: outs))
+}
+
+fun is_quantifier_char(ch: Int) -> Bool {
+    if ch == 42 { return true }
+    if ch == 43 { return true }
+    if ch == 63 { return true }
+    return ch == 123
+}
+
+fun parse_repeat(ctx: CompileCtx) -> ParseStep {
+    let base_start = list_length(ctx.states)
+    let base = parse_atom(ctx)
+    if !string_is_empty(base.ctx.error) {
+        return base
+    }
+    let c = base.ctx
+    if c.pos >= c.len {
+        return base
+    }
+    let q = string_char_at(c.src, c.pos)
+    if q == 42 {
+        let next_step = apply_star(set_pos(c, c.pos + 1), base.frag)
+        if next_step.ctx.pos < next_step.ctx.len {
+            if is_quantifier_char(string_char_at(next_step.ctx.src, next_step.ctx.pos)) {
+                return ParseStep(ctx: ctx_fail(next_step.ctx, "Chained quantifiers are disallowed"), frag: empty_frag())
+            }
+        }
+        return next_step
+    }
+    if q == 43 {
+        let next_step = apply_plus(set_pos(c, c.pos + 1), base.frag)
+        if next_step.ctx.pos < next_step.ctx.len {
+            if is_quantifier_char(string_char_at(next_step.ctx.src, next_step.ctx.pos)) {
+                return ParseStep(ctx: ctx_fail(next_step.ctx, "Chained quantifiers are disallowed"), frag: empty_frag())
+            }
+        }
+        return next_step
+    }
+    if q == 63 {
+        let next_step = apply_opt(set_pos(c, c.pos + 1), base.frag)
+        if next_step.ctx.pos < next_step.ctx.len {
+            if is_quantifier_char(string_char_at(next_step.ctx.src, next_step.ctx.pos)) {
+                return ParseStep(ctx: ctx_fail(next_step.ctx, "Chained quantifiers are disallowed"), frag: empty_frag())
+            }
+        }
+        return next_step
+    }
+    if q != 123 {
+        return base
+    }
+    let spec = parse_brace_quantifier(c.src, c.len, c.pos)
+    if !spec.valid {
+        return ParseStep(ctx: ctx_fail(c, spec.error), frag: empty_frag())
+    }
+    let base_end = list_length(c.states)
+    let work_ctx = set_pos(c, spec.next_pos)
+    if spec.min_count == 0 {
+        if spec.max_count == 0 {
+            if !spec.unbounded {
+                return make_epsilon_step(work_ctx)
+            }
+            return apply_star(work_ctx, base.frag)
+        }
+    }
+    let has_acc = false
+    let acc_frag = empty_frag()
+    if spec.min_count >= 1 {
+        has_acc = true
+        acc_frag = base.frag
+        for i in 1..spec.min_count {
+            let cloned = make_clone_frag(work_ctx, base_start, base_end, base.frag)
+            if !string_is_empty(cloned.ctx.error) {
+                return cloned
+            }
+            let joined = concat_frags(cloned.ctx, acc_frag, cloned.frag)
+            work_ctx = joined.ctx
+            acc_frag = joined.frag
+        }
+    }
+    if spec.unbounded {
+        let cloned = make_clone_frag(work_ctx, base_start, base_end, base.frag)
+        if !string_is_empty(cloned.ctx.error) {
+            return cloned
+        }
+        let starred = apply_star(cloned.ctx, cloned.frag)
+        if !string_is_empty(starred.ctx.error) {
+            return starred
+        }
+        if has_acc {
+            let joined = concat_frags(starred.ctx, acc_frag, starred.frag)
+            work_ctx = joined.ctx
+            acc_frag = joined.frag
+        } else {
+            work_ctx = starred.ctx
+            acc_frag = starred.frag
+        }
+    } else {
+        let extra = spec.max_count - spec.min_count
+        let start_opt = 0
+        if !has_acc {
+            if extra > 0 {
+                let opted = apply_opt(work_ctx, base.frag)
+                if !string_is_empty(opted.ctx.error) {
+                    return opted
+                }
+                work_ctx = opted.ctx
+                acc_frag = opted.frag
+                has_acc = true
+                start_opt = 1
+            }
+        }
+        for i in start_opt..extra {
+            let cloned = make_clone_frag(work_ctx, base_start, base_end, base.frag)
+            if !string_is_empty(cloned.ctx.error) {
+                return cloned
+            }
+            let opted = apply_opt(cloned.ctx, cloned.frag)
+            if !string_is_empty(opted.ctx.error) {
+                return opted
+            }
+            let joined = concat_frags(opted.ctx, acc_frag, opted.frag)
+            work_ctx = joined.ctx
+            acc_frag = joined.frag
+        }
+    }
+    if work_ctx.pos < work_ctx.len {
+        if is_quantifier_char(string_char_at(work_ctx.src, work_ctx.pos)) {
+            return ParseStep(ctx: ctx_fail(work_ctx, "Chained quantifiers are disallowed"), frag: empty_frag())
+        }
+    }
+    return ParseStep(ctx: work_ctx, frag: acc_frag)
+}
+
+fun parse_concat(ctx: CompileCtx) -> ParseStep {
+    if !string_is_empty(ctx.error) {
+        return ParseStep(ctx: ctx, frag: empty_frag())
+    }
+    if ctx.pos >= ctx.len {
+        return make_epsilon_step(ctx)
+    }
+    let ch = string_char_at(ctx.src, ctx.pos)
+    if ch == 124 || ch == 41 {
+        return make_epsilon_step(ctx)
+    }
+    let first = parse_repeat(ctx)
+    if !string_is_empty(first.ctx.error) {
+        return first
+    }
+    let cur_ctx = first.ctx
+    let cur_frag = first.frag
+    while cur_ctx.pos < cur_ctx.len {
+        let next_ch = string_char_at(cur_ctx.src, cur_ctx.pos)
+        if next_ch == 124 || next_ch == 41 {
+            break
+        }
+        let piece = parse_repeat(cur_ctx)
+        if !string_is_empty(piece.ctx.error) {
+            return piece
+        }
+        let joined = concat_frags(piece.ctx, cur_frag, piece.frag)
+        cur_ctx = joined.ctx
+        cur_frag = joined.frag
+    }
+    return ParseStep(ctx: cur_ctx, frag: cur_frag)
+}
+
+fun parse_alt(ctx: CompileCtx) -> ParseStep {
+    let left = parse_concat(ctx)
+    if !string_is_empty(left.ctx.error) {
+        return left
+    }
+    let cur_ctx = left.ctx
+    let cur_frag = left.frag
+    while cur_ctx.pos < cur_ctx.len && string_char_at(cur_ctx.src, cur_ctx.pos) == 124 {
+        let right = parse_concat(set_pos(cur_ctx, cur_ctx.pos + 1))
+        if !string_is_empty(right.ctx.error) {
+            return right
+        }
+        let split = emit_state(right.ctx, StateKind::Split, cur_frag.start, right.frag.start)
+        if !string_is_empty(split.ctx.error) {
+            return ParseStep(ctx: split.ctx, frag: empty_frag())
+        }
+        cur_ctx = split.ctx
+        cur_frag = Frag(start: split.id, outs: concat_outs(cur_frag.outs, right.frag.outs))
+    }
+    return ParseStep(ctx: cur_ctx, frag: cur_frag)
+}
+
+fun compile(regex: String) -> CompileResult {
+    let ctx = CompileCtx(
+        src: regex,
+        len: string_length(regex),
+        pos: 0,
+        states: List<NfaState>(),
+        classes: List<CharClassSpec>(),
+        depth: 0,
+        error: ""
+    )
+    let parsed = parse_alt(ctx)
+    if !string_is_empty(parsed.ctx.error) {
+        return CompileResult::Err(parsed.ctx.error)
+    }
+    if parsed.ctx.pos != parsed.ctx.len {
+        return CompileResult::Err("Unexpected trailing token in pattern")
+    }
+    let matched = emit_state(parsed.ctx, StateKind::Match, -1, -1)
+    if !string_is_empty(matched.ctx.error) {
+        return CompileResult::Err(matched.ctx.error)
+    }
+    let final_ctx = patch_outs(matched.ctx, parsed.frag.outs, matched.id)
+    return CompileResult::Ok(Pattern(
+        start: parsed.frag.start,
+        states: final_ctx.states,
+        classes: final_ctx.classes
+    ))
+}
+
+fun char_class_matches(spec: CharClassSpec, ch: Int) -> Bool {
+    let hit = false
+    for i in 0..list_length(spec.ranges) {
+        let r = list_get(spec.ranges, i)
+        if ch >= r.lo {
+            if ch <= r.hi {
+                hit = true
+                break
+            }
+        }
+    }
+    if spec.negated {
+        return !hit
+    }
+    return hit
+}
+
+fun state_matches_char(pat: Pattern, kind: StateKind, ch: Int) -> Bool {
+    match kind {
+        StateKind::AnyChar => {
+            return ch != 10
+        }
+        StateKind::Literal(expected) => {
+            return ch == expected
+        }
+        StateKind::CharDigit => {
+            return is_digit_char(ch)
+        }
+        StateKind::CharWord => {
+            return is_word_char(ch)
+        }
+        StateKind::CharSpace => {
+            return is_space_char(ch)
+        }
+        StateKind::CharNonDigit => {
+            return !is_digit_char(ch)
+        }
+        StateKind::CharNonWord => {
+            return !is_word_char(ch)
+        }
+        StateKind::CharNonSpace => {
+            return !is_space_char(ch)
+        }
+        StateKind::CharClass(idx) => {
+            return char_class_matches(list_get(pat.classes, idx), ch)
+        }
+        _ => {
+            return false
+        }
+    }
+}
+
+struct ClosureState {
+    active: List<Int>
+    visited: List<Int>
+}
+
+fun add_state_closure(
+    states: List<NfaState>,
+    start_id: Int,
+    pos: Int,
+    text_len: Int,
+    epoch: Int,
+    active: List<Int>,
+    visited: List<Int>
+) -> ClosureState {
+    if start_id < 0 {
+        return ClosureState(active: active, visited: visited)
+    }
+    let work = list_append(List<Int>(), start_id)
+    let out_active = active
+    let out_visited = visited
+    let head = 0
+    while head < list_length(work) {
+        let sid = list_get(work, head)
+        head = head + 1
+        if sid < 0 {
+            continue
+        }
+        if list_get(out_visited, sid) == epoch {
+            continue
+        }
+        out_visited = list_set(out_visited, sid, epoch)
+        let st = list_get(states, sid)
+        match st.kind {
+            StateKind::Jump => {
+                if st.out1 >= 0 {
+                    work = list_append(work, st.out1)
+                }
+            }
+            StateKind::Split => {
+                if st.out2 >= 0 {
+                    work = list_append(work, st.out2)
+                }
+                if st.out1 >= 0 {
+                    work = list_append(work, st.out1)
+                }
+            }
+            StateKind::AnchorStart => {
+                if pos == 0 {
+                    if st.out1 >= 0 {
+                        work = list_append(work, st.out1)
+                    }
+                }
+            }
+            StateKind::AnchorEnd => {
+                if pos == text_len {
+                    if st.out1 >= 0 {
+                        work = list_append(work, st.out1)
+                    }
+                }
+            }
+            _ => {
+                out_active = list_append(out_active, sid)
+            }
+        }
+    }
+    return ClosureState(active: out_active, visited: out_visited)
+}
+
+fun has_accepting(states: List<NfaState>, active: List<Int>) -> Bool {
+    for i in 0..list_length(active) {
+        let st = list_get(states, list_get(active, i))
+        match st.kind {
+            StateKind::Match => {
+                return true
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fun init_visited(n: Int) -> List<Int> {
+    let v = List<Int>()
+    for i in 0..n {
+        v = list_append(v, 0)
+    }
+    return v
+}
+
+fun is_epsilon_or_anchor(kind: StateKind) -> Bool {
+    match kind {
+        StateKind::Jump => { return true }
+        StateKind::Split => { return true }
+        StateKind::AnchorStart => { return true }
+        StateKind::AnchorEnd => { return true }
+        _ => { return false }
+    }
+}
+
+fun push_next_target(
+    states: List<NfaState>,
+    target_id: Int,
+    pos: Int,
+    text_len: Int,
+    epoch: Int,
+    active: List<Int>,
+    visited: List<Int>
+) -> ClosureState {
+    let target = list_get(states, target_id)
+    if !is_epsilon_or_anchor(target.kind) {
+        if list_get(visited, target_id) == epoch {
+            return ClosureState(active: active, visited: visited)
+        }
+        return ClosureState(
+            active: list_append(active, target_id),
+            visited: list_set(visited, target_id, epoch)
+        )
+    }
+    return add_state_closure(states, target_id, pos, text_len, epoch, active, visited)
+}
+
+fun full_match(pat: Pattern, text: String) -> Bool {
+    let nstates = list_length(pat.states)
+    let text_len = string_length(text)
+    let visited = init_visited(nstates)
+    let epoch = 1
+    let init = add_state_closure(pat.states, pat.start, 0, text_len, epoch, List<Int>(), visited)
+    let active = init.active
+    visited = init.visited
+    for pos in 0..text_len {
+        if list_length(active) == 0 {
+            return false
+        }
+        let ch = string_char_at(text, pos)
+        epoch = epoch + 1
+        let next_active = List<Int>()
+        for i in 0..list_length(active) {
+            let st = list_get(pat.states, list_get(active, i))
+            if st.out1 >= 0 {
+                if state_matches_char(pat, st.kind, ch) {
+                    let stepped = push_next_target(pat.states, st.out1, pos + 1, text_len, epoch, next_active, visited)
+                    next_active = stepped.active
+                    visited = stepped.visited
+                }
+            }
+        }
+        active = next_active
+    }
+    return has_accepting(pat.states, active)
+}
+
+// Single-pass Thompson NFA search: O(|states| * |text|) worst-case time, immune to ReDoS.
+fun is_match(pat: Pattern, text: String) -> Bool {
+    let nstates = list_length(pat.states)
+    let text_len = string_length(text)
+    let visited = init_visited(nstates)
+    let epoch = 1
+    let init = add_state_closure(pat.states, pat.start, 0, text_len, epoch, List<Int>(), visited)
+    let active = init.active
+    visited = init.visited
+    if has_accepting(pat.states, active) {
+        return true
+    }
+    for pos in 0..text_len {
+        let ch = string_char_at(text, pos)
+        epoch = epoch + 1
+        let next_active = List<Int>()
+        for i in 0..list_length(active) {
+            let st = list_get(pat.states, list_get(active, i))
+            if st.out1 >= 0 {
+                if state_matches_char(pat, st.kind, ch) {
+                    let stepped = push_next_target(pat.states, st.out1, pos + 1, text_len, epoch, next_active, visited)
+                    next_active = stepped.active
+                    visited = stepped.visited
+                }
+            }
+        }
+        let seeded = push_next_target(pat.states, pat.start, pos + 1, text_len, epoch, next_active, visited)
+        active = seeded.active
+        visited = seeded.visited
+        if has_accepting(pat.states, active) {
+            return true
+        }
+    }
+    return false
+}
+
+fun slice_text(value: String, start: Int, end: Int) -> String {
+    let out = ""
+    for i in start..end {
+        out = out + string_from_char(string_char_at(value, i))
+    }
+    return out
+}
+
+fun find_first(pat: Pattern, text: String) -> MatchResult {
+    let nstates = list_length(pat.states)
+    let text_len = string_length(text)
+    let visited = init_visited(nstates)
+    let epoch = 0
+    for start_pos in 0..text_len + 1 {
+        epoch = epoch + 1
+        let init = add_state_closure(pat.states, pat.start, start_pos, text_len, epoch, List<Int>(), visited)
+        let active = init.active
+        visited = init.visited
+        let best_end = -1
+        if has_accepting(pat.states, active) {
+            best_end = start_pos
+        }
+        for pos in start_pos..text_len {
+            if list_length(active) == 0 {
+                break
+            }
+            let ch = string_char_at(text, pos)
+            epoch = epoch + 1
+            let next_active = List<Int>()
+            for i in 0..list_length(active) {
+                let st = list_get(pat.states, list_get(active, i))
+                if state_matches_char(pat, st.kind, ch) && st.out1 >= 0 {
+                    let stepped = add_state_closure(pat.states, st.out1, pos + 1, text_len, epoch, next_active, visited)
+                    next_active = stepped.active
+                    visited = stepped.visited
+                }
+            }
+            active = next_active
+            if has_accepting(pat.states, active) {
+                best_end = pos + 1
+            }
+        }
+        if best_end >= 0 {
+            return MatchResult::Found(start_pos, best_end, slice_text(text, start_pos, best_end))
+        }
+    }
+    return MatchResult::NotFound
+}
+
+fun matches(regex: String, text: String) -> MatchBoolResult {
+    match compile(regex) {
+        CompileResult::Err(msg) => {
+            return MatchBoolResult::Err(msg)
+        }
+        CompileResult::Ok(pat) => {
+            return MatchBoolResult::Ok(is_match(pat, text))
+        }
+    }
+}
+
+fun full_matches(regex: String, text: String) -> MatchBoolResult {
+    match compile(regex) {
+        CompileResult::Err(msg) => {
+            return MatchBoolResult::Err(msg)
+        }
+        CompileResult::Ok(pat) => {
+            return MatchBoolResult::Ok(full_match(pat, text))
+        }
+    }
+}

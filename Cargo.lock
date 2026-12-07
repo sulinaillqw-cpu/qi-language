@@ -2667,6 +2667,7 @@ dependencies = [
  "lyi_hir",
  "lyi_vm",
  "qi_frontend",
+ "qi_host_sdk",
  "ring",
  "semver",
  "serde_json",
@@ -2705,9 +2706,11 @@ dependencies = [
  "lyi_hir",
  "lyi_vm",
  "qi_frontend",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "ureq",
  "url",
 ]
@@ -2750,6 +2753,30 @@ dependencies = [
  "eframe",
  "qi_inspection_core",
  "rfd",
+]
+
+[[package]]
+name = "qi_runtime_capi"
+version = "0.1.0"
+dependencies = [
+ "lyi_build",
+ "lyi_bytecode",
+ "lyi_diagnostics",
+ "lyi_hir",
+ "qi_frontend",
+ "qi_host_sdk",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "qi_runtime_jni"
+version = "0.1.0"
+dependencies = [
+ "jni",
+ "qi_runtime_capi",
+ "serde_json",
 ]
 
 [[package]]

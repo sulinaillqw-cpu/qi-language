@@ -1,0 +1,170 @@
+import qi_std.decimal as dec
+import qi_std.pattern as pat
+import qi_std.datetime as dt
+
+struct QuoteReq {
+    customer_tier: String
+    unit_price: String
+    quantity: Int
+    coupon_code: String
+    now_utc: String
+    promo_expires_utc: String
+}
+
+struct QuoteResp {
+    approved: Bool
+    version: String
+    subtotal: String
+    discount_rate: String
+    final_total: String
+    reason: String
+}
+
+struct ChangeReq {
+    ticket_id: String
+    service: String
+    risk_score: Int
+    now_utc: String
+}
+
+struct ChangeDecision {
+    allow: Bool
+    version: String
+    rule_id: String
+    reason: String
+}
+
+fun eval_quote(req: QuoteReq) -> QuoteResp {
+    let ver = "acme-v2"
+    if req.quantity <= 0 {
+        return QuoteResp(approved: false, version: ver, subtotal: "0.00", discount_rate: "0.00", final_total: "0.00", reason: "quantity must be positive")
+    }
+    let unit = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.parse(req.unit_price) {
+        dec.DecimalResult::Ok(v) => {
+            unit = v
+        }
+        dec.DecimalResult::Err(msg) => {
+            return QuoteResp(approved: false, version: ver, subtotal: "0.00", discount_rate: "0.00", final_total: "0.00", reason: msg)
+        }
+    }
+    let qty_d = dec.Decimal(mantissa: 0, scale: 0)
+    match dec.from_int(req.quantity, 0) {
+        dec.DecimalResult::Ok(v) => {
+            qty_d = v
+        }
+        dec.DecimalResult::Err(msg) => {
+            return QuoteResp(approved: false, version: ver, subtotal: "0.00", discount_rate: "0.00", final_total: "0.00", reason: msg)
+        }
+    }
+    let sub = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.mul(unit, qty_d, 2, dec.RoundingMode::HalfEven) {
+        dec.DecimalResult::Ok(v) => {
+            sub = v
+        }
+        dec.DecimalResult::Err(msg) => {
+            return QuoteResp(approved: false, version: ver, subtotal: "0.00", discount_rate: "0.00", final_total: "0.00", reason: msg)
+        }
+    }
+
+    // Updated v2 policy: VIP gets 20% base discount (up from 15%)
+    let rate_str = "0.00"
+    if req.customer_tier == "VIP" {
+        rate_str = "0.20"
+    } else if req.customer_tier == "GOLD" {
+        rate_str = "0.10"
+    }
+
+    if !string_is_empty(req.coupon_code) {
+        match pat.full_matches("^ACME-[A-Z0-9]{4}$", req.coupon_code) {
+            pat.MatchBoolResult::Ok(promo_ok) => {
+                if promo_ok {
+                    match dt.parse_rfc3339(req.now_utc) {
+                        dt.DateTimeResult::Ok(now_ts) => {
+                            match dt.parse_rfc3339(req.promo_expires_utc) {
+                                dt.DateTimeResult::Ok(exp_ts) => {
+                                    if !dt.is_expired(now_ts, exp_ts) {
+                                        if rate_str == "0.20" {
+                                            rate_str = "0.25"
+                                        } else if rate_str == "0.10" {
+                                            rate_str = "0.15"
+                                        } else {
+                                            rate_str = "0.05"
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let disc = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.parse(rate_str) {
+        dec.DecimalResult::Ok(v) => {
+            disc = v
+        }
+        _ => {}
+    }
+    let one = dec.Decimal(mantissa: 100, scale: 2)
+    let factor = dec.Decimal(mantissa: 100, scale: 2)
+    match dec.sub(one, disc) {
+        dec.DecimalResult::Ok(v) => {
+            factor = v
+        }
+        _ => {}
+    }
+    let final_dec = dec.Decimal(mantissa: 0, scale: 2)
+    match dec.mul(sub, factor, 2, dec.RoundingMode::HalfEven) {
+        dec.DecimalResult::Ok(v) => {
+            final_dec = v
+        }
+        dec.DecimalResult::Err(msg) => {
+            return QuoteResp(approved: false, version: ver, subtotal: dec.to_string(sub), discount_rate: rate_str, final_total: "0.00", reason: msg)
+        }
+    }
+    return QuoteResp(approved: true, version: ver, subtotal: dec.to_string(sub), discount_rate: rate_str, final_total: dec.to_string(final_dec), reason: "ok")
+}
+
+fun eval_cmdb(req: ChangeReq) -> ChangeDecision {
+    let ver = "acme-v2"
+    match pat.full_matches("^EMG-[0-9]{4}$", req.ticket_id) {
+        pat.MatchBoolResult::Ok(is_emg) => {
+            if is_emg {
+                if req.risk_score <= 2 {
+                    return ChangeDecision(allow: true, version: ver, rule_id: "CMDB-EMG", reason: "emergency bypass approved")
+                }
+                return ChangeDecision(allow: false, version: ver, rule_id: "CMDB-EMG-RISK", reason: "emergency risk score too high")
+            }
+        }
+        _ => {}
+    }
+    match pat.full_matches("^CHG-[0-9]{5}$", req.ticket_id) {
+        pat.MatchBoolResult::Ok(is_chg) => {
+            if !is_chg {
+                return ChangeDecision(allow: false, version: ver, rule_id: "CMDB-FMT", reason: "ticket format must be CHG-12345 or EMG-1234")
+            }
+        }
+        _ => {
+            return ChangeDecision(allow: false, version: ver, rule_id: "CMDB-FMT", reason: "invalid ticket pattern")
+        }
+    }
+    match dt.parse_rfc3339(req.now_utc) {
+        dt.DateTimeResult::Ok(ts) => {
+            if !dt.is_within_change_window(ts, 0, 6, true, List<String>()) {
+                return ChangeDecision(allow: false, version: ver, rule_id: "CMDB-WINDOW", reason: "outside 00:00..06:00 UTC maintenance window")
+            }
+            return ChangeDecision(allow: true, version: ver, rule_id: "CMDB-ALLOW", reason: "within maintenance window")
+        }
+        dt.DateTimeResult::Err(msg) => {
+            return ChangeDecision(allow: false, version: ver, rule_id: "CMDB-TIME", reason: msg)
+        }
+    }
+}
+
+fun main() {}
