@@ -1308,9 +1308,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             ExprKind::Invoke { callee, args } => {
                 self.type_indirect_call(context, callee, args, expr.span)
             }
-            ExprKind::Specialize { .. } => Err(semantic(
+            ExprKind::Specialize { .. }
+            | ExprKind::ListLiteral { .. }
+            | ExprKind::MapLiteral { .. } => Err(semantic(
                 "QI4401",
-                "generic application was not instantiated",
+                "generic application or collection literal was not instantiated",
                 expr.span,
             )),
             ExprKind::Closure { .. } => self.type_closure_value(context, expr),
@@ -2813,6 +2815,15 @@ fn collect_schema_mentions<'a>(
                     }
                 }
                 ExprKind::ListNew { ty } => pending.push(Visit::Type(ty)),
+                ExprKind::ListLiteral { elements } => {
+                    pending.extend(elements.iter().rev().map(Visit::Expression));
+                }
+                ExprKind::MapLiteral { entries } => {
+                    for (key, value) in entries.iter().rev() {
+                        pending.push(Visit::Expression(value));
+                        pending.push(Visit::Expression(key));
+                    }
+                }
                 ExprKind::Call { args, .. } => {
                     pending.extend(args.iter().rev().map(Visit::Expression));
                 }

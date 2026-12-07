@@ -1,0 +1,62 @@
+// Runtime execution test for Qi ergonomics: list/map literals, indexing, compound assign
+
+struct ScoreCard {
+    tags: List<String>
+    scores: Map<String, Int>
+}
+
+fun wrap_pair<T>(a: T, b: T) -> List<T> {
+    return [a, b]
+}
+
+fun main() {
+    let nums = [10, 20, 30]
+    assert(list_length(nums) == 3)
+    assert(nums[0] == 10 && nums[1] == 20 && nums[2] == 30)
+
+    let total = nums[0]
+    total += nums[1]
+    total += nums[2]
+    total -= 10
+    total *= 2
+    total /= 5
+    assert(total == 20)
+
+    let s = "Qi"
+    s += " "
+    s += "v0.4"
+    assert(s == "Qi v0.4")
+
+    let f = 1.5
+    f += 2.5
+    f *= 2.0
+    f -= 1.0
+    f /= 2.0
+    assert(f == 3.5)
+
+    let card = ScoreCard(
+        tags: [
+            "sql",
+            "ssrf",
+            "dlp",
+        ],
+        scores: Map {
+            "sql": 100,
+            "ssrf": 95,
+            "dlp": 90,
+        }
+    )
+    assert(card.tags[1] == "ssrf")
+    assert(map_get(card.scores, card.tags[0], 0) == 100)
+    assert(map_get(card.scores, "missing", -1) == -1)
+
+    let pair = wrap_pair(card.tags[0], card.tags[2])
+    assert(pair[0] == "sql" && pair[1] == "dlp")
+
+    let bias = 5
+    let make_list = fun(v: Int) -> List<Int> {
+        return [bias, v, bias + v]
+    }
+    let out = make_list(7)
+    assert(out[0] == 5 && out[1] == 7 && out[2] == 12)
+}

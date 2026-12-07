@@ -61,3 +61,166 @@ fun ends_with(value: String, suffix: String) -> Bool {
     }
     return true
 }
+
+fun is_ascii_digit(ch: Int) -> Bool {
+    return ch >= 48 && ch <= 57
+}
+
+fun is_ascii_alpha(ch: Int) -> Bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+fun is_ascii_hex(ch: Int) -> Bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
+}
+
+fun is_ascii_whitespace(ch: Int) -> Bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+fun to_lower_ascii(value: String) -> String {
+    let n = string_length(value)
+    let out = ""
+    for i in 0..n {
+        let ch = string_char_at(value, i)
+        if ch >= 65 && ch <= 90 {
+            out += string_from_char(ch + 32)
+        } else {
+            out += string_from_char(ch)
+        }
+    }
+    return out
+}
+
+fun to_upper_ascii(value: String) -> String {
+    let n = string_length(value)
+    let out = ""
+    for i in 0..n {
+        let ch = string_char_at(value, i)
+        if ch >= 97 && ch <= 122 {
+            out += string_from_char(ch - 32)
+        } else {
+            out += string_from_char(ch)
+        }
+    }
+    return out
+}
+
+fun trim_start_ascii(value: String) -> String {
+    let first = 0
+    let last = string_length(value)
+    while first < last && is_ascii_whitespace(string_char_at(value, first)) {
+        first += 1
+    }
+    return slice_chars(value, first, last)
+}
+
+fun trim_end_ascii(value: String) -> String {
+    let last = string_length(value)
+    while last > 0 && is_ascii_whitespace(string_char_at(value, last - 1)) {
+        last -= 1
+    }
+    return slice_chars(value, 0, last)
+}
+
+fun contains(haystack: String, needle: String) -> Bool {
+    return string_contains(haystack, needle)
+}
+
+fun contains_icase_ascii(haystack: String, needle: String) -> Bool {
+    return string_contains(to_lower_ascii(haystack), to_lower_ascii(needle))
+}
+
+fun index_of_from(haystack: String, needle: String, start: Int) -> Int {
+    let hlen = string_length(haystack)
+    let nlen = string_length(needle)
+    let from = start
+    if from < 0 { from = 0 }
+    if nlen == 0 {
+        if from <= hlen { return from }
+        return -1
+    }
+    if nlen > hlen || from > hlen - nlen {
+        return -1
+    }
+    let first_ch = string_char_at(needle, 0)
+    let limit = hlen - nlen + 1
+    for i in from..limit {
+        if string_char_at(haystack, i) != first_ch {
+            continue
+        }
+        let ok = true
+        for j in 1..nlen {
+            if string_char_at(haystack, i + j) != string_char_at(needle, j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return i
+        }
+    }
+    return -1
+}
+
+fun index_of(haystack: String, needle: String) -> Int {
+    return index_of_from(haystack, needle, 0)
+}
+
+fun split(value: String, sep: String) -> List<String> {
+    let out = List<String>()
+    let vlen = string_length(value)
+    let slen = string_length(sep)
+    if slen == 0 {
+        for i in 0..vlen {
+            out = list_append(out, string_from_char(string_char_at(value, i)))
+        }
+        return out
+    }
+    let cursor = 0
+    while cursor <= vlen {
+        let pos = index_of_from(value, sep, cursor)
+        if pos < 0 {
+            out = list_append(out, slice_chars(value, cursor, vlen))
+            break
+        }
+        out = list_append(out, slice_chars(value, cursor, pos))
+        cursor = pos + slen
+    }
+    return out
+}
+
+fun replace_all(value: String, from: String, to: String) -> String {
+    let flen = string_length(from)
+    if flen == 0 {
+        return value
+    }
+    let vlen = string_length(value)
+    let out = ""
+    let cursor = 0
+    while cursor <= vlen {
+        let pos = index_of_from(value, from, cursor)
+        if pos < 0 {
+            out += slice_chars(value, cursor, vlen)
+            break
+        }
+        out += slice_chars(value, cursor, pos)
+        out += to
+        cursor = pos + flen
+    }
+    return out
+}
+
+fun strip_prefix(value: String, prefix: String) -> String {
+    if !starts_with(value, prefix) {
+        return value
+    }
+    return slice_chars(value, string_length(prefix), string_length(value))
+}
+
+fun strip_suffix(value: String, suffix: String) -> String {
+    if !ends_with(value, suffix) {
+        return value
+    }
+    return slice_chars(value, 0, string_length(value) - string_length(suffix))
+}

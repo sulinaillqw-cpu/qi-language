@@ -14,4 +14,28 @@ fun main() {
     assert(std.text_starts_with("中", ""))
     assert(!std.text_ends_with("中", "长后缀"))
     assert(!std.text_starts_with("Qi", "qi"))
+
+    // New ASCII case, search, split, replace, strip, and ergonomics tests
+    assert(std.text_to_lower_ascii("HTTPS://Api.Example.COM/v1") == "https://api.example.com/v1")
+    assert(std.text_to_upper_ascii("qi-Lang_04") == "QI-LANG_04")
+    assert(std.text_contains("hello world", "world"))
+    assert(!std.text_contains("hello world", "WORLD"))
+    assert(std.text_contains_icase_ascii("SELECT * FROM Users", "from users"))
+    assert(std.text_index_of("a::b::c", "::") == 1)
+    assert(std.text_index_of("abc", "z") == -1)
+
+    let parts = std.text_split("10.20.30.40", ".")
+    assert(list_length(parts) == 4)
+    assert(parts[0] == "10" && parts[1] == "20" && parts[2] == "30" && parts[3] == "40")
+    assert(std.text_join(parts, "-") == "10-20-30-40")
+
+    let edge = std.text_split(",a,,b,", ",")
+    assert(list_length(edge) == 5)
+    assert(edge[0] == "" && edge[1] == "a" && edge[2] == "" && edge[3] == "b" && edge[4] == "")
+
+    assert(std.text_replace_all("foo/bar/baz", "/", ".") == "foo.bar.baz")
+    assert(std.text_replace_all("keep", "", "x") == "keep")
+    assert(std.text_strip_prefix("https://api.acme.com", "https://") == "api.acme.com")
+    assert(std.text_strip_prefix("http://api.acme.com", "https://") == "http://api.acme.com")
+    assert(std.text_strip_suffix("service.internal", ".internal") == "service")
 }

@@ -74,6 +74,7 @@ struct CompileCtx {
     states: List<NfaState>
     classes: List<CharClassSpec>
     depth: Int
+    ignore_case: Bool
     error: String
 }
 
@@ -105,6 +106,7 @@ fun ctx_fail(ctx: CompileCtx, msg: String) -> CompileCtx {
         states: ctx.states,
         classes: ctx.classes,
         depth: ctx.depth,
+        ignore_case: ctx.ignore_case,
         error: msg
     )
 }
@@ -137,6 +139,7 @@ fun emit_state(ctx: CompileCtx, kind: StateKind, out1: Int, out2: Int) -> EmitSt
         states: next_states,
         classes: ctx.classes,
         depth: ctx.depth,
+        ignore_case: ctx.ignore_case,
         error: ctx.error
     )
     return EmitStateResult(ctx: next_ctx, id: id)
@@ -160,6 +163,7 @@ fun patch_outs(ctx: CompileCtx, outs: List<PatchTarget>, target: Int) -> Compile
         states: states,
         classes: ctx.classes,
         depth: ctx.depth,
+        ignore_case: ctx.ignore_case,
         error: ctx.error
     )
 }
@@ -207,8 +211,56 @@ fun set_pos(ctx: CompileCtx, pos: Int) -> CompileCtx {
         states: ctx.states,
         classes: ctx.classes,
         depth: ctx.depth,
+        ignore_case: ctx.ignore_case,
         error: ctx.error
     )
+}
+
+fun set_pos_and_case(ctx: CompileCtx, pos: Int, ignore_case: Bool) -> CompileCtx {
+    return CompileCtx(
+        src: ctx.src,
+        len: ctx.len,
+        pos: pos,
+        states: ctx.states,
+        classes: ctx.classes,
+        depth: ctx.depth,
+        ignore_case: ignore_case,
+        error: ctx.error
+    )
+}
+
+fun literal_kind(ch: Int, ignore_case: Bool) -> StateKind {
+    if ignore_case {
+        if ch >= 65 && ch <= 90 {
+            return StateKind::LiteralPair(ch, ch + 32)
+        }
+        if ch >= 97 && ch <= 122 {
+            return StateKind::LiteralPair(ch - 32, ch)
+        }
+    }
+    return StateKind::Literal(ch)
+}
+
+fun append_range_icase(ranges: List<CharRange>, lo: Int, hi: Int, ignore_case: Bool) -> List<CharRange> {
+    let out = list_append(ranges, CharRange(lo: lo, hi: hi))
+    if !ignore_case {
+        return out
+    }
+    let u_lo = lo
+    if u_lo < 65 { u_lo = 65 }
+    let u_hi = hi
+    if u_hi > 90 { u_hi = 90 }
+    if u_lo <= u_hi {
+        out = list_append(out, CharRange(lo: u_lo + 32, hi: u_hi + 32))
+    }
+    let l_lo = lo
+    if l_lo < 97 { l_lo = 97 }
+    let l_hi = hi
+    if l_hi > 122 { l_hi = 122 }
+    if l_lo <= l_hi {
+        out = list_append(out, CharRange(lo: l_lo - 32, hi: l_hi - 32))
+    }
+    return out
 }
 
 fun parse_escape_atom(ctx: CompileCtx) -> ParseStep {
@@ -218,7 +270,7 @@ fun parse_escape_atom(ctx: CompileCtx) -> ParseStep {
     }
     let ch = string_char_at(ctx.src, p)
     let next_ctx = set_pos(ctx, p + 1)
-    let kind = StateKind::Literal(ch)
+    let kind = literal_kind(ch, ctx.ignore_case)
     if ch == 100 {
         kind = StateKind::CharDigit
     } else if ch == 119 {
@@ -342,10 +394,10 @@ fun parse_char_class(ctx: CompileCtx) -> ParseStep {
             if hi_item.ch < item.ch {
                 return ParseStep(ctx: ctx_fail(ctx, "Reversed character range in [...]"), frag: empty_frag())
             }
-            ranges = list_append(ranges, CharRange(lo: item.ch, hi: hi_item.ch))
+            ranges = append_range_icase(ranges, item.ch, hi_item.ch, ctx.ignore_case)
             p = hi_item.pos
         } else {
-            ranges = list_append(ranges, CharRange(lo: item.ch, hi: item.ch))
+            ranges = append_range_icase(ranges, item.ch, item.ch, ctx.ignore_case)
         }
     }
     if !closed {
@@ -390,6 +442,7 @@ fun parse_char_class(ctx: CompileCtx) -> ParseStep {
         states: ctx.states,
         classes: next_classes,
         depth: ctx.depth,
+        ignore_case: ctx.ignore_case,
         error: ctx.error
     )
     let emitted = emit_state(next_ctx, StateKind::CharClass(class_id), -1, -1)
@@ -412,13 +465,58 @@ fun parse_atom(ctx: CompileCtx) -> ParseStep {
         if ctx.depth >= max_depth() {
             return ParseStep(ctx: ctx_fail(ctx, "Pattern group nesting exceeds 24"), frag: empty_frag())
         }
+        let inner_pos = ctx.pos + 1
+        let inner_icase = ctx.ignore_case
+        if inner_pos < ctx.len && string_char_at(ctx.src, inner_pos) == 63 {
+            let p = inner_pos + 1
+            if p >= ctx.len {
+                return ParseStep(ctx: ctx_fail(ctx, "Unterminated group extension '(?'"), frag: empty_frag())
+            }
+            let c1 = string_char_at(ctx.src, p)
+            if c1 == 58 {
+                // Non-capturing group (?:...)
+                inner_pos = p + 1
+            } else if c1 == 105 {
+                // (?i) or (?i:...)
+                let p2 = p + 1
+                if p2 < ctx.len && string_char_at(ctx.src, p2) == 41 {
+                    return make_epsilon_step(set_pos_and_case(ctx, p2 + 1, true))
+                }
+                if p2 < ctx.len && string_char_at(ctx.src, p2) == 58 {
+                    inner_icase = true
+                    inner_pos = p2 + 1
+                } else {
+                    return ParseStep(ctx: ctx_fail(ctx, "Unsupported group flag after '(?i'"), frag: empty_frag())
+                }
+            } else if c1 == 45 {
+                // (?-i) or (?-i:...)
+                let p2 = p + 1
+                if p2 < ctx.len && string_char_at(ctx.src, p2) == 105 {
+                    let p3 = p2 + 1
+                    if p3 < ctx.len && string_char_at(ctx.src, p3) == 41 {
+                        return make_epsilon_step(set_pos_and_case(ctx, p3 + 1, false))
+                    }
+                    if p3 < ctx.len && string_char_at(ctx.src, p3) == 58 {
+                        inner_icase = false
+                        inner_pos = p3 + 1
+                    } else {
+                        return ParseStep(ctx: ctx_fail(ctx, "Unsupported group flag after '(?-i'"), frag: empty_frag())
+                    }
+                } else {
+                    return ParseStep(ctx: ctx_fail(ctx, "Unsupported group flag after '(?-'"), frag: empty_frag())
+                }
+            } else {
+                return ParseStep(ctx: ctx_fail(ctx, "Unsupported group extension '(?...'; supported: (?:...), (?i), (?-i), (?i:...), (?-i:...)"), frag: empty_frag())
+            }
+        }
         let inner_ctx = CompileCtx(
             src: ctx.src,
             len: ctx.len,
-            pos: ctx.pos + 1,
+            pos: inner_pos,
             states: ctx.states,
             classes: ctx.classes,
             depth: ctx.depth + 1,
+            ignore_case: inner_icase,
             error: ctx.error
         )
         let inner = parse_alt(inner_ctx)
@@ -435,6 +533,7 @@ fun parse_atom(ctx: CompileCtx) -> ParseStep {
             states: inner.ctx.states,
             classes: inner.ctx.classes,
             depth: ctx.depth,
+            ignore_case: ctx.ignore_case,
             error: inner.ctx.error
         )
         return ParseStep(ctx: after_ctx, frag: inner.frag)
@@ -472,7 +571,7 @@ fun parse_atom(ctx: CompileCtx) -> ParseStep {
     if ch == 42 || ch == 43 || ch == 63 || ch == 123 || ch == 125 || ch == 93 || ch == 41 || ch == 124 {
         return ParseStep(ctx: ctx_fail(ctx, "Unexpected quantifier or delimiter in pattern"), frag: empty_frag())
     }
-    let emitted = emit_state(set_pos(ctx, ctx.pos + 1), StateKind::Literal(ch), -1, -1)
+    let emitted = emit_state(set_pos(ctx, ctx.pos + 1), literal_kind(ch, ctx.ignore_case), -1, -1)
     if !string_is_empty(emitted.ctx.error) {
         return ParseStep(ctx: emitted.ctx, frag: empty_frag())
     }
@@ -611,6 +710,7 @@ fun make_clone_frag(ctx: CompileCtx, base_start: Int, base_end: Int, orig: Frag)
         states: states,
         classes: ctx.classes,
         depth: ctx.depth,
+        ignore_case: ctx.ignore_case,
         error: ctx.error
     )
     return ParseStep(ctx: next_ctx, frag: Frag(start: orig.start + delta, outs: outs))
@@ -802,7 +902,7 @@ fun parse_alt(ctx: CompileCtx) -> ParseStep {
     return ParseStep(ctx: cur_ctx, frag: cur_frag)
 }
 
-fun compile(regex: String) -> CompileResult {
+fun compile_with_flags(regex: String, ignore_case: Bool) -> CompileResult {
     let ctx = CompileCtx(
         src: regex,
         len: string_length(regex),
@@ -810,6 +910,7 @@ fun compile(regex: String) -> CompileResult {
         states: List<NfaState>(),
         classes: List<CharClassSpec>(),
         depth: 0,
+        ignore_case: ignore_case,
         error: ""
     )
     let parsed = parse_alt(ctx)
@@ -829,6 +930,14 @@ fun compile(regex: String) -> CompileResult {
         states: final_ctx.states,
         classes: final_ctx.classes
     ))
+}
+
+fun compile(regex: String) -> CompileResult {
+    return compile_with_flags(regex, false)
+}
+
+fun compile_icase(regex: String) -> CompileResult {
+    return compile_with_flags(regex, true)
 }
 
 fun char_class_matches(spec: CharClassSpec, ch: Int) -> Bool {
@@ -1335,6 +1444,28 @@ fun full_matches(regex: String, text: String) -> MatchBoolResult {
     }
 }
 
+fun matches_icase(regex: String, text: String) -> MatchBoolResult {
+    match compile_icase(regex) {
+        CompileResult::Err(msg) => {
+            return MatchBoolResult::Err(msg)
+        }
+        CompileResult::Ok(pat) => {
+            return MatchBoolResult::Ok(is_match(pat, text))
+        }
+    }
+}
+
+fun full_matches_icase(regex: String, text: String) -> MatchBoolResult {
+    match compile_icase(regex) {
+        CompileResult::Err(msg) => {
+            return MatchBoolResult::Err(msg)
+        }
+        CompileResult::Ok(pat) => {
+            return MatchBoolResult::Ok(full_match(pat, text))
+        }
+    }
+}
+
 // Precomputed reusable NFA with cached interior start closure and 128-entry ASCII
 // dispatch table so multi-input batches and policy packs skip repeated setup work.
 struct PreparedPattern {
@@ -1384,6 +1515,17 @@ fun prepare_compiled(pat: Pattern) -> PreparedPattern {
 
 fun prepare(regex: String) -> PreparedResult {
     match compile(regex) {
+        CompileResult::Err(msg) => {
+            return PreparedResult::Err(msg)
+        }
+        CompileResult::Ok(pat) => {
+            return PreparedResult::Ok(prepare_compiled(pat))
+        }
+    }
+}
+
+fun prepare_icase(regex: String) -> PreparedResult {
+    match compile_icase(regex) {
         CompileResult::Err(msg) => {
             return PreparedResult::Err(msg)
         }

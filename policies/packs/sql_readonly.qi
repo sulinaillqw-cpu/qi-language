@@ -31,16 +31,16 @@ fun evaluate(req: SqlRequest) -> SqlDecision {
     if hit("/\\*|\\*/|--|;|\\r|\\n", q) {
         return SqlDecision(allow: false, rule_id: "SQL-002", risk_level: "HIGH", reason: "SQL comments, stacked statements, or newlines blocked")
     }
-    if hit("[Dd][Rr][Oo][Pp]|[Tt][Rr][Uu][Nn][Cc][Aa][Tt][Ee]|[Dd][Ee][Ll][Ee][Tt][Ee]|[Aa][Ll][Tt][Ee][Rr]|[Gg][Rr][Aa][Nn][Tt]|[Ii][Nn][Ss][Ee][Rr][Tt]|[Uu][Pp][Dd][Aa][Tt][Ee]", q) {
+    if hit("(?i)(?:drop|truncate|delete|alter|grant|insert|update)", q) {
         return SqlDecision(allow: false, rule_id: "SQL-001", risk_level: "CRITICAL", reason: "destructive or write SQL keyword blocked")
     }
-    if hit("[Oo][Rr]\\s+1\\s*=\\s*1|[Uu][Nn][Ii][Oo][Nn]\\s+[Ss][Ee][Ll][Ee][Cc][Tt]", q) {
+    if hit("(?i)(?:or\\s+1\\s*=\\s*1|union\\s+select)", q) {
         return SqlDecision(allow: false, rule_id: "SQL-002", risk_level: "HIGH", reason: "SQL injection pattern blocked")
     }
-    if hit("[Ss][Ee][Ll][Ee][Cc][Tt]\\s+\\*", q) {
+    if hit("(?i)select\\s+\\*", q) {
         return SqlDecision(allow: false, rule_id: "SQL-004", risk_level: "MEDIUM", reason: "wildcard SELECT * disallowed")
     }
-    if !full_hit("^[Ss][Ee][Ll][Ee][Cc][Tt]\\s+.+$", q) {
+    if !full_hit("^(?i)select\\s+.+$", q) {
         return SqlDecision(allow: false, rule_id: "SQL-003", risk_level: "MEDIUM", reason: "only explicit SELECT queries are permitted")
     }
     return SqlDecision(allow: true, rule_id: "SQL-ALLOW", risk_level: "LOW", reason: "explicit read-only SELECT approved")

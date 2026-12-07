@@ -1,0 +1,62 @@
+import pattern as pat
+
+fun expect_invalid(regex: String) {
+    match pat.compile(regex) {
+        pat.CompileResult::Ok(_) => { assert(false) }
+        pat.CompileResult::Err(_) => {}
+    }
+}
+
+fun main() {
+    // Inline (?i) and non-capturing (?:...) compiled once, tested multiple times
+    match pat.compile("(?i)(?:drop|truncate|delete)\\s+table") {
+        pat.CompileResult::Ok(p) => {
+            assert(pat.is_match(p, "DrOp   TaBlE users"))
+            assert(!pat.is_match(p, "SELECT id FROM users"))
+        }
+        pat.CompileResult::Err(_) => { assert(false) }
+    }
+
+    // Scoped (?i:...) preserves outer case sensitivity
+    match pat.compile("(?i:select)\\s+ID") {
+        pat.CompileResult::Ok(p) => {
+            assert(pat.full_match(p, "SeLeCt ID"))
+            assert(!pat.full_match(p, "SeLeCt id"))
+        }
+        pat.CompileResult::Err(_) => { assert(false) }
+    }
+
+    // Toggle (?i)...(?-i)...
+    match pat.compile("(?i)abc(?-i)DEF") {
+        pat.CompileResult::Ok(p) => {
+            assert(pat.full_match(p, "aBcDEF"))
+            assert(!pat.full_match(p, "aBcdef"))
+        }
+        pat.CompileResult::Err(_) => { assert(false) }
+    }
+
+    // Character class case-insensitivity under (?i)
+    match pat.compile("(?i)[a-f0-9]+") {
+        pat.CompileResult::Ok(p) => {
+            assert(pat.full_match(p, "DeAdBeEf09"))
+            assert(!pat.full_match(p, "DeAdGeEf"))
+        }
+        pat.CompileResult::Err(_) => { assert(false) }
+    }
+
+    // Convenience icase helpers
+    match pat.matches_icase("union\\s+select", "1 UnIoN   sElEcT 2") {
+        pat.MatchBoolResult::Ok(hit) => { assert(hit) }
+        pat.MatchBoolResult::Err(_) => { assert(false) }
+    }
+    match pat.full_matches_icase("^https://[a-z0-9.-]+$", "HTTPS://Api.Example.COM") {
+        pat.MatchBoolResult::Ok(hit) => { assert(hit) }
+        pat.MatchBoolResult::Err(_) => { assert(false) }
+    }
+
+    // Unsupported/malformed inline extensions fail cleanly
+    expect_invalid("(?x)abc")
+    expect_invalid("(?")
+    expect_invalid("(?i")
+    expect_invalid("(?-x)abc")
+}

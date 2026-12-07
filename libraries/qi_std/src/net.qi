@@ -1,0 +1,358 @@
+module net
+import text
+
+// Pure, deterministic URL, IPv4, CIDR, and SSRF egress helpers for Qi policies.
+// Zero DNS lookups, zero ambient network state, 100% bounded checked arithmetic.
+
+struct ParsedUrl {
+    scheme: String
+    has_userinfo: Bool
+    host: String
+    is_ipv6: Bool
+    port: Int
+    path: String
+}
+
+enum UrlResult {
+    Ok(ParsedUrl)
+    Err(String)
+}
+
+struct Ipv4 {
+    a: Int
+    b: Int
+    c: Int
+    d: Int
+    u32_val: Int
+}
+
+enum Ipv4Result {
+    Ok(Ipv4)
+    Err(String)
+}
+
+enum CidrResult {
+    Ok(Bool)
+    Err(String)
+}
+
+fun parse_uint_base(s: String, base: Int, max_val: Int) -> Int {
+    let n = string_length(s)
+    if n == 0 {
+        return -1
+    }
+    let acc = 0
+    for i in 0..n {
+        let ch = string_char_at(s, i)
+        let digit = -1
+        if ch >= 48 && ch <= 57 {
+            digit = ch - 48
+        } else if ch >= 65 && ch <= 70 {
+            digit = ch - 55
+        } else if ch >= 97 && ch <= 102 {
+            digit = ch - 87
+        }
+        if digit < 0 || digit >= base {
+            return -1
+        }
+        if acc > (max_val - digit) / base {
+            return -1
+        }
+        acc = acc * base + digit
+    }
+    return acc
+}
+
+fun parse_strict_dec_octet(s: String) -> Int {
+    let n = string_length(s)
+    if n == 0 || n > 3 {
+        return -1
+    }
+    if n > 1 && string_char_at(s, 0) == 48 {
+        return -1
+    }
+    return parse_uint_base(s, 10, 255)
+}
+
+fun parse_lenient_part(s: String, max_val: Int) -> Int {
+    let n = string_length(s)
+    if n == 0 {
+        return -1
+    }
+    if n >= 2 && string_char_at(s, 0) == 48 {
+        let c1 = string_char_at(s, 1)
+        if c1 == 120 || c1 == 88 {
+            return parse_uint_base(text.slice_chars(s, 2, n), 16, max_val)
+        }
+        return parse_uint_base(text.slice_chars(s, 1, n), 8, max_val)
+    }
+    return parse_uint_base(s, 10, max_val)
+}
+
+fun make_ipv4(a: Int, b: Int, c: Int, d: Int) -> Ipv4 {
+    let val = ((a * 256 + b) * 256 + c) * 256 + d
+    return Ipv4(a: a, b: b, c: c, d: d, u32_val: val)
+}
+
+fun ipv4_from_u32(val: Int) -> Ipv4 {
+    let a = val / 16777216
+    let rem1 = val - a * 16777216
+    let b = rem1 / 65536
+    let rem2 = rem1 - b * 65536
+    let c = rem2 / 256
+    let d = rem2 - c * 256
+    return Ipv4(a: a, b: b, c: c, d: d, u32_val: val)
+}
+
+fun parse_ipv4(host: String) -> Ipv4Result {
+    let parts = text.split(host, ".")
+    if list_length(parts) != 4 {
+        return Ipv4Result::Err("IPv4 must contain exactly 4 dotted octets")
+    }
+    let a = parse_strict_dec_octet(parts[0])
+    let b = parse_strict_dec_octet(parts[1])
+    let c = parse_strict_dec_octet(parts[2])
+    let d = parse_strict_dec_octet(parts[3])
+    if a < 0 || b < 0 || c < 0 || d < 0 {
+        return Ipv4Result::Err("invalid IPv4 octet")
+    }
+    return Ipv4Result::Ok(make_ipv4(a, b, c, d))
+}
+
+// Parses both canonical dotted-quad and legacy inet_aton forms used in SSRF
+// bypasses (decimal uint32, hex 0x7f000001, octal 0177.0.0.1, short 127.1).
+fun parse_ipv4_lenient(host: String) -> Ipv4Result {
+    let parts = text.split(host, ".")
+    let count = list_length(parts)
+    if count == 1 {
+        let val = parse_lenient_part(parts[0], 4294967295)
+        if val < 0 {
+            return Ipv4Result::Err("not an IPv4 address")
+        }
+        return Ipv4Result::Ok(ipv4_from_u32(val))
+    }
+    if count == 2 {
+        let a = parse_lenient_part(parts[0], 255)
+        let rest = parse_lenient_part(parts[1], 16777215)
+        if a < 0 || rest < 0 {
+            return Ipv4Result::Err("not an IPv4 address")
+        }
+        return Ipv4Result::Ok(ipv4_from_u32(a * 16777216 + rest))
+    }
+    if count == 3 {
+        let a = parse_lenient_part(parts[0], 255)
+        let b = parse_lenient_part(parts[1], 255)
+        let rest = parse_lenient_part(parts[2], 65535)
+        if a < 0 || b < 0 || rest < 0 {
+            return Ipv4Result::Err("not an IPv4 address")
+        }
+        return Ipv4Result::Ok(ipv4_from_u32((a * 256 + b) * 65536 + rest))
+    }
+    if count == 4 {
+        let a = parse_lenient_part(parts[0], 255)
+        let b = parse_lenient_part(parts[1], 255)
+        let c = parse_lenient_part(parts[2], 255)
+        let d = parse_lenient_part(parts[3], 255)
+        if a < 0 || b < 0 || c < 0 || d < 0 {
+            return Ipv4Result::Err("not an IPv4 address")
+        }
+        return Ipv4Result::Ok(make_ipv4(a, b, c, d))
+    }
+    return Ipv4Result::Err("not an IPv4 address")
+}
+
+fun is_private_or_loopback_ipv4(ip: Ipv4) -> Bool {
+    if ip.a == 0 { return true }
+    if ip.a == 10 { return true }
+    if ip.a == 127 { return true }
+    if ip.a == 100 && ip.b >= 64 && ip.b <= 127 { return true }
+    if ip.a == 169 && ip.b == 254 { return true }
+    if ip.a == 172 && ip.b >= 16 && ip.b <= 31 { return true }
+    if ip.a == 192 && ip.b == 168 { return true }
+    if ip.a == 192 && ip.b == 0 && ip.c == 0 { return true }
+    if ip.a >= 224 { return true }
+    return false
+}
+
+fun ipv4_in_cidr(ip: Ipv4, cidr: String) -> CidrResult {
+    let parts = text.split(cidr, "/")
+    if list_length(parts) != 2 {
+        return CidrResult::Err("CIDR must have form a.b.c.d/prefix")
+    }
+    let prefix = parse_uint_base(parts[1], 10, 32)
+    if prefix < 0 {
+        return CidrResult::Err("CIDR prefix length must be 0..=32")
+    }
+    match parse_ipv4(parts[0]) {
+        Ipv4Result::Err(msg) => { return CidrResult::Err(msg) }
+        Ipv4Result::Ok(base) => {
+            if prefix == 0 {
+                return CidrResult::Ok(true)
+            }
+            let shift = 32 - prefix
+            let step = 1
+            for i in 0..shift {
+                step *= 2
+            }
+            return CidrResult::Ok(ip.u32_val / step == base.u32_val / step)
+        }
+    }
+}
+
+fun strip_trailing_dots(host: String) -> String {
+    let end = string_length(host)
+    while end > 0 && string_char_at(host, end - 1) == 46 {
+        end -= 1
+    }
+    return text.slice_chars(host, 0, end)
+}
+
+fun is_blocked_ipv6_literal(host: String) -> Bool {
+    let h = text.to_lower_ascii(host)
+    if h == "::1" || h == "::" || h == "0::" || h == "0::1" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" {
+        return true
+    }
+    if text.starts_with(h, "::ffff:") || text.starts_with(h, "0:0:0:0:0:ffff:") {
+        return true
+    }
+    if text.starts_with(h, "fe8") || text.starts_with(h, "fe9") || text.starts_with(h, "fea") || text.starts_with(h, "feb") {
+        return true
+    }
+    if text.starts_with(h, "fc") || text.starts_with(h, "fd") || text.starts_with(h, "ff") {
+        return true
+    }
+    return false
+}
+
+fun is_blocked_egress_host(host: String) -> Bool {
+    let h = strip_trailing_dots(text.to_lower_ascii(host))
+    if string_is_empty(h) {
+        return true
+    }
+    if h == "localhost" || text.ends_with(h, ".localhost") || text.ends_with(h, ".local") || text.ends_with(h, ".internal") {
+        return true
+    }
+    if text.contains(h, ":") {
+        return is_blocked_ipv6_literal(h)
+    }
+    match parse_ipv4_lenient(h) {
+        Ipv4Result::Ok(ip) => { return is_private_or_loopback_ipv4(ip) }
+        Ipv4Result::Err(_) => { return false }
+    }
+}
+
+fun parse_url(raw: String) -> UrlResult {
+    let n = string_length(raw)
+    if n == 0 {
+        return UrlResult::Err("URL must not be empty")
+    }
+    for i in 0..n {
+        let ch = string_char_at(raw, i)
+        if ch <= 32 || ch == 127 || ch == 92 {
+            return UrlResult::Err("URL contains whitespace, control char, or backslash")
+        }
+    }
+    let sep = text.index_of(raw, "://")
+    if sep <= 0 {
+        return UrlResult::Err("URL missing scheme://")
+    }
+    let scheme = text.to_lower_ascii(text.slice_chars(raw, 0, sep))
+    if !text.is_ascii_alpha(string_char_at(scheme, 0)) {
+        return UrlResult::Err("URL scheme must start with ASCII letter")
+    }
+    for i in 1..string_length(scheme) {
+        let ch = string_char_at(scheme, i)
+        if !text.is_ascii_alpha(ch) && !text.is_ascii_digit(ch) && ch != 43 && ch != 45 && ch != 46 {
+            return UrlResult::Err("URL scheme contains invalid character")
+        }
+    }
+    let rest = text.slice_chars(raw, sep + 3, n)
+    let rlen = string_length(rest)
+    let auth_end = rlen
+    for i in 0..rlen {
+        let ch = string_char_at(rest, i)
+        if ch == 47 || ch == 63 || ch == 35 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = text.slice_chars(rest, 0, auth_end)
+    let path = text.slice_chars(rest, auth_end, rlen)
+    if string_is_empty(authority) {
+        return UrlResult::Err("URL missing authority/host")
+    }
+    let has_userinfo = text.contains(authority, "@")
+    let hostport = authority
+    if has_userinfo {
+        let at_idx = 0
+        let alen = string_length(authority)
+        for i in 0..alen {
+            if string_char_at(authority, i) == 64 {
+                at_idx = i
+            }
+        }
+        hostport = text.slice_chars(authority, at_idx + 1, alen)
+    }
+    let hplen = string_length(hostport)
+    if hplen == 0 {
+        return UrlResult::Err("URL missing host")
+    }
+    let default_port = -1
+    if scheme == "https" {
+        default_port = 443
+    } else if scheme == "http" {
+        default_port = 80
+    }
+    if string_char_at(hostport, 0) == 91 {
+        let rb = text.index_of(hostport, "]")
+        if rb <= 1 {
+            return UrlResult::Err("invalid bracketed IPv6 host")
+        }
+        let host = text.to_lower_ascii(text.slice_chars(hostport, 1, rb))
+        let port = default_port
+        if rb + 1 < hplen {
+            if string_char_at(hostport, rb + 1) != 58 {
+                return UrlResult::Err("unexpected characters after IPv6 host")
+            }
+            let p_str = text.slice_chars(hostport, rb + 2, hplen)
+            port = parse_uint_base(p_str, 10, 65535)
+            if port <= 0 {
+                return UrlResult::Err("invalid URL port")
+            }
+        }
+        return UrlResult::Ok(ParsedUrl(
+            scheme: scheme,
+            has_userinfo: has_userinfo,
+            host: host,
+            is_ipv6: true,
+            port: port,
+            path: path
+        ))
+    }
+    let colon = text.index_of(hostport, ":")
+    let host = hostport
+    let port = default_port
+    if colon >= 0 {
+        host = text.slice_chars(hostport, 0, colon)
+        let p_str = text.slice_chars(hostport, colon + 1, hplen)
+        if text.contains(p_str, ":") {
+            return UrlResult::Err("unbracketed IPv6 or multiple colons in authority")
+        }
+        port = parse_uint_base(p_str, 10, 65535)
+        if port <= 0 {
+            return UrlResult::Err("invalid URL port")
+        }
+    }
+    host = text.to_lower_ascii(host)
+    if string_is_empty(host) {
+        return UrlResult::Err("URL missing host")
+    }
+    return UrlResult::Ok(ParsedUrl(
+        scheme: scheme,
+        has_userinfo: has_userinfo,
+        host: host,
+        is_ipv6: false,
+        port: port,
+        path: path
+    ))
+}

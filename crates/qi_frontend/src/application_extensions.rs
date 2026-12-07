@@ -228,6 +228,15 @@ pub(super) fn needed(
                     pending.extend(args.iter().map(Visit::Expression));
                 }
                 ExprKind::ListNew { ty } => pending.push(Visit::Type(ty)),
+                ExprKind::ListLiteral { elements } => {
+                    pending.extend(elements.iter().map(Visit::Expression));
+                }
+                ExprKind::MapLiteral { entries } => {
+                    for (key, value) in entries {
+                        pending.push(Visit::Expression(key));
+                        pending.push(Visit::Expression(value));
+                    }
+                }
                 ExprKind::StructConstruct { name, fields, .. } => {
                     if is_symbol(name) {
                         return Ok(true);

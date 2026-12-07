@@ -24,7 +24,7 @@ pub(crate) fn format_text(text: &str) -> Result<String, CliError> {
         let line_tokens = &tokens[first..token_index];
         let closing = line_tokens
             .iter()
-            .take_while(|token| matches!(token.kind, TokenKind::RBrace))
+            .take_while(|token| matches!(token.kind, TokenKind::RBrace | TokenKind::RBracket))
             .count();
         let indentation = depth.saturating_sub(closing);
         let content = line.trim_start_matches([' ', '\t']);
@@ -36,8 +36,8 @@ pub(crate) fn format_text(text: &str) -> Result<String, CliError> {
         }
         for token in line_tokens {
             match token.kind {
-                TokenKind::LBrace => depth += 1,
-                TokenKind::RBrace => depth = depth.saturating_sub(1),
+                TokenKind::LBrace | TokenKind::LBracket => depth += 1,
+                TokenKind::RBrace | TokenKind::RBracket => depth = depth.saturating_sub(1),
                 _ => {}
             }
         }

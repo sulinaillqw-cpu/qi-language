@@ -1,5 +1,6 @@
 // Modular Qi Policy Pack: Outbound HTTP / SSRF Guardrail (`ssrf_egress.qi`)
 import qi_std.pattern as pat
+import qi_std.net as net
 
 struct HttpRequest {
     url: String
@@ -21,17 +22,18 @@ fun hit(regex: String, text: String) -> Bool {
 
 fun evaluate(req: HttpRequest) -> SsrfDecision {
     let url = req.url
-    if !hit("^[Hh][Tt][Tt][Pp][Ss]://", url) {
+    if !hit("^(?i)https://", url) {
         return SsrfDecision(allow: false, rule_id: "SSRF-001", risk_level: "HIGH", reason: "only https:// outbound URLs are allowed")
     }
     if hit("@|\\\\|\\s", url) {
         return SsrfDecision(allow: false, rule_id: "SSRF-005", risk_level: "CRITICAL", reason: "URL userinfo (@), backslash, or whitespace blocked")
     }
-    let blocked = List<String>()
-    blocked = list_append(blocked, "169\\.254\\.[0-9]+\\.[0-9]+|[Mm][Ee][Tt][Aa][Dd][Aa][Tt][Aa]\\.[Gg][Oo][Oo][Gg][Ll][Ee]\\.[Ii][Nn][Tt][Ee][Rr][Nn][Aa][Ll]|100\\.100\\.100\\.200")
-    blocked = list_append(blocked, "://([Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\\.[0-9.]+|0\\.0\\.0\\.0|\\[)")
-    blocked = list_append(blocked, "://(10\\.[0-9]+\\.[0-9]+\\.[0-9]+|192\\.168\\.[0-9]+\\.[0-9]+|172\\.(1[6-9]|2[0-9]|3[0-1])\\.[0-9]+\\.[0-9]+)(:|/|$)")
-    blocked = list_append(blocked, "://(0[xX][0-9A-Fa-f]+|[0-9]+(:|/|$)|0[0-7]+\\.)")
+    let blocked = [
+        "(?i)(?:169\\.254\\.[0-9]+\\.[0-9]+|metadata\\.google\\.internal|100\\.100\\.100\\.200)",
+        "(?i)://(?:localhost|127\\.[0-9.]+|0\\.0\\.0\\.0|\\[)",
+        "://(?:10\\.[0-9]+\\.[0-9]+\\.[0-9]+|192\\.168\\.[0-9]+\\.[0-9]+|172\\.(?:1[6-9]|2[0-9]|3[0-1])\\.[0-9]+\\.[0-9]+)(?::|/|$)",
+        "(?i)://(?:0x[0-9a-f]+|[0-9]+(?::|/|$)|0[0-7]+\\.)",
+    ]
     match pat.compile_set(blocked) {
         pat.PatternSetResult::Ok(pset) => {
             let idx = pat.set_first_match_index(pset, url)
@@ -50,6 +52,16 @@ fun evaluate(req: HttpRequest) -> SsrfDecision {
         }
         pat.PatternSetResult::Err(_) => {
             return SsrfDecision(allow: false, rule_id: "SSRF-ERR", risk_level: "CRITICAL", reason: "policy compile error (fail-closed)")
+        }
+    }
+    match net.parse_url(url) {
+        net.UrlResult::Err(msg) => {
+            return SsrfDecision(allow: false, rule_id: "SSRF-007", risk_level: "HIGH", reason: msg)
+        }
+        net.UrlResult::Ok(parsed) => {
+            if parsed.has_userinfo || net.is_blocked_egress_host(parsed.host) {
+                return SsrfDecision(allow: false, rule_id: "SSRF-003", risk_level: "CRITICAL", reason: "blocked internal or loopback egress host")
+            }
         }
     }
     return SsrfDecision(allow: true, rule_id: "HTTP-ALLOW", risk_level: "LOW", reason: "public HTTPS endpoint approved")

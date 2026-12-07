@@ -46,6 +46,10 @@ pub enum TokenKind {
     LBrace,
     /// `}`
     RBrace,
+    /// `[`
+    LBracket,
+    /// `]`
+    RBracket,
     /// `,`
     Comma,
     /// `:`
@@ -88,6 +92,14 @@ pub enum TokenKind {
     OrOr,
     /// `=`
     Eq,
+    /// `+=`
+    PlusEq,
+    /// `-=`
+    MinusEq,
+    /// `*=`
+    StarEq,
+    /// `/=`
+    SlashEq,
     /// `fun`
     KwFun,
     KwModule,
@@ -211,6 +223,22 @@ pub(crate) fn lex_observed(
                 &mut index,
                 1,
             ),
+            b'[' => push(
+                &mut tokens,
+                TokenKind::LBracket,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
+            b']' => push(
+                &mut tokens,
+                TokenKind::RBracket,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
             b',' => push(
                 &mut tokens,
                 TokenKind::Comma,
@@ -248,27 +276,62 @@ pub(crate) fn lex_observed(
                     push(&mut tokens, TokenKind::Dot, source_id, start, &mut index, 1);
                 }
             }
-            b'+' => push(
-                &mut tokens,
-                TokenKind::Plus,
-                source_id,
-                start,
-                &mut index,
-                1,
-            ),
-            b'*' => push(
-                &mut tokens,
-                TokenKind::Star,
-                source_id,
-                start,
-                &mut index,
-                1,
-            ),
+            b'+' => {
+                if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
+                    push(
+                        &mut tokens,
+                        TokenKind::PlusEq,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
+                } else {
+                    push(
+                        &mut tokens,
+                        TokenKind::Plus,
+                        source_id,
+                        start,
+                        &mut index,
+                        1,
+                    );
+                }
+            }
+            b'*' => {
+                if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
+                    push(
+                        &mut tokens,
+                        TokenKind::StarEq,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
+                } else {
+                    push(
+                        &mut tokens,
+                        TokenKind::Star,
+                        source_id,
+                        start,
+                        &mut index,
+                        1,
+                    );
+                }
+            }
             b'-' => {
                 if index + 1 < bytes.len() && bytes[index + 1] == b'>' {
                     push(
                         &mut tokens,
                         TokenKind::Arrow,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
+                } else if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
+                    push(
+                        &mut tokens,
+                        TokenKind::MinusEq,
                         source_id,
                         start,
                         &mut index,
@@ -285,14 +348,27 @@ pub(crate) fn lex_observed(
                     );
                 }
             }
-            b'/' => push(
-                &mut tokens,
-                TokenKind::Slash,
-                source_id,
-                start,
-                &mut index,
-                1,
-            ),
+            b'/' => {
+                if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
+                    push(
+                        &mut tokens,
+                        TokenKind::SlashEq,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
+                } else {
+                    push(
+                        &mut tokens,
+                        TokenKind::Slash,
+                        source_id,
+                        start,
+                        &mut index,
+                        1,
+                    );
+                }
+            }
             b'<' => {
                 if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
                     push(&mut tokens, TokenKind::Le, source_id, start, &mut index, 2);
@@ -725,6 +801,8 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::RParen => ")",
         TokenKind::LBrace => "{",
         TokenKind::RBrace => "}",
+        TokenKind::LBracket => "[",
+        TokenKind::RBracket => "]",
         TokenKind::Comma => ",",
         TokenKind::Colon => ":",
         TokenKind::ColonColon => "::",
@@ -746,6 +824,10 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::AndAnd => "&&",
         TokenKind::OrOr => "||",
         TokenKind::Eq => "=",
+        TokenKind::PlusEq => "+=",
+        TokenKind::MinusEq => "-=",
+        TokenKind::StarEq => "*=",
+        TokenKind::SlashEq => "/=",
         TokenKind::KwFun => "fun",
         TokenKind::KwModule => "module",
         TokenKind::KwImport => "import",

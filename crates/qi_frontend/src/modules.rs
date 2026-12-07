@@ -597,6 +597,17 @@ impl Resolver<'_> {
                 *self.local_names.borrow_mut() = before;
             }
             ExprKind::ListNew { ty } => self.ty(ty)?,
+            ExprKind::ListLiteral { elements } => {
+                for element in elements {
+                    self.expression(element, depth + 1)?;
+                }
+            }
+            ExprKind::MapLiteral { entries } => {
+                for (key, value) in entries {
+                    self.expression(key, depth + 1)?;
+                    self.expression(value, depth + 1)?;
+                }
+            }
             ExprKind::Call {
                 callee,
                 callee_span,

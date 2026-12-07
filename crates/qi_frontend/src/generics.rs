@@ -671,8 +671,124 @@ impl Expander<'_> {
             *expression = concrete;
             return Ok(());
         }
+        if matches!(
+            &expression.kind,
+            ExprKind::ListLiteral { .. } | ExprKind::MapLiteral { .. }
+        ) {
+            let span = expression.span;
+            let placeholder = Expr {
+                span,
+                kind: ExprKind::Bool(false),
+            };
+            let owned = std::mem::replace(expression, placeholder);
+            match owned.kind {
+                ExprKind::ListLiteral { mut elements } => {
+                    if elements.is_empty() {
+                        return Err(semantic(
+                            "QI4102",
+                            "empty list literal requires an explicit element type; write List<T>()",
+                            span,
+                        ));
+                    }
+                    for elem in &mut elements {
+                        self.expression(elem, substitutions, environment, origin)?;
+                    }
+                    let mut elem_ty = self.infer(&elements[0], environment).ok_or_else(|| {
+                        semantic(
+                            "QI4102",
+                            "cannot infer list literal element type; annotate or use List<T>()",
+                            elements[0].span,
+                        )
+                    })?;
+                    self.ty(&mut elem_ty, &BTreeMap::new(), origin)?;
+                    if matches!(elem_ty, TypeName::List { .. }) {
+                        return Err(semantic(
+                            "QI4102",
+                            "direct List<List<T>> is not supported",
+                            span,
+                        ));
+                    }
+                    let list_ty = TypeName::List {
+                        element: Box::new(elem_ty),
+                        span,
+                    };
+                    let mut acc = Expr {
+                        span,
+                        kind: ExprKind::ListNew { ty: list_ty },
+                    };
+                    for elem in elements {
+                        let elem_span = elem.span;
+                        acc = Expr {
+                            span,
+                            kind: ExprKind::Call {
+                                callee: "list_append".to_owned(),
+                                callee_span: elem_span,
+                                args: vec![acc, elem],
+                            },
+                        };
+                    }
+                    *expression = acc;
+                    return Ok(());
+                }
+                ExprKind::MapLiteral { mut entries } => {
+                    if entries.is_empty() {
+                        return Err(semantic(
+                            "QI4102",
+                            "empty Map literal requires explicit key and value types; write Map<K, V>()",
+                            span,
+                        ));
+                    }
+                    for (k, v) in &mut entries {
+                        self.expression(k, substitutions, environment, origin)?;
+                        self.expression(v, substitutions, environment, origin)?;
+                    }
+                    let mut key_ty = self.infer(&entries[0].0, environment).ok_or_else(|| {
+                        semantic(
+                            "QI4102",
+                            "cannot infer Map literal key type; annotate or use Map<K, V>()",
+                            entries[0].0.span,
+                        )
+                    })?;
+                    let mut val_ty = self.infer(&entries[0].1, environment).ok_or_else(|| {
+                        semantic(
+                            "QI4102",
+                            "cannot infer Map literal value type; annotate or use Map<K, V>()",
+                            entries[0].1.span,
+                        )
+                    })?;
+                    self.ty(&mut key_ty, &BTreeMap::new(), origin)?;
+                    self.ty(&mut val_ty, &BTreeMap::new(), origin)?;
+                    let type_args = vec![key_ty, val_ty];
+                    let map_new_fn = self.instantiate_function("map_new", &type_args, span)?;
+                    let map_put_fn = self.instantiate_function("map_put", &type_args, span)?;
+                    let mut acc = Expr {
+                        span,
+                        kind: ExprKind::Call {
+                            callee: map_new_fn,
+                            callee_span: span,
+                            args: Vec::new(),
+                        },
+                    };
+                    for (k, v) in entries {
+                        let k_span = k.span;
+                        acc = Expr {
+                            span,
+                            kind: ExprKind::Call {
+                                callee: map_put_fn.clone(),
+                                callee_span: k_span,
+                                args: vec![acc, k, v],
+                            },
+                        };
+                    }
+                    *expression = acc;
+                    return Ok(());
+                }
+                _ => unreachable!(),
+            }
+        }
         match &mut expression.kind {
             ExprKind::ListNew { ty } => self.ty(ty, substitutions, origin)?,
+            ExprKind::ListLiteral { .. } | ExprKind::MapLiteral { .. } => unreachable!(),
             ExprKind::Call {
                 callee,
                 callee_span,
@@ -844,6 +960,21 @@ impl Expander<'_> {
                 })
             }
             ExprKind::ListNew { ty } => Some(ty.clone()),
+            ExprKind::ListLiteral { elements } => elements
+                .first()
+                .and_then(|elem| self.infer(elem, environment))
+                .map(|element| TypeName::List {
+                    element: Box::new(element),
+                    span: expression.span,
+                }),
+            ExprKind::MapLiteral { entries } => entries.first().and_then(|(k, v)| {
+                Some(TypeName::Applied {
+                    name: "Map".into(),
+                    name_span: expression.span,
+                    args: vec![self.infer(k, environment)?, self.infer(v, environment)?],
+                    span: expression.span,
+                })
+            }),
             ExprKind::StructConstruct { name, .. } | ExprKind::EnumConstruct { name, .. } => {
                 Some(named(name))
             }
@@ -1240,7 +1371,10 @@ fn needs_specialization(
         match visit {
             Visit::Type(TypeName::Applied { .. })
             | Visit::Expression(Expr {
-                kind: ExprKind::Specialize { .. },
+                kind:
+                    ExprKind::Specialize { .. }
+                    | ExprKind::ListLiteral { .. }
+                    | ExprKind::MapLiteral { .. },
                 ..
             }) => return Ok(true),
             Visit::Type(TypeName::List { element, .. }) => pending.push(Visit::Type(element)),

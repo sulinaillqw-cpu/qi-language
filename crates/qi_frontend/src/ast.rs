@@ -332,6 +332,10 @@ pub enum ExprKind {
     },
     /// Explicitly typed empty sequence, `List<T>()`.
     ListNew { ty: TypeName },
+    /// Non-empty list literal `[a, b, c]`; lowered to `list_append` chain during specialization.
+    ListLiteral { elements: Vec<Expr> },
+    /// Non-empty map literal `Map { k1: v1, k2: v2 }`; lowered to `map_put` chain during specialization.
+    MapLiteral { entries: Vec<(Expr, Expr)> },
     /// Named arguments retain their source evaluation order.
     StructConstruct {
         name: String,

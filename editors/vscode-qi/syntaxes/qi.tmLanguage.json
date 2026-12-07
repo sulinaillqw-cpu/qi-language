@@ -14,10 +14,10 @@
     },
     { "name": "keyword.control.qi", "match": "\\b(?:fun|struct|enum|match|let|return|if|else|while|for|in|break|continue|module|import|as)\\b" },
     { "name": "constant.language.boolean.qi", "match": "\\b(?:true|false)\\b" },
-    { "name": "support.type.qi", "match": "\\b(?:Int|String|Bool|List)\\b" },
+    { "name": "support.type.qi", "match": "\\b(?:Int|Float|String|Bool|Unit|List|Map)\\b" },
     { "name": "entity.name.type.qi", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" },
     { "name": "entity.name.function.qi", "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()" },
     { "name": "constant.numeric.integer.qi", "match": "\\b[0-9]+\\b" },
-    { "name": "keyword.operator.qi", "match": "&&|\\|\\||==|!=|<=|>=|=>|->|::|\\.\\.|[+*/=!<>-]" }
+    { "name": "keyword.operator.qi", "match": "&&|\\|\\||==|!=|<=|>=|\\+=|-=|\\*=|/=|=>|->|::|\\.\\.|[+*/=!<>-]" }
   ]
 }

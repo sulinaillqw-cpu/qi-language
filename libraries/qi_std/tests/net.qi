@@ -1,0 +1,105 @@
+import net
+
+fun expect_cidr(ip_str: String, cidr: String, expected: Bool) {
+    match net.parse_ipv4(ip_str) {
+        net.Ipv4Result::Ok(ip) => {
+            match net.ipv4_in_cidr(ip, cidr) {
+                net.CidrResult::Ok(actual) => { assert(actual == expected) }
+                net.CidrResult::Err(_) => { assert(false) }
+            }
+        }
+        net.Ipv4Result::Err(_) => { assert(false) }
+    }
+}
+
+fun main() {
+    // URL parsing & normalization
+    match net.parse_url("HTTPS://Api.Stripe.COM:8443/v1/charges") {
+        net.UrlResult::Ok(u) => {
+            assert(u.scheme == "https")
+            assert(!u.has_userinfo)
+            assert(u.host == "api.stripe.com")
+            assert(!u.is_ipv6)
+            assert(u.port == 8443)
+            assert(u.path == "/v1/charges")
+            assert(!net.is_blocked_egress_host(u.host))
+        }
+        net.UrlResult::Err(_) => { assert(false) }
+    }
+
+    // Userinfo@ credential spoofing detection
+    match net.parse_url("https://api.stripe.com@169.254.169.254/latest") {
+        net.UrlResult::Ok(u) => {
+            assert(u.has_userinfo)
+            assert(u.host == "169.254.169.254")
+            assert(net.is_blocked_egress_host(u.host))
+        }
+        net.UrlResult::Err(_) => { assert(false) }
+    }
+
+    // IPv6 literal & port
+    match net.parse_url("https://[::1]:443/admin") {
+        net.UrlResult::Ok(u) => {
+            assert(u.is_ipv6 && u.host == "::1" && u.port == 443)
+            assert(net.is_blocked_egress_host(u.host))
+        }
+        net.UrlResult::Err(_) => { assert(false) }
+    }
+
+    // Reject control chars / backslashes / malformed URLs
+    match net.parse_url("https://api.example.com\\@127.0.0.1") {
+        net.UrlResult::Err(_) => {}
+        net.UrlResult::Ok(_) => { assert(false) }
+    }
+    match net.parse_url("not-a-url") {
+        net.UrlResult::Err(_) => {}
+        net.UrlResult::Ok(_) => { assert(false) }
+    }
+
+    // Strict IPv4 vs lenient SSRF obfuscations (decimal, hex, octal, short-form, trailing dot)
+    let blocked_hosts = [
+        "localhost",
+        "localhost.",
+        "api.localhost",
+        "db.internal",
+        "metadata.google.internal.",
+        "127.0.0.1",
+        "127.1",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "169.254.169.254",
+        "10.0.0.5",
+        "172.16.4.1",
+        "192.168.1.10",
+        "100.64.0.1",
+        "0.0.0.0",
+        "::1",
+        "::ffff:127.0.0.1",
+        "fe80::1",
+        "fd12:3456::1",
+    ]
+    for i in 0..list_length(blocked_hosts) {
+        assert(net.is_blocked_egress_host(blocked_hosts[i]))
+    }
+
+    let public_hosts = [
+        "api.stripe.com",
+        "1.1.1.1",
+        "8.8.8.8",
+        "172.32.0.1",
+        "100.128.0.1",
+    ]
+    for i in 0..list_length(public_hosts) {
+        assert(!net.is_blocked_egress_host(public_hosts[i]))
+    }
+
+    // Exact CIDR prefix matching
+    expect_cidr("10.20.30.40", "10.20.0.0/16", true)
+    expect_cidr("10.21.0.1", "10.20.0.0/16", false)
+    expect_cidr("172.31.255.254", "172.16.0.0/12", true)
+    expect_cidr("172.32.0.1", "172.16.0.0/12", false)
+    expect_cidr("8.8.8.8", "0.0.0.0/0", true)
+    expect_cidr("192.168.1.5", "192.168.1.5/32", true)
+    expect_cidr("192.168.1.6", "192.168.1.5/32", false)
+}

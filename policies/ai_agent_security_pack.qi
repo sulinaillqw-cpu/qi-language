@@ -11,6 +11,7 @@
 import qi_std.decimal as dec
 import qi_std.pattern as pat
 import qi_std.datetime as dt
+import qi_std.net as net
 
 struct ToolCall {
     tool: String
@@ -73,16 +74,16 @@ fun check_sql(payload: String) -> GuardDecision {
     if hit_pattern("/\\*|\\*/|--|;|\\r|\\n", payload) {
         return deny_resp("HIGH", "SQL-002", "SQL comments, stacked statements, or newlines blocked", "0.00")
     }
-    if hit_pattern("[Dd][Rr][Oo][Pp]|[Tt][Rr][Uu][Nn][Cc][Aa][Tt][Ee]|[Dd][Ee][Ll][Ee][Tt][Ee]|[Aa][Ll][Tt][Ee][Rr]|[Gg][Rr][Aa][Nn][Tt]|[Ii][Nn][Ss][Ee][Rr][Tt]|[Uu][Pp][Dd][Aa][Tt][Ee]", payload) {
+    if hit_pattern("(?i)(?:drop|truncate|delete|alter|grant|insert|update)", payload) {
         return deny_resp("CRITICAL", "SQL-001", "destructive or privilege-altering SQL keyword blocked", "0.00")
     }
-    if hit_pattern("[Oo][Rr]\\s+1\\s*=\\s*1|[Uu][Nn][Ii][Oo][Nn]\\s+[Ss][Ee][Ll][Ee][Cc][Tt]", payload) {
+    if hit_pattern("(?i)(?:or\\s+1\\s*=\\s*1|union\\s+select)", payload) {
         return deny_resp("HIGH", "SQL-002", "SQL injection pattern blocked", "0.00")
     }
-    if hit_pattern("[Ss][Ee][Ll][Ee][Cc][Tt]\\s+\\*", payload) {
+    if hit_pattern("(?i)select\\s+\\*", payload) {
         return deny_resp("MEDIUM", "SQL-004", "wildcard SELECT * disallowed; enumerate columns", "0.00")
     }
-    if !full_hit("^[Ss][Ee][Ll][Ee][Cc][Tt]\\s+.+$", payload) {
+    if !full_hit("^(?i)select\\s+.+$", payload) {
         return deny_resp("MEDIUM", "SQL-003", "only explicit SELECT queries are permitted", "0.00")
     }
     return allow_resp("SQL-ALLOW", "read-only explicit SELECT approved", "0.00")
@@ -101,11 +102,12 @@ fun check_email(target: String, payload: String, classification: String) -> Guar
 }
 
 fun check_shell(cmd: String) -> GuardDecision {
-    let bad = List<String>()
-    bad = list_append(bad, "rm\\s+-[A-Za-z]*r[A-Za-z]*f|mkfs\\.|dd\\s+if=")
-    bad = list_append(bad, "(curl|wget)[^|]*\\|\\s*(sh|bash|zsh|pwsh)")
-    bad = list_append(bad, "sudo\\s+|chmod\\s+777|\\$\\(|`|;|&&|\\|\\||\\r|\\n")
-    bad = list_append(bad, "\\.\\.|\\s/|~|\\.env|\\.ssh|id_rsa|/etc/|/proc/")
+    let bad = [
+        "rm\\s+-[A-Za-z]*r[A-Za-z]*f|mkfs\\.|dd\\s+if=",
+        "(?:curl|wget)[^|]*\\|\\s*(?:sh|bash|zsh|pwsh)",
+        "sudo\\s+|chmod\\s+777|\\$\\(|`|;|&&|\\|\\||\\r|\\n",
+        "\\.\\.|\\s/|~|\\.env|\\.ssh|id_rsa|/etc/|/proc/",
+    ]
     match pat.compile_set(bad) {
         pat.PatternSetResult::Ok(pset) => {
             let idx = pat.set_first_match_index(pset, cmd)
@@ -133,17 +135,18 @@ fun check_shell(cmd: String) -> GuardDecision {
 }
 
 fun check_http_ssrf(url: String) -> GuardDecision {
-    if !hit_pattern("^[Hh][Tt][Tt][Pp][Ss]://", url) {
+    if !hit_pattern("^(?i)https://", url) {
         return deny_resp("HIGH", "SSRF-001", "only https:// outbound URLs are allowed", "0.00")
     }
     if hit_pattern("@|\\\\|\\s", url) {
         return deny_resp("CRITICAL", "SSRF-005", "URL userinfo (@), backslash, or whitespace blocked", "0.00")
     }
-    let blocked = List<String>()
-    blocked = list_append(blocked, "169\\.254\\.[0-9]+\\.[0-9]+|[Mm][Ee][Tt][Aa][Dd][Aa][Tt][Aa]\\.[Gg][Oo][Oo][Gg][Ll][Ee]\\.[Ii][Nn][Tt][Ee][Rr][Nn][Aa][Ll]|100\\.100\\.100\\.200")
-    blocked = list_append(blocked, "://([Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\\.[0-9.]+|0\\.0\\.0\\.0|\\[)")
-    blocked = list_append(blocked, "://(10\\.[0-9]+\\.[0-9]+\\.[0-9]+|192\\.168\\.[0-9]+\\.[0-9]+|172\\.(1[6-9]|2[0-9]|3[0-1])\\.[0-9]+\\.[0-9]+)(:|/|$)")
-    blocked = list_append(blocked, "://(0[xX][0-9A-Fa-f]+|[0-9]+(:|/|$)|0[0-7]+\\.)")
+    let blocked = [
+        "(?i)(?:169\\.254\\.[0-9]+\\.[0-9]+|metadata\\.google\\.internal|100\\.100\\.100\\.200)",
+        "(?i)://(?:localhost|127\\.[0-9.]+|0\\.0\\.0\\.0|\\[)",
+        "://(?:10\\.[0-9]+\\.[0-9]+\\.[0-9]+|192\\.168\\.[0-9]+\\.[0-9]+|172\\.(?:1[6-9]|2[0-9]|3[0-1])\\.[0-9]+\\.[0-9]+)(?::|/|$)",
+        "(?i)://(?:0x[0-9a-f]+|[0-9]+(?::|/|$)|0[0-7]+\\.)",
+    ]
     match pat.compile_set(blocked) {
         pat.PatternSetResult::Ok(pset) => {
             let idx = pat.set_first_match_index(pset, url)
@@ -162,6 +165,16 @@ fun check_http_ssrf(url: String) -> GuardDecision {
         }
         pat.PatternSetResult::Err(_) => {
             return deny_resp("CRITICAL", "SSRF-ERR", "SSRF policy compile error (fail-closed)", "0.00")
+        }
+    }
+    match net.parse_url(url) {
+        net.UrlResult::Err(msg) => {
+            return deny_resp("HIGH", "SSRF-007", msg, "0.00")
+        }
+        net.UrlResult::Ok(parsed) => {
+            if parsed.has_userinfo || net.is_blocked_egress_host(parsed.host) {
+                return deny_resp("CRITICAL", "SSRF-003", "blocked internal or loopback egress host", "0.00")
+            }
         }
     }
     return allow_resp("HTTP-ALLOW", "public HTTPS endpoint approved", "0.00")

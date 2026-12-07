@@ -544,6 +544,7 @@ impl<'t> Parser<'t, '_> {
                                     | TokenKind::Comma
                                     | TokenKind::RParen
                                     | TokenKind::RBrace
+                                    | TokenKind::RBracket
                                     | TokenKind::Newline
                             ) | None
                         );
@@ -651,9 +652,9 @@ impl<'t> Parser<'t, '_> {
                 let span = self.next().unwrap().span;
                 Ok(Stmt::Continue { span })
             }
-            // `name = value` assignment (single `=`); anything else falls
-            // back to the expression-statement grammar.
-            Some(TokenKind::Ident(_)) if self.next_is_single_eq() => self.parse_assign(),
+            // `name = value` or `name (+=|-=|*=|/=) value` assignment; anything else
+            // falls back to the expression-statement grammar.
+            Some(TokenKind::Ident(_)) if self.next_is_assign_op() => self.parse_assign(),
             _ => {
                 let expr = self.parse_expr()?;
                 let span = expr.span;
@@ -733,21 +734,71 @@ impl<'t> Parser<'t, '_> {
         }
     }
 
-    /// Looks ahead one token past the cursor for a single `=` (not `==`).
-    fn next_is_single_eq(&self) -> bool {
+    /// Looks ahead one token past the cursor for `=`, `+=`, `-=`, `*=`, or `/=`.
+    fn next_is_assign_op(&self) -> bool {
         matches!(
             self.tokens.get(self.pos + 1).map(|token| &token.kind),
-            Some(TokenKind::Eq)
+            Some(
+                TokenKind::Eq
+                    | TokenKind::PlusEq
+                    | TokenKind::MinusEq
+                    | TokenKind::StarEq
+                    | TokenKind::SlashEq
+            )
         )
     }
 
-    /// Assign := Ident `=` Expr
+    /// Assign := Ident (`=` | `+=` | `-=` | `*=` | `/=`) Expr
     fn parse_assign(&mut self) -> Result<Stmt, ParseError> {
         self.observe()?;
         let (name, name_span) = self.expect_ident("a name")?;
-        self.expect(TokenKind::Eq, "`=` in assignment")?;
-        let value = self.parse_expr()?;
-        let span = name_span.cover(value.span).unwrap_or(name_span);
+        let compound_op = match self.peek_kind() {
+            Some(TokenKind::Eq) => {
+                self.pos += 1;
+                None
+            }
+            Some(TokenKind::PlusEq) => {
+                self.pos += 1;
+                Some(BinOp::Add)
+            }
+            Some(TokenKind::MinusEq) => {
+                self.pos += 1;
+                Some(BinOp::Sub)
+            }
+            Some(TokenKind::StarEq) => {
+                self.pos += 1;
+                Some(BinOp::Mul)
+            }
+            Some(TokenKind::SlashEq) => {
+                self.pos += 1;
+                Some(BinOp::Div)
+            }
+            _ => {
+                return Err(self.error(
+                    format!(
+                        "expected `=` in assignment, found {}",
+                        lexer::describe(self.peek_kind())
+                    ),
+                    self.span_ahead(),
+                ));
+            }
+        };
+        let rhs = self.parse_expr()?;
+        let span = name_span.cover(rhs.span).unwrap_or(name_span);
+        let value = match compound_op {
+            None => rhs,
+            Some(op) => Expr {
+                span,
+                kind: ExprKind::Binary {
+                    op,
+                    left: Box::new(Expr {
+                        span: name_span,
+                        kind: ExprKind::Ident(name.clone()),
+                    }),
+                    right: Box::new(rhs),
+                },
+            },
+        };
         Ok(Stmt::Assign {
             span,
             name,
@@ -1030,7 +1081,10 @@ impl<'t> Parser<'t, '_> {
         self.observe()?;
         let mut value = self.parse_primary()?;
         let mut chain_length = 0;
-        while matches!(self.peek_kind(), Some(TokenKind::Dot | TokenKind::LParen)) {
+        while matches!(
+            self.peek_kind(),
+            Some(TokenKind::Dot | TokenKind::LParen | TokenKind::LBracket)
+        ) {
             chain_length += 1;
             self.check_chain(chain_length)?;
             let span = value.span;
@@ -1042,6 +1096,20 @@ impl<'t> Parser<'t, '_> {
                     kind: ExprKind::Invoke {
                         callee: Box::new(value),
                         args,
+                    },
+                };
+            } else if matches!(self.peek_kind(), Some(TokenKind::LBracket)) {
+                let open = self.next().unwrap().span;
+                self.skip_newlines()?;
+                let index = self.parse_expr()?;
+                self.skip_newlines()?;
+                let close = self.expect(TokenKind::RBracket, "`]` after list index")?;
+                value = Expr {
+                    span: span.cover(close).unwrap_or(span),
+                    kind: ExprKind::Call {
+                        callee: "list_get".to_owned(),
+                        callee_span: open,
+                        args: vec![value, index],
                     },
                 };
             } else {
@@ -1135,6 +1203,36 @@ impl<'t> Parser<'t, '_> {
                         kind: ExprKind::ListNew { ty },
                     });
                 }
+                if name == "Map" && matches!(self.peek_kind(), Some(TokenKind::LBrace)) {
+                    self.pos += 1;
+                    let mut entries = Vec::new();
+                    self.skip_newlines()?;
+                    if !matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
+                        loop {
+                            self.skip_newlines()?;
+                            if matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
+                                break;
+                            }
+                            let key = self.parse_expr()?;
+                            self.skip_newlines()?;
+                            self.expect(TokenKind::Colon, "`:` between Map literal key and value")?;
+                            self.skip_newlines()?;
+                            let val = self.parse_expr()?;
+                            entries.push((key, val));
+                            self.skip_newlines()?;
+                            if !matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                                break;
+                            }
+                            self.pos += 1;
+                        }
+                    }
+                    self.skip_newlines()?;
+                    let end = self.expect(TokenKind::RBrace, "`}` after Map literal entries")?;
+                    return Ok(Expr {
+                        span: name_span.cover(end).unwrap_or(name_span),
+                        kind: ExprKind::MapLiteral { entries },
+                    });
+                }
                 let type_args = if self.type_arguments_followed_by_call(self.pos) {
                     Some(self.parse_type_arguments()?)
                 } else { None };
@@ -1183,6 +1281,31 @@ impl<'t> Parser<'t, '_> {
                     })
                 };
                 Ok(Self::specialized(value?, type_args))
+            }
+            Some(TokenKind::LBracket) => {
+                self.pos += 1;
+                let mut elements = Vec::new();
+                self.skip_newlines()?;
+                if !matches!(self.peek_kind(), Some(TokenKind::RBracket)) {
+                    loop {
+                        self.skip_newlines()?;
+                        if matches!(self.peek_kind(), Some(TokenKind::RBracket)) {
+                            break;
+                        }
+                        elements.push(self.parse_expr()?);
+                        self.skip_newlines()?;
+                        if !matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                self.skip_newlines()?;
+                let close = self.expect(TokenKind::RBracket, "`,` or `]` in list literal")?;
+                Ok(Expr {
+                    span: span.cover(close).unwrap_or(span),
+                    kind: ExprKind::ListLiteral { elements },
+                })
             }
             Some(TokenKind::LParen) => {
                 self.pos += 1;

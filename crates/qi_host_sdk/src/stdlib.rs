@@ -8,6 +8,7 @@ pub const QI_STD_TEXT_QI: &str = include_str!("../../../libraries/qi_std/src/tex
 pub const QI_STD_DECIMAL_QI: &str = include_str!("../../../libraries/qi_std/src/decimal.qi");
 pub const QI_STD_PATTERN_QI: &str = include_str!("../../../libraries/qi_std/src/pattern.qi");
 pub const QI_STD_DATETIME_QI: &str = include_str!("../../../libraries/qi_std/src/datetime.qi");
+pub const QI_STD_NET_QI: &str = include_str!("../../../libraries/qi_std/src/net.qi");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StdAttachmentMode {
@@ -28,6 +29,7 @@ fn module_source(module_name: &str) -> Option<(&'static str, &'static str)> {
         "decimal" => Some(("deps/qi_std/src/decimal.qi", QI_STD_DECIMAL_QI)),
         "pattern" => Some(("deps/qi_std/src/pattern.qi", QI_STD_PATTERN_QI)),
         "datetime" => Some(("deps/qi_std/src/datetime.qi", QI_STD_DATETIME_QI)),
+        "net" => Some(("deps/qi_std/src/net.qi", QI_STD_NET_QI)),
         _ => None,
     }
 }
@@ -47,7 +49,7 @@ pub fn attach_qi_std(files: &[QiSourceFile], mode: StdAttachmentMode) -> Vec<QiS
     match mode {
         StdAttachmentMode::None => {}
         StdAttachmentMode::All => {
-            for name in ["lib", "list", "text", "decimal", "pattern", "datetime"] {
+            for name in ["lib", "list", "text", "decimal", "pattern", "datetime", "net"] {
                 needed.insert(name.to_owned());
             }
         }
@@ -62,6 +64,9 @@ pub fn attach_qi_std(files: &[QiSourceFile], mode: StdAttachmentMode) -> Vec<QiS
                                 needed.insert(sub.to_owned());
                                 if sub == "lib" {
                                     needed.insert("list".to_owned());
+                                    needed.insert("text".to_owned());
+                                }
+                                if sub == "net" {
                                     needed.insert("text".to_owned());
                                 }
                             }

@@ -1,12 +1,13 @@
 # qi_std 0.1.0
 
-这是可通过本地 path 依赖导入的 Qi 源码库。公开入口在 `src/lib.qi`，集合实现位于 `src/list.qi`，文本实现位于 `src/text.qi`，企业业务规则三件套位于 `src/decimal.qi`、`src/pattern.qi` 与 `src/datetime.qi`。库源码使用普通 Typed profile。
+这是可通过本地 path 依赖导入的 Qi 源码库（同时也内嵌于 `qi_host_sdk` 自动按 `import qi_std.*` 挂载）。公开入口在 `src/lib.qi`，集合实现位于 `src/list.qi`，文本实现位于 `src/text.qi`，企业业务规则核心模块位于 `src/decimal.qi`、`src/pattern.qi`、`src/datetime.qi` 与 `src/net.qi`。库源码使用普通 Typed profile。
 
-## 企业规则三件套模块
+## 企业规则核心模块
 
 - **`qi_std.decimal`**：受检定点数 `Decimal(mantissa: Int, scale: Int)`（`scale` 支持 `0..=12`），支持 `RoundingMode::{HalfUp, HalfEven, Trunc, Floor, Ceil}`、溢出检查、`i64` 快速路径与 120-bit 多 limb 精确乘除。
-- **`qi_std.pattern`**：基于 Thompson NFA 状态集合模拟的线性时间防 ReDoS 正则匹配（`O(|states| * |text|)` 最坏复杂度），支持字面量、`.`、`\d/\w/\s`、`[...]`/`[^...]`、`(...)`、`|`、`^`/`$`、`*`/`+`/`?`/`{m,n}`。
+- **`qi_std.pattern`**：基于 Thompson NFA 状态集合模拟的线性时间防 ReDoS 正则匹配（`O(|states| * |text|)` 最坏复杂度），支持字面量、`.`、`\d/\w/\s`、`[...]`/`[^...]`、`(...)`、非捕获组 `(?:...)`、内联大小写开关 `(?i)` / `(?-i)` / `(?i:...)` / `(?-i:...)`、`|`、`^`/`$`、`*`/`+`/`?`/`{m,n}`，以及 `compile_icase` / `matches_icase` / `full_matches_icase` / `prepare` / `compile_set` 编译态复用。
 - **`qi_std.datetime`**：无隐式系统时钟依赖的纯逻辑 UTC / 固定偏移日期时间与历法运算，支持 RFC3339 解析/格式化、闰年/平年校验、工作日/节假日推算及运维变更窗口判定。
+- **`qi_std.net`**：零 DNS / 零网络副作用的纯逻辑 URL / IPv4 / CIDR / SSRF 防护模块，提供 `parse_url`（识别 `userinfo@`、IPv6 `[...]`、控制字符/反斜杠拒绝）、`parse_ipv4`、`parse_ipv4_lenient`（覆盖十进制/十六进制 `0x7f000001`/八进制/短形式 `127.1` SSRF 混淆）、`is_private_or_loopback_ipv4`、`ipv4_in_cidr`（精确 `/0..=/32` 位前缀匹配）与 `is_blocked_egress_host`。
 
 消费者的 qi.toml 可写成下面的形式。路径相对消费者的项目目录解析。
 
@@ -50,6 +51,12 @@ fun main() {
 | text_trim_ascii(value) | 移除两端的 ASCII 空格、Tab、CR 和 LF，保留内部字符与其余 Unicode 空白 |
 | text_starts_with(value, prefix) | 区分大小写、按原始 scalar 序列判断前缀，空前缀匹配 |
 | text_ends_with(value, suffix) | 区分大小写、按原始 scalar 序列判断后缀，空后缀匹配 |
+| text_to_lower_ascii(value) / text_to_upper_ascii(value) | ASCII 大小写转换，保留其余 Unicode scalar |
+| text_contains(haystack, needle) / text_contains_icase_ascii(haystack, needle) | 子串包含检查（区分大小写 / ASCII 忽略大小写） |
+| text_index_of(haystack, needle) | 返回首个匹配的 scalar 索引，未找到返回 `-1` |
+| text_split(value, sep) | 按分隔符拆分为 `List<String>` |
+| text_replace_all(value, from, to) | 替换全部非重叠匹配（空 `from` 原样返回） |
+| text_strip_prefix(value, prefix) / text_strip_suffix(value, suffix) | 命中前后缀时剥离，否则原样返回 |
 
 泛型函数可显式传类型，例如 `std.list_take<Int>(values, 2)`。参数类型已知时可省略类型实参。fallback 遵循普通函数的参数求值规则。
 

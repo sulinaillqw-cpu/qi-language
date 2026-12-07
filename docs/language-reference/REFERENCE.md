@@ -31,7 +31,7 @@ fun main() {
 | fun(Int) -> Int | 可返回、传参并放入聚合的函数值，按完整签名匹配 |
 | Unit | 无值函数结果，用于函数返回位置 |
 
-函数参数需要类型标注。返回类型可标注或推断，递归函数需要显式返回类型。`let` 的类型由初值固定，随后可赋同类型新值。参数、match 绑定及闭包捕获只读。结构字段通过构造新值更新。聚合值的拥有关系必须无环，函数签名可引用包含该函数字段的名义类型。直接 List<List<T>> 仍受共享 schema 约束。
+函数参数需要类型标注。返回类型可标注或推断，递归函数需要显式返回类型。`let` 的类型由初值固定，随后可通过 `=`、`+=`、`-=`、`*=`、`/=` 对已有局部绑定重赋同类型新值（参数、match 绑定及闭包捕获只读）。结构字段通过构造新值更新。聚合值的拥有关系必须无环，函数签名可引用包含该函数字段的名义类型。直接 List<List<T>> 仍受共享 schema 约束。
 
 ## 表达式与控制流
 
@@ -81,17 +81,20 @@ src 子目录按路径形成模块，依赖包在模块名之前加本地依赖�
 
 泛型函数、struct 和 enum 通过 AST 单态化生成闭合类型。字面量、已知局部类型及显式普通函数返回签名可辅助推断函数类型实参，推断不足时使用显式类型实参。名义类型应用显式传参。每次编译限制为 4096 个具体实例、32 层同时展开及 1,000,000 次展开访问。递归实例膨胀返回 QI4403。
 
-本地包声明及版本行为见 qi_std。当前支持 path 依赖与构建身份核对，版本字段提供包描述，加载器尚不执行语义版本约束。[qi_std 接口](F:/qi语言/libraries/qi_std/README.md)
+本地包声明及版本行为见 qi_std。当前支持 path 依赖与构建身份核对，版本字段提供包描述，加载器尚不执行语义版本约束。[qi_std 接口](../../libraries/qi_std/README.md)
 
 ## List、Map 与闭包
 
 ```text
 fun main() {
-    let numbers = list_append(List<Int>(), 3)
-    assert(list_length(numbers) == 1)
-    assert(list_get(numbers, 0) == 3)
-    let scores = map_put(Map<String,Int>(), "Qi", 3)
+    let numbers = [3, 5, 8]
+    assert(list_length(numbers) == 3)
+    assert(numbers[0] == 3)
+    let scores = Map { "Qi": 3, "Std": 5 }
     assert(map_get(scores, "Qi", -1) == 3)
+    let total = 0
+    total += numbers[1]
+    assert(total == 5)
     let base = 4
     let add = fun(value: Int) -> Int { return base + value }
     base = 100
@@ -99,19 +102,19 @@ fun main() {
 }
 ```
 
-List 提供构造、length/get/append/set/remove。set 和 remove 返回新的 List，索引越界产生受检运行时错误。Map 提供 new、length、contains、get、put、remove。缺键的 get 返回 fallback，fallback 按普通参数求值。Map 键使用语言相等规则，已有键更新保留位置，原 Map 保持可用。
+List 支持非空字面量 `[a, b, c]`（支持多行与末尾逗号）、空构造 `List<T>()`、下标读取 `xs[i]`（等价于 `list_get(xs, i)`）及 `list_length`/`list_get`/`list_append`/`list_set`/`list_remove`。set 和 remove 返回新的 List，索引越界产生受检运行时错误。Map 支持非空字面量 `Map { k1: v1, k2: v2 }`、空构造 `Map<K, V>()` 及 `map_new`/`map_length`/`map_contains`/`map_get`/`map_put`/`map_remove`。缺键的 get 返回 fallback，fallback 按普通参数求值。Map 键使用语言相等规则，已有键更新保留位置，原 Map 保持可用。
 
 当前 List append/set/remove 各需要 O(n) 元素句柄复制。Map put 通过一次 set 或 append 更新，命中的 remove 通过一次 remove 更新，单次更新为 O(n) 复制，连续插入 n 个不同键累计为 O(n²) 复制。Int、有限 Float、Bool 和 String 键采用有预算控制的原生顺序扫描，复合键采用 Qi 深相等扫描，查询均最多比较 n 个键。Map 相等最多进行 O(n²) 键比较。数据规模、元素比较成本与 profile 决定实际可用容量。
 
-同一 Int 键采样在原 CLI 的 100000 指令、1000 ms 配置下，10/100/1000 项均已完成，分别使用 499/4189/41089 条指令。完整源码、失败对照、SDK 独立配置和用量见实测记录。[Map 规模与预算实测](F:/qi语言/docs/language-reference/MAP_MEASUREMENTS.md)
+同一 Int 键采样在原 CLI 的 100000 指令、1000 ms 配置下，10/100/1000 项均已完成，分别使用 499/4189/41089 条指令。完整源码、失败对照、SDK 独立配置和用量见实测记录。[Map 规模与预算实测](MAP_MEASUREMENTS.md)
 
-函数类型写作 `fun(Int) -> Int`，省略返回部分的 `fun(Int)` 等价于 `fun(Int) -> Unit`。闭包在创建时按值保存捕获，参数类型显式标注，返回类型可推断。函数值可返回、传参、保存到 struct/enum/List/Map，同类型的局部绑定可重赋。被调用表达式先求值一次，随后按源码从左到右求值参数。函数值的相等比较产生 QI4201，跨 Program 使用产生受检错误。完整示例见函数值文档。[函数值与闭包](F:/qi语言/docs/language-reference/FUNCTION_VALUES.md)
+函数类型写作 `fun(Int) -> Int`，省略返回部分的 `fun(Int)` 等价于 `fun(Int) -> Unit`。闭包在创建时按值保存捕获，参数类型显式标注，返回类型可推断。函数值可返回、传参、保存到 struct/enum/List/Map，同类型的局部绑定可重赋。被调用表达式先求值一次，随后按源码从左到右求值参数。函数值的相等比较产生 QI4201，跨 Program 使用产生受检错误。完整示例见函数值文档。[函数值与闭包](FUNCTION_VALUES.md)
 
 ## Application 宿主服务
 
 Application 使用 `app_main(List<String>) -> AppResult`，通过结果返回 stdout、stderr、exit_code 和输出计划。文件读取与输出预检使用显式能力。新时间、JSON、HTTP、数据库操作由配置后的宿主服务提供，参数、授权和计量遵循共享契约。
 
-`sys_now_millis`、`sys_json_get`、`sys_http_get` 和 `sys_db_query` 返回可 match 的 Sys 结果。引用新操作或对应类型时追加完整新服务 prelude，旧 Application 源码保留原六个预置声明与顺序。普通 Typed 的 main 与指定函数调用使用独立入口。[宿主扩展契约](F:/qi语言/docs/host-sdk/APPLICATION_EXTENSIONS.md)
+`sys_now_millis`、`sys_json_get`、`sys_http_get` 和 `sys_db_query` 返回可 match 的 Sys 结果。引用新操作或对应类型时追加完整新服务 prelude，旧 Application 源码保留原六个预置声明与顺序。普通 Typed 的 main 与指定函数调用使用独立入口。[宿主扩展契约](../host-sdk/APPLICATION_EXTENSIONS.md)
 
 ## 运行与工具
 

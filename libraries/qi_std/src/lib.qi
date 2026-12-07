@@ -60,3 +60,39 @@ fun text_starts_with(value: String, prefix: String) -> Bool {
 fun text_ends_with(value: String, suffix: String) -> Bool {
     return text.ends_with(value, suffix)
 }
+
+fun text_to_lower_ascii(value: String) -> String {
+    return text.to_lower_ascii(value)
+}
+
+fun text_to_upper_ascii(value: String) -> String {
+    return text.to_upper_ascii(value)
+}
+
+fun text_contains(haystack: String, needle: String) -> Bool {
+    return text.contains(haystack, needle)
+}
+
+fun text_contains_icase_ascii(haystack: String, needle: String) -> Bool {
+    return text.contains_icase_ascii(haystack, needle)
+}
+
+fun text_index_of(haystack: String, needle: String) -> Int {
+    return text.index_of(haystack, needle)
+}
+
+fun text_split(value: String, sep: String) -> List<String> {
+    return text.split(value, sep)
+}
+
+fun text_replace_all(value: String, from: String, to: String) -> String {
+    return text.replace_all(value, from, to)
+}
+
+fun text_strip_prefix(value: String, prefix: String) -> String {
+    return text.strip_prefix(value, prefix)
+}
+
+fun text_strip_suffix(value: String, suffix: String) -> String {
+    return text.strip_suffix(value, suffix)
+}
