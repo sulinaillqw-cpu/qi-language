@@ -403,6 +403,19 @@ function activate(context) {
             }, token)));
         },
     }));
+    if (typeof vscode.languages.registerDocumentFormattingEditProvider === "function") {
+        context.subscriptions.push(vscode.languages.registerDocumentFormattingEditProvider(selector, {
+            provideDocumentFormattingEdits(document, options, token) {
+                return withClient(async (active) => {
+                    const result = await active.request("textDocument/formatting", {
+                        textDocument: { uri: document.uri.toString() },
+                        options: { tabSize: options?.tabSize ?? 4, insertSpaces: options?.insertSpaces ?? true },
+                    }, token);
+                    return result?.map((edit) => vscode.TextEdit.replace(toRange(edit.range), edit.newText));
+                });
+            },
+        }));
+    }
     restart();
 }
 

@@ -1,11 +1,41 @@
 //! Conservative indentation formatter. Token and comment text stay intact.
 
 use std::fs;
+use std::path::Path;
 
 use lyi_diagnostics::SourceId;
 use qi_frontend::lexer::{lex, TokenKind};
 
 use crate::{project, CliError};
+
+pub(crate) fn format_file(path: &Path, check: bool) -> Result<String, CliError> {
+    let original = fs::read_to_string(path).map_err(|error| {
+        CliError::InvalidProject(format!("cannot read `{}`: {error}", path.display()))
+    })?;
+    let formatted = format_text(&original)?;
+    if format_text(&formatted)? != formatted {
+        return Err(CliError::InvalidProject(format!(
+            "formatter is not idempotent for `{}`",
+            path.display()
+        )));
+    }
+    let changed = original != formatted;
+    if check && changed {
+        return Err(CliError::Diagnostics {
+            rendered: format!("format changes required:\n{}", path.display()),
+        });
+    }
+    if changed {
+        fs::write(path, &formatted).map_err(|error| {
+            CliError::InvalidProject(format!("cannot write `{}`: {error}", path.display()))
+        })?;
+    }
+    Ok(format!(
+        "format {}: {} file(s)",
+        if check { "ok" } else { "complete" },
+        usize::from(changed)
+    ))
+}
 
 pub(crate) fn format_text(text: &str) -> Result<String, CliError> {
     let tokens = lex(SourceId::new(0), text).map_err(|error| CliError::Diagnostics {

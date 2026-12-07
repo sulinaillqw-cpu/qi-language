@@ -32,6 +32,7 @@ mod dependencies;
 mod formatter;
 mod hub;
 mod language_server;
+mod playground;
 mod project;
 mod release;
 mod replay;
@@ -76,10 +77,10 @@ fn help_text() -> String {
         "\n",
         "USAGE:\n",
         "    qi new <name> [--template crm|cmdb|guardrail]  Create a new Qi project (never overwrites)\n",
-        "    qi check         Analyze the project in the current directory\n",
-        "    qi run           Check, then execute on the shared lyi VM\n",
-        "    qi run --bounded Check, then execute without stdin using fixed limits\n",
-        "    qi run --bounded --metrics  Emit checked execution counters as JSON\n",
+        "    qi check [FILE.qi] [--json]  Analyze current project or standalone .qi file\n",
+        "    qi run [FILE.qi] [--bounded [--metrics]]  Execute project or standalone .qi file\n",
+        "    qi eval EXPR           Evaluate a Qi expression or snippet immediately\n",
+        "    qi playground [--bind ADDR] [--file FILE.qi]  Launch local interactive Qi Web Playground\n",
         "    qi build [--out FILE]  Compile a verified artifact and source identity\n",
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
         "    qi test                Compile and run each tests/*.qi entry\n",
@@ -88,7 +89,7 @@ fn help_text() -> String {
         "    qi cartridge sign --tenant ID --version V (--sign-key FILE | --publisher DIR) --out FILE [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--force] [--json]\n",
         "    qi cartridge verify --envelope FILE (--public-key FILE|HEX | --trust-root FILE --keys FILE --source URL) [--json]\n",
         "    qi hub serve (--public-key FILE|HEX | --trust-root FILE --keys FILE --source URL) [--bind ADDR] [--dir DIR] [--admin-token SECRET] [--audit-jsonl FILE] [--audit-webhook URL] [--max-requests N]\n",
-        "    qi fmt [--check]       Normalize indentation while preserving tokens\n",
+        "    qi fmt [FILE.qi] [--check]  Normalize indentation while preserving tokens\n",
         "    qi pack [--out DIR]    Create a new standalone runtime package\n",
         "    qi check --json        Emit editor-friendly structured diagnostics\n",
         "    qi debug               Print prepared instructions with source origins\n",
@@ -168,6 +169,20 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
             Err(CliError::Usage("`qi new` needs a project name".into()))
         }
         [command] if command == "check" => check_current_project(),
+        [command, flag] if command == "check" && flag == "--json" => commands::check_json(),
+        [command, file] if command == "check" && is_qi_file_arg(file) => {
+            check_single_file(Path::new(file))
+        }
+        [command, file, flag]
+            if command == "check" && is_qi_file_arg(file) && flag == "--json" =>
+        {
+            commands::check_json_file(Path::new(file))
+        }
+        [command, flag, file]
+            if command == "check" && flag == "--json" && is_qi_file_arg(file) =>
+        {
+            commands::check_json_file(Path::new(file))
+        }
         [command] if command == "run" => run_current_project(RunMode::Interactive),
         [command, flag] if command == "run" && flag == "--bounded" => {
             run_current_project(RunMode::Bounded)
@@ -177,7 +192,41 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         {
             commands::run_metrics()
         }
-        [command, flag] if command == "check" && flag == "--json" => commands::check_json(),
+        [command, file] if command == "run" && is_qi_file_arg(file) => {
+            run_single_file(Path::new(file), RunMode::Interactive)
+        }
+        [command, file, flag]
+            if command == "run" && is_qi_file_arg(file) && flag == "--bounded" =>
+        {
+            run_single_file(Path::new(file), RunMode::Bounded)
+        }
+        [command, flag, file]
+            if command == "run" && flag == "--bounded" && is_qi_file_arg(file) =>
+        {
+            run_single_file(Path::new(file), RunMode::Bounded)
+        }
+        [command, file, bounded, metrics]
+            if command == "run"
+                && is_qi_file_arg(file)
+                && bounded == "--bounded"
+                && metrics == "--metrics" =>
+        {
+            commands::run_metrics_file(Path::new(file))
+        }
+        [command, bounded, metrics, file]
+            if command == "run"
+                && bounded == "--bounded"
+                && metrics == "--metrics"
+                && is_qi_file_arg(file) =>
+        {
+            commands::run_metrics_file(Path::new(file))
+        }
+        [command, expr] if command == "eval" && !expr.starts_with('-') => {
+            run_inline_eval(expr)
+        }
+        [command, flag, expr] if command == "eval" && flag == "--bounded" => {
+            run_inline_eval(expr)
+        }
         [command] if command == "build" => artifact::build(None),
         [command, flag, path] if command == "build" && flag == "--out" => {
             artifact::build(Some(Path::new(path)))
@@ -190,6 +239,19 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command] if command == "test" => commands::test_project(),
         [command] if command == "fmt" => formatter::format_project(false),
         [command, flag] if command == "fmt" && flag == "--check" => formatter::format_project(true),
+        [command, file] if command == "fmt" && is_qi_file_arg(file) => {
+            formatter::format_file(Path::new(file), false)
+        }
+        [command, file, flag]
+            if command == "fmt" && is_qi_file_arg(file) && flag == "--check" =>
+        {
+            formatter::format_file(Path::new(file), true)
+        }
+        [command, flag, file]
+            if command == "fmt" && flag == "--check" && is_qi_file_arg(file) =>
+        {
+            formatter::format_file(Path::new(file), true)
+        }
         [command] if command == "debug" => commands::debug_project(),
         [command, code] if command == "explain" => commands::explain(code),
         [command] if command == "editor" => commands::editor(),
@@ -199,6 +261,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
             cartridge::dispatch(action, rest)
         }
         [command, action, rest @ ..] if command == "hub" => hub::dispatch(action, rest),
+        [command, rest @ ..] if command == "playground" => playground::dispatch(rest),
         [command, action, rest @ ..] if command == "release" => {
             release::dispatch_release(action, rest)
         }
@@ -309,6 +372,91 @@ fn load_current_project() -> Result<LoadedProject, CliError> {
     Ok(project::register(project::load(Path::new("."))?.sources))
 }
 
+fn is_qi_file_arg(arg: &str) -> bool {
+    !arg.starts_with('-') && arg.ends_with(".qi")
+}
+
+/// Loads one standalone `.qi` file (no `qi.toml` required) and automatically
+/// attaches referenced embedded `qi_std.*` modules.
+fn load_single_file(path: &Path) -> Result<LoadedProject, CliError> {
+    let meta = fs::metadata(path).map_err(|error| {
+        CliError::InvalidProject(format!("cannot read `{}`: {error}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(CliError::InvalidProject(format!(
+            "`{}` is not a regular .qi file",
+            path.display()
+        )));
+    }
+    let text = fs::read_to_string(path).map_err(|error| {
+        CliError::InvalidProject(format!("cannot read `{}`: {error}", path.display()))
+    })?;
+    let display_name = path.to_string_lossy().replace('\\', "/");
+    Ok(load_standalone_source(&display_name, text))
+}
+
+fn load_standalone_source(display_name: &str, text: String) -> LoadedProject {
+    let base = vec![QiSourceFile {
+        name: "src/main.qi".to_owned(),
+        text,
+    }];
+    let files = qi_host_sdk::stdlib::attach_qi_std(&base, qi_host_sdk::StdAttachmentMode::Auto);
+    let mut map = SourceMap::new();
+    let mut sources = Vec::with_capacity(files.len());
+    for (index, file) in files.into_iter().enumerate() {
+        let diag_name = if index == 0 {
+            display_name.to_owned()
+        } else {
+            file.name.clone()
+        };
+        let source_id = map.add_source(diag_name, file.text.clone());
+        sources.push(LoadedSource { file, source_id });
+    }
+    LoadedProject { sources, map }
+}
+
+fn wrap_eval_snippet(snippet: &str) -> String {
+    let trimmed = snippet.trim();
+    if trimmed.contains("fun main(") || trimmed.contains("fun main (") {
+        return format!("{trimmed}\n");
+    }
+    let mut imports = Vec::new();
+    let mut body_lines = Vec::new();
+    let mut in_header = true;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if in_header && (l.starts_with("import ") || l.is_empty()) {
+            if !l.is_empty() {
+                imports.push(l);
+            }
+        } else {
+            in_header = false;
+            body_lines.push(line);
+        }
+    }
+    let header = if imports.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", imports.join("\n"))
+    };
+    let body = body_lines.join("\n");
+    let body_trimmed = body.trim();
+    let is_stmt = body_trimmed.contains('\n')
+        || body_trimmed.starts_with("let ")
+        || body_trimmed.starts_with("for ")
+        || body_trimmed.starts_with("while ")
+        || body_trimmed.starts_with("if ")
+        || body_trimmed.starts_with("match ")
+        || body_trimmed.starts_with("assert(")
+        || body_trimmed.starts_with("println(")
+        || body_trimmed.starts_with("print(");
+    if is_stmt {
+        format!("{header}fun main() {{\n{body_trimmed}\n}}\n")
+    } else {
+        format!("{header}fun main() {{\n    println({body_trimmed})\n}}\n")
+    }
+}
+
 /// Renders frontend diagnostics against the project's own source map.
 fn render_diagnostics(map: &SourceMap, diagnostics: &[Diagnostic]) -> String {
     diagnostics
@@ -345,7 +493,15 @@ fn analyze_loaded_project(project: LoadedProject) -> Result<AnalyzedProject, Cli
 
 /// `qi check`: frontend only; no bytecode, no execution.
 fn check_current_project() -> Result<String, CliError> {
-    let analyzed = frontend_pass()?;
+    check_loaded_project(load_current_project()?)
+}
+
+fn check_single_file(path: &Path) -> Result<String, CliError> {
+    check_loaded_project(load_single_file(path)?)
+}
+
+fn check_loaded_project(loaded: LoadedProject) -> Result<String, CliError> {
+    let analyzed = analyze_loaded_project(loaded)?;
     let program = &analyzed.program;
     Ok(format!(
         "check ok: {} module(s), {} function(s), entry `main`",
@@ -356,7 +512,22 @@ fn check_current_project() -> Result<String, CliError> {
 
 /// `qi run [--bounded]`: frontend -> shared bytecode -> selected VM mode.
 fn run_current_project(mode: RunMode) -> Result<String, CliError> {
-    let analyzed = frontend_pass()?;
+    run_loaded_project(load_current_project()?, mode)
+}
+
+fn run_single_file(path: &Path, mode: RunMode) -> Result<String, CliError> {
+    run_loaded_project(load_single_file(path)?, mode)
+}
+
+fn run_inline_eval(snippet: &str) -> Result<String, CliError> {
+    let wrapped = wrap_eval_snippet(snippet);
+    let loaded = load_standalone_source("<eval>", wrapped);
+    let out = run_loaded_project(loaded, RunMode::Bounded)?;
+    Ok(out.trim_end_matches(&['\r', '\n'][..]).to_owned())
+}
+
+fn run_loaded_project(loaded: LoadedProject, mode: RunMode) -> Result<String, CliError> {
+    let analyzed = analyze_loaded_project(loaded)?;
     if analyzed.program.schema().is_some() {
         return run_aggregate_project(&analyzed);
     }

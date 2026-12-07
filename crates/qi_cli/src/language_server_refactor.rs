@@ -132,15 +132,31 @@ impl Snapshot {
         let mut sources = Vec::new();
         for (index, file) in files.iter().enumerate() {
             control.observe(1).ok()?;
-            let path = normalize_path(paths.get(&file.name)?);
-            let document = documents.get(&path);
+            let (path, uri, version, editable) = match paths.get(&file.name) {
+                Some(p) => {
+                    let normalized = normalize_path(p);
+                    let document = documents.get(&normalized);
+                    let uri = document
+                        .map(|document| document.uri.clone())
+                        .unwrap_or_else(|| file_uri(&normalized));
+                    let version = document.map(|document| document.version);
+                    let editable = !file.name.starts_with("deps/")
+                        && (normalized.starts_with(&editable_root) || document.is_some());
+                    (normalized, uri, version, editable)
+                }
+                None if file.name.starts_with("deps/qi_std/") => (
+                    PathBuf::from(&file.name),
+                    format!("qi-std:///{}", file.name),
+                    None,
+                    false,
+                ),
+                None => return None,
+            };
             by_path.insert(path.clone(), index);
             sources.push(Source {
-                uri: document
-                    .map(|document| document.uri.clone())
-                    .unwrap_or_else(|| file_uri(&path)),
-                version: document.map(|document| document.version),
-                editable: !file.name.starts_with("deps/") && path.starts_with(&editable_root),
+                uri,
+                version,
+                editable,
                 path,
                 lines: SourcePositions::new(&file.text).lines,
             });

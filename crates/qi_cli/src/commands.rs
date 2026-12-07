@@ -1,15 +1,24 @@
 //! Source-oriented testing, editor diagnostics and instruction inspection.
 
 use std::fs;
+use std::path::Path;
 
 use lyi_diagnostics::{Diagnostic, SourceId, SourceMap};
 use qi_frontend::{analyze_with_source_function_count, lexer, parser, QiSourceFile};
 use serde_json::{json, Value};
 
-use crate::{artifact, project, CliError};
+use crate::{artifact, project, CliError, LoadedProject};
 
 pub(crate) fn run_metrics() -> Result<String, CliError> {
-    let analyzed = crate::frontend_pass()?;
+    run_metrics_loaded(crate::load_current_project()?)
+}
+
+pub(crate) fn run_metrics_file(path: &Path) -> Result<String, CliError> {
+    run_metrics_loaded(crate::load_single_file(path)?)
+}
+
+fn run_metrics_loaded(loaded: LoadedProject) -> Result<String, CliError> {
+    let analyzed = crate::analyze_loaded_project(loaded)?;
     let prepared = artifact::prepare(&analyzed)?;
     let limits = crate::checked_limits();
     let result = crate::execute_checked(&prepared, &limits);
@@ -70,9 +79,20 @@ fn diagnostics_json(map: &SourceMap, diagnostics: &[Diagnostic]) -> Value {
 }
 
 pub(crate) fn check_json() -> Result<String, CliError> {
-    let project = crate::load_current_project().map_err(|error| CliError::Diagnostics {
+    let loaded = crate::load_current_project().map_err(|error| CliError::Diagnostics {
         rendered: json!({"diagnostic_format_version": 1, "ok": false, "diagnostics": [{"severity": "error", "code": "QI0002", "message": error.render(), "labels": []}]}).to_string(),
     })?;
+    check_json_loaded(loaded)
+}
+
+pub(crate) fn check_json_file(path: &Path) -> Result<String, CliError> {
+    let loaded = crate::load_single_file(path).map_err(|error| CliError::Diagnostics {
+        rendered: json!({"diagnostic_format_version": 1, "ok": false, "diagnostics": [{"severity": "error", "code": "QI0002", "message": error.render(), "labels": []}]}).to_string(),
+    })?;
+    check_json_loaded(loaded)
+}
+
+fn check_json_loaded(project: LoadedProject) -> Result<String, CliError> {
     let files: Vec<_> = project
         .sources
         .iter()

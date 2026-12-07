@@ -26,7 +26,42 @@ fn load_project_sources(
     root: &Path,
     documents: &BTreeMap<PathBuf, Arc<Document>>,
 ) -> Result<project::Package, crate::CliError> {
-    let mut package = project::load(root)?;
+    let mut package = match project::load(root) {
+        Ok(package) => package,
+        Err(error) => {
+            // Standalone `.qi` file mode: when there is no `qi.toml` at workspace
+            // root, analyze open documents directly with auto-attached `qi_std`.
+            if !root.join("qi.toml").exists() && !documents.is_empty() {
+                let mut sources = Vec::with_capacity(documents.len());
+                let mut physical_paths = BTreeMap::new();
+                for (index, (path, document)) in documents.iter().enumerate() {
+                    let logical_name = if documents.len() == 1 {
+                        "src/main.qi".to_owned()
+                    } else {
+                        format!("src/standalone_{index}.qi")
+                    };
+                    physical_paths.insert(logical_name.clone(), path.clone());
+                    sources.push(QiSourceFile {
+                        name: logical_name,
+                        text: document.text.clone(),
+                    });
+                }
+                let mut attached = qi_host_sdk::stdlib::attach_qi_std(
+                    &sources,
+                    qi_host_sdk::StdAttachmentMode::Auto,
+                );
+                attached.sort_by(|left, right| left.name.cmp(&right.name));
+                return Ok(project::Package {
+                    name: "standalone".to_owned(),
+                    sources: attached,
+                    own_paths: Vec::new(),
+                    manifests: Vec::new(),
+                    physical_paths,
+                });
+            }
+            return Err(error);
+        }
+    };
     for file in &mut package.sources {
         if let Some(document) = package
             .physical_paths
@@ -723,10 +758,16 @@ impl Server {
             if control.observe(0).is_err() {
                 return false;
             }
-            let Some(path) = paths.get(&file.name) else {
-                continue;
+            let (path, uri) = match paths.get(&file.name) {
+                Some(p) => {
+                    let normalized = normalize_path(p);
+                    (normalized.clone(), file_uri(&normalized))
+                }
+                None if file.name.starts_with("deps/qi_std/") => {
+                    (PathBuf::from(&file.name), format!("qi-std:///{}", file.name))
+                }
+                None => continue,
             };
-            let path = normalize_path(path);
             let id = SourceId::new(index as u32);
             let (tokens, unit) = match syntax_controlled(id, &file.name, &file.text, control) {
                 Ok(syntax) => (Some(syntax.tokens), syntax.unit.ok()),
@@ -754,7 +795,6 @@ impl Server {
             let flat = context.flat;
             self.contexts.insert(path.clone(), context);
             let positions = SourcePositions::new(&file.text);
-            let uri = file_uri(&path);
             for function in unit.functions {
                 if control.observe(0).is_err() {
                     return false;
@@ -1026,7 +1066,8 @@ impl Server {
             return Ok(
                 json!({"capabilities": {"positionEncoding": "utf-16", "textDocumentSync": {"openClose": true, "change": 1},
                 "completionProvider": {"triggerCharacters": ["."]}, "hoverProvider": true, "definitionProvider": true,
-                "referencesProvider": true, "renameProvider": {"prepareProvider": true}},
+                "referencesProvider": true, "renameProvider": {"prepareProvider": true},
+                "documentFormattingProvider": true},
                 "serverInfo": {"name": "qi", "version": env!("CARGO_PKG_VERSION")}}),
             );
         }
@@ -1127,6 +1168,30 @@ impl Server {
                         .map(|symbol| symbol.location.clone())
                         .collect(),
                 ))
+            }
+            "textDocument/formatting" => {
+                let uri = params["textDocument"]["uri"]
+                    .as_str()
+                    .ok_or((-32602, "document URI is required"))?;
+                let path = uri_path(uri).ok_or((-32602, "document URI must be a file URI"))?;
+                let document = self
+                    .documents
+                    .get(&path)
+                    .ok_or((-32602, "document is not open"))?;
+                let formatted = crate::formatter::format_text(&document.text)
+                    .map_err(|_| (-32603, "document contains lexical errors and cannot be formatted"))?;
+                if formatted == document.text {
+                    return Ok(json!([]));
+                }
+                let positions = SourcePositions::new(&document.text);
+                let end = positions.position(document.text.len());
+                Ok(json!([{
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": end,
+                    },
+                    "newText": formatted,
+                }]))
             }
             _ => Err((-32601, "method is not supported")),
         }
@@ -1246,15 +1311,34 @@ const BUILTINS: &[(&str, &str)] = &[
         "assert",
         "assert(condition: Bool) fails when condition is false",
     ),
-    ("List", "List<T>() creates an immutable empty list"),
+    ("List", "List<T>() creates an immutable empty list (or use [a, b, c])"),
     ("list_length", "list_length(values: List<T>) -> Int"),
     (
         "list_append",
         "list_append(values: List<T>, value: T) -> List<T>",
     ),
-    ("list_get", "list_get(values: List<T>, index: Int) -> T"),
+    ("list_get", "list_get(values: List<T>, index: Int) -> T (or values[index])"),
+    ("list_set", "list_set(values: List<T>, index: Int, value: T) -> List<T>"),
+    ("list_remove", "list_remove(values: List<T>, index: Int) -> List<T>"),
+    ("Map", "Map<K, V>() creates an empty map (or use Map { k: v })"),
+    ("map_new", "map_new<K, V>() -> Map<K, V>"),
+    ("map_length", "map_length<K, V>(map: Map<K, V>) -> Int"),
+    ("map_contains", "map_contains<K, V>(map: Map<K, V>, key: K) -> Bool"),
+    ("map_get", "map_get<K, V>(map: Map<K, V>, key: K, fallback: V) -> V"),
+    ("map_put", "map_put<K, V>(map: Map<K, V>, key: K, value: V) -> Map<K, V>"),
+    ("map_remove", "map_remove<K, V>(map: Map<K, V>, key: K) -> Map<K, V>"),
     ("int_to_string", "int_to_string(value: Int) -> String"),
+    ("int_from_string", "int_from_string(value: String) -> ResultInt"),
+    ("int_to_float", "int_to_float(value: Int) -> Float"),
+    ("float_to_int", "float_to_int(value: Float) -> Int"),
+    ("float_to_string", "float_to_string(value: Float) -> String"),
+    ("float_from_string", "float_from_string(value: String) -> ResultFloat"),
     ("string_length", "string_length(value: String) -> Int"),
+    ("string_char_at", "string_char_at(value: String, index: Int) -> Int"),
+    ("string_from_char", "string_from_char(codepoint: Int) -> String"),
+    ("string_contains", "string_contains(haystack: String, needle: String) -> Bool"),
+    ("string_equals", "string_equals(left: String, right: String) -> Bool"),
+    ("string_is_empty", "string_is_empty(value: String) -> Bool"),
     (
         "read_line",
         "read_line() -> String, interactive scalar runtime only",

@@ -64,12 +64,17 @@ Every `tools/call` (including JSON-RPC 2.0 batch arrays) is evaluated fail-close
 
 ---
 
-## Option 3: CLI, Replay, Signed Cartridge & Control Plane (`qi hub`)
+## Option 3: CLI, Instant Playground, Single-File Run, Replay & Control Plane (`qi hub`)
 
 Extract `qi-enterprise-0.4.0-preview-<target>.zip` (or `.tar.gz`), then run:
 
 ```bash
-# 1. Verify the official 6-domain AI security pack against 24 golden & adversarial cases
+# 0. Try Qi in 5 seconds — no project folder or qi.toml needed!
+./bin/qi eval "[10, 20, 30][1] + 22"               # -> 42
+./bin/qi run policies/packs/sql_readonly.qi        # standalone .qi file with auto-attached qi_std
+./bin/qi playground                                # open http://127.0.0.1:8788 in your browser
+
+# 1. Verify the official 6-domain AI security pack against 26 golden & adversarial cases
 ./bin/qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
 
 # 2. Generate Ed25519 keys (or use `qi deps publisher init` for root-signed rotating keys.json)
