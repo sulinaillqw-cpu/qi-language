@@ -15,6 +15,16 @@ use lyi_hir::schema::{RawDeclKind, Schema, SchemaTypeId};
 use lyi_stdlib::{STRING_CHAR_AT_NAME, STRING_FROM_CHAR_NAME, STRING_WITH_CHAR_AT_NAME};
 
 use crate::checked_control::{CheckedControl, CheckedFailure};
+use crate::checked_value::{FAST_TY_COMPLEX, FAST_TY_UNIT};
+use crate::compact_code::{
+    CompactOp, CompactProgram, OP_CALL, OP_COLD, OP_CONST_BOOL, OP_CONST_INT32, OP_CONST_INT64,
+    OP_CONST_STRING, OP_CONSTRUCT_ENUM, OP_CONSTRUCT_STRUCT, OP_DECOMPOSE_VARIANT, OP_INT_ADD,
+    OP_INT_BIT_AND, OP_INT_BIT_OR, OP_INT_BIT_XOR, OP_INT_DIV, OP_INT_EQ, OP_INT_GE, OP_INT_GT,
+    OP_INT_LE, OP_INT_LT, OP_INT_MUL, OP_INT_NE, OP_INT_NEG, OP_INT_SHL, OP_INT_SHR, OP_INT_SUB,
+    OP_JUMP, OP_JUMP_IF_FALSE, OP_LIST_APPEND, OP_LIST_GET, OP_LIST_LENGTH, OP_LOAD_LOCAL,
+    OP_LOAD_PARAM, OP_POP, OP_READ_FIELD, OP_RETURN, OP_RETURN_VALUE, OP_STORE_LOCAL,
+    OP_STRING_CHAR_AT, OP_STRING_EQUALS, OP_STRING_LENGTH, OP_TEST_VARIANT,
+};
 use crate::{
     CheckedExecutionLimits, CheckedExecutionUsage, CheckedRuntimeError, CheckedRuntimeErrorKind,
     CheckedValue, CheckedValueKind, ListPolicy, ListUsage, RuntimeError, ValueContext, ValueError,
@@ -457,10 +467,10 @@ impl Engine<'_, '_, '_, '_, '_> {
             .checked_add(1)
             .ok_or_else(|| overflow(Some(span)))?;
         if total > self.limits.max_operand_slots {
-            return self.control.ensure_operands(total, Some(span));
+            return self.control.ensure_operands_fast(total, Some(span));
         }
         if self.operands.len() == self.operands.capacity() {
-            self.control.reserve(&mut self.operands, 1, Some(span))?;
+            self.control.reserve_fast(&mut self.operands, 1, Some(span))?;
         }
         self.control.charge_work_fast(1, Some(span))
     }
@@ -521,7 +531,7 @@ impl Engine<'_, '_, '_, '_, '_> {
     ) -> Result<(), CheckedFailure> {
         let right = self.float(span)?;
         let left = self.float(span)?;
-        self.control.charge_work(1, Some(span))?;
+        self.control.charge_work_fast(1, Some(span))?;
         let value = calculate(left, right).map_err(|error| {
             CheckedFailure::runtime(RuntimeError::FloatingPoint { error, span })
         })?;
@@ -534,7 +544,7 @@ impl Engine<'_, '_, '_, '_, '_> {
     ) -> Result<(), CheckedFailure> {
         let right = self.float(span)?;
         let left = self.float(span)?;
-        self.control.charge_work(1, Some(span))?;
+        self.control.charge_work_fast(1, Some(span))?;
         self.produce(span, |values| values.boolean(compare(left, right)))
     }
     fn float_text(
@@ -542,8 +552,8 @@ impl Engine<'_, '_, '_, '_, '_> {
         value: lyi_hir::FiniteFloat,
         span: Span,
     ) -> Result<String, CheckedFailure> {
-        self.control.workspace::<u8>(384, Some(span))?;
-        self.control.charge_work(384, Some(span))?;
+        self.control.workspace_fast::<u8>(384, Some(span))?;
+        self.control.charge_work_fast(384, Some(span))?;
         Ok(lyi_stdlib::float_to_string(value))
     }
 
@@ -581,13 +591,15 @@ impl Engine<'_, '_, '_, '_, '_> {
             .map_err(|error| CheckedFailure::value(error, Some(span)))
     }
 
+    #[inline]
     fn text_work(&mut self, bytes: usize, span: Span) -> Result<(), CheckedFailure> {
         self.control
-            .charge_work(to_u64(bytes, Some(span))?, Some(span))
+            .charge_work_fast(to_u64(bytes, Some(span))?, Some(span))
     }
 
+    #[inline]
     fn string_limit(&mut self, bytes: usize, span: Span) -> Result<(), CheckedFailure> {
-        self.control.check_string_len(bytes, Some(span))?;
+        self.control.check_string_len_fast(bytes, Some(span))?;
         if bytes > self.limits.values.max_string_bytes {
             return Err(CheckedFailure::value(
                 ValueError::LimitExceeded {
@@ -602,7 +614,7 @@ impl Engine<'_, '_, '_, '_, '_> {
     fn temporary(&mut self, bytes: usize, span: Span) -> Result<String, CheckedFailure> {
         self.string_limit(bytes, span)?;
         self.text_work(bytes, span)?;
-        self.control.workspace::<u8>(bytes, Some(span))?;
+        self.control.workspace_fast::<u8>(bytes, Some(span))?;
         Ok(String::with_capacity(bytes))
     }
 
@@ -624,7 +636,7 @@ impl Engine<'_, '_, '_, '_, '_> {
     }
 
     fn call(&mut self, target: FunctionId, argc: usize, span: Span) -> Result<(), CheckedFailure> {
-        self.control.charge_work(1, Some(span))?;
+        self.control.charge_work_fast(1, Some(span))?;
         let program = self.program;
         let target_function = program
             .function(target)
@@ -648,7 +660,7 @@ impl Engine<'_, '_, '_, '_, '_> {
             .iter()
             .zip(&signature.parameter_types)
         {
-            self.control.charge_work(1, Some(span))?;
+            self.control.charge_work_fast(1, Some(span))?;
             self.values
                 .validate_type(argument, expected)
                 .map_err(|error| CheckedFailure::value(error, Some(span)))?;
@@ -656,20 +668,20 @@ impl Engine<'_, '_, '_, '_, '_> {
         let depth = sum(self.frames.len(), 1, Some(span))?;
         let own_slots = sum(argc, target_function.local_count, Some(span))?;
         let slots = sum(self.frame_slots, own_slots, Some(span))?;
-        self.control.ensure_frame(depth, slots, Some(span))?;
+        self.control.ensure_frame_fast(depth, slots, Some(span))?;
         let param_base = self.param_storage.len();
         let local_base = self.local_storage.len();
-        self.control.reserve(&mut self.frames, 1, Some(span))?;
+        self.control.reserve_fast(&mut self.frames, 1, Some(span))?;
         self.control
-            .reserve(&mut self.param_storage, argc, Some(span))?;
-        self.control.reserve(
+            .reserve_fast(&mut self.param_storage, argc, Some(span))?;
+        self.control.reserve_fast(
             &mut self.local_storage,
             target_function.local_count,
             Some(span),
         )?;
         let moves = sum(sum(own_slots, argc, Some(span))?, 1, Some(span))?;
         self.control
-            .charge_work(to_u64(moves, Some(span))?, Some(span))?;
+            .charge_work_fast(to_u64(moves, Some(span))?, Some(span))?;
         // Moving an already checked handle is not an unmetered Arc clone.
         self.param_storage.extend(self.operands.drain(start..));
         self.local_storage
@@ -854,16 +866,16 @@ impl Engine<'_, '_, '_, '_, '_> {
         let final_frame = self.frames.len() == 1;
         let moves = sum(sum(own_slots, discarded, Some(span))?, 1, Some(span))?;
         self.control
-            .charge_work(to_u64(moves, Some(span))?, Some(span))?;
+            .charge_work_fast(to_u64(moves, Some(span))?, Some(span))?;
         if value.is_some() && !final_frame {
             let total = sum(base, 1, Some(span))?;
-            self.control.ensure_operands(total, Some(span))?;
+            self.control.ensure_operands_fast(total, Some(span))?;
             if total > self.operands.len() {
                 let additional = total - self.operands.len();
                 self.control
-                    .reserve(&mut self.operands, additional, Some(span))?;
+                    .reserve_fast(&mut self.operands, additional, Some(span))?;
             }
-            self.control.charge_work(1, Some(span))?;
+            self.control.charge_work_fast(1, Some(span))?;
         }
         self.operands.truncate(base);
         self.param_storage.truncate(param_base);
@@ -882,10 +894,10 @@ impl Engine<'_, '_, '_, '_, '_> {
     fn output(&mut self, text: &str, newline: bool, span: Span) -> Result<(), CheckedFailure> {
         let added = sum(text.len(), usize::from(newline), Some(span))?;
         let total = sum(self.stdout.len(), added, Some(span))?;
-        self.control.check_stdout_len(total, Some(span))?;
+        self.control.check_stdout_len_fast(total, Some(span))?;
         self.text_work(added, span)?;
         self.control
-            .reserve_string(&mut self.stdout, added, Some(span))?;
+            .reserve_string_fast(&mut self.stdout, added, Some(span))?;
         self.stdout.push_str(text);
         if newline {
             self.stdout.push('\n');
@@ -1023,6 +1035,21 @@ impl Engine<'_, '_, '_, '_, '_> {
         let position = usize::try_from(index).ok();
         let buffer_address = text.as_ptr() as usize;
         let byte_len = text.len();
+        // O(1) sequential ASCII fast path (exact 4-work cost, zero UTF-8 iterator overhead).
+        if let Some(cursor) = self.char_cursor.as_mut().filter(|cursor| {
+            cursor.buffer_address == buffer_address
+                && cursor.byte_len == byte_len
+                && position == Some(cursor.next_scalar)
+                && cursor.next_byte < byte_len
+        }) {
+            let byte = text.as_bytes()[cursor.next_byte];
+            if byte < 0x80 {
+                self.control.charge_work_fast(4, Some(span))?;
+                cursor.next_scalar += 1;
+                cursor.next_byte += 1;
+                return self.produce(span, |values| values.integer(i64::from(byte)));
+            }
+        }
         let (mut next_scalar, mut next_byte) = self
             .char_cursor
             .as_ref()
@@ -1032,7 +1059,6 @@ impl Engine<'_, '_, '_, '_, '_> {
                     && position.map_or(true, |position| position >= cursor.next_scalar)
             })
             .map_or((0, 0), |cursor| (cursor.next_scalar, cursor.next_byte));
-        // O(1) sequential ASCII fast path (exact 4-work cost, zero UTF-8 iterator overhead).
         if position == Some(next_scalar) && next_byte < byte_len {
             let byte = text.as_bytes()[next_byte];
             if byte < 0x80 {
@@ -1145,7 +1171,7 @@ impl Engine<'_, '_, '_, '_, '_> {
         variant: Option<usize>,
         span: Span,
     ) -> Result<usize, CheckedFailure> {
-        self.control.charge_work(1, Some(span))?;
+        self.control.charge_work_fast(1, Some(span))?;
         let declaration = self
             .program
             .schema()
@@ -1183,12 +1209,12 @@ impl Engine<'_, '_, '_, '_, '_> {
             return Err(invalid(Some(span)));
         }
         let total = sum(start, 1, Some(span))?;
-        self.control.ensure_operands(total, Some(span))?;
+        self.control.ensure_operands_fast(total, Some(span))?;
         if count == 0 {
-            self.control.reserve(&mut self.operands, 1, Some(span))?;
+            self.control.reserve_fast(&mut self.operands, 1, Some(span))?;
         }
         self.control
-            .charge_work(to_u64(sum(count, 1, Some(span))?, Some(span))?, Some(span))?;
+            .charge_work_fast(to_u64(sum(count, 1, Some(span))?, Some(span))?, Some(span))?;
         // The value context charges member validation and owned reference copies.
         // VM capacity and all slot moves are prepaid before that construction.
         let members = &self.operands[start..];
@@ -1208,7 +1234,7 @@ impl Engine<'_, '_, '_, '_, '_> {
         ty: &SchemaTypeId,
         span: Span,
     ) -> Result<(), CheckedFailure> {
-        self.control.charge_work(1, Some(span))?;
+        self.control.charge_work_fast(1, Some(span))?;
         if value.nominal_type() != Some(ty) {
             return Err(invalid(Some(span)));
         }
@@ -1228,16 +1254,16 @@ impl Engine<'_, '_, '_, '_, '_> {
             .values
             .variant(&value)
             .map_err(|error| CheckedFailure::value(error, Some(span)))?;
-        self.control.charge_work(1, Some(span))?;
+        self.control.charge_work_fast(1, Some(span))?;
         if actual != variant {
             return Err(invalid(Some(span)));
         }
         let total = sum(self.operands.len(), count, Some(span))?;
-        self.control.ensure_operands(total, Some(span))?;
+        self.control.ensure_operands_fast(total, Some(span))?;
         self.control
-            .reserve(&mut self.operands, count, Some(span))?;
+            .reserve_fast(&mut self.operands, count, Some(span))?;
         self.control
-            .charge_work(to_u64(count, Some(span))?, Some(span))?;
+            .charge_work_fast(to_u64(count, Some(span))?, Some(span))?;
         // Validate the full parent first, then precheck the complete immutable
         // payload batch. No child handle is copied before all copies fit.
         let count = to_u64(count, Some(span))?;
@@ -1276,9 +1302,1263 @@ impl Engine<'_, '_, '_, '_, '_> {
         Ok(())
     }
 
+    fn construct_aggregate_counted(
+        &mut self,
+        ty: &SchemaTypeId,
+        variant: Option<usize>,
+        count: usize,
+        span: Span,
+    ) -> Result<(), CheckedFailure> {
+        self.control.charge_work_fast(1, Some(span))?;
+        let start = self
+            .operands
+            .len()
+            .checked_sub(count)
+            .ok_or_else(|| invalid(Some(span)))?;
+        let base = self
+            .frames
+            .last()
+            .ok_or_else(|| invalid(Some(span)))?
+            .stack_base;
+        if start < base {
+            return Err(invalid(Some(span)));
+        }
+        let total = sum(start, 1, Some(span))?;
+        self.control.ensure_operands_fast(total, Some(span))?;
+        if count == 0 {
+            self.control.reserve_fast(&mut self.operands, 1, Some(span))?;
+        }
+        self.control
+            .charge_work_fast(to_u64(sum(count, 1, Some(span))?, Some(span))?, Some(span))?;
+        let members = &self.operands[start..];
+        let value = match variant {
+            Some(index) => self.values.enumeration(ty, index, members),
+            None => self.values.structure(ty, members),
+        }
+        .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+        self.operands.truncate(start);
+        self.push_ready(value);
+        Ok(())
+    }
+
+    fn decompose_counted(
+        &mut self,
+        ty: &SchemaTypeId,
+        variant: usize,
+        count: usize,
+        span: Span,
+    ) -> Result<(), CheckedFailure> {
+        self.control.charge_work_fast(1, Some(span))?;
+        let value = self.pop(span)?;
+        self.nominal(&value, ty, span)?;
+        let actual = self
+            .values
+            .variant(&value)
+            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+        self.control.charge_work_fast(1, Some(span))?;
+        if actual != variant {
+            return Err(invalid(Some(span)));
+        }
+        let total = sum(self.operands.len(), count, Some(span))?;
+        self.control.ensure_operands_fast(total, Some(span))?;
+        self.control
+            .reserve_fast(&mut self.operands, count, Some(span))?;
+        self.control
+            .charge_work_fast(to_u64(count, Some(span))?, Some(span))?;
+        let count = to_u64(count, Some(span))?;
+        let usage = self.values.usage();
+        let references = usage
+            .reference_copies
+            .checked_add(count)
+            .ok_or_else(|| overflow(Some(span)))?;
+        if references > self.limits.values.max_reference_copies {
+            return Err(CheckedFailure::value(
+                ValueError::LimitExceeded {
+                    kind: ValueLimitKind::ReferenceCopies,
+                },
+                Some(span),
+            ));
+        }
+        let work = count
+            .checked_mul(6)
+            .and_then(|n| usage.work.checked_add(n))
+            .ok_or_else(|| overflow(Some(span)))?;
+        if work > self.limits.values.max_work {
+            return Err(CheckedFailure::value(
+                ValueError::LimitExceeded {
+                    kind: ValueLimitKind::Work,
+                },
+                Some(span),
+            ));
+        }
+        for index in 0..count as usize {
+            let child = self
+                .values
+                .payload(&value, index)
+                .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+            self.push_ready(child);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn span_at(&self, fn_idx: usize, pc: usize) -> Span {
+        self.program
+            .functions
+            .get(fn_idx)
+            .and_then(|f| f.instructions.get(pc).map(Instruction::span).or(Some(f.span)))
+            .unwrap_or_else(|| Span::empty(lyi_diagnostics::SourceId::new(0), 0))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn error_at(&self, fn_idx: usize, pc: usize, kind: CheckedRuntimeErrorKind) -> CheckedFailure {
+        CheckedFailure::new(kind, Some(self.span_at(fn_idx, pc)))
+    }
+
     fn execute(&mut self) -> Result<(String, Option<CheckedValue>), CheckedFailure> {
+        if self.observer.is_some() {
+            return self.execute_observer();
+        }
+        let compact = crate::compact_code::get_or_compile(self.verified);
+        self.execute_compact(&compact)
+    }
+
+    /// Compact 8-byte instruction-stream hot loop (VM-1 + VM-2).
+    /// Batches up to 32 guaranteed-safe hot instructions in CPU registers before
+    /// flushing to `CheckedControl`/`ValueContext`, checks cancellation/deadline
+    /// on instruction #1 and every <=32 instructions, and falls back to exact
+    /// step-by-step execution whenever within 20 units of any resource ceiling.
+    fn execute_compact(
+        &mut self,
+        compact: &CompactProgram,
+    ) -> Result<(String, Option<CheckedValue>), CheckedFailure> {
+        let top = self.frames.last().ok_or_else(|| invalid(None))?;
+        let mut cur_fn_idx = top.function.index();
+        let mut pc = top.pc;
+        let mut stack_base = top.stack_base;
+        let mut param_base = top.param_base;
+        let mut local_base = top.local_base;
+        let mut cur_fn = compact
+            .functions
+            .get(cur_fn_idx)
+            .ok_or_else(|| invalid(None))?;
+        let mut ops: &[CompactOp] = &cur_fn.ops;
+
+        // Register-resident batch accounting state (VM-1).
+        let mut fast_rem: u32 = 0;
+        let mut cancel_rem: u32 = 0;
+        let mut p_instr: u64 = 0;
+        let mut p_vm_work: u64 = 0;
+        let mut p_val_work: u64 = 0;
+        let mut p_nodes: u64 = 0;
+        let mut p_refs: u64 = 0;
+
+        macro_rules! flush_batch {
+            () => {{
+                if p_instr != 0 {
+                    self.control.commit_fast_batch(p_instr, p_vm_work);
+                    self.values.commit_fast_batch(p_val_work, p_nodes, p_refs);
+                    cancel_rem = cancel_rem.saturating_sub(p_instr as u32);
+                    p_instr = 0;
+                    p_vm_work = 0;
+                    p_val_work = 0;
+                    p_nodes = 0;
+                    p_refs = 0;
+                }
+            }};
+        }
+
+        macro_rules! begin_slow_op {
+            ($instr_pc:expr) => {{
+                let _ = $instr_pc;
+                p_instr += 1;
+                p_vm_work += 1;
+                flush_batch!();
+                fast_rem = 0;
+            }};
+        }
+
+        macro_rules! reload_frame {
+            () => {{
+                let top = self.frames.last().ok_or_else(|| invalid(None))?;
+                cur_fn_idx = top.function.index();
+                pc = top.pc;
+                stack_base = top.stack_base;
+                param_base = top.param_base;
+                local_base = top.local_base;
+                cur_fn = compact
+                    .functions
+                    .get(cur_fn_idx)
+                    .ok_or_else(|| invalid(None))?;
+                ops = &cur_fn.ops;
+            }};
+        }
+
+        macro_rules! fast_int_arith {
+            ($instr_pc:expr, $op_str:expr, $calc:expr) => {{
+                let op_len = self.operands.len();
+                if op_len >= stack_base + 2 {
+                    if let (Some(l), Some(r)) = (
+                        self.operands[op_len - 2].peek_int(),
+                        self.operands[op_len - 1].peek_int(),
+                    ) {
+                        if let Some(res) = ($calc)(l, r) {
+                            fast_rem -= 1;
+                            p_instr += 1;
+                            p_vm_work += 5;
+                            p_val_work += 10;
+                            p_nodes += 1;
+                            self.operands.pop();
+                            self.operands[op_len - 2].set_int_in_place(res);
+                            continue;
+                        }
+                    }
+                }
+                begin_slow_op!($instr_pc);
+                let span = self.span_at(cur_fn_idx, $instr_pc);
+                self.arithmetic($op_str, span, $calc)?;
+            }};
+        }
+
+        macro_rules! fast_int_bit {
+            ($instr_pc:expr, $calc:expr) => {{
+                let op_len = self.operands.len();
+                if op_len >= stack_base + 2 {
+                    if let (Some(l), Some(r)) = (
+                        self.operands[op_len - 2].peek_int(),
+                        self.operands[op_len - 1].peek_int(),
+                    ) {
+                        fast_rem -= 1;
+                        p_instr += 1;
+                        p_vm_work += 5;
+                        p_val_work += 10;
+                        p_nodes += 1;
+                        self.operands.pop();
+                        self.operands[op_len - 2].set_int_in_place(($calc)(l, r));
+                        continue;
+                    }
+                }
+                begin_slow_op!($instr_pc);
+                let span = self.span_at(cur_fn_idx, $instr_pc);
+                let (left, right) = self.integers(span)?;
+                self.control.charge_work_fast(1, Some(span))?;
+                let res = ($calc)(left, right);
+                self.produce(span, |values| values.integer(res))?;
+            }};
+        }
+
+        macro_rules! fast_int_shift {
+            ($instr_pc:expr, $op_str:expr, $calc:expr) => {{
+                let op_len = self.operands.len();
+                if op_len >= stack_base + 2 {
+                    if let (Some(l), Some(r)) = (
+                        self.operands[op_len - 2].peek_int(),
+                        self.operands[op_len - 1].peek_int(),
+                    ) {
+                        if (0..64).contains(&r) {
+                            fast_rem -= 1;
+                            p_instr += 1;
+                            p_vm_work += 5;
+                            p_val_work += 10;
+                            p_nodes += 1;
+                            self.operands.pop();
+                            self.operands[op_len - 2].set_int_in_place(($calc)(l, r as u32));
+                            continue;
+                        }
+                    }
+                }
+                begin_slow_op!($instr_pc);
+                let span = self.span_at(cur_fn_idx, $instr_pc);
+                self.shift($op_str, span, $calc)?;
+            }};
+        }
+
+        macro_rules! fast_int_cmp {
+            ($instr_pc:expr, $cmp:expr) => {{
+                let op_len = self.operands.len();
+                if op_len >= stack_base + 2 {
+                    if let (Some(l), Some(r)) = (
+                        self.operands[op_len - 2].peek_int(),
+                        self.operands[op_len - 1].peek_int(),
+                    ) {
+                        fast_rem -= 1;
+                        p_instr += 1;
+                        p_vm_work += 5;
+                        p_val_work += 10;
+                        p_nodes += 1;
+                        self.operands.pop();
+                        self.operands[op_len - 2] = CheckedValue::from_bool_metered(($cmp)(l, r));
+                        continue;
+                    }
+                }
+                begin_slow_op!($instr_pc);
+                let span = self.span_at(cur_fn_idx, $instr_pc);
+                self.compare(span, $cmp)?;
+            }};
+        }
+
+        loop {
+            let Some(&op) = ops.get(pc) else {
+                if p_instr != 0 {
+                    self.control.commit_fast_batch(p_instr, p_vm_work);
+                    self.values.commit_fast_batch(p_val_work, p_nodes, p_refs);
+                }
+                return Err(invalid(Some(cur_fn.span)));
+            };
+            let instr_pc = pc;
+            if fast_rem == 0 {
+                flush_batch!();
+                if cancel_rem == 0 {
+                    if let Err(kind) = self.control.checkpoint_window() {
+                        return Err(self.error_at(cur_fn_idx, instr_pc, kind));
+                    }
+                    cancel_rem = 32;
+                }
+                let safe = self
+                    .control
+                    .fast_window_headroom()
+                    .min(self.values.fast_window_headroom())
+                    .min(cancel_rem as u64) as u32;
+                if safe == 0 {
+                    // Within 20 units of a resource ceiling: execute one exact step.
+                    if let Err(kind) = self.control.before_instruction_hot() {
+                        return Err(self.error_at(cur_fn_idx, instr_pc, kind));
+                    }
+                    cancel_rem = cancel_rem.saturating_sub(1);
+                    pc += 1;
+                    self.frames.last_mut().unwrap().pc = pc;
+                    if let Some(ret) = self.exec_cold_op(cur_fn_idx, instr_pc)? {
+                        return Ok((std::mem::take(&mut self.stdout), ret));
+                    }
+                    reload_frame!();
+                    continue;
+                }
+                fast_rem = safe;
+            }
+            pc += 1;
+
+            match op.op {
+                OP_CONST_INT32 => {
+                    let val = (op.b as i32) as i64;
+                    let op_len = self.operands.len();
+                    if op_len < self.operands.capacity() && op_len < self.limits.max_operand_slots {
+                        fast_rem -= 1;
+                        p_instr += 1;
+                        p_vm_work += 2;
+                        p_val_work += 4;
+                        p_nodes += 1;
+                        self.operands.push(CheckedValue::from_int_metered(val));
+                        self.control.record_operands(op_len + 1);
+                    } else {
+                        begin_slow_op!(instr_pc);
+                        let span = self.span_at(cur_fn_idx, instr_pc);
+                        self.produce(span, |values| values.integer(val))?;
+                    }
+                }
+                OP_CONST_INT64 => {
+                    let val = compact.const_ints[op.b as usize];
+                    let op_len = self.operands.len();
+                    if op_len < self.operands.capacity() && op_len < self.limits.max_operand_slots {
+                        fast_rem -= 1;
+                        p_instr += 1;
+                        p_vm_work += 2;
+                        p_val_work += 4;
+                        p_nodes += 1;
+                        self.operands.push(CheckedValue::from_int_metered(val));
+                        self.control.record_operands(op_len + 1);
+                    } else {
+                        begin_slow_op!(instr_pc);
+                        let span = self.span_at(cur_fn_idx, instr_pc);
+                        self.produce(span, |values| values.integer(val))?;
+                    }
+                }
+                OP_CONST_BOOL => {
+                    let val = op.aux != 0;
+                    let op_len = self.operands.len();
+                    if op_len < self.operands.capacity() && op_len < self.limits.max_operand_slots {
+                        fast_rem -= 1;
+                        p_instr += 1;
+                        p_vm_work += 2;
+                        p_val_work += 4;
+                        p_nodes += 1;
+                        self.operands.push(CheckedValue::from_bool_metered(val));
+                        self.control.record_operands(op_len + 1);
+                    } else {
+                        begin_slow_op!(instr_pc);
+                        let span = self.span_at(cur_fn_idx, instr_pc);
+                        self.produce(span, |values| values.boolean(val))?;
+                    }
+                }
+                OP_LOAD_PARAM => {
+                    let idx = op.b as usize;
+                    let op_len = self.operands.len();
+                    if op_len < self.operands.capacity()
+                        && op_len < self.limits.max_operand_slots
+                        && idx < cur_fn.arity
+                    {
+                        let slot = &self.param_storage[param_base + idx];
+                        if let Some(v) = slot.peek_int() {
+                            fast_rem -= 1;
+                            p_instr += 1;
+                            p_vm_work += 3;
+                            p_val_work += 4;
+                            p_refs += 1;
+                            self.operands.push(CheckedValue::from_int_metered(v));
+                            self.control.record_operands(op_len + 1);
+                            continue;
+                        }
+                        if slot.is_inline_scalar() {
+                            fast_rem -= 1;
+                            p_instr += 1;
+                            p_vm_work += 3;
+                            p_val_work += 4;
+                            p_refs += 1;
+                            let copied = slot.clone();
+                            self.operands.push(copied);
+                            self.control.record_operands(op_len + 1);
+                            continue;
+                        }
+                        if let Some(s) = slot.peek_str() {
+                            if self.values.string_within_limits(s.len()) {
+                                fast_rem -= 1;
+                                p_instr += 1;
+                                p_vm_work += 3;
+                                p_val_work += 4;
+                                p_refs += 1;
+                                let copied = slot.clone();
+                                self.operands.push(copied);
+                                self.control.record_operands(op_len + 1);
+                                continue;
+                            }
+                        }
+                        if self.values.can_copy_aggregate_in_window(slot) {
+                            fast_rem -= 1;
+                            p_instr += 1;
+                            p_vm_work += 3;
+                            p_val_work += 4;
+                            p_refs += 1;
+                            let copied = slot.clone();
+                            self.operands.push(copied);
+                            self.control.record_operands(op_len + 1);
+                            continue;
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    let span = self.span_at(cur_fn_idx, instr_pc);
+                    self.control.charge_work_fast(1, Some(span))?;
+                    self.prepare_push(span)?;
+                    if idx >= cur_fn.arity {
+                        return Err(invalid(Some(span)));
+                    }
+                    let copy = self
+                        .values
+                        .copy(&self.param_storage[param_base + idx])
+                        .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                    self.push_ready(copy);
+                }
+                OP_LOAD_LOCAL => {
+                    let idx = op.b as usize;
+                    let op_len = self.operands.len();
+                    if op_len < self.operands.capacity()
+                        && op_len < self.limits.max_operand_slots
+                        && idx < cur_fn.local_count
+                    {
+                        if let Some(slot) = self.local_storage[local_base + idx].as_ref() {
+                            if let Some(v) = slot.peek_int() {
+                                fast_rem -= 1;
+                                p_instr += 1;
+                                p_vm_work += 3;
+                                p_val_work += 4;
+                                p_refs += 1;
+                                self.operands.push(CheckedValue::from_int_metered(v));
+                                self.control.record_operands(op_len + 1);
+                                continue;
+                            }
+                            if slot.is_inline_scalar() {
+                                fast_rem -= 1;
+                                p_instr += 1;
+                                p_vm_work += 3;
+                                p_val_work += 4;
+                                p_refs += 1;
+                                let copied = slot.clone();
+                                self.operands.push(copied);
+                                self.control.record_operands(op_len + 1);
+                                continue;
+                            }
+                            if let Some(s) = slot.peek_str() {
+                                if self.values.string_within_limits(s.len()) {
+                                    fast_rem -= 1;
+                                    p_instr += 1;
+                                    p_vm_work += 3;
+                                    p_val_work += 4;
+                                    p_refs += 1;
+                                    let copied = slot.clone();
+                                    self.operands.push(copied);
+                                    self.control.record_operands(op_len + 1);
+                                    continue;
+                                }
+                            }
+                            if self.values.can_copy_aggregate_in_window(slot) {
+                                fast_rem -= 1;
+                                p_instr += 1;
+                                p_vm_work += 3;
+                                p_val_work += 4;
+                                p_refs += 1;
+                                let copied = slot.clone();
+                                self.operands.push(copied);
+                                self.control.record_operands(op_len + 1);
+                                continue;
+                            }
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    let span = self.span_at(cur_fn_idx, instr_pc);
+                    self.control.charge_work_fast(1, Some(span))?;
+                    self.prepare_push(span)?;
+                    if idx >= cur_fn.local_count {
+                        return Err(invalid(Some(span)));
+                    }
+                    let value = self.local_storage[local_base + idx]
+                        .as_ref()
+                        .ok_or_else(|| invalid(Some(span)))?;
+                    let copy = self
+                        .values
+                        .copy(value)
+                        .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                    self.push_ready(copy);
+                }
+                OP_STORE_LOCAL => {
+                    let idx = op.b as usize;
+                    let fast_ty = op.aux;
+                    let op_len = self.operands.len();
+                    if fast_ty != FAST_TY_COMPLEX && op_len > stack_base && idx < cur_fn.local_count
+                    {
+                        let top_val = &self.operands[op_len - 1];
+                        if fast_ty == crate::checked_value::FAST_TY_INT {
+                            if let Some(v) = top_val.peek_int() {
+                                fast_rem -= 1;
+                                p_instr += 1;
+                                p_vm_work += 3;
+                                p_val_work += 3;
+                                self.operands.pop();
+                                match &mut self.local_storage[local_base + idx] {
+                                    Some(existing) => existing.set_int_in_place(v),
+                                    slot @ None => *slot = Some(CheckedValue::from_int_metered(v)),
+                                }
+                                continue;
+                            }
+                        } else if fast_ty == crate::checked_value::FAST_TY_BOOL {
+                            if let Some(b) = top_val.peek_bool() {
+                                fast_rem -= 1;
+                                p_instr += 1;
+                                p_vm_work += 3;
+                                p_val_work += 3;
+                                self.operands.pop();
+                                match &mut self.local_storage[local_base + idx] {
+                                    Some(existing) => existing.set_bool_in_place(b),
+                                    slot @ None => *slot = Some(CheckedValue::from_bool_metered(b)),
+                                }
+                                continue;
+                            }
+                        } else if top_val.matches_inline_fast_type(fast_ty)
+                            || (fast_ty == crate::checked_value::FAST_TY_STRING
+                                && top_val
+                                    .peek_str()
+                                    .is_some_and(|s| self.values.string_within_limits(s.len())))
+                        {
+                            fast_rem -= 1;
+                            p_instr += 1;
+                            p_vm_work += 3;
+                            p_val_work += 3;
+                            let value = self.operands.pop().unwrap();
+                            self.local_storage[local_base + idx] = Some(value);
+                            continue;
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    let span = self.span_at(cur_fn_idx, instr_pc);
+                    let expected =
+                        signature(self.program, FunctionId::new(cur_fn_idx as u32), Some(span))?
+                            .local_types
+                            .get(idx)
+                            .ok_or_else(|| invalid(Some(span)))?;
+                    let value = self.pop(span)?;
+                    self.values
+                        .validate_type(&value, expected)
+                        .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                    self.control.charge_work_fast(1, Some(span))?;
+                    if idx >= cur_fn.local_count {
+                        return Err(invalid(Some(span)));
+                    }
+                    self.local_storage[local_base + idx] = Some(value);
+                }
+                OP_POP => {
+                    if self.operands.len() > stack_base {
+                        fast_rem -= 1;
+                        p_instr += 1;
+                        p_vm_work += 2;
+                        self.operands.pop();
+                    } else {
+                        begin_slow_op!(instr_pc);
+                        let span = self.span_at(cur_fn_idx, instr_pc);
+                        self.pop(span)?;
+                    }
+                }
+                OP_INT_ADD => fast_int_arith!(instr_pc, "+", i64::checked_add),
+                OP_INT_SUB => fast_int_arith!(instr_pc, "-", i64::checked_sub),
+                OP_INT_MUL => fast_int_arith!(instr_pc, "*", i64::checked_mul),
+                OP_INT_DIV => fast_int_arith!(instr_pc, "/", i64::checked_div),
+                OP_INT_NEG => {
+                    let op_len = self.operands.len();
+                    if op_len > stack_base {
+                        if let Some(v) = self.operands[op_len - 1].peek_int() {
+                            if let Some(neg) = v.checked_neg() {
+                                fast_rem -= 1;
+                                p_instr += 1;
+                                p_vm_work += 4;
+                                p_val_work += 7;
+                                p_nodes += 1;
+                                self.operands[op_len - 1].set_int_in_place(neg);
+                                continue;
+                            }
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    let span = self.span_at(cur_fn_idx, instr_pc);
+                    let value = self.integer(span)?;
+                    self.control.charge_work_fast(1, Some(span))?;
+                    let negated = value.checked_neg().ok_or_else(|| {
+                        CheckedFailure::runtime(RuntimeError::IntegerArithmetic {
+                            operation: "unary -",
+                            reason: "overflow",
+                            span,
+                        })
+                    })?;
+                    self.produce(span, |values| values.integer(negated))?;
+                }
+                OP_INT_BIT_AND => fast_int_bit!(instr_pc, |l: i64, r: i64| l & r),
+                OP_INT_BIT_OR => fast_int_bit!(instr_pc, |l: i64, r: i64| l | r),
+                OP_INT_BIT_XOR => fast_int_bit!(instr_pc, |l: i64, r: i64| l ^ r),
+                OP_INT_SHL => {
+                    fast_int_shift!(instr_pc, "<<", |l: i64, s: u32| ((l as u64) << s) as i64)
+                }
+                OP_INT_SHR => fast_int_shift!(instr_pc, ">>", |l: i64, s: u32| l >> s),
+                OP_INT_LT => fast_int_cmp!(instr_pc, |l: i64, r: i64| l < r),
+                OP_INT_LE => fast_int_cmp!(instr_pc, |l: i64, r: i64| l <= r),
+                OP_INT_GT => fast_int_cmp!(instr_pc, |l: i64, r: i64| l > r),
+                OP_INT_GE => fast_int_cmp!(instr_pc, |l: i64, r: i64| l >= r),
+                OP_INT_EQ => fast_int_cmp!(instr_pc, |l: i64, r: i64| l == r),
+                OP_INT_NE => fast_int_cmp!(instr_pc, |l: i64, r: i64| l != r),
+                OP_JUMP => {
+                    fast_rem -= 1;
+                    p_instr += 1;
+                    p_vm_work += 2;
+                    pc = op.b as usize;
+                }
+                OP_JUMP_IF_FALSE => {
+                    let op_len = self.operands.len();
+                    if op_len > stack_base {
+                        if let Some(cond) = self.operands[op_len - 1].peek_bool() {
+                            fast_rem -= 1;
+                            p_instr += 1;
+                            p_vm_work += if cond { 2 } else { 3 };
+                            p_val_work += 3;
+                            self.operands.pop();
+                            if !cond {
+                                pc = op.b as usize;
+                            }
+                            continue;
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    let span = self.span_at(cur_fn_idx, instr_pc);
+                    if !self.boolean(span)? {
+                        self.control.charge_work_fast(1, Some(span))?;
+                        pc = op.b as usize;
+                    }
+                }
+                OP_CALL => {
+                    let target_idx = op.b as usize;
+                    let argc = op.a as usize;
+                    if let Some(callee) = compact.functions.get(target_idx) {
+                        let local_count = callee.local_count;
+                        let depth = self.frames.len() + 1;
+                        let own_slots = argc + local_count;
+                        let next_slots = self.frame_slots + own_slots;
+                        let vm_total = (3 * argc + local_count + 3) as u64;
+                        let val_total = (3 * argc) as u64;
+                        let op_len = self.operands.len();
+                        if callee.all_fast_params
+                            && argc == callee.arity
+                            && vm_total <= 20
+                            && val_total <= 12
+                            && op_len >= stack_base + argc
+                            && depth <= self.limits.max_call_depth
+                            && next_slots <= self.limits.max_frame_slots
+                            && self.frames.len() < self.frames.capacity()
+                            && self.param_storage.len() + argc <= self.param_storage.capacity()
+                            && self.local_storage.len() + local_count
+                                <= self.local_storage.capacity()
+                        {
+                            let start = op_len - argc;
+                            let mut args_ok = true;
+                            for (val, &ft) in self.operands[start..]
+                                .iter()
+                                .zip(callee.param_fast_types.iter())
+                            {
+                                let ok = if ft == crate::checked_value::FAST_TY_STRING {
+                                    val.peek_str()
+                                        .is_some_and(|s| self.values.string_within_limits(s.len()))
+                                } else {
+                                    val.matches_inline_fast_type(ft)
+                                };
+                                if !ok {
+                                    args_ok = false;
+                                    break;
+                                }
+                            }
+                            if args_ok {
+                                fast_rem -= 1;
+                                p_instr += 1;
+                                p_vm_work += vm_total;
+                                p_val_work += val_total;
+                                self.frames.last_mut().unwrap().pc = pc;
+                                let new_param_base = self.param_storage.len();
+                                match argc {
+                                    0 => {}
+                                    1 => {
+                                        let a0 = self.operands.pop().unwrap();
+                                        self.param_storage.push(a0);
+                                    }
+                                    2 => {
+                                        let a1 = self.operands.pop().unwrap();
+                                        let a0 = self.operands.pop().unwrap();
+                                        self.param_storage.push(a0);
+                                        self.param_storage.push(a1);
+                                    }
+                                    3 => {
+                                        let a2 = self.operands.pop().unwrap();
+                                        let a1 = self.operands.pop().unwrap();
+                                        let a0 = self.operands.pop().unwrap();
+                                        self.param_storage.push(a0);
+                                        self.param_storage.push(a1);
+                                        self.param_storage.push(a2);
+                                    }
+                                    _ => {
+                                        self.param_storage.extend(self.operands.drain(start..));
+                                    }
+                                }
+                                let new_local_base = self.local_storage.len();
+                                if local_count > 0 {
+                                    self.local_storage.resize(new_local_base + local_count, None);
+                                }
+                                self.frames.push(Frame {
+                                    function: FunctionId::new(op.b),
+                                    pc: 0,
+                                    stack_base: start,
+                                    param_base: new_param_base,
+                                    param_len: argc,
+                                    local_base: new_local_base,
+                                    local_len: local_count,
+                                });
+                                self.frame_slots = next_slots;
+                                self.control.record_frame(depth, next_slots);
+                                cur_fn_idx = target_idx;
+                                cur_fn = callee;
+                                ops = &cur_fn.ops;
+                                pc = 0;
+                                stack_base = start;
+                                param_base = new_param_base;
+                                local_base = new_local_base;
+                                continue;
+                            }
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    self.frames.last_mut().unwrap().pc = pc;
+                    let span = self.span_at(cur_fn_idx, instr_pc);
+                    self.call(FunctionId::new(op.b), argc, span)?;
+                    reload_frame!();
+                }
+                OP_RETURN => {
+                    let own_slots = cur_fn.arity + cur_fn.local_count;
+                    if self.frames.len() > 1
+                        && cur_fn.return_fast_type == FAST_TY_UNIT
+                        && own_slots <= 18
+                        && self.operands.len() == stack_base
+                    {
+                        fast_rem -= 1;
+                        p_instr += 1;
+                        p_vm_work += (own_slots + 2) as u64;
+                        if cur_fn.arity > 0 {
+                            self.param_storage.truncate(param_base);
+                        }
+                        if cur_fn.local_count > 0 {
+                            self.local_storage.truncate(local_base);
+                        }
+                        self.frames.pop();
+                        self.frame_slots -= own_slots;
+                        reload_frame!();
+                        continue;
+                    }
+                    begin_slow_op!(instr_pc);
+                    self.frames.last_mut().unwrap().pc = pc;
+                    let span = self.span_at(cur_fn_idx, instr_pc);
+                    if self.operands.len() != stack_base {
+                        return Err(invalid(Some(span)));
+                    }
+                    if let Some(value) = self.finish(None, span)? {
+                        return Ok((std::mem::take(&mut self.stdout), value));
+                    }
+                    reload_frame!();
+                }
+                OP_RETURN_VALUE => {
+                    let own_slots = cur_fn.arity + cur_fn.local_count;
+                    if self.frames.len() > 1
+                        && cur_fn.return_fast_type != FAST_TY_COMPLEX
+                        && cur_fn.return_fast_type != FAST_TY_UNIT
+                        && own_slots <= 16
+                        && self.operands.len() == stack_base + 1
+                        && stack_base + 1 <= self.limits.max_operand_slots
+                    {
+                        let ret_ref = &self.operands[stack_base];
+                        let ok = if cur_fn.return_fast_type == crate::checked_value::FAST_TY_STRING
+                        {
+                            ret_ref
+                                .peek_str()
+                                .is_some_and(|s| self.values.string_within_limits(s.len()))
+                        } else {
+                            ret_ref.matches_inline_fast_type(cur_fn.return_fast_type)
+                        };
+                        if ok {
+                            fast_rem -= 1;
+                            p_instr += 1;
+                            p_vm_work += (own_slots + 4) as u64;
+                            p_val_work += 3;
+                            self.control.record_operands(stack_base + 1);
+                            if cur_fn.arity == 1 {
+                                self.param_storage.pop();
+                            } else if cur_fn.arity > 1 {
+                                self.param_storage.truncate(param_base);
+                            }
+                            if cur_fn.local_count > 0 {
+                                self.local_storage.truncate(local_base);
+                            }
+                            self.frames.pop();
+                            self.frame_slots -= own_slots;
+                            reload_frame!();
+                            continue;
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    self.frames.last_mut().unwrap().pc = pc;
+                    let span = self.span_at(cur_fn_idx, instr_pc);
+                    let value = self.pop(span)?;
+                    if self.operands.len() != stack_base {
+                        return Err(invalid(Some(span)));
+                    }
+                    if let Some(value) = self.finish(Some(value), span)? {
+                        return Ok((std::mem::take(&mut self.stdout), value));
+                    }
+                    reload_frame!();
+                }
+                OP_CONST_STRING | OP_STRING_EQUALS..=OP_LIST_APPEND => {
+                    // Already passed fast_rem >= 1 (instructions + 1 <= max_instructions,
+                    // work + 1 <= max_work, within cancel_rem window): commit 1 instr and
+                    // run medium op without re-checking cancellation!
+                    p_instr += 1;
+                    p_vm_work += 1;
+                    flush_batch!();
+                    fast_rem = 0;
+                    self.frames.last_mut().unwrap().pc = pc;
+                    self.exec_medium_op(compact, cur_fn_idx, instr_pc, op, stack_base)?;
+                }
+                OP_COLD | _ => {
+                    p_instr += 1;
+                    p_vm_work += 1;
+                    flush_batch!();
+                    fast_rem = 0;
+                    self.frames.last_mut().unwrap().pc = pc;
+                    if let Some(ret) = self.exec_cold_op(cur_fn_idx, instr_pc)? {
+                        return Ok((std::mem::take(&mut self.stdout), ret));
+                    }
+                    reload_frame!();
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn exec_medium_op(
+        &mut self,
+        compact: &CompactProgram,
+        cur_fn_idx: usize,
+        instr_pc: usize,
+        op: CompactOp,
+        stack_base: usize,
+    ) -> Result<(), CheckedFailure> {
+        match op.op {
+            OP_CONST_STRING => {
+                let text = &compact.const_strings[op.b as usize];
+                let bytes = text.len();
+                let op_len = self.operands.len();
+                let vm_cost = (bytes as u64).saturating_add(1);
+                if op_len < self.operands.capacity()
+                    && op_len < self.limits.max_operand_slots
+                    && bytes <= self.limits.execution.max_string_bytes
+                    && bytes <= self.limits.values.max_string_bytes
+                    && self.control.can_charge_work(vm_cost)
+                {
+                    self.control.add_work_prechecked(vm_cost);
+                    let val = self.values.string(text).map_err(|error| {
+                        CheckedFailure::value(error, Some(self.span_at(cur_fn_idx, instr_pc)))
+                    })?;
+                    self.operands.push(val);
+                    self.control.record_operands(op_len + 1);
+                    return Ok(());
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                self.new_string(text, span)
+            }
+            OP_STRING_EQUALS => {
+                let op_len = self.operands.len();
+                if op_len >= stack_base + 2 {
+                    if let (Some(l), Some(r)) = (
+                        self.operands[op_len - 2].peek_str(),
+                        self.operands[op_len - 1].peek_str(),
+                    ) {
+                        let bytes = l.len().saturating_add(r.len());
+                        let vm_cost = (bytes as u64).saturating_add(3);
+                        if self.values.string_within_limits(l.len())
+                            && self.values.string_within_limits(r.len())
+                            && self.control.can_charge_work(vm_cost)
+                            && self.values.try_charge_scalar_binop()
+                        {
+                            let eq = l == r;
+                            self.control.add_work_prechecked(vm_cost);
+                            self.operands.pop();
+                            self.operands[op_len - 2] = CheckedValue::from_bool_metered(eq);
+                            return Ok(());
+                        }
+                    }
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                let right = self.pop(span)?;
+                let left = self.pop(span)?;
+                let right_text = self.string(&right, span)?;
+                let left_text = self.string(&left, span)?;
+                self.text_work(sum(left_text.len(), right_text.len(), Some(span))?, span)?;
+                let equal = lyi_stdlib::string_equals(left_text, right_text);
+                self.produce(span, |values| values.boolean(equal))
+            }
+            OP_STRING_LENGTH => {
+                let op_len = self.operands.len();
+                if op_len > stack_base {
+                    if let Some(s) = self.operands[op_len - 1].peek_str() {
+                        let bytes = s.len();
+                        let vm_cost = (bytes as u64).saturating_add(2);
+                        if self.values.string_within_limits(bytes)
+                            && self.control.can_charge_work(vm_cost)
+                            && self.values.try_charge_scalar_unary()
+                        {
+                            let char_len = if s.is_ascii() {
+                                bytes as i64
+                            } else {
+                                s.chars().count() as i64
+                            };
+                            self.control.add_work_prechecked(vm_cost);
+                            self.operands[op_len - 1] = CheckedValue::from_int_metered(char_len);
+                            return Ok(());
+                        }
+                    }
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                let value = self.pop(span)?;
+                let text = self.string(&value, span)?;
+                self.text_work(text.len(), span)?;
+                let length = i64::try_from(lyi_stdlib::string_length(text))
+                    .map_err(|_| overflow(Some(span)))?;
+                self.produce(span, |values| values.integer(length))
+            }
+            OP_STRING_CHAR_AT => {
+                let op_len = self.operands.len();
+                if op_len >= stack_base + 2 && self.control.can_charge_work(7) {
+                    if let (Some(text), Some(index)) = (
+                        self.operands[op_len - 2].peek_str(),
+                        self.operands[op_len - 1].peek_int(),
+                    ) {
+                        let byte_len = text.len();
+                        let buffer_address = text.as_ptr() as usize;
+                        if let Some(pos) = usize::try_from(index).ok() {
+                            if let Some(cursor) = self.char_cursor.as_mut().filter(|c| {
+                                c.buffer_address == buffer_address
+                                    && c.byte_len == byte_len
+                                    && pos == c.next_scalar
+                                    && c.next_byte < byte_len
+                            }) {
+                                let byte = text.as_bytes()[cursor.next_byte];
+                                if byte < 0x80
+                                    && self.values.string_within_limits(byte_len)
+                                    && self.values.try_charge_scalar_binop()
+                                {
+                                    cursor.next_scalar += 1;
+                                    cursor.next_byte += 1;
+                                    self.control.add_work_prechecked(7);
+                                    self.operands.pop();
+                                    self.operands[op_len - 2] =
+                                        CheckedValue::from_int_metered(i64::from(byte));
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                self.char_at(span)
+            }
+            OP_CONSTRUCT_STRUCT => {
+                let ty = &compact.schema_types[op.b as usize];
+                let count = op.a as usize;
+                let op_len = self.operands.len();
+                let vm_cost = (count as u64).saturating_add(2);
+                if count > 0
+                    && op_len >= stack_base + count
+                    && self.control.can_charge_work(vm_cost)
+                {
+                    let start = op_len - count;
+                    if start + 1 <= self.limits.max_operand_slots {
+                        self.control.add_work_prechecked(vm_cost);
+                        let value = self
+                            .values
+                            .structure(ty, &self.operands[start..])
+                            .map_err(|error| {
+                                CheckedFailure::value(
+                                    error,
+                                    Some(self.span_at(cur_fn_idx, instr_pc)),
+                                )
+                            })?;
+                        self.operands.truncate(start);
+                        self.push_ready(value);
+                        return Ok(());
+                    }
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                self.construct_aggregate_counted(ty, None, count, span)
+            }
+            OP_CONSTRUCT_ENUM => {
+                let meta = &compact.enum_meta[op.b as usize];
+                let ty = &compact.schema_types[meta.schema_idx as usize];
+                let count = meta.payload_count;
+                let op_len = self.operands.len();
+                let vm_cost = (count as u64).saturating_add(2);
+                if count > 0
+                    && op_len >= stack_base + count
+                    && self.control.can_charge_work(vm_cost)
+                {
+                    let start = op_len - count;
+                    if start + 1 <= self.limits.max_operand_slots {
+                        self.control.add_work_prechecked(vm_cost);
+                        let value = self
+                            .values
+                            .enumeration(ty, meta.variant, &self.operands[start..])
+                            .map_err(|error| {
+                                CheckedFailure::value(
+                                    error,
+                                    Some(self.span_at(cur_fn_idx, instr_pc)),
+                                )
+                            })?;
+                        self.operands.truncate(start);
+                        self.push_ready(value);
+                        return Ok(());
+                    }
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                self.construct_aggregate_counted(ty, Some(meta.variant), count, span)
+            }
+            OP_READ_FIELD => {
+                let ty = &compact.schema_types[op.b as usize];
+                let op_len = self.operands.len();
+                if op_len > stack_base
+                    && self.operands[op_len - 1].nominal_type() == Some(ty)
+                    && self.control.can_charge_work(3)
+                {
+                    self.control.add_work_prechecked(3);
+                    let child = self
+                        .values
+                        .field(&self.operands[op_len - 1], op.a as usize)
+                        .map_err(|error| {
+                            CheckedFailure::value(error, Some(self.span_at(cur_fn_idx, instr_pc)))
+                        })?;
+                    self.operands[op_len - 1] = child;
+                    return Ok(());
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                let value = self.pop(span)?;
+                self.nominal(&value, ty, span)?;
+                self.prepare_push(span)?;
+                let child = self
+                    .values
+                    .field(&value, op.a as usize)
+                    .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                self.push_ready(child);
+                Ok(())
+            }
+            OP_TEST_VARIANT => {
+                let ty = &compact.schema_types[op.b as usize];
+                let op_len = self.operands.len();
+                if op_len > stack_base
+                    && self.operands[op_len - 1].nominal_type() == Some(ty)
+                    && self.control.can_charge_work(4)
+                    && self.values.fast_window_headroom() >= 1
+                {
+                    self.control.add_work_prechecked(2);
+                    let actual = self.values.variant(&self.operands[op_len - 1]).map_err(
+                        |error| {
+                            CheckedFailure::value(error, Some(self.span_at(cur_fn_idx, instr_pc)))
+                        },
+                    )?;
+                    let _ = self.values.try_charge_scalar_const();
+                    self.control.add_work_prechecked(2);
+                    self.operands[op_len - 1] =
+                        CheckedValue::from_bool_metered(actual == op.a as usize);
+                    return Ok(());
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                let value = self.pop(span)?;
+                self.nominal(&value, ty, span)?;
+                let actual = self
+                    .values
+                    .variant(&value)
+                    .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                self.control.charge_work_fast(1, Some(span))?;
+                self.produce(span, |values| values.boolean(actual == op.a as usize))
+            }
+            OP_DECOMPOSE_VARIANT => {
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                let meta = &compact.enum_meta[op.b as usize];
+                let ty = &compact.schema_types[meta.schema_idx as usize];
+                self.decompose_counted(ty, meta.variant, meta.payload_count, span)
+            }
+            OP_LIST_LENGTH => {
+                let ty = &compact.list_types[op.b as usize];
+                let op_len = self.operands.len();
+                if op_len > stack_base
+                    && self.operands[op_len - 1].list_type() == Some(ty)
+                    && self.control.can_charge_work(2)
+                    && self.values.fast_window_headroom() >= 1
+                {
+                    self.control.add_work_prechecked(1);
+                    let length = self
+                        .values
+                        .list_length(&self.operands[op_len - 1])
+                        .map_err(|e| {
+                            CheckedFailure::value(e, Some(self.span_at(cur_fn_idx, instr_pc)))
+                        })?;
+                    let _ = self.values.try_charge_scalar_const();
+                    self.control.add_work_prechecked(1);
+                    self.operands[op_len - 1] = CheckedValue::from_int_metered(length);
+                    return Ok(());
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                let value = self.pop(span)?;
+                if value.list_type() != Some(ty) {
+                    return Err(invalid(Some(span)));
+                }
+                let length = self
+                    .values
+                    .list_length(&value)
+                    .map_err(|e| CheckedFailure::value(e, Some(span)))?;
+                self.produce(span, |values| values.integer(length))
+            }
+            OP_LIST_GET => {
+                let ty = &compact.list_types[op.b as usize];
+                let op_len = self.operands.len();
+                if op_len >= stack_base + 2
+                    && self.operands[op_len - 2].list_type() == Some(ty)
+                    && self.control.can_charge_work(3)
+                    && self.values.fast_window_headroom() >= 1
+                {
+                    if let Some(index) = self.operands[op_len - 1].peek_int() {
+                        let _ = self.values.try_charge_as_scalar();
+                        self.control.add_work_prechecked(3);
+                        let item = self
+                            .values
+                            .list_get(&self.operands[op_len - 2], index)
+                            .map_err(|e| {
+                                CheckedFailure::value(e, Some(self.span_at(cur_fn_idx, instr_pc)))
+                            })?;
+                        self.operands.pop();
+                        self.operands[op_len - 2] = item;
+                        return Ok(());
+                    }
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                let index = self.integer(span)?;
+                let value = self.pop(span)?;
+                if value.list_type() != Some(ty) {
+                    return Err(invalid(Some(span)));
+                }
+                self.prepare_push(span)?;
+                let item = self
+                    .values
+                    .list_get(&value, index)
+                    .map_err(|e| CheckedFailure::value(e, Some(span)))?;
+                self.push_ready(item);
+                Ok(())
+            }
+            OP_LIST_APPEND => {
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                let ty = &compact.list_types[op.b as usize];
+                let item = self.pop(span)?;
+                let value = self.pop(span)?;
+                if value.list_type() != Some(ty) {
+                    return Err(invalid(Some(span)));
+                }
+                self.prepare_push(span)?;
+                let result = self
+                    .values
+                    .list_append(&value, &item)
+                    .map_err(|e| CheckedFailure::value(e, Some(span)))?;
+                self.push_ready(result);
+                Ok(())
+            }
+            _ => {
+                let span = self.span_at(cur_fn_idx, instr_pc);
+                Err(invalid(Some(span)))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn exec_cold_op(
+        &mut self,
+        cur_fn_idx: usize,
+        instr_pc: usize,
+    ) -> Result<Option<Option<CheckedValue>>, CheckedFailure> {
+        let frame_index = self
+            .frames
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| invalid(None))?;
+        let function = FunctionId::new(cur_fn_idx as u32);
+        let bytecode = self
+            .program
+            .functions
+            .get(cur_fn_idx)
+            .ok_or_else(|| invalid(None))?;
+        let instruction = bytecode
+            .instructions
+            .get(instr_pc)
+            .ok_or_else(|| invalid(Some(bytecode.span)))?;
+        let span = instruction.span();
+        self.exec_instruction(frame_index, function, instruction, span)
+    }
+
+    #[inline(never)]
+    fn execute_observer(&mut self) -> Result<(String, Option<CheckedValue>), CheckedFailure> {
         let program = self.program;
-        let has_observer = self.observer.is_some();
         loop {
             let frame_index = self
                 .frames
@@ -1295,38 +2575,50 @@ impl Engine<'_, '_, '_, '_, '_> {
                 .get(pc)
                 .ok_or_else(|| invalid(Some(bytecode.span)))?;
             let span = instruction.span();
-            if has_observer {
-                self.control.check_before_instruction(span)?;
-                if let Some(observer) = self.observer.as_deref_mut() {
-                    let frames = self
-                        .frames
-                        .iter()
-                        .map(|frame| DebugFrame {
-                            function: frame.function,
-                            pc: frame.pc,
-                            parameters: &self.param_storage
-                                [frame.param_base..frame.param_base + frame.param_len],
-                            locals: &self.local_storage
-                                [frame.local_base..frame.local_base + frame.local_len],
-                        })
-                        .collect::<Vec<_>>();
-                    let state = DebugState {
-                        frames: &frames,
-                        span,
-                        schema: self.program.schema(),
-                        limits: self.limits,
-                    };
-                    if observer.before_instruction(&state) == DebugAction::Cancel {
-                        return Err(CheckedFailure::new(
-                            CheckedRuntimeErrorKind::Cancelled,
-                            Some(span),
-                        ));
-                    }
+            self.control.check_before_instruction(span)?;
+            if let Some(observer) = self.observer.as_deref_mut() {
+                let frames = self
+                    .frames
+                    .iter()
+                    .map(|frame| DebugFrame {
+                        function: frame.function,
+                        pc: frame.pc,
+                        parameters: &self.param_storage
+                            [frame.param_base..frame.param_base + frame.param_len],
+                        locals: &self.local_storage
+                            [frame.local_base..frame.local_base + frame.local_len],
+                    })
+                    .collect::<Vec<_>>();
+                let state = DebugState {
+                    frames: &frames,
+                    span,
+                    schema: self.program.schema(),
+                    limits: self.limits,
+                };
+                if observer.before_instruction(&state) == DebugAction::Cancel {
+                    return Err(CheckedFailure::new(
+                        CheckedRuntimeErrorKind::Cancelled,
+                        Some(span),
+                    ));
                 }
             }
             self.control.before_instruction(span)?;
             self.frames[frame_index].pc = pc.checked_add(1).ok_or_else(|| overflow(Some(span)))?;
-            match instruction {
+            if let Some(value) = self.exec_instruction(frame_index, function, instruction, span)? {
+                return Ok((std::mem::take(&mut self.stdout), value));
+            }
+        }
+    }
+
+    fn exec_instruction(
+        &mut self,
+        frame_index: usize,
+        function: FunctionId,
+        instruction: &Instruction,
+        span: Span,
+    ) -> Result<Option<Option<CheckedValue>>, CheckedFailure> {
+        let program = self.program;
+        match instruction {
                 Instruction::ListFindKey { ty, field, .. } => {
                     let key = self.pop(span)?;
                     let value = self.pop(span)?;
@@ -1479,7 +2771,7 @@ impl Engine<'_, '_, '_, '_, '_> {
                         .values
                         .variant(&value)
                         .map_err(|error| CheckedFailure::value(error, Some(span)))?;
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     self.produce(span, |values| values.boolean(actual == *variant))?;
                 }
                 Instruction::DecomposeVariant { ty, variant, .. } => {
@@ -1558,14 +2850,14 @@ impl Engine<'_, '_, '_, '_, '_> {
                 Instruction::StringIsEmpty { .. } => {
                     let value = self.pop(span)?;
                     let text = self.string(&value, span)?;
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     let empty = lyi_stdlib::string_is_empty(text);
                     self.produce(span, |values| values.boolean(empty))?;
                 }
                 Instruction::PathIsAbsolute { .. } => {
                     let value = self.pop(span)?;
                     let text = self.string(&value, span)?;
-                    self.control.charge_work(4, Some(span))?;
+                    self.control.charge_work_fast(4, Some(span))?;
                     let absolute = lyi_stdlib::path_is_absolute(text);
                     self.produce(span, |values| values.boolean(absolute))?;
                 }
@@ -1594,7 +2886,7 @@ impl Engine<'_, '_, '_, '_, '_> {
                 }
                 Instruction::IntNeg { .. } => {
                     let value = self.integer(span)?;
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     let negated = value.checked_neg().ok_or_else(|| {
                         CheckedFailure::runtime(RuntimeError::IntegerArithmetic {
                             operation: "unary -",
@@ -1610,17 +2902,17 @@ impl Engine<'_, '_, '_, '_, '_> {
                 Instruction::IntSubtract { .. } => self.arithmetic("-", span, i64::checked_sub)?,
                 Instruction::IntBitAnd { .. } => {
                     let (left, right) = self.integers(span)?;
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     self.produce(span, |values| values.integer(left & right))?;
                 }
                 Instruction::IntBitOr { .. } => {
                     let (left, right) = self.integers(span)?;
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     self.produce(span, |values| values.integer(left | right))?;
                 }
                 Instruction::IntBitXor { .. } => {
                     let (left, right) = self.integers(span)?;
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     self.produce(span, |values| values.integer(left ^ right))?;
                 }
                 Instruction::IntShiftLeft { .. } => {
@@ -1833,6 +3125,141 @@ impl Engine<'_, '_, '_, '_, '_> {
                     };
                     self.new_string(&encoded, span)?;
                 }
+                Instruction::StringToLowerAscii { .. } => {
+                    let value = self.pop(span)?;
+                    let len = self
+                        .values
+                        .as_string(&value)
+                        .map_err(|error| CheckedFailure::value(error, Some(span)))?
+                        .len();
+                    self.string_limit(len, span)?;
+                    self.control.workspace::<u8>(len, Some(span))?;
+                    let lowered = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::string_to_lower_ascii_checked(text, |work| {
+                            control.charge_work(work, Some(span))
+                        })?
+                    };
+                    self.new_string(&lowered, span)?;
+                }
+                Instruction::StringToUpperAscii { .. } => {
+                    let value = self.pop(span)?;
+                    let len = self
+                        .values
+                        .as_string(&value)
+                        .map_err(|error| CheckedFailure::value(error, Some(span)))?
+                        .len();
+                    self.string_limit(len, span)?;
+                    self.control.workspace::<u8>(len, Some(span))?;
+                    let uppered = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::string_to_upper_ascii_checked(text, |work| {
+                            control.charge_work(work, Some(span))
+                        })?
+                    };
+                    self.new_string(&uppered, span)?;
+                }
+                Instruction::StringTrimAscii { .. } => {
+                    let value = self.pop(span)?;
+                    let len = self
+                        .values
+                        .as_string(&value)
+                        .map_err(|error| CheckedFailure::value(error, Some(span)))?
+                        .len();
+                    self.string_limit(len, span)?;
+                    let trimmed = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::string_trim_ascii_checked(text, |work| {
+                            control.charge_work(work, Some(span))
+                        })?
+                    };
+                    self.new_string(&trimmed, span)?;
+                }
+                Instruction::PatternExecNative { .. } => {
+                    let mode = self.integer(span)?;
+                    let text_val = self.pop(span)?;
+                    let regex_val = self.pop(span)?;
+                    let result = {
+                        let regex_s = self
+                            .values
+                            .as_string(&regex_val)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let text_s = self
+                            .values
+                            .as_string(&text_val)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::pattern_exec_native_checked(regex_s, text_s, mode, |work| {
+                            control.charge_work(work, Some(span))
+                        })?
+                    };
+                    self.new_string(&result, span)?;
+                }
+                Instruction::JsonQueryNative { .. } => {
+                    let max_nodes = self.integer(span)?;
+                    let max_depth = self.integer(span)?;
+                    let path_val = self.pop(span)?;
+                    let src_val = self.pop(span)?;
+                    let src_len = self
+                        .values
+                        .as_string(&src_val)
+                        .map_err(|error| CheckedFailure::value(error, Some(span)))?
+                        .len();
+                    self.control.workspace::<u8>(src_len, Some(span))?;
+                    let result = {
+                        let src_s = self
+                            .values
+                            .as_string(&src_val)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let path_s = self
+                            .values
+                            .as_string(&path_val)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::json_query_native_checked(
+                            src_s,
+                            path_s,
+                            max_depth,
+                            max_nodes,
+                            |work| control.charge_work(work, Some(span)),
+                        )?
+                    };
+                    self.new_string(&result, span)?;
+                }
+                Instruction::NetInspectNative { .. } => {
+                    let mode = self.integer(span)?;
+                    let input_val = self.pop(span)?;
+                    let input_len = self
+                        .values
+                        .as_string(&input_val)
+                        .map_err(|error| CheckedFailure::value(error, Some(span)))?
+                        .len();
+                    self.control
+                        .workspace::<u8>(input_len.saturating_add(32), Some(span))?;
+                    let result = {
+                        let input_s = self
+                            .values
+                            .as_string(&input_val)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::net_inspect_native_checked(input_s, mode, |work| {
+                            control.charge_work(work, Some(span))
+                        })?
+                    };
+                    self.new_string(&result, span)?;
+                }
                 Instruction::IntLess { .. } => self.compare(span, |left, right| left < right)?,
                 Instruction::IntLessOrEqual { .. } => {
                     self.compare(span, |left, right| left <= right)?
@@ -1914,7 +3341,7 @@ impl Engine<'_, '_, '_, '_, '_> {
                 }
                 Instruction::IntCheckedDivide { .. } => {
                     let (left, right) = self.integers(span)?;
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     if right == 0 {
                         self.result_error("integer division by zero", span, span)?;
                     } else if let Some(value) = left.checked_div(right) {
@@ -1933,7 +3360,7 @@ impl Engine<'_, '_, '_, '_, '_> {
                         Some(value) => self.produce(span, |values| values.integer(value))?,
                         None => {
                             if let Some(value) = self.finish(Some(container), span)? {
-                                return Ok((std::mem::take(&mut self.stdout), value));
+                                return Ok(Some(value));
                             }
                         }
                     }
@@ -1948,7 +3375,7 @@ impl Engine<'_, '_, '_, '_, '_> {
                         Ok(value) => self.produce(span, |values| values.integer(value))?,
                         Err(_) => {
                             if let Some(value) = self.finish(Some(container), span)? {
-                                return Ok((std::mem::take(&mut self.stdout), value));
+                                return Ok(Some(value));
                             }
                         }
                     }
@@ -1984,7 +3411,7 @@ impl Engine<'_, '_, '_, '_, '_> {
                 }
                 Instruction::IntToString { .. } => {
                     let value = self.integer(span)?;
-                    self.control.charge_work(40, Some(span))?;
+                    self.control.charge_work_fast(40, Some(span))?;
                     let mut buffer = [0u8; 20];
                     let text = decimal(value, &mut buffer).ok_or_else(|| invalid(Some(span)))?;
                     self.new_string(text, span)?;
@@ -2069,7 +3496,7 @@ impl Engine<'_, '_, '_, '_, '_> {
                         return Err(invalid(Some(span)));
                     }
                     if let Some(value) = self.finish(None, span)? {
-                        return Ok((std::mem::take(&mut self.stdout), value));
+                        return Ok(Some(value));
                     }
                 }
                 Instruction::ReturnValue { .. } => {
@@ -2078,11 +3505,11 @@ impl Engine<'_, '_, '_, '_, '_> {
                         return Err(invalid(Some(span)));
                     }
                     if let Some(value) = self.finish(Some(value), span)? {
-                        return Ok((std::mem::take(&mut self.stdout), value));
+                        return Ok(Some(value));
                     }
                 }
             }
-        }
+            Ok(None)
     }
 }
 

@@ -14,8 +14,8 @@
     "qi_std": "libraries/qi_std/qi.toml"
   },
   "component_versions": {
-    "qi_cli": "1.0.2",
-    "qi_frontend": "1.0.2",
+    "qi_cli": "1.1.0",
+    "qi_frontend": "1.1.0",
     "qi_host_sdk": "0.1.0",
     "qi_app_runner": "0.1.0",
     "qi_inspection_core": "0.1.0",
@@ -38,9 +38,10 @@
       12,
       13,
       14,
-      15
+      15,
+      16
     ],
-    "default_writer_version": 15,
+    "default_writer_version": 16,
     "legacy_writer_version": 10,
     "typed_writer_version": 11,
     "float_writer_version": 12,
@@ -48,7 +49,8 @@
     "unknown_version_action": "reject before execution",
     "old_reader_forward_compatibility": "not promised",
     "v13_writer_version": 13,
-    "v14_writer_version": 14
+    "v14_writer_version": 14,
+    "v15_writer_version": 15
   },
   "storage": {
     "version": 1,
@@ -76,11 +78,11 @@
     "wire": "any incompatible bytecode/JSON/storage change requires a new explicit wire version and negative old-reader behavior",
     "rollback": "retain old binary/source package and backup before migration; never run old binaries on new storage without declared reader support"
   },
-  "fixture_manifest_sha256": "06f579fdd4ffd3f0d7e1ce6b7c415c4169a8477ddeee38d48dccf170ae333f8a",
+  "fixture_manifest_sha256": "f6a21aeea736559109cf52c349fd9447ad7646782ee028980794265c9996ee24",
   "frozen_callers": [
     {
       "path": "crates/qi_cli/tests/release_compatibility.rs",
-      "sha256": "122b40acc3d366caf8c1e66683c0891ed0ca4ad6b3facccccd2b7c0a79466394"
+      "sha256": "1f671b566d6cf52a02ddd180f0613bddb669f92a878469b645918e74d3b5ef65"
     },
     {
       "path": "crates/qi_host_sdk/tests/release_consumer_v0.rs",

@@ -1346,6 +1346,12 @@ impl Expander<'_> {
                 | "codec_base64url_encode"
                 | "codec_base64url_decode"
                 | "codec_hex_to_base64url"
+                | "string_to_lower_ascii"
+                | "string_to_upper_ascii"
+                | "string_trim_ascii"
+                | "pattern_exec_native"
+                | "json_query_native"
+                | "net_inspect_native"
                 | "read_line" => Some(TypeName::String),
                 "string_equals"
                 | "string_is_empty"

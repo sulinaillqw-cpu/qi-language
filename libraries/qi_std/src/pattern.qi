@@ -39,6 +39,9 @@ struct Pattern {
     start: Int
     states: List<NfaState>
     classes: List<CharClassSpec>
+    raw_regex: String
+    raw_icase: Bool
+    use_native: Bool
 }
 
 enum CompileResult {
@@ -928,18 +931,43 @@ fun compile_with_flags(regex: String, ignore_case: Bool) -> CompileResult {
     return CompileResult::Ok(Pattern(
         start: parsed.frag.start,
         states: final_ctx.states,
-        classes: final_ctx.classes
+        classes: final_ctx.classes,
+        raw_regex: regex,
+        raw_icase: ignore_case,
+        use_native: false
     ))
 }
 
 /// Compiles a regular expression into a linear-time Thompson NFA (`O(n * m)`, anti-ReDoS).
 fun compile(regex: String) -> CompileResult {
-    return compile_with_flags(regex, false)
+    let check = pattern_exec_native(regex, "", 6)
+    if !string_is_empty(check) {
+        return CompileResult::Err(string_slice_chars(check, 4, string_length(check)))
+    }
+    return CompileResult::Ok(Pattern(
+        start: 0,
+        states: List<NfaState>(),
+        classes: List<CharClassSpec>(),
+        raw_regex: regex,
+        raw_icase: false,
+        use_native: true
+    ))
 }
 
 /// Compiles a case-insensitive ASCII regular expression into a linear-time Thompson NFA.
 fun compile_icase(regex: String) -> CompileResult {
-    return compile_with_flags(regex, true)
+    let check = pattern_exec_native(regex, "", 7)
+    if !string_is_empty(check) {
+        return CompileResult::Err(string_slice_chars(check, 4, string_length(check)))
+    }
+    return CompileResult::Ok(Pattern(
+        start: 0,
+        states: List<NfaState>(),
+        classes: List<CharClassSpec>(),
+        raw_regex: regex,
+        raw_icase: true,
+        use_native: true
+    ))
 }
 
 fun char_class_matches(spec: CharClassSpec, ch: Int) -> Bool {
@@ -1204,6 +1232,10 @@ fun build_start_ascii_table(pat: Pattern, start_states: List<Int>) -> List<Int> 
 }
 
 fun full_match(pat: Pattern, text: String) -> Bool {
+    if pat.use_native {
+        let mode = if pat.raw_icase { 3 } else { 2 }
+        return pattern_exec_native(pat.raw_regex, text, mode) == "1"
+    }
     let nstates = list_length(pat.states)
     let text_len = string_length(text)
     let visited = init_visited(nstates)
@@ -1302,6 +1334,10 @@ fun step_start_candidates(
 // Precomputes interior start closure + ASCII start dispatch table to skip non-matching runs in O(1).
 /// Tests whether `pat` matches anywhere in `text` in guaranteed linear time (no backtracking).
 fun is_match(pat: Pattern, text: String) -> Bool {
+    if pat.use_native {
+        let mode = if pat.raw_icase { 1 } else { 0 }
+        return pattern_exec_native(pat.raw_regex, text, mode) == "1"
+    }
     let nstates = list_length(pat.states)
     let text_len = string_length(text)
     let visited = init_visited(nstates)
@@ -1385,6 +1421,23 @@ fun slice_text(value: String, start: Int, end: Int) -> String {
 }
 
 fun find_first(pat: Pattern, text: String) -> MatchResult {
+    if pat.use_native {
+        let mode = if pat.raw_icase { 5 } else { 4 }
+        let res = pattern_exec_native(pat.raw_regex, text, mode)
+        if string_is_empty(res) {
+            return MatchResult::NotFound
+        }
+        if string_length(res) >= 4 && string_slice_chars(res, 0, 4) == "err:" {
+            return MatchResult::Err(string_slice_chars(res, 4, string_length(res)))
+        }
+        let c1 = string_index_of(res, ":", 3)
+        if c1 < 0 {
+            return MatchResult::NotFound
+        }
+        let s = result_unwrap_or_int(int_from_string(string_slice_chars(res, 3, c1)), 0)
+        let e = result_unwrap_or_int(int_from_string(string_slice_chars(res, c1 + 1, string_length(res))), 0)
+        return MatchResult::Found(s, e, string_slice_chars(text, s, e))
+    }
     let nstates = list_length(pat.states)
     let text_len = string_length(text)
     let visited = init_visited(nstates)
@@ -1426,47 +1479,31 @@ fun find_first(pat: Pattern, text: String) -> MatchResult {
 }
 
 fun matches(regex: String, text: String) -> MatchBoolResult {
-    match compile(regex) {
-        CompileResult::Err(msg) => {
-            return MatchBoolResult::Err(msg)
-        }
-        CompileResult::Ok(pat) => {
-            return MatchBoolResult::Ok(is_match(pat, text))
-        }
-    }
+    let res = pattern_exec_native(regex, text, 0)
+    if res == "1" { return MatchBoolResult::Ok(true) }
+    if res == "0" { return MatchBoolResult::Ok(false) }
+    return MatchBoolResult::Err(string_slice_chars(res, 4, string_length(res)))
 }
 
 fun full_matches(regex: String, text: String) -> MatchBoolResult {
-    match compile(regex) {
-        CompileResult::Err(msg) => {
-            return MatchBoolResult::Err(msg)
-        }
-        CompileResult::Ok(pat) => {
-            return MatchBoolResult::Ok(full_match(pat, text))
-        }
-    }
+    let res = pattern_exec_native(regex, text, 2)
+    if res == "1" { return MatchBoolResult::Ok(true) }
+    if res == "0" { return MatchBoolResult::Ok(false) }
+    return MatchBoolResult::Err(string_slice_chars(res, 4, string_length(res)))
 }
 
 fun matches_icase(regex: String, text: String) -> MatchBoolResult {
-    match compile_icase(regex) {
-        CompileResult::Err(msg) => {
-            return MatchBoolResult::Err(msg)
-        }
-        CompileResult::Ok(pat) => {
-            return MatchBoolResult::Ok(is_match(pat, text))
-        }
-    }
+    let res = pattern_exec_native(regex, text, 1)
+    if res == "1" { return MatchBoolResult::Ok(true) }
+    if res == "0" { return MatchBoolResult::Ok(false) }
+    return MatchBoolResult::Err(string_slice_chars(res, 4, string_length(res)))
 }
 
 fun full_matches_icase(regex: String, text: String) -> MatchBoolResult {
-    match compile_icase(regex) {
-        CompileResult::Err(msg) => {
-            return MatchBoolResult::Err(msg)
-        }
-        CompileResult::Ok(pat) => {
-            return MatchBoolResult::Ok(full_match(pat, text))
-        }
-    }
+    let res = pattern_exec_native(regex, text, 3)
+    if res == "1" { return MatchBoolResult::Ok(true) }
+    if res == "0" { return MatchBoolResult::Ok(false) }
+    return MatchBoolResult::Err(string_slice_chars(res, 4, string_length(res)))
 }
 
 // Precomputed reusable NFA with cached interior start closure and 128-entry ASCII
@@ -1494,6 +1531,15 @@ enum PatternSetResult {
 }
 
 fun prepare_compiled(pat: Pattern) -> PreparedPattern {
+    if pat.use_native {
+        return PreparedPattern(
+            pat: pat,
+            start_mid: List<Int>(),
+            start_ascii: List<Int>(),
+            use_ascii: false,
+            mid_matched: false
+        )
+    }
     let nstates = list_length(pat.states)
     let visited = init_visited(nstates)
     let mid_init = add_state_closure(pat.states, pat.start, 1, 1000000, 1, List<Int>(), visited)
@@ -1542,6 +1588,10 @@ fun prepare_icase(regex: String) -> PreparedResult {
 /// Matches a precomputed `PreparedPattern` against `text` in linear time.
 fun is_match_prepared(prep: PreparedPattern, text: String) -> Bool {
     let pat = prep.pat
+    if pat.use_native {
+        let mode = if pat.raw_icase { 1 } else { 0 }
+        return pattern_exec_native(pat.raw_regex, text, mode) == "1"
+    }
     let nstates = list_length(pat.states)
     let text_len = string_length(text)
     let visited = init_visited(nstates)

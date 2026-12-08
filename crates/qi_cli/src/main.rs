@@ -178,7 +178,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [] => Err(CliError::Usage("a command is required".into())),
         [flag] if flag == "--help" || flag == "-h" => Ok(help_text()),
         [flag] if flag == "--version" || flag == "-V" => Ok(format!(
-            "qi {} (shared lyi VM, latest artifact v{}, reads v10/v11/v12/v13/v14/v{})",
+            "qi {} (shared lyi VM, latest artifact v{}, reads v10/v11/v12/v13/v14/v15/v{})",
             env!("CARGO_PKG_VERSION"),
             lyi_build::LATEST_ARTIFACT_FORMAT_VERSION,
             lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
@@ -662,7 +662,10 @@ fn run_loaded_project(loaded: LoadedProject, mode: RunMode) -> Result<String, Cl
         })?;
     if bytecode.functions.iter().any(|function| {
         function.instructions.iter().any(|instruction| {
-            instruction.requires_v15() || instruction.requires_v14() || instruction.requires_v13()
+            instruction.requires_v16()
+                || instruction.requires_v15()
+                || instruction.requires_v14()
+                || instruction.requires_v13()
         })
     }) {
         return run_aggregate_project(&analyzed);
@@ -773,11 +776,6 @@ fn execute_checked(
     verified: &lyi_bytecode::VerifiedProgram,
     limits: &CheckedExecutionLimits,
 ) -> Result<lyi_vm::CheckedExecution, lyi_vm::CheckedRuntimeError> {
-    if let Some(jit_result) =
-        qi_jit::try_run_checked_function(verified, None, verified.program().entry, &[], limits)
-    {
-        return jit_result;
-    }
     if verified
         .program()
         .schema()
@@ -785,18 +783,32 @@ fn execute_checked(
     {
         // Development CLI policy, separate from any application/product profile.
         // Legacy Named-only execution retains the existing entry and fees.
-        run_checked_with_lists(
+        let policy = ListPolicy {
+            max_list_elements: 100_000,
+            max_array_request_bytes: 67_108_864,
+            checkpoint_batch_elements: 256,
+        };
+        if let Some(jit_result) = qi_jit::try_run_checked_function_with_lists(
             verified,
+            None,
+            verified.program().entry,
+            &[],
             limits,
-            &ListPolicy {
-                max_list_elements: 100_000,
-                max_array_request_bytes: 67_108_864,
-                checkpoint_batch_elements: 256,
-            },
-        )
-        .map(|result| result.execution)
-        .map_err(|failure| failure.error)
+            &policy,
+        ) {
+            return jit_result
+                .map(|result| result.execution)
+                .map_err(|failure| failure.error);
+        }
+        run_checked_with_lists(verified, limits, &policy)
+            .map(|result| result.execution)
+            .map_err(|failure| failure.error)
     } else {
+        if let Some(jit_result) =
+            qi_jit::try_run_checked_function(verified, None, verified.program().entry, &[], limits)
+        {
+            return jit_result;
+        }
         run_checked(verified, limits)
     }
 }

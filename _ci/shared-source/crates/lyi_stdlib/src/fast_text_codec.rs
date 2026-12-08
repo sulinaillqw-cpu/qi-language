@@ -13,6 +13,9 @@ pub const STRING_INDEX_OF_NAME: &str = "string_index_of";
 pub const CODEC_BASE64URL_ENCODE_NAME: &str = "codec_base64url_encode";
 pub const CODEC_BASE64URL_DECODE_NAME: &str = "codec_base64url_decode";
 pub const CODEC_HEX_TO_BASE64URL_NAME: &str = "codec_hex_to_base64url";
+pub const STRING_TO_LOWER_ASCII_NAME: &str = "string_to_lower_ascii";
+pub const STRING_TO_UPPER_ASCII_NAME: &str = "string_to_upper_ascii";
+pub const STRING_TRIM_ASCII_NAME: &str = "string_trim_ascii";
 
 /// Chunk granularity (bytes/chars) between cooperative work & deadline checks.
 pub const FAST_OP_CHUNK_BYTES: usize = 64;
@@ -556,6 +559,119 @@ where
         out.push(B64URL_TABLE[(b1 & 0x0F) << 2]);
     }
     Ok(String::from_utf8(out).expect("base64url alphabet is ASCII"))
+}
+
+/// Cooperatively converts ASCII uppercase bytes (`A..=Z`) to lowercase (`a..=z`)
+/// while preserving all non-ASCII UTF-8 bytes verbatim.
+pub fn string_to_lower_ascii_checked<E, F>(value: &str, mut on_chunk: F) -> Result<String, E>
+where
+    F: FnMut(u64) -> Result<(), E>,
+{
+    let raw = value.as_bytes();
+    if raw.is_empty() {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        return Ok(String::new());
+    }
+    let mut pos = 0usize;
+    let mut first_upper: Option<usize> = None;
+    while pos < raw.len() {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        let end = (pos + FAST_OP_CHUNK_BYTES).min(raw.len());
+        if let Some(rel) = raw[pos..end].iter().position(|b| b.is_ascii_uppercase()) {
+            first_upper = Some(pos + rel);
+            break;
+        }
+        pos = end;
+    }
+    let Some(start) = first_upper else {
+        return Ok(value.to_owned());
+    };
+    let mut out = raw.to_vec();
+    let mut idx = start;
+    while idx < out.len() {
+        if idx > start {
+            on_chunk(FAST_OP_CHUNK_WORK)?;
+        }
+        let end = (idx + FAST_OP_CHUNK_BYTES).min(out.len());
+        for b in &mut out[idx..end] {
+            if b.is_ascii_uppercase() {
+                *b += 32;
+            }
+        }
+        idx = end;
+    }
+    Ok(String::from_utf8(out).expect("ASCII case-folding preserves UTF-8"))
+}
+
+/// Cooperatively converts ASCII lowercase bytes (`a..=z`) to uppercase (`A..=Z`)
+/// while preserving all non-ASCII UTF-8 bytes verbatim.
+pub fn string_to_upper_ascii_checked<E, F>(value: &str, mut on_chunk: F) -> Result<String, E>
+where
+    F: FnMut(u64) -> Result<(), E>,
+{
+    let raw = value.as_bytes();
+    if raw.is_empty() {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        return Ok(String::new());
+    }
+    let mut pos = 0usize;
+    let mut first_lower: Option<usize> = None;
+    while pos < raw.len() {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        let end = (pos + FAST_OP_CHUNK_BYTES).min(raw.len());
+        if let Some(rel) = raw[pos..end].iter().position(|b| b.is_ascii_lowercase()) {
+            first_lower = Some(pos + rel);
+            break;
+        }
+        pos = end;
+    }
+    let Some(start) = first_lower else {
+        return Ok(value.to_owned());
+    };
+    let mut out = raw.to_vec();
+    let mut idx = start;
+    while idx < out.len() {
+        if idx > start {
+            on_chunk(FAST_OP_CHUNK_WORK)?;
+        }
+        let end = (idx + FAST_OP_CHUNK_BYTES).min(out.len());
+        for b in &mut out[idx..end] {
+            if b.is_ascii_lowercase() {
+                *b -= 32;
+            }
+        }
+        idx = end;
+    }
+    Ok(String::from_utf8(out).expect("ASCII case-folding preserves UTF-8"))
+}
+
+/// Cooperatively trims leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`).
+pub fn string_trim_ascii_checked<E, F>(value: &str, mut on_chunk: F) -> Result<String, E>
+where
+    F: FnMut(u64) -> Result<(), E>,
+{
+    let raw = value.as_bytes();
+    on_chunk(FAST_OP_CHUNK_WORK)?;
+    let mut start = 0usize;
+    let mut metered = 0usize;
+    while start < raw.len() && matches!(raw[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+        metered += 1;
+        if metered >= FAST_OP_CHUNK_BYTES {
+            metered = 0;
+            on_chunk(FAST_OP_CHUNK_WORK)?;
+        }
+    }
+    let mut end = raw.len();
+    while end > start && matches!(raw[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        end -= 1;
+        metered += 1;
+        if metered >= FAST_OP_CHUNK_BYTES {
+            metered = 0;
+            on_chunk(FAST_OP_CHUNK_WORK)?;
+        }
+    }
+    Ok(value[start..end].to_owned())
 }
 
 #[cfg(test)]

@@ -681,6 +681,12 @@ impl Vm {
                 | Instruction::CodecBase64UrlEncode { .. }
                 | Instruction::CodecBase64UrlDecode { .. }
                 | Instruction::CodecHexToBase64Url { .. }
+                | Instruction::StringToLowerAscii { .. }
+                | Instruction::StringToUpperAscii { .. }
+                | Instruction::StringTrimAscii { .. }
+                | Instruction::PatternExecNative { .. }
+                | Instruction::JsonQueryNative { .. }
+                | Instruction::NetInspectNative { .. }
                 | Instruction::ListNew { .. }
                 | Instruction::ListLength { .. }
                 | Instruction::ListGet { .. }

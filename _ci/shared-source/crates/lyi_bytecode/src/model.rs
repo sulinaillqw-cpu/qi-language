@@ -666,6 +666,12 @@ impl BytecodeProgram {
                     | Instruction::CodecBase64UrlEncode { .. }
                     | Instruction::CodecBase64UrlDecode { .. }
                     | Instruction::CodecHexToBase64Url { .. }
+                    | Instruction::StringToLowerAscii { .. }
+                    | Instruction::StringToUpperAscii { .. }
+                    | Instruction::StringTrimAscii { .. }
+                    | Instruction::PatternExecNative { .. }
+                    | Instruction::JsonQueryNative { .. }
+                    | Instruction::NetInspectNative { .. }
                     | Instruction::IntLess { .. }
                     | Instruction::IntLessOrEqual { .. }
                     | Instruction::IntGreater { .. }
@@ -909,6 +915,12 @@ fn is_legacy_instruction(instruction: &Instruction) -> bool {
         | Instruction::CodecBase64UrlEncode { .. }
         | Instruction::CodecBase64UrlDecode { .. }
         | Instruction::CodecHexToBase64Url { .. }
+        | Instruction::StringToLowerAscii { .. }
+        | Instruction::StringToUpperAscii { .. }
+        | Instruction::StringTrimAscii { .. }
+        | Instruction::PatternExecNative { .. }
+        | Instruction::JsonQueryNative { .. }
+        | Instruction::NetInspectNative { .. }
         | Instruction::SystemCall { .. } => false,
     }
 }
@@ -990,6 +1002,30 @@ pub enum Instruction {
     },
     /// Shared v15: even-length hex to unpadded Base64URL `codec_hex_to_base64url(hex) -> String`.
     CodecHexToBase64Url {
+        span: Span,
+    },
+    /// Shared v16: checked ASCII lowercase `string_to_lower_ascii(s) -> String`.
+    StringToLowerAscii {
+        span: Span,
+    },
+    /// Shared v16: checked ASCII uppercase `string_to_upper_ascii(s) -> String`.
+    StringToUpperAscii {
+        span: Span,
+    },
+    /// Shared v16: checked ASCII trim `string_trim_ascii(s) -> String`.
+    StringTrimAscii {
+        span: Span,
+    },
+    /// Shared v16: cached Thompson NFA regex engine `pattern_exec_native(regex, text, mode) -> String`.
+    PatternExecNative {
+        span: Span,
+    },
+    /// Shared v16: strict RFC 8259 duplicate-key-rejecting JSON query `json_query_native(src, path, max_depth, max_nodes) -> String`.
+    JsonQueryNative {
+        span: Span,
+    },
+    /// Shared v16: strict URL & SSRF egress classifier `net_inspect_native(input, mode) -> String`.
+    NetInspectNative {
         span: Span,
     },
     ConstFloat {
@@ -1331,6 +1367,17 @@ pub enum Instruction {
 }
 
 impl Instruction {
+    pub const fn requires_v16(&self) -> bool {
+        matches!(
+            self,
+            Self::StringToLowerAscii { .. }
+                | Self::StringToUpperAscii { .. }
+                | Self::StringTrimAscii { .. }
+                | Self::PatternExecNative { .. }
+                | Self::JsonQueryNative { .. }
+                | Self::NetInspectNative { .. }
+        )
+    }
     pub const fn requires_v15(&self) -> bool {
         matches!(
             self,
@@ -1410,6 +1457,12 @@ impl Instruction {
             | Self::CodecBase64UrlEncode { span }
             | Self::CodecBase64UrlDecode { span }
             | Self::CodecHexToBase64Url { span }
+            | Self::StringToLowerAscii { span }
+            | Self::StringToUpperAscii { span }
+            | Self::StringTrimAscii { span }
+            | Self::PatternExecNative { span }
+            | Self::JsonQueryNative { span }
+            | Self::NetInspectNative { span }
             | Self::ListNew { span, .. }
             | Self::ListLength { span, .. }
             | Self::ListGet { span, .. }

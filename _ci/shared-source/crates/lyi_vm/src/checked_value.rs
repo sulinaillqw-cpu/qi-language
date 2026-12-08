@@ -392,6 +392,29 @@ enum ValueRepr {
     Heap(Arc<Node>),
 }
 
+pub(crate) const FAST_TY_COMPLEX: u8 = 0;
+pub(crate) const FAST_TY_INT: u8 = 1;
+pub(crate) const FAST_TY_BOOL: u8 = 2;
+pub(crate) const FAST_TY_FLOAT: u8 = 3;
+pub(crate) const FAST_TY_STRING: u8 = 4;
+pub(crate) const FAST_TY_OPTION_INT: u8 = 5;
+pub(crate) const FAST_TY_RESULT_INT: u8 = 6;
+pub(crate) const FAST_TY_UNIT: u8 = 7;
+
+#[inline(always)]
+pub(crate) fn type_to_fast_tag(ty: &Type) -> u8 {
+    match ty {
+        Type::Int => FAST_TY_INT,
+        Type::Bool => FAST_TY_BOOL,
+        Type::Float => FAST_TY_FLOAT,
+        Type::String => FAST_TY_STRING,
+        Type::OptionInt => FAST_TY_OPTION_INT,
+        Type::ResultInt => FAST_TY_RESULT_INT,
+        Type::Unit => FAST_TY_UNIT,
+        Type::Named(_) | Type::List(_) | Type::Function(_) => FAST_TY_COMPLEX,
+    }
+}
+
 /// Only validated immutable storage is reachable from this handle.
 /// Ordinary Clone copies inline scalars directly or shares an Arc in O(1)
 /// outside any context's metering.
@@ -401,6 +424,84 @@ pub struct CheckedValue {
 }
 
 impl CheckedValue {
+    #[inline(always)]
+    pub(crate) fn peek_int(&self) -> Option<i64> {
+        match self.repr {
+            ValueRepr::Int(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn peek_bool(&self) -> Option<bool> {
+        match self.repr {
+            ValueRepr::Bool(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_inline_scalar(&self) -> bool {
+        !matches!(self.repr, ValueRepr::Heap(_))
+    }
+
+    #[inline(always)]
+    pub(crate) fn matches_inline_fast_type(&self, fast_ty: u8) -> bool {
+        matches!(
+            (fast_ty, &self.repr),
+            (FAST_TY_INT, ValueRepr::Int(_))
+                | (FAST_TY_BOOL, ValueRepr::Bool(_))
+                | (FAST_TY_FLOAT, ValueRepr::Float(_))
+                | (
+                    FAST_TY_OPTION_INT,
+                    ValueRepr::OptionSomeInt(_) | ValueRepr::OptionNoneInt,
+                )
+                | (FAST_TY_RESULT_INT, ValueRepr::ResultOkInt(_))
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_int_in_place(&mut self, value: i64) {
+        if let ValueRepr::Int(slot) = &mut self.repr {
+            *slot = value;
+        } else {
+            self.repr = ValueRepr::Int(value);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_bool_in_place(&mut self, value: bool) {
+        if let ValueRepr::Bool(slot) = &mut self.repr {
+            *slot = value;
+        } else {
+            self.repr = ValueRepr::Bool(value);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn peek_str(&self) -> Option<&str> {
+        match &self.repr {
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::String(text) => Some(text.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_int_metered(value: i64) -> Self {
+        Self {
+            repr: ValueRepr::Int(value),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_bool_metered(value: bool) -> Self {
+        Self {
+            repr: ValueRepr::Bool(value),
+        }
+    }
     #[inline(always)]
     pub fn kind(&self) -> CheckedValueKind {
         match &self.repr {
@@ -1727,25 +1828,160 @@ impl ValueContext {
         Ok(result)
     }
 
+    #[inline(always)]
+    pub(crate) fn commit_fast_batch(&mut self, val_work: u64, stored_nodes: u64, ref_copies: u64) {
+        self.meter.usage.work += val_work;
+        self.meter.usage.stored_nodes += stored_nodes;
+        self.meter.usage.reference_copies += ref_copies;
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_window_headroom(&self) -> u64 {
+        let l = &self.meter.limits;
+        if l.max_logical_nodes < 1 || l.max_depth < 1 {
+            return 0;
+        }
+        let u = &self.meter.usage;
+        // Conservative power-of-two shift (/16 <= /12): 1-cycle shr instead of 64-bit div.
+        let rem_work = l.max_work.saturating_sub(u.work) >> 4;
+        let rem_nodes = l.max_stored_nodes.saturating_sub(u.stored_nodes);
+        let rem_refs = l.max_reference_copies.saturating_sub(u.reference_copies);
+        rem_work.min(rem_nodes).min(rem_refs)
+    }
+
+    #[inline(always)]
+    pub(crate) fn string_within_limits(&self, byte_len: usize) -> bool {
+        let l = &self.meter.limits;
+        byte_len <= l.max_string_bytes && byte_len <= l.max_logical_string_bytes
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_charge_scalar_const(&mut self) -> bool {
+        let u = &mut self.meter.usage;
+        let l = &self.meter.limits;
+        if let (Some(nw), Some(nn)) = (u.work.checked_add(4), u.stored_nodes.checked_add(1)) {
+            if nw <= l.max_work
+                && nn <= l.max_stored_nodes
+                && l.max_logical_nodes >= 1
+                && l.max_depth >= 1
+            {
+                u.work = nw;
+                u.stored_nodes = nn;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_charge_scalar_binop(&mut self) -> bool {
+        let u = &mut self.meter.usage;
+        let l = &self.meter.limits;
+        if let (Some(nw), Some(nn)) = (u.work.checked_add(10), u.stored_nodes.checked_add(1)) {
+            if nw <= l.max_work
+                && nn <= l.max_stored_nodes
+                && l.max_logical_nodes >= 1
+                && l.max_depth >= 1
+            {
+                u.work = nw;
+                u.stored_nodes = nn;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_charge_scalar_unary(&mut self) -> bool {
+        let u = &mut self.meter.usage;
+        let l = &self.meter.limits;
+        if let (Some(nw), Some(nn)) = (u.work.checked_add(7), u.stored_nodes.checked_add(1)) {
+            if nw <= l.max_work
+                && nn <= l.max_stored_nodes
+                && l.max_logical_nodes >= 1
+                && l.max_depth >= 1
+            {
+                u.work = nw;
+                u.stored_nodes = nn;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_copy_aggregate_in_window(&self, value: &CheckedValue) -> bool {
+        let ValueRepr::Heap(node) = &value.repr else {
+            return false;
+        };
+        match &node.payload {
+            Payload::Struct { ty, .. } | Payload::Enum { ty, .. } => {
+                node.program.is_none()
+                    && node.largest_list_length.is_none()
+                    && self
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| s.declaration(ty).is_ok())
+                    && self.meter.check_metrics(node.metrics).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_charge_as_scalar(&mut self) -> bool {
+        let u = &mut self.meter.usage;
+        let l = &self.meter.limits;
+        if let Some(nw) = u.work.checked_add(3) {
+            if nw <= l.max_work && l.max_logical_nodes >= 1 && l.max_depth >= 1 {
+                u.work = nw;
+                return true;
+            }
+        }
+        false
+    }
+
     /// A metered Arc copy, never a deep copy. Successful cost: 4.
     #[inline(always)]
     pub fn copy(&mut self, value: &CheckedValue) -> Result<CheckedValue, ValueError> {
-        // Fast path for inline scalars (Int, Bool, Float, OptionInt, ResultOkInt): exact cost 4 work + 1 ref copy.
-        if !matches!(value.repr, ValueRepr::Heap(_)) {
-            let u = &mut self.meter.usage;
-            let l = &self.meter.limits;
-            if let (Some(nw), Some(nr)) = (
-                u.work.checked_add(4),
-                u.reference_copies.checked_add(1),
-            ) {
-                if nw <= l.max_work
-                    && nr <= l.max_reference_copies
-                    && l.max_logical_nodes >= 1
-                    && l.max_depth >= 1
-                {
-                    u.work = nw;
-                    u.reference_copies = nr;
-                    return Ok(value.clone());
+        let u = &mut self.meter.usage;
+        let l = &self.meter.limits;
+        match &value.repr {
+            ValueRepr::Heap(node) => {
+                if let Payload::String(text) = &node.payload {
+                    let n = text.len();
+                    if let (Some(nw), Some(nr)) = (
+                        u.work.checked_add(4),
+                        u.reference_copies.checked_add(1),
+                    ) {
+                        if nw <= l.max_work
+                            && nr <= l.max_reference_copies
+                            && n <= l.max_string_bytes
+                            && n <= l.max_logical_string_bytes
+                            && l.max_logical_nodes >= 1
+                            && l.max_depth >= 1
+                        {
+                            u.work = nw;
+                            u.reference_copies = nr;
+                            return Ok(value.clone());
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let (Some(nw), Some(nr)) = (
+                    u.work.checked_add(4),
+                    u.reference_copies.checked_add(1),
+                ) {
+                    if nw <= l.max_work
+                        && nr <= l.max_reference_copies
+                        && l.max_logical_nodes >= 1
+                        && l.max_depth >= 1
+                    {
+                        u.work = nw;
+                        u.reference_copies = nr;
+                        return Ok(value.clone());
+                    }
                 }
             }
         }
@@ -1770,7 +2006,60 @@ impl ValueContext {
     }
 
     /// Validates the whole parent before checking/copying its child; cost: 6.
+    #[inline]
     pub fn field(
+        &mut self,
+        value: &CheckedValue,
+        index: usize,
+    ) -> Result<CheckedValue, ValueError> {
+        if let ValueRepr::Heap(node) = &value.repr {
+            if node.program.is_none() && node.largest_list_length.is_none() {
+                if let Payload::Struct { ty, fields } = &node.payload {
+                    if let (Some(schema), Some(child)) = (self.schema.as_ref(), fields.get(index)) {
+                        if schema.declaration(ty).is_ok()
+                            && self.meter.check_metrics(node.metrics).is_ok()
+                        {
+                            let child_ok = match &child.repr {
+                                ValueRepr::Heap(cnode) => match &cnode.payload {
+                                    Payload::String(text) => {
+                                        let n = text.len();
+                                        let l = &self.meter.limits;
+                                        n <= l.max_string_bytes
+                                            && n <= l.max_logical_string_bytes
+                                            && l.max_logical_nodes >= 1
+                                            && l.max_depth >= 1
+                                    }
+                                    _ => false,
+                                },
+                                _ => {
+                                    let l = &self.meter.limits;
+                                    l.max_logical_nodes >= 1 && l.max_depth >= 1
+                                }
+                            };
+                            if child_ok {
+                                let u = &mut self.meter.usage;
+                                let l = &self.meter.limits;
+                                if let (Some(nw), Some(nr)) = (
+                                    u.work.checked_add(6),
+                                    u.reference_copies.checked_add(1),
+                                ) {
+                                    if nw <= l.max_work && nr <= l.max_reference_copies {
+                                        u.work = nw;
+                                        u.reference_copies = nr;
+                                        return Ok(child.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.field_slow(value, index)
+    }
+
+    #[inline(never)]
+    fn field_slow(
         &mut self,
         value: &CheckedValue,
         index: usize,
@@ -1837,7 +2126,32 @@ impl ValueContext {
         Ok(result)
     }
 
+    #[inline]
     pub fn variant(&mut self, value: &CheckedValue) -> Result<usize, ValueError> {
+        if let ValueRepr::Heap(node) = &value.repr {
+            if node.program.is_none() && node.largest_list_length.is_none() {
+                if let Payload::Enum { ty, variant, .. } = &node.payload {
+                    if self
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| s.declaration(ty).is_ok())
+                        && self.meter.check_metrics(node.metrics).is_ok()
+                    {
+                        if let Some(nw) = self.meter.usage.work.checked_add(3) {
+                            if nw <= self.meter.limits.max_work {
+                                self.meter.usage.work = nw;
+                                return Ok(*variant);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.variant_slow(value)
+    }
+
+    #[inline(never)]
+    fn variant_slow(&mut self, value: &CheckedValue) -> Result<usize, ValueError> {
         self.meter.charge(1)?;
         check_input(
             self.schema.as_ref(),
@@ -2029,24 +2343,47 @@ impl ValueContext {
         value: &CheckedValue,
         expected: &Type,
     ) -> Result<(), ValueError> {
-        // Fast path for inline scalars matching their declared local type (exact cost: 3 work).
-        let inline_match = matches!(
-            (&value.repr, expected),
+        let l = &self.meter.limits;
+        let fast_ok = match (&value.repr, expected) {
             (ValueRepr::Int(_), Type::Int)
-                | (ValueRepr::Bool(_), Type::Bool)
-                | (ValueRepr::Float(_), Type::Float)
-                | (
-                    ValueRepr::OptionSomeInt(_) | ValueRepr::OptionNoneInt,
-                    Type::OptionInt
-                )
-                | (ValueRepr::ResultOkInt(_), Type::ResultInt)
-        );
-        if inline_match {
-            let u = &mut self.meter.usage;
-            let l = &self.meter.limits;
-            if let Some(nw) = u.work.checked_add(3) {
-                if nw <= l.max_work && l.max_logical_nodes >= 1 && l.max_depth >= 1 {
-                    u.work = nw;
+            | (ValueRepr::Bool(_), Type::Bool)
+            | (ValueRepr::Float(_), Type::Float)
+            | (
+                ValueRepr::OptionSomeInt(_) | ValueRepr::OptionNoneInt,
+                Type::OptionInt,
+            )
+            | (ValueRepr::ResultOkInt(_), Type::ResultInt) => {
+                l.max_logical_nodes >= 1 && l.max_depth >= 1
+            }
+            (ValueRepr::Heap(node), Type::String) => match &node.payload {
+                Payload::String(text) => {
+                    let n = text.len();
+                    n <= l.max_string_bytes
+                        && n <= l.max_logical_string_bytes
+                        && l.max_logical_nodes >= 1
+                        && l.max_depth >= 1
+                }
+                _ => false,
+            },
+            (ValueRepr::Heap(node), Type::Named(expected)) => match &node.payload {
+                Payload::Struct { ty, .. } | Payload::Enum { ty, .. } => {
+                    ty == expected
+                        && node.program.is_none()
+                        && node.largest_list_length.is_none()
+                        && self
+                            .schema
+                            .as_ref()
+                            .is_some_and(|s| s.declaration(expected).is_ok())
+                        && self.meter.check_metrics(node.metrics).is_ok()
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if fast_ok {
+            if let Some(nw) = self.meter.usage.work.checked_add(3) {
+                if nw <= l.max_work {
+                    self.meter.usage.work = nw;
                     return Ok(());
                 }
             }

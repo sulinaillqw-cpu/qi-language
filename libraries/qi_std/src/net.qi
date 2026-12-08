@@ -357,155 +357,28 @@ fun is_blocked_ipv6_literal(host: String) -> Bool {
 /// Returns `true` if `host` targets localhost, `.local`/`.internal`, blocked IPv6,
 /// or any private/loopback/metadata IPv4 address (including hex/octal/uint32 forms).
 fun is_blocked_egress_host(host: String) -> Bool {
-    let h = strip_trailing_dots(text.to_lower_ascii(host))
-    if string_is_empty(h) {
-        return true
-    }
-    if h == "localhost" || text.ends_with(h, ".localhost") || text.ends_with(h, ".local") || text.ends_with(h, ".internal") {
-        return true
-    }
-    if text.contains(h, ":") {
-        return is_blocked_ipv6_literal(h)
-    }
-    match parse_ipv4_lenient(h) {
-        Ipv4Result::Ok(ip) => { return is_private_or_loopback_ipv4(ip) }
-        Ipv4Result::Err(_) => { return false }
-    }
+    return net_inspect_native(host, 1) == "1"
 }
 
 /// Strictly parses a URL (`scheme://host[:port][/path]`), rejecting whitespace,
 /// control characters, backslashes, and malformed authorities.
 fun parse_url(raw: String) -> UrlResult {
-    let n = string_length(raw)
-    if n == 0 {
-        return UrlResult::Err("URL must not be empty")
+    let res = net_inspect_native(raw, 0)
+    if text.starts_with(res, "err:") {
+        return UrlResult::Err(string_slice_chars(res, 4, string_length(res)))
     }
-    for i in 0..n {
-        let ch = string_char_at(raw, i)
-        if ch <= 32 {
-            return UrlResult::Err("URL contains whitespace, control char, or backslash")
-        }
-        if ch == 92 {
-            return UrlResult::Err("URL contains whitespace, control char, or backslash")
-        }
-        if ch == 127 {
-            return UrlResult::Err("URL contains whitespace, control char, or backslash")
-        }
+    let sep = string_from_char(31)
+    let parts = text.split(res, sep)
+    if list_length(parts) != 7 {
+        return UrlResult::Err("internal URL parse error")
     }
-    let sep = text.index_of(raw, "://")
-    if sep <= 0 {
-        return UrlResult::Err("URL missing scheme://")
-    }
-    let scheme = text.to_lower_ascii(text.slice_chars(raw, 0, sep))
-    if !text.is_ascii_alpha(string_char_at(scheme, 0)) {
-        return UrlResult::Err("URL scheme must start with ASCII letter")
-    }
-    for i in 1..string_length(scheme) {
-        let ch = string_char_at(scheme, i)
-        if !text.is_ascii_alpha(ch) && !text.is_ascii_digit(ch) && ch != 43 && ch != 45 && ch != 46 {
-            return UrlResult::Err("URL scheme contains invalid character")
-        }
-    }
-    let rest = text.slice_chars(raw, sep + 3, n)
-    let rlen = string_length(rest)
-    let auth_end = rlen
-    for i in 0..rlen {
-        let ch = string_char_at(rest, i)
-        if ch == 47 || ch == 63 || ch == 35 {
-            auth_end = i
-            break
-        }
-    }
-    let authority = text.slice_chars(rest, 0, auth_end)
-    let path = text.slice_chars(rest, auth_end, rlen)
-    if string_is_empty(authority) {
-        return UrlResult::Err("URL missing authority/host")
-    }
-    let has_userinfo = text.contains(authority, "@")
-    let hostport = authority
-    if has_userinfo {
-        let at_idx = 0
-        let alen = string_length(authority)
-        for i in 0..alen {
-            if string_char_at(authority, i) == 64 {
-                at_idx = i
-            }
-        }
-        hostport = text.slice_chars(authority, at_idx + 1, alen)
-    }
-    let hplen = string_length(hostport)
-    if hplen == 0 {
-        return UrlResult::Err("URL missing host")
-    }
-    let default_port = -1
-    if scheme == "https" {
-        default_port = 443
-    } else if scheme == "http" {
-        default_port = 80
-    }
-    if string_char_at(hostport, 0) == 91 {
-        let rb = text.index_of(hostport, "]")
-        if rb <= 1 {
-            return UrlResult::Err("invalid bracketed IPv6 host")
-        }
-        let host = text.to_lower_ascii(text.slice_chars(hostport, 1, rb))
-        let host_for_parse = host
-        let pct_idx = text.index_of(host, "%25")
-        if pct_idx >= 0 {
-            if pct_idx + 3 >= string_length(host) {
-                return UrlResult::Err("invalid IPv6 zone identifier")
-            }
-            host_for_parse = text.slice_chars(host, 0, pct_idx)
-        } else if text.contains(host, "%") {
-            return UrlResult::Err("invalid percent encoding in IPv6 host")
-        }
-        if list_length(parse_ipv6_groups(host_for_parse)) != 8 {
-            return UrlResult::Err("invalid IPv6 literal in bracketed host")
-        }
-        let port = default_port
-        if rb + 1 < hplen {
-            if string_char_at(hostport, rb + 1) != 58 {
-                return UrlResult::Err("unexpected characters after IPv6 host")
-            }
-            let p_str = text.slice_chars(hostport, rb + 2, hplen)
-            port = parse_uint_base(p_str, 10, 65535)
-            if port <= 0 {
-                return UrlResult::Err("invalid URL port")
-            }
-        }
-        return UrlResult::Ok(ParsedUrl(
-            scheme: scheme,
-            has_userinfo: has_userinfo,
-            host: host,
-            is_ipv6: true,
-            port: port,
-            path: path
-        ))
-    }
-    let colon = text.index_of(hostport, ":")
-    let host = hostport
-    let port = default_port
-    if colon >= 0 {
-        host = text.slice_chars(hostport, 0, colon)
-        let p_str = text.slice_chars(hostport, colon + 1, hplen)
-        if text.contains(p_str, ":") {
-            return UrlResult::Err("unbracketed IPv6 or multiple colons in authority")
-        }
-        port = parse_uint_base(p_str, 10, 65535)
-        if port <= 0 {
-            return UrlResult::Err("invalid URL port")
-        }
-    }
-    host = text.to_lower_ascii(host)
-    if string_is_empty(host) {
-        return UrlResult::Err("URL missing host")
-    }
+    let port = result_unwrap_or_int(int_from_string(parts[4]), -1)
     return UrlResult::Ok(ParsedUrl(
-        scheme: scheme,
-        has_userinfo: has_userinfo,
-        host: host,
-        is_ipv6: false,
+        scheme: parts[1],
+        has_userinfo: parts[6] == "1",
+        host: parts[2],
+        is_ipv6: parts[3] == "1",
         port: port,
-        path: path
+        path: parts[5]
     ))
 }

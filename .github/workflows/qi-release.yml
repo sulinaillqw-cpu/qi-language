@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 1.0.2)'
+        description: 'Release version label (e.g. 1.1.0)'
         required: false
-        default: '1.0.2'
+        default: '1.1.0'
 
 permissions:
   contents: read
@@ -153,6 +153,28 @@ jobs:
           - **Zero-Rust Python wheels** (`qi_runtime-*.whl`): self-contained `pip install` packages with bundled native `qi_runtime_capi` libraries (`win_amd64`, `manylinux2014_x86_64`, `macosx_13_0_arm64`).
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
           - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
+
+          ### What's New in v1.1.0 (Shared Bytecode v16, `lyi_vm` VM-1/VM-2 5× Pure Interpreter Upgrade & ARM64 + Host-Trampoline JIT)
+          - **Shared Bytecode v16 — Zero-`unsafe` Native Text, Regex, JSON & SSRF Primitives (`lyi_stdlib` / `lyi_bytecode` / `lyi_build` / `qi_std`)**:
+            - Added 6 deterministic, 64-byte chunk-metered, zero-external-crate, zero-`unsafe` opcodes (`v10–v16` backward compatible, 127/127 frozen compatibility policy checks passing):
+              - `string_to_lower_ascii`, `string_to_upper_ascii`, `string_trim_ascii` (zero-copy / linear-time ASCII text transforms).
+              - `pattern_exec_native` (256-entry LRU Thompson NFA regex engine — O(N·M) linear time, zero ReDoS).
+              - `json_query_native` (strict RFC 8259 duplicate-key-rejecting validator + dot-path & `\x1f` multi-path batch extractor).
+              - `net_inspect_native` (strict URL + RFC 4291 IPv6 / obfuscated IPv4 SSRF egress classifier).
+            - Wired transparently into `qi_std.text`, `qi_std.pattern`, `qi_std.json`, `qi_std.jwt`, and `qi_std.net` — cutting the 26-case Official AI Security Policy Pack from `2,056,953` → **`16,304` instructions (-126×)** and P50 latency from `2,653 µs` → **`28 µs` (94.8× faster than v1.0.2)**.
+          - **`lyi_vm` VM-1 + VM-2 Pure-Interpreter Overhaul (Zero `unsafe`, 100% Exact Limit Preservation)**:
+            - **VM-1 (Register-Batched Accounting & Strided Checks)**: Eliminated 10+ redundant `Arc<AtomicBool>::load(Acquire)` checks per `call()`/`reserve()`/`workspace()`/aggregate op; hot instructions run in 32-instruction register-batched windows (always checking cancellation/deadline before instruction #1 and falling back to exact step-by-step execution within 20 units of any limit).
+            - **VM-2 (8-Byte `CompactOp` Stream + Split Hot/Cold Loop)**: Compiled verified ~56-byte `Instruction` enums into a fixed **8-byte `CompactOp`** stream (8 ops per 64B L1 cache line) with pre-resolved fast type tags and a bounded 64-entry LRU + 4-slot lock-free thread-local cache; split the L1i-resident hot loop (`execute_compact`) from `#[inline(never)]` medium/cold handlers.
+            - **Pure Interpreter (WITHOUT JIT) Speedup**: `lcg_100k` `43,238 µs` → **`8,203 µs` (5.27×, 280.4 MIPS — faster than CPython 3.12's `9,509 µs`)**, `fib_24` `30,824 µs` → **`6,946 µs` (4.44×, 216.0 MIPS)**, `string_scan` `5,998 µs` → **`1,610 µs` (3.72×, 198.9 MIPS)**, `call_chain_25k` `18,154 µs` → **`3,815 µs` (4.76×, 242.5 MIPS)**, `struct_enum_list` `2,422 µs` → **`1,338 µs` (1.81×)**, and `guardrail_v16` **`693 µs`** (beating CPython 3.12's `700 µs`).
+          - **Native ARM64 (AArch64) CPU JIT + Host Call Trampoline (`crates/qi_jit`)**:
+            - Added zero-dependency native AArch64 machine-code backend (`aarch64.rs`) supporting Apple Silicon (`MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate`) and Linux/Android AArch64 (`mprotect(RX)` + `dc cvau`/`ic ivau`/`isb`), verified live on GitHub Actions `macos-latest`.
+            - Added **Host Call Trampoline** on both x86-64 and AArch64 so JIT-compiled scalar loops calling non-JIT string/list/regex/JSON helper functions stay in native machine code while propagating exact remaining instruction budgets, `ListPolicy`, `stdout`, and errors.
+          - **Measured End-to-End Highlights (Windows x64 Release, AMD Ryzen 9 9955HX)**:
+            - `jwt.verify_hs256` (pure VM): `303 µs` (v1.0.2) → **`28 µs`** (**10.8×** vs v1.0.2, **38.0×** vs v1.0.1); via Python C ABI: `393.1 µs` → **`47.6 µs`** (**8.26×**).
+            - `ssrf_ipv6_imds` (pure VM): `218 µs` → **`10 µs`** (**21.8×**); `guardrail_policy` (pure VM): `101 µs` → **`10 µs`** (**10.1×**).
+            - **10k Golden Replay (`REPLAY_10K`)**: `2,900 RPS` / P50 `369 µs` → **`23,771.6 RPS` / P50 `17 µs`** (`0.421 s`, 10k/10k zero drift — **8.17× RPS / 21.7× P50**).
+            - **40k 8-Thread C ABI Soak**: `10,418 RPS` / P50 `759.8 µs` → **`19,785.0 RPS` / P50 `322.8 µs`** (`live_handles = 0`).
+            - **500k 16-Thread Heavy Soak** (+50 signed `.lybc` hot-swaps + 120 circuit breaks): **`26,740.4 RPS`** (peak wave `28,765.1 RPS`), P50 **`414.6 µs`**, RSS **`36.68 MiB`**, **`live_handles = 0`**.
 
           ### What's New in v1.0.2 (Native x86-64 CPU JIT, Bounded 16 MiB Resident Code Cache & 3.5× JWT / VM Hot-Path Speedup)
           - **Zero-Dependency Native x86-64 CPU JIT (`crates/qi_jit`)**:

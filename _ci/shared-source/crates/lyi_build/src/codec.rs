@@ -12,7 +12,8 @@ pub const NEW_ARTIFACT_FORMAT_VERSION: u16 = 11;
 pub const FLOAT_ARTIFACT_FORMAT_VERSION: u16 = 12;
 pub const V13_ARTIFACT_FORMAT_VERSION: u16 = 13;
 pub const V14_ARTIFACT_FORMAT_VERSION: u16 = 14;
-pub const LATEST_ARTIFACT_FORMAT_VERSION: u16 = 15;
+pub const V15_ARTIFACT_FORMAT_VERSION: u16 = 15;
+pub const LATEST_ARTIFACT_FORMAT_VERSION: u16 = 16;
 const HEADER: u64 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +287,7 @@ pub fn decode_artifact(
         13 => decode_version(bytes, options, 13),
         14 => decode_version(bytes, options, 14),
         15 => decode_version(bytes, options, 15),
+        16 => decode_version(bytes, options, 16),
         _ => Err(empty(CodecErrorKind::UnsupportedVersion)),
     }
 }
@@ -362,6 +364,21 @@ pub fn write_v14_artifact(
         path,
         options,
         V14_ARTIFACT_FORMAT_VERSION,
+    )
+}
+/// Explicit v15 fast text/codec format, preserved after v16.
+pub fn write_v15_artifact(
+    program: &VerifiedProgram,
+    metadata: &ArtifactMetadata,
+    path: &Path,
+    options: &CodecOptions<'_>,
+) -> Result<(), CodecError> {
+    write_artifact_version(
+        program,
+        metadata,
+        path,
+        options,
+        V15_ARTIFACT_FORMAT_VERSION,
     )
 }
 fn write_artifact_version(
@@ -999,6 +1016,12 @@ fn write_instruction(
         Instruction::CodecBase64UrlEncode { .. } => 93,
         Instruction::CodecBase64UrlDecode { .. } => 94,
         Instruction::CodecHexToBase64Url { .. } => 95,
+        Instruction::StringToLowerAscii { .. } => 96,
+        Instruction::StringToUpperAscii { .. } => 97,
+        Instruction::StringTrimAscii { .. } => 98,
+        Instruction::PatternExecNative { .. } => 99,
+        Instruction::JsonQueryNative { .. } => 100,
+        Instruction::NetInspectNative { .. } => 101,
         Instruction::ListFindKey { .. } => 82,
         Instruction::ListSet { .. } => 78,
         Instruction::ListRemove { .. } => 79,
@@ -1081,6 +1104,9 @@ fn write_instruction(
         Instruction::ListAppend { .. } => 60,
         Instruction::SystemCall { .. } => 61,
     };
+    if instruction.requires_v16() && m.version < 16 {
+        return Err(m.error(CodecErrorKind::InvalidInstruction, out.len));
+    }
     if instruction.requires_v15() && m.version < 15 {
         return Err(m.error(CodecErrorKind::InvalidInstruction, out.len));
     }
@@ -1586,6 +1612,14 @@ pub fn encode_v14_artifact(
     encode_metered_version(program, metadata, options, V14_ARTIFACT_FORMAT_VERSION)
         .map(|(bytes, _)| bytes)
 }
+pub fn encode_v15_artifact(
+    program: &VerifiedProgram,
+    metadata: &ArtifactMetadata,
+    options: &CodecOptions<'_>,
+) -> Result<Vec<u8>, CodecError> {
+    encode_metered_version(program, metadata, options, V15_ARTIFACT_FORMAT_VERSION)
+        .map(|(bytes, _)| bytes)
+}
 fn encode_metered_version(
     program: &VerifiedProgram,
     metadata: &ArtifactMetadata,
@@ -2013,6 +2047,7 @@ fn read_instruction(
         63..=77 if m.version >= 12 => {}
         83..=90 if m.version >= 14 => {}
         91..=95 if m.version >= 15 => {}
+        96..=101 if m.version >= 16 => {}
         82 if m.version >= 13 => {
             a = r.u32(m)?;
             b = r.u32(m)?;
@@ -2098,6 +2133,12 @@ fn read_instruction(
         93 => Instruction::CodecBase64UrlEncode { span },
         94 => Instruction::CodecBase64UrlDecode { span },
         95 => Instruction::CodecHexToBase64Url { span },
+        96 => Instruction::StringToLowerAscii { span },
+        97 => Instruction::StringToUpperAscii { span },
+        98 => Instruction::StringTrimAscii { span },
+        99 => Instruction::PatternExecNative { span },
+        100 => Instruction::JsonQueryNative { span },
+        101 => Instruction::NetInspectNative { span },
         82 => Instruction::ListFindKey {
             ty: list.unwrap(),
             field: b as usize,

@@ -14,10 +14,12 @@
 //!   the zero-`unsafe` `lyi_vm` interpreter (e.g., heap strings/lists/structs,
 //!   `wasm32`, `aarch64`, debug/trace/coverage observers, or tight `max_work`).
 
+mod aarch64;
 pub mod cache;
 mod memory;
 mod x86_64;
 
+use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -25,32 +27,109 @@ use lyi_bytecode::{FunctionId, Type, VerifiedProgram};
 use lyi_diagnostics::{SourceId, Span};
 use lyi_hir::{FiniteFloat, FloatError};
 use lyi_vm::{
-    CancellationToken, CheckedExecution, CheckedExecutionLimitKind, CheckedExecutionLimits,
-    CheckedExecutionUsage, CheckedListExecution, CheckedListRuntimeError, CheckedRuntimeError,
-    CheckedRuntimeErrorKind, CheckedValue, ListPolicy, ListUsage, RuntimeError, ValueContext,
-    ValueUsage,
+    run_checked_function, run_checked_function_with_lists, CheckedExecution,
+    CheckedExecutionLimitKind, CheckedExecutionLimits, CheckedExecutionUsage,
+    CheckedListExecution, CheckedListRuntimeError, CheckedRuntimeError, CheckedRuntimeErrorKind,
+    CheckedValue, ListPolicy, ListUsage, RuntimeError, ValueContext, ValueUsage,
 };
 
+#[cfg(all(target_arch = "aarch64", unix))]
+use aarch64::CompiledAArch64Module;
 pub use cache::{CacheConfig, CacheStats, ResidentCodeCache};
+#[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+use x86_64::CompiledX86Module;
 use x86_64::{
-    CompiledX86Module, JitContext, FAULT_ASSERT_FAILED, FAULT_CALL_DEPTH, FAULT_CANCELLED,
-    FAULT_DEADLINE, FAULT_DIV_ZERO, FAULT_FLOAT_DIV_ZERO, FAULT_FLOAT_NON_FINITE,
-    FAULT_FLOAT_OUT_OF_RANGE, FAULT_INT_OVERFLOW, FAULT_LIMIT_INSTRUCTIONS, FAULT_NONE,
-    FAULT_SHIFT_RANGE, OP_ADD, OP_DIV, OP_MUL, OP_NEG, OP_SHL, OP_SHR, OP_SUB,
+    JitContext, FAULT_ASSERT_FAILED, FAULT_CALL_DEPTH, FAULT_CANCELLED, FAULT_DEADLINE,
+    FAULT_DIV_ZERO, FAULT_FLOAT_DIV_ZERO, FAULT_FLOAT_NON_FINITE, FAULT_FLOAT_OUT_OF_RANGE,
+    FAULT_HOST_ERROR, FAULT_INT_OVERFLOW, FAULT_LIMIT_INSTRUCTIONS, FAULT_NONE, FAULT_SHIFT_RANGE,
+    OP_ADD, OP_DIV, OP_MUL, OP_NEG, OP_SHL, OP_SHR, OP_SUB,
 };
+
+enum NativeModule {
+    #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+    X86(CompiledX86Module),
+    #[cfg(all(target_arch = "aarch64", unix))]
+    Arm64(CompiledAArch64Module),
+}
+
+#[allow(unused_variables)]
+impl NativeModule {
+    fn mapped_bytes(&self) -> usize {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => m.mapped_bytes(),
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(ref m) => m.mapped_bytes(),
+        }
+    }
+
+    fn code_bytes(&self) -> usize {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => m.code_bytes(),
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(ref m) => m.code_bytes(),
+        }
+    }
+
+    fn has_function(&self, id: FunctionId) -> bool {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => m.has_function(id),
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(ref m) => m.has_function(id),
+        }
+    }
+
+    fn param_types(&self, id: FunctionId) -> Option<&[Type]> {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => m.param_types(id),
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(ref m) => m.param_types(id),
+        }
+    }
+
+    fn return_type(&self, id: FunctionId) -> Option<&Type> {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => m.return_type(id),
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(ref m) => m.return_type(id),
+        }
+    }
+
+    fn fault_span(&self, fn_id: u32, pc: usize) -> Option<Span> {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => m.fault_span(fn_id, pc),
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(ref m) => m.fault_span(fn_id, pc),
+        }
+    }
+
+    fn invoke(&self, id: FunctionId, ctx: &mut JitContext, args: &[i64]) -> u64 {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => m.invoke(id, ctx, args),
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(ref m) => m.invoke(id, ctx, args),
+        }
+    }
+}
 
 /// A compiled native module stored inside [`ResidentCodeCache`].
 pub struct CompiledModule {
-    inner: Option<CompiledX86Module>,
+    inner: Option<NativeModule>,
 }
 
 impl CompiledModule {
     pub fn mapped_bytes(&self) -> usize {
-        self.inner.as_ref().map_or(0, CompiledX86Module::mapped_bytes)
+        self.inner.as_ref().map_or(0, NativeModule::mapped_bytes)
     }
 
     pub fn code_bytes(&self) -> usize {
-        self.inner.as_ref().map_or(0, CompiledX86Module::code_bytes)
+        self.inner.as_ref().map_or(0, NativeModule::code_bytes)
     }
 
     pub fn has_function(&self, id: FunctionId) -> bool {
@@ -73,12 +152,19 @@ pub fn cache_stats() -> CacheStats {
 
 /// Returns `true` if the current host architecture & OS supports native JIT execution.
 pub const fn is_native_jit_supported() -> bool {
-    cfg!(all(target_arch = "x86_64", any(windows, unix)))
+    cfg!(any(
+        all(target_arch = "x86_64", any(windows, unix)),
+        all(target_arch = "aarch64", unix)
+    ))
 }
 
-struct HostInterruptState<'a> {
-    cancellation: &'a CancellationToken,
-    deadline: Option<Instant>,
+struct HostState<'a> {
+    verified: &'a VerifiedProgram,
+    limits: &'a CheckedExecutionLimits,
+    list_policy: Option<&'a ListPolicy>,
+    stdout: RefCell<String>,
+    list_usage: RefCell<ListUsage>,
+    host_error: RefCell<Option<CheckedRuntimeError>>,
 }
 
 extern "C" fn check_host_interrupt(ctx: *mut JitContext) -> u64 {
@@ -88,20 +174,187 @@ extern "C" fn check_host_interrupt(ctx: *mut JitContext) -> u64 {
         if ctx.is_null() {
             return FAULT_NONE;
         }
-        let host_ptr = (*ctx).host_state as *const HostInterruptState<'_>;
+        let host_ptr = (*ctx).host_state as *const HostState<'_>;
         if host_ptr.is_null() {
             return FAULT_NONE;
         }
         let host = &*host_ptr;
-        if host.cancellation.is_cancelled() {
+        if host.limits.execution.cancellation.is_cancelled() {
             return FAULT_CANCELLED;
         }
-        if let Some(deadline) = host.deadline {
+        if let Some(deadline) = host.limits.execution.deadline {
             if Instant::now() >= deadline {
                 return FAULT_DEADLINE;
             }
         }
         FAULT_NONE
+    }
+}
+
+extern "C" fn jit_host_call(
+    ctx: *mut JitContext,
+    target_fid: u32,
+    args_ptr: *const i64,
+    argc: usize,
+) -> u64 {
+    // SAFETY: Invoked exclusively from verified JIT trampolines with valid `ctx`
+    // and a contiguous stack buffer of `argc` 64-bit scalar slots.
+    unsafe {
+        if ctx.is_null() {
+            return FAULT_CANCELLED;
+        }
+        let host_ptr = (*ctx).host_state as *const HostState<'_>;
+        if host_ptr.is_null() {
+            return FAULT_CANCELLED;
+        }
+        let host = &*host_ptr;
+        if host.limits.execution.cancellation.is_cancelled() {
+            (*ctx).fault_code = FAULT_CANCELLED;
+            return FAULT_CANCELLED;
+        }
+        if let Some(deadline) = host.limits.execution.deadline {
+            if Instant::now() >= deadline {
+                (*ctx).fault_code = FAULT_DEADLINE;
+                return FAULT_DEADLINE;
+            }
+        }
+
+        let target = FunctionId::new(target_fid);
+        let Some(sigs) = host.verified.program().signatures() else {
+            (*ctx).fault_code = FAULT_CANCELLED;
+            return FAULT_CANCELLED;
+        };
+        let Some(sig) = sigs.get(target.index()) else {
+            (*ctx).fault_code = FAULT_CANCELLED;
+            return FAULT_CANCELLED;
+        };
+        if sig.parameter_types.len() != argc {
+            (*ctx).fault_code = FAULT_CANCELLED;
+            return FAULT_CANCELLED;
+        }
+
+        let raw_args: &[i64] = if argc == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(args_ptr, argc)
+        };
+
+        let mut arg_ctx = ValueContext::scalar_only(host.limits.values);
+        let mut checked_args = Vec::with_capacity(argc);
+        for (ty, &raw) in sig.parameter_types.iter().zip(raw_args.iter()) {
+            let val = match ty {
+                Type::Int => arg_ctx.integer(raw),
+                Type::Bool => arg_ctx.boolean(raw != 0),
+                Type::Float => match FiniteFloat::new(f64::from_bits(raw as u64)) {
+                    Ok(ff) => arg_ctx.float(ff),
+                    Err(_) => {
+                        (*ctx).fault_code = FAULT_FLOAT_NON_FINITE;
+                        return FAULT_FLOAT_NON_FINITE;
+                    }
+                },
+                _ => {
+                    (*ctx).fault_code = FAULT_CANCELLED;
+                    return FAULT_CANCELLED;
+                }
+            };
+            match val {
+                Ok(v) => checked_args.push(v),
+                Err(_) => {
+                    (*ctx).fault_code = FAULT_CANCELLED;
+                    return FAULT_CANCELLED;
+                }
+            }
+        }
+
+        let mut sub_limits = host.limits.clone();
+        sub_limits.execution.max_instructions = (*ctx)
+            .max_instructions
+            .saturating_sub((*ctx).instructions);
+        sub_limits.max_call_depth = ((*ctx).max_call_depth.saturating_sub((*ctx).call_depth)) as usize;
+
+        let res: Result<(CheckedExecution, ListUsage), CheckedRuntimeError> =
+            if let Some(policy) = host.list_policy {
+                run_checked_function_with_lists(
+                    host.verified,
+                    target,
+                    &checked_args,
+                    &sub_limits,
+                    policy,
+                )
+                .map(|ok| (ok.execution, ok.list_usage))
+                .map_err(|e| e.error)
+            } else {
+                run_checked_function(host.verified, target, &checked_args, &sub_limits)
+                    .map(|ok| (ok, zero_list_usage()))
+            };
+
+        match res {
+            Ok((exec, lu)) => {
+                (*ctx).instructions = (*ctx).instructions.saturating_add(exec.instructions_executed);
+                if !exec.stdout.is_empty() {
+                    let mut out = host.stdout.borrow_mut();
+                    out.push_str(&exec.stdout);
+                }
+                {
+                    let mut acc = host.list_usage.borrow_mut();
+                    acc.array_request_bytes = acc
+                        .array_request_bytes
+                        .saturating_add(lu.array_request_bytes);
+                    acc.checkpoints = acc.checkpoints.saturating_add(lu.checkpoints);
+                }
+                let ret_bits = match &sig.return_type {
+                    Type::Unit => 0i64,
+                    Type::Int => match exec
+                        .return_value
+                        .as_ref()
+                        .and_then(|v| arg_ctx.as_int(v).ok())
+                    {
+                        Some(i) => i,
+                        None => {
+                            (*ctx).fault_code = FAULT_CANCELLED;
+                            return FAULT_CANCELLED;
+                        }
+                    },
+                    Type::Bool => match exec
+                        .return_value
+                        .as_ref()
+                        .and_then(|v| arg_ctx.as_bool(v).ok())
+                    {
+                        Some(b) => i64::from(b),
+                        None => {
+                            (*ctx).fault_code = FAULT_CANCELLED;
+                            return FAULT_CANCELLED;
+                        }
+                    },
+                    Type::Float => match exec
+                        .return_value
+                        .as_ref()
+                        .and_then(|v| arg_ctx.as_float(v).ok())
+                    {
+                        Some(f) => f.get().to_bits() as i64,
+                        None => {
+                            (*ctx).fault_code = FAULT_CANCELLED;
+                            return FAULT_CANCELLED;
+                        }
+                    },
+                    _ => {
+                        (*ctx).fault_code = FAULT_CANCELLED;
+                        return FAULT_CANCELLED;
+                    }
+                };
+                (*ctx).return_value = ret_bits;
+                FAULT_NONE
+            }
+            Err(mut err) => {
+                (*ctx).instructions = (*ctx)
+                    .instructions
+                    .saturating_add(err.execution_usage.instructions);
+                err.execution_usage.instructions = (*ctx).instructions;
+                *host.host_error.borrow_mut() = Some(err);
+                (*ctx).fault_code = FAULT_HOST_ERROR;
+                FAULT_HOST_ERROR
+            }
+        }
     }
 }
 
@@ -231,17 +484,23 @@ pub fn try_run_checked_function_with_lists(
     function: FunctionId,
     arguments: &[CheckedValue],
     limits: &CheckedExecutionLimits,
-    _policy: &ListPolicy,
+    policy: &ListPolicy,
 ) -> Option<Result<CheckedListExecution, CheckedListRuntimeError>> {
-    try_run_checked_function(verified, cache_key, function, arguments, limits).map(|res| match res {
-        Ok(execution) => Ok(CheckedListExecution {
+    try_run_checked_function_inner(
+        global_cache(),
+        verified,
+        cache_key,
+        function,
+        arguments,
+        limits,
+        Some(policy),
+    )
+    .map(|res| match res {
+        Ok((execution, list_usage)) => Ok(CheckedListExecution {
             execution,
-            list_usage: zero_list_usage(),
+            list_usage,
         }),
-        Err(error) => Err(CheckedListRuntimeError {
-            error,
-            list_usage: zero_list_usage(),
-        }),
+        Err((error, list_usage)) => Err(CheckedListRuntimeError { error, list_usage }),
     })
 }
 
@@ -255,11 +514,50 @@ pub fn try_run_checked_function_in_cache(
     arguments: &[CheckedValue],
     limits: &CheckedExecutionLimits,
 ) -> Option<Result<CheckedExecution, CheckedRuntimeError>> {
+    try_run_checked_function_inner(cache, verified, cache_key, function, arguments, limits, None)
+        .map(|res| match res {
+            Ok((execution, _)) => Ok(execution),
+            Err((error, _)) => Err(error),
+        })
+}
+
+fn compile_native_for_host(verified: &VerifiedProgram) -> Option<NativeModule> {
+    #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+    {
+        return x86_64::compile_program(verified.program())
+            .ok()
+            .flatten()
+            .map(NativeModule::X86);
+    }
+    #[cfg(all(target_arch = "aarch64", unix))]
+    {
+        return aarch64::compile_program(verified.program())
+            .ok()
+            .flatten()
+            .map(NativeModule::Arm64);
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", any(windows, unix)),
+        all(target_arch = "aarch64", unix)
+    )))]
+    {
+        let _ = verified;
+        None
+    }
+}
+
+fn try_run_checked_function_inner(
+    cache: &ResidentCodeCache,
+    verified: &VerifiedProgram,
+    cache_key: Option<[u8; 32]>,
+    function: FunctionId,
+    arguments: &[CheckedValue],
+    limits: &CheckedExecutionLimits,
+    list_policy: Option<&ListPolicy>,
+) -> Option<Result<(CheckedExecution, ListUsage), (CheckedRuntimeError, ListUsage)>> {
     if !is_native_jit_supported() {
         return None;
     }
-    // Preserve exact fine-grained work/slot/frame/value-node limit tests on the
-    // checked interpreter when limits are intentionally very tight.
     if limits.max_work < limits.execution.max_instructions
         || limits.values.max_work < 10_000
         || limits.max_call_depth == 0
@@ -274,11 +572,8 @@ pub fn try_run_checked_function_in_cache(
     let module = match cache.get(&key) {
         Some(m) => m,
         None => {
-            let compiled = match x86_64::compile_program(verified.program()) {
-                Ok(inner) => Arc::new(CompiledModule { inner }),
-                Err(_) => Arc::new(CompiledModule { inner: None }),
-            };
-            cache.insert(key, compiled)
+            let inner = compile_native_for_host(verified);
+            cache.insert(key, Arc::new(CompiledModule { inner }))
         }
     };
 
@@ -289,33 +584,36 @@ pub fn try_run_checked_function_in_cache(
     let param_types = native.param_types(function)?;
     let return_type = native.return_type(function)?;
     if arguments.len() != param_types.len() {
-        // Delegate arity errors to lyi_vm for exact diagnostics.
         return None;
     }
 
-    // Immediate pre-execution cancellation / deadline check
     if limits.execution.cancellation.is_cancelled() {
         let span = native.fault_span(function.raw(), 0);
-        return Some(Err(CheckedRuntimeError {
-            kind: CheckedRuntimeErrorKind::Cancelled,
-            span,
-            execution_usage: zero_exec_usage(),
-            value_usage: zero_value_usage(),
-        }));
+        return Some(Err((
+            CheckedRuntimeError {
+                kind: CheckedRuntimeErrorKind::Cancelled,
+                span,
+                execution_usage: zero_exec_usage(),
+                value_usage: zero_value_usage(),
+            },
+            zero_list_usage(),
+        )));
     }
     if let Some(deadline) = limits.execution.deadline {
         if Instant::now() >= deadline {
             let span = native.fault_span(function.raw(), 0);
-            return Some(Err(CheckedRuntimeError {
-                kind: CheckedRuntimeErrorKind::DeadlineExceeded,
-                span,
-                execution_usage: zero_exec_usage(),
-                value_usage: zero_value_usage(),
-            }));
+            return Some(Err((
+                CheckedRuntimeError {
+                    kind: CheckedRuntimeErrorKind::DeadlineExceeded,
+                    span,
+                    execution_usage: zero_exec_usage(),
+                    value_usage: zero_value_usage(),
+                },
+                zero_list_usage(),
+            )));
         }
     }
 
-    // Extract scalar arguments via ValueContext to validate types & ownership cleanly.
     let mut values = ValueContext::scalar_only(limits.values);
     let mut raw_args: Vec<i64> = Vec::with_capacity(arguments.len());
     for (arg, ty) in arguments.iter().zip(param_types.iter()) {
@@ -336,14 +634,18 @@ pub fn try_run_checked_function_in_cache(
         }
     }
 
-    let host_state = HostInterruptState {
-        cancellation: &limits.execution.cancellation,
-        deadline: limits.execution.deadline,
+    let host_state = HostState {
+        verified,
+        limits,
+        list_policy,
+        stdout: RefCell::new(String::new()),
+        list_usage: RefCell::new(zero_list_usage()),
+        host_error: RefCell::new(None),
     };
     let mut ctx = JitContext {
         instructions: 0,
         max_instructions: limits.execution.max_instructions,
-        host_state: (&host_state as *const HostInterruptState<'_>) as *const u8,
+        host_state: (&host_state as *const HostState<'_>) as *const u8,
         call_depth: 0,
         max_call_depth: limits.max_call_depth as u64,
         entry_rsp: 0,
@@ -354,9 +656,12 @@ pub fn try_run_checked_function_in_cache(
         return_value: 0,
         interrupt_fn: check_host_interrupt as *const () as usize as u64,
         fault_op_kind: 0,
+        host_call_fn: jit_host_call as *const () as usize as u64,
     };
 
     let fault = native.invoke(function, &mut ctx, &raw_args);
+    let list_usage = *host_state.list_usage.borrow();
+    let stdout = host_state.stdout.into_inner();
     let execution_usage = CheckedExecutionUsage {
         instructions: ctx.instructions,
         work: ctx.instructions,
@@ -364,7 +669,7 @@ pub fn try_run_checked_function_in_cache(
         peak_operand_slots: 0,
         peak_frames: 1,
         peak_frame_slots: param_types.len(),
-        stdout_bytes: 0,
+        stdout_bytes: stdout.len(),
     };
 
     if fault == FAULT_NONE {
@@ -373,59 +678,80 @@ pub fn try_run_checked_function_in_cache(
             Type::Int => match values.integer(ctx.return_value) {
                 Ok(v) => Some(v),
                 Err(error) => {
-                    return Some(Err(CheckedRuntimeError {
-                        kind: CheckedRuntimeErrorKind::Value { error },
-                        span: None,
-                        execution_usage,
-                        value_usage: values.usage(),
-                    }));
+                    return Some(Err((
+                        CheckedRuntimeError {
+                            kind: CheckedRuntimeErrorKind::Value { error },
+                            span: None,
+                            execution_usage,
+                            value_usage: values.usage(),
+                        },
+                        list_usage,
+                    )));
                 }
             },
             Type::Bool => match values.boolean(ctx.return_value != 0) {
                 Ok(v) => Some(v),
                 Err(error) => {
-                    return Some(Err(CheckedRuntimeError {
-                        kind: CheckedRuntimeErrorKind::Value { error },
-                        span: None,
-                        execution_usage,
-                        value_usage: values.usage(),
-                    }));
-                }
-            },
-            Type::Float => {
-                let Ok(ff) = FiniteFloat::new(f64::from_bits(ctx.return_value as u64)) else {
-                    return Some(Err(CheckedRuntimeError {
-                        kind: CheckedRuntimeErrorKind::Runtime(RuntimeError::FloatingPoint {
-                            error: FloatError::NonFinite,
-                            span: native.fault_span(function.raw(), 0).unwrap_or_else(fallback_span),
-                        }),
-                        span: native.fault_span(function.raw(), 0),
-                        execution_usage,
-                        value_usage: values.usage(),
-                    }));
-                };
-                match values.float(ff) {
-                    Ok(v) => Some(v),
-                    Err(error) => {
-                        return Some(Err(CheckedRuntimeError {
+                    return Some(Err((
+                        CheckedRuntimeError {
                             kind: CheckedRuntimeErrorKind::Value { error },
                             span: None,
                             execution_usage,
                             value_usage: values.usage(),
-                        }));
+                        },
+                        list_usage,
+                    )));
+                }
+            },
+            Type::Float => {
+                let Ok(ff) = FiniteFloat::new(f64::from_bits(ctx.return_value as u64)) else {
+                    return Some(Err((
+                        CheckedRuntimeError {
+                            kind: CheckedRuntimeErrorKind::Runtime(RuntimeError::FloatingPoint {
+                                error: FloatError::NonFinite,
+                                span: native.fault_span(function.raw(), 0).unwrap_or_else(fallback_span),
+                            }),
+                            span: native.fault_span(function.raw(), 0),
+                            execution_usage,
+                            value_usage: values.usage(),
+                        },
+                        list_usage,
+                    )));
+                };
+                match values.float(ff) {
+                    Ok(v) => Some(v),
+                    Err(error) => {
+                        return Some(Err((
+                            CheckedRuntimeError {
+                                kind: CheckedRuntimeErrorKind::Value { error },
+                                span: None,
+                                execution_usage,
+                                value_usage: values.usage(),
+                            },
+                            list_usage,
+                        )));
                     }
                 }
             }
             _ => return None,
         };
 
-        return Some(Ok(CheckedExecution {
-            stdout: String::new(),
-            return_value,
-            instructions_executed: ctx.instructions,
-            value_usage: values.usage(),
-            execution_usage,
-        }));
+        return Some(Ok((
+            CheckedExecution {
+                stdout,
+                return_value,
+                instructions_executed: ctx.instructions,
+                value_usage: values.usage(),
+                execution_usage,
+            },
+            list_usage,
+        )));
+    }
+
+    if fault == FAULT_HOST_ERROR {
+        if let Some(err) = host_state.host_error.into_inner() {
+            return Some(Err((err, list_usage)));
+        }
     }
 
     let fault_span = native.fault_span(ctx.fault_fn as u32, ctx.fault_pc as usize);
@@ -484,12 +810,15 @@ pub fn try_run_checked_function_in_cache(
         _ => CheckedRuntimeErrorKind::Cancelled,
     };
 
-    Some(Err(CheckedRuntimeError {
-        kind,
-        span: fault_span,
-        execution_usage,
-        value_usage: values.usage(),
-    }))
+    Some(Err((
+        CheckedRuntimeError {
+            kind,
+            span: fault_span,
+            execution_usage,
+            value_usage: values.usage(),
+        },
+        list_usage,
+    )))
 }
 
 #[cfg(test)]
@@ -500,7 +829,7 @@ mod tests {
         PreparationLimits,
     };
     use lyi_diagnostics::SourceId;
-    use lyi_vm::{run_checked_function, ExecutionLimits, ValueLimits};
+    use lyi_vm::{run_checked_function, CancellationToken, ExecutionLimits, ValueLimits};
 
     fn sp() -> Span {
         Span::new(SourceId::new(1), 0, 1)
@@ -891,5 +1220,118 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn jit_host_trampoline_runs_mixed_scalar_loop_calling_string_helper_with_exact_parity() {
+        // Function 0: non-JIT helper that converts `x` to string and computes its length
+        let helper_fn = BytecodeFunction::with_arity_and_locals(
+            "str_len_helper",
+            sp(),
+            1,
+            0,
+            vec![
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::IntToString { span: sp() },
+                Instruction::StringLength { span: sp() },
+                Instruction::ReturnValue { span: sp() },
+            ],
+        );
+        // Function 1: JIT-compiled scalar loop calling non-JIT `str_len_helper` via Host Trampoline!
+        //   let acc = 0; let i = 0; while i < n { acc = acc + str_len_helper(i * 10); i = i + 1; } return acc;
+        let loop_fn = BytecodeFunction::with_arity_and_locals(
+            "mixed_loop",
+            sp(),
+            1,
+            2,
+            vec![
+                Instruction::ConstInt { value: 0, span: sp() },
+                Instruction::StoreLocal { index: 0, span: sp() }, // acc = 0
+                Instruction::ConstInt { value: 0, span: sp() },
+                Instruction::StoreLocal { index: 1, span: sp() }, // i = 0
+                // pc 4: loop head
+                Instruction::LoadLocal { index: 1, span: sp() },
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::IntLess { span: sp() },
+                Instruction::JumpIfFalse { target: 20, span: sp() },
+                Instruction::LoadLocal { index: 0, span: sp() },
+                Instruction::LoadLocal { index: 1, span: sp() },
+                Instruction::ConstInt { value: 10, span: sp() },
+                Instruction::IntMultiply { span: sp() },
+                Instruction::Call {
+                    target: FunctionId::new(0),
+                    argc: 1,
+                    span: sp(),
+                },
+                Instruction::IntAdd { span: sp() },
+                Instruction::StoreLocal { index: 0, span: sp() },
+                Instruction::LoadLocal { index: 1, span: sp() },
+                Instruction::ConstInt { value: 1, span: sp() },
+                Instruction::IntAdd { span: sp() },
+                Instruction::StoreLocal { index: 1, span: sp() },
+                Instruction::Jump { target: 4, span: sp() },
+                // pc 20: return acc
+                Instruction::LoadLocal { index: 0, span: sp() },
+                Instruction::ReturnValue { span: sp() },
+            ],
+        );
+        let (main_fn, main_sig) = dummy_main();
+        let prog = prep(BytecodeProgram::typed(
+            FunctionId::new(2),
+            vec![helper_fn, loop_fn, main_fn],
+            None,
+            vec![
+                FunctionSignature::new(vec![Type::Int], Type::Int, vec![]),
+                FunctionSignature::new(vec![Type::Int], Type::Int, vec![Type::Int, Type::Int]),
+                main_sig,
+            ],
+        ));
+
+        // Verify AArch64 encoder cleanly compiles the mixed Host-Trampoline program on ALL hosts!
+        let (arm_bytes, arm_entries, _, _, _) = aarch64::emit_aarch64_bytes(prog.program())
+            .expect("aarch64 emit")
+            .expect("mixed loop is eligible");
+        assert!(arm_bytes.len() % 4 == 0 && !arm_bytes.is_empty());
+        assert!(arm_entries.contains_key(&1));
+        assert!(!arm_entries.contains_key(&0));
+
+        if !is_native_jit_supported() {
+            return;
+        }
+        let lim = default_limits(500_000);
+        let mut ctx = ValueContext::scalar_only(lim.values);
+        let n = ctx.integer(25).unwrap();
+        let vm_r = run_checked_function(&prog, FunctionId::new(1), &[n.clone()], &lim).unwrap();
+        let jit_r = try_run_checked_function(&prog, None, FunctionId::new(1), &[n], &lim)
+            .expect("mixed loop must run via native JIT + Host Trampoline")
+            .unwrap();
+        assert_eq!(
+            ctx.as_int(jit_r.return_value.as_ref().unwrap()).unwrap(),
+            ctx.as_int(vm_r.return_value.as_ref().unwrap()).unwrap()
+        );
+        assert_eq!(jit_r.instructions_executed, vm_r.instructions_executed);
+
+        // Verify instruction-budget fault inside the non-JIT callee propagates cleanly!
+        let tight = default_limits(50);
+        let n_big = ctx.integer(100).unwrap();
+        let err = try_run_checked_function(&prog, None, FunctionId::new(1), &[n_big], &tight)
+            .expect("jit eligible")
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            CheckedRuntimeErrorKind::LimitExceeded {
+                kind: CheckedExecutionLimitKind::Instructions
+            }
+        );
+    }
+
+    #[test]
+    fn aarch64_emitter_produces_valid_aligned_code_on_all_hosts() {
+        let fib = fib_program();
+        let (bytes, entries, _, _, _) = aarch64::emit_aarch64_bytes(fib.program())
+            .expect("aarch64 emit fib")
+            .expect("fib eligible");
+        assert!(bytes.len() % 4 == 0 && bytes.len() >= 128);
+        assert_eq!(entries[&0] % 64, 0, "AArch64 entry must be 64-byte cache-line aligned");
     }
 }

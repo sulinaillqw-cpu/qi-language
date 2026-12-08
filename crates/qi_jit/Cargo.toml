@@ -1,10 +1,10 @@
 [package]
 name = "qi_jit"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.89"
 publish = false
-description = "Zero-dependency native x86-64 CPU JIT backend and bounded LRU resident code cache for Qi"
+description = "Zero-dependency native x86-64 & AArch64 CPU JIT backend with Host Call Trampoline and bounded LRU resident code cache for Qi"
 
 [dependencies]
 lyi_bytecode = { path = "../../../lianyi编程语言/crates/lyi_bytecode" }

@@ -969,6 +969,25 @@ fn lower_expression(
                     StdlibFunction::CodecHexToBase64Url => Instruction::CodecHexToBase64Url {
                         span: expression.span,
                     },
+                    // Shared v16 additions: fast ASCII case/trim, Thompson NFA regex, strict JSON query, URL/SSRF.
+                    StdlibFunction::StringToLowerAscii => Instruction::StringToLowerAscii {
+                        span: expression.span,
+                    },
+                    StdlibFunction::StringToUpperAscii => Instruction::StringToUpperAscii {
+                        span: expression.span,
+                    },
+                    StdlibFunction::StringTrimAscii => Instruction::StringTrimAscii {
+                        span: expression.span,
+                    },
+                    StdlibFunction::PatternExecNative => Instruction::PatternExecNative {
+                        span: expression.span,
+                    },
+                    StdlibFunction::JsonQueryNative => Instruction::JsonQueryNative {
+                        span: expression.span,
+                    },
+                    StdlibFunction::NetInspectNative => Instruction::NetInspectNative {
+                        span: expression.span,
+                    },
                 });
                 Ok(stdlib.return_type())
             }
@@ -2942,6 +2961,12 @@ mod controlled_lowering {
             StdlibFunction::CodecBase64UrlEncode => Instruction::CodecBase64UrlEncode { span },
             StdlibFunction::CodecBase64UrlDecode => Instruction::CodecBase64UrlDecode { span },
             StdlibFunction::CodecHexToBase64Url => Instruction::CodecHexToBase64Url { span },
+            StdlibFunction::StringToLowerAscii => Instruction::StringToLowerAscii { span },
+            StdlibFunction::StringToUpperAscii => Instruction::StringToUpperAscii { span },
+            StdlibFunction::StringTrimAscii => Instruction::StringTrimAscii { span },
+            StdlibFunction::PatternExecNative => Instruction::PatternExecNative { span },
+            StdlibFunction::JsonQueryNative => Instruction::JsonQueryNative { span },
+            StdlibFunction::NetInspectNative => Instruction::NetInspectNative { span },
         }
     }
 
@@ -3660,6 +3685,12 @@ mod controlled_lowering {
                 | Instruction::CodecBase64UrlEncode { .. }
                 | Instruction::CodecBase64UrlDecode { .. }
                 | Instruction::CodecHexToBase64Url { .. }
+                | Instruction::StringToLowerAscii { .. }
+                | Instruction::StringToUpperAscii { .. }
+                | Instruction::StringTrimAscii { .. }
+                | Instruction::PatternExecNative { .. }
+                | Instruction::JsonQueryNative { .. }
+                | Instruction::NetInspectNative { .. }
                 | Instruction::IntLess { .. }
                 | Instruction::IntLessOrEqual { .. }
                 | Instruction::IntGreater { .. }

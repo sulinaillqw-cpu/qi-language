@@ -109,6 +109,7 @@ impl CheckedFailure {
 }
 
 const DEADLINE_CHECK_STRIDE: u32 = 64;
+const CANCEL_CHECK_STRIDE: u32 = 32;
 
 /// The value copy loop observes the invocation's existing token and absolute
 /// deadline. Its additional checkpoint work is recorded by the List context.
@@ -149,6 +150,7 @@ pub(crate) struct CheckedControl<'a> {
     limits: &'a CheckedExecutionLimits,
     usage: CheckedExecutionUsage,
     deadline_countdown: Cell<u32>,
+    cancel_countdown: Cell<u32>,
 }
 
 impl<'a> CheckedControl<'a> {
@@ -165,6 +167,7 @@ impl<'a> CheckedControl<'a> {
                 stdout_bytes: 0,
             },
             deadline_countdown: Cell::new(0),
+            cancel_countdown: Cell::new(0),
         }
     }
 
@@ -239,6 +242,98 @@ impl<'a> CheckedControl<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn commit_fast_batch(&mut self, instructions: u64, vm_work: u64) {
+        self.usage.instructions += instructions;
+        self.usage.work += vm_work;
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_window_headroom(&self) -> u64 {
+        let rem_instr = self
+            .limits
+            .execution
+            .max_instructions
+            .saturating_sub(self.usage.instructions);
+        // Conservative power-of-two shift (/32 <= /20): 1-cycle shr instead of 64-bit div.
+        let rem_work = self.limits.max_work.saturating_sub(self.usage.work) >> 5;
+        rem_instr.min(rem_work)
+    }
+
+    #[inline(always)]
+    pub(crate) fn checkpoint_window(&self) -> Result<(), CheckedRuntimeErrorKind> {
+        if self.limits.execution.cancellation.is_cancelled() {
+            return Err(CheckedRuntimeErrorKind::Cancelled);
+        }
+        if let Some(end) = self.limits.execution.deadline {
+            let remaining = self.deadline_countdown.get();
+            if remaining == 0 {
+                if Instant::now() >= end {
+                    return Err(CheckedRuntimeErrorKind::DeadlineExceeded);
+                }
+                self.deadline_countdown.set(DEADLINE_CHECK_STRIDE);
+            } else {
+                self.deadline_countdown.set(remaining - 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn before_instruction_hot(&mut self) -> Result<(), CheckedRuntimeErrorKind> {
+        let rem = self.cancel_countdown.get();
+        if rem == 0 {
+            self.checkpoint_kind()?;
+            self.cancel_countdown.set(CANCEL_CHECK_STRIDE - 1);
+        } else {
+            self.cancel_countdown.set(rem - 1);
+        }
+        if self.usage.instructions < self.limits.execution.max_instructions
+            && self.usage.work < self.limits.max_work
+        {
+            self.usage.instructions += 1;
+            self.usage.work += 1;
+            return Ok(());
+        }
+        self.before_instruction_limit_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn checkpoint_kind(&self) -> Result<(), CheckedRuntimeErrorKind> {
+        if self.limits.execution.cancellation.is_cancelled() {
+            return Err(CheckedRuntimeErrorKind::Cancelled);
+        }
+        if let Some(end) = self.limits.execution.deadline {
+            let remaining = self.deadline_countdown.get();
+            if remaining == 0 {
+                if Instant::now() >= end {
+                    return Err(CheckedRuntimeErrorKind::DeadlineExceeded);
+                }
+                self.deadline_countdown.set(DEADLINE_CHECK_STRIDE);
+            } else {
+                self.deadline_countdown.set(remaining - 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn before_instruction_limit_slow(&self) -> Result<(), CheckedRuntimeErrorKind> {
+        if self.usage.instructions >= self.limits.execution.max_instructions {
+            return Err(CheckedRuntimeErrorKind::LimitExceeded {
+                kind: CheckedExecutionLimitKind::Instructions,
+            });
+        }
+        if self.usage.work.checked_add(1).is_none() {
+            return Err(CheckedRuntimeErrorKind::ArithmeticOverflow);
+        }
+        Err(CheckedRuntimeErrorKind::LimitExceeded {
+            kind: CheckedExecutionLimitKind::Work,
+        })
+    }
+
+    #[inline(always)]
     pub(crate) fn before_instruction(&mut self, span: Span) -> Result<(), CheckedFailure> {
         self.checkpoint(Some(span))?;
         if self.usage.instructions >= self.limits.execution.max_instructions {
@@ -258,6 +353,19 @@ impl<'a> CheckedControl<'a> {
         self.usage.work = total;
         self.usage.instructions += 1;
         Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_charge_work(&self, amount: u64) -> bool {
+        self.usage
+            .work
+            .checked_add(amount)
+            .is_some_and(|total| total <= self.limits.max_work)
+    }
+
+    #[inline(always)]
+    pub(crate) fn add_work_prechecked(&mut self, amount: u64) {
+        self.usage.work += amount;
     }
 
     #[inline(always)]
@@ -352,29 +460,6 @@ impl<'a> CheckedControl<'a> {
         Ok(())
     }
 
-    pub(crate) fn reserve_string(
-        &mut self,
-        text: &mut String,
-        additional: usize,
-        span: Option<Span>,
-    ) -> Result<(), CheckedFailure> {
-        self.checkpoint(span)?;
-        let required = text
-            .len()
-            .checked_add(additional)
-            .ok_or_else(|| Self::overflow(span))?;
-        if required > text.capacity() {
-            let capacity = Self::requested_capacity(text.capacity(), required, span)?;
-            self.workspace::<u8>(capacity, span)?;
-            self.charge_work(
-                u64::try_from(text.len()).map_err(|_| Self::overflow(span))?,
-                span,
-            )?;
-            text.reserve_exact(capacity - text.len());
-        }
-        Ok(())
-    }
-
     pub(crate) fn check_string_len(
         &self,
         bytes: usize,
@@ -386,21 +471,6 @@ impl<'a> CheckedControl<'a> {
         }
         if bytes > self.limits.execution.max_string_bytes {
             return Err(Self::limit(CheckedExecutionLimitKind::StringBytes, span));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_stdout_len(
-        &self,
-        bytes: usize,
-        span: Option<Span>,
-    ) -> Result<(), CheckedFailure> {
-        self.checkpoint(span)?;
-        if bytes > isize::MAX as usize {
-            return Err(Self::overflow(span));
-        }
-        if bytes > self.limits.execution.max_stdout_bytes {
-            return Err(Self::limit(CheckedExecutionLimitKind::StdoutBytes, span));
         }
         Ok(())
     }
@@ -436,6 +506,147 @@ impl<'a> CheckedControl<'a> {
         span: Option<Span>,
     ) -> Result<(), CheckedFailure> {
         self.checkpoint(span)?;
+        if slots > self.limits.max_operand_slots {
+            return Err(Self::limit(CheckedExecutionLimitKind::OperandSlots, span));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn workspace_fast<T>(
+        &mut self,
+        capacity: usize,
+        span: Option<Span>,
+    ) -> Result<(), CheckedFailure> {
+        let bytes = capacity
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| Self::overflow(span))?;
+        if bytes > isize::MAX as usize {
+            return Err(Self::overflow(span));
+        }
+        let bytes = u64::try_from(bytes).map_err(|_| Self::overflow(span))?;
+        let total = self
+            .usage
+            .workspace_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| Self::overflow(span))?;
+        if total > self.limits.max_workspace_bytes {
+            return Err(Self::limit(CheckedExecutionLimitKind::WorkspaceBytes, span));
+        }
+        self.charge_work_fast(1, span)?;
+        self.usage.workspace_bytes = total;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn reserve_fast<T>(
+        &mut self,
+        vec: &mut Vec<T>,
+        additional: usize,
+        span: Option<Span>,
+    ) -> Result<(), CheckedFailure> {
+        let required = vec
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| Self::overflow(span))?;
+        if required > vec.capacity() {
+            self.reserve_grow_fast(vec, required, span)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_grow_fast<T>(
+        &mut self,
+        vec: &mut Vec<T>,
+        required: usize,
+        span: Option<Span>,
+    ) -> Result<(), CheckedFailure> {
+        let capacity = Self::requested_capacity(vec.capacity(), required, span)?;
+        self.workspace_fast::<T>(capacity, span)?;
+        self.charge_work_fast(
+            u64::try_from(vec.len()).map_err(|_| Self::overflow(span))?,
+            span,
+        )?;
+        vec.reserve_exact(capacity - vec.len());
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn reserve_string_fast(
+        &mut self,
+        text: &mut String,
+        additional: usize,
+        span: Option<Span>,
+    ) -> Result<(), CheckedFailure> {
+        let required = text
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| Self::overflow(span))?;
+        if required > text.capacity() {
+            let capacity = Self::requested_capacity(text.capacity(), required, span)?;
+            self.workspace_fast::<u8>(capacity, span)?;
+            self.charge_work_fast(
+                u64::try_from(text.len()).map_err(|_| Self::overflow(span))?,
+                span,
+            )?;
+            text.reserve_exact(capacity - text.len());
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn check_string_len_fast(
+        &self,
+        bytes: usize,
+        span: Option<Span>,
+    ) -> Result<(), CheckedFailure> {
+        if bytes > isize::MAX as usize {
+            return Err(Self::overflow(span));
+        }
+        if bytes > self.limits.execution.max_string_bytes {
+            return Err(Self::limit(CheckedExecutionLimitKind::StringBytes, span));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn check_stdout_len_fast(
+        &self,
+        bytes: usize,
+        span: Option<Span>,
+    ) -> Result<(), CheckedFailure> {
+        if bytes > isize::MAX as usize {
+            return Err(Self::overflow(span));
+        }
+        if bytes > self.limits.execution.max_stdout_bytes {
+            return Err(Self::limit(CheckedExecutionLimitKind::StdoutBytes, span));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn ensure_frame_fast(
+        &self,
+        depth: usize,
+        slots: usize,
+        span: Option<Span>,
+    ) -> Result<(), CheckedFailure> {
+        if depth > self.limits.max_call_depth {
+            return Err(Self::limit(CheckedExecutionLimitKind::CallDepth, span));
+        }
+        if slots > self.limits.max_frame_slots {
+            return Err(Self::limit(CheckedExecutionLimitKind::FrameSlots, span));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn ensure_operands_fast(
+        &self,
+        slots: usize,
+        span: Option<Span>,
+    ) -> Result<(), CheckedFailure> {
         if slots > self.limits.max_operand_slots {
             return Err(Self::limit(CheckedExecutionLimitKind::OperandSlots, span));
         }

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Native x86-64 machine-code compiler for verified `lyi_bytecode` programs.
 //!
 //! Compiles all JIT-eligible scalar functions in a `VerifiedProgram` into a
@@ -26,8 +28,9 @@ pub const FAULT_FLOAT_NON_FINITE: u64 = 8;
 pub const FAULT_DEADLINE: u64 = 9;
 pub const FAULT_FLOAT_DIV_ZERO: u64 = 10;
 pub const FAULT_FLOAT_OUT_OF_RANGE: u64 = 11;
+pub const FAULT_HOST_ERROR: u64 = 12;
 
-/// Shared C-layout execution context pinned in `rbx` throughout native execution.
+/// Shared C-layout execution context pinned in `rbx` (x86-64) / `x19` (AArch64).
 #[repr(C)]
 pub struct JitContext {
     pub instructions: u64,          // +0
@@ -35,7 +38,7 @@ pub struct JitContext {
     pub host_state: *const u8,      // +16 (points to HostInterruptState)
     pub call_depth: u64,            // +24
     pub max_call_depth: u64,        // +32
-    pub entry_rsp: u64,             // +40 (16-byte aligned rsp saved by trampoline)
+    pub entry_rsp: u64,             // +40 (16-byte aligned rsp/sp saved by trampoline)
     pub trap_target: u64,           // +48 (absolute address of trampoline trap_exit)
     pub fault_code: u64,            // +56
     pub fault_pc: u64,              // +64
@@ -43,20 +46,22 @@ pub struct JitContext {
     pub return_value: i64,          // +80
     pub interrupt_fn: u64,          // +88 (extern "C" fn(*mut JitContext) -> u64)
     pub fault_op_kind: u64,         // +96 (0=+, 1=-, 2=*, 3=/, 4=neg, 5=<<, 6=>>)
+    pub host_call_fn: u64,          // +104 (extern "C" fn(*mut JitContext, u32, *const i64, usize) -> u64)
 }
 
-const OFF_INSTRUCTIONS: i32 = 0;
-const OFF_MAX_INSTRUCTIONS: i32 = 8;
-const OFF_CALL_DEPTH: i32 = 24;
-const OFF_MAX_CALL_DEPTH: i32 = 32;
-const OFF_ENTRY_RSP: i32 = 40;
-const OFF_TRAP_TARGET: i32 = 48;
-const OFF_FAULT_CODE: i32 = 56;
-const OFF_FAULT_PC: i32 = 64;
-const OFF_FAULT_FN: i32 = 72;
-const OFF_RETURN_VALUE: i32 = 80;
-const OFF_INTERRUPT_FN: i32 = 88;
-const OFF_FAULT_OP_KIND: i32 = 96;
+pub(crate) const OFF_INSTRUCTIONS: i32 = 0;
+pub(crate) const OFF_MAX_INSTRUCTIONS: i32 = 8;
+pub(crate) const OFF_CALL_DEPTH: i32 = 24;
+pub(crate) const OFF_MAX_CALL_DEPTH: i32 = 32;
+pub(crate) const OFF_ENTRY_RSP: i32 = 40;
+pub(crate) const OFF_TRAP_TARGET: i32 = 48;
+pub(crate) const OFF_FAULT_CODE: i32 = 56;
+pub(crate) const OFF_FAULT_PC: i32 = 64;
+pub(crate) const OFF_FAULT_FN: i32 = 72;
+pub(crate) const OFF_RETURN_VALUE: i32 = 80;
+pub(crate) const OFF_INTERRUPT_FN: i32 = 88;
+pub(crate) const OFF_FAULT_OP_KIND: i32 = 96;
+pub(crate) const OFF_HOST_CALL_FN: i32 = 104;
 
 pub const OP_ADD: u64 = 0;
 pub const OP_SUB: u64 = 1;
@@ -66,7 +71,7 @@ pub const OP_NEG: u64 = 4;
 pub const OP_SHL: u64 = 5;
 pub const OP_SHR: u64 = 6;
 
-const CANCEL_STRIDE: i32 = 64;
+pub(crate) const CANCEL_STRIDE: i32 = 64;
 
 /// A compiled native x86-64 module containing one or more JIT-eligible functions
 /// packed into a single 64-byte-aligned W^X executable memory region.
@@ -202,7 +207,8 @@ pub fn find_eligible_functions(program: &BytecodeProgram) -> HashSet<u32> {
             eligible.insert(idx as u32);
         }
     }
-    // Fixed-point prune: a function calling a non-eligible function is not eligible.
+    // Fixed-point prune: keep functions whose callees are either JIT-eligible
+    // OR have scalar-only ABI signatures (invoked via Host Call Trampoline).
     loop {
         let mut removed = Vec::new();
         for &fid in &eligible {
@@ -210,8 +216,14 @@ pub fn find_eligible_functions(program: &BytecodeProgram) -> HashSet<u32> {
                 for inst in &f.instructions {
                     if let Instruction::Call { target, .. } = inst {
                         if !eligible.contains(&target.raw()) {
-                            removed.push(fid);
-                            break;
+                            let host_callable = sigs.get(target.index()).is_some_and(|csig| {
+                                csig.parameter_types.iter().all(is_scalar_type)
+                                    && is_scalar_type(&csig.return_type)
+                            });
+                            if !host_callable {
+                                removed.push(fid);
+                                break;
+                            }
                         }
                     }
                 }
@@ -228,7 +240,7 @@ pub fn find_eligible_functions(program: &BytecodeProgram) -> HashSet<u32> {
 }
 
 /// Computes static operand stack height right BEFORE every instruction in `f`.
-fn compute_stack_depths(
+pub(crate) fn compute_stack_depths(
     program: &BytecodeProgram,
     f: &BytecodeFunction,
 ) -> Result<(Vec<usize>, usize), &'static str> {
@@ -350,7 +362,7 @@ fn compute_stack_depths(
 
 /// Identifies basic block starts and lengths for batched exact fuel metering.
 /// Every jump target, instruction after a branch/call, and PC 0 begins a block.
-fn compute_basic_blocks(f: &BytecodeFunction) -> (Vec<bool>, Vec<usize>) {
+pub(crate) fn compute_basic_blocks(f: &BytecodeFunction) -> (Vec<bool>, Vec<usize>) {
     let n = f.instructions.len();
     let mut is_start = vec![false; n];
     if n > 0 {
@@ -414,6 +426,8 @@ const RSI: u8 = 6;
 #[allow(dead_code)]
 const RDI: u8 = 7;
 const R8: u8 = 8;
+#[allow(dead_code)]
+const R9: u8 = 9;
 const R11: u8 = 11;
 const R12: u8 = 12;
 const R13: u8 = 13;
@@ -763,7 +777,7 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
         return_types.insert(fid, sig.return_type.clone());
         param_types.insert(fid, sig.parameter_types.clone());
 
-        compile_function(program, fid, f, &mut asm, &mut pending_calls)?;
+        compile_function(program, &eligible, fid, f, &mut asm, &mut pending_calls)?;
     }
 
     // 2. Emit outer C-ABI entry trampolines for every eligible function.
@@ -896,6 +910,7 @@ fn emit_trampoline(
 
 fn compile_function(
     program: &BytecodeProgram,
+    eligible: &HashSet<u32>,
     fid: u32,
     f: &BytecodeFunction,
     asm: &mut Asm,
@@ -1671,12 +1686,48 @@ fn compile_function(
                     asm.load_rbp(RAX, slot_disp(num_locals, sp - *argc + i));
                     asm.push_r(RAX);
                 }
-                let cp = asm.call_placeholder();
-                pending_calls.push((cp, target.raw()));
                 let arg_bytes = ((*argc + usize::from(pad_stack)) * 8) as i32;
-                asm.add_rsp(arg_bytes);
-                if callee_sig.return_type != Type::Unit {
-                    asm.store_rbp(slot_disp(num_locals, sp - *argc), RAX);
+                if eligible.contains(&target.raw()) {
+                    let cp = asm.call_placeholder();
+                    pending_calls.push((cp, target.raw()));
+                    asm.add_rsp(arg_bytes);
+                    if callee_sig.return_type != Type::Unit {
+                        asm.store_rbp(slot_disp(num_locals, sp - *argc), RAX);
+                    }
+                } else {
+                    // Host Call Trampoline: invoke non-JIT scalar-ABI callee via lyi_vm!
+                    // Signature: extern "C" fn(ctx: *mut JitContext, target_fid: u32, args: *const i64, argc: usize) -> u64
+                    asm.store_rbx(OFF_INSTRUCTIONS, R13);
+                    asm.store_rbx(OFF_CALL_DEPTH, R15);
+                    #[cfg(windows)]
+                    {
+                        asm.mov_rr(RCX, RBX);
+                        asm.mov_ri64(RDX, target.raw() as i64);
+                        asm.mov_rr(R8, RSP);
+                        asm.mov_ri64(R9, *argc as i64);
+                        asm.sub_rsp(32); // Windows x64 shadow space (rsp stays 16-byte aligned!)
+                        asm.call_rbx_indirect(OFF_HOST_CALL_FN);
+                        asm.add_rsp(32 + arg_bytes);
+                    }
+                    #[cfg(unix)]
+                    {
+                        asm.mov_rr(RDI, RBX);
+                        asm.mov_ri64(RSI, target.raw() as i64);
+                        asm.mov_rr(RDX, RSP);
+                        asm.mov_ri64(RCX, *argc as i64);
+                        asm.call_rbx_indirect(OFF_HOST_CALL_FN);
+                        asm.add_rsp(arg_bytes);
+                    }
+                    asm.load_rbx(R13, OFF_INSTRUCTIONS);
+                    asm.emit_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+                    let ok = asm.jcc_placeholder(CC_E);
+                    asm.jmp_rbx_indirect(OFF_TRAP_TARGET);
+                    let resume = asm.pos();
+                    asm.patch_rel32(ok, resume)?;
+                    if callee_sig.return_type != Type::Unit {
+                        asm.load_rbx(RAX, OFF_RETURN_VALUE);
+                        asm.store_rbp(slot_disp(num_locals, sp - *argc), RAX);
+                    }
                 }
             }
             Instruction::Assert { .. } => {

@@ -679,10 +679,48 @@ fun parse(raw: String) -> JsonParseResult {
 
 /// Returns `true` if `raw` is valid RFC 8259 JSON within default safety limits.
 fun is_valid(raw: String) -> Bool {
-    match parse(raw) {
-        JsonParseResult::Ok(_) => { return true }
-        JsonParseResult::Err(_) => { return false }
+    let res = json_query_native(raw, "", default_max_depth(), default_max_nodes())
+    return string_length(res) >= 3 && string_slice_chars(res, 0, 3) == "ok:"
+}
+
+/// Validates RFC 8259 JSON (rejecting duplicate keys) and returns a string at `dot_path`,
+/// or `fallback` if invalid, absent, or not a string. Runs via native Bytecode v16.
+fun query_string_or(raw: String, dot_path: String, fallback: String) -> String {
+    let res = json_query_native(raw, dot_path, default_max_depth(), default_max_nodes())
+    if string_length(res) >= 4 && string_slice_chars(res, 0, 4) == "str:" {
+        return string_slice_chars(res, 4, string_length(res))
     }
+    return fallback
+}
+
+/// Validates RFC 8259 JSON (rejecting duplicate keys) and returns an Int at `dot_path`,
+/// or `fallback` if invalid, absent, or not an integer. Runs via native Bytecode v16.
+fun query_int_or(raw: String, dot_path: String, fallback: Int) -> Int {
+    let res = json_query_native(raw, dot_path, default_max_depth(), default_max_nodes())
+    if string_length(res) >= 4 && string_slice_chars(res, 0, 4) == "int:" {
+        return result_unwrap_or_int(
+            int_from_string(string_slice_chars(res, 4, string_length(res))),
+            fallback
+        )
+    }
+    return fallback
+}
+
+/// Validates RFC 8259 JSON (rejecting duplicate keys) and returns a Bool at `dot_path`,
+/// or `fallback` if invalid, absent, or not a boolean. Runs via native Bytecode v16.
+fun query_bool_or(raw: String, dot_path: String, fallback: Bool) -> Bool {
+    let res = json_query_native(raw, dot_path, default_max_depth(), default_max_nodes())
+    if res == "bool:1" { return true }
+    if res == "bool:0" { return false }
+    return fallback
+}
+
+/// Validates RFC 8259 JSON (rejecting duplicate keys) and returns whether `dot_path` exists.
+fun query_exists(raw: String, dot_path: String) -> Bool {
+    let res = json_query_native(raw, dot_path, default_max_depth(), default_max_nodes())
+    if res == "missing" { return false }
+    if string_length(res) >= 4 && string_slice_chars(res, 0, 4) == "err:" { return false }
+    return true
 }
 
 fun root(doc: JsonDoc) -> Int {

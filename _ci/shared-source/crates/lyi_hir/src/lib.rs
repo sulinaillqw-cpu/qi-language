@@ -14,7 +14,9 @@ pub use lyi_stdlib::{
     FiniteFloat, FloatError, CODEC_BASE64URL_DECODE_NAME, CODEC_BASE64URL_ENCODE_NAME,
     CODEC_HEX_TO_BASE64URL_NAME, CRYPTO_CONSTANT_TIME_EQ_NAME, CRYPTO_HMAC_SHA256_NAME,
     CRYPTO_SHA256_NAME, FLOAT_FROM_STRING_NAME, FLOAT_TO_INT_NAME, FLOAT_TO_STRING_NAME,
-    INT_TO_FLOAT_NAME, STRING_INDEX_OF_NAME, STRING_SLICE_CHARS_NAME,
+    INT_TO_FLOAT_NAME, JSON_QUERY_NATIVE_NAME, NET_INSPECT_NATIVE_NAME, PATTERN_EXEC_NATIVE_NAME,
+    STRING_INDEX_OF_NAME, STRING_SLICE_CHARS_NAME, STRING_TO_LOWER_ASCII_NAME,
+    STRING_TO_UPPER_ASCII_NAME, STRING_TRIM_ASCII_NAME,
 };
 
 use std::fmt;
@@ -483,6 +485,18 @@ pub enum StdlibFunction {
     CodecBase64UrlDecode,
     /// `codec_hex_to_base64url(String) -> String` (v15 `+<b64url>` / `-<err>` hex->Base64URL).
     CodecHexToBase64Url,
+    /// `string_to_lower_ascii(String) -> String` (v16 ASCII lowercase).
+    StringToLowerAscii,
+    /// `string_to_upper_ascii(String) -> String` (v16 ASCII uppercase).
+    StringToUpperAscii,
+    /// `string_trim_ascii(String) -> String` (v16 ASCII whitespace trim).
+    StringTrimAscii,
+    /// `pattern_exec_native(String, String, Int) -> String` (v16 cached Thompson NFA regex).
+    PatternExecNative,
+    /// `json_query_native(String, String, Int, Int) -> String` (v16 strict RFC 8259 JSON query).
+    JsonQueryNative,
+    /// `net_inspect_native(String, Int) -> String` (v16 strict URL & SSRF egress classifier).
+    NetInspectNative,
 }
 
 impl StdlibFunction {
@@ -524,6 +538,12 @@ impl StdlibFunction {
             CODEC_BASE64URL_ENCODE_NAME => Some(Self::CodecBase64UrlEncode),
             CODEC_BASE64URL_DECODE_NAME => Some(Self::CodecBase64UrlDecode),
             CODEC_HEX_TO_BASE64URL_NAME => Some(Self::CodecHexToBase64Url),
+            STRING_TO_LOWER_ASCII_NAME => Some(Self::StringToLowerAscii),
+            STRING_TO_UPPER_ASCII_NAME => Some(Self::StringToUpperAscii),
+            STRING_TRIM_ASCII_NAME => Some(Self::StringTrimAscii),
+            PATTERN_EXEC_NATIVE_NAME => Some(Self::PatternExecNative),
+            JSON_QUERY_NATIVE_NAME => Some(Self::JsonQueryNative),
+            NET_INSPECT_NATIVE_NAME => Some(Self::NetInspectNative),
             _ => None,
         }
     }
@@ -565,6 +585,12 @@ impl StdlibFunction {
             Self::CodecBase64UrlEncode => CODEC_BASE64URL_ENCODE_NAME,
             Self::CodecBase64UrlDecode => CODEC_BASE64URL_DECODE_NAME,
             Self::CodecHexToBase64Url => CODEC_HEX_TO_BASE64URL_NAME,
+            Self::StringToLowerAscii => STRING_TO_LOWER_ASCII_NAME,
+            Self::StringToUpperAscii => STRING_TO_UPPER_ASCII_NAME,
+            Self::StringTrimAscii => STRING_TRIM_ASCII_NAME,
+            Self::PatternExecNative => PATTERN_EXEC_NATIVE_NAME,
+            Self::JsonQueryNative => JSON_QUERY_NATIVE_NAME,
+            Self::NetInspectNative => NET_INSPECT_NATIVE_NAME,
         }
     }
 
@@ -594,9 +620,13 @@ impl StdlibFunction {
             Self::CryptoSha256
             | Self::CodecBase64UrlEncode
             | Self::CodecBase64UrlDecode
-            | Self::CodecHexToBase64Url => 1,
-            Self::CryptoHmacSha256 | Self::CryptoConstantTimeEq => 2,
-            Self::StringSliceChars | Self::StringIndexOf => 3,
+            | Self::CodecHexToBase64Url
+            | Self::StringToLowerAscii
+            | Self::StringToUpperAscii
+            | Self::StringTrimAscii => 1,
+            Self::CryptoHmacSha256 | Self::CryptoConstantTimeEq | Self::NetInspectNative => 2,
+            Self::StringSliceChars | Self::StringIndexOf | Self::PatternExecNative => 3,
+            Self::JsonQueryNative => 4,
         }
     }
 
@@ -630,7 +660,13 @@ impl StdlibFunction {
             | Self::StringSliceChars
             | Self::CodecBase64UrlEncode
             | Self::CodecBase64UrlDecode
-            | Self::CodecHexToBase64Url => Type::String,
+            | Self::CodecHexToBase64Url
+            | Self::StringToLowerAscii
+            | Self::StringToUpperAscii
+            | Self::StringTrimAscii
+            | Self::PatternExecNative
+            | Self::JsonQueryNative
+            | Self::NetInspectNative => Type::String,
             Self::CryptoConstantTimeEq => Type::Bool,
         }
     }
@@ -739,7 +775,10 @@ impl StdlibFunction {
             Self::CryptoSha256
             | Self::CodecBase64UrlEncode
             | Self::CodecBase64UrlDecode
-            | Self::CodecHexToBase64Url => match index {
+            | Self::CodecHexToBase64Url
+            | Self::StringToLowerAscii
+            | Self::StringToUpperAscii
+            | Self::StringTrimAscii => match index {
                 0 => Some(Type::String),
                 _ => None,
             },
@@ -747,14 +786,24 @@ impl StdlibFunction {
                 0 | 1 => Some(Type::String),
                 _ => None,
             },
+            Self::NetInspectNative => match index {
+                0 => Some(Type::String),
+                1 => Some(Type::Int),
+                _ => None,
+            },
             Self::StringSliceChars => match index {
                 0 => Some(Type::String),
                 1 | 2 => Some(Type::Int),
                 _ => None,
             },
-            Self::StringIndexOf => match index {
+            Self::StringIndexOf | Self::PatternExecNative => match index {
                 0 | 1 => Some(Type::String),
                 2 => Some(Type::Int),
+                _ => None,
+            },
+            Self::JsonQueryNative => match index {
+                0 | 1 => Some(Type::String),
+                2 | 3 => Some(Type::Int),
                 _ => None,
             },
         }
@@ -810,10 +859,15 @@ impl StdlibFunction {
             Self::CryptoSha256
             | Self::CodecBase64UrlEncode
             | Self::CodecBase64UrlDecode
-            | Self::CodecHexToBase64Url => "String",
+            | Self::CodecHexToBase64Url
+            | Self::StringToLowerAscii
+            | Self::StringToUpperAscii
+            | Self::StringTrimAscii => "String",
             Self::CryptoHmacSha256 | Self::CryptoConstantTimeEq => "String, String",
+            Self::NetInspectNative => "String, Int",
             Self::StringSliceChars => "String, Int, Int",
-            Self::StringIndexOf => "String, String, Int",
+            Self::StringIndexOf | Self::PatternExecNative => "String, String, Int",
+            Self::JsonQueryNative => "String, String, Int, Int",
         }
     }
 }

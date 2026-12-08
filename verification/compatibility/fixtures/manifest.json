@@ -59,6 +59,16 @@
       "source": "v15.qi",
       "source_sha256": "ea5a83d3046d49ce5b9fdda694693c5dea0ffe28d2b30c043c24dfb668c25df8",
       "version": 15
+    },
+    {
+      "bytes": 1044,
+      "expected_stdout": "v16:qi16:QI16:1:str:admin:1\n",
+      "origin": "Explicit current shared v16 writer (fast ASCII case/trim, cached Thompson NFA regex, strict RFC 8259 JSON query, URL/SSRF); frozen fixture for compatibility verification",
+      "path": "v16.lybc",
+      "sha256": "3fa53a063b0b9fd26a1bd12af93df8cde1f12f4eee4e9cb7a1cd0ffa023788ff",
+      "source": "v16.qi",
+      "source_sha256": "547c0e7d30d1ee8dbf5de379cec4f425e0d18512a5bc4b873f6d2f379b268fef",
+      "version": 16
     }
   ],
   "format_version": 1,

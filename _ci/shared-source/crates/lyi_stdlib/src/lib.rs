@@ -10,6 +10,9 @@
 //! the VM instruction boundary as a documented effect.
 
 mod crypto;
+mod fast_json;
+mod fast_net;
+mod fast_pattern;
 mod fast_text_codec;
 mod float;
 pub use crypto::{
@@ -17,11 +20,16 @@ pub use crypto::{
     digest_to_hex, hmac_sha256_bytes_checked, sha256_bytes_checked, Sha256State,
     SHA256_BLOCK_BYTES, SHA256_BLOCK_WORK,
 };
+pub use fast_json::{json_query_native_checked, JSON_QUERY_NATIVE_NAME};
+pub use fast_net::{net_inspect_native_checked, NET_INSPECT_NATIVE_NAME};
+pub use fast_pattern::{pattern_exec_native_checked, PATTERN_EXEC_NATIVE_NAME};
 pub use fast_text_codec::{
     codec_base64url_decode_checked, codec_base64url_encode_checked, codec_hex_to_base64url_checked,
-    string_index_of_checked, string_slice_chars_checked, CODEC_BASE64URL_DECODE_NAME,
+    string_index_of_checked, string_slice_chars_checked, string_to_lower_ascii_checked,
+    string_to_upper_ascii_checked, string_trim_ascii_checked, CODEC_BASE64URL_DECODE_NAME,
     CODEC_BASE64URL_ENCODE_NAME, CODEC_HEX_TO_BASE64URL_NAME, FAST_OP_CHUNK_BYTES,
-    FAST_OP_CHUNK_WORK, STRING_INDEX_OF_NAME, STRING_SLICE_CHARS_NAME,
+    FAST_OP_CHUNK_WORK, STRING_INDEX_OF_NAME, STRING_SLICE_CHARS_NAME, STRING_TO_LOWER_ASCII_NAME,
+    STRING_TO_UPPER_ASCII_NAME, STRING_TRIM_ASCII_NAME,
 };
 pub use float::{
     float_from_string, float_to_int, float_to_string, int_to_float, FiniteFloat, FloatError,

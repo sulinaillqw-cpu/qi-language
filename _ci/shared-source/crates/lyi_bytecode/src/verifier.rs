@@ -880,6 +880,12 @@ fn check_metadata(
                 | Instruction::CodecBase64UrlEncode { .. }
                 | Instruction::CodecBase64UrlDecode { .. }
                 | Instruction::CodecHexToBase64Url { .. }
+                | Instruction::StringToLowerAscii { .. }
+                | Instruction::StringToUpperAscii { .. }
+                | Instruction::StringTrimAscii { .. }
+                | Instruction::PatternExecNative { .. }
+                | Instruction::JsonQueryNative { .. }
+                | Instruction::NetInspectNative { .. }
                 | Instruction::IntLess { .. }
                 | Instruction::IntLessOrEqual { .. }
                 | Instruction::IntGreater { .. }
@@ -1640,8 +1646,29 @@ fn transfer(
         }
         Instruction::CodecBase64UrlEncode { .. }
         | Instruction::CodecBase64UrlDecode { .. }
-        | Instruction::CodecHexToBase64Url { .. } => {
+        | Instruction::CodecHexToBase64Url { .. }
+        | Instruction::StringToLowerAscii { .. }
+        | Instruction::StringToUpperAscii { .. }
+        | Instruction::StringTrimAscii { .. } => {
             unary(state, Type::String, Type::String, budget, at)?
+        }
+        Instruction::PatternExecNative { .. } => {
+            expect(state, &Type::Int, budget, at)?;
+            expect(state, &Type::String, budget, at)?;
+            expect(state, &Type::String, budget, at)?;
+            push(state, Type::String, budget, at)?;
+        }
+        Instruction::JsonQueryNative { .. } => {
+            expect(state, &Type::Int, budget, at)?;
+            expect(state, &Type::Int, budget, at)?;
+            expect(state, &Type::String, budget, at)?;
+            expect(state, &Type::String, budget, at)?;
+            push(state, Type::String, budget, at)?;
+        }
+        Instruction::NetInspectNative { .. } => {
+            expect(state, &Type::Int, budget, at)?;
+            expect(state, &Type::String, budget, at)?;
+            push(state, Type::String, budget, at)?;
         }
         Instruction::IntLess { .. }
         | Instruction::IntLessOrEqual { .. }

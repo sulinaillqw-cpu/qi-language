@@ -140,6 +140,84 @@ priv fun validate_time_claims_doc(payload_doc: json.JsonDoc, now_unix_sec: Int, 
     return check_exp_nbf_values(has_exp, exp_val, has_nbf, nbf_val, now_unix_sec, leeway_sec)
 }
 
+priv struct BatchSlot {
+    tag: Int
+    int_val: Int
+    float_val: Float
+    str_val: String
+    next_cursor: Int
+}
+
+priv fun read_batch_slot(encoded: String, cursor: Int) -> BatchSlot {
+    let tag = string_char_at(encoded, cursor)
+    if tag == 77 || tag == 78 || tag == 84 || tag == 70 || tag == 65 || tag == 79 {
+        return BatchSlot(tag: tag, int_val: 0, float_val: 0.0, str_val: "", next_cursor: cursor + 2)
+    }
+    if tag == 73 {
+        let semi = string_index_of(encoded, ";", cursor + 1)
+        let iv = result_unwrap_or_int(int_from_string(string_slice_chars(encoded, cursor + 1, semi)), 0)
+        return BatchSlot(tag: tag, int_val: iv, float_val: 0.0, str_val: "", next_cursor: semi + 1)
+    }
+    if tag == 68 {
+        let semi = string_index_of(encoded, ";", cursor + 1)
+        let fv = float_from_string(string_slice_chars(encoded, cursor + 1, semi))
+        return BatchSlot(tag: tag, int_val: 0, float_val: fv, str_val: "", next_cursor: semi + 1)
+    }
+    if tag == 83 {
+        let colon = string_index_of(encoded, ":", cursor + 1)
+        let slen = result_unwrap_or_int(int_from_string(string_slice_chars(encoded, cursor + 1, colon)), 0)
+        let vstart = colon + 1
+        let sv = string_slice_chars(encoded, vstart, vstart + slen)
+        return BatchSlot(tag: tag, int_val: 0, float_val: 0.0, str_val: sv, next_cursor: vstart + slen + 1)
+    }
+    return BatchSlot(tag: 77, int_val: 0, float_val: 0.0, str_val: "", next_cursor: string_length(encoded))
+}
+
+priv fun slot_numeric_claim(slot: BatchSlot, key: String, ceil_pos_frac: Bool) -> ClaimNumResult {
+    if slot.tag == 77 {
+        return ClaimNumResult::Absent
+    }
+    if slot.tag == 73 {
+        return ClaimNumResult::Value(slot.int_val)
+    }
+    if slot.tag == 68 {
+        let fv = slot.float_val
+        if fv < -9000000000000000.0 || fv > 9000000000000000.0 {
+            return ClaimNumResult::Invalid("JWT numeric claim `" + key + "` out of range")
+        }
+        let iv = float_to_int(fv)
+        if ceil_pos_frac && fv > int_to_float(iv) {
+            return ClaimNumResult::Value(iv + 1)
+        }
+        return ClaimNumResult::Value(iv)
+    }
+    return ClaimNumResult::Invalid("JWT numeric claim `" + key + "` must be a number")
+}
+
+priv fun validate_time_slots(exp_slot: BatchSlot, nbf_slot: BatchSlot, now_unix_sec: Int, leeway_sec: Int) -> String {
+    let has_exp = false
+    let exp_val = 0
+    match slot_numeric_claim(exp_slot, "exp", true) {
+        ClaimNumResult::Absent => {}
+        ClaimNumResult::Value(v) => {
+            has_exp = true
+            exp_val = v
+        }
+        ClaimNumResult::Invalid(msg) => { return msg }
+    }
+    let has_nbf = false
+    let nbf_val = 0
+    match slot_numeric_claim(nbf_slot, "nbf", false) {
+        ClaimNumResult::Absent => {}
+        ClaimNumResult::Value(v) => {
+            has_nbf = true
+            nbf_val = v
+        }
+        ClaimNumResult::Invalid(msg) => { return msg }
+    }
+    return check_exp_nbf_values(has_exp, exp_val, has_nbf, nbf_val, now_unix_sec, leeway_sec)
+}
+
 /// Decodes and structurally validates a compact JWS (`header.payload.signature`)
 /// without verifying the cryptographic signature. Useful for inspecting untrusted
 /// claims or routing by `iss`/`kid` before selecting a tenant secret.
@@ -172,56 +250,61 @@ pub fun decode_unverified(token: String) -> JwtResult {
         codec.CodecResult::Err(msg) => { return JwtResult::Err("invalid JWT payload base64url: " + msg) }
     }
 
-    match json.parse(header_raw) {
-        json.JsonParseResult::Err(err) => { return JwtResult::Err("invalid JWT header JSON: " + err) }
-        json.JsonParseResult::Ok(header_doc) => {
-            if !is_json_object(header_doc) {
-                return JwtResult::Err("JWT header must be a JSON object")
-            }
-            match json.parse(payload_raw) {
-                json.JsonParseResult::Err(err) => { return JwtResult::Err("invalid JWT payload JSON: " + err) }
-                json.JsonParseResult::Ok(payload_doc) => {
-                    if !is_json_object(payload_doc) {
-                        return JwtResult::Err("JWT payload must be a JSON object")
-                    }
-                    return JwtResult::Ok(JwtToken(
-                        alg: json.path_string_or(header_doc, "alg", ""),
-                        typ: json.path_string_or(header_doc, "typ", ""),
-                        sub: json.path_string_or(payload_doc, "sub", ""),
-                        iss: json.path_string_or(payload_doc, "iss", ""),
-                        aud: json.path_string_or(payload_doc, "aud", ""),
-                        exp: json.path_int_or(payload_doc, "exp", -1),
-                        nbf: json.path_int_or(payload_doc, "nbf", -1),
-                        iat: json.path_int_or(payload_doc, "iat", -1),
-                        header_json: header_raw,
-                        payload_json: payload_raw,
-                        signature_b64url: sig_b64
-                    ))
-                }
-            }
-        }
+    let us = string_from_char(31)
+    let hq = json_query_native(header_raw, us + "alg" + us + "typ", 32, 2048)
+    if string_length(hq) >= 4 && string_slice_chars(hq, 0, 4) == "err:" {
+        return JwtResult::Err("invalid JWT header JSON: " + string_slice_chars(hq, 4, string_length(hq)))
     }
+    let s_alg = read_batch_slot(hq, 3)
+    let s_typ = read_batch_slot(hq, s_alg.next_cursor)
+
+    let pq = json_query_native(
+        payload_raw,
+        us + "sub" + us + "iss" + us + "aud" + us + "exp" + us + "nbf" + us + "iat",
+        32,
+        2048
+    )
+    if string_length(pq) >= 4 && string_slice_chars(pq, 0, 4) == "err:" {
+        return JwtResult::Err("invalid JWT payload JSON: " + string_slice_chars(pq, 4, string_length(pq)))
+    }
+    let s_sub = read_batch_slot(pq, 3)
+    let s_iss = read_batch_slot(pq, s_sub.next_cursor)
+    let s_aud = read_batch_slot(pq, s_iss.next_cursor)
+    let s_exp = read_batch_slot(pq, s_aud.next_cursor)
+    let s_nbf = read_batch_slot(pq, s_exp.next_cursor)
+    let s_iat = read_batch_slot(pq, s_nbf.next_cursor)
+
+    return JwtResult::Ok(JwtToken(
+        alg: if s_alg.tag == 83 { s_alg.str_val } else { "" },
+        typ: if s_typ.tag == 83 { s_typ.str_val } else { "" },
+        sub: if s_sub.tag == 83 { s_sub.str_val } else { "" },
+        iss: if s_iss.tag == 83 { s_iss.str_val } else { "" },
+        aud: if s_aud.tag == 83 { s_aud.str_val } else { "" },
+        exp: if s_exp.tag == 73 { s_exp.int_val } else { -1 },
+        nbf: if s_nbf.tag == 73 { s_nbf.int_val } else { -1 },
+        iat: if s_iat.tag == 73 { s_iat.int_val } else { -1 },
+        header_json: header_raw,
+        payload_json: payload_raw,
+        signature_b64url: sig_b64
+    ))
 }
 
 /// Validates standard `exp` (expiration) and `nbf` (not-before) Unix-second claims
 /// against caller-supplied `now_unix_sec` and `leeway_sec` (>= 0).
 pub fun check_time_claims(tok: JwtToken, now_unix_sec: Int, leeway_sec: Int) -> JwtResult {
     if !string_is_empty(tok.payload_json) {
-        match json.parse(tok.payload_json) {
-            json.JsonParseResult::Err(err) => {
-                return JwtResult::Err("invalid JWT payload JSON: " + err)
-            }
-            json.JsonParseResult::Ok(payload_doc) => {
-                if !is_json_object(payload_doc) {
-                    return JwtResult::Err("JWT payload must be a JSON object")
-                }
-                let err_msg = validate_time_claims_doc(payload_doc, now_unix_sec, leeway_sec)
-                if !string_is_empty(err_msg) {
-                    return JwtResult::Err(err_msg)
-                }
-                return JwtResult::Ok(tok)
-            }
+        let us = string_from_char(31)
+        let pq = json_query_native(tok.payload_json, us + "exp" + us + "nbf", 32, 2048)
+        if string_length(pq) >= 4 && string_slice_chars(pq, 0, 4) == "err:" {
+            return JwtResult::Err("invalid JWT payload JSON: " + string_slice_chars(pq, 4, string_length(pq)))
         }
+        let s_exp = read_batch_slot(pq, 3)
+        let s_nbf = read_batch_slot(pq, s_exp.next_cursor)
+        let err_msg = validate_time_slots(s_exp, s_nbf, now_unix_sec, leeway_sec)
+        if !string_is_empty(err_msg) {
+            return JwtResult::Err(err_msg)
+        }
+        return JwtResult::Ok(tok)
     }
     let err_msg = check_exp_nbf_values(
         tok.exp >= 0,
@@ -288,44 +371,53 @@ pub fun verify_hs256(token: String, secret: String, now_unix_sec: Int, leeway_se
         codec.CodecResult::Err(msg) => { return JwtResult::Err("invalid JWT payload base64url: " + msg) }
     }
 
-    // Parse header & payload JSON ONCE and validate `alg` + `exp`/`nbf` directly on the AST.
-    match json.parse(header_raw) {
-        json.JsonParseResult::Err(err) => { return JwtResult::Err("invalid JWT header JSON: " + err) }
-        json.JsonParseResult::Ok(header_doc) => {
-            if !is_json_object(header_doc) {
-                return JwtResult::Err("JWT header must be a JSON object")
-            }
-            let alg = json.path_string_or(header_doc, "alg", "")
-            if alg != "HS256" {
-                return JwtResult::Err("unsupported or disallowed JWT alg `" + alg + "` (expected HS256)")
-            }
-            match json.parse(payload_raw) {
-                json.JsonParseResult::Err(err) => { return JwtResult::Err("invalid JWT payload JSON: " + err) }
-                json.JsonParseResult::Ok(payload_doc) => {
-                    if !is_json_object(payload_doc) {
-                        return JwtResult::Err("JWT payload must be a JSON object")
-                    }
-                    let err_msg = validate_time_claims_doc(payload_doc, now_unix_sec, leeway_sec)
-                    if !string_is_empty(err_msg) {
-                        return JwtResult::Err(err_msg)
-                    }
-                    return JwtResult::Ok(JwtToken(
-                        alg: alg,
-                        typ: json.path_string_or(header_doc, "typ", ""),
-                        sub: json.path_string_or(payload_doc, "sub", ""),
-                        iss: json.path_string_or(payload_doc, "iss", ""),
-                        aud: json.path_string_or(payload_doc, "aud", ""),
-                        exp: json.path_int_or(payload_doc, "exp", -1),
-                        nbf: json.path_int_or(payload_doc, "nbf", -1),
-                        iat: json.path_int_or(payload_doc, "iat", -1),
-                        header_json: header_raw,
-                        payload_json: payload_raw,
-                        signature_b64url: sig_b64
-                    ))
-                }
-            }
-        }
+    // Validate & extract header and payload JSON in 2 single-pass native RFC 8259 calls
+    // (rejects duplicate keys, trailing garbage, invalid surrogates, and non-finite floats).
+    let us = string_from_char(31)
+    let hq = json_query_native(header_raw, us + "alg" + us + "typ", 32, 2048)
+    if string_length(hq) >= 4 && string_slice_chars(hq, 0, 4) == "err:" {
+        return JwtResult::Err("invalid JWT header JSON: " + string_slice_chars(hq, 4, string_length(hq)))
     }
+    let s_alg = read_batch_slot(hq, 3)
+    let alg = if s_alg.tag == 83 { s_alg.str_val } else { "" }
+    if alg != "HS256" {
+        return JwtResult::Err("unsupported or disallowed JWT alg `" + alg + "` (expected HS256)")
+    }
+    let s_typ = read_batch_slot(hq, s_alg.next_cursor)
+
+    let pq = json_query_native(
+        payload_raw,
+        us + "sub" + us + "iss" + us + "aud" + us + "exp" + us + "nbf" + us + "iat",
+        32,
+        2048
+    )
+    if string_length(pq) >= 4 && string_slice_chars(pq, 0, 4) == "err:" {
+        return JwtResult::Err("invalid JWT payload JSON: " + string_slice_chars(pq, 4, string_length(pq)))
+    }
+    let s_sub = read_batch_slot(pq, 3)
+    let s_iss = read_batch_slot(pq, s_sub.next_cursor)
+    let s_aud = read_batch_slot(pq, s_iss.next_cursor)
+    let s_exp = read_batch_slot(pq, s_aud.next_cursor)
+    let s_nbf = read_batch_slot(pq, s_exp.next_cursor)
+    let s_iat = read_batch_slot(pq, s_nbf.next_cursor)
+
+    let err_msg = validate_time_slots(s_exp, s_nbf, now_unix_sec, leeway_sec)
+    if !string_is_empty(err_msg) {
+        return JwtResult::Err(err_msg)
+    }
+    return JwtResult::Ok(JwtToken(
+        alg: alg,
+        typ: if s_typ.tag == 83 { s_typ.str_val } else { "" },
+        sub: if s_sub.tag == 83 { s_sub.str_val } else { "" },
+        iss: if s_iss.tag == 83 { s_iss.str_val } else { "" },
+        aud: if s_aud.tag == 83 { s_aud.str_val } else { "" },
+        exp: if s_exp.tag == 73 { s_exp.int_val } else { -1 },
+        nbf: if s_nbf.tag == 73 { s_nbf.int_val } else { -1 },
+        iat: if s_iat.tag == 73 { s_iat.int_val } else { -1 },
+        header_json: header_raw,
+        payload_json: payload_raw,
+        signature_b64url: sig_b64
+    ))
 }
 
 /// Signs a JSON object payload string into a compact RFC 7519 HS256 JWT (`header.payload.signature`).
@@ -342,24 +434,15 @@ pub fun sign_hs256(payload_json: String, secret: String) -> String {
 
 /// Reads a custom String claim at dot-path `dot_path` from `tok.payload_json`, or `fallback`.
 pub fun claim_string_or(tok: JwtToken, dot_path: String, fallback: String) -> String {
-    return match json.parse(tok.payload_json) {
-        json.JsonParseResult::Ok(doc) => json.path_string_or(doc, dot_path, fallback)
-        json.JsonParseResult::Err(_) => fallback
-    }
+    return json.query_string_or(tok.payload_json, dot_path, fallback)
 }
 
 /// Reads a custom Int claim at dot-path `dot_path` from `tok.payload_json`, or `fallback`.
 pub fun claim_int_or(tok: JwtToken, dot_path: String, fallback: Int) -> Int {
-    return match json.parse(tok.payload_json) {
-        json.JsonParseResult::Ok(doc) => json.path_int_or(doc, dot_path, fallback)
-        json.JsonParseResult::Err(_) => fallback
-    }
+    return json.query_int_or(tok.payload_json, dot_path, fallback)
 }
 
 /// Reads a custom Bool claim at dot-path `dot_path` from `tok.payload_json`, or `fallback`.
 pub fun claim_bool_or(tok: JwtToken, dot_path: String, fallback: Bool) -> Bool {
-    return match json.parse(tok.payload_json) {
-        json.JsonParseResult::Ok(doc) => json.path_bool_or(doc, dot_path, fallback)
-        json.JsonParseResult::Err(_) => fallback
-    }
+    return json.query_bool_or(tok.payload_json, dot_path, fallback)
 }

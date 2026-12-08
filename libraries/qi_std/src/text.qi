@@ -22,38 +22,22 @@ fun slice_chars(value: String, start: Int, end: Int) -> String {
 
 /// Trims leading and trailing ASCII whitespace (` `, `\t`, `\n`, `\r`).
 fun trim_ascii(value: String) -> String {
-    let first = 0
-    let last = string_length(value)
-    while first < last {
-        let character = string_char_at(value, first)
-        if character != 32 && character != 9 && character != 10 && character != 13 { break }
-        first = first + 1
-    }
-    while last > first {
-        let character = string_char_at(value, last - 1)
-        if character != 32 && character != 9 && character != 10 && character != 13 { break }
-        last = last - 1
-    }
-    return slice_chars(value, first, last)
+    return string_trim_ascii(value)
 }
 
 fun starts_with(value: String, prefix: String) -> Bool {
-    let length = string_length(prefix)
-    if length > string_length(value) { return false }
-    for index in 0..length {
-        if string_char_at(value, index) != string_char_at(prefix, index) { return false }
-    }
-    return true
+    let plen = string_length(prefix)
+    if plen > string_length(value) { return false }
+    if plen == 0 { return true }
+    return string_slice_chars(value, 0, plen) == prefix
 }
 
 fun ends_with(value: String, suffix: String) -> Bool {
-    let length = string_length(suffix)
-    let offset = string_length(value) - length
-    if offset < 0 { return false }
-    for index in 0..length {
-        if string_char_at(value, offset + index) != string_char_at(suffix, index) { return false }
-    }
-    return true
+    let slen = string_length(suffix)
+    let vlen = string_length(value)
+    if slen > vlen { return false }
+    if slen == 0 { return true }
+    return string_slice_chars(value, vlen - slen, vlen) == suffix
 }
 
 fun is_ascii_digit(ch: Int) -> Bool {
@@ -73,57 +57,11 @@ fun is_ascii_whitespace(ch: Int) -> Bool {
 }
 
 fun to_lower_ascii(value: String) -> String {
-    let n = string_length(value)
-    let out = ""
-    let run_start = 0
-    let changed = false
-    for i in 0..n {
-        let ch = string_char_at(value, i)
-        if ch >= 65 {
-            if ch <= 90 {
-                if i > run_start {
-                    out += string_slice_chars(value, run_start, i)
-                }
-                out += string_from_char(ch + 32)
-                run_start = i + 1
-                changed = true
-            }
-        }
-    }
-    if !changed {
-        return value
-    }
-    if run_start < n {
-        out += string_slice_chars(value, run_start, n)
-    }
-    return out
+    return string_to_lower_ascii(value)
 }
 
 fun to_upper_ascii(value: String) -> String {
-    let n = string_length(value)
-    let out = ""
-    let run_start = 0
-    let changed = false
-    for i in 0..n {
-        let ch = string_char_at(value, i)
-        if ch >= 97 {
-            if ch <= 122 {
-                if i > run_start {
-                    out += string_slice_chars(value, run_start, i)
-                }
-                out += string_from_char(ch - 32)
-                run_start = i + 1
-                changed = true
-            }
-        }
-    }
-    if !changed {
-        return value
-    }
-    if run_start < n {
-        out += string_slice_chars(value, run_start, n)
-    }
-    return out
+    return string_to_upper_ascii(value)
 }
 
 fun trim_start_ascii(value: String) -> String {

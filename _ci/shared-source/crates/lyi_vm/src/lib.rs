@@ -9,6 +9,7 @@ pub mod application;
 mod checked_control;
 mod checked_value;
 mod checked_vm;
+mod compact_code;
 mod control;
 mod vm;
 

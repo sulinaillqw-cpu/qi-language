@@ -1,0 +1,9 @@
+fun main() {
+    let t = string_trim_ascii("  Qi16  ")
+    let lo = string_to_lower_ascii(t)
+    let hi = string_to_upper_ascii(t)
+    let pat = pattern_exec_native("(?i)drop\\s+table", "DROP TABLE x", 0)
+    let jq = json_query_native("{\"user\":{\"role\":\"admin\"}}", "user.role", 32, 2048)
+    let blk = net_inspect_native("0::ffff:169.254.169.254", 1)
+    println("v16:" + lo + ":" + hi + ":" + pat + ":" + jq + ":" + blk)
+}
