@@ -21,21 +21,21 @@ enum BytesResult {
     Err(String)
 }
 
-fun hex_digit_lower(nibble: Int) -> String {
+priv fun hex_digit_lower(nibble: Int) -> String {
     if nibble < 10 {
         return string_from_char(48 + nibble)
     }
     return string_from_char(87 + nibble)
 }
 
-fun hex_digit_upper(nibble: Int) -> String {
+priv fun hex_digit_upper(nibble: Int) -> String {
     if nibble < 10 {
         return string_from_char(48 + nibble)
     }
     return string_from_char(55 + nibble)
 }
 
-fun hex_value(ch: Int) -> Int {
+priv fun hex_value(ch: Int) -> Int {
     if ch >= 48 && ch <= 57 {
         return ch - 48
     }
@@ -73,7 +73,7 @@ fun utf8_encode_bytes(text: String) -> List<Int> {
     return out
 }
 
-fun is_cont_byte(b: Int) -> Bool {
+priv fun is_cont_byte(b: Int) -> Bool {
     return b >= 128 && b <= 191
 }
 
@@ -201,7 +201,7 @@ fun is_valid_hex(hex: String) -> Bool {
     return true
 }
 
-fun b64_char(idx: Int, url_safe: Bool) -> String {
+priv fun b64_char(idx: Int, url_safe: Bool) -> String {
     if idx < 26 {
         return string_from_char(65 + idx)
     }
@@ -223,7 +223,7 @@ fun b64_char(idx: Int, url_safe: Bool) -> String {
     return "/"
 }
 
-fun b64_value(ch: Int, url_safe: Bool) -> Int {
+priv fun b64_value(ch: Int, url_safe: Bool) -> Int {
     if ch >= 65 && ch <= 90 {
         return ch - 65
     }
@@ -251,7 +251,7 @@ fun b64_value(ch: Int, url_safe: Bool) -> Int {
     return -1
 }
 
-fun b64_encode_impl(bytes: List<Int>, url_safe: Bool, padded: Bool) -> String {
+priv fun b64_encode_impl(bytes: List<Int>, url_safe: Bool, padded: Bool) -> String {
     let n = list_length(bytes)
     let out = ""
     let i = 0
@@ -287,7 +287,7 @@ fun b64_encode_impl(bytes: List<Int>, url_safe: Bool, padded: Bool) -> String {
     return out
 }
 
-fun b64_decode_impl(encoded: String, url_safe: Bool, require_padding: Bool) -> BytesResult {
+priv fun b64_decode_impl(encoded: String, url_safe: Bool, require_padding: Bool) -> BytesResult {
     let n = string_length(encoded)
     if n == 0 {
         return BytesResult::Ok(List<Int>())
@@ -410,7 +410,7 @@ fun base64url_decode(encoded: String) -> CodecResult {
     }
 }
 
-fun is_url_unreserved(b: Int) -> Bool {
+priv fun is_url_unreserved(b: Int) -> Bool {
     if b >= 65 && b <= 90 {
         return true
     }

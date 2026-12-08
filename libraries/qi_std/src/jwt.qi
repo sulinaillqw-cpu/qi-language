@@ -1,0 +1,186 @@
+module jwt
+import codec
+import hash
+import json
+import text
+
+// Pure, deterministic, zero-unsafe RFC 7519 JSON Web Token (JWT) parser,
+// claim validator, and HS256 signer/verifier for Qi security policies.
+//
+// Security invariants:
+// - Strictly requires `alg == "HS256"` during verification (blocks `alg: "none"`
+//   and asymmetric-to-symmetric algorithm-confusion attacks).
+// - Rejects duplicate JSON keys in header and payload via `qi_std.json`
+//   (prevents JWT claim-smuggling bypasses).
+// - Validates `exp` and `nbf` time claims with explicit caller-supplied UTC clock
+//   (no implicit wall-clock side effects) before computing HMAC.
+// - Compares signatures via fixed-time `hash.constant_time_eq`.
+
+/// Parsed JWT header, standard registered claims, and raw JSON payloads.
+pub struct JwtToken {
+    alg: String
+    typ: String
+    sub: String
+    iss: String
+    aud: String
+    exp: Int
+    nbf: Int
+    iat: Int
+    header_json: String
+    payload_json: String
+    signature_b64url: String
+}
+
+/// Result of decoding or verifying a JWT token.
+pub enum JwtResult {
+    Ok(JwtToken)
+    Err(String)
+}
+
+priv fun is_json_object(doc: json.JsonDoc) -> Bool {
+    match json.kind_of(doc, json.root(doc)) {
+        json.JsonKind::Object => { return true }
+        _ => { return false }
+    }
+}
+
+/// Decodes and structurally validates a compact JWS (`header.payload.signature`)
+/// without verifying the cryptographic signature. Useful for inspecting untrusted
+/// claims or routing by `iss`/`kid` before selecting a tenant secret.
+pub fun decode_unverified(token: String) -> JwtResult {
+    let parts = text.split(token, ".")
+    if list_length(parts) != 3 {
+        return JwtResult::Err("JWT must contain exactly 3 dot-separated segments")
+    }
+    let header_b64 = parts[0]
+    let payload_b64 = parts[1]
+    let sig_b64 = parts[2]
+    if string_is_empty(header_b64) || string_is_empty(payload_b64) {
+        return JwtResult::Err("JWT header and payload segments must be non-empty")
+    }
+
+    let header_raw = ""
+    match codec.base64url_decode(header_b64) {
+        codec.CodecResult::Ok(s) => { header_raw = s }
+        codec.CodecResult::Err(msg) => { return JwtResult::Err("invalid JWT header base64url: " + msg) }
+    }
+    let payload_raw = ""
+    match codec.base64url_decode(payload_b64) {
+        codec.CodecResult::Ok(s) => { payload_raw = s }
+        codec.CodecResult::Err(msg) => { return JwtResult::Err("invalid JWT payload base64url: " + msg) }
+    }
+
+    match json.parse(header_raw) {
+        json.JsonParseResult::Err(err) => { return JwtResult::Err("invalid JWT header JSON: " + err) }
+        json.JsonParseResult::Ok(header_doc) => {
+            if !is_json_object(header_doc) {
+                return JwtResult::Err("JWT header must be a JSON object")
+            }
+            match json.parse(payload_raw) {
+                json.JsonParseResult::Err(err) => { return JwtResult::Err("invalid JWT payload JSON: " + err) }
+                json.JsonParseResult::Ok(payload_doc) => {
+                    if !is_json_object(payload_doc) {
+                        return JwtResult::Err("JWT payload must be a JSON object")
+                    }
+                    return JwtResult::Ok(JwtToken(
+                        alg: json.path_string_or(header_doc, "alg", ""),
+                        typ: json.path_string_or(header_doc, "typ", ""),
+                        sub: json.path_string_or(payload_doc, "sub", ""),
+                        iss: json.path_string_or(payload_doc, "iss", ""),
+                        aud: json.path_string_or(payload_doc, "aud", ""),
+                        exp: json.path_int_or(payload_doc, "exp", -1),
+                        nbf: json.path_int_or(payload_doc, "nbf", -1),
+                        iat: json.path_int_or(payload_doc, "iat", -1),
+                        header_json: header_raw,
+                        payload_json: payload_raw,
+                        signature_b64url: sig_b64
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Validates standard `exp` (expiration) and `nbf` (not-before) Unix-second claims
+/// against caller-supplied `now_unix_sec` and `leeway_sec` (>= 0).
+pub fun check_time_claims(tok: JwtToken, now_unix_sec: Int, leeway_sec: Int) -> JwtResult {
+    let leeway = if leeway_sec < 0 { 0 } else { leeway_sec }
+    if tok.exp >= 0 && now_unix_sec > tok.exp + leeway {
+        return JwtResult::Err("JWT has expired (exp)")
+    }
+    if tok.nbf >= 0 && now_unix_sec + leeway < tok.nbf {
+        return JwtResult::Err("JWT is not yet valid (nbf)")
+    }
+    return JwtResult::Ok(tok)
+}
+
+/// Verifies an HS256 JWT: validates structure, pins `alg == "HS256"`, checks `exp`/`nbf`
+/// against `now_unix_sec` (+/- `leeway_sec`), and verifies HMAC-SHA256 in constant time.
+pub fun verify_hs256(token: String, secret: String, now_unix_sec: Int, leeway_sec: Int) -> JwtResult {
+    if string_is_empty(secret) {
+        return JwtResult::Err("JWT verification secret must not be empty")
+    }
+    match decode_unverified(token) {
+        JwtResult::Err(msg) => { return JwtResult::Err(msg) }
+        JwtResult::Ok(tok) => {
+            if tok.alg != "HS256" {
+                return JwtResult::Err("unsupported or disallowed JWT alg `" + tok.alg + "` (expected HS256)")
+            }
+            if string_is_empty(tok.signature_b64url) {
+                return JwtResult::Err("JWT signature segment is empty")
+            }
+            match check_time_claims(tok, now_unix_sec, leeway_sec) {
+                JwtResult::Ok(_) => {}
+                JwtResult::Err(msg) => { return JwtResult::Err(msg) }
+            }
+
+            let parts = text.split(token, ".")
+            let signing_input = parts[0] + "." + parts[1]
+            let tag_bytes = hash.hmac_sha256_bytes(
+                codec.utf8_encode_bytes(secret),
+                codec.utf8_encode_bytes(signing_input)
+            )
+            let expected_sig = codec.base64url_encode_bytes(tag_bytes)
+            if !hash.constant_time_eq(expected_sig, tok.signature_b64url) {
+                return JwtResult::Err("JWT HS256 signature verification failed")
+            }
+            return JwtResult::Ok(tok)
+        }
+    }
+}
+
+/// Signs a JSON object payload string into a compact RFC 7519 HS256 JWT (`header.payload.signature`).
+pub fun sign_hs256(payload_json: String, secret: String) -> String {
+    let header_b64 = codec.base64url_encode("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+    let payload_b64 = codec.base64url_encode(payload_json)
+    let signing_input = header_b64 + "." + payload_b64
+    let tag_bytes = hash.hmac_sha256_bytes(
+        codec.utf8_encode_bytes(secret),
+        codec.utf8_encode_bytes(signing_input)
+    )
+    return signing_input + "." + codec.base64url_encode_bytes(tag_bytes)
+}
+
+/// Reads a custom String claim at dot-path `dot_path` from `tok.payload_json`, or `fallback`.
+pub fun claim_string_or(tok: JwtToken, dot_path: String, fallback: String) -> String {
+    return match json.parse(tok.payload_json) {
+        json.JsonParseResult::Ok(doc) => json.path_string_or(doc, dot_path, fallback)
+        json.JsonParseResult::Err(_) => fallback
+    }
+}
+
+/// Reads a custom Int claim at dot-path `dot_path` from `tok.payload_json`, or `fallback`.
+pub fun claim_int_or(tok: JwtToken, dot_path: String, fallback: Int) -> Int {
+    return match json.parse(tok.payload_json) {
+        json.JsonParseResult::Ok(doc) => json.path_int_or(doc, dot_path, fallback)
+        json.JsonParseResult::Err(_) => fallback
+    }
+}
+
+/// Reads a custom Bool claim at dot-path `dot_path` from `tok.payload_json`, or `fallback`.
+pub fun claim_bool_or(tok: JwtToken, dot_path: String, fallback: Bool) -> Bool {
+    return match json.parse(tok.payload_json) {
+        json.JsonParseResult::Ok(doc) => json.path_bool_or(doc, dot_path, fallback)
+        json.JsonParseResult::Err(_) => fallback
+    }
+}

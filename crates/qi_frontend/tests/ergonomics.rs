@@ -460,3 +460,97 @@ fun main() {
         "duplicate field argument `role`",
     );
 }
+
+#[test]
+fn v07_if_expressions_numeric_literals_and_module_visibility() {
+    check_ok(
+        r#"
+pub enum Opt {
+    Some(Int)
+    None
+}
+
+pub fun choose(x: Int) -> Int {
+    let base = if x > 10 {
+        let bonus = 0x10_00
+        bonus + 1_000_000
+    } else if x > 0 {
+        0b1010_0101
+    } else {
+        0o755
+    }
+    let f = 3.141_592 + 1_000e-2
+    let neg_min = -0x8000_0000_0000_0000
+    return if x == 0 {
+        if base > 0 { base } else { 1 }
+    } else {
+        let opt = Opt::Some(base)
+        let unwrapped = if let Opt::Some(v) = opt { v + 1 } else { 0 }
+        unwrapped + float_to_int(f) + (neg_min / neg_min)
+    }
+}
+
+priv fun secret_helper(n: Int) -> Int {
+    return n * 2
+}
+
+fun main() {
+    println(choose(secret_helper(5)))
+}
+"#,
+    );
+
+    // `if` expression without `else` rejected clearly (QI3002)
+    check_err(
+        "fun main() { let x = if true { 1 } }",
+        "QI3002",
+        "`if` expression requires an `else` branch",
+    );
+
+    // `if` expression branch type mismatch rejected (QI4102)
+    check_err(
+        "fun main() { let x = if true { 1 } else { \"no\" } }",
+        "QI4102",
+        "produces String",
+    );
+
+    // Invalid hex/binary/octal/underscore literals rejected (QI3001)
+    check_err("fun main() { let x = 0x1g }", "QI3001", "invalid digit");
+    check_err("fun main() { let x = 0b102 }", "QI3001", "invalid digit");
+    check_err("fun main() { let x = 0o78 }", "QI3001", "invalid digit");
+    check_err("fun main() { let x = 1_000_ }", "QI3001", "cannot end with `_`");
+    check_err("fun main() { let x = 0x }", "QI3001", "at least one digit");
+
+    // Multi-module `pub` / `priv` visibility enforcement
+    let good_files = [
+        QiSourceFile {
+            name: "src/secret.qi".into(),
+            text: "module secret\npriv fun internal() -> Int { return 42 }\npub fun exposed() -> Int { return internal() }\n".into(),
+        },
+        QiSourceFile {
+            name: "src/main.qi".into(),
+            text: "import secret as s\nfun main() { println(s.exposed()) }\n".into(),
+        },
+    ];
+    assert!(analyze(&good_files, &[SourceId::new(0), SourceId::new(1)]).is_ok());
+
+    let bad_files = [
+        QiSourceFile {
+            name: "src/secret.qi".into(),
+            text: "module secret\npriv fun internal() -> Int { return 42 }\npub fun exposed() -> Int { return internal() }\n".into(),
+        },
+        QiSourceFile {
+            name: "src/main.qi".into(),
+            text: "import secret as s\nfun main() { println(s.internal()) }\n".into(),
+        },
+    ];
+    let Err(diags) = analyze(&bad_files, &[SourceId::new(0), SourceId::new(1)]) else {
+        panic!("expected private member access to fail with QI4306");
+    };
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code() == "QI4306" && d.message().contains("is private to module `secret`")),
+        "unexpected diagnostics: {diags:?}"
+    );
+}

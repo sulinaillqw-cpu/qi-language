@@ -40,7 +40,7 @@ mod navigation;
 #[path = "operators.rs"]
 mod operators;
 pub(crate) use navigation::DefinitionIndex;
-pub use navigation::{SourceDefinition, SourceImportAlias, SourceNavigation};
+pub use navigation::{SourceBindingType, SourceDefinition, SourceImportAlias, SourceNavigation};
 
 /// Semantic failure converted later into one rendered diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,6 +463,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     span: param.span,
                 });
             }
+            self.record_binding_type(param.span, &ty, false);
             context
                 .params
                 .push(TypedParameter::new(id, param.name, param.span, ty));
@@ -609,6 +610,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 let scope = context.scopes.last_mut().unwrap();
                 scope.insert(name.clone(), (Binding::Local(id), typed_value.ty.clone()));
                 self.record_definition(*name_span, *name_span);
+                self.record_binding_type(*name_span, &typed_value.ty, true);
                 Ok(TypedStmt::let_binding(*span, id, typed_value))
             }
             Stmt::Return { span, value } => {
@@ -1479,6 +1481,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                             index,
                             payload,
                         ));
+                        self.record_binding_type(*name_span, &ty, true);
                         context
                             .scopes
                             .last_mut()
@@ -1792,6 +1795,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     .unwrap()
                     .insert(name.clone(), (Binding::Pattern(id), slot_types[payload_idx].clone()));
                 self.record_definition(*name_span, *name_span);
+                self.record_binding_type(*name_span, &slot_types[payload_idx], true);
             }
         }
 
@@ -1899,6 +1903,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         let scope = context.scopes.last_mut().unwrap();
         scope.insert(var.to_string(), (Binding::Local(local), Type::Int));
         self.record_definition(var_span, var_span);
+        self.record_binding_type(var_span, &Type::Int, false);
 
         let typed_end = self.type_expr(context, end)?;
         if typed_end.ty != Type::Int {
@@ -2010,6 +2015,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             .unwrap()
             .insert(var.to_string(), (Binding::Local(var_local), elem_ty.clone()));
         self.record_definition(var_span, var_span);
+        self.record_binding_type(var_span, &elem_ty, true);
 
         context.loop_depth += 1;
         let typed_body = self.type_stmts(context, &body.stmts)?;
@@ -4231,6 +4237,7 @@ fn system_prelude() -> Vec<TypeDecl> {
                 })
                 .collect(),
         ),
+        is_private: false,
     };
     let io_errors = [
         "NotFound",
@@ -4320,6 +4327,7 @@ fn system_prelude() -> Vec<TypeDecl> {
                     ty: named("OutputPlan"),
                 },
             ]),
+            is_private: false,
         },
     ]
 }

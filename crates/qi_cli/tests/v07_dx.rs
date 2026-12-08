@@ -384,3 +384,266 @@ fun main() {
         "unexpected JSON output:\n{stdout}"
     );
 }
+
+#[test]
+fn lsp_semantic_foreach_match_completion_priv_hiding_inlay_hints_and_auto_import() {
+    let dir = TempDir::new("lsp-sem");
+    let file_path = dir.path.join("app.qi");
+    let uri = file_uri(&file_path);
+
+    let src = concat!(
+        "import qi_std.hash as hash\n",
+        "import qi_std.jwt as jwt\n",
+        "\n",
+        "struct Member {\n",
+        "    email: String\n",
+        "    tier: Int\n",
+        "}\n",
+        "\n",
+        "fun inspect(members: List<Member>, raw_jwt: String) -> String {\n",
+        "    let digest = hash.sha256(raw_jwt)\n",
+        "    for m in members {\n",
+        "        println(m.email)\n",
+        "    }\n",
+        "    match jwt.decode_unverified(raw_jwt) {\n",
+        "        jwt.JwtResult::Ok(tok) => {\n",
+        "            return tok.sub + digest\n",
+        "        }\n",
+        "        jwt.JwtResult::Err(err) => {\n",
+        "            return err\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+        "\n",
+        "fun main() {\n",
+        "    println(inspect([Member(email: \"a@b.c\", tier: 1)], \"a.b.c\"))\n",
+        "}\n",
+    );
+    fs::write(&file_path, src).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qi"))
+        .arg("lsp")
+        .current_dir(&dir.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    send_lsp(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": file_uri(&dir.path), "capabilities": {} }
+        }),
+    );
+    let (init_resp, _) = wait_response(&mut reader, 1);
+    assert_eq!(init_resp["result"]["capabilities"]["inlayHintProvider"], true);
+    send_lsp(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+    );
+
+    send_lsp(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "qi",
+                    "version": 1,
+                    "text": src,
+                }
+            }
+        }),
+    );
+    let diags = wait_diagnostics(&mut reader, &uri);
+    assert!(diags.is_empty(), "expected clean diagnostics, got {diags:?}");
+
+    // 1. Inlay hints on `let digest`, `for m in members`, and `jwt.JwtResult::Ok(tok)`
+    send_lsp(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/inlayHint",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 25, "character": 0 }
+                }
+            }
+        }),
+    );
+    let (hint_resp, _) = wait_response(&mut reader, 2);
+    let hint_labels: Vec<&str> = hint_resp["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["label"].as_str())
+        .collect();
+    assert!(
+        hint_labels.contains(&": String")
+            && hint_labels.contains(&": Member")
+            && hint_labels.contains(&": JwtToken"),
+        "expected semantic inlay hints [: String, : Member, : JwtToken], got {hint_labels:?}"
+    );
+
+    // 2. Now type incomplete dots: `hash.`, `m.` (foreach var), `tok.` (match payload on imported struct)
+    let dot_src = src
+        .replace("    let digest = hash.sha256(raw_jwt)\n", "    let digest = hash.\n")
+        .replace("        println(m.email)\n", "        println(m.)\n")
+        .replace("            return tok.sub + digest\n", "            return tok.\n");
+    send_lsp(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": 2 },
+                "contentChanges": [{ "text": dot_src }]
+            }
+        }),
+    );
+    let _ = wait_diagnostics(&mut reader, &uri);
+
+    // 2a. `hash.` must expose public APIs and HIDE `priv fun` helpers (`xor4_table`, `sha256_k`, etc.)
+    send_lsp(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": 9, "character": 22 }
+            }
+        }),
+    );
+    let (hash_comp, _) = wait_response(&mut reader, 3);
+    let hash_labels: Vec<&str> = hash_comp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(
+        hash_labels.contains(&"sha256") && hash_labels.contains(&"hmac_sha256"),
+        "expected public hash functions, got {hash_labels:?}"
+    );
+    assert!(
+        !hash_labels.contains(&"xor4_table")
+            && !hash_labels.contains(&"sha256_k")
+            && !hash_labels.contains(&"ch32"),
+        "private helpers must be hidden from hash. completion, got {hash_labels:?}"
+    );
+
+    // 2b. `for m in members { println(m.) }` -> semantic Member fields [email, tier]
+    send_lsp(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": 11, "character": 18 }
+            }
+        }),
+    );
+    let (foreach_comp, _) = wait_response(&mut reader, 4);
+    let foreach_labels: Vec<&str> = foreach_comp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(
+        foreach_labels.contains(&"email") && foreach_labels.contains(&"tier"),
+        "expected Member fields for `for m in members`, got {foreach_labels:?}"
+    );
+
+    // 2c. `jwt.JwtResult::Ok(tok) => { return tok. }` -> semantic imported JwtToken fields
+    send_lsp(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/completion",
+            "params": {
+                "textDocument": { "uri": uri },
+                "position": { "line": 15, "character": 23 }
+            }
+        }),
+    );
+    let (tok_comp, _) = wait_response(&mut reader, 5);
+    let tok_labels: Vec<&str> = tok_comp["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert!(
+        tok_labels.contains(&"alg")
+            && tok_labels.contains(&"sub")
+            && tok_labels.contains(&"exp")
+            && tok_labels.contains(&"payload_json"),
+        "expected JwtToken fields for match payload `tok.`, got {tok_labels:?}"
+    );
+
+    // 3. Auto-import Quick Fix when `hash.sha256` is used without `import qi_std.hash`
+    let missing_import_src = "fun main() {\n    println(hash.sha256(\"hi\"))\n}\n";
+    send_lsp(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": 3 },
+                "contentChanges": [{ "text": missing_import_src }]
+            }
+        }),
+    );
+    let missing_diags = wait_diagnostics(&mut reader, &uri);
+    assert!(!missing_diags.is_empty(), "expected missing import diagnostic");
+
+    send_lsp(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": missing_diags[0]["range"],
+                "context": { "diagnostics": missing_diags }
+            }
+        }),
+    );
+    let (auto_imp, _) = wait_response(&mut reader, 6);
+    let actions = auto_imp["result"].as_array().unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["title"] == "Add `import qi_std.hash as hash`"),
+        "expected auto-import Quick Fix, got {actions:?}"
+    );
+
+    send_lsp(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": null }),
+    );
+    let _ = wait_response(&mut reader, 7);
+    send_lsp(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    );
+    assert!(child.wait().unwrap().success());
+}

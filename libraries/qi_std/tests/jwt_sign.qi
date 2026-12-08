@@ -1,0 +1,14 @@
+import jwt
+import json
+
+fun main() {
+    let payload = json.json_object([
+        json.field("sub", json.json_string("u4")),
+        json.field("exp", json.json_int(1_800_000_000)),
+        json.field("nbf", json.json_int(1_700_000_000)),
+        json.field("role", json.json_string("admin"))
+    ])
+    let signed = jwt.sign_hs256(payload, "secret")
+    let expected = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1NCIsImV4cCI6MTgwMDAwMDAwMCwibmJmIjoxNzAwMDAwMDAwLCJyb2xlIjoiYWRtaW4ifQ.b2VclBUO1TfTmMbuq0HamHOgylekgfsE1r3zavMN8_Q"
+    assert(signed == expected)
+}

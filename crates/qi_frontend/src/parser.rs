@@ -287,11 +287,25 @@ impl<'t> Parser<'t, '_> {
             if self.at_end() {
                 break;
             }
+            let (vis_span, is_private) = match self.peek_kind() {
+                Some(TokenKind::Ident(word))
+                    if matches!(word.as_str(), "pub" | "priv")
+                        && matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::KwFun | TokenKind::KwStruct | TokenKind::KwEnum)
+                        ) =>
+                {
+                    let is_priv = word == "priv";
+                    let span = self.next().unwrap().span;
+                    (Some(span), is_priv)
+                }
+                _ => (None, false),
+            };
             match self.peek_kind() {
                 Some(TokenKind::KwStruct | TokenKind::KwEnum) => {
-                    types.push(self.parse_type_decl()?)
+                    types.push(self.parse_type_decl(is_private)?)
                 }
-                _ => functions.push(self.parse_fun()?),
+                _ => functions.push(self.parse_fun(vis_span, is_private)?),
             }
         }
         Ok(SourceUnit {
@@ -303,7 +317,7 @@ impl<'t> Parser<'t, '_> {
         })
     }
 
-    fn parse_type_decl(&mut self) -> Result<TypeDecl, ParseError> {
+    fn parse_type_decl(&mut self, is_private: bool) -> Result<TypeDecl, ParseError> {
         self.observe()?;
         let is_struct = matches!(self.next().unwrap().kind, TokenKind::KwStruct);
         let (name, name_span) = self.expect_ident("type name")?;
@@ -359,13 +373,19 @@ impl<'t> Parser<'t, '_> {
             } else {
                 TypeDeclKind::Enum(variants)
             },
+            is_private,
         })
     }
 
-    /// FunDecl := `fun` Ident `(` Params? `)` (`->` Type)? Block
-    fn parse_fun(&mut self) -> Result<FnDecl, ParseError> {
+    /// FunDecl := (`pub` | `priv`)? `fun` Ident `(` Params? `)` (`->` Type)? Block
+    fn parse_fun(
+        &mut self,
+        vis_span: Option<Span>,
+        is_private: bool,
+    ) -> Result<FnDecl, ParseError> {
         self.observe()?;
         let fun_span = self.expect(TokenKind::KwFun, "`fun`")?;
+        let start_span = vis_span.unwrap_or(fun_span);
         let (name, name_span) = self.expect_ident("function name")?;
         let type_params = self.parse_type_params()?;
         self.expect(TokenKind::LParen, "`(`")?;
@@ -406,10 +426,11 @@ impl<'t> Parser<'t, '_> {
             name,
             name_span,
             type_params,
-            span: fun_span.cover(body.span).unwrap_or(fun_span),
+            span: start_span.cover(body.span).unwrap_or(start_span),
             params,
             declared_return,
             body,
+            is_private,
         })
     }
 
@@ -652,10 +673,13 @@ impl<'t> Parser<'t, '_> {
             }
             Some(TokenKind::KwReturn) => {
                 let start = self.next().unwrap().span;
-                // `return match scrutinee { Pat => expr, ... }` lowers directly
-                // into a returning `Stmt::Match` with zero closure overhead.
+                // `return match ...` and `return if ...` lower directly into
+                // returning statements with zero extra helper call overhead.
                 if matches!(self.peek_kind(), Some(TokenKind::KwMatch)) {
                     return self.parse_value_match_stmt(start);
+                }
+                if matches!(self.peek_kind(), Some(TokenKind::KwIf)) {
+                    return self.parse_value_if_stmt(start);
                 }
                 // Preserve bare returns here so sema can reject them.
                 let value = match self.peek_kind() {
@@ -865,16 +889,7 @@ impl<'t> Parser<'t, '_> {
             };
             self.expect(TokenKind::FatArrow, "`=>` after match pattern")?;
             let body = if matches!(self.peek_kind(), Some(TokenKind::LBrace)) {
-                let mut block = self.parse_block()?;
-                if matches!(block.stmts.last(), Some(Stmt::Expr { .. })) {
-                    if let Some(Stmt::Expr { span, expr }) = block.stmts.pop() {
-                        block.stmts.push(Stmt::Return {
-                            span,
-                            value: Some(expr),
-                        });
-                    }
-                }
-                block
+                self.parse_value_block()?
             } else {
                 let expr = self.parse_expr()?;
                 let expr_span = expr.span;
@@ -899,6 +914,123 @@ impl<'t> Parser<'t, '_> {
                 });
             }
         }
+    }
+
+    fn parse_value_block(&mut self) -> Result<Block, ParseError> {
+        let mut block = self.parse_block()?;
+        rewrite_tail_return(&mut block);
+        Ok(block)
+    }
+
+    fn parse_value_if_stmt(&mut self, outer_start: Span) -> Result<Stmt, ParseError> {
+        self.with_depth(|parser| parser.parse_value_if_stmt_inner(outer_start))
+    }
+
+    fn parse_value_if_stmt_inner(&mut self, outer_start: Span) -> Result<Stmt, ParseError> {
+        self.observe()?;
+        let _if_kw = self.expect(TokenKind::KwIf, "`if`")?;
+        if matches!(self.peek_kind(), Some(TokenKind::KwLet)) {
+            self.pos += 1;
+            let (patterns, _) = self.parse_match_patterns()?;
+            self.expect(TokenKind::Eq, "`=` after `if let` pattern")?;
+            let scrutinee = self.parse_expr()?;
+            let then_block = self.parse_value_block()?;
+            self.skip_newlines()?;
+            if !matches!(self.peek_kind(), Some(TokenKind::KwElse)) {
+                return Err(self.error(
+                    "`if` expression requires an `else` branch",
+                    self.span_ahead(),
+                ));
+            }
+            self.pos += 1;
+            let else_block = if matches!(self.peek_kind(), Some(TokenKind::KwIf)) {
+                let nested_start = self.span_ahead();
+                let nested = self.parse_value_if_stmt(nested_start)?;
+                let nested_span = stmt_span(&nested);
+                Block {
+                    span: nested_span,
+                    stmts: vec![nested],
+                }
+            } else {
+                self.parse_value_block()?
+            };
+            let span = outer_start.cover(else_block.span).unwrap_or(outer_start);
+            let mut arms: Vec<MatchArm> = patterns
+                .into_iter()
+                .map(|(pattern, pat_span)| MatchArm {
+                    span: pat_span.cover(then_block.span).unwrap_or(pat_span),
+                    pattern,
+                    guard: None,
+                    body: then_block.clone(),
+                    synthetic_fallback: false,
+                })
+                .collect();
+            let fallback_span = else_block.span;
+            arms.push(MatchArm {
+                span: fallback_span,
+                pattern: MatchPattern::Wildcard,
+                guard: None,
+                body: else_block,
+                synthetic_fallback: true,
+            });
+            return Ok(Stmt::Match {
+                span,
+                scrutinee,
+                arms,
+            });
+        }
+
+        let cond = self.parse_expr()?;
+        let then_block = self.parse_value_block()?;
+        self.skip_newlines()?;
+        if !matches!(self.peek_kind(), Some(TokenKind::KwElse)) {
+            return Err(self.error(
+                "`if` expression requires an `else` branch",
+                self.span_ahead(),
+            ));
+        }
+        self.pos += 1;
+        let else_block = if matches!(self.peek_kind(), Some(TokenKind::KwIf)) {
+            let nested_start = self.span_ahead();
+            let nested = self.parse_value_if_stmt(nested_start)?;
+            let nested_span = stmt_span(&nested);
+            Block {
+                span: nested_span,
+                stmts: vec![nested],
+            }
+        } else {
+            self.parse_value_block()?
+        };
+        let span = outer_start.cover(else_block.span).unwrap_or(outer_start);
+        Ok(Stmt::If {
+            span,
+            cond,
+            then_block,
+            else_block: Some(else_block),
+        })
+    }
+
+    fn parse_if_expr(&mut self) -> Result<Expr, ParseError> {
+        let start = self.span_ahead();
+        let if_stmt = self.parse_value_if_stmt(start)?;
+        let span = stmt_span(&if_stmt);
+        Ok(Expr {
+            span,
+            kind: ExprKind::Invoke {
+                callee: Box::new(Expr {
+                    span,
+                    kind: ExprKind::Closure {
+                        params: Vec::new(),
+                        declared_return: None,
+                        body: Block {
+                            span,
+                            stmts: vec![if_stmt],
+                        },
+                    },
+                }),
+                args: Vec::new(),
+            },
+        })
     }
 
     fn parse_match_expr(&mut self) -> Result<Expr, ParseError> {
@@ -1422,6 +1554,7 @@ impl<'t> Parser<'t, '_> {
                 })
             }
             Some(TokenKind::KwFun) => self.parse_closure(),
+            Some(TokenKind::KwIf) => self.parse_if_expr(),
             Some(TokenKind::KwMatch) => self.parse_match_expr(),
             Some(TokenKind::Ident(_)) => self.parse_primary_ident(),
             Some(TokenKind::LBracket) => self.parse_list_literal(span),
@@ -1784,6 +1917,35 @@ impl<'t> Parser<'t, '_> {
                 body,
             },
         })
+    }
+}
+
+fn rewrite_tail_return(block: &mut Block) {
+    match block.stmts.last_mut() {
+        Some(Stmt::Expr { .. }) => {
+            if let Some(Stmt::Expr { span, expr }) = block.stmts.pop() {
+                block.stmts.push(Stmt::Return {
+                    span,
+                    value: Some(expr),
+                });
+            }
+        }
+        Some(Stmt::If {
+            then_block,
+            else_block,
+            ..
+        }) => {
+            rewrite_tail_return(then_block);
+            if let Some(else_blk) = else_block {
+                rewrite_tail_return(else_blk);
+            }
+        }
+        Some(Stmt::Match { arms, .. }) => {
+            for arm in arms {
+                rewrite_tail_return(&mut arm.body);
+            }
+        }
+        _ => {}
     }
 }
 

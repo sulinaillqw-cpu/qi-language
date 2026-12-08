@@ -340,6 +340,60 @@ struct Symbol {
     location: Value,
     kind: u32,
     flat: bool,
+    is_private: bool,
+}
+
+#[derive(Clone)]
+struct CachedBindingType {
+    name: String,
+    start: usize,
+    end: usize,
+    /// Raw resolved schema type name (may be `_qi_module_...` or `List<...>` or scalar).
+    type_name: String,
+    show_inlay_hint: bool,
+}
+
+fn display_type_name(raw: &str) -> String {
+    if let Some(inner) = raw.strip_prefix("List<").and_then(|s| s.strip_suffix('>')) {
+        return format!("List<{}>", display_type_name(inner));
+    }
+    let (_, short) = qi_frontend::decode_schema_type_name(raw);
+    short
+}
+
+const KNOWN_STDLIB_MODULES: &[&str] = &[
+    "codec", "datetime", "decimal", "hash", "json", "jwt", "list", "net", "pattern", "text",
+];
+
+fn extract_missing_stdlib_import(message: &str, text: &str) -> Option<&'static str> {
+    let ident = message.split('`').nth(1)?;
+    let root = ident.split('.').next().unwrap_or(ident);
+    let &matched = KNOWN_STDLIB_MODULES.iter().find(|&&m| m == root)?;
+    let needle_a = format!("import qi_std.{matched}");
+    let needle_b = format!("import {matched}");
+    if text.lines().any(|line| {
+        let t = line.trim_start();
+        t.starts_with(&needle_a) || t.starts_with(&needle_b)
+    }) {
+        return None;
+    }
+    Some(matched)
+}
+
+fn import_insert_line(text: &str) -> usize {
+    let mut insert_line = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.starts_with("module ") || trimmed.starts_with("import ") {
+            insert_line = idx + 1;
+        } else {
+            break;
+        }
+    }
+    insert_line
 }
 
 fn format_type_name(ty: &qi_frontend::ast::TypeName) -> String {
@@ -553,6 +607,7 @@ struct Server {
     symbols: Vec<Symbol>,
     contexts: BTreeMap<PathBuf, Context>,
     definitions: BTreeMap<PathBuf, Vec<ResolvedDefinition>>,
+    binding_types: BTreeMap<PathBuf, Vec<CachedBindingType>>,
     snapshot: Option<Arc<refactor::Snapshot>>,
     generation: u64,
     analyzed_generation: u64,
@@ -570,6 +625,7 @@ struct CompletedAnalysis {
     symbols: Vec<Symbol>,
     contexts: BTreeMap<PathBuf, Context>,
     definitions: BTreeMap<PathBuf, Vec<ResolvedDefinition>>,
+    binding_types: BTreeMap<PathBuf, Vec<CachedBindingType>>,
     snapshot: Option<Arc<refactor::Snapshot>>,
     diagnostics: BTreeMap<String, Vec<Value>>,
 }
@@ -742,6 +798,7 @@ impl AnalysisWorker {
                             symbols: analysis.symbols.clone(),
                             contexts: analysis.contexts.clone(),
                             definitions: analysis.definitions.clone(),
+                            binding_types: analysis.binding_types.clone(),
                             snapshot: analysis.snapshot.clone(),
                             diagnostics,
                         }),
@@ -935,6 +992,7 @@ impl Server {
             symbols: Vec::new(),
             contexts: BTreeMap::new(),
             definitions: BTreeMap::new(),
+            binding_types: BTreeMap::new(),
             snapshot: None,
             generation: 0,
             analyzed_generation: 0,
@@ -1012,6 +1070,7 @@ impl Server {
                     location: json!({"uri": uri, "range": range}),
                     kind: 3,
                     flat,
+                    is_private: function.is_private,
                 });
             }
             for declaration in unit.types {
@@ -1040,6 +1099,7 @@ impl Server {
                     location: json!({"uri": uri, "range": range}),
                     kind: 7,
                     flat,
+                    is_private: declaration.is_private,
                 });
             }
         }
@@ -1119,6 +1179,42 @@ impl Server {
                             location: json!({"uri": uri, "range": range}),
                         });
                 }
+                let mut source_texts: HashMap<SourceId, &str> = HashMap::new();
+                for (file, id) in files.iter().zip(&ids) {
+                    source_texts.insert(*id, file.text.as_str());
+                }
+                let mut next_binding_types: BTreeMap<PathBuf, Vec<CachedBindingType>> =
+                    BTreeMap::new();
+                for bt in &navigation.binding_types {
+                    let Some((source_path, _)) = source_locations.get(&bt.declaration.source_id())
+                    else {
+                        continue;
+                    };
+                    let start = bt.declaration.start() as usize;
+                    let end = bt.declaration.end() as usize;
+                    let Some(name) = source_texts
+                        .get(&bt.declaration.source_id())
+                        .and_then(|text| text.get(start..end))
+                    else {
+                        continue;
+                    };
+                    if name.is_empty() || name.starts_with("$qi$") {
+                        continue;
+                    }
+                    let entries = next_binding_types.entry(source_path.clone()).or_default();
+                    if !entries.iter().any(|e| e.start == start && e.end == end) {
+                        entries.push(CachedBindingType {
+                            name: name.to_owned(),
+                            start,
+                            end,
+                            type_name: bt.type_name.clone(),
+                            show_inlay_hint: bt.show_inlay_hint,
+                        });
+                    }
+                }
+                for (path, entries) in next_binding_types {
+                    self.binding_types.insert(path, entries);
+                }
                 if let Err(ControlledCompileError::Diagnostics(errors)) = analysis {
                     for error in errors {
                         if control.observe(1).is_err() {
@@ -1159,6 +1255,7 @@ impl Server {
                 self.symbols.clear();
                 self.contexts.clear();
                 self.definitions.clear();
+                self.binding_types.clear();
                 self.snapshot = None;
                 for values in diagnostics.values_mut() {
                     values.push(json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "severity": 1, "source": "qi", "code": "QI0002", "message": error.render()}));
@@ -1239,7 +1336,9 @@ impl Server {
             return self
                 .symbols
                 .iter()
-                .filter(|symbol| symbol.module == module && symbol.name == name)
+                .filter(|symbol| {
+                    symbol.module == module && symbol.name == name && !symbol.is_private
+                })
                 .collect();
         }
         let local: Vec<_> = self
@@ -1254,7 +1353,7 @@ impl Server {
             return self
                 .symbols
                 .iter()
-                .filter(|symbol| symbol.flat && symbol.name == word)
+                .filter(|symbol| symbol.flat && !symbol.is_private && symbol.name == word)
                 .collect();
         }
         Vec::new()
@@ -1262,6 +1361,14 @@ impl Server {
 
     fn lookup_struct_symbol(&self, path: &Path, type_name: &str) -> Option<&Symbol> {
         let context = self.contexts.get(path);
+        let (decoded_mod, decoded_short) = qi_frontend::decode_schema_type_name(type_name);
+        if let Some(module) = decoded_mod {
+            if let Some(sym) = self.symbols.iter().find(|s| {
+                s.kind == 7 && !s.fields.is_empty() && s.module == module && s.name == decoded_short
+            }) {
+                return Some(sym);
+            }
+        }
         if let Some((alias, name)) = type_name.split_once('.') {
             if let Some(module) = context.and_then(|ctx| self.imported_module(ctx, alias)) {
                 if let Some(sym) = self
@@ -1275,28 +1382,42 @@ impl Server {
         }
         self.symbols
             .iter()
-            .find(|s| s.kind == 7 && !s.fields.is_empty() && s.path == path && s.name == type_name)
+            .find(|s| s.kind == 7 && !s.fields.is_empty() && s.path == path && s.name == decoded_short)
             .or_else(|| {
                 let is_flat = context.is_some_and(|ctx| ctx.flat);
                 if is_flat {
                     self.symbols.iter().find(|s| {
-                        s.kind == 7 && !s.fields.is_empty() && s.flat && s.name == type_name
+                        s.kind == 7 && !s.fields.is_empty() && s.flat && s.name == decoded_short
                     })
                 } else {
                     None
                 }
             })
             .or_else(|| {
-                // Fallback for unqualified type inside an imported module context
-                let bare = type_name.rsplit('.').next().unwrap_or(type_name);
+                let bare = decoded_short.rsplit('.').next().unwrap_or(&decoded_short);
                 self.symbols
                     .iter()
                     .find(|s| s.kind == 7 && !s.fields.is_empty() && s.name == bare)
             })
     }
 
+    fn semantic_var_type(&self, path: &Path, text: &str, at: usize, var_name: &str) -> Option<String> {
+        let entries = self.binding_types.get(path)?;
+        let prefix = text.get(..at.min(text.len()))?;
+        let fn_start = prefix
+            .match_indices("fun ")
+            .map(|(idx, _)| idx)
+            .filter(|&idx| idx == 0 || !is_ident_byte(prefix.as_bytes()[idx - 1]))
+            .last()
+            .unwrap_or(0);
+        entries
+            .iter()
+            .filter(|e| e.name == var_name && e.start >= fn_start && e.start <= at)
+            .max_by_key(|e| e.start)
+            .map(|e| e.type_name.clone())
+    }
+
     fn complete_struct_fields(&self, path: &Path, document: &Document, at: usize, word: &str) -> Vec<Value> {
-        // Split chained expression `a.b.` -> root `a`, intermediate fields `["b"]`.
         let segments: Vec<&str> = word.split('.').collect();
         if segments.len() < 2 {
             return Vec::new();
@@ -1306,15 +1427,20 @@ impl Server {
             return Vec::new();
         }
         let context = self.contexts.get(path);
-        let Some(mut current_type) = infer_local_var_type(
-            &document.text,
-            at,
-            root_var,
-            &self.symbols,
-            path,
-            context,
-            &|ctx, alias| self.imported_module(ctx, alias),
-        ) else {
+        let Some(mut current_type) = self
+            .semantic_var_type(path, &document.text, at, root_var)
+            .or_else(|| {
+                infer_local_var_type(
+                    &document.text,
+                    at,
+                    root_var,
+                    &self.symbols,
+                    path,
+                    context,
+                    &|ctx, alias| self.imported_module(ctx, alias),
+                )
+            })
+        else {
             return Vec::new();
         };
         // Walk intermediate field accesses `seg[1..len-1]` (excluding the partial tail being completed).
@@ -1358,7 +1484,7 @@ impl Server {
                 json!({"capabilities": {"positionEncoding": "utf-16", "textDocumentSync": {"openClose": true, "change": 1},
                 "completionProvider": {"triggerCharacters": ["."]}, "hoverProvider": true, "definitionProvider": true,
                 "referencesProvider": true, "renameProvider": {"prepareProvider": true},
-                "documentFormattingProvider": true, "codeActionProvider": true},
+                "documentFormattingProvider": true, "codeActionProvider": true, "inlayHintProvider": true},
                 "serverInfo": {"name": "qi", "version": env!("CARGO_PKG_VERSION")}}),
             );
         }
@@ -1387,7 +1513,7 @@ impl Server {
                             items.extend(
                                 self.symbols
                                     .iter()
-                                    .filter(|symbol| symbol.module == module)
+                                    .filter(|symbol| symbol.module == module && !symbol.is_private)
                                     .map(completion_item),
                             );
                         }
@@ -1404,7 +1530,9 @@ impl Server {
                     items.extend(
                         self.symbols
                             .iter()
-                            .filter(|symbol| symbol.path == *path || symbol.flat)
+                            .filter(|symbol| {
+                                symbol.path == *path || (symbol.flat && !symbol.is_private)
+                            })
                             .map(completion_item),
                     );
                     if let Some(context) = self.contexts.get(path) {
@@ -1516,39 +1644,95 @@ impl Server {
                     .as_str()
                     .ok_or((-32602, "document URI is required"))?;
                 let path = uri_path(uri).ok_or((-32602, "document URI must be a file URI"))?;
-                let _document = self
+                let document = self
                     .documents
                     .get(&path)
                     .ok_or((-32602, "document is not open"))?;
                 let mut actions: Vec<Value> = Vec::new();
+                let mut offered_imports: BTreeSet<&str> = BTreeSet::new();
                 if let Some(diags) = params["context"]["diagnostics"].as_array() {
                     for diag in diags {
                         let Some(message) = diag["message"].as_str() else {
                             continue;
                         };
-                        let Some(suggestion) = extract_did_you_mean(message) else {
-                            continue;
-                        };
-                        if !diag["range"].is_object() {
-                            continue;
-                        }
-                        actions.push(json!({
-                            "title": format!("Replace with `{suggestion}`"),
-                            "kind": "quickfix",
-                            "isPreferred": true,
-                            "diagnostics": [diag],
-                            "edit": {
-                                "changes": {
-                                    uri: [{
-                                        "range": diag["range"],
-                                        "newText": suggestion,
-                                    }]
-                                }
+                        if let Some(suggestion) = extract_did_you_mean(message) {
+                            if diag["range"].is_object() {
+                                actions.push(json!({
+                                    "title": format!("Replace with `{suggestion}`"),
+                                    "kind": "quickfix",
+                                    "isPreferred": true,
+                                    "diagnostics": [diag],
+                                    "edit": {
+                                        "changes": {
+                                            uri: [{
+                                                "range": diag["range"],
+                                                "newText": suggestion,
+                                            }]
+                                        }
+                                    }
+                                }));
                             }
-                        }));
+                        }
+                        if let Some(std_mod) = extract_missing_stdlib_import(message, &document.text) {
+                            if offered_imports.insert(std_mod) {
+                                let line = import_insert_line(&document.text);
+                                actions.push(json!({
+                                    "title": format!("Add `import qi_std.{std_mod} as {std_mod}`"),
+                                    "kind": "quickfix",
+                                    "isPreferred": true,
+                                    "diagnostics": [diag],
+                                    "edit": {
+                                        "changes": {
+                                            uri: [{
+                                                "range": {
+                                                    "start": {"line": line, "character": 0},
+                                                    "end": {"line": line, "character": 0},
+                                                },
+                                                "newText": format!("import qi_std.{std_mod} as {std_mod}\n"),
+                                            }]
+                                        }
+                                    }
+                                }));
+                            }
+                        }
                     }
                 }
                 Ok(Value::Array(actions))
+            }
+            "textDocument/inlayHint" => {
+                let uri = params["textDocument"]["uri"]
+                    .as_str()
+                    .ok_or((-32602, "document URI is required"))?;
+                let path = uri_path(uri).ok_or((-32602, "document URI must be a file URI"))?;
+                let document = self
+                    .documents
+                    .get(&path)
+                    .ok_or((-32602, "document is not open"))?;
+                let range_start = offset(&document.text, &params["range"]["start"]).unwrap_or(0);
+                let range_end =
+                    offset(&document.text, &params["range"]["end"]).unwrap_or(document.text.len());
+                let positions = SourcePositions::new(&document.text);
+                let mut hints: Vec<Value> = Vec::new();
+                if let Some(entries) = self.binding_types.get(&path) {
+                    for entry in entries {
+                        if !entry.show_inlay_hint
+                            || entry.end > document.text.len()
+                            || entry.end < range_start
+                            || entry.start > range_end
+                        {
+                            continue;
+                        }
+                        let ty_label = display_type_name(&entry.type_name);
+                        hints.push(json!({
+                            "position": positions.position(entry.end),
+                            "label": format!(": {ty_label}"),
+                            "kind": 1,
+                            "paddingLeft": false,
+                            "paddingRight": false,
+                        }));
+                    }
+                }
+                Ok(Value::Array(hints))
             }
             _ => Err((-32601, "method is not supported")),
         }
@@ -1749,7 +1933,10 @@ fn is_editor_query(method: &str) -> bool {
     is_refactoring_query(method)
         || matches!(
             method,
-            "textDocument/completion" | "textDocument/hover" | "textDocument/definition"
+            "textDocument/completion"
+                | "textDocument/hover"
+                | "textDocument/definition"
+                | "textDocument/inlayHint"
         )
 }
 
@@ -1864,6 +2051,7 @@ fn protocol_loop(
                         server.symbols = analysis.symbols;
                         server.contexts = analysis.contexts;
                         server.definitions = analysis.definitions;
+                        server.binding_types = analysis.binding_types;
                         server.snapshot = analysis.snapshot;
                         server.publish(analysis.diagnostics, writer)?;
                     }
@@ -1872,6 +2060,7 @@ fn protocol_loop(
                         server.symbols.clear();
                         server.contexts.clear();
                         server.definitions.clear();
+                        server.binding_types.clear();
                         server.snapshot = None;
                         let diagnostics = server.documents.values().map(|document| (
                             document.uri.clone(), vec![json!({

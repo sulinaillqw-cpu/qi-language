@@ -11,7 +11,7 @@ import codec
 // - FNV-1a 32-bit: deterministic non-cryptographic hash for sharding/bucketing
 // - Constant-time equality: fixed-iteration string comparison without early exit
 
-fun xor4_table() -> List<Int> {
+priv fun xor4_table() -> List<Int> {
     let out = List<Int>()
     for a in 0..16 {
         let a1 = a / 2
@@ -43,7 +43,7 @@ fun xor4_table() -> List<Int> {
     return out
 }
 
-fun sha256_k() -> List<Int> {
+priv fun sha256_k() -> List<Int> {
     return [
         1116352408, 1899447441, 3049323471, 3921009573,
         961987163, 1508970993, 2453635748, 2870763221,
@@ -64,24 +64,24 @@ fun sha256_k() -> List<Int> {
     ]
 }
 
-fun xor_byte(a: Int, b: Int, tbl: List<Int>) -> Int {
+priv fun xor_byte(a: Int, b: Int, tbl: List<Int>) -> Int {
     let ah = a / 16
     let bh = b / 16
     return tbl[(a - ah * 16) * 16 + (b - bh * 16)] + tbl[ah * 16 + bh] * 16
 }
 
-fun rotr32(x: Int, div: Int, mul: Int) -> Int {
+priv fun rotr32(x: Int, div: Int, mul: Int) -> Int {
     let q = x / div
     return (x - q * div) * mul + q
 }
 
-fun u32_wrap(x: Int) -> Int {
+priv fun u32_wrap(x: Int) -> Int {
     let q = x / 4294967296
     return x - q * 4294967296
 }
 
 // Unrolled 3-way 32-bit XOR reusing only 7 locals (fast execution + tiny lowering footprint).
-fun xor32_3(a: Int, b: Int, c: Int, tbl: List<Int>) -> Int {
+priv fun xor32_3(a: Int, b: Int, c: Int, tbl: List<Int>) -> Int {
     let x = a
     let y = b
     let z = c
@@ -143,7 +143,7 @@ fun xor32_3(a: Int, b: Int, c: Int, tbl: List<Int>) -> Int {
 }
 
 // Unrolled single-pass Ch(e, f, g) reusing only 10 locals.
-fun ch32(e: Int, f: Int, g: Int, tbl: List<Int>) -> Int {
+priv fun ch32(e: Int, f: Int, g: Int, tbl: List<Int>) -> Int {
     let x = e
     let y = f
     let z = g
@@ -225,7 +225,7 @@ fun ch32(e: Int, f: Int, g: Int, tbl: List<Int>) -> Int {
     return acc
 }
 
-fun sha256_bytes_with_tables(bytes: List<Int>, tbl: List<Int>, k: List<Int>) -> List<Int> {
+priv fun sha256_bytes_with_tables(bytes: List<Int>, tbl: List<Int>, k: List<Int>) -> List<Int> {
     let orig_len = list_length(bytes)
     let padded = List<Int>()
     for i in 0..orig_len {

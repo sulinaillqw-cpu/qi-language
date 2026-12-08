@@ -467,6 +467,7 @@ impl Analyzer<'_, '_> {
             ));
             nested.scopes[0].insert(parameter.name.clone(), (Binding::Param(id), ty.clone()));
             self.record_definition(parameter.span, parameter.span);
+            self.record_binding_type(parameter.span, &ty, false);
             parameters.push(ty);
         }
         let slot = self.comparison_helpers.len();

@@ -1,0 +1,59 @@
+import jwt
+import codec
+import json
+
+fun main() {
+    // 1. Reference RFC 7519 HS256 JWT vector generated independently by Python hmac+hashlib
+    let ref_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1NCIsImV4cCI6MTgwMDAwMDAwMCwibmJmIjoxNzAwMDAwMDAwLCJyb2xlIjoiYWRtaW4ifQ.b2VclBUO1TfTmMbuq0HamHOgylekgfsE1r3zavMN8_Q"
+
+    // Full cryptographic HS256 verification + claim extraction
+    match jwt.verify_hs256(ref_token, "secret", 1_750_000_000, 30) {
+        jwt.JwtResult::Ok(tok) => {
+            assert(tok.alg == "HS256")
+            assert(tok.typ == "JWT")
+            assert(tok.sub == "u4")
+            assert(tok.exp == 1_800_000_000)
+            assert(jwt.claim_string_or(tok, "role", "") == "admin")
+        }
+        jwt.JwtResult::Err(_) => { assert(false) }
+    }
+
+    // 2. Fast-fail security checks (exp / nbf / alg:none / malformed) without running HMAC
+    match jwt.verify_hs256(ref_token, "secret", 1_800_000_100, 30) {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => { assert(true) }
+    }
+    match jwt.verify_hs256(ref_token, "secret", 1_699_999_900, 30) {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => { assert(true) }
+    }
+    let alg_none = codec.base64url_encode("{\"alg\":\"none\",\"typ\":\"JWT\"}") + "." +
+        codec.base64url_encode("{\"sub\":\"attacker\"}") + ".sig"
+    match jwt.verify_hs256(alg_none, "secret", 1_750_000_000, 0) {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => { assert(true) }
+    }
+
+    // 3. Runtime verification of v0.7 `if` expressions & hex/bin/oct/underscore numeric literals
+    let mask = 0xFF_00
+    let bits = 0b1010_0101
+    let perm = 0o755
+    assert(mask == 65280)
+    assert(bits == 165)
+    assert(perm == 493)
+
+    let verdict = if mask > 0x1000 && bits == 165 {
+        let bonus = 1_000
+        bonus + perm
+    } else {
+        0
+    }
+    assert(verdict == 1493)
+
+    let extracted = if let jwt.JwtResult::Ok(t) = jwt.decode_unverified(ref_token) {
+        t.sub
+    } else {
+        "none"
+    }
+    assert(extracted == "u4")
+}

@@ -21,12 +21,21 @@ pub struct SourceImportAlias {
     pub implicit: bool,
 }
 
+/// One checked binding declaration and its resolved semantic type name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceBindingType {
+    pub declaration: Span,
+    pub type_name: String,
+    pub show_inlay_hint: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct SourceNavigation {
     pub definitions: Vec<SourceDefinition>,
     pub imports: Vec<SourceImportAlias>,
     pub members: Vec<Span>,
     pub member_declarations: Vec<Span>,
+    pub binding_types: Vec<SourceBindingType>,
     pub complete: bool,
 }
 
@@ -38,6 +47,7 @@ pub(crate) struct DefinitionIndex {
     globals: RefCell<HashMap<String, Span>>,
     members: RefCell<Vec<Span>>,
     member_declarations: RefCell<Vec<Span>>,
+    binding_types: RefCell<Vec<SourceBindingType>>,
     incomplete: Cell<bool>,
 }
 
@@ -95,7 +105,23 @@ impl DefinitionIndex {
             imports: self.imports.into_inner(),
             members: self.members.into_inner(),
             member_declarations: self.member_declarations.into_inner(),
+            binding_types: self.binding_types.into_inner(),
             complete: !self.incomplete.get(),
+        }
+    }
+
+    pub(super) fn record_binding_type(
+        &self,
+        declaration: Span,
+        type_name: String,
+        show_inlay_hint: bool,
+    ) {
+        if !type_name.is_empty() {
+            self.binding_types.borrow_mut().push(SourceBindingType {
+                declaration,
+                type_name,
+                show_inlay_hint,
+            });
         }
     }
 
@@ -207,6 +233,46 @@ impl DefinitionIndex {
 }
 
 impl Analyzer<'_, '_> {
+    pub(super) fn format_resolved_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Int => "Int".to_owned(),
+            Type::Float => "Float".to_owned(),
+            Type::Bool => "Bool".to_owned(),
+            Type::String => "String".to_owned(),
+            Type::Unit => "Unit".to_owned(),
+            Type::OptionInt => "OptionInt".to_owned(),
+            Type::ResultInt => "ResultInt".to_owned(),
+            Type::Named(id) => self
+                .schema
+                .as_ref()
+                .and_then(|schema| schema.declaration(id).ok())
+                .map(|decl| decl.name.clone())
+                .unwrap_or_else(|| "Named".to_owned()),
+            Type::List(id) => {
+                if let Some(schema) = self.schema.as_ref() {
+                    if let Ok(elem) = schema.list_element(id) {
+                        let elem_ty = list_element_type(elem, schema);
+                        return format!("List<{}>", self.format_resolved_type(&elem_ty));
+                    }
+                }
+                "List".to_owned()
+            }
+            Type::Function(_) => "fun(...)".to_owned(),
+        }
+    }
+
+    pub(super) fn record_binding_type(
+        &self,
+        declaration: Span,
+        ty: &Type,
+        show_inlay_hint: bool,
+    ) {
+        if let Some(definitions) = self.definitions {
+            let formatted = self.format_resolved_type(ty);
+            definitions.record_binding_type(declaration, formatted, show_inlay_hint);
+        }
+    }
+
     pub(super) fn record_definition(&self, occurrence: Span, declaration: Span) {
         if let Some(definitions) = self.definitions {
             let identifiers = definitions.identifiers.borrow();

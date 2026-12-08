@@ -525,48 +525,176 @@ pub(crate) fn lex_observed(
                 tokens.push(token);
             }
             b'0'..=b'9' => {
-                while index < bytes.len() && bytes[index].is_ascii_digit() {
+                // Support 0x/0X hex, 0b/0B binary, and 0o/0O octal integer literals
+                // with optional `_` digit separators.
+                if byte == b'0'
+                    && matches!(bytes.get(index + 1), Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O'))
+                {
+                    let prefix = bytes[index + 1];
+                    let (radix, label): (u32, &str) = match prefix {
+                        b'x' | b'X' => (16, "hexadecimal"),
+                        b'b' | b'B' => (2, "binary"),
+                        _ => (8, "octal"),
+                    };
+                    index += 2;
+                    let mut digits = String::new();
+                    let mut last_was_underscore = false;
+                    while index < bytes.len() {
+                        let ch = bytes[index];
+                        let valid_digit = match radix {
+                            16 => ch.is_ascii_hexdigit(),
+                            8 => (b'0'..=b'7').contains(&ch),
+                            _ => ch == b'0' || ch == b'1',
+                        };
+                        if valid_digit {
+                            observe_scan(observe, source_id, index, 1)?;
+                            digits.push(ch as char);
+                            last_was_underscore = false;
+                            index += 1;
+                        } else if ch == b'_' {
+                            observe_scan(observe, source_id, index, 1)?;
+                            last_was_underscore = true;
+                            index += 1;
+                        } else if ch.is_ascii_alphanumeric() {
+                            return Err(LexError {
+                                code: "QI3001",
+                                message: format!("invalid digit `{}` in {label} integer literal", ch as char),
+                                span: Span::new(source_id, start as u32, (index + 1) as u32),
+                            });
+                        } else {
+                            break;
+                        }
+                    }
+                    if digits.is_empty() {
+                        return Err(LexError {
+                            code: "QI3001",
+                            message: format!("{label} integer literal requires at least one digit"),
+                            span: Span::new(source_id, start as u32, index as u32),
+                        });
+                    }
+                    if last_was_underscore {
+                        return Err(LexError {
+                            code: "QI3001",
+                            message: "numeric literal cannot end with `_`".into(),
+                            span: Span::new(source_id, start as u32, index as u32),
+                        });
+                    }
+                    let value = u64::from_str_radix(&digits, radix)
+                        .ok()
+                        .filter(|value| *value <= i64::MAX as u64 + 1)
+                        .ok_or_else(|| LexError {
+                            code: "QI3001",
+                            message: "integer literal is too large for qi Int".into(),
+                            span: Span::new(source_id, start as u32, index as u32),
+                        })?;
+                    let overflow_min = value == (i64::MAX as u64) + 1;
+                    tokens.push(Token {
+                        kind: TokenKind::Int {
+                            value,
+                            overflow_min,
+                        },
+                        span: Span::new(source_id, start as u32, index as u32),
+                    });
+                    continue;
+                }
+
+                let mut clean = String::new();
+                let mut last_was_underscore = false;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_digit() || bytes[index] == b'_')
+                {
                     observe_scan(observe, source_id, index, 1)?;
+                    if bytes[index] == b'_' {
+                        last_was_underscore = true;
+                    } else {
+                        clean.push(bytes[index] as char);
+                        last_was_underscore = false;
+                    }
                     index += 1;
+                }
+                if last_was_underscore {
+                    return Err(LexError {
+                        code: "QI3001",
+                        message: "numeric literal cannot end with `_`".into(),
+                        span: Span::new(source_id, start as u32, index as u32),
+                    });
                 }
                 let mut floating = false;
                 if bytes.get(index) == Some(&b'.')
                     && bytes.get(index + 1).is_some_and(u8::is_ascii_digit)
                 {
                     floating = true;
+                    clean.push('.');
                     index += 1;
-                    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                    let mut frac_underscore = false;
+                    while bytes
+                        .get(index)
+                        .is_some_and(|b| b.is_ascii_digit() || *b == b'_')
+                    {
                         observe_scan(observe, source_id, index, 1)?;
+                        if bytes[index] == b'_' {
+                            frac_underscore = true;
+                        } else {
+                            clean.push(bytes[index] as char);
+                            frac_underscore = false;
+                        }
                         index += 1;
+                    }
+                    if frac_underscore {
+                        return Err(LexError {
+                            code: "QI3001",
+                            message: "numeric literal cannot end with `_`".into(),
+                            span: Span::new(source_id, start as u32, index as u32),
+                        });
                     }
                 }
                 if matches!(bytes.get(index), Some(b'e' | b'E')) {
                     floating = true;
+                    clean.push(bytes[index] as char);
                     index += 1;
                     if matches!(bytes.get(index), Some(b'+' | b'-')) {
+                        clean.push(bytes[index] as char);
                         index += 1;
                     }
-                    let first = index;
-                    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                    let mut exp_digits = 0usize;
+                    let mut exp_underscore = false;
+                    while bytes
+                        .get(index)
+                        .is_some_and(|b| b.is_ascii_digit() || *b == b'_')
+                    {
                         observe_scan(observe, source_id, index, 1)?;
+                        if bytes[index] == b'_' {
+                            exp_underscore = true;
+                        } else {
+                            clean.push(bytes[index] as char);
+                            exp_digits += 1;
+                            exp_underscore = false;
+                        }
                         index += 1;
                     }
-                    if index == first {
+                    if exp_digits == 0 {
                         return Err(LexError {
                             code: "QI3001",
                             message: "Float exponent requires decimal digits".into(),
                             span: Span::new(source_id, start as u32, index as u32),
                         });
                     }
+                    if exp_underscore {
+                        return Err(LexError {
+                            code: "QI3001",
+                            message: "numeric literal cannot end with `_`".into(),
+                            span: Span::new(source_id, start as u32, index as u32),
+                        });
+                    }
                 }
                 if floating {
                     tokens.push(Token {
-                        kind: TokenKind::Float(text[start..index].to_owned()),
+                        kind: TokenKind::Float(clean),
                         span: Span::new(source_id, start as u32, index as u32),
                     });
                     continue;
                 }
-                let value = text[start..index]
+                let value = clean
                     .parse::<u64>()
                     .ok()
                     .filter(|value| *value <= i64::MAX as u64 + 1)

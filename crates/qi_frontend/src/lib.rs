@@ -29,7 +29,7 @@ use ast::SourceUnit;
 use lexer::LexError;
 use parser::ParseError;
 use sema::SemanticError;
-pub use sema::{SourceDefinition, SourceImportAlias, SourceNavigation};
+pub use sema::{SourceBindingType, SourceDefinition, SourceImportAlias, SourceNavigation};
 
 /// One input source file, in project-relative path form (`src/main.qi`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +60,39 @@ pub fn schema_type_name(namespace: Option<&str>, name: &str) -> String {
         canonical.push_str(&format!("_{}_{}", component.len(), component));
     }
     canonical
+}
+
+/// Decodes a [`schema_type_name`] key back into `(Some(module), type_name)`.
+/// Returns `(None, raw)` for flat or non-module-encoded names.
+pub fn decode_schema_type_name(raw: &str) -> (Option<String>, String) {
+    let Some(mut rest) = raw.strip_prefix("_qi_module_") else {
+        return (None, raw.to_owned());
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    while !rest.is_empty() {
+        let Some((len_str, after_len)) = rest.split_once('_') else {
+            return (None, raw.to_owned());
+        };
+        let Ok(len) = len_str.parse::<usize>() else {
+            return (None, raw.to_owned());
+        };
+        if after_len.len() < len {
+            return (None, raw.to_owned());
+        }
+        parts.push(&after_len[..len]);
+        rest = &after_len[len..];
+        if !rest.is_empty() {
+            let Some(next) = rest.strip_prefix('_') else {
+                return (None, raw.to_owned());
+            };
+            rest = next;
+        }
+    }
+    if parts.len() < 2 {
+        return (None, raw.to_owned());
+    }
+    let type_name = parts.pop().unwrap().to_owned();
+    (Some(parts.join(".")), type_name)
 }
 
 /// The first host control failure observed during cooperative compilation.

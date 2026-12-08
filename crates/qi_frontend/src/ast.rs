@@ -45,6 +45,8 @@ pub struct TypeDecl {
     pub name_span: Span,
     pub type_params: Vec<TypeParam>,
     pub kind: TypeDeclKind,
+    /// `true` when declared with `priv struct` / `priv enum` (module-private).
+    pub is_private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +86,8 @@ pub struct FnDecl {
     pub declared_return: Option<TypeName>,
     /// Function body block.
     pub body: Block,
+    /// `true` when declared with `priv fun` (module-private).
+    pub is_private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

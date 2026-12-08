@@ -55,7 +55,7 @@ fun main() {
 }
 ```
 
-`for` 同时支持左闭右开整数范围（`for i in 0..n`）与直接遍历 `List<T>` 元素（`for item in items`）。范围循环起点求值一次、终点逐轮求值；集合循环先对列表表达式求值一次，再按序绑定元素且与 `break`/`continue` 兼容。`if`/`while` 条件必须为 `Bool`。`match` 既可作为语句也可作为**求值表达式**（`let x = match ...`、`return match ...` 或函数实参/结构体字段中，支持单行 `Pat => expr`、块尾表达式 `Pat => { let v = ...; v * 2 }` 与可选逗号），同时支持 `enum` 变体与 **`Int`（含负数）/ `String` / `Bool` 标量字面量**穷尽匹配、多模式合并（`200 | 201 =>`、`Enum::A | Enum::B =>`，无绑定变量）与短路 `Bool` 条件守卫（`Pat if cond =>`，带守卫分支不计入穷尽覆盖，`Int`/`String` 仍需末尾 `_`，`Bool` 需覆盖 `true` 与 `false` 或 `_`）。`if let Pattern = expr { ... } [else { ... } | else if ...]` 为枚举解构语法糖（同样支持 `|` 多模式），在前端直接降级为 `match`。
+`for` 同时支持左闭右开整数范围（`for i in 0..n`）与直接遍历 `List<T>` 元素（`for item in items`）。范围循环起点求值一次、终点逐轮求值；集合循环先对列表表达式求值一次，再按序绑定元素且与 `break`/`continue` 兼容。`if`/`while` 条件必须为 `Bool`。`if` / `if let` 与 `match` 既可作为语句也可作为**求值表达式**（`let x = if cond { a } else { b }`、`let y = match ...`、`return if ...`、`return match ...` 或函数实参/结构体字段中；`if` 表达式必须包含 `else` 分支，`match` 支持单行 `Pat => expr`、块尾表达式 `{ let v = ...; v * 2 }` 与可选逗号），同时支持 `enum` 变体与 **`Int`（含负数）/ `String` / `Bool` 标量字面量**穷尽匹配、多模式合并（`200 | 201 =>`、`Enum::A | Enum::B =>`，无绑定变量）与短路 `Bool` 条件守卫（`Pat if cond =>`，带守卫分支不计入穷尽覆盖，`Int`/`String` 仍需末尾 `_`，`Bool` 需覆盖 `true` 与 `false` 或 `_`）。`if let Pattern = expr { ... } [else { ... } | else if ...]` 为枚举解构语法糖（同样支持 `|` 多模式），在前端直接降级为 `match`。
 
 ## 文本与数值
 
@@ -63,9 +63,9 @@ fun main() {
 
 `string_length` 返回 scalar 数量，`string_char_at` 返回 scalar 整数码值，`string_from_char` 建立单字符文本。`string_with_char_at` 返回替换后的文本。`string_contains` 与 `string_equals` 使用原始内容比较。字符串操作保持原始 Unicode 序列。
 
-Int 文本转换使用 `int_to_string` 和返回 ResultInt 的 `int_from_string`。固定 OptionInt/ResultInt 预置函数继续可用。通用业务错误可使用自己的 enum 和 match 表达。
+Int 文本转换使用 `int_to_string` 和返回 ResultInt 的 `int_from_string`。整数字面量支持十进制、十六进制（`0xFF_00`）、二进制（`0b1010_0101`）、八进制（`0o755`）及下划线分隔符（`1_000_000`）。固定 OptionInt/ResultInt 预置函数继续可用。通用业务错误可使用自己的 enum 和 match 表达。
 
-Float 示例为 `1.25`、`1e3`、`1.25e-2`。小数点两侧需要数字，`1..3` 保持整数范围。转换函数为 `float_from_string`、`float_to_string`、`int_to_float`、`float_to_int`。NaN、infinity、非有限运算结果、除零及非法转换有明确错误。正负零数值相等。
+Float 示例为 `1.25`、`3.141_592`、`1e3`、`1.25e-2`。小数点两侧需要数字，`1..3` 保持整数范围。转换函数为 `float_from_string`、`float_to_string`、`int_to_float`、`float_to_int`。NaN、infinity、非有限运算结果、除零及非法转换有明确错误。正负零数值相等。
 
 ## 模块、本地包与泛型
 
@@ -77,7 +77,7 @@ fun identity<T>(value: T) -> T { return value }
 
 另一个文件可写 `import geometry.model as model`，再调用 `model.identity<Int>(1)` 或构造 `model.Box<Int>(value: 1)`。无 as 时别名为模块最后一段。类型标注与枚举模式也支持限定名及泛型实参。
 
-src 子目录按路径形成模块，依赖包在模块名之前加本地依赖别名。无 module 的旧 src 直属文件保留平铺调用。一个逻辑模块对应一个源码文件，声明对导入者可见。顶层声明预收集支持循环 import，依赖中的 main 无法替代根入口。
+src 子目录按路径形成模块，依赖包在模块名之前加本地依赖别名。无 module 的旧 src 直属文件保留平铺调用。顶层 `fun`/`struct`/`enum` 支持可选可见性修饰符 `pub`（默认公开）与 `priv`（模块内私有，跨模块引用返回 `QI4306` 且在 LSP 补全中自动隐藏）。一个逻辑模块对应一个源码文件，公开声明对导入者可见。顶层声明预收集支持循环 import，依赖中的 main 无法替代根入口。
 
 泛型函数、struct 和 enum 通过 AST 单态化生成闭合类型。字面量、已知局部类型及显式普通函数返回签名可辅助推断函数类型实参，推断不足时使用显式类型实参。名义类型应用显式传参。每次编译限制为 4096 个具体实例、32 层同时展开及 1,000,000 次展开访问。递归实例膨胀返回 QI4403。
 

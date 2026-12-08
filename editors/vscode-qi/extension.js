@@ -477,6 +477,31 @@ function activate(context) {
             },
         }));
     }
+    if (typeof vscode.languages.registerInlayHintsProvider === "function") {
+        context.subscriptions.push(vscode.languages.registerInlayHintsProvider(selector, {
+            provideInlayHints(document, range, token) {
+                return withClient(async (active) => {
+                    const result = await active.request("textDocument/inlayHint", {
+                        textDocument: { uri: document.uri.toString() },
+                        range: {
+                            start: { line: range.start.line, character: range.start.character },
+                            end: { line: range.end.line, character: range.end.character },
+                        },
+                    }, token);
+                    if (!Array.isArray(result)) return [];
+                    return result.map((item) => {
+                        const pos = new vscode.Position(item.position.line, item.position.character);
+                        const hint = typeof vscode.InlayHint === "function"
+                            ? new vscode.InlayHint(pos, item.label, vscode.InlayHintKind?.Type)
+                            : { position: pos, label: item.label, kind: item.kind };
+                        hint.paddingLeft = Boolean(item.paddingLeft);
+                        hint.paddingRight = Boolean(item.paddingRight);
+                        return hint;
+                    });
+                });
+            },
+        }));
+    }
     restart();
 }
 

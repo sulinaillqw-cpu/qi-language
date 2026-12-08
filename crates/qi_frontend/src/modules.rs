@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 struct Symbol {
     canonical: String,
     is_type: bool,
+    is_private: bool,
 }
 
 struct Namespace {
@@ -78,14 +79,14 @@ fn resolve_namespaces(
         }
         let qualified = unit.module.is_some() || package.is_some() || implicit_nested(unit);
         let mut symbols = BTreeMap::new();
-        for (short, span, is_type) in unit
+        for (short, span, is_type, is_private) in unit
             .functions
             .iter()
-            .map(|decl| (&decl.name, decl.name_span, false))
+            .map(|decl| (&decl.name, decl.name_span, false, decl.is_private))
             .chain(
                 unit.types
                     .iter()
-                    .map(|decl| (&decl.name, decl.name_span, true)),
+                    .map(|decl| (&decl.name, decl.name_span, true, decl.is_private)),
             )
         {
             observe_semantic(observe, span)?;
@@ -114,6 +115,7 @@ fn resolve_namespaces(
                     Symbol {
                         canonical: canonical.clone(),
                         is_type,
+                        is_private,
                     },
                 )
                 .is_some()
@@ -124,7 +126,7 @@ fn resolve_namespaces(
                     span,
                 ));
             }
-            if !qualified {
+            if !qualified && !is_private {
                 if legacy.insert(short.clone(), (canonical, is_type)).is_some() {
                     return Err(semantic(
                         "QI4003",
@@ -382,15 +384,50 @@ impl Resolver<'_> {
             return Ok(());
         }
         let symbol = if let Some((prefix, member)) = name.split_once('.') {
-            self.imports.get(prefix).and_then(|index| self.namespaces[*index].symbols.get(member))
-                .or_else(|| name.strip_prefix(&format!("{}.", self.namespace.name)).and_then(|member| self.namespace.symbols.get(member)))
-                .or_else(|| {
-                // Full module names are accepted only when that module was imported.
-                self.imports.values().find_map(|index| {
-                    name.strip_prefix(&format!("{}.", self.namespaces[*index].name))
-                        .and_then(|member| self.namespaces[*index].symbols.get(member))
+            let found: Option<(&Namespace, &Symbol)> = self
+                .imports
+                .get(prefix)
+                .and_then(|index| {
+                    let ns = &self.namespaces[*index];
+                    ns.symbols.get(member).map(|sym| (ns, sym))
                 })
-            }).ok_or_else(|| semantic("QI4304", format!("namespace member `{name}` is unavailable; import its module and check the member name"), span))?
+                .or_else(|| {
+                    name.strip_prefix(&format!("{}.", self.namespace.name))
+                        .and_then(|member| {
+                            self.namespace
+                                .symbols
+                                .get(member)
+                                .map(|sym| (self.namespace, sym))
+                        })
+                })
+                .or_else(|| {
+                    // Full module names are accepted only when that module was imported.
+                    self.imports.values().find_map(|index| {
+                        let ns = &self.namespaces[*index];
+                        name.strip_prefix(&format!("{}.", ns.name))
+                            .and_then(|member| ns.symbols.get(member).map(|sym| (ns, sym)))
+                    })
+                });
+            let (target_ns, sym) = found.ok_or_else(|| {
+                semantic(
+                    "QI4304",
+                    format!(
+                        "namespace member `{name}` is unavailable; import its module and check the member name"
+                    ),
+                    span,
+                )
+            })?;
+            if sym.is_private && target_ns.name != self.namespace.name {
+                return Err(semantic(
+                    "QI4306",
+                    format!(
+                        "member `{name}` is private to module `{}`",
+                        target_ns.name
+                    ),
+                    span,
+                ));
+            }
+            sym
         } else if let Some(symbol) = self.namespace.symbols.get(name) {
             symbol
         } else if !self.namespace.qualified && self.legacy.contains_key(name) {

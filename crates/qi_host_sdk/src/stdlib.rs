@@ -12,6 +12,7 @@ pub const QI_STD_NET_QI: &str = include_str!("../../../libraries/qi_std/src/net.
 pub const QI_STD_JSON_QI: &str = include_str!("../../../libraries/qi_std/src/json.qi");
 pub const QI_STD_CODEC_QI: &str = include_str!("../../../libraries/qi_std/src/codec.qi");
 pub const QI_STD_HASH_QI: &str = include_str!("../../../libraries/qi_std/src/hash.qi");
+pub const QI_STD_JWT_QI: &str = include_str!("../../../libraries/qi_std/src/jwt.qi");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StdAttachmentMode {
@@ -36,6 +37,7 @@ fn module_source(module_name: &str) -> Option<(&'static str, &'static str)> {
         "json" => Some(("deps/qi_std/src/json.qi", QI_STD_JSON_QI)),
         "codec" => Some(("deps/qi_std/src/codec.qi", QI_STD_CODEC_QI)),
         "hash" => Some(("deps/qi_std/src/hash.qi", QI_STD_HASH_QI)),
+        "jwt" => Some(("deps/qi_std/src/jwt.qi", QI_STD_JWT_QI)),
         _ => None,
     }
 }
@@ -57,7 +59,7 @@ pub fn attach_qi_std(files: &[QiSourceFile], mode: StdAttachmentMode) -> Vec<QiS
         StdAttachmentMode::All => {
             for name in [
                 "lib", "list", "text", "decimal", "pattern", "datetime", "net", "json", "codec",
-                "hash",
+                "hash", "jwt",
             ] {
                 needed.insert(name.to_owned());
             }
@@ -80,6 +82,12 @@ pub fn attach_qi_std(files: &[QiSourceFile], mode: StdAttachmentMode) -> Vec<QiS
                                 }
                                 if sub == "hash" {
                                     needed.insert("codec".to_owned());
+                                }
+                                if sub == "jwt" {
+                                    needed.insert("codec".to_owned());
+                                    needed.insert("hash".to_owned());
+                                    needed.insert("json".to_owned());
+                                    needed.insert("text".to_owned());
                                 }
                             }
                         }
