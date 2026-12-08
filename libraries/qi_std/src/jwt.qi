@@ -136,11 +136,16 @@ pub fun verify_hs256(token: String, secret: String, now_unix_sec: Int, leeway_se
 
             let parts = text.split(token, ".")
             let signing_input = parts[0] + "." + parts[1]
-            let tag_bytes = hash.hmac_sha256_bytes(
-                codec.utf8_encode_bytes(secret),
-                codec.utf8_encode_bytes(signing_input)
-            )
-            let expected_sig = codec.base64url_encode_bytes(tag_bytes)
+            let tag_hex = hash.hmac_sha256(secret, signing_input)
+            let expected_sig = ""
+            match codec.hex_decode_bytes(tag_hex) {
+                codec.BytesResult::Ok(tag_bytes) => {
+                    expected_sig = codec.base64url_encode_bytes(tag_bytes)
+                }
+                codec.BytesResult::Err(msg) => {
+                    return JwtResult::Err("internal JWT signature encoding error: " + msg)
+                }
+            }
             if !hash.constant_time_eq(expected_sig, tok.signature_b64url) {
                 return JwtResult::Err("JWT HS256 signature verification failed")
             }
@@ -154,11 +159,13 @@ pub fun sign_hs256(payload_json: String, secret: String) -> String {
     let header_b64 = codec.base64url_encode("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
     let payload_b64 = codec.base64url_encode(payload_json)
     let signing_input = header_b64 + "." + payload_b64
-    let tag_bytes = hash.hmac_sha256_bytes(
-        codec.utf8_encode_bytes(secret),
-        codec.utf8_encode_bytes(signing_input)
-    )
-    return signing_input + "." + codec.base64url_encode_bytes(tag_bytes)
+    let tag_hex = hash.hmac_sha256(secret, signing_input)
+    return match codec.hex_decode_bytes(tag_hex) {
+        codec.BytesResult::Ok(tag_bytes) => {
+            signing_input + "." + codec.base64url_encode_bytes(tag_bytes)
+        }
+        codec.BytesResult::Err(_) => signing_input + "."
+    }
 }
 
 /// Reads a custom String claim at dot-path `dot_path` from `tok.payload_json`, or `fallback`.

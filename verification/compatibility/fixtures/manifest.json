@@ -39,6 +39,16 @@
       "source": "v13.qi",
       "source_sha256": "aa60f0ae0fe71627d6689edc4c648258fde12b538f88bb5f873c5331a784529f",
       "version": 13
+    },
+    {
+      "bytes": 1103,
+      "expected_stdout": "v14:245780\n",
+      "origin": "Explicit current shared v14 writer (checked bitwise + zero-unsafe native crypto); frozen fixture for compatibility verification",
+      "path": "v14.lybc",
+      "sha256": "5f097251fded30edd94da9053fd1c04b2c6842faf2b78228086134c209bf11e3",
+      "source": "v14.qi",
+      "source_sha256": "ac41901311dc02e450955cc8704e976e4a32c1d25f89a4ba6ba8a42d1758805f",
+      "version": 14
     }
   ],
   "format_version": 1,

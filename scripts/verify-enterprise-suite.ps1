@@ -158,7 +158,7 @@ try {
 
     Invoke-GateStep "prebuilt_sdk_wheel_and_tarball_verify" {
         python (Join-Path $RepoRoot "scripts\stage-release-archive.py") `
-            --version 0.7.0 --target windows-x64 --package-sdks --verify-wheel
+            --version 0.8.0 --target windows-x64 --package-sdks --verify-wheel
     }
 
     Invoke-GateStep "vscode_extension_protocol_and_commands" {

@@ -404,7 +404,7 @@ impl Program {
         })
     }
 
-    /// Decodes and verifies a precompiled `.lybc` (v11-v13 typed) rule cartridge.
+    /// Decodes and verifies a precompiled `.lybc` (v11-v14 typed) rule cartridge.
     pub fn from_artifact_bytes(bytes: &[u8]) -> Result<Self, HostError> {
         let codec_limits = default_codec_limits();
         let schema_limits = default_schema_limits();

@@ -263,6 +263,8 @@ fn run_entry(
             values: &mut values,
             operands: Vec::new(),
             frames: Vec::new(),
+            param_storage: Vec::new(),
+            local_storage: Vec::new(),
             frame_slots: 0,
             stdout: String::new(),
             char_cursor: None,
@@ -324,8 +326,10 @@ struct Frame {
     function: FunctionId,
     pc: usize,
     stack_base: usize,
-    parameters: Vec<CheckedValue>,
-    locals: Vec<Option<CheckedValue>>,
+    param_base: usize,
+    param_len: usize,
+    local_base: usize,
+    local_len: usize,
 }
 
 // A single immutable buffer stays alive while its scan position is cached. The
@@ -347,6 +351,8 @@ struct Engine<'p, 'c, 'l, 's, 'o> {
     values: &'c mut ValueContext,
     operands: Vec<CheckedValue>,
     frames: Vec<Frame>,
+    param_storage: Vec<CheckedValue>,
+    local_storage: Vec<Option<CheckedValue>>,
     frame_slots: usize,
     stdout: String,
     char_cursor: Option<StringCharCursor>,
@@ -408,34 +414,35 @@ impl Engine<'_, '_, '_, '_, '_> {
         let slots = sum(arguments.len(), target.local_count, span)?;
         self.control.ensure_frame(1, slots, span)?;
         self.control.ensure_operands(0, span)?;
-        let mut parameters = Vec::new();
-        let mut locals = Vec::new();
+        let param_base = self.param_storage.len();
+        let local_base = self.local_storage.len();
         self.control.reserve(&mut self.frames, 1, span)?;
         self.control
-            .reserve(&mut parameters, arguments.len(), span)?;
+            .reserve(&mut self.param_storage, arguments.len(), span)?;
         self.control
-            .reserve(&mut locals, target.local_count, span)?;
+            .reserve(&mut self.local_storage, target.local_count, span)?;
         self.control
             .charge_work(to_u64(sum(slots, 1, span)?, span)?, span)?;
         // No fallible VM accounting remains between the first copy and frame
         // commit. Immutable inputs and prechecked exact copy totals make every
         // value copy here fit the same context policy.
         for argument in arguments {
-            parameters.push(
+            self.param_storage.push(
                 self.values
                     .copy(argument)
                     .map_err(|error| CheckedFailure::value(error, span))?,
             );
         }
-        for _ in 0..target.local_count {
-            locals.push(None);
-        }
+        self.local_storage
+            .resize(local_base + target.local_count, None);
         self.frames.push(Frame {
             function,
             pc: 0,
             stack_base: 0,
-            parameters,
-            locals,
+            param_base,
+            param_len: arguments.len(),
+            local_base,
+            local_len: target.local_count,
         });
         self.frame_slots = slots;
         self.control.record_frame(1, slots);
@@ -633,28 +640,31 @@ impl Engine<'_, '_, '_, '_, '_> {
         let own_slots = sum(argc, target_function.local_count, Some(span))?;
         let slots = sum(self.frame_slots, own_slots, Some(span))?;
         self.control.ensure_frame(depth, slots, Some(span))?;
-        let mut parameters = Vec::new();
-        let mut locals = Vec::new();
+        let param_base = self.param_storage.len();
+        let local_base = self.local_storage.len();
         self.control.reserve(&mut self.frames, 1, Some(span))?;
-        self.control.reserve(&mut parameters, argc, Some(span))?;
         self.control
-            .reserve(&mut locals, target_function.local_count, Some(span))?;
+            .reserve(&mut self.param_storage, argc, Some(span))?;
+        self.control.reserve(
+            &mut self.local_storage,
+            target_function.local_count,
+            Some(span),
+        )?;
         let moves = sum(sum(own_slots, argc, Some(span))?, 1, Some(span))?;
         self.control
             .charge_work(to_u64(moves, Some(span))?, Some(span))?;
         // Moving an already checked handle is not an unmetered Arc clone.
-        for value in self.operands.drain(start..) {
-            parameters.push(value);
-        }
-        for _ in 0..target_function.local_count {
-            locals.push(None);
-        }
+        self.param_storage.extend(self.operands.drain(start..));
+        self.local_storage
+            .resize(local_base + target_function.local_count, None);
         self.frames.push(Frame {
             function: target,
             pc: 0,
             stack_base: start,
-            parameters,
-            locals,
+            param_base,
+            param_len: argc,
+            local_base,
+            local_len: target_function.local_count,
         });
         self.frame_slots = slots;
         self.control.record_frame(depth, slots);
@@ -713,12 +723,13 @@ impl Engine<'_, '_, '_, '_, '_> {
         let own_slots = sum(count, function.local_count, Some(span))?;
         let slots = sum(self.frame_slots, own_slots, Some(span))?;
         self.control.ensure_frame(depth, slots, Some(span))?;
-        let mut parameters = Vec::new();
-        let mut locals = Vec::new();
+        let param_base = self.param_storage.len();
+        let local_base = self.local_storage.len();
         self.control.reserve(&mut self.frames, 1, Some(span))?;
-        self.control.reserve(&mut parameters, count, Some(span))?;
         self.control
-            .reserve(&mut locals, function.local_count, Some(span))?;
+            .reserve(&mut self.param_storage, count, Some(span))?;
+        self.control
+            .reserve(&mut self.local_storage, function.local_count, Some(span))?;
         self.control.charge_work(
             to_u64(
                 sum(sum(own_slots, argc, Some(span))?, 2, Some(span))?,
@@ -728,27 +739,31 @@ impl Engine<'_, '_, '_, '_, '_> {
         )?;
         for (index, capture) in captures.iter().enumerate() {
             if index % 64 == 0 {
-                self.control.checkpoint(Some(span))?;
+                if let Err(err) = self.control.checkpoint(Some(span)) {
+                    self.param_storage.truncate(param_base);
+                    return Err(err);
+                }
             }
-            parameters.push(
-                self.values
-                    .copy(capture)
-                    .map_err(|error| CheckedFailure::value(error, Some(span)))?,
-            );
+            match self.values.copy(capture) {
+                Ok(copied) => self.param_storage.push(copied),
+                Err(error) => {
+                    self.param_storage.truncate(param_base);
+                    return Err(CheckedFailure::value(error, Some(span)));
+                }
+            }
         }
-        for argument in self.operands.drain(start + 1..) {
-            parameters.push(argument);
-        }
+        self.param_storage.extend(self.operands.drain(start + 1..));
         self.operands.pop().ok_or_else(|| invalid(Some(span)))?;
-        for _ in 0..function.local_count {
-            locals.push(None);
-        }
+        self.local_storage
+            .resize(local_base + function.local_count, None);
         self.frames.push(Frame {
             function: target,
             pc: 0,
             stack_base: start,
-            parameters,
-            locals,
+            param_base,
+            param_len: count,
+            local_base,
+            local_len: function.local_count,
         });
         self.frame_slots = slots;
         self.control.record_frame(depth, slots);
@@ -807,7 +822,9 @@ impl Engine<'_, '_, '_, '_, '_> {
             None => {}
         }
         let base = frame.stack_base;
-        let own_slots = sum(frame.parameters.len(), frame.locals.len(), Some(span))?;
+        let param_base = frame.param_base;
+        let local_base = frame.local_base;
+        let own_slots = sum(frame.param_len, frame.local_len, Some(span))?;
         let discarded = self
             .operands
             .len()
@@ -832,6 +849,8 @@ impl Engine<'_, '_, '_, '_, '_> {
             self.control.charge_work(1, Some(span))?;
         }
         self.operands.truncate(base);
+        self.param_storage.truncate(param_base);
+        self.local_storage.truncate(local_base);
         self.frames.pop().ok_or_else(|| invalid(Some(span)))?;
         self.frame_slots = slots;
         if final_frame {
@@ -918,6 +937,25 @@ impl Engine<'_, '_, '_, '_, '_> {
                 span,
             })
         })?;
+        self.produce(span, |values| values.integer(value))
+    }
+
+    fn shift(
+        &mut self,
+        operation: &'static str,
+        span: Span,
+        calculate: impl FnOnce(i64, u32) -> i64,
+    ) -> Result<(), CheckedFailure> {
+        let (left, right) = self.integers(span)?;
+        self.control.charge_work(1, Some(span))?;
+        if !(0..64).contains(&right) {
+            return Err(CheckedFailure::runtime(RuntimeError::IntegerArithmetic {
+                operation,
+                reason: "shift count out of range (0..64)",
+                span,
+            }));
+        }
+        let value = calculate(left, right as u32);
         self.produce(span, |values| values.integer(value))
     }
 
@@ -1231,8 +1269,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                     .map(|frame| DebugFrame {
                         function: frame.function,
                         pc: frame.pc,
-                        parameters: &frame.parameters,
-                        locals: &frame.locals,
+                        parameters: &self.param_storage
+                            [frame.param_base..frame.param_base + frame.param_len],
+                        locals: &self.local_storage
+                            [frame.local_base..frame.local_base + frame.local_len],
                     })
                     .collect::<Vec<_>>();
                 let state = DebugState {
@@ -1532,6 +1572,85 @@ impl Engine<'_, '_, '_, '_, '_> {
                 Instruction::IntDivide { .. } => self.arithmetic("/", span, i64::checked_div)?,
                 Instruction::IntAdd { .. } => self.arithmetic("+", span, i64::checked_add)?,
                 Instruction::IntSubtract { .. } => self.arithmetic("-", span, i64::checked_sub)?,
+                Instruction::IntBitAnd { .. } => {
+                    let (left, right) = self.integers(span)?;
+                    self.control.charge_work(1, Some(span))?;
+                    self.produce(span, |values| values.integer(left & right))?;
+                }
+                Instruction::IntBitOr { .. } => {
+                    let (left, right) = self.integers(span)?;
+                    self.control.charge_work(1, Some(span))?;
+                    self.produce(span, |values| values.integer(left | right))?;
+                }
+                Instruction::IntBitXor { .. } => {
+                    let (left, right) = self.integers(span)?;
+                    self.control.charge_work(1, Some(span))?;
+                    self.produce(span, |values| values.integer(left ^ right))?;
+                }
+                Instruction::IntShiftLeft { .. } => {
+                    self.shift("<<", span, |left, shift| {
+                        ((left as u64) << shift) as i64
+                    })?;
+                }
+                Instruction::IntShiftRight { .. } => {
+                    self.shift(">>", span, |left, shift| left >> shift)?;
+                }
+                Instruction::CryptoSha256 { .. } => {
+                    let value = self.pop(span)?;
+                    let hex = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        let digest = lyi_stdlib::sha256_bytes_checked(text.as_bytes(), || {
+                            control.charge_work(lyi_stdlib::SHA256_BLOCK_WORK, Some(span))
+                        })?;
+                        lyi_stdlib::digest_to_hex(&digest)
+                    };
+                    self.new_string(&hex, span)?;
+                }
+                Instruction::CryptoHmacSha256 { .. } => {
+                    let message = self.pop(span)?;
+                    let key = self.pop(span)?;
+                    let hex = {
+                        let key_text = self
+                            .values
+                            .as_string(&key)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let msg_text = self
+                            .values
+                            .as_string(&message)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        let digest = lyi_stdlib::hmac_sha256_bytes_checked(
+                            key_text.as_bytes(),
+                            msg_text.as_bytes(),
+                            || control.charge_work(lyi_stdlib::SHA256_BLOCK_WORK, Some(span)),
+                        )?;
+                        lyi_stdlib::digest_to_hex(&digest)
+                    };
+                    self.new_string(&hex, span)?;
+                }
+                Instruction::CryptoConstantTimeEq { .. } => {
+                    let right = self.pop(span)?;
+                    let left = self.pop(span)?;
+                    let equal = {
+                        let left_text = self
+                            .values
+                            .as_string(&left)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let right_text = self
+                            .values
+                            .as_string(&right)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::constant_time_eq_checked(left_text, right_text, |chunk| {
+                            control.charge_work(to_u64(chunk, Some(span))?, Some(span))
+                        })?
+                    };
+                    self.produce(span, |values| values.boolean(equal))?;
+                }
                 Instruction::IntLess { .. } => self.compare(span, |left, right| left < right)?,
                 Instruction::IntLessOrEqual { .. } => {
                     self.compare(span, |left, right| left <= right)?
@@ -1697,10 +1816,11 @@ impl Engine<'_, '_, '_, '_, '_> {
                 Instruction::LoadParam { index, .. } => {
                     self.control.charge_work(1, Some(span))?;
                     self.prepare_push(span)?;
-                    let value = self.frames[frame_index]
-                        .parameters
-                        .get(*index)
-                        .ok_or_else(|| invalid(Some(span)))?;
+                    let frame = &self.frames[frame_index];
+                    if *index >= frame.param_len {
+                        return Err(invalid(Some(span)));
+                    }
+                    let value = &self.param_storage[frame.param_base + *index];
                     let copy = self
                         .values
                         .copy(value)
@@ -1717,19 +1837,21 @@ impl Engine<'_, '_, '_, '_, '_> {
                         .validate_type(&value, expected)
                         .map_err(|error| CheckedFailure::value(error, Some(span)))?;
                     self.control.charge_work(1, Some(span))?;
-                    let local = self.frames[frame_index]
-                        .locals
-                        .get_mut(*index)
-                        .ok_or_else(|| invalid(Some(span)))?;
-                    *local = Some(value);
+                    let frame = &self.frames[frame_index];
+                    if *index >= frame.local_len {
+                        return Err(invalid(Some(span)));
+                    }
+                    self.local_storage[frame.local_base + *index] = Some(value);
                 }
                 Instruction::LoadLocal { index, .. } => {
                     self.control.charge_work(1, Some(span))?;
                     self.prepare_push(span)?;
-                    let value = self.frames[frame_index]
-                        .locals
-                        .get(*index)
-                        .and_then(Option::as_ref)
+                    let frame = &self.frames[frame_index];
+                    if *index >= frame.local_len {
+                        return Err(invalid(Some(span)));
+                    }
+                    let value = self.local_storage[frame.local_base + *index]
+                        .as_ref()
                         .ok_or_else(|| invalid(Some(span)))?;
                     let copy = self
                         .values

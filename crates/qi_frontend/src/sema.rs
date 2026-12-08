@@ -2650,6 +2650,24 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 vec![typed],
             );
         }
+        if op == UnOp::BitNot {
+            if typed.ty != Type::Int {
+                return Err(SemanticError {
+                    code: "QI4201",
+                    message: format!(
+                        "unary `~` needs an Int operand, found {}",
+                        typed.ty.name()
+                    ),
+                    span: operand.span,
+                });
+            }
+            return Ok(TypedExpr::binary(
+                span,
+                BinaryOperator::BitXor,
+                typed,
+                TypedExpr::integer(span, -1),
+            ));
+        }
         if typed.ty == Type::Float {
             return Ok(TypedExpr::unary(span, UnaryOperator::FloatNegate, typed));
         }
@@ -2701,7 +2719,14 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 BinOp::Ge => Some(BinaryOperator::FloatGreaterOrEqual),
                 BinOp::Eq => Some(BinaryOperator::FloatEqual),
                 BinOp::Ne => Some(BinaryOperator::FloatNotEqual),
-                BinOp::And | BinOp::Or | BinOp::Rem => None,
+                BinOp::And
+                | BinOp::Or
+                | BinOp::Rem
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr => None,
             };
             if let Some(operator) = operator {
                 return Ok(TypedExpr::binary(span, operator, typed_left, typed_right));
@@ -2814,6 +2839,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             BinOp::Sub => BinaryOperator::Subtract,
             BinOp::Mul => BinaryOperator::Multiply,
             BinOp::Div => BinaryOperator::Divide,
+            BinOp::BitAnd => BinaryOperator::BitAnd,
+            BinOp::BitOr => BinaryOperator::BitOr,
+            BinOp::BitXor => BinaryOperator::BitXor,
+            BinOp::Shl => BinaryOperator::ShiftLeft,
+            BinOp::Shr => BinaryOperator::ShiftRight,
             BinOp::Lt => BinaryOperator::LessThan,
             BinOp::Le => BinaryOperator::LessOrEqual,
             BinOp::Gt => BinaryOperator::GreaterThan,

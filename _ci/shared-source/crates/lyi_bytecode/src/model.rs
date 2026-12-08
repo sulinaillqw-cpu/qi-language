@@ -653,6 +653,14 @@ impl BytecodeProgram {
                     | Instruction::IntDivide { .. }
                     | Instruction::IntAdd { .. }
                     | Instruction::IntSubtract { .. }
+                    | Instruction::IntBitAnd { .. }
+                    | Instruction::IntBitOr { .. }
+                    | Instruction::IntBitXor { .. }
+                    | Instruction::IntShiftLeft { .. }
+                    | Instruction::IntShiftRight { .. }
+                    | Instruction::CryptoSha256 { .. }
+                    | Instruction::CryptoHmacSha256 { .. }
+                    | Instruction::CryptoConstantTimeEq { .. }
                     | Instruction::IntLess { .. }
                     | Instruction::IntLessOrEqual { .. }
                     | Instruction::IntGreater { .. }
@@ -883,6 +891,14 @@ fn is_legacy_instruction(instruction: &Instruction) -> bool {
         | Instruction::ListFindKey { .. }
         | Instruction::ListSet { .. }
         | Instruction::ListRemove { .. }
+        | Instruction::IntBitAnd { .. }
+        | Instruction::IntBitOr { .. }
+        | Instruction::IntBitXor { .. }
+        | Instruction::IntShiftLeft { .. }
+        | Instruction::IntShiftRight { .. }
+        | Instruction::CryptoSha256 { .. }
+        | Instruction::CryptoHmacSha256 { .. }
+        | Instruction::CryptoConstantTimeEq { .. }
         | Instruction::SystemCall { .. } => false,
     }
 }
@@ -912,6 +928,38 @@ pub enum Instruction {
     },
     ListRemove {
         ty: ListTypeId,
+        span: Span,
+    },
+    /// Bitwise signed 64-bit AND (`&`).
+    IntBitAnd {
+        span: Span,
+    },
+    /// Bitwise signed 64-bit OR (`|`).
+    IntBitOr {
+        span: Span,
+    },
+    /// Bitwise signed 64-bit XOR (`^`).
+    IntBitXor {
+        span: Span,
+    },
+    /// Checked signed 64-bit shift left (`<<`, shift count in `0..64`).
+    IntShiftLeft {
+        span: Span,
+    },
+    /// Checked signed 64-bit arithmetic shift right (`>>`, shift count in `0..64`).
+    IntShiftRight {
+        span: Span,
+    },
+    /// Checked FIPS 180-4 SHA-256 hex digest over a UTF-8 string.
+    CryptoSha256 {
+        span: Span,
+    },
+    /// Checked RFC 2104 HMAC-SHA256 hex digest over `(key, message)` UTF-8 strings.
+    CryptoHmacSha256 {
+        span: Span,
+    },
+    /// Checked constant-time UTF-8 string equality.
+    CryptoConstantTimeEq {
         span: Span,
     },
     ConstFloat {
@@ -1253,6 +1301,19 @@ pub enum Instruction {
 }
 
 impl Instruction {
+    pub const fn requires_v14(&self) -> bool {
+        matches!(
+            self,
+            Self::IntBitAnd { .. }
+                | Self::IntBitOr { .. }
+                | Self::IntBitXor { .. }
+                | Self::IntShiftLeft { .. }
+                | Self::IntShiftRight { .. }
+                | Self::CryptoSha256 { .. }
+                | Self::CryptoHmacSha256 { .. }
+                | Self::CryptoConstantTimeEq { .. }
+        )
+    }
     pub const fn requires_v13(&self) -> bool {
         matches!(
             self,
@@ -1296,6 +1357,14 @@ impl Instruction {
             | Self::CallIndirect { span, .. }
             | Self::ListSet { span, .. }
             | Self::ListRemove { span, .. }
+            | Self::IntBitAnd { span }
+            | Self::IntBitOr { span }
+            | Self::IntBitXor { span }
+            | Self::IntShiftLeft { span }
+            | Self::IntShiftRight { span }
+            | Self::CryptoSha256 { span }
+            | Self::CryptoHmacSha256 { span }
+            | Self::CryptoConstantTimeEq { span }
             | Self::ListNew { span, .. }
             | Self::ListLength { span, .. }
             | Self::ListGet { span, .. }

@@ -1,5 +1,5 @@
 //! Cooperative accounting for the checked interpreter, without production defaults.
-use std::{fmt, mem::size_of, time::Instant};
+use std::{cell::Cell, fmt, mem::size_of, time::Instant};
 
 use lyi_bytecode::FunctionId;
 use lyi_diagnostics::Span;
@@ -108,8 +108,11 @@ impl CheckedFailure {
     }
 }
 
+const DEADLINE_CHECK_STRIDE: u32 = 64;
+
 /// The value copy loop observes the invocation's existing token and absolute
 /// deadline. Its additional checkpoint work is recorded by the List context.
+#[inline(always)]
 pub(crate) fn list_checkpoint(limits: &ExecutionLimits) -> Result<(), ValueError> {
     if limits.cancellation.is_cancelled() {
         return Err(ValueError::Cancelled);
@@ -120,9 +123,32 @@ pub(crate) fn list_checkpoint(limits: &ExecutionLimits) -> Result<(), ValueError
     Ok(())
 }
 
+#[inline(always)]
+pub(crate) fn list_checkpoint_throttled(
+    limits: &ExecutionLimits,
+    countdown: &Cell<u32>,
+) -> Result<(), ValueError> {
+    if limits.cancellation.is_cancelled() {
+        return Err(ValueError::Cancelled);
+    }
+    if let Some(end) = limits.deadline {
+        let remaining = countdown.get();
+        if remaining == 0 {
+            if Instant::now() >= end {
+                return Err(ValueError::DeadlineExceeded);
+            }
+            countdown.set(DEADLINE_CHECK_STRIDE);
+        } else {
+            countdown.set(remaining - 1);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct CheckedControl<'a> {
     limits: &'a CheckedExecutionLimits,
     usage: CheckedExecutionUsage,
+    deadline_countdown: Cell<u32>,
 }
 
 impl<'a> CheckedControl<'a> {
@@ -138,6 +164,7 @@ impl<'a> CheckedControl<'a> {
                 peak_frame_slots: 0,
                 stdout_bytes: 0,
             },
+            deadline_countdown: Cell::new(0),
         }
     }
 
@@ -153,6 +180,7 @@ impl<'a> CheckedControl<'a> {
         CheckedFailure::new(CheckedRuntimeErrorKind::LimitExceeded { kind }, span)
     }
 
+    #[inline(always)]
     pub(crate) fn checkpoint(&self, span: Option<Span>) -> Result<(), CheckedFailure> {
         if self.limits.execution.cancellation.is_cancelled() {
             return Err(CheckedFailure::new(
@@ -160,20 +188,24 @@ impl<'a> CheckedControl<'a> {
                 span,
             ));
         }
-        if self
-            .limits
-            .execution
-            .deadline
-            .is_some_and(|end| Instant::now() >= end)
-        {
-            return Err(CheckedFailure::new(
-                CheckedRuntimeErrorKind::DeadlineExceeded,
-                span,
-            ));
+        if let Some(end) = self.limits.execution.deadline {
+            let remaining = self.deadline_countdown.get();
+            if remaining == 0 {
+                if Instant::now() >= end {
+                    return Err(CheckedFailure::new(
+                        CheckedRuntimeErrorKind::DeadlineExceeded,
+                        span,
+                    ));
+                }
+                self.deadline_countdown.set(DEADLINE_CHECK_STRIDE);
+            } else {
+                self.deadline_countdown.set(remaining - 1);
+            }
         }
         Ok(())
     }
 
+    #[inline(always)]
     pub(crate) fn before_instruction(&mut self, span: Span) -> Result<(), CheckedFailure> {
         self.checkpoint(Some(span))?;
         if self.usage.instructions >= self.limits.execution.max_instructions {
@@ -182,11 +214,20 @@ impl<'a> CheckedControl<'a> {
                 Some(span),
             ));
         }
-        self.charge_work(1, Some(span))?;
+        let total = self
+            .usage
+            .work
+            .checked_add(1)
+            .ok_or_else(|| Self::overflow(Some(span)))?;
+        if total > self.limits.max_work {
+            return Err(Self::limit(CheckedExecutionLimitKind::Work, Some(span)));
+        }
+        self.usage.work = total;
         self.usage.instructions += 1;
         Ok(())
     }
 
+    #[inline(always)]
     pub(crate) fn charge_work(
         &mut self,
         amount: u64,

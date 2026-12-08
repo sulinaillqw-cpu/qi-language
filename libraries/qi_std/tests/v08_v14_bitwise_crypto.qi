@@ -1,0 +1,100 @@
+import codec
+import hash
+import jwt
+
+struct Box<T> {
+    value: T
+}
+
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+fun test_bitwise_ops_and_precedence() {
+    assert((0x0F0F & 0x00FF) == 0x000F)
+    assert((0x0F00 | 0x00F0) == 0x0FF0)
+    assert((0x0FF0 ^ 0x00FF) == 0x0F0F)
+    assert((1 << 10) == 1024)
+    assert((1024 >> 3) == 128)
+    assert((-16 >> 2) == -4)
+    assert(~0 == -1)
+    assert(~(-1) == 0)
+    assert((~0x0F & 0xFF) == 0xF0)
+
+    // Precedence: bitwise binds tighter than comparison (`flags & mask == val`)
+    let flags = 0xAB
+    assert(flags & 0x0F == 0x0B)
+    assert(flags >> 4 & 0x0F == 0x0A)
+    assert(1 << 3 + 1 == 16)
+    assert(0x0F & 0x03 | 0xF0 & 0x30 == 0x33)
+
+    // Compound bitwise assignments
+    let x = 0x0F
+    x |= 0xF0
+    assert(x == 0xFF)
+    x &= 0x55
+    assert(x == 0x55)
+    x ^= 0xFF
+    assert(x == 0xAA)
+    x <<= 4
+    assert(x == 0xAA0)
+    x >>= 8
+    assert(x == 0x0A)
+}
+
+fun test_nested_generic_gt_gt_preserved() {
+    let nested = Box<Box<Int>>(value: Box<Int>(value: 42))
+    let p = Pair<Box<Int>, Box<String>>(
+        first: Box<Int>(value: 7),
+        second: Box<String>(value: "ok")
+    )
+    assert(nested.value.value == 42)
+    assert(p.first.value == 7)
+    assert(p.second.value == "ok")
+}
+
+fun test_v14_crypto_and_bytes_parity() {
+    let samples = ["", "abc", "奇语言🚀", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+    for s in samples {
+        let fast = hash.sha256(s)
+        let via_bytes = codec.hex_encode_bytes(hash.sha256_bytes(codec.utf8_encode_bytes(s)))
+        assert(fast == via_bytes)
+        assert(hash.constant_time_eq(fast, via_bytes))
+    }
+
+    let h_fast = hash.hmac_sha256("Jefe", "what do ya want for nothing?")
+    let h_bytes = codec.hex_encode_bytes(
+        hash.hmac_sha256_bytes(
+            codec.utf8_encode_bytes("Jefe"),
+            codec.utf8_encode_bytes("what do ya want for nothing?")
+        )
+    )
+    assert(h_fast == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert(h_fast == h_bytes)
+
+    // FNV-1a 32-bit exact standard vectors
+    assert(hash.fnv1a_32("") == 0x811c_9dc5)
+    assert(hash.fnv1a_32("foobar") == 0xbf9c_f968)
+
+    // JWT HS256 sign + verify roundtrip via native HMAC-SHA256
+    let secret = "qi-v08-v14-secret"
+    let payload = "{\"sub\":\"user-42\",\"exp\":2000000000,\"role\":\"admin\"}"
+    let tok = jwt.sign_hs256(payload, secret)
+    match jwt.verify_hs256(tok, secret, 1900000000, 30) {
+        jwt.JwtResult::Ok(verified) => {
+            assert(verified.sub == "user-42")
+            assert(jwt.claim_string_or(verified, "role", "") == "admin")
+        }
+        jwt.JwtResult::Err(msg) => {
+            assert(false)
+        }
+    }
+}
+
+fun main() {
+    test_bitwise_ops_and_precedence()
+    test_nested_generic_gt_gt_preserved()
+    test_v14_crypto_and_bytes_parity()
+    println("v08-v14-ok")
+}

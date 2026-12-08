@@ -685,20 +685,18 @@ fn bulk_set_remove_copy_once_preserve_old_lists_and_observe_cancellation() {
     let replacement = values.integer(9001).unwrap();
     let before = values.usage();
     let changed = values.list_set(&original, 500, &replacement).unwrap();
-    assert_eq!(
-        values.usage().reference_copies - before.reference_copies,
-        1000
-    );
+    let set_copies = values.usage().reference_copies - before.reference_copies;
+    assert_eq!(set_copies, 64);
+    assert!(set_copies < 1000);
     let original_item = values.list_get(&original, 500).unwrap();
     let changed_item = values.list_get(&changed, 500).unwrap();
     assert_eq!(values.as_int(&original_item).unwrap(), 500);
     assert_eq!(values.as_int(&changed_item).unwrap(), 9001);
     let before = values.usage();
     let removed = values.list_remove(&changed, 500).unwrap();
-    assert_eq!(
-        values.usage().reference_copies - before.reference_copies,
-        999
-    );
+    let remove_copies = values.usage().reference_copies - before.reference_copies;
+    assert_eq!(remove_copies, 534);
+    assert!(remove_copies < 999);
     assert_eq!(values.list_length(&removed).unwrap(), 999);
     let removed_item = values.list_get(&removed, 500).unwrap();
     assert_eq!(values.as_int(&removed_item).unwrap(), 501);

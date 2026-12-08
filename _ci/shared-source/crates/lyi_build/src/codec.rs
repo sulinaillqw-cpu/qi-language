@@ -10,7 +10,8 @@ use std::{fmt, fs, io::Write, mem::size_of, path::Path};
 
 pub const NEW_ARTIFACT_FORMAT_VERSION: u16 = 11;
 pub const FLOAT_ARTIFACT_FORMAT_VERSION: u16 = 12;
-pub const LATEST_ARTIFACT_FORMAT_VERSION: u16 = 13;
+pub const V13_ARTIFACT_FORMAT_VERSION: u16 = 13;
+pub const LATEST_ARTIFACT_FORMAT_VERSION: u16 = 14;
 const HEADER: u64 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +283,7 @@ pub fn decode_artifact(
         11 => decode_version(bytes, options, 11),
         12 => decode_version(bytes, options, 12),
         13 => decode_version(bytes, options, 13),
+        14 => decode_version(bytes, options, 14),
         _ => Err(empty(CodecErrorKind::UnsupportedVersion)),
     }
 }
@@ -328,6 +330,21 @@ pub fn write_v12_artifact(
         path,
         options,
         FLOAT_ARTIFACT_FORMAT_VERSION,
+    )
+}
+/// Explicit v13 closure/list-mutation format, preserved after v14.
+pub fn write_v13_artifact(
+    program: &VerifiedProgram,
+    metadata: &ArtifactMetadata,
+    path: &Path,
+    options: &CodecOptions<'_>,
+) -> Result<(), CodecError> {
+    write_artifact_version(
+        program,
+        metadata,
+        path,
+        options,
+        V13_ARTIFACT_FORMAT_VERSION,
     )
 }
 fn write_artifact_version(
@@ -952,6 +969,14 @@ fn write_instruction(
     m: &mut Meter<'_>,
 ) -> Result<(), CodecError> {
     let opcode = match instruction {
+        Instruction::IntBitAnd { .. } => 83,
+        Instruction::IntBitOr { .. } => 84,
+        Instruction::IntBitXor { .. } => 85,
+        Instruction::IntShiftLeft { .. } => 86,
+        Instruction::IntShiftRight { .. } => 87,
+        Instruction::CryptoSha256 { .. } => 88,
+        Instruction::CryptoHmacSha256 { .. } => 89,
+        Instruction::CryptoConstantTimeEq { .. } => 90,
         Instruction::ListFindKey { .. } => 82,
         Instruction::ListSet { .. } => 78,
         Instruction::ListRemove { .. } => 79,
@@ -1034,6 +1059,9 @@ fn write_instruction(
         Instruction::ListAppend { .. } => 60,
         Instruction::SystemCall { .. } => 61,
     };
+    if instruction.requires_v14() && m.version < 14 {
+        return Err(m.error(CodecErrorKind::InvalidInstruction, out.len));
+    }
     if instruction.requires_v13() && m.version < 13 {
         return Err(m.error(CodecErrorKind::InvalidInstruction, out.len));
     }
@@ -1517,6 +1545,14 @@ pub fn encode_v12_artifact(
     encode_metered_version(program, metadata, options, FLOAT_ARTIFACT_FORMAT_VERSION)
         .map(|(bytes, _)| bytes)
 }
+pub fn encode_v13_artifact(
+    program: &VerifiedProgram,
+    metadata: &ArtifactMetadata,
+    options: &CodecOptions<'_>,
+) -> Result<Vec<u8>, CodecError> {
+    encode_metered_version(program, metadata, options, V13_ARTIFACT_FORMAT_VERSION)
+        .map(|(bytes, _)| bytes)
+}
 fn encode_metered_version(
     program: &VerifiedProgram,
     metadata: &ArtifactMetadata,
@@ -1942,6 +1978,7 @@ fn read_instruction(
             );
         }
         63..=77 if m.version >= 12 => {}
+        83..=90 if m.version >= 14 => {}
         82 if m.version >= 13 => {
             a = r.u32(m)?;
             b = r.u32(m)?;
@@ -2014,6 +2051,14 @@ fn read_instruction(
     }
     let span = read_span(r, sources, m)?;
     Ok(match opcode {
+        83 => Instruction::IntBitAnd { span },
+        84 => Instruction::IntBitOr { span },
+        85 => Instruction::IntBitXor { span },
+        86 => Instruction::IntShiftLeft { span },
+        87 => Instruction::IntShiftRight { span },
+        88 => Instruction::CryptoSha256 { span },
+        89 => Instruction::CryptoHmacSha256 { span },
+        90 => Instruction::CryptoConstantTimeEq { span },
         82 => Instruction::ListFindKey {
             ty: list.unwrap(),
             field: b as usize,

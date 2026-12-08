@@ -1880,6 +1880,15 @@ const BUILTINS: &[(&str, &str)] = &[
     ("string_contains", "string_contains(haystack: String, needle: String) -> Bool"),
     ("string_equals", "string_equals(left: String, right: String) -> Bool"),
     ("string_is_empty", "string_is_empty(value: String) -> Bool"),
+    ("crypto_sha256", "crypto_sha256(text: String) -> String"),
+    (
+        "crypto_hmac_sha256",
+        "crypto_hmac_sha256(key: String, message: String) -> String",
+    ),
+    (
+        "crypto_constant_time_eq",
+        "crypto_constant_time_eq(left: String, right: String) -> Bool",
+    ),
     (
         "read_line",
         "read_line() -> String, interactive scalar runtime only",

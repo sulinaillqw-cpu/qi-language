@@ -877,6 +877,16 @@ fn lower_expression(
                     StdlibFunction::InputLine => Instruction::InputLine {
                         span: expression.span,
                     },
+                    // Shared v14 additions: checked zero-unsafe crypto primitives.
+                    StdlibFunction::CryptoSha256 => Instruction::CryptoSha256 {
+                        span: expression.span,
+                    },
+                    StdlibFunction::CryptoHmacSha256 => Instruction::CryptoHmacSha256 {
+                        span: expression.span,
+                    },
+                    StdlibFunction::CryptoConstantTimeEq => Instruction::CryptoConstantTimeEq {
+                        span: expression.span,
+                    },
                 });
                 Ok(stdlib.return_type())
             }
@@ -962,6 +972,21 @@ fn lower_expression(
                     span: expression.span,
                 },
                 BinaryOperator::Subtract => Instruction::IntSubtract {
+                    span: expression.span,
+                },
+                BinaryOperator::BitAnd => Instruction::IntBitAnd {
+                    span: expression.span,
+                },
+                BinaryOperator::BitOr => Instruction::IntBitOr {
+                    span: expression.span,
+                },
+                BinaryOperator::BitXor => Instruction::IntBitXor {
+                    span: expression.span,
+                },
+                BinaryOperator::ShiftLeft => Instruction::IntShiftLeft {
+                    span: expression.span,
+                },
+                BinaryOperator::ShiftRight => Instruction::IntShiftRight {
                     span: expression.span,
                 },
                 BinaryOperator::FloatLessThan => Instruction::FloatLess {
@@ -2764,6 +2789,11 @@ mod controlled_lowering {
             BinaryOperator::Add => Instruction::IntAdd { span },
             BinaryOperator::FloatSubtract => Instruction::FloatSubtract { span },
             BinaryOperator::Subtract => Instruction::IntSubtract { span },
+            BinaryOperator::BitAnd => Instruction::IntBitAnd { span },
+            BinaryOperator::BitOr => Instruction::IntBitOr { span },
+            BinaryOperator::BitXor => Instruction::IntBitXor { span },
+            BinaryOperator::ShiftLeft => Instruction::IntShiftLeft { span },
+            BinaryOperator::ShiftRight => Instruction::IntShiftRight { span },
             BinaryOperator::FloatLessThan => Instruction::FloatLess { span },
             BinaryOperator::LessThan => Instruction::IntLess { span },
             BinaryOperator::FloatLessOrEqual => Instruction::FloatLessOrEqual { span },
@@ -2815,6 +2845,9 @@ mod controlled_lowering {
             StdlibFunction::StringEquals => Instruction::StringEquals { span },
             StdlibFunction::IntToString => Instruction::IntToString { span },
             StdlibFunction::InputLine => Instruction::InputLine { span },
+            StdlibFunction::CryptoSha256 => Instruction::CryptoSha256 { span },
+            StdlibFunction::CryptoHmacSha256 => Instruction::CryptoHmacSha256 { span },
+            StdlibFunction::CryptoConstantTimeEq => Instruction::CryptoConstantTimeEq { span },
         }
     }
 
@@ -3512,6 +3545,14 @@ mod controlled_lowering {
                 | Instruction::IntDivide { .. }
                 | Instruction::IntAdd { .. }
                 | Instruction::IntSubtract { .. }
+                | Instruction::IntBitAnd { .. }
+                | Instruction::IntBitOr { .. }
+                | Instruction::IntBitXor { .. }
+                | Instruction::IntShiftLeft { .. }
+                | Instruction::IntShiftRight { .. }
+                | Instruction::CryptoSha256 { .. }
+                | Instruction::CryptoHmacSha256 { .. }
+                | Instruction::CryptoConstantTimeEq { .. }
                 | Instruction::IntLess { .. }
                 | Instruction::IntLessOrEqual { .. }
                 | Instruction::IntGreater { .. }

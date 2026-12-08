@@ -1,0 +1,8 @@
+fun main() {
+    let bits = (((0x0F0F & 0x00FF) | 0xF000) ^ 0x000A) << 4 >> 2
+    let sha = crypto_sha256("abc")
+    let mac = crypto_hmac_sha256("Jefe", "what do ya want for nothing?")
+    if crypto_constant_time_eq(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") && crypto_constant_time_eq(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") {
+        println("v14:" + int_to_string(bits))
+    }
+}

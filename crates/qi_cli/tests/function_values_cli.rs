@@ -278,11 +278,17 @@ fun main() {
     let artifact_path = fixture.root.join("functions-v13.lybc");
     let bytes = fs::read(&artifact_path).unwrap();
     assert_eq!(&bytes[..6], b"LYIBC\0");
-    assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 13);
+    assert_eq!(
+        u16::from_le_bytes([bytes[6], bytes[7]]),
+        lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
+    );
     let identity: Value =
         serde_json::from_slice(&fs::read(fixture.root.join("functions-v13.qi.json")).unwrap())
             .unwrap();
-    assert_eq!(identity["artifact_format"], 13);
+    assert_eq!(
+        identity["artifact_format"],
+        lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
+    );
     let output = qi(
         &fixture.parent,
         &["run-artifact", artifact_path.to_str().unwrap()],

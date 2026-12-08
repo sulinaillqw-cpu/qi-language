@@ -82,7 +82,7 @@ fn build_and_consume_shared_checked_artifact_outside_project() {
     let version = fixture.qi(&["--version"]);
     success(&version);
     assert!(text(&version.stdout).contains(&format!(
-        "reads v10/v11/v12/v{}",
+        "reads v10/v11/v12/v13/v{}",
         lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
     )));
     fixture.project("fun main() {\n    println(\"制品 😀\")\n}\n");

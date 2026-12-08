@@ -668,6 +668,14 @@ impl Vm {
                 | Instruction::CallIndirect { .. }
                 | Instruction::ListSet { .. }
                 | Instruction::ListRemove { .. }
+                | Instruction::IntBitAnd { .. }
+                | Instruction::IntBitOr { .. }
+                | Instruction::IntBitXor { .. }
+                | Instruction::IntShiftLeft { .. }
+                | Instruction::IntShiftRight { .. }
+                | Instruction::CryptoSha256 { .. }
+                | Instruction::CryptoHmacSha256 { .. }
+                | Instruction::CryptoConstantTimeEq { .. }
                 | Instruction::ListNew { .. }
                 | Instruction::ListLength { .. }
                 | Instruction::ListGet { .. }

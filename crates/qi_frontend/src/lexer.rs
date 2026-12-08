@@ -103,8 +103,16 @@ pub enum TokenKind {
     AndAnd,
     /// `||`
     OrOr,
-    /// `|` (match or-pattern separator)
+    /// `&`
+    Amp,
+    /// `|` (bitwise OR and match or-pattern separator)
     Pipe,
+    /// `^`
+    Caret,
+    /// `<<`
+    Shl,
+    /// `~`
+    Tilde,
     /// `=`
     Eq,
     /// `+=`
@@ -117,6 +125,14 @@ pub enum TokenKind {
     SlashEq,
     /// `%=`
     PercentEq,
+    /// `&=`
+    AmpEq,
+    /// `|=`
+    PipeEq,
+    /// `^=`
+    CaretEq,
+    /// `<<=`
+    ShlEq,
     /// `fun`
     KwFun,
     KwModule,
@@ -408,7 +424,18 @@ pub(crate) fn lex_observed(
                 }
             }
             b'<' => {
-                if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
+                if bytes.get(index + 1) == Some(&b'<') && bytes.get(index + 2) == Some(&b'=') {
+                    push(
+                        &mut tokens,
+                        TokenKind::ShlEq,
+                        source_id,
+                        start,
+                        &mut index,
+                        3,
+                    );
+                } else if bytes.get(index + 1) == Some(&b'<') {
+                    push(&mut tokens, TokenKind::Shl, source_id, start, &mut index, 2);
+                } else if index + 1 < bytes.len() && bytes[index + 1] == b'=' {
                     push(&mut tokens, TokenKind::Le, source_id, start, &mut index, 2);
                 } else {
                     push(&mut tokens, TokenKind::Lt, source_id, start, &mut index, 1);
@@ -475,6 +502,19 @@ pub(crate) fn lex_observed(
                     2,
                 );
             }
+            b'&' if bytes.get(index + 1) == Some(&b'=') => {
+                push(
+                    &mut tokens,
+                    TokenKind::AmpEq,
+                    source_id,
+                    start,
+                    &mut index,
+                    2,
+                );
+            }
+            b'&' => {
+                push(&mut tokens, TokenKind::Amp, source_id, start, &mut index, 1);
+            }
             b'|' if bytes.get(index + 1) == Some(&b'|') => {
                 push(
                     &mut tokens,
@@ -485,10 +525,51 @@ pub(crate) fn lex_observed(
                     2,
                 );
             }
+            b'|' if bytes.get(index + 1) == Some(&b'=') => {
+                push(
+                    &mut tokens,
+                    TokenKind::PipeEq,
+                    source_id,
+                    start,
+                    &mut index,
+                    2,
+                );
+            }
             b'|' => {
                 push(
                     &mut tokens,
                     TokenKind::Pipe,
+                    source_id,
+                    start,
+                    &mut index,
+                    1,
+                );
+            }
+            b'^' => {
+                if bytes.get(index + 1) == Some(&b'=') {
+                    push(
+                        &mut tokens,
+                        TokenKind::CaretEq,
+                        source_id,
+                        start,
+                        &mut index,
+                        2,
+                    );
+                } else {
+                    push(
+                        &mut tokens,
+                        TokenKind::Caret,
+                        source_id,
+                        start,
+                        &mut index,
+                        1,
+                    );
+                }
+            }
+            b'~' => {
+                push(
+                    &mut tokens,
+                    TokenKind::Tilde,
                     source_id,
                     start,
                     &mut index,
@@ -1263,13 +1344,21 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::Bang => "!",
         TokenKind::AndAnd => "&&",
         TokenKind::OrOr => "||",
+        TokenKind::Amp => "&",
         TokenKind::Pipe => "|",
+        TokenKind::Caret => "^",
+        TokenKind::Shl => "<<",
+        TokenKind::Tilde => "~",
         TokenKind::Eq => "=",
         TokenKind::PlusEq => "+=",
         TokenKind::MinusEq => "-=",
         TokenKind::StarEq => "*=",
         TokenKind::SlashEq => "/=",
         TokenKind::PercentEq => "%=",
+        TokenKind::AmpEq => "&=",
+        TokenKind::PipeEq => "|=",
+        TokenKind::CaretEq => "^=",
+        TokenKind::ShlEq => "<<=",
         TokenKind::KwFun => "fun",
         TokenKind::KwModule => "module",
         TokenKind::KwImport => "import",

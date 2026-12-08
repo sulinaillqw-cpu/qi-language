@@ -17,7 +17,7 @@
 //! (1), each buffer/node preparation (1), each copied UTF-8 byte/value handle
 //! (1), and saved nominal-tag metadata (1). Copies/allocations are prepaid.
 
-use std::{fmt, mem::size_of, sync::Arc};
+use std::{cell::Cell, fmt, mem::size_of, sync::Arc};
 
 use lyi_bytecode::{FunctionId, ProgramIdentity, VerifiedProgram};
 use lyi_diagnostics::Span;
@@ -58,6 +58,7 @@ struct ListState {
     policy: ListPolicy,
     control: crate::ExecutionLimits,
     usage: ListUsage,
+    deadline_countdown: Cell<u32>,
 }
 
 /// Logical occurrences, not the number of unique shared allocations.
@@ -204,6 +205,145 @@ impl fmt::Display for ValueError {
 
 impl std::error::Error for ValueError {}
 
+const LIST_CHUNK_SHIFT: usize = 5;
+const LIST_CHUNK_SIZE: usize = 1 << LIST_CHUNK_SHIFT;
+const LIST_CHUNK_MASK: usize = LIST_CHUNK_SIZE - 1;
+
+const SCALAR_ZERO_METRICS: ValueMetrics = ValueMetrics {
+    logical_nodes: 1,
+    logical_slots: 0,
+    logical_string_bytes: 0,
+    depth: 1,
+    largest_string_bytes: 0,
+};
+
+#[derive(Clone)]
+struct PersistentList {
+    len: usize,
+    chunks: Vec<Arc<Vec<CheckedValue>>>,
+}
+
+impl PersistentList {
+    fn empty() -> Self {
+        Self {
+            len: 0,
+            chunks: Vec::new(),
+        }
+    }
+
+    fn from_slice(items: &[CheckedValue]) -> Self {
+        if items.is_empty() {
+            return Self::empty();
+        }
+        let chunks = items
+            .chunks(LIST_CHUNK_SIZE)
+            .map(|chunk| Arc::new(chunk.to_vec()))
+            .collect();
+        Self {
+            len: items.len(),
+            chunks,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> Option<&CheckedValue> {
+        if index >= self.len {
+            return None;
+        }
+        Some(&self.chunks[index >> LIST_CHUNK_SHIFT][index & LIST_CHUNK_MASK])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &CheckedValue> {
+        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    }
+
+    fn append(&self, item: CheckedValue) -> Self {
+        let mut chunks = self.chunks.clone();
+        if self.len & LIST_CHUNK_MASK == 0 {
+            let mut tail = Vec::with_capacity(1);
+            tail.push(item);
+            chunks.push(Arc::new(tail));
+        } else {
+            let last = chunks.last_mut().expect("non-empty list has tail chunk");
+            let mut tail = Vec::with_capacity(last.len() + 1);
+            tail.extend_from_slice(last);
+            tail.push(item);
+            *last = Arc::new(tail);
+        }
+        Self {
+            len: self.len + 1,
+            chunks,
+        }
+    }
+
+    fn set(&self, index: usize, item: CheckedValue) -> Self {
+        let chunk_index = index >> LIST_CHUNK_SHIFT;
+        let offset = index & LIST_CHUNK_MASK;
+        let mut chunks = self.chunks.clone();
+        let mut chunk = chunks[chunk_index].as_ref().clone();
+        chunk[offset] = item;
+        chunks[chunk_index] = Arc::new(chunk);
+        Self {
+            len: self.len,
+            chunks,
+        }
+    }
+
+    fn remove(&self, index: usize) -> Self {
+        let chunk_index = index >> LIST_CHUNK_SHIFT;
+        let offset = index & LIST_CHUNK_MASK;
+        let new_len = self.len - 1;
+        if new_len == 0 {
+            return Self::empty();
+        }
+        if chunk_index + 1 == self.chunks.len() {
+            let mut chunks = self.chunks.clone();
+            let last = chunks.last().expect("non-empty list has tail chunk");
+            if last.len() == 1 {
+                chunks.pop();
+            } else {
+                let mut tail = Vec::with_capacity(last.len() - 1);
+                tail.extend_from_slice(&last[..offset]);
+                tail.extend_from_slice(&last[offset + 1..]);
+                *chunks.last_mut().expect("tail chunk exists") = Arc::new(tail);
+            }
+            return Self {
+                len: new_len,
+                chunks,
+            };
+        }
+        let mut chunks = Vec::with_capacity((new_len + LIST_CHUNK_MASK) >> LIST_CHUNK_SHIFT);
+        chunks.extend_from_slice(&self.chunks[..chunk_index]);
+        let mut current = Vec::with_capacity(LIST_CHUNK_SIZE);
+        for (idx, item) in self.chunks[chunk_index].iter().enumerate() {
+            if idx != offset {
+                current.push(item.clone());
+            }
+        }
+        for chunk in &self.chunks[chunk_index + 1..] {
+            for item in chunk.iter() {
+                if current.len() == LIST_CHUNK_SIZE {
+                    chunks.push(Arc::new(current));
+                    current = Vec::with_capacity(LIST_CHUNK_SIZE);
+                }
+                current.push(item.clone());
+            }
+        }
+        if !current.is_empty() {
+            chunks.push(Arc::new(current));
+        }
+        Self {
+            len: new_len,
+            chunks,
+        }
+    }
+}
+
 struct FixedResultError {
     message: String,
     origin: Span,
@@ -219,14 +359,10 @@ enum Payload {
     },
     List {
         ty: ListTypeId,
-        items: Vec<CheckedValue>,
+        items: PersistentList,
     },
     String(String),
-    Bool(bool),
-    Int(i64),
-    Float(lyi_hir::FiniteFloat),
-    OptionInt(Option<i64>),
-    ResultInt(Result<i64, FixedResultError>),
+    ResultErrInt(FixedResultError),
     Struct {
         ty: SchemaTypeId,
         fields: Vec<CheckedValue>,
@@ -245,55 +381,99 @@ struct Node {
     largest_list_length: Option<usize>,
 }
 
+#[derive(Clone)]
+enum ValueRepr {
+    Int(i64),
+    Bool(bool),
+    Float(lyi_hir::FiniteFloat),
+    OptionSomeInt(i64),
+    OptionNoneInt,
+    ResultOkInt(i64),
+    Heap(Arc<Node>),
+}
+
 /// Only validated immutable storage is reachable from this handle.
-/// Ordinary Clone shares an Arc in O(1) outside any context's metering.
+/// Ordinary Clone copies inline scalars directly or shares an Arc in O(1)
+/// outside any context's metering.
 #[derive(Clone)]
 pub struct CheckedValue {
-    node: Arc<Node>,
+    repr: ValueRepr,
 }
 
 impl CheckedValue {
+    #[inline(always)]
     pub fn kind(&self) -> CheckedValueKind {
-        match &self.node.payload {
-            Payload::Function { .. } => CheckedValueKind::Function,
-            Payload::List { .. } => CheckedValueKind::List,
-            Payload::String(_) => CheckedValueKind::String,
-            Payload::Bool(_) => CheckedValueKind::Bool,
-            Payload::Int(_) => CheckedValueKind::Int,
-            Payload::Float(_) => CheckedValueKind::Float,
-            Payload::OptionInt(_) => CheckedValueKind::OptionInt,
-            Payload::ResultInt(_) => CheckedValueKind::ResultInt,
-            Payload::Struct { .. } => CheckedValueKind::Struct,
-            Payload::Enum { .. } => CheckedValueKind::Enum,
+        match &self.repr {
+            ValueRepr::Int(_) => CheckedValueKind::Int,
+            ValueRepr::Bool(_) => CheckedValueKind::Bool,
+            ValueRepr::Float(_) => CheckedValueKind::Float,
+            ValueRepr::OptionSomeInt(_) | ValueRepr::OptionNoneInt => CheckedValueKind::OptionInt,
+            ValueRepr::ResultOkInt(_) => CheckedValueKind::ResultInt,
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::Function { .. } => CheckedValueKind::Function,
+                Payload::List { .. } => CheckedValueKind::List,
+                Payload::String(_) => CheckedValueKind::String,
+                Payload::ResultErrInt(_) => CheckedValueKind::ResultInt,
+                Payload::Struct { .. } => CheckedValueKind::Struct,
+                Payload::Enum { .. } => CheckedValueKind::Enum,
+            },
         }
     }
 
     /// A constant-time, host-only snapshot; no child traversal or copying.
+    #[inline(always)]
     pub fn metrics(&self) -> ValueMetrics {
-        self.node.metrics
+        match &self.repr {
+            ValueRepr::Heap(node) => node.metrics,
+            _ => SCALAR_ZERO_METRICS,
+        }
     }
 
+    #[inline(always)]
+    fn largest_list_length(&self) -> Option<usize> {
+        match &self.repr {
+            ValueRepr::Heap(node) => node.largest_list_length,
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
     pub fn nominal_type(&self) -> Option<&SchemaTypeId> {
-        match &self.node.payload {
-            Payload::Struct { ty, .. } | Payload::Enum { ty, .. } => Some(ty),
+        match &self.repr {
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::Struct { ty, .. } | Payload::Enum { ty, .. } => Some(ty),
+                _ => None,
+            },
             _ => None,
         }
     }
 
+    #[inline(always)]
     pub fn function_type(&self) -> Option<&SchemaTypeId> {
-        match &self.node.payload {
-            Payload::Function { ty, .. } => Some(ty),
+        match &self.repr {
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::Function { ty, .. } => Some(ty),
+                _ => None,
+            },
             _ => None,
         }
     }
 
+    #[inline(always)]
     pub fn program_identity(&self) -> Option<&ProgramIdentity> {
-        self.node.program.as_ref()
+        match &self.repr {
+            ValueRepr::Heap(node) => node.program.as_ref(),
+            _ => None,
+        }
     }
 
+    #[inline(always)]
     pub fn list_type(&self) -> Option<&ListTypeId> {
-        match &self.node.payload {
-            Payload::List { ty, .. } => Some(ty),
+        match &self.repr {
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::List { ty, .. } => Some(ty),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -341,6 +521,7 @@ impl ValueContext {
                 array_request_bytes: 0,
                 checkpoints: 0,
             },
+            deadline_countdown: Cell::new(0),
         });
         Ok(result)
     }
@@ -387,9 +568,13 @@ impl ValueContext {
         self.meter.usage
     }
 
+    #[inline(always)]
     fn list_checkpoint(&mut self) -> Result<(), ValueError> {
         let state = self.list.as_mut().ok_or(ValueError::ListPolicyRequired)?;
-        crate::checked_control::list_checkpoint(&state.control)?;
+        crate::checked_control::list_checkpoint_throttled(
+            &state.control,
+            &state.deadline_countdown,
+        )?;
         self.meter.charge(1)?;
         state.usage.checkpoints = state
             .usage
@@ -530,9 +715,9 @@ impl ValueContext {
             }
             merge_metrics(&mut metrics, item.metrics())?;
             merge_program(&mut program, item.program_identity())?;
-            largest = largest.max(item.node.largest_list_length);
+            largest = largest.max(item.largest_list_length());
         }
-        self.finish_list(ty, items, None, &[], metrics, largest, program)
+        self.finish_list_slice(ty, items, metrics, largest, program)
     }
 
     pub fn empty_list(&mut self, ty: &ListTypeId) -> Result<CheckedValue, ValueError> {
@@ -550,7 +735,10 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        let Payload::List { items, .. } = &value.node.payload else {
+        let ValueRepr::Heap(node) = &value.repr else {
+            return Err(wrong_kind(CheckedValueKind::List, value));
+        };
+        let Payload::List { items, .. } = &node.payload else {
             return Err(wrong_kind(CheckedValueKind::List, value));
         };
         i64::try_from(items.len()).map_err(|_| ValueError::ArithmeticOverflow)
@@ -571,7 +759,10 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        let Payload::List { items, .. } = &value.node.payload else {
+        let ValueRepr::Heap(node) = &value.repr else {
+            return Err(wrong_kind(CheckedValueKind::List, value));
+        };
+        let Payload::List { items, .. } = &node.payload else {
             return Err(wrong_kind(CheckedValueKind::List, value));
         };
         let child = usize::try_from(index)
@@ -584,7 +775,9 @@ impl ValueContext {
         self.copy_child(child)
     }
 
-    /// Immutable O(n) append. Value fee: 10 + 3m, excluding checkpoint work.
+    /// Immutable structural-sharing append.
+    /// Small lists (<= 32) keep the exact 10 + 3m fee; larger lists copy only
+    /// the tail chunk (<= 32) plus chunk spine handles.
     pub fn list_append(
         &mut self,
         value: &CheckedValue,
@@ -611,40 +804,56 @@ impl ValueContext {
         if !matches_list_element(schema, element, item)? {
             return Err(ValueError::TypeMismatch { index: 0 });
         }
-        let Payload::List { items, .. } = &value.node.payload else {
+        let ValueRepr::Heap(node) = &value.repr else {
+            unreachable!()
+        };
+        let Payload::List { items, .. } = &node.payload else {
             unreachable!()
         };
         // Merge only the new occurrence, never traverse the old logical subgraph.
         let mut metrics = value.metrics();
         merge_metrics(&mut metrics, item.metrics())?;
-        self.meter.charge(
-            to_u64(items.len())?
-                .checked_mul(2)
-                .ok_or(ValueError::ArithmeticOverflow)?,
-        )?;
-        let length = checked_add(items.len(), 1)?;
+        let old_len = items.len();
+        let length = checked_add(old_len, 1)?;
+        let copied = if length <= LIST_CHUNK_SIZE {
+            self.meter.charge(
+                to_u64(old_len)?
+                    .checked_mul(2)
+                    .ok_or(ValueError::ArithmeticOverflow)?,
+            )?;
+            length
+        } else {
+            let tail = old_len & LIST_CHUNK_MASK;
+            let tail_copy = if tail == 0 { 1 } else { tail + 1 };
+            let spine_copy = (length + LIST_CHUNK_MASK) >> LIST_CHUNK_SHIFT;
+            self.meter.charge(to_u64(tail_copy)?)?;
+            checked_add(tail_copy, spine_copy)?
+        };
         let largest = Some(length)
-            .max(value.node.largest_list_length)
-            .max(item.node.largest_list_length);
+            .max(value.largest_list_length())
+            .max(item.largest_list_length());
         let mut program = value.program_identity().cloned();
         merge_program(&mut program, item.program_identity())?;
-        self.finish_list(ty, items, Some(item), &[], metrics, largest, program)
+        self.commit_persistent_list(
+            ty,
+            length,
+            copied,
+            metrics,
+            largest,
+            program,
+            || items.append(item.clone()),
+        )
     }
 
-    fn finish_list(
+    fn finish_list_slice(
         &mut self,
         ty: &ListTypeId,
-        prefix: &[CheckedValue],
-        middle: Option<&CheckedValue>,
-        suffix: &[CheckedValue],
+        items: &[CheckedValue],
         metrics: ValueMetrics,
         largest: Option<usize>,
         program: Option<ProgramIdentity>,
     ) -> Result<CheckedValue, ValueError> {
-        let length = checked_add(
-            checked_add(prefix.len(), suffix.len())?,
-            usize::from(middle.is_some()),
-        )?;
+        let length = items.len();
         let state = self.list.as_ref().ok_or(ValueError::ListPolicyRequired)?;
         if largest.is_some_and(|n| n > state.policy.max_list_elements) {
             return Err(ValueError::ListElementsExceeded);
@@ -698,18 +907,95 @@ impl ValueContext {
         self.meter.prepare_node()?;
         // Capacity and work already paid remain visible if a later checkpoint aborts.
         self.list.as_mut().unwrap().usage.array_request_bytes = requested;
-        let mut items = Vec::with_capacity(length);
-        for (index, item) in prefix.iter().chain(middle).chain(suffix).enumerate() {
-            if index % batch == 0 {
-                self.list_checkpoint()?;
-            }
-            items.push(item.clone());
+        for index in (0..length).step_by(batch) {
+            let _ = index;
+            self.list_checkpoint()?;
         }
         self.list_checkpoint()?;
+        let built = PersistentList::from_slice(items);
         let result = make_aggregate_value(
             Payload::List {
                 ty: ty.clone(),
-                items,
+                items: built,
+            },
+            metrics,
+            largest,
+            program,
+        );
+        self.meter.commit(candidate);
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_persistent_list(
+        &mut self,
+        ty: &ListTypeId,
+        length: usize,
+        copied: usize,
+        metrics: ValueMetrics,
+        largest: Option<usize>,
+        program: Option<ProgramIdentity>,
+        build: impl FnOnce() -> PersistentList,
+    ) -> Result<CheckedValue, ValueError> {
+        let state = self.list.as_ref().ok_or(ValueError::ListPolicyRequired)?;
+        if largest.is_some_and(|n| n > state.policy.max_list_elements) {
+            return Err(ValueError::ListElementsExceeded);
+        }
+        let batch = state.policy.checkpoint_batch_elements;
+        i64::try_from(length).map_err(|_| ValueError::ArithmeticOverflow)?;
+        check_allocation::<CheckedValue>(copied)?;
+        let bytes = to_u64(copied)?
+            .checked_mul(size_of::<CheckedValue>() as u64)
+            .ok_or(ValueError::ArithmeticOverflow)?;
+        let requested = state
+            .usage
+            .array_request_bytes
+            .checked_add(bytes)
+            .ok_or(ValueError::ArithmeticOverflow)?;
+        if requested > state.policy.max_array_request_bytes {
+            return Err(ValueError::ArrayRequestBytesExceeded);
+        }
+        self.meter.check_candidate_metrics(metrics)?;
+        let count = to_u64(copied)?;
+        let candidate = self.meter.candidate(Storage {
+            nodes: 1,
+            slots: count,
+            string_bytes: 0,
+            references: count,
+        })?;
+        let batches = copied
+            .checked_add(batch - 1)
+            .ok_or(ValueError::ArithmeticOverflow)?
+            / batch;
+        let future = count
+            .checked_add(4)
+            .and_then(|n| n.checked_add(batches as u64))
+            .ok_or(ValueError::ArithmeticOverflow)?;
+        let final_work = self
+            .meter
+            .usage
+            .work
+            .checked_add(future)
+            .ok_or(ValueError::ArithmeticOverflow)?;
+        if final_work > self.meter.limits.max_work {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::Work,
+            });
+        }
+        self.meter.charge(1)?; // Array preparation.
+        self.meter.charge(count)?; // Actual handle copies, prepaid as one batch.
+        self.meter.charge(1)?; // Schema metadata handle.
+        self.meter.prepare_node()?;
+        self.list.as_mut().unwrap().usage.array_request_bytes = requested;
+        for _ in (0..copied).step_by(batch) {
+            self.list_checkpoint()?;
+        }
+        self.list_checkpoint()?;
+        let built = build();
+        let result = make_aggregate_value(
+            Payload::List {
+                ty: ty.clone(),
+                items: built,
             },
             metrics,
             largest,
@@ -825,7 +1111,7 @@ impl ValueContext {
                 return Err(ValueError::ForeignProgram);
             }
             merge_metrics(&mut metrics, capture.metrics())?;
-            largest = largest.max(capture.node.largest_list_length);
+            largest = largest.max(capture.largest_list_length());
         }
         self.meter.check_candidate_metrics(metrics)?;
         check_allocation::<CheckedValue>(captures.len())?;
@@ -877,7 +1163,10 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        match &value.node.payload {
+        let ValueRepr::Heap(node) = &value.repr else {
+            return Err(wrong_kind(CheckedValueKind::Function, value));
+        };
+        match &node.payload {
             Payload::Function {
                 program: actual,
                 target,
@@ -942,7 +1231,10 @@ impl ValueContext {
         if !matches_type(schema, expected, key)? {
             return Err(ValueError::ExpectedTypeMismatch);
         }
-        let Payload::List { items, .. } = &value.node.payload else {
+        let ValueRepr::Heap(node) = &value.repr else {
+            unreachable!()
+        };
+        let Payload::List { items, .. } = &node.payload else {
             unreachable!()
         };
         let batch = self
@@ -956,7 +1248,10 @@ impl ValueContext {
                 self.list_checkpoint()?;
             }
             self.meter.charge(2)?;
-            let Payload::Struct { fields, .. } = &item.node.payload else {
+            let ValueRepr::Heap(item_node) = &item.repr else {
+                return Err(ValueError::ExpectedTypeMismatch);
+            };
+            let Payload::Struct { fields, .. } = &item_node.payload else {
                 return Err(ValueError::ExpectedTypeMismatch);
             };
             let candidate = fields
@@ -976,26 +1271,31 @@ impl ValueContext {
         right: &CheckedValue,
     ) -> Result<bool, ValueError> {
         self.meter.charge(1)?;
-        Ok(match (&left.node.payload, &right.node.payload) {
-            (Payload::Int(left), Payload::Int(right)) => left == right,
-            (Payload::Float(left), Payload::Float(right)) => left == right,
-            (Payload::Bool(left), Payload::Bool(right)) => left == right,
-            (Payload::String(left), Payload::String(right)) => {
-                if left.len() != right.len() {
-                    return Ok(false);
-                }
-                for (left, right) in left
-                    .as_bytes()
-                    .chunks(1024)
-                    .zip(right.as_bytes().chunks(1024))
-                {
-                    self.list_checkpoint()?;
-                    self.meter.charge(to_u64(left.len())?)?;
-                    if left != right {
-                        return Ok(false);
+        Ok(match (&left.repr, &right.repr) {
+            (ValueRepr::Int(left), ValueRepr::Int(right)) => left == right,
+            (ValueRepr::Float(left), ValueRepr::Float(right)) => left == right,
+            (ValueRepr::Bool(left), ValueRepr::Bool(right)) => left == right,
+            (ValueRepr::Heap(left), ValueRepr::Heap(right)) => {
+                match (&left.payload, &right.payload) {
+                    (Payload::String(left), Payload::String(right)) => {
+                        if left.len() != right.len() {
+                            return Ok(false);
+                        }
+                        for (left, right) in left
+                            .as_bytes()
+                            .chunks(1024)
+                            .zip(right.as_bytes().chunks(1024))
+                        {
+                            self.list_checkpoint()?;
+                            self.meter.charge(to_u64(left.len())?)?;
+                            if left != right {
+                                return Ok(false);
+                            }
+                        }
+                        true
                     }
+                    _ => return Err(ValueError::ExpectedTypeMismatch),
                 }
-                true
             }
             _ => return Err(ValueError::ExpectedTypeMismatch),
         })
@@ -1030,15 +1330,19 @@ impl ValueContext {
             .list_type()
             .ok_or_else(|| wrong_kind(CheckedValueKind::List, value))?;
         self.validate_type(value, &Type::List(ty.clone()))?;
-        let Payload::List { items, .. } = &value.node.payload else {
+        let ValueRepr::Heap(node) = &value.repr else {
             unreachable!()
         };
+        let Payload::List { items, .. } = &node.payload else {
+            unreachable!()
+        };
+        let old_len = items.len();
         let position = usize::try_from(index)
             .ok()
-            .filter(|position| *position < items.len())
+            .filter(|position| *position < old_len)
             .ok_or(ValueError::ListIndexOutOfBounds {
                 index,
-                length: items.len(),
+                length: old_len,
             })?;
         if let Some(item) = replacement {
             let schema = self.schema.as_ref().ok_or(ValueError::MissingSchema)?;
@@ -1056,10 +1360,72 @@ impl ValueContext {
                 return Err(ValueError::TypeMismatch { index: position });
             }
         }
-        let prefix = &items[..position];
-        let suffix = &items[position + 1..];
+        let new_len = if replacement.is_some() {
+            old_len
+        } else {
+            old_len - 1
+        };
+        let old_item = items.get(position).expect("validated index");
+        let old_metrics = value.metrics();
+        let old_child = old_item.metrics();
+
+        // Incremental O(1) metrics update when replacing an element that does
+        // not uniquely determine the list's max depth, max string, or program.
+        if let Some(item) = replacement {
+            let new_child = item.metrics();
+            let depth_safe = old_child.depth + 1 < old_metrics.depth
+                || new_child.depth >= old_child.depth;
+            let string_safe = old_child.largest_string_bytes < old_metrics.largest_string_bytes
+                || new_child.largest_string_bytes >= old_child.largest_string_bytes;
+            let list_len_safe = old_item
+                .largest_list_length()
+                .is_none_or(|n| n <= new_len || item.largest_list_length().is_some_and(|m| m >= n));
+            let program_safe = old_item.program_identity().is_none();
+            if depth_safe && string_safe && list_len_safe && program_safe {
+                let metrics = ValueMetrics {
+                    logical_nodes: checked_add(
+                        old_metrics.logical_nodes - old_child.logical_nodes,
+                        new_child.logical_nodes,
+                    )?,
+                    logical_slots: checked_add(
+                        old_metrics.logical_slots - old_child.logical_slots,
+                        new_child.logical_slots,
+                    )?,
+                    logical_string_bytes: checked_add(
+                        old_metrics.logical_string_bytes - old_child.logical_string_bytes,
+                        new_child.logical_string_bytes,
+                    )?,
+                    depth: old_metrics.depth.max(checked_add(new_child.depth, 1)?),
+                    largest_string_bytes: old_metrics
+                        .largest_string_bytes
+                        .max(new_child.largest_string_bytes),
+                };
+                let largest = Some(new_len)
+                    .max(value.largest_list_length())
+                    .max(item.largest_list_length());
+                let mut program = value.program_identity().cloned();
+                merge_program(&mut program, item.program_identity())?;
+                let copied = if new_len <= LIST_CHUNK_SIZE {
+                    new_len
+                } else {
+                    let chunk_len = items.chunks[position >> LIST_CHUNK_SHIFT].len();
+                    checked_add(chunk_len, items.chunks.len())?
+                };
+                self.meter.charge(to_u64(copied)?)?;
+                return self.commit_persistent_list(
+                    ty,
+                    new_len,
+                    copied,
+                    metrics,
+                    largest,
+                    program,
+                    || items.set(position, item.clone()),
+                );
+            }
+        }
+
         let mut metrics = scalar_metrics(0);
-        let mut largest = Some(prefix.len() + suffix.len() + usize::from(replacement.is_some()));
+        let mut largest = Some(new_len);
         let mut program = None;
         let batch = self
             .list
@@ -1067,16 +1433,51 @@ impl ValueContext {
             .ok_or(ValueError::ListPolicyRequired)?
             .policy
             .checkpoint_batch_elements;
-        for (index, child) in prefix.iter().chain(replacement).chain(suffix).enumerate() {
-            if index % batch == 0 {
+        let mut seen = 0usize;
+        for (idx, child) in items.iter().enumerate() {
+            let effective = if idx == position {
+                match replacement {
+                    Some(item) => item,
+                    None => continue,
+                }
+            } else {
+                child
+            };
+            if seen % batch == 0 {
                 self.list_checkpoint()?;
             }
+            seen += 1;
             self.meter.charge(1)?;
-            merge_metrics(&mut metrics, child.metrics())?;
-            merge_program(&mut program, child.program_identity())?;
-            largest = largest.max(child.node.largest_list_length);
+            merge_metrics(&mut metrics, effective.metrics())?;
+            merge_program(&mut program, effective.program_identity())?;
+            largest = largest.max(effective.largest_list_length());
         }
-        self.finish_list(ty, prefix, replacement, suffix, metrics, largest, program)
+        let copied = if let Some(_) = replacement {
+            if new_len <= LIST_CHUNK_SIZE {
+                new_len
+            } else {
+                let chunk_len = items.chunks[position >> LIST_CHUNK_SHIFT].len();
+                checked_add(chunk_len, items.chunks.len())?
+            }
+        } else if old_len <= LIST_CHUNK_SIZE {
+            new_len
+        } else {
+            let chunk_index = position >> LIST_CHUNK_SHIFT;
+            let suffix_items = new_len.saturating_sub(chunk_index << LIST_CHUNK_SHIFT);
+            checked_add(chunk_index, suffix_items)?
+        };
+        self.commit_persistent_list(
+            ty,
+            new_len,
+            copied,
+            metrics,
+            largest,
+            program,
+            || match replacement {
+                Some(item) => items.set(position, item.clone()),
+                None => items.remove(position),
+            },
+        )
     }
 
     /// Copies the original UTF-8 bytes. Successful cost: 5 + byte length.
@@ -1099,28 +1500,37 @@ impl ValueContext {
         Ok(result)
     }
 
-    /// Successful cost: 4.
+    /// Successful cost: 4. Zero heap allocation via inline ValueRepr.
+    #[inline(always)]
     pub fn boolean(&mut self, value: bool) -> Result<CheckedValue, ValueError> {
-        self.scalar(Payload::Bool(value))
+        self.inline_scalar(ValueRepr::Bool(value))
     }
 
-    /// Successful cost: 4.
+    /// Successful cost: 4. Zero heap allocation via inline ValueRepr.
+    #[inline(always)]
     pub fn integer(&mut self, value: i64) -> Result<CheckedValue, ValueError> {
-        self.scalar(Payload::Int(value))
+        self.inline_scalar(ValueRepr::Int(value))
+    }
+
+    /// Successful cost: 4. Zero heap allocation via inline ValueRepr.
+    #[inline(always)]
+    pub fn float(&mut self, value: lyi_hir::FiniteFloat) -> Result<CheckedValue, ValueError> {
+        self.inline_scalar(ValueRepr::Float(value))
     }
 
     /// The fixed inline OptionInt representation; successful cost: 4.
-    pub fn float(&mut self, value: lyi_hir::FiniteFloat) -> Result<CheckedValue, ValueError> {
-        self.scalar(Payload::Float(value))
-    }
-
+    #[inline(always)]
     pub fn option_int(&mut self, value: Option<i64>) -> Result<CheckedValue, ValueError> {
-        self.scalar(Payload::OptionInt(value))
+        self.inline_scalar(match value {
+            Some(v) => ValueRepr::OptionSomeInt(v),
+            None => ValueRepr::OptionNoneInt,
+        })
     }
 
     /// The fixed inline ResultInt::Ok representation; successful cost: 4.
+    #[inline(always)]
     pub fn result_ok_int(&mut self, value: i64) -> Result<CheckedValue, ValueError> {
-        self.scalar(Payload::ResultInt(Ok(value)))
+        self.inline_scalar(ValueRepr::ResultOkInt(value))
     }
 
     /// Copies message bytes and retains the original operation span.
@@ -1144,25 +1554,25 @@ impl ValueContext {
         self.meter.charge(to_u64(message.len())?)?;
         self.meter.prepare_node()?;
         let result = make_value(
-            Payload::ResultInt(Err(FixedResultError {
+            Payload::ResultErrInt(FixedResultError {
                 message: message.to_owned(),
                 origin,
-            })),
+            }),
             metrics,
         );
         self.meter.commit(candidate);
         Ok(result)
     }
 
-    fn scalar(&mut self, payload: Payload) -> Result<CheckedValue, ValueError> {
+    #[inline(always)]
+    fn inline_scalar(&mut self, repr: ValueRepr) -> Result<CheckedValue, ValueError> {
         self.meter.charge(1)?;
-        let metrics = scalar_metrics(0);
-        self.meter.check_candidate_metrics(metrics)?;
+        self.meter.charge(1)?;
+        self.meter.check_scalar_zero_metrics()?;
         let candidate = self.meter.candidate(Storage::node())?;
         self.meter.prepare_node()?;
-        let result = make_value(payload, metrics);
         self.meter.commit(candidate);
-        Ok(result)
+        Ok(CheckedValue { repr })
     }
 
     /// Constructs fields in declaration order; successful cost: 7 + 3m.
@@ -1278,7 +1688,7 @@ impl ValueContext {
         let mut program = None;
         for value in values {
             merge_program(&mut program, value.program_identity())?;
-            largest_list_length = largest_list_length.max(value.node.largest_list_length);
+            largest_list_length = largest_list_length.max(value.largest_list_length());
             children.push(value.clone());
         }
         let payload = match variant {
@@ -1329,7 +1739,10 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        let Payload::Struct { fields, .. } = &value.node.payload else {
+        let ValueRepr::Heap(node) = &value.repr else {
+            return Err(wrong_kind(CheckedValueKind::Struct, value));
+        };
+        let Payload::Struct { fields, .. } = &node.payload else {
             return Err(wrong_kind(CheckedValueKind::Struct, value));
         };
         let child = fields
@@ -1352,7 +1765,10 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        let Payload::Enum { payloads, .. } = &value.node.payload else {
+        let ValueRepr::Heap(node) = &value.repr else {
+            return Err(wrong_kind(CheckedValueKind::Enum, value));
+        };
+        let Payload::Enum { payloads, .. } = &node.payload else {
             return Err(wrong_kind(CheckedValueKind::Enum, value));
         };
         let child = payloads
@@ -1386,13 +1802,17 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        match &value.node.payload {
-            Payload::Enum { variant, .. } => Ok(*variant),
+        match &value.repr {
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::Enum { variant, .. } => Ok(*variant),
+                _ => Err(wrong_kind(CheckedValueKind::Enum, value)),
+            },
             _ => Err(wrong_kind(CheckedValueKind::Enum, value)),
         }
     }
 
     /// Borrows bytes from the value. Copying/scanning them later is host work.
+    #[inline(always)]
     pub fn as_string<'a>(&mut self, value: &'a CheckedValue) -> Result<&'a str, ValueError> {
         self.meter.charge(1)?;
         check_input(
@@ -1403,12 +1823,16 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        match &value.node.payload {
-            Payload::String(text) => Ok(text.as_str()),
+        match &value.repr {
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::String(text) => Ok(text.as_str()),
+                _ => Err(wrong_kind(CheckedValueKind::String, value)),
+            },
             _ => Err(wrong_kind(CheckedValueKind::String, value)),
         }
     }
 
+    #[inline(always)]
     pub fn as_bool(&mut self, value: &CheckedValue) -> Result<bool, ValueError> {
         self.meter.charge(1)?;
         check_input(
@@ -1419,12 +1843,13 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        match &value.node.payload {
-            Payload::Bool(value) => Ok(*value),
+        match &value.repr {
+            ValueRepr::Bool(value) => Ok(*value),
             _ => Err(wrong_kind(CheckedValueKind::Bool, value)),
         }
     }
 
+    #[inline(always)]
     pub fn as_int(&mut self, value: &CheckedValue) -> Result<i64, ValueError> {
         self.meter.charge(1)?;
         check_input(
@@ -1435,12 +1860,13 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        match &value.node.payload {
-            Payload::Int(value) => Ok(*value),
+        match &value.repr {
+            ValueRepr::Int(value) => Ok(*value),
             _ => Err(wrong_kind(CheckedValueKind::Int, value)),
         }
     }
 
+    #[inline(always)]
     pub fn as_float(&mut self, value: &CheckedValue) -> Result<lyi_hir::FiniteFloat, ValueError> {
         self.meter.charge(1)?;
         check_input(
@@ -1451,13 +1877,14 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        match &value.node.payload {
-            Payload::Float(value) => Ok(*value),
+        match &value.repr {
+            ValueRepr::Float(value) => Ok(*value),
             _ => Err(wrong_kind(CheckedValueKind::Float, value)),
         }
     }
 
     /// Reads an inline fixed option without allocating or copying a handle.
+    #[inline(always)]
     pub fn as_option_int(&mut self, value: &CheckedValue) -> Result<Option<i64>, ValueError> {
         self.meter.charge(1)?;
         check_input(
@@ -1468,8 +1895,9 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        match &value.node.payload {
-            Payload::OptionInt(value) => Ok(*value),
+        match &value.repr {
+            ValueRepr::OptionSomeInt(value) => Ok(Some(*value)),
+            ValueRepr::OptionNoneInt => Ok(None),
             _ => Err(wrong_kind(CheckedValueKind::OptionInt, value)),
         }
     }
@@ -1489,9 +1917,12 @@ impl ValueContext {
             value,
         )?;
         self.meter.charge(1)?;
-        match &value.node.payload {
-            Payload::ResultInt(Ok(value)) => Ok(Ok(*value)),
-            Payload::ResultInt(Err(error)) => Ok(Err((error.message.as_str(), error.origin))),
+        match &value.repr {
+            ValueRepr::ResultOkInt(value) => Ok(Ok(*value)),
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::ResultErrInt(error) => Ok(Err((error.message.as_str(), error.origin))),
+                _ => Err(wrong_kind(CheckedValueKind::ResultInt, value)),
+            },
             _ => Err(wrong_kind(CheckedValueKind::ResultInt, value)),
         }
     }
@@ -1624,12 +2055,12 @@ fn make_aggregate_value(
     program: Option<ProgramIdentity>,
 ) -> CheckedValue {
     CheckedValue {
-        node: Arc::new(Node {
+        repr: ValueRepr::Heap(Arc::new(Node {
             program,
             payload,
             metrics,
             largest_list_length,
-        }),
+        })),
     }
 }
 
@@ -1638,33 +2069,37 @@ fn matches_type(
     expected: RawType,
     value: &CheckedValue,
 ) -> Result<bool, ValueError> {
-    Ok(match (expected, &value.node.payload) {
-        (RawType::String, Payload::String(_))
-        | (RawType::Bool, Payload::Bool(_))
-        | (RawType::Int, Payload::Int(_))
-        | (RawType::Float, Payload::Float(_))
-        | (RawType::OptionInt, Payload::OptionInt(_))
-        | (RawType::ResultInt, Payload::ResultInt(_)) => true,
-        (RawType::Function(expected), Payload::Function { ty, .. }) => {
-            schema
-                .declaration(ty)
-                .map_err(|_| ValueError::ForeignSchema)?
-                .id
-                == expected
-        }
-        (RawType::Named(expected), Payload::Struct { ty, .. } | Payload::Enum { ty, .. }) => {
-            schema
-                .declaration(ty)
-                .map_err(|_| ValueError::ForeignSchema)?
-                .id
-                == expected
-        }
-        (RawType::List(element), Payload::List { ty, .. }) => {
-            schema
-                .list_element(ty)
-                .map_err(|_| ValueError::ForeignSchema)?
-                == element
-        }
+    Ok(match (expected, &value.repr) {
+        (RawType::Bool, ValueRepr::Bool(_))
+        | (RawType::Int, ValueRepr::Int(_))
+        | (RawType::Float, ValueRepr::Float(_))
+        | (RawType::OptionInt, ValueRepr::OptionSomeInt(_) | ValueRepr::OptionNoneInt)
+        | (RawType::ResultInt, ValueRepr::ResultOkInt(_)) => true,
+        (expected, ValueRepr::Heap(node)) => match (expected, &node.payload) {
+            (RawType::String, Payload::String(_))
+            | (RawType::ResultInt, Payload::ResultErrInt(_)) => true,
+            (RawType::Function(expected), Payload::Function { ty, .. }) => {
+                schema
+                    .declaration(ty)
+                    .map_err(|_| ValueError::ForeignSchema)?
+                    .id
+                    == expected
+            }
+            (RawType::Named(expected), Payload::Struct { ty, .. } | Payload::Enum { ty, .. }) => {
+                schema
+                    .declaration(ty)
+                    .map_err(|_| ValueError::ForeignSchema)?
+                    .id
+                    == expected
+            }
+            (RawType::List(element), Payload::List { ty, .. }) => {
+                schema
+                    .list_element(ty)
+                    .map_err(|_| ValueError::ForeignSchema)?
+                    == element
+            }
+            _ => false,
+        },
         _ => false,
     })
 }
@@ -1687,6 +2122,7 @@ fn matches_list_element(
     matches_type(schema, raw, value)
 }
 
+#[inline(always)]
 fn check_input(
     schema: Option<&Schema>,
     list: Option<&ListState>,
@@ -1695,37 +2131,46 @@ fn check_input(
     value: &CheckedValue,
 ) -> Result<(), ValueError> {
     meter.charge(1)?;
-    if let (Some(expected), Some(actual)) = (program, value.program_identity()) {
+    let ValueRepr::Heap(node) = &value.repr else {
+        return meter.check_scalar_zero_metrics();
+    };
+    if let (Some(expected), Some(actual)) = (program, node.program.as_ref()) {
         if expected != actual {
             return Err(ValueError::ForeignProgram);
         }
     }
-    if let Some(ty) = value.function_type() {
-        schema
-            .ok_or(ValueError::MissingSchema)?
-            .function_signature(ty)
-            .map_err(|_| ValueError::ForeignSchema)?;
-    }
-    if let Some(length) = value.node.largest_list_length {
+    if let Some(length) = node.largest_list_length {
         let state = list.ok_or(ValueError::ListPolicyRequired)?;
-        crate::checked_control::list_checkpoint(&state.control)?;
+        crate::checked_control::list_checkpoint_throttled(
+            &state.control,
+            &state.deadline_countdown,
+        )?;
         if length > state.policy.max_list_elements {
             return Err(ValueError::ListElementsExceeded);
         }
     }
-    if let Some(ty) = value.list_type() {
-        schema
-            .ok_or(ValueError::MissingSchema)?
-            .list_element(ty)
-            .map_err(|_| ValueError::ForeignSchema)?;
+    match &node.payload {
+        Payload::Function { ty, .. } => {
+            schema
+                .ok_or(ValueError::MissingSchema)?
+                .function_signature(ty)
+                .map_err(|_| ValueError::ForeignSchema)?;
+        }
+        Payload::List { ty, .. } => {
+            schema
+                .ok_or(ValueError::MissingSchema)?
+                .list_element(ty)
+                .map_err(|_| ValueError::ForeignSchema)?;
+        }
+        Payload::Struct { ty, .. } | Payload::Enum { ty, .. } => {
+            schema
+                .ok_or(ValueError::MissingSchema)?
+                .declaration(ty)
+                .map_err(|_| ValueError::ForeignSchema)?;
+        }
+        Payload::String(_) | Payload::ResultErrInt(_) => {}
     }
-    if let Some(ty) = value.nominal_type() {
-        schema
-            .ok_or(ValueError::MissingSchema)?
-            .declaration(ty)
-            .map_err(|_| ValueError::ForeignSchema)?;
-    }
-    meter.check_metrics(value.metrics())
+    meter.check_metrics(node.metrics)
 }
 
 #[derive(Clone, Copy)]
@@ -1763,6 +2208,7 @@ struct Meter {
 
 impl Meter {
     /// A failed fee leaves the previous amount intact; no fee exceeds max_work.
+    #[inline(always)]
     fn charge(&mut self, amount: u64) -> Result<(), ValueError> {
         let work = self
             .usage
@@ -1778,48 +2224,65 @@ impl Meter {
         Ok(())
     }
 
+    #[inline(always)]
     fn prepare_node(&mut self) -> Result<(), ValueError> {
         self.charge(1)?;
         check_allocation::<Node>(1)
     }
 
+    #[inline(always)]
     fn check_candidate_metrics(&mut self, metrics: ValueMetrics) -> Result<(), ValueError> {
         self.charge(1)?;
         self.check_metrics(metrics)
     }
 
+    #[inline(always)]
+    fn check_scalar_zero_metrics(&self) -> Result<(), ValueError> {
+        if 1 > self.limits.max_logical_nodes {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::LogicalNodes,
+            });
+        }
+        if 1 > self.limits.max_depth {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::Depth,
+            });
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
     fn check_metrics(&self, metrics: ValueMetrics) -> Result<(), ValueError> {
-        for (actual, maximum, kind) in [
-            (
-                metrics.largest_string_bytes,
-                self.limits.max_string_bytes,
-                ValueLimitKind::StringBytes,
-            ),
-            (
-                metrics.logical_nodes,
-                self.limits.max_logical_nodes,
-                ValueLimitKind::LogicalNodes,
-            ),
-            (
-                metrics.logical_slots,
-                self.limits.max_logical_slots,
-                ValueLimitKind::LogicalSlots,
-            ),
-            (
-                metrics.logical_string_bytes,
-                self.limits.max_logical_string_bytes,
-                ValueLimitKind::LogicalStringBytes,
-            ),
-            (metrics.depth, self.limits.max_depth, ValueLimitKind::Depth),
-        ] {
-            if actual > maximum {
-                return Err(ValueError::LimitExceeded { kind });
-            }
+        if metrics.largest_string_bytes > self.limits.max_string_bytes {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::StringBytes,
+            });
+        }
+        if metrics.logical_nodes > self.limits.max_logical_nodes {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::LogicalNodes,
+            });
+        }
+        if metrics.logical_slots > self.limits.max_logical_slots {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::LogicalSlots,
+            });
+        }
+        if metrics.logical_string_bytes > self.limits.max_logical_string_bytes {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::LogicalStringBytes,
+            });
+        }
+        if metrics.depth > self.limits.max_depth {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::Depth,
+            });
         }
         Ok(())
     }
 
     /// Computes all four cumulative candidates without mutating any of them.
+    #[inline(always)]
     fn candidate(&mut self, addition: Storage) -> Result<Storage, ValueError> {
         self.charge(1)?;
         let next = Storage {
@@ -1844,36 +2307,31 @@ impl Meter {
                 .checked_add(addition.references)
                 .ok_or(ValueError::ArithmeticOverflow)?,
         };
-        for (actual, maximum, kind) in [
-            (
-                next.nodes,
-                self.limits.max_stored_nodes,
-                ValueLimitKind::StoredNodes,
-            ),
-            (
-                next.slots,
-                self.limits.max_stored_slots,
-                ValueLimitKind::StoredSlots,
-            ),
-            (
-                next.string_bytes,
-                self.limits.max_stored_string_bytes,
-                ValueLimitKind::StoredStringBytes,
-            ),
-            (
-                next.references,
-                self.limits.max_reference_copies,
-                ValueLimitKind::ReferenceCopies,
-            ),
-        ] {
-            if actual > maximum {
-                return Err(ValueError::LimitExceeded { kind });
-            }
+        if next.nodes > self.limits.max_stored_nodes {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::StoredNodes,
+            });
+        }
+        if next.slots > self.limits.max_stored_slots {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::StoredSlots,
+            });
+        }
+        if next.string_bytes > self.limits.max_stored_string_bytes {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::StoredStringBytes,
+            });
+        }
+        if next.references > self.limits.max_reference_copies {
+            return Err(ValueError::LimitExceeded {
+                kind: ValueLimitKind::ReferenceCopies,
+            });
         }
         Ok(next)
     }
 
     /// There are no recoverable checks after this logical atomic commit.
+    #[inline(always)]
     fn commit(&mut self, candidate: Storage) {
         self.usage.stored_nodes = candidate.nodes;
         self.usage.stored_slots = candidate.slots;

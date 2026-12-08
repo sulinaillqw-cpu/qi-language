@@ -11,7 +11,8 @@
 
 pub mod schema;
 pub use lyi_stdlib::{
-    FiniteFloat, FloatError, FLOAT_FROM_STRING_NAME, FLOAT_TO_INT_NAME, FLOAT_TO_STRING_NAME,
+    FiniteFloat, FloatError, CRYPTO_CONSTANT_TIME_EQ_NAME, CRYPTO_HMAC_SHA256_NAME,
+    CRYPTO_SHA256_NAME, FLOAT_FROM_STRING_NAME, FLOAT_TO_INT_NAME, FLOAT_TO_STRING_NAME,
     INT_TO_FLOAT_NAME,
 };
 
@@ -297,6 +298,16 @@ pub enum BinaryOperator {
     Add,
     /// Checked signed integer subtraction.
     Subtract,
+    /// Bitwise signed 64-bit AND (`&`).
+    BitAnd,
+    /// Bitwise signed 64-bit OR (`|`).
+    BitOr,
+    /// Bitwise signed 64-bit XOR (`^`).
+    BitXor,
+    /// Checked signed 64-bit shift left (`<<`, shift count in `0..64`).
+    ShiftLeft,
+    /// Checked signed 64-bit arithmetic shift right (`>>`, shift count in `0..64`).
+    ShiftRight,
     /// Signed integer less-than comparison.
     LessThan,
     /// Signed integer less-than-or-equal comparison.
@@ -319,6 +330,11 @@ impl BinaryOperator {
             Self::Divide | Self::FloatDivide => "/",
             Self::Add | Self::FloatAdd => "+",
             Self::Subtract | Self::FloatSubtract => "-",
+            Self::BitAnd => "&",
+            Self::BitOr => "|",
+            Self::BitXor => "^",
+            Self::ShiftLeft => "<<",
+            Self::ShiftRight => ">>",
             Self::LessThan | Self::FloatLessThan => "<",
             Self::LessOrEqual | Self::FloatLessOrEqual => "<=",
             Self::GreaterThan | Self::FloatGreaterThan => ">",
@@ -345,6 +361,11 @@ impl BinaryOperator {
             | Self::Divide
             | Self::Add
             | Self::Subtract
+            | Self::BitAnd
+            | Self::BitOr
+            | Self::BitXor
+            | Self::ShiftLeft
+            | Self::ShiftRight
             | Self::LessThan
             | Self::LessOrEqual
             | Self::GreaterThan
@@ -366,7 +387,15 @@ impl BinaryOperator {
             | Self::FloatGreaterOrEqual
             | Self::FloatEqual
             | Self::FloatNotEqual => Type::Bool,
-            Self::Multiply | Self::Divide | Self::Add | Self::Subtract => Type::Int,
+            Self::Multiply
+            | Self::Divide
+            | Self::Add
+            | Self::Subtract
+            | Self::BitAnd
+            | Self::BitOr
+            | Self::BitXor
+            | Self::ShiftLeft
+            | Self::ShiftRight => Type::Int,
             Self::LessThan
             | Self::LessOrEqual
             | Self::GreaterThan
@@ -437,6 +466,12 @@ pub enum StdlibFunction {
     /// consumes one line of process stdin and is therefore an effect, not a
     /// pure value operation. EOF yields the empty string.
     InputLine,
+    /// `crypto_sha256(String) -> String` (NIST FIPS 180-4 lowercase hex).
+    CryptoSha256,
+    /// `crypto_hmac_sha256(String, String) -> String` (RFC 2104 lowercase hex).
+    CryptoHmacSha256,
+    /// `crypto_constant_time_eq(String, String) -> Bool` (fixed-iteration UTF-8 byte equality).
+    CryptoConstantTimeEq,
 }
 
 impl StdlibFunction {
@@ -470,6 +505,9 @@ impl StdlibFunction {
             STRING_EQUALS_NAME => Some(Self::StringEquals),
             INT_TO_STRING_NAME => Some(Self::IntToString),
             INPUT_LINE_NAME => Some(Self::InputLine),
+            CRYPTO_SHA256_NAME => Some(Self::CryptoSha256),
+            CRYPTO_HMAC_SHA256_NAME => Some(Self::CryptoHmacSha256),
+            CRYPTO_CONSTANT_TIME_EQ_NAME => Some(Self::CryptoConstantTimeEq),
             _ => None,
         }
     }
@@ -503,6 +541,9 @@ impl StdlibFunction {
             Self::StringEquals => STRING_EQUALS_NAME,
             Self::IntToString => INT_TO_STRING_NAME,
             Self::InputLine => INPUT_LINE_NAME,
+            Self::CryptoSha256 => CRYPTO_SHA256_NAME,
+            Self::CryptoHmacSha256 => CRYPTO_HMAC_SHA256_NAME,
+            Self::CryptoConstantTimeEq => CRYPTO_CONSTANT_TIME_EQ_NAME,
         }
     }
 
@@ -529,6 +570,8 @@ impl StdlibFunction {
             Self::IntFromString => 1,
             Self::StringEquals => 2,
             Self::IntToString => 1,
+            Self::CryptoSha256 => 1,
+            Self::CryptoHmacSha256 | Self::CryptoConstantTimeEq => 2,
         }
     }
 
@@ -556,7 +599,8 @@ impl StdlibFunction {
             Self::ResultErrorOrInt => Type::String,
             Self::StringLength | Self::StringCharAt => Type::Int,
             Self::StringEquals => Type::Bool,
-            Self::IntToString => Type::String,
+            Self::IntToString | Self::CryptoSha256 | Self::CryptoHmacSha256 => Type::String,
+            Self::CryptoConstantTimeEq => Type::Bool,
         }
     }
 
@@ -661,6 +705,14 @@ impl StdlibFunction {
                 0 | 1 => Some(Type::Int),
                 _ => None,
             },
+            Self::CryptoSha256 => match index {
+                0 => Some(Type::String),
+                _ => None,
+            },
+            Self::CryptoHmacSha256 | Self::CryptoConstantTimeEq => match index {
+                0 | 1 => Some(Type::String),
+                _ => None,
+            },
         }
     }
 
@@ -711,6 +763,8 @@ impl StdlibFunction {
             Self::StringEquals => "String, String",
             Self::IntToString => "Int",
             Self::InputLine => "no arguments",
+            Self::CryptoSha256 => "String",
+            Self::CryptoHmacSha256 | Self::CryptoConstantTimeEq => "String, String",
         }
     }
 }

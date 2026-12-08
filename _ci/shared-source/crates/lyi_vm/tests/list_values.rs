@@ -247,3 +247,60 @@ fn foreign_roots_nested_lists_and_smaller_new_policy_fail_before_copy() {
 fn ctx_validate(ctx: &mut ValueContext, value: &CheckedValue, id: &ListTypeId) -> bool {
     ctx.validate_type(value, &Type::List(id.clone())).is_ok()
 }
+
+#[test]
+fn persistent_chunked_list_scales_subquadratically_and_preserves_all_versions() {
+    let schema = schema();
+    let id = schema.list_type(RawListElement::Int).unwrap();
+    let mut lim = limits();
+    lim.max_stored_slots = 100_000;
+    lim.max_reference_copies = 100_000;
+    let mut ctx = ValueContext::new_with_lists(schema, lim, policy(), &control()).unwrap();
+    let mut current = ctx.empty_list(&id).unwrap();
+    let mut snap32 = None;
+    let mut snap33 = None;
+    let mut snap500 = None;
+    for i in 0..1000 {
+        let item = ctx.integer(i).unwrap();
+        current = ctx.list_append(&current, &item).unwrap();
+        if i == 31 {
+            snap32 = Some(current.clone());
+        } else if i == 32 {
+            snap33 = Some(current.clone());
+        } else if i == 499 {
+            snap500 = Some(current.clone());
+        }
+    }
+    // Old O(n^2) append would copy 500,500 handles; chunked sharing copies < 40,000.
+    assert!(
+        ctx.usage().reference_copies < 40_000,
+        "expected subquadratic copies, got {}",
+        ctx.usage().reference_copies
+    );
+    assert_eq!(ctx.list_length(&current).unwrap(), 1000);
+    assert_eq!(ctx.list_length(snap32.as_ref().unwrap()).unwrap(), 32);
+    assert_eq!(ctx.list_length(snap33.as_ref().unwrap()).unwrap(), 33);
+    assert_eq!(ctx.list_length(snap500.as_ref().unwrap()).unwrap(), 500);
+    for idx in [0, 31, 32, 33, 63, 64, 500, 999] {
+        let got = ctx.list_get(&current, idx).unwrap();
+        assert_eq!(ctx.as_int(&got).unwrap(), idx);
+    }
+    // Mutating chunk boundaries preserves older snapshots.
+    let marker = ctx.integer(-42).unwrap();
+    let updated = ctx.list_set(&current, 64, &marker).unwrap();
+    let got = ctx.list_get(&updated, 64).unwrap();
+    assert_eq!(ctx.as_int(&got).unwrap(), -42);
+    let got = ctx.list_get(&current, 64).unwrap();
+    assert_eq!(ctx.as_int(&got).unwrap(), 64);
+    let got = ctx.list_get(&updated, 63).unwrap();
+    assert_eq!(ctx.as_int(&got).unwrap(), 63);
+    let got = ctx.list_get(&updated, 65).unwrap();
+    assert_eq!(ctx.as_int(&got).unwrap(), 65);
+    // Tail remove shares all preceding chunks.
+    let popped = ctx.list_remove(&updated, 999).unwrap();
+    assert_eq!(ctx.list_length(&popped).unwrap(), 999);
+    let got = ctx.list_get(&popped, 998).unwrap();
+    assert_eq!(ctx.as_int(&got).unwrap(), 998);
+    let got = ctx.list_get(&updated, 999).unwrap();
+    assert_eq!(ctx.as_int(&got).unwrap(), 999);
+}

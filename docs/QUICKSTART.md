@@ -74,10 +74,10 @@ curl -fsSL https://raw.githubusercontent.com/sulinaillqw-cpu/qi-language/master/
 
 ## 方式二：Python 宿主免 Rust 安装预编译 Wheel
 
-从 [GitHub Releases](https://github.com/sulinaillqw-cpu/qi-language/releases/latest) 下载对应平台的 `qi_runtime-0.7.0-py3-none-<platform>.whl`：
+从 [GitHub Releases](https://github.com/sulinaillqw-cpu/qi-language/releases/latest) 下载对应平台的 `qi_runtime-0.8.0-py3-none-<platform>.whl`：
 
 ```bash
-pip install qi_runtime-0.7.0-py3-none-win_amd64.whl   # 或 manylinux2014_x86_64 / macosx_13_0_arm64
+pip install qi_runtime-0.8.0-py3-none-win_amd64.whl   # 或 manylinux2014_x86_64 / macosx_13_0_arm64
 ```
 
 15 行 Python 即可启用限额保护与 Shadow 影子双跑：
@@ -101,10 +101,10 @@ with QiRuntime() as rt, rt.registry() as reg:
 
 ## 方式三：60 秒为 Claude Desktop / Cursor MCP 工具套上安全护栏
 
-下载对应平台的 `qi-lang-runtime-0.7.0-<target>.tgz`（内置预编译 N-API 原生模块与 `qi-mcp-guardrail` 命令）：
+下载对应平台的 `qi-lang-runtime-0.8.0-<target>.tgz`（内置预编译 N-API 原生模块与 `qi-mcp-guardrail` 命令）：
 
 ```bash
-npm install -g ./qi-lang-runtime-0.7.0-windows-x64.tgz   # 或 linux-x64 / macos-arm64
+npm install -g ./qi-lang-runtime-0.8.0-windows-x64.tgz   # 或 linux-x64 / macos-arm64
 ```
 
 在 Claude Desktop（`claude_desktop_config.json`）或 Cursor（`.cursor/mcp.json`）中包裹任意下游 Stdio MCP 服务：

@@ -1089,9 +1089,16 @@ impl Expander<'_> {
             ExprKind::Unary { op: UnOp::Not, .. } => Some(TypeName::Bool),
             ExprKind::Unary { expr, .. } => self.infer(expr, environment),
             ExprKind::Binary { op, left, .. } => match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                    self.infer(left, environment)
-                }
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Rem
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr => self.infer(left, environment),
                 _ => Some(TypeName::Bool),
             },
             _ => None,

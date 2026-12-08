@@ -1822,7 +1822,7 @@ fn v13_function_signatures_captures_indirect_calls_and_bulk_lists_roundtrip() {
     let options = policy.options(&Always);
     assert!(encode_artifact(&program, &meta, &options).is_err());
     assert!(encode_v12_artifact(&program, &meta, &options).is_err());
-    let bytes = encode_latest_artifact(&program, &meta, &options).unwrap();
+    let bytes = encode_v13_artifact(&program, &meta, &options).unwrap();
     assert_eq!(&bytes[6..8], &13u16.to_le_bytes());
     let decoded = decode_artifact(&bytes, &options).unwrap();
     let DecodedProgram::Typed(decoded) = decoded.program else {
@@ -1830,7 +1830,7 @@ fn v13_function_signatures_captures_indirect_calls_and_bulk_lists_roundtrip() {
     };
     assert_eq!(
         bytes,
-        encode_latest_artifact(&decoded, &metadata(&decoded), &options).unwrap()
+        encode_v13_artifact(&decoded, &metadata(&decoded), &options).unwrap()
     );
     assert!(matches!(
         decoded.program().functions[0].instructions[1],
@@ -1844,6 +1844,89 @@ fn v13_function_signatures_captures_indirect_calls_and_bulk_lists_roundtrip() {
         Instruction::CallIndirect { argc: 1, .. }
     ));
     for version in [11u16, 12] {
+        let mut older = bytes.clone();
+        older[6..8].copy_from_slice(&version.to_le_bytes());
+        assert!(decode_artifact(&older, &options).is_err());
+    }
+}
+
+#[test]
+fn v14_bitwise_and_crypto_roundtrip_and_older_versions_reject() {
+    let policy = Policy::new();
+    let program = prepare_program(
+        BytecodeProgram::typed(
+            FunctionId::new(0),
+            vec![BytecodeFunction::with_arity_and_locals(
+                "main",
+                s(),
+                0,
+                0,
+                vec![
+                    Instruction::ConstInt {
+                        value: 0x0F0F,
+                        span: s(),
+                    },
+                    Instruction::ConstInt {
+                        value: 0x00FF,
+                        span: s(),
+                    },
+                    Instruction::IntBitAnd { span: s() },
+                    Instruction::ConstInt {
+                        value: 0xF000,
+                        span: s(),
+                    },
+                    Instruction::IntBitOr { span: s() },
+                    Instruction::ConstInt {
+                        value: 0x00AA,
+                        span: s(),
+                    },
+                    Instruction::IntBitXor { span: s() },
+                    Instruction::ConstInt { value: 4, span: s() },
+                    Instruction::IntShiftLeft { span: s() },
+                    Instruction::ConstInt { value: 2, span: s() },
+                    Instruction::IntShiftRight { span: s() },
+                    Instruction::Pop { span: s() },
+                    Instruction::ConstString {
+                        value: "abc".into(),
+                        span: s(),
+                    },
+                    Instruction::CryptoSha256 { span: s() },
+                    Instruction::ConstString {
+                        value: "Jefe".into(),
+                        span: s(),
+                    },
+                    Instruction::ConstString {
+                        value: "what do ya want for nothing?".into(),
+                        span: s(),
+                    },
+                    Instruction::CryptoHmacSha256 { span: s() },
+                    Instruction::CryptoConstantTimeEq { span: s() },
+                    Instruction::Pop { span: s() },
+                    Instruction::Return { span: s() },
+                ],
+            )],
+            None,
+            vec![FunctionSignature::new(vec![], Type::Unit, vec![])],
+        ),
+        &policy.preparation,
+    )
+    .unwrap();
+    let meta = metadata(&program);
+    let options = policy.options(&Always);
+    assert!(encode_artifact(&program, &meta, &options).is_err());
+    assert!(encode_v12_artifact(&program, &meta, &options).is_err());
+    assert!(encode_v13_artifact(&program, &meta, &options).is_err());
+    let bytes = encode_latest_artifact(&program, &meta, &options).unwrap();
+    assert_eq!(&bytes[6..8], &14u16.to_le_bytes());
+    let decoded = decode_artifact(&bytes, &options).unwrap();
+    let DecodedProgram::Typed(decoded) = decoded.program else {
+        panic!("typed proof required")
+    };
+    assert_eq!(
+        bytes,
+        encode_latest_artifact(&decoded, &metadata(&decoded), &options).unwrap()
+    );
+    for version in [11u16, 12, 13] {
         let mut older = bytes.clone();
         older[6..8].copy_from_slice(&version.to_le_bytes());
         assert!(decode_artifact(&older, &options).is_err());

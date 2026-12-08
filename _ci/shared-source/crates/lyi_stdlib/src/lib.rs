@@ -9,10 +9,19 @@
 //! host-input operation (`read_line`) is deliberately NOT here: it lives at
 //! the VM instruction boundary as a documented effect.
 
+mod crypto;
 mod float;
+pub use crypto::{
+    constant_time_eq_checked, crypto_constant_time_eq, crypto_hmac_sha256, crypto_sha256,
+    digest_to_hex, hmac_sha256_bytes_checked, sha256_bytes_checked, Sha256State,
+    SHA256_BLOCK_BYTES, SHA256_BLOCK_WORK,
+};
 pub use float::{
     float_from_string, float_to_int, float_to_string, int_to_float, FiniteFloat, FloatError,
 };
+pub const CRYPTO_SHA256_NAME: &str = "crypto_sha256";
+pub const CRYPTO_HMAC_SHA256_NAME: &str = "crypto_hmac_sha256";
+pub const CRYPTO_CONSTANT_TIME_EQ_NAME: &str = "crypto_constant_time_eq";
 pub const FLOAT_FROM_STRING_NAME: &str = "float_from_string";
 pub const FLOAT_TO_STRING_NAME: &str = "float_to_string";
 pub const INT_TO_FLOAT_NAME: &str = "int_to_float";

@@ -554,3 +554,41 @@ fun main() {
         "unexpected diagnostics: {diags:?}"
     );
 }
+
+#[test]
+fn v08_bitwise_operators_and_crypto_prelude() {
+    check_ok(
+        r#"
+struct Wrap<T> {
+    v: T
+}
+
+fun main() {
+    let x = 0xAB
+    assert(x & 0x0F == 0x0B)
+    assert((x >> 4) & 0x0F == 0x0A)
+    let y = (~x & 0xFF) | (1 << 8) ^ 0x10
+    y &= 0xFFFF
+    y |= 0x01
+    y ^= 0x02
+    y <<= 2
+    y >>= 1
+    let nested = Wrap<Wrap<Int>>(v: Wrap<Int>(v: y))
+    let d = crypto_sha256("abc")
+    let m = crypto_hmac_sha256("key", "msg")
+    assert(!crypto_constant_time_eq(d, m))
+    println(int_to_string(nested.v.v))
+}
+"#,
+    );
+
+    // Non-Int bitwise operands rejected clearly (QI4201)
+    check_err("fun main() { let x = 1.5 & 2.5 }", "QI4201", "needs two Int operands");
+    check_err("fun main() { let x = \"a\" | \"b\" }", "QI4201", "needs two Int operands");
+    check_err("fun main() { let x = ~true }", "QI4201", "unary `~` needs an Int operand");
+    check_err(
+        "fun main() { let x = crypto_sha256(42) }",
+        "QI4102",
+        "must be String, found Int",
+    );
+}

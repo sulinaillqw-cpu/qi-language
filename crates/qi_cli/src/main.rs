@@ -163,7 +163,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [] => Err(CliError::Usage("a command is required".into())),
         [flag] if flag == "--help" || flag == "-h" => Ok(help_text()),
         [flag] if flag == "--version" || flag == "-V" => Ok(format!(
-            "qi {} (shared lyi VM, latest artifact v{}, reads v10/v11/v12/v{})",
+            "qi {} (shared lyi VM, latest artifact v{}, reads v10/v11/v12/v13/v{})",
             env!("CARGO_PKG_VERSION"),
             lyi_build::LATEST_ARTIFACT_FORMAT_VERSION,
             lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
@@ -619,6 +619,14 @@ fn run_loaded_project(loaded: LoadedProject, mode: RunMode) -> Result<String, Cl
                 "error (LYI0009): shared bytecode lowering rejected the typed program: {error}"
             ),
         })?;
+    if bytecode.functions.iter().any(|function| {
+        function
+            .instructions
+            .iter()
+            .any(|instruction| instruction.requires_v14() || instruction.requires_v13())
+    }) {
+        return run_aggregate_project(&analyzed);
+    }
     let execution = match mode {
         RunMode::Interactive => run(&bytecode).map_err(|error| CliError::Runtime {
             rendered: format!("runtime error from the shared lyi VM ({error:?})"),

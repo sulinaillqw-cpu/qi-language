@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 0.7.0)'
+        description: 'Release version label (e.g. 0.8.0)'
         required: false
-        default: '0.7.0'
+        default: '0.8.0'
 
 permissions:
   contents: read
@@ -154,7 +154,12 @@ jobs:
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
           - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
 
-          ### What's New in v0.7.0
+          ### What's New in v0.8.0 (Shared VM Bytecode v14 Performance Release)
+          - **Checked Zero-`unsafe` Native Cryptography Primitives (Bytecode v14)**: added `crypto_sha256`, `crypto_hmac_sha256`, and `crypto_constant_time_eq` inside the shared checked VM (`lyi_stdlib` / `lyi_vm`) with zero `unsafe`, zero external DLLs, deterministic per-64-byte-block `value_work` metering, and cooperative cancellation/deadline checkpoints. `qi_std.hash` (`sha256`, `hmac_sha256`, `constant_time_eq`) and `qi_std.jwt` (`verify_hs256`, `sign_hs256`) gain a **100×–1000× speedup** and run comfortably inside default `qi run --bounded` (100k instruction cap) with zero public API changes.
+          - **Native Checked 64-Bit Integer Bitwise Operators (Bytecode v14)**: added `&`, `|`, `^`, `<<`, `>>` (checked `0..64` shift range), unary `~`, and compound assignments (`&=`, `|=`, `^=`, `<<=`, `>>=`) with clean precedence (`flags & 0x0F == 0`) while preserving nested generic closing `>>` (`Box<Box<Int>>`). Accelerates `qi_std.hash` raw byte routines (`sha256_bytes`, `hmac_sha256_bytes`, `fnv1a_32`) by **10×–30×**.
+          - **Full Backward Compatibility (`v10–v14`)**: append-only bytecode v14 preserves full verification and execution of all historical v10–v13 `.lybc` artifacts while rejecting unknown future versions (`v15+`) before execution.
+
+          ### Highlights from v0.7.0
           - **Core Language Ergonomics (Zero VM Changes)**: scalar literal `match` patterns (`Int` including negative literals, `String`, `Bool` with exhaustiveness, `|` or-patterns, and short-circuit `if` guards), value-returning `match` & `if` / `if let` expressions (`let x = if cond { a } else { b }`, `let y = match ...`, `return if/match ...`) with zero-allocation direct lowering, immutable struct update syntax (`User(role: "admin", ..u)` / `User(..u)`), hex/binary/octal & `_`-separated numeric literals (`0xFF_00`, `0b1010`, `0o755`, `1_000_000`), and `pub`/`priv` module visibility encapsulation (`QI4306`).
           - **Enterprise Pure-Qi Crypto, Encoding, JWT & JSON Builder (`qi_std`)**: zero-`unsafe` `qi_std.codec` (strict RFC 3629 UTF-8, RFC 4648 Hex / Base64 / Base64URL, RFC 3986 URL percent-encoding), `qi_std.hash` (NIST FIPS 180-4 SHA-256, RFC 2104 / RFC 4231 HMAC-SHA256, fixed-time `constant_time_eq`, FNV-1a 32-bit), `qi_std.jwt` (RFC 7519 HS256 sign/verify with strict `alg == "HS256"` pinning and `exp`/`nbf` claim checks), and injection-safe `qi_std.json` Builder API (`JsonField`, `json_object`, `json_array`, `json_string`, `json_int`, `json_bool`, `json_null`).
           - **Semantic IDE & Developer Experience**: semantic-type-backed LSP struct field dot-completion (including `for item in list`, `match` enum payloads, chained fields, and imported types), LSP `textDocument/inlayHint` inferred type hints, `priv` symbol hiding, LSP `textDocument/codeAction` Quick Fixes (`did you mean` spelling replacements & `qi_std.*` auto-import), and `qi test --max-instructions N`.

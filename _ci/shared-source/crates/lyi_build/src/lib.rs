@@ -360,6 +360,14 @@ fn write_instruction(writer: &mut impl Write, instruction: &Instruction) -> io::
         | Instruction::CallIndirect { .. }
         | Instruction::ListSet { .. }
         | Instruction::ListRemove { .. }
+        | Instruction::IntBitAnd { .. }
+        | Instruction::IntBitOr { .. }
+        | Instruction::IntBitXor { .. }
+        | Instruction::IntShiftLeft { .. }
+        | Instruction::IntShiftRight { .. }
+        | Instruction::CryptoSha256 { .. }
+        | Instruction::CryptoHmacSha256 { .. }
+        | Instruction::CryptoConstantTimeEq { .. }
         | Instruction::ConstFloat { .. }
         | Instruction::FloatNeg { .. }
         | Instruction::FloatMultiply { .. }

@@ -308,6 +308,16 @@ pub enum BinOp {
     Div,
     /// `%`
     Rem,
+    /// `&`
+    BitAnd,
+    /// `|`
+    BitOr,
+    /// `^`
+    BitXor,
+    /// `<<`
+    Shl,
+    /// `>>`
+    Shr,
     /// `<`
     Lt,
     /// `<=`
@@ -329,6 +339,8 @@ pub enum UnOp {
     Not,
     /// `-`
     Neg,
+    /// `~`
+    BitNot,
 }
 
 /// A source-spanned expression.

@@ -66,6 +66,10 @@ fn frozen_v12_float_is_consumed() {
 fn frozen_v13_closure_is_consumed() {
     fixture(13)
 }
+#[test]
+fn frozen_v14_crypto_bitwise_is_consumed() {
+    fixture(14)
+}
 
 #[test]
 fn existing_six_v10_goldens_keep_their_exact_results() {
@@ -115,7 +119,7 @@ fn unknown_versions_and_truncation_fail_without_running() {
             Err(e) => panic!("{e}"),
         }
     };
-    for version in [0u16, 9, 14, u16::MAX] {
+    for version in [0u16, 9, 15, u16::MAX] {
         let mut bytes = original.clone();
         bytes[6..8].copy_from_slice(&version.to_le_bytes());
         let file = directory.join(format!("unsupported-{version}.lybc"));

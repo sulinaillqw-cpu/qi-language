@@ -278,7 +278,7 @@ impl ReplSession {
 
         // Stateful statements (`let`, assignments, `while`, `for`, `if`, `match`, `assert`).
         let is_assignment = matches!(first, Some(lexer::TokenKind::Ident(_)))
-            && matches!(
+            && (matches!(
                 tokens.get(1).map(|t| &t.kind),
                 Some(
                     lexer::TokenKind::Eq
@@ -287,8 +287,18 @@ impl ReplSession {
                         | lexer::TokenKind::StarEq
                         | lexer::TokenKind::SlashEq
                         | lexer::TokenKind::PercentEq
+                        | lexer::TokenKind::AmpEq
+                        | lexer::TokenKind::PipeEq
+                        | lexer::TokenKind::CaretEq
+                        | lexer::TokenKind::ShlEq
                 )
-            );
+            ) || matches!(
+                (tokens.get(1), tokens.get(2)),
+                (Some(a), Some(b))
+                    if matches!(a.kind, lexer::TokenKind::Gt)
+                        && matches!(b.kind, lexer::TokenKind::Ge)
+                        && a.span.end() == b.span.start()
+            ));
         let is_transient_builtin_stmt = matches!(
             first,
             Some(lexer::TokenKind::Ident(name)) if name == "println" || name == "print" || name == "assert"

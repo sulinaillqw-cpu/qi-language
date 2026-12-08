@@ -2659,7 +2659,7 @@ dependencies = [
 
 [[package]]
 name = "qi_cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "lyi_build",
  "lyi_bytecode",
@@ -2678,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "qi_frontend"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "lyi_diagnostics",
  "lyi_hir",

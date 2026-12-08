@@ -867,6 +867,14 @@ fn check_metadata(
                 | Instruction::IntDivide { .. }
                 | Instruction::IntAdd { .. }
                 | Instruction::IntSubtract { .. }
+                | Instruction::IntBitAnd { .. }
+                | Instruction::IntBitOr { .. }
+                | Instruction::IntBitXor { .. }
+                | Instruction::IntShiftLeft { .. }
+                | Instruction::IntShiftRight { .. }
+                | Instruction::CryptoSha256 { .. }
+                | Instruction::CryptoHmacSha256 { .. }
+                | Instruction::CryptoConstantTimeEq { .. }
                 | Instruction::IntLess { .. }
                 | Instruction::IntLessOrEqual { .. }
                 | Instruction::IntGreater { .. }
@@ -1596,8 +1604,22 @@ fn transfer(
         Instruction::IntMultiply { .. }
         | Instruction::IntDivide { .. }
         | Instruction::IntAdd { .. }
-        | Instruction::IntSubtract { .. } => {
+        | Instruction::IntSubtract { .. }
+        | Instruction::IntBitAnd { .. }
+        | Instruction::IntBitOr { .. }
+        | Instruction::IntBitXor { .. }
+        | Instruction::IntShiftLeft { .. }
+        | Instruction::IntShiftRight { .. } => {
             binary(state, Type::Int, Type::Int, Type::Int, budget, at)?
+        }
+        Instruction::CryptoSha256 { .. } => {
+            unary(state, Type::String, Type::String, budget, at)?
+        }
+        Instruction::CryptoHmacSha256 { .. } => {
+            binary(state, Type::String, Type::String, Type::String, budget, at)?
+        }
+        Instruction::CryptoConstantTimeEq { .. } => {
+            binary(state, Type::String, Type::String, Type::Bool, budget, at)?
         }
         Instruction::IntLess { .. }
         | Instruction::IntLessOrEqual { .. }

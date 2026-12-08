@@ -1094,9 +1094,10 @@ impl<'t> Parser<'t, '_> {
         }
     }
 
-    /// Looks ahead one token past the cursor for `=`, `+=`, `-=`, `*=`, `/=`, or `%=`.
+    /// Looks ahead one token past the cursor for `=`, `+=`, `-=`, `*=`, `/=`, `%=`,
+    /// `&=`, `|=`, `^=`, `<<=`, or `>>=`.
     fn next_is_assign_op(&self) -> bool {
-        matches!(
+        if matches!(
             self.tokens.get(self.pos + 1).map(|token| &token.kind),
             Some(
                 TokenKind::Eq
@@ -1105,11 +1106,27 @@ impl<'t> Parser<'t, '_> {
                     | TokenKind::StarEq
                     | TokenKind::SlashEq
                     | TokenKind::PercentEq
+                    | TokenKind::AmpEq
+                    | TokenKind::PipeEq
+                    | TokenKind::CaretEq
+                    | TokenKind::ShlEq
             )
-        )
+        ) {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (self.tokens.get(self.pos + 1), self.tokens.get(self.pos + 2)) {
+            if matches!(a.kind, TokenKind::Gt)
+                && matches!(b.kind, TokenKind::Ge)
+                && a.span.source_id() == b.span.source_id()
+                && a.span.end() == b.span.start()
+            {
+                return true;
+            }
+        }
+        false
     }
 
-    /// Assign := Ident (`=` | `+=` | `-=` | `*=` | `/=`) Expr
+    /// Assign := Ident (`=` | `+=` | `-=` | `*=` | `/=` | `%=` | `&=` | `|=` | `^=` | `<<=` | `>>=`) Expr
     fn parse_assign(&mut self) -> Result<Stmt, ParseError> {
         self.observe()?;
         let (name, name_span) = self.expect_ident("a name")?;
@@ -1137,6 +1154,35 @@ impl<'t> Parser<'t, '_> {
             Some(TokenKind::PercentEq) => {
                 self.pos += 1;
                 Some(BinOp::Rem)
+            }
+            Some(TokenKind::AmpEq) => {
+                self.pos += 1;
+                Some(BinOp::BitAnd)
+            }
+            Some(TokenKind::PipeEq) => {
+                self.pos += 1;
+                Some(BinOp::BitOr)
+            }
+            Some(TokenKind::CaretEq) => {
+                self.pos += 1;
+                Some(BinOp::BitXor)
+            }
+            Some(TokenKind::ShlEq) => {
+                self.pos += 1;
+                Some(BinOp::Shl)
+            }
+            Some(TokenKind::Gt)
+                if self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|next| {
+                        matches!(next.kind, TokenKind::Ge)
+                            && self.tokens[self.pos].span.source_id() == next.span.source_id()
+                            && self.tokens[self.pos].span.end() == next.span.start()
+                    }) =>
+            {
+                self.pos += 2;
+                Some(BinOp::Shr)
             }
             _ => {
                 return Err(self.error(
@@ -1315,13 +1361,30 @@ impl<'t> Parser<'t, '_> {
             Some(TokenKind::Le) => Some((BinOp::Le, 3)),
             Some(TokenKind::Gt) => Some((BinOp::Gt, 3)),
             Some(TokenKind::Ge) => Some((BinOp::Ge, 3)),
-            Some(TokenKind::Plus) => Some((BinOp::Add, 4)),
-            Some(TokenKind::Minus) => Some((BinOp::Sub, 4)),
-            Some(TokenKind::Star) => Some((BinOp::Mul, 5)),
-            Some(TokenKind::Slash) => Some((BinOp::Div, 5)),
-            Some(TokenKind::Percent) => Some((BinOp::Rem, 5)),
+            Some(TokenKind::Pipe) => Some((BinOp::BitOr, 4)),
+            Some(TokenKind::Caret) => Some((BinOp::BitXor, 5)),
+            Some(TokenKind::Amp) => Some((BinOp::BitAnd, 6)),
+            Some(TokenKind::Shl) => Some((BinOp::Shl, 7)),
+            Some(TokenKind::Plus) => Some((BinOp::Add, 8)),
+            Some(TokenKind::Minus) => Some((BinOp::Sub, 8)),
+            Some(TokenKind::Star) => Some((BinOp::Mul, 9)),
+            Some(TokenKind::Slash) => Some((BinOp::Div, 9)),
+            Some(TokenKind::Percent) => Some((BinOp::Rem, 9)),
             _ => None,
         }
+    }
+
+    fn peek_binary_op(&self) -> Option<(BinOp, u8, usize)> {
+        if let (Some(a), Some(b)) = (self.tokens.get(self.pos), self.tokens.get(self.pos + 1)) {
+            if matches!(a.kind, TokenKind::Gt)
+                && matches!(b.kind, TokenKind::Gt)
+                && a.span.source_id() == b.span.source_id()
+                && a.span.end() == b.span.start()
+            {
+                return Some((BinOp::Shr, 7, 2));
+            }
+        }
+        Self::binary_op_prec(self.peek_kind()).map(|(op, prec)| (op, prec, 1))
     }
 
     /// Expression := Binary(prec >= 1)
@@ -1344,7 +1407,7 @@ impl<'t> Parser<'t, '_> {
 
     fn parse_binary_prec_inner(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
         let left = self.parse_unary()?;
-        if Self::binary_op_prec(self.peek_kind()).is_some_and(|(_, prec)| prec >= min_prec) {
+        if self.peek_binary_op().is_some_and(|(_, prec, _)| prec >= min_prec) {
             return self.parse_binary_tail(left, min_prec);
         }
         Ok(left)
@@ -1353,13 +1416,13 @@ impl<'t> Parser<'t, '_> {
     #[inline(never)]
     fn parse_binary_tail(&mut self, mut left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
         let mut chain_length = 0usize;
-        while let Some((op, prec)) = Self::binary_op_prec(self.peek_kind()) {
+        while let Some((op, prec, token_count)) = self.peek_binary_op() {
             if prec < min_prec {
                 break;
             }
             chain_length += 1;
             self.check_chain(chain_length)?;
-            self.pos += 1;
+            self.pos += token_count;
             // Continuation may start on the next line only after an operator.
             self.skip_newlines()?;
             let right = self.parse_binary_prec(prec + 1)?;
@@ -1376,10 +1439,13 @@ impl<'t> Parser<'t, '_> {
         Ok(left)
     }
 
-    /// Unary := (`-` | `!`) Unary | Postfix
+    /// Unary := (`-` | `!` | `~`) Unary | Postfix
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {
         self.observe()?;
-        if matches!(self.peek_kind(), Some(TokenKind::Bang | TokenKind::Minus)) {
+        if matches!(
+            self.peek_kind(),
+            Some(TokenKind::Bang | TokenKind::Minus | TokenKind::Tilde)
+        ) {
             return self.parse_unary_op();
         }
         self.parse_postfix()
@@ -1405,6 +1471,18 @@ impl<'t> Parser<'t, '_> {
                 span: start.cover(expr.span).unwrap_or(start),
                 kind: ExprKind::Unary {
                     op: UnOp::Not,
+                    expr: Box::new(expr),
+                },
+            });
+        }
+        if matches!(self.peek_kind(), Some(TokenKind::Tilde)) {
+            let start = self.next().unwrap().span;
+            self.skip_newlines()?;
+            let expr = self.parse_unary()?;
+            return Ok(Expr {
+                span: start.cover(expr.span).unwrap_or(start),
+                kind: ExprKind::Unary {
+                    op: UnOp::BitNot,
                     expr: Box::new(expr),
                 },
             });
