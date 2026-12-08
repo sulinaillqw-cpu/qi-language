@@ -279,6 +279,9 @@ pub enum MatchPattern {
         variant_span: Span,
         bindings: Option<Vec<(String, Span)>>,
     },
+    Int(i64),
+    Str(String),
+    Bool(bool),
     Wildcard,
 }
 
@@ -360,10 +363,12 @@ pub enum ExprKind {
     /// Monomorphized flat map literal lowered iteratively in semantic analysis.
     MapInit(Box<MapInitExpr>),
     /// Named arguments retain their source evaluation order.
+    /// Optional `..base` struct update fills omitted fields from `base` (evaluated once).
     StructConstruct {
         name: String,
         name_span: Span,
         fields: Vec<(String, Span, Expr)>,
+        base: Option<Box<Expr>>,
     },
     FieldRead {
         value: Box<Expr>,

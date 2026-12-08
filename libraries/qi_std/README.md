@@ -1,6 +1,6 @@
 # qi_std 0.1.0
 
-这是可通过本地 path 依赖导入的 Qi 源码库（同时也内嵌于 `qi_host_sdk` 自动按 `import qi_std.*` 挂载）。公开入口在 `src/lib.qi`，集合实现位于 `src/list.qi`，文本实现位于 `src/text.qi`，企业业务规则核心模块位于 `src/decimal.qi`、`src/pattern.qi`、`src/datetime.qi`、`src/net.qi` 与 `src/json.qi`。库源码使用普通 Typed profile。
+这是可通过本地 path 依赖导入的 Qi 源码库（同时也内嵌于 `qi_host_sdk` 自动按 `import qi_std.*` 挂载）。公开入口在 `src/lib.qi`，集合实现位于 `src/list.qi`，文本实现位于 `src/text.qi`，企业业务规则核心模块位于 `src/decimal.qi`、`src/pattern.qi`、`src/datetime.qi`、`src/net.qi`、`src/json.qi`、`src/codec.qi` 与 `src/hash.qi`。库源码使用普通 Typed profile。
 
 ## 企业规则核心模块
 
@@ -8,7 +8,9 @@
 - **`qi_std.pattern`**：基于 Thompson NFA 状态集合模拟的线性时间防 ReDoS 正则匹配（`O(|states| * |text|)` 最坏复杂度），支持字面量、`.`、`\d/\w/\s`、`[...]`/`[^...]`、`(...)`、非捕获组 `(?:...)`、内联大小写开关 `(?i)` / `(?-i)` / `(?i:...)` / `(?-i:...)`、`|`、`^`/`$`、`*`/`+`/`?`/`{m,n}`，以及 `compile_icase` / `matches_icase` / `full_matches_icase` / `prepare` / `compile_set` 编译态复用。
 - **`qi_std.datetime`**：无隐式系统时钟依赖的纯逻辑 UTC / 固定偏移日期时间与历法运算，支持 RFC3339 解析/格式化、闰年/平年校验、工作日/节假日推算及运维变更窗口判定。
 - **`qi_std.net`**：零 DNS / 零网络副作用的纯逻辑 URL / IPv4 / CIDR / SSRF 防护模块，提供 `parse_url`（识别 `userinfo@`、IPv6 `[...]`、控制字符/反斜杠拒绝）、`parse_ipv4`、`parse_ipv4_lenient`（覆盖十进制/十六进制 `0x7f000001`/八进制/短形式 `127.1` SSRF 混淆）、`is_private_or_loopback_ipv4`、`ipv4_in_cidr`（精确 `/0..=/32` 位前缀匹配）与 `is_blocked_egress_host`。
-- **`qi_std.json`**：纯 Qi 确定性有界 RFC 8259 JSON 解析与路径查询模块（扁平 Arena `JsonDoc`，零递归类型与零 `unsafe`），内置深度/节点数/长度上限、严格拒绝重复对象键防走私、UTF-16 代理对解码、点路径提取（`get_path` / `path_string_or` / `path_int_or` / `path_float_or` / `path_bool_or`）及紧凑序列化（`escape_string` / `stringify`）。适合规则侧结构化检查几 KB 级的 Agent/Webhook JSON 载荷；大规模强类型载荷仍优先通过宿主 `qi_host_sdk` 直接解码。
+- **`qi_std.json`**：纯 Qi 确定性有界 RFC 8259 JSON 解析、路径查询与安全构造 Builder 模块（扁平 Arena `JsonDoc`，零递归类型与零 `unsafe`），内置深度/节点数/长度上限、严格拒绝重复对象键防走私、UTF-16 代理对解码、点路径提取（`get_path` / `path_string_or` / `path_int_or` / `path_float_or` / `path_bool_or`）、紧凑序列化（`escape_string` / `stringify`）以及防注入结构化构造 API（`JsonField` / `field` / `json_null` / `json_bool` / `json_int` / `json_float` / `json_string` / `json_array` / `json_object`）。适合规则侧结构化检查几 KB 级的 Agent/Webhook JSON 载荷；大规模强类型载荷仍优先通过宿主 `qi_host_sdk` 直接解码。
+- **`qi_std.codec`**：纯 Qi 零 `unsafe` 字节与文本编解码模块，覆盖严格 RFC 3629 UTF-8（拒收过长编码与代理对）、RFC 4648 Hex（`hex_encode`/`hex_decode`/`is_valid_hex`）、标准 Base64（`base64_encode`/`base64_decode`，校验规范尾比特）、JWT/JWS 兼容 Base64URL（`base64url_encode`/`base64url_decode`）与 RFC 3986 URL 百分号编解码（`url_encode`/`url_decode`）。
+- **`qi_std.hash`**：纯 Qi 零 `unsafe` 确定性密码学摘要与签名验签模块，提供 NIST FIPS 180-4 `sha256`/`sha256_bytes`、RFC 2104 / RFC 4231 `hmac_sha256`/`hmac_sha256_bytes`（支持超 64 字节密钥预哈希）、防时序侧信道 `constant_time_eq` 以及高速非密码学分片哈希 `fnv1a_32`。
 
 消费者的 qi.toml 可写成下面的形式。路径相对消费者的项目目录解析。
 

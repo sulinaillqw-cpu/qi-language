@@ -119,9 +119,12 @@ fn collect_free_expression(
                 collect_free_expression(argument, bound, free, observe)?;
             }
         }
-        ExprKind::StructConstruct { fields, .. } => {
+        ExprKind::StructConstruct { fields, base, .. } => {
             for (_, _, value) in fields {
                 collect_free_expression(value, bound, free, observe)?;
+            }
+            if let Some(base_expr) = base {
+                collect_free_expression(base_expr, bound, free, observe)?;
             }
         }
         ExprKind::EnumConstruct { payloads, .. } => {

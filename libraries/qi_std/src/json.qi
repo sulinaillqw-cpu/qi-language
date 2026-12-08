@@ -966,3 +966,72 @@ fun stringify_rec(doc: JsonDoc, node_id: Int, depth: Int) -> String {
 fun stringify(doc: JsonDoc) -> String {
     return stringify_rec(doc, doc.root, 0)
 }
+
+/// A named key + pre-encoded RFC 8259 JSON value pair for safe `json_object` construction.
+struct JsonField {
+    key: String
+    raw_json: String
+}
+
+/// Constructs a `JsonField` pairing an unescaped `key` with an encoded JSON value string.
+fun field(key: String, raw_json: String) -> JsonField {
+    return JsonField(key: key, raw_json: raw_json)
+}
+
+/// Returns the JSON literal `"null"`.
+fun json_null() -> String {
+    return "null"
+}
+
+/// Encodes a `Bool` as `"true"` or `"false"`.
+fun json_bool(value: Bool) -> String {
+    if value {
+        return "true"
+    }
+    return "false"
+}
+
+/// Encodes an `Int` as a JSON integer literal.
+fun json_int(value: Int) -> String {
+    return int_to_string(value)
+}
+
+/// Encodes a finite `Float` as a JSON number literal.
+fun json_float(value: Float) -> String {
+    return float_to_string(value)
+}
+
+/// Encodes an arbitrary UTF-8 `String` as an escaped RFC 8259 JSON string literal.
+fun json_string(value: String) -> String {
+    return escape_string(value)
+}
+
+/// Encodes a list of already-encoded JSON item strings as a compact JSON array `[...]`.
+fun json_array(items: List<String>) -> String {
+    let out = "["
+    let n = list_length(items)
+    for i in 0..n {
+        if i > 0 {
+            out += ","
+        }
+        out += items[i]
+    }
+    out += "]"
+    return out
+}
+
+/// Encodes a list of `JsonField` entries as a compact RFC 8259 JSON object `{...}`,
+/// automatically escaping every key.
+fun json_object(fields: List<JsonField>) -> String {
+    let out = "{"
+    let n = list_length(fields)
+    for i in 0..n {
+        if i > 0 {
+            out += ","
+        }
+        let item = fields[i]
+        out += escape_string(item.key) + ":" + item.raw_json
+    }
+    out += "}"
+    return out
+}

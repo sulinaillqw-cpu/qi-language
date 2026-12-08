@@ -434,6 +434,49 @@ function activate(context) {
             },
         }));
     }
+    if (typeof vscode.languages.registerCodeActionsProvider === "function") {
+        context.subscriptions.push(vscode.languages.registerCodeActionsProvider(selector, {
+            provideCodeActions(document, range, actionContext, token) {
+                return withClient(async (active) => {
+                    const diagnostics = (actionContext?.diagnostics ?? []).map((d) => ({
+                        range: {
+                            start: { line: d.range.start.line, character: d.range.start.character },
+                            end: { line: d.range.end.line, character: d.range.end.character },
+                        },
+                        message: d.message,
+                        code: d.code,
+                        source: d.source,
+                    }));
+                    const result = await active.request("textDocument/codeAction", {
+                        textDocument: { uri: document.uri.toString() },
+                        range: {
+                            start: { line: range.start.line, character: range.start.character },
+                            end: { line: range.end.line, character: range.end.character },
+                        },
+                        context: { diagnostics },
+                    }, token);
+                    if (!Array.isArray(result)) return [];
+                    return result.map((item) => {
+                        const action = typeof vscode.CodeAction === "function"
+                            ? new vscode.CodeAction(item.title, vscode.CodeActionKind?.QuickFix)
+                            : { title: item.title, kind: item.kind };
+                        action.isPreferred = Boolean(item.isPreferred);
+                        if (item.edit?.changes && typeof vscode.WorkspaceEdit === "function") {
+                            const wsEdit = new vscode.WorkspaceEdit();
+                            for (const [uriStr, edits] of Object.entries(item.edit.changes)) {
+                                wsEdit.set(
+                                    vscode.Uri.parse(uriStr),
+                                    edits.map((e) => new vscode.TextEdit(toRange(e.range), e.newText)),
+                                );
+                            }
+                            action.edit = wsEdit;
+                        }
+                        return action;
+                    });
+                });
+            },
+        }));
+    }
     restart();
 }
 

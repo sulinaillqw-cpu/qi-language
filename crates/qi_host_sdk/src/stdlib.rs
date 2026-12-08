@@ -10,6 +10,8 @@ pub const QI_STD_PATTERN_QI: &str = include_str!("../../../libraries/qi_std/src/
 pub const QI_STD_DATETIME_QI: &str = include_str!("../../../libraries/qi_std/src/datetime.qi");
 pub const QI_STD_NET_QI: &str = include_str!("../../../libraries/qi_std/src/net.qi");
 pub const QI_STD_JSON_QI: &str = include_str!("../../../libraries/qi_std/src/json.qi");
+pub const QI_STD_CODEC_QI: &str = include_str!("../../../libraries/qi_std/src/codec.qi");
+pub const QI_STD_HASH_QI: &str = include_str!("../../../libraries/qi_std/src/hash.qi");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StdAttachmentMode {
@@ -32,6 +34,8 @@ fn module_source(module_name: &str) -> Option<(&'static str, &'static str)> {
         "datetime" => Some(("deps/qi_std/src/datetime.qi", QI_STD_DATETIME_QI)),
         "net" => Some(("deps/qi_std/src/net.qi", QI_STD_NET_QI)),
         "json" => Some(("deps/qi_std/src/json.qi", QI_STD_JSON_QI)),
+        "codec" => Some(("deps/qi_std/src/codec.qi", QI_STD_CODEC_QI)),
+        "hash" => Some(("deps/qi_std/src/hash.qi", QI_STD_HASH_QI)),
         _ => None,
     }
 }
@@ -52,7 +56,8 @@ pub fn attach_qi_std(files: &[QiSourceFile], mode: StdAttachmentMode) -> Vec<QiS
         StdAttachmentMode::None => {}
         StdAttachmentMode::All => {
             for name in [
-                "lib", "list", "text", "decimal", "pattern", "datetime", "net", "json",
+                "lib", "list", "text", "decimal", "pattern", "datetime", "net", "json", "codec",
+                "hash",
             ] {
                 needed.insert(name.to_owned());
             }
@@ -72,6 +77,9 @@ pub fn attach_qi_std(files: &[QiSourceFile], mode: StdAttachmentMode) -> Vec<QiS
                                 }
                                 if sub == "net" || sub == "json" {
                                     needed.insert("text".to_owned());
+                                }
+                                if sub == "hash" {
+                                    needed.insert("codec".to_owned());
                                 }
                             }
                         }

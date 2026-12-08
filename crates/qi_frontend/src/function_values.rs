@@ -1,6 +1,6 @@
 //! Structural function signatures and immutable, program-owned function values.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub(super) fn signature_key(ty: &TypeName) -> String {
     format!("$qi$signature${}", generics::type_key(ty))
@@ -314,6 +314,21 @@ impl Analyzer<'_, '_> {
         args: &[Expr],
         span: Span,
     ) -> Result<TypedExpr, SemanticError> {
+        // Fast path for immediately-invoked zero-arg closures (such as desugared
+        // `match` expressions): call the synthesized helper directly so scalar-only
+        // programs do not allocate a closure object or require a function schema.
+        if args.is_empty() {
+            if let ExprKind::Closure {
+                params,
+                declared_return: None,
+                body,
+            } = &callee.kind
+            {
+                if params.is_empty() {
+                    return self.type_direct_iife(context, callee.span, body, span);
+                }
+            }
+        }
         let callee = self.type_expr(context, callee)?;
         let Type::Function(ty) = &callee.ty else {
             return Err(semantic(
@@ -500,5 +515,93 @@ impl Analyzer<'_, '_> {
                 captures,
             },
         })
+    }
+
+    fn type_direct_iife(
+        &mut self,
+        context: &FnContext,
+        closure_span: Span,
+        body: &Block,
+        call_span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let mut free = BTreeSet::new();
+        let bound = HashSet::new();
+        closures::collect_free_block(body, &bound, &mut free, self.observe)?;
+        let mut nested = FnContext {
+            module: context.module,
+            params: Vec::new(),
+            capture_definitions: HashMap::new(),
+            locals: Vec::new(),
+            next_local: 0,
+            scopes: vec![HashMap::new()],
+            return_type: None,
+            loop_depth: 0,
+        };
+        let mut captures = Vec::new();
+        for name in free {
+            self.observe()?;
+            let Some((binding, ty)) = self.lookup(context, &name) else {
+                continue;
+            };
+            let value = match binding {
+                Binding::Param(id) => TypedExpr::parameter(closure_span, id, ty.clone()),
+                Binding::Local(id) | Binding::Pattern(id) => {
+                    TypedExpr::local(closure_span, id, ty.clone())
+                }
+            };
+            let id = ParameterId::new(nested.params.len() as u32);
+            if self.definitions.is_some() {
+                nested
+                    .capture_definitions
+                    .insert(id, Self::binding_definition(context, binding));
+            }
+            nested
+                .params
+                .push(TypedParameter::new(id, &name, closure_span, ty.clone()));
+            nested.scopes[0].insert(name, (Binding::Param(id), ty));
+            captures.push(value);
+        }
+        let slot = self.comparison_helpers.len();
+        let target = checked_function_id(
+            self.signatures
+                .len()
+                .checked_add(slot)
+                .ok_or_else(|| function_id_limit_error(closure_span))?,
+            closure_span,
+        )?;
+        self.comparison_helpers.push(TypedFunction::new(
+            target,
+            context.module,
+            format!("$qi$iife${}", target.raw()),
+            closure_span,
+            Vec::new(),
+            Type::Unit,
+            Vec::new(),
+        ));
+        let statements = self.type_stmts(&mut nested, &body.stmts)?;
+        let return_type = nested.return_type.unwrap_or(Type::Unit);
+        if return_type != Type::Unit && !block_returns(&body.stmts) {
+            return Err(semantic(
+                "QI4108",
+                "every reachable match arm must produce a value",
+                body.span,
+            ));
+        }
+        self.comparison_helpers[slot] = TypedFunction::with_locals(
+            target,
+            context.module,
+            format!("$qi$iife${}", target.raw()),
+            closure_span,
+            nested.params,
+            nested.locals,
+            return_type.clone(),
+            statements,
+        );
+        Ok(TypedExpr::call_with_type(
+            call_span,
+            return_type,
+            CallTarget::Function(target),
+            captures,
+        ))
     }
 }

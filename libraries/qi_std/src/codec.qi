@@ -1,0 +1,473 @@
+module codec
+
+// Pure, deterministic, zero-unsafe UTF-8, Hex, Base64, Base64URL, and URL
+// percent-encoding codecs for Qi enterprise policies, JWT/webhook verification,
+// and audit payloads.
+//
+// Standards compliance:
+// - UTF-8: RFC 3629 (rejects overlong sequences, UTF-16 surrogates, > U+10FFFF).
+// - Hex / Base64 / Base64URL: RFC 4648 (strict canonical trailing-bit validation).
+// - URL percent-encoding: RFC 3986 unreserved set (A-Z a-z 0-9 - _ . ~).
+
+/// Result of decoding encoded bytes or text into a validated UTF-8 String.
+enum CodecResult {
+    Ok(String)
+    Err(String)
+}
+
+/// Result of decoding an encoded string into raw byte values (`0..=255`).
+enum BytesResult {
+    Ok(List<Int>)
+    Err(String)
+}
+
+fun hex_digit_lower(nibble: Int) -> String {
+    if nibble < 10 {
+        return string_from_char(48 + nibble)
+    }
+    return string_from_char(87 + nibble)
+}
+
+fun hex_digit_upper(nibble: Int) -> String {
+    if nibble < 10 {
+        return string_from_char(48 + nibble)
+    }
+    return string_from_char(55 + nibble)
+}
+
+fun hex_value(ch: Int) -> Int {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48
+    }
+    if ch >= 97 && ch <= 102 {
+        return ch - 87
+    }
+    if ch >= 65 && ch <= 70 {
+        return ch - 55
+    }
+    return -1
+}
+
+/// Encodes a Qi UTF-8 `String` into its exact RFC 3629 UTF-8 byte sequence (`0..=255`).
+fun utf8_encode_bytes(text: String) -> List<Int> {
+    let n = string_length(text)
+    let out = List<Int>()
+    for i in 0..n {
+        let cp = string_char_at(text, i)
+        if cp < 128 {
+            out = list_append(out, cp)
+        } else if cp < 2048 {
+            out = list_append(out, 192 + (cp / 64))
+            out = list_append(out, 128 + (cp % 64))
+        } else if cp < 65536 {
+            out = list_append(out, 224 + (cp / 4096))
+            out = list_append(out, 128 + ((cp / 64) % 64))
+            out = list_append(out, 128 + (cp % 64))
+        } else {
+            out = list_append(out, 240 + (cp / 262144))
+            out = list_append(out, 128 + ((cp / 4096) % 64))
+            out = list_append(out, 128 + ((cp / 64) % 64))
+            out = list_append(out, 128 + (cp % 64))
+        }
+    }
+    return out
+}
+
+fun is_cont_byte(b: Int) -> Bool {
+    return b >= 128 && b <= 191
+}
+
+/// Decodes raw UTF-8 bytes (`0..=255`) into a `String`, rejecting invalid,
+/// truncated, overlong, or surrogate byte sequences.
+fun utf8_decode_bytes(bytes: List<Int>) -> CodecResult {
+    let n = list_length(bytes)
+    let i = 0
+    let out = ""
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0 || b0 > 255 {
+            return CodecResult::Err("byte value out of range 0..=255")
+        }
+        if b0 < 128 {
+            out += string_from_char(b0)
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= n {
+                return CodecResult::Err("truncated 2-byte UTF-8 sequence")
+            }
+            let b1 = bytes[i + 1]
+            if !is_cont_byte(b1) {
+                return CodecResult::Err("invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 192) * 64 + (b1 - 128)
+            out += string_from_char(cp)
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= n {
+                return CodecResult::Err("truncated 3-byte UTF-8 sequence")
+            }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            if !is_cont_byte(b1) || !is_cont_byte(b2) {
+                return CodecResult::Err("invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                return CodecResult::Err("overlong or surrogate UTF-8 sequence")
+            }
+            out += string_from_char(cp)
+            i += 3
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= n {
+                return CodecResult::Err("truncated 4-byte UTF-8 sequence")
+            }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            let b3 = bytes[i + 3]
+            if !is_cont_byte(b1) || !is_cont_byte(b2) || !is_cont_byte(b3) {
+                return CodecResult::Err("invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            if cp < 65536 || cp > 1114111 {
+                return CodecResult::Err("overlong or out-of-range UTF-8 sequence")
+            }
+            out += string_from_char(cp)
+            i += 4
+        } else {
+            return CodecResult::Err("invalid UTF-8 leading byte")
+        }
+    }
+    return CodecResult::Ok(out)
+}
+
+/// Encodes a byte list (`0..=255`) into a lowercase hexadecimal string.
+fun hex_encode_bytes(bytes: List<Int>) -> String {
+    let n = list_length(bytes)
+    let out = ""
+    for i in 0..n {
+        let b = bytes[i] % 256
+        if b < 0 {
+            b += 256
+        }
+        out += hex_digit_lower(b / 16) + hex_digit_lower(b % 16)
+    }
+    return out
+}
+
+/// Encodes a UTF-8 `String` into a lowercase hexadecimal string.
+fun hex_encode(text: String) -> String {
+    return hex_encode_bytes(utf8_encode_bytes(text))
+}
+
+/// Decodes a hexadecimal string (uppercase or lowercase) into raw bytes (`0..=255`).
+fun hex_decode_bytes(hex: String) -> BytesResult {
+    let n = string_length(hex)
+    if n % 2 != 0 {
+        return BytesResult::Err("hex input length must be even")
+    }
+    let out = List<Int>()
+    let i = 0
+    while i < n {
+        let hi = hex_value(string_char_at(hex, i))
+        let lo = hex_value(string_char_at(hex, i + 1))
+        if hi < 0 || lo < 0 {
+            return BytesResult::Err("invalid hexadecimal character")
+        }
+        out = list_append(out, hi * 16 + lo)
+        i += 2
+    }
+    return BytesResult::Ok(out)
+}
+
+/// Decodes a hexadecimal string into a validated UTF-8 `String`.
+fun hex_decode(hex: String) -> CodecResult {
+    match hex_decode_bytes(hex) {
+        BytesResult::Ok(bytes) => { return utf8_decode_bytes(bytes) }
+        BytesResult::Err(msg) => { return CodecResult::Err(msg) }
+    }
+}
+
+/// Returns `true` if `hex` is a valid even-length hexadecimal string.
+fun is_valid_hex(hex: String) -> Bool {
+    let n = string_length(hex)
+    if n % 2 != 0 {
+        return false
+    }
+    for i in 0..n {
+        if hex_value(string_char_at(hex, i)) < 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fun b64_char(idx: Int, url_safe: Bool) -> String {
+    if idx < 26 {
+        return string_from_char(65 + idx)
+    }
+    if idx < 52 {
+        return string_from_char(97 + idx - 26)
+    }
+    if idx < 62 {
+        return string_from_char(48 + idx - 52)
+    }
+    if idx == 62 {
+        if url_safe {
+            return "-"
+        }
+        return "+"
+    }
+    if url_safe {
+        return "_"
+    }
+    return "/"
+}
+
+fun b64_value(ch: Int, url_safe: Bool) -> Int {
+    if ch >= 65 && ch <= 90 {
+        return ch - 65
+    }
+    if ch >= 97 && ch <= 122 {
+        return ch - 71
+    }
+    if ch >= 48 && ch <= 57 {
+        return ch + 4
+    }
+    if url_safe {
+        if ch == 45 {
+            return 62
+        }
+        if ch == 95 {
+            return 63
+        }
+    } else {
+        if ch == 43 {
+            return 62
+        }
+        if ch == 47 {
+            return 63
+        }
+    }
+    return -1
+}
+
+fun b64_encode_impl(bytes: List<Int>, url_safe: Bool, padded: Bool) -> String {
+    let n = list_length(bytes)
+    let out = ""
+    let i = 0
+    while i + 2 < n {
+        let b0 = bytes[i] % 256
+        let b1 = bytes[i + 1] % 256
+        let b2 = bytes[i + 2] % 256
+        let triple = b0 * 65536 + b1 * 256 + b2
+        out += b64_char(triple / 262144, url_safe) +
+            b64_char((triple / 4096) % 64, url_safe) +
+            b64_char((triple / 64) % 64, url_safe) +
+            b64_char(triple % 64, url_safe)
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let b0 = bytes[i] % 256
+        out += b64_char(b0 / 4, url_safe) + b64_char((b0 % 4) * 16, url_safe)
+        if padded {
+            out += "=="
+        }
+    } else if rem == 2 {
+        let b0 = bytes[i] % 256
+        let b1 = bytes[i + 1] % 256
+        let pair = b0 * 256 + b1
+        out += b64_char(pair / 1024, url_safe) +
+            b64_char((pair / 16) % 64, url_safe) +
+            b64_char((pair % 16) * 4, url_safe)
+        if padded {
+            out += "="
+        }
+    }
+    return out
+}
+
+fun b64_decode_impl(encoded: String, url_safe: Bool, require_padding: Bool) -> BytesResult {
+    let n = string_length(encoded)
+    if n == 0 {
+        return BytesResult::Ok(List<Int>())
+    }
+    if require_padding && n % 4 != 0 {
+        return BytesResult::Err("base64 input length must be a multiple of 4")
+    }
+    // Strip optional trailing `=` padding (up to 2 chars) while validating length rules.
+    let pad = 0
+    if n >= 1 && string_char_at(encoded, n - 1) == 61 {
+        pad += 1
+        if n >= 2 && string_char_at(encoded, n - 2) == 61 {
+            pad += 1
+        }
+    }
+    if pad > 0 && n % 4 != 0 {
+        return BytesResult::Err("padded base64 input length must be a multiple of 4")
+    }
+    let effective = n - pad
+    let tail = effective % 4
+    if tail == 1 {
+        return BytesResult::Err("invalid base64 length")
+    }
+    if pad == 1 && tail != 3 {
+        return BytesResult::Err("invalid base64 padding")
+    }
+    if pad == 2 && tail != 2 {
+        return BytesResult::Err("invalid base64 padding")
+    }
+
+    let out = List<Int>()
+    let full = effective - tail
+    let i = 0
+    while i < full {
+        let c0 = b64_value(string_char_at(encoded, i), url_safe)
+        let c1 = b64_value(string_char_at(encoded, i + 1), url_safe)
+        let c2 = b64_value(string_char_at(encoded, i + 2), url_safe)
+        let c3 = b64_value(string_char_at(encoded, i + 3), url_safe)
+        if c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 {
+            return BytesResult::Err("invalid base64 character")
+        }
+        let triple = c0 * 262144 + c1 * 4096 + c2 * 64 + c3
+        out = list_append(out, triple / 65536)
+        out = list_append(out, (triple / 256) % 256)
+        out = list_append(out, triple % 256)
+        i += 4
+    }
+
+    if tail == 2 {
+        let c0 = b64_value(string_char_at(encoded, full), url_safe)
+        let c1 = b64_value(string_char_at(encoded, full + 1), url_safe)
+        if c0 < 0 || c1 < 0 {
+            return BytesResult::Err("invalid base64 character")
+        }
+        if c1 % 16 != 0 {
+            return BytesResult::Err("non-canonical trailing base64 bits")
+        }
+        out = list_append(out, c0 * 4 + (c1 / 16))
+    } else if tail == 3 {
+        let c0 = b64_value(string_char_at(encoded, full), url_safe)
+        let c1 = b64_value(string_char_at(encoded, full + 1), url_safe)
+        let c2 = b64_value(string_char_at(encoded, full + 2), url_safe)
+        if c0 < 0 || c1 < 0 || c2 < 0 {
+            return BytesResult::Err("invalid base64 character")
+        }
+        if c2 % 4 != 0 {
+            return BytesResult::Err("non-canonical trailing base64 bits")
+        }
+        let pair = c0 * 1024 + c1 * 16 + (c2 / 4)
+        out = list_append(out, pair / 256)
+        out = list_append(out, pair % 256)
+    }
+    return BytesResult::Ok(out)
+}
+
+/// Encodes raw bytes (`0..=255`) using standard RFC 4648 Base64 (`+`, `/`, `=`).
+fun base64_encode_bytes(bytes: List<Int>) -> String {
+    return b64_encode_impl(bytes, false, true)
+}
+
+/// Encodes a UTF-8 `String` using standard RFC 4648 Base64 (`+`, `/`, `=`).
+fun base64_encode(text: String) -> String {
+    return base64_encode_bytes(utf8_encode_bytes(text))
+}
+
+/// Decodes a standard RFC 4648 Base64 string into raw bytes (`0..=255`).
+fun base64_decode_bytes(encoded: String) -> BytesResult {
+    return b64_decode_impl(encoded, false, true)
+}
+
+/// Decodes a standard RFC 4648 Base64 string into a validated UTF-8 `String`.
+fun base64_decode(encoded: String) -> CodecResult {
+    match base64_decode_bytes(encoded) {
+        BytesResult::Ok(bytes) => { return utf8_decode_bytes(bytes) }
+        BytesResult::Err(msg) => { return CodecResult::Err(msg) }
+    }
+}
+
+/// Encodes raw bytes (`0..=255`) using unpadded RFC 4648 Base64URL (`-`, `_`),
+/// compatible with JWT/JWS headers and payloads.
+fun base64url_encode_bytes(bytes: List<Int>) -> String {
+    return b64_encode_impl(bytes, true, false)
+}
+
+/// Encodes a UTF-8 `String` using unpadded RFC 4648 Base64URL (`-`, `_`).
+fun base64url_encode(text: String) -> String {
+    return base64url_encode_bytes(utf8_encode_bytes(text))
+}
+
+/// Decodes an RFC 4648 Base64URL string (padded or unpadded) into raw bytes (`0..=255`).
+fun base64url_decode_bytes(encoded: String) -> BytesResult {
+    return b64_decode_impl(encoded, true, false)
+}
+
+/// Decodes an RFC 4648 Base64URL string (padded or unpadded) into a UTF-8 `String`.
+fun base64url_decode(encoded: String) -> CodecResult {
+    match base64url_decode_bytes(encoded) {
+        BytesResult::Ok(bytes) => { return utf8_decode_bytes(bytes) }
+        BytesResult::Err(msg) => { return CodecResult::Err(msg) }
+    }
+}
+
+fun is_url_unreserved(b: Int) -> Bool {
+    if b >= 65 && b <= 90 {
+        return true
+    }
+    if b >= 97 && b <= 122 {
+        return true
+    }
+    if b >= 48 && b <= 57 {
+        return true
+    }
+    return b == 45 || b == 95 || b == 46 || b == 126
+}
+
+/// Percent-encodes a UTF-8 `String` according to RFC 3986 (leaving `A-Z a-z 0-9 - _ . ~` unescaped).
+fun url_encode(text: String) -> String {
+    let bytes = utf8_encode_bytes(text)
+    let n = list_length(bytes)
+    let out = ""
+    for i in 0..n {
+        let b = bytes[i]
+        if is_url_unreserved(b) {
+            out += string_from_char(b)
+        } else {
+            out += "%" + hex_digit_upper(b / 16) + hex_digit_upper(b % 16)
+        }
+    }
+    return out
+}
+
+/// Decodes an RFC 3986 percent-encoded string into a validated UTF-8 `String`.
+fun url_decode(encoded: String) -> CodecResult {
+    let n = string_length(encoded)
+    let bytes = List<Int>()
+    let i = 0
+    while i < n {
+        let ch = string_char_at(encoded, i)
+        if ch == 37 {
+            if i + 2 >= n {
+                return CodecResult::Err("truncated percent-escape sequence")
+            }
+            let hi = hex_value(string_char_at(encoded, i + 1))
+            let lo = hex_value(string_char_at(encoded, i + 2))
+            if hi < 0 || lo < 0 {
+                return CodecResult::Err("invalid hex digit in percent-escape")
+            }
+            bytes = list_append(bytes, hi * 16 + lo)
+            i += 3
+        } else if ch < 128 {
+            bytes = list_append(bytes, ch)
+            i += 1
+        } else {
+            // Preserve valid UTF-8 characters if input already contained unescaped Unicode.
+            let extra = utf8_encode_bytes(string_from_char(ch))
+            for b in extra {
+                bytes = list_append(bytes, b)
+            }
+            i += 1
+        }
+    }
+    return utf8_decode_bytes(bytes)
+}

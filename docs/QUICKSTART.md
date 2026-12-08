@@ -4,12 +4,24 @@
 
 ---
 
-## 方式一：全新电脑直接运行 `qi`（零环境依赖，最快体验）
+## 方式一：全新电脑一键安装或直接运行 `qi`（零环境依赖，最快体验）
 
-前往 [GitHub Releases（Latest）](https://github.com/sulinaillqw-cpu/qi-language/releases/latest) 下载对应系统的预编译压缩包并解压：
-- **Windows x64**：`qi-enterprise-0.6.0-windows-x64.zip`（静态 CRT，无需 Rust、无需 VC++ 运行库）
-- **Linux x64**：`qi-enterprise-0.6.0-linux-x64.tar.gz`（`musl` 全静态主程序，无需匹配宿主机 glibc 版本）
-- **macOS arm64**：`qi-enterprise-0.6.0-macos-arm64.tar.gz`（仅依赖系统库）
+**一键安装（自动下载最新 Release 并强制校验 `SHA256SUMS.txt`）：**
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/sulinaillqw-cpu/qi-language/master/install.ps1 | iex
+```
+
+```bash
+# Linux x64 / macOS arm64
+curl -fsSL https://raw.githubusercontent.com/sulinaillqw-cpu/qi-language/master/install.sh | sh
+```
+
+也可前往 [GitHub Releases（Latest）](https://github.com/sulinaillqw-cpu/qi-language/releases/latest) 手动下载对应系统的预编译压缩包并解压：
+- **Windows x64**：`qi-enterprise-<version>-windows-x64.zip`（静态 CRT，无需 Rust、无需 VC++ 运行库）
+- **Linux x64**：`qi-enterprise-<version>-linux-x64.tar.gz`（`musl` 全静态主程序，无需匹配宿主机 glibc 版本）
+- **macOS arm64**：`qi-enterprise-<version>-macos-arm64.tar.gz`（仅依赖系统库）
 
 无需 `qi.toml` 工程配置，解压后即可运行：
 

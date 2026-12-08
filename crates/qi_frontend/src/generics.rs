@@ -874,7 +874,10 @@ impl Expander<'_> {
                 }
             }
             ExprKind::StructConstruct {
-                name_span, fields, ..
+                name_span,
+                fields,
+                base,
+                ..
             } => {
                 if let Some(origin) = origin {
                     *name_span = origin;
@@ -884,6 +887,9 @@ impl Expander<'_> {
                         *span = origin;
                     }
                     self.expression(value, substitutions, environment, origin)?;
+                }
+                if let Some(base_expr) = base {
+                    self.expression(base_expr, substitutions, environment, origin)?;
                 }
             }
             ExprKind::EnumConstruct {
@@ -1509,8 +1515,11 @@ fn needs_specialization(
                     pending.extend(args.iter().map(Visit::Expression));
                 }
                 ExprKind::ListNew { ty } => pending.push(Visit::Type(ty)),
-                ExprKind::StructConstruct { fields, .. } => {
-                    pending.extend(fields.iter().map(|(_, _, value)| Visit::Expression(value)))
+                ExprKind::StructConstruct { fields, base, .. } => {
+                    pending.extend(fields.iter().map(|(_, _, value)| Visit::Expression(value)));
+                    if let Some(base_expr) = base {
+                        pending.push(Visit::Expression(base_expr));
+                    }
                 }
                 ExprKind::EnumConstruct { payloads, .. } => {
                     pending.extend(payloads.iter().flatten().map(Visit::Expression))

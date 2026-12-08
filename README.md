@@ -20,13 +20,25 @@
 
 ## 二、全新电脑 30 秒零环境上手（Windows / Linux / macOS）
 
-前往 **[GitHub Releases（Latest）](https://github.com/sulinaillqw-cpu/qi-language/releases/latest)** 下载对应系统压缩包并解压：
+### 一键自动安装（带 `SHA256SUMS.txt` 强制校验）
 
-- **Windows x64**：`qi-enterprise-0.6.0-windows-x64.zip`（静态 CRT，无需 Rust 与 VC++ 运行库）
-- **Linux x64**：`qi-enterprise-0.6.0-linux-x64.tar.gz`（`musl` 全静态主程序，任意主流发行版解压即跑）
-- **macOS arm64**：`qi-enterprise-0.6.0-macos-arm64.tar.gz`（仅依赖系统自带基础库）
+**Windows（PowerShell）：**
+```powershell
+irm https://raw.githubusercontent.com/sulinaillqw-cpu/qi-language/master/install.ps1 | iex
+```
 
-解压后在目录内直接运行（无需任何额外依赖或 `qi.toml` 工程配置）：
+**Linux x64 / macOS arm64（POSIX `sh`）：**
+```bash
+curl -fsSL https://raw.githubusercontent.com/sulinaillqw-cpu/qi-language/master/install.sh | sh
+```
+
+也可前往 **[GitHub Releases（Latest）](https://github.com/sulinaillqw-cpu/qi-language/releases/latest)** 手动下载对应系统压缩包并解压：
+
+- **Windows x64**：`qi-enterprise-<version>-windows-x64.zip`（静态 CRT，无需 Rust 与 VC++ 运行库）
+- **Linux x64**：`qi-enterprise-<version>-linux-x64.tar.gz`（`musl` 全静态主程序，任意主流发行版解压即跑）
+- **macOS arm64**：`qi-enterprise-<version>-macos-arm64.tar.gz`（仅依赖系统自带基础库）
+
+安装或解压后直接运行（无需任何额外依赖或 `qi.toml` 工程配置）：
 
 ```bash
 # 1. 5 秒命令行即时求值 & 交互式终端 REPL
@@ -58,8 +70,8 @@
 
 | 能力模块 | 包内对应位置 | 具体作用与适用场景 |
 | --- | --- | --- |
-| **零依赖单文件 `qi` 工具链** | `bin/qi` / `bin/qi.exe` | 单文件 `check`/`run`/`fmt`、`qi eval`、`qi repl` 交互会话、`qi run --profile` 函数级指令热点剖析、`qi bench` 确定性指令回归基准、`qi playground`（含 Shadow 双跑 Diff 与热点可视化）、`qi test --filter/--metrics/--json`、`qi replay`、`qi cartridge` Ed25519 签名/验签、`qi hub serve` 多租户控制面（含实时审计与在线调用沙盒）、`qi lsp`（支持 `///` 文档注释 Hover/补全）/`qi dap` |
-| **内置标准库 `qi_std`** | 已内嵌于 `qi` 与 `libraries/qi_std/` | `decimal`（受检定点数，5 种舍入）、`pattern`（Thompson NFA 线性防 ReDoS 正则，支持 `(?i)`/`(?:...)`）、`json`（有界 RFC 8259 解析、拒收重复键与点路径提取）、`net`（URL/IPv4/CIDR/混淆 IP SSRF 防护）、`datetime`（纯逻辑 UTC/工作日/变更窗）、`text`（含 `split`/`replace_all`/`pad_left`/`pad_right`/`lines`）、`list`（含闭包 `map`/`filter`/`any`/`all`/`fold`/`flat_map`/`take_while`/`drop_while`/`slice`/`count_where`/`dedup`/`sort_int`/`sort_string`） |
+| **零依赖单文件 `qi` 工具链** | `bin/qi` / `bin/qi.exe` | 单文件 `check`/`run`/`fmt`、`qi eval`、`qi repl` 交互会话、`qi run --profile` 函数级指令热点剖析、`qi bench` 确定性指令回归基准、`qi playground`（含 Shadow 双跑 Diff 与热点可视化）、`qi test --filter/--metrics/--json/--max-instructions`、`qi replay`、`qi cartridge` Ed25519 签名/验签、`qi hub serve` 多租户控制面（含实时审计与在线调用沙盒）、`qi lsp`（支持结构体字段点号补全、`///` 文档 Hover/补全、以及 `did you mean` Quick Fix 一键修复）/`qi dap` |
+| **内置标准库 `qi_std`** | 已内嵌于 `qi` 与 `libraries/qi_std/` | `decimal`（受检定点数，5 种舍入）、`pattern`（Thompson NFA 线性防 ReDoS 正则，支持 `(?i)`/`(?:...)`）、`json`（有界 RFC 8259 解析、拒收重复键、点路径提取与安全构造 Builder API）、`codec`（RFC 3629 UTF-8 / RFC 4648 Hex / Base64 / Base64URL / RFC 3986 URL 编解码）、`hash`（纯 Qi 零 `unsafe` NIST FIPS 180-4 SHA-256、RFC 2104 HMAC-SHA256、固定时间 `constant_time_eq` 与 FNV-1a 32-bit 分片哈希）、`net`（URL/IPv4/CIDR/混淆 IP SSRF 防护）、`datetime`（纯逻辑 UTC/工作日/变更窗）、`text`（含 `split`/`replace_all`/`pad_left`/`pad_right`/`lines`）、`list`（含闭包 `map`/`filter`/`any`/`all`/`fold`/`flat_map`/`take_while`/`drop_while`/`slice`/`count_where`/`dedup`/`sort_int`/`sort_string`） |
 | **开箱即用 AI 安全策略包** | `policies/` | 6 大安全域总策略包（SQL / SSRF / DLP / Shell / Finance / CMDB，26 条黄金用例）+ 4 个可独立组合的模块化策略包（`policies/packs/`） |
 | **多语言原生 SDK** | `sdk/`、`native/`、独立 `.whl` / `.tgz` | Python (`ctypes` + `QiToolGuard` + 免 Rust 预编译 `.whl`)、Node.js/TS (`N-API` + `qi-mcp-guardrail` 预编译 `.tgz`)、Go (`cgo` 高并发网关)、C#/.NET 9 (`P/Invoke`)、Java (`JNI`) |
 | **MCP 代理与 AI 框架集成** | `examples/mcp_guardrail_proxy/`、`examples/integrations/` | 零依赖 Stdio MCP 安全护栏代理、Streamable HTTP/SSE MCP 网关、Cursor / Claude Desktop 配置模板、OpenAI / Anthropic / LangGraph 适配器 |
@@ -90,7 +102,7 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
      Release)                                                      Win  And Apple
 ```
 
-- **现代强类型语法**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`，支持受检 `%`/`%=`）、`Float`（有限 `f64`）、`Bool`、`String`（UTF-8 Unicode scalar、原始字符串 `r"..."`/`r#"..."#`、安全插值 `f"hello {name}"`）、`Unit`、名义 `struct`/`enum`、穷尽 `match`（支持 `A | B =>` 多模式合并与 `Pat if cond =>` 守卫条件）、`if let` 枚举解构（支持 `else` / `else if let` 与 `|` 多模式）、不可变结构共享 `List<T>` 与 `Map<K, V>`、字面量 `[a, b, c]` / `Map { k: v }`、列表下标 `xs[i]`、`for item in list` 直接遍历、复合赋值 `+=`/`-=`/`*=`/`/=`/`%=`、`module`/`import`、泛型单态化、一等函数值与按值捕获闭包、`///` 文档注释、编译器拼写纠错提示（`did you mean`）。
+- **现代强类型语法**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`，支持受检 `%`/`%=`）、`Float`（有限 `f64`）、`Bool`、`String`（UTF-8 Unicode scalar、原始字符串 `r"..."`/`r#"..."#`、安全插值 `f"hello {name}"`）、`Unit`、名义 `struct`/`enum`、结构体展开更新 `User(role: "admin", ..u)`、穷尽 `match` 语句与 **`match` 表达式**（支持 `enum` 与 `Int`/`String`/`Bool` 标量字面量模式、`A | B =>` 多模式合并、`Pat if cond =>` 守卫条件与单行表达式分支）、`if let` 枚举解构（支持 `else` / `else if let` 与 `|` 多模式）、不可变结构共享 `List<T>` 与 `Map<K, V>`、字面量 `[a, b, c]` / `Map { k: v }`、列表下标 `xs[i]`、`for item in list` 直接遍历、复合赋值 `+=`/`-=`/`*=`/`/=`/`%=`、`module`/`import`、泛型单态化、一等函数值与按值捕获闭包、`///` 文档注释、编译器拼写纠错提示（`did you mean`）与 LSP Quick Fix 一键替换。
 - **多租户受控治理**（[宿主 SDK](docs/host-sdk/README.md)）：`qi_host_sdk` 对输入构造、VM 执行与输出解码分阶段记账；`MultiTenantRuleRegistry` 支持 Ed25519 根信任 `keys.json` 密钥轮换与防回滚、`Arc` 原子热切、隔离预算 Shadow 双跑与一键 Promote、SIEM JSONL/Webhook 审计与 Prometheus 指标导出。
 - **跨端共享业务与安全存储**（`qi_inspection_core`）：同一份 Qi 业务源码（[apps/inspection-records/src/main.qi](apps/inspection-records/src/main.qi)）经 Rust `qi_inspection_core`（SQLite `journal_mode=DELETE`、`synchronous=FULL`、孤儿 WAL 拒开、SHA-256 冷备与 `BEGIN IMMEDIATE` 原子 v1→v2 迁移及故障回滚）接入 Windows 桌面、Android（JNI/Kotlin）与 Apple（C ABI + Swift Package）。
 
@@ -138,9 +150,23 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 ---
 
-## 七、开发者源码构建（高级）
+## 七、开发者源码构建（开源独立克隆一键构建）
 
-若需从源码自行编译（需保证相邻共享运行时目录 `../lianyi编程语言` 位于同级路径）：
+外部开源贡献者克隆本仓库后，只需运行一行跨平台引导脚本即可从仓库内自带的 SHA-256 校验快照（`_ci/shared-source/MANIFEST.json`）初始化同级共享虚拟机目录 `../lianyi编程语言`，无需任何私有仓库权限：
+
+```bash
+git clone https://github.com/sulinaillqw-cpu/qi-language.git
+cd qi-language
+
+# 1. 跨平台校验并初始化同级共享运行时快照（Windows / Linux / macOS 通用）
+python3 scripts/bootstrap-source-build.py
+
+# 2. 直接编译并测试
+cargo build --release -p qi_cli
+cargo test --workspace
+```
+
+在 Windows PowerShell 上打包全套静态 CRT 零环境发布包与运行离线企业回归门禁：
 
 ```powershell
 $env:PATH = (Join-Path $env:USERPROFILE '.cargo\bin') + ';' + $env:PATH
@@ -149,12 +175,12 @@ $env:PATH = (Join-Path $env:USERPROFILE '.cargo\bin') + ';' + $env:PATH
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
 cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --offline
 
-# 运行全套离线企业回归门禁（含 qi_std 15/15、四语言 SDK、MCP 网关、预编译 wheel 验包）
+# 运行全套离线企业回归门禁（含 qi_std 20/20、四语言 SDK、MCP 网关、预编译 wheel 验包）
 .\scripts\verify-enterprise-suite.ps1 -Offline
 
 # 打包并执行零环境裸机包验证
-python scripts\stage-release-archive.py --version 0.6.0 --target windows-x64 --package-sdks --verify-wheel
-python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-0.6.0-windows-x64.zip --target windows-x64
+python scripts\stage-release-archive.py --version 0.7.0 --target windows-x64 --package-sdks --verify-wheel
+python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-0.7.0-windows-x64.zip --target windows-x64
 ```
 
 ### 工作区目录与关键文档

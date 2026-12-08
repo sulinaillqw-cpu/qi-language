@@ -435,6 +435,7 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
     let mut filter: Option<String> = None;
     let mut show_metrics = false;
     let mut as_json = false;
+    let mut max_instructions: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -451,6 +452,30 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                 }
                 as_json = true;
                 i += 1;
+            }
+            "--max-instructions" => {
+                if max_instructions.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--max-instructions` flag".into(),
+                    ));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage(
+                        "`qi test --max-instructions` requires a positive integer".into(),
+                    )
+                })?;
+                let parsed = raw.parse::<u64>().map_err(|_| {
+                    CliError::Usage(format!(
+                        "invalid `--max-instructions` value `{raw}` (expected positive integer)"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(CliError::Usage(
+                        "`--max-instructions` must be greater than 0".into(),
+                    ));
+                }
+                max_instructions = Some(parsed);
+                i += 2;
             }
             "--filter" => {
                 if filter.is_some() {
@@ -478,6 +503,24 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                         ));
                     }
                     filter = Some(value.to_owned());
+                    i += 1;
+                } else if let Some(raw) = other.strip_prefix("--max-instructions=") {
+                    if max_instructions.is_some() {
+                        return Err(CliError::Usage(
+                            "duplicate `--max-instructions` flag".into(),
+                        ));
+                    }
+                    let parsed = raw.parse::<u64>().map_err(|_| {
+                        CliError::Usage(format!(
+                            "invalid `--max-instructions` value `{raw}` (expected positive integer)"
+                        ))
+                    })?;
+                    if parsed == 0 {
+                        return Err(CliError::Usage(
+                            "`--max-instructions` must be greater than 0".into(),
+                        ));
+                    }
+                    max_instructions = Some(parsed);
                     i += 1;
                 } else {
                     return Err(CliError::Usage(format!(
@@ -581,7 +624,10 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
             loaded.map = map;
             let analyzed = crate::analyze_loaded_project(loaded).map_err(|e| (e, 0, 0))?;
             let prepared = artifact::prepare(&analyzed).map_err(|e| (e, 0, 0))?;
-            let limits = crate::checked_limits();
+            let mut limits = crate::checked_limits();
+            limits.execution.max_instructions = max_instructions.unwrap_or(1_000_000);
+            limits.execution.deadline =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(5_000));
             match crate::execute_checked(&prepared, &limits) {
                 Ok(execution) => Ok((
                     execution.stdout,

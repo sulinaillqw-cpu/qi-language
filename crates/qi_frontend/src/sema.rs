@@ -541,6 +541,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 } => typed.extend(self.type_foreach(
                     context, *span, var, *var_span, iterable, body,
                 )?),
+                Stmt::Match {
+                    span,
+                    scrutinee,
+                    arms,
+                } => typed.extend(self.type_match_stmts(context, *span, scrutinee, arms)?),
                 other => typed.push(self.type_stmt(context, other)?),
             }
         }
@@ -554,17 +559,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
     ) -> Result<TypedStmt, SemanticError> {
         self.observe()?;
         match stmt {
-            Stmt::Match {
-                span,
-                scrutinee,
-                arms,
-            } => {
-                if arms.iter().any(|arm| arm.guard.is_some()) {
-                    self.type_guarded_match(context, *span, scrutinee, arms)
-                } else {
-                    self.type_match(context, *span, scrutinee, arms)
-                }
-            }
+            Stmt::Match { span, .. } => Err(SemanticError {
+                code: "QI4112",
+                message: "`match` reached per-statement typing un-desugared".into(),
+                span: *span,
+            }),
             Stmt::Let {
                 name,
                 name_span,
@@ -821,6 +820,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         name: &str,
         name_span: Span,
         fields: &[(String, Span, Expr)],
+        base: Option<&Expr>,
         span: Span,
     ) -> Result<TypedExpr, SemanticError> {
         self.observe()?;
@@ -834,30 +834,38 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         };
         let mut seen = vec![false; members.len()];
         let mut typed_fields = Vec::new();
-        for (name, field_span, value) in fields {
+        for (field_name, field_span, value) in fields {
             let (index, member) = members
                 .iter()
                 .enumerate()
-                .find(|(_, f)| f.name == *name)
+                .find(|(_, f)| f.name == *field_name)
                 .ok_or_else(|| {
-                    semantic("QI4101", format!("unknown field `{name}`"), *field_span)
+                    let suggestion = format_suggestion(suggest_closest(
+                        field_name,
+                        members.iter().map(|m| m.name.as_str()),
+                    ));
+                    semantic(
+                        "QI4101",
+                        format!("unknown field `{field_name}`{suggestion}"),
+                        *field_span,
+                    )
                 })?;
             if seen[index] {
                 return Err(semantic(
                     "QI4104",
-                    format!("duplicate field argument `{name}`"),
+                    format!("duplicate field argument `{field_name}`"),
                     *field_span,
                 ));
             }
             seen[index] = true;
-            self.record_field(&declaration.name, name, *field_span);
+            self.record_field(&declaration.name, field_name, *field_span);
             let typed = self.type_expr(context, value)?;
             let expected = member_type(member.ty, self.schema.as_ref().unwrap());
             if typed.ty != expected {
                 return Err(semantic(
                     "QI4102",
                     format!(
-                        "field `{name}` requires {}, found {}",
+                        "field `{field_name}` requires {}, found {}",
                         expected.name(),
                         typed.ty.name()
                     ),
@@ -869,6 +877,114 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 span: *field_span,
                 value: typed,
             });
+        }
+        if let Some(base_expr) = base {
+            let typed_base = self.type_expr(context, base_expr)?;
+            let struct_ty = Type::Named(id.clone());
+            if typed_base.ty != struct_ty {
+                let found_name = match &typed_base.ty {
+                    Type::Named(other_id) => self
+                        .schema
+                        .as_ref()
+                        .and_then(|s| s.declaration(other_id).ok())
+                        .map(|d| d.name.as_str())
+                        .unwrap_or("Named"),
+                    other => other.name(),
+                };
+                return Err(semantic(
+                    "QI4102",
+                    format!(
+                        "struct update base must be {}, found {}",
+                        declaration.name, found_name
+                    ),
+                    base_expr.span,
+                ));
+            }
+            let mut override_param_by_member: Vec<Option<(usize, Span)>> = vec![None; members.len()];
+            let mut helper_params = Vec::with_capacity(typed_fields.len() + 1);
+            let mut call_args = Vec::with_capacity(typed_fields.len() + 1);
+            for (ov_idx, tf) in typed_fields.into_iter().enumerate() {
+                override_param_by_member[tf.field] = Some((ov_idx, tf.span));
+                helper_params.push(TypedParameter::new(
+                    ParameterId::new(ov_idx as u32),
+                    format!("__ov_{}", tf.field),
+                    tf.span,
+                    tf.value.ty.clone(),
+                ));
+                call_args.push(tf.value);
+            }
+            let base_param_id = ParameterId::new(helper_params.len() as u32);
+            helper_params.push(TypedParameter::new(
+                base_param_id,
+                "__base",
+                base_expr.span,
+                struct_ty.clone(),
+            ));
+            call_args.push(typed_base);
+
+            let mut helper_fields = Vec::with_capacity(members.len());
+            for (member_idx, member) in members.iter().enumerate() {
+                let field_ty = member_type(member.ty, self.schema.as_ref().unwrap());
+                let (field_span, field_value) = match override_param_by_member[member_idx] {
+                    Some((ov_idx, fspan)) => (
+                        fspan,
+                        TypedExpr::parameter(fspan, ParameterId::new(ov_idx as u32), field_ty),
+                    ),
+                    None => (
+                        span,
+                        TypedExpr {
+                            span,
+                            ty: field_ty,
+                            kind: TypedExprKind::FieldRead {
+                                value: Box::new(TypedExpr::parameter(
+                                    span,
+                                    base_param_id,
+                                    struct_ty.clone(),
+                                )),
+                                field: member_idx,
+                                field_span: span,
+                            },
+                        },
+                    ),
+                };
+                helper_fields.push(TypedFieldInitializer {
+                    field: member_idx,
+                    span: field_span,
+                    value: field_value,
+                });
+            }
+
+            let fn_index = self
+                .signatures
+                .len()
+                .checked_add(self.comparison_helpers.len())
+                .ok_or_else(|| function_id_limit_error(span))?;
+            let fn_id = checked_function_id(fn_index, span)?;
+            self.comparison_helpers.push(TypedFunction::new(
+                fn_id,
+                context.module,
+                format!("$qi$struct_update${}", fn_id.raw()),
+                span,
+                helper_params,
+                struct_ty.clone(),
+                vec![TypedStmt::return_value(
+                    span,
+                    TypedExpr {
+                        span,
+                        ty: struct_ty.clone(),
+                        kind: TypedExprKind::StructConstruct {
+                            ty: id,
+                            fields: helper_fields,
+                        },
+                    },
+                )],
+            ));
+            return Ok(TypedExpr::call_with_type(
+                span,
+                struct_ty,
+                CallTarget::Function(fn_id),
+                call_args,
+            ));
         }
         if let Some(index) = seen.iter().position(|seen| !seen) {
             return Err(semantic(
@@ -957,20 +1073,294 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         })
     }
 
-    fn type_match(
+    fn type_match_stmts(
         &mut self,
         context: &mut FnContext,
         span: Span,
         scrutinee: &Expr,
         arms: &[MatchArm],
-    ) -> Result<TypedStmt, SemanticError> {
+    ) -> Result<Vec<TypedStmt>, SemanticError> {
         self.observe()?;
         let value = self.type_expr(context, scrutinee)?;
+        match &value.ty {
+            Type::Int | Type::String | Type::Bool => {
+                self.type_scalar_match(context, span, scrutinee.span, value, arms)
+            }
+            Type::Named(_) => {
+                let stmt = if arms.iter().any(|arm| arm.guard.is_some()) {
+                    self.type_guarded_match(context, span, scrutinee.span, value, arms)?
+                } else {
+                    self.type_match(context, span, scrutinee.span, value, arms)?
+                };
+                Ok(vec![stmt])
+            }
+            other => Err(semantic(
+                "QI4102",
+                format!(
+                    "match requires an enum, Int, String, or Bool value, found {}",
+                    other.name()
+                ),
+                scrutinee.span,
+            )),
+        }
+    }
+
+    #[inline(never)]
+    fn type_scalar_match(
+        &mut self,
+        context: &mut FnContext,
+        span: Span,
+        scrutinee_span: Span,
+        value: TypedExpr,
+        arms: &[MatchArm],
+    ) -> Result<Vec<TypedStmt>, SemanticError> {
+        self.observe()?;
+        let scrutinee_ty = value.ty.clone();
+        let mut wildcard_covered = false;
+        let mut seen_ints: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut seen_strs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_bools = [false; 2];
+        let mut active_count = 0usize;
+
+        for (arm_index, arm) in arms.iter().enumerate() {
+            let complete = match scrutinee_ty {
+                Type::Bool => wildcard_covered || (seen_bools[0] && seen_bools[1]),
+                _ => wildcard_covered,
+            };
+            if complete {
+                if arm.synthetic_fallback && arm.body.stmts.is_empty() {
+                    break;
+                }
+                return Err(semantic(
+                    "QI4104",
+                    "unreachable match arm after complete coverage",
+                    arm.span,
+                ));
+            }
+            match &arm.pattern {
+                MatchPattern::Wildcard => {
+                    if arm.guard.is_none() {
+                        let trailing_only_synthetic = arms[arm_index + 1..]
+                            .iter()
+                            .all(|a| a.synthetic_fallback && a.body.stmts.is_empty());
+                        if arm_index + 1 != arms.len() && !trailing_only_synthetic {
+                            return Err(semantic(
+                                "QI4104",
+                                "wildcard match arm must be last",
+                                arm.span,
+                            ));
+                        }
+                        wildcard_covered = true;
+                    }
+                }
+                MatchPattern::Int(v) => {
+                    if scrutinee_ty != Type::Int {
+                        return Err(semantic(
+                            "QI4102",
+                            format!("integer pattern cannot match {}", scrutinee_ty.name()),
+                            arm.span,
+                        ));
+                    }
+                    if seen_ints.contains(v) {
+                        return Err(semantic("QI4104", "duplicate match pattern", arm.span));
+                    }
+                    if arm.guard.is_none() {
+                        seen_ints.insert(*v);
+                    }
+                }
+                MatchPattern::Str(s) => {
+                    if scrutinee_ty != Type::String {
+                        return Err(semantic(
+                            "QI4102",
+                            format!("string pattern cannot match {}", scrutinee_ty.name()),
+                            arm.span,
+                        ));
+                    }
+                    if seen_strs.contains(s) {
+                        return Err(semantic("QI4104", "duplicate match pattern", arm.span));
+                    }
+                    if arm.guard.is_none() {
+                        seen_strs.insert(s.clone());
+                    }
+                }
+                MatchPattern::Bool(b) => {
+                    if scrutinee_ty != Type::Bool {
+                        return Err(semantic(
+                            "QI4102",
+                            format!("boolean pattern cannot match {}", scrutinee_ty.name()),
+                            arm.span,
+                        ));
+                    }
+                    let idx = usize::from(*b);
+                    if seen_bools[idx] {
+                        return Err(semantic("QI4104", "duplicate match pattern", arm.span));
+                    }
+                    if arm.guard.is_none() {
+                        seen_bools[idx] = true;
+                    }
+                }
+                MatchPattern::Variant { ty_span, .. } => {
+                    return Err(semantic(
+                        "QI4102",
+                        format!("enum variant pattern cannot match {}", scrutinee_ty.name()),
+                        *ty_span,
+                    ));
+                }
+            }
+            active_count = arm_index + 1;
+        }
+
+        let complete = match scrutinee_ty {
+            Type::Bool => wildcard_covered || (seen_bools[0] && seen_bools[1]),
+            _ => wildcard_covered,
+        };
+        if !complete {
+            let msg = match scrutinee_ty {
+                Type::Bool => "match on Bool must cover both `true` and `false` (or `_`)",
+                _ => "match on scalar value requires a `_` wildcard arm",
+            };
+            return Err(semantic("QI4108", msg, span));
+        }
+
+        let scrut_id = LocalId::new(context.next_local);
+        context.next_local += 1;
+        context.locals.push(TypedLocal::new(
+            scrut_id,
+            format!("$qi$match${}", scrut_id.raw()),
+            scrutinee_span,
+            scrutinee_ty.clone(),
+        ));
+
+        let active_arms = &arms[..active_count];
+        let root_block = self.type_scalar_match_chain(context, scrut_id, &scrutinee_ty, active_arms)?;
+        let mut out = Vec::with_capacity(1 + root_block.statements.len());
+        out.push(TypedStmt::let_binding(span, scrut_id, value));
+        out.extend(root_block.statements);
+        Ok(out)
+    }
+
+    fn type_scalar_match_chain(
+        &mut self,
+        context: &mut FnContext,
+        scrut_id: LocalId,
+        scrutinee_ty: &Type,
+        chain: &[MatchArm],
+    ) -> Result<TypedBlock, SemanticError> {
+        self.observe()?;
+        let (head, tail) = chain.split_first().expect("non-empty scalar match chain");
+        if tail.is_empty() {
+            // Exhaustive final arm (unguarded wildcard or remaining Bool literal).
+            context.scopes.push(HashMap::new());
+            let body = self.type_block(context, &head.body)?;
+            context.scopes.pop();
+            return Ok(body);
+        }
+
+        let scrut_ref = TypedExpr::local(head.span, scrut_id, scrutinee_ty.clone());
+        let lit_cond = match &head.pattern {
+            MatchPattern::Wildcard => None,
+            MatchPattern::Int(v) => Some(TypedExpr::binary(
+                head.span,
+                BinaryOperator::Equal,
+                scrut_ref,
+                TypedExpr::integer(head.span, *v),
+            )),
+            MatchPattern::Str(s) => Some(TypedExpr::call_with_type(
+                head.span,
+                Type::Bool,
+                CallTarget::Stdlib(StdlibFunction::StringEquals),
+                vec![scrut_ref, TypedExpr::string(head.span, s.clone())],
+            )),
+            MatchPattern::Bool(true) => Some(scrut_ref),
+            MatchPattern::Bool(false) => Some(self.comparison_helper_call(
+                context.module,
+                head.span,
+                ComparisonHelper::Not,
+                vec![scrut_ref],
+            )?),
+            MatchPattern::Variant { .. } => unreachable!("validated above"),
+        };
+
+        context.scopes.push(HashMap::new());
+        let typed_guard = match &head.guard {
+            Some(guard_expr) => {
+                let typed = self.type_expr(context, guard_expr)?;
+                if typed.ty != Type::Bool {
+                    context.scopes.pop();
+                    return Err(semantic(
+                        "QI4103",
+                        format!("match guard must be Bool, found {}", typed.ty.name()),
+                        guard_expr.span,
+                    ));
+                }
+                Some(typed)
+            }
+            None => None,
+        };
+        let then_block = self.type_block(context, &head.body)?;
+        context.scopes.pop();
+
+        let else_block = self.type_scalar_match_chain(context, scrut_id, scrutinee_ty, tail)?;
+
+        match (lit_cond, typed_guard) {
+            (Some(cond), None) | (None, Some(cond)) => Ok(TypedBlock::new(
+                head.span,
+                vec![TypedStmt::conditional(
+                    head.span,
+                    cond,
+                    then_block,
+                    Some(else_block),
+                )],
+            )),
+            (Some(lit), Some(guard)) => {
+                let cond_id = LocalId::new(context.next_local);
+                context.next_local += 1;
+                context.locals.push(TypedLocal::new(
+                    cond_id,
+                    format!("$qi$match_cond${}", cond_id.raw()),
+                    head.span,
+                    Type::Bool,
+                ));
+                let init = TypedStmt::let_binding(
+                    head.span,
+                    cond_id,
+                    TypedExpr::boolean(head.span, false),
+                );
+                let eval_guard = TypedStmt::conditional(
+                    head.span,
+                    lit,
+                    TypedBlock::new(
+                        head.span,
+                        vec![TypedStmt::let_binding(head.span, cond_id, guard)],
+                    ),
+                    None,
+                );
+                let branch = TypedStmt::conditional(
+                    head.span,
+                    TypedExpr::local(head.span, cond_id, Type::Bool),
+                    then_block,
+                    Some(else_block),
+                );
+                Ok(TypedBlock::new(head.span, vec![init, eval_guard, branch]))
+            }
+            (None, None) => Ok(then_block),
+        }
+    }
+
+    fn type_match(
+        &mut self,
+        context: &mut FnContext,
+        span: Span,
+        scrutinee_span: Span,
+        value: TypedExpr,
+        arms: &[MatchArm],
+    ) -> Result<TypedStmt, SemanticError> {
+        self.observe()?;
         let Type::Named(enum_ty) = &value.ty else {
             return Err(semantic(
                 "QI4102",
-                "match requires an enum value",
-                scrutinee.span,
+                "match requires an enum, Int, String, or Bool value",
+                scrutinee_span,
             ));
         };
         let declaration = self
@@ -983,8 +1373,8 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         let RawDeclKind::Enum(variants) = declaration.kind else {
             return Err(semantic(
                 "QI4102",
-                "match requires an enum value, found struct",
-                scrutinee.span,
+                "match requires an enum, Int, String, or Bool value, found struct",
+                scrutinee_span,
             ));
         };
         let mut covered = vec![false; variants.len()];
@@ -1102,6 +1492,13 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                         bindings: slots,
                     }
                 }
+                MatchPattern::Int(_) | MatchPattern::Str(_) | MatchPattern::Bool(_) => {
+                    return Err(semantic(
+                        "QI4102",
+                        "scalar pattern cannot match an enum value",
+                        arm.span,
+                    ));
+                }
             };
             let body = self.type_block(context, &arm.body)?;
             context.scopes.pop();
@@ -1132,16 +1529,16 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         &mut self,
         context: &mut FnContext,
         span: Span,
-        scrutinee: &Expr,
+        scrutinee_span: Span,
+        value: TypedExpr,
         arms: &[MatchArm],
     ) -> Result<TypedStmt, SemanticError> {
         self.observe()?;
-        let value = self.type_expr(context, scrutinee)?;
         let Type::Named(enum_ty) = value.ty.clone() else {
             return Err(semantic(
                 "QI4102",
-                "match requires an enum value",
-                scrutinee.span,
+                "match requires an enum, Int, String, or Bool value",
+                scrutinee_span,
             ));
         };
         let declaration = self
@@ -1154,8 +1551,8 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         let RawDeclKind::Enum(variants) = declaration.kind else {
             return Err(semantic(
                 "QI4102",
-                "match requires an enum value, found struct",
-                scrutinee.span,
+                "match requires an enum, Int, String, or Bool value, found struct",
+                scrutinee_span,
             ));
         };
 
@@ -1236,6 +1633,13 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                         explicit_order.push(index);
                     }
                     arm_targets.push(Some(index));
+                }
+                MatchPattern::Int(_) | MatchPattern::Str(_) | MatchPattern::Bool(_) => {
+                    return Err(semantic(
+                        "QI4102",
+                        "scalar pattern cannot match an enum value",
+                        arm.span,
+                    ));
                 }
             }
         }
@@ -1889,7 +2293,15 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 name,
                 name_span,
                 fields,
-            } => self.type_structure(context, name, *name_span, fields, expr.span),
+                base,
+            } => self.type_structure(
+                context,
+                name,
+                *name_span,
+                fields,
+                base.as_deref(),
+                expr.span,
+            ),
             ExprKind::EnumConstruct {
                 name,
                 name_span,
@@ -2499,7 +2911,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     call_span,
                 ));
             }
-            return self.type_structure(context, callee, callee_span, &[], call_span);
+            return self.type_structure(context, callee, callee_span, &[], None, call_span);
         }
         if let Some(builtin) = builtin_by_name(callee) {
             return self.type_builtin(context, builtin, args, call_span);
@@ -3762,7 +4174,10 @@ fn collect_schema_mentions<'a>(
                     pending.push(Visit::Expression(callee));
                     pending.extend(args.iter().rev().map(Visit::Expression));
                 }
-                ExprKind::StructConstruct { fields, .. } => {
+                ExprKind::StructConstruct { fields, base, .. } => {
+                    if let Some(base_expr) = base {
+                        pending.push(Visit::Expression(base_expr));
+                    }
                     pending.extend(
                         fields
                             .iter()

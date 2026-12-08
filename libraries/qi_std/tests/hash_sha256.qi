@@ -1,0 +1,9 @@
+import hash
+
+fun main() {
+    // NIST FIPS 180-4 SHA-256 test vectors (empty, 1-block ASCII, 448-bit 2-block, UTF-8)
+    assert(hash.sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(hash.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(hash.sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    assert(hash.sha256("Qi鳍v0.7") == "dff33e842333156444314789823be0d8dda395ece4c5b29944371d9b57869dfd")
+}

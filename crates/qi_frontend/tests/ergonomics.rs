@@ -304,3 +304,159 @@ fun main() {
         "duplicate match variant",
     );
 }
+
+#[test]
+fn v07_scalar_match_match_expressions_and_struct_update() {
+    check_ok(
+        r#"
+struct User {
+    name: String
+    role: String
+    level: Int
+}
+
+struct Pair<T> {
+    left: T
+    right: T
+}
+
+enum Status {
+    Ok(Int)
+    Denied(String)
+}
+
+fun classify_code(code: Int, strict: Bool) -> String {
+    return match code {
+        200 | 201 => "ok",
+        401 if strict => "strict-unauth",
+        401 => "unauth",
+        -1 => "sentinel",
+        -9223372036854775808 => "min",
+        _ if code >= 500 => "server-err",
+        _ => "other"
+    }
+}
+
+fun role_weight(role: String) -> Int {
+    let w = match role {
+        "admin" | "root" => 100
+        "auditor" => {
+            let base = 40
+            base + 10
+        }
+        "鳍" => 77
+        _ => 1
+    }
+    return w
+}
+
+fun bool_exhaustive(flag: Bool, fast: Bool) -> Int {
+    return match flag {
+        true if fast => 10
+        true => 20
+        false => 0
+    }
+}
+
+fun unwrap_or_default(s: Status) -> Int {
+    let n = match s {
+        Status::Ok(v) if v > 0 => v * 2
+        Status::Ok(_) => 1
+        Status::Denied(_) => -1
+    }
+    return n
+}
+
+fun update_generic<T>(p: Pair<T>, next_left: T) -> Pair<T> {
+    return Pair<T>(left: next_left, ..p)
+}
+
+fun main() {
+    let u = User(name: "alice", role: "viewer", level: 1)
+    let promoted = User(role: match u.level { 1 => "admin", _ => "viewer" }, level: 2, ..u)
+    let cloned = User(..promoted)
+    let pair = Pair<Int>(left: 1, right: 2)
+    let updated_pair = update_generic<Int>(pair, 9)
+    println(classify_code(200, true))
+    println(role_weight(cloned.role) + bool_exhaustive(true, false) + unwrap_or_default(Status::Ok(5)) + updated_pair.left)
+}
+"#,
+    );
+
+    // Missing wildcard on Int match rejected (QI4108)
+    check_err(
+        "fun main() { match 1 { 1 => {} 2 => {} } }",
+        "QI4108",
+        "wildcard arm",
+    );
+
+    // Missing wildcard on String match rejected (QI4108)
+    check_err(
+        "fun main() { match \"a\" { \"a\" => {} } }",
+        "QI4108",
+        "wildcard arm",
+    );
+
+    // Non-exhaustive Bool match rejected (QI4108)
+    check_err(
+        "fun main() { match true { true => {} } }",
+        "QI4108",
+        "both `true` and `false`",
+    );
+
+    // Duplicate Int pattern rejected (QI4104)
+    check_err(
+        "fun main() { match 1 { 1 | 1 => {} _ => {} } }",
+        "QI4104",
+        "duplicate match pattern",
+    );
+
+    // Duplicate String pattern rejected (QI4104)
+    check_err(
+        "fun main() { match \"x\" { \"x\" => {} \"x\" => {} _ => {} } }",
+        "QI4104",
+        "duplicate match pattern",
+    );
+
+    // Scalar pattern type mismatch rejected (QI4102)
+    check_err(
+        "fun main() { match 1 { \"1\" => {} _ => {} } }",
+        "QI4102",
+        "string pattern cannot match Int",
+    );
+
+    // Scalar pattern on enum rejected (QI4102)
+    check_err(
+        "enum E { A }\nfun main() { match E::A { 1 => {} _ => {} } }",
+        "QI4102",
+        "scalar pattern cannot match an enum value",
+    );
+
+    // Match expression arm type mismatch rejected (QI4102)
+    check_err(
+        "fun main() { let x = match 1 { 1 => 10, _ => \"oops\" } }",
+        "QI4102",
+        "produces String",
+    );
+
+    // Struct update base type mismatch rejected (QI4102)
+    check_err(
+        "struct A { x: Int }\nstruct B { x: Int }\nfun main() { let b = B(x: 1)\nlet a = A(x: 2, ..b) }",
+        "QI4102",
+        "struct update base must be A, found B",
+    );
+
+    // Struct update unknown field suggests closest field (QI4101)
+    check_err(
+        "struct User { email: String\n role: String }\nfun main() { let u = User(email: \"a\", role: \"b\")\nlet u2 = User(emial: \"c\", ..u) }",
+        "QI4101",
+        "did you mean `email`?",
+    );
+
+    // Struct update duplicate override rejected (QI4104)
+    check_err(
+        "struct User { email: String\n role: String }\nfun main() { let u = User(email: \"a\", role: \"b\")\nlet u2 = User(role: \"x\", role: \"y\", ..u) }",
+        "QI4104",
+        "duplicate field argument `role`",
+    );
+}

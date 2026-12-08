@@ -1,0 +1,7 @@
+import hash
+
+fun main() {
+    // RFC 2104 / RFC 4231 Test Case 2 HMAC-SHA256
+    let mac = hash.hmac_sha256("Jefe", "what do ya want for nothing?")
+    assert(hash.constant_time_eq(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+}

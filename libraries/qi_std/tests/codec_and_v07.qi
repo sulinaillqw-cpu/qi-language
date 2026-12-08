@@ -1,0 +1,161 @@
+import codec
+import hash
+import json
+
+struct AuditMeta {
+    actor: String
+    role: String
+    score: Int
+}
+
+fun classify_http(status: Int, strict: Bool) -> String {
+    return match status {
+        200 | 201 | 204 => "ok",
+        401 if strict => "strict-denied",
+        401 => "unauth",
+        -1 => "timeout",
+        _ if status >= 500 => "server-error",
+        _ => "other"
+    }
+}
+
+fun role_tier(role: String) -> Int {
+    let tier = match role {
+        "admin" | "root" => 100
+        "auditor" => {
+            let base = 40
+            base + 10
+        }
+        "鳍" => 77
+        _ => 1
+    }
+    return tier
+}
+
+fun bool_score(enabled: Bool, boost: Bool) -> Int {
+    return match enabled {
+        true if boost => 20
+        true => 10
+        false => 0
+    }
+}
+
+fun main() {
+    // 1. UTF-8 & Hex codec
+    assert(codec.hex_encode("") == "")
+    assert(codec.hex_encode("Qi") == "5169")
+    assert(codec.hex_encode("Qi鳍") == "5169e9b38d")
+    assert(codec.is_valid_hex("5169E9B38D"))
+    assert(!codec.is_valid_hex("516"))
+    assert(!codec.is_valid_hex("zz"))
+    match codec.hex_decode("5169E9B38D") {
+        codec.CodecResult::Ok(s) => { assert(s == "Qi鳍") }
+        codec.CodecResult::Err(_) => { assert(false) }
+    }
+    match codec.hex_decode("c080") {
+        codec.CodecResult::Ok(_) => { assert(false) }
+        codec.CodecResult::Err(_) => { assert(true) }
+    }
+    // Reject UTF-16 surrogate U+D800 (ED A0 80)
+    match codec.hex_decode("eda080") {
+        codec.CodecResult::Ok(_) => { assert(false) }
+        codec.CodecResult::Err(_) => { assert(true) }
+    }
+
+    // 2. Base64 (RFC 4648 §10 vectors + UTF-8)
+    assert(codec.base64_encode("") == "")
+    assert(codec.base64_encode("f") == "Zg==")
+    assert(codec.base64_encode("fo") == "Zm8=")
+    assert(codec.base64_encode("foo") == "Zm9v")
+    assert(codec.base64_encode("foob") == "Zm9vYg==")
+    assert(codec.base64_encode("fooba") == "Zm9vYmE=")
+    assert(codec.base64_encode("foobar") == "Zm9vYmFy")
+    assert(codec.base64_encode("Qi鳍") == "UWnps40=")
+    match codec.base64_decode("UWnps40=") {
+        codec.CodecResult::Ok(s) => { assert(s == "Qi鳍") }
+        codec.CodecResult::Err(_) => { assert(false) }
+    }
+    match codec.base64_decode("Zh==") {
+        codec.CodecResult::Ok(_) => { assert(false) }
+        codec.CodecResult::Err(_) => { assert(true) }
+    }
+
+    // 3. Base64URL (JWT/JWS style)
+    assert(codec.base64url_encode("Qi鳍?+=/") == "UWnps40_Kz0v")
+    match codec.base64url_decode("UWnps40_Kz0v") {
+        codec.CodecResult::Ok(s) => { assert(s == "Qi鳍?+=/") }
+        codec.CodecResult::Err(_) => { assert(false) }
+    }
+    match codec.base64url_decode("UWnps40=") {
+        codec.CodecResult::Ok(s) => { assert(s == "Qi鳍") }
+        codec.CodecResult::Err(_) => { assert(false) }
+    }
+
+    // 4. URL percent-encoding (RFC 3986)
+    let encoded_url = codec.url_encode("Qi 鳍/a?b=1&c=~._-")
+    assert(encoded_url == "Qi%20%E9%B3%8D%2Fa%3Fb%3D1%26c%3D~._-")
+    match codec.url_decode(encoded_url) {
+        codec.CodecResult::Ok(s) => { assert(s == "Qi 鳍/a?b=1&c=~._-") }
+        codec.CodecResult::Err(_) => { assert(false) }
+    }
+    match codec.url_decode("bad%2") {
+        codec.CodecResult::Ok(_) => { assert(false) }
+        codec.CodecResult::Err(_) => { assert(true) }
+    }
+
+    // 5. FNV-1a 32-bit + constant_time_eq
+    assert(hash.fnv1a_32("") == 2166136261)
+    assert(hash.fnv1a_32("a") == 3826002220)
+    assert(hash.fnv1a_32("foobar") == 3214735720)
+    assert(hash.constant_time_eq("abc123", "abc123"))
+    assert(!hash.constant_time_eq("abc123", "abc124"))
+    assert(!hash.constant_time_eq("abc", "abcd"))
+
+    // 6. JSON Builder API + parse roundtrip (injection-safe)
+    let payload = json.json_object([
+        json.field("decision", json.json_string("allow")),
+        json.field("note", json.json_string("quote\"line\n鳍")),
+        json.field("score", json.json_int(95)),
+        json.field("verified", json.json_bool(true)),
+        json.field("extra", json.json_null()),
+        json.field("tags", json.json_array([json.json_string("hmac"), json.json_string("v0.7")]))
+    ])
+    match json.parse(payload) {
+        json.JsonParseResult::Ok(doc) => {
+            assert(json.path_string_or(doc, "decision", "") == "allow")
+            assert(json.path_string_or(doc, "note", "") == "quote\"line\n鳍")
+            assert(json.path_int_or(doc, "score", 0) == 95)
+            assert(json.path_bool_or(doc, "verified", false))
+            assert(json.is_null(doc, json.get_path(doc, "extra")))
+            assert(json.path_string_or(doc, "tags.0", "") == "hmac")
+            assert(json.path_string_or(doc, "tags.1", "") == "v0.7")
+        }
+        json.JsonParseResult::Err(_) => { assert(false) }
+    }
+
+    // 7. Runtime verification of v0.7 scalar match, match expressions, struct update
+    assert(classify_http(201, true) == "ok")
+    assert(classify_http(401, true) == "strict-denied")
+    assert(classify_http(401, false) == "unauth")
+    assert(classify_http(-1, false) == "timeout")
+    assert(classify_http(503, false) == "server-error")
+    assert(classify_http(418, false) == "other")
+    assert(role_tier("root") == 100)
+    assert(role_tier("auditor") == 50)
+    assert(role_tier("鳍") == 77)
+    assert(role_tier("guest") == 1)
+    assert(bool_score(true, true) == 20)
+    assert(bool_score(true, false) == 10)
+    assert(bool_score(false, true) == 0)
+
+    let m0 = AuditMeta(actor: "alice", role: "viewer", score: 10)
+    let m1 = AuditMeta(
+        role: match m0.score { 10 => "admin", _ => "viewer" },
+        score: 99,
+        ..m0
+    )
+    let m2 = AuditMeta(..m1)
+    assert(m2.actor == "alice")
+    assert(m2.role == "admin")
+    assert(m2.score == 99)
+}

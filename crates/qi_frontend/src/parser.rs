@@ -145,8 +145,11 @@ impl<'t> Parser<'t, '_> {
                     pending.push((callee, depth + 1));
                     pending.extend(args.iter().map(|arg| (arg, depth + 1)));
                 }
-                ExprKind::StructConstruct { fields, .. } => {
+                ExprKind::StructConstruct { fields, base, .. } => {
                     pending.extend(fields.iter().map(|(_, _, value)| (value, depth + 1)));
+                    if let Some(base_expr) = base {
+                        pending.push((base_expr, depth + 1));
+                    }
                 }
                 ExprKind::EnumConstruct { payloads, .. } => {
                     pending.extend(payloads.iter().flatten().map(|value| (value, depth + 1)));
@@ -649,6 +652,11 @@ impl<'t> Parser<'t, '_> {
             }
             Some(TokenKind::KwReturn) => {
                 let start = self.next().unwrap().span;
+                // `return match scrutinee { Pat => expr, ... }` lowers directly
+                // into a returning `Stmt::Match` with zero closure overhead.
+                if matches!(self.peek_kind(), Some(TokenKind::KwMatch)) {
+                    return self.parse_value_match_stmt(start);
+                }
                 // Preserve bare returns here so sema can reject them.
                 let value = match self.peek_kind() {
                     Some(TokenKind::Newline) | Some(TokenKind::RBrace) | None => None,
@@ -684,7 +692,63 @@ impl<'t> Parser<'t, '_> {
     }
 
     fn parse_match_pattern(&mut self) -> Result<(MatchPattern, Span), ParseError> {
-        let (ty, mut ty_span) = self.qualified_name("enum pattern or `_`")?;
+        let ahead_span = self.span_ahead();
+        match self.peek_kind().cloned() {
+            Some(TokenKind::Int {
+                value,
+                overflow_min,
+            }) => {
+                self.pos += 1;
+                if overflow_min {
+                    return Err(self.error(
+                        "integer literal 9223372036854775808 is out of Int range; write -9223372036854775808 for the minimum",
+                        ahead_span,
+                    ));
+                }
+                return Ok((MatchPattern::Int(value as i64), ahead_span));
+            }
+            Some(TokenKind::Minus) => {
+                self.pos += 1;
+                let num_span = self.span_ahead();
+                match self.peek_kind().cloned() {
+                    Some(TokenKind::Int {
+                        value,
+                        overflow_min,
+                    }) => {
+                        self.pos += 1;
+                        let val = if overflow_min {
+                            i64::MIN
+                        } else {
+                            -(value as i64)
+                        };
+                        return Ok((
+                            MatchPattern::Int(val),
+                            ahead_span.cover(num_span).unwrap_or(ahead_span),
+                        ));
+                    }
+                    _ => {
+                        return Err(self.error(
+                            "expected integer literal after `-` in match pattern",
+                            num_span,
+                        ));
+                    }
+                }
+            }
+            Some(TokenKind::Str(text)) => {
+                self.pos += 1;
+                return Ok((MatchPattern::Str(text), ahead_span));
+            }
+            Some(TokenKind::KwTrue) => {
+                self.pos += 1;
+                return Ok((MatchPattern::Bool(true), ahead_span));
+            }
+            Some(TokenKind::KwFalse) => {
+                self.pos += 1;
+                return Ok((MatchPattern::Bool(false), ahead_span));
+            }
+            _ => {}
+        }
+        let (ty, mut ty_span) = self.qualified_name("enum variant, scalar literal, or `_`")?;
         let type_args = if matches!(self.peek_kind(), Some(TokenKind::Lt)) {
             let args = self.parse_type_arguments()?;
             ty_span = ty_span
@@ -766,10 +830,98 @@ impl<'t> Parser<'t, '_> {
                             }
                         }
                     }
+                    MatchPattern::Int(_) | MatchPattern::Str(_) | MatchPattern::Bool(_) => {}
                 }
             }
         }
         Ok((patterns, combined_span))
+    }
+
+    /// Parses a value-producing `match scrutinee { Pat => expr | { ...; expr }, ... }`
+    /// as a `Stmt::Match` whose arms return their yielded value.
+    fn parse_value_match_stmt(&mut self, outer_start: Span) -> Result<Stmt, ParseError> {
+        self.observe()?;
+        let _match_kw = self.expect(TokenKind::KwMatch, "`match`")?;
+        let scrutinee = self.parse_expr()?;
+        self.skip_newlines()?;
+        self.expect(TokenKind::LBrace, "`{` after match value")?;
+        let mut arms = Vec::new();
+        loop {
+            self.skip_newlines()?;
+            if matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
+                let end = self.next().unwrap().span;
+                return Ok(Stmt::Match {
+                    span: outer_start.cover(end).unwrap_or(outer_start),
+                    scrutinee,
+                    arms,
+                });
+            }
+            let (patterns, _) = self.parse_match_patterns()?;
+            let guard = if matches!(self.peek_kind(), Some(TokenKind::KwIf)) {
+                self.pos += 1;
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            self.expect(TokenKind::FatArrow, "`=>` after match pattern")?;
+            let body = if matches!(self.peek_kind(), Some(TokenKind::LBrace)) {
+                let mut block = self.parse_block()?;
+                if matches!(block.stmts.last(), Some(Stmt::Expr { .. })) {
+                    if let Some(Stmt::Expr { span, expr }) = block.stmts.pop() {
+                        block.stmts.push(Stmt::Return {
+                            span,
+                            value: Some(expr),
+                        });
+                    }
+                }
+                block
+            } else {
+                let expr = self.parse_expr()?;
+                let expr_span = expr.span;
+                Block {
+                    span: expr_span,
+                    stmts: vec![Stmt::Return {
+                        span: expr_span,
+                        value: Some(expr),
+                    }],
+                }
+            };
+            if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                self.pos += 1;
+            }
+            for (pattern, pat_span) in patterns {
+                arms.push(MatchArm {
+                    span: pat_span.cover(body.span).unwrap_or(pat_span),
+                    pattern,
+                    guard: guard.clone(),
+                    body: body.clone(),
+                    synthetic_fallback: false,
+                });
+            }
+        }
+    }
+
+    fn parse_match_expr(&mut self) -> Result<Expr, ParseError> {
+        let start = self.span_ahead();
+        let match_stmt = self.parse_value_match_stmt(start)?;
+        let span = stmt_span(&match_stmt);
+        Ok(Expr {
+            span,
+            kind: ExprKind::Invoke {
+                callee: Box::new(Expr {
+                    span,
+                    kind: ExprKind::Closure {
+                        params: Vec::new(),
+                        declared_return: None,
+                        body: Block {
+                            span,
+                            stmts: vec![match_stmt],
+                        },
+                    },
+                }),
+                args: Vec::new(),
+            },
+        })
     }
 
     fn parse_match(&mut self) -> Result<Stmt, ParseError> {
@@ -1270,6 +1422,7 @@ impl<'t> Parser<'t, '_> {
                 })
             }
             Some(TokenKind::KwFun) => self.parse_closure(),
+            Some(TokenKind::KwMatch) => self.parse_match_expr(),
             Some(TokenKind::Ident(_)) => self.parse_primary_ident(),
             Some(TokenKind::LBracket) => self.parse_list_literal(span),
             Some(TokenKind::LParen) => {
@@ -1463,15 +1616,31 @@ impl<'t> Parser<'t, '_> {
             } else if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
                 self.pos += 1;
                 self.skip_newlines()?;
-                if matches!(self.peek_kind(), Some(TokenKind::Ident(_)))
+                let starts_struct_update = matches!(self.peek_kind(), Some(TokenKind::DotDot));
+                let starts_named_field = matches!(self.peek_kind(), Some(TokenKind::Ident(_)))
                     && matches!(
                         self.tokens.get(self.pos + 1).map(|t| &t.kind),
                         Some(TokenKind::Colon)
-                    )
-                {
+                    );
+                if starts_named_field || starts_struct_update {
                     let mut fields = Vec::new();
+                    let mut base: Option<Box<Expr>> = None;
                     loop {
                         self.skip_newlines()?;
+                        if matches!(self.peek_kind(), Some(TokenKind::RParen)) {
+                            break;
+                        }
+                        if matches!(self.peek_kind(), Some(TokenKind::DotDot)) {
+                            self.pos += 1;
+                            self.skip_newlines()?;
+                            base = Some(Box::new(self.parse_expr()?));
+                            self.skip_newlines()?;
+                            if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                                self.pos += 1;
+                                self.skip_newlines()?;
+                            }
+                            break;
+                        }
                         let (field, field_span) = self.expect_ident("field argument name")?;
                         self.expect(TokenKind::Colon, "`:` after field argument name")?;
                         self.skip_newlines()?;
@@ -1489,6 +1658,7 @@ impl<'t> Parser<'t, '_> {
                             name,
                             name_span,
                             fields,
+                            base,
                         },
                     };
                     return Ok(Self::specialized(value, type_args));

@@ -663,6 +663,7 @@ impl Resolver<'_> {
                 name,
                 name_span,
                 fields,
+                base,
             } => {
                 self.name(name, *name_span, true)?;
                 for (_, span, value) in fields {
@@ -670,6 +671,9 @@ impl Resolver<'_> {
                         index.member(*span);
                     }
                     self.expression(value, depth + 1)?;
+                }
+                if let Some(base_expr) = base {
+                    self.expression(base_expr, depth + 1)?;
                 }
             }
             ExprKind::EnumConstruct {

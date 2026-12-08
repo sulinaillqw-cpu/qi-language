@@ -336,9 +336,162 @@ struct Symbol {
     path: PathBuf,
     detail: String,
     doc: Option<String>,
+    fields: Vec<(String, String)>,
     location: Value,
     kind: u32,
     flat: bool,
+}
+
+fn format_type_name(ty: &qi_frontend::ast::TypeName) -> String {
+    use qi_frontend::ast::TypeName;
+    match ty {
+        TypeName::Int => "Int".to_owned(),
+        TypeName::Float => "Float".to_owned(),
+        TypeName::Bool => "Bool".to_owned(),
+        TypeName::String => "String".to_owned(),
+        TypeName::Named { name, .. } => name.clone(),
+        TypeName::List { element, .. } => format!("List<{}>", format_type_name(element)),
+        TypeName::Applied { name, args, .. } => {
+            let rendered: Vec<String> = args.iter().map(format_type_name).collect();
+            format!("{name}<{}>", rendered.join(", "))
+        }
+        TypeName::Function {
+            parameters,
+            return_type,
+            ..
+        } => {
+            let params: Vec<String> = parameters.iter().map(format_type_name).collect();
+            match return_type {
+                Some(ret) => format!("fun({}) -> {}", params.join(", "), format_type_name(ret)),
+                None => format!("fun({})", params.join(", ")),
+            }
+        }
+    }
+}
+
+fn extract_did_you_mean(message: &str) -> Option<&str> {
+    let rest = message.split("did you mean `").nth(1)?;
+    let suggestion = rest.split('`').next()?;
+    if suggestion.is_empty() {
+        None
+    } else {
+        Some(suggestion)
+    }
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn extract_type_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    let end = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.'))
+        .count();
+    if end == 0 {
+        None
+    } else {
+        Some(trimmed[..end].to_owned())
+    }
+}
+
+fn infer_local_var_type(
+    text: &str,
+    at: usize,
+    var_name: &str,
+    symbols: &[Symbol],
+    path: &Path,
+    context: Option<&Context>,
+    resolve_module: &dyn Fn(&Context, &str) -> Option<String>,
+) -> Option<String> {
+    let prefix = text.get(..at.min(text.len()))?;
+    // Scope search to the enclosing `fun ...` block when present.
+    let fn_start = prefix
+        .match_indices("fun ")
+        .map(|(idx, _)| idx)
+        .filter(|&idx| idx == 0 || !is_ident_byte(prefix.as_bytes()[idx - 1]))
+        .last()
+        .unwrap_or(0);
+    let scope_text = &prefix[fn_start..];
+
+    // 1. Check `let <var_name> = ...` bindings from latest to earliest before cursor.
+    for line in scope_text.lines().rev() {
+        let trimmed = line.trim();
+        let Some(after_let) = trimmed.strip_prefix("let ") else {
+            continue;
+        };
+        let Some(rest) = after_let.strip_prefix(var_name) else {
+            continue;
+        };
+        if rest.as_bytes().first().is_some_and(|b| is_ident_byte(*b)) {
+            continue;
+        }
+        let Some(rhs) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let rhs = rhs.trim_start();
+        if let Some(ctor_or_call) = extract_type_token(rhs) {
+            let after_tok = rhs[ctor_or_call.len()..].trim_start();
+            // Handle generic constructor `Pair<Int>(...)` or plain `User(...)` / `mod.User(...)`.
+            let is_call_like = after_tok.starts_with('(') || after_tok.starts_with('<');
+            if is_call_like {
+                // Direct struct constructor?
+                let last_seg = ctor_or_call.rsplit('.').next().unwrap_or(&ctor_or_call);
+                if last_seg
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_uppercase())
+                {
+                    return Some(ctor_or_call);
+                }
+                // Function call returning a struct (`fun make() -> User` or `mod.make() -> mod.User`)?
+                let matching_fn = if let Some((alias, fn_name)) = ctor_or_call.split_once('.') {
+                    context
+                        .and_then(|ctx| resolve_module(ctx, alias))
+                        .and_then(|module| {
+                            symbols
+                                .iter()
+                                .find(|s| s.kind == 3 && s.module == module && s.name == fn_name)
+                        })
+                } else {
+                    symbols
+                        .iter()
+                        .find(|s| s.kind == 3 && (s.path == path || s.flat) && s.name == ctor_or_call)
+                };
+                if let Some(sym) = matching_fn {
+                    if let Some((_, ret_part)) = sym.detail.split_once("->") {
+                        if let Some(ret_ty) = extract_type_token(ret_part) {
+                            // Preserve module qualifier when function belongs to an imported alias.
+                            if !ret_ty.contains('.') {
+                                if let Some((alias, _)) = ctor_or_call.split_once('.') {
+                                    return Some(format!("{alias}.{ret_ty}"));
+                                }
+                            }
+                            return Some(ret_ty);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check enclosing function parameter list `fun name(a: TypeA, b: mod.TypeB)`.
+    if let Some(open_paren) = scope_text.find('(') {
+        if let Some(close_rel) = scope_text[open_paren + 1..].find(')') {
+            let params_str = &scope_text[open_paren + 1..open_paren + 1 + close_rel];
+            for param in params_str.split(',') {
+                let param = param.trim();
+                let Some((pname, ptype)) = param.split_once(':') else {
+                    continue;
+                };
+                if pname.trim() == var_name {
+                    return extract_type_token(ptype);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Extracts contiguous `///` doc-comment lines immediately preceding the
@@ -855,6 +1008,7 @@ impl Server {
                     path: path.clone(),
                     detail,
                     doc,
+                    fields: Vec::new(),
                     location: json!({"uri": uri, "range": range}),
                     kind: 3,
                     flat,
@@ -864,15 +1018,22 @@ impl Server {
                 if control.observe(0).is_err() {
                     return false;
                 }
-                let kind = match declaration.kind {
-                    qi_frontend::ast::TypeDeclKind::Struct(_) => "struct",
-                    qi_frontend::ast::TypeDeclKind::Enum(_) => "enum",
+                let (kind, fields) = match &declaration.kind {
+                    qi_frontend::ast::TypeDeclKind::Struct(members) => (
+                        "struct",
+                        members
+                            .iter()
+                            .map(|f| (f.name.clone(), format_type_name(&f.ty)))
+                            .collect(),
+                    ),
+                    qi_frontend::ast::TypeDeclKind::Enum(_) => ("enum", Vec::new()),
                 };
                 let range = json!({"start": positions.position(declaration.name_span.start() as usize), "end": positions.position(declaration.name_span.end() as usize)});
                 let doc = extract_doc_comment(&file.text, declaration.name_span.start() as usize);
                 self.symbols.push(Symbol {
                     detail: format!("{kind} {}", declaration.name),
                     doc,
+                    fields,
                     name: declaration.name,
                     module: module.clone(),
                     path: path.clone(),
@@ -1099,6 +1260,88 @@ impl Server {
         Vec::new()
     }
 
+    fn lookup_struct_symbol(&self, path: &Path, type_name: &str) -> Option<&Symbol> {
+        let context = self.contexts.get(path);
+        if let Some((alias, name)) = type_name.split_once('.') {
+            if let Some(module) = context.and_then(|ctx| self.imported_module(ctx, alias)) {
+                if let Some(sym) = self
+                    .symbols
+                    .iter()
+                    .find(|s| s.kind == 7 && !s.fields.is_empty() && s.module == module && s.name == name)
+                {
+                    return Some(sym);
+                }
+            }
+        }
+        self.symbols
+            .iter()
+            .find(|s| s.kind == 7 && !s.fields.is_empty() && s.path == path && s.name == type_name)
+            .or_else(|| {
+                let is_flat = context.is_some_and(|ctx| ctx.flat);
+                if is_flat {
+                    self.symbols.iter().find(|s| {
+                        s.kind == 7 && !s.fields.is_empty() && s.flat && s.name == type_name
+                    })
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                // Fallback for unqualified type inside an imported module context
+                let bare = type_name.rsplit('.').next().unwrap_or(type_name);
+                self.symbols
+                    .iter()
+                    .find(|s| s.kind == 7 && !s.fields.is_empty() && s.name == bare)
+            })
+    }
+
+    fn complete_struct_fields(&self, path: &Path, document: &Document, at: usize, word: &str) -> Vec<Value> {
+        // Split chained expression `a.b.` -> root `a`, intermediate fields `["b"]`.
+        let segments: Vec<&str> = word.split('.').collect();
+        if segments.len() < 2 {
+            return Vec::new();
+        }
+        let root_var = segments[0];
+        if root_var.is_empty() {
+            return Vec::new();
+        }
+        let context = self.contexts.get(path);
+        let Some(mut current_type) = infer_local_var_type(
+            &document.text,
+            at,
+            root_var,
+            &self.symbols,
+            path,
+            context,
+            &|ctx, alias| self.imported_module(ctx, alias),
+        ) else {
+            return Vec::new();
+        };
+        // Walk intermediate field accesses `seg[1..len-1]` (excluding the partial tail being completed).
+        for &field_seg in &segments[1..segments.len() - 1] {
+            let Some(sym) = self.lookup_struct_symbol(path, &current_type) else {
+                return Vec::new();
+            };
+            let Some((_, next_ty)) = sym.fields.iter().find(|(fname, _)| fname == field_seg) else {
+                return Vec::new();
+            };
+            current_type = next_ty.clone();
+        }
+        let Some(sym) = self.lookup_struct_symbol(path, &current_type) else {
+            return Vec::new();
+        };
+        sym.fields
+            .iter()
+            .map(|(fname, ftype)| {
+                json!({
+                    "label": fname,
+                    "kind": 5,
+                    "detail": format!("{fname}: {ftype}"),
+                })
+            })
+            .collect()
+    }
+
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, &'static str)> {
         if method == "initialize" {
             if self.initialized {
@@ -1115,7 +1358,7 @@ impl Server {
                 json!({"capabilities": {"positionEncoding": "utf-16", "textDocumentSync": {"openClose": true, "change": 1},
                 "completionProvider": {"triggerCharacters": ["."]}, "hoverProvider": true, "definitionProvider": true,
                 "referencesProvider": true, "renameProvider": {"prepareProvider": true},
-                "documentFormattingProvider": true},
+                "documentFormattingProvider": true, "codeActionProvider": true},
                 "serverInfo": {"name": "qi", "version": env!("CARGO_PKG_VERSION")}}),
             );
         }
@@ -1131,13 +1374,16 @@ impl Server {
                 Ok(Value::Null)
             }
             "textDocument/completion" => {
-                let (path, _, word) = self
+                let (path, document, word) = self
                     .selected(params)
                     .ok_or((-32602, "document or UTF-16 position is invalid"))?;
+                let at = offset(&document.text, &params["position"]).unwrap_or(0);
                 let mut items: Vec<Value> = Vec::new();
                 if let Some((alias, _)) = word.split_once('.') {
+                    let mut matched_module = false;
                     if let Some(context) = self.contexts.get(path) {
                         if let Some(module) = self.imported_module(context, alias) {
+                            matched_module = true;
                             items.extend(
                                 self.symbols
                                     .iter()
@@ -1145,6 +1391,9 @@ impl Server {
                                     .map(completion_item),
                             );
                         }
+                    }
+                    if !matched_module {
+                        items.extend(self.complete_struct_fields(path, document, at, &word));
                     }
                 } else {
                     items.extend(
@@ -1261,6 +1510,45 @@ impl Server {
                     },
                     "newText": formatted,
                 }]))
+            }
+            "textDocument/codeAction" => {
+                let uri = params["textDocument"]["uri"]
+                    .as_str()
+                    .ok_or((-32602, "document URI is required"))?;
+                let path = uri_path(uri).ok_or((-32602, "document URI must be a file URI"))?;
+                let _document = self
+                    .documents
+                    .get(&path)
+                    .ok_or((-32602, "document is not open"))?;
+                let mut actions: Vec<Value> = Vec::new();
+                if let Some(diags) = params["context"]["diagnostics"].as_array() {
+                    for diag in diags {
+                        let Some(message) = diag["message"].as_str() else {
+                            continue;
+                        };
+                        let Some(suggestion) = extract_did_you_mean(message) else {
+                            continue;
+                        };
+                        if !diag["range"].is_object() {
+                            continue;
+                        }
+                        actions.push(json!({
+                            "title": format!("Replace with `{suggestion}`"),
+                            "kind": "quickfix",
+                            "isPreferred": true,
+                            "diagnostics": [diag],
+                            "edit": {
+                                "changes": {
+                                    uri: [{
+                                        "range": diag["range"],
+                                        "newText": suggestion,
+                                    }]
+                                }
+                            }
+                        }));
+                    }
+                }
+                Ok(Value::Array(actions))
             }
             _ => Err((-32601, "method is not supported")),
         }

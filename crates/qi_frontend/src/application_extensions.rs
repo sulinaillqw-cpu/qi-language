@@ -257,11 +257,16 @@ pub(super) fn needed(
                         }
                     }
                 }
-                ExprKind::StructConstruct { name, fields, .. } => {
+                ExprKind::StructConstruct {
+                    name, fields, base, ..
+                } => {
                     if is_symbol(name) {
                         return Ok(true);
                     }
                     pending.extend(fields.iter().map(|(_, _, value)| Visit::Expression(value)));
+                    if let Some(base_expr) = base {
+                        pending.push(Visit::Expression(base_expr));
+                    }
                 }
                 ExprKind::EnumConstruct { name, payloads, .. } => {
                     if is_symbol(name) {

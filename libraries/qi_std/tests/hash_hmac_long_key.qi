@@ -1,0 +1,9 @@
+import hash
+import text
+
+fun main() {
+    // RFC 2104 HMAC-SHA256 with key > 64 bytes (triggers key pre-hashing) + standard webhook vector
+    let long_key = text.repeat("a", 80)
+    let mac_long = hash.hmac_sha256(long_key, "payload")
+    assert(hash.constant_time_eq(mac_long, "c81f9b81d0f83124377b96ee52a725710360a036799d46d447adf457cc5381e3"))
+}

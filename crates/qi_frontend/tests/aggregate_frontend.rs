@@ -274,7 +274,7 @@ fn match_coverage_and_pattern_ownership_are_checked() {
             "QI4006",
             "parentheses",
         ),
-        ("match 1 { _ => {} }", "QI4102", "requires an enum"),
+        ("match 1.5 { _ => {} }", "QI4102", "requires an enum"),
     ] {
         rejected(
             &format!("{prefix}fun main() {{ {body} }}"),
