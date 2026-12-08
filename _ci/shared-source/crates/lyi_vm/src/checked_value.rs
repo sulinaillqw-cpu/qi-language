@@ -1566,6 +1566,26 @@ impl ValueContext {
 
     #[inline(always)]
     fn inline_scalar(&mut self, repr: ValueRepr) -> Result<CheckedValue, ValueError> {
+        // Fast path: 4 work + 1 stored node, zero overflow/limit breach (99.999% of calls).
+        let u = &mut self.meter.usage;
+        let l = &self.meter.limits;
+        if let (Some(nw), Some(nn)) = (u.work.checked_add(4), u.stored_nodes.checked_add(1)) {
+            if nw <= l.max_work
+                && nn <= l.max_stored_nodes
+                && l.max_logical_nodes >= 1
+                && l.max_depth >= 1
+            {
+                u.work = nw;
+                u.stored_nodes = nn;
+                return Ok(CheckedValue { repr });
+            }
+        }
+        self.inline_scalar_slow(repr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn inline_scalar_slow(&mut self, repr: ValueRepr) -> Result<CheckedValue, ValueError> {
         self.meter.charge(1)?;
         self.meter.charge(1)?;
         self.meter.check_scalar_zero_metrics()?;
@@ -1708,7 +1728,32 @@ impl ValueContext {
     }
 
     /// A metered Arc copy, never a deep copy. Successful cost: 4.
+    #[inline(always)]
     pub fn copy(&mut self, value: &CheckedValue) -> Result<CheckedValue, ValueError> {
+        // Fast path for inline scalars (Int, Bool, Float, OptionInt, ResultOkInt): exact cost 4 work + 1 ref copy.
+        if !matches!(value.repr, ValueRepr::Heap(_)) {
+            let u = &mut self.meter.usage;
+            let l = &self.meter.limits;
+            if let (Some(nw), Some(nr)) = (
+                u.work.checked_add(4),
+                u.reference_copies.checked_add(1),
+            ) {
+                if nw <= l.max_work
+                    && nr <= l.max_reference_copies
+                    && l.max_logical_nodes >= 1
+                    && l.max_depth >= 1
+                {
+                    u.work = nw;
+                    u.reference_copies = nr;
+                    return Ok(value.clone());
+                }
+            }
+        }
+        self.copy_slow(value)
+    }
+
+    #[inline(never)]
+    fn copy_slow(&mut self, value: &CheckedValue) -> Result<CheckedValue, ValueError> {
         self.meter.charge(1)?;
         check_input(
             self.schema.as_ref(),
@@ -1814,6 +1859,24 @@ impl ValueContext {
     /// Borrows bytes from the value. Copying/scanning them later is host work.
     #[inline(always)]
     pub fn as_string<'a>(&mut self, value: &'a CheckedValue) -> Result<&'a str, ValueError> {
+        if let ValueRepr::Heap(node) = &value.repr {
+            if let Payload::String(text) = &node.payload {
+                let u = &mut self.meter.usage;
+                let l = &self.meter.limits;
+                let n = text.len();
+                if let Some(nw) = u.work.checked_add(3) {
+                    if nw <= l.max_work
+                        && n <= l.max_string_bytes
+                        && n <= l.max_logical_string_bytes
+                        && l.max_logical_nodes >= 1
+                        && l.max_depth >= 1
+                    {
+                        u.work = nw;
+                        return Ok(text.as_str());
+                    }
+                }
+            }
+        }
         self.meter.charge(1)?;
         check_input(
             self.schema.as_ref(),
@@ -1834,6 +1897,16 @@ impl ValueContext {
 
     #[inline(always)]
     pub fn as_bool(&mut self, value: &CheckedValue) -> Result<bool, ValueError> {
+        if let ValueRepr::Bool(v) = value.repr {
+            let u = &mut self.meter.usage;
+            let l = &self.meter.limits;
+            if let Some(nw) = u.work.checked_add(3) {
+                if nw <= l.max_work && l.max_logical_nodes >= 1 && l.max_depth >= 1 {
+                    u.work = nw;
+                    return Ok(v);
+                }
+            }
+        }
         self.meter.charge(1)?;
         check_input(
             self.schema.as_ref(),
@@ -1851,6 +1924,16 @@ impl ValueContext {
 
     #[inline(always)]
     pub fn as_int(&mut self, value: &CheckedValue) -> Result<i64, ValueError> {
+        if let ValueRepr::Int(v) = value.repr {
+            let u = &mut self.meter.usage;
+            let l = &self.meter.limits;
+            if let Some(nw) = u.work.checked_add(3) {
+                if nw <= l.max_work && l.max_logical_nodes >= 1 && l.max_depth >= 1 {
+                    u.work = nw;
+                    return Ok(v);
+                }
+            }
+        }
         self.meter.charge(1)?;
         check_input(
             self.schema.as_ref(),
@@ -1868,6 +1951,16 @@ impl ValueContext {
 
     #[inline(always)]
     pub fn as_float(&mut self, value: &CheckedValue) -> Result<lyi_hir::FiniteFloat, ValueError> {
+        if let ValueRepr::Float(v) = value.repr {
+            let u = &mut self.meter.usage;
+            let l = &self.meter.limits;
+            if let Some(nw) = u.work.checked_add(3) {
+                if nw <= l.max_work && l.max_logical_nodes >= 1 && l.max_depth >= 1 {
+                    u.work = nw;
+                    return Ok(v);
+                }
+            }
+        }
         self.meter.charge(1)?;
         check_input(
             self.schema.as_ref(),
@@ -1930,7 +2023,39 @@ impl ValueContext {
     /// Signature preflight only: checks cached limits and exact nominal identity
     /// without copying a handle, allocating, or growing storage/reference usage.
     /// Successful cost: 3. Unit has no value representation and never matches.
+    #[inline(always)]
     pub fn validate_type(
+        &mut self,
+        value: &CheckedValue,
+        expected: &Type,
+    ) -> Result<(), ValueError> {
+        // Fast path for inline scalars matching their declared local type (exact cost: 3 work).
+        let inline_match = matches!(
+            (&value.repr, expected),
+            (ValueRepr::Int(_), Type::Int)
+                | (ValueRepr::Bool(_), Type::Bool)
+                | (ValueRepr::Float(_), Type::Float)
+                | (
+                    ValueRepr::OptionSomeInt(_) | ValueRepr::OptionNoneInt,
+                    Type::OptionInt
+                )
+                | (ValueRepr::ResultOkInt(_), Type::ResultInt)
+        );
+        if inline_match {
+            let u = &mut self.meter.usage;
+            let l = &self.meter.limits;
+            if let Some(nw) = u.work.checked_add(3) {
+                if nw <= l.max_work && l.max_logical_nodes >= 1 && l.max_depth >= 1 {
+                    u.work = nw;
+                    return Ok(());
+                }
+            }
+        }
+        self.validate_type_slow(value, expected)
+    }
+
+    #[inline(never)]
+    fn validate_type_slow(
         &mut self,
         value: &CheckedValue,
         expected: &Type,

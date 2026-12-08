@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source_snapshot": "9084354014bb1373e06a3f1402f173e354f420b326449435b05cf2e8d3f4196f",
+  "source_snapshot": "8e3add15327c5a0740c5e4d599e2d58aed5de6bd9affe453a200f0b0f871a039",
   "source_scope": "Exact current shared manifests, lockfile and crate inputs for bytecode v15 (fast text/base64url + ReturnUnit + v14 crypto/bitwise).",
   "files": [
     {
@@ -230,18 +230,18 @@
     },
     {
       "path": "crates/lyi_vm/src/checked_control.rs",
-      "bytes": 15662,
-      "sha256": "eb31f1534c88f767038090a777823848ac95010038d338a8de16d331f4c9fb29"
+      "bytes": 16057,
+      "sha256": "046097c4ebe4531c91c9b3752b4989eea23935532c648082c2688f0726d2f743"
     },
     {
       "path": "crates/lyi_vm/src/checked_value.rs",
-      "bytes": 83782,
-      "sha256": "47908a7d60ada5c777c2eb6b421b3b54263c253d8a0784789319930c216fa0da"
+      "bytes": 88451,
+      "sha256": "55bdc36fa24a83d12d5150c3bcf91b622000e32ef087ff1d2bdd7e2408d5e12f"
     },
     {
       "path": "crates/lyi_vm/src/checked_vm.rs",
-      "bytes": 86111,
-      "sha256": "17d3ea6504190827a68717be93588e347579dea500750addaa0e74bc0c9573dc"
+      "bytes": 87126,
+      "sha256": "db15f4754ea93b187bfe5ec6e7f9dc9f873850fcaf8a2115b83c5087e9f0485a"
     },
     {
       "path": "crates/lyi_vm/src/control.rs",

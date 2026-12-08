@@ -89,7 +89,7 @@ def main() -> None:
             timer = threading.Timer(0.01, tok.cancel)
             timer.start()
             try:
-                spin_fn.invoke([7], timeout_ms=5_000, max_instructions=50_000_000, cancel_token=tok)
+                spin_fn.invoke([7], timeout_ms=5_000, max_instructions=5_000_000_000, cancel_token=tok)
                 raise AssertionError("cancel token should have stopped infinite_spin")
             except QiInvocationError as exc:
                 assert exc.outcome == "cancelled", exc.payload

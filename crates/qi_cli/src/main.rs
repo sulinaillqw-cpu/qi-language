@@ -773,6 +773,11 @@ fn execute_checked(
     verified: &lyi_bytecode::VerifiedProgram,
     limits: &CheckedExecutionLimits,
 ) -> Result<lyi_vm::CheckedExecution, lyi_vm::CheckedRuntimeError> {
+    if let Some(jit_result) =
+        qi_jit::try_run_checked_function(verified, None, verified.program().entry, &[], limits)
+    {
+        return jit_result;
+    }
     if verified
         .program()
         .schema()

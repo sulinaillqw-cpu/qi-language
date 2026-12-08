@@ -449,24 +449,36 @@ impl Engine<'_, '_, '_, '_, '_> {
         Ok(())
     }
 
+    #[inline]
     fn prepare_push(&mut self, span: Span) -> Result<(), CheckedFailure> {
-        let total = sum(self.operands.len(), 1, Some(span))?;
-        self.control.ensure_operands(total, Some(span))?;
-        self.control.reserve(&mut self.operands, 1, Some(span))?;
-        self.control.charge_work(1, Some(span))
+        let total = self
+            .operands
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| overflow(Some(span)))?;
+        if total > self.limits.max_operand_slots {
+            return self.control.ensure_operands(total, Some(span));
+        }
+        if self.operands.len() == self.operands.capacity() {
+            self.control.reserve(&mut self.operands, 1, Some(span))?;
+        }
+        self.control.charge_work_fast(1, Some(span))
     }
 
+    #[inline]
     fn push_ready(&mut self, value: CheckedValue) {
         self.operands.push(value);
         self.control.record_operands(self.operands.len());
     }
 
+    #[inline]
     fn push(&mut self, value: CheckedValue, span: Span) -> Result<(), CheckedFailure> {
         self.prepare_push(span)?;
         self.push_ready(value);
         Ok(())
     }
 
+    #[inline]
     fn produce(
         &mut self,
         span: Span,
@@ -479,8 +491,9 @@ impl Engine<'_, '_, '_, '_, '_> {
         Ok(())
     }
 
+    #[inline]
     fn pop(&mut self, span: Span) -> Result<CheckedValue, CheckedFailure> {
-        self.control.charge_work(1, Some(span))?;
+        self.control.charge_work_fast(1, Some(span))?;
         let base = self
             .frames
             .last()
@@ -534,6 +547,7 @@ impl Engine<'_, '_, '_, '_, '_> {
         Ok(lyi_stdlib::float_to_string(value))
     }
 
+    #[inline]
     fn integer(&mut self, span: Span) -> Result<i64, CheckedFailure> {
         let value = self.pop(span)?;
         self.values
@@ -541,12 +555,14 @@ impl Engine<'_, '_, '_, '_, '_> {
             .map_err(|error| CheckedFailure::value(error, Some(span)))
     }
 
+    #[inline]
     fn integers(&mut self, span: Span) -> Result<(i64, i64), CheckedFailure> {
         let right = self.integer(span)?;
         let left = self.integer(span)?;
         Ok((left, right))
     }
 
+    #[inline]
     fn string<'v>(
         &mut self,
         value: &'v CheckedValue,
@@ -557,6 +573,7 @@ impl Engine<'_, '_, '_, '_, '_> {
             .map_err(|error| CheckedFailure::value(error, Some(span)))
     }
 
+    #[inline]
     fn boolean(&mut self, span: Span) -> Result<bool, CheckedFailure> {
         let value = self.pop(span)?;
         self.values
@@ -918,6 +935,7 @@ impl Engine<'_, '_, '_, '_, '_> {
         }
     }
 
+    #[inline]
     fn arithmetic(
         &mut self,
         operation: &'static str,
@@ -925,7 +943,7 @@ impl Engine<'_, '_, '_, '_, '_> {
         calculate: impl FnOnce(i64, i64) -> Option<i64>,
     ) -> Result<(), CheckedFailure> {
         let (left, right) = self.integers(span)?;
-        self.control.charge_work(1, Some(span))?;
+        self.control.charge_work_fast(1, Some(span))?;
         let value = calculate(left, right).ok_or_else(|| {
             CheckedFailure::runtime(RuntimeError::IntegerArithmetic {
                 operation,
@@ -940,6 +958,7 @@ impl Engine<'_, '_, '_, '_, '_> {
         self.produce(span, |values| values.integer(value))
     }
 
+    #[inline]
     fn shift(
         &mut self,
         operation: &'static str,
@@ -947,7 +966,7 @@ impl Engine<'_, '_, '_, '_, '_> {
         calculate: impl FnOnce(i64, u32) -> i64,
     ) -> Result<(), CheckedFailure> {
         let (left, right) = self.integers(span)?;
-        self.control.charge_work(1, Some(span))?;
+        self.control.charge_work_fast(1, Some(span))?;
         if !(0..64).contains(&right) {
             return Err(CheckedFailure::runtime(RuntimeError::IntegerArithmetic {
                 operation,
@@ -959,13 +978,14 @@ impl Engine<'_, '_, '_, '_, '_> {
         self.produce(span, |values| values.integer(value))
     }
 
+    #[inline]
     fn compare(
         &mut self,
         span: Span,
         compare: impl FnOnce(i64, i64) -> bool,
     ) -> Result<(), CheckedFailure> {
         let (left, right) = self.integers(span)?;
-        self.control.charge_work(1, Some(span))?;
+        self.control.charge_work_fast(1, Some(span))?;
         let value = compare(left, right);
         self.produce(span, |values| values.boolean(value))
     }
@@ -1012,6 +1032,21 @@ impl Engine<'_, '_, '_, '_, '_> {
                     && position.map_or(true, |position| position >= cursor.next_scalar)
             })
             .map_or((0, 0), |cursor| (cursor.next_scalar, cursor.next_byte));
+        // O(1) sequential ASCII fast path (exact 4-work cost, zero UTF-8 iterator overhead).
+        if position == Some(next_scalar) && next_byte < byte_len {
+            let byte = text.as_bytes()[next_byte];
+            if byte < 0x80 {
+                self.control.charge_work_fast(4, Some(span))?;
+                self.char_cursor = Some(StringCharCursor {
+                    _owner: value,
+                    buffer_address,
+                    byte_len,
+                    next_scalar: next_scalar + 1,
+                    next_byte: next_byte + 1,
+                });
+                return self.produce(span, |values| values.integer(i64::from(byte)));
+            }
+        }
         while next_byte < byte_len {
             // Four units cover the maximum UTF-8 scalar width. Charging before
             // decoding also checks cancellation and the invocation's deadline.
@@ -1242,6 +1277,8 @@ impl Engine<'_, '_, '_, '_, '_> {
     }
 
     fn execute(&mut self) -> Result<(String, Option<CheckedValue>), CheckedFailure> {
+        let program = self.program;
+        let has_observer = self.observer.is_some();
         loop {
             let frame_index = self
                 .frames
@@ -1252,16 +1289,13 @@ impl Engine<'_, '_, '_, '_, '_> {
                 let frame = &self.frames[frame_index];
                 (frame.function, frame.pc)
             };
-            // Copy the immutable program reference, not its instruction. This
-            // borrow is independent of the mutable stacks and budget objects.
-            let program = self.program;
             let bytecode = program.function(function).ok_or_else(|| invalid(None))?;
             let instruction = bytecode
                 .instructions
                 .get(pc)
                 .ok_or_else(|| invalid(Some(bytecode.span)))?;
             let span = instruction.span();
-            if self.observer.is_some() {
+            if has_observer {
                 self.control.check_before_instruction(span)?;
                 if let Some(observer) = self.observer.as_deref_mut() {
                     let frames = self
@@ -1962,7 +1996,7 @@ impl Engine<'_, '_, '_, '_, '_> {
                     ))
                 }
                 Instruction::LoadParam { index, .. } => {
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     self.prepare_push(span)?;
                     let frame = &self.frames[frame_index];
                     if *index >= frame.param_len {
@@ -1984,7 +2018,7 @@ impl Engine<'_, '_, '_, '_, '_> {
                     self.values
                         .validate_type(&value, expected)
                         .map_err(|error| CheckedFailure::value(error, Some(span)))?;
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     let frame = &self.frames[frame_index];
                     if *index >= frame.local_len {
                         return Err(invalid(Some(span)));
@@ -1992,7 +2026,7 @@ impl Engine<'_, '_, '_, '_, '_> {
                     self.local_storage[frame.local_base + *index] = Some(value);
                 }
                 Instruction::LoadLocal { index, .. } => {
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     self.prepare_push(span)?;
                     let frame = &self.frames[frame_index];
                     if *index >= frame.local_len {
@@ -2009,12 +2043,12 @@ impl Engine<'_, '_, '_, '_, '_> {
                 }
                 Instruction::JumpIfFalse { target, .. } => {
                     if !self.boolean(span)? {
-                        self.control.charge_work(1, Some(span))?;
+                        self.control.charge_work_fast(1, Some(span))?;
                         self.frames[frame_index].pc = *target;
                     }
                 }
                 Instruction::Jump { target, .. } => {
-                    self.control.charge_work(1, Some(span))?;
+                    self.control.charge_work_fast(1, Some(span))?;
                     self.frames[frame_index].pc = *target;
                 }
                 Instruction::Call { target, argc, .. } => self.call(*target, *argc, span)?,

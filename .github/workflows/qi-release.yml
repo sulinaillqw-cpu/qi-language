@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 1.0.1)'
+        description: 'Release version label (e.g. 1.0.2)'
         required: false
-        default: '1.0.1'
+        default: '1.0.2'
 
 permissions:
   contents: read
@@ -153,6 +153,20 @@ jobs:
           - **Zero-Rust Python wheels** (`qi_runtime-*.whl`): self-contained `pip install` packages with bundled native `qi_runtime_capi` libraries (`win_amd64`, `manylinux2014_x86_64`, `macosx_13_0_arm64`).
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
           - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
+
+          ### What's New in v1.0.2 (Native x86-64 CPU JIT, Bounded 16 MiB Resident Code Cache & 3.5× JWT / VM Hot-Path Speedup)
+          - **Zero-Dependency Native x86-64 CPU JIT (`crates/qi_jit`)**:
+            - Emits 64-byte CPU cache-line-aligned native x86-64 machine code directly from verified `lyi_bytecode` (`v10–v15`) for scalar/loop/bitwise/float/recursive functions with peephole fusions, register-pinned exact basic-block fuel metering, hardware overflow/div-zero/shift/float traps, O(1) trap unwinding, and periodic cooperative cancellation & deadline checks.
+            - Strict **W^X (`RW → RX`)** executable pages with a thread-safe bounded LRU **`ResidentCodeCache`** (default hard cap: **16 MiB / 128 programs**, lazy compile on demand, zero background threads, 0% idle CPU, physical OS release via `VirtualFree` / `munmap` on eviction).
+            - Integrated transparently into `qi_host_sdk` (keyed by program SHA-256) and `qi_cli` while keeping `#![forbid(unsafe_code)]` intact in `qi_cli`, `qi_frontend`, `qi_host_sdk`, `qi_inspection_core`, and `lyi_vm`. Zero extra crate dependencies and zero extra DLLs (`VCRUNTIME140.dll`-free verified). ARM64 and WASM fall back cleanly to `lyi_vm`.
+          - **`qi_std` & Shared Checked VM (`lyi_vm`) Hot-Path Optimizations**:
+            - `qi_std.jwt`: eliminated duplicate pure-Qi Base64URL scans and double `json.parse(payload_raw)` inside `verify_hs256` while preserving 100% of v1.0.1 security invariants — cutting instructions from **`36,355` → `10,414`** and speeding up `jwt.verify_hs256` by **3.49×** (`1,058 µs` → `303 µs`).
+            - `qi_std.text` & `qi_std.net`: zero-allocation copy-on-write run slicing in `to_lower_ascii`/`to_upper_ascii` and inline checks in `parse_url`, cutting `guardrail_policy` (`135 µs` → `101 µs`, **1.34×**) and `ssrf_ipv6_imds` (`297 µs` → `218 µs`, **1.36×**).
+            - `lyi_vm`: fast exact-cost inline scalar/string value paths, `charge_work_fast`, fast `prepare_push`, and O(1) sequential ASCII `char_at`, lifting 10k golden replay throughput by **+39.1%** (`2,085` → **`2,900.0 RPS`**, P50 `369 µs`) and 40k 8-thread C ABI soak by **+22.4%** (`8,514` → **`10,418.2 RPS`**).
+          - **Measured Cross-Language Comparison (Windows x64 Release, AMD Ryzen 9 9955HX, P50)**:
+            - `lcg_100k` (100k loop, 2.5M instr): **Qi v1.0.2 `515.0 µs`** (**106.8×** vs v1.0.1 `55,015 µs`, **15.7×** faster than Python 3.12 `8,064 µs`, **2.8×** faster than Node.js v24 V8 `1,447 µs`; native unsandboxed Rust `-O`: `286.6 µs`).
+            - `fib_24` (150k recursive calls, 1.5M instr): **Qi v1.0.2 `321.1 µs`** (**110.3×** vs v1.0.1 `35,430 µs`, **12.1×** faster than Python 3.12 `3,898 µs`; Node.js v24 V8: `276.0 µs` / P95 `364.3 µs`).
+            - 500,000-call 16-thread C ABI soak (+50 signed `.lybc` hot-swaps + 120 infinite-loop circuit breaks): **`20,462.2 RPS`**, steady RSS **`33.96 MiB`** (`+2.07 MiB` across waves 1→5), **`live_handles = 0`**.
 
           ### What's Fixed in v1.0.1 (Quality & Security Hardening — 30 Bugs Resolved)
           - **Frontend Compiler & Type Inference (`qi_frontend`)**:

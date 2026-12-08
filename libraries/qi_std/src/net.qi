@@ -382,7 +382,13 @@ fun parse_url(raw: String) -> UrlResult {
     }
     for i in 0..n {
         let ch = string_char_at(raw, i)
-        if ch <= 32 || ch == 127 || ch == 92 {
+        if ch <= 32 {
+            return UrlResult::Err("URL contains whitespace, control char, or backslash")
+        }
+        if ch == 92 {
+            return UrlResult::Err("URL contains whitespace, control char, or backslash")
+        }
+        if ch == 127 {
             return UrlResult::Err("URL contains whitespace, control char, or backslash")
         }
     }

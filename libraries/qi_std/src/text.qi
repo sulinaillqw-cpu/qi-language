@@ -75,13 +75,26 @@ fun is_ascii_whitespace(ch: Int) -> Bool {
 fun to_lower_ascii(value: String) -> String {
     let n = string_length(value)
     let out = ""
+    let run_start = 0
+    let changed = false
     for i in 0..n {
         let ch = string_char_at(value, i)
-        if ch >= 65 && ch <= 90 {
-            out += string_from_char(ch + 32)
-        } else {
-            out += string_from_char(ch)
+        if ch >= 65 {
+            if ch <= 90 {
+                if i > run_start {
+                    out += string_slice_chars(value, run_start, i)
+                }
+                out += string_from_char(ch + 32)
+                run_start = i + 1
+                changed = true
+            }
         }
+    }
+    if !changed {
+        return value
+    }
+    if run_start < n {
+        out += string_slice_chars(value, run_start, n)
     }
     return out
 }
@@ -89,13 +102,26 @@ fun to_lower_ascii(value: String) -> String {
 fun to_upper_ascii(value: String) -> String {
     let n = string_length(value)
     let out = ""
+    let run_start = 0
+    let changed = false
     for i in 0..n {
         let ch = string_char_at(value, i)
-        if ch >= 97 && ch <= 122 {
-            out += string_from_char(ch - 32)
-        } else {
-            out += string_from_char(ch)
+        if ch >= 97 {
+            if ch <= 122 {
+                if i > run_start {
+                    out += string_slice_chars(value, run_start, i)
+                }
+                out += string_from_char(ch - 32)
+                run_start = i + 1
+                changed = true
+            }
         }
+    }
+    if !changed {
+        return value
+    }
+    if run_start < n {
+        out += string_slice_chars(value, run_start, n)
     }
     return out
 }

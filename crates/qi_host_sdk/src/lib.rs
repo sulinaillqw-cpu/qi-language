@@ -15,4 +15,8 @@ pub use program::{
     usage_to_json, BoundFunction, HostError, HostErrorKind, MeasuredInvocation, Program,
     SourceLocation, StageTimingsUs,
 };
+pub use qi_jit::{
+    cache_stats as jit_cache_stats, is_native_jit_supported, CacheConfig as JitCacheConfig,
+    CacheStats as JitCacheStats,
+};
 pub use stdlib::StdAttachmentMode;

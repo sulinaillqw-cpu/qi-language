@@ -90,6 +90,7 @@ jobs:
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |
           set -euo pipefail
+          cargo test --release -p qi_jit --locked
           (cd libraries/qi_std && ../../target/release/qi test)
           ./target/release/qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
           for pack in sql_readonly ssrf_egress dlp_secret finance_spend; do
@@ -115,7 +116,7 @@ jobs:
           )
           node examples/mcp_guardrail_proxy/test_mcp_proxy.mjs
           node examples/mcp_guardrail_proxy/test_mcp_http_gateway.mjs
-          python3 scripts/stage-release-archive.py --version 1.0.1 --target linux-x64 --package-sdks --verify-wheel
+          python3 scripts/stage-release-archive.py --version 1.0.2 --target linux-x64 --package-sdks --verify-wheel
           QI_TEST_BIN="$(pwd)/target/release/qi" node --test editors/vscode-qi/test/protocol.test.cjs editors/vscode-qi/test/commands.test.cjs
 
   macos-enterprise:
@@ -161,6 +162,7 @@ jobs:
         working-directory: ${{ env.CI_SOURCE_PREFIX }}/qi
         run: |
           set -euo pipefail
+          cargo test --release -p qi_jit --locked
           (cd libraries/qi_std && ../../target/release/qi test)
           ./target/release/qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
           for pack in sql_readonly ssrf_egress dlp_secret finance_spend; do
@@ -183,7 +185,7 @@ jobs:
           )
           node examples/mcp_guardrail_proxy/test_mcp_proxy.mjs
           node examples/mcp_guardrail_proxy/test_mcp_http_gateway.mjs
-          python3 scripts/stage-release-archive.py --version 1.0.1 --target macos-arm64 --package-sdks --verify-wheel
+          python3 scripts/stage-release-archive.py --version 1.0.2 --target macos-arm64 --package-sdks --verify-wheel
           (
             cd platforms/inspection-apple
             swift test -Xlinker -L"$(pwd)/../../target/release" -Xlinker -rpath -Xlinker "$(pwd)/../../target/release"

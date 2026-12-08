@@ -301,6 +301,20 @@ fn default_preparation_limits() -> PreparationLimits {
 }
 
 impl Program {
+    fn jit_cache_key(&self) -> Option<[u8; 32]> {
+        let bytes = self.sha256.as_bytes();
+        if bytes.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
+            let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
+            out[i] = (hi << 4) | lo;
+        }
+        Some(out)
+    }
+
     pub fn compile(name: &str, source: &str) -> Result<Self, HostError> {
         Self::compile_sources(&[QiSourceFile {
             name: name.to_owned(),
@@ -725,13 +739,23 @@ impl Program {
         let arguments =
             arguments.map_err(|error| value_error(Stage::Input, error, usage.clone()))?;
         drop(input);
-        let result = run_checked_function_with_lists(
+        let result = qi_jit::try_run_checked_function_with_lists(
             &self.verified,
+            self.jit_cache_key(),
             function.function,
             &arguments,
             &limits.execution,
             &limits.lists,
-        );
+        )
+        .unwrap_or_else(|| {
+            run_checked_function_with_lists(
+                &self.verified,
+                function.function,
+                &arguments,
+                &limits.execution,
+                &limits.lists,
+            )
+        });
         let execution = match result {
             Ok(result) => {
                 usage.execution = Some(result.execution.execution_usage);
@@ -904,13 +928,23 @@ impl Program {
         drop(input);
 
         let run_start = Instant::now();
-        let result = run_checked_function_with_lists(
+        let result = qi_jit::try_run_checked_function_with_lists(
             &self.verified,
+            self.jit_cache_key(),
             function.function,
             &encoded_args,
             &limits.execution,
             &limits.lists,
-        );
+        )
+        .unwrap_or_else(|| {
+            run_checked_function_with_lists(
+                &self.verified,
+                function.function,
+                &encoded_args,
+                &limits.execution,
+                &limits.lists,
+            )
+        });
         let run_us = run_start.elapsed().as_micros() as u64;
         let execution = match result {
             Ok(result) => {

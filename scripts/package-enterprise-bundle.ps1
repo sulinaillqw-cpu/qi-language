@@ -5,7 +5,7 @@ into `target/release-bundle/` (leaving historical `dist/` untouched), with
 a deterministic `SHA256SUMS.txt` manifest and zip archive.
 #>
 param(
-    [string]$Version = "1.0.1",
+    [string]$Version = "1.0.2",
     [switch]$Offline,
     [switch]$SkipBuild
 )

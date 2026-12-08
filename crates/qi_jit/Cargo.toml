@@ -1,0 +1,13 @@
+[package]
+name = "qi_jit"
+version = "1.0.2"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Zero-dependency native x86-64 CPU JIT backend and bounded LRU resident code cache for Qi"
+
+[dependencies]
+lyi_bytecode = { path = "../../../lianyi编程语言/crates/lyi_bytecode" }
+lyi_diagnostics = { path = "../../../lianyi编程语言/crates/lyi_diagnostics" }
+lyi_hir = { path = "../../../lianyi编程语言/crates/lyi_hir" }
+lyi_vm = { path = "../../../lianyi编程语言/crates/lyi_vm" }

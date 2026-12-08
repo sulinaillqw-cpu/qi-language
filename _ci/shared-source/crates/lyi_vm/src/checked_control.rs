@@ -267,6 +267,17 @@ impl<'a> CheckedControl<'a> {
         span: Option<Span>,
     ) -> Result<(), CheckedFailure> {
         self.checkpoint(span)?;
+        self.charge_work_fast(amount, span)
+    }
+
+    /// Charges work inside an instruction that has already passed `before_instruction`'s
+    /// cancellation/deadline checkpoint, avoiding 4-6 redundant atomic loads per opcode.
+    #[inline(always)]
+    pub(crate) fn charge_work_fast(
+        &mut self,
+        amount: u64,
+        span: Option<Span>,
+    ) -> Result<(), CheckedFailure> {
         let total = self
             .usage
             .work

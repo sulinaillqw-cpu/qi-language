@@ -1,4 +1,4 @@
-# Qi（鳍） v1.0
+# Qi（鳍） v1.0.2
 
 > [English README](README_EN.md) · [AI 速查卡 (`llms.txt`)](llms.txt) · [在线 WASM Playground](https://sulinaillqw-cpu.github.io/qi-language/) · [3 分钟零环境上手](docs/QUICKSTART.md) · [最新版本下载](https://github.com/sulinaillqw-cpu/qi-language/releases/latest)
 
@@ -15,7 +15,7 @@
 **Qi（鳍）的核心价值：**
 1. **绝对可控，不失控不崩宿主**：每次执行均受指令数、工作量、槽位、调用深度、绝对 deadline 与取消令牌的协作式管控；超时或死循环毫秒级熔断，且不泄露中间态、不污染已提交数据。
 2. **强确定性与零 `unsafe` 安全内核**：无隐式文件/网络/时钟副作用，内置线性时间防 ReDoS 正则（`qi_std.pattern`）、精确无漂移定点数（`qi_std.decimal`）、拒收重复键防走私的 JSON 解析器（`qi_std.json`）与 SSRF 出站识别（`qi_std.net`）。
-3. **极轻运行、热切可回滚**：峰值内存 ~9 MiB、无 GC 抖动；支持 Ed25519 根信任签名、多租户隔离、**Shadow 影子双跑字段级 Diff 对比**、历史黄金数据集回放（`qi replay`）与连续故障自动回滚。
+3. **原生 x86-64 CPU JIT + 极轻有界常驻内存**：`v1.0.2` 新增零外部依赖原生 x86-64 JIT（[`crates/qi_jit`](crates/qi_jit)），64 字节 Cache Line 对齐 + W^X (`RW→RX`) + **16 MiB / 128 程序硬上限 LRU 常驻缓存**（空闲 0% CPU，淘汰即物理归还 OS），纯数值循环与递归最高提速 **110×**（快于 Python 3.12 `12×–16×`、循环快于 Node.js v24 V8 `2.8×`），仍保持 100% 精确指令计费与协作取消；常规规则峰值内存 ~9–34 MiB、无 GC 抖动，支持 Ed25519 根信任签名、多租户隔离、**Shadow 影子双跑字段级 Diff 对比**、历史黄金数据集回放（`qi replay`）与连续故障自动回滚。
 4. **全新电脑零环境开箱即用**：官方发布包中的 Windows `qi.exe` 采用静态 CRT（无需 VC++ 运行库），Linux `qi` 采用 `musl` 全静态链接（不依赖宿主机 glibc 版本），且整套 `qi_std` 标准库已内嵌在可执行文件中——**无需安装 Rust、Python 或 Node**。
 
 ---
@@ -92,8 +92,11 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
                 ▼
           lyi_bytecode::VerifiedProgram（v10–v15 受检字节码）
                 │
-                ▼
-          lyi_vm（受检虚拟机：内联标量 / 32路持久化分块 List / 扁平调用栈 / 协作额度控制）
+       ┌────────┴────────────────────────────┐
+       ▼                                     ▼
+ qi_jit（x86-64 原生 CPU JIT）         lyi_vm（零 unsafe 受检虚拟机）
+ 64B 缓存行对齐 · W^X · 16MiB LRU     内联标量 · 持久化 List · 密码学原语
+       └────────┬────────────────────────────┘
                 │
         ┌───────┼──────────────────┬──────────────────┬──────────────────┐
         ▼       ▼                  ▼                  ▼                  ▼
@@ -129,19 +132,31 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 | 长驻整轮 CPU（`ready→done`） | 1,781–1,813 ms | **422–438 ms** | **~4.15×** |
 | 长驻生命周期峰值内存 | 8.77 MiB | **8.98 MiB** | 持平 |
 
-> 客观边界：Qi（鳍）当前采用受检字节码解释执行，绝对延迟仍高于原生编译的 Go / .NET JIT；其核心取舍在于极低内存（~9 MiB）、强确定性与细粒度指令/工作量/取消控制。完整对照见 [QI_COMPARISON_PILOT_20261117.md](docs/QI_COMPARISON_PILOT_20261117.md)。
+> 客观边界：字符串/JSON/正则类规则走零 `unsafe` 受检字节码解释器 + Rust 原生密码学原语，其单次纯解析延迟仍高于无沙箱的 C/C++ 原生库；纯数值循环/递归在 x86-64 上走 `qi_jit` 原生机器码（ARM64 与 WASM 自动回退到 `lyi_vm`）。完整早期对照见 [QI_COMPARISON_PILOT_20261117.md](docs/QI_COMPARISON_PILOT_20261117.md)。
 
-### 决策系统吞吐、多租户压测与字节码 v14/v15 高频原语实测（v1.0.0，Windows x64 Release）
+### v1.0.2 性能榜单与主流语言同机实测（Windows x64 Release，AMD Ryzen 9 9955HX）
 
-| 基准项目 | 实测规模与配置 | 确定性指令数 | 吞吐 / 延迟（P50 / P95） | 性能提升与隔离结果 |
-| --- | --- | ---: | --- | --- |
-| **v15 完整 JWT HS256 签发**（`jwt.sign_hs256`） | Header+Payload+HMAC-SHA256+Base64URL（30 轮） | **`61`** | **6 µs** / **8 µs**（~16 万次/秒） | 相比 v0.7 提速 **~3,000×**，比 v0.8 再快 **~25×** |
-| **v15 完整 JWT HS256 验签**（`jwt.verify_hs256`） | 分段+Base64URL+防走私 JSON+`alg`+`exp`+定长验签 | **`8,315`** | **331 µs** / **341 µs** | 比 v0.8（1.05 ms / 36,341 指令）再快 **3.2×**，相比 v0.7 累计提速 **55.6×** |
-| **v15 Base64URL / 文本切分** | `base64url_encode` / `base64url_decode` / `text.split` | `6` / `27` / `122` | **1 µs** / **2 µs** / **6 µs** | 提速 **57× ～ 145×**，64B 分块计量 + 零 `unsafe` |
-| **v14 原生受检密码学**（`hash.*`） | `sha256("abc")` / `hmac_sha256` / `constant_time_eq` | `6` / `8` / `8` | **1 µs** / **2 µs** / **1 µs** | SHA-256 提速 **~4,600×** · HMAC-SHA256 提速 **~8,600×** |
-| **10k 黄金决策回放**（`qi replay`） | 10,000 条规则用例（单线程） | `95,765,692`（均值 `9,576`） | **1,968–2,633 RPS** · **414–577 µs** | 10,000/10,000 全匹配，跨版本漂移 `±0` |
-| **40k 多租户 C ABI 压测**（`benchmark_10k_soak.py`） | 40,000 次调用 · 8 并发 · 80 次签名热切 · 120 次死循环熔断 | 硬熔断精准隔离 | **9,920 RPS** · **758 µs** / **1.22 ms** | 稳态 RSS `~36 MiB`，**`live_handles = 0`** |
-| **浏览器零安装 WASM Playground**（`qi_wasm.wasm`） | `wasm32-unknown-unknown`（1.73 MiB，纯前端无后端） | JWT 签发+验签+JSON 提取 `12,238` | 毫秒级浏览器沙箱执行 + Shadow 双跑 Diff | 100% 离线无 CDN，Node.js / 浏览器零环境运行 |
+以下全部基于同一台主机、同口径实测（P50 延迟；Qi 全程开启**精确指令计费 + 溢出/除零保护 + 协作取消沙箱**，Python / Node / Rust 对照组为无沙箱原生执行）：
+
+| 测试场景 | Qi v1.0.1（优化前） | **Qi v1.0.2（当前）** | v1.0.2 提速 | Python 3.12 | Node.js v24 (V8) | 原生 Rust 1.95 `-O` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **10 万次数值循环**（`lcg_100k`，250 万指令，C ABI） | 55,015.2 µs | **515.0 µs**（P95 528.9） | **106.8×** | 8,063.8 µs（慢 **15.7×**） | 1,446.8 µs（慢 **2.8×**） | 286.6 µs（无沙箱） |
+| **15 万次递归调用**（`fib_24`，150 万指令，C ABI） | 35,429.9 µs | **321.1 µs**（P95 327.1） | **110.3×** | 3,898.1 µs（慢 **12.1×**） | 276.0 µs（P95 364.3） | 80.4 µs（无沙箱） |
+| **冷启动隔离沙箱编译+执行**（单次） | 43.8 µs | **41.6 µs**（热调用 **14.0 µs**） | 1.05× | 24,463.9 µs（子进程） | 550.7 µs（`vm.Context`，慢 **13.2×**） | — |
+| **完整 JWT HS256 签发**（`jwt.sign_hs256`，纯 VM） | 5 µs（61 指令） | **6 µs**（P95 6 µs，~16 万次/秒） | 持平（比 v0.7 快 ~3,000×） | — | — | — |
+| **完整 JWT HS256 验签 + 防走私 JSON**（纯 VM） | 1,058 µs（36,355 指令） | **303 µs**（`10,414` 指令） | **3.49×**（根治 v1.0.1 回退） | 5.7 µs（C 扩展无沙箱） | 2.9 µs（C++ 无沙箱） | — |
+| **AI 安全护栏策略**（`guardrail_policy`，纯 VM） | 135 µs（5,240 指令） | **101 µs**（`4,593` 指令，P95 111） | **1.34×** | 3.1 µs | 0.8 µs | — |
+| **IPv6/URL SSRF 防护**（`ssrf_ipv6_imds`，纯 VM） | 297 µs（11,273 指令） | **218 µs**（`9,710` 指令，P95 228） | **1.36×** | 6.5 µs | — | — |
+| **高频密码学/编解码原语**（`sha256`/`hmac`/`b64url`） | 1–2 µs | **1–2 µs**（`6–27` 指令） | 保持 **120×–8,600×** | 0.4–1.5 µs | 0.8–1.7 µs | — |
+
+### 规模化吞吐、50 万次 16 并发压测与常驻内存实测（v1.0.2）
+
+| 规模化压测项目 | 实测规模与配置 | 确定性指标 | 吞吐 / 延迟（P50 / P95） | 内存与零泄漏结果 |
+| --- | --- | --- | --- | --- |
+| **50 万次 16 并发 C ABI 长稳压测** | 500,000 次调用 · 16 线程 · 50 次签名热切 · 120 次死循环熔断 | 硬熔断精准隔离 | **20,462.2 RPS** · **618.8 µs** / **1.85 ms** | RSS `27.82 → 33.96 MiB`（稳态增 `+2.07 MiB`），**`live_handles = 0`** |
+| **10k 黄金决策回放**（`qi replay`） | 10,000 条规则用例（单线程） | `95,765,692`（均值 `9,576`） | **2,900.0 RPS** · **369 µs** / **515 µs** | 10,000/10,000 全匹配，跨版本漂移 `±0`（吞吐较 v1.0.0 提升 **+39.1%**） |
+| **40k 多租户 C ABI 压测** | 40,000 次调用 · 8 并发 · 80 次签名热切 · 120 次死循环熔断 | 26 条护栏包 `2,056,953` 指令 | **10,418.2 RPS** · **759.8 µs** / **1.10 ms** | 稳态 RSS `~39.6 MiB`，**`live_handles = 0`**（吞吐提升 **+22.4%**） |
+| **浏览器零安装 WASM Playground** | `wasm32-unknown-unknown`（1.73 MiB，纯前端无后端） | JWT 签发+验签+JSON 提取 `12,238` | 毫秒级浏览器沙箱执行 + Shadow 双跑 Diff | 100% 离线无 CDN，Node.js / 浏览器零环境运行 |
 
 ---
 
@@ -149,7 +164,7 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 | 平台 / 目标 | 当前已实现内容 | 已验证范围 | 仍需目标硬件/外部环境的验收项 |
 | --- | --- | --- | --- |
-| **Windows x64** | 静态 CRT 零依赖 `qi.exe`、C ABI / JNI / N-API 原生库、Python/Node/.NET 9/Java SDK、AI/MCP 样板、VS Code 扩展、桌面巡检应用、SQLite v1/v2 迁移 | 全工作区测试、`qi_inspection_core --release`、111 项兼容契约（v10–v14）、`qi_std` 23 项测试、四语言熔断与零泄漏、静态导入表与零环境隔离实测、10k/40k 压测与 v14 密码学基准 | Go cgo 本地未装 Go（已由 Ubuntu/macOS CI 实测）；商业 EV 代码签名 |
+| **Windows x64** | 静态 CRT 零依赖 `qi.exe`、x86-64 原生 CPU JIT（`qi_jit`，16 MiB 有界常驻）、C ABI / JNI / N-API 原生库、Python/Node/.NET 9/Java SDK、AI/MCP 样板、VS Code 扩展、桌面巡检应用、SQLite v1/v2 迁移 | 全工作区测试（含 `qi_jit`）、`qi_inspection_core --release`、119 项兼容契约（v10–v15）、`qi_std` 24/24 项测试、四语言熔断与零泄漏、静态导入表与零环境隔离实测、10k/40k/500k 压测与跨语言基准 | Go cgo 本地未装 Go（已由 Ubuntu/macOS CI 实测）；商业 EV 代码签名 |
 | **Linux x64 & macOS arm64** | Linux `musl` 全静态 `qi` + Ubuntu 22.04 兼容 `.so`、macOS arm64 `qi` + `.dylib`、Go cgo 网关、Python `.whl` / Node `.tgz`、`qi_inspection_apple` + Swift Package / XCFramework | GitHub Actions Ubuntu & macOS arm64 CI：全量原生构建、零环境包验证、`qi_std`、策略包回放、Python/Node/Java/Go cgo 网关、MCP 网关、预编译 wheel 独立验包、macOS `swift test` 与 XCFramework | iOS / iPadOS 真机签名与 SwiftUI 界面运行 |
 | **Android** | JNI 桥接、Kotlin/Gradle 工程、16 KiB ELF 对齐、Release 签名与 ProGuard 配置、真机核验脚本 | API 35 x86_64 模拟器托管 CI 16 阶段 UI 验收、离线双 ABI 16 KiB 对齐核验 | 物理 arm64 手机与真实 16 KiB 页设备实机运行、正式 Release Keystore 签名归档 |
 | **公共生态** | 自建签名 HTTP Registry（`qi deps publish/serve`）、`qi release sign/verify`、`qi self-update --check` | 本地真实 TCP/HTTP 端到端测试、防降级/防篡改测试、v1→v2 迁移与故障回滚测试 | 公网域名托管服务、PyPI/npm 官方源发布、外部长期生产数据 |
@@ -185,10 +200,10 @@ cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_
 .\scripts\verify-enterprise-suite.ps1 -Offline
 
 # 打包并执行零环境裸机包验证
-python scripts\stage-release-archive.py --version 1.0.1 --target windows-x64 --package-sdks --verify-wheel
-python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.0.1-windows-x64.zip --target windows-x64
+python scripts\stage-release-archive.py --version 1.0.2 --target windows-x64 --package-sdks --verify-wheel
+python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.0.2-windows-x64.zip --target windows-x64
 ```
 
 ### 工作区目录与关键文档
-- **核心 Crate**：`crates/qi_frontend`（前端）· `crates/qi_cli`（CLI/LSP/DAP/Hub/Playground）· `crates/qi_host_sdk`（嵌入式治理 SDK）· `crates/qi_runtime_{capi,jni,napi}`（多语言原生桥接）· `crates/qi_app_runner`（受限本地 I/O）· `crates/qi_inspection_{core,desktop,android,apple}`（跨端巡检业务与 SQLite 安全存储）
+- **核心 Crate**：`crates/qi_frontend`（前端）· `crates/qi_jit`（x86-64 原生 CPU JIT + 16 MiB 有界 LRU 缓存）· `crates/qi_cli`（CLI/LSP/DAP/Hub/Playground/MCP）· `crates/qi_host_sdk`（嵌入式治理 SDK）· `crates/qi_wasm`（浏览器 WASM 沙箱）· `crates/qi_runtime_{capi,jni,napi}`（多语言原生桥接）· `crates/qi_app_runner`（受限本地 I/O）· `crates/qi_inspection_{core,desktop,android,apple}`（跨端巡检业务与 SQLite 安全存储）
 - **使用文档**：[3 分钟上手指南](docs/QUICKSTART.md) · [语言参考](docs/language-reference/REFERENCE.md) · [标准库 `qi_std`](libraries/qi_std/README.md) · [工具链指南](docs/language-toolchain/README.md) · [宿主 SDK 文档](docs/host-sdk/README.md) · [官方策略包](policies/README.md) · [AI 框架集成](examples/integrations/README.md) · [开源协议 MIT](LICENSE)
