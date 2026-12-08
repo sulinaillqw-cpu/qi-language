@@ -165,6 +165,44 @@ fn lower_statements(
     Ok(())
 }
 
+/// Returns true if any reachable statement breaks out of the immediately
+/// enclosing loop (without descending into nested loops).
+fn statements_contain_break(statements: &[TypedStmt]) -> bool {
+    for statement in statements {
+        match &statement.kind {
+            TypedStmtKind::Break => return true,
+            TypedStmtKind::Return(_) | TypedStmtKind::ReturnUnit | TypedStmtKind::Continue => {
+                return false;
+            }
+            TypedStmtKind::Conditional {
+                then_block,
+                else_block,
+                ..
+            } => {
+                if statements_contain_break(&then_block.statements)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|b| statements_contain_break(&b.statements))
+                {
+                    return true;
+                }
+            }
+            TypedStmtKind::Match { arms, .. } => {
+                if arms
+                    .iter()
+                    .any(|arm| statements_contain_break(&arm.body.statements))
+                {
+                    return true;
+                }
+            }
+            // Breaks inside nested loops target those inner loops, not the outer loop.
+            TypedStmtKind::Loop { .. } => {}
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Returns true when one sequential body cannot fall through. This is a small
 /// structural proof; source sema supplies the user diagnostic, while lowering
 /// protects publicly constructible HIR.
@@ -172,6 +210,7 @@ fn statements_guarantee_return(statements: &[TypedStmt]) -> bool {
     for statement in statements {
         match &statement.kind {
             TypedStmtKind::Return(_) | TypedStmtKind::ReturnUnit => return true,
+            TypedStmtKind::Break | TypedStmtKind::Continue => return false,
             TypedStmtKind::Conditional {
                 then_block,
                 else_block: Some(else_block),
@@ -181,11 +220,12 @@ fn statements_guarantee_return(statements: &[TypedStmt]) -> bool {
             {
                 return true;
             }
-            // A loop whose condition is the constant `true` always runs its
-            // body at least once, so a body that cannot fall through means
-            // the whole loop cannot fall through either.
+            // A loop whose condition is the constant `true` cannot fall through
+            // iff its body has no `Break` targeting this loop AND either returns
+            // or loops unconditionally.
             TypedStmtKind::Loop { condition, body }
                 if matches!(condition.kind, TypedExprKind::Bool(true))
+                    && !statements_contain_break(&body.statements)
                     && statements_guarantee_return(&body.statements) =>
             {
                 return true;
@@ -528,11 +568,23 @@ fn lower_loop(
         });
     }
 
-    let false_jump = instructions.len();
-    instructions.push(Instruction::JumpIfFalse {
-        target: usize::MAX,
-        span: condition.span,
-    });
+    let false_jump = if matches!(condition.kind, TypedExprKind::Bool(true))
+        && !statements_contain_break(&body.statements)
+        && statements_guarantee_return(&body.statements)
+    {
+        // Constant-true loop with guaranteed return and no break never exits
+        // past the loop; omitting the unreachable `JumpIfFalse` prevents an
+        // out-of-bounds target when the loop terminates the function.
+        instructions.pop();
+        None
+    } else {
+        let idx = instructions.len();
+        instructions.push(Instruction::JumpIfFalse {
+            target: usize::MAX,
+            span: condition.span,
+        });
+        Some(idx)
+    };
 
     let mut body_locals = initialized_locals.to_vec();
     loops.push(LoopContext {
@@ -560,7 +612,9 @@ fn lower_loop(
     let context = loops
         .pop()
         .expect("the loop context pushed above is still on the stack");
-    patch_branch_target(instructions, false_jump, after_loop);
+    if let Some(fj) = false_jump {
+        patch_branch_target(instructions, fj, after_loop);
+    }
     for break_jump in context.break_patches {
         patch_branch_target(instructions, break_jump, after_loop);
     }
@@ -5421,5 +5475,111 @@ mod tests {
             )),
             Err(BytecodeLoweringError::TryReturnType { .. })
         ));
+    }
+
+    #[test]
+    fn while_true_guaranteed_return_has_valid_targets_and_break_stays_reachable() {
+        // Case 1: while true { return 1 } — no out-of-bounds JumpIfFalse past end of function.
+        let module1 = TypedModule::new(
+            ModuleId::new(0),
+            "m",
+            "src/m.lyi",
+            vec![HirFunctionId::new(0)],
+            None,
+        );
+        let fn1 = TypedFunction::new(
+            HirFunctionId::new(0),
+            ModuleId::new(0),
+            "always_ret",
+            span(),
+            vec![],
+            Type::Int,
+            vec![TypedStmt::loop_stmt(
+                span(),
+                TypedExpr::boolean(span(), true),
+                TypedBlock::new(
+                    span(),
+                    vec![TypedStmt::return_value(span(), TypedExpr::integer(span(), 1))],
+                ),
+            )],
+        );
+        let bc1 = lower_typed_program(&TypedProgram::new(
+            HirFunctionId::new(0),
+            vec![module1],
+            vec![fn1],
+        ))
+        .expect("while true { return 1 } must lower cleanly");
+        let len1 = bc1.functions[0].instructions.len();
+        for inst in &bc1.functions[0].instructions {
+            match *inst {
+                Instruction::Jump { target, .. } | Instruction::JumpIfFalse { target, .. } => {
+                    assert!(target < len1, "jump target {target} out of bounds {len1}");
+                }
+                _ => {}
+            }
+        }
+
+        // Case 2: while true { if cond { break } return 1 } + return 2 — break exit MUST be preserved.
+        let module2 = TypedModule::new(
+            ModuleId::new(0),
+            "m",
+            "src/m.lyi",
+            vec![HirFunctionId::new(0)],
+            None,
+        );
+        let fn2 = TypedFunction::new(
+            HirFunctionId::new(0),
+            ModuleId::new(0),
+            "break_or_ret",
+            span(),
+            vec![TypedParameter::new(
+                ParameterId::new(0),
+                "cond",
+                span(),
+                Type::Bool,
+            )],
+            Type::Int,
+            vec![
+                TypedStmt::loop_stmt(
+                    span(),
+                    TypedExpr::boolean(span(), true),
+                    TypedBlock::new(
+                        span(),
+                        vec![
+                            TypedStmt::conditional(
+                                span(),
+                                TypedExpr::parameter(span(), ParameterId::new(0), Type::Bool),
+                                TypedBlock::new(span(), vec![TypedStmt::break_stmt(span())]),
+                                None,
+                            ),
+                            TypedStmt::return_value(span(), TypedExpr::integer(span(), 1)),
+                        ],
+                    ),
+                ),
+                TypedStmt::return_value(span(), TypedExpr::integer(span(), 2)),
+            ],
+        );
+        let bc2 = lower_typed_program(&TypedProgram::new(
+            HirFunctionId::new(0),
+            vec![module2],
+            vec![fn2],
+        ))
+        .expect("while true with conditional break followed by return must lower cleanly");
+        let len2 = bc2.functions[0].instructions.len();
+        assert!(
+            bc2.functions[0]
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instruction::ConstInt { value: 2, .. })),
+            "post-loop return 2 must remain reachable via break"
+        );
+        for inst in &bc2.functions[0].instructions {
+            match *inst {
+                Instruction::Jump { target, .. } | Instruction::JumpIfFalse { target, .. } => {
+                    assert!(target < len2, "jump target {target} out of bounds {len2}");
+                }
+                _ => {}
+            }
+        }
     }
 }

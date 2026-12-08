@@ -868,6 +868,16 @@ fun cmp(left: Decimal, right: Decimal) -> Int {
         if right.mantissa == 0 {
             return 0
         }
+        if right.mantissa > 0 {
+            return -1
+        }
+        return 1
+    }
+    if right.mantissa == 0 {
+        if left.mantissa > 0 {
+            return 1
+        }
+        return -1
     }
     if neg_a {
         if !neg_b {
@@ -883,6 +893,48 @@ fun cmp(left: Decimal, right: Decimal) -> Int {
         if left.mantissa < right.mantissa { return -1 }
         if left.mantissa > right.mantissa { return 1 }
         return 0
+    }
+    // Guard against arbitrary caller-constructed Decimal scales (> 18 apart or overflowing subtraction).
+    // Two non-zero i64 mantissas can have at most 19 decimal digits; if scales differ by > 18,
+    // the one with the smaller scale (or larger order of magnitude) strictly dominates without pow10.
+    let diff_gt_18 = false
+    if left.scale > right.scale {
+        if right.scale < 0 && left.scale > int_max_value() + right.scale {
+            diff_gt_18 = true
+        } else if left.scale - right.scale > 18 {
+            diff_gt_18 = true
+        }
+    } else {
+        if left.scale < 0 && right.scale > int_max_value() + left.scale {
+            diff_gt_18 = true
+        } else if right.scale - left.scale > 18 {
+            diff_gt_18 = true
+        }
+    }
+    if diff_gt_18 {
+        // Compute decimal digit count (1..=19) of |mantissa| without overflow.
+        let da = 1
+        let ta = if left.mantissa == int_min_value() { int_max_value() } else if left.mantissa < 0 { -left.mantissa } else { left.mantissa }
+        while ta >= 10 {
+            ta = ta / 10
+            da += 1
+        }
+        let db = 1
+        let tb = if right.mantissa == int_min_value() { int_max_value() } else if right.mantissa < 0 { -right.mantissa } else { right.mantissa }
+        while tb >= 10 {
+            tb = tb / 10
+            db += 1
+        }
+        // Compare (da - left.scale) vs (db - right.scale) as (da - db) vs (left.scale - right.scale)
+        // Since |left.scale - right.scale| >= 19 > |da - db| (<= 18), the smaller scale ALWAYS has
+        // strictly larger magnitude (because |left.mantissa| >= 1 and |right.mantissa| >= 1).
+        if left.scale < right.scale {
+            if neg_a { return -1 }
+            return 1
+        } else {
+            if neg_a { return 1 }
+            return -1
+        }
     }
     let target_scale = left.scale
     if right.scale > target_scale {

@@ -1,0 +1,124 @@
+import codec
+import decimal
+import json
+import jwt
+import net
+
+fun main() {
+    // 1. JSON: huge scientific floats must return Err cleanly (never trap VM LYI5026)
+    match json.parse("1000000000e300") {
+        json.JsonParseResult::Ok(_) => { assert(false) }
+        json.JsonParseResult::Err(_) => {}
+    }
+    match json.parse("-1000000000e300") {
+        json.JsonParseResult::Ok(_) => { assert(false) }
+        json.JsonParseResult::Err(_) => {}
+    }
+    assert(!json.is_valid("1000000000e300"))
+
+    // JSON float stringify -> parse round-trip on 1e70 (73 chars)
+    match json.parse("1e70") {
+        json.JsonParseResult::Ok(doc) => {
+            let s = json.stringify(doc)
+            match json.parse(s) {
+                json.JsonParseResult::Ok(_) => {}
+                json.JsonParseResult::Err(_) => { assert(false) }
+            }
+        }
+        json.JsonParseResult::Err(_) => { assert(false) }
+    }
+
+    // 2. JWT: unauthenticated exp=i64::MAX must fail cleanly without overflow trap
+    let bad_overflow = codec.base64url_encode("{\"alg\":\"HS256\"}") + "." +
+        codec.base64url_encode("{\"exp\":9223372036854775807}") + ".notvalid"
+    match jwt.verify_hs256(bad_overflow, "secret", 1_750_000_000, 30) {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => {}
+    }
+    // Even if legitimately signed, exp=i64::MAX with leeway=30 must not trap
+    let signed_max_exp = jwt.sign_hs256("{\"exp\":9223372036854775807,\"sub\":\"u\"}", "secret")
+    match jwt.verify_hs256(signed_max_exp, "secret", 1_750_000_000, 30) {
+        jwt.JwtResult::Ok(tok) => { assert(tok.sub == "u") }
+        jwt.JwtResult::Err(_) => { assert(false) }
+    }
+
+    // JWT RFC 7519 §4.1.4: exp == now_unix_sec (with leeway 0) MUST be rejected
+    let tok_eq = jwt.sign_hs256("{\"exp\":1000}", "secret")
+    match jwt.verify_hs256(tok_eq, "secret", 1000, 0) {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => {}
+    }
+    match jwt.verify_hs256(tok_eq, "secret", 999, 0) {
+        jwt.JwtResult::Ok(_) => {}
+        jwt.JwtResult::Err(_) => { assert(false) }
+    }
+
+    // JWT: negative exp, float exp, and non-numeric exp MUST NOT silently bypass
+    let tok_neg = jwt.sign_hs256("{\"exp\":-10}", "secret")
+    match jwt.verify_hs256(tok_neg, "secret", 1_750_000_000, 0) {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => {}
+    }
+    let tok_float = jwt.sign_hs256("{\"exp\":1.0}", "secret")
+    match jwt.verify_hs256(tok_float, "secret", 1_750_000_000, 0) {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => {}
+    }
+    let tok_str_exp = jwt.sign_hs256("{\"exp\":\"9999999999\"}", "secret")
+    match jwt.verify_hs256(tok_str_exp, "secret", 1_750_000_000, 0) {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => {}
+    }
+
+    // JWT: reject forbidden '=' padding & invalid signature chars in decode_unverified
+    match jwt.decode_unverified("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0=.abc") {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => {}
+    }
+    match jwt.decode_unverified("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.not valid!\n") {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => {}
+    }
+
+    // 3. Net: IPv6 SSRF bypasses blocked, public IPv6 allowed, invalid bracketed URL rejected
+    assert(net.is_blocked_egress_host("0000:0000:0000:0000:0000:0000:0000:0001"))
+    assert(net.is_blocked_egress_host("::0001"))
+    assert(net.is_blocked_egress_host("0:0::1"))
+    assert(net.is_blocked_egress_host("::0:1"))
+    assert(net.is_blocked_egress_host("0::ffff:169.254.169.254"))
+    assert(net.is_blocked_egress_host("::0:ffff:127.0.0.1"))
+    assert(net.is_blocked_egress_host("0000:0000:0000:0000:0000:ffff:127.0.0.1"))
+    assert(net.is_blocked_egress_host("::127.0.0.1"))
+    assert(net.is_blocked_egress_host("::1%25lo"))
+    assert(net.is_blocked_egress_host("64:ff9b::127.0.0.1"))
+    // Valid public global-unicast IPv6 addresses must NOT be false-positived
+    assert(!net.is_blocked_egress_host("fc::1"))
+    assert(!net.is_blocked_egress_host("fd:1::1"))
+    assert(!net.is_blocked_egress_host("ff:1::1"))
+    assert(!net.is_blocked_egress_host("fe8::1"))
+    assert(!net.is_blocked_egress_host("2606:4700:4700::1111"))
+
+    match net.parse_url("http://[127.0.0.1]/") {
+        net.UrlResult::Ok(_) => { assert(false) }
+        net.UrlResult::Err(_) => {}
+    }
+    match net.parse_url("http://[foo.bar]/") {
+        net.UrlResult::Ok(_) => { assert(false) }
+        net.UrlResult::Err(_) => {}
+    }
+    match net.parse_url("http://[2606:4700:4700::1111]:443/ok") {
+        net.UrlResult::Ok(u) => { assert(u.is_ipv6 && u.port == 443) }
+        net.UrlResult::Err(_) => { assert(false) }
+    }
+
+    // 4. Codec: negative byte values normalized modulo 256 (matching hex_encode_bytes)
+    assert(codec.base64_encode_bytes([-1]) == "/w==")
+    assert(codec.base64url_encode_bytes([-1]) == "_w")
+    assert(codec.base64_encode_bytes([-255]) == "AQ==")
+
+    // 5. Decimal: cmp with arbitrary caller-constructed scale >= 19 must not overflow pow10
+    assert(decimal.cmp(decimal.Decimal(mantissa: 1, scale: 0), decimal.Decimal(mantissa: 1, scale: 19)) == 1)
+    assert(decimal.cmp(decimal.Decimal(mantissa: 1, scale: 19), decimal.Decimal(mantissa: 1, scale: 0)) == -1)
+    assert(decimal.cmp(decimal.Decimal(mantissa: 0, scale: 0), decimal.Decimal(mantissa: 1, scale: 19)) == -1)
+    assert(decimal.cmp(decimal.Decimal(mantissa: -1, scale: 0), decimal.Decimal(mantissa: -1, scale: 19)) == -1)
+}

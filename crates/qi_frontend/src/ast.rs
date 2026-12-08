@@ -172,13 +172,22 @@ pub enum Stmt {
         /// Initializer expression.
         value: Expr,
     },
-    /// `return <expr>`; a bare `return` is rejected by sema (the shared IR
-    /// has no unit-return statement).
+    /// `return <expr>`; a bare `return` is permitted in Unit functions.
     Return {
         /// Whole-statement span, including the keyword.
         span: Span,
-        /// Returned expression, absent for a bare return rejected by sema.
+        /// Returned expression, absent for a bare return.
         value: Option<Expr>,
+    },
+    /// Internal tail-value yield inside a value-returning `if` / `match` expression
+    /// (`ExprKind::ValueBlock`), assigning into the expression's temporary result slot
+    /// while keeping `return`, `?`, `break`, `continue`, and outer mutations in the
+    /// enclosing function.
+    Yield {
+        /// Span of the yielded expression.
+        span: Span,
+        /// Expression producing the branch value.
+        value: Expr,
     },
     /// `if <cond> { } else { }`; `else if` desugars to a nested block.
     If {
@@ -440,6 +449,13 @@ pub enum ExprKind {
         /// Operand yielding `Result<T, E>`, `Option<T>`, `ResultInt`, `OptionInt`,
         /// or a compatible `Ok`/`Err` or `Some`/`None` enum.
         expr: Box<Expr>,
+    },
+    /// Value-returning control-flow expression (`if ... else ...`, `match ...`) whose
+    /// branches terminate in `Stmt::Yield` (or diverge via `return`/`break`/`continue`),
+    /// lowered inline inside the enclosing function without an isolated IIFE closure.
+    ValueBlock {
+        /// Block containing the desugared `Stmt::If` or `Stmt::Match`.
+        block: Block,
     },
 }
 

@@ -206,6 +206,39 @@ impl<'a> CheckedControl<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn check_before_instruction(&self, span: Span) -> Result<(), CheckedFailure> {
+        if self.limits.execution.cancellation.is_cancelled() {
+            return Err(CheckedFailure::new(
+                CheckedRuntimeErrorKind::Cancelled,
+                Some(span),
+            ));
+        }
+        if let Some(end) = self.limits.execution.deadline {
+            if self.deadline_countdown.get() == 0 && Instant::now() >= end {
+                return Err(CheckedFailure::new(
+                    CheckedRuntimeErrorKind::DeadlineExceeded,
+                    Some(span),
+                ));
+            }
+        }
+        if self.usage.instructions >= self.limits.execution.max_instructions {
+            return Err(Self::limit(
+                CheckedExecutionLimitKind::Instructions,
+                Some(span),
+            ));
+        }
+        let total = self
+            .usage
+            .work
+            .checked_add(1)
+            .ok_or_else(|| Self::overflow(Some(span)))?;
+        if total > self.limits.max_work {
+            return Err(Self::limit(CheckedExecutionLimitKind::Work, Some(span)));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
     pub(crate) fn before_instruction(&mut self, span: Span) -> Result<(), CheckedFailure> {
         self.checkpoint(Some(span))?;
         if self.usage.instructions >= self.limits.execution.max_instructions {

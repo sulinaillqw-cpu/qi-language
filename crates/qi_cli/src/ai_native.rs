@@ -114,12 +114,9 @@ pub(crate) fn suggested_edits_for_diagnostic(
     }
 
     // 2. Missing embedded `qi_std.*` import
-    if let Some(mod_name) = extract_missing_std_module(msg) {
+    if let Some(mod_name) = extract_missing_std_module(msg, text) {
         let import_line = format!("import qi_std.{mod_name} as {mod_name}\n");
-        if !text.contains(&format!("import qi_std.{mod_name}"))
-            && !text.contains(&format!("import {mod_name}\n"))
-            && !text.contains(&format!("import {mod_name}\r\n"))
-        {
+        if !has_active_std_import(text, mod_name) {
             let ins = import_insert_byte_offset(text);
             let ins_line = text[..ins].bytes().filter(|&b| b == b'\n').count() + 1;
             edits.push(SuggestedEdit {
@@ -138,20 +135,76 @@ pub(crate) fn suggested_edits_for_diagnostic(
     edits
 }
 
-fn extract_missing_std_module(message: &str) -> Option<&'static str> {
-    let patterns = [
+/// Returns true iff `source` actually declares a `fun main(...)` function (ignoring comments/strings).
+pub(crate) fn has_main_function(source: &str) -> bool {
+    let Ok(tokens) = lexer::lex(lyi_diagnostics::SourceId::new(0), source) else {
+        return false;
+    };
+    let code: Vec<&qi_frontend::lexer::TokenKind> = tokens
+        .iter()
+        .map(|t| &t.kind)
+        .filter(|k| !matches!(k, qi_frontend::lexer::TokenKind::Newline | qi_frontend::lexer::TokenKind::Eof))
+        .collect();
+    for win in code.windows(3) {
+        if matches!(win[0], qi_frontend::lexer::TokenKind::KwFun)
+            && matches!(win[1], qi_frontend::lexer::TokenKind::Ident(name) if name == "main")
+            && matches!(win[2], qi_frontend::lexer::TokenKind::LParen)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_active_std_import(text: &str, mod_name: &str) -> bool {
+    let exact_std = format!("import qi_std.{mod_name} as {mod_name}");
+    let exact_plain = format!("import {mod_name}");
+    for line in text.lines() {
+        let code = line.split("//").next().unwrap_or("").trim();
+        if code == exact_std || code == exact_plain {
+            return true;
+        }
+    }
+    false
+}
+
+fn uses_module_qualifier(text: &str, mod_name: &str) -> bool {
+    let Ok(tokens) = lexer::lex(lyi_diagnostics::SourceId::new(0), text) else {
+        return text.contains(&format!("{mod_name}."));
+    };
+    for win in tokens.windows(2) {
+        if matches!(&win[0].kind, qi_frontend::lexer::TokenKind::Ident(s) if s == mod_name)
+            && matches!(win[1].kind, qi_frontend::lexer::TokenKind::Dot)
+        {
+            return true;
+        }
+    }
+    false
+}
+fn extract_missing_std_module(message: &str, source: &str) -> Option<&'static str> {
+    let qualified_patterns = [
         "namespace member `",
         "unknown module `",
         "module `",
-        "unknown variable `",
         "unknown function `",
         "unknown type `",
     ];
-    for pat in patterns {
+    for pat in qualified_patterns {
         if let Some(rest) = message.split(pat).nth(1) {
             if let Some(raw) = rest.split('`').next() {
                 let head = raw.split('.').next().unwrap_or(raw);
                 if let Some(&known) = KNOWN_STD_MODULES.iter().find(|&&m| m == head) {
+                    if raw.contains('.') || uses_module_qualifier(source, known) {
+                        return Some(known);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rest) = message.split("unknown variable `").nth(1) {
+        if let Some(raw) = rest.split('`').next() {
+            if let Some(&known) = KNOWN_STD_MODULES.iter().find(|&&m| m == raw) {
+                if uses_module_qualifier(source, known) {
                     return Some(known);
                 }
             }
@@ -161,23 +214,79 @@ fn extract_missing_std_module(message: &str) -> Option<&'static str> {
 }
 
 fn import_insert_byte_offset(text: &str) -> usize {
-    let mut offset = 0usize;
+    let mut running = 0usize;
+    let mut insert_at = 0usize;
+    let mut seen_header = false;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
+        running += line.len();
         if trimmed.starts_with("module ") || trimmed.starts_with("import ") {
-            offset += line.len();
-        } else if trimmed.is_empty() && offset > 0 {
+            seen_header = true;
+            insert_at = running;
+        } else if trimmed.is_empty() || (!seen_header && trimmed.starts_with("//")) {
             continue;
         } else {
             break;
         }
     }
-    offset
+    debug_assert!(text.is_char_boundary(insert_at));
+    insert_at
+}
+
+fn looks_like_fn_declaration_rest(rest: &str) -> bool {
+    let mut chars = rest.trim_start().chars().peekable();
+    let Some(&first) = chars.peek() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    while let Some(&c) = chars.peek() {
+        if c == ' ' || c == '\t' {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    matches!(chars.peek(), Some('(' | '<'))
+}
+
+/// Finds the byte offset of the first `//` comment outside string literals on a single line.
+fn find_line_comment_start(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Repairs common AI-hallucinated syntax patterns outside strings/comments:
-/// - `fn ` -> `fun ` at statement/declaration start
-/// - trailing `;` at end of line
+/// - `fn name(` -> `fun name(` at declaration start (never rewrites variables named `fn`)
+/// - trailing `;` at end of code portion (preserving URLs in strings and inline `//` comments)
 fn repair_common_ai_syntax(source: &str) -> (String, Vec<Value>) {
     let mut out = String::with_capacity(source.len());
     let mut fixes = Vec::new();
@@ -192,43 +301,52 @@ fn repair_common_ai_syntax(source: &str) -> (String, Vec<Value>) {
         };
         let mut working = body.to_owned();
 
-        // Replace leading `fn ` / `pub fn ` / `priv fn ` with `fun `
+        // Replace leading `fn <ident>(` / `pub fn <ident>(` / `priv fn <ident>(` with `fun`
         let trimmed_start = working.trim_start();
         let indent_len = working.len() - trimmed_start.len();
-        if trimmed_start.starts_with("fn ") {
-            working = format!("{}fun {}", &working[..indent_len], &trimmed_start[3..]);
-            fixes.push(json!({
-                "kind": "syntax_fix",
-                "line": line_no,
-                "title": "Replace `fn` with Qi keyword `fun`",
-            }));
-        } else if trimmed_start.starts_with("pub fn ") {
-            working = format!("{}pub fun {}", &working[..indent_len], &trimmed_start[7..]);
-            fixes.push(json!({
-                "kind": "syntax_fix",
-                "line": line_no,
-                "title": "Replace `pub fn` with `pub fun`",
-            }));
-        } else if trimmed_start.starts_with("priv fn ") {
-            working = format!("{}priv fun {}", &working[..indent_len], &trimmed_start[8..]);
-            fixes.push(json!({
-                "kind": "syntax_fix",
-                "line": line_no,
-                "title": "Replace `priv fn` with `priv fun`",
-            }));
-        }
-
-        // Strip trailing `;` before end-of-line (outside `//` comments)
-        if !working.contains("//") {
-            let trimmed_end = working.trim_end();
-            if trimmed_end.ends_with(';') {
-                working = trimmed_end[..trimmed_end.len() - 1].to_owned();
+        if let Some(rest) = trimmed_start.strip_prefix("fn ") {
+            if looks_like_fn_declaration_rest(rest) {
+                working = format!("{}fun {}", &working[..indent_len], rest);
                 fixes.push(json!({
                     "kind": "syntax_fix",
                     "line": line_no,
-                    "title": "Remove unsupported trailing semicolon `;`",
+                    "title": "Replace `fn` with Qi keyword `fun`",
                 }));
             }
+        } else if let Some(rest) = trimmed_start.strip_prefix("pub fn ") {
+            if looks_like_fn_declaration_rest(rest) {
+                working = format!("{}pub fun {}", &working[..indent_len], rest);
+                fixes.push(json!({
+                    "kind": "syntax_fix",
+                    "line": line_no,
+                    "title": "Replace `pub fn` with `pub fun`",
+                }));
+            }
+        } else if let Some(rest) = trimmed_start.strip_prefix("priv fn ") {
+            if looks_like_fn_declaration_rest(rest) {
+                working = format!("{}priv fun {}", &working[..indent_len], rest);
+                fixes.push(json!({
+                    "kind": "syntax_fix",
+                    "line": line_no,
+                    "title": "Replace `priv fn` with `priv fun`",
+                }));
+            }
+        }
+
+        // Strip trailing `;` at end of code before any `//` comment (handles `"https://..."` safely).
+        let (code_part, comment_part) = match find_line_comment_start(&working) {
+            Some(pos) => (&working[..pos], &working[pos..]),
+            None => (working.as_str(), ""),
+        };
+        let trimmed_code = code_part.trim_end();
+        if let Some(without_semi) = trimmed_code.strip_suffix(';') {
+            let ws_before_comment = &code_part[trimmed_code.len()..];
+            working = format!("{without_semi}{ws_before_comment}{comment_part}");
+            fixes.push(json!({
+                "kind": "syntax_fix",
+                "line": line_no,
+                "title": "Remove unsupported trailing semicolon `;`",
+            }));
         }
 
         out.push_str(&working);
@@ -255,7 +373,11 @@ fn apply_edits_to_text(text: &str, edits: &[SuggestedEdit]) -> (String, Vec<Valu
         if edit.kind == "auto_import" && !seen_imports.insert(edit.replacement.clone()) {
             continue;
         }
-        if edit.end_byte > result.len() || edit.start_byte > edit.end_byte {
+        if edit.end_byte > result.len()
+            || edit.start_byte > edit.end_byte
+            || !result.is_char_boundary(edit.start_byte)
+            || !result.is_char_boundary(edit.end_byte)
+        {
             continue;
         }
         // Reject overlapping edits (allow multiple zero-width inserts at the same offset).
@@ -279,7 +401,7 @@ pub(crate) fn self_heal_source(name: &str, original: &str, allow_library: bool) 
 
     let load_for_check = |src: &str| {
         let mut loaded = crate::load_standalone_source(name, src.to_owned());
-        if allow_library && !src.contains("fun main(") && !src.contains("fun main (") {
+        if allow_library && !has_main_function(src) {
             let entry_file = QiSourceFile {
                 name: "src/__qi_mcp_entry.qi".to_owned(),
                 text: "fun main() {}\n".to_owned(),
@@ -295,15 +417,18 @@ pub(crate) fn self_heal_source(name: &str, original: &str, allow_library: bool) 
         loaded
     };
 
-    // Pass 0: repair common AI syntax hallucinations only if initial lex/parse fails
+    // Pass 0: repair common AI syntax hallucinations ONLY if initial lex/parse fails (QI3xxx)
     let initial_loaded = load_for_check(&current);
     let init_files: Vec<_> = initial_loaded.sources.iter().map(|s| s.file.clone()).collect();
     let init_ids: Vec<_> = initial_loaded.sources.iter().map(|s| s.source_id).collect();
-    if analyze_with_source_function_count(&init_files, &init_ids).is_err() {
-        let (repaired, syntax_fixes) = repair_common_ai_syntax(&current);
-        if !syntax_fixes.is_empty() {
-            current = repaired;
-            all_applied.extend(syntax_fixes);
+    if let Err(diags) = analyze_with_source_function_count(&init_files, &init_ids) {
+        let has_lex_or_parse_error = diags.iter().any(|d| d.code().starts_with("QI3"));
+        if has_lex_or_parse_error {
+            let (repaired, syntax_fixes) = repair_common_ai_syntax(&current);
+            if !syntax_fixes.is_empty() {
+                current = repaired;
+                all_applied.extend(syntax_fixes);
+            }
         }
     }
 
@@ -557,6 +682,53 @@ pub(crate) fn fix_command(args: &[String]) -> Result<String, CliError> {
     }
 }
 
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded_mcp_line(reader: &mut impl BufRead, out: &mut String) -> Result<Option<usize>, CliError> {
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let buf = reader
+            .fill_buf()
+            .map_err(|e| CliError::InvalidProject(format!("qi mcp stdin read error: {e}")))?;
+        if buf.is_empty() {
+            return Ok(if total == 0 { None } else { Some(total) });
+        }
+        let nl_pos = buf.iter().position(|&b| b == b'\n');
+        let take = nl_pos.map(|p| p + 1).unwrap_or(buf.len());
+        if total + take > MAX_MCP_LINE_BYTES {
+            // Drain rest of oversized line to keep stream aligned and reject cleanly.
+            let mut consume_len = take;
+            reader.consume(consume_len);
+            if nl_pos.is_none() {
+                loop {
+                    let rest = reader.fill_buf().map_err(|e| {
+                        CliError::InvalidProject(format!("qi mcp stdin read error: {e}"))
+                    })?;
+                    if rest.is_empty() {
+                        break;
+                    }
+                    if let Some(p) = rest.iter().position(|&b| b == b'\n') {
+                        reader.consume(p + 1);
+                        break;
+                    }
+                    consume_len = rest.len();
+                    reader.consume(consume_len);
+                }
+            }
+            return Err(CliError::Usage("qi mcp request exceeds 16 MiB limit".into()));
+        }
+        let chunk = std::str::from_utf8(&buf[..take])
+            .map_err(|e| CliError::Usage(format!("qi mcp invalid UTF-8 input: {e}")))?;
+        out.push_str(chunk);
+        total += take;
+        reader.consume(take);
+        if nl_pos.is_some() {
+            return Ok(Some(total));
+        }
+    }
+}
+
 /// Native zero-unsafe Stdio JSON-RPC 2.0 MCP Server (`qi mcp`) for AI Coding Agents.
 pub(crate) fn serve_mcp() -> Result<String, CliError> {
     let stdin = io::stdin();
@@ -568,12 +740,21 @@ pub(crate) fn serve_mcp() -> Result<String, CliError> {
 
     let mut line = String::new();
     loop {
-        line.clear();
-        let read = reader.read_line(&mut line).map_err(|e| {
-            CliError::InvalidProject(format!("qi mcp stdin read error: {e}"))
-        })?;
-        if read == 0 {
-            break;
+        match read_bounded_mcp_line(&mut reader, &mut line) {
+            Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(CliError::Usage(msg)) => {
+                write_jsonrpc_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {"code": -32600, "message": msg}
+                    }),
+                )?;
+                continue;
+            }
+            Err(other) => return Err(other),
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -593,9 +774,30 @@ pub(crate) fn serve_mcp() -> Result<String, CliError> {
                 continue;
             }
         };
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        let Some(req_obj) = req.as_object() else {
+            write_jsonrpc_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {"code": -32600, "message": "invalid JSON-RPC request: expected object"}
+                }),
+            )?;
+            continue;
+        };
+        let id = req_obj.get("id").cloned();
+        let Some(method) = req_obj.get("method").and_then(Value::as_str).filter(|m| !m.is_empty()) else {
+            write_jsonrpc_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "error": {"code": -32600, "message": "invalid JSON-RPC request: missing `method`"}
+                }),
+            )?;
+            continue;
+        };
+        let params = req_obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
         // Notifications have no `id` and expect no reply.
         if id.is_none() {
@@ -670,6 +872,7 @@ pub(crate) fn serve_mcp() -> Result<String, CliError> {
                         "error": {"code": -32601, "message": format!("unknown tool `{tool_name}`")}
                     })
                 } else {
+                    let tool_failed = payload.get("ok").and_then(Value::as_bool) == Some(false);
                     json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -679,7 +882,7 @@ pub(crate) fn serve_mcp() -> Result<String, CliError> {
                                 "text": payload.to_string()
                             }],
                             "structuredContent": payload,
-                            "isError": false
+                            "isError": tool_failed
                         }
                     })
                 }
@@ -791,7 +994,7 @@ fn mcp_source_files(source: &str) -> Vec<QiSourceFile> {
         name: "src/main.qi".to_owned(),
         text: source.to_owned(),
     }];
-    if !source.contains("fun main(") && !source.contains("fun main (") {
+    if !has_main_function(source) {
         files.push(QiSourceFile {
             name: "src/__qi_mcp_entry.qi".to_owned(),
             text: "fun main() {}\n".to_owned(),
@@ -875,7 +1078,7 @@ fn dispatch_mcp_tool(
                 return json!({"ok": false, "error": "missing required `source`"});
             };
             let mut loaded = crate::load_standalone_source("mcp.qi", source.to_owned());
-            if !source.contains("fun main(") && !source.contains("fun main (") {
+            if !has_main_function(source) {
                 let entry_file = QiSourceFile {
                     name: "src/__qi_mcp_entry.qi".to_owned(),
                     text: "fun main() {}\n".to_owned(),
@@ -1107,16 +1310,30 @@ fn dispatch_mcp_tool(
                         format_invocation_success_json(&inv),
                         inv.usage.execution.map(|e| e.instructions).unwrap_or(0),
                     ),
-                    Err(err) => (json!({"ok": false, "error": err.describe(None)}), 0),
+                    Err(err) => (
+                        json!({"ok": false, "error": err.describe(None)}),
+                        err.usage.execution.map(|e| e.instructions).unwrap_or(0),
+                    ),
                 };
                 let (c_json, c_ins) = match c_res {
                     Ok(inv) => (
                         format_invocation_success_json(&inv),
                         inv.usage.execution.map(|e| e.instructions).unwrap_or(0),
                     ),
-                    Err(err) => (json!({"ok": false, "error": err.describe(None)}), 0),
+                    Err(err) => (
+                        json!({"ok": false, "error": err.describe(None)}),
+                        err.usage.execution.map(|e| e.instructions).unwrap_or(0),
+                    ),
                 };
-                let same = b_json.get("value") == c_json.get("value") && b_json.get("ok") == c_json.get("ok");
+                let b_ok = b_json.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let c_ok = c_json.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let same = if b_ok && c_ok {
+                    b_json.get("value") == c_json.get("value")
+                } else if !b_ok && !c_ok {
+                    b_json.get("error") == c_json.get("error")
+                } else {
+                    false
+                };
                 if same {
                     matched += 1;
                 } else {
@@ -1125,8 +1342,12 @@ fn dispatch_mcp_tool(
                 cases.push(json!({
                     "case_index": idx,
                     "matched": same,
+                    "baseline_ok": b_ok,
+                    "candidate_ok": c_ok,
                     "baseline_value": b_json.get("value"),
                     "candidate_value": c_json.get("value"),
+                    "baseline_error": b_json.get("error"),
+                    "candidate_error": c_json.get("error"),
                     "baseline_instructions": b_ins,
                     "candidate_instructions": c_ins,
                     "instruction_delta": (c_ins as i64) - (b_ins as i64),

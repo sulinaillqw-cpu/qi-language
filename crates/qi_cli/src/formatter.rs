@@ -62,7 +62,7 @@ fn is_keyword(kind: &TokenKind) -> bool {
             | TokenKind::KwContinue
             | TokenKind::KwTrue
             | TokenKind::KwFalse
-    ) || matches!(kind, TokenKind::Ident(s) if matches!(s.as_str(), "pub" | "priv" | "as"))
+    )
 }
 
 fn is_spaced_binary_or_assign(kind: &TokenKind) -> bool {
@@ -122,58 +122,197 @@ fn is_unary_minus_context(prev_prev: Option<&TokenKind>) -> bool {
     }
 }
 
-fn looks_like_generic_open(
-    prev_prev: Option<&TokenKind>,
-    prev: &Token,
-    curr: &Token,
-    next: Option<&Token>,
-) -> bool {
-    if curr.kind != TokenKind::Lt {
-        return false;
-    }
-    let TokenKind::Ident(name) = &prev.kind else {
-        return false;
-    };
-    if matches!(
-        prev_prev,
-        Some(TokenKind::KwFun | TokenKind::KwStruct | TokenKind::KwEnum)
-    ) {
-        return true;
-    }
-    if name.starts_with(|c: char| c.is_ascii_uppercase()) {
-        return true;
-    }
-    // Generic function call like `id<Int>(1)` written tightly without space before `<`.
-    if prev.span.end() == curr.span.start() {
-        if let Some(n) = next {
-            if matches!(&n.kind, TokenKind::Ident(s) if s.starts_with(|c: char| c.is_ascii_uppercase()))
-                || matches!(n.kind, TokenKind::KwFun)
-            {
-                return true;
+fn compute_generic_angle_indices(
+    tokens: &[Token],
+) -> (std::collections::HashSet<usize>, std::collections::HashSet<usize>) {
+    use std::collections::HashSet;
+    // Build index list of non-newline, non-EOF tokens into `tokens`.
+    let code: Vec<usize> = (0..tokens.len())
+        .filter(|&i| !matches!(tokens[i].kind, TokenKind::Newline | TokenKind::Eof))
+        .collect();
+    let mut opens = HashSet::new();
+    let mut closes = HashSet::new();
+
+    for pos in 1..code.len() {
+        let lt_idx = code[pos];
+        if tokens[lt_idx].kind != TokenKind::Lt {
+            continue;
+        }
+        let prev_idx = code[pos - 1];
+        if !matches!(tokens[prev_idx].kind, TokenKind::Ident(_)) {
+            continue;
+        }
+        let prev_prev_kind = pos.checked_sub(2).map(|p| &tokens[code[p]].kind);
+        let is_decl_generic = matches!(
+            prev_prev_kind,
+            Some(TokenKind::KwFun | TokenKind::KwStruct | TokenKind::KwEnum)
+        );
+        let is_type_pos = is_decl_generic
+            || matches!(
+                prev_prev_kind,
+                Some(TokenKind::Colon | TokenKind::Arrow | TokenKind::Lt)
+            )
+            || (prev_prev_kind == Some(&TokenKind::Comma) && opens.contains(&prev_idx));
+
+        // First token inside `<...>` must start a type (`Ident` or `fun`).
+        let Some(&first_inner_idx) = code.get(pos + 1) else {
+            continue;
+        };
+        if !matches!(tokens[first_inner_idx].kind, TokenKind::Ident(_) | TokenKind::KwFun) {
+            continue;
+        }
+
+        // Scan forward for matching `>` across valid type-argument tokens.
+        let mut depth = 1usize;
+        let mut paren_depth = 0usize;
+        let mut saw_comma_at_top = false;
+        let mut match_pos: Option<usize> = None;
+        let mut cur = pos + 1;
+        while cur < code.len() {
+            let ti = code[cur];
+            let tk = &tokens[ti].kind;
+            match tk {
+                TokenKind::Lt => {
+                    depth += 1;
+                }
+                TokenKind::Gt => {
+                    // Reject shift-right `>>` when closing the outermost depth=1 unless a nested `<` was opened.
+                    if depth == 1 {
+                        if let Some(&next_ti) = code.get(cur + 1) {
+                            if matches!(tokens[next_ti].kind, TokenKind::Gt | TokenKind::Ge)
+                                && tokens[ti].span.end() == tokens[next_ti].span.start()
+                            {
+                                // Contiguous `>>` or `>>=` while only 1 `<` is open -> shift operator, not generic!
+                                break;
+                            }
+                        }
+                        if paren_depth == 0 {
+                            match_pos = Some(cur);
+                        }
+                        break;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::LParen => {
+                    // `(` inside type arguments is only valid for `fun(...) -> ...`.
+                    let prev_in = &tokens[code[cur - 1]].kind;
+                    if !matches!(prev_in, TokenKind::KwFun) && paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth += 1;
+                }
+                TokenKind::RParen => {
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+                TokenKind::Comma => {
+                    if depth == 1 && paren_depth == 0 {
+                        saw_comma_at_top = true;
+                    }
+                }
+                TokenKind::Ident(_)
+                | TokenKind::KwFun
+                | TokenKind::Dot
+                | TokenKind::Colon
+                | TokenKind::Arrow => {}
+                _ => {
+                    // Any expression operator/literal/keyword (`+`, `-`, `&&`, `10`, etc.) rejects generic!
+                    break;
+                }
             }
+            cur += 1;
+        }
+
+        let Some(gt_pos) = match_pos else {
+            continue;
+        };
+        let gt_idx = code[gt_pos];
+        let after_kind = code.get(gt_pos + 1).map(|&i| &tokens[i].kind);
+
+        let valid_after = if is_decl_generic {
+            matches!(
+                after_kind,
+                Some(TokenKind::LParen | TokenKind::LBrace)
+            )
+        } else if is_type_pos {
+            matches!(
+                after_kind,
+                None | Some(
+                    TokenKind::LParen
+                        | TokenKind::RParen
+                        | TokenKind::LBrace
+                        | TokenKind::RBrace
+                        | TokenKind::RBracket
+                        | TokenKind::Comma
+                        | TokenKind::Eq
+                        | TokenKind::ColonColon
+                        | TokenKind::Gt
+                        | TokenKind::Arrow
+                        | TokenKind::Question
+                        | TokenKind::KwLet
+                        | TokenKind::KwFun
+                        | TokenKind::KwReturn
+                        | TokenKind::KwIf
+                        | TokenKind::KwMatch
+                        | TokenKind::KwWhile
+                        | TokenKind::KwFor
+                        | TokenKind::Ident(_)
+                )
+            )
+        } else {
+            // Expression position: e.g. `List<Int>()`, `Option<Int>::None`, `id<t>(x)`, `Result<Int, String>::Ok(1)`.
+            // Disallow `if A < B {` (`{` after `>`), and disallow `take(a < b, c > (d))` (spaced `<` with comma before `(`).
+            let tight_lt = tokens[prev_idx].span.end() == tokens[lt_idx].span.start();
+            match after_kind {
+                Some(TokenKind::ColonColon) => true,
+                Some(TokenKind::LParen) => tight_lt || !saw_comma_at_top,
+                Some(TokenKind::Gt | TokenKind::Comma | TokenKind::RParen | TokenKind::RBracket) => {
+                    // Only inside an already-opened outer generic (e.g. `Result<Option<Int>, String>`).
+                    tight_lt
+                        && matches!(
+                            prev_prev_kind,
+                            Some(TokenKind::Lt | TokenKind::Comma | TokenKind::Colon | TokenKind::Arrow)
+                        )
+                }
+                _ => false,
+            }
+        };
+
+        if valid_after {
+            opens.insert(lt_idx);
+            closes.insert(gt_idx);
         }
     }
-    false
+
+    (opens, closes)
 }
 
-fn format_line_tokens(text: &str, line_tokens: &[Token]) -> String {
+fn format_line_tokens(
+    text: &str,
+    tokens: &[Token],
+    line_indices: &[usize],
+    gen_opens: &std::collections::HashSet<usize>,
+    gen_closes: &std::collections::HashSet<usize>,
+) -> String {
     let mut out = String::new();
-    let mut angle_depth = 0usize;
 
-    for i in 0..line_tokens.len() {
-        let curr = &line_tokens[i];
+    for i in 0..line_indices.len() {
+        let curr_idx = line_indices[i];
+        let curr = &tokens[curr_idx];
         let curr_slice = &text[curr.span.start() as usize..curr.span.end() as usize];
         if i == 0 {
             out.push_str(curr_slice);
             continue;
         }
-        let prev = &line_tokens[i - 1];
+        let prev_idx = line_indices[i - 1];
+        let prev = &tokens[prev_idx];
         let prev_prev = if i >= 2 {
-            Some(&line_tokens[i - 2].kind)
+            Some(&tokens[line_indices[i - 2]].kind)
         } else {
             None
         };
-        let next = line_tokens.get(i + 1);
         let gap = &text[prev.span.end() as usize..curr.span.start() as usize];
 
         // Preserve any non-whitespace gap (defensive guard; Qi only has line comments).
@@ -188,23 +327,16 @@ fn format_line_tokens(text: &str, line_tokens: &[Token]) -> String {
             && matches!(curr.kind, TokenKind::Gt | TokenKind::Ge)
             && prev.span.end() == curr.span.start()
         {
-            if angle_depth > 0 && curr.kind == TokenKind::Gt {
-                angle_depth = angle_depth.saturating_sub(1);
-            }
             out.push_str(curr_slice);
             continue;
         }
 
-        let is_gen_open = looks_like_generic_open(prev_prev, prev, curr, next);
         let mut need_space = true;
 
-        if is_gen_open {
-            angle_depth += 1;
-            need_space = false;
-        } else if angle_depth > 0 && curr.kind == TokenKind::Gt {
-            angle_depth = angle_depth.saturating_sub(1);
-            need_space = false;
-        } else if prev.kind == TokenKind::Lt && angle_depth > 0 {
+        if gen_opens.contains(&curr_idx)
+            || gen_closes.contains(&curr_idx)
+            || gen_opens.contains(&prev_idx)
+        {
             need_space = false;
         } else if matches!(
             curr.kind,
@@ -234,8 +366,9 @@ fn format_line_tokens(text: &str, line_tokens: &[Token]) -> String {
         } else if prev.kind == TokenKind::LBrace && curr.kind == TokenKind::RBrace {
             need_space = false;
         } else if matches!(curr.kind, TokenKind::LParen | TokenKind::LBracket) {
-            // Keep calls/indexing tight (`foo(x)`, `arr[0]`, `fun(x: Int)`) and keywords spaced (`if (x)`).
-            if prev.kind == TokenKind::KwFun {
+            // Keep calls/indexing tight (`foo(x)`, `arr[0]`, `fun(x: Int)`, `id<Int>(x)`),
+            // and keep binary operators & keywords spaced (`if (x)`, `x > (a + b)`, `a >> (b)`).
+            if prev.kind == TokenKind::KwFun || gen_closes.contains(&prev_idx) {
                 need_space = false;
             } else if is_keyword(&prev.kind)
                 || is_spaced_binary_or_assign(&prev.kind)
@@ -249,13 +382,11 @@ fn format_line_tokens(text: &str, line_tokens: &[Token]) -> String {
                         | TokenKind::Gt
                 )
             {
-                need_space = prev.kind != TokenKind::Gt
-                    || prev.span.end() != curr.span.start();
+                need_space = true;
             } else {
                 need_space = false;
             }
-        } else if prev.kind == TokenKind::Gt && prev.span.end() == curr.span.start() {
-            // Keep tight closing generic `>` before `(`, `::`, etc.
+        } else if gen_closes.contains(&prev_idx) {
             if matches!(
                 curr.kind,
                 TokenKind::LParen | TokenKind::LBracket | TokenKind::ColonColon | TokenKind::Dot
@@ -285,10 +416,32 @@ fn format_line_tokens(text: &str, line_tokens: &[Token]) -> String {
     out
 }
 
+/// Collapses runs of consecutive `Newline` tokens to a single `Newline` sentinel so
+/// blank-line normalization passes lexical equivalence while still guaranteeing that
+/// statement-separating line breaks can never be dropped or merged.
+fn normalize_tokens_for_verify<'a>(text: &'a str, tokens: &[Token]) -> Vec<(TokenKind, &'a str)> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut prev_was_nl = false;
+    for tok in tokens {
+        if tok.kind == TokenKind::Newline {
+            if !prev_was_nl {
+                out.push((TokenKind::Newline, "\n"));
+                prev_was_nl = true;
+            }
+        } else {
+            prev_was_nl = false;
+            let slice = &text[tok.span.start() as usize..tok.span.end() as usize];
+            out.push((tok.kind.clone(), slice));
+        }
+    }
+    out
+}
+
 pub(crate) fn format_text(text: &str) -> Result<String, CliError> {
     let tokens = lex(SourceId::new(0), text).map_err(|error| CliError::Diagnostics {
         rendered: format!("{}: {}", error.code, error.message),
     })?;
+    let (gen_opens, gen_closes) = compute_generic_angle_indices(&tokens);
     let mut output = String::with_capacity(text.len() + 64);
     let mut depth = 0usize;
     let mut offset = 0usize;
@@ -301,14 +454,12 @@ pub(crate) fn format_text(text: &str) -> Result<String, CliError> {
         while token_index < tokens.len() && (tokens[token_index].span.start() as usize) < end {
             token_index += 1;
         }
-        let line_tokens: Vec<Token> = tokens[first..token_index]
-            .iter()
-            .filter(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof))
-            .cloned()
+        let line_indices: Vec<usize> = (first..token_index)
+            .filter(|&i| !matches!(tokens[i].kind, TokenKind::Newline | TokenKind::Eof))
             .collect();
-        let closing = line_tokens
+        let closing = line_indices
             .iter()
-            .take_while(|token| matches!(token.kind, TokenKind::RBrace | TokenKind::RBracket))
+            .take_while(|&&i| matches!(tokens[i].kind, TokenKind::RBrace | TokenKind::RBracket))
             .count();
         let indentation = depth.saturating_sub(closing);
         let content = line.trim_start_matches([' ', '\t']);
@@ -321,14 +472,15 @@ pub(crate) fn format_text(text: &str) -> Result<String, CliError> {
         } else {
             consecutive_blank_lines = 0;
             output.push_str(&"    ".repeat(indentation));
-            if line_tokens.is_empty() {
+            if line_indices.is_empty() {
                 // Pure comment line: keep exact comment text & trailing spaces/line ending.
                 output.push_str(content);
             } else {
-                let first_start = line_tokens.first().unwrap().span.start() as usize;
-                let last_end = line_tokens.last().unwrap().span.end() as usize;
+                let first_start = tokens[*line_indices.first().unwrap()].span.start() as usize;
+                let last_end = tokens[*line_indices.last().unwrap()].span.end() as usize;
                 if first_start >= offset && last_end <= end {
-                    let formatted_core = format_line_tokens(text, &line_tokens);
+                    let formatted_core =
+                        format_line_tokens(text, &tokens, &line_indices, &gen_opens, &gen_closes);
                     output.push_str(&formatted_core);
                     // Preserve inline comment, trailing spaces (contract tested by toolchain_cli), and EOL.
                     output.push_str(&text[last_end..end]);
@@ -338,8 +490,8 @@ pub(crate) fn format_text(text: &str) -> Result<String, CliError> {
                 }
             }
         }
-        for token in &line_tokens {
-            match token.kind {
+        for &i in &line_indices {
+            match tokens[i].kind {
                 TokenKind::LBrace | TokenKind::LBracket => depth += 1,
                 TokenKind::RBrace | TokenKind::RBracket => depth = depth.saturating_sub(1),
                 _ => {}
@@ -355,13 +507,9 @@ pub(crate) fn format_text(text: &str) -> Result<String, CliError> {
                 error.message
             ),
         })?;
-    let equal = tokens.len() == formatted_tokens.len()
-        && tokens.iter().zip(&formatted_tokens).all(|(before, after)| {
-            before.kind == after.kind
-                && text[before.span.start() as usize..before.span.end() as usize]
-                    == output[after.span.start() as usize..after.span.end() as usize]
-        });
-    if !equal {
+    let before_norm = normalize_tokens_for_verify(text, &tokens);
+    let after_norm = normalize_tokens_for_verify(&output, &formatted_tokens);
+    if before_norm != after_norm {
         return Err(CliError::InvalidProject(
             "formatter refused a token-changing transformation".into(),
         ));

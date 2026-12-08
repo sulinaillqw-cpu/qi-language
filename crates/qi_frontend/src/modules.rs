@@ -99,7 +99,11 @@ fn resolve_namespaces(
             }
             let entry =
                 package.is_none() && !is_type && matches!(short.as_str(), "main" | "app_main");
-            let canonical = if !qualified || entry {
+            let flat_prelude_shadow = !qualified
+                && is_type
+                && matches!(short.as_str(), "Option" | "Result")
+                && (is_private || units.len() > 1);
+            let canonical = if (!qualified && !flat_prelude_shadow) || entry {
                 short.clone()
             } else if is_type {
                 crate::schema_type_name(Some(&name), short)
@@ -535,9 +539,9 @@ impl Resolver<'_> {
                     self.expression(value, depth + 1)?;
                     self.local_names.borrow_mut().insert(name.clone());
                 }
-                Stmt::Assign { value, .. } | Stmt::Expr { expr: value, .. } => {
-                    self.expression(value, depth + 1)?
-                }
+                Stmt::Assign { value, .. }
+                | Stmt::Yield { value, .. }
+                | Stmt::Expr { expr: value, .. } => self.expression(value, depth + 1)?,
                 Stmt::Return { value, .. } => {
                     if let Some(value) = value {
                         self.expression(value, depth + 1)?;
@@ -761,6 +765,11 @@ impl Resolver<'_> {
             }
             ExprKind::Unary { expr, .. } | ExprKind::Try { expr } => {
                 self.expression(expr, depth + 1)?
+            }
+            ExprKind::ValueBlock { block } => {
+                let before = self.local_names.borrow().clone();
+                self.block(block, depth + 1)?;
+                *self.local_names.borrow_mut() = before;
             }
             ExprKind::Binary { left, right, .. } => {
                 self.expression(left, depth + 1)?;

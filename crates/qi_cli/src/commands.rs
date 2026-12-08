@@ -574,6 +574,8 @@ pub(crate) fn run_trace(
             .map(|s| {
                 let incl = s.end_instruction.saturating_sub(s.start_instruction);
                 let mut attrs = vec![
+                    json!({"key": "qi.start_instruction", "value": {"intValue": s.start_instruction.to_string()}}),
+                    json!({"key": "qi.end_instruction", "value": {"intValue": s.end_instruction.to_string()}}),
                     json!({"key": "qi.instructions.inclusive", "value": {"intValue": incl.to_string()}}),
                     json!({"key": "qi.instructions.self", "value": {"intValue": s.self_instructions.to_string()}}),
                     json!({"key": "qi.call.depth", "value": {"intValue": s.depth.to_string()}}),
@@ -584,14 +586,18 @@ pub(crate) fn run_trace(
                 if let Some(ln) = s.line {
                     attrs.push(json!({"key": "code.lineno", "value": {"intValue": ln.to_string()}}));
                 }
+                // Deterministic monotonic timestamps derived from instruction sequence so OTLP
+                // protobuf-JSON receivers accept the spans cleanly while preserving repeatability.
+                let start_ns = s.start_instruction.saturating_mul(1_000);
+                let end_ns = s.end_instruction.max(s.start_instruction).saturating_mul(1_000);
                 json!({
                     "traceId": trace_id,
                     "spanId": s.span_id,
                     "parentSpanId": s.parent_span_id.clone().unwrap_or_default(),
                     "name": s.name,
                     "kind": "SPAN_KIND_INTERNAL",
-                    "startInstruction": s.start_instruction,
-                    "endInstruction": s.end_instruction,
+                    "startTimeUnixNano": start_ns.to_string(),
+                    "endTimeUnixNano": end_ns.to_string(),
                     "attributes": attrs,
                 })
             })
@@ -668,8 +674,10 @@ pub(crate) fn run_trace(
 struct CoverageAccumulator {
     coverable_lines: BTreeMap<String, BTreeSet<usize>>,
     covered_lines: BTreeMap<String, BTreeSet<usize>>,
-    /// Key: (file_name, line, branch_ordinal_in_fn) -> (true_branch_hit, false_branch_hit)
-    branches: BTreeMap<(String, usize, usize), (bool, bool)>,
+    /// Key: (file_name, line, col, fn_name, pc) -> (true/fallthrough_hit, false/branch_hit)
+    /// Using (fn_name, pc) prevents branch collisions across same-line closures, if/match
+    /// expressions, and generic monomorphizations.
+    branches: BTreeMap<(String, usize, usize, String, usize), (bool, bool)>,
 }
 
 impl CoverageAccumulator {
@@ -702,7 +710,7 @@ impl CoverageAccumulator {
                 .collect();
             let mut b_total = 0usize;
             let mut b_hit = 0usize;
-            for ((bf, _, _), &(t_hit, f_h)) in &self.branches {
+            for ((bf, _, _, _, _), &(t_hit, f_h)) in &self.branches {
                 if bf == file {
                     b_total += 2;
                     if t_hit {
@@ -720,12 +728,12 @@ impl CoverageAccumulator {
             let line_pct = if f_total > 0 {
                 ((f_hit as f64 / f_total as f64) * 10000.0).round() / 100.0
             } else {
-                100.0
+                0.0
             };
             let branch_pct = if b_total > 0 {
                 ((b_hit as f64 / b_total as f64) * 10000.0).round() / 100.0
             } else {
-                100.0
+                0.0
             };
             files_json.push(json!({
                 "file": file,
@@ -742,12 +750,12 @@ impl CoverageAccumulator {
         let overall_line_pct = if total_lines > 0 {
             ((hit_lines as f64 / total_lines as f64) * 10000.0).round() / 100.0
         } else {
-            100.0
+            0.0
         };
         let overall_branch_pct = if total_branches > 0 {
             ((hit_branches as f64 / total_branches as f64) * 10000.0).round() / 100.0
         } else {
-            100.0
+            0.0
         };
         json!({
             "total_lines": total_lines,
@@ -817,12 +825,20 @@ impl CoverageAccumulator {
     }
 }
 
+type BranchKey = (String, usize, usize, String, usize);
+
+#[derive(Clone, Copy)]
+enum BranchKind {
+    JumpIfFalse,
+    TryReturn,
+}
+
 struct CoverageObserver<'a> {
     map: &'a SourceMap,
     acc: &'a mut CoverageAccumulator,
-    /// Maps (fn_idx, pc) of JumpIfFalse -> (file, line, branch_ordinal)
-    branch_sites: BTreeMap<(usize, usize), (String, usize, usize)>,
-    pending_branch: Option<(usize, usize, usize, (String, usize, usize))>,
+    /// Maps (fn_idx, pc) -> (branch_key, branch_kind)
+    branch_sites: BTreeMap<(usize, usize), (BranchKey, BranchKind)>,
+    pending_branch: Option<(usize, usize, usize, BranchKey, BranchKind)>,
 }
 
 impl ExecutionObserver for CoverageObserver<'_> {
@@ -835,14 +851,25 @@ impl ExecutionObserver for CoverageObserver<'_> {
         let fn_idx = top.function.index();
         let pc = top.pc;
 
-        // Resolve outcome of previous JumpIfFalse in the same frame.
-        if let Some((prev_depth, prev_fn, prev_pc, key)) = self.pending_branch.take() {
-            if prev_depth == depth && prev_fn == fn_idx {
-                let entry = self.acc.branches.entry(key).or_insert((false, false));
-                if pc == prev_pc + 1 {
-                    entry.0 = true; // condition was true (fallthrough)
-                } else {
-                    entry.1 = true; // condition was false (jumped)
+        // Resolve outcome of previous branch/try instruction.
+        if let Some((prev_depth, prev_fn, prev_pc, key, bkind)) = self.pending_branch.take() {
+            let entry = self.acc.branches.entry(key).or_insert((false, false));
+            match bkind {
+                BranchKind::JumpIfFalse => {
+                    if prev_depth == depth && prev_fn == fn_idx {
+                        if pc == prev_pc + 1 {
+                            entry.0 = true; // condition true (fallthrough)
+                        } else {
+                            entry.1 = true; // condition false (jumped)
+                        }
+                    }
+                }
+                BranchKind::TryReturn => {
+                    if prev_depth == depth && prev_fn == fn_idx && pc == prev_pc + 1 {
+                        entry.0 = true; // Ok/Some unwrapped (continued)
+                    } else if depth < prev_depth {
+                        entry.1 = true; // Err/None early-returned to caller
+                    }
                 }
             }
         }
@@ -860,8 +887,8 @@ impl ExecutionObserver for CoverageObserver<'_> {
                     .insert(pos.line);
             }
         }
-        if let Some(key) = self.branch_sites.get(&(fn_idx, pc)) {
-            self.pending_branch = Some((depth, fn_idx, pc, key.clone()));
+        if let Some((key, bkind)) = self.branch_sites.get(&(fn_idx, pc)) {
+            self.pending_branch = Some((depth, fn_idx, pc, key.clone(), *bkind));
         }
         DebugAction::Continue
     }
@@ -1144,7 +1171,6 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
             let exec_res = if show_coverage {
                 let mut branch_sites = BTreeMap::new();
                 for (fn_idx, func) in prepared.program().functions.iter().enumerate() {
-                    let mut branch_ord = 0usize;
                     for (pc, instr) in func.instructions.iter().enumerate() {
                         let span = instr.span();
                         if let (Some(src), Some(pos)) = (
@@ -1158,11 +1184,33 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                                     .entry(name.to_owned())
                                     .or_default()
                                     .insert(pos.line);
-                                if matches!(instr, Instruction::JumpIfFalse { .. }) {
-                                    let key = (name.to_owned(), pos.line, branch_ord);
-                                    branch_ord += 1;
-                                    coverage.branches.entry(key.clone()).or_insert((false, false));
-                                    branch_sites.insert((fn_idx, pc), key);
+                                match instr {
+                                    // Skip vacuous empty-`then` jumps (`target == pc + 1`) where both
+                                    // true and false land on the exact same next instruction.
+                                    Instruction::JumpIfFalse { target, .. } if *target != pc + 1 => {
+                                        let key = (
+                                            name.to_owned(),
+                                            pos.line,
+                                            pos.column,
+                                            func.name.clone(),
+                                            pc,
+                                        );
+                                        coverage.branches.entry(key.clone()).or_insert((false, false));
+                                        branch_sites.insert((fn_idx, pc), (key, BranchKind::JumpIfFalse));
+                                    }
+                                    Instruction::TryOptionInt { .. }
+                                    | Instruction::TryResultInt { .. } => {
+                                        let key = (
+                                            name.to_owned(),
+                                            pos.line,
+                                            pos.column,
+                                            func.name.clone(),
+                                            pc,
+                                        );
+                                        coverage.branches.entry(key.clone()).or_insert((false, false));
+                                        branch_sites.insert((fn_idx, pc), (key, BranchKind::TryReturn));
+                                    }
+                                    _ => {}
                                 }
                             }
                         }

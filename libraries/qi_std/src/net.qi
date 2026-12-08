@@ -210,18 +210,145 @@ fun strip_trailing_dots(host: String) -> String {
     return text.slice_chars(host, 0, end)
 }
 
+fun parse_ipv6_half(part: String, allow_ipv4_tail: Bool) -> List<Int> {
+    let out = List<Int>()
+    if string_is_empty(part) {
+        return out
+    }
+    let segs = text.split(part, ":")
+    let count = list_length(segs)
+    for i in 0..count {
+        let seg = segs[i]
+        let is_last = i == count - 1
+        if allow_ipv4_tail && is_last && text.contains(seg, ".") {
+            match parse_ipv4(seg) {
+                Ipv4Result::Ok(ip) => {
+                    out = list_append(out, ip.a * 256 + ip.b)
+                    out = list_append(out, ip.c * 256 + ip.d)
+                }
+                Ipv4Result::Err(_) => {
+                    return List<Int>()
+                }
+            }
+        } else {
+            let slen = string_length(seg)
+            if slen == 0 || slen > 4 {
+                return List<Int>()
+            }
+            let val = parse_uint_base(seg, 16, 65535)
+            if val < 0 {
+                return List<Int>()
+            }
+            out = list_append(out, val)
+        }
+    }
+    return out
+}
+
+/// Parses an RFC 4291 IPv6 literal (with optional `::` compression and embedded dotted IPv4)
+/// into 8 16-bit hextets (`0..=65535`). Returns an empty list if invalid.
+fun parse_ipv6_groups(raw: String) -> List<Int> {
+    let h = text.to_lower_ascii(raw)
+    let n = string_length(h)
+    if n < 2 || n > 64 {
+        return List<Int>()
+    }
+    let dcolon = text.index_of(h, "::")
+    if dcolon >= 0 {
+        let left_str = text.slice_chars(h, 0, dcolon)
+        let right_str = text.slice_chars(h, dcolon + 2, n)
+        if text.contains(right_str, "::") {
+            return List<Int>()
+        }
+        let left = List<Int>()
+        if !string_is_empty(left_str) {
+            left = parse_ipv6_half(left_str, false)
+            if list_length(left) == 0 {
+                return List<Int>()
+            }
+        }
+        let right = List<Int>()
+        if !string_is_empty(right_str) {
+            right = parse_ipv6_half(right_str, true)
+            if list_length(right) == 0 {
+                return List<Int>()
+            }
+        }
+        let total = list_length(left) + list_length(right)
+        if total >= 8 {
+            return List<Int>()
+        }
+        let groups = List<Int>()
+        for i in 0..list_length(left) {
+            groups = list_append(groups, left[i])
+        }
+        for i in 0..(8 - total) {
+            groups = list_append(groups, 0)
+        }
+        for i in 0..list_length(right) {
+            groups = list_append(groups, right[i])
+        }
+        return groups
+    }
+    let groups = parse_ipv6_half(h, true)
+    if list_length(groups) != 8 {
+        return List<Int>()
+    }
+    return groups
+}
+
 fun is_blocked_ipv6_literal(host: String) -> Bool {
     let h = text.to_lower_ascii(host)
-    if h == "::1" || h == "::" || h == "0::" || h == "0::1" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" {
+    // Strip optional RFC 4007 / RFC 6874 zone identifier (`%...` / `%25...`) before parsing.
+    let pct = text.index_of(h, "%")
+    if pct >= 0 {
+        h = text.slice_chars(h, 0, pct)
+    }
+    let g = parse_ipv6_groups(h)
+    // Fail-closed on malformed IPv6-like host containing `:` for SSRF safety.
+    if list_length(g) != 8 {
         return true
     }
-    if text.starts_with(h, "::ffff:") || text.starts_with(h, "0:0:0:0:0:ffff:") {
+    let g0 = g[0]
+    let g1 = g[1]
+    let g2 = g[2]
+    let g3 = g[3]
+    let g4 = g[4]
+    let g5 = g[5]
+    let g6 = g[6]
+    let g7 = g[7]
+    let zero_prefix_5 = g0 == 0 && g1 == 0 && g2 == 0 && g3 == 0 && g4 == 0
+    // Unspecified `::/128`, loopback `::1/128`, and deprecated IPv4-compatible `::/96` (`::127.0.0.1`)
+    if zero_prefix_5 && g5 == 0 {
         return true
     }
-    if text.starts_with(h, "fe8") || text.starts_with(h, "fe9") || text.starts_with(h, "fea") || text.starts_with(h, "feb") {
+    // IPv4-mapped `::ffff:0:0/96` (all forms including `0::ffff:169.254.169.254`, `0000:...:ffff:7f00:1`)
+    if zero_prefix_5 && g5 == 65535 {
+        let embedded = make_ipv4(g6 / 256, g6 % 256, g7 / 256, g7 % 256)
+        return is_private_or_loopback_ipv4(embedded)
+    }
+    // NAT64 well-known prefix `64:ff9b::/96`
+    if g0 == 100 && g1 == 65435 && g2 == 0 && g3 == 0 && g4 == 0 && g5 == 0 {
+        let embedded = make_ipv4(g6 / 256, g6 % 256, g7 / 256, g7 % 256)
+        return is_private_or_loopback_ipv4(embedded)
+    }
+    // Unique local addresses `fc00::/7` (0xFC00..=0xFDFF)
+    if g0 >= 64512 && g0 <= 65023 {
         return true
     }
-    if text.starts_with(h, "fc") || text.starts_with(h, "fd") || text.starts_with(h, "ff") {
+    // Link-local unicast `fe80::/10` (0xFE80..=0xFEBF)
+    if g0 >= 65152 && g0 <= 65215 {
+        return true
+    }
+    // Multicast `ff00::/8` (0xFF00..=0xFFFF)
+    if g0 >= 65280 {
+        return true
+    }
+    // Discard-only `100::/64` and documentation `2001:db8::/32`
+    if g0 == 256 && g1 == 0 && g2 == 0 && g3 == 0 {
+        return true
+    }
+    if g0 == 8193 && g1 == 3512 {
         return true
     }
     return false
@@ -316,6 +443,19 @@ fun parse_url(raw: String) -> UrlResult {
             return UrlResult::Err("invalid bracketed IPv6 host")
         }
         let host = text.to_lower_ascii(text.slice_chars(hostport, 1, rb))
+        let host_for_parse = host
+        let pct_idx = text.index_of(host, "%25")
+        if pct_idx >= 0 {
+            if pct_idx + 3 >= string_length(host) {
+                return UrlResult::Err("invalid IPv6 zone identifier")
+            }
+            host_for_parse = text.slice_chars(host, 0, pct_idx)
+        } else if text.contains(host, "%") {
+            return UrlResult::Err("invalid percent encoding in IPv6 host")
+        }
+        if list_length(parse_ipv6_groups(host_for_parse)) != 8 {
+            return UrlResult::Err("invalid IPv6 literal in bracketed host")
+        }
         let port = default_port
         if rb + 1 < hplen {
             if string_char_at(hostport, rb + 1) != 58 {

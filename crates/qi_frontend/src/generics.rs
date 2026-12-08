@@ -1,6 +1,6 @@
 //! Budgeted source monomorphization, before the immutable shared schema closes.
 use super::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 #[path = "maps.rs"]
 mod maps;
@@ -36,12 +36,14 @@ pub(super) fn specialize_units(
         functions: BTreeMap::new(),
         concrete_types: BTreeMap::new(),
         returns: BTreeMap::new(),
+        function_params: BTreeMap::new(),
         function_types: BTreeMap::new(),
         primitive_map_bodies: BTreeMap::new(),
         type_instances: BTreeMap::new(),
         function_instances: BTreeMap::new(),
         origins: BTreeMap::new(),
         current_return_type: None,
+        pending_instantiations: VecDeque::new(),
         observe,
         work: 0,
         depth: 0,
@@ -207,6 +209,10 @@ pub(super) fn specialize_units(
             expander
                 .returns
                 .insert(function.name.clone(), function.declared_return.clone());
+            expander.function_params.insert(
+                function.name.clone(),
+                function.params.iter().map(|p| p.ty.clone()).collect(),
+            );
             if function.declared_return.is_some() {
                 expander
                     .function_types
@@ -215,6 +221,9 @@ pub(super) fn specialize_units(
             pending.push((owner, function));
         }
     }
+    // Expand helper functions before entry functions so unannotated helpers can
+    // populate inferred return types before callers match on their results.
+    pending.sort_by_key(|(_, f)| matches!(f.name.as_str(), "main" | "app_main"));
     for (owner, mut function) in pending {
         let mut environment = function
             .params
@@ -229,9 +238,26 @@ pub(super) fn specialize_units(
             expander.block(&mut function.body, &BTreeMap::new(), &mut environment, None);
         expander.current_return_type = prev_ret;
         block_res?;
+        expander.drain_pending_instantiations()?;
+        if function.declared_return.is_none() {
+            if let Some(Some(inferred_ret)) = expander.infer_block_return(&function.body, &environment)
+            {
+                expander
+                    .returns
+                    .insert(function.name.clone(), Some(inferred_ret));
+            }
+        }
         expander.units[owner].functions.push(function);
     }
     Ok(Some(expander.units))
+}
+
+struct PendingFnInstantiation {
+    owner: usize,
+    function: FnDecl,
+    substitutions: BTreeMap<String, TypeName>,
+    origin: Option<Span>,
+    depth: usize,
 }
 
 struct Expander<'a> {
@@ -240,12 +266,14 @@ struct Expander<'a> {
     functions: BTreeMap<String, Template<FnDecl>>,
     concrete_types: BTreeMap<String, TypeDecl>,
     returns: BTreeMap<String, Option<TypeName>>,
+    function_params: BTreeMap<String, Vec<TypeName>>,
     function_types: BTreeMap<String, TypeName>,
     primitive_map_bodies: BTreeMap<String, Block>,
     type_instances: BTreeMap<String, String>,
     function_instances: BTreeMap<String, String>,
     origins: BTreeMap<String, (String, Vec<TypeName>)>,
     current_return_type: Option<TypeName>,
+    pending_instantiations: VecDeque<PendingFnInstantiation>,
     observe: Option<&'a dyn Fn(u64) -> bool>,
     work: u64,
     depth: usize,
@@ -501,32 +529,57 @@ impl Expander<'_> {
         function.name = concrete.clone();
         function.type_params.clear();
         let origin = template.builtin.then_some(span);
-        self.depth += 1;
-        let result = (|| {
-            self.signature(&mut function, &substitutions, origin)?;
-            self.returns
-                .insert(concrete.clone(), function.declared_return.clone());
-            if function.declared_return.is_some() {
-                self.function_types
-                    .insert(concrete.clone(), function_type(&function));
-            }
-            let mut environment = function
+        let child_depth = self.depth + 1;
+        self.depth = child_depth;
+        let sig_res = self.signature(&mut function, &substitutions, origin);
+        self.depth = child_depth - 1;
+        sig_res?;
+        self.returns
+            .insert(concrete.clone(), function.declared_return.clone());
+        self.function_params.insert(
+            concrete.clone(),
+            function.params.iter().map(|p| p.ty.clone()).collect(),
+        );
+        if function.declared_return.is_some() {
+            self.function_types
+                .insert(concrete.clone(), function_type(&function));
+        }
+        self.pending_instantiations
+            .push_back(PendingFnInstantiation {
+                owner: template.owner,
+                function,
+                substitutions,
+                origin,
+                depth: child_depth,
+            });
+        Ok(concrete)
+    }
+
+    fn drain_pending_instantiations(&mut self) -> Result<(), SemanticError> {
+        while let Some(mut item) = self.pending_instantiations.pop_front() {
+            let prev_depth = std::mem::replace(&mut self.depth, item.depth);
+            let prev_ret = std::mem::replace(
+                &mut self.current_return_type,
+                item.function.declared_return.clone(),
+            );
+            let mut environment = item
+                .function
                 .params
                 .iter()
                 .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
                 .collect();
-            let prev_ret = std::mem::replace(
-                &mut self.current_return_type,
-                function.declared_return.clone(),
+            let res = self.block(
+                &mut item.function.body,
+                &item.substitutions,
+                &mut environment,
+                item.origin,
             );
-            let res = self.block(&mut function.body, &substitutions, &mut environment, origin);
             self.current_return_type = prev_ret;
-            res
-        })();
-        self.depth -= 1;
-        result?;
-        self.units[template.owner].functions.push(function);
-        Ok(concrete)
+            self.depth = prev_depth;
+            res?;
+            self.units[item.owner].functions.push(item.function);
+        }
+        Ok(())
     }
 
     fn block(
@@ -535,6 +588,17 @@ impl Expander<'_> {
         substitutions: &BTreeMap<String, TypeName>,
         environment: &mut BTreeMap<String, TypeName>,
         origin: Option<Span>,
+    ) -> Result<(), SemanticError> {
+        self.block_expected(block, substitutions, environment, origin, None)
+    }
+
+    fn block_expected(
+        &mut self,
+        block: &mut Block,
+        substitutions: &BTreeMap<String, TypeName>,
+        environment: &mut BTreeMap<String, TypeName>,
+        origin: Option<Span>,
+        yield_expected: Option<&TypeName>,
     ) -> Result<(), SemanticError> {
         self.step(origin.unwrap_or(block.span))?;
         if let Some(origin) = origin {
@@ -567,12 +631,38 @@ impl Expander<'_> {
                         );
                     }
                 }
-                Stmt::Assign { value, .. } | Stmt::Expr { expr: value, .. } => {
+                Stmt::Assign { name, value, .. } => {
+                    let expected = environment.get(name).cloned();
+                    self.expression_expected(
+                        value,
+                        substitutions,
+                        environment,
+                        origin,
+                        expected.as_ref(),
+                    )?;
+                }
+                Stmt::Expr { expr: value, .. } => {
                     self.expression(value, substitutions, environment, origin)?
+                }
+                Stmt::Yield { value, .. } => {
+                    self.expression_expected(
+                        value,
+                        substitutions,
+                        environment,
+                        origin,
+                        yield_expected,
+                    )?;
                 }
                 Stmt::Return { value, .. } => {
                     if let Some(value) = value {
-                        self.expression(value, substitutions, environment, origin)?;
+                        let expected = self.current_return_type.clone();
+                        self.expression_expected(
+                            value,
+                            substitutions,
+                            environment,
+                            origin,
+                            expected.as_ref(),
+                        )?;
                     }
                 }
                 Stmt::If {
@@ -582,9 +672,21 @@ impl Expander<'_> {
                     ..
                 } => {
                     self.expression(cond, substitutions, environment, origin)?;
-                    self.block(then_block, substitutions, &mut environment.clone(), origin)?;
+                    self.block_expected(
+                        then_block,
+                        substitutions,
+                        &mut environment.clone(),
+                        origin,
+                        yield_expected,
+                    )?;
                     if let Some(block) = else_block {
-                        self.block(block, substitutions, &mut environment.clone(), origin)?;
+                        self.block_expected(
+                            block,
+                            substitutions,
+                            &mut environment.clone(),
+                            origin,
+                            yield_expected,
+                        )?;
                     }
                 }
                 Stmt::While { cond, body, .. } => {
@@ -661,7 +763,13 @@ impl Expander<'_> {
                         if let Some(guard) = &mut arm.guard {
                             self.expression(guard, substitutions, &nested, origin)?;
                         }
-                        self.block(&mut arm.body, substitutions, &mut nested, origin)?;
+                        self.block_expected(
+                            &mut arm.body,
+                            substitutions,
+                            &mut nested,
+                            origin,
+                            yield_expected,
+                        )?;
                     }
                 }
                 Stmt::Break { .. } | Stmt::Continue { .. } => {}
@@ -676,6 +784,21 @@ impl Expander<'_> {
         substitutions: &BTreeMap<String, TypeName>,
         environment: &BTreeMap<String, TypeName>,
         origin: Option<Span>,
+    ) -> Result<(), SemanticError> {
+        self.expression_expected(expression, substitutions, environment, origin, None)
+    }
+
+    fn is_uninstantiated_generic_type(&self, ty: &TypeName) -> bool {
+        matches!(ty, TypeName::Named { name, .. } if self.types.contains_key(name.as_str()))
+    }
+
+    fn expression_expected(
+        &mut self,
+        expression: &mut Expr,
+        substitutions: &BTreeMap<String, TypeName>,
+        environment: &BTreeMap<String, TypeName>,
+        origin: Option<Span>,
+        expected: Option<&TypeName>,
     ) -> Result<(), SemanticError> {
         self.step(origin.unwrap_or(expression.span))?;
         if let Some(origin) = origin {
@@ -742,10 +865,26 @@ impl Expander<'_> {
                             span,
                         ));
                     }
+                    let expected_elem = match expected {
+                        Some(TypeName::List { element, .. }) => Some(element.as_ref()),
+                        _ => None,
+                    };
                     for elem in &mut elements {
-                        self.expression(elem, substitutions, environment, origin)?;
+                        self.expression_expected(
+                            elem,
+                            substitutions,
+                            environment,
+                            origin,
+                            expected_elem,
+                        )?;
                     }
-                    let mut elem_ty = self.infer(&elements[0], environment).ok_or_else(|| {
+                    let inferred_elem = expected_elem.cloned().or_else(|| {
+                        elements.iter().find_map(|elem| {
+                            self.infer(elem, environment)
+                                .filter(|ty| !self.is_uninstantiated_generic_type(ty))
+                        })
+                    });
+                    let mut elem_ty = inferred_elem.ok_or_else(|| {
                         semantic(
                             "QI4102",
                             "cannot infer list literal element type; annotate or use List<T>()",
@@ -753,6 +892,20 @@ impl Expander<'_> {
                         )
                     })?;
                     self.ty(&mut elem_ty, &BTreeMap::new(), origin)?;
+                    for elem in &mut elements {
+                        if self
+                            .infer(elem, environment)
+                            .is_some_and(|t| self.is_uninstantiated_generic_type(&t))
+                        {
+                            self.expression_expected(
+                                elem,
+                                substitutions,
+                                environment,
+                                origin,
+                                Some(&elem_ty),
+                            )?;
+                        }
+                    }
                     if matches!(elem_ty, TypeName::List { .. }) {
                         return Err(semantic(
                             "QI4102",
@@ -849,11 +1002,17 @@ impl Expander<'_> {
                 if let Some(origin) = origin {
                     *callee_span = origin;
                 }
-                for argument in args.iter_mut() {
-                    self.expression(argument, substitutions, environment, origin)?;
+                let concrete_param_tys = if !environment.contains_key(callee) {
+                    self.function_params.get(callee).cloned()
+                } else {
+                    None
+                };
+                for (idx, argument) in args.iter_mut().enumerate() {
+                    let exp = concrete_param_tys.as_ref().and_then(|ps| ps.get(idx));
+                    self.expression_expected(argument, substitutions, environment, origin, exp)?;
                 }
                 if self.functions.contains_key(callee) && !environment.contains_key(callee) {
-                    let template = &self.functions[callee].declaration;
+                    let template = self.functions[callee].declaration.clone();
                     if args.len() != template.params.len() {
                         return Err(semantic(
                             "QI4006",
@@ -868,12 +1027,14 @@ impl Expander<'_> {
                     let mut inferred = BTreeMap::new();
                     for (parameter, argument) in template.params.iter().zip(args.iter()) {
                         if let Some(actual) = self.infer(argument, environment) {
-                            self.unify(
-                                &parameter.ty,
-                                &actual,
-                                &template.type_params,
-                                &mut inferred,
-                            );
+                            if !self.is_uninstantiated_generic_type(&actual) {
+                                self.unify(
+                                    &parameter.ty,
+                                    &actual,
+                                    &template.type_params,
+                                    &mut inferred,
+                                );
+                            }
                         }
                     }
                     let arguments = template
@@ -892,6 +1053,26 @@ impl Expander<'_> {
                             })
                         })
                         .collect::<Result<Vec<_>, _>>()?;
+                    let mut subst_map = BTreeMap::new();
+                    for (tp, arg_ty) in template.type_params.iter().zip(arguments.iter()) {
+                        subst_map.insert(tp.name.clone(), arg_ty.clone());
+                    }
+                    for (parameter, argument) in template.params.iter().zip(args.iter_mut()) {
+                        if self
+                            .infer(argument, environment)
+                            .is_some_and(|t| self.is_uninstantiated_generic_type(&t))
+                        {
+                            let mut expected_param = parameter.ty.clone();
+                            self.ty(&mut expected_param, &subst_map, origin)?;
+                            self.expression_expected(
+                                argument,
+                                substitutions,
+                                environment,
+                                origin,
+                                Some(&expected_param),
+                            )?;
+                        }
+                    }
                     *callee = self.instantiate_function(callee, &arguments, expression.span)?;
                 }
             }
@@ -902,19 +1083,33 @@ impl Expander<'_> {
                 }
             }
             ExprKind::StructConstruct {
+                name,
                 name_span,
                 fields,
                 base,
-                ..
             } => {
                 if let Some(origin) = origin {
                     *name_span = origin;
                 }
-                for (_, span, value) in fields {
+                let field_types: Option<BTreeMap<String, TypeName>> =
+                    self.concrete_types.get(name.as_str()).and_then(|decl| {
+                        if let TypeDeclKind::Struct(members) = &decl.kind {
+                            Some(
+                                members
+                                    .iter()
+                                    .map(|m| (m.name.clone(), m.ty.clone()))
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                for (fname, span, value) in fields {
                     if let Some(origin) = origin {
                         *span = origin;
                     }
-                    self.expression(value, substitutions, environment, origin)?;
+                    let exp = field_types.as_ref().and_then(|ft| ft.get(fname.as_str()));
+                    self.expression_expected(value, substitutions, environment, origin, exp)?;
                 }
                 if let Some(base_expr) = base {
                     self.expression(base_expr, substitutions, environment, origin)?;
@@ -926,34 +1121,52 @@ impl Expander<'_> {
                 variant,
                 variant_span,
                 payloads,
-                ..
             } => {
                 if let Some(origin) = origin {
                     *name_span = origin;
                     *variant_span = origin;
                 }
-                for value in payloads.iter_mut().flatten() {
-                    self.expression(value, substitutions, environment, origin)?;
-                }
-                // Allow bare `Result::Ok(x)` / `Result::Err(e)` / `Option::Some(x)` / `Option::None`
-                // by inferring type arguments from the enclosing function's return type (or `Option::Some` payload).
+                let mut expected_inst: Option<String> = None;
+                let mut expected_payload_tys: Vec<TypeName> = Vec::new();
                 if self.types.contains_key(name.as_str()) {
-                    let mut resolved_name = None;
-                    if let Some(TypeName::Named { name: ret_name, .. }) =
-                        &self.current_return_type
-                    {
+                    if let Some(TypeName::Named { name: exp_name, .. }) = expected {
                         if self
                             .origins
-                            .get(ret_name)
+                            .get(exp_name)
                             .is_some_and(|(template, _)| template == name)
                         {
-                            resolved_name = Some(ret_name.clone());
+                            expected_inst = Some(exp_name.clone());
+                            if let Some(decl) = self.concrete_types.get(exp_name) {
+                                if let TypeDeclKind::Enum(variants) = &decl.kind {
+                                    if let Some(v) = variants.iter().find(|v| v.name == *variant) {
+                                        expected_payload_tys = v.payloads.clone();
+                                    }
+                                }
+                            }
                         }
                     }
+                } else if let Some(decl) = self.concrete_types.get(name.as_str()) {
+                    if let TypeDeclKind::Enum(variants) = &decl.kind {
+                        if let Some(v) = variants.iter().find(|v| v.name == *variant) {
+                            expected_payload_tys = v.payloads.clone();
+                        }
+                    }
+                }
+                if let Some(args) = payloads.as_mut() {
+                    for (idx, value) in args.iter_mut().enumerate() {
+                        let exp = expected_payload_tys.get(idx);
+                        self.expression_expected(value, substitutions, environment, origin, exp)?;
+                    }
+                }
+                if self.types.contains_key(name.as_str()) {
+                    let mut resolved_name = expected_inst;
                     if resolved_name.is_none() && name == "Option" && variant == "Some" {
                         if let Some(args) = payloads {
                             if args.len() == 1 {
-                                if let Some(payload_ty) = self.infer(&args[0], environment) {
+                                if let Some(payload_ty) = self
+                                    .infer(&args[0], environment)
+                                    .filter(|ty| !self.is_uninstantiated_generic_type(ty))
+                                {
                                     let inst = self.instantiate_type(
                                         "Option",
                                         &[payload_ty],
@@ -983,6 +1196,22 @@ impl Expander<'_> {
             ExprKind::Binary { left, right, .. } => {
                 self.expression(left, substitutions, environment, origin)?;
                 self.expression(right, substitutions, environment, origin)?;
+            }
+            ExprKind::ValueBlock { block } => {
+                let mut nested = environment.clone();
+                self.block_expected(block, substitutions, &mut nested, origin, expected)?;
+                if expected.is_none() {
+                    if let Some(inferred_yield) = self.infer_block_yield(block, environment) {
+                        let mut nested2 = environment.clone();
+                        self.block_expected(
+                            block,
+                            substitutions,
+                            &mut nested2,
+                            origin,
+                            Some(&inferred_yield),
+                        )?;
+                    }
+                }
             }
             ExprKind::Closure {
                 params,
@@ -1097,15 +1326,39 @@ impl Expander<'_> {
                     Some(TypeName::List { element, .. }) => Some(*element),
                     _ => None,
                 },
-                "list_length" | "string_length" | "string_char_at" | "float_to_int" => {
-                    Some(TypeName::Int)
-                }
+                "list_length"
+                | "string_length"
+                | "string_char_at"
+                | "string_index_of"
+                | "float_to_int"
+                | "option_unwrap_or_int"
+                | "result_unwrap_or_int" => Some(TypeName::Int),
                 "float_from_string" | "int_to_float" => Some(TypeName::Float),
-                "string_concat" | "string_from_char" | "int_to_string" | "float_to_string"
+                "string_concat"
+                | "string_from_char"
+                | "string_with_char_at"
+                | "string_slice_chars"
+                | "int_to_string"
+                | "float_to_string"
+                | "result_error_or_int"
+                | "crypto_sha256"
+                | "crypto_hmac_sha256"
+                | "codec_base64url_encode"
+                | "codec_base64url_decode"
+                | "codec_hex_to_base64url"
                 | "read_line" => Some(TypeName::String),
-                "string_equals" | "string_is_empty" | "string_contains" | "path_is_absolute" => {
-                    Some(TypeName::Bool)
-                }
+                "string_equals"
+                | "string_is_empty"
+                | "string_contains"
+                | "path_is_absolute"
+                | "option_is_some_int"
+                | "result_is_ok_int"
+                | "crypto_constant_time_eq" => Some(TypeName::Bool),
+                "int_from_string"
+                | "int_checked_divide"
+                | "result_ok_int"
+                | "result_err_int" => Some(named("ResultInt")),
+                "option_some_int" | "option_none_int" => Some(named("OptionInt")),
                 _ => {
                     let mut parts = callee.split('.');
                     let root = parts.next().unwrap_or(callee);
@@ -1157,6 +1410,7 @@ impl Expander<'_> {
             }
             ExprKind::Unary { op: UnOp::Not, .. } => Some(TypeName::Bool),
             ExprKind::Unary { expr, .. } => self.infer(expr, environment),
+            ExprKind::ValueBlock { block } => self.infer_block_yield(block, environment),
             ExprKind::Try { expr } => {
                 let inner_ty = self.infer(expr, environment)?;
                 match inner_ty {
@@ -1193,6 +1447,54 @@ impl Expander<'_> {
             },
             _ => None,
         }
+    }
+
+    fn infer_block_yield(
+        &self,
+        body: &Block,
+        environment: &BTreeMap<String, TypeName>,
+    ) -> Option<TypeName> {
+        let mut pending = vec![(body, environment.clone())];
+        while let Some((block, mut env)) = pending.pop() {
+            for statement in &block.stmts {
+                if self.observe.is_some_and(|observe| !observe(1)) {
+                    return None;
+                }
+                match statement {
+                    Stmt::Let { name, value, .. } => {
+                        if let Some(ty) = self.infer(value, &env) {
+                            env.insert(name.clone(), ty);
+                        }
+                    }
+                    Stmt::Yield { value, .. } => {
+                        if let Some(ty) = self.infer(value, &env) {
+                            if !self.is_uninstantiated_generic_type(&ty) {
+                                return Some(ty);
+                            }
+                        }
+                    }
+                    Stmt::If {
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        pending.push((then_block, env.clone()));
+                        if let Some(block) = else_block {
+                            pending.push((block, env.clone()));
+                        }
+                    }
+                    Stmt::Match { arms, .. } => {
+                        for arm in arms {
+                            let mut nested = env.clone();
+                            self.bind_pattern_types(&arm.pattern, &mut nested);
+                            pending.push((&arm.body, nested));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
     }
 
     fn infer_block_return(
@@ -1466,6 +1768,7 @@ fn statement_span(statement: &mut Stmt) -> &mut Span {
         Stmt::Let { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::Expr { span, .. }
+        | Stmt::Yield { span, .. }
         | Stmt::Return { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
@@ -1547,6 +1850,7 @@ fn needs_specialization(
                     match statement {
                         Stmt::Let { value, .. }
                         | Stmt::Assign { value, .. }
+                        | Stmt::Yield { value, .. }
                         | Stmt::Expr { expr: value, .. } => pending.push(Visit::Expression(value)),
                         Stmt::Return { value, .. } => {
                             if let Some(value) = value {
@@ -1650,6 +1954,9 @@ fn needs_specialization(
                         pending.push(Visit::Type(ty));
                     }
                     pending.push(Visit::Block(body));
+                }
+                ExprKind::ValueBlock { block } => {
+                    pending.push(Visit::Block(block));
                 }
                 _ => {}
             },

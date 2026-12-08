@@ -28,6 +28,7 @@ fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
         Stmt::Let { span, .. }
         | Stmt::Return { span, .. }
+        | Stmt::Yield { span, .. }
         | Stmt::If { span, .. }
         | Stmt::Match { span, .. }
         | Stmt::While { span, .. }
@@ -108,7 +109,7 @@ impl<'t> Parser<'t, '_> {
             }
             match &value.kind {
                 ExprKind::Specialize { value, .. } => pending.push((value, depth + 1)),
-                ExprKind::Closure { .. } => {}
+                ExprKind::Closure { .. } | ExprKind::ValueBlock { .. } => {}
                 ExprKind::Binary { left, right, .. } => {
                     pending.push((left, depth + 1));
                     pending.push((right, depth + 1));
@@ -569,41 +570,82 @@ impl<'t> Parser<'t, '_> {
     }
 
     fn type_arguments_followed_by_call(&self, start: usize) -> bool {
+        let Some(lt_tok) = self.tokens.get(start) else {
+            return false;
+        };
+        if lt_tok.kind != TokenKind::Lt {
+            return false;
+        }
         if !matches!(
-            self.tokens.get(start).map(|token| &token.kind),
-            Some(TokenKind::Lt)
+            self.tokens.get(start + 1).map(|t| &t.kind),
+            Some(TokenKind::Ident(_) | TokenKind::KwFun)
         ) {
             return false;
         }
+        let tight_lt = start
+            .checked_sub(1)
+            .and_then(|i| self.tokens.get(i))
+            .is_some_and(|prev| prev.span.end() == lt_tok.span.start());
         let mut depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut saw_comma = false;
         for (index, token) in self.tokens.iter().enumerate().skip(start) {
             match &token.kind {
                 TokenKind::Lt => depth += 1,
                 TokenKind::Gt if depth > 0 => {
+                    if depth == 1 {
+                        if let Some(next_tok) = self.tokens.get(index + 1) {
+                            if matches!(next_tok.kind, TokenKind::Gt | TokenKind::Ge)
+                                && token.span.end() == next_tok.span.start()
+                            {
+                                // Contiguous `>>` / `>>=` while only one `<` is open is a shift, not generic close.
+                                return false;
+                            }
+                        }
+                    }
                     depth -= 1;
                     if depth == 0 {
-                        return matches!(
-                            self.tokens.get(index + 1).map(|token| &token.kind),
+                        if paren_depth != 0 {
+                            return false;
+                        }
+                        let after = self.tokens.get(index + 1).map(|token| &token.kind);
+                        return match after {
+                            Some(TokenKind::ColonColon) => true,
+                            Some(TokenKind::LParen) => tight_lt || !saw_comma,
                             Some(
-                                TokenKind::LParen
-                                    | TokenKind::ColonColon
-                                    | TokenKind::Comma
-                                    | TokenKind::RParen
-                                    | TokenKind::RBrace
-                                    | TokenKind::RBracket
-                                    | TokenKind::Newline
-                            ) | None
-                        );
+                                TokenKind::Comma
+                                | TokenKind::RParen
+                                | TokenKind::RBrace
+                                | TokenKind::RBracket
+                                | TokenKind::Newline,
+                            )
+                            | None => tight_lt,
+                            _ => false,
+                        };
                     }
                 }
-                TokenKind::Ident(_)
-                | TokenKind::Dot
-                | TokenKind::Comma
-                | TokenKind::Newline
-                | TokenKind::KwFun
-                | TokenKind::LParen
-                | TokenKind::RParen
-                | TokenKind::Arrow => {}
+                TokenKind::LParen => {
+                    let prev_is_fun = index
+                        .checked_sub(1)
+                        .and_then(|i| self.tokens.get(i))
+                        .is_some_and(|t| t.kind == TokenKind::KwFun);
+                    if !prev_is_fun && paren_depth == 0 {
+                        return false;
+                    }
+                    paren_depth += 1;
+                }
+                TokenKind::RParen => {
+                    if paren_depth == 0 {
+                        return false;
+                    }
+                    paren_depth -= 1;
+                }
+                TokenKind::Comma => {
+                    if depth == 1 && paren_depth == 0 {
+                        saw_comma = true;
+                    }
+                }
+                TokenKind::Ident(_) | TokenKind::Dot | TokenKind::KwFun | TokenKind::Arrow => {}
                 _ => return false,
             }
         }
@@ -675,15 +717,27 @@ impl<'t> Parser<'t, '_> {
             }
             Some(TokenKind::KwReturn) => {
                 let start = self.next().unwrap().span;
-                // `return match ...` and `return if ...` lower directly into
-                // returning statements with zero extra helper call overhead.
-                if matches!(self.peek_kind(), Some(TokenKind::KwMatch)) {
-                    return self.parse_value_match_stmt(start);
+                // `return match ...` and `return if ...` lower directly into returning
+                // statements with zero extra local overhead when no trailing binary/postfix
+                // operator follows; otherwise rewind and parse as a full return expression.
+                if matches!(self.peek_kind(), Some(TokenKind::KwMatch | TokenKind::KwIf)) {
+                    let saved_pos = self.pos;
+                    let fast = if matches!(self.peek_kind(), Some(TokenKind::KwMatch)) {
+                        self.parse_value_match_stmt(start, false)
+                    } else {
+                        self.parse_value_if_stmt(start, false)
+                    };
+                    if let Ok(stmt) = fast {
+                        if matches!(
+                            self.peek_kind(),
+                            Some(TokenKind::Newline | TokenKind::RBrace | TokenKind::Eof) | None
+                        ) {
+                            return Ok(stmt);
+                        }
+                    }
+                    self.pos = saved_pos;
                 }
-                if matches!(self.peek_kind(), Some(TokenKind::KwIf)) {
-                    return self.parse_value_if_stmt(start);
-                }
-                // Preserve bare returns here so sema can reject them.
+                // Preserve bare returns here so sema can validate them.
                 let value = match self.peek_kind() {
                     Some(TokenKind::Newline) | Some(TokenKind::RBrace) | None => None,
                     _ => Some(self.parse_expr()?),
@@ -785,6 +839,9 @@ impl<'t> Parser<'t, '_> {
             Vec::new()
         };
         if ty == "_" {
+            if !type_args.is_empty() {
+                return Err(self.error("wildcard pattern `_` cannot take type arguments", ty_span));
+            }
             return Ok((MatchPattern::Wildcard, ty_span));
         }
         self.expect(TokenKind::ColonColon, "`::` in enum pattern")?;
@@ -865,7 +922,7 @@ impl<'t> Parser<'t, '_> {
 
     /// Parses a value-producing `match scrutinee { Pat => expr | { ...; expr }, ... }`
     /// as a `Stmt::Match` whose arms return their yielded value.
-    fn parse_value_match_stmt(&mut self, outer_start: Span) -> Result<Stmt, ParseError> {
+    fn parse_value_match_stmt(&mut self, outer_start: Span, use_yield: bool) -> Result<Stmt, ParseError> {
         self.observe()?;
         let _match_kw = self.expect(TokenKind::KwMatch, "`match`")?;
         let scrutinee = self.parse_expr()?;
@@ -891,16 +948,24 @@ impl<'t> Parser<'t, '_> {
             };
             self.expect(TokenKind::FatArrow, "`=>` after match pattern")?;
             let body = if matches!(self.peek_kind(), Some(TokenKind::LBrace)) {
-                self.parse_value_block()?
+                self.parse_value_block(use_yield)?
             } else {
                 let expr = self.parse_expr()?;
                 let expr_span = expr.span;
-                Block {
-                    span: expr_span,
-                    stmts: vec![Stmt::Return {
+                let tail_stmt = if use_yield {
+                    Stmt::Yield {
+                        span: expr_span,
+                        value: expr,
+                    }
+                } else {
+                    Stmt::Return {
                         span: expr_span,
                         value: Some(expr),
-                    }],
+                    }
+                };
+                Block {
+                    span: expr_span,
+                    stmts: vec![tail_stmt],
                 }
             };
             if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
@@ -918,17 +983,25 @@ impl<'t> Parser<'t, '_> {
         }
     }
 
-    fn parse_value_block(&mut self) -> Result<Block, ParseError> {
+    fn parse_value_block(&mut self, use_yield: bool) -> Result<Block, ParseError> {
         let mut block = self.parse_block()?;
-        rewrite_tail_return(&mut block);
+        if use_yield {
+            rewrite_tail_yield(&mut block);
+        } else {
+            rewrite_tail_return(&mut block);
+        }
         Ok(block)
     }
 
-    fn parse_value_if_stmt(&mut self, outer_start: Span) -> Result<Stmt, ParseError> {
-        self.with_depth(|parser| parser.parse_value_if_stmt_inner(outer_start))
+    fn parse_value_if_stmt(&mut self, outer_start: Span, use_yield: bool) -> Result<Stmt, ParseError> {
+        self.with_depth(|parser| parser.parse_value_if_stmt_inner(outer_start, use_yield))
     }
 
-    fn parse_value_if_stmt_inner(&mut self, outer_start: Span) -> Result<Stmt, ParseError> {
+    fn parse_value_if_stmt_inner(
+        &mut self,
+        outer_start: Span,
+        use_yield: bool,
+    ) -> Result<Stmt, ParseError> {
         self.observe()?;
         let _if_kw = self.expect(TokenKind::KwIf, "`if`")?;
         if matches!(self.peek_kind(), Some(TokenKind::KwLet)) {
@@ -936,7 +1009,7 @@ impl<'t> Parser<'t, '_> {
             let (patterns, _) = self.parse_match_patterns()?;
             self.expect(TokenKind::Eq, "`=` after `if let` pattern")?;
             let scrutinee = self.parse_expr()?;
-            let then_block = self.parse_value_block()?;
+            let then_block = self.parse_value_block(use_yield)?;
             self.skip_newlines()?;
             if !matches!(self.peek_kind(), Some(TokenKind::KwElse)) {
                 return Err(self.error(
@@ -947,14 +1020,14 @@ impl<'t> Parser<'t, '_> {
             self.pos += 1;
             let else_block = if matches!(self.peek_kind(), Some(TokenKind::KwIf)) {
                 let nested_start = self.span_ahead();
-                let nested = self.parse_value_if_stmt(nested_start)?;
+                let nested = self.parse_value_if_stmt(nested_start, use_yield)?;
                 let nested_span = stmt_span(&nested);
                 Block {
                     span: nested_span,
                     stmts: vec![nested],
                 }
             } else {
-                self.parse_value_block()?
+                self.parse_value_block(use_yield)?
             };
             let span = outer_start.cover(else_block.span).unwrap_or(outer_start);
             let mut arms: Vec<MatchArm> = patterns
@@ -983,7 +1056,7 @@ impl<'t> Parser<'t, '_> {
         }
 
         let cond = self.parse_expr()?;
-        let then_block = self.parse_value_block()?;
+        let then_block = self.parse_value_block(use_yield)?;
         self.skip_newlines()?;
         if !matches!(self.peek_kind(), Some(TokenKind::KwElse)) {
             return Err(self.error(
@@ -994,14 +1067,14 @@ impl<'t> Parser<'t, '_> {
         self.pos += 1;
         let else_block = if matches!(self.peek_kind(), Some(TokenKind::KwIf)) {
             let nested_start = self.span_ahead();
-            let nested = self.parse_value_if_stmt(nested_start)?;
+            let nested = self.parse_value_if_stmt(nested_start, use_yield)?;
             let nested_span = stmt_span(&nested);
             Block {
                 span: nested_span,
                 stmts: vec![nested],
             }
         } else {
-            self.parse_value_block()?
+            self.parse_value_block(use_yield)?
         };
         let span = outer_start.cover(else_block.span).unwrap_or(outer_start);
         Ok(Stmt::If {
@@ -1014,46 +1087,30 @@ impl<'t> Parser<'t, '_> {
 
     fn parse_if_expr(&mut self) -> Result<Expr, ParseError> {
         let start = self.span_ahead();
-        let if_stmt = self.parse_value_if_stmt(start)?;
+        let if_stmt = self.parse_value_if_stmt(start, true)?;
         let span = stmt_span(&if_stmt);
         Ok(Expr {
             span,
-            kind: ExprKind::Invoke {
-                callee: Box::new(Expr {
+            kind: ExprKind::ValueBlock {
+                block: Block {
                     span,
-                    kind: ExprKind::Closure {
-                        params: Vec::new(),
-                        declared_return: None,
-                        body: Block {
-                            span,
-                            stmts: vec![if_stmt],
-                        },
-                    },
-                }),
-                args: Vec::new(),
+                    stmts: vec![if_stmt],
+                },
             },
         })
     }
 
     fn parse_match_expr(&mut self) -> Result<Expr, ParseError> {
         let start = self.span_ahead();
-        let match_stmt = self.parse_value_match_stmt(start)?;
+        let match_stmt = self.parse_value_match_stmt(start, true)?;
         let span = stmt_span(&match_stmt);
         Ok(Expr {
             span,
-            kind: ExprKind::Invoke {
-                callee: Box::new(Expr {
+            kind: ExprKind::ValueBlock {
+                block: Block {
                     span,
-                    kind: ExprKind::Closure {
-                        params: Vec::new(),
-                        declared_return: None,
-                        body: Block {
-                            span,
-                            stmts: vec![match_stmt],
-                        },
-                    },
-                }),
-                args: Vec::new(),
+                    stmts: vec![match_stmt],
+                },
             },
         })
     }
@@ -2041,6 +2098,32 @@ fn rewrite_tail_return(block: &mut Block) {
         Some(Stmt::Match { arms, .. }) => {
             for arm in arms {
                 rewrite_tail_return(&mut arm.body);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_tail_yield(block: &mut Block) {
+    match block.stmts.last_mut() {
+        Some(Stmt::Expr { .. }) => {
+            if let Some(Stmt::Expr { span, expr }) = block.stmts.pop() {
+                block.stmts.push(Stmt::Yield { span, value: expr });
+            }
+        }
+        Some(Stmt::If {
+            then_block,
+            else_block,
+            ..
+        }) => {
+            rewrite_tail_yield(then_block);
+            if let Some(else_blk) = else_block {
+                rewrite_tail_yield(else_blk);
+            }
+        }
+        Some(Stmt::Match { arms, .. }) => {
+            for arm in arms {
+                rewrite_tail_yield(&mut arm.body);
             }
         }
         _ => {}

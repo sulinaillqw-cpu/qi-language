@@ -136,9 +136,14 @@ struct FnContext {
     return_type: Option<Type>,
     /// Nesting depth of `while`/`for` bodies currently being typed.
     loop_depth: usize,
-    /// Statements hoisted by sub-expressions (e.g. postfix `?` or short-circuit
-    /// expressions containing `?`) that must execute right before the enclosing statement.
+    /// Statements hoisted by sub-expressions (e.g. postfix `?`, value-returning
+    /// `if`/`match` blocks, or short-circuit expressions containing `?`) that must
+    /// execute right before the enclosing statement.
     pending_stmts: Vec<TypedStmt>,
+    /// Stack of active value-returning `if`/`match` expression result targets
+    /// (`(result_local, unified_type)`), populated by `Stmt::Yield` inline in
+    /// the enclosing function without an isolated IIFE closure.
+    yield_targets: Vec<(LocalId, Option<Type>)>,
 }
 
 /// Runs the full semantic pass and lowers to the shared typed program.
@@ -436,6 +441,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             return_type: self.signatures[index].declared_return.clone(),
             loop_depth: 0,
             pending_stmts: Vec::new(),
+            yield_targets: Vec::new(),
         };
 
         // Bind parameters first; they live in scope 0 for the whole body.
@@ -666,6 +672,15 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     }
                     (Some(expr), None) => {
                         let typed = self.type_expr(context, expr)?;
+                        if typed.ty == Type::Unit {
+                            return Err(SemanticError {
+                                code: "QI4102",
+                                message:
+                                    "cannot return a Unit expression; use bare `return` instead"
+                                        .into(),
+                                span: expr.span,
+                            });
+                        }
                         context.return_type = Some(typed.ty.clone());
                         Ok(TypedStmt::return_value(*span, typed))
                     }
@@ -685,6 +700,42 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                         Ok(TypedStmt::return_value(*span, typed))
                     }
                 }
+            }
+            Stmt::Yield { span, value } => {
+                let typed = self.type_expr(context, value)?;
+                if typed.ty == Type::Unit {
+                    return Err(SemanticError {
+                        code: "QI4102",
+                        message: "value-returning `if`/`match` branch cannot produce Unit".into(),
+                        span: value.span,
+                    });
+                }
+                let Some((res_id, expected_slot)) = context.yield_targets.last_mut() else {
+                    return Err(SemanticError {
+                        code: "QI4102",
+                        message: "internal yield statement outside value-returning block".into(),
+                        span: *span,
+                    });
+                };
+                let res_id = *res_id;
+                match expected_slot {
+                    None => {
+                        *expected_slot = Some(typed.ty.clone());
+                    }
+                    Some(expected) if *expected != typed.ty => {
+                        return Err(SemanticError {
+                            code: "QI4102",
+                            message: format!(
+                                "value-returning `if`/`match` branch produces {}, expected {}",
+                                typed.ty.name(),
+                                expected.name()
+                            ),
+                            span: value.span,
+                        });
+                    }
+                    Some(_) => {}
+                }
+                Ok(TypedStmt::let_binding(*span, res_id, typed))
             }
             Stmt::If {
                 span,
@@ -893,7 +944,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             ));
         };
         let mut seen = vec![false; members.len()];
-        let mut typed_fields = Vec::new();
+        let mut typed_fields: Vec<TypedFieldInitializer> = Vec::new();
         for (field_name, field_span, value) in fields {
             let (index, member) = members
                 .iter()
@@ -919,7 +970,14 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
             seen[index] = true;
             self.record_field(&declaration.name, field_name, *field_span);
+            let before = context.pending_stmts.len();
             let typed = self.type_expr(context, value)?;
+            if context.pending_stmts.len() > before {
+                let mut insert_at = before;
+                for prev in &mut typed_fields {
+                    self.spill_expr_at(context, &mut insert_at, &mut prev.value);
+                }
+            }
             let expected = member_type(member.ty, self.schema.as_ref().unwrap());
             if typed.ty != expected {
                 return Err(semantic(
@@ -939,7 +997,14 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             });
         }
         if let Some(base_expr) = base {
+            let before = context.pending_stmts.len();
             let typed_base = self.type_expr(context, base_expr)?;
+            if context.pending_stmts.len() > before {
+                let mut insert_at = before;
+                for prev in &mut typed_fields {
+                    self.spill_expr_at(context, &mut insert_at, &mut prev.value);
+                }
+            }
             let struct_ty = Type::Named(id.clone());
             if typed_base.ty != struct_ty {
                 let found_name = match &typed_base.ty {
@@ -1106,7 +1171,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         }
         let mut typed_payloads = Vec::new();
         for (value, raw) in payloads.unwrap_or(&[]).iter().zip(&member.payloads) {
+            let before = context.pending_stmts.len();
             let typed = self.type_expr(context, value)?;
+            if context.pending_stmts.len() > before {
+                self.spill_earlier_exprs(context, before, &mut typed_payloads);
+            }
             let expected = member_type(*raw, self.schema.as_ref().unwrap());
             if typed.ty != expected {
                 return Err(semantic(
@@ -1342,10 +1411,12 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         };
 
         context.scopes.push(HashMap::new());
+        let guard_pending_start = context.pending_stmts.len();
         let typed_guard = match &head.guard {
             Some(guard_expr) => {
                 let typed = self.type_expr(context, guard_expr)?;
                 if typed.ty != Type::Bool {
+                    context.pending_stmts.truncate(guard_pending_start);
                     context.scopes.pop();
                     return Err(semantic(
                         "QI4103",
@@ -1357,13 +1428,15 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
             None => None,
         };
+        let guard_hoisted: Vec<TypedStmt> =
+            context.pending_stmts.drain(guard_pending_start..).collect();
         let then_block = self.type_block(context, &head.body)?;
         context.scopes.pop();
 
         let else_block = self.type_scalar_match_chain(context, scrut_id, scrutinee_ty, tail)?;
 
         match (lit_cond, typed_guard) {
-            (Some(cond), None) | (None, Some(cond)) => Ok(TypedBlock::new(
+            (Some(cond), None) => Ok(TypedBlock::new(
                 head.span,
                 vec![TypedStmt::conditional(
                     head.span,
@@ -1372,6 +1445,16 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     Some(else_block),
                 )],
             )),
+            (None, Some(cond)) => {
+                let mut stmts = guard_hoisted;
+                stmts.push(TypedStmt::conditional(
+                    head.span,
+                    cond,
+                    then_block,
+                    Some(else_block),
+                ));
+                Ok(TypedBlock::new(head.span, stmts))
+            }
             (Some(lit), Some(guard)) => {
                 let cond_id = LocalId::new(context.next_local);
                 context.next_local += 1;
@@ -1386,13 +1469,12 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     cond_id,
                     TypedExpr::boolean(head.span, false),
                 );
+                let mut guard_body = guard_hoisted;
+                guard_body.push(TypedStmt::let_binding(head.span, cond_id, guard));
                 let eval_guard = TypedStmt::conditional(
                     head.span,
                     lit,
-                    TypedBlock::new(
-                        head.span,
-                        vec![TypedStmt::let_binding(head.span, cond_id, guard)],
-                    ),
+                    TypedBlock::new(head.span, guard_body),
                     None,
                 );
                 let branch = TypedStmt::conditional(
@@ -1453,7 +1535,10 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             context.scopes.push(HashMap::new());
             let pattern = match &arm.pattern {
                 MatchPattern::Wildcard => {
-                    if arm_index + 1 != arms.len() {
+                    let only_empty_synthetic_after = arms[arm_index + 1..]
+                        .iter()
+                        .all(|a| a.synthetic_fallback && a.body.stmts.is_empty());
+                    if !only_empty_synthetic_after {
                         return Err(semantic(
                             "QI4104",
                             "wildcard match arm must be last",
@@ -1636,7 +1721,10 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             match &arm.pattern {
                 MatchPattern::Wildcard => {
                     if arm.guard.is_none() {
-                        if arm_index + 1 != arms.len() {
+                        let only_empty_synthetic_after = arms[arm_index + 1..]
+                            .iter()
+                            .all(|a| a.synthetic_fallback && a.body.stmts.is_empty());
+                        if !only_empty_synthetic_after {
                             return Err(semantic(
                                 "QI4104",
                                 "wildcard match arm must be last",
@@ -1857,10 +1945,13 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
         }
 
+        let guard_pending_start = context.pending_stmts.len();
         let typed_guard = match &head.guard {
             Some(guard_expr) => {
                 let typed = self.type_expr(context, guard_expr)?;
                 if typed.ty != Type::Bool {
+                    context.pending_stmts.truncate(guard_pending_start);
+                    context.scopes.pop();
                     return Err(semantic(
                         "QI4103",
                         format!("match guard must be Bool, found {}", typed.ty.name()),
@@ -1871,6 +1962,8 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
             None => None,
         };
+        let guard_hoisted: Vec<TypedStmt> =
+            context.pending_stmts.drain(guard_pending_start..).collect();
         let then_block = self.type_block(context, &head.body)?;
         context.scopes.pop();
 
@@ -1879,15 +1972,14 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             Some(guard_cond) => {
                 let else_block =
                     self.type_guarded_chain(context, tail, variant_slots, fallback_span)?;
-                Ok(TypedBlock::new(
+                let mut stmts = guard_hoisted;
+                stmts.push(TypedStmt::conditional(
                     head.span,
-                    vec![TypedStmt::conditional(
-                        head.span,
-                        guard_cond,
-                        then_block,
-                        Some(else_block),
-                    )],
-                ))
+                    guard_cond,
+                    then_block,
+                    Some(else_block),
+                ));
+                Ok(TypedBlock::new(head.span, stmts))
             }
         }
     }
@@ -1951,6 +2043,20 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 });
             }
         }
+        // Type `end` BEFORE pushing `var` into scope (consistent with modules/generics/closures)
+        // and isolate any hoisted `?` statements so they re-evaluate on every iteration.
+        let end_pending_start = context.pending_stmts.len();
+        let typed_end = self.type_expr(context, end)?;
+        let end_hoisted: Vec<TypedStmt> =
+            context.pending_stmts.drain(end_pending_start..).collect();
+        if typed_end.ty != Type::Int {
+            return Err(SemanticError {
+                code: "QI4102",
+                message: format!("`for` range end must be Int, found {}", typed_end.ty.name()),
+                span: end.span,
+            });
+        }
+
         let local = LocalId::new(context.next_local);
         context.next_local += 1;
         context
@@ -1962,15 +2068,6 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         scope.insert(var.to_string(), (Binding::Local(local), Type::Int));
         self.record_definition(var_span, var_span);
         self.record_binding_type(var_span, &Type::Int, false);
-
-        let typed_end = self.type_expr(context, end)?;
-        if typed_end.ty != Type::Int {
-            return Err(SemanticError {
-                code: "QI4102",
-                message: format!("`for` range end must be Int, found {}", typed_end.ty.name()),
-                span: end.span,
-            });
-        }
 
         let rewritten = rewrite_for_continue(&body.stmts, var, var_span);
         context.loop_depth += 1;
@@ -1989,10 +2086,35 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             TypedExpr::local(span, local, Type::Int),
             typed_end,
         );
-        Ok(vec![
-            TypedStmt::let_binding(span, local, typed_start),
-            TypedStmt::loop_stmt(span, condition, TypedBlock::new(body.span, typed_body)),
-        ])
+        if end_hoisted.is_empty() {
+            Ok(vec![
+                TypedStmt::let_binding(span, local, typed_start),
+                TypedStmt::loop_stmt(span, condition, TypedBlock::new(body.span, typed_body)),
+            ])
+        } else {
+            let mut loop_stmts = end_hoisted;
+            let not_cond = self.comparison_helper_call(
+                context.module,
+                end.span,
+                ComparisonHelper::Not,
+                vec![condition],
+            )?;
+            loop_stmts.push(TypedStmt::conditional(
+                end.span,
+                not_cond,
+                TypedBlock::new(end.span, vec![TypedStmt::break_stmt(end.span)]),
+                None,
+            ));
+            loop_stmts.extend(typed_body);
+            Ok(vec![
+                TypedStmt::let_binding(span, local, typed_start),
+                TypedStmt::loop_stmt(
+                    span,
+                    TypedExpr::boolean(span, true),
+                    TypedBlock::new(body.span, loop_stmts),
+                ),
+            ])
+        }
     }
 
     /// Desugars `for var in iterable { ... }` into an index-driven loop over
@@ -2393,7 +2515,108 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 self.type_binary(context, *op, left, right, expr.span)
             }
             ExprKind::Try { expr: inner } => self.type_try(context, inner, expr.span),
+            ExprKind::ValueBlock { block } => self.type_value_block(context, block, expr.span),
         }
+    }
+
+    pub(super) fn spill_expr_at(
+        &self,
+        context: &mut FnContext,
+        insert_at: &mut usize,
+        expr: &mut TypedExpr,
+    ) {
+        if matches!(
+            expr.kind,
+            TypedExprKind::Bool(_)
+                | TypedExprKind::Int(_)
+                | TypedExprKind::Float(_)
+                | TypedExprKind::String(_)
+                | TypedExprKind::Parameter(_)
+        ) || expr.ty == Type::Unit
+        {
+            return;
+        }
+        let span = expr.span;
+        let ty = expr.ty.clone();
+        let tmp_id = LocalId::new(context.next_local);
+        context.next_local += 1;
+        context.locals.push(TypedLocal::new(
+            tmp_id,
+            format!("$qi$ord${}", tmp_id.raw()),
+            span,
+            ty.clone(),
+        ));
+        let original = std::mem::replace(expr, TypedExpr::local(span, tmp_id, ty));
+        context
+            .pending_stmts
+            .insert(*insert_at, TypedStmt::let_binding(span, tmp_id, original));
+        *insert_at += 1;
+    }
+
+    pub(super) fn spill_earlier_expr(
+        &self,
+        context: &mut FnContext,
+        before: usize,
+        expr: &mut TypedExpr,
+    ) {
+        let mut insert_at = before;
+        self.spill_expr_at(context, &mut insert_at, expr);
+    }
+
+    pub(super) fn spill_earlier_exprs(
+        &self,
+        context: &mut FnContext,
+        before: usize,
+        exprs: &mut [TypedExpr],
+    ) {
+        let mut insert_at = before;
+        for expr in exprs {
+            self.spill_expr_at(context, &mut insert_at, expr);
+        }
+    }
+
+    fn type_value_block(
+        &mut self,
+        context: &mut FnContext,
+        block: &Block,
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        self.observe()?;
+        if !value_block_guarantees_yield_or_diverge(&block.stmts) {
+            return Err(semantic(
+                "QI4107",
+                "every branch of a value-returning `if`/`match` expression must produce a value or diverge",
+                span,
+            ));
+        }
+        let res_id = LocalId::new(context.next_local);
+        context.next_local += 1;
+        context.yield_targets.push((res_id, None));
+        let pending_before = context.pending_stmts.len();
+        let typed_res = self.type_block(context, block);
+        let (_, yielded_ty) = context.yield_targets.pop().unwrap();
+        let typed_block = match typed_res {
+            Ok(b) => b,
+            Err(err) => {
+                context.pending_stmts.truncate(pending_before);
+                return Err(err);
+            }
+        };
+        let Some(ty) = yielded_ty else {
+            return Err(semantic(
+                "QI4102",
+                "value-returning `if`/`match` expression has no branch producing a value",
+                span,
+            ));
+        };
+        context.locals.push(TypedLocal::new(
+            res_id,
+            format!("$qi$val${}", res_id.raw()),
+            span,
+            ty.clone(),
+        ));
+        context.pending_stmts.extend(typed_block.statements);
+        Ok(TypedExpr::local(span, res_id, ty))
     }
 
     #[inline(never)]
@@ -2437,7 +2660,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             kind: TypedExprKind::ListNew { ty: id.clone() },
         };
         for elem in elements {
+            let before = context.pending_stmts.len();
             let typed_elem = self.type_expr(context, elem)?;
+            if context.pending_stmts.len() > before {
+                self.spill_earlier_expr(context, before, &mut acc);
+            }
             if typed_elem.ty != expected_elem {
                 return Err(semantic(
                     "QI4102",
@@ -2501,7 +2728,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             Vec::new(),
         );
         for (key_expr, val_expr) in entries {
-            let typed_k = self.type_expr(context, key_expr)?;
+            let before_k = context.pending_stmts.len();
+            let mut typed_k = self.type_expr(context, key_expr)?;
+            if context.pending_stmts.len() > before_k {
+                self.spill_earlier_expr(context, before_k, &mut acc);
+            }
             if typed_k.ty != put_sig.params[1] {
                 return Err(SemanticError {
                     code: "QI4102",
@@ -2513,7 +2744,13 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     span: key_expr.span,
                 });
             }
+            let before_v = context.pending_stmts.len();
             let typed_v = self.type_expr(context, val_expr)?;
+            if context.pending_stmts.len() > before_v {
+                let mut insert_at = before_v;
+                self.spill_expr_at(context, &mut insert_at, &mut acc);
+                self.spill_expr_at(context, &mut insert_at, &mut typed_k);
+            }
             if typed_v.ty != put_sig.params[2] {
                 return Err(SemanticError {
                     code: "QI4102",
@@ -2552,7 +2789,13 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     TypedExpr::string(span, text.clone())
                 }
                 crate::ast::FormatPart::Expr(inner) => {
+                    let before = context.pending_stmts.len();
                     let typed = self.type_expr(context, inner)?;
+                    if context.pending_stmts.len() > before {
+                        if let Some(prev) = acc.as_mut() {
+                            self.spill_earlier_expr(context, before, prev);
+                        }
+                    }
                     let inner_span = inner.span;
                     match typed.ty {
                         Type::String => typed,
@@ -2752,7 +2995,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         right: &Expr,
         span: Span,
     ) -> Result<TypedExpr, SemanticError> {
-        let typed_left = self.type_expr(context, left)?;
+        let mut typed_left = self.type_expr(context, left)?;
         if matches!(op, BinOp::And | BinOp::Or) {
             let right_pending_start = context.pending_stmts.len();
             let typed_right = self.type_expr(context, right)?;
@@ -2765,11 +3008,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     span,
                 ));
             }
-            if right_hoisted.is_empty() {
+            if right_hoisted.is_empty() && !typed_expr_contains_try(&typed_right) {
                 return self.short_circuit_call(context.module, span, op, typed_left, typed_right);
             }
-            // Preserve strict short-circuit semantics when RHS contains `?`:
-            // only evaluate RHS (and its hoisted early-return checks) when LHS does not short-circuit.
+            // Preserve strict short-circuit semantics when RHS contains `?` (including direct
+            // `ResultInt?`/`OptionInt?` which must remain in the enclosing function's return type).
             let res_id = LocalId::new(context.next_local);
             context.next_local += 1;
             context.locals.push(TypedLocal::new(
@@ -2804,7 +3047,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             ));
             return Ok(TypedExpr::local(span, res_id, Type::Bool));
         }
+        let before_right = context.pending_stmts.len();
         let typed_right = self.type_expr(context, right)?;
+        if context.pending_stmts.len() > before_right {
+            self.spill_earlier_expr(context, before_right, &mut typed_left);
+        }
         self.finish_binary(context, op, typed_left, typed_right, span)
     }
 
@@ -3180,6 +3427,25 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 span,
             ));
         };
+        let complementary_ok = match variant_name {
+            "None" => "Some",
+            "Err" => "Ok",
+            _ => "",
+        };
+        let is_two_variant_result_or_option = variants.len() == 2
+            && variants
+                .iter()
+                .any(|v| v.name == complementary_ok && v.payloads.len() == 1);
+        if !is_two_variant_result_or_option {
+            return Err(semantic(
+                "QI4115",
+                format!(
+                    "`?` requires enclosing function to return a 2-variant `{complementary_ok}(T)`/`{variant_name}` enum, found `{}`",
+                    decl.name
+                ),
+                span,
+            ));
+        }
         let Some((idx, variant)) = variants
             .iter()
             .enumerate()
@@ -3504,7 +3770,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         }
         let mut typed_args = Vec::with_capacity(args.len());
         for (position, arg) in args.iter().enumerate() {
+            let before = context.pending_stmts.len();
             let typed = self.type_expr(context, arg)?;
+            if context.pending_stmts.len() > before {
+                self.spill_earlier_exprs(context, before, &mut typed_args);
+            }
             if typed.ty != sig.params[position] {
                 return Err(SemanticError {
                     code: "QI4102",
@@ -3765,7 +4035,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         }
         let mut arguments = Vec::with_capacity(args.len());
         for (arg, ty) in args.iter().zip(expected) {
+            let before = context.pending_stmts.len();
             let value = self.type_expr(context, arg)?;
+            if context.pending_stmts.len() > before {
+                self.spill_earlier_exprs(context, before, &mut arguments);
+            }
             if value.ty != ty {
                 return Err(semantic(
                     "QI4102",
@@ -3848,7 +4122,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         }
         let mut typed_args = Vec::with_capacity(args.len());
         for (position, arg) in args.iter().enumerate() {
+            let before = context.pending_stmts.len();
             let typed = self.type_expr(context, arg)?;
+            if context.pending_stmts.len() > before {
+                self.spill_earlier_exprs(context, before, &mut typed_args);
+            }
             if !stdlib.accepts_argument_at(position, &typed.ty) {
                 return Err(SemanticError {
                     code: "QI4102",
@@ -4121,6 +4399,96 @@ impl Flow {
     fn only_returns(self) -> bool {
         self.returns && !self.normal && !self.breaks && !self.continues
     }
+}
+
+fn typed_expr_contains_try(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::Try { .. } => true,
+        TypedExprKind::Unary { operand: expr, .. }
+        | TypedExprKind::FieldRead { value: expr, .. }
+        | TypedExprKind::ListLength { value: expr, .. } => typed_expr_contains_try(expr),
+        TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::ListGet {
+            value: left,
+            index: right,
+            ..
+        }
+        | TypedExprKind::ListAppend {
+            value: left,
+            item: right,
+            ..
+        }
+        | TypedExprKind::ListRemove {
+            value: left,
+            index: right,
+            ..
+        }
+        | TypedExprKind::ListFindKey {
+            value: left,
+            key: right,
+            ..
+        } => typed_expr_contains_try(left) || typed_expr_contains_try(right),
+        TypedExprKind::ListSet {
+            value, index, item, ..
+        } => {
+            typed_expr_contains_try(value)
+                || typed_expr_contains_try(index)
+                || typed_expr_contains_try(item)
+        }
+        TypedExprKind::Call { arguments, .. }
+        | TypedExprKind::SystemCall { arguments, .. } => {
+            arguments.iter().any(typed_expr_contains_try)
+        }
+        TypedExprKind::CallIndirect { callee, arguments } => {
+            typed_expr_contains_try(callee) || arguments.iter().any(typed_expr_contains_try)
+        }
+        TypedExprKind::StructConstruct { fields, .. } => {
+            fields.iter().any(|f| typed_expr_contains_try(&f.value))
+        }
+        TypedExprKind::EnumConstruct { payloads, .. } => {
+            payloads.iter().any(typed_expr_contains_try)
+        }
+        TypedExprKind::Closure { captures, .. } => captures.iter().any(typed_expr_contains_try),
+        TypedExprKind::Bool(_)
+        | TypedExprKind::Int(_)
+        | TypedExprKind::Float(_)
+        | TypedExprKind::String(_)
+        | TypedExprKind::Parameter(_)
+        | TypedExprKind::Local(_)
+        | TypedExprKind::ListNew { .. } => false,
+    }
+}
+
+fn value_block_guarantees_yield_or_diverge(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Yield { .. }
+            | Stmt::Return { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => return true,
+            Stmt::If {
+                then_block,
+                else_block: Some(else_blk),
+                ..
+            } => {
+                if value_block_guarantees_yield_or_diverge(&then_block.stmts)
+                    && value_block_guarantees_yield_or_diverge(&else_blk.stmts)
+                {
+                    return true;
+                }
+            }
+            Stmt::Match { arms, .. } if !arms.is_empty() => {
+                if arms
+                    .iter()
+                    .all(|arm| value_block_guarantees_yield_or_diverge(&arm.body.stmts))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn block_flow(stmts: &[Stmt]) -> Flow {
@@ -4641,6 +5009,7 @@ fn collect_schema_mentions<'a>(
             Visit::Statement(statement) => match statement {
                 Stmt::Let { value, .. }
                 | Stmt::Assign { value, .. }
+                | Stmt::Yield { value, .. }
                 | Stmt::Expr { expr: value, .. } => pending.push(Visit::Expression(value)),
                 Stmt::Return { value, .. } => {
                     if let Some(value) = value {
@@ -4699,6 +5068,9 @@ fn collect_schema_mentions<'a>(
                     if let Some(ty) = declared_return {
                         pending.push(Visit::Type(ty));
                     }
+                }
+                ExprKind::ValueBlock { block } => {
+                    pending.push(Visit::Block(block));
                 }
                 ExprKind::ListNew { ty } => pending.push(Visit::Type(ty)),
                 ExprKind::ListLiteral { elements } => {

@@ -22,7 +22,9 @@ pub(super) fn collect_free_block(
                 }
                 collect_free_expression(value, &bound, free, observe)?;
             }
-            Stmt::Expr { expr, .. } => collect_free_expression(expr, &bound, free, observe)?,
+            Stmt::Expr { expr, .. } | Stmt::Yield { value: expr, .. } => {
+                collect_free_expression(expr, &bound, free, observe)?
+            }
             Stmt::Return { value, .. } => {
                 if let Some(value) = value {
                     collect_free_expression(value, &bound, free, observe)?;
@@ -146,6 +148,9 @@ fn collect_free_expression(
             let mut nested = bound.clone();
             nested.extend(params.iter().map(|parameter| parameter.name.clone()));
             collect_free_block(body, &nested, free, observe)?;
+        }
+        ExprKind::ValueBlock { block } => {
+            collect_free_block(block, bound, free, observe)?;
         }
         ExprKind::ListLiteral { elements } | ExprKind::ListInit { elements, .. } => {
             for element in elements {

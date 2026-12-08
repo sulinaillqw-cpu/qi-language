@@ -93,21 +93,132 @@ impl Rng64 {
     }
 }
 
+fn schema_contains_unsupported_param(schema: &Value) -> Option<&'static str> {
+    let kind = schema.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "Function" => Some("Function"),
+        "Unit" => Some("Unit"),
+        "List" => schema
+            .get("element")
+            .and_then(schema_contains_unsupported_param),
+        "Map" => schema
+            .get("key")
+            .and_then(schema_contains_unsupported_param)
+            .or_else(|| {
+                schema
+                    .get("value")
+                    .and_then(schema_contains_unsupported_param)
+            }),
+        "Struct" => schema
+            .get("fields")
+            .and_then(Value::as_array)
+            .and_then(|fields| {
+                fields.iter().find_map(|f| {
+                    f.get("type").and_then(schema_contains_unsupported_param)
+                })
+            }),
+        "Enum" => schema
+            .get("variants")
+            .and_then(Value::as_array)
+            .and_then(|variants| {
+                // Only unsupported if ALL variants require unsupported payloads.
+                let any_supported = variants.iter().any(|v| {
+                    v.get("payloads")
+                        .and_then(Value::as_array)
+                        .map(|ps| ps.iter().all(|p| schema_contains_unsupported_param(p).is_none()))
+                        .unwrap_or(true)
+                });
+                if any_supported { None } else { Some("Function") }
+            }),
+        _ => None,
+    }
+}
+
+fn synth_minimal_leaf(schema: &Value, depth: usize) -> Value {
+    let kind = schema.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "Bool" => Value::Bool(false),
+        "Int" => json!(0),
+        "Float" => json!(0.0),
+        "String" => Value::String(String::new()),
+        "List" => Value::Array(Vec::new()),
+        "Map" => {
+            let key_is_str = schema
+                .get("key")
+                .and_then(|k| k.get("kind"))
+                .and_then(Value::as_str)
+                == Some("String");
+            if key_is_str {
+                Value::Object(Map::new())
+            } else {
+                Value::Array(Vec::new())
+            }
+        }
+        "OptionInt" => Value::Null,
+        "ResultInt" => json!({"Ok": 0}),
+        "Struct" if depth < 24 => {
+            let mut obj = Map::new();
+            if let Some(fields) = schema.get("fields").and_then(Value::as_array) {
+                for field in fields {
+                    if let (Some(fname), Some(ftype)) = (
+                        field.get("name").and_then(Value::as_str),
+                        field.get("type"),
+                    ) {
+                        obj.insert(fname.to_owned(), synth_minimal_leaf(ftype, depth + 1));
+                    }
+                }
+            }
+            Value::Object(obj)
+        }
+        "Enum" if depth < 24 => {
+            if let Some(variants) = schema.get("variants").and_then(Value::as_array) {
+                // Prefer a zero-payload variant (like `Option::None`) to terminate recursion cleanly.
+                let chosen = variants
+                    .iter()
+                    .find(|v| {
+                        v.get("payloads")
+                            .and_then(Value::as_array)
+                            .map(|p| p.is_empty())
+                            .unwrap_or(true)
+                    })
+                    .or_else(|| variants.first());
+                if let Some(v) = chosen {
+                    let vname = v.get("name").and_then(Value::as_str).unwrap_or("");
+                    let payloads = v
+                        .get("payloads")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    return match payloads.len() {
+                        0 => Value::String(vname.to_owned()),
+                        1 => {
+                            let mut obj = Map::new();
+                            obj.insert(vname.to_owned(), synth_minimal_leaf(&payloads[0], depth + 1));
+                            Value::Object(obj)
+                        }
+                        _ => {
+                            let vals: Vec<Value> = payloads
+                                .iter()
+                                .map(|p| synth_minimal_leaf(p, depth + 1))
+                                .collect();
+                            let mut obj = Map::new();
+                            obj.insert(vname.to_owned(), Value::Array(vals));
+                            Value::Object(obj)
+                        }
+                    };
+                }
+            }
+            Value::Null
+        }
+        _ => Value::Null,
+    }
+}
+
 fn synth_value(schema: &Value, rng: &mut Rng64, case_idx: usize, depth: usize) -> Value {
     let kind = schema.get("kind").and_then(Value::as_str).unwrap_or("");
     let boundary_mode = case_idx % 3 == 0;
     if depth >= 5 {
-        return match kind {
-            "Bool" => Value::Bool(false),
-            "Int" => json!(0),
-            "Float" => json!(0.0),
-            "String" => Value::String(String::new()),
-            "List" => Value::Array(Vec::new()),
-            "Map" => Value::Object(Map::new()),
-            "OptionInt" => Value::Null,
-            "ResultInt" => json!({"Ok": 0}),
-            _ => Value::Null,
-        };
+        return synth_minimal_leaf(schema, depth);
     }
 
     match kind {
@@ -353,7 +464,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                 name: "src/main.qi".to_owned(),
                 text: text.clone(),
             }];
-            if !text.contains("fun main(") && !text.contains("fun main (") {
+            if !crate::ai_native::has_main_function(&text) {
                 list.push(QiSourceFile {
                     name: "src/__qi_fuzz_entry.qi".to_owned(),
                     text: "fun main() {}\n".to_owned(),
@@ -385,6 +496,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
         .and_then(|entry| entry.get("parameters").and_then(Value::as_array))
         .cloned()
         .unwrap_or_default();
+
+    for (idx, pschema) in param_schemas.iter().enumerate() {
+        let ty_schema = pschema.get("type").unwrap_or(pschema);
+        if let Some(bad_kind) = schema_contains_unsupported_param(ty_schema) {
+            return Err(CliError::Usage(format!(
+                "`qi fuzz` cannot synthesize JSON inputs for `{func}` parameter #{idx} containing `{bad_kind}`"
+            )));
+        }
+    }
 
     let mut rng = Rng64::new(seed);
     let mut passed = 0usize;
@@ -436,21 +556,29 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             Err(err) => {
                 let ins = err.usage.execution.map(|e| e.instructions).unwrap_or(0);
                 let desc = err.describe(None);
-                let is_limit = desc.contains("Limit")
-                    || desc.contains("limit")
+                let cat = err.category();
+                let is_limit = matches!(cat, "execution_limit" | "value_limit" | "timeout" | "cancelled")
+                    || desc.contains("Limit")
+                    || desc.contains("Exceeded")
                     || desc.contains("Deadline")
                     || desc.contains("LYI5021")
                     || desc.contains("LYI5023")
                     || desc.contains("LYI5025");
-                if is_limit {
+                let kind_label = if is_limit {
                     limit_exceeded += 1;
+                    "limit_exceeded"
+                } else if cat == "input_schema" {
+                    runtime_errors += 1;
+                    "input_codec_error"
                 } else {
                     runtime_errors += 1;
-                }
+                    "runtime_error"
+                };
                 if faults.len() < 16 {
                     faults.push(json!({
                         "iteration": iter,
-                        "kind": if is_limit { "limit_exceeded" } else { "runtime_error" },
+                        "kind": kind_label,
+                        "category": cat,
                         "instructions": ins,
                         "error": desc,
                         "args": args_val,
@@ -459,7 +587,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                 if save_corpus.is_some() && corpus_lines.len() < 64 {
                     corpus_lines.push(
                         json!({
-                            "kind": if is_limit { "limit_exceeded" } else { "runtime_error" },
+                            "kind": kind_label,
                             "iteration": iter,
                             "args": args_val,
                         })

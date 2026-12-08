@@ -329,7 +329,7 @@ impl Analyzer<'_, '_> {
                 }
             }
         }
-        let callee = self.type_expr(context, callee)?;
+        let mut callee = self.type_expr(context, callee)?;
         let Type::Function(ty) = &callee.ty else {
             return Err(semantic(
                 "QI4102",
@@ -359,9 +359,14 @@ impl Analyzer<'_, '_> {
                 span,
             ));
         }
-        let mut arguments = Vec::with_capacity(args.len());
+        let mut arguments: Vec<TypedExpr> = Vec::with_capacity(args.len());
         for (argument, expected) in args.iter().zip(parameters) {
+            let before = context.pending_stmts.len();
             let value = self.type_expr(context, argument)?;
+            if context.pending_stmts.len() > before {
+                self.spill_earlier_expr(context, before, &mut callee);
+                self.spill_earlier_exprs(context, before, &mut arguments);
+            }
             if value.ty != expected {
                 return Err(semantic(
                     "QI4102",
@@ -417,6 +422,7 @@ impl Analyzer<'_, '_> {
                 .transpose()?,
             loop_depth: 0,
             pending_stmts: Vec::new(),
+            yield_targets: Vec::new(),
         };
         let mut captures = Vec::new();
         for name in free {
@@ -539,6 +545,7 @@ impl Analyzer<'_, '_> {
             return_type: None,
             loop_depth: 0,
             pending_stmts: Vec::new(),
+            yield_targets: Vec::new(),
         };
         let mut captures = Vec::new();
         for name in free {

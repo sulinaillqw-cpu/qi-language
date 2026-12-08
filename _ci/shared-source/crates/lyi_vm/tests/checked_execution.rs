@@ -996,3 +996,84 @@ fn observer_cancel_stops_before_instruction_execution_and_observes_shared_token(
     assert_eq!(error.execution_usage.instructions, 1);
     assert_eq!(error.span, Some(span()));
 }
+
+#[test]
+fn observer_does_not_see_instruction_beyond_max_instructions() {
+    struct Counter {
+        seen: Vec<usize>,
+    }
+    impl lyi_vm::ExecutionObserver for Counter {
+        fn before_instruction(&mut self, state: &lyi_vm::DebugState<'_>) -> lyi_vm::DebugAction {
+            self.seen.push(state.frames.last().unwrap().pc);
+            lyi_vm::DebugAction::Continue
+        }
+    }
+    let program = typed(vec![int(1), int(2), op!(IntAdd), op!(ReturnValue)], Type::Int);
+    let mut lim = limits();
+    lim.execution.max_instructions = 2;
+    let mut observer = Counter { seen: Vec::new() };
+    let error = lyi_vm::run_checked_function_with_observer(
+        &program,
+        FunctionId::new(0),
+        &[],
+        &lim,
+        None,
+        &mut observer,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.kind,
+        CheckedRuntimeErrorKind::LimitExceeded {
+            kind: lyi_vm::CheckedExecutionLimitKind::Instructions
+        }
+    );
+    assert_eq!(error.execution_usage.instructions, 2);
+    assert_eq!(
+        observer.seen,
+        vec![0, 1],
+        "observer must not fire for the (N+1)-th instruction past max_instructions"
+    );
+}
+
+#[test]
+fn v15_fast_text_and_codec_enforce_string_and_workspace_limits_before_allocating() {
+    // 1. CodecBase64UrlEncode exceeding max_string_bytes must fail before allocating.
+    let big = "a".repeat(200);
+    let enc_prog = typed(
+        vec![text(&big), op!(CodecBase64UrlEncode), op!(ReturnValue)],
+        Type::String,
+    );
+    let mut tight_str = limits();
+    tight_str.execution.max_string_bytes = 220;
+    tight_str.values.max_string_bytes = 220;
+    let err = lyi_vm::run_checked_function(&enc_prog, FunctionId::new(0), &[], &tight_str)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            CheckedRuntimeErrorKind::LimitExceeded {
+                kind: lyi_vm::CheckedExecutionLimitKind::StringBytes
+            } | CheckedRuntimeErrorKind::Value { .. }
+        ),
+        "expected StringBytes limit failure, got {:?}",
+        err.kind
+    );
+
+    // 2. CodecHexToBase64Url exceeding max_workspace_bytes must fail before allocating.
+    let hex = "61".repeat(400);
+    let hex_prog = typed(
+        vec![text(&hex), op!(CodecHexToBase64Url), op!(ReturnValue)],
+        Type::String,
+    );
+    let mut tight_ws = limits();
+    tight_ws.max_workspace_bytes = 64;
+    let err_ws =
+        lyi_vm::run_checked_function(&hex_prog, FunctionId::new(0), &[], &tight_ws)
+            .unwrap_err();
+    assert_eq!(
+        err_ws.kind,
+        CheckedRuntimeErrorKind::LimitExceeded {
+            kind: lyi_vm::CheckedExecutionLimitKind::WorkspaceBytes
+        }
+    );
+}

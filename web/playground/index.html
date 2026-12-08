@@ -317,7 +317,10 @@
     <section class="card hidden" id="shadowEditorCard">
       <div class="card-head">
         <span>Shadow Dual-Run: Baseline vs Candidate Policy</span>
-        <button id="btnShadowRun" class="primary">Run Shadow Diff</button>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="shadowFnInput" value="allow_transfer" aria-label="Shadow diff function name" style="font-family:var(--mono);font-size:12px;padding:4px 8px;width:150px" />
+          <button id="btnShadowRun" class="primary">Run Shadow Diff</button>
+        </div>
       </div>
       <div class="shadow-grid">
         <textarea id="baseEditor" spellcheck="false" placeholder="Baseline policy (.qi)"></textarea>
@@ -496,11 +499,18 @@ fun main() {
     function callWasmStr(fnName, str) {
       if (!wasm) throw new Error("WASM runtime still loading");
       const bytes = enc.encode(str);
-      const inPtr = wasm.qi_wasm_alloc(bytes.length);
-      new Uint8Array(wasm.memory.buffer, inPtr, bytes.length).set(bytes);
+      let inPtr = 0;
+      if (bytes.length > 0) {
+        inPtr = wasm.qi_wasm_alloc(bytes.length);
+        if (!inPtr) return { ok: false, stage: "memory", error: "WASM input allocation failed" };
+        new Uint8Array(wasm.memory.buffer, inPtr, bytes.length).set(bytes);
+      }
       const outPtr = wasm[fnName](inPtr, bytes.length);
-      wasm.qi_wasm_free(inPtr, bytes.length);
+      if (inPtr) wasm.qi_wasm_free(inPtr, bytes.length);
       const outLen = wasm.qi_wasm_last_len();
+      if (!outPtr || outLen === 0) {
+        return { ok: false, stage: "memory", error: "Empty WASM response" };
+      }
       const outStr = dec.decode(new Uint8Array(wasm.memory.buffer, outPtr, outLen));
       wasm.qi_wasm_free(outPtr, outLen);
       return JSON.parse(outStr);
@@ -509,6 +519,9 @@ fun main() {
     function callWasmNoArg(fnName) {
       const outPtr = wasm[fnName]();
       const outLen = wasm.qi_wasm_last_len();
+      if (!outPtr || outLen === 0) {
+        return { ok: false, stage: "memory", error: "Empty WASM response" };
+      }
       const outStr = dec.decode(new Uint8Array(wasm.memory.buffer, outPtr, outLen));
       wasm.qi_wasm_free(outPtr, outLen);
       return JSON.parse(outStr);
@@ -535,6 +548,14 @@ fun main() {
       }
     }
 
+    function setBadge(el, cls, label) {
+      el.textContent = "";
+      const span = document.createElement("span");
+      span.className = cls;
+      span.textContent = label;
+      el.appendChild(span);
+    }
+
     function renderRunResult(res, elapsedMs) {
       document.getElementById("diffWrap").classList.add("hidden");
       const badge = document.getElementById("execBadge");
@@ -547,10 +568,10 @@ fun main() {
       const profileWrap = document.getElementById("profileWrap");
 
       if (res.ok) {
-        badge.innerHTML = '<span class="tag-ok">OK</span>';
+        setBadge(badge, "tag-ok", "OK");
         valOut.textContent = JSON.stringify(res.value, null, 2);
       } else {
-        badge.innerHTML = '<span class="tag-err">FAILED (' + (res.stage || "error") + ')</span>';
+        setBadge(badge, "tag-err", "FAILED (" + (res.stage || "error") + ")");
         valOut.textContent = JSON.stringify(res.diagnostics || res.error || res, null, 2);
       }
 
@@ -564,11 +585,31 @@ fun main() {
       if (res.profile && res.profile.length > 0) {
         profileWrap.classList.remove("hidden");
         const container = document.getElementById("profileOut");
-        container.innerHTML = "";
+        container.textContent = "";
         for (const row of res.profile) {
           const el = document.createElement("div");
           el.className = "bar-row";
-          el.innerHTML = `<div><div>${row.name}</div><div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, row.self_pct)}%"></div></div></div><div style="text-align:right">${row.self_instructions.toLocaleString()}</div><div style="text-align:right;color:var(--muted)">${row.self_pct}%</div>`;
+          const col1 = document.createElement("div");
+          const nameDiv = document.createElement("div");
+          nameDiv.textContent = String(row.name ?? "");
+          const track = document.createElement("div");
+          track.className = "bar-track";
+          const fill = document.createElement("div");
+          fill.className = "bar-fill";
+          fill.style.width = `${Math.max(0, Math.min(100, Number(row.self_pct) || 0))}%`;
+          track.appendChild(fill);
+          col1.appendChild(nameDiv);
+          col1.appendChild(track);
+          const col2 = document.createElement("div");
+          col2.style.textAlign = "right";
+          col2.textContent = Number(row.self_instructions || 0).toLocaleString();
+          const col3 = document.createElement("div");
+          col3.style.textAlign = "right";
+          col3.style.color = "var(--muted)";
+          col3.textContent = `${Number(row.self_pct || 0)}%`;
+          el.appendChild(col1);
+          el.appendChild(col2);
+          el.appendChild(col3);
           container.appendChild(el);
         }
       } else {
@@ -621,36 +662,60 @@ fun main() {
       try {
         inputs = JSON.parse(document.getElementById("shadowInputs").value || "[]");
       } catch (e) {
+        setBadge(document.getElementById("execBadge"), "tag-err", "INVALID INPUTS");
         document.getElementById("valOut").textContent = "Invalid shadow inputs JSON: " + e.message;
         return;
       }
+      const fnName = (document.getElementById("shadowFnInput").value || "").trim() || SHADOW_DEFAULT.fn;
       const t0 = performance.now();
       const res = callWasmStr("qi_wasm_shadow_diff", JSON.stringify({
         baseline_source: document.getElementById("baseEditor").value,
         candidate_source: document.getElementById("candEditor").value,
-        function: SHADOW_DEFAULT.fn,
+        function: fnName,
         inputs
       }));
       const dt = performance.now() - t0;
       document.getElementById("stdoutWrap").classList.add("hidden");
       document.getElementById("profileWrap").classList.add("hidden");
+      const wrap = document.getElementById("diffWrap");
+      const out = document.getElementById("diffOut");
+      if (!res.ok) {
+        wrap.classList.add("hidden");
+        document.getElementById("mIns").textContent = "—";
+        document.getElementById("mTime").textContent = dt.toFixed(2) + " ms";
+        document.getElementById("mDepth").textContent = "error";
+        setBadge(document.getElementById("execBadge"), "tag-err", "FAILED (" + (res.stage || "error") + ")");
+        document.getElementById("valOut").textContent = JSON.stringify(res.diagnostics || res.error || res, null, 2);
+        return;
+      }
       document.getElementById("mIns").textContent = `${res.matched}/${res.total} match`;
       document.getElementById("mTime").textContent = dt.toFixed(2) + " ms";
       document.getElementById("mDepth").textContent = `${res.diverged} diff`;
-      document.getElementById("execBadge").innerHTML = res.diverged === 0
-        ? '<span class="tag-ok">100% MATCH</span>'
-        : `<span class="tag-warn">${res.diverged} DIVERGED</span>`;
+      const anyErr = (res.cases || []).some(c => !c.baseline_ok || !c.candidate_ok);
+      if (res.diverged === 0 && !anyErr) {
+        setBadge(document.getElementById("execBadge"), "tag-ok", "100% MATCH");
+      } else if (res.diverged === 0 && anyErr) {
+        setBadge(document.getElementById("execBadge"), "tag-err", "BOTH FAILED");
+      } else {
+        setBadge(document.getElementById("execBadge"), "tag-warn", `${res.diverged} DIVERGED`);
+      }
       document.getElementById("valOut").textContent = `Shadow dual-run complete: ${res.matched} matched, ${res.diverged} diverged out of ${res.total} cases.`;
-      const wrap = document.getElementById("diffWrap");
-      const out = document.getElementById("diffOut");
       wrap.classList.remove("hidden");
-      out.innerHTML = "";
+      out.textContent = "";
       for (const c of (res.cases || [])) {
         const div = document.createElement("div");
         div.className = "diff-row";
         div.style.marginBottom = "8px";
-        div.innerHTML = `<span class="${c.matched ? "tag-ok" : "tag-warn"}">[Case #${c.case_index} ${c.matched ? "MATCH" : "DIVERGED"}]</span> ` +
-          `baseline=${JSON.stringify(c.baseline_value)} (${c.baseline_instructions} ins) → candidate=${JSON.stringify(c.candidate_value)} (${c.candidate_instructions} ins, Δ${c.instruction_delta})`;
+        const tag = document.createElement("span");
+        const caseOk = c.baseline_ok && c.candidate_ok;
+        tag.className = c.matched && caseOk ? "tag-ok" : (!caseOk ? "tag-err" : "tag-warn");
+        tag.textContent = `[Case #${c.case_index} ${c.matched ? (caseOk ? "MATCH" : "BOTH ERR") : "DIVERGED"}]`;
+        const bText = c.baseline_ok ? JSON.stringify(c.baseline_value) : `ERR(${c.baseline_error || "failed"})`;
+        const cText = c.candidate_ok ? JSON.stringify(c.candidate_value) : `ERR(${c.candidate_error || "failed"})`;
+        div.appendChild(tag);
+        div.appendChild(document.createTextNode(
+          ` baseline=${bText} (${c.baseline_instructions} ins) → candidate=${cText} (${c.candidate_instructions} ins, Δ${c.instruction_delta})`
+        ));
         out.appendChild(div);
       }
     }
@@ -671,14 +736,28 @@ fun main() {
     }
     sel.addEventListener("change", () => { loadPreset(sel.value); runCurrent(); });
 
-    // Load from URL hash if shared
+    // Load from URL hash if shared (supports both JSON {code, fn, args} and legacy raw-code links)
     if (location.hash.startsWith("#code=")) {
       try {
         const raw = atob(decodeURIComponent(location.hash.slice(6)));
         const decoded = dec.decode(Uint8Array.from(raw, c => c.charCodeAt(0)));
-        document.getElementById("codeEditor").value = decoded;
-        document.getElementById("fnInput").value = "main";
-        document.getElementById("argsInput").value = "[]";
+        let loaded = false;
+        if (decoded.startsWith("{")) {
+          try {
+            const payload = JSON.parse(decoded);
+            if (typeof payload.code === "string") {
+              document.getElementById("codeEditor").value = payload.code;
+              document.getElementById("fnInput").value = typeof payload.fn === "string" && payload.fn ? payload.fn : "main";
+              document.getElementById("argsInput").value = typeof payload.args === "string" && payload.args ? payload.args : "[]";
+              loaded = true;
+            }
+          } catch (_) {}
+        }
+        if (!loaded) {
+          document.getElementById("codeEditor").value = decoded;
+          document.getElementById("fnInput").value = "main";
+          document.getElementById("argsInput").value = "[]";
+        }
       } catch (_) {
         loadPreset(PRESETS[0].id);
       }
@@ -689,6 +768,7 @@ fun main() {
     document.getElementById("baseEditor").value = SHADOW_DEFAULT.base;
     document.getElementById("candEditor").value = SHADOW_DEFAULT.cand;
     document.getElementById("shadowInputs").value = SHADOW_DEFAULT.inputs;
+    document.getElementById("shadowFnInput").value = SHADOW_DEFAULT.fn;
 
     document.getElementById("btnRun").addEventListener("click", runCurrent);
     document.getElementById("btnCheck").addEventListener("click", checkCurrent);
@@ -703,13 +783,19 @@ fun main() {
       document.getElementById("valOut").textContent = spec.llms_txt;
     });
     document.getElementById("btnShare").addEventListener("click", async () => {
-      const bytes = enc.encode(document.getElementById("codeEditor").value);
+      const payload = JSON.stringify({
+        code: document.getElementById("codeEditor").value,
+        fn: document.getElementById("fnInput").value.trim() || "main",
+        args: document.getElementById("argsInput").value || "[]"
+      });
+      const bytes = enc.encode(payload);
       let bin = "";
       for (const b of bytes) bin += String.fromCharCode(b);
-      const url = location.origin + location.pathname + "#code=" + encodeURIComponent(btoa(bin));
-      history.replaceState(null, "", url);
+      const baseHref = location.href.split("#")[0];
+      const url = baseHref + "#code=" + encodeURIComponent(btoa(bin));
+      try { history.replaceState(null, "", url); } catch (_) { location.hash = "code=" + encodeURIComponent(btoa(bin)); }
       try { await navigator.clipboard.writeText(url); } catch (_) {}
-      document.getElementById("execBadge").innerHTML = '<span class="tag-ok">Share URL Copied</span>';
+      setBadge(document.getElementById("execBadge"), "tag-ok", "Share URL Copied");
     });
 
     document.getElementById("tabRun").addEventListener("click", () => {

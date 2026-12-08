@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 1.0.0)'
+        description: 'Release version label (e.g. 1.0.1)'
         required: false
-        default: '1.0.0'
+        default: '1.0.1'
 
 permissions:
   contents: read
@@ -153,6 +153,25 @@ jobs:
           - **Zero-Rust Python wheels** (`qi_runtime-*.whl`): self-contained `pip install` packages with bundled native `qi_runtime_capi` libraries (`win_amd64`, `manylinux2014_x86_64`, `macosx_13_0_arm64`).
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
           - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
+
+          ### What's Fixed in v1.0.1 (Quality & Security Hardening — 30 Bugs Resolved)
+          - **Frontend Compiler & Type Inference (`qi_frontend`)**:
+            - Replaced IIFE lowering for value-returning `if` / `match` expressions with inline `ValueBlock` / `Yield` lowering inside the enclosing function context — fixing silent miscompilation of `return`, bare `return`, `?`, `break`/`continue`, outer local mutation, and sibling `Option`/`Result` inference inside expression branches, plus trailing operators on `return if ... + 10` / `return match ... * 2`.
+            - Isolated `match` guard hoisted statements so `?` inside guards never triggers `PatternOutsideArm` or executes on non-matching arms; fixed `cond && (ResultInt? > 0)` lowering, strict left-to-right operand evaluation order when hoisting `?`, and `for i in 0..limit(x)?` scoping & per-iteration re-evaluation.
+            - Extended generic `Option`/`Result` expected-type propagation across nested `Option<Option<T>>`, function arguments, struct fields, list literals, assignments, and generic calls; fixed ambiguous `<`/`>` comparison parsing (`take(a < b, c > (d))`), strict 2-variant `?` validation, `return noop()` Unit rejection, `if let _ = ...`, and flat-file `priv enum Option` shadowing.
+          - **Shared Checked VM & Bytecode Lowering (`lyi_stdlib` / `lyi_bytecode` / `lyi_vm`)**:
+            - Added cooperative chunk-metered scanning and pre-allocation `workspace_bytes` / `max_string_bytes` guards to all v15 fast text/base64url primitives (`StringSliceChars`, `StringIndexOf`, `CodecBase64UrlEncode`, `CodecBase64UrlDecode`, `CodecHexToBase64Url`) with 32-bit (`wasm32`) saturating index safety.
+            - Fixed `ExecutionObserver` ordering so `max_instructions == N` never exposes a phantom `(N+1)`-th instruction while preserving exact cancellation counts; fixed `while true { return }` / `while true { if c { break } return }` lowering targets.
+          - **Standard Library Security Hardening (`qi_std`)**:
+            - `qi_std.jwt`: verifies unpadded RFC 7515 Base64URL syntax and HMAC-SHA256 signature *before* parsing untrusted JSON; enforces RFC 7519 `now >= exp + leeway` with overflow-safe `i64` arithmetic and rejects negative/float/non-numeric `exp`/`nbf` bypasses.
+            - `qi_std.net`: full RFC 4291 IPv6 parser closing SSRF bypasses (`0000:...:0001`, `0::ffff:169.254.169.254`, `::127.0.0.1`, `64:ff9b::127.0.0.1`, zone IDs) and eliminating public IPv6 false positives (`fc::1`, `fd:1::1`, `fe8::1`) plus strict bracketed `[...]` IPv6 validation in `parse_url`.
+            - `qi_std.json`, `qi_std.codec`, `qi_std.decimal`: prevented `parse_number` overflow traps on huge exponents (`1000000000e300`), normalized negative bytes in `base64_encode_bytes`, and fixed overflow-free `decimal.cmp` across wide scale deltas (`|Δscale| > 18`).
+          - **Toolchain, Formatter, AI-Native, LSP, Coverage/Trace, Fuzz & WASM Playground**:
+            - `qi fmt`: file-wide balanced generic angle tracking (`MAX < 10 && N > 0`, `x>(a+b)`, `pub(1)`) and normalized blank-line verification (3+ blank lines format cleanly).
+            - `qi check --json` / `qi fix` / `qi mcp`: fixed UTF-8 char-boundary panic on leading comments/blank lines, string/comment-aware `;` stripping (`"https://..."`), safe `fn` keyword detection (preserves `let fn = 1`), bounded MCP line reading + JSON-RPC `-32600` + accurate `isError` & `qi_shadow_diff` error comparison.
+            - `qi lsp`: cleared stale binding types on reanalysis, fixed `inlayHint` `-32602` during pending analysis, and guaranteed strictly non-overlapping `semanticTokens/full` across raw strings and f-strings.
+            - `qi test --coverage` / `qi run --trace` / `qi fuzz`: per-PC branch keys eliminating same-line collisions, OTLP-compliant `startTimeUnixNano`/`endTimeUnixNano`, valid deep leaf fuzz synthesis.
+            - `qi_wasm` & Browser Playground: exact-size `alloc`/`dealloc` (zero UB), strict UTF-8 validation, full `Map<K, V>` JSON codec, single-compile `shadow_diff`, and DOM-safe rendering (zero dynamic `innerHTML` XSS).
 
           ### What's New in v1.0.0 (AI-Native Toolchain, Language Ergonomics, Shared VM Bytecode v15 & Enterprise Governance)
           - **AI-Native Coding Experience (`llms.txt`, `qi spec --ai`, `qi fix`, `qi mcp`)**:

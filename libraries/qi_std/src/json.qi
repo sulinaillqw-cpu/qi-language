@@ -296,6 +296,8 @@ fun parse_number(st: ParseState) -> ParseStep {
     if p >= len {
         return ParseStep::Err("invalid JSON number")
     }
+    let int_digits_start = p
+    let has_nonzero_int = false
     let first = string_char_at(src, p)
     if first == 48 {
         p += 1
@@ -306,6 +308,7 @@ fun parse_number(st: ParseState) -> ParseStep {
             }
         }
     } else if first >= 49 && first <= 57 {
+        has_nonzero_int = true
         p += 1
         while p < len {
             let ch = string_char_at(src, p)
@@ -318,8 +321,10 @@ fun parse_number(st: ParseState) -> ParseStep {
     } else {
         return ParseStep::Err("invalid JSON number")
     }
+    let int_digits_end = p
 
     let is_float = false
+    let first_nonzero_frac_pos = 0
     if p < len && string_char_at(src, p) == 46 {
         is_float = true
         p += 1
@@ -327,6 +332,9 @@ fun parse_number(st: ParseState) -> ParseStep {
         while p < len {
             let ch = string_char_at(src, p)
             if ch >= 48 && ch <= 57 {
+                if !has_nonzero_int && first_nonzero_frac_pos == 0 && ch != 48 {
+                    first_nonzero_frac_pos = p - frac_start + 1
+                }
                 p += 1
             } else {
                 break
@@ -338,6 +346,7 @@ fun parse_number(st: ParseState) -> ParseStep {
     }
 
     let exp_abs = 0
+    let exp_neg = false
     if p < len {
         let ech = string_char_at(src, p)
         if ech == 101 || ech == 69 {
@@ -346,6 +355,9 @@ fun parse_number(st: ParseState) -> ParseStep {
             if p < len {
                 let sign = string_char_at(src, p)
                 if sign == 43 || sign == 45 {
+                    if sign == 45 {
+                        exp_neg = true
+                    }
                     p += 1
                 }
             }
@@ -386,7 +398,14 @@ fun parse_number(st: ParseState) -> ParseStep {
         }
     }
 
-    if exp_abs > 300 || p - start > 64 {
+    let signed_exp = if exp_neg { -exp_abs } else { exp_abs }
+    let eff_exp = 0
+    if has_nonzero_int {
+        eff_exp = (int_digits_end - int_digits_start - 1) + signed_exp
+    } else if first_nonzero_frac_pos > 0 {
+        eff_exp = -first_nonzero_frac_pos + signed_exp
+    }
+    if eff_exp > 307 || p - start > 320 {
         return ParseStep::Err("JSON float out of safe finite range")
     }
     let slice = text.slice_chars(src, start, p)

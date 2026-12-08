@@ -1220,8 +1220,16 @@ impl Server {
                             show_inlay_hint: bt.show_inlay_hint,
                         });
                 }
-                for (path, entries) in next_binding_types {
-                    self.binding_types.insert(path, entries);
+                if analysis.is_ok() {
+                    self.binding_types = next_binding_types;
+                } else {
+                    let active_paths: std::collections::HashSet<&PathBuf> =
+                        source_locations.values().map(|(path, _)| path).collect();
+                    self.binding_types
+                        .retain(|path, _| active_paths.contains(path));
+                    for (path, entries) in next_binding_types {
+                        self.binding_types.insert(path, entries);
+                    }
                 }
                 if let Err(ControlledCompileError::Diagnostics(errors)) = analysis {
                     for error in errors {
@@ -1264,6 +1272,7 @@ impl Server {
                 self.contexts.clear();
                 self.definitions.clear();
                 self.binding_types.clear();
+                self.binding_types.clear();
                 self.snapshot = None;
                 for values in diagnostics.values_mut() {
                     values.push(json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "severity": 1, "source": "qi", "code": "QI0002", "message": error.render()}));
@@ -1299,6 +1308,13 @@ impl Server {
             )?;
         }
         Ok(())
+    }
+
+    fn has_open_document(&self, params: &Value) -> bool {
+        params["textDocument"]["uri"]
+            .as_str()
+            .and_then(uri_path)
+            .is_some_and(|path| self.documents.contains_key(&path))
     }
 
     fn selected(&self, params: &Value) -> Option<(&PathBuf, &Document, String)> {
@@ -2150,7 +2166,12 @@ fn protocol_loop(
                 && !server.shutdown
                 && (server.analyzed_generation != server.generation || is_refactoring_query(method))
             {
-                if server.selected(params).is_none() {
+                let valid_target = if method == "textDocument/inlayHint" {
+                    server.has_open_document(params)
+                } else {
+                    server.selected(params).is_some()
+                };
+                if !valid_target {
                     send(
                         writer,
                         &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "document or UTF-16 position is invalid"}}),
@@ -2222,39 +2243,49 @@ fn compute_semantic_tokens(text: &str) -> Vec<u32> {
     // Collect (line, col_utf16, len_utf16, token_type) sorted by position.
     let mut raw: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(tokens.len());
 
-    // Emit single-line comments first (lexer skips them).
-    let mut byte_offset = 0usize;
-    for (line_idx, line) in text.split_inclusive('\n').enumerate() {
-        let mut in_str = false;
-        let mut esc = false;
-        let bytes = line.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if b == b'\\' {
-                    esc = true;
-                } else if b == b'"' {
-                    in_str = false;
-                }
-            } else if b == b'"' {
-                in_str = true;
-            } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                let comment_end = line.trim_end_matches(['\r', '\n']).len();
-                let col_u16 = line[..i].encode_utf16().count() as u32;
-                let len_u16 = line[i..comment_end].encode_utf16().count() as u32;
-                if len_u16 > 0 {
-                    raw.push((line_idx as u32, col_u16, len_u16, 9));
-                }
-                break;
-            }
-            i += 1;
+    // Emit single-line comments exclusively from inter-token gaps produced by the
+    // real Qi lexer. This handles raw strings (`r"..."`, `r#"..."#`) and nested
+    // format-string quotes (`f"...{"..."}"`) accurately and guarantees zero overlap.
+    let mut emit_gap_comments = |gap_start: usize, gap_end: usize| {
+        if gap_start >= gap_end || gap_end > text.len() {
+            return;
         }
-        byte_offset += line.len();
+        let gap = &text[gap_start..gap_end];
+        let mut rel = 0usize;
+        for chunk in gap.split_inclusive('\n') {
+            if let Some(c_pos) = chunk.find("//") {
+                let abs_start = gap_start + rel + c_pos;
+                let rest = &chunk[c_pos..];
+                // Stop before any `\r` or `\n` so bare `\r` never spans multiple LSP lines.
+                let comment_len = rest
+                    .find(|ch| ch == '\r' || ch == '\n')
+                    .unwrap_or(rest.len());
+                let comment_slice = &rest[..comment_len];
+                let len_u16 = comment_slice.encode_utf16().count() as u32;
+                if len_u16 > 0 {
+                    let pos = positions.position(abs_start);
+                    let line = pos["line"].as_u64().unwrap_or(0) as u32;
+                    let col = pos["character"].as_u64().unwrap_or(0) as u32;
+                    raw.push((line, col, len_u16, 9));
+                }
+            }
+            rel += chunk.len();
+        }
+    };
+    let mut cursor = 0usize;
+    for tok in &tokens {
+        let start = tok.span.start() as usize;
+        let end = tok.span.end() as usize;
+        if start > cursor {
+            emit_gap_comments(cursor, start);
+        }
+        if end > cursor {
+            cursor = end;
+        }
     }
-    let _ = byte_offset;
+    if cursor < text.len() {
+        emit_gap_comments(cursor, text.len());
+    }
 
     for idx in 0..tokens.len() {
         let tok = &tokens[idx];
@@ -2264,8 +2295,8 @@ fn compute_semantic_tokens(text: &str) -> Vec<u32> {
             continue;
         }
         let slice = &text[start..end];
-        // LSP semantic tokens must be single-line; skip multi-line string literals.
-        if slice.contains('\n') {
+        // LSP semantic tokens must be single-line; skip multi-line tokens or bare `\r`.
+        if slice.contains('\n') || slice.contains('\r') {
             continue;
         }
         let prev = idx.checked_sub(1).map(|p| &tokens[p].kind);
@@ -2369,13 +2400,19 @@ fn compute_semantic_tokens(text: &str) -> Vec<u32> {
         }
     }
 
-    raw.sort_by_key(|&(line, col, _, _)| (line, col));
+    raw.sort_by_key(|&(line, col, len, _)| (line, col, len));
     let mut data = Vec::with_capacity(raw.len() * 5);
     let mut prev_line = 0u32;
     let mut prev_col = 0u32;
+    let mut prev_end_col = 0u32;
+    let mut has_prev = false;
     for (line, col, len, ty) in raw {
+        // Strictly enforce LSP 3.17 non-overlapping token invariant.
+        if has_prev && line == prev_line && col < prev_end_col {
+            continue;
+        }
         let delta_line = line.saturating_sub(prev_line);
-        let delta_start = if delta_line == 0 {
+        let delta_start = if has_prev && delta_line == 0 {
             col.saturating_sub(prev_col)
         } else {
             col
@@ -2387,6 +2424,8 @@ fn compute_semantic_tokens(text: &str) -> Vec<u32> {
         data.push(0); // modifiers
         prev_line = line;
         prev_col = col;
+        prev_end_col = col.saturating_add(len);
+        has_prev = true;
     }
     data
 }

@@ -181,12 +181,12 @@ $env:PATH = (Join-Path $env:USERPROFILE '.cargo\bin') + ';' + $env:PATH
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
 cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_runtime_napi --offline
 
-# 运行全套离线企业回归门禁（含 qi_std 23/23、四语言 SDK、MCP 网关、预编译 wheel 验包）
+# 运行全套离线企业回归门禁（含 qi_std 24/24、四语言 SDK、MCP 网关、预编译 wheel 验包）
 .\scripts\verify-enterprise-suite.ps1 -Offline
 
 # 打包并执行零环境裸机包验证
-python scripts\stage-release-archive.py --version 1.0.0 --target windows-x64 --package-sdks --verify-wheel
-python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.0.0-windows-x64.zip --target windows-x64
+python scripts\stage-release-archive.py --version 1.0.1 --target windows-x64 --package-sdks --verify-wheel
+python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.0.1-windows-x64.zip --target windows-x64
 ```
 
 ### 工作区目录与关键文档

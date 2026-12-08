@@ -171,6 +171,7 @@ pub(super) fn needed(
                     match statement {
                         Stmt::Let { value, .. }
                         | Stmt::Assign { value, .. }
+                        | Stmt::Yield { value, .. }
                         | Stmt::Expr { expr: value, .. } => pending.push(Visit::Expression(value)),
                         Stmt::Return { value, .. } => {
                             if let Some(value) = value {
@@ -299,6 +300,9 @@ pub(super) fn needed(
                         pending.push(Visit::Type(ty));
                     }
                     pending.push(Visit::Block(body));
+                }
+                ExprKind::ValueBlock { block } => {
+                    pending.push(Visit::Block(block));
                 }
                 _ => {}
             },

@@ -22,20 +22,13 @@ pub const FAST_OP_CHUNK_WORK: u64 = 8;
 const B64URL_TABLE: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn charge_chunks<E, F>(units: usize, mut on_chunk: F) -> Result<(), E>
-where
-    F: FnMut(u64) -> Result<(), E>,
-{
-    let chunks = units.div_ceil(FAST_OP_CHUNK_BYTES).max(1);
-    for _ in 0..chunks {
-        on_chunk(FAST_OP_CHUNK_WORK)?;
-    }
-    Ok(())
-}
-
 /// Returns the character slice `value[start..end]` with clamping matching
 /// `qi_std.text::slice_chars`: `start < 0` clamps to `0`, `end > len` clamps
 /// to `len`, and `end <= start` yields `""`.
+///
+/// Cooperatively meters every 64-byte/64-char chunk without unmetered upfront
+/// full-string ASCII scans, and uses saturating `usize::try_from` so 32-bit
+/// targets (e.g. `wasm32`) never truncate large `i64` indices.
 pub fn string_slice_chars_checked<E, F>(
     value: &str,
     start: i64,
@@ -45,55 +38,154 @@ pub fn string_slice_chars_checked<E, F>(
 where
     F: FnMut(u64) -> Result<(), E>,
 {
-    let first = if start < 0 { 0usize } else { start as usize };
+    let first = if start <= 0 {
+        0usize
+    } else {
+        usize::try_from(start).unwrap_or(usize::MAX)
+    };
     if end <= 0 {
         on_chunk(FAST_OP_CHUNK_WORK)?;
         return Ok(String::new());
     }
-    let last = end as usize;
+    let last = usize::try_from(end).unwrap_or(usize::MAX);
     if last <= first {
         on_chunk(FAST_OP_CHUNK_WORK)?;
         return Ok(String::new());
     }
 
-    if value.is_ascii() {
-        let len = value.len();
-        let s = first.min(len);
-        let e = last.min(len);
-        if e <= s {
+    let raw = value.as_bytes();
+    let byte_len = raw.len();
+    let scan_limit = last.min(byte_len);
+
+    // Cooperative ASCII prefix scan: verifies `< 0x80` in 64-byte metered chunks
+    // up to `scan_limit` (never scanning past `end`). Falls back seamlessly to
+    // UTF-8 `char_indices` at the exact offset if a non-ASCII byte is seen.
+    let mut ascii_pos = 0usize;
+    let mut non_ascii_at: Option<usize> = None;
+    while ascii_pos < scan_limit {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        let chunk_end = (ascii_pos + FAST_OP_CHUNK_BYTES).min(scan_limit);
+        let chunk = &raw[ascii_pos..chunk_end];
+        if let Some(rel) = chunk.iter().position(|&b| b >= 0x80) {
+            non_ascii_at = Some(ascii_pos + rel);
+            break;
+        }
+        ascii_pos = chunk_end;
+    }
+
+    if non_ascii_at.is_none() {
+        if scan_limit == 0 {
             on_chunk(FAST_OP_CHUNK_WORK)?;
             return Ok(String::new());
         }
-        charge_chunks(e - s, on_chunk)?;
-        return Ok(value[s..e].to_owned());
+        let s = first.min(scan_limit);
+        if scan_limit <= s {
+            return Ok(String::new());
+        }
+        return Ok(value[s..scan_limit].to_owned());
     }
 
-    let mut byte_start: Option<usize> = None;
-    let mut byte_end = value.len();
-    let mut seen_chars = 0usize;
-    for (idx, (byte_idx, _)) in value.char_indices().enumerate() {
-        if idx % FAST_OP_CHUNK_BYTES == 0 {
+    let resume_pos = non_ascii_at.unwrap();
+    let mut byte_start: Option<usize> = if first <= resume_pos {
+        Some(first)
+    } else {
+        None
+    };
+    let mut byte_end = byte_len;
+    let mut char_idx = resume_pos;
+    let mut chunk_chars = 0usize;
+    for (rel_byte, _) in value[resume_pos..].char_indices() {
+        if chunk_chars == 0 {
             on_chunk(FAST_OP_CHUNK_WORK)?;
         }
-        if idx == first {
-            byte_start = Some(byte_idx);
+        let abs_byte = resume_pos + rel_byte;
+        if char_idx == first {
+            byte_start = Some(abs_byte);
         }
-        if idx == last {
-            byte_end = byte_idx;
+        if char_idx == last {
+            byte_end = abs_byte;
             break;
         }
-        seen_chars = idx + 1;
+        char_idx += 1;
+        chunk_chars += 1;
+        if chunk_chars >= FAST_OP_CHUNK_BYTES {
+            chunk_chars = 0;
+        }
     }
     let Some(s) = byte_start else {
-        if seen_chars == 0 {
-            on_chunk(FAST_OP_CHUNK_WORK)?;
-        }
         return Ok(String::new());
     };
     if byte_end <= s {
         return Ok(String::new());
     }
     Ok(value[s..byte_end].to_owned())
+}
+
+const INDEX_OF_WINDOW_BYTES: usize = 4096;
+
+#[inline]
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if let (Ok(hs), Ok(ns)) = (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
+        return hs.find(ns);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn find_subslice_cooperative<E, F>(
+    tail: &str,
+    needle: &str,
+    on_chunk: &mut F,
+) -> Result<Option<usize>, E>
+where
+    F: FnMut(u64) -> Result<(), E>,
+{
+    let tbytes = tail.as_bytes();
+    let nbytes = needle.as_bytes();
+    let nlen = nbytes.len();
+    if nlen == 0 {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        return Ok(Some(0));
+    }
+    if nlen > tbytes.len() {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        return Ok(None);
+    }
+    let step = INDEX_OF_WINDOW_BYTES.max(nlen);
+    let mut pos = 0usize;
+    while pos + nlen <= tbytes.len() {
+        let win_end = (pos + step).min(tbytes.len());
+        let win_len = win_end - pos;
+        let chunks = win_len.div_ceil(FAST_OP_CHUNK_BYTES).max(1) as u64;
+        on_chunk(chunks.saturating_mul(FAST_OP_CHUNK_WORK))?;
+        if let Some(rel) = find_bytes(&tbytes[pos..win_end], nbytes) {
+            return Ok(Some(pos + rel));
+        }
+        if win_end == tbytes.len() {
+            break;
+        }
+        pos = win_end - (nlen - 1);
+    }
+    Ok(None)
+}
+
+fn count_chars_cooperative<E, F>(slice: &str, on_chunk: &mut F) -> Result<usize, E>
+where
+    F: FnMut(u64) -> Result<(), E>,
+{
+    let raw = slice.as_bytes();
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < raw.len() {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        let end = (pos + FAST_OP_CHUNK_BYTES).min(raw.len());
+        for &b in &raw[pos..end] {
+            if (b & 0xC0) != 0x80 {
+                count += 1;
+            }
+        }
+        pos = end;
+    }
+    Ok(count)
 }
 
 /// Returns the zero-based character index of the first occurrence of `needle`
@@ -108,64 +200,76 @@ pub fn string_index_of_checked<E, F>(
 where
     F: FnMut(u64) -> Result<(), E>,
 {
-    let start = if from < 0 { 0usize } else { from as usize };
-    if haystack.is_ascii() && needle.is_ascii() {
-        let hlen = haystack.len();
-        let nlen = needle.len();
-        if nlen == 0 {
-            on_chunk(FAST_OP_CHUNK_WORK)?;
-            return Ok(if start <= hlen { start as i64 } else { -1 });
-        }
-        if nlen > hlen || start > hlen - nlen {
-            on_chunk(FAST_OP_CHUNK_WORK)?;
-            return Ok(-1);
-        }
-        let search_slice = &haystack[start..];
-        let found = search_slice.find(needle);
-        let scanned = found.map(|pos| pos + nlen).unwrap_or(search_slice.len());
-        charge_chunks(scanned, on_chunk)?;
-        return Ok(found.map(|pos| (start + pos) as i64).unwrap_or(-1));
-    }
+    let start = if from <= 0 {
+        0usize
+    } else {
+        usize::try_from(from).unwrap_or(usize::MAX)
+    };
+    let hraw = haystack.as_bytes();
+    let hlen = hraw.len();
 
-    // General UTF-8 path: find starting byte offset at `start` chars.
-    let mut start_byte = None;
-    let mut char_count = 0usize;
-    for (idx, (byte_idx, _)) in haystack.char_indices().enumerate() {
-        if idx % FAST_OP_CHUNK_BYTES == 0 {
-            on_chunk(FAST_OP_CHUNK_WORK)?;
-        }
-        if idx == start {
-            start_byte = Some(byte_idx);
+    let mut start_byte: Option<usize> = None;
+    let mut ascii_pos = 0usize;
+    let scan_to = start.min(hlen);
+    let mut non_ascii_at: Option<usize> = None;
+    while ascii_pos < scan_to {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        let chunk_end = (ascii_pos + FAST_OP_CHUNK_BYTES).min(scan_to);
+        if let Some(rel) = hraw[ascii_pos..chunk_end].iter().position(|&b| b >= 0x80) {
+            non_ascii_at = Some(ascii_pos + rel);
             break;
         }
-        char_count = idx + 1;
+        ascii_pos = chunk_end;
     }
-    let start_byte = match start_byte {
-        Some(b) => b,
-        None => {
-            if start == char_count && needle.is_empty() {
+
+    if let Some(resume) = non_ascii_at {
+        let mut char_idx = resume;
+        let mut chunk_chars = 0usize;
+        for (rel_byte, _) in haystack[resume..].char_indices() {
+            if chunk_chars == 0 {
+                on_chunk(FAST_OP_CHUNK_WORK)?;
+            }
+            if char_idx == start {
+                start_byte = Some(resume + rel_byte);
+                break;
+            }
+            char_idx += 1;
+            chunk_chars += 1;
+            if chunk_chars >= FAST_OP_CHUNK_BYTES {
+                chunk_chars = 0;
+            }
+        }
+        if start_byte.is_none() {
+            if start == char_idx && needle.is_empty() {
                 on_chunk(FAST_OP_CHUNK_WORK)?;
                 return Ok(start as i64);
             }
             on_chunk(FAST_OP_CHUNK_WORK)?;
             return Ok(-1);
         }
-    };
+    } else if start < hlen {
+        start_byte = Some(start);
+    } else if start == hlen && needle.is_empty() {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        return Ok(start as i64);
+    } else {
+        on_chunk(FAST_OP_CHUNK_WORK)?;
+        return Ok(-1);
+    }
+
+    let start_byte = start_byte.unwrap();
     if needle.is_empty() {
         on_chunk(FAST_OP_CHUNK_WORK)?;
         return Ok(start as i64);
     }
+
     let tail = &haystack[start_byte..];
-    match tail.find(needle) {
+    match find_subslice_cooperative(tail, needle, &mut on_chunk)? {
         Some(rel_byte) => {
-            charge_chunks(rel_byte + needle.len(), on_chunk)?;
-            let rel_chars = tail[..rel_byte].chars().count();
+            let rel_chars = count_chars_cooperative(&tail[..rel_byte], &mut on_chunk)?;
             Ok((start + rel_chars) as i64)
         }
-        None => {
-            charge_chunks(tail.len(), on_chunk)?;
-            Ok(-1)
-        }
+        None => Ok(-1),
     }
 }
 
@@ -173,6 +277,8 @@ fn encode_base64url_raw<E, F>(bytes: &[u8], mut on_chunk: F) -> Result<String, E
 where
     F: FnMut(u64) -> Result<(), E>,
 {
+    // Meter BEFORE allocating output buffer so exhausted/cancelled callers never allocate.
+    on_chunk(FAST_OP_CHUNK_WORK)?;
     let n = bytes.len();
     let out_len = (n / 3) * 4 + match n % 3 {
         0 => 0,
@@ -182,9 +288,14 @@ where
     let mut out = Vec::with_capacity(out_len);
     let mut i = 0usize;
     let mut chunk_bytes = 0usize;
+    let mut first_chunk = true;
     while i + 3 <= n {
         if chunk_bytes == 0 {
-            on_chunk(FAST_OP_CHUNK_WORK)?;
+            if first_chunk {
+                first_chunk = false;
+            } else {
+                on_chunk(FAST_OP_CHUNK_WORK)?;
+            }
         }
         let b0 = bytes[i] as usize;
         let b1 = bytes[i + 1] as usize;
@@ -201,14 +312,14 @@ where
     }
     let rem = n - i;
     if rem == 1 {
-        if chunk_bytes == 0 {
+        if chunk_bytes == 0 && !first_chunk {
             on_chunk(FAST_OP_CHUNK_WORK)?;
         }
         let b0 = bytes[i] as usize;
         out.push(B64URL_TABLE[b0 >> 2]);
         out.push(B64URL_TABLE[(b0 & 0x03) << 4]);
     } else if rem == 2 {
-        if chunk_bytes == 0 {
+        if chunk_bytes == 0 && !first_chunk {
             on_chunk(FAST_OP_CHUNK_WORK)?;
         }
         let b0 = bytes[i] as usize;
@@ -216,8 +327,6 @@ where
         out.push(B64URL_TABLE[b0 >> 2]);
         out.push(B64URL_TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]);
         out.push(B64URL_TABLE[(b1 & 0x0F) << 2]);
-    } else if n == 0 {
-        on_chunk(FAST_OP_CHUNK_WORK)?;
     }
     // B64URL_TABLE contains strictly ASCII bytes.
     Ok(String::from_utf8(out).expect("base64url alphabet is ASCII"))
@@ -278,13 +387,21 @@ where
         return Ok("-invalid base64 padding".to_owned());
     }
 
-    let mut out = Vec::with_capacity((effective / 4) * 3 + 2);
+    // Meter BEFORE allocating decode buffer and write leading `+` tag in-place (zero double-buffering).
+    on_chunk(FAST_OP_CHUNK_WORK)?;
+    let mut out = Vec::with_capacity(1 + (effective / 4) * 3 + 2);
+    out.push(b'+');
     let full = effective - tail;
     let mut i = 0usize;
     let mut chunk_bytes = 0usize;
+    let mut first_chunk = true;
     while i < full {
         if chunk_bytes == 0 {
-            on_chunk(FAST_OP_CHUNK_WORK)?;
+            if first_chunk {
+                first_chunk = false;
+            } else {
+                on_chunk(FAST_OP_CHUNK_WORK)?;
+            }
         }
         let c0 = b64url_val(raw[i]);
         let c1 = b64url_val(raw[i + 1]);
@@ -307,7 +424,7 @@ where
         }
     }
     if tail == 2 {
-        if chunk_bytes == 0 {
+        if chunk_bytes == 0 && !first_chunk {
             on_chunk(FAST_OP_CHUNK_WORK)?;
         }
         let c0 = b64url_val(raw[full]);
@@ -320,7 +437,7 @@ where
         }
         out.push((((c0 as u32) << 2) | ((c1 as u32) >> 4)) as u8);
     } else if tail == 3 {
-        if chunk_bytes == 0 {
+        if chunk_bytes == 0 && !first_chunk {
             on_chunk(FAST_OP_CHUNK_WORK)?;
         }
         let c0 = b64url_val(raw[full]);
@@ -338,12 +455,7 @@ where
     }
 
     match String::from_utf8(out) {
-        Ok(decoded) => {
-            let mut tagged = String::with_capacity(decoded.len() + 1);
-            tagged.push('+');
-            tagged.push_str(&decoded);
-            Ok(tagged)
-        }
+        Ok(tagged) => Ok(tagged),
         Err(_) => Ok("-invalid UTF-8 byte sequence".to_owned()),
     }
 }
@@ -358,8 +470,9 @@ fn hex_nibble(b: u8) -> i8 {
     }
 }
 
-/// Decodes even-length hex into raw bytes and encodes directly as unpadded
-/// RFC 4648 Base64URL, returning `"+<b64url>"` or `"-<error>"`.
+/// Decodes even-length hex directly into unpadded RFC 4648 Base64URL in a
+/// single pre-metered buffer (zero intermediate byte buffer), returning
+/// `"+<b64url>"` or `"-<error>"`.
 pub fn codec_hex_to_base64url_checked<E, F>(hex: &str, mut on_chunk: F) -> Result<String, E>
 where
     F: FnMut(u64) -> Result<(), E>,
@@ -369,30 +482,80 @@ where
         on_chunk(FAST_OP_CHUNK_WORK)?;
         return Ok("-hex input length must be even".to_owned());
     }
-    let mut bytes = Vec::with_capacity(raw.len() / 2);
+    on_chunk(FAST_OP_CHUNK_WORK)?;
+    let byte_len = raw.len() / 2;
+    let b64_len = (byte_len / 3) * 4 + match byte_len % 3 {
+        0 => 0,
+        1 => 2,
+        _ => 3,
+    };
+    let mut out = Vec::with_capacity(1 + b64_len);
+    out.push(b'+');
+
     let mut i = 0usize;
     let mut chunk_bytes = 0usize;
-    while i < raw.len() {
+    let mut first_chunk = true;
+    while i + 6 <= raw.len() {
         if chunk_bytes == 0 {
-            on_chunk(FAST_OP_CHUNK_WORK)?;
+            if first_chunk {
+                first_chunk = false;
+            } else {
+                on_chunk(FAST_OP_CHUNK_WORK)?;
+            }
         }
-        let hi = hex_nibble(raw[i]);
-        let lo = hex_nibble(raw[i + 1]);
-        if (hi | lo) < 0 {
+        let h0 = hex_nibble(raw[i]);
+        let l0 = hex_nibble(raw[i + 1]);
+        let h1 = hex_nibble(raw[i + 2]);
+        let l1 = hex_nibble(raw[i + 3]);
+        let h2 = hex_nibble(raw[i + 4]);
+        let l2 = hex_nibble(raw[i + 5]);
+        if (h0 | l0 | h1 | l1 | h2 | l2) < 0 {
             return Ok("-invalid hexadecimal character".to_owned());
         }
-        bytes.push(((hi as u8) << 4) | (lo as u8));
-        i += 2;
-        chunk_bytes += 2;
+        let b0 = (((h0 as u8) << 4) | (l0 as u8)) as usize;
+        let b1 = (((h1 as u8) << 4) | (l1 as u8)) as usize;
+        let b2 = (((h2 as u8) << 4) | (l2 as u8)) as usize;
+        out.push(B64URL_TABLE[b0 >> 2]);
+        out.push(B64URL_TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]);
+        out.push(B64URL_TABLE[((b1 & 0x0F) << 2) | (b2 >> 6)]);
+        out.push(B64URL_TABLE[b2 & 0x3F]);
+        i += 6;
+        chunk_bytes += 6;
         if chunk_bytes >= FAST_OP_CHUNK_BYTES {
             chunk_bytes = 0;
         }
     }
-    let b64 = encode_base64url_raw(&bytes, on_chunk)?;
-    let mut tagged = String::with_capacity(b64.len() + 1);
-    tagged.push('+');
-    tagged.push_str(&b64);
-    Ok(tagged)
+    let rem_hex = raw.len() - i;
+    if rem_hex == 2 {
+        if chunk_bytes == 0 && !first_chunk {
+            on_chunk(FAST_OP_CHUNK_WORK)?;
+        }
+        let h0 = hex_nibble(raw[i]);
+        let l0 = hex_nibble(raw[i + 1]);
+        if (h0 | l0) < 0 {
+            return Ok("-invalid hexadecimal character".to_owned());
+        }
+        let b0 = (((h0 as u8) << 4) | (l0 as u8)) as usize;
+        out.push(B64URL_TABLE[b0 >> 2]);
+        out.push(B64URL_TABLE[(b0 & 0x03) << 4]);
+    } else if rem_hex == 4 {
+        if chunk_bytes == 0 && !first_chunk {
+            on_chunk(FAST_OP_CHUNK_WORK)?;
+        }
+        let h0 = hex_nibble(raw[i]);
+        let l0 = hex_nibble(raw[i + 1]);
+        let h1 = hex_nibble(raw[i + 2]);
+        let l1 = hex_nibble(raw[i + 3]);
+        if (h0 | l0 | h1 | l1) < 0 {
+            return Ok("-invalid hexadecimal character".to_owned());
+        }
+        let b0 = (((h0 as u8) << 4) | (l0 as u8)) as usize;
+        let b1 = (((h1 as u8) << 4) | (l1 as u8)) as usize;
+        out.push(B64URL_TABLE[b0 >> 2]);
+        out.push(B64URL_TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]);
+        out.push(B64URL_TABLE[(b1 & 0x0F) << 2]);
+    }
+    Ok(String::from_utf8(out).expect("base64url alphabet is ASCII"))
 }
 
 #[cfg(test)]
@@ -437,5 +600,49 @@ mod tests {
             codec_hex_to_base64url_checked("abc", noop).unwrap(),
             "-hex input length must be even"
         );
+    }
+
+    #[test]
+    fn slice_and_index_of_saturate_large_i64_indices_and_cancel_cooperatively() {
+        // Large i64 indices beyond u32::MAX must saturate safely (critical on wasm32).
+        let huge = (1_i64 << 33) + 1;
+        assert_eq!(string_slice_chars_checked("abcdef", 1, huge, noop).unwrap(), "bcdef");
+        assert_eq!(string_slice_chars_checked("abcdef", huge, i64::MAX, noop).unwrap(), "");
+        assert_eq!(string_index_of_checked("abcdef", "b", huge, noop).unwrap(), -1);
+        assert_eq!(string_index_of_checked("abcdef", "", huge, noop).unwrap(), -1);
+
+        // Cooperative cancellation triggers mid-scan on long ASCII strings.
+        let haystack = format!("{}needle", "a".repeat(20_000));
+        let mut ticks = 0u64;
+        let err = string_index_of_checked(&haystack, "needle", 0, |w| {
+            ticks += w;
+            if ticks >= 32 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(err, Err("cancelled"));
+
+        // Large non-matching Unicode slice also cancels cooperatively.
+        let unicode = "中".repeat(10_000);
+        let mut slice_ticks = 0u64;
+        let slice_err = string_slice_chars_checked(&unicode, 0, 9_000, |w| {
+            slice_ticks += w;
+            if slice_ticks >= 32 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(slice_err, Err("cancelled"));
+    }
+
+    #[test]
+    fn base64url_and_hex_premeter_before_allocating() {
+        let reject_first = |_: u64| -> Result<(), &'static str> { Err("budget") };
+        assert_eq!(codec_base64url_encode_checked("abcdef", reject_first), Err("budget"));
+        assert_eq!(codec_base64url_decode_checked("YWJjZGVm", reject_first), Err("budget"));
+        assert_eq!(codec_hex_to_base64url_checked("616263646566", reject_first), Err("budget"));
     }
 }

@@ -39,20 +39,26 @@ const QI_STD_HASH_QI: &str = include_str!("../../../libraries/qi_std/src/hash.qi
 const QI_STD_JWT_QI: &str = include_str!("../../../libraries/qi_std/src/jwt.qi");
 
 static LAST_LEN: AtomicUsize = AtomicUsize::new(0);
+const MAX_WASM_ALLOC: usize = 32 * 1024 * 1024;
 
 #[no_mangle]
 pub extern "C" fn qi_wasm_alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len.max(1));
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
-    ptr
+    if len == 0 || len > MAX_WASM_ALLOC {
+        return std::ptr::null_mut();
+    }
+    let Ok(layout) = std::alloc::Layout::from_size_align(len, 1) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { std::alloc::alloc(layout) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qi_wasm_free(ptr: *mut u8, len: usize) {
-    if !ptr.is_null() {
-        let cap = len.max(1);
-        let _ = Vec::from_raw_parts(ptr, 0, cap);
+    if ptr.is_null() || len == 0 || len > MAX_WASM_ALLOC {
+        return;
+    }
+    if let Ok(layout) = std::alloc::Layout::from_size_align(len, 1) {
+        std::alloc::dealloc(ptr, layout);
     }
 }
 
@@ -62,21 +68,33 @@ pub extern "C" fn qi_wasm_last_len() -> usize {
 }
 
 fn return_string(text: String) -> *mut u8 {
-    let mut bytes = text.into_bytes();
+    let bytes = text.as_bytes();
     let len = bytes.len();
-    bytes.shrink_to_fit();
-    let ptr = bytes.as_mut_ptr();
+    if len == 0 {
+        LAST_LEN.store(0, Ordering::SeqCst);
+        return std::ptr::null_mut();
+    }
+    let ptr = qi_wasm_alloc(len);
+    if ptr.is_null() {
+        LAST_LEN.store(0, Ordering::SeqCst);
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, len);
+    }
     LAST_LEN.store(len, Ordering::SeqCst);
-    std::mem::forget(bytes);
     ptr
 }
 
-unsafe fn read_utf8<'a>(ptr: *const u8, len: usize) -> &'a str {
-    if ptr.is_null() || len == 0 {
-        return "";
+unsafe fn read_utf8<'a>(ptr: *const u8, len: usize) -> Result<&'a str, String> {
+    if len == 0 {
+        return Ok("");
+    }
+    if ptr.is_null() || len > MAX_WASM_ALLOC {
+        return Err("invalid input buffer pointer or length".to_owned());
     }
     let slice = std::slice::from_raw_parts(ptr, len);
-    std::str::from_utf8(slice).unwrap_or("")
+    std::str::from_utf8(slice).map_err(|e| format!("invalid UTF-8 input: {e}"))
 }
 
 #[no_mangle]
@@ -86,20 +104,26 @@ pub extern "C" fn qi_wasm_spec() -> *mut u8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn qi_wasm_check(ptr: *const u8, len: usize) -> *mut u8 {
-    let input = read_utf8(ptr, len);
-    return_string(api_check(input))
+    match read_utf8(ptr, len) {
+        Ok(input) => return_string(api_check(input)),
+        Err(err) => return_string(json!({"ok": false, "stage": "input", "error": err}).to_string()),
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qi_wasm_run(ptr: *const u8, len: usize) -> *mut u8 {
-    let input = read_utf8(ptr, len);
-    return_string(api_run(input))
+    match read_utf8(ptr, len) {
+        Ok(input) => return_string(api_run(input)),
+        Err(err) => return_string(json!({"ok": false, "stage": "input", "error": err}).to_string()),
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qi_wasm_shadow_diff(ptr: *const u8, len: usize) -> *mut u8 {
-    let input = read_utf8(ptr, len);
-    return_string(api_shadow_diff(input))
+    match read_utf8(ptr, len) {
+        Ok(input) => return_string(api_shadow_diff(input)),
+        Err(err) => return_string(json!({"ok": false, "stage": "input", "error": err}).to_string()),
+    }
 }
 
 fn std_module_source(name: &str) -> Option<(&'static str, &'static str)> {
@@ -162,7 +186,7 @@ fn attach_std_sources(source: &str) -> (Vec<QiSourceFile>, Vec<SourceId>, Source
         name: "src/main.qi".to_owned(),
         text: source.to_owned(),
     });
-    if !source.contains("fun main(") && !source.contains("fun main (") {
+    if !has_main_function(source) {
         files.push(QiSourceFile {
             name: "src/__qi_wasm_entry.qi".to_owned(),
             text: "fun main() {}\n".to_owned(),
@@ -176,6 +200,30 @@ fn attach_std_sources(source: &str) -> (Vec<QiSourceFile>, Vec<SourceId>, Source
         ids.push(map.add_source(f.name.clone(), f.text.clone()));
     }
     (files, ids, map)
+}
+
+fn has_main_function(source: &str) -> bool {
+    let Ok(tokens) = lexer::lex(SourceId::new(0), source) else {
+        return false;
+    };
+    let code: Vec<&lexer::TokenKind> = tokens
+        .iter()
+        .map(|t| &t.kind)
+        .filter(|k| !matches!(k, lexer::TokenKind::Newline | lexer::TokenKind::Eof))
+        .collect();
+    for win in code.windows(3) {
+        if matches!(win[0], lexer::TokenKind::KwFun)
+            && matches!(win[1], lexer::TokenKind::Ident(name) if name == "main")
+            && matches!(win[2], lexer::TokenKind::LParen)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_map_decl_name(name: &str) -> bool {
+    name.starts_with("$qi$map$") || name.starts_with("_qi_generic_type_map_")
 }
 
 fn format_diagnostics(map: &SourceMap, diags: &[lyi_diagnostics::Diagnostic]) -> Vec<Value> {
@@ -403,6 +451,11 @@ fn encode_json_arg(
             let obj = val
                 .as_object()
                 .ok_or_else(|| format!("expected ResultInt object at {path}"))?;
+            if obj.len() != 1 {
+                return Err(format!(
+                    "expected single-key {{\"Ok\": Int}} or {{\"Err\": String}} at {path}"
+                ));
+            }
             if let Some(ok) = obj.get("Ok").and_then(Value::as_i64) {
                 ctx.result_ok_int(ok).map_err(|e| e.to_string())
             } else if let Some(err) = obj.get("Err").and_then(Value::as_str) {
@@ -440,6 +493,96 @@ fn encode_json_arg(
             let decl = schema
                 .declaration(type_id)
                 .map_err(|_| "unknown named type".to_owned())?;
+            if is_map_decl_name(&decl.name) {
+                let RawDeclKind::Struct(fields) = &decl.kind else {
+                    return Err(format!("invalid map declaration `{}`", decl.name));
+                };
+                let Some(entries_field) = fields.first() else {
+                    return Err("invalid map entries field".to_owned());
+                };
+                let Some(Type::List(list_id)) = raw_type_to_type(schema, entries_field.ty) else {
+                    return Err("invalid map list field".to_owned());
+                };
+                let elem_raw = schema
+                    .list_element(&list_id)
+                    .map_err(|_| "invalid map entry list".to_owned())?;
+                let Some(Type::Named(entry_type_id)) = raw_list_elem_to_type(schema, elem_raw) else {
+                    return Err("invalid map entry struct".to_owned());
+                };
+                let entry_decl = schema
+                    .declaration(&entry_type_id)
+                    .map_err(|_| "missing map entry decl".to_owned())?;
+                let RawDeclKind::Struct(entry_fields) = &entry_decl.kind else {
+                    return Err("invalid map entry struct fields".to_owned());
+                };
+                if entry_fields.len() != 2 {
+                    return Err("invalid map entry field count".to_owned());
+                }
+                let key_raw = entry_fields[0].ty;
+                let key_ty = raw_type_to_type(schema, key_raw)
+                    .ok_or_else(|| "unknown map key type".to_owned())?;
+                let val_ty = raw_type_to_type(schema, entry_fields[1].ty)
+                    .ok_or_else(|| "unknown map value type".to_owned())?;
+                let mut entry_vals = Vec::new();
+                match val {
+                    Value::Object(obj) if key_raw == RawType::String => {
+                        for (k_str, v_json) in obj {
+                            let k = ctx.string(k_str).map_err(|e| e.to_string())?;
+                            let v = encode_json_arg(
+                                ctx,
+                                Some(schema),
+                                &val_ty,
+                                v_json,
+                                &format!("{path}.{k_str}"),
+                            )?;
+                            entry_vals.push(
+                                ctx.structure(&entry_type_id, &[k, v])
+                                    .map_err(|e| e.to_string())?,
+                            );
+                        }
+                    }
+                    Value::Array(items) => {
+                        for (idx, item) in items.iter().enumerate() {
+                            let item_obj = item.as_object().ok_or_else(|| {
+                                format!("expected {{key, value}} at {path}[{idx}]")
+                            })?;
+                            let kv = item_obj
+                                .get("key")
+                                .ok_or_else(|| format!("missing `key` at {path}[{idx}]"))?;
+                            let vv = item_obj
+                                .get("value")
+                                .ok_or_else(|| format!("missing `value` at {path}[{idx}]"))?;
+                            let k = encode_json_arg(
+                                ctx,
+                                Some(schema),
+                                &key_ty,
+                                kv,
+                                &format!("{path}[{idx}].key"),
+                            )?;
+                            let v = encode_json_arg(
+                                ctx,
+                                Some(schema),
+                                &val_ty,
+                                vv,
+                                &format!("{path}[{idx}].value"),
+                            )?;
+                            entry_vals.push(
+                                ctx.structure(&entry_type_id, &[k, v])
+                                    .map_err(|e| e.to_string())?,
+                            );
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "expected JSON object (String keys) or [{{key, value}}] array for Map at {path}"
+                        ));
+                    }
+                }
+                let list_val = ctx
+                    .list_from_values(&list_id, &entry_vals)
+                    .map_err(|e| e.to_string())?;
+                return ctx.structure(type_id, &[list_val]).map_err(|e| e.to_string());
+            }
             match &decl.kind {
                 RawDeclKind::Struct(fields) => {
                     let obj = val
@@ -576,6 +719,61 @@ fn decode_checked_val(
             let decl = schema
                 .declaration(type_id)
                 .map_err(|_| "unknown named type".to_owned())?;
+            if is_map_decl_name(&decl.name) {
+                if let RawDeclKind::Struct(fields) = &decl.kind {
+                    if let Some(entries_field) = fields.first() {
+                        if let Some(Type::List(list_id)) = raw_type_to_type(schema, entries_field.ty) {
+                            let elem_raw = schema
+                                .list_element(&list_id)
+                                .map_err(|_| "invalid map list".to_owned())?;
+                            if let Some(Type::Named(entry_type_id)) =
+                                raw_list_elem_to_type(schema, elem_raw)
+                            {
+                                let entry_decl = schema
+                                    .declaration(&entry_type_id)
+                                    .map_err(|_| "missing map entry decl".to_owned())?;
+                                if let RawDeclKind::Struct(entry_fields) = &entry_decl.kind {
+                                    if entry_fields.len() == 2 {
+                                        let key_raw = entry_fields[0].ty;
+                                        let key_ty = raw_type_to_type(schema, key_raw)
+                                            .ok_or_else(|| "unknown map key type".to_owned())?;
+                                        let val_ty = raw_type_to_type(schema, entry_fields[1].ty)
+                                            .ok_or_else(|| "unknown map value type".to_owned())?;
+                                        let list_val = ctx.field(val, 0).map_err(|e| e.to_string())?;
+                                        let len = ctx.list_length(&list_val).map_err(|e| e.to_string())?;
+                                        if key_raw == RawType::String {
+                                            let mut obj = Map::new();
+                                            for i in 0..len {
+                                                let entry = ctx.list_get(&list_val, i).map_err(|e| e.to_string())?;
+                                                let kv = ctx.field(&entry, 0).map_err(|e| e.to_string())?;
+                                                let vv = ctx.field(&entry, 1).map_err(|e| e.to_string())?;
+                                                let k_dec = decode_checked_val(ctx, Some(schema), &key_ty, &kv)?;
+                                                let v_dec = decode_checked_val(ctx, Some(schema), &val_ty, &vv)?;
+                                                if let Some(ks) = k_dec.as_str() {
+                                                    obj.insert(ks.to_owned(), v_dec);
+                                                }
+                                            }
+                                            return Ok(Value::Object(obj));
+                                        } else {
+                                            let mut arr = Vec::with_capacity(len.max(0) as usize);
+                                            for i in 0..len {
+                                                let entry = ctx.list_get(&list_val, i).map_err(|e| e.to_string())?;
+                                                let kv = ctx.field(&entry, 0).map_err(|e| e.to_string())?;
+                                                let vv = ctx.field(&entry, 1).map_err(|e| e.to_string())?;
+                                                arr.push(json!({
+                                                    "key": decode_checked_val(ctx, Some(schema), &key_ty, &kv)?,
+                                                    "value": decode_checked_val(ctx, Some(schema), &val_ty, &vv)?,
+                                                }));
+                                            }
+                                            return Ok(Value::Array(arr));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             match &decl.kind {
                 RawDeclKind::Struct(fields) => {
                     let mut map = Map::new();
@@ -621,24 +819,15 @@ fn decode_checked_val(
     }
 }
 
-fn compile_and_invoke(
-    source: &str,
-    function_name: &str,
-    args: &[Value],
-    max_instructions: u64,
-    with_profile: bool,
-) -> Value {
+fn compile_prepared_source(source: &str) -> Result<lyi_bytecode::VerifiedProgram, Value> {
     let (files, ids, map) = attach_std_sources(source);
-    let typed = match analyze_with_source_function_count(&files, &ids) {
-        Ok((program, _)) => program,
-        Err(diags) => {
-            return json!({
-                "ok": false,
-                "stage": "compile",
-                "diagnostics": format_diagnostics(&map, &diags),
-            });
-        }
-    };
+    let typed = analyze_with_source_function_count(&files, &ids).map_err(|diags| {
+        json!({
+            "ok": false,
+            "stage": "compile",
+            "diagnostics": format_diagnostics(&map, &diags),
+        })
+    })?;
     let lowering_opts = TypedLoweringOptions {
         max_functions: 4096,
         max_instructions: 100_000,
@@ -648,10 +837,8 @@ fn compile_and_invoke(
         max_workspace_bytes: 64 * 1024 * 1024,
         max_work: 50_000_000,
     };
-    let lowered = match lower_typed_program_for_preparation(&typed, &lowering_opts) {
-        Ok(p) => p,
-        Err(e) => return json!({"ok": false, "stage": "lower", "error": format!("{e:?}")}),
-    };
+    let lowered = lower_typed_program_for_preparation(&typed.0, &lowering_opts)
+        .map_err(|e| json!({"ok": false, "stage": "lower", "error": format!("{e:?}")}))?;
     let prep_limits = PreparationLimits {
         max_functions: 4096,
         max_instructions: 100_000,
@@ -663,11 +850,17 @@ fn compile_and_invoke(
         max_workspace_bytes: 64 * 1024 * 1024,
         max_work: 50_000_000,
     };
-    let verified = match prepare_program(lowered, &prep_limits) {
-        Ok(v) => v,
-        Err(e) => return json!({"ok": false, "stage": "verify", "error": format!("{e:?}")}),
-    };
+    prepare_program(lowered, &prep_limits)
+        .map_err(|e| json!({"ok": false, "stage": "verify", "error": format!("{e:?}")}))
+}
 
+fn invoke_prepared(
+    verified: &lyi_bytecode::VerifiedProgram,
+    function_name: &str,
+    args: &[Value],
+    max_instructions: u64,
+    with_profile: bool,
+) -> Value {
     let program = verified.program();
     let Some((fn_idx, _func)) = program
         .functions
@@ -742,7 +935,7 @@ fn compile_and_invoke(
     let mut observer = WasmProfileObserver::new(program.functions.len());
     let fn_id = lyi_bytecode::FunctionId::new(fn_idx as u32);
     let exec_res = run_checked_function_with_observer(
-        &verified,
+        verified,
         fn_id,
         &encoded_args,
         &limits,
@@ -814,6 +1007,19 @@ fn compile_and_invoke(
     }
 }
 
+fn compile_and_invoke(
+    source: &str,
+    function_name: &str,
+    args: &[Value],
+    max_instructions: u64,
+    with_profile: bool,
+) -> Value {
+    match compile_prepared_source(source) {
+        Ok(verified) => invoke_prepared(&verified, function_name, args, max_instructions, with_profile),
+        Err(err_json) => err_json,
+    }
+}
+
 pub fn api_run(request_json: &str) -> String {
     let req: Value = match serde_json::from_str(request_json) {
         Ok(v) => v,
@@ -868,14 +1074,50 @@ pub fn api_shadow_diff(request_json: &str) -> String {
         .unwrap_or(500_000)
         .clamp(1_000, 5_000_000);
 
+    let base_verified = match compile_prepared_source(base_src) {
+        Ok(v) => v,
+        Err(mut err) => {
+            err["stage"] = Value::String(format!(
+                "baseline_{}",
+                err["stage"].as_str().unwrap_or("compile")
+            ));
+            return err.to_string();
+        }
+    };
+    let cand_verified = match compile_prepared_source(cand_src) {
+        Ok(v) => v,
+        Err(mut err) => {
+            err["stage"] = Value::String(format!(
+                "candidate_{}",
+                err["stage"].as_str().unwrap_or("compile")
+            ));
+            return err.to_string();
+        }
+    };
+
     let mut matched = 0usize;
     let mut diverged = 0usize;
     let mut cases = Vec::with_capacity(inputs.len());
     for (idx, row) in inputs.iter().enumerate() {
-        let row_args = row.as_array().cloned().unwrap_or_default();
-        let b = compile_and_invoke(base_src, func, &row_args, max_ins, false);
-        let c = compile_and_invoke(cand_src, func, &row_args, max_ins, false);
-        let same = b.get("ok") == c.get("ok") && b.get("value") == c.get("value");
+        let Some(row_args) = row.as_array() else {
+            return json!({
+                "ok": false,
+                "stage": "inputs",
+                "error": format!("shadow diff input row #{idx} must be a JSON array"),
+            })
+            .to_string();
+        };
+        let b = invoke_prepared(&base_verified, func, row_args, max_ins, false);
+        let c = invoke_prepared(&cand_verified, func, row_args, max_ins, false);
+        let b_ok = b.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let c_ok = c.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let same = if b_ok && c_ok {
+            b.get("value") == c.get("value")
+        } else if !b_ok && !c_ok {
+            b.get("stage") == c.get("stage") && b.get("error") == c.get("error")
+        } else {
+            false
+        };
         if same {
             matched += 1;
         } else {
@@ -886,10 +1128,12 @@ pub fn api_shadow_diff(request_json: &str) -> String {
         cases.push(json!({
             "case_index": idx,
             "matched": same,
-            "baseline_ok": b.get("ok"),
-            "candidate_ok": c.get("ok"),
+            "baseline_ok": b_ok,
+            "candidate_ok": c_ok,
             "baseline_value": b.get("value"),
             "candidate_value": c.get("value"),
+            "baseline_error": b.get("error"),
+            "candidate_error": c.get("error"),
             "baseline_instructions": b_ins,
             "candidate_instructions": c_ins,
             "instruction_delta": (c_ins as i64) - (b_ins as i64),
@@ -941,5 +1185,113 @@ mod tests {
         assert_eq!(diff_out["ok"], true);
         assert_eq!(diff_out["matched"], 1);
         assert_eq!(diff_out["diverged"], 1);
+    }
+
+    #[test]
+    fn wasm_v101_alloc_utf8_map_and_shadow_diff_hardening() {
+        // 1. Safe exact-size alloc/free including zero & null guards.
+        assert!(qi_wasm_alloc(0).is_null());
+        unsafe { qi_wasm_free(std::ptr::null_mut(), 0) };
+        let buf = qi_wasm_alloc(32);
+        assert!(!buf.is_null());
+        unsafe { qi_wasm_free(buf, 32) };
+
+        // 2. Invalid UTF-8 bytes return a clean JSON error without UB.
+        let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0xFD];
+        let out_ptr = unsafe { qi_wasm_run(bad_utf8.as_ptr(), bad_utf8.len()) };
+        let out_len = qi_wasm_last_len();
+        assert!(!out_ptr.is_null() && out_len > 0);
+        let err_str = unsafe {
+            let slice = std::slice::from_raw_parts(out_ptr, out_len);
+            let s = std::str::from_utf8(slice).unwrap().to_owned();
+            qi_wasm_free(out_ptr, out_len);
+            s
+        };
+        let err_json: Value = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(err_json["ok"], false);
+        assert!(err_json["error"].as_str().unwrap().contains("UTF-8"));
+
+        // 3. Map<String, Int> and Map<Int, String> JSON codec round-trip.
+        let map_src = r#"
+fun bump_str_map(m: Map<String, Int>) -> Map<String, Int> {
+    let cur = map_get(m, "a", 0)
+    return map_put(m, "a", cur + 10)
+}
+fun bump_int_map(m: Map<Int, String>) -> Map<Int, String> {
+    return map_put(m, 2, "two")
+}
+"#;
+        let str_map_out: Value = serde_json::from_str(&api_run(
+            &json!({
+                "source": map_src,
+                "function": "bump_str_map",
+                "args": [{"a": 5, "b": 1}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(str_map_out["ok"], true, "str_map_out: {str_map_out}");
+        assert_eq!(str_map_out["value"]["a"], 15);
+        assert_eq!(str_map_out["value"]["b"], 1);
+
+        let int_map_out: Value = serde_json::from_str(&api_run(
+            &json!({
+                "source": map_src,
+                "function": "bump_int_map",
+                "args": [[{"key": 1, "value": "one"}]]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(int_map_out["ok"], true, "int_map_out: {int_map_out}");
+        assert_eq!(
+            int_map_out["value"],
+            json!([{"key": 1, "value": "one"}, {"key": 2, "value": "two"}])
+        );
+
+        // 4. ResultInt rejects ambiguous objects with extra keys.
+        let res_src = "fun id(r: Result<Int, Int>) -> Result<Int, Int> { return r }";
+        let bad_res: Value = serde_json::from_str(&api_run(
+            &json!({
+                "source": res_src,
+                "function": "id",
+                "args": [{"Ok": 1, "Err": 2}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(bad_res["ok"], false, "bad_res: {bad_res}");
+
+        // 5. Shadow diff distinguishes distinct runtime errors and validates row arrays.
+        let diff_err: Value = serde_json::from_str(&api_shadow_diff(
+            &json!({
+                "baseline_source": "fun f(x: Int) -> Int { return 10 / x }",
+                "candidate_source": "fun f(x: Int) -> Int { assert(x != 0)\n return x }",
+                "function": "f",
+                "inputs": [[0]]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(diff_err["ok"], true, "diff_err: {diff_err}");
+        assert_eq!(diff_err["matched"], 0, "distinct errors must diverge: {diff_err}");
+        assert_eq!(diff_err["diverged"], 1, "diff_err: {diff_err}");
+        assert_ne!(
+            diff_err["cases"][0]["baseline_error"],
+            diff_err["cases"][0]["candidate_error"]
+        );
+
+        let bad_rows: Value = serde_json::from_str(&api_shadow_diff(
+            &json!({
+                "baseline_source": "fun f(x: Int) -> Int { return x }",
+                "candidate_source": "fun f(x: Int) -> Int { return x }",
+                "function": "f",
+                "inputs": [42]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(bad_rows["ok"], false);
+        assert_eq!(bad_rows["stage"], "inputs");
     }
 }

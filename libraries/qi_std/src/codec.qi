@@ -251,14 +251,22 @@ priv fun b64_value(ch: Int, url_safe: Bool) -> Int {
     return -1
 }
 
+priv fun norm_byte(v: Int) -> Int {
+    let b = v % 256
+    if b < 0 {
+        return b + 256
+    }
+    return b
+}
+
 priv fun b64_encode_impl(bytes: List<Int>, url_safe: Bool, padded: Bool) -> String {
     let n = list_length(bytes)
     let out = ""
     let i = 0
     while i + 2 < n {
-        let b0 = bytes[i] % 256
-        let b1 = bytes[i + 1] % 256
-        let b2 = bytes[i + 2] % 256
+        let b0 = norm_byte(bytes[i])
+        let b1 = norm_byte(bytes[i + 1])
+        let b2 = norm_byte(bytes[i + 2])
         let triple = b0 * 65536 + b1 * 256 + b2
         out += b64_char(triple / 262144, url_safe) +
             b64_char((triple / 4096) % 64, url_safe) +
@@ -268,14 +276,14 @@ priv fun b64_encode_impl(bytes: List<Int>, url_safe: Bool, padded: Bool) -> Stri
     }
     let rem = n - i
     if rem == 1 {
-        let b0 = bytes[i] % 256
+        let b0 = norm_byte(bytes[i])
         out += b64_char(b0 / 4, url_safe) + b64_char((b0 % 4) * 16, url_safe)
         if padded {
             out += "=="
         }
     } else if rem == 2 {
-        let b0 = bytes[i] % 256
-        let b1 = bytes[i + 1] % 256
+        let b0 = norm_byte(bytes[i])
+        let b1 = norm_byte(bytes[i + 1])
         let pair = b0 * 256 + b1
         out += b64_char(pair / 1024, url_safe) +
             b64_char((pair / 16) % 64, url_safe) +

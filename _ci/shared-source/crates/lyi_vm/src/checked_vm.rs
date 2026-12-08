@@ -1261,31 +1261,33 @@ impl Engine<'_, '_, '_, '_, '_> {
                 .get(pc)
                 .ok_or_else(|| invalid(Some(bytecode.span)))?;
             let span = instruction.span();
-            if let Some(observer) = self.observer.as_deref_mut() {
-                self.control.checkpoint(Some(span))?;
-                let frames = self
-                    .frames
-                    .iter()
-                    .map(|frame| DebugFrame {
-                        function: frame.function,
-                        pc: frame.pc,
-                        parameters: &self.param_storage
-                            [frame.param_base..frame.param_base + frame.param_len],
-                        locals: &self.local_storage
-                            [frame.local_base..frame.local_base + frame.local_len],
-                    })
-                    .collect::<Vec<_>>();
-                let state = DebugState {
-                    frames: &frames,
-                    span,
-                    schema: self.program.schema(),
-                    limits: self.limits,
-                };
-                if observer.before_instruction(&state) == DebugAction::Cancel {
-                    return Err(CheckedFailure::new(
-                        CheckedRuntimeErrorKind::Cancelled,
-                        Some(span),
-                    ));
+            if self.observer.is_some() {
+                self.control.check_before_instruction(span)?;
+                if let Some(observer) = self.observer.as_deref_mut() {
+                    let frames = self
+                        .frames
+                        .iter()
+                        .map(|frame| DebugFrame {
+                            function: frame.function,
+                            pc: frame.pc,
+                            parameters: &self.param_storage
+                                [frame.param_base..frame.param_base + frame.param_len],
+                            locals: &self.local_storage
+                                [frame.local_base..frame.local_base + frame.local_len],
+                        })
+                        .collect::<Vec<_>>();
+                    let state = DebugState {
+                        frames: &frames,
+                        span,
+                        schema: self.program.schema(),
+                        limits: self.limits,
+                    };
+                    if observer.before_instruction(&state) == DebugAction::Cancel {
+                        return Err(CheckedFailure::new(
+                            CheckedRuntimeErrorKind::Cancelled,
+                            Some(span),
+                        ));
+                    }
                 }
             }
             self.control.before_instruction(span)?;
@@ -1660,6 +1662,20 @@ impl Engine<'_, '_, '_, '_, '_> {
                             .values
                             .as_string(&value)
                             .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let first = if start <= 0 {
+                            0usize
+                        } else {
+                            usize::try_from(start).unwrap_or(usize::MAX)
+                        };
+                        let est_out = if end <= 0 {
+                            0usize
+                        } else {
+                            let last = usize::try_from(end).unwrap_or(usize::MAX);
+                            last.saturating_sub(first)
+                                .saturating_mul(4)
+                                .min(text.len())
+                        };
+                        self.control.workspace::<u8>(est_out, Some(span))?;
                         let control = &mut self.control;
                         lyi_stdlib::string_slice_chars_checked(text, start, end, |work| {
                             control.charge_work(work, Some(span))
@@ -1689,6 +1705,25 @@ impl Engine<'_, '_, '_, '_, '_> {
                 }
                 Instruction::CodecBase64UrlEncode { .. } => {
                     let value = self.pop(span)?;
+                    let out_len = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let n = text.len();
+                        (n / 3)
+                            .checked_mul(4)
+                            .and_then(|v| {
+                                v.checked_add(match n % 3 {
+                                    0 => 0,
+                                    1 => 2,
+                                    _ => 3,
+                                })
+                            })
+                            .ok_or_else(|| overflow(Some(span)))?
+                    };
+                    self.string_limit(out_len, span)?;
+                    self.control.workspace::<u8>(out_len, Some(span))?;
                     let encoded = {
                         let text = self
                             .values
@@ -1703,6 +1738,17 @@ impl Engine<'_, '_, '_, '_, '_> {
                 }
                 Instruction::CodecBase64UrlDecode { .. } => {
                     let value = self.pop(span)?;
+                    let est_out = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        (text.len() / 4)
+                            .checked_mul(3)
+                            .and_then(|v| v.checked_add(3))
+                            .ok_or_else(|| overflow(Some(span)))?
+                    };
+                    self.control.workspace::<u8>(est_out, Some(span))?;
                     let decoded = {
                         let text = self
                             .values
@@ -1717,6 +1763,30 @@ impl Engine<'_, '_, '_, '_, '_> {
                 }
                 Instruction::CodecHexToBase64Url { .. } => {
                     let value = self.pop(span)?;
+                    let (is_even, out_len) = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let n = text.len();
+                        let raw_bytes = n / 2;
+                        let b64_len = (raw_bytes / 3)
+                            .checked_mul(4)
+                            .and_then(|v| {
+                                v.checked_add(match raw_bytes % 3 {
+                                    0 => 0,
+                                    1 => 2,
+                                    _ => 3,
+                                })
+                            })
+                            .and_then(|v| v.checked_add(1))
+                            .ok_or_else(|| overflow(Some(span)))?;
+                        (n % 2 == 0, b64_len)
+                    };
+                    if is_even {
+                        self.string_limit(out_len, span)?;
+                        self.control.workspace::<u8>(out_len, Some(span))?;
+                    }
                     let encoded = {
                         let text = self
                             .values
