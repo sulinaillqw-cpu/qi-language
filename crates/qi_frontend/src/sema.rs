@@ -136,6 +136,9 @@ struct FnContext {
     return_type: Option<Type>,
     /// Nesting depth of `while`/`for` bodies currently being typed.
     loop_depth: usize,
+    /// Statements hoisted by sub-expressions (e.g. postfix `?` or short-circuit
+    /// expressions containing `?`) that must execute right before the enclosing statement.
+    pending_stmts: Vec<TypedStmt>,
 }
 
 /// Runs the full semantic pass and lowers to the shared typed program.
@@ -432,6 +435,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             scopes: vec![HashMap::new()],
             return_type: self.signatures[index].declared_return.clone(),
             loop_depth: 0,
+            pending_stmts: Vec::new(),
         };
 
         // Bind parameters first; they live in scope 0 for the whole body.
@@ -521,6 +525,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         let mut typed = Vec::with_capacity(stmts.len());
         for stmt in stmts {
             self.observe()?;
+            let prev_pending = context.pending_stmts.len();
             match stmt {
                 // `for` desugars into two shared-IR statements: the variable
                 // initialization plus a condition-controlled loop whose body
@@ -532,22 +537,45 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     start,
                     end,
                     body,
-                } => typed.extend(self.type_for(context, *span, var, *var_span, start, end, body)?),
+                } => {
+                    let emitted = self.type_for(context, *span, var, *var_span, start, end, body)?;
+                    if context.pending_stmts.len() > prev_pending {
+                        typed.extend(context.pending_stmts.drain(prev_pending..));
+                    }
+                    typed.extend(emitted);
+                }
                 Stmt::ForEach {
                     span,
                     var,
                     var_span,
                     iterable,
                     body,
-                } => typed.extend(self.type_foreach(
-                    context, *span, var, *var_span, iterable, body,
-                )?),
+                } => {
+                    let emitted =
+                        self.type_foreach(context, *span, var, *var_span, iterable, body)?;
+                    if context.pending_stmts.len() > prev_pending {
+                        typed.extend(context.pending_stmts.drain(prev_pending..));
+                    }
+                    typed.extend(emitted);
+                }
                 Stmt::Match {
                     span,
                     scrutinee,
                     arms,
-                } => typed.extend(self.type_match_stmts(context, *span, scrutinee, arms)?),
-                other => typed.push(self.type_stmt(context, other)?),
+                } => {
+                    let emitted = self.type_match_stmts(context, *span, scrutinee, arms)?;
+                    if context.pending_stmts.len() > prev_pending {
+                        typed.extend(context.pending_stmts.drain(prev_pending..));
+                    }
+                    typed.extend(emitted);
+                }
+                other => {
+                    let emitted = self.type_stmt(context, other)?;
+                    if context.pending_stmts.len() > prev_pending {
+                        typed.extend(context.pending_stmts.drain(prev_pending..));
+                    }
+                    typed.push(emitted);
+                }
             }
         }
         Ok(typed)
@@ -616,12 +644,16 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             Stmt::Return { span, value } => {
                 let expected = context.return_type.clone();
                 match (value, expected) {
-                    // The shared IR has no unit-return statement (the bounded
-                    // Jin subset never had bare returns), so qi rejects them
-                    // instead of faking a malformed call.
-                    (None, _) => Err(SemanticError {
+                    (None, None) | (None, Some(Type::Unit)) => {
+                        context.return_type = Some(Type::Unit);
+                        Ok(TypedStmt::return_unit(*span))
+                    }
+                    (None, Some(expected)) => Err(SemanticError {
                         code: "QI4107",
-                        message: "bare `return` (without a value) is not available in qi v0; a Unit function ends by reaching its closing brace".into(),
+                        message: format!(
+                            "bare `return` requires a Unit function; this function returns {}",
+                            expected.name()
+                        ),
                         span: *span,
                     }),
                     (Some(expr), Some(Type::Unit)) => {
@@ -688,7 +720,10 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 ))
             }
             Stmt::While { span, cond, body } => {
+                let cond_pending_start = context.pending_stmts.len();
                 let typed_cond = self.type_expr(context, cond)?;
+                let cond_hoisted: Vec<TypedStmt> =
+                    context.pending_stmts.drain(cond_pending_start..).collect();
                 if typed_cond.ty != Type::Bool {
                     return Err(SemanticError {
                         code: "QI4103",
@@ -701,10 +736,33 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 }
                 context.scopes.push(HashMap::new());
                 context.loop_depth += 1;
-                let typed_body = self.type_block(context, body)?;
+                let mut typed_body = self.type_block(context, body)?;
                 context.loop_depth -= 1;
                 context.scopes.pop();
-                Ok(TypedStmt::loop_stmt(*span, typed_cond, typed_body))
+                if cond_hoisted.is_empty() {
+                    Ok(TypedStmt::loop_stmt(*span, typed_cond, typed_body))
+                } else {
+                    let mut stmts = cond_hoisted;
+                    let break_cond = self.comparison_helper_call(
+                        context.module,
+                        cond.span,
+                        ComparisonHelper::Not,
+                        vec![typed_cond],
+                    )?;
+                    stmts.push(TypedStmt::conditional(
+                        cond.span,
+                        break_cond,
+                        TypedBlock::new(cond.span, vec![TypedStmt::break_stmt(cond.span)]),
+                        None,
+                    ));
+                    stmts.extend(typed_body.statements);
+                    typed_body.statements = stmts;
+                    Ok(TypedStmt::loop_stmt(
+                        *span,
+                        TypedExpr::boolean(*span, true),
+                        typed_body,
+                    ))
+                }
             }
             Stmt::Break { span } => {
                 if context.loop_depth == 0 {
@@ -2334,6 +2392,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             ExprKind::Binary { op, left, right } => {
                 self.type_binary(context, *op, left, right, expr.span)
             }
+            ExprKind::Try { expr: inner } => self.type_try(context, inner, expr.span),
         }
     }
 
@@ -2694,8 +2753,474 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         span: Span,
     ) -> Result<TypedExpr, SemanticError> {
         let typed_left = self.type_expr(context, left)?;
+        if matches!(op, BinOp::And | BinOp::Or) {
+            let right_pending_start = context.pending_stmts.len();
+            let typed_right = self.type_expr(context, right)?;
+            let right_hoisted: Vec<TypedStmt> =
+                context.pending_stmts.drain(right_pending_start..).collect();
+            if typed_left.ty != Type::Bool || typed_right.ty != Type::Bool {
+                return Err(semantic(
+                    "QI4201",
+                    "logical operators require two Bool operands",
+                    span,
+                ));
+            }
+            if right_hoisted.is_empty() {
+                return self.short_circuit_call(context.module, span, op, typed_left, typed_right);
+            }
+            // Preserve strict short-circuit semantics when RHS contains `?`:
+            // only evaluate RHS (and its hoisted early-return checks) when LHS does not short-circuit.
+            let res_id = LocalId::new(context.next_local);
+            context.next_local += 1;
+            context.locals.push(TypedLocal::new(
+                res_id,
+                format!("$qi$sc_{}", res_id.raw()),
+                span,
+                Type::Bool,
+            ));
+            let initial = op == BinOp::Or;
+            context.pending_stmts.push(TypedStmt::let_binding(
+                span,
+                res_id,
+                TypedExpr::boolean(span, initial),
+            ));
+            let mut branch_stmts = right_hoisted;
+            branch_stmts.push(TypedStmt::let_binding(span, res_id, typed_right));
+            let cond = if op == BinOp::And {
+                typed_left
+            } else {
+                self.comparison_helper_call(
+                    context.module,
+                    left.span,
+                    ComparisonHelper::Not,
+                    vec![typed_left],
+                )?
+            };
+            context.pending_stmts.push(TypedStmt::conditional(
+                span,
+                cond,
+                TypedBlock::new(right.span, branch_stmts),
+                None,
+            ));
+            return Ok(TypedExpr::local(span, res_id, Type::Bool));
+        }
         let typed_right = self.type_expr(context, right)?;
         self.finish_binary(context, op, typed_left, typed_right, span)
+    }
+
+    #[inline(never)]
+    fn type_try(
+        &mut self,
+        context: &mut FnContext,
+        inner: &Expr,
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let typed_inner = self.type_expr(context, inner)?;
+        let expected_ret = context.return_type.clone().ok_or_else(|| {
+            semantic(
+                "QI4115",
+                "`?` requires an explicit Option or Result return type on the enclosing function",
+                span,
+            )
+        })?;
+
+        // 1. Built-in `ResultInt` (`int_from_string`, `int_checked_divide`, etc.)
+        if typed_inner.ty == Type::ResultInt {
+            if expected_ret == Type::ResultInt {
+                return Ok(TypedExpr::try_unwrap(span, typed_inner));
+            }
+            let Type::Named(ret_id) = &expected_ret else {
+                return Err(semantic(
+                    "QI4115",
+                    "`?` on ResultInt requires enclosing function to return ResultInt or a Result<_, String> enum",
+                    span,
+                ));
+            };
+            let ret_err_idx = self.find_enum_variant(ret_id, "Err", Some(&Type::String), span)?;
+            let tmp_id = LocalId::new(context.next_local);
+            context.next_local += 1;
+            context.locals.push(TypedLocal::new(
+                tmp_id,
+                format!("$qi$try_resint_{}", tmp_id.raw()),
+                span,
+                Type::ResultInt,
+            ));
+            context
+                .pending_stmts
+                .push(TypedStmt::let_binding(span, tmp_id, typed_inner));
+            let is_ok = TypedExpr::call_with_type(
+                span,
+                Type::Bool,
+                CallTarget::Stdlib(StdlibFunction::ResultIsOkInt),
+                vec![TypedExpr::local(span, tmp_id, Type::ResultInt)],
+            );
+            let not_ok = self.comparison_helper_call(
+                context.module,
+                span,
+                ComparisonHelper::Not,
+                vec![is_ok],
+            )?;
+            let err_msg = TypedExpr::call_with_type(
+                span,
+                Type::String,
+                CallTarget::Stdlib(StdlibFunction::ResultErrorOrInt),
+                vec![
+                    TypedExpr::local(span, tmp_id, Type::ResultInt),
+                    TypedExpr::string(span, String::new()),
+                ],
+            );
+            let ret_err = TypedExpr {
+                span,
+                ty: expected_ret.clone(),
+                kind: TypedExprKind::EnumConstruct {
+                    ty: ret_id.clone(),
+                    variant: ret_err_idx,
+                    payloads: vec![err_msg],
+                    variant_span: span,
+                },
+            };
+            context.pending_stmts.push(TypedStmt::conditional(
+                span,
+                not_ok,
+                TypedBlock::new(span, vec![TypedStmt::return_value(span, ret_err)]),
+                None,
+            ));
+            return Ok(TypedExpr::call_with_type(
+                span,
+                Type::Int,
+                CallTarget::Stdlib(StdlibFunction::ResultUnwrapOrInt),
+                vec![
+                    TypedExpr::local(span, tmp_id, Type::ResultInt),
+                    TypedExpr::integer(span, 0),
+                ],
+            ));
+        }
+
+        // 2. Built-in `OptionInt`
+        if typed_inner.ty == Type::OptionInt {
+            if expected_ret == Type::OptionInt {
+                return Ok(TypedExpr::try_unwrap(span, typed_inner));
+            }
+            let Type::Named(ret_id) = &expected_ret else {
+                return Err(semantic(
+                    "QI4115",
+                    "`?` on OptionInt requires enclosing function to return OptionInt or an Option<_> enum",
+                    span,
+                ));
+            };
+            let ret_none_idx = self.find_enum_variant(ret_id, "None", None, span)?;
+            let tmp_id = LocalId::new(context.next_local);
+            context.next_local += 1;
+            context.locals.push(TypedLocal::new(
+                tmp_id,
+                format!("$qi$try_optint_{}", tmp_id.raw()),
+                span,
+                Type::OptionInt,
+            ));
+            context
+                .pending_stmts
+                .push(TypedStmt::let_binding(span, tmp_id, typed_inner));
+            let is_some = TypedExpr::call_with_type(
+                span,
+                Type::Bool,
+                CallTarget::Stdlib(StdlibFunction::OptionIsSomeInt),
+                vec![TypedExpr::local(span, tmp_id, Type::OptionInt)],
+            );
+            let not_some = self.comparison_helper_call(
+                context.module,
+                span,
+                ComparisonHelper::Not,
+                vec![is_some],
+            )?;
+            let ret_none = TypedExpr {
+                span,
+                ty: expected_ret.clone(),
+                kind: TypedExprKind::EnumConstruct {
+                    ty: ret_id.clone(),
+                    variant: ret_none_idx,
+                    payloads: Vec::new(),
+                    variant_span: span,
+                },
+            };
+            context.pending_stmts.push(TypedStmt::conditional(
+                span,
+                not_some,
+                TypedBlock::new(span, vec![TypedStmt::return_value(span, ret_none)]),
+                None,
+            ));
+            return Ok(TypedExpr::call_with_type(
+                span,
+                Type::Int,
+                CallTarget::Stdlib(StdlibFunction::OptionUnwrapOrInt),
+                vec![
+                    TypedExpr::local(span, tmp_id, Type::OptionInt),
+                    TypedExpr::integer(span, 0),
+                ],
+            ));
+        }
+
+        // 3. Generic or nominal `Ok(T)/Err(E)` or `Some(T)/None` enums (including all `qi_std` result enums!)
+        let Type::Named(src_id) = typed_inner.ty.clone() else {
+            return Err(semantic(
+                "QI4115",
+                format!(
+                    "`?` requires a Result or Option enum (found `{}`)",
+                    typed_inner.ty.name()
+                ),
+                span,
+            ));
+        };
+        let (ok_idx, ok_ty, err_idx, err_ty_opt, is_option) = {
+            let schema = self.schema.as_ref().unwrap();
+            let decl = schema.declaration(&src_id).unwrap();
+            let RawDeclKind::Enum(variants) = &decl.kind else {
+                return Err(semantic(
+                    "QI4115",
+                    format!("`?` requires an enum value, found struct `{}`", decl.name),
+                    span,
+                ));
+            };
+            if variants.len() != 2 {
+                return Err(semantic(
+                    "QI4115",
+                    format!(
+                        "`?` requires a 2-variant Ok/Err or Some/None enum (found `{}` with {} variants)",
+                        decl.name,
+                        variants.len()
+                    ),
+                    span,
+                ));
+            }
+            let ok_pos = variants
+                .iter()
+                .position(|v| v.name == "Ok" && v.payloads.len() == 1);
+            let err_pos = variants
+                .iter()
+                .position(|v| v.name == "Err" && v.payloads.len() == 1);
+            let some_pos = variants
+                .iter()
+                .position(|v| v.name == "Some" && v.payloads.len() == 1);
+            let none_pos = variants
+                .iter()
+                .position(|v| v.name == "None" && v.payloads.is_empty());
+            if let (Some(oi), Some(ei)) = (ok_pos, err_pos) {
+                let ok_t = member_type(variants[oi].payloads[0], schema);
+                let err_t = member_type(variants[ei].payloads[0], schema);
+                (oi, ok_t, ei, Some(err_t), false)
+            } else if let (Some(si), Some(ni)) = (some_pos, none_pos) {
+                let some_t = member_type(variants[si].payloads[0], schema);
+                (si, some_t, ni, None, true)
+            } else {
+                return Err(semantic(
+                    "QI4115",
+                    format!(
+                        "`?` requires enum `{}` to have variants `Ok(T)`/`Err(E)` or `Some(T)`/`None`",
+                        decl.name
+                    ),
+                    span,
+                ));
+            }
+        };
+
+        let unwrapped_id = LocalId::new(context.next_local);
+        context.next_local += 1;
+        context.locals.push(TypedLocal::new(
+            unwrapped_id,
+            format!("$qi$try_val_{}", unwrapped_id.raw()),
+            span,
+            ok_ty.clone(),
+        ));
+        let ok_bind_id = LocalId::new(context.next_local);
+        context.next_local += 1;
+        context.locals.push(TypedLocal::pattern(
+            ok_bind_id,
+            format!("$qi$try_ok_{}", ok_bind_id.raw()),
+            span,
+            ok_ty.clone(),
+            src_id.clone(),
+            ok_idx,
+            0,
+        ));
+
+        let err_arm = if is_option {
+            let ret_none_expr = if expected_ret == Type::OptionInt {
+                TypedExpr::call_with_type(
+                    span,
+                    Type::OptionInt,
+                    CallTarget::Stdlib(StdlibFunction::OptionNoneInt),
+                    Vec::new(),
+                )
+            } else if let Type::Named(ret_id) = &expected_ret {
+                let ret_none_idx = self.find_enum_variant(ret_id, "None", None, span)?;
+                TypedExpr {
+                    span,
+                    ty: expected_ret.clone(),
+                    kind: TypedExprKind::EnumConstruct {
+                        ty: ret_id.clone(),
+                        variant: ret_none_idx,
+                        payloads: Vec::new(),
+                        variant_span: span,
+                    },
+                }
+            } else {
+                return Err(semantic(
+                    "QI4115",
+                    "`?` on Option requires enclosing function to return an Option enum",
+                    span,
+                ));
+            };
+            TypedMatchArm {
+                span,
+                pattern: TypedMatchPattern::Variant {
+                    variant: err_idx,
+                    bindings: Vec::new(),
+                },
+                body: TypedBlock::new(span, vec![TypedStmt::return_value(span, ret_none_expr)]),
+            }
+        } else {
+            let err_ty = err_ty_opt.unwrap();
+            let err_bind_id = LocalId::new(context.next_local);
+            context.next_local += 1;
+            context.locals.push(TypedLocal::pattern(
+                err_bind_id,
+                format!("$qi$try_err_{}", err_bind_id.raw()),
+                span,
+                err_ty.clone(),
+                src_id.clone(),
+                err_idx,
+                0,
+            ));
+            let err_val = TypedExpr::local(span, err_bind_id, err_ty.clone());
+            let ret_err_expr = if expected_ret == Type::ResultInt && err_ty == Type::String {
+                TypedExpr::call_with_type(
+                    span,
+                    Type::ResultInt,
+                    CallTarget::Stdlib(StdlibFunction::ResultErrInt),
+                    vec![err_val],
+                )
+            } else if let Type::Named(ret_id) = &expected_ret {
+                let ret_err_idx = self.find_enum_variant(ret_id, "Err", Some(&err_ty), span)?;
+                TypedExpr {
+                    span,
+                    ty: expected_ret.clone(),
+                    kind: TypedExprKind::EnumConstruct {
+                        ty: ret_id.clone(),
+                        variant: ret_err_idx,
+                        payloads: vec![err_val],
+                        variant_span: span,
+                    },
+                }
+            } else {
+                return Err(semantic(
+                    "QI4115",
+                    format!(
+                        "`?` cannot propagate error type `{}` into function returning `{}`",
+                        err_ty.name(),
+                        expected_ret.name()
+                    ),
+                    span,
+                ));
+            };
+            TypedMatchArm {
+                span,
+                pattern: TypedMatchPattern::Variant {
+                    variant: err_idx,
+                    bindings: vec![Some(err_bind_id)],
+                },
+                body: TypedBlock::new(span, vec![TypedStmt::return_value(span, ret_err_expr)]),
+            }
+        };
+
+        let ok_arm = TypedMatchArm {
+            span,
+            pattern: TypedMatchPattern::Variant {
+                variant: ok_idx,
+                bindings: vec![Some(ok_bind_id)],
+            },
+            body: TypedBlock::new(
+                span,
+                vec![TypedStmt::let_binding(
+                    span,
+                    unwrapped_id,
+                    TypedExpr::local(span, ok_bind_id, ok_ty.clone()),
+                )],
+            ),
+        };
+        let arms = if ok_idx < err_idx {
+            vec![ok_arm, err_arm]
+        } else {
+            vec![err_arm, ok_arm]
+        };
+        context.pending_stmts.push(TypedStmt {
+            span,
+            kind: TypedStmtKind::Match {
+                scrutinee: typed_inner,
+                arms,
+            },
+        });
+        Ok(TypedExpr::local(span, unwrapped_id, ok_ty))
+    }
+
+    fn find_enum_variant(
+        &self,
+        enum_id: &SchemaTypeId,
+        variant_name: &str,
+        expected_payload: Option<&Type>,
+        span: Span,
+    ) -> Result<usize, SemanticError> {
+        let schema = self.schema.as_ref().unwrap();
+        let decl = schema.declaration(enum_id).unwrap();
+        let RawDeclKind::Enum(variants) = &decl.kind else {
+            return Err(semantic(
+                "QI4115",
+                format!(
+                    "`?` requires enclosing function to return an enum with `{variant_name}`, found struct `{}`",
+                    decl.name
+                ),
+                span,
+            ));
+        };
+        let Some((idx, variant)) = variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.name == variant_name)
+        else {
+            return Err(semantic(
+                "QI4115",
+                format!(
+                    "`?` requires enclosing function return enum `{}` to have variant `{variant_name}`",
+                    decl.name
+                ),
+                span,
+            ));
+        };
+        match expected_payload {
+            None if variant.payloads.is_empty() => Ok(idx),
+            Some(expected_ty) if variant.payloads.len() == 1 => {
+                let actual = member_type(variant.payloads[0], schema);
+                if &actual == expected_ty {
+                    Ok(idx)
+                } else {
+                    Err(semantic(
+                        "QI4115",
+                        format!(
+                            "`?` error type mismatch: operand produces `Err({})`, but enclosing function returns `Err({})`",
+                            expected_ty.name(),
+                            actual.name()
+                        ),
+                        span,
+                    ))
+                }
+            }
+            _ => Err(semantic(
+                "QI4115",
+                format!(
+                    "`?` return enum variant `{}::{variant_name}` has incompatible payload arity",
+                    decl.name
+                ),
+                span,
+            )),
+        }
     }
 
     #[inline(never)]
@@ -4224,7 +4749,9 @@ fn collect_schema_mentions<'a>(
                 ExprKind::EnumConstruct { payloads, .. } => {
                     pending.extend(payloads.iter().flatten().rev().map(Visit::Expression));
                 }
-                ExprKind::FieldRead { value, .. } | ExprKind::Unary { expr: value, .. } => {
+                ExprKind::FieldRead { value, .. }
+                | ExprKind::Unary { expr: value, .. }
+                | ExprKind::Try { expr: value } => {
                     pending.push(Visit::Expression(value));
                 }
                 ExprKind::Binary { left, right, .. } => {

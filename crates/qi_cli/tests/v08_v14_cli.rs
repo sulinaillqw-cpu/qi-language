@@ -141,7 +141,10 @@ fn v14_artifact_build_and_standalone_run() {
     let artifact = dir.join("demo-v14.lybc");
     let bytes = fs::read(&artifact).unwrap();
     assert_eq!(&bytes[..6], b"LYIBC\0");
-    assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 14);
+    assert_eq!(
+        u16::from_le_bytes([bytes[6], bytes[7]]),
+        lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
+    );
 
     let run = Command::new(env!("CARGO_BIN_EXE_qi"))
         .args(["run-artifact", artifact.to_str().unwrap()])

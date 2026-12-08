@@ -1916,8 +1916,18 @@ fn v14_bitwise_and_crypto_roundtrip_and_older_versions_reject() {
     assert!(encode_artifact(&program, &meta, &options).is_err());
     assert!(encode_v12_artifact(&program, &meta, &options).is_err());
     assert!(encode_v13_artifact(&program, &meta, &options).is_err());
+    let v14_bytes = encode_v14_artifact(&program, &meta, &options).unwrap();
+    assert_eq!(&v14_bytes[6..8], &14u16.to_le_bytes());
+    let decoded_v14 = decode_artifact(&v14_bytes, &options).unwrap();
+    let DecodedProgram::Typed(decoded_v14) = decoded_v14.program else {
+        panic!("typed proof required")
+    };
+    assert_eq!(
+        v14_bytes,
+        encode_v14_artifact(&decoded_v14, &metadata(&decoded_v14), &options).unwrap()
+    );
     let bytes = encode_latest_artifact(&program, &meta, &options).unwrap();
-    assert_eq!(&bytes[6..8], &14u16.to_le_bytes());
+    assert_eq!(&bytes[6..8], &LATEST_ARTIFACT_FORMAT_VERSION.to_le_bytes());
     let decoded = decode_artifact(&bytes, &options).unwrap();
     let DecodedProgram::Typed(decoded) = decoded.program else {
         panic!("typed proof required")
@@ -1927,6 +1937,75 @@ fn v14_bitwise_and_crypto_roundtrip_and_older_versions_reject() {
         encode_latest_artifact(&decoded, &metadata(&decoded), &options).unwrap()
     );
     for version in [11u16, 12, 13] {
+        let mut older = bytes.clone();
+        older[6..8].copy_from_slice(&version.to_le_bytes());
+        assert!(decode_artifact(&older, &options).is_err());
+    }
+}
+
+#[test]
+fn v15_fast_text_and_base64url_roundtrip_and_older_versions_reject() {
+    let policy = Policy::new();
+    let program = prepare_program(
+        BytecodeProgram::typed(
+            FunctionId::new(0),
+            vec![BytecodeFunction::new(
+                "main",
+                s(),
+                vec![
+                    Instruction::ConstString {
+                        value: "hello.world".into(),
+                        span: s(),
+                    },
+                    Instruction::ConstInt { value: 0, span: s() },
+                    Instruction::ConstInt { value: 5, span: s() },
+                    Instruction::StringSliceChars { span: s() },
+                    Instruction::CodecBase64UrlEncode { span: s() },
+                    Instruction::CodecBase64UrlDecode { span: s() },
+                    Instruction::Pop { span: s() },
+                    Instruction::ConstString {
+                        value: "hello.world".into(),
+                        span: s(),
+                    },
+                    Instruction::ConstString {
+                        value: ".".into(),
+                        span: s(),
+                    },
+                    Instruction::ConstInt { value: 0, span: s() },
+                    Instruction::StringIndexOf { span: s() },
+                    Instruction::Pop { span: s() },
+                    Instruction::ConstString {
+                        value: "00ff".into(),
+                        span: s(),
+                    },
+                    Instruction::CodecHexToBase64Url { span: s() },
+                    Instruction::Pop { span: s() },
+                    Instruction::Return { span: s() },
+                ],
+            )],
+            None,
+            vec![FunctionSignature::new(vec![], Type::Unit, vec![])],
+        ),
+        &policy.preparation,
+    )
+    .unwrap();
+    let meta = metadata(&program);
+    let options = policy.options(&Always);
+    assert!(encode_artifact(&program, &meta, &options).is_err());
+    assert!(encode_v12_artifact(&program, &meta, &options).is_err());
+    assert!(encode_v13_artifact(&program, &meta, &options).is_err());
+    assert!(encode_v14_artifact(&program, &meta, &options).is_err());
+    let bytes = encode_latest_artifact(&program, &meta, &options).unwrap();
+    assert_eq!(&bytes[6..8], &15u16.to_le_bytes());
+    let decoded = decode_artifact(&bytes, &options).unwrap();
+    let DecodedProgram::Typed(decoded) = decoded.program else {
+        panic!("typed proof required")
+    };
+    assert_eq!(
+        bytes,
+        encode_latest_artifact(&decoded, &metadata(&decoded), &options).unwrap()
+    );
+    for version in [11u16, 12, 13, 14] {
         let mut older = bytes.clone();
         older[6..8].copy_from_slice(&version.to_le_bytes());
         assert!(decode_artifact(&older, &options).is_err());

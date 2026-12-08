@@ -24,6 +24,7 @@ use lyi_vm::{
 };
 use qi_frontend::{analyze_with_source_function_count, QiSourceFile};
 
+mod ai_native;
 mod artifact;
 mod bench;
 mod cartridge;
@@ -31,6 +32,7 @@ mod commands;
 mod debug_adapter;
 mod dependencies;
 mod formatter;
+mod fuzz;
 mod hub;
 mod language_server;
 mod playground;
@@ -80,13 +82,14 @@ fn help_text() -> String {
         "USAGE:\n",
         "    qi new <name> [--template crm|cmdb|guardrail]  Create a new Qi project (never overwrites)\n",
         "    qi check [FILE.qi] [--json]  Analyze current project or standalone .qi file\n",
-        "    qi run [FILE.qi] [--bounded [--metrics] | --profile [--json] [--max-instructions N]]  Execute or profile project / .qi file\n",
+        "    qi run [FILE.qi] [--bounded [--metrics] | --profile|--trace [--json] [--max-instructions N]]  Execute, profile, or emit OTLP decision trace\n",
         "    qi eval EXPR           Evaluate a Qi expression or snippet immediately\n",
         "    qi repl                Launch interactive Qi terminal REPL (auto-attaches qi_std)\n",
         "    qi playground [--bind ADDR] [--file FILE.qi]  Launch local interactive Qi Web Playground\n",
         "    qi build [--out FILE]  Compile a verified artifact and source identity\n",
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
-        "    qi test [--filter SUBSTR] [--metrics] [--json]  Compile and run tests/*.qi entries\n",
+        "    qi test [--filter SUBSTR] [--metrics] [--coverage] [--json]  Compile and run tests/*.qi entries\n",
+        "    qi fuzz [FILE.qi] --function NAME [--iterations N] [--seed S] [--max-instructions M] [--save-corpus FILE] [--json]  Seeded boundary & adversarial fuzzer\n",
         "    qi replay --dataset FILE.jsonl [--golden FILE.jsonl] [--record] [--source FILE.qi] [--artifact FILE.lybc] [--project DIR] [--function NAME] [--max-instructions N] [--timeout-ms N] [--json]\n",
         "    qi bench [--dataset FILE.jsonl] [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--function NAME] [--iterations N] [--warmup N] [--save FILE.json] [--baseline FILE.json] [--max-instruction-regression-pct P] [--json]\n",
         "    qi cartridge keygen --private FILE --public FILE [--force] [--json]\n",
@@ -101,6 +104,9 @@ fn help_text() -> String {
         "    qi editor              Create .vscode/tasks.json for this project\n",
         "    qi lsp                 Run the stdio language server\n",
         "    qi dap                 Run the checked VM debug adapter\n",
+        "    qi spec --ai [--json] [--module NAME]  Print compact AI reference card (llms.txt)\n",
+        "    qi fix [FILE.qi] [--dry-run] [--json]  Auto-repair imports/typos/syntax and format\n",
+        "    qi mcp                 Run zero-unsafe stdio JSON-RPC 2.0 MCP server for coding agents\n",
         "    qi deps lock           Resolve local catalogs and install locked snapshots\n",
         "    qi deps update         Re-resolve dependency versions and replace qi.lock\n",
         "    qi deps bundle --out DIR  Create a portable offline dependency bundle\n",
@@ -145,6 +151,15 @@ fn main() -> ExitCode {
     if args.as_slice() == ["repl"] {
         return ExitCode::from(repl::run());
     }
+    if args.as_slice() == ["mcp"] {
+        return match ai_native::serve_mcp() {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", error.render());
+                ExitCode::from(error.exit_code())
+            }
+        };
+    }
     match dispatch(&args) {
         Ok(message) => {
             println!("{message}");
@@ -163,7 +178,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [] => Err(CliError::Usage("a command is required".into())),
         [flag] if flag == "--help" || flag == "-h" => Ok(help_text()),
         [flag] if flag == "--version" || flag == "-V" => Ok(format!(
-            "qi {} (shared lyi VM, latest artifact v{}, reads v10/v11/v12/v13/v{})",
+            "qi {} (shared lyi VM, latest artifact v{}, reads v10/v11/v12/v13/v14/v{})",
             env!("CARGO_PKG_VERSION"),
             lyi_build::LATEST_ARTIFACT_FORMAT_VERSION,
             lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
@@ -233,6 +248,10 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         }
         [command, action, rest @ ..] if command == "hub" => hub::dispatch(action, rest),
         [command, rest @ ..] if command == "playground" => playground::dispatch(rest),
+        [command, rest @ ..] if command == "spec" => ai_native::spec_command(rest),
+        [command, rest @ ..] if command == "fix" => ai_native::fix_command(rest),
+        [command, rest @ ..] if command == "fuzz" => fuzz::dispatch(rest),
+        [command] if command == "mcp" => ai_native::serve_mcp(),
         [command, action, rest @ ..] if command == "release" => {
             release::dispatch_release(action, rest)
         }
@@ -487,6 +506,7 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
     let mut bounded = false;
     let mut metrics = false;
     let mut profile = false;
+    let mut trace = false;
     let mut as_json = false;
     let mut max_instructions: Option<u64> = None;
     let mut i = 0;
@@ -511,6 +531,13 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
                     return Err(CliError::Usage("duplicate `--profile` flag".into()));
                 }
                 profile = true;
+                i += 1;
+            }
+            "--trace" => {
+                if trace {
+                    return Err(CliError::Usage("duplicate `--trace` flag".into()));
+                }
+                trace = true;
                 i += 1;
             }
             "--json" => {
@@ -557,6 +584,11 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
         }
     }
 
+    if profile && trace {
+        return Err(CliError::Usage(
+            "`--profile` and `--trace` cannot be combined; choose one".into(),
+        ));
+    }
     if profile {
         if metrics {
             return Err(CliError::Usage(
@@ -565,9 +597,18 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
         }
         return commands::run_profile(file, as_json, max_instructions);
     }
+    if trace {
+        if metrics {
+            return Err(CliError::Usage(
+                "`--trace` cannot be combined with `--metrics`; use `--trace --json`".into(),
+            ));
+        }
+        return commands::run_trace(file, as_json, max_instructions);
+    }
     if as_json || max_instructions.is_some() {
         return Err(CliError::Usage(
-            "`--json` and `--max-instructions` on `qi run` require `--profile`".into(),
+            "`--json` and `--max-instructions` on `qi run` require `--profile` or `--trace`"
+                .into(),
         ));
     }
     if metrics {
@@ -620,10 +661,9 @@ fn run_loaded_project(loaded: LoadedProject, mode: RunMode) -> Result<String, Cl
             ),
         })?;
     if bytecode.functions.iter().any(|function| {
-        function
-            .instructions
-            .iter()
-            .any(|instruction| instruction.requires_v14() || instruction.requires_v13())
+        function.instructions.iter().any(|instruction| {
+            instruction.requires_v15() || instruction.requires_v14() || instruction.requires_v13()
+        })
     }) {
         return run_aggregate_project(&analyzed);
     }

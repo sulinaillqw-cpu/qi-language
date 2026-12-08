@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>dev.qi</groupId>
   <artifactId>qi-runtime</artifactId>
-  <version>0.8.0</version>
+  <version>1.0.0</version>
   <packaging>jar</packaging>
   <name>Qi Runtime Java JNI SDK</name>
   <description>Deterministic sandboxed Qi business rule engine JNI SDK for Java 8+ over qi_runtime_jni.</description>

@@ -10,11 +10,18 @@
 //! the VM instruction boundary as a documented effect.
 
 mod crypto;
+mod fast_text_codec;
 mod float;
 pub use crypto::{
     constant_time_eq_checked, crypto_constant_time_eq, crypto_hmac_sha256, crypto_sha256,
     digest_to_hex, hmac_sha256_bytes_checked, sha256_bytes_checked, Sha256State,
     SHA256_BLOCK_BYTES, SHA256_BLOCK_WORK,
+};
+pub use fast_text_codec::{
+    codec_base64url_decode_checked, codec_base64url_encode_checked, codec_hex_to_base64url_checked,
+    string_index_of_checked, string_slice_chars_checked, CODEC_BASE64URL_DECODE_NAME,
+    CODEC_BASE64URL_ENCODE_NAME, CODEC_HEX_TO_BASE64URL_NAME, FAST_OP_CHUNK_BYTES,
+    FAST_OP_CHUNK_WORK, STRING_INDEX_OF_NAME, STRING_SLICE_CHARS_NAME,
 };
 pub use float::{
     float_from_string, float_to_int, float_to_string, int_to_float, FiniteFloat, FloatError,
@@ -104,6 +111,9 @@ pub fn path_is_absolute(value: &str) -> bool {
 /// This is a character count, not a byte count: `"涟漪"` is 2. No
 /// normalization or host interaction is performed.
 pub fn string_length(value: &str) -> usize {
+    if value.is_ascii() {
+        return value.len();
+    }
     value.chars().count()
 }
 
@@ -113,6 +123,13 @@ pub fn string_length(value: &str) -> usize {
 /// character position, not byte offset, so multi-byte characters stay
 /// addressable. No normalization or host interaction is performed.
 pub fn string_char_at(value: &str, index: usize) -> Option<u32> {
+    let bytes = value.as_bytes();
+    if index >= bytes.len() {
+        return None;
+    }
+    if bytes[..=index].is_ascii() {
+        return Some(bytes[index] as u32);
+    }
     value.chars().nth(index).map(|character| character as u32)
 }
 

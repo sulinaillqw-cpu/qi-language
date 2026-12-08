@@ -409,10 +409,30 @@ impl Resolver<'_> {
                     })
                 });
             let (target_ns, sym) = found.ok_or_else(|| {
+                let suggestion = self
+                    .imports
+                    .get(prefix)
+                    .map(|idx| &self.namespaces[*idx])
+                    .and_then(|ns| {
+                        let candidates = ns.symbols.iter().filter_map(|(k, v)| {
+                            if (!v.is_private || ns.name == self.namespace.name)
+                                && (!require_type || v.is_type)
+                            {
+                                Some(k.as_str())
+                            } else {
+                                None
+                            }
+                        });
+                        super::suggest_closest(member, candidates)
+                    });
+                let suffix = match suggestion {
+                    Some(best) => format!("; did you mean `{prefix}.{best}`?"),
+                    None => String::new(),
+                };
                 semantic(
                     "QI4304",
                     format!(
-                        "namespace member `{name}` is unavailable; import its module and check the member name"
+                        "namespace member `{name}` is unavailable; import its module and check the member name{suffix}"
                     ),
                     span,
                 )
@@ -438,7 +458,10 @@ impl Resolver<'_> {
             self.record_name(name, canonical, span);
             *name = canonical.clone();
             return Ok(());
-        } else if is_reserved_name(name) || is_scalar_type_name(name) {
+        } else if is_reserved_name(name)
+            || is_scalar_type_name(name)
+            || matches!(name.as_str(), "Option" | "Result")
+        {
             return Ok(());
         } else {
             return Err(semantic(
@@ -736,7 +759,9 @@ impl Resolver<'_> {
                 }
                 self.expression(value, depth + 1)?;
             }
-            ExprKind::Unary { expr, .. } => self.expression(expr, depth + 1)?,
+            ExprKind::Unary { expr, .. } | ExprKind::Try { expr } => {
+                self.expression(expr, depth + 1)?
+            }
             ExprKind::Binary { left, right, .. } => {
                 self.expression(left, depth + 1)?;
                 self.expression(right, depth + 1)?;

@@ -439,7 +439,11 @@ fn break_and_continue_cannot_escape_a_loop() {
 
 #[test]
 fn returns_require_a_value_consistent_with_all_reachable_paths() {
-    rejected("fun main() { return }\n", "QI4107", "bare");
+    rejected("fun bad() -> Int { return }\nfun main() {}\n", "QI4107", "bare");
+    let _ = accepted(&[(
+        "src/main.qi",
+        "fun main() {\n    if true { return }\n    println(\"unreachable\")\n}\n",
+    )]);
     rejected(
         "fun choose(flag: Bool) -> Int {\n    if flag { return 1 }\n}\nfun main() {}\n",
         "QI4108",

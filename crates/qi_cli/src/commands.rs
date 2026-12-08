@@ -1,15 +1,18 @@
 //! Source-oriented testing, editor diagnostics and instruction inspection.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+use lyi_bytecode::Instruction;
 use lyi_diagnostics::{Diagnostic, SourceId, SourceMap};
 use lyi_vm::{
     run_checked_function_with_observer, DebugAction, DebugState, ExecutionObserver, ListPolicy,
 };
 use qi_frontend::{analyze_with_source_function_count, lexer, parser, QiSourceFile};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::{artifact, project, CliError, LoadedProject};
 
@@ -347,26 +350,527 @@ pub(crate) fn run_profile(
     }
 }
 
+struct TraceSpanRecord {
+    span_id: String,
+    parent_span_id: Option<String>,
+    name: String,
+    depth: usize,
+    start_instruction: u64,
+    end_instruction: u64,
+    self_instructions: u64,
+    source_file: Option<String>,
+    line: Option<usize>,
+}
+
+struct OpenTraceSpan {
+    record_index: usize,
+    function_index: usize,
+}
+
+struct TraceObserver<'a> {
+    fn_names: Vec<String>,
+    map: &'a SourceMap,
+    spans: Vec<TraceSpanRecord>,
+    stack: Vec<OpenTraceSpan>,
+    instruction_seq: u64,
+    next_span_seq: u64,
+    total_calls: u64,
+    truncated_spans: u64,
+}
+
+const MAX_TRACE_SPANS: usize = 256;
+
+impl<'a> TraceObserver<'a> {
+    fn new(fn_names: Vec<String>, map: &'a SourceMap) -> Self {
+        Self {
+            fn_names,
+            map,
+            spans: Vec::new(),
+            stack: Vec::new(),
+            instruction_seq: 0,
+            next_span_seq: 1,
+            total_calls: 0,
+            truncated_spans: 0,
+        }
+    }
+
+    fn finish_open(&mut self) {
+        while let Some(open) = self.stack.pop() {
+            if let Some(rec) = self.spans.get_mut(open.record_index) {
+                rec.end_instruction = self.instruction_seq;
+            }
+        }
+    }
+}
+
+impl ExecutionObserver for TraceObserver<'_> {
+    fn before_instruction(&mut self, state: &DebugState<'_>) -> DebugAction {
+        let depth = state.frames.len();
+        if depth == 0 {
+            return DebugAction::Continue;
+        }
+        // Close any spans that returned since the last instruction.
+        while self.stack.len() > depth {
+            if let Some(open) = self.stack.pop() {
+                if let Some(rec) = self.spans.get_mut(open.record_index) {
+                    rec.end_instruction = self.instruction_seq;
+                }
+            }
+        }
+        // Detect tail-replacement at the same depth if function identity changed.
+        if let Some(top_open) = self.stack.last() {
+            let cur_fn = state.frames[depth - 1].function.index();
+            if top_open.function_index != cur_fn {
+                if let Some(open) = self.stack.pop() {
+                    if let Some(rec) = self.spans.get_mut(open.record_index) {
+                        rec.end_instruction = self.instruction_seq;
+                    }
+                }
+            }
+        }
+        // Push newly entered frames.
+        while self.stack.len() < depth {
+            let level = self.stack.len();
+            let frame = &state.frames[level];
+            let fn_idx = frame.function.index();
+            let name = self
+                .fn_names
+                .get(fn_idx)
+                .cloned()
+                .unwrap_or_else(|| format!("fn_{fn_idx}"));
+            let parent_span_id = self
+                .stack
+                .last()
+                .and_then(|p| self.spans.get(p.record_index))
+                .map(|r| r.span_id.clone());
+            self.total_calls += 1;
+            if self.spans.len() < MAX_TRACE_SPANS {
+                let span_id = format!("{:016x}", self.next_span_seq);
+                self.next_span_seq += 1;
+                let (source_file, line) = if level + 1 == depth {
+                    (
+                        self.map
+                            .source(state.span.source_id())
+                            .map(|s| s.name().to_owned()),
+                        self.map.span_start(state.span).map(|p| p.line),
+                    )
+                } else {
+                    (None, None)
+                };
+                let rec_idx = self.spans.len();
+                self.spans.push(TraceSpanRecord {
+                    span_id,
+                    parent_span_id,
+                    name,
+                    depth: level,
+                    start_instruction: self.instruction_seq,
+                    end_instruction: self.instruction_seq,
+                    self_instructions: 0,
+                    source_file,
+                    line,
+                });
+                self.stack.push(OpenTraceSpan {
+                    record_index: rec_idx,
+                    function_index: fn_idx,
+                });
+            } else {
+                self.truncated_spans += 1;
+                self.stack.push(OpenTraceSpan {
+                    record_index: usize::MAX,
+                    function_index: fn_idx,
+                });
+            }
+        }
+        self.instruction_seq += 1;
+        if let Some(top) = self.stack.last() {
+            if let Some(rec) = self.spans.get_mut(top.record_index) {
+                rec.self_instructions += 1;
+                rec.end_instruction = self.instruction_seq;
+            }
+        }
+        DebugAction::Continue
+    }
+}
+
+/// `qi run [FILE.qi] --trace [--json] [--max-instructions N]`
+/// Emits a deterministic call-tree Decision Trace + OpenTelemetry OTLP-compatible span JSON.
+pub(crate) fn run_trace(
+    file: Option<&Path>,
+    as_json: bool,
+    max_instructions: Option<u64>,
+) -> Result<String, CliError> {
+    let loaded = match file {
+        Some(path) => crate::load_single_file(path)?,
+        None => crate::load_current_project()?,
+    };
+    let mut hasher = Sha256::new();
+    for s in &loaded.sources {
+        hasher.update(s.file.name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(s.file.text.as_bytes());
+        hasher.update(b"\0");
+    }
+    let source_sha256 = format!("{:x}", hasher.finalize());
+
+    let analyzed = crate::analyze_loaded_project(loaded)?;
+    let prepared = artifact::prepare(&analyzed)?;
+    let mut limits = crate::checked_limits();
+    if let Some(max_instr) = max_instructions {
+        limits.execution.max_instructions = max_instr;
+        limits.execution.deadline = None;
+    }
+    let has_lists = prepared
+        .program()
+        .schema()
+        .is_some_and(|schema| schema.list_type_count() > 0);
+    let policy = ListPolicy {
+        max_list_elements: 100_000,
+        max_array_request_bytes: 67_108_864,
+        checkpoint_batch_elements: 256,
+    };
+    let fn_names: Vec<String> = prepared
+        .program()
+        .functions
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    let mut observer = TraceObserver::new(fn_names, &analyzed.map);
+    let started = Instant::now();
+    let result = run_checked_function_with_observer(
+        &prepared,
+        prepared.program().entry,
+        &[],
+        &limits,
+        if has_lists { Some(&policy) } else { None },
+        &mut observer,
+    );
+    observer.finish_open();
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let (outcome, stdout, error_text, total_instructions) = match &result {
+        Ok(exec) => (
+            "ok",
+            exec.stdout.as_str(),
+            None,
+            observer
+                .instruction_seq
+                .max(exec.execution_usage.instructions),
+        ),
+        Err(err) => (
+            "runtime_error",
+            "",
+            Some(crate::checked_error(&analyzed.map, err).render()),
+            observer
+                .instruction_seq
+                .max(err.execution_usage.instructions),
+        ),
+    };
+    let trace_id = source_sha256[..32].to_owned();
+
+    if as_json {
+        let otlp_spans: Vec<Value> = observer
+            .spans
+            .iter()
+            .map(|s| {
+                let incl = s.end_instruction.saturating_sub(s.start_instruction);
+                let mut attrs = vec![
+                    json!({"key": "qi.instructions.inclusive", "value": {"intValue": incl.to_string()}}),
+                    json!({"key": "qi.instructions.self", "value": {"intValue": s.self_instructions.to_string()}}),
+                    json!({"key": "qi.call.depth", "value": {"intValue": s.depth.to_string()}}),
+                ];
+                if let Some(src) = &s.source_file {
+                    attrs.push(json!({"key": "code.filepath", "value": {"stringValue": src}}));
+                }
+                if let Some(ln) = s.line {
+                    attrs.push(json!({"key": "code.lineno", "value": {"intValue": ln.to_string()}}));
+                }
+                json!({
+                    "traceId": trace_id,
+                    "spanId": s.span_id,
+                    "parentSpanId": s.parent_span_id.clone().unwrap_or_default(),
+                    "name": s.name,
+                    "kind": "SPAN_KIND_INTERNAL",
+                    "startInstruction": s.start_instruction,
+                    "endInstruction": s.end_instruction,
+                    "attributes": attrs,
+                })
+            })
+            .collect();
+        let record = json!({
+            "trace_format_version": 1,
+            "trace_id": trace_id,
+            "source_sha256": source_sha256,
+            "outcome": outcome,
+            "stdout": stdout,
+            "error": error_text,
+            "elapsed_ms": (elapsed_ms * 100.0).round() / 100.0,
+            "total_instructions": total_instructions,
+            "total_calls": observer.total_calls,
+            "truncated_spans": observer.truncated_spans,
+            "resourceSpans": [{
+                "resource": {
+                    "attributes": [
+                        {"key": "service.name", "value": {"stringValue": "qi-runtime"}},
+                        {"key": "qi.version", "value": {"stringValue": env!("CARGO_PKG_VERSION")}},
+                        {"key": "qi.source.sha256", "value": {"stringValue": source_sha256}},
+                    ]
+                },
+                "scopeSpans": [{
+                    "scope": {"name": "qi.decision_trace", "version": env!("CARGO_PKG_VERSION")},
+                    "spans": otlp_spans,
+                }]
+            }],
+        })
+        .to_string();
+        return if result.is_ok() {
+            Ok(record)
+        } else {
+            Err(CliError::Runtime { rendered: record })
+        };
+    }
+
+    let mut lines = Vec::new();
+    if !stdout.is_empty() {
+        lines.push(stdout.trim_end_matches(&['\r', '\n'][..]).to_owned());
+        lines.push(String::new());
+    }
+    lines.push(format!("=== Qi Decision Trace (trace_id={trace_id}) ==="));
+    lines.push(format!(
+        "Outcome: {outcome} | Total instructions: {total_instructions} | Calls: {} | Elapsed: {elapsed_ms:.2} ms",
+        observer.total_calls
+    ));
+    for s in &observer.spans {
+        let indent = "  ".repeat(s.depth);
+        let incl = s.end_instruction.saturating_sub(s.start_instruction);
+        let loc = match (&s.source_file, s.line) {
+            (Some(f), Some(l)) => format!(" ({f}:{l})"),
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "{indent}[{}] {}  incl={} self={}{}",
+            s.span_id, s.name, incl, s.self_instructions, loc
+        ));
+    }
+    if observer.truncated_spans > 0 {
+        lines.push(format!("... ({} additional spans truncated)", observer.truncated_spans));
+    }
+    if let Some(err) = error_text {
+        lines.push(String::new());
+        lines.push(err);
+        Err(CliError::Runtime {
+            rendered: lines.join("\n"),
+        })
+    } else {
+        Ok(lines.join("\n"))
+    }
+}
+
+struct CoverageAccumulator {
+    coverable_lines: BTreeMap<String, BTreeSet<usize>>,
+    covered_lines: BTreeMap<String, BTreeSet<usize>>,
+    /// Key: (file_name, line, branch_ordinal_in_fn) -> (true_branch_hit, false_branch_hit)
+    branches: BTreeMap<(String, usize, usize), (bool, bool)>,
+}
+
+impl CoverageAccumulator {
+    fn new() -> Self {
+        Self {
+            coverable_lines: BTreeMap::new(),
+            covered_lines: BTreeMap::new(),
+            branches: BTreeMap::new(),
+        }
+    }
+
+    fn summary_json(&self) -> Value {
+        let mut total_lines = 0usize;
+        let mut hit_lines = 0usize;
+        let mut total_branches = 0usize;
+        let mut hit_branches = 0usize;
+        let mut files_json = Vec::new();
+
+        for (file, lines) in &self.coverable_lines {
+            let covered = self.covered_lines.get(file);
+            let f_total = lines.len();
+            let f_hit = lines
+                .iter()
+                .filter(|l| covered.is_some_and(|set| set.contains(l)))
+                .count();
+            let uncovered: Vec<usize> = lines
+                .iter()
+                .copied()
+                .filter(|l| !covered.is_some_and(|set| set.contains(l)))
+                .collect();
+            let mut b_total = 0usize;
+            let mut b_hit = 0usize;
+            for ((bf, _, _), &(t_hit, f_h)) in &self.branches {
+                if bf == file {
+                    b_total += 2;
+                    if t_hit {
+                        b_hit += 1;
+                    }
+                    if f_h {
+                        b_hit += 1;
+                    }
+                }
+            }
+            total_lines += f_total;
+            hit_lines += f_hit;
+            total_branches += b_total;
+            hit_branches += b_hit;
+            let line_pct = if f_total > 0 {
+                ((f_hit as f64 / f_total as f64) * 10000.0).round() / 100.0
+            } else {
+                100.0
+            };
+            let branch_pct = if b_total > 0 {
+                ((b_hit as f64 / b_total as f64) * 10000.0).round() / 100.0
+            } else {
+                100.0
+            };
+            files_json.push(json!({
+                "file": file,
+                "total_lines": f_total,
+                "covered_lines": f_hit,
+                "line_coverage_pct": line_pct,
+                "total_branches": b_total,
+                "covered_branches": b_hit,
+                "branch_coverage_pct": branch_pct,
+                "uncovered_lines": uncovered,
+            }));
+        }
+
+        let overall_line_pct = if total_lines > 0 {
+            ((hit_lines as f64 / total_lines as f64) * 10000.0).round() / 100.0
+        } else {
+            100.0
+        };
+        let overall_branch_pct = if total_branches > 0 {
+            ((hit_branches as f64 / total_branches as f64) * 10000.0).round() / 100.0
+        } else {
+            100.0
+        };
+        json!({
+            "total_lines": total_lines,
+            "covered_lines": hit_lines,
+            "line_coverage_pct": overall_line_pct,
+            "total_branches": total_branches,
+            "covered_branches": hit_branches,
+            "branch_coverage_pct": overall_branch_pct,
+            "files": files_json,
+        })
+    }
+
+    fn format_table(&self) -> String {
+        let summary = self.summary_json();
+        let mut lines = vec![
+            String::new(),
+            "=== Qi Deterministic Coverage Report ===".to_owned(),
+            format!(
+                "{:<36} {:>10} {:>8} {:>10} {:>9}  UNCOVERED LINES",
+                "FILE", "LINES", "LINE %", "BRANCHES", "BRANCH %"
+            ),
+            "-".repeat(92),
+        ];
+        if let Some(files) = summary["files"].as_array() {
+            for f in files {
+                let name = f["file"].as_str().unwrap_or("");
+                let l_cov = f["covered_lines"].as_u64().unwrap_or(0);
+                let l_tot = f["total_lines"].as_u64().unwrap_or(0);
+                let l_pct = f["line_coverage_pct"].as_f64().unwrap_or(100.0);
+                let b_cov = f["covered_branches"].as_u64().unwrap_or(0);
+                let b_tot = f["total_branches"].as_u64().unwrap_or(0);
+                let b_pct = f["branch_coverage_pct"].as_f64().unwrap_or(100.0);
+                let uncov: Vec<String> = f["uncovered_lines"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .take(10)
+                            .filter_map(|v| v.as_u64().map(|n| n.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let uncov_str = if uncov.is_empty() {
+                    "-".to_owned()
+                } else {
+                    uncov.join(", ")
+                };
+                lines.push(format!(
+                    "{name:<36} {:>10} {:>7.1}% {:>10} {:>8.1}%  {uncov_str}",
+                    format!("{l_cov}/{l_tot}"),
+                    l_pct,
+                    format!("{b_cov}/{b_tot}"),
+                    b_pct,
+                ));
+            }
+        }
+        lines.push("-".repeat(92));
+        lines.push(format!(
+            "TOTAL: lines {}/{} ({:.1}%), branches {}/{} ({:.1}%)",
+            summary["covered_lines"].as_u64().unwrap_or(0),
+            summary["total_lines"].as_u64().unwrap_or(0),
+            summary["line_coverage_pct"].as_f64().unwrap_or(100.0),
+            summary["covered_branches"].as_u64().unwrap_or(0),
+            summary["total_branches"].as_u64().unwrap_or(0),
+            summary["branch_coverage_pct"].as_f64().unwrap_or(100.0),
+        ));
+        lines.join("\n")
+    }
+}
+
+struct CoverageObserver<'a> {
+    map: &'a SourceMap,
+    acc: &'a mut CoverageAccumulator,
+    /// Maps (fn_idx, pc) of JumpIfFalse -> (file, line, branch_ordinal)
+    branch_sites: BTreeMap<(usize, usize), (String, usize, usize)>,
+    pending_branch: Option<(usize, usize, usize, (String, usize, usize))>,
+}
+
+impl ExecutionObserver for CoverageObserver<'_> {
+    fn before_instruction(&mut self, state: &DebugState<'_>) -> DebugAction {
+        let depth = state.frames.len();
+        if depth == 0 {
+            return DebugAction::Continue;
+        }
+        let top = &state.frames[depth - 1];
+        let fn_idx = top.function.index();
+        let pc = top.pc;
+
+        // Resolve outcome of previous JumpIfFalse in the same frame.
+        if let Some((prev_depth, prev_fn, prev_pc, key)) = self.pending_branch.take() {
+            if prev_depth == depth && prev_fn == fn_idx {
+                let entry = self.acc.branches.entry(key).or_insert((false, false));
+                if pc == prev_pc + 1 {
+                    entry.0 = true; // condition was true (fallthrough)
+                } else {
+                    entry.1 = true; // condition was false (jumped)
+                }
+            }
+        }
+
+        if let (Some(src), Some(pos)) = (
+            self.map.source(state.span.source_id()),
+            self.map.span_start(state.span),
+        ) {
+            let name = src.name();
+            if name.starts_with("src/") && !name.starts_with("src/__qi_test_") {
+                self.acc
+                    .covered_lines
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(pos.line);
+            }
+        }
+        if let Some(key) = self.branch_sites.get(&(fn_idx, pc)) {
+            self.pending_branch = Some((depth, fn_idx, pc, key.clone()));
+        }
+        DebugAction::Continue
+    }
+}
+
 fn diagnostics_json(map: &SourceMap, diagnostics: &[Diagnostic]) -> Value {
     let diagnostics: Vec<_> = diagnostics
         .iter()
-        .map(|diagnostic| {
-            let labels: Vec<_> = diagnostic
-                .labels()
-                .iter()
-                .map(|label| {
-                    let span = label.span();
-                    let position = map.span_start(span);
-                    json!({"path": map.source(span.source_id()).map(|source| source.name()),
-                "start_byte": span.start(), "end_byte": span.end(),
-                "line": position.map(|position| position.line),
-                "column": position.map(|position| position.column), "message": label.message(),
-                "style": format!("{:?}", label.style()).to_lowercase()})
-                })
-                .collect();
-            json!({"severity": diagnostic.severity().as_str(), "code": diagnostic.code(),
-            "message": diagnostic.message(), "labels": labels, "notes": diagnostic.notes()})
-        })
+        .map(|diagnostic| crate::ai_native::diagnostic_entry_json(map, diagnostic))
         .collect();
     json!({"diagnostic_format_version": 1, "ok": diagnostics.is_empty(), "diagnostics": diagnostics})
 }
@@ -434,6 +938,7 @@ fn without_main(file: &QiSourceFile, id: SourceId) -> Result<QiSourceFile, CliEr
 pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError> {
     let mut filter: Option<String> = None;
     let mut show_metrics = false;
+    let mut show_coverage = false;
     let mut as_json = false;
     let mut max_instructions: Option<u64> = None;
     let mut i = 0;
@@ -444,6 +949,13 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                     return Err(CliError::Usage("duplicate `--metrics` flag".into()));
                 }
                 show_metrics = true;
+                i += 1;
+            }
+            "--coverage" => {
+                if show_coverage {
+                    return Err(CliError::Usage("duplicate `--coverage` flag".into()));
+                }
+                show_coverage = true;
                 i += 1;
             }
             "--json" => {
@@ -580,6 +1092,7 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
     let mut failed = 0usize;
     let mut total_instructions = 0u64;
     let mut total_elapsed_ms = 0.0f64;
+    let mut coverage = CoverageAccumulator::new();
 
     for (index, path) in paths.iter().enumerate() {
         let relative = path
@@ -628,7 +1141,60 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
             limits.execution.max_instructions = max_instructions.unwrap_or(1_000_000);
             limits.execution.deadline =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(5_000));
-            match crate::execute_checked(&prepared, &limits) {
+            let exec_res = if show_coverage {
+                let mut branch_sites = BTreeMap::new();
+                for (fn_idx, func) in prepared.program().functions.iter().enumerate() {
+                    let mut branch_ord = 0usize;
+                    for (pc, instr) in func.instructions.iter().enumerate() {
+                        let span = instr.span();
+                        if let (Some(src), Some(pos)) = (
+                            analyzed.map.source(span.source_id()),
+                            analyzed.map.span_start(span),
+                        ) {
+                            let name = src.name();
+                            if name.starts_with("src/") && !name.starts_with("src/__qi_test_") {
+                                coverage
+                                    .coverable_lines
+                                    .entry(name.to_owned())
+                                    .or_default()
+                                    .insert(pos.line);
+                                if matches!(instr, Instruction::JumpIfFalse { .. }) {
+                                    let key = (name.to_owned(), pos.line, branch_ord);
+                                    branch_ord += 1;
+                                    coverage.branches.entry(key.clone()).or_insert((false, false));
+                                    branch_sites.insert((fn_idx, pc), key);
+                                }
+                            }
+                        }
+                    }
+                }
+                let has_lists = prepared
+                    .program()
+                    .schema()
+                    .is_some_and(|schema| schema.list_type_count() > 0);
+                let policy = ListPolicy {
+                    max_list_elements: 100_000,
+                    max_array_request_bytes: 67_108_864,
+                    checkpoint_batch_elements: 256,
+                };
+                let mut obs = CoverageObserver {
+                    map: &analyzed.map,
+                    acc: &mut coverage,
+                    branch_sites,
+                    pending_branch: None,
+                };
+                run_checked_function_with_observer(
+                    &prepared,
+                    prepared.program().entry,
+                    &[],
+                    &limits,
+                    if has_lists { Some(&policy) } else { None },
+                    &mut obs,
+                )
+            } else {
+                crate::execute_checked(&prepared, &limits)
+            };
+            match exec_res {
                 Ok(execution) => Ok((
                     execution.stdout,
                     execution.execution_usage.instructions,
@@ -697,7 +1263,7 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
 
     let passed = paths.len() - failed;
     if as_json {
-        let payload = json!({
+        let mut payload = json!({
             "test_format_version": 1,
             "ok": failed == 0,
             "filter": filter,
@@ -706,12 +1272,15 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
             "total_instructions": total_instructions,
             "total_elapsed_ms": (total_elapsed_ms * 100.0).round() / 100.0,
             "tests": json_cases,
-        })
-        .to_string();
+        });
+        if show_coverage {
+            payload["coverage"] = coverage.summary_json();
+        }
+        let rendered = payload.to_string();
         return if failed != 0 {
-            Err(CliError::Diagnostics { rendered: payload })
+            Err(CliError::Diagnostics { rendered })
         } else {
-            Ok(payload)
+            Ok(rendered)
         };
     }
 
@@ -721,6 +1290,9 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
         ));
     } else {
         report.push(format!("Qi tests: {passed} passed, {failed} failed"));
+    }
+    if show_coverage {
+        report.push(coverage.format_table());
     }
     let rendered = report.join("\n");
     if failed != 0 {
@@ -829,12 +1401,13 @@ pub(crate) fn explain(code: &str) -> Result<String, CliError> {
         "QI4103" => "A condition must have type Bool. Produce a Bool expression at the highlighted location.",
         "QI4104" => "A parameter, local or pattern binding is duplicated. Use distinct names within its scope.",
         "QI4106" => "An expression statement produces a value. Store it in a let binding or pass it to another call.",
-        "QI4107" => "A bare return is unavailable. A Unit function ends by reaching its closing brace.",
+        "QI4107" => "A bare return is only valid in a Unit-returning function; value-returning functions must return an expression.",
         "QI4108" => "A value-returning function can finish without returning a value. Return on every reachable path.",
         "QI4109" => "Recursive return-type inference needs an explicit return annotation.",
         "QI4110" => "A parameter or match pattern binding is immutable. Introduce a let binding for mutable local state.",
         "QI4111" => "A loop-control statement appears outside a loop.",
         "QI4112" => "A for statement reached an internal compiler stage without desugaring. Report this compiler diagnostic with its source.",
+        "QI4115" => "Postfix `?` requires an Option or Result operand and a compatible Option/Result return type on the enclosing function.",
         "QI4201" => "An operator cannot accept these operand types. Check Bool logic, numeric operations and same-type equality operands.",
         "QI4202" => "A Float literal is not finite. Use a finite floating-point value in the supported range.",
         "QI4301" => "An imported module is unavailable. Check the source path and local dependency manifest.",

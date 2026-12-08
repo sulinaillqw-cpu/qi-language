@@ -1,0 +1,18 @@
+[package]
+name = "qi_wasm"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Zero-install WebAssembly compiler and deterministic checked VM for the Qi Browser Playground"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qi_frontend = { path = "../qi_frontend" }
+lyi_bytecode = { path = "../../../lianyi编程语言/crates/lyi_bytecode" }
+lyi_diagnostics = { path = "../../../lianyi编程语言/crates/lyi_diagnostics" }
+lyi_hir = { path = "../../../lianyi编程语言/crates/lyi_hir" }
+lyi_vm = { path = "../../../lianyi编程语言/crates/lyi_vm" }
+serde_json = "1.0"

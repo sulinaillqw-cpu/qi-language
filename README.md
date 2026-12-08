@@ -1,4 +1,6 @@
-# Qi（鳍）
+# Qi（鳍） v1.0
+
+> [English README](README_EN.md) · [AI 速查卡 (`llms.txt`)](llms.txt) · [在线 WASM Playground](https://sulinaillqw-cpu.github.io/qi-language/) · [3 分钟零环境上手](docs/QUICKSTART.md) · [最新版本下载](https://github.com/sulinaillqw-cpu/qi-language/releases/latest)
 
 **Qi（鳍）** 是一门面向软件宿主与 AI Agent 的**确定性安全沙箱业务规则与策略引擎语言（Deterministic Sandboxed Policy & Business Cartridge Engine）**。
 
@@ -70,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/sulinaillqw-cpu/qi-language/master/
 
 | 能力模块 | 包内对应位置 | 具体作用与适用场景 |
 | --- | --- | --- |
-| **零依赖单文件 `qi` 工具链** | `bin/qi` / `bin/qi.exe` | 单文件 `check`/`run`/`fmt`、`qi eval`、`qi repl` 交互会话、`qi run --profile` 函数级指令热点剖析、`qi bench` 确定性指令回归基准、`qi playground`（含 Shadow 双跑 Diff 与热点可视化）、`qi test --filter/--metrics/--json/--max-instructions`、`qi replay`、`qi cartridge` Ed25519 签名/验签、`qi hub serve` 多租户控制面（含实时审计与在线调用沙盒）、`qi lsp`（支持基于语义类型表的结构体/循环/`match` 绑定字段补全、`///` 文档 Hover/补全、`Inlay Hints` 类型内联提示、`priv` 成员隐藏、以及 `did you mean` 与标准库自动导入 Quick Fix 一键修复）/`qi dap` |
+| **零依赖单文件 `qi` 工具链** | `bin/qi` / `bin/qi.exe` | 单文件 `check`/`run`/`fmt`（词法等价校验+空格规范化格式化器）、`qi eval`、`qi repl`、`qi run --profile` 热点剖析、`qi run --trace [--json]` 决策调用树与 OpenTelemetry OTLP Span 导出、`qi test --filter/--metrics/--coverage/--json/--max-instructions` 确定性行/分支覆盖率、`qi fuzz` 确定性边界/对抗模糊测试、`qi spec --ai`（内嵌 `llms.txt`）、`qi fix` 自动修复导入/拼写/语法、`qi mcp` 原生零 `unsafe` 编程智能体 MCP Server（6 工具内存热缓存）、`qi bench`、`qi playground`、`qi replay`、`qi cartridge`、`qi hub serve`、`qi lsp`（Semantic Tokens 语义高亮 + Inlay Hints + 语义字段补全 + Quick Fix + 大工程无卡顿重命名）/`qi dap` |
 | **内置标准库 `qi_std`** | 已内嵌于 `qi` 与 `libraries/qi_std/` | `decimal`（受检定点数，5 种舍入）、`pattern`（Thompson NFA 线性防 ReDoS 正则，支持 `(?i)`/`(?:...)`）、`json`（有界 RFC 8259 解析、拒收重复键、点路径提取与安全构造 Builder API）、`codec`（RFC 3629 UTF-8 / RFC 4648 Hex / Base64 / Base64URL / RFC 3986 URL 编解码）、`hash`（零 `unsafe` NIST FIPS 180-4 SHA-256、RFC 2104 HMAC-SHA256、固定时间 `constant_time_eq` 与 FNV-1a 32-bit 分片哈希；在共享字节码 v14 下由受检 VM 原生原语与位运算微秒级加速，按 64 字节块精确计量工作量并支持取消/超时）、`jwt`（零 `unsafe` RFC 7519 JWT 解析、强制 `alg=="HS256"` 验签/签发与 `exp`/`nbf` 校验，可在默认 10 万指令 `--bounded` 内直接完成）、`net`（URL/IPv4/CIDR/混淆 IP SSRF 防护）、`datetime`（纯逻辑 UTC/工作日/变更窗）、`text`（含 `split`/`replace_all`/`pad_left`/`pad_right`/`lines`）、`list`（含闭包 `map`/`filter`/`any`/`all`/`fold`/`flat_map`/`take_while`/`drop_while`/`slice`/`count_where`/`dedup`/`sort_int`/`sort_string`） |
 | **开箱即用 AI 安全策略包** | `policies/` | 6 大安全域总策略包（SQL / SSRF / DLP / Shell / Finance / CMDB，26 条黄金用例）+ 4 个可独立组合的模块化策略包（`policies/packs/`） |
 | **多语言原生 SDK** | `sdk/`、`native/`、独立 `.whl` / `.tgz` | Python (`ctypes` + `QiToolGuard` + 免 Rust 预编译 `.whl`)、Node.js/TS (`N-API` + `qi-mcp-guardrail` 预编译 `.tgz`)、Go (`cgo` 高并发网关)、C#/.NET 9 (`P/Invoke`)、Java (`JNI`) |
@@ -88,7 +90,7 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
           lyi_hir::TypedProgram（共享 Typed IR）
                 │
                 ▼
-          lyi_bytecode::VerifiedProgram（v10–v14 受检字节码）
+          lyi_bytecode::VerifiedProgram（v10–v15 受检字节码）
                 │
                 ▼
           lyi_vm（受检虚拟机：内联标量 / 32路持久化分块 List / 扁平调用栈 / 协作额度控制）
@@ -102,7 +104,7 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
      Release)                                                      Win  And Apple
 ```
 
-- **现代强类型语法**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`，支持受检 `%`/`%=`、受检 64 位位运算 `&`/`|`/`^`/`<<`/`>>`/`~` 及复合位赋值 `&=`/`|=`/`^=`/`<<=`/`>>=`、十六进制 `0xFF` / 二进制 `0b1010` / 八进制 `0o755` 与下划线分隔 `1_000_000`）、`Float`（有限 `f64`，支持 `3.141_592`）、`Bool`、`String`（UTF-8 Unicode scalar、原始字符串 `r"..."`/`r#"..."#`、安全插值 `f"hello {name}"`）、`Unit`、名义 `struct`/`enum`、结构体展开更新 `User(role: "admin", ..u)`、值表达式 `if` / `if let`（`let x = if cond { a } else { b }`）与穷尽 `match` 语句/表达式（支持 `enum` 与 `Int`/`String`/`Bool` 标量字面量模式、`A | B =>` 多模式合并、`Pat if cond =>` 守卫条件与单行表达式分支）、不可变结构共享 `List<T>` 与 `Map<K, V>`、字面量 `[a, b, c]` / `Map { k: v }`、列表下标 `xs[i]`、`for item in list` 直接遍历、复合赋值 `+=`/`-=`/`*=`/`/=`/`%=`、`module`/`import` 与 `pub`/`priv` 模块可见性封装、泛型单态化、一等函数值与按值捕获闭包、`///` 文档注释、编译器拼写纠错提示（`did you mean`）与 LSP Quick Fix / Inlay Hints。
+- **现代强类型语法**（[语言参考](docs/language-reference/REFERENCE.md)）：`Int`（受检 `i64`，支持 `%`/`%=`、受检 64 位位运算 `&`/`|`/`^`/`<<`/`>>`/`~` 及复合位赋值、`0xFF`/`0b1010`/`0o755`/`1_000_000`）、`Float`（有限 `f64`）、`Bool`、`String`（UTF-8、`r"..."`、`f"hello {name}"`）、`Unit`（支持无值早退 `return`）、内置泛型 `Option<T>` / `Result<T, E>`（自动推导返回类型，支持 `return Result::Ok(v)` / `Result::Err(e)` / `Option::None`）与后缀 `?` 错误传播（跨 `Result<T, E>`、`Option<T>`、`ResultInt`/`OptionInt` 及全部 `qi_std` 结果枚举无缝链式传播）、名义 `struct`/`enum` 与展开更新 `User(role: "admin", ..u)`、值表达式 `if` / `if let` 与穷尽 `match`（标量字面量 / `|` 多模式 / `if` 守卫）、不可变持久化 `List<T>` 与 `Map<K, V>`、`module`/`import` 与 `pub`/`priv` 封装、泛型单态化、闭包与词法等价规范化格式化器。
 - **多租户受控治理**（[宿主 SDK](docs/host-sdk/README.md)）：`qi_host_sdk` 对输入构造、VM 执行与输出解码分阶段记账；`MultiTenantRuleRegistry` 支持 Ed25519 根信任 `keys.json` 密钥轮换与防回滚、`Arc` 原子热切、隔离预算 Shadow 双跑与一键 Promote、SIEM JSONL/Webhook 审计与 Prometheus 指标导出。
 - **跨端共享业务与安全存储**（`qi_inspection_core`）：同一份 Qi 业务源码（[apps/inspection-records/src/main.qi](apps/inspection-records/src/main.qi)）经 Rust `qi_inspection_core`（SQLite `journal_mode=DELETE`、`synchronous=FULL`、孤儿 WAL 拒开、SHA-256 冷备与 `BEGIN IMMEDIATE` 原子 v1→v2 迁移及故障回滚）接入 Windows 桌面、Android（JNI/Kotlin）与 Apple（C ABI + Swift Package）。
 
@@ -129,14 +131,17 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 > 客观边界：Qi（鳍）当前采用受检字节码解释执行，绝对延迟仍高于原生编译的 Go / .NET JIT；其核心取舍在于极低内存（~9 MiB）、强确定性与细粒度指令/工作量/取消控制。完整对照见 [QI_COMPARISON_PILOT_20261117.md](docs/QI_COMPARISON_PILOT_20261117.md)。
 
-### 决策系统吞吐、多租户压测与字节码 v14 密码学 / 位运算实测（v0.8.0，Windows x64 Release）
+### 决策系统吞吐、多租户压测与字节码 v14/v15 高频原语实测（v1.0.0，Windows x64 Release）
 
-| 基准项目 | 实测规模与配置 | 确定性指令数 | 吞吐 / 延迟（P50 / P95） | 内存与隔离结果 |
+| 基准项目 | 实测规模与配置 | 确定性指令数 | 吞吐 / 延迟（P50 / P95） | 性能提升与隔离结果 |
 | --- | --- | ---: | --- | --- |
-| **10k 黄金决策回放**（`qi replay`） | 10,000 条规则用例（单线程） | `95,765,692`（均值 `9,576`） | **1,968–2,633 RPS** · **414–577 µs** / **575–731 µs** | 10,000/10,000 全匹配，跨版本漂移 `±0` |
-| **40k 多租户 C ABI 压测**（`benchmark_10k_soak.py`） | 40,000 次调用 · 8 并发 · 80 次签名热切 · 120 次死循环熔断 | 硬熔断精准隔离 | **9,920.2 RPS** · **758.2 µs** / **1.22 ms** | 稳态 RSS `36.32 MiB`（`+1.85 MiB`），**`live_handles = 0`** |
-| **AI 护栏专项决策**（`qi bench`，30 轮） | 官方 6 大安全域 26 条用例（780 次调用） | `2,064,643`（单轮） | 金融定点数 **128 µs** · SQL 绕过 **287 µs** · CMDB 变更窗 **488 µs** · 快速拒绝 **9 µs** | 跨版本指令漂移 `±0` |
-| **v14 原生受检密码学 & 位运算**（`qi bench`，30 轮） | `hash.sha256` / `hmac_sha256` / `constant_time_eq` / `fnv1a_32` / `sha256_bytes` / `jwt.verify_hs256` | `6` ～ `36,341` | SHA-256 **1 µs**（`6` 指令，提速 **~4,600×**）· HMAC-SHA256 **2 µs**（`8` 指令，提速 **~8,600×**）· `constant_time_eq` **1 µs** · FNV-1a **38 µs**（`14.7×`）· `sha256_bytes` **410 µs**（`11×`）· 完整 JWT HS256 验签 **1.05 ms**（`36,341` 指令） | 100% 零 `unsafe`、按 64B 块确定性计量并支持默认 `--bounded`（10 万指令） |
+| **v15 完整 JWT HS256 签发**（`jwt.sign_hs256`） | Header+Payload+HMAC-SHA256+Base64URL（30 轮） | **`61`** | **6 µs** / **8 µs**（~16 万次/秒） | 相比 v0.7 提速 **~3,000×**，比 v0.8 再快 **~25×** |
+| **v15 完整 JWT HS256 验签**（`jwt.verify_hs256`） | 分段+Base64URL+防走私 JSON+`alg`+`exp`+定长验签 | **`8,315`** | **331 µs** / **341 µs** | 比 v0.8（1.05 ms / 36,341 指令）再快 **3.2×**，相比 v0.7 累计提速 **55.6×** |
+| **v15 Base64URL / 文本切分** | `base64url_encode` / `base64url_decode` / `text.split` | `6` / `27` / `122` | **1 µs** / **2 µs** / **6 µs** | 提速 **57× ～ 145×**，64B 分块计量 + 零 `unsafe` |
+| **v14 原生受检密码学**（`hash.*`） | `sha256("abc")` / `hmac_sha256` / `constant_time_eq` | `6` / `8` / `8` | **1 µs** / **2 µs** / **1 µs** | SHA-256 提速 **~4,600×** · HMAC-SHA256 提速 **~8,600×** |
+| **10k 黄金决策回放**（`qi replay`） | 10,000 条规则用例（单线程） | `95,765,692`（均值 `9,576`） | **1,968–2,633 RPS** · **414–577 µs** | 10,000/10,000 全匹配，跨版本漂移 `±0` |
+| **40k 多租户 C ABI 压测**（`benchmark_10k_soak.py`） | 40,000 次调用 · 8 并发 · 80 次签名热切 · 120 次死循环熔断 | 硬熔断精准隔离 | **9,920 RPS** · **758 µs** / **1.22 ms** | 稳态 RSS `~36 MiB`，**`live_handles = 0`** |
+| **浏览器零安装 WASM Playground**（`qi_wasm.wasm`） | `wasm32-unknown-unknown`（1.73 MiB，纯前端无后端） | JWT 签发+验签+JSON 提取 `12,238` | 毫秒级浏览器沙箱执行 + Shadow 双跑 Diff | 100% 离线无 CDN，Node.js / 浏览器零环境运行 |
 
 ---
 
@@ -180,8 +185,8 @@ cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_
 .\scripts\verify-enterprise-suite.ps1 -Offline
 
 # 打包并执行零环境裸机包验证
-python scripts\stage-release-archive.py --version 0.8.0 --target windows-x64 --package-sdks --verify-wheel
-python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-0.8.0-windows-x64.zip --target windows-x64
+python scripts\stage-release-archive.py --version 1.0.0 --target windows-x64 --package-sdks --verify-wheel
+python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.0.0-windows-x64.zip --target windows-x64
 ```
 
 ### 工作区目录与关键文档

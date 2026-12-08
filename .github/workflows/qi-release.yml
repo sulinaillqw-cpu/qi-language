@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 0.8.0)'
+        description: 'Release version label (e.g. 1.0.0)'
         required: false
-        default: '0.8.0'
+        default: '1.0.0'
 
 permissions:
   contents: read
@@ -154,7 +154,25 @@ jobs:
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
           - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
 
-          ### What's New in v0.8.0 (Shared VM Bytecode v14 Performance Release)
+          ### What's New in v1.0.0 (AI-Native Toolchain, Language Ergonomics, Shared VM Bytecode v15 & Enterprise Governance)
+          - **AI-Native Coding Experience (`llms.txt`, `qi spec --ai`, `qi fix`, `qi mcp`)**:
+            - Built-in compact AI reference card (`llms.txt` & `qi spec --ai [--json] [--module NAME]`) designed to prevent LLM syntax/API hallucinations.
+            - Self-healing diagnostics (`fixes` byte-range edits in `qi check --json`, including `did you mean` on qualified `qi_std.*` members) + one-command `qi fix [FILE.qi]` (repairs `fn`->`fun`, trailing `;`, missing `qi_std.*` imports, typos, and canonical formatting).
+            - Native zero-`unsafe` Stdio JSON-RPC 2.0 MCP server (`qi mcp`) with in-memory compiled program caching exposing 6 coding-agent tools (`qi_spec`, `qi_check`, `qi_fix_and_format`, `qi_run`, `qi_bench`, `qi_shadow_diff`) + `qi://llms.txt`.
+            - Zero-install WebAssembly Browser Playground (`crates/qi_wasm` -> `wasm32-unknown-unknown`, `web/playground/`, GitHub Pages workflow) + English `README_EN.md`.
+          - **Language Ergonomics & IDE Polish**:
+            - Built-in generic `Option<T>` & `Result<T, E>` (with automatic return-type inference for `Result::Ok`/`Result::Err`/`Option::Some`/`Option::None`), postfix `?` error propagation working seamlessly across `Result<T, E>`, `Option<T>`, `ResultInt`/`OptionInt`, and ALL `qi_std` result enums (`JwtResult`, `JsonParseResult`, `CodecResult`, `DecimalResult`, `UrlResult`, etc.), plus bare early `return` in `Unit` functions.
+            - Token-aware canonical formatter (`qi fmt`) normalizing operator/comma/colon spacing while mathematically verifying lexical token preservation and idempotency.
+            - LSP `textDocument/semanticTokens/full` (LSP 3.17 delta-encoded highlighting) + fixed O(N²) large-project (50k-function) LSP rename indexing.
+          - **Shared VM Bytecode v15 High-Frequency Performance Upgrade**:
+            - O(1) ASCII fast-paths in `lyi_stdlib` + 5 zero-`unsafe` chunk-metered native primitives (`string_slice_chars`, `string_index_of`, `codec_base64url_encode`, `codec_base64url_decode`, `codec_hex_to_base64url`) accelerating `qi_std.text`, `qi_std.codec`, and `qi_std.jwt` by another multi-fold speedup on top of v14 crypto primitives, while preserving full `v10–v15` backward compatibility.
+          - **Enterprise & AI Governance Moat**:
+            - `qi test --coverage [--json]`: deterministic line & branch coverage report (zero overhead when off).
+            - `qi fuzz [FILE.qi] --function NAME [--iterations N] [--seed S] [--save-corpus FILE] [--json]`: schema-aware seeded boundary & adversarial fuzzer that catches runtime faults, budget blowups, and worst-case instruction hotspots.
+            - `qi run [FILE.qi] --trace [--json]`: deterministic call-tree Decision Trace with OpenTelemetry OTLP-compatible span JSON export.
+            - Registry publishing automation (`.github/workflows/publish-registries.yml`) ready for PyPI, npm, and VS Code Marketplace / Open VSX.
+
+          ### Highlights from v0.8.0 (Shared VM Bytecode v14)
           - **Checked Zero-`unsafe` Native Cryptography Primitives (Bytecode v14)**: added `crypto_sha256`, `crypto_hmac_sha256`, and `crypto_constant_time_eq` inside the shared checked VM (`lyi_stdlib` / `lyi_vm`) with zero `unsafe`, zero external DLLs, deterministic per-64-byte-block `value_work` metering, and cooperative cancellation/deadline checkpoints. `qi_std.hash` (`sha256`, `hmac_sha256`, `constant_time_eq`) and `qi_std.jwt` (`verify_hs256`, `sign_hs256`) gain a **100×–1000× speedup** and run comfortably inside default `qi run --bounded` (100k instruction cap) with zero public API changes.
           - **Native Checked 64-Bit Integer Bitwise Operators (Bytecode v14)**: added `&`, `|`, `^`, `<<`, `>>` (checked `0..64` shift range), unary `~`, and compound assignments (`&=`, `|=`, `^=`, `<<=`, `>>=`) with clean precedence (`flags & 0x0F == 0`) while preserving nested generic closing `>>` (`Box<Box<Int>>`). Accelerates `qi_std.hash` raw byte routines (`sha256_bytes`, `hmac_sha256_bytes`, `fnv1a_32`) by **10×–30×**.
           - **Full Backward Compatibility (`v10–v14`)**: append-only bytecode v14 preserves full verification and execution of all historical v10–v13 `.lybc` artifacts while rejecting unknown future versions (`v15+`) before execution.

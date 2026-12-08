@@ -1,0 +1,134 @@
+name: Publish Public Registries (PyPI, npm, VS Code Marketplace)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish-pypi:
+    name: Publish qi-runtime to PyPI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check PYPI_API_TOKEN secret
+        id: auth
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "$PYPI_API_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::PYPI_API_TOKEN secret is not configured; skipping PyPI upload (wheels are still available on GitHub Releases)."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release wheels & publish via twine
+        if: steps.auth.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          mkdir -p dist-wheels
+          gh release download "$TAG" --pattern "*.whl" --dir dist-wheels
+          ls -la dist-wheels
+          python3 -m pip install --upgrade twine
+          twine check dist-wheels/*.whl
+          twine upload --skip-existing dist-wheels/*.whl
+
+  publish-npm:
+    name: Publish @qi-lang/runtime to npm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check NPM_TOKEN secret
+        id: auth
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::NPM_TOKEN secret is not configured; skipping npm publish (tarballs are still available on GitHub Releases)."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js & publish to npm
+        if: steps.auth.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Publish @qi-lang/runtime package
+        if: steps.auth.outputs.enabled == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          cd sdk/node
+          npm publish --access public
+
+  publish-vscode:
+    name: Package & Publish VS Code Extension (.vsix)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Run VS Code extension protocol tests
+        run: |
+          cd editors/vscode-qi
+          npm test
+
+      - name: Package .vsix
+        run: |
+          cd editors/vscode-qi
+          npx --yes @vscode/vsce package --out qi-language.vsix
+          ls -lh qi-language.vsix
+
+      - name: Upload .vsix workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qi-language-vsix
+          path: editors/vscode-qi/qi-language.vsix
+
+      - name: Publish to VS Code Marketplace (if VSCE_PAT set)
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "$VSCE_PAT" ]; then
+            echo "::notice::VSCE_PAT secret is not configured; skipping VS Code Marketplace upload (.vsix artifact built and verified)."
+          else
+            cd editors/vscode-qi
+            npx --yes @vscode/vsce publish --packagePath qi-language.vsix -p "$VSCE_PAT"
+          fi
+
+      - name: Publish to Open VSX (if OVSX_PAT set)
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -z "$OVSX_PAT" ]; then
+            echo "::notice::OVSX_PAT secret is not configured; skipping Open VSX upload."
+          else
+            cd editors/vscode-qi
+            npx --yes ovsx publish qi-language.vsix -p "$OVSX_PAT"
+          fi

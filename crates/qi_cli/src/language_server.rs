@@ -1185,13 +1185,21 @@ impl Server {
                 }
                 let mut next_binding_types: BTreeMap<PathBuf, Vec<CachedBindingType>> =
                     BTreeMap::new();
+                let mut seen_bindings: std::collections::HashSet<(SourceId, usize, usize)> =
+                    std::collections::HashSet::with_capacity(navigation.binding_types.len());
                 for bt in &navigation.binding_types {
+                    if control.observe(1).is_err() {
+                        return None;
+                    }
                     let Some((source_path, _)) = source_locations.get(&bt.declaration.source_id())
                     else {
                         continue;
                     };
                     let start = bt.declaration.start() as usize;
                     let end = bt.declaration.end() as usize;
+                    if !seen_bindings.insert((bt.declaration.source_id(), start, end)) {
+                        continue;
+                    }
                     let Some(name) = source_texts
                         .get(&bt.declaration.source_id())
                         .and_then(|text| text.get(start..end))
@@ -1201,16 +1209,16 @@ impl Server {
                     if name.is_empty() || name.starts_with("$qi$") {
                         continue;
                     }
-                    let entries = next_binding_types.entry(source_path.clone()).or_default();
-                    if !entries.iter().any(|e| e.start == start && e.end == end) {
-                        entries.push(CachedBindingType {
+                    next_binding_types
+                        .entry(source_path.clone())
+                        .or_default()
+                        .push(CachedBindingType {
                             name: name.to_owned(),
                             start,
                             end,
                             type_name: bt.type_name.clone(),
                             show_inlay_hint: bt.show_inlay_hint,
                         });
-                    }
                 }
                 for (path, entries) in next_binding_types {
                     self.binding_types.insert(path, entries);
@@ -1484,7 +1492,17 @@ impl Server {
                 json!({"capabilities": {"positionEncoding": "utf-16", "textDocumentSync": {"openClose": true, "change": 1},
                 "completionProvider": {"triggerCharacters": ["."]}, "hoverProvider": true, "definitionProvider": true,
                 "referencesProvider": true, "renameProvider": {"prepareProvider": true},
-                "documentFormattingProvider": true, "codeActionProvider": true, "inlayHintProvider": true},
+                "documentFormattingProvider": true, "codeActionProvider": true, "inlayHintProvider": true,
+                "semanticTokensProvider": {
+                    "legend": {
+                        "tokenTypes": [
+                            "keyword", "type", "function", "parameter", "variable",
+                            "property", "enumMember", "string", "number", "comment", "operator"
+                        ],
+                        "tokenModifiers": []
+                    },
+                    "full": true
+                }},
                 "serverInfo": {"name": "qi", "version": env!("CARGO_PKG_VERSION")}}),
             );
         }
@@ -1733,6 +1751,18 @@ impl Server {
                     }
                 }
                 Ok(Value::Array(hints))
+            }
+            "textDocument/semanticTokens/full" => {
+                let uri = params["textDocument"]["uri"]
+                    .as_str()
+                    .ok_or((-32602, "document URI is required"))?;
+                let path = uri_path(uri).ok_or((-32602, "document URI must be a file URI"))?;
+                let document = self
+                    .documents
+                    .get(&path)
+                    .ok_or((-32602, "document is not open"))?;
+                let data = compute_semantic_tokens(&document.text);
+                Ok(json!({ "data": data }))
             }
             _ => Err((-32601, "method is not supported")),
         }
@@ -2177,6 +2207,188 @@ fn protocol_loop(
         submit_analysis(&mut server, &worker, &mut pending, writer)?;
     }
     Ok(if server.shutdown { 0 } else { 1 })
+}
+
+/// Computes LSP 3.17 delta-encoded semantic tokens matching the legend advertised
+/// in `initialize`:
+/// 0: keyword, 1: type, 2: function, 3: parameter, 4: variable,
+/// 5: property, 6: enumMember, 7: string, 8: number, 9: comment, 10: operator.
+fn compute_semantic_tokens(text: &str) -> Vec<u32> {
+    use qi_frontend::lexer::{lex, TokenKind};
+    let Ok(tokens) = lex(SourceId::new(0), text) else {
+        return Vec::new();
+    };
+    let positions = SourcePositions::new(text);
+    // Collect (line, col_utf16, len_utf16, token_type) sorted by position.
+    let mut raw: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(tokens.len());
+
+    // Emit single-line comments first (lexer skips them).
+    let mut byte_offset = 0usize;
+    for (line_idx, line) in text.split_inclusive('\n').enumerate() {
+        let mut in_str = false;
+        let mut esc = false;
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else if b == b'"' {
+                in_str = true;
+            } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                let comment_end = line.trim_end_matches(['\r', '\n']).len();
+                let col_u16 = line[..i].encode_utf16().count() as u32;
+                let len_u16 = line[i..comment_end].encode_utf16().count() as u32;
+                if len_u16 > 0 {
+                    raw.push((line_idx as u32, col_u16, len_u16, 9));
+                }
+                break;
+            }
+            i += 1;
+        }
+        byte_offset += line.len();
+    }
+    let _ = byte_offset;
+
+    for idx in 0..tokens.len() {
+        let tok = &tokens[idx];
+        let start = tok.span.start() as usize;
+        let end = tok.span.end() as usize;
+        if start >= end || end > text.len() {
+            continue;
+        }
+        let slice = &text[start..end];
+        // LSP semantic tokens must be single-line; skip multi-line string literals.
+        if slice.contains('\n') {
+            continue;
+        }
+        let prev = idx.checked_sub(1).map(|p| &tokens[p].kind);
+        let next = tokens.get(idx + 1).map(|n| &n.kind);
+        let token_type: Option<u32> = match &tok.kind {
+            TokenKind::KwFun
+            | TokenKind::KwModule
+            | TokenKind::KwImport
+            | TokenKind::KwStruct
+            | TokenKind::KwEnum
+            | TokenKind::KwMatch
+            | TokenKind::KwLet
+            | TokenKind::KwReturn
+            | TokenKind::KwIf
+            | TokenKind::KwElse
+            | TokenKind::KwWhile
+            | TokenKind::KwFor
+            | TokenKind::KwIn
+            | TokenKind::KwBreak
+            | TokenKind::KwContinue
+            | TokenKind::KwTrue
+            | TokenKind::KwFalse => Some(0),
+            TokenKind::Ident(s) if matches!(s.as_str(), "pub" | "priv" | "as") => Some(0),
+            TokenKind::Ident(s) => {
+                if matches!(prev, Some(TokenKind::ColonColon)) {
+                    Some(6) // enumMember
+                } else if matches!(prev, Some(TokenKind::Dot)) {
+                    if matches!(next, Some(TokenKind::LParen | TokenKind::Lt)) {
+                        Some(2) // module.func()
+                    } else {
+                        Some(5) // field property
+                    }
+                } else if matches!(prev, Some(TokenKind::KwFun))
+                    || matches!(next, Some(TokenKind::LParen))
+                {
+                    if s.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        Some(1) // Struct / List / Map constructor
+                    } else {
+                        Some(2) // function
+                    }
+                } else if s.starts_with(|c: char| c.is_ascii_uppercase())
+                    || matches!(
+                        s.as_str(),
+                        "Int" | "Float" | "Bool" | "String" | "Unit" | "OptionInt" | "ResultInt"
+                    )
+                {
+                    Some(1) // type
+                } else if matches!(next, Some(TokenKind::Colon))
+                    && !matches!(prev, Some(TokenKind::KwLet))
+                {
+                    Some(3) // parameter or struct field name
+                } else {
+                    Some(4) // variable
+                }
+            }
+            TokenKind::Str(_) | TokenKind::FStr(_) => Some(7),
+            TokenKind::Int { .. } | TokenKind::Float(_) => Some(8),
+            TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::Lt
+            | TokenKind::Le
+            | TokenKind::Gt
+            | TokenKind::Ge
+            | TokenKind::EqEq
+            | TokenKind::BangEq
+            | TokenKind::Bang
+            | TokenKind::AndAnd
+            | TokenKind::OrOr
+            | TokenKind::Amp
+            | TokenKind::Pipe
+            | TokenKind::Caret
+            | TokenKind::Shl
+            | TokenKind::Tilde
+            | TokenKind::Question
+            | TokenKind::Eq
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
+            | TokenKind::AmpEq
+            | TokenKind::PipeEq
+            | TokenKind::CaretEq
+            | TokenKind::ShlEq
+            | TokenKind::Arrow
+            | TokenKind::FatArrow
+            | TokenKind::DotDot => Some(10),
+            _ => None,
+        };
+        if let Some(ty) = token_type {
+            let pos = positions.position(start);
+            let line = pos["line"].as_u64().unwrap_or(0) as u32;
+            let col = pos["character"].as_u64().unwrap_or(0) as u32;
+            let len_u16 = slice.encode_utf16().count() as u32;
+            if len_u16 > 0 {
+                raw.push((line, col, len_u16, ty));
+            }
+        }
+    }
+
+    raw.sort_by_key(|&(line, col, _, _)| (line, col));
+    let mut data = Vec::with_capacity(raw.len() * 5);
+    let mut prev_line = 0u32;
+    let mut prev_col = 0u32;
+    for (line, col, len, ty) in raw {
+        let delta_line = line.saturating_sub(prev_line);
+        let delta_start = if delta_line == 0 {
+            col.saturating_sub(prev_col)
+        } else {
+            col
+        };
+        data.push(delta_line);
+        data.push(delta_start);
+        data.push(len);
+        data.push(ty);
+        data.push(0); // modifiers
+        prev_line = line;
+        prev_col = col;
+    }
+    data
 }
 
 pub(crate) fn serve() -> u8 {

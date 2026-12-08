@@ -280,7 +280,9 @@ pub(super) fn needed(
                     pending.extend(type_args.iter().map(Visit::Type));
                     pending.push(Visit::Expression(value));
                 }
-                ExprKind::Unary { expr, .. } | ExprKind::FieldRead { value: expr, .. } => {
+                ExprKind::Unary { expr, .. }
+                | ExprKind::Try { expr }
+                | ExprKind::FieldRead { value: expr, .. } => {
                     pending.push(Visit::Expression(expr))
                 }
                 ExprKind::Binary { left, right, .. } => {

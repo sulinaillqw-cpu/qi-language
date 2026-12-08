@@ -661,6 +661,11 @@ impl BytecodeProgram {
                     | Instruction::CryptoSha256 { .. }
                     | Instruction::CryptoHmacSha256 { .. }
                     | Instruction::CryptoConstantTimeEq { .. }
+                    | Instruction::StringSliceChars { .. }
+                    | Instruction::StringIndexOf { .. }
+                    | Instruction::CodecBase64UrlEncode { .. }
+                    | Instruction::CodecBase64UrlDecode { .. }
+                    | Instruction::CodecHexToBase64Url { .. }
                     | Instruction::IntLess { .. }
                     | Instruction::IntLessOrEqual { .. }
                     | Instruction::IntGreater { .. }
@@ -899,6 +904,11 @@ fn is_legacy_instruction(instruction: &Instruction) -> bool {
         | Instruction::CryptoSha256 { .. }
         | Instruction::CryptoHmacSha256 { .. }
         | Instruction::CryptoConstantTimeEq { .. }
+        | Instruction::StringSliceChars { .. }
+        | Instruction::StringIndexOf { .. }
+        | Instruction::CodecBase64UrlEncode { .. }
+        | Instruction::CodecBase64UrlDecode { .. }
+        | Instruction::CodecHexToBase64Url { .. }
         | Instruction::SystemCall { .. } => false,
     }
 }
@@ -960,6 +970,26 @@ pub enum Instruction {
     },
     /// Checked constant-time UTF-8 string equality.
     CryptoConstantTimeEq {
+        span: Span,
+    },
+    /// Shared v15: checked clamped character slice `string_slice_chars(s, start, end) -> String`.
+    StringSliceChars {
+        span: Span,
+    },
+    /// Shared v15: checked substring char index `string_index_of(haystack, needle, from) -> Int`.
+    StringIndexOf {
+        span: Span,
+    },
+    /// Shared v15: unpadded RFC 4648 Base64URL encode `codec_base64url_encode(s) -> String`.
+    CodecBase64UrlEncode {
+        span: Span,
+    },
+    /// Shared v15: RFC 4648 Base64URL decode `codec_base64url_decode(s) -> String` (`+<utf8>` / `-<err>`).
+    CodecBase64UrlDecode {
+        span: Span,
+    },
+    /// Shared v15: even-length hex to unpadded Base64URL `codec_hex_to_base64url(hex) -> String`.
+    CodecHexToBase64Url {
         span: Span,
     },
     ConstFloat {
@@ -1301,6 +1331,16 @@ pub enum Instruction {
 }
 
 impl Instruction {
+    pub const fn requires_v15(&self) -> bool {
+        matches!(
+            self,
+            Self::StringSliceChars { .. }
+                | Self::StringIndexOf { .. }
+                | Self::CodecBase64UrlEncode { .. }
+                | Self::CodecBase64UrlDecode { .. }
+                | Self::CodecHexToBase64Url { .. }
+        )
+    }
     pub const fn requires_v14(&self) -> bool {
         matches!(
             self,
@@ -1365,6 +1405,11 @@ impl Instruction {
             | Self::CryptoSha256 { span }
             | Self::CryptoHmacSha256 { span }
             | Self::CryptoConstantTimeEq { span }
+            | Self::StringSliceChars { span }
+            | Self::StringIndexOf { span }
+            | Self::CodecBase64UrlEncode { span }
+            | Self::CodecBase64UrlDecode { span }
+            | Self::CodecHexToBase64Url { span }
             | Self::ListNew { span, .. }
             | Self::ListLength { span, .. }
             | Self::ListGet { span, .. }

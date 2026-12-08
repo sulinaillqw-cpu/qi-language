@@ -11,9 +11,10 @@
 
 pub mod schema;
 pub use lyi_stdlib::{
-    FiniteFloat, FloatError, CRYPTO_CONSTANT_TIME_EQ_NAME, CRYPTO_HMAC_SHA256_NAME,
+    FiniteFloat, FloatError, CODEC_BASE64URL_DECODE_NAME, CODEC_BASE64URL_ENCODE_NAME,
+    CODEC_HEX_TO_BASE64URL_NAME, CRYPTO_CONSTANT_TIME_EQ_NAME, CRYPTO_HMAC_SHA256_NAME,
     CRYPTO_SHA256_NAME, FLOAT_FROM_STRING_NAME, FLOAT_TO_INT_NAME, FLOAT_TO_STRING_NAME,
-    INT_TO_FLOAT_NAME,
+    INT_TO_FLOAT_NAME, STRING_INDEX_OF_NAME, STRING_SLICE_CHARS_NAME,
 };
 
 use std::fmt;
@@ -472,6 +473,16 @@ pub enum StdlibFunction {
     CryptoHmacSha256,
     /// `crypto_constant_time_eq(String, String) -> Bool` (fixed-iteration UTF-8 byte equality).
     CryptoConstantTimeEq,
+    /// `string_slice_chars(String, Int, Int) -> String` (v15 clamped char slice).
+    StringSliceChars,
+    /// `string_index_of(String, String, Int) -> Int` (v15 char index search from offset).
+    StringIndexOf,
+    /// `codec_base64url_encode(String) -> String` (v15 unpadded RFC 4648 Base64URL).
+    CodecBase64UrlEncode,
+    /// `codec_base64url_decode(String) -> String` (v15 `+<utf8>` / `-<err>` Base64URL decode).
+    CodecBase64UrlDecode,
+    /// `codec_hex_to_base64url(String) -> String` (v15 `+<b64url>` / `-<err>` hex->Base64URL).
+    CodecHexToBase64Url,
 }
 
 impl StdlibFunction {
@@ -508,6 +519,11 @@ impl StdlibFunction {
             CRYPTO_SHA256_NAME => Some(Self::CryptoSha256),
             CRYPTO_HMAC_SHA256_NAME => Some(Self::CryptoHmacSha256),
             CRYPTO_CONSTANT_TIME_EQ_NAME => Some(Self::CryptoConstantTimeEq),
+            STRING_SLICE_CHARS_NAME => Some(Self::StringSliceChars),
+            STRING_INDEX_OF_NAME => Some(Self::StringIndexOf),
+            CODEC_BASE64URL_ENCODE_NAME => Some(Self::CodecBase64UrlEncode),
+            CODEC_BASE64URL_DECODE_NAME => Some(Self::CodecBase64UrlDecode),
+            CODEC_HEX_TO_BASE64URL_NAME => Some(Self::CodecHexToBase64Url),
             _ => None,
         }
     }
@@ -544,6 +560,11 @@ impl StdlibFunction {
             Self::CryptoSha256 => CRYPTO_SHA256_NAME,
             Self::CryptoHmacSha256 => CRYPTO_HMAC_SHA256_NAME,
             Self::CryptoConstantTimeEq => CRYPTO_CONSTANT_TIME_EQ_NAME,
+            Self::StringSliceChars => STRING_SLICE_CHARS_NAME,
+            Self::StringIndexOf => STRING_INDEX_OF_NAME,
+            Self::CodecBase64UrlEncode => CODEC_BASE64URL_ENCODE_NAME,
+            Self::CodecBase64UrlDecode => CODEC_BASE64URL_DECODE_NAME,
+            Self::CodecHexToBase64Url => CODEC_HEX_TO_BASE64URL_NAME,
         }
     }
 
@@ -570,8 +591,12 @@ impl StdlibFunction {
             Self::IntFromString => 1,
             Self::StringEquals => 2,
             Self::IntToString => 1,
-            Self::CryptoSha256 => 1,
+            Self::CryptoSha256
+            | Self::CodecBase64UrlEncode
+            | Self::CodecBase64UrlDecode
+            | Self::CodecHexToBase64Url => 1,
             Self::CryptoHmacSha256 | Self::CryptoConstantTimeEq => 2,
+            Self::StringSliceChars | Self::StringIndexOf => 3,
         }
     }
 
@@ -597,9 +622,15 @@ impl StdlibFunction {
             | Self::IntFromString => Type::ResultInt,
             Self::OptionUnwrapOrInt | Self::ResultUnwrapOrInt => Type::Int,
             Self::ResultErrorOrInt => Type::String,
-            Self::StringLength | Self::StringCharAt => Type::Int,
+            Self::StringLength | Self::StringCharAt | Self::StringIndexOf => Type::Int,
             Self::StringEquals => Type::Bool,
-            Self::IntToString | Self::CryptoSha256 | Self::CryptoHmacSha256 => Type::String,
+            Self::IntToString
+            | Self::CryptoSha256
+            | Self::CryptoHmacSha256
+            | Self::StringSliceChars
+            | Self::CodecBase64UrlEncode
+            | Self::CodecBase64UrlDecode
+            | Self::CodecHexToBase64Url => Type::String,
             Self::CryptoConstantTimeEq => Type::Bool,
         }
     }
@@ -705,12 +736,25 @@ impl StdlibFunction {
                 0 | 1 => Some(Type::Int),
                 _ => None,
             },
-            Self::CryptoSha256 => match index {
+            Self::CryptoSha256
+            | Self::CodecBase64UrlEncode
+            | Self::CodecBase64UrlDecode
+            | Self::CodecHexToBase64Url => match index {
                 0 => Some(Type::String),
                 _ => None,
             },
             Self::CryptoHmacSha256 | Self::CryptoConstantTimeEq => match index {
                 0 | 1 => Some(Type::String),
+                _ => None,
+            },
+            Self::StringSliceChars => match index {
+                0 => Some(Type::String),
+                1 | 2 => Some(Type::Int),
+                _ => None,
+            },
+            Self::StringIndexOf => match index {
+                0 | 1 => Some(Type::String),
+                2 => Some(Type::Int),
                 _ => None,
             },
         }
@@ -763,8 +807,13 @@ impl StdlibFunction {
             Self::StringEquals => "String, String",
             Self::IntToString => "Int",
             Self::InputLine => "no arguments",
-            Self::CryptoSha256 => "String",
+            Self::CryptoSha256
+            | Self::CodecBase64UrlEncode
+            | Self::CodecBase64UrlDecode
+            | Self::CodecHexToBase64Url => "String",
             Self::CryptoHmacSha256 | Self::CryptoConstantTimeEq => "String, String",
+            Self::StringSliceChars => "String, Int, Int",
+            Self::StringIndexOf => "String, String, Int",
         }
     }
 }
@@ -1047,7 +1096,9 @@ impl TypedProgram {
                             }
                             traversal.push(TypeBindingNode::Expression(scrutinee))?;
                         }
-                        TypedStmtKind::Break | TypedStmtKind::Continue => {}
+                        TypedStmtKind::Break
+                        | TypedStmtKind::Continue
+                        | TypedStmtKind::ReturnUnit => {}
                     },
                     TypeBindingNode::Expression(expression) => {
                         self.check_type_binding(
@@ -1707,6 +1758,14 @@ impl TypedStmt {
         }
     }
 
+    /// Wraps a bare early `return` from a `Unit`-returning function.
+    pub fn return_unit(span: Span) -> Self {
+        Self {
+            span,
+            kind: TypedStmtKind::ReturnUnit,
+        }
+    }
+
     /// Creates one immutable local binding with its source-complete statement
     /// span and separately spanned initializer expression.
     ///
@@ -1773,6 +1832,8 @@ pub enum TypedStmtKind {
     Expression(TypedExpr),
     /// Explicit return of a value expression from the current function.
     Return(TypedExpr),
+    /// Explicit bare early return from a `Unit`-returning function.
+    ReturnUnit,
     /// Initializes (or, since shared v9, re-stores) one local binding
     /// declared by the enclosing function.
     Let {

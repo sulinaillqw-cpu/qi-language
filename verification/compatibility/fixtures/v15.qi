@@ -1,0 +1,8 @@
+fun main() {
+    let part = string_slice_chars("alpha.beta.gamma", 6, 10)
+    let pos = string_index_of("alpha.beta.gamma", "beta", 0)
+    let b64 = codec_base64url_encode(part)
+    let dec = codec_base64url_decode(b64)
+    let h2b = codec_hex_to_base64url("000102ff")
+    println("v15:" + part + ":" + int_to_string(pos) + ":" + b64 + ":" + dec + ":" + h2b)
+}

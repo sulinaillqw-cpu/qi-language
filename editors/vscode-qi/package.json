@@ -2,7 +2,13 @@
   "name": "qi-language",
   "displayName": "Qi Language",
   "description": "Qi source highlighting, snippets and the qi stdio language server",
-  "version": "0.1.432",
+  "license": "MIT",
+  "homepage": "https://github.com/sulinaillqw-cpu/qi-language",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sulinaillqw-cpu/qi-language.git"
+  },
+  "version": "1.0.0",
   "publisher": "qi-local",
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Programming Languages"],

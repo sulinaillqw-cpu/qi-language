@@ -1,0 +1,96 @@
+name: Deploy Qi WASM Playground (GitHub Pages)
+
+on:
+  push:
+    branches: ["master"]
+    paths:
+      - "crates/qi_wasm/**"
+      - "crates/qi_frontend/**"
+      - "libraries/qi_std/**"
+      - "web/playground/**"
+      - "llms.txt"
+      - ".github/workflows/pages-playground.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-playground"
+  cancel-in-progress: false
+
+jobs:
+  build-wasm-playground:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Qi repository
+        uses: actions/checkout@v4
+
+      - name: Restore shared VM workspace from verified source snapshot
+        run: python3 scripts/bootstrap-source-build.py
+
+      - name: Install Rust 1.95.0 and wasm32-unknown-unknown target
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+          rustup target add wasm32-unknown-unknown
+
+      - name: Build qi_wasm release binary
+        run: cargo build --release -p qi_wasm --target wasm32-unknown-unknown --locked
+
+      - name: Stage static playground site
+        run: |
+          mkdir -p _site
+          cp web/playground/index.html _site/index.html
+          cp target/wasm32-unknown-unknown/release/qi_wasm.wasm _site/qi_wasm.wasm
+          cp llms.txt _site/llms.txt
+          ls -lh _site/
+
+      - name: Smoke-test compiled WASM module in Node.js
+        run: |
+          node -e '
+            const fs = require("fs");
+            const buf = fs.readFileSync("_site/qi_wasm.wasm");
+            WebAssembly.instantiate(buf, {}).then(({ instance }) => {
+              const e = instance.exports;
+              const req = Buffer.from(JSON.stringify({
+                source: "import qi_std.hash as hash\nfun digest(s: String) -> String { return hash.sha256(s) }",
+                function: "digest",
+                args: ["abc"],
+                profile: true
+              }));
+              const p = e.qi_wasm_alloc(req.length);
+              new Uint8Array(e.memory.buffer, p, req.length).set(req);
+              const outP = e.qi_wasm_run(p, req.length);
+              e.qi_wasm_free(p, req.length);
+              const outL = e.qi_wasm_last_len();
+              const out = JSON.parse(Buffer.from(e.memory.buffer, outP, outL).toString("utf8"));
+              e.qi_wasm_free(outP, outL);
+              if (!out.ok || out.value !== "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+                console.error("WASM smoke failed:", out);
+                process.exit(1);
+              }
+              console.log("WASM_SMOKE_OK", out.instructions, "instructions");
+            });
+          '
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build-wasm-playground
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

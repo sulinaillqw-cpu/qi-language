@@ -1,0 +1,740 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Qi (鳍) WebAssembly Playground — Deterministic Sandboxed Policy Engine</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel2: #172033;
+      --border: #25324b;
+      --text: #e6edf7;
+      --muted: #8fa1bf;
+      --accent: #38bdf8;
+      --accent2: #818cf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #fb7185;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(1200px 600px at 15% -10%, rgba(56,189,248,.12), transparent),
+                  radial-gradient(900px 500px at 90% 0%, rgba(129,140,248,.10), transparent),
+                  var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(11,15,23,.85);
+      backdrop-filter: blur(8px);
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -.01em;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(56,189,248,.35);
+      color: var(--accent);
+      background: rgba(56,189,248,.08);
+    }
+    .status-pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .status-pill.ready { color: var(--ok); border-color: rgba(52,211,153,.35); }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    select, button, input {
+      font-family: inherit;
+      font-size: 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--text);
+      padding: 7px 12px;
+    }
+    button { cursor: pointer; font-weight: 600; transition: .15s ease; }
+    button:hover { border-color: var(--accent); }
+    button.primary {
+      background: linear-gradient(135deg, #0ea5e9, #6366f1);
+      border-color: transparent;
+      color: #fff;
+    }
+    button.primary:hover { filter: brightness(1.1); }
+    .tabs {
+      display: flex;
+      gap: 4px;
+      padding: 10px 20px 0;
+      border-bottom: 1px solid var(--border);
+      background: rgba(18,24,38,.55);
+    }
+    .tab {
+      border-radius: 8px 8px 0 0;
+      border-bottom: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 8px 14px;
+    }
+    .tab.active {
+      background: var(--panel);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 14px;
+      padding: 14px 20px 20px;
+      max-width: 1680px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      min-height: 520px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel2);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    textarea {
+      flex: 1;
+      width: 100%;
+      background: #0d1320;
+      color: #e6edf7;
+      border: none;
+      padding: 14px;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      resize: none;
+      outline: none;
+      tab-size: 4;
+    }
+    .invoke-bar {
+      display: grid;
+      grid-template-columns: 150px 1fr 130px;
+      gap: 8px;
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      background: var(--panel2);
+    }
+    .invoke-bar label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .invoke-bar input {
+      width: 100%;
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 6px 8px;
+    }
+    .output-body {
+      padding: 14px;
+      overflow: auto;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .metric {
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .metric .k { font-size: 11px; color: var(--muted); }
+    .metric .v { font-size: 15px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
+    pre {
+      margin: 0;
+      background: #0b101b;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .sec-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: .06em;
+      color: var(--muted);
+      margin-bottom: 4px;
+      font-weight: 700;
+    }
+    .bar-row {
+      display: grid;
+      grid-template-columns: 1fr 78px 54px;
+      gap: 8px;
+      align-items: center;
+      font-family: var(--mono);
+      font-size: 12px;
+      margin-bottom: 6px;
+    }
+    .bar-track {
+      height: 6px;
+      border-radius: 999px;
+      background: #1f2b44;
+      overflow: hidden;
+      margin-top: 3px;
+    }
+    .bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--accent), var(--accent2));
+    }
+    .diff-row {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      background: #0d1320;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .tag-ok { color: var(--ok); font-weight: 700; }
+    .tag-err { color: var(--err); font-weight: 700; }
+    .tag-warn { color: var(--warn); font-weight: 700; }
+    .hidden { display: none !important; }
+    .shadow-grid {
+      display: grid;
+      grid-template-rows: 1fr 1fr 110px;
+      flex: 1;
+    }
+    .shadow-grid textarea { border-bottom: 1px solid var(--border); }
+    footer {
+      padding: 8px 20px;
+      font-size: 12px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Qi (鳍) Playground</span>
+      <span class="badge">100% In-Browser WASM</span>
+      <span id="status" class="status-pill">Loading qi_wasm.wasm…</span>
+    </div>
+    <div class="toolbar">
+      <select id="presetSelect" aria-label="Choose example preset"></select>
+      <button id="btnCheck">Check</button>
+      <button id="btnRun" class="primary">Run (Ctrl+Enter)</button>
+      <button id="btnShare">Share Link</button>
+      <button id="btnSpec">AI Spec (llms.txt)</button>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button id="tabRun" class="tab active">Run &amp; Instruction Profile</button>
+    <button id="tabShadow" class="tab">Shadow Dual-Run Diff</button>
+  </div>
+
+  <main>
+    <!-- Left panel: Code editor -->
+    <section class="card" id="runEditorCard">
+      <div class="card-head">
+        <span>src/main.qi — Zero-install Qi Compiler + Checked VM</span>
+        <span style="color:var(--ok)">qi_std.* auto-embedded</span>
+      </div>
+      <textarea id="codeEditor" spellcheck="false"></textarea>
+      <div class="invoke-bar">
+        <label>Function
+          <input id="fnInput" value="main" />
+        </label>
+        <label>JSON Arguments (array)
+          <input id="argsInput" value="[]" />
+        </label>
+        <label>Max Instructions
+          <input id="maxInsInput" type="number" value="500000" min="1000" max="5000000" />
+        </label>
+      </div>
+    </section>
+
+    <section class="card hidden" id="shadowEditorCard">
+      <div class="card-head">
+        <span>Shadow Dual-Run: Baseline vs Candidate Policy</span>
+        <button id="btnShadowRun" class="primary">Run Shadow Diff</button>
+      </div>
+      <div class="shadow-grid">
+        <textarea id="baseEditor" spellcheck="false" placeholder="Baseline policy (.qi)"></textarea>
+        <textarea id="candEditor" spellcheck="false" placeholder="Candidate policy (.qi)"></textarea>
+        <textarea id="shadowInputs" spellcheck="false" placeholder="JSON array of argument arrays, e.g. [[20], [80]]"></textarea>
+      </div>
+    </section>
+
+    <!-- Right panel: Execution telemetry & results -->
+    <section class="card">
+      <div class="card-head">
+        <span id="outTitle">Execution Output &amp; Telemetry</span>
+        <span id="execBadge">Idle</span>
+      </div>
+      <div class="output-body" id="outputBody">
+        <div class="metrics">
+          <div class="metric"><div class="k">Deterministic Instructions</div><div class="v" id="mIns">—</div></div>
+          <div class="metric"><div class="k">WASM Wall Time</div><div class="v" id="mTime">—</div></div>
+          <div class="metric"><div class="k">Peak Call Depth</div><div class="v" id="mDepth">—</div></div>
+        </div>
+        <div>
+          <div class="sec-title">Return Value / Diagnostics</div>
+          <pre id="valOut">Click "Run" or press Ctrl+Enter to compile &amp; execute inside WebAssembly.</pre>
+        </div>
+        <div id="stdoutWrap" class="hidden">
+          <div class="sec-title">Stdout</div>
+          <pre id="stdoutOut"></pre>
+        </div>
+        <div id="profileWrap" class="hidden">
+          <div class="sec-title">Function Instruction Hotspots</div>
+          <div id="profileOut"></div>
+        </div>
+        <div id="diffWrap" class="hidden">
+          <div class="sec-title">Shadow Dual-Run Field Diff</div>
+          <div id="diffOut"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>Zero backend server · Compiles &amp; executes inside your browser via WebAssembly · Deterministic resource bounds</span>
+    <span>
+      <a href="https://github.com/sulinaillqw-cpu/qi-language" target="_blank" rel="noreferrer">GitHub Repo</a> ·
+      <a href="https://github.com/sulinaillqw-cpu/qi-language/releases/latest" target="_blank" rel="noreferrer">Downloads (Windows / Linux / macOS)</a>
+    </span>
+  </footer>
+
+  <script>
+    const PRESETS = [
+      {
+        id: "ai_guardrail",
+        title: "1. AI Agent Security Guardrail (SSRF + SQLi)",
+        fn: "guard_tool",
+        args: '["http_fetch", "https://169.254.169.254/latest/meta-data/"]',
+        code: `import qi_std.net as net
+import qi_std.pattern as pat
+
+struct Decision {
+    allow: Bool,
+    reason: String
+}
+
+pub fun guard_tool(tool: String, target: String) -> Decision {
+    if tool == "http_fetch" {
+        if net.is_blocked_egress_host(target) {
+            return Decision(allow: false, reason: "DENY_SSRF_METADATA_OR_PRIVATE_IP")
+        }
+        return Decision(allow: true, reason: "ALLOW_PUBLIC_EGRESS")
+    }
+    if tool == "sql_query" {
+        if pat.matches("(?i)(drop|delete|truncate|alter)\\\\s+", target) {
+            return Decision(allow: false, reason: "DENY_DESTRUCTIVE_SQL")
+        }
+        return Decision(allow: true, reason: "ALLOW_READONLY_SQL")
+    }
+    return Decision(allow: false, reason: "DENY_UNKNOWN_TOOL")
+}`
+      },
+      {
+        id: "jwt_hs256",
+        title: "2. JWT HS256 Sign & Verify (Zero-Unsafe Crypto)",
+        fn: "main",
+        args: "[]",
+        code: `import qi_std.jwt as jwt
+
+fun main() {
+    let secret = "qi-playground-secret"
+    let token = jwt.sign_hs256("{\\"sub\\":\\"agent-42\\",\\"role\\":\\"admin\\",\\"exp\\":2000000000}", secret)
+    println("Signed JWT: " + token)
+
+    match jwt.verify_hs256(token, secret, 1900000000, 30) {
+        jwt.JwtResult::Ok(tok) => {
+            let role = jwt.claim_string_or(tok, "role", "guest")
+            println(f"Verified! sub={tok.sub}, role={role}")
+        }
+        jwt.JwtResult::Err(err) => println("Verify failed: " + err)
+    }
+}`
+      },
+      {
+        id: "finance_decimal",
+        title: "3. Exact Financial Pricing (qi_std.decimal)",
+        fn: "quote_vip",
+        args: '["199.95", 3]',
+        code: `import qi_std.decimal as dec
+
+pub fun quote_vip(unit_price: String, qty: Int) -> String {
+    match dec.parse(unit_price) {
+        dec.DecimalResult::Err(err) => return "ERR:" + err
+        dec.DecimalResult::Ok(price) => {
+            let subtotal = dec.mul(price, dec.from_int(qty))
+            match dec.parse("0.85") {
+                dec.DecimalResult::Ok(rate) => {
+                    let net = dec.mul(subtotal, rate)
+                    let final_price = dec.round(net, 2, dec.RoundingMode::HalfEven)
+                    return "USD " + dec.to_string(final_price)
+                }
+                dec.DecimalResult::Err(err) => return "ERR:" + err
+            }
+        }
+    }
+}`
+      },
+      {
+        id: "hash_bitwise",
+        title: "4. SHA-256 / HMAC + Checked Bitwise Ops",
+        fn: "main",
+        args: "[]",
+        code: `import qi_std.hash as hash
+
+fun main() {
+    println("SHA-256('abc')  = " + hash.sha256("abc"))
+    println("HMAC-SHA256     = " + hash.hmac_sha256("key", "The quick brown fox"))
+    let flags = 0b1010_0101
+    let mask = 0x0F
+    println(f"flags & 0x0F    = {flags & mask}")
+    println(f"1 << 10         = {1 << 10}")
+}`
+      },
+      {
+        id: "closures_list",
+        title: "5. Closures, f-Strings & Persistent Lists",
+        fn: "main",
+        args: "[]",
+        code: `import qi_std.list as list
+
+fun main() {
+    let scores = [42, 88, 95, 61, 100, 73]
+    let high = list.filter(scores, fun(x: Int) -> Bool { return x >= 80 })
+    let total = list.fold(high, 0, fun(acc: Int, x: Int) -> Int { return acc + x })
+    println(f"High scores count = {list_length(high)}, sum = {total}")
+}`
+      }
+    ];
+
+    const SHADOW_DEFAULT = {
+      fn: "allow_transfer",
+      base: `pub fun allow_transfer(amount: Int, tier: String) -> String {
+    if tier == "vip" && amount <= 10000 { return "ALLOW" }
+    if amount <= 1000 { return "ALLOW" }
+    return "REVIEW"
+}`,
+      cand: `pub fun allow_transfer(amount: Int, tier: String) -> String {
+    if tier == "vip" && amount <= 5000 { return "ALLOW" }
+    if amount <= 1000 { return "ALLOW" }
+    return "DENY_RISK_CAP"
+}`,
+      inputs: `[[500, "std"], [2500, "std"], [4000, "vip"], [8000, "vip"]]`
+    };
+
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    let wasm = null;
+
+    function callWasmStr(fnName, str) {
+      if (!wasm) throw new Error("WASM runtime still loading");
+      const bytes = enc.encode(str);
+      const inPtr = wasm.qi_wasm_alloc(bytes.length);
+      new Uint8Array(wasm.memory.buffer, inPtr, bytes.length).set(bytes);
+      const outPtr = wasm[fnName](inPtr, bytes.length);
+      wasm.qi_wasm_free(inPtr, bytes.length);
+      const outLen = wasm.qi_wasm_last_len();
+      const outStr = dec.decode(new Uint8Array(wasm.memory.buffer, outPtr, outLen));
+      wasm.qi_wasm_free(outPtr, outLen);
+      return JSON.parse(outStr);
+    }
+
+    function callWasmNoArg(fnName) {
+      const outPtr = wasm[fnName]();
+      const outLen = wasm.qi_wasm_last_len();
+      const outStr = dec.decode(new Uint8Array(wasm.memory.buffer, outPtr, outLen));
+      wasm.qi_wasm_free(outPtr, outLen);
+      return JSON.parse(outStr);
+    }
+
+    async function initWasm() {
+      const status = document.getElementById("status");
+      try {
+        let mod;
+        try {
+          mod = await WebAssembly.instantiateStreaming(fetch("./qi_wasm.wasm"), {});
+        } catch (_) {
+          const resp = await fetch("./qi_wasm.wasm");
+          const buf = await resp.arrayBuffer();
+          mod = await WebAssembly.instantiate(buf, {});
+        }
+        wasm = mod.instance.exports;
+        status.textContent = "WASM Ready · Zero-Unsafe Sandbox";
+        status.classList.add("ready");
+        runCurrent();
+      } catch (err) {
+        status.textContent = "Failed to load qi_wasm.wasm: " + err.message;
+        status.style.color = "var(--err)";
+      }
+    }
+
+    function renderRunResult(res, elapsedMs) {
+      document.getElementById("diffWrap").classList.add("hidden");
+      const badge = document.getElementById("execBadge");
+      document.getElementById("mIns").textContent = res.instructions != null ? res.instructions.toLocaleString() : "—";
+      document.getElementById("mTime").textContent = elapsedMs.toFixed(2) + " ms";
+      document.getElementById("mDepth").textContent = res.peak_frames != null ? String(res.peak_frames) : "—";
+
+      const valOut = document.getElementById("valOut");
+      const stdoutWrap = document.getElementById("stdoutWrap");
+      const profileWrap = document.getElementById("profileWrap");
+
+      if (res.ok) {
+        badge.innerHTML = '<span class="tag-ok">OK</span>';
+        valOut.textContent = JSON.stringify(res.value, null, 2);
+      } else {
+        badge.innerHTML = '<span class="tag-err">FAILED (' + (res.stage || "error") + ')</span>';
+        valOut.textContent = JSON.stringify(res.diagnostics || res.error || res, null, 2);
+      }
+
+      if (res.stdout && res.stdout.length > 0) {
+        stdoutWrap.classList.remove("hidden");
+        document.getElementById("stdoutOut").textContent = res.stdout;
+      } else {
+        stdoutWrap.classList.add("hidden");
+      }
+
+      if (res.profile && res.profile.length > 0) {
+        profileWrap.classList.remove("hidden");
+        const container = document.getElementById("profileOut");
+        container.innerHTML = "";
+        for (const row of res.profile) {
+          const el = document.createElement("div");
+          el.className = "bar-row";
+          el.innerHTML = `<div><div>${row.name}</div><div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, row.self_pct)}%"></div></div></div><div style="text-align:right">${row.self_instructions.toLocaleString()}</div><div style="text-align:right;color:var(--muted)">${row.self_pct}%</div>`;
+          container.appendChild(el);
+        }
+      } else {
+        profileWrap.classList.add("hidden");
+      }
+    }
+
+    function runCurrent() {
+      if (!wasm) return;
+      let args = [];
+      try {
+        args = JSON.parse(document.getElementById("argsInput").value || "[]");
+      } catch (e) {
+        renderRunResult({ ok: false, stage: "args", error: "Invalid JSON args: " + e.message }, 0);
+        return;
+      }
+      const req = {
+        source: document.getElementById("codeEditor").value,
+        function: document.getElementById("fnInput").value.trim() || "main",
+        args,
+        max_instructions: Number(document.getElementById("maxInsInput").value) || 500000,
+        profile: true
+      };
+      const t0 = performance.now();
+      const res = callWasmStr("qi_wasm_run", JSON.stringify(req));
+      const dt = performance.now() - t0;
+      renderRunResult(res, dt);
+    }
+
+    function checkCurrent() {
+      if (!wasm) return;
+      const t0 = performance.now();
+      const res = callWasmStr("qi_wasm_check", document.getElementById("codeEditor").value);
+      const dt = performance.now() - t0;
+      document.getElementById("diffWrap").classList.add("hidden");
+      document.getElementById("stdoutWrap").classList.add("hidden");
+      document.getElementById("profileWrap").classList.add("hidden");
+      document.getElementById("mIns").textContent = "check";
+      document.getElementById("mTime").textContent = dt.toFixed(2) + " ms";
+      document.getElementById("mDepth").textContent = String(res.function_count ?? "—");
+      document.getElementById("execBadge").innerHTML = res.ok
+        ? '<span class="tag-ok">CHECK OK</span>'
+        : '<span class="tag-err">DIAGNOSTICS</span>';
+      document.getElementById("valOut").textContent = JSON.stringify(res, null, 2);
+    }
+
+    function runShadowDiff() {
+      if (!wasm) return;
+      let inputs = [];
+      try {
+        inputs = JSON.parse(document.getElementById("shadowInputs").value || "[]");
+      } catch (e) {
+        document.getElementById("valOut").textContent = "Invalid shadow inputs JSON: " + e.message;
+        return;
+      }
+      const t0 = performance.now();
+      const res = callWasmStr("qi_wasm_shadow_diff", JSON.stringify({
+        baseline_source: document.getElementById("baseEditor").value,
+        candidate_source: document.getElementById("candEditor").value,
+        function: SHADOW_DEFAULT.fn,
+        inputs
+      }));
+      const dt = performance.now() - t0;
+      document.getElementById("stdoutWrap").classList.add("hidden");
+      document.getElementById("profileWrap").classList.add("hidden");
+      document.getElementById("mIns").textContent = `${res.matched}/${res.total} match`;
+      document.getElementById("mTime").textContent = dt.toFixed(2) + " ms";
+      document.getElementById("mDepth").textContent = `${res.diverged} diff`;
+      document.getElementById("execBadge").innerHTML = res.diverged === 0
+        ? '<span class="tag-ok">100% MATCH</span>'
+        : `<span class="tag-warn">${res.diverged} DIVERGED</span>`;
+      document.getElementById("valOut").textContent = `Shadow dual-run complete: ${res.matched} matched, ${res.diverged} diverged out of ${res.total} cases.`;
+      const wrap = document.getElementById("diffWrap");
+      const out = document.getElementById("diffOut");
+      wrap.classList.remove("hidden");
+      out.innerHTML = "";
+      for (const c of (res.cases || [])) {
+        const div = document.createElement("div");
+        div.className = "diff-row";
+        div.style.marginBottom = "8px";
+        div.innerHTML = `<span class="${c.matched ? "tag-ok" : "tag-warn"}">[Case #${c.case_index} ${c.matched ? "MATCH" : "DIVERGED"}]</span> ` +
+          `baseline=${JSON.stringify(c.baseline_value)} (${c.baseline_instructions} ins) → candidate=${JSON.stringify(c.candidate_value)} (${c.candidate_instructions} ins, Δ${c.instruction_delta})`;
+        out.appendChild(div);
+      }
+    }
+
+    // Wire UI
+    const sel = document.getElementById("presetSelect");
+    for (const p of PRESETS) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.title;
+      sel.appendChild(opt);
+    }
+    function loadPreset(id) {
+      const p = PRESETS.find(x => x.id === id) || PRESETS[0];
+      document.getElementById("codeEditor").value = p.code;
+      document.getElementById("fnInput").value = p.fn;
+      document.getElementById("argsInput").value = p.args;
+    }
+    sel.addEventListener("change", () => { loadPreset(sel.value); runCurrent(); });
+
+    // Load from URL hash if shared
+    if (location.hash.startsWith("#code=")) {
+      try {
+        const raw = atob(decodeURIComponent(location.hash.slice(6)));
+        const decoded = dec.decode(Uint8Array.from(raw, c => c.charCodeAt(0)));
+        document.getElementById("codeEditor").value = decoded;
+        document.getElementById("fnInput").value = "main";
+        document.getElementById("argsInput").value = "[]";
+      } catch (_) {
+        loadPreset(PRESETS[0].id);
+      }
+    } else {
+      loadPreset(PRESETS[0].id);
+    }
+
+    document.getElementById("baseEditor").value = SHADOW_DEFAULT.base;
+    document.getElementById("candEditor").value = SHADOW_DEFAULT.cand;
+    document.getElementById("shadowInputs").value = SHADOW_DEFAULT.inputs;
+
+    document.getElementById("btnRun").addEventListener("click", runCurrent);
+    document.getElementById("btnCheck").addEventListener("click", checkCurrent);
+    document.getElementById("btnShadowRun").addEventListener("click", runShadowDiff);
+    document.getElementById("btnSpec").addEventListener("click", () => {
+      if (!wasm) return;
+      const spec = callWasmNoArg("qi_wasm_spec");
+      document.getElementById("stdoutWrap").classList.add("hidden");
+      document.getElementById("profileWrap").classList.add("hidden");
+      document.getElementById("diffWrap").classList.add("hidden");
+      document.getElementById("execBadge").innerHTML = '<span class="tag-ok">llms.txt</span>';
+      document.getElementById("valOut").textContent = spec.llms_txt;
+    });
+    document.getElementById("btnShare").addEventListener("click", async () => {
+      const bytes = enc.encode(document.getElementById("codeEditor").value);
+      let bin = "";
+      for (const b of bytes) bin += String.fromCharCode(b);
+      const url = location.origin + location.pathname + "#code=" + encodeURIComponent(btoa(bin));
+      history.replaceState(null, "", url);
+      try { await navigator.clipboard.writeText(url); } catch (_) {}
+      document.getElementById("execBadge").innerHTML = '<span class="tag-ok">Share URL Copied</span>';
+    });
+
+    document.getElementById("tabRun").addEventListener("click", () => {
+      document.getElementById("tabRun").classList.add("active");
+      document.getElementById("tabShadow").classList.remove("active");
+      document.getElementById("runEditorCard").classList.remove("hidden");
+      document.getElementById("shadowEditorCard").classList.add("hidden");
+    });
+    document.getElementById("tabShadow").addEventListener("click", () => {
+      document.getElementById("tabShadow").classList.add("active");
+      document.getElementById("tabRun").classList.remove("active");
+      document.getElementById("shadowEditorCard").classList.remove("hidden");
+      document.getElementById("runEditorCard").classList.add("hidden");
+      runShadowDiff();
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        if (document.getElementById("tabShadow").classList.contains("active")) runShadowDiff();
+        else runCurrent();
+      }
+    });
+
+    initWasm();
+  </script>
+</body>
+</html>

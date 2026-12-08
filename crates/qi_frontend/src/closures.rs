@@ -134,6 +134,7 @@ fn collect_free_expression(
         }
         ExprKind::Specialize { value, .. }
         | ExprKind::Unary { expr: value, .. }
+        | ExprKind::Try { expr: value }
         | ExprKind::FieldRead { value, .. } => {
             collect_free_expression(value, bound, free, observe)?
         }

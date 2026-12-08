@@ -17,15 +17,7 @@ fun repeat(value: String, count: Int) -> String {
 }
 
 fun slice_chars(value: String, start: Int, end: Int) -> String {
-    let first = start
-    let last = end
-    if first < 0 { first = 0 }
-    if last > string_length(value) { last = string_length(value) }
-    let result = ""
-    for index in first..last {
-        result = result + string_from_char(string_char_at(value, index))
-    }
-    return result
+    return string_slice_chars(value, start, end)
 }
 
 /// Trims leading and trailing ASCII whitespace (` `, `\t`, `\n`, `\r`).
@@ -134,35 +126,7 @@ fun contains_icase_ascii(haystack: String, needle: String) -> Bool {
 }
 
 fun index_of_from(haystack: String, needle: String, start: Int) -> Int {
-    let hlen = string_length(haystack)
-    let nlen = string_length(needle)
-    let from = start
-    if from < 0 { from = 0 }
-    if nlen == 0 {
-        if from <= hlen { return from }
-        return -1
-    }
-    if nlen > hlen || from > hlen - nlen {
-        return -1
-    }
-    let first_ch = string_char_at(needle, 0)
-    let limit = hlen - nlen + 1
-    for i in from..limit {
-        if string_char_at(haystack, i) != first_ch {
-            continue
-        }
-        let ok = true
-        for j in 1..nlen {
-            if string_char_at(haystack, i + j) != string_char_at(needle, j) {
-                ok = false
-                break
-            }
-        }
-        if ok {
-            return i
-        }
-    }
-    return -1
+    return string_index_of(haystack, needle, start)
 }
 
 fun index_of(haystack: String, needle: String) -> Int {

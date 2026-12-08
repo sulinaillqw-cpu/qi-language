@@ -69,6 +69,19 @@ fun map_remove<K,V>(map: Map<K,V>, key: K) -> Map<K,V> {
 }
 "#;
 
+/// Core generic `Option<T>` and `Result<T, E>` prelude enums, injected unless
+/// the user program defines its own `Option` or `Result` declaration.
+pub(super) const OPTION_RESULT_SOURCE: &str = r#"
+enum Option<T> {
+    Some(T)
+    None
+}
+enum Result<T, E> {
+    Ok(T)
+    Err(E)
+}
+"#;
+
 pub(super) fn is_function(name: &str) -> bool {
     matches!(
         name,

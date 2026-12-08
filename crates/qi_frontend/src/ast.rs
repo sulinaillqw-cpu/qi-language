@@ -435,6 +435,12 @@ pub enum ExprKind {
         /// Right operand.
         right: Box<Expr>,
     },
+    /// Postfix `?` error/option propagation (`expr?`).
+    Try {
+        /// Operand yielding `Result<T, E>`, `Option<T>`, `ResultInt`, `OptionInt`,
+        /// or a compatible `Ok`/`Err` or `Some`/`None` enum.
+        expr: Box<Expr>,
+    },
 }
 
 /// Monomorphized flat map literal payload, boxed to keep `ExprKind` compact.

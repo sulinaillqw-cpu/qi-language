@@ -1651,6 +1651,84 @@ impl Engine<'_, '_, '_, '_, '_> {
                     };
                     self.produce(span, |values| values.boolean(equal))?;
                 }
+                Instruction::StringSliceChars { .. } => {
+                    let end = self.integer(span)?;
+                    let start = self.integer(span)?;
+                    let value = self.pop(span)?;
+                    let sliced = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::string_slice_chars_checked(text, start, end, |work| {
+                            control.charge_work(work, Some(span))
+                        })?
+                    };
+                    self.new_string(&sliced, span)?;
+                }
+                Instruction::StringIndexOf { .. } => {
+                    let from = self.integer(span)?;
+                    let needle = self.pop(span)?;
+                    let haystack = self.pop(span)?;
+                    let index = {
+                        let hay_text = self
+                            .values
+                            .as_string(&haystack)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let needle_text = self
+                            .values
+                            .as_string(&needle)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::string_index_of_checked(hay_text, needle_text, from, |work| {
+                            control.charge_work(work, Some(span))
+                        })?
+                    };
+                    self.produce(span, |values| values.integer(index))?;
+                }
+                Instruction::CodecBase64UrlEncode { .. } => {
+                    let value = self.pop(span)?;
+                    let encoded = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::codec_base64url_encode_checked(text, |work| {
+                            control.charge_work(work, Some(span))
+                        })?
+                    };
+                    self.new_string(&encoded, span)?;
+                }
+                Instruction::CodecBase64UrlDecode { .. } => {
+                    let value = self.pop(span)?;
+                    let decoded = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::codec_base64url_decode_checked(text, |work| {
+                            control.charge_work(work, Some(span))
+                        })?
+                    };
+                    self.new_string(&decoded, span)?;
+                }
+                Instruction::CodecHexToBase64Url { .. } => {
+                    let value = self.pop(span)?;
+                    let encoded = {
+                        let text = self
+                            .values
+                            .as_string(&value)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        let control = &mut self.control;
+                        lyi_stdlib::codec_hex_to_base64url_checked(text, |work| {
+                            control.charge_work(work, Some(span))
+                        })?
+                    };
+                    self.new_string(&encoded, span)?;
+                }
                 Instruction::IntLess { .. } => self.compare(span, |left, right| left < right)?,
                 Instruction::IntLessOrEqual { .. } => {
                     self.compare(span, |left, right| left <= right)?

@@ -676,6 +676,11 @@ impl Vm {
                 | Instruction::CryptoSha256 { .. }
                 | Instruction::CryptoHmacSha256 { .. }
                 | Instruction::CryptoConstantTimeEq { .. }
+                | Instruction::StringSliceChars { .. }
+                | Instruction::StringIndexOf { .. }
+                | Instruction::CodecBase64UrlEncode { .. }
+                | Instruction::CodecBase64UrlDecode { .. }
+                | Instruction::CodecHexToBase64Url { .. }
                 | Instruction::ListNew { .. }
                 | Instruction::ListLength { .. }
                 | Instruction::ListGet { .. }

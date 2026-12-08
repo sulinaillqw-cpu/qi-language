@@ -394,7 +394,7 @@ fun base64url_encode_bytes(bytes: List<Int>) -> String {
 
 /// Encodes a UTF-8 `String` using unpadded RFC 4648 Base64URL (`-`, `_`).
 fun base64url_encode(text: String) -> String {
-    return base64url_encode_bytes(utf8_encode_bytes(text))
+    return codec_base64url_encode(text)
 }
 
 /// Decodes an RFC 4648 Base64URL string (padded or unpadded) into raw bytes (`0..=255`).
@@ -404,10 +404,20 @@ fun base64url_decode_bytes(encoded: String) -> BytesResult {
 
 /// Decodes an RFC 4648 Base64URL string (padded or unpadded) into a UTF-8 `String`.
 fun base64url_decode(encoded: String) -> CodecResult {
-    match base64url_decode_bytes(encoded) {
-        BytesResult::Ok(bytes) => { return utf8_decode_bytes(bytes) }
-        BytesResult::Err(msg) => { return CodecResult::Err(msg) }
+    let raw = codec_base64url_decode(encoded)
+    if string_char_at(raw, 0) == 43 {
+        return CodecResult::Ok(string_slice_chars(raw, 1, string_length(raw)))
     }
+    return CodecResult::Err(string_slice_chars(raw, 1, string_length(raw)))
+}
+
+/// Converts an even-length hexadecimal string directly to unpadded RFC 4648 Base64URL.
+fun hex_to_base64url(hex: String) -> CodecResult {
+    let raw = codec_hex_to_base64url(hex)
+    if string_char_at(raw, 0) == 43 {
+        return CodecResult::Ok(string_slice_chars(raw, 1, string_length(raw)))
+    }
+    return CodecResult::Err(string_slice_chars(raw, 1, string_length(raw)))
 }
 
 priv fun is_url_unreserved(b: Int) -> Bool {

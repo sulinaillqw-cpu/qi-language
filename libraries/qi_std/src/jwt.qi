@@ -138,11 +138,11 @@ pub fun verify_hs256(token: String, secret: String, now_unix_sec: Int, leeway_se
             let signing_input = parts[0] + "." + parts[1]
             let tag_hex = hash.hmac_sha256(secret, signing_input)
             let expected_sig = ""
-            match codec.hex_decode_bytes(tag_hex) {
-                codec.BytesResult::Ok(tag_bytes) => {
-                    expected_sig = codec.base64url_encode_bytes(tag_bytes)
+            match codec.hex_to_base64url(tag_hex) {
+                codec.CodecResult::Ok(sig_b64) => {
+                    expected_sig = sig_b64
                 }
-                codec.BytesResult::Err(msg) => {
+                codec.CodecResult::Err(msg) => {
                     return JwtResult::Err("internal JWT signature encoding error: " + msg)
                 }
             }
@@ -160,11 +160,9 @@ pub fun sign_hs256(payload_json: String, secret: String) -> String {
     let payload_b64 = codec.base64url_encode(payload_json)
     let signing_input = header_b64 + "." + payload_b64
     let tag_hex = hash.hmac_sha256(secret, signing_input)
-    return match codec.hex_decode_bytes(tag_hex) {
-        codec.BytesResult::Ok(tag_bytes) => {
-            signing_input + "." + codec.base64url_encode_bytes(tag_bytes)
-        }
-        codec.BytesResult::Err(_) => signing_input + "."
+    return match codec.hex_to_base64url(tag_hex) {
+        codec.CodecResult::Ok(sig_b64) => signing_input + "." + sig_b64
+        codec.CodecResult::Err(_) => signing_input + "."
     }
 }
 

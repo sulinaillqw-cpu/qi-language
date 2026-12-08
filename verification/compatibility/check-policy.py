@@ -64,7 +64,7 @@ def main() -> int:
     try:
         policy = json.loads(read(policy_path).decode("utf-8-sig"))
         check("policy_schema", policy["policy_schema"], 1)
-        check("declared_reader_set", policy["artifact"]["read_versions"], [10, 11, 12, 13, 14])
+        check("declared_reader_set", policy["artifact"]["read_versions"], [10, 11, 12, 13, 14, 15])
         check("declared_product_journal", policy["storage"]["journal_mode"], "DELETE")
         versions = {}
         for component, relative in policy["component_manifests"].items():
@@ -79,6 +79,7 @@ def main() -> int:
             "NEW_ARTIFACT_FORMAT_VERSION": policy["artifact"]["typed_writer_version"],
             "FLOAT_ARTIFACT_FORMAT_VERSION": policy["artifact"]["float_writer_version"],
             "V13_ARTIFACT_FORMAT_VERSION": policy["artifact"]["v13_writer_version"],
+            "V14_ARTIFACT_FORMAT_VERSION": policy["artifact"]["v14_writer_version"],
             "LATEST_ARTIFACT_FORMAT_VERSION": policy["artifact"]["default_writer_version"],
         }.items():
             check(name, constant(codec_path, name), expected)

@@ -875,6 +875,11 @@ fn check_metadata(
                 | Instruction::CryptoSha256 { .. }
                 | Instruction::CryptoHmacSha256 { .. }
                 | Instruction::CryptoConstantTimeEq { .. }
+                | Instruction::StringSliceChars { .. }
+                | Instruction::StringIndexOf { .. }
+                | Instruction::CodecBase64UrlEncode { .. }
+                | Instruction::CodecBase64UrlDecode { .. }
+                | Instruction::CodecHexToBase64Url { .. }
                 | Instruction::IntLess { .. }
                 | Instruction::IntLessOrEqual { .. }
                 | Instruction::IntGreater { .. }
@@ -1620,6 +1625,23 @@ fn transfer(
         }
         Instruction::CryptoConstantTimeEq { .. } => {
             binary(state, Type::String, Type::String, Type::Bool, budget, at)?
+        }
+        Instruction::StringSliceChars { .. } => {
+            expect(state, &Type::Int, budget, at)?;
+            expect(state, &Type::Int, budget, at)?;
+            expect(state, &Type::String, budget, at)?;
+            push(state, Type::String, budget, at)?;
+        }
+        Instruction::StringIndexOf { .. } => {
+            expect(state, &Type::Int, budget, at)?;
+            expect(state, &Type::String, budget, at)?;
+            expect(state, &Type::String, budget, at)?;
+            push(state, Type::Int, budget, at)?;
+        }
+        Instruction::CodecBase64UrlEncode { .. }
+        | Instruction::CodecBase64UrlDecode { .. }
+        | Instruction::CodecHexToBase64Url { .. } => {
+            unary(state, Type::String, Type::String, budget, at)?
         }
         Instruction::IntLess { .. }
         | Instruction::IntLessOrEqual { .. }

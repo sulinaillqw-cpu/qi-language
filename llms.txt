@@ -1,0 +1,75 @@
+# Qi (鳍) v1.0 — AI Agent Reference Card (llms.txt)
+# Deterministic, zero-unsafe, bounded-resource policy & business rule language (.qi -> .lybc)
+# Repo: https://github.com/sulinaillqw-cpu/qi-language
+
+## 1. Hard Syntax Rules (Read First to Avoid 99% of Compile Errors)
+- **No semicolons `;`**: statements are newline-separated.
+- **Keywords**: `fun` (NOT `fn`), `let` (NOT `var`/`const`/`mut` — locals are reassignable; params, match bindings, and closure captures are read-only), `struct`, `enum`, `match`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `module`, `import`, `as`, `pub`, `priv`, `true`, `false`.
+- **Entry point**: `fun main() { ... }` (0 params, returns Unit). Bare early `return` is supported in `Unit` functions.
+- **Struct literals MUST use named fields**: `Point(x: 1, y: 2)` (NOT `Point(1, 2)`). Immutable update: `Point(x: 9, ..p)` or `Point(..p)`.
+- **Enum variants use `::`**: `Status::Ok(42)`, `json.JsonParseResult::Err(msg)`.
+- **Built-in generic `Option<T>` & `Result<T, E>`**: always available with no import! Inside a function returning `Result<T, E>` or `Option<T>`, you can write `return Result::Ok(v)`, `return Result::Err(e)`, `return Option::Some(v)`, or `return Option::None` without repeating `<T, E>`.
+- **Postfix `?` error propagation**: `expr?` unwraps `Ok(v)`/`Some(v)` and early-returns `Err(e)`/`None` seamlessly across `Result<T, E>`, `Option<T>`, `ResultInt`, `OptionInt`, AND any `qi_std` `Ok`/`Err` enum (e.g. `jwt.verify_hs256(...)?` and `json.parse(...)?` directly inside `fun f(...) -> Result<MyVal, String>`!).
+- **Empty collections require explicit types**: `List<Int>()`, `Map<String, Int>()`. Non-empty literals: `[1, 2, 3]`, `Map { "a": 1, "b": 2 }`.
+- **Line continuation**: put binary operators at the END of the previous line (`a +\n  b`), NEVER at the start of the next line.
+- **Types**: `Int` (checked i64), `Float` (finite f64, no NaN/Inf), `Bool`, `String` (UTF-8), `Unit`, `List<T>` (no direct `List<List<T>>` — wrap in a struct), `Map<K, V>`, `Option<T>`, `Result<T, E>`, `fun(T) -> U`, nominal `struct`/`enum`.
+- **Literals**: `1_000_000`, `0xFF_00`, `0b1010_0101`, `0o755`, `3.141_592`, raw strings `r"raw\path"` / `r#"a "b""#`, format strings `f"id={x + 1}"` (escape literal braces as `{{` `}}`).
+- **Operators (high -> low precedence)**: unary `- ! ~` > postfix `. () [] ?` > `* / %` > `+ -` > `<< >>` (checked `0..64`) > `&` > `^` > `|` > `== != < <= > >=` > `&&` > `||`. Compound assign: `+= -= *= /= %= &= |= ^= <<= >>=`.
+- **Control flow & expressions**:
+  - `if cond { a } else { b }` and `if let Enum::V(x) = e { x } else { fb }` work as expressions (require `else`).
+  - `match x { 200 | 201 => "ok", 401 if strict => "deny", _ => "other" }` works as expression (statement `match` arms use braces `{ ... }`).
+  - Exhaustiveness: `enum` covers all variants or `_`; `Bool` covers `true` & `false` or `_`; `Int`/`String` require `_`. Guarded arms (`if cond`) do NOT satisfy exhaustiveness. Or-patterns (`A | B`) cannot bind variables.
+  - Loops: `for i in 0..n { ... }`, `for item in list { ... }`, `while cond { ... }`.
+
+## 2. Built-in Prelude Functions (Always Available, No Import Needed)
+- I/O & assertions: `print(v)`, `println(v)`, `assert(cond: Bool)`
+- Collections: `list_length(xs) -> Int`, `list_get(xs, i) -> T` (or `xs[i]`), `list_append(xs, v) -> List<T>`, `list_set(xs, i, v) -> List<T>`, `list_remove(xs, i) -> List<T>`, `map_new<K, V>()`, `map_length(m) -> Int`, `map_contains(m, k) -> Bool`, `map_get(m, k, fallback) -> V`, `map_put(m, k, v) -> Map<K, V>`, `map_remove(m, k) -> Map<K, V>`
+- Strings & conversions: `string_length(s) -> Int`, `string_char_at(s, i) -> Int`, `string_from_char(code) -> String`, `string_with_char_at(s, i, code) -> String`, `string_slice_chars(s, start, end) -> String`, `string_index_of(hay, needle, from) -> Int`, `string_concat(a, b) -> String` (or `a + b`), `string_contains(s, sub) -> Bool`, `string_equals(a, b) -> Bool` (or `a == b`), `string_is_empty(s) -> Bool`, `int_to_string(n) -> String`, `int_from_string(s) -> ResultInt`, `int_to_float(n) -> Float`, `float_to_int(f) -> Int`, `float_to_string(f) -> String`, `float_from_string(s) -> Float`
+- Native v14/v15 zero-unsafe crypto & codec (microsecond speed, chunk-metered): `crypto_sha256(text) -> String`, `crypto_hmac_sha256(key, msg) -> String`, `crypto_constant_time_eq(a, b) -> Bool`, `codec_base64url_encode(text) -> String`, `codec_base64url_decode(b64url) -> String`, `codec_hex_to_base64url(hex) -> String`
+
+## 3. Embedded Standard Library (`import qi_std.<mod> as <alias>`)
+Auto-embedded in `qi` CLI, `qi_host_sdk`, and `qi_wasm` — no `qi.toml` needed for single-file scripts:
+- `qi_std.hash`: `sha256(s)`, `hmac_sha256(key, msg)`, `constant_time_eq(a, b)`, `sha256_bytes(bytes)`, `hmac_sha256_bytes(k, m)`, `fnv1a_32(s) -> Int`
+- `qi_std.codec`: `utf8_encode_bytes(s)`, `utf8_decode_bytes(bs) -> CodecResult`, `hex_encode(s)`, `hex_decode(s) -> CodecResult`, `hex_encode_bytes(bs)`, `hex_decode_bytes(s) -> BytesResult`, `hex_to_base64url(hex) -> CodecResult`, `base64_encode(s)`, `base64_decode(s) -> CodecResult`, `base64url_encode(s)`, `base64url_decode(s) -> CodecResult`, `base64url_encode_bytes(bs)`, `base64url_decode_bytes(s) -> BytesResult`, `url_encode(s)`, `url_decode(s) -> CodecResult`
+- `qi_std.jwt`: `decode_unverified(tok) -> JwtResult`, `check_time_claims(tok, now_sec, leeway) -> JwtResult`, `verify_hs256(tok, secret, now_sec, leeway) -> JwtResult`, `sign_hs256(payload_json, secret) -> String`, `claim_string_or(tok, path, fb)`, `claim_int_or(tok, path, fb)`, `claim_bool_or(tok, path, fb)`
+- `qi_std.json`: `parse(s) -> JsonParseResult` (rejects duplicate keys), `root(doc)`, `kind_of(doc, node)`, `get_path(doc, path)`, `path_string_or(doc, path, fb)`, `path_int_or(doc, path, fb)`, `path_float_or(doc, path, fb)`, `path_bool_or(doc, path, fb)`, `stringify(doc, node)`, `escape_string(s)`, Builder: `field(k, v)`, `json_null()`, `json_bool(b)`, `json_int(n)`, `json_float(f)`, `json_string(s)`, `json_array(items)`, `json_object(fields)`
+- `qi_std.decimal`: `from_int(n)`, `parse(s) -> DecimalResult`, `add/sub/mul/div_round(a, b, scale, mode)`, `cmp(a, b)`, `to_string(d)`, `RoundingMode::{HalfUp, HalfEven, Trunc, Floor, Ceil}`
+- `qi_std.pattern`: Thompson NFA O(|states|*|text|) ReDoS-safe regex: `compile(pat)`, `compile_icase(pat)`, `matches(pat, text)`, `full_matches(pat, text)`, `prepare(pat)`, `compile_set(pats)`
+- `qi_std.net`: `parse_url(s) -> UrlResult`, `parse_ipv4(s) -> Ipv4Result`, `parse_ipv4_lenient(s) -> Ipv4Result`, `is_private_or_loopback_ipv4(ip) -> Bool`, `ipv4_in_cidr(ip, cidr) -> CidrResult`, `is_blocked_egress_host(host) -> Bool`
+- `qi_std.datetime`: `parse_rfc3339(s)`, `format_rfc3339(dt)`, `to_unix_seconds(dt)`, `from_unix_seconds(sec)`, `is_weekend(dt)`, `in_window(dt, start, end)`
+- `qi_std.text`: `trim_ascii`, `starts_with`, `ends_with`, `to_lower_ascii`, `to_upper_ascii`, `contains`, `contains_icase_ascii`, `index_of`, `split`, `join`, `replace_all`, `slice_chars`, `strip_prefix`, `strip_suffix`, `repeat`, `pad_left`, `pad_right`, `lines`
+- `qi_std.list`: `contains`, `count`, `take`, `drop`, `reverse`, `first_or`, `last_or`, `index_of`, `map`, `filter`, `any`, `all`, `fold`, `flat_map`, `take_while`, `drop_while`, `slice`, `find_or`, `find_index`, `concat`, `dedup`, `sort_int`, `sort_string`
+
+## 4. Minimal Idiomatic v1.0 Example (with `Result<T, E>` & `?`)
+```qi
+import qi_std.jwt as jwt
+import qi_std.json as json
+
+pub fun authorize_admin(token: String, secret: String, now_sec: Int) -> Result<String, String> {
+    let tok = jwt.verify_hs256(token, secret, now_sec, 30)?
+    let doc = json.parse(tok.payload_json)?
+    let role = json.path_string_or(doc, "role", "guest")
+    if role != "admin" {
+        return Result::Err("DENY:role=" + role)
+    }
+    return Result::Ok("ALLOW:" + tok.sub)
+}
+
+fun main() {
+    let tok = jwt.sign_hs256("{\"sub\":\"u1\",\"exp\":2000000000,\"role\":\"admin\"}", "s3cr3t")
+    match authorize_admin(tok, "s3cr3t", 1900000000) {
+        Result::Ok(msg) => { println(msg) }
+        Result::Err(err) => { println(err) }
+    }
+}
+```
+
+## 5. Fast AI Coding & Governance Commands
+- `qi spec --ai [--json] [--module NAME]` — Print this compact AI reference card (offline, zero-env).
+- `qi check FILE.qi --json` — Machine-readable diagnostics with `fixes` auto-fix patches.
+- `qi fix FILE.qi` — Auto-repair `fn`->`fun`, `;`, missing `qi_std.*` imports, typos, and format.
+- `qi run FILE.qi --bounded --profile` — Bounded sandbox execution (100k instr / 1s cap) + hotspot profile.
+- `qi run FILE.qi --trace [--json]` — Deterministic call-tree Decision Trace + OpenTelemetry OTLP spans.
+- `qi test --coverage [--json]` — Deterministic line & branch coverage report.
+- `qi fuzz FILE.qi --function NAME --iterations 200` — Seeded boundary & adversarial rule fuzzer.
+- `qi mcp` — Native Stdio JSON-RPC 2.0 MCP server (`qi_spec`, `qi_check`, `qi_fix_and_format`, `qi_run`, `qi_bench`, `qi_shadow_diff`).

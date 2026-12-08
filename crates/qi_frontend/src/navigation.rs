@@ -267,6 +267,9 @@ impl Analyzer<'_, '_> {
         ty: &Type,
         show_inlay_hint: bool,
     ) {
+        if !show_inlay_hint && !matches!(ty, Type::Named(_)) {
+            return;
+        }
         if let Some(definitions) = self.definitions {
             let formatted = self.format_resolved_type(ty);
             definitions.record_binding_type(declaration, formatted, show_inlay_hint);

@@ -1,6 +1,6 @@
 {
   "name": "@qi-lang/runtime",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "description": "Deterministic sandboxed Qi business rule & AI guardrail engine for Node.js and TypeScript (zero-dependency N-API native addon)",
   "type": "module",
   "main": "./index.mjs",
@@ -25,5 +25,14 @@
     "mcp",
     "policy-engine"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "homepage": "https://github.com/sulinaillqw-cpu/qi-language",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sulinaillqw-cpu/qi-language.git",
+    "directory": "sdk/node"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
 }

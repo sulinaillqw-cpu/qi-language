@@ -41,6 +41,7 @@ pub(super) fn specialize_units(
         type_instances: BTreeMap::new(),
         function_instances: BTreeMap::new(),
         origins: BTreeMap::new(),
+        current_return_type: None,
         observe,
         work: 0,
         depth: 0,
@@ -157,6 +158,19 @@ pub(super) fn specialize_units(
             },
         );
     }
+    let opt_res_tokens = crate::lexer::lex(source_id, maps::OPTION_RESULT_SOURCE)
+        .map_err(|error| semantic(error.code, error.message, error.span))?;
+    let opt_res = crate::parser::parse(source_id, "<Option/Result prelude>", &opt_res_tokens)
+        .map_err(|error| semantic(error.code, error.message, error.span))?;
+    for declaration in opt_res.types {
+        if !declarations.contains(&declaration.name) {
+            expander.types.entry(declaration.name.clone()).or_insert(Template {
+                owner: 0,
+                declaration,
+                builtin: true,
+            });
+        }
+    }
     for declaration in builtins.functions {
         expander.functions.insert(
             declaration.name.clone(),
@@ -207,7 +221,14 @@ pub(super) fn specialize_units(
             .iter()
             .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
             .collect();
-        expander.block(&mut function.body, &BTreeMap::new(), &mut environment, None)?;
+        let prev_ret = std::mem::replace(
+            &mut expander.current_return_type,
+            function.declared_return.clone(),
+        );
+        let block_res =
+            expander.block(&mut function.body, &BTreeMap::new(), &mut environment, None);
+        expander.current_return_type = prev_ret;
+        block_res?;
         expander.units[owner].functions.push(function);
     }
     Ok(Some(expander.units))
@@ -224,6 +245,7 @@ struct Expander<'a> {
     type_instances: BTreeMap<String, String>,
     function_instances: BTreeMap<String, String>,
     origins: BTreeMap<String, (String, Vec<TypeName>)>,
+    current_return_type: Option<TypeName>,
     observe: Option<&'a dyn Fn(u64) -> bool>,
     work: u64,
     depth: usize,
@@ -493,7 +515,13 @@ impl Expander<'_> {
                 .iter()
                 .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
                 .collect();
-            self.block(&mut function.body, &substitutions, &mut environment, origin)
+            let prev_ret = std::mem::replace(
+                &mut self.current_return_type,
+                function.declared_return.clone(),
+            );
+            let res = self.block(&mut function.body, &substitutions, &mut environment, origin);
+            self.current_return_type = prev_ret;
+            res
         })();
         self.depth -= 1;
         result?;
@@ -893,7 +921,9 @@ impl Expander<'_> {
                 }
             }
             ExprKind::EnumConstruct {
+                name,
                 name_span,
+                variant,
                 variant_span,
                 payloads,
                 ..
@@ -905,6 +935,39 @@ impl Expander<'_> {
                 for value in payloads.iter_mut().flatten() {
                     self.expression(value, substitutions, environment, origin)?;
                 }
+                // Allow bare `Result::Ok(x)` / `Result::Err(e)` / `Option::Some(x)` / `Option::None`
+                // by inferring type arguments from the enclosing function's return type (or `Option::Some` payload).
+                if self.types.contains_key(name.as_str()) {
+                    let mut resolved_name = None;
+                    if let Some(TypeName::Named { name: ret_name, .. }) =
+                        &self.current_return_type
+                    {
+                        if self
+                            .origins
+                            .get(ret_name)
+                            .is_some_and(|(template, _)| template == name)
+                        {
+                            resolved_name = Some(ret_name.clone());
+                        }
+                    }
+                    if resolved_name.is_none() && name == "Option" && variant == "Some" {
+                        if let Some(args) = payloads {
+                            if args.len() == 1 {
+                                if let Some(payload_ty) = self.infer(&args[0], environment) {
+                                    let inst = self.instantiate_type(
+                                        "Option",
+                                        &[payload_ty],
+                                        *name_span,
+                                    )?;
+                                    resolved_name = Some(inst);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(concrete) = resolved_name {
+                        *name = concrete;
+                    }
+                }
             }
             ExprKind::FieldRead {
                 value, field_span, ..
@@ -914,7 +977,7 @@ impl Expander<'_> {
                 }
                 self.expression(value, substitutions, environment, origin)?;
             }
-            ExprKind::Unary { expr, .. } => {
+            ExprKind::Unary { expr, .. } | ExprKind::Try { expr } => {
                 self.expression(expr, substitutions, environment, origin)?
             }
             ExprKind::Binary { left, right, .. } => {
@@ -934,7 +997,13 @@ impl Expander<'_> {
                 if let Some(ty) = declared_return {
                     self.ty(ty, substitutions, origin)?;
                 }
-                self.block(body, substitutions, &mut nested, origin)?;
+                let prev_ret = std::mem::replace(
+                    &mut self.current_return_type,
+                    declared_return.clone(),
+                );
+                let res = self.block(body, substitutions, &mut nested, origin);
+                self.current_return_type = prev_ret;
+                res?;
             }
             ExprKind::FormatString { parts } => {
                 for part in parts {
@@ -1088,6 +1157,27 @@ impl Expander<'_> {
             }
             ExprKind::Unary { op: UnOp::Not, .. } => Some(TypeName::Bool),
             ExprKind::Unary { expr, .. } => self.infer(expr, environment),
+            ExprKind::Try { expr } => {
+                let inner_ty = self.infer(expr, environment)?;
+                match inner_ty {
+                    TypeName::Named { name, .. }
+                        if name == "ResultInt" || name == "OptionInt" =>
+                    {
+                        Some(TypeName::Int)
+                    }
+                    TypeName::Named { name, .. } => {
+                        let decl = self.concrete_types.get(&name)?;
+                        let TypeDeclKind::Enum(variants) = &decl.kind else {
+                            return None;
+                        };
+                        variants
+                            .iter()
+                            .find(|v| matches!(v.name.as_str(), "Ok" | "Some") && v.payloads.len() == 1)
+                            .map(|v| v.payloads[0].clone())
+                    }
+                    _ => None,
+                }
+            }
             ExprKind::Binary { op, left, .. } => match op {
                 BinOp::Add
                 | BinOp::Sub
@@ -1528,10 +1618,15 @@ fn needs_specialization(
                         pending.push(Visit::Expression(base_expr));
                     }
                 }
-                ExprKind::EnumConstruct { payloads, .. } => {
+                ExprKind::EnumConstruct { name, payloads, .. } => {
+                    if matches!(name.as_str(), "Option" | "Result") {
+                        return Ok(true);
+                    }
                     pending.extend(payloads.iter().flatten().map(Visit::Expression))
                 }
-                ExprKind::Unary { expr, .. } | ExprKind::FieldRead { value: expr, .. } => {
+                ExprKind::Unary { expr, .. }
+                | ExprKind::Try { expr }
+                | ExprKind::FieldRead { value: expr, .. } => {
                     pending.push(Visit::Expression(expr))
                 }
                 ExprKind::Binary { left, right, .. } => {

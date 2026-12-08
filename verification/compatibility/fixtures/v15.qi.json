@@ -1,0 +1,23 @@
+{
+  "artifact_format": 15,
+  "artifact_sha256": "44eb7effdc8a41cfcbc7332bbec12b246c93492b4fe173da4104eade13a15db0",
+  "bytecode_version": 1,
+  "identity_version": 1,
+  "manifests": [
+    {
+      "path": "qi.toml",
+      "sha256": "968b9206e49846415e009e721c45cf4112b50e00e1b4c6805990ec4ab8823257",
+      "text": "[project]\r\nname = \"compat_v15\"\r\nversion = \"0.1.0\"\r\n"
+    }
+  ],
+  "package": "compat_v15",
+  "sources": [
+    {
+      "id": 0,
+      "path": "src/main.qi",
+      "sha256": "ea5a83d3046d49ce5b9fdda694693c5dea0ffe28d2b30c043c24dfb668c25df8",
+      "text": "fun main() {\n    let part = string_slice_chars(\"alpha.beta.gamma\", 6, 10)\n    let pos = string_index_of(\"alpha.beta.gamma\", \"beta\", 0)\n    let b64 = codec_base64url_encode(part)\n    let dec = codec_base64url_decode(b64)\n    let h2b = codec_hex_to_base64url(\"000102ff\")\n    println(\"v15:\" + part + \":\" + int_to_string(pos) + \":\" + b64 + \":\" + dec + \":\" + h2b)\n}\n"
+    }
+  ],
+  "toolchain": "qi 1.0.0"
+}

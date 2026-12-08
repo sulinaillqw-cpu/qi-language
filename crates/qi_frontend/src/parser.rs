@@ -113,7 +113,9 @@ impl<'t> Parser<'t, '_> {
                     pending.push((left, depth + 1));
                     pending.push((right, depth + 1));
                 }
-                ExprKind::Unary { expr, .. } | ExprKind::FieldRead { value: expr, .. } => {
+                ExprKind::Unary { expr, .. }
+                | ExprKind::Try { expr }
+                | ExprKind::FieldRead { value: expr, .. } => {
                     pending.push((expr, depth + 1));
                 }
                 ExprKind::ListLiteral { elements } | ExprKind::ListInit { elements, .. } => {
@@ -1523,7 +1525,12 @@ impl<'t> Parser<'t, '_> {
         let value = self.parse_primary()?;
         if matches!(
             self.peek_kind(),
-            Some(TokenKind::Dot | TokenKind::LParen | TokenKind::LBracket)
+            Some(
+                TokenKind::Dot
+                    | TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::Question
+            )
         ) {
             return self.parse_postfix_tail(value);
         }
@@ -1535,12 +1542,25 @@ impl<'t> Parser<'t, '_> {
         let mut chain_length = 0;
         while matches!(
             self.peek_kind(),
-            Some(TokenKind::Dot | TokenKind::LParen | TokenKind::LBracket)
+            Some(
+                TokenKind::Dot
+                    | TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::Question
+            )
         ) {
             chain_length += 1;
             self.check_chain(chain_length)?;
             let span = value.span;
-            if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
+            if matches!(self.peek_kind(), Some(TokenKind::Question)) {
+                let qspan = self.next().unwrap().span;
+                value = Expr {
+                    span: span.cover(qspan).unwrap_or(span),
+                    kind: ExprKind::Try {
+                        expr: Box::new(value),
+                    },
+                };
+            } else if matches!(self.peek_kind(), Some(TokenKind::LParen)) {
                 self.pos += 1;
                 let (args, end) = self.parse_args()?;
                 value = Expr {

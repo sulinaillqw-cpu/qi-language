@@ -416,6 +416,7 @@ impl Analyzer<'_, '_> {
                 .map(|ty| resolve_type(ty, self.schema.as_ref(), &self.type_names))
                 .transpose()?,
             loop_depth: 0,
+            pending_stmts: Vec::new(),
         };
         let mut captures = Vec::new();
         for name in free {
@@ -537,6 +538,7 @@ impl Analyzer<'_, '_> {
             scopes: vec![HashMap::new()],
             return_type: None,
             loop_depth: 0,
+            pending_stmts: Vec::new(),
         };
         let mut captures = Vec::new();
         for name in free {

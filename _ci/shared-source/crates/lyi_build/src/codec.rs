@@ -11,7 +11,8 @@ use std::{fmt, fs, io::Write, mem::size_of, path::Path};
 pub const NEW_ARTIFACT_FORMAT_VERSION: u16 = 11;
 pub const FLOAT_ARTIFACT_FORMAT_VERSION: u16 = 12;
 pub const V13_ARTIFACT_FORMAT_VERSION: u16 = 13;
-pub const LATEST_ARTIFACT_FORMAT_VERSION: u16 = 14;
+pub const V14_ARTIFACT_FORMAT_VERSION: u16 = 14;
+pub const LATEST_ARTIFACT_FORMAT_VERSION: u16 = 15;
 const HEADER: u64 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +285,7 @@ pub fn decode_artifact(
         12 => decode_version(bytes, options, 12),
         13 => decode_version(bytes, options, 13),
         14 => decode_version(bytes, options, 14),
+        15 => decode_version(bytes, options, 15),
         _ => Err(empty(CodecErrorKind::UnsupportedVersion)),
     }
 }
@@ -345,6 +347,21 @@ pub fn write_v13_artifact(
         path,
         options,
         V13_ARTIFACT_FORMAT_VERSION,
+    )
+}
+/// Explicit v14 crypto/bitwise format, preserved after v15.
+pub fn write_v14_artifact(
+    program: &VerifiedProgram,
+    metadata: &ArtifactMetadata,
+    path: &Path,
+    options: &CodecOptions<'_>,
+) -> Result<(), CodecError> {
+    write_artifact_version(
+        program,
+        metadata,
+        path,
+        options,
+        V14_ARTIFACT_FORMAT_VERSION,
     )
 }
 fn write_artifact_version(
@@ -977,6 +994,11 @@ fn write_instruction(
         Instruction::CryptoSha256 { .. } => 88,
         Instruction::CryptoHmacSha256 { .. } => 89,
         Instruction::CryptoConstantTimeEq { .. } => 90,
+        Instruction::StringSliceChars { .. } => 91,
+        Instruction::StringIndexOf { .. } => 92,
+        Instruction::CodecBase64UrlEncode { .. } => 93,
+        Instruction::CodecBase64UrlDecode { .. } => 94,
+        Instruction::CodecHexToBase64Url { .. } => 95,
         Instruction::ListFindKey { .. } => 82,
         Instruction::ListSet { .. } => 78,
         Instruction::ListRemove { .. } => 79,
@@ -1059,6 +1081,9 @@ fn write_instruction(
         Instruction::ListAppend { .. } => 60,
         Instruction::SystemCall { .. } => 61,
     };
+    if instruction.requires_v15() && m.version < 15 {
+        return Err(m.error(CodecErrorKind::InvalidInstruction, out.len));
+    }
     if instruction.requires_v14() && m.version < 14 {
         return Err(m.error(CodecErrorKind::InvalidInstruction, out.len));
     }
@@ -1553,6 +1578,14 @@ pub fn encode_v13_artifact(
     encode_metered_version(program, metadata, options, V13_ARTIFACT_FORMAT_VERSION)
         .map(|(bytes, _)| bytes)
 }
+pub fn encode_v14_artifact(
+    program: &VerifiedProgram,
+    metadata: &ArtifactMetadata,
+    options: &CodecOptions<'_>,
+) -> Result<Vec<u8>, CodecError> {
+    encode_metered_version(program, metadata, options, V14_ARTIFACT_FORMAT_VERSION)
+        .map(|(bytes, _)| bytes)
+}
 fn encode_metered_version(
     program: &VerifiedProgram,
     metadata: &ArtifactMetadata,
@@ -1979,6 +2012,7 @@ fn read_instruction(
         }
         63..=77 if m.version >= 12 => {}
         83..=90 if m.version >= 14 => {}
+        91..=95 if m.version >= 15 => {}
         82 if m.version >= 13 => {
             a = r.u32(m)?;
             b = r.u32(m)?;
@@ -2059,6 +2093,11 @@ fn read_instruction(
         88 => Instruction::CryptoSha256 { span },
         89 => Instruction::CryptoHmacSha256 { span },
         90 => Instruction::CryptoConstantTimeEq { span },
+        91 => Instruction::StringSliceChars { span },
+        92 => Instruction::StringIndexOf { span },
+        93 => Instruction::CodecBase64UrlEncode { span },
+        94 => Instruction::CodecBase64UrlDecode { span },
+        95 => Instruction::CodecHexToBase64Url { span },
         82 => Instruction::ListFindKey {
             ty: list.unwrap(),
             field: b as usize,

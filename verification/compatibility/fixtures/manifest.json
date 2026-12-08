@@ -49,6 +49,16 @@
       "source": "v14.qi",
       "source_sha256": "ac41901311dc02e450955cc8704e976e4a32c1d25f89a4ba6ba8a42d1758805f",
       "version": 14
+    },
+    {
+      "bytes": 922,
+      "expected_stdout": "v15:beta:6:YmV0YQ:+beta:+AAEC_w\n",
+      "origin": "Explicit current shared v15 writer (fast chunk-metered text slice/index_of + Base64URL/hex_to_base64url); frozen fixture for compatibility verification",
+      "path": "v15.lybc",
+      "sha256": "44eb7effdc8a41cfcbc7332bbec12b246c93492b4fe173da4104eade13a15db0",
+      "source": "v15.qi",
+      "source_sha256": "ea5a83d3046d49ce5b9fdda694693c5dea0ffe28d2b30c043c24dfb668c25df8",
+      "version": 15
     }
   ],
   "format_version": 1,

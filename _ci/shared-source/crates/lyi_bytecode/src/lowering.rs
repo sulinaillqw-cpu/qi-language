@@ -171,7 +171,7 @@ fn lower_statements(
 fn statements_guarantee_return(statements: &[TypedStmt]) -> bool {
     for statement in statements {
         match &statement.kind {
-            TypedStmtKind::Return(_) => return true,
+            TypedStmtKind::Return(_) | TypedStmtKind::ReturnUnit => return true,
             TypedStmtKind::Conditional {
                 then_block,
                 else_block: Some(else_block),
@@ -276,6 +276,18 @@ fn lower_statement(
                 Instruction::ReturnValue {
                     span: statement.span,
                 }
+            });
+        }
+        TypedStmtKind::ReturnUnit => {
+            if owner.return_type != Type::Unit {
+                return Err(BytecodeLoweringError::InconsistentExpressionType {
+                    expected: owner.return_type.clone(),
+                    found: Type::Unit,
+                    span: statement.span,
+                });
+            }
+            instructions.push(Instruction::Return {
+                span: statement.span,
             });
         }
         TypedStmtKind::Let { local, initializer } => {
@@ -885,6 +897,22 @@ fn lower_expression(
                         span: expression.span,
                     },
                     StdlibFunction::CryptoConstantTimeEq => Instruction::CryptoConstantTimeEq {
+                        span: expression.span,
+                    },
+                    // Shared v15 additions: checked fast text & Base64URL primitives.
+                    StdlibFunction::StringSliceChars => Instruction::StringSliceChars {
+                        span: expression.span,
+                    },
+                    StdlibFunction::StringIndexOf => Instruction::StringIndexOf {
+                        span: expression.span,
+                    },
+                    StdlibFunction::CodecBase64UrlEncode => Instruction::CodecBase64UrlEncode {
+                        span: expression.span,
+                    },
+                    StdlibFunction::CodecBase64UrlDecode => Instruction::CodecBase64UrlDecode {
+                        span: expression.span,
+                    },
+                    StdlibFunction::CodecHexToBase64Url => Instruction::CodecHexToBase64Url {
                         span: expression.span,
                     },
                 });
@@ -2208,6 +2236,13 @@ mod controlled_lowering {
                             )?;
                             meter.pending(&mut pending, Check::Expression(expression))?;
                         }
+                        TypedStmtKind::ReturnUnit => {
+                            meter.require_type(
+                                &Type::Unit,
+                                &function.return_type,
+                                TypedLoweringErrorKind::InvalidReturn,
+                            )?;
+                        }
                         TypedStmtKind::Let { local, initializer } => {
                             let index = local_index(function, *local, meter)?;
                             meter.charge(1)?;
@@ -2848,6 +2883,11 @@ mod controlled_lowering {
             StdlibFunction::CryptoSha256 => Instruction::CryptoSha256 { span },
             StdlibFunction::CryptoHmacSha256 => Instruction::CryptoHmacSha256 { span },
             StdlibFunction::CryptoConstantTimeEq => Instruction::CryptoConstantTimeEq { span },
+            StdlibFunction::StringSliceChars => Instruction::StringSliceChars { span },
+            StdlibFunction::StringIndexOf => Instruction::StringIndexOf { span },
+            StdlibFunction::CodecBase64UrlEncode => Instruction::CodecBase64UrlEncode { span },
+            StdlibFunction::CodecBase64UrlDecode => Instruction::CodecBase64UrlDecode { span },
+            StdlibFunction::CodecHexToBase64Url => Instruction::CodecHexToBase64Url { span },
         }
     }
 
@@ -3051,6 +3091,14 @@ mod controlled_lowering {
                             };
                             meter.pending(&mut pending, Emit::Instruction(instruction))?;
                             meter.pending(&mut pending, Emit::Expression(expression))?;
+                        }
+                        TypedStmtKind::ReturnUnit => {
+                            meter.pending(
+                                &mut pending,
+                                Emit::Instruction(Instruction::Return {
+                                    span: statement.span,
+                                }),
+                            )?;
                         }
                         TypedStmtKind::Let { local, initializer } => {
                             let index = local_index(function, *local, meter)?;
@@ -3553,6 +3601,11 @@ mod controlled_lowering {
                 | Instruction::CryptoSha256 { .. }
                 | Instruction::CryptoHmacSha256 { .. }
                 | Instruction::CryptoConstantTimeEq { .. }
+                | Instruction::StringSliceChars { .. }
+                | Instruction::StringIndexOf { .. }
+                | Instruction::CodecBase64UrlEncode { .. }
+                | Instruction::CodecBase64UrlDecode { .. }
+                | Instruction::CodecHexToBase64Url { .. }
                 | Instruction::IntLess { .. }
                 | Instruction::IntLessOrEqual { .. }
                 | Instruction::IntGreater { .. }

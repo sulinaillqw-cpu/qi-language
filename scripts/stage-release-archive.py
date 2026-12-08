@@ -109,6 +109,8 @@ def build_python_wheel(repo: Path, release_dir: Path, out_dir: Path, version: st
         f"Name: qi-runtime\n"
         f"Version: {ver}\n"
         f"Summary: Deterministic sandboxed Qi business rule & AI guardrail runtime (prebuilt native C ABI)\n"
+        f"Home-page: https://github.com/sulinaillqw-cpu/qi-language\n"
+        f"Project-URL: Repository, https://github.com/sulinaillqw-cpu/qi-language\n"
         f"Requires-Python: >=3.9\n"
         f"License: MIT\n"
     ).encode("utf-8")
@@ -206,7 +208,7 @@ def verify_wheel_standalone(whl_path: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="0.8.0")
+    parser.add_argument("--version", default="1.0.0")
     parser.add_argument("--target", default=detect_target(), choices=sorted(TARGET_MAP))
     parser.add_argument("--package-sdks", action="store_true", help="Also build self-contained Python .whl and Node .tgz")
     parser.add_argument("--verify-wheel", action="store_true", help="Verify generated Python wheel in an isolated temp dir")
@@ -244,8 +246,9 @@ def main() -> int:
     for rel in ("libraries/qi_std", "policies", "sdk", "examples", "editors/vscode-qi"):
         copy_filtered_tree(repo / rel, stage_dir / rel)
     shutil.copy2(repo / "README.md", stage_dir / "README.md")
-    if (repo / "LICENSE").is_file():
-        shutil.copy2(repo / "LICENSE", stage_dir / "LICENSE")
+    for extra_doc in ("README_EN.md", "llms.txt", "LICENSE"):
+        if (repo / extra_doc).is_file():
+            shutil.copy2(repo / extra_doc, stage_dir / extra_doc)
     (stage_dir / "docs").mkdir(exist_ok=True)
     for src_rel, dst_name in (
         ("docs/QUICKSTART.md", "QUICKSTART.md"),
