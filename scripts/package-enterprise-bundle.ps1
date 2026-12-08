@@ -5,7 +5,7 @@ into `target/release-bundle/` (leaving historical `dist/` untouched), with
 a deterministic `SHA256SUMS.txt` manifest and zip archive.
 #>
 param(
-    [string]$Version = "0.6.0",
+    [string]$Version = "0.7.0",
     [switch]$Offline,
     [switch]$SkipBuild
 )
@@ -85,8 +85,7 @@ if (Test-Path (Join-Path $RepoRoot "LICENSE")) {
     Copy-RequiredFile (Join-Path $RepoRoot "LICENSE") $StageDir
 }
 Copy-RequiredFile (Join-Path $RepoRoot "docs\QUICKSTART.md") (Join-Path $StageDir "docs")
-Copy-RequiredFile (Join-Path $RepoRoot "docs\QI_NEXT_STAGE_GOALS_20261207.md") (Join-Path $StageDir "docs")
-Copy-RequiredFile (Join-Path $RepoRoot "docs\LANGUAGE_STRATEGY_AND_SELECTION_GUIDE_20261207.md") (Join-Path $StageDir "docs")
+Copy-RequiredFile (Join-Path $RepoRoot "docs\language-reference\REFERENCE.md") (Join-Path $StageDir "docs")
 
 # Compute deterministic SHA256SUMS.txt over all staged files (sorted ordinal by relative POSIX path)
 $stageFull = (Resolve-Path $StageDir).Path

@@ -206,7 +206,7 @@ def verify_wheel_standalone(whl_path: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="0.6.0")
+    parser.add_argument("--version", default="0.7.0")
     parser.add_argument("--target", default=detect_target(), choices=sorted(TARGET_MAP))
     parser.add_argument("--package-sdks", action="store_true", help="Also build self-contained Python .whl and Node .tgz")
     parser.add_argument("--verify-wheel", action="store_true", help="Verify generated Python wheel in an isolated temp dir")
@@ -247,10 +247,13 @@ def main() -> int:
     if (repo / "LICENSE").is_file():
         shutil.copy2(repo / "LICENSE", stage_dir / "LICENSE")
     (stage_dir / "docs").mkdir(exist_ok=True)
-    for doc in ("QUICKSTART.md", "QI_NEXT_STAGE_GOALS_20261207.md", "LANGUAGE_STRATEGY_AND_SELECTION_GUIDE_20261207.md"):
-        doc_path = repo / "docs" / doc
+    for src_rel, dst_name in (
+        ("docs/QUICKSTART.md", "QUICKSTART.md"),
+        ("docs/language-reference/REFERENCE.md", "REFERENCE.md"),
+    ):
+        doc_path = repo / src_rel
         if doc_path.is_file():
-            shutil.copy2(doc_path, stage_dir / "docs" / doc)
+            shutil.copy2(doc_path, stage_dir / "docs" / dst_name)
 
     staged_files = sorted(
         (p for p in stage_dir.rglob("*") if p.is_file()),

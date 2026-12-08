@@ -129,13 +129,14 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 > 客观边界：Qi（鳍）当前采用受检字节码解释执行，绝对延迟仍高于原生编译的 Go / .NET JIT；其核心取舍在于极低内存（~9 MiB）、强确定性与细粒度指令/工作量/取消控制。完整对照见 [QI_COMPARISON_PILOT_20261117.md](docs/QI_COMPARISON_PILOT_20261117.md)。
 
-### 决策系统吞吐与多租户压测实测（v0.6.0，Windows x64 Release）
+### 决策系统吞吐、多租户压测与纯 Qi 编解码/加密实测（v0.7.0，Windows x64 Release）
 
 | 基准项目 | 实测规模与配置 | 确定性指令数 | 吞吐 / 延迟（P50 / P95） | 内存与隔离结果 |
 | --- | --- | ---: | --- | --- |
-| **10k 黄金决策回放**（`qi replay`） | 10,000 条规则用例（单线程） | `95,765,692`（均值 `9,576`） | **1,962 – 2,295 RPS** · **458 – 481 µs** / **679 – 735 µs** | 10,000/10,000 全匹配，0 差异 |
-| **40k 多租户 C ABI 压测**（`benchmark_10k_soak.py`） | 40,000 次调用 · 8 并发 · 80 次签名热切 · 120 次死循环熔断 | 硬熔断精准隔离 | **9,445 – 10,314 RPS** · **758 – 772 µs** / **1.13 – 1.17 ms** | 稳态 RSS `36.2 MiB`（`+1.4–1.9 MiB`），**`live_handles = 0`** |
-| **AI 护栏专项决策**（`qi bench`，50 轮） | 官方 6 大安全域 26 条用例（1,300 次调用） | `2,064,643`（单轮） | 金融定点数 **150 µs** · SQL 绕过 **391 µs** · CMDB 变更窗 **647 µs** · 快速拒绝 **10 µs** | 跨版本指令漂移 `±0` |
+| **10k 黄金决策回放**（`qi replay`） | 10,000 条规则用例（单线程） | `95,765,692`（均值 `9,576`） | **2,632.9 RPS** · **414 µs** / **575 µs** | 10,000/10,000 全匹配，跨版本漂移 `±0` |
+| **40k 多租户 C ABI 压测**（`benchmark_10k_soak.py`） | 40,000 次调用 · 8 并发 · 80 次签名热切 · 120 次死循环熔断 | 硬熔断精准隔离 | **9,294.7 RPS** · **795.5 µs** / **1.22 ms** | 稳态 RSS `35.96 MiB`（`+1.08 MiB`），**`live_handles = 0`** |
+| **AI 护栏专项决策**（`qi bench`，30 轮） | 官方 6 大安全域 26 条用例（780 次调用） | `2,064,643`（单轮） | 金融定点数 **137 µs** · SQL 绕过 **327 µs** · CMDB 变更窗 **553 µs** · 快速拒绝 **9 µs** | 跨版本指令漂移 `±0` |
+| **v0.7 语法 & 纯 Qi 编解码 / 哈希**（`qi bench`，20 轮） | 标量 `match`+`..base` / 32B 编解码 / 4 字段 JSON Builder / SHA-256 / HMAC-SHA256 | `61` ～ `654,066` | 标量 `match`+展开 **16 µs** · JSON Builder **86 µs** · Base64URL **96 µs** · Hex **99 µs** · URL **108 µs** · FNV-1a **559 µs** · 纯 Qi SHA-256 **4.64 ms** · HMAC-SHA256 **17.35 ms** | 100% 零 `unsafe`、跨平台确定性一致 |
 
 ---
 
@@ -143,7 +144,7 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 | 平台 / 目标 | 当前已实现内容 | 已验证范围 | 仍需目标硬件/外部环境的验收项 |
 | --- | --- | --- | --- |
-| **Windows x64** | 静态 CRT 零依赖 `qi.exe`、C ABI / JNI / N-API 原生库、Python/Node/.NET 9/Java SDK、AI/MCP 样板、VS Code 扩展、桌面巡检应用、SQLite v1/v2 迁移 | 全工作区测试、`qi_inspection_core --release`（64 项）、103 项兼容契约、`qi_std` 16 项测试、四语言熔断与零泄漏、静态导入表与零环境隔离实测、10k/40k 压测与 445/446 性能对比 | Go cgo 本地未装 Go（已由 Ubuntu/macOS CI 实测）；商业 EV 代码签名 |
+| **Windows x64** | 静态 CRT 零依赖 `qi.exe`、C ABI / JNI / N-API 原生库、Python/Node/.NET 9/Java SDK、AI/MCP 样板、VS Code 扩展、桌面巡检应用、SQLite v1/v2 迁移 | 全工作区测试、`qi_inspection_core --release`（64 项）、103 项兼容契约、`qi_std` 20 项测试、四语言熔断与零泄漏、静态导入表与零环境隔离实测、10k/40k 压测与 445/446 性能对比 | Go cgo 本地未装 Go（已由 Ubuntu/macOS CI 实测）；商业 EV 代码签名 |
 | **Linux x64 & macOS arm64** | Linux `musl` 全静态 `qi` + Ubuntu 22.04 兼容 `.so`、macOS arm64 `qi` + `.dylib`、Go cgo 网关、Python `.whl` / Node `.tgz`、`qi_inspection_apple` + Swift Package / XCFramework | GitHub Actions Ubuntu & macOS arm64 CI：全量原生构建、零环境包验证、`qi_std`、策略包回放、Python/Node/Java/Go cgo 网关、MCP 网关、预编译 wheel 独立验包、macOS `swift test` 与 XCFramework | iOS / iPadOS 真机签名与 SwiftUI 界面运行 |
 | **Android** | JNI 桥接、Kotlin/Gradle 工程、16 KiB ELF 对齐、Release 签名与 ProGuard 配置、真机核验脚本 | API 35 x86_64 模拟器托管 CI 16 阶段 UI 验收、离线双 ABI 16 KiB 对齐核验 | 物理 arm64 手机与真实 16 KiB 页设备实机运行、正式 Release Keystore 签名归档 |
 | **公共生态** | 自建签名 HTTP Registry（`qi deps publish/serve`）、`qi release sign/verify`、`qi self-update --check` | 本地真实 TCP/HTTP 端到端测试、防降级/防篡改测试、v1→v2 迁移与故障回滚测试 | 公网域名托管服务、PyPI/npm 官方源发布、外部长期生产数据 |
