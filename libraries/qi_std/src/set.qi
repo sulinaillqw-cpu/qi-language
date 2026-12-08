@@ -1,0 +1,81 @@
+module set
+
+/// Deterministic insertion-ordered set backed by `Map<T, Bool>`.
+/// For primitive element types (`Int`, `String`, `Bool`, `Float`), lookup
+/// operations leverage the VM's O(1) HashDoS-resistant key index while
+/// preserving deterministic iteration order.
+struct Set<T> {
+    items: Map<T, Bool>
+}
+
+fun new<T>() -> Set<T> {
+    return Set<T>(items: map_new<T, Bool>())
+}
+
+fun from_list<T>(values: List<T>) -> Set<T> {
+    let out = new<T>()
+    for item in values {
+        out = insert<T>(out, item)
+    }
+    return out
+}
+
+fun length<T>(s: Set<T>) -> Int {
+    return map_length<T, Bool>(s.items)
+}
+
+fun is_empty<T>(s: Set<T>) -> Bool {
+    return map_length<T, Bool>(s.items) == 0
+}
+
+fun contains<T>(s: Set<T>, value: T) -> Bool {
+    return map_contains<T, Bool>(s.items, value)
+}
+
+fun insert<T>(s: Set<T>, value: T) -> Set<T> {
+    return Set<T>(items: map_put<T, Bool>(s.items, value, true))
+}
+
+fun remove<T>(s: Set<T>, value: T) -> Set<T> {
+    return Set<T>(items: map_remove<T, Bool>(s.items, value))
+}
+
+fun to_list<T>(s: Set<T>) -> List<T> {
+    return map_keys<T, Bool>(s.items)
+}
+
+fun union<T>(left: Set<T>, right: Set<T>) -> Set<T> {
+    return Set<T>(items: map_merge<T, Bool>(left.items, right.items))
+}
+
+fun intersection<T>(left: Set<T>, right: Set<T>) -> Set<T> {
+    let out = new<T>()
+    let keys = map_keys<T, Bool>(left.items)
+    for k in keys {
+        if map_contains<T, Bool>(right.items, k) {
+            out = insert<T>(out, k)
+        }
+    }
+    return out
+}
+
+fun difference<T>(left: Set<T>, right: Set<T>) -> Set<T> {
+    let out = new<T>()
+    let keys = map_keys<T, Bool>(left.items)
+    for k in keys {
+        if !map_contains<T, Bool>(right.items, k) {
+            out = insert<T>(out, k)
+        }
+    }
+    return out
+}
+
+fun is_subset<T>(candidate: Set<T>, superset: Set<T>) -> Bool {
+    let keys = map_keys<T, Bool>(candidate.items)
+    for k in keys {
+        if !map_contains<T, Bool>(superset.items, k) {
+            return false
+        }
+    }
+    return true
+}

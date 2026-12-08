@@ -17,7 +17,16 @@
 //! (1), each buffer/node preparation (1), each copied UTF-8 byte/value handle
 //! (1), and saved nominal-tag metadata (1). Copies/allocations are prepaid.
 
-use std::{cell::Cell, fmt, mem::size_of, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    fmt,
+    mem::size_of,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, OnceLock,
+    },
+};
 
 use lyi_bytecode::{FunctionId, ProgramIdentity, VerifiedProgram};
 use lyi_diagnostics::Span;
@@ -349,6 +358,45 @@ struct FixedResultError {
     origin: Span,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum PrimitiveKey {
+    Int(i64),
+    Bool(bool),
+    Float(u64),
+    String(String),
+}
+
+impl PrimitiveKey {
+    fn from_value(value: &CheckedValue) -> Option<Self> {
+        match &value.repr {
+            ValueRepr::Int(v) => Some(Self::Int(*v)),
+            ValueRepr::Bool(v) => Some(Self::Bool(*v)),
+            ValueRepr::Float(v) => {
+                // Normalize -0.0 and +0.0 so hash matches FiniteFloat PartialEq.
+                let bits = if v.get() == 0.0 { 0u64 } else { v.get().to_bits() };
+                Some(Self::Float(bits))
+            }
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::String(s) => Some(Self::String(s.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn key_work(value: &CheckedValue) -> u64 {
+        match &value.repr {
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::String(s) => (s.len() as u64).saturating_add(1),
+                _ => 1,
+            },
+            _ => 1,
+        }
+    }
+}
+
+const LIST_KEY_INDEX_THRESHOLD: usize = 16;
+
 enum Payload {
     Function {
         ty: SchemaTypeId,
@@ -360,6 +408,8 @@ enum Payload {
     List {
         ty: ListTypeId,
         items: PersistentList,
+        key_probes: AtomicU8,
+        key_index: OnceLock<Box<HashMap<PrimitiveKey, usize>>>,
     },
     String(String),
     ResultErrInt(FixedResultError),
@@ -1018,6 +1068,8 @@ impl ValueContext {
             Payload::List {
                 ty: ty.clone(),
                 items: built,
+                key_probes: AtomicU8::new(0),
+                key_index: OnceLock::new(),
             },
             metrics,
             largest,
@@ -1097,6 +1149,8 @@ impl ValueContext {
             Payload::List {
                 ty: ty.clone(),
                 items: built,
+                key_probes: AtomicU8::new(0),
+                key_index: OnceLock::new(),
             },
             metrics,
             largest,
@@ -1335,9 +1389,70 @@ impl ValueContext {
         let ValueRepr::Heap(node) = &value.repr else {
             unreachable!()
         };
-        let Payload::List { items, .. } = &node.payload else {
+        let Payload::List {
+            items,
+            key_probes,
+            key_index,
+            ..
+        } = &node.payload
+        else {
             unreachable!()
         };
+        // O(1) lazy HashDoS-resistant index for Map<K, V> (field 0) on lists with >= 16 entries.
+        // Uses 2nd-probe promotion so single-probe intermediate Lists during `map_put` loops pay
+        // zero HashMap allocation overhead, while reused Maps build the index once and serve all
+        // subsequent `map_get` / `map_contains` queries in O(1) time.
+        if field == 0 && items.len() >= LIST_KEY_INDEX_THRESHOLD {
+            if let Some(index_map) = key_index.get() {
+                self.meter.charge(PrimitiveKey::key_work(key))?;
+                let found = PrimitiveKey::from_value(key)
+                    .and_then(|k| index_map.get(&k).copied());
+                self.list_checkpoint()?;
+                return match found {
+                    Some(idx) => i64::try_from(idx).map_err(|_| ValueError::ArithmeticOverflow),
+                    None => Ok(-1),
+                };
+            }
+            if key_probes.load(Ordering::Relaxed) == 0 {
+                key_probes.store(1, Ordering::Relaxed);
+                // Fall through to single zero-allocation linear scan on 1st probe.
+            } else {
+                let batch = self
+                    .list
+                    .as_ref()
+                    .ok_or(ValueError::ListPolicyRequired)?
+                    .policy
+                    .checkpoint_batch_elements;
+                let mut built = HashMap::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    if index % batch == 0 {
+                        self.list_checkpoint()?;
+                    }
+                    self.meter.charge(2)?;
+                    let ValueRepr::Heap(item_node) = &item.repr else {
+                        return Err(ValueError::ExpectedTypeMismatch);
+                    };
+                    let Payload::Struct { fields, .. } = &item_node.payload else {
+                        return Err(ValueError::ExpectedTypeMismatch);
+                    };
+                    let candidate = fields
+                        .get(field)
+                        .ok_or(ValueError::FieldOutOfBounds { index: field })?;
+                    if let Some(pk) = PrimitiveKey::from_value(candidate) {
+                        built.entry(pk).or_insert(index);
+                    } else {
+                        return Err(ValueError::ExpectedTypeMismatch);
+                    }
+                }
+                let found = PrimitiveKey::from_value(key).and_then(|k| built.get(&k).copied());
+                let _ = key_index.set(Box::new(built));
+                self.list_checkpoint()?;
+                return match found {
+                    Some(idx) => i64::try_from(idx).map_err(|_| ValueError::ArithmeticOverflow),
+                    None => Ok(-1),
+                };
+            }
+        }
         let batch = self
             .list
             .as_ref()

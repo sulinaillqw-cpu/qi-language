@@ -4200,6 +4200,11 @@ const KNOWN_BUILTIN_NAMES: &[&str] = &[
     "map_get",
     "map_put",
     "map_remove",
+    "map_keys",
+    "map_values",
+    "map_merge",
+    "map_filter",
+    "map_map_values",
     "string_length",
     "string_char_at",
     "string_from_char",
@@ -5287,6 +5292,11 @@ fn is_reserved_name(name: &str) -> bool {
                 | "map_get"
                 | "map_put"
                 | "map_remove"
+                | "map_keys"
+                | "map_values"
+                | "map_merge"
+                | "map_filter"
+                | "map_map_values"
                 | "list_length"
                 | "list_get"
                 | "list_append"

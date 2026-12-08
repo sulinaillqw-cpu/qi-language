@@ -1077,3 +1077,73 @@ fn v15_fast_text_and_codec_enforce_string_and_workspace_limits_before_allocating
         }
     );
 }
+
+#[test]
+fn runtime_error_populates_multi_frame_backtrace_innermost_first() {
+    let call_mid_span = Span::new(SourceId::new(91), 10, 20);
+    let call_leaf_span = Span::new(SourceId::new(91), 30, 40);
+    let div_zero_span = Span::new(SourceId::new(91), 50, 60);
+
+    let sig = FunctionSignature::new(vec![], Type::Int, vec![]);
+    let main_fn = function(
+        "main",
+        &sig,
+        vec![
+            Instruction::Call {
+                target: FunctionId::new(1),
+                argc: 0,
+                span: call_mid_span,
+            },
+            op!(ReturnValue),
+        ],
+    );
+    let mid_fn = function(
+        "mid",
+        &sig,
+        vec![
+            Instruction::Call {
+                target: FunctionId::new(2),
+                argc: 0,
+                span: call_leaf_span,
+            },
+            op!(ReturnValue),
+        ],
+    );
+    let leaf_fn = function(
+        "leaf",
+        &sig,
+        vec![
+            int(10),
+            int(0),
+            Instruction::IntDivide {
+                span: div_zero_span,
+            },
+            op!(ReturnValue),
+        ],
+    );
+
+    let proof = prepare(BytecodeProgram::typed(
+        FunctionId::new(0),
+        vec![main_fn, mid_fn, leaf_fn],
+        None,
+        vec![sig.clone(), sig.clone(), sig],
+    ));
+    let err = run_checked(&proof, &limits()).unwrap_err();
+    assert_eq!(err.code(), Some("LYI5017"));
+    assert_eq!(err.span, Some(div_zero_span));
+    assert_eq!(err.backtrace.len(), 3);
+    assert_eq!(err.backtrace[0].name, "leaf");
+    assert_eq!(err.backtrace[0].function, FunctionId::new(2));
+    assert_eq!(err.backtrace[0].pc, 2);
+    assert_eq!(err.backtrace[0].span, Some(div_zero_span));
+
+    assert_eq!(err.backtrace[1].name, "mid");
+    assert_eq!(err.backtrace[1].function, FunctionId::new(1));
+    assert_eq!(err.backtrace[1].pc, 0);
+    assert_eq!(err.backtrace[1].span, Some(call_leaf_span));
+
+    assert_eq!(err.backtrace[2].name, "main");
+    assert_eq!(err.backtrace[2].function, FunctionId::new(0));
+    assert_eq!(err.backtrace[2].pc, 0);
+    assert_eq!(err.backtrace[2].span, Some(call_mid_span));
+}

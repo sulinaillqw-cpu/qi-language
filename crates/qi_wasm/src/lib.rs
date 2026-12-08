@@ -37,6 +37,7 @@ const QI_STD_JSON_QI: &str = include_str!("../../../libraries/qi_std/src/json.qi
 const QI_STD_CODEC_QI: &str = include_str!("../../../libraries/qi_std/src/codec.qi");
 const QI_STD_HASH_QI: &str = include_str!("../../../libraries/qi_std/src/hash.qi");
 const QI_STD_JWT_QI: &str = include_str!("../../../libraries/qi_std/src/jwt.qi");
+const QI_STD_SET_QI: &str = include_str!("../../../libraries/qi_std/src/set.qi");
 
 static LAST_LEN: AtomicUsize = AtomicUsize::new(0);
 const MAX_WASM_ALLOC: usize = 32 * 1024 * 1024;
@@ -139,6 +140,7 @@ fn std_module_source(name: &str) -> Option<(&'static str, &'static str)> {
         "codec" => Some(("deps/qi_std/src/codec.qi", QI_STD_CODEC_QI)),
         "hash" => Some(("deps/qi_std/src/hash.qi", QI_STD_HASH_QI)),
         "jwt" => Some(("deps/qi_std/src/jwt.qi", QI_STD_JWT_QI)),
+        "set" => Some(("deps/qi_std/src/set.qi", QI_STD_SET_QI)),
         _ => None,
     }
 }

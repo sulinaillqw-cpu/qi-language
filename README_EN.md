@@ -1,4 +1,4 @@
-# Qi (鳍) v1.1.0
+# Qi (奇语言 / 鳍) v1.2.0
 
 **Qi** is a **deterministic, zero-`unsafe`, bounded-resource application and rule programming language** designed for developers building software, interaction layers, business workflows, and AI Agent guardrails that bridge **human intent ↔ computing systems** — paired with **Jin** (low-level computing ↔ machine/hardware kernels) over a shared Typed IR, checked bytecode (`v10–v16`), and high-performance VM.
 
@@ -11,9 +11,10 @@
 Embedding Python/JavaScript inside production services or AI agent gateways risks infinite loops, ReDoS regex stalls, accidental filesystem/network side effects, and unsafe rule rollouts. Qi solves all of these by design:
 
 1. **Hard Cooperative Bounds**: Every execution enforces instruction, `value_work`, memory slot, call depth, cancellation token, and wall-clock deadline limits—aborting runaway rules in milliseconds with zero leaked handles and zero partial state corruption.
-2. **5× Faster Pure Interpreter (`lyi_vm` VM-1/VM-2) + Native x86-64 & AArch64 CPU JIT (`qi_jit`)**: Zero-`unsafe` CLI, frontend, host SDK, and shared checked VM (`lyi_vm`) featuring an 8-byte `CompactOp` instruction stream, split hot/cold loop, and 32-instruction register-batched cooperative accounting (**280 MIPS pure interpreter WITHOUT JIT — beating CPython 3.12 on tight arithmetic loops**), plus Bytecode `v16` native text/regex/JSON/SSRF primitives. Paired with an isolated zero-external-dependency **x86-64 & ARM64 (Apple Silicon `MAP_JIT` / Linux & Android AArch64) native JIT with Host Call Trampoline** (`crates/qi_jit`) under a bounded **16 MiB / 128-program LRU resident code cache** (0% idle CPU, physical OS release on eviction). Ships with Thompson NFA linear-time ReDoS-safe regex (`qi_std.pattern`), exact checked decimals (`qi_std.decimal`), duplicate-key-rejecting JSON (`qi_std.json`), microsecond native FIPS 180-4 SHA-256 / RFC 2104 HMAC-SHA256 / constant-time equality (`qi_std.hash`), RFC 7519 HS256 JWT (`qi_std.jwt`), and SSRF/CIDR checks (`qi_std.net`).
-3. **Zero-Environment Install**: Static CRT on Windows (zero VC++ DLLs), static `musl` on Linux, Apple system libs on macOS, with the entire `qi_std` library embedded inside the single `qi` binary.
-4. **AI-Native Coding & Governance**: Built-in `llms.txt`, `qi spec --ai`, self-healing `qi check --json` + `qi fix`, native `qi mcp` coding server, Ed25519 root-trust hot-swap, Shadow dual-run diff + promote, golden dataset replay (`qi replay`), deterministic benchmarking (`qi bench`), coverage (`qi test --coverage`), and seeded rule fuzzing (`qi fuzz`).
+2. **5× Faster Pure Interpreter (`lyi_vm`) + Dual-Arch JIT & `.qiaot` Native AOT (`qi_jit`)**: `#![forbid(unsafe_code)]` across CLI, frontend, host SDK, and `lyi_vm` (8-byte `CompactOp` stream, 32-instruction register-batched accounting, 2nd-probe lazy O(1) HashDoS-resistant `Map<K, V>` index, zero-hot-path-cost multi-frame backtraces, Bytecode `v16` native text/regex/JSON/SSRF primitives, and `qi_std.set`). Paired with isolated zero-dependency **x86-64 & ARM64 native JIT + Host Call Trampoline + SHA-256-sealed `.qiaot` Native AOT export (`qi build --native` / `qi run-native`, C99 header emission, zero JIT compile latency)** under a bounded **16 MiB / 128-program LRU resident cache**.
+3. **Metered Capability Gateway & Qi ↔ Jin Bridge (`qi_host_sdk`)**: Default-deny `CapabilityGateway` and typed `JinBridge` share Qi's exact `CancellationToken`, wall-clock `deadline`, and byte/call budgets while recording SHA-256-verified transcripts for **100% offline deterministic replay** of I/O, tool, and Jin native kernel pipelines — with zero `unsafe` in Qi's core.
+4. **Zero-Environment Install**: Static CRT on Windows (zero VC++ DLLs), static `musl` on Linux, Apple system libs on macOS, with the entire `qi_std` library (including `qi_std.set`) embedded inside the single `qi` binary.
+5. **AI-Native Coding, Guardrails & Governance**: Built-in `llms.txt`, `qi spec --ai`, self-healing `qi check --json` + `qi fix`, one-command **`qi audit`** (static check + golden replay + adversarial fuzz), 7-tool native **`qi mcp`** coding server (with `qi_audit`), **6 modular AI guardrail packs** (including `prompt_injection.qi` and Luhn-validated `pii_redaction.qi`), Ed25519 root-trust hot-swap, Shadow dual-run diff, and automated moat non-regression checks (`scripts/verify-no-regression.py`).
 
 ---
 
@@ -39,11 +40,16 @@ qi playground
 
 ---
 
-## Measured Performance & Cross-Language Benchmarks (v1.1.0, Windows x64 Release, AMD Ryzen 9 9955HX)
+## Measured Performance & Non-Regression Benchmarks (v1.2.0, Windows x64 Release, AMD Ryzen 9 9955HX)
 
-All P50 timings measured on the same machine; Qi runs with **full sandbox metering, overflow guards, and cooperative cancellation**, while Python / Node / Rust baselines run unsandboxed.
+All P50 timings measured on the same machine; Qi runs with **full sandbox metering, overflow guards, and cooperative cancellation**, while Python / Node / Rust baselines run unsandboxed. Verified via `scripts/verify-no-regression.py` with zero regression on existing moats:
+- **10k Golden Replay (`REPLAY_10K`)**: **`25,396.7 RPS`** (`0.394 s`, P50 **`17 µs`**, 10k/10k zero drift).
+- **40k 8-Thread C ABI Soak (`SOAK_20K`)**: **`21,836.6 RPS`** (P50 **`288.6 µs`**, 80 signed hot-swaps, 120 circuit breaks, **`live_handles = 0`**).
+- **Native AOT `.qiaot` (`fib(20)`)**: `1,254 B` machine code, **`28 µs`** SHA-256 verify + W^X map, **`53 µs`** execution, exact instruction-limit traps & tamper rejection.
+- **New Guardrail Packs**: `prompt_injection.qi` (7 cases) P50 **`13–14 µs`** (`119` avg instr); `pii_redaction.qi` (6 cases incl. Luhn card + SSN + email + secret) P50 **`181–191 µs`**.
+- **2-Probe O(1) `Map<Int, Int>`**: 512 inserts + 2,000 lookups in **`2,035 µs`** (64 inserts + 2,000 lookups in **`905 µs`**).
 
-| Workload | Qi v1.0.2 | **Qi v1.1.0** | Speedup vs v1.0.2 | Python 3.12 | Node.js v24 (V8) | Rust 1.95 `-O` |
+| Workload | Qi v1.0.2 | **Qi v1.1.0 / v1.2.0** | Speedup vs v1.0.2 | Python 3.12 | Node.js v24 (V8) | Rust 1.95 `-O` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `lcg_100k` — **Pure VM (NO JIT)** | 43,237.8 µs | **8,203.2 µs** (280.4 MIPS) | **5.27×** | 9,509.3 µs (**Pure VM 1.16× faster**) | — | — |
 | `lcg_100k` — **C ABI + Native JIT** | 515.0 µs | **521.6 µs** (in-proc **168–183 µs**) | **105×+** vs v1.0.1 | 8,584.3 µs (**16.5×** slower) | 1,517.2 µs (**2.9×** slower) | 314.1 µs |
@@ -67,7 +73,7 @@ All P50 timings measured on the same machine; Qi runs with **full sandbox meteri
 - **Python**: `qi_runtime` ctypes SDK + prebuilt zero-Rust `.whl`
 - **Node.js / TypeScript**: `@qi-lang/runtime` N-API addon + `qi-mcp-guardrail` CLI (wraps Claude Desktop / Cursor MCP tools in 60 seconds)
 - **Go / C# (.NET 9) / Java (JNI) / Rust (`qi_host_sdk`)**: Native bindings with per-call timeouts, instruction caps, Ed25519 hot-swap, and Shadow dual-run diff
-- **Coding Agents (`qi mcp`)**: Native Stdio MCP server exposing `qi_spec`, `qi_check`, `qi_fix_and_format`, `qi_run`, `qi_bench`, and `qi_shadow_diff`
+- **Coding Agents (`qi mcp`)**: Native Stdio MCP server exposing `qi_spec`, `qi_check`, `qi_fix_and_format`, `qi_run`, `qi_bench`, `qi_shadow_diff`, and `qi_audit`
 
 ---
 

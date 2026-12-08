@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 1.1.0)'
+        description: 'Release version label (e.g. 1.2.0)'
         required: false
-        default: '1.1.0'
+        default: '1.2.0'
 
 permissions:
   contents: read
@@ -153,6 +153,24 @@ jobs:
           - **Zero-Rust Python wheels** (`qi_runtime-*.whl`): self-contained `pip install` packages with bundled native `qi_runtime_capi` libraries (`win_amd64`, `manylinux2014_x86_64`, `macosx_13_0_arm64`).
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
           - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
+
+          ### What's New in v1.2.0 (O(1) Map & `qi_std.set`, Multi-Frame Backtraces, Capability Gateway + Qi↔Jin Bridge, Native `.qiaot` AOT & AI Guardrail Packs)
+          - **Direction C — Data Structures, Runtime Ergonomics & CI Resilience**:
+            - **Zero-`unsafe` Hardening**: Added compile-time `#![forbid(unsafe_code)]` to `lyi_vm/src/lib.rs` (now compiler-enforced across all 5 pure core crates).
+            - **2-Probe O(1) HashDoS-Resistant `Map<K, V>` Index**: Primitive-key `Map` lookups (`len >= 16`) promote lazily on 2nd probe to an immutable `OnceLock<HashMap>` index — zero throwaway HashMap allocation during `map_put` build loops, O(1) constant-time lookups on reused Maps (`512` inserts + `2,000` lookups in **`2,035 µs`**, `64` inserts + `2,000` lookups in **`905 µs`**), preserving deterministic insertion order & cooperative metering.
+            - **Expanded `Map` Builtins & `qi_std.set`**: Added `map_keys`, `map_values`, `map_merge`, `map_filter`, `map_map_values` and embedded `qi_std.set` (`Set<T>` deterministic insertion-ordered set across CLI, `qi_host_sdk`, and `qi_wasm`).
+            - **Structured Runtime Call-Stack Backtraces**: Lazily captured on error (`CheckedRuntimeError.backtrace`, 0 hot-path overhead), rendered cleanly in `qi_cli` and exposed via `HostError.backtrace` in `qi_host_sdk`.
+            - **Android KVM CI Hardening**: Added `udevadm settle` + retry in `.github/workflows/qi-android-ui.yml`.
+          - **Metered Capability Gateway & Qi ↔ Jin Native Kernel Bridge (`qi_host_sdk`)**:
+            - Added `#![forbid(unsafe_code)]` `CapabilityGateway` (`crates/qi_host_sdk/src/capability.rs`) with default-deny allowlisting, shared `CancellationToken` & absolute `deadline`, per-call/cumulative byte & call budgets, and SHA-256-verified `CapabilityTranscript` recording for **100% deterministic offline replay** of I/O-capable Qi applications.
+            - Added typed `JinBridge` (`crates/qi_host_sdk/src/jin_bridge.rs`) connecting Qi application/policy layers to Jin native hardware kernels under the exact same budget, cancellation, SHA-256 verification, and offline replay contract.
+          - **Direction D — Native AOT Export (`qi build --native` & `qi run-native`)**:
+            - Added `.qiaot` binary artifact format (`crates/qi_jit/src/aot.rs`) for `x86_64-windows-win64`, `x86_64-unix-sysv64`, and `aarch64-unix-aapcs64` with built-in zero-dependency FIPS 180-4 SHA-256 integrity sealing, single-bit tamper rejection, C99 header emission (`--c-header`), and zero-compile-latency W^X execution (`fib(20)`: `1,254 B` machine code, **`28 µs`** verify+load, **`53 µs`** execution) preserving exact `max_instructions`, cancellation, deadline, and overflow traps.
+          - **Direction B — Out-of-the-Box AI Guardrails, `qi audit` & Automated Non-Regression Defense**:
+            - Added `policies/packs/prompt_injection.qi` (7 golden cases, **`13–14 µs`** P50 — blocks direct jailbreaks, system-prompt exfiltration, role/delimiter spoofing, and indirect RAG/tool hijacking) and `policies/packs/pii_redaction.qi` (6 golden cases, **`181–191 µs`** P50 — detects & deterministically redacts SSN, Luhn-checked credit cards, email, phone, and API secrets/JWTs).
+            - Added one-command `qi audit FILE.qi [--dataset FILE.jsonl] [--fuzz-iters N] [--json]` combining static check + golden replay + deterministic adversarial fuzzing, exposed as the **7th tool `qi_audit`** in `qi mcp`.
+            - Added `scripts/verify-no-regression.py` (enforced inside the 21-gate enterprise verification suite) guarding zero-`unsafe` core, `v10–v16` compatibility (`127/127`), guardrail pack audits, `.qiaot` AOT roundtrip/tamper rejection, and release latency floors — confirming **zero regression** (`REPLAY_10K` **`25,396.7 RPS`** / P50 **`17 µs`**, `SOAK_20K` **`21,836.6 RPS`** / P50 **`288.6 µs`**, `live_handles = 0`).
+            - Polished `.github/workflows/publish-registries.yml` (Node 22 + `dry_run` verification input).
 
           ### What's New in v1.1.0 (Shared Bytecode v16, `lyi_vm` VM-1/VM-2 5× Pure Interpreter Upgrade & ARM64 + Host-Trampoline JIT)
           - **Shared Bytecode v16 — Zero-`unsafe` Native Text, Regex, JSON & SSRF Primitives (`lyi_stdlib` / `lyi_bytecode` / `lyi_build` / `qi_std`)**:

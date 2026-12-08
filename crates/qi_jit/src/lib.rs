@@ -15,6 +15,7 @@
 //!   `wasm32`, `aarch64`, debug/trace/coverage observers, or tight `max_work`).
 
 mod aarch64;
+pub mod aot;
 pub mod cache;
 mod memory;
 mod x86_64;
@@ -35,6 +36,10 @@ use lyi_vm::{
 
 #[cfg(all(target_arch = "aarch64", unix))]
 use aarch64::CompiledAArch64Module;
+pub use aot::{
+    compile_to_aot, compile_to_aot_for_target, load_and_run_aot, AotArtifact, AotExport,
+    AotScalarType, AotTarget, LoadedAotModule,
+};
 pub use cache::{CacheConfig, CacheStats, ResidentCodeCache};
 #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
 use x86_64::CompiledX86Module;
@@ -593,6 +598,7 @@ fn try_run_checked_function_inner(
             CheckedRuntimeError {
                 kind: CheckedRuntimeErrorKind::Cancelled,
                 span,
+                backtrace: Vec::new(),
                 execution_usage: zero_exec_usage(),
                 value_usage: zero_value_usage(),
             },
@@ -606,6 +612,7 @@ fn try_run_checked_function_inner(
                 CheckedRuntimeError {
                     kind: CheckedRuntimeErrorKind::DeadlineExceeded,
                     span,
+                    backtrace: Vec::new(),
                     execution_usage: zero_exec_usage(),
                     value_usage: zero_value_usage(),
                 },
@@ -682,6 +689,7 @@ fn try_run_checked_function_inner(
                         CheckedRuntimeError {
                             kind: CheckedRuntimeErrorKind::Value { error },
                             span: None,
+                            backtrace: Vec::new(),
                             execution_usage,
                             value_usage: values.usage(),
                         },
@@ -696,6 +704,7 @@ fn try_run_checked_function_inner(
                         CheckedRuntimeError {
                             kind: CheckedRuntimeErrorKind::Value { error },
                             span: None,
+                            backtrace: Vec::new(),
                             execution_usage,
                             value_usage: values.usage(),
                         },
@@ -712,6 +721,7 @@ fn try_run_checked_function_inner(
                                 span: native.fault_span(function.raw(), 0).unwrap_or_else(fallback_span),
                             }),
                             span: native.fault_span(function.raw(), 0),
+                            backtrace: Vec::new(),
                             execution_usage,
                             value_usage: values.usage(),
                         },
@@ -725,6 +735,7 @@ fn try_run_checked_function_inner(
                             CheckedRuntimeError {
                                 kind: CheckedRuntimeErrorKind::Value { error },
                                 span: None,
+                                backtrace: Vec::new(),
                                 execution_usage,
                                 value_usage: values.usage(),
                             },
@@ -810,10 +821,25 @@ fn try_run_checked_function_inner(
         _ => CheckedRuntimeErrorKind::Cancelled,
     };
 
+    let fault_fn_id = FunctionId::new(ctx.fault_fn as u32);
+    let fault_name = verified
+        .program()
+        .functions
+        .get(fault_fn_id.index())
+        .map(|f| f.name.clone())
+        .unwrap_or_else(|| format!("<fn#{}>", fault_fn_id.raw()));
+    let backtrace = vec![lyi_vm::RuntimeStackFrame {
+        function: fault_fn_id,
+        name: fault_name,
+        pc: ctx.fault_pc as usize,
+        span: fault_span,
+    }];
+
     Some(Err((
         CheckedRuntimeError {
             kind,
             span: fault_span,
+            backtrace,
             execution_usage,
             value_usage: values.usage(),
         },

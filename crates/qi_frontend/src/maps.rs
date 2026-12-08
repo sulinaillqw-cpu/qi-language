@@ -42,6 +42,47 @@ fun map_remove<K,V>(map: Map<K,V>, key: K) -> Map<K,V> {
     }
     return map
 }
+fun map_keys<K,V>(map: Map<K,V>) -> List<K> {
+    let out = List<K>()
+    for i in 0..list_length(map.entries) {
+        out = list_append(out, list_get(map.entries, i).key)
+    }
+    return out
+}
+fun map_values<K,V>(map: Map<K,V>) -> List<V> {
+    let out = List<V>()
+    for i in 0..list_length(map.entries) {
+        out = list_append(out, list_get(map.entries, i).value)
+    }
+    return out
+}
+fun map_merge<K,V>(base: Map<K,V>, overlay: Map<K,V>) -> Map<K,V> {
+    let out = base
+    for i in 0..list_length(overlay.entries) {
+        let entry = list_get(overlay.entries, i)
+        out = map_put<K,V>(out, entry.key, entry.value)
+    }
+    return out
+}
+fun map_filter<K,V>(map: Map<K,V>, pred: fun(K, V) -> Bool) -> Map<K,V> {
+    let out = List<MapEntry<K,V>>()
+    for i in 0..list_length(map.entries) {
+        let entry = list_get(map.entries, i)
+        if pred(entry.key, entry.value) {
+            out = list_append(out, entry)
+        }
+    }
+    return Map<K,V>(entries: out)
+}
+fun map_map_values<K,V,U>(map: Map<K,V>, transform: fun(V) -> U) -> Map<K,U> {
+    let out = List<MapEntry<K,U>>()
+    for i in 0..list_length(map.entries) {
+        let entry = list_get(map.entries, i)
+        let mapped = MapEntry<K,U>(key: entry.key, value: transform(entry.value))
+        out = list_append(out, mapped)
+    }
+    return Map<K,U>(entries: out)
+}
 "#;
 
 /// Primitive keys use the same equality rules inside one bounded native scan.
@@ -85,6 +126,16 @@ enum Result<T, E> {
 pub(super) fn is_function(name: &str) -> bool {
     matches!(
         name,
-        "map_new" | "map_length" | "map_contains" | "map_get" | "map_put" | "map_remove"
+        "map_new"
+            | "map_length"
+            | "map_contains"
+            | "map_get"
+            | "map_put"
+            | "map_remove"
+            | "map_keys"
+            | "map_values"
+            | "map_merge"
+            | "map_filter"
+            | "map_map_values"
     )
 }

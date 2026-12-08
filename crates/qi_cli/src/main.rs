@@ -87,7 +87,10 @@ fn help_text() -> String {
         "    qi repl                Launch interactive Qi terminal REPL (auto-attaches qi_std)\n",
         "    qi playground [--bind ADDR] [--file FILE.qi]  Launch local interactive Qi Web Playground\n",
         "    qi build [--out FILE]  Compile a verified artifact and source identity\n",
+        "    qi build --native [FILE.qi] [--out FILE.qiaot] [--c-header FILE.h] [--target host|aarch64-unix] [--json]  Export SHA-256-sealed native AOT machine code\n",
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
+        "    qi run-native FILE.qiaot [--function NAME] [--arg VAL ...] [--max-instructions N] [--timeout-ms N] [--json]  Load & run native AOT artifact with zero compile latency\n",
+        "    qi audit FILE.qi [--dataset FILE.jsonl] [--function NAME] [--fuzz-iters N] [--json]  One-command static check + golden replay + adversarial fuzz audit\n",
         "    qi test [--filter SUBSTR] [--metrics] [--coverage] [--json]  Compile and run tests/*.qi entries\n",
         "    qi fuzz [FILE.qi] --function NAME [--iterations N] [--seed S] [--max-instructions M] [--save-corpus FILE] [--json]  Seeded boundary & adversarial fuzzer\n",
         "    qi replay --dataset FILE.jsonl [--golden FILE.jsonl] [--record] [--source FILE.qi] [--artifact FILE.lybc] [--project DIR] [--function NAME] [--max-instructions N] [--timeout-ms N] [--json]\n",
@@ -216,7 +219,14 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command, flag, path] if command == "build" && flag == "--out" => {
             artifact::build(Some(Path::new(path)))
         }
+        [command, rest @ ..]
+            if command == "build" && rest.iter().any(|a| a == "--native") =>
+        {
+            artifact::build_native(rest)
+        }
         [command, path] if command == "run-artifact" => artifact::run_artifact(Path::new(path)),
+        [command, rest @ ..] if command == "run-native" => artifact::run_native(rest),
+        [command, rest @ ..] if command == "audit" => ai_native::audit_command(rest),
         [command] if command == "pack" => artifact::pack(None),
         [command, flag, path] if command == "pack" && flag == "--out" => {
             artifact::pack(Some(Path::new(path)))
@@ -814,11 +824,14 @@ fn execute_checked(
 }
 
 fn checked_error(map: &SourceMap, error: &lyi_vm::CheckedRuntimeError) -> CliError {
+    let backtrace_suffix = render_backtrace(map, &error.backtrace);
     let code = match &error.kind {
         CheckedRuntimeErrorKind::Runtime(runtime) => {
-            return CliError::Runtime {
-                rendered: render_runtime_error(map, runtime),
+            let mut rendered = render_runtime_error(map, runtime);
+            if !backtrace_suffix.is_empty() {
+                rendered.push_str(&backtrace_suffix);
             }
+            return CliError::Runtime { rendered };
         }
         CheckedRuntimeErrorKind::InputDisabled => "LYI5024",
         CheckedRuntimeErrorKind::Cancelled
@@ -840,7 +853,32 @@ fn checked_error(map: &SourceMap, error: &lyi_vm::CheckedRuntimeError) -> CliErr
         }
         _ => "LYI5001",
     };
-    shared_diagnostic(map, code, error.to_string(), error.span)
+    let mut err = shared_diagnostic(map, code, error.to_string(), error.span);
+    if !backtrace_suffix.is_empty() {
+        if let CliError::Diagnostics { ref mut rendered } = err {
+            rendered.push_str(&backtrace_suffix);
+        }
+    }
+    err
+}
+
+fn render_backtrace(map: &SourceMap, frames: &[lyi_vm::RuntimeStackFrame]) -> String {
+    if frames.len() <= 1 {
+        return String::new();
+    }
+    let mut out = String::from("\nstack backtrace:\n");
+    for (idx, frame) in frames.iter().enumerate() {
+        let loc = frame
+            .span
+            .and_then(|span| {
+                let source = map.source(span.source_id())?;
+                let pos = map.span_start(span)?;
+                Some(format!("{}:{}:{}", source.name(), pos.line, pos.column))
+            })
+            .unwrap_or_else(|| format!("pc={}", frame.pc));
+        out.push_str(&format!("  {idx}: {} ({loc})\n", frame.name));
+    }
+    out
 }
 
 fn shared_diagnostic(

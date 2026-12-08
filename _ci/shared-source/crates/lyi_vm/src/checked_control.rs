@@ -56,13 +56,23 @@ pub enum CheckedRuntimeErrorKind {
     InvalidVerifiedState,
 }
 
-/// Failures expose counters but never partial program output or values.
+/// One call-stack frame captured lazily when a checked execution fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeStackFrame {
+    pub function: FunctionId,
+    pub name: String,
+    pub pc: usize,
+    pub span: Option<Span>,
+}
+
+/// Failures expose counters and a bounded call-stack backtrace, never partial program output or values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedRuntimeError {
     pub kind: CheckedRuntimeErrorKind,
     pub span: Option<Span>,
     pub execution_usage: CheckedExecutionUsage,
     pub value_usage: ValueUsage,
+    pub backtrace: Vec<RuntimeStackFrame>,
 }
 
 impl CheckedRuntimeError {

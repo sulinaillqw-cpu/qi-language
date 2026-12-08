@@ -13,6 +13,7 @@ pub const QI_STD_JSON_QI: &str = include_str!("../../../libraries/qi_std/src/jso
 pub const QI_STD_CODEC_QI: &str = include_str!("../../../libraries/qi_std/src/codec.qi");
 pub const QI_STD_HASH_QI: &str = include_str!("../../../libraries/qi_std/src/hash.qi");
 pub const QI_STD_JWT_QI: &str = include_str!("../../../libraries/qi_std/src/jwt.qi");
+pub const QI_STD_SET_QI: &str = include_str!("../../../libraries/qi_std/src/set.qi");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StdAttachmentMode {
@@ -38,6 +39,7 @@ fn module_source(module_name: &str) -> Option<(&'static str, &'static str)> {
         "codec" => Some(("deps/qi_std/src/codec.qi", QI_STD_CODEC_QI)),
         "hash" => Some(("deps/qi_std/src/hash.qi", QI_STD_HASH_QI)),
         "jwt" => Some(("deps/qi_std/src/jwt.qi", QI_STD_JWT_QI)),
+        "set" => Some(("deps/qi_std/src/set.qi", QI_STD_SET_QI)),
         _ => None,
     }
 }
@@ -59,7 +61,7 @@ pub fn attach_qi_std(files: &[QiSourceFile], mode: StdAttachmentMode) -> Vec<QiS
         StdAttachmentMode::All => {
             for name in [
                 "lib", "list", "text", "decimal", "pattern", "datetime", "net", "json", "codec",
-                "hash", "jwt",
+                "hash", "jwt", "set",
             ] {
                 needed.insert(name.to_owned());
             }

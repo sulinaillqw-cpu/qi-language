@@ -34,6 +34,13 @@ pub struct SourceLocation {
     pub column: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StackFrameLocation {
+    pub function: String,
+    pub pc: usize,
+    pub location: Option<SourceLocation>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct StageTimingsUs {
     pub input_us: u64,
@@ -69,6 +76,7 @@ pub struct HostError {
     pub stage: Stage,
     pub kind: HostErrorKind,
     pub location: Option<SourceLocation>,
+    pub backtrace: Vec<StackFrameLocation>,
     pub usage: OperationUsage,
 }
 
@@ -767,11 +775,12 @@ impl Program {
                 usage.execution = Some(failure.error.execution_usage);
                 usage.runtime_values = Some(failure.error.value_usage);
                 usage.runtime_lists = Some(failure.list_usage);
-                return Err(make_error(
+                return Err(make_runtime_error(
                     &self.sources,
                     Stage::Run,
                     HostErrorKind::Runtime(failure.error.kind),
                     failure.error.span,
+                    &failure.error.backtrace,
                     usage,
                 ));
             }
@@ -957,11 +966,12 @@ impl Program {
                 usage.execution = Some(failure.error.execution_usage);
                 usage.runtime_values = Some(failure.error.value_usage);
                 usage.runtime_lists = Some(failure.list_usage);
-                return Err(make_error(
+                return Err(make_runtime_error(
                     &self.sources,
                     Stage::Run,
                     HostErrorKind::Runtime(failure.error.kind),
                     failure.error.span,
+                    &failure.error.backtrace,
                     usage,
                 ));
             }
@@ -1172,11 +1182,12 @@ impl Program {
             Err(error) => {
                 usage.execution = Some(error.execution_usage);
                 usage.runtime_values = Some(error.value_usage);
-                return Err(make_error(
+                return Err(make_runtime_error(
                     &self.sources,
                     Stage::Run,
                     HostErrorKind::Runtime(error.kind),
                     error.span,
+                    &error.backtrace,
                     usage,
                 ));
             }
@@ -1245,14 +1256,8 @@ impl Program {
         })
     }
 }
-fn make_error(
-    sources: &SourceMap,
-    stage: Stage,
-    kind: HostErrorKind,
-    span: Option<Span>,
-    usage: OperationUsage,
-) -> HostError {
-    let location = span.and_then(|span| {
+fn resolve_location(sources: &SourceMap, span: Option<Span>) -> Option<SourceLocation> {
+    span.and_then(|span| {
         let source = sources.source(span.source_id())?;
         let position = sources.span_start(span)?;
         Some(SourceLocation {
@@ -1260,11 +1265,46 @@ fn make_error(
             line: position.line,
             column: position.column,
         })
-    });
+    })
+}
+
+fn make_error(
+    sources: &SourceMap,
+    stage: Stage,
+    kind: HostErrorKind,
+    span: Option<Span>,
+    usage: OperationUsage,
+) -> HostError {
     HostError {
         stage,
         kind,
-        location,
+        location: resolve_location(sources, span),
+        backtrace: Vec::new(),
+        usage,
+    }
+}
+
+fn make_runtime_error(
+    sources: &SourceMap,
+    stage: Stage,
+    kind: HostErrorKind,
+    span: Option<Span>,
+    frames: &[lyi_vm::RuntimeStackFrame],
+    usage: OperationUsage,
+) -> HostError {
+    let backtrace = frames
+        .iter()
+        .map(|frame| StackFrameLocation {
+            function: frame.name.clone(),
+            pc: frame.pc,
+            location: resolve_location(sources, frame.span),
+        })
+        .collect();
+    HostError {
+        stage,
+        kind,
+        location: resolve_location(sources, span),
+        backtrace,
         usage,
     }
 }

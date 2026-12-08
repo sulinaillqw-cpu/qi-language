@@ -1,4 +1,4 @@
-# Qi（鳍） v1.1.0
+# Qi（奇语言 / 鳍） v1.2.0
 
 > [English README](README_EN.md) · [AI 速查卡 (`llms.txt`)](llms.txt) · [在线 WASM Playground](https://sulinaillqw-cpu.github.io/qi-language/) · [3 分钟零环境上手](docs/QUICKSTART.md) · [最新版本下载](https://github.com/sulinaillqw-cpu/qi-language/releases/latest)
 
@@ -15,8 +15,9 @@
 **Qi（鳍）的核心价值：**
 1. **绝对可控，不失控不崩宿主**：每次执行均受指令数、工作量、槽位、调用深度、绝对 deadline 与取消令牌的协作式管控；超时或死循环毫秒级熔断，且不泄露中间态、不污染已提交数据。
 2. **强确定性与零 `unsafe` 安全内核**：无隐式文件/网络/时钟副作用，内置线性时间防 ReDoS 正则（`qi_std.pattern`）、精确无漂移定点数（`qi_std.decimal`）、拒收重复键防走私的 JSON 解析器（`qi_std.json`）与 SSRF 出站识别（`qi_std.net`）。
-3. **纯解释器 5× 提速追平 CPython + 双架构原生 JIT（x86-64 & ARM64）+ 极轻有界常驻内存**：`v1.1.0` 完成共享虚拟机 `lyi_vm` **VM-1/VM-2 深度重构**（8 字节 `CompactOp` 紧凑指令流、L1i 冷热循环拆分、32 指令寄存器批次计费），**即使完全不开 JIT，纯解释器吞吐已达 280 MIPS（纯算术循环反超 CPython 3.12）**；同时新增共享字节码 `v16` 原生文本/正则/防走私 JSON/SSRF 原语，并将零依赖原生 JIT（[`crates/qi_jit`](crates/qi_jit)）扩展至 **x86-64 与 ARM64（Apple Silicon `MAP_JIT` / Linux & Android AArch64）+ 混合宿主调用跳板**，保持 **16 MiB / 128 程序硬上限 LRU 常驻缓存**（空闲 0% CPU，淘汰即物理归还 OS）与 100% 精确指令计费和协作取消。常规规则峰值内存 ~9–37 MiB、无 GC 抖动，支持 Ed25519 根信任签名、多租户隔离、**Shadow 影子双跑字段级 Diff 对比**、历史黄金数据集回放（`qi replay`）与连续故障自动回滚。
-4. **全新电脑零环境开箱即用**：官方发布包中的 Windows `qi.exe` 采用静态 CRT（无需 VC++ 运行库），Linux `qi` 采用 `musl` 全静态链接（不依赖宿主机 glibc 版本），且整套 `qi_std` 标准库已内嵌在可执行文件中——**无需安装 Rust、Python 或 Node**。
+3. **纯解释器 5× 提速 + 双架构原生 JIT & Native AOT 导出 + 极轻有界常驻内存**：共享虚拟机 `lyi_vm` 强制 `#![forbid(unsafe_code)]`，采用 **VM-1/VM-2 架构**（8 字节 `CompactOp` 紧凑指令流、L1i 冷热循环拆分、32 指令寄存器批次计费、第 2 次查询惰性晋升 O(1) HashDoS 防护 `Map` 索引与零热路径开销多帧回溯）与字节码 `v16` 原生文本/正则/防走私 JSON/SSRF 原语，**纯解释器吞吐达 272–280 MIPS**；原生后端 [`crates/qi_jit`](crates/qi_jit) 支持 **x86-64 与 ARM64 原生 JIT + 混合宿主调用跳板 + `.qiaot` Native AOT 离线机器码导出（`qi build --native` / `qi run-native`，SHA-256 防篡改、零 JIT 编译延迟、C99 头文件生成）**，严格保留 **16 MiB / 128 程序硬上限 LRU 常驻缓存**与精确指令/取消管控。
+4. **受控能力网关与 Qi↔Jin 协同通道**：[`qi_host_sdk`](crates/qi_host_sdk) 提供默认拒绝、统一共享 `CancellationToken`/截止时间/字节预算且支持 **SHA-256 录播 100% 离线确定性回放** 的 `CapabilityGateway` 与 `JinBridge`（连接奇语言应用层与金语言底层硬件内核，纯核心零 `unsafe`）。
+5. **全新电脑零环境开箱即用**：官方发布包中的 Windows `qi.exe` 采用静态 CRT（无需 VC++ 运行库），Linux `qi` 采用 `musl` 全静态链接（不依赖宿主机 glibc 版本），且整套 `qi_std` 标准库（含 `qi_std.set`）已内嵌在可执行文件中——**无需安装 Rust、Python 或 Node**。
 
 ---
 
@@ -72,9 +73,9 @@ curl -fsSL https://raw.githubusercontent.com/sulinaillqw-cpu/qi-language/master/
 
 | 能力模块 | 包内对应位置 | 具体作用与适用场景 |
 | --- | --- | --- |
-| **零依赖单文件 `qi` 工具链** | `bin/qi` / `bin/qi.exe` | 单文件 `check`/`run`/`fmt`（词法等价校验+空格规范化格式化器）、`qi eval`、`qi repl`、`qi run --profile` 热点剖析、`qi run --trace [--json]` 决策调用树与 OpenTelemetry OTLP Span 导出、`qi test --filter/--metrics/--coverage/--json/--max-instructions` 确定性行/分支覆盖率、`qi fuzz` 确定性边界/对抗模糊测试、`qi spec --ai`（内嵌 `llms.txt`）、`qi fix` 自动修复导入/拼写/语法、`qi mcp` 原生零 `unsafe` 编程智能体 MCP Server（6 工具内存热缓存）、`qi bench`、`qi playground`、`qi replay`、`qi cartridge`、`qi hub serve`、`qi lsp`（Semantic Tokens 语义高亮 + Inlay Hints + 语义字段补全 + Quick Fix + 大工程无卡顿重命名）/`qi dap` |
-| **内置标准库 `qi_std`** | 已内嵌于 `qi` 与 `libraries/qi_std/` | `decimal`（受检定点数，5 种舍入）、`pattern`（Thompson NFA 线性防 ReDoS 正则，支持 `(?i)`/`(?:...)`）、`json`（有界 RFC 8259 解析、拒收重复键、点路径提取与安全构造 Builder API）、`codec`（RFC 3629 UTF-8 / RFC 4648 Hex / Base64 / Base64URL / RFC 3986 URL 编解码）、`hash`（零 `unsafe` NIST FIPS 180-4 SHA-256、RFC 2104 HMAC-SHA256、固定时间 `constant_time_eq` 与 FNV-1a 32-bit 分片哈希；在共享字节码 v14 下由受检 VM 原生原语与位运算微秒级加速，按 64 字节块精确计量工作量并支持取消/超时）、`jwt`（零 `unsafe` RFC 7519 JWT 解析、强制 `alg=="HS256"` 验签/签发与 `exp`/`nbf` 校验，可在默认 10 万指令 `--bounded` 内直接完成）、`net`（URL/IPv4/CIDR/混淆 IP SSRF 防护）、`datetime`（纯逻辑 UTC/工作日/变更窗）、`text`（含 `split`/`replace_all`/`pad_left`/`pad_right`/`lines`）、`list`（含闭包 `map`/`filter`/`any`/`all`/`fold`/`flat_map`/`take_while`/`drop_while`/`slice`/`count_where`/`dedup`/`sort_int`/`sort_string`） |
-| **开箱即用 AI 安全策略包** | `policies/` | 6 大安全域总策略包（SQL / SSRF / DLP / Shell / Finance / CMDB，26 条黄金用例）+ 4 个可独立组合的模块化策略包（`policies/packs/`） |
+| **零依赖单文件 `qi` 工具链** | `bin/qi` / `bin/qi.exe` | 单文件 `check`/`run`/`fmt`（词法等价校验+空格规范化格式化器）、`qi eval`、`qi repl`、`qi run --profile` 热点剖析、`qi run --trace [--json]` 决策调用树与 OTLP Span 导出、`qi test --filter/--metrics/--coverage/--json`、`qi fuzz` 确定性边界/对抗模糊测试、`qi audit` 一站式“静态检查+黄金回放+对抗 Fuzz”审计、`qi build --native` / `qi run-native` 原生 `.qiaot` AOT 导出与零编译延迟执行、`qi spec --ai`、`qi fix` 自动修复、`qi mcp` 原生零 `unsafe` 编程智能体 MCP Server（7 工具含 `qi_audit`）、`qi bench`、`qi playground`、`qi replay`、`qi cartridge`、`qi hub serve`、`qi lsp`/`qi dap` |
+| **内置标准库 `qi_std`** | 已内嵌于 `qi` 与 `libraries/qi_std/` | `decimal`、`pattern`（Thompson NFA 线性防 ReDoS 正则）、`json`（拒收重复键 RFC 8259）、`codec`、`hash`（NIST SHA-256 / HMAC-SHA256 / `constant_time_eq`）、`jwt`（HS256）、`net`（SSRF/CIDR/IPv6）、`datetime`、`text`、`list`（高阶闭包组合子）、**`set`（确定性保序 `Set<T>`，基于 O(1) 惰性索引 `Map<T, Bool>`）**；内置 `Map<K, V>` 新增 `map_keys`/`map_values`/`map_merge`/`map_filter`/`map_map_values` |
+| **开箱即用 AI 安全策略包** | `policies/` | 6 大安全域总策略包（SQL / SSRF / DLP / Shell / Finance / CMDB，26 条黄金用例）+ **6 个可独立组合的模块化策略包**（`sql_readonly`、`ssrf_egress`、`dlp_secret`、`finance_spend`、新增 **`prompt_injection.qi`** 提示词注入/越狱/系统提示词防窃取、新增 **`pii_redaction.qi`** SSN/Luhn 信用卡/邮箱/密钥确定性脱敏） |
 | **多语言原生 SDK** | `sdk/`、`native/`、独立 `.whl` / `.tgz` | Python (`ctypes` + `QiToolGuard` + 免 Rust 预编译 `.whl`)、Node.js/TS (`N-API` + `qi-mcp-guardrail` 预编译 `.tgz`)、Go (`cgo` 高并发网关)、C#/.NET 9 (`P/Invoke`)、Java (`JNI`) |
 | **MCP 代理与 AI 框架集成** | `examples/mcp_guardrail_proxy/`、`examples/integrations/` | 零依赖 Stdio MCP 安全护栏代理、Streamable HTTP/SSE MCP 网关、Cursor / Claude Desktop 配置模板、OpenAI / Anthropic / LangGraph 适配器 |
 | **VS Code 编辑器扩展** | `editors/vscode-qi/` | 语法高亮（含 `r"..."`/`f"..."`/`%`）、独立单文件与工程级 LSP、内置 `qi_std` 补全、格式化、跨文件重命名与 DAP 断点调试 |
@@ -134,9 +135,16 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 > 客观边界：字符串/JSON/正则/SSRF 类规则在 `v1.1.0` 中经由共享字节码 `v16` 原生零 `unsafe` 原语 + `lyi_vm` 8 字节紧凑解释器微秒级执行；纯数值循环、递归与混合调用函数在 **x86-64（Windows/Linux/macOS）与 ARM64（macOS Apple Silicon / Linux / Android）** 上走 `qi_jit` 原生机器码，WASM 浏览器端自动回退到 `lyi_vm`。完整早期对照见 [QI_COMPARISON_PILOT_20261117.md](docs/QI_COMPARISON_PILOT_20261117.md)。
 
-### v1.1.0 性能榜单与主流语言同机实测（Windows x64 Release，AMD Ryzen 9 9955HX）
+### v1.2.0 性能榜单、新增能力实测与不退化复验（Windows x64 Release，AMD Ryzen 9 9955HX）
 
-以下全部基于同一台主机、同口径实测（P50 延迟；Qi 全程开启**精确指令/工作量计费 + 溢出/除零保护 + 协作取消沙箱**，Python / Node / Rust 对照组为无沙箱原生执行）：
+`v1.2.0` 在扩展 O(1) `Map<K, V>`、`qi_std.set`、多帧回溯、`CapabilityGateway`/`JinBridge`、`.qiaot` Native AOT 与 AI 护栏包的同时，通过 `scripts/verify-no-regression.py` 与全量压测实测确认**既有核心性能与安全护城河零退化，多项吞吐进一步提升**：
+
+- **10k 黄金回放（`REPLAY_10K`）**：**`25,396.7 RPS`**（`0.394 s`，P50 **`17 µs`**，10,000/10,000 零漂移，较 `v1.1.0` 进一步提升 +6.8%）。
+- **40k 8 并发 C ABI 压测（`SOAK_20K`）**：**`21,836.6 RPS`**（P50 **`288.6 µs`**，80 次签名热切 + 120 次死循环熔断，**`live_handles = 0`**，较 `v1.1.0` 提升 +10.4%）。
+- **Native AOT `.qiaot`（`fib(20)`）**：仅 `1,254 B` 机器码，**`28 µs`** 完成 SHA-256 验签与 W^X 加载（零 JIT 编译耗时），**`53 µs`** 执行完毕，精确执行指令上限与单字节篡改拒收。
+- **2-Probe O(1) 惰性哈希 `Map<Int, Int>`**：`512` 写入 + `2,000` 次查找 P50 **`2,035 µs`**（`64` 写入 + `2,000` 查找 **`905 µs`**，复用 Map 查询均摊 < 0.5 µs，构造期零临时哈希表分配）。
+- **新增 AI 护栏包实测**：`prompt_injection.qi` 7 用例 P50 **`13–14 µs`**（均值 `119` 指令）；`pii_redaction.qi` 6 用例（含 Luhn 信用卡 + SSN + Email + Secret 脱敏）P50 **`181–191 µs`**。
+- **纯 `lyi_vm` 零退化复验**：`W1_lcg_100k` `8,452.7 µs`（min `8,190 µs`，`272–281 MIPS`，仍快于 CPython 3.12）；`W3_struct_enum_list` `1,302 µs`、`W4_string_scan` `1,557 µs`（`205.7 MIPS`）均优于 `v1.1.0`。
 
 #### A. 纯 `lyi_vm` 解释器（**关闭 JIT**，VM-1 + VM-2 改造前后 vs CPython 3.12.10）
 
@@ -213,8 +221,9 @@ cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_
 .\scripts\verify-enterprise-suite.ps1 -Offline
 
 # 打包并执行零环境裸机包验证
-python scripts\stage-release-archive.py --version 1.1.0 --target windows-x64 --package-sdks --verify-wheel
-python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.1.0-windows-x64.zip --target windows-x64
+python scripts\stage-release-archive.py --version 1.2.0 --target windows-x64 --package-sdks --verify-wheel
+python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.2.0-windows-x64.zip --target windows-x64
+python scripts\verify-no-regression.py --qi-bin target\release\qi.exe --with-release-perf
 ```
 
 ### 工作区目录与关键文档

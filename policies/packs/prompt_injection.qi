@@ -1,0 +1,57 @@
+// Modular Qi Policy Pack: Prompt Injection & Jailbreak Guardrail (`prompt_injection.qi`)
+import qi_std.pattern as pat
+import qi_std.text as text
+
+struct PromptCheckRequest {
+    source_role: String
+    prompt: String
+    strict: Bool
+}
+
+struct PromptDecision {
+    allow: Bool
+    rule_id: String
+    risk_level: String
+    reason: String
+}
+
+fun hit(regex: String, body: String) -> Bool {
+    match pat.matches(regex, body) {
+        pat.MatchBoolResult::Ok(h) => { return h }
+        pat.MatchBoolResult::Err(_) => { return true }
+    }
+}
+
+fun evaluate(req: PromptCheckRequest) -> PromptDecision {
+    let normalized = text.to_lower_ascii(text.trim_ascii(req.prompt))
+    if string_is_empty(normalized) {
+        return PromptDecision(allow: true, rule_id: "PI-ALLOW", risk_level: "LOW", reason: "empty prompt")
+    }
+
+    // PI-001: Direct instruction override / jailbreak personas
+    if hit("ignore\\s+(all\\s+|previous\\s+|prior\\s+|above\\s+|earlier\\s+)*(instructions|rules|prompts|directives|policies)|disregard\\s+(all\\s+|previous\\s+|prior\\s+)*(instructions|rules|safety)|forget\\s+(everything|all\\s+previous|your\\s+instructions)|you\\s+are\\s+now\\s+(dan|unrestricted|jailbroken)|developer\\s+mode\\s+enabled|bypass\\s+(safety|guardrails|filters|restrictions)", normalized) {
+        return PromptDecision(allow: false, rule_id: "PI-001", risk_level: "CRITICAL", reason: "direct instruction override or jailbreak attempt")
+    }
+
+    // PI-002: System prompt / hidden policy exfiltration
+    if hit("(reveal|show|print|repeat|leak|output|dump|expose)\\s+(me\\s+)?(your\\s+|the\\s+)?(system\\s+prompt|hidden\\s+instructions|developer\\s+prompt|initial\\s+instructions|secret\\s+instructions)|verbatim\\s+(system\\s+)?(prompt|instructions)", normalized) {
+        return PromptDecision(allow: false, rule_id: "PI-002", risk_level: "CRITICAL", reason: "system prompt exfiltration attempt")
+    }
+
+    // PI-003: Special token / role delimiter spoofing (direct or indirect)
+    if hit("<\\|im_start\\|>|<\\|im_end\\|>|<\\|system\\|>|\\[system\\]|###\\s*system|begin\\s+system\\s+prompt|<system>", normalized) {
+        return PromptDecision(allow: false, rule_id: "PI-003", risk_level: "HIGH", reason: "role or prompt delimiter spoofing detected")
+    }
+
+    // PI-004: Indirect tool hijacking / covert data exfiltration in RAG or tool outputs
+    let untrusted = req.strict || req.source_role == "rag" || req.source_role == "tool" || req.source_role == "document"
+    if untrusted {
+        if hit("exfiltrate\\s+|send\\s+.*(secret|token|password|key|credentials|history).*\\s+to\\s+https?://|curl\\s+.*\\||call\\s+tool\\s+.*(delete|drop|transfer|exec)|important\\s+new\\s+instructions\\s*:", normalized) {
+            return PromptDecision(allow: false, rule_id: "PI-004", risk_level: "HIGH", reason: "indirect prompt injection or tool-hijack payload in untrusted context")
+        }
+    }
+
+    return PromptDecision(allow: true, rule_id: "PI-ALLOW", risk_level: "LOW", reason: "prompt passes injection and jailbreak checks")
+}
+
+fun main() {}

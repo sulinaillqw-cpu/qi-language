@@ -304,3 +304,124 @@ fn persistent_chunked_list_scales_subquadratically_and_preserves_all_versions() 
     let got = ctx.list_get(&updated, 999).unwrap();
     assert_eq!(ctx.as_int(&got).unwrap(), 999);
 }
+
+#[test]
+fn indexed_list_find_key_preserves_first_match_float_zero_and_cancellation() {
+    use lyi_hir::FiniteFloat;
+
+    let schema = Schema::validate_with_lists(
+        &[
+            RawDecl {
+                id: 1,
+                name: "StrEntry".into(),
+                kind: RawDeclKind::Struct(vec![
+                    RawField {
+                        name: "key".into(),
+                        ty: RawType::String,
+                    },
+                    RawField {
+                        name: "value".into(),
+                        ty: RawType::Int,
+                    },
+                ]),
+            },
+            RawDecl {
+                id: 2,
+                name: "FloatEntry".into(),
+                kind: RawDeclKind::Struct(vec![
+                    RawField {
+                        name: "key".into(),
+                        ty: RawType::Float,
+                    },
+                    RawField {
+                        name: "value".into(),
+                        ty: RawType::Int,
+                    },
+                ]),
+            },
+        ],
+        &[
+            RawList {
+                element: RawListElement::Named(1),
+            },
+            RawList {
+                element: RawListElement::Named(2),
+            },
+        ],
+        &SchemaLimits {
+            max_declarations: 10,
+            max_fields_per_struct: 10,
+            max_variants_per_enum: 10,
+            max_payloads_per_variant: 10,
+            max_total_members: 100,
+            max_name_bytes: 100,
+            max_total_name_bytes: 1000,
+            max_depth: 16,
+            max_validation_work: 1_000_000,
+        },
+        &ListSchemaLimits {
+            max_raw_list_descriptors: 100,
+            max_list_descriptors: 100,
+            max_combined_type_nodes: 100,
+            max_combined_type_edges: 100,
+            max_combined_type_depth: 32,
+            max_list_resolution_work: 1_000_000,
+        },
+    )
+    .unwrap();
+    let str_tid = schema.type_id(1).unwrap();
+    let flt_tid = schema.type_id(2).unwrap();
+    let str_list_ty = schema.list_type(RawListElement::Named(1)).unwrap();
+    let flt_list_ty = schema.list_type(RawListElement::Named(2)).unwrap();
+
+    let mut lim = limits();
+    lim.max_stored_nodes = 20_000;
+    lim.max_stored_slots = 50_000;
+    lim.max_stored_string_bytes = 200_000;
+    lim.max_reference_copies = 50_000;
+    lim.max_work = 500_000;
+    let ctrl = control();
+    let mut ctx = ValueContext::new_with_lists(schema, lim, policy(), &ctrl).unwrap();
+
+    // Build 200 string-keyed entries including a duplicate key ("k_42" at index 42 and 199).
+    let mut entries = Vec::with_capacity(200);
+    for i in 0..200_i64 {
+        let key_str = if i == 199 {
+            "k_42".to_owned()
+        } else {
+            format!("k_{i}")
+        };
+        let k = ctx.string(&key_str).unwrap();
+        let v = ctx.integer(i).unwrap();
+        entries.push(ctx.structure(&str_tid, &[k, v]).unwrap());
+    }
+    let list = ctx.list_from_values(&str_list_ty, &entries).unwrap();
+
+    // First query builds the lazy OnceLock HashMap index; subsequent queries are O(1).
+    let k0 = ctx.string("k_0").unwrap();
+    let k42 = ctx.string("k_42").unwrap();
+    let k198 = ctx.string("k_198").unwrap();
+    let missing = ctx.string("k_missing").unwrap();
+
+    assert_eq!(ctx.list_find_key(&list, 0, &k0).unwrap(), 0);
+    // Duplicate must return the FIRST occurrence (index 42, not 199).
+    assert_eq!(ctx.list_find_key(&list, 0, &k42).unwrap(), 42);
+    assert_eq!(ctx.list_find_key(&list, 0, &k198).unwrap(), 198);
+    assert_eq!(ctx.list_find_key(&list, 0, &missing).unwrap(), -1);
+
+    // Ensure Float -0.0 matches +0.0 identically under the indexed fast path.
+    let mut flt_entries = Vec::with_capacity(32);
+    for i in 0..32_i64 {
+        let fval = if i == 17 { -0.0_f64 } else { (i + 1) as f64 };
+        let k = ctx.float(FiniteFloat::new(fval).unwrap()).unwrap();
+        let v = ctx.integer(i).unwrap();
+        flt_entries.push(ctx.structure(&flt_tid, &[k, v]).unwrap());
+    }
+    let flt_list = ctx.list_from_values(&flt_list_ty, &flt_entries).unwrap();
+    let pos_zero = ctx.float(FiniteFloat::new(0.0_f64).unwrap()).unwrap();
+    assert_eq!(ctx.list_find_key(&flt_list, 0, &pos_zero).unwrap(), 17);
+
+    // Cancellation must still abort before answering even on indexed hits.
+    ctrl.cancellation.cancel();
+    assert_eq!(err(ctx.list_find_key(&list, 0, &k42)), ValueError::Cancelled);
+}

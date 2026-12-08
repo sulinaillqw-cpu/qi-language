@@ -435,3 +435,345 @@ pub(crate) fn pack(output: Option<&Path>) -> Result<String, CliError> {
         std::env::consts::ARCH
     ))
 }
+
+/// Compiles verified standalone scalar functions into a SHA-256-sealed `.qiaot`
+/// native machine-code artifact (`qi build --native [FILE.qi] [--out PATH] [--c-header PATH] [--target host|aarch64-unix] [--json]`).
+pub(crate) fn build_native(args: &[String]) -> Result<String, CliError> {
+    let mut source_file: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut c_header_path: Option<PathBuf> = None;
+    let mut target_arg: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--native" => {
+                i += 1;
+            }
+            "--out" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Usage("`qi build --native --out` requires a path".into()))?;
+                out_path = Some(PathBuf::from(p));
+                i += 1;
+            }
+            "--c-header" => {
+                i += 1;
+                let p = args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi build --native --c-header` requires a path".into())
+                })?;
+                c_header_path = Some(PathBuf::from(p));
+                i += 1;
+            }
+            "--target" => {
+                i += 1;
+                let t = args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi build --native --target` requires host or aarch64-unix".into())
+                })?;
+                target_arg = Some(t.clone());
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            arg if !arg.starts_with('-') && source_file.is_none() => {
+                source_file = Some(PathBuf::from(arg));
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown `qi build --native` argument `{other}`"
+                )));
+            }
+        }
+    }
+
+    let (module_name, verified) = if let Some(path) = &source_file {
+        let text = fs::read_to_string(path).map_err(|e| {
+            problem(format!("cannot read `{}`: {e}", path.display()))
+        })?;
+        let mut loaded = crate::load_standalone_source(&path.to_string_lossy(), text.clone());
+        if !crate::ai_native::has_main_function(&text) {
+            let entry_file = qi_frontend::QiSourceFile {
+                name: "src/__qi_aot_entry.qi".to_owned(),
+                text: "fun main() {}\n".to_owned(),
+            };
+            let id = loaded
+                .map
+                .add_source(entry_file.name.clone(), entry_file.text.clone());
+            loaded.sources.push(crate::LoadedSource {
+                file: entry_file,
+                source_id: id,
+            });
+        }
+        let analyzed = crate::analyze_loaded_project(loaded)?;
+        let verified = prepare(&analyzed)?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("module")
+            .to_owned();
+        (stem, verified)
+    } else {
+        let package = project::load(Path::new("."))?;
+        let analyzed = crate::analyze_loaded_project(project::register(package.sources))?;
+        let verified = prepare(&analyzed)?;
+        (package.name, verified)
+    };
+
+    let artifact = match target_arg.as_deref() {
+        None | Some("host") => qi_jit::compile_to_aot(&verified).map_err(problem)?,
+        Some("aarch64-unix") | Some("aarch64") => {
+            qi_jit::compile_to_aot_for_target(&verified, qi_jit::AotTarget::AArch64Unix)
+                .map_err(problem)?
+        }
+        Some(other) => {
+            return Err(CliError::Usage(format!(
+                "unsupported --target `{other}` (use `host` or `aarch64-unix`)"
+            )));
+        }
+    };
+
+    let raw_bytes = artifact.to_bytes();
+    let default_out = PathBuf::from("target/qi").join(format!(
+        "{module_name}-{}.qiaot",
+        &artifact.sha256_hex[..16]
+    ));
+    let output = out_path.unwrap_or(default_out);
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| problem(format!("cannot create `{}`: {e}", parent.display())))?;
+    }
+    fs::write(&output, &raw_bytes)
+        .map_err(|e| problem(format!("cannot write `{}`: {e}", output.display())))?;
+
+    if let Some(hdr_path) = &c_header_path {
+        if let Some(parent) = hdr_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| problem(format!("cannot create `{}`: {e}", parent.display())))?;
+        }
+        let header = artifact.emit_c_header(&module_name);
+        fs::write(hdr_path, header)
+            .map_err(|e| problem(format!("cannot write `{}`: {e}", hdr_path.display())))?;
+    }
+
+    let exports_json: Vec<Value> = artifact
+        .exports
+        .iter()
+        .map(|e| {
+            json!({
+                "name": e.name,
+                "entry_offset": e.entry_offset,
+                "params": e.param_types.iter().map(|t| t.qi_name()).collect::<Vec<_>>(),
+                "return_type": e.return_type.qi_name(),
+            })
+        })
+        .collect();
+
+    if as_json {
+        Ok(json!({
+            "ok": true,
+            "path": output.to_string_lossy(),
+            "target": artifact.target.as_str(),
+            "code_bytes": artifact.code.len(),
+            "artifact_bytes": raw_bytes.len(),
+            "sha256": artifact.sha256_hex,
+            "exports": exports_json,
+            "c_header": c_header_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        })
+        .to_string())
+    } else {
+        let mut msg = format!(
+            "built native AOT {} ({}, {} code bytes, {} export(s))\nsha256 {}",
+            output.display(),
+            artifact.target.as_str(),
+            artifact.code.len(),
+            artifact.exports.len(),
+            artifact.sha256_hex
+        );
+        if let Some(hdr) = &c_header_path {
+            msg.push_str(&format!("\nc-header {}", hdr.display()));
+        }
+        Ok(msg)
+    }
+}
+
+/// Loads, verifies SHA-256 + target ABI, maps into W^X RX pages with zero compile latency,
+/// and invokes a `.qiaot` native AOT function (`qi run-native FILE.qiaot [--function NAME] [--arg VAL ...] [--max-instructions N] [--timeout-ms N] [--json]`).
+pub(crate) fn run_native(args: &[String]) -> Result<String, CliError> {
+    let mut aot_path: Option<PathBuf> = None;
+    let mut function_name: Option<String> = None;
+    let mut raw_args: Vec<String> = Vec::new();
+    let mut max_instructions: u64 = 1_000_000;
+    let mut timeout_ms: u64 = 1_000;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--function" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Usage("`qi run-native --function` requires a name".into()))?;
+                function_name = Some(v.clone());
+                i += 1;
+            }
+            "--arg" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Usage("`qi run-native --arg` requires a value".into()))?;
+                raw_args.push(v.clone());
+                i += 1;
+            }
+            "--max-instructions" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi run-native --max-instructions` requires an integer".into())
+                })?;
+                max_instructions = v.parse::<u64>().map_err(|_| {
+                    CliError::Usage(format!("invalid --max-instructions `{v}`"))
+                })?;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi run-native --timeout-ms` requires milliseconds".into())
+                })?;
+                timeout_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| CliError::Usage(format!("invalid --timeout-ms `{v}`")))?;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            arg if !arg.starts_with('-') && aot_path.is_none() => {
+                aot_path = Some(PathBuf::from(arg));
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown `qi run-native` argument `{other}`"
+                )));
+            }
+        }
+    }
+
+    let path = aot_path
+        .ok_or_else(|| CliError::Usage("`qi run-native` requires a `.qiaot` file path".into()))?;
+    let bytes = read_bounded(&path, 32 * 1_048_576)?;
+    let load_start = std::time::Instant::now();
+    let module = qi_jit::LoadedAotModule::load(&bytes).map_err(problem)?;
+    let load_us = load_start.elapsed().as_micros() as u64;
+
+    let selected = if let Some(name) = &function_name {
+        module.artifact().find_export(name).ok_or_else(|| {
+            CliError::Usage(format!(
+                "function `{name}` is not exported by `{}`",
+                path.display()
+            ))
+        })?
+    } else if let Some(main_exp) = module.artifact().find_export("main") {
+        main_exp
+    } else if module.exports().len() == 1 {
+        &module.exports()[0]
+    } else {
+        return Err(CliError::Usage(
+            "`qi run-native` requires `--function NAME` when multiple functions are exported".into(),
+        ));
+    };
+
+    if raw_args.len() != selected.param_types.len() {
+        return Err(CliError::Usage(format!(
+            "`{}` expects {} argument(s), got {}",
+            selected.name,
+            selected.param_types.len(),
+            raw_args.len()
+        )));
+    }
+
+    let mut limits = crate::checked_limits();
+    limits.execution.max_instructions = max_instructions;
+    limits.execution.deadline =
+        Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
+
+    let mut vc = lyi_vm::ValueContext::scalar_only(limits.values);
+    let mut parsed_args = Vec::with_capacity(raw_args.len());
+    for (idx, (raw, ty)) in raw_args.iter().zip(selected.param_types.iter()).enumerate() {
+        match ty {
+            qi_jit::AotScalarType::Int => {
+                let n = raw.parse::<i64>().map_err(|_| {
+                    CliError::Usage(format!("argument #{idx} (`{raw}`) must be an Int"))
+                })?;
+                parsed_args.push(vc.integer(n).map_err(|e| problem(e.to_string()))?);
+            }
+            qi_jit::AotScalarType::Bool => {
+                let b = match raw.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(CliError::Usage(format!(
+                            "argument #{idx} (`{raw}`) must be `true` or `false`"
+                        )));
+                    }
+                };
+                parsed_args.push(vc.boolean(b).map_err(|e| problem(e.to_string()))?);
+            }
+            qi_jit::AotScalarType::Float => {
+                let f = raw.parse::<f64>().map_err(|_| {
+                    CliError::Usage(format!("argument #{idx} (`{raw}`) must be a finite Float"))
+                })?;
+                let ff = lyi_hir::FiniteFloat::new(f).map_err(|_| {
+                    CliError::Usage(format!("argument #{idx} (`{raw}`) must be a finite Float"))
+                })?;
+                parsed_args.push(vc.float(ff).map_err(|e| problem(e.to_string()))?);
+            }
+            qi_jit::AotScalarType::Unit => {}
+        }
+    }
+
+    let exec_start = std::time::Instant::now();
+    let exec = module
+        .invoke_export(selected, &parsed_args, &limits)
+        .map_err(|err| crate::checked_error(&SourceMap::new(), &err))?;
+    let exec_us = exec_start.elapsed().as_micros() as u64;
+
+    let (value_json, value_str) = match (&selected.return_type, &exec.return_value) {
+        (qi_jit::AotScalarType::Unit, _) | (_, None) => (Value::Null, "()".to_owned()),
+        (qi_jit::AotScalarType::Int, Some(v)) => {
+            let n = vc.as_int(v).map_err(|e| problem(e.to_string()))?;
+            (json!(n), n.to_string())
+        }
+        (qi_jit::AotScalarType::Bool, Some(v)) => {
+            let b = vc.as_bool(v).map_err(|e| problem(e.to_string()))?;
+            (json!(b), b.to_string())
+        }
+        (qi_jit::AotScalarType::Float, Some(v)) => {
+            let f = vc.as_float(v).map_err(|e| problem(e.to_string()))?.get();
+            (json!(f), f.to_string())
+        }
+    };
+
+    if as_json {
+        Ok(json!({
+            "ok": true,
+            "function": selected.name,
+            "target": module.artifact().target.as_str(),
+            "sha256": module.artifact().sha256_hex,
+            "value": value_json,
+            "instructions": exec.instructions_executed,
+            "load_us": load_us,
+            "exec_us": exec_us,
+        })
+        .to_string())
+    } else {
+        Ok(value_str)
+    }
+}

@@ -16,10 +16,14 @@ Sign and deploy only what each microservice or agent needs:
 - `packs/ssrf_egress.qi` (`packs/golden_ssrf_egress.jsonl`)
 - `packs/dlp_secret.qi` (`packs/golden_dlp_secret.jsonl`)
 - `packs/finance_spend.qi` (`packs/golden_finance_spend.jsonl`)
+- `packs/prompt_injection.qi` (`packs/golden_prompt_injection.jsonl`) — Prompt Injection, Jailbreak, System Prompt Exfiltration, Delimiter Spoofing & Indirect RAG/Tool Hijack guardrail
+- `packs/pii_redaction.qi` (`packs/golden_pii_redaction.jsonl`) — Deterministic PII Detection & Redaction (SSN, Luhn-checked Credit Card, Email, Phone, API Secret/JWT)
 
-### Replay & Sign
+### Replay, Audit & Sign
 ```bash
 qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
-qi replay --source policies/packs/sql_readonly.qi --dataset policies/packs/golden_sql_readonly.jsonl
-qi cartridge sign --source policies/packs/ssrf_egress.qi --tenant edge-proxy --version v1.0.0 --sign-key priv.hex --out ssrf.envelope.json
+qi replay --source policies/packs/prompt_injection.qi --dataset policies/packs/golden_prompt_injection.jsonl
+qi replay --source policies/packs/pii_redaction.qi --dataset policies/packs/golden_pii_redaction.jsonl
+qi audit policies/packs/prompt_injection.qi --dataset policies/packs/golden_prompt_injection.jsonl --fuzz-iters 100
+qi cartridge sign --source policies/packs/ssrf_egress.qi --tenant edge-proxy --version v1.2.0 --sign-key priv.hex --out ssrf.envelope.json
 ```

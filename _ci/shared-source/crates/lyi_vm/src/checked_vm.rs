@@ -27,8 +27,8 @@ use crate::compact_code::{
 };
 use crate::{
     CheckedExecutionLimits, CheckedExecutionUsage, CheckedRuntimeError, CheckedRuntimeErrorKind,
-    CheckedValue, CheckedValueKind, ListPolicy, ListUsage, RuntimeError, ValueContext, ValueError,
-    ValueLimitKind, ValueUsage,
+    CheckedValue, CheckedValueKind, ListPolicy, ListUsage, RuntimeError, RuntimeStackFrame,
+    ValueContext, ValueError, ValueLimitKind, ValueUsage,
 };
 
 /// Successful output. Formatting this result only reports sizes and metadata;
@@ -222,31 +222,39 @@ fn run_entry(
     // it exactly once, before any value operation; calls never reset it.
     let has_initial = initial.is_some();
     let mut values = initial.unwrap_or_else(|| ValueContext::scalar_only(limits.values));
-    let result = (|| {
+    let result: Result<_, (CheckedFailure, Vec<RuntimeStackFrame>)> = (|| {
         if program.profile() == BytecodeProfile::Application && gateway.is_none() {
-            return Err(invalid(None));
+            return Err((invalid(None), Vec::new()));
         }
-        control.charge_work(1, None)?;
+        control.charge_work(1, None).map_err(|f| (f, Vec::new()))?;
         let target = program.function(function).ok_or_else(|| {
-            CheckedFailure::new(CheckedRuntimeErrorKind::InvalidFunction { function }, None)
+            (
+                CheckedFailure::new(CheckedRuntimeErrorKind::InvalidFunction { function }, None),
+                Vec::new(),
+            )
         })?;
-        let signature = signature(program, function, Some(target.span))?;
+        let signature = signature(program, function, Some(target.span)).map_err(|f| (f, Vec::new()))?;
         if target.arity != signature.parameter_types.len()
             || target.local_count != signature.local_types.len()
         {
-            return Err(invalid(Some(target.span)));
+            return Err((invalid(Some(target.span)), Vec::new()));
         }
         if arguments.len() != signature.parameter_types.len() {
-            return Err(CheckedFailure::new(
-                CheckedRuntimeErrorKind::HostArity {
-                    expected: signature.parameter_types.len(),
-                    actual: arguments.len(),
-                },
-                Some(target.span),
+            return Err((
+                CheckedFailure::new(
+                    CheckedRuntimeErrorKind::HostArity {
+                        expected: signature.parameter_types.len(),
+                        actual: arguments.len(),
+                    },
+                    Some(target.span),
+                ),
+                Vec::new(),
             ));
         }
         // An immutable schema handle is metadata, not a CheckedValue copy.
-        control.charge_work(1, Some(target.span))?;
+        control
+            .charge_work(1, Some(target.span))
+            .map_err(|f| (f, Vec::new()))?;
         if !has_initial {
             if let Some(schema) = program.schema() {
                 values = match policy {
@@ -256,7 +264,7 @@ fn run_entry(
                         *policy,
                         &limits.execution,
                     )
-                    .map_err(|error| CheckedFailure::value(error, None))?,
+                    .map_err(|error| (CheckedFailure::value(error, None), Vec::new()))?,
                     None => ValueContext::new(schema.clone(), limits.values),
                 };
             }
@@ -264,7 +272,7 @@ fn run_entry(
         values.bind_execution(&limits.execution);
         values
             .bind_program(verified.identity())
-            .map_err(|error| CheckedFailure::value(error, None))?;
+            .map_err(|error| (CheckedFailure::value(error, None), Vec::new()))?;
         let mut engine = Engine {
             verified,
             program,
@@ -281,8 +289,14 @@ fn run_entry(
             system: gateway,
             observer,
         };
-        engine.start(function, arguments)?;
-        engine.execute()
+        engine.start(function, arguments).map_err(|f| (f, Vec::new()))?;
+        match engine.execute() {
+            Ok(done) => Ok(done),
+            Err(failure) => {
+                let bt = engine.capture_backtrace(failure.span);
+                Err((failure, bt))
+            }
+        }
     })();
     let execution_usage = control.usage();
     let value_usage = values.usage();
@@ -295,11 +309,12 @@ fn run_entry(
             value_usage,
             execution_usage,
         }),
-        Err(failure) => Err(CheckedRuntimeError {
+        Err((failure, backtrace)) => Err(CheckedRuntimeError {
             kind: failure.kind,
             span: failure.span,
             execution_usage,
             value_usage,
+            backtrace,
         }),
     };
     (result, list_usage, values)
@@ -1413,7 +1428,57 @@ impl Engine<'_, '_, '_, '_, '_> {
 
     #[cold]
     #[inline(never)]
-    fn error_at(&self, fn_idx: usize, pc: usize, kind: CheckedRuntimeErrorKind) -> CheckedFailure {
+    fn capture_backtrace(&self, innermost_span: Option<Span>) -> Vec<RuntimeStackFrame> {
+        const MAX_BACKTRACE_FRAMES: usize = 64;
+        let mut out = Vec::with_capacity(self.frames.len().min(MAX_BACKTRACE_FRAMES));
+        for (depth_idx, frame) in self.frames.iter().rev().take(MAX_BACKTRACE_FRAMES).enumerate() {
+            let func = self.program.function(frame.function);
+            let name = func
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| format!("fn#{}", frame.function.raw()));
+            // Innermost frame uses the exact faulting span; caller frames use
+            // the instruction preceding their saved return `pc` (the `Call` site).
+            let span = if depth_idx == 0 {
+                innermost_span.or_else(|| {
+                    func.and_then(|f| {
+                        f.instructions
+                            .get(frame.pc)
+                            .or_else(|| frame.pc.checked_sub(1).and_then(|p| f.instructions.get(p)))
+                            .map(Instruction::span)
+                            .or(Some(f.span))
+                    })
+                })
+            } else {
+                func.and_then(|f| {
+                    frame
+                        .pc
+                        .checked_sub(1)
+                        .and_then(|p| f.instructions.get(p))
+                        .map(Instruction::span)
+                        .or(Some(f.span))
+                })
+            };
+            let call_pc = if depth_idx == 0 {
+                frame.pc
+            } else {
+                frame.pc.saturating_sub(1)
+            };
+            out.push(RuntimeStackFrame {
+                function: frame.function,
+                name,
+                pc: call_pc,
+                span,
+            });
+        }
+        out
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn error_at(&mut self, fn_idx: usize, pc: usize, kind: CheckedRuntimeErrorKind) -> CheckedFailure {
+        if let Some(top) = self.frames.last_mut() {
+            top.pc = pc;
+        }
         CheckedFailure::new(kind, Some(self.span_at(fn_idx, pc)))
     }
 
@@ -1472,11 +1537,11 @@ impl Engine<'_, '_, '_, '_, '_> {
 
         macro_rules! begin_slow_op {
             ($instr_pc:expr) => {{
-                let _ = $instr_pc;
                 p_instr += 1;
                 p_vm_work += 1;
                 flush_batch!();
                 fast_rem = 0;
+                self.frames.last_mut().unwrap().pc = $instr_pc;
             }};
         }
 

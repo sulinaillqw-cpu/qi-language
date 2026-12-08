@@ -508,10 +508,12 @@ fn param_disp(param_idx: usize) -> i32 {
     ((param_idx + 2) * 8) as i32
 }
 
-/// Emits pure AArch64 machine code bytes without mapping executable memory
-/// (also testable on x86-64 hosts to verify encoding & layout cleanly).
-pub fn emit_aarch64_bytes(
+/// Emits pure AArch64 machine code bytes for an explicit eligible function set
+/// without mapping executable memory.
+#[allow(clippy::type_complexity)]
+pub(crate) fn emit_aarch64_bytes_for_set(
     program: &BytecodeProgram,
+    eligible: &HashSet<u32>,
 ) -> Result<
     Option<(
         Vec<u8>,
@@ -522,7 +524,6 @@ pub fn emit_aarch64_bytes(
     )>,
     &'static str,
 > {
-    let eligible = find_eligible_functions(program);
     if eligible.is_empty() {
         return Ok(None);
     }
@@ -547,7 +548,7 @@ pub fn emit_aarch64_bytes(
         return_types.insert(fid, sig.return_type.clone());
         param_types.insert(fid, sig.parameter_types.clone());
 
-        compile_function(program, &eligible, fid, f, &mut asm, &mut pending_calls)?;
+        compile_function(program, eligible, fid, f, &mut asm, &mut pending_calls)?;
     }
 
     let mut entries: HashMap<u32, usize> = HashMap::new();
@@ -569,6 +570,25 @@ pub fn emit_aarch64_bytes(
     }
 
     Ok(Some((asm.to_bytes(), entries, spans, return_types, param_types)))
+}
+
+/// Emits pure AArch64 machine code bytes without mapping executable memory
+/// (also testable on x86-64 hosts to verify encoding & layout cleanly).
+#[allow(clippy::type_complexity)]
+pub fn emit_aarch64_bytes(
+    program: &BytecodeProgram,
+) -> Result<
+    Option<(
+        Vec<u8>,
+        HashMap<u32, usize>,
+        HashMap<u32, Vec<Span>>,
+        HashMap<u32, Type>,
+        HashMap<u32, Vec<Type>>,
+    )>,
+    &'static str,
+> {
+    let eligible = find_eligible_functions(program);
+    emit_aarch64_bytes_for_set(program, &eligible)
 }
 
 /// Compiles all JIT-eligible functions in `program` into an AArch64 W^X executable buffer.

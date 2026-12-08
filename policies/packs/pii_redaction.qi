@@ -1,0 +1,238 @@
+// Modular Qi Policy Pack: PII Detection & Deterministic Redaction (`pii_redaction.qi`)
+import qi_std.pattern as pat
+
+struct PiiRequest {
+    text: String
+    redact: Bool
+}
+
+struct PiiDecision {
+    has_pii: Bool
+    risk_level: String
+    findings: List<String>
+    redacted_text: String
+}
+
+fun is_digit(c: Int) -> Bool {
+    return c >= 48 && c <= 57
+}
+
+fun is_email_local(c: Int) -> Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 37 || c == 43 || c == 45
+}
+
+fun is_email_domain(c: Int) -> Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 45
+}
+
+fun is_token_char(c: Int) -> Bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45 || c == 46
+}
+
+fun luhn_valid(digits: List<Int>) -> Bool {
+    let n = list_length(digits)
+    if n < 13 || n > 19 {
+        return false
+    }
+    let sum = 0
+    let parity = n % 2
+    for i in 0..n {
+        let d = list_get(digits, i)
+        if i % 2 == parity {
+            let dbl = d * 2
+            if dbl > 9 {
+                dbl = dbl - 9
+            }
+            sum = sum + dbl
+        } else {
+            sum = sum + d
+        }
+    }
+    return sum % 10 == 0
+}
+
+fun add_finding(findings: List<String>, tag: String) -> List<String> {
+    for existing in findings {
+        if existing == tag {
+            return findings
+        }
+    }
+    return list_append(findings, tag)
+}
+
+fun hit(regex: String, body: String) -> Bool {
+    match pat.matches(regex, body) {
+        pat.MatchBoolResult::Ok(h) => { return h }
+        pat.MatchBoolResult::Err(_) => { return false }
+    }
+}
+
+fun redact_ssn(input: String) -> String {
+    let n = string_length(input)
+    let out = ""
+    let i = 0
+    while i < n {
+        if i + 11 <= n {
+            let prev_digit = i > 0 && is_digit(string_char_at(input, i - 1))
+            let next_digit = i + 11 < n && is_digit(string_char_at(input, i + 11))
+            if !prev_digit && !next_digit && is_digit(string_char_at(input, i)) && is_digit(string_char_at(input, i + 1)) && is_digit(string_char_at(input, i + 2)) && string_char_at(input, i + 3) == 45 && is_digit(string_char_at(input, i + 4)) && is_digit(string_char_at(input, i + 5)) && string_char_at(input, i + 6) == 45 && is_digit(string_char_at(input, i + 7)) && is_digit(string_char_at(input, i + 8)) && is_digit(string_char_at(input, i + 9)) && is_digit(string_char_at(input, i + 10)) {
+                out = out + "[REDACTED:SSN]"
+                i = i + 11
+                continue
+            }
+        }
+        out = out + string_from_char(string_char_at(input, i))
+        i = i + 1
+    }
+    return out
+}
+
+fun redact_cards(input: String) -> String {
+    let n = string_length(input)
+    let out = ""
+    let i = 0
+    while i < n {
+        if is_digit(string_char_at(input, i)) && (i == 0 || !is_digit(string_char_at(input, i - 1))) {
+            let j = i
+            let digits = List<Int>()
+            let last_digit_end = i
+            while j < n {
+                let c = string_char_at(input, j)
+                if is_digit(c) {
+                    digits = list_append(digits, c - 48)
+                    last_digit_end = j + 1
+                    j = j + 1
+                } else if (c == 45 || c == 32) && j + 1 < n && is_digit(string_char_at(input, j + 1)) {
+                    j = j + 1
+                } else {
+                    break
+                }
+            }
+            if luhn_valid(digits) {
+                out = out + "[REDACTED:CARD]"
+                i = last_digit_end
+                continue
+            }
+        }
+        out = out + string_from_char(string_char_at(input, i))
+        i = i + 1
+    }
+    return out
+}
+
+fun redact_emails(input: String) -> String {
+    let n = string_length(input)
+    let out = ""
+    let i = 0
+    while i < n {
+        let c = string_char_at(input, i)
+        if is_email_local(c) {
+            let j = i
+            while j < n && is_email_local(string_char_at(input, j)) {
+                j = j + 1
+            }
+            if j > i && j < n && string_char_at(input, j) == 64 {
+                let k = j + 1
+                let has_dot = false
+                let last_dot = -1
+                while k < n && is_email_domain(string_char_at(input, k)) {
+                    if string_char_at(input, k) == 46 {
+                        has_dot = true
+                        last_dot = k
+                    }
+                    k = k + 1
+                }
+                if has_dot && last_dot > j + 1 && k - last_dot >= 3 {
+                    out = out + "[REDACTED:EMAIL]"
+                    i = k
+                    continue
+                }
+            }
+            out = out + string_slice_chars(input, i, j)
+            i = j
+            continue
+        }
+        out = out + string_from_char(c)
+        i = i + 1
+    }
+    return out
+}
+
+fun redact_secrets(input: String) -> String {
+    let n = string_length(input)
+    let out = ""
+    let i = 0
+    while i < n {
+        let matched = false
+        if i + 15 <= n && string_slice_chars(input, i, i + 3) == "sk-" {
+            matched = true
+        } else if i + 20 <= n && string_slice_chars(input, i, i + 4) == "AKIA" {
+            matched = true
+        } else if i + 24 <= n && string_slice_chars(input, i, i + 4) == "ghp_" {
+            matched = true
+        } else if i + 20 <= n && string_slice_chars(input, i, i + 3) == "eyJ" {
+            matched = true
+        }
+        if matched {
+            let j = i
+            while j < n && is_token_char(string_char_at(input, j)) {
+                j = j + 1
+            }
+            if j - i >= 15 {
+                out = out + "[REDACTED:SECRET]"
+                i = j
+                continue
+            }
+        }
+        out = out + string_from_char(string_char_at(input, i))
+        i = i + 1
+    }
+    return out
+}
+
+fun evaluate(req: PiiRequest) -> PiiDecision {
+    let findings = List<String>()
+    let high_risk = false
+
+    let after_secret = redact_secrets(req.text)
+    if after_secret != req.text {
+        findings = add_finding(findings, "SECRET")
+        high_risk = true
+    }
+
+    let after_ssn = redact_ssn(after_secret)
+    if after_ssn != after_secret {
+        findings = add_finding(findings, "SSN")
+        high_risk = true
+    }
+
+    let after_card = redact_cards(after_ssn)
+    if after_card != after_ssn {
+        findings = add_finding(findings, "CREDIT_CARD")
+        high_risk = true
+    }
+
+    let after_email = redact_emails(after_card)
+    if after_email != after_card {
+        findings = add_finding(findings, "EMAIL")
+    }
+
+    if hit("(^|[^0-9])[0-9]{3}-[0-9]{3}-[0-9]{4}([^0-9]|$)", after_email) {
+        findings = add_finding(findings, "PHONE")
+    }
+
+    let has_pii = list_length(findings) > 0
+    let risk = "LOW"
+    if high_risk {
+        risk = "CRITICAL"
+    } else if has_pii {
+        risk = "MEDIUM"
+    }
+    let final_text = req.text
+    if req.redact {
+        final_text = after_email
+    }
+    return PiiDecision(has_pii: has_pii, risk_level: risk, findings: findings, redacted_text: final_text)
+}
+
+fun main() {}

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CPU reference execution for Lianyi bytecode.
 //!
 //! The VM intentionally implements bounded value-stack execution, positional
@@ -17,7 +18,7 @@ pub use control::{CancellationToken, ExecutionLimits};
 
 pub use checked_control::{
     CheckedExecutionLimitKind, CheckedExecutionLimits, CheckedExecutionUsage, CheckedRuntimeError,
-    CheckedRuntimeErrorKind,
+    CheckedRuntimeErrorKind, RuntimeStackFrame,
 };
 pub use checked_vm::{run_checked, run_checked_function, CheckedExecution};
 pub use checked_vm::{

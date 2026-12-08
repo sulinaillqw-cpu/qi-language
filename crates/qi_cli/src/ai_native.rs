@@ -25,7 +25,7 @@ use crate::CliError;
 pub(crate) const LLMS_TXT: &str = include_str!("../../../llms.txt");
 
 pub(crate) const KNOWN_STD_MODULES: &[&str] = &[
-    "codec", "datetime", "decimal", "hash", "json", "jwt", "list", "net", "pattern", "text",
+    "codec", "datetime", "decimal", "hash", "json", "jwt", "list", "net", "pattern", "set", "text",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -985,6 +985,26 @@ fn mcp_tool_definitions() -> Value {
                 },
                 "required": ["baseline_source", "candidate_source", "function", "inputs"]
             }
+        },
+        {
+            "name": "qi_audit",
+            "description": "One-command security & reliability audit: compiles Qi policy/code, replays golden cases with latency/instruction telemetry, and runs deterministic adversarial boundary fuzzing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Qi source code to audit"},
+                    "function": {"type": "string", "description": "Optional target function name (auto-detected if omitted)"},
+                    "dataset": {
+                        "type": "array",
+                        "description": "Optional inline golden cases [{id?, function?, args, expected?}]",
+                        "items": {"type": "object"}
+                    },
+                    "fuzz_iters": {"type": "integer", "default": 40},
+                    "max_instructions": {"type": "integer", "default": 500000},
+                    "timeout_ms": {"type": "integer", "default": 1000}
+                },
+                "required": ["source"]
+            }
         }
     ])
 }
@@ -1361,6 +1381,428 @@ fn dispatch_mcp_tool(
                 "cases": cases,
             })
         }
+        "qi_audit" => {
+            let Some(source) = args.get("source").and_then(Value::as_str) else {
+                return json!({"ok": false, "error": "missing required `source`"});
+            };
+            let func_opt = args
+                .get("function")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let dataset_rows: Vec<Value> = args
+                .get("dataset")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let fuzz_iters = args
+                .get("fuzz_iters")
+                .and_then(Value::as_u64)
+                .unwrap_or(40)
+                .clamp(0, 500) as usize;
+            let max_ins = args
+                .get("max_instructions")
+                .and_then(Value::as_u64)
+                .unwrap_or(500_000)
+                .clamp(1_000, 5_000_000);
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(1_000)
+                .clamp(10, 5_000);
+            run_audit_in_memory("mcp.qi", source, func_opt, &dataset_rows, fuzz_iters, max_ins, timeout_ms)
+        }
         _ => json!({"mcp_unknown_tool": true}),
+    }
+}
+
+/// Runs unified static check + golden dataset replay + seeded adversarial fuzzing in memory.
+pub(crate) fn run_audit_in_memory(
+    source_name: &str,
+    source: &str,
+    function_override: Option<&str>,
+    dataset_rows: &[Value],
+    fuzz_iters: usize,
+    max_instructions: u64,
+    timeout_ms: u64,
+) -> Value {
+    let started = Instant::now();
+    // 1. Static compile & type check
+    let mut loaded = crate::load_standalone_source(source_name, source.to_owned());
+    if !has_main_function(source) {
+        let entry_file = QiSourceFile {
+            name: "src/__qi_audit_entry.qi".to_owned(),
+            text: "fun main() {}\n".to_owned(),
+        };
+        let id = loaded
+            .map
+            .add_source(entry_file.name.clone(), entry_file.text.clone());
+        loaded.sources.push(crate::LoadedSource {
+            file: entry_file,
+            source_id: id,
+        });
+    }
+    let files: Vec<_> = loaded.sources.iter().map(|s| s.file.clone()).collect();
+    let ids: Vec<_> = loaded.sources.iter().map(|s| s.source_id).collect();
+    let declared = extract_declared_functions(source);
+
+    let fn_count = match analyze_with_source_function_count(&files, &ids) {
+        Ok((_, count)) => count,
+        Err(diags) => {
+            let items: Vec<Value> = diags
+                .iter()
+                .map(|d| diagnostic_entry_json(&loaded.map, d))
+                .collect();
+            return json!({
+                "ok": false,
+                "source": source_name,
+                "static_check": {
+                    "ok": false,
+                    "diagnostics": items,
+                },
+                "replay": Value::Null,
+                "fuzz": Value::Null,
+                "elapsed_ms": (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+            });
+        }
+    };
+
+    let program = match Program::compile_with_std(&mcp_source_files(source), StdAttachmentMode::Auto) {
+        Ok(p) => p,
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "source": source_name,
+                "static_check": {
+                    "ok": false,
+                    "error": err.describe(None),
+                },
+                "replay": Value::Null,
+                "fuzz": Value::Null,
+                "elapsed_ms": (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+            });
+        }
+    };
+
+    // Determine default target function: explicit > dataset row > first non-main declared > main
+    let inferred_fn = function_override
+        .map(str::to_owned)
+        .or_else(|| {
+            dataset_rows
+                .first()
+                .and_then(|r| r.get("function"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            declared
+                .iter()
+                .filter_map(|f| f.get("name").and_then(Value::as_str))
+                .find(|&n| n != "main")
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "main".to_owned());
+
+    // 2. Golden Dataset Replay (if rows provided)
+    let mut replay_ok = true;
+    let replay_json = if dataset_rows.is_empty() {
+        json!({
+            "skipped": true,
+            "total": 0,
+            "matched": 0,
+            "changed": 0,
+            "errors": 0,
+        })
+    } else {
+        let mut matched = 0usize;
+        let mut changed = 0usize;
+        let mut errors = 0usize;
+        let mut latencies_us: Vec<u64> = Vec::with_capacity(dataset_rows.len());
+        let mut total_ins: u64 = 0;
+        let mut max_ins: u64 = 0;
+        let mut failures: Vec<Value> = Vec::new();
+
+        for (idx, row) in dataset_rows.iter().enumerate() {
+            let row_id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("row-{idx}"));
+            let fn_name = function_override
+                .or_else(|| row.get("function").and_then(Value::as_str))
+                .unwrap_or(inferred_fn.as_str());
+            let row_args = row.get("args").cloned().unwrap_or_else(|| json!([]));
+            let args_bytes = serde_json::to_vec(&row_args).unwrap_or_else(|_| b"[]".to_vec());
+
+            let mut limits = OperationLimits::default();
+            limits.execution.execution.max_instructions = max_instructions;
+            limits.execution.execution.deadline =
+                Some(Instant::now() + Duration::from_millis(timeout_ms));
+
+            match program.bind_any(fn_name).and_then(|bound| {
+                program.invoke_json_bytes(&bound, &args_bytes, &limits, &ServiceLimits::default())
+            }) {
+                Ok(inv) => {
+                    let ins = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
+                    total_ins = total_ins.saturating_add(ins);
+                    max_ins = max_ins.max(ins);
+                    latencies_us.push(inv.timings.total_us);
+                    if let Some(expected) = row.get("expected") {
+                        if &inv.value == expected {
+                            matched += 1;
+                        } else {
+                            changed += 1;
+                            if failures.len() < 8 {
+                                failures.push(json!({
+                                    "id": row_id,
+                                    "function": fn_name,
+                                    "expected": expected,
+                                    "actual": inv.value,
+                                }));
+                            }
+                        }
+                    } else {
+                        matched += 1;
+                    }
+                }
+                Err(err) => {
+                    errors += 1;
+                    if failures.len() < 8 {
+                        failures.push(json!({
+                            "id": row_id,
+                            "function": fn_name,
+                            "error": err.describe(None),
+                        }));
+                    }
+                }
+            }
+        }
+        latencies_us.sort_unstable();
+        let p50_us = if latencies_us.is_empty() {
+            0
+        } else {
+            latencies_us[latencies_us.len() / 2]
+        };
+        let p95_us = if latencies_us.is_empty() {
+            0
+        } else {
+            latencies_us[((latencies_us.len() * 95) / 100).min(latencies_us.len() - 1)]
+        };
+        replay_ok = changed == 0 && errors == 0;
+        json!({
+            "ok": replay_ok,
+            "total": dataset_rows.len(),
+            "matched": matched,
+            "changed": changed,
+            "errors": errors,
+            "total_instructions": total_ins,
+            "max_instructions": max_ins,
+            "p50_us": p50_us,
+            "p95_us": p95_us,
+            "failures": failures,
+        })
+    };
+
+    // 3. Seeded Adversarial & Boundary Fuzzing
+    let (fuzz_ok, fuzz_json) = if fuzz_iters == 0 {
+        (true, json!({"skipped": true, "iterations": 0}))
+    } else {
+        match crate::fuzz::run_fuzz_in_memory(
+            &program,
+            &inferred_fn,
+            fuzz_iters,
+            0x5149_A0D1_0001_0200,
+            max_instructions,
+            timeout_ms,
+        ) {
+            Ok(report) => {
+                let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                (ok, report)
+            }
+            Err(reason) => (true, json!({"skipped": true, "reason": reason})),
+        }
+    };
+
+    let overall_ok = replay_ok && fuzz_ok;
+    json!({
+        "ok": overall_ok,
+        "source": source_name,
+        "sha256": program.sha256(),
+        "target_function": inferred_fn,
+        "static_check": {
+            "ok": true,
+            "function_count": fn_count,
+            "diagnostics": [],
+        },
+        "replay": replay_json,
+        "fuzz": fuzz_json,
+        "elapsed_ms": (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+    })
+}
+
+/// CLI entrypoint for `qi audit FILE.qi [--dataset FILE.jsonl] [--function NAME] [--fuzz-iters N] [--max-instructions N] [--timeout-ms N] [--json]`.
+pub(crate) fn audit_command(args: &[String]) -> Result<String, CliError> {
+    let mut source_path: Option<PathBuf> = None;
+    let mut dataset_path: Option<PathBuf> = None;
+    let mut function_override: Option<String> = None;
+    let mut fuzz_iters: usize = 50;
+    let mut max_instructions: u64 = 1_000_000;
+    let mut timeout_ms: u64 = 1_000;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dataset" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Usage("`qi audit --dataset` requires a JSONL path".into()))?;
+                dataset_path = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--function" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Usage("`qi audit --function` requires a name".into()))?;
+                function_override = Some(v.clone());
+                i += 1;
+            }
+            "--fuzz-iters" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi audit --fuzz-iters` requires an integer".into())
+                })?;
+                fuzz_iters = v
+                    .parse::<usize>()
+                    .map_err(|_| CliError::Usage(format!("invalid --fuzz-iters `{v}`")))?;
+                i += 1;
+            }
+            "--max-instructions" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi audit --max-instructions` requires an integer".into())
+                })?;
+                max_instructions = v
+                    .parse::<u64>()
+                    .map_err(|_| CliError::Usage(format!("invalid --max-instructions `{v}`")))?;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliError::Usage("`qi audit --timeout-ms` requires milliseconds".into())
+                })?;
+                timeout_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| CliError::Usage(format!("invalid --timeout-ms `{v}`")))?;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            arg if !arg.starts_with('-') && source_path.is_none() => {
+                source_path = Some(PathBuf::from(arg));
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown `qi audit` argument `{other}`"
+                )));
+            }
+        }
+    }
+
+    let path = source_path
+        .ok_or_else(|| CliError::Usage("`qi audit` requires a `.qi` source file path".into()))?;
+    let source_text = fs::read_to_string(&path)
+        .map_err(|e| CliError::InvalidProject(format!("cannot read `{}`: {e}", path.display())))?;
+
+    let mut dataset_rows: Vec<Value> = Vec::new();
+    if let Some(ds_path) = &dataset_path {
+        let raw = fs::read_to_string(ds_path).map_err(|e| {
+            CliError::InvalidProject(format!("cannot read dataset `{}`: {e}", ds_path.display()))
+        })?;
+        for (line_idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
+                CliError::InvalidProject(format!(
+                    "invalid JSONL in `{}` line {}: {e}",
+                    ds_path.display(),
+                    line_idx + 1
+                ))
+            })?;
+            dataset_rows.push(parsed);
+        }
+    }
+
+    let report = run_audit_in_memory(
+        &path.to_string_lossy(),
+        &source_text,
+        function_override.as_deref(),
+        &dataset_rows,
+        fuzz_iters,
+        max_instructions,
+        timeout_ms,
+    );
+    let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
+
+    if as_json {
+        if ok {
+            Ok(report.to_string())
+        } else {
+            Err(CliError::Diagnostics {
+                rendered: report.to_string(),
+            })
+        }
+    } else {
+        let sha_short = report
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(|s| &s[..s.len().min(12)])
+            .unwrap_or("n/a");
+        let replay_summary = if report["replay"]["skipped"].as_bool() == Some(true) {
+            "replay=skipped".to_owned()
+        } else {
+            format!(
+                "replay={}/{} matched (p50={}us, max_ins={})",
+                report["replay"]["matched"].as_u64().unwrap_or(0),
+                report["replay"]["total"].as_u64().unwrap_or(0),
+                report["replay"]["p50_us"].as_u64().unwrap_or(0),
+                report["replay"]["max_instructions"].as_u64().unwrap_or(0),
+            )
+        };
+        let fuzz_summary = if report["fuzz"]["skipped"].as_bool() == Some(true) {
+            "fuzz=skipped".to_owned()
+        } else {
+            format!(
+                "fuzz={}/{} passed (faults={}, max_ins={})",
+                report["fuzz"]["passed"].as_u64().unwrap_or(0),
+                report["fuzz"]["iterations"].as_u64().unwrap_or(0),
+                report["fuzz"]["runtime_errors"].as_u64().unwrap_or(0)
+                    + report["fuzz"]["limit_exceeded"].as_u64().unwrap_or(0),
+                report["fuzz"]["max_instructions"].as_u64().unwrap_or(0),
+            )
+        };
+        let status = if ok { "PASS" } else { "FAIL" };
+        let summary = format!(
+            "qi audit [{status}]: {} (sha256={sha_short}, fn={})\n  static_check={} | {replay_summary} | {fuzz_summary}",
+            path.display(),
+            report["target_function"].as_str().unwrap_or("?"),
+            if report["static_check"]["ok"].as_bool() == Some(true) {
+                "ok"
+            } else {
+                "failed"
+            },
+        );
+        if ok {
+            Ok(summary)
+        } else {
+            Err(CliError::Diagnostics { rendered: summary })
+        }
     }
 }

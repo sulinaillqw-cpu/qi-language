@@ -185,6 +185,23 @@ fn qi_mcp_stdio_jsonrpc_supports_all_six_tools_and_llms_resource() {
                 }
             }
         }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "qi_audit",
+                "arguments": {
+                    "source": "fun check_tier(amount: Int) -> String {\n    if amount < 0 { return \"REJECT\" }\n    if amount > 1000 { return \"REVIEW\" }\n    return \"ALLOW\"\n}\n",
+                    "function": "check_tier",
+                    "dataset": [
+                        {"id": "ok-1", "args": [50], "expected": "ALLOW"},
+                        {"id": "ok-2", "args": [-5], "expected": "REJECT"}
+                    ],
+                    "fuzz_iters": 20
+                }
+            }
+        }),
     ];
 
     {
@@ -206,7 +223,7 @@ fn qi_mcp_stdio_jsonrpc_supports_all_six_tools_and_llms_resource() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("valid jsonrpc line"))
         .collect();
-    assert_eq!(responses.len(), 9, "expected 9 responses (1 notification skipped), got: {stdout}");
+    assert_eq!(responses.len(), 10, "expected 10 responses (1 notification skipped), got: {stdout}");
 
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "qi-mcp");
@@ -215,7 +232,7 @@ fn qi_mcp_stdio_jsonrpc_supports_all_six_tools_and_llms_resource() {
     assert_eq!(responses[2]["id"], 3);
     assert!(responses[2]["result"]["contents"][0]["text"].as_str().unwrap().contains("AI Agent Reference Card"));
     assert_eq!(responses[3]["id"], 4);
-    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 7);
 
     // id 5: qi_spec
     let spec_sc = &responses[4]["result"]["structuredContent"];
@@ -246,4 +263,10 @@ fn qi_mcp_stdio_jsonrpc_supports_all_six_tools_and_llms_resource() {
     assert_eq!(diff_sc["ok"], true, "diff failed: {diff_sc}");
     assert_eq!(diff_sc["matched"], 1);
     assert_eq!(diff_sc["diverged"], 1);
+
+    // id 10: qi_audit
+    let audit_sc = &responses[9]["result"]["structuredContent"];
+    assert_eq!(audit_sc["ok"], true, "audit failed: {audit_sc}");
+    assert_eq!(audit_sc["replay"]["matched"], 2);
+    assert_eq!(audit_sc["fuzz"]["passed"], 20);
 }

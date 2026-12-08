@@ -239,6 +239,53 @@ pub fn find_eligible_functions(program: &BytecodeProgram) -> HashSet<u32> {
     eligible
 }
 
+/// Computes the maximal set of functions that can execute 100% natively in a
+/// standalone `.qiaot` AOT artifact with ZERO VM/host-call trampoline callbacks.
+pub(crate) fn find_standalone_aot_functions(program: &BytecodeProgram) -> HashSet<u32> {
+    let mut eligible = HashSet::new();
+    let Some(sigs) = program.signatures() else {
+        return eligible;
+    };
+    for (idx, f) in program.functions.iter().enumerate() {
+        let Some(sig) = sigs.get(idx) else {
+            continue;
+        };
+        if f.instructions.is_empty() || f.instructions.len() > 8192 {
+            continue;
+        }
+        let sig_ok = sig.parameter_types.len() == f.arity
+            && sig.local_types.len() == f.local_count
+            && sig.parameter_types.iter().all(is_scalar_type)
+            && sig.local_types.iter().all(is_scalar_type)
+            && is_scalar_type(&sig.return_type);
+        if sig_ok && f.instructions.iter().all(is_jit_instruction) {
+            eligible.insert(idx as u32);
+        }
+    }
+    loop {
+        let mut removed = Vec::new();
+        for &fid in &eligible {
+            if let Some(f) = program.function(FunctionId::new(fid)) {
+                for inst in &f.instructions {
+                    if let Instruction::Call { target, .. } = inst {
+                        if !eligible.contains(&target.raw()) {
+                            removed.push(fid);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for fid in removed {
+            eligible.remove(&fid);
+        }
+    }
+    eligible
+}
+
 /// Computes static operand stack height right BEFORE every instruction in `f`.
 pub(crate) fn compute_stack_depths(
     program: &BytecodeProgram,
@@ -747,10 +794,22 @@ fn param_disp(param_idx: usize) -> i32 {
     ((param_idx + 2) * 8) as i32
 }
 
-/// Compiles all JIT-eligible functions in `program` into a single cache-line-aligned
-/// W^X executable buffer. Returns `Ok(None)` if no functions are JIT-eligible.
-pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Module>, &'static str> {
-    let eligible = find_eligible_functions(program);
+/// Emits position-independent x86-64 machine code bytes for an explicit eligible
+/// function set without mapping executable memory.
+#[allow(clippy::type_complexity)]
+pub(crate) fn emit_x86_64_bytes_for_set(
+    program: &BytecodeProgram,
+    eligible: &HashSet<u32>,
+) -> Result<
+    Option<(
+        Vec<u8>,
+        HashMap<u32, usize>,
+        HashMap<u32, Vec<Span>>,
+        HashMap<u32, Type>,
+        HashMap<u32, Vec<Type>>,
+    )>,
+    &'static str,
+> {
     if eligible.is_empty() {
         return Ok(None);
     }
@@ -777,7 +836,7 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
         return_types.insert(fid, sig.return_type.clone());
         param_types.insert(fid, sig.parameter_types.clone());
 
-        compile_function(program, &eligible, fid, f, &mut asm, &mut pending_calls)?;
+        compile_function(program, eligible, fid, f, &mut asm, &mut pending_calls)?;
     }
 
     // 2. Emit outer C-ABI entry trampolines for every eligible function.
@@ -801,7 +860,19 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
         asm.patch_rel32(patch_pos, target_offset)?;
     }
 
-    let buffer = ExecutableBuffer::from_code(&asm.code)?;
+    Ok(Some((asm.code, entries, spans, return_types, param_types)))
+}
+
+/// Compiles all JIT-eligible functions in `program` into a single cache-line-aligned
+/// W^X executable buffer. Returns `Ok(None)` if no functions are JIT-eligible.
+pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Module>, &'static str> {
+    let eligible = find_eligible_functions(program);
+    let Some((code, entries, spans, return_types, param_types)) =
+        emit_x86_64_bytes_for_set(program, &eligible)?
+    else {
+        return Ok(None);
+    };
+    let buffer = ExecutableBuffer::from_code(&code)?;
     Ok(Some(CompiledX86Module {
         buffer,
         entries,

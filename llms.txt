@@ -1,5 +1,5 @@
-# Qi (鳍) v1.0 — AI Agent Reference Card (llms.txt)
-# Deterministic, zero-unsafe, bounded-resource policy & business rule language (.qi -> .lybc)
+# Qi (奇语言) v1.2 — AI Agent Reference Card (llms.txt)
+# Deterministic, zero-unsafe, bounded-resource language bridging human/user intent <-> computing systems (.qi -> .lybc / .qiaot)
 # Repo: https://github.com/sulinaillqw-cpu/qi-language
 
 ## 1. Hard Syntax Rules (Read First to Avoid 99% of Compile Errors)
@@ -23,7 +23,7 @@
 
 ## 2. Built-in Prelude Functions (Always Available, No Import Needed)
 - I/O & assertions: `print(v)`, `println(v)`, `assert(cond: Bool)`
-- Collections: `list_length(xs) -> Int`, `list_get(xs, i) -> T` (or `xs[i]`), `list_append(xs, v) -> List<T>`, `list_set(xs, i, v) -> List<T>`, `list_remove(xs, i) -> List<T>`, `map_new<K, V>()`, `map_length(m) -> Int`, `map_contains(m, k) -> Bool`, `map_get(m, k, fallback) -> V`, `map_put(m, k, v) -> Map<K, V>`, `map_remove(m, k) -> Map<K, V>`
+- Collections: `list_length(xs) -> Int`, `list_get(xs, i) -> T` (or `xs[i]`), `list_append(xs, v) -> List<T>`, `list_set(xs, i, v) -> List<T>`, `list_remove(xs, i) -> List<T>`, `map_new<K, V>()`, `map_length(m) -> Int`, `map_contains(m, k) -> Bool`, `map_get(m, k, fallback) -> V`, `map_put(m, k, v) -> Map<K, V>`, `map_remove(m, k) -> Map<K, V>`, `map_keys(m) -> List<K>`, `map_values(m) -> List<V>`, `map_merge(a, b) -> Map<K, V>`, `map_filter(m, pred) -> Map<K, V>`, `map_map_values(m, fn) -> Map<K, U>` (primitive-key Maps use O(1) lazy HashDoS-resistant indexing at `len >= 16` while keeping insertion order!)
 - Strings & conversions: `string_length(s) -> Int`, `string_char_at(s, i) -> Int`, `string_from_char(code) -> String`, `string_with_char_at(s, i, code) -> String`, `string_slice_chars(s, start, end) -> String`, `string_index_of(hay, needle, from) -> Int`, `string_concat(a, b) -> String` (or `a + b`), `string_contains(s, sub) -> Bool`, `string_equals(a, b) -> Bool` (or `a == b`), `string_is_empty(s) -> Bool`, `int_to_string(n) -> String`, `int_from_string(s) -> ResultInt`, `int_to_float(n) -> Float`, `float_to_int(f) -> Int`, `float_to_string(f) -> String`, `float_from_string(s) -> Float`
 - Native v14/v15/v16 zero-unsafe crypto, codec, text, regex, JSON & net (microsecond speed, chunk-metered): `crypto_sha256(text) -> String`, `crypto_hmac_sha256(key, msg) -> String`, `crypto_constant_time_eq(a, b) -> Bool`, `codec_base64url_encode(text) -> String`, `codec_base64url_decode(b64url) -> String`, `codec_hex_to_base64url(hex) -> String`, `string_to_lower_ascii(s) -> String`, `string_to_upper_ascii(s) -> String`, `string_trim_ascii(s) -> String`, `pattern_exec_native(regex, text, mode) -> String`, `json_query_native(src, path, max_depth, max_nodes) -> String`, `net_inspect_native(input, mode) -> String`
 
@@ -39,6 +39,7 @@ Auto-embedded in `qi` CLI, `qi_host_sdk`, and `qi_wasm` — no `qi.toml` needed 
 - `qi_std.datetime`: `parse_rfc3339(s)`, `format_rfc3339(dt)`, `to_unix_seconds(dt)`, `from_unix_seconds(sec)`, `is_weekend(dt)`, `in_window(dt, start, end)`
 - `qi_std.text`: `trim_ascii`, `starts_with`, `ends_with`, `to_lower_ascii`, `to_upper_ascii`, `contains`, `contains_icase_ascii`, `index_of`, `split`, `join`, `replace_all`, `slice_chars`, `strip_prefix`, `strip_suffix`, `repeat`, `pad_left`, `pad_right`, `lines`
 - `qi_std.list`: `contains`, `count`, `take`, `drop`, `reverse`, `first_or`, `last_or`, `index_of`, `map`, `filter`, `any`, `all`, `fold`, `flat_map`, `take_while`, `drop_while`, `slice`, `find_or`, `find_index`, `concat`, `dedup`, `sort_int`, `sort_string`
+- `qi_std.set`: Deterministic insertion-ordered `Set<T>` backed by O(1)-indexed `Map<T, Bool>`: `new<T>()`, `from_list<T>(xs)`, `length`, `is_empty`, `contains`, `insert`, `remove`, `to_list`, `union`, `intersection`, `difference`, `is_subset`
 
 ## 4. Minimal Idiomatic v1.0 Example (with `Result<T, E>` & `?`)
 ```qi
@@ -72,4 +73,6 @@ fun main() {
 - `qi run FILE.qi --trace [--json]` — Deterministic call-tree Decision Trace + OpenTelemetry OTLP spans.
 - `qi test --coverage [--json]` — Deterministic line & branch coverage report.
 - `qi fuzz FILE.qi --function NAME --iterations 200` — Seeded boundary & adversarial rule fuzzer.
-- `qi mcp` — Native Stdio JSON-RPC 2.0 MCP server (`qi_spec`, `qi_check`, `qi_fix_and_format`, `qi_run`, `qi_bench`, `qi_shadow_diff`).
+- `qi audit FILE.qi [--dataset FILE.jsonl] [--fuzz-iters 50] [--json]` — One-command static check + golden replay + adversarial fuzz audit.
+- `qi build --native FILE.qi [--out FILE.qiaot] [--c-header FILE.h]` & `qi run-native FILE.qiaot --function NAME --arg VAL` — Zero-compile-latency SHA-256-sealed native AOT machine code export & execution.
+- `qi mcp` — Native Stdio JSON-RPC 2.0 MCP server (`qi_spec`, `qi_check`, `qi_fix_and_format`, `qi_run`, `qi_bench`, `qi_shadow_diff`, `qi_audit`).

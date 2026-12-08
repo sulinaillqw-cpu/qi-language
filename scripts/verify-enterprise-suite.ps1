@@ -144,12 +144,18 @@ try {
 
     Invoke-GateStep "modular_policy_packs_replay" {
         $qiExe = Join-Path $RepoRoot "target\release\qi.exe"
-        foreach ($pack in @("sql_readonly", "ssrf_egress", "dlp_secret", "finance_spend")) {
+        foreach ($pack in @("sql_readonly", "ssrf_egress", "dlp_secret", "finance_spend", "prompt_injection", "pii_redaction")) {
             & $qiExe replay `
                 --source (Join-Path $RepoRoot "policies\packs\$pack.qi") `
                 --dataset (Join-Path $RepoRoot "policies\packs\golden_$pack.jsonl")
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
+    }
+
+    Invoke-GateStep "moat_non_regression_gate" {
+        python (Join-Path $RepoRoot "scripts\verify-no-regression.py") `
+            --qi-bin (Join-Path $RepoRoot "target\release\qi.exe") `
+            --with-release-perf
     }
 
     Invoke-GateStep "ai_framework_integrations_e2e" {
@@ -158,7 +164,7 @@ try {
 
     Invoke-GateStep "prebuilt_sdk_wheel_and_tarball_verify" {
         python (Join-Path $RepoRoot "scripts\stage-release-archive.py") `
-            --version 1.1.0 --target windows-x64 --package-sdks --verify-wheel
+            --version 1.2.0 --target windows-x64 --package-sdks --verify-wheel
     }
 
     Invoke-GateStep "vscode_extension_protocol_and_commands" {

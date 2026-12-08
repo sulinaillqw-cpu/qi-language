@@ -1,0 +1,87 @@
+import set
+
+fun main() {
+    // 1. High-order and ergonomic Map<K, V> operations
+    let base = Map { "a": 10, "b": 20, "c": 30 }
+    let keys = map_keys(base)
+    assert(list_length(keys) == 3)
+    assert(keys[0] == "a")
+    assert(keys[1] == "b")
+    assert(keys[2] == "c")
+
+    let vals = map_values(base)
+    assert(list_length(vals) == 3)
+    assert(vals[0] == 10 && vals[1] == 20 && vals[2] == 30)
+
+    let overlay = Map { "b": 200, "d": 40 }
+    let merged = map_merge(base, overlay)
+    assert(map_length(merged) == 4)
+    assert(map_get(merged, "a", 0) == 10)
+    assert(map_get(merged, "b", 0) == 200)
+    assert(map_get(merged, "c", 0) == 30)
+    assert(map_get(merged, "d", 0) == 40)
+
+    let big = map_filter(merged, fun(k: String, v: Int) -> Bool { return v >= 30 })
+    assert(map_length(big) == 3)
+    assert(!map_contains(big, "a"))
+    assert(map_get(big, "b", 0) == 200)
+    assert(map_get(big, "c", 0) == 30)
+    assert(map_get(big, "d", 0) == 40)
+
+    let labels = map_map_values(big, fun(v: Int) -> String { return int_to_string(v) })
+    assert(map_length(labels) == 3)
+    assert(map_get(labels, "b", "") == "200")
+    assert(map_get(labels, "c", "") == "30")
+    assert(map_get(labels, "d", "") == "40")
+
+    // 2. Large Map (> 16 entries) exercises O(1) lazy key index while keeping insertion order
+    let large = map_new<Int, Int>()
+    for i in 0..80 {
+        large = map_put(large, i, i * 3)
+    }
+    assert(map_length(large) == 80)
+    for i in 0..80 {
+        assert(map_contains(large, i))
+        assert(map_get(large, i, -1) == i * 3)
+    }
+    assert(!map_contains(large, 999))
+    large = map_put(large, 42, 4200)
+    assert(map_get(large, 42, -1) == 4200)
+    assert(map_length(large) == 80)
+    large = map_remove(large, 42)
+    assert(!map_contains(large, 42))
+    assert(map_length(large) == 79)
+
+    // 3. Deterministic Set<T> from qi_std.set
+    let s1 = set.from_list<String>(["alpha", "beta", "alpha", "gamma"])
+    assert(!set.is_empty<String>(s1))
+    assert(set.length<String>(s1) == 3)
+    assert(set.contains<String>(s1, "beta"))
+    assert(!set.contains<String>(s1, "delta"))
+    let s1_list = set.to_list<String>(s1)
+    assert(list_length(s1_list) == 3)
+    assert(s1_list[0] == "alpha" && s1_list[1] == "beta" && s1_list[2] == "gamma")
+
+    let s2 = set.from_list<String>(["beta", "delta"])
+    let u = set.union<String>(s1, s2)
+    assert(set.length<String>(u) == 4)
+    assert(set.contains<String>(u, "delta"))
+
+    let inter = set.intersection<String>(s1, s2)
+    assert(set.length<String>(inter) == 1)
+    assert(set.contains<String>(inter, "beta"))
+
+    let diff = set.difference<String>(s1, s2)
+    assert(set.length<String>(diff) == 2)
+    assert(set.contains<String>(diff, "alpha"))
+    assert(set.contains<String>(diff, "gamma"))
+    assert(!set.contains<String>(diff, "beta"))
+
+    assert(set.is_subset<String>(inter, s1))
+    assert(set.is_subset<String>(inter, s2))
+    assert(!set.is_subset<String>(s1, s2))
+
+    let s3 = set.remove<String>(s1, "beta")
+    assert(set.length<String>(s3) == 2)
+    assert(!set.contains<String>(s3, "beta"))
+}
