@@ -76,6 +76,32 @@ impl CliError {
     }
 }
 
+/// Returns the host's available logical hardware parallelism with no artificial
+/// upper cap, scaling automatically from laptops to 128–384+ core servers.
+pub(crate) fn adaptive_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+}
+
+/// Parses `--jobs auto|N` / `-j auto|N` without imposing an artificial core cap.
+pub(crate) fn parse_jobs_value(raw: &str, flag_name: &str) -> Result<usize, CliError> {
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok(adaptive_parallelism());
+    }
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        CliError::Usage(format!(
+            "invalid `{flag_name}` value `{raw}` (expected `auto` or positive integer)"
+        ))
+    })?;
+    if parsed == 0 {
+        return Err(CliError::Usage(format!(
+            "`{flag_name}` must be `auto` or greater than 0"
+        )));
+    }
+    Ok(parsed)
+}
+
 fn help_text() -> String {
     [
         concat!("Qi Language toolchain (v", env!("CARGO_PKG_VERSION"), ")\n"),
@@ -93,9 +119,9 @@ fn help_text() -> String {
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
         "    qi run-native FILE.qiaot [--function NAME] [--arg VAL ...] [--max-instructions N] [--timeout-ms N] [--json]  Load & run native AOT artifact with zero compile latency\n",
         "    qi audit FILE.qi [--dataset FILE.jsonl] [--function NAME] [--fuzz-iters N] [--json]  One-command static check + golden replay + adversarial fuzz audit\n",
-        "    qi test [--filter SUBSTR] [--metrics] [--coverage] [--json]  Compile and run tests/*.qi entries\n",
-        "    qi fuzz [FILE.qi] --function NAME [--iterations N] [--seed S] [--max-instructions M] [--save-corpus FILE] [--json]  Seeded boundary & adversarial fuzzer\n",
-        "    qi replay --dataset FILE.jsonl [--golden FILE.jsonl] [--record] [--source FILE.qi] [--artifact FILE.lybc] [--project DIR] [--function NAME] [--max-instructions N] [--timeout-ms N] [--json]\n",
+        "    qi test [--filter SUBSTR] [--jobs auto|N] [--metrics] [--coverage] [--json]  Compile and run tests/*.qi entries\n",
+        "    qi fuzz [FILE.qi] --function NAME [--iterations N] [--seed S] [--jobs auto|N] [--max-instructions M] [--save-corpus FILE] [--json]  Seeded boundary & adversarial fuzzer\n",
+        "    qi replay --dataset FILE.jsonl [--golden FILE.jsonl] [--record] [--source FILE.qi] [--artifact FILE.lybc] [--project DIR] [--function NAME] [--jobs auto|N] [--max-instructions N] [--timeout-ms N] [--json]\n",
         "    qi bench [--dataset FILE.jsonl] [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--function NAME] [--iterations N] [--warmup N] [--save FILE.json] [--baseline FILE.json] [--max-instruction-regression-pct P] [--json]\n",
         "    qi cartridge keygen --private FILE --public FILE [--force] [--json]\n",
         "    qi cartridge sign --tenant ID --version V (--sign-key FILE | --publisher DIR) --out FILE [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--force] [--json]\n",

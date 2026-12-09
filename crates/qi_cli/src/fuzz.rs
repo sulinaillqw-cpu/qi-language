@@ -379,6 +379,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     let mut timeout_ms: u64 = 500;
     let mut save_corpus: Option<PathBuf> = None;
     let mut as_json = false;
+    let mut jobs: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -435,6 +436,18 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             }
             "--json" => {
                 as_json = true;
+                i += 1;
+            }
+            "--jobs" | "-j" => {
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage("`qi fuzz --jobs` requires `auto` or a positive integer".into())
+                })?;
+                jobs = Some(crate::parse_jobs_value(raw, "--jobs")?);
+                i += 2;
+            }
+            other if other.starts_with("--jobs=") => {
+                let raw = other.trim_start_matches("--jobs=");
+                jobs = Some(crate::parse_jobs_value(raw, "--jobs")?);
                 i += 1;
             }
             other if !other.starts_with('-') => {
@@ -510,6 +523,114 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     }
 
     let mut rng = Rng64::new(seed);
+    let mut cases: Vec<(usize, Value, Vec<u8>)> = Vec::with_capacity(iterations);
+    for iter in 0..iterations {
+        let mut arg_values = Vec::with_capacity(param_schemas.len());
+        for pschema in &param_schemas {
+            let ty_schema = pschema.get("type").unwrap_or(pschema);
+            arg_values.push(synth_value(ty_schema, &mut rng, iter, 0));
+        }
+        let args_val = Value::Array(arg_values);
+        let args_bytes = serde_json::to_vec(&args_val).unwrap_or_else(|_| b"[]".to_vec());
+        cases.push((iter, args_val, args_bytes));
+    }
+
+    let effective_jobs = if let Some(requested) = jobs {
+        requested.min(iterations).max(1)
+    } else if iterations >= 128 {
+        (iterations / 64)
+            .min(crate::adaptive_parallelism())
+            .max(1)
+    } else {
+        1
+    };
+
+    enum FuzzOutcome {
+        Ok {
+            iter: usize,
+            ins: u64,
+            latency_us: u64,
+            value: Value,
+        },
+        Err {
+            iter: usize,
+            ins: u64,
+            cat: &'static str,
+            kind_label: &'static str,
+            desc: String,
+        },
+    }
+
+    let started = Instant::now();
+    let eval_chunk = |chunk: &[(usize, Value, Vec<u8>)]| -> Vec<FuzzOutcome> {
+        let service_limits = ServiceLimits::default();
+        let mut out = Vec::with_capacity(chunk.len());
+        for (iter, _, args_bytes) in chunk {
+            let mut limits = OperationLimits::default();
+            limits.execution.execution.max_instructions = max_instructions;
+            limits.execution.execution.deadline =
+                Some(Instant::now() + Duration::from_millis(timeout_ms));
+            match program.invoke_json_bytes(&bound, args_bytes, &limits, &service_limits) {
+                Ok(inv) => {
+                    let ins = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
+                    let succ = format_invocation_success_json(&inv);
+                    out.push(FuzzOutcome::Ok {
+                        iter: *iter,
+                        ins,
+                        latency_us: inv.timings.total_us,
+                        value: succ["value"].clone(),
+                    });
+                }
+                Err(err) => {
+                    let ins = err.usage.execution.map(|e| e.instructions).unwrap_or(0);
+                    let desc = err.describe(None);
+                    let cat = err.category();
+                    let is_limit = matches!(
+                        cat,
+                        "execution_limit" | "value_limit" | "timeout" | "cancelled"
+                    ) || desc.contains("Limit")
+                        || desc.contains("Exceeded")
+                        || desc.contains("Deadline")
+                        || desc.contains("LYI5021")
+                        || desc.contains("LYI5023")
+                        || desc.contains("LYI5025");
+                    let kind_label = if is_limit {
+                        "limit_exceeded"
+                    } else if cat == "input_schema" {
+                        "input_codec_error"
+                    } else {
+                        "runtime_error"
+                    };
+                    out.push(FuzzOutcome::Err {
+                        iter: *iter,
+                        ins,
+                        cat,
+                        kind_label,
+                        desc,
+                    });
+                }
+            }
+        }
+        out
+    };
+
+    let outcomes: Vec<FuzzOutcome> = if effective_jobs <= 1 {
+        eval_chunk(&cases)
+    } else {
+        let chunk_size = cases.len().div_ceil(effective_jobs);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in cases.chunks(chunk_size) {
+                handles.push(scope.spawn(move || eval_chunk(chunk)));
+            }
+            let mut merged = Vec::with_capacity(cases.len());
+            for handle in handles {
+                merged.extend(handle.join().expect("fuzz worker panicked"));
+            }
+            merged
+        })
+    };
+
     let mut passed = 0usize;
     let mut runtime_errors = 0usize;
     let mut limit_exceeded = 0usize;
@@ -520,63 +641,44 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     let mut faults: Vec<Value> = Vec::new();
     let mut unique_outputs: BTreeSet<String> = BTreeSet::new();
     let mut corpus_lines: Vec<String> = Vec::new();
-    let started = Instant::now();
 
-    for iter in 0..iterations {
-        let mut arg_values = Vec::with_capacity(param_schemas.len());
-        for pschema in &param_schemas {
-            let ty_schema = pschema.get("type").unwrap_or(pschema);
-            arg_values.push(synth_value(ty_schema, &mut rng, iter, 0));
-        }
-        let args_val = Value::Array(arg_values);
-        let args_bytes = serde_json::to_vec(&args_val).unwrap_or_else(|_| b"[]".to_vec());
-
-        let mut limits = OperationLimits::default();
-        limits.execution.execution.max_instructions = max_instructions;
-        limits.execution.execution.deadline = Some(Instant::now() + Duration::from_millis(timeout_ms));
-
-        match program.invoke_json_bytes(&bound, &args_bytes, &limits, &ServiceLimits::default()) {
-            Ok(inv) => {
+    for ((_, args_val, _), outcome) in cases.into_iter().zip(outcomes) {
+        match outcome {
+            FuzzOutcome::Ok {
+                iter,
+                ins,
+                latency_us,
+                value,
+            } => {
                 passed += 1;
-                let ins = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
                 min_ins = min_ins.min(ins);
                 sum_ins += ins as u128;
-                let succ = format_invocation_success_json(&inv);
                 if unique_outputs.len() < 1024 {
-                    unique_outputs.insert(succ["value"].to_string());
+                    unique_outputs.insert(value.to_string());
                 }
                 if ins >= max_ins {
                     max_ins = ins;
                     hotspot = Some(json!({
                         "iteration": iter,
                         "instructions": ins,
-                        "latency_us": inv.timings.total_us,
+                        "latency_us": latency_us,
                         "args": args_val,
-                        "value": succ["value"],
+                        "value": value,
                     }));
                 }
             }
-            Err(err) => {
-                let ins = err.usage.execution.map(|e| e.instructions).unwrap_or(0);
-                let desc = err.describe(None);
-                let cat = err.category();
-                let is_limit = matches!(cat, "execution_limit" | "value_limit" | "timeout" | "cancelled")
-                    || desc.contains("Limit")
-                    || desc.contains("Exceeded")
-                    || desc.contains("Deadline")
-                    || desc.contains("LYI5021")
-                    || desc.contains("LYI5023")
-                    || desc.contains("LYI5025");
-                let kind_label = if is_limit {
+            FuzzOutcome::Err {
+                iter,
+                ins,
+                cat,
+                kind_label,
+                desc,
+            } => {
+                if kind_label == "limit_exceeded" {
                     limit_exceeded += 1;
-                    "limit_exceeded"
-                } else if cat == "input_schema" {
-                    runtime_errors += 1;
-                    "input_codec_error"
                 } else {
                     runtime_errors += 1;
-                    "runtime_error"
-                };
+                }
                 if faults.len() < 16 {
                     faults.push(json!({
                         "iteration": iter,
@@ -653,6 +755,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             "function": func,
             "seed": seed,
             "iterations": iterations,
+            "jobs": effective_jobs,
             "passed": passed,
             "runtime_errors": runtime_errors,
             "limit_exceeded": limit_exceeded,

@@ -1,9 +1,10 @@
 //! Multi-tenant rule routing, atomic hot-swap, Ed25519 signature verification,
 //! structured audit events, and Prometheus metrics export.
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -307,20 +308,32 @@ struct ActiveSlot {
     consecutive_failures: AtomicU64,
 }
 
-#[derive(Debug, Default)]
-struct TenantEntry {
-    active: Option<Arc<ActiveSlot>>,
-    previous: Option<Arc<ActiveSlot>>,
-    shadow: Option<Arc<ActiveSlot>>,
-    shadow_config: ShadowConfig,
-    hot_swaps: u64,
-    rollbacks: u64,
-    auto_rollbacks: u64,
-    auto_rollback_policy: AutoRollbackPolicy,
+const COUNTER_STRIPES: usize = 64;
+const COUNTER_STRIPE_MASK: usize = COUNTER_STRIPES - 1;
+
+static NEXT_COUNTER_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_COUNTER_STRIPE: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+#[inline]
+fn thread_counter_stripe() -> usize {
+    THREAD_COUNTER_STRIPE.with(|cell| {
+        let existing = cell.get();
+        if existing != usize::MAX {
+            existing
+        } else {
+            let assigned = NEXT_COUNTER_STRIPE.fetch_add(1, Ordering::Relaxed) & COUNTER_STRIPE_MASK;
+            cell.set(assigned);
+            assigned
+        }
+    })
 }
 
 #[derive(Debug, Default)]
-struct TenantCounters {
+#[repr(align(64))]
+struct CounterStripe {
     calls_total: AtomicU64,
     calls_ok: AtomicU64,
     calls_limit_exceeded: AtomicU64,
@@ -329,11 +342,90 @@ struct TenantCounters {
     calls_source_failure: AtomicU64,
     instructions_total: AtomicU64,
     duration_us_total: AtomicU64,
-    shadow_sample_seq: AtomicU64,
     shadow_runs_total: AtomicU64,
     shadow_matched_total: AtomicU64,
     shadow_diff_total: AtomicU64,
     shadow_errors_total: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct TenantEntry {
+    active: Option<Arc<ActiveSlot>>,
+    previous: Option<Arc<ActiveSlot>>,
+    shadow: Option<Arc<ActiveSlot>>,
+    counters: Arc<TenantCounters>,
+    shadow_config: ShadowConfig,
+    hot_swaps: u64,
+    rollbacks: u64,
+    auto_rollbacks: u64,
+    auto_rollback_policy: AutoRollbackPolicy,
+}
+
+/// Cache-line-padded 64-stripe telemetry counters so 16–384+ core servers
+/// experience zero cross-core atomic false sharing on hot rule invocations.
+#[derive(Debug)]
+struct TenantCounters {
+    stripes: Box<[CounterStripe; COUNTER_STRIPES]>,
+    shadow_sample_seq: AtomicU64,
+}
+
+impl Default for TenantCounters {
+    fn default() -> Self {
+        Self {
+            stripes: Box::new(std::array::from_fn(|_| CounterStripe::default())),
+            shadow_sample_seq: AtomicU64::new(0),
+        }
+    }
+}
+
+impl TenantCounters {
+    #[inline]
+    fn local(&self) -> &CounterStripe {
+        &self.stripes[thread_counter_stripe()]
+    }
+
+    #[inline]
+    fn record_ok(&self, instructions: u64, duration_us: u64) {
+        let s = self.local();
+        s.calls_total.fetch_add(1, Ordering::Relaxed);
+        s.calls_ok.fetch_add(1, Ordering::Relaxed);
+        if instructions != 0 {
+            s.instructions_total.fetch_add(instructions, Ordering::Relaxed);
+        }
+        if duration_us != 0 {
+            s.duration_us_total.fetch_add(duration_us, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn record_failure(&self, category: &str, instructions: u64) {
+        let s = self.local();
+        s.calls_total.fetch_add(1, Ordering::Relaxed);
+        match category {
+            "limit_exceeded" => {
+                s.calls_limit_exceeded.fetch_add(1, Ordering::Relaxed);
+            }
+            "cancelled" => {
+                s.calls_cancelled.fetch_add(1, Ordering::Relaxed);
+            }
+            "invalid_input" => {
+                s.calls_invalid_input.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                s.calls_source_failure.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if instructions != 0 {
+            s.instructions_total.fetch_add(instructions, Ordering::Relaxed);
+        }
+    }
+
+    fn sum(&self, f: impl Fn(&CounterStripe) -> &AtomicU64) -> u64 {
+        self.stripes
+            .iter()
+            .map(|stripe| f(stripe).load(Ordering::Relaxed))
+            .sum()
+    }
 }
 
 fn now_unix_ms() -> u64 {
@@ -605,15 +697,15 @@ impl MultiTenantRuleRegistry {
             deployed_at_ms: now,
             consecutive_failures: AtomicU64::new(0),
         });
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants.entry(tenant_id.to_owned()).or_default();
+        entry.shadow = Some(slot);
         {
             let mut counters = self.counters.write().unwrap_or_else(|e| e.into_inner());
             counters
                 .entry(tenant_id.to_owned())
-                .or_insert_with(|| Arc::new(TenantCounters::default()));
+                .or_insert_with(|| Arc::clone(&entry.counters));
         }
-        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
-        let entry = tenants.entry(tenant_id.to_owned()).or_default();
-        entry.shadow = Some(slot);
         DeploymentInfo {
             tenant_id: tenant_id.to_owned(),
             rule_version: rule_version.to_owned(),
@@ -640,14 +732,14 @@ impl MultiTenantRuleRegistry {
             deployed_at_ms: now,
             consecutive_failures: AtomicU64::new(0),
         });
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants.entry(tenant_id.to_owned()).or_default();
         {
             let mut counters = self.counters.write().unwrap_or_else(|e| e.into_inner());
             counters
                 .entry(tenant_id.to_owned())
-                .or_insert_with(|| Arc::new(TenantCounters::default()));
+                .or_insert_with(|| Arc::clone(&entry.counters));
         }
-        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
-        let entry = tenants.entry(tenant_id.to_owned()).or_default();
         if let Some(old) = entry.active.take() {
             entry.previous = Some(old);
             entry.hot_swaps += 1;
@@ -728,19 +820,19 @@ impl MultiTenantRuleRegistry {
                     hot_swaps: entry.hot_swaps,
                     rollbacks: entry.rollbacks,
                     auto_rollbacks: entry.auto_rollbacks,
-                    calls_total: c.map(|x| x.calls_total.load(Ordering::Relaxed)).unwrap_or(0),
-                    calls_ok: c.map(|x| x.calls_ok.load(Ordering::Relaxed)).unwrap_or(0),
+                    calls_total: c.map(|x| x.sum(|s| &s.calls_total)).unwrap_or(0),
+                    calls_ok: c.map(|x| x.sum(|s| &s.calls_ok)).unwrap_or(0),
                     shadow_runs_total: c
-                        .map(|x| x.shadow_runs_total.load(Ordering::Relaxed))
+                        .map(|x| x.sum(|s| &s.shadow_runs_total))
                         .unwrap_or(0),
                     shadow_matched_total: c
-                        .map(|x| x.shadow_matched_total.load(Ordering::Relaxed))
+                        .map(|x| x.sum(|s| &s.shadow_matched_total))
                         .unwrap_or(0),
                     shadow_diff_total: c
-                        .map(|x| x.shadow_diff_total.load(Ordering::Relaxed))
+                        .map(|x| x.sum(|s| &s.shadow_diff_total))
                         .unwrap_or(0),
                     shadow_errors_total: c
-                        .map(|x| x.shadow_errors_total.load(Ordering::Relaxed))
+                        .map(|x| x.sum(|s| &s.shadow_errors_total))
                         .unwrap_or(0),
                 }
             })
@@ -752,23 +844,33 @@ impl MultiTenantRuleRegistry {
         tenant_id: &str,
     ) -> Result<(Arc<ActiveSlot>, Option<(Arc<ActiveSlot>, ShadowConfig)>, Arc<TenantCounters>), RegistryError>
     {
-        let (slot, shadow_pair) = {
-            let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
-            let entry = tenants
-                .get(tenant_id)
-                .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
-            let active = entry
-                .active
-                .clone()
-                .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
-            let shadow = entry.shadow.clone().map(|s| (s, entry.shadow_config));
-            (active, shadow)
-        };
-        let counters = {
-            let counters = self.counters.read().unwrap_or_else(|e| e.into_inner());
-            counters.get(tenant_id).cloned().unwrap_or_default()
-        };
-        Ok((slot, shadow_pair, counters))
+        let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants
+            .get(tenant_id)
+            .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
+        let active = entry
+            .active
+            .clone()
+            .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
+        let shadow = entry.shadow.clone().map(|s| (s, entry.shadow_config));
+        let counters = Arc::clone(&entry.counters);
+        Ok((active, shadow, counters))
+    }
+
+    fn tenant_active_and_counters(
+        &self,
+        tenant_id: &str,
+    ) -> Result<(Arc<ActiveSlot>, Arc<TenantCounters>), RegistryError> {
+        let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
+        let entry = tenants
+            .get(tenant_id)
+            .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
+        let active = entry
+            .active
+            .clone()
+            .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
+        let counters = Arc::clone(&entry.counters);
+        Ok((active, counters))
     }
 
     pub fn invoke_json(
@@ -857,7 +959,7 @@ impl MultiTenantRuleRegistry {
         out_buf: &mut [u8],
         limits: &OperationLimits,
     ) -> Result<Result<MeasuredPodInvocation, HostError>, RegistryError> {
-        let (slot, _shadow_pair, counters) = self.tenant_slots_and_counters(tenant_id)?;
+        let (slot, counters) = self.tenant_active_and_counters(tenant_id)?;
         let bound = match slot.program.bind_any(function_name) {
             Ok(bound) => bound,
             Err(error) => {
@@ -867,17 +969,11 @@ impl MultiTenantRuleRegistry {
         };
         match slot.program.invoke_pod(&bound, in_bytes, out_buf, limits) {
             Ok(inv) => {
-                slot.consecutive_failures.store(0, Ordering::Relaxed);
-                counters.calls_total.fetch_add(1, Ordering::Relaxed);
-                counters.calls_ok.fetch_add(1, Ordering::Relaxed);
-                if let Some(exec) = inv.usage.execution {
-                    counters
-                        .instructions_total
-                        .fetch_add(exec.instructions, Ordering::Relaxed);
+                if slot.consecutive_failures.load(Ordering::Relaxed) != 0 {
+                    slot.consecutive_failures.store(0, Ordering::Relaxed);
                 }
-                counters
-                    .duration_us_total
-                    .fetch_add(inv.timings.total_us, Ordering::Relaxed);
+                let instructions = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
+                counters.record_ok(instructions, inv.timings.total_us);
                 Ok(Ok(inv))
             }
             Err(error) => {
@@ -895,7 +991,7 @@ impl MultiTenantRuleRegistry {
         args_bin: &[u8],
         limits: &OperationLimits,
     ) -> Result<Result<MeasuredInvocation<Vec<u8>>, HostError>, RegistryError> {
-        let (slot, _shadow_pair, counters) = self.tenant_slots_and_counters(tenant_id)?;
+        let (slot, counters) = self.tenant_active_and_counters(tenant_id)?;
         let bound = match slot.program.bind_any(function_name) {
             Ok(bound) => bound,
             Err(error) => {
@@ -905,17 +1001,11 @@ impl MultiTenantRuleRegistry {
         };
         match slot.program.invoke_bin(&bound, args_bin, limits) {
             Ok(inv) => {
-                slot.consecutive_failures.store(0, Ordering::Relaxed);
-                counters.calls_total.fetch_add(1, Ordering::Relaxed);
-                counters.calls_ok.fetch_add(1, Ordering::Relaxed);
-                if let Some(exec) = inv.usage.execution {
-                    counters
-                        .instructions_total
-                        .fetch_add(exec.instructions, Ordering::Relaxed);
+                if slot.consecutive_failures.load(Ordering::Relaxed) != 0 {
+                    slot.consecutive_failures.store(0, Ordering::Relaxed);
                 }
-                counters
-                    .duration_us_total
-                    .fetch_add(inv.timings.total_us, Ordering::Relaxed);
+                let instructions = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
+                counters.record_ok(instructions, inv.timings.total_us);
                 Ok(Ok(inv))
             }
             Err(error) => {
@@ -938,7 +1028,7 @@ impl MultiTenantRuleRegistry {
         base_limits: &OperationLimits,
         service_limits: &ServiceLimits,
     ) -> ShadowComparison {
-        counters.shadow_runs_total.fetch_add(1, Ordering::Relaxed);
+        counters.local().shadow_runs_total.fetch_add(1, Ordering::Relaxed);
         let active_instructions = active_inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
         let active_total_us = active_inv.timings.total_us;
         let shadow_limits = build_shadow_limits(base_limits, shadow_cfg);
@@ -961,9 +1051,9 @@ impl MultiTenantRuleRegistry {
                 let diff_fields = diff_json_fields(&active_inv.value, &shadow_inv.value);
                 let matched = diff_fields.is_empty();
                 if matched {
-                    counters.shadow_matched_total.fetch_add(1, Ordering::Relaxed);
+                    counters.local().shadow_matched_total.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    counters.shadow_diff_total.fetch_add(1, Ordering::Relaxed);
+                    counters.local().shadow_diff_total.fetch_add(1, Ordering::Relaxed);
                 }
                 ShadowComparison {
                     shadow_version: shadow_slot.rule_version.clone(),
@@ -980,8 +1070,8 @@ impl MultiTenantRuleRegistry {
                 }
             }
             Err(err) => {
-                counters.shadow_errors_total.fetch_add(1, Ordering::Relaxed);
-                counters.shadow_diff_total.fetch_add(1, Ordering::Relaxed);
+                counters.local().shadow_errors_total.fetch_add(1, Ordering::Relaxed);
+                counters.local().shadow_diff_total.fetch_add(1, Ordering::Relaxed);
                 let shadow_instructions = err.usage.execution.map(|e| e.instructions).unwrap_or(0);
                 ShadowComparison {
                     shadow_version: shadow_slot.rule_version.clone(),
@@ -1071,18 +1161,13 @@ impl MultiTenantRuleRegistry {
         inv: &MeasuredInvocation<Value>,
         shadow: Option<ShadowComparison>,
     ) -> AuditEvent {
-        slot.consecutive_failures.store(0, Ordering::Relaxed);
+        if slot.consecutive_failures.load(Ordering::Relaxed) != 0 {
+            slot.consecutive_failures.store(0, Ordering::Relaxed);
+        }
         let instructions = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
         let execution_work = inv.usage.execution.map(|e| e.work).unwrap_or(0);
         let value_work = inv.usage.runtime_values.map(|v| v.work).unwrap_or(0);
-        counters.calls_total.fetch_add(1, Ordering::Relaxed);
-        counters.calls_ok.fetch_add(1, Ordering::Relaxed);
-        counters
-            .instructions_total
-            .fetch_add(instructions, Ordering::Relaxed);
-        counters
-            .duration_us_total
-            .fetch_add(inv.timings.total_us, Ordering::Relaxed);
+        counters.record_ok(instructions, inv.timings.total_us);
         let event = AuditEvent {
             seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
             timestamp_unix_ms: now_unix_ms(),
@@ -1118,24 +1203,7 @@ impl MultiTenantRuleRegistry {
         let execution_work = error.usage.execution.map(|e| e.work).unwrap_or(0);
         let value_work = error.usage.runtime_values.map(|v| v.work).unwrap_or(0);
         let cat = error.category();
-        counters.calls_total.fetch_add(1, Ordering::Relaxed);
-        match cat {
-            "limit_exceeded" => {
-                counters.calls_limit_exceeded.fetch_add(1, Ordering::Relaxed);
-            }
-            "cancelled" => {
-                counters.calls_cancelled.fetch_add(1, Ordering::Relaxed);
-            }
-            "invalid_input" => {
-                counters.calls_invalid_input.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {
-                counters.calls_source_failure.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        counters
-            .instructions_total
-            .fetch_add(instructions, Ordering::Relaxed);
+        counters.record_failure(cat, instructions);
         let auto_rollback_triggered = self.maybe_auto_rollback(slot, cat);
         let event = AuditEvent {
             seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
@@ -1211,11 +1279,11 @@ impl MultiTenantRuleRegistry {
         for (tenant, c) in counters.iter() {
             let t = escape_prom_label(tenant);
             for (outcome, val) in [
-                ("ok", c.calls_ok.load(Ordering::Relaxed)),
-                ("limit_exceeded", c.calls_limit_exceeded.load(Ordering::Relaxed)),
-                ("cancelled", c.calls_cancelled.load(Ordering::Relaxed)),
-                ("invalid_input", c.calls_invalid_input.load(Ordering::Relaxed)),
-                ("source_failure", c.calls_source_failure.load(Ordering::Relaxed)),
+                ("ok", c.sum(|s| &s.calls_ok)),
+                ("limit_exceeded", c.sum(|s| &s.calls_limit_exceeded)),
+                ("cancelled", c.sum(|s| &s.calls_cancelled)),
+                ("invalid_input", c.sum(|s| &s.calls_invalid_input)),
+                ("source_failure", c.sum(|s| &s.calls_source_failure)),
             ] {
                 out.push_str(&format!(
                     "qi_rule_calls_total{{tenant=\"{t}\",outcome=\"{outcome}\"}} {val}\n"
@@ -1228,7 +1296,7 @@ impl MultiTenantRuleRegistry {
             let t = escape_prom_label(tenant);
             out.push_str(&format!(
                 "qi_rule_instructions_total{{tenant=\"{t}\"}} {}\n",
-                c.instructions_total.load(Ordering::Relaxed)
+                c.sum(|s| &s.instructions_total)
             ));
         }
         out.push_str("# HELP qi_rule_duration_microseconds_total Cumulative rule execution microseconds per tenant\n");
@@ -1237,7 +1305,7 @@ impl MultiTenantRuleRegistry {
             let t = escape_prom_label(tenant);
             out.push_str(&format!(
                 "qi_rule_duration_microseconds_total{{tenant=\"{t}\"}} {}\n",
-                c.duration_us_total.load(Ordering::Relaxed)
+                c.sum(|s| &s.duration_us_total)
             ));
         }
         out.push_str("# HELP qi_rule_hot_swaps_total Successful atomic hot-swaps per tenant\n");
@@ -1273,7 +1341,7 @@ impl MultiTenantRuleRegistry {
             let t = escape_prom_label(tenant);
             out.push_str(&format!(
                 "qi_shadow_runs_total{{tenant=\"{t}\"}} {}\n",
-                c.shadow_runs_total.load(Ordering::Relaxed)
+                c.sum(|s| &s.shadow_runs_total)
             ));
         }
         out.push_str("# HELP qi_shadow_matched_total Shadow evaluations matching active output per tenant\n");
@@ -1282,7 +1350,7 @@ impl MultiTenantRuleRegistry {
             let t = escape_prom_label(tenant);
             out.push_str(&format!(
                 "qi_shadow_matched_total{{tenant=\"{t}\"}} {}\n",
-                c.shadow_matched_total.load(Ordering::Relaxed)
+                c.sum(|s| &s.shadow_matched_total)
             ));
         }
         out.push_str("# HELP qi_shadow_diff_total Shadow evaluations differing from active output (including shadow errors) per tenant\n");
@@ -1291,7 +1359,7 @@ impl MultiTenantRuleRegistry {
             let t = escape_prom_label(tenant);
             out.push_str(&format!(
                 "qi_shadow_diff_total{{tenant=\"{t}\"}} {}\n",
-                c.shadow_diff_total.load(Ordering::Relaxed)
+                c.sum(|s| &s.shadow_diff_total)
             ));
         }
         out.push_str("# HELP qi_shadow_errors_total Shadow evaluations aborted by limit/error without affecting active traffic\n");
@@ -1300,7 +1368,7 @@ impl MultiTenantRuleRegistry {
             let t = escape_prom_label(tenant);
             out.push_str(&format!(
                 "qi_shadow_errors_total{{tenant=\"{t}\"}} {}\n",
-                c.shadow_errors_total.load(Ordering::Relaxed)
+                c.sum(|s| &s.shadow_errors_total)
             ));
         }
         out

@@ -1,10 +1,13 @@
-# Qi (奇语言) v1.4 — AI Agent Reference Card (llms.txt)
+# Qi (奇语言) v1.5 — AI Agent Reference Card (llms.txt)
 # Deterministic, zero-unsafe, bounded-resource language bridging human/user intent <-> computing systems (.qi -> .lybc / .qiaot)
 # Repo: https://github.com/sulinaillqw-cpu/qi-language
 
 ## 1. Hard Syntax Rules (Read First to Avoid 99% of Compile Errors)
 - **No semicolons `;`**: statements are newline-separated.
-- **Keywords**: `fun` (NOT `fn`), `let` (NOT `var`/`const`/`mut` — locals are reassignable; params, match bindings, and closure captures are read-only), `struct`, `enum`, `match`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `module`, `import`, `as`, `pub`, `priv`, `true`, `false`.
+- **Keywords**: `fun` (NOT `fn`), `let` (NOT `var`/`const`/`mut` — locals are reassignable; params, match bindings, and closure captures are read-only), `struct`, `enum`, `interface`, `impl`, `match`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `module`, `import`, `as`, `pub`, `priv`, `true`, `false`.
+- **Inherent methods & runtime-polymorphic `interface`**:
+  - Inherent & static methods: `impl Point { fun origin() -> Point { ... } fun norm(self) -> Int { ... } }` called via `Point::origin()` and `p.norm()` (compiled to direct static calls with zero closure overhead).
+  - Dynamic dispatch interfaces: `interface Rule { fun allows(self, text: String) -> Bool }` + `impl Rule for SqlRule { ... }` compiles to zero-`unsafe` closure vtables with full checked VM metering! Concrete types coerce automatically into `Rule` on arguments, returns, assignments, struct fields, and `list_append` (or explicitly via `Rule::from(r)`), enabling heterogeneous `List<Rule>` pipelines (`QI4701`–`QI4705` enforce exact signature conformance).
 - **Entry point**: `fun main() { ... }` (0 params, returns Unit). Bare early `return` is supported in `Unit` functions.
 - **Struct literals MUST use named fields**: `Point(x: 1, y: 2)` (NOT `Point(1, 2)`). Immutable update: `Point(x: 9, ..p)` or `Point(..p)`.
 - **Enum variants use `::`**: `Status::Ok(42)`, `json.JsonParseResult::Err(msg)`.
@@ -41,6 +44,7 @@ Auto-embedded in `qi` CLI, `qi_host_sdk`, and `qi_wasm` — no `qi.toml` needed 
 - `qi_std.text`: `trim_ascii`, `starts_with`, `ends_with`, `to_lower_ascii`, `to_upper_ascii`, `contains`, `contains_icase_ascii`, `index_of`, `split`, `join`, `replace_all`, `slice_chars`, `strip_prefix`, `strip_suffix`, `repeat`, `pad_left`, `pad_right`, `lines`
 - `qi_std.list`: `contains`, `count`, `take`, `drop`, `reverse`, `first_or`, `last_or`, `index_of`, `map`, `filter`, `any`, `all`, `fold`, `flat_map`, `take_while`, `drop_while`, `slice`, `find_or`, `find_index`, `concat`, `dedup`, `sort_int`, `sort_string`
 - `qi_std.set`: Deterministic insertion-ordered `Set<T>` backed by O(1)-indexed `Map<T, Bool>`: `new<T>()`, `from_list<T>(xs)`, `length`, `is_empty`, `contains`, `insert`, `remove`, `to_list`, `union`, `intersection`, `difference`, `is_subset`
+- `qi_std.bytes`: Compact zero-`unsafe` packed byte buffer (`Bytes`, 8 bytes per `Int` word — 8× denser than `List<Int>`) with both module functions and `impl Bytes` methods: `Bytes::empty()`, `Bytes::from_utf8(s)`, `Bytes::from_hex(h)`, `buf.length()`, `buf.word_count()`, `buf.get_u8(i)`, `buf.set_u8(i, b)`, `buf.push_u8(b)`, `buf.read_u32_le(off)`, `buf.read_i64_le(off)`, `buf.slice(s, e)`, `buf.concat(other)`, `buf.equals(other)`, `buf.to_hex()`, `buf.to_utf8()`
 
 ## 4. Minimal Idiomatic v1.0 Example (with `Result<T, E>` & `?`)
 ```qi
@@ -72,8 +76,9 @@ fun main() {
 - `qi fix FILE.qi` — Auto-repair `fn`->`fun`, `;`, missing `qi_std.*` imports, typos, and format.
 - `qi run FILE.qi --bounded --profile` — Bounded sandbox execution (100k instr / 1s cap) + hotspot profile.
 - `qi run FILE.qi --trace [--json]` — Deterministic call-tree Decision Trace + OpenTelemetry OTLP spans.
-- `qi test --coverage [--json]` — Deterministic line & branch coverage report.
-- `qi fuzz FILE.qi --function NAME --iterations 200` — Seeded boundary & adversarial rule fuzzer.
+- `qi test [--jobs auto|N] --coverage [--json]` — Adaptive multi-core deterministic test runner + line & branch coverage report.
+- `qi fuzz FILE.qi --function NAME --iterations 200 [--jobs auto|N]` — Adaptive multi-core deterministic seeded boundary & adversarial rule fuzzer.
+- `qi replay --dataset FILE.jsonl [--jobs auto|N] [--json]` — Adaptive multi-core deterministic golden dataset regression runner (uncapped core scaling across laptops to 128–384+ core servers).
 - `qi audit FILE.qi [--dataset FILE.jsonl] [--fuzz-iters 50] [--json]` — One-command static check + golden replay + adversarial fuzz audit.
 - `qi build --native FILE.qi [--out FILE.qiaot] [--c-header FILE.h]` & `qi run-native FILE.qiaot --function NAME --arg VAL` — Zero-compile-latency SHA-256-sealed native AOT machine code export & execution.
 - `qi bindgen FILE.qi [--lang c|rust|jin|all] [--out-dir DIR] [--prefix NAME] [--json]` — Single-source-of-truth zero-glue C99 (`_Static_assert` + `qi_runtime_invoke_pod`), Rust (`#[repr(C)]` `#![forbid(unsafe_code)]`), and Jin (`.lyi`) POD ABI binding generator (`QI_JIN_POD_ABI_V1`).

@@ -28,7 +28,7 @@ fn actual_qi_application_calls_clock_json_loopback_http_and_sqlite_through_sdk()
     });
     let program = Program::compile_application(
         "services.qi",
-        include_str!("../../../libraries/qi_std/examples/services.qi"),
+        include_str!("../../../../libraries/qi_std/examples/services.qi"),
     )
     .unwrap();
     let mut services = HostServices::default();

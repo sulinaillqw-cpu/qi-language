@@ -427,7 +427,7 @@ fn second_consumer_reads_json_injects_checked_values_and_persists_qi_summary() {
         .collect::<Vec<_>>();
     let program = Program::compile(
         "summary.qi",
-        include_str!("../../../libraries/qi_std/examples/summary.qi"),
+        include_str!("../../../../libraries/qi_std/examples/summary.qi"),
     )
     .unwrap();
     let schema = program.schema().unwrap();

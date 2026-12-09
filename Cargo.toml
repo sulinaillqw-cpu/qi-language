@@ -1,3 +1,21 @@
 [workspace]
 members = ["crates/*"]
+default-members = [
+    "crates/qi_frontend",
+    "crates/qi_jit",
+    "crates/qi_host_sdk",
+    "crates/qi_runtime_capi",
+    "crates/qi_runtime_napi",
+    "crates/qi_runtime_jni",
+    "crates/qi_cli",
+    "crates/qi_wasm",
+    "crates/qi_app_runner",
+    "crates/qi_inspection_core",
+]
 resolver = "2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"

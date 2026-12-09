@@ -351,6 +351,87 @@ def check_pod_bindgen_and_capi(qi_bin: Path) -> dict:
     }
 
 
+def check_v15_expressiveness_and_parallel(qi_bin: Path) -> dict:
+    with tempfile.TemporaryDirectory(prefix="qi_no_reg_v15_") as tmp:
+        tmp_path = Path(tmp)
+        src = tmp_path / "v15_check.qi"
+        src.write_text(
+            "import qi_std.bytes\n"
+            "\n"
+            "interface Guard {\n"
+            "    fun allows(self, text: String) -> Bool\n"
+            "}\n"
+            "\n"
+            "struct DenyWord { word: String }\n"
+            "impl DenyWord {\n"
+            "    fun new(word: String) -> DenyWord { return DenyWord(word: word) }\n"
+            "}\n"
+            "impl Guard for DenyWord {\n"
+            "    fun allows(self, text: String) -> Bool { return !string_contains(text, self.word) }\n"
+            "}\n"
+            "\n"
+            "struct MaxBytes { cap: Int }\n"
+            "impl Guard for MaxBytes {\n"
+            "    fun allows(self, text: String) -> Bool { return bytes.Bytes::from_utf8(text).length() <= self.cap }\n"
+            "}\n"
+            "\n"
+            "fun check_all(text: String) -> Bool {\n"
+            "    let rules = List<Guard>()\n"
+            "    rules = list_append(rules, DenyWord::new(\"DROP\"))\n"
+            "    rules = list_append(rules, MaxBytes(cap: 16))\n"
+            "    for r in rules {\n"
+            "        if !r.allows(text) { return false }\n"
+            "    }\n"
+            "    return true\n"
+            "}\n"
+            "\n"
+            "fun main() {\n"
+            "    let b = bytes.Bytes::from_utf8(\"Qi-v1.5-packed!!\")\n"
+            "    assert(b.length() == 16 && b.word_count() == 2)\n"
+            "    assert(check_all(\"hello\"))\n"
+            "    assert(!check_all(\"DROP TABLE\"))\n"
+            "    assert(!check_all(\"this string is definitely over sixteen bytes\"))\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        run_p = run_cmd([str(qi_bin), "run", str(src), "--bounded"])
+        if run_p.returncode != 0:
+            return {"name": "v15_expressiveness_and_parallel", "ok": False, "stderr": run_p.stderr.strip()}
+
+        ds = tmp_path / "ds.jsonl"
+        lines = []
+        for i in range(32):
+            if i % 3 == 0:
+                lines.append(json.dumps({"id": f"r{i}", "function": "check_all", "args": ["DROP"], "expected": False}))
+            elif i % 3 == 1:
+                lines.append(json.dumps({"id": f"r{i}", "function": "check_all", "args": ["01234567890123456789"], "expected": False}))
+            else:
+                lines.append(json.dumps({"id": f"r{i}", "function": "check_all", "args": ["ok"], "expected": True}))
+        ds.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        r1 = run_cmd([str(qi_bin), "replay", "--source", str(src), "--dataset", str(ds), "--jobs", "1", "--json"])
+        ra = run_cmd([str(qi_bin), "replay", "--source", str(src), "--dataset", str(ds), "--jobs", "auto", "--json"])
+        if r1.returncode != 0 or ra.returncode != 0:
+            return {
+                "name": "v15_expressiveness_and_parallel",
+                "ok": False,
+                "stderr": (r1.stderr + "\n" + ra.stderr).strip(),
+            }
+        j1 = json.loads(r1.stdout)
+        ja = json.loads(ra.stdout)
+        parity = (
+            j1["summary"]["matched"] == 32
+            and ja["summary"]["matched"] == 32
+            and j1["summary"]["total_instructions"] == ja["summary"]["total_instructions"]
+            and [c["id"] for c in j1["cases"]] == [c["id"] for c in ja["cases"]]
+        )
+        return {
+            "name": "v15_expressiveness_and_parallel",
+            "ok": parity,
+            "jobs_auto": ja["summary"].get("jobs"),
+            "matched": ja["summary"]["matched"],
+        }
+
+
 def check_release_perf_floors(qi_bin: Path) -> dict:
     # 1. 26-case AI Agent Security Pack P50 ceiling (<= 150 us in release; v1.1.0 baseline 28 us)
     p = run_cmd([
@@ -421,6 +502,7 @@ def main() -> int:
         check_guardrail_audits(qi_bin),
         check_native_aot_roundtrip(qi_bin),
         check_pod_bindgen_and_capi(qi_bin),
+        check_v15_expressiveness_and_parallel(qi_bin),
     ]
     is_release_bin = "release" in str(qi_bin).lower()
     if args.with_release_perf or is_release_bin:

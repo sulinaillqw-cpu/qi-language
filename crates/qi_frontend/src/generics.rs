@@ -18,6 +18,7 @@ struct Template<T> {
 
 pub(super) fn specialize_units(
     units: &[SourceUnit],
+    traits: &traits::TraitRegistry,
     observe: Option<&dyn Fn(u64) -> bool>,
 ) -> Result<Option<Vec<SourceUnit>>, SemanticError> {
     if !needs_specialization(units, observe)? {
@@ -29,9 +30,12 @@ pub(super) fn specialize_units(
             .map(|unit| SourceUnit {
                 functions: Vec::new(),
                 types: Vec::new(),
+                interfaces: Vec::new(),
+                impls: Vec::new(),
                 ..unit.clone()
             })
             .collect(),
+        traits,
         types: BTreeMap::new(),
         functions: BTreeMap::new(),
         concrete_types: BTreeMap::new(),
@@ -272,6 +276,7 @@ struct PendingFnInstantiation {
 
 struct Expander<'a> {
     units: Vec<SourceUnit>,
+    traits: &'a traits::TraitRegistry,
     types: BTreeMap<String, Template<TypeDecl>>,
     functions: BTreeMap<String, Template<FnDecl>>,
     concrete_types: BTreeMap<String, TypeDecl>,
@@ -1322,8 +1327,17 @@ impl Expander<'_> {
                     span: expression.span,
                 })
             }),
-            ExprKind::StructConstruct { name, .. } | ExprKind::EnumConstruct { name, .. } => {
-                Some(named(name))
+            ExprKind::StructConstruct { name, .. } => Some(named(name)),
+            ExprKind::EnumConstruct { name, variant, .. } => {
+                if let Some(mangled) = self
+                    .traits
+                    .static_methods
+                    .get(&(name.clone(), variant.clone()))
+                {
+                    self.returns.get(mangled).cloned().flatten()
+                } else {
+                    Some(named(name))
+                }
             }
             ExprKind::Call { callee, args, .. } => match callee.as_str() {
                 "list_append" | "list_set" | "list_remove" => args
@@ -1379,32 +1393,42 @@ impl Expander<'_> {
                     let mut parts = callee.split('.');
                     let root = parts.next().unwrap_or(callee);
                     if environment.contains_key(root) {
-                        let mut value = Expr {
+                        let rest: Vec<&str> = parts.collect();
+                        if rest.is_empty() {
+                            let TypeName::Function { return_type, .. } =
+                                environment.get(root)?.clone()
+                            else {
+                                return None;
+                            };
+                            return return_type.map(|ty| *ty);
+                        }
+                        let mut receiver = Expr {
                             span: expression.span,
                             kind: ExprKind::Ident(root.into()),
                         };
-                        for field in parts {
-                            value = Expr {
+                        for field in &rest[..rest.len() - 1] {
+                            receiver = Expr {
                                 span: expression.span,
                                 kind: ExprKind::FieldRead {
-                                    value: Box::new(value),
-                                    field: field.into(),
+                                    value: Box::new(receiver),
+                                    field: (*field).into(),
                                     field_span: expression.span,
                                 },
                             };
                         }
-                        let TypeName::Function { return_type, .. } =
-                            self.infer(&value, environment)?
-                        else {
-                            return None;
-                        };
-                        return_type.map(|ty| *ty)
+                        let method = *rest.last().unwrap();
+                        self.infer_method_or_field_call(&receiver, method, environment)
                     } else {
                         self.returns.get(callee).cloned().flatten()
                     }
                 }
             },
             ExprKind::Invoke { callee, .. } => {
+                if let ExprKind::FieldRead { value, field, .. } = &callee.kind {
+                    if let Some(ret) = self.infer_method_or_field_call(value, field, environment) {
+                        return Some(ret);
+                    }
+                }
                 let TypeName::Function { return_type, .. } = self.infer(callee, environment)?
                 else {
                     return None;
@@ -1463,6 +1487,43 @@ impl Expander<'_> {
             },
             _ => None,
         }
+    }
+
+    fn infer_method_or_field_call(
+        &self,
+        receiver: &Expr,
+        method: &str,
+        environment: &BTreeMap<String, TypeName>,
+    ) -> Option<TypeName> {
+        let TypeName::Named { name, .. } = self.infer(receiver, environment)? else {
+            return None;
+        };
+        if let Some(declaration) = self.concrete_types.get(&name) {
+            if let TypeDeclKind::Struct(fields) = &declaration.kind {
+                if let Some(member) = fields.iter().find(|f| f.name == method) {
+                    if let TypeName::Function { return_type, .. } = &member.ty {
+                        return return_type.clone().map(|ty| *ty);
+                    }
+                }
+            }
+        }
+        if let Some(mangled) = self
+            .traits
+            .inherent_methods
+            .get(&(name.clone(), method.to_owned()))
+        {
+            return self.returns.get(mangled).cloned().flatten();
+        }
+        if let Some(impls) = self
+            .traits
+            .iface_methods
+            .get(&(name, method.to_owned()))
+        {
+            if impls.len() == 1 {
+                return self.returns.get(&impls[0].1).cloned().flatten();
+            }
+        }
+        None
     }
 
     fn infer_block_yield(

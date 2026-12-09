@@ -329,7 +329,189 @@ impl Analyzer<'_, '_> {
                 }
             }
         }
-        let mut callee = self.type_expr(context, callee)?;
+        // Method-call dispatch for `receiver.method(args...)`:
+        // 1. If receiver is a struct with a field named `method` (including
+        //    interface vtable structs!), invoke the field via `CallIndirect`.
+        // 2. Otherwise dispatch statically to inherent `impl Type` methods or a
+        //    uniquely-matching `impl Interface for Type` method with zero closure overhead.
+        if let ExprKind::FieldRead {
+            value: receiver_expr,
+            field: method_name,
+            field_span,
+        } = &callee.kind
+        {
+            let typed_recv = self.type_expr(context, receiver_expr)?;
+            if let Type::Named(type_id) = &typed_recv.ty {
+                let decl_info = self
+                    .schema
+                    .as_ref()
+                    .and_then(|s| s.declaration(type_id).ok())
+                    .map(|d| {
+                        let field_match = match &d.kind {
+                            RawDeclKind::Struct(fields) => fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, f)| f.name == *method_name)
+                                .map(|(idx, f)| {
+                                    (idx, member_type(f.ty, self.schema.as_ref().unwrap()))
+                                }),
+                            _ => None,
+                        };
+                        (d.name.clone(), field_match)
+                    });
+                if let Some((canonical_name, field_match)) = decl_info {
+                    if let Some((field_idx, field_ty)) = field_match {
+                        self.record_field(&canonical_name, method_name, *field_span);
+                        let callee_expr = TypedExpr {
+                            span: callee.span,
+                            ty: field_ty,
+                            kind: TypedExprKind::FieldRead {
+                                value: Box::new(typed_recv),
+                                field: field_idx,
+                                field_span: *field_span,
+                            },
+                        };
+                        return self.type_indirect_call_typed(context, callee_expr, args, span);
+                    }
+                    // Look up inherent method first, then uniquely-matching interface impl method.
+                    let resolved_fn = if let Some(mangled) = self
+                        .traits
+                        .inherent_methods
+                        .get(&(canonical_name.clone(), method_name.clone()))
+                    {
+                        Some(mangled.clone())
+                    } else if let Some(candidates) = self
+                        .traits
+                        .iface_methods
+                        .get(&(canonical_name.clone(), method_name.clone()))
+                    {
+                        if candidates.len() == 1 {
+                            Some(candidates[0].1.clone())
+                        } else {
+                            let names = candidates
+                                .iter()
+                                .map(|(iface, _)| traits::display_type_name(iface))
+                                .collect::<Vec<_>>()
+                                .join("`, `");
+                            return Err(semantic(
+                                "QI4705",
+                                format!(
+                                    "ambiguous method `{method_name}` on `{}` (implemented by interfaces `{names}`); disambiguate with `Interface::from(value).{method_name}(...)`",
+                                    traits::display_type_name(&canonical_name)
+                                ),
+                                *field_span,
+                            ));
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(mangled) = resolved_fn {
+                        return self.type_method_call(
+                            context,
+                            typed_recv,
+                            &mangled,
+                            method_name,
+                            *field_span,
+                            args,
+                            span,
+                        );
+                    }
+                    return Err(semantic(
+                        "QI4101",
+                        format!(
+                            "unknown field or method `{method_name}` on `{}`",
+                            traits::display_type_name(&canonical_name)
+                        ),
+                        *field_span,
+                    ));
+                }
+            }
+            return Err(semantic(
+                "QI4102",
+                format!(
+                    "cannot call method `{method_name}` on value of type {}",
+                    typed_recv.ty.name()
+                ),
+                *field_span,
+            ));
+        }
+        let callee = self.type_expr(context, callee)?;
+        self.type_indirect_call_typed(context, callee, args, span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn type_method_call(
+        &mut self,
+        context: &mut FnContext,
+        receiver: TypedExpr,
+        mangled_callee: &str,
+        method_name: &str,
+        method_span: Span,
+        args: &[Expr],
+        call_span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let index = *self.by_name.get(mangled_callee).ok_or_else(|| {
+            semantic(
+                "QI4004",
+                format!("unknown method `{method_name}`"),
+                method_span,
+            )
+        })?;
+        let sig = self.signatures[index].clone();
+        let expected_non_self = sig.params.len().saturating_sub(1);
+        if args.len() != expected_non_self {
+            return Err(SemanticError {
+                code: "QI4006",
+                message: format!(
+                    "method `{method_name}` takes {expected_non_self} argument(s), found {}",
+                    args.len()
+                ),
+                span: call_span,
+            });
+        }
+        let mut typed_args = Vec::with_capacity(args.len() + 1);
+        typed_args.push(receiver);
+        for (pos, arg) in args.iter().enumerate() {
+            let before = context.pending_stmts.len();
+            let typed = self.type_expr(context, arg)?;
+            if context.pending_stmts.len() > before {
+                self.spill_earlier_exprs(context, before, &mut typed_args);
+            }
+            let expected_ty = &sig.params[pos + 1];
+            let typed = self.coerce_to_expected(typed, expected_ty, arg.span)?;
+            if typed.ty != *expected_ty {
+                return Err(SemanticError {
+                    code: "QI4102",
+                    message: format!(
+                        "argument {} of method `{method_name}` must be {}, found {}",
+                        pos + 1,
+                        expected_ty.name(),
+                        typed.ty.name()
+                    ),
+                    span: arg.span,
+                });
+            }
+            typed_args.push(typed);
+        }
+        let return_type = match sig.declared_return {
+            Some(declared) => declared,
+            None => self.ensure_typed(index)?,
+        };
+        Ok(TypedExpr::call_with_type(
+            call_span,
+            return_type,
+            CallTarget::Function(FunctionId::new(index as u32)),
+            typed_args,
+        ))
+    }
+
+    fn type_indirect_call_typed(
+        &mut self,
+        context: &mut FnContext,
+        mut callee: TypedExpr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
         let Type::Function(ty) = &callee.ty else {
             return Err(semantic(
                 "QI4102",
@@ -367,6 +549,7 @@ impl Analyzer<'_, '_> {
                 self.spill_earlier_expr(context, before, &mut callee);
                 self.spill_earlier_exprs(context, before, &mut arguments);
             }
+            let value = self.coerce_to_expected(value, &expected, argument.span)?;
             if value.ty != expected {
                 return Err(semantic(
                     "QI4102",

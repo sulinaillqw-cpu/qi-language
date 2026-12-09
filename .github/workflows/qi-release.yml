@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 1.4.0)'
+        description: 'Release version label (e.g. 1.5.0)'
         required: false
-        default: '1.4.0'
+        default: '1.5.0'
 
 permissions:
   contents: read
@@ -153,6 +153,28 @@ jobs:
           - **Zero-Rust Python wheels** (`qi_runtime-*.whl`): self-contained `pip install` packages with bundled native `qi_runtime_capi` libraries (`win_amd64`, `manylinux2014_x86_64`, `macosx_13_0_arm64`).
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
           - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
+
+          ### What's New in v1.5.0 (Unlimited-Core Lock-Free Scaling, `impl` / `interface` Polymorphism, 8× Compact `qi_std.bytes`, Zero-Clone Pure-VM Object Paths & Build Speedup)
+          - **Unlimited-Core Lock-Free Server & CLI Scaling (Zero Artificial Core Cap — 16 to 384+ Cores)**:
+            - **`qi_runtime_capi`**: Replaced global single-`Mutex` `HandleTable` with a **64-shard `#[repr(align(64))]` `RwLock` sharded table** preserving exact generation-checked stale-handle rejection and zero-leak cleanup.
+            - **`qi_jit::ResidentCodeCache`**: Added a **lock-free 4-slot `thread_local!` hot micro-cache** with atomic invalidation `epoch` (eagerly releasing W^X pages on eviction/`clear`/`Drop`) and **64-stripe cache-line-padded hit counters**.
+            - **`qi_host_sdk::MultiTenantRuleRegistry`**: Upgraded `TenantCounters` to **64 cache-line-padded atomic stripes**, merged tenant/counter lookup into a single `RwLock::read()`, and eliminated hot-path cache-line dirtying writes on `consecutive_failures`.
+            - **Adaptive Multi-Core CLI (`--jobs auto|N`)**: Added uncapped hardware-parallelism scaling (`std::thread::available_parallelism()`) with 100% deterministic ordered output to `qi replay`, `qi fuzz`, and `qi test`.
+          - **Language Expressiveness & Compact Binary Buffers (Zero `unsafe`, Zero Bytecode Bump `v10–v16`)**:
+            - **Inherent Methods & Associated Functions**: Added `impl Type { fun new(...) -> Type; fun method(self, ...) -> Ret }` compiled to direct static calls with zero closure overhead (`Type::new()`, `obj.method(...)`, chained `a.b().c()`).
+            - **Runtime-Polymorphic `interface` + `impl Interface for Type`**: Compiled to zero-`unsafe` closure-vtable structs (`crates/qi_frontend/src/traits.rs`) with automatic coercion on arguments, returns, assignments, struct fields, and `list_append` (plus explicit `Interface::from(val)`), enabling heterogeneous `List<Rule>` dynamic dispatch under full checked VM metering (`QI4701`–`QI4705` diagnostics + `qi fmt`/`qi lsp`/`qi repl`/`qi explain`).
+            - **Compact `qi_std.bytes` (`Bytes`)**: Zero-`unsafe` 8-bytes-per-`Int`-word packed byte buffer (**8× denser** than `List<Int>`) with `impl Bytes` methods (`Bytes::from_utf8`, `Bytes::from_hex`, `get_u8`, `set_u8`, `push_u8`, `read_u32_le`, `read_i64_le`, aligned/unaligned `slice`, `concat`, `equals`, `to_hex`, `to_utf8`), embedded across CLI, `qi_host_sdk`, and `qi_wasm`.
+          - **Shared Pure-VM & Compiler Speedups (`lyi_vm` + `lyi_bytecode` + Workspace Build)**:
+            - **`lyi_vm`**: Zero-clone operand-stack move construction (`structure_from_stack`/`enumeration_from_stack` with single prechecked exact `7 + 3m` budget), broadened `field()`/`payload()`/`list_get()`/`validate_type()` inline fast paths for structs holding `List` / nested `Struct` / `Enum`, and zero-`Arc`-clone `list_append()` validation — 100% exact-limit parity verified.
+            - **`lyi_bytecode`**: Upgraded `Meter::reserve` from $O(N^2)$ linear `reserve_exact(1)` to deterministic 2× geometric growth, eliminating quadratic `WorkspaceBytes` inflation and accelerating compilation of large multi-module programs.
+            - **Workspace Build & Test Slimming**: Consolidated 57 scattered integration test binaries into 4 unified suites (`cli_suite`, `frontend_suite`, `sdk_suite`, `inspection_suite`), added `default-members` excluding heavy GUI/mobile crates, and enabled `debug = "line-tables-only"` in dev/test profiles.
+          - **Measured Multi-Core & Pure-VM Benchmarks (Windows x64 Release, AMD Ryzen 9 9955HX 16C/32T, 3.84M concurrent calls, `live_handles = 0`)**:
+            - `qi_runtime_invoke_bin` (`QI_BIN_ABI_V1`): 1T **`352,379 RPS`** → 32T **`3,476,948 RPS`** (**9.87×**).
+            - `qi_runtime_registry_invoke_pod` (64-stripe padded counters): 1T **`186,763 RPS`** (+18% vs v1.3.0) → 32T **`1,905,874 RPS`** (**10.20×**).
+            - `qi_runtime_invoke_pod` (80B+32B→80B POD): 1T **`194,203 RPS`** (+15% vs v1.3.0) → 32T **`1,039,199 RPS`** (**5.35×**).
+            - `qi_jit::ResidentCodeCache` (`lcg_10k`, 4-slot TLS): 1T **`53,553 RPS`** → 32T **`929,622 RPS`** (**17.36×**).
+            - `qi replay --jobs auto` (10k real 6-domain AI guardrail cases): `0.850s` (`11,762 RPS`) → **`0.265s` (`37,717 RPS`, 3.21×)**.
+            - Pure-VM `W3_struct_enum_list` (0% JIT, 1k struct+field+list rounds): **`745.60 µs`** (**1.34M checked object ops/s**).
 
           ### What's New in v1.4.0 (Zero-JSON Variable-Length Binary Wire `QI_BIN_ABI_V1` + Dual Binary/POD Fast Paths Across All 5 Host SDKs)
           - **Qi-Native Zero-Dependency Binary Value Wire Codec (`QI_BIN_ABI_V1`, `crates/qi_host_sdk/src/wire.rs`, `#![forbid(unsafe_code)]`)**:

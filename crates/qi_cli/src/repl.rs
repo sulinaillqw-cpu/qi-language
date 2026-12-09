@@ -271,6 +271,8 @@ impl ReplSession {
                     | lexer::TokenKind::KwFun
                     | lexer::TokenKind::KwStruct
                     | lexer::TokenKind::KwEnum
+                    | lexer::TokenKind::KwInterface
+                    | lexer::TokenKind::KwImpl
             )
         ) {
             return self.apply_top_level(trimmed, out);

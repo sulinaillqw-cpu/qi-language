@@ -1661,12 +1661,24 @@ mod controlled_lowering {
                 .checked_add(additional)
                 .ok_or_else(|| self.overflow())?;
             if next > values.capacity() {
-                // Charge the complete requested capacity again, and movement
-                // of existing elements, before requesting any allocation.
-                self.workspace::<T>(next)?;
+                // Deterministic 2x geometric growth (matching verifier::Budget::grow)
+                // avoids O(N^2) reallocation churn and quadratic workspace inflation
+                // on large multi-module programs while keeping exact boundary accounting.
+                let doubled = values.capacity().saturating_mul(2);
+                let target_cap = if values.capacity() == 0 {
+                    next.max(1)
+                } else {
+                    doubled.max(next)
+                };
+                // Charge the complete requested capacity and movement of existing
+                // elements before requesting any allocation.
+                self.workspace::<T>(target_cap)?;
                 self.charge_len(values.len())?;
                 self.charge(1)?;
-                values.reserve_exact(additional);
+                let grow = target_cap
+                    .checked_sub(values.len())
+                    .ok_or_else(|| self.overflow())?;
+                values.reserve_exact(grow);
             }
             Ok(())
         }

@@ -896,7 +896,46 @@ impl ValueContext {
     }
 
     /// Shares an immutable child, including String. Successful value work: 6.
+    #[inline]
     pub fn list_get(
+        &mut self,
+        value: &CheckedValue,
+        index: i64,
+    ) -> Result<CheckedValue, ValueError> {
+        if let ValueRepr::Heap(node) = &value.repr {
+            if node.program.is_none() {
+                if let Payload::List { ty, items, .. } = &node.payload {
+                    if let Some(i) = usize::try_from(index).ok() {
+                        if let (Some(schema), Some(child)) = (self.schema.as_ref(), items.get(i)) {
+                            let list_ok = self.fast_list_guard(node.largest_list_length);
+                            if list_ok
+                                && schema.list_element(ty).is_ok()
+                                && self.meter.check_metrics(node.metrics).is_ok()
+                                && self.fast_child_valid(child)
+                            {
+                                let u = &mut self.meter.usage;
+                                let l = &self.meter.limits;
+                                if let (Some(nw), Some(nr)) = (
+                                    u.work.checked_add(6),
+                                    u.reference_copies.checked_add(1),
+                                ) {
+                                    if nw <= l.max_work && nr <= l.max_reference_copies {
+                                        u.work = nw;
+                                        u.reference_copies = nr;
+                                        return Ok(child.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.list_get_slow(value, index)
+    }
+
+    #[inline(never)]
+    fn list_get_slow(
         &mut self,
         value: &CheckedValue,
         index: i64,
@@ -939,7 +978,7 @@ impl ValueContext {
         let ty = value
             .list_type()
             .ok_or_else(|| wrong_kind(CheckedValueKind::List, value))?;
-        self.validate_type(value, &Type::List(ty.clone()))?;
+        self.validate_list_value(value, ty)?;
         let schema = self.schema.as_ref().ok_or(ValueError::MissingSchema)?;
         check_input(
             Some(schema),
@@ -1345,7 +1384,7 @@ impl ValueContext {
         let ty = value
             .list_type()
             .ok_or_else(|| wrong_kind(CheckedValueKind::List, value))?;
-        self.validate_type(value, &Type::List(ty.clone()))?;
+        self.validate_list_value(value, ty)?;
         let schema = self.schema.as_ref().ok_or(ValueError::MissingSchema)?;
         let RawListElement::Named(raw) = schema
             .list_element(ty)
@@ -1545,7 +1584,7 @@ impl ValueContext {
         let ty = value
             .list_type()
             .ok_or_else(|| wrong_kind(CheckedValueKind::List, value))?;
-        self.validate_type(value, &Type::List(ty.clone()))?;
+        self.validate_list_value(value, ty)?;
         let ValueRepr::Heap(node) = &value.repr else {
             unreachable!()
         };
@@ -1943,6 +1982,186 @@ impl ValueContext {
         Ok(result)
     }
 
+    /// Zero-clone move construction for `OP_CONSTRUCT_STRUCT` directly from the
+    /// VM operand stack. Validates every field and charges the exact `7 + 3m`
+    /// work budget before moving children out of `operands[start..]`; falls back
+    /// to the step-by-step path on any failure so exact error ordering and usage
+    /// boundaries stay bit-for-bit identical.
+    pub(crate) fn structure_from_stack(
+        &mut self,
+        ty: &SchemaTypeId,
+        operands: &mut Vec<CheckedValue>,
+        start: usize,
+    ) -> Result<CheckedValue, ValueError> {
+        if let Some(value) = self.try_construct_owned_fast(ty, None, operands, start) {
+            return Ok(value);
+        }
+        let value = self.structure(ty, &operands[start..])?;
+        operands.truncate(start);
+        Ok(value)
+    }
+
+    /// Zero-clone move construction for `OP_CONSTRUCT_ENUM` directly from the
+    /// VM operand stack, preserving exact `7 + 3m` value work and error parity.
+    pub(crate) fn enumeration_from_stack(
+        &mut self,
+        ty: &SchemaTypeId,
+        variant: usize,
+        operands: &mut Vec<CheckedValue>,
+        start: usize,
+    ) -> Result<CheckedValue, ValueError> {
+        if let Some(value) = self.try_construct_owned_fast(ty, Some(variant), operands, start) {
+            return Ok(value);
+        }
+        let value = self.enumeration(ty, variant, &operands[start..])?;
+        operands.truncate(start);
+        Ok(value)
+    }
+
+    #[inline]
+    fn try_construct_owned_fast(
+        &mut self,
+        ty: &SchemaTypeId,
+        variant: Option<usize>,
+        operands: &mut Vec<CheckedValue>,
+        start: usize,
+    ) -> Option<CheckedValue> {
+        let slice = operands.get(start..)?;
+        let count_usize = slice.len();
+        let count = u64::try_from(count_usize).ok()?;
+        let work_cost = 7u64.checked_add(count.checked_mul(3)?)?;
+        let l = &self.meter.limits;
+        let u = &self.meter.usage;
+        let nw = u.work.checked_add(work_cost)?;
+        let nn = u.stored_nodes.checked_add(1)?;
+        let ns = u.stored_slots.checked_add(count)?;
+        let nr = u.reference_copies.checked_add(count)?;
+        if nw > l.max_work
+            || nn > l.max_stored_nodes
+            || ns > l.max_stored_slots
+            || nr > l.max_reference_copies
+        {
+            return None;
+        }
+        check_allocation::<CheckedValue>(count_usize).ok()?;
+        check_allocation::<Node>(1).ok()?;
+        let schema = self.schema.as_ref()?;
+        let declaration = schema.declaration(ty).ok()?;
+
+        let mut metrics = scalar_metrics(0);
+        let mut largest_list_length: Option<usize> = None;
+        match (variant, &declaration.kind) {
+            (None, RawDeclKind::Struct(fields)) if fields.len() == count_usize => {
+                for (field, value) in fields.iter().zip(slice) {
+                    if !self.fast_child_valid(value) {
+                        return None;
+                    }
+                    if !matches_type(schema, field.ty, value).ok()? {
+                        return None;
+                    }
+                    merge_metrics(&mut metrics, value.metrics()).ok()?;
+                    largest_list_length = largest_list_length.max(value.largest_list_length());
+                }
+            }
+            (Some(v_idx), RawDeclKind::Enum(variants)) => {
+                let vdecl = variants.get(v_idx)?;
+                if vdecl.payloads.len() != count_usize {
+                    return None;
+                }
+                for (expected, value) in vdecl.payloads.iter().zip(slice) {
+                    if !self.fast_child_valid(value) {
+                        return None;
+                    }
+                    if !matches_type(schema, *expected, value).ok()? {
+                        return None;
+                    }
+                    merge_metrics(&mut metrics, value.metrics()).ok()?;
+                    largest_list_length = largest_list_length.max(value.largest_list_length());
+                }
+            }
+            _ => return None,
+        }
+        if self.meter.check_metrics(metrics).is_err() {
+            return None;
+        }
+
+        // All checks succeeded: charge exact 7 + 3m cost in one shot and MOVE
+        // children out of `operands` with zero `CheckedValue::clone()` / Arc churn.
+        self.meter.usage.work = nw;
+        self.meter.usage.stored_nodes = nn;
+        self.meter.usage.stored_slots = ns;
+        self.meter.usage.reference_copies = nr;
+        let children: Vec<CheckedValue> = operands.drain(start..).collect();
+        let payload = match variant {
+            None => Payload::Struct {
+                ty: ty.clone(),
+                fields: children,
+            },
+            Some(v_idx) => Payload::Enum {
+                ty: ty.clone(),
+                variant: v_idx,
+                payloads: children,
+            },
+        };
+        Some(make_aggregate_value(payload, metrics, largest_list_length, None))
+    }
+
+    #[inline(always)]
+    fn fast_list_guard(&self, largest_list_length: Option<usize>) -> bool {
+        let Some(length) = largest_list_length else {
+            return true;
+        };
+        let Some(state) = self.list.as_ref() else {
+            return false;
+        };
+        if length > state.policy.max_list_elements {
+            return false;
+        }
+        crate::checked_control::list_checkpoint_throttled(
+            &state.control,
+            &state.deadline_countdown,
+        )
+        .is_ok()
+    }
+
+    #[inline(always)]
+    fn fast_child_valid(&self, child: &CheckedValue) -> bool {
+        let l = &self.meter.limits;
+        match &child.repr {
+            ValueRepr::Heap(cnode) => {
+                if cnode.program.is_some() {
+                    return false;
+                }
+                if !self.fast_list_guard(cnode.largest_list_length) {
+                    return false;
+                }
+                match &cnode.payload {
+                    Payload::String(text) => {
+                        let n = text.len();
+                        n <= l.max_string_bytes
+                            && n <= l.max_logical_string_bytes
+                            && l.max_logical_nodes >= 1
+                            && l.max_depth >= 1
+                    }
+                    Payload::Struct { ty, .. } | Payload::Enum { ty, .. } => {
+                        self.schema
+                            .as_ref()
+                            .is_some_and(|s| s.declaration(ty).is_ok())
+                            && self.meter.check_metrics(cnode.metrics).is_ok()
+                    }
+                    Payload::List { ty, .. } => {
+                        self.schema
+                            .as_ref()
+                            .is_some_and(|s| s.list_element(ty).is_ok())
+                            && self.meter.check_metrics(cnode.metrics).is_ok()
+                    }
+                    Payload::Function { .. } | Payload::ResultErrInt(_) => false,
+                }
+            }
+            _ => l.max_logical_nodes >= 1 && l.max_depth >= 1,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn commit_fast_batch(&mut self, val_work: u64, stored_nodes: u64, ref_copies: u64) {
         self.meter.usage.work += val_work;
@@ -2128,41 +2347,24 @@ impl ValueContext {
         index: usize,
     ) -> Result<CheckedValue, ValueError> {
         if let ValueRepr::Heap(node) = &value.repr {
-            if node.program.is_none() && node.largest_list_length.is_none() {
+            if node.program.is_none() {
                 if let Payload::Struct { ty, fields } = &node.payload {
                     if let (Some(schema), Some(child)) = (self.schema.as_ref(), fields.get(index)) {
-                        if schema.declaration(ty).is_ok()
+                        if self.fast_list_guard(node.largest_list_length)
+                            && schema.declaration(ty).is_ok()
                             && self.meter.check_metrics(node.metrics).is_ok()
+                            && self.fast_child_valid(child)
                         {
-                            let child_ok = match &child.repr {
-                                ValueRepr::Heap(cnode) => match &cnode.payload {
-                                    Payload::String(text) => {
-                                        let n = text.len();
-                                        let l = &self.meter.limits;
-                                        n <= l.max_string_bytes
-                                            && n <= l.max_logical_string_bytes
-                                            && l.max_logical_nodes >= 1
-                                            && l.max_depth >= 1
-                                    }
-                                    _ => false,
-                                },
-                                _ => {
-                                    let l = &self.meter.limits;
-                                    l.max_logical_nodes >= 1 && l.max_depth >= 1
-                                }
-                            };
-                            if child_ok {
-                                let u = &mut self.meter.usage;
-                                let l = &self.meter.limits;
-                                if let (Some(nw), Some(nr)) = (
-                                    u.work.checked_add(6),
-                                    u.reference_copies.checked_add(1),
-                                ) {
-                                    if nw <= l.max_work && nr <= l.max_reference_copies {
-                                        u.work = nw;
-                                        u.reference_copies = nr;
-                                        return Ok(child.clone());
-                                    }
+                            let u = &mut self.meter.usage;
+                            let l = &self.meter.limits;
+                            if let (Some(nw), Some(nr)) = (
+                                u.work.checked_add(6),
+                                u.reference_copies.checked_add(1),
+                            ) {
+                                if nw <= l.max_work && nr <= l.max_reference_copies {
+                                    u.work = nw;
+                                    u.reference_copies = nr;
+                                    return Ok(child.clone());
                                 }
                             }
                         }
@@ -2200,7 +2402,44 @@ impl ValueContext {
         self.copy_child(child)
     }
 
+    #[inline]
     pub fn payload(
+        &mut self,
+        value: &CheckedValue,
+        index: usize,
+    ) -> Result<CheckedValue, ValueError> {
+        if let ValueRepr::Heap(node) = &value.repr {
+            if node.program.is_none() {
+                if let Payload::Enum { ty, payloads, .. } = &node.payload {
+                    if let (Some(schema), Some(child)) = (self.schema.as_ref(), payloads.get(index))
+                    {
+                        if self.fast_list_guard(node.largest_list_length)
+                            && schema.declaration(ty).is_ok()
+                            && self.meter.check_metrics(node.metrics).is_ok()
+                            && self.fast_child_valid(child)
+                        {
+                            let u = &mut self.meter.usage;
+                            let l = &self.meter.limits;
+                            if let (Some(nw), Some(nr)) = (
+                                u.work.checked_add(6),
+                                u.reference_copies.checked_add(1),
+                            ) {
+                                if nw <= l.max_work && nr <= l.max_reference_copies {
+                                    u.work = nw;
+                                    u.reference_copies = nr;
+                                    return Ok(child.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.payload_slow(value, index)
+    }
+
+    #[inline(never)]
+    fn payload_slow(
         &mut self,
         value: &CheckedValue,
         index: usize,
@@ -2484,11 +2723,24 @@ impl ValueContext {
                 Payload::Struct { ty, .. } | Payload::Enum { ty, .. } => {
                     ty == expected
                         && node.program.is_none()
-                        && node.largest_list_length.is_none()
+                        && self.fast_list_guard(node.largest_list_length)
                         && self
                             .schema
                             .as_ref()
                             .is_some_and(|s| s.declaration(expected).is_ok())
+                        && self.meter.check_metrics(node.metrics).is_ok()
+                }
+                _ => false,
+            },
+            (ValueRepr::Heap(node), Type::List(expected)) => match &node.payload {
+                Payload::List { ty, .. } => {
+                    ty == expected
+                        && node.program.is_none()
+                        && self.fast_list_guard(node.largest_list_length)
+                        && self
+                            .schema
+                            .as_ref()
+                            .is_some_and(|s| s.list_element(expected).is_ok())
                         && self.meter.check_metrics(node.metrics).is_ok()
                 }
                 _ => false,
@@ -2504,6 +2756,36 @@ impl ValueContext {
             }
         }
         self.validate_type_slow(value, expected)
+    }
+
+    /// Validates a `List` value against `expected` without cloning `ListTypeId`.
+    #[inline]
+    fn validate_list_value(
+        &mut self,
+        value: &CheckedValue,
+        expected: &ListTypeId,
+    ) -> Result<(), ValueError> {
+        if let ValueRepr::Heap(node) = &value.repr {
+            if let Payload::List { ty, .. } = &node.payload {
+                if ty == expected
+                    && node.program.is_none()
+                    && self.fast_list_guard(node.largest_list_length)
+                    && self
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| s.list_element(expected).is_ok())
+                    && self.meter.check_metrics(node.metrics).is_ok()
+                {
+                    if let Some(nw) = self.meter.usage.work.checked_add(3) {
+                        if nw <= self.meter.limits.max_work {
+                            self.meter.usage.work = nw;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        self.validate_type_slow(value, &Type::List(expected.clone()))
     }
 
     #[inline(never)]

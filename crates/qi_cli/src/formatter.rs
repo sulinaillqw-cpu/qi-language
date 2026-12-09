@@ -50,6 +50,8 @@ fn is_keyword(kind: &TokenKind) -> bool {
             | TokenKind::KwImport
             | TokenKind::KwStruct
             | TokenKind::KwEnum
+            | TokenKind::KwInterface
+            | TokenKind::KwImpl
             | TokenKind::KwMatch
             | TokenKind::KwLet
             | TokenKind::KwReturn

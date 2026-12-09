@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_snapshot": "63ee7f8fa26e29ec57c27df88d5be6e6253446fd966b949c19b838e25bbcf57b",
-  "source_scope": "Exact current shared manifests, lockfile and crate inputs for bytecode v16 + lyi_vm VM-1/VM-2 (zero-unsafe #![forbid(unsafe_code)], compact 8-byte bytecode stream, register-batched cooperative accounting, O(1) lazy HashDoS-resistant Map key index, structured runtime backtraces, fast ASCII case/trim, cached Thompson NFA regex, strict RFC 8259 JSON query, URL/SSRF + v15 text/base64url + v14 crypto/bitwise).",
+  "source_snapshot": "2713c4e2370715ad12466a8353c55a77847adc980db0673a143b5321f36dd4c9",
+  "source_scope": "Exact current shared manifests, lockfile and crate inputs for bytecode v16 + lyi_bytecode O(N) deterministic lowering + lyi_vm VM-1/VM-2 zero-clone Struct/Enum/List fast paths (zero-unsafe #![forbid(unsafe_code)], compact 8-byte bytecode stream, register-batched cooperative accounting, O(1) lazy HashDoS-resistant Map key index, structured runtime backtraces, fast ASCII case/trim, cached Thompson NFA regex, strict RFC 8259 JSON query, URL/SSRF + v15 text/base64url + v14 crypto/bitwise).",
   "files": [
     {
       "path": "Cargo.lock",
@@ -70,8 +70,8 @@
     },
     {
       "path": "crates/lyi_bytecode/src/lowering.rs",
-      "bytes": 228358,
-      "sha256": "3e86017943004ee36e77488e3c257bc876fc676f4a268bbbaf5ad6f1b101da6d"
+      "bytes": 228995,
+      "sha256": "98d121a9b9e7713fc98e5dec7252d4959ccf21e580110193da8c23d0d90bc71e"
     },
     {
       "path": "crates/lyi_bytecode/src/model.rs",
@@ -250,13 +250,13 @@
     },
     {
       "path": "crates/lyi_vm/src/checked_value.rs",
-      "bytes": 104979,
-      "sha256": "05964ff5829fe124bcb5af280fd710da8b943622c3e7ef9f981a7fe6a41cb382"
+      "bytes": 116126,
+      "sha256": "7ad290fda05a77c0e1079fe7d62f79e35fb8cab68e153d976f415c0c488549bd"
     },
     {
       "path": "crates/lyi_vm/src/checked_vm.rs",
-      "bytes": 156703,
-      "sha256": "9137d1c3f9a210222704c1bdb234e79ce9cdbf4e20c84fd4e7e2e866ec021b75"
+      "bytes": 157392,
+      "sha256": "6e3877d919de1367115a110beb6ad8297bba9ea77a6a53d9c7499479ceffbbe0"
     },
     {
       "path": "crates/lyi_vm/src/compact_code.rs",

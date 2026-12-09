@@ -285,6 +285,8 @@ impl<'t> Parser<'t, '_> {
         }
         let mut functions = Vec::new();
         let mut types = Vec::new();
+        let mut interfaces = Vec::new();
+        let mut impls = Vec::new();
         loop {
             self.skip_newlines()?;
             if self.at_end() {
@@ -302,7 +304,12 @@ impl<'t> Parser<'t, '_> {
                     if matches!(word.as_str(), "pub" | "priv")
                         && matches!(
                             self.tokens.get(self.pos + 1).map(|t| &t.kind),
-                            Some(TokenKind::KwFun | TokenKind::KwStruct | TokenKind::KwEnum)
+                            Some(
+                                TokenKind::KwFun
+                                    | TokenKind::KwStruct
+                                    | TokenKind::KwEnum
+                                    | TokenKind::KwInterface
+                            )
                         ) =>
                 {
                     let is_priv = word == "priv";
@@ -324,6 +331,24 @@ impl<'t> Parser<'t, '_> {
                     }
                     types.push(self.parse_type_decl(is_private, None)?)
                 }
+                Some(TokenKind::KwInterface) => {
+                    if let Some(attr) = repr_attr {
+                        return Err(self.error(
+                            "`@repr(c)` is only supported on `struct` declarations, not `interface`",
+                            attr.span,
+                        ));
+                    }
+                    interfaces.push(self.parse_interface_decl(vis_span, is_private)?)
+                }
+                Some(TokenKind::KwImpl) => {
+                    if let Some(attr) = repr_attr {
+                        return Err(self.error(
+                            "`@repr(c)` is only supported on `struct` declarations, not `impl`",
+                            attr.span,
+                        ));
+                    }
+                    impls.push(self.parse_impl_decl()?)
+                }
                 _ => {
                     if let Some(attr) = repr_attr {
                         return Err(self.error(
@@ -341,6 +366,8 @@ impl<'t> Parser<'t, '_> {
             imports,
             functions,
             types,
+            interfaces,
+            impls,
         })
     }
 
@@ -462,6 +489,224 @@ impl<'t> Parser<'t, '_> {
             },
             is_private,
             repr,
+        })
+    }
+
+    /// InterfaceDecl := (`pub` | `priv`)? `interface` Ident `{` InterfaceMethod* `}`
+    fn parse_interface_decl(
+        &mut self,
+        vis_span: Option<Span>,
+        is_private: bool,
+    ) -> Result<InterfaceDecl, ParseError> {
+        self.observe()?;
+        let kw_span = self.expect(TokenKind::KwInterface, "`interface`")?;
+        let start_span = vis_span.unwrap_or(kw_span);
+        let (name, name_span) = self.expect_ident("interface name")?;
+        self.skip_newlines()?;
+        self.expect(TokenKind::LBrace, "`{` after interface name")?;
+        let mut methods = Vec::new();
+        let end_span;
+        loop {
+            self.skip_newlines()?;
+            if matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
+                end_span = self.next().unwrap().span;
+                break;
+            }
+            let fun_span = self.expect(TokenKind::KwFun, "`fun` method signature inside `interface`")?;
+            let (mname, mname_span) = self.expect_ident("interface method name")?;
+            self.expect(TokenKind::LParen, "`(`")?;
+            self.skip_newlines()?;
+            let mut has_self = false;
+            let mut params = Vec::new();
+            if !matches!(self.peek_kind(), Some(TokenKind::RParen)) {
+                // Allow leading `self` parameter (optionally followed by `,` and typed params).
+                if matches!(self.peek_kind(), Some(TokenKind::Ident(s)) if s == "self")
+                    && !matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::Colon)
+                    )
+                {
+                    has_self = true;
+                    self.pos += 1;
+                    self.skip_newlines()?;
+                    if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                        self.pos += 1;
+                        self.skip_newlines()?;
+                    }
+                }
+                while !matches!(self.peek_kind(), Some(TokenKind::RParen)) {
+                    self.skip_newlines()?;
+                    if matches!(self.peek_kind(), Some(TokenKind::RParen)) {
+                        break;
+                    }
+                    let (param_name, param_span) = self.expect_ident("parameter name")?;
+                    self.expect(TokenKind::Colon, "`:` after parameter name")?;
+                    let ty = self.parse_type()?;
+                    params.push(Param {
+                        name: param_name,
+                        span: param_span,
+                        ty,
+                    });
+                    self.skip_newlines()?;
+                    match self.peek_kind() {
+                        Some(TokenKind::Comma) => {
+                            self.pos += 1;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            let mut m_end = self.expect(TokenKind::RParen, "`)`")?;
+            let declared_return = if matches!(self.peek_kind(), Some(TokenKind::Arrow)) {
+                self.pos += 1;
+                let ret = self.parse_type()?;
+                m_end = self.tokens[self.pos - 1].span;
+                Some(ret)
+            } else {
+                None
+            };
+            self.end_of_statement()?;
+            methods.push(InterfaceMethodDecl {
+                name: mname,
+                name_span: mname_span,
+                span: fun_span.cover(m_end).unwrap_or(fun_span),
+                has_self,
+                params,
+                declared_return,
+            });
+        }
+        Ok(InterfaceDecl {
+            name,
+            name_span,
+            span: start_span.cover(end_span).unwrap_or(start_span),
+            methods,
+            is_private,
+        })
+    }
+
+    /// ImplDecl := `impl` QualifiedName (`for` QualifiedName)? `{` ImplMethod* `}`
+    fn parse_impl_decl(&mut self) -> Result<ImplDecl, ParseError> {
+        self.observe()?;
+        let start_span = self.expect(TokenKind::KwImpl, "`impl`")?;
+        let (first_name, first_span) = self.qualified_name("type or interface name after `impl`")?;
+        let (interface_name, target_name, target_span) =
+            if matches!(self.peek_kind(), Some(TokenKind::KwFor)) {
+                self.pos += 1;
+                let (target, tspan) = self.qualified_name("target type name after `for`")?;
+                (Some((first_name, first_span)), target, tspan)
+            } else {
+                (None, first_name, first_span)
+            };
+        self.skip_newlines()?;
+        self.expect(TokenKind::LBrace, "`{` after `impl` header")?;
+        let mut methods = Vec::new();
+        let end_span;
+        loop {
+            self.skip_newlines()?;
+            if matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
+                end_span = self.next().unwrap().span;
+                break;
+            }
+            let (vis_span, is_private) = match self.peek_kind() {
+                Some(TokenKind::Ident(word))
+                    if matches!(word.as_str(), "pub" | "priv")
+                        && matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::KwFun)
+                        ) =>
+                {
+                    let is_priv = word == "priv";
+                    let span = self.next().unwrap().span;
+                    (Some(span), is_priv)
+                }
+                _ => (None, false),
+            };
+            let fun_span = self.expect(TokenKind::KwFun, "`fun` method inside `impl`")?;
+            let m_start = vis_span.unwrap_or(fun_span);
+            let (mname, mname_span) = self.expect_ident("method name")?;
+            let type_params = self.parse_type_params()?;
+            self.expect(TokenKind::LParen, "`(`")?;
+            self.skip_newlines()?;
+            let mut has_self = false;
+            let mut self_span = None;
+            let mut params = Vec::new();
+            if !matches!(self.peek_kind(), Some(TokenKind::RParen)) {
+                if matches!(self.peek_kind(), Some(TokenKind::Ident(s)) if s == "self") {
+                    let s_span = self.next().unwrap().span;
+                    has_self = true;
+                    self_span = Some(s_span);
+                    let self_ty = if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
+                        self.pos += 1;
+                        self.parse_type()?
+                    } else {
+                        TypeName::Named {
+                            name: target_name.clone(),
+                            span: target_span,
+                        }
+                    };
+                    params.push(Param {
+                        name: "self".to_owned(),
+                        span: s_span,
+                        ty: self_ty,
+                    });
+                    self.skip_newlines()?;
+                    if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                        self.pos += 1;
+                        self.skip_newlines()?;
+                    }
+                }
+                while !matches!(self.peek_kind(), Some(TokenKind::RParen)) {
+                    self.skip_newlines()?;
+                    if matches!(self.peek_kind(), Some(TokenKind::RParen)) {
+                        break;
+                    }
+                    let (param_name, param_span) = self.expect_ident("parameter name")?;
+                    self.expect(TokenKind::Colon, "`:` after parameter name")?;
+                    let ty = self.parse_type()?;
+                    params.push(Param {
+                        name: param_name,
+                        span: param_span,
+                        ty,
+                    });
+                    self.skip_newlines()?;
+                    match self.peek_kind() {
+                        Some(TokenKind::Comma) => {
+                            self.pos += 1;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            self.expect(TokenKind::RParen, "`)`")?;
+            let declared_return = if matches!(self.peek_kind(), Some(TokenKind::Arrow)) {
+                self.pos += 1;
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            let body = self.parse_block()?;
+            let decl = FnDecl {
+                name: mname,
+                name_span: mname_span,
+                type_params,
+                span: m_start.cover(body.span).unwrap_or(m_start),
+                params,
+                declared_return,
+                body,
+                is_private,
+            };
+            methods.push(ImplMethodDecl {
+                has_self,
+                self_span,
+                decl,
+            });
+        }
+        Ok(ImplDecl {
+            span: start_span.cover(end_span).unwrap_or(start_span),
+            interface_name,
+            target_name,
+            target_span,
+            methods,
         })
     }
 

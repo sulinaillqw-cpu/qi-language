@@ -2397,14 +2397,13 @@ impl Engine<'_, '_, '_, '_, '_> {
                         self.control.add_work_prechecked(vm_cost);
                         let value = self
                             .values
-                            .structure(ty, &self.operands[start..])
+                            .structure_from_stack(ty, &mut self.operands, start)
                             .map_err(|error| {
                                 CheckedFailure::value(
                                     error,
                                     Some(self.span_at(cur_fn_idx, instr_pc)),
                                 )
                             })?;
-                        self.operands.truncate(start);
                         self.push_ready(value);
                         return Ok(());
                     }
@@ -2427,14 +2426,13 @@ impl Engine<'_, '_, '_, '_, '_> {
                         self.control.add_work_prechecked(vm_cost);
                         let value = self
                             .values
-                            .enumeration(ty, meta.variant, &self.operands[start..])
+                            .enumeration_from_stack(ty, meta.variant, &mut self.operands, start)
                             .map_err(|error| {
                                 CheckedFailure::value(
                                     error,
                                     Some(self.span_at(cur_fn_idx, instr_pc)),
                                 )
                             })?;
-                        self.operands.truncate(start);
                         self.push_ready(value);
                         return Ok(());
                     }
@@ -2574,8 +2572,24 @@ impl Engine<'_, '_, '_, '_, '_> {
                 Ok(())
             }
             OP_LIST_APPEND => {
-                let span = self.span_at(cur_fn_idx, instr_pc);
                 let ty = &compact.list_types[op.b as usize];
+                let op_len = self.operands.len();
+                if op_len >= stack_base + 2
+                    && self.operands[op_len - 2].list_type() == Some(ty)
+                    && self.control.can_charge_work(3)
+                {
+                    self.control.add_work_prechecked(3);
+                    let result = self
+                        .values
+                        .list_append(&self.operands[op_len - 2], &self.operands[op_len - 1])
+                        .map_err(|e| {
+                            CheckedFailure::value(e, Some(self.span_at(cur_fn_idx, instr_pc)))
+                        })?;
+                    self.operands.pop();
+                    self.operands[op_len - 2] = result;
+                    return Ok(());
+                }
+                let span = self.span_at(cur_fn_idx, instr_pc);
                 let item = self.pop(span)?;
                 let value = self.pop(span)?;
                 if value.list_type() != Some(ty) {

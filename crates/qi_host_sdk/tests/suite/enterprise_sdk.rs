@@ -321,3 +321,141 @@ fn signed_artifact_zero_compile_hotswap_and_health_auto_rollback() {
     assert!(prom.contains("qi_rule_auto_rollbacks_total{tenant=\"erp_eu\"} 1"));
     assert!(prom.contains("qi_rule_rollbacks_total{tenant=\"erp_eu\"} 1"));
 }
+
+#[test]
+fn impl_methods_interface_dynamic_dispatch_and_qi_std_bytes_execute_live() {
+    let source = r#"
+import qi_std.bytes
+
+interface GuardRule {
+    fun tag(self) -> String
+    fun allows(self, prompt: String) -> Bool
+}
+
+struct DenySubstring {
+    label: String
+    needle: String
+}
+
+impl DenySubstring {
+    fun new(label: String, needle: String) -> DenySubstring {
+        return DenySubstring(label: label, needle: needle)
+    }
+
+    fun formatted_label(self) -> String {
+        return "rule:" + self.label
+    }
+}
+
+impl GuardRule for DenySubstring {
+    fun tag(self) -> String {
+        return self.formatted_label()
+    }
+
+    fun allows(self, prompt: String) -> Bool {
+        return !string_contains(prompt, self.needle)
+    }
+}
+
+struct MaxBytesRule {
+    max_len: Int
+}
+
+impl GuardRule for MaxBytesRule {
+    fun tag(self) -> String {
+        return "rule:max_bytes"
+    }
+
+    fun allows(self, prompt: String) -> Bool {
+        let buf = bytes.Bytes::from_utf8(prompt)
+        return buf.length() <= self.max_len
+    }
+}
+
+struct AuditOutcome {
+    allow: Bool
+    matched_rule: String
+    hex_preview: String
+    word_count: Int
+}
+
+fun evaluate_prompt(prompt: String, limit: Int) -> AuditOutcome {
+    let r1 = DenySubstring::new("sqli", "DROP TABLE")
+    let r2 = MaxBytesRule(max_len: limit)
+    let rules = List<GuardRule>()
+    rules = list_append(rules, r1)
+    rules = list_append(rules, r2)
+
+    let buf = bytes.Bytes::from_utf8(prompt)
+    let preview = buf.slice(0, 4).to_hex()
+    let words = buf.word_count()
+
+    for rule in rules {
+        if !rule.allows(prompt) {
+            return AuditOutcome(
+                allow: false,
+                matched_rule: rule.tag(),
+                hex_preview: preview,
+                word_count: words
+            )
+        }
+    }
+    return AuditOutcome(
+        allow: true,
+        matched_rule: "ok",
+        hex_preview: preview,
+        word_count: words
+    )
+}
+
+fun main() {}
+"#;
+
+    let program = Program::compile_with_std(
+        &[QiSourceFile {
+            name: "src/main.qi".into(),
+            text: source.into(),
+        }],
+        StdAttachmentMode::Auto,
+    )
+    .expect("compile impl + interface + qi_std.bytes");
+    let bound = program.bind_any("evaluate_prompt").expect("bind evaluate_prompt");
+
+    // 1. Clean prompt passes both heterogeneous GuardRule implementations.
+    let ok = program
+        .invoke_json_bytes(
+            &bound,
+            br#"["Hello Qi!", 32]"#,
+            &OperationLimits::default(),
+            &ServiceLimits::default(),
+        )
+        .expect("invoke clean prompt");
+    assert_eq!(ok.value["allow"], true);
+    assert_eq!(ok.value["matched_rule"], "ok");
+    assert_eq!(ok.value["hex_preview"], "48656c6c");
+    assert_eq!(ok.value["word_count"], 2); // 9 bytes -> 2 packed i64 words!
+
+    // 2. SQLi prompt triggers DenySubstring via dynamic vtable dispatch.
+    let sqli = program
+        .invoke_json_bytes(
+            &bound,
+            br#"["DROP TABLE users", 64]"#,
+            &OperationLimits::default(),
+            &ServiceLimits::default(),
+        )
+        .expect("invoke sqli prompt");
+    assert_eq!(sqli.value["allow"], false);
+    assert_eq!(sqli.value["matched_rule"], "rule:sqli");
+
+    // 3. Long prompt triggers MaxBytesRule via dynamic vtable dispatch + qi_std.bytes.
+    let long = program
+        .invoke_json_bytes(
+            &bound,
+            br#"["This prompt exceeds ten bytes", 10]"#,
+            &OperationLimits::default(),
+            &ServiceLimits::default(),
+        )
+        .expect("invoke long prompt");
+    assert_eq!(long.value["allow"], false);
+    assert_eq!(long.value["matched_rule"], "rule:max_bytes");
+}

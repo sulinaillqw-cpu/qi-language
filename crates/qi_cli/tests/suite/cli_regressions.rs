@@ -370,7 +370,7 @@ fn for_range_end_reloads_a_local_changed_by_the_body() {
     let fixture = Fixture::new();
     fixture.project(&[(
         "main.qi",
-        include_str!("../../../verification/for-semantics/end-rechecked/src/main.qi"),
+        include_str!("../../../../verification/for-semantics/end-rechecked/src/main.qi"),
     )]);
 
     let executed = fixture.qi(&["run"]);
@@ -383,7 +383,7 @@ fn for_start_runs_once_and_end_runs_on_every_condition_check() {
     let fixture = Fixture::new();
     fixture.project(&[(
         "main.qi",
-        include_str!("../../../verification/for-semantics/endpoint-effects/src/main.qi"),
+        include_str!("../../../../verification/for-semantics/endpoint-effects/src/main.qi"),
     )]);
 
     let executed = fixture.qi(&["run"]);
@@ -399,7 +399,7 @@ fn for_body_assignment_precedes_the_single_tail_increment() {
     let fixture = Fixture::new();
     fixture.project(&[(
         "main.qi",
-        include_str!("../../../verification/for-semantics/assigned-counter/src/main.qi"),
+        include_str!("../../../../verification/for-semantics/assigned-counter/src/main.qi"),
     )]);
 
     let executed = fixture.qi(&["run"]);

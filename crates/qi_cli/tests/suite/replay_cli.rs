@@ -263,3 +263,125 @@ fn replay_records_verifies_detects_regression_and_replays_artifact() {
     let art_json: Value = serde_json::from_slice(&art_replay.stdout).unwrap();
     assert_eq!(art_json["summary"]["matched"], 3);
 }
+
+#[test]
+fn replay_fuzz_and_test_jobs_auto_match_single_thread_deterministically() {
+    let fixture = Fixture::new();
+    fixture.write("qi.toml", "[project]\nname = \"parallel_check\"\n");
+    fixture.write("src/main.qi", standalone_artifact_source());
+    fixture.write(
+        "tests/t1.qi",
+        "fun main() {\n    let d = evaluate(GateReq(risk_score: 10, change_window_open: true))\n    assert(d.allow)\n}\n",
+    );
+    fixture.write(
+        "tests/t2.qi",
+        "fun main() {\n    let d = evaluate(GateReq(risk_score: 90, change_window_open: true))\n    assert(!d.allow)\n}\n",
+    );
+    fixture.write(
+        "tests/t3.qi",
+        "fun main() {\n    let d = evaluate(GateReq(risk_score: 10, change_window_open: false))\n    assert(!d.allow)\n}\n",
+    );
+
+    // 1. Build 64-row dataset and verify `--jobs 1` vs `--jobs auto` produce identical order & counts.
+    let mut rows = String::new();
+    for i in 0..64 {
+        let risk = (i * 7) % 110;
+        let open = i % 3 != 0;
+        let allow = open && risk < 80;
+        let reason = if !open {
+            "change_window_closed"
+        } else if risk >= 80 {
+            "risk_too_high"
+        } else {
+            "ok"
+        };
+        rows.push_str(&format!(
+            "{{\"id\":\"c{i:03}\",\"function\":\"evaluate\",\"args\":[{{\"risk_score\":{risk},\"change_window_open\":{open}}}],\"expected\":{{\"allow\":{allow},\"reason\":\"{reason}\"}}}}\n"
+        ));
+    }
+    fixture.write("batch64.jsonl", &rows);
+
+    let r1 = fixture.qi(&["replay", "--dataset", "batch64.jsonl", "--jobs", "1", "--json"]);
+    let ra = fixture.qi(&["replay", "--dataset", "batch64.jsonl", "--jobs", "auto", "--json"]);
+    assert!(r1.status.success(), "replay --jobs 1 failed");
+    assert!(ra.status.success(), "replay --jobs auto failed");
+    let j1: Value = serde_json::from_slice(&r1.stdout).unwrap();
+    let ja: Value = serde_json::from_slice(&ra.stdout).unwrap();
+    assert_eq!(j1["summary"]["matched"], 64);
+    assert_eq!(ja["summary"]["matched"], 64);
+    assert_eq!(j1["summary"]["total_instructions"], ja["summary"]["total_instructions"]);
+    assert_eq!(j1["summary"]["jobs"], 1);
+    assert!(ja["summary"]["jobs"].as_u64().unwrap_or(0) >= 1);
+    let ids1: Vec<&str> = j1["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    let idsa: Vec<&str> = ja["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids1, idsa, "parallel replay must preserve exact row order");
+
+    // 2. Verify `qi fuzz --jobs 1` vs `--jobs auto` produce bit-for-bit identical verdicts & instruction stats.
+    let f1 = fixture.qi(&[
+        "fuzz",
+        "--function",
+        "evaluate",
+        "--iterations",
+        "64",
+        "--seed",
+        "42",
+        "--jobs",
+        "1",
+        "--json",
+    ]);
+    let fa = fixture.qi(&[
+        "fuzz",
+        "--function",
+        "evaluate",
+        "--iterations",
+        "64",
+        "--seed",
+        "42",
+        "--jobs",
+        "auto",
+        "--json",
+    ]);
+    assert!(f1.status.success(), "fuzz --jobs 1 failed");
+    assert!(fa.status.success(), "fuzz --jobs auto failed");
+    let fj1: Value = serde_json::from_slice(&f1.stdout).unwrap();
+    let fja: Value = serde_json::from_slice(&fa.stdout).unwrap();
+    assert_eq!(fj1["passed"], fja["passed"]);
+    assert_eq!(fj1["unique_outputs"], fja["unique_outputs"]);
+    assert_eq!(fj1["instructions"], fja["instructions"]);
+    assert_eq!(fj1["hotspot"]["iteration"], fja["hotspot"]["iteration"]);
+    assert_eq!(fj1["hotspot"]["instructions"], fja["hotspot"]["instructions"]);
+
+    // 3. Verify `qi test --jobs auto --json` preserves exact sorted test order.
+    let t1 = fixture.qi(&["test", "--jobs", "1", "--json"]);
+    let ta = fixture.qi(&["test", "--jobs", "auto", "--json"]);
+    assert!(t1.status.success(), "test --jobs 1 failed");
+    assert!(ta.status.success(), "test --jobs auto failed");
+    let tj1: Value = serde_json::from_slice(&t1.stdout).unwrap();
+    let tja: Value = serde_json::from_slice(&ta.stdout).unwrap();
+    assert_eq!(tj1["passed"], 3);
+    assert_eq!(tja["passed"], 3);
+    assert_eq!(tj1["total_instructions"], tja["total_instructions"]);
+    let p1: Vec<&str> = tj1["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["path"].as_str().unwrap())
+        .collect();
+    let pa: Vec<&str> = tja["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(p1, pa);
+}

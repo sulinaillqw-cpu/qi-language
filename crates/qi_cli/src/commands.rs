@@ -968,6 +968,7 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
     let mut show_coverage = false;
     let mut as_json = false;
     let mut max_instructions: Option<u64> = None;
+    let mut jobs: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1016,6 +1017,16 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                 max_instructions = Some(parsed);
                 i += 2;
             }
+            "--jobs" | "-j" => {
+                if jobs.is_some() {
+                    return Err(CliError::Usage("duplicate `--jobs` flag".into()));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage("`qi test --jobs` requires `auto` or a positive integer".into())
+                })?;
+                jobs = Some(crate::parse_jobs_value(raw, "--jobs")?);
+                i += 2;
+            }
             "--filter" => {
                 if filter.is_some() {
                     return Err(CliError::Usage("duplicate `--filter` flag".into()));
@@ -1060,6 +1071,12 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                         ));
                     }
                     max_instructions = Some(parsed);
+                    i += 1;
+                } else if let Some(raw) = other.strip_prefix("--jobs=") {
+                    if jobs.is_some() {
+                        return Err(CliError::Usage("duplicate `--jobs` flag".into()));
+                    }
+                    jobs = Some(crate::parse_jobs_value(raw, "--jobs")?);
                     i += 1;
                 } else {
                     return Err(CliError::Usage(format!(
@@ -1121,7 +1138,17 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
     let mut total_elapsed_ms = 0.0f64;
     let mut coverage = CoverageAccumulator::new();
 
-    for (index, path) in paths.iter().enumerate() {
+    let effective_jobs = if show_coverage {
+        1
+    } else if let Some(requested) = jobs {
+        requested.min(paths.len()).max(1)
+    } else if paths.len() > 1 {
+        crate::adaptive_parallelism().min(paths.len()).max(1)
+    } else {
+        1
+    };
+
+    let run_single_test = |index: usize, path: &Path| -> (String, f64, Result<(String, u64, u64), (CliError, u64, u64)>) {
         let relative = path
             .strip_prefix(&root)
             .expect("validated test path")
@@ -1132,8 +1159,6 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
             let text = fs::read_to_string(path)
                 .map_err(|error| (CliError::InvalidProject(error.to_string()), 0, 0))?;
             let mut files = base.clone();
-            // Root-level source identity keeps the test's main in the same
-            // compatibility namespace as existing unqualified source helpers.
             let source_name = format!("src/__qi_test_{index}.qi");
             if files.iter().any(|file| file.name == source_name) {
                 return Err((
@@ -1149,8 +1174,6 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                 text,
             });
             let mut loaded = project::register(files);
-            // Register the physical relative name for diagnostics while the
-            // frontend receives its root-module logical name.
             let last = loaded.sources.len() - 1;
             let mut map = SourceMap::new();
             for (source_index, source) in loaded.sources.iter_mut().enumerate() {
@@ -1168,80 +1191,7 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
             limits.execution.max_instructions = max_instructions.unwrap_or(1_000_000);
             limits.execution.deadline =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(5_000));
-            let exec_res = if show_coverage {
-                let mut branch_sites = BTreeMap::new();
-                for (fn_idx, func) in prepared.program().functions.iter().enumerate() {
-                    for (pc, instr) in func.instructions.iter().enumerate() {
-                        let span = instr.span();
-                        if let (Some(src), Some(pos)) = (
-                            analyzed.map.source(span.source_id()),
-                            analyzed.map.span_start(span),
-                        ) {
-                            let name = src.name();
-                            if name.starts_with("src/") && !name.starts_with("src/__qi_test_") {
-                                coverage
-                                    .coverable_lines
-                                    .entry(name.to_owned())
-                                    .or_default()
-                                    .insert(pos.line);
-                                match instr {
-                                    // Skip vacuous empty-`then` jumps (`target == pc + 1`) where both
-                                    // true and false land on the exact same next instruction.
-                                    Instruction::JumpIfFalse { target, .. } if *target != pc + 1 => {
-                                        let key = (
-                                            name.to_owned(),
-                                            pos.line,
-                                            pos.column,
-                                            func.name.clone(),
-                                            pc,
-                                        );
-                                        coverage.branches.entry(key.clone()).or_insert((false, false));
-                                        branch_sites.insert((fn_idx, pc), (key, BranchKind::JumpIfFalse));
-                                    }
-                                    Instruction::TryOptionInt { .. }
-                                    | Instruction::TryResultInt { .. } => {
-                                        let key = (
-                                            name.to_owned(),
-                                            pos.line,
-                                            pos.column,
-                                            func.name.clone(),
-                                            pc,
-                                        );
-                                        coverage.branches.entry(key.clone()).or_insert((false, false));
-                                        branch_sites.insert((fn_idx, pc), (key, BranchKind::TryReturn));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-                let has_lists = prepared
-                    .program()
-                    .schema()
-                    .is_some_and(|schema| schema.list_type_count() > 0);
-                let policy = ListPolicy {
-                    max_list_elements: 100_000,
-                    max_array_request_bytes: 67_108_864,
-                    checkpoint_batch_elements: 256,
-                };
-                let mut obs = CoverageObserver {
-                    map: &analyzed.map,
-                    acc: &mut coverage,
-                    branch_sites,
-                    pending_branch: None,
-                };
-                run_checked_function_with_observer(
-                    &prepared,
-                    prepared.program().entry,
-                    &[],
-                    &limits,
-                    if has_lists { Some(&policy) } else { None },
-                    &mut obs,
-                )
-            } else {
-                crate::execute_checked(&prepared, &limits)
-            };
+            let exec_res = crate::execute_checked(&prepared, &limits);
             match exec_res {
                 Ok(execution) => Ok((
                     execution.stdout,
@@ -1256,6 +1206,178 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
             }
         })();
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        (relative, elapsed_ms, result)
+    };
+
+    let outcomes: Vec<(String, f64, Result<(String, u64, u64), (CliError, u64, u64)>)> =
+        if effective_jobs > 1 {
+            let indexed: Vec<(usize, &std::path::PathBuf)> = paths.iter().enumerate().collect();
+            let chunk_size = indexed.len().div_ceil(effective_jobs);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in indexed.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(index, path)| run_single_test(*index, path))
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut merged = Vec::with_capacity(paths.len());
+                for handle in handles {
+                    merged.extend(handle.join().expect("test worker panicked"));
+                }
+                merged
+            })
+        } else if !show_coverage {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(index, path)| run_single_test(index, path))
+                .collect()
+        } else {
+            let mut seq_outcomes = Vec::with_capacity(paths.len());
+            for (index, path) in paths.iter().enumerate() {
+                let relative = path
+                    .strip_prefix(&root)
+                    .expect("validated test path")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let started = Instant::now();
+                let result: Result<(String, u64, u64), (CliError, u64, u64)> = (|| {
+                    let text = fs::read_to_string(path)
+                        .map_err(|error| (CliError::InvalidProject(error.to_string()), 0, 0))?;
+                    let mut files = base.clone();
+                    let source_name = format!("src/__qi_test_{index}.qi");
+                    if files.iter().any(|file| file.name == source_name) {
+                        return Err((
+                            CliError::InvalidProject(format!(
+                                "reserved test source identity `{source_name}` already exists"
+                            )),
+                            0,
+                            0,
+                        ));
+                    }
+                    files.push(QiSourceFile {
+                        name: source_name.clone(),
+                        text,
+                    });
+                    let mut loaded = project::register(files);
+                    let last = loaded.sources.len() - 1;
+                    let mut map = SourceMap::new();
+                    for (source_index, source) in loaded.sources.iter_mut().enumerate() {
+                        let diagnostic_name = if source_index == last {
+                            relative.clone()
+                        } else {
+                            source.file.name.clone()
+                        };
+                        source.source_id = map.add_source(diagnostic_name, source.file.text.clone());
+                    }
+                    loaded.map = map;
+                    let analyzed = crate::analyze_loaded_project(loaded).map_err(|e| (e, 0, 0))?;
+                    let prepared = artifact::prepare(&analyzed).map_err(|e| (e, 0, 0))?;
+                    let mut limits = crate::checked_limits();
+                    limits.execution.max_instructions = max_instructions.unwrap_or(1_000_000);
+                    limits.execution.deadline =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(5_000));
+                    let mut branch_sites = BTreeMap::new();
+                    for (fn_idx, func) in prepared.program().functions.iter().enumerate() {
+                        for (pc, instr) in func.instructions.iter().enumerate() {
+                            let span = instr.span();
+                            if let (Some(src), Some(pos)) = (
+                                analyzed.map.source(span.source_id()),
+                                analyzed.map.span_start(span),
+                            ) {
+                                let name = src.name();
+                                if name.starts_with("src/") && !name.starts_with("src/__qi_test_") {
+                                    coverage
+                                        .coverable_lines
+                                        .entry(name.to_owned())
+                                        .or_default()
+                                        .insert(pos.line);
+                                    match instr {
+                                        Instruction::JumpIfFalse { target, .. }
+                                            if *target != pc + 1 =>
+                                        {
+                                            let key = (
+                                                name.to_owned(),
+                                                pos.line,
+                                                pos.column,
+                                                func.name.clone(),
+                                                pc,
+                                            );
+                                            coverage
+                                                .branches
+                                                .entry(key.clone())
+                                                .or_insert((false, false));
+                                            branch_sites
+                                                .insert((fn_idx, pc), (key, BranchKind::JumpIfFalse));
+                                        }
+                                        Instruction::TryOptionInt { .. }
+                                        | Instruction::TryResultInt { .. } => {
+                                            let key = (
+                                                name.to_owned(),
+                                                pos.line,
+                                                pos.column,
+                                                func.name.clone(),
+                                                pc,
+                                            );
+                                            coverage
+                                                .branches
+                                                .entry(key.clone())
+                                                .or_insert((false, false));
+                                            branch_sites
+                                                .insert((fn_idx, pc), (key, BranchKind::TryReturn));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let has_lists = prepared
+                        .program()
+                        .schema()
+                        .is_some_and(|schema| schema.list_type_count() > 0);
+                    let policy = ListPolicy {
+                        max_list_elements: 100_000,
+                        max_array_request_bytes: 67_108_864,
+                        checkpoint_batch_elements: 256,
+                    };
+                    let mut obs = CoverageObserver {
+                        map: &analyzed.map,
+                        acc: &mut coverage,
+                        branch_sites,
+                        pending_branch: None,
+                    };
+                    let exec_res = run_checked_function_with_observer(
+                        &prepared,
+                        prepared.program().entry,
+                        &[],
+                        &limits,
+                        if has_lists { Some(&policy) } else { None },
+                        &mut obs,
+                    );
+                    match exec_res {
+                        Ok(execution) => Ok((
+                            execution.stdout,
+                            execution.execution_usage.instructions,
+                            execution.value_usage.work,
+                        )),
+                        Err(error) => Err((
+                            crate::checked_error(&analyzed.map, &error),
+                            error.execution_usage.instructions,
+                            error.value_usage.work,
+                        )),
+                    }
+                })();
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                seq_outcomes.push((relative, elapsed_ms, result));
+            }
+            seq_outcomes
+        };
+
+    for (relative, elapsed_ms, result) in outcomes {
         total_elapsed_ms += elapsed_ms;
 
         match result {
@@ -1317,6 +1439,7 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
             "filter": filter,
             "passed": passed,
             "failed": failed,
+            "jobs": effective_jobs,
             "total_instructions": total_instructions,
             "total_elapsed_ms": (total_elapsed_ms * 100.0).round() / 100.0,
             "tests": json_cases,
@@ -1467,6 +1590,12 @@ pub(crate) fn explain(code: &str) -> Result<String, CliError> {
         "QI4402" => "Generic type arguments have the wrong count or cannot be inferred. Provide compatible explicit arguments.",
         "QI4403" => "Generic instantiation exceeded the compiler's work, depth or instance limit.",
         "QI4410" => "A local closure escaped its supported scope or its binding was changed. Keep it local and immutable.",
+        "QI4601" => "A `@repr(c)` POD struct layout constraint was violated (unsupported field type, generic type parameter, or `size = N` mismatch).",
+        "QI4701" => "An `impl Interface for Type` block is missing a required interface method or defines a method not declared in the interface.",
+        "QI4702" => "An interface method declaration or implementation has a mismatched `self`, parameter, or return type signature.",
+        "QI4703" => "An `impl` or `interface` declaration targets an unknown/generic type, duplicates an existing implementation, or uses unsupported generic method parameters.",
+        "QI4704" => "A concrete value passed to `Interface::from(...)` does not implement that interface.",
+        "QI4705" => "A dot-method call on a concrete value matches multiple implemented interfaces; disambiguate with `Interface::from(value).method(...)`.",
         _ => return Err(CliError::Usage(format!("no explanation is registered for `{code}`"))),
     };
     Ok(format!(

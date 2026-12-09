@@ -30,6 +30,7 @@ struct ReplayConfig {
     json_output: bool,
     max_instructions: u64,
     timeout_ms: u64,
+    jobs: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +65,7 @@ fn parse_args(args: &[String]) -> Result<ReplayConfig, CliError> {
     let mut json_output = false;
     let mut max_instructions: u64 = 1_000_000;
     let mut timeout_ms: u64 = 1_000;
+    let mut jobs: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -93,12 +95,20 @@ fn parse_args(args: &[String]) -> Result<ReplayConfig, CliError> {
                     .parse::<u64>()
                     .map_err(|_| usage_error(format!("invalid --timeout-ms value `{raw}`")))?;
             }
+            "--jobs" | "-j" => {
+                let raw = next_val(&mut i, flag)?;
+                jobs = Some(crate::parse_jobs_value(&raw, "--jobs")?);
+            }
             "--record" => record = true,
             "--json" => json_output = true,
             other => {
-                return Err(usage_error(format!(
-                    "unknown `qi replay` flag `{other}`"
-                )))
+                if let Some(raw) = other.strip_prefix("--jobs=") {
+                    jobs = Some(crate::parse_jobs_value(raw, "--jobs")?);
+                } else {
+                    return Err(usage_error(format!(
+                        "unknown `qi replay` flag `{other}`"
+                    )));
+                }
             }
         }
         i += 1;
@@ -145,6 +155,7 @@ fn parse_args(args: &[String]) -> Result<ReplayConfig, CliError> {
         json_output,
         max_instructions,
         timeout_ms,
+        jobs,
     })
 }
 
@@ -434,57 +445,72 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     };
 
     let service_limits = ServiceLimits::default();
-    let mut bound_cache: HashMap<String, BoundFunction> = HashMap::new();
-
-    let mut matched_count: usize = 0;
-    let mut changed_count: usize = 0;
-    let mut error_count: usize = 0;
-    let mut recorded_count: usize = 0;
-
-    let mut instructions_vec: Vec<u64> = Vec::with_capacity(rows.len());
-    let mut latencies_us: Vec<u64> = Vec::with_capacity(rows.len());
-    let mut case_reports: Vec<Value> = Vec::with_capacity(rows.len());
-    let mut recorded_lines: Vec<Value> = if config.record {
-        Vec::with_capacity(rows.len())
+    let effective_jobs = if rows.is_empty() {
+        1
+    } else if let Some(requested) = config.jobs {
+        requested.min(rows.len()).max(1)
+    } else if rows.len() >= 128 {
+        (rows.len() / 64)
+            .min(crate::adaptive_parallelism())
+            .max(1)
     } else {
-        Vec::new()
+        1
     };
 
-    for row in &rows {
-        let fn_name = config
-            .function_override
-            .as_deref()
-            .or(row.function_name.as_deref())
-            .unwrap_or("main");
+    struct RowExecution {
+        fn_name: String,
+        actual_outcome: String,
+        actual_value: Option<Value>,
+        actual_stdout: Option<String>,
+        actual_code: Option<String>,
+        error_msg: Option<String>,
+        usage_json: Value,
+        instrs: u64,
+        elapsed_us: u64,
+    }
 
-        let bound = match bound_cache.get(fn_name) {
-            Some(b) => Ok(b.clone()),
-            None => match program.bind_any(fn_name) {
-                Ok(b) => {
-                    bound_cache.insert(fn_name.to_owned(), b.clone());
-                    Ok(b)
-                }
+    let eval_chunk = |chunk: &[DatasetRow]| -> Vec<RowExecution> {
+        let mut bound_cache: HashMap<String, BoundFunction> = HashMap::new();
+        let mut out = Vec::with_capacity(chunk.len());
+        for row in chunk {
+            let fn_name = config
+                .function_override
+                .as_deref()
+                .or(row.function_name.as_deref())
+                .unwrap_or("main");
+            let bound = match bound_cache.get(fn_name) {
+                Some(b) => Ok(b.clone()),
+                None => match program.bind_any(fn_name) {
+                    Ok(b) => {
+                        bound_cache.insert(fn_name.to_owned(), b.clone());
+                        Ok(b)
+                    }
+                    Err(err) => Err(err),
+                },
+            };
+            let limits = make_limits(config.max_instructions, config.timeout_ms);
+            let case_start = Instant::now();
+            let exec_res = match bound {
+                Ok(b) => program.invoke_json_value(
+                    &b,
+                    &row.args,
+                    &limits,
+                    &service_limits,
+                    case_start,
+                    OperationUsage::default(),
+                ),
                 Err(err) => Err(err),
-            },
-        };
-
-        let limits = make_limits(config.max_instructions, config.timeout_ms);
-        let case_start = Instant::now();
-        let exec_res = match bound {
-            Ok(b) => program.invoke_json_value(
-                &b,
-                &row.args,
-                &limits,
-                &service_limits,
-                case_start,
-                OperationUsage::default(),
-            ),
-            Err(err) => Err(err),
-        };
-        let elapsed_us = case_start.elapsed().as_micros() as u64;
-
-        let (actual_outcome, actual_value, actual_stdout, actual_code, error_msg, usage_json, instrs) =
-            match &exec_res {
+            };
+            let elapsed_us = case_start.elapsed().as_micros() as u64;
+            let (
+                actual_outcome,
+                actual_value,
+                actual_stdout,
+                actual_code,
+                error_msg,
+                usage_json,
+                instrs,
+            ) = match &exec_res {
                 Ok(inv) => {
                     let instrs = inv
                         .usage
@@ -518,6 +544,64 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                     )
                 }
             };
+            out.push(RowExecution {
+                fn_name: fn_name.to_owned(),
+                actual_outcome,
+                actual_value,
+                actual_stdout,
+                actual_code,
+                error_msg,
+                usage_json,
+                instrs,
+                elapsed_us,
+            });
+        }
+        out
+    };
+
+    let executions: Vec<RowExecution> = if effective_jobs <= 1 {
+        eval_chunk(&rows)
+    } else {
+        let chunk_size = rows.len().div_ceil(effective_jobs);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in rows.chunks(chunk_size) {
+                handles.push(scope.spawn(move || eval_chunk(chunk)));
+            }
+            let mut merged = Vec::with_capacity(rows.len());
+            for handle in handles {
+                merged.extend(handle.join().expect("replay worker panicked"));
+            }
+            merged
+        })
+    };
+
+    let mut matched_count: usize = 0;
+    let mut changed_count: usize = 0;
+    let mut error_count: usize = 0;
+    let mut recorded_count: usize = 0;
+
+    let mut instructions_vec: Vec<u64> = Vec::with_capacity(rows.len());
+    let mut latencies_us: Vec<u64> = Vec::with_capacity(rows.len());
+    let mut case_reports: Vec<Value> = Vec::with_capacity(rows.len());
+    let mut recorded_lines: Vec<Value> = if config.record {
+        Vec::with_capacity(rows.len())
+    } else {
+        Vec::new()
+    };
+
+    for (row, exec) in rows.iter().zip(executions) {
+        let RowExecution {
+            fn_name,
+            actual_outcome,
+            actual_value,
+            actual_stdout,
+            actual_code,
+            error_msg,
+            usage_json,
+            instrs,
+            elapsed_us,
+        } = exec;
 
         instructions_vec.push(instrs);
         latencies_us.push(elapsed_us);
@@ -710,6 +794,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             "golden": config.golden_path.as_ref().map(|p| p.display().to_string()),
             "summary": {
                 "total": rows.len(),
+                "jobs": effective_jobs,
                 "matched": matched_count,
                 "changed": changed_count,
                 "errors": error_count,

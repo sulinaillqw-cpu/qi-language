@@ -39,6 +39,8 @@ mod modules;
 mod navigation;
 #[path = "operators.rs"]
 mod operators;
+#[path = "traits.rs"]
+mod traits;
 pub(crate) use navigation::DefinitionIndex;
 pub use navigation::{SourceBindingType, SourceDefinition, SourceImportAlias, SourceNavigation};
 
@@ -85,6 +87,8 @@ struct Analyzer<'u, 'o> {
     type_names: HashMap<String, u32>,
     /// All parsed units, in CLI-provided (sorted path) order.
     units: &'u [SourceUnit],
+    /// Lowered interface & method dispatch metadata.
+    traits: &'u traits::TraitRegistry,
     /// One signature per global function, aligned with `all_decls`.
     signatures: Vec<FnSig>,
     /// Global declaration order: (unit index, function index in unit).
@@ -180,9 +184,13 @@ fn analyze_units_profile(
     let normalized =
         modules::resolve_units(units, observe, definitions).map_err(|error| vec![error])?;
     let units = normalized.as_deref().unwrap_or(units);
-    let specialized = generics::specialize_units(units, observe).map_err(|error| vec![error])?;
+    let (lowered_traits, trait_registry) =
+        traits::lower_units(units, observe).map_err(|error| vec![error])?;
+    let units = lowered_traits.as_deref().unwrap_or(units);
+    let specialized =
+        generics::specialize_units(units, &trait_registry, observe).map_err(|error| vec![error])?;
     let units = specialized.as_deref().unwrap_or(units);
-    match Analyzer::new(units, application, observe, definitions)
+    match Analyzer::new(units, &trait_registry, application, observe, definitions)
         .and_then(|analyzer| analyzer.run())
     {
         Ok(program) => Ok(program),
@@ -215,6 +223,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
 
     fn new(
         units: &'u [SourceUnit],
+        traits: &'u traits::TraitRegistry,
         application: bool,
         observe: Option<&'o dyn Fn(u64) -> bool>,
         definitions: Option<&'o DefinitionIndex>,
@@ -284,6 +293,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             schema,
             type_names,
             units,
+            traits,
             signatures,
             decl_order,
             by_name,
@@ -385,6 +395,50 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
             None => TypedProgram::new(FunctionId::new(entry as u32), modules, functions),
         })
+    }
+
+    /// Coerces a concrete nominal value `T` into an interface vtable `I`
+    /// whenever `impl I for T` is registered; otherwise returns `value` unchanged.
+    pub(super) fn coerce_to_expected(
+        &mut self,
+        value: TypedExpr,
+        expected: &Type,
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        if value.ty == *expected || self.traits.iface_boxers.is_empty() {
+            return Ok(value);
+        }
+        let (Type::Named(exp_id), Type::Named(val_id)) = (expected, &value.ty) else {
+            return Ok(value);
+        };
+        let Some(schema) = self.schema.as_ref() else {
+            return Ok(value);
+        };
+        let (Ok(exp_decl), Ok(val_decl)) = (schema.declaration(exp_id), schema.declaration(val_id))
+        else {
+            return Ok(value);
+        };
+        let Some(boxer_name) = self
+            .traits
+            .iface_boxers
+            .get(&(exp_decl.name.clone(), val_decl.name.clone()))
+            .cloned()
+        else {
+            return Ok(value);
+        };
+        let Some(&boxer_idx) = self.by_name.get(&boxer_name) else {
+            return Ok(value);
+        };
+        let ret_ty = match self.signatures[boxer_idx].declared_return.clone() {
+            Some(declared) => declared,
+            None => self.ensure_typed(boxer_idx)?,
+        };
+        Ok(TypedExpr::call_with_type(
+            span,
+            ret_ty,
+            CallTarget::Function(FunctionId::new(boxer_idx as u32)),
+            vec![value],
+        ))
     }
 
     fn decl_of(&self, index: usize) -> Option<&'u FnDecl> {
@@ -686,6 +740,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     }
                     (Some(expr), Some(expected)) => {
                         let typed = self.type_expr(context, expr)?;
+                        let typed = self.coerce_to_expected(typed, &expected, expr.span)?;
                         if typed.ty != expected {
                             return Err(SemanticError {
                                 code: "QI4102",
@@ -872,6 +927,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 };
                 self.record_binding(context, binding, *name_span);
                 let typed_value = self.type_expr(context, value)?;
+                let typed_value = self.coerce_to_expected(typed_value, &expected, value.span)?;
                 if typed_value.ty != expected {
                     return Err(SemanticError {
                         code: "QI4102",
@@ -979,6 +1035,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 }
             }
             let expected = member_type(member.ty, self.schema.as_ref().unwrap());
+            let typed = self.coerce_to_expected(typed, &expected, value.span)?;
             if typed.ty != expected {
                 return Err(semantic(
                     "QI4102",
@@ -1141,6 +1198,69 @@ impl<'u, 'o> Analyzer<'u, 'o> {
     ) -> Result<TypedExpr, SemanticError> {
         self.observe()?;
         let (id, declaration) = self.named_declaration(name, name_span)?;
+        // Support `Interface::from(concrete_val)` explicit boxing and `Type::static_fn(args)`.
+        if self.traits.interfaces.contains(&declaration.name) && variant == "from" {
+            let Some(args) = payloads else {
+                return Err(semantic(
+                    "QI4006",
+                    format!(
+                        "`{}::from` requires a concrete value argument in parentheses",
+                        traits::display_type_name(&declaration.name)
+                    ),
+                    variant_span,
+                ));
+            };
+            if args.len() != 1 {
+                return Err(semantic(
+                    "QI4006",
+                    format!(
+                        "`{}::from` takes 1 argument, found {}",
+                        traits::display_type_name(&declaration.name),
+                        args.len()
+                    ),
+                    span,
+                ));
+            }
+            let typed_val = self.type_expr(context, &args[0])?;
+            let target_iface = Type::Named(id.clone());
+            if typed_val.ty == target_iface {
+                return Ok(typed_val);
+            }
+            let coerced = self.coerce_to_expected(typed_val, &target_iface, args[0].span)?;
+            if coerced.ty != target_iface {
+                return Err(semantic(
+                    "QI4704",
+                    format!(
+                        "type {} does not implement interface `{}`",
+                        coerced.ty.name(),
+                        traits::display_type_name(&declaration.name)
+                    ),
+                    args[0].span,
+                ));
+            }
+            return Ok(coerced);
+        }
+        let is_enum_variant = matches!(&declaration.kind, RawDeclKind::Enum(vs) if vs.iter().any(|v| v.name == variant));
+        if !is_enum_variant {
+            if let Some(mangled) = self
+                .traits
+                .static_methods
+                .get(&(declaration.name.clone(), variant.to_owned()))
+                .cloned()
+            {
+                let Some(args) = payloads else {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "associated function `{}::{variant}` requires parentheses `(...)`",
+                            traits::display_type_name(&declaration.name)
+                        ),
+                        variant_span,
+                    ));
+                };
+                return self.type_call(context, &mangled, variant_span, args, span);
+            }
+        }
         let RawDeclKind::Enum(variants) = declaration.kind else {
             return Err(semantic(
                 "QI4102",
@@ -1177,6 +1297,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 self.spill_earlier_exprs(context, before, &mut typed_payloads);
             }
             let expected = member_type(*raw, self.schema.as_ref().unwrap());
+            let typed = self.coerce_to_expected(typed, &expected, value.span)?;
             if typed.ty != expected {
                 return Err(semantic(
                     "QI4102",
@@ -2665,6 +2786,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             if context.pending_stmts.len() > before {
                 self.spill_earlier_expr(context, before, &mut acc);
             }
+            let typed_elem = self.coerce_to_expected(typed_elem, &expected_elem, elem.span)?;
             if typed_elem.ty != expected_elem {
                 return Err(semantic(
                     "QI4102",
@@ -3775,6 +3897,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             if context.pending_stmts.len() > before {
                 self.spill_earlier_exprs(context, before, &mut typed_args);
             }
+            let typed = self.coerce_to_expected(typed, &sig.params[position], arg.span)?;
             if typed.ty != sig.params[position] {
                 return Err(SemanticError {
                     code: "QI4102",
@@ -3915,8 +4038,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     }
                 } else {
                     let item = self.type_expr(context, &args[2])?;
-                    let schema = self.schema.as_ref().unwrap();
-                    let element = list_element_type(schema.list_element(&ty).unwrap(), schema);
+                    let element = {
+                        let schema = self.schema.as_ref().unwrap();
+                        list_element_type(schema.list_element(&ty).unwrap(), schema)
+                    };
+                    let item = self.coerce_to_expected(item, &element, args[2].span)?;
                     if item.ty != element {
                         return Err(semantic(
                             "QI4102",
@@ -3935,8 +4061,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
             _ => {
                 let item = self.type_expr(context, &args[1])?;
-                let schema = self.schema.as_ref().unwrap();
-                let element = list_element_type(schema.list_element(&ty).unwrap(), schema);
+                let element = {
+                    let schema = self.schema.as_ref().unwrap();
+                    list_element_type(schema.list_element(&ty).unwrap(), schema)
+                };
+                let item = self.coerce_to_expected(item, &element, args[1].span)?;
                 if item.ty != element {
                     return Err(semantic(
                         "QI4102",

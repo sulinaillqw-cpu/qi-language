@@ -7,7 +7,10 @@
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    },
     time::{Duration, Instant},
 };
 
@@ -78,34 +81,62 @@ impl QiByteBuffer {
     }
 }
 
+const HANDLE_SHARD_BITS: u32 = 6;
+const HANDLE_SHARDS: usize = 1 << HANDLE_SHARD_BITS; // 64 cache-line-padded shards
+const HANDLE_SHARD_MASK: usize = HANDLE_SHARDS - 1;
+const MAX_SLOTS_PER_SHARD: usize = (u32::MAX as usize) >> HANDLE_SHARD_BITS;
+
 struct Slot<T> {
     generation: u32,
     value: Option<Arc<T>>,
     retired: bool,
 }
 
+#[repr(align(64))]
+struct HandleShard<T> {
+    slots: RwLock<Vec<Slot<T>>>,
+}
+
+impl<T> Default for HandleShard<T> {
+    fn default() -> Self {
+        Self {
+            slots: RwLock::new(Vec::new()),
+        }
+    }
+}
+
+/// 64-shard cache-line-padded concurrent handle table.
+///
+/// Read lookups (`get`) acquire only a shared read lock on a single shard,
+/// eliminating global mutex contention across 16–384+ server cores while
+/// preserving exact generation-checked stale-handle rejection.
 struct HandleTable<T> {
-    slots: Mutex<Vec<Slot<T>>>,
+    shards: Box<[HandleShard<T>; HANDLE_SHARDS]>,
+    next_shard: AtomicUsize,
+    live: AtomicU64,
 }
 
 impl<T> Default for HandleTable<T> {
     fn default() -> Self {
         Self {
-            slots: Mutex::new(Vec::new()),
+            shards: Box::new(std::array::from_fn(|_| HandleShard::default())),
+            next_shard: AtomicUsize::new(0),
+            live: AtomicU64::new(0),
         }
     }
 }
 
 impl<T> HandleTable<T> {
     fn insert(&self, item: Arc<T>) -> Result<i64, String> {
-        let mut slots = lock(&self.slots);
-        let index = match slots
+        let shard_idx = self.next_shard.fetch_add(1, Ordering::Relaxed) & HANDLE_SHARD_MASK;
+        let mut slots = write_lock(&self.shards[shard_idx].slots);
+        let local_index = match slots
             .iter()
             .position(|slot| !slot.retired && slot.value.is_none())
         {
             Some(index) => index,
             None => {
-                if slots.len() >= u32::MAX as usize {
+                if slots.len() >= MAX_SLOTS_PER_SHARD {
                     return Err("handle table exhausted".into());
                 }
                 slots.push(Slot {
@@ -116,25 +147,29 @@ impl<T> HandleTable<T> {
                 slots.len() - 1
             }
         };
-        slots[index].value = Some(item);
-        Ok(((slots[index].generation as i64) << 32) | (index as i64 + 1))
+        let generation = slots[local_index].generation;
+        slots[local_index].value = Some(item);
+        drop(slots);
+        self.live.fetch_add(1, Ordering::Release);
+        let encoded_index = ((local_index << HANDLE_SHARD_BITS) | shard_idx) as i64 + 1;
+        Ok(((generation as i64) << 32) | encoded_index)
     }
 
     fn get(&self, handle: i64) -> Result<Arc<T>, String> {
-        let (index, generation) = decode_handle(handle)?;
-        let slots = lock(&self.slots);
+        let (shard_idx, local_index, generation) = decode_handle(handle)?;
+        let slots = read_lock(&self.shards[shard_idx].slots);
         slots
-            .get(index)
+            .get(local_index)
             .filter(|slot| !slot.retired && slot.generation == generation)
             .and_then(|slot| slot.value.clone())
             .ok_or_else(|| "invalid or freed handle".to_owned())
     }
 
     fn remove(&self, handle: i64) -> Result<(), String> {
-        let (index, generation) = decode_handle(handle)?;
-        let mut slots = lock(&self.slots);
+        let (shard_idx, local_index, generation) = decode_handle(handle)?;
+        let mut slots = write_lock(&self.shards[shard_idx].slots);
         let slot = slots
-            .get_mut(index)
+            .get_mut(local_index)
             .filter(|slot| !slot.retired && slot.generation == generation && slot.value.is_some())
             .ok_or_else(|| "invalid or already freed handle".to_owned())?;
         let removed = slot.value.take();
@@ -144,29 +179,34 @@ impl<T> HandleTable<T> {
             slot.generation += 1;
         }
         drop(slots);
+        self.live.fetch_sub(1, Ordering::Release);
         drop(removed);
         Ok(())
     }
 
     fn live_count(&self) -> u64 {
-        let slots = lock(&self.slots);
-        slots.iter().filter(|slot| slot.value.is_some()).count() as u64
+        self.live.load(Ordering::Acquire)
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn decode_handle(handle: i64) -> Result<(usize, u32), String> {
-    let index = (handle as u64 & u32::MAX as u64) as u32;
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn decode_handle(handle: i64) -> Result<(usize, usize, u32), String> {
+    let encoded = (handle as u64 & u32::MAX as u64) as u32;
     let generation = (handle as u64 >> 32) as u32;
-    if handle <= 0 || index == 0 || generation == 0 {
+    if handle <= 0 || encoded == 0 || generation == 0 {
         return Err("invalid non-positive handle".into());
     }
-    Ok((index as usize - 1, generation))
+    let zero_based = (encoded - 1) as usize;
+    let shard_idx = zero_based & HANDLE_SHARD_MASK;
+    let local_index = zero_based >> HANDLE_SHARD_BITS;
+    Ok((shard_idx, local_index, generation))
 }
 
 struct BoundFunctionEntry {
@@ -2455,6 +2495,109 @@ fun main() {}
             assert_eq!(qi_runtime_function_free(fn_spin), 0);
             assert_eq!(qi_runtime_function_free(fn_guard), 0);
             assert_eq!(qi_runtime_program_free(prog), 0);
+            assert_eq!(qi_runtime_live_handle_count(), base_handles);
+        }
+    }
+
+    #[test]
+    fn high_core_32_thread_sharded_handles_and_striped_counters_exact_sum() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let base_handles = qi_runtime_live_handle_count();
+
+        let src = r#"
+@repr(c)
+struct Particle {
+    id: Int
+    energy: Int
+}
+
+fun step(p: Particle) -> Particle {
+    return Particle(id: p.id + 1, energy: p.energy + 7)
+}
+
+fun main() {}
+"#;
+
+        unsafe {
+            let reg = qi_runtime_registry_create();
+            let dep = serde_json::to_vec(&json!({
+                "mode": "sources",
+                "tenant_id": "t-scale",
+                "rule_version": "v1",
+                "source": src,
+                "include_std": "none"
+            }))
+            .unwrap();
+            assert_eq!(
+                take_json(qi_runtime_registry_deploy(reg, dep.as_ptr(), dep.len()))["ok"],
+                true
+            );
+
+            let threads = 32usize;
+            let iters_per_thread = 128usize;
+            std::thread::scope(|scope| {
+                for t in 0..threads {
+                    scope.spawn(move || {
+                        for k in 0..iters_per_thread {
+                            let mut in_buf = [0u8; 16];
+                            let id = (t * 1000 + k) as i64;
+                            let energy = 100_i64;
+                            in_buf[0..8].copy_from_slice(&id.to_le_bytes());
+                            in_buf[8..16].copy_from_slice(&energy.to_le_bytes());
+                            let mut out_buf = [0u8; 16];
+                            let mut out_len = 0usize;
+                            let status = qi_runtime_registry_invoke_pod(
+                                reg,
+                                b"t-scale".as_ptr(),
+                                7,
+                                b"step".as_ptr(),
+                                4,
+                                in_buf.as_ptr(),
+                                in_buf.len(),
+                                out_buf.as_mut_ptr(),
+                                out_buf.len(),
+                                &mut out_len,
+                                100_000,
+                                1_000,
+                                0,
+                            );
+                            assert_eq!(status, QI_POD_OK);
+                            assert_eq!(out_len, 16);
+                            let out_id = i64::from_le_bytes(out_buf[0..8].try_into().unwrap());
+                            let out_energy = i64::from_le_bytes(out_buf[8..16].try_into().unwrap());
+                            assert_eq!(out_id, id + 1);
+                            assert_eq!(out_energy, 107);
+                        }
+                    });
+                }
+            });
+
+            // Verify exact 64-stripe counter summation across all 32 worker threads.
+            let expected_total = (threads * iters_per_thread) as u64;
+            let metrics_json = take_json(qi_runtime_registry_metrics(reg));
+            let metrics = metrics_json["prometheus"].as_str().unwrap_or("");
+            assert!(
+                metrics.contains(&format!(
+                    "qi_rule_calls_total{{tenant=\"t-scale\",outcome=\"ok\"}} {expected_total}"
+                )),
+                "striped counter mismatch in Prometheus output:\n{metrics_json}"
+            );
+
+            // Also verify 64-shard handle insert/remove across 32 threads leaks 0 handles.
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        for _ in 0..16 {
+                            let tok = qi_runtime_cancel_token_create();
+                            assert!(tok > 0);
+                            assert_eq!(qi_runtime_cancel_token_cancel(tok), 0);
+                            assert_eq!(qi_runtime_cancel_token_free(tok), 0);
+                        }
+                    });
+                }
+            });
+
+            assert_eq!(qi_runtime_registry_free(reg), 0);
             assert_eq!(qi_runtime_live_handle_count(), base_handles);
         }
     }

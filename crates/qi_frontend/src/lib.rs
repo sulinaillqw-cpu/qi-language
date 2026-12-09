@@ -309,7 +309,17 @@ fn analyze_profile_indexed(
         return Err(diagnostics);
     }
 
-    let source_function_count = units.iter().map(|unit| unit.functions.len()).sum();
+    let source_function_count = units
+        .iter()
+        .map(|unit| {
+            unit.functions.len()
+                + unit
+                    .impls
+                    .iter()
+                    .map(|imp| imp.methods.len())
+                    .sum::<usize>()
+        })
+        .sum();
     // Frontend stage 3: semantic analysis and typed-IR construction.
     let result = if application {
         sema::analyze_application_units_observed(&units, observe)

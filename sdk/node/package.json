@@ -1,6 +1,6 @@
 {
   "name": "@qi-lang/runtime",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Deterministic sandboxed Qi business rule & AI guardrail engine for Node.js and TypeScript (zero-dependency N-API native addon)",
   "type": "module",
   "main": "./index.mjs",

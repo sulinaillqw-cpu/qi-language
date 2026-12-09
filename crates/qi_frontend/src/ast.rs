@@ -23,6 +23,10 @@ pub struct SourceUnit {
     pub functions: Vec<FnDecl>,
     /// Nominal type declarations, in source order.
     pub types: Vec<TypeDecl>,
+    /// Interface declarations (`interface Name { ... }`), in source order.
+    pub interfaces: Vec<InterfaceDecl>,
+    /// Inherent and interface implementation blocks (`impl ... { ... }`), in source order.
+    pub impls: Vec<ImplDecl>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +81,45 @@ pub struct VariantDecl {
     pub name: String,
     pub span: Span,
     pub payloads: Vec<TypeName>,
+}
+
+/// One method signature inside an `interface` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceMethodDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub span: Span,
+    pub has_self: bool,
+    pub params: Vec<Param>,
+    pub declared_return: Option<TypeName>,
+}
+
+/// Runtime-polymorphic interface declaration (`interface Name { fun m(self, ...) -> Ret }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub span: Span,
+    pub methods: Vec<InterfaceMethodDecl>,
+    pub is_private: bool,
+}
+
+/// One method inside an `impl` block (either instance method with `self` or static method).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplMethodDecl {
+    pub has_self: bool,
+    pub self_span: Option<Span>,
+    pub decl: FnDecl,
+}
+
+/// Inherent (`impl Type { ... }`) or interface (`impl Iface for Type { ... }`) implementation block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplDecl {
+    pub span: Span,
+    pub interface_name: Option<(String, Span)>,
+    pub target_name: String,
+    pub target_span: Span,
+    pub methods: Vec<ImplMethodDecl>,
 }
 
 /// One top-level `fun` declaration.

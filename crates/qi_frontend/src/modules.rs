@@ -88,6 +88,11 @@ fn resolve_namespaces(
                     .iter()
                     .map(|decl| (&decl.name, decl.name_span, true, decl.is_private)),
             )
+            .chain(
+                unit.interfaces
+                    .iter()
+                    .map(|decl| (&decl.name, decl.name_span, true, decl.is_private)),
+            )
         {
             observe_semantic(observe, span)?;
             if is_reserved_name(short) || is_scalar_type_name(short) {
@@ -222,6 +227,39 @@ fn resolve_namespaces(
                 }
             }
         }
+        for iface in &mut unit.interfaces {
+            resolver.set_type_parameters(&[]);
+            iface.name = namespace.symbols[&iface.name].canonical.clone();
+            for method in &mut iface.methods {
+                for parameter in &mut method.params {
+                    resolver.ty(&mut parameter.ty)?;
+                }
+                if let Some(ty) = &mut method.declared_return {
+                    resolver.ty(ty)?;
+                }
+            }
+        }
+        for imp in &mut unit.impls {
+            if let Some((iface_name, iface_span)) = &mut imp.interface_name {
+                resolver.name(iface_name, *iface_span, true)?;
+            }
+            resolver.name(&mut imp.target_name, imp.target_span, true)?;
+            for method in &mut imp.methods {
+                resolver.local_names.borrow_mut().clear();
+                resolver.set_type_parameters(&method.decl.type_params);
+                for parameter in &mut method.decl.params {
+                    resolver.ty(&mut parameter.ty)?;
+                    resolver
+                        .local_names
+                        .borrow_mut()
+                        .insert(parameter.name.clone());
+                }
+                if let Some(ty) = &mut method.decl.declared_return {
+                    resolver.ty(ty)?;
+                }
+                resolver.block(&mut method.decl.body, 0)?;
+            }
+        }
         for function in &mut unit.functions {
             resolver.local_names.borrow_mut().clear();
             resolver.set_type_parameters(&function.type_params);
@@ -315,6 +353,8 @@ fn unit_span(unit: &SourceUnit) -> Span {
         .or_else(|| unit.imports.first().map(|import| import.span))
         .or_else(|| unit.functions.first().map(|function| function.name_span))
         .or_else(|| unit.types.first().map(|declaration| declaration.name_span))
+        .or_else(|| unit.interfaces.first().map(|iface| iface.name_span))
+        .or_else(|| unit.impls.first().map(|imp| imp.span))
         .unwrap_or_else(control_span)
 }
 
@@ -712,7 +752,11 @@ impl Resolver<'_> {
                 callee_span,
                 args,
             } => {
-                self.name(callee, *callee_span, false)?;
+                let root = callee.split('.').next().unwrap_or(callee);
+                let is_local_method_or_callable = self.local_names.borrow().contains(root);
+                if !is_local_method_or_callable {
+                    self.name(callee, *callee_span, false)?;
+                }
                 for argument in args {
                     self.expression(argument, depth + 1)?;
                 }

@@ -725,7 +725,12 @@ fn process_exit_before_during_and_after_transaction_recovers_whole_snapshots() {
         let directory = Directory::new();
         drop(Store::open(directory.database(), &empty(), &OperationLimits::default()).unwrap());
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "interruption_child", "--ignored", "--nocapture"])
+            .args([
+                "--exact",
+                "suite::persistence_sessions::interruption_child",
+                "--ignored",
+                "--nocapture",
+            ])
             .env("QI_INSPECTION_CRASH_DB", directory.database())
             .env("QI_INSPECTION_CRASH_POINT", format!("{point:?}"))
             .status()

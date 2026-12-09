@@ -964,6 +964,8 @@ fn incomplete_context(
             lexer::TokenKind::KwFun
                 | lexer::TokenKind::KwStruct
                 | lexer::TokenKind::KwEnum
+                | lexer::TokenKind::KwInterface
+                | lexer::TokenKind::KwImpl
                 | lexer::TokenKind::Eof
         )
     })?;
@@ -2307,6 +2309,8 @@ fn compute_semantic_tokens(text: &str) -> Vec<u32> {
             | TokenKind::KwImport
             | TokenKind::KwStruct
             | TokenKind::KwEnum
+            | TokenKind::KwInterface
+            | TokenKind::KwImpl
             | TokenKind::KwMatch
             | TokenKind::KwLet
             | TokenKind::KwReturn
