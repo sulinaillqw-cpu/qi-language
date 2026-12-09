@@ -147,7 +147,7 @@ func TestMultiTenantSignedShadowPromoteAndAutoRollback(t *testing.T) {
 
 	// Zero-JSON QI_BIN_ABI_V1 & QI_JIN_POD_ABI_V1 over Go cgo
 	binSrc := "@repr(c, size = 16)\nstruct Pair {\n    a: Int\n    b: Int\n}\nfun sum_pair(p: Pair) -> Int { return p.a + p.b }\nfun greet(name: String) -> String { return \"hi:\" + name }\nfun main() {}\n"
-	if _, err := reg.Deploy("t-bin", "v1", binSrc, "none"); err != nil {
+	if _, err := reg.DeploySources("t-bin", "v1", binSrc, "none", "active"); err != nil {
 		t.Fatalf("deploy t-bin failed: %v", err)
 	}
 	gotGreet, err := reg.InvokeBin("t-bin", "greet", []any{"go"}, 100000, 1000, nil)
