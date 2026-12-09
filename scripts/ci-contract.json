@@ -122,40 +122,8 @@
           "minimum_passed": 6
         },
         {
-          "name": "test:aggregate_cli",
-          "minimum_passed": 4
-        },
-        {
-          "name": "test:cli_regressions",
-          "minimum_passed": 33
-        },
-        {
-          "name": "test:dap_cli",
-          "minimum_passed": 4
-        },
-        {
-          "name": "test:dependency_cli",
-          "minimum_passed": 9
-        },
-        {
-          "name": "test:remote_dependency_cli",
-          "minimum_passed": 17
-        },
-        {
-          "name": "test:function_values_cli",
-          "minimum_passed": 14
-        },
-        {
-          "name": "test:list_cli",
-          "minimum_passed": 6
-        },
-        {
-          "name": "test:lsp_cli",
-          "minimum_passed": 19
-        },
-        {
-          "name": "test:toolchain_cli",
-          "minimum_passed": 17
+          "name": "test:cli_suite",
+          "minimum_passed": 160
         },
         {
           "name": "test:release_compatibility",
@@ -173,52 +141,8 @@
           "minimum_passed": 0
         },
         {
-          "name": "test:aggregate_frontend",
-          "minimum_passed": 7
-        },
-        {
-          "name": "test:application_control",
-          "minimum_passed": 9
-        },
-        {
-          "name": "test:application_extensions",
-          "minimum_passed": 3
-        },
-        {
-          "name": "test:bulk_lists",
-          "minimum_passed": 2
-        },
-        {
-          "name": "test:float_frontend",
-          "minimum_passed": 3
-        },
-        {
-          "name": "test:function_values",
-          "minimum_passed": 11
-        },
-        {
-          "name": "test:generics",
-          "minimum_passed": 9
-        },
-        {
-          "name": "test:navigation",
-          "minimum_passed": 6
-        },
-        {
-          "name": "test:list_frontend",
-          "minimum_passed": 14
-        },
-        {
-          "name": "test:modules",
-          "minimum_passed": 10
-        },
-        {
-          "name": "test:operators",
-          "minimum_passed": 5
-        },
-        {
-          "name": "test:regressions",
-          "minimum_passed": 26
+          "name": "test:frontend_suite",
+          "minimum_passed": 120
         },
         {
           "name": "doc",
@@ -236,16 +160,8 @@
           "minimum_passed": 0
         },
         {
-          "name": "test:application_services",
-          "minimum_passed": 3
-        },
-        {
-          "name": "test:http",
-          "minimum_passed": 3
-        },
-        {
-          "name": "test:sdk",
-          "minimum_passed": 11
+          "name": "test:sdk_suite",
+          "minimum_passed": 28
         },
         {
           "name": "doc",
@@ -254,10 +170,6 @@
         {
           "name": "test:release_consumer_v0",
           "minimum_passed": 1
-        },
-        {
-          "name": "test:execution_control_boundaries",
-          "minimum_passed": 3
         }
       ],
       "ignored": []
@@ -283,32 +195,8 @@
           "minimum_passed": 11
         },
         {
-          "name": "test:delete_operations",
-          "minimum_passed": 8
-        },
-        {
-          "name": "test:engine_roundtrip",
-          "minimum_passed": 18
-        },
-        {
-          "name": "test:persistence_sessions",
-          "minimum_passed": 14
-        },
-        {
-          "name": "test:product_fixtures",
-          "minimum_passed": 2
-        },
-        {
-          "name": "test:protocol",
-          "minimum_passed": 4
-        },
-        {
-          "name": "test:upgrade_v1",
-          "minimum_passed": 2
-        },
-        {
-          "name": "test:capacity_profile",
-          "minimum_passed": 1
+          "name": "test:inspection_suite",
+          "minimum_passed": 51
         },
         {
           "name": "doc",
@@ -317,13 +205,13 @@
       ],
       "ignored": [
         {
-          "target": "test:engine_roundtrip",
-          "name": "capacity_resource_profiles",
+          "target": "test:inspection_suite",
+          "name": "suite::engine_roundtrip::capacity_resource_profiles",
           "reason": "explicit P0 capacity measurement, prints per-stage resource counters"
         },
         {
-          "target": "test:persistence_sessions",
-          "name": "interruption_child",
+          "target": "test:inspection_suite",
+          "name": "suite::persistence_sessions::interruption_child",
           "reason": "child process for actual interrupted database recovery"
         },
         {
