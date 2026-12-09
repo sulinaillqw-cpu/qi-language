@@ -16,7 +16,10 @@ use serde_json::Value;
 
 use crate::{
     limits::{OperationLimits, OperationUsage},
-    program::{usage_to_json, HostError, MeasuredInvocation, Program, SourceLocation, StageTimingsUs},
+    program::{
+        usage_to_json, HostError, MeasuredInvocation, MeasuredPodInvocation, Program,
+        SourceLocation, StageTimingsUs,
+    },
     services::ServiceLimits,
     stdlib::StdAttachmentMode,
 };
@@ -838,6 +841,48 @@ impl MultiTenantRuleRegistry {
                     error,
                     audit,
                 }))
+            }
+        }
+    }
+
+    /// Zero-JSON multi-tenant binary POD invocation (`QI_JIN_POD_ABI_V1`).
+    ///
+    /// Executes against the tenant's active atomic snapshot with full cooperative
+    /// limits, counters, and health auto-rollback without JSON serialization.
+    pub fn invoke_pod(
+        &self,
+        tenant_id: &str,
+        function_name: &str,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        limits: &OperationLimits,
+    ) -> Result<Result<MeasuredPodInvocation, HostError>, RegistryError> {
+        let (slot, _shadow_pair, counters) = self.tenant_slots_and_counters(tenant_id)?;
+        let bound = match slot.program.bind_any(function_name) {
+            Ok(bound) => bound,
+            Err(error) => {
+                let _ = self.record_failure(&slot, &counters, function_name, &error);
+                return Ok(Err(error));
+            }
+        };
+        match slot.program.invoke_pod(&bound, in_bytes, out_buf, limits) {
+            Ok(inv) => {
+                slot.consecutive_failures.store(0, Ordering::Relaxed);
+                counters.calls_total.fetch_add(1, Ordering::Relaxed);
+                counters.calls_ok.fetch_add(1, Ordering::Relaxed);
+                if let Some(exec) = inv.usage.execution {
+                    counters
+                        .instructions_total
+                        .fetch_add(exec.instructions, Ordering::Relaxed);
+                }
+                counters
+                    .duration_us_total
+                    .fetch_add(inv.timings.total_us, Ordering::Relaxed);
+                Ok(Ok(inv))
+            }
+            Err(error) => {
+                let _ = self.record_failure(&slot, &counters, function_name, &error);
+                Ok(Err(error))
             }
         }
     }

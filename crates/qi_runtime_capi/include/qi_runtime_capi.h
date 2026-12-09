@@ -171,6 +171,79 @@ QiByteBuffer qi_runtime_sign_rule(
 /** Releases a `QiByteBuffer` returned by this library. Safe on empty buffers. */
 void qi_runtime_buffer_free(QiByteBuffer buffer);
 
+/* ---------- Zero-JSON Binary POD C ABI (`QI_JIN_POD_ABI_V1`) ---------- */
+
+#define QI_POD_OK 0
+#define QI_POD_ERR_INVALID_HANDLE 1
+#define QI_POD_ERR_LAYOUT_MISMATCH 2
+#define QI_POD_ERR_INVALID_VALUE 3
+#define QI_POD_ERR_LIMIT_EXCEEDED 4
+#define QI_POD_ERR_CANCELLED 5
+#define QI_POD_ERR_RUNTIME 6
+
+/**
+ * Queries the exact little-endian C99 `#[repr(C)]` input and output byte sizes
+ * for a bound POD-compatible Qi function. Returns `QI_POD_OK` (0) on success.
+ */
+int32_t qi_runtime_function_pod_layout(
+    int64_t fn_handle,
+    size_t *out_in_bytes,
+    size_t *out_out_bytes
+);
+
+/**
+ * Zero-JSON, zero-hex binary POD invocation.
+ * Reads fixed-layout C99 bytes from `in_ptr[0..in_len]`, runs under cooperative
+ * limits (`max_instructions`, `timeout_ms`, `cancel_handle`), and writes the
+ * return POD bytes directly into caller-provided `out_ptr[0..out_cap]`.
+ * Zero heap allocation on output. Returns `QI_POD_OK` (0) on success.
+ */
+int32_t qi_runtime_invoke_pod(
+    int64_t fn_handle,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len_written,
+    uint64_t max_instructions,
+    uint64_t timeout_ms,
+    int64_t cancel_handle
+);
+
+/**
+ * Multi-tenant registry variant of `qi_runtime_invoke_pod` with atomic hot-swap
+ * draining, Prometheus metrics, and health auto-rollback without JSON overhead.
+ */
+int32_t qi_runtime_registry_invoke_pod(
+    int64_t registry_handle,
+    const uint8_t *tenant_ptr,
+    size_t tenant_len,
+    const uint8_t *fn_name_ptr,
+    size_t fn_name_len,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len_written,
+    uint64_t max_instructions,
+    uint64_t timeout_ms,
+    int64_t cancel_handle
+);
+
+/**
+ * Standard C ABI signature for Jin-exported native operator kernels invoked
+ * across Qi's `JinBinaryBridge`.
+ */
+typedef int32_t (*JinKernelExecV1)(
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len_written,
+    const volatile uint8_t *cancel_flag,
+    uint64_t deadline_unix_ms
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -290,6 +290,13 @@ impl<'t> Parser<'t, '_> {
             if self.at_end() {
                 break;
             }
+            let repr_attr = if matches!(self.peek_kind(), Some(TokenKind::At)) {
+                let attr = self.parse_repr_attr()?;
+                self.skip_newlines()?;
+                Some(attr)
+            } else {
+                None
+            };
             let (vis_span, is_private) = match self.peek_kind() {
                 Some(TokenKind::Ident(word))
                     if matches!(word.as_str(), "pub" | "priv")
@@ -305,10 +312,27 @@ impl<'t> Parser<'t, '_> {
                 _ => (None, false),
             };
             match self.peek_kind() {
-                Some(TokenKind::KwStruct | TokenKind::KwEnum) => {
-                    types.push(self.parse_type_decl(is_private)?)
+                Some(TokenKind::KwStruct) => {
+                    types.push(self.parse_type_decl(is_private, repr_attr)?)
                 }
-                _ => functions.push(self.parse_fun(vis_span, is_private)?),
+                Some(TokenKind::KwEnum) => {
+                    if let Some(attr) = repr_attr {
+                        return Err(self.error(
+                            "`@repr(c)` is only supported on `struct` declarations, not `enum`",
+                            attr.span,
+                        ));
+                    }
+                    types.push(self.parse_type_decl(is_private, None)?)
+                }
+                _ => {
+                    if let Some(attr) = repr_attr {
+                        return Err(self.error(
+                            "`@repr(c)` must immediately precede a `struct` declaration",
+                            attr.span,
+                        ));
+                    }
+                    functions.push(self.parse_fun(vis_span, is_private)?)
+                }
             }
         }
         Ok(SourceUnit {
@@ -320,7 +344,67 @@ impl<'t> Parser<'t, '_> {
         })
     }
 
-    fn parse_type_decl(&mut self, is_private: bool) -> Result<TypeDecl, ParseError> {
+    /// ReprAttr := `@` `repr` `(` `c` (`,` `size` `=` Int)? `)`
+    fn parse_repr_attr(&mut self) -> Result<StructRepr, ParseError> {
+        self.observe()?;
+        let start = self.expect(TokenKind::At, "`@`")?;
+        let (attr_name, attr_span) = self.expect_ident("attribute name (expected `repr`)")?;
+        if attr_name != "repr" {
+            return Err(self.error(
+                format!("unknown attribute `@{attr_name}`; only `@repr(c)` and `@repr(c, size = N)` are supported"),
+                attr_span,
+            ));
+        }
+        self.expect(TokenKind::LParen, "`(` after `@repr`")?;
+        let (abi, abi_span) = self.expect_ident("layout ABI (`c`)")?;
+        if abi != "c" {
+            return Err(self.error(
+                format!("unsupported `@repr({abi})`; expected `@repr(c)` or `@repr(c, size = N)`"),
+                abi_span,
+            ));
+        }
+        let mut expected_size = None;
+        if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+            self.pos += 1;
+            let (key, key_span) = self.expect_ident("`size`")?;
+            if key != "size" {
+                return Err(self.error(
+                    format!("unknown `@repr(c, ...)` option `{key}`; expected `size = N`"),
+                    key_span,
+                ));
+            }
+            self.expect(TokenKind::Eq, "`=` after `size`")?;
+            match self.next() {
+                Some(Token {
+                    kind: TokenKind::Int { value, .. },
+                    span,
+                }) => {
+                    let parsed = usize::try_from(*value).map_err(|_| {
+                        self.error("`@repr(c, size = N)` requires a non-negative byte size", *span)
+                    })?;
+                    expected_size = Some(parsed);
+                }
+                _ => {
+                    return Err(self.error(
+                        "expected integer byte size after `size =`",
+                        self.span_ahead(),
+                    ));
+                }
+            }
+        }
+        let end = self.expect(TokenKind::RParen, "`)` after `@repr(...)`")?;
+        self.end_of_statement()?;
+        Ok(StructRepr {
+            expected_size,
+            span: start.cover(end).unwrap_or(start),
+        })
+    }
+
+    fn parse_type_decl(
+        &mut self,
+        is_private: bool,
+        repr: Option<StructRepr>,
+    ) -> Result<TypeDecl, ParseError> {
         self.observe()?;
         let is_struct = matches!(self.next().unwrap().kind, TokenKind::KwStruct);
         let (name, name_span) = self.expect_ident("type name")?;
@@ -377,6 +461,7 @@ impl<'t> Parser<'t, '_> {
                 TypeDeclKind::Enum(variants)
             },
             is_private,
+            repr,
         })
     }
 

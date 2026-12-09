@@ -42,6 +42,7 @@ pub(super) fn prelude() -> Vec<TypeDecl> {
                 .collect(),
         ),
         is_private: false,
+        repr: None,
     };
     let enumeration = |name: &str, variants: Vec<(&str, Vec<TypeName>)>| TypeDecl {
         name: name.into(),
@@ -58,6 +59,7 @@ pub(super) fn prelude() -> Vec<TypeDecl> {
                 .collect(),
         ),
         is_private: false,
+        repr: None,
     };
     vec![
         structure(

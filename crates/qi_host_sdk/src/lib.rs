@@ -4,6 +4,7 @@ pub mod capability;
 pub mod governance;
 pub mod jin_bridge;
 pub mod limits;
+pub mod pod;
 pub mod program;
 pub mod schema_json;
 pub mod services;
@@ -15,14 +16,20 @@ pub use capability::{
     CapabilityTranscript, CapabilityTranscriptEntry, CapabilityUsage,
 };
 pub use jin_bridge::{
-    JinBridge, JinKernelAbiVersion, JinKernelInvoker, JinKernelResult, JinKernelSpec,
+    BinaryTranscript, BinaryTranscriptEntry, JinBinaryBridge, JinBridge, JinKernelAbiVersion,
+    JinKernelInvoker, JinKernelResult, JinKernelSpec,
 };
 pub use limits::{Measured, OperationLimits, OperationUsage, Stage};
 pub use lyi_hir::Type;
 pub use lyi_vm::{CancellationToken, CheckedValue, ValueContext, ValueError};
+pub use pod::{
+    PodError, PodField, PodFunctionLayout, PodLayout, QI_POD_ERR_CANCELLED,
+    QI_POD_ERR_INVALID_HANDLE, QI_POD_ERR_INVALID_VALUE, QI_POD_ERR_LAYOUT_MISMATCH,
+    QI_POD_ERR_LIMIT_EXCEEDED, QI_POD_ERR_RUNTIME, QI_POD_OK,
+};
 pub use program::{
-    usage_to_json, BoundFunction, HostError, HostErrorKind, MeasuredInvocation, Program,
-    SourceLocation, StackFrameLocation, StageTimingsUs,
+    usage_to_json, BoundFunction, HostError, HostErrorKind, MeasuredInvocation,
+    MeasuredPodInvocation, Program, SourceLocation, StackFrameLocation, StageTimingsUs,
 };
 pub use qi_jit::{
     cache_stats as jit_cache_stats, is_native_jit_supported, CacheConfig as JitCacheConfig,

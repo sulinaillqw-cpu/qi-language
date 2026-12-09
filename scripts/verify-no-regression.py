@@ -12,9 +12,11 @@ bridge, Native AOT export, AI guardrail packs) never erodes core advantages:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -206,6 +208,129 @@ def check_native_aot_roundtrip(qi_bin: Path) -> dict:
         }
 
 
+def check_pod_bindgen_and_capi(qi_bin: Path) -> dict:
+    src = (
+        "@repr(c, size = 80)\n"
+        "struct ParticleAnchor {\n"
+        "    id: Int\n"
+        "    x: Float\n"
+        "    y: Float\n"
+        "    z: Float\n"
+        "    vx: Float\n"
+        "    vy: Float\n"
+        "    vz: Float\n"
+        "    mass: Float\n"
+        "    energy: Float\n"
+        "    flags: Int\n"
+        "}\n\n"
+        "@repr(c, size = 32)\n"
+        "struct HostTelemetry {\n"
+        "    now_unix_ms: Int\n"
+        "    gpu_temp_mc: Int\n"
+        "    disk_free_mb: Int\n"
+        "    healthy: Bool\n"
+        "}\n\n"
+        "fun step_policy(anchor: ParticleAnchor, tel: HostTelemetry) -> ParticleAnchor {\n"
+        "    if !tel.healthy || tel.gpu_temp_mc > 85000 {\n"
+        "        return ParticleAnchor(energy: anchor.energy * 0.5, flags: anchor.flags | 1, ..anchor)\n"
+        "    }\n"
+        "    return ParticleAnchor(x: anchor.x + anchor.vx, y: anchor.y + anchor.vy, z: anchor.z + anchor.vz, flags: anchor.flags | 2, ..anchor)\n"
+        "}\n\n"
+        "fun main() {}\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="qi_no_reg_pod_") as tmp:
+        tdir = Path(tmp)
+        pfile = tdir / "pod.qi"
+        out_dir = tdir / "gen"
+        pfile.write_text(src, encoding="utf-8")
+
+        bg = run_cmd([
+            str(qi_bin), "bindgen", str(pfile),
+            "--lang", "all", "--out-dir", str(out_dir), "--prefix", "nr", "--json",
+        ])
+        if bg.returncode != 0:
+            return {"name": "pod_bindgen_and_capi", "ok": False, "stderr": bg.stderr.strip()}
+        data = json.loads(bg.stdout)
+        c_ok = (out_dir / "nr_qi_pod.h").exists() and "sizeof(ParticleAnchor) == 80" in (out_dir / "nr_qi_pod.h").read_text(encoding="utf-8")
+        rs_ok = (out_dir / "nr_qi_pod.rs").exists() and "size_of::<ParticleAnchor>() == 80" in (out_dir / "nr_qi_pod.rs").read_text(encoding="utf-8")
+        jin_ok = (out_dir / "nr_qi_bridge.lyi").exists() and "STEP_POLICY_IN_BYTES: Int = 112" in (out_dir / "nr_qi_bridge.lyi").read_text(encoding="utf-8")
+
+        bad = tdir / "bad.qi"
+        bad.write_text("@repr(c, size = 72)\nstruct Bad {\n    a: Int\n}\nfun main() {}\n", encoding="utf-8")
+        bad_run = run_cmd([str(qi_bin), "check", str(bad)])
+        bad_rejected = bad_run.returncode != 0 and "QI4602" in bad_run.stderr
+
+    # Optionally verify sibling qi_runtime_capi native library POD FFI if built
+    lib_name = "qi_runtime_capi.dll" if os.name == "nt" else ("libqi_runtime_capi.dylib" if sys.platform == "darwin" else "libqi_runtime_capi.so")
+    capi_path = qi_bin.parent / lib_name
+    capi_checked = False
+    capi_ok = True
+    if capi_path.exists():
+        capi_checked = True
+        try:
+            class QiByteBuffer(ctypes.Structure):
+                _fields_ = [("ptr", ctypes.c_void_p), ("len", ctypes.c_size_t), ("cap", ctypes.c_size_t)]
+            lib = ctypes.CDLL(str(capi_path))
+            lib.qi_runtime_compile.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int64)]
+            lib.qi_runtime_compile.restype = QiByteBuffer
+            lib.qi_runtime_bind_function.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int64)]
+            lib.qi_runtime_bind_function.restype = QiByteBuffer
+            lib.qi_runtime_function_pod_layout.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+            lib.qi_runtime_function_pod_layout.restype = ctypes.c_int32
+            lib.qi_runtime_invoke_pod.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t), ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int64]
+            lib.qi_runtime_invoke_pod.restype = ctypes.c_int32
+            lib.qi_runtime_function_free.argtypes = [ctypes.c_int64]
+            lib.qi_runtime_program_free.argtypes = [ctypes.c_int64]
+            lib.qi_runtime_buffer_free.argtypes = [QiByteBuffer]
+            lib.qi_runtime_live_handle_count.restype = ctypes.c_uint64
+
+            base_h = lib.qi_runtime_live_handle_count()
+            req = json.dumps({"name": "pod.qi", "source": src, "include_std": "none"}).encode()
+            prog = ctypes.c_int64(0)
+            b1 = lib.qi_runtime_compile(req, len(req), ctypes.byref(prog))
+            lib.qi_runtime_buffer_free(b1)
+            fn_h = ctypes.c_int64(0)
+            b2 = lib.qi_runtime_bind_function(prog.value, b"step_policy", 11, None, 0, ctypes.byref(fn_h))
+            lib.qi_runtime_buffer_free(b2)
+            in_sz, out_sz = ctypes.c_size_t(0), ctypes.c_size_t(0)
+            rc_l = lib.qi_runtime_function_pod_layout(fn_h.value, ctypes.byref(in_sz), ctypes.byref(out_sz))
+            in_bytes = struct.pack("<qddddddddqqqqB7x", 42, 1.5, 2.5, 3.5, 0.5, 1.0, -0.5, 10.0, 100.0, 0, 1700000000000, 91000, 50000, 1)
+            in_buf = (ctypes.c_ubyte * 112).from_buffer_copy(in_bytes)
+            out_buf = (ctypes.c_ubyte * 80)()
+            written = ctypes.c_size_t(0)
+            rc_ok = lib.qi_runtime_invoke_pod(fn_h.value, in_buf, 112, out_buf, 80, ctypes.byref(written), 100000, 1000, 0)
+            written_ok = written.value
+            out_vals = struct.unpack("<qddddddddq", bytes(out_buf))
+            bad_nan = bytearray(in_bytes)
+            bad_nan[8:16] = struct.pack("<d", float("nan"))
+            nan_buf = (ctypes.c_ubyte * 112).from_buffer_copy(bad_nan)
+            rc_nan = lib.qi_runtime_invoke_pod(fn_h.value, nan_buf, 112, out_buf, 80, ctypes.byref(written), 100000, 1000, 0)
+            written_nan = written.value
+            lib.qi_runtime_function_free(fn_h.value)
+            lib.qi_runtime_program_free(prog.value)
+            end_h = lib.qi_runtime_live_handle_count()
+            capi_ok = (
+                rc_l == 0 and in_sz.value == 112 and out_sz.value == 80
+                and rc_ok == 0 and written_ok == 80 and out_vals[8] == 50.0 and out_vals[9] == 1
+                and rc_nan == 3 and written_nan == 0 and end_h == base_h
+            )
+        except Exception as exc:
+            return {"name": "pod_bindgen_and_capi", "ok": False, "error": str(exc)}
+
+    ok = bool(data.get("ok")) and c_ok and rs_ok and jin_ok and bad_rejected and capi_ok
+    return {
+        "name": "pod_bindgen_and_capi",
+        "ok": ok,
+        "abi": data.get("abi"),
+        "c_header_ok": c_ok,
+        "rust_bindings_ok": rs_ok,
+        "jin_bridge_ok": jin_ok,
+        "bad_size_rejected": bad_rejected,
+        "capi_checked": capi_checked,
+        "capi_ok": capi_ok,
+    }
+
+
 def check_release_perf_floors(qi_bin: Path) -> dict:
     # 1. 26-case AI Agent Security Pack P50 ceiling (<= 150 us in release; v1.1.0 baseline 28 us)
     p = run_cmd([
@@ -275,6 +400,7 @@ def main() -> int:
         check_compat_policy(),
         check_guardrail_audits(qi_bin),
         check_native_aot_roundtrip(qi_bin),
+        check_pod_bindgen_and_capi(qi_bin),
     ]
     is_release_bin = "release" in str(qi_bin).lower()
     if args.with_release_perf or is_release_bin:

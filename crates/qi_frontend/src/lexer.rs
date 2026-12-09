@@ -115,6 +115,8 @@ pub enum TokenKind {
     Tilde,
     /// `?`
     Question,
+    /// `@` (declaration attributes such as `@repr(c, size = 80)`)
+    At,
     /// `=`
     Eq,
     /// `+=`
@@ -582,6 +584,16 @@ pub(crate) fn lex_observed(
                 push(
                     &mut tokens,
                     TokenKind::Question,
+                    source_id,
+                    start,
+                    &mut index,
+                    1,
+                );
+            }
+            b'@' => {
+                push(
+                    &mut tokens,
+                    TokenKind::At,
                     source_id,
                     start,
                     &mut index,
@@ -1362,6 +1374,7 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::Shl => "<<",
         TokenKind::Tilde => "~",
         TokenKind::Question => "?",
+        TokenKind::At => "@",
         TokenKind::Eq => "=",
         TokenKind::PlusEq => "+=",
         TokenKind::MinusEq => "-=",

@@ -4932,7 +4932,145 @@ fn collect_schema(
             .unwrap_or_else(|| Span::empty(lyi_diagnostics::SourceId::new(0), 0));
         semantic("QI4102", format!("invalid aggregate schema: {error}"), span)
     })?;
+    validate_repr_c_structs(&declarations, &schema, &names)?;
     Ok((Some(schema), names))
+}
+
+fn validate_repr_c_structs(
+    declarations: &[&TypeDecl],
+    schema: &Schema,
+    names: &HashMap<String, u32>,
+) -> Result<(), SemanticError> {
+    let repr_by_id: HashMap<u32, &TypeDecl> = declarations
+        .iter()
+        .filter_map(|decl| {
+            let repr = decl.repr.as_ref()?;
+            let _ = repr;
+            let raw_id = *names.get(&decl.name)?;
+            Some((raw_id, *decl))
+        })
+        .collect();
+
+    for decl in declarations {
+        let Some(repr) = &decl.repr else {
+            continue;
+        };
+        if !decl.type_params.is_empty() {
+            return Err(semantic(
+                "QI4601",
+                format!("`@repr(c)` struct `{}` cannot have generic type parameters", decl.name),
+                repr.span,
+            ));
+        }
+        let raw_id = *names.get(&decl.name).ok_or_else(|| {
+            semantic("QI4601", format!("unresolved `@repr(c)` struct `{}`", decl.name), repr.span)
+        })?;
+        let computed = compute_c_struct_layout(raw_id, decl, schema, &repr_by_id, 0)?;
+        if let Some(expected) = repr.expected_size {
+            if computed.0 != expected {
+                return Err(semantic(
+                    "QI4602",
+                    format!(
+                        "`@repr(c, size = {expected})` struct `{}` has actual C layout size {} bytes (align {})",
+                        decl.name, computed.0, computed.1
+                    ),
+                    repr.span,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn align_up(offset: usize, align: usize) -> Option<usize> {
+    let rem = offset % align;
+    if rem == 0 {
+        Some(offset)
+    } else {
+        offset.checked_add(align - rem)
+    }
+}
+
+fn compute_c_struct_layout(
+    raw_id: u32,
+    decl: &TypeDecl,
+    schema: &Schema,
+    repr_by_id: &HashMap<u32, &TypeDecl>,
+    depth: usize,
+) -> Result<(usize, usize), SemanticError> {
+    if depth > 32 {
+        return Err(semantic(
+            "QI4601",
+            format!("`@repr(c)` struct `{}` exceeds nesting depth 32", decl.name),
+            decl.name_span,
+        ));
+    }
+    let tid = schema.type_id(raw_id).ok_or_else(|| {
+        semantic("QI4601", format!("unknown schema id for `{}`", decl.name), decl.name_span)
+    })?;
+    let raw_decl = schema.declaration(&tid).map_err(|_| {
+        semantic("QI4601", format!("unknown schema declaration for `{}`", decl.name), decl.name_span)
+    })?;
+    let RawDeclKind::Struct(raw_fields) = &raw_decl.kind else {
+        return Err(semantic(
+            "QI4601",
+            format!("`@repr(c)` is only valid on struct `{}`", decl.name),
+            decl.name_span,
+        ));
+    };
+    let TypeDeclKind::Struct(ast_fields) = &decl.kind else {
+        return Err(semantic(
+            "QI4601",
+            format!("`@repr(c)` is only valid on struct `{}`", decl.name),
+            decl.name_span,
+        ));
+    };
+    let mut offset = 0usize;
+    let mut max_align = 1usize;
+    for (idx, field) in raw_fields.iter().enumerate() {
+        let field_span = ast_fields
+            .get(idx)
+            .map(|f| f.span)
+            .unwrap_or(decl.name_span);
+        let (f_size, f_align) = match field.ty {
+            RawType::Int | RawType::Float => (8usize, 8usize),
+            RawType::Bool => (1usize, 1usize),
+            RawType::Named(nested_id) => {
+                let nested_decl = repr_by_id.get(&nested_id).copied().ok_or_else(|| {
+                    semantic(
+                        "QI4601",
+                        format!(
+                            "field `{}` in `@repr(c)` struct `{}` references a non-`@repr(c)` type",
+                            field.name, decl.name
+                        ),
+                        field_span,
+                    )
+                })?;
+                compute_c_struct_layout(nested_id, nested_decl, schema, repr_by_id, depth + 1)?
+            }
+            _ => {
+                return Err(semantic(
+                    "QI4601",
+                    format!(
+                        "field `{}` in `@repr(c)` struct `{}` must be a fixed-layout POD type (`Int`, `Float`, `Bool`, or nested `@repr(c)` struct)",
+                        field.name, decl.name
+                    ),
+                    field_span,
+                ));
+            }
+        };
+        offset = align_up(offset, f_align).ok_or_else(|| {
+            semantic("QI4602", "C struct layout offset overflow", field_span)
+        })?;
+        offset = offset.checked_add(f_size).ok_or_else(|| {
+            semantic("QI4602", "C struct layout size overflow", field_span)
+        })?;
+        max_align = max_align.max(f_align);
+    }
+    let total_size = align_up(offset, max_align).ok_or_else(|| {
+        semantic("QI4602", "C struct layout total size overflow", decl.name_span)
+    })?;
+    Ok((total_size, max_align))
 }
 
 /// Includes signatures, dead statements, members, and constructor-only types.
@@ -5172,6 +5310,7 @@ fn system_prelude() -> Vec<TypeDecl> {
                 .collect(),
         ),
         is_private: false,
+        repr: None,
     };
     let io_errors = [
         "NotFound",
@@ -5262,6 +5401,7 @@ fn system_prelude() -> Vec<TypeDecl> {
                 },
             ]),
             is_private: false,
+            repr: None,
         },
     ]
 }

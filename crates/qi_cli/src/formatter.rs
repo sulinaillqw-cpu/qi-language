@@ -357,6 +357,7 @@ fn format_line_tokens(
                 | TokenKind::Dot
                 | TokenKind::ColonColon
                 | TokenKind::DotDot
+                | TokenKind::At
                 | TokenKind::Bang
                 | TokenKind::Tilde
         ) {

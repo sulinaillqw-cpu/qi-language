@@ -38,6 +38,14 @@ pub struct ImportDecl {
     pub span: Span,
 }
 
+/// Explicit C99 / `#[repr(C)]` fixed binary layout annotation (`@repr(c)` or `@repr(c, size = N)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructRepr {
+    /// Optional compile-time byte size assertion (`size = N`).
+    pub expected_size: Option<usize>,
+    pub span: Span,
+}
+
 /// One nominal aggregate declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDecl {
@@ -47,6 +55,8 @@ pub struct TypeDecl {
     pub kind: TypeDeclKind,
     /// `true` when declared with `priv struct` / `priv enum` (module-private).
     pub is_private: bool,
+    /// Optional fixed C-ABI binary layout (`@repr(c)` / `@repr(c, size = N)`).
+    pub repr: Option<StructRepr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

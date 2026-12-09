@@ -19,7 +19,9 @@ use qi_host_sdk::{
     },
     schema_json::describe_type,
     services::ServiceLimits,
-    BoundFunction, CancellationToken, OperationLimits, Program, StdAttachmentMode,
+    BoundFunction, CancellationToken, HostError, HostErrorKind, OperationLimits, Program,
+    StdAttachmentMode, QI_POD_ERR_CANCELLED, QI_POD_ERR_INVALID_HANDLE, QI_POD_ERR_LAYOUT_MISMATCH,
+    QI_POD_ERR_LIMIT_EXCEEDED, QI_POD_ERR_RUNTIME, QI_POD_OK,
 };
 use ring::{
     rand::SystemRandom,
@@ -165,10 +167,15 @@ fn decode_handle(handle: i64) -> Result<(usize, u32), String> {
     Ok((index as usize - 1, generation))
 }
 
+struct BoundFunctionEntry {
+    program: Arc<Program>,
+    bound: BoundFunction,
+}
+
 #[derive(Default)]
 struct RuntimeState {
     programs: HandleTable<Program>,
-    functions: HandleTable<BoundFunction>,
+    functions: HandleTable<BoundFunctionEntry>,
     cancels: HandleTable<CancellationToken>,
     registries: HandleTable<MultiTenantRuleRegistry>,
 }
@@ -484,9 +491,15 @@ pub mod api {
                 }
             }
         }
-        let fn_handle = state().functions.insert(Arc::new(bound)).map_err(|msg| {
-            json!({"ok": false, "outcome": "resource_error", "stage": "bind", "code": "HandleExhausted", "message": msg})
-        })?;
+        let fn_handle = state()
+            .functions
+            .insert(Arc::new(BoundFunctionEntry {
+                program: Arc::clone(&program),
+                bound,
+            }))
+            .map_err(|msg| {
+                json!({"ok": false, "outcome": "resource_error", "stage": "bind", "code": "HandleExhausted", "message": msg})
+            })?;
         Ok((
             fn_handle,
             json!({
@@ -511,12 +524,13 @@ pub mod api {
                 return json!({"ok": false, "outcome": "invalid_handle", "stage": "bind", "code": "InvalidProgramHandle", "message": msg})
             }
         };
-        let bound = match state().functions.get(fn_handle) {
+        let bound_entry = match state().functions.get(fn_handle) {
             Ok(f) => f,
             Err(msg) => {
                 return json!({"ok": false, "outcome": "invalid_handle", "stage": "bind", "code": "InvalidFunctionHandle", "message": msg})
             }
         };
+        let bound = &bound_entry.bound;
         let (limits, svc_limits) = match parse_limits(limits_bytes, cancel_handle) {
             Ok(pair) => pair,
             Err(msg) => {
@@ -895,6 +909,98 @@ pub mod api {
             + st.cancels.live_count()
             + st.registries.live_count()
     }
+
+    fn map_host_error_to_pod_status(err: &HostError) -> i32 {
+        match &err.kind {
+            HostErrorKind::Pod(pod_err) => pod_err.abi_status(),
+            HostErrorKind::Binding(_) => QI_POD_ERR_INVALID_HANDLE,
+            _ => match err.category() {
+                "cancelled" => QI_POD_ERR_CANCELLED,
+                "limit_exceeded" => QI_POD_ERR_LIMIT_EXCEEDED,
+                _ => QI_POD_ERR_RUNTIME,
+            },
+        }
+    }
+
+    fn build_pod_limits(
+        max_instructions: u64,
+        timeout_ms: u64,
+        cancel_handle: i64,
+    ) -> Result<OperationLimits, i32> {
+        let mut op = OperationLimits::default();
+        if max_instructions > 0 {
+            op.execution.execution.max_instructions = max_instructions;
+        }
+        if timeout_ms > 0 {
+            op.execution.execution.deadline =
+                Instant::now().checked_add(Duration::from_millis(timeout_ms));
+            if op.execution.execution.deadline.is_none() {
+                return Err(QI_POD_ERR_LIMIT_EXCEEDED);
+            }
+        }
+        if cancel_handle != 0 {
+            let token = state()
+                .cancels
+                .get(cancel_handle)
+                .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+            op.execution.execution.cancellation = (*token).clone();
+        }
+        Ok(op)
+    }
+
+    pub fn function_pod_layout(fn_handle: i64) -> Result<(usize, usize), i32> {
+        let entry = state()
+            .functions
+            .get(fn_handle)
+            .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+        let layout = entry
+            .program
+            .function_pod_layout(&entry.bound)
+            .map_err(|e| map_host_error_to_pod_status(&e))?;
+        Ok((layout.in_bytes, layout.out_bytes))
+    }
+
+    pub fn invoke_pod(
+        fn_handle: i64,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        max_instructions: u64,
+        timeout_ms: u64,
+        cancel_handle: i64,
+    ) -> Result<usize, i32> {
+        let entry = state()
+            .functions
+            .get(fn_handle)
+            .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+        let limits = build_pod_limits(max_instructions, timeout_ms, cancel_handle)?;
+        let inv = entry
+            .program
+            .invoke_pod(&entry.bound, in_bytes, out_buf, &limits)
+            .map_err(|e| map_host_error_to_pod_status(&e))?;
+        Ok(inv.bytes_written)
+    }
+
+    pub fn registry_invoke_pod(
+        registry_handle: i64,
+        tenant: &str,
+        fn_name: &str,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        max_instructions: u64,
+        timeout_ms: u64,
+        cancel_handle: i64,
+    ) -> Result<usize, i32> {
+        let registry = state()
+            .registries
+            .get(registry_handle)
+            .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+        let limits = build_pod_limits(max_instructions, timeout_ms, cancel_handle)?;
+        match registry.invoke_pod(tenant, fn_name, in_bytes, out_buf, &limits) {
+            Ok(Ok(inv)) => Ok(inv.bytes_written),
+            Ok(Err(host_err)) => Err(map_host_error_to_pod_status(&host_err)),
+            Err(_) => Err(QI_POD_ERR_INVALID_HANDLE),
+        }
+    }
 }
 
 fn decode_hex_flexible(text: &str) -> Result<Vec<u8>, String> {
@@ -929,6 +1035,141 @@ fn decode_hex_bytes(text: &str, size: usize) -> Result<Vec<u8>, String> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| "invalid hex".into()))
         .collect()
+}
+
+/// # Safety
+/// `out_in_bytes` and `out_out_bytes` may be null or valid writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_function_pod_layout(
+    fn_handle: i64,
+    out_in_bytes: *mut usize,
+    out_out_bytes: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| match api::function_pod_layout(fn_handle) {
+        Ok((in_b, out_b)) => {
+            if !out_in_bytes.is_null() {
+                *out_in_bytes = in_b;
+            }
+            if !out_out_bytes.is_null() {
+                *out_out_bytes = out_b;
+            }
+            QI_POD_OK
+        }
+        Err(code) => code,
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// # Safety
+/// `in_ptr` must be valid for `in_len` bytes (or null when `in_len == 0`).
+/// `out_ptr` must be writable for `out_cap` bytes (or null when `out_cap == 0`).
+/// `out_len_written` may be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_invoke_pod(
+    fn_handle: i64,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len_written: *mut usize,
+    max_instructions: u64,
+    timeout_ms: u64,
+    cancel_handle: i64,
+) -> i32 {
+    if !out_len_written.is_null() {
+        *out_len_written = 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(in_slice) = read_slice(in_ptr, in_len, MAX_REQUEST_JSON_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        if out_cap > MAX_REQUEST_JSON_BYTES || (out_cap > 0 && out_ptr.is_null()) {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let out_slice = if out_cap == 0 {
+            &mut [][..]
+        } else {
+            slice::from_raw_parts_mut(out_ptr, out_cap)
+        };
+        match api::invoke_pod(
+            fn_handle,
+            in_slice,
+            out_slice,
+            max_instructions,
+            timeout_ms,
+            cancel_handle,
+        ) {
+            Ok(written) => {
+                if !out_len_written.is_null() {
+                    *out_len_written = written;
+                }
+                QI_POD_OK
+            }
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// # Safety
+/// Pointer parameters must be valid for their declared byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_registry_invoke_pod(
+    registry_handle: i64,
+    tenant_ptr: *const u8,
+    tenant_len: usize,
+    fn_name_ptr: *const u8,
+    fn_name_len: usize,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len_written: *mut usize,
+    max_instructions: u64,
+    timeout_ms: u64,
+    cancel_handle: i64,
+) -> i32 {
+    if !out_len_written.is_null() {
+        *out_len_written = 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(tenant) = read_utf8(tenant_ptr, tenant_len, MAX_NAME_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(fn_name) = read_utf8(fn_name_ptr, fn_name_len, MAX_NAME_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(in_slice) = read_slice(in_ptr, in_len, MAX_REQUEST_JSON_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        if out_cap > MAX_REQUEST_JSON_BYTES || (out_cap > 0 && out_ptr.is_null()) {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let out_slice = if out_cap == 0 {
+            &mut [][..]
+        } else {
+            slice::from_raw_parts_mut(out_ptr, out_cap)
+        };
+        match api::registry_invoke_pod(
+            registry_handle,
+            tenant,
+            fn_name,
+            in_slice,
+            out_slice,
+            max_instructions,
+            timeout_ms,
+            cancel_handle,
+        ) {
+            Ok(written) => {
+                if !out_len_written.is_null() {
+                    *out_len_written = written;
+                }
+                QI_POD_OK
+            }
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
 }
 
 #[no_mangle]
@@ -1276,6 +1517,7 @@ pub unsafe extern "C" fn qi_runtime_buffer_free(buffer: QiByteBuffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qi_host_sdk::QI_POD_ERR_INVALID_VALUE;
     use std::sync::Mutex;
 
     static TEST_GUARD: Mutex<()> = Mutex::new(());
@@ -1582,6 +1824,299 @@ fun main() {}
             assert_eq!(audits["shadow_diffs"].as_array().unwrap().len(), 2);
 
             assert_eq!(qi_runtime_registry_free(reg), 0);
+            assert_eq!(qi_runtime_live_handle_count(), base_handles);
+        }
+    }
+
+    #[test]
+    fn c_abi_pod_invoke_layout_validation_cancel_limit_and_zero_leak() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let base_handles = qi_runtime_live_handle_count();
+        let src = r#"
+@repr(c, size = 80)
+struct ParticleAnchor {
+    id: Int
+    x: Float
+    y: Float
+    z: Float
+    vx: Float
+    vy: Float
+    vz: Float
+    mass: Float
+    energy: Float
+    flags: Int
+}
+
+@repr(c, size = 32)
+struct HostTelemetry {
+    now_unix_ms: Int
+    gpu_temp_mc: Int
+    disk_free_mb: Int
+    healthy: Bool
+}
+
+fun step_policy(p: ParticleAnchor, tel: HostTelemetry) -> ParticleAnchor {
+    let hot = tel.gpu_temp_mc > 85000 || !tel.healthy
+    let next_energy = p.energy
+    let next_flags = 2
+    if hot {
+        next_energy = p.energy * 0.5
+        next_flags = 1
+    }
+    return ParticleAnchor(
+        id: p.id,
+        x: p.x + p.vx,
+        y: p.y + p.vy,
+        z: p.z + p.vz,
+        vx: p.vx,
+        vy: p.vy,
+        vz: p.vz,
+        mass: p.mass,
+        energy: next_energy,
+        flags: next_flags
+    )
+}
+
+fun spin_pod(x: Int) -> Int {
+    let i = x
+    while true {
+        i = i + 1
+    }
+    return i
+}
+
+fun main() {}
+"#;
+        unsafe {
+            let compile_req = serde_json::to_vec(&json!({
+                "name": "pod.qi",
+                "source": src,
+                "include_std": "none"
+            }))
+            .unwrap();
+            let mut prog = 0i64;
+            let cres = take_json(qi_runtime_compile(
+                compile_req.as_ptr(),
+                compile_req.len(),
+                &mut prog,
+            ));
+            assert_eq!(cres["ok"], true, "compile failed: {cres}");
+
+            let mut fn_step = 0i64;
+            let b1 = take_json(qi_runtime_bind_function(
+                prog,
+                b"step_policy".as_ptr(),
+                b"step_policy".len(),
+                ptr::null(),
+                0,
+                &mut fn_step,
+            ));
+            assert_eq!(b1["ok"], true);
+
+            let mut fn_spin = 0i64;
+            let b2 = take_json(qi_runtime_bind_function(
+                prog,
+                b"spin_pod".as_ptr(),
+                b"spin_pod".len(),
+                ptr::null(),
+                0,
+                &mut fn_spin,
+            ));
+            assert_eq!(b2["ok"], true);
+
+            // 1. Query exact C99 POD input/output byte sizes
+            let mut in_sz = 0usize;
+            let mut out_sz = 0usize;
+            assert_eq!(
+                qi_runtime_function_pod_layout(fn_step, &mut in_sz, &mut out_sz),
+                QI_POD_OK
+            );
+            assert_eq!(in_sz, 112);
+            assert_eq!(out_sz, 80);
+            assert_eq!(
+                qi_runtime_function_pod_layout(999_999, &mut in_sz, &mut out_sz),
+                QI_POD_ERR_INVALID_HANDLE
+            );
+
+            // 2. Pack raw 112B little-endian POD input (zero JSON)
+            let mut in_buf = [0u8; 112];
+            in_buf[0..8].copy_from_slice(&7_i64.to_le_bytes());
+            in_buf[8..16].copy_from_slice(&1.5_f64.to_le_bytes());
+            in_buf[16..24].copy_from_slice(&2.5_f64.to_le_bytes());
+            in_buf[24..32].copy_from_slice(&3.5_f64.to_le_bytes());
+            in_buf[32..40].copy_from_slice(&0.5_f64.to_le_bytes());
+            in_buf[40..48].copy_from_slice(&1.0_f64.to_le_bytes());
+            in_buf[48..56].copy_from_slice(&(-0.5_f64).to_le_bytes());
+            in_buf[56..64].copy_from_slice(&10.0_f64.to_le_bytes());
+            in_buf[64..72].copy_from_slice(&100.0_f64.to_le_bytes());
+            in_buf[72..80].copy_from_slice(&0_i64.to_le_bytes());
+            in_buf[80..88].copy_from_slice(&1_700_000_000_000_i64.to_le_bytes());
+            in_buf[88..96].copy_from_slice(&90_000_i64.to_le_bytes()); // hot!
+            in_buf[96..104].copy_from_slice(&50_000_i64.to_le_bytes());
+            in_buf[104] = 1; // healthy = true
+
+            let mut out_buf = [0u8; 80];
+            let mut written = 0usize;
+            assert_eq!(
+                qi_runtime_invoke_pod(
+                    fn_step,
+                    in_buf.as_ptr(),
+                    in_buf.len(),
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut written,
+                    100_000,
+                    1000,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(written, 80);
+            assert_eq!(i64::from_le_bytes(out_buf[0..8].try_into().unwrap()), 7);
+            assert_eq!(f64::from_le_bytes(out_buf[8..16].try_into().unwrap()), 2.0);
+            assert_eq!(f64::from_le_bytes(out_buf[64..72].try_into().unwrap()), 50.0);
+            assert_eq!(i64::from_le_bytes(out_buf[72..80].try_into().unwrap()), 1);
+
+            // 3. Layout mismatch (wrong in_len / short out_cap) -> QI_POD_ERR_LAYOUT_MISMATCH (2)
+            assert_eq!(
+                qi_runtime_invoke_pod(
+                    fn_step,
+                    in_buf.as_ptr(),
+                    100,
+                    out_buf.as_mut_ptr(),
+                    80,
+                    &mut written,
+                    100_000,
+                    1000,
+                    0,
+                ),
+                QI_POD_ERR_LAYOUT_MISMATCH
+            );
+            assert_eq!(
+                qi_runtime_invoke_pod(
+                    fn_step,
+                    in_buf.as_ptr(),
+                    112,
+                    out_buf.as_mut_ptr(),
+                    40,
+                    &mut written,
+                    100_000,
+                    1000,
+                    0,
+                ),
+                QI_POD_ERR_LAYOUT_MISMATCH
+            );
+
+            // 4. NaN float & invalid Bool -> QI_POD_ERR_INVALID_VALUE (3)
+            let mut bad_nan = in_buf;
+            bad_nan[8..16].copy_from_slice(&f64::NAN.to_le_bytes());
+            assert_eq!(
+                qi_runtime_invoke_pod(
+                    fn_step,
+                    bad_nan.as_ptr(),
+                    112,
+                    out_buf.as_mut_ptr(),
+                    80,
+                    &mut written,
+                    100_000,
+                    1000,
+                    0,
+                ),
+                QI_POD_ERR_INVALID_VALUE
+            );
+            let mut bad_bool = in_buf;
+            bad_bool[104] = 2;
+            assert_eq!(
+                qi_runtime_invoke_pod(
+                    fn_step,
+                    bad_bool.as_ptr(),
+                    112,
+                    out_buf.as_mut_ptr(),
+                    80,
+                    &mut written,
+                    100_000,
+                    1000,
+                    0,
+                ),
+                QI_POD_ERR_INVALID_VALUE
+            );
+
+            // 5. Cooperative instruction limit & cancellation -> codes 4 & 5
+            let spin_in = 1_i64.to_le_bytes();
+            let mut spin_out = [0u8; 8];
+            assert_eq!(
+                qi_runtime_invoke_pod(
+                    fn_spin,
+                    spin_in.as_ptr(),
+                    8,
+                    spin_out.as_mut_ptr(),
+                    8,
+                    &mut written,
+                    200,
+                    1000,
+                    0,
+                ),
+                QI_POD_ERR_LIMIT_EXCEEDED
+            );
+            let cancel = qi_runtime_cancel_token_create();
+            assert_eq!(qi_runtime_cancel_token_cancel(cancel), 0);
+            assert_eq!(
+                qi_runtime_invoke_pod(
+                    fn_spin,
+                    spin_in.as_ptr(),
+                    8,
+                    spin_out.as_mut_ptr(),
+                    8,
+                    &mut written,
+                    100_000,
+                    1000,
+                    cancel,
+                ),
+                QI_POD_ERR_CANCELLED
+            );
+
+            // 6. Multi-tenant registry zero-JSON POD invoke
+            let reg = qi_runtime_registry_create();
+            let dep = serde_json::to_vec(&json!({
+                "mode": "sources",
+                "tenant_id": "t-pod",
+                "rule_version": "v1",
+                "source": src,
+                "include_std": "none"
+            }))
+            .unwrap();
+            assert_eq!(
+                take_json(qi_runtime_registry_deploy(reg, dep.as_ptr(), dep.len()))["ok"],
+                true
+            );
+            let mut reg_out = [0u8; 80];
+            assert_eq!(
+                qi_runtime_registry_invoke_pod(
+                    reg,
+                    b"t-pod".as_ptr(),
+                    b"t-pod".len(),
+                    b"step_policy".as_ptr(),
+                    b"step_policy".len(),
+                    in_buf.as_ptr(),
+                    in_buf.len(),
+                    reg_out.as_mut_ptr(),
+                    reg_out.len(),
+                    &mut written,
+                    100_000,
+                    1000,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(written, 80);
+            assert_eq!(f64::from_le_bytes(reg_out[64..72].try_into().unwrap()), 50.0);
+
+            // 7. Zero-leak handle cleanup
+            assert_eq!(qi_runtime_registry_free(reg), 0);
+            assert_eq!(qi_runtime_cancel_token_free(cancel), 0);
+            assert_eq!(qi_runtime_function_free(fn_spin), 0);
+            assert_eq!(qi_runtime_function_free(fn_step), 0);
+            assert_eq!(qi_runtime_program_free(prog), 0);
             assert_eq!(qi_runtime_live_handle_count(), base_handles);
         }
     }

@@ -67,6 +67,16 @@ pub(super) fn specialize_units(
                 ));
             }
             if !declaration.type_params.is_empty() {
+                if let Some(repr) = &declaration.repr {
+                    return Err(semantic(
+                        "QI4601",
+                        format!(
+                            "`@repr(c)` struct `{}` cannot have generic type parameters",
+                            declaration.name
+                        ),
+                        repr.span,
+                    ));
+                }
                 if expander
                     .types
                     .insert(

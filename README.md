@@ -1,4 +1,4 @@
-# Qi（奇语言 / 鳍） v1.2.0
+# Qi（奇语言 / 鳍） v1.3.0
 
 > [English README](README_EN.md) · [AI 速查卡 (`llms.txt`)](llms.txt) · [在线 WASM Playground](https://sulinaillqw-cpu.github.io/qi-language/) · [3 分钟零环境上手](docs/QUICKSTART.md) · [最新版本下载](https://github.com/sulinaillqw-cpu/qi-language/releases/latest)
 
@@ -16,7 +16,7 @@
 1. **绝对可控，不失控不崩宿主**：每次执行均受指令数、工作量、槽位、调用深度、绝对 deadline 与取消令牌的协作式管控；超时或死循环毫秒级熔断，且不泄露中间态、不污染已提交数据。
 2. **强确定性与零 `unsafe` 安全内核**：无隐式文件/网络/时钟副作用，内置线性时间防 ReDoS 正则（`qi_std.pattern`）、精确无漂移定点数（`qi_std.decimal`）、拒收重复键防走私的 JSON 解析器（`qi_std.json`）与 SSRF 出站识别（`qi_std.net`）。
 3. **纯解释器 5× 提速 + 双架构原生 JIT & Native AOT 导出 + 极轻有界常驻内存**：共享虚拟机 `lyi_vm` 强制 `#![forbid(unsafe_code)]`，采用 **VM-1/VM-2 架构**（8 字节 `CompactOp` 紧凑指令流、L1i 冷热循环拆分、32 指令寄存器批次计费、第 2 次查询惰性晋升 O(1) HashDoS 防护 `Map` 索引与零热路径开销多帧回溯）与字节码 `v16` 原生文本/正则/防走私 JSON/SSRF 原语，**纯解释器吞吐达 272–280 MIPS**；原生后端 [`crates/qi_jit`](crates/qi_jit) 支持 **x86-64 与 ARM64 原生 JIT + 混合宿主调用跳板 + `.qiaot` Native AOT 离线机器码导出（`qi build --native` / `qi run-native`，SHA-256 防篡改、零 JIT 编译延迟、C99 头文件生成）**，严格保留 **16 MiB / 128 程序硬上限 LRU 常驻缓存**与精确指令/取消管控。
-4. **受控能力网关与 Qi↔Jin 协同通道**：[`qi_host_sdk`](crates/qi_host_sdk) 提供默认拒绝、统一共享 `CancellationToken`/截止时间/字节预算且支持 **SHA-256 录播 100% 离线确定性回放** 的 `CapabilityGateway` 与 `JinBridge`（连接奇语言应用层与金语言底层硬件内核，纯核心零 `unsafe`）。
+4. **受控能力网关与零 JSON 二进制 Qi↔Jin POD 协同通道（`QI_JIN_POD_ABI_V1`）**：支持声明式 **`@repr(c)` / `@repr(c, size = N)`** 固定布局 POD 结构体（编译期精确校检字节数与字段合规性 `QI4601`/`QI4602`，零 `unsafe`）、**`qi bindgen`** 一键自动生成 C99（带 `_Static_assert` + 内联调用桩）/ Rust（`#[repr(C)]` 零 `unsafe`）/ Jin（`.lyi`）零胶水绑定、[`qi_runtime_capi`](crates/qi_runtime_capi) 零 JSON 二进制调用口 **`qi_runtime_invoke_pod` / `qi_runtime_registry_invoke_pod`**（单核实测 **169k RPS / P50 5.70 µs**，较端到端 JSON 提速 **5.46×**、P99 尾延迟压缩 **18.9×**），以及 [`qi_host_sdk`](crates/qi_host_sdk) 中统一共享 `CancellationToken` / 截止时间 / 字节预算并支持 **SHA-256 录播 100% 离线确定性回放** 的 `CapabilityGateway`、`JinBridge` 与零 JSON/零 Hex `JinBinaryBridge`。
 5. **全新电脑零环境开箱即用**：官方发布包中的 Windows `qi.exe` 采用静态 CRT（无需 VC++ 运行库），Linux `qi` 采用 `musl` 全静态链接（不依赖宿主机 glibc 版本），且整套 `qi_std` 标准库（含 `qi_std.set`）已内嵌在可执行文件中——**无需安装 Rust、Python 或 Node**。
 
 ---
@@ -73,7 +73,7 @@ curl -fsSL https://raw.githubusercontent.com/sulinaillqw-cpu/qi-language/master/
 
 | 能力模块 | 包内对应位置 | 具体作用与适用场景 |
 | --- | --- | --- |
-| **零依赖单文件 `qi` 工具链** | `bin/qi` / `bin/qi.exe` | 单文件 `check`/`run`/`fmt`（词法等价校验+空格规范化格式化器）、`qi eval`、`qi repl`、`qi run --profile` 热点剖析、`qi run --trace [--json]` 决策调用树与 OTLP Span 导出、`qi test --filter/--metrics/--coverage/--json`、`qi fuzz` 确定性边界/对抗模糊测试、`qi audit` 一站式“静态检查+黄金回放+对抗 Fuzz”审计、`qi build --native` / `qi run-native` 原生 `.qiaot` AOT 导出与零编译延迟执行、`qi spec --ai`、`qi fix` 自动修复、`qi mcp` 原生零 `unsafe` 编程智能体 MCP Server（7 工具含 `qi_audit`）、`qi bench`、`qi playground`、`qi replay`、`qi cartridge`、`qi hub serve`、`qi lsp`/`qi dap` |
+| **零依赖单文件 `qi` 工具链** | `bin/qi` / `bin/qi.exe` | 单文件 `check`/`run`/`fmt`（词法等价校验+空格规范化格式化器）、`qi eval`、`qi repl`、`qi run --profile` 热点剖析、`qi run --trace [--json]` 决策调用树与 OTLP Span 导出、`qi test --filter/--metrics/--coverage/--json`、`qi fuzz` 确定性边界/对抗模糊测试、`qi audit` 一站式“静态检查+黄金回放+对抗 Fuzz”审计、`qi build --native` / `qi run-native` 原生 `.qiaot` AOT 导出与零编译延迟执行、**`qi bindgen`** 单源零胶水 C99/Rust/Jin POD ABI 绑定生成、`qi spec --ai`、`qi fix` 自动修复、`qi mcp` 原生零 `unsafe` 编程智能体 MCP Server（7 工具含 `qi_audit`）、`qi bench`、`qi playground`、`qi replay`、`qi cartridge`、`qi hub serve`、`qi lsp`/`qi dap` |
 | **内置标准库 `qi_std`** | 已内嵌于 `qi` 与 `libraries/qi_std/` | `decimal`、`pattern`（Thompson NFA 线性防 ReDoS 正则）、`json`（拒收重复键 RFC 8259）、`codec`、`hash`（NIST SHA-256 / HMAC-SHA256 / `constant_time_eq`）、`jwt`（HS256）、`net`（SSRF/CIDR/IPv6）、`datetime`、`text`、`list`（高阶闭包组合子）、**`set`（确定性保序 `Set<T>`，基于 O(1) 惰性索引 `Map<T, Bool>`）**；内置 `Map<K, V>` 新增 `map_keys`/`map_values`/`map_merge`/`map_filter`/`map_map_values` |
 | **开箱即用 AI 安全策略包** | `policies/` | 6 大安全域总策略包（SQL / SSRF / DLP / Shell / Finance / CMDB，26 条黄金用例）+ **6 个可独立组合的模块化策略包**（`sql_readonly`、`ssrf_egress`、`dlp_secret`、`finance_spend`、新增 **`prompt_injection.qi`** 提示词注入/越狱/系统提示词防窃取、新增 **`pii_redaction.qi`** SSN/Luhn 信用卡/邮箱/密钥确定性脱敏） |
 | **多语言原生 SDK** | `sdk/`、`native/`、独立 `.whl` / `.tgz` | Python (`ctypes` + `QiToolGuard` + 免 Rust 预编译 `.whl`)、Node.js/TS (`N-API` + `qi-mcp-guardrail` 预编译 `.tgz`)、Go (`cgo` 高并发网关)、C#/.NET 9 (`P/Invoke`)、Java (`JNI`) |
@@ -134,6 +134,18 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 | 长驻生命周期峰值内存 | 8.77 MiB | **8.98 MiB** | 持平 |
 
 > 客观边界：字符串/JSON/正则/SSRF 类规则在 `v1.1.0` 中经由共享字节码 `v16` 原生零 `unsafe` 原语 + `lyi_vm` 8 字节紧凑解释器微秒级执行；纯数值循环、递归与混合调用函数在 **x86-64（Windows/Linux/macOS）与 ARM64（macOS Apple Silicon / Linux / Android）** 上走 `qi_jit` 原生机器码，WASM 浏览器端自动回退到 `lyi_vm`。完整早期对照见 [QI_COMPARISON_PILOT_20261117.md](docs/QI_COMPARISON_PILOT_20261117.md)。
+
+### v1.3.0 零 JSON 二进制 POD 协同实测 & 全量不退化复验（Windows x64 Release，AMD Ryzen 9 9955HX）
+
+`v1.3.0` 新增声明式 **`@repr(c)` / `@repr(c, size = N)`** 固定布局 POD 结构体、零 JSON/零 Hex **`JinBinaryBridge`**、C ABI **`qi_runtime_invoke_pod` / `qi_runtime_registry_invoke_pod`** 与单源零胶水 **`qi bindgen`**（C99 / Rust / Jin），保持纯核心 `#![forbid(unsafe_code)]` 与零副作用确定性（宿主时钟、GPU 温度、磁盘空间等通过显式 POD 遥测快照传入），实测高频控制面调用（`80B ParticleAnchor + 32B HostTelemetry -> 80B ParticleAnchor`，20,000 次稳定测量）：
+
+| 调用路径（同函数 `step_policy`，含完整沙箱计量） | 吞吐 (RPS) | P50 延迟 | P95 延迟 | P99 延迟 | 相对加速 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `qi_runtime_invoke`（端到端 JSON 序列化 + 解析） | 30,962.9 | 27.90 µs | 47.80 µs | 137.80 µs | 1.00× |
+| `qi_runtime_invoke`（预编码 JSON 字节） | 52,976.7 | 17.90 µs | 24.80 µs | 28.30 µs | 1.71× |
+| **`qi_runtime_invoke_pod`（零 JSON 二进制 POD）** | **169,059.0** | **5.70 µs** | **5.80 µs** | **7.30 µs** | **5.46×（vs 预编码 JSON 3.19×，P99 降 18.9×）** |
+| `qi_runtime_registry_invoke`（多租户预编码 JSON） | 42,367.8 | 23.20 µs | 24.70 µs | 29.10 µs | 1.00× |
+| **`qi_runtime_registry_invoke_pod`（多租户零 JSON POD）** | **158,162.8** | **6.10 µs** | **6.30 µs** | **7.80 µs** | **3.73×（`live_handles = 0`）** |
 
 ### v1.2.0 性能榜单、新增能力实测与不退化复验（Windows x64 Release，AMD Ryzen 9 9955HX）
 
@@ -221,8 +233,8 @@ cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_
 .\scripts\verify-enterprise-suite.ps1 -Offline
 
 # 打包并执行零环境裸机包验证
-python scripts\stage-release-archive.py --version 1.2.0 --target windows-x64 --package-sdks --verify-wheel
-python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.2.0-windows-x64.zip --target windows-x64
+python scripts\stage-release-archive.py --version 1.3.0 --target windows-x64 --package-sdks --verify-wheel
+python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.3.0-windows-x64.zip --target windows-x64
 python scripts\verify-no-regression.py --qi-bin target\release\qi.exe --with-release-perf
 ```
 

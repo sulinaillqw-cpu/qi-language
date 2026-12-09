@@ -252,3 +252,277 @@ fn hex_nibble(b: u8) -> Result<u8, CapabilityError> {
         }),
     }
 }
+
+/// One raw-binary recorded Jin kernel invocation (zero JSON/hex on hot path).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryTranscriptEntry {
+    pub seq: u64,
+    pub kernel: String,
+    pub input_sha256: String,
+    pub output_sha256: Option<String>,
+    pub output_bytes: Option<Vec<u8>>,
+    pub error: Option<CapabilityError>,
+}
+
+/// Complete binary transcript enabling 100% offline deterministic replay of
+/// raw binary Qi ⇄ Jin kernel calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryTranscript {
+    pub format_version: u32,
+    pub entries: Vec<BinaryTranscriptEntry>,
+}
+
+impl BinaryTranscript {
+    pub const FORMAT_VERSION: u32 = 1;
+
+    pub fn new(entries: Vec<BinaryTranscriptEntry>) -> Self {
+        Self {
+            format_version: Self::FORMAT_VERSION,
+            entries,
+        }
+    }
+}
+
+enum BinaryBridgeMode {
+    Live,
+    Record(std::sync::Mutex<Vec<BinaryTranscriptEntry>>),
+    Replay(std::sync::Mutex<(Vec<BinaryTranscriptEntry>, usize)>),
+}
+
+/// High-frequency, zero-JSON, zero-hex binary Jin kernel router (`QI_JIN_POD_ABI_V1`).
+///
+/// Preserves Qi's `#![forbid(unsafe_code)]` pure core, default-deny allowlisting,
+/// shared `CancellationToken` & absolute `deadline`, byte/call budgets, and
+/// SHA-256-verified 100% offline deterministic replay without hex or JSON overhead.
+pub struct JinBinaryBridge {
+    kernels: std::collections::BTreeMap<String, Arc<dyn JinKernelInvoker>>,
+    mode: BinaryBridgeMode,
+}
+
+impl Default for JinBinaryBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JinBinaryBridge {
+    pub fn new() -> Self {
+        Self {
+            kernels: std::collections::BTreeMap::new(),
+            mode: BinaryBridgeMode::Live,
+        }
+    }
+
+    pub fn new_recording() -> Self {
+        Self {
+            kernels: std::collections::BTreeMap::new(),
+            mode: BinaryBridgeMode::Record(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn from_transcript(transcript: BinaryTranscript) -> Self {
+        Self {
+            kernels: std::collections::BTreeMap::new(),
+            mode: BinaryBridgeMode::Replay(std::sync::Mutex::new((transcript.entries, 0))),
+        }
+    }
+
+    pub fn register<K>(&mut self, kernel: K) -> &mut Self
+    where
+        K: JinKernelInvoker + 'static,
+    {
+        self.kernels
+            .insert(kernel.spec().name.clone(), Arc::new(kernel));
+        self
+    }
+
+    pub fn snapshot_transcript(&self) -> BinaryTranscript {
+        match &self.mode {
+            BinaryBridgeMode::Record(buf) => {
+                let g = buf.lock().unwrap_or_else(|e| e.into_inner());
+                BinaryTranscript::new(g.clone())
+            }
+            BinaryBridgeMode::Replay(state) => {
+                let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                BinaryTranscript::new(g.0.clone())
+            }
+            BinaryBridgeMode::Live => BinaryTranscript::new(Vec::new()),
+        }
+    }
+
+    pub fn replay_remaining(&self) -> usize {
+        match &self.mode {
+            BinaryBridgeMode::Replay(state) => {
+                let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                g.0.len().saturating_sub(g.1)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Invokes a Jin native kernel directly with raw binary POD bytes (zero JSON, zero hex).
+    pub fn invoke_pod_kernel(
+        &self,
+        kernel_name: &str,
+        input: &[u8],
+        limits: &OperationLimits,
+        budget: &CapabilityBudget,
+        usage: &mut CapabilityUsage,
+    ) -> Result<Vec<u8>, CapabilityError> {
+        check_limits(limits)?;
+        let next_calls = usage.calls.saturating_add(1);
+        if next_calls > budget.max_calls {
+            usage.denied_calls = usage.denied_calls.saturating_add(1);
+            return Err(CapabilityError::BudgetExceeded {
+                resource: "max_calls".to_owned(),
+                limit: budget.max_calls as usize,
+                attempted: next_calls as usize,
+            });
+        }
+        if input.len() > budget.max_request_bytes {
+            usage.denied_calls = usage.denied_calls.saturating_add(1);
+            return Err(CapabilityError::BudgetExceeded {
+                resource: "max_request_bytes".to_owned(),
+                limit: budget.max_request_bytes,
+                attempted: input.len(),
+            });
+        }
+        let next_req = usage.request_bytes.saturating_add(input.len());
+        if next_req > budget.max_total_request_bytes {
+            usage.denied_calls = usage.denied_calls.saturating_add(1);
+            return Err(CapabilityError::BudgetExceeded {
+                resource: "max_total_request_bytes".to_owned(),
+                limit: budget.max_total_request_bytes,
+                attempted: next_req,
+            });
+        }
+
+        let outcome: Result<Vec<u8>, CapabilityError> = match &self.mode {
+            BinaryBridgeMode::Live => {
+                let Some(kernel) = self.kernels.get(kernel_name) else {
+                    usage.denied_calls = usage.denied_calls.saturating_add(1);
+                    return Err(CapabilityError::NotAuthorized {
+                        capability: format!("jin:{kernel_name}"),
+                    });
+                };
+                if input.len() > kernel.spec().max_input_bytes {
+                    usage.denied_calls = usage.denied_calls.saturating_add(1);
+                    return Err(CapabilityError::BudgetExceeded {
+                        resource: "jin.max_input_bytes".to_owned(),
+                        limit: kernel.spec().max_input_bytes,
+                        attempted: input.len(),
+                    });
+                }
+                let out = kernel.execute(input, limits)?;
+                if out.len() > kernel.spec().max_output_bytes {
+                    return Err(CapabilityError::BudgetExceeded {
+                        resource: "jin.max_output_bytes".to_owned(),
+                        limit: kernel.spec().max_output_bytes,
+                        attempted: out.len(),
+                    });
+                }
+                Ok(out)
+            }
+            BinaryBridgeMode::Record(buf) => {
+                let Some(kernel) = self.kernels.get(kernel_name) else {
+                    usage.denied_calls = usage.denied_calls.saturating_add(1);
+                    return Err(CapabilityError::NotAuthorized {
+                        capability: format!("jin:{kernel_name}"),
+                    });
+                };
+                if input.len() > kernel.spec().max_input_bytes {
+                    usage.denied_calls = usage.denied_calls.saturating_add(1);
+                    return Err(CapabilityError::BudgetExceeded {
+                        resource: "jin.max_input_bytes".to_owned(),
+                        limit: kernel.spec().max_input_bytes,
+                        attempted: input.len(),
+                    });
+                }
+                let in_sha = sha256_hex(input);
+                let res = kernel.execute(input, limits).and_then(|out| {
+                    if out.len() > kernel.spec().max_output_bytes {
+                        Err(CapabilityError::BudgetExceeded {
+                            resource: "jin.max_output_bytes".to_owned(),
+                            limit: kernel.spec().max_output_bytes,
+                            attempted: out.len(),
+                        })
+                    } else {
+                        Ok(out)
+                    }
+                });
+                let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = g.len() as u64;
+                match &res {
+                    Ok(out) => g.push(BinaryTranscriptEntry {
+                        seq,
+                        kernel: kernel_name.to_owned(),
+                        input_sha256: in_sha,
+                        output_sha256: Some(sha256_hex(out)),
+                        output_bytes: Some(out.clone()),
+                        error: None,
+                    }),
+                    Err(err) => g.push(BinaryTranscriptEntry {
+                        seq,
+                        kernel: kernel_name.to_owned(),
+                        input_sha256: in_sha,
+                        output_sha256: None,
+                        output_bytes: None,
+                        error: Some(err.clone()),
+                    }),
+                }
+                res
+            }
+            BinaryBridgeMode::Replay(state) => {
+                let in_sha = sha256_hex(input);
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = g.1 as u64;
+                let Some(entry) = g.0.get(g.1).cloned() else {
+                    return Err(CapabilityError::ReplayExhausted {
+                        seq,
+                        capability: format!("jin:{kernel_name}"),
+                    });
+                };
+                if entry.kernel != kernel_name || entry.input_sha256 != in_sha {
+                    return Err(CapabilityError::ReplayMismatch {
+                        seq,
+                        expected_capability: format!("jin:{}", entry.kernel),
+                        actual_capability: format!("jin:{kernel_name}"),
+                        expected_request_sha256: entry.input_sha256,
+                        actual_request_sha256: in_sha,
+                    });
+                }
+                g.1 += 1;
+                usage.replayed_calls = usage.replayed_calls.saturating_add(1);
+                match (entry.output_bytes, entry.error) {
+                    (Some(bytes), None) => Ok(bytes),
+                    (None, Some(err)) => Err(err),
+                    _ => Err(CapabilityError::InvalidPayload {
+                        message: format!("malformed binary transcript entry at seq {seq}"),
+                    }),
+                }
+            }
+        };
+
+        check_limits(limits)?;
+        usage.calls = next_calls;
+        usage.request_bytes = next_req;
+        let out = outcome?;
+        if out.len() > budget.max_response_bytes {
+            return Err(CapabilityError::BudgetExceeded {
+                resource: "max_response_bytes".to_owned(),
+                limit: budget.max_response_bytes,
+                attempted: out.len(),
+            });
+        }
+        let next_resp = usage.response_bytes.saturating_add(out.len());
+        if next_resp > budget.max_total_response_bytes {
+            return Err(CapabilityError::BudgetExceeded {
+                resource: "max_total_response_bytes".to_owned(),
+                limit: budget.max_total_response_bytes,
+                attempted: next_resp,
+            });
+        }
+        usage.response_bytes = next_resp;
+        Ok(out)
+    }
+}

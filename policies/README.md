@@ -25,5 +25,5 @@ qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_
 qi replay --source policies/packs/prompt_injection.qi --dataset policies/packs/golden_prompt_injection.jsonl
 qi replay --source policies/packs/pii_redaction.qi --dataset policies/packs/golden_pii_redaction.jsonl
 qi audit policies/packs/prompt_injection.qi --dataset policies/packs/golden_prompt_injection.jsonl --fuzz-iters 100
-qi cartridge sign --source policies/packs/ssrf_egress.qi --tenant edge-proxy --version v1.2.0 --sign-key priv.hex --out ssrf.envelope.json
+qi cartridge sign --source policies/packs/ssrf_egress.qi --tenant edge-proxy --version v1.3.0 --sign-key priv.hex --out ssrf.envelope.json
 ```

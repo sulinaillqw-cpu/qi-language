@@ -27,6 +27,7 @@ use qi_frontend::{analyze_with_source_function_count, QiSourceFile};
 mod ai_native;
 mod artifact;
 mod bench;
+mod bindgen;
 mod cartridge;
 mod commands;
 mod debug_adapter;
@@ -88,6 +89,7 @@ fn help_text() -> String {
         "    qi playground [--bind ADDR] [--file FILE.qi]  Launch local interactive Qi Web Playground\n",
         "    qi build [--out FILE]  Compile a verified artifact and source identity\n",
         "    qi build --native [FILE.qi] [--out FILE.qiaot] [--c-header FILE.h] [--target host|aarch64-unix] [--json]  Export SHA-256-sealed native AOT machine code\n",
+        "    qi bindgen FILE.qi [--lang c|rust|jin|all] [--out-dir DIR] [--prefix NAME] [--json]  Generate zero-glue C99/Rust/Jin POD ABI bindings\n",
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
         "    qi run-native FILE.qiaot [--function NAME] [--arg VAL ...] [--max-instructions N] [--timeout-ms N] [--json]  Load & run native AOT artifact with zero compile latency\n",
         "    qi audit FILE.qi [--dataset FILE.jsonl] [--function NAME] [--fuzz-iters N] [--json]  One-command static check + golden replay + adversarial fuzz audit\n",
@@ -227,6 +229,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command, path] if command == "run-artifact" => artifact::run_artifact(Path::new(path)),
         [command, rest @ ..] if command == "run-native" => artifact::run_native(rest),
         [command, rest @ ..] if command == "audit" => ai_native::audit_command(rest),
+        [command, rest @ ..] if command == "bindgen" => bindgen::dispatch(rest),
         [command] if command == "pack" => artifact::pack(None),
         [command, flag, path] if command == "pack" && flag == "--out" => {
             artifact::pack(Some(Path::new(path)))

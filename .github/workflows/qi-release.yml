@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 1.2.0)'
+        description: 'Release version label (e.g. 1.3.0)'
         required: false
-        default: '1.2.0'
+        default: '1.3.0'
 
 permissions:
   contents: read
@@ -153,6 +153,22 @@ jobs:
           - **Zero-Rust Python wheels** (`qi_runtime-*.whl`): self-contained `pip install` packages with bundled native `qi_runtime_capi` libraries (`win_amd64`, `manylinux2014_x86_64`, `macosx_13_0_arm64`).
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
           - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
+
+          ### What's New in v1.3.0 (Declarative `@repr(c)` POD Structs, Zero-JSON `QI_JIN_POD_ABI_V1` C ABI, `JinBinaryBridge` & Single-Source `qi bindgen`)
+          - **Declarative `@repr(c)` / `@repr(c, size = N)` Fixed-Layout POD Structs (`qi_frontend` + `qi fmt`)**:
+            - Added `@repr(c)` and `@repr(c, size = N)` struct layout annotations compiled and verified statically in `qi_frontend` (`QI4601` rejects non-POD fields like `String`/`List`/generics; `QI4602` rejects exact byte-size drift at compile time) — zero raw pointers or `unsafe` exposed to `.qi` code, zero bytecode version bump (`v10–v16` 127/127 compat untouched).
+            - Enables passing explicit host telemetry snapshots (`HostTelemetry` with clock / GPU temp / disk free MB) as pure value structs into Qi policy functions while preserving Qi's zero-side-effect determinism.
+          - **Zero-JSON Binary POD Codec & `JinBinaryBridge` (`qi_host_sdk`, `#![forbid(unsafe_code)]`)**:
+            - Added `qi_host_sdk::pod` (pure safe little-endian C99 `#[repr(C)]` encoder/decoder with strict `FiniteFloat` NaN/Inf rejection, strict `Bool(0|1)` validation, and zero-filled padding), `Program::function_pod_layout`, `Program::invoke_pod`, and `MultiTenantRuleRegistry::invoke_pod`.
+            - Added `JinBinaryBridge` + `BinaryTranscript` for raw-binary Qi ⇄ Jin kernel execution with zero JSON / zero hex overhead, unified `CancellationToken` / deadline / byte budgets, and SHA-256-verified **100% deterministic offline replay**.
+          - **Zero-JSON Binary POD C ABI (`qi_runtime_capi` + `qi_runtime_capi.h`)**:
+            - Exported `qi_runtime_function_pod_layout`, `qi_runtime_invoke_pod`, and `qi_runtime_registry_invoke_pod` with stable status codes (`0..=6`: `QI_POD_OK`, `INVALID_HANDLE`, `LAYOUT_MISMATCH`, `INVALID_VALUE`, `LIMIT_EXCEEDED`, `CANCELLED`, `RUNTIME`) and documented reverse `JinKernelExecV1` C ABI signature.
+            - **Measured Speedup (Windows x64 Release, AMD Ryzen 9 9955HX, `80B ParticleAnchor + 32B HostTelemetry -> 80B`, 20k iters)**:
+              - `qi_runtime_invoke_pod`: **`169,059.0 RPS`**, P50 **`5.70 µs`**, P95 **`5.80 µs`**, P99 **`7.30 µs`** (**5.46× faster** than end-to-end JSON `30,962.9 RPS` / P50 `27.90 µs` / P99 `137.80 µs`; **3.19× faster** than pre-serialized JSON `52,976.7 RPS` / P50 `17.90 µs`).
+              - `qi_runtime_registry_invoke_pod`: **`158,162.8 RPS`**, P50 **`6.10 µs`**, P95 **`6.30 µs`** (**3.73× faster** than pre-serialized JSON registry `42,367.8 RPS` / P50 `23.20 µs`, **`live_handles = 0`**).
+          - **Single-Source-of-Truth Zero-Glue `qi bindgen` (`qi_cli`)**:
+            - Added `qi bindgen FILE.qi [--lang c|rust|jin|all] [--out-dir DIR] [--prefix NAME] [--json]`, compiler-verified through `qi_host_sdk`, generating C99 headers (`_Static_assert(sizeof/offsetof)` + typed `qi_runtime_invoke_pod` / `qi_runtime_registry_invoke_pod` inline wrappers), `#![forbid(unsafe_code)]` Rust `#[repr(C)]` modules (verified by `rustc --crate-type lib -D warnings`), and Jin `.lyi` bridge declarations.
+            - Added `pod_bindgen_and_capi` verification gate directly inside `scripts/verify-no-regression.py`.
 
           ### What's New in v1.2.0 (O(1) Map & `qi_std.set`, Multi-Frame Backtraces, Capability Gateway + Qi↔Jin Bridge, Native `.qiaot` AOT & AI Guardrail Packs)
           - **Direction C — Data Structures, Runtime Ergonomics & CI Resilience**:

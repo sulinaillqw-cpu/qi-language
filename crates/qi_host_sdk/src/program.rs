@@ -1,5 +1,6 @@
 //! Reusable trusted Typed compilation and checked invocation through the shared VM.
 use crate::limits::{checkpoint, Measured, OperationLimits, OperationUsage, Stage};
+use crate::pod::{decode_pod_return, encode_pod_args, layout_for_function, PodError, PodFunctionLayout};
 use crate::schema_json::{decode_value, describe_type, encode_value, JsonSchemaError};
 use crate::services::{json as bounded_json, ServiceError, ServiceLimits};
 use crate::stdlib::{attach_qi_std, StdAttachmentMode};
@@ -58,6 +59,14 @@ pub struct MeasuredInvocation<T> {
 }
 
 #[derive(Debug)]
+pub struct MeasuredPodInvocation {
+    pub bytes_written: usize,
+    pub stdout: String,
+    pub usage: OperationUsage,
+    pub timings: StageTimingsUs,
+}
+
+#[derive(Debug)]
 pub enum HostErrorKind {
     Compile(Vec<Diagnostic>),
     Lower(BytecodeLoweringError),
@@ -67,6 +76,7 @@ pub enum HostErrorKind {
     Value(ValueError),
     Runtime(CheckedRuntimeErrorKind),
     SchemaCodec(String),
+    Pod(PodError),
     Service(ServiceError),
     MissingReturn,
 }
@@ -110,7 +120,10 @@ impl HostError {
             HostErrorKind::Service(service) if service.code.ends_with("Exceeded") => {
                 "limit_exceeded"
             }
-            HostErrorKind::Value(_) | HostErrorKind::SchemaCodec(_) | HostErrorKind::Service(_)
+            HostErrorKind::Value(_)
+            | HostErrorKind::SchemaCodec(_)
+            | HostErrorKind::Pod(_)
+            | HostErrorKind::Service(_)
                 if self.stage == Stage::Input =>
             {
                 "invalid_input"
@@ -132,6 +145,7 @@ impl HostError {
             HostErrorKind::Value(err) => format!("{err:?}"),
             HostErrorKind::Runtime(err) => format!("{err:?}"),
             HostErrorKind::SchemaCodec(_) => "QI_SCHEMA_CODEC".into(),
+            HostErrorKind::Pod(_) => "QI_POD_CODEC".into(),
             HostErrorKind::Service(err) => err.code.clone(),
             HostErrorKind::MissingReturn => "QI_MISSING_RETURN".into(),
         }
@@ -160,6 +174,7 @@ impl HostError {
             HostErrorKind::Binding(msg) | HostErrorKind::SchemaCodec(msg) => msg.clone(),
             HostErrorKind::Value(err) => err.to_string(),
             HostErrorKind::Runtime(err) => format!("{err:?}"),
+            HostErrorKind::Pod(err) => err.to_string(),
             HostErrorKind::Service(err) => err.to_string(),
             HostErrorKind::MissingReturn => "function did not return a value".into(),
         }
@@ -1022,6 +1037,197 @@ impl Program {
 
         Ok(MeasuredInvocation {
             value: decoded_value,
+            stdout: execution.stdout,
+            usage,
+            timings: StageTimingsUs {
+                input_us,
+                run_us,
+                output_us,
+                total_us,
+            },
+        })
+    }
+
+    /// Computes the fixed C99 `#[repr(C)]` binary POD input & output layout of `function`.
+    pub fn function_pod_layout(
+        &self,
+        function: &BoundFunction,
+    ) -> Result<PodFunctionLayout, HostError> {
+        if !Arc::ptr_eq(&self.identity, &function.identity) {
+            return Err(self.binding_error("function belongs to another compiled program"));
+        }
+        let (param_types, return_type) = self.function_signature(function)?;
+        layout_for_function(self.schema(), &param_types, &return_type).map_err(|err| {
+            make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Pod(err),
+                None,
+                OperationUsage::default(),
+            )
+        })
+    }
+
+    /// Zero-JSON, zero-hex binary POD invocation (`QI_JIN_POD_ABI_V1`).
+    ///
+    /// Directly decodes fixed-layout C99 little-endian bytes from `in_bytes`,
+    /// executes under full cooperative limits (`CancellationToken`, `deadline`,
+    /// `max_instructions`, JIT/VM parity), and writes the return POD bytes into
+    /// caller-supplied `out_buf` with zero heap output allocation.
+    pub fn invoke_pod(
+        &self,
+        function: &BoundFunction,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        limits: &OperationLimits,
+    ) -> Result<MeasuredPodInvocation, HostError> {
+        let total_start = Instant::now();
+        if !Arc::ptr_eq(&self.identity, &function.identity) {
+            return Err(self.binding_error("function belongs to another compiled program"));
+        }
+        let mut usage = OperationUsage::default();
+        let layout = self.function_pod_layout(function)?;
+        if in_bytes.len() != layout.in_bytes {
+            return Err(make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Pod(PodError::SizeMismatch {
+                    direction: "input",
+                    expected: layout.in_bytes,
+                    actual: in_bytes.len(),
+                }),
+                None,
+                usage,
+            ));
+        }
+        if out_buf.len() < layout.out_bytes {
+            return Err(make_error(
+                &self.sources,
+                Stage::Output,
+                HostErrorKind::Pod(PodError::SizeMismatch {
+                    direction: "output",
+                    expected: layout.out_bytes,
+                    actual: out_buf.len(),
+                }),
+                None,
+                usage,
+            ));
+        }
+
+        let input_start = Instant::now();
+        let mut input = self.context(limits).map_err(|error| {
+            make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Value(error),
+                None,
+                usage.clone(),
+            )
+        })?;
+        let encoded_res = encode_pod_args(&mut input, &layout, in_bytes).and_then(|args| {
+            checkpoint(limits)?;
+            Ok(args)
+        });
+        usage.input_values = Some(input.usage());
+        usage.input_lists = Some(input.list_usage());
+        let input_us = input_start.elapsed().as_micros() as u64;
+        let encoded_args = encoded_res.map_err(|err| {
+            make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Pod(err),
+                None,
+                usage.clone(),
+            )
+        })?;
+        drop(input);
+
+        let run_start = Instant::now();
+        let result = qi_jit::try_run_checked_function_with_lists(
+            &self.verified,
+            self.jit_cache_key(),
+            function.function,
+            &encoded_args,
+            &limits.execution,
+            &limits.lists,
+        )
+        .unwrap_or_else(|| {
+            run_checked_function_with_lists(
+                &self.verified,
+                function.function,
+                &encoded_args,
+                &limits.execution,
+                &limits.lists,
+            )
+        });
+        let run_us = run_start.elapsed().as_micros() as u64;
+        let execution = match result {
+            Ok(res) => {
+                usage.execution = Some(res.execution.execution_usage);
+                usage.runtime_values = Some(res.execution.value_usage);
+                usage.runtime_lists = Some(res.list_usage);
+                res.execution
+            }
+            Err(failure) => {
+                usage.execution = Some(failure.error.execution_usage);
+                usage.runtime_values = Some(failure.error.value_usage);
+                usage.runtime_lists = Some(failure.list_usage);
+                return Err(make_runtime_error(
+                    &self.sources,
+                    Stage::Run,
+                    HostErrorKind::Runtime(failure.error.kind),
+                    failure.error.span,
+                    &failure.error.backtrace,
+                    usage,
+                ));
+            }
+        };
+
+        let output_start = Instant::now();
+        let bytes_written = if layout.out_bytes == 0 {
+            checkpoint(limits).map_err(|error| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Value(error),
+                    None,
+                    usage.clone(),
+                )
+            })?;
+            0
+        } else {
+            let mut output = self.context(limits).map_err(|error| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Value(error),
+                    None,
+                    usage.clone(),
+                )
+            })?;
+            let decoded =
+                decode_pod_return(&mut output, &layout.ret, execution.return_value.as_ref(), out_buf)
+                    .and_then(|n| {
+                        checkpoint(limits)?;
+                        Ok(n)
+                    });
+            usage.output_values = Some(output.usage());
+            usage.output_lists = Some(output.list_usage());
+            decoded.map_err(|err| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Pod(err),
+                    None,
+                    usage.clone(),
+                )
+            })?
+        };
+        let output_us = output_start.elapsed().as_micros() as u64;
+        let total_us = total_start.elapsed().as_micros() as u64;
+
+        Ok(MeasuredPodInvocation {
+            bytes_written,
             stdout: execution.stdout,
             usage,
             timings: StageTimingsUs {
