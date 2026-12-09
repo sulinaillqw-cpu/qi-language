@@ -146,7 +146,7 @@ def build_node_tarball(repo: Path, release_dir: Path, out_dir: Path, version: st
     pkg_json = json.loads((repo / "sdk" / "node" / "package.json").read_text(encoding="utf-8"))
     pkg_json["version"] = clean_ver
     pkg_json["bin"] = {"qi-mcp-guardrail": "./bin/qi-mcp-guardrail.mjs"}
-    pkg_json["files"] = ["index.mjs", "index.d.ts", "bin/", "native/"]
+    pkg_json["files"] = ["index.mjs", "wire.mjs", "index.d.ts", "bin/", "native/"]
 
     with tempfile.TemporaryDirectory(prefix="qi-node-pkg-") as tmp:
         pkg_dir = Path(tmp) / "package"
@@ -154,6 +154,7 @@ def build_node_tarball(repo: Path, release_dir: Path, out_dir: Path, version: st
         (pkg_dir / "bin").mkdir(parents=True)
         (pkg_dir / "package.json").write_text(json.dumps(pkg_json, indent=2) + "\n", encoding="utf-8")
         shutil.copy2(repo / "sdk" / "node" / "index.mjs", pkg_dir / "index.mjs")
+        shutil.copy2(repo / "sdk" / "node" / "wire.mjs", pkg_dir / "wire.mjs")
         shutil.copy2(repo / "sdk" / "node" / "index.d.ts", pkg_dir / "index.d.ts")
         shutil.copy2(napi_src, pkg_dir / "native" / "qi_runtime_napi.node")
         shutil.copy2(
@@ -187,6 +188,7 @@ def verify_wheel_standalone(whl_path: Path) -> None:
             "reg.deploy_shadow('t', 'v2', 'fun add1(x: Int) -> Int { return x + 2 }\\nfun main() {}'); "
             "r = reg.invoke('t', 'add1', [41]); "
             "assert r['value'] == 42 and r['shadow']['shadow_value'] == 43 and r['shadow']['matched'] is False; "
+            "assert reg.invoke_bin('t', 'add1', [41]) == 42; "
             "reg.close(); "
             "assert rt.live_handle_count() == 0; "
             "print('STANDALONE_WHEEL_OK')"
@@ -208,7 +210,7 @@ def verify_wheel_standalone(whl_path: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="1.3.0")
+    parser.add_argument("--version", default="1.4.0")
     parser.add_argument("--target", default=detect_target(), choices=sorted(TARGET_MAP))
     parser.add_argument("--package-sdks", action="store_true", help="Also build self-contained Python .whl and Node .tgz")
     parser.add_argument("--verify-wheel", action="store_true", help="Verify generated Python wheel in an isolated temp dir")

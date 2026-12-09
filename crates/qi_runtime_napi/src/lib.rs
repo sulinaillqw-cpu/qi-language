@@ -177,8 +177,7 @@ unsafe fn read_u32(env: NapiEnv, val: NapiValue, t: &NapiTable) -> Result<u32, &
     Ok(out)
 }
 
-unsafe fn json_buf(env: NapiEnv, t: &NapiTable, value: &Value) -> NapiValue {
-    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+unsafe fn raw_buf(env: NapiEnv, t: &NapiTable, bytes: &[u8]) -> NapiValue {
     let mut out = ptr::null_mut();
     let mut ignored = ptr::null_mut();
     let ptr_in = if bytes.is_empty() { ptr::null() } else { bytes.as_ptr() as *const c_void };
@@ -186,6 +185,34 @@ unsafe fn json_buf(env: NapiEnv, t: &NapiTable, value: &Value) -> NapiValue {
         return throw_msg(env, t, "failed to allocate return Buffer");
     }
     out
+}
+
+unsafe fn read_buf_mut_slice<'a>(
+    env: NapiEnv,
+    val: NapiValue,
+    t: &NapiTable,
+) -> Result<&'a mut [u8], &'static str> {
+    let mut is_buf = false;
+    if (t.is_buffer)(env, val, &mut is_buf) != NAPI_OK || !is_buf {
+        return Err("expected Node Buffer argument");
+    }
+    let mut ptr_data = ptr::null_mut();
+    let mut len = 0usize;
+    if (t.get_buffer_info)(env, val, &mut ptr_data, &mut len) != NAPI_OK {
+        return Err("napi_get_buffer_info failed");
+    }
+    if len > MAX_NAPI_BUFFER_BYTES {
+        return Err("buffer exceeds 32 MiB limit");
+    }
+    if len == 0 || ptr_data.is_null() {
+        return Ok(&mut []);
+    }
+    Ok(slice::from_raw_parts_mut(ptr_data as *mut u8, len))
+}
+
+unsafe fn json_buf(env: NapiEnv, t: &NapiTable, value: &Value) -> NapiValue {
+    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    raw_buf(env, t, &bytes)
 }
 
 unsafe fn wrap_cb<F>(env: NapiEnv, info: NapiCallbackInfo, f: F) -> NapiValue
@@ -435,6 +462,101 @@ unsafe extern "C" fn cb_sign_rule(env: NapiEnv, info: NapiCallbackInfo) -> NapiV
     })
 }
 
+unsafe extern "C" fn cb_function_pod_layout(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0] = get_args::<1>(env, info, t).map_err(str::to_owned)?;
+        let fn_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        let mut out = [0u8; 12];
+        match api::function_pod_layout(fn_h) {
+            Ok((in_b, out_b)) => {
+                out[0..4].copy_from_slice(&0i32.to_le_bytes());
+                out[4..8].copy_from_slice(&(in_b as u32).to_le_bytes());
+                out[8..12].copy_from_slice(&(out_b as u32).to_le_bytes());
+            }
+            Err(code) => {
+                out[0..4].copy_from_slice(&code.to_le_bytes());
+            }
+        }
+        Ok(raw_buf(env, t, &out))
+    })
+}
+
+unsafe extern "C" fn cb_invoke_pod(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0, a1, a2, a3, a4, a5] = get_args::<6>(env, info, t).map_err(str::to_owned)?;
+        let fn_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        let in_buf = read_buf(env, a1, t).map_err(str::to_owned)?;
+        let out_slice = read_buf_mut_slice(env, a2, t).map_err(str::to_owned)?;
+        let max_ins = read_i64(env, a3, t).map_err(str::to_owned)?.max(0) as u64;
+        let timeout_ms = read_i64(env, a4, t).map_err(str::to_owned)?.max(0) as u64;
+        let cancel_h = read_i64(env, a5, t).map_err(str::to_owned)?;
+        let rc = match api::invoke_pod(fn_h, &in_buf, out_slice, max_ins, timeout_ms, cancel_h) {
+            Ok(_) => 0i32,
+            Err(code) => code,
+        };
+        let mut out = ptr::null_mut();
+        (t.create_int32)(env, rc, &mut out);
+        Ok(out)
+    })
+}
+
+unsafe extern "C" fn cb_registry_invoke_pod(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = get_args::<8>(env, info, t).map_err(str::to_owned)?;
+        let reg_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        let tenant_b = read_buf(env, a1, t).map_err(str::to_owned)?;
+        let fn_b = read_buf(env, a2, t).map_err(str::to_owned)?;
+        let tenant = std::str::from_utf8(&tenant_b).map_err(|_| "tenant must be UTF-8".to_owned())?;
+        let fn_name = std::str::from_utf8(&fn_b).map_err(|_| "fn_name must be UTF-8".to_owned())?;
+        let in_buf = read_buf(env, a3, t).map_err(str::to_owned)?;
+        let out_slice = read_buf_mut_slice(env, a4, t).map_err(str::to_owned)?;
+        let max_ins = read_i64(env, a5, t).map_err(str::to_owned)?.max(0) as u64;
+        let timeout_ms = read_i64(env, a6, t).map_err(str::to_owned)?.max(0) as u64;
+        let cancel_h = read_i64(env, a7, t).map_err(str::to_owned)?;
+        let rc = match api::registry_invoke_pod(
+            reg_h, tenant, fn_name, &in_buf, out_slice, max_ins, timeout_ms, cancel_h,
+        ) {
+            Ok(_) => 0i32,
+            Err(code) => code,
+        };
+        let mut out = ptr::null_mut();
+        (t.create_int32)(env, rc, &mut out);
+        Ok(out)
+    })
+}
+
+unsafe extern "C" fn cb_invoke_bin(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0, a1, a2, a3, a4] = get_args::<5>(env, info, t).map_err(str::to_owned)?;
+        let fn_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        let args_bin = read_buf(env, a1, t).map_err(str::to_owned)?;
+        let max_ins = read_i64(env, a2, t).map_err(str::to_owned)?.max(0) as u64;
+        let timeout_ms = read_i64(env, a3, t).map_err(str::to_owned)?.max(0) as u64;
+        let cancel_h = read_i64(env, a4, t).map_err(str::to_owned)?;
+        let resp = api::invoke_bin(fn_h, &args_bin, max_ins, timeout_ms, cancel_h);
+        Ok(raw_buf(env, t, &resp))
+    })
+}
+
+unsafe extern "C" fn cb_registry_invoke_bin(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0, a1, a2, a3, a4, a5, a6] = get_args::<7>(env, info, t).map_err(str::to_owned)?;
+        let reg_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        let tenant_b = read_buf(env, a1, t).map_err(str::to_owned)?;
+        let fn_b = read_buf(env, a2, t).map_err(str::to_owned)?;
+        let tenant = std::str::from_utf8(&tenant_b).map_err(|_| "tenant must be UTF-8".to_owned())?;
+        let fn_name = std::str::from_utf8(&fn_b).map_err(|_| "fn_name must be UTF-8".to_owned())?;
+        let args_bin = read_buf(env, a3, t).map_err(str::to_owned)?;
+        let max_ins = read_i64(env, a4, t).map_err(str::to_owned)?.max(0) as u64;
+        let timeout_ms = read_i64(env, a5, t).map_err(str::to_owned)?.max(0) as u64;
+        let cancel_h = read_i64(env, a6, t).map_err(str::to_owned)?;
+        let resp = api::registry_invoke_bin(
+            reg_h, tenant, fn_name, &args_bin, max_ins, timeout_ms, cancel_h,
+        );
+        Ok(raw_buf(env, t, &resp))
+    })
+}
+
 unsafe fn export_fn(env: NapiEnv, exports: NapiValue, t: &NapiTable, name: &CStr, cb: NapiCallback) {
     let mut fn_val = ptr::null_mut();
     if (t.create_function)(env, name.as_ptr(), usize::MAX, cb, ptr::null_mut(), &mut fn_val) == NAPI_OK {
@@ -475,6 +597,11 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
         (b"registryFree\0", cb_registry_free),
         (b"keygen\0", cb_keygen),
         (b"signRule\0", cb_sign_rule),
+        (b"functionPodLayout\0", cb_function_pod_layout),
+        (b"invokePod\0", cb_invoke_pod),
+        (b"registryInvokePod\0", cb_registry_invoke_pod),
+        (b"invokeBin\0", cb_invoke_bin),
+        (b"registryInvokeBin\0", cb_registry_invoke_bin),
     ];
     for &(name_bytes, cb) in entries {
         let cname = CStr::from_bytes_with_nul_unchecked(name_bytes);

@@ -234,6 +234,32 @@ public final class QiRuntime {
             return res;
         }
 
+        public int[] podLayout() {
+            if (fnHandle <= 0) throw new IllegalStateException("BoundFunction is closed");
+            byte[] raw = NativeBridge.functionPodLayout(fnHandle);
+            java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            int rc = bb.getInt();
+            if (rc != 0) throw new QiException("invalid_input", "pod", "QI_POD_" + rc, "pod layout failed (" + rc + ")");
+            return new int[] { bb.getInt(), bb.getInt() };
+        }
+
+        public byte[] invokePod(byte[] inBytes, int outCap, long maxInstructions, long timeoutMs, CancelToken cancelToken) {
+            if (fnHandle <= 0) throw new IllegalStateException("BoundFunction is closed");
+            long cancelH = cancelToken == null ? 0L : cancelToken.handle;
+            byte[] framed = NativeBridge.invokePod(fnHandle, inBytes, outCap, maxInstructions, timeoutMs, cancelH);
+            int rc = framed[0] & 0xFF;
+            if (rc != 0) throw new QiException("source_failure", "pod", "QI_POD_" + rc, "invokePod failed (" + rc + ")");
+            return java.util.Arrays.copyOfRange(framed, 1, framed.length);
+        }
+
+        public Object invokeBin(List<?> args, long maxInstructions, long timeoutMs, CancelToken cancelToken) {
+            if (fnHandle <= 0) throw new IllegalStateException("BoundFunction is closed");
+            byte[] frame = QiWire.encodeArgs(args);
+            long cancelH = cancelToken == null ? 0L : cancelToken.handle;
+            byte[] resp = NativeBridge.invokeBin(fnHandle, frame, maxInstructions, timeoutMs, cancelH);
+            return QiWire.decodeResponse(resp);
+        }
+
         @Override
         public void close() {
             if (fnHandle > 0) {
@@ -434,6 +460,38 @@ public final class QiRuntime {
             Map<String, Object> res = decode(NativeBridge.registryInvoke(handle, encode(req), cancelH));
             if (!Boolean.TRUE.equals(res.get("ok"))) throw toException(res);
             return res;
+        }
+
+        public byte[] invokePod(String tenantId, String fnName, byte[] inBytes, int outCap, long maxInstructions, long timeoutMs, CancelToken cancelToken) {
+            long cancelH = cancelToken == null ? 0L : cancelToken.handle;
+            byte[] framed = NativeBridge.registryInvokePod(
+                handle,
+                tenantId.getBytes(StandardCharsets.UTF_8),
+                fnName.getBytes(StandardCharsets.UTF_8),
+                inBytes,
+                outCap,
+                maxInstructions,
+                timeoutMs,
+                cancelH
+            );
+            int rc = framed[0] & 0xFF;
+            if (rc != 0) throw new QiException("source_failure", "pod", "QI_POD_" + rc, "registryInvokePod failed (" + rc + ")");
+            return java.util.Arrays.copyOfRange(framed, 1, framed.length);
+        }
+
+        public Object invokeBin(String tenantId, String fnName, List<?> args, long maxInstructions, long timeoutMs, CancelToken cancelToken) {
+            byte[] frame = QiWire.encodeArgs(args);
+            long cancelH = cancelToken == null ? 0L : cancelToken.handle;
+            byte[] resp = NativeBridge.registryInvokeBin(
+                handle,
+                tenantId.getBytes(StandardCharsets.UTF_8),
+                fnName.getBytes(StandardCharsets.UTF_8),
+                frame,
+                maxInstructions,
+                timeoutMs,
+                cancelH
+            );
+            return QiWire.decodeResponse(resp);
         }
 
         public String prometheusMetrics() {

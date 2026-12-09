@@ -887,6 +887,44 @@ impl MultiTenantRuleRegistry {
         }
     }
 
+    /// Zero-JSON multi-tenant binary wire invocation (`QI_BIN_ABI_V1`).
+    pub fn invoke_bin(
+        &self,
+        tenant_id: &str,
+        function_name: &str,
+        args_bin: &[u8],
+        limits: &OperationLimits,
+    ) -> Result<Result<MeasuredInvocation<Vec<u8>>, HostError>, RegistryError> {
+        let (slot, _shadow_pair, counters) = self.tenant_slots_and_counters(tenant_id)?;
+        let bound = match slot.program.bind_any(function_name) {
+            Ok(bound) => bound,
+            Err(error) => {
+                let _ = self.record_failure(&slot, &counters, function_name, &error);
+                return Ok(Err(error));
+            }
+        };
+        match slot.program.invoke_bin(&bound, args_bin, limits) {
+            Ok(inv) => {
+                slot.consecutive_failures.store(0, Ordering::Relaxed);
+                counters.calls_total.fetch_add(1, Ordering::Relaxed);
+                counters.calls_ok.fetch_add(1, Ordering::Relaxed);
+                if let Some(exec) = inv.usage.execution {
+                    counters
+                        .instructions_total
+                        .fetch_add(exec.instructions, Ordering::Relaxed);
+                }
+                counters
+                    .duration_us_total
+                    .fetch_add(inv.timings.total_us, Ordering::Relaxed);
+                Ok(Ok(inv))
+            }
+            Err(error) => {
+                let _ = self.record_failure(&slot, &counters, function_name, &error);
+                Ok(Err(error))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_shadow(
         &self,

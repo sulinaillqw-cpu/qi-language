@@ -1,6 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  decodeBinResponse,
+  encodeBinArgs,
+  qiEnum,
+  qiFloat,
+  qiPosStruct,
+  qiSome,
+} from "./wire.mjs";
+
+export { decodeBinResponse, encodeBinArgs, qiEnum, qiFloat, qiPosStruct, qiSome };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -131,6 +141,43 @@ export class BoundFunction {
     const res = fromJsonBuf(this._addon.invoke(this._programHandle, this._handle, toBuf(args), limBuf, cancelH));
     if (!res.ok) throw new QiInvocationError(res);
     return res;
+  }
+  podLayout() {
+    if (this._handle <= 0n) {
+      throw new QiRuntimeError({ stage: "pod", code: "ClosedHandle", message: "function handle is closed" });
+    }
+    const buf = this._addon.functionPodLayout(this._handle);
+    const rc = buf.readInt32LE(0);
+    if (rc !== 0) {
+      throw new QiInvocationError({ ok: false, status: rc, stage: "pod", code: `QI_POD_${rc}`, message: `pod layout failed with status ${rc}` });
+    }
+    return { inBytes: buf.readUInt32LE(4), outBytes: buf.readUInt32LE(8) };
+  }
+  invokePod(inBuf, outBuf, options = {}) {
+    if (this._handle <= 0n) {
+      throw new QiRuntimeError({ stage: "pod", code: "ClosedHandle", message: "function handle is closed" });
+    }
+    const maxIns = BigInt(options.maxInstructions ?? 0);
+    const timeoutMs = BigInt(options.timeoutMs ?? 0);
+    const cancelH = options.cancelToken ? options.cancelToken.handle : 0n;
+    const rc = this._addon.invokePod(this._handle, inBuf, outBuf, maxIns, timeoutMs, cancelH);
+    if (rc !== 0) {
+      throw new QiInvocationError({ ok: false, status: rc, stage: "pod", code: `QI_POD_${rc}`, message: `invokePod failed with status ${rc}` });
+    }
+    return outBuf;
+  }
+  invokeBin(args = [], options = {}) {
+    if (this._handle <= 0n) {
+      throw new QiRuntimeError({ stage: "run", code: "ClosedHandle", message: "function handle is closed" });
+    }
+    const frame = encodeBinArgs(args);
+    const maxIns = BigInt(options.maxInstructions ?? 0);
+    const timeoutMs = BigInt(options.timeoutMs ?? 0);
+    const cancelH = options.cancelToken ? options.cancelToken.handle : 0n;
+    const resp = this._addon.invokeBin(this._handle, frame, maxIns, timeoutMs, cancelH);
+    const decoded = decodeBinResponse(resp);
+    if (decoded.status !== 0) throw new QiInvocationError(decoded.error);
+    return decoded.value;
   }
   close() {
     if (this._handle > 0n) {
@@ -301,6 +348,43 @@ export class RuleRegistry {
     );
     if (!res.ok) throw new QiInvocationError(res);
     return res;
+  }
+  invokePod(tenantId, fnName, inBuf, outBuf, options = {}) {
+    const maxIns = BigInt(options.maxInstructions ?? 0);
+    const timeoutMs = BigInt(options.timeoutMs ?? 0);
+    const cancelH = options.cancelToken ? options.cancelToken.handle : 0n;
+    const rc = this._addon.registryInvokePod(
+      this._handle,
+      Buffer.from(tenantId, "utf8"),
+      Buffer.from(fnName, "utf8"),
+      inBuf,
+      outBuf,
+      maxIns,
+      timeoutMs,
+      cancelH
+    );
+    if (rc !== 0) {
+      throw new QiInvocationError({ ok: false, status: rc, stage: "pod", code: `QI_POD_${rc}`, message: `registryInvokePod failed with status ${rc}` });
+    }
+    return outBuf;
+  }
+  invokeBin(tenantId, fnName, args = [], options = {}) {
+    const frame = encodeBinArgs(args);
+    const maxIns = BigInt(options.maxInstructions ?? 0);
+    const timeoutMs = BigInt(options.timeoutMs ?? 0);
+    const cancelH = options.cancelToken ? options.cancelToken.handle : 0n;
+    const resp = this._addon.registryInvokeBin(
+      this._handle,
+      Buffer.from(tenantId, "utf8"),
+      Buffer.from(fnName, "utf8"),
+      frame,
+      maxIns,
+      timeoutMs,
+      cancelH
+    );
+    const decoded = decodeBinResponse(resp);
+    if (decoded.status !== 0) throw new QiInvocationError(decoded.error);
+    return decoded.value;
   }
   prometheusMetrics() {
     const res = fromJsonBuf(this._addon.registryMetrics(this._handle));

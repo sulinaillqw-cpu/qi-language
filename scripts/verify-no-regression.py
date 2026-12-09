@@ -279,6 +279,8 @@ def check_pod_bindgen_and_capi(qi_bin: Path) -> dict:
             lib.qi_runtime_function_pod_layout.restype = ctypes.c_int32
             lib.qi_runtime_invoke_pod.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t), ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int64]
             lib.qi_runtime_invoke_pod.restype = ctypes.c_int32
+            lib.qi_runtime_invoke_bin.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int64]
+            lib.qi_runtime_invoke_bin.restype = QiByteBuffer
             lib.qi_runtime_function_free.argtypes = [ctypes.c_int64]
             lib.qi_runtime_program_free.argtypes = [ctypes.c_int64]
             lib.qi_runtime_buffer_free.argtypes = [QiByteBuffer]
@@ -306,13 +308,31 @@ def check_pod_bindgen_and_capi(qi_bin: Path) -> dict:
             nan_buf = (ctypes.c_ubyte * 112).from_buffer_copy(bad_nan)
             rc_nan = lib.qi_runtime_invoke_pod(fn_h.value, nan_buf, 112, out_buf, 80, ctypes.byref(written), 100000, 1000, 0)
             written_nan = written.value
+
+            # Also verify QI_BIN_ABI_V1 on variable-length String + Struct
+            bin_src = 'struct Out {\n    allow: Bool\n    tag: String\n}\nfun check(s: String) -> Out {\n    return Out(allow: !string_contains(s, "DROP"), tag: "ok:" + s)\n}\nfun main() {}\n'
+            req_b = json.dumps({"name": "bin.qi", "source": bin_src, "include_std": "none"}).encode()
+            prog_b = ctypes.c_int64(0)
+            bb1 = lib.qi_runtime_compile(req_b, len(req_b), ctypes.byref(prog_b))
+            lib.qi_runtime_buffer_free(bb1)
+            fn_b = ctypes.c_int64(0)
+            bb2 = lib.qi_runtime_bind_function(prog_b.value, b"check", 5, None, 0, ctypes.byref(fn_b))
+            lib.qi_runtime_buffer_free(bb2)
+            wire_arg = b"\x01" + struct.pack("<I", 1) + b"\x05" + struct.pack("<I", 4) + b"safe"
+            bb3 = lib.qi_runtime_invoke_bin(fn_b.value, wire_arg, len(wire_arg), 100000, 1000, 0)
+            wire_resp = ctypes.string_at(bb3.ptr, bb3.len)
+            lib.qi_runtime_buffer_free(bb3)
+            bin_ok = len(wire_resp) > 4 and wire_resp[0] == 1 and wire_resp[1] == 0 and b"ok:safe" in wire_resp
+            lib.qi_runtime_function_free(fn_b.value)
+            lib.qi_runtime_program_free(prog_b.value)
+
             lib.qi_runtime_function_free(fn_h.value)
             lib.qi_runtime_program_free(prog.value)
             end_h = lib.qi_runtime_live_handle_count()
             capi_ok = (
                 rc_l == 0 and in_sz.value == 112 and out_sz.value == 80
                 and rc_ok == 0 and written_ok == 80 and out_vals[8] == 50.0 and out_vals[9] == 1
-                and rc_nan == 3 and written_nan == 0 and end_h == base_h
+                and rc_nan == 3 and written_nan == 0 and bin_ok and end_h == base_h
             )
         except Exception as exc:
             return {"name": "pod_bindgen_and_capi", "ok": False, "error": str(exc)}

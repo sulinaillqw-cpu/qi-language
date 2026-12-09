@@ -165,6 +165,24 @@ using (var reg = rt.CreateRegistry())
         if (afterPromote.RootElement.GetProperty("value").GetString() != "29.99")
             throw new Exception("PromoteShadow failed in .NET SDK");
     }
+
+    // Zero-JSON QI_BIN_ABI_V1 & QI_JIN_POD_ABI_V1 over .NET P/Invoke
+    var binTax = reg.InvokeBin("erp-dotnet", "calc_tax", new object?[] { "199.95", "0.13" }, maxInstructions: 500_000, timeoutMs: 250);
+    if ((string?)binTax != "29.99")
+        throw new Exception($"Unexpected .NET InvokeBin result: {binTax}");
+}
+
+using (var podProg = rt.Compile("@repr(c, size = 16)\nstruct Pair {\n    a: Int\n    b: Int\n}\nfun sum_pair(p: Pair) -> Int { return p.a + p.b }\nfun main() {}", includeStd: "none"))
+using (var sumFn = podProg.Bind("sum_pair"))
+{
+    var (inB, outB) = sumFn.PodLayout();
+    if (inB != 16 || outB != 8) throw new Exception($"Unexpected POD layout {inB}/{outB}");
+    var inBuf = new byte[16];
+    System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(inBuf.AsSpan(0, 8), 19);
+    System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(inBuf.AsSpan(8, 8), 23);
+    var outBuf = sumFn.InvokePod(inBuf, 8, maxInstructions: 100_000, timeoutMs: 1000);
+    if (System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(outBuf) != 42)
+        throw new Exception("Unexpected .NET InvokePod result");
 }
 
 var finalHandles = rt.LiveHandleCount();

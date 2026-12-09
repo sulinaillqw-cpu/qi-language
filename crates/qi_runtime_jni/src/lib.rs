@@ -364,3 +364,173 @@ pub extern "system" fn Java_dev_qi_runtime_NativeBridge_registryFree<'caller>(
         1
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_dev_qi_runtime_NativeBridge_functionPodLayout<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    fn_handle: jlong,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env| -> NativeResult<JByteArray<'caller>> {
+            let mut out = [0u8; 12];
+            match api::function_pod_layout(fn_handle) {
+                Ok((in_b, out_b)) => {
+                    out[0..4].copy_from_slice(&0i32.to_le_bytes());
+                    out[4..8].copy_from_slice(&(in_b as u32).to_le_bytes());
+                    out[8..12].copy_from_slice(&(out_b as u32).to_le_bytes());
+                }
+                Err(code) => {
+                    out[0..4].copy_from_slice(&code.to_le_bytes());
+                }
+            }
+            Ok(env.byte_array_from_slice(&out)?)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_qi_runtime_NativeBridge_invokePod<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    fn_handle: jlong,
+    in_bytes: JByteArray<'caller>,
+    out_cap: jint,
+    max_instructions: jlong,
+    timeout_ms: jlong,
+    cancel_handle: jlong,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env| -> NativeResult<JByteArray<'caller>> {
+            let in_data = read_bytes(env, &in_bytes)?;
+            let cap = usize::try_from(out_cap.max(0)).unwrap_or(0).min(MAX_JNI_INPUT_BYTES);
+            let mut framed = vec![0u8; 1 + cap];
+            match api::invoke_pod(
+                fn_handle,
+                &in_data,
+                &mut framed[1..],
+                max_instructions.max(0) as u64,
+                timeout_ms.max(0) as u64,
+                cancel_handle,
+            ) {
+                Ok(written) => {
+                    framed[0] = 0;
+                    framed.truncate(1 + written);
+                }
+                Err(code) => {
+                    framed[0] = code as u8;
+                    framed.truncate(1);
+                }
+            }
+            Ok(env.byte_array_from_slice(&framed)?)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_qi_runtime_NativeBridge_registryInvokePod<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    registry_handle: jlong,
+    tenant_bytes: JByteArray<'caller>,
+    fn_name_bytes: JByteArray<'caller>,
+    in_bytes: JByteArray<'caller>,
+    out_cap: jint,
+    max_instructions: jlong,
+    timeout_ms: jlong,
+    cancel_handle: jlong,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env| -> NativeResult<JByteArray<'caller>> {
+            let tenant_raw = read_bytes(env, &tenant_bytes)?;
+            let fn_raw = read_bytes(env, &fn_name_bytes)?;
+            let tenant = std::str::from_utf8(&tenant_raw)
+                .map_err(|e| NativeError(format!("invalid UTF-8 tenant: {e}")))?;
+            let fn_name = std::str::from_utf8(&fn_raw)
+                .map_err(|e| NativeError(format!("invalid UTF-8 function name: {e}")))?;
+            let in_data = read_bytes(env, &in_bytes)?;
+            let cap = usize::try_from(out_cap.max(0)).unwrap_or(0).min(MAX_JNI_INPUT_BYTES);
+            let mut framed = vec![0u8; 1 + cap];
+            match api::registry_invoke_pod(
+                registry_handle,
+                tenant,
+                fn_name,
+                &in_data,
+                &mut framed[1..],
+                max_instructions.max(0) as u64,
+                timeout_ms.max(0) as u64,
+                cancel_handle,
+            ) {
+                Ok(written) => {
+                    framed[0] = 0;
+                    framed.truncate(1 + written);
+                }
+                Err(code) => {
+                    framed[0] = code as u8;
+                    framed.truncate(1);
+                }
+            }
+            Ok(env.byte_array_from_slice(&framed)?)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_qi_runtime_NativeBridge_invokeBin<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    fn_handle: jlong,
+    args_bin: JByteArray<'caller>,
+    max_instructions: jlong,
+    timeout_ms: jlong,
+    cancel_handle: jlong,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env| -> NativeResult<JByteArray<'caller>> {
+            let args = read_bytes(env, &args_bin)?;
+            let resp = api::invoke_bin(
+                fn_handle,
+                &args,
+                max_instructions.max(0) as u64,
+                timeout_ms.max(0) as u64,
+                cancel_handle,
+            );
+            Ok(env.byte_array_from_slice(&resp)?)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_qi_runtime_NativeBridge_registryInvokeBin<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _this: JObject<'caller>,
+    registry_handle: jlong,
+    tenant_bytes: JByteArray<'caller>,
+    fn_name_bytes: JByteArray<'caller>,
+    args_bin: JByteArray<'caller>,
+    max_instructions: jlong,
+    timeout_ms: jlong,
+    cancel_handle: jlong,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env| -> NativeResult<JByteArray<'caller>> {
+            let tenant_raw = read_bytes(env, &tenant_bytes)?;
+            let fn_raw = read_bytes(env, &fn_name_bytes)?;
+            let tenant = std::str::from_utf8(&tenant_raw)
+                .map_err(|e| NativeError(format!("invalid UTF-8 tenant: {e}")))?;
+            let fn_name = std::str::from_utf8(&fn_raw)
+                .map_err(|e| NativeError(format!("invalid UTF-8 function name: {e}")))?;
+            let args = read_bytes(env, &args_bin)?;
+            let resp = api::registry_invoke_bin(
+                registry_handle,
+                tenant,
+                fn_name,
+                &args,
+                max_instructions.max(0) as u64,
+                timeout_ms.max(0) as u64,
+                cancel_handle,
+            );
+            Ok(env.byte_array_from_slice(&resp)?)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}

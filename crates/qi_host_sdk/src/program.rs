@@ -1,6 +1,7 @@
 //! Reusable trusted Typed compilation and checked invocation through the shared VM.
 use crate::limits::{checkpoint, Measured, OperationLimits, OperationUsage, Stage};
 use crate::pod::{decode_pod_return, encode_pod_args, layout_for_function, PodError, PodFunctionLayout};
+use crate::wire::{decode_bin_args, encode_bin_ok_response, WireError};
 use crate::schema_json::{decode_value, describe_type, encode_value, JsonSchemaError};
 use crate::services::{json as bounded_json, ServiceError, ServiceLimits};
 use crate::stdlib::{attach_qi_std, StdAttachmentMode};
@@ -77,6 +78,7 @@ pub enum HostErrorKind {
     Runtime(CheckedRuntimeErrorKind),
     SchemaCodec(String),
     Pod(PodError),
+    Wire(WireError),
     Service(ServiceError),
     MissingReturn,
 }
@@ -95,6 +97,8 @@ impl HostError {
     pub fn category(&self) -> &'static str {
         match &self.kind {
             HostErrorKind::Value(ValueError::Cancelled)
+            | HostErrorKind::Pod(PodError::Value(ValueError::Cancelled))
+            | HostErrorKind::Wire(WireError::Value(ValueError::Cancelled))
             | HostErrorKind::Runtime(CheckedRuntimeErrorKind::Cancelled)
             | HostErrorKind::Runtime(CheckedRuntimeErrorKind::Value {
                 error: ValueError::Cancelled,
@@ -106,6 +110,18 @@ impl HostError {
                 | ValueError::ListElementsExceeded
                 | ValueError::ArrayRequestBytesExceeded,
             )
+            | HostErrorKind::Pod(PodError::Value(
+                ValueError::DeadlineExceeded
+                | ValueError::LimitExceeded { .. }
+                | ValueError::ListElementsExceeded
+                | ValueError::ArrayRequestBytesExceeded,
+            ))
+            | HostErrorKind::Wire(WireError::Value(
+                ValueError::DeadlineExceeded
+                | ValueError::LimitExceeded { .. }
+                | ValueError::ListElementsExceeded
+                | ValueError::ArrayRequestBytesExceeded,
+            ))
             | HostErrorKind::Runtime(
                 CheckedRuntimeErrorKind::DeadlineExceeded
                 | CheckedRuntimeErrorKind::LimitExceeded { .. },
@@ -123,6 +139,7 @@ impl HostError {
             HostErrorKind::Value(_)
             | HostErrorKind::SchemaCodec(_)
             | HostErrorKind::Pod(_)
+            | HostErrorKind::Wire(_)
             | HostErrorKind::Service(_)
                 if self.stage == Stage::Input =>
             {
@@ -146,6 +163,7 @@ impl HostError {
             HostErrorKind::Runtime(err) => format!("{err:?}"),
             HostErrorKind::SchemaCodec(_) => "QI_SCHEMA_CODEC".into(),
             HostErrorKind::Pod(_) => "QI_POD_CODEC".into(),
+            HostErrorKind::Wire(_) => "QI_BIN_WIRE".into(),
             HostErrorKind::Service(err) => err.code.clone(),
             HostErrorKind::MissingReturn => "QI_MISSING_RETURN".into(),
         }
@@ -175,6 +193,7 @@ impl HostError {
             HostErrorKind::Value(err) => err.to_string(),
             HostErrorKind::Runtime(err) => format!("{err:?}"),
             HostErrorKind::Pod(err) => err.to_string(),
+            HostErrorKind::Wire(err) => err.to_string(),
             HostErrorKind::Service(err) => err.to_string(),
             HostErrorKind::MissingReturn => "function did not return a value".into(),
         }
@@ -1228,6 +1247,162 @@ impl Program {
 
         Ok(MeasuredPodInvocation {
             bytes_written,
+            stdout: execution.stdout,
+            usage,
+            timings: StageTimingsUs {
+                input_us,
+                run_us,
+                output_us,
+                total_us,
+            },
+        })
+    }
+
+    /// Zero-JSON full-type binary wire invocation (`QI_BIN_ABI_V1`).
+    ///
+    /// Decodes variable-length Qi arguments (`String`, `List`, `Map`, `Struct`,
+    /// `Enum`, `Option`, `Result`, scalars) straight from `args_bin` into
+    /// `CheckedValue`, runs under full cooperative limits, and returns a
+    /// complete `[version=1, status=0, tagged_value]` binary response frame.
+    pub fn invoke_bin(
+        &self,
+        function: &BoundFunction,
+        args_bin: &[u8],
+        limits: &OperationLimits,
+    ) -> Result<MeasuredInvocation<Vec<u8>>, HostError> {
+        let total_start = Instant::now();
+        if !Arc::ptr_eq(&self.identity, &function.identity) {
+            return Err(self.binding_error("function belongs to another compiled program"));
+        }
+        let mut usage = OperationUsage::default();
+        let (param_types, return_type) = self.function_signature(function)?;
+        let schema = self.schema();
+
+        let input_start = Instant::now();
+        let mut input = self.context(limits).map_err(|error| {
+            make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Value(error),
+                None,
+                usage.clone(),
+            )
+        })?;
+        let decoded_res = decode_bin_args(&mut input, schema, &param_types, args_bin, limits)
+            .and_then(|args| {
+                checkpoint(limits)?;
+                Ok(args)
+            });
+        usage.input_values = Some(input.usage());
+        usage.input_lists = Some(input.list_usage());
+        let input_us = input_start.elapsed().as_micros() as u64;
+        let encoded_args = decoded_res.map_err(|err| {
+            make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Wire(err),
+                None,
+                usage.clone(),
+            )
+        })?;
+        drop(input);
+
+        let run_start = Instant::now();
+        let result = qi_jit::try_run_checked_function_with_lists(
+            &self.verified,
+            self.jit_cache_key(),
+            function.function,
+            &encoded_args,
+            &limits.execution,
+            &limits.lists,
+        )
+        .unwrap_or_else(|| {
+            run_checked_function_with_lists(
+                &self.verified,
+                function.function,
+                &encoded_args,
+                &limits.execution,
+                &limits.lists,
+            )
+        });
+        let run_us = run_start.elapsed().as_micros() as u64;
+        let execution = match result {
+            Ok(result) => {
+                usage.execution = Some(result.execution.execution_usage);
+                usage.runtime_values = Some(result.execution.value_usage);
+                usage.runtime_lists = Some(result.list_usage);
+                result.execution
+            }
+            Err(failure) => {
+                usage.execution = Some(failure.error.execution_usage);
+                usage.runtime_values = Some(failure.error.value_usage);
+                usage.runtime_lists = Some(failure.list_usage);
+                return Err(make_runtime_error(
+                    &self.sources,
+                    Stage::Run,
+                    HostErrorKind::Runtime(failure.error.kind),
+                    failure.error.span,
+                    &failure.error.backtrace,
+                    usage,
+                ));
+            }
+        };
+
+        let output_start = Instant::now();
+        let response_frame = if return_type == Type::Unit {
+            checkpoint(limits).map_err(|error| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Value(error),
+                    None,
+                    usage.clone(),
+                )
+            })?;
+            vec![crate::wire::QI_BIN_VERSION, crate::wire::QI_BIN_OK, crate::wire::TAG_UNIT]
+        } else {
+            let value = execution.return_value.ok_or_else(|| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::MissingReturn,
+                    None,
+                    usage.clone(),
+                )
+            })?;
+            let mut output = self.context(limits).map_err(|error| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Value(error),
+                    None,
+                    usage.clone(),
+                )
+            })?;
+            let encoded =
+                encode_bin_ok_response(&mut output, schema, &return_type, &value, limits).and_then(
+                    |bytes| {
+                        checkpoint(limits)?;
+                        Ok(bytes)
+                    },
+                );
+            usage.output_values = Some(output.usage());
+            usage.output_lists = Some(output.list_usage());
+            encoded.map_err(|err| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Wire(err),
+                    None,
+                    usage.clone(),
+                )
+            })?
+        };
+        let output_us = output_start.elapsed().as_micros() as u64;
+        let total_us = total_start.elapsed().as_micros() as u64;
+
+        Ok(MeasuredInvocation {
+            value: response_frame,
             stdout: execution.stdout,
             usage,
             timings: StageTimingsUs {

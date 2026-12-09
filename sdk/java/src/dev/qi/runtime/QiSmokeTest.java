@@ -171,6 +171,28 @@ public final class QiSmokeTest {
             if (!"55.00".equals(promoted.get("value"))) {
                 throw new AssertionError("Promote shadow failed over JNI: " + promoted);
             }
+
+            // Zero-JSON QI_BIN_ABI_V1 over JNI
+            Object binQuote = reg.invokeBin("bank-java", "quote", Arrays.asList("19.99", 3L), 500000L, 250L, null);
+            if (!"55.00".equals(binQuote)) {
+                throw new AssertionError("Unexpected JNI invokeBin result: " + binQuote);
+            }
+        }
+
+        // Zero-JSON QI_JIN_POD_ABI_V1 over JNI
+        try (QiRuntime.Program podProg = rt.compile("@repr(c, size = 16)\nstruct Pair {\n    a: Int\n    b: Int\n}\nfun sum_pair(p: Pair) -> Int { return p.a + p.b }\nfun main() {}", "pod.qi", "none");
+             QiRuntime.BoundFunction sumFn = podProg.bind("sum_pair")) {
+            int[] layout = sumFn.podLayout();
+            if (layout[0] != 16 || layout[1] != 8) {
+                throw new AssertionError("Unexpected JNI POD layout: " + Arrays.toString(layout));
+            }
+            java.nio.ByteBuffer inBb = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            inBb.putLong(19L).putLong(23L);
+            byte[] outBytes = sumFn.invokePod(inBb.array(), 8, 100000L, 1000L, null);
+            long sum = java.nio.ByteBuffer.wrap(outBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong();
+            if (sum != 42L) {
+                throw new AssertionError("Unexpected JNI invokePod sum: " + sum);
+            }
         }
 
         long finalHandles = rt.liveHandleCount();

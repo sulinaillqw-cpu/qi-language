@@ -7,7 +7,9 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from .wire import decode_bin_response, encode_bin_args
 
 
 class QiByteBuffer(ctypes.Structure):
@@ -187,7 +189,77 @@ def _load_capi(lib_path: Optional[str] = None) -> ctypes.CDLL:
     lib.qi_runtime_buffer_free.argtypes = [QiByteBuffer]
     lib.qi_runtime_buffer_free.restype = None
 
+    lib.qi_runtime_function_pod_layout.argtypes = [
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.qi_runtime_function_pod_layout.restype = ctypes.c_int32
+
+    lib.qi_runtime_invoke_pod.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_int64,
+    ]
+    lib.qi_runtime_invoke_pod.restype = ctypes.c_int32
+
+    lib.qi_runtime_registry_invoke_pod.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_int64,
+    ]
+    lib.qi_runtime_registry_invoke_pod.restype = ctypes.c_int32
+
+    lib.qi_runtime_invoke_bin.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_int64,
+    ]
+    lib.qi_runtime_invoke_bin.restype = QiByteBuffer
+
+    lib.qi_runtime_registry_invoke_bin.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_int64,
+    ]
+    lib.qi_runtime_registry_invoke_bin.restype = QiByteBuffer
+
     return lib
+
+
+def _take_bytes(lib: ctypes.CDLL, buf: QiByteBuffer) -> bytes:
+    try:
+        if not buf.ptr or buf.len == 0:
+            return b""
+        return ctypes.string_at(buf.ptr, buf.len)
+    finally:
+        lib.qi_runtime_buffer_free(buf)
 
 
 def _take_json(lib: ctypes.CDLL, buf: QiByteBuffer) -> Dict[str, Any]:
@@ -284,6 +356,81 @@ class BoundFunction:
         if not payload.get("ok"):
             raise QiInvocationError(payload)
         return payload
+
+    def pod_layout(self) -> Tuple[int, int]:
+        """Returns `(in_bytes, out_bytes)` for a `@repr(c)` POD-compatible Qi function."""
+        if self._fn_handle <= 0:
+            raise QiRuntimeError({"code": "ClosedHandle", "stage": "pod", "message": "function handle is closed"})
+        in_sz = ctypes.c_size_t(0)
+        out_sz = ctypes.c_size_t(0)
+        rc = int(self._lib.qi_runtime_function_pod_layout(self._fn_handle, ctypes.byref(in_sz), ctypes.byref(out_sz)))
+        if rc != 0:
+            raise QiInvocationError({"ok": False, "status": rc, "stage": "pod", "code": f"QI_POD_{rc}", "message": f"pod layout query failed with status {rc}"})
+        return int(in_sz.value), int(out_sz.value)
+
+    def invoke_pod(
+        self,
+        in_bytes: bytes | bytearray | memoryview,
+        out_cap: Optional[int] = None,
+        *,
+        max_instructions: int = 0,
+        timeout_ms: int = 0,
+        cancel_token: Optional[CancelToken] = None,
+    ) -> bytes:
+        """Zero-JSON fixed-layout POD invocation (`QI_JIN_POD_ABI_V1`)."""
+        if self._fn_handle <= 0:
+            raise QiRuntimeError({"code": "ClosedHandle", "stage": "pod", "message": "function handle is closed"})
+        if out_cap is None:
+            _, out_cap = self.pod_layout()
+        in_buf = (ctypes.c_ubyte * len(in_bytes)).from_buffer_copy(in_bytes) if len(in_bytes) else None
+        out_buf = (ctypes.c_ubyte * out_cap)() if out_cap else None
+        written = ctypes.c_size_t(0)
+        cancel_h = cancel_token.handle if cancel_token else 0
+        rc = int(
+            self._lib.qi_runtime_invoke_pod(
+                self._fn_handle,
+                in_buf,
+                len(in_bytes),
+                out_buf,
+                out_cap,
+                ctypes.byref(written),
+                max_instructions,
+                timeout_ms,
+                cancel_h,
+            )
+        )
+        if rc != 0:
+            raise QiInvocationError({"ok": False, "status": rc, "stage": "pod", "code": f"QI_POD_{rc}", "message": f"qi_runtime_invoke_pod failed with status {rc}"})
+        return bytes(out_buf[: written.value]) if out_buf is not None else b""
+
+    def invoke_bin(
+        self,
+        args: Any = None,
+        *,
+        max_instructions: int = 0,
+        timeout_ms: int = 0,
+        cancel_token: Optional[CancelToken] = None,
+    ) -> Any:
+        """Zero-JSON full-type binary wire invocation (`QI_BIN_ABI_V1`), returning the decoded value directly."""
+        if self._fn_handle <= 0:
+            raise QiRuntimeError({"code": "ClosedHandle", "stage": "invoke", "message": "function handle is closed"})
+        frame = encode_bin_args(args)
+        cancel_h = cancel_token.handle if cancel_token else 0
+        raw = _take_bytes(
+            self._lib,
+            self._lib.qi_runtime_invoke_bin(
+                self._fn_handle,
+                frame,
+                len(frame),
+                max_instructions,
+                timeout_ms,
+                cancel_h,
+            ),
+        )
+        status, value = decode_bin_response(raw)
+        if status != 0:
+            raise QiInvocationError(value)
+        return value
 
     def close(self) -> None:
         if self._fn_handle > 0:
@@ -542,6 +689,80 @@ class RuleRegistry:
         if not res.get("ok"):
             raise QiInvocationError(res)
         return res
+
+    def invoke_pod(
+        self,
+        tenant_id: str,
+        function: str,
+        in_bytes: bytes | bytearray | memoryview,
+        out_cap: int,
+        *,
+        max_instructions: int = 0,
+        timeout_ms: int = 0,
+        cancel_token: Optional[CancelToken] = None,
+    ) -> bytes:
+        """Zero-JSON multi-tenant binary POD invocation (`QI_JIN_POD_ABI_V1`)."""
+        t_b = tenant_id.encode("utf-8")
+        f_b = function.encode("utf-8")
+        in_buf = (ctypes.c_ubyte * len(in_bytes)).from_buffer_copy(in_bytes) if len(in_bytes) else None
+        out_buf = (ctypes.c_ubyte * out_cap)() if out_cap else None
+        written = ctypes.c_size_t(0)
+        cancel_h = cancel_token.handle if cancel_token else 0
+        rc = int(
+            self._lib.qi_runtime_registry_invoke_pod(
+                self._handle,
+                t_b,
+                len(t_b),
+                f_b,
+                len(f_b),
+                in_buf,
+                len(in_bytes),
+                out_buf,
+                out_cap,
+                ctypes.byref(written),
+                max_instructions,
+                timeout_ms,
+                cancel_h,
+            )
+        )
+        if rc != 0:
+            raise QiInvocationError({"ok": False, "status": rc, "stage": "pod", "code": f"QI_POD_{rc}", "message": f"qi_runtime_registry_invoke_pod failed with status {rc}"})
+        return bytes(out_buf[: written.value]) if out_buf is not None else b""
+
+    def invoke_bin(
+        self,
+        tenant_id: str,
+        function: str,
+        args: Any = None,
+        *,
+        max_instructions: int = 0,
+        timeout_ms: int = 0,
+        cancel_token: Optional[CancelToken] = None,
+    ) -> Any:
+        """Zero-JSON multi-tenant binary wire invocation (`QI_BIN_ABI_V1`), returning the decoded value directly."""
+        t_b = tenant_id.encode("utf-8")
+        f_b = function.encode("utf-8")
+        frame = encode_bin_args(args)
+        cancel_h = cancel_token.handle if cancel_token else 0
+        raw = _take_bytes(
+            self._lib,
+            self._lib.qi_runtime_registry_invoke_bin(
+                self._handle,
+                t_b,
+                len(t_b),
+                f_b,
+                len(f_b),
+                frame,
+                len(frame),
+                max_instructions,
+                timeout_ms,
+                cancel_h,
+            ),
+        )
+        status, value = decode_bin_response(raw)
+        if status != 0:
+            raise QiInvocationError(value)
+        return value
 
     def prometheus_metrics(self) -> str:
         res = _take_json(self._lib, self._lib.qi_runtime_registry_metrics(self._handle))

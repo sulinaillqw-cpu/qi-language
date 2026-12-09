@@ -261,6 +261,62 @@ func (f *BoundFunction) Invoke(args any, timeoutMs int64, maxInstructions uint64
 	return parsePayload(raw)
 }
 
+func (f *BoundFunction) PodLayout() (int, int, error) {
+	var inB, outB C.size_t
+	rc := int(C.qi_runtime_function_pod_layout(C.int64_t(f.fnHandle), &inB, &outB))
+	if rc != 0 {
+		return 0, 0, &RuntimeError{Outcome: "invalid_input", Stage: "pod", Code: fmt.Sprintf("QI_POD_%d", rc), Message: fmt.Sprintf("pod layout failed (%d)", rc)}
+	}
+	return int(inB), int(outB), nil
+}
+
+func (f *BoundFunction) InvokePod(inBytes []byte, outCap int, maxInstructions uint64, timeoutMs uint64, cancel *CancelToken) ([]byte, error) {
+	outBuf := make([]byte, outCap)
+	var written C.size_t
+	var cancelH C.int64_t
+	if cancel != nil {
+		cancelH = C.int64_t(cancel.handle)
+	}
+	rc := int(C.qi_runtime_invoke_pod(
+		C.int64_t(f.fnHandle),
+		bytesPtr(inBytes),
+		C.size_t(len(inBytes)),
+		bytesPtr(outBuf),
+		C.size_t(len(outBuf)),
+		&written,
+		C.uint64_t(maxInstructions),
+		C.uint64_t(timeoutMs),
+		cancelH,
+	))
+	if rc != 0 {
+		return nil, &RuntimeError{Outcome: "source_failure", Stage: "pod", Code: fmt.Sprintf("QI_POD_%d", rc), Message: fmt.Sprintf("qi_runtime_invoke_pod failed (%d)", rc)}
+	}
+	return outBuf[:int(written)], nil
+}
+
+func (f *BoundFunction) InvokeBin(args []any, maxInstructions uint64, timeoutMs uint64, cancel *CancelToken) (any, error) {
+	frame, err := EncodeBinArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	var cancelH C.int64_t
+	if cancel != nil {
+		cancelH = C.int64_t(cancel.handle)
+	}
+	raw, err := takeBuffer(C.qi_runtime_invoke_bin(
+		C.int64_t(f.fnHandle),
+		bytesPtr(frame),
+		C.size_t(len(frame)),
+		C.uint64_t(maxInstructions),
+		C.uint64_t(timeoutMs),
+		cancelH,
+	))
+	if err != nil {
+		return nil, err
+	}
+	return DecodeBinResponse(raw)
+}
+
 func (f *BoundFunction) Close() {
 	if f.fnHandle > 0 {
 		C.qi_runtime_function_free(C.int64_t(f.fnHandle))
@@ -457,6 +513,58 @@ func (r *RuleRegistry) Invoke(tenantID, fnName string, args any, timeoutMs int64
 		return nil, err
 	}
 	return parsePayload(raw)
+}
+
+func (r *RuleRegistry) InvokePod(tenantID, fnName string, inBytes []byte, outCap int, maxInstructions uint64, timeoutMs uint64, cancel *CancelToken) ([]byte, error) {
+	tBytes := []byte(tenantID)
+	fBytes := []byte(fnName)
+	outBuf := make([]byte, outCap)
+	var written C.size_t
+	var cancelH C.int64_t
+	if cancel != nil {
+		cancelH = C.int64_t(cancel.handle)
+	}
+	rc := int(C.qi_runtime_registry_invoke_pod(
+		C.int64_t(r.handle),
+		bytesPtr(tBytes), C.size_t(len(tBytes)),
+		bytesPtr(fBytes), C.size_t(len(fBytes)),
+		bytesPtr(inBytes), C.size_t(len(inBytes)),
+		bytesPtr(outBuf), C.size_t(len(outBuf)),
+		&written,
+		C.uint64_t(maxInstructions),
+		C.uint64_t(timeoutMs),
+		cancelH,
+	))
+	if rc != 0 {
+		return nil, &RuntimeError{Outcome: "source_failure", Stage: "pod", Code: fmt.Sprintf("QI_POD_%d", rc), Message: fmt.Sprintf("qi_runtime_registry_invoke_pod failed (%d)", rc)}
+	}
+	return outBuf[:int(written)], nil
+}
+
+func (r *RuleRegistry) InvokeBin(tenantID, fnName string, args []any, maxInstructions uint64, timeoutMs uint64, cancel *CancelToken) (any, error) {
+	tBytes := []byte(tenantID)
+	fBytes := []byte(fnName)
+	frame, err := EncodeBinArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	var cancelH C.int64_t
+	if cancel != nil {
+		cancelH = C.int64_t(cancel.handle)
+	}
+	raw, err := takeBuffer(C.qi_runtime_registry_invoke_bin(
+		C.int64_t(r.handle),
+		bytesPtr(tBytes), C.size_t(len(tBytes)),
+		bytesPtr(fBytes), C.size_t(len(fBytes)),
+		bytesPtr(frame), C.size_t(len(frame)),
+		C.uint64_t(maxInstructions),
+		C.uint64_t(timeoutMs),
+		cancelH,
+	))
+	if err != nil {
+		return nil, err
+	}
+	return DecodeBinResponse(raw)
 }
 
 func (r *RuleRegistry) PrometheusMetrics() (string, error) {

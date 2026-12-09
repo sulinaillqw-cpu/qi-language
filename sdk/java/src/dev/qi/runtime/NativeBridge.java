@@ -24,6 +24,11 @@ public final class NativeBridge {
     static native int registryFree(long regHandle);
     static native byte[] keygen();
     static native byte[] signRule(byte[] reqJson);
+    static native byte[] functionPodLayout(long fnHandle);
+    static native byte[] invokePod(long fnHandle, byte[] inBytes, int outCap, long maxInstructions, long timeoutMs, long cancelHandle);
+    static native byte[] registryInvokePod(long regHandle, byte[] tenantUtf8, byte[] fnNameUtf8, byte[] inBytes, int outCap, long maxInstructions, long timeoutMs, long cancelHandle);
+    static native byte[] invokeBin(long fnHandle, byte[] argsBin, long maxInstructions, long timeoutMs, long cancelHandle);
+    static native byte[] registryInvokeBin(long regHandle, byte[] tenantUtf8, byte[] fnNameUtf8, byte[] argsBin, long maxInstructions, long timeoutMs, long cancelHandle);
 
     private NativeBridge() {}
 }

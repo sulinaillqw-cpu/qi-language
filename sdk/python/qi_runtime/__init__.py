@@ -9,16 +9,23 @@ from .client import (
     live_handle_count,
 )
 from .guardrail import QiToolGuard, ToolBlockedError
+from .wire import QiEnum, QiMap, QiPosStruct, QiSome, decode_bin_response, encode_bin_args
 
 __all__ = [
     "BoundFunction",
     "CancelToken",
     "Program",
+    "QiEnum",
     "QiInvocationError",
+    "QiMap",
+    "QiPosStruct",
     "QiRuntime",
     "QiRuntimeError",
+    "QiSome",
     "QiToolGuard",
     "RuleRegistry",
     "ToolBlockedError",
+    "decode_bin_response",
+    "encode_bin_args",
     "live_handle_count",
 ]

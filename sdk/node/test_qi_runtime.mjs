@@ -168,6 +168,63 @@ try {
   }], { timeoutMs: 250, maxInstructions: 500_000 });
   assert.equal(afterPromote.value.allow, false);
   assert.equal(afterPromote.value.rule_id, "FIN-V2-005");
+
+  // Zero-JSON QI_BIN_ABI_V1 & QI_JIN_POD_ABI_V1 over N-API
+  const binSrc = `
+@repr(c, size = 16)
+struct Pair {
+    a: Int
+    b: Int
+}
+struct GuardOut {
+    allow: Bool
+    tag: String
+}
+fun sum_pair(p: Pair) -> Int { return p.a + p.b }
+fun check_bin(tool: String, sql: String, strict: Bool) -> GuardOut {
+    if strict && string_contains(sql, "DROP") {
+        return GuardOut(allow: false, tag: "DENY:" + tool)
+    }
+    return GuardOut(allow: true, tag: "OK:" + tool)
+}
+fun main() {}
+`;
+  const bp = rt.compile(binSrc, { includeStd: "none" });
+  try {
+    const fnPod = bp.bind("sum_pair");
+    const layout = fnPod.podLayout();
+    assert.deepEqual(layout, { inBytes: 16, outBytes: 8 });
+    const inBuf = Buffer.alloc(16);
+    inBuf.writeBigInt64LE(19n, 0);
+    inBuf.writeBigInt64LE(23n, 8);
+    const outBuf = Buffer.alloc(8);
+    fnPod.invokePod(inBuf, outBuf, { maxInstructions: 100_000, timeoutMs: 1000 });
+    assert.equal(outBuf.readBigInt64LE(0), 42n);
+
+    const fnBin = bp.bind("check_bin");
+    const deny = fnBin.invokeBin(["sql", '{"q":"DROP TABLE x"}', true], { maxInstructions: 100_000, timeoutMs: 1000 });
+    assert.deepEqual(deny, { allow: false, tag: "DENY:sql" });
+    const allow = fnBin.invokeBin(["sql", "SELECT 1", true], { maxInstructions: 100_000, timeoutMs: 1000 });
+    assert.deepEqual(allow, { allow: true, tag: "OK:sql" });
+    fnPod.close();
+    fnBin.close();
+  } finally {
+    bp.close();
+  }
+  const regBin = rt.registry();
+  try {
+    regBin.deploy("t-wire", "v1", binSrc, { includeStd: "none" });
+    const inBuf = Buffer.alloc(16);
+    inBuf.writeBigInt64LE(100n, 0);
+    inBuf.writeBigInt64LE(23n, 8);
+    const outBuf = Buffer.alloc(8);
+    regBin.invokePod("t-wire", "sum_pair", inBuf, outBuf);
+    assert.equal(outBuf.readBigInt64LE(0), 123n);
+    const rb = regBin.invokeBin("t-wire", "check_bin", ["db", "DROP", true]);
+    assert.deepEqual(rb, { allow: false, tag: "DENY:db" });
+  } finally {
+    regBin.close();
+  }
 } finally {
   guard.close();
 }

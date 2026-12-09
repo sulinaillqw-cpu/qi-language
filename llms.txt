@@ -1,4 +1,4 @@
-# Qi (奇语言) v1.3 — AI Agent Reference Card (llms.txt)
+# Qi (奇语言) v1.4 — AI Agent Reference Card (llms.txt)
 # Deterministic, zero-unsafe, bounded-resource language bridging human/user intent <-> computing systems (.qi -> .lybc / .qiaot)
 # Repo: https://github.com/sulinaillqw-cpu/qi-language
 
@@ -77,4 +77,5 @@ fun main() {
 - `qi audit FILE.qi [--dataset FILE.jsonl] [--fuzz-iters 50] [--json]` — One-command static check + golden replay + adversarial fuzz audit.
 - `qi build --native FILE.qi [--out FILE.qiaot] [--c-header FILE.h]` & `qi run-native FILE.qiaot --function NAME --arg VAL` — Zero-compile-latency SHA-256-sealed native AOT machine code export & execution.
 - `qi bindgen FILE.qi [--lang c|rust|jin|all] [--out-dir DIR] [--prefix NAME] [--json]` — Single-source-of-truth zero-glue C99 (`_Static_assert` + `qi_runtime_invoke_pod`), Rust (`#[repr(C)]` `#![forbid(unsafe_code)]`), and Jin (`.lyi`) POD ABI binding generator (`QI_JIN_POD_ABI_V1`).
+- **Dual Zero-JSON Binary ABIs (`QI_JIN_POD_ABI_V1` + `QI_BIN_ABI_V1`)**: Use `@repr(c)` / `@repr(c, size = N)` + `invoke_pod` for fixed C99 numeric/telemetry structs (`169k RPS` / `5.7 µs`); use `invoke_bin` (`QI_BIN_ABI_V1` native binary wire format across Python, Node N-API, C#/.NET, Java JNI, Go cgo & Rust) for variable-length `String`, `List<T>`, `Map<K, V>`, `Struct`, and `Enum` calls with zero JSON escaping or `serde_json` tree overhead (`1.7×–2.0×` faster end-to-end on real AI guardrails).
 - `qi mcp` — Native Stdio JSON-RPC 2.0 MCP server (`qi_spec`, `qi_check`, `qi_fix_and_format`, `qi_run`, `qi_bench`, `qi_shadow_diff`, `qi_audit`).

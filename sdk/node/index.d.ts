@@ -48,6 +48,12 @@ export class ToolBlockedError extends Error {
 }
 
 export function liveHandleCount(addonPath?: string): bigint;
+export function encodeBinArgs(args?: unknown): Buffer;
+export function decodeBinResponse(buf: Buffer): { status: number; value?: unknown; error?: Record<string, unknown> };
+export function qiFloat(v: number): unknown;
+export function qiPosStruct(fields: unknown[]): unknown;
+export function qiEnum(variant: string, ...payloads: unknown[]): unknown;
+export function qiSome(v: unknown): unknown;
 
 export class CancelToken {
   readonly handle: bigint;
@@ -60,6 +66,9 @@ export class BoundFunction {
   readonly name: string;
   readonly signature: Record<string, unknown>;
   invoke<T = unknown>(args?: unknown, options?: InvokeOptions): InvocationResult<T>;
+  podLayout(): { inBytes: number; outBytes: number };
+  invokePod(inBuf: Buffer, outBuf: Buffer, options?: InvokeOptions): Buffer;
+  invokeBin<T = unknown>(args?: unknown, options?: InvokeOptions): T;
   close(): void;
 }
 
@@ -83,6 +92,8 @@ export class RuleRegistry {
   setAutoRollback(tenantId: string, options?: { maxConsecutiveFailures?: number; rollbackOnLimitExceeded?: boolean; rollbackOnSourceFailure?: boolean }): Record<string, unknown>;
   rollback(tenantId: string): DeploymentInfo;
   invoke<T = unknown>(tenantId: string, fnName: string, args?: unknown, options?: InvokeOptions): InvocationResult<T>;
+  invokePod(tenantId: string, fnName: string, inBuf: Buffer, outBuf: Buffer, options?: InvokeOptions): Buffer;
+  invokeBin<T = unknown>(tenantId: string, fnName: string, args?: unknown, options?: InvokeOptions): T;
   prometheusMetrics(): string;
   recentAudits(limit?: number): Array<Record<string, unknown>>;
   recentShadowDiffs(limit?: number): Array<Record<string, unknown>>;

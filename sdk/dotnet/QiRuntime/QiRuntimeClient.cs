@@ -130,6 +130,67 @@ internal static partial class NativeMethods
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void qi_runtime_buffer_free(QiByteBuffer buffer);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int qi_runtime_function_pod_layout(
+        long fnHandle,
+        out UIntPtr outInBytes,
+        out UIntPtr outOutBytes
+    );
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int qi_runtime_invoke_pod(
+        long fnHandle,
+        byte[]? inPtr,
+        UIntPtr inLen,
+        byte[]? outPtr,
+        UIntPtr outCap,
+        out UIntPtr outLenWritten,
+        ulong maxInstructions,
+        ulong timeoutMs,
+        long cancelHandle
+    );
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int qi_runtime_registry_invoke_pod(
+        long registryHandle,
+        byte[] tenantPtr,
+        UIntPtr tenantLen,
+        byte[] fnNamePtr,
+        UIntPtr fnNameLen,
+        byte[]? inPtr,
+        UIntPtr inLen,
+        byte[]? outPtr,
+        UIntPtr outCap,
+        out UIntPtr outLenWritten,
+        ulong maxInstructions,
+        ulong timeoutMs,
+        long cancelHandle
+    );
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_invoke_bin(
+        long fnHandle,
+        byte[] argsBinPtr,
+        UIntPtr argsBinLen,
+        ulong maxInstructions,
+        ulong timeoutMs,
+        long cancelHandle
+    );
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern QiByteBuffer qi_runtime_registry_invoke_bin(
+        long registryHandle,
+        byte[] tenantPtr,
+        UIntPtr tenantLen,
+        byte[] fnNamePtr,
+        UIntPtr fnNameLen,
+        byte[] argsBinPtr,
+        UIntPtr argsBinLen,
+        ulong maxInstructions,
+        ulong timeoutMs,
+        long cancelHandle
+    );
 }
 
 public class QiRuntimeException : Exception
@@ -221,6 +282,49 @@ public sealed class QiBoundFunction : IDisposable
             throw err;
         }
         return doc;
+    }
+
+    public (int InBytes, int OutBytes) PodLayout()
+    {
+        if (_fnHandle <= 0) throw new ObjectDisposedException(nameof(QiBoundFunction));
+        var rc = NativeMethods.qi_runtime_function_pod_layout(_fnHandle, out var inB, out var outB);
+        if (rc != 0) throw new QiRuntimeException("invalid_input", "pod", $"QI_POD_{rc}", $"pod layout failed ({rc})");
+        return (checked((int)inB), checked((int)outB));
+    }
+
+    public byte[] InvokePod(byte[] inBytes, int outCap, ulong maxInstructions = 0, ulong timeoutMs = 0, QiCancelToken? cancelToken = null)
+    {
+        if (_fnHandle <= 0) throw new ObjectDisposedException(nameof(QiBoundFunction));
+        var outBuf = outCap > 0 ? new byte[outCap] : Array.Empty<byte>();
+        var rc = NativeMethods.qi_runtime_invoke_pod(
+            _fnHandle,
+            inBytes.Length > 0 ? inBytes : null,
+            (UIntPtr)inBytes.Length,
+            outCap > 0 ? outBuf : null,
+            (UIntPtr)outCap,
+            out var written,
+            maxInstructions,
+            timeoutMs,
+            cancelToken?.Handle ?? 0
+        );
+        if (rc != 0) throw new QiRuntimeException("source_failure", "pod", $"QI_POD_{rc}", $"qi_runtime_invoke_pod failed ({rc})");
+        var w = checked((int)written);
+        return w == outBuf.Length ? outBuf : outBuf[..w];
+    }
+
+    public object? InvokeBin(object?[]? args = null, ulong maxInstructions = 0, ulong timeoutMs = 0, QiCancelToken? cancelToken = null)
+    {
+        if (_fnHandle <= 0) throw new ObjectDisposedException(nameof(QiBoundFunction));
+        var frame = QiWire.EncodeArgs(args);
+        var raw = QiRuntime.TakeBytes(NativeMethods.qi_runtime_invoke_bin(
+            _fnHandle,
+            frame,
+            (UIntPtr)frame.Length,
+            maxInstructions,
+            timeoutMs,
+            cancelToken?.Handle ?? 0
+        ));
+        return QiWire.DecodeResponse(raw);
     }
 
     public void Dispose()
@@ -377,6 +481,23 @@ public sealed class QiRuntime
             Convert.ToHexString(artifactBytes).ToLowerInvariant(),
             "artifact_hex"
         );
+    }
+
+    internal static byte[] TakeBytes(QiByteBuffer buffer)
+    {
+        try
+        {
+            if (buffer.Ptr == IntPtr.Zero || buffer.Len == UIntPtr.Zero)
+                return Array.Empty<byte>();
+            var len = checked((int)buffer.Len);
+            var bytes = new byte[len];
+            Marshal.Copy(buffer.Ptr, bytes, 0, len);
+            return bytes;
+        }
+        finally
+        {
+            NativeMethods.qi_runtime_buffer_free(buffer);
+        }
     }
 
     internal static JsonDocument TakeJson(QiByteBuffer buffer)
@@ -588,6 +709,46 @@ public sealed class QiRuleRegistry : IDisposable
             using (doc) throw QiRuntime.BuildException(doc.RootElement);
         }
         return doc;
+    }
+
+    public byte[] InvokePod(string tenantId, string functionName, byte[] inBytes, int outCap, ulong maxInstructions = 0, ulong timeoutMs = 0, QiCancelToken? cancelToken = null)
+    {
+        EnsureOpen();
+        var tBytes = Encoding.UTF8.GetBytes(tenantId);
+        var fBytes = Encoding.UTF8.GetBytes(functionName);
+        var outBuf = outCap > 0 ? new byte[outCap] : Array.Empty<byte>();
+        var rc = NativeMethods.qi_runtime_registry_invoke_pod(
+            _handle,
+            tBytes, (UIntPtr)tBytes.Length,
+            fBytes, (UIntPtr)fBytes.Length,
+            inBytes.Length > 0 ? inBytes : null, (UIntPtr)inBytes.Length,
+            outCap > 0 ? outBuf : null, (UIntPtr)outCap,
+            out var written,
+            maxInstructions,
+            timeoutMs,
+            cancelToken?.Handle ?? 0
+        );
+        if (rc != 0) throw new QiRuntimeException("source_failure", "pod", $"QI_POD_{rc}", $"qi_runtime_registry_invoke_pod failed ({rc})");
+        var w = checked((int)written);
+        return w == outBuf.Length ? outBuf : outBuf[..w];
+    }
+
+    public object? InvokeBin(string tenantId, string functionName, object?[]? args = null, ulong maxInstructions = 0, ulong timeoutMs = 0, QiCancelToken? cancelToken = null)
+    {
+        EnsureOpen();
+        var tBytes = Encoding.UTF8.GetBytes(tenantId);
+        var fBytes = Encoding.UTF8.GetBytes(functionName);
+        var frame = QiWire.EncodeArgs(args);
+        var raw = QiRuntime.TakeBytes(NativeMethods.qi_runtime_registry_invoke_bin(
+            _handle,
+            tBytes, (UIntPtr)tBytes.Length,
+            fBytes, (UIntPtr)fBytes.Length,
+            frame, (UIntPtr)frame.Length,
+            maxInstructions,
+            timeoutMs,
+            cancelToken?.Handle ?? 0
+        ));
+        return QiWire.DecodeResponse(raw);
     }
 
     public string PrometheusMetrics()

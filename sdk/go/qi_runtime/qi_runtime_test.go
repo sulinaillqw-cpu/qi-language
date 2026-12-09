@@ -145,6 +145,23 @@ func TestMultiTenantSignedShadowPromoteAndAutoRollback(t *testing.T) {
 		t.Fatalf("expected 1 shadow diff, got len=%d err=%v", len(diffs), err)
 	}
 
+	// Zero-JSON QI_BIN_ABI_V1 & QI_JIN_POD_ABI_V1 over Go cgo
+	binSrc := "@repr(c, size = 16)\nstruct Pair {\n    a: Int\n    b: Int\n}\nfun sum_pair(p: Pair) -> Int { return p.a + p.b }\nfun greet(name: String) -> String { return \"hi:\" + name }\nfun main() {}\n"
+	if _, err := reg.Deploy("t-bin", "v1", binSrc, "none"); err != nil {
+		t.Fatalf("deploy t-bin failed: %v", err)
+	}
+	gotGreet, err := reg.InvokeBin("t-bin", "greet", []any{"go"}, 100000, 1000, nil)
+	if err != nil || gotGreet != "hi:go" {
+		t.Fatalf("InvokeBin mismatch: got=%v err=%v", gotGreet, err)
+	}
+	inPod := make([]byte, 16)
+	inPod[0] = 19
+	inPod[8] = 23
+	outPod, err := reg.InvokePod("t-bin", "sum_pair", inPod, 8, 100000, 1000, nil)
+	if err != nil || len(outPod) != 8 || outPod[0] != 42 {
+		t.Fatalf("InvokePod mismatch: out=%v err=%v", outPod, err)
+	}
+
 	reg.Close()
 	if LiveHandleCount() != base {
 		t.Fatalf("leaked handles: got %d want %d", LiveHandleCount(), base)

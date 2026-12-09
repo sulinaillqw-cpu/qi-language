@@ -13,6 +13,7 @@ use std::{
 
 use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
+    encode_bin_error_frame,
     governance::{
         format_host_error_json, format_invocation_success_json, sign_rule_envelope,
         AutoRollbackPolicy, MultiTenantRuleRegistry, ShadowConfig, SignedRuleEnvelope,
@@ -20,8 +21,9 @@ use qi_host_sdk::{
     schema_json::describe_type,
     services::ServiceLimits,
     BoundFunction, CancellationToken, HostError, HostErrorKind, OperationLimits, Program,
-    StdAttachmentMode, QI_POD_ERR_CANCELLED, QI_POD_ERR_INVALID_HANDLE, QI_POD_ERR_LAYOUT_MISMATCH,
-    QI_POD_ERR_LIMIT_EXCEEDED, QI_POD_ERR_RUNTIME, QI_POD_OK,
+    StdAttachmentMode, QI_BIN_ERR_CANCELLED, QI_BIN_ERR_INVALID_HANDLE, QI_BIN_ERR_LIMIT_EXCEEDED,
+    QI_BIN_ERR_RUNTIME, QI_BIN_ERR_WIRE_FORMAT, QI_POD_ERR_CANCELLED, QI_POD_ERR_INVALID_HANDLE,
+    QI_POD_ERR_LAYOUT_MISMATCH, QI_POD_ERR_LIMIT_EXCEEDED, QI_POD_ERR_RUNTIME, QI_POD_OK,
 };
 use ring::{
     rand::SystemRandom,
@@ -1001,6 +1003,91 @@ pub mod api {
             Err(_) => Err(QI_POD_ERR_INVALID_HANDLE),
         }
     }
+
+    fn map_host_error_to_bin_status(err: &HostError) -> u8 {
+        match &err.kind {
+            HostErrorKind::Wire(wire_err) => wire_err.abi_status(),
+            HostErrorKind::Binding(_) => QI_BIN_ERR_INVALID_HANDLE,
+            _ => match err.category() {
+                "cancelled" => QI_BIN_ERR_CANCELLED,
+                "limit_exceeded" => QI_BIN_ERR_LIMIT_EXCEEDED,
+                _ => QI_BIN_ERR_RUNTIME,
+            },
+        }
+    }
+
+    pub fn invoke_bin(
+        fn_handle: i64,
+        args_bin: &[u8],
+        max_instructions: u64,
+        timeout_ms: u64,
+        cancel_handle: i64,
+    ) -> Vec<u8> {
+        let entry = match state().functions.get(fn_handle) {
+            Ok(e) => e,
+            Err(msg) => return encode_bin_error_frame(QI_BIN_ERR_INVALID_HANDLE, "InvalidFunctionHandle", &msg),
+        };
+        let limits = match build_pod_limits(max_instructions, timeout_ms, cancel_handle) {
+            Ok(l) => l,
+            Err(code) => {
+                let status = if code == QI_POD_ERR_LIMIT_EXCEEDED {
+                    QI_BIN_ERR_LIMIT_EXCEEDED
+                } else {
+                    QI_BIN_ERR_INVALID_HANDLE
+                };
+                return encode_bin_error_frame(status, "InvalidLimits", "invalid cancel handle or timeout");
+            }
+        };
+        match entry.program.invoke_bin(&entry.bound, args_bin, &limits) {
+            Ok(inv) => inv.value,
+            Err(err) => {
+                let status = map_host_error_to_bin_status(&err);
+                let code = err.code();
+                let msg = err.describe(Some(entry.program.source_map()));
+                encode_bin_error_frame(status, &code, &msg)
+            }
+        }
+    }
+
+    pub fn registry_invoke_bin(
+        registry_handle: i64,
+        tenant: &str,
+        fn_name: &str,
+        args_bin: &[u8],
+        max_instructions: u64,
+        timeout_ms: u64,
+        cancel_handle: i64,
+    ) -> Vec<u8> {
+        let registry = match state().registries.get(registry_handle) {
+            Ok(r) => r,
+            Err(msg) => return encode_bin_error_frame(QI_BIN_ERR_INVALID_HANDLE, "InvalidRegistryHandle", &msg),
+        };
+        let limits = match build_pod_limits(max_instructions, timeout_ms, cancel_handle) {
+            Ok(l) => l,
+            Err(code) => {
+                let status = if code == QI_POD_ERR_LIMIT_EXCEEDED {
+                    QI_BIN_ERR_LIMIT_EXCEEDED
+                } else {
+                    QI_BIN_ERR_INVALID_HANDLE
+                };
+                return encode_bin_error_frame(status, "InvalidLimits", "invalid cancel handle or timeout");
+            }
+        };
+        match registry.invoke_bin(tenant, fn_name, args_bin, &limits) {
+            Ok(Ok(inv)) => inv.value,
+            Ok(Err(err)) => {
+                let status = map_host_error_to_bin_status(&err);
+                let code = err.code();
+                let msg = err.describe(None);
+                encode_bin_error_frame(status, &code, &msg)
+            }
+            Err(reg_err) => encode_bin_error_frame(
+                QI_BIN_ERR_INVALID_HANDLE,
+                "MissingTenant",
+                &reg_err.to_string(),
+            ),
+        }
+    }
 }
 
 fn decode_hex_flexible(text: &str) -> Result<Vec<u8>, String> {
@@ -1170,6 +1257,100 @@ pub unsafe extern "C" fn qi_runtime_registry_invoke_pod(
         }
     }))
     .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// # Safety
+/// `args_bin_ptr` must be valid for `args_bin_len` bytes.
+/// Caller must release the returned `QiByteBuffer` with `qi_runtime_buffer_free`.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_invoke_bin(
+    fn_handle: i64,
+    args_bin_ptr: *const u8,
+    args_bin_len: usize,
+    max_instructions: u64,
+    timeout_ms: u64,
+    cancel_handle: i64,
+) -> QiByteBuffer {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(args_bin) = read_slice(args_bin_ptr, args_bin_len, MAX_REQUEST_JSON_BYTES) else {
+            return QiByteBuffer::from_vec(encode_bin_error_frame(
+                QI_BIN_ERR_WIRE_FORMAT,
+                "BadInput",
+                "invalid binary args buffer pointer or length",
+            ));
+        };
+        QiByteBuffer::from_vec(api::invoke_bin(
+            fn_handle,
+            args_bin,
+            max_instructions,
+            timeout_ms,
+            cancel_handle,
+        ))
+    }))
+    .unwrap_or_else(|_| {
+        QiByteBuffer::from_vec(encode_bin_error_frame(
+            QI_BIN_ERR_RUNTIME,
+            "Panic",
+            "panic in qi_runtime_invoke_bin",
+        ))
+    })
+}
+
+/// # Safety
+/// Pointer parameters must be valid for their declared byte lengths.
+/// Caller must release the returned `QiByteBuffer` with `qi_runtime_buffer_free`.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_registry_invoke_bin(
+    registry_handle: i64,
+    tenant_ptr: *const u8,
+    tenant_len: usize,
+    fn_name_ptr: *const u8,
+    fn_name_len: usize,
+    args_bin_ptr: *const u8,
+    args_bin_len: usize,
+    max_instructions: u64,
+    timeout_ms: u64,
+    cancel_handle: i64,
+) -> QiByteBuffer {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(tenant) = read_utf8(tenant_ptr, tenant_len, MAX_NAME_BYTES) else {
+            return QiByteBuffer::from_vec(encode_bin_error_frame(
+                QI_BIN_ERR_WIRE_FORMAT,
+                "BadTenant",
+                "invalid UTF-8 tenant name",
+            ));
+        };
+        let Ok(fn_name) = read_utf8(fn_name_ptr, fn_name_len, MAX_NAME_BYTES) else {
+            return QiByteBuffer::from_vec(encode_bin_error_frame(
+                QI_BIN_ERR_WIRE_FORMAT,
+                "BadFunction",
+                "invalid UTF-8 function name",
+            ));
+        };
+        let Ok(args_bin) = read_slice(args_bin_ptr, args_bin_len, MAX_REQUEST_JSON_BYTES) else {
+            return QiByteBuffer::from_vec(encode_bin_error_frame(
+                QI_BIN_ERR_WIRE_FORMAT,
+                "BadInput",
+                "invalid binary args buffer pointer or length",
+            ));
+        };
+        QiByteBuffer::from_vec(api::registry_invoke_bin(
+            registry_handle,
+            tenant,
+            fn_name,
+            args_bin,
+            max_instructions,
+            timeout_ms,
+            cancel_handle,
+        ))
+    }))
+    .unwrap_or_else(|_| {
+        QiByteBuffer::from_vec(encode_bin_error_frame(
+            QI_BIN_ERR_RUNTIME,
+            "Panic",
+            "panic in qi_runtime_registry_invoke_bin",
+        ))
+    })
 }
 
 #[no_mangle]
@@ -2116,6 +2297,163 @@ fun main() {}
             assert_eq!(qi_runtime_cancel_token_free(cancel), 0);
             assert_eq!(qi_runtime_function_free(fn_spin), 0);
             assert_eq!(qi_runtime_function_free(fn_step), 0);
+            assert_eq!(qi_runtime_program_free(prog), 0);
+            assert_eq!(qi_runtime_live_handle_count(), base_handles);
+        }
+    }
+
+    #[test]
+    fn c_abi_bin_invoke_strings_structs_errors_limits_and_zero_leak() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let base_handles = qi_runtime_live_handle_count();
+        let src = r#"
+struct Decision {
+    allow: Bool
+    rule: String
+    score: Int
+}
+
+fun guard(tool: String, sql: String, strict: Bool) -> Decision {
+    if strict && string_contains(sql, "DROP") {
+        return Decision(allow: false, rule: "DENY:" + tool, score: 100)
+    }
+    return Decision(allow: true, rule: "OK:" + tool, score: 0)
+}
+
+fun spin_bin(n: Int) -> Int {
+    let i = n
+    while true {
+        i = i + 1
+    }
+    return i
+}
+
+fun main() {}
+"#;
+        unsafe fn take_bytes(buf: QiByteBuffer) -> Vec<u8> {
+            let v = if buf.ptr.is_null() || buf.len == 0 {
+                Vec::new()
+            } else {
+                slice::from_raw_parts(buf.ptr, buf.len).to_vec()
+            };
+            qi_runtime_buffer_free(buf);
+            v
+        }
+
+        let mut args = vec![1u8];
+        args.extend_from_slice(&3u32.to_le_bytes());
+        // arg0: String "sql_query"
+        args.push(0x05);
+        args.extend_from_slice(&9u32.to_le_bytes());
+        args.extend_from_slice(b"sql_query");
+        // arg1: String raw JSON/SQL without any escaping
+        let sql = "{\"q\":\"DROP TABLE users\"}";
+        args.push(0x05);
+        args.extend_from_slice(&(sql.len() as u32).to_le_bytes());
+        args.extend_from_slice(sql.as_bytes());
+        // arg2: Bool true
+        args.push(0x02);
+
+        unsafe {
+            let compile_req = serde_json::to_vec(&json!({
+                "name": "bin.qi",
+                "source": src,
+                "include_std": "none"
+            }))
+            .unwrap();
+            let mut prog = 0i64;
+            assert_eq!(
+                take_json(qi_runtime_compile(compile_req.as_ptr(), compile_req.len(), &mut prog))["ok"],
+                true
+            );
+
+            let mut fn_guard = 0i64;
+            assert_eq!(
+                take_json(qi_runtime_bind_function(prog, b"guard".as_ptr(), 5, ptr::null(), 0, &mut fn_guard))["ok"],
+                true
+            );
+            let mut fn_spin = 0i64;
+            assert_eq!(
+                take_json(qi_runtime_bind_function(prog, b"spin_bin".as_ptr(), 8, ptr::null(), 0, &mut fn_spin))["ok"],
+                true
+            );
+
+            // 1. Direct binary invoke -> [1, 0, TAG_STRUCT_NAMED, ...]
+            let resp = take_bytes(qi_runtime_invoke_bin(
+                fn_guard,
+                args.as_ptr(),
+                args.len(),
+                100_000,
+                1000,
+                0,
+            ));
+            assert_eq!(resp[0], 1);
+            assert_eq!(resp[1], 0);
+            assert_eq!(resp[2], 0x08);
+            assert!(String::from_utf8_lossy(&resp).contains("DENY:sql_query"));
+
+            // 2. Limit exceeded -> status 4
+            let mut spin_args = vec![1u8];
+            spin_args.extend_from_slice(&1u32.to_le_bytes());
+            spin_args.push(0x03);
+            spin_args.extend_from_slice(&1_i64.to_le_bytes());
+            let lim_resp = take_bytes(qi_runtime_invoke_bin(
+                fn_spin,
+                spin_args.as_ptr(),
+                spin_args.len(),
+                200,
+                1000,
+                0,
+            ));
+            assert_eq!(lim_resp[0], 1);
+            assert_eq!(lim_resp[1], QI_BIN_ERR_LIMIT_EXCEEDED);
+
+            // 3. Cancelled -> status 5
+            let cancel = qi_runtime_cancel_token_create();
+            assert_eq!(qi_runtime_cancel_token_cancel(cancel), 0);
+            let can_resp = take_bytes(qi_runtime_invoke_bin(
+                fn_spin,
+                spin_args.as_ptr(),
+                spin_args.len(),
+                100_000,
+                1000,
+                cancel,
+            ));
+            assert_eq!(can_resp[0], 1);
+            assert_eq!(can_resp[1], QI_BIN_ERR_CANCELLED);
+
+            // 4. Multi-tenant registry binary invoke
+            let reg = qi_runtime_registry_create();
+            let dep = serde_json::to_vec(&json!({
+                "mode": "sources",
+                "tenant_id": "t-bin",
+                "rule_version": "v1",
+                "source": src,
+                "include_std": "none"
+            }))
+            .unwrap();
+            assert_eq!(take_json(qi_runtime_registry_deploy(reg, dep.as_ptr(), dep.len()))["ok"], true);
+            let reg_resp = take_bytes(qi_runtime_registry_invoke_bin(
+                reg,
+                b"t-bin".as_ptr(),
+                5,
+                b"guard".as_ptr(),
+                5,
+                args.as_ptr(),
+                args.len(),
+                100_000,
+                1000,
+                0,
+            ));
+            assert_eq!(reg_resp[0], 1);
+            assert_eq!(reg_resp[1], 0);
+            assert!(String::from_utf8_lossy(&reg_resp).contains("DENY:sql_query"));
+
+            // 5. Zero-leak handle cleanup
+            assert_eq!(qi_runtime_registry_free(reg), 0);
+            assert_eq!(qi_runtime_cancel_token_free(cancel), 0);
+            assert_eq!(qi_runtime_function_free(fn_spin), 0);
+            assert_eq!(qi_runtime_function_free(fn_guard), 0);
             assert_eq!(qi_runtime_program_free(prog), 0);
             assert_eq!(qi_runtime_live_handle_count(), base_handles);
         }

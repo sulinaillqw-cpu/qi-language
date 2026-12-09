@@ -137,6 +137,46 @@ def main() -> None:
 
     # 4. Zero handle-leak & memory-growth check across 200 cycles
     gc.collect()
+    # Zero-JSON QI_BIN_ABI_V1 (variable-length String + Struct + List) & QI_JIN_POD_ABI_V1 (fixed POD)
+    import struct as _struct
+    pod_bin_src = """
+@repr(c, size = 16)
+struct Pair {
+    a: Int
+    b: Int
+}
+struct GuardOut {
+    allow: Bool
+    tag: String
+}
+fun sum_pair(p: Pair) -> Int {
+    return p.a + p.b
+}
+fun check_bin(tool: String, sql: String, strict: Bool) -> GuardOut {
+    if strict && string_contains(sql, "DROP") {
+        return GuardOut(allow: false, tag: "DENY:" + tool)
+    }
+    return GuardOut(allow: true, tag: "OK:" + tool)
+}
+fun main() {}
+"""
+    with rt.compile(pod_bin_src, include_std="none") as p_bin:
+        fn_pod = p_bin.bind("sum_pair")
+        assert fn_pod.pod_layout() == (16, 8)
+        pod_out = fn_pod.invoke_pod(_struct.pack("<qq", 19, 23), 8, max_instructions=100_000, timeout_ms=1000)
+        assert _struct.unpack("<q", pod_out)[0] == 42
+
+        fn_bin = p_bin.bind("check_bin")
+        res_deny = fn_bin.invoke_bin(["sql", '{"q":"DROP TABLE x"}', True], max_instructions=100_000, timeout_ms=1000)
+        assert res_deny == {"allow": False, "tag": "DENY:sql"}
+        res_ok = fn_bin.invoke_bin(["sql", "SELECT 1", True], max_instructions=100_000, timeout_ms=1000)
+        assert res_ok == {"allow": True, "tag": "OK:sql"}
+
+    with rt.registry() as reg_bin:
+        reg_bin.deploy("t-wire", "v1", pod_bin_src, include_std="none")
+        assert _struct.unpack("<q", reg_bin.invoke_pod("t-wire", "sum_pair", _struct.pack("<qq", 100, 23), 8))[0] == 123
+        assert reg_bin.invoke_bin("t-wire", "check_bin", ["db", "DROP", True]) == {"allow": False, "tag": "DENY:db"}
+
     tracemalloc.start()
     snap1 = tracemalloc.take_snapshot()
     for _ in range(200):

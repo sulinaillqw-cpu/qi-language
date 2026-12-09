@@ -244,6 +244,64 @@ typedef int32_t (*JinKernelExecV1)(
     uint64_t deadline_unix_ms
 );
 
+/* ---------- Zero-JSON Full-Type Binary Value Wire ABI (`QI_BIN_ABI_V1`) ---------- */
+
+#define QI_BIN_VERSION 1
+#define QI_BIN_OK 0
+#define QI_BIN_ERR_INVALID_HANDLE 1
+#define QI_BIN_ERR_WIRE_FORMAT 2
+#define QI_BIN_ERR_INVALID_VALUE 3
+#define QI_BIN_ERR_LIMIT_EXCEEDED 4
+#define QI_BIN_ERR_CANCELLED 5
+#define QI_BIN_ERR_RUNTIME 6
+
+#define QI_BIN_TAG_UNIT 0x00
+#define QI_BIN_TAG_FALSE 0x01
+#define QI_BIN_TAG_TRUE 0x02
+#define QI_BIN_TAG_INT 0x03
+#define QI_BIN_TAG_FLOAT 0x04
+#define QI_BIN_TAG_STRING 0x05
+#define QI_BIN_TAG_LIST 0x06
+#define QI_BIN_TAG_STRUCT_POS 0x07
+#define QI_BIN_TAG_STRUCT_NAMED 0x08
+#define QI_BIN_TAG_ENUM 0x09
+#define QI_BIN_TAG_MAP 0x0A
+#define QI_BIN_TAG_NONE 0x0B
+#define QI_BIN_TAG_SOME 0x0C
+
+/**
+ * Zero-JSON full-type binary wire invocation (`QI_BIN_ABI_V1`).
+ * Input frame: `[u8 version=1][u32 arg_count_le][tagged_arg_0...]`
+ * Return buffer (release via `qi_runtime_buffer_free`):
+ *   OK:    `[u8 version=1][u8 0][tagged_return_value]`
+ *   Error: `[u8 version=1][u8 1..=6][u32 code_len][code_utf8][u32 msg_len][msg_utf8]`
+ */
+QiByteBuffer qi_runtime_invoke_bin(
+    int64_t fn_handle,
+    const uint8_t *args_bin_ptr,
+    size_t args_bin_len,
+    uint64_t max_instructions,
+    uint64_t timeout_ms,
+    int64_t cancel_handle
+);
+
+/**
+ * Multi-tenant registry variant of `qi_runtime_invoke_bin` (`QI_BIN_ABI_V1`).
+ * Release returned `QiByteBuffer` via `qi_runtime_buffer_free`.
+ */
+QiByteBuffer qi_runtime_registry_invoke_bin(
+    int64_t registry_handle,
+    const uint8_t *tenant_ptr,
+    size_t tenant_len,
+    const uint8_t *fn_name_ptr,
+    size_t fn_name_len,
+    const uint8_t *args_bin_ptr,
+    size_t args_bin_len,
+    uint64_t max_instructions,
+    uint64_t timeout_ms,
+    int64_t cancel_handle
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -10,6 +10,7 @@ pub mod schema_json;
 pub mod services;
 pub mod stdlib;
 pub mod values;
+pub mod wire;
 
 pub use capability::{
     CapabilityBudget, CapabilityDescriptor, CapabilityError, CapabilityGateway, CapabilityHandler,
@@ -36,3 +37,8 @@ pub use qi_jit::{
     CacheStats as JitCacheStats,
 };
 pub use stdlib::StdAttachmentMode;
+pub use wire::{
+    encode_error_frame as encode_bin_error_frame, WireError, QI_BIN_ERR_CANCELLED,
+    QI_BIN_ERR_INVALID_HANDLE, QI_BIN_ERR_INVALID_VALUE, QI_BIN_ERR_LIMIT_EXCEEDED,
+    QI_BIN_ERR_RUNTIME, QI_BIN_ERR_WIRE_FORMAT, QI_BIN_OK, QI_BIN_VERSION,
+};

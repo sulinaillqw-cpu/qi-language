@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version label (e.g. 1.3.0)'
+        description: 'Release version label (e.g. 1.4.0)'
         required: false
-        default: '1.3.0'
+        default: '1.4.0'
 
 permissions:
   contents: read
@@ -153,6 +153,22 @@ jobs:
           - **Zero-Rust Python wheels** (`qi_runtime-*.whl`): self-contained `pip install` packages with bundled native `qi_runtime_capi` libraries (`win_amd64`, `manylinux2014_x86_64`, `macosx_13_0_arm64`).
           - **Prebuilt Node.js N-API tarballs** (`qi-lang-runtime-*.tgz`): self-contained `@qi-lang/runtime` packages with bundled `.node` addon and `qi-mcp-guardrail` CLI.
           - **Combined integrity manifest**: `SHA256SUMS.txt` covering every release asset.
+
+          ### What's New in v1.4.0 (Zero-JSON Variable-Length Binary Wire `QI_BIN_ABI_V1` + Dual Binary/POD Fast Paths Across All 5 Host SDKs)
+          - **Qi-Native Zero-Dependency Binary Value Wire Codec (`QI_BIN_ABI_V1`, `crates/qi_host_sdk/src/wire.rs`, `#![forbid(unsafe_code)]`)**:
+            - Complements `QI_JIN_POD_ABI_V1` (fixed C99 structs) by covering Qi's full variable-length type system (`Unit`, `Bool`, `Int`, `Float`, `String`, `List<T>`, `Map<K, V>`, positional & named `Struct`, `Enum`, `Option`, `Result`) directly between flat little-endian bytes and `lyi_vm::CheckedValue` — eliminating JSON escaping, `serde_json::Value` heap tree allocation, and text parsing while enforcing exact cooperative `ValueLimits`, `ListPolicy`, `FiniteFloat`, duplicate-field checks, `CancellationToken`, and `deadline`.
+            - Added `Program::invoke_bin` and `MultiTenantRuleRegistry::invoke_bin` (with full tenant counters & auto-rollback tracking).
+          - **Native Bridge Exports Across C ABI, Node.js N-API & Java JNI**:
+            - Exported `qi_runtime_invoke_bin` & `qi_runtime_registry_invoke_bin` in `qi_runtime_capi` + `qi_runtime_capi.h`.
+            - Exported zero-JSON `invokeBin`, `registryInvokeBin`, `functionPodLayout`, and in-place V8 `Buffer` `invokePod` / `registryInvokePod` in `qi_runtime_napi` and `qi_runtime_jni`.
+          - **All 5 Host SDKs Upgraded with Zero-Dependency Binary & POD Fast Paths**:
+            - **Python (`qi_runtime`)**: `wire.py` (`encode_bin_args`, `decode_bin_response`, `QiPosStruct`, `QiEnum`, `QiMap`, `QiSome`), `invoke_bin`, `pod_layout`, `invoke_pod`, `registry.invoke_bin`, `registry.invoke_pod`.
+            - **Node.js / TypeScript (`@qi-lang/runtime`)**: `wire.mjs`, `invokeBin`, `podLayout`, in-place `Buffer` `invokePod`, `registry.invokeBin`, `registry.invokePod` (bundled in `.tgz`).
+            - **C# (.NET 9)** (`QiWire.cs`), **Java (JNI)** (`QiWire.java`), and **Go (cgo)** (`wire.go`): full `InvokeBin` / `InvokePod` / `PodLayout` + multi-tenant registry variants.
+          - **Measured End-to-End Speedups on Real Variable-Length AI Guardrails (Windows x64 Release, AMD Ryzen 9 9955HX, 10k iters)**:
+            - **Python SDK**: 6-domain `ai_agent_security_pack.qi` **`30,105 RPS`** / P50 **`34.2 µs`** / P99 **`74.7 µs`** (**1.86×** vs JSON `16,225 RPS` / P50 `55.6 µs` / P99 `261.9 µs`); multi-tenant `prompt_injection.qi` **`21,504 RPS`** / P50 **`38.2 µs`** (**1.97×** vs JSON `10,930 RPS` / P50 `68.6 µs`).
+            - **Node.js N-API**: `ai_agent_security_pack.qi` **`30,714 RPS`** / P50 **`30.6–32.2 µs`** (**1.71×** vs JSON `17,911 RPS`); `prompt_injection.qi` **`30,879 RPS`** / P50 **`31.9 µs`** (**1.59×** vs JSON `19,390 RPS`); in-place V8 Buffer POD (`80B ParticleAnchor + 32B HostTelemetry`) **`151,168 RPS`** / P50 **`6.50 µs`** (**4.61×** vs JSON `32,808 RPS`, **`live_handles = 0`**).
+            - Extended `scripts/verify-no-regression.py` to gate both `QI_JIN_POD_ABI_V1` and `QI_BIN_ABI_V1` on every release.
 
           ### What's New in v1.3.0 (Declarative `@repr(c)` POD Structs, Zero-JSON `QI_JIN_POD_ABI_V1` C ABI, `JinBinaryBridge` & Single-Source `qi bindgen`)
           - **Declarative `@repr(c)` / `@repr(c, size = N)` Fixed-Layout POD Structs (`qi_frontend` + `qi fmt`)**:
