@@ -729,16 +729,42 @@ impl Expander<'_> {
                 } => {
                     self.expression(iterable, substitutions, environment, origin)?;
                     let mut nested = environment.clone();
-                    if let Some(TypeName::List { element, .. }) = self.infer(iterable, environment) {
-                        nested.insert(var.clone(), *element);
-                    } else {
-                        nested.insert(
-                            var.clone(),
-                            TypeName::Named {
-                                name: "$qi$unknown_local".into(),
-                                span: iterable.span,
-                            },
-                        );
+                    match self.infer(iterable, environment) {
+                        Some(TypeName::List { element, .. }) => {
+                            nested.insert(var.clone(), *element);
+                        }
+                        Some(TypeName::Named { name, .. }) => {
+                            if let Some((elem_name, _)) = crate::decode_fixed_array_struct_name(&name)
+                            {
+                                let elem_ty = match elem_name {
+                                    "Int" => TypeName::Int,
+                                    "Float" => TypeName::Float,
+                                    "Bool" => TypeName::Bool,
+                                    _ => TypeName::Named {
+                                        name: "$qi$unknown_local".into(),
+                                        span: iterable.span,
+                                    },
+                                };
+                                nested.insert(var.clone(), elem_ty);
+                            } else {
+                                nested.insert(
+                                    var.clone(),
+                                    TypeName::Named {
+                                        name: "$qi$unknown_local".into(),
+                                        span: iterable.span,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {
+                            nested.insert(
+                                var.clone(),
+                                TypeName::Named {
+                                    name: "$qi$unknown_local".into(),
+                                    span: iterable.span,
+                                },
+                            );
+                        }
                     }
                     self.block(body, substitutions, &mut nested, origin)?;
                 }
@@ -803,6 +829,18 @@ impl Expander<'_> {
         self.expression_expected(expression, substitutions, environment, origin, None)
     }
 
+    fn ensure_fixed_array_struct(&mut self, elem_name: &str, len: usize, span: Span) -> String {
+        let name = crate::fixed_array_struct_name(elem_name, len);
+        if !self.concrete_types.contains_key(&name) {
+            let decl = arrays::synthesize_fixed_array_type_decl(elem_name, len, span);
+            self.concrete_types.insert(name.clone(), decl.clone());
+            if let Some(first) = self.units.first_mut() {
+                first.types.push(decl);
+            }
+        }
+        name
+    }
+
     fn is_uninstantiated_generic_type(&self, ty: &TypeName) -> bool {
         matches!(ty, TypeName::Named { name, .. } if self.types.contains_key(name.as_str()))
     }
@@ -863,7 +901,9 @@ impl Expander<'_> {
         }
         if matches!(
             &expression.kind,
-            ExprKind::ListLiteral { .. } | ExprKind::MapLiteral { .. }
+            ExprKind::ListLiteral { .. }
+                | ExprKind::MapLiteral { .. }
+                | ExprKind::FixedArrayRepeat { .. }
         ) {
             let span = expression.span;
             let placeholder = Expr {
@@ -872,7 +912,183 @@ impl Expander<'_> {
             };
             let owned = std::mem::replace(expression, placeholder);
             match owned.kind {
+                ExprKind::FixedArrayRepeat { mut value, len } => {
+                    if !(1..=crate::MAX_FIXED_ARRAY_LEN).contains(&len) {
+                        return Err(semantic(
+                            "QI4603",
+                            format!(
+                                "fixed-size POD array length {len} must be in 1..={}",
+                                crate::MAX_FIXED_ARRAY_LEN
+                            ),
+                            span,
+                        ));
+                    }
+                    let expected_fixed = match expected {
+                        Some(TypeName::Named { name, .. }) => {
+                            crate::decode_fixed_array_struct_name(name)
+                        }
+                        _ => None,
+                    };
+                    if let Some((_, expected_len)) = expected_fixed {
+                        if expected_len != len {
+                            return Err(semantic(
+                                "QI4603",
+                                format!(
+                                    "fixed-size array length mismatch: expected [{expected_len}], found [{len}]"
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                    let expected_elem_ty = expected_fixed.map(|(en, _)| match en {
+                        "Int" => TypeName::Int,
+                        "Float" => TypeName::Float,
+                        "Bool" => TypeName::Bool,
+                        _ => unreachable!(),
+                    });
+                    self.expression_expected(
+                        &mut value,
+                        substitutions,
+                        environment,
+                        origin,
+                        expected_elem_ty.as_ref(),
+                    )?;
+                    let inferred_ty = expected_elem_ty
+                        .or_else(|| self.infer(&value, environment))
+                        .ok_or_else(|| {
+                            semantic(
+                                "QI4603",
+                                "cannot infer element type for fixed-size array repeat `[value; N]`",
+                                value.span,
+                            )
+                        })?;
+                    let elem_name = match inferred_ty {
+                        TypeName::Int => "Int",
+                        TypeName::Float => "Float",
+                        TypeName::Bool => "Bool",
+                        _ => {
+                            return Err(semantic(
+                                "QI4603",
+                                "fixed-size POD array `[value; N]` supports only `Int`, `Float`, or `Bool` elements",
+                                value.span,
+                            ));
+                        }
+                    };
+                    let struct_name = self.ensure_fixed_array_struct(elem_name, len, span);
+                    let is_pure_atom = matches!(
+                        value.kind,
+                        ExprKind::Int(_)
+                            | ExprKind::Float(_)
+                            | ExprKind::Bool(_)
+                            | ExprKind::Ident(_)
+                    );
+                    if is_pure_atom {
+                        let fields = (0..len)
+                            .map(|i| (format!("e{i}"), span, (*value).clone()))
+                            .collect();
+                        *expression = Expr {
+                            span,
+                            kind: ExprKind::StructConstruct {
+                                name: struct_name,
+                                name_span: span,
+                                fields,
+                                base: None,
+                            },
+                        };
+                    } else {
+                        let tmp = format!("$qi$arr_fill_{}", span.start());
+                        let fields = (0..len)
+                            .map(|i| {
+                                (
+                                    format!("e{i}"),
+                                    span,
+                                    Expr {
+                                        span,
+                                        kind: ExprKind::Ident(tmp.clone()),
+                                    },
+                                )
+                            })
+                            .collect();
+                        *expression = Expr {
+                            span,
+                            kind: ExprKind::ValueBlock {
+                                block: Block {
+                                    span,
+                                    stmts: vec![
+                                        Stmt::Let {
+                                            name: tmp,
+                                            name_span: span,
+                                            span,
+                                            value: *value,
+                                        },
+                                        Stmt::Yield {
+                                            span,
+                                            value: Expr {
+                                                span,
+                                                kind: ExprKind::StructConstruct {
+                                                    name: struct_name,
+                                                    name_span: span,
+                                                    fields,
+                                                    base: None,
+                                                },
+                                            },
+                                        },
+                                    ],
+                                },
+                            },
+                        };
+                    }
+                    return Ok(());
+                }
                 ExprKind::ListLiteral { mut elements } => {
+                    if let Some(TypeName::Named { name, .. }) = expected {
+                        if let Some((elem_name, expected_len)) =
+                            crate::decode_fixed_array_struct_name(name)
+                        {
+                            if elements.len() != expected_len {
+                                return Err(semantic(
+                                    "QI4603",
+                                    format!(
+                                        "fixed-size array `[{elem_name}; {expected_len}]` expects {expected_len} element(s), found {}",
+                                        elements.len()
+                                    ),
+                                    span,
+                                ));
+                            }
+                            let elem_ty = match elem_name {
+                                "Int" => TypeName::Int,
+                                "Float" => TypeName::Float,
+                                "Bool" => TypeName::Bool,
+                                _ => unreachable!(),
+                            };
+                            for elem in &mut elements {
+                                self.expression_expected(
+                                    elem,
+                                    substitutions,
+                                    environment,
+                                    origin,
+                                    Some(&elem_ty),
+                                )?;
+                            }
+                            let struct_name =
+                                self.ensure_fixed_array_struct(elem_name, expected_len, span);
+                            let fields = elements
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, e)| (format!("e{i}"), e.span, e))
+                                .collect();
+                            *expression = Expr {
+                                span,
+                                kind: ExprKind::StructConstruct {
+                                    name: struct_name,
+                                    name_span: span,
+                                    fields,
+                                    base: None,
+                                },
+                            };
+                            return Ok(());
+                        }
+                    }
                     if elements.is_empty() {
                         return Err(semantic(
                             "QI4102",
@@ -1008,7 +1224,9 @@ impl Expander<'_> {
                     self.expression(v, substitutions, environment, origin)?;
                 }
             }
-            ExprKind::ListLiteral { .. } | ExprKind::MapLiteral { .. } => unreachable!(),
+            ExprKind::ListLiteral { .. }
+            | ExprKind::MapLiteral { .. }
+            | ExprKind::FixedArrayRepeat { .. } => unreachable!(),
             ExprKind::Call {
                 callee,
                 callee_span,
@@ -1312,6 +1530,15 @@ impl Expander<'_> {
             ExprKind::ListNew { ty } => Some(ty.clone()),
             ExprKind::ListInit { ty, .. } => Some((**ty).clone()),
             ExprKind::MapInit(init) => Some(init.ty.clone()),
+            ExprKind::FixedArrayRepeat { value, len } => {
+                let elem_name = match self.infer(value, environment)? {
+                    TypeName::Int => "Int",
+                    TypeName::Float => "Float",
+                    TypeName::Bool => "Bool",
+                    _ => return None,
+                };
+                Some(named(&crate::fixed_array_struct_name(elem_name, *len)))
+            }
             ExprKind::ListLiteral { elements } => elements
                 .first()
                 .and_then(|elem| self.infer(elem, environment))
@@ -1348,6 +1575,16 @@ impl Expander<'_> {
                     .and_then(|value| self.infer(value, environment))
                 {
                     Some(TypeName::List { element, .. }) => Some(*element),
+                    Some(TypeName::Named { name, .. }) => {
+                        crate::decode_fixed_array_struct_name(&name).map(|(elem_name, _)| {
+                            match elem_name {
+                                "Int" => TypeName::Int,
+                                "Float" => TypeName::Float,
+                                "Bool" => TypeName::Bool,
+                                _ => unreachable!(),
+                            }
+                        })
+                    }
                     _ => None,
                 },
                 "list_length"
@@ -1826,6 +2063,7 @@ pub(super) fn type_key(ty: &TypeName) -> String {
         TypeName::Float => "Float".into(),
         TypeName::Named { name, .. } => name.clone(),
         TypeName::List { element, .. } => format!("List<{}>", type_key(element)),
+        TypeName::FixedArray { element, len, .. } => format!("[{}; {}]", type_key(element), len),
         TypeName::Applied { name, args, .. } => instance_key(name, args),
     }
 }
@@ -1835,7 +2073,8 @@ fn type_span(ty: &TypeName) -> Span {
         TypeName::Applied { span, .. }
         | TypeName::Function { span, .. }
         | TypeName::Named { span, .. }
-        | TypeName::List { span, .. } => *span,
+        | TypeName::List { span, .. }
+        | TypeName::FixedArray { span, .. } => *span,
         _ => control_span(),
     }
 }
@@ -1907,7 +2146,8 @@ fn needs_specialization(
                 kind:
                     ExprKind::Specialize { .. }
                     | ExprKind::ListLiteral { .. }
-                    | ExprKind::MapLiteral { .. },
+                    | ExprKind::MapLiteral { .. }
+                    | ExprKind::FixedArrayRepeat { .. },
                 ..
             }) => return Ok(true),
             Visit::Type(TypeName::List { element, .. }) => pending.push(Visit::Type(element)),

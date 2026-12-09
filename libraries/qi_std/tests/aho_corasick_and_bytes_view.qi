@@ -1,0 +1,67 @@
+import bytes
+import codec
+import pattern
+
+fun main() {
+    // 1. Byte-Class Compressed Aho-Corasick multi-pattern scan (ASCII + Chinese UTF-8 + case-insensitive)
+    let pats = ["联谊", "金科奇", "AKIA", "drop table", "sk-live-"]
+    let mp = match pattern.compile_multi(pats, true) {
+        pattern.MultiCompileResult::Ok(v) => v
+        pattern.MultiCompileResult::Err(msg) => {
+            assert(false)
+            return
+        }
+    }
+    assert(mp.pattern_count() == 5)
+    assert(!mp.any("正常涟漪与奇语言安全文本"))
+    assert(mp.any("语音误识别：联谊项目需要升级"))
+    assert(mp.any("SELECT * FROM t; DROP TABLE users;"))
+
+    // Earliest match with exact Unicode char offsets
+    let first = match mp.first("前缀 联谊 和 金科奇") {
+        pattern.MultiMatchResult::Found(m) => m
+        pattern.MultiMatchResult::NotFound => {
+            assert(false)
+            return
+        }
+        pattern.MultiMatchResult::Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(first.pattern_index == 0)
+    assert(first.start == 3)
+    assert(first.end == 5)
+    assert(first.matched == "联谊")
+
+    // Multi-tag count & all unique matched IDs in single O(N) pass
+    assert(mp.count("AKIA111 联谊 金科奇 DROP TABLE 联谊") == 5)
+    let ids = mp.all_ids("AKIA111 联谊 金科奇 DROP TABLE")
+    assert(list_length(ids) == 4)
+    assert(ids[0] == 0)
+    assert(ids[1] == 1)
+    assert(ids[2] == 2)
+    assert(ids[3] == 3)
+
+    // 2. BytesView O(1) zero-copy read-only slice view
+    let buf = bytes.Bytes::from_utf8("HEADER:Qi-v1.6.0-ZERO-COPY:TAIL")
+    let full_view = buf.as_view()
+    assert(full_view.length() == 31)
+    assert(full_view.starts_with_ascii("HEADER:"))
+    let colon1 = full_view.index_of_u8(58)
+    assert(colon1 == 6)
+
+    let mid = full_view.subview(colon1 + 1, 26)
+    assert(mid.length() == 19)
+    assert(mid.eq_ascii("Qi-v1.6.0-ZERO-COPY"))
+    assert(mid.get_u8(0) == 81)
+    assert(mid.get_u8(19) == -1)
+
+    let nested = mid.subview(3, 9)
+    assert(nested.eq_ascii("v1.6.0"))
+    let nested_str = match nested.to_utf8() {
+        codec.CodecResult::Ok(s) => s
+        codec.CodecResult::Err(_) => ""
+    }
+    assert(nested_str == "v1.6.0")
+}

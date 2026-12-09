@@ -302,6 +302,164 @@ QiByteBuffer qi_runtime_registry_invoke_bin(
     int64_t cancel_handle
 );
 
+/* ---------- Direct File Loaders for Signed Cartridges & .qiaot Native AOT (v1.6.0 P0-1) ---------- */
+
+/**
+ * Loads an Ed25519-signed rule cartridge envelope JSON file directly from disk,
+ * verifies its Ed25519 signature against `pubkey` (either 64-char hex or a file path
+ * containing the 64-char hex public key), and returns a verified `program_handle`
+ * ready immediately for `qi_runtime_bind_function` + `qi_runtime_invoke_pod`.
+ * Eliminates inline JSON escaping and cold compilation in Jin/C/C++ hosts.
+ */
+QiByteBuffer qi_runtime_load_signed_cartridge_file(
+    const uint8_t *envelope_path_ptr,
+    size_t envelope_path_len,
+    const uint8_t *pubkey_ptr,
+    size_t pubkey_len,
+    int64_t *program_handle_out
+);
+
+/**
+ * Loads a SHA-256-sealed `.qiaot` Native AOT machine-code artifact directly from disk,
+ * verifying magic, format version, target ABI, alignment, and FIPS 180-4 SHA-256 digest
+ * before mapping W^X RX pages (zero compile latency).
+ * Release the handle via `qi_runtime_aot_free`.
+ */
+QiByteBuffer qi_runtime_load_qiaot_file(
+    const uint8_t *qiaot_path_ptr,
+    size_t qiaot_path_len,
+    int64_t *aot_handle_out
+);
+
+/**
+ * Zero-JSON scalar POD invocation directly on a loaded `.qiaot` AOT handle.
+ * Parameters are read in C99 natural alignment from `in_ptr[0..in_len]`;
+ * return scalar is written to `out_ptr[0..out_cap]`. Enforces cooperative limits.
+ * Returns `QI_POD_OK` (0) on success.
+ */
+int32_t qi_runtime_invoke_qiaot_pod(
+    int64_t aot_handle,
+    const uint8_t *fn_name_ptr,
+    size_t fn_name_len,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len_written,
+    uint64_t max_instructions,
+    uint64_t timeout_ms,
+    int64_t cancel_handle
+);
+
+/** Releases a loaded `.qiaot` AOT module handle. Returns 0 on success. */
+int32_t qi_runtime_aot_free(int64_t aot_handle);
+
+/* ---------- Offline SHA-256 Deterministic Binary Transcript C ABI (v1.6.0 P2-1) ---------- */
+
+/** Creates a recording binary transcript handle (>0 on success). Tracked in `live_handle_count`. */
+int64_t qi_runtime_transcript_create(void);
+
+/**
+ * Records one binary POD invocation (input bytes + output bytes + status code)
+ * together with SHA-256 digests of input and output. Returns `QI_POD_OK` (0) on success.
+ */
+int32_t qi_runtime_transcript_record_pod(
+    int64_t transcript_handle,
+    const uint8_t *kernel_ptr,
+    size_t kernel_len,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    const uint8_t *out_ptr,
+    size_t out_len,
+    int32_t status_code
+);
+
+/**
+ * Serializes a recorded transcript to deterministic SHA-256 JSON.
+ * If `out_path_len > 0`, writes atomically to `out_path` and returns summary JSON;
+ * otherwise returns the full transcript JSON in `QiByteBuffer`.
+ */
+QiByteBuffer qi_runtime_transcript_flush_json(
+    int64_t transcript_handle,
+    const uint8_t *out_path_ptr,
+    size_t out_path_len
+);
+
+/**
+ * Opens a recorded transcript JSON file in 100% offline deterministic replay mode.
+ * Writes the replay handle into `*transcript_handle_out`.
+ */
+QiByteBuffer qi_runtime_transcript_open_replay_file(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    int64_t *transcript_handle_out
+);
+
+/**
+ * Replays the next recorded POD entry offline: strictly verifies `kernel_name`,
+ * `input_sha256`, and `output_sha256`, writing byte-identical output bytes to
+ * `out_ptr[0..out_cap]` with ZERO live kernel execution.
+ */
+int32_t qi_runtime_transcript_replay_pod(
+    int64_t transcript_handle,
+    const uint8_t *kernel_ptr,
+    size_t kernel_len,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len_written
+);
+
+/** Releases a recording or replay transcript handle. Returns 0 on success. */
+int32_t qi_runtime_transcript_free(int64_t transcript_handle);
+
+/* ---------- Regime-Adaptive Bounded NodeVault C ABI (v1.6.0) ---------- */
+
+/**
+ * Creates a Regime-Adaptive bounded NodeVault pool (`max_resident_nodes` hard cap,
+ * `max_resident_bytes` byte cap or 0 for unlimited bytes). Tracked in `live_handle_count`.
+ */
+int64_t qi_runtime_vault_create(size_t max_resident_nodes, size_t max_resident_bytes);
+
+/**
+ * Registers a precompiled `.lybc` cold node artifact under `node_id` with default entry `fn_name`.
+ * Returns `QI_POD_OK` (0) on success.
+ */
+int32_t qi_runtime_vault_register_artifact(
+    int64_t vault_handle,
+    const uint8_t *node_id_ptr,
+    size_t node_id_len,
+    const uint8_t *fn_name_ptr,
+    size_t fn_name_len,
+    const uint8_t *artifact_ptr,
+    size_t artifact_len
+);
+
+/**
+ * Executes a NodeVault node on the zero-JSON POD hot path with O(1) TLS snapshot
+ * reads, non-blocking cold bypass, and TinyLFU bounded hot-rotation.
+ */
+int32_t qi_runtime_vault_invoke_pod(
+    int64_t vault_handle,
+    const uint8_t *node_id_ptr,
+    size_t node_id_len,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len_written,
+    uint64_t max_instructions,
+    uint64_t timeout_ms,
+    int64_t cancel_handle
+);
+
+/** Returns live JSON telemetry (active regime, hit rate, peak slots, evictions, admission_k). */
+QiByteBuffer qi_runtime_vault_metrics(int64_t vault_handle);
+
+/** Releases a NodeVault handle. Returns 0 on success. */
+int32_t qi_runtime_vault_free(int64_t vault_handle);
+
 #ifdef __cplusplus
 }
 #endif

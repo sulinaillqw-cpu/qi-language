@@ -1682,3 +1682,182 @@ fun set_first_match_index(set: PatternSet, text: String) -> Int {
     }
     return -1
 }
+
+// ---------------------------------------------------------------------------
+// Deterministic Linear-Time Multi-Pattern Automaton (Byte-Class Aho-Corasick)
+// ---------------------------------------------------------------------------
+
+/// Compiled multi-pattern Aho-Corasick automaton (strict O(N) anti-ReDoS scan).
+struct MultiPattern {
+    packed: String
+    num_patterns: Int
+    ignore_case: Bool
+}
+
+enum MultiCompileResult {
+    Ok(MultiPattern)
+    Err(String)
+}
+
+struct MultiMatch {
+    pattern_index: Int
+    start: Int
+    end: Int
+    matched: String
+}
+
+enum MultiMatchResult {
+    Found(MultiMatch)
+    NotFound
+    Err(String)
+}
+
+priv fun parse_nonneg_int_slice(s: String, start: Int, end: Int) -> Int {
+    if start >= end {
+        return -1
+    }
+    let acc = 0
+    for i in start..end {
+        let ch = string_char_at(s, i)
+        if ch < 48 || ch > 57 {
+            return -1
+        }
+        acc = acc * 10 + (ch - 48)
+    }
+    return acc
+}
+
+/// Compiles up to 8,192 literal patterns into a Byte-Class Compressed DFA
+/// Aho-Corasick automaton cached in native O(N) runtime memory.
+fun compile_multi(patterns: List<String>, ignore_case: Bool) -> MultiCompileResult {
+    let n = list_length(patterns)
+    if n == 0 {
+        return MultiCompileResult::Err("compile_multi requires at least 1 pattern")
+    }
+    let sep = string_from_char(31)
+    let packed = ""
+    for i in 0..n {
+        let p = list_get(patterns, i)
+        if string_is_empty(p) {
+            return MultiCompileResult::Err("compile_multi patterns must be non-empty")
+        }
+        if string_contains(p, sep) {
+            return MultiCompileResult::Err("compile_multi pattern cannot contain ASCII unit separator (0x1F)")
+        }
+        if i > 0 {
+            packed = packed + sep
+        }
+        packed = packed + p
+    }
+    // Pre-compile & validate against hard state/table bounds right away.
+    let mode = if ignore_case { 11 } else { 10 }
+    let probe = pattern_exec_native(packed, "", mode)
+    if string_length(probe) >= 4 && string_slice_chars(probe, 0, 4) == "err:" {
+        return MultiCompileResult::Err(string_slice_chars(probe, 4, string_length(probe)))
+    }
+    return MultiCompileResult::Ok(MultiPattern(packed: packed, num_patterns: n, ignore_case: ignore_case))
+}
+
+/// Returns `true` if ANY pattern in `mp` occurs in `text` (single O(N) pass).
+fun ac_any(mp: MultiPattern, text: String) -> Bool {
+    let mode = if mp.ignore_case { 11 } else { 10 }
+    return pattern_exec_native(mp.packed, text, mode) == "1"
+}
+
+/// Finds the earliest match of ANY pattern in `mp` within `text` (single O(N) pass).
+fun ac_first(mp: MultiPattern, text: String) -> MultiMatchResult {
+    let mode = if mp.ignore_case { 13 } else { 12 }
+    let raw = pattern_exec_native(mp.packed, text, mode)
+    let raw_len = string_length(raw)
+    if raw_len == 0 {
+        return MultiMatchResult::NotFound
+    }
+    if raw_len >= 4 && string_slice_chars(raw, 0, 4) == "err:" {
+        return MultiMatchResult::Err(string_slice_chars(raw, 4, raw_len))
+    }
+    if raw_len < 4 || string_slice_chars(raw, 0, 3) != "ok:" {
+        return MultiMatchResult::Err("unexpected Aho-Corasick response")
+    }
+    // Format: ok:<pat_idx>:<char_start>:<char_end>
+    let c1 = string_index_of(raw, ":", 3)
+    if c1 < 0 {
+        return MultiMatchResult::Err("malformed Aho-Corasick response")
+    }
+    let c2 = string_index_of(raw, ":", c1 + 1)
+    if c2 < 0 {
+        return MultiMatchResult::Err("malformed Aho-Corasick response")
+    }
+    let pid = parse_nonneg_int_slice(raw, 3, c1)
+    let s = parse_nonneg_int_slice(raw, c1 + 1, c2)
+    let e = parse_nonneg_int_slice(raw, c2 + 1, raw_len)
+    if pid < 0 || s < 0 || e < s {
+        return MultiMatchResult::Err("malformed Aho-Corasick offsets")
+    }
+    return MultiMatchResult::Found(MultiMatch(
+        pattern_index: pid,
+        start: s,
+        end: e,
+        matched: string_slice_chars(text, s, e)
+    ))
+}
+
+/// Counts total pattern hits across `text` in a single O(N) pass.
+fun ac_count(mp: MultiPattern, text: String) -> Int {
+    let mode = if mp.ignore_case { 15 } else { 14 }
+    let raw = pattern_exec_native(mp.packed, text, mode)
+    let n = parse_nonneg_int_slice(raw, 0, string_length(raw))
+    if n < 0 {
+        return 0
+    }
+    return n
+}
+
+/// Returns all unique matched pattern indices (sorted ascending) in a single O(N) pass.
+fun ac_all_ids(mp: MultiPattern, text: String) -> List<Int> {
+    let mode = if mp.ignore_case { 17 } else { 16 }
+    let raw = pattern_exec_native(mp.packed, text, mode)
+    let raw_len = string_length(raw)
+    let out = List<Int>()
+    if raw_len == 0 {
+        return out
+    }
+    if raw_len >= 4 && string_slice_chars(raw, 0, 4) == "err:" {
+        return out
+    }
+    let pos = 0
+    while pos < raw_len {
+        let comma = string_index_of(raw, ",", pos)
+        let end = if comma < 0 { raw_len } else { comma }
+        let id = parse_nonneg_int_slice(raw, pos, end)
+        if id >= 0 {
+            out = list_append(out, id)
+        }
+        if comma < 0 {
+            break
+        }
+        pos = comma + 1
+    }
+    return out
+}
+
+impl MultiPattern {
+    fun pattern_count(self) -> Int {
+        return self.num_patterns
+    }
+
+    fun any(self, text: String) -> Bool {
+        return ac_any(self, text)
+    }
+
+    fun first(self, text: String) -> MultiMatchResult {
+        return ac_first(self, text)
+    }
+
+    fun count(self, text: String) -> Int {
+        return ac_count(self, text)
+    }
+
+    fun all_ids(self, text: String) -> List<Int> {
+        return ac_all_ids(self, text)
+    }
+}

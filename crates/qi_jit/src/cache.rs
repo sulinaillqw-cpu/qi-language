@@ -11,7 +11,7 @@
 //! stripes so 16–384+ core servers experience zero mutex or cache-line
 //! contention on resident module dispatch.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,6 +53,7 @@ impl Default for TlsSlot {
 }
 
 struct TlsCache {
+    stripe: usize,
     slots: [TlsSlot; TLS_SLOTS],
     next_victim: usize,
 }
@@ -60,6 +61,7 @@ struct TlsCache {
 impl Default for TlsCache {
     fn default() -> Self {
         Self {
+            stripe: NEXT_HIT_STRIPE.fetch_add(1, Ordering::Relaxed) & HIT_STRIPE_MASK,
             slots: std::array::from_fn(|_| TlsSlot::default()),
             next_victim: 0,
         }
@@ -68,21 +70,6 @@ impl Default for TlsCache {
 
 thread_local! {
     static TLS_HOT_MODULES: RefCell<TlsCache> = RefCell::new(TlsCache::default());
-    static TLS_HIT_STRIPE: Cell<usize> = const { Cell::new(usize::MAX) };
-}
-
-#[inline]
-fn thread_hit_stripe() -> usize {
-    TLS_HIT_STRIPE.with(|cell| {
-        let current = cell.get();
-        if current != usize::MAX {
-            current
-        } else {
-            let assigned = NEXT_HIT_STRIPE.fetch_add(1, Ordering::Relaxed) & HIT_STRIPE_MASK;
-            cell.set(assigned);
-            assigned
-        }
-    })
 }
 
 fn clear_tls_for_cache(cache_id: u64) {
@@ -178,9 +165,16 @@ impl ResidentCodeCache {
     }
 
     #[inline]
-    fn record_hit(&self) {
-        let stripe = thread_hit_stripe();
+    fn record_hit_on_stripe(&self, stripe: usize) {
         self.hit_stripes[stripe].0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_hit(&self) {
+        let stripe = TLS_HOT_MODULES
+            .try_with(|tls| tls.try_borrow().map(|c| c.stripe).unwrap_or(0))
+            .unwrap_or(0);
+        self.record_hit_on_stripe(stripe);
     }
 
     fn total_hits(&self) -> u64 {
@@ -190,39 +184,70 @@ impl ResidentCodeCache {
             .sum()
     }
 
-    /// Looks up a compiled module by its 32-byte bytecode identity hash.
-    pub fn get(&self, key: &[u8; 32]) -> Option<Arc<CompiledModule>> {
+    /// Executes `f` borrowing `&CompiledModule` directly from the thread-local
+    /// hot micro-cache with ZERO `Arc::clone` / `Arc::drop` atomic refcount
+    /// traffic across cores. Safely supports nested re-entrant lookups.
+    pub fn with_module<R>(&self, key: &[u8; 32], f: impl FnOnce(&CompiledModule) -> R) -> Option<R> {
         let current_epoch = self.epoch.load(Ordering::Acquire);
         let cache_id = self.cache_id;
 
-        // 1. Lock-free thread-local hot micro-cache probe.
-        let tls_hit = TLS_HOT_MODULES
-            .try_with(|tls| {
-                let mut cache = tls.borrow_mut();
-                let mut found: Option<Arc<CompiledModule>> = None;
-                for slot in &mut cache.slots {
+        // 1. Zero-Arc shared borrow from thread-local hot micro-cache!
+        enum TlsProbe<R> {
+            Hit(R),
+            Miss { had_stale: bool },
+        }
+        let mut f_opt = Some(f);
+        let probe = TLS_HOT_MODULES.try_with(|tls| {
+            if let Ok(cache) = tls.try_borrow() {
+                let mut had_stale = false;
+                for slot in &cache.slots {
                     if slot.cache_id == cache_id {
-                        if slot.epoch != current_epoch {
-                            // Eagerly release stale/evicted W^X module references.
-                            slot.cache_id = 0;
-                            slot.epoch = 0;
-                            slot.module = None;
-                        } else if &slot.key == key {
-                            found = slot.module.as_ref().map(Arc::clone);
+                        if slot.epoch == current_epoch {
+                            if &slot.key == key {
+                                if let Some(ref module) = slot.module {
+                                    self.record_hit_on_stripe(cache.stripe);
+                                    let f_fn = f_opt.take().expect("closure invoked once");
+                                    return TlsProbe::Hit(f_fn(module));
+                                }
+                            }
+                        } else {
+                            had_stale = true;
                         }
                     }
                 }
-                found
-            })
-            .ok()
-            .flatten();
+                TlsProbe::Miss { had_stale }
+            } else {
+                TlsProbe::Miss { had_stale: false }
+            }
+        });
 
-        if let Some(module) = tls_hit {
-            self.record_hit();
-            return Some(module);
+        match probe {
+            Ok(TlsProbe::Hit(result)) => return Some(result),
+            Ok(TlsProbe::Miss { had_stale: true }) => {
+                // Eagerly release stale evicted W^X references when not re-entrantly borrowed.
+                let _ = TLS_HOT_MODULES.try_with(|tls| {
+                    if let Ok(mut cache) = tls.try_borrow_mut() {
+                        for slot in &mut cache.slots {
+                            if slot.cache_id == cache_id && slot.epoch != current_epoch {
+                                slot.cache_id = 0;
+                                slot.epoch = 0;
+                                slot.module = None;
+                            }
+                        }
+                    }
+                });
+            }
+            _ => {}
         }
 
-        // 2. Shared bounded LRU fallback on TLS cold miss.
+        // 2. Cold miss: fall back to shared bounded LRU and populate TLS slot.
+        let module = self.get_from_shared_lru(key, current_epoch)?;
+        let f_fn = f_opt.take().expect("closure not yet invoked");
+        Some(f_fn(&module))
+    }
+
+    fn get_from_shared_lru(&self, key: &[u8; 32], current_epoch: u64) -> Option<Arc<CompiledModule>> {
+        let cache_id = self.cache_id;
         let (module, fill_epoch) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.entries.get(key) {
@@ -263,6 +288,43 @@ impl ResidentCodeCache {
         } else {
             None
         }
+    }
+
+    /// Looks up a compiled module by its 32-byte bytecode identity hash.
+    pub fn get(&self, key: &[u8; 32]) -> Option<Arc<CompiledModule>> {
+        let current_epoch = self.epoch.load(Ordering::Acquire);
+        let cache_id = self.cache_id;
+
+        // 1. Lock-free thread-local hot micro-cache probe.
+        let tls_hit = TLS_HOT_MODULES
+            .try_with(|tls| {
+                let mut cache = tls.borrow_mut();
+                let mut found: Option<Arc<CompiledModule>> = None;
+                for slot in &mut cache.slots {
+                    if slot.cache_id == cache_id {
+                        if slot.epoch != current_epoch {
+                            slot.cache_id = 0;
+                            slot.epoch = 0;
+                            slot.module = None;
+                        } else if &slot.key == key {
+                            found = slot.module.as_ref().map(Arc::clone);
+                        }
+                    }
+                }
+                if found.is_some() {
+                    self.record_hit_on_stripe(cache.stripe);
+                }
+                found
+            })
+            .ok()
+            .flatten();
+
+        if let Some(module) = tls_hit {
+            return Some(module);
+        }
+
+        // 2. Shared bounded LRU fallback on TLS cold miss.
+        self.get_from_shared_lru(key, current_epoch)
     }
 
     /// Inserts a newly compiled module, evicting least-recently-used entries

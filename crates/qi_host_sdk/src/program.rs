@@ -256,6 +256,7 @@ pub struct Program {
     verified: VerifiedProgram,
     sources: SourceMap,
     sha256: String,
+    jit_key: Option<[u8; 32]>,
     identity: Arc<()>,
 }
 
@@ -263,11 +264,30 @@ pub struct Program {
 pub struct BoundFunction {
     function: FunctionId,
     identity: Arc<()>,
+    pod_layout: Option<Arc<PodFunctionLayout>>,
 }
 impl BoundFunction {
     pub fn id(&self) -> FunctionId {
         self.function
     }
+
+    pub(crate) fn cached_pod_layout(&self) -> Option<&Arc<PodFunctionLayout>> {
+        self.pod_layout.as_ref()
+    }
+}
+
+fn parse_sha256_key(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -343,18 +363,9 @@ fn default_preparation_limits() -> PreparationLimits {
 }
 
 impl Program {
+    #[inline]
     fn jit_cache_key(&self) -> Option<[u8; 32]> {
-        let bytes = self.sha256.as_bytes();
-        if bytes.len() != 64 {
-            return None;
-        }
-        let mut out = [0u8; 32];
-        for i in 0..32 {
-            let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
-            let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
-            out[i] = (hi << 4) | lo;
-        }
-        Some(out)
+        self.jit_key
     }
 
     pub fn compile(name: &str, source: &str) -> Result<Self, HostError> {
@@ -502,10 +513,13 @@ impl Program {
         for src in &decoded.metadata.sources {
             sources.add_source(&src.path, "");
         }
+        let sha256 = sha256_hex(bytes);
+        let jit_key = parse_sha256_key(&sha256);
         Ok(Self {
             verified,
             sources,
-            sha256: sha256_hex(bytes),
+            sha256,
+            jit_key,
             identity: Arc::new(()),
         })
     }
@@ -601,10 +615,12 @@ impl Program {
             )
         })?;
 
+        let jit_key = parse_sha256_key(&sha256);
         Ok(Self {
             verified,
             sources,
             sha256,
+            jit_key,
             identity: Arc::new(()),
         })
     }
@@ -646,13 +662,18 @@ impl Program {
         let function = program
             .by_name(name)
             .ok_or_else(|| self.binding_error(format!("missing function {name}")))?;
-        let _signature = program
+        let signature = program
             .signatures()
             .and_then(|signatures| signatures.get(function.index()))
             .ok_or_else(|| self.binding_error(format!("missing signature {name}")))?;
+        let pod_layout =
+            layout_for_function(self.schema(), &signature.parameter_types, &signature.return_type)
+                .ok()
+                .map(Arc::new);
         Ok(BoundFunction {
             function,
             identity: self.identity.clone(),
+            pod_layout,
         })
     }
 
@@ -719,9 +740,14 @@ impl Program {
         if signature.parameter_types != parameters || &signature.return_type != result {
             return Err(self.binding_error(format!("signature mismatch for {name}")));
         }
+        let pod_layout =
+            layout_for_function(self.schema(), &signature.parameter_types, &signature.return_type)
+                .ok()
+                .map(Arc::new);
         Ok(BoundFunction {
             function,
             identity: self.identity.clone(),
+            pod_layout,
         })
     }
 
@@ -1089,10 +1115,11 @@ impl Program {
 
     /// Zero-JSON, zero-hex binary POD invocation (`QI_JIN_POD_ABI_V1`).
     ///
-    /// Directly decodes fixed-layout C99 little-endian bytes from `in_bytes`,
-    /// executes under full cooperative limits (`CancellationToken`, `deadline`,
-    /// `max_instructions`, JIT/VM parity), and writes the return POD bytes into
-    /// caller-supplied `out_buf` with zero heap output allocation.
+    /// Fast path: on x86-64 hosts, eligible `@repr(c)` POD functions execute
+    /// straight in unboxed native machine code reading from `in_bytes` and
+    /// writing directly to `out_buf` with ZERO `ValueContext` / `CheckedValue`
+    /// heap allocation. Non-JIT or fallback targets seamlessly execute via the
+    /// pre-cached `PodFunctionLayout` on `lyi_vm`.
     pub fn invoke_pod(
         &self,
         function: &BoundFunction,
@@ -1100,12 +1127,94 @@ impl Program {
         out_buf: &mut [u8],
         limits: &OperationLimits,
     ) -> Result<MeasuredPodInvocation, HostError> {
-        let total_start = Instant::now();
         if !Arc::ptr_eq(&self.identity, &function.identity) {
             return Err(self.binding_error("function belongs to another compiled program"));
         }
+
+        // Fast path: unboxed register-native x86-64 POD JIT (zero heap alloc, full cooperative limits!).
+        if let Some(jit_res) = qi_jit::try_run_pod_function(
+            &self.verified,
+            self.jit_cache_key(),
+            function.function,
+            in_bytes,
+            out_buf,
+            &limits.execution,
+            Some(&limits.lists),
+        ) {
+            return match jit_res {
+                Ok(exec) => {
+                    let mut usage = OperationUsage::default();
+                    usage.execution = Some(exec.execution_usage);
+                    usage.runtime_values = Some(exec.value_usage);
+                    usage.runtime_lists = Some(exec.list_usage);
+                    Ok(MeasuredPodInvocation {
+                        bytes_written: exec.bytes_written,
+                        stdout: String::new(),
+                        usage,
+                        timings: StageTimingsUs {
+                            input_us: 0,
+                            run_us: 0,
+                            output_us: 0,
+                            total_us: 0,
+                        },
+                    })
+                }
+                Err(qi_jit::PodJitError::Input(input_err)) => {
+                    let pod_err = match input_err {
+                        qi_jit::PodJitInputError::SizeMismatch {
+                            direction,
+                            expected,
+                            actual,
+                        } => PodError::SizeMismatch {
+                            direction,
+                            expected,
+                            actual,
+                        },
+                        qi_jit::PodJitInputError::NonFiniteFloat { offset } => {
+                            PodError::NonFiniteFloat { offset }
+                        }
+                        qi_jit::PodJitInputError::InvalidBool { offset, byte } => {
+                            PodError::InvalidBool { offset, byte }
+                        }
+                    };
+                    let stage = match pod_err {
+                        PodError::SizeMismatch { direction: "output", .. } => Stage::Output,
+                        _ => Stage::Input,
+                    };
+                    Err(make_error(
+                        &self.sources,
+                        stage,
+                        HostErrorKind::Pod(pod_err),
+                        None,
+                        OperationUsage::default(),
+                    ))
+                }
+                Err(qi_jit::PodJitError::Runtime(error, list_usage)) => {
+                    let mut usage = OperationUsage::default();
+                    usage.execution = Some(error.execution_usage);
+                    usage.runtime_values = Some(error.value_usage);
+                    usage.runtime_lists = Some(list_usage);
+                    Err(make_runtime_error(
+                        &self.sources,
+                        Stage::Run,
+                        HostErrorKind::Runtime(error.kind),
+                        error.span,
+                        &error.backtrace,
+                        usage,
+                    ))
+                }
+            };
+        }
+
+        let total_start = Instant::now();
         let mut usage = OperationUsage::default();
-        let layout = self.function_pod_layout(function)?;
+        let owned_layout;
+        let layout: &PodFunctionLayout = if let Some(cached) = function.cached_pod_layout() {
+            cached.as_ref()
+        } else {
+            owned_layout = self.function_pod_layout(function)?;
+            &owned_layout
+        };
         if in_bytes.len() != layout.in_bytes {
             return Err(make_error(
                 &self.sources,

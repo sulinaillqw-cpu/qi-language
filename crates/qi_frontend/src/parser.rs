@@ -776,6 +776,39 @@ impl<'t> Parser<'t, '_> {
         self.observe()?;
         let span = self.span_ahead();
         match self.peek_kind() {
+            Some(TokenKind::LBracket) => {
+                self.pos += 1;
+                let element = self.parse_type()?;
+                self.expect(
+                    TokenKind::Semicolon,
+                    "`;` and constant array length in fixed-size array type `[T; N]`",
+                )?;
+                let len_span = self.span_ahead();
+                let len = match self.peek_kind().cloned() {
+                    Some(TokenKind::Int {
+                        value,
+                        overflow_min: false,
+                    }) if (1..=(crate::MAX_FIXED_ARRAY_LEN as u64)).contains(&value) => {
+                        self.pos += 1;
+                        value as usize
+                    }
+                    _ => {
+                        return Err(self.error(
+                            format!(
+                                "fixed-size array length must be an integer between 1 and {}",
+                                crate::MAX_FIXED_ARRAY_LEN
+                            ),
+                            len_span,
+                        ))
+                    }
+                };
+                let end = self.expect(TokenKind::RBracket, "`]` after fixed-size array length")?;
+                Ok(TypeName::FixedArray {
+                    element: Box::new(element),
+                    len,
+                    span: span.cover(end).unwrap_or(span),
+                })
+            }
             Some(TokenKind::KwFun) => {
                 self.pos += 1;
                 self.expect(TokenKind::LParen, "`(` after function type `fun`")?;
@@ -2306,17 +2339,55 @@ impl<'t> Parser<'t, '_> {
         let mut elements = Vec::new();
         self.skip_newlines()?;
         if !matches!(self.peek_kind(), Some(TokenKind::RBracket)) {
-            loop {
-                self.skip_newlines()?;
-                if matches!(self.peek_kind(), Some(TokenKind::RBracket)) {
-                    break;
-                }
-                elements.push(self.parse_expr()?);
-                self.skip_newlines()?;
-                if !matches!(self.peek_kind(), Some(TokenKind::Comma)) {
-                    break;
-                }
+            let first = self.parse_expr()?;
+            self.skip_newlines()?;
+            if matches!(self.peek_kind(), Some(TokenKind::Semicolon)) {
                 self.pos += 1;
+                self.skip_newlines()?;
+                let len_span = self.span_ahead();
+                let len = match self.peek_kind().cloned() {
+                    Some(TokenKind::Int {
+                        value,
+                        overflow_min: false,
+                    }) if (1..=(crate::MAX_FIXED_ARRAY_LEN as u64)).contains(&value) => {
+                        self.pos += 1;
+                        value as usize
+                    }
+                    _ => {
+                        return Err(self.error(
+                            format!(
+                                "fixed-size array repeat length must be an integer between 1 and {}",
+                                crate::MAX_FIXED_ARRAY_LEN
+                            ),
+                            len_span,
+                        ))
+                    }
+                };
+                self.skip_newlines()?;
+                let close = self.expect(TokenKind::RBracket, "`]` after fixed-size array length")?;
+                return Ok(Expr {
+                    span: span.cover(close).unwrap_or(span),
+                    kind: ExprKind::FixedArrayRepeat {
+                        value: Box::new(first),
+                        len,
+                    },
+                });
+            }
+            elements.push(first);
+            if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                self.pos += 1;
+                loop {
+                    self.skip_newlines()?;
+                    if matches!(self.peek_kind(), Some(TokenKind::RBracket)) {
+                        break;
+                    }
+                    elements.push(self.parse_expr()?);
+                    self.skip_newlines()?;
+                    if !matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
             }
         }
         self.skip_newlines()?;

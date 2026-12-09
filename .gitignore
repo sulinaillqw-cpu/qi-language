@@ -14,6 +14,8 @@ verification/inspection-records/cloud-401/harness/dist/
 sdk/dotnet/**/bin/
 sdk/dotnet/**/obj/
 sdk/java/out/
+sdk/node/*.node
+sdk/node/native/*.node
 
 # Android / Gradle caches, native build outputs & signing secrets
 platforms/inspection-android/.gradle/

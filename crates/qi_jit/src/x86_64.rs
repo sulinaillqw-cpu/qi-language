@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use lyi_bytecode::{BytecodeFunction, BytecodeProgram, FunctionId, Instruction, Type};
 use lyi_diagnostics::Span;
+use lyi_hir::schema::{RawDeclKind, RawType, Schema, SchemaTypeId};
 
 use crate::memory::ExecutableBuffer;
 
@@ -47,6 +48,8 @@ pub struct JitContext {
     pub interrupt_fn: u64,          // +88 (extern "C" fn(*mut JitContext) -> u64)
     pub fault_op_kind: u64,         // +96 (0=+, 1=-, 2=*, 3=/, 4=neg, 5=<<, 6=>>)
     pub host_call_fn: u64,          // +104 (extern "C" fn(*mut JitContext, u32, *const i64, usize) -> u64)
+    pub pod_in_ptr: *const u8,      // +112 (base pointer to caller C99 POD input buffer)
+    pub pod_out_ptr: *mut u8,       // +120 (base pointer to caller C99 POD output buffer)
 }
 
 pub(crate) const OFF_INSTRUCTIONS: i32 = 0;
@@ -62,6 +65,8 @@ pub(crate) const OFF_RETURN_VALUE: i32 = 80;
 pub(crate) const OFF_INTERRUPT_FN: i32 = 88;
 pub(crate) const OFF_FAULT_OP_KIND: i32 = 96;
 pub(crate) const OFF_HOST_CALL_FN: i32 = 104;
+pub(crate) const OFF_POD_IN_PTR: i32 = 112;
+pub(crate) const OFF_POD_OUT_PTR: i32 = 120;
 
 pub const OP_ADD: u64 = 0;
 pub const OP_SUB: u64 = 1;
@@ -73,12 +78,156 @@ pub const OP_SHR: u64 = 6;
 
 pub(crate) const CANCEL_STRIDE: i32 = 64;
 
-/// A compiled native x86-64 module containing one or more JIT-eligible functions
-/// packed into a single 64-byte-aligned W^X executable memory region.
+/// Ingress validation error returned directly by the unboxed POD native fast path
+/// (exact 1:1 parity with `qi_host_sdk::pod::PodError`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PodJitInputError {
+    SizeMismatch {
+        direction: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    NonFiniteFloat {
+        offset: usize,
+    },
+    InvalidBool {
+        offset: usize,
+        byte: u8,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum JitPodType {
+    Unit,
+    Int,
+    Float,
+    Bool,
+    Struct {
+        size: usize,
+        align: usize,
+        fields: Vec<(usize, JitPodType)>,
+    },
+}
+
+impl JitPodType {
+    fn size(&self) -> usize {
+        match self {
+            Self::Unit => 0,
+            Self::Int | Self::Float => 8,
+            Self::Bool => 1,
+            Self::Struct { size, .. } => *size,
+        }
+    }
+
+    fn align(&self) -> usize {
+        match self {
+            Self::Unit | Self::Bool => 1,
+            Self::Int | Self::Float => 8,
+            Self::Struct { align, .. } => *align,
+        }
+    }
+
+    fn collect_checks(&self, base_offset: usize, floats: &mut Vec<usize>, bools: &mut Vec<usize>) {
+        match self {
+            Self::Unit | Self::Int => {}
+            Self::Float => floats.push(base_offset),
+            Self::Bool => bools.push(base_offset),
+            Self::Struct { fields, .. } => {
+                for (foff, fty) in fields {
+                    fty.collect_checks(base_offset + *foff, floats, bools);
+                }
+            }
+        }
+    }
+}
+
+fn align_up(offset: usize, align: usize) -> usize {
+    if align <= 1 {
+        offset
+    } else {
+        (offset + align - 1) & !(align - 1)
+    }
+}
+
+fn resolve_pod_raw_type(schema: &Schema, raw: &RawType, depth: usize) -> Option<JitPodType> {
+    if depth > 16 {
+        return None;
+    }
+    match raw {
+        RawType::Int => Some(JitPodType::Int),
+        RawType::Float => Some(JitPodType::Float),
+        RawType::Bool => Some(JitPodType::Bool),
+        RawType::Named(id) => {
+            let tid = schema.type_id(*id)?;
+            resolve_pod_schema_struct(schema, &tid, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_pod_type(schema: Option<&Schema>, ty: &Type, depth: usize) -> Option<JitPodType> {
+    if depth > 16 {
+        return None;
+    }
+    match ty {
+        Type::Unit => Some(JitPodType::Unit),
+        Type::Int => Some(JitPodType::Int),
+        Type::Float => Some(JitPodType::Float),
+        Type::Bool => Some(JitPodType::Bool),
+        Type::Named(id) => resolve_pod_schema_struct(schema?, id, depth + 1),
+        _ => None,
+    }
+}
+
+fn resolve_pod_schema_struct(schema: &Schema, id: &SchemaTypeId, depth: usize) -> Option<JitPodType> {
+    if depth > 16 {
+        return None;
+    }
+    let decl = schema.declaration(id).ok()?;
+    let RawDeclKind::Struct(raw_fields) = &decl.kind else {
+        return None;
+    };
+    let mut offset = 0usize;
+    let mut max_align = 1usize;
+    let mut fields = Vec::with_capacity(raw_fields.len());
+    for rf in raw_fields {
+        let fty = resolve_pod_raw_type(schema, &rf.ty, depth + 1)?;
+        let fa = fty.align();
+        max_align = max_align.max(fa);
+        offset = align_up(offset, fa);
+        let fsize = fty.size();
+        fields.push((offset, fty));
+        offset = offset.checked_add(fsize)?;
+    }
+    let size = align_up(offset, max_align);
+    // Guard against huge structs overflowing stack arena budget
+    if size > 4096 {
+        return None;
+    }
+    Some(JitPodType::Struct {
+        size,
+        align: max_align,
+        fields,
+    })
+}
+
+struct PodEntryMeta {
+    entry_offset: usize,
+    in_bytes: usize,
+    out_bytes: usize,
+    float_offsets: Vec<usize>,
+    bool_offsets: Vec<usize>,
+}
+
+/// A compiled native x86-64 module containing one or more JIT-eligible scalar
+/// and/or `@repr(c)` POD functions packed into a single 64-byte-aligned W^X
+/// executable memory region.
 pub struct CompiledX86Module {
     buffer: ExecutableBuffer,
-    /// Maps each JIT-compiled FunctionId -> byte offset of its outer C-ABI entry trampoline.
+    /// Maps each JIT-compiled scalar FunctionId -> byte offset of its outer C-ABI entry trampoline.
     entries: HashMap<u32, usize>,
+    /// Maps each JIT-compiled `@repr(c)` POD FunctionId -> native unboxed POD entry & checks.
+    pod_entries: HashMap<u32, PodEntryMeta>,
     /// Exact instruction spans copied out for O(1) fault span lookup without retaining program.
     spans: HashMap<u32, Vec<Span>>,
     /// Return types for each compiled function.
@@ -100,6 +249,10 @@ impl CompiledX86Module {
         self.entries.contains_key(&id.raw())
     }
 
+    pub fn has_pod_function(&self, id: FunctionId) -> bool {
+        self.pod_entries.contains_key(&id.raw())
+    }
+
     pub fn param_types(&self, id: FunctionId) -> Option<&[Type]> {
         self.param_types.get(&id.raw()).map(Vec::as_slice)
     }
@@ -112,7 +265,7 @@ impl CompiledX86Module {
         self.spans.get(&fn_id).and_then(|s| s.get(pc).copied())
     }
 
-    /// Invokes a JIT-compiled function directly on the host x86-64 CPU.
+    /// Invokes a JIT-compiled scalar function directly on the host x86-64 CPU.
     #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
     pub fn invoke(&self, id: FunctionId, ctx: &mut JitContext, args: &[i64]) -> u64 {
         let offset = self.entries[&id.raw()];
@@ -126,9 +279,74 @@ impl CompiledX86Module {
         }
     }
 
+    /// Invokes an unboxed `@repr(c)` POD function directly on the host x86-64 CPU
+    /// with zero `ValueContext` / `CheckedValue` boxing and zero heap allocation.
+    #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+    pub fn invoke_pod(
+        &self,
+        id: FunctionId,
+        ctx: &mut JitContext,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+    ) -> Result<(u64, usize), PodJitInputError> {
+        let meta = &self.pod_entries[&id.raw()];
+        if in_bytes.len() != meta.in_bytes {
+            return Err(PodJitInputError::SizeMismatch {
+                direction: "input",
+                expected: meta.in_bytes,
+                actual: in_bytes.len(),
+            });
+        }
+        if out_buf.len() < meta.out_bytes {
+            return Err(PodJitInputError::SizeMismatch {
+                direction: "output",
+                expected: meta.out_bytes,
+                actual: out_buf.len(),
+            });
+        }
+        for &off in &meta.float_offsets {
+            let bits = u64::from_le_bytes(in_bytes[off..off + 8].try_into().unwrap());
+            if !f64::from_bits(bits).is_finite() {
+                return Err(PodJitInputError::NonFiniteFloat { offset: off });
+            }
+        }
+        for &off in &meta.bool_offsets {
+            let b = in_bytes[off];
+            if b > 1 {
+                return Err(PodJitInputError::InvalidBool {
+                    offset: off,
+                    byte: b,
+                });
+            }
+        }
+        if meta.out_bytes > 0 {
+            out_buf[..meta.out_bytes].fill(0);
+        }
+        // SAFETY: `meta.entry_offset` points to a verified C-ABI POD trampoline inside
+        // `self.buffer` (RX pages), and `in_bytes`/`out_buf` sizes were just verified.
+        let fault = unsafe {
+            let entry_ptr = self.buffer.as_ptr().add(meta.entry_offset);
+            let func: extern "C" fn(*mut JitContext, *const u8, *mut u8) -> u64 =
+                std::mem::transmute(entry_ptr);
+            func(ctx as *mut JitContext, in_bytes.as_ptr(), out_buf.as_mut_ptr())
+        };
+        Ok((fault, meta.out_bytes))
+    }
+
     #[cfg(not(all(target_arch = "x86_64", any(windows, unix))))]
     pub fn invoke(&self, _id: FunctionId, _ctx: &mut JitContext, _args: &[i64]) -> u64 {
         FAULT_CANCELLED
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", any(windows, unix))))]
+    pub fn invoke_pod(
+        &self,
+        _id: FunctionId,
+        _ctx: &mut JitContext,
+        _in_bytes: &[u8],
+        _out_buf: &mut [u8],
+    ) -> Result<(u64, usize), PodJitInputError> {
+        Ok((FAULT_CANCELLED, 0))
     }
 }
 
@@ -182,6 +400,92 @@ fn is_jit_instruction(inst: &Instruction) -> bool {
             | Instruction::Return { .. }
             | Instruction::Assert { .. }
     )
+}
+
+fn is_pod_jit_instruction(inst: &Instruction) -> bool {
+    is_jit_instruction(inst)
+        || matches!(
+            inst,
+            Instruction::ReadField { .. } | Instruction::ConstructStruct { .. }
+        )
+}
+
+/// Computes the set of functions eligible for register-unboxed `@repr(c)` POD
+/// native x86-64 compilation. Every parameter, local, and return type must be
+/// a scalar or recursively flat POD struct; any `Call` must target a scalar-JIT
+/// function so direct `call rel32` linking works inside the same W^X module.
+pub fn find_pod_eligible_functions(
+    program: &BytecodeProgram,
+    scalar_eligible: &HashSet<u32>,
+) -> HashSet<u32> {
+    let mut pod_eligible = HashSet::new();
+    let Some(sigs) = program.signatures() else {
+        return pod_eligible;
+    };
+    if sigs.len() != program.functions.len() {
+        return pod_eligible;
+    }
+    let schema = program.schema();
+    for (idx, (f, sig)) in program.functions.iter().zip(sigs.iter()).enumerate() {
+        if f.instructions.is_empty() || f.instructions.len() > 8192 {
+            continue;
+        }
+        if sig.parameter_types.len() != f.arity || sig.local_types.len() != f.local_count {
+            continue;
+        }
+        let params_ok = sig
+            .parameter_types
+            .iter()
+            .all(|t| resolve_pod_type(schema, t, 0).is_some());
+        let locals_ok = sig
+            .local_types
+            .iter()
+            .all(|t| resolve_pod_type(schema, t, 0).is_some());
+        let ret_ok = resolve_pod_type(schema, &sig.return_type, 0).is_some();
+        if !(params_ok && locals_ok && ret_ok) {
+            continue;
+        }
+        if !f.instructions.iter().all(is_pod_jit_instruction) {
+            continue;
+        }
+        let mut calls_ok = true;
+        for inst in &f.instructions {
+            match inst {
+                Instruction::Call { target, .. } => {
+                    if !scalar_eligible.contains(&target.raw()) {
+                        calls_ok = false;
+                        break;
+                    }
+                }
+                Instruction::ReadField { ty, index, .. } => {
+                    let Some(JitPodType::Struct { fields, .. }) =
+                        schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0))
+                    else {
+                        calls_ok = false;
+                        break;
+                    };
+                    if *index >= fields.len() {
+                        calls_ok = false;
+                        break;
+                    }
+                }
+                Instruction::ConstructStruct { ty, .. } => {
+                    if schema
+                        .and_then(|s| resolve_pod_schema_struct(s, ty, 0))
+                        .is_none()
+                    {
+                        calls_ok = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if calls_ok {
+            pod_eligible.insert(idx as u32);
+        }
+    }
+    pod_eligible
 }
 
 /// Computes the exact set of functions in `program` that are transitively
@@ -388,6 +692,32 @@ pub(crate) fn compute_stack_depths(
                     .ok_or("missing callee signature")?;
                 let pushes = usize::from(sig.return_type != Type::Unit);
                 let next_sp = sp - *argc + pushes;
+                if next_sp > max_depth {
+                    max_depth = next_sp;
+                }
+                worklist.push((pc + 1, next_sp));
+            }
+            Instruction::ReadField { .. } => {
+                if sp < 1 {
+                    return Err("stack underflow on ReadField");
+                }
+                worklist.push((pc + 1, sp));
+            }
+            Instruction::ConstructStruct { ty, .. } => {
+                let Some(schema) = program.schema() else {
+                    return Err("missing schema for ConstructStruct");
+                };
+                let Ok(decl) = schema.declaration(ty) else {
+                    return Err("missing struct declaration for ConstructStruct");
+                };
+                let RawDeclKind::Struct(fields) = &decl.kind else {
+                    return Err("ConstructStruct target is not a struct");
+                };
+                let k = fields.len();
+                if sp < k {
+                    return Err("stack underflow on ConstructStruct");
+                }
+                let next_sp = sp - k + 1;
                 if next_sp > max_depth {
                     max_depth = next_sp;
                 }
@@ -746,16 +1076,114 @@ impl Asm {
 
     /// `mov rax, [r11 + disp32]` (for loading args in outer trampoline).
     fn load_r11(&mut self, dst: u8, disp: i32) {
-        self.emit(Self::rex(1, dst, 0, R11));
-        self.emit(0x8B);
+        self.load_mem64(dst, R11, disp);
+    }
+
+    fn emit_mem_modrm(&mut self, reg: u8, base: u8, disp: i32) {
+        debug_assert!((base & 7) != 4 && (base & 7) != 5, "base must not be RSP/R12/RBP/R13");
         if disp == 0 {
-            self.emit(Self::modrm(0, dst, R11));
+            self.emit(Self::modrm(0, reg, base));
         } else if let Ok(d8) = i8::try_from(disp) {
-            self.emit(Self::modrm(1, dst, R11));
+            self.emit(Self::modrm(1, reg, base));
             self.emit(d8 as u8);
         } else {
-            self.emit(Self::modrm(2, dst, R11));
+            self.emit(Self::modrm(2, reg, base));
             self.emit_i32(disp);
+        }
+    }
+
+    /// `mov dst, [base + disp]` (64-bit load).
+    fn load_mem64(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit(Self::rex(1, dst, 0, base));
+        self.emit(0x8B);
+        self.emit_mem_modrm(dst, base, disp);
+    }
+
+    /// `movzx dst, byte ptr [base + disp]` (zero-extended 8-bit load into 64-bit reg).
+    fn load_mem8_zx(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit(Self::rex(1, dst, 0, base));
+        self.emit(0x0F);
+        self.emit(0xB6);
+        self.emit_mem_modrm(dst, base, disp);
+    }
+
+    /// `mov [base + disp], src` (64-bit store).
+    fn store_mem64(&mut self, base: u8, disp: i32, src: u8) {
+        self.emit(Self::rex(1, src, 0, base));
+        self.emit(0x89);
+        self.emit_mem_modrm(src, base, disp);
+    }
+
+    /// `mov byte ptr [base + disp], src_low8` (8-bit store).
+    fn store_mem8(&mut self, base: u8, disp: i32, src: u8) {
+        self.emit(Self::rex(0, src, 0, base));
+        self.emit(0x88);
+        self.emit_mem_modrm(src, base, disp);
+    }
+
+    /// `lea dst, [base + disp]`.
+    fn lea_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        if disp == 0 {
+            if dst != base {
+                self.mov_rr(dst, base);
+            }
+            return;
+        }
+        self.emit(Self::rex(1, dst, 0, base));
+        self.emit(0x8D);
+        self.emit_mem_modrm(dst, base, disp);
+    }
+
+    /// `lea dst, [rbp + disp]`.
+    fn lea_rbp(&mut self, dst: u8, disp: i32) {
+        self.emit(Self::rex(1, dst, 0, RBP));
+        self.emit(0x8D);
+        if let Ok(d8) = i8::try_from(disp) {
+            self.emit(Self::modrm(1, dst, RBP));
+            self.emit(d8 as u8);
+        } else {
+            self.emit(Self::modrm(2, dst, RBP));
+            self.emit_i32(disp);
+        }
+    }
+
+    /// Copies `bytes` from `[src_reg + src_off]` to `[dst_reg + dst_off]`.
+    /// Clobbers `RDX` only (and `R8`/`R9` for huge >256B copies).
+    fn emit_memcpy_const(
+        &mut self,
+        dst_reg: u8,
+        dst_off: i32,
+        src_reg: u8,
+        src_off: i32,
+        bytes: usize,
+    ) {
+        let mut off = 0usize;
+        while off + 8 <= bytes {
+            self.load_mem64(RDX, src_reg, src_off + off as i32);
+            self.store_mem64(dst_reg, dst_off + off as i32, RDX);
+            off += 8;
+        }
+        while off < bytes {
+            self.load_mem8_zx(RDX, src_reg, src_off + off as i32);
+            self.store_mem8(dst_reg, dst_off + off as i32, RDX);
+            off += 1;
+        }
+    }
+
+    /// Zero-fills `bytes` at `[dst_reg + dst_off]`. Clobbers `RDX` only.
+    fn emit_memzero_const(&mut self, dst_reg: u8, dst_off: i32, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.mov_ri64(RDX, 0);
+        let mut off = 0usize;
+        while off + 8 <= bytes {
+            self.store_mem64(dst_reg, dst_off + off as i32, RDX);
+            off += 8;
+        }
+        while off < bytes {
+            self.store_mem8(dst_reg, dst_off + off as i32, RDX);
+            off += 1;
         }
     }
 }
@@ -863,23 +1291,267 @@ pub(crate) fn emit_x86_64_bytes_for_set(
     Ok(Some((asm.code, entries, spans, return_types, param_types)))
 }
 
-/// Compiles all JIT-eligible functions in `program` into a single cache-line-aligned
-/// W^X executable buffer. Returns `Ok(None)` if no functions are JIT-eligible.
+/// Compiles all JIT-eligible scalar and `@repr(c)` POD functions in `program`
+/// into a single cache-line-aligned W^X executable buffer. Returns `Ok(None)` if
+/// no functions are JIT-eligible.
 pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Module>, &'static str> {
-    let eligible = find_eligible_functions(program);
-    let Some((code, entries, spans, return_types, param_types)) =
-        emit_x86_64_bytes_for_set(program, &eligible)?
-    else {
+    let scalar_eligible = find_eligible_functions(program);
+    let pod_eligible = find_pod_eligible_functions(program, &scalar_eligible);
+    if scalar_eligible.is_empty() && pod_eligible.is_empty() {
         return Ok(None);
-    };
-    let buffer = ExecutableBuffer::from_code(&code)?;
+    }
+    let sigs = program.signatures().ok_or("missing function signatures")?;
+    let schema = program.schema();
+
+    let mut asm = Asm::new();
+    let mut fn_body_offsets: HashMap<u32, usize> = HashMap::new();
+    let mut pending_calls: Vec<(usize, u32)> = Vec::new();
+    let mut spans: HashMap<u32, Vec<Span>> = HashMap::new();
+    let mut return_types: HashMap<u32, Type> = HashMap::new();
+    let mut param_types: HashMap<u32, Vec<Type>> = HashMap::new();
+    let mut compiled_bodies: HashSet<u32> = HashSet::new();
+
+    // 1. Emit internal JIT bodies for every scalar or POD eligible function (64-byte aligned!).
+    for (idx, f) in program.functions.iter().enumerate() {
+        let fid = idx as u32;
+        let is_scalar = scalar_eligible.contains(&fid);
+        let is_pod = pod_eligible.contains(&fid);
+        if !is_scalar && !is_pod {
+            continue;
+        }
+        let sig = &sigs[idx];
+        let snapshot_pos = asm.pos();
+        let snapshot_calls = pending_calls.len();
+        asm.align64();
+        let fn_start = asm.pos();
+        match compile_function(program, &scalar_eligible, fid, f, &mut asm, &mut pending_calls) {
+            Ok(()) => {
+                fn_body_offsets.insert(fid, fn_start);
+                spans.insert(fid, f.instructions.iter().map(Instruction::span).collect());
+                return_types.insert(fid, sig.return_type.clone());
+                param_types.insert(fid, sig.parameter_types.clone());
+                compiled_bodies.insert(fid);
+            }
+            Err(err) => {
+                if is_scalar {
+                    return Err(err);
+                }
+                // Roll back POD-only function that exceeded stack arena budget cleanly.
+                asm.code.truncate(snapshot_pos);
+                pending_calls.truncate(snapshot_calls);
+            }
+        }
+    }
+
+    if compiled_bodies.is_empty() {
+        return Ok(None);
+    }
+
+    // 2. Emit outer C-ABI entry trampolines for scalar functions.
+    let mut entries: HashMap<u32, usize> = HashMap::new();
+    for (idx, f) in program.functions.iter().enumerate() {
+        let fid = idx as u32;
+        if !scalar_eligible.contains(&fid) || !compiled_bodies.contains(&fid) {
+            continue;
+        }
+        asm.align64();
+        let entry_offset = asm.pos();
+        entries.insert(fid, entry_offset);
+        emit_trampoline(&mut asm, f.arity, fid, &mut pending_calls)?;
+    }
+
+    // 3. Emit outer C-ABI unboxed `@repr(c)` POD trampolines for POD-eligible functions.
+    let mut pod_entries: HashMap<u32, PodEntryMeta> = HashMap::new();
+    for (idx, _f) in program.functions.iter().enumerate() {
+        let fid = idx as u32;
+        if !pod_eligible.contains(&fid) || !compiled_bodies.contains(&fid) {
+            continue;
+        }
+        let sig = &sigs[idx];
+        let mut param_layouts: Vec<(usize, JitPodType)> = Vec::with_capacity(sig.parameter_types.len());
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+        let mut float_offsets = Vec::new();
+        let mut bool_offsets = Vec::new();
+        let mut ok = true;
+        for pt in &sig.parameter_types {
+            let Some(pl) = resolve_pod_type(schema, pt, 0) else {
+                ok = false;
+                break;
+            };
+            let pa = pl.align();
+            max_align = max_align.max(pa);
+            offset = align_up(offset, pa);
+            pl.collect_checks(offset, &mut float_offsets, &mut bool_offsets);
+            let psize = pl.size();
+            param_layouts.push((offset, pl));
+            offset += psize;
+        }
+        let in_bytes = align_up(offset, max_align);
+        let Some(ret_layout) = resolve_pod_type(schema, &sig.return_type, 0) else {
+            continue;
+        };
+        if !ok {
+            continue;
+        }
+        let out_bytes = ret_layout.size();
+
+        asm.align64();
+        let entry_offset = asm.pos();
+        emit_pod_trampoline(&mut asm, &param_layouts, &ret_layout, fid, &mut pending_calls)?;
+        pod_entries.insert(
+            fid,
+            PodEntryMeta {
+                entry_offset,
+                in_bytes,
+                out_bytes,
+                float_offsets,
+                bool_offsets,
+            },
+        );
+    }
+
+    // 4. Link all direct `call rel32` sites inside the contiguous buffer.
+    for (patch_pos, target_fid) in pending_calls {
+        let target_offset = *fn_body_offsets
+            .get(&target_fid)
+            .ok_or("missing JIT call target")?;
+        asm.patch_rel32(patch_pos, target_offset)?;
+    }
+
+    let buffer = ExecutableBuffer::from_code(&asm.code)?;
     Ok(Some(CompiledX86Module {
         buffer,
         entries,
+        pod_entries,
         spans,
         return_types,
         param_types,
     }))
+}
+
+fn emit_pod_trampoline(
+    asm: &mut Asm,
+    params: &[(usize, JitPodType)],
+    ret_layout: &JitPodType,
+    target_fid: u32,
+    pending_calls: &mut Vec<(usize, u32)>,
+) -> Result<(), &'static str> {
+    // Same callee-saved register prologue as `emit_trampoline` (rsp % 16 == 0 after `sub rsp, 8`).
+    asm.push_r(RBX);
+    asm.push_r(RBP);
+    #[cfg(windows)]
+    {
+        asm.push_r(RDI);
+        asm.push_r(RSI);
+    }
+    asm.push_r(R12);
+    asm.push_r(R13);
+    asm.push_r(R14);
+    asm.push_r(R15);
+    asm.sub_rsp(8);
+
+    // Move C ABI args (ctx, in_ptr, out_ptr) -> (rbx, r11, [rbx+OFF_POD_OUT_PTR])
+    #[cfg(windows)]
+    {
+        asm.mov_rr(RBX, RCX);
+        asm.mov_rr(R11, RDX);
+        asm.store_rbx(OFF_POD_IN_PTR, R11);
+        asm.store_rbx(OFF_POD_OUT_PTR, R8);
+    }
+    #[cfg(unix)]
+    {
+        asm.mov_rr(RBX, RDI);
+        asm.mov_rr(R11, RSI);
+        asm.store_rbx(OFF_POD_IN_PTR, R11);
+        asm.store_rbx(OFF_POD_OUT_PTR, RDX);
+    }
+
+    asm.store_rbx(OFF_ENTRY_RSP, RSP);
+    let trap_lea_patch = asm.lea_rip_placeholder(RAX);
+    asm.store_rbx(OFF_TRAP_TARGET, RAX);
+
+    asm.load_rbx(R13, OFF_INSTRUCTIONS);
+    asm.load_rbx(R14, OFF_MAX_INSTRUCTIONS);
+    asm.load_rbx(R15, OFF_CALL_DEPTH);
+    asm.mov_ri64(R12, CANCEL_STRIDE as i64);
+
+    // Push arguments in reverse order matching `param_disp(i)`:
+    // - POD Struct -> pointer `in_ptr + param_offset` (zero copy!)
+    // - Int / Float -> 64-bit value loaded from `[in_ptr + param_offset]`
+    // - Bool -> zero-extended 8-bit value loaded from `[in_ptr + param_offset]`
+    // - Unit -> 0
+    let argc = params.len();
+    let pad_stack = (argc & 1) == 1;
+    if pad_stack {
+        asm.sub_rsp(8);
+    }
+    for (off, pl) in params.iter().rev() {
+        match pl {
+            JitPodType::Unit => asm.mov_ri64(RAX, 0),
+            JitPodType::Int | JitPodType::Float => asm.load_mem64(RAX, R11, *off as i32),
+            JitPodType::Bool => asm.load_mem8_zx(RAX, R11, *off as i32),
+            JitPodType::Struct { .. } => asm.lea_mem(RAX, R11, *off as i32),
+        }
+        asm.push_r(RAX);
+    }
+
+    let call_patch = asm.call_placeholder();
+    pending_calls.push((call_patch, target_fid));
+
+    let arg_bytes = ((argc + usize::from(pad_stack)) * 8) as i32;
+    asm.add_rsp(arg_bytes);
+
+    // Write return value straight into caller `out_ptr` (unless already written via direct-to-out!)
+    match ret_layout {
+        JitPodType::Unit => {}
+        JitPodType::Int | JitPodType::Float => {
+            asm.load_rbx(R11, OFF_POD_OUT_PTR);
+            asm.store_mem64(R11, 0, RAX);
+        }
+        JitPodType::Bool => {
+            asm.load_rbx(R11, OFF_POD_OUT_PTR);
+            asm.store_mem8(R11, 0, RAX);
+        }
+        JitPodType::Struct { size, .. } => {
+            if *size > 0 {
+                asm.load_rbx(R11, OFF_POD_OUT_PTR);
+                asm.emit_slice(&[0x4C, 0x39, 0xD8]); // cmp rax, r11
+                let skip_copy = asm.jcc_placeholder(CC_E);
+                asm.emit_memcpy_const(R11, 0, RAX, 0, *size);
+                let after_copy = asm.pos();
+                asm.patch_rel32(skip_copy, after_copy)?;
+            }
+        }
+    }
+
+    asm.store_rbx(OFF_INSTRUCTIONS, R13);
+    asm.mov_ri64(RAX, FAULT_NONE as i64);
+    let epilogue_jmp = asm.jmp_placeholder();
+
+    let trap_exit_pos = asm.pos();
+    asm.patch_rel32(trap_lea_patch, trap_exit_pos)?;
+    asm.store_rbx(OFF_INSTRUCTIONS, R13);
+    asm.load_rbx(RSP, OFF_ENTRY_RSP);
+    asm.load_rbx(RAX, OFF_FAULT_CODE);
+
+    let epilogue_pos = asm.pos();
+    asm.patch_rel32(epilogue_jmp, epilogue_pos)?;
+
+    asm.add_rsp(8);
+    asm.pop_r(R15);
+    asm.pop_r(R14);
+    asm.pop_r(R13);
+    asm.pop_r(R12);
+    #[cfg(windows)]
+    {
+        asm.pop_r(RSI);
+        asm.pop_r(RDI);
+    }
+    asm.pop_r(RBP);
+    asm.pop_r(RBX);
+    asm.ret();
+    Ok(())
 }
 
 fn emit_trampoline(
@@ -991,11 +1663,48 @@ fn compile_function(
     let num_locals = f.local_count;
     let (stack_depths, max_stack) = compute_stack_depths(program, f)?;
     let (is_bb_start, bb_lens) = compute_basic_blocks(f);
+    let schema = program.schema();
+    let sig = program
+        .signatures()
+        .and_then(|s| s.get(fid as usize))
+        .ok_or("missing function signature")?;
 
     let total_slots = num_locals + max_stack;
+    // Reserve stack-frame arenas for any POD struct locals and mid-function ConstructStruct sites
+    // (zero heap allocation, full Qi value-copy semantics even across loop iterations!).
+    let mut arena_bytes = total_slots * 8;
+    let mut local_struct_arenas: Vec<Option<(i32, usize)>> = vec![None; num_locals];
+    for (lidx, lty) in sig.local_types.iter().enumerate() {
+        if let Some(JitPodType::Struct { size, .. }) = resolve_pod_type(schema, lty, 0) {
+            let alloc = align_up(size.max(8), 8);
+            arena_bytes = arena_bytes.checked_add(alloc).ok_or("stack frame overflow")?;
+            local_struct_arenas[lidx] = Some((-(arena_bytes as i32), size));
+        }
+    }
+    let mut construct_scratches: Vec<Option<(i32, usize)>> = vec![None; n];
+    for (pc_idx, inst) in f.instructions.iter().enumerate() {
+        if let Instruction::ConstructStruct { ty, .. } = inst {
+            let direct_to_out = pc_idx + 1 < n
+                && !is_bb_start[pc_idx + 1]
+                && matches!(f.instructions[pc_idx + 1], Instruction::ReturnValue { .. })
+                && sig.return_type == Type::Named(ty.clone());
+            if !direct_to_out {
+                let Some(JitPodType::Struct { size, .. }) =
+                    schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0))
+                else {
+                    return Err("non-POD struct in ConstructStruct");
+                };
+                let alloc = align_up(size.max(8), 8);
+                arena_bytes = arena_bytes.checked_add(alloc).ok_or("stack frame overflow")?;
+                construct_scratches[pc_idx] = Some((-(arena_bytes as i32), size));
+            }
+        }
+    }
+    if arena_bytes > 32_768 {
+        return Err("POD stack arena exceeds 32 KiB limit");
+    }
     // Ensure `frame_bytes` is a multiple of 16 so `rsp` stays 16-byte aligned after `push rbp`!
-    let raw_bytes = total_slots * 8;
-    let frame_bytes = ((raw_bytes + 15) & !15) as i32;
+    let frame_bytes = ((arena_bytes + 15) & !15) as i32;
 
     // Prologue:
     // On entry after `call`: rsp % 16 == 8.
@@ -1402,8 +2111,66 @@ fn compile_function(
                 asm.store_rbp(slot_disp(num_locals, sp), RAX);
             }
             Instruction::StoreLocal { index, .. } => {
+                if let Some((arena_disp, struct_size)) = local_struct_arenas.get(*index).copied().flatten() {
+                    asm.load_rbp(RCX, slot_disp(num_locals, sp - 1));
+                    asm.lea_rbp(R11, arena_disp);
+                    asm.emit_memcpy_const(R11, 0, RCX, 0, struct_size);
+                    asm.store_rbp(local_disp(*index), R11);
+                } else {
+                    asm.load_rbp(RAX, slot_disp(num_locals, sp - 1));
+                    asm.store_rbp(local_disp(*index), RAX);
+                }
+            }
+            Instruction::ReadField { ty, index, .. } => {
+                let Some(JitPodType::Struct { fields, .. }) =
+                    schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0))
+                else {
+                    return Err("non-POD struct in ReadField");
+                };
+                let (field_off, field_ty) = fields.get(*index).ok_or("field index out of bounds")?;
                 asm.load_rbp(RAX, slot_disp(num_locals, sp - 1));
-                asm.store_rbp(local_disp(*index), RAX);
+                match field_ty {
+                    JitPodType::Unit => asm.mov_ri64(RAX, 0),
+                    JitPodType::Int | JitPodType::Float => asm.load_mem64(RAX, RAX, *field_off as i32),
+                    JitPodType::Bool => asm.load_mem8_zx(RAX, RAX, *field_off as i32),
+                    JitPodType::Struct { .. } => asm.lea_mem(RAX, RAX, *field_off as i32),
+                }
+                asm.store_rbp(slot_disp(num_locals, sp - 1), RAX);
+            }
+            Instruction::ConstructStruct { ty, .. } => {
+                let Some(JitPodType::Struct { size, fields, .. }) =
+                    schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0))
+                else {
+                    return Err("non-POD struct in ConstructStruct");
+                };
+                let k = fields.len();
+                if let Some((scratch_disp, scratch_size)) = construct_scratches[pc] {
+                    asm.lea_rbp(R11, scratch_disp);
+                    asm.emit_memzero_const(R11, 0, scratch_size);
+                } else {
+                    // Direct-to-output zero-copy fast path (caller already zeroed `out_ptr`!).
+                    asm.load_rbx(R11, OFF_POD_OUT_PTR);
+                }
+                for (fidx, (field_off, field_ty)) in fields.iter().enumerate() {
+                    let sdisp = slot_disp(num_locals, sp - k + fidx);
+                    match field_ty {
+                        JitPodType::Unit => {}
+                        JitPodType::Int | JitPodType::Float => {
+                            asm.load_rbp(RAX, sdisp);
+                            asm.store_mem64(R11, *field_off as i32, RAX);
+                        }
+                        JitPodType::Bool => {
+                            asm.load_rbp(RAX, sdisp);
+                            asm.store_mem8(R11, *field_off as i32, RAX);
+                        }
+                        JitPodType::Struct { size: sub_size, .. } => {
+                            asm.load_rbp(RCX, sdisp);
+                            asm.emit_memcpy_const(R11, *field_off as i32, RCX, 0, *sub_size);
+                        }
+                    }
+                }
+                let _ = size;
+                asm.store_rbp(slot_disp(num_locals, sp - k), R11);
             }
             Instruction::Pop { .. } => {
                 // Static stack height decreases by 1; zero instructions needed!

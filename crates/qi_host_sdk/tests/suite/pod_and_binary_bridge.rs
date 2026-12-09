@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
-    governance::MultiTenantRuleRegistry, CapabilityBudget, CapabilityError, CapabilityUsage,
-    HostErrorKind, JinBinaryBridge, JinKernelAbiVersion, JinKernelInvoker, JinKernelSpec,
-    OperationLimits, PodError, Program, StdAttachmentMode,
+    governance::MultiTenantRuleRegistry, services::ServiceLimits, CapabilityBudget, CapabilityError,
+    CapabilityUsage, HostErrorKind, JinBinaryBridge, JinKernelAbiVersion, JinKernelInvoker,
+    JinKernelSpec, OperationLimits, PodError, Program, StdAttachmentMode,
 };
 
 struct ScaleVelocityJinKernel {
@@ -224,4 +224,169 @@ fn jin_binary_bridge_zero_json_zero_hex_record_and_offline_replay() {
     assert_eq!(replay_out, live_out);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(replay.replay_remaining(), 0);
+}
+
+#[test]
+fn decimal_pod_runs_on_zero_json_hot_path() {
+    let source = r#"
+import qi_std.decimal as dec
+
+@repr(c, size = 24)
+struct LedgerEntry {
+    account_id: Int
+    amount: dec.Decimal
+}
+
+fun apply_ten_percent_discount(entry: LedgerEntry) -> LedgerEntry {
+    // 85.50 * 0.90 = 76.95 (exact 12-digit scaled decimal math, zero float drift)
+    let rate = dec.Decimal(mantissa: 90, scale: 2)
+    let raw = entry.amount.mantissa * rate.mantissa
+    let out_amount = dec.Decimal(mantissa: raw / 100, scale: entry.amount.scale)
+    return LedgerEntry(
+        account_id: entry.account_id,
+        amount: out_amount
+    )
+}
+
+fun main() {}
+"#;
+    let prog = Program::compile_with_std(
+        &[QiSourceFile {
+            name: "ledger_pod.qi".into(),
+            text: source.into(),
+        }],
+        StdAttachmentMode::Auto,
+    )
+    .expect("compile decimal POD program");
+    let func = prog.bind_any("apply_ten_percent_discount").expect("bind");
+    let layout = prog.function_pod_layout(&func).expect("POD layout");
+    assert_eq!(layout.in_bytes, 24);
+    assert_eq!(layout.out_bytes, 24);
+
+    // Encode LedgerEntry { account_id: 7, amount: Decimal { mantissa: 8550, scale: 2 } }
+    let mut in_buf = [0u8; 24];
+    in_buf[0..8].copy_from_slice(&7_i64.to_le_bytes());
+    in_buf[8..16].copy_from_slice(&8550_i64.to_le_bytes());
+    in_buf[16..24].copy_from_slice(&2_i64.to_le_bytes());
+
+    let mut out_buf = [0u8; 24];
+    let written = prog
+        .invoke_pod(&func, &in_buf, &mut out_buf, &OperationLimits::default())
+        .expect("invoke_pod decimal");
+    assert_eq!(written.bytes_written, 24);
+    assert_eq!(i64::from_le_bytes(out_buf[0..8].try_into().unwrap()), 7);
+    assert_eq!(i64::from_le_bytes(out_buf[8..16].try_into().unwrap()), 7695);
+    assert_eq!(i64::from_le_bytes(out_buf[16..24].try_into().unwrap()), 2);
+}
+
+#[test]
+fn fixed_size_pod_arrays_work_across_pod_jit_json_and_bounds() {
+    let source = r#"
+@repr(c, size = 200)
+struct TopKBatch {
+    scores: [Float; 8]
+    ids: [Int; 16]
+    flags: [Bool; 4]
+}
+
+@repr(c, size = 72)
+struct TopKResult {
+    best_id: Int
+    normalized: [Float; 8]
+}
+
+fun rank_topk(batch: TopKBatch) -> TopKResult {
+    let sum = 0.0
+    for s in batch.scores {
+        sum = sum + s
+    }
+    let best_idx = 0
+    let best_score = batch.scores[0]
+    for i in 1..list_length(batch.scores) {
+        let sc = batch.scores[i]
+        if sc > best_score {
+            best_score = sc
+            best_idx = i
+        }
+    }
+    let norm = [0.0; 8]
+    for i in 0..8 {
+        let v = batch.scores[i]
+        if sum > 0.0 {
+            norm = list_set(norm, i, v / sum)
+        }
+    }
+    let best_id = if batch.flags[0] {
+        batch.ids[best_idx]
+    } else {
+        -1
+    }
+    return TopKResult(
+        best_id: best_id,
+        normalized: norm
+    )
+}
+
+fun read_oob(batch: TopKBatch, idx: Int) -> Int {
+    return batch.ids[idx]
+}
+
+fun main() {}
+"#;
+    let prog = Program::compile("topk.qi", source).expect("compile fixed-array POD");
+    let rank = prog.bind_any("rank_topk").expect("bind rank_topk");
+    let layout = prog.function_pod_layout(&rank).expect("POD layout");
+    assert_eq!(layout.in_bytes, 200);
+    assert_eq!(layout.out_bytes, 72);
+
+    // 64B scores + 128B ids + 4B flags + 4B tail padding = 200B
+    let mut in_buf = [0u8; 200];
+    let scores = [1.0_f64, 2.0, 5.0, 2.0, 0.0, 0.0, 0.0, 0.0]; // sum = 10.0, best = idx 2
+    for (i, s) in scores.iter().enumerate() {
+        in_buf[i * 8..(i + 1) * 8].copy_from_slice(&s.to_le_bytes());
+    }
+    for i in 0..16_usize {
+        let id = 1000 + (i as i64) * 10;
+        in_buf[64 + i * 8..64 + (i + 1) * 8].copy_from_slice(&id.to_le_bytes());
+    }
+    in_buf[192] = 1; // flags[0] = true
+
+    let mut out_buf = [0u8; 72];
+    let written = prog
+        .invoke_pod(&rank, &in_buf, &mut out_buf, &OperationLimits::default())
+        .expect("invoke_pod rank_topk");
+    assert_eq!(written.bytes_written, 72);
+    let best_id = i64::from_le_bytes(out_buf[0..8].try_into().unwrap());
+    assert_eq!(best_id, 1020);
+    let n2 = f64::from_le_bytes(out_buf[8 + 2 * 8..8 + 3 * 8].try_into().unwrap());
+    assert!((n2 - 0.5).abs() < 1e-12, "expected 0.5, got {n2}");
+
+    // Also verify JSON array codec round-trip
+    let json_args = serde_json::to_vec(&serde_json::json!([{
+        "scores": [1.0, 2.0, 5.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+        "ids": [1000, 1010, 1020, 1030, 1040, 1050, 1060, 1070, 1080, 1090, 1100, 1110, 1120, 1130, 1140, 1150],
+        "flags": [true, false, false, false]
+    }]))
+    .unwrap();
+    let json_out = prog
+        .invoke_json_bytes(
+            &rank,
+            &json_args,
+            &OperationLimits::default(),
+            &ServiceLimits::default(),
+        )
+        .expect("invoke_json fixed-size array");
+    assert_eq!(json_out.value["best_id"], 1020);
+    assert!((json_out.value["normalized"][2].as_f64().unwrap() - 0.5).abs() < 1e-12);
+
+    // Dynamic out-of-bounds index traps deterministically (no UB, no panic)
+    let oob = prog.bind_any("read_oob").expect("bind read_oob");
+    let mut oob_in = [0u8; 208];
+    oob_in[..200].copy_from_slice(&in_buf);
+    oob_in[200..208].copy_from_slice(&16_i64.to_le_bytes());
+    let mut oob_out = [0u8; 8];
+    let err = prog
+        .invoke_pod(&oob, &oob_in, &mut oob_out, &OperationLimits::default())
+        .expect_err("out-of-bounds index must trap");
+    assert!(matches!(err.kind, HostErrorKind::Runtime(_) | HostErrorKind::Pod(_)));
 }

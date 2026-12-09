@@ -1,0 +1,42 @@
+import code_lint
+
+fun main() {
+    let cfg = code_lint.default_config()
+
+    // 1. Clean Rust snippet passes with high quality score
+    let rust_ok = "pub fn dot(a: &[f64], b: &[f64]) -> f64 {\n    let mut s = 0.0;\n    for i in 0..a.len() {\n        s += a[i] * b[i];\n    }\n    return s;\n}"
+    let r1 = code_lint.audit_snippet(rust_ok, "rust", cfg)
+    assert(r1.passed)
+    assert(r1.delimiters_balanced)
+    assert(r1.skeleton_score >= 3)
+    assert(r1.quality_score_bp >= 8500)
+
+    // 2. Clean Qi & Jin snippets pass
+    let qi_ok = "fun score(x: Int) -> Int {\n    if x > 10 {\n        return x * 2\n    }\n    return x\n}"
+    let r2 = code_lint.audit_snippet(qi_ok, "qi", cfg)
+    assert(r2.passed)
+
+    // 3. Clean SQL snippet passes
+    let sql_ok = "-- Fetch active orders\nSELECT id, total\nFROM orders\nWHERE status = 'paid';"
+    let r3 = code_lint.audit_snippet(sql_ok, "sql", cfg)
+    assert(r3.passed)
+
+    // 4. Doctest >>> spam is rejected deterministically
+    let doctest_spam = "def f(x):\n    >>> f(1)\n    1\n    >>> f(2)\n    2\n    >>> f(3)\n    3\n    return x"
+    let r4 = code_lint.audit_snippet(doctest_spam, "python", cfg)
+    assert(!r4.passed)
+    assert(r4.reject_reason == "doctest_spam")
+
+    // 5. Truncated / unbalanced braces snippet is rejected
+    let broken_cpp = "int compute(int x) {\n    if (x > 0) {\n        return x + 1;\n    // missing closing braces"
+    let r5 = code_lint.audit_snippet(broken_cpp, "cpp", cfg)
+    assert(!r5.passed)
+    assert(!r5.delimiters_balanced)
+    assert(r5.reject_reason == "unbalanced_delimiters")
+
+    // 6. Excessive `self.` framework boilerplate spam is rejected
+    let self_spam = "def init(self):\n    self.a = 1\n    self.b = 2\n    self.c = 3\n    self.d = 4\n    self.e = 5\n    self.f = 6"
+    let r6 = code_lint.audit_snippet(self_spam, "python", cfg)
+    assert(!r6.passed)
+    assert(r6.reject_reason == "excessive_self_boilerplate")
+}

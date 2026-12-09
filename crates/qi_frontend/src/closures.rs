@@ -137,7 +137,8 @@ fn collect_free_expression(
         ExprKind::Specialize { value, .. }
         | ExprKind::Unary { expr: value, .. }
         | ExprKind::Try { expr: value }
-        | ExprKind::FieldRead { value, .. } => {
+        | ExprKind::FieldRead { value, .. }
+        | ExprKind::FixedArrayRepeat { value, .. } => {
             collect_free_expression(value, bound, free, observe)?
         }
         ExprKind::Binary { left, right, .. } => {

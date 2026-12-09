@@ -365,4 +365,148 @@ impl Bytes {
     fun to_utf8(self) -> codec.CodecResult {
         return to_utf8(self)
     }
+
+    fun as_view(self) -> BytesView {
+        return view(self)
+    }
+
+    fun view_range(self, start: Int, end: Int) -> BytesView {
+        return view_range(self, start, end)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy Read-Only Slice View (`BytesView`)
+// ---------------------------------------------------------------------------
+
+/// Read-only O(1) zero-copy slice window over an immutable `Bytes` buffer.
+/// Creating subviews adjusts only `(offset, len)` with zero word copies.
+struct BytesView {
+    data: Bytes
+    offset: Int
+    len: Int
+}
+
+/// Creates a full-length zero-copy `BytesView` over `buf`.
+fun view(buf: Bytes) -> BytesView {
+    return BytesView(data: buf, offset: 0, len: buf.len)
+}
+
+/// Creates a clamped zero-copy `BytesView` over `[start, end)` of `buf`.
+fun view_range(buf: Bytes, start: Int, end: Int) -> BytesView {
+    let s = if start < 0 { 0 } else if start > buf.len { buf.len } else { start }
+    let e = if end < s { s } else if end > buf.len { buf.len } else { end }
+    return BytesView(data: buf, offset: s, len: e - s)
+}
+
+/// Creates a clamped zero-copy nested subview `[start, end)` relative to `v` in O(1).
+fun subview(v: BytesView, start: Int, end: Int) -> BytesView {
+    let s = if start < 0 { 0 } else if start > v.len { v.len } else { start }
+    let e = if end < s { s } else if end > v.len { v.len } else { end }
+    return BytesView(data: v.data, offset: v.offset + s, len: e - s)
+}
+
+/// Returns the byte length of `v`.
+fun view_length(v: BytesView) -> Int {
+    return v.len
+}
+
+/// Returns `true` when `v` has length 0.
+fun view_is_empty(v: BytesView) -> Bool {
+    return v.len == 0
+}
+
+/// Returns the unsigned byte (`0..=255`) at relative `index`, or `-1` if out of bounds.
+fun view_get_u8(v: BytesView, index: Int) -> Int {
+    if index < 0 || index >= v.len {
+        return -1
+    }
+    return get_u8(v.data, v.offset + index)
+}
+
+/// Finds the first relative index of `target` (`0..=255`) in `v`, or `-1` if absent.
+fun view_index_of_u8(v: BytesView, target: Int) -> Int {
+    let want = target & 255
+    for i in 0..v.len {
+        if get_u8(v.data, v.offset + i) == want {
+            return i
+        }
+    }
+    return -1
+}
+
+/// Returns `true` if `v` starts with the exact ASCII bytes of `prefix`.
+fun view_starts_with_ascii(v: BytesView, prefix: String) -> Bool {
+    let plen = string_length(prefix)
+    if plen > v.len {
+        return false
+    }
+    for i in 0..plen {
+        if get_u8(v.data, v.offset + i) != string_char_at(prefix, i) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Returns `true` if `v` equals the exact ASCII bytes of `expected`.
+fun view_eq_ascii(v: BytesView, expected: String) -> Bool {
+    let elen = string_length(expected)
+    if elen != v.len {
+        return false
+    }
+    for i in 0..elen {
+        if get_u8(v.data, v.offset + i) != string_char_at(expected, i) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Materializes a `BytesView` into an owned `Bytes` buffer.
+fun view_to_bytes(v: BytesView) -> Bytes {
+    return slice(v.data, v.offset, v.offset + v.len)
+}
+
+/// Decodes a `BytesView` as strict RFC 3629 UTF-8.
+fun view_to_utf8(v: BytesView) -> codec.CodecResult {
+    return to_utf8(view_to_bytes(v))
+}
+
+impl BytesView {
+    fun length(self) -> Int {
+        return self.len
+    }
+
+    fun is_empty(self) -> Bool {
+        return self.len == 0
+    }
+
+    fun get_u8(self, index: Int) -> Int {
+        return view_get_u8(self, index)
+    }
+
+    fun subview(self, start: Int, end: Int) -> BytesView {
+        return subview(self, start, end)
+    }
+
+    fun index_of_u8(self, target: Int) -> Int {
+        return view_index_of_u8(self, target)
+    }
+
+    fun starts_with_ascii(self, prefix: String) -> Bool {
+        return view_starts_with_ascii(self, prefix)
+    }
+
+    fun eq_ascii(self, expected: String) -> Bool {
+        return view_eq_ascii(self, expected)
+    }
+
+    fun to_bytes(self) -> Bytes {
+        return view_to_bytes(self)
+    }
+
+    fun to_utf8(self) -> codec.CodecResult {
+        return view_to_utf8(self)
+    }
 }

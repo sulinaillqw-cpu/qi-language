@@ -405,6 +405,9 @@ fn format_type_name(ty: &qi_frontend::ast::TypeName) -> String {
         TypeName::String => "String".to_owned(),
         TypeName::Named { name, .. } => name.clone(),
         TypeName::List { element, .. } => format!("List<{}>", format_type_name(element)),
+        TypeName::FixedArray { element, len, .. } => {
+            format!("[{}; {len}]", format_type_name(element))
+        }
         TypeName::Applied { name, args, .. } => {
             let rendered: Vec<String> = args.iter().map(format_type_name).collect();
             format!("{name}<{}>", rendered.join(", "))

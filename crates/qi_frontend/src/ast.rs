@@ -181,6 +181,12 @@ pub enum TypeName {
         element: Box<TypeName>,
         span: Span,
     },
+    /// Bounded fixed-size C99 POD scalar array (`[Float; 8]`, `[Int; 16]`, `[Bool; N]`).
+    FixedArray {
+        element: Box<TypeName>,
+        len: usize,
+        span: Span,
+    },
     /// Immutable UTF-8 text.
     String,
     /// Boolean truth value.
@@ -432,8 +438,10 @@ pub enum ExprKind {
     },
     /// Explicitly typed empty sequence, `List<T>()`.
     ListNew { ty: TypeName },
-    /// Non-empty list literal `[a, b, c]`; resolved to `ListInit` during specialization.
+    /// Non-empty list literal `[a, b, c]`; resolved to `ListInit` (or fixed POD array) during specialization.
     ListLiteral { elements: Vec<Expr> },
+    /// Bounded fixed-size scalar array repeat literal `[val; N]`.
+    FixedArrayRepeat { value: Box<Expr>, len: usize },
     /// Monomorphized flat list literal lowered iteratively in semantic analysis.
     ListInit { ty: Box<TypeName>, elements: Vec<Expr> },
     /// Non-empty map literal `Map { k1: v1, k2: v2 }`; resolved to `MapInit` during specialization.

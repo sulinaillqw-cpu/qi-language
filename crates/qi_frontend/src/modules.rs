@@ -557,7 +557,9 @@ impl Resolver<'_> {
                 }
                 Ok(())
             }
-            TypeName::List { element, .. } => self.ty(element),
+            TypeName::List { element, .. } | TypeName::FixedArray { element, .. } => {
+                self.ty(element)
+            }
             TypeName::Named { name, span } => self.name(name, *span, true),
             _ => Ok(()),
         }
@@ -720,6 +722,9 @@ impl Resolver<'_> {
                 for element in elements {
                     self.expression(element, depth + 1)?;
                 }
+            }
+            ExprKind::FixedArrayRepeat { value, .. } => {
+                self.expression(value, depth + 1)?;
             }
             ExprKind::ListInit { ty, elements } => {
                 self.ty(ty)?;

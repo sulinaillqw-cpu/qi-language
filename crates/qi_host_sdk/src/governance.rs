@@ -1,8 +1,8 @@
 //! Multi-tenant rule routing, atomic hot-swap, Ed25519 signature verification,
 //! structured audit events, and Prometheus metrics export.
 use std::{
-    cell::Cell,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, RwLock,
@@ -18,8 +18,8 @@ use serde_json::Value;
 use crate::{
     limits::{OperationLimits, OperationUsage},
     program::{
-        usage_to_json, HostError, MeasuredInvocation, MeasuredPodInvocation, Program,
-        SourceLocation, StageTimingsUs,
+        usage_to_json, BoundFunction, HostError, MeasuredInvocation, MeasuredPodInvocation,
+        Program, SourceLocation, StageTimingsUs,
     },
     services::ServiceLimits,
     stdlib::StdAttachmentMode,
@@ -304,8 +304,90 @@ struct ActiveSlot {
     tenant_id: String,
     rule_version: String,
     program: Arc<Program>,
+    prebound: HashMap<String, BoundFunction>,
     deployed_at_ms: u64,
     consecutive_failures: AtomicU64,
+}
+
+impl ActiveSlot {
+    fn new(tenant_id: String, rule_version: String, program: Arc<Program>, deployed_at_ms: u64) -> Self {
+        let mut prebound = HashMap::new();
+        for f in &program.verified().program().functions {
+            if !f.name.starts_with("$qi$") {
+                if let Ok(bound) = program.bind_any(&f.name) {
+                    prebound.insert(f.name.clone(), bound);
+                }
+            }
+        }
+        Self {
+            tenant_id,
+            rule_version,
+            program,
+            prebound,
+            deployed_at_ms,
+            consecutive_failures: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HotTenantRoute {
+    slot: Arc<ActiveSlot>,
+    counters: Arc<TenantCounters>,
+}
+
+type RouteMap = HashMap<String, HotTenantRoute>;
+
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+const REG_TLS_SLOTS: usize = 4;
+
+struct RegTlsEntry {
+    registry_id: u64,
+    epoch: u64,
+    snapshot: Option<Arc<RouteMap>>,
+}
+
+impl Default for RegTlsEntry {
+    fn default() -> Self {
+        Self {
+            registry_id: 0,
+            epoch: 0,
+            snapshot: None,
+        }
+    }
+}
+
+struct RegTlsCache {
+    slots: [RegTlsEntry; REG_TLS_SLOTS],
+    next_victim: usize,
+}
+
+impl Default for RegTlsCache {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| RegTlsEntry::default()),
+            next_victim: 0,
+        }
+    }
+}
+
+thread_local! {
+    static TLS_REGISTRY_ROUTES: RefCell<RegTlsCache> = RefCell::new(RegTlsCache::default());
+}
+
+fn clear_registry_tls(registry_id: u64) {
+    let _ = TLS_REGISTRY_ROUTES.try_with(|tls| {
+        if let Ok(mut cache) = tls.try_borrow_mut() {
+            for slot in &mut cache.slots {
+                if slot.registry_id == registry_id {
+                    slot.registry_id = 0;
+                    slot.epoch = 0;
+                    slot.snapshot = None;
+                }
+            }
+        }
+    });
 }
 
 const COUNTER_STRIPES: usize = 64;
@@ -456,8 +538,16 @@ pub struct MultiTenantInvokeFailure {
 /// drain of in-flight invocations via `Arc<Program>`, instant rollback,
 /// shadow dual-run evaluation, Ed25519 signature verification, audit trail,
 /// and Prometheus metrics export.
-#[derive(Debug, Default)]
+///
+/// Hot read-only dispatch (`invoke_pod` / `invoke_bin`) uses an immutable
+/// RCU route snapshot cached per-thread with epoch validation and pre-bound
+/// `BoundFunction` + `PodFunctionLayout` entries (0 locks, 0 `Arc::clone`,
+/// 0 per-call re-binding across 16–384+ cores).
+#[derive(Debug)]
 pub struct MultiTenantRuleRegistry {
+    registry_id: u64,
+    route_epoch: AtomicU64,
+    route_snapshot: RwLock<Arc<RouteMap>>,
     tenants: RwLock<BTreeMap<String, TenantEntry>>,
     counters: RwLock<BTreeMap<String, Arc<TenantCounters>>>,
     audits: RwLock<VecDeque<AuditEvent>>,
@@ -468,9 +558,25 @@ pub struct MultiTenantRuleRegistry {
     max_shadow_diffs: usize,
 }
 
+impl Default for MultiTenantRuleRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MultiTenantRuleRegistry {
+    fn drop(&mut self) {
+        self.route_epoch.fetch_add(1, Ordering::Release);
+        clear_registry_tls(self.registry_id);
+    }
+}
+
 impl MultiTenantRuleRegistry {
     pub fn new() -> Self {
         Self {
+            registry_id: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
+            route_epoch: AtomicU64::new(1),
+            route_snapshot: RwLock::new(Arc::new(HashMap::new())),
             tenants: RwLock::new(BTreeMap::new()),
             counters: RwLock::new(BTreeMap::new()),
             audits: RwLock::new(VecDeque::with_capacity(256)),
@@ -479,6 +585,97 @@ impl MultiTenantRuleRegistry {
             next_shadow_seq: AtomicU64::new(1),
             max_audits: MAX_RETAINED_AUDITS,
             max_shadow_diffs: MAX_RETAINED_SHADOW_DIFFS,
+        }
+    }
+
+    fn publish_route_snapshot(&self, tenants: &BTreeMap<String, TenantEntry>) {
+        let mut next = HashMap::with_capacity(tenants.len());
+        for (tid, entry) in tenants {
+            if let Some(ref active) = entry.active {
+                next.insert(
+                    tid.clone(),
+                    HotTenantRoute {
+                        slot: Arc::clone(active),
+                        counters: Arc::clone(&entry.counters),
+                    },
+                );
+            }
+        }
+        *self.route_snapshot.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        self.route_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Borrows the current active `HotTenantRoute` from the per-thread
+    /// epoch-validated RCU snapshot with zero locks and zero `Arc::clone`.
+    fn with_hot_route<R>(
+        &self,
+        tenant_id: &str,
+        f: impl FnOnce(&HotTenantRoute) -> R,
+    ) -> Result<R, RegistryError> {
+        let cur_epoch = self.route_epoch.load(Ordering::Acquire);
+        let reg_id = self.registry_id;
+        let mut f_opt = Some(f);
+
+        enum Probe<R> {
+            Hit(R),
+            MissingTenant,
+            RefreshNeeded,
+        }
+
+        let probe = TLS_REGISTRY_ROUTES.try_with(|tls| {
+            if let Ok(cache) = tls.try_borrow() {
+                for slot in &cache.slots {
+                    if slot.registry_id == reg_id && slot.epoch == cur_epoch {
+                        if let Some(ref map) = slot.snapshot {
+                            return match map.get(tenant_id) {
+                                Some(route) => {
+                                    let func = f_opt.take().expect("closure once");
+                                    Probe::Hit(func(route))
+                                }
+                                None => Probe::MissingTenant,
+                            };
+                        }
+                    }
+                }
+            }
+            Probe::RefreshNeeded
+        });
+
+        match probe {
+            Ok(Probe::Hit(res)) => return Ok(res),
+            Ok(Probe::MissingTenant) => {
+                return Err(RegistryError::MissingTenant(tenant_id.to_owned()));
+            }
+            _ => {}
+        }
+
+        // Cold TLS miss or post-hotswap epoch refresh: clone immutable Arc once per thread per deploy!
+        let snap = Arc::clone(&*self.route_snapshot.read().unwrap_or_else(|e| e.into_inner()));
+        let fill_epoch = self.route_epoch.load(Ordering::Acquire);
+        let _ = TLS_REGISTRY_ROUTES.try_with(|tls| {
+            if let Ok(mut cache) = tls.try_borrow_mut() {
+                let idx = cache
+                    .slots
+                    .iter()
+                    .position(|s| s.registry_id == reg_id || s.snapshot.is_none())
+                    .unwrap_or_else(|| {
+                        let v = cache.next_victim;
+                        cache.next_victim = (v + 1) % REG_TLS_SLOTS;
+                        v
+                    });
+                cache.slots[idx] = RegTlsEntry {
+                    registry_id: reg_id,
+                    epoch: fill_epoch,
+                    snapshot: Some(Arc::clone(&snap)),
+                };
+            }
+        });
+        match snap.get(tenant_id) {
+            Some(route) => {
+                let func = f_opt.take().expect("closure once");
+                Ok(func(route))
+            }
+            None => Err(RegistryError::MissingTenant(tenant_id.to_owned())),
         }
     }
 
@@ -657,7 +854,7 @@ impl MultiTenantRuleRegistry {
             entry.previous = Some(old_active);
             entry.hot_swaps += 1;
         }
-        Ok(DeploymentInfo {
+        let info = DeploymentInfo {
             tenant_id: shadow.tenant_id.clone(),
             rule_version: shadow.rule_version.clone(),
             bundle_sha256: shadow.program.sha256().to_owned(),
@@ -665,7 +862,9 @@ impl MultiTenantRuleRegistry {
             has_previous: entry.previous.is_some(),
             has_shadow: false,
             shadow_version: None,
-        })
+        };
+        self.publish_route_snapshot(&tenants);
+        Ok(info)
     }
 
     pub fn clear_shadow(&self, tenant_id: &str) -> bool {
@@ -690,13 +889,12 @@ impl MultiTenantRuleRegistry {
     ) -> DeploymentInfo {
         let sha = program.sha256().to_owned();
         let now = now_unix_ms();
-        let slot = Arc::new(ActiveSlot {
-            tenant_id: tenant_id.to_owned(),
-            rule_version: rule_version.to_owned(),
+        let slot = Arc::new(ActiveSlot::new(
+            tenant_id.to_owned(),
+            rule_version.to_owned(),
             program,
-            deployed_at_ms: now,
-            consecutive_failures: AtomicU64::new(0),
-        });
+            now,
+        ));
         let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
         let entry = tenants.entry(tenant_id.to_owned()).or_default();
         entry.shadow = Some(slot);
@@ -725,13 +923,12 @@ impl MultiTenantRuleRegistry {
     ) -> DeploymentInfo {
         let sha = program.sha256().to_owned();
         let now = now_unix_ms();
-        let slot = Arc::new(ActiveSlot {
-            tenant_id: tenant_id.to_owned(),
-            rule_version: rule_version.to_owned(),
+        let slot = Arc::new(ActiveSlot::new(
+            tenant_id.to_owned(),
+            rule_version.to_owned(),
             program,
-            deployed_at_ms: now,
-            consecutive_failures: AtomicU64::new(0),
-        });
+            now,
+        ));
         let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
         let entry = tenants.entry(tenant_id.to_owned()).or_default();
         {
@@ -748,6 +945,7 @@ impl MultiTenantRuleRegistry {
         let shadow_version = entry.shadow.as_ref().map(|s| s.rule_version.clone());
         let has_shadow = shadow_version.is_some();
         entry.active = Some(slot);
+        self.publish_route_snapshot(&tenants);
         DeploymentInfo {
             tenant_id: tenant_id.to_owned(),
             rule_version: rule_version.to_owned(),
@@ -774,7 +972,7 @@ impl MultiTenantRuleRegistry {
         }
         entry.rollbacks += 1;
         let shadow_version = entry.shadow.as_ref().map(|s| s.rule_version.clone());
-        Ok(DeploymentInfo {
+        let info = DeploymentInfo {
             tenant_id: previous.tenant_id.clone(),
             rule_version: previous.rule_version.clone(),
             bundle_sha256: previous.program.sha256().to_owned(),
@@ -782,7 +980,9 @@ impl MultiTenantRuleRegistry {
             has_previous: entry.previous.is_some(),
             has_shadow: shadow_version.is_some(),
             shadow_version,
-        })
+        };
+        self.publish_route_snapshot(&tenants);
+        Ok(info)
     }
 
     pub fn active_info(&self, tenant_id: &str) -> Option<DeploymentInfo> {
@@ -855,22 +1055,6 @@ impl MultiTenantRuleRegistry {
         let shadow = entry.shadow.clone().map(|s| (s, entry.shadow_config));
         let counters = Arc::clone(&entry.counters);
         Ok((active, shadow, counters))
-    }
-
-    fn tenant_active_and_counters(
-        &self,
-        tenant_id: &str,
-    ) -> Result<(Arc<ActiveSlot>, Arc<TenantCounters>), RegistryError> {
-        let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
-        let entry = tenants
-            .get(tenant_id)
-            .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
-        let active = entry
-            .active
-            .clone()
-            .ok_or_else(|| RegistryError::MissingTenant(tenant_id.to_owned()))?;
-        let counters = Arc::clone(&entry.counters);
-        Ok((active, counters))
     }
 
     pub fn invoke_json(
@@ -949,8 +1133,9 @@ impl MultiTenantRuleRegistry {
 
     /// Zero-JSON multi-tenant binary POD invocation (`QI_JIN_POD_ABI_V1`).
     ///
-    /// Executes against the tenant's active atomic snapshot with full cooperative
-    /// limits, counters, and health auto-rollback without JSON serialization.
+    /// Executes against the tenant's per-thread RCU route snapshot with pre-bound
+    /// function & `PodFunctionLayout` entries (0 `RwLock`, 0 `Arc::clone`, 0 per-call
+    /// `bind_any`), full cooperative limits, striped counters, and health auto-rollback.
     pub fn invoke_pod(
         &self,
         tenant_id: &str,
@@ -959,28 +1144,39 @@ impl MultiTenantRuleRegistry {
         out_buf: &mut [u8],
         limits: &OperationLimits,
     ) -> Result<Result<MeasuredPodInvocation, HostError>, RegistryError> {
-        let (slot, counters) = self.tenant_active_and_counters(tenant_id)?;
-        let bound = match slot.program.bind_any(function_name) {
-            Ok(bound) => bound,
-            Err(error) => {
-                let _ = self.record_failure(&slot, &counters, function_name, &error);
-                return Ok(Err(error));
-            }
-        };
-        match slot.program.invoke_pod(&bound, in_bytes, out_buf, limits) {
-            Ok(inv) => {
-                if slot.consecutive_failures.load(Ordering::Relaxed) != 0 {
-                    slot.consecutive_failures.store(0, Ordering::Relaxed);
+        self.with_hot_route(tenant_id, |route| {
+            let slot = &route.slot;
+            let counters = &route.counters;
+            let bound_owned;
+            let bound: &BoundFunction = if let Some(b) = slot.prebound.get(function_name) {
+                b
+            } else {
+                match slot.program.bind_any(function_name) {
+                    Ok(b) => {
+                        bound_owned = b;
+                        &bound_owned
+                    }
+                    Err(error) => {
+                        let _ = self.record_failure(slot, counters, function_name, &error);
+                        return Err(error);
+                    }
                 }
-                let instructions = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
-                counters.record_ok(instructions, inv.timings.total_us);
-                Ok(Ok(inv))
+            };
+            match slot.program.invoke_pod(bound, in_bytes, out_buf, limits) {
+                Ok(inv) => {
+                    if slot.consecutive_failures.load(Ordering::Relaxed) != 0 {
+                        slot.consecutive_failures.store(0, Ordering::Relaxed);
+                    }
+                    let instructions = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
+                    counters.record_ok(instructions, inv.timings.total_us);
+                    Ok(inv)
+                }
+                Err(error) => {
+                    let _ = self.record_failure(slot, counters, function_name, &error);
+                    Err(error)
+                }
             }
-            Err(error) => {
-                let _ = self.record_failure(&slot, &counters, function_name, &error);
-                Ok(Err(error))
-            }
-        }
+        })
     }
 
     /// Zero-JSON multi-tenant binary wire invocation (`QI_BIN_ABI_V1`).
@@ -991,28 +1187,39 @@ impl MultiTenantRuleRegistry {
         args_bin: &[u8],
         limits: &OperationLimits,
     ) -> Result<Result<MeasuredInvocation<Vec<u8>>, HostError>, RegistryError> {
-        let (slot, counters) = self.tenant_active_and_counters(tenant_id)?;
-        let bound = match slot.program.bind_any(function_name) {
-            Ok(bound) => bound,
-            Err(error) => {
-                let _ = self.record_failure(&slot, &counters, function_name, &error);
-                return Ok(Err(error));
-            }
-        };
-        match slot.program.invoke_bin(&bound, args_bin, limits) {
-            Ok(inv) => {
-                if slot.consecutive_failures.load(Ordering::Relaxed) != 0 {
-                    slot.consecutive_failures.store(0, Ordering::Relaxed);
+        self.with_hot_route(tenant_id, |route| {
+            let slot = &route.slot;
+            let counters = &route.counters;
+            let bound_owned;
+            let bound: &BoundFunction = if let Some(b) = slot.prebound.get(function_name) {
+                b
+            } else {
+                match slot.program.bind_any(function_name) {
+                    Ok(b) => {
+                        bound_owned = b;
+                        &bound_owned
+                    }
+                    Err(error) => {
+                        let _ = self.record_failure(slot, counters, function_name, &error);
+                        return Err(error);
+                    }
                 }
-                let instructions = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
-                counters.record_ok(instructions, inv.timings.total_us);
-                Ok(Ok(inv))
+            };
+            match slot.program.invoke_bin(bound, args_bin, limits) {
+                Ok(inv) => {
+                    if slot.consecutive_failures.load(Ordering::Relaxed) != 0 {
+                        slot.consecutive_failures.store(0, Ordering::Relaxed);
+                    }
+                    let instructions = inv.usage.execution.map(|e| e.instructions).unwrap_or(0);
+                    counters.record_ok(instructions, inv.timings.total_us);
+                    Ok(inv)
+                }
+                Err(error) => {
+                    let _ = self.record_failure(slot, counters, function_name, &error);
+                    Err(error)
+                }
             }
-            Err(error) => {
-                let _ = self.record_failure(&slot, &counters, function_name, &error);
-                Ok(Err(error))
-            }
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1150,6 +1357,7 @@ impl MultiTenantRuleRegistry {
         }
         entry.rollbacks += 1;
         entry.auto_rollbacks += 1;
+        self.publish_route_snapshot(&tenants);
         Some(restored_version)
     }
 

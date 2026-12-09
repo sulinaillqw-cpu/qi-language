@@ -9,12 +9,17 @@
 //! host-input operation (`read_line`) is deliberately NOT here: it lives at
 //! the VM instruction boundary as a documented effect.
 
+mod aho_corasick;
 mod crypto;
 mod fast_json;
 mod fast_net;
 mod fast_pattern;
 mod fast_text_codec;
 mod float;
+pub use aho_corasick::{
+    AcMatch, ByteClassAhoCorasick, MAX_AC_PATTERNS, MAX_AC_STATES, MAX_AC_TABLE_CELLS,
+    MAX_AC_TOTAL_BYTES,
+};
 pub use crypto::{
     constant_time_eq_checked, crypto_constant_time_eq, crypto_hmac_sha256, crypto_sha256,
     digest_to_hex, hmac_sha256_bytes_checked, sha256_bytes_checked, Sha256State,

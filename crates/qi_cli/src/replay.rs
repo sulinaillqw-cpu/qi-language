@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use qi_frontend::QiSourceFile;
@@ -273,55 +274,61 @@ fn parse_expected_from_map(obj: &serde_json::Map<String, Value>) -> Option<Expec
     })
 }
 
-fn parse_dataset_jsonl(path: &Path) -> Result<Vec<DatasetRow>, CliError> {
+fn parse_dataset_line(path: &Path, line_no: usize, trimmed: &str) -> Result<DatasetRow, CliError> {
+    let parsed: Value = serde_json::from_str(trimmed).map_err(|err| {
+        CliError::InvalidProject(format!(
+            "invalid JSON in dataset `{}` line {line_no}: {err}",
+            path.display()
+        ))
+    })?;
+    let obj = parsed.as_object().ok_or_else(|| {
+        CliError::InvalidProject(format!(
+            "dataset `{}` line {line_no} must be a JSON object",
+            path.display()
+        ))
+    })?;
+    let id = row_id_from_value(obj, line_no);
+    let function_name = obj
+        .get("function")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let args = obj
+        .get("args")
+        .or_else(|| obj.get("input"))
+        .cloned()
+        .unwrap_or(Value::Array(Vec::new()));
+    let inline_expected = parse_expected_from_map(obj);
+    Ok(DatasetRow {
+        id,
+        line_no,
+        function_name,
+        args,
+        inline_expected,
+    })
+}
+
+fn read_dataset_raw_lines(path: &Path) -> Result<(String, Vec<(usize, usize, usize)>), CliError> {
     let raw = fs::read_to_string(path).map_err(|err| {
         CliError::InvalidProject(format!("cannot read dataset `{}`: {err}", path.display()))
     })?;
-    let mut rows = Vec::new();
+    let base = raw.as_ptr() as usize;
+    let mut slices = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
-        let line_no = idx + 1;
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let parsed: Value = serde_json::from_str(trimmed).map_err(|err| {
-            CliError::InvalidProject(format!(
-                "invalid JSON in dataset `{}` line {line_no}: {err}",
-                path.display()
-            ))
-        })?;
-        let obj = parsed.as_object().ok_or_else(|| {
-            CliError::InvalidProject(format!(
-                "dataset `{}` line {line_no} must be a JSON object",
-                path.display()
-            ))
-        })?;
-        let id = row_id_from_value(obj, line_no);
-        let function_name = obj
-            .get("function")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
-        let args = obj
-            .get("args")
-            .or_else(|| obj.get("input"))
-            .cloned()
-            .unwrap_or(Value::Array(Vec::new()));
-        let inline_expected = parse_expected_from_map(obj);
-        rows.push(DatasetRow {
-            id,
-            line_no,
-            function_name,
-            args,
-            inline_expected,
-        });
+        let start = (trimmed.as_ptr() as usize) - base;
+        let end = start + trimmed.len();
+        slices.push((idx + 1, start, end));
     }
-    if rows.is_empty() {
+    if slices.is_empty() {
         return Err(CliError::InvalidProject(format!(
             "dataset `{}` contains no test cases",
             path.display()
         )));
     }
-    Ok(rows)
+    Ok((raw, slices))
 }
 
 fn parse_golden_jsonl(path: &Path) -> Result<BTreeMap<String, ExpectedSpec>, CliError> {
@@ -432,7 +439,8 @@ fn make_limits(max_instructions: u64, timeout_ms: u64) -> OperationLimits {
 pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     let config = parse_args(args)?;
     let (program, target_label) = load_program(&config.source)?;
-    let rows = parse_dataset_jsonl(&config.dataset_path)?;
+    let (raw_text, raw_slices) = read_dataset_raw_lines(&config.dataset_path)?;
+    let total_rows = raw_slices.len();
 
     let golden_map = if !config.record {
         if let Some(golden_path) = &config.golden_path {
@@ -445,72 +453,74 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     };
 
     let service_limits = ServiceLimits::default();
-    let effective_jobs = if rows.is_empty() {
+    let effective_jobs = if total_rows == 0 {
         1
     } else if let Some(requested) = config.jobs {
-        requested.min(rows.len()).max(1)
-    } else if rows.len() >= 128 {
-        (rows.len() / 64)
+        requested.min(total_rows).max(1)
+    } else if total_rows >= 128 {
+        (total_rows / 64)
             .min(crate::adaptive_parallelism())
             .max(1)
     } else {
         1
     };
 
-    struct RowExecution {
-        fn_name: String,
-        actual_outcome: String,
-        actual_value: Option<Value>,
-        actual_stdout: Option<String>,
-        actual_code: Option<String>,
-        error_msg: Option<String>,
-        usage_json: Value,
-        instrs: u64,
-        elapsed_us: u64,
+    #[derive(Clone, Copy)]
+    enum RowKind {
+        Matched,
+        Changed,
+        Error,
+        Recorded,
     }
 
-    let eval_chunk = |chunk: &[DatasetRow]| -> Vec<RowExecution> {
-        let mut bound_cache: HashMap<String, BoundFunction> = HashMap::new();
-        let mut out = Vec::with_capacity(chunk.len());
-        for row in chunk {
-            let fn_name = config
-                .function_override
-                .as_deref()
-                .or(row.function_name.as_deref())
-                .unwrap_or("main");
-            let bound = match bound_cache.get(fn_name) {
-                Some(b) => Ok(b.clone()),
-                None => match program.bind_any(fn_name) {
-                    Ok(b) => {
-                        bound_cache.insert(fn_name.to_owned(), b.clone());
-                        Ok(b)
-                    }
-                    Err(err) => Err(err),
-                },
-            };
-            let limits = make_limits(config.max_instructions, config.timeout_ms);
-            let case_start = Instant::now();
-            let exec_res = match bound {
-                Ok(b) => program.invoke_json_value(
-                    &b,
-                    &row.args,
-                    &limits,
-                    &service_limits,
-                    case_start,
-                    OperationUsage::default(),
-                ),
+    struct RowOutcome {
+        row_idx: usize,
+        kind: RowKind,
+        instrs: u64,
+        elapsed_us: u64,
+        case_report: Option<Value>,
+        recorded_line: Option<Value>,
+    }
+
+    let process_one = |row_idx: usize,
+                       line_no: usize,
+                       line_str: &str,
+                       bound_cache: &mut HashMap<String, BoundFunction>|
+     -> Result<RowOutcome, CliError> {
+        let row = parse_dataset_line(&config.dataset_path, line_no, line_str)?;
+        let fn_name = config
+            .function_override
+            .as_deref()
+            .or(row.function_name.as_deref())
+            .unwrap_or("main");
+        let bound_res = if let Some(b) = bound_cache.get(fn_name) {
+            Ok(b)
+        } else {
+            match program.bind_any(fn_name) {
+                Ok(b) => {
+                    bound_cache.insert(fn_name.to_owned(), b);
+                    Ok(bound_cache.get(fn_name).expect("just inserted"))
+                }
                 Err(err) => Err(err),
-            };
-            let elapsed_us = case_start.elapsed().as_micros() as u64;
-            let (
-                actual_outcome,
-                actual_value,
-                actual_stdout,
-                actual_code,
-                error_msg,
-                usage_json,
-                instrs,
-            ) = match &exec_res {
+            }
+        };
+        let limits = make_limits(config.max_instructions, config.timeout_ms);
+        let case_start = Instant::now();
+        let exec_res = match bound_res {
+            Ok(b) => program.invoke_json_value(
+                b,
+                &row.args,
+                &limits,
+                &service_limits,
+                case_start,
+                OperationUsage::default(),
+            ),
+            Err(err) => Err(err),
+        };
+        let elapsed_us = case_start.elapsed().as_micros() as u64;
+
+        let (actual_outcome, actual_value, actual_stdout, actual_code, error_msg, instrs) =
+            match &exec_res {
                 Ok(inv) => {
                     let instrs = inv
                         .usage
@@ -518,12 +528,11 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                         .map(|e| e.instructions)
                         .unwrap_or(0);
                     (
-                        "ok".to_owned(),
-                        Some(inv.value.clone()),
-                        Some(inv.stdout.clone()),
+                        "ok",
+                        Some(&inv.value),
+                        Some(inv.stdout.as_str()),
                         None,
                         None,
-                        usage_to_json(&inv.usage, Some(&inv.timings)),
                         instrs,
                     )
                 }
@@ -534,90 +543,31 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                         .map(|e| e.instructions)
                         .unwrap_or(0);
                     (
-                        err.category().to_owned(),
+                        err.category(),
                         None,
                         None,
                         Some(err.code()),
                         Some(err.describe(Some(program.source_map()))),
-                        usage_to_json(&err.usage, None),
                         instrs,
                     )
                 }
             };
-            out.push(RowExecution {
-                fn_name: fn_name.to_owned(),
-                actual_outcome,
-                actual_value,
-                actual_stdout,
-                actual_code,
-                error_msg,
-                usage_json,
-                instrs,
-                elapsed_us,
-            });
-        }
-        out
-    };
-
-    let executions: Vec<RowExecution> = if effective_jobs <= 1 {
-        eval_chunk(&rows)
-    } else {
-        let chunk_size = rows.len().div_ceil(effective_jobs);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in rows.chunks(chunk_size) {
-                handles.push(scope.spawn(move || eval_chunk(chunk)));
-            }
-            let mut merged = Vec::with_capacity(rows.len());
-            for handle in handles {
-                merged.extend(handle.join().expect("replay worker panicked"));
-            }
-            merged
-        })
-    };
-
-    let mut matched_count: usize = 0;
-    let mut changed_count: usize = 0;
-    let mut error_count: usize = 0;
-    let mut recorded_count: usize = 0;
-
-    let mut instructions_vec: Vec<u64> = Vec::with_capacity(rows.len());
-    let mut latencies_us: Vec<u64> = Vec::with_capacity(rows.len());
-    let mut case_reports: Vec<Value> = Vec::with_capacity(rows.len());
-    let mut recorded_lines: Vec<Value> = if config.record {
-        Vec::with_capacity(rows.len())
-    } else {
-        Vec::new()
-    };
-
-    for (row, exec) in rows.iter().zip(executions) {
-        let RowExecution {
-            fn_name,
-            actual_outcome,
-            actual_value,
-            actual_stdout,
-            actual_code,
-            error_msg,
-            usage_json,
-            instrs,
-            elapsed_us,
-        } = exec;
-
-        instructions_vec.push(instrs);
-        latencies_us.push(elapsed_us);
 
         if config.record {
             let mut rec = serde_json::Map::new();
             rec.insert("id".into(), Value::String(row.id.clone()));
             rec.insert("function".into(), Value::String(fn_name.to_owned()));
-            rec.insert("args".into(), row.args.clone());
-            rec.insert("expected_outcome".into(), Value::String(actual_outcome.clone()));
-            if let Some(val) = &actual_value {
+            rec.insert("args".into(), row.args);
+            rec.insert(
+                "expected_outcome".into(),
+                Value::String(actual_outcome.to_owned()),
+            );
+            if let Some(val) = actual_value {
                 rec.insert("expected".into(), val.clone());
             }
-            if let Some(stdout) = &actual_stdout {
+            if let Some(stdout) = actual_stdout {
                 if !stdout.is_empty() {
-                    rec.insert("expected_stdout".into(), Value::String(stdout.clone()));
+                    rec.insert("expected_stdout".into(), Value::String(stdout.to_owned()));
                 }
             }
             if let Some(code) = &actual_code {
@@ -625,39 +575,53 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             }
             rec.insert("instructions".into(), json!(instrs));
             rec.insert("duration_us".into(), json!(elapsed_us));
-            recorded_lines.push(Value::Object(rec));
-            recorded_count += 1;
-            case_reports.push(json!({
-                "id": row.id,
-                "line": row.line_no,
-                "function": fn_name,
-                "status": "recorded",
-                "outcome": actual_outcome,
-                "value": actual_value,
-                "instructions": instrs,
-                "duration_us": elapsed_us,
-            }));
-            continue;
+            let case_report = if config.json_output {
+                Some(json!({
+                    "id": row.id,
+                    "line": row.line_no,
+                    "function": fn_name,
+                    "status": "recorded",
+                    "outcome": actual_outcome,
+                    "value": actual_value,
+                    "instructions": instrs,
+                    "duration_us": elapsed_us,
+                }))
+            } else {
+                None
+            };
+            return Ok(RowOutcome {
+                row_idx,
+                kind: RowKind::Recorded,
+                instrs,
+                elapsed_us,
+                case_report,
+                recorded_line: Some(Value::Object(rec)),
+            });
         }
 
         let expected_opt = golden_map
             .as_ref()
-            .and_then(|map| map.get(&row.id).cloned())
-            .or_else(|| row.inline_expected.clone());
+            .and_then(|map| map.get(&row.id))
+            .or(row.inline_expected.as_ref());
 
         let Some(expected) = expected_opt else {
-            error_count += 1;
-            case_reports.push(json!({
-                "id": row.id,
-                "line": row.line_no,
-                "function": fn_name,
-                "status": "error",
-                "diffs": ["missing expected/expected_outcome and no matching entry in --golden"],
-                "actual_outcome": actual_outcome,
-                "instructions": instrs,
-                "duration_us": elapsed_us,
-            }));
-            continue;
+            return Ok(RowOutcome {
+                row_idx,
+                kind: RowKind::Error,
+                instrs,
+                elapsed_us,
+                case_report: Some(json!({
+                    "id": row.id,
+                    "line": row.line_no,
+                    "function": fn_name,
+                    "status": "error",
+                    "diffs": ["missing expected/expected_outcome and no matching entry in --golden"],
+                    "actual_outcome": actual_outcome,
+                    "instructions": instrs,
+                    "duration_us": elapsed_us,
+                })),
+                recorded_line: None,
+            });
         };
 
         let mut diffs = Vec::new();
@@ -671,13 +635,13 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                     .unwrap_or_default()
             ));
         }
-        if let (Some(exp_val), Some(act_val)) = (&expected.expected_value, &actual_value) {
+        if let (Some(exp_val), Some(act_val)) = (&expected.expected_value, actual_value) {
             diff_json("$", exp_val, act_val, &mut diffs);
         } else if expected.expected_value.is_some() && actual_value.is_none() && diffs.is_empty() {
             diffs.push("expected a return value, got runtime failure".to_owned());
         }
         if let Some(exp_stdout) = &expected.expected_stdout {
-            let act_stdout = actual_stdout.as_deref().unwrap_or("");
+            let act_stdout = actual_stdout.unwrap_or("");
             if exp_stdout != act_stdout {
                 diffs.push(format!(
                     "stdout: expected `{exp_stdout}`, got `{act_stdout}`"
@@ -687,48 +651,167 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
         if let Some(exp_code) = &expected.expected_code {
             let act_code = actual_code.as_deref().unwrap_or("");
             if exp_code != act_code {
-                diffs.push(format!(
-                    "code: expected `{exp_code}`, got `{act_code}`"
-                ));
+                diffs.push(format!("code: expected `{exp_code}`, got `{act_code}`"));
             }
         }
 
         if diffs.is_empty() {
-            matched_count += 1;
-            case_reports.push(json!({
-                "id": row.id,
-                "line": row.line_no,
-                "function": fn_name,
-                "status": "matched",
-                "outcome": actual_outcome,
-                "instructions": instrs,
-                "duration_us": elapsed_us,
-            }));
-        } else {
-            if expected.expected_outcome == "ok" && actual_outcome != "ok" {
-                error_count += 1;
+            let case_report = if config.json_output {
+                Some(json!({
+                    "id": row.id,
+                    "line": row.line_no,
+                    "function": fn_name,
+                    "status": "matched",
+                    "outcome": actual_outcome,
+                    "instructions": instrs,
+                    "duration_us": elapsed_us,
+                }))
             } else {
-                changed_count += 1;
+                None
+            };
+            Ok(RowOutcome {
+                row_idx,
+                kind: RowKind::Matched,
+                instrs,
+                elapsed_us,
+                case_report,
+                recorded_line: None,
+            })
+        } else {
+            let is_err = expected.expected_outcome == "ok" && actual_outcome != "ok";
+            let usage_json = match &exec_res {
+                Ok(inv) => usage_to_json(&inv.usage, Some(&inv.timings)),
+                Err(err) => usage_to_json(&err.usage, None),
+            };
+            Ok(RowOutcome {
+                row_idx,
+                kind: if is_err { RowKind::Error } else { RowKind::Changed },
+                instrs,
+                elapsed_us,
+                case_report: Some(json!({
+                    "id": row.id,
+                    "line": row.line_no,
+                    "function": fn_name,
+                    "status": if is_err { "error" } else { "changed" },
+                    "expected_outcome": expected.expected_outcome,
+                    "actual_outcome": actual_outcome,
+                    "expected": expected.expected_value,
+                    "actual": actual_value,
+                    "error": error_msg,
+                    "diffs": diffs,
+                    "instructions": instrs,
+                    "duration_us": elapsed_us,
+                    "usage": usage_json,
+                })),
+                recorded_line: None,
+            })
+        }
+    };
+
+    let mut matched_count: usize = 0;
+    let mut changed_count: usize = 0;
+    let mut error_count: usize = 0;
+    let mut recorded_count: usize = 0;
+
+    let mut total_instructions: u64 = 0;
+    let mut max_seen_instructions: u64 = 0;
+    let mut latencies_us: Vec<u64> = Vec::with_capacity(total_rows);
+    let mut case_reports: Vec<Value> = if config.json_output {
+        Vec::with_capacity(total_rows)
+    } else {
+        Vec::new()
+    };
+    let mut recorded_lines: Vec<Value> = if config.record {
+        Vec::with_capacity(total_rows)
+    } else {
+        Vec::new()
+    };
+
+    if effective_jobs <= 1 {
+        // Zero-overhead streaming single-thread fast path (no intermediate Vec<RowOutcome>!)
+        let mut bound_cache: HashMap<String, BoundFunction> = HashMap::new();
+        for (row_idx, &(line_no, start, end)) in raw_slices.iter().enumerate() {
+            let outcome = process_one(row_idx, line_no, &raw_text[start..end], &mut bound_cache)?;
+            match outcome.kind {
+                RowKind::Matched => matched_count += 1,
+                RowKind::Changed => changed_count += 1,
+                RowKind::Error => error_count += 1,
+                RowKind::Recorded => recorded_count += 1,
             }
-            case_reports.push(json!({
-                "id": row.id,
-                "line": row.line_no,
-                "function": fn_name,
-                "status": if expected.expected_outcome == "ok" && actual_outcome != "ok" {
-                    "error"
-                } else {
-                    "changed"
-                },
-                "expected_outcome": expected.expected_outcome,
-                "actual_outcome": actual_outcome,
-                "expected": expected.expected_value,
-                "actual": actual_value,
-                "error": error_msg,
-                "diffs": diffs,
-                "instructions": instrs,
-                "duration_us": elapsed_us,
-                "usage": usage_json,
-            }));
+            total_instructions = total_instructions.saturating_add(outcome.instrs);
+            if outcome.instrs > max_seen_instructions {
+                max_seen_instructions = outcome.instrs;
+            }
+            latencies_us.push(outcome.elapsed_us);
+            if let Some(rep) = outcome.case_report {
+                case_reports.push(rep);
+            }
+            if let Some(rec) = outcome.recorded_line {
+                recorded_lines.push(rec);
+            }
+        }
+    } else {
+        // Dynamic micro-batch Work-Stealing across all worker cores (32 rows per batch):
+        // idle cores automatically steal remaining batches on skewed workloads, and
+        // JSONL parsing + execution + diffing all run fully in parallel!
+        const STEAL_BATCH: usize = 32;
+        let next_idx = AtomicUsize::new(0);
+        let raw_ref = raw_text.as_str();
+        let slices_ref = raw_slices.as_slice();
+        let worker_results: Vec<Result<Vec<RowOutcome>, CliError>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(effective_jobs);
+            for _ in 0..effective_jobs {
+                let cursor = &next_idx;
+                let p_one = &process_one;
+                handles.push(scope.spawn(move || -> Result<Vec<RowOutcome>, CliError> {
+                    let mut bound_cache: HashMap<String, BoundFunction> = HashMap::new();
+                    let mut local = Vec::new();
+                    loop {
+                        let start_idx = cursor.fetch_add(STEAL_BATCH, Ordering::Relaxed);
+                        if start_idx >= slices_ref.len() {
+                            break;
+                        }
+                        let end_idx = (start_idx + STEAL_BATCH).min(slices_ref.len());
+                        for row_idx in start_idx..end_idx {
+                            let (line_no, s, e) = slices_ref[row_idx];
+                            local.push(p_one(row_idx, line_no, &raw_ref[s..e], &mut bound_cache)?);
+                        }
+                    }
+                    Ok(local)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("replay worker panicked"))
+                .collect()
+        });
+
+        let mut merged = Vec::with_capacity(total_rows);
+        for res in worker_results {
+            merged.extend(res?);
+        }
+        // Restore exact deterministic input ordering for JSON/golden output!
+        if config.json_output || config.record || merged.iter().any(|o| !matches!(o.kind, RowKind::Matched)) {
+            merged.sort_unstable_by_key(|o| o.row_idx);
+        }
+        for outcome in merged {
+            match outcome.kind {
+                RowKind::Matched => matched_count += 1,
+                RowKind::Changed => changed_count += 1,
+                RowKind::Error => error_count += 1,
+                RowKind::Recorded => recorded_count += 1,
+            }
+            total_instructions = total_instructions.saturating_add(outcome.instrs);
+            if outcome.instrs > max_seen_instructions {
+                max_seen_instructions = outcome.instrs;
+            }
+            latencies_us.push(outcome.elapsed_us);
+            if let Some(rep) = outcome.case_report {
+                case_reports.push(rep);
+            }
+            if let Some(rec) = outcome.recorded_line {
+                recorded_lines.push(rec);
+            }
         }
     }
 
@@ -766,19 +849,16 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
         }
     }
 
-    let total_instructions: u64 = instructions_vec.iter().sum();
-    let max_seen_instructions = instructions_vec.iter().copied().max().unwrap_or(0);
-    let avg_instructions = if rows.is_empty() {
+    let avg_instructions = if total_rows == 0 {
         0
     } else {
-        total_instructions / rows.len() as u64
+        total_instructions / total_rows as u64
     };
 
-    let mut sorted_latencies = latencies_us.clone();
-    sorted_latencies.sort_unstable();
-    let p50_us = percentile(&sorted_latencies, 50);
-    let p95_us = percentile(&sorted_latencies, 95);
-    let max_us = sorted_latencies.last().copied().unwrap_or(0);
+    latencies_us.sort_unstable();
+    let p50_us = percentile(&latencies_us, 50);
+    let p95_us = percentile(&latencies_us, 95);
+    let max_us = latencies_us.last().copied().unwrap_or(0);
 
     let regressions = changed_count + error_count;
     let passed = config.record || regressions == 0;
@@ -793,7 +873,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             "dataset": config.dataset_path.display().to_string(),
             "golden": config.golden_path.as_ref().map(|p| p.display().to_string()),
             "summary": {
-                "total": rows.len(),
+                "total": total_rows,
                 "jobs": effective_jobs,
                 "matched": matched_count,
                 "changed": changed_count,
@@ -832,7 +912,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     } else {
         lines.push(format!(
             "qi replay: {} total, {} matched, {} changed, {} error(s) (target={}, sha256={})",
-            rows.len(),
+            total_rows,
             matched_count,
             changed_count,
             error_count,

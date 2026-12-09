@@ -1,0 +1,67 @@
+import curriculum
+import qi_std.decimal as dec
+
+fun main() {
+    // 1. Healthy training step with 4 active languages; language #2 has elevated error (4000 bp)
+    let errs = [0; 16]
+    errs = list_set(errs, 0, 500)
+    errs = list_set(errs, 1, 1000)
+    errs = list_set(errs, 2, 4000)
+    errs = list_set(errs, 3, 500)
+    let h1 = curriculum.TrainingHealthPod(
+        step: 1000,
+        free_disk_mb: 80000,
+        daily_tokens_m: 120,
+        daily_quota_m: 500,
+        val_loss: dec.Decimal(mantissa: 18500, scale: 4),
+        best_val_loss: dec.Decimal(mantissa: 18000, scale: 4),
+        lang_err_bp: [500, 1000, 4000, 500, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        active_langs: 4,
+        min_disk_mb: 10000,
+        max_loss_spike_bp: 1500
+    )
+    let a1 = curriculum.decide_curriculum(h1)
+    assert(a1.action == 1)
+    assert(a1.reason_code == 1001)
+    assert(a1.lr_scale.mantissa == 100)
+    // Exact sum of active sampling weights == 10,000 bp, and struggling lang #2 gets largest share!
+    let sum = a1.next_weights_bp[0] + a1.next_weights_bp[1] + a1.next_weights_bp[2] + a1.next_weights_bp[3]
+    assert(sum == 10000)
+    assert(a1.next_weights_bp[2] > a1.next_weights_bp[0])
+    assert(a1.next_weights_bp[2] > a1.next_weights_bp[1])
+
+    // 2. Validation loss spike (>15% above best) triggers deterministic Rollback + 0.50 LR scale
+    let h2 = curriculum.TrainingHealthPod(
+        step: 1100,
+        free_disk_mb: 80000,
+        daily_tokens_m: 150,
+        daily_quota_m: 500,
+        val_loss: dec.Decimal(mantissa: 22000, scale: 4),
+        best_val_loss: dec.Decimal(mantissa: 18000, scale: 4),
+        lang_err_bp: errs,
+        active_langs: 4,
+        min_disk_mb: 10000,
+        max_loss_spike_bp: 1500
+    )
+    let a2 = curriculum.decide_curriculum(h2)
+    assert(a2.action == 2)
+    assert(a2.reason_code == 2001)
+    assert(a2.lr_scale.mantissa == 50)
+
+    // 3. Low free disk triggers immediate Pause before writing corrupt checkpoints
+    let h3 = curriculum.TrainingHealthPod(
+        step: 1200,
+        free_disk_mb: 4096,
+        daily_tokens_m: 160,
+        daily_quota_m: 500,
+        val_loss: dec.Decimal(mantissa: 18000, scale: 4),
+        best_val_loss: dec.Decimal(mantissa: 18000, scale: 4),
+        lang_err_bp: errs,
+        active_langs: 4,
+        min_disk_mb: 10000,
+        max_loss_spike_bp: 1500
+    )
+    let a3 = curriculum.decide_curriculum(h3)
+    assert(a3.action == 3)
+    assert(a3.reason_code == 3001)
+}

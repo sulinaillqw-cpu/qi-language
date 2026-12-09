@@ -43,6 +43,7 @@ pub use aot::{
 pub use cache::{CacheConfig, CacheStats, ResidentCodeCache};
 #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
 use x86_64::CompiledX86Module;
+pub use x86_64::PodJitInputError;
 use x86_64::{
     JitContext, FAULT_ASSERT_FAILED, FAULT_CALL_DEPTH, FAULT_CANCELLED, FAULT_DEADLINE,
     FAULT_DIV_ZERO, FAULT_FLOAT_DIV_ZERO, FAULT_FLOAT_NON_FINITE, FAULT_FLOAT_OUT_OF_RANGE,
@@ -119,6 +120,30 @@ impl NativeModule {
             Self::X86(ref m) => m.invoke(id, ctx, args),
             #[cfg(all(target_arch = "aarch64", unix))]
             Self::Arm64(ref m) => m.invoke(id, ctx, args),
+        }
+    }
+
+    fn has_pod_function(&self, id: FunctionId) -> bool {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => m.has_pod_function(id),
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(_) => false,
+        }
+    }
+
+    fn invoke_pod(
+        &self,
+        id: FunctionId,
+        ctx: &mut JitContext,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+    ) -> Result<(u64, usize), PodJitInputError> {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => m.invoke_pod(id, ctx, in_bytes, out_buf),
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(_) => Ok((FAULT_CANCELLED, 0)),
         }
     }
 }
@@ -551,220 +576,42 @@ fn compile_native_for_host(verified: &VerifiedProgram) -> Option<NativeModule> {
     }
 }
 
-fn try_run_checked_function_inner(
-    cache: &ResidentCodeCache,
+/// Result of an unboxed native `@repr(c)` POD execution via [`try_run_pod_function`].
+pub struct PodJitExecution {
+    pub bytes_written: usize,
+    pub instructions_executed: u64,
+    pub execution_usage: CheckedExecutionUsage,
+    pub value_usage: ValueUsage,
+    pub list_usage: ListUsage,
+}
+
+/// Error returned by [`try_run_pod_function`]: either a strict POD ingress
+/// validation failure (size, non-finite float, invalid bool) or a checked runtime trap.
+pub enum PodJitError {
+    Input(PodJitInputError),
+    Runtime(CheckedRuntimeError, ListUsage),
+}
+
+#[inline]
+fn is_scalar_only_signature(verified: &VerifiedProgram, function: FunctionId) -> bool {
+    let Some(sigs) = verified.program().signatures() else {
+        return false;
+    };
+    let Some(sig) = sigs.get(function.index()) else {
+        return false;
+    };
+    let is_scalar = |t: &Type| matches!(t, Type::Int | Type::Bool | Type::Float | Type::Unit);
+    sig.parameter_types.iter().all(is_scalar) && is_scalar(&sig.return_type)
+}
+
+fn build_fault_error(
     verified: &VerifiedProgram,
-    cache_key: Option<[u8; 32]>,
-    function: FunctionId,
-    arguments: &[CheckedValue],
-    limits: &CheckedExecutionLimits,
-    list_policy: Option<&ListPolicy>,
-) -> Option<Result<(CheckedExecution, ListUsage), (CheckedRuntimeError, ListUsage)>> {
-    if !is_native_jit_supported() {
-        return None;
-    }
-    if limits.max_work < limits.execution.max_instructions
-        || limits.values.max_work < 10_000
-        || limits.max_call_depth == 0
-        || limits.max_operand_slots < 32
-        || limits.max_frame_slots < 32
-        || limits.execution.max_instructions < 16
-    {
-        return None;
-    }
-
-    let key = cache_key.unwrap_or_else(|| fallback_program_key(verified));
-    let module = match cache.get(&key) {
-        Some(m) => m,
-        None => {
-            let inner = compile_native_for_host(verified);
-            cache.insert(key, Arc::new(CompiledModule { inner }))
-        }
-    };
-
-    let native = module.inner.as_ref()?;
-    if !native.has_function(function) {
-        return None;
-    }
-    let param_types = native.param_types(function)?;
-    let return_type = native.return_type(function)?;
-    if arguments.len() != param_types.len() {
-        return None;
-    }
-
-    if limits.execution.cancellation.is_cancelled() {
-        let span = native.fault_span(function.raw(), 0);
-        return Some(Err((
-            CheckedRuntimeError {
-                kind: CheckedRuntimeErrorKind::Cancelled,
-                span,
-                backtrace: Vec::new(),
-                execution_usage: zero_exec_usage(),
-                value_usage: zero_value_usage(),
-            },
-            zero_list_usage(),
-        )));
-    }
-    if let Some(deadline) = limits.execution.deadline {
-        if Instant::now() >= deadline {
-            let span = native.fault_span(function.raw(), 0);
-            return Some(Err((
-                CheckedRuntimeError {
-                    kind: CheckedRuntimeErrorKind::DeadlineExceeded,
-                    span,
-                    backtrace: Vec::new(),
-                    execution_usage: zero_exec_usage(),
-                    value_usage: zero_value_usage(),
-                },
-                zero_list_usage(),
-            )));
-        }
-    }
-
-    let mut values = ValueContext::scalar_only(limits.values);
-    let mut raw_args: Vec<i64> = Vec::with_capacity(arguments.len());
-    for (arg, ty) in arguments.iter().zip(param_types.iter()) {
-        match ty {
-            Type::Int => match values.as_int(arg) {
-                Ok(v) => raw_args.push(v),
-                Err(_) => return None,
-            },
-            Type::Bool => match values.as_bool(arg) {
-                Ok(v) => raw_args.push(i64::from(v)),
-                Err(_) => return None,
-            },
-            Type::Float => match values.as_float(arg) {
-                Ok(v) => raw_args.push(v.get().to_bits() as i64),
-                Err(_) => return None,
-            },
-            _ => return None,
-        }
-    }
-
-    let host_state = HostState {
-        verified,
-        limits,
-        list_policy,
-        stdout: RefCell::new(String::new()),
-        list_usage: RefCell::new(zero_list_usage()),
-        host_error: RefCell::new(None),
-    };
-    let mut ctx = JitContext {
-        instructions: 0,
-        max_instructions: limits.execution.max_instructions,
-        host_state: (&host_state as *const HostState<'_>) as *const u8,
-        call_depth: 0,
-        max_call_depth: limits.max_call_depth as u64,
-        entry_rsp: 0,
-        trap_target: 0,
-        fault_code: FAULT_NONE,
-        fault_pc: 0,
-        fault_fn: function.raw() as u64,
-        return_value: 0,
-        interrupt_fn: check_host_interrupt as *const () as usize as u64,
-        fault_op_kind: 0,
-        host_call_fn: jit_host_call as *const () as usize as u64,
-    };
-
-    let fault = native.invoke(function, &mut ctx, &raw_args);
-    let list_usage = *host_state.list_usage.borrow();
-    let stdout = host_state.stdout.into_inner();
-    let execution_usage = CheckedExecutionUsage {
-        instructions: ctx.instructions,
-        work: ctx.instructions,
-        workspace_bytes: native.code_bytes() as u64,
-        peak_operand_slots: 0,
-        peak_frames: 1,
-        peak_frame_slots: param_types.len(),
-        stdout_bytes: stdout.len(),
-    };
-
-    if fault == FAULT_NONE {
-        let return_value = match return_type {
-            Type::Unit => None,
-            Type::Int => match values.integer(ctx.return_value) {
-                Ok(v) => Some(v),
-                Err(error) => {
-                    return Some(Err((
-                        CheckedRuntimeError {
-                            kind: CheckedRuntimeErrorKind::Value { error },
-                            span: None,
-                            backtrace: Vec::new(),
-                            execution_usage,
-                            value_usage: values.usage(),
-                        },
-                        list_usage,
-                    )));
-                }
-            },
-            Type::Bool => match values.boolean(ctx.return_value != 0) {
-                Ok(v) => Some(v),
-                Err(error) => {
-                    return Some(Err((
-                        CheckedRuntimeError {
-                            kind: CheckedRuntimeErrorKind::Value { error },
-                            span: None,
-                            backtrace: Vec::new(),
-                            execution_usage,
-                            value_usage: values.usage(),
-                        },
-                        list_usage,
-                    )));
-                }
-            },
-            Type::Float => {
-                let Ok(ff) = FiniteFloat::new(f64::from_bits(ctx.return_value as u64)) else {
-                    return Some(Err((
-                        CheckedRuntimeError {
-                            kind: CheckedRuntimeErrorKind::Runtime(RuntimeError::FloatingPoint {
-                                error: FloatError::NonFinite,
-                                span: native.fault_span(function.raw(), 0).unwrap_or_else(fallback_span),
-                            }),
-                            span: native.fault_span(function.raw(), 0),
-                            backtrace: Vec::new(),
-                            execution_usage,
-                            value_usage: values.usage(),
-                        },
-                        list_usage,
-                    )));
-                };
-                match values.float(ff) {
-                    Ok(v) => Some(v),
-                    Err(error) => {
-                        return Some(Err((
-                            CheckedRuntimeError {
-                                kind: CheckedRuntimeErrorKind::Value { error },
-                                span: None,
-                                backtrace: Vec::new(),
-                                execution_usage,
-                                value_usage: values.usage(),
-                            },
-                            list_usage,
-                        )));
-                    }
-                }
-            }
-            _ => return None,
-        };
-
-        return Some(Ok((
-            CheckedExecution {
-                stdout,
-                return_value,
-                instructions_executed: ctx.instructions,
-                value_usage: values.usage(),
-                execution_usage,
-            },
-            list_usage,
-        )));
-    }
-
-    if fault == FAULT_HOST_ERROR {
-        if let Some(err) = host_state.host_error.into_inner() {
-            return Some(Err((err, list_usage)));
-        }
-    }
-
+    native: &NativeModule,
+    ctx: &JitContext,
+    fault: u64,
+    execution_usage: CheckedExecutionUsage,
+    value_usage: ValueUsage,
+) -> CheckedRuntimeError {
     let fault_span = native.fault_span(ctx.fault_fn as u32, ctx.fault_pc as usize);
     let op_str = match ctx.fault_op_kind {
         OP_ADD => "+",
@@ -835,16 +682,372 @@ fn try_run_checked_function_inner(
         span: fault_span,
     }];
 
-    Some(Err((
-        CheckedRuntimeError {
-            kind,
-            span: fault_span,
-            backtrace,
-            execution_usage,
-            value_usage: values.usage(),
-        },
-        list_usage,
-    )))
+    CheckedRuntimeError {
+        kind,
+        span: fault_span,
+        backtrace,
+        execution_usage,
+        value_usage,
+    }
+}
+
+/// Attempts to execute a `@repr(c)` POD function directly on the native x86-64
+/// CPU reading from `in_bytes` and writing straight to `out_buf` with ZERO
+/// `ValueContext` / `CheckedValue` boxing and ZERO heap allocation.
+pub fn try_run_pod_function(
+    verified: &VerifiedProgram,
+    cache_key: Option<[u8; 32]>,
+    function: FunctionId,
+    in_bytes: &[u8],
+    out_buf: &mut [u8],
+    limits: &CheckedExecutionLimits,
+    list_policy: Option<&ListPolicy>,
+) -> Option<Result<PodJitExecution, PodJitError>> {
+    if !cfg!(all(target_arch = "x86_64", any(windows, unix))) {
+        return None;
+    }
+    if limits.max_work < limits.execution.max_instructions
+        || limits.values.max_work < 10_000
+        || limits.max_call_depth == 0
+        || limits.max_operand_slots < 32
+        || limits.max_frame_slots < 32
+        || limits.execution.max_instructions < 16
+    {
+        return None;
+    }
+
+    let cache = global_cache();
+    let key = cache_key.unwrap_or_else(|| fallback_program_key(verified));
+    let mut run_on_module = |module: &CompiledModule| -> Option<Result<PodJitExecution, PodJitError>> {
+        let native = module.inner.as_ref()?;
+        if !native.has_pod_function(function) {
+            return None;
+        }
+        if limits.execution.cancellation.is_cancelled() {
+            let span = native.fault_span(function.raw(), 0);
+            return Some(Err(PodJitError::Runtime(
+                CheckedRuntimeError {
+                    kind: CheckedRuntimeErrorKind::Cancelled,
+                    span,
+                    backtrace: Vec::new(),
+                    execution_usage: zero_exec_usage(),
+                    value_usage: zero_value_usage(),
+                },
+                zero_list_usage(),
+            )));
+        }
+        if let Some(deadline) = limits.execution.deadline {
+            if Instant::now() >= deadline {
+                let span = native.fault_span(function.raw(), 0);
+                return Some(Err(PodJitError::Runtime(
+                    CheckedRuntimeError {
+                        kind: CheckedRuntimeErrorKind::DeadlineExceeded,
+                        span,
+                        backtrace: Vec::new(),
+                        execution_usage: zero_exec_usage(),
+                        value_usage: zero_value_usage(),
+                    },
+                    zero_list_usage(),
+                )));
+            }
+        }
+
+        let host_state = HostState {
+            verified,
+            limits,
+            list_policy,
+            stdout: RefCell::new(String::new()),
+            list_usage: RefCell::new(zero_list_usage()),
+            host_error: RefCell::new(None),
+        };
+        let mut ctx = JitContext {
+            instructions: 0,
+            max_instructions: limits.execution.max_instructions,
+            host_state: (&host_state as *const HostState<'_>) as *const u8,
+            call_depth: 0,
+            max_call_depth: limits.max_call_depth as u64,
+            entry_rsp: 0,
+            trap_target: 0,
+            fault_code: FAULT_NONE,
+            fault_pc: 0,
+            fault_fn: function.raw() as u64,
+            return_value: 0,
+            interrupt_fn: check_host_interrupt as *const () as usize as u64,
+            fault_op_kind: 0,
+            host_call_fn: jit_host_call as *const () as usize as u64,
+            pod_in_ptr: std::ptr::null(),
+            pod_out_ptr: std::ptr::null_mut(),
+        };
+
+        let (fault, bytes_written) = match native.invoke_pod(function, &mut ctx, in_bytes, out_buf) {
+            Ok(pair) => pair,
+            Err(input_err) => return Some(Err(PodJitError::Input(input_err))),
+        };
+        let list_usage = *host_state.list_usage.borrow();
+        let execution_usage = CheckedExecutionUsage {
+            instructions: ctx.instructions,
+            work: ctx.instructions,
+            workspace_bytes: native.code_bytes() as u64,
+            peak_operand_slots: 0,
+            peak_frames: 1,
+            peak_frame_slots: native.param_types(function).map_or(0, |p| p.len()),
+            stdout_bytes: 0,
+        };
+        if fault == FAULT_NONE {
+            return Some(Ok(PodJitExecution {
+                bytes_written,
+                instructions_executed: ctx.instructions,
+                execution_usage,
+                value_usage: zero_value_usage(),
+                list_usage,
+            }));
+        }
+        if fault == FAULT_HOST_ERROR {
+            if let Some(err) = host_state.host_error.into_inner() {
+                return Some(Err(PodJitError::Runtime(err, list_usage)));
+            }
+        }
+        Some(Err(PodJitError::Runtime(
+            build_fault_error(verified, native, &ctx, fault, execution_usage, zero_value_usage()),
+            list_usage,
+        )))
+    };
+
+    if let Some(outcome) = cache.with_module(&key, &mut run_on_module) {
+        return outcome;
+    }
+    let inner = compile_native_for_host(verified);
+    let inserted = cache.insert(key, Arc::new(CompiledModule { inner }));
+    run_on_module(&inserted)
+}
+
+fn try_run_checked_function_inner(
+    cache: &ResidentCodeCache,
+    verified: &VerifiedProgram,
+    cache_key: Option<[u8; 32]>,
+    function: FunctionId,
+    arguments: &[CheckedValue],
+    limits: &CheckedExecutionLimits,
+    list_policy: Option<&ListPolicy>,
+) -> Option<Result<(CheckedExecution, ListUsage), (CheckedRuntimeError, ListUsage)>> {
+    if !is_native_jit_supported() {
+        return None;
+    }
+    // O(1) signature pre-filter: non-scalar functions (String/Struct/Enum/List)
+    // short-circuit in ~3ns without ever touching TLS or ResidentCodeCache!
+    if !is_scalar_only_signature(verified, function) {
+        return None;
+    }
+    if limits.max_work < limits.execution.max_instructions
+        || limits.values.max_work < 10_000
+        || limits.max_call_depth == 0
+        || limits.max_operand_slots < 32
+        || limits.max_frame_slots < 32
+        || limits.execution.max_instructions < 16
+    {
+        return None;
+    }
+
+    let key = cache_key.unwrap_or_else(|| fallback_program_key(verified));
+    let mut exec_on_module =
+        |module: &CompiledModule| -> Option<Result<(CheckedExecution, ListUsage), (CheckedRuntimeError, ListUsage)>> {
+            let native = module.inner.as_ref()?;
+            if !native.has_function(function) {
+                return None;
+            }
+            let param_types = native.param_types(function)?;
+            let return_type = native.return_type(function)?;
+            if arguments.len() != param_types.len() {
+                return None;
+            }
+
+            if limits.execution.cancellation.is_cancelled() {
+                let span = native.fault_span(function.raw(), 0);
+                return Some(Err((
+                    CheckedRuntimeError {
+                        kind: CheckedRuntimeErrorKind::Cancelled,
+                        span,
+                        backtrace: Vec::new(),
+                        execution_usage: zero_exec_usage(),
+                        value_usage: zero_value_usage(),
+                    },
+                    zero_list_usage(),
+                )));
+            }
+            if let Some(deadline) = limits.execution.deadline {
+                if Instant::now() >= deadline {
+                    let span = native.fault_span(function.raw(), 0);
+                    return Some(Err((
+                        CheckedRuntimeError {
+                            kind: CheckedRuntimeErrorKind::DeadlineExceeded,
+                            span,
+                            backtrace: Vec::new(),
+                            execution_usage: zero_exec_usage(),
+                            value_usage: zero_value_usage(),
+                        },
+                        zero_list_usage(),
+                    )));
+                }
+            }
+
+            let mut values = ValueContext::scalar_only(limits.values);
+            let mut raw_args: Vec<i64> = Vec::with_capacity(arguments.len());
+            for (arg, ty) in arguments.iter().zip(param_types.iter()) {
+                match ty {
+                    Type::Int => match values.as_int(arg) {
+                        Ok(v) => raw_args.push(v),
+                        Err(_) => return None,
+                    },
+                    Type::Bool => match values.as_bool(arg) {
+                        Ok(v) => raw_args.push(i64::from(v)),
+                        Err(_) => return None,
+                    },
+                    Type::Float => match values.as_float(arg) {
+                        Ok(v) => raw_args.push(v.get().to_bits() as i64),
+                        Err(_) => return None,
+                    },
+                    _ => return None,
+                }
+            }
+
+            let host_state = HostState {
+                verified,
+                limits,
+                list_policy,
+                stdout: RefCell::new(String::new()),
+                list_usage: RefCell::new(zero_list_usage()),
+                host_error: RefCell::new(None),
+            };
+            let mut ctx = JitContext {
+                instructions: 0,
+                max_instructions: limits.execution.max_instructions,
+                host_state: (&host_state as *const HostState<'_>) as *const u8,
+                call_depth: 0,
+                max_call_depth: limits.max_call_depth as u64,
+                entry_rsp: 0,
+                trap_target: 0,
+                fault_code: FAULT_NONE,
+                fault_pc: 0,
+                fault_fn: function.raw() as u64,
+                return_value: 0,
+                interrupt_fn: check_host_interrupt as *const () as usize as u64,
+                fault_op_kind: 0,
+                host_call_fn: jit_host_call as *const () as usize as u64,
+                pod_in_ptr: std::ptr::null(),
+                pod_out_ptr: std::ptr::null_mut(),
+            };
+
+            let fault = native.invoke(function, &mut ctx, &raw_args);
+            let list_usage = *host_state.list_usage.borrow();
+            let stdout = host_state.stdout.into_inner();
+            let execution_usage = CheckedExecutionUsage {
+                instructions: ctx.instructions,
+                work: ctx.instructions,
+                workspace_bytes: native.code_bytes() as u64,
+                peak_operand_slots: 0,
+                peak_frames: 1,
+                peak_frame_slots: param_types.len(),
+                stdout_bytes: stdout.len(),
+            };
+
+            if fault == FAULT_NONE {
+                let return_value = match return_type {
+                    Type::Unit => None,
+                    Type::Int => match values.integer(ctx.return_value) {
+                        Ok(v) => Some(v),
+                        Err(error) => {
+                            return Some(Err((
+                                CheckedRuntimeError {
+                                    kind: CheckedRuntimeErrorKind::Value { error },
+                                    span: None,
+                                    backtrace: Vec::new(),
+                                    execution_usage,
+                                    value_usage: values.usage(),
+                                },
+                                list_usage,
+                            )));
+                        }
+                    },
+                    Type::Bool => match values.boolean(ctx.return_value != 0) {
+                        Ok(v) => Some(v),
+                        Err(error) => {
+                            return Some(Err((
+                                CheckedRuntimeError {
+                                    kind: CheckedRuntimeErrorKind::Value { error },
+                                    span: None,
+                                    backtrace: Vec::new(),
+                                    execution_usage,
+                                    value_usage: values.usage(),
+                                },
+                                list_usage,
+                            )));
+                        }
+                    },
+                    Type::Float => {
+                        let Ok(ff) = FiniteFloat::new(f64::from_bits(ctx.return_value as u64)) else {
+                            return Some(Err((
+                                CheckedRuntimeError {
+                                    kind: CheckedRuntimeErrorKind::Runtime(RuntimeError::FloatingPoint {
+                                        error: FloatError::NonFinite,
+                                        span: native.fault_span(function.raw(), 0).unwrap_or_else(fallback_span),
+                                    }),
+                                    span: native.fault_span(function.raw(), 0),
+                                    backtrace: Vec::new(),
+                                    execution_usage,
+                                    value_usage: values.usage(),
+                                },
+                                list_usage,
+                            )));
+                        };
+                        match values.float(ff) {
+                            Ok(v) => Some(v),
+                            Err(error) => {
+                                return Some(Err((
+                                    CheckedRuntimeError {
+                                        kind: CheckedRuntimeErrorKind::Value { error },
+                                        span: None,
+                                        backtrace: Vec::new(),
+                                        execution_usage,
+                                        value_usage: values.usage(),
+                                    },
+                                    list_usage,
+                                )));
+                            }
+                        }
+                    }
+                    _ => return None,
+                };
+
+                return Some(Ok((
+                    CheckedExecution {
+                        stdout,
+                        return_value,
+                        instructions_executed: ctx.instructions,
+                        value_usage: values.usage(),
+                        execution_usage,
+                    },
+                    list_usage,
+                )));
+            }
+
+            if fault == FAULT_HOST_ERROR {
+                if let Some(err) = host_state.host_error.into_inner() {
+                    return Some(Err((err, list_usage)));
+                }
+            }
+
+            Some(Err((
+                build_fault_error(verified, native, &ctx, fault, execution_usage, values.usage()),
+                list_usage,
+            )))
+        };
+
+    if let Some(outcome) = cache.with_module(&key, &mut exec_on_module) {
+        return outcome;
+    }
+    let inner = compile_native_for_host(verified);
+    let inserted = cache.insert(key, Arc::new(CompiledModule { inner }));
+    exec_on_module(&inserted)
 }
 
 #[cfg(test)]

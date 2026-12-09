@@ -11,6 +11,7 @@ lyi_hir = { path = "../../../lianyi编程语言/crates/lyi_hir" }
 lyi_bytecode = { path = "../../../lianyi编程语言/crates/lyi_bytecode" }
 lyi_build = { path = "../../../lianyi编程语言/crates/lyi_build" }
 lyi_vm = { path = "../../../lianyi编程语言/crates/lyi_vm" }
+lyi_stdlib = { path = "../../../lianyi编程语言/crates/lyi_stdlib" }
 lyi_diagnostics = { path = "../../../lianyi编程语言/crates/lyi_diagnostics" }
 ring = "0.17.14"
 serde = { version = "1.0.229", features = ["derive"] }

@@ -637,6 +637,8 @@ impl LoadedAotModule {
             interrupt_fn: check_aot_interrupt as *const () as usize as u64,
             fault_op_kind: 0,
             host_call_fn: 0,
+            pod_in_ptr: std::ptr::null(),
+            pod_out_ptr: std::ptr::null_mut(),
         };
 
         let fault = self.invoke_raw(export.entry_offset as usize, &mut ctx, &raw_args);

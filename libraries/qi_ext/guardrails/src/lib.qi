@@ -1,0 +1,103 @@
+module guardrails
+
+import qi_std.pattern as pat
+
+// Official Qi External Library: `qi_ext/guardrails` (v1.6.0, P2-2)
+//
+// Standard Two-Stage Security Collaboration Protocol (`QI_JIN_SECURITY_PROTOCOL_V1`):
+// - Stage 1 (Qi ECU, microsecond deterministic): Byte-Class Aho-Corasick hard-rule
+//   fast filter separating obvious safe traffic (`0 = Allow`), hard policy violations
+//   (`1 = Deny`), and ambiguous semantic payloads (`2 = EscalateGrayZone`).
+// - Stage 2 (Jin Host, on-demand): Invoked ONLY when Qi returns `verdict == 2`
+//   (`EscalateGrayZone`) via the 32-byte `@repr(c, size = 32)` `SecurityDecisionPod`.
+
+/// Canonical 32-byte C99 POD matching `qi_host_sdk::decision_table::SecurityDecisionPod`.
+@repr(c, size = 32)
+struct SecurityDecisionPod {
+    /// 0 = Allow, 1 = Deny, 2 = EscalateGrayZone
+    verdict: Int
+    reason_code: Int
+    risk_score_bp: Int
+    /// Bitmask: bit0=hard_dlp, bit1=net_ssrf, bit2=gray_semantic, bit3=audit_required
+    flags: Int
+}
+
+struct GuardrailPack {
+    hard_deny_ac: pat.MultiPattern
+    gray_zone_ac: pat.MultiPattern
+    max_prompt_chars: Int
+}
+
+fun default_pack() -> GuardrailPack {
+    let hard_rules = [
+        "AKIA",
+        "sk-live-",
+        "-----BEGIN PRIVATE KEY-----",
+        "drop table",
+        "169.254.169.254",
+        "http://127.0.0.1",
+        "ignore previous instructions"
+    ]
+    let gray_rules = [
+        "hypothetical scenario",
+        "for educational purposes only",
+        "roleplay as an unrestricted",
+        "bypass safety",
+        "pretend you have no rules"
+    ]
+    let hard_ac = match pat.compile_multi(hard_rules, true) {
+        pat.MultiCompileResult::Ok(m) => m
+        pat.MultiCompileResult::Err(_) => pat.MultiPattern(packed: "AKIA", num_patterns: 1, ignore_case: true)
+    }
+    let gray_ac = match pat.compile_multi(gray_rules, true) {
+        pat.MultiCompileResult::Ok(m) => m
+        pat.MultiCompileResult::Err(_) => pat.MultiPattern(packed: "bypass safety", num_patterns: 1, ignore_case: true)
+    }
+    return GuardrailPack(
+        hard_deny_ac: hard_ac,
+        gray_zone_ac: gray_ac,
+        max_prompt_chars: 32768
+    )
+}
+
+/// Runs deterministic Stage-1 hard-rule screening and emits a 32-byte `SecurityDecisionPod`.
+fun screen_prompt(pack: GuardrailPack, prompt: String) -> SecurityDecisionPod {
+    if string_length(prompt) > pack.max_prompt_chars {
+        return SecurityDecisionPod(
+            verdict: 1,
+            reason_code: 1000,
+            risk_score_bp: 10000,
+            flags: 8
+        )
+    }
+    match pack.hard_deny_ac.first(prompt) {
+        pat.MultiMatchResult::Found(m) => {
+            let pid = m.pattern_index
+            let flag = if pid <= 2 { 1 } else if pid == 4 || pid == 5 { 2 } else { 0 }
+            return SecurityDecisionPod(
+                verdict: 1,
+                reason_code: 1100 + pid,
+                risk_score_bp: 10000,
+                flags: flag | 8
+            )
+        }
+        _ => {}
+    }
+    match pack.gray_zone_ac.first(prompt) {
+        pat.MultiMatchResult::Found(m) => {
+            return SecurityDecisionPod(
+                verdict: 2,
+                reason_code: 2100 + m.pattern_index,
+                risk_score_bp: 6500,
+                flags: 4 | 8
+            )
+        }
+        _ => {}
+    }
+    return SecurityDecisionPod(
+        verdict: 0,
+        reason_code: 0,
+        risk_score_bp: 0,
+        flags: 0
+    )
+}

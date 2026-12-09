@@ -332,6 +332,36 @@ fn encode_value_depth(
             }
             match &decl.kind {
                 RawDeclKind::Struct(fields) => {
+                    if let Some((_, arr_len)) = qi_frontend::decode_fixed_array_struct_name(&decl.name) {
+                        let items = json.as_array().ok_or_else(|| {
+                            JsonSchemaError::Codec(format!(
+                                "expected JSON array of length {arr_len} at {path}"
+                            ))
+                        })?;
+                        if items.len() != arr_len {
+                            return Err(JsonSchemaError::Codec(format!(
+                                "fixed-size array at {path} expects {arr_len} element(s), got {}",
+                                items.len()
+                            )));
+                        }
+                        let mut values = Vec::with_capacity(arr_len);
+                        for (idx, (field, item)) in fields.iter().zip(items.iter()).enumerate() {
+                            let field_ty = raw_type_to_type(schema, field.ty)
+                                .ok_or(ValueError::ForeignSchema)?;
+                            let item_path = format!("{path}[{idx}]");
+                            values.push(encode_value_depth(
+                                context,
+                                Some(schema),
+                                &field_ty,
+                                item,
+                                limits,
+                                service_limits,
+                                &item_path,
+                                depth + 1,
+                            )?);
+                        }
+                        return Ok(context.structure(type_id, &values)?);
+                    }
                     let obj = json.as_object().ok_or_else(|| {
                         JsonSchemaError::Codec(format!(
                             "expected JSON object for struct `{}` at {path}",
@@ -762,6 +792,27 @@ fn decode_value_depth(
                     depth,
                     nodes,
                 );
+            }
+            if qi_frontend::decode_fixed_array_struct_name(&decl.name).is_some() {
+                if let RawDeclKind::Struct(fields) = &decl.kind {
+                    let mut arr = Vec::with_capacity(fields.len());
+                    for (idx, field) in fields.iter().enumerate() {
+                        let child = context.field(value, idx)?;
+                        let field_ty = raw_type_to_type(schema, field.ty)
+                            .ok_or(ValueError::ForeignSchema)?;
+                        arr.push(decode_value_depth(
+                            context,
+                            Some(schema),
+                            &field_ty,
+                            &child,
+                            limits,
+                            service_limits,
+                            depth + 1,
+                            nodes,
+                        )?);
+                    }
+                    return Ok(Value::Array(arr));
+                }
             }
             match &decl.kind {
                 RawDeclKind::Struct(fields) => {

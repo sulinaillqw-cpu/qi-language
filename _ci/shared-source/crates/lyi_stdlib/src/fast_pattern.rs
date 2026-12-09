@@ -11,11 +11,17 @@
 //! - Guaranteed O(|states| * |text|) linear-time simulation (zero backtracking / ReDoS-safe)
 //! - Bounded 256-entry thread-safe LRU cache for compiled NFAs (zero background threads)
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::aho_corasick::ByteClassAhoCorasick;
 use crate::fast_text_codec::{FAST_OP_CHUNK_BYTES, FAST_OP_CHUNK_WORK};
 
 pub const PATTERN_EXEC_NATIVE_NAME: &str = "pattern_exec_native";
+
+const AC_CACHE_CAPACITY: usize = 32;
+const AC_TLS_CAPACITY: usize = 8;
+const AC_PATTERN_SEP: char = '\x1f';
 
 const MAX_STATES: usize = 1024;
 const MAX_DEPTH: usize = 24;
@@ -1112,7 +1118,8 @@ where
     Ok(None)
 }
 
-/// Executes a cached, zero-unsafe, linear-time Thompson NFA regex operation:
+/// Executes a cached, zero-unsafe, linear-time Thompson NFA regex or
+/// Byte-Class Compressed DFA Aho-Corasick multi-pattern operation:
 /// - `mode == 0`: `matches` -> `"1"` / `"0"` / `"err:<msg>"`
 /// - `mode == 1`: `matches_icase`
 /// - `mode == 2`: `full_matches`
@@ -1121,6 +1128,14 @@ where
 /// - `mode == 5`: `find_first_icase`
 /// - `mode == 6`: `validate` -> `""` / `"err:<msg>"`
 /// - `mode == 7`: `validate_icase` -> `""` / `"err:<msg>"`
+/// - `mode == 10`: `ac_any` (`regex` is `\x1f`-delimited pattern pack) -> `"1"` / `"0"` / `"err:<msg>"`
+/// - `mode == 11`: `ac_any_icase`
+/// - `mode == 12`: `ac_first` -> `""` / `"ok:<pat_idx>:<char_start>:<char_end>"` / `"err:<msg>"`
+/// - `mode == 13`: `ac_first_icase`
+/// - `mode == 14`: `ac_count` -> `"<u64>"` / `"err:<msg>"`
+/// - `mode == 15`: `ac_count_icase`
+/// - `mode == 16`: `ac_all_ids` -> `""` / `"0,5,12"` / `"err:<msg>"`
+/// - `mode == 17`: `ac_all_ids_icase`
 pub fn pattern_exec_native_checked<E, F>(
     regex: &str,
     text: &str,
@@ -1130,6 +1145,10 @@ pub fn pattern_exec_native_checked<E, F>(
 where
     F: FnMut(u64) -> Result<(), E>,
 {
+    if (10..=17).contains(&mode) {
+        return exec_aho_corasick_checked(regex, text, mode, on_chunk);
+    }
+
     // Charge compile/lookup proportionally to regex length before cache lookup.
     let regex_chunks = (regex.len() / FAST_OP_CHUNK_BYTES).max(1);
     for _ in 0..regex_chunks {
@@ -1157,5 +1176,172 @@ where
         },
         6 | 7 => Ok(String::new()),
         _ => Ok("err:unsupported pattern_exec_native mode".to_string()),
+    }
+}
+
+struct AcCacheEntry {
+    key_hash: u64,
+    packed: String,
+    icase: bool,
+    automaton: Arc<ByteClassAhoCorasick>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn global_ac_cache() -> &'static Mutex<Vec<AcCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<AcCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(AC_CACHE_CAPACITY)))
+}
+
+thread_local! {
+    static TLS_AC_CACHE: RefCell<Vec<AcCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_compiled_ac<R>(
+    packed: &str,
+    icase: bool,
+    f: impl FnOnce(&ByteClassAhoCorasick) -> R,
+) -> Result<R, String> {
+    let key_hash = fnv1a_64(packed.as_bytes());
+    let mut f_opt = Some(f);
+    let tls_hit = TLS_AC_CACHE.with(|cell| {
+        if let Ok(cache) = cell.try_borrow() {
+            for entry in cache.iter() {
+                if entry.key_hash == key_hash && entry.icase == icase && entry.packed == packed {
+                    if let Some(cb) = f_opt.take() {
+                        return Some(cb(&entry.automaton));
+                    }
+                }
+            }
+        }
+        None
+    });
+    if let Some(res) = tls_hit {
+        return Ok(res);
+    }
+
+    // Slow path: check shared bounded cache or compile once.
+    let automaton = {
+        let mut guard = global_ac_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard
+            .iter()
+            .position(|e| e.key_hash == key_hash && e.icase == icase && e.packed == packed)
+        {
+            let entry = guard.remove(pos);
+            let arc = Arc::clone(&entry.automaton);
+            guard.push(entry);
+            arc
+        } else {
+            drop(guard);
+            let pats: Vec<&str> = packed.split(AC_PATTERN_SEP).collect();
+            let compiled = Arc::new(ByteClassAhoCorasick::compile(&pats, icase)?);
+            let mut guard = global_ac_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard
+                .iter()
+                .find(|e| e.key_hash == key_hash && e.icase == icase && e.packed == packed)
+            {
+                Arc::clone(&existing.automaton)
+            } else {
+                if guard.len() >= AC_CACHE_CAPACITY {
+                    guard.remove(0);
+                }
+                guard.push(AcCacheEntry {
+                    key_hash,
+                    packed: packed.to_owned(),
+                    icase,
+                    automaton: Arc::clone(&compiled),
+                });
+                compiled
+            }
+        }
+    };
+
+    let res = (f_opt.take().expect("callback unused"))(&automaton);
+    TLS_AC_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            if cache.len() >= AC_TLS_CAPACITY {
+                cache.remove(0);
+            }
+            cache.push(AcCacheEntry {
+                key_hash,
+                packed: packed.to_owned(),
+                icase,
+                automaton,
+            });
+        }
+    });
+    Ok(res)
+}
+
+fn byte_offset_to_char_index(text: &str, byte_off: usize) -> usize {
+    let clamped = byte_off.min(text.len());
+    if text.as_bytes()[..clamped].is_ascii() {
+        clamped
+    } else {
+        text[..clamped].chars().count()
+    }
+}
+
+fn exec_aho_corasick_checked<E, F>(
+    packed: &str,
+    text: &str,
+    mode: i64,
+    mut on_chunk: F,
+) -> Result<String, E>
+where
+    F: FnMut(u64) -> Result<(), E>,
+{
+    // Charge minimal base work for cache lookup; scanning charges per chunk of text.
+    on_chunk(FAST_OP_CHUNK_WORK)?;
+    let icase = matches!(mode, 11 | 13 | 15 | 17);
+    let outcome = with_compiled_ac(packed, icase, |ac| match mode {
+        10 | 11 => {
+            let hit = ac.is_match_checked(text, FAST_OP_CHUNK_BYTES, FAST_OP_CHUNK_WORK, &mut on_chunk)?;
+            Ok(if hit { "1".to_owned() } else { "0".to_owned() })
+        }
+        12 | 13 => match ac.find_first_checked(text, FAST_OP_CHUNK_BYTES, FAST_OP_CHUNK_WORK, &mut on_chunk)? {
+            Some(m) => {
+                let cs = byte_offset_to_char_index(text, m.start);
+                let ce = byte_offset_to_char_index(text, m.end);
+                Ok(format!("ok:{}:{cs}:{ce}", m.pattern_index))
+            }
+            None => Ok(String::new()),
+        },
+        14 | 15 => {
+            let count = ac.count_matches_checked(text, FAST_OP_CHUNK_BYTES, FAST_OP_CHUNK_WORK, &mut on_chunk)?;
+            Ok(count.to_string())
+        }
+        16 | 17 => {
+            let ids = ac.matched_pattern_ids_checked(text, FAST_OP_CHUNK_BYTES, FAST_OP_CHUNK_WORK, &mut on_chunk)?;
+            if ids.is_empty() {
+                Ok(String::new())
+            } else {
+                let mut out = String::with_capacity(ids.len() * 4);
+                for (i, id) in ids.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{id}");
+                }
+                Ok(out)
+            }
+        }
+        _ => Ok("err:unsupported pattern_exec_native mode".to_owned()),
+    });
+    match outcome {
+        Ok(inner) => inner,
+        Err(compile_err) => Ok(format!("err:{compile_err}")),
     }
 }

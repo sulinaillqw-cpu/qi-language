@@ -1,0 +1,122 @@
+module curriculum
+
+import qi_std.decimal as dec
+
+// Official Qi External Library: `qi_ext/curriculum` (v1.6.0, P1-4 / Q-DATA-3)
+//
+// Deterministic 24/7 autonomous training curriculum & dynamic sampling brain.
+// Uses `@repr(c)` POD structs with embedded 16-byte `qi_std.decimal.Decimal`
+// and `[Int; 16]` fixed-size per-language sampling weights (basis points summing
+// to 10,000), enabling sub-5µs zero-JSON POD invocations from Jin/C++ trainers
+// with Ed25519 hot-swappable cartridges and deterministic audit replay.
+
+/// Fixed-layout C99 POD telemetry fed by the 24/7 training host on each checkpoint.
+///
+/// Action codes returned in `CurriculumActionPod.action`:
+/// - `0`: Continue training with updated weights
+/// - `1`: Checkpoint & reweight (drift / imbalance detected)
+/// - `2`: Rollback to previous checkpoint (validation loss spike)
+/// - `3`: Pause training (disk free space below safety floor or daily quota reached)
+@repr(c, size = 216)
+struct TrainingHealthPod {
+    step: Int
+    free_disk_mb: Int
+    daily_tokens_m: Int
+    daily_quota_m: Int
+    /// Current validation loss stored as exact 16-byte Decimal (e.g., 1.8500 -> mantissa 18500, scale 4).
+    val_loss: dec.Decimal
+    /// Best historical validation loss stored as exact 16-byte Decimal.
+    best_val_loss: dec.Decimal
+    /// Per-language validation error rate in basis points (0..=10000) across up to 16 languages.
+    lang_err_bp: [Int; 16]
+    active_langs: Int
+    min_disk_mb: Int
+    max_loss_spike_bp: Int
+}
+
+@repr(c, size = 160)
+struct CurriculumActionPod {
+    /// 0=Continue, 1=Reweight, 2=Rollback, 3=Pause
+    action: Int
+    reason_code: Int
+    /// Exact Decimal learning-rate multiplier (e.g. 1.00 = keep, 0.50 = halve on rollback).
+    lr_scale: dec.Decimal
+    /// Updated per-language sampling weights in basis points (active slots sum to 10,000).
+    next_weights_bp: [Int; 16]
+}
+
+/// Evaluates checkpoint health and computes exact deterministic next-epoch sampling weights.
+fun decide_curriculum(h: TrainingHealthPod) -> CurriculumActionPod {
+    let default_weights = [0; 16]
+    let n = if h.active_langs < 1 { 1 } else if h.active_langs > 16 { 16 } else { h.active_langs }
+
+    // 1. Hard disk-space safety floor (never risk corrupting checkpoints on full disk)
+    if h.free_disk_mb < h.min_disk_mb {
+        return CurriculumActionPod(
+            action: 3,
+            reason_code: 3001,
+            lr_scale: dec.Decimal(mantissa: 0, scale: 2),
+            next_weights_bp: default_weights
+        )
+    }
+
+    // 2. Daily token budget cap
+    if h.daily_quota_m > 0 && h.daily_tokens_m >= h.daily_quota_m {
+        return CurriculumActionPod(
+            action: 3,
+            reason_code: 3002,
+            lr_scale: dec.Decimal(mantissa: 0, scale: 2),
+            next_weights_bp: default_weights
+        )
+    }
+
+    // 3. Exact Decimal validation-loss spike detection (zero float drift):
+    //    Trigger rollback if `val_loss * 10000 > best_val_loss * (10000 + max_loss_spike_bp)`.
+    if h.best_val_loss.mantissa > 0 && h.val_loss.scale == h.best_val_loss.scale {
+        let lhs = h.val_loss.mantissa * 10000
+        let rhs = h.best_val_loss.mantissa * (10000 + h.max_loss_spike_bp)
+        if lhs > rhs {
+            return CurriculumActionPod(
+                action: 2,
+                reason_code: 2001,
+                lr_scale: dec.Decimal(mantissa: 50, scale: 2),
+                next_weights_bp: default_weights
+            )
+        }
+    }
+
+    // 4. Recompute per-language curriculum weights proportional to `(base_floor + error_bp)`
+    //    so struggling languages receive higher sampling share while preserving floor diversity.
+    let scores = [0; 16]
+    let total_score = 0
+    let max_err = 0
+    for i in 0..n {
+        let err = h.lang_err_bp[i]
+        if err < 0 { err = 0 }
+        if err > 10000 { err = 10000 }
+        if err > max_err { max_err = err }
+        let s = 1000 + err
+        scores = list_set(scores, i, s)
+        total_score += s
+    }
+
+    let weights = [0; 16]
+    let allocated = 0
+    for i in 0..n {
+        let w = (scores[i] * 10000) / total_score
+        weights = list_set(weights, i, w)
+        allocated += w
+    }
+    // Distribute integer rounding remainder deterministically to slot 0 so sum == 10,000 exactly.
+    let remainder = 10000 - allocated
+    weights = list_set(weights, 0, weights[0] + remainder)
+
+    let action = if max_err >= 3500 { 1 } else { 0 }
+    let reason = if action == 1 { 1001 } else { 0 }
+    return CurriculumActionPod(
+        action: action,
+        reason_code: reason,
+        lr_scale: dec.Decimal(mantissa: 100, scale: 2),
+        next_weights_bp: weights
+    )
+}

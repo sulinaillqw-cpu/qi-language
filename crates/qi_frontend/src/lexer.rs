@@ -63,6 +63,8 @@ pub enum TokenKind {
     RBracket,
     /// `,`
     Comma,
+    /// `;` (used inside fixed-size array types `[T; N]` and repeat literals `[v; N]`)
+    Semicolon,
     /// `:`
     Colon,
     /// `::`
@@ -281,6 +283,14 @@ pub(crate) fn lex_observed(
             b',' => push(
                 &mut tokens,
                 TokenKind::Comma,
+                source_id,
+                start,
+                &mut index,
+                1,
+            ),
+            b';' => push(
+                &mut tokens,
+                TokenKind::Semicolon,
                 source_id,
                 start,
                 &mut index,
@@ -1352,6 +1362,7 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::LBracket => "[",
         TokenKind::RBracket => "]",
         TokenKind::Comma => ",",
+        TokenKind::Semicolon => ";",
         TokenKind::Colon => ":",
         TokenKind::ColonColon => "::",
         TokenKind::Dot => ".",

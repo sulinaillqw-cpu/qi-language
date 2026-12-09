@@ -62,6 +62,34 @@ pub fn schema_type_name(namespace: Option<&str>, name: &str) -> String {
     canonical
 }
 
+/// Maximum length of a `@repr(c)` fixed-size scalar array `[T; N]`.
+pub const MAX_FIXED_ARRAY_LEN: usize = 64;
+
+/// Canonical schema struct name for a fixed-size scalar array `[T; N]`
+/// (where `elem` is `"Int"`, `"Float"`, or `"Bool"` and `1 <= len <= 64`).
+pub fn fixed_array_struct_name(elem: &str, len: usize) -> String {
+    format!("_qi_arr_{elem}_{len}")
+}
+
+/// Decodes a canonical fixed-size array struct name (`_qi_arr_<Elem>_<N>`)
+/// back into `Some((elem, len))`, or `None` for ordinary user structs.
+pub fn decode_fixed_array_struct_name(raw: &str) -> Option<(&'static str, usize)> {
+    let rest = raw.strip_prefix("_qi_arr_")?;
+    let (elem, len_str) = rest.split_once('_')?;
+    let elem_static = match elem {
+        "Int" => "Int",
+        "Float" => "Float",
+        "Bool" => "Bool",
+        _ => return None,
+    };
+    let len = len_str.parse::<usize>().ok()?;
+    if (1..=MAX_FIXED_ARRAY_LEN).contains(&len) {
+        Some((elem_static, len))
+    } else {
+        None
+    }
+}
+
 /// Decodes a [`schema_type_name`] key back into `(Some(module), type_name)`.
 /// Returns `(None, raw)` for flat or non-module-encoded names.
 pub fn decode_schema_type_name(raw: &str) -> (Option<String>, String) {

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_snapshot": "2713c4e2370715ad12466a8353c55a77847adc980db0673a143b5321f36dd4c9",
-  "source_scope": "Exact current shared manifests, lockfile and crate inputs for bytecode v16 + lyi_bytecode O(N) deterministic lowering + lyi_vm VM-1/VM-2 zero-clone Struct/Enum/List fast paths (zero-unsafe #![forbid(unsafe_code)], compact 8-byte bytecode stream, register-batched cooperative accounting, O(1) lazy HashDoS-resistant Map key index, structured runtime backtraces, fast ASCII case/trim, cached Thompson NFA regex, strict RFC 8259 JSON query, URL/SSRF + v15 text/base64url + v14 crypto/bitwise).",
+  "source_snapshot": "70832d17b060d77f49581f6925ac96e18b44db3a836043a10e3dcb3aff66d78f",
+  "source_scope": "Exact current shared manifests, lockfile and crate inputs for bytecode v16 + lyi_stdlib Byte-Class Compressed DFA Aho-Corasick (modes 10..=17, TLS cached, zero-unsafe) + lyi_bytecode O(N) deterministic lowering + lyi_vm VM-1/VM-2 zero-clone Struct/Enum/List fast paths (zero-unsafe #![forbid(unsafe_code)], compact 8-byte bytecode stream, register-batched cooperative accounting, O(1) lazy HashDoS-resistant Map key index, structured runtime backtraces, fast ASCII case/trim, cached Thompson NFA regex, strict RFC 8259 JSON query, URL/SSRF + v15 text/base64url + v14 crypto/bitwise).",
   "files": [
     {
       "path": "Cargo.lock",
@@ -194,6 +194,11 @@
       "sha256": "af18d8a257758c1a89cafada5fb9d926b7393c22cc6c58997ce31fff32cdf02a"
     },
     {
+      "path": "crates/lyi_stdlib/src/aho_corasick.rs",
+      "bytes": 19021,
+      "sha256": "990f0111cca498cc4285ab8389044fe2c4958757cfc9ad22c102a75172811247"
+    },
+    {
       "path": "crates/lyi_stdlib/src/crypto.rs",
       "bytes": 13510,
       "sha256": "feb55dd572fd2c4c46a2157ba453dbb8205754986f55d1aede28392f3e7050a2"
@@ -210,8 +215,8 @@
     },
     {
       "path": "crates/lyi_stdlib/src/fast_pattern.rs",
-      "bytes": 37463,
-      "sha256": "4ec0c52e9f7f61412212606b63fc6a7ae92616c2bc8571b91ecc41364c3fc877"
+      "bytes": 43755,
+      "sha256": "477db1cf51b35353b637d2515cb2c7e1637309ede13ec7ba105e9bf830ed0b4b"
     },
     {
       "path": "crates/lyi_stdlib/src/fast_text_codec.rs",
@@ -225,8 +230,8 @@
     },
     {
       "path": "crates/lyi_stdlib/src/lib.rs",
-      "bytes": 12208,
-      "sha256": "2160b45ca239358a3f93c455a3c0d949b69121403986d319cfc5db3b493f9973"
+      "bytes": 12364,
+      "sha256": "70aee9dfc1b67ad234ee6ffe099fdfc97d119166d36e3109557984046e33cb7f"
     },
     {
       "path": "crates/lyi_vm/Cargo.toml",

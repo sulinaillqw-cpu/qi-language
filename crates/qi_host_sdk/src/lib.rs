@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 //! Checked Qi embedding and explicitly invoked host services.
+pub mod algorithm;
 pub mod capability;
+pub mod decision_table;
 pub mod governance;
 pub mod jin_bridge;
 pub mod limits;
+pub mod node_vault;
 pub mod pod;
 pub mod program;
 pub mod schema_json;
@@ -12,15 +15,26 @@ pub mod stdlib;
 pub mod values;
 pub mod wire;
 
+pub use algorithm::{
+    AdaptiveGuardChain, FastGuardVerdict, GuardChainMetrics, GuardVerdict, PredicateGuard,
+    TextLiteralGuard,
+};
 pub use capability::{
     CapabilityBudget, CapabilityDescriptor, CapabilityError, CapabilityGateway, CapabilityHandler,
     CapabilityTranscript, CapabilityTranscriptEntry, CapabilityUsage,
+};
+pub use decision_table::{
+    CompiledDecisionTree, DecisionRule, DecisionTableCompiler, FeatureRange, SecurityDecisionPod,
+    SecurityVerdict, TableAuditFinding, TableAuditReport,
 };
 pub use jin_bridge::{
     BinaryTranscript, BinaryTranscriptEntry, JinBinaryBridge, JinBridge, JinKernelAbiVersion,
     JinKernelInvoker, JinKernelResult, JinKernelSpec,
 };
 pub use limits::{Measured, OperationLimits, OperationUsage, Stage};
+pub use node_vault::{
+    NodeVault, NodeVaultConfig, NodeVaultMetrics, QiNodeVault, ResidentQiNode, VaultRegime,
+};
 pub use lyi_hir::Type;
 pub use lyi_vm::{CancellationToken, CheckedValue, ValueContext, ValueError};
 pub use pod::{

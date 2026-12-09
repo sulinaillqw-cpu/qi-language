@@ -210,7 +210,7 @@ def verify_wheel_standalone(whl_path: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default="1.5.0")
+    parser.add_argument("--version", default="1.6.0")
     parser.add_argument("--target", default=detect_target(), choices=sorted(TARGET_MAP))
     parser.add_argument("--package-sdks", action="store_true", help="Also build self-contained Python .whl and Node .tgz")
     parser.add_argument("--verify-wheel", action="store_true", help="Verify generated Python wheel in an isolated temp dir")

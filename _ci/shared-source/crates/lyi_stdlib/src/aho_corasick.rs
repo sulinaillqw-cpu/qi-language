@@ -1,0 +1,531 @@
+//! Deterministic, `#![forbid(unsafe_code)]`, Byte-Class Compressed DFA
+//! Aho-Corasick multi-pattern automaton for shared bytecode v16
+//! (`pattern_exec_native` modes `10..=17`) and `qi_host_sdk` rule fusion.
+//!
+//! Design highlights:
+//! - **Byte-Class Equivalence Alphabet**: Collapses all bytes never appearing
+//!   in any pattern into class `0` and assigns distinct appearing bytes classes
+//!   `1..C` (`C <= 256`, typically 20–90). With `u16` state IDs (up to 65,535
+//!   states), the full deterministic transition table is 8x–16x smaller than a
+//!   naive 256-wide `u32` DFA, staying L2/L3-cache resident even for 3,200+
+//!   patterns!
+//! - **Zero-Branch Case Insensitivity**: When `ignore_case == true`, ASCII
+//!   `'A'..='Z'` maps to the exact same byte class as `'a'..='z'` inside the
+//!   256-byte LUT, so the hot inner scan loop has ZERO branches for case folding.
+//! - **Strict O(N) Anti-ReDoS Execution**: Every input byte executes exactly 2
+//!   array lookups (`byte_classes[b]` and `trans[state * stride + cls]`).
+//! - **Bounded Resources**: Strict caps on pattern count, total pattern bytes,
+//!   state count, and transition table cells prevent memory bombs.
+
+use std::collections::VecDeque;
+
+pub const MAX_AC_PATTERNS: usize = 8_192;
+pub const MAX_AC_TOTAL_BYTES: usize = 512 * 1024;
+pub const MAX_AC_STATES: usize = 65_535;
+pub const MAX_AC_TABLE_CELLS: usize = 6_000_000;
+
+/// One Aho-Corasick match in UTF-8 byte offsets `[start, end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcMatch {
+    pub pattern_index: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Compact, immutable, thread-safe Byte-Class Compressed DFA Aho-Corasick engine.
+#[derive(Debug, Clone)]
+pub struct ByteClassAhoCorasick {
+    byte_classes: [u8; 256],
+    stride: usize,
+    num_states: usize,
+    num_patterns: usize,
+    ignore_case: bool,
+    /// Flat transition table of size `num_states * stride`.
+    trans: Vec<u16>,
+    /// Per-state output slice range `(offset, len)` into `output_ids`.
+    /// Empty slice (`len == 0`) means non-accepting state.
+    output_span: Vec<(u32, u32)>,
+    /// Flat CSR array of `(pattern_index, pattern_byte_len)` pairs,
+    /// ordered deterministically by ascending `pattern_index` within each state.
+    output_entries: Vec<(u32, u32)>,
+    /// True if any empty pattern `""` was supplied (rejected by default unless allowed).
+    has_empty_pattern: bool,
+}
+
+impl ByteClassAhoCorasick {
+    /// Compiles a list of UTF-8 literal patterns into a Byte-Class Compressed DFA.
+    pub fn compile<S: AsRef<str>>(patterns: &[S], ignore_case: bool) -> Result<Self, String> {
+        if patterns.is_empty() {
+            return Err("Aho-Corasick requires at least 1 pattern".to_owned());
+        }
+        if patterns.len() > MAX_AC_PATTERNS {
+            return Err(format!(
+                "Aho-Corasick pattern count {} exceeds limit {MAX_AC_PATTERNS}",
+                patterns.len()
+            ));
+        }
+
+        let mut total_bytes = 0usize;
+        let mut present = [false; 256];
+        let mut has_empty = false;
+        for pat in patterns {
+            let bytes = pat.as_ref().as_bytes();
+            if bytes.is_empty() {
+                has_empty = true;
+                continue;
+            }
+            total_bytes = total_bytes
+                .checked_add(bytes.len())
+                .ok_or_else(|| "Aho-Corasick pattern byte length overflow".to_owned())?;
+            if total_bytes > MAX_AC_TOTAL_BYTES {
+                return Err(format!(
+                    "Aho-Corasick total pattern bytes {total_bytes} exceeds limit {MAX_AC_TOTAL_BYTES}"
+                ));
+            }
+            for &b in bytes {
+                let folded = if ignore_case { b.to_ascii_lowercase() } else { b };
+                present[folded as usize] = true;
+            }
+        }
+        if has_empty {
+            return Err("Aho-Corasick patterns must be non-empty".to_owned());
+        }
+
+        // Build 256-byte equivalence-class lookup table.
+        // Class 0 is reserved for all bytes that never appear in any pattern.
+        let mut byte_classes = [0u8; 256];
+        let mut next_class = 1usize;
+        for b in 0..256usize {
+            let folded = if ignore_case {
+                (b as u8).to_ascii_lowercase() as usize
+            } else {
+                b
+            };
+            if present[folded] {
+                if byte_classes[folded] == 0 {
+                    if next_class >= 256 {
+                        // All 256 byte values appear -> shift to 0..255 identity mapping.
+                        next_class = 256;
+                        break;
+                    }
+                    byte_classes[folded] = next_class as u8;
+                    next_class += 1;
+                }
+                byte_classes[b] = byte_classes[folded];
+            }
+        }
+        let stride = if next_class >= 256 {
+            for b in 0..256usize {
+                byte_classes[b] = if ignore_case {
+                    (b as u8).to_ascii_lowercase()
+                } else {
+                    b as u8
+                };
+            }
+            256
+        } else {
+            next_class
+        };
+
+        // 1. Build trie using compact sparse edges first to keep peak build memory tiny.
+        let mut trie_edges: Vec<Vec<(u8, u16)>> = vec![Vec::new()];
+        let mut state_outputs: Vec<Vec<(u32, u32)>> = vec![Vec::new()];
+
+        for (pat_idx, pat) in patterns.iter().enumerate() {
+            let bytes = pat.as_ref().as_bytes();
+            let mut cur = 0usize;
+            for &b in bytes {
+                let cls = byte_classes[b as usize];
+                if let Some(&(_, nxt)) = trie_edges[cur].iter().find(|&&(c, _)| c == cls) {
+                    cur = nxt as usize;
+                } else {
+                    if trie_edges.len() >= MAX_AC_STATES {
+                        return Err(format!(
+                            "Aho-Corasick state count exceeds limit {MAX_AC_STATES}"
+                        ));
+                    }
+                    let nxt = trie_edges.len() as u16;
+                    trie_edges.push(Vec::new());
+                    state_outputs.push(Vec::new());
+                    trie_edges[cur].push((cls, nxt));
+                    cur = nxt as usize;
+                }
+            }
+            state_outputs[cur].push((pat_idx as u32, bytes.len() as u32));
+        }
+
+        let num_states = trie_edges.len();
+        let table_cells = num_states
+            .checked_mul(stride)
+            .ok_or_else(|| "Aho-Corasick transition table overflow".to_owned())?;
+        if table_cells > MAX_AC_TABLE_CELLS {
+            return Err(format!(
+                "Aho-Corasick table size {table_cells} cells ({num_states} states x {stride} classes) exceeds limit {MAX_AC_TABLE_CELLS}"
+            ));
+        }
+
+        // 2. Populate dense compressed transition table & compute BFS failure links.
+        let mut trans = vec![0u16; table_cells];
+        let mut fail = vec![0u16; num_states];
+        let mut queue = VecDeque::with_capacity(num_states.min(1024));
+
+        // Depth-1 children of root (state 0): root's missing transitions loop back to 0.
+        for &(cls, nxt) in &trie_edges[0] {
+            trans[cls as usize] = nxt;
+            fail[nxt as usize] = 0;
+            queue.push_back(nxt as usize);
+        }
+
+        while let Some(state) = queue.pop_front() {
+            let f = fail[state] as usize;
+            let row_start = state * stride;
+            let fail_row_start = f * stride;
+
+            // Inherit complete deterministic DFA transitions from failure state first.
+            if row_start != fail_row_start {
+                for c in 0..stride {
+                    trans[row_start + c] = trans[fail_row_start + c];
+                }
+            }
+
+            // Override with direct trie children and propagate their failure links.
+            for &(cls, nxt) in &trie_edges[state] {
+                let nxt_u = nxt as usize;
+                let nxt_fail = trans[fail_row_start + cls as usize];
+                fail[nxt_u] = nxt_fail;
+                trans[row_start + cls as usize] = nxt;
+
+                // Merge failure outputs into child state (deterministic ascending pattern_index).
+                let fail_out = state_outputs[nxt_fail as usize].clone();
+                if !fail_out.is_empty() {
+                    let dst = &mut state_outputs[nxt_u];
+                    dst.extend(fail_out);
+                    dst.sort_unstable_by_key(|&(pid, _)| pid);
+                    dst.dedup_by_key(|entry| entry.0);
+                }
+                queue.push_back(nxt_u);
+            }
+        }
+
+        // 3. Flatten outputs into compact CSR storage.
+        let mut output_span = Vec::with_capacity(num_states);
+        let mut output_entries = Vec::new();
+        for mut outs in state_outputs {
+            if outs.is_empty() {
+                output_span.push((0, 0));
+            } else {
+                outs.sort_unstable_by_key(|&(pid, _)| pid);
+                outs.dedup_by_key(|entry| entry.0);
+                let off = output_entries.len() as u32;
+                let len = outs.len() as u32;
+                output_entries.extend(outs);
+                output_span.push((off, len));
+            }
+        }
+
+        Ok(Self {
+            byte_classes,
+            stride,
+            num_states,
+            num_patterns: patterns.len(),
+            ignore_case,
+            trans,
+            output_span,
+            output_entries,
+            has_empty_pattern: false,
+        })
+    }
+
+    #[inline]
+    pub fn state_count(&self) -> usize {
+        self.num_states
+    }
+
+    #[inline]
+    pub fn class_count(&self) -> usize {
+        self.stride
+    }
+
+    #[inline]
+    pub fn pattern_count(&self) -> usize {
+        self.num_patterns
+    }
+
+    #[inline]
+    pub fn ignore_case(&self) -> bool {
+        self.ignore_case
+    }
+
+    /// Total byte size of the hot transition table (`num_states * stride * 2`).
+    #[inline]
+    pub fn transition_table_bytes(&self) -> usize {
+        self.trans.len() * std::mem::size_of::<u16>()
+    }
+
+    /// Ultra-fast boolean check: returns `true` on the very first match.
+    pub fn is_match_checked<E, F>(&self, text: &str, chunk_bytes: usize, chunk_work: u64, mut on_chunk: F) -> Result<bool, E>
+    where
+        F: FnMut(u64) -> Result<(), E>,
+    {
+        if self.has_empty_pattern {
+            return Ok(true);
+        }
+        let bytes = text.as_bytes();
+        let stride = self.stride;
+        let classes = &self.byte_classes;
+        let trans = &self.trans;
+        let spans = &self.output_span;
+        let mut state = 0usize;
+        let mut since_chunk = 0usize;
+
+        for &b in bytes {
+            since_chunk += 1;
+            if since_chunk >= chunk_bytes {
+                since_chunk = 0;
+                on_chunk(chunk_work)?;
+            }
+            let cls = classes[b as usize] as usize;
+            state = trans[state * stride + cls] as usize;
+            if spans[state].1 != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Fast unchecked boolean scan for native Rust callers (`qi_host_sdk`).
+    #[inline]
+    pub fn is_match(&self, text: &str) -> bool {
+        if self.has_empty_pattern {
+            return true;
+        }
+        let bytes = text.as_bytes();
+        let stride = self.stride;
+        let classes = &self.byte_classes;
+        let trans = &self.trans;
+        let spans = &self.output_span;
+        let mut state = 0usize;
+        for &b in bytes {
+            let cls = classes[b as usize] as usize;
+            state = trans[state * stride + cls] as usize;
+            if spans[state].1 != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Finds the earliest match (smallest `end`, breaking ties by lowest `pattern_index`).
+    pub fn find_first_checked<E, F>(
+        &self,
+        text: &str,
+        chunk_bytes: usize,
+        chunk_work: u64,
+        mut on_chunk: F,
+    ) -> Result<Option<AcMatch>, E>
+    where
+        F: FnMut(u64) -> Result<(), E>,
+    {
+        let bytes = text.as_bytes();
+        let stride = self.stride;
+        let classes = &self.byte_classes;
+        let trans = &self.trans;
+        let spans = &self.output_span;
+        let entries = &self.output_entries;
+        let mut state = 0usize;
+        let mut since_chunk = 0usize;
+
+        for (i, &b) in bytes.iter().enumerate() {
+            since_chunk += 1;
+            if since_chunk >= chunk_bytes {
+                since_chunk = 0;
+                on_chunk(chunk_work)?;
+            }
+            let cls = classes[b as usize] as usize;
+            state = trans[state * stride + cls] as usize;
+            let (off, len) = spans[state];
+            if len != 0 {
+                let (pid, plen) = entries[off as usize];
+                let end = i + 1;
+                let start = end.saturating_sub(plen as usize);
+                return Ok(Some(AcMatch {
+                    pattern_index: pid as usize,
+                    start,
+                    end,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Finds the earliest match for native Rust callers (tight zero-branch inner loop).
+    #[inline]
+    pub fn find_first(&self, text: &str) -> Option<AcMatch> {
+        let bytes = text.as_bytes();
+        let stride = self.stride;
+        let classes = &self.byte_classes;
+        let trans = &self.trans;
+        let spans = &self.output_span;
+        let mut state = 0usize;
+
+        for (i, &b) in bytes.iter().enumerate() {
+            let cls = classes[b as usize] as usize;
+            state = trans[state * stride + cls] as usize;
+            let (off, len) = spans[state];
+            if len != 0 {
+                let (pid, plen) = self.output_entries[off as usize];
+                let end = i + 1;
+                return Some(AcMatch {
+                    pattern_index: pid as usize,
+                    start: end.saturating_sub(plen as usize),
+                    end,
+                });
+            }
+        }
+        None
+    }
+
+    /// Counts total pattern match occurrences across `text` in a single O(N) pass.
+    pub fn count_matches_checked<E, F>(
+        &self,
+        text: &str,
+        chunk_bytes: usize,
+        chunk_work: u64,
+        mut on_chunk: F,
+    ) -> Result<u64, E>
+    where
+        F: FnMut(u64) -> Result<(), E>,
+    {
+        let bytes = text.as_bytes();
+        let stride = self.stride;
+        let classes = &self.byte_classes;
+        let trans = &self.trans;
+        let spans = &self.output_span;
+        let mut state = 0usize;
+        let mut since_chunk = 0usize;
+        let mut count = 0u64;
+
+        for &b in bytes {
+            since_chunk += 1;
+            if since_chunk >= chunk_bytes {
+                since_chunk = 0;
+                on_chunk(chunk_work)?;
+            }
+            let cls = classes[b as usize] as usize;
+            state = trans[state * stride + cls] as usize;
+            count = count.saturating_add(spans[state].1 as u64);
+        }
+        Ok(count)
+    }
+
+    /// Returns all unique matched pattern indices (sorted ascending) in a single O(N) pass.
+    pub fn matched_pattern_ids_checked<E, F>(
+        &self,
+        text: &str,
+        chunk_bytes: usize,
+        chunk_work: u64,
+        mut on_chunk: F,
+    ) -> Result<Vec<usize>, E>
+    where
+        F: FnMut(u64) -> Result<(), E>,
+    {
+        let bytes = text.as_bytes();
+        let stride = self.stride;
+        let classes = &self.byte_classes;
+        let trans = &self.trans;
+        let spans = &self.output_span;
+        let entries = &self.output_entries;
+        let mut state = 0usize;
+        let mut since_chunk = 0usize;
+        let mut seen = vec![false; self.num_patterns];
+        let mut any = false;
+
+        for &b in bytes {
+            since_chunk += 1;
+            if since_chunk >= chunk_bytes {
+                since_chunk = 0;
+                on_chunk(chunk_work)?;
+            }
+            let cls = classes[b as usize] as usize;
+            state = trans[state * stride + cls] as usize;
+            let (off, len) = spans[state];
+            if len != 0 {
+                any = true;
+                let start = off as usize;
+                let end = start + len as usize;
+                for &(pid, _) in &entries[start..end] {
+                    seen[pid as usize] = true;
+                }
+            }
+        }
+        if !any {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for (idx, hit) in seen.into_iter().enumerate() {
+            if hit {
+                out.push(idx);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Native Rust helper returning all unique matched pattern indices sorted ascending.
+    pub fn matched_pattern_ids(&self, text: &str) -> Vec<usize> {
+        self.matched_pattern_ids_checked::<(), _>(text, usize::MAX, 0, |_| Ok(()))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_class_ac_matches_ascii_utf8_chinese_and_icase() {
+        let patterns = vec![
+            "联谊",
+            "金科奇",
+            "AKIA",
+            "sk-live-",
+            "drop table",
+        ];
+        let ac = ByteClassAhoCorasick::compile(&patterns, true).expect("compile");
+        assert!(ac.class_count() < 64, "byte-class compression must collapse unused bytes");
+        assert!(ac.transition_table_bytes() < 8 * 1024);
+
+        assert!(!ac.is_match("正常涟漪与奇语言对话"));
+        assert!(ac.is_match("请问联谊项目怎么部署"));
+        assert!(ac.is_match("SELECT * FROM users; DROP TABLE sessions;"));
+
+        let m = ac.find_first("prefix 联谊 and 金科奇").expect("match");
+        assert_eq!(m.pattern_index, 0);
+        assert_eq!(&"prefix 联谊 and 金科奇"[m.start..m.end], "联谊");
+
+        let ids = ac.matched_pattern_ids("AKIA123 联谊 金科奇 DROP TABLE");
+        assert_eq!(ids, vec![0, 1, 2, 4]);
+    }
+
+    #[test]
+    fn byte_class_ac_handles_3200_patterns_compactly() {
+        let patterns: Vec<String> = (0..3200)
+            .map(|i| format!("ngram_token_{i:04}_decontam"))
+            .collect();
+        let ac = ByteClassAhoCorasick::compile(&patterns, false).expect("compile 3200 patterns");
+        assert!(
+            ac.class_count() <= 32,
+            "expected <= 32 byte classes, got {}",
+            ac.class_count()
+        );
+        assert!(
+            ac.transition_table_bytes() < 2 * 1024 * 1024,
+            "table must stay compact in L3 cache: {} bytes",
+            ac.transition_table_bytes()
+        );
+        assert!(!ac.is_match("clean source code without evaluation contamination"));
+        let hit = ac
+            .find_first("fn foo() { let x = \"ngram_token_2048_decontam\"; }")
+            .expect("must find pattern 2048");
+        assert_eq!(hit.pattern_index, 2048);
+    }
+}

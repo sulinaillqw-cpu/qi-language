@@ -9,6 +9,7 @@ enum RoundingMode {
 }
 
 /// Exact base-10 fixed-scale decimal (`mantissa * 10^-scale`, scale 0..=12, checked overflow).
+@repr(c, size = 16)
 struct Decimal {
     mantissa: Int
     scale: Int

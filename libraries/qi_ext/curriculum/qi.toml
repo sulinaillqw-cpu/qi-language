@@ -1,0 +1,6 @@
+[project]
+name = "qi_ext_curriculum"
+version = "1.6.0"
+
+[dependencies]
+qi_std = { path = "../../qi_std" }

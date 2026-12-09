@@ -5,15 +5,19 @@
 //! multi-tenant rule registries remain in `#![forbid(unsafe_code)]` crates.
 
 use std::{
+    cell::RefCell,
+    fs,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
     time::{Duration, Instant},
 };
 
+use lyi_hir::FiniteFloat;
+use lyi_vm::{CheckedRuntimeErrorKind, CheckedValue, ValueContext};
 use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
     encode_bin_error_frame,
@@ -21,19 +25,24 @@ use qi_host_sdk::{
         format_host_error_json, format_invocation_success_json, sign_rule_envelope,
         AutoRollbackPolicy, MultiTenantRuleRegistry, ShadowConfig, SignedRuleEnvelope,
     },
+    jin_bridge::{BinaryTranscript, BinaryTranscriptEntry},
+    node_vault::{NodeVaultConfig, QiNodeVault},
     schema_json::describe_type,
     services::ServiceLimits,
     BoundFunction, CancellationToken, HostError, HostErrorKind, OperationLimits, Program,
     StdAttachmentMode, QI_BIN_ERR_CANCELLED, QI_BIN_ERR_INVALID_HANDLE, QI_BIN_ERR_LIMIT_EXCEEDED,
     QI_BIN_ERR_RUNTIME, QI_BIN_ERR_WIRE_FORMAT, QI_POD_ERR_CANCELLED, QI_POD_ERR_INVALID_HANDLE,
-    QI_POD_ERR_LAYOUT_MISMATCH, QI_POD_ERR_LIMIT_EXCEEDED, QI_POD_ERR_RUNTIME, QI_POD_OK,
+    QI_POD_ERR_INVALID_VALUE, QI_POD_ERR_LAYOUT_MISMATCH, QI_POD_ERR_LIMIT_EXCEEDED,
+    QI_POD_ERR_RUNTIME, QI_POD_OK,
 };
+use qi_jit::{AotScalarType, LoadedAotModule};
 use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const ABI_VERSION: u32 = 1;
 const MAX_REQUEST_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -105,15 +114,13 @@ impl<T> Default for HandleShard<T> {
     }
 }
 
-/// 64-shard cache-line-padded concurrent handle table.
-///
-/// Read lookups (`get`) acquire only a shared read lock on a single shard,
-/// eliminating global mutex contention across 16–384+ server cores while
-/// preserving exact generation-checked stale-handle rejection.
+/// 64-shard cache-line-padded concurrent handle table with epoch-validated
+/// thread-local zero-`Arc` borrow caching for hot function/registry handles.
 struct HandleTable<T> {
     shards: Box<[HandleShard<T>; HANDLE_SHARDS]>,
     next_shard: AtomicUsize,
     live: AtomicU64,
+    remove_epoch: AtomicU64,
 }
 
 impl<T> Default for HandleTable<T> {
@@ -122,6 +129,7 @@ impl<T> Default for HandleTable<T> {
             shards: Box::new(std::array::from_fn(|_| HandleShard::default())),
             next_shard: AtomicUsize::new(0),
             live: AtomicU64::new(0),
+            remove_epoch: AtomicU64::new(1),
         }
     }
 }
@@ -179,6 +187,7 @@ impl<T> HandleTable<T> {
             slot.generation += 1;
         }
         drop(slots);
+        self.remove_epoch.fetch_add(1, Ordering::Release);
         self.live.fetch_sub(1, Ordering::Release);
         drop(removed);
         Ok(())
@@ -187,6 +196,128 @@ impl<T> HandleTable<T> {
     fn live_count(&self) -> u64 {
         self.live.load(Ordering::Acquire)
     }
+
+    #[inline]
+    fn epoch(&self) -> u64 {
+        self.remove_epoch.load(Ordering::Acquire)
+    }
+}
+
+const HANDLE_TLS_SLOTS: usize = 4;
+
+struct HandleTlsCache<T> {
+    epoch: u64,
+    slots: [(i64, Option<Arc<T>>); HANDLE_TLS_SLOTS],
+    next_victim: usize,
+}
+
+impl<T> Default for HandleTlsCache<T> {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            slots: std::array::from_fn(|_| (0, None)),
+            next_victim: 0,
+        }
+    }
+}
+
+thread_local! {
+    static TLS_FUNCTIONS: RefCell<HandleTlsCache<BoundFunctionEntry>> =
+        RefCell::new(HandleTlsCache::default());
+    static TLS_REGISTRIES: RefCell<HandleTlsCache<MultiTenantRuleRegistry>> =
+        RefCell::new(HandleTlsCache::default());
+    static TLS_VAULTS: RefCell<HandleTlsCache<QiNodeVault>> =
+        RefCell::new(HandleTlsCache::default());
+}
+
+fn with_cached_handle<T: 'static, R>(
+    table: &HandleTable<T>,
+    tls_key: &'static std::thread::LocalKey<RefCell<HandleTlsCache<T>>>,
+    handle: i64,
+    f: impl FnOnce(&T) -> R,
+) -> Result<R, String> {
+    let cur_epoch = table.epoch();
+    let mut f_opt = Some(f);
+
+    enum Probe<R> {
+        Hit(R),
+        Miss { stale: bool },
+    }
+
+    let probe = tls_key.try_with(|tls| {
+        if let Ok(cache) = tls.try_borrow() {
+            if cache.epoch != cur_epoch {
+                return Probe::Miss { stale: true };
+            }
+            for (h, opt) in &cache.slots {
+                if *h == handle {
+                    if let Some(ref arc) = opt {
+                        let func = f_opt.take().expect("closure once");
+                        return Probe::Hit(func(arc));
+                    }
+                }
+            }
+        }
+        Probe::Miss { stale: false }
+    });
+
+    match probe {
+        Ok(Probe::Hit(res)) => return Ok(res),
+        Ok(Probe::Miss { stale: true }) => {
+            let _ = tls_key.try_with(|tls| {
+                if let Ok(mut cache) = tls.try_borrow_mut() {
+                    if cache.epoch != cur_epoch {
+                        for slot in &mut cache.slots {
+                            slot.0 = 0;
+                            slot.1 = None;
+                        }
+                        cache.epoch = cur_epoch;
+                    }
+                }
+            });
+        }
+        _ => {}
+    }
+
+    let arc = table.get(handle)?;
+    let fill_epoch = table.epoch();
+    let _ = tls_key.try_with(|tls| {
+        if let Ok(mut cache) = tls.try_borrow_mut() {
+            if cache.epoch != fill_epoch {
+                for slot in &mut cache.slots {
+                    slot.0 = 0;
+                    slot.1 = None;
+                }
+                cache.epoch = fill_epoch;
+            }
+            let idx = cache
+                .slots
+                .iter()
+                .position(|(_, opt)| opt.is_none())
+                .unwrap_or_else(|| {
+                    let v = cache.next_victim;
+                    cache.next_victim = (v + 1) % HANDLE_TLS_SLOTS;
+                    v
+                });
+            cache.slots[idx] = (handle, Some(Arc::clone(&arc)));
+        }
+    });
+    let func = f_opt.take().expect("closure once");
+    Ok(func(&arc))
+}
+
+fn clear_tls_handle_cache<T: 'static>(
+    tls_key: &'static std::thread::LocalKey<RefCell<HandleTlsCache<T>>>,
+) {
+    let _ = tls_key.try_with(|tls| {
+        if let Ok(mut cache) = tls.try_borrow_mut() {
+            cache.epoch = 0;
+            for slot in &mut cache.slots {
+                slot.0 = 0;
+                slot.1 = None;
+            }
+        }
+    });
 }
 
 fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -214,12 +345,27 @@ struct BoundFunctionEntry {
     bound: BoundFunction,
 }
 
+enum TranscriptSessionInner {
+    Recording(Vec<BinaryTranscriptEntry>),
+    Replaying {
+        entries: Vec<BinaryTranscriptEntry>,
+        cursor: usize,
+    },
+}
+
+struct TranscriptSession {
+    inner: Mutex<TranscriptSessionInner>,
+}
+
 #[derive(Default)]
 struct RuntimeState {
     programs: HandleTable<Program>,
     functions: HandleTable<BoundFunctionEntry>,
     cancels: HandleTable<CancellationToken>,
     registries: HandleTable<MultiTenantRuleRegistry>,
+    aot_modules: HandleTable<LoadedAotModule>,
+    transcripts: HandleTable<TranscriptSession>,
+    vaults: HandleTable<QiNodeVault>,
 }
 
 static STATE: OnceLock<RuntimeState> = OnceLock::new();
@@ -603,7 +749,9 @@ pub mod api {
         state().programs.remove(handle)
     }
     pub fn function_free(handle: i64) -> Result<(), String> {
-        state().functions.remove(handle)
+        let res = state().functions.remove(handle);
+        clear_tls_handle_cache(&TLS_FUNCTIONS);
+        res
     }
     pub fn registry_create() -> Result<i64, String> {
         state()
@@ -611,7 +759,9 @@ pub mod api {
             .insert(Arc::new(MultiTenantRuleRegistry::new()))
     }
     pub fn registry_free(handle: i64) -> Result<(), String> {
-        state().registries.remove(handle)
+        let res = state().registries.remove(handle);
+        clear_tls_handle_cache(&TLS_REGISTRIES);
+        res
     }
 
     pub fn registry_deploy(reg_handle: i64, req_bytes: &[u8]) -> Value {
@@ -950,6 +1100,9 @@ pub mod api {
             + st.functions.live_count()
             + st.cancels.live_count()
             + st.registries.live_count()
+            + st.aot_modules.live_count()
+            + st.transcripts.live_count()
+            + st.vaults.live_count()
     }
 
     fn map_host_error_to_pod_status(err: &HostError) -> i32 {
@@ -1010,16 +1163,16 @@ pub mod api {
         timeout_ms: u64,
         cancel_handle: i64,
     ) -> Result<usize, i32> {
-        let entry = state()
-            .functions
-            .get(fn_handle)
-            .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
         let limits = build_pod_limits(max_instructions, timeout_ms, cancel_handle)?;
-        let inv = entry
-            .program
-            .invoke_pod(&entry.bound, in_bytes, out_buf, &limits)
-            .map_err(|e| map_host_error_to_pod_status(&e))?;
-        Ok(inv.bytes_written)
+        let res = with_cached_handle(&state().functions, &TLS_FUNCTIONS, fn_handle, |entry| {
+            entry
+                .program
+                .invoke_pod(&entry.bound, in_bytes, out_buf, &limits)
+                .map(|inv| inv.bytes_written)
+                .map_err(|e| map_host_error_to_pod_status(&e))
+        })
+        .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+        res
     }
 
     pub fn registry_invoke_pod(
@@ -1032,16 +1185,19 @@ pub mod api {
         timeout_ms: u64,
         cancel_handle: i64,
     ) -> Result<usize, i32> {
-        let registry = state()
-            .registries
-            .get(registry_handle)
-            .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
         let limits = build_pod_limits(max_instructions, timeout_ms, cancel_handle)?;
-        match registry.invoke_pod(tenant, fn_name, in_bytes, out_buf, &limits) {
-            Ok(Ok(inv)) => Ok(inv.bytes_written),
-            Ok(Err(host_err)) => Err(map_host_error_to_pod_status(&host_err)),
-            Err(_) => Err(QI_POD_ERR_INVALID_HANDLE),
-        }
+        let res = with_cached_handle(
+            &state().registries,
+            &TLS_REGISTRIES,
+            registry_handle,
+            |registry| match registry.invoke_pod(tenant, fn_name, in_bytes, out_buf, &limits) {
+                Ok(Ok(inv)) => Ok(inv.bytes_written),
+                Ok(Err(host_err)) => Err(map_host_error_to_pod_status(&host_err)),
+                Err(_) => Err(QI_POD_ERR_INVALID_HANDLE),
+            },
+        )
+        .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+        res
     }
 
     fn map_host_error_to_bin_status(err: &HostError) -> u8 {
@@ -1063,10 +1219,6 @@ pub mod api {
         timeout_ms: u64,
         cancel_handle: i64,
     ) -> Vec<u8> {
-        let entry = match state().functions.get(fn_handle) {
-            Ok(e) => e,
-            Err(msg) => return encode_bin_error_frame(QI_BIN_ERR_INVALID_HANDLE, "InvalidFunctionHandle", &msg),
-        };
         let limits = match build_pod_limits(max_instructions, timeout_ms, cancel_handle) {
             Ok(l) => l,
             Err(code) => {
@@ -1078,14 +1230,19 @@ pub mod api {
                 return encode_bin_error_frame(status, "InvalidLimits", "invalid cancel handle or timeout");
             }
         };
-        match entry.program.invoke_bin(&entry.bound, args_bin, &limits) {
-            Ok(inv) => inv.value,
-            Err(err) => {
-                let status = map_host_error_to_bin_status(&err);
-                let code = err.code();
-                let msg = err.describe(Some(entry.program.source_map()));
-                encode_bin_error_frame(status, &code, &msg)
+        match with_cached_handle(&state().functions, &TLS_FUNCTIONS, fn_handle, |entry| {
+            match entry.program.invoke_bin(&entry.bound, args_bin, &limits) {
+                Ok(inv) => inv.value,
+                Err(err) => {
+                    let status = map_host_error_to_bin_status(&err);
+                    let code = err.code();
+                    let msg = err.describe(Some(entry.program.source_map()));
+                    encode_bin_error_frame(status, &code, &msg)
+                }
             }
+        }) {
+            Ok(frame) => frame,
+            Err(msg) => encode_bin_error_frame(QI_BIN_ERR_INVALID_HANDLE, "InvalidFunctionHandle", &msg),
         }
     }
 
@@ -1098,10 +1255,6 @@ pub mod api {
         timeout_ms: u64,
         cancel_handle: i64,
     ) -> Vec<u8> {
-        let registry = match state().registries.get(registry_handle) {
-            Ok(r) => r,
-            Err(msg) => return encode_bin_error_frame(QI_BIN_ERR_INVALID_HANDLE, "InvalidRegistryHandle", &msg),
-        };
         let limits = match build_pod_limits(max_instructions, timeout_ms, cancel_handle) {
             Ok(l) => l,
             Err(code) => {
@@ -1113,19 +1266,712 @@ pub mod api {
                 return encode_bin_error_frame(status, "InvalidLimits", "invalid cancel handle or timeout");
             }
         };
-        match registry.invoke_bin(tenant, fn_name, args_bin, &limits) {
-            Ok(Ok(inv)) => inv.value,
-            Ok(Err(err)) => {
-                let status = map_host_error_to_bin_status(&err);
-                let code = err.code();
-                let msg = err.describe(None);
-                encode_bin_error_frame(status, &code, &msg)
+        match with_cached_handle(
+            &state().registries,
+            &TLS_REGISTRIES,
+            registry_handle,
+            |registry| match registry.invoke_bin(tenant, fn_name, args_bin, &limits) {
+                Ok(Ok(inv)) => inv.value,
+                Ok(Err(err)) => {
+                    let status = map_host_error_to_bin_status(&err);
+                    let code = err.code();
+                    let msg = err.describe(None);
+                    encode_bin_error_frame(status, &code, &msg)
+                }
+                Err(reg_err) => encode_bin_error_frame(
+                    QI_BIN_ERR_INVALID_HANDLE,
+                    "MissingTenant",
+                    &reg_err.to_string(),
+                ),
+            },
+        ) {
+            Ok(frame) => frame,
+            Err(msg) => encode_bin_error_frame(QI_BIN_ERR_INVALID_HANDLE, "InvalidRegistryHandle", &msg),
+        }
+    }
+
+    fn sha256_hex_bytes(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    fn resolve_pubkey_bytes(pubkey_arg: &str) -> Result<Vec<u8>, String> {
+        let trimmed = pubkey_arg.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return decode_hex_bytes(trimmed, 32);
+        }
+        let file_text = fs::read_to_string(trimmed)
+            .map_err(|e| format!("cannot read Ed25519 public key file `{trimmed}`: {e}"))?;
+        decode_hex_bytes(file_text.trim(), 32)
+    }
+
+    pub fn load_signed_cartridge_file(envelope_path: &str, pubkey_arg: &str) -> (Value, i64) {
+        let pk_bytes = match resolve_pubkey_bytes(pubkey_arg) {
+            Ok(b) => b,
+            Err(msg) => {
+                return (
+                    json!({
+                        "ok": false,
+                        "outcome": "signature_rejected",
+                        "stage": "verify",
+                        "code": "InvalidPublicKey",
+                        "message": msg,
+                    }),
+                    0,
+                );
             }
-            Err(reg_err) => encode_bin_error_frame(
-                QI_BIN_ERR_INVALID_HANDLE,
-                "MissingTenant",
-                &reg_err.to_string(),
+        };
+        let raw = match fs::read(envelope_path) {
+            Ok(b) if b.len() <= MAX_ARTIFACT_BYTES => b,
+            Ok(_) => {
+                return (
+                    json!({
+                        "ok": false,
+                        "outcome": "invalid_input",
+                        "stage": "load",
+                        "code": "ArtifactTooLarge",
+                        "message": "signed cartridge file exceeds 32 MiB limit",
+                    }),
+                    0,
+                );
+            }
+            Err(e) => {
+                return (
+                    json!({
+                        "ok": false,
+                        "outcome": "invalid_input",
+                        "stage": "load",
+                        "code": "IoError",
+                        "message": format!("cannot read signed cartridge `{envelope_path}`: {e}"),
+                    }),
+                    0,
+                );
+            }
+        };
+        let envelope: SignedRuleEnvelope = match serde_json::from_slice(&raw) {
+            Ok(env) => env,
+            Err(e) => {
+                return (
+                    json!({
+                        "ok": false,
+                        "outcome": "invalid_input",
+                        "stage": "verify",
+                        "code": "MalformedEnvelope",
+                        "message": format!("invalid SignedRuleEnvelope JSON: {e}"),
+                    }),
+                    0,
+                );
+            }
+        };
+        if let Err(err) = envelope.verify_ed25519(&pk_bytes) {
+            return (
+                json!({
+                    "ok": false,
+                    "outcome": "signature_rejected",
+                    "stage": "verify",
+                    "code": "SignatureMismatch",
+                    "message": err.to_string(),
+                }),
+                0,
+            );
+        }
+        let program_res = match envelope.payload_kind.as_str() {
+            "artifact_hex" => match decode_hex_unbounded(&envelope.payload_utf8, MAX_ARTIFACT_BYTES)
+            {
+                Ok(bytes) => Program::from_artifact_bytes(&bytes),
+                Err(msg) => {
+                    return (
+                        json!({
+                            "ok": false,
+                            "outcome": "invalid_input",
+                            "stage": "load",
+                            "code": "BadArtifactHex",
+                            "message": msg,
+                        }),
+                        0,
+                    );
+                }
+            },
+            "sources" => Program::compile_with_std(
+                &[QiSourceFile {
+                    name: format!("{}-{}.qi", envelope.tenant_id, envelope.rule_version),
+                    text: envelope.payload_utf8.clone(),
+                }],
+                StdAttachmentMode::Auto,
             ),
+            other => {
+                return (
+                    json!({
+                        "ok": false,
+                        "outcome": "invalid_input",
+                        "stage": "verify",
+                        "code": "UnsupportedPayloadKind",
+                        "message": format!("unsupported signed cartridge payload_kind `{other}`"),
+                    }),
+                    0,
+                );
+            }
+        };
+        match program_res {
+            Ok(program) => {
+                let sha = program.sha256().to_owned();
+                let functions = program.function_names();
+                match state().programs.insert(Arc::new(program)) {
+                    Ok(handle) => (
+                        json!({
+                            "ok": true,
+                            "program_handle": handle,
+                            "program_sha256": sha,
+                            "tenant_id": envelope.tenant_id,
+                            "rule_version": envelope.rule_version,
+                            "payload_kind": envelope.payload_kind,
+                            "functions": functions,
+                        }),
+                        handle,
+                    ),
+                    Err(msg) => (
+                        json!({
+                            "ok": false,
+                            "outcome": "internal_error",
+                            "stage": "load",
+                            "code": "HandleExhausted",
+                            "message": msg,
+                        }),
+                        0,
+                    ),
+                }
+            }
+            Err(err) => (format_host_error_json(&err, None), 0),
+        }
+    }
+
+    pub fn load_qiaot_file(qiaot_path: &str) -> (Value, i64) {
+        let bytes = match fs::read(qiaot_path) {
+            Ok(b) if b.len() <= MAX_ARTIFACT_BYTES => b,
+            Ok(_) => {
+                return (
+                    json!({
+                        "ok": false,
+                        "outcome": "invalid_input",
+                        "stage": "load",
+                        "code": "AotTooLarge",
+                        "message": ".qiaot file exceeds 32 MiB limit",
+                    }),
+                    0,
+                );
+            }
+            Err(e) => {
+                return (
+                    json!({
+                        "ok": false,
+                        "outcome": "invalid_input",
+                        "stage": "load",
+                        "code": "IoError",
+                        "message": format!("cannot read .qiaot file `{qiaot_path}`: {e}"),
+                    }),
+                    0,
+                );
+            }
+        };
+        match LoadedAotModule::load(&bytes) {
+            Ok(module) => {
+                let sha = module.artifact().sha256_hex.clone();
+                let target = module.artifact().target.as_str().to_owned();
+                let exports: Vec<Value> = module
+                    .exports()
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "name": e.name,
+                            "params": e.param_types.iter().map(|t| t.qi_name()).collect::<Vec<_>>(),
+                            "return_type": e.return_type.qi_name(),
+                        })
+                    })
+                    .collect();
+                match state().aot_modules.insert(Arc::new(module)) {
+                    Ok(handle) => (
+                        json!({
+                            "ok": true,
+                            "aot_handle": handle,
+                            "sha256": sha,
+                            "target": target,
+                            "exports": exports,
+                        }),
+                        handle,
+                    ),
+                    Err(msg) => (
+                        json!({
+                            "ok": false,
+                            "outcome": "internal_error",
+                            "stage": "load",
+                            "code": "HandleExhausted",
+                            "message": msg,
+                        }),
+                        0,
+                    ),
+                }
+            }
+            Err(msg) => (
+                json!({
+                    "ok": false,
+                    "outcome": "invalid_input",
+                    "stage": "verify",
+                    "code": "InvalidQiaot",
+                    "message": msg,
+                }),
+                0,
+            ),
+        }
+    }
+
+    pub fn invoke_qiaot_pod(
+        aot_handle: i64,
+        fn_name: &str,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        max_instructions: u64,
+        timeout_ms: u64,
+        cancel_handle: i64,
+    ) -> Result<usize, i32> {
+        let limits = build_pod_limits(max_instructions, timeout_ms, cancel_handle)?;
+        let module = state()
+            .aot_modules
+            .get(aot_handle)
+            .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+        let export = module
+            .artifact()
+            .find_export(fn_name)
+            .ok_or(QI_POD_ERR_INVALID_HANDLE)?;
+
+        // Compute C99-aligned input byte layout across scalar parameters.
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+        let mut param_offsets = Vec::with_capacity(export.param_types.len());
+        for &pt in &export.param_types {
+            let (sz, al) = match pt {
+                AotScalarType::Unit => (0usize, 1usize),
+                AotScalarType::Bool => (1usize, 1usize),
+                AotScalarType::Int | AotScalarType::Float => (8usize, 8usize),
+            };
+            let rem = offset % al;
+            if rem != 0 {
+                offset += al - rem;
+            }
+            param_offsets.push((offset, pt));
+            offset += sz;
+            max_align = max_align.max(al);
+        }
+        let expected_in = if param_offsets.is_empty() {
+            0
+        } else {
+            let rem = offset % max_align;
+            if rem == 0 {
+                offset
+            } else {
+                offset + (max_align - rem)
+            }
+        };
+        if in_bytes.len() != expected_in {
+            return Err(QI_POD_ERR_LAYOUT_MISMATCH);
+        }
+
+        let expected_out = match export.return_type {
+            AotScalarType::Unit => 0usize,
+            AotScalarType::Bool => 1usize,
+            AotScalarType::Int | AotScalarType::Float => 8usize,
+        };
+        if out_buf.len() < expected_out {
+            return Err(QI_POD_ERR_LAYOUT_MISMATCH);
+        }
+
+        let mut vc = ValueContext::scalar_only(limits.execution.values);
+        let mut args: Vec<CheckedValue> = Vec::with_capacity(param_offsets.len());
+        for (off, pt) in param_offsets {
+            match pt {
+                AotScalarType::Unit => return Err(QI_POD_ERR_LAYOUT_MISMATCH),
+                AotScalarType::Int => {
+                    let v = i64::from_le_bytes(in_bytes[off..off + 8].try_into().unwrap());
+                    args.push(vc.integer(v).map_err(|_| QI_POD_ERR_RUNTIME)?);
+                }
+                AotScalarType::Float => {
+                    let raw = f64::from_le_bytes(in_bytes[off..off + 8].try_into().unwrap());
+                    let ff = FiniteFloat::new(raw).map_err(|_| QI_POD_ERR_INVALID_VALUE)?;
+                    args.push(vc.float(ff).map_err(|_| QI_POD_ERR_RUNTIME)?);
+                }
+                AotScalarType::Bool => match in_bytes[off] {
+                    0 => args.push(vc.boolean(false).map_err(|_| QI_POD_ERR_RUNTIME)?),
+                    1 => args.push(vc.boolean(true).map_err(|_| QI_POD_ERR_RUNTIME)?),
+                    _ => return Err(QI_POD_ERR_INVALID_VALUE),
+                },
+            }
+        }
+
+        let exec = module
+            .invoke_export(export, &args, &limits.execution)
+            .map_err(|err| match err.kind {
+                CheckedRuntimeErrorKind::Cancelled => QI_POD_ERR_CANCELLED,
+                CheckedRuntimeErrorKind::DeadlineExceeded
+                | CheckedRuntimeErrorKind::LimitExceeded { .. } => QI_POD_ERR_LIMIT_EXCEEDED,
+                _ => QI_POD_ERR_RUNTIME,
+            })?;
+
+        match (export.return_type, exec.return_value) {
+            (AotScalarType::Unit, _) => Ok(0),
+            (AotScalarType::Int, Some(val)) => {
+                let v = vc.as_int(&val).map_err(|_| QI_POD_ERR_RUNTIME)?;
+                out_buf[0..8].copy_from_slice(&v.to_le_bytes());
+                Ok(8)
+            }
+            (AotScalarType::Float, Some(val)) => {
+                let ff = vc.as_float(&val).map_err(|_| QI_POD_ERR_RUNTIME)?;
+                out_buf[0..8].copy_from_slice(&ff.get().to_le_bytes());
+                Ok(8)
+            }
+            (AotScalarType::Bool, Some(val)) => {
+                let b = vc.as_bool(&val).map_err(|_| QI_POD_ERR_RUNTIME)?;
+                out_buf[0] = u8::from(b);
+                Ok(1)
+            }
+            _ => Err(QI_POD_ERR_RUNTIME),
+        }
+    }
+
+    pub fn aot_free(aot_handle: i64) -> i32 {
+        if state().aot_modules.remove(aot_handle).is_ok() {
+            0
+        } else {
+            -1
+        }
+    }
+
+    pub fn transcript_create() -> i64 {
+        let session = Arc::new(TranscriptSession {
+            inner: Mutex::new(TranscriptSessionInner::Recording(Vec::new())),
+        });
+        state().transcripts.insert(session).unwrap_or(-1)
+    }
+
+    pub fn transcript_record_pod(
+        handle: i64,
+        kernel: &str,
+        in_bytes: &[u8],
+        out_bytes: &[u8],
+        status_code: i32,
+    ) -> i32 {
+        let Ok(session) = state().transcripts.get(handle) else {
+            return QI_POD_ERR_INVALID_HANDLE;
+        };
+        let mut guard = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let TranscriptSessionInner::Recording(ref mut entries) = *guard else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let seq = entries.len() as u64;
+        let input_sha256 = sha256_hex_bytes(in_bytes);
+        if status_code == QI_POD_OK {
+            let output_sha256 = sha256_hex_bytes(out_bytes);
+            entries.push(BinaryTranscriptEntry {
+                seq,
+                kernel: kernel.to_owned(),
+                input_sha256,
+                output_sha256: Some(output_sha256),
+                output_bytes: Some(out_bytes.to_vec()),
+                error: None,
+            });
+        } else {
+            entries.push(BinaryTranscriptEntry {
+                seq,
+                kernel: kernel.to_owned(),
+                input_sha256,
+                output_sha256: None,
+                output_bytes: None,
+                error: Some(qi_host_sdk::CapabilityError::InvalidPayload {
+                    message: format!("pod status {status_code}"),
+                }),
+            });
+        }
+        QI_POD_OK
+    }
+
+    pub fn transcript_flush_json(handle: i64, out_path: Option<&str>) -> Value {
+        let Ok(session) = state().transcripts.get(handle) else {
+            return json!({
+                "ok": false,
+                "outcome": "invalid_input",
+                "stage": "transcript",
+                "code": "InvalidHandle",
+                "message": "invalid transcript handle",
+            });
+        };
+        let transcript = {
+            let guard = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = match &*guard {
+                TranscriptSessionInner::Recording(v) => v.clone(),
+                TranscriptSessionInner::Replaying { entries, .. } => entries.clone(),
+            };
+            BinaryTranscript::new(entries)
+        };
+        let serialized = match serde_json::to_string_pretty(&transcript) {
+            Ok(s) => s,
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "outcome": "internal_error",
+                    "stage": "transcript",
+                    "code": "SerializeFailed",
+                    "message": e.to_string(),
+                });
+            }
+        };
+        let transcript_sha256 = sha256_hex_bytes(serialized.as_bytes());
+        if let Some(path) = out_path {
+            if let Err(e) = fs::write(path, serialized.as_bytes()) {
+                return json!({
+                    "ok": false,
+                    "outcome": "invalid_input",
+                    "stage": "transcript",
+                    "code": "IoError",
+                    "message": format!("cannot write transcript `{path}`: {e}"),
+                });
+            }
+            json!({
+                "ok": true,
+                "entry_count": transcript.entries.len(),
+                "transcript_sha256": transcript_sha256,
+                "bytes_written": serialized.len(),
+                "path": path,
+            })
+        } else {
+            json!({
+                "ok": true,
+                "entry_count": transcript.entries.len(),
+                "transcript_sha256": transcript_sha256,
+                "transcript": transcript,
+            })
+        }
+    }
+
+    pub fn transcript_open_replay_file(path: &str) -> (Value, i64) {
+        let raw = match fs::read(path) {
+            Ok(b) if b.len() <= MAX_ARTIFACT_BYTES => b,
+            Ok(_) => {
+                return (
+                    json!({
+                        "ok": false,
+                        "outcome": "invalid_input",
+                        "stage": "transcript",
+                        "code": "TranscriptTooLarge",
+                        "message": "transcript file exceeds 32 MiB limit",
+                    }),
+                    0,
+                );
+            }
+            Err(e) => {
+                return (
+                    json!({
+                        "ok": false,
+                        "outcome": "invalid_input",
+                        "stage": "transcript",
+                        "code": "IoError",
+                        "message": format!("cannot read transcript `{path}`: {e}"),
+                    }),
+                    0,
+                );
+            }
+        };
+        let transcript: BinaryTranscript = match serde_json::from_slice(&raw) {
+            Ok(t) => t,
+            Err(e) => {
+                return (
+                    json!({
+                        "ok": false,
+                        "outcome": "invalid_input",
+                        "stage": "transcript",
+                        "code": "MalformedTranscript",
+                        "message": format!("invalid BinaryTranscript JSON: {e}"),
+                    }),
+                    0,
+                );
+            }
+        };
+        let count = transcript.entries.len();
+        let sha = sha256_hex_bytes(&raw);
+        let session = Arc::new(TranscriptSession {
+            inner: Mutex::new(TranscriptSessionInner::Replaying {
+                entries: transcript.entries,
+                cursor: 0,
+            }),
+        });
+        match state().transcripts.insert(session) {
+            Ok(handle) => (
+                json!({
+                    "ok": true,
+                    "transcript_handle": handle,
+                    "entry_count": count,
+                    "transcript_sha256": sha,
+                }),
+                handle,
+            ),
+            Err(msg) => (
+                json!({
+                    "ok": false,
+                    "outcome": "internal_error",
+                    "stage": "transcript",
+                    "code": "HandleExhausted",
+                    "message": msg,
+                }),
+                0,
+            ),
+        }
+    }
+
+    pub fn transcript_replay_pod(
+        handle: i64,
+        kernel: &str,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+    ) -> Result<usize, i32> {
+        let session = state()
+            .transcripts
+            .get(handle)
+            .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+        let mut guard = session.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let TranscriptSessionInner::Replaying {
+            ref entries,
+            ref mut cursor,
+        } = *guard
+        else {
+            return Err(QI_POD_ERR_LAYOUT_MISMATCH);
+        };
+        let Some(entry) = entries.get(*cursor) else {
+            return Err(QI_POD_ERR_INVALID_VALUE);
+        };
+        if entry.kernel != kernel {
+            return Err(QI_POD_ERR_INVALID_VALUE);
+        }
+        let actual_in_sha = sha256_hex_bytes(in_bytes);
+        if actual_in_sha != entry.input_sha256 {
+            return Err(QI_POD_ERR_INVALID_VALUE);
+        }
+        *cursor += 1;
+        if entry.error.is_some() {
+            return Err(QI_POD_ERR_RUNTIME);
+        }
+        let Some(ref out_bytes) = entry.output_bytes else {
+            return Err(QI_POD_ERR_INVALID_VALUE);
+        };
+        if let Some(ref expected_out_sha) = entry.output_sha256 {
+            if sha256_hex_bytes(out_bytes) != *expected_out_sha {
+                return Err(QI_POD_ERR_INVALID_VALUE);
+            }
+        }
+        if out_buf.len() < out_bytes.len() {
+            return Err(QI_POD_ERR_LAYOUT_MISMATCH);
+        }
+        out_buf[..out_bytes.len()].copy_from_slice(out_bytes);
+        Ok(out_bytes.len())
+    }
+
+    pub fn transcript_free(handle: i64) -> i32 {
+        if state().transcripts.remove(handle).is_ok() {
+            0
+        } else {
+            -1
+        }
+    }
+
+    pub fn vault_create(max_resident_nodes: usize, max_resident_bytes: usize) -> i64 {
+        let cfg = NodeVaultConfig {
+            max_resident_nodes: max_resident_nodes.max(1),
+            max_resident_bytes,
+            ..NodeVaultConfig::default()
+        };
+        state()
+            .vaults
+            .insert(Arc::new(QiNodeVault::new(cfg)))
+            .unwrap_or(-1)
+    }
+
+    pub fn vault_register_artifact(
+        vault_handle: i64,
+        node_id: &str,
+        fn_name: &str,
+        artifact_bytes: &[u8],
+    ) -> i32 {
+        let Ok(vault) = state().vaults.get(vault_handle) else {
+            return QI_POD_ERR_INVALID_HANDLE;
+        };
+        if vault
+            .register_artifact(node_id, fn_name, artifact_bytes.to_vec())
+            .is_ok()
+        {
+            QI_POD_OK
+        } else {
+            QI_POD_ERR_LAYOUT_MISMATCH
+        }
+    }
+
+    pub fn vault_invoke_pod(
+        vault_handle: i64,
+        node_id: &str,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        max_instructions: u64,
+        timeout_ms: u64,
+        cancel_handle: i64,
+    ) -> Result<usize, i32> {
+        let limits = build_pod_limits(max_instructions, timeout_ms, cancel_handle)?;
+        let res = with_cached_handle(&state().vaults, &TLS_VAULTS, vault_handle, |vault| {
+            vault
+                .invoke_pod(node_id, in_bytes, out_buf, &limits)
+                .map(|inv| inv.bytes_written)
+                .map_err(|err| map_host_error_to_pod_status(&err))
+        })
+        .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+        res
+    }
+
+    pub fn vault_metrics(vault_handle: i64) -> Value {
+        let Ok(vault) = state().vaults.get(vault_handle) else {
+            return json!({
+                "ok": false,
+                "outcome": "invalid_input",
+                "stage": "vault",
+                "code": "InvalidHandle",
+                "message": "invalid vault handle",
+            });
+        };
+        let m = vault.metrics();
+        json!({
+            "ok": true,
+            "registered_nodes": vault.registered_node_count(),
+            "active_regime": m.active_regime.as_str(),
+            "num_regions": m.num_regions,
+            "resident_nodes": m.resident_nodes,
+            "peak_resident_nodes": m.peak_resident_nodes,
+            "max_resident_nodes": m.max_resident_nodes,
+            "resident_bytes": m.resident_bytes,
+            "max_resident_bytes": m.max_resident_bytes,
+            "hits": m.hits,
+            "misses": m.misses,
+            "evictions": m.evictions,
+            "cold_bypasses": m.cold_bypasses,
+            "active_admission_k": m.active_admission_k,
+            "cold_ratio_permille": m.cold_ratio_permille,
+            "hit_rate_permille": m.hit_rate_permille,
+        })
+    }
+
+    pub fn vault_free(vault_handle: i64) -> i32 {
+        clear_tls_handle_cache(&TLS_VAULTS);
+        if state().vaults.remove(vault_handle).is_ok() {
+            0
+        } else {
+            -1
         }
     }
 }
@@ -1733,6 +2579,458 @@ pub unsafe extern "C" fn qi_runtime_buffer_free(buffer: QiByteBuffer) {
     if !buffer.ptr.is_null() && buffer.cap > 0 {
         let _ = Vec::from_raw_parts(buffer.ptr, buffer.len, buffer.cap);
     }
+}
+
+/// # Safety
+/// `envelope_path_ptr` and `pubkey_ptr` must be valid UTF-8 byte slices.
+/// `program_handle_out` may be null or a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_load_signed_cartridge_file(
+    envelope_path_ptr: *const u8,
+    envelope_path_len: usize,
+    pubkey_ptr: *const u8,
+    pubkey_len: usize,
+    program_handle_out: *mut i64,
+) -> QiByteBuffer {
+    if !program_handle_out.is_null() {
+        *program_handle_out = 0;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| -> QiByteBuffer {
+        let Ok(env_bytes) = read_slice(envelope_path_ptr, envelope_path_len, MAX_NAME_BYTES) else {
+            return QiByteBuffer::error_json(
+                "invalid_input",
+                "load",
+                "BadPath",
+                "invalid envelope path slice",
+            );
+        };
+        let Ok(pk_bytes) = read_slice(pubkey_ptr, pubkey_len, MAX_NAME_BYTES) else {
+            return QiByteBuffer::error_json(
+                "invalid_input",
+                "verify",
+                "BadPublicKey",
+                "invalid public key slice",
+            );
+        };
+        let (Ok(env_path), Ok(pk_str)) =
+            (std::str::from_utf8(env_bytes), std::str::from_utf8(pk_bytes))
+        else {
+            return QiByteBuffer::error_json(
+                "invalid_input",
+                "load",
+                "BadUtf8",
+                "envelope path and public key must be valid UTF-8",
+            );
+        };
+        let (val, handle) = api::load_signed_cartridge_file(env_path, pk_str);
+        if handle > 0 && !program_handle_out.is_null() {
+            *program_handle_out = handle;
+        }
+        QiByteBuffer::json_value(&val)
+    }));
+    result.unwrap_or_else(|_| {
+        QiByteBuffer::error_json(
+            "panic",
+            "load",
+            "Panic",
+            "panic in qi_runtime_load_signed_cartridge_file",
+        )
+    })
+}
+
+/// # Safety
+/// `qiaot_path_ptr` must be a valid UTF-8 slice; `aot_handle_out` may be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_load_qiaot_file(
+    qiaot_path_ptr: *const u8,
+    qiaot_path_len: usize,
+    aot_handle_out: *mut i64,
+) -> QiByteBuffer {
+    if !aot_handle_out.is_null() {
+        *aot_handle_out = 0;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| -> QiByteBuffer {
+        let Ok(path_bytes) = read_slice(qiaot_path_ptr, qiaot_path_len, MAX_NAME_BYTES) else {
+            return QiByteBuffer::error_json(
+                "invalid_input",
+                "load",
+                "BadPath",
+                "invalid .qiaot path slice",
+            );
+        };
+        let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+            return QiByteBuffer::error_json(
+                "invalid_input",
+                "load",
+                "BadUtf8",
+                ".qiaot path must be valid UTF-8",
+            );
+        };
+        let (val, handle) = api::load_qiaot_file(path_str);
+        if handle > 0 && !aot_handle_out.is_null() {
+            *aot_handle_out = handle;
+        }
+        QiByteBuffer::json_value(&val)
+    }));
+    result.unwrap_or_else(|_| {
+        QiByteBuffer::error_json("panic", "load", "Panic", "panic in qi_runtime_load_qiaot_file")
+    })
+}
+
+/// # Safety
+/// Pointer parameters must be valid for their declared lengths (or null when len == 0).
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_invoke_qiaot_pod(
+    aot_handle: i64,
+    fn_name_ptr: *const u8,
+    fn_name_len: usize,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len_written: *mut usize,
+    max_instructions: u64,
+    timeout_ms: u64,
+    cancel_handle: i64,
+) -> i32 {
+    if !out_len_written.is_null() {
+        *out_len_written = 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(name_bytes) = read_slice(fn_name_ptr, fn_name_len, MAX_NAME_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(fn_name) = std::str::from_utf8(name_bytes) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(in_slice) = read_slice(in_ptr, in_len, MAX_REQUEST_JSON_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        if out_cap > MAX_REQUEST_JSON_BYTES || (out_cap > 0 && out_ptr.is_null()) {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let out_slice = if out_cap == 0 {
+            &mut [][..]
+        } else {
+            slice::from_raw_parts_mut(out_ptr, out_cap)
+        };
+        match api::invoke_qiaot_pod(
+            aot_handle,
+            fn_name,
+            in_slice,
+            out_slice,
+            max_instructions,
+            timeout_ms,
+            cancel_handle,
+        ) {
+            Ok(written) => {
+                if !out_len_written.is_null() {
+                    *out_len_written = written;
+                }
+                QI_POD_OK
+            }
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+#[no_mangle]
+pub extern "C" fn qi_runtime_aot_free(aot_handle: i64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| api::aot_free(aot_handle))).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn qi_runtime_transcript_create() -> i64 {
+    catch_unwind(AssertUnwindSafe(api::transcript_create)).unwrap_or(-1)
+}
+
+/// # Safety
+/// `kernel_ptr`, `in_ptr`, and `out_ptr` must be valid for their declared lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_transcript_record_pod(
+    transcript_handle: i64,
+    kernel_ptr: *const u8,
+    kernel_len: usize,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *const u8,
+    out_len: usize,
+    status_code: i32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(k_bytes) = read_slice(kernel_ptr, kernel_len, MAX_NAME_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(kernel) = std::str::from_utf8(k_bytes) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(in_slice) = read_slice(in_ptr, in_len, MAX_REQUEST_JSON_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(out_slice) = read_slice(out_ptr, out_len, MAX_REQUEST_JSON_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        api::transcript_record_pod(transcript_handle, kernel, in_slice, out_slice, status_code)
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// # Safety
+/// `out_path_ptr` must be valid for `out_path_len` bytes (or null when `out_path_len == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_transcript_flush_json(
+    transcript_handle: i64,
+    out_path_ptr: *const u8,
+    out_path_len: usize,
+) -> QiByteBuffer {
+    let result = catch_unwind(AssertUnwindSafe(|| -> QiByteBuffer {
+        let path_opt = if out_path_len == 0 {
+            None
+        } else {
+            let Ok(pb) = read_slice(out_path_ptr, out_path_len, MAX_NAME_BYTES) else {
+                return QiByteBuffer::error_json(
+                    "invalid_input",
+                    "transcript",
+                    "BadPath",
+                    "invalid output path slice",
+                );
+            };
+            let Ok(ps) = std::str::from_utf8(pb) else {
+                return QiByteBuffer::error_json(
+                    "invalid_input",
+                    "transcript",
+                    "BadUtf8",
+                    "output path must be valid UTF-8",
+                );
+            };
+            Some(ps)
+        };
+        QiByteBuffer::json_value(&api::transcript_flush_json(transcript_handle, path_opt))
+    }));
+    result.unwrap_or_else(|_| {
+        QiByteBuffer::error_json(
+            "panic",
+            "transcript",
+            "Panic",
+            "panic in qi_runtime_transcript_flush_json",
+        )
+    })
+}
+
+/// # Safety
+/// `path_ptr` must be a valid UTF-8 slice; `transcript_handle_out` may be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_transcript_open_replay_file(
+    path_ptr: *const u8,
+    path_len: usize,
+    transcript_handle_out: *mut i64,
+) -> QiByteBuffer {
+    if !transcript_handle_out.is_null() {
+        *transcript_handle_out = 0;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| -> QiByteBuffer {
+        let Ok(pb) = read_slice(path_ptr, path_len, MAX_NAME_BYTES) else {
+            return QiByteBuffer::error_json(
+                "invalid_input",
+                "transcript",
+                "BadPath",
+                "invalid transcript path slice",
+            );
+        };
+        let Ok(ps) = std::str::from_utf8(pb) else {
+            return QiByteBuffer::error_json(
+                "invalid_input",
+                "transcript",
+                "BadUtf8",
+                "transcript path must be valid UTF-8",
+            );
+        };
+        let (val, handle) = api::transcript_open_replay_file(ps);
+        if handle > 0 && !transcript_handle_out.is_null() {
+            *transcript_handle_out = handle;
+        }
+        QiByteBuffer::json_value(&val)
+    }));
+    result.unwrap_or_else(|_| {
+        QiByteBuffer::error_json(
+            "panic",
+            "transcript",
+            "Panic",
+            "panic in qi_runtime_transcript_open_replay_file",
+        )
+    })
+}
+
+/// # Safety
+/// Pointer parameters must be valid for their declared lengths (or null when len == 0).
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_transcript_replay_pod(
+    transcript_handle: i64,
+    kernel_ptr: *const u8,
+    kernel_len: usize,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len_written: *mut usize,
+) -> i32 {
+    if !out_len_written.is_null() {
+        *out_len_written = 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(k_bytes) = read_slice(kernel_ptr, kernel_len, MAX_NAME_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(kernel) = std::str::from_utf8(k_bytes) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(in_slice) = read_slice(in_ptr, in_len, MAX_REQUEST_JSON_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        if out_cap > MAX_REQUEST_JSON_BYTES || (out_cap > 0 && out_ptr.is_null()) {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let out_slice = if out_cap == 0 {
+            &mut [][..]
+        } else {
+            slice::from_raw_parts_mut(out_ptr, out_cap)
+        };
+        match api::transcript_replay_pod(transcript_handle, kernel, in_slice, out_slice) {
+            Ok(written) => {
+                if !out_len_written.is_null() {
+                    *out_len_written = written;
+                }
+                QI_POD_OK
+            }
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+#[no_mangle]
+pub extern "C" fn qi_runtime_transcript_free(transcript_handle: i64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| api::transcript_free(transcript_handle))).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn qi_runtime_vault_create(
+    max_resident_nodes: usize,
+    max_resident_bytes: usize,
+) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        api::vault_create(max_resident_nodes, max_resident_bytes)
+    }))
+    .unwrap_or(-1)
+}
+
+/// # Safety
+/// Pointer arguments must be valid for their declared lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_vault_register_artifact(
+    vault_handle: i64,
+    node_id_ptr: *const u8,
+    node_id_len: usize,
+    fn_name_ptr: *const u8,
+    fn_name_len: usize,
+    artifact_ptr: *const u8,
+    artifact_len: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(nb) = read_slice(node_id_ptr, node_id_len, MAX_NAME_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(fb) = read_slice(fn_name_ptr, fn_name_len, MAX_NAME_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(ab) = read_slice(artifact_ptr, artifact_len, MAX_ARTIFACT_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let (Ok(node_id), Ok(fn_name)) = (std::str::from_utf8(nb), std::str::from_utf8(fb)) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        api::vault_register_artifact(vault_handle, node_id, fn_name, ab)
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// # Safety
+/// Pointer arguments must be valid for their declared lengths (or null when len == 0).
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_vault_invoke_pod(
+    vault_handle: i64,
+    node_id_ptr: *const u8,
+    node_id_len: usize,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len_written: *mut usize,
+    max_instructions: u64,
+    timeout_ms: u64,
+    cancel_handle: i64,
+) -> i32 {
+    if !out_len_written.is_null() {
+        *out_len_written = 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(nb) = read_slice(node_id_ptr, node_id_len, MAX_NAME_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(node_id) = std::str::from_utf8(nb) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let Ok(in_slice) = read_slice(in_ptr, in_len, MAX_REQUEST_JSON_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        if out_cap > MAX_REQUEST_JSON_BYTES || (out_cap > 0 && out_ptr.is_null()) {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let out_slice = if out_cap == 0 {
+            &mut [][..]
+        } else {
+            slice::from_raw_parts_mut(out_ptr, out_cap)
+        };
+        match api::vault_invoke_pod(
+            vault_handle,
+            node_id,
+            in_slice,
+            out_slice,
+            max_instructions,
+            timeout_ms,
+            cancel_handle,
+        ) {
+            Ok(written) => {
+                if !out_len_written.is_null() {
+                    *out_len_written = written;
+                }
+                QI_POD_OK
+            }
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+#[no_mangle]
+pub extern "C" fn qi_runtime_vault_metrics(vault_handle: i64) -> QiByteBuffer {
+    catch_unwind(AssertUnwindSafe(|| {
+        QiByteBuffer::json_value(&api::vault_metrics(vault_handle))
+    }))
+    .unwrap_or_else(|_| {
+        QiByteBuffer::error_json(
+            "panic",
+            "vault",
+            "Panic",
+            "panic in qi_runtime_vault_metrics",
+        )
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn qi_runtime_vault_free(vault_handle: i64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| api::vault_free(vault_handle))).unwrap_or(-1)
 }
 
 #[cfg(test)]
@@ -2600,5 +3898,312 @@ fun main() {}
             assert_eq!(qi_runtime_registry_free(reg), 0);
             assert_eq!(qi_runtime_live_handle_count(), base_handles);
         }
+    }
+
+    #[test]
+    fn c_abi_v16_signed_cartridge_qiaot_and_offline_transcript_zero_leak() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let base_handles = qi_runtime_live_handle_count();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "qi_capi_v16_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        unsafe {
+            // 1. P0-1A: Compile to .lybc, Ed25519 sign envelope to disk, load directly via C ABI & run POD!
+            let kg = take_json(qi_runtime_keygen());
+            assert_eq!(kg["ok"], true);
+            let priv_hex = kg["private_pkcs8_hex"].as_str().unwrap().to_owned();
+            let pub_hex = kg["public_key_hex"].as_str().unwrap().to_owned();
+            let pub_file = tmp_dir.join("pub.hex");
+            fs::write(&pub_file, &pub_hex).unwrap();
+
+            let pod_src = r#"
+@repr(c, size = 16)
+struct Pair {
+    a: Int
+    b: Int
+}
+
+fun combine(p: Pair) -> Pair {
+    return Pair(a: p.a + p.b, b: p.a * p.b)
+}
+
+fun add_scalar(x: Int, y: Int) -> Int {
+    return x * 10 + y
+}
+
+fun main() {}
+"#;
+            let comp_req = serde_json::to_vec(&json!({
+                "name": "cartridge.qi",
+                "source": pod_src,
+                "include_std": "none"
+            }))
+            .unwrap();
+            let art_res = take_json(qi_runtime_compile_to_artifact(
+                comp_req.as_ptr(),
+                comp_req.len(),
+            ));
+            assert_eq!(art_res["ok"], true);
+            let artifact_hex = art_res["artifact_hex"].as_str().unwrap();
+
+            let sign_req = serde_json::to_vec(&json!({
+                "private_pkcs8_hex": priv_hex,
+                "tenant_id": "wuma-v37",
+                "rule_version": "1.6.0",
+                "payload_kind": "artifact_hex",
+                "payload_utf8": artifact_hex
+            }))
+            .unwrap();
+            let signed = take_json(qi_runtime_sign_rule(sign_req.as_ptr(), sign_req.len()));
+            assert_eq!(signed["ok"], true);
+
+            let env_path = tmp_dir.join("wuma_signed.envelope.json");
+            fs::write(&env_path, serde_json::to_vec_pretty(&signed["envelope"]).unwrap()).unwrap();
+            let env_path_s = env_path.to_string_lossy().into_owned();
+            let pub_path_s = pub_file.to_string_lossy().into_owned();
+
+            let mut prog_h = 0i64;
+            let loaded = take_json(qi_runtime_load_signed_cartridge_file(
+                env_path_s.as_ptr(),
+                env_path_s.len(),
+                pub_path_s.as_ptr(),
+                pub_path_s.len(),
+                &mut prog_h,
+            ));
+            assert_eq!(loaded["ok"], true, "signed cartridge load failed: {loaded}");
+            assert!(prog_h > 0);
+
+            let mut fn_h = 0i64;
+            let bound = take_json(qi_runtime_bind_function(
+                prog_h,
+                b"combine".as_ptr(),
+                7,
+                ptr::null(),
+                0,
+                &mut fn_h,
+            ));
+            assert_eq!(bound["ok"], true);
+            assert!(fn_h > 0);
+
+            let mut in_buf = [0u8; 16];
+            in_buf[0..8].copy_from_slice(&6_i64.to_le_bytes());
+            in_buf[8..16].copy_from_slice(&7_i64.to_le_bytes());
+            let mut out_buf = [0u8; 16];
+            let mut out_len = 0usize;
+            assert_eq!(
+                qi_runtime_invoke_pod(
+                    fn_h,
+                    in_buf.as_ptr(),
+                    in_buf.len(),
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut out_len,
+                    100_000,
+                    1_000,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(out_len, 16);
+            assert_eq!(i64::from_le_bytes(out_buf[0..8].try_into().unwrap()), 13);
+            assert_eq!(i64::from_le_bytes(out_buf[8..16].try_into().unwrap()), 42);
+
+            // Tampered envelope must be rejected before loading.
+            let mut tampered = signed["envelope"].clone();
+            tampered["rule_version"] = json!("1.6.1-tampered");
+            let tampered_path = tmp_dir.join("tampered.envelope.json");
+            fs::write(&tampered_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+            let tampered_s = tampered_path.to_string_lossy().into_owned();
+            let mut bad_h = 0i64;
+            let bad_res = take_json(qi_runtime_load_signed_cartridge_file(
+                tampered_s.as_ptr(),
+                tampered_s.len(),
+                pub_hex.as_ptr(),
+                pub_hex.len(),
+                &mut bad_h,
+            ));
+            assert_eq!(bad_res["ok"], false);
+            assert_eq!(bad_res["outcome"], "signature_rejected");
+            assert_eq!(bad_h, 0);
+
+            assert_eq!(qi_runtime_function_free(fn_h), 0);
+            assert_eq!(qi_runtime_program_free(prog_h), 0);
+
+            // 2. P0-1B: Export real .qiaot Native AOT machine code, load directly & invoke via POD!
+            let compiled_prog = Program::compile("aot_test.qi", pod_src).unwrap();
+            let aot_art = qi_jit::compile_to_aot_for_target(
+                compiled_prog.verified(),
+                qi_jit::AotTarget::host().unwrap(),
+            )
+            .expect("export .qiaot");
+            let qiaot_path = tmp_dir.join("test_native.qiaot");
+            fs::write(&qiaot_path, aot_art.to_bytes()).unwrap();
+            let qiaot_s = qiaot_path.to_string_lossy().into_owned();
+
+            let mut aot_h = 0i64;
+            let aot_res = take_json(qi_runtime_load_qiaot_file(
+                qiaot_s.as_ptr(),
+                qiaot_s.len(),
+                &mut aot_h,
+            ));
+            assert_eq!(aot_res["ok"], true, "load .qiaot failed: {aot_res}");
+            assert!(aot_h > 0);
+
+            let mut aot_in = [0u8; 16];
+            aot_in[0..8].copy_from_slice(&4_i64.to_le_bytes());
+            aot_in[8..16].copy_from_slice(&2_i64.to_le_bytes());
+            let mut aot_out = [0u8; 8];
+            let mut aot_written = 0usize;
+            assert_eq!(
+                qi_runtime_invoke_qiaot_pod(
+                    aot_h,
+                    b"add_scalar".as_ptr(),
+                    10,
+                    aot_in.as_ptr(),
+                    aot_in.len(),
+                    aot_out.as_mut_ptr(),
+                    aot_out.len(),
+                    &mut aot_written,
+                    100_000,
+                    1_000,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(aot_written, 8);
+            assert_eq!(i64::from_le_bytes(aot_out), 42);
+            assert_eq!(qi_runtime_aot_free(aot_h), 0);
+
+            // 3. P2-1: Offline SHA-256 binary transcript record -> flush -> replay -> zero leak!
+            let rec_h = qi_runtime_transcript_create();
+            assert!(rec_h > 0);
+            assert_eq!(
+                qi_runtime_transcript_record_pod(
+                    rec_h,
+                    b"jin.particle_gravity".as_ptr(),
+                    20,
+                    in_buf.as_ptr(),
+                    in_buf.len(),
+                    out_buf.as_ptr(),
+                    out_buf.len(),
+                    QI_POD_OK,
+                ),
+                QI_POD_OK
+            );
+            let tr_path = tmp_dir.join("transcript_v16.json");
+            let tr_s = tr_path.to_string_lossy().into_owned();
+            let flush_res = take_json(qi_runtime_transcript_flush_json(
+                rec_h,
+                tr_s.as_ptr(),
+                tr_s.len(),
+            ));
+            assert_eq!(flush_res["ok"], true);
+            assert_eq!(flush_res["entry_count"], 1);
+            assert_eq!(qi_runtime_transcript_free(rec_h), 0);
+
+            let mut rep_h = 0i64;
+            let open_res = take_json(qi_runtime_transcript_open_replay_file(
+                tr_s.as_ptr(),
+                tr_s.len(),
+                &mut rep_h,
+            ));
+            assert_eq!(open_res["ok"], true);
+            assert!(rep_h > 0);
+
+            // Mismatched input must be rejected by SHA-256 check!
+            let mut wrong_in = in_buf;
+            wrong_in[0] ^= 0xff;
+            let mut rep_out = [0u8; 16];
+            let mut rep_len = 0usize;
+            assert_eq!(
+                qi_runtime_transcript_replay_pod(
+                    rep_h,
+                    b"jin.particle_gravity".as_ptr(),
+                    20,
+                    wrong_in.as_ptr(),
+                    wrong_in.len(),
+                    rep_out.as_mut_ptr(),
+                    rep_out.len(),
+                    &mut rep_len,
+                ),
+                QI_POD_ERR_INVALID_VALUE
+            );
+
+            // Exact matching input replays byte-identical output offline!
+            assert_eq!(
+                qi_runtime_transcript_replay_pod(
+                    rep_h,
+                    b"jin.particle_gravity".as_ptr(),
+                    20,
+                    in_buf.as_ptr(),
+                    in_buf.len(),
+                    rep_out.as_mut_ptr(),
+                    rep_out.len(),
+                    &mut rep_len,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(rep_len, 16);
+            assert_eq!(rep_out, out_buf);
+            assert_eq!(qi_runtime_transcript_free(rep_h), 0);
+
+            // 4. Regime-Adaptive NodeVault C ABI (bounded hot rotation + zero leak!)
+            let vault_h = qi_runtime_vault_create(2, 0);
+            assert!(vault_h > 0);
+            let art_bytes = decode_hex_unbounded(artifact_hex, MAX_ARTIFACT_BYTES).unwrap();
+            for node_idx in 0..4 {
+                let nid = format!("node_{node_idx}");
+                assert_eq!(
+                    qi_runtime_vault_register_artifact(
+                        vault_h,
+                        nid.as_ptr(),
+                        nid.len(),
+                        b"combine".as_ptr(),
+                        7,
+                        art_bytes.as_ptr(),
+                        art_bytes.len(),
+                    ),
+                    QI_POD_OK
+                );
+            }
+            for round in 0..10 {
+                let nid = format!("node_{}", round % 4);
+                let mut v_out = [0u8; 16];
+                let mut v_written = 0usize;
+                assert_eq!(
+                    qi_runtime_vault_invoke_pod(
+                        vault_h,
+                        nid.as_ptr(),
+                        nid.len(),
+                        in_buf.as_ptr(),
+                        in_buf.len(),
+                        v_out.as_mut_ptr(),
+                        v_out.len(),
+                        &mut v_written,
+                        100_000,
+                        1_000,
+                        0,
+                    ),
+                    QI_POD_OK
+                );
+                assert_eq!(v_written, 16);
+                assert_eq!(v_out, out_buf);
+            }
+            let vm = take_json(qi_runtime_vault_metrics(vault_h));
+            assert_eq!(vm["ok"], true);
+            assert_eq!(vm["registered_nodes"], 4);
+            assert!(
+                vm["peak_resident_nodes"].as_u64().unwrap() <= 2,
+                "NodeVault hard cap 2 exceeded: {vm}"
+            );
+            assert_eq!(qi_runtime_vault_free(vault_h), 0);
+
+            assert_eq!(qi_runtime_live_handle_count(), base_handles);
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

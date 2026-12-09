@@ -399,11 +399,21 @@ fn clean_struct_name(raw: &str) -> String {
     sanitize_ident(&short)
 }
 
+fn fixed_array_info(layout: &PodLayout) -> Option<(&'static str, usize)> {
+    match layout {
+        PodLayout::Struct { name, .. } => qi_frontend::decode_fixed_array_struct_name(name),
+        _ => None,
+    }
+}
+
 fn collect_structs_topo(
     layout: &PodLayout,
     emitted: &mut BTreeSet<String>,
     out: &mut Vec<BindgenStruct>,
 ) {
+    if fixed_array_info(layout).is_some() {
+        return;
+    }
     if let PodLayout::Struct {
         name,
         size,
@@ -446,6 +456,9 @@ fn sanitize_ident(raw: &str) -> String {
 }
 
 fn layout_qi_name(layout: &PodLayout) -> String {
+    if let Some((elem_name, len)) = fixed_array_info(layout) {
+        return format!("[{elem_name}; {len}]");
+    }
     match layout {
         PodLayout::Unit => "Unit".to_owned(),
         PodLayout::Int => "Int".to_owned(),
@@ -455,7 +468,26 @@ fn layout_qi_name(layout: &PodLayout) -> String {
     }
 }
 
+fn c_scalar_name(elem_name: &str) -> &'static str {
+    match elem_name {
+        "Int" => "int64_t",
+        "Float" => "double",
+        "Bool" => "uint8_t",
+        _ => "uint8_t",
+    }
+}
+
+fn c_field_decl(layout: &PodLayout, ident: &str) -> String {
+    if let Some((elem_name, len)) = fixed_array_info(layout) {
+        return format!("{} {ident}[{len}]", c_scalar_name(elem_name));
+    }
+    format!("{} {ident}", c_type_name(layout))
+}
+
 fn c_type_name(layout: &PodLayout) -> String {
+    if let Some((elem_name, _)) = fixed_array_info(layout) {
+        return c_scalar_name(elem_name).to_owned();
+    }
     match layout {
         PodLayout::Unit => "void".to_owned(),
         PodLayout::Int => "int64_t".to_owned(),
@@ -466,6 +498,15 @@ fn c_type_name(layout: &PodLayout) -> String {
 }
 
 fn rust_type_name(layout: &PodLayout) -> String {
+    if let Some((elem_name, len)) = fixed_array_info(layout) {
+        let rt = match elem_name {
+            "Int" => "i64",
+            "Float" => "f64",
+            "Bool" => "bool",
+            _ => "u8",
+        };
+        return format!("[{rt}; {len}]");
+    }
     match layout {
         PodLayout::Unit => "()".to_owned(),
         PodLayout::Int => "i64".to_owned(),
@@ -517,9 +558,8 @@ fn generate_c99_header(
             for f in &st.fields {
                 let _ = writeln!(
                     out,
-                    "    {} {}; /* offset {} ({}B) */",
-                    c_type_name(&f.layout),
-                    sanitize_ident(&f.name),
+                    "    {}; /* offset {} ({}B) */",
+                    c_field_decl(&f.layout, &sanitize_ident(&f.name)),
                     f.offset,
                     f.layout.size()
                 );
@@ -572,9 +612,8 @@ fn generate_c99_header(
                 let off = func.layout.params[*idx].0;
                 let _ = writeln!(
                     out,
-                    "    {} {}; /* offset {} */",
-                    c_type_name(playout),
-                    pname,
+                    "    {}; /* offset {} */",
+                    c_field_decl(playout, pname),
                     off
                 );
             }
@@ -610,13 +649,18 @@ fn generate_c99_header(
             let _ = writeln!(out, "    {args_struct} args;");
             let _ = writeln!(out, "    memset(&args, 0, sizeof(args));");
             for (_, pname, playout) in &non_unit_params {
-                match playout {
-                    PodLayout::Struct { .. } => {
-                        let _ = writeln!(out, "    if ({pname} == NULL) return QI_POD_ERR_LAYOUT_MISMATCH;");
-                        let _ = writeln!(out, "    args.{pname} = *{pname};");
-                    }
-                    _ => {
-                        let _ = writeln!(out, "    args.{pname} = {pname};");
+                if fixed_array_info(playout).is_some() {
+                    let _ = writeln!(out, "    if ({pname} == NULL) return QI_POD_ERR_LAYOUT_MISMATCH;");
+                    let _ = writeln!(out, "    memcpy(args.{pname}, {pname}, sizeof(args.{pname}));");
+                } else {
+                    match playout {
+                        PodLayout::Struct { .. } => {
+                            let _ = writeln!(out, "    if ({pname} == NULL) return QI_POD_ERR_LAYOUT_MISMATCH;");
+                            let _ = writeln!(out, "    args.{pname} = *{pname};");
+                        }
+                        _ => {
+                            let _ = writeln!(out, "    args.{pname} = {pname};");
+                        }
                     }
                 }
             }
@@ -627,9 +671,11 @@ fn generate_c99_header(
             "(const uint8_t*)&args, sizeof(args)"
         };
         let out_expr = if matches!(func.layout.ret, PodLayout::Unit) {
-            "NULL, 0"
+            "NULL, 0".to_owned()
+        } else if fixed_array_info(&func.layout.ret).is_some() {
+            format!("(uint8_t*)out_result, {}", func.layout.out_bytes)
         } else {
-            "(uint8_t*)out_result, sizeof(*out_result)"
+            "(uint8_t*)out_result, sizeof(*out_result)".to_owned()
         };
         if !matches!(func.layout.ret, PodLayout::Unit) {
             let _ = writeln!(out, "    if (out_result == NULL) return QI_POD_ERR_LAYOUT_MISMATCH;");
@@ -673,13 +719,18 @@ fn generate_c99_header(
             let _ = writeln!(out, "    {args_struct} args;");
             let _ = writeln!(out, "    memset(&args, 0, sizeof(args));");
             for (_, pname, playout) in &non_unit_params {
-                match playout {
-                    PodLayout::Struct { .. } => {
-                        let _ = writeln!(out, "    if ({pname} == NULL) return QI_POD_ERR_LAYOUT_MISMATCH;");
-                        let _ = writeln!(out, "    args.{pname} = *{pname};");
-                    }
-                    _ => {
-                        let _ = writeln!(out, "    args.{pname} = {pname};");
+                if fixed_array_info(playout).is_some() {
+                    let _ = writeln!(out, "    if ({pname} == NULL) return QI_POD_ERR_LAYOUT_MISMATCH;");
+                    let _ = writeln!(out, "    memcpy(args.{pname}, {pname}, sizeof(args.{pname}));");
+                } else {
+                    match playout {
+                        PodLayout::Struct { .. } => {
+                            let _ = writeln!(out, "    if ({pname} == NULL) return QI_POD_ERR_LAYOUT_MISMATCH;");
+                            let _ = writeln!(out, "    args.{pname} = *{pname};");
+                        }
+                        _ => {
+                            let _ = writeln!(out, "    args.{pname} = {pname};");
+                        }
                     }
                 }
             }
@@ -835,6 +886,26 @@ fn emit_rust_encode_into(
     offset: usize,
     indent: &str,
 ) {
+    if let Some((elem_name, len)) = fixed_array_info(layout) {
+        let _ = writeln!(out, "{indent}for _i in 0..{len} {{");
+        match elem_name {
+            "Int" | "Float" => {
+                let _ = writeln!(
+                    out,
+                    "{indent}    let _off = {offset} + _i * 8;\n{indent}    buf[_off.._off + 8].copy_from_slice(&({expr})[_i].to_le_bytes());"
+                );
+            }
+            "Bool" => {
+                let _ = writeln!(
+                    out,
+                    "{indent}    buf[{offset} + _i] = if ({expr})[_i] {{ 1 }} else {{ 0 }};"
+                );
+            }
+            _ => {}
+        }
+        let _ = writeln!(out, "{indent}}}");
+        return;
+    }
     match layout {
         PodLayout::Unit => {}
         PodLayout::Int => {
@@ -865,6 +936,20 @@ fn emit_rust_encode_into(
 }
 
 fn rust_decode_expr(layout: &PodLayout, slice: &str, offset: usize) -> String {
+    if let Some((elem_name, len)) = fixed_array_info(layout) {
+        return match elem_name {
+            "Int" => format!(
+                "{{ let mut _a = [0i64; {len}]; for _i in 0..{len} {{ let _o = {offset} + _i * 8; _a[_i] = i64::from_le_bytes({slice}[_o.._o + 8].try_into().map_err(|_| \"short Int array\")?); }} _a }}"
+            ),
+            "Float" => format!(
+                "{{ let mut _a = [0.0f64; {len}]; for _i in 0..{len} {{ let _o = {offset} + _i * 8; let _v = f64::from_le_bytes({slice}[_o.._o + 8].try_into().map_err(|_| \"short Float array\")?); if !_v.is_finite() {{ return Err(\"non-finite Float in array\"); }} _a[_i] = _v; }} _a }}"
+            ),
+            "Bool" => format!(
+                "{{ let mut _a = [false; {len}]; for _i in 0..{len} {{ _a[_i] = match {slice}[{offset} + _i] {{ 0 => false, 1 => true, _ => return Err(\"invalid Bool byte in array\") }}; }} _a }}"
+            ),
+            _ => unreachable!(),
+        };
+    }
     match layout {
         PodLayout::Unit => "()".to_owned(),
         PodLayout::Int => format!(
@@ -926,6 +1011,11 @@ fn generate_jin_bridge(
                 "pub const {upper}_{fupper}_OFFSET: Int = {}",
                 f.offset
             );
+            if let Some((elem_name, len)) = fixed_array_info(&f.layout) {
+                let stride = if elem_name == "Bool" { 1 } else { 8 };
+                let _ = writeln!(out, "pub const {upper}_{fupper}_LEN: Int = {len}");
+                let _ = writeln!(out, "pub const {upper}_{fupper}_STRIDE: Int = {stride}");
+            }
         }
         let _ = writeln!(out, "struct {} {{", st.name);
         for f in &st.fields {

@@ -2659,7 +2659,7 @@ dependencies = [
 
 [[package]]
 name = "qi_cli"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "lyi_build",
  "lyi_bytecode",
@@ -2679,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "qi_frontend"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "lyi_diagnostics",
  "lyi_hir",
@@ -2705,6 +2705,7 @@ dependencies = [
  "lyi_bytecode",
  "lyi_diagnostics",
  "lyi_hir",
+ "lyi_stdlib",
  "lyi_vm",
  "qi_frontend",
  "qi_jit",
@@ -2759,7 +2760,7 @@ dependencies = [
 
 [[package]]
 name = "qi_jit"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "lyi_bytecode",
  "lyi_diagnostics",
@@ -2775,11 +2776,14 @@ dependencies = [
  "lyi_bytecode",
  "lyi_diagnostics",
  "lyi_hir",
+ "lyi_vm",
  "qi_frontend",
  "qi_host_sdk",
+ "qi_jit",
  "ring",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -2801,7 +2805,7 @@ dependencies = [
 
 [[package]]
 name = "qi_wasm"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "lyi_bytecode",
  "lyi_diagnostics",

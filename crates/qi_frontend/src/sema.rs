@@ -27,6 +27,8 @@ use crate::ast::*;
 
 #[path = "application_extensions.rs"]
 mod application_extensions;
+#[path = "arrays.rs"]
+mod arrays;
 #[path = "closures.rs"]
 mod closures;
 #[path = "function_values.rs"]
@@ -184,6 +186,9 @@ fn analyze_units_profile(
     let normalized =
         modules::resolve_units(units, observe, definitions).map_err(|error| vec![error])?;
     let units = normalized.as_deref().unwrap_or(units);
+    let lowered_arrays =
+        arrays::lower_units(units, observe).map_err(|error| vec![error])?;
+    let units = lowered_arrays.as_deref().unwrap_or(units);
     let (lowered_traits, trait_registry) =
         traits::lower_units(units, observe).map_err(|error| vec![error])?;
     let units = lowered_traits.as_deref().unwrap_or(units);
@@ -2252,16 +2257,35 @@ impl<'u, 'o> Analyzer<'u, 'o> {
     ) -> Result<Vec<TypedStmt>, SemanticError> {
         self.observe()?;
         let typed_iter = self.type_expr(context, iterable)?;
-        let Type::List(list_id) = typed_iter.ty.clone() else {
+        let fixed_arr_info = if let Type::Named(struct_id) = &typed_iter.ty {
+            let schema = self.schema.as_ref().unwrap();
+            let decl = schema.declaration(struct_id).unwrap();
+            crate::decode_fixed_array_struct_name(&decl.name).map(|(elem_name, arr_len)| {
+                let elem_ty = match elem_name {
+                    "Int" => Type::Int,
+                    "Float" => Type::Float,
+                    "Bool" => Type::Bool,
+                    _ => unreachable!(),
+                };
+                (struct_id.clone(), elem_ty, arr_len)
+            })
+        } else {
+            None
+        };
+        let list_id_opt = match &typed_iter.ty {
+            Type::List(list_id) => Some(list_id.clone()),
+            _ => None,
+        };
+        if list_id_opt.is_none() && fixed_arr_info.is_none() {
             return Err(SemanticError {
                 code: "QI4102",
                 message: format!(
-                    "`for ... in` collection must be a List, found {}",
+                    "`for ... in` collection must be a List or fixed-size array, found {}",
                     typed_iter.ty.name()
                 ),
                 span: iterable.span,
             });
-        };
+        }
         if is_reserved_name(var) {
             return Err(SemanticError {
                 code: "QI4005",
@@ -2280,9 +2304,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 });
             }
         }
-        let elem_ty = {
+        let elem_ty = if let Some(ref list_id) = list_id_opt {
             let schema = self.schema.as_ref().unwrap();
-            list_element_type(schema.list_element(&list_id).unwrap(), schema)
+            list_element_type(schema.list_element(list_id).unwrap(), schema)
+        } else {
+            fixed_arr_info.as_ref().unwrap().1.clone()
         };
 
         let iter_local = LocalId::new(context.next_local);
@@ -2291,7 +2317,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             iter_local,
             format!("$qi$iter${}", iter_local.raw()),
             iterable.span,
-            Type::List(list_id.clone()),
+            typed_iter.ty.clone(),
         ));
 
         let idx_local = LocalId::new(context.next_local);
@@ -2323,31 +2349,53 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         context.loop_depth -= 1;
         context.scopes.pop();
 
-        let list_ref = TypedExpr::local(span, iter_local, Type::List(list_id.clone()));
         let idx_ref = TypedExpr::local(span, idx_local, Type::Int);
-        let get_elem = TypedExpr {
-            span: var_span,
-            ty: elem_ty,
-            kind: TypedExprKind::ListGet {
-                ty: list_id.clone(),
-                value: Box::new(list_ref.clone()),
-                index: Box::new(idx_ref.clone()),
-            },
+        let (condition, bind_elem_stmt) = if let Some(list_id) = list_id_opt {
+            let list_ref = TypedExpr::local(span, iter_local, Type::List(list_id.clone()));
+            let get_elem = TypedExpr {
+                span: var_span,
+                ty: elem_ty,
+                kind: TypedExprKind::ListGet {
+                    ty: list_id.clone(),
+                    value: Box::new(list_ref.clone()),
+                    index: Box::new(idx_ref.clone()),
+                },
+            };
+            let len_expr = TypedExpr {
+                span,
+                ty: Type::Int,
+                kind: TypedExprKind::ListLength {
+                    ty: list_id,
+                    value: Box::new(list_ref),
+                },
+            };
+            (
+                TypedExpr::binary(span, BinaryOperator::LessThan, idx_ref, len_expr),
+                TypedStmt::let_binding(var_span, var_local, get_elem),
+            )
+        } else {
+            let (struct_id, elem_ty, arr_len) = fixed_arr_info.unwrap();
+            let len_expr = TypedExpr::integer(span, arr_len as i64);
+            let assign_elem = build_fixed_array_get_tree(
+                iter_local,
+                Type::Named(struct_id),
+                idx_local,
+                var_local,
+                &elem_ty,
+                0,
+                arr_len,
+                var_span,
+            );
+            (
+                TypedExpr::binary(span, BinaryOperator::LessThan, idx_ref, len_expr),
+                assign_elem,
+            )
         };
-        let len_expr = TypedExpr {
-            span,
-            ty: Type::Int,
-            kind: TypedExprKind::ListLength {
-                ty: list_id,
-                value: Box::new(list_ref),
-            },
-        };
-        let condition = TypedExpr::binary(span, BinaryOperator::LessThan, idx_ref, len_expr);
 
         // Bind element and advance index BEFORE user body so `continue` always
         // progresses cleanly without skipping the index increment.
         let mut loop_stmts = Vec::with_capacity(typed_body.len() + 2);
-        loop_stmts.push(TypedStmt::let_binding(var_span, var_local, get_elem));
+        loop_stmts.push(bind_elem_stmt);
         loop_stmts.push(TypedStmt::let_binding(
             span,
             idx_local,
@@ -2572,7 +2620,8 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
             ExprKind::Specialize { .. }
             | ExprKind::ListLiteral { .. }
-            | ExprKind::MapLiteral { .. } => Err(semantic(
+            | ExprKind::MapLiteral { .. }
+            | ExprKind::FixedArrayRepeat { .. } => Err(semantic(
                 "QI4401",
                 "generic application or collection literal was not instantiated",
                 expr.span,
@@ -3949,10 +3998,30 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             ));
         }
         let value = self.type_expr(context, &args[0])?;
+        if let Type::Named(struct_id) = &value.ty {
+            let fixed = {
+                let schema = self.schema.as_ref().unwrap();
+                let decl = schema.declaration(struct_id).unwrap();
+                crate::decode_fixed_array_struct_name(&decl.name).map(|(en, len)| {
+                    let ety = match en {
+                        "Int" => Type::Int,
+                        "Float" => Type::Float,
+                        "Bool" => Type::Bool,
+                        _ => unreachable!(),
+                    };
+                    (struct_id.clone(), ety, len)
+                })
+            };
+            if let Some((struct_id, elem_ty, arr_len)) = fixed {
+                return self.type_fixed_array_call(
+                    context, callee, value, struct_id, elem_ty, arr_len, args, span,
+                );
+            }
+        }
         let Type::List(ty) = &value.ty else {
             return Err(semantic(
                 "QI4102",
-                format!("`{callee}` requires a List as its first argument"),
+                format!("`{callee}` requires a List or fixed-size array as its first argument"),
                 args[0].span,
             ));
         };
@@ -4088,6 +4157,315 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             ty: result_type,
             kind,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn type_fixed_array_call(
+        &mut self,
+        context: &mut FnContext,
+        callee: &str,
+        value: TypedExpr,
+        struct_id: SchemaTypeId,
+        elem_ty: Type,
+        arr_len: usize,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, SemanticError> {
+        let arr_ty = Type::Named(struct_id.clone());
+        let spill_arr = |context: &mut FnContext, val: TypedExpr| -> LocalId {
+            if let TypedExprKind::Local(id) = val.kind {
+                return id;
+            }
+            let id = LocalId::new(context.next_local);
+            context.next_local += 1;
+            context.locals.push(TypedLocal::new(
+                id,
+                format!("$qi$farr${}", id.raw()),
+                val.span,
+                val.ty.clone(),
+            ));
+            context
+                .pending_stmts
+                .push(TypedStmt::let_binding(val.span, id, val));
+            id
+        };
+        let emit_bounds_guard = |context: &mut FnContext, idx_local: LocalId, sp: Span| {
+            let trap_local = LocalId::new(context.next_local);
+            context.next_local += 1;
+            context.locals.push(TypedLocal::new(
+                trap_local,
+                format!("$qi$oob${}", trap_local.raw()),
+                sp,
+                Type::Int,
+            ));
+            let div_zero = TypedExpr::binary(
+                sp,
+                BinaryOperator::Divide,
+                TypedExpr::integer(sp, 1),
+                TypedExpr::integer(sp, 0),
+            );
+            let lt_zero = TypedExpr::binary(
+                sp,
+                BinaryOperator::LessThan,
+                TypedExpr::local(sp, idx_local, Type::Int),
+                TypedExpr::integer(sp, 0),
+            );
+            let ge_len = TypedExpr::binary(
+                sp,
+                BinaryOperator::GreaterOrEqual,
+                TypedExpr::local(sp, idx_local, Type::Int),
+                TypedExpr::integer(sp, arr_len as i64),
+            );
+            context.pending_stmts.push(TypedStmt::conditional(
+                sp,
+                lt_zero,
+                TypedBlock::new(sp, vec![TypedStmt::let_binding(sp, trap_local, div_zero.clone())]),
+                None,
+            ));
+            context.pending_stmts.push(TypedStmt::conditional(
+                sp,
+                ge_len,
+                TypedBlock::new(sp, vec![TypedStmt::let_binding(sp, trap_local, div_zero)]),
+                None,
+            ));
+        };
+
+        match callee {
+            "list_length" => {
+                let _ = spill_arr(context, value);
+                Ok(TypedExpr::integer(span, arr_len as i64))
+            }
+            "list_get" => {
+                let index = self.type_expr(context, &args[1])?;
+                if index.ty != Type::Int {
+                    return Err(semantic(
+                        "QI4102",
+                        "fixed-size array index must be Int",
+                        args[1].span,
+                    ));
+                }
+                if let TypedExprKind::Int(k) = index.kind {
+                    if k < 0 || k >= arr_len as i64 {
+                        return Err(semantic(
+                            "QI4603",
+                            format!(
+                                "fixed-size array index {k} out of bounds for length {arr_len}"
+                            ),
+                            args[1].span,
+                        ));
+                    }
+                    return Ok(TypedExpr {
+                        span,
+                        ty: elem_ty,
+                        kind: TypedExprKind::FieldRead {
+                            value: Box::new(value),
+                            field: k as usize,
+                            field_span: args[1].span,
+                        },
+                    });
+                }
+                let arr_local = spill_arr(context, value);
+                let idx_local = if let TypedExprKind::Local(id) = index.kind {
+                    id
+                } else {
+                    let id = LocalId::new(context.next_local);
+                    context.next_local += 1;
+                    context.locals.push(TypedLocal::new(
+                        id,
+                        format!("$qi$fidx${}", id.raw()),
+                        index.span,
+                        Type::Int,
+                    ));
+                    context
+                        .pending_stmts
+                        .push(TypedStmt::let_binding(index.span, id, index));
+                    id
+                };
+                emit_bounds_guard(context, idx_local, span);
+                let res_local = LocalId::new(context.next_local);
+                context.next_local += 1;
+                context.locals.push(TypedLocal::new(
+                    res_local,
+                    format!("$qi$fget${}", res_local.raw()),
+                    span,
+                    elem_ty.clone(),
+                ));
+                let default_val = match &elem_ty {
+                    Type::Int => TypedExpr::integer(span, 0),
+                    Type::Float => TypedExpr::float(span, FiniteFloat::parse("0.0").unwrap()),
+                    Type::Bool => TypedExpr::boolean(span, false),
+                    _ => unreachable!(),
+                };
+                context
+                    .pending_stmts
+                    .push(TypedStmt::let_binding(span, res_local, default_val));
+                context.pending_stmts.push(build_fixed_array_get_tree(
+                    arr_local,
+                    arr_ty,
+                    idx_local,
+                    res_local,
+                    &elem_ty,
+                    0,
+                    arr_len,
+                    span,
+                ));
+                Ok(TypedExpr::local(span, res_local, elem_ty))
+            }
+            "list_set" => {
+                let index = self.type_expr(context, &args[1])?;
+                if index.ty != Type::Int {
+                    return Err(semantic(
+                        "QI4102",
+                        "list_set index must be Int",
+                        args[1].span,
+                    ));
+                }
+                let item = self.type_expr(context, &args[2])?;
+                let item = self.coerce_to_expected(item, &elem_ty, args[2].span)?;
+                if item.ty != elem_ty {
+                    return Err(semantic(
+                        "QI4102",
+                        "list_set item must exactly match the fixed-size array element type",
+                        args[2].span,
+                    ));
+                }
+                let arr_local = spill_arr(context, value);
+                if let TypedExprKind::Int(k) = index.kind {
+                    if k < 0 || k >= arr_len as i64 {
+                        return Err(semantic(
+                            "QI4603",
+                            format!(
+                                "fixed-size array index {k} out of bounds for length {arr_len}"
+                            ),
+                            args[1].span,
+                        ));
+                    }
+                    let ku = k as usize;
+                    let mut fields = Vec::with_capacity(arr_len);
+                    let mut item_opt = Some(item);
+                    for i in 0..arr_len {
+                        let fval = if i == ku {
+                            item_opt.take().unwrap()
+                        } else {
+                            TypedExpr {
+                                span,
+                                ty: elem_ty.clone(),
+                                kind: TypedExprKind::FieldRead {
+                                    value: Box::new(TypedExpr::local(
+                                        span,
+                                        arr_local,
+                                        arr_ty.clone(),
+                                    )),
+                                    field: i,
+                                    field_span: span,
+                                },
+                            }
+                        };
+                        fields.push(TypedFieldInitializer {
+                            field: i,
+                            span,
+                            value: fval,
+                        });
+                    }
+                    return Ok(TypedExpr {
+                        span,
+                        ty: arr_ty,
+                        kind: TypedExprKind::StructConstruct {
+                            ty: struct_id,
+                            fields,
+                        },
+                    });
+                }
+                let idx_local = if let TypedExprKind::Local(id) = index.kind {
+                    id
+                } else {
+                    let id = LocalId::new(context.next_local);
+                    context.next_local += 1;
+                    context.locals.push(TypedLocal::new(
+                        id,
+                        format!("$qi$fidx${}", id.raw()),
+                        index.span,
+                        Type::Int,
+                    ));
+                    context
+                        .pending_stmts
+                        .push(TypedStmt::let_binding(index.span, id, index));
+                    id
+                };
+                let item_local = LocalId::new(context.next_local);
+                context.next_local += 1;
+                context.locals.push(TypedLocal::new(
+                    item_local,
+                    format!("$qi$fitem${}", item_local.raw()),
+                    item.span,
+                    elem_ty.clone(),
+                ));
+                context
+                    .pending_stmts
+                    .push(TypedStmt::let_binding(item.span, item_local, item));
+                emit_bounds_guard(context, idx_local, span);
+                let mut fields = Vec::with_capacity(arr_len);
+                for i in 0..arr_len {
+                    let f_local = LocalId::new(context.next_local);
+                    context.next_local += 1;
+                    context.locals.push(TypedLocal::new(
+                        f_local,
+                        format!("$qi$fset${}_{i}", f_local.raw()),
+                        span,
+                        elem_ty.clone(),
+                    ));
+                    let orig = TypedExpr {
+                        span,
+                        ty: elem_ty.clone(),
+                        kind: TypedExprKind::FieldRead {
+                            value: Box::new(TypedExpr::local(span, arr_local, arr_ty.clone())),
+                            field: i,
+                            field_span: span,
+                        },
+                    };
+                    context
+                        .pending_stmts
+                        .push(TypedStmt::let_binding(span, f_local, orig));
+                    let cond = TypedExpr::binary(
+                        span,
+                        BinaryOperator::Equal,
+                        TypedExpr::local(span, idx_local, Type::Int),
+                        TypedExpr::integer(span, i as i64),
+                    );
+                    context.pending_stmts.push(TypedStmt::conditional(
+                        span,
+                        cond,
+                        TypedBlock::new(
+                            span,
+                            vec![TypedStmt::let_binding(
+                                span,
+                                f_local,
+                                TypedExpr::local(span, item_local, elem_ty.clone()),
+                            )],
+                        ),
+                        None,
+                    ));
+                    fields.push(TypedFieldInitializer {
+                        field: i,
+                        span,
+                        value: TypedExpr::local(span, f_local, elem_ty.clone()),
+                    });
+                }
+                Ok(TypedExpr {
+                    span,
+                    ty: arr_ty,
+                    kind: TypedExprKind::StructConstruct {
+                        ty: struct_id,
+                        fields,
+                    },
+                })
+            }
+            _ => Err(semantic(
+                "QI4603",
+                format!("`{callee}` cannot resize fixed-size POD array `[T; {arr_len}]`"),
+                span,
+            )),
+        }
     }
 
     fn type_system_call(
@@ -4712,10 +5090,10 @@ fn resolve_type(
                     })?,
             )
         }
-        TypeName::Applied { span, .. } => {
+        TypeName::Applied { span, .. } | TypeName::FixedArray { span, .. } => {
             return Err(semantic(
                 "QI4401",
-                "generic type was not instantiated",
+                "generic or fixed-array type was not instantiated",
                 *span,
             ))
         }
@@ -4797,10 +5175,10 @@ fn raw_type(ty: &TypeName, names: &HashMap<String, u32>) -> Result<RawType, Sema
                 .get(&function_values::signature_key(ty))
                 .ok_or_else(|| semantic("QI4102", "function signature was not collected", *span))?,
         ),
-        TypeName::Applied { span, .. } => {
+        TypeName::Applied { span, .. } | TypeName::FixedArray { span, .. } => {
             return Err(semantic(
                 "QI4401",
-                "generic type was not instantiated",
+                "generic or fixed-array type was not instantiated",
                 *span,
             ))
         }
@@ -5348,6 +5726,9 @@ fn collect_schema_mentions<'a>(
                 ExprKind::ListLiteral { elements } => {
                     pending.extend(elements.iter().rev().map(Visit::Expression));
                 }
+                ExprKind::FixedArrayRepeat { value, .. } => {
+                    pending.push(Visit::Expression(value));
+                }
                 ExprKind::ListInit { ty, elements } => {
                     pending.extend(elements.iter().rev().map(Visit::Expression));
                     pending.push(Visit::Type(ty));
@@ -5592,4 +5973,64 @@ fn module_stem(path: &str) -> String {
         .strip_suffix(".qi")
         .unwrap_or(after_slash)
         .to_string()
+}
+
+/// Builds a balanced O(log N) binary-search `if` tree selecting `arr_local.e{idx}`
+/// into `out_local`, staying 100% within pure checked HIR + unboxed POD JIT opcodes.
+#[allow(clippy::too_many_arguments)]
+fn build_fixed_array_get_tree(
+    arr_local: LocalId,
+    arr_ty: Type,
+    idx_local: LocalId,
+    out_local: LocalId,
+    elem_ty: &Type,
+    lo: usize,
+    hi: usize,
+    span: Span,
+) -> TypedStmt {
+    if hi - lo <= 1 {
+        let read = TypedExpr {
+            span,
+            ty: elem_ty.clone(),
+            kind: TypedExprKind::FieldRead {
+                value: Box::new(TypedExpr::local(span, arr_local, arr_ty)),
+                field: lo,
+                field_span: span,
+            },
+        };
+        return TypedStmt::let_binding(span, out_local, read);
+    }
+    let mid = lo + (hi - lo) / 2;
+    let cond = TypedExpr::binary(
+        span,
+        BinaryOperator::LessThan,
+        TypedExpr::local(span, idx_local, Type::Int),
+        TypedExpr::integer(span, mid as i64),
+    );
+    let left_stmt = build_fixed_array_get_tree(
+        arr_local,
+        arr_ty.clone(),
+        idx_local,
+        out_local,
+        elem_ty,
+        lo,
+        mid,
+        span,
+    );
+    let right_stmt = build_fixed_array_get_tree(
+        arr_local,
+        arr_ty,
+        idx_local,
+        out_local,
+        elem_ty,
+        mid,
+        hi,
+        span,
+    );
+    TypedStmt::conditional(
+        span,
+        cond,
+        TypedBlock::new(span, vec![left_stmt]),
+        Some(TypedBlock::new(span, vec![right_stmt])),
+    )
 }
