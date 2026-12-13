@@ -181,7 +181,25 @@ fn metadata(program: &VerifiedProgram, map: &SourceMap) -> ArtifactMetadata {
     ArtifactMetadata { sources, types }
 }
 
-fn compile(file: Option<&Path>) -> Result<(String, Vec<u8>, Value), CliError> {
+pub(crate) fn encode_verified_bytes(
+    verified: &VerifiedProgram,
+    map: &SourceMap,
+) -> Result<Vec<u8>, CliError> {
+    encode_latest_artifact(verified, &metadata(verified, map), &Policy::new().options())
+        .map_err(|error| problem(error.to_string()))
+}
+
+pub(crate) fn decode_verified_bytes(bytes: &[u8]) -> Result<VerifiedProgram, CliError> {
+    let policy = Policy::new();
+    let decoded = decode_artifact(bytes, &policy.options())
+        .map_err(|error| problem(error.to_string()))?;
+    match decoded.program {
+        DecodedProgram::Typed(program) | DecodedProgram::Application(program) => Ok(program),
+        DecodedProgram::Legacy(_) => Err(problem("legacy artifact cannot decode as typed cache")),
+    }
+}
+
+fn compile(file: Option<&Path>, no_dce: bool) -> Result<(String, Vec<u8>, Value), CliError> {
     let (pkg_name, loaded, manifests) = match file {
         Some(path) => {
             let stem = path
@@ -201,7 +219,8 @@ fn compile(file: Option<&Path>) -> Result<(String, Vec<u8>, Value), CliError> {
             )
         }
     };
-    let analyzed = crate::analyze_loaded_project(loaded)?;
+    let dce = crate::cache::effective_dce(no_dce, qi_frontend::DcePolicy::PruneQiStd);
+    let analyzed = crate::analyze_loaded_project_with_dce(loaded, dce)?;
     let verified = prepare(&analyzed)?;
     let bytes = encode_latest_artifact(
         &verified,
@@ -270,8 +289,12 @@ fn publish(path: &Path, bytes: &[u8], identity: &Value) -> Result<(), CliError> 
     Ok(())
 }
 
-pub(crate) fn build(file: Option<&Path>, output: Option<&Path>) -> Result<String, CliError> {
-    let (name, bytes, identity) = compile(file)?;
+pub(crate) fn build_with_options(
+    file: Option<&Path>,
+    output: Option<&Path>,
+    no_dce: bool,
+) -> Result<String, CliError> {
+    let (name, bytes, identity) = compile(file, no_dce)?;
     let source_identity =
         serde_json::to_vec_pretty(&identity).map_err(|error| problem(error.to_string()))?;
     let digest = fingerprint(&source_identity);
@@ -387,7 +410,7 @@ pub(crate) fn run_artifact(path: &Path) -> Result<String, CliError> {
 }
 
 pub(crate) fn pack(output: Option<&Path>) -> Result<String, CliError> {
-    let (name, bytes, identity) = compile(None)?;
+    let (name, bytes, identity) = compile(None, false)?;
     let executable = std::env::current_exe().map_err(|error| problem(error.to_string()))?;
     let runner = read_bounded(&executable, 512 * 1_048_576)?;
     let default = PathBuf::from("dist").join(&name);

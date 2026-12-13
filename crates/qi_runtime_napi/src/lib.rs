@@ -610,6 +610,104 @@ unsafe extern "C" fn cb_registry_invoke_bin(env: NapiEnv, info: NapiCallbackInfo
     })
 }
 
+unsafe extern "C" fn cb_math_route_frame(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0, a1] = get_args::<2>(env, info, t).map_err(str::to_owned)?;
+        let in_buf = read_buf(env, a0, t).map_err(str::to_owned)?;
+        let out_slice = read_buf_mut_slice(env, a1, t).map_err(str::to_owned)?;
+        let rc = api::math_route_frame(&in_buf, out_slice);
+        let mut out = ptr::null_mut();
+        (t.create_int32)(env, rc, &mut out);
+        Ok(out)
+    })
+}
+
+unsafe extern "C" fn cb_jin_load_library(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0, a1] = get_args::<2>(env, info, t).map_err(str::to_owned)?;
+        let path_b = read_buf(env, a0, t).map_err(str::to_owned)?;
+        let sha_b = read_buf(env, a1, t).map_err(str::to_owned)?;
+        let path_str = std::str::from_utf8(&path_b).map_err(|_| "path must be UTF-8".to_owned())?;
+        let sha_opt = if sha_b.is_empty() {
+            None
+        } else {
+            Some(std::str::from_utf8(&sha_b).map_err(|_| "sha256 must be UTF-8".to_owned())?)
+        };
+        let handle = api::jin_load_library(path_str, sha_opt);
+        let mut out = ptr::null_mut();
+        (t.create_bigint_int64)(env, handle, &mut out);
+        Ok(out)
+    })
+}
+
+unsafe extern "C" fn cb_jin_contract_sha256(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0] = get_args::<1>(env, info, t).map_err(str::to_owned)?;
+        let lib_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        match api::jin_contract_sha256(lib_h) {
+            Ok(bytes) => Ok(raw_buf(env, t, &bytes)),
+            Err(_) => Ok(raw_buf(env, t, &[])),
+        }
+    })
+}
+
+unsafe extern "C" fn cb_jin_free_library(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0] = get_args::<1>(env, info, t).map_err(str::to_owned)?;
+        let lib_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        let rc = api::jin_free_library(lib_h);
+        let mut out = ptr::null_mut();
+        (t.create_int32)(env, rc, &mut out);
+        Ok(out)
+    })
+}
+
+unsafe extern "C" fn cb_jin_bind_pod_v1(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0, a1] = get_args::<2>(env, info, t).map_err(str::to_owned)?;
+        let lib_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        let sym_b = read_buf(env, a1, t).map_err(str::to_owned)?;
+        let sym_str = std::str::from_utf8(&sym_b).map_err(|_| "symbol must be UTF-8".to_owned())?;
+        let handle = api::jin_bind_pod_v1(lib_h, sym_str);
+        let mut out = ptr::null_mut();
+        (t.create_bigint_int64)(env, handle, &mut out);
+        Ok(out)
+    })
+}
+
+unsafe extern "C" fn cb_jin_invoke_bound_pod_v1(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0, a1, a2, a3, a4] = get_args::<5>(env, info, t).map_err(str::to_owned)?;
+        let sym_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        let in_buf = read_buf(env, a1, t).map_err(str::to_owned)?;
+        let out_slice = read_buf_mut_slice(env, a2, t).map_err(str::to_owned)?;
+        let cancel_h = read_i64(env, a3, t).map_err(str::to_owned)?;
+        let timeout_ms = read_i64(env, a4, t).map_err(str::to_owned)?.max(0) as u64;
+        let mut resp = [0u8; 8];
+        match api::jin_invoke_bound_pod_v1(sym_h, &in_buf, out_slice, cancel_h, timeout_ms) {
+            Ok(written) => {
+                resp[0..4].copy_from_slice(&0i32.to_le_bytes());
+                resp[4..8].copy_from_slice(&(written as u32).to_le_bytes());
+            }
+            Err(code) => {
+                resp[0..4].copy_from_slice(&code.to_le_bytes());
+            }
+        }
+        Ok(raw_buf(env, t, &resp))
+    })
+}
+
+unsafe extern "C" fn cb_jin_free_symbol(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0] = get_args::<1>(env, info, t).map_err(str::to_owned)?;
+        let sym_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        let rc = api::jin_free_symbol(sym_h);
+        let mut out = ptr::null_mut();
+        (t.create_int32)(env, rc, &mut out);
+        Ok(out)
+    })
+}
+
 unsafe fn export_fn(env: NapiEnv, exports: NapiValue, t: &NapiTable, name: &CStr, cb: NapiCallback) {
     let mut fn_val = ptr::null_mut();
     if (t.create_function)(env, name.as_ptr(), usize::MAX, cb, ptr::null_mut(), &mut fn_val) == NAPI_OK {
@@ -657,6 +755,13 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
         (b"registryInvokePod\0", cb_registry_invoke_pod),
         (b"invokeBin\0", cb_invoke_bin),
         (b"registryInvokeBin\0", cb_registry_invoke_bin),
+        (b"mathRouteFrame\0", cb_math_route_frame),
+        (b"jinLoadLibrary\0", cb_jin_load_library),
+        (b"jinContractSha256\0", cb_jin_contract_sha256),
+        (b"jinFreeLibrary\0", cb_jin_free_library),
+        (b"jinBindPodV1\0", cb_jin_bind_pod_v1),
+        (b"jinInvokeBoundPodV1\0", cb_jin_invoke_bound_pod_v1),
+        (b"jinFreeSymbol\0", cb_jin_free_symbol),
     ];
     for &(name_bytes, cb) in entries {
         let cname = CStr::from_bytes_with_nul_unchecked(name_bytes);

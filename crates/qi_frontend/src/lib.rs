@@ -18,18 +18,112 @@
 //! identifier contract. Direct legacy files retain their flat declaration names.
 
 pub mod ast;
+pub mod dce;
 pub mod lexer;
 pub mod parser;
 pub mod sema;
 
 use lyi_diagnostics::{Diagnostic, SourceId};
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ast::SourceUnit;
+pub use dce::{prune_to_entry, DcePolicy};
 use lexer::LexError;
 use parser::ParseError;
 use sema::SemanticError;
 pub use sema::{SourceBindingType, SourceDefinition, SourceImportAlias, SourceNavigation};
+
+const PARSE_CACHE_MIN_BYTES: usize = 256;
+const PARSE_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+struct CachedParsedUnit {
+    source_id: SourceId,
+    name: String,
+    text: String,
+    unit: Arc<SourceUnit>,
+}
+
+fn parse_cache() -> &'static RwLock<HashMap<(u32, u64, u64), CachedParsedUnit>> {
+    static CACHE: OnceLock<RwLock<HashMap<(u32, u64, u64), CachedParsedUnit>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Returns the current number of entries in the process-wide parsed AST cache.
+pub fn parse_cache_len() -> usize {
+    parse_cache()
+        .read()
+        .map(|guard| guard.len())
+        .unwrap_or(0)
+}
+
+/// Clears the process-wide parsed AST cache.
+pub fn clear_parse_cache() {
+    if let Ok(mut guard) = parse_cache().write() {
+        guard.clear();
+    }
+}
+
+/// Pre-parses a slice of source files into the process-wide AST cache so
+/// subsequent parallel compilations (such as `qi test` workers) reuse the
+/// immutable parsed units without redundant lexing/parsing.
+pub fn prewarm_parse_cache(files: &[QiSourceFile], source_ids: &[SourceId]) {
+    let entries: Vec<((u32, u64, u64), CachedParsedUnit)> = files
+        .iter()
+        .zip(source_ids.iter())
+        .filter(|(file, _)| file.text.len() >= PARSE_CACHE_MIN_BYTES)
+        .filter_map(|(file, source_id)| {
+            let key = (
+                source_id.raw(),
+                fnv1a_64(file.name.as_bytes()),
+                fnv1a_64(file.text.as_bytes()),
+            );
+            if let Ok(guard) = parse_cache().read() {
+                if let Some(existing) = guard.get(&key) {
+                    if existing.source_id == *source_id
+                        && existing.name == file.name
+                        && existing.text == file.text
+                    {
+                        return None;
+                    }
+                }
+            }
+            let tokens = lexer::lex_observed(*source_id, &file.text, None).ok()?;
+            let unit = parser::parse_observed(*source_id, &file.name, &tokens, None).ok()?;
+            Some((
+                key,
+                CachedParsedUnit {
+                    source_id: *source_id,
+                    name: file.name.clone(),
+                    text: file.text.clone(),
+                    unit: Arc::new(unit),
+                },
+            ))
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = parse_cache().write() {
+        if guard.len().saturating_add(entries.len()) >= PARSE_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        for (key, cached) in entries {
+            guard.insert(key, cached);
+        }
+    }
+}
 
 /// One input source file, in project-relative path form (`src/main.qi`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,7 +259,17 @@ pub fn analyze_with_source_function_count(
     files: &[QiSourceFile],
     source_ids: &[SourceId],
 ) -> Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>> {
-    analyze_profile(files, source_ids, false, None)
+    analyze_profile_indexed(files, source_ids, false, None, None, DcePolicy::PruneQiStd)
+}
+
+/// Analyzes a project with an explicit [`DcePolicy`] (`None`, `PruneQiStd`, or `EntryOnly`),
+/// returning the typed program and the original source declaration count.
+pub fn analyze_with_dce(
+    files: &[QiSourceFile],
+    source_ids: &[SourceId],
+    dce: DcePolicy,
+) -> Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>> {
+    analyze_profile_indexed(files, source_ids, false, None, None, dce)
 }
 
 /// Performs ordinary analysis and records exact source binding resolutions.
@@ -178,7 +282,14 @@ pub fn analyze_with_definitions(
     Vec<SourceDefinition>,
 ) {
     let definitions = sema::DefinitionIndex::default();
-    let result = analyze_profile_indexed(files, source_ids, false, None, Some(&definitions));
+    let result = analyze_profile_indexed(
+        files,
+        source_ids,
+        false,
+        None,
+        Some(&definitions),
+        DcePolicy::None,
+    );
     (result, definitions.into_definitions())
 }
 
@@ -252,7 +363,14 @@ pub fn analyze_with_navigation_controlled(
 ) {
     let definitions = sema::DefinitionIndex::default();
     let result = with_compile_control(control, |observe| {
-        analyze_profile_indexed(files, source_ids, false, Some(observe), Some(&definitions))
+        analyze_profile_indexed(
+            files,
+            source_ids,
+            false,
+            Some(observe),
+            Some(&definitions),
+            DcePolicy::None,
+        )
     });
     if matches!(result, Err(ControlledCompileError::Abort(_))) {
         return (result, SourceNavigation::default());
@@ -294,7 +412,14 @@ fn analyze_profile(
     application: bool,
     observe: Option<&dyn Fn(u64) -> bool>,
 ) -> Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>> {
-    analyze_profile_indexed(files, source_ids, application, observe, None)
+    analyze_profile_indexed(
+        files,
+        source_ids,
+        application,
+        observe,
+        None,
+        DcePolicy::PruneQiStd,
+    )
 }
 
 fn analyze_profile_indexed(
@@ -303,18 +428,42 @@ fn analyze_profile_indexed(
     application: bool,
     observe: Option<&dyn Fn(u64) -> bool>,
     definitions: Option<&sema::DefinitionIndex>,
+    dce: DcePolicy,
 ) -> Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>> {
     if observe.is_some_and(|observe| !observe(1)) {
         return Err(Vec::new());
     }
     let mut diagnostics = Vec::new();
     let mut units: Vec<SourceUnit> = Vec::with_capacity(files.len());
+    let allow_parse_cache = observe.is_none() && definitions.is_none();
 
     // Frontend stage 1+2: lex and parse every file, collecting diagnostics.
     for (file, source_id) in files.iter().zip(source_ids.iter()) {
         if observe.is_some_and(|observe| !observe(1)) {
             return Err(diagnostics);
         }
+        let cache_key = if allow_parse_cache && file.text.len() >= PARSE_CACHE_MIN_BYTES {
+            let key = (
+                source_id.raw(),
+                fnv1a_64(file.name.as_bytes()),
+                fnv1a_64(file.text.as_bytes()),
+            );
+            if let Ok(guard) = parse_cache().read() {
+                if let Some(entry) = guard.get(&key) {
+                    if entry.source_id == *source_id
+                        && entry.name == file.name
+                        && entry.text == file.text
+                    {
+                        units.push((*entry.unit).clone());
+                        continue;
+                    }
+                }
+            }
+            Some(key)
+        } else {
+            None
+        };
+
         let tokens = match lexer::lex_observed(*source_id, &file.text, observe) {
             Ok(tokens) => tokens,
             Err(error) => {
@@ -329,7 +478,23 @@ fn analyze_profile_indexed(
             definitions.record_tokens(*source_id, &tokens);
         }
         match parser::parse_observed(*source_id, &file.name, &tokens, observe) {
-            Ok(unit) => units.push(unit),
+            Ok(unit) => {
+                if let Some(key) = cache_key {
+                    let cached = CachedParsedUnit {
+                        source_id: *source_id,
+                        name: file.name.clone(),
+                        text: file.text.clone(),
+                        unit: Arc::new(unit.clone()),
+                    };
+                    if let Ok(mut guard) = parse_cache().write() {
+                        if guard.len() >= PARSE_CACHE_MAX_ENTRIES {
+                            guard.clear();
+                        }
+                        guard.insert(key, cached);
+                    }
+                }
+                units.push(unit);
+            }
             Err(error) => diagnostics.push(parse_diagnostic(&error)),
         }
     }
@@ -351,9 +516,9 @@ fn analyze_profile_indexed(
         .sum();
     // Frontend stage 3: semantic analysis and typed-IR construction.
     let result = if application {
-        sema::analyze_application_units_observed(&units, observe)
+        sema::analyze_application_units_observed(&units, observe, dce)
     } else {
-        sema::analyze_units_indexed(&units, observe, definitions)
+        sema::analyze_units_indexed(&units, observe, definitions, dce)
     };
     result
         .map(|program| (program, source_function_count))

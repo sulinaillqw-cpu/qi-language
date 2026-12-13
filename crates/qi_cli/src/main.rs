@@ -22,14 +22,16 @@ use lyi_vm::{
     CheckedExecutionLimits, CheckedRuntimeErrorKind, ExecutionLimits, ListPolicy, RuntimeError,
     ValueLimits, Vm,
 };
-use qi_frontend::{analyze_with_source_function_count, QiSourceFile};
+use qi_frontend::{analyze_with_dce, DcePolicy, QiSourceFile};
 
 mod ai_native;
 mod artifact;
 mod bench;
 mod bindgen;
+mod cache;
 mod cartridge;
 mod commands;
+mod daemon;
 mod debug_adapter;
 mod dependencies;
 mod formatter;
@@ -108,20 +110,21 @@ fn help_text() -> String {
         "\n",
         "USAGE:\n",
         "    qi new <name> [--template crm|cmdb|guardrail]  Create a new Qi project (never overwrites)\n",
-        "    qi check [FILE.qi] [--json]  Analyze current project or standalone .qi file\n",
-        "    qi run [FILE.qi] [--bounded [--metrics] | --profile|--trace [--json]] [--max-instructions N] [--timeout-ms M]  Execute, profile, or emit OTLP decision trace\n",
+        "    qi check [FILE.qi] [--json] [--daemon]  Analyze current project or standalone .qi file\n",
+        "    qi run [FILE.qi] [--bounded [--metrics] | --profile|--trace [--json]] [--max-instructions N] [--timeout-ms M] [--no-cache] [--no-dce] [--daemon]  Execute, profile, or emit OTLP decision trace\n",
         "    qi eval EXPR           Evaluate a Qi expression or snippet immediately\n",
         "    qi repl                Launch interactive Qi terminal REPL (auto-attaches qi_std)\n",
         "    qi playground [--bind ADDR] [--file FILE.qi]  Launch local interactive Qi Web Playground\n",
-        "    qi build [FILE.qi] [--out FILE]  Compile a verified artifact and source identity\n",
+        "    qi build [FILE.qi] [--out FILE] [--no-dce] [--daemon]  Compile a verified artifact and source identity\n",
         "    qi build --native [FILE.qi] [--out FILE.qiaot] [--c-header FILE.h] [--target host|aarch64-unix] [--json]  Export SHA-256-sealed native AOT machine code\n",
         "    qi bindgen FILE.qi [--lang c|rust|jin|all] [--out-dir DIR] [--prefix NAME] [--json]  Generate zero-glue C99/Rust/Jin POD ABI bindings\n",
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
         "    qi run-native FILE.qiaot [--function NAME] [--arg VAL ...] [--max-instructions N] [--timeout-ms N] [--json]  Load & run native AOT artifact with zero compile latency\n",
         "    qi audit FILE.qi [--dataset FILE.jsonl] [--function NAME] [--fuzz-iters N] [--json]  One-command static check + golden replay + adversarial fuzz audit\n",
-        "    qi test [--filter SUBSTR] [--jobs auto|N] [--metrics] [--coverage] [--json]  Compile and run tests/*.qi entries\n",
+        "    qi test [--filter SUBSTR] [--jobs auto|N] [--metrics] [--coverage] [--no-cache] [--json]  Compile and run tests/*.qi entries\n",
         "    qi fuzz [FILE.qi] --function NAME [--iterations N] [--seed S] [--jobs auto|N] [--max-instructions M] [--save-corpus FILE] [--json]  Seeded boundary & adversarial fuzzer\n",
-        "    qi replay --dataset FILE.jsonl [--golden FILE.jsonl] [--record] [--source FILE.qi] [--artifact FILE.lybc] [--project DIR] [--function NAME] [--jobs auto|N] [--max-instructions N] [--timeout-ms N] [--json]\n",
+        "    qi replay --dataset FILE.jsonl [--golden FILE.jsonl] [--record] [--source FILE.qi] [--artifact FILE.lybc] [--project DIR] [--function NAME] [--jobs auto|N] [--max-instructions N] [--timeout-ms N] [--no-cache] [--json]\n",
+        "    qi daemon start [--idle-secs N] | status [--json] | stop  Opt-in warm local worker (default off, auto-exits after 300s idle)\n",
         "    qi bench [--dataset FILE.jsonl] [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--function NAME] [--iterations N] [--warmup N] [--save FILE.json] [--baseline FILE.json] [--max-instruction-regression-pct P] [--json]\n",
         "    qi cartridge keygen --private FILE --public FILE [--force] [--json]\n",
         "    qi cartridge sign --tenant ID --version V (--sign-key FILE | --publisher DIR) --out FILE [--source FILE.qi | --artifact FILE.lybc | --project DIR] [--force] [--json]\n",
@@ -208,7 +211,21 @@ fn main() -> ExitCode {
 
 /// Command routing; stdout for results, stderr for failures.
 fn dispatch(args: &[String]) -> Result<String, CliError> {
+    if args.iter().any(|arg| arg == "--daemon") {
+        let stripped: Vec<String> = args
+            .iter()
+            .filter(|arg| arg.as_str() != "--daemon")
+            .cloned()
+            .collect();
+        if matches!(
+            stripped.first().map(String::as_str),
+            Some("run" | "check" | "build" | "test" | "replay" | "audit")
+        ) {
+            return daemon::forward_cli(&stripped);
+        }
+    }
     match args {
+        [command, rest @ ..] if command == "daemon" => daemon::dispatch(rest),
         [] => Err(CliError::Usage("a command is required".into())),
         [flag] if flag == "--help" || flag == "-h" => Ok(help_text()),
         [flag] if flag == "--version" || flag == "-V" => Ok(format!(
@@ -246,28 +263,12 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command, flag, expr] if command == "eval" && flag == "--bounded" => {
             run_inline_eval(expr)
         }
-        [command] if command == "build" => artifact::build(None, None),
-        [command, flag, path] if command == "build" && flag == "--out" => {
-            artifact::build(None, Some(Path::new(path)))
-        }
-        [command, file] if command == "build" && is_qi_file_arg(file) => {
-            artifact::build(Some(Path::new(file)), None)
-        }
-        [command, file, flag, path]
-            if command == "build" && is_qi_file_arg(file) && flag == "--out" =>
-        {
-            artifact::build(Some(Path::new(file)), Some(Path::new(path)))
-        }
-        [command, flag, path, file]
-            if command == "build" && flag == "--out" && is_qi_file_arg(file) =>
-        {
-            artifact::build(Some(Path::new(file)), Some(Path::new(path)))
-        }
         [command, rest @ ..]
             if command == "build" && rest.iter().any(|a| a == "--native") =>
         {
             artifact::build_native(rest)
         }
+        [command, rest @ ..] if command == "build" => dispatch_build(rest),
         [command, path] if command == "run-artifact" => artifact::run_artifact(Path::new(path)),
         [command, rest @ ..] if command == "run-native" => artifact::run_native(rest),
         [command, rest @ ..] if command == "audit" => ai_native::audit_command(rest),
@@ -415,6 +416,8 @@ pub(crate) struct RunOptions {
     pub(crate) mode: RunMode,
     pub(crate) max_instructions: Option<u64>,
     pub(crate) timeout_ms: Option<u64>,
+    pub(crate) no_cache: bool,
+    pub(crate) no_dce: bool,
 }
 
 const INTERACTIVE_MAX_INSTRUCTIONS: u64 = 50_000_000;
@@ -531,6 +534,14 @@ fn frontend_pass() -> Result<AnalyzedProject, CliError> {
 }
 
 fn analyze_loaded_project(project: LoadedProject) -> Result<AnalyzedProject, CliError> {
+    let dce = cache::effective_dce(false, DcePolicy::PruneQiStd);
+    analyze_loaded_project_with_dce(project, dce)
+}
+
+fn analyze_loaded_project_with_dce(
+    project: LoadedProject,
+    dce: DcePolicy,
+) -> Result<AnalyzedProject, CliError> {
     let files: Vec<QiSourceFile> = project
         .sources
         .iter()
@@ -538,15 +549,59 @@ fn analyze_loaded_project(project: LoadedProject) -> Result<AnalyzedProject, Cli
         .collect();
     let ids: Vec<SourceId> = project.sources.iter().map(|item| item.source_id).collect();
 
-    let (program, source_function_count) = analyze_with_source_function_count(&files, &ids)
-        .map_err(|diagnostics| CliError::Diagnostics {
+    let (program, source_function_count) = analyze_with_dce(&files, &ids, dce).map_err(|diagnostics| {
+        CliError::Diagnostics {
             rendered: render_diagnostics(&project.map, &diagnostics),
-        })?;
+        }
+    })?;
     Ok(AnalyzedProject {
         program,
         map: project.map,
         source_function_count,
     })
+}
+
+fn dispatch_build(args: &[String]) -> Result<String, CliError> {
+    let mut file: Option<&Path> = None;
+    let mut output: Option<&Path> = None;
+    let mut no_dce = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                if output.is_some() {
+                    return Err(CliError::Usage("duplicate `--out` flag".into()));
+                }
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage("`qi build --out` requires an output path".into())
+                })?;
+                output = Some(Path::new(val));
+                i += 2;
+            }
+            "--no-dce" => {
+                if no_dce {
+                    return Err(CliError::Usage("duplicate `--no-dce` flag".into()));
+                }
+                no_dce = true;
+                i += 1;
+            }
+            arg if is_qi_file_arg(arg) => {
+                if file.is_some() {
+                    return Err(CliError::Usage(
+                        "`qi build` accepts at most one .qi file path".into(),
+                    ));
+                }
+                file = Some(Path::new(arg));
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown argument `{other}` for `qi build`; see qi --help"
+                )));
+            }
+        }
+    }
+    artifact::build_with_options(file, output, no_dce)
 }
 
 /// `qi check`: frontend only; no bytecode, no execution.
@@ -578,6 +633,8 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
     let mut as_json = false;
     let mut max_instructions: Option<u64> = None;
     let mut timeout_ms: Option<u64> = None;
+    let mut no_cache = false;
+    let mut no_dce = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -656,6 +713,20 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
                 timeout_ms = Some(parsed);
                 i += 2;
             }
+            "--no-cache" => {
+                if no_cache {
+                    return Err(CliError::Usage("duplicate `--no-cache` flag".into()));
+                }
+                no_cache = true;
+                i += 1;
+            }
+            "--no-dce" => {
+                if no_dce {
+                    return Err(CliError::Usage("duplicate `--no-dce` flag".into()));
+                }
+                no_dce = true;
+                i += 1;
+            }
             arg if is_qi_file_arg(arg) => {
                 if file.is_some() {
                     return Err(CliError::Usage(
@@ -707,6 +778,8 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
         },
         max_instructions,
         timeout_ms,
+        no_cache,
+        no_dce,
     };
     if metrics {
         if !bounded {
@@ -743,15 +816,39 @@ fn run_inline_eval(snippet: &str) -> Result<String, CliError> {
             mode: RunMode::Bounded,
             max_instructions: None,
             timeout_ms: None,
+            no_cache: true,
+            no_dce: false,
         },
     )?;
     Ok(out.trim_end_matches(&['\r', '\n'][..]).to_owned())
 }
 
 fn run_loaded_project(loaded: LoadedProject, options: RunOptions) -> Result<String, CliError> {
-    let analyzed = analyze_loaded_project(loaded)?;
+    let dce = cache::effective_dce(options.no_dce, DcePolicy::PruneQiStd);
+    let files: Vec<QiSourceFile> = loaded.sources.iter().map(|s| s.file.clone()).collect();
+    let may_use_read_line = files.iter().any(|f| f.text.contains("read_line"));
+    let cache_key = if cache::cache_enabled(options.no_cache)
+        && cache::should_cache_sources(&files)
+        && !may_use_read_line
+    {
+        Some(cache::compute_key("run_entry", dce, &files))
+    } else {
+        None
+    };
+
+    if let Some(ref key) = cache_key {
+        if let Some(verified) = cache::load_verified(key) {
+            let limits = checked_limits_for(options);
+            return execute_prepared_with_limits(&verified, &loaded.map, &limits);
+        }
+    }
+
+    let mut analyzed = analyze_loaded_project_with_dce(loaded, dce)?;
+    if dce != DcePolicy::None {
+        analyzed.program = qi_frontend::prune_to_entry(analyzed.program);
+    }
     if analyzed.program.schema().is_some() {
-        return run_aggregate_project(&analyzed, options);
+        return run_aggregate_project_cached(&analyzed, options, cache_key.as_deref());
     }
     let bytecode =
         lower_typed_program(&analyzed.program).map_err(|error| CliError::Diagnostics {
@@ -767,7 +864,7 @@ fn run_loaded_project(loaded: LoadedProject, options: RunOptions) -> Result<Stri
                 || instruction.requires_v13()
         })
     }) {
-        return run_aggregate_project(&analyzed, options);
+        return run_aggregate_project_cached(&analyzed, options, cache_key.as_deref());
     }
     let uses_input_line = bytecode.functions.iter().any(|function| {
         function
@@ -796,9 +893,10 @@ fn run_loaded_project(loaded: LoadedProject, options: RunOptions) -> Result<Stri
 
 /// Schema programs and v13+ bytecode programs always use the finite typed
 /// preparation and checked VM path with mode-appropriate limits.
-fn run_aggregate_project(
+fn run_aggregate_project_cached(
     analyzed: &AnalyzedProject,
     options: RunOptions,
+    cache_key: Option<&str>,
 ) -> Result<String, CliError> {
     let bytecode = lower_typed_program_for_preparation(
         &analyzed.program,
@@ -834,6 +932,9 @@ fn run_aggregate_project(
         },
     )
     .map_err(|error| shared_diagnostic(&analyzed.map, "LYI0009", error.to_string(), error.span))?;
+    if let Some(key) = cache_key {
+        cache::store_verified(key, &verified, &analyzed.map);
+    }
     let limits = checked_limits_for(options);
     execute_prepared_with_limits(&verified, &analyzed.map, &limits)
 }
@@ -863,6 +964,8 @@ fn checked_limits() -> CheckedExecutionLimits {
         mode: RunMode::Bounded,
         max_instructions: None,
         timeout_ms: None,
+        no_cache: false,
+        no_dce: false,
     })
 }
 

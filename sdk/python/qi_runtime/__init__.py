@@ -1,6 +1,8 @@
 from .client import (
     BoundFunction,
     CancelToken,
+    JinBoundSymbol,
+    JinLibrary,
     Program,
     QiInvocationError,
     QiRuntime,
@@ -14,6 +16,8 @@ from .wire import QiEnum, QiMap, QiPosStruct, QiSome, decode_bin_response, encod
 __all__ = [
     "BoundFunction",
     "CancelToken",
+    "JinBoundSymbol",
+    "JinLibrary",
     "Program",
     "QiEnum",
     "QiInvocationError",

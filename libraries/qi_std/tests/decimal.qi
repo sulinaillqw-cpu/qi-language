@@ -71,4 +71,16 @@ fun main() {
     assert(is_err(dec.parse("1.2.3")))
     assert(is_err(dec.parse("99999999999999999999")))
     assert(is_err(dec.from_parts(1, 13)))
+
+    // v1.9.0 ergonomic helpers & impl Decimal methods
+    let cents_a = dec.unwrap_or(dec.from_cents(1999), dec.Decimal(mantissa: 0, scale: 2))
+    let cents_b = dec.unwrap_or(dec.from_cents(2501), dec.Decimal(mantissa: 0, scale: 2))
+    let total = dec.add_or(cents_a, cents_b, dec.Decimal(mantissa: 0, scale: 2))
+    assert(dec.format(total) == "45.00" && total.format() == "45.00" && total.is_positive())
+    let diff = dec.sub_or(cents_a, cents_b, dec.Decimal(mantissa: 0, scale: 2))
+    assert(diff.to_string() == "-5.02" && diff.is_negative())
+    let whole = dec.unwrap_or(dec.from_whole(42), dec.Decimal(mantissa: 0, scale: 0))
+    assert(whole.format() == "42" && dec.is_ok(dec.from_whole(0)))
+    let z0 = dec.unwrap_or(dec.zero(2), dec.Decimal(mantissa: 1, scale: 2))
+    assert(z0.is_zero() && !z0.is_positive() && !z0.is_negative())
 }

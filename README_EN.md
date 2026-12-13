@@ -1,4 +1,4 @@
-# Qi (奇语言 / 鳍) v1.8.0
+# Qi (奇语言 / 鳍) v1.9.0
 
 **Qi** is a **deterministic, zero-`unsafe`, bounded-resource policy, rule, and controlled-application programming language** designed for bridging **human intent / business rules / AI guardrails ↔ computing systems** — paired with **Jin** (low-level computing ↔ hardware / native OS I/O & kernels) over a shared Typed IR, checked bytecode (`v10–v16`), and high-performance VM.
 
@@ -14,7 +14,13 @@ Embedding Python/JavaScript inside production services or AI agent gateways risk
 
 1. **Hard Cooperative Bounds (Unified in v1.6.1)**: Every execution enforces instruction, `value_work`, memory slot, call depth, cancellation token, and wall-clock deadline limits. Default `qi run` applies a uniform **50,000,000 instructions / 10,000 ms** limit across both scalar and v13–v16 bytecode (eliminating the hidden 100k cliff and automatically halting `while true {}`), while `qi run --bounded` defaults to **100,000 instructions / 1,000 ms** — both tunable via `--max-instructions N` and `--timeout-ms M`.
 2. **584 MIPS Pure Interpreter (`lyi_vm`, Exact-Accounting Superinstructions + Zero-`unsafe` TLS Value Pool) + Zero-Hash Dual-Arch Unboxed Frame JIT & `.qiaot` Native AOT (`qi_jit`)**: `#![forbid(unsafe_code)]` across CLI, frontend, host SDK, `lyi_stdlib`, and `lyi_vm` (8-byte `CompactOp` stream, 32-instruction register-batched accounting, register-cached `peak_ops`, 6 jump-target-safe exact-accounting superinstructions incl. zero-`Arc`-clone struct field reads, bounded TLS slab reuse, and Bytecode `v16` SWAR `tzcnt` + 2-byte L1-filtered AC/JSON/SSRF primitives — lifting pure-interpreter `lcg_10k` to **`584.5 MIPS` 1T / `7,873.0 MIPS` 32T** and `interface` 32T to **`113,781 RPS`**). Paired with isolated zero-dependency **x86-64 & AArch64 Unboxed Frame/POD JIT (dense O(1) `FunctionId` dispatch tables, zero SipHash: `policy table` `44–49 ns` / `347.75M RPS`, `80B+32B→80B` `57 ns` / `248.37M RPS`) + Host Call Trampoline + SHA-256-sealed `.qiaot` Native AOT** under a bounded **16 MiB / 128-program LRU resident cache**.
-3. **Unified `qi_std.math` Dispatch Layer, Markov-2 Hot/Cold Vault Linkage, First-Class `policy table` & 3-Tier Binary Model (v1.6.1–v1.8.0)**:
+3. **Cold-Start Acceleration, Reachable Tree-Shaking DCE, Default SHA-256 `.qi-cache`, Opt-In `qi daemon`, Unified `qi_std.math` & First-Class `policy table` (v1.6.1–v1.9.0)**:
+   - **v1.9.0 Real Cold-Start Overhaul, Ergonomics & SDK Parity, and Pre-v2.0 Zero-Rust Self-Hosting Milestone**:
+     - **Reachable-Function Tree-Shaking DCE + Process-Wide `qi_std` AST Parse Cache**: `qi_frontend` lazily type-checks and lowers only reachable stdlib functions (`--no-dce` / `QI_NO_DCE=1` opts out), shrinking `dec.lybc` by **70.3%** (`63.7 KB → 18.9 KB`, `3.37×`) and the 6-domain `ai_sec.lybc` by **60.9%** (`307.0 KB → 119.9 KB`, `2.56×`), cutting pure cold `--no-cache` runs by `1.42×–1.57×`;
+     - **Default Content-Addressed SHA-256 `.qi-cache` + ThinLTO Binary Slimming**: Disk cache enabled by default in the OS local cache dir (`--no-cache` / `QI_NO_CACHE=1` disables; tamper-self-healing), slashing same-clock `qi run ai_agent_security_pack.qi` from `52.7 ms → 11.5 ms` (**`4.57×`**) and 29-file `qi test libraries/qi_std` from `1,428.0 ms → 79.4 ms` (**`17.99×`**); `[profile.release] lto = "thin"` + `strip = "symbols"` slims `qi.exe` to **`10.33 MiB` (-10.4%)** and `qi_wasm.wasm` to **`2.38 MiB` (-4.6%)**, dropping OS spawn floor below 10 ms (**`9.9 ms`**);
+     - **Opt-In `qi daemon` (Disabled by Default, 300s Idle Auto-Exit)**: Explicit `qi daemon start` / `qi --daemon run|check|build|test|replay|audit` spawns a 256-bit-token loopback warm worker (zero background footprint by default, zero Windows pipe-inheritance hang), reaching **`1.09 ms` median (`0.98 ms` min, `48.3×`)** over direct TCP on the full 6-domain AI Security Pack and **`43.8 ms` (`32.6×`)** on all 29 `qi_std` tests;
+     - **Ergonomics & Multi-Language SDK Parity**: `qi_std.decimal` adds `from_cents`/`from_whole`/`format`/`is_ok`/`unwrap_or`/`add_or`/`sub_or` + `Decimal` methods; `qi_std.math` adds `Point3D` vector ops, `Motor3D::from_rotation_{x,y,z}`, and `Ball64::from_interval/lower/upper/contains`; Python `ctypes` and Node.js `N-API` gain `route_math_op`/`math_route_frame` and `JinLibrary`/`JinBoundSymbol` (verified live against `jin_tier2_math.dll` with `live_handles = 0`);
+     - **Pre-v2.0 Zero-Rust Pure-Jin + Pure-Qi Self-Hosting Milestone (6/6 PASS)**: Pure-Qi self-hosted compiler `native_bootstrap/qi_compiler/qic.qi` adds `enum`/`match`/`Float`/`const`/`@layout(c, size = N)`/hex literals, proves byte-identical fixpoint `SHA-256(qic_c2.lybc) == SHA-256(qic_c3.lybc)` in a `cargo`/`rustc`-stripped cleanroom, and compiles & executes the real `policies/packs/jin_snap_guard.qi` (6 ms, 6/6 POD cases, 0% Rust, all 4 artifacts verified by `lyi_bytecode`).
    - **v1.8.0 Unified `qi_std.math`, Markov-2 + Semantic Vault Linkage & Live 5-Library Jin Tier-2 Interop**:
      - **Embedded `qi_std.math` Dispatch Layer** (CLI, `qi_host_sdk`, and `qi_wasm`): `@layout(c)` `64B → 32B` hardware-calibrated heterogeneous router `route_math_op` compiled via Unboxed Frame JIT (**`82 ns` / `12.13M RPS` 1T, `190.07M RPS` 32T**), routing across all 11 modern math families while hard-rejecting high-D FMM (`dim != 3` → `-101`), un-reranked 1-bit HDC (`-102`), probabilistic Bloom on exact security (`-103`), naive BF16 on exact/ill-conditioned solvers (`-104`), and forced CPU PCIe offload of dense GPU batches > 16 KiB (`-105`); plus high-level `Motor3D`, `Ball64`, `Point3D`, `SpectralOp`/`fwht_small`, `SparseGraph`, `TtMpo4`, `SymplecticOrbit`, and validated `TensorView128` constructors;
      - **`NodeVault` Bounded 2nd-Order Markov Prefetch + Nanosecond 2-Tier `SemanticVaultRouter`**: 2-way associative bounded Markov-2 transition table disambiguating branching chains (`A→B→C` vs `D→B→E`), linked with a zero-lock L1 TLS exact hot-tier probe (`query_and_execute_tiered`) and interleaved 4-bit-plane SWAR `HadamardBitPlaneVault` (exact 16× compression + exact FP32 Top-K rerank): `1,024×64D` **Hot L1 Hit runs in `377 ns` (`2.65M RPS` 1T / `34.53M RPS` 32T, `peak = 33/64` hard-cap enforced)**, while full cold-index scan runs in **`3.19 µs` (`4.28M RPS` 32T)**;
@@ -61,16 +67,33 @@ qi playground
 
 ---
 
-## Reproducible Benchmarks (v1.8.0, Windows x64 Release, AMD Ryzen 9 9955HX 16C/32T)
+## Reproducible Benchmarks (v1.9.0, Windows x64 Release, AMD Ryzen 9 9955HX 16C/32T)
 
 Reproduce every number below locally with one command:
 ```powershell
-pwsh -NoProfile -File scripts/bench/run-all.ps1
-pwsh -NoProfile -File scripts/verify-jin-tier2-interop.ps1   # requires sibling Jin compiler bin/lyi.exe
+pwsh -NoProfile -File scripts/bench/cold-start.ps1             # OS-process cold-start / DCE / .qi-cache / qi daemon
+pwsh -NoProfile -File scripts/bench/run-all.ps1                # in-process resident moats + CLI 10k replay + Pure-Jin VM
+pwsh -NoProfile -File scripts/verify-jin-tier2-interop.ps1     # requires sibling Jin compiler bin/lyi.exe
 ```
 See [`scripts/bench/README.md`](scripts/bench/README.md) for methodology details. All runs use static-CRT Release binaries and verify `live_handles = 0`.
 
-### Part A — In-Process Resident (`bench_repro`, `bench_capi_pod` & SDK Frame Batch)
+### Part 0 — Real OS-Process Cold-Start / DCE / `.qi-cache` / `qi daemon` (Exact Same-Clock A/B: `v1.8.0` vs `v1.9.0`)
+
+| Cold-Start Workload (same-clock median) | `v1.8.0` | `v1.9.0` Cold (`--no-cache`) | `v1.9.0` Default (`.qi-cache`) | Opt-In `qi daemon` TCP Direct |
+| --- | ---: | ---: | ---: | ---: |
+| **Binary sizes (`qi.exe` / `qi_wasm.wasm`)** | `11.53 MiB` / `2.50 MiB` | **`10.33 MiB` (-10.4% ↑)** / **`2.38 MiB` (-4.6% ↑)** | — | — |
+| **`.lybc` DCE shrink (`dec` / `ai_sec`)** | `63.7 KB` / `307.0 KB` | **`18.9 KB` (-70.3% ↑↑↑)** / **`119.9 KB` (-60.9% ↑↑↑)** | — | — |
+| **`qi --version`** (OS spawn floor) | `10.9 ms` | **`9.9 ms` (1.11× ↑)** | — | — |
+| **`qi run dec.qi`** (`qi_std.decimal`) | `18.4 ms` | **`16.7 ms` (1.11× ↑)** | **`12.2 ms` (1.51× ↑↑)** | **`1.70 ms` (10.8× ↑↑↑)** |
+| **`qi run math_only.qi`** (`qi_std.math`) | `23.1 ms` | **`19.8 ms` (1.17× ↑)** | **`13.4 ms` (1.73× ↑↑)** | — |
+| **`qi run guardrail`** (`qi.toml` project) | `35.2 ms` | **`24.8 ms` (1.42× ↑↑)** | **`13.8 ms` (2.55× ↑↑↑)** | — |
+| **`qi run policies/ai_agent_security_pack.qi`** | `52.7 ms` | **`33.5 ms` (1.57× ↑↑)** | **`11.5 ms` (4.57× ↑↑↑)** | **`1.09 ms` / min `0.98 ms` (48.3× ↑↑↑)** |
+| **`qi check --json dec.qi`** | `15.9 ms` | `16.2 ms` (flat →, full check) | — | **`3.03 ms` (5.25× ↑↑↑)** |
+| **`qi audit ai_agent_security_pack.qi`** | `86.4 ms` | **`61.0 ms` (1.42× ↑↑)** | — | — |
+| **`qi replay` 26 golden (`--source`)** | `54.5 ms` | **`37.0 ms` (1.47× ↑↑)** | **`18.5 ms` (2.95× ↑↑↑)** | — |
+| **`qi test libraries/qi_std`** (29 test files) | `1,428.0 ms` | **`979.9 ms` (1.46× ↑↑)** | **`79.4 ms` (17.99× ↑↑↑)** | **`43.8 ms` (32.6× ↑↑↑)** |
+
+### Part A — In-Process Resident (`bench_repro`, `bench_capi_pod` & SDK Frame Batch, Zero Regression in v1.9.0)
 
 | Workload | 1 Thread | **32 Threads** | Scaling & Delta vs v1.7.0 |
 | --- | ---: | ---: | --- |
@@ -95,26 +118,26 @@ See [`scripts/bench/README.md`](scripts/bench/README.md) for methodology details
 | **Pure-VM `lyi_vm` `W3`** (0% JIT, 1,000× 10-field Struct+Enum) | **633.1 µs** · 1,580 RPS | **21,440 RPS** | **14.28×** (1T **+6.0%** / 32T **+18.8% ↑↑**) |
 | **Pure-VM `lyi_vm` `interface`** (0% JIT, 300 vtable calls) | **118.7 µs** · 8,427 RPS | **113,781 RPS** | **14.10×** (1T **+12.6%** / 32T **+27.9% ↑↑**) |
 
-### Part B — Live Qi v1.8.0 ↔ Jin v30.1 All 5 Tier-2 Math Libraries Zero-JSON Interop (`lyi-cabi/1.0` + `JTP-1`)
+### Part B — Live Qi v1.9.0 ↔ Jin v30.1 All 5 Tier-2 Math Libraries Zero-JSON Interop (`lyi-cabi/1.0` + `JTP-1`)
 
 | Live Jin Tier-2 Kernel (`jin_tier2_math.dll` 220 KB via `lyi.exe library`) | Accuracy / Verification | Pre-Bound Warm Latency | Offline Replay |
 | --- | --- | ---: | --- |
-| **`pga3d.lyi`** (`jin_pod_v1_pga3d_step`, `280B→96B`) | Qi `Motor3D` ↔ Jin diff **`0.00e0` (0-ULP exact!)**, Study `0.00e0` | **`360 ns`** (`2.78M RPS`) | Bit-exact SHA-256 |
-| **`spectral_ops.lyi`** (`jin_pod_v1_spectral_conv`, `N=256` 1/8-wave FFT) | vs exact $O(N^2)$ conv **`3.55e-15`** (f64 hardware floor) | `106.78 µs` (**`417.1 ns/pt`**) | Bit-exact SHA-256 |
-| **`tensor_net.lyi`** (`jin_pod_v1_tensor_tt_mpo4`, 4-mode `d=2, r=2`) | vs dense contraction **`2.22e-16`** (1-ULP floor) | **`3,115 ns`** (`3.12 µs` / `321k RPS`) | Bit-exact SHA-256 |
-| **`symplectic_lie.lyi`** (10,000-step **4th-order Yoshida $O(\Delta t^4)$** + `SO(3)`) | Energy drift **`9.60e-12`**, `\|\|R^T R - I\|\| = 1.11e-16` | **`189.5 ns/step`** (`1.90 ms` / 10k) | Bit-exact SHA-256 |
-| **`ball_linalg.lyi`** (Hilbert 6×6 LU + singular 4×4 reject) | True `x` enclosed (`max_rad=1.67e-5`); singular **`-2`** | **`4.52 µs`** (`221.1k RPS`) | **6/6 replayed offline** (DLL unloaded, `live_handles = 0`) |
+| **`pga3d.lyi`** (`jin_pod_v1_pga3d_step`, `280B→96B`) | Qi `Motor3D` ↔ Jin diff **`0.00e0` (0-ULP exact!)**, Study `0.00e0` | **`360–399 ns`** (`2.50–2.78M RPS`) | Bit-exact SHA-256 |
+| **`spectral_ops.lyi`** (`jin_pod_v1_spectral_conv`, `N=256` 1/8-wave FFT) | vs exact $O(N^2)$ conv **`3.55e-15`** (f64 hardware floor) | **`99.20 µs` (`387.5 ns/pt` ↑)** | Bit-exact SHA-256 |
+| **`tensor_net.lyi`** (`jin_pod_v1_tensor_tt_mpo4`, 4-mode `d=2, r=2`) | vs dense contraction **`2.22e-16`** (1-ULP floor) | **`3,052 ns`** (`3.05 µs` / `328k RPS` ↑) | Bit-exact SHA-256 |
+| **`symplectic_lie.lyi`** (10,000-step **4th-order Yoshida $O(\Delta t^4)$** + `SO(3)`) | Energy drift **`9.60e-12`**, `\|\|R^T R - I\|\| = 1.11e-16` | **`185.6 ns/step` ↑** (`1.86 ms` / 10k) | Bit-exact SHA-256 |
+| **`ball_linalg.lyi`** (Hilbert 6×6 LU + singular 4×4 reject) | True `x` enclosed (`max_rad=1.67e-5`); singular **`-2`** | **`4.19 µs`** (`238.7k RPS` ↑) | **6/6 replayed offline** (DLL unloaded, `live_handles = 0`) |
 
 ### Part C — CLI End-to-End Wall Clock (incl. OS Process Cold-Start & JSONL I/O)
 
-| CLI Command | Measured Result | Notes & Delta vs v1.7.0 |
+| CLI Command | Measured Result | Notes & Delta vs v1.8.0 |
 | --- | ---: | --- |
-| **`qi bench`** (`lcg_10k`, 500 iters + 20 warmup) | **P50 `13 µs` / P95 `14 µs`** (`70,629 RPS`) | `170,010` exact ins/iter (flat →) |
-| **`qi replay`** 10,010 rows — 6-Domain AI Security Pack (`--artifact --jobs auto`) | **`78.6 ms` (`127,416 RPS`)** | `10,010/10,010` matched, 0 errors (flat →) |
-| **`qi replay`** 10,000 rows — Lightweight Guardrail (`--artifact --jobs auto`) | **`18.3 ms` (`546,203 RPS`)** | `10,000/10,000` matched, 0 errors (`+20.9%` ↑ RPS) |
-| **Pure-Jin Zero-Rust VM** (`qi-native.exe bench-lybc lcg_10k 500 42`) | **`206.4 MIPS`** (`824 µs/iter`) | `kernel32`+`shell32` only, `arena_drift=0`, `live_handles=0` |
+| **`qi bench`** (`lcg_10k`, 500 iters + 20 warmup) | **P50 `13 µs`** (boost) / **`20 µs`** (balanced vs `19 µs`) | `170,010` exact ins/iter (same-clock flat →) |
+| **`qi replay`** 10,010 rows — 6-Domain AI Security Pack (`--artifact --jobs auto`) | **`69.6 ms` (`143,902 RPS`)** | `10,010/10,010` matched, 0 errors (**`+12.9%` ↑↑** via DCE) |
+| **`qi replay`** 10,000 rows — Lightweight Guardrail (`--artifact --jobs auto`) | **`18.3–21.6 ms` (`463k–546k RPS`)** | `10,000/10,000` matched, 0 errors |
+| **Pure-Jin Zero-Rust VM** (`qi-native.exe bench-lybc lcg_10k 500 42`) | **`206.4 MIPS`** (boost, `kernel32+shell32` only) | `arena_drift=0`, `live_handles=0`, 6/6 v1.9 self-hosting green |
 
-> Scope note: `qi_wasm.wasm` (`wasm32-unknown-unknown --release`) builds cleanly at `2.50 MiB` (`2,617,142 B`) with embedded `qi_std.jin_abi` and `qi_std.math`. On x86-64 Windows, all `v1.8.0` Frame/POD JIT and Jin Tier-2 DLL interop numbers above are live hardware measurements; AArch64 Unboxed Frame/POD codegen is verified via unit tests and `aarch64-linux-android` cross-compilation (live ARM64 execution runs on macOS ARM64 CI).
+> Scope note: `qi_wasm.wasm` (`wasm32-unknown-unknown --release`) builds cleanly at **`2.38 MiB` (`2,495,892 B`, -4.6% vs v1.8.0 ↑)** with embedded `qi_std.jin_abi` and `qi_std.math`. On x86-64 Windows, all `v1.9.0` cold-start, `.qi-cache`, `qi daemon`, Frame/POD JIT, and Jin Tier-2 DLL interop numbers above are live hardware measurements; AArch64 Unboxed Frame/POD codegen is verified via unit tests and `aarch64-linux-android` cross-compilation (live ARM64 execution runs on macOS ARM64 CI).
 
 ### Historical Milestones (v1.1–v1.5 Baselines)
 - **Historical v1.5.0 Baseline (1 → 32 threads, 3.84M total calls, `live_handles = 0`)**:

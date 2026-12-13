@@ -973,11 +973,19 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
     let mut show_metrics = false;
     let mut show_coverage = false;
     let mut as_json = false;
+    let mut no_cache = false;
     let mut max_instructions: Option<u64> = None;
     let mut jobs: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--no-cache" => {
+                if no_cache {
+                    return Err(CliError::Usage("duplicate `--no-cache` flag".into()));
+                }
+                no_cache = true;
+                i += 1;
+            }
             "--metrics" => {
                 if show_metrics {
                     return Err(CliError::Usage("duplicate `--metrics` flag".into()));
@@ -1157,6 +1165,26 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
         1
     };
 
+    let use_disk_cache = !show_coverage && crate::cache::cache_enabled(no_cache);
+
+    // Pre-parse shared project source files once in parallel so all test
+    // workers reuse immutable ASTs from qi_frontend's parse cache.
+    if !show_coverage && paths.len() > 1 && !base.is_empty() {
+        let base_ids: Vec<SourceId> = (0..base.len()).map(|i| SourceId::new(i as u32)).collect();
+        if effective_jobs > 1 && base.len() > 1 {
+            let chunk = base.len().div_ceil(effective_jobs.min(base.len()));
+            std::thread::scope(|scope| {
+                for (file_chunk, id_chunk) in base.chunks(chunk).zip(base_ids.chunks(chunk)) {
+                    scope.spawn(move || {
+                        qi_frontend::prewarm_parse_cache(file_chunk, id_chunk);
+                    });
+                }
+            });
+        } else {
+            qi_frontend::prewarm_parse_cache(&base, &base_ids);
+        }
+    }
+
     let run_single_test = |index: usize, path: &Path| -> (String, f64, Result<(String, u64, u64), (CliError, u64, u64)>) {
         let relative = path
             .strip_prefix(&root)
@@ -1188,6 +1216,24 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                     qi_host_sdk::StdAttachmentMode::Auto,
                 );
             }
+            // Test 0 checks all project `src/*.qi` functions (PruneQiStd), while
+            // tests 1..N lazily type only entry-reachable functions (EntryOnly).
+            let test_dce = if index == 0 {
+                crate::cache::effective_dce(false, qi_frontend::DcePolicy::PruneQiStd)
+            } else {
+                crate::cache::effective_dce(false, qi_frontend::DcePolicy::EntryOnly)
+            };
+            let cache_key = if use_disk_cache && crate::cache::should_cache_sources(&files) {
+                let tag = if index == 0 {
+                    "test0_entry"
+                } else {
+                    "testN_entry"
+                };
+                Some(crate::cache::compute_key(tag, test_dce, &files))
+            } else {
+                None
+            };
+
             let mut loaded = project::register(files);
             let mut map = SourceMap::new();
             for source in &mut loaded.sources {
@@ -1199,8 +1245,24 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                 source.source_id = map.add_source(diagnostic_name, source.file.text.clone());
             }
             loaded.map = map;
-            let analyzed = crate::analyze_loaded_project(loaded).map_err(|e| (e, 0, 0))?;
-            let prepared = artifact::prepare(&analyzed).map_err(|e| (e, 0, 0))?;
+
+            let (prepared, diag_map) = if let Some(verified) =
+                cache_key.as_deref().and_then(crate::cache::load_verified)
+            {
+                (verified, loaded.map)
+            } else {
+                let mut analyzed =
+                    crate::analyze_loaded_project_with_dce(loaded, test_dce).map_err(|e| (e, 0, 0))?;
+                if test_dce != qi_frontend::DcePolicy::None {
+                    analyzed.program = qi_frontend::prune_to_entry(analyzed.program);
+                }
+                let prepared = artifact::prepare(&analyzed).map_err(|e| (e, 0, 0))?;
+                if let Some(ref key) = cache_key {
+                    crate::cache::store_verified(key, &prepared, &analyzed.map);
+                }
+                (prepared, analyzed.map)
+            };
+
             let mut limits = crate::checked_limits();
             limits.execution.max_instructions = max_instructions.unwrap_or(1_000_000);
             limits.execution.deadline =
@@ -1213,7 +1275,7 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                     execution.value_usage.work,
                 )),
                 Err(error) => Err((
-                    crate::checked_error(&analyzed.map, &error),
+                    crate::checked_error(&diag_map, &error),
                     error.execution_usage.instructions,
                     error.value_usage.work,
                 )),

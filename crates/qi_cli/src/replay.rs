@@ -32,6 +32,7 @@ struct ReplayConfig {
     max_instructions: u64,
     timeout_ms: u64,
     jobs: Option<usize>,
+    no_cache: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +59,7 @@ fn parse_args(args: &[String]) -> Result<ReplayConfig, CliError> {
     let mut max_instructions: u64 = 1_000_000;
     let mut timeout_ms: u64 = 1_000;
     let mut jobs: Option<usize> = None;
+    let mut no_cache = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -93,6 +95,7 @@ fn parse_args(args: &[String]) -> Result<ReplayConfig, CliError> {
             }
             "--record" => record = true,
             "--json" => json_output = true,
+            "--no-cache" => no_cache = true,
             other => {
                 if let Some(raw) = other.strip_prefix("--jobs=") {
                     jobs = Some(crate::parse_jobs_value(raw, "--jobs")?);
@@ -148,10 +151,46 @@ fn parse_args(args: &[String]) -> Result<ReplayConfig, CliError> {
         max_instructions,
         timeout_ms,
         jobs,
+        no_cache,
     })
 }
 
-fn load_program(source: &ProgramSource) -> Result<(Program, String), CliError> {
+fn compile_cached_program(
+    files: &[QiSourceFile],
+    std_mode: StdAttachmentMode,
+    no_cache: bool,
+) -> Result<Program, CliError> {
+    let augmented = qi_host_sdk::stdlib::attach_qi_std(files, std_mode);
+    let cache_key = if crate::cache::cache_enabled(no_cache)
+        && crate::cache::should_cache_sources(&augmented)
+    {
+        Some(crate::cache::compute_key(
+            "replay_exports",
+            qi_frontend::DcePolicy::PruneQiStd,
+            &augmented,
+        ))
+    } else {
+        None
+    };
+    if let Some(ref key) = cache_key {
+        if let Some(bytes) = crate::cache::load_artifact_bytes(key) {
+            if let Ok(program) = Program::from_artifact_bytes(&bytes) {
+                return Ok(program);
+            }
+        }
+    }
+    let program = Program::compile_sources(&augmented).map_err(|err| CliError::Diagnostics {
+        rendered: format_host_compile_error(&err),
+    })?;
+    if let Some(ref key) = cache_key {
+        if let Ok(bytes) = program.to_artifact_bytes() {
+            crate::cache::store_artifact_bytes(key, &bytes);
+        }
+    }
+    Ok(program)
+}
+
+fn load_program(source: &ProgramSource, no_cache: bool) -> Result<(Program, String), CliError> {
     match source {
         ProgramSource::Artifact(path) => {
             let bytes = fs::read(path).map_err(|err| {
@@ -181,12 +220,7 @@ fn load_program(source: &ProgramSource) -> Result<(Program, String), CliError> {
                     text,
                 });
             }
-            let program =
-                Program::compile_with_std(&files, StdAttachmentMode::Auto).map_err(|err| {
-                    CliError::Diagnostics {
-                        rendered: format_host_compile_error(&err),
-                    }
-                })?;
+            let program = compile_cached_program(&files, StdAttachmentMode::Auto, no_cache)?;
             let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
             Ok((program, format!("source:{}", names.join(","))))
         }
@@ -202,11 +236,7 @@ fn load_program(source: &ProgramSource) -> Result<(Program, String), CliError> {
             } else {
                 StdAttachmentMode::Auto
             };
-            let program = Program::compile_with_std(&package.sources, std_mode).map_err(|err| {
-                CliError::Diagnostics {
-                    rendered: format_host_compile_error(&err),
-                }
-            })?;
+            let program = compile_cached_program(&package.sources, std_mode, no_cache)?;
             Ok((program, format!("project:{}", package.name)))
         }
     }
@@ -394,7 +424,7 @@ fn make_worker_limits(max_instructions: u64) -> OperationLimits {
 
 pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     let config = parse_args(args)?;
-    let (program, target_label) = load_program(&config.source)?;
+    let (program, target_label) = load_program(&config.source, config.no_cache)?;
     let (raw_text, raw_slices) = read_dataset_raw_lines(&config.dataset_path)?;
     let total_rows = raw_slices.len();
 

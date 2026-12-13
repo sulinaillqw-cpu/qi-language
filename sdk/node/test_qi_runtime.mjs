@@ -238,6 +238,45 @@ fun main() {}
   } finally {
     regBin.close();
   }
+
+  // v1.8/v1.9 unified math router & Jin bound bridge over N-API
+  const routePga = rt.routeMathOp(8, 64, 3);
+  assert.equal(routePga.backend, 3);
+  assert.equal(routePga.engineId, 8);
+  assert.equal(routePga.status, 0);
+  const routeReject = rt.routeMathOp(6, 4096, 64);
+  assert.equal(routeReject.backend, 0);
+  assert.equal(routeReject.engineId, -1);
+  assert.equal(routeReject.status, -101);
+  const jinDll = path.resolve(repoRoot, "target", "jin_tier2_math.dll");
+  if (fs.existsSync(jinDll)) {
+    const jlib = rt.loadJinLibrary(jinDll);
+    try {
+      assert.equal(jlib.contractSha256Hex().length, 64);
+      const sym = jlib.bindPodV1("jin_pod_v1_pga3d_step");
+      try {
+        const inPga = Buffer.alloc(280);
+        inPga.writeBigInt64LE(0x3150544an | (1n << 32n), 0);
+        inPga.writeBigInt64LE(14n, 8);
+        inPga.writeDoubleLE(1.0, 128);
+        inPga.writeDoubleLE(1.0, 192);
+        inPga.writeDoubleLE(1.5, 256);
+        inPga.writeDoubleLE(-2.5, 264);
+        inPga.writeDoubleLE(4.25, 272);
+        const outPga = Buffer.alloc(96);
+        const slice = sym.invoke(inPga, outPga);
+        assert.equal(slice.length, 96);
+        assert.ok(Math.abs(slice.readDoubleLE(64) - 1.5) < 1e-12);
+        assert.ok(Math.abs(slice.readDoubleLE(72) + 2.5) < 1e-12);
+        assert.ok(Math.abs(slice.readDoubleLE(80) - 4.25) < 1e-12);
+        assert.ok(Math.abs(slice.readDoubleLE(88)) < 1e-15);
+      } finally {
+        sym.close();
+      }
+    } finally {
+      jlib.close();
+    }
+  }
 } finally {
   guard.close();
 }

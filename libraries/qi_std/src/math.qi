@@ -462,6 +462,32 @@ struct Point3D {
     z: Float
 }
 
+impl Point3D {
+    pub fun origin() -> Point3D {
+        return Point3D(x: 0.0, y: 0.0, z: 0.0)
+    }
+
+    pub fun new(x: Float, y: Float, z: Float) -> Point3D {
+        return Point3D(x: x, y: y, z: z)
+    }
+
+    pub fun add(self, other: Point3D) -> Point3D {
+        return Point3D(x: self.x + other.x, y: self.y + other.y, z: self.z + other.z)
+    }
+
+    pub fun sub(self, other: Point3D) -> Point3D {
+        return Point3D(x: self.x - other.x, y: self.y - other.y, z: self.z - other.z)
+    }
+
+    pub fun dot(self, other: Point3D) -> Float {
+        return self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    pub fun norm_sq(self) -> Float {
+        return self.x * self.x + self.y * self.y + self.z * self.z
+    }
+}
+
 /// High-level 64-byte SE(3) rigid-body Motor, bit-identical to `jin_abi.Motor64` & Jin `pga3d.lyi`.
 @layout(c, size = 64)
 struct Motor3D {
@@ -496,6 +522,18 @@ impl Motor3D {
             dz: 0.5 * tz,
             dp: 0.0
         )
+    }
+
+    pub fun from_rotation_x(cos_half: Float, sin_half: Float) -> Motor3D {
+        return Motor3D(s: cos_half, qx: sin_half, qy: 0.0, qz: 0.0, dx: 0.0, dy: 0.0, dz: 0.0, dp: 0.0)
+    }
+
+    pub fun from_rotation_y(cos_half: Float, sin_half: Float) -> Motor3D {
+        return Motor3D(s: cos_half, qx: 0.0, qy: sin_half, qz: 0.0, dx: 0.0, dy: 0.0, dz: 0.0, dp: 0.0)
+    }
+
+    pub fun from_rotation_z(cos_half: Float, sin_half: Float) -> Motor3D {
+        return Motor3D(s: cos_half, qx: 0.0, qy: 0.0, qz: sin_half, dx: 0.0, dy: 0.0, dz: 0.0, dp: 0.0)
     }
 
     /// Builds a unit SE(3) Motor from unit axis `(nx, ny, nz)`, precomputed `(cos_half, sin_half)`,
@@ -617,6 +655,30 @@ impl Ball64 {
             return Ball64(mid: 0.0, rad: -1.0)
         }
         return Ball64(mid: mid, rad: rad)
+    }
+
+    /// Constructs a certified Ball enclosing `[lo, hi]` with outward rounding padding.
+    /// Returns invalid sentinel (`rad = -1.0`) when `lo > hi`.
+    pub fun from_interval(lo: Float, hi: Float) -> Ball64 {
+        if lo > hi {
+            return Ball64(mid: 0.0, rad: -1.0)
+        }
+        let mid = 0.5 * (lo + hi)
+        let rad = 0.5 * (hi - lo) + abs_f(mid) * jin_abi.BALL_EPS_PAD
+        return Ball64(mid: mid, rad: rad)
+    }
+
+    pub fun lower(self) -> Float {
+        return self.mid - self.rad
+    }
+
+    pub fun upper(self) -> Float {
+        return self.mid + self.rad
+    }
+
+    pub fun contains(self, x: Float) -> Bool {
+        if self.rad < 0.0 { return false }
+        return abs_f(x - self.mid) <= self.rad
     }
 
     pub fun from_frame(b: jin_abi.BallF64) -> Ball64 {

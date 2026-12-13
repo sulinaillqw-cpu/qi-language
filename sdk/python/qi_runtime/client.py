@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -264,6 +265,41 @@ def _load_capi(lib_path: Optional[str] = None) -> ctypes.CDLL:
         ctypes.c_int64,
     ]
     lib.qi_runtime_registry_invoke_bin.restype = QiByteBuffer
+
+    lib.qi_runtime_math_route_frame.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.qi_runtime_math_route_frame.restype = ctypes.c_int32
+
+    lib.qi_runtime_jin_load_library.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.qi_runtime_jin_load_library.restype = ctypes.c_int64
+
+    lib.qi_runtime_jin_contract_sha256.argtypes = [ctypes.c_int64, ctypes.c_void_p]
+    lib.qi_runtime_jin_contract_sha256.restype = ctypes.c_int32
+
+    lib.qi_runtime_jin_free_library.argtypes = [ctypes.c_int64]
+    lib.qi_runtime_jin_free_library.restype = ctypes.c_int32
+
+    lib.qi_runtime_jin_bind_pod_v1.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_size_t]
+    lib.qi_runtime_jin_bind_pod_v1.restype = ctypes.c_int64
+
+    lib.qi_runtime_jin_invoke_bound_pod_v1.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_int64,
+        ctypes.c_uint64,
+    ]
+    lib.qi_runtime_jin_invoke_bound_pod_v1.restype = ctypes.c_int32
+
+    lib.qi_runtime_jin_free_symbol.argtypes = [ctypes.c_int64]
+    lib.qi_runtime_jin_free_symbol.restype = ctypes.c_int32
 
     return lib
 
@@ -1008,8 +1044,150 @@ class QiRuntime:
     def live_handle_count(self) -> int:
         return int(self._lib.qi_runtime_live_handle_count())
 
+    def math_route_frame(self, in_64: bytes) -> bytes:
+        """Evaluates Qi's unified 64B -> 32B `qi_std.math` router zero-JSON."""
+        if len(in_64) != 64:
+            raise ValueError("math_route_frame requires exactly 64 input bytes")
+        in_buf = ctypes.create_string_buffer(in_64, 64)
+        out_buf = ctypes.create_string_buffer(32)
+        rc = int(self._lib.qi_runtime_math_route_frame(in_buf, out_buf))
+        if rc != 0:
+            raise QiInvocationError({"ok": False, "status": rc, "stage": "math", "code": f"QI_POD_{rc}", "message": f"math_route_frame failed ({rc})"})
+        return out_buf.raw
+
+    def route_math_op(
+        self,
+        workload_kind: int,
+        payload_bytes: int,
+        dim: int,
+        *,
+        rank: int = 0,
+        density_permille: int = 0,
+        device: int = 0,
+        precision: int = 0,
+        flags: int = 0,
+    ) -> Dict[str, int]:
+        """Packs a 64B `MathWorkloadFrame` and unpacks the 32B `MathRouteFrame`."""
+        in_64 = struct.pack("<8q", workload_kind, payload_bytes, dim, rank, density_permille, device, precision, flags)
+        backend, engine_id, status, reason_code = struct.unpack("<4q", self.math_route_frame(in_64))
+        return {
+            "backend": backend,
+            "engine_id": engine_id,
+            "status": status,
+            "reason_code": reason_code,
+        }
+
+    def load_jin_library(self, path: str, *, expected_sha256_hex: Optional[str] = None) -> "JinLibrary":
+        """Loads a native Jin v30.1 `lyi-cabi/1.0` shared library with mandatory contract handshake."""
+        return JinLibrary(self._lib, path, expected_sha256_hex=expected_sha256_hex)
+
     def __enter__(self) -> "QiRuntime":
         return self
 
     def __exit__(self, *_: Any) -> None:
         pass
+
+
+class JinBoundSymbol:
+    """Pre-bound zero-alloc TLS-cached `jin_pod_v1_*` export from a verified Jin library."""
+
+    def __init__(self, lib: ctypes.CDLL, handle: int, symbol: str):
+        self._lib = lib
+        self._handle = handle
+        self.symbol = symbol
+
+    def invoke(
+        self,
+        in_bytes: bytes,
+        out_size: int,
+        *,
+        cancel_token: Optional[CancelToken] = None,
+        timeout_ms: int = 0,
+    ) -> bytes:
+        if self._handle <= 0:
+            raise QiRuntimeError({"code": "ClosedHandle", "stage": "jin", "message": "Jin symbol handle is closed"})
+        in_buf = ctypes.create_string_buffer(in_bytes, len(in_bytes))
+        out_buf = ctypes.create_string_buffer(out_size)
+        written = ctypes.c_size_t(0)
+        cancel_h = cancel_token.handle if cancel_token is not None else 0
+        rc = int(
+            self._lib.qi_runtime_jin_invoke_bound_pod_v1(
+                self._handle,
+                in_buf,
+                len(in_bytes),
+                out_buf,
+                out_size,
+                ctypes.byref(written),
+                cancel_h,
+                int(timeout_ms),
+            )
+        )
+        if rc != 0:
+            raise QiInvocationError({"ok": False, "status": rc, "stage": "jin", "code": f"QI_POD_{rc}", "message": f"jin_invoke_bound_pod_v1 failed ({rc})"})
+        return out_buf.raw[: written.value]
+
+    def close(self) -> None:
+        if self._handle > 0:
+            self._lib.qi_runtime_jin_free_symbol(self._handle)
+            self._handle = 0
+
+    def __enter__(self) -> "JinBoundSymbol":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class JinLibrary:
+    """Verified Jin v30.1 `lyi-cabi/1.0` native shared library handle."""
+
+    def __init__(self, lib: ctypes.CDLL, path: str, *, expected_sha256_hex: Optional[str] = None):
+        self._lib = lib
+        path_b = path.encode("utf-8")
+        sha_b = expected_sha256_hex.encode("utf-8") if expected_sha256_hex else b""
+        h = int(lib.qi_runtime_jin_load_library(path_b, len(path_b), sha_b if sha_b else None, len(sha_b)))
+        if h <= 0:
+            raise QiRuntimeError({"code": "JinLoadFailed", "stage": "jin", "message": f"failed to load Jin library `{path}`"})
+        self._handle = h
+
+    @property
+    def contract_sha256_hex(self) -> str:
+        if self._handle <= 0:
+            raise QiRuntimeError({"code": "ClosedHandle", "stage": "jin", "message": "Jin library handle is closed"})
+        out = ctypes.create_string_buffer(32)
+        rc = int(self._lib.qi_runtime_jin_contract_sha256(self._handle, out))
+        if rc != 0:
+            raise QiRuntimeError({"code": f"QI_POD_{rc}", "stage": "jin", "message": "failed to read Jin contract sha256"})
+        return out.raw.hex()
+
+    def bind_pod_v1(self, symbol: str) -> JinBoundSymbol:
+        if self._handle <= 0:
+            raise QiRuntimeError({"code": "ClosedHandle", "stage": "jin", "message": "Jin library handle is closed"})
+        sym_b = symbol.encode("utf-8")
+        h = int(self._lib.qi_runtime_jin_bind_pod_v1(self._handle, sym_b, len(sym_b)))
+        if h <= 0:
+            raise QiRuntimeError({"code": "JinBindFailed", "stage": "jin", "message": f"failed to bind Jin symbol `{symbol}`"})
+        return JinBoundSymbol(self._lib, h, symbol)
+
+    def close(self) -> None:
+        if self._handle > 0:
+            self._lib.qi_runtime_jin_free_library(self._handle)
+            self._handle = 0
+
+    def __enter__(self) -> "JinLibrary":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

@@ -1,4 +1,4 @@
-//! Self-contained, one-command reproducible benchmark for Qi v1.8.0 in-process
+//! Self-contained, one-command reproducible benchmark for Qi v1.9.0 in-process
 //! resident engines (Pure Interpreter `lyi_vm`, Scalar JIT, Unboxed Frame/POD JIT,
 //! `policy table` BSP JIT, Auto-AC Fusion, `qi_ext/curriculum` Frame JIT,
 //! `qi_std.math.route_math_op` Frame JIT, `SemanticVaultRouter` Markov-2 + 2-bit Vault,
@@ -71,7 +71,7 @@ fn unbounded_limits(max_instructions: u64) -> OperationLimits {
 
 fn main() {
     let nt = threads();
-    println!("=== Qi v1.8.0 Reproducible In-Process Resident Benchmark ===");
+    println!("=== Qi v1.9.0 Reproducible In-Process Resident Benchmark ===");
     println!("Logical CPUs detected: {nt}");
     println!("Note: All numbers below are in-process resident (zero process spawn / zero cold compile).\n");
 

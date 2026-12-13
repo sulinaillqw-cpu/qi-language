@@ -1,6 +1,6 @@
-# Qi 语言参考（v1.8.0）
+# Qi 语言参考（v1.9.0）
 
-> 本文档与当前 `qi 1.8.0`（共享字节码 `v16`，支持读取 `v10–v16` 制品）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
+> 本文档与当前 `qi 1.9.0`（共享字节码 `v16`，支持读取 `v10–v16` 制品）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
 
 ## 1. 程序结构、词法与基本类型
 
@@ -214,14 +214,14 @@ struct ParticleState {
 - `module a.b` 声明模块，`import a.b as b` 导入；顶层支持 `pub`（默认公开）与 `priv`（模块私有，`QI4306`）。
 - 泛型函数/结构体/枚举采用受限 AST 单态化（单次编译上限 4096 实例、32 层展开、1,000,000 次访问；递归膨胀报 `QI4403`）。
 - **内置标准库 `qi_std` 自动挂载**：无论单文件 `qi run file.qi`、`qi build file.qi` 还是 `qi.toml` 项目（如 `qi new demo --template guardrail`），只要未在 `[dependencies]` 显式覆盖本地 `qi_std`，工具链都会按需自动挂载内嵌 `qi_std` 模块：
-  - `qi_std.decimal`（银行级零浮点漂移定点数）
+  - `qi_std.decimal`（银行级零浮点漂移定点数，支持 `from_cents` / `from_whole` / `format` / `unwrap_or` / `add_or` / `sub_or` 及 `Decimal` 固有方法）
   - `qi_std.json`（RFC 8259 严格防重复键走私 JSON 解析与查询）
   - `qi_std.pattern`：**单正则**采用纯 Qi 线性时间 Thompson NFA（`O(n*m)` 免疫 ReDoS）；**多模式批量匹配** `compile_multi` / `ac_any` / `ac_first` / `ac_count` / `ac_all_ids` 调用受检 VM 内置零 `unsafe` **Byte-Class 压缩 DFA Aho-Corasick**（支持最多 8,192 条字面模式）
   - `qi_std.bytes`（紧凑只读 `BytesView` 与字节缓冲）
   - `qi_std.hash` / `qi_std.codec` / `qi_std.jwt`（SHA-256 / HMAC-SHA256 / Hex / Base64URL / RFC 7519 HS256 JWT）
   - `qi_std.datetime` / `qi_std.net`（RFC 3339 时间窗口 / URL / IPv4 / CIDR / SSRF 防护）
   - `qi_std.text` / `qi_std.list` / `qi_std.set` / `qi_std.jin_abi`（Jin v30.1 `JTP-1` / `SGP-1` / `Motor64` / `BallF64` / `lyi-cabi/1.0` 标准契约）
-  - `qi_std.math`（v1.8.0 统一数学调度层：`route_math_op` 64B→32B 异构路由与防误用硬闸门、`Motor3D` PGA3D 刚体变换、`Ball64` 认证球算术与奇异除零拒收、`TensorView128` 校验构建器、`SpectralOp`/`fwht_small`、`SparseGraph`、`TtMpo4`、`SymplecticOrbit`）
+  - `qi_std.math`（统一数学调度层：`route_math_op` 64B→32B 异构路由与防误用硬闸门、`Motor3D` PGA3D 刚体变换与 `from_rotation_{x,y,z}`、`Point3D` 向量运算、`Ball64` 认证球算术与 `from_interval` 区间构造、`TensorView128` 校验构建器、`SpectralOp`/`fwht_small`、`SparseGraph`、`TtMpo4`、`SymplecticOrbit`）
 - **官方外库 `libraries/qi_ext/`**：领域专用可插拔外库（`code_lint`、`curriculum`、`guardrails`），与纯语言核心解耦。详见 [qi_std 接口](../../libraries/qi_std/README.md) 与 [仓库导航](../REPO_INDEX.md)。
 
 ## 7. Application 宿主服务
@@ -238,11 +238,15 @@ Application 配置文件使用 `app_main(List<String>) -> AppResult`，显式声
   - 可直接通过 `--max-instructions N` 与 `--timeout-ms M` 调整任意上限。
 - **严格沙箱 `qi run [FILE.qi] --bounded [--metrics] [--max-instructions N] [--timeout-ms M]`**：
   - 严格默认限额：**`100,000` 条指令**、**`1,000 ms` 超时**、`65,536` UTF-8 字节 stdout/单字符串上限，禁止 `read_line()`（返回 `LYI5024`）。
-- **`qi build [FILE.qi] [--out FILE]`**：同时支持 `qi.toml` 项目与独立单文件 `.qi`（自动挂载 `qi_std`）编译出 `.lybc` 制品与 `.qi.json` 身份清单。
+- **`qi build [FILE.qi] [--out FILE] [--no-dce]`**：同时支持 `qi.toml` 项目与独立单文件 `.qi`（自动挂载 `qi_std`）编译出 `.lybc` 制品与 `.qi.json` 身份清单。默认启用**确定性可达函数树摇（DCE）**剪枝未使用的 `qi_std` 死函数（保留全部用户侧导出函数）；可通过 `--no-dce` 或 `QI_NO_DCE=1` 关闭。
 - **`qi build --native [FILE.qi] --out FILE.qiaot`**：导出 SHA-256 封签的原生机器码 AOT 制品（`qi run-native` 直接运行）。
+- **冷启动加速与本地缓存（v1.9.0）**：
+  - 进程级不可变 AST 解析缓存自动复用重复解析的 `qi_std` 与项目源码（显著加速 `qi test`、`qi daemon` 与 `qi mcp`）。
+  - 内容寻址、SHA-256 校验的本地 `.qi-cache`（默认存放在系统本地缓存目录 `%LOCALAPPDATA%/qi/cache` 或 `~/.cache/qi`，不污染项目工作区，可用 `QI_CACHE_DIR` 指定路径，用 `--no-cache` 或 `QI_NO_CACHE=1` 关闭）默认开启，自动加速重复 `qi run`、`qi test` 与 `qi replay --source`。
+  - **可选常驻守护 `qi daemon start [--idle-secs N] | status [--json] | stop`**：默认关闭（绝不后台悄悄常驻）；显式启动或传入 `--daemon` 后仅监听 `127.0.0.1` 回环并带 256 位随机口令，空闲默认 300 秒（5 分钟）自动退出。
 
 ### 全套内置子命令
 
-`new`（含 `--template crm|cmdb|guardrail`）、`check [--json]`、`run`（含 `--bounded`/`--metrics`/`--profile`/`--trace`/`--max-instructions`/`--timeout-ms`）、`eval`、`repl`、`playground`、`build [--native]`、`run-artifact`、`run-native`、`bindgen`、`audit`、`test [--coverage] [--jobs]`、`fuzz [--jobs]`、`replay [--jobs]`、`bench`、`cartridge`（`keygen|sign|verify`）、`hub serve`、`fmt`、`fix`、`spec --ai`、`mcp`（stdio JSON-RPC 2.0 7 工具）、`lsp`、`dap`、`deps`、`release`、`self-update`、`pack`、`debug`、`explain`、`editor`。
+`new`（含 `--template crm|cmdb|guardrail`）、`check [--json] [--daemon]`、`run`（含 `--bounded`/`--metrics`/`--profile`/`--trace`/`--max-instructions`/`--timeout-ms`/`--no-cache`/`--no-dce`/`--daemon`）、`eval`、`repl`、`playground`、`build [--native] [--no-dce]`、`run-artifact`、`run-native`、`bindgen`、`audit`、`test [--coverage] [--jobs] [--no-cache]`、`fuzz [--jobs]`、`replay [--jobs] [--no-cache]`、`bench`、`daemon`（`start|status|stop`）、`cartridge`（`keygen|sign|verify`）、`hub serve`、`fmt`、`fix`、`spec --ai`、`mcp`（stdio JSON-RPC 2.0 7 工具）、`lsp`、`dap`、`deps`、`release`、`self-update`、`pack`、`debug`、`explain`、`editor`。
 
 资源限制采用协作检查，失败时不泄露部分输出（`stdout` 保持完整原子性）。

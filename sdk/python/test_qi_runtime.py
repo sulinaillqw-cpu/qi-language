@@ -185,6 +185,24 @@ fun main() {}
         assert _struct.unpack("<q", reg_bin.invoke_pod("t-wire", "sum_pair", _struct.pack("<qq", 100, 23), 8))[0] == 123
         assert reg_bin.invoke_bin("t-wire", "check_bin", ["db", "DROP", True]) == {"allow": False, "tag": "DENY:db"}
 
+    # v1.8/v1.9 unified math router & Jin bound bridge
+    route_pga = rt.route_math_op(8, 64, 3)
+    assert route_pga["backend"] == 3 and route_pga["engine_id"] == 8 and route_pga["status"] == 0
+    route_reject = rt.route_math_op(6, 4096, 64)
+    assert route_reject["backend"] == 0 and route_reject["engine_id"] == -1 and route_reject["status"] == -101
+    jin_dll = Path(__file__).resolve().parents[2] / "target" / "jin_tier2_math.dll"
+    if jin_dll.exists():
+        with rt.load_jin_library(str(jin_dll)) as jlib:
+            assert len(jlib.contract_sha256_hex) == 64
+            with jlib.bind_pod_v1("jin_pod_v1_pga3d_step") as sym:
+                jtp_hdr = _struct.pack("<16q", 0x3150544A | (1 << 32), 14, *([0] * 14))
+                motor_id = _struct.pack("<8d", 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                pt_in = _struct.pack("<3d", 1.5, -2.5, 4.25)
+                out_pga = sym.invoke(jtp_hdr + motor_id + motor_id + pt_in, 96)
+                assert len(out_pga) == 96
+                px, py, pz, study = _struct.unpack("<4d", out_pga[64:96])
+                assert abs(px - 1.5) < 1e-12 and abs(py + 2.5) < 1e-12 and abs(pz - 4.25) < 1e-12 and abs(study) < 1e-15
+
     tracemalloc.start()
     snap1 = tracemalloc.take_snapshot()
     for _ in range(200):

@@ -9,7 +9,7 @@
 //! bounded typed lowering, preparation, and checked execution; scalar programs
 //! retain their existing shared bytecode and VM path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use lyi_diagnostics::Span;
 use lyi_hir::schema::{
@@ -88,6 +88,7 @@ enum TypedState {
 /// Semantic analyzer for one whole program.
 struct Analyzer<'u, 'o> {
     application: bool,
+    dce: crate::dce::DcePolicy,
     observe: Option<&'o dyn Fn(u64) -> bool>,
     definitions: Option<&'o DefinitionIndex>,
     recursion_depth: usize,
@@ -160,27 +161,37 @@ struct FnContext {
 
 /// Runs the full semantic pass and lowers to the shared typed program.
 pub fn analyze_units(units: &[SourceUnit]) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, false, None, None)
+    analyze_units_profile(units, false, None, None, crate::dce::DcePolicy::PruneQiStd)
 }
 
 pub(crate) fn analyze_units_indexed(
     units: &[SourceUnit],
     observe: Option<&dyn Fn(u64) -> bool>,
     definitions: Option<&DefinitionIndex>,
+    dce: crate::dce::DcePolicy,
 ) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, false, observe, definitions)
+    analyze_units_profile(units, false, observe, definitions, dce)
 }
 
 /// Explicit system/application analysis; no implicit changes to ordinary main.
 pub fn analyze_application_units(units: &[SourceUnit]) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, true, None, None)
+    analyze_units_profile(units, true, None, None, crate::dce::DcePolicy::PruneQiStd)
 }
 
 pub(crate) fn analyze_application_units_observed(
     units: &[SourceUnit],
     observe: Option<&dyn Fn(u64) -> bool>,
+    dce: crate::dce::DcePolicy,
 ) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, true, observe, None)
+    analyze_units_profile(units, true, observe, None, dce)
+}
+
+fn is_qi_std_dep(path: &str) -> bool {
+    path.starts_with("deps/qi_std/") || path.starts_with("deps\\qi_std\\")
+}
+
+fn is_qi_test_unit(path: &str) -> bool {
+    path.starts_with("src/__qi_test_") || path.starts_with("src\\__qi_test_")
 }
 
 fn analyze_units_profile(
@@ -188,6 +199,7 @@ fn analyze_units_profile(
     application: bool,
     observe: Option<&dyn Fn(u64) -> bool>,
     definitions: Option<&DefinitionIndex>,
+    dce: crate::dce::DcePolicy,
 ) -> Result<TypedProgram, Vec<SemanticError>> {
     let normalized =
         modules::resolve_units(units, observe, definitions).map_err(|error| vec![error])?;
@@ -207,8 +219,20 @@ fn analyze_units_profile(
     let specialized =
         generics::specialize_units(units, &trait_registry, observe).map_err(|error| vec![error])?;
     let units = specialized.as_deref().unwrap_or(units);
-    match Analyzer::new(units, &trait_registry, application, observe, definitions)
-        .and_then(|analyzer| analyzer.run())
+    let effective_dce = if definitions.is_some() {
+        crate::dce::DcePolicy::None
+    } else {
+        dce
+    };
+    match Analyzer::new(
+        units,
+        &trait_registry,
+        application,
+        effective_dce,
+        observe,
+        definitions,
+    )
+    .and_then(|analyzer| analyzer.run())
     {
         Ok(program) => Ok(program),
         Err(error) => Err(vec![error]),
@@ -242,6 +266,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         units: &'u [SourceUnit],
         traits: &'u traits::TraitRegistry,
         application: bool,
+        dce: crate::dce::DcePolicy,
         observe: Option<&'o dyn Fn(u64) -> bool>,
         definitions: Option<&'o DefinitionIndex>,
     ) -> Result<Self, SemanticError> {
@@ -304,6 +329,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         let count = signatures.len();
         Ok(Self {
             application,
+            dce,
             observe,
             definitions,
             recursion_depth: 0,
@@ -322,13 +348,95 @@ impl<'u, 'o> Analyzer<'u, 'o> {
 
     fn run(mut self) -> Result<TypedProgram, SemanticError> {
         self.observe()?;
-        // Type every body (recursion types callees on demand), then require
-        // the zero-parameter unit `main` entry.
-        for index in 0..self.signatures.len() {
-            self.ensure_typed(index)?;
+        let entry_name = if self.application { "app_main" } else { "main" };
+
+        let use_lazy_dce = match self.dce {
+            crate::dce::DcePolicy::None => false,
+            crate::dce::DcePolicy::PruneQiStd => {
+                self.units.iter().any(|unit| is_qi_std_dep(&unit.path))
+            }
+            crate::dce::DcePolicy::EntryOnly => true,
+        };
+
+        let mut reachable_src: Option<Vec<bool>> = None;
+        if !use_lazy_dce {
+            // Type every body (recursion types callees on demand), then require
+            // the zero-parameter unit `main` entry.
+            for index in 0..self.signatures.len() {
+                self.ensure_typed(index)?;
+            }
+        } else {
+            let fn_count = self.signatures.len();
+            let mut reachable = vec![false; fn_count];
+            let mut worklist = VecDeque::new();
+            match self.dce {
+                crate::dce::DcePolicy::PruneQiStd => {
+                    for index in 0..fn_count {
+                        let unit_path = &self.units[self.decl_order[index].0].path;
+                        if !is_qi_std_dep(unit_path) {
+                            reachable[index] = true;
+                            worklist.push_back(index);
+                        }
+                    }
+                    if let Some(&entry_idx) = self.by_name.get(entry_name) {
+                        if !reachable[entry_idx] {
+                            reachable[entry_idx] = true;
+                            worklist.push_back(entry_idx);
+                        }
+                    }
+                }
+                crate::dce::DcePolicy::EntryOnly => {
+                    for index in 0..fn_count {
+                        let unit_path = &self.units[self.decl_order[index].0].path;
+                        if is_qi_test_unit(unit_path) {
+                            reachable[index] = true;
+                            worklist.push_back(index);
+                        }
+                    }
+                    if let Some(&entry_idx) = self.by_name.get(entry_name) {
+                        if !reachable[entry_idx] {
+                            reachable[entry_idx] = true;
+                            worklist.push_back(entry_idx);
+                        }
+                    }
+                }
+                crate::dce::DcePolicy::None => unreachable!(),
+            }
+
+            let mut refs = Vec::new();
+            let mut checked_helpers = 0usize;
+            while let Some(index) = worklist.pop_front() {
+                self.ensure_typed(index)?;
+                refs.clear();
+                if let Some(typed_fn) = self.typed[index].as_ref() {
+                    crate::dce::collect_function_refs(typed_fn, &mut refs);
+                }
+                for fid in &refs {
+                    let target = fid.raw() as usize;
+                    if target < fn_count && !reachable[target] {
+                        reachable[target] = true;
+                        worklist.push_back(target);
+                    }
+                }
+                while checked_helpers < self.comparison_helpers.len() {
+                    refs.clear();
+                    crate::dce::collect_function_refs(
+                        &self.comparison_helpers[checked_helpers],
+                        &mut refs,
+                    );
+                    checked_helpers += 1;
+                    for fid in &refs {
+                        let target = fid.raw() as usize;
+                        if target < fn_count && !reachable[target] {
+                            reachable[target] = true;
+                            worklist.push_back(target);
+                        }
+                    }
+                }
+            }
+            reachable_src = Some(reachable);
         }
 
-        let entry_name = if self.application { "app_main" } else { "main" };
         let entry = *self.by_name.get(entry_name).ok_or(SemanticError {
             code: "QI4001",
             message: if self.application {
@@ -366,27 +474,95 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
         }
 
-        // Assemble modules and functions in declaration order.
-        let mut modules = Vec::new();
-        let mut functions = Vec::with_capacity(self.typed.len());
+        let needs_compact = reachable_src
+            .as_ref()
+            .is_some_and(|flags| flags.iter().any(|&kept| !kept));
+
+        if !needs_compact {
+            // Assemble modules and functions in declaration order.
+            let mut modules = Vec::new();
+            let mut functions = Vec::with_capacity(self.typed.len());
+            for (unit_index, unit) in self.units.iter().enumerate() {
+                self.observe()?;
+                let module_id = ModuleId::new(unit_index as u32);
+                let mut module_functions = Vec::new();
+                for (global_index, (decl_unit, _)) in self.decl_order.iter().enumerate() {
+                    self.observe()?;
+                    if *decl_unit == unit_index {
+                        module_functions.push(FunctionId::new(global_index as u32));
+                    }
+                }
+                // Keep the original module-member prefix stable. Helpers belong
+                // to the comparison's actual source module, even when inference
+                // typed a callee in another module before its caller finished.
+                module_functions.extend(
+                    self.comparison_helpers
+                        .iter()
+                        .filter(|helper| helper.module == module_id)
+                        .map(|helper| helper.id),
+                );
+                let name = unit
+                    .module
+                    .as_ref()
+                    .map(|module| module.name.clone())
+                    .unwrap_or_else(|| module_stem(&unit.path));
+                modules.push(TypedModule::new(
+                    module_id,
+                    name,
+                    unit.path.clone(),
+                    module_functions,
+                    None,
+                ));
+            }
+            for typed in self.typed.into_iter().flatten() {
+                functions.push(typed);
+            }
+            functions.extend(self.comparison_helpers);
+
+            return Ok(match self.schema {
+                Some(schema) => TypedProgram::with_schema(
+                    FunctionId::new(entry as u32),
+                    modules,
+                    functions,
+                    schema,
+                ),
+                None => TypedProgram::new(FunctionId::new(entry as u32), modules, functions),
+            });
+        }
+
+        // Compact surviving reachable functions densely (0..K) while keeping
+        // module identities and schema intact.
+        let reachable = reachable_src.expect("compact requires reachability flags");
+        let kept_src = reachable.iter().filter(|&&r| r).count();
+        let total_kept = kept_src + self.comparison_helpers.len();
+        let mut remap: HashMap<u32, FunctionId> = HashMap::with_capacity(total_kept);
+        let mut next_id = 0u32;
+        for (index, &kept) in reachable.iter().enumerate() {
+            if kept {
+                remap.insert(index as u32, FunctionId::new(next_id));
+                next_id += 1;
+            }
+        }
+        for helper in &self.comparison_helpers {
+            remap.insert(helper.id.raw(), FunctionId::new(next_id));
+            next_id += 1;
+        }
+
+        let mut modules = Vec::with_capacity(self.units.len());
         for (unit_index, unit) in self.units.iter().enumerate() {
             self.observe()?;
             let module_id = ModuleId::new(unit_index as u32);
             let mut module_functions = Vec::new();
             for (global_index, (decl_unit, _)) in self.decl_order.iter().enumerate() {
-                self.observe()?;
-                if *decl_unit == unit_index {
-                    module_functions.push(FunctionId::new(global_index as u32));
+                if *decl_unit == unit_index && reachable[global_index] {
+                    module_functions.push(remap[&(global_index as u32)]);
                 }
             }
-            // Keep the original module-member prefix stable. Helpers belong
-            // to the comparison's actual source module, even when inference
-            // typed a callee in another module before its caller finished.
             module_functions.extend(
                 self.comparison_helpers
                     .iter()
                     .filter(|helper| helper.module == module_id)
-                    .map(|helper| helper.id),
+                    .map(|helper| remap[&helper.id.raw()]),
             );
             let name = unit
                 .module
@@ -401,16 +577,24 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                 None,
             ));
         }
-        for typed in self.typed.into_iter().flatten() {
-            functions.push(typed);
-        }
-        functions.extend(self.comparison_helpers);
 
-        Ok(match self.schema {
-            Some(schema) => {
-                TypedProgram::with_schema(FunctionId::new(entry as u32), modules, functions, schema)
+        let mut functions = Vec::with_capacity(total_kept);
+        for (index, typed_opt) in self.typed.into_iter().enumerate() {
+            if reachable[index] {
+                let mut typed = typed_opt.expect("reachable function must be typed");
+                crate::dce::remap_function_refs(&mut typed, &remap);
+                functions.push(typed);
             }
-            None => TypedProgram::new(FunctionId::new(entry as u32), modules, functions),
+        }
+        for mut helper in self.comparison_helpers {
+            crate::dce::remap_function_refs(&mut helper, &remap);
+            functions.push(helper);
+        }
+
+        let new_entry = remap[&(entry as u32)];
+        Ok(match self.schema {
+            Some(schema) => TypedProgram::with_schema(new_entry, modules, functions, schema),
+            None => TypedProgram::new(new_entry, modules, functions),
         })
     }
 

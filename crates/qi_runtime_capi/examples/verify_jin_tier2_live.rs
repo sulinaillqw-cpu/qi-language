@@ -1,4 +1,4 @@
-//! Live End-to-End Qi v1.8.0 ↔ Jin v30.1 All 5 Tier-2 Math Libraries Verification & Benchmark
+//! Live End-to-End Qi v1.9.0 ↔ Jin v30.1 All 5 Tier-2 Math Libraries Verification & Benchmark
 //! (`pga3d`, `spectral_ops`, `tensor_net`, `symplectic_lie`, `ball_linalg`) + SHA-256 Offline Replay.
 //!
 //! Run via:
@@ -143,7 +143,7 @@ fn main() {
         .as_deref()
         .map(|h| parse_sha256_hex_32(h).expect("valid 64-hex expected SHA-256"));
 
-    println!("=== Qi v1.8.0 <-> Jin v30.1 All 5 Tier-2 Math Live Zero-JSON Interop ===");
+    println!("=== Qi v1.9.0 <-> Jin v30.1 All 5 Tier-2 Math Live Zero-JSON Interop ===");
     println!("DLL: {}", dll_path.display());
 
     // ------------------------------------------------------------------------

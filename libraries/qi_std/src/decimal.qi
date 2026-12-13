@@ -1019,3 +1019,66 @@ fun max(left: Decimal, right: Decimal) -> Decimal {
     }
     return right
 }
+
+/// Ergonomic shorthand for 2-decimal currency/cent amounts (`1999` -> `19.99`).
+fun from_cents(cents: Int) -> DecimalResult {
+    return from_parts(cents, 2)
+}
+
+/// Ergonomic shorthand for scale-0 whole integer decimals (`42` -> `42`).
+fun from_whole(value: Int) -> DecimalResult {
+    return from_int(value, 0)
+}
+
+/// Canonical string formatting alias for `to_string(value)`.
+fun format(value: Decimal) -> String {
+    return to_string(value)
+}
+
+/// Returns `true` when `res` is `DecimalResult::Ok`.
+fun is_ok(res: DecimalResult) -> Bool {
+    match res {
+        DecimalResult::Ok(_) => { return true }
+        DecimalResult::Err(_) => { return false }
+    }
+}
+
+/// Unwraps `DecimalResult::Ok(v)` or returns `fallback` on overflow/invalid scale.
+fun unwrap_or(res: DecimalResult, fallback: Decimal) -> Decimal {
+    match res {
+        DecimalResult::Ok(v) => { return v }
+        DecimalResult::Err(_) => { return fallback }
+    }
+}
+
+/// Checked addition with an explicit fallback value when scale/range overflow occurs.
+fun add_or(left: Decimal, right: Decimal, fallback: Decimal) -> Decimal {
+    return unwrap_or(add(left, right), fallback)
+}
+
+/// Checked subtraction with an explicit fallback value when scale/range overflow occurs.
+fun sub_or(left: Decimal, right: Decimal, fallback: Decimal) -> Decimal {
+    return unwrap_or(sub(left, right), fallback)
+}
+
+impl Decimal {
+    pub fun format(self) -> String {
+        return to_string(self)
+    }
+
+    pub fun to_string(self) -> String {
+        return to_string(self)
+    }
+
+    pub fun is_zero(self) -> Bool {
+        return self.mantissa == 0
+    }
+
+    pub fun is_negative(self) -> Bool {
+        return self.mantissa < 0
+    }
+
+    pub fun is_positive(self) -> Bool {
+        return self.mantissa > 0
+    }
+}

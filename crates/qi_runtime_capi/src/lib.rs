@@ -2026,6 +2026,99 @@ pub mod api {
             -1
         }
     }
+
+    pub fn math_route_frame(in_64: &[u8], out_32: &mut [u8]) -> i32 {
+        if in_64.len() != MathWorkloadFrame::BYTE_SIZE || out_32.len() != MathRouteFrame::BYTE_SIZE {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let Ok(spec) = MathWorkloadFrame::from_frame_bytes(in_64) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let decision = route_math_frame(spec);
+        out_32.copy_from_slice(&decision.to_frame_bytes());
+        QI_POD_OK
+    }
+
+    pub fn jin_load_library(path: &str, expected_sha256_hex: Option<&str>) -> i64 {
+        let expected = match expected_sha256_hex {
+            Some(hex) if !hex.is_empty() => match jin_cabi_loader::parse_sha256_hex_32(hex) {
+                Ok(parsed) => Some(parsed),
+                Err(_) => return 0,
+            },
+            _ => None,
+        };
+        match jin_cabi_loader::JinDynamicLibrary::load(std::path::Path::new(path), expected) {
+            Ok(lib) => state().jin_libs.insert(Arc::new(lib)).unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    pub fn jin_contract_sha256(lib_handle: i64) -> Result<[u8; 32], i32> {
+        let Ok(lib) = state().jin_libs.get(lib_handle) else {
+            return Err(QI_POD_ERR_INVALID_HANDLE);
+        };
+        Ok(lib.contract().contract_sha256)
+    }
+
+    pub fn jin_free_library(lib_handle: i64) -> i32 {
+        if state().jin_libs.remove(lib_handle).is_ok() {
+            QI_POD_OK
+        } else {
+            QI_POD_ERR_INVALID_HANDLE
+        }
+    }
+
+    pub fn jin_bind_pod_v1(lib_handle: i64, symbol: &str) -> i64 {
+        let Ok(lib) = state().jin_libs.get(lib_handle) else {
+            return 0;
+        };
+        match lib.bind_pod_v1(symbol) {
+            Ok(bound) => state().jin_symbols.insert(Arc::new(bound)).unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    pub fn jin_invoke_bound_pod_v1(
+        sym_handle: i64,
+        input: &[u8],
+        out_slice: &mut [u8],
+        cancel_handle: i64,
+        timeout_ms: u64,
+    ) -> Result<usize, i32> {
+        let mut limits = OperationLimits::default();
+        if cancel_handle != 0 {
+            match state().cancels.get(cancel_handle) {
+                Ok(tok) => limits.execution.execution.cancellation = (*tok).clone(),
+                Err(_) => return Err(QI_POD_ERR_INVALID_HANDLE),
+            }
+        }
+        if timeout_ms > 0 {
+            limits.execution.execution.deadline =
+                Some(Instant::now() + Duration::from_millis(timeout_ms));
+        }
+        let retry = qi_host_sdk::JinBusyRetryPolicy::default();
+        match with_cached_handle(&state().jin_symbols, &TLS_JIN_SYMBOLS, sym_handle, |sym| {
+            sym.invoke_into(input, out_slice, &limits, &retry)
+        }) {
+            Ok(Ok((written, _retries))) => Ok(written),
+            Ok(Err(qi_host_sdk::CapabilityError::Cancelled)) => Err(QI_POD_ERR_CANCELLED),
+            Ok(Err(qi_host_sdk::CapabilityError::DeadlineExceeded))
+            | Ok(Err(qi_host_sdk::CapabilityError::BudgetExceeded { .. })) => {
+                Err(QI_POD_ERR_LIMIT_EXCEEDED)
+            }
+            Ok(Err(_)) => Err(QI_POD_ERR_RUNTIME),
+            Err(_) => Err(QI_POD_ERR_INVALID_HANDLE),
+        }
+    }
+
+    pub fn jin_free_symbol(sym_handle: i64) -> i32 {
+        if state().jin_symbols.remove(sym_handle).is_ok() {
+            clear_tls_handle_cache(&TLS_JIN_SYMBOLS);
+            QI_POD_OK
+        } else {
+            QI_POD_ERR_INVALID_HANDLE
+        }
+    }
 }
 
 fn decode_hex_flexible(text: &str) -> Result<Vec<u8>, String> {

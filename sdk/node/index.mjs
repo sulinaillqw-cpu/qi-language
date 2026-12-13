@@ -482,10 +482,103 @@ export class QiToolGuard {
   }
 }
 
+export class JinBoundSymbol {
+  constructor(addon, handle, symbol) {
+    this._addon = addon;
+    this._handle = handle;
+    this.symbol = symbol;
+  }
+  invoke(inBuf, outBuf, options = {}) {
+    if (this._handle <= 0n) {
+      throw new QiRuntimeError({ stage: "jin", code: "ClosedHandle", message: "Jin symbol handle is closed" });
+    }
+    const cancelH = options.cancelToken ? options.cancelToken.handle : 0n;
+    const timeoutMs = BigInt(options.timeoutMs ?? 0);
+    const meta = this._addon.jinInvokeBoundPodV1(this._handle, inBuf, outBuf, cancelH, timeoutMs);
+    const rc = meta.readInt32LE(0);
+    const written = meta.readUInt32LE(4);
+    if (rc !== 0) {
+      throw new QiInvocationError({ ok: false, status: rc, stage: "jin", code: `QI_POD_${rc}`, message: `jinInvokeBoundPodV1 failed (${rc})` });
+    }
+    return outBuf.subarray(0, written);
+  }
+  close() {
+    if (this._handle > 0n) {
+      this._addon.jinFreeSymbol(this._handle);
+      this._handle = 0n;
+    }
+  }
+}
+
+export class JinLibrary {
+  constructor(addon, libPath, expectedSha256Hex = "") {
+    this._addon = addon;
+    const h = addon.jinLoadLibrary(Buffer.from(libPath, "utf8"), Buffer.from(expectedSha256Hex, "utf8"));
+    if (h <= 0n) {
+      throw new QiRuntimeError({ stage: "jin", code: "JinLoadFailed", message: `failed to load Jin library ${libPath}` });
+    }
+    this._handle = h;
+  }
+  contractSha256Hex() {
+    if (this._handle <= 0n) {
+      throw new QiRuntimeError({ stage: "jin", code: "ClosedHandle", message: "Jin library handle is closed" });
+    }
+    const raw = this._addon.jinContractSha256(this._handle);
+    if (!raw || raw.length !== 32) {
+      throw new QiRuntimeError({ stage: "jin", code: "JinContractError", message: "failed to read Jin contract sha256" });
+    }
+    return raw.toString("hex");
+  }
+  bindPodV1(symbol) {
+    if (this._handle <= 0n) {
+      throw new QiRuntimeError({ stage: "jin", code: "ClosedHandle", message: "Jin library handle is closed" });
+    }
+    const h = this._addon.jinBindPodV1(this._handle, Buffer.from(symbol, "utf8"));
+    if (h <= 0n) {
+      throw new QiRuntimeError({ stage: "jin", code: "JinBindFailed", message: `failed to bind Jin symbol ${symbol}` });
+    }
+    return new JinBoundSymbol(this._addon, h, symbol);
+  }
+  close() {
+    if (this._handle > 0n) {
+      this._addon.jinFreeLibrary(this._handle);
+      this._handle = 0n;
+    }
+  }
+}
+
 export class QiRuntime {
   constructor(addonPath) {
     this._addon = loadAddon(addonPath);
     this.abiVersion = this._addon.abiVersion();
+  }
+  mathRouteFrame(in64, out32 = Buffer.alloc(32)) {
+    const rc = this._addon.mathRouteFrame(in64, out32);
+    if (rc !== 0) {
+      throw new QiInvocationError({ ok: false, status: rc, stage: "math", code: `QI_POD_${rc}`, message: `mathRouteFrame failed (${rc})` });
+    }
+    return out32;
+  }
+  routeMathOp(workloadKind, payloadBytes, dim, options = {}) {
+    const in64 = Buffer.alloc(64);
+    in64.writeBigInt64LE(BigInt(workloadKind), 0);
+    in64.writeBigInt64LE(BigInt(payloadBytes), 8);
+    in64.writeBigInt64LE(BigInt(dim), 16);
+    in64.writeBigInt64LE(BigInt(options.rank ?? 0), 24);
+    in64.writeBigInt64LE(BigInt(options.densityPermille ?? 0), 32);
+    in64.writeBigInt64LE(BigInt(options.device ?? 0), 40);
+    in64.writeBigInt64LE(BigInt(options.precision ?? 0), 48);
+    in64.writeBigInt64LE(BigInt(options.flags ?? 0), 56);
+    const out32 = this.mathRouteFrame(in64);
+    return {
+      backend: Number(out32.readBigInt64LE(0)),
+      engineId: Number(out32.readBigInt64LE(8)),
+      status: Number(out32.readBigInt64LE(16)),
+      reasonCode: Number(out32.readBigInt64LE(24)),
+    };
+  }
+  loadJinLibrary(libPath, expectedSha256Hex = "") {
+    return new JinLibrary(this._addon, libPath, expectedSha256Hex);
   }
   compile(source, options = {}) {
     const res = fromJsonBuf(

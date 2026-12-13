@@ -16,6 +16,7 @@ pwsh -NoProfile -File scripts/bench/run-all.ps1
 | **进程内 C ABI（零冷启）** | `cargo run --release -p qi_runtime_capi --example bench_capi_pod --offline` | `qi_runtime_invoke_pod` 与多租户 RCU `qi_runtime_registry_invoke_pod`（单核 & 满核，`live_handles = 0`） |
 | **Qi ↔ Jin 5 大 Tier-2 实机零 JSON 联调** | `pwsh -NoProfile -File scripts/verify-jin-tier2-interop.ps1` | 用 `lyi.exe library` 原生编译 5 大 Jin v30.1 Tier-2 数学库（`pga3d`/`spectral_ops`/`tensor_net`/`symplectic_lie`/`ball_linalg`）DLL，经 `lyi-cabi/1.0` + `JTP-1` 实机零 JSON 执行、卸载 DLL 并 100% 离线 SHA-256 录播回放 |
 | **CLI 端到端（含进程启动）** | `pwsh -NoProfile -File scripts/bench/run-all.ps1` Part B | `qi bench`、`qi replay --artifact --jobs auto`（10,010 条 6 大域 AI 安全总策略包 + 10,000 条轻量护栏全墙钟）、以及纯 Jin 零 Rust `qi-native.exe bench-lybc` |
+| **冷启动 / `.qi-cache` / `qi daemon`** | `pwsh -NoProfile -File scripts/bench/cold-start.ps1` | 全量 21 项真实 OS 进程冷启动（`--no-cache` 纯冷启、默认 SHA-256 `.qi-cache`、DCE 产物瘦身对比、按需 `qi daemon` CLI/TCP 直连延迟及 Python/Node 同机对照） |
 
 ## 口径说明（为何必须分开看）
 

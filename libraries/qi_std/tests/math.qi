@@ -130,4 +130,22 @@ fun main() {
     assert(sym.route().engine_id == math.ENGINE_JIN_SYMPLECTIC_LIE)
     let e0 = math.kepler_energy_from_rinv(0.0, 1.0, 2.0)
     assert(e0 == -1.5)
+
+    // 9. v1.9.0 Point3D, Motor3D axis rotations, and Ball64 interval ergonomics
+    let p_a = math.Point3D::new(1.0, 2.0, 3.0)
+    let p_b = math.Point3D::new(4.0, 5.0, 6.0)
+    let p_sum = p_a.add(p_b)
+    assert(p_sum.x == 5.0 && p_sum.y == 7.0 && p_sum.z == 9.0)
+    assert(p_a.dot(p_b) == 32.0 && p_a.norm_sq() == 14.0)
+    let p_o = math.Point3D::origin()
+    assert(p_o.norm_sq() == 0.0)
+    let rot_z = math.Motor3D::from_rotation_z(0.0, 1.0)
+    assert(rot_z.is_valid_se3(0.000000000001))
+    let p_rot = rot_z.transform_point(math.Point3D::new(1.0, 0.0, 0.0))
+    assert(p_rot.x == -1.0 && p_rot.y == 0.0 && p_rot.z == 0.0)
+    let iv = math.Ball64::from_interval(1.0, 3.0)
+    assert(iv.is_valid() && iv.contains(2.0) && iv.contains(1.0) && iv.contains(3.0) && !iv.contains(3.5))
+    assert(iv.lower() <= 1.0 && iv.upper() >= 3.0)
+    let bad_iv = math.Ball64::from_interval(5.0, 1.0)
+    assert(!bad_iv.is_valid() && !bad_iv.contains(2.0))
 }

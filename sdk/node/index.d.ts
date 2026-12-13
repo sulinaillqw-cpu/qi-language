@@ -116,6 +116,25 @@ export class QiToolGuard {
   close(): void;
 }
 
+export class JinBoundSymbol {
+  readonly symbol: string;
+  invoke(inBuf: Buffer, outBuf: Buffer, options?: { cancelToken?: CancelToken; timeoutMs?: number }): Buffer;
+  close(): void;
+}
+
+export class JinLibrary {
+  contractSha256Hex(): string;
+  bindPodV1(symbol: string): JinBoundSymbol;
+  close(): void;
+}
+
+export interface MathRouteDecision {
+  status: number;
+  backend: number;
+  engineId: number;
+  reasonCode: number;
+}
+
 export class QiRuntime {
   readonly abiVersion: number;
   constructor(addonPath?: string);
@@ -127,5 +146,8 @@ export class QiRuntime {
   keygen(): { privatePkcs8Hex: string; publicKeyHex: string };
   signRule(privatePkcs8Hex: string, tenantId: string, ruleVersion: string, payloadUtf8: string, payloadKind?: string): SignedRuleEnvelope;
   signArtifact(privatePkcs8Hex: string, tenantId: string, ruleVersion: string, artifactBytes: Uint8Array): SignedRuleEnvelope;
+  mathRouteFrame(in64: Buffer, out32?: Buffer): Buffer;
+  routeMathOp(workloadKind: number, payloadBytes: number, dim: number, options?: { rank?: number; densityPermille?: number; device?: number; precision?: number; flags?: number }): MathRouteDecision;
+  loadJinLibrary(libPath: string, expectedSha256Hex?: string): JinLibrary;
   liveHandleCount(): bigint;
 }
