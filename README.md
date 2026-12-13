@@ -20,7 +20,7 @@
    - **v1.9.0 真实冷启动全面优化、工程易用性对齐与零 Rust `v2.0` 自举预演**：
      - **可达函数 Tree-Shaking DCE + 进程级 `qi_std` AST 解析缓存**：`qi_frontend` 在语义阶段仅按可达调用图类型检查并降级真正被用到的标准库函数（`--no-dce` / `QI_NO_DCE=1` 可关闭），`dec.lybc` 从 `63,658 B` 瘦身至 **`18,879 B`（-70.3% / 3.37×）**，6 大域 `ai_sec.lybc` 从 `306,952 B` 瘦身至 **`119,882 B`（-60.9% / 2.56×）**；无缓存纯冷启动 `qi run ai_agent_security_pack.qi` 从 `52.7 ms` 降至 **`33.5 ms`（1.57×）**，`qi audit` 从 `86.4 ms` 降至 **`61.0 ms`（1.42×）**；
      - **默认开启内容寻址 SHA-256 `.qi-cache` + ThinLTO 二进制瘦身**：本地内容寻址磁盘缓存默认开启（`--no-cache` / `QI_NO_CACHE=1` 可关闭，存放于系统本地缓存目录不污染项目仓库，篡改自动自愈）；同频同秒 A/B 实测 `qi run ai_agent_security_pack.qi` 从 `52.7 ms` 降至 **`11.5 ms`（4.57×）**，`qi test libraries/qi_std`（29 个测试文件）从 `1,428.0 ms` 降至 **`79.4 ms`（17.99×）**；配合 `[profile.release] lto = "thin"` + `strip = "symbols"`，`qi.exe` 瘦身至 **`10.33 MiB`（-10.4%）**、`qi_wasm.wasm` 瘦身至 **`2.38 MiB`（-4.6%）**，OS 进程拉起底噪压进 **`9.9 ms`**；
-     - **按需显式 `qi daemon`（默认关闭、300 秒空闲自动退出）**：显式 `qi daemon start` / `qi --daemon run|check|build|test|replay|audit` 提供 256-bit 随机令牌环回工作进程（零后台常驻负担，Windows 零管道继承挂起），TCP 直连执行完整 6 大域 AI 护栏中位 **`1.09 ms`（最低 `0.98 ms`，48.3×）**，`qi check --json dec.qi` 仅 **`3.03 ms`**，全量 29 文件 `qi test` 仅 **`43.8 ms`（32.6×）**；
+     - **按需显式 `qi daemon`（默认关闭、300 秒空闲自动退出，内置 Jin `JQN1` 二进制协议 + 波粒热槽）**：显式 `qi daemon start` / `qi --daemon run|check|build|test|replay|audit` 提供 256-bit 常量时间鉴权环回工作进程（零 `unsafe`、零后台常驻负担、Windows 零管道继承挂起），原生实现源自 Jin `jqn_transport.lyi` 的 **24 字节 `JQN1` 二进制协议（IEEE CRC-32 校验）+ UDP 6G 零握手数据报（0 `TIME_WAIT`、>60 KiB 无感回退流）+ Keep-Alive 持久二进制流（Unix 同步支持 `AF_UNIX`）**，叠加 Jin `jind` 风格 **Wave-Particle 内存波粒热槽**（50 ms `racy-clean` SHA-256 防竞态），实测纯 `ping` **`27.9–37.9 µs`（较旧 TCP+JSON 快 `14.6×–15.4×`）**、完整 6 大域 AI 护栏 **`0.079–0.114 ms`（较旧 TCP `1.09 ms` 快 `9.6×–13.8×`）**、`qi check --json dec.qi` **`0.101–0.143 ms`（较旧 TCP `3.18 ms` 快 `22×–31.5×`）**、全量 29 文件 `qi test` 仅 **`20.4–20.8 ms`（较旧 TCP `43.8 ms` 快 `2.1×`）**，20,000 次持续压测 **0 错误、`+0.00 MiB` 稳态内存漂移、0 个 UDP `TIME_WAIT` 端口消耗**；
      - **标准库人体工学 + Python/Node SDK 全面齐平**：`qi_std.decimal` 新增 `from_cents`/`from_whole`/`format`/`is_ok`/`unwrap_or`/`add_or`/`sub_or` 与 `Decimal` 实例方法；`qi_std.math` 新增 `Point3D` 算术方法、`Motor3D::from_rotation_{x,y,z}`、`Ball64::from_interval/lower/upper/contains`；Python `ctypes` 与 Node.js `N-API` 同步补齐 `route_math_op` / `math_route_frame` 与 `JinLibrary` / `JinBoundSymbol`（实机调通 Jin v30.1 `jin_tier2_math.dll`，严格 `live_handles = 0`）；
      - **零 Rust 纯 Jin + 纯 Qi `v2.0` 自举预演（6/6 全绿）**：纯 Qi 自举编译器 `native_bootstrap/qi_compiler/qic.qi` 补齐 `enum`/`match`/`Float`/`const`/`@layout(c, size = N)`/十六进制字面量，`cargo`/`rustc` 彻底隔离洁净室下完成 `SHA-256(qic_c2.lybc) == SHA-256(qic_c3.lybc)` 字节级不动点证明，并 0% Rust 编译执行真实生产规则包 `policies/packs/jin_snap_guard.qi`（6 ms 编译、6/6 POD 用例实机通过且全部 4 个自举 `.lybc` 通过严格 `lyi_bytecode` 校验）。
    - **v1.8.0 统一数学调度层 (`qi_std.math`)、Markov-2 热冷联动与 Qi↔Jin 5 大 Tier-2 实机闭环**：
@@ -177,19 +177,19 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 #### Part 0：真实 OS 进程冷启动 / DCE / `.qi-cache` / `qi daemon`（`v1.8.0` vs `v1.9.0` 同频同秒 A/B 实测）
 
-| 真实冷启动命令（同机同频 A/B 中位数） | `v1.8.0` 实测 | `v1.9.0` 纯冷启 (`--no-cache`) | `v1.9.0` 默认 (`.qi-cache`) | `qi daemon` TCP 直连（按需） |
+| 真实冷启动命令（同机同频 A/B 中位数） | `v1.8.0` 实测 | `v1.9.0` 纯冷启 (`--no-cache`) | `v1.9.0` 默认 (`.qi-cache`) | `qi daemon` 旧 TCP+JSON → **新 `JQN1`+波粒热槽** |
 | --- | ---: | ---: | ---: | ---: |
-| **`qi.exe` / `qi_wasm.wasm` 体积** | `11.53 MiB` / `2.50 MiB` | **`10.33 MiB` (`-10.4%` ↑)** / **`2.38 MiB` (`-4.6%` ↑)** | — | — |
+| **`qi.exe` / `qi_wasm.wasm` 体积** | `11.53 MiB` / `2.50 MiB` | **`10.43 MiB` (`-9.5%` ↑)** / **`2.38 MiB` (`-4.6%` ↑)** | — | — |
 | **`.lybc` 产物瘦身（Tree-Shaking DCE）** | `dec` `63.7 KB` / `ai_sec` `307.0 KB` | **`dec` `18.9 KB` (`-70.3%` ↑↑↑)** / **`ai_sec` `119.9 KB` (`-60.9%` ↑↑↑)** | — | — |
 | **`qi --version`**（OS 拉起 + PE 加载底噪） | `10.9 ms` | **`9.9 ms` (`1.11×` ↑)** | — | — |
-| **`qi run dec.qi`**（引入 `qi_std.decimal`） | `18.4 ms` | **`16.7 ms` (`1.11×` ↑)** | **`12.2 ms` (`1.51×` ↑↑)** | **`1.70 ms` (`10.8×` ↑↑↑)** |
-| **`qi run math_only.qi`**（引入 `qi_std.math`） | `23.1 ms` | **`19.8 ms` (`1.17×` ↑)** | **`13.4 ms` (`1.73×` ↑↑)** | — |
+| **`qi run dec.qi`**（引入 `qi_std.decimal`） | `18.4 ms` | **`16.7 ms` (`1.11×` ↑)** | **`12.2 ms` (`1.51×` ↑↑)** | `1.70 ms` → **`0.131–0.164 ms` (`10.4×–13.0×` ↑↑↑)** |
+| **`qi run math_only.qi`**（引入 `qi_std.math`） | `23.1 ms` | **`19.8 ms` (`1.17×` ↑)** | **`13.4 ms` (`1.73×` ↑↑)** | **`0.142–0.178 ms` (`130×–163×` vs 冷启 ↑↑↑)** |
 | **`qi run guardrail`** 完整 `qi.toml` 工程 | `35.2 ms` | **`24.8 ms` (`1.42×` ↑↑)** | **`13.8 ms` (`2.55×` ↑↑↑)** | — |
-| **`qi run policies/ai_agent_security_pack.qi`** | `52.7 ms` | **`33.5 ms` (`1.57×` ↑↑)** | **`11.5 ms` (`4.57×` ↑↑↑)** | **`1.09 ms` / min `0.98 ms` (`48.3×` ↑↑↑)** |
-| **`qi check --json dec.qi`** | `15.9 ms` | **`15.5 ms` (`1.02×` ↑)** | — | **`3.18 ms` (`5.0×` ↑↑↑)** |
+| **`qi run policies/ai_agent_security_pack.qi`** | `52.7 ms` | **`33.5 ms` (`1.57×` ↑↑)** | **`11.5 ms` (`4.57×` ↑↑↑)** | `1.09 ms` → **`0.079–0.114 ms` (`9.6×–13.8×` ↑↑↑)** |
+| **`qi check --json dec.qi`** | `15.9 ms` | **`15.5 ms` (`1.02×` ↑)** | — | `3.18 ms` → **`0.101–0.143 ms` (`22.2×–31.5×` ↑↑↑)** |
 | **`qi audit ai_agent_security_pack.qi`** | `90.3 ms` | **`52.8 ms` (`1.71×` ↑↑↑)** | — | — |
 | **`qi replay`** 26 黄金用例（`--source`） | `54.5 ms` | **`37.0 ms` (`1.47×` ↑↑)** | **`18.5 ms` (`2.95×` ↑↑↑)** | — |
-| **`qi test libraries/qi_std`**（全量 29 文件） | `1,428.0 ms` | **`979.9 ms` (`1.46×` ↑↑)** | **`79.4 ms` (`17.99×` ↑↑↑)** | **`43.8 ms` (`32.6×` ↑↑↑)** |
+| **`qi test libraries/qi_std`**（全量 29 文件） | `1,428.0 ms` | **`979.9 ms` (`1.46×` ↑↑)** | **`79.4 ms` (`17.99×` ↑↑↑)** | `43.8 ms` → **`20.4–20.8 ms` (`2.1×` ↑↑↑)** |
 
 > 补充：同机中性对照组 `python -c "print(1+2)"` 实测 `48.4 ms`、`node -e "console.log(1+2)"` 实测 `68.1 ms`；`v1.9.0` 默认 `.qi-cache` 运行完整 6 大域 AI 护栏（`11.5 ms`）已逼近 Windows `10 ms` 进程创建物理下界，而 `qi replay` 10,010 条 6 大域 AI 护栏在 `v1.9.0` 下受益于 DCE 进一步压缩至 **`69.6 ms`（`143,902 RPS`，较 `v1.8.0` `78.6 ms` 再提速 `+12.9%` ↑↑）**。
 

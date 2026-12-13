@@ -18,7 +18,7 @@ Embedding Python/JavaScript inside production services or AI agent gateways risk
    - **v1.9.0 Real Cold-Start Overhaul, Ergonomics & SDK Parity, and Pre-v2.0 Zero-Rust Self-Hosting Milestone**:
      - **Reachable-Function Tree-Shaking DCE + Process-Wide `qi_std` AST Parse Cache**: `qi_frontend` lazily type-checks and lowers only reachable stdlib functions (`--no-dce` / `QI_NO_DCE=1` opts out), shrinking `dec.lybc` by **70.3%** (`63.7 KB → 18.9 KB`, `3.37×`) and the 6-domain `ai_sec.lybc` by **60.9%** (`307.0 KB → 119.9 KB`, `2.56×`), cutting pure cold `--no-cache` runs by `1.42×–1.57×`;
      - **Default Content-Addressed SHA-256 `.qi-cache` + ThinLTO Binary Slimming**: Disk cache enabled by default in the OS local cache dir (`--no-cache` / `QI_NO_CACHE=1` disables; tamper-self-healing), slashing same-clock `qi run ai_agent_security_pack.qi` from `52.7 ms → 11.5 ms` (**`4.57×`**) and 29-file `qi test libraries/qi_std` from `1,428.0 ms → 79.4 ms` (**`17.99×`**); `[profile.release] lto = "thin"` + `strip = "symbols"` slims `qi.exe` to **`10.33 MiB` (-10.4%)** and `qi_wasm.wasm` to **`2.38 MiB` (-4.6%)**, dropping OS spawn floor below 10 ms (**`9.9 ms`**);
-     - **Opt-In `qi daemon` (Disabled by Default, 300s Idle Auto-Exit)**: Explicit `qi daemon start` / `qi --daemon run|check|build|test|replay|audit` spawns a 256-bit-token loopback warm worker (zero background footprint by default, zero Windows pipe-inheritance hang), reaching **`1.09 ms` median (`0.98 ms` min, `48.3×`)** over direct TCP on the full 6-domain AI Security Pack and **`43.8 ms` (`32.6×`)** on all 29 `qi_std` tests;
+     - **Opt-In `qi daemon` (Disabled by Default, 300s Idle Auto-Exit, Jin `JQN1` Binary IPC + Wave-Particle Hot Cache)**: Explicit `qi daemon start` / `qi --daemon run|check|build|test|replay|audit` runs a zero-`unsafe`, constant-time 256-bit-token loopback worker speaking Jin's exact **24-byte `JQN1` binary protocol (IEEE CRC-32)** over **UDP 6G Zero-Copy Datagrams** (0 TCP handshakes, 0 `TIME_WAIT`, automatic >60 KiB stream fallback) and **Persistent Keep-Alive Binary Streams** (`AF_UNIX` on Unix), paired with a Jin `jind`-style **Wave-Particle In-Memory Hot-Slot Cache** (50 ms racy-clean SHA-256 guard): pure `ping` **`27.9–37.9 µs` (`14.6×–15.4×` vs legacy TCP+JSON)**, full 6-domain AI Security Pack **`0.079–0.114 ms` (`9.6×–13.8×` vs old `1.09 ms` TCP)**, `qi check --json dec.qi` **`0.101–0.143 ms` (`22×–31.5×` vs old `3.18 ms` TCP)**, and all 29 `qi_std` tests **`20.4–20.8 ms` (`2.1×` vs old `43.8 ms`)** with **0/20,000 errors, `+0.00 MiB` steady-state RSS drift, and 0 UDP `TIME_WAIT` sockets**;
      - **Ergonomics & Multi-Language SDK Parity**: `qi_std.decimal` adds `from_cents`/`from_whole`/`format`/`is_ok`/`unwrap_or`/`add_or`/`sub_or` + `Decimal` methods; `qi_std.math` adds `Point3D` vector ops, `Motor3D::from_rotation_{x,y,z}`, and `Ball64::from_interval/lower/upper/contains`; Python `ctypes` and Node.js `N-API` gain `route_math_op`/`math_route_frame` and `JinLibrary`/`JinBoundSymbol` (verified live against `jin_tier2_math.dll` with `live_handles = 0`);
      - **Pre-v2.0 Zero-Rust Pure-Jin + Pure-Qi Self-Hosting Milestone (6/6 PASS)**: Pure-Qi self-hosted compiler `native_bootstrap/qi_compiler/qic.qi` adds `enum`/`match`/`Float`/`const`/`@layout(c, size = N)`/hex literals, proves byte-identical fixpoint `SHA-256(qic_c2.lybc) == SHA-256(qic_c3.lybc)` in a `cargo`/`rustc`-stripped cleanroom, and compiles & executes the real `policies/packs/jin_snap_guard.qi` (6 ms, 6/6 POD cases, 0% Rust, all 4 artifacts verified by `lyi_bytecode`).
    - **v1.8.0 Unified `qi_std.math`, Markov-2 + Semantic Vault Linkage & Live 5-Library Jin Tier-2 Interop**:
@@ -79,19 +79,19 @@ See [`scripts/bench/README.md`](scripts/bench/README.md) for methodology details
 
 ### Part 0 — Real OS-Process Cold-Start / DCE / `.qi-cache` / `qi daemon` (Exact Same-Clock A/B: `v1.8.0` vs `v1.9.0`)
 
-| Cold-Start Workload (same-clock median) | `v1.8.0` | `v1.9.0` Cold (`--no-cache`) | `v1.9.0` Default (`.qi-cache`) | Opt-In `qi daemon` TCP Direct |
+| Cold-Start Workload (same-clock median) | `v1.8.0` | `v1.9.0` Cold (`--no-cache`) | `v1.9.0` Default (`.qi-cache`) | Opt-In `qi daemon`: Old TCP → **New `JQN1` + Wave-Particle** |
 | --- | ---: | ---: | ---: | ---: |
-| **Binary sizes (`qi.exe` / `qi_wasm.wasm`)** | `11.53 MiB` / `2.50 MiB` | **`10.33 MiB` (-10.4% ↑)** / **`2.38 MiB` (-4.6% ↑)** | — | — |
+| **Binary sizes (`qi.exe` / `qi_wasm.wasm`)** | `11.53 MiB` / `2.50 MiB` | **`10.43 MiB` (-9.5% ↑)** / **`2.38 MiB` (-4.6% ↑)** | — | — |
 | **`.lybc` DCE shrink (`dec` / `ai_sec`)** | `63.7 KB` / `307.0 KB` | **`18.9 KB` (-70.3% ↑↑↑)** / **`119.9 KB` (-60.9% ↑↑↑)** | — | — |
 | **`qi --version`** (OS spawn floor) | `10.9 ms` | **`9.9 ms` (1.11× ↑)** | — | — |
-| **`qi run dec.qi`** (`qi_std.decimal`) | `18.4 ms` | **`16.7 ms` (1.11× ↑)** | **`12.2 ms` (1.51× ↑↑)** | **`1.70 ms` (10.8× ↑↑↑)** |
-| **`qi run math_only.qi`** (`qi_std.math`) | `23.1 ms` | **`19.8 ms` (1.17× ↑)** | **`13.4 ms` (1.73× ↑↑)** | — |
+| **`qi run dec.qi`** (`qi_std.decimal`) | `18.4 ms` | **`16.7 ms` (1.11× ↑)** | **`12.2 ms` (1.51× ↑↑)** | `1.70 ms` → **`0.131–0.164 ms` (10.4×–13.0× ↑↑↑)** |
+| **`qi run math_only.qi`** (`qi_std.math`) | `23.1 ms` | **`19.8 ms` (1.17× ↑)** | **`13.4 ms` (1.73× ↑↑)** | **`0.142–0.178 ms` (130×–163× vs cold ↑↑↑)** |
 | **`qi run guardrail`** (`qi.toml` project) | `35.2 ms` | **`24.8 ms` (1.42× ↑↑)** | **`13.8 ms` (2.55× ↑↑↑)** | — |
-| **`qi run policies/ai_agent_security_pack.qi`** | `52.7 ms` | **`33.5 ms` (1.57× ↑↑)** | **`11.5 ms` (4.57× ↑↑↑)** | **`1.09 ms` / min `0.98 ms` (48.3× ↑↑↑)** |
-| **`qi check --json dec.qi`** | `15.9 ms` | **`15.5 ms` (1.02× ↑)** | — | **`3.18 ms` (5.0× ↑↑↑)** |
+| **`qi run policies/ai_agent_security_pack.qi`** | `52.7 ms` | **`33.5 ms` (1.57× ↑↑)** | **`11.5 ms` (4.57× ↑↑↑)** | `1.09 ms` → **`0.079–0.114 ms` (9.6×–13.8× ↑↑↑)** |
+| **`qi check --json dec.qi`** | `15.9 ms` | **`15.5 ms` (1.02× ↑)** | — | `3.18 ms` → **`0.101–0.143 ms` (22.2×–31.5× ↑↑↑)** |
 | **`qi audit ai_agent_security_pack.qi`** | `90.3 ms` | **`52.8 ms` (1.71× ↑↑↑)** | — | — |
 | **`qi replay` 26 golden (`--source`)** | `54.5 ms` | **`37.0 ms` (1.47× ↑↑)** | **`18.5 ms` (2.95× ↑↑↑)** | — |
-| **`qi test libraries/qi_std`** (29 test files) | `1,428.0 ms` | **`979.9 ms` (1.46× ↑↑)** | **`79.4 ms` (17.99× ↑↑↑)** | **`43.8 ms` (32.6× ↑↑↑)** |
+| **`qi test libraries/qi_std`** (29 test files) | `1,428.0 ms` | **`979.9 ms` (1.46× ↑↑)** | **`79.4 ms` (17.99× ↑↑↑)** | `43.8 ms` → **`20.4–20.8 ms` (2.1× ↑↑↑)** |
 
 ### Part A — In-Process Resident (`bench_repro`, `bench_capi_pod` & SDK Frame Batch, Zero Regression in v1.9.0)
 

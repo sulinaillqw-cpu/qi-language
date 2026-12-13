@@ -5,7 +5,7 @@ CLI 直接使用 Qi 前端（`qi_frontend`，含可达函数 Tree-Shaking DCE �
 > **v1.9.0 运行限额与冷启动策略**：
 > - 默认 `qi run` 统一执行 **50,000,000 指令 / 10 秒**上限（支持 `--max-instructions N` / `--timeout-ms M` 自由调节）；严格沙箱 `qi run --bounded` 默认 **100,000 指令 / 1 秒**。
 > - 默认开启内容寻址 SHA-256 磁盘缓存 `.qi-cache`（位于系统本地缓存目录，不污染工作区；`--no-cache` 或 `QI_NO_CACHE=1` 可关闭）与可达函数 Tree-Shaking DCE（`--no-dce` 或 `QI_NO_DCE=1` 可关闭）。
-> - `qi daemon` **默认关闭**，仅在用户显式运行 `qi daemon start` 或传入 `--daemon` 时启用，默认空闲 **300 秒（5 分钟）**自动退出。
+> - `qi daemon` **默认关闭**，仅在用户显式运行 `qi daemon start` 或传入 `--daemon` 时启用，默认空闲 **300 秒（5 分钟）**自动退出（0% 空闲 CPU）。传输层全面采用源自 Jin 的 **`JQN1` 24 字节二进制协议（IEEE CRC-32 强校验 + 256 位常量时间令牌鉴权）**，同步提供 **UDP 6G 零握手数据报**（0 次 TCP 3 次握手、0 `TIME_WAIT` 端口耗尽，超大响应 `> 60 KiB` 自动无感回退流通道）、**Keep-Alive 持久二进制流**（Unix 同步启用零 `unsafe` `AF_UNIX` 域套接字）与兼容旧版 JSON 入口，并结合 Jin `jind` 风格 **Wave-Particle 内存波粒热槽缓存**（含 50 ms `racy-clean` SHA-256 防竞态校验，文件改动立即失效重建），全链路保持 `qi_cli` 100% `#![forbid(unsafe_code)]`。
 
 ## 项目与本地依赖
 

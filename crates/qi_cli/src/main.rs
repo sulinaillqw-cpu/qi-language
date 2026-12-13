@@ -440,6 +440,14 @@ fn is_qi_file_arg(arg: &str) -> bool {
 /// Loads one standalone `.qi` file (no `qi.toml` required) and automatically
 /// attaches referenced embedded `qi_std.*` modules.
 fn load_single_file(path: &Path) -> Result<LoadedProject, CliError> {
+    let display_name = path.to_string_lossy().replace('\\', "/");
+    load_single_file_with_display(path, &display_name).map(|(loaded, _)| loaded)
+}
+
+pub(crate) fn load_single_file_with_display(
+    path: &Path,
+    display_name: &str,
+) -> Result<(LoadedProject, String), CliError> {
     let meta = fs::metadata(path).map_err(|error| {
         CliError::InvalidProject(format!("cannot read `{}`: {error}", path.display()))
     })?;
@@ -452,8 +460,8 @@ fn load_single_file(path: &Path) -> Result<LoadedProject, CliError> {
     let text = fs::read_to_string(path).map_err(|error| {
         CliError::InvalidProject(format!("cannot read `{}`: {error}", path.display()))
     })?;
-    let display_name = path.to_string_lossy().replace('\\', "/");
-    Ok(load_standalone_source(&display_name, text))
+    let loaded = load_standalone_source(display_name, text.clone());
+    Ok((loaded, text))
 }
 
 fn load_standalone_source(display_name: &str, text: String) -> LoadedProject {
@@ -610,7 +618,47 @@ fn check_current_project() -> Result<String, CliError> {
 }
 
 fn check_single_file(path: &Path) -> Result<String, CliError> {
-    check_loaded_project(load_single_file(path)?)
+    let display_name = path.to_string_lossy().replace('\\', "/");
+    check_single_file_resolved(path, &display_name)
+}
+
+pub(crate) fn check_single_file_resolved(
+    path: &Path,
+    display_name: &str,
+) -> Result<String, CliError> {
+    let dce = cache::effective_dce(false, DcePolicy::PruneQiStd);
+    if cache::cache_enabled(false) {
+        if let Some(cached) = cache::hot_check_lookup(path, display_name, dce, false) {
+            return match cached {
+                Ok(msg) => Ok(msg),
+                Err(rendered) => Err(CliError::Diagnostics { rendered }),
+            };
+        }
+    }
+    let (loaded, text) = load_single_file_with_display(path, display_name)?;
+    let outcome = check_loaded_project(loaded);
+    if cache::cache_enabled(false) {
+        match &outcome {
+            Ok(msg) => cache::hot_check_insert(
+                path,
+                display_name,
+                dce,
+                false,
+                &text,
+                Ok(msg.clone()),
+            ),
+            Err(CliError::Diagnostics { rendered }) => cache::hot_check_insert(
+                path,
+                display_name,
+                dce,
+                false,
+                &text,
+                Err(rendered.clone()),
+            ),
+            Err(_) => {}
+        }
+    }
+    outcome
 }
 
 fn check_loaded_project(loaded: LoadedProject) -> Result<String, CliError> {
@@ -804,7 +852,134 @@ fn run_current_project(options: RunOptions) -> Result<String, CliError> {
 }
 
 fn run_single_file(path: &Path, options: RunOptions) -> Result<String, CliError> {
-    run_loaded_project(load_single_file(path)?, options)
+    let display_name = path.to_string_lossy().replace('\\', "/");
+    run_single_file_resolved(path, &display_name, options)
+}
+
+pub(crate) fn run_single_file_resolved(
+    path: &Path,
+    display_name: &str,
+    options: RunOptions,
+) -> Result<String, CliError> {
+    let dce = cache::effective_dce(options.no_dce, DcePolicy::PruneQiStd);
+    if cache::cache_enabled(options.no_cache) {
+        if let Some(hot) = cache::hot_run_lookup(path, display_name, dce) {
+            return execute_hot_artifact(&hot, options);
+        }
+    }
+    let (loaded, text) = load_single_file_with_display(path, display_name)?;
+    run_loaded_project_inner(loaded, options, Some((path, display_name, &text)))
+}
+
+fn execute_hot_artifact(
+    hot: &cache::HotProgramArtifact,
+    options: RunOptions,
+) -> Result<String, CliError> {
+    match hot {
+        cache::HotProgramArtifact::Prepared {
+            verified,
+            map,
+            jit_key,
+        } => {
+            let limits = checked_limits_for(options);
+            execute_prepared_with_limits(verified, map, &limits, *jit_key)
+        }
+        cache::HotProgramArtifact::Simple {
+            bytecode,
+            map,
+            uses_input_line,
+        } => {
+            let execution = if options.mode == RunMode::Interactive
+                && *uses_input_line
+                && options.max_instructions.is_none()
+                && options.timeout_ms.is_none()
+            {
+                run(bytecode).map_err(|error| CliError::Runtime {
+                    rendered: format!("runtime error from the shared lyi VM ({error:?})"),
+                })?
+            } else {
+                let vm = Vm::default();
+                let limits = execution_limits_for(options);
+                vm.run_with_limits(bytecode, &limits)
+                    .map_err(|error| CliError::Runtime {
+                        rendered: render_runtime_error(map, &error),
+                    })?
+            };
+            Ok(execution.stdout)
+        }
+    }
+}
+
+/// Parses a CWD-free standalone `qi run <file.qi> [flags]` invocation for
+/// lock-free concurrent execution inside `qi daemon`.
+pub(crate) fn parse_standalone_run_for_daemon(args: &[String]) -> Option<(String, RunOptions)> {
+    if args.first().map(String::as_str) != Some("run") {
+        return None;
+    }
+    let rest = &args[1..];
+    let mut file: Option<String> = None;
+    let mut bounded = false;
+    let mut max_instructions: Option<u64> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut no_cache = false;
+    let mut no_dce = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--bounded" if !bounded => {
+                bounded = true;
+                i += 1;
+            }
+            "--no-cache" if !no_cache => {
+                no_cache = true;
+                i += 1;
+            }
+            "--no-dce" if !no_dce => {
+                no_dce = true;
+                i += 1;
+            }
+            "--max-instructions" if max_instructions.is_none() => {
+                let parsed = rest.get(i + 1)?.parse::<u64>().ok()?;
+                if parsed == 0 {
+                    return None;
+                }
+                max_instructions = Some(parsed);
+                i += 2;
+            }
+            "--timeout-ms" if timeout_ms.is_none() => {
+                let parsed = rest.get(i + 1)?.parse::<u64>().ok()?;
+                if parsed == 0 {
+                    return None;
+                }
+                timeout_ms = Some(parsed);
+                i += 2;
+            }
+            arg if is_qi_file_arg(arg) && file.is_none() => {
+                file = Some(arg.to_owned());
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    let file = file?;
+    Some((
+        file,
+        RunOptions {
+            mode: if bounded {
+                RunMode::Bounded
+            } else {
+                RunMode::Interactive
+            },
+            max_instructions,
+            timeout_ms,
+            no_cache,
+            no_dce,
+        },
+    ))
+}
+
+fn run_loaded_project(loaded: LoadedProject, options: RunOptions) -> Result<String, CliError> {
+    run_loaded_project_inner(loaded, options, None)
 }
 
 fn run_inline_eval(snippet: &str) -> Result<String, CliError> {
@@ -823,28 +998,40 @@ fn run_inline_eval(snippet: &str) -> Result<String, CliError> {
     Ok(out.trim_end_matches(&['\r', '\n'][..]).to_owned())
 }
 
-fn run_loaded_project(loaded: LoadedProject, options: RunOptions) -> Result<String, CliError> {
+fn run_loaded_project_inner(
+    loaded: LoadedProject,
+    options: RunOptions,
+    hot_slot: Option<(&Path, &str, &str)>,
+) -> Result<String, CliError> {
     let dce = cache::effective_dce(options.no_dce, DcePolicy::PruneQiStd);
     let files: Vec<QiSourceFile> = loaded.sources.iter().map(|s| s.file.clone()).collect();
     let may_use_read_line = files.iter().any(|f| f.text.contains("read_line"));
-    let cache_key = if cache::cache_enabled(options.no_cache)
-        && cache::should_cache_sources(&files)
-        && !may_use_read_line
-    {
+    let cache_enabled = cache::cache_enabled(options.no_cache);
+    let cache_key = if cache_enabled && cache::should_cache_sources(&files) && !may_use_read_line {
         Some(cache::compute_key("run_entry", dce, &files))
     } else {
         None
     };
 
     if let Some(ref key) = cache_key {
-        if let Some(verified) = cache::load_verified(key) {
+        if let Some(verified) = cache::load_verified_arc(key) {
+            let jit_key = parse_jit_cache_key(key);
+            let map_arc = std::sync::Arc::new(loaded.map);
+            if let Some((path, display_name, user_text)) = hot_slot {
+                cache::hot_run_insert(
+                    path,
+                    display_name,
+                    dce,
+                    user_text,
+                    cache::HotProgramArtifact::Prepared {
+                        verified: std::sync::Arc::clone(&verified),
+                        map: std::sync::Arc::clone(&map_arc),
+                        jit_key,
+                    },
+                );
+            }
             let limits = checked_limits_for(options);
-            return execute_prepared_with_limits(
-                &verified,
-                &loaded.map,
-                &limits,
-                parse_jit_cache_key(key),
-            );
+            return execute_prepared_with_limits(&verified, &map_arc, &limits, jit_key);
         }
     }
 
@@ -853,7 +1040,14 @@ fn run_loaded_project(loaded: LoadedProject, options: RunOptions) -> Result<Stri
         analyzed.program = qi_frontend::prune_to_entry(analyzed.program);
     }
     if analyzed.program.schema().is_some() {
-        return run_aggregate_project_cached(&analyzed, options, cache_key.as_deref());
+        return run_aggregate_project_cached(
+            analyzed,
+            options,
+            cache_key.as_deref(),
+            dce,
+            cache_enabled,
+            hot_slot,
+        );
     }
     let bytecode =
         lower_typed_program(&analyzed.program).map_err(|error| CliError::Diagnostics {
@@ -869,7 +1063,14 @@ fn run_loaded_project(loaded: LoadedProject, options: RunOptions) -> Result<Stri
                 || instruction.requires_v13()
         })
     }) {
-        return run_aggregate_project_cached(&analyzed, options, cache_key.as_deref());
+        return run_aggregate_project_cached(
+            analyzed,
+            options,
+            cache_key.as_deref(),
+            dce,
+            cache_enabled,
+            hot_slot,
+        );
     }
     let uses_input_line = bytecode.functions.iter().any(|function| {
         function
@@ -877,31 +1078,28 @@ fn run_loaded_project(loaded: LoadedProject, options: RunOptions) -> Result<Stri
             .iter()
             .any(|instruction| matches!(instruction, lyi_bytecode::Instruction::InputLine { .. }))
     });
-    let execution = if options.mode == RunMode::Interactive
-        && uses_input_line
-        && options.max_instructions.is_none()
-        && options.timeout_ms.is_none()
-    {
-        run(&bytecode).map_err(|error| CliError::Runtime {
-            rendered: format!("runtime error from the shared lyi VM ({error:?})"),
-        })?
-    } else {
-        let vm = Vm::default();
-        let limits = execution_limits_for(options);
-        vm.run_with_limits(&bytecode, &limits)
-            .map_err(|error| CliError::Runtime {
-                rendered: render_runtime_error(&analyzed.map, &error),
-            })?
+    let hot = cache::HotProgramArtifact::Simple {
+        bytecode: std::sync::Arc::new(bytecode),
+        map: std::sync::Arc::new(analyzed.map),
+        uses_input_line,
     };
-    Ok(execution.stdout)
+    if cache_enabled && !uses_input_line {
+        if let Some((path, display_name, user_text)) = hot_slot {
+            cache::hot_run_insert(path, display_name, dce, user_text, hot.clone());
+        }
+    }
+    execute_hot_artifact(&hot, options)
 }
 
 /// Schema programs and v13+ bytecode programs always use the finite typed
 /// preparation and checked VM path with mode-appropriate limits.
 fn run_aggregate_project_cached(
-    analyzed: &AnalyzedProject,
+    analyzed: AnalyzedProject,
     options: RunOptions,
     cache_key: Option<&str>,
+    dce: DcePolicy,
+    cache_enabled: bool,
+    hot_slot: Option<(&Path, &str, &str)>,
 ) -> Result<String, CliError> {
     let bytecode = lower_typed_program_for_preparation(
         &analyzed.program,
@@ -922,27 +1120,48 @@ fn run_aggregate_project_cached(
         };
         shared_diagnostic(&analyzed.map, "LYI0009", error.to_string(), span)
     })?;
-    let verified = prepare_program(
-        bytecode,
-        &PreparationLimits {
-            max_functions: 4096,
-            max_instructions: 100_000,
-            max_type_slots: 100_000,
-            max_stack_depth: 4096,
-            max_pending_nodes: 100_000,
-            max_input_text_bytes: 1_048_576,
-            max_saved_state_slots: 4_000_000,
-            max_workspace_bytes: 268_435_456,
-            max_work: 100_000_000,
-        },
-    )
-    .map_err(|error| shared_diagnostic(&analyzed.map, "LYI0009", error.to_string(), error.span))?;
+    let verified = std::sync::Arc::new(
+        prepare_program(
+            bytecode,
+            &PreparationLimits {
+                max_functions: 4096,
+                max_instructions: 100_000,
+                max_type_slots: 100_000,
+                max_stack_depth: 4096,
+                max_pending_nodes: 100_000,
+                max_input_text_bytes: 1_048_576,
+                max_saved_state_slots: 4_000_000,
+                max_workspace_bytes: 268_435_456,
+                max_work: 100_000_000,
+            },
+        )
+        .map_err(|error| {
+            shared_diagnostic(&analyzed.map, "LYI0009", error.to_string(), error.span)
+        })?,
+    );
     if let Some(key) = cache_key {
         cache::store_verified(key, &verified, &analyzed.map);
+        cache::store_verified_in_memory(key, std::sync::Arc::clone(&verified));
+    }
+    let jit_key = cache_key.and_then(parse_jit_cache_key);
+    let map_arc = std::sync::Arc::new(analyzed.map);
+    if cache_enabled {
+        if let Some((path, display_name, user_text)) = hot_slot {
+            cache::hot_run_insert(
+                path,
+                display_name,
+                dce,
+                user_text,
+                cache::HotProgramArtifact::Prepared {
+                    verified: std::sync::Arc::clone(&verified),
+                    map: std::sync::Arc::clone(&map_arc),
+                    jit_key,
+                },
+            );
+        }
     }
     let limits = checked_limits_for(options);
-    let jit_key = cache_key.and_then(parse_jit_cache_key);
-    execute_prepared_with_limits(&verified, &analyzed.map, &limits, jit_key)
+    execute_prepared_with_limits(&verified, &map_arc, &limits, jit_key)
 }
 
 fn execution_limits_for(options: RunOptions) -> ExecutionLimits {
@@ -1006,7 +1225,7 @@ pub(crate) fn checked_limits_for(options: RunOptions) -> CheckedExecutionLimits 
     }
 }
 
-fn parse_jit_cache_key(hex: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_jit_cache_key(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64 {
         return None;
@@ -1046,7 +1265,7 @@ fn execute_checked(
     execute_checked_cached(verified, limits, None)
 }
 
-fn execute_checked_cached(
+pub(crate) fn execute_checked_cached(
     verified: &lyi_bytecode::VerifiedProgram,
     limits: &CheckedExecutionLimits,
     jit_cache_key: Option<[u8; 32]>,

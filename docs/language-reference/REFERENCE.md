@@ -243,7 +243,7 @@ Application 配置文件使用 `app_main(List<String>) -> AppResult`，显式声
 - **冷启动加速与本地缓存（v1.9.0）**：
   - 进程级不可变 AST 解析缓存自动复用重复解析的 `qi_std` 与项目源码（显著加速 `qi test`、`qi daemon` 与 `qi mcp`）。
   - 内容寻址、SHA-256 校验的本地 `.qi-cache`（默认存放在系统本地缓存目录 `%LOCALAPPDATA%/qi/cache` 或 `~/.cache/qi`，不污染项目工作区，可用 `QI_CACHE_DIR` 指定路径，用 `--no-cache` 或 `QI_NO_CACHE=1` 关闭）默认开启，自动加速重复 `qi run`、`qi test` 与 `qi replay --source`。
-  - **可选常驻守护 `qi daemon start [--idle-secs N] | status [--json] | stop`**：默认关闭（绝不后台悄悄常驻）；显式启动或传入 `--daemon` 后仅监听 `127.0.0.1` 回环并带 256 位随机口令，空闲默认 300 秒（5 分钟）自动退出。
+  - **可选常驻守护 `qi daemon start [--idle-secs N] | status [--json] | stop`**：默认关闭（绝不后台悄悄常驻）；显式启动或传入 `--daemon` 后仅监听 `127.0.0.1` 回环并带 256 位常量时间鉴权口令，空闲默认 300 秒（5 分钟）自动退出；底层采用源自 Jin 的 **`JQN1` 24 字节二进制协议（IEEE CRC-32）+ UDP 6G 零握手数据报 + Keep-Alive 持久流（Unix 支持 `AF_UNIX`）+ Wave-Particle 内存热槽缓存**（0 行 `unsafe`）。
 
 ### 全套内置子命令
 

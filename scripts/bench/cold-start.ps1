@@ -184,13 +184,37 @@ try {
         Measure-Proc '20b. qi --daemon run ai_sec_pack (CLI->daemon)' $QiBin @('--daemon', 'run', 'policies/ai_agent_security_pack.qi') $repoRoot 5 $daemonEnv
         Measure-Proc '20c. qi --daemon test qi_std (29 files)' $QiBin @('--daemon', 'test') (Join-Path $repoRoot 'libraries\qi_std') 3 $daemonEnv
 
-        # Direct TCP protocol roundtrip (zero CLI process spawn, like LSP/IDE/CI client)
+        # Direct protocol roundtrip (zero CLI process spawn, like LSP/IDE/CI client):
+        # compares Legacy TCP+JSON vs Jin JQN1 UDP (6G zero-copy) vs JQN1 Keep-Alive Binary!
         if (Get-Command python -ErrorAction SilentlyContinue) {
             python -c @"
-import json, socket, time, statistics
+import json, socket, struct, time, statistics, zlib
 state = json.loads(open(r'$daemonState', encoding='utf-8').read())
-port, token = int(state['port']), state['token']
-def rpc(cwd, args):
+port, udp_port, token = int(state['port']), int(state.get('udp_port', 0)), state['token']
+tok_bytes = bytes.fromhex(token)
+JQN_MAGIC = 0x314E514A
+
+def pack_jqn(seq, pay, chan=1):
+    hdr0 = struct.pack('<IHHIHHII', JQN_MAGIC, 2, chan, seq, 0, 0x0100, len(pay), 0)
+    c = zlib.crc32(pay, zlib.crc32(hdr0)) & 0xFFFFFFFF
+    return hdr0[:20] + struct.pack('<I', c) + pay
+
+def unpack_jqn(pkt):
+    magic, _, _, seq, _, _, plen, wire_crc = struct.unpack_from('<IHHIHHII', pkt, 0)
+    assert magic == JQN_MAGIC and 24 + plen == len(pkt)
+    c = zlib.crc32(pkt[24:], zlib.crc32(b'\x00\x00\x00\x00', zlib.crc32(pkt[:20]))) & 0xFFFFFFFF
+    assert c == wire_crc
+    return pkt[24:]
+
+def enc_disp(cwd, args):
+    cb = cwd.encode('utf-8')
+    parts = [tok_bytes, b'\x03', struct.pack('<I', len(cb)), cb, struct.pack('<H', len(args))]
+    for a in args:
+        ab = a.encode('utf-8')
+        parts.extend([struct.pack('<I', len(ab)), ab])
+    return b''.join(parts)
+
+def rpc_tcp_json(cwd, args):
     t0 = time.perf_counter()
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -208,15 +232,62 @@ def rpc(cwd, args):
     resp = json.loads(data.decode('utf-8'))
     assert resp.get('ok') is True, resp
     return dt
-for label, cwd, args in [
-    ('21a. daemon TCP direct: run dec.qi', r'$repoRoot', ['run', r'$decQi']),
-    ('21b. daemon TCP direct: run ai_agent_security_pack.qi', r'$repoRoot', ['run', 'policies/ai_agent_security_pack.qi']),
-    ('21c. daemon TCP direct: check --json dec.qi', r'$repoRoot', ['check', '--json', r'$decQi']),
-    ('21d. daemon TCP direct: test qi_std (29 files)', r'$repoRoot\libraries\qi_std', ['test']),
+
+def bench_jqn_udp(cwd, args, count):
+    pay = enc_disp(cwd, args)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.connect(('127.0.0.1', udp_port))
+    s.sendall(pack_jqn(1, pay, 1))
+    assert unpack_jqn(s.recv(65535))[0] == 0
+    ts = []
+    for i in range(count):
+        t0 = time.perf_counter()
+        s.sendall(pack_jqn(i + 2, pay, 1))
+        rep = unpack_jqn(s.recv(65535))
+        assert rep[0] == 0
+        ts.append((time.perf_counter() - t0) * 1000.0)
+    s.close()
+    return ts
+
+def bench_jqn_keepalive(cwd, args, count):
+    pay = enc_disp(cwd, args)
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    s.connect(('127.0.0.1', port))
+    def rx(n):
+        b = bytearray()
+        while len(b) < n:
+            b.extend(s.recv(n - len(b)))
+        return bytes(b)
+    def one(seq):
+        s.sendall(pack_jqn(seq, pay, 2))
+        hdr = rx(24)
+        plen = struct.unpack_from('<I', hdr, 16)[0]
+        rep = unpack_jqn(hdr + rx(plen))
+        assert rep[0] == 0
+    one(1)
+    ts = []
+    for i in range(count):
+        t0 = time.perf_counter()
+        one(i + 2)
+        ts.append((time.perf_counter() - t0) * 1000.0)
+    s.close()
+    return ts
+
+for tag, cwd, args, cnt in [
+    ('run dec.qi', r'$repoRoot', ['run', r'$decQi'], 21),
+    ('run ai_agent_security_pack.qi', r'$repoRoot', ['run', 'policies/ai_agent_security_pack.qi'], 21),
+    ('check --json dec.qi', r'$repoRoot', ['check', '--json', r'$decQi'], 21),
+    ('test qi_std (29 files)', r'$repoRoot\libraries\qi_std', ['test'], 5),
 ]:
-    _ = rpc(cwd, args) # warm
-    ts = [rpc(cwd, args) for _ in range(11 if 'test' not in label else 5)]
-    print(f'{label:<58} | first={ts[0]:6.2f} ms | med={statistics.median(ts):6.2f} ms | min={min(ts):6.2f} ms | max={max(ts):6.2f} ms')
+    _ = rpc_tcp_json(cwd, args)
+    t_tcp = [rpc_tcp_json(cwd, args) for _ in range(cnt)]
+    print(f'21-TCP  {tag:<50} | first={t_tcp[0]:6.3f} ms | med={statistics.median(t_tcp):6.3f} ms | min={min(t_tcp):6.3f} ms | max={max(t_tcp):6.3f} ms')
+    if udp_port and 'test' not in tag:
+        t_udp = bench_jqn_udp(cwd, args, cnt)
+        print(f'21-UDP  {tag:<50} | first={t_udp[0]:6.3f} ms | med={statistics.median(t_udp):6.3f} ms | min={min(t_udp):6.3f} ms | max={max(t_udp):6.3f} ms')
+    t_ka = bench_jqn_keepalive(cwd, args, cnt)
+    print(f'21-JQN  {tag:<50} | first={t_ka[0]:6.3f} ms | med={statistics.median(t_ka):6.3f} ms | min={min(t_ka):6.3f} ms | max={max(t_ka):6.3f} ms')
 "@
         }
     } finally {

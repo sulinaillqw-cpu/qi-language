@@ -916,10 +916,46 @@ pub(crate) fn check_json() -> Result<String, CliError> {
 }
 
 pub(crate) fn check_json_file(path: &Path) -> Result<String, CliError> {
-    let loaded = crate::load_single_file(path).map_err(|error| CliError::Diagnostics {
+    let display_name = path.to_string_lossy().replace('\\', "/");
+    check_json_file_resolved(path, &display_name)
+}
+
+pub(crate) fn check_json_file_resolved(path: &Path, display_name: &str) -> Result<String, CliError> {
+    let dce = crate::cache::effective_dce(false, DcePolicy::PruneQiStd);
+    if crate::cache::cache_enabled(false) {
+        if let Some(cached) = crate::cache::hot_check_lookup(path, display_name, dce, true) {
+            return match cached {
+                Ok(rendered) => Ok(rendered),
+                Err(rendered) => Err(CliError::Diagnostics { rendered }),
+            };
+        }
+    }
+    let (loaded, text) = crate::load_single_file_with_display(path, display_name).map_err(|error| CliError::Diagnostics {
         rendered: json!({"diagnostic_format_version": 1, "ok": false, "diagnostics": [{"severity": "error", "code": "QI0002", "message": error.render(), "labels": []}]}).to_string(),
     })?;
-    check_json_loaded(loaded)
+    let outcome = check_json_loaded(loaded);
+    if crate::cache::cache_enabled(false) {
+        match &outcome {
+            Ok(rendered) => crate::cache::hot_check_insert(
+                path,
+                display_name,
+                dce,
+                true,
+                &text,
+                Ok(rendered.clone()),
+            ),
+            Err(CliError::Diagnostics { rendered }) => crate::cache::hot_check_insert(
+                path,
+                display_name,
+                dce,
+                true,
+                &text,
+                Err(rendered.clone()),
+            ),
+            Err(_) => {}
+        }
+    }
+    outcome
 }
 
 fn check_json_loaded(project: LoadedProject) -> Result<String, CliError> {
@@ -1248,7 +1284,7 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
             loaded.map = map;
 
             let (prepared, diag_map) = if let Some(verified) =
-                cache_key.as_deref().and_then(crate::cache::load_verified)
+                cache_key.as_deref().and_then(crate::cache::load_verified_arc)
             {
                 (verified, loaded.map)
             } else {
@@ -1257,9 +1293,10 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                 if test_dce != qi_frontend::DcePolicy::None {
                     analyzed.program = qi_frontend::prune_to_entry(analyzed.program);
                 }
-                let prepared = artifact::prepare(&analyzed).map_err(|e| (e, 0, 0))?;
+                let prepared = std::sync::Arc::new(artifact::prepare(&analyzed).map_err(|e| (e, 0, 0))?);
                 if let Some(ref key) = cache_key {
                     crate::cache::store_verified(key, &prepared, &analyzed.map);
+                    crate::cache::store_verified_in_memory(key, std::sync::Arc::clone(&prepared));
                 }
                 (prepared, analyzed.map)
             };
@@ -1268,7 +1305,8 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
             limits.execution.max_instructions = max_instructions.unwrap_or(1_000_000);
             limits.execution.deadline =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(5_000));
-            let exec_res = crate::execute_checked(&prepared, &limits);
+            let jit_key = cache_key.as_deref().and_then(crate::parse_jit_cache_key);
+            let exec_res = crate::execute_checked_cached(&prepared, &limits, jit_key);
             match exec_res {
                 Ok(execution) => Ok((
                     execution.stdout,
