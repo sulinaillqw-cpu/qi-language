@@ -1,0 +1,265 @@
+// PSR-Ziyan Six-Domain Strongly-Typed Scene Planner & Brush Evaluator (Qi v2.0-M1)
+//
+// Directly replaces PSR-Ziyan's legacy:
+//   - Fragile `f"{{\"version\":1,...}}"` JSON string recipe builders
+//   - Bit-packed `r*16777216 + g*65536 + ...` integer workarounds
+//   - 2,373 lines of hand-written `qi_v06_bridge.rs` glue
+//
+// Generate a zero-`unsafe` typed Rust host bridge in 1 command:
+//   qi bindgen examples/psr_typed_workflow_v2/psr_scene_planner.qi --lang rust-bridge --prefix psr_planner
+//
+// Seal into a least-privilege Ed25519 `.qicart` v2 commercial cartridge:
+//   qi cartridge pack --source examples/psr_typed_workflow_v2/psr_scene_planner.qi \
+//     --sign-key dev.key --id psr.scene.planner --name "PSR 6-Domain Planner" \
+//     --author "PSR Studio" --version 2.0.0 --version-seq 1 --domain psr-creative \
+//     --entry plan_scene --permissions modeling,photo,vector,audio,video,animation \
+//     --max-instructions 300000 --timeout-ms 100 --out psr_scene_planner.qicart
+
+enum CreativeDomain {
+    Modeling
+    Photo
+    Vector
+    Audio
+    Video
+    Animation
+}
+
+enum StepAction {
+    SculptSmooth
+    Subdivide
+    AutoExposure
+    ColorGrade
+    VectorSimplify
+    AudioDenoise
+    TimelineCut
+    KeyframeEase
+}
+
+struct SceneSnapshot {
+    domain: CreativeDomain
+    asset_name: String
+    poly_count: Int
+    exposure_ev: Float
+    noise_floor_db: Float
+    target_fps: Int
+    allow_destructive: Bool
+}
+
+struct WorkflowStep {
+    action: StepAction
+    target: String
+    intensity: Float
+    destructive: Bool
+}
+
+struct ScenePlan {
+    accepted: Bool
+    summary: String
+    estimated_cost_ms: Int
+    steps: List<WorkflowStep>
+}
+
+/// Strongly-typed 6-domain creative workflow planner (`QI_BIN_ABI_V1`, ZERO JSON strings).
+pub fun plan_scene(snap: SceneSnapshot) -> ScenePlan {
+    let steps = List<WorkflowStep>()
+    if string_length(snap.asset_name) == 0 {
+        return ScenePlan(
+            accepted: false,
+            summary: "rejected: empty asset_name",
+            estimated_cost_ms: 0,
+            steps: steps
+        )
+    }
+
+    match snap.domain {
+        CreativeDomain::Modeling => {
+            if snap.poly_count > 500000 {
+                steps = list_append(steps, WorkflowStep(
+                    action: StepAction::SculptSmooth,
+                    target: snap.asset_name,
+                    intensity: 0.35,
+                    destructive: false
+                ))
+                return ScenePlan(
+                    accepted: true,
+                    summary: "modeling: high-poly safe smooth pass",
+                    estimated_cost_ms: 18,
+                    steps: steps
+                )
+            }
+            if snap.allow_destructive {
+                steps = list_append(steps, WorkflowStep(
+                    action: StepAction::Subdivide,
+                    target: snap.asset_name,
+                    intensity: 1.0,
+                    destructive: true
+                ))
+            }
+            steps = list_append(steps, WorkflowStep(
+                action: StepAction::SculptSmooth,
+                target: snap.asset_name,
+                intensity: 0.25,
+                destructive: false
+            ))
+            return ScenePlan(
+                accepted: true,
+                summary: "modeling: detail refinement pipeline",
+                estimated_cost_ms: 12,
+                steps: steps
+            )
+        }
+        CreativeDomain::Photo => {
+            let ev_delta = -snap.exposure_ev
+            if ev_delta > 2.0 {
+                ev_delta = 2.0
+            }
+            if ev_delta < -2.0 {
+                ev_delta = -2.0
+            }
+            steps = list_append(steps, WorkflowStep(
+                action: StepAction::AutoExposure,
+                target: snap.asset_name,
+                intensity: ev_delta,
+                destructive: false
+            ))
+            steps = list_append(steps, WorkflowStep(
+                action: StepAction::ColorGrade,
+                target: snap.asset_name,
+                intensity: 0.6,
+                destructive: false
+            ))
+            return ScenePlan(
+                accepted: true,
+                summary: "photo: non-destructive exposure + filmic grade",
+                estimated_cost_ms: 9,
+                steps: steps
+            )
+        }
+        CreativeDomain::Vector => {
+            steps = list_append(steps, WorkflowStep(
+                action: StepAction::VectorSimplify,
+                target: snap.asset_name,
+                intensity: 0.15,
+                destructive: false
+            ))
+            return ScenePlan(
+                accepted: true,
+                summary: "vector: bezier tolerance simplify",
+                estimated_cost_ms: 4,
+                steps: steps
+            )
+        }
+        CreativeDomain::Audio => {
+            let strength = 0.5
+            if snap.noise_floor_db > -36.0 {
+                strength = 0.85
+            }
+            steps = list_append(steps, WorkflowStep(
+                action: StepAction::AudioDenoise,
+                target: snap.asset_name,
+                intensity: strength,
+                destructive: false
+            ))
+            return ScenePlan(
+                accepted: true,
+                summary: "audio: spectral denoise pass",
+                estimated_cost_ms: 14,
+                steps: steps
+            )
+        }
+        CreativeDomain::Video => {
+            let fps = snap.target_fps
+            if fps < 24 || fps > 240 {
+                return ScenePlan(
+                    accepted: false,
+                    summary: "rejected: target_fps out of 24..=240 range",
+                    estimated_cost_ms: 0,
+                    steps: steps
+                )
+            }
+            steps = list_append(steps, WorkflowStep(
+                action: StepAction::TimelineCut,
+                target: snap.asset_name,
+                intensity: 1.0,
+                destructive: snap.allow_destructive
+            ))
+            return ScenePlan(
+                accepted: true,
+                summary: "video: timeline smart cut",
+                estimated_cost_ms: 22,
+                steps: steps
+            )
+        }
+        CreativeDomain::Animation => {
+            steps = list_append(steps, WorkflowStep(
+                action: StepAction::KeyframeEase,
+                target: snap.asset_name,
+                intensity: 0.75,
+                destructive: false
+            ))
+            return ScenePlan(
+                accepted: true,
+                summary: "animation: cubic bezier keyframe easing",
+                estimated_cost_ms: 6,
+                steps: steps
+            )
+        }
+    }
+}
+
+/// Nanosecond fixed-layout POD hot path coexisting in the same module (`QI_JIN_POD_ABI_V1`).
+@layout(c, size = 32)
+struct BrushStrokePod {
+    pressure: Float
+    velocity: Float
+    radius_px: Float
+    hardness: Float
+}
+
+@layout(c, size = 24)
+struct BrushEvalPod {
+    effective_radius: Float
+    effective_opacity: Float
+    spacing_px: Float
+}
+
+/// Computes deterministic tablet brush dynamics on the unboxed POD JIT fast path.
+pub fun eval_brush_pod(stroke: BrushStrokePod) -> BrushEvalPod {
+    let p = stroke.pressure
+    if p < 0.0 {
+        p = 0.0
+    }
+    if p > 1.0 {
+        p = 1.0
+    }
+    let v = stroke.velocity
+    if v < 0.0 {
+        v = 0.0
+    }
+    let damp = 1.0 / (1.0 + v * 0.05)
+    let eff_r = stroke.radius_px * (0.25 + 0.75 * p)
+    let eff_op = (0.1 + 0.9 * p) * damp
+    let spacing = eff_r * (0.12 + 0.08 * (1.0 - stroke.hardness))
+    if spacing < 0.5 {
+        spacing = 0.5
+    }
+    return BrushEvalPod(
+        effective_radius: eff_r,
+        effective_opacity: eff_op,
+        spacing_px: spacing
+    )
+}
+
+fun main() {
+    let snap = SceneSnapshot(
+        domain: CreativeDomain::Photo,
+        asset_name: "hero_portrait.raw",
+        poly_count: 0,
+        exposure_ev: -1.25,
+        noise_floor_db: -48.0,
+        target_fps: 60,
+        allow_destructive: false
+    )
+    let plan = plan_scene(snap)
+    println(plan.summary)
+}

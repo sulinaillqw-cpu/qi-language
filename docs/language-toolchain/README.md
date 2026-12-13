@@ -2,6 +2,10 @@
 
 CLI 直接使用 Qi 前端（`qi_frontend`，含可达函数 Tree-Shaking DCE 与进程级 AST 解析缓存）、共享 HIR、受检准备器、版本化制品编解码器（`v10–v16`，最新 `v16`）、`qi_jit` 原生机器码后端与共享 `lyi_vm`。入口二进制名为 `qi`，现已统一覆盖单文件与工程级全套命令：`new`、`check [--json]`、`run [--bounded|--profile|--trace|--no-cache|--no-dce|--daemon]`、`eval`、`repl`、`playground`、`build [--out|--no-dce|--native]`、`bindgen`、`run-artifact`、`run-native`、`test [--filter|--jobs|--metrics|--coverage|--no-cache|--json]`、`fuzz`、`replay`、`audit`、`bench`、`daemon start|status|stop`、`cartridge`、`hub serve`、`deps`、`fmt`、`fix`、`spec --ai`、`mcp`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
 
+> **v2.0-M1 零胶水宿主桥、`.qicart` v2 与 AI-to-Qi 闭环**：
+> - `qi bindgen FILE.qi --lang rust-bridge` 生成 `#![forbid(unsafe_code)]` 全类型 Rust 宿主桥（覆盖 `QI_BIN_ABI_V1` + `QI_JIN_POD_ABI_V1` + `.qicart` v2 限额钳制）；`--lang jin-bridge` 生成纯 Jin 进程内 W^X x86-64 JIT / ARM64 VM 类型化 `.lyi` 桥接。
+> - `qi cartridge pack | inspect | verify` 统一 `.qicart` v2 商业卡带标准（Ed25519 确定性二进制待签字节流、最小权限 `permissions`、防回滚 `version_seq`、吊销 `revoked_key_ids`），并完整透出至 `qi_host_sdk::cartridge_v2` 与 `qi_runtime_capi`。
+>
 > **v1.9.0 运行限额与冷启动策略**：
 > - 默认 `qi run` 统一执行 **50,000,000 指令 / 10 秒**上限（支持 `--max-instructions N` / `--timeout-ms M` 自由调节）；严格沙箱 `qi run --bounded` 默认 **100,000 指令 / 1 秒**。
 > - 默认开启内容寻址 SHA-256 磁盘缓存 `.qi-cache`（位于系统本地缓存目录，不污染工作区；`--no-cache` 或 `QI_NO_CACHE=1` 可关闭）与可达函数 Tree-Shaking DCE（`--no-dce` 或 `QI_NO_DCE=1` 可关闭）。

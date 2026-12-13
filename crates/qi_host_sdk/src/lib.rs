@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 //! Checked Qi embedding and explicitly invoked host services.
+pub mod agent_loop;
 pub mod algorithm;
 pub mod capability;
+pub mod cartridge_v2;
 pub mod decision_table;
 pub mod governance;
 pub mod jin_bridge;
+pub mod jqn_client;
 pub mod limits;
 pub mod node_vault;
 pub mod non_matrix_math;
@@ -16,6 +19,10 @@ pub mod stdlib;
 pub mod values;
 pub mod wire;
 
+pub use agent_loop::{
+    run_agent_heal_and_pack, AgentLoopReport, AgentLoopRequest, AgentShadowCase,
+    AgentShadowOutcome, QI_AI_SPEC_CARD,
+};
 pub use algorithm::{
     AdaptiveGuardChain, FastGuardVerdict, GuardChainMetrics, GuardVerdict, PredicateGuard,
     TextLiteralGuard,
@@ -24,9 +31,18 @@ pub use capability::{
     CapabilityBudget, CapabilityDescriptor, CapabilityError, CapabilityGateway, CapabilityHandler,
     CapabilityTranscript, CapabilityTranscriptEntry, CapabilityUsage,
 };
+pub use cartridge_v2::{
+    canonical_signing_bytes, compute_key_id, generate_ed25519_keypair, pack_qicart_v2,
+    pack_qicart_v2_from_artifact, verify_qicart_v2, QicartBuildMeta, QicartManifest, QicartV2,
+    QicartVerifyPolicy, VerifiedQicartV2, QICART_V2_FORMAT, QICART_V2_SCHEMA_VERSION,
+};
 pub use decision_table::{
     CompiledDecisionTree, DecisionRule, DecisionTableCompiler, FeatureRange, SecurityDecisionPod,
     SecurityVerdict, TableAuditFinding, TableAuditReport,
+};
+pub use jqn_client::{
+    crc32_ieee, jqn_dispatch_udp_or_stream, jqn_pack_frame, jqn_verify_frame, JqnDaemonEndpoint,
+    JqnDispatchResult, JqnKeepAliveClient, JQN_HDR_BYTES, JQN_MAGIC,
 };
 pub use jin_bridge::{
     map_jin_cabi_status, BinaryTranscript, BinaryTranscriptEntry, JinBinaryBridge, JinBridge,
@@ -70,6 +86,7 @@ pub use non_matrix_math::{
 };
 pub use lyi_hir::Type;
 pub use lyi_vm::{CancellationToken, CheckedValue, ValueContext, ValueError};
+pub use qi_frontend::QiSourceFile;
 pub use pod::{
     BallF64, Motor64, PodError, PodField, PodFunctionLayout, PodLayout, SnapGuardDecision32,
     SnapGuardPod64, TensorView128, JTP1_DEV_CPU_FLAT, JTP1_DEV_CPU_PINNED, JTP1_DEV_CPU_RESIDENT,

@@ -22,6 +22,11 @@ use lyi_hir::FiniteFloat;
 use lyi_vm::{CheckedRuntimeErrorKind, CheckedValue, ValueContext};
 use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
+    agent_loop::{run_agent_heal_and_pack, AgentLoopRequest, AgentShadowCase, QI_AI_SPEC_CARD},
+    cartridge_v2::{
+        pack_qicart_v2, pack_qicart_v2_from_artifact, verify_qicart_v2, QicartBuildMeta,
+        QicartV2, QicartVerifyPolicy,
+    },
     encode_bin_error_frame,
     governance::{
         format_host_error_json, format_invocation_success_json, sign_rule_envelope,
@@ -2119,6 +2124,344 @@ pub mod api {
             QI_POD_ERR_INVALID_HANDLE
         }
     }
+
+    #[derive(Deserialize)]
+    struct PackQicartV2Req {
+        name: Option<String>,
+        source: Option<String>,
+        files: Option<Vec<CompileSourceEntry>>,
+        artifact_hex: Option<String>,
+        include_std: Option<String>,
+        meta: QicartBuildMeta,
+        #[serde(alias = "private_pkcs8_hex")]
+        pkcs8_hex: String,
+        out_path: Option<String>,
+    }
+
+    #[derive(Deserialize, Default)]
+    struct QicartV2PolicyJson {
+        #[serde(default)]
+        trusted_public_keys_hex: Vec<String>,
+        #[serde(default)]
+        revoked_key_ids: Vec<String>,
+        #[serde(default)]
+        min_version_seq: u64,
+        #[serde(default)]
+        allowed_permissions: Option<Vec<String>>,
+        #[serde(default)]
+        max_artifact_bytes: usize,
+        #[serde(default)]
+        allow_self_signed: bool,
+    }
+
+    impl QicartV2PolicyJson {
+        fn into_policy(self) -> QicartVerifyPolicy {
+            QicartVerifyPolicy {
+                trusted_public_keys_hex: self.trusted_public_keys_hex,
+                revoked_key_ids: self.revoked_key_ids,
+                min_version_seq: self.min_version_seq,
+                allowed_permissions: self.allowed_permissions,
+                max_artifact_bytes: self.max_artifact_bytes,
+                allow_self_signed: self.allow_self_signed,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct VerifyQicartV2Req {
+        cartridge: Option<QicartV2>,
+        path: Option<String>,
+        #[serde(flatten)]
+        policy: QicartV2PolicyJson,
+    }
+
+    #[derive(Deserialize)]
+    struct AgentHealAndPackReq {
+        source: String,
+        #[serde(default = "default_main_entry")]
+        entry_function: String,
+        #[serde(default = "default_heal_rounds")]
+        max_heal_rounds: usize,
+        #[serde(default)]
+        shadow_cases: Vec<AgentShadowCase>,
+        #[serde(default = "default_agent_max_instructions")]
+        max_instructions: u64,
+        #[serde(default = "default_agent_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default)]
+        baseline_program_handle: i64,
+        #[serde(default)]
+        cartridge_meta: Option<QicartBuildMeta>,
+        #[serde(default, alias = "private_pkcs8_hex")]
+        sign_pkcs8_hex: Option<String>,
+    }
+
+    fn default_main_entry() -> String {
+        "main".to_owned()
+    }
+    fn default_heal_rounds() -> usize {
+        4
+    }
+    fn default_agent_max_instructions() -> u64 {
+        500_000
+    }
+    fn default_agent_timeout_ms() -> u64 {
+        500
+    }
+
+    pub fn pack_qicart_v2_json(req_bytes: &[u8]) -> Value {
+        if req_bytes.len() > MAX_REQUEST_JSON_BYTES {
+            return json!({"ok": false, "outcome": "invalid_input", "stage": "pack", "code": "InputTooLarge", "message": "pack_qicart_v2 request exceeds byte limit"});
+        }
+        let req: PackQicartV2Req = match serde_json::from_slice(req_bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                return json!({"ok": false, "outcome": "invalid_input", "stage": "pack", "code": "InvalidJson", "message": e.to_string()});
+            }
+        };
+        let pkcs8 = match decode_hex_flexible(req.pkcs8_hex.trim()) {
+            Ok(b) => b,
+            Err(msg) => {
+                return json!({"ok": false, "outcome": "invalid_input", "stage": "pack", "code": "InvalidKeyHex", "message": msg});
+            }
+        };
+        let cart_res = if let Some(art_hex) = req.artifact_hex.as_deref() {
+            match decode_hex_unbounded(art_hex.trim(), MAX_ARTIFACT_BYTES) {
+                Ok(bytes) => pack_qicart_v2_from_artifact(&req.meta, &bytes, &pkcs8),
+                Err(msg) => Err(msg),
+            }
+        } else {
+            let std_mode = match parse_std_mode(req.include_std.as_deref()) {
+                Ok(m) => m,
+                Err(msg) => {
+                    return json!({"ok": false, "outcome": "invalid_input", "stage": "pack", "code": "InvalidStdMode", "message": msg});
+                }
+            };
+            let compile_req = CompileRequest {
+                name: req.name,
+                source: req.source,
+                files: req.files,
+                include_std: req.include_std,
+            };
+            let files = match build_sources(&compile_req) {
+                Ok(f) => f,
+                Err(msg) => {
+                    return json!({"ok": false, "outcome": "invalid_input", "stage": "pack", "code": "InvalidRequest", "message": msg});
+                }
+            };
+            match Program::compile_with_std(&files, std_mode) {
+                Ok(prog) => pack_qicart_v2(&req.meta, &prog, &pkcs8),
+                Err(err) => return format_host_error_json(&err, None),
+            }
+        };
+        let cart = match cart_res {
+            Ok(c) => c,
+            Err(msg) => {
+                return json!({"ok": false, "outcome": "pack_failed", "stage": "pack", "code": "QicartPackError", "message": msg});
+            }
+        };
+        if let Some(out_path) = req.out_path.as_deref().filter(|p| !p.trim().is_empty()) {
+            match serde_json::to_string_pretty(&cart) {
+                Ok(text) => {
+                    if let Err(e) = fs::write(out_path, text) {
+                        return json!({"ok": false, "outcome": "io_error", "stage": "pack", "code": "WriteFailed", "message": format!("failed to write `{out_path}`: {e}")});
+                    }
+                }
+                Err(e) => {
+                    return json!({"ok": false, "outcome": "internal_error", "stage": "pack", "code": "SerializeFailed", "message": e.to_string()});
+                }
+            }
+        }
+        json!({
+            "ok": true,
+            "key_id": cart.key_id,
+            "public_key_hex": cart.public_key_hex,
+            "artifact_sha256": cart.manifest.artifact_sha256,
+            "written_path": req.out_path,
+            "cartridge": cart,
+        })
+    }
+
+    pub fn verify_qicart_v2_json(req_bytes: &[u8]) -> Value {
+        if req_bytes.len() > MAX_REQUEST_JSON_BYTES {
+            return json!({"ok": false, "outcome": "invalid_input", "stage": "verify", "code": "InputTooLarge", "message": "verify_qicart_v2 request exceeds byte limit"});
+        }
+        let req: VerifyQicartV2Req = match serde_json::from_slice(req_bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                return json!({"ok": false, "outcome": "invalid_input", "stage": "verify", "code": "InvalidJson", "message": e.to_string()});
+            }
+        };
+        let cart: QicartV2 = if let Some(c) = req.cartridge {
+            c
+        } else if let Some(path) = req.path.as_deref() {
+            let raw = match fs::read(path) {
+                Ok(b) if b.len() <= MAX_ARTIFACT_BYTES => b,
+                Ok(_) => {
+                    return json!({"ok": false, "outcome": "invalid_input", "stage": "verify", "code": "FileTooLarge", "message": ".qicart file exceeds 32 MiB limit"});
+                }
+                Err(e) => {
+                    return json!({"ok": false, "outcome": "invalid_input", "stage": "verify", "code": "IoError", "message": format!("cannot read `{path}`: {e}")});
+                }
+            };
+            match serde_json::from_slice(&raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    return json!({"ok": false, "outcome": "invalid_input", "stage": "verify", "code": "MalformedQicart", "message": e.to_string()});
+                }
+            }
+        } else {
+            return json!({"ok": false, "outcome": "invalid_input", "stage": "verify", "code": "MissingCartridge", "message": "verify_qicart_v2 requires `cartridge` or `path`"});
+        };
+        let policy = req.policy.into_policy();
+        match verify_qicart_v2(&cart, &policy) {
+            Ok(verified) => json!({
+                "ok": true,
+                "verified": true,
+                "key_id": verified.key_id,
+                "public_key_hex": verified.public_key_hex,
+                "artifact_bytes_len": verified.artifact_bytes.len(),
+                "manifest": verified.manifest,
+            }),
+            Err(msg) => json!({
+                "ok": false,
+                "verified": false,
+                "outcome": "verification_failed",
+                "stage": "verify",
+                "code": "QicartRejected",
+                "message": msg,
+            }),
+        }
+    }
+
+    pub fn load_qicart_v2_file(path: &str, policy_bytes: &[u8]) -> (Value, i64) {
+        let raw = match fs::read(path) {
+            Ok(b) if b.len() <= MAX_ARTIFACT_BYTES => b,
+            Ok(_) => {
+                return (
+                    json!({"ok": false, "outcome": "invalid_input", "stage": "load", "code": "FileTooLarge", "message": ".qicart file exceeds 32 MiB limit"}),
+                    0,
+                );
+            }
+            Err(e) => {
+                return (
+                    json!({"ok": false, "outcome": "invalid_input", "stage": "load", "code": "IoError", "message": format!("cannot read `{path}`: {e}")}),
+                    0,
+                );
+            }
+        };
+        let cart: QicartV2 = match serde_json::from_slice(&raw) {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    json!({"ok": false, "outcome": "invalid_input", "stage": "verify", "code": "MalformedQicart", "message": format!("invalid .qicart v2 JSON: {e}")}),
+                    0,
+                );
+            }
+        };
+        let policy_json: QicartV2PolicyJson = if policy_bytes.is_empty() {
+            QicartV2PolicyJson::default()
+        } else {
+            match serde_json::from_slice(policy_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    return (
+                        json!({"ok": false, "outcome": "invalid_input", "stage": "verify", "code": "InvalidPolicyJson", "message": e.to_string()}),
+                        0,
+                    );
+                }
+            }
+        };
+        let verified = match verify_qicart_v2(&cart, &policy_json.into_policy()) {
+            Ok(v) => v,
+            Err(msg) => {
+                return (
+                    json!({"ok": false, "outcome": "verification_failed", "stage": "verify", "code": "QicartRejected", "message": msg}),
+                    0,
+                );
+            }
+        };
+        match verified.load_program() {
+            Ok(program) => {
+                let sha = program.sha256().to_owned();
+                let functions = program.function_names();
+                match state().programs.insert(Arc::new(program)) {
+                    Ok(handle) => (
+                        json!({
+                            "ok": true,
+                            "program_handle": handle,
+                            "program_sha256": sha,
+                            "key_id": verified.key_id,
+                            "public_key_hex": verified.public_key_hex,
+                            "manifest": verified.manifest,
+                            "functions": functions,
+                        }),
+                        handle,
+                    ),
+                    Err(msg) => (
+                        json!({"ok": false, "outcome": "internal_error", "stage": "load", "code": "HandleExhausted", "message": msg}),
+                        0,
+                    ),
+                }
+            }
+            Err(err) => (format_host_error_json(&err, None), 0),
+        }
+    }
+
+    pub fn agent_spec_card() -> Value {
+        json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "spec_card": QI_AI_SPEC_CARD,
+        })
+    }
+
+    pub fn agent_heal_and_pack_json(req_bytes: &[u8]) -> Value {
+        if req_bytes.len() > MAX_REQUEST_JSON_BYTES {
+            return json!({"ok": false, "outcome": "invalid_input", "stage": "agent_loop", "code": "InputTooLarge", "message": "agent_heal_and_pack request exceeds byte limit"});
+        }
+        let req: AgentHealAndPackReq = match serde_json::from_slice(req_bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                return json!({"ok": false, "outcome": "invalid_input", "stage": "agent_loop", "code": "InvalidJson", "message": e.to_string()});
+            }
+        };
+        let baseline_program = if req.baseline_program_handle != 0 {
+            match state().programs.get(req.baseline_program_handle) {
+                Ok(p) => Some(p),
+                Err(msg) => {
+                    return json!({"ok": false, "outcome": "invalid_input", "stage": "agent_loop", "code": "InvalidBaselineHandle", "message": msg});
+                }
+            }
+        } else {
+            None
+        };
+        let sign_pkcs8 = match req.sign_pkcs8_hex.as_deref() {
+            Some(hex) if !hex.trim().is_empty() => match decode_hex_flexible(hex.trim()) {
+                Ok(b) => Some(b),
+                Err(msg) => {
+                    return json!({"ok": false, "outcome": "invalid_input", "stage": "agent_loop", "code": "InvalidKeyHex", "message": msg});
+                }
+            },
+            _ => None,
+        };
+        let loop_req = AgentLoopRequest {
+            source: req.source,
+            entry_function: req.entry_function,
+            max_heal_rounds: req.max_heal_rounds,
+            shadow_cases: req.shadow_cases,
+            max_instructions: req.max_instructions,
+            timeout_ms: req.timeout_ms,
+            baseline_program,
+            cartridge_meta: req.cartridge_meta,
+            sign_pkcs8,
+        };
+        let report = run_agent_heal_and_pack(&loop_req);
+        json!({
+            "ok": report.ok,
+            "report": report,
+        })
+    }
 }
 
 fn decode_hex_flexible(text: &str) -> Result<Vec<u8>, String> {
@@ -3257,6 +3600,158 @@ pub unsafe extern "C" fn qi_runtime_registry_invoke_bin(
 #[no_mangle]
 pub extern "C" fn qi_runtime_abi_version() -> u32 {
     ABI_VERSION
+}
+
+/* ---------- v2.0-M1: Unified .qicart v2 & Embeddable AI-to-Qi AgentLoop C ABI ---------- */
+
+/// Compiles (or takes precompiled `artifact_hex`) and Ed25519-signs a unified `.qicart` v2
+/// cartridge envelope, optionally writing it to `out_path`.
+///
+/// # Safety
+/// `req_json_ptr` must be valid UTF-8 JSON for `req_json_len` bytes.
+/// Caller must free the returned `QiByteBuffer` via `qi_runtime_buffer_free`.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_pack_qicart_v2_json(
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+) -> QiByteBuffer {
+    catch_unwind(AssertUnwindSafe(|| {
+        let req_bytes = match read_slice(req_json_ptr, req_json_len, MAX_REQUEST_JSON_BYTES) {
+            Ok(b) => b,
+            Err(msg) => return QiByteBuffer::error_json("invalid_input", "pack", "BadInput", msg),
+        };
+        QiByteBuffer::json_value(&api::pack_qicart_v2_json(req_bytes))
+    }))
+    .unwrap_or_else(|_| {
+        QiByteBuffer::error_json(
+            "internal_error",
+            "pack",
+            "Panic",
+            "panic in qi_runtime_pack_qicart_v2_json",
+        )
+    })
+}
+
+/// Verifies a `.qicart` v2 cartridge (inline JSON or disk `path`) against Ed25519 trusted keys,
+/// revocation list, anti-rollback `min_version_seq`, and least-privilege `allowed_permissions`.
+///
+/// # Safety
+/// `req_json_ptr` must be valid UTF-8 JSON for `req_json_len` bytes.
+/// Caller must free the returned `QiByteBuffer` via `qi_runtime_buffer_free`.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_verify_qicart_v2_json(
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+) -> QiByteBuffer {
+    catch_unwind(AssertUnwindSafe(|| {
+        let req_bytes = match read_slice(req_json_ptr, req_json_len, MAX_REQUEST_JSON_BYTES) {
+            Ok(b) => b,
+            Err(msg) => {
+                return QiByteBuffer::error_json("invalid_input", "verify", "BadInput", msg)
+            }
+        };
+        QiByteBuffer::json_value(&api::verify_qicart_v2_json(req_bytes))
+    }))
+    .unwrap_or_else(|_| {
+        QiByteBuffer::error_json(
+            "internal_error",
+            "verify",
+            "Panic",
+            "panic in qi_runtime_verify_qicart_v2_json",
+        )
+    })
+}
+
+/// Verifies and loads a `.qicart` v2 file directly from disk into a live `program_handle`
+/// ready for `qi_runtime_bind_function` + `qi_runtime_invoke_pod` / `qi_runtime_invoke_bin`.
+///
+/// # Safety
+/// `path_ptr` and `policy_json_ptr` must be valid for their lengths; `program_handle_out` may be null.
+/// Caller must free the returned `QiByteBuffer` via `qi_runtime_buffer_free` and release any
+/// positive `*program_handle_out` via `qi_runtime_program_free`.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_load_qicart_v2_file(
+    path_ptr: *const u8,
+    path_len: usize,
+    policy_json_ptr: *const u8,
+    policy_json_len: usize,
+    program_handle_out: *mut i64,
+) -> QiByteBuffer {
+    write_handle_out(program_handle_out, 0);
+    catch_unwind(AssertUnwindSafe(|| {
+        let path = match read_utf8(path_ptr, path_len, MAX_NAME_BYTES) {
+            Ok(p) => p,
+            Err(msg) => {
+                return QiByteBuffer::error_json("invalid_input", "load", "BadPath", msg);
+            }
+        };
+        let policy_bytes = match read_slice(policy_json_ptr, policy_json_len, MAX_REQUEST_JSON_BYTES)
+        {
+            Ok(b) => b,
+            Err(msg) => {
+                return QiByteBuffer::error_json("invalid_input", "verify", "BadPolicy", msg);
+            }
+        };
+        let (val, handle) = api::load_qicart_v2_file(path, policy_bytes);
+        write_handle_out(program_handle_out, handle);
+        QiByteBuffer::json_value(&val)
+    }))
+    .unwrap_or_else(|_| {
+        QiByteBuffer::error_json(
+            "internal_error",
+            "load",
+            "Panic",
+            "panic in qi_runtime_load_qicart_v2_file",
+        )
+    })
+}
+
+/// Returns Qi's official always-synced AI coding-agent spec card (`llms.txt`) as UTF-8 JSON.
+/// Eliminates stale hardcoded Qi syntax cards across host applications.
+/// Caller must free the returned `QiByteBuffer` via `qi_runtime_buffer_free`.
+#[no_mangle]
+pub extern "C" fn qi_runtime_agent_spec_card() -> QiByteBuffer {
+    catch_unwind(AssertUnwindSafe(|| {
+        QiByteBuffer::json_value(&api::agent_spec_card())
+    }))
+    .unwrap_or_else(|_| {
+        QiByteBuffer::error_json(
+            "internal_error",
+            "agent_loop",
+            "Panic",
+            "panic in qi_runtime_agent_spec_card",
+        )
+    })
+}
+
+/// Executes Qi's official embeddable AI-to-Qi closed loop: deterministic LLM reflex auto-heal
+/// + bounded Shadow dry-run (with optional baseline diff) + optional Ed25519 `.qicart` v2 seal.
+///
+/// # Safety
+/// `req_json_ptr` must be valid UTF-8 JSON for `req_json_len` bytes.
+/// Caller must free the returned `QiByteBuffer` via `qi_runtime_buffer_free`.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_agent_heal_and_pack_json(
+    req_json_ptr: *const u8,
+    req_json_len: usize,
+) -> QiByteBuffer {
+    catch_unwind(AssertUnwindSafe(|| {
+        let req_bytes = match read_slice(req_json_ptr, req_json_len, MAX_REQUEST_JSON_BYTES) {
+            Ok(b) => b,
+            Err(msg) => {
+                return QiByteBuffer::error_json("invalid_input", "agent_loop", "BadInput", msg);
+            }
+        };
+        QiByteBuffer::json_value(&api::agent_heal_and_pack_json(req_bytes))
+    }))
+    .unwrap_or_else(|_| {
+        QiByteBuffer::error_json(
+            "internal_error",
+            "agent_loop",
+            "Panic",
+            "panic in qi_runtime_agent_heal_and_pack_json",
+        )
+    })
 }
 
 /// # Safety
@@ -5695,6 +6190,7 @@ fun main() {}
 
     #[test]
     fn c_abi_v180_math_route_frame_and_jin_loader_zero_leak() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let base_handles = qi_runtime_live_handle_count();
         let spec = MathWorkloadFrame {
             workload_kind: qi_host_sdk::MATH_WORKLOAD_LOW_D_3D_SPATIAL,
@@ -5734,6 +6230,229 @@ fun main() {}
                 QI_POD_ERR_INVALID_HANDLE
             );
             assert_eq!(qi_runtime_jin_free_symbol(999_999), QI_POD_ERR_INVALID_HANDLE);
+        }
+        assert_eq!(qi_runtime_live_handle_count(), base_handles);
+    }
+
+    #[test]
+    fn c_abi_v20_m1_qicart_v2_and_agent_loop_zero_leak() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let base_handles = qi_runtime_live_handle_count();
+        unsafe {
+            // 1. Always-synced AI Spec Card
+            let spec_buf = qi_runtime_agent_spec_card();
+            let spec_json: Value = serde_json::from_slice(slice::from_raw_parts(
+                spec_buf.ptr,
+                spec_buf.len,
+            ))
+            .unwrap();
+            qi_runtime_buffer_free(spec_buf);
+            assert_eq!(spec_json["ok"], true);
+            let card = spec_json["spec_card"].as_str().unwrap();
+            assert!(card.contains("fun "), "spec card should contain Qi syntax");
+
+            // 2. Generate Ed25519 keypair via C ABI
+            let kg_buf = qi_runtime_keygen();
+            let kg: Value =
+                serde_json::from_slice(slice::from_raw_parts(kg_buf.ptr, kg_buf.len)).unwrap();
+            qi_runtime_buffer_free(kg_buf);
+            assert_eq!(kg["ok"], true);
+            let pkcs8_hex = kg["private_pkcs8_hex"].as_str().unwrap().to_owned();
+            let pub_hex = kg["public_key_hex"].as_str().unwrap().to_owned();
+
+            // 3. AgentLoop auto-heal (dirty LLM markdown + fn + var + semicolon + missing qi_std.decimal)
+            //    + bounded Shadow dry-run + Ed25519 .qicart v2 seal in one call!
+            let dirty_llm_src = "```qi\npub fn calc_fee(a: Int, b: Int) -> String {\n    var da = decimal.unwrap_or(decimal.from_cents(a), decimal.Decimal(mantissa: 0, scale: 2));\n    var db = decimal.unwrap_or(decimal.from_cents(b), decimal.Decimal(mantissa: 0, scale: 2));\n    return decimal.add_or(da, db, decimal.Decimal(mantissa: 0, scale: 2)).format();\n}\n```";
+            let agent_req = json!({
+                "source": dirty_llm_src,
+                "entry_function": "calc_fee",
+                "max_heal_rounds": 4,
+                "shadow_cases": [
+                    { "label": "exact_decimal", "args": [10, 20], "expect_ok": true }
+                ],
+                "max_instructions": 200000,
+                "timeout_ms": 500,
+                "cartridge_meta": {
+                    "id": "capi.test.fee",
+                    "name": "CAPI Fee Cartridge",
+                    "author": "qi-test",
+                    "version": "2.0.0",
+                    "version_seq": 10,
+                    "domain": "finance",
+                    "permissions": ["decimal", "read_only"],
+                    "entry_function": "calc_fee",
+                    "max_instructions": 150000,
+                    "timeout_ms": 200
+                },
+                "sign_pkcs8_hex": pkcs8_hex
+            });
+            let agent_req_bytes = serde_json::to_vec(&agent_req).unwrap();
+            let agent_buf = qi_runtime_agent_heal_and_pack_json(
+                agent_req_bytes.as_ptr(),
+                agent_req_bytes.len(),
+            );
+            let agent_res: Value =
+                serde_json::from_slice(slice::from_raw_parts(agent_buf.ptr, agent_buf.len))
+                    .unwrap();
+            qi_runtime_buffer_free(agent_buf);
+            assert_eq!(agent_res["ok"], true, "agent loop failed: {agent_res}");
+            assert_eq!(agent_res["report"]["shadow_outcomes"][0]["value"], "0.30");
+            let sealed_cart = agent_res["report"]["cartridge"].clone();
+            let key_id = sealed_cart["key_id"].as_str().unwrap().to_owned();
+
+            // 4. Pack a separate .qicart v2 file to disk & verify anti-tamper / anti-rollback / least-privilege
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "qi_capi_v20_m1_{}",
+                std::process::id()
+            ));
+            let _ = fs::create_dir_all(&tmp_dir);
+            let cart_path = tmp_dir.join("test_v2.qicart");
+            let cart_path_str = cart_path.to_string_lossy().to_string();
+            let pack_req = json!({
+                "source": "pub fun add_two(x: Int) -> Int { return x + 2 }\nfun main() {}\n",
+                "include_std": "none",
+                "meta": {
+                    "id": "capi.test.add2",
+                    "name": "Add Two",
+                    "author": "qi-test",
+                    "version": "2.0.0",
+                    "version_seq": 5,
+                    "domain": "math",
+                    "permissions": ["modeling", "photo"],
+                    "entry_function": "add_two",
+                    "max_instructions": 50000,
+                    "timeout_ms": 100
+                },
+                "pkcs8_hex": pkcs8_hex,
+                "out_path": cart_path_str
+            });
+            let pack_bytes = serde_json::to_vec(&pack_req).unwrap();
+            let pack_buf = qi_runtime_pack_qicart_v2_json(pack_bytes.as_ptr(), pack_bytes.len());
+            let pack_res: Value =
+                serde_json::from_slice(slice::from_raw_parts(pack_buf.ptr, pack_buf.len))
+                    .unwrap();
+            qi_runtime_buffer_free(pack_buf);
+            assert_eq!(pack_res["ok"], true, "pack failed: {pack_res}");
+
+            // Verify valid inline sealed_cart
+            let verify_ok_req = serde_json::to_vec(&json!({
+                "cartridge": sealed_cart,
+                "trusted_public_keys_hex": [pub_hex],
+                "min_version_seq": 10,
+                "allowed_permissions": ["decimal", "read_only", "modeling"]
+            }))
+            .unwrap();
+            let v_ok_buf =
+                qi_runtime_verify_qicart_v2_json(verify_ok_req.as_ptr(), verify_ok_req.len());
+            let v_ok: Value =
+                serde_json::from_slice(slice::from_raw_parts(v_ok_buf.ptr, v_ok_buf.len))
+                    .unwrap();
+            qi_runtime_buffer_free(v_ok_buf);
+            assert_eq!(v_ok["ok"], true, "valid verify failed: {v_ok}");
+
+            // Reject rollback (min_version_seq > 10)
+            let verify_rb_req = serde_json::to_vec(&json!({
+                "cartridge": sealed_cart,
+                "trusted_public_keys_hex": [pub_hex],
+                "min_version_seq": 11
+            }))
+            .unwrap();
+            let v_rb_buf =
+                qi_runtime_verify_qicart_v2_json(verify_rb_req.as_ptr(), verify_rb_req.len());
+            let v_rb: Value =
+                serde_json::from_slice(slice::from_raw_parts(v_rb_buf.ptr, v_rb_buf.len))
+                    .unwrap();
+            qi_runtime_buffer_free(v_rb_buf);
+            assert_eq!(v_rb["ok"], false);
+
+            // Reject unauthorized permission
+            let verify_perm_req = serde_json::to_vec(&json!({
+                "path": cart_path_str,
+                "trusted_public_keys_hex": [pub_hex],
+                "allowed_permissions": ["modeling"]
+            }))
+            .unwrap();
+            let v_perm_buf =
+                qi_runtime_verify_qicart_v2_json(verify_perm_req.as_ptr(), verify_perm_req.len());
+            let v_perm: Value =
+                serde_json::from_slice(slice::from_raw_parts(v_perm_buf.ptr, v_perm_buf.len))
+                    .unwrap();
+            qi_runtime_buffer_free(v_perm_buf);
+            assert_eq!(v_perm["ok"], false);
+
+            // Reject revoked key_id
+            let verify_rev_req = serde_json::to_vec(&json!({
+                "path": cart_path_str,
+                "trusted_public_keys_hex": [pub_hex],
+                "revoked_key_ids": [key_id]
+            }))
+            .unwrap();
+            let v_rev_buf =
+                qi_runtime_verify_qicart_v2_json(verify_rev_req.as_ptr(), verify_rev_req.len());
+            let v_rev: Value =
+                serde_json::from_slice(slice::from_raw_parts(v_rev_buf.ptr, v_rev_buf.len))
+                    .unwrap();
+            qi_runtime_buffer_free(v_rev_buf);
+            assert_eq!(v_rev["ok"], false);
+
+            // 5. Direct load_qicart_v2_file -> bind -> invoke_pod -> free (0 leak!)
+            let policy_bytes = serde_json::to_vec(&json!({
+                "trusted_public_keys_hex": [pub_hex],
+                "min_version_seq": 5,
+                "allowed_permissions": ["modeling", "photo"]
+            }))
+            .unwrap();
+            let mut prog_h: i64 = 0;
+            let load_buf = qi_runtime_load_qicart_v2_file(
+                cart_path_str.as_ptr(),
+                cart_path_str.len(),
+                policy_bytes.as_ptr(),
+                policy_bytes.len(),
+                &mut prog_h,
+            );
+            let load_res: Value =
+                serde_json::from_slice(slice::from_raw_parts(load_buf.ptr, load_buf.len))
+                    .unwrap();
+            qi_runtime_buffer_free(load_buf);
+            assert_eq!(load_res["ok"], true, "load_qicart_v2_file failed: {load_res}");
+            assert!(prog_h > 0);
+
+            let fn_name = b"add_two";
+            let mut fn_h: i64 = 0;
+            let bind_buf = qi_runtime_bind_function(
+                prog_h,
+                fn_name.as_ptr(),
+                fn_name.len(),
+                ptr::null(),
+                0,
+                &mut fn_h,
+            );
+            qi_runtime_buffer_free(bind_buf);
+            assert!(fn_h > 0);
+
+            let in_val = 40i64.to_le_bytes();
+            let mut out_val = [0u8; 8];
+            let mut written = 0usize;
+            assert_eq!(
+                qi_runtime_invoke_pod(
+                    fn_h,
+                    in_val.as_ptr(),
+                    in_val.len(),
+                    out_val.as_mut_ptr(),
+                    out_val.len(),
+                    &mut written,
+                    10_000,
+                    100,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(written, 8);
+            assert_eq!(i64::from_le_bytes(out_val), 42);
+
+            assert_eq!(qi_runtime_function_free(fn_h), 0);
+            assert_eq!(qi_runtime_program_free(prog_h), 0);
+            let _ = fs::remove_dir_all(&tmp_dir);
         }
         assert_eq!(qi_runtime_live_handle_count(), base_handles);
     }

@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
+    cartridge_v2::{
+        pack_qicart_v2_from_artifact, verify_qicart_v2, QicartBuildMeta, QicartV2,
+        QicartVerifyPolicy, QICART_V2_FORMAT,
+    },
     governance::{sign_artifact_envelope, SignedRuleEnvelope},
     Program, StdAttachmentMode,
 };
@@ -83,9 +87,11 @@ pub(crate) fn dispatch(action: &str, args: &[String]) -> Result<String, CliError
     match action {
         "keygen" => cmd_keygen(args),
         "sign" => cmd_sign(args),
+        "pack" => cmd_pack_v2(args),
+        "inspect" => cmd_inspect_v2(args),
         "verify" => cmd_verify(args),
         other => Err(usage(format!(
-            "unknown `qi cartridge` subcommand `{other}`; expected `keygen`, `sign`, or `verify`"
+            "unknown `qi cartridge` subcommand `{other}`; expected `keygen`, `sign`, `pack`, `inspect`, or `verify`"
         ))),
     }
 }
@@ -352,12 +358,15 @@ fn cmd_verify(args: &[String]) -> Result<String, CliError> {
     let mut trust_root: Option<PathBuf> = None;
     let mut keys_path: Option<PathBuf> = None;
     let mut expected_source: Option<String> = None;
+    let mut min_version_seq: u64 = 0;
+    let mut allowed_permissions: Option<Vec<String>> = None;
+    let mut revoked_key_ids: Vec<String> = Vec::new();
     let mut json_output = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--envelope" => {
+            "--envelope" | "--file" => {
                 i += 1;
                 env_path = Some(PathBuf::from(
                     args.get(i)
@@ -394,6 +403,36 @@ fn cmd_verify(args: &[String]) -> Result<String, CliError> {
                         .ok_or_else(|| usage("`qi cartridge verify --source` requires a URL"))?,
                 );
             }
+            "--min-version-seq" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| usage("`--min-version-seq` requires u64"))?;
+                min_version_seq = raw
+                    .parse::<u64>()
+                    .map_err(|_| usage(format!("invalid `--min-version-seq` `{raw}`")))?;
+            }
+            "--allowed-permissions" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| usage("`--allowed-permissions` requires comma-separated list"))?;
+                allowed_permissions = Some(
+                    raw.split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+            }
+            "--revoked-key-ids" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| usage("`--revoked-key-ids` requires comma-separated list"))?;
+                revoked_key_ids.extend(
+                    raw.split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                );
+            }
             "--json" => json_output = true,
             other => return Err(usage(format!("unknown `qi cartridge verify` flag `{other}`"))),
         }
@@ -401,7 +440,7 @@ fn cmd_verify(args: &[String]) -> Result<String, CliError> {
     }
 
     let env_path =
-        env_path.ok_or_else(|| usage("`qi cartridge verify` requires `--envelope <FILE.json>`"))?;
+        env_path.ok_or_else(|| usage("`qi cartridge verify` requires `--envelope <FILE>`"))?;
 
     let pub_bytes = if let Some(root_path) = trust_root {
         if pub_spec.is_some() {
@@ -436,6 +475,82 @@ fn cmd_verify(args: &[String]) -> Result<String, CliError> {
     let raw_env = fs::read_to_string(&env_path).map_err(|err| {
         CliError::InvalidProject(format!("cannot read envelope `{}`: {err}", env_path.display()))
     })?;
+
+    // Auto-detect unified `.qicart` v2 commercial cartridge format.
+    if let Ok(probe) = serde_json::from_str::<serde_json::Value>(&raw_env) {
+        if probe["format"].as_str() == Some(QICART_V2_FORMAT)
+            && probe["schema_version"].as_u64() == Some(2)
+        {
+            let cart: QicartV2 = serde_json::from_str(&raw_env).map_err(|err| CliError::Runtime {
+                rendered: format!("invalid .qicart v2 JSON `{}`: {err}", env_path.display()),
+            })?;
+            let policy = QicartVerifyPolicy {
+                trusted_public_keys_hex: vec![encode_hex(&pub_bytes)],
+                revoked_key_ids,
+                min_version_seq,
+                allowed_permissions,
+                max_artifact_bytes: 0,
+                allow_self_signed: false,
+            };
+            let verified = match verify_qicart_v2(&cart, &policy) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let rendered = if json_output {
+                        json!({
+                            "ok": false,
+                            "format": QICART_V2_FORMAT,
+                            "schema_version": 2,
+                            "code": "CartridgeRejected",
+                            "message": msg,
+                        })
+                        .to_string()
+                    } else {
+                        format!("qicart v2 verification FAILED: {msg}")
+                    };
+                    return Err(CliError::Runtime { rendered });
+                }
+            };
+            let program = verified.load_program().map_err(|err| CliError::Runtime {
+                rendered: format!("qicart v2 bytecode verification FAILED: {}", err.describe(None)),
+            })?;
+            let functions = program.functions_metadata();
+            if json_output {
+                return Ok(json!({
+                    "ok": true,
+                    "format": QICART_V2_FORMAT,
+                    "schema_version": 2,
+                    "id": verified.manifest.id,
+                    "name": verified.manifest.name,
+                    "author": verified.manifest.author,
+                    "version": verified.manifest.version,
+                    "version_seq": verified.manifest.version_seq,
+                    "domain": verified.manifest.domain,
+                    "permissions": verified.manifest.permissions,
+                    "entry_function": verified.manifest.entry_function,
+                    "max_instructions": verified.manifest.max_instructions,
+                    "timeout_ms": verified.manifest.timeout_ms,
+                    "abi": verified.manifest.abi,
+                    "key_id": verified.key_id,
+                    "artifact_sha256": verified.manifest.artifact_sha256,
+                    "functions": functions,
+                })
+                .to_string());
+            }
+            return Ok(format!(
+                "qicart v2 verified OK\n  id={} version={} (seq={}) domain={} entry={} key_id={}\n  permissions=[{}] limits=({} ins / {} ms) sha256={}",
+                verified.manifest.id,
+                verified.manifest.version,
+                verified.manifest.version_seq,
+                verified.manifest.domain,
+                verified.manifest.entry_function,
+                verified.key_id,
+                verified.manifest.permissions.join(","),
+                verified.manifest.max_instructions,
+                verified.manifest.timeout_ms,
+                verified.manifest.artifact_sha256,
+            ));
+        }
+    }
     let envelope: SignedRuleEnvelope = serde_json::from_str(&raw_env).map_err(|err| {
         CliError::Runtime {
             rendered: format!("invalid envelope JSON `{}`: {err}", env_path.display()),
@@ -498,6 +613,264 @@ fn cmd_verify(args: &[String]) -> Result<String, CliError> {
             envelope.rule_version,
             envelope.payload_kind,
             program.sha256()
+        ))
+    }
+}
+
+fn cmd_pack_v2(args: &[String]) -> Result<String, CliError> {
+    let mut id: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut author = "Qi Publisher".to_owned();
+    let mut version = "1.0.0".to_owned();
+    let mut version_seq: u64 = 1;
+    let mut domain = "general".to_owned();
+    let mut description = String::new();
+    let mut tags: Vec<String> = Vec::new();
+    let mut permissions: Vec<String> = Vec::new();
+    let mut entry_function: Option<String> = None;
+    let mut max_instructions: u64 = 500_000;
+    let mut timeout_ms: u64 = 500;
+    let mut abi = "dual".to_owned();
+    let mut sign_key: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut artifact_path: Option<PathBuf> = None;
+    let mut project_dir: Option<PathBuf> = None;
+    let mut source_paths: Vec<PathBuf> = Vec::new();
+    let mut std_mode = StdAttachmentMode::Auto;
+    let mut force = false;
+    let mut json_output = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize, fl: &str| -> Result<String, CliError> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| usage(format!("`qi cartridge pack {fl}` requires a value")))
+        };
+        match flag {
+            "--id" => id = Some(next_val(&mut i, "--id")?),
+            "--name" => name = Some(next_val(&mut i, "--name")?),
+            "--author" => author = next_val(&mut i, "--author")?,
+            "--version" => version = next_val(&mut i, "--version")?,
+            "--version-seq" => {
+                let raw = next_val(&mut i, "--version-seq")?;
+                version_seq = raw
+                    .parse::<u64>()
+                    .map_err(|_| usage(format!("invalid `--version-seq` `{raw}`")))?;
+            }
+            "--domain" => domain = next_val(&mut i, "--domain")?,
+            "--description" => description = next_val(&mut i, "--description")?,
+            "--tags" => {
+                tags.extend(
+                    next_val(&mut i, "--tags")?
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                );
+            }
+            "--permissions" => {
+                permissions.extend(
+                    next_val(&mut i, "--permissions")?
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                );
+            }
+            "--entry" => entry_function = Some(next_val(&mut i, "--entry")?),
+            "--max-instructions" => {
+                let raw = next_val(&mut i, "--max-instructions")?;
+                max_instructions = raw
+                    .parse::<u64>()
+                    .map_err(|_| usage(format!("invalid `--max-instructions` `{raw}`")))?;
+            }
+            "--timeout-ms" => {
+                let raw = next_val(&mut i, "--timeout-ms")?;
+                timeout_ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| usage(format!("invalid `--timeout-ms` `{raw}`")))?;
+            }
+            "--abi" => abi = next_val(&mut i, "--abi")?,
+            "--sign-key" => sign_key = Some(PathBuf::from(next_val(&mut i, "--sign-key")?)),
+            "--out" => out_path = Some(PathBuf::from(next_val(&mut i, "--out")?)),
+            "--artifact" => artifact_path = Some(PathBuf::from(next_val(&mut i, "--artifact")?)),
+            "--project" => project_dir = Some(PathBuf::from(next_val(&mut i, "--project")?)),
+            "--source" => source_paths.push(PathBuf::from(next_val(&mut i, "--source")?)),
+            "--include-std" => std_mode = parse_std_mode(&next_val(&mut i, "--include-std")?)?,
+            "--force" => force = true,
+            "--json" => json_output = true,
+            other => return Err(usage(format!("unknown `qi cartridge pack` flag `{other}`"))),
+        }
+        i += 1;
+    }
+
+    let id = id.ok_or_else(|| usage("`qi cartridge pack` requires `--id <ID>`"))?;
+    let name = name.unwrap_or_else(|| id.clone());
+    let entry_function =
+        entry_function.ok_or_else(|| usage("`qi cartridge pack` requires `--entry <FUNCTION>`"))?;
+    let sign_key =
+        sign_key.ok_or_else(|| usage("`qi cartridge pack` requires `--sign-key <PRIV_FILE>`"))?;
+    let out_path =
+        out_path.ok_or_else(|| usage("`qi cartridge pack` requires `--out <FILE.qicart>`"))?;
+
+    let artifact_bytes = if let Some(path) = artifact_path {
+        fs::read(&path).map_err(|err| {
+            CliError::InvalidProject(format!("cannot read artifact `{}`: {err}", path.display()))
+        })?
+    } else if !source_paths.is_empty() {
+        let mut files = Vec::with_capacity(source_paths.len());
+        for p in &source_paths {
+            let text = fs::read_to_string(p).map_err(|err| {
+                CliError::InvalidProject(format!("cannot read source `{}`: {err}", p.display()))
+            })?;
+            files.push(QiSourceFile {
+                name: p.to_string_lossy().replace('\\', "/"),
+                text,
+            });
+        }
+        let prog = Program::compile_with_std(&files, std_mode).map_err(|err| {
+            CliError::Diagnostics {
+                rendered: format!("{}: {}", err.code(), err.describe(None)),
+            }
+        })?;
+        prog.to_artifact_bytes().map_err(|err| CliError::Diagnostics {
+            rendered: format!("{}: {}", err.code(), err.describe(None)),
+        })?
+    } else {
+        let dir = project_dir.unwrap_or_else(|| PathBuf::from("."));
+        let package = project::load(&dir)?;
+        let prog = Program::compile_with_std(&package.sources, std_mode).map_err(|err| {
+            CliError::Diagnostics {
+                rendered: format!("{}: {}", err.code(), err.describe(None)),
+            }
+        })?;
+        prog.to_artifact_bytes().map_err(|err| CliError::Diagnostics {
+            rendered: format!("{}: {}", err.code(), err.describe(None)),
+        })?
+    };
+
+    let key_hex = fs::read_to_string(&sign_key).map_err(|err| {
+        CliError::InvalidProject(format!("cannot read signing key `{}`: {err}", sign_key.display()))
+    })?;
+    let pkcs8 = decode_hex_str(&key_hex)?;
+
+    let meta = QicartBuildMeta {
+        id,
+        name,
+        author,
+        version,
+        version_seq,
+        domain,
+        description,
+        tags,
+        permissions,
+        entry_function,
+        max_instructions,
+        timeout_ms,
+        abi,
+    };
+    let cart = pack_qicart_v2_from_artifact(&meta, &artifact_bytes, &pkcs8)
+        .map_err(CliError::InvalidProject)?;
+
+    let serialized = serde_json::to_string_pretty(&cart)
+        .map_err(|e| CliError::InvalidProject(format!("failed to serialize .qicart v2: {e}")))?;
+    write_file_checked(&out_path, format!("{serialized}\n").as_bytes(), force)?;
+
+    if json_output {
+        Ok(json!({
+            "ok": true,
+            "format": cart.format,
+            "schema_version": cart.schema_version,
+            "out": out_path.display().to_string(),
+            "id": cart.manifest.id,
+            "version": cart.manifest.version,
+            "version_seq": cart.manifest.version_seq,
+            "entry_function": cart.manifest.entry_function,
+            "permissions": cart.manifest.permissions,
+            "key_id": cart.key_id,
+            "public_key_hex": cart.public_key_hex,
+            "artifact_sha256": cart.manifest.artifact_sha256,
+            "artifact_bytes": cart.manifest.artifact_bytes_len,
+        })
+        .to_string())
+    } else {
+        Ok(format!(
+            "packed Ed25519-signed .qicart v2\n  out: {}\n  id={} version={} (seq={}) entry={} key_id={}\n  permissions=[{}] artifact={}B sha256={}",
+            out_path.display(),
+            cart.manifest.id,
+            cart.manifest.version,
+            cart.manifest.version_seq,
+            cart.manifest.entry_function,
+            cart.key_id,
+            cart.manifest.permissions.join(","),
+            cart.manifest.artifact_bytes_len,
+            cart.manifest.artifact_sha256,
+        ))
+    }
+}
+
+fn cmd_inspect_v2(args: &[String]) -> Result<String, CliError> {
+    let mut file_path: Option<PathBuf> = None;
+    let mut json_output = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" | "--envelope" => {
+                i += 1;
+                file_path = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| usage("`qi cartridge inspect --file` requires a path"))?,
+                ));
+            }
+            "--json" => json_output = true,
+            pos if !pos.starts_with('-') && file_path.is_none() => {
+                file_path = Some(PathBuf::from(pos));
+            }
+            other => return Err(usage(format!("unknown `qi cartridge inspect` flag `{other}`"))),
+        }
+        i += 1;
+    }
+    let file_path =
+        file_path.ok_or_else(|| usage("`qi cartridge inspect` requires `<FILE.qicart>`"))?;
+    let raw = fs::read_to_string(&file_path).map_err(|err| {
+        CliError::InvalidProject(format!("cannot read `{}`: {err}", file_path.display()))
+    })?;
+    let cart: QicartV2 = serde_json::from_str(&raw).map_err(|err| {
+        CliError::InvalidProject(format!("invalid .qicart v2 JSON `{}`: {err}", file_path.display()))
+    })?;
+    if json_output {
+        Ok(json!({
+            "ok": true,
+            "format": cart.format,
+            "schema_version": cart.schema_version,
+            "signature_alg": cart.signature_alg,
+            "key_id": cart.key_id,
+            "public_key_hex": cart.public_key_hex,
+            "manifest": cart.manifest,
+        })
+        .to_string())
+    } else {
+        Ok(format!(
+            "qicart v{} ({})\n  id: {}\n  name: {}\n  author: {}\n  version: {} (seq={})\n  domain: {}\n  entry: {}\n  abi: {}\n  permissions: [{}]\n  limits: {} ins / {} ms\n  signer: key_id={} ({})\n  artifact: {} B (v{}, sha256={})",
+            cart.schema_version,
+            cart.format,
+            cart.manifest.id,
+            cart.manifest.name,
+            cart.manifest.author,
+            cart.manifest.version,
+            cart.manifest.version_seq,
+            cart.manifest.domain,
+            cart.manifest.entry_function,
+            cart.manifest.abi,
+            cart.manifest.permissions.join(", "),
+            cart.manifest.max_instructions,
+            cart.manifest.timeout_ms,
+            cart.key_id,
+            cart.signature_alg,
+            cart.manifest.artifact_bytes_len,
+            cart.manifest.artifact_format_version,
+            cart.manifest.artifact_sha256,
         ))
     }
 }

@@ -1,0 +1,113 @@
+// Wuma v44 Single-Source Unified Policy & Math Router (Qi v2.0-M1)
+//
+// Directly eliminates Wuma v44's legacy pain points:
+//   - Duplicate `route_math_packed` + bit-packed `route_math_jit_fast` two-copy maintenance
+//   - Hand-written `call_i64_2/3/4` boilerplate in `wuma_v43_qi_jit.lyi`
+//   - Unsigned raw `.lybc` mmap loading (upgraded to Ed25519 `.qicart` v2)
+//
+// Generate pure-Jin in-process W^X JIT + ARM64 VM typed bridge:
+//   qi bindgen examples/wuma_v44_unified_v2/wuma_unified_policy.qi --lang jin-bridge --prefix wuma_v44
+
+import qi_std.math as math
+import qi_std.net as net
+import qi_std.text as text
+
+/// Single-source hardware-calibrated math router (64B -> 32B `@layout(c)` POD).
+/// Compiles straight to unboxed x86-64 POD JIT — NO duplicate bit-packed copy required!
+pub fun route_math(spec: math.MathWorkloadFrame) -> math.MathRouteFrame {
+    return math.route_math_op(spec)
+}
+
+/// Organism dual-loop + F10 safety telemetry frame (40B C99 POD).
+@layout(c, size = 40)
+struct OrganismStepInput {
+    gpu_temp_mc: Int
+    disk_free_mb: Int
+    loss_milli: Int
+    consecutive_errors: Int
+    crawl_budget_rem: Int
+}
+
+/// Organism deterministic control decision (32B C99 POD).
+@layout(c, size = 32)
+struct OrganismStepDecision {
+    action_code: Int       // 0=CONTINUE, 1=THROTTLE, 2=PAUSE_CRAWL, 3=HALT_SAFETY
+    next_k_neighbors: Int  // dynamic k for 1M particle vault
+    max_batch_size: Int
+    audit_flags: Int
+}
+
+/// Single-source deterministic organism safety & dynamic-k controller (40B -> 32B POD).
+pub fun eval_organism_step(inp: OrganismStepInput) -> OrganismStepDecision {
+    if inp.gpu_temp_mc >= 88000 || inp.disk_free_mb < 2048 || inp.consecutive_errors >= 5 {
+        return OrganismStepDecision(
+            action_code: 3,
+            next_k_neighbors: 4,
+            max_batch_size: 1,
+            audit_flags: 1
+        )
+    }
+    if inp.gpu_temp_mc >= 80000 || inp.loss_milli > 4500 {
+        return OrganismStepDecision(
+            action_code: 1,
+            next_k_neighbors: 8,
+            max_batch_size: 4,
+            audit_flags: 2
+        )
+    }
+    if inp.crawl_budget_rem <= 0 {
+        return OrganismStepDecision(
+            action_code: 2,
+            next_k_neighbors: 12,
+            max_batch_size: 8,
+            audit_flags: 4
+        )
+    }
+    return OrganismStepDecision(
+        action_code: 0,
+        next_k_neighbors: 16,
+        max_batch_size: 16,
+        audit_flags: 0
+    )
+}
+
+/// Deterministic crawler SSRF / egress gate (`QI_BIN_ABI_V1`).
+/// Returns `"ALLOW"` or `"BLOCK:<reason>"` with zero DNS or ambient I/O.
+pub fun check_crawl_url(raw_url: String) -> String {
+    let parsed = net.parse_url(raw_url)
+    match parsed {
+        net.UrlResult::Err(msg) => {
+            return "BLOCK:malformed_url:" + msg
+        }
+        net.UrlResult::Ok(u) => {
+            if u.scheme != "https" {
+                return "BLOCK:non_https_scheme"
+            }
+            if u.has_userinfo {
+                return "BLOCK:userinfo_forbidden"
+            }
+            if net.is_blocked_egress_host(u.host) {
+                return "BLOCK:private_or_loopback_egress"
+            }
+            if text.contains(u.path, "..") {
+                return "BLOCK:path_traversal"
+            }
+            return "ALLOW"
+        }
+    }
+}
+
+fun main() {
+    let spec = math.make_workload(
+        math.WORKLOAD_RIGID_3D_KINEMATICS,
+        64,
+        3,
+        0,
+        0,
+        0,
+        math.PREC_AUTO,
+        math.FLAG_NONE
+    )
+    let dec = route_math(spec)
+    println("engine=" + int_to_string(dec.engine_id) + " status=" + int_to_string(dec.status_code))
+}

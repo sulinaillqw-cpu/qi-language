@@ -207,7 +207,7 @@ struct ParticleState {
 
 - 允许成员类型：`Int`（8B）、`Float`（8B）、`Bool`（1B）、嵌套 `@layout(c)`/`@repr(c)` 结构体、`qi_std.decimal.Decimal`（16B 固定布局）、以及定长标量数组 `[Int; N]` / `[Float; N]` / `[Bool; N]`。
 - 内置 **`qi_std.jin_abi`** 沉淀了与 **Jin v30.1** 逐字节对齐的标准契约：`TensorView128`（128B `JTP-1` 零拷贝张量视图）、`SnapGuardPod64` → `SnapGuardDecision32`（`SGP-1`）、`Motor64`（64B PGA3D 刚体运动子）、`BallF64`（16B 认证球数 `[mid ± rad]`）及 `lyi-cabi/1.0` 协议常量（含 `JIN_STATUS_BUSY = 7`）。
-- 用 `qi bindgen FILE.qi --lang c|rust|jin|all` 一键生成带编译期尺寸/偏移静态断言的 C99 / Rust / Jin 零胶水绑定。
+- 用 `qi bindgen FILE.qi --lang c|rust|jin|rust-bridge|jin-bridge|all` 一键生成带编译期尺寸/偏移静态断言的 C99 / Rust / Jin POD 绑定，以及同时覆盖 `QI_BIN_ABI_V1` + `QI_JIN_POD_ABI_V1` + `.qicart` v2 的零 `unsafe` Rust 宿主桥（`--lang rust-bridge`）和纯 Jin 进程内 W^X JIT 桥（`--lang jin-bridge`）。
 
 ## 6. 模块、泛型与标准库 / 官方外库
 
@@ -247,6 +247,6 @@ Application 配置文件使用 `app_main(List<String>) -> AppResult`，显式声
 
 ### 全套内置子命令
 
-`new`（含 `--template crm|cmdb|guardrail`）、`check [--json] [--daemon]`、`run`（含 `--bounded`/`--metrics`/`--profile`/`--trace`/`--max-instructions`/`--timeout-ms`/`--no-cache`/`--no-dce`/`--daemon`）、`eval`、`repl`、`playground`、`build [--native] [--no-dce]`、`run-artifact`、`run-native`、`bindgen`、`audit`、`test [--coverage] [--jobs] [--no-cache]`、`fuzz [--jobs]`、`replay [--jobs] [--no-cache]`、`bench`、`daemon`（`start|status|stop`）、`cartridge`（`keygen|sign|verify`）、`hub serve`、`fmt`、`fix`、`spec --ai`、`mcp`（stdio JSON-RPC 2.0 7 工具）、`lsp`、`dap`、`deps`、`release`、`self-update`、`pack`、`debug`、`explain`、`editor`。
+`new`（含 `--template crm|cmdb|guardrail`）、`check [--json] [--daemon]`、`run`（含 `--bounded`/`--metrics`/`--profile`/`--trace`/`--max-instructions`/`--timeout-ms`/`--no-cache`/`--no-dce`/`--daemon`）、`eval`、`repl`、`playground`、`build [--native] [--no-dce]`、`run-artifact`、`run-native`、`bindgen [--lang c|rust|jin|rust-bridge|jin-bridge|all]`、`audit`、`test [--coverage] [--jobs] [--no-cache]`、`fuzz [--jobs]`、`replay [--jobs] [--no-cache]`、`bench`、`daemon`（`start|status|stop`）、`cartridge`（`keygen|pack|inspect|sign|verify`）、`hub serve`、`fmt`、`fix`、`spec --ai`、`mcp`（stdio JSON-RPC 2.0 7 工具）、`lsp`、`dap`、`deps`、`release`、`self-update`、`pack`、`debug`、`explain`、`editor`。
 
 资源限制采用协作检查，失败时不泄露部分输出（`stdout` 保持完整原子性）。

@@ -15,7 +15,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use lyi_diagnostics::SourceId;
-use lyi_hir::Type;
+use lyi_hir::{
+    schema::{RawDeclKind, RawListElement, RawType, Schema, SchemaTypeId},
+    Type,
+};
 use qi_frontend::{
     ast::TypeDeclKind, decode_schema_type_name, lexer, parser, schema_type_name, QiSourceFile,
 };
@@ -32,7 +35,18 @@ enum TargetLang {
     C,
     Rust,
     Jin,
+    RustBridge,
+    JinBridge,
     All,
+}
+
+struct BridgeFunction {
+    qi_name: String,
+    ident: String,
+    param_names: Vec<String>,
+    param_types: Vec<Type>,
+    return_type: Type,
+    pod_layout: Option<PodFunctionLayout>,
 }
 
 struct BindgenStruct {
@@ -68,16 +82,20 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
         match args[i].as_str() {
             "--lang" => {
                 let Some(val) = args.get(i + 1) else {
-                    return Err(CliError::Usage("`--lang` requires c, rust, jin, or all".into()));
+                    return Err(CliError::Usage(
+                        "`--lang` requires c, rust, jin, rust-bridge, jin-bridge, or all".into(),
+                    ));
                 };
                 lang = match val.as_str() {
                     "c" | "c99" | "h" => TargetLang::C,
                     "rust" | "rs" => TargetLang::Rust,
                     "jin" | "lyi" => TargetLang::Jin,
+                    "rust-bridge" => TargetLang::RustBridge,
+                    "jin-bridge" => TargetLang::JinBridge,
                     "all" => TargetLang::All,
                     other => {
                         return Err(CliError::Usage(format!(
-                            "unknown `--lang` value `{other}`; expected c, rust, jin, or all"
+                            "unknown `--lang` value `{other}`; expected c, rust, jin, rust-bridge, jin-bridge, or all"
                         )))
                     }
                 };
@@ -195,6 +213,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     }
 
     let mut functions: Vec<BindgenFunction> = Vec::new();
+    let mut bridge_functions: Vec<BridgeFunction> = Vec::new();
     let mut skipped_functions: Vec<Value> = Vec::new();
 
     for fn_decl in &unit.functions {
@@ -209,44 +228,63 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             Ok(b) => b,
             Err(_) => continue,
         };
-        match program.function_pod_layout(&bound) {
+        let param_names: Vec<String> = fn_decl
+            .params
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let s = sanitize_ident(&p.name);
+                if s.is_empty() {
+                    format!("arg{idx}")
+                } else {
+                    s
+                }
+            })
+            .collect();
+        let pod_opt = match program.function_pod_layout(&bound) {
             Ok(fn_layout) => {
                 for (_, param_layout) in &fn_layout.params {
                     collect_structs_topo(param_layout, &mut emitted_structs, &mut structs);
                 }
                 collect_structs_topo(&fn_layout.ret, &mut emitted_structs, &mut structs);
-                let param_names = fn_decl
-                    .params
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, p)| {
-                        let s = sanitize_ident(&p.name);
-                        if s.is_empty() {
-                            format!("arg{idx}")
-                        } else {
-                            s
-                        }
-                    })
-                    .collect();
                 functions.push(BindgenFunction {
-                    qi_name: qualified,
+                    qi_name: qualified.clone(),
                     ident: sanitize_ident(&fn_decl.name),
-                    param_names,
-                    layout: fn_layout,
+                    param_names: param_names.clone(),
+                    layout: fn_layout.clone(),
                 });
+                Some(fn_layout)
             }
             Err(err) => {
                 skipped_functions.push(json!({
                     "name": qualified,
                     "reason": err.describe(None),
                 }));
+                None
             }
+        };
+        if let Ok((param_types, return_type)) = program.function_signature(&bound) {
+            bridge_functions.push(BridgeFunction {
+                qi_name: qualified,
+                ident: sanitize_ident(&fn_decl.name),
+                param_names,
+                param_types,
+                return_type,
+                pod_layout: pod_opt,
+            });
         }
     }
 
-    if structs.is_empty() && functions.is_empty() {
+    let is_bridge_mode = matches!(lang, TargetLang::RustBridge | TargetLang::JinBridge);
+    if !is_bridge_mode && structs.is_empty() && functions.is_empty() {
         return Err(CliError::InvalidProject(format!(
-            "no `@layout(c)` / `@repr(c)` structs or Frame/POD-compatible functions found in `{}`",
+            "no `@layout(c)` / `@repr(c)` structs or Frame/POD-compatible functions found in `{}` (hint: pass `--lang rust-bridge` for full QI_BIN_ABI_V1 String/List/Struct/Enum bridges)",
+            file_path.display()
+        )));
+    }
+    if is_bridge_mode && structs.is_empty() && bridge_functions.is_empty() {
+        return Err(CliError::InvalidProject(format!(
+            "no exported structs or functions found in `{}`",
             file_path.display()
         )));
     }
@@ -257,6 +295,18 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
         .then(|| generate_rust_module(&source_name, &safe_prefix, &structs, &functions));
     let jin_code = matches!(lang, TargetLang::Jin | TargetLang::All)
         .then(|| generate_jin_bridge(&source_name, &safe_prefix, &structs, &functions));
+    let rust_bridge_code = matches!(lang, TargetLang::RustBridge).then(|| {
+        generate_rust_host_bridge(
+            &source_name,
+            &safe_prefix,
+            schema,
+            &structs,
+            &bridge_functions,
+        )
+    });
+    let jin_bridge_code = matches!(lang, TargetLang::JinBridge).then(|| {
+        generate_jin_inproc_bridge(&source_name, &safe_prefix, &structs, &functions)
+    });
 
     let mut written_files: Vec<Value> = Vec::new();
     if let Some(dir) = &out_dir {
@@ -277,6 +327,16 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             let p = dir.join(format!("{safe_prefix}_qi_bridge.lyi"));
             write_output_file(&p, code)?;
             written_files.push(json!({"lang": "jin", "path": p.to_string_lossy()}));
+        }
+        if let Some(code) = &rust_bridge_code {
+            let p = dir.join(format!("{safe_prefix}_qi_host_bridge.rs"));
+            write_output_file(&p, code)?;
+            written_files.push(json!({"lang": "rust-bridge", "path": p.to_string_lossy()}));
+        }
+        if let Some(code) = &jin_bridge_code {
+            let p = dir.join(format!("{safe_prefix}_jin_inproc_bridge.lyi"));
+            write_output_file(&p, code)?;
+            written_files.push(json!({"lang": "jin-bridge", "path": p.to_string_lossy()}));
         }
     }
 
@@ -315,13 +375,24 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                 })
             })
             .collect();
+        let bridge_funcs_json: Vec<Value> = bridge_functions
+            .iter()
+            .map(|f| {
+                json!({
+                    "name": f.qi_name,
+                    "abi": if f.pod_layout.is_some() { "QI_JIN_POD_ABI_V1" } else { "QI_BIN_ABI_V1" },
+                    "arity": f.param_names.len(),
+                })
+            })
+            .collect();
         let mut payload = json!({
             "ok": true,
-            "abi": "QI_JIN_POD_ABI_V1",
+            "abi": if is_bridge_mode { "dual(QI_JIN_POD_ABI_V1+QI_BIN_ABI_V1)" } else { "QI_JIN_POD_ABI_V1" },
             "source": source_name,
             "prefix": safe_prefix,
             "structs": structs_json,
             "functions": funcs_json,
+            "bridge_functions": bridge_funcs_json,
             "skipped_functions": skipped_functions,
             "files": written_files,
         });
@@ -330,6 +401,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                 "c": c_code,
                 "rust": rust_code,
                 "jin": jin_code,
+                "rust_bridge": rust_bridge_code,
+                "jin_bridge": jin_bridge_code,
             });
         }
         return Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()));
@@ -337,9 +410,10 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
 
     if out_dir.is_some() {
         let mut summary = format!(
-            "qi bindgen ok ({} struct(s), {} POD function(s), ABI QI_JIN_POD_ABI_V1):",
+            "qi bindgen ok ({} POD struct(s), {} POD function(s), {} bridge function(s)):",
             structs.len(),
-            functions.len()
+            functions.len(),
+            bridge_functions.len()
         );
         for item in &written_files {
             if let Some(p) = item["path"].as_str() {
@@ -354,6 +428,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
         TargetLang::C => Ok(c_code.unwrap_or_default()),
         TargetLang::Rust => Ok(rust_code.unwrap_or_default()),
         TargetLang::Jin => Ok(jin_code.unwrap_or_default()),
+        TargetLang::RustBridge => Ok(rust_bridge_code.unwrap_or_default()),
+        TargetLang::JinBridge => Ok(jin_bridge_code.unwrap_or_default()),
         TargetLang::All => {
             let mut out = String::new();
             if let Some(code) = c_code {
@@ -1074,5 +1150,842 @@ fn generate_jin_bridge(
     let _ = writeln!(out, "//   int32_t qi_runtime_registry_invoke_pod(int64_t registry_handle, const uint8_t* tenant_ptr, size_t tenant_len, const uint8_t* fn_name_ptr, size_t fn_name_len, const uint8_t* in_ptr, size_t in_len, uint8_t* out_ptr, size_t out_cap, size_t* out_len_written, uint64_t max_instructions, uint64_t timeout_ms, int64_t cancel_handle);");
     let _ = writeln!(out, "// Reverse Jin Kernel C ABI callback (JinKernelExecV1):");
     let _ = writeln!(out, "//   typedef int32_t (*JinKernelExecV1)(const uint8_t* in_ptr, size_t in_len, uint8_t* out_ptr, size_t out_cap, size_t* out_len_written, const volatile uint8_t* cancel_flag, uint64_t deadline_unix_ms);");
+    out
+}
+
+// ============================================================================
+// v2.0-M1: Zero-Glue Strongly-Typed Rust Host Bridge (`--lang rust-bridge`)
+// Covers BOTH QI_BIN_ABI_V1 (String/List/Struct/Enum/Result) AND QI_JIN_POD_ABI_V1,
+// plus `.qicart` v2 Ed25519 verified loading with zero `unsafe` and zero manual JSON!
+// ============================================================================
+
+fn pascal_case(raw: &str) -> String {
+    let mut out = String::new();
+    let mut cap_next = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if cap_next {
+                out.push(ch.to_ascii_uppercase());
+                cap_next = false;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            cap_next = true;
+        }
+    }
+    if out.is_empty() {
+        "QiHost".to_owned()
+    } else {
+        out
+    }
+}
+
+fn collect_bridge_named_types(
+    schema: &Schema,
+    ty: &Type,
+    visited: &mut BTreeSet<String>,
+    order: &mut Vec<SchemaTypeId>,
+) {
+    match ty {
+        Type::List(list_id) => {
+            if let Ok(RawListElement::Named(raw_id)) = schema.list_element(list_id) {
+                if let Some(tid) = schema.type_id(raw_id) {
+                    collect_bridge_named_types(schema, &Type::Named(tid), visited, order);
+                }
+            }
+        }
+        Type::Named(tid) => {
+            let Ok(decl) = schema.declaration(tid) else {
+                return;
+            };
+            if qi_frontend::decode_fixed_array_struct_name(&decl.name).is_some()
+                || decl.name.starts_with("_qi_generic_type_map_")
+            {
+                return;
+            }
+            if !visited.insert(decl.name.clone()) {
+                return;
+            }
+            match &decl.kind {
+                RawDeclKind::Struct(fields) => {
+                    for f in fields {
+                        if let Some(ft) = bridge_raw_to_type(schema, f.ty) {
+                            collect_bridge_named_types(schema, &ft, visited, order);
+                        }
+                    }
+                    order.push(tid.clone());
+                }
+                RawDeclKind::Enum(variants) => {
+                    for v in variants {
+                        for &pt in &v.payloads {
+                            if let Some(ft) = bridge_raw_to_type(schema, pt) {
+                                collect_bridge_named_types(schema, &ft, visited, order);
+                            }
+                        }
+                    }
+                    order.push(tid.clone());
+                }
+                RawDeclKind::Function { .. } => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bridge_raw_to_type(schema: &Schema, raw: RawType) -> Option<Type> {
+    Some(match raw {
+        RawType::Bool => Type::Bool,
+        RawType::Int => Type::Int,
+        RawType::Float => Type::Float,
+        RawType::String => Type::String,
+        RawType::OptionInt => Type::OptionInt,
+        RawType::ResultInt => Type::ResultInt,
+        RawType::Named(id) => Type::Named(schema.type_id(id)?),
+        RawType::Function(id) => Type::Function(schema.type_id(id)?),
+        RawType::List(elem) => Type::List(schema.list_type(elem)?),
+    })
+}
+
+fn bridge_rust_type(schema: Option<&Schema>, ty: &Type) -> Option<String> {
+    Some(match ty {
+        Type::Unit => "()".to_owned(),
+        Type::Bool => "bool".to_owned(),
+        Type::Int => "i64".to_owned(),
+        Type::Float => "f64".to_owned(),
+        Type::String => "String".to_owned(),
+        Type::OptionInt => "Option<i64>".to_owned(),
+        Type::ResultInt => "Result<i64, String>".to_owned(),
+        Type::List(list_id) => {
+            let s = schema?;
+            let elem = s.list_element(list_id).ok()?;
+            let elem_ty = match elem {
+                RawListElement::Bool => Type::Bool,
+                RawListElement::Int => Type::Int,
+                RawListElement::Float => Type::Float,
+                RawListElement::String => Type::String,
+                RawListElement::OptionInt => Type::OptionInt,
+                RawListElement::ResultInt => Type::ResultInt,
+                RawListElement::Named(id) => Type::Named(s.type_id(id)?),
+                RawListElement::Function(_) => return None,
+            };
+            format!("Vec<{}>", bridge_rust_type(schema, &elem_ty)?)
+        }
+        Type::Named(tid) => {
+            let s = schema?;
+            let decl = s.declaration(tid).ok()?;
+            if let Some((elem_name, len)) = qi_frontend::decode_fixed_array_struct_name(&decl.name) {
+                let rs_elem = match elem_name {
+                    "Int" => "i64",
+                    "Float" => "f64",
+                    "Bool" => "bool",
+                    _ => return None,
+                };
+                return Some(format!("[{rs_elem}; {len}]"));
+            }
+            if decl.name.starts_with("_qi_generic_type_map_") {
+                return None;
+            }
+            clean_struct_name(&decl.name)
+        }
+        Type::Function(_) => return None,
+    })
+}
+
+fn emit_bin_encode(out: &mut String, indent: &str, schema: Option<&Schema>, ty: &Type, expr: &str) {
+    match ty {
+        Type::Unit => {
+            let _ = writeln!(out, "{indent}wire_out.push(0x00);");
+        }
+        Type::Bool => {
+            let _ = writeln!(out, "{indent}wire_out.push(if {expr} {{ 0x02 }} else {{ 0x01 }});");
+        }
+        Type::Int => {
+            let _ = writeln!(out, "{indent}wire_out.push(0x03);");
+            let _ = writeln!(out, "{indent}wire_out.extend_from_slice(&({expr}).to_le_bytes());");
+        }
+        Type::Float => {
+            let _ = writeln!(out, "{indent}if !({expr}).is_finite() {{ return Err(\"non-finite Float\".into()); }}");
+            let _ = writeln!(out, "{indent}wire_out.push(0x04);");
+            let _ = writeln!(out, "{indent}wire_out.extend_from_slice(&({expr}).to_le_bytes());");
+        }
+        Type::String => {
+            let _ = writeln!(out, "{indent}wire_write_str(wire_out, &({expr}));");
+        }
+        Type::OptionInt => {
+            let _ = writeln!(out, "{indent}match {expr} {{");
+            let _ = writeln!(out, "{indent}    None => wire_out.push(0x0B),");
+            let _ = writeln!(out, "{indent}    Some(v) => {{ wire_out.push(0x0C); wire_out.push(0x03); wire_out.extend_from_slice(&v.to_le_bytes()); }}");
+            let _ = writeln!(out, "{indent}}}");
+        }
+        Type::ResultInt => {
+            let _ = writeln!(out, "{indent}match &({expr}) {{");
+            let _ = writeln!(out, "{indent}    Ok(v) => {{ wire_out.push(0x09); wire_write_raw_str(wire_out, \"Ok\"); wire_out.extend_from_slice(&1u32.to_le_bytes()); wire_out.push(0x03); wire_out.extend_from_slice(&v.to_le_bytes()); }}");
+            let _ = writeln!(out, "{indent}    Err(e) => {{ wire_out.push(0x09); wire_write_raw_str(wire_out, \"Err\"); wire_out.extend_from_slice(&1u32.to_le_bytes()); wire_write_str(wire_out, e); }}");
+            let _ = writeln!(out, "{indent}}}");
+        }
+        Type::List(list_id) => {
+            if let Some(s) = schema {
+                if let Ok(elem) = s.list_element(list_id) {
+                    let elem_ty = match elem {
+                        RawListElement::Bool => Some(Type::Bool),
+                        RawListElement::Int => Some(Type::Int),
+                        RawListElement::Float => Some(Type::Float),
+                        RawListElement::String => Some(Type::String),
+                        RawListElement::OptionInt => Some(Type::OptionInt),
+                        RawListElement::ResultInt => Some(Type::ResultInt),
+                        RawListElement::Named(id) => s.type_id(id).map(Type::Named),
+                        RawListElement::Function(_) => None,
+                    };
+                    if let Some(et) = elem_ty {
+                        let _ = writeln!(out, "{indent}wire_out.push(0x06);");
+                        let _ = writeln!(out, "{indent}wire_out.extend_from_slice(&( ({expr}).len() as u32 ).to_le_bytes());");
+                        let _ = writeln!(out, "{indent}for _item in ({expr}).iter() {{");
+                        let item_expr = match et {
+                            Type::Int | Type::Float | Type::Bool | Type::OptionInt => "*_item",
+                            _ => "_item",
+                        };
+                        emit_bin_encode(out, &format!("{indent}    "), schema, &et, item_expr);
+                        let _ = writeln!(out, "{indent}}}");
+                    }
+                }
+            }
+        }
+        Type::Named(tid) => {
+            if let Some(s) = schema {
+                if let Ok(decl) = s.declaration(tid) {
+                    if let Some((elem_name, len)) = qi_frontend::decode_fixed_array_struct_name(&decl.name) {
+                        let elem_ty = match elem_name {
+                            "Int" => Type::Int,
+                            "Float" => Type::Float,
+                            _ => Type::Bool,
+                        };
+                        let _ = writeln!(out, "{indent}wire_out.push(0x07);");
+                        let _ = writeln!(out, "{indent}wire_out.extend_from_slice(&({len}u32).to_le_bytes());");
+                        let _ = writeln!(out, "{indent}for _idx in 0..{len} {{");
+                        emit_bin_encode(out, &format!("{indent}    "), schema, &elem_ty, &format!("({expr})[_idx]"));
+                        let _ = writeln!(out, "{indent}}}");
+                        return;
+                    }
+                }
+            }
+            let _ = writeln!(out, "{indent}({expr}).encode_bin(wire_out)?;");
+        }
+        Type::Function(_) => {}
+    }
+}
+
+fn bin_decode_expr(schema: Option<&Schema>, ty: &Type) -> String {
+    match ty {
+        Type::Unit => "wire_read_unit(buf, pos)?".to_owned(),
+        Type::Bool => "wire_read_bool(buf, pos)?".to_owned(),
+        Type::Int => "wire_read_int(buf, pos)?".to_owned(),
+        Type::Float => "wire_read_float(buf, pos)?".to_owned(),
+        Type::String => "wire_read_string(buf, pos)?".to_owned(),
+        Type::OptionInt => "wire_read_option_int(buf, pos)?".to_owned(),
+        Type::ResultInt => "wire_read_result_int(buf, pos)?".to_owned(),
+        Type::List(list_id) => {
+            if let Some(s) = schema {
+                if let Ok(elem) = s.list_element(list_id) {
+                    let elem_ty = match elem {
+                        RawListElement::Bool => Some(Type::Bool),
+                        RawListElement::Int => Some(Type::Int),
+                        RawListElement::Float => Some(Type::Float),
+                        RawListElement::String => Some(Type::String),
+                        RawListElement::OptionInt => Some(Type::OptionInt),
+                        RawListElement::ResultInt => Some(Type::ResultInt),
+                        RawListElement::Named(id) => s.type_id(id).map(Type::Named),
+                        RawListElement::Function(_) => None,
+                    };
+                    if let Some(et) = elem_ty {
+                        let inner = bin_decode_expr(schema, &et);
+                        return format!(
+                            "{{ let _n = wire_read_list_len(buf, pos)?; let mut _v = Vec::with_capacity(_n); for _ in 0.._n {{ _v.push({inner}); }} _v }}"
+                        );
+                    }
+                }
+            }
+            "return Err(\"unsupported list element\".into())".to_owned()
+        }
+        Type::Named(tid) => {
+            if let Some(s) = schema {
+                if let Ok(decl) = s.declaration(tid) {
+                    if let Some((elem_name, len)) = qi_frontend::decode_fixed_array_struct_name(&decl.name) {
+                        let (def, reader) = match elem_name {
+                            "Int" => ("0i64", "wire_read_int(buf, pos)?"),
+                            "Float" => ("0.0f64", "wire_read_float(buf, pos)?"),
+                            _ => ("false", "wire_read_bool(buf, pos)?"),
+                        };
+                        return format!(
+                            "{{ let (_named, _cnt) = wire_read_struct_hdr(buf, pos)?; if _cnt != {len} {{ return Err(\"array length mismatch\".into()); }} let mut _a = [{def}; {len}]; for _i in 0..{len} {{ if _named {{ let _ = wire_read_raw_str(buf, pos)?; }} _a[_i] = {reader}; }} _a }}"
+                        );
+                    }
+                    let name = clean_struct_name(&decl.name);
+                    return format!("{name}::decode_bin(buf, pos)?");
+                }
+            }
+            "return Err(\"unknown named type\".into())".to_owned()
+        }
+        Type::Function(_) => "return Err(\"function value unsupported\".into())".to_owned(),
+    }
+}
+
+fn generate_rust_host_bridge(
+    source_name: &str,
+    prefix: &str,
+    schema: Option<&Schema>,
+    pod_structs: &[BindgenStruct],
+    bridge_functions: &[BridgeFunction],
+) -> String {
+    let mut out = String::new();
+    let bridge_name = format!("{}Bridge", pascal_case(prefix));
+    let _ = writeln!(out, "#![forbid(unsafe_code)]");
+    let _ = writeln!(out, "#![allow(dead_code, clippy::all)]");
+    let _ = writeln!(
+        out,
+        "// Auto-generated by `qi bindgen --lang rust-bridge` (v{}) — DO NOT EDIT.",
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(out, "// Source: {source_name}");
+    let _ = writeln!(out, "// Zero-glue typed host bridge over `qi_host_sdk` (QI_JIN_POD_ABI_V1 + QI_BIN_ABI_V1 + .qicart v2).");
+    let _ = writeln!(out, "use std::sync::Arc;");
+    let _ = writeln!(out, "use qi_host_sdk::{{");
+    let _ = writeln!(out, "    cartridge_v2::{{verify_qicart_v2, QicartManifest, QicartV2, QicartVerifyPolicy, VerifiedQicartV2}},");
+    let _ = writeln!(out, "    BoundFunction, OperationLimits, Program, QiSourceFile, StdAttachmentMode,");
+    let _ = writeln!(out, "}};\n");
+
+    // 1. Collect all referenced named structs & enums in topological order.
+    let mut visited = BTreeSet::new();
+    let mut type_order = Vec::new();
+    if let Some(s) = schema {
+        for f in bridge_functions {
+            for pt in &f.param_types {
+                collect_bridge_named_types(s, pt, &mut visited, &mut type_order);
+            }
+            collect_bridge_named_types(s, &f.return_type, &mut visited, &mut type_order);
+        }
+    }
+
+    let pod_by_name: std::collections::BTreeMap<&str, &BindgenStruct> =
+        pod_structs.iter().map(|s| (s.name.as_str(), s)).collect();
+
+    // 2. Emit typed Rust structs and enums with QI_BIN_ABI_V1 codecs (+ POD codecs if @layout(c)).
+    if let Some(s) = schema {
+        for tid in &type_order {
+            let Ok(decl) = s.declaration(tid) else {
+                continue;
+            };
+            let clean = clean_struct_name(&decl.name);
+            match &decl.kind {
+                RawDeclKind::Struct(fields) => {
+                    let is_pod = pod_by_name.get(clean.as_str()).copied();
+                    if is_pod.is_some() {
+                        let _ = writeln!(out, "#[repr(C)]");
+                        let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq)]");
+                    } else {
+                        let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq)]");
+                    }
+                    let _ = writeln!(out, "pub struct {clean} {{");
+                    let mut field_tys = Vec::new();
+                    for f in fields {
+                        let Some(ft) = bridge_raw_to_type(s, f.ty) else {
+                            continue;
+                        };
+                        let Some(rs_ty) = bridge_rust_type(Some(s), &ft) else {
+                            continue;
+                        };
+                        let fname = sanitize_ident(&f.name);
+                        let _ = writeln!(out, "    pub {fname}: {rs_ty},");
+                        field_tys.push((fname, f.name.clone(), ft));
+                    }
+                    let _ = writeln!(out, "}}\n");
+                    let _ = writeln!(out, "impl {clean} {{");
+                    let _ = writeln!(out, "    pub fn encode_bin(&self, wire_out: &mut Vec<u8>) -> Result<(), String> {{");
+                    let _ = writeln!(out, "        wire_out.push(0x07);");
+                    let _ = writeln!(out, "        wire_out.extend_from_slice(&({}u32).to_le_bytes());", field_tys.len());
+                    for (fname, _, ft) in &field_tys {
+                        let expr = match ft {
+                            Type::Int | Type::Float | Type::Bool | Type::OptionInt => format!("self.{fname}"),
+                            _ => format!("self.{fname}"),
+                        };
+                        emit_bin_encode(&mut out, "        ", Some(s), ft, &expr);
+                    }
+                    let _ = writeln!(out, "        Ok(())");
+                    let _ = writeln!(out, "    }}\n");
+                    let _ = writeln!(out, "    pub fn decode_bin(buf: &[u8], pos: &mut usize) -> Result<Self, String> {{");
+                    let _ = writeln!(out, "        let (named, cnt) = wire_read_struct_hdr(buf, pos)?;");
+                    let _ = writeln!(out, "        if cnt != {} {{ return Err(format!(\"{clean} expected {} fields, got {{cnt}}\")); }}", field_tys.len(), field_tys.len());
+                    for (fname, orig, ft) in &field_tys {
+                        let dec = bin_decode_expr(Some(s), ft);
+                        let _ = writeln!(out, "        if named {{ let _n = wire_read_raw_str(buf, pos)?; if _n != \"{orig}\" {{ return Err(format!(\"unexpected field {{_n}}\")); }} }}");
+                        let _ = writeln!(out, "        let {fname} = {dec};");
+                    }
+                    let _ = writeln!(out, "        Ok(Self {{");
+                    for (fname, _, _) in &field_tys {
+                        let _ = writeln!(out, "            {fname},");
+                    }
+                    let _ = writeln!(out, "        }})");
+                    let _ = writeln!(out, "    }}");
+                    if let Some(ps) = is_pod {
+                        let _ = writeln!(out, "\n    pub const POD_BYTES: usize = {};", ps.size);
+                        let _ = writeln!(out, "    pub fn to_le_bytes(&self) -> [u8; {}] {{", ps.size);
+                        let _ = writeln!(out, "        let mut buf = [0u8; {}];", ps.size);
+                        for f in &ps.fields {
+                            emit_rust_encode_into(&mut out, &format!("self.{}", sanitize_ident(&f.name)), &f.layout, f.offset, "        ");
+                        }
+                        let _ = writeln!(out, "        buf");
+                        let _ = writeln!(out, "    }}");
+                        let _ = writeln!(out, "    pub fn from_le_bytes(buf: &[u8]) -> Result<Self, &'static str> {{");
+                        let _ = writeln!(out, "        if buf.len() != {} {{ return Err(\"POD size mismatch\"); }}", ps.size);
+                        let _ = writeln!(out, "        Ok(Self {{");
+                        for f in &ps.fields {
+                            let fname = sanitize_ident(&f.name);
+                            let dec = rust_decode_expr(&f.layout, "buf", f.offset);
+                            let _ = writeln!(out, "            {fname}: {dec},");
+                        }
+                        let _ = writeln!(out, "        }})");
+                        let _ = writeln!(out, "    }}");
+                    }
+                    let _ = writeln!(out, "}}\n");
+                }
+                RawDeclKind::Enum(variants) => {
+                    let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq)]");
+                    let _ = writeln!(out, "pub enum {clean} {{");
+                    let mut var_specs = Vec::new();
+                    for v in variants {
+                        let vname = sanitize_ident(&v.name);
+                        let mut ptys = Vec::new();
+                        for &p in &v.payloads {
+                            if let Some(ft) = bridge_raw_to_type(s, p) {
+                                if let Some(rt) = bridge_rust_type(Some(s), &ft) {
+                                    ptys.push((ft, rt));
+                                }
+                            }
+                        }
+                        if ptys.is_empty() {
+                            let _ = writeln!(out, "    {vname},");
+                        } else {
+                            let joined: Vec<&str> = ptys.iter().map(|(_, r)| r.as_str()).collect();
+                            let _ = writeln!(out, "    {vname}({}),", joined.join(", "));
+                        }
+                        var_specs.push((vname, v.name.clone(), ptys));
+                    }
+                    let _ = writeln!(out, "}}\n");
+                    let _ = writeln!(out, "impl {clean} {{");
+                    let _ = writeln!(out, "    pub fn encode_bin(&self, wire_out: &mut Vec<u8>) -> Result<(), String> {{");
+                    let _ = writeln!(out, "        wire_out.push(0x09);");
+                    let _ = writeln!(out, "        match self {{");
+                    for (vname, orig, ptys) in &var_specs {
+                        if ptys.is_empty() {
+                            let _ = writeln!(out, "            Self::{vname} => {{ wire_write_raw_str(wire_out, \"{orig}\"); wire_out.extend_from_slice(&0u32.to_le_bytes()); }}");
+                        } else {
+                            let binds: Vec<String> = (0..ptys.len()).map(|i| format!("v{i}")).collect();
+                            let _ = writeln!(out, "            Self::{vname}({}) => {{", binds.join(", "));
+                            let _ = writeln!(out, "                wire_write_raw_str(wire_out, \"{orig}\");");
+                            let _ = writeln!(out, "                wire_out.extend_from_slice(&({}u32).to_le_bytes());", ptys.len());
+                            for (i, (ft, _)) in ptys.iter().enumerate() {
+                                let expr = match ft {
+                                    Type::Int | Type::Float | Type::Bool | Type::OptionInt => format!("*v{i}"),
+                                    _ => format!("v{i}"),
+                                };
+                                emit_bin_encode(&mut out, "                ", Some(s), ft, &expr);
+                            }
+                            let _ = writeln!(out, "            }}");
+                        }
+                    }
+                    let _ = writeln!(out, "        }}");
+                    let _ = writeln!(out, "        Ok(())");
+                    let _ = writeln!(out, "    }}\n");
+                    let _ = writeln!(out, "    pub fn decode_bin(buf: &[u8], pos: &mut usize) -> Result<Self, String> {{");
+                    let _ = writeln!(out, "        let (vname, pcnt) = wire_read_enum_hdr(buf, pos)?;");
+                    let _ = writeln!(out, "        match vname.as_str() {{");
+                    for (vname, orig, ptys) in &var_specs {
+                        let _ = writeln!(out, "            \"{orig}\" => {{");
+                        let _ = writeln!(out, "                if pcnt != {} {{ return Err(\"enum payload arity mismatch\".into()); }}", ptys.len());
+                        if ptys.is_empty() {
+                            let _ = writeln!(out, "                Ok(Self::{vname})");
+                        } else {
+                            for (i, (ft, _)) in ptys.iter().enumerate() {
+                                let dec = bin_decode_expr(Some(s), ft);
+                                let _ = writeln!(out, "                let v{i} = {dec};");
+                            }
+                            let binds: Vec<String> = (0..ptys.len()).map(|i| format!("v{i}")).collect();
+                            let _ = writeln!(out, "                Ok(Self::{vname}({}))", binds.join(", "));
+                        }
+                        let _ = writeln!(out, "            }}");
+                    }
+                    let _ = writeln!(out, "            other => Err(format!(\"unknown {clean} variant `{{other}}`\")),");
+                    let _ = writeln!(out, "        }}");
+                    let _ = writeln!(out, "    }}");
+                    let _ = writeln!(out, "}}\n");
+                }
+                RawDeclKind::Function { .. } => {}
+            }
+        }
+    }
+
+    // 3. Emit the zero-glue host bridge struct + constructors (source / .lybc / .qicart v2) + typed methods.
+    let usable_funcs: Vec<&BridgeFunction> = bridge_functions
+        .iter()
+        .filter(|f| {
+            f.param_types.iter().all(|t| bridge_rust_type(schema, t).is_some())
+                && bridge_rust_type(schema, &f.return_type).is_some()
+        })
+        .collect();
+
+    let _ = writeln!(out, "pub struct {bridge_name} {{");
+    let _ = writeln!(out, "    program: Arc<Program>,");
+    let _ = writeln!(out, "    cartridge: Option<VerifiedQicartV2>,");
+    for f in &usable_funcs {
+        let _ = writeln!(out, "    fn_{}: BoundFunction,", f.ident);
+    }
+    let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(out, "impl {bridge_name} {{");
+    let _ = writeln!(out, "    fn from_program(program: Arc<Program>, cartridge: Option<VerifiedQicartV2>) -> Result<Self, String> {{");
+    for f in &usable_funcs {
+        let _ = writeln!(
+            out,
+            "        let fn_{} = program.bind_any(\"{}\").map_err(|e| e.describe(None))?;",
+            f.ident, f.qi_name
+        );
+    }
+    let _ = writeln!(out, "        Ok(Self {{ program, cartridge, {} }})",
+        usable_funcs.iter().map(|f| format!("fn_{}", f.ident)).collect::<Vec<_>>().join(", ")
+    );
+    let _ = writeln!(out, "    }}\n");
+    let _ = writeln!(out, "    pub fn from_source(source: &str) -> Result<Self, String> {{");
+    let _ = writeln!(out, "        let prog = Program::compile_with_std(&[QiSourceFile {{ name: \"src/main.qi\".into(), text: source.to_owned() }}], StdAttachmentMode::Auto).map_err(|e| e.describe(None))?;");
+    let _ = writeln!(out, "        Self::from_program(Arc::new(prog), None)");
+    let _ = writeln!(out, "    }}\n");
+    let _ = writeln!(out, "    pub fn from_artifact_bytes(bytes: &[u8]) -> Result<Self, String> {{");
+    let _ = writeln!(out, "        let prog = Program::from_artifact_bytes(bytes).map_err(|e| e.describe(None))?;");
+    let _ = writeln!(out, "        Self::from_program(Arc::new(prog), None)");
+    let _ = writeln!(out, "    }}\n");
+    let _ = writeln!(out, "    /// Verifies an Ed25519-signed `.qicart` v2 cartridge (signature, key trust/revocation,");
+    let _ = writeln!(out, "    /// anti-rollback `version_seq`, and least-privilege `permissions`) and clamps all calls");
+    let _ = writeln!(out, "    /// to the stricter of host vs. cartridge instruction/timeout budgets.");
+    let _ = writeln!(out, "    pub fn from_qicart_v2(cart: &QicartV2, policy: &QicartVerifyPolicy) -> Result<Self, String> {{");
+    let _ = writeln!(out, "        let verified = verify_qicart_v2(cart, policy)?;");
+    let _ = writeln!(out, "        let prog = verified.load_program().map_err(|e| e.describe(None))?;");
+    let _ = writeln!(out, "        Self::from_program(Arc::new(prog), Some(verified))");
+    let _ = writeln!(out, "    }}\n");
+    let _ = writeln!(out, "    pub fn from_qicart_v2_file(path: &std::path::Path, policy: &QicartVerifyPolicy) -> Result<Self, String> {{");
+    let _ = writeln!(out, "        let raw = std::fs::read_to_string(path).map_err(|e| format!(\"failed to read `{{}}`: {{e}}\", path.display()))?;");
+    let _ = writeln!(out, "        let cart: QicartV2 = serde_json::from_str(&raw).map_err(|e| format!(\"invalid .qicart v2 JSON: {{e}}\"))?;");
+    let _ = writeln!(out, "        Self::from_qicart_v2(&cart, policy)");
+    let _ = writeln!(out, "    }}\n");
+    let _ = writeln!(out, "    pub fn cartridge_manifest(&self) -> Option<&QicartManifest> {{");
+    let _ = writeln!(out, "        self.cartridge.as_ref().map(|v| &v.manifest)");
+    let _ = writeln!(out, "    }}\n");
+    let _ = writeln!(out, "    fn effective_limits(&self, host: &OperationLimits) -> OperationLimits {{");
+    let _ = writeln!(out, "        match &self.cartridge {{");
+    let _ = writeln!(out, "            Some(v) => v.clamp_limits(host.clone()),");
+    let _ = writeln!(out, "            None => host.clone(),");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}\n");
+
+    for f in &usable_funcs {
+        let ret_rs = bridge_rust_type(schema, &f.return_type).unwrap();
+        let params_sig: Vec<String> = f
+            .param_types
+            .iter()
+            .enumerate()
+            .map(|(idx, pt)| {
+                let rs = bridge_rust_type(schema, pt).unwrap();
+                let arg_ty = match pt {
+                    Type::Int | Type::Float | Type::Bool | Type::Unit | Type::OptionInt => rs,
+                    Type::String => "&str".to_owned(),
+                    _ => format!("&{rs}"),
+                };
+                format!("{}: {arg_ty}", f.param_names[idx])
+            })
+            .collect();
+        let param_list = if params_sig.is_empty() {
+            "&self, limits: &OperationLimits".to_owned()
+        } else {
+            format!("&self, {}, limits: &OperationLimits", params_sig.join(", "))
+        };
+
+        if let Some(ref pl) = f.pod_layout {
+            let _ = writeln!(
+                out,
+                "    /// Zero-copy `QI_JIN_POD_ABI_V1` call ({}B in -> {}B out).",
+                pl.in_bytes, pl.out_bytes
+            );
+            let _ = writeln!(out, "    pub fn {}({param_list}) -> Result<{ret_rs}, String> {{", f.ident);
+            let _ = writeln!(out, "        let lim = self.effective_limits(limits);");
+            let _ = writeln!(out, "        let mut buf = [0u8; {}];", pl.in_bytes);
+            for (idx, (off, layout)) in pl.params.iter().enumerate() {
+                emit_rust_encode_into(&mut out, &f.param_names[idx], layout, *off, "        ");
+            }
+            let _ = writeln!(out, "        let mut out_buf = [0u8; {}];", pl.out_bytes);
+            let _ = writeln!(out, "        let _m = self.program.invoke_pod(&self.fn_{}, &buf, &mut out_buf, &lim).map_err(|e| e.describe(None))?;", f.ident);
+            let dec = rust_decode_expr(&pl.ret, "out_buf", 0);
+            let _ = writeln!(out, "        (|| -> Result<{ret_rs}, &'static str> {{ Ok({dec}) }})().map_err(str::to_owned)");
+            let _ = writeln!(out, "    }}\n");
+        } else {
+            let _ = writeln!(out, "    /// Zero-JSON `QI_BIN_ABI_V1` typed call.");
+            let _ = writeln!(out, "    pub fn {}({param_list}) -> Result<{ret_rs}, String> {{", f.ident);
+            let _ = writeln!(out, "        let lim = self.effective_limits(limits);");
+            let _ = writeln!(out, "        let mut wire_buf = Vec::with_capacity(64);");
+            let _ = writeln!(out, "        wire_buf.push(1u8); // QI_BIN_VERSION");
+            let _ = writeln!(out, "        wire_buf.extend_from_slice(&({}u32).to_le_bytes());", f.param_types.len());
+            let _ = writeln!(out, "        let wire_out = &mut wire_buf;");
+            for (idx, pt) in f.param_types.iter().enumerate() {
+                emit_bin_encode(&mut out, "        ", schema, pt, &f.param_names[idx]);
+            }
+            let _ = writeln!(out, "        let resp = self.program.invoke_bin(&self.fn_{}, &wire_buf, &lim).map_err(|e| e.describe(None))?;", f.ident);
+            let _ = writeln!(out, "        let buf = resp.value.as_slice();");
+            let _ = writeln!(out, "        if buf.len() < 2 || buf[0] != 1 {{ return Err(\"invalid QI_BIN_ABI_V1 response\".into()); }}");
+            let _ = writeln!(out, "        if buf[1] != 0 {{ return Err(format!(\"Qi call failed with wire status {{}}\", buf[1])); }}");
+            let _ = writeln!(out, "        let mut pos_val = 2usize;");
+            let _ = writeln!(out, "        let pos = &mut pos_val;");
+            let dec = bin_decode_expr(schema, &f.return_type);
+            let _ = writeln!(out, "        Ok({dec})");
+            let _ = writeln!(out, "    }}\n");
+        }
+    }
+    let _ = writeln!(out, "}}\n");
+
+    // 4. Emit compact zero-unsafe QI_BIN_ABI_V1 primitive reader/writer helpers.
+    out.push_str(
+r#"fn wire_write_raw_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+fn wire_write_str(out: &mut Vec<u8>, s: &str) {
+    out.push(0x05);
+    wire_write_raw_str(out, s);
+}
+fn wire_read_u8(buf: &[u8], pos: &mut usize) -> Result<u8, String> {
+    let b = *buf.get(*pos).ok_or_else(|| "unexpected EOF".to_owned())?;
+    *pos += 1;
+    Ok(b)
+}
+fn wire_read_u32(buf: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let s = buf.get(*pos..*pos + 4).ok_or_else(|| "unexpected EOF u32".to_owned())?;
+    *pos += 4;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+fn wire_read_raw_str(buf: &[u8], pos: &mut usize) -> Result<String, String> {
+    let n = wire_read_u32(buf, pos)? as usize;
+    let s = buf.get(*pos..*pos + n).ok_or_else(|| "unexpected EOF str".to_owned())?;
+    *pos += n;
+    std::str::from_utf8(s).map(ToOwned::to_owned).map_err(|_| "invalid utf-8".to_owned())
+}
+fn wire_read_unit(buf: &[u8], pos: &mut usize) -> Result<(), String> {
+    if wire_read_u8(buf, pos)? != 0x00 { return Err("expected Unit tag".into()); }
+    Ok(())
+}
+fn wire_read_bool(buf: &[u8], pos: &mut usize) -> Result<bool, String> {
+    match wire_read_u8(buf, pos)? {
+        0x01 => Ok(false),
+        0x02 => Ok(true),
+        _ => Err("expected Bool tag".into()),
+    }
+}
+fn wire_read_int(buf: &[u8], pos: &mut usize) -> Result<i64, String> {
+    if wire_read_u8(buf, pos)? != 0x03 { return Err("expected Int tag".into()); }
+    let s = buf.get(*pos..*pos + 8).ok_or_else(|| "unexpected EOF i64".to_owned())?;
+    *pos += 8;
+    Ok(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+fn wire_read_float(buf: &[u8], pos: &mut usize) -> Result<f64, String> {
+    if wire_read_u8(buf, pos)? != 0x04 { return Err("expected Float tag".into()); }
+    let s = buf.get(*pos..*pos + 8).ok_or_else(|| "unexpected EOF f64".to_owned())?;
+    *pos += 8;
+    let v = f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+    if !v.is_finite() { return Err("non-finite Float".into()); }
+    Ok(v)
+}
+fn wire_read_string(buf: &[u8], pos: &mut usize) -> Result<String, String> {
+    if wire_read_u8(buf, pos)? != 0x05 { return Err("expected String tag".into()); }
+    wire_read_raw_str(buf, pos)
+}
+fn wire_read_list_len(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
+    if wire_read_u8(buf, pos)? != 0x06 { return Err("expected List tag".into()); }
+    Ok(wire_read_u32(buf, pos)? as usize)
+}
+fn wire_read_struct_hdr(buf: &[u8], pos: &mut usize) -> Result<(bool, usize), String> {
+    let tag = wire_read_u8(buf, pos)?;
+    let named = match tag {
+        0x07 => false,
+        0x08 => true,
+        _ => return Err(format!("expected Struct tag 0x07/0x08, got 0x{tag:02x}")),
+    };
+    Ok((named, wire_read_u32(buf, pos)? as usize))
+}
+fn wire_read_enum_hdr(buf: &[u8], pos: &mut usize) -> Result<(String, usize), String> {
+    if wire_read_u8(buf, pos)? != 0x09 { return Err("expected Enum tag".into()); }
+    let name = wire_read_raw_str(buf, pos)?;
+    let cnt = wire_read_u32(buf, pos)? as usize;
+    Ok((name, cnt))
+}
+fn wire_read_option_int(buf: &[u8], pos: &mut usize) -> Result<Option<i64>, String> {
+    match wire_read_u8(buf, pos)? {
+        0x0B => Ok(None),
+        0x0C => Ok(Some(wire_read_int(buf, pos)?)),
+        _ => Err("expected OptionInt tag".into()),
+    }
+}
+fn wire_read_result_int(buf: &[u8], pos: &mut usize) -> Result<Result<i64, String>, String> {
+    let (v, c) = wire_read_enum_hdr(buf, pos)?;
+    if c != 1 { return Err("expected 1 payload for ResultInt".into()); }
+    match v.as_str() {
+        "Ok" => Ok(Ok(wire_read_int(buf, pos)?)),
+        "Err" => Ok(Err(wire_read_string(buf, pos)?)),
+        _ => Err(format!("unknown ResultInt variant `{v}`")),
+    }
+}
+"#,
+    );
+    out
+}
+
+// ============================================================================
+// v2.0-M1: Pure-Jin In-Process W^X JIT / VM Bridge (`--lang jin-bridge`)
+// Directly replaces hand-written `call_i64_2/3/4` boilerplate in Jin hosts!
+// ============================================================================
+
+fn generate_jin_inproc_bridge(
+    source_name: &str,
+    prefix: &str,
+    structs: &[BindgenStruct],
+    functions: &[BindgenFunction],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "module qi_bridge.{prefix} version 1\n");
+    let _ = writeln!(
+        out,
+        "# Auto-generated by `qi bindgen --lang jin-bridge` (v{}) — DO NOT EDIT.",
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(out, "# Source: {source_name}");
+    let _ = writeln!(out, "# Zero-glue pure-Jin in-process W^X x86-64 JIT + portable ARM64 VM bridge.\n");
+    let _ = writeln!(out, "import vm from \"jin_qi_vm_kernel.lyi\"");
+    let _ = writeln!(out, "import jit from \"jin_qi_jit_x64.lyi\"");
+    let _ = writeln!(out, "import fm from \"file_mmap.lyi\"\n");
+
+    let _ = writeln!(out, "export func load_lybc_file(path: Bytes) -> Buffer");
+    let _ = writeln!(out, "    var mm: Buffer = fm.mmap_open_ro(path)");
+    let _ = writeln!(out, "    if not fm.mmap_ok(mm) then");
+    let _ = writeln!(out, "        return buffer_new(16)");
+    let _ = writeln!(out, "    end");
+    let _ = writeln!(out, "    var sz: Int = fm.mmap_size(mm)");
+    let _ = writeln!(out, "    if sz <= 0 or sz > 16777216 then");
+    let _ = writeln!(out, "        var _c0: Int = fm.mmap_close(mm)");
+    let _ = writeln!(out, "        return buffer_new(16)");
+    let _ = writeln!(out, "    end");
+    let _ = writeln!(out, "    var raw: Buffer = buffer_new(sz)");
+    let _ = writeln!(out, "    var _rd: Int = fm.mmap_read_into(mm, 0, raw, 0, sz)");
+    let _ = writeln!(out, "    var _c1: Int = fm.mmap_close(mm)");
+    let _ = writeln!(out, "    return vm.lybc_load_bytes(raw, sz)");
+    let _ = writeln!(out, "end\n");
+
+    for st in structs {
+        let low = st.name.to_ascii_lowercase();
+        let _ = writeln!(out, "# @layout(c) struct `{}` ({} bytes, align {})", st.name, st.size, st.align);
+        let _ = writeln!(out, "export func {low}_bytes() -> Int");
+        let _ = writeln!(out, "    return {}", st.size);
+        let _ = writeln!(out, "end");
+        for f in &st.fields {
+            let fn_f = sanitize_ident(&f.name);
+            let _ = writeln!(out, "export func {low}_off_{fn_f}() -> Int");
+            let _ = writeln!(out, "    return {}", f.offset);
+            let _ = writeln!(out, "end");
+            match &f.layout {
+                PodLayout::Int => {
+                    let _ = writeln!(out, "export func {low}_get_{fn_f}(buf: Buffer, base: Int) -> Int");
+                    let _ = writeln!(out, "    return load_int(buf, base + {})", f.offset);
+                    let _ = writeln!(out, "end");
+                    let _ = writeln!(out, "export func {low}_set_{fn_f}(buf: Buffer, base: Int, v: Int) -> Unit");
+                    let _ = writeln!(out, "    store_int(buf, base + {}, v)", f.offset);
+                    let _ = writeln!(out, "end");
+                }
+                PodLayout::Bool => {
+                    let _ = writeln!(out, "export func {low}_get_{fn_f}(buf: Buffer, base: Int) -> Int");
+                    let _ = writeln!(out, "    return to_int(buffer_get(buf, base + {}))", f.offset);
+                    let _ = writeln!(out, "end");
+                    let _ = writeln!(out, "export func {low}_set_{fn_f}(buf: Buffer, base: Int, v: Int) -> Unit");
+                    let _ = writeln!(out, "    buffer_set(buf, base + {}, to_byte(bit_and(v, 1)))", f.offset);
+                    let _ = writeln!(out, "end");
+                }
+                _ => {}
+            }
+        }
+        let _ = writeln!(out);
+    }
+
+    for func in functions {
+        let name = &func.ident;
+        let _ = writeln!(
+            out,
+            "# Typed Jin wrapper for Qi `{}` ({}B in -> {}B out)",
+            func.qi_name, func.layout.in_bytes, func.layout.out_bytes
+        );
+        let _ = writeln!(out, "export func find_{name}(prog: Buffer) -> Int");
+        let _ = writeln!(out, "    return vm.lybc_find_function(prog, \"{}\")", func.qi_name);
+        let _ = writeln!(out, "end");
+        let _ = writeln!(out, "export func jit_{name}(prog: Buffer) -> Buffer");
+        let _ = writeln!(out, "    var fid: Int = find_{name}(prog)");
+        let _ = writeln!(out, "    if fid < 0 then");
+        let _ = writeln!(out, "        return buffer_new(16)");
+        let _ = writeln!(out, "    end");
+        let _ = writeln!(out, "    return jit.jit_compile_lybc_fn(prog, fid)");
+        let _ = writeln!(out, "end");
+        let _ = writeln!(
+            out,
+            "export func call_{name}_pod(prog: Buffer, jh: Buffer, ws: Buffer, fid: Int, in_buf: Buffer, out_buf: Buffer, max_inst: Int) -> Int"
+        );
+        let _ = writeln!(out, "    if jit.jit_ok(jh) then");
+        let _ = writeln!(
+            out,
+            "        return jit.jit_exec_pod_batch(jh, 1, in_buf, {}, out_buf, {}, max_inst, 0)",
+            func.layout.in_bytes, func.layout.out_bytes
+        );
+        let _ = writeln!(out, "    end");
+        let _ = writeln!(out, "    var wb: Buffer = buffer_new(8)");
+        let _ = writeln!(out, "    var cb: Buffer = buffer_new(8)");
+        let _ = writeln!(
+            out,
+            "    return vm.lybc_exec_pod(prog, ws, fid, in_buf, 0, {}, out_buf, 0, {}, wb, max_inst, 0, cb)",
+            func.layout.in_bytes, func.layout.out_bytes
+        );
+        let _ = writeln!(out, "end");
+
+        // If all parameters and return value are scalar `Int`, also emit a direct ergonomic scalar wrapper!
+        let all_int = func.layout.params.iter().all(|(_, l)| matches!(l, PodLayout::Int))
+            && matches!(func.layout.ret, PodLayout::Int);
+        if all_int {
+            let p_args: Vec<String> = func
+                .param_names
+                .iter()
+                .map(|p| format!("{p}: Int"))
+                .collect();
+            let extra = if p_args.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", p_args.join(", "))
+            };
+            let _ = writeln!(
+                out,
+                "export func call_{name}(prog: Buffer, jh: Buffer, ws: Buffer, fid: Int{extra}, max_inst: Int) -> Int"
+            );
+            let _ = writeln!(out, "    var inb: Buffer = buffer_new({})", func.layout.in_bytes.max(8));
+            let _ = writeln!(out, "    var outb: Buffer = buffer_new(8)");
+            for (idx, (off, _)) in func.layout.params.iter().enumerate() {
+                let _ = writeln!(out, "    store_int(inb, {off}, {})", func.param_names[idx]);
+            }
+            let _ = writeln!(out, "    var rc: Int = call_{name}_pod(prog, jh, ws, fid, inb, outb, max_inst)");
+            let _ = writeln!(out, "    if rc != 0 then");
+            let _ = writeln!(out, "        return -900000 - rc");
+            let _ = writeln!(out, "    end");
+            let _ = writeln!(out, "    return load_int(outb, 0)");
+            let _ = writeln!(out, "end");
+        }
+        let _ = writeln!(out);
+    }
+
     out
 }

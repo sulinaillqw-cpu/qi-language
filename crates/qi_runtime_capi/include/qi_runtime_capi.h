@@ -741,6 +741,56 @@ int32_t qi_runtime_jin_invoke_bound_pod_v1(
 );
 int32_t qi_runtime_jin_free_symbol(int64_t sym_handle);
 
+/* ── v2.0-M1: Unified `.qicart` v2 Signed Cartridges & Embeddable AI-to-Qi Closed-Loop C ABI ── */
+
+/**
+ * Compiles (or takes `artifact_hex`) and Ed25519-signs a unified `.qicart` v2 cartridge envelope,
+ * optionally writing it to `out_path`. Release returned `QiByteBuffer` via `qi_runtime_buffer_free`.
+ */
+QiByteBuffer qi_runtime_pack_qicart_v2_json(
+    const uint8_t *req_json_ptr,
+    size_t req_json_len
+);
+
+/**
+ * Verifies a `.qicart` v2 cartridge (inline JSON or disk `path`) against trusted Ed25519 keys,
+ * revocation list, anti-rollback `min_version_seq`, and least-privilege `allowed_permissions`.
+ * Release returned `QiByteBuffer` via `qi_runtime_buffer_free`.
+ */
+QiByteBuffer qi_runtime_verify_qicart_v2_json(
+    const uint8_t *req_json_ptr,
+    size_t req_json_len
+);
+
+/**
+ * Verifies and loads a `.qicart` v2 file directly from disk into a live `program_handle`
+ * ready for `qi_runtime_bind_function` + `qi_runtime_invoke_pod` / `qi_runtime_invoke_bin`.
+ * Release returned `QiByteBuffer` via `qi_runtime_buffer_free` and positive handle via `qi_runtime_program_free`.
+ */
+QiByteBuffer qi_runtime_load_qicart_v2_file(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    const uint8_t *policy_json_ptr,
+    size_t policy_json_len,
+    int64_t *program_handle_out
+);
+
+/**
+ * Returns Qi's official always-synced AI coding-agent spec card (`llms.txt`) as UTF-8 JSON.
+ * Release returned `QiByteBuffer` via `qi_runtime_buffer_free`.
+ */
+QiByteBuffer qi_runtime_agent_spec_card(void);
+
+/**
+ * Runs Qi's official embeddable AI-to-Qi closed loop: deterministic LLM reflex auto-heal
+ * + bounded Shadow dry-run (with optional baseline diff) + optional Ed25519 `.qicart` v2 seal.
+ * Release returned `QiByteBuffer` via `qi_runtime_buffer_free`.
+ */
+QiByteBuffer qi_runtime_agent_heal_and_pack_json(
+    const uint8_t *req_json_ptr,
+    size_t req_json_len
+);
+
 #ifdef __cplusplus
 }
 #endif
