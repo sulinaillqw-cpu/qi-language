@@ -15,20 +15,24 @@ use lyi_diagnostics::Span;
 
 use crate::memory::ExecutableBuffer;
 use crate::x86_64::{
-    compute_basic_blocks, compute_stack_depths, find_eligible_functions, JitContext,
-    CANCEL_STRIDE, FAULT_ASSERT_FAILED, FAULT_CALL_DEPTH, FAULT_DIV_ZERO, FAULT_FLOAT_DIV_ZERO,
-    FAULT_FLOAT_NON_FINITE, FAULT_FLOAT_OUT_OF_RANGE, FAULT_INT_OVERFLOW,
-    FAULT_LIMIT_INSTRUCTIONS, FAULT_NONE, FAULT_SHIFT_RANGE, OFF_CALL_DEPTH, OFF_ENTRY_RSP,
-    OFF_FAULT_CODE, OFF_FAULT_FN, OFF_FAULT_OP_KIND, OFF_FAULT_PC, OFF_HOST_CALL_FN,
-    OFF_INSTRUCTIONS, OFF_INTERRUPT_FN, OFF_MAX_CALL_DEPTH, OFF_MAX_INSTRUCTIONS,
+    align_up, compute_basic_blocks, compute_stack_depths, find_eligible_functions,
+    find_pod_eligible_functions, resolve_pod_schema_struct, resolve_pod_type, JitContext,
+    JitPodType, PodEntryMeta, PodJitInputError, CANCEL_STRIDE, FAULT_ASSERT_FAILED,
+    FAULT_CALL_DEPTH, FAULT_DIV_ZERO, FAULT_FLOAT_DIV_ZERO, FAULT_FLOAT_NON_FINITE,
+    FAULT_FLOAT_OUT_OF_RANGE, FAULT_INT_OVERFLOW, FAULT_LIMIT_INSTRUCTIONS, FAULT_NONE,
+    FAULT_SHIFT_RANGE, MAX_POD_STACK_ARENA_BYTES, OFF_CALL_DEPTH, OFF_ENTRY_RSP, OFF_FAULT_CODE,
+    OFF_FAULT_FN, OFF_FAULT_OP_KIND, OFF_FAULT_PC, OFF_HOST_CALL_FN, OFF_INSTRUCTIONS,
+    OFF_INTERRUPT_FN, OFF_MAX_CALL_DEPTH, OFF_MAX_INSTRUCTIONS, OFF_POD_IN_PTR, OFF_POD_OUT_PTR,
     OFF_RETURN_VALUE, OFF_TRAP_TARGET, OP_ADD, OP_DIV, OP_MUL, OP_NEG, OP_SHL, OP_SHR, OP_SUB,
 };
 
-/// A compiled native AArch64 module containing all JIT-eligible functions in a
-/// single 64-byte-aligned W^X executable memory region.
+/// A compiled native AArch64 module containing all JIT-eligible scalar and
+/// `@repr(c)` / `@layout(c)` Frame functions in a single 64-byte-aligned W^X
+/// executable memory region.
 pub struct CompiledAArch64Module {
     buffer: ExecutableBuffer,
     entries: HashMap<u32, usize>,
+    pod_entries: HashMap<u32, PodEntryMeta>,
     spans: HashMap<u32, Vec<Span>>,
     return_types: HashMap<u32, Type>,
     param_types: HashMap<u32, Vec<Type>>,
@@ -45,6 +49,10 @@ impl CompiledAArch64Module {
 
     pub fn has_function(&self, id: FunctionId) -> bool {
         self.entries.contains_key(&id.raw())
+    }
+
+    pub fn has_pod_function(&self, id: FunctionId) -> bool {
+        self.pod_entries.contains_key(&id.raw())
     }
 
     pub fn param_types(&self, id: FunctionId) -> Option<&[Type]> {
@@ -71,9 +79,72 @@ impl CompiledAArch64Module {
         }
     }
 
+    #[cfg(all(target_arch = "aarch64", unix))]
+    pub fn invoke_pod(
+        &self,
+        id: FunctionId,
+        ctx: &mut JitContext,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+    ) -> Result<(u64, usize), PodJitInputError> {
+        let meta = &self.pod_entries[&id.raw()];
+        if in_bytes.len() != meta.in_bytes {
+            return Err(PodJitInputError::SizeMismatch {
+                direction: "input",
+                expected: meta.in_bytes,
+                actual: in_bytes.len(),
+            });
+        }
+        if out_buf.len() < meta.out_bytes {
+            return Err(PodJitInputError::SizeMismatch {
+                direction: "output",
+                expected: meta.out_bytes,
+                actual: out_buf.len(),
+            });
+        }
+        for &off in &meta.float_offsets {
+            let bits = u64::from_le_bytes(in_bytes[off..off + 8].try_into().unwrap());
+            if !f64::from_bits(bits).is_finite() {
+                return Err(PodJitInputError::NonFiniteFloat { offset: off });
+            }
+        }
+        for &off in &meta.bool_offsets {
+            let b = in_bytes[off];
+            if b > 1 {
+                return Err(PodJitInputError::InvalidBool {
+                    offset: off,
+                    byte: b,
+                });
+            }
+        }
+        if meta.out_bytes > 0 {
+            out_buf[..meta.out_bytes].fill(0);
+        }
+        // SAFETY: `meta.entry_offset` points to a verified AAPCS64 POD trampoline inside
+        // `self.buffer` (RX pages), and `in_bytes`/`out_buf` sizes were just verified.
+        let fault = unsafe {
+            let entry_ptr = self.buffer.as_ptr().add(meta.entry_offset);
+            let func: extern "C" fn(*mut JitContext, *const u8, *mut u8) -> u64 =
+                std::mem::transmute(entry_ptr);
+            func(ctx as *mut JitContext, in_bytes.as_ptr(), out_buf.as_mut_ptr())
+        };
+        Ok((fault, meta.out_bytes))
+    }
+
     #[cfg(not(all(target_arch = "aarch64", unix)))]
     pub fn invoke(&self, _id: FunctionId, _ctx: &mut JitContext, _args: &[i64]) -> u64 {
         crate::x86_64::FAULT_CANCELLED
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", unix)))]
+    pub fn invoke_pod(
+        &self,
+        _id: FunctionId,
+        _ctx: &mut JitContext,
+        _in_bytes: &[u8],
+        _out_buf: &mut [u8],
+    ) -> Result<(u64, usize), PodJitInputError> {
+        Ok((crate::x86_64::FAULT_CANCELLED, 0))
     }
 }
 
@@ -269,6 +340,93 @@ impl ArmAsm {
         } else {
             self.add_imm(X15, base, uoff as u64);
             self.emit(0xF900_0000 | (X15 << 5) | (rt & 31));
+        }
+    }
+
+    // General unsigned-offset 64-bit load/store (handles non-8B-aligned offsets safely).
+    fn ldr_mem64(&mut self, rt: u32, base: u32, uoff: u32) {
+        if uoff % 8 == 0 && (uoff / 8) <= 4095 {
+            self.ldr_uoff(rt, base, uoff);
+        } else if uoff <= 255 {
+            self.emit(0xF840_0000 | ((uoff & 0x1FF) << 12) | ((base & 31) << 5) | (rt & 31));
+        } else {
+            self.add_imm(X15, base, uoff as u64);
+            self.emit(0xF940_0000 | (X15 << 5) | (rt & 31));
+        }
+    }
+
+    fn str_mem64(&mut self, rt: u32, base: u32, uoff: u32) {
+        if uoff % 8 == 0 && (uoff / 8) <= 4095 {
+            self.str_uoff(rt, base, uoff);
+        } else if uoff <= 255 {
+            self.emit(0xF800_0000 | ((uoff & 0x1FF) << 12) | ((base & 31) << 5) | (rt & 31));
+        } else {
+            self.add_imm(X15, base, uoff as u64);
+            self.emit(0xF900_0000 | (X15 << 5) | (rt & 31));
+        }
+    }
+
+    // Unsigned-offset zero-extending 8-bit load: `ldrb wt, [base, #uoff]` (zeroes upper 56 bits of xt).
+    fn ldrb_uoff(&mut self, rt: u32, base: u32, uoff: u32) {
+        if uoff <= 4095 {
+            self.emit(0x3940_0000 | (uoff << 10) | ((base & 31) << 5) | (rt & 31));
+        } else {
+            self.add_imm(X15, base, uoff as u64);
+            self.emit(0x3940_0000 | (X15 << 5) | (rt & 31));
+        }
+    }
+
+    // Unsigned-offset 8-bit store: `strb wt, [base, #uoff]`.
+    fn strb_uoff(&mut self, rt: u32, base: u32, uoff: u32) {
+        if uoff <= 4095 {
+            self.emit(0x3900_0000 | (uoff << 10) | ((base & 31) << 5) | (rt & 31));
+        } else {
+            self.add_imm(X15, base, uoff as u64);
+            self.emit(0x3900_0000 | (X15 << 5) | (rt & 31));
+        }
+    }
+
+    fn lea_fp(&mut self, rd: u32, disp: i32) {
+        if disp < 0 {
+            self.sub_imm(rd, X29, (-disp) as u64);
+        } else {
+            self.add_imm(rd, X29, disp as u64);
+        }
+    }
+
+    /// Copies `bytes` from `[src_reg + src_off]` to `[dst_reg + dst_off]`.
+    /// Clobbers `X14` and `X15` only.
+    fn emit_memcpy_const(
+        &mut self,
+        dst_reg: u32,
+        dst_off: u32,
+        src_reg: u32,
+        src_off: u32,
+        bytes: usize,
+    ) {
+        let mut off = 0usize;
+        while off + 8 <= bytes {
+            self.ldr_mem64(X14, src_reg, src_off + off as u32);
+            self.str_mem64(X14, dst_reg, dst_off + off as u32);
+            off += 8;
+        }
+        while off < bytes {
+            self.ldrb_uoff(X14, src_reg, src_off + off as u32);
+            self.strb_uoff(X14, dst_reg, dst_off + off as u32);
+            off += 1;
+        }
+    }
+
+    /// Zero-fills `bytes` at `[dst_reg + dst_off]`. Clobbers `X15` only.
+    fn emit_memzero_const(&mut self, dst_reg: u32, dst_off: u32, bytes: usize) {
+        let mut off = 0usize;
+        while off + 8 <= bytes {
+            self.str_mem64(XZR, dst_reg, dst_off + off as u32);
+            off += 8;
+        }
+        while off < bytes {
+            self.strb_uoff(XZR, dst_reg, dst_off + off as u32);
+            off += 1;
         }
     }
 
@@ -591,11 +749,162 @@ pub fn emit_aarch64_bytes(
     emit_aarch64_bytes_for_set(program, &eligible)
 }
 
-/// Compiles all JIT-eligible functions in `program` into an AArch64 W^X executable buffer.
+/// Emits pure AArch64 machine code bytes for both scalar and unboxed `@repr(c)` /
+/// `@layout(c)` Frame functions without mapping executable memory (directly testable
+/// on x86-64 hosts to verify instruction encoding, alignment, and POD layout metadata).
+#[allow(clippy::type_complexity)]
+pub(crate) fn emit_aarch64_module_bytes(
+    program: &BytecodeProgram,
+) -> Result<
+    Option<(
+        Vec<u8>,
+        HashMap<u32, usize>,
+        HashMap<u32, PodEntryMeta>,
+        HashMap<u32, Vec<Span>>,
+        HashMap<u32, Type>,
+        HashMap<u32, Vec<Type>>,
+    )>,
+    &'static str,
+> {
+    let scalar_eligible = find_eligible_functions(program);
+    let pod_eligible = find_pod_eligible_functions(program, &scalar_eligible);
+    if scalar_eligible.is_empty() && pod_eligible.is_empty() {
+        return Ok(None);
+    }
+    let sigs = program.signatures().ok_or("missing function signatures")?;
+    let schema = program.schema();
+
+    let mut all_eligible: HashSet<u32> = scalar_eligible.clone();
+    all_eligible.extend(pod_eligible.iter().copied());
+
+    let mut asm = ArmAsm::new();
+    let mut fn_body_words: HashMap<u32, usize> = HashMap::new();
+    let mut pending_calls: Vec<(usize, u32)> = Vec::new();
+    let mut spans: HashMap<u32, Vec<Span>> = HashMap::new();
+    let mut return_types: HashMap<u32, Type> = HashMap::new();
+    let mut param_types: HashMap<u32, Vec<Type>> = HashMap::new();
+    let mut compiled_bodies: HashSet<u32> = HashSet::new();
+
+    for (idx, f) in program.functions.iter().enumerate() {
+        let fid = idx as u32;
+        let is_scalar = scalar_eligible.contains(&fid);
+        let is_pod = pod_eligible.contains(&fid);
+        if !is_scalar && !is_pod {
+            continue;
+        }
+        let sig = &sigs[idx];
+        let snap_words = asm.words.len();
+        let snap_calls = pending_calls.len();
+        asm.align64();
+        let fn_start = asm.word_pos();
+        match compile_function(program, &all_eligible, fid, f, &mut asm, &mut pending_calls) {
+            Ok(()) => {
+                fn_body_words.insert(fid, fn_start);
+                spans.insert(fid, f.instructions.iter().map(Instruction::span).collect());
+                return_types.insert(fid, sig.return_type.clone());
+                param_types.insert(fid, sig.parameter_types.clone());
+                compiled_bodies.insert(fid);
+            }
+            Err(err) => {
+                if is_scalar {
+                    return Err(err);
+                }
+                asm.words.truncate(snap_words);
+                pending_calls.truncate(snap_calls);
+            }
+        }
+    }
+
+    if compiled_bodies.is_empty() {
+        return Ok(None);
+    }
+
+    let mut entries: HashMap<u32, usize> = HashMap::new();
+    for (idx, f) in program.functions.iter().enumerate() {
+        let fid = idx as u32;
+        if !scalar_eligible.contains(&fid) || !compiled_bodies.contains(&fid) {
+            continue;
+        }
+        asm.align64();
+        entries.insert(fid, asm.byte_pos());
+        emit_trampoline(&mut asm, f.arity, fid, &mut pending_calls)?;
+    }
+
+    let mut pod_entries: HashMap<u32, PodEntryMeta> = HashMap::new();
+    for (idx, _f) in program.functions.iter().enumerate() {
+        let fid = idx as u32;
+        if !pod_eligible.contains(&fid) || !compiled_bodies.contains(&fid) {
+            continue;
+        }
+        let sig = &sigs[idx];
+        let mut param_layouts: Vec<(usize, JitPodType)> =
+            Vec::with_capacity(sig.parameter_types.len());
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+        let mut float_offsets = Vec::new();
+        let mut bool_offsets = Vec::new();
+        let mut ok = true;
+        for pt in &sig.parameter_types {
+            let Some(pl) = resolve_pod_type(schema, pt, 0) else {
+                ok = false;
+                break;
+            };
+            let pa = pl.align();
+            max_align = max_align.max(pa);
+            offset = align_up(offset, pa);
+            pl.collect_checks(offset, &mut float_offsets, &mut bool_offsets);
+            let psize = pl.size();
+            param_layouts.push((offset, pl));
+            offset += psize;
+        }
+        let in_bytes = align_up(offset, max_align);
+        let Some(ret_layout) = resolve_pod_type(schema, &sig.return_type, 0) else {
+            continue;
+        };
+        if !ok {
+            continue;
+        }
+        let out_bytes = ret_layout.size();
+
+        asm.align64();
+        let entry_offset = asm.byte_pos();
+        emit_pod_trampoline(&mut asm, &param_layouts, &ret_layout, fid, &mut pending_calls)?;
+        pod_entries.insert(
+            fid,
+            PodEntryMeta {
+                entry_offset,
+                in_bytes,
+                out_bytes,
+                float_offsets,
+                bool_offsets,
+            },
+        );
+    }
+
+    for (patch_word, target_fid) in pending_calls {
+        let target_word = *fn_body_words
+            .get(&target_fid)
+            .ok_or("missing AArch64 JIT call target")?;
+        asm.patch_b26(patch_word, target_word)?;
+    }
+
+    Ok(Some((
+        asm.to_bytes(),
+        entries,
+        pod_entries,
+        spans,
+        return_types,
+        param_types,
+    )))
+}
+
+/// Compiles all JIT-eligible scalar and `@repr(c)` / `@layout(c)` Frame functions
+/// in `program` into an AArch64 W^X executable buffer.
 pub fn compile_program(
     program: &BytecodeProgram,
 ) -> Result<Option<CompiledAArch64Module>, &'static str> {
-    let Some((bytes, entries, spans, return_types, param_types)) = emit_aarch64_bytes(program)?
+    let Some((bytes, entries, pod_entries, spans, return_types, param_types)) =
+        emit_aarch64_module_bytes(program)?
     else {
         return Ok(None);
     };
@@ -603,10 +912,109 @@ pub fn compile_program(
     Ok(Some(CompiledAArch64Module {
         buffer,
         entries,
+        pod_entries,
         spans,
         return_types,
         param_types,
     }))
+}
+
+fn emit_pod_trampoline(
+    asm: &mut ArmAsm,
+    params: &[(usize, JitPodType)],
+    ret_layout: &JitPodType,
+    target_fid: u32,
+    pending_calls: &mut Vec<(usize, u32)>,
+) -> Result<(), &'static str> {
+    // Save callee-saved registers (8 regs = 64 bytes, keeps SP 16-byte aligned).
+    asm.stp_pre(X29, X30, SP, -16);
+    asm.stp_pre(X19, X20, SP, -16);
+    asm.stp_pre(X21, X22, SP, -16);
+    asm.stp_pre(X23, X24, SP, -16);
+
+    // AAPCS64 args: x0 = ctx, x1 = in_ptr, x2 = out_ptr
+    asm.mov_rr(X19, X0);
+    asm.mov_rr(X24, X1);
+    asm.store_ctx(OFF_POD_IN_PTR, X1);
+    asm.store_ctx(OFF_POD_OUT_PTR, X2);
+
+    // Save entry_rsp and trap_target
+    asm.mov_rr(X9, SP);
+    asm.store_ctx(OFF_ENTRY_RSP, X9);
+    let trap_adr = asm.adr_placeholder(X9);
+    asm.store_ctx(OFF_TRAP_TARGET, X9);
+
+    // Load pinned VM state
+    asm.load_ctx(X20, OFF_INSTRUCTIONS);
+    asm.load_ctx(X21, OFF_MAX_INSTRUCTIONS);
+    asm.load_ctx(X22, OFF_CALL_DEPTH);
+    asm.mov_ri64(X23, CANCEL_STRIDE as u64);
+
+    let argc = params.len();
+    let arg_bytes = (((argc * 8) + 15) & !15) as u64;
+    if arg_bytes > 0 {
+        asm.sub_imm(SP, SP, arg_bytes);
+        for (i, (off, pl)) in params.iter().enumerate() {
+            match pl {
+                JitPodType::Unit => asm.mov_ri64(X9, 0),
+                JitPodType::Int | JitPodType::Float => asm.ldr_mem64(X9, X24, *off as u32),
+                JitPodType::Bool => asm.ldrb_uoff(X9, X24, *off as u32),
+                JitPodType::Struct { .. } => asm.add_imm(X9, X24, *off as u64),
+            }
+            asm.str_uoff(X9, SP, (i * 8) as u32);
+        }
+    }
+
+    let call_p = asm.bl_placeholder();
+    pending_calls.push((call_p, target_fid));
+
+    if arg_bytes > 0 {
+        asm.add_imm(SP, SP, arg_bytes);
+    }
+
+    // Materialize return value into caller's `out_ptr` (structs already materialized on ReturnValue!).
+    match ret_layout {
+        JitPodType::Unit => {}
+        JitPodType::Int | JitPodType::Float => {
+            asm.load_ctx(X11, OFF_POD_OUT_PTR);
+            asm.str_mem64(X0, X11, 0);
+        }
+        JitPodType::Bool => {
+            asm.load_ctx(X11, OFF_POD_OUT_PTR);
+            asm.strb_uoff(X0, X11, 0);
+        }
+        JitPodType::Struct { size, .. } => {
+            if *size > 0 {
+                asm.load_ctx(X11, OFF_POD_OUT_PTR);
+                asm.cmp_rr(X0, X11);
+                let skip = asm.b_cond_placeholder(COND_EQ);
+                asm.emit_memcpy_const(X11, 0, X0, 0, *size);
+                let after = asm.word_pos();
+                asm.patch_b19(skip, after)?;
+            }
+        }
+    }
+
+    asm.store_ctx(OFF_INSTRUCTIONS, X20);
+    asm.mov_ri64(X0, FAULT_NONE);
+    let epi_jmp = asm.b_placeholder();
+
+    let trap_exit = asm.word_pos();
+    asm.patch_adr(trap_adr, trap_exit)?;
+    asm.store_ctx(OFF_INSTRUCTIONS, X20);
+    asm.load_ctx(X9, OFF_ENTRY_RSP);
+    asm.mov_rr(SP, X9);
+    asm.load_ctx(X0, OFF_FAULT_CODE);
+
+    let epi_pos = asm.word_pos();
+    asm.patch_b26(epi_jmp, epi_pos)?;
+
+    asm.ldp_post(X23, X24, SP, 16);
+    asm.ldp_post(X21, X22, SP, 16);
+    asm.ldp_post(X19, X20, SP, 16);
+    asm.ldp_post(X29, X30, SP, 16);
+    asm.ret();
+    Ok(())
 }
 
 fn emit_trampoline(
@@ -692,9 +1100,98 @@ fn compile_function(
     let num_locals = f.local_count;
     let (stack_depths, max_stack) = compute_stack_depths(program, f)?;
     let (is_bb_start, bb_lens) = compute_basic_blocks(f);
+    let schema = program.schema();
+    let sig = program
+        .signatures()
+        .and_then(|s| s.get(fid as usize))
+        .ok_or("missing function signature")?;
+    let ret_pod_struct_size = match resolve_pod_type(schema, &sig.return_type, 0) {
+        Some(JitPodType::Struct { size, .. }) if size > 0 => Some(size),
+        _ => None,
+    };
 
     let total_slots = num_locals + max_stack;
-    let frame_bytes = (((total_slots * 8) + 15) & !15) as u64;
+    let mut arena_bytes = total_slots * 8;
+    let mut local_struct_arenas: Vec<Option<(i32, usize)>> = vec![None; num_locals];
+    for (lidx, lty) in sig.local_types.iter().enumerate() {
+        if let Some(JitPodType::Struct { size, .. }) = resolve_pod_type(schema, lty, 0) {
+            let alloc = align_up(size.max(8), 8);
+            arena_bytes = arena_bytes.checked_add(alloc).ok_or("stack frame overflow")?;
+            local_struct_arenas[lidx] = Some((-(arena_bytes as i32), size));
+        }
+    }
+    let mut construct_scratches: Vec<Option<(i32, usize)>> = vec![None; n];
+    let mut construct_direct_local: Vec<Option<(i32, usize)>> = vec![None; n];
+    let mut call_scratches: Vec<Option<(i32, i32, usize, bool)>> = vec![None; n];
+    for (pc_idx, inst) in f.instructions.iter().enumerate() {
+        match inst {
+            Instruction::ConstructStruct { ty, .. } => {
+                let Some(st) = schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0)) else {
+                    return Err("non-POD struct in ConstructStruct");
+                };
+                let direct_to_out = pc_idx + 1 < n
+                    && !is_bb_start[pc_idx + 1]
+                    && matches!(f.instructions[pc_idx + 1], Instruction::ReturnValue { .. })
+                    && sig.return_type == Type::Named(ty.clone());
+                let direct_to_local = if !direct_to_out
+                    && pc_idx + 1 < n
+                    && !is_bb_start[pc_idx + 1]
+                    && st.all_scalar_fields()
+                {
+                    if let Instruction::StoreLocal { index: dst_local, .. } =
+                        f.instructions[pc_idx + 1]
+                    {
+                        if sig.local_types.get(dst_local) == Some(&Type::Named(ty.clone())) {
+                            local_struct_arenas
+                                .get(dst_local)
+                                .copied()
+                                .flatten()
+                                .map(|(disp, _)| (disp, dst_local))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((dst_disp, dst_local)) = direct_to_local {
+                    construct_direct_local[pc_idx] = Some((dst_disp, dst_local));
+                } else if !direct_to_out {
+                    let size = st.size();
+                    let alloc = align_up(size.max(8), 8);
+                    arena_bytes = arena_bytes.checked_add(alloc).ok_or("stack frame overflow")?;
+                    construct_scratches[pc_idx] = Some((-(arena_bytes as i32), size));
+                }
+            }
+            Instruction::Call { target, .. } => {
+                if let Some(callee_sig) = program.signatures().and_then(|s| s.get(target.index())) {
+                    if let Some(st) = resolve_pod_type(schema, &callee_sig.return_type, 0) {
+                        if let JitPodType::Struct { size, .. } = &st {
+                            if *size > 0 {
+                                let alloc = align_up((*size).max(8), 8);
+                                arena_bytes = arena_bytes
+                                    .checked_add(alloc)
+                                    .ok_or("stack frame overflow")?;
+                                let scratch_disp = -(arena_bytes as i32);
+                                arena_bytes =
+                                    arena_bytes.checked_add(8).ok_or("stack frame overflow")?;
+                                let save_out_disp = -(arena_bytes as i32);
+                                call_scratches[pc_idx] =
+                                    Some((scratch_disp, save_out_disp, *size, st.has_padding()));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if arena_bytes > MAX_POD_STACK_ARENA_BYTES {
+        return Err("AArch64 POD stack arena exceeds 64 KiB limit");
+    }
+    let frame_bytes = ((arena_bytes + 15) & !15) as u64;
 
     // Prologue: save fp/lr, set fp = sp, allocate 16-byte-aligned frame
     asm.stp_pre(X29, X30, SP, -16);
@@ -740,7 +1237,8 @@ fn compile_function(
     let mut current_bb_start = 0usize;
     let mut current_bb_len = 0usize;
 
-    for pc in 0..n {
+    let mut pc = 0usize;
+    while pc < n {
         pc_words[pc] = asm.word_pos();
 
         if is_bb_start[pc] {
@@ -790,8 +1288,83 @@ fn compile_function(
                 asm.store_fp(slot_disp(num_locals, sp), X9);
             }
             Instruction::StoreLocal { index, .. } => {
+                if let Some((arena_disp, struct_size)) =
+                    local_struct_arenas.get(*index).copied().flatten()
+                {
+                    asm.load_fp(X10, slot_disp(num_locals, sp - 1));
+                    asm.lea_fp(X11, arena_disp);
+                    asm.emit_memcpy_const(X11, 0, X10, 0, struct_size);
+                    asm.store_fp(local_disp(*index), X11);
+                } else {
+                    asm.load_fp(X9, slot_disp(num_locals, sp - 1));
+                    asm.store_fp(local_disp(*index), X9);
+                }
+            }
+            Instruction::ReadField { ty, index, .. } => {
+                let Some(JitPodType::Struct { fields, .. }) =
+                    schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0))
+                else {
+                    return Err("non-POD struct in ReadField");
+                };
+                let (field_off, field_ty) = fields.get(*index).ok_or("field index out of bounds")?;
                 asm.load_fp(X9, slot_disp(num_locals, sp - 1));
-                asm.store_fp(local_disp(*index), X9);
+                match field_ty {
+                    JitPodType::Unit => asm.mov_ri64(X9, 0),
+                    JitPodType::Int | JitPodType::Float => {
+                        asm.ldr_mem64(X9, X9, *field_off as u32)
+                    }
+                    JitPodType::Bool => asm.ldrb_uoff(X9, X9, *field_off as u32),
+                    JitPodType::Struct { .. } => asm.add_imm(X9, X9, *field_off as u64),
+                }
+                asm.store_fp(slot_disp(num_locals, sp - 1), X9);
+            }
+            Instruction::ConstructStruct { ty, .. } => {
+                let Some(st) = schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0)) else {
+                    return Err("non-POD struct in ConstructStruct");
+                };
+                let has_padding = st.has_padding();
+                let JitPodType::Struct { size, fields, .. } = st else {
+                    return Err("non-POD struct in ConstructStruct");
+                };
+                let k = fields.len();
+                let fused_local = construct_direct_local[pc];
+                if let Some((dst_arena_disp, _)) = fused_local {
+                    asm.lea_fp(X11, dst_arena_disp);
+                    if has_padding {
+                        asm.emit_memzero_const(X11, 0, size);
+                    }
+                } else if let Some((scratch_disp, scratch_size)) = construct_scratches[pc] {
+                    asm.lea_fp(X11, scratch_disp);
+                    if has_padding {
+                        asm.emit_memzero_const(X11, 0, scratch_size);
+                    }
+                } else {
+                    asm.load_ctx(X11, OFF_POD_OUT_PTR);
+                }
+                for (fidx, (field_off, field_ty)) in fields.iter().enumerate() {
+                    let sdisp = slot_disp(num_locals, sp - k + fidx);
+                    match field_ty {
+                        JitPodType::Unit => {}
+                        JitPodType::Int | JitPodType::Float => {
+                            asm.load_fp(X9, sdisp);
+                            asm.str_mem64(X9, X11, *field_off as u32);
+                        }
+                        JitPodType::Bool => {
+                            asm.load_fp(X9, sdisp);
+                            asm.strb_uoff(X9, X11, *field_off as u32);
+                        }
+                        JitPodType::Struct { size: sub_size, .. } => {
+                            asm.load_fp(X10, sdisp);
+                            asm.emit_memcpy_const(X11, *field_off as u32, X10, 0, *sub_size);
+                        }
+                    }
+                }
+                if let Some((_, dst_local)) = fused_local {
+                    asm.store_fp(local_disp(dst_local), X11);
+                    pc += 1;
+                } else {
+                    asm.store_fp(slot_disp(num_locals, sp - k), X11);
+                }
             }
             Instruction::Pop { .. } => {}
             Instruction::IntAdd { .. } => {
@@ -1145,10 +1718,25 @@ fn compile_function(
                     }
                 }
                 if eligible.contains(&target.raw()) {
+                    if let Some((scratch_disp, save_out_disp, ret_sz, has_pad)) =
+                        call_scratches[pc]
+                    {
+                        asm.load_ctx(X9, OFF_POD_OUT_PTR);
+                        asm.store_fp(save_out_disp, X9);
+                        asm.lea_fp(X11, scratch_disp);
+                        if has_pad {
+                            asm.emit_memzero_const(X11, 0, ret_sz);
+                        }
+                        asm.store_ctx(OFF_POD_OUT_PTR, X11);
+                    }
                     let cp = asm.bl_placeholder();
                     pending_calls.push((cp, target.raw()));
                     if arg_bytes > 0 {
                         asm.add_imm(SP, SP, arg_bytes);
+                    }
+                    if let Some((_, save_out_disp, _, _)) = call_scratches[pc] {
+                        asm.load_fp(X11, save_out_disp);
+                        asm.store_ctx(OFF_POD_OUT_PTR, X11);
                     }
                     if callee_sig.return_type != Type::Unit {
                         asm.store_fp(slot_disp(num_locals, sp - *argc), X0);
@@ -1197,6 +1785,15 @@ fn compile_function(
             }
             Instruction::ReturnValue { .. } => {
                 asm.load_fp(X0, slot_disp(num_locals, sp - 1));
+                if let Some(ret_size) = ret_pod_struct_size {
+                    asm.load_ctx(X11, OFF_POD_OUT_PTR);
+                    asm.cmp_rr(X0, X11);
+                    let already = asm.b_cond_placeholder(COND_EQ);
+                    asm.emit_memcpy_const(X11, 0, X0, 0, ret_size);
+                    asm.mov_rr(X0, X11);
+                    let done_ret = asm.word_pos();
+                    asm.patch_b19(already, done_ret)?;
+                }
                 asm.sub_imm(X22, X22, 1);
                 asm.mov_rr(SP, X29);
                 asm.ldp_post(X29, X30, SP, 16);
@@ -1211,6 +1808,7 @@ fn compile_function(
             }
             _ => return Err("unsupported instruction in AArch64 JIT emitter"),
         }
+        pc += 1;
     }
 
     // Patch intra-function jumps

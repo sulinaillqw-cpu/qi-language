@@ -128,7 +128,7 @@ impl NativeModule {
             #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
             Self::X86(ref m) => m.has_pod_function(id),
             #[cfg(all(target_arch = "aarch64", unix))]
-            Self::Arm64(_) => false,
+            Self::Arm64(ref m) => m.has_pod_function(id),
         }
     }
 
@@ -143,7 +143,7 @@ impl NativeModule {
             #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
             Self::X86(ref m) => m.invoke_pod(id, ctx, in_bytes, out_buf),
             #[cfg(all(target_arch = "aarch64", unix))]
-            Self::Arm64(_) => Ok((FAULT_CANCELLED, 0)),
+            Self::Arm64(ref m) => m.invoke_pod(id, ctx, in_bytes, out_buf),
         }
     }
 }
@@ -1562,5 +1562,193 @@ mod tests {
             .expect("fib eligible");
         assert!(bytes.len() % 4 == 0 && bytes.len() >= 128);
         assert_eq!(entries[&0] % 64, 0, "AArch64 entry must be 64-byte cache-line aligned");
+    }
+
+    #[test]
+    fn pod_to_pod_calls_and_direct_local_construct_match_vm_and_emit_aarch64() {
+        use lyi_hir::schema::{RawDecl, RawDeclKind, RawField, RawType, Schema, SchemaLimits};
+
+        let schema = Schema::validate(
+            &[
+                RawDecl {
+                    id: 1,
+                    name: "Pair16".to_owned(),
+                    kind: RawDeclKind::Struct(vec![
+                        RawField {
+                            name: "a".to_owned(),
+                            ty: RawType::Int,
+                        },
+                        RawField {
+                            name: "b".to_owned(),
+                            ty: RawType::Int,
+                        },
+                    ]),
+                },
+                RawDecl {
+                    id: 2,
+                    name: "Padded16".to_owned(),
+                    kind: RawDeclKind::Struct(vec![
+                        RawField {
+                            name: "flag".to_owned(),
+                            ty: RawType::Bool,
+                        },
+                        RawField {
+                            name: "sum".to_owned(),
+                            ty: RawType::Int,
+                        },
+                    ]),
+                },
+            ],
+            &SchemaLimits {
+                max_declarations: 16,
+                max_fields_per_struct: 16,
+                max_variants_per_enum: 16,
+                max_payloads_per_variant: 16,
+                max_total_members: 64,
+                max_name_bytes: 64,
+                max_total_name_bytes: 1024,
+                max_depth: 16,
+                max_validation_work: 100_000,
+            },
+        )
+        .unwrap();
+        let pair_id = schema.type_id(1).unwrap();
+        let padded_id = schema.type_id(2).unwrap();
+        let pair_ty = Type::Named(pair_id.clone());
+        let padded_ty = Type::Named(padded_id.clone());
+
+        // Fn 0: helper_check(p: Pair16) -> Bool { return p.a > 0 }
+        let fn0 = BytecodeFunction::with_arity_and_locals(
+            "helper_check",
+            sp(),
+            1,
+            0,
+            vec![
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::ReadField { ty: pair_id.clone(), index: 0, span: sp() },
+                Instruction::ConstInt { value: 0, span: sp() },
+                Instruction::IntGreater { span: sp() },
+                Instruction::ReturnValue { span: sp() },
+            ],
+        );
+        // Fn 1: helper_swap(p: Pair16) -> Pair16 { let tmp = Pair16(p.b * 2, p.a + 1); return tmp }
+        // Exercises direct-to-local ConstructStruct+StoreLocal fusion AND ReturnValue struct materialization!
+        let fn1 = BytecodeFunction::with_arity_and_locals(
+            "helper_swap",
+            sp(),
+            1,
+            1,
+            vec![
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::ReadField { ty: pair_id.clone(), index: 1, span: sp() },
+                Instruction::ConstInt { value: 2, span: sp() },
+                Instruction::IntMultiply { span: sp() },
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::ReadField { ty: pair_id.clone(), index: 0, span: sp() },
+                Instruction::ConstInt { value: 1, span: sp() },
+                Instruction::IntAdd { span: sp() },
+                Instruction::ConstructStruct { ty: pair_id.clone(), span: sp() },
+                Instruction::StoreLocal { index: 0, span: sp() },
+                Instruction::LoadLocal { index: 0, span: sp() },
+                Instruction::ReturnValue { span: sp() },
+            ],
+        );
+        // Fn 2: entry_pod(p: Pair16) -> Padded16 {
+        //   let ok = helper_check(p);
+        //   let sw = helper_swap(p);
+        //   return Padded16(ok, sw.a + sw.b);
+        // }
+        let fn2 = BytecodeFunction::with_arity_and_locals(
+            "entry_pod",
+            sp(),
+            1,
+            2,
+            vec![
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::Call { target: FunctionId::new(0), argc: 1, span: sp() },
+                Instruction::StoreLocal { index: 0, span: sp() },
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::Call { target: FunctionId::new(1), argc: 1, span: sp() },
+                Instruction::StoreLocal { index: 1, span: sp() },
+                Instruction::LoadLocal { index: 0, span: sp() },
+                Instruction::LoadLocal { index: 1, span: sp() },
+                Instruction::ReadField { ty: pair_id.clone(), index: 0, span: sp() },
+                Instruction::LoadLocal { index: 1, span: sp() },
+                Instruction::ReadField { ty: pair_id.clone(), index: 1, span: sp() },
+                Instruction::IntAdd { span: sp() },
+                Instruction::ConstructStruct { ty: padded_id.clone(), span: sp() },
+                Instruction::ReturnValue { span: sp() },
+            ],
+        );
+        let (main_fn, main_sig) = dummy_main();
+        let prog = prep(BytecodeProgram::typed(
+            FunctionId::new(3),
+            vec![fn0, fn1, fn2, main_fn],
+            Some(schema),
+            vec![
+                FunctionSignature::new(vec![pair_ty.clone()], Type::Bool, vec![]),
+                FunctionSignature::new(vec![pair_ty.clone()], pair_ty.clone(), vec![pair_ty.clone()]),
+                FunctionSignature::new(
+                    vec![pair_ty.clone()],
+                    padded_ty,
+                    vec![Type::Bool, pair_ty],
+                ),
+                main_sig,
+            ],
+        ));
+
+        // 1. Verify AArch64 POD emitter compiles all 3 POD functions with 64-byte alignment on ALL hosts!
+        let (arm_bytes, _arm_entries, arm_pods, _, _, _) =
+            aarch64::emit_aarch64_module_bytes(prog.program())
+                .expect("aarch64 pod emit")
+                .expect("pod functions eligible");
+        assert!(arm_bytes.len() % 4 == 0 && !arm_bytes.is_empty());
+        for fid in [0u32, 1, 2] {
+            let meta = arm_pods.get(&fid).expect("aarch64 pod entry present");
+            assert_eq!(meta.entry_offset % 64, 0, "AArch64 POD entry must be 64B aligned");
+            assert_eq!(meta.in_bytes, 16);
+        }
+        assert_eq!(arm_pods[&0].out_bytes, 1);
+        assert_eq!(arm_pods[&1].out_bytes, 16);
+        assert_eq!(arm_pods[&2].out_bytes, 16);
+
+        // 2. Live x86-64 execution check: nested POD-to-POD calls + direct-to-local + zeroed padding!
+        #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+        {
+            let lim = default_limits(100_000);
+            let mut in_buf = [0u8; 16];
+            in_buf[0..8].copy_from_slice(&10i64.to_le_bytes());
+            in_buf[8..16].copy_from_slice(&25i64.to_le_bytes());
+            let mut out_buf = [0xAAu8; 16];
+            let res = match try_run_pod_function(
+                &prog,
+                None,
+                FunctionId::new(2),
+                &in_buf,
+                &mut out_buf,
+                &lim,
+                None,
+            )
+            .expect("entry_pod must run in native unboxed POD JIT")
+            {
+                Ok(exec) => exec,
+                Err(_) => panic!("entry_pod execution failed"),
+            };
+            assert_eq!(res.bytes_written, 16);
+            assert_eq!(out_buf[0], 1, "flag = (10 > 0) = true");
+            assert_eq!(&out_buf[1..8], &[0u8; 7], "padding bytes must stay zeroed");
+            assert_eq!(
+                i64::from_le_bytes(out_buf[8..16].try_into().unwrap()),
+                25 * 2 + (10 + 1),
+                "sum = sw.a + sw.b = 50 + 11 = 61"
+            );
+            // Exact instruction-count parity with zero-unsafe lyi_vm!
+            let mut vctx = ValueContext::new(prog.program().schema().unwrap().clone(), lim.values);
+            let v10 = vctx.integer(10).unwrap();
+            let v25 = vctx.integer(25).unwrap();
+            let p_val = vctx.structure(&pair_id, &[v10, v25]).unwrap();
+            let vm_res = run_checked_function(&prog, FunctionId::new(2), &[p_val], &lim).unwrap();
+            assert_eq!(res.instructions_executed, vm_res.instructions_executed);
+        }
     }
 }

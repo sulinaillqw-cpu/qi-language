@@ -97,7 +97,7 @@ pub enum PodJitInputError {
 }
 
 #[derive(Debug, Clone)]
-enum JitPodType {
+pub(crate) enum JitPodType {
     Unit,
     Int,
     Float,
@@ -110,7 +110,7 @@ enum JitPodType {
 }
 
 impl JitPodType {
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         match self {
             Self::Unit => 0,
             Self::Int | Self::Float => 8,
@@ -119,7 +119,7 @@ impl JitPodType {
         }
     }
 
-    fn align(&self) -> usize {
+    pub(crate) fn align(&self) -> usize {
         match self {
             Self::Unit | Self::Bool => 1,
             Self::Int | Self::Float => 8,
@@ -127,7 +127,37 @@ impl JitPodType {
         }
     }
 
-    fn collect_checks(&self, base_offset: usize, floats: &mut Vec<usize>, bools: &mut Vec<usize>) {
+    pub(crate) fn has_padding(&self) -> bool {
+        match self {
+            Self::Unit | Self::Int | Self::Float | Self::Bool => false,
+            Self::Struct { size, fields, .. } => {
+                let mut cursor = 0usize;
+                for (foff, fty) in fields {
+                    if *foff != cursor || fty.has_padding() {
+                        return true;
+                    }
+                    cursor += fty.size();
+                }
+                cursor != *size
+            }
+        }
+    }
+
+    pub(crate) fn all_scalar_fields(&self) -> bool {
+        match self {
+            Self::Struct { fields, .. } => fields
+                .iter()
+                .all(|(_, fty)| !matches!(fty, Self::Struct { .. })),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn collect_checks(
+        &self,
+        base_offset: usize,
+        floats: &mut Vec<usize>,
+        bools: &mut Vec<usize>,
+    ) {
         match self {
             Self::Unit | Self::Int => {}
             Self::Float => floats.push(base_offset),
@@ -141,7 +171,7 @@ impl JitPodType {
     }
 }
 
-fn align_up(offset: usize, align: usize) -> usize {
+pub(crate) fn align_up(offset: usize, align: usize) -> usize {
     if align <= 1 {
         offset
     } else {
@@ -165,7 +195,11 @@ fn resolve_pod_raw_type(schema: &Schema, raw: &RawType, depth: usize) -> Option<
     }
 }
 
-fn resolve_pod_type(schema: Option<&Schema>, ty: &Type, depth: usize) -> Option<JitPodType> {
+pub(crate) fn resolve_pod_type(
+    schema: Option<&Schema>,
+    ty: &Type,
+    depth: usize,
+) -> Option<JitPodType> {
     if depth > 16 {
         return None;
     }
@@ -179,7 +213,11 @@ fn resolve_pod_type(schema: Option<&Schema>, ty: &Type, depth: usize) -> Option<
     }
 }
 
-fn resolve_pod_schema_struct(schema: &Schema, id: &SchemaTypeId, depth: usize) -> Option<JitPodType> {
+pub(crate) fn resolve_pod_schema_struct(
+    schema: &Schema,
+    id: &SchemaTypeId,
+    depth: usize,
+) -> Option<JitPodType> {
     if depth > 16 {
         return None;
     }
@@ -211,12 +249,12 @@ fn resolve_pod_schema_struct(schema: &Schema, id: &SchemaTypeId, depth: usize) -
     })
 }
 
-struct PodEntryMeta {
-    entry_offset: usize,
-    in_bytes: usize,
-    out_bytes: usize,
-    float_offsets: Vec<usize>,
-    bool_offsets: Vec<usize>,
+pub(crate) struct PodEntryMeta {
+    pub(crate) entry_offset: usize,
+    pub(crate) in_bytes: usize,
+    pub(crate) out_bytes: usize,
+    pub(crate) float_offsets: Vec<usize>,
+    pub(crate) bool_offsets: Vec<usize>,
 }
 
 /// A compiled native x86-64 module containing one or more JIT-eligible scalar
@@ -410,10 +448,67 @@ fn is_pod_jit_instruction(inst: &Instruction) -> bool {
         )
 }
 
-/// Computes the set of functions eligible for register-unboxed `@repr(c)` POD
-/// native x86-64 compilation. Every parameter, local, and return type must be
-/// a scalar or recursively flat POD struct; any `Call` must target a scalar-JIT
-/// function so direct `call rel32` linking works inside the same W^X module.
+pub(crate) const MAX_POD_STACK_ARENA_BYTES: usize = 65_536;
+
+/// Computes the exact stack-frame arena footprint of a POD function so
+/// eligibility checking rejects oversized frames before fixed-point call pruning.
+pub(crate) fn estimate_pod_arena_bytes(program: &BytecodeProgram, fid: u32) -> Option<usize> {
+    let f = program.functions.get(fid as usize)?;
+    let sig = program.signatures()?.get(fid as usize)?;
+    let schema = program.schema();
+    let (_, max_stack) = compute_stack_depths(program, f).ok()?;
+    let (is_bb_start, _) = compute_basic_blocks(f);
+    let n = f.instructions.len();
+    let mut arena_bytes = (f.local_count + max_stack).checked_mul(8)?;
+    for lty in &sig.local_types {
+        if let Some(JitPodType::Struct { size, .. }) = resolve_pod_type(schema, lty, 0) {
+            arena_bytes = arena_bytes.checked_add(align_up(size.max(8), 8))?;
+        }
+    }
+    for (pc_idx, inst) in f.instructions.iter().enumerate() {
+        match inst {
+            Instruction::ConstructStruct { ty, .. } => {
+                let st = schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0))?;
+                let direct_to_out = pc_idx + 1 < n
+                    && !is_bb_start[pc_idx + 1]
+                    && matches!(f.instructions[pc_idx + 1], Instruction::ReturnValue { .. })
+                    && sig.return_type == Type::Named(ty.clone());
+                let direct_to_local = pc_idx + 1 < n
+                    && !is_bb_start[pc_idx + 1]
+                    && matches!(
+                        f.instructions[pc_idx + 1],
+                        Instruction::StoreLocal { index, .. }
+                            if sig.local_types.get(index) == Some(&Type::Named(ty.clone()))
+                    )
+                    && st.all_scalar_fields();
+                if !direct_to_out && !direct_to_local {
+                    arena_bytes = arena_bytes.checked_add(align_up(st.size().max(8), 8))?;
+                }
+            }
+            Instruction::Call { target, .. } => {
+                let callee_sig = program.signatures()?.get(target.index())?;
+                if let Some(JitPodType::Struct { size, .. }) =
+                    resolve_pod_type(schema, &callee_sig.return_type, 0)
+                {
+                    if size > 0 {
+                        // Scratch buffer + 8B saved caller `pod_out_ptr` slot.
+                        arena_bytes = arena_bytes
+                            .checked_add(align_up(size.max(8), 8))?
+                            .checked_add(8)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(arena_bytes)
+}
+
+/// Computes the set of functions eligible for register-unboxed `@repr(c)` / `@layout(c)`
+/// Frame native compilation. Every parameter, local, and return type must be a scalar or
+/// recursively flat POD struct; `Call` instructions may target ANY function in
+/// `scalar_eligible ∪ pod_eligible` (including synthetic `&&`/`||` logical helpers and
+/// POD-struct-returning helpers!) via direct `call rel32` / `bl` linking inside the W^X module.
 pub fn find_pod_eligible_functions(
     program: &BytecodeProgram,
     scalar_eligible: &HashSet<u32>,
@@ -448,24 +543,18 @@ pub fn find_pod_eligible_functions(
         if !f.instructions.iter().all(is_pod_jit_instruction) {
             continue;
         }
-        let mut calls_ok = true;
+        let mut ops_ok = true;
         for inst in &f.instructions {
             match inst {
-                Instruction::Call { target, .. } => {
-                    if !scalar_eligible.contains(&target.raw()) {
-                        calls_ok = false;
-                        break;
-                    }
-                }
                 Instruction::ReadField { ty, index, .. } => {
                     let Some(JitPodType::Struct { fields, .. }) =
                         schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0))
                     else {
-                        calls_ok = false;
+                        ops_ok = false;
                         break;
                     };
                     if *index >= fields.len() {
-                        calls_ok = false;
+                        ops_ok = false;
                         break;
                     }
                 }
@@ -474,17 +563,49 @@ pub fn find_pod_eligible_functions(
                         .and_then(|s| resolve_pod_schema_struct(s, ty, 0))
                         .is_none()
                     {
-                        calls_ok = false;
+                        ops_ok = false;
                         break;
                     }
                 }
                 _ => {}
             }
         }
-        if calls_ok {
+        if !ops_ok {
+            continue;
+        }
+        let Some(arena) = estimate_pod_arena_bytes(program, idx as u32) else {
+            continue;
+        };
+        if arena <= MAX_POD_STACK_ARENA_BYTES {
             pod_eligible.insert(idx as u32);
         }
     }
+
+    // Fixed-point prune: every `Call` inside a POD function must target a compiled
+    // scalar or POD function (POD-to-POD calls including `&&`/`||` helpers stay 100% native!).
+    loop {
+        let mut removed = Vec::new();
+        for &fid in &pod_eligible {
+            if let Some(f) = program.function(FunctionId::new(fid)) {
+                for inst in &f.instructions {
+                    if let Instruction::Call { target, .. } = inst {
+                        let t = target.raw();
+                        if !scalar_eligible.contains(&t) && !pod_eligible.contains(&t) {
+                            removed.push(fid);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for fid in removed {
+            pod_eligible.remove(&fid);
+        }
+    }
+
     pod_eligible
 }
 
@@ -1311,6 +1432,9 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
     let mut param_types: HashMap<u32, Vec<Type>> = HashMap::new();
     let mut compiled_bodies: HashSet<u32> = HashSet::new();
 
+    let mut all_eligible: HashSet<u32> = scalar_eligible.clone();
+    all_eligible.extend(pod_eligible.iter().copied());
+
     // 1. Emit internal JIT bodies for every scalar or POD eligible function (64-byte aligned!).
     for (idx, f) in program.functions.iter().enumerate() {
         let fid = idx as u32;
@@ -1324,7 +1448,7 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
         let snapshot_calls = pending_calls.len();
         asm.align64();
         let fn_start = asm.pos();
-        match compile_function(program, &scalar_eligible, fid, f, &mut asm, &mut pending_calls) {
+        match compile_function(program, &all_eligible, fid, f, &mut asm, &mut pending_calls) {
             Ok(()) => {
                 fn_body_offsets.insert(fid, fn_start);
                 spans.insert(fid, f.instructions.iter().map(Instruction::span).collect());
@@ -1670,8 +1794,12 @@ fn compile_function(
         .ok_or("missing function signature")?;
 
     let total_slots = num_locals + max_stack;
-    // Reserve stack-frame arenas for any POD struct locals and mid-function ConstructStruct sites
-    // (zero heap allocation, full Qi value-copy semantics even across loop iterations!).
+    let ret_pod_struct_size = match resolve_pod_type(schema, &sig.return_type, 0) {
+        Some(JitPodType::Struct { size, .. }) if size > 0 => Some(size),
+        _ => None,
+    };
+    // Reserve stack-frame arenas for any POD struct locals, mid-function ConstructStruct sites,
+    // and POD-struct-returning Call sites (zero heap allocation, full Qi value-copy semantics!).
     let mut arena_bytes = total_slots * 8;
     let mut local_struct_arenas: Vec<Option<(i32, usize)>> = vec![None; num_locals];
     for (lidx, lty) in sig.local_types.iter().enumerate() {
@@ -1682,26 +1810,78 @@ fn compile_function(
         }
     }
     let mut construct_scratches: Vec<Option<(i32, usize)>> = vec![None; n];
+    // Fused `ConstructStruct + StoreLocal` direct-to-local sites (eliminates scratch + memcpy
+    // for `[T; N]` array writes such as `qi_ext/curriculum`!).
+    let mut construct_direct_local: Vec<Option<(i32, usize)>> = vec![None; n];
+    // `(scratch_disp, save_out_ptr_disp, struct_size, has_padding)` for POD-struct-returning Calls.
+    let mut call_scratches: Vec<Option<(i32, i32, usize, bool)>> = vec![None; n];
     for (pc_idx, inst) in f.instructions.iter().enumerate() {
-        if let Instruction::ConstructStruct { ty, .. } = inst {
-            let direct_to_out = pc_idx + 1 < n
-                && !is_bb_start[pc_idx + 1]
-                && matches!(f.instructions[pc_idx + 1], Instruction::ReturnValue { .. })
-                && sig.return_type == Type::Named(ty.clone());
-            if !direct_to_out {
-                let Some(JitPodType::Struct { size, .. }) =
-                    schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0))
-                else {
+        match inst {
+            Instruction::ConstructStruct { ty, .. } => {
+                let Some(st) = schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0)) else {
                     return Err("non-POD struct in ConstructStruct");
                 };
-                let alloc = align_up(size.max(8), 8);
-                arena_bytes = arena_bytes.checked_add(alloc).ok_or("stack frame overflow")?;
-                construct_scratches[pc_idx] = Some((-(arena_bytes as i32), size));
+                let direct_to_out = pc_idx + 1 < n
+                    && !is_bb_start[pc_idx + 1]
+                    && matches!(f.instructions[pc_idx + 1], Instruction::ReturnValue { .. })
+                    && sig.return_type == Type::Named(ty.clone());
+                let direct_to_local = if !direct_to_out
+                    && pc_idx + 1 < n
+                    && !is_bb_start[pc_idx + 1]
+                    && st.all_scalar_fields()
+                {
+                    if let Instruction::StoreLocal { index: dst_local, .. } =
+                        f.instructions[pc_idx + 1]
+                    {
+                        if sig.local_types.get(dst_local) == Some(&Type::Named(ty.clone())) {
+                            local_struct_arenas
+                                .get(dst_local)
+                                .copied()
+                                .flatten()
+                                .map(|(disp, _)| (disp, dst_local))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((dst_disp, dst_local)) = direct_to_local {
+                    construct_direct_local[pc_idx] = Some((dst_disp, dst_local));
+                } else if !direct_to_out {
+                    let size = st.size();
+                    let alloc = align_up(size.max(8), 8);
+                    arena_bytes = arena_bytes.checked_add(alloc).ok_or("stack frame overflow")?;
+                    construct_scratches[pc_idx] = Some((-(arena_bytes as i32), size));
+                }
             }
+            Instruction::Call { target, .. } => {
+                if let Some(callee_sig) = program.signatures().and_then(|s| s.get(target.index())) {
+                    if let Some(st) = resolve_pod_type(schema, &callee_sig.return_type, 0) {
+                        if let JitPodType::Struct { size, .. } = &st {
+                            if *size > 0 {
+                                let alloc = align_up((*size).max(8), 8);
+                                arena_bytes = arena_bytes
+                                    .checked_add(alloc)
+                                    .ok_or("stack frame overflow")?;
+                                let scratch_disp = -(arena_bytes as i32);
+                                arena_bytes =
+                                    arena_bytes.checked_add(8).ok_or("stack frame overflow")?;
+                                let save_out_disp = -(arena_bytes as i32);
+                                call_scratches[pc_idx] =
+                                    Some((scratch_disp, save_out_disp, *size, st.has_padding()));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    if arena_bytes > 32_768 {
-        return Err("POD stack arena exceeds 32 KiB limit");
+    if arena_bytes > MAX_POD_STACK_ARENA_BYTES {
+        return Err("POD stack arena exceeds 64 KiB limit");
     }
     // Ensure `frame_bytes` is a multiple of 16 so `rsp` stays 16-byte aligned after `push rbp`!
     let frame_bytes = ((arena_bytes + 15) & !15) as i32;
@@ -2138,15 +2318,25 @@ fn compile_function(
                 asm.store_rbp(slot_disp(num_locals, sp - 1), RAX);
             }
             Instruction::ConstructStruct { ty, .. } => {
-                let Some(JitPodType::Struct { size, fields, .. }) =
-                    schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0))
-                else {
+                let Some(st) = schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0)) else {
+                    return Err("non-POD struct in ConstructStruct");
+                };
+                let has_padding = st.has_padding();
+                let JitPodType::Struct { size, fields, .. } = st else {
                     return Err("non-POD struct in ConstructStruct");
                 };
                 let k = fields.len();
-                if let Some((scratch_disp, scratch_size)) = construct_scratches[pc] {
+                let fused_local = construct_direct_local[pc];
+                if let Some((dst_arena_disp, _)) = fused_local {
+                    asm.lea_rbp(R11, dst_arena_disp);
+                    if has_padding {
+                        asm.emit_memzero_const(R11, 0, size);
+                    }
+                } else if let Some((scratch_disp, scratch_size)) = construct_scratches[pc] {
                     asm.lea_rbp(R11, scratch_disp);
-                    asm.emit_memzero_const(R11, 0, scratch_size);
+                    if has_padding {
+                        asm.emit_memzero_const(R11, 0, scratch_size);
+                    }
                 } else {
                     // Direct-to-output zero-copy fast path (caller already zeroed `out_ptr`!).
                     asm.load_rbx(R11, OFF_POD_OUT_PTR);
@@ -2169,8 +2359,12 @@ fn compile_function(
                         }
                     }
                 }
-                let _ = size;
-                asm.store_rbp(slot_disp(num_locals, sp - k), R11);
+                if let Some((_, dst_local)) = fused_local {
+                    asm.store_rbp(local_disp(dst_local), R11);
+                    pc += 1; // Skip fused `StoreLocal` (already written directly into local arena!).
+                } else {
+                    asm.store_rbp(slot_disp(num_locals, sp - k), R11);
+                }
             }
             Instruction::Pop { .. } => {
                 // Static stack height decreases by 1; zero instructions needed!
@@ -2526,9 +2720,24 @@ fn compile_function(
                 }
                 let arg_bytes = ((*argc + usize::from(pad_stack)) * 8) as i32;
                 if eligible.contains(&target.raw()) {
+                    if let Some((scratch_disp, save_out_disp, ret_sz, has_pad)) =
+                        call_scratches[pc]
+                    {
+                        asm.load_rbx(RAX, OFF_POD_OUT_PTR);
+                        asm.store_rbp(save_out_disp, RAX);
+                        asm.lea_rbp(R11, scratch_disp);
+                        if has_pad {
+                            asm.emit_memzero_const(R11, 0, ret_sz);
+                        }
+                        asm.store_rbx(OFF_POD_OUT_PTR, R11);
+                    }
                     let cp = asm.call_placeholder();
                     pending_calls.push((cp, target.raw()));
                     asm.add_rsp(arg_bytes);
+                    if let Some((_, save_out_disp, _, _)) = call_scratches[pc] {
+                        asm.load_rbp(R11, save_out_disp);
+                        asm.store_rbx(OFF_POD_OUT_PTR, R11);
+                    }
                     if callee_sig.return_type != Type::Unit {
                         asm.store_rbp(slot_disp(num_locals, sp - *argc), RAX);
                     }
@@ -2585,6 +2794,18 @@ fn compile_function(
             }
             Instruction::ReturnValue { .. } => {
                 asm.load_rbp(RAX, slot_disp(num_locals, sp - 1));
+                if let Some(ret_size) = ret_pod_struct_size {
+                    // Materialize returned struct into `[rbx + OFF_POD_OUT_PTR]` BEFORE
+                    // tearing down our stack frame so local/scratch returns stay safe
+                    // across both top-level trampolines and nested POD-to-POD calls.
+                    asm.load_rbx(R11, OFF_POD_OUT_PTR);
+                    asm.emit_slice(&[0x4C, 0x39, 0xD8]); // cmp rax, r11
+                    let already = asm.jcc_placeholder(CC_E);
+                    asm.emit_memcpy_const(R11, 0, RAX, 0, ret_size);
+                    asm.mov_rr(RAX, R11);
+                    let done_ret = asm.pos();
+                    asm.patch_rel32(already, done_ret)?;
+                }
                 asm.emit_slice(&[0x49, 0xFF, 0xCF]); // dec r15
                 asm.mov_rr(RSP, RBP);
                 asm.pop_r(RBP);

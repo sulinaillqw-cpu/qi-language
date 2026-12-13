@@ -6,14 +6,15 @@
 
 | 产物 | 版本 | 字节码/制品 | 说明 |
 | --- | --- | --- | --- |
-| `qi-toolchain-1.6.2-windows-x64.zip` / 目录 `qi-toolchain-1.6.2-windows-x64/` | **`qi 1.6.2`** | `v16`（兼容 `v10–v16`） | 与 `README.md` / `docs/language-reference/REFERENCE.md` 完全对齐：含 `qi.exe`（`const` / `@layout(c)` / `qi_std.jin_abi` 含 `Motor64` & `BallF64`）、`qi_runtime_capi.dll`（含 `qi_runtime_invoke_frame_batch` & `qi_runtime_math_*`）、`qi_runtime_capi.h`、完整 `qi_std`、`qi_ext`、一键复现 `scripts/bench/` 与 `SHA256SUMS.txt` |
-| `qi-toolchain-1.6.1-windows-x64.zip` / 目录 `qi-toolchain-1.6.1-windows-x64/` | **`qi 1.6.1`** | `v16` | 上一代 `v1.6.1` 产品化归档包（保留可比对） |
+| `qi-toolchain-1.7.0-windows-x64.zip` / 目录 `qi-toolchain-1.7.0-windows-x64/` | **`qi 1.7.0`** | `v16`（兼容 `v10–v16`） | 与 `README.md` / `docs/language-reference/REFERENCE.md` 完全对齐：含 `qi.exe`（一等 `policy table` + 编译器自动 AC 融合 + `lyi_vm` 零 `unsafe` TLS 值池 + x86-64/AArch64 无箱 Frame JIT 含 POD-to-POD 与 `[T; N]` 局部直写）、`qi_runtime_capi.dll`、`qi_runtime_capi.h`、完整 `qi_std`、`qi_ext`、一键复现 `scripts/bench/` 与 `SHA256SUMS.txt` |
+| `qi-toolchain-1.6.2-windows-x64.zip` / 目录 `qi-toolchain-1.6.2-windows-x64/` | **`qi 1.6.2`** | `v16` | 上一代 `v1.6.2` 归档包（保留可比对） |
+| `qi-toolchain-1.6.1-windows-x64.zip` / 目录 `qi-toolchain-1.6.1-windows-x64/` | **`qi 1.6.1`** | `v16` | `v1.6.1` 产品化归档包（保留可比对） |
 
 验证命令：
 
 ```powershell
-.\dist\qi-toolchain-1.6.2-windows-x64\qi.exe --version
-# 预期输出: qi 1.6.2 (shared lyi VM, latest artifact v16, reads v10/v11/v12/v13/v14/v15/v16)
+.\dist\qi-toolchain-1.7.0-windows-x64\qi.exe --version
+# 预期输出: qi 1.7.0 (shared lyi VM, latest artifact v16, reads v10/v11/v12/v13/v14/v15/v16)
 ```
 
 ---

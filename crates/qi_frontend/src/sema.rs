@@ -29,6 +29,8 @@ use crate::ast::*;
 mod application_extensions;
 #[path = "arrays.rs"]
 mod arrays;
+#[path = "auto_ac.rs"]
+mod auto_ac;
 #[path = "closures.rs"]
 mod closures;
 #[path = "consts.rs"]
@@ -43,6 +45,8 @@ mod modules;
 mod navigation;
 #[path = "operators.rs"]
 mod operators;
+#[path = "policy_table.rs"]
+mod policy_table;
 #[path = "traits.rs"]
 mod traits;
 pub(crate) use navigation::DefinitionIndex;
@@ -191,6 +195,9 @@ fn analyze_units_profile(
     let folded_consts =
         consts::lower_units(units, observe).map_err(|error| vec![error])?;
     let units = folded_consts.as_deref().unwrap_or(units);
+    let lowered_tables =
+        policy_table::lower_units(units, observe).map_err(|error| vec![error])?;
+    let units = lowered_tables.as_deref().unwrap_or(units);
     let lowered_arrays =
         arrays::lower_units(units, observe).map_err(|error| vec![error])?;
     let units = lowered_arrays.as_deref().unwrap_or(units);
@@ -3263,6 +3270,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         right: &Expr,
         span: Span,
     ) -> Result<TypedExpr, SemanticError> {
+        if op == BinOp::Or {
+            if let Some(fused) = self.try_fuse_or_contains_chain(context, left, right, span)? {
+                return Ok(fused);
+            }
+        }
         let mut typed_left = self.type_expr(context, left)?;
         if matches!(op, BinOp::And | BinOp::Or) {
             let right_pending_start = context.pending_stmts.len();

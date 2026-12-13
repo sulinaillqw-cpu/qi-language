@@ -30,8 +30,8 @@ pub use checked_vm::{
 };
 
 pub use checked_value::{
-    CheckedValue, CheckedValueKind, ListPolicy, ListUsage, ValueContext, ValueError,
-    ValueLimitKind, ValueLimits, ValueMetrics, ValueUsage,
+    clear_tls_value_pool, CheckedValue, CheckedValueKind, ListPolicy, ListUsage, ValueContext,
+    ValueError, ValueLimitKind, ValueLimits, ValueMetrics, ValueUsage,
 };
 
 pub use vm::{

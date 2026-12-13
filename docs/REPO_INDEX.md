@@ -2,23 +2,23 @@
 
 为避免新开发者或评审者混淆当前主线代码与早期过程档案，本索引明确区分各目录身份：
 
-## 一、当前活跃主线（`v1.6.2`，已编译验证）
+## 一、当前活跃主线（`v1.7.0`，已编译验证）
 
 | 路径 | 角色 | 状态 |
 | --- | --- | --- |
-| `crates/qi_frontend`、`crates/qi_cli`、`crates/qi_jit`、`crates/qi_wasm` | Qi 编译器前端（含 `const` / `@layout(c)`）、CLI/LSP/DAP/MCP、原生 x86-64/ARM64 JIT 与 WASM 运行时 | ✅ 活跃主线 (`v1.6.2`) |
+| `crates/qi_frontend`、`crates/qi_cli`、`crates/qi_jit`、`crates/qi_wasm` | Qi 编译器前端（含 `const` / `@layout(c)` / 一等 `policy table` / 编译器自动 AC 融合）、CLI/LSP/DAP/MCP、原生 x86-64/ARM64 无箱 Frame JIT 与 WASM 运行时 | ✅ 活跃主线 (`v1.7.0`) |
 | `crates/qi_host_sdk`、`crates/qi_runtime_capi`、`crates/qi_runtime_napi`、`crates/qi_runtime_jni` | 嵌入式宿主 SDK（含 `non_matrix_math` & Jin v30.1 `lyi-cabi/1.0`）与 C ABI / N-API（含 `qi_runtime_invoke_frame_batch` & `qi_runtime_math_*`，零句柄泄漏） | ✅ 活跃主线 |
 | `libraries/qi_std/` | 官方标准库（`decimal`/`json`/`pattern`/`bytes`/`hash`/`codec`/`jwt`/`datetime`/`net`/`text`/`list`/`set`/`jin_abi`，已内嵌进 `qi.exe` 自动挂载） | ✅ `qi test` 28/28 全绿 |
 | `libraries/qi_ext/` | 官方领域外库（`code_lint`、`curriculum`、`guardrails`，与核心 VM 解耦） | ✅ 活跃主线 |
 | `sdk/` | Python (`ctypes`)、Node (`N-API`)、Go (`cgo`)、Java (`JNI`)、C99 宿主绑定与回归测试（含批量零拷贝 Frame API） | ✅ 活跃主线 |
-| `docs/language-reference/REFERENCE.md` | 与 `v1.6.2` 严格同步的完整语言与 CLI 参考手册 | ✅ 最新权威文档 |
+| `docs/language-reference/REFERENCE.md` | 与 `v1.7.0` 严格同步的完整语言与 CLI 参考手册 | ✅ 最新权威文档 |
 | `scripts/bench/` | 与 `README.md` 逐项对应的一键可复现基准测试套件（区分“进程内常驻”与“CLI 含冷启”双口径） | ✅ 一键复现 |
-| `dist/qi-toolchain-1.6.2-windows-x64/` | 与 `v1.6.2` 对齐的最新可执行发行包（详见 `dist/README.md`） | ✅ 最新发行包 |
+| `dist/qi-toolchain-1.7.0-windows-x64/` | 与 `v1.7.0` 对齐的最新可执行发行包（详见 `dist/README.md`） | ✅ 最新发行包 |
 | `native_bootstrap/` | 零 Rust / 零 CRT 纯 Jin + 纯 Qi 自举底座（PE 仅导入 `kernel32.dll + shell32.dll`，`SHA-256(C2) == SHA-256(C3)`） | ✅ 实验验证通过（零 Rust 路线） |
 
 ## 二、历史冻结归档与早期过程文档（2026-11-12 ~ 11-17，只读留档）
 
-根目录下的以下文档属于早期 `v0.1–v0.3` 迭代期的设计稿、需求状态机和历史验收记录，**保留以供审计回溯，不代表当前 `v1.6.2` 行为**（请以 `README.md` 和 `docs/language-reference/REFERENCE.md` 为准）：
+根目录下的以下文档属于早期 `v0.1–v0.3` 迭代期的设计稿、需求状态机和历史验收记录，**保留以供审计回溯，不代表当前 `v1.7.0` 行为**（请以 `README.md` 和 `docs/language-reference/REFERENCE.md` 为准）：
 
 - `SPEC.md`、`SPEC_RECOVERY.md`、`REQUIREMENTS.md`、`REQUIREMENTS_CHANGELOG.md`、`REQUIREMENTS_STATE.json`
 - `CHECK_REPORT.md`、`CONSTRUCTION_LOG.md`、`CODEX_CONTEXT.txt`、`EXECUTION_BRIEF.en.md`

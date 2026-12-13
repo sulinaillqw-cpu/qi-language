@@ -1,10 +1,10 @@
-# Qi 语言参考（v1.6.2）
+# Qi 语言参考（v1.7.0）
 
-> 本文档与当前 `qi 1.6.2`（共享字节码 `v16`，支持读取 `v10–v16` 制品）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
+> 本文档与当前 `qi 1.7.0`（共享字节码 `v16`，支持读取 `v10–v16` 制品）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
 
 ## 1. 程序结构、词法与基本类型
 
-普通程序入口为 `fun main() { ... }`，参数为空且返回 `Unit`。顶层支持 `const`、`fun`、`struct`、`enum`、`interface`、`impl` 声明。**语句通过换行分隔，不使用分号 `;`**（块末 `}` 可直接结束最后一条语句）；单行注释从 `//` 延续至行尾，`///` 为文档注释（LSP Hover/补全自动提取）。
+普通程序入口为 `fun main() { ... }`，参数为空且返回 `Unit`。顶层支持 `const`、`policy table`、`fun`、`struct`、`enum`、`interface`、`impl` 声明。**语句通过换行分隔，不使用分号 `;`**（块末 `}` 可直接结束最后一条语句）；单行注释从 `//` 延续至行尾，`///` 为文档注释（LSP Hover/补全自动提取）。
 
 ```qi
 struct Point {
@@ -160,9 +160,36 @@ fun run_all(guards: List<Guard>, payload: String) -> Int {
 - 异构 `List<Guard>`、接口参数、接口返回值及带接口标注的 `let g: Guard = SqlGuard(strict: true)` 支持自动协变装箱；也可显式调用 `Guard::from(value)` 装箱。
 - 冲突方法名触发 `QI4705`，缺失实现/签名不符触发 `QI4701–QI4704`。
 
+## 4.5 一等 `policy table` 声明与编译器自动 AC 融合（v1.7.0）
+
+### 一等 `policy table`（静态冲突/死规则审计 + $O(\log R)$ 平衡 BSP 决策树）
+
+`policy table` 使用上下文关键字 `policy table`、`when`、`default`（零保留字破坏，普通变量仍可命名 `policy`/`table`/`when`/`default`），编译期执行完备性与死规则静态审计，并将整个策略表直接降级为平衡 $O(\log R)$ 二分空间划分（BSP）决策树，自动享受无箱 Frame JIT（x86-64 / AArch64）与全量协作式限额：
+
+```qi
+const HIGH_RISK: Int = 900
+
+pub policy table risk_route(score: Int, tier: Int) -> Int {
+    when score >= HIGH_RISK && tier >= 2 => 3
+    when score in 500..899, tier >= 1 => 2
+    when score >= 200 => 1
+    default => 0
+}
+```
+
+- 谓词支持 `==`、`>=`、`>`、`<=`、`<=`、`<`、`in lo..hi` 与通配符 `_`，同一条 `when` 中多个条件可用 `,` 或 `&&` 连接，边界值支持 `Int` 常量表达式与模块 `const` 折叠。
+- 编译期静态审计：
+  - `QI4801`：非法表结构（非 `Int` 参数、未知参数、非常量边界、或空区间/自相矛盾区间如 `x >= 100, x <= 50`）。
+  - `QI4802`：死规则 / 遮蔽规则（精确检测**单条先序支配**与**多条先序规则区间并集完全覆盖**）。
+  - `QI4803`：缺少必选 `default => <expr>` 兜底分支。
+
+### 编译器自动多模式融合（Auto-AC Fusion）
+
+当 `||` 逻辑链中出现针对同一纯 `String` 表达式的 $\ge 4$ 个不同非空字面量 `s.contains("...")` / `string_contains(s, "...")` 检查时，编译器语义层自动将其融合为单次线性时间 **Byte-Class 压缩 DFA Aho-Corasick** 原语扫描（含零 `unsafe` SWAR 8 字节首字符快筛与 4 字节展开 L1 根态跳过），同时严格保持周围非融合项的短路求值顺序，且绝不误触 `Map<String, V>.contains`。
+
 ## 5. 统一零 JSON 三层二进制模型：`Frame`（`@layout(c)`）、`View`（`JTP-1`）与 `Wire`（`QI_BIN_ABI_V1`）
 
-声明 **`@layout(c)`** / **`@layout(c, size = N)`**（与旧属性 `@repr(c)` / `@repr(c, size = N)` 100% 等价兼容）固定 C99 布局二进制帧结构体，可通过 `qi_runtime_invoke_pod` / **`qi_runtime_invoke_frame_batch`**（批量零拷贝帧直通，Python/Node 均摊延迟压至 `< 0.3 µs`）走无装箱原生 x86-64 JIT 热路径（零 JSON、零堆分配）：
+声明 **`@layout(c)`** / **`@layout(c, size = N)`**（与旧属性 `@repr(c)` / `@repr(c, size = N)` 100% 等价兼容）固定 C99 布局二进制帧结构体，可通过 `qi_runtime_invoke_pod` / **`qi_runtime_invoke_frame_batch`**（批量零拷贝帧直通，Python/Node 均摊延迟压至 `< 0.3 µs`）走无装箱原生 x86-64 / AArch64 Frame JIT 热路径（支持跨函数 POD-to-POD 调用、`&&`/`||` 逻辑助手与 `[T; N]` 局部直写融合，零 JSON、零堆分配）：
 
 ```qi
 import qi_std.decimal as dec

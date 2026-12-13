@@ -11,8 +11,26 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     mem::size_of,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        Arc,
+    },
 };
+
+static NEXT_SCHEMA_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct SchemaIdentity(u64);
+
+impl fmt::Debug for SchemaIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("()")
+    }
+}
+
+fn next_schema_identity() -> SchemaIdentity {
+    SchemaIdentity(NEXT_SCHEMA_IDENTITY.fetch_add(1, AtomicOrdering::Relaxed))
+}
 
 /// The closed set of member types admitted by this schema slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,7 +245,7 @@ impl std::error::Error for SchemaError {}
 
 #[derive(Debug)]
 struct SchemaData {
-    identity: Arc<()>,
+    identity: SchemaIdentity,
     declarations: Vec<RawDecl>,
     lists: Vec<RawListElement>,
 }
@@ -239,8 +257,9 @@ pub struct Schema {
 }
 
 impl PartialEq for Schema {
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data.identity, &other.data.identity)
+        self.data.identity == other.data.identity
     }
 }
 
@@ -271,8 +290,9 @@ impl fmt::Debug for ListTypeId {
     }
 }
 impl PartialEq for ListTypeId {
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data.identity, &other.data.identity) && self.index == other.index
+        self.data.identity == other.data.identity && self.index == other.index
     }
 }
 impl Eq for ListTypeId {}
@@ -283,14 +303,15 @@ impl PartialOrd for ListTypeId {
 }
 impl Ord for ListTypeId {
     fn cmp(&self, other: &Self) -> Ordering {
-        Arc::as_ptr(&self.data.identity)
-            .cmp(&Arc::as_ptr(&other.data.identity))
+        self.data
+            .identity
+            .cmp(&other.data.identity)
             .then_with(|| self.index.cmp(&other.index))
     }
 }
 impl Hash for ListTypeId {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.data.identity).hash(state);
+        self.data.identity.hash(state);
         self.index.hash(state);
     }
 }
@@ -304,8 +325,9 @@ impl fmt::Debug for SchemaTypeId {
 }
 
 impl PartialEq for SchemaTypeId {
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data.identity, &other.data.identity) && self.index == other.index
+        self.data.identity == other.data.identity && self.index == other.index
     }
 }
 
@@ -319,15 +341,16 @@ impl PartialOrd for SchemaTypeId {
 
 impl Ord for SchemaTypeId {
     fn cmp(&self, other: &Self) -> Ordering {
-        Arc::as_ptr(&self.data.identity)
-            .cmp(&Arc::as_ptr(&other.data.identity))
+        self.data
+            .identity
+            .cmp(&other.data.identity)
             .then_with(|| self.index.cmp(&other.index))
     }
 }
 
 impl Hash for SchemaTypeId {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.data.identity).hash(state);
+        self.data.identity.hash(state);
         self.index.hash(state);
     }
 }
@@ -345,7 +368,7 @@ impl Schema {
         check_allocation::<SchemaData>(1)?;
         Ok(Self {
             data: Arc::new(SchemaData {
-                identity: Arc::new(()),
+                identity: next_schema_identity(),
                 declarations,
                 lists: Vec::new(),
             }),
@@ -378,8 +401,9 @@ impl Schema {
             })
     }
 
+    #[inline]
     pub fn list_element(&self, id: &ListTypeId) -> Result<RawListElement, SchemaError> {
-        if !Arc::ptr_eq(&self.data.identity, &id.data.identity) {
+        if self.data.identity != id.data.identity {
             return Err(SchemaError::ForeignListSchema);
         }
         self.data
@@ -420,8 +444,9 @@ impl Schema {
     }
 
     /// Returns only an immutable declaration from this same schema instance.
+    #[inline]
     pub fn declaration(&self, id: &SchemaTypeId) -> Result<&RawDecl, SchemaError> {
-        if !Arc::ptr_eq(&self.data.identity, &id.data.identity) {
+        if self.data.identity != id.data.identity {
             return Err(SchemaError::ForeignSchema {
                 type_id: id.data.declarations[id.index].id,
             });
@@ -524,7 +549,7 @@ impl Schema {
         });
         let mut validated = Self::validate_with_lists(&raw, &lists, limits, list_limits)?;
         let data = Arc::get_mut(&mut validated.data).ok_or(SchemaError::ArithmeticOverflow)?;
-        data.identity = self.data.identity.clone();
+        data.identity = self.data.identity;
         self.data = validated.data;
         self.type_id(id)
             .ok_or(SchemaError::ForeignSchema { type_id: id })
@@ -544,6 +569,74 @@ impl Schema {
                 referenced_id: declaration.id,
             }),
         }
+    }
+
+    /// Compares a `RawType` resolved in this schema against `expected` without cloning `Arc<SchemaData>`.
+    #[inline]
+    pub fn raw_type_equals(&self, raw: RawType, expected: &crate::Type) -> Result<bool, SchemaError> {
+        Ok(match raw {
+            RawType::String => matches!(expected, crate::Type::String),
+            RawType::Bool => matches!(expected, crate::Type::Bool),
+            RawType::Int => matches!(expected, crate::Type::Int),
+            RawType::Float => matches!(expected, crate::Type::Float),
+            RawType::OptionInt => matches!(expected, crate::Type::OptionInt),
+            RawType::ResultInt => matches!(expected, crate::Type::ResultInt),
+            RawType::Named(raw_id) => {
+                let index = self
+                    .data
+                    .declarations
+                    .iter()
+                    .position(|decl| decl.id == raw_id)
+                    .ok_or(SchemaError::ForeignSchema { type_id: raw_id })?;
+                if matches!(
+                    self.data.declarations[index].kind,
+                    RawDeclKind::Function { .. }
+                ) {
+                    return Err(SchemaError::InvalidTypeKind {
+                        referenced_id: raw_id,
+                    });
+                }
+                matches!(
+                    expected,
+                    crate::Type::Named(id)
+                        if id.data.identity == self.data.identity && id.index == index
+                )
+            }
+            RawType::Function(raw_id) => {
+                let index = self
+                    .data
+                    .declarations
+                    .iter()
+                    .position(|decl| decl.id == raw_id)
+                    .ok_or(SchemaError::ForeignSchema { type_id: raw_id })?;
+                if !matches!(
+                    self.data.declarations[index].kind,
+                    RawDeclKind::Function { .. }
+                ) {
+                    return Err(SchemaError::InvalidTypeKind {
+                        referenced_id: raw_id,
+                    });
+                }
+                matches!(
+                    expected,
+                    crate::Type::Function(id)
+                        if id.data.identity == self.data.identity && id.index == index
+                )
+            }
+            RawType::List(element) => {
+                let index = self
+                    .data
+                    .lists
+                    .iter()
+                    .position(|candidate| *candidate == element)
+                    .ok_or(SchemaError::ForeignListSchema)?;
+                matches!(
+                    expected,
+                    crate::Type::List(id)
+                        if id.data.identity == self.data.identity && id.index == index
+                )
+            }
+        })
     }
 
     /// Resolves a complete member/signature type in this schema identity.
@@ -1531,7 +1624,7 @@ fn validate_list_schema(
     check_allocation::<SchemaData>(1)?;
     Ok(Schema {
         data: Arc::new(SchemaData {
-            identity: Arc::new(()),
+            identity: next_schema_identity(),
             declarations,
             lists: validation.elements,
         }),

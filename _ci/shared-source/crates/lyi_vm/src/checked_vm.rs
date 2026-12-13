@@ -4,7 +4,7 @@
 //! instruction clone, unmetered argument clone, process I/O or raw-program
 //! execution path is used. Errors expose counters, never partial output.
 
-use std::fmt;
+use std::{cell::RefCell, fmt};
 
 use lyi_bytecode::{
     BytecodeProfile, BytecodeProgram, FunctionId, FunctionSignature, Instruction, Type,
@@ -14,7 +14,7 @@ use lyi_diagnostics::Span;
 use lyi_hir::schema::{RawDeclKind, Schema, SchemaTypeId};
 use lyi_stdlib::{STRING_CHAR_AT_NAME, STRING_FROM_CHAR_NAME, STRING_WITH_CHAR_AT_NAME};
 
-use crate::checked_control::{CheckedControl, CheckedFailure};
+use crate::checked_control::{CheckedControl, CheckedFailure, MeteredVec};
 use crate::checked_value::{FAST_TY_COMPLEX, FAST_TY_UNIT};
 use crate::compact_code::{
     CompactOp, CompactProgram, OP_CALL, OP_COLD, OP_CONST_BOOL, OP_CONST_INT32, OP_CONST_INT64,
@@ -273,16 +273,17 @@ fn run_entry(
         values
             .bind_program(verified.identity())
             .map_err(|error| (CheckedFailure::value(error, None), Vec::new()))?;
+        let scratch = take_vm_scratch();
         let mut engine = Engine {
             verified,
             program,
             limits,
             control: &mut control,
             values: &mut values,
-            operands: Vec::new(),
-            frames: Vec::new(),
-            param_storage: Vec::new(),
-            local_storage: Vec::new(),
+            operands: MeteredVec::from_reused(scratch.operands),
+            frames: MeteredVec::from_reused(scratch.frames),
+            param_storage: MeteredVec::from_reused(scratch.param_storage),
+            local_storage: MeteredVec::from_reused(scratch.local_storage),
             frame_slots: 0,
             stdout: String::new(),
             char_cursor: None,
@@ -357,6 +358,70 @@ struct Frame {
     local_len: usize,
 }
 
+const TLS_MAX_OPERANDS_CAP: usize = 2048;
+const TLS_MAX_FRAMES_CAP: usize = 64;
+const TLS_MAX_PARAMS_CAP: usize = 512;
+const TLS_MAX_LOCALS_CAP: usize = 512;
+
+struct TlsVmScratch {
+    operands: Vec<CheckedValue>,
+    frames: Vec<Frame>,
+    param_storage: Vec<CheckedValue>,
+    local_storage: Vec<Option<CheckedValue>>,
+}
+
+impl TlsVmScratch {
+    const fn empty() -> Self {
+        Self {
+            operands: Vec::new(),
+            frames: Vec::new(),
+            param_storage: Vec::new(),
+            local_storage: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static TLS_VM_SCRATCH: RefCell<Option<TlsVmScratch>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn take_vm_scratch() -> TlsVmScratch {
+    TLS_VM_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(TlsVmScratch::empty)
+}
+
+#[inline]
+fn return_vm_scratch(mut scratch: TlsVmScratch) {
+    // Clear values BEFORE borrowing TLS so dropped CheckedValues never contend with this RefCell.
+    scratch.operands.clear();
+    scratch.frames.clear();
+    scratch.param_storage.clear();
+    scratch.local_storage.clear();
+    if scratch.operands.capacity() > TLS_MAX_OPERANDS_CAP {
+        scratch.operands = Vec::new();
+    }
+    if scratch.frames.capacity() > TLS_MAX_FRAMES_CAP {
+        scratch.frames = Vec::new();
+    }
+    if scratch.param_storage.capacity() > TLS_MAX_PARAMS_CAP {
+        scratch.param_storage = Vec::new();
+    }
+    if scratch.local_storage.capacity() > TLS_MAX_LOCALS_CAP {
+        scratch.local_storage = Vec::new();
+    }
+    let _ = TLS_VM_SCRATCH.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            if slot.is_none() {
+                *slot = Some(scratch);
+            }
+        }
+    });
+}
+
 // A single immutable buffer stays alive while its scan position is cached. The
 // address is only compared, never dereferenced, and cannot be reused while the
 // owner is retained. This adds fixed storage and performs no value copies.
@@ -374,15 +439,27 @@ struct Engine<'p, 'c, 'l, 's, 'o> {
     limits: &'l CheckedExecutionLimits,
     control: &'c mut CheckedControl<'l>,
     values: &'c mut ValueContext,
-    operands: Vec<CheckedValue>,
-    frames: Vec<Frame>,
-    param_storage: Vec<CheckedValue>,
-    local_storage: Vec<Option<CheckedValue>>,
+    operands: MeteredVec<CheckedValue>,
+    frames: MeteredVec<Frame>,
+    param_storage: MeteredVec<CheckedValue>,
+    local_storage: MeteredVec<Option<CheckedValue>>,
     frame_slots: usize,
     stdout: String,
     char_cursor: Option<StringCharCursor>,
     system: Option<&'s mut dyn SystemGateway>,
     observer: Option<&'o mut dyn ExecutionObserver>,
+}
+
+impl Drop for Engine<'_, '_, '_, '_, '_> {
+    fn drop(&mut self) {
+        let scratch = TlsVmScratch {
+            operands: self.operands.take_inner(),
+            frames: self.frames.take_inner(),
+            param_storage: self.param_storage.take_inner(),
+            local_storage: self.local_storage.take_inner(),
+        };
+        return_vm_scratch(scratch);
+    }
 }
 
 impl Engine<'_, '_, '_, '_, '_> {
@@ -734,7 +811,7 @@ impl Engine<'_, '_, '_, '_, '_> {
             .filter(|index| *index >= base)
             .ok_or_else(|| invalid(Some(span)))?;
         self.values
-            .validate_type(&self.operands[start], &Type::Function(ty.clone()))
+            .validate_function_type(&self.operands[start], ty)
             .map_err(|error| CheckedFailure::value(error, Some(span)))?;
         let (target, captures, _) = self
             .values
@@ -755,10 +832,10 @@ impl Engine<'_, '_, '_, '_, '_> {
             .zip(&signature.parameter_types)
             .enumerate()
         {
-            if index % 64 == 0 {
+            if index % 64 == 0 && index > 0 {
                 self.control.checkpoint(Some(span))?;
             }
-            self.control.charge_work(1, Some(span))?;
+            self.control.charge_work_fast(1, Some(span))?;
             self.values
                 .validate_type(argument, expected)
                 .map_err(|error| CheckedFailure::value(error, Some(span)))?;
@@ -766,15 +843,15 @@ impl Engine<'_, '_, '_, '_, '_> {
         let depth = sum(self.frames.len(), 1, Some(span))?;
         let own_slots = sum(count, function.local_count, Some(span))?;
         let slots = sum(self.frame_slots, own_slots, Some(span))?;
-        self.control.ensure_frame(depth, slots, Some(span))?;
+        self.control.ensure_frame_fast(depth, slots, Some(span))?;
         let param_base = self.param_storage.len();
         let local_base = self.local_storage.len();
-        self.control.reserve(&mut self.frames, 1, Some(span))?;
+        self.control.reserve_fast(&mut self.frames, 1, Some(span))?;
         self.control
-            .reserve(&mut self.param_storage, count, Some(span))?;
+            .reserve_fast(&mut self.param_storage, count, Some(span))?;
         self.control
-            .reserve(&mut self.local_storage, function.local_count, Some(span))?;
-        self.control.charge_work(
+            .reserve_fast(&mut self.local_storage, function.local_count, Some(span))?;
+        self.control.charge_work_fast(
             to_u64(
                 sum(sum(own_slots, argc, Some(span))?, 2, Some(span))?,
                 Some(span),
@@ -782,7 +859,7 @@ impl Engine<'_, '_, '_, '_, '_> {
             Some(span),
         )?;
         for (index, capture) in captures.iter().enumerate() {
-            if index % 64 == 0 {
+            if index % 64 == 0 && index > 0 {
                 if let Err(err) = self.control.checkpoint(Some(span)) {
                     self.param_storage.truncate(param_base);
                     return Err(err);

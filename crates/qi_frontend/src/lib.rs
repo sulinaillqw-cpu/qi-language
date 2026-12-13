@@ -341,6 +341,7 @@ fn analyze_profile_indexed(
         .iter()
         .map(|unit| {
             unit.functions.len()
+                + unit.policy_tables.len()
                 + unit
                     .impls
                     .iter()

@@ -6,7 +6,15 @@
 //! are outside these limits. Workspace reservations and saved state slots are
 //! cumulative and are not refunded on release or on fixed-point reprocessing.
 
-use std::{fmt, mem::size_of, sync::Arc};
+use std::{
+    fmt,
+    mem::size_of,
+    num::NonZeroU64,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
 use lyi_diagnostics::Span;
 use lyi_hir::{
@@ -126,15 +134,26 @@ pub struct VerifiedProgram {
     usage: PreparationUsage,
 }
 
-/// A process-local immutable invocation identity. Separate preparations differ.
-#[derive(Debug, Clone)]
-pub struct ProgramIdentity(Arc<()>);
-impl PartialEq for ProgramIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+static NEXT_PROGRAM_IDENTITY: AtomicU64 = AtomicU64::new(1);
+
+fn next_program_identity() -> ProgramIdentity {
+    loop {
+        let id = NEXT_PROGRAM_IDENTITY.fetch_add(1, Ordering::Relaxed);
+        if let Some(nz) = NonZeroU64::new(id) {
+            return ProgramIdentity(nz);
+        }
     }
 }
-impl Eq for ProgramIdentity {}
+
+/// A process-local immutable invocation identity. Separate preparations differ.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProgramIdentity(NonZeroU64);
+
+impl fmt::Debug for ProgramIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProgramIdentity(())")
+    }
+}
 
 impl VerifiedProgram {
     pub fn identity(&self) -> &ProgramIdentity {
@@ -216,7 +235,7 @@ fn prepare_with_profile(
     budget.workspace::<BytecodeProgram>(1, Location::global())?;
     let usage = budget.usage;
     Ok(VerifiedProgram {
-        identity: ProgramIdentity(Arc::new(())),
+        identity: next_program_identity(),
         program: Arc::new(program),
         usage,
     })

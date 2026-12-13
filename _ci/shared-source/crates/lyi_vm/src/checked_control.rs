@@ -1,5 +1,60 @@
 //! Cooperative accounting for the checked interpreter, without production defaults.
-use std::{cell::Cell, fmt, mem::size_of, time::Instant};
+use std::{
+    cell::Cell,
+    fmt,
+    mem::size_of,
+    ops::{Deref, DerefMut},
+    time::Instant,
+};
+
+/// A `Vec<T>` backed by a thread-local recycled allocation whose metered
+/// logical capacity always starts at `0` on every invocation, preserving
+/// bit-for-bit identical `workspace_bytes` and `work` limit accounting while
+/// avoiding OS `HeapAlloc`/`HeapFree` churn across calls.
+pub(crate) struct MeteredVec<T> {
+    inner: Vec<T>,
+    accounted_cap: usize,
+}
+
+impl<T> MeteredVec<T> {
+    #[inline(always)]
+    pub(crate) fn from_reused(mut inner: Vec<T>) -> Self {
+        inner.clear();
+        Self {
+            inner,
+            accounted_cap: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn take_inner(&mut self) -> Vec<T> {
+        self.accounted_cap = 0;
+        let mut vec = std::mem::take(&mut self.inner);
+        vec.clear();
+        vec
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.accounted_cap
+    }
+}
+
+impl<T> Deref for MeteredVec<T> {
+    type Target = Vec<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<T> DerefMut for MeteredVec<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
 
 use lyi_bytecode::FunctionId;
 use lyi_diagnostics::Span;
@@ -449,23 +504,27 @@ impl<'a> CheckedControl<'a> {
 
     pub(crate) fn reserve<T>(
         &mut self,
-        vec: &mut Vec<T>,
+        vec: &mut MeteredVec<T>,
         additional: usize,
         span: Option<Span>,
     ) -> Result<(), CheckedFailure> {
         self.checkpoint(span)?;
         let required = vec
+            .inner
             .len()
             .checked_add(additional)
             .ok_or_else(|| Self::overflow(span))?;
-        if required > vec.capacity() {
-            let capacity = Self::requested_capacity(vec.capacity(), required, span)?;
+        if required > vec.accounted_cap {
+            let capacity = Self::requested_capacity(vec.accounted_cap, required, span)?;
             self.workspace::<T>(capacity, span)?;
             self.charge_work(
-                u64::try_from(vec.len()).map_err(|_| Self::overflow(span))?,
+                u64::try_from(vec.inner.len()).map_err(|_| Self::overflow(span))?,
                 span,
             )?;
-            vec.reserve_exact(capacity - vec.len());
+            if capacity > vec.inner.capacity() {
+                vec.inner.reserve_exact(capacity - vec.inner.len());
+            }
+            vec.accounted_cap = capacity;
         }
         Ok(())
     }
@@ -550,15 +609,16 @@ impl<'a> CheckedControl<'a> {
     #[inline(always)]
     pub(crate) fn reserve_fast<T>(
         &mut self,
-        vec: &mut Vec<T>,
+        vec: &mut MeteredVec<T>,
         additional: usize,
         span: Option<Span>,
     ) -> Result<(), CheckedFailure> {
         let required = vec
+            .inner
             .len()
             .checked_add(additional)
             .ok_or_else(|| Self::overflow(span))?;
-        if required > vec.capacity() {
+        if required > vec.accounted_cap {
             self.reserve_grow_fast(vec, required, span)?;
         }
         Ok(())
@@ -568,17 +628,20 @@ impl<'a> CheckedControl<'a> {
     #[inline(never)]
     fn reserve_grow_fast<T>(
         &mut self,
-        vec: &mut Vec<T>,
+        vec: &mut MeteredVec<T>,
         required: usize,
         span: Option<Span>,
     ) -> Result<(), CheckedFailure> {
-        let capacity = Self::requested_capacity(vec.capacity(), required, span)?;
+        let capacity = Self::requested_capacity(vec.accounted_cap, required, span)?;
         self.workspace_fast::<T>(capacity, span)?;
         self.charge_work_fast(
-            u64::try_from(vec.len()).map_err(|_| Self::overflow(span))?,
+            u64::try_from(vec.inner.len()).map_err(|_| Self::overflow(span))?,
             span,
         )?;
-        vec.reserve_exact(capacity - vec.len());
+        if capacity > vec.inner.capacity() {
+            vec.inner.reserve_exact(capacity - vec.inner.len());
+        }
+        vec.accounted_cap = capacity;
         Ok(())
     }
 

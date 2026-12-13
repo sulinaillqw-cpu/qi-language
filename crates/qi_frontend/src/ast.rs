@@ -21,6 +21,8 @@ pub struct SourceUnit {
     pub imports: Vec<ImportDecl>,
     /// Module-level compile-time constants (`const NAME: Type = EXPR`), in source order.
     pub consts: Vec<ConstDecl>,
+    /// First-class declarative decision tables (`policy table Name(...) -> Ret { ... }`), in source order.
+    pub policy_tables: Vec<PolicyTableDecl>,
     /// Functions declared at the top level, in source order.
     pub functions: Vec<FnDecl>,
     /// Nominal type declarations, in source order.
@@ -66,6 +68,55 @@ pub struct ConstDecl {
     /// Compile-time constant initializer expression.
     pub value: Expr,
     /// `true` when declared with `priv const` (module-private).
+    pub is_private: bool,
+}
+
+/// Comparison operator inside one `policy table` `when` clause predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyPredOp {
+    Eq,
+    Ge,
+    Gt,
+    Le,
+    Lt,
+    /// Half-open integer interval `param in lo..hi` (`[lo, hi)`).
+    InRange,
+}
+
+/// One predicate inside a `policy table` rule (`param >= expr`, `param in lo..hi`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyPredicate {
+    pub param: String,
+    pub param_span: Span,
+    pub op: PolicyPredOp,
+    pub rhs: Expr,
+    /// Upper exclusive bound for `PolicyPredOp::InRange`.
+    pub rhs_end: Option<Expr>,
+    pub span: Span,
+}
+
+/// One ordered rule row inside a `policy table`: `when pred1, pred2 => result_expr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyRuleDecl {
+    pub span: Span,
+    pub predicates: Vec<PolicyPredicate>,
+    pub result: Expr,
+}
+
+/// First-class declarative decision table (`[pub|priv] policy table Name(p: Int, ...) -> Ret { ... }`).
+///
+/// Statically audited at compile time for empty ranges (`QI4801`), shadowed/dead rules
+/// (`QI4802`), and missing fallback arms (`QI4803`), then compiled to an `O(log R)`
+/// balanced BSP decision tree function eligible for unboxed native Frame JIT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyTableDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub span: Span,
+    pub params: Vec<Param>,
+    pub return_type: TypeName,
+    pub rules: Vec<PolicyRuleDecl>,
+    pub default_result: Option<(Expr, Span)>,
     pub is_private: bool,
 }
 

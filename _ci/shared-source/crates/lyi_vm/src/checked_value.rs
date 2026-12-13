@@ -18,10 +18,11 @@
 //! (1), and saved nominal-tag metadata (1). Copies/allocations are prepaid.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     fmt,
     mem::size_of,
+    ops::Deref,
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc, OnceLock,
@@ -226,31 +227,188 @@ const SCALAR_ZERO_METRICS: ValueMetrics = ValueMetrics {
     largest_string_bytes: 0,
 };
 
-#[derive(Clone)]
-struct PersistentList {
-    len: usize,
+const TLS_MAX_STRUCT_NODES: usize = 32;
+const TLS_MAX_ENUM_NODES: usize = 32;
+const TLS_MAX_FUNC_NODES: usize = 16;
+const TLS_MAX_LIST_NODES: usize = 16;
+const TLS_MAX_STRING_NODES: usize = 32;
+const TLS_MAX_LIST_CHUNKS: usize = 32;
+const TLS_MAX_RETAINED_VEC_CAP: usize = 64;
+const TLS_MAX_RETAINED_STRING_CAP: usize = 256;
+
+struct TlsValuePool {
+    structs: Vec<Arc<Node>>,
+    enums: Vec<Arc<Node>>,
+    funcs: Vec<Arc<Node>>,
+    lists: Vec<Arc<Node>>,
+    strings: Vec<Arc<Node>>,
     chunks: Vec<Arc<Vec<CheckedValue>>>,
 }
 
+impl TlsValuePool {
+    const fn new() -> Self {
+        Self {
+            structs: Vec::new(),
+            enums: Vec::new(),
+            funcs: Vec::new(),
+            lists: Vec::new(),
+            strings: Vec::new(),
+            chunks: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static TLS_VALUE_POOL: RefCell<TlsValuePool> = const { RefCell::new(TlsValuePool::new()) };
+}
+
+/// Clears the current thread's bounded value slab pool (optional host hook).
+pub fn clear_tls_value_pool() {
+    let _ = TLS_VALUE_POOL.try_with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            pool.structs.clear();
+            pool.enums.clear();
+            pool.funcs.clear();
+            pool.lists.clear();
+            pool.strings.clear();
+            pool.chunks.clear();
+        }
+    });
+}
+
+#[inline]
+fn take_chunk_arc(min_cap: usize) -> Arc<Vec<CheckedValue>> {
+    if let Ok(Some(mut arc)) = TLS_VALUE_POOL.try_with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut pool| pool.chunks.pop())
+    }) {
+        if let Some(vec) = Arc::get_mut(&mut arc) {
+            vec.clear();
+            if vec.capacity() < min_cap {
+                vec.reserve(min_cap - vec.len());
+            }
+            return arc;
+        }
+    }
+    Arc::new(Vec::with_capacity(min_cap))
+}
+
+#[cold]
+#[inline(never)]
+fn drop_pooled_chunk(mut arc: Arc<Vec<CheckedValue>>) {
+    if Arc::get_mut(&mut arc).is_some() {
+        recycle_chunk_arc(arc);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn recycle_chunk_arc(mut arc: Arc<Vec<CheckedValue>>) {
+    let Some(vec) = Arc::get_mut(&mut arc) else {
+        return;
+    };
+    // Clear children BEFORE touching TLS to prevent re-entrant RefCell borrows.
+    vec.clear();
+    if vec.capacity() > LIST_CHUNK_SIZE {
+        return;
+    }
+    let _ = TLS_VALUE_POOL.try_with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            if pool.chunks.len() < TLS_MAX_LIST_CHUNKS {
+                pool.chunks.push(arc);
+            }
+        }
+    });
+}
+
+struct PooledChunkRef(Option<Arc<Vec<CheckedValue>>>);
+
+impl PooledChunkRef {
+    #[inline(always)]
+    fn from_arc(arc: Arc<Vec<CheckedValue>>) -> Self {
+        Self(Some(arc))
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[CheckedValue] {
+        self.0
+            .as_deref()
+            .expect("live PooledChunkRef")
+            .as_slice()
+    }
+}
+
+impl Clone for PooledChunkRef {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl Drop for PooledChunkRef {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(arc) = self.0.take() {
+            drop_pooled_chunk(arc);
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ListChunks {
+    Empty,
+    Single(PooledChunkRef),
+    Multi(Vec<PooledChunkRef>),
+}
+
+#[derive(Clone)]
+struct PersistentList {
+    len: usize,
+    chunks: ListChunks,
+}
+
 impl PersistentList {
+    #[inline(always)]
     fn empty() -> Self {
         Self {
             len: 0,
-            chunks: Vec::new(),
+            chunks: ListChunks::Empty,
         }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.chunks = ListChunks::Empty;
     }
 
     fn from_slice(items: &[CheckedValue]) -> Self {
         if items.is_empty() {
             return Self::empty();
         }
+        if items.len() <= LIST_CHUNK_SIZE {
+            let mut arc = take_chunk_arc(items.len());
+            Arc::get_mut(&mut arc)
+                .expect("fresh pooled chunk")
+                .extend_from_slice(items);
+            return Self {
+                len: items.len(),
+                chunks: ListChunks::Single(PooledChunkRef::from_arc(arc)),
+            };
+        }
         let chunks = items
             .chunks(LIST_CHUNK_SIZE)
-            .map(|chunk| Arc::new(chunk.to_vec()))
+            .map(|chunk| {
+                let mut arc = take_chunk_arc(chunk.len());
+                Arc::get_mut(&mut arc)
+                    .expect("fresh pooled chunk")
+                    .extend_from_slice(chunk);
+                PooledChunkRef::from_arc(arc)
+            })
             .collect();
         Self {
             len: items.len(),
-            chunks,
+            chunks: ListChunks::Multi(chunks),
         }
     }
 
@@ -260,95 +418,217 @@ impl PersistentList {
     }
 
     #[inline(always)]
+    fn chunk_count(&self) -> usize {
+        match &self.chunks {
+            ListChunks::Empty => 0,
+            ListChunks::Single(_) => 1,
+            ListChunks::Multi(v) => v.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn chunk_len(&self, chunk_index: usize) -> usize {
+        match &self.chunks {
+            ListChunks::Empty => 0,
+            ListChunks::Single(c) => {
+                debug_assert_eq!(chunk_index, 0);
+                c.as_slice().len()
+            }
+            ListChunks::Multi(v) => v[chunk_index].as_slice().len(),
+        }
+    }
+
+    #[inline(always)]
     fn get(&self, index: usize) -> Option<&CheckedValue> {
         if index >= self.len {
             return None;
         }
-        Some(&self.chunks[index >> LIST_CHUNK_SHIFT][index & LIST_CHUNK_MASK])
+        match &self.chunks {
+            ListChunks::Empty => None,
+            ListChunks::Single(c) => c.as_slice().get(index),
+            ListChunks::Multi(v) => {
+                v[index >> LIST_CHUNK_SHIFT].as_slice().get(index & LIST_CHUNK_MASK)
+            }
+        }
     }
 
     fn iter(&self) -> impl Iterator<Item = &CheckedValue> {
-        self.chunks.iter().flat_map(|chunk| chunk.iter())
+        let slice_of_chunks: &[PooledChunkRef] = match &self.chunks {
+            ListChunks::Empty => &[],
+            ListChunks::Single(c) => std::slice::from_ref(c),
+            ListChunks::Multi(v) => v.as_slice(),
+        };
+        slice_of_chunks.iter().flat_map(|chunk| chunk.as_slice().iter())
     }
 
     fn append(&self, item: CheckedValue) -> Self {
-        let mut chunks = self.chunks.clone();
-        if self.len & LIST_CHUNK_MASK == 0 {
-            let mut tail = Vec::with_capacity(1);
-            tail.push(item);
-            chunks.push(Arc::new(tail));
-        } else {
-            let last = chunks.last_mut().expect("non-empty list has tail chunk");
-            let mut tail = Vec::with_capacity(last.len() + 1);
-            tail.extend_from_slice(last);
-            tail.push(item);
-            *last = Arc::new(tail);
-        }
-        Self {
-            len: self.len + 1,
-            chunks,
+        let new_len = self.len + 1;
+        match &self.chunks {
+            ListChunks::Empty => {
+                let mut arc = take_chunk_arc(1);
+                Arc::get_mut(&mut arc).expect("fresh pooled chunk").push(item);
+                Self {
+                    len: 1,
+                    chunks: ListChunks::Single(PooledChunkRef::from_arc(arc)),
+                }
+            }
+            ListChunks::Single(first) => {
+                let slice = first.as_slice();
+                if slice.len() < LIST_CHUNK_SIZE {
+                    let mut arc = take_chunk_arc(slice.len() + 1);
+                    let tail = Arc::get_mut(&mut arc).expect("fresh pooled chunk");
+                    tail.extend_from_slice(slice);
+                    tail.push(item);
+                    Self {
+                        len: new_len,
+                        chunks: ListChunks::Single(PooledChunkRef::from_arc(arc)),
+                    }
+                } else {
+                    let mut arc = take_chunk_arc(1);
+                    Arc::get_mut(&mut arc).expect("fresh pooled chunk").push(item);
+                    let mut chunks = Vec::with_capacity(2);
+                    chunks.push(first.clone());
+                    chunks.push(PooledChunkRef::from_arc(arc));
+                    Self {
+                        len: new_len,
+                        chunks: ListChunks::Multi(chunks),
+                    }
+                }
+            }
+            ListChunks::Multi(existing) => {
+                let mut chunks = existing.clone();
+                if self.len & LIST_CHUNK_MASK == 0 {
+                    let mut arc = take_chunk_arc(1);
+                    Arc::get_mut(&mut arc).expect("fresh pooled chunk").push(item);
+                    chunks.push(PooledChunkRef::from_arc(arc));
+                } else {
+                    let last = chunks.last_mut().expect("non-empty list has tail chunk");
+                    let slice = last.as_slice();
+                    let mut arc = take_chunk_arc(slice.len() + 1);
+                    let tail = Arc::get_mut(&mut arc).expect("fresh pooled chunk");
+                    tail.extend_from_slice(slice);
+                    tail.push(item);
+                    *last = PooledChunkRef::from_arc(arc);
+                }
+                Self {
+                    len: new_len,
+                    chunks: ListChunks::Multi(chunks),
+                }
+            }
         }
     }
 
     fn set(&self, index: usize, item: CheckedValue) -> Self {
-        let chunk_index = index >> LIST_CHUNK_SHIFT;
-        let offset = index & LIST_CHUNK_MASK;
-        let mut chunks = self.chunks.clone();
-        let mut chunk = chunks[chunk_index].as_ref().clone();
-        chunk[offset] = item;
-        chunks[chunk_index] = Arc::new(chunk);
-        Self {
-            len: self.len,
-            chunks,
+        match &self.chunks {
+            ListChunks::Empty => unreachable!("set on empty list"),
+            ListChunks::Single(first) => {
+                let slice = first.as_slice();
+                let mut arc = take_chunk_arc(slice.len());
+                let chunk = Arc::get_mut(&mut arc).expect("fresh pooled chunk");
+                chunk.extend_from_slice(slice);
+                chunk[index] = item;
+                Self {
+                    len: self.len,
+                    chunks: ListChunks::Single(PooledChunkRef::from_arc(arc)),
+                }
+            }
+            ListChunks::Multi(existing) => {
+                let chunk_index = index >> LIST_CHUNK_SHIFT;
+                let offset = index & LIST_CHUNK_MASK;
+                let mut chunks = existing.clone();
+                let slice = chunks[chunk_index].as_slice();
+                let mut arc = take_chunk_arc(slice.len());
+                let chunk = Arc::get_mut(&mut arc).expect("fresh pooled chunk");
+                chunk.extend_from_slice(slice);
+                chunk[offset] = item;
+                chunks[chunk_index] = PooledChunkRef::from_arc(arc);
+                Self {
+                    len: self.len,
+                    chunks: ListChunks::Multi(chunks),
+                }
+            }
         }
     }
 
     fn remove(&self, index: usize) -> Self {
-        let chunk_index = index >> LIST_CHUNK_SHIFT;
-        let offset = index & LIST_CHUNK_MASK;
         let new_len = self.len - 1;
         if new_len == 0 {
             return Self::empty();
         }
-        if chunk_index + 1 == self.chunks.len() {
-            let mut chunks = self.chunks.clone();
-            let last = chunks.last().expect("non-empty list has tail chunk");
-            if last.len() == 1 {
-                chunks.pop();
-            } else {
-                let mut tail = Vec::with_capacity(last.len() - 1);
-                tail.extend_from_slice(&last[..offset]);
-                tail.extend_from_slice(&last[offset + 1..]);
-                *chunks.last_mut().expect("tail chunk exists") = Arc::new(tail);
-            }
-            return Self {
-                len: new_len,
-                chunks,
-            };
-        }
-        let mut chunks = Vec::with_capacity((new_len + LIST_CHUNK_MASK) >> LIST_CHUNK_SHIFT);
-        chunks.extend_from_slice(&self.chunks[..chunk_index]);
-        let mut current = Vec::with_capacity(LIST_CHUNK_SIZE);
-        for (idx, item) in self.chunks[chunk_index].iter().enumerate() {
-            if idx != offset {
-                current.push(item.clone());
-            }
-        }
-        for chunk in &self.chunks[chunk_index + 1..] {
-            for item in chunk.iter() {
-                if current.len() == LIST_CHUNK_SIZE {
-                    chunks.push(Arc::new(current));
-                    current = Vec::with_capacity(LIST_CHUNK_SIZE);
+        match &self.chunks {
+            ListChunks::Empty => unreachable!("remove on empty list"),
+            ListChunks::Single(first) => {
+                let slice = first.as_slice();
+                let mut arc = take_chunk_arc(new_len);
+                let tail = Arc::get_mut(&mut arc).expect("fresh pooled chunk");
+                tail.extend_from_slice(&slice[..index]);
+                tail.extend_from_slice(&slice[index + 1..]);
+                Self {
+                    len: new_len,
+                    chunks: ListChunks::Single(PooledChunkRef::from_arc(arc)),
                 }
-                current.push(item.clone());
             }
-        }
-        if !current.is_empty() {
-            chunks.push(Arc::new(current));
-        }
-        Self {
-            len: new_len,
-            chunks,
+            ListChunks::Multi(existing) => {
+                let chunk_index = index >> LIST_CHUNK_SHIFT;
+                let offset = index & LIST_CHUNK_MASK;
+                if chunk_index + 1 == existing.len() {
+                    let mut chunks = existing.clone();
+                    let last = chunks.last().expect("non-empty list has tail chunk");
+                    let slice = last.as_slice();
+                    if slice.len() == 1 {
+                        chunks.pop();
+                    } else {
+                        let mut arc = take_chunk_arc(slice.len() - 1);
+                        let tail = Arc::get_mut(&mut arc).expect("fresh pooled chunk");
+                        tail.extend_from_slice(&slice[..offset]);
+                        tail.extend_from_slice(&slice[offset + 1..]);
+                        *chunks.last_mut().expect("tail chunk exists") =
+                            PooledChunkRef::from_arc(arc);
+                    }
+                    if chunks.len() == 1 {
+                        return Self {
+                            len: new_len,
+                            chunks: ListChunks::Single(chunks.pop().unwrap()),
+                        };
+                    }
+                    return Self {
+                        len: new_len,
+                        chunks: ListChunks::Multi(chunks),
+                    };
+                }
+                let mut chunks =
+                    Vec::with_capacity((new_len + LIST_CHUNK_MASK) >> LIST_CHUNK_SHIFT);
+                chunks.extend_from_slice(&existing[..chunk_index]);
+                let mut cur_arc = take_chunk_arc(LIST_CHUNK_SIZE);
+                for (idx, item) in existing[chunk_index].as_slice().iter().enumerate() {
+                    if idx != offset {
+                        Arc::get_mut(&mut cur_arc).unwrap().push(item.clone());
+                    }
+                }
+                for chunk in &existing[chunk_index + 1..] {
+                    for item in chunk.as_slice().iter() {
+                        if cur_arc.len() == LIST_CHUNK_SIZE {
+                            chunks.push(PooledChunkRef::from_arc(cur_arc));
+                            cur_arc = take_chunk_arc(LIST_CHUNK_SIZE);
+                        }
+                        Arc::get_mut(&mut cur_arc).unwrap().push(item.clone());
+                    }
+                }
+                if !cur_arc.is_empty() {
+                    chunks.push(PooledChunkRef::from_arc(cur_arc));
+                }
+                if chunks.len() == 1 {
+                    Self {
+                        len: new_len,
+                        chunks: ListChunks::Single(chunks.pop().unwrap()),
+                    }
+                } else {
+                    Self {
+                        len: new_len,
+                        chunks: ListChunks::Multi(chunks),
+                    }
+                }
+            }
         }
     }
 }
@@ -431,6 +711,115 @@ struct Node {
     largest_list_length: Option<usize>,
 }
 
+struct PooledNodeRef(Option<Arc<Node>>);
+
+impl PooledNodeRef {
+    #[inline(always)]
+    fn from_arc(arc: Arc<Node>) -> Self {
+        Self(Some(arc))
+    }
+}
+
+impl Deref for PooledNodeRef {
+    type Target = Node;
+
+    #[inline(always)]
+    fn deref(&self) -> &Node {
+        self.0.as_deref().expect("live PooledNodeRef")
+    }
+}
+
+impl Clone for PooledNodeRef {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl Drop for PooledNodeRef {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(arc) = self.0.take() {
+            drop_pooled_node(arc);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_pooled_node(mut arc: Arc<Node>) {
+    if Arc::get_mut(&mut arc).is_some() {
+        recycle_node_arc(arc);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn recycle_node_arc(mut arc: Arc<Node>) {
+    let Some(node) = Arc::get_mut(&mut arc) else {
+        return;
+    };
+    node.program = None;
+    node.largest_list_length = None;
+    // Clear all child values BEFORE touching TLS to guarantee zero re-entrant RefCell borrow panics.
+    let bucket = match &mut node.payload {
+        Payload::Struct { fields, .. } => {
+            fields.clear();
+            if fields.capacity() > TLS_MAX_RETAINED_VEC_CAP {
+                *fields = Vec::new();
+            }
+            0u8
+        }
+        Payload::Enum { payloads, .. } => {
+            payloads.clear();
+            if payloads.capacity() > TLS_MAX_RETAINED_VEC_CAP {
+                *payloads = Vec::new();
+            }
+            1u8
+        }
+        Payload::Function { captures, .. } => {
+            captures.clear();
+            if captures.capacity() > TLS_MAX_RETAINED_VEC_CAP {
+                *captures = Vec::new();
+            }
+            2u8
+        }
+        Payload::List {
+            items,
+            key_probes,
+            key_index,
+            ..
+        } => {
+            items.clear();
+            *key_probes.get_mut() = 0;
+            if key_index.get().is_some() {
+                *key_index = OnceLock::new();
+            }
+            3u8
+        }
+        Payload::String(s) => {
+            s.clear();
+            if s.capacity() > TLS_MAX_RETAINED_STRING_CAP {
+                *s = String::new();
+            }
+            4u8
+        }
+        Payload::ResultErrInt(_) => return,
+    };
+    let _ = TLS_VALUE_POOL.try_with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            match bucket {
+                0 if pool.structs.len() < TLS_MAX_STRUCT_NODES => pool.structs.push(arc),
+                1 if pool.enums.len() < TLS_MAX_ENUM_NODES => pool.enums.push(arc),
+                2 if pool.funcs.len() < TLS_MAX_FUNC_NODES => pool.funcs.push(arc),
+                3 if pool.lists.len() < TLS_MAX_LIST_NODES => pool.lists.push(arc),
+                4 if pool.strings.len() < TLS_MAX_STRING_NODES => pool.strings.push(arc),
+                _ => {}
+            }
+        }
+    });
+}
+
 #[derive(Clone)]
 enum ValueRepr {
     Int(i64),
@@ -439,7 +828,7 @@ enum ValueRepr {
     OptionSomeInt(i64),
     OptionNoneInt,
     ResultOkInt(i64),
-    Heap(Arc<Node>),
+    Heap(PooledNodeRef),
 }
 
 pub(crate) const FAST_TY_COMPLEX: u8 = 0;
@@ -836,8 +1225,10 @@ impl ValueContext {
     ) -> Result<CheckedValue, ValueError> {
         self.list_checkpoint()?;
         self.meter.charge(2)?;
-        let schema = self.schema.clone().ok_or(ValueError::MissingSchema)?;
-        let element = schema
+        let element = self
+            .schema
+            .as_ref()
+            .ok_or(ValueError::MissingSchema)?
             .list_element(ty)
             .map_err(|_| ValueError::ForeignSchema)?;
         let mut metrics = scalar_metrics(0);
@@ -853,15 +1244,16 @@ impl ValueContext {
             if index % batch == 0 {
                 self.list_checkpoint()?;
             }
+            let schema = self.schema.as_ref().ok_or(ValueError::MissingSchema)?;
             check_input(
-                Some(&schema),
+                Some(schema),
                 self.list.as_ref(),
                 self.program.as_ref(),
                 &mut self.meter,
                 item,
             )?;
             self.meter.charge(1)?;
-            if !matches_list_element(&schema, element, item)? {
+            if !matches_list_element(schema, element, item)? {
                 return Err(ValueError::TypeMismatch { index });
             }
             merge_metrics(&mut metrics, item.metrics())?;
@@ -876,7 +1268,35 @@ impl ValueContext {
     }
 
     /// Constant time cached length. Successful value work: 3.
+    #[inline]
     pub fn list_length(&mut self, value: &CheckedValue) -> Result<i64, ValueError> {
+        if let ValueRepr::Heap(node) = &value.repr {
+            if self.fast_program_ok(node.program) {
+                if let Payload::List { ty, items, .. } = &node.payload {
+                    if self.fast_list_guard(node.largest_list_length)
+                        && self
+                            .schema
+                            .as_ref()
+                            .is_some_and(|s| s.list_element(ty).is_ok())
+                        && self.meter.check_metrics(node.metrics).is_ok()
+                    {
+                        if let Some(nw) = self.meter.usage.work.checked_add(3) {
+                            if nw <= self.meter.limits.max_work {
+                                if let Ok(len) = i64::try_from(items.len()) {
+                                    self.meter.usage.work = nw;
+                                    return Ok(len);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.list_length_slow(value)
+    }
+
+    #[inline(never)]
+    fn list_length_slow(&mut self, value: &CheckedValue) -> Result<i64, ValueError> {
         self.meter.charge(1)?;
         check_input(
             self.schema.as_ref(),
@@ -903,7 +1323,7 @@ impl ValueContext {
         index: i64,
     ) -> Result<CheckedValue, ValueError> {
         if let ValueRepr::Heap(node) = &value.repr {
-            if node.program.is_none() {
+            if self.fast_program_ok(node.program) {
                 if let Payload::List { ty, items, .. } = &node.payload {
                     if let Some(i) = usize::try_from(index).ok() {
                         if let (Some(schema), Some(child)) = (self.schema.as_ref(), items.get(i)) {
@@ -1103,17 +1523,7 @@ impl ValueContext {
         }
         self.list_checkpoint()?;
         let built = PersistentList::from_slice(items);
-        let result = make_aggregate_value(
-            Payload::List {
-                ty: ty.clone(),
-                items: built,
-                key_probes: AtomicU8::new(0),
-                key_index: OnceLock::new(),
-            },
-            metrics,
-            largest,
-            program,
-        );
+        let result = alloc_list_node(ty, built, metrics, largest, program);
         self.meter.commit(candidate);
         Ok(result)
     }
@@ -1184,17 +1594,7 @@ impl ValueContext {
         }
         self.list_checkpoint()?;
         let built = build();
-        let result = make_aggregate_value(
-            Payload::List {
-                ty: ty.clone(),
-                items: built,
-                key_probes: AtomicU8::new(0),
-                key_index: OnceLock::new(),
-            },
-            metrics,
-            largest,
-            program,
-        );
+        let result = alloc_list_node(ty, built, metrics, largest, program);
         self.meter.commit(candidate);
         Ok(result)
     }
@@ -1239,55 +1639,58 @@ impl ValueContext {
         {
             return Err(ValueError::ForeignProgram);
         }
-        let schema = self.schema.clone().ok_or(ValueError::MissingSchema)?;
-        let (parameters, result) = schema
-            .function_signature(ty)
-            .map_err(|_| ValueError::ForeignSchema)?;
         let signature = verified
             .program()
             .signatures()
             .and_then(|signatures| signatures.get(target.index()))
             .ok_or(ValueError::InvalidFunction)?;
-        if captures.len().checked_add(parameters.len()) != Some(signature.parameter_types.len()) {
-            return Err(ValueError::FunctionSignatureMismatch);
-        }
         let program_schema = verified
             .program()
             .schema()
             .ok_or(ValueError::MissingSchema)?;
-        program_schema
-            .function_signature(ty)
-            .map_err(|_| ValueError::ForeignSchema)?;
-        for (raw, expected) in parameters
-            .iter()
-            .zip(&signature.parameter_types[captures.len()..])
         {
-            self.meter.charge(to_u64(
+            let schema = self.schema.as_ref().ok_or(ValueError::MissingSchema)?;
+            let (parameters, result) = schema
+                .function_signature(ty)
+                .map_err(|_| ValueError::ForeignSchema)?;
+            if captures.len().checked_add(parameters.len()) != Some(signature.parameter_types.len())
+            {
+                return Err(ValueError::FunctionSignatureMismatch);
+            }
+            program_schema
+                .function_signature(ty)
+                .map_err(|_| ValueError::ForeignSchema)?;
+            let type_work = to_u64(
                 schema
                     .declaration_count()
                     .saturating_add(schema.list_type_count())
                     .saturating_add(1),
-            )?)?;
-            if schema
-                .bind_type(*raw)
-                .map_err(|_| ValueError::ForeignSchema)?
-                != *expected
+            )?;
+            for (raw, expected) in parameters
+                .iter()
+                .zip(&signature.parameter_types[captures.len()..])
             {
+                self.meter.charge(type_work)?;
+                if !schema
+                    .raw_type_equals(*raw, expected)
+                    .map_err(|_| ValueError::ForeignSchema)?
+                {
+                    return Err(ValueError::FunctionSignatureMismatch);
+                }
+            }
+            self.meter.charge(to_u64(checked_add(
+                checked_add(schema.declaration_count(), schema.list_type_count())?,
+                1,
+            )?)?)?;
+            let result_matches = match result {
+                Some(raw) => schema
+                    .raw_type_equals(raw, &signature.return_type)
+                    .map_err(|_| ValueError::ForeignSchema)?,
+                None => signature.return_type == Type::Unit,
+            };
+            if !result_matches {
                 return Err(ValueError::FunctionSignatureMismatch);
             }
-        }
-        self.meter.charge(to_u64(checked_add(
-            checked_add(schema.declaration_count(), schema.list_type_count())?,
-            1,
-        )?)?)?;
-        let expected_result = match result {
-            Some(raw) => schema
-                .bind_type(raw)
-                .map_err(|_| ValueError::ForeignSchema)?,
-            None => Type::Unit,
-        };
-        if expected_result != signature.return_type {
-            return Err(ValueError::FunctionSignatureMismatch);
         }
         let mut metrics = scalar_metrics(0);
         let mut largest = None;
@@ -1318,32 +1721,59 @@ impl ValueContext {
         })?;
         self.meter
             .charge(count.checked_add(3).ok_or(ValueError::ArithmeticOverflow)?)?;
-        let mut environment = Vec::with_capacity(captures.len());
-        for (index, capture) in captures.iter().enumerate() {
-            if index % 64 == 0 {
+        if captures.len() >= 64 {
+            for index in (0..captures.len()).step_by(64) {
+                let _ = index;
                 self.checkpoint()?;
             }
-            environment.push(capture.clone());
         }
         self.checkpoint()?;
-        let value = make_aggregate_value(
-            Payload::Function {
-                ty: ty.clone(),
-                program: verified.identity().clone(),
-                target,
-                captures: environment,
-                origin,
-            },
-            metrics,
-            largest,
-            Some(verified.identity().clone()),
-        );
+        let prog_id = *verified.identity();
+        let value = alloc_func_node(ty, prog_id, target, captures, origin, metrics, largest);
         self.meter.commit(candidate);
         Ok(value)
     }
 
     /// Reads a callable without copying its environment or invoking its target.
+    #[inline]
     pub fn function_parts<'a>(
+        &mut self,
+        value: &'a CheckedValue,
+        program: &ProgramIdentity,
+    ) -> Result<(FunctionId, &'a [CheckedValue], Span), ValueError> {
+        if let ValueRepr::Heap(node) = &value.repr {
+            if node.program == Some(*program) {
+                if let Payload::Function {
+                    ty,
+                    program: actual,
+                    target,
+                    captures,
+                    origin,
+                } = &node.payload
+                {
+                    if actual == program
+                        && self.fast_list_guard(node.largest_list_length)
+                        && self
+                            .schema
+                            .as_ref()
+                            .is_some_and(|s| s.function_signature(ty).is_ok())
+                        && self.meter.check_metrics(node.metrics).is_ok()
+                    {
+                        if let Some(nw) = self.meter.usage.work.checked_add(3) {
+                            if nw <= self.meter.limits.max_work {
+                                self.meter.usage.work = nw;
+                                return Ok((*target, captures.as_slice(), *origin));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.function_parts_slow(value, program)
+    }
+
+    #[inline(never)]
+    fn function_parts_slow<'a>(
         &mut self,
         value: &'a CheckedValue,
         program: &ProgramIdentity,
@@ -1663,8 +2093,8 @@ impl ValueContext {
                 let copied = if new_len <= LIST_CHUNK_SIZE {
                     new_len
                 } else {
-                    let chunk_len = items.chunks[position >> LIST_CHUNK_SHIFT].len();
-                    checked_add(chunk_len, items.chunks.len())?
+                    let chunk_len = items.chunk_len(position >> LIST_CHUNK_SHIFT);
+                    checked_add(chunk_len, items.chunk_count())?
                 };
                 self.meter.charge(to_u64(copied)?)?;
                 return self.commit_persistent_list(
@@ -1711,8 +2141,8 @@ impl ValueContext {
             if new_len <= LIST_CHUNK_SIZE {
                 new_len
             } else {
-                let chunk_len = items.chunks[position >> LIST_CHUNK_SHIFT].len();
-                checked_add(chunk_len, items.chunks.len())?
+                let chunk_len = items.chunk_len(position >> LIST_CHUNK_SHIFT);
+                checked_add(chunk_len, items.chunk_count())?
             }
         } else if old_len <= LIST_CHUNK_SIZE {
             new_len
@@ -1750,7 +2180,7 @@ impl ValueContext {
         check_allocation::<u8>(value.len())?;
         self.meter.charge(to_u64(value.len())?)?;
         self.meter.prepare_node()?;
-        let result = make_value(Payload::String(value.to_owned()), metrics);
+        let result = alloc_string_node(value, metrics);
         self.meter.commit(candidate);
         Ok(result)
     }
@@ -1958,26 +2388,18 @@ impl ValueContext {
         self.meter.charge(count)?; // Every cloned child value handle.
         self.meter.charge(1)?; // Nominal metadata Arc copy, not a value copy.
         self.meter.prepare_node()?;
-        let mut children = Vec::with_capacity(values.len());
         let mut largest_list_length = None;
         let mut program = None;
         for value in values {
             merge_program(&mut program, value.program_identity())?;
             largest_list_length = largest_list_length.max(value.largest_list_length());
-            children.push(value.clone());
         }
-        let payload = match variant {
-            None => Payload::Struct {
-                ty: ty.clone(),
-                fields: children,
-            },
-            Some(variant) => Payload::Enum {
-                ty: ty.clone(),
-                variant,
-                payloads: children,
-            },
+        let result = match variant {
+            None => alloc_struct_node_from_slice(ty, values, metrics, largest_list_length, program),
+            Some(variant) => {
+                alloc_enum_node_from_slice(ty, variant, values, metrics, largest_list_length, program)
+            }
         };
-        let result = make_aggregate_value(payload, metrics, largest_list_length, program);
         self.meter.commit(candidate);
         Ok(result)
     }
@@ -2050,6 +2472,7 @@ impl ValueContext {
 
         let mut metrics = scalar_metrics(0);
         let mut largest_list_length: Option<usize> = None;
+        let mut program: Option<ProgramIdentity> = None;
         match (variant, &declaration.kind) {
             (None, RawDeclKind::Struct(fields)) if fields.len() == count_usize => {
                 for (field, value) in fields.iter().zip(slice) {
@@ -2060,6 +2483,7 @@ impl ValueContext {
                         return None;
                     }
                     merge_metrics(&mut metrics, value.metrics()).ok()?;
+                    merge_program(&mut program, value.program_identity()).ok()?;
                     largest_list_length = largest_list_length.max(value.largest_list_length());
                 }
             }
@@ -2076,6 +2500,7 @@ impl ValueContext {
                         return None;
                     }
                     merge_metrics(&mut metrics, value.metrics()).ok()?;
+                    merge_program(&mut program, value.program_identity()).ok()?;
                     largest_list_length = largest_list_length.max(value.largest_list_length());
                 }
             }
@@ -2086,24 +2511,39 @@ impl ValueContext {
         }
 
         // All checks succeeded: charge exact 7 + 3m cost in one shot and MOVE
-        // children out of `operands` with zero `CheckedValue::clone()` / Arc churn.
+        // children out of `operands` into a recycled TLS node with zero `HeapAlloc`
+        // and zero `Arc<SchemaData>` atomic churn.
         self.meter.usage.work = nw;
         self.meter.usage.stored_nodes = nn;
         self.meter.usage.stored_slots = ns;
         self.meter.usage.reference_copies = nr;
-        let children: Vec<CheckedValue> = operands.drain(start..).collect();
-        let payload = match variant {
-            None => Payload::Struct {
-                ty: ty.clone(),
-                fields: children,
-            },
-            Some(v_idx) => Payload::Enum {
-                ty: ty.clone(),
-                variant: v_idx,
-                payloads: children,
-            },
-        };
-        Some(make_aggregate_value(payload, metrics, largest_list_length, None))
+        Some(match variant {
+            None => alloc_struct_node_from_drain(
+                ty,
+                operands,
+                start,
+                metrics,
+                largest_list_length,
+                program,
+            ),
+            Some(v_idx) => alloc_enum_node_from_drain(
+                ty,
+                v_idx,
+                operands,
+                start,
+                metrics,
+                largest_list_length,
+                program,
+            ),
+        })
+    }
+
+    #[inline(always)]
+    fn fast_program_ok(&self, node_program: Option<ProgramIdentity>) -> bool {
+        match (self.program, node_program) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => true,
+        }
     }
 
     #[inline(always)]
@@ -2129,7 +2569,7 @@ impl ValueContext {
         let l = &self.meter.limits;
         match &child.repr {
             ValueRepr::Heap(cnode) => {
-                if cnode.program.is_some() {
+                if !self.fast_program_ok(cnode.program) {
                     return false;
                 }
                 if !self.fast_list_guard(cnode.largest_list_length) {
@@ -2155,7 +2595,13 @@ impl ValueContext {
                             .is_some_and(|s| s.list_element(ty).is_ok())
                             && self.meter.check_metrics(cnode.metrics).is_ok()
                     }
-                    Payload::Function { .. } | Payload::ResultErrInt(_) => false,
+                    Payload::Function { ty, .. } => {
+                        self.schema
+                            .as_ref()
+                            .is_some_and(|s| s.function_signature(ty).is_ok())
+                            && self.meter.check_metrics(cnode.metrics).is_ok()
+                    }
+                    Payload::ResultErrInt(_) => false,
                 }
             }
             _ => l.max_logical_nodes >= 1 && l.max_depth >= 1,
@@ -2250,12 +2696,21 @@ impl ValueContext {
         };
         match &node.payload {
             Payload::Struct { ty, .. } | Payload::Enum { ty, .. } => {
-                node.program.is_none()
+                self.fast_program_ok(node.program)
                     && node.largest_list_length.is_none()
                     && self
                         .schema
                         .as_ref()
                         .is_some_and(|s| s.declaration(ty).is_ok())
+                    && self.meter.check_metrics(node.metrics).is_ok()
+            }
+            Payload::Function { ty, .. } => {
+                self.fast_program_ok(node.program)
+                    && node.largest_list_length.is_none()
+                    && self
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| s.function_signature(ty).is_ok())
                     && self.meter.check_metrics(node.metrics).is_ok()
             }
             _ => false,
@@ -2278,44 +2733,17 @@ impl ValueContext {
     /// A metered Arc copy, never a deep copy. Successful cost: 4.
     #[inline(always)]
     pub fn copy(&mut self, value: &CheckedValue) -> Result<CheckedValue, ValueError> {
-        let u = &mut self.meter.usage;
-        let l = &self.meter.limits;
-        match &value.repr {
-            ValueRepr::Heap(node) => {
-                if let Payload::String(text) = &node.payload {
-                    let n = text.len();
-                    if let (Some(nw), Some(nr)) = (
-                        u.work.checked_add(4),
-                        u.reference_copies.checked_add(1),
-                    ) {
-                        if nw <= l.max_work
-                            && nr <= l.max_reference_copies
-                            && n <= l.max_string_bytes
-                            && n <= l.max_logical_string_bytes
-                            && l.max_logical_nodes >= 1
-                            && l.max_depth >= 1
-                        {
-                            u.work = nw;
-                            u.reference_copies = nr;
-                            return Ok(value.clone());
-                        }
-                    }
-                }
-            }
-            _ => {
-                if let (Some(nw), Some(nr)) = (
-                    u.work.checked_add(4),
-                    u.reference_copies.checked_add(1),
-                ) {
-                    if nw <= l.max_work
-                        && nr <= l.max_reference_copies
-                        && l.max_logical_nodes >= 1
-                        && l.max_depth >= 1
-                    {
-                        u.work = nw;
-                        u.reference_copies = nr;
-                        return Ok(value.clone());
-                    }
+        if self.fast_child_valid(value) {
+            let u = &mut self.meter.usage;
+            let l = &self.meter.limits;
+            if let (Some(nw), Some(nr)) = (
+                u.work.checked_add(4),
+                u.reference_copies.checked_add(1),
+            ) {
+                if nw <= l.max_work && nr <= l.max_reference_copies {
+                    u.work = nw;
+                    u.reference_copies = nr;
+                    return Ok(value.clone());
                 }
             }
         }
@@ -2347,7 +2775,7 @@ impl ValueContext {
         index: usize,
     ) -> Result<CheckedValue, ValueError> {
         if let ValueRepr::Heap(node) = &value.repr {
-            if node.program.is_none() {
+            if self.fast_program_ok(node.program) {
                 if let Payload::Struct { ty, fields } = &node.payload {
                     if let (Some(schema), Some(child)) = (self.schema.as_ref(), fields.get(index)) {
                         if self.fast_list_guard(node.largest_list_length)
@@ -2409,7 +2837,7 @@ impl ValueContext {
         index: usize,
     ) -> Result<CheckedValue, ValueError> {
         if let ValueRepr::Heap(node) = &value.repr {
-            if node.program.is_none() {
+            if self.fast_program_ok(node.program) {
                 if let Payload::Enum { ty, payloads, .. } = &node.payload {
                     if let (Some(schema), Some(child)) = (self.schema.as_ref(), payloads.get(index))
                     {
@@ -2722,7 +3150,7 @@ impl ValueContext {
             (ValueRepr::Heap(node), Type::Named(expected)) => match &node.payload {
                 Payload::Struct { ty, .. } | Payload::Enum { ty, .. } => {
                     ty == expected
-                        && node.program.is_none()
+                        && self.fast_program_ok(node.program)
                         && self.fast_list_guard(node.largest_list_length)
                         && self
                             .schema
@@ -2735,12 +3163,25 @@ impl ValueContext {
             (ValueRepr::Heap(node), Type::List(expected)) => match &node.payload {
                 Payload::List { ty, .. } => {
                     ty == expected
-                        && node.program.is_none()
+                        && self.fast_program_ok(node.program)
                         && self.fast_list_guard(node.largest_list_length)
                         && self
                             .schema
                             .as_ref()
                             .is_some_and(|s| s.list_element(expected).is_ok())
+                        && self.meter.check_metrics(node.metrics).is_ok()
+                }
+                _ => false,
+            },
+            (ValueRepr::Heap(node), Type::Function(expected)) => match &node.payload {
+                Payload::Function { ty, .. } => {
+                    ty == expected
+                        && self.fast_program_ok(node.program)
+                        && self.fast_list_guard(node.largest_list_length)
+                        && self
+                            .schema
+                            .as_ref()
+                            .is_some_and(|s| s.function_signature(expected).is_ok())
                         && self.meter.check_metrics(node.metrics).is_ok()
                 }
                 _ => false,
@@ -2758,6 +3199,36 @@ impl ValueContext {
         self.validate_type_slow(value, expected)
     }
 
+    /// Validates a `Function` value against `expected` without cloning `SchemaTypeId`.
+    #[inline]
+    pub(crate) fn validate_function_type(
+        &mut self,
+        value: &CheckedValue,
+        expected: &SchemaTypeId,
+    ) -> Result<(), ValueError> {
+        if let ValueRepr::Heap(node) = &value.repr {
+            if let Payload::Function { ty, .. } = &node.payload {
+                if ty == expected
+                    && self.fast_program_ok(node.program)
+                    && self.fast_list_guard(node.largest_list_length)
+                    && self
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| s.function_signature(expected).is_ok())
+                    && self.meter.check_metrics(node.metrics).is_ok()
+                {
+                    if let Some(nw) = self.meter.usage.work.checked_add(3) {
+                        if nw <= self.meter.limits.max_work {
+                            self.meter.usage.work = nw;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        self.validate_type_slow(value, &Type::Function(expected.clone()))
+    }
+
     /// Validates a `List` value against `expected` without cloning `ListTypeId`.
     #[inline]
     fn validate_list_value(
@@ -2768,7 +3239,7 @@ impl ValueContext {
         if let ValueRepr::Heap(node) = &value.repr {
             if let Payload::List { ty, .. } = &node.payload {
                 if ty == expected
-                    && node.program.is_none()
+                    && self.fast_program_ok(node.program)
                     && self.fast_list_guard(node.largest_list_length)
                     && self
                         .schema
@@ -2914,13 +3385,374 @@ fn make_aggregate_value(
     program: Option<ProgramIdentity>,
 ) -> CheckedValue {
     CheckedValue {
-        repr: ValueRepr::Heap(Arc::new(Node {
+        repr: ValueRepr::Heap(PooledNodeRef::from_arc(Arc::new(Node {
             program,
             payload,
             metrics,
             largest_list_length,
-        })),
+        }))),
     }
+}
+
+#[inline]
+fn take_struct_node(ty: &SchemaTypeId) -> Option<Arc<Node>> {
+    TLS_VALUE_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            if let Some(pos) = pool.structs.iter().rposition(|n| {
+                matches!(&n.payload, Payload::Struct { ty: existing, .. } if existing == ty)
+            }) {
+                return Some(pool.structs.swap_remove(pos));
+            }
+            pool.structs.pop()
+        })
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn take_enum_node(ty: &SchemaTypeId) -> Option<Arc<Node>> {
+    TLS_VALUE_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            if let Some(pos) = pool.enums.iter().rposition(|n| {
+                matches!(&n.payload, Payload::Enum { ty: existing, .. } if existing == ty)
+            }) {
+                return Some(pool.enums.swap_remove(pos));
+            }
+            pool.enums.pop()
+        })
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn take_func_node(ty: &SchemaTypeId) -> Option<Arc<Node>> {
+    TLS_VALUE_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            if let Some(pos) = pool.funcs.iter().rposition(|n| {
+                matches!(&n.payload, Payload::Function { ty: existing, .. } if existing == ty)
+            }) {
+                return Some(pool.funcs.swap_remove(pos));
+            }
+            pool.funcs.pop()
+        })
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn take_list_node(ty: &ListTypeId) -> Option<Arc<Node>> {
+    TLS_VALUE_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            if let Some(pos) = pool.lists.iter().rposition(|n| {
+                matches!(&n.payload, Payload::List { ty: existing, .. } if existing == ty)
+            }) {
+                return Some(pool.lists.swap_remove(pos));
+            }
+            pool.lists.pop()
+        })
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn take_string_node() -> Option<Arc<Node>> {
+    TLS_VALUE_POOL
+        .try_with(|cell| cell.try_borrow_mut().ok()?.strings.pop())
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn alloc_struct_node_from_drain(
+    ty: &SchemaTypeId,
+    operands: &mut Vec<CheckedValue>,
+    start: usize,
+    metrics: ValueMetrics,
+    largest_list_length: Option<usize>,
+    program: Option<ProgramIdentity>,
+) -> CheckedValue {
+    if let Some(mut arc) = take_struct_node(ty) {
+        if let Some(node) = Arc::get_mut(&mut arc) {
+            node.program = program;
+            node.metrics = metrics;
+            node.largest_list_length = largest_list_length;
+            if let Payload::Struct {
+                ty: existing_ty,
+                fields,
+            } = &mut node.payload
+            {
+                if existing_ty != ty {
+                    *existing_ty = ty.clone();
+                }
+                fields.clear();
+                fields.extend(operands.drain(start..));
+                return CheckedValue {
+                    repr: ValueRepr::Heap(PooledNodeRef::from_arc(arc)),
+                };
+            }
+        }
+    }
+    let children: Vec<CheckedValue> = operands.drain(start..).collect();
+    make_aggregate_value(
+        Payload::Struct {
+            ty: ty.clone(),
+            fields: children,
+        },
+        metrics,
+        largest_list_length,
+        program,
+    )
+}
+
+#[inline]
+fn alloc_enum_node_from_drain(
+    ty: &SchemaTypeId,
+    variant: usize,
+    operands: &mut Vec<CheckedValue>,
+    start: usize,
+    metrics: ValueMetrics,
+    largest_list_length: Option<usize>,
+    program: Option<ProgramIdentity>,
+) -> CheckedValue {
+    if let Some(mut arc) = take_enum_node(ty) {
+        if let Some(node) = Arc::get_mut(&mut arc) {
+            node.program = program;
+            node.metrics = metrics;
+            node.largest_list_length = largest_list_length;
+            if let Payload::Enum {
+                ty: existing_ty,
+                variant: existing_var,
+                payloads,
+            } = &mut node.payload
+            {
+                if existing_ty != ty {
+                    *existing_ty = ty.clone();
+                }
+                *existing_var = variant;
+                payloads.clear();
+                payloads.extend(operands.drain(start..));
+                return CheckedValue {
+                    repr: ValueRepr::Heap(PooledNodeRef::from_arc(arc)),
+                };
+            }
+        }
+    }
+    let children: Vec<CheckedValue> = operands.drain(start..).collect();
+    make_aggregate_value(
+        Payload::Enum {
+            ty: ty.clone(),
+            variant,
+            payloads: children,
+        },
+        metrics,
+        largest_list_length,
+        program,
+    )
+}
+
+#[inline]
+fn alloc_struct_node_from_slice(
+    ty: &SchemaTypeId,
+    values: &[CheckedValue],
+    metrics: ValueMetrics,
+    largest_list_length: Option<usize>,
+    program: Option<ProgramIdentity>,
+) -> CheckedValue {
+    if let Some(mut arc) = take_struct_node(ty) {
+        if let Some(node) = Arc::get_mut(&mut arc) {
+            node.program = program;
+            node.metrics = metrics;
+            node.largest_list_length = largest_list_length;
+            if let Payload::Struct {
+                ty: existing_ty,
+                fields,
+            } = &mut node.payload
+            {
+                if existing_ty != ty {
+                    *existing_ty = ty.clone();
+                }
+                fields.clear();
+                fields.extend_from_slice(values);
+                return CheckedValue {
+                    repr: ValueRepr::Heap(PooledNodeRef::from_arc(arc)),
+                };
+            }
+        }
+    }
+    make_aggregate_value(
+        Payload::Struct {
+            ty: ty.clone(),
+            fields: values.to_vec(),
+        },
+        metrics,
+        largest_list_length,
+        program,
+    )
+}
+
+#[inline]
+fn alloc_enum_node_from_slice(
+    ty: &SchemaTypeId,
+    variant: usize,
+    values: &[CheckedValue],
+    metrics: ValueMetrics,
+    largest_list_length: Option<usize>,
+    program: Option<ProgramIdentity>,
+) -> CheckedValue {
+    if let Some(mut arc) = take_enum_node(ty) {
+        if let Some(node) = Arc::get_mut(&mut arc) {
+            node.program = program;
+            node.metrics = metrics;
+            node.largest_list_length = largest_list_length;
+            if let Payload::Enum {
+                ty: existing_ty,
+                variant: existing_var,
+                payloads,
+            } = &mut node.payload
+            {
+                if existing_ty != ty {
+                    *existing_ty = ty.clone();
+                }
+                *existing_var = variant;
+                payloads.clear();
+                payloads.extend_from_slice(values);
+                return CheckedValue {
+                    repr: ValueRepr::Heap(PooledNodeRef::from_arc(arc)),
+                };
+            }
+        }
+    }
+    make_aggregate_value(
+        Payload::Enum {
+            ty: ty.clone(),
+            variant,
+            payloads: values.to_vec(),
+        },
+        metrics,
+        largest_list_length,
+        program,
+    )
+}
+
+#[inline]
+fn alloc_func_node(
+    ty: &SchemaTypeId,
+    program: ProgramIdentity,
+    target: FunctionId,
+    captures_slice: &[CheckedValue],
+    origin: Span,
+    metrics: ValueMetrics,
+    largest_list_length: Option<usize>,
+) -> CheckedValue {
+    if let Some(mut arc) = take_func_node(ty) {
+        if let Some(node) = Arc::get_mut(&mut arc) {
+            node.program = Some(program);
+            node.metrics = metrics;
+            node.largest_list_length = largest_list_length;
+            if let Payload::Function {
+                ty: existing_ty,
+                program: existing_prog,
+                target: existing_target,
+                captures,
+                origin: existing_origin,
+            } = &mut node.payload
+            {
+                if existing_ty != ty {
+                    *existing_ty = ty.clone();
+                }
+                *existing_prog = program;
+                *existing_target = target;
+                *existing_origin = origin;
+                captures.clear();
+                captures.extend_from_slice(captures_slice);
+                return CheckedValue {
+                    repr: ValueRepr::Heap(PooledNodeRef::from_arc(arc)),
+                };
+            }
+        }
+    }
+    make_aggregate_value(
+        Payload::Function {
+            ty: ty.clone(),
+            program,
+            target,
+            captures: captures_slice.to_vec(),
+            origin,
+        },
+        metrics,
+        largest_list_length,
+        Some(program),
+    )
+}
+
+#[inline]
+fn alloc_list_node(
+    ty: &ListTypeId,
+    built: PersistentList,
+    metrics: ValueMetrics,
+    largest_list_length: Option<usize>,
+    program: Option<ProgramIdentity>,
+) -> CheckedValue {
+    if let Some(mut arc) = take_list_node(ty) {
+        if let Some(node) = Arc::get_mut(&mut arc) {
+            node.program = program;
+            node.metrics = metrics;
+            node.largest_list_length = largest_list_length;
+            if let Payload::List {
+                ty: existing_ty,
+                items,
+                key_probes,
+                key_index,
+            } = &mut node.payload
+            {
+                if existing_ty != ty {
+                    *existing_ty = ty.clone();
+                }
+                *items = built;
+                *key_probes.get_mut() = 0;
+                if key_index.get().is_some() {
+                    *key_index = OnceLock::new();
+                }
+                return CheckedValue {
+                    repr: ValueRepr::Heap(PooledNodeRef::from_arc(arc)),
+                };
+            }
+        }
+    }
+    make_aggregate_value(
+        Payload::List {
+            ty: ty.clone(),
+            items: built,
+            key_probes: AtomicU8::new(0),
+            key_index: OnceLock::new(),
+        },
+        metrics,
+        largest_list_length,
+        program,
+    )
+}
+
+#[inline]
+fn alloc_string_node(value: &str, metrics: ValueMetrics) -> CheckedValue {
+    if let Some(mut arc) = take_string_node() {
+        if let Some(node) = Arc::get_mut(&mut arc) {
+            node.program = None;
+            node.metrics = metrics;
+            node.largest_list_length = None;
+            if let Payload::String(s) = &mut node.payload {
+                s.clear();
+                s.push_str(value);
+                return CheckedValue {
+                    repr: ValueRepr::Heap(PooledNodeRef::from_arc(arc)),
+                };
+            }
+        }
+    }
+    make_value(Payload::String(value.to_owned()), metrics)
 }
 
 fn matches_type(

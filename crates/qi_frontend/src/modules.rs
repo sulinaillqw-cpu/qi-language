@@ -85,6 +85,11 @@ fn resolve_namespaces(
             .iter()
             .map(|decl| (&decl.name, decl.name_span, false, false, decl.is_private))
             .chain(
+                unit.policy_tables
+                    .iter()
+                    .map(|decl| (&decl.name, decl.name_span, false, false, decl.is_private)),
+            )
+            .chain(
                 unit.consts
                     .iter()
                     .map(|decl| (&decl.name, decl.name_span, false, true, decl.is_private)),
@@ -278,6 +283,31 @@ fn resolve_namespaces(
             }
             resolver.expression(&mut decl.value, 0)?;
         }
+        for table in &mut unit.policy_tables {
+            resolver.local_names.borrow_mut().clear();
+            resolver.set_type_parameters(&[]);
+            table.name = namespace.symbols[&table.name].canonical.clone();
+            for parameter in &mut table.params {
+                resolver.ty(&mut parameter.ty)?;
+                resolver
+                    .local_names
+                    .borrow_mut()
+                    .insert(parameter.name.clone());
+            }
+            resolver.ty(&mut table.return_type)?;
+            for rule in &mut table.rules {
+                for pred in &mut rule.predicates {
+                    resolver.expression(&mut pred.rhs, 0)?;
+                    if let Some(end) = &mut pred.rhs_end {
+                        resolver.expression(end, 0)?;
+                    }
+                }
+                resolver.expression(&mut rule.result, 0)?;
+            }
+            if let Some((def_expr, _)) = &mut table.default_result {
+                resolver.expression(def_expr, 0)?;
+            }
+        }
         for function in &mut unit.functions {
             resolver.local_names.borrow_mut().clear();
             resolver.set_type_parameters(&function.type_params);
@@ -370,6 +400,7 @@ fn unit_span(unit: &SourceUnit) -> Span {
         .map(|module| module.span)
         .or_else(|| unit.imports.first().map(|import| import.span))
         .or_else(|| unit.consts.first().map(|decl| decl.name_span))
+        .or_else(|| unit.policy_tables.first().map(|decl| decl.name_span))
         .or_else(|| unit.functions.first().map(|function| function.name_span))
         .or_else(|| unit.types.first().map(|declaration| declaration.name_span))
         .or_else(|| unit.interfaces.first().map(|iface| iface.name_span))

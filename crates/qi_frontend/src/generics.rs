@@ -29,6 +29,7 @@ pub(super) fn specialize_units(
             .iter()
             .map(|unit| SourceUnit {
                 consts: Vec::new(),
+                policy_tables: Vec::new(),
                 functions: Vec::new(),
                 types: Vec::new(),
                 interfaces: Vec::new(),

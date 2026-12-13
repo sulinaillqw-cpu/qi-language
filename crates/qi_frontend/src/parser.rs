@@ -284,6 +284,7 @@ impl<'t> Parser<'t, '_> {
             self.skip_newlines()?;
         }
         let mut consts = Vec::new();
+        let mut policy_tables = Vec::new();
         let mut functions = Vec::new();
         let mut types = Vec::new();
         let mut interfaces = Vec::new();
@@ -300,10 +301,19 @@ impl<'t> Parser<'t, '_> {
             } else {
                 None
             };
+            let next_is_policy_table = |pos: usize| {
+                matches!(
+                    self.tokens.get(pos).map(|t| &t.kind),
+                    Some(TokenKind::Ident(w)) if w == "policy"
+                ) && matches!(
+                    self.tokens.get(pos + 1).map(|t| &t.kind),
+                    Some(TokenKind::Ident(w)) if w == "table"
+                )
+            };
             let (vis_span, is_private) = match self.peek_kind() {
                 Some(TokenKind::Ident(word))
                     if matches!(word.as_str(), "pub" | "priv")
-                        && matches!(
+                        && (matches!(
                             self.tokens.get(self.pos + 1).map(|t| &t.kind),
                             Some(
                                 TokenKind::KwFun
@@ -312,7 +322,7 @@ impl<'t> Parser<'t, '_> {
                                     | TokenKind::KwEnum
                                     | TokenKind::KwInterface
                             )
-                        ) =>
+                        ) || next_is_policy_table(self.pos + 1)) =>
                 {
                     let is_priv = word == "priv";
                     let span = self.next().unwrap().span;
@@ -320,6 +330,16 @@ impl<'t> Parser<'t, '_> {
                 }
                 _ => (None, false),
             };
+            if next_is_policy_table(self.pos) {
+                if let Some(attr) = repr_attr {
+                    return Err(self.error(
+                        "`@layout(c)` / `@repr(c)` is only supported on `struct` declarations, not `policy table`",
+                        attr.span,
+                    ));
+                }
+                policy_tables.push(self.parse_policy_table_decl(vis_span, is_private)?);
+                continue;
+            }
             match self.peek_kind() {
                 Some(TokenKind::KwStruct) => {
                     types.push(self.parse_type_decl(is_private, repr_attr)?)
@@ -376,10 +396,173 @@ impl<'t> Parser<'t, '_> {
             module,
             imports,
             consts,
+            policy_tables,
             functions,
             types,
             interfaces,
             impls,
+        })
+    }
+
+    /// PolicyTableDecl := (`pub` | `priv`)? `policy` `table` Ident `(` ParamList `)` `->` Type `{` Rule* `}`
+    fn parse_policy_table_decl(
+        &mut self,
+        vis_span: Option<Span>,
+        is_private: bool,
+    ) -> Result<PolicyTableDecl, ParseError> {
+        self.observe()?;
+        let (_, policy_span) = self.expect_ident("`policy`")?;
+        let (_, _table_span) = self.expect_ident("`table`")?;
+        let start_span = vis_span.unwrap_or(policy_span);
+        let (name, name_span) = self.expect_ident("policy table name")?;
+        self.expect(TokenKind::LParen, "`(` after policy table name")?;
+        self.skip_newlines()?;
+        let mut params = Vec::new();
+        if !matches!(self.peek_kind(), Some(TokenKind::RParen)) {
+            loop {
+                self.skip_newlines()?;
+                let (pname, pspan) = self.expect_ident("parameter name")?;
+                self.expect(TokenKind::Colon, "`:` after parameter name")?;
+                let pty = self.parse_type()?;
+                params.push(Param {
+                    name: pname,
+                    span: pspan,
+                    ty: pty,
+                });
+                self.skip_newlines()?;
+                if matches!(self.peek_kind(), Some(TokenKind::Comma)) {
+                    self.pos += 1;
+                    self.skip_newlines()?;
+                    if matches!(self.peek_kind(), Some(TokenKind::RParen)) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(TokenKind::RParen, "`)` after policy table parameters")?;
+        self.expect(TokenKind::Arrow, "`->` return type on policy table")?;
+        let return_type = self.parse_type()?;
+        self.skip_newlines()?;
+        self.expect(TokenKind::LBrace, "`{` to open policy table body")?;
+
+        let mut rules = Vec::new();
+        let mut default_result: Option<(Expr, Span)> = None;
+        let end_span;
+        loop {
+            self.skip_newlines()?;
+            if matches!(self.peek_kind(), Some(TokenKind::RBrace)) {
+                end_span = self.next().unwrap().span;
+                break;
+            }
+            let (kw, kw_span) = self.expect_ident("`when` or `default` inside policy table")?;
+            if kw == "default" {
+                if default_result.is_some() {
+                    return Err(self.error(
+                        "duplicate `default` arm in `policy table`",
+                        kw_span,
+                    ));
+                }
+                self.expect(TokenKind::FatArrow, "`=>` after `default`")?;
+                let expr = self.parse_expr()?;
+                let arm_span = kw_span.cover(expr.span).unwrap_or(kw_span);
+                default_result = Some((expr, arm_span));
+                self.end_of_statement()?;
+                continue;
+            }
+            if kw != "when" {
+                return Err(self.error(
+                    format!("expected `when` or `default` inside `policy table`, found `{kw}`"),
+                    kw_span,
+                ));
+            }
+            let mut predicates = Vec::new();
+            loop {
+                self.skip_newlines()?;
+                let (pname, pspan) = self.expect_ident("parameter name or `_` in `when` predicate")?;
+                if pname != "_" {
+                    let (op, rhs, rhs_end, pred_end) = match self.peek_kind() {
+                        Some(TokenKind::EqEq) => {
+                            self.pos += 1;
+                            let r = self.parse_policy_bound()?;
+                            let sp = r.span;
+                            (PolicyPredOp::Eq, r, None, sp)
+                        }
+                        Some(TokenKind::Ge) => {
+                            self.pos += 1;
+                            let r = self.parse_policy_bound()?;
+                            let sp = r.span;
+                            (PolicyPredOp::Ge, r, None, sp)
+                        }
+                        Some(TokenKind::Gt) => {
+                            self.pos += 1;
+                            let r = self.parse_policy_bound()?;
+                            let sp = r.span;
+                            (PolicyPredOp::Gt, r, None, sp)
+                        }
+                        Some(TokenKind::Le) => {
+                            self.pos += 1;
+                            let r = self.parse_policy_bound()?;
+                            let sp = r.span;
+                            (PolicyPredOp::Le, r, None, sp)
+                        }
+                        Some(TokenKind::Lt) => {
+                            self.pos += 1;
+                            let r = self.parse_policy_bound()?;
+                            let sp = r.span;
+                            (PolicyPredOp::Lt, r, None, sp)
+                        }
+                        Some(TokenKind::KwIn) => {
+                            self.pos += 1;
+                            let lo = self.parse_policy_bound()?;
+                            self.expect(TokenKind::DotDot, "`..` in `in lo..hi` range predicate")?;
+                            let hi = self.parse_policy_bound()?;
+                            let sp = hi.span;
+                            (PolicyPredOp::InRange, lo, Some(hi), sp)
+                        }
+                        _ => {
+                            return Err(self.error(
+                                "expected `==`, `>=`, `>`, `<=`, `<`, or `in lo..hi` in `policy table` predicate",
+                                self.span_ahead(),
+                            ));
+                        }
+                    };
+                    predicates.push(PolicyPredicate {
+                        param: pname,
+                        param_span: pspan,
+                        op,
+                        rhs,
+                        rhs_end,
+                        span: pspan.cover(pred_end).unwrap_or(pspan),
+                    });
+                }
+                if matches!(self.peek_kind(), Some(TokenKind::Comma | TokenKind::AndAnd)) {
+                    self.pos += 1;
+                    continue;
+                }
+                break;
+            }
+            self.expect(TokenKind::FatArrow, "`=>` after `when` predicates")?;
+            let result = self.parse_expr()?;
+            let rule_span = kw_span.cover(result.span).unwrap_or(kw_span);
+            rules.push(PolicyRuleDecl {
+                span: rule_span,
+                predicates,
+                result,
+            });
+            self.end_of_statement()?;
+        }
+
+        Ok(PolicyTableDecl {
+            name,
+            name_span,
+            span: start_span.cover(end_span).unwrap_or(start_span),
+            params,
+            return_type,
+            rules,
+            default_result,
+            is_private,
         })
     }
 
@@ -1870,6 +2053,13 @@ impl<'t> Parser<'t, '_> {
     /// Expression := Binary(prec >= 1)
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
         let value = self.parse_binary_prec(1)?;
+        self.check_expression(&value)?;
+        Ok(value)
+    }
+
+    /// Policy table bound expression: stops before `&&`, `||`, and comparison operators.
+    fn parse_policy_bound(&mut self) -> Result<Expr, ParseError> {
+        let value = self.parse_binary_prec(4)?;
         self.check_expression(&value)?;
         Ok(value)
     }

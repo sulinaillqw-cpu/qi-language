@@ -2329,7 +2329,14 @@ fn compute_semantic_tokens(text: &str) -> Vec<u32> {
             | TokenKind::KwContinue
             | TokenKind::KwTrue
             | TokenKind::KwFalse => Some(0),
-            TokenKind::Ident(s) if matches!(s.as_str(), "pub" | "priv" | "as") => Some(0),
+            TokenKind::Ident(s)
+                if matches!(
+                    s.as_str(),
+                    "pub" | "priv" | "as" | "policy" | "table" | "when" | "default"
+                ) =>
+            {
+                Some(0)
+            }
             TokenKind::Ident(s) => {
                 if matches!(prev, Some(TokenKind::ColonColon)) {
                     Some(6) // enumMember

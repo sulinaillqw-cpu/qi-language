@@ -77,6 +77,9 @@ pub(super) fn lower_units(
         for f in &unit.functions {
             non_const_names.insert(f.name.as_str());
         }
+        for p in &unit.policy_tables {
+            non_const_names.insert(p.name.as_str());
+        }
         for t in &unit.types {
             non_const_names.insert(t.name.as_str());
         }
@@ -135,6 +138,22 @@ pub(super) fn lower_units(
         unit.consts.clear();
         for func in &mut unit.functions {
             substitute_fn(func, &values, observe)?;
+        }
+        for table in &mut unit.policy_tables {
+            let mut locals: HashSet<String> =
+                table.params.iter().map(|p| p.name.clone()).collect();
+            for rule in &mut table.rules {
+                for pred in &mut rule.predicates {
+                    substitute_expr(&mut pred.rhs, &values, &mut locals, observe, 0)?;
+                    if let Some(end) = &mut pred.rhs_end {
+                        substitute_expr(end, &values, &mut locals, observe, 0)?;
+                    }
+                }
+                substitute_expr(&mut rule.result, &values, &mut locals, observe, 0)?;
+            }
+            if let Some((def_expr, _)) = &mut table.default_result {
+                substitute_expr(def_expr, &values, &mut locals, observe, 0)?;
+            }
         }
         for imp in &mut unit.impls {
             for method in &mut imp.methods {

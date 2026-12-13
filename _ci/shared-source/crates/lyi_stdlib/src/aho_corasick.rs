@@ -32,10 +32,19 @@ pub struct AcMatch {
     pub end: usize,
 }
 
-/// Compact, immutable, thread-safe Byte-Class Compressed DFA Aho-Corasick engine.
+/// Compact, immutable, thread-safe Byte-Class Compressed DFA Aho-Corasick engine
+/// with exact root-state fast skipping (SWAR 8-byte prefilter for `<= 3` start
+/// bytes and 4-byte parallel L1 `root_next` fast skip for small/sparse pattern sets).
 #[derive(Debug, Clone)]
 pub struct ByteClassAhoCorasick {
     byte_classes: [u8; 256],
+    /// Direct L1-resident transition LUT from root state `0` (`root_next[b] = trans[byte_classes[b]]`).
+    /// Eliminates two-level indirection whenever the automaton is at root (`state == 0`).
+    root_next: [u16; 256],
+    /// When `1..=3` distinct raw byte values can leave state `0`, holds those bytes for
+    /// branchless zero-`unsafe` 8-byte SWAR skipping.
+    swar_starts: [u8; 3],
+    swar_count: u8,
     stride: usize,
     num_states: usize,
     num_patterns: usize,
@@ -223,8 +232,32 @@ impl ByteClassAhoCorasick {
             }
         }
 
+        // 4. Precompute direct L1 root transition LUT & optional SWAR 8-byte start-byte set.
+        let mut root_next = [0u16; 256];
+        let mut start_bytes = [0u8; 3];
+        let mut start_count = 0usize;
+        for b in 0..256usize {
+            let cls = byte_classes[b] as usize;
+            let nxt = trans[cls];
+            root_next[b] = nxt;
+            if nxt != 0 {
+                if start_count < 3 {
+                    start_bytes[start_count] = b as u8;
+                }
+                start_count += 1;
+            }
+        }
+        let swar_count = if (1..=3).contains(&start_count) {
+            start_count as u8
+        } else {
+            0
+        };
+
         Ok(Self {
             byte_classes,
+            root_next,
+            swar_starts: start_bytes,
+            swar_count,
             stride,
             num_states,
             num_patterns: patterns.len(),
@@ -234,6 +267,100 @@ impl ByteClassAhoCorasick {
             output_entries,
             has_empty_pattern: false,
         })
+    }
+
+    /// Exact zero-`unsafe` root-state skip: advances from `pos` across bytes that
+    /// keep the DFA in state `0` (cannot possibly emit a match), stopping at the
+    /// first byte that leaves state `0` or at `end`.
+    #[inline]
+    fn skip_root(&self, bytes: &[u8], mut pos: usize, end: usize) -> usize {
+        if self.swar_count != 0 {
+            const LO: u64 = 0x0101_0101_0101_0101;
+            const HI: u64 = 0x8080_8080_8080_8080;
+            #[inline(always)]
+            fn has_byte(word: u64, splat: u64) -> bool {
+                let x = word ^ splat;
+                (x.wrapping_sub(LO) & !x & HI) != 0
+            }
+            let s0 = (self.swar_starts[0] as u64) * LO;
+            match self.swar_count {
+                1 => {
+                    while pos + 8 <= end {
+                        let w = u64::from_ne_bytes([
+                            bytes[pos],
+                            bytes[pos + 1],
+                            bytes[pos + 2],
+                            bytes[pos + 3],
+                            bytes[pos + 4],
+                            bytes[pos + 5],
+                            bytes[pos + 6],
+                            bytes[pos + 7],
+                        ]);
+                        if has_byte(w, s0) {
+                            break;
+                        }
+                        pos += 8;
+                    }
+                }
+                2 => {
+                    let s1 = (self.swar_starts[1] as u64) * LO;
+                    while pos + 8 <= end {
+                        let w = u64::from_ne_bytes([
+                            bytes[pos],
+                            bytes[pos + 1],
+                            bytes[pos + 2],
+                            bytes[pos + 3],
+                            bytes[pos + 4],
+                            bytes[pos + 5],
+                            bytes[pos + 6],
+                            bytes[pos + 7],
+                        ]);
+                        if has_byte(w, s0) || has_byte(w, s1) {
+                            break;
+                        }
+                        pos += 8;
+                    }
+                }
+                _ => {
+                    let s1 = (self.swar_starts[1] as u64) * LO;
+                    let s2 = (self.swar_starts[2] as u64) * LO;
+                    while pos + 8 <= end {
+                        let w = u64::from_ne_bytes([
+                            bytes[pos],
+                            bytes[pos + 1],
+                            bytes[pos + 2],
+                            bytes[pos + 3],
+                            bytes[pos + 4],
+                            bytes[pos + 5],
+                            bytes[pos + 6],
+                            bytes[pos + 7],
+                        ]);
+                        if has_byte(w, s0) || has_byte(w, s1) || has_byte(w, s2) {
+                            break;
+                        }
+                        pos += 8;
+                    }
+                }
+            }
+        } else {
+            // 4-byte unrolled parallel L1 LUT skip (exact for any small/sparse pattern set).
+            let rn = &self.root_next;
+            while pos + 4 <= end {
+                let any = rn[bytes[pos] as usize]
+                    | rn[bytes[pos + 1] as usize]
+                    | rn[bytes[pos + 2] as usize]
+                    | rn[bytes[pos + 3] as usize];
+                if any != 0 {
+                    break;
+                }
+                pos += 4;
+            }
+        }
+        let rn = &self.root_next;
+        while pos < end && rn[bytes[pos] as usize] == 0 {
+            pos += 1;
+        }
+        pos
     }
 
     #[inline]
@@ -271,23 +398,40 @@ impl ByteClassAhoCorasick {
             return Ok(true);
         }
         let bytes = text.as_bytes();
+        let len = bytes.len();
         let stride = self.stride;
         let classes = &self.byte_classes;
+        let rn = &self.root_next;
         let trans = &self.trans;
         let spans = &self.output_span;
         let mut state = 0usize;
-        let mut since_chunk = 0usize;
+        let mut pos = 0usize;
+        let step = chunk_bytes.max(1);
 
-        for &b in bytes {
-            since_chunk += 1;
-            if since_chunk >= chunk_bytes {
-                since_chunk = 0;
+        while pos < len {
+            let chunk_end = pos.saturating_add(step).min(len);
+            if chunk_end < len || (chunk_end - pos) >= step {
                 on_chunk(chunk_work)?;
             }
-            let cls = classes[b as usize] as usize;
-            state = trans[state * stride + cls] as usize;
-            if spans[state].1 != 0 {
-                return Ok(true);
+            while pos < chunk_end {
+                if state == 0 {
+                    pos = self.skip_root(bytes, pos, chunk_end);
+                    if pos >= chunk_end {
+                        break;
+                    }
+                    state = rn[bytes[pos] as usize] as usize;
+                    pos += 1;
+                    if spans[state].1 != 0 {
+                        return Ok(true);
+                    }
+                } else {
+                    let cls = classes[bytes[pos] as usize] as usize;
+                    state = trans[state * stride + cls] as usize;
+                    pos += 1;
+                    if spans[state].1 != 0 {
+                        return Ok(true);
+                    }
+                }
             }
         }
         Ok(false)
@@ -300,16 +444,32 @@ impl ByteClassAhoCorasick {
             return true;
         }
         let bytes = text.as_bytes();
+        let len = bytes.len();
         let stride = self.stride;
         let classes = &self.byte_classes;
+        let rn = &self.root_next;
         let trans = &self.trans;
         let spans = &self.output_span;
         let mut state = 0usize;
-        for &b in bytes {
-            let cls = classes[b as usize] as usize;
-            state = trans[state * stride + cls] as usize;
-            if spans[state].1 != 0 {
-                return true;
+        let mut pos = 0usize;
+        while pos < len {
+            if state == 0 {
+                pos = self.skip_root(bytes, pos, len);
+                if pos >= len {
+                    break;
+                }
+                state = rn[bytes[pos] as usize] as usize;
+                pos += 1;
+                if spans[state].1 != 0 {
+                    return true;
+                }
+            } else {
+                let cls = classes[bytes[pos] as usize] as usize;
+                state = trans[state * stride + cls] as usize;
+                pos += 1;
+                if spans[state].1 != 0 {
+                    return true;
+                }
             }
         }
         false
@@ -327,32 +487,46 @@ impl ByteClassAhoCorasick {
         F: FnMut(u64) -> Result<(), E>,
     {
         let bytes = text.as_bytes();
+        let len = bytes.len();
         let stride = self.stride;
         let classes = &self.byte_classes;
+        let rn = &self.root_next;
         let trans = &self.trans;
         let spans = &self.output_span;
         let entries = &self.output_entries;
         let mut state = 0usize;
-        let mut since_chunk = 0usize;
+        let mut pos = 0usize;
+        let step = chunk_bytes.max(1);
 
-        for (i, &b) in bytes.iter().enumerate() {
-            since_chunk += 1;
-            if since_chunk >= chunk_bytes {
-                since_chunk = 0;
+        while pos < len {
+            let chunk_end = pos.saturating_add(step).min(len);
+            if chunk_end < len || (chunk_end - pos) >= step {
                 on_chunk(chunk_work)?;
             }
-            let cls = classes[b as usize] as usize;
-            state = trans[state * stride + cls] as usize;
-            let (off, len) = spans[state];
-            if len != 0 {
-                let (pid, plen) = entries[off as usize];
-                let end = i + 1;
-                let start = end.saturating_sub(plen as usize);
-                return Ok(Some(AcMatch {
-                    pattern_index: pid as usize,
-                    start,
-                    end,
-                }));
+            while pos < chunk_end {
+                if state == 0 {
+                    pos = self.skip_root(bytes, pos, chunk_end);
+                    if pos >= chunk_end {
+                        break;
+                    }
+                    state = rn[bytes[pos] as usize] as usize;
+                    pos += 1;
+                } else {
+                    let cls = classes[bytes[pos] as usize] as usize;
+                    state = trans[state * stride + cls] as usize;
+                    pos += 1;
+                }
+                let (off, out_len) = spans[state];
+                if out_len != 0 {
+                    let (pid, plen) = entries[off as usize];
+                    let end = pos;
+                    let start = end.saturating_sub(plen as usize);
+                    return Ok(Some(AcMatch {
+                        pattern_index: pid as usize,
+                        start,
+                        end,
+                    }));
+                }
             }
         }
         Ok(None)
@@ -362,19 +536,32 @@ impl ByteClassAhoCorasick {
     #[inline]
     pub fn find_first(&self, text: &str) -> Option<AcMatch> {
         let bytes = text.as_bytes();
+        let len = bytes.len();
         let stride = self.stride;
         let classes = &self.byte_classes;
+        let rn = &self.root_next;
         let trans = &self.trans;
         let spans = &self.output_span;
         let mut state = 0usize;
+        let mut pos = 0usize;
 
-        for (i, &b) in bytes.iter().enumerate() {
-            let cls = classes[b as usize] as usize;
-            state = trans[state * stride + cls] as usize;
-            let (off, len) = spans[state];
-            if len != 0 {
+        while pos < len {
+            if state == 0 {
+                pos = self.skip_root(bytes, pos, len);
+                if pos >= len {
+                    break;
+                }
+                state = rn[bytes[pos] as usize] as usize;
+                pos += 1;
+            } else {
+                let cls = classes[bytes[pos] as usize] as usize;
+                state = trans[state * stride + cls] as usize;
+                pos += 1;
+            }
+            let (off, out_len) = spans[state];
+            if out_len != 0 {
                 let (pid, plen) = self.output_entries[off as usize];
-                let end = i + 1;
+                let end = pos;
                 return Some(AcMatch {
                     pattern_index: pid as usize,
                     start: end.saturating_sub(plen as usize),
@@ -527,5 +714,47 @@ mod tests {
             .find_first("fn foo() { let x = \"ngram_token_2048_decontam\"; }")
             .expect("must find pattern 2048");
         assert_eq!(hit.pattern_index, 2048);
+    }
+
+    #[test]
+    fn small_pattern_swar_and_root_skip_match_oracle_exactly() {
+        let sets: Vec<(Vec<&str>, bool)> = vec![
+            (vec!["DROP"], false),                                     // 1 start byte -> SWAR 1
+            (vec!["DROP TABLE", "DELETE FROM", "ALTER"], false),       // 2 start bytes -> SWAR 2
+            (vec!["DROP", "UNION", "TRUNCATE"], false),                // 3 start bytes -> SWAR 3
+            (vec!["DROP", "UNION", "TRUNCATE", "xp_cmdshell"], false), // 4 start bytes -> 4x LUT skip
+            (vec!["drop table", "union select", "联谊", "金科奇"], true),
+        ];
+        let haystacks = [
+            "",
+            "clean short",
+            "0123456789abcdef0123456789abcdef0123456789abcdef clean text",
+            "01234567DROP",
+            "0123456789abcdef0123456789abcdef xp_cmdshell tail",
+            "prefix 01234567890123456789 联谊 suffix",
+            "SELECT * FROM t WHERE x = 'union select' LIMIT 1",
+        ];
+        for (pats, icase) in sets {
+            let ac = ByteClassAhoCorasick::compile(&pats, icase).unwrap();
+            for h in haystacks {
+                let oracle_hit = pats.iter().any(|p| {
+                    if icase {
+                        h.to_ascii_lowercase().contains(&p.to_ascii_lowercase())
+                    } else {
+                        h.contains(p)
+                    }
+                });
+                assert_eq!(ac.is_match(h), oracle_hit, "pats={pats:?} icase={icase} h={h:?}");
+                assert_eq!(
+                    ac.is_match_checked::<(), _>(h, 16, 1, |_| Ok(())).unwrap(),
+                    oracle_hit
+                );
+                assert_eq!(ac.find_first(h).is_some(), oracle_hit);
+                assert_eq!(
+                    ac.find_first_checked::<(), _>(h, 16, 1, |_| Ok(())).unwrap().is_some(),
+                    oracle_hit
+                );
+            }
+        }
     }
 }

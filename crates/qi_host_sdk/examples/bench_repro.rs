@@ -1,5 +1,6 @@
-//! Self-contained, one-command reproducible benchmark for Qi v1.6.1 in-process
-//! resident engines (Pure Interpreter `lyi_vm`, Scalar JIT, Unboxed POD JIT,
+//! Self-contained, one-command reproducible benchmark for Qi v1.7.0 in-process
+//! resident engines (Pure Interpreter `lyi_vm`, Scalar JIT, Unboxed Frame/POD JIT,
+//! `policy table` BSP JIT, Auto-AC Fusion, `qi_ext/curriculum` Frame JIT,
 //! `CompiledDecisionTree`, `AdaptiveGuardChain`, `NodeVault`, `qi_std` Byte-Class AC).
 //!
 //! Run:
@@ -68,7 +69,7 @@ fn unbounded_limits(max_instructions: u64) -> OperationLimits {
 
 fn main() {
     let nt = threads();
-    println!("=== Qi v1.6.1 Reproducible In-Process Resident Benchmark ===");
+    println!("=== Qi v1.7.0 Reproducible In-Process Resident Benchmark ===");
     println!("Logical CPUs detected: {nt}");
     println!("Note: All numbers below are in-process resident (zero process spawn / zero cold compile).\n");
 
@@ -574,6 +575,441 @@ fun main() {}
         std_ac_1t_rps / 1e3,
         std_ac_mt_rps / 1e6,
         std_ac_mt_rps / std_ac_1t_rps,
+    );
+
+    // 7. Pure-VM W3_struct_enum_list (0% JIT: 1,000 iters x 10-field Struct + Enum + List)
+    let w3_src = r#"
+struct Record10 {
+    a: Int
+    b: Int
+    c: Int
+    d: Int
+    e: Int
+    f: Int
+    g: Int
+    h: Int
+    i: Int
+    j: Int
+}
+
+enum StepTag {
+    Keep(Int)
+    Boost(Int, Int)
+}
+
+pub fun w3_struct_enum_list(iters: Int) -> Int {
+    let acc = 0
+    let k = 0
+    let xs = List<Int>()
+    xs = list_append(xs, 3)
+    xs = list_append(xs, 5)
+    xs = list_append(xs, 7)
+    xs = list_append(xs, 11)
+    while k < iters {
+        let r = Record10(
+            a: k, b: k + 1, c: k + 2, d: k + 3, e: k + 4,
+            f: k + 5, g: k + 6, h: k + 7, i: k + 8, j: k + 9
+        )
+        let tag = if (k & 1) == 0 { StepTag::Keep(r.a + r.j) } else { StepTag::Boost(r.c, r.g) }
+        let delta = match tag {
+            StepTag::Keep(v) => v
+            StepTag::Boost(x, y) => x + y
+        }
+        let item = list_get(xs, k & 3)
+        acc = (acc + delta + item) & 2147483647
+        k += 1
+    }
+    return acc
+}
+fun main() {}
+"#;
+    let w3_prog = Arc::new(Program::compile("w3.qi", w3_src).unwrap());
+    let w3_fn = w3_prog.bind_any("w3_struct_enum_list").unwrap();
+    let w3_fn_id = w3_fn.id();
+    let w3_probe = {
+        let lim = unbounded_limits(500_000);
+        let mut vc = ValueContext::scalar_only(lim.execution.values);
+        let a = vc.integer(1000).unwrap();
+        let r = run_checked_function_with_lists(
+            w3_prog.verified(),
+            w3_fn_id,
+            &[a],
+            &lim.execution,
+            &lim.lists,
+        )
+        .unwrap();
+        vc.as_int(&r.execution.return_value.unwrap()).unwrap()
+    };
+    let p_clone = Arc::clone(&w3_prog);
+    let (w3_1t_ns, w3_1t_rps) = bench_mt(1, 400, move |_, n| {
+        let lim = unbounded_limits(500_000);
+        let mut vc = ValueContext::scalar_only(lim.execution.values);
+        let a = vc.integer(1000).unwrap();
+        let mut acc = 0i64;
+        for _ in 0..n {
+            let r = run_checked_function_with_lists(
+                p_clone.verified(),
+                w3_fn_id,
+                &[a.clone()],
+                &lim.execution,
+                &lim.lists,
+            )
+            .unwrap();
+            let got = vc.as_int(&r.execution.return_value.unwrap()).unwrap();
+            assert_eq!(got, w3_probe);
+            acc ^= got;
+        }
+        acc
+    });
+    let p_clone = Arc::clone(&w3_prog);
+    let (_, w3_mt_rps) = bench_mt(nt, 200, move |_, n| {
+        let lim = unbounded_limits(500_000);
+        let mut vc = ValueContext::scalar_only(lim.execution.values);
+        let a = vc.integer(1000).unwrap();
+        let mut acc = 0i64;
+        for _ in 0..n {
+            let r = run_checked_function_with_lists(
+                p_clone.verified(),
+                w3_fn_id,
+                &[a.clone()],
+                &lim.execution,
+                &lim.lists,
+            )
+            .unwrap();
+            if let Some(rv) = r.execution.return_value {
+                acc ^= vc.as_int(&rv).unwrap_or(0);
+            }
+        }
+        acc
+    });
+    println!(
+        "[Pure-VM 0% JIT W3 (1000x 10-field Struct+Enum)] 1T: {:.1} us ({:.0} RPS) | {nt}T: {:.0} RPS ({:.2}x)",
+        w3_1t_ns / 1e3,
+        w3_1t_rps,
+        w3_mt_rps,
+        w3_mt_rps / w3_1t_rps,
+    );
+
+    // 8. Pure-VM interface dynamic dispatch (heterogeneous List<Rule> + closure vtables)
+    let iface_src = r#"
+interface ScoreRule {
+    fun score(self, x: Int) -> Int
+}
+
+struct LinearRule {
+    weight: Int
+    bias: Int
+}
+
+impl ScoreRule for LinearRule {
+    fun score(self, x: Int) -> Int {
+        return x * self.weight + self.bias
+    }
+}
+
+struct ClampRule {
+    ceiling: Int
+}
+
+impl ScoreRule for ClampRule {
+    fun score(self, x: Int) -> Int {
+        if x > self.ceiling { return self.ceiling }
+        return x
+    }
+}
+
+pub fun eval_interface_batch(seed: Int) -> Int {
+    let r1 = LinearRule(weight: 3, bias: 7)
+    let r2 = ClampRule(ceiling: 500)
+    let r3 = LinearRule(weight: 2, bias: 11)
+    let rules = List<ScoreRule>()
+    rules = list_append(rules, r1)
+    rules = list_append(rules, r2)
+    rules = list_append(rules, r3)
+    let acc = 0
+    let i = 0
+    while i < 100 {
+        for rule in rules {
+            acc = (acc + rule.score(seed + i)) & 2147483647
+        }
+        i += 1
+    }
+    return acc
+}
+fun main() {}
+"#;
+    let iface_prog = Arc::new(Program::compile("iface.qi", iface_src).unwrap());
+    let iface_fn = iface_prog.bind_any("eval_interface_batch").unwrap();
+    let iface_fn_id = iface_fn.id();
+    let iface_probe = {
+        let lim = unbounded_limits(500_000);
+        let mut vc = ValueContext::scalar_only(lim.execution.values);
+        let a = vc.integer(42).unwrap();
+        let r = run_checked_function_with_lists(
+            iface_prog.verified(),
+            iface_fn_id,
+            &[a],
+            &lim.execution,
+            &lim.lists,
+        )
+        .unwrap();
+        vc.as_int(&r.execution.return_value.unwrap()).unwrap()
+    };
+    let p_clone = Arc::clone(&iface_prog);
+    let (if_1t_ns, if_1t_rps) = bench_mt(1, 400, move |_, n| {
+        let lim = unbounded_limits(500_000);
+        let mut vc = ValueContext::scalar_only(lim.execution.values);
+        let a = vc.integer(42).unwrap();
+        let mut acc = 0i64;
+        for _ in 0..n {
+            let r = run_checked_function_with_lists(
+                p_clone.verified(),
+                iface_fn_id,
+                &[a.clone()],
+                &lim.execution,
+                &lim.lists,
+            )
+            .unwrap();
+            let got = vc.as_int(&r.execution.return_value.unwrap()).unwrap();
+            assert_eq!(got, iface_probe);
+            acc ^= got;
+        }
+        acc
+    });
+    let p_clone = Arc::clone(&iface_prog);
+    let (_, if_mt_rps) = bench_mt(nt, 200, move |_, n| {
+        let lim = unbounded_limits(500_000);
+        let mut vc = ValueContext::scalar_only(lim.execution.values);
+        let a = vc.integer(42).unwrap();
+        let mut acc = 0i64;
+        for _ in 0..n {
+            let r = run_checked_function_with_lists(
+                p_clone.verified(),
+                iface_fn_id,
+                &[a.clone()],
+                &lim.execution,
+                &lim.lists,
+            )
+            .unwrap();
+            if let Some(rv) = r.execution.return_value {
+                acc ^= vc.as_int(&rv).unwrap_or(0);
+            }
+        }
+        acc
+    });
+    println!(
+        "[Pure-VM 0% JIT interface (300 vtable calls)]    1T: {:.1} us ({:.0} RPS) | {nt}T: {:.0} RPS ({:.2}x)",
+        if_1t_ns / 1e3,
+        if_1t_rps,
+        if_mt_rps,
+        if_mt_rps / if_1t_rps,
+    );
+
+    // 9. qi_ext/curriculum 216B -> 160B Frame ([Int; 16] + Decimal)
+    let curr_src = include_str!("../../../libraries/qi_ext/curriculum/src/lib.qi");
+    let curr_prog = Arc::new(
+        Program::compile_with_std(
+            &[
+                QiSourceFile {
+                    name: "src/curriculum.qi".to_owned(),
+                    text: curr_src.to_owned(),
+                },
+                QiSourceFile {
+                    name: "src/main.qi".to_owned(),
+                    text: "import curriculum\nfun main() {}\n".to_owned(),
+                },
+            ],
+            StdAttachmentMode::Auto,
+        )
+        .unwrap(),
+    );
+    let mut curr_in = [0u8; 216];
+    // step=1000, free_disk_mb=80000, daily_tokens_m=120, daily_quota_m=500
+    curr_in[0..8].copy_from_slice(&1000i64.to_le_bytes());
+    curr_in[8..16].copy_from_slice(&80000i64.to_le_bytes());
+    curr_in[16..24].copy_from_slice(&120i64.to_le_bytes());
+    curr_in[24..32].copy_from_slice(&500i64.to_le_bytes());
+    // val_loss={18500, 4}, best_val_loss={18000, 4}
+    curr_in[32..40].copy_from_slice(&18500i64.to_le_bytes());
+    curr_in[40..48].copy_from_slice(&4i64.to_le_bytes());
+    curr_in[48..56].copy_from_slice(&18000i64.to_le_bytes());
+    curr_in[56..64].copy_from_slice(&4i64.to_le_bytes());
+    // lang_err_bp[0..4] = [500, 1000, 4000, 500]
+    curr_in[64..72].copy_from_slice(&500i64.to_le_bytes());
+    curr_in[72..80].copy_from_slice(&1000i64.to_le_bytes());
+    curr_in[80..88].copy_from_slice(&4000i64.to_le_bytes());
+    curr_in[88..96].copy_from_slice(&500i64.to_le_bytes());
+    // active_langs=4, min_disk_mb=10000, max_loss_spike_bp=1500
+    curr_in[192..200].copy_from_slice(&4i64.to_le_bytes());
+    curr_in[200..208].copy_from_slice(&10000i64.to_le_bytes());
+    curr_in[208..216].copy_from_slice(&1500i64.to_le_bytes());
+    {
+        let f = curr_prog.bind_any("curriculum.decide_curriculum").unwrap();
+        let mut out = [0u8; 160];
+        let _ = curr_prog
+            .invoke_pod(&f, &curr_in, &mut out, &unbounded_limits(100_000))
+            .unwrap();
+        let action = i64::from_le_bytes(out[0..8].try_into().unwrap());
+        let reason = i64::from_le_bytes(out[8..16].try_into().unwrap());
+        assert_eq!(action, 1);
+        assert_eq!(reason, 1001);
+    }
+    let p_clone = Arc::clone(&curr_prog);
+    let (cur_1t_ns, cur_1t_rps) = bench_mt(1, 20_000, move |_, n| {
+        let f = p_clone.bind_any("curriculum.decide_curriculum").unwrap();
+        let lim = unbounded_limits(100_000);
+        let mut out = [0u8; 160];
+        let mut acc = 0i64;
+        for _ in 0..n {
+            let _ = p_clone.invoke_pod(&f, &curr_in, &mut out, &lim).unwrap();
+            acc ^= i64::from_le_bytes(out[32..40].try_into().unwrap());
+        }
+        acc
+    });
+    let p_clone = Arc::clone(&curr_prog);
+    let (_, cur_mt_rps) = bench_mt(nt, 10_000, move |_, n| {
+        let f = p_clone.bind_any("curriculum.decide_curriculum").unwrap();
+        let lim = unbounded_limits(100_000);
+        let mut out = [0u8; 160];
+        let mut acc = 0i64;
+        for _ in 0..n {
+            let _ = p_clone.invoke_pod(&f, &curr_in, &mut out, &lim).unwrap();
+            acc ^= i64::from_le_bytes(out[32..40].try_into().unwrap());
+        }
+        acc
+    });
+    println!(
+        "[qi_ext/curriculum 216B->160B ([Int;16]+Dec)]   1T: {:.2} us ({:.1}k RPS) | {nt}T: {:.2}M RPS ({:.2}x)",
+        cur_1t_ns / 1e3,
+        cur_1t_rps / 1e3,
+        cur_mt_rps / 1e6,
+        cur_mt_rps / cur_1t_rps,
+    );
+
+    // 10. Compiler Auto-AC Fusion (8-literal `s.contains(...) || ...` on 2KB text)
+    let auto_ac_src = r#"
+pub fun check_8_lits(s: String) -> Bool {
+    return s.contains("DROP TABLE") || s.contains("UNION SELECT") || s.contains("IGNORE PREVIOUS") || s.contains("169.254.169.254") || s.contains("BEGIN RSA PRIVATE KEY") || s.contains("metadata.google.internal") || s.contains("xp_cmdshell") || s.contains("ngram_token_3199_decontam")
+}
+fun main() {}
+"#;
+    let auto_ac_prog = Arc::new(Program::compile("auto_ac.qi", auto_ac_src).unwrap());
+    {
+        let f = auto_ac_prog.bind_any("check_8_lits").unwrap();
+        let r = auto_ac_prog
+            .invoke(
+                &f,
+                &unbounded_limits(100_000),
+                |ctx| Ok(vec![ctx.string(&doc_2kb)?]),
+                |ctx, v| ctx.as_bool(v),
+            )
+            .unwrap();
+        assert!(r.value);
+    }
+    let p_clone = Arc::clone(&auto_ac_prog);
+    let d1 = doc_2kb.clone();
+    let (aac_1t_ns, aac_1t_rps) = bench_mt(1, 100_000, move |_, n| {
+        let f = p_clone.bind_any("check_8_lits").unwrap();
+        let lim = unbounded_limits(100_000);
+        let mut acc = 0i64;
+        for _ in 0..n {
+            let r = p_clone
+                .invoke(&f, &lim, |ctx| Ok(vec![ctx.string(&d1)?]), |ctx, v| ctx.as_bool(v))
+                .unwrap();
+            acc += r.value as i64;
+        }
+        acc
+    });
+    let p_clone = Arc::clone(&auto_ac_prog);
+    let d2 = doc_2kb.clone();
+    let (_, aac_mt_rps) = bench_mt(nt, 50_000, move |_, n| {
+        let f = p_clone.bind_any("check_8_lits").unwrap();
+        let lim = unbounded_limits(100_000);
+        let mut acc = 0i64;
+        for _ in 0..n {
+            let r = p_clone
+                .invoke(&f, &lim, |ctx| Ok(vec![ctx.string(&d2)?]), |ctx, v| ctx.as_bool(v))
+                .unwrap();
+            acc += r.value as i64;
+        }
+        acc
+    });
+    println!(
+        "[Compiler Auto-AC Fusion (8 lits x 2KB doc)]    1T: {:.2} us ({:.1}k RPS) | {nt}T: {:.2}M RPS ({:.2}x)",
+        aac_1t_ns / 1e3,
+        aac_1t_rps / 1e3,
+        aac_mt_rps / 1e6,
+        aac_mt_rps / aac_1t_rps,
+    );
+
+    // 11. First-class `policy table` (64 rules x 2 dims lowered to O(log R) BSP + Frame JIT)
+    let mut pt_src = String::from("pub policy table route_64(x: Int, y: Int) -> Int {\n");
+    for r in 0..64i64 {
+        let lo0 = (r % 8) * 100;
+        let lo1 = (r / 8) * 100;
+        pt_src.push_str(&format!(
+            "    when x >= {} && x <= {} && y >= {} && y <= {} => {}\n",
+            lo0,
+            lo0 + 99,
+            lo1,
+            lo1 + 99,
+            1000 + r
+        ));
+    }
+    pt_src.push_str("    default => 0\n}\nfun main() {}\n");
+    let pt_prog = Arc::new(Program::compile("policy_table64.qi", &pt_src).unwrap());
+    let mut pt_in = [0u8; 16];
+    pt_in[0..8].copy_from_slice(&350i64.to_le_bytes());
+    pt_in[8..16].copy_from_slice(&550i64.to_le_bytes());
+    {
+        let f = pt_prog.bind_any("route_64").unwrap();
+        let mut out = [0u8; 8];
+        let _ = pt_prog
+            .invoke_pod(&f, &pt_in, &mut out, &unbounded_limits(100_000))
+            .unwrap();
+        assert_eq!(i64::from_le_bytes(out), 1043);
+    }
+    let p_clone = Arc::clone(&pt_prog);
+    let (pt_1t_ns, pt_1t_rps) = bench_mt(1, 500_000, move |_, n| {
+        let f = p_clone.bind_any("route_64").unwrap();
+        let lim = unbounded_limits(100_000);
+        let mut in_buf = [0u8; 16];
+        let mut out = [0u8; 8];
+        let mut acc = 0i64;
+        for i in 0..n {
+            let x = ((i * 37) % 800) as i64;
+            let y = ((i * 53) % 800) as i64;
+            in_buf[0..8].copy_from_slice(&x.to_le_bytes());
+            in_buf[8..16].copy_from_slice(&y.to_le_bytes());
+            let _ = p_clone.invoke_pod(&f, &in_buf, &mut out, &lim).unwrap();
+            acc ^= i64::from_le_bytes(out);
+        }
+        acc
+    });
+    let p_clone = Arc::clone(&pt_prog);
+    let (_, pt_mt_rps) = bench_mt(nt, 300_000, move |tid, n| {
+        let f = p_clone.bind_any("route_64").unwrap();
+        let lim = unbounded_limits(100_000);
+        let mut in_buf = [0u8; 16];
+        let mut out = [0u8; 8];
+        let mut acc = 0i64;
+        for i in 0..n {
+            let k = i + (tid as u64) * 17;
+            let x = ((k * 37) % 800) as i64;
+            let y = ((k * 53) % 800) as i64;
+            in_buf[0..8].copy_from_slice(&x.to_le_bytes());
+            in_buf[8..16].copy_from_slice(&y.to_le_bytes());
+            let _ = p_clone.invoke_pod(&f, &in_buf, &mut out, &lim).unwrap();
+            acc ^= i64::from_le_bytes(out);
+        }
+        acc
+    });
+    println!(
+        "[policy table 64 rules (BSP -> Unboxed JIT)]    1T: {:.0} ns ({:.2}M RPS) | {nt}T: {:.2}M RPS ({:.2}x)",
+        pt_1t_ns,
+        pt_1t_rps / 1e6,
+        pt_mt_rps / 1e6,
+        pt_mt_rps / pt_1t_rps,
     );
 
     println!("\nALL_BENCH_REPRO_OK");

@@ -459,3 +459,104 @@ fun main() {}
     assert_eq!(long.value["allow"], false);
     assert_eq!(long.value["matched_rule"], "rule:max_bytes");
 }
+
+#[test]
+fn v170_auto_ac_policy_table_and_curriculum_frame_jit_parity() {
+    // 1. Auto-AC fusion (>=4 literal contains in `||`) executes identically on hits & misses.
+    let ac_src = r#"
+pub fun has_threat(s: String) -> Bool {
+    return s.contains("DROP TABLE") || s.contains("UNION SELECT") || s.contains("IGNORE PREVIOUS") || s.contains("xp_cmdshell") || s.contains("169.254.169.254")
+}
+fun main() {}
+"#;
+    let ac_prog = Program::compile("auto_ac_live.qi", ac_src).expect("compile auto-ac");
+    let ac_fn = ac_prog.bind_any("has_threat").unwrap();
+    let lim = OperationLimits::default();
+    let hit = ac_prog
+        .invoke(&ac_fn, &lim, |c| Ok(vec![c.string("safe prefix xp_cmdshell tail")?]), |c, v| c.as_bool(v))
+        .unwrap();
+    assert!(hit.value);
+    let miss = ac_prog
+        .invoke(&ac_fn, &lim, |c| Ok(vec![c.string("completely benign payload")?]), |c, v| c.as_bool(v))
+        .unwrap();
+    assert!(!miss.value);
+
+    // 2. First-class `policy table` lowers to balanced BSP + executes natively via Frame JIT.
+    let pt_src = r#"
+const CRITICAL: Int = 900
+pub policy table score_tier(score: Int, age: Int) -> Int {
+    when score >= CRITICAL && age < 30 => 3
+    when score in 500..899, age >= 18 => 2
+    when score >= 200 => 1
+    default => 0
+}
+fun main() {}
+"#;
+    let pt_prog = Program::compile("pt_live.qi", pt_src).expect("compile policy table");
+    let pt_fn = pt_prog.bind_any("score_tier").unwrap();
+    for (score, age, expected) in [(950i64, 25i64, 3i64), (700, 20, 2), (250, 5, 1), (100, 40, 0)] {
+        let mut inp = [0u8; 16];
+        inp[0..8].copy_from_slice(&score.to_le_bytes());
+        inp[8..16].copy_from_slice(&age.to_le_bytes());
+        let mut out = [0u8; 8];
+        pt_prog.invoke_pod(&pt_fn, &inp, &mut out, &lim).unwrap();
+        assert_eq!(i64::from_le_bytes(out), expected);
+    }
+
+    // 3. `qi_ext/curriculum` 216B->160B (`[Int; 16]` + `Decimal` + `&&`) runs natively in Frame JIT
+    //    and matches zero-unsafe `lyi_vm` across Reweight (1), Rollback (2), and Pause (3)!
+    let curr_src = include_str!("../../../../libraries/qi_ext/curriculum/src/lib.qi");
+    let curr_prog = Program::compile_with_std(
+        &[
+            QiSourceFile {
+                name: "src/curriculum.qi".to_owned(),
+                text: curr_src.to_owned(),
+            },
+            QiSourceFile {
+                name: "src/main.qi".to_owned(),
+                text: "import curriculum\nfun main() {}\n".to_owned(),
+            },
+        ],
+        StdAttachmentMode::Auto,
+    )
+    .expect("compile qi_ext/curriculum");
+    let curr_fn = curr_prog.bind_any("curriculum.decide_curriculum").unwrap();
+    let cases = [
+        // (free_disk_mb, val_loss_m, expected_action, expected_reason, expected_lr_m)
+        (80_000i64, 18_500i64, 1i64, 1001i64, 100i64), // Reweight
+        (80_000i64, 22_000i64, 2i64, 2001i64, 50i64),  // Rollback
+        (4_096i64, 18_000i64, 3i64, 3001i64, 0i64),    // Pause (low disk)
+    ];
+    for (disk, loss, exp_act, exp_reason, exp_lr) in cases {
+        let mut inp = [0u8; 216];
+        inp[0..8].copy_from_slice(&1000i64.to_le_bytes());
+        inp[8..16].copy_from_slice(&disk.to_le_bytes());
+        inp[16..24].copy_from_slice(&120i64.to_le_bytes());
+        inp[24..32].copy_from_slice(&500i64.to_le_bytes());
+        inp[32..40].copy_from_slice(&loss.to_le_bytes());
+        inp[40..48].copy_from_slice(&4i64.to_le_bytes());
+        inp[48..56].copy_from_slice(&18_000i64.to_le_bytes());
+        inp[56..64].copy_from_slice(&4i64.to_le_bytes());
+        inp[64..72].copy_from_slice(&500i64.to_le_bytes());
+        inp[72..80].copy_from_slice(&1000i64.to_le_bytes());
+        inp[80..88].copy_from_slice(&4000i64.to_le_bytes());
+        inp[88..96].copy_from_slice(&500i64.to_le_bytes());
+        inp[192..200].copy_from_slice(&4i64.to_le_bytes());
+        inp[200..208].copy_from_slice(&10_000i64.to_le_bytes());
+        inp[208..216].copy_from_slice(&1500i64.to_le_bytes());
+        let mut out = [0u8; 160];
+        let exec = curr_prog.invoke_pod(&curr_fn, &inp, &mut out, &lim).unwrap();
+        assert_eq!(exec.bytes_written, 160);
+        assert_eq!(i64::from_le_bytes(out[0..8].try_into().unwrap()), exp_act);
+        assert_eq!(i64::from_le_bytes(out[8..16].try_into().unwrap()), exp_reason);
+        assert_eq!(i64::from_le_bytes(out[16..24].try_into().unwrap()), exp_lr);
+        if exp_act == 1 {
+            let w0 = i64::from_le_bytes(out[32..40].try_into().unwrap());
+            let w1 = i64::from_le_bytes(out[40..48].try_into().unwrap());
+            let w2 = i64::from_le_bytes(out[48..56].try_into().unwrap());
+            let w3 = i64::from_le_bytes(out[56..64].try_into().unwrap());
+            assert_eq!(w0 + w1 + w2 + w3, 10_000);
+            assert!(w2 > w0 && w2 > w1);
+        }
+    }
+}
