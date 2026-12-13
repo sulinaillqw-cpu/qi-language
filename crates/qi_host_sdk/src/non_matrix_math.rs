@@ -172,14 +172,10 @@ pub struct HadamardBitPlaneVault {
     words: usize,
     rot: ButterflyOrthogonal,
     mag_thresh: f32,
-    /// Flat exact FP32 vectors (`n * dim`) used ONLY during exact rerank of shortlist.
+    /// Flat exact FP32 vectors (`n * dim`) used ONLY during exact rerank & L1 hot-tier verify.
     exact_vecs: Vec<f32>,
-    /// Flat sign bit-planes (`n * words`).
-    sign_planes: Vec<u64>,
-    /// Flat high-magnitude bit-planes (`n * words`).
-    mag_planes: Vec<u64>,
-    /// Precomputed popcount of each particle's `mag_planes` row (`n`).
-    mag_popcnt: Vec<i32>,
+    /// Interleaved `[sign_word, mag_word]` bit-planes (`n * words`), single cache-line stream.
+    planes: Vec<[u64; 2]>,
     count: usize,
 }
 
@@ -198,9 +194,7 @@ impl HadamardBitPlaneVault {
             // Median of |N(0, 1/dim)| on unit sphere ~= 0.67448975 / sqrt(dim)
             mag_thresh: 0.67448975f32 / (dim as f32).sqrt(),
             exact_vecs: Vec::new(),
-            sign_planes: Vec::new(),
-            mag_planes: Vec::new(),
-            mag_popcnt: Vec::new(),
+            planes: Vec::new(),
             count: 0,
         })
     }
@@ -208,9 +202,7 @@ impl HadamardBitPlaneVault {
     pub fn with_capacity(dim: usize, capacity: usize, seed: u64) -> Result<Self, String> {
         let mut v = Self::new(dim, seed)?;
         v.exact_vecs.reserve(capacity * dim);
-        v.sign_planes.reserve(capacity * v.words);
-        v.mag_planes.reserve(capacity * v.words);
-        v.mag_popcnt.reserve(capacity);
+        v.planes.reserve(capacity * v.words);
         Ok(v)
     }
 
@@ -229,10 +221,38 @@ impl HadamardBitPlaneVault {
         self.dim
     }
 
-    /// Coarse bit-plane index bytes (excluding exact FP32 backing store).
+    /// Coarse bit-plane index bytes (exact `dim / 4` bytes/vector — 16x smaller than FP32).
     #[inline]
     pub fn coarse_index_bytes(&self) -> usize {
-        (self.sign_planes.len() + self.mag_planes.len()) * 8 + self.mag_popcnt.len() * 4
+        self.planes.len() * 16
+    }
+
+    /// Exact FP32 inner product between stored vector `id` and `query` (bounds-check-free
+    /// 8-way unrolled loop that auto-vectorizes to packed SSE/AVX FMAs under `#![forbid(unsafe_code)]`).
+    #[inline(always)]
+    pub fn exact_dot(&self, id: usize, query: &[f32]) -> f32 {
+        let dim = self.dim;
+        let pv = &self.exact_vecs[id * dim..(id + 1) * dim];
+        let qv = &query[..dim];
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut a4 = 0.0f32;
+        let mut a5 = 0.0f32;
+        let mut a6 = 0.0f32;
+        let mut a7 = 0.0f32;
+        for (pc, qc) in pv.chunks_exact(8).zip(qv.chunks_exact(8)) {
+            a0 += pc[0] * qc[0];
+            a1 += pc[1] * qc[1];
+            a2 += pc[2] * qc[2];
+            a3 += pc[3] * qc[3];
+            a4 += pc[4] * qc[4];
+            a5 += pc[5] * qc[5];
+            a6 += pc[6] * qc[6];
+            a7 += pc[7] * qc[7];
+        }
+        ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))
     }
 
     /// Inserts one vector (`vec.len() == dim`), pre-rotating and quantizing its 2-bit planes.
@@ -250,9 +270,7 @@ impl HadamardBitPlaneVault {
         assert_eq!(flat_vecs.len() % self.dim, 0);
         let n = flat_vecs.len() / self.dim;
         self.exact_vecs.reserve(flat_vecs.len());
-        self.sign_planes.reserve(n * self.words);
-        self.mag_planes.reserve(n * self.words);
-        self.mag_popcnt.reserve(n);
+        self.planes.reserve(n * self.words);
         let mut rot_buf = vec![0.0f32; self.dim];
         for i in 0..n {
             let slice = &flat_vecs[i * self.dim..(i + 1) * self.dim];
@@ -265,48 +283,252 @@ impl HadamardBitPlaneVault {
 
     #[inline]
     fn push_rotated_planes(&mut self, rot_buf: &[f32]) {
-        let base = self.sign_planes.len();
-        self.sign_planes.resize(base + self.words, 0);
-        self.mag_planes.resize(base + self.words, 0);
-        let mut pop = 0i32;
         let thresh = self.mag_thresh;
-        for (j, &val) in rot_buf.iter().enumerate() {
-            let w = base + (j >> 6);
-            let bit = 1u64 << (j & 63);
-            if val >= 0.0 {
-                self.sign_planes[w] |= bit;
+        for chunk in rot_buf.chunks_exact(64) {
+            let mut s_word = 0u64;
+            let mut m_word = 0u64;
+            for (b, &val) in chunk.iter().enumerate() {
+                s_word |= u64::from(val >= 0.0) << b;
+                m_word |= u64::from(val.abs() >= thresh) << b;
             }
-            if val.abs() >= thresh {
-                self.mag_planes[w] |= bit;
-                pop += 1;
-            }
+            self.planes.push([s_word, m_word]);
         }
-        self.mag_popcnt.push(pop);
+    }
+
+    #[inline]
+    fn encode_query_into(&self, query: &[f32], rot_buf: &mut [f32], qs: &mut [u64], qm: &mut [u64]) {
+        self.rot.apply(query, rot_buf);
+        let thresh = self.mag_thresh;
+        for (chunk, (qsw, qmw)) in rot_buf
+            .chunks_exact(64)
+            .zip(qs.iter_mut().zip(qm.iter_mut()))
+        {
+            let mut s_word = 0u64;
+            let mut m_word = 0u64;
+            for (b, &val) in chunk.iter().enumerate() {
+                s_word |= u64::from(val >= 0.0) << b;
+                m_word |= u64::from(val.abs() >= thresh) << b;
+            }
+            *qsw = s_word;
+            *qmw = m_word;
+        }
     }
 
     #[inline]
     fn encode_query(&self, query: &[f32]) -> (Vec<u64>, Vec<u64>) {
         let mut rot_buf = vec![0.0f32; self.dim];
-        self.rot.apply(query, &mut rot_buf);
         let mut qs = vec![0u64; self.words];
         let mut qm = vec![0u64; self.words];
-        let thresh = self.mag_thresh;
-        for (j, &val) in rot_buf.iter().enumerate() {
-            let w = j >> 6;
-            let bit = 1u64 << (j & 63);
-            if val >= 0.0 {
-                qs[w] |= bit;
-            }
-            if val.abs() >= thresh {
-                qm[w] |= bit;
-            }
-        }
+        self.encode_query_into(query, &mut rot_buf, &mut qs, &mut qm);
         (qs, qm)
     }
 
-    /// Exact algebraically factored 2-bit Gauss-Lloyd `(1, 3)` inner product score.
-    /// Equivalent to summing `+9/-9` on `both_hi`, `+3/-3` on `one_hi`, `+1/-1` on `both_lo`
-    /// (up to query-constant offset `-2*pop(qm) - D`), using ONLY 5 bitwise ops + 5 POPCNTs/word.
+    #[cfg(not(target_feature = "popcnt"))]
+    #[inline(always)]
+    fn pop4(x: u64) -> u64 {
+        let t = x - ((x >> 1) & 0x5555_5555_5555_5555);
+        (t & 0x3333_3333_3333_3333) + ((t >> 2) & 0x3333_3333_3333_3333)
+    }
+
+    /// Exact algebraically factored 2-bit Gauss-Lloyd `(1, 3)` word scorer.
+    /// Maps each bit's signed product `v_j ∈ {-9, -3, -1, +1, +3, +9}` monotonically to
+    /// `u_j = (v_j + 9) / 2 ∈ {0, 3, 4, 5, 6, 9}` via exact 4-bit-plane decomposition:
+    /// - `b3 = same & pm & qmw`                    (weight 8)
+    /// - `b2 = (!(pm | qmw)) | (same & (pm ^ qmw))` (weight 4; strictly disjoint from `b3`)
+    /// - `b1 = pm ^ qmw`                           (weight 2)
+    /// - `b0 = same ^ (pm ^ qmw)`                  (weight 1)
+    /// Zero `mag_popcnt` load required; uses 4 hardware POPCNTs when `+popcnt` is enabled, or
+    /// parallel shared-nibble SWAR (~30 ALU ops vs 60) on baseline x86-64.
+    #[inline(always)]
+    fn score_word(ps: u64, pm: u64, qsw: u64, qmw: u64) -> i32 {
+        let same = !(ps ^ qsw);
+        let p_xor_q = pm ^ qmw;
+        let b3 = same & pm & qmw;
+        let b2 = (!(pm | qmw)) | (same & p_xor_q);
+        let b1 = p_xor_q;
+        let b0 = same ^ p_xor_q;
+        #[cfg(target_feature = "popcnt")]
+        {
+            (b0.count_ones()
+                + (b1.count_ones() << 1)
+                + (b2.count_ones() << 2)
+                + (b3.count_ones() << 3)) as i32
+        }
+        #[cfg(not(target_feature = "popcnt"))]
+        {
+            // Parallel 4-bit nibble reduction (0 inter-lane carry):
+            //   lo4 = pop4(b0) + 2*pop4(b1) <= 12 <= 15
+            //   hi4 = pop4(b2) + 2*pop4(b3) <= 8  <= 15  (since b2 & b3 == 0)
+            let lo4 = Self::pop4(b0) + (Self::pop4(b1) << 1);
+            let hi4 = Self::pop4(b2) + (Self::pop4(b3) << 1);
+            let m0f = 0x0F0F_0F0F_0F0F_0F0Fu64;
+            let lo8 = (lo4 & m0f) + ((lo4 >> 4) & m0f);
+            let hi8 = (hi4 & m0f) + ((hi4 >> 4) & m0f);
+            let tot8 = lo8 + (hi8 << 2);
+            let m00ff = 0x00FF_00FF_00FF_00FFu64;
+            let tot16 = (tot8 & m00ff) + ((tot8 >> 8) & m00ff);
+            (tot16.wrapping_mul(0x0001_0001_0001_0001) >> 48) as i32
+        }
+    }
+
+    /// Zero-allocation stack-buffered coarse 2-bit bit-plane scan (`keep <= 32`) with specialized
+    /// single-stream interleaved loops for `words == 1` (`64D`) and `words == 4` (`256D`).
+    #[inline]
+    fn coarse_score_into_stack(
+        &self,
+        qs: &[u64],
+        qm: &[u64],
+        keep: usize,
+        buf: &mut [(usize, i32); 64],
+    ) -> usize {
+        let n = self.count;
+        let words = self.words;
+        let keep = keep.clamp(1, 32);
+        let flush_at = keep * 2;
+        let mut len = 0usize;
+        let mut min_keep = i32::MIN;
+
+        let flush = |buf: &mut [(usize, i32); 64], len: &mut usize, min_keep: &mut i32| {
+            let slice = &mut buf[..*len];
+            slice.select_nth_unstable_by(keep, |a, b| b.1.cmp(&a.1));
+            *len = keep;
+            let mut mk = i32::MAX;
+            for &(_, s) in &buf[..keep] {
+                if s < mk {
+                    mk = s;
+                }
+            }
+            *min_keep = mk;
+        };
+
+        if words == 1 {
+            let qsw = qs[0];
+            let qmw = qm[0];
+            for (i, &[ps, pm]) in self.planes[..n].iter().enumerate() {
+                let sc = Self::score_word(ps, pm, qsw, qmw);
+                if sc > min_keep {
+                    buf[len] = (i, sc);
+                    len += 1;
+                    if len >= flush_at {
+                        flush(buf, &mut len, &mut min_keep);
+                    }
+                }
+            }
+        } else if words == 4 {
+            let (qs0, qs1, qs2, qs3) = (qs[0], qs[1], qs[2], qs[3]);
+            let (qm0, qm1, qm2, qm3) = (qm[0], qm[1], qm[2], qm[3]);
+            for (i, row) in self.planes[..n * 4].chunks_exact(4).enumerate() {
+                let sc = Self::score_word(row[0][0], row[0][1], qs0, qm0)
+                    + Self::score_word(row[1][0], row[1][1], qs1, qm1)
+                    + Self::score_word(row[2][0], row[2][1], qs2, qm2)
+                    + Self::score_word(row[3][0], row[3][1], qs3, qm3);
+                if sc > min_keep {
+                    buf[len] = (i, sc);
+                    len += 1;
+                    if len >= flush_at {
+                        flush(buf, &mut len, &mut min_keep);
+                    }
+                }
+            }
+        } else {
+            for (i, row) in self.planes[..n * words].chunks_exact(words).enumerate() {
+                let mut sc = 0i32;
+                for (w, &[ps, pm]) in row.iter().enumerate() {
+                    sc += Self::score_word(ps, pm, qs[w], qm[w]);
+                }
+                if sc > min_keep {
+                    buf[len] = (i, sc);
+                    len += 1;
+                    if len >= flush_at {
+                        flush(buf, &mut len, &mut min_keep);
+                    }
+                }
+            }
+        }
+
+        if len > keep {
+            buf[..len].select_nth_unstable_by(keep, |a, b| b.1.cmp(&a.1));
+            len = keep;
+        }
+        len
+    }
+
+    #[inline]
+    fn exact_rerank_into(
+        &self,
+        query: &[f32],
+        candidates: &[(usize, i32)],
+        out: &mut [(usize, f32)],
+    ) -> usize {
+        let top_k = out.len().min(candidates.len());
+        if top_k == 0 {
+            return 0;
+        }
+        let mut scored_buf = [(0usize, f32::NEG_INFINITY); 64];
+        let n_cand = candidates.len().min(64);
+        for (slot, &(id, _)) in scored_buf[..n_cand].iter_mut().zip(candidates[..n_cand].iter()) {
+            *slot = (id, self.exact_dot(id, query));
+        }
+        let active = &mut scored_buf[..n_cand];
+        if top_k == 1 {
+            let mut best = active[0];
+            for &item in &active[1..] {
+                if item.1 > best.1 {
+                    best = item;
+                }
+            }
+            out[0] = best;
+            return 1;
+        }
+        if top_k < n_cand {
+            active.select_nth_unstable_by(top_k, |a, b| b.1.total_cmp(&a.1));
+        }
+        let winners = &mut active[..top_k];
+        winners.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        out[..top_k].copy_from_slice(winners);
+        top_k
+    }
+
+    /// Zero-allocation coarse 2-bit bit-plane filter + exact FP32 Top-K rerank into caller's slice.
+    /// Runs completely on the stack (0 heap allocations) when `dim <= 256` and `shortlist_size <= 32`.
+    pub fn search_top_k_into(
+        &self,
+        query: &[f32],
+        shortlist_size: usize,
+        out: &mut [(usize, f32)],
+    ) -> usize {
+        assert_eq!(query.len(), self.dim);
+        let top_k = out.len();
+        if self.count == 0 || top_k == 0 {
+            return 0;
+        }
+        let keep = shortlist_size.max(top_k);
+        if self.dim <= 256 && keep <= 32 {
+            let mut rot_buf = [0.0f32; 256];
+            let mut qs = [0u64; 4];
+            let mut qm = [0u64; 4];
+            self.encode_query_into(
+                query,
+                &mut rot_buf[..self.dim],
+                &mut qs[..self.words],
+                &mut qm[..self.words],
+            );
+            let mut cand_buf = [(0usize, i32::MIN); 64];
+            let n_cand = self.coarse_score_into_stack(
+                &qs[..self.words],
+                &qm[..self.words],
+                keep,
+                &mut cand_buf,
+            );
+            return self.exact_rerank_into(query, &cand_buf[..n_cand], out);
+        }
+        let res = self.search_top_k(query, top_k, shortlist_size);
+        let n = res.len().min(out.len());
+        out[..n].copy_from_slice(&res[..n]);
+        n
+    }
+
+    /// Exact algebraically factored 2-bit Gauss-Lloyd `(1, 3)` inner product coarse scan.
     #[inline]
     fn coarse_score_range(
         &self,
@@ -322,21 +544,14 @@ impl HadamardBitPlaneVault {
         let mut cand: Vec<(usize, i32)> = Vec::with_capacity(flush_at + 1);
         let mut min_keep = i32::MIN;
 
-        for i in start..end {
-            let base = i * words;
-            let mut sc = -2 * self.mag_popcnt[i];
-            for w in 0..words {
-                let ps = self.sign_planes[base + w];
-                let pm = self.mag_planes[base + w];
-                let qsw = qs[w];
-                let qmw = qm[w];
-                let same = !(ps ^ qsw);
-                let both_hi = pm & qmw;
-                sc += 2 * same.count_ones() as i32
-                    + 4 * (same & pm).count_ones() as i32
-                    + 4 * (same & qmw).count_ones() as i32
-                    + 8 * (same & both_hi).count_ones() as i32
-                    - 4 * both_hi.count_ones() as i32;
+        for (offset, row) in self.planes[start * words..end * words]
+            .chunks_exact(words)
+            .enumerate()
+        {
+            let i = start + offset;
+            let mut sc = 0i32;
+            for (w, &[ps, pm]) in row.iter().enumerate() {
+                sc += Self::score_word(ps, pm, qs[w], qm[w]);
             }
             if sc > min_keep {
                 cand.push((i, sc));
@@ -356,23 +571,9 @@ impl HadamardBitPlaneVault {
 
     #[inline]
     fn exact_rerank(&self, query: &[f32], candidates: &[(usize, i32)], top_k: usize) -> Vec<(usize, f32)> {
-        let dim = self.dim;
         let mut scored: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
         for &(id, _) in candidates {
-            let pv = &self.exact_vecs[id * dim..(id + 1) * dim];
-            let mut a0 = 0.0f32;
-            let mut a1 = 0.0f32;
-            let mut a2 = 0.0f32;
-            let mut a3 = 0.0f32;
-            let mut j = 0usize;
-            while j + 4 <= dim {
-                a0 += pv[j] * query[j];
-                a1 += pv[j + 1] * query[j + 1];
-                a2 += pv[j + 2] * query[j + 2];
-                a3 += pv[j + 3] * query[j + 3];
-                j += 4;
-            }
-            scored.push((id, (a0 + a1) + (a2 + a3)));
+            scored.push((id, self.exact_dot(id, query)));
         }
         scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         scored.truncate(top_k);
@@ -385,8 +586,14 @@ impl HadamardBitPlaneVault {
         if self.count == 0 || top_k == 0 {
             return Vec::new();
         }
+        let keep = shortlist_size.max(top_k);
+        if self.dim <= 256 && keep <= 32 && top_k <= 32 {
+            let mut out = [(0usize, 0.0f32); 32];
+            let n = self.search_top_k_into(query, shortlist_size, &mut out[..top_k]);
+            return out[..n].to_vec();
+        }
         let (qs, qm) = self.encode_query(query);
-        let cand = self.coarse_score_range(0, self.count, &qs, &qm, shortlist_size.max(top_k));
+        let cand = self.coarse_score_range(0, self.count, &qs, &qm, keep);
         self.exact_rerank(query, &cand, top_k)
     }
 
@@ -1453,6 +1660,35 @@ fun main() {}
             assert_eq!(measured.bytes_written, 32);
             let got = MathRouteFrame::from_frame_bytes(&out).unwrap();
             assert_eq!(got, expected, "mismatch for case {case:?}");
+        }
+    }
+
+    #[test]
+    fn bitplane_score_word_matches_exact_gauss_lloyd_formula() {
+        let mut seed = 0x2026_1800_DEAD_BEEFu64;
+        let corners = [
+            (0u64, 0u64, 0u64, 0u64),
+            (!0u64, !0u64, !0u64, !0u64),
+            (0u64, !0u64, !0u64, !0u64),
+            (!0u64, !0u64, !0u64, 0u64),
+            (0xAAAA_AAAA_AAAA_AAAA, 0x5555_5555_5555_5555, 0x3333_3333_3333_3333, 0x0F0F_0F0F_0F0F_0F0F),
+        ];
+        for (ps, pm, qsw, qmw) in corners.into_iter().chain((0..2048).map(|_| {
+            let a = lcg(&mut seed);
+            let b = lcg(&mut seed);
+            let c = lcg(&mut seed);
+            let d = lcg(&mut seed);
+            (a, b, c, d)
+        })) {
+            let mut expected = 0i32;
+            for bit in 0..64 {
+                let s = if ((ps >> bit) & 1) == ((qsw >> bit) & 1) { 1 } else { -1 };
+                let mp = if ((pm >> bit) & 1) != 0 { 3 } else { 1 };
+                let mq = if ((qmw >> bit) & 1) != 0 { 3 } else { 1 };
+                expected += (s * mp * mq + 9) / 2;
+            }
+            let got = HadamardBitPlaneVault::score_word(ps, pm, qsw, qmw);
+            assert_eq!(got, expected, "score_word mismatch for ({ps:#x},{pm:#x},{qsw:#x},{qmw:#x})");
         }
     }
 }

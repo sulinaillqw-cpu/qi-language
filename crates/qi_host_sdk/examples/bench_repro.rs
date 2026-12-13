@@ -1115,37 +1115,88 @@ fun main() {}
     }
     let r_c = Arc::clone(&sv_router);
     let v_c = Arc::clone(&sv_vecs);
-    let (sv_1t_ns, sv_1t_rps) = bench_mt(1, 20_000, move |_, n| {
+    let (sv_hot_1t_ns, sv_hot_1t_rps) = bench_mt(1, 500_000, move |_, n| {
         let mut acc = 0i64;
         for i in 0..n {
             let target = (i as usize) % 16;
-            let res = r_c
-                .query_and_execute(&v_c[target], 4, 24, |idx| Ok::<_, ()>((Arc::new(idx as u64), 64)), |x| *x)
+            let (_, _, val) = r_c
+                .query_and_execute_tiered(
+                    &v_c[target],
+                    0.985,
+                    4,
+                    16,
+                    |idx| Ok::<_, ()>((Arc::new(idx as u64), 64)),
+                    |x| *x,
+                )
                 .unwrap()
                 .unwrap();
-            acc ^= res.value as i64;
+            acc ^= val as i64;
         }
         acc
     });
     let r_c = Arc::clone(&sv_router);
     let v_c = Arc::clone(&sv_vecs);
-    let (_, sv_mt_rps) = bench_mt(nt, 15_000, move |tid, n| {
+    let (_, sv_hot_mt_rps) = bench_mt(nt, 300_000, move |tid, n| {
         let mut acc = 0i64;
         for i in 0..n {
             let target = ((i as usize) + tid) % 16;
-            let res = r_c
-                .query_and_execute(&v_c[target], 4, 24, |idx| Ok::<_, ()>((Arc::new(idx as u64), 64)), |x| *x)
+            let (_, _, val) = r_c
+                .query_and_execute_tiered(
+                    &v_c[target],
+                    0.985,
+                    4,
+                    16,
+                    |idx| Ok::<_, ()>((Arc::new(idx as u64), 64)),
+                    |x| *x,
+                )
                 .unwrap()
                 .unwrap();
-            acc ^= res.value as i64;
+            acc ^= val as i64;
+        }
+        acc
+    });
+    let r_c = Arc::clone(&sv_router);
+    let v_c = Arc::clone(&sv_vecs);
+    let (sv_1t_ns, sv_1t_rps) = bench_mt(1, 100_000, move |_, n| {
+        let mut acc = 0i64;
+        for i in 0..n {
+            let target = (i as usize) % 16;
+            let (_, _, val) = r_c
+                .query_and_execute_fast(&v_c[target], 4, 16, |idx| Ok::<_, ()>((Arc::new(idx as u64), 64)), |x| *x)
+                .unwrap()
+                .unwrap();
+            acc ^= val as i64;
+        }
+        acc
+    });
+    let r_c = Arc::clone(&sv_router);
+    let v_c = Arc::clone(&sv_vecs);
+    let (_, sv_mt_rps) = bench_mt(nt, 50_000, move |tid, n| {
+        let mut acc = 0i64;
+        for i in 0..n {
+            let target = ((i as usize) + tid) % 16;
+            let (_, _, val) = r_c
+                .query_and_execute_fast(&v_c[target], 4, 16, |idx| Ok::<_, ()>((Arc::new(idx as u64), 64)), |x| *x)
+                .unwrap()
+                .unwrap();
+            acc ^= val as i64;
         }
         acc
     });
     let sv_m = sv_router.metrics();
     assert!(sv_m.vault.peak_resident_nodes <= 64);
+    assert!(sv_m.hot_tier_hits > 0);
     println!(
-        "[SemanticVaultRouter 1024x64D (2bit+NodeVault)] 1T: {:.2} us ({:.1}k RPS) | {nt}T: {:.2}M RPS ({:.2}x, peak={}/64)",
-        sv_1t_ns / 1e3,
+        "[SemanticVaultRouter 1024x64D (Hot L1 Exact)]   1T: {:.0} ns ({:.2}M RPS) | {nt}T: {:.2}M RPS ({:.2}x, peak={}/64)",
+        sv_hot_1t_ns,
+        sv_hot_1t_rps / 1e6,
+        sv_hot_mt_rps / 1e6,
+        sv_hot_mt_rps / sv_hot_1t_rps,
+        sv_m.vault.peak_resident_nodes,
+    );
+    println!(
+        "[SemanticVaultRouter 1024x64D (Cold 2bit+FP32)] 1T: {:.0} ns ({:.1}k RPS) | {nt}T: {:.2}M RPS ({:.2}x, peak={}/64)",
+        sv_1t_ns,
         sv_1t_rps / 1e3,
         sv_mt_rps / 1e6,
         sv_mt_rps / sv_1t_rps,

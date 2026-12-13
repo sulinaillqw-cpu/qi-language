@@ -215,6 +215,34 @@ impl JinDynamicLibrary {
         &self.path_display
     }
 
+    /// Pre-resolves a `jin_pod_v1_*` symbol ONCE at bind time so steady-state calls pay
+    /// ZERO `CString` alloc, ZERO `GetProcAddress`/`dlsym`, and ZERO output `Vec` allocation!
+    pub fn bind_pod_v1(
+        self: &Arc<Self>,
+        symbol: &str,
+    ) -> Result<JinBoundPodSymbol, CapabilityError> {
+        if !symbol.starts_with("jin_pod_v1_") {
+            return Err(CapabilityError::InvalidPayload {
+                message: format!("Jin POD v1 symbol must start with `jin_pod_v1_`, got `{symbol}`"),
+            });
+        }
+        let _check_nul = CString::new(symbol).map_err(|_| CapabilityError::InvalidPayload {
+            message: format!("symbol `{symbol}` contains NUL byte"),
+        })?;
+        let sym_ptr = unsafe { os_dl::symbol(self.raw_handle, symbol) }.map_err(|msg| {
+            CapabilityError::HandlerFailed {
+                code: "JinSymbolNotFound".to_owned(),
+                message: msg,
+            }
+        })?;
+        let pod_fn: JinPodV1Fn = unsafe { std::mem::transmute(sym_ptr) };
+        Ok(JinBoundPodSymbol {
+            _lib: Arc::clone(self),
+            pod_fn,
+            symbol: symbol.to_owned(),
+        })
+    }
+
     /// Resolves and invokes a `jin_pod_v1_*` exported symbol with zero-JSON binary bytes,
     /// propagating Qi's `CancellationToken` & absolute `deadline` and retrying `JIN_STATUS_BUSY`.
     pub fn invoke_pod_v1(
@@ -254,72 +282,182 @@ impl JinDynamicLibrary {
             }
         })?;
         let pod_fn: JinPodV1Fn = unsafe { std::mem::transmute(sym_ptr) };
-
-        let deadline_unix_ms = compute_deadline_unix_ms(limits.execution.execution.deadline);
         let mut out_buf = vec![0u8; max_output_bytes];
-
-        let call_res = retry.execute_with_busy_retry(limits, || {
-            let cancel_byte: u8 = u8::from(limits.execution.execution.cancellation.is_cancelled());
-            let mut out_written: usize = 0;
-            let rc = unsafe {
-                pod_fn(
-                    input.as_ptr(),
-                    input.len(),
-                    out_buf.as_mut_ptr(),
-                    out_buf.len(),
-                    &mut out_written,
-                    &cancel_byte,
-                    deadline_unix_ms,
-                )
-            };
-            if rc == JIN_STATUS_OK {
-                Ok(out_written)
-            } else {
-                Err(rc)
-            }
-        });
-        let (written, retries) = match call_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                if limits.execution.execution.cancellation.is_cancelled() {
-                    return Err(CapabilityError::Cancelled);
-                }
-                return Err(err);
-            }
-        };
-
-        if written > out_buf.len() {
-            return Err(CapabilityError::InvalidPayload {
-                message: format!(
-                    "jin symbol `{symbol}` reported out_len_written={written} > out_cap={}",
-                    out_buf.len()
-                ),
-            });
-        }
+        let (written, retries) =
+            invoke_pod_fn_into(pod_fn, symbol, input, &mut out_buf, limits, retry)?;
         out_buf.truncate(written);
         Ok((out_buf, retries))
     }
 
-    /// Creates a [`JinKernelInvoker`] adapter for one `jin_pod_v1_*` symbol so it plugs
-    /// directly into `qi_host_sdk::JinBinaryBridge` (with SHA-256 record & offline replay).
+    /// Creates a [`JinKernelInvoker`] adapter for one `jin_pod_v1_*` symbol (pre-bound at
+    /// registration time for zero per-call symbol lookup overhead) so it plugs directly into
+    /// `qi_host_sdk::JinBinaryBridge` (with SHA-256 record & offline replay).
     pub fn kernel_invoker(
         self: &Arc<Self>,
         spec: JinKernelSpec,
         symbol: impl Into<String>,
         retry: JinBusyRetryPolicy,
     ) -> JinDynamicPodKernel {
+        let sym_str = symbol.into();
+        let bound = self.bind_pod_v1(&sym_str).ok();
         JinDynamicPodKernel {
             lib: Arc::clone(self),
+            bound,
             spec,
-            symbol: symbol.into(),
+            symbol: sym_str,
             retry,
         }
     }
 }
 
+/// Pre-resolved, zero-allocation handle to one `jin_pod_v1_*` export in a verified Jin DLL.
+pub struct JinBoundPodSymbol {
+    _lib: Arc<JinDynamicLibrary>,
+    pod_fn: JinPodV1Fn,
+    symbol: String,
+}
+
+// `pod_fn` is an immutable code pointer inside `_lib` kept alive by `Arc<JinDynamicLibrary>`.
+unsafe impl Send for JinBoundPodSymbol {}
+unsafe impl Sync for JinBoundPodSymbol {}
+
+impl JinBoundPodSymbol {
+    pub fn symbol_name(&self) -> &str {
+        &self.symbol
+    }
+
+    /// Invokes the pre-bound `jin_pod_v1_*` native function directly into caller's `out_buf`
+    /// with ZERO heap allocations, ZERO `GetProcAddress`, and ZERO `SystemTime` syscalls when
+    /// `deadline` is `None`.
+    #[inline]
+    pub fn invoke_into(
+        &self,
+        input: &[u8],
+        out_buf: &mut [u8],
+        limits: &OperationLimits,
+        retry: &JinBusyRetryPolicy,
+    ) -> Result<(usize, u32), CapabilityError> {
+        invoke_pod_fn_into(self.pod_fn, &self.symbol, input, out_buf, limits, retry)
+    }
+}
+
+#[inline]
+fn invoke_pod_fn_into(
+    pod_fn: JinPodV1Fn,
+    symbol: &str,
+    input: &[u8],
+    out_buf: &mut [u8],
+    limits: &OperationLimits,
+    retry: &JinBusyRetryPolicy,
+) -> Result<(usize, u32), CapabilityError> {
+    if input.len() > JIN_CABI_MAX_PAYLOAD_BYTES {
+        return Err(CapabilityError::BudgetExceeded {
+            resource: "jin.cabi_max_payload_bytes".to_owned(),
+            limit: JIN_CABI_MAX_PAYLOAD_BYTES,
+            attempted: input.len(),
+        });
+    }
+    if out_buf.len() > JIN_CABI_MAX_PAYLOAD_BYTES {
+        return Err(CapabilityError::BudgetExceeded {
+            resource: "jin.max_output_bytes".to_owned(),
+            limit: JIN_CABI_MAX_PAYLOAD_BYTES,
+            attempted: out_buf.len(),
+        });
+    }
+
+    // Ultra-fast nanosecond single-attempt path: skips `SystemTime::now()` when no deadline,
+    // checks cancellation with a single atomic load, and executes ONE direct indirect call!
+    if limits.execution.execution.cancellation.is_cancelled() {
+        return Err(CapabilityError::Cancelled);
+    }
+    let deadline_unix_ms = if let Some(dl) = limits.execution.execution.deadline {
+        if Instant::now() >= dl {
+            return Err(CapabilityError::DeadlineExceeded);
+        }
+        compute_deadline_unix_ms(Some(dl))
+    } else {
+        0
+    };
+
+    let cancel_byte: u8 = 0;
+    let mut out_written: usize = 0;
+    let rc = unsafe {
+        pod_fn(
+            input.as_ptr(),
+            input.len(),
+            out_buf.as_mut_ptr(),
+            out_buf.len(),
+            &mut out_written,
+            &cancel_byte,
+            deadline_unix_ms,
+        )
+    };
+    if rc == JIN_STATUS_OK {
+        if out_written > out_buf.len() {
+            return Err(CapabilityError::InvalidPayload {
+                message: format!(
+                    "jin symbol `{symbol}` reported out_len_written={out_written} > out_cap={}",
+                    out_buf.len()
+                ),
+            });
+        }
+        return Ok((out_written, 0));
+    }
+    if limits.execution.execution.cancellation.is_cancelled() {
+        return Err(CapabilityError::Cancelled);
+    }
+    if rc != qi_host_sdk::JIN_STATUS_BUSY {
+        return Err(CapabilityError::HandlerFailed {
+            code: format!("JinStatus{rc}"),
+            message: format!("jin symbol `{symbol}` returned status {rc}"),
+        });
+    }
+
+    // Only enter cooperative backoff retry loop when `JIN_STATUS_BUSY (7)` actually occurs.
+    let call_res = retry.execute_with_busy_retry(limits, || {
+        let c_byte: u8 = u8::from(limits.execution.execution.cancellation.is_cancelled());
+        let mut written: usize = 0;
+        let st = unsafe {
+            pod_fn(
+                input.as_ptr(),
+                input.len(),
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut written,
+                &c_byte,
+                deadline_unix_ms,
+            )
+        };
+        if st == JIN_STATUS_OK {
+            Ok(written)
+        } else {
+            Err(st)
+        }
+    });
+    let (written, retries) = match call_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            if limits.execution.execution.cancellation.is_cancelled() {
+                return Err(CapabilityError::Cancelled);
+            }
+            return Err(err);
+        }
+    };
+    if written > out_buf.len() {
+        return Err(CapabilityError::InvalidPayload {
+            message: format!(
+                "jin symbol `{symbol}` reported out_len_written={written} > out_cap={}",
+                out_buf.len()
+            ),
+        });
+    }
+    Ok((written, retries + 1))
+}
+
 /// [`JinKernelInvoker`] backed by a live `jin_pod_v1_*` export in a verified Jin DLL.
 pub struct JinDynamicPodKernel {
     lib: Arc<JinDynamicLibrary>,
+    bound: Option<JinBoundPodSymbol>,
     spec: JinKernelSpec,
     symbol: String,
     retry: JinBusyRetryPolicy,
@@ -331,6 +469,12 @@ impl JinKernelInvoker for JinDynamicPodKernel {
     }
 
     fn execute(&self, input: &[u8], limits: &OperationLimits) -> Result<Vec<u8>, CapabilityError> {
+        if let Some(ref sym) = self.bound {
+            let mut out = vec![0u8; self.spec.max_output_bytes];
+            let (written, _retries) = sym.invoke_into(input, &mut out, limits, &self.retry)?;
+            out.truncate(written);
+            return Ok(out);
+        }
         let (out, _retries) = self.lib.invoke_pod_v1(
             &self.symbol,
             input,

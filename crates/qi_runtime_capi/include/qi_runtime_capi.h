@@ -724,6 +724,23 @@ int32_t qi_runtime_jin_invoke_pod_v1(
 );
 int32_t qi_runtime_jin_free_library(int64_t lib_handle);
 
+int64_t qi_runtime_jin_bind_pod_v1(
+    int64_t lib_handle,
+    const uint8_t *symbol_ptr,
+    size_t symbol_len
+);
+int32_t qi_runtime_jin_invoke_bound_pod_v1(
+    int64_t sym_handle,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_written,
+    int64_t cancel_handle,
+    uint64_t timeout_ms
+);
+int32_t qi_runtime_jin_free_symbol(int64_t sym_handle);
+
 #ifdef __cplusplus
 }
 #endif

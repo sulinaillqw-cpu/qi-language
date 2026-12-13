@@ -235,6 +235,8 @@ struct FlatRegionSnapshot<V> {
     /// `0` key = empty slot; real keys are mapped via `non_zero_key`.
     keys: Vec<u64>,
     values: Vec<Option<Arc<V>>>,
+    /// Dense contiguous resident entries (`len <= max_nodes`) for L1-resident hot-tier scans.
+    entries: Vec<(u64, Arc<V>)>,
 }
 
 impl<V> FlatRegionSnapshot<V> {
@@ -244,6 +246,7 @@ impl<V> FlatRegionSnapshot<V> {
             mask: 0,
             keys: vec![0],
             values: vec![None],
+            entries: Vec::new(),
         }
     }
 
@@ -256,6 +259,7 @@ impl<V> FlatRegionSnapshot<V> {
         let mask = cap - 1;
         let mut keys = vec![0u64; cap];
         let mut values: Vec<Option<Arc<V>>> = (0..cap).map(|_| None).collect();
+        let mut entries: Vec<(u64, Arc<V>)> = Vec::with_capacity(slots.len());
         for slot in slots {
             let mut idx = (hash_u64(slot.key) as usize) & mask;
             while keys[idx] != 0 {
@@ -263,12 +267,14 @@ impl<V> FlatRegionSnapshot<V> {
             }
             keys[idx] = slot.key;
             values[idx] = Some(Arc::clone(&slot.value));
+            entries.push((slot.key, Arc::clone(&slot.value)));
         }
         Self {
             epoch,
             mask,
             keys,
             values,
+            entries,
         }
     }
 
@@ -482,6 +488,7 @@ struct TlsVaultCache {
     m2_depth: u8,
     m2_last_prefetched: u64,
     m2_has_prefetched: bool,
+    m2_sample_tick: u32,
 }
 
 static NEXT_STRIPE_SEED: AtomicUsize = AtomicUsize::new(0);
@@ -503,6 +510,7 @@ thread_local! {
         m2_depth: 0,
         m2_last_prefetched: 0,
         m2_has_prefetched: false,
+        m2_sample_tick: 0,
     });
 }
 
@@ -706,6 +714,126 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
         Ok(res)
     }
 
+    /// Zero-lock L1 TLS scan over all resident entries of a unified (`num_regions == 1`) vault.
+    ///
+    /// Evaluates `scorer(key)` on each resident node, picks the highest-scoring entry with
+    /// `score >= min_score`, and immediately executes `f(key, score, &val)` inside the TLS hit
+    /// (zero `RwLock`, zero `Arc::clone`, zero heap allocation). Returns `None` if no resident
+    /// entry meets `min_score` or if the vault uses multiple regions (`cap > 256`).
+    pub fn try_execute_best_resident<R>(
+        &self,
+        min_score: f32,
+        mut scorer: impl FnMut(u64) -> f32,
+        f: impl FnOnce(u64, f32, &V) -> R,
+    ) -> Option<R> {
+        if self.regions.len() != 1 {
+            return None;
+        }
+        let region = &self.regions[0];
+        let cur_epoch = region.epoch.load(Ordering::Relaxed);
+        let mut f_opt = Some(f);
+        let mut stripe_idx = 0usize;
+        let mut sample_key = 0u64;
+
+        let tls_result = TLS_VAULT.with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                stripe_idx = cache.stripe;
+                for slot in &cache.slots {
+                    if slot.vault_id == self.vault_id
+                        && slot.region_idx == 0
+                        && slot.epoch == cur_epoch
+                    {
+                        if let Some(ref any_snap) = slot.snap {
+                            if let Some(snap) = any_snap.downcast_ref::<FlatRegionSnapshot<V>>() {
+                                let mut best_idx = usize::MAX;
+                                let mut best_score = min_score;
+                                for (i, &(k, _)) in snap.entries.iter().enumerate() {
+                                    let sc = scorer(k);
+                                    if sc >= best_score {
+                                        best_score = sc;
+                                        best_idx = i;
+                                    }
+                                }
+                                if best_idx != usize::MAX {
+                                    let (best_key, ref best_val) = snap.entries[best_idx];
+                                    if let Some(cb) = f_opt.take() {
+                                        let out = cb(best_key, best_score, best_val);
+                                        cache.hit_sample_tick = cache.hit_sample_tick.wrapping_add(1);
+                                        if (cache.hit_sample_tick & 63) == 0 {
+                                            sample_key = best_key;
+                                        }
+                                        return Some(Some(out));
+                                    }
+                                }
+                                return Some(None);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        });
+
+        if let Some(maybe_res) = tls_result {
+            if let Some(res) = maybe_res {
+                self.stripes[stripe_idx].hits.fetch_add(1, Ordering::Relaxed);
+                if sample_key != 0 {
+                    region.record_hot_sample(sample_key);
+                }
+                return Some(res);
+            }
+            return None;
+        }
+
+        // Refresh stale/missing TLS snapshot once, then evaluate its dense entries.
+        let snap = region.load_snapshot();
+        let snap_epoch = snap.epoch;
+        let mut best_idx = usize::MAX;
+        let mut best_score = min_score;
+        for (i, &(k, _)) in snap.entries.iter().enumerate() {
+            let sc = scorer(k);
+            if sc >= best_score {
+                best_score = sc;
+                best_idx = i;
+            }
+        }
+        let matched = if best_idx != usize::MAX {
+            let (bk, ref bv) = snap.entries[best_idx];
+            Some((bk, best_score, Arc::clone(bv)))
+        } else {
+            None
+        };
+        let erased: ErasedSnapshot = snap;
+        let _ = TLS_VAULT.try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                stripe_idx = cache.stripe;
+                if let Some(slot) = cache
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.vault_id == self.vault_id && s.region_idx == 0)
+                {
+                    slot.epoch = snap_epoch;
+                    slot.snap = Some(erased);
+                } else {
+                    let v = cache.next_victim;
+                    cache.next_victim = (v + 1) % TLS_VAULT_SLOTS;
+                    cache.slots[v] = TlsVaultSlot {
+                        vault_id: self.vault_id,
+                        region_idx: 0,
+                        epoch: snap_epoch,
+                        snap: Some(erased),
+                    };
+                }
+            }
+        });
+        if let Some((best_key, best_score, best_val)) = matched {
+            self.stripes[stripe_idx].hits.fetch_add(1, Ordering::Relaxed);
+            let cb = f_opt.take()?;
+            return Some(cb(best_key, best_score, &best_val));
+        }
+        None
+    }
+
     /// O(1) snapshot check whether `raw_key` is currently resident in its region.
     pub fn is_resident_fast(&self, raw_key: u64) -> bool {
         let key = Self::non_zero_key(raw_key);
@@ -774,12 +902,13 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
         mut loader: impl FnMut(u64) -> Result<(Arc<V>, usize), E>,
         f: impl FnOnce(&V) -> R,
     ) -> Result<R, E> {
-        let (was_prefetched, prev2_opt, prev1_opt) = TLS_VAULT.with(|cell| {
+        let (was_prefetched, prev2_opt, prev1_opt, hit_was_resident, should_update_m2) = TLS_VAULT.with(|cell| {
             if let Ok(mut cache) = cell.try_borrow_mut() {
                 if cache.m2_vault_id != self.vault_id {
                     cache.m2_vault_id = self.vault_id;
                     cache.m2_depth = 0;
                     cache.m2_has_prefetched = false;
+                    cache.m2_sample_tick = 0;
                 }
                 let hit_pf = cache.m2_has_prefetched && cache.m2_last_prefetched == raw_key;
                 cache.m2_has_prefetched = false;
@@ -801,24 +930,40 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
                     cache.m2_prev1 = raw_key;
                     cache.m2_depth = 2;
                 }
-                (hit_pf, p2, p1)
+                cache.m2_sample_tick = cache.m2_sample_tick.wrapping_add(1);
+                let do_m2 = cache.m2_sample_tick <= 64 || (cache.m2_sample_tick & 7) == 0;
+                (hit_pf, p2, p1, true, do_m2)
             } else {
-                (false, None, None)
+                (false, None, None, false, true)
             }
         });
 
-        let result = self.access_with(raw_key, || loader(raw_key), f)?;
+        let mut cold_loaded = false;
+        let result = self.access_with(
+            raw_key,
+            || {
+                cold_loaded = true;
+                loader(raw_key)
+            },
+            f,
+        )?;
         if was_prefetched {
             self.markov2_prefetch_hits.fetch_add(1, Ordering::Relaxed);
         }
 
         // Update bounded Markov-2 table & query predicted next key without blocking 32T callers.
-        let predicted = if let Ok(mut tbl) = self.markov2.try_lock() {
-            if let (Some(p2), Some(p1)) = (prev2_opt, prev1_opt) {
-                tbl.record(p2, p1, raw_key);
-            }
-            if let Some(p1) = prev1_opt {
-                tbl.predict(p1, raw_key)
+        // Always runs on cold misses and during warm-up; sampled 1-in-8 on steady hot hits to eliminate
+        // cross-core mutex traffic across 32 threads.
+        let predicted = if cold_loaded || should_update_m2 || !hit_was_resident {
+            if let Ok(mut tbl) = self.markov2.try_lock() {
+                if let (Some(p2), Some(p1)) = (prev2_opt, prev1_opt) {
+                    tbl.record(p2, p1, raw_key);
+                }
+                if let Some(p1) = prev1_opt {
+                    tbl.predict(p1, raw_key)
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -1198,6 +1343,7 @@ pub struct SemanticVaultMetrics {
     pub total_registered_nodes: usize,
     pub coarse_index_bytes: usize,
     pub semantic_queries: u64,
+    pub hot_tier_hits: u64,
     pub semantic_lookahead_prefetches: u64,
     pub vault: NodeVaultMetrics,
 }
@@ -1219,7 +1365,7 @@ pub struct SemanticRouteOutcome<R> {
 pub struct SemanticVaultRouter<V: Send + Sync + 'static> {
     index: HadamardBitPlaneVault,
     vault: NodeVault<V>,
-    semantic_queries: AtomicU64,
+    query_stripes: Box<[PaddedCounter; VAULT_COUNTER_STRIPES]>,
     semantic_lookahead_prefetches: AtomicU64,
     lookahead_k: usize,
 }
@@ -1236,10 +1382,22 @@ impl<V: Send + Sync + 'static> SemanticVaultRouter<V> {
         Ok(Self {
             index,
             vault: NodeVault::with_markov2_prefetch(vault_config, prefetch_cfg),
-            semantic_queries: AtomicU64::new(0),
+            query_stripes: Box::new(std::array::from_fn(|_| PaddedCounter::default())),
             semantic_lookahead_prefetches: AtomicU64::new(0),
             lookahead_k,
         })
+    }
+
+    #[inline]
+    fn record_query_metric(&self, hot_hit: bool) {
+        let idx = TLS_VAULT
+            .try_with(|c| c.try_borrow().map(|b| b.stripe).unwrap_or(0))
+            .unwrap_or(0);
+        self.query_stripes[idx].hits.fetch_add(1, Ordering::Relaxed);
+        if hot_hit {
+            // `misses` field of the padded per-stripe counter tracks L1 hot-tier semantic hits.
+            self.query_stripes[idx].misses.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Inserts one node's semantic embedding vector; returns its assigned `usize` node index.
@@ -1266,6 +1424,99 @@ impl<V: Send + Sync + 'static> SemanticVaultRouter<V> {
         self.index.dim()
     }
 
+    /// True 2-tier Hot→Cold nanosecond semantic router (`L1 Hot Exact Probe` → `Cold 2-bit FWHT`):
+    /// 1. First probes only the `<= max_resident_nodes` hot resident entries directly inside
+    ///    `NodeVault`'s zero-lock L1 TLS snapshot using exact FP32 dot products (`exact_dot`).
+    ///    If the best resident node reaches `hot_accept_score` (e.g., `>= 0.985` on unit vectors),
+    ///    executes `f(&val)` immediately in the **nanosecond tier** (0 FWHT, 0 cold scan, 0 locks).
+    /// 2. Otherwise transparently falls through to [`Self::query_and_execute_fast`] (full 2-bit
+    ///    FWHT scan over all cold vectors + exact FP32 rerank + bounded TinyLFU promotion).
+    pub fn query_and_execute_tiered<R, E>(
+        &self,
+        query: &[f32],
+        hot_accept_score: f32,
+        top_k: usize,
+        shortlist_size: usize,
+        loader: impl FnMut(usize) -> Result<(Arc<V>, usize), E>,
+        f: impl FnOnce(&V) -> R,
+    ) -> Result<Option<(usize, f32, R)>, E> {
+        if self.index.is_empty() || top_k == 0 {
+            return Ok(None);
+        }
+        assert_eq!(query.len(), self.index.dim());
+        let mut f_opt = Some(f);
+        let n = self.index.len();
+        if let Some(hit) = self.vault.try_execute_best_resident(
+            hot_accept_score,
+            |key| {
+                if key == 0 {
+                    return f32::NEG_INFINITY;
+                }
+                let idx = (key - 1) as usize;
+                if idx < n {
+                    self.index.exact_dot(idx, query)
+                } else {
+                    f32::NEG_INFINITY
+                }
+            },
+            |key, score, val| {
+                let cb = f_opt.take().expect("callback unused");
+                ((key - 1) as usize, score, cb(val))
+            },
+        ) {
+            self.record_query_metric(true);
+            return Ok(Some(hit));
+        }
+        self.query_and_execute_fast(
+            query,
+            top_k,
+            shortlist_size,
+            loader,
+            f_opt.take().expect("callback unused"),
+        )
+    }
+
+    /// Zero-allocation full-index fast path: retrieves exact Top-K across all cold vectors via
+    /// `HadamardBitPlaneVault::search_top_k_into`, executes the Top-1 winner through
+    /// `NodeVault::access_with_prefetch` (strict hard cap + Markov-2), and warms runner-up
+    /// candidates without allocating any heap `Vec` on the hot path.
+    pub fn query_and_execute_fast<R, E>(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        shortlist_size: usize,
+        mut loader: impl FnMut(usize) -> Result<(Arc<V>, usize), E>,
+        f: impl FnOnce(&V) -> R,
+    ) -> Result<Option<(usize, f32, R)>, E> {
+        if self.index.is_empty() || top_k == 0 {
+            return Ok(None);
+        }
+        self.record_query_metric(false);
+        let mut hits_buf = [(0usize, 0.0f32); 8];
+        let k = top_k.clamp(1, 8);
+        let found = self
+            .index
+            .search_top_k_into(query, shortlist_size, &mut hits_buf[..k]);
+        if found == 0 {
+            return Ok(None);
+        }
+        let (winner_idx, winner_score) = hits_buf[0];
+        let winner_key = (winner_idx as u64).wrapping_add(1);
+        let val = self.vault.access_with_prefetch(
+            winner_key,
+            |key| loader((key - 1) as usize),
+            f,
+        )?;
+        for &(cand_idx, _) in hits_buf[1..found].iter().take(self.lookahead_k) {
+            let cand_key = (cand_idx as u64).wrapping_add(1);
+            if self.vault.prefetch_key(cand_key, |key| loader((key - 1) as usize)) {
+                self.semantic_lookahead_prefetches
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(Some((winner_idx, winner_score, val)))
+    }
+
     /// Retrieves exact Top-K candidates via `HadamardBitPlaneVault`, executes the Top-1 winner
     /// through `NodeVault::access_with_prefetch` (Markov-2 lookahead), and warms runner-up
     /// semantic candidates (`top_k[1..=lookahead_k]`) strictly inside the resident hard cap.
@@ -1280,8 +1531,16 @@ impl<V: Send + Sync + 'static> SemanticVaultRouter<V> {
         if self.index.is_empty() || top_k == 0 {
             return Ok(None);
         }
-        self.semantic_queries.fetch_add(1, Ordering::Relaxed);
-        let hits = self.index.search_top_k(query, top_k.max(1), shortlist_size);
+        self.record_query_metric(false);
+        let mut hits_buf = [(0usize, 0.0f32); 16];
+        let hits: Vec<(usize, f32)> = if top_k <= 16 {
+            let n = self
+                .index
+                .search_top_k_into(query, shortlist_size, &mut hits_buf[..top_k]);
+            hits_buf[..n].to_vec()
+        } else {
+            self.index.search_top_k(query, top_k.max(1), shortlist_size)
+        };
         let Some(&(winner_idx, winner_score)) = hits.first() else {
             return Ok(None);
         };
@@ -1310,10 +1569,17 @@ impl<V: Send + Sync + 'static> SemanticVaultRouter<V> {
     }
 
     pub fn metrics(&self) -> SemanticVaultMetrics {
+        let mut total_q = 0u64;
+        let mut hot_hits = 0u64;
+        for s in self.query_stripes.iter() {
+            total_q = total_q.saturating_add(s.hits.load(Ordering::Relaxed));
+            hot_hits = hot_hits.saturating_add(s.misses.load(Ordering::Relaxed));
+        }
         SemanticVaultMetrics {
             total_registered_nodes: self.index.len(),
             coarse_index_bytes: self.index.coarse_index_bytes(),
-            semantic_queries: self.semantic_queries.load(Ordering::Relaxed),
+            semantic_queries: total_q,
+            hot_tier_hits: hot_hits,
             semantic_lookahead_prefetches: self
                 .semantic_lookahead_prefetches
                 .load(Ordering::Relaxed),
@@ -1406,6 +1672,47 @@ impl QiSemanticVaultRouter {
                 top_k: outcome.top_k,
                 value: outcome.value?,
             })),
+            None => Ok(None),
+        }
+    }
+
+    /// Tiered nanosecond-fast route & invoke: checks L1 hot resident nodes via exact FP32 dot
+    /// product first (`score >= hot_accept_score`), seamlessly falling back to the full cold
+    /// 2-bit FWHT + FP32 rerank scan for novel/cold queries.
+    pub fn route_and_invoke_pod_tiered(
+        &self,
+        query: &[f32],
+        hot_accept_score: f32,
+        top_k: usize,
+        shortlist_size: usize,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        limits: &OperationLimits,
+    ) -> Result<Option<(usize, f32, MeasuredPodInvocation)>, HostError> {
+        let out = self.router.query_and_execute_tiered(
+            query,
+            hot_accept_score,
+            top_k,
+            shortlist_size,
+            |idx| -> Result<(Arc<ResidentQiNode>, usize), HostError> {
+                let Some(entry) = self.cold_nodes.get(idx) else {
+                    return Err(HostError {
+                        stage: Stage::Bind,
+                        kind: HostErrorKind::Binding(format!("invalid semantic node index {idx}")),
+                        location: None,
+                        backtrace: Vec::new(),
+                        usage: OperationUsage::default(),
+                    });
+                };
+                let est_bytes = entry.artifact_bytes.len().max(1024);
+                let program = Program::from_artifact_bytes(&entry.artifact_bytes)?;
+                let bound = program.bind_any(&entry.fn_name)?;
+                Ok((Arc::new(ResidentQiNode { program, bound }), est_bytes))
+            },
+            |node| node.program.invoke_pod(&node.bound, in_bytes, out_buf, limits),
+        )?;
+        match out {
+            Some((idx, score, inv)) => Ok(Some((idx, score, inv?))),
             None => Ok(None),
         }
     }
@@ -1647,5 +1954,28 @@ mod tests {
         );
         assert!(m.vault.hits >= 9, "expected hot hits after warming, got {}", m.vault.hits);
         assert!(m.semantic_lookahead_prefetches > 0);
+
+        // Tiered hot→cold check:
+        // 1) Hot node 42 hits directly inside L1 TLS snapshot without scanning all 128 cold nodes.
+        let (hot_idx, hot_score, _) = router
+            .route_and_invoke_pod_tiered(&embeddings[42], 0.98, 4, 24, &req_bytes, &mut out_buf, &limits)
+            .expect("tiered hot")
+            .expect("some");
+        assert_eq!(hot_idx, 42);
+        assert!(hot_score > 0.999);
+        assert_eq!(i64::from_le_bytes(out_buf), 142);
+        assert_eq!(router.metrics().hot_tier_hits, 1);
+
+        // 2) Brand-new cold node 115 misses hot tier and falls back transparently to full 2-bit FWHT + FP32.
+        let (cold_idx, cold_score, _) = router
+            .route_and_invoke_pod_tiered(&embeddings[115], 0.98, 4, 24, &req_bytes, &mut out_buf, &limits)
+            .expect("tiered cold fallback")
+            .expect("some");
+        assert_eq!(cold_idx, 115);
+        assert!(cold_score > 0.999);
+        assert_eq!(i64::from_le_bytes(out_buf), 215);
+        let m2 = router.metrics();
+        assert_eq!(m2.hot_tier_hits, 1, "cold miss must not increment hot_tier_hits");
+        assert!(m2.vault.peak_resident_nodes <= 16);
     }
 }

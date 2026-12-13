@@ -236,6 +236,8 @@ thread_local! {
         RefCell::new(HandleTlsCache::default());
     static TLS_VAULTS: RefCell<HandleTlsCache<QiNodeVault>> =
         RefCell::new(HandleTlsCache::default());
+    static TLS_JIN_SYMBOLS: RefCell<HandleTlsCache<jin_cabi_loader::JinBoundPodSymbol>> =
+        RefCell::new(HandleTlsCache::default());
 }
 
 fn with_cached_handle<T: 'static, R>(
@@ -379,6 +381,7 @@ struct RuntimeState {
     math_spatial3d: HandleTable<SpatialMultipole3D>,
     math_graphs: HandleTable<RwLock<SparseSemiringGraph>>,
     jin_libs: HandleTable<jin_cabi_loader::JinDynamicLibrary>,
+    jin_symbols: HandleTable<jin_cabi_loader::JinBoundPodSymbol>,
 }
 
 static STATE: OnceLock<RuntimeState> = OnceLock::new();
@@ -1121,6 +1124,7 @@ pub mod api {
             + st.math_spatial3d.live_count()
             + st.math_graphs.live_count()
             + st.jin_libs.live_count()
+            + st.jin_symbols.live_count()
     }
 
     fn map_host_error_to_pod_status(err: &HostError) -> i32 {
@@ -2889,6 +2893,110 @@ pub unsafe extern "C" fn qi_runtime_jin_invoke_pod_v1(
 pub extern "C" fn qi_runtime_jin_free_library(lib_handle: i64) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if state().jin_libs.remove(lib_handle).is_ok() {
+            QI_POD_OK
+        } else {
+            QI_POD_ERR_INVALID_HANDLE
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Pre-binds a `jin_pod_v1_*` export once into a zero-alloc, TLS-cached symbol handle (`> 0` on
+/// success, `0` on failure), eliminating per-call `GetProcAddress`/`dlsym` and heap allocation.
+///
+/// # Safety
+/// `symbol_ptr` must be valid UTF-8 for `symbol_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_jin_bind_pod_v1(
+    lib_handle: i64,
+    symbol_ptr: *const u8,
+    symbol_len: usize,
+) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(lib) = state().jin_libs.get(lib_handle) else {
+            return 0;
+        };
+        let Ok(symbol) = read_utf8(symbol_ptr, symbol_len, MAX_NAME_BYTES) else {
+            return 0;
+        };
+        match lib.bind_pod_v1(symbol) {
+            Ok(bound) => state().jin_symbols.insert(Arc::new(bound)).unwrap_or(0),
+            Err(_) => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Nanosecond zero-allocation invocation of a pre-bound `jin_pod_v1_*` symbol handle directly
+/// into caller's `out_ptr[0..out_cap]`.
+///
+/// # Safety
+/// Pointer parameters must be valid for their declared byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_jin_invoke_bound_pod_v1(
+    sym_handle: i64,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_written: *mut usize,
+    cancel_handle: i64,
+    timeout_ms: u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_written.is_null() {
+            *out_written = 0;
+        }
+        let Ok(input) = read_slice(in_ptr, in_len, MAX_BATCH_BYTES) else {
+            return QI_POD_ERR_INVALID_VALUE;
+        };
+        if out_cap > 0 && out_ptr.is_null() {
+            return QI_POD_ERR_INVALID_VALUE;
+        }
+        let out_slice = if out_cap == 0 {
+            &mut []
+        } else {
+            slice::from_raw_parts_mut(out_ptr, out_cap)
+        };
+        let mut limits = OperationLimits::default();
+        if cancel_handle != 0 {
+            match state().cancels.get(cancel_handle) {
+                Ok(tok) => limits.execution.execution.cancellation = (*tok).clone(),
+                Err(_) => return QI_POD_ERR_INVALID_HANDLE,
+            }
+        }
+        if timeout_ms > 0 {
+            limits.execution.execution.deadline =
+                Some(Instant::now() + Duration::from_millis(timeout_ms));
+        }
+        let retry = qi_host_sdk::JinBusyRetryPolicy::default();
+        match with_cached_handle(&state().jin_symbols, &TLS_JIN_SYMBOLS, sym_handle, |sym| {
+            sym.invoke_into(input, out_slice, &limits, &retry)
+        }) {
+            Ok(Ok((written, _retries))) => {
+                if !out_written.is_null() {
+                    *out_written = written;
+                }
+                QI_POD_OK
+            }
+            Ok(Err(qi_host_sdk::CapabilityError::Cancelled)) => QI_POD_ERR_CANCELLED,
+            Ok(Err(qi_host_sdk::CapabilityError::DeadlineExceeded))
+            | Ok(Err(qi_host_sdk::CapabilityError::BudgetExceeded { .. })) => {
+                QI_POD_ERR_LIMIT_EXCEEDED
+            }
+            Ok(Err(_)) => QI_POD_ERR_RUNTIME,
+            Err(_) => QI_POD_ERR_INVALID_HANDLE,
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Frees a pre-bound `jin_pod_v1_*` symbol handle and invalidates TLS handle caches.
+#[no_mangle]
+pub extern "C" fn qi_runtime_jin_free_symbol(sym_handle: i64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state().jin_symbols.remove(sym_handle).is_ok() {
+            clear_tls_handle_cache(&TLS_JIN_SYMBOLS);
             QI_POD_OK
         } else {
             QI_POD_ERR_INVALID_HANDLE
@@ -5514,6 +5622,25 @@ fun main() {}
             let h = qi_runtime_jin_load_library(bad_path.as_ptr(), bad_path.len(), ptr::null(), 0);
             assert_eq!(h, 0);
             assert_eq!(qi_runtime_jin_free_library(999_999), QI_POD_ERR_INVALID_HANDLE);
+            // Invalid lib handle bind & invalid symbol handle free leak 0 handles
+            let sym = b"jin_pod_v1_pga3d_step";
+            assert_eq!(qi_runtime_jin_bind_pod_v1(999_999, sym.as_ptr(), sym.len()), 0);
+            let mut out_dummy = [0u8; 8];
+            let mut written = 0usize;
+            assert_eq!(
+                qi_runtime_jin_invoke_bound_pod_v1(
+                    999_999,
+                    out_dummy.as_ptr(),
+                    8,
+                    out_dummy.as_mut_ptr(),
+                    8,
+                    &mut written,
+                    0,
+                    0,
+                ),
+                QI_POD_ERR_INVALID_HANDLE
+            );
+            assert_eq!(qi_runtime_jin_free_symbol(999_999), QI_POD_ERR_INVALID_HANDLE);
         }
         assert_eq!(qi_runtime_live_handle_count(), base_handles);
     }

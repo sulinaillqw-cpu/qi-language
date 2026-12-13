@@ -26,7 +26,8 @@ use qi_host_sdk::{
 };
 use qi_runtime_capi::{
     jin_cabi_loader::{parse_sha256_hex_32, JinDynamicLibrary},
-    qi_runtime_jin_contract_sha256, qi_runtime_jin_free_library, qi_runtime_jin_invoke_pod_v1,
+    qi_runtime_jin_bind_pod_v1, qi_runtime_jin_contract_sha256, qi_runtime_jin_free_library,
+    qi_runtime_jin_free_symbol, qi_runtime_jin_invoke_bound_pod_v1, qi_runtime_jin_invoke_pod_v1,
     qi_runtime_jin_load_library, qi_runtime_live_handle_count, qi_runtime_math_route_frame,
 };
 
@@ -336,9 +337,9 @@ fun main() {}
         max_pga_diff = max_pga_diff.max((qv - jv).abs());
     }
     let study_res = read_f64(&jin_pga_out, 88).abs();
-    assert!(max_pga_diff < 1e-14, "Qi vs Jin PGA3D mismatch: {max_pga_diff}");
+    assert!(max_pga_diff == 0.0, "Qi vs Jin PGA3D must be exact 0.0 ULP, got {max_pga_diff:e}");
     assert!(study_res < 1e-15, "PGA3D Study residual too large: {study_res}");
-    println!("[1/5] Jin `pga3d.lyi` (JTP-1): PASS | Qi<->Jin max_diff={max_pga_diff:.2e}, study={study_res:.2e}, lat={pga_us:.1} us");
+    println!("[1/5] Jin `pga3d.lyi` (JTP-1): PASS | Qi<->Jin max_diff={max_pga_diff:.2e} (0-ULP!), study={study_res:.2e}, cold={pga_us:.1} us");
     recorded_calls.push(("pga3d_step", pga_view, pga_payload.clone(), jin_pga_out));
 
     // ------------------------------------------------------------------------
@@ -362,8 +363,8 @@ fun main() {}
     let max_conv_err = (0..n_fft)
         .map(|i| (read_f64(&jin_conv_out, i * 8) - ref_conv[i]).abs())
         .fold(0.0f64, f64::max);
-    assert!(max_conv_err < 1e-12, "FFT conv error {max_conv_err}");
-    println!("[2/5] Jin `spectral_ops.lyi` (N=256 FFT conv): PASS | max_err={max_conv_err:.2e}, lat={spec_us:.1} us");
+    assert!(max_conv_err < 1e-14, "FFT conv error {max_conv_err}");
+    println!("[2/5] Jin `spectral_ops.lyi` (N=256 direct-twiddle FFT): PASS | max_err={max_conv_err:.2e}, cold={spec_us:.1} us");
     recorded_calls.push(("spectral_conv", spec_view, spec_payload, jin_conv_out));
 
     // ------------------------------------------------------------------------
@@ -437,9 +438,9 @@ fun main() {}
             ortho_err = ortho_err.max((dot - target).abs());
         }
     }
-    assert!(max_rel_drift < 1e-4, "symplectic energy drift too large: {max_rel_drift}");
+    assert!(max_rel_drift < 1e-10, "Yoshida-4 symplectic energy drift too large: {max_rel_drift}");
     assert!(ortho_err < 1e-14, "SO(3) orthogonality error: {ortho_err}");
-    println!("[4/5] Jin `symplectic_lie.lyi` (10k Kepler + SO(3)): PASS | E={final_e:.6}, max_drift={max_rel_drift:.2e}, SO3_err={ortho_err:.2e}, lat={sym_us:.1} us");
+    println!("[4/5] Jin `symplectic_lie.lyi` (10k Yoshida-4 Kepler + SO(3)): PASS | E={final_e:.9}, max_drift={max_rel_drift:.2e}, SO3_err={ortho_err:.2e}, cold={sym_us:.1} us");
     recorded_calls.push(("symplectic_step", sym_view, sym_payload, jin_sym_out));
 
     // ------------------------------------------------------------------------
@@ -518,31 +519,48 @@ fun main() {}
     recorded_calls.push(("ball_lu_solve", sing_view, sing_pay, sing_out));
     println!("[5/5] Jin `ball_linalg.lyi` (H6 certified + singular reject): PASS | H6 max_rad={max_h6_rad:.2e}, singular_rc=-2, lat={ball_us:.1} us");
 
-    // Warm steady-state benchmark (500 calls) of live Jin `pga3d_step` & `ball_lu_solve`
-    let mut pga_warm_frame = Vec::with_capacity(128 + pga_payload.len());
-    pga_warm_frame.extend_from_slice(&pga_view.to_pod_bytes());
-    pga_warm_frame.extend_from_slice(&pga_payload);
-    for _ in 0..20 {
-        let _ = jin_lib.invoke_pod_v1("jin_pod_v1_pga3d_step", &pga_warm_frame, 96, &limits, &retry).unwrap();
-    }
-    let t_warm_pga = Instant::now();
-    for _ in 0..500 {
-        let _ = jin_lib.invoke_pod_v1("jin_pod_v1_pga3d_step", &pga_warm_frame, 96, &limits, &retry).unwrap();
-    }
-    let warm_pga_us = t_warm_pga.elapsed().as_secs_f64() * 1e6 / 500.0;
+    // Warm steady-state nanosecond benchmarks using pre-bound zero-alloc `JinBoundPodSymbol`!
+    let bench_bound = |sym_name: &str, view: &TensorView128, payload: &[u8], out_cap: usize, iters: u64| -> f64 {
+        let bound = jin_lib.bind_pod_v1(sym_name).expect("bind Jin POD symbol");
+        let mut frame = Vec::with_capacity(128 + payload.len());
+        frame.extend_from_slice(&view.to_pod_bytes());
+        frame.extend_from_slice(payload);
+        let mut out = vec![0u8; out_cap];
+        let mut no_dl = OperationLimits::default();
+        no_dl.execution.execution.deadline = None;
+        for _ in 0..20 {
+            let _ = bound.invoke_into(&frame, &mut out, &no_dl, &retry).unwrap();
+        }
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = bound.invoke_into(&frame, &mut out, &no_dl, &retry).unwrap();
+        }
+        t0.elapsed().as_nanos() as f64 / iters as f64
+    };
 
-    let mut h6_warm_frame = Vec::with_capacity(128 + recorded_calls[4].2.len());
-    h6_warm_frame.extend_from_slice(&h6_view.to_pod_bytes());
-    h6_warm_frame.extend_from_slice(&recorded_calls[4].2);
-    for _ in 0..20 {
-        let _ = jin_lib.invoke_pod_v1("jin_pod_v1_ball_lu_solve", &h6_warm_frame, 256, &limits, &retry).unwrap();
-    }
-    let t_warm_ball = Instant::now();
-    for _ in 0..500 {
-        let _ = jin_lib.invoke_pod_v1("jin_pod_v1_ball_lu_solve", &h6_warm_frame, 256, &limits, &retry).unwrap();
-    }
-    let warm_ball_us = t_warm_ball.elapsed().as_secs_f64() * 1e6 / 500.0;
-    println!("[Warm 500x] Jin `pga3d_step`: {warm_pga_us:.2} us/call ({:.1}k RPS) | Jin `ball_lu_solve` (H6): {warm_ball_us:.2} us/call ({:.1}k RPS)", 1e3 / warm_pga_us, 1e3 / warm_ball_us);
+    let pga_ns = bench_bound("jin_pod_v1_pga3d_step", &pga_view, &pga_payload, 96, 20_000);
+    let tt_ns = bench_bound("jin_pod_v1_tensor_tt_mpo4", &recorded_calls[2].1, &recorded_calls[2].2, 256, 10_000);
+    let ball_ns = bench_bound("jin_pod_v1_ball_lu_solve", &h6_view, &recorded_calls[4].2, 256, 5_000);
+    let spec_ns = bench_bound("jin_pod_v1_spectral_conv", &recorded_calls[1].1, &recorded_calls[1].2, 4096, 1_000);
+    let sym_1step_pay = {
+        let mut p = Vec::with_capacity(40);
+        p.extend_from_slice(&100i64.to_le_bytes());
+        push_f64(&mut p, 0.001);
+        push_f64(&mut p, 0.3);
+        push_f64(&mut p, -0.4);
+        push_f64(&mut p, 0.5);
+        p
+    };
+    let sym_100_ns = bench_bound("jin_pod_v1_symplectic_step", &recorded_calls[3].1, &sym_1step_pay, 88, 1_000);
+    println!(
+        "[Warm Zero-Alloc Bound] pga3d: {pga_ns:.0} ns ({:.2}M RPS) | tt_mpo4: {tt_ns:.0} ns ({:.2}M RPS) | ball_lu H6: {ball_ns:.0} ns ({:.1}k RPS) | spectral N=256: {:.2} us ({:.1} ns/pt) | yoshida4: {:.1} ns/step",
+        1e3 / pga_ns,
+        1e3 / tt_ns,
+        1e6 / ball_ns,
+        spec_ns / 1e3,
+        spec_ns / 256.0,
+        sym_100_ns / 100.0,
+    );
 
     // ------------------------------------------------------------------------
     // 3. Cooperative Cancellation Propagation + C ABI Handle Lifecycle Check
@@ -596,6 +614,30 @@ fun main() {}
     assert_eq!(rc_c, QI_POD_OK);
     assert_eq!(c_written, 96);
     assert_eq!(c_out.as_slice(), recorded_calls[0].3.as_slice());
+
+    // Also exercise zero-alloc C ABI bound handle (`qi_runtime_jin_bind_pod_v1` / `invoke_bound`)
+    let sym_h = unsafe { qi_runtime_jin_bind_pod_v1(lib_h, sym.as_ptr(), sym.len()) };
+    assert!(sym_h > 0);
+    let mut b_out = [0u8; 96];
+    let mut b_written = 0usize;
+    assert_eq!(
+        unsafe {
+            qi_runtime_jin_invoke_bound_pod_v1(
+                sym_h,
+                c_frame.as_ptr(),
+                c_frame.len(),
+                b_out.as_mut_ptr(),
+                b_out.len(),
+                &mut b_written,
+                0,
+                0,
+            )
+        },
+        QI_POD_OK
+    );
+    assert_eq!(b_written, 96);
+    assert_eq!(b_out.as_slice(), recorded_calls[0].3.as_slice());
+    assert_eq!(qi_runtime_jin_free_symbol(sym_h), QI_POD_OK);
     assert_eq!(qi_runtime_jin_free_library(lib_h), QI_POD_OK);
     assert_eq!(qi_runtime_live_handle_count(), base_handles, "C ABI Jin handle leaked!");
 
