@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use lyi_diagnostics::{Diagnostic, LabelStyle, SourceMap};
-use qi_frontend::{analyze_with_source_function_count, lexer, parser, QiSourceFile};
+use qi_frontend::{analyze_with_dce, lexer, parser, DcePolicy, QiSourceFile};
 use qi_host_sdk::{
     governance::{format_host_error_json, format_invocation_success_json},
     services::ServiceLimits,
@@ -422,7 +422,7 @@ pub(crate) fn self_heal_source(name: &str, original: &str, allow_library: bool) 
     let initial_loaded = load_for_check(&current);
     let init_files: Vec<_> = initial_loaded.sources.iter().map(|s| s.file.clone()).collect();
     let init_ids: Vec<_> = initial_loaded.sources.iter().map(|s| s.source_id).collect();
-    if let Err(diags) = analyze_with_source_function_count(&init_files, &init_ids) {
+    if let Err(diags) = analyze_with_dce(&init_files, &init_ids, DcePolicy::PruneQiStd) {
         let has_lex_or_parse_error = diags.iter().any(|d| d.code().starts_with("QI3"));
         if has_lex_or_parse_error {
             let (repaired, syntax_fixes) = repair_common_ai_syntax(&current);
@@ -438,7 +438,7 @@ pub(crate) fn self_heal_source(name: &str, original: &str, allow_library: bool) 
         let loaded = load_for_check(&current);
         let files: Vec<_> = loaded.sources.iter().map(|s| s.file.clone()).collect();
         let ids: Vec<_> = loaded.sources.iter().map(|s| s.source_id).collect();
-        match analyze_with_source_function_count(&files, &ids) {
+        match analyze_with_dce(&files, &ids, DcePolicy::PruneQiStd) {
             Ok(_) => break,
             Err(diags) => {
                 let mut edits = Vec::new();
@@ -475,7 +475,7 @@ pub(crate) fn self_heal_source(name: &str, original: &str, allow_library: bool) 
     let final_loaded = load_for_check(&current);
     let final_files: Vec<_> = final_loaded.sources.iter().map(|s| s.file.clone()).collect();
     let final_ids: Vec<_> = final_loaded.sources.iter().map(|s| s.source_id).collect();
-    match analyze_with_source_function_count(&final_files, &final_ids) {
+    match analyze_with_dce(&final_files, &final_ids, DcePolicy::PruneQiStd) {
         Ok((_, fn_count)) => json!({
             "ok": true,
             "changed": current != original,
@@ -1115,7 +1115,7 @@ fn dispatch_mcp_tool(
             let files: Vec<_> = loaded.sources.iter().map(|s| s.file.clone()).collect();
             let ids: Vec<_> = loaded.sources.iter().map(|s| s.source_id).collect();
             let functions = extract_declared_functions(source);
-            match analyze_with_source_function_count(&files, &ids) {
+            match analyze_with_dce(&files, &ids, DcePolicy::PruneQiStd) {
                 Ok((_, fn_count)) => json!({
                     "ok": true,
                     "function_count": fn_count,
@@ -1446,8 +1446,8 @@ pub(crate) fn run_audit_in_memory(
     let ids: Vec<_> = loaded.sources.iter().map(|s| s.source_id).collect();
     let declared = extract_declared_functions(source);
 
-    let fn_count = match analyze_with_source_function_count(&files, &ids) {
-        Ok((_, count)) => count,
+    let (typed, fn_count) = match analyze_with_dce(&files, &ids, DcePolicy::PruneQiStd) {
+        Ok(ok) => ok,
         Err(diags) => {
             let items: Vec<Value> = diags
                 .iter()
@@ -1467,7 +1467,8 @@ pub(crate) fn run_audit_in_memory(
         }
     };
 
-    let program = match Program::compile_with_std(&mcp_source_files(source), StdAttachmentMode::Auto) {
+    let audit_sha = crate::cache::compute_key("audit", DcePolicy::PruneQiStd, &files);
+    let program = match Program::from_typed_program(&typed, loaded.map, audit_sha) {
         Ok(p) => p,
         Err(err) => {
             return json!({

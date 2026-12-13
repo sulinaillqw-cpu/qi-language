@@ -839,7 +839,12 @@ fn run_loaded_project(loaded: LoadedProject, options: RunOptions) -> Result<Stri
     if let Some(ref key) = cache_key {
         if let Some(verified) = cache::load_verified(key) {
             let limits = checked_limits_for(options);
-            return execute_prepared_with_limits(&verified, &loaded.map, &limits);
+            return execute_prepared_with_limits(
+                &verified,
+                &loaded.map,
+                &limits,
+                parse_jit_cache_key(key),
+            );
         }
     }
 
@@ -936,7 +941,8 @@ fn run_aggregate_project_cached(
         cache::store_verified(key, &verified, &analyzed.map);
     }
     let limits = checked_limits_for(options);
-    execute_prepared_with_limits(&verified, &analyzed.map, &limits)
+    let jit_key = cache_key.and_then(parse_jit_cache_key);
+    execute_prepared_with_limits(&verified, &analyzed.map, &limits, jit_key)
 }
 
 fn execution_limits_for(options: RunOptions) -> ExecutionLimits {
@@ -1000,13 +1006,28 @@ pub(crate) fn checked_limits_for(options: RunOptions) -> CheckedExecutionLimits 
     }
 }
 
+fn parse_jit_cache_key(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
 fn execute_prepared_with_limits(
     verified: &lyi_bytecode::VerifiedProgram,
     map: &SourceMap,
     limits: &CheckedExecutionLimits,
+    jit_cache_key: Option<[u8; 32]>,
 ) -> Result<String, CliError> {
-    let execution =
-        execute_checked(verified, limits).map_err(|error| checked_error(map, &error))?;
+    let execution = execute_checked_cached(verified, limits, jit_cache_key)
+        .map_err(|error| checked_error(map, &error))?;
     Ok(execution.stdout)
 }
 
@@ -1015,12 +1036,20 @@ fn execute_prepared(
     map: &SourceMap,
 ) -> Result<String, CliError> {
     let limits = checked_limits();
-    execute_prepared_with_limits(verified, map, &limits)
+    execute_prepared_with_limits(verified, map, &limits, None)
 }
 
 fn execute_checked(
     verified: &lyi_bytecode::VerifiedProgram,
     limits: &CheckedExecutionLimits,
+) -> Result<lyi_vm::CheckedExecution, lyi_vm::CheckedRuntimeError> {
+    execute_checked_cached(verified, limits, None)
+}
+
+fn execute_checked_cached(
+    verified: &lyi_bytecode::VerifiedProgram,
+    limits: &CheckedExecutionLimits,
+    jit_cache_key: Option<[u8; 32]>,
 ) -> Result<lyi_vm::CheckedExecution, lyi_vm::CheckedRuntimeError> {
     if verified
         .program()
@@ -1036,7 +1065,7 @@ fn execute_checked(
         };
         if let Some(jit_result) = qi_jit::try_run_checked_function_with_lists(
             verified,
-            None,
+            jit_cache_key,
             verified.program().entry,
             &[],
             limits,
@@ -1050,9 +1079,13 @@ fn execute_checked(
             .map(|result| result.execution)
             .map_err(|failure| failure.error)
     } else {
-        if let Some(jit_result) =
-            qi_jit::try_run_checked_function(verified, None, verified.program().entry, &[], limits)
-        {
+        if let Some(jit_result) = qi_jit::try_run_checked_function(
+            verified,
+            jit_cache_key,
+            verified.program().entry,
+            &[],
+            limits,
+        ) {
             return jit_result;
         }
         run_checked(verified, limits)

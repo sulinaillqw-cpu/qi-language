@@ -22,7 +22,7 @@ use lyi_vm::{
     DebugAction, DebugState, ExecutionLimits, ExecutionObserver, ListPolicy, ValueContext,
     ValueLimits,
 };
-use qi_frontend::{analyze_with_source_function_count, lexer, parser, QiSourceFile};
+use qi_frontend::{analyze_with_dce, lexer, parser, DcePolicy, QiSourceFile};
 use serde_json::{json, Map, Number, Value};
 
 const LLMS_TXT: &str = include_str!("../../../llms.txt");
@@ -302,7 +302,7 @@ pub fn api_spec() -> String {
 pub fn api_check(source: &str) -> String {
     let (files, ids, map) = attach_std_sources(source);
     let functions = extract_functions(source);
-    match analyze_with_source_function_count(&files, &ids) {
+    match analyze_with_dce(&files, &ids, DcePolicy::PruneQiStd) {
         Ok((_, fn_count)) => json!({
             "ok": true,
             "function_count": fn_count,
@@ -834,7 +834,7 @@ fn decode_checked_val(
 
 fn compile_prepared_source(source: &str) -> Result<lyi_bytecode::VerifiedProgram, Value> {
     let (files, ids, map) = attach_std_sources(source);
-    let typed = analyze_with_source_function_count(&files, &ids).map_err(|diags| {
+    let typed = analyze_with_dce(&files, &ids, DcePolicy::PruneQiStd).map_err(|diags| {
         json!({
             "ok": false,
             "stage": "compile",

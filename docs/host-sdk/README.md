@@ -1,8 +1,16 @@
-# Qi 宿主 SDK
+# Qi 宿主 SDK (`qi_host_sdk`, v1.9.0)
 
-2026-11-14。qi_host_sdk 提供可复用 Typed 编译、契约绑定、受检调用、值转换及显式宿主服务。
+`qi_host_sdk`（强制 `#![forbid(unsafe_code)]`）提供可复用 Typed 编译（内置 `DcePolicy::PruneQiStd` Tree-Shaking DCE 与 `Program::from_typed_program` 单遍构建）、多租户 RCU 治理与 Ed25519 签名热切、双层零 JSON 二进制调用通道（定长 `QI_JIN_POD_ABI_V1` + 批量 `Frame` + 变长 `QI_BIN_ABI_V1`）、受控能力网关、以及原生算法与非矩阵数学路由引擎。
 
-## 编译与调用
+## v1.9.0 核心能力补充（接续下文基础架构）
+- **零 `unsafe` 编译与执行加速**：`Program::compile_sources` / `Program::compile_with_std` 自动对嵌入 `qi_std` 执行可达函数 Tree-Shaking DCE，自动接入 `qi_jit`（x86-64 / AArch64 标量 + 无箱 Frame/POD JIT + 16 MiB LRU `ResidentCodeCache`）。
+- **多租户治理（`MultiTenantRuleRegistry`）**：纪元 RCU 预绑定热路径、Ed25519 根信任 `keys.json` 验签与防回滚、Shadow 影子双跑与一键 Promote、SIEM JSONL/Webhook 审计与 Prometheus 指标导出。
+- **双层零 JSON 通道**：定长 `@layout(c)` / `@repr(c)` 帧调用（`invoke_pod` / `invoke_frame_batch`）与变长二进制值线协议 `QI_BIN_ABI_V1`（`invoke_bin`）。
+- **算法原生引擎与 Qi↔Jin 协同**：`CompiledDecisionTree`、`AdaptiveGuardChain`、`NodeVault`（工况自适应 + 2 阶马尔可夫预取）、`SemanticVaultRouter`（L1 纳秒热层 + 2-bit SWAR + 精确 FP32 重排）、`non_matrix_math`（5 大零 `unsafe` 引擎 + 异构路由）以及 `CapabilityGateway` / `JinBinaryBridge`（`lyi-cabi/1.0` + `JTP-1` 离线 SHA-256 录播回放）。
+
+---
+
+## 基础编译与调用契约
 
 `Program::compile(name, source)` 编译一个可信源码单元。`compile_sources(files)` 接受完整项目源码与文件名，保留 SourceMap。两者复用 qi_frontend、lyi_bytecode lowering/verifier 与 lyi_vm。
 
@@ -61,9 +69,7 @@ libraries/qi_std/examples/services.qi与application_services示例直接从Qi调
 
 ## 验证
 
-SDK测试覆盖函数签名与跨程序身份、声明顺序独立的值绑定、日期边界、严格JSON与预算、文件写入方式、SQLite参数与回滚/资源限制，以及第二消费者端到端执行。HTTP测试仅在测试进程创建的loopback服务器发起请求，覆盖授权、响应上限、跳转、读取超时和取消。
-
-本批SDK17项、巡检核心32项及前端99项通过，Qi七包共311项通过。共享七包483项通过，覆盖历史制品、函数值、原生键扫描及v13编解码。完整日志保存于[Qi联合回归](F:/qi语言/target/verification/continuation-382-qi-all-second.log)和[共享联合回归](F:/qi语言/target/verification/continuation-382-shared-all-second.log)。
+通过 `cargo test -p qi_host_sdk --offline`、`cargo test --workspace --offline`、`python scripts/verify-no-regression.py --with-release-perf` 及 `pwsh -NoProfile -File scripts/bench/run-all.ps1` 验证全量函数签名、跨程序身份、多租户 RCU 热切、双层零 JSON ABI、算法原生引擎、Jin `lyi-cabi/1.0` 离线 SHA-256 回放与零句柄泄漏（`live_handles = 0`）。
 
 ## 当前适用范围
 

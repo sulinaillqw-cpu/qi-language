@@ -1,6 +1,11 @@
-# Qi 项目工具链
+# Qi 项目工具链 (`qi` CLI, v1.9.0)
 
-CLI 直接使用 Qi 前端、共享 HIR、受检准备器、版本化制品编解码器和共享 VM。入口二进制名为 `qi`。已有 `new`、`check`、`run`、`run --bounded` 调用方式继续可用。
+CLI 直接使用 Qi 前端（`qi_frontend`，含可达函数 Tree-Shaking DCE 与进程级 AST 解析缓存）、共享 HIR、受检准备器、版本化制品编解码器（`v10–v16`，最新 `v16`）、`qi_jit` 原生机器码后端与共享 `lyi_vm`。入口二进制名为 `qi`，现已统一覆盖单文件与工程级全套命令：`new`、`check [--json]`、`run [--bounded|--profile|--trace|--no-cache|--no-dce|--daemon]`、`eval`、`repl`、`playground`、`build [--out|--no-dce|--native]`、`bindgen`、`run-artifact`、`run-native`、`test [--filter|--jobs|--metrics|--coverage|--no-cache|--json]`、`fuzz`、`replay`、`audit`、`bench`、`daemon start|status|stop`、`cartridge`、`hub serve`、`deps`、`fmt`、`fix`、`spec --ai`、`mcp`、`pack`、`debug`、`explain`、`editor`、`lsp`、`dap`。
+
+> **v1.9.0 运行限额与冷启动策略**：
+> - 默认 `qi run` 统一执行 **50,000,000 指令 / 10 秒**上限（支持 `--max-instructions N` / `--timeout-ms M` 自由调节）；严格沙箱 `qi run --bounded` 默认 **100,000 指令 / 1 秒**。
+> - 默认开启内容寻址 SHA-256 磁盘缓存 `.qi-cache`（位于系统本地缓存目录，不污染工作区；`--no-cache` 或 `QI_NO_CACHE=1` 可关闭）与可达函数 Tree-Shaking DCE（`--no-dce` 或 `QI_NO_DCE=1` 可关闭）。
+> - `qi daemon` **默认关闭**，仅在用户显式运行 `qi daemon start` 或传入 `--daemon` 时启用，默认空闲 **300 秒（5 分钟）**自动退出。
 
 ## 项目与本地依赖
 
@@ -50,11 +55,11 @@ qi run-artifact 'release-one.lybc'
 qi run --bounded --metrics
 ```
 
-build 对真实 Qi 源码执行分析、保留类型元数据的降低、受检准备和共享 latest 编码，当前生产 v13，保存有限 Float、函数签名、按值捕获、间接调用及批量 List 操作。默认输出 `target/qi/<项目名>-<源码身份摘要前16位>.lybc` 与同名 `.qi.json`，相同内容再次构建时逐字节核验并复用缓存。显式 `--out` 使用新文件路径，已存在的文件会产生错误。
+build 对真实 Qi 源码（支持 `qi build [FILE.qi] [--out FILE] [--no-dce]` 单文件或工程）执行分析、保留类型元数据的降低、受检准备和共享 latest 编码（当前最新生产 **`v16`**，向下兼容读取 `v10–v16`），完整保存有限 Float、函数签名、按值捕获、间接调用、受检位运算/密码学原语、原生 `Option`/`Result`、SWAR AC DFA 与批量 List/Map 操作；默认开启可达函数 Tree-Shaking DCE，使携带 `qi_std` 的 `.lybc` 产物缩小 60%–70%。默认输出 `target/qi/<项目名>-<源码身份摘要前16位>.lybc` 与同名 `.qi.json`，相同内容再次构建时逐字节核验并复用缓存。显式 `--out` 使用新文件路径，已存在的文件会产生错误；`qi build --native` 则导出 SHA-256 封装的原生 `.qiaot` 机器码。
 
 `.lybc` 是共享运行时制品，`.qi.json` 保存工具链版本、制品 SHA256、各来源名称、源码全文与各源码 SHA256，并保留根包及依赖清单的原文与摘要。制品中的类型声明当前使用 unknown 声明 span，指令来源仍保留真实源码 span。
 
-run-artifact 通过共享解码器读取 v10、v11、v12、v13，重新核验字节码、schema 和受检签名，再执行制品入口。存在 `.qi.json` 时会核对身份与 envelope 版本、制品摘要、源名、字节长度和源码摘要，并用于运行时来源诊断。仅有 `.lybc` 时可以执行，源码片段需要旁车提供。Application profile 制品需要应用 capability 宿主，通用运行命令会给出明确诊断。
+run-artifact 通过共享解码器读取 **`v10–v16`**，重新核验字节码、schema 和受检签名，再执行制品入口。存在 `.qi.json` 时会核对身份与 envelope 版本、制品摘要、源名、字节长度和源码摘要，并用于运行时来源诊断。仅有 `.lybc` 时可以执行，源码片段需要旁车提供。Application profile 制品需要应用 capability 宿主，通用运行命令会给出明确诊断。
 
 build 和 run-artifact 采用有限开发配置。受检执行限制为 100000 条指令、1000 毫秒协作 deadline，stdout 和单字符串各 65536 字节，受检值和 List 另有显式额度。受检入口禁止 stdin。普通 `qi run` 中已有交互式标量执行方式继续可用。编译、codec 和 VM 的额度覆盖各自实际计量范围。
 

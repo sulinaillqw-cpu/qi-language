@@ -1,11 +1,13 @@
-# qi_std 0.1.0
+# qi_std (v1.9.0 内嵌标准库)
 
-这是可通过本地 path 依赖导入的 Qi 源码库（同时也内嵌于 `qi_host_sdk` 自动按 `import qi_std.*` 挂载）。公开入口在 `src/lib.qi`，集合实现位于 `src/list.qi`，文本实现位于 `src/text.qi`，企业业务规则核心模块位于 `src/decimal.qi`、`src/pattern.qi`、`src/datetime.qi`、`src/net.qi`、`src/json.qi`、`src/codec.qi` 与 `src/hash.qi`。库源码使用普通 Typed profile。
+这是可通过本地 path 依赖导入的 Qi 官方标准库（同时已完整内嵌于 `qi` CLI、`qi_host_sdk` 与 `qi_wasm`，支持 `import qi_std.*` 自动挂载，并配合 `v1.9.0` 可达函数 Tree-Shaking DCE 自动裁剪未用到的函数）。公开入口在 `src/lib.qi`，覆盖 14 个零 `unsafe` 确定性模块：`decimal`、`pattern`、`bytes`、`set`、`json`、`codec`、`hash`、`jwt`、`net`、`datetime`、`list`、`text`、`jin_abi` 与 `math`。
 
-## 企业规则核心模块
+## 企业规则与核心能力模块
 
-- **`qi_std.decimal`**：受检定点数 `Decimal(mantissa: Int, scale: Int)`（`scale` 支持 `0..=12`），支持 `RoundingMode::{HalfUp, HalfEven, Trunc, Floor, Ceil}`、溢出检查、`i64` 快速路径与 120-bit 多 limb 精确乘除。
-- **`qi_std.pattern`**：基于 Thompson NFA 状态集合模拟的线性时间防 ReDoS 正则匹配（`O(|states| * |text|)` 最坏复杂度），支持字面量、`.`、`\d/\w/\s`、`[...]`/`[^...]`、`(...)`、非捕获组 `(?:...)`、内联大小写开关 `(?i)` / `(?-i)` / `(?i:...)` / `(?-i:...)`、`|`、`^`/`$`、`*`/`+`/`?`/`{m,n}`，以及 `compile_icase` / `matches_icase` / `full_matches_icase` / `prepare` / `compile_set` 编译态复用。
+- **`qi_std.decimal`**：受检定点数 `Decimal(mantissa: Int, scale: Int)`（`scale` 支持 `0..=12`，`@layout(c, size = 16)` 可直接进入无箱 Frame/POD JIT 热路径），支持 `RoundingMode::{HalfUp, HalfEven, Trunc, Floor, Ceil}`、溢出检查、`i64` 快速路径与 120-bit 多 limb 精确乘除；`v1.9.0` 新增易用辅助 `from_cents`、`from_whole`、`format`、`is_ok`、`unwrap_or`、`add_or`、`sub_or` 及 `Decimal` 实例方法（`.format()` / `.to_string()` / `.is_zero()` / `.is_negative()` / `.is_positive()`）。
+- **`qi_std.pattern`**：基于 Thompson NFA 状态集合模拟的线性时间防 ReDoS 正则匹配（`O(|states| * |text|)` 最坏复杂度）+ **Byte-Class 压缩 DFA 多模式一次扫描 Aho-Corasick（`compile_multi` / `ac_first` / `ac_matches_any` / `ac_count`）**，支持 `(?i)` / `(?:...)` / `prepare` / `compile_set`。
+- **`qi_std.bytes`**：每 64 位字打包 8 字节的高密度不可变字节缓冲（内存密度为 `List<Int>` 的 8×）与 $O(1)$ 零拷贝切片视图 **`BytesView`**（`view` / `slice` / `starts_with` / `find_byte` / `equals_ascii`）。
+- **`qi_std.set`**：基于 $O(1)$ 惰性索引 `Map<T, Bool>` 的确定性保序集合 `Set<T>`（`set_add` / `set_contains` / `set_remove` / `set_union` / `set_intersection` / `set_difference` / `set_to_list`）。
 - **`qi_std.datetime`**：无隐式系统时钟依赖的纯逻辑 UTC / 固定偏移日期时间与历法运算，支持 RFC3339 解析/格式化、闰年/平年校验、工作日/节假日推算及运维变更窗口判定。
 - **`qi_std.net`**：零 DNS / 零网络副作用的纯逻辑 URL / IPv4 / CIDR / SSRF 防护模块，提供 `parse_url`（识别 `userinfo@`、IPv6 `[...]`、控制字符/反斜杠拒绝）、`parse_ipv4`、`parse_ipv4_lenient`（覆盖十进制/十六进制 `0x7f000001`/八进制/短形式 `127.1` SSRF 混淆）、`is_private_or_loopback_ipv4`、`ipv4_in_cidr`（精确 `/0..=/32` 位前缀匹配）与 `is_blocked_egress_host`。
 - **`qi_std.json`**：纯 Qi 确定性有界 RFC 8259 JSON 解析、路径查询与安全构造 Builder 模块（扁平 Arena `JsonDoc`，零递归类型与零 `unsafe`），内置深度/节点数/长度上限、严格拒绝重复对象键防走私、UTF-16 代理对解码、点路径提取（`get_path` / `path_string_or` / `path_int_or` / `path_float_or` / `path_bool_or`）、紧凑序列化（`escape_string` / `stringify`）以及防注入结构化构造 API（`JsonField` / `field` / `json_null` / `json_bool` / `json_int` / `json_float` / `json_string` / `json_array` / `json_object`）。适合规则侧结构化检查几 KB 级的 Agent/Webhook JSON 载荷；大规模强类型载荷仍优先通过宿主 `qi_host_sdk` 直接解码。
@@ -13,7 +15,7 @@
 - **`qi_std.hash`**：零 `unsafe` 确定性密码学摘要与签名验签模块，提供 NIST FIPS 180-4 `sha256`/`sha256_bytes`、RFC 2104 / RFC 4231 `hmac_sha256`/`hmac_sha256_bytes`（支持超 64 字节密钥预哈希）、防时序侧信道 `constant_time_eq` 以及高速非密码学分片哈希 `fnv1a_32`（内部实现通过 `priv` 封装）。在共享字节码 v14 下，`sha256`/`hmac_sha256`/`constant_time_eq` 直接由受检 VM 原生纯 Rust 原语执行（微秒级，按 64 字节块精确扣减 `value_work` 并支持取消/超时检查），`sha256_bytes`/`hmac_sha256_bytes`/`fnv1a_32` 由原生受检 64 位位运算加速。
 - **`qi_std.jwt`**：纯 Qi 零 `unsafe` RFC 7519 JWT 解析、声明校验与 HS256 签发/验签模块（`decode_unverified` / `check_time_claims` / `verify_hs256` / `sign_hs256` / `claim_string_or` / `claim_int_or` / `claim_bool_or`），严格锁定 `alg == "HS256"` 防 `alg: "none"` 与算法混淆攻击、复用 `qi_std.json` 拒收重复键，并以调用方显式传入 UTC 秒时间戳校验 `exp`/`nbf`。
 - **`qi_std.jin_abi`**：与金语言 Jin v30.1 逐字节对齐的零 JSON 固定帧与张量视图契约模块（`TensorView128` 128B `JTP-1` 零拷贝张量描述符与 O(1) 转置/行切片/校验、`SnapGuardPod64`→`SnapGuardDecision32` 二进制门禁、`Motor64` 64B PGA3D 刚体运动子、`BallF64` 16B 认证球数 `[mid ± rad]`，以及 `lyi-cabi/1.0` 编译期 `pub const` 常量）。
-- **`qi_std.math`**：统一数学调度层与高层零 `unsafe` 数学封装（`route_math_op` 64B→32B 异构选核与防误用硬闸门、`Motor3D` PGA3D 刚体变换、`Ball64` 认证球算术与奇异除零拒收、`TensorView128` 校验构建器、`SpectralOp` / `fwht_small`、`SparseGraph`、`TtMpo4`、`SymplecticOrbit`）。
+- **`qi_std.math`**：统一数学调度层与高层零 `unsafe` 数学封装（`route_math_op` 64B→32B 异构选核与防误用硬闸门、`Point3D` 算术方法、`Motor3D` + `from_rotation_{x,y,z}` PGA3D 刚体变换、`Ball64` + `from_interval/lower/upper/contains` 认证球算术、`TensorView128` 校验构建器、`SpectralOp` / `fwht_small`、`SparseGraph`、`TtMpo4`、`SymplecticOrbit`）。
 
 消费者的 qi.toml 可写成下面的形式。路径相对消费者的项目目录解析。
 

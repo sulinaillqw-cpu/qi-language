@@ -88,8 +88,8 @@ See [`scripts/bench/README.md`](scripts/bench/README.md) for methodology details
 | **`qi run math_only.qi`** (`qi_std.math`) | `23.1 ms` | **`19.8 ms` (1.17× ↑)** | **`13.4 ms` (1.73× ↑↑)** | — |
 | **`qi run guardrail`** (`qi.toml` project) | `35.2 ms` | **`24.8 ms` (1.42× ↑↑)** | **`13.8 ms` (2.55× ↑↑↑)** | — |
 | **`qi run policies/ai_agent_security_pack.qi`** | `52.7 ms` | **`33.5 ms` (1.57× ↑↑)** | **`11.5 ms` (4.57× ↑↑↑)** | **`1.09 ms` / min `0.98 ms` (48.3× ↑↑↑)** |
-| **`qi check --json dec.qi`** | `15.9 ms` | `16.2 ms` (flat →, full check) | — | **`3.03 ms` (5.25× ↑↑↑)** |
-| **`qi audit ai_agent_security_pack.qi`** | `86.4 ms` | **`61.0 ms` (1.42× ↑↑)** | — | — |
+| **`qi check --json dec.qi`** | `15.9 ms` | **`15.5 ms` (1.02× ↑)** | — | **`3.18 ms` (5.0× ↑↑↑)** |
+| **`qi audit ai_agent_security_pack.qi`** | `90.3 ms` | **`52.8 ms` (1.71× ↑↑↑)** | — | — |
 | **`qi replay` 26 golden (`--source`)** | `54.5 ms` | **`37.0 ms` (1.47× ↑↑)** | **`18.5 ms` (2.95× ↑↑↑)** | — |
 | **`qi test libraries/qi_std`** (29 test files) | `1,428.0 ms` | **`979.9 ms` (1.46× ↑↑)** | **`79.4 ms` (17.99× ↑↑↑)** | **`43.8 ms` (32.6× ↑↑↑)** |
 

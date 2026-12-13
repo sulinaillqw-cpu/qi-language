@@ -524,6 +524,17 @@ impl Program {
         })
     }
 
+    /// Builds an executable `Program` directly from an already type-checked
+    /// `TypedProgram`, avoiding duplicate frontend parsing/analysis when a caller
+    /// (such as `qi audit`) already performed static analysis.
+    pub fn from_typed_program(
+        typed: &lyi_hir::TypedProgram,
+        sources: SourceMap,
+        sha256: String,
+    ) -> Result<Self, HostError> {
+        Self::lower_and_prepare(typed, sources, sha256, false)
+    }
+
     fn compile_profile(files: &[QiSourceFile], application: bool) -> Result<Self, HostError> {
         let mut sources = SourceMap::new();
         let mut hasher = Sha256::new();
@@ -538,12 +549,13 @@ impl Program {
             })
             .collect::<Vec<_>>();
         let sha256 = format!("{:x}", hasher.finalize());
-        let analyze = if application {
-            qi_frontend::analyze_application
+        let typed = if application {
+            qi_frontend::analyze_application(files, &source_ids)
         } else {
-            qi_frontend::analyze
-        };
-        let typed = analyze(files, &source_ids).map_err(|diagnostics| {
+            qi_frontend::analyze_with_dce(files, &source_ids, qi_frontend::DcePolicy::PruneQiStd)
+                .map(|(program, _)| program)
+        }
+        .map_err(|diagnostics| {
             let span = diagnostics
                 .first()
                 .and_then(|diagnostic| diagnostic.labels().first())
@@ -556,13 +568,22 @@ impl Program {
                 OperationUsage::default(),
             )
         })?;
+        Self::lower_and_prepare(&typed, sources, sha256, application)
+    }
+
+    fn lower_and_prepare(
+        typed: &lyi_hir::TypedProgram,
+        sources: SourceMap,
+        sha256: String,
+        application: bool,
+    ) -> Result<Self, HostError> {
         let lower = if application {
             lower_application_for_preparation
         } else {
             lower_typed_program_for_preparation
         };
         let bytecode = lower(
-            &typed,
+            typed,
             &TypedLoweringOptions {
                 max_functions: 4096,
                 max_instructions: 100_000,

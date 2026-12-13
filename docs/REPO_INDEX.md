@@ -17,11 +17,8 @@
 | `dist/qi-toolchain-1.9.0-windows-x64/` | 与 `v1.9.0` 对齐的最新可执行发行包（详见 `dist/README.md`） | ✅ 最新发行包 |
 | `native_bootstrap/` | 零 Rust / 零 CRT 纯 Jin + 纯 Qi 自举底座（PE 仅导入 `kernel32.dll + shell32.dll`，`SHA-256(C2) == SHA-256(C3)`，支持 `enum`/`match`/`Float`/`const`/`@layout(c)` 并零 Rust 编译实机运行 `policies/packs/jin_snap_guard.qi`） | ✅ 6/6 全绿（零 Rust 路线） |
 
-## 二、历史冻结归档与早期过程文档（2026-11-12 ~ 11-17，只读留档）
+## 二、受保护的回归夹具与历史归档
 
-根目录下的以下文档属于早期 `v0.1–v0.3` 迭代期的设计稿、需求状态机和历史验收记录，**保留以供审计回溯，不代表当前 `v1.9.0` 行为**（请以 `README.md` 和 `docs/language-reference/REFERENCE.md` 为准）：
-
-- `SPEC.md`、`SPEC_RECOVERY.md`、`REQUIREMENTS.md`、`REQUIREMENTS_CHANGELOG.md`、`REQUIREMENTS_STATE.json`
-- `CHECK_REPORT.md`、`CONSTRUCTION_LOG.md`、`CODEX_CONTEXT.txt`、`EXECUTION_BRIEF.en.md`
-- `DATACORE_*.md`、`DECISION_OPTIONS.md`、`DESKTOP_BOUNDED_PLAN.md`、`LOCAL_SNAPSHOT_PLAN.md`、`OPERATOR_LOWERING.md`、`PRACTICAL_TOOL_*.md`、`QI_CAPABILITY_AUDIT.md`、`QI_PRACTICAL_ROADMAP.md`、`QI_SYSTEM_CONTRACT_DRAFT.md`、`SHARED_COMPATIBILITY.md`
-- `dist/*-312` .. `*-431*`（早期 `v0.3.0` 交付快照，详见 `dist/README.md`）
+- **`verification/`（仅保留被自动化测试、CI 与治理契约保护的核心验证套件）**：`verification/compatibility/`（127 项 v10–v16 兼容策略）、`verification/artifact-v10/`、`verification/config-checker/`、`verification/for-semantics/`、`verification/inspection-records/`（含 SQLite 崩溃/v1→v2 迁移夹具与 Android 16 KiB 检查脚本）、`verification/releases/`（历史冻结发布证据，按 `GEMINI.md` 永久保留）、`verification/benchmark_10k_soak.py`、`verification/ci-394/`、`verification/ci-424/`、`verification/shared-inputs/`、`verification/gomoku-budget/`、`verification/snapshot-preview/`。
+- **`dist/`**：本地发行包目录（Git 中仅跟踪 [dist/README.md](../dist/README.md) 索引，二进制归档按 `GEMINI.md` 保留在本地磁盘），最新发行包为 `dist/qi-toolchain-1.9.0-windows-x64.zip`。
+- **已清理**：早期 `v0.1–v0.3` 遗留的 24 个根目录过程文档/AI 上下文转储、92 个 `docs/` 早期迭代日志以及 2,652 个零引用旧压测碎片已从工作区与 GitHub 仓库彻底移除，避免误导新开发者。

@@ -1,4 +1,4 @@
-# `libraries/qi_ext` — Qi Official External Libraries & Node Packs (v1.6.0)
+# `libraries/qi_ext` — Qi Official External Libraries & Node Packs (v1.9.0)
 
 Qi separates its library ecosystem into **three strict layers** so the language core stays tiny, zero-unsafe, deterministic, and WASM-friendly while domain capabilities scale without limit:
 
@@ -8,7 +8,7 @@ Qi separates its library ecosystem into **three strict layers** so the language 
 | **Layer 2 · Official External Libraries (`qi_ext`)** | `libraries/qi_ext/*` | **No (0 bytes embedded)** | Official reusable domain libraries & node packs compiled/loaded on demand or signed as Ed25519 cartridges (`NodeVault` hot-rotation ready) |
 | **Layer 3 · Community / Project Node Packs** | External repos / `qi hub` | **No** | Application-specific business rules, AI guardrails, and signed policy cartridges |
 
-## Included Official Packages (v1.6.0)
+## Included Official Packages (v1.9.0)
 
 1. **`libraries/qi_ext/code_lint/` (`Q-DATA-2` / `P1-3`)**
    - `#![forbid(unsafe_code)]` deterministic corpus quality gate across 14 programming languages (Python, Rust, Go, C, C++, Java, C#, JS, TS, SQL, Shell, Jin, Qi, Generic).
@@ -25,7 +25,7 @@ Qi separates its library ecosystem into **three strict layers** so the language 
 ## Testing Every External Library
 
 ```powershell
-Push-Location libraries\qi_ext\code_lint;   ..\..\..\target\debug\qi.exe test; Pop-Location
-Push-Location libraries\qi_ext\curriculum;  ..\..\..\target\debug\qi.exe test; Pop-Location
-Push-Location libraries\qi_ext\guardrails;  ..\..\..\target\debug\qi.exe test; Pop-Location
+Push-Location libraries\qi_ext\code_lint;   ..\..\..\target\release\qi.exe test; Pop-Location
+Push-Location libraries\qi_ext\curriculum;  ..\..\..\target\release\qi.exe test; Pop-Location
+Push-Location libraries\qi_ext\guardrails;  ..\..\..\target\release\qi.exe test; Pop-Location
 ```

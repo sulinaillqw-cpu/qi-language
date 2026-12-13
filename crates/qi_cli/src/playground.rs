@@ -457,7 +457,11 @@ fn route_request(req: &HttpRequest, state: &PlaygroundState) -> (u16, &'static s
             let loaded = crate::load_standalone_source("playground.qi", source.to_owned());
             let files: Vec<_> = loaded.sources.iter().map(|s| s.file.clone()).collect();
             let ids: Vec<_> = loaded.sources.iter().map(|s| s.source_id).collect();
-            match qi_frontend::analyze_with_source_function_count(&files, &ids) {
+            match qi_frontend::analyze_with_dce(
+                &files,
+                &ids,
+                qi_frontend::DcePolicy::PruneQiStd,
+            ) {
                 Ok((program, fn_count)) => json_resp(
                     200,
                     json!({

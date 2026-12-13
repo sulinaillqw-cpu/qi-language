@@ -1,6 +1,6 @@
-# Qi（鳍）3 分钟零环境上手指南（无需安装 Rust）
+# Qi（鳍）3 分钟零环境上手指南（v1.9.0，无需安装 Rust）
 
-**Qi（鳍）** 是一门面向软件宿主与 AI Agent 的**确定性安全沙箱业务规则与策略卡带引擎**（`.qi` → Ed25519 签名 `.lybc`）：微秒级执行、指令/超时硬熔断、Shadow 影子双跑对比与零句柄泄漏。
+**Qi（鳍 / 奇语言）** 是一门面向软件开发者与 AI Agent 的**强确定性、零 `unsafe`、资源有界规则与受控应用编程语言**（`.qi` → Ed25519 签名 `.lybc` / 原生 `.qiaot`）：默认 `.qi-cache` 毫秒级冷启、纳秒级无箱 Frame JIT、指令/超时硬熔断、Shadow 影子双跑对比与零句柄泄漏。
 
 ---
 
@@ -38,9 +38,15 @@ curl -fsSL https://raw.githubusercontent.com/sulinaillqw-cpu/qi-language/master/
 # 3. 启动零依赖本地交互式 Web Playground（内置 Shadow 双跑 Diff 与热点可视化，http://127.0.0.1:8788）
 ./bin/qi playground
 
-# 4. 离线回放与确定性指令预算基准测试（26 条官方 AI 安全护栏用例）
+# 4. 离线回放、一站式安全审计与确定性基准测试（26 条官方 AI 安全护栏用例）
+./bin/qi audit  policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
 ./bin/qi replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl
 ./bin/qi bench  --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl --iterations 20
+
+# 5. 默认开启内容寻址 SHA-256 .qi-cache（--no-cache 可关闭）；高频编辑/CI 可按需启用 5 分钟自动退出的本地 daemon
+./bin/qi daemon start               # 默认关闭，按需开启，300s 无请求自动退出
+./bin/qi --daemon run policies/ai_agent_security_pack.qi
+./bin/qi daemon stop
 ```
 
 ### 编译签名卡带与启动多租户规则控制面（`qi hub`）
@@ -74,10 +80,10 @@ curl -fsSL https://raw.githubusercontent.com/sulinaillqw-cpu/qi-language/master/
 
 ## 方式二：Python 宿主免 Rust 安装预编译 Wheel
 
-从 [GitHub Releases](https://github.com/sulinaillqw-cpu/qi-language/releases/latest) 下载对应平台的 `qi_runtime-0.8.0-py3-none-<platform>.whl`：
+从 [GitHub Releases](https://github.com/sulinaillqw-cpu/qi-language/releases/latest) 下载对应平台的 `qi_runtime-1.9.0-py3-none-<platform>.whl`：
 
 ```bash
-pip install qi_runtime-0.8.0-py3-none-win_amd64.whl   # 或 manylinux2014_x86_64 / macosx_13_0_arm64
+pip install qi_runtime-1.9.0-py3-none-win_amd64.whl   # 或 manylinux2014_x86_64 / macosx_13_0_arm64
 ```
 
 15 行 Python 即可启用限额保护与 Shadow 影子双跑：
@@ -101,10 +107,10 @@ with QiRuntime() as rt, rt.registry() as reg:
 
 ## 方式三：60 秒为 Claude Desktop / Cursor MCP 工具套上安全护栏
 
-下载对应平台的 `qi-lang-runtime-0.8.0-<target>.tgz`（内置预编译 N-API 原生模块与 `qi-mcp-guardrail` 命令）：
+下载对应平台的 `qi-lang-runtime-1.9.0-<target>.tgz`（内置预编译 N-API 原生模块与 `qi-mcp-guardrail` 命令）：
 
 ```bash
-npm install -g ./qi-lang-runtime-0.8.0-windows-x64.tgz   # 或 linux-x64 / macos-arm64
+npm install -g ./qi-lang-runtime-1.9.0-windows-x64.tgz   # 或 linux-x64 / macos-arm64
 ```
 
 在 Claude Desktop（`claude_desktop_config.json`）或 Cursor（`.cursor/mcp.json`）中包裹任意下游 Stdio MCP 服务：

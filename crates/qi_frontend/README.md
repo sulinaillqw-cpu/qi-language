@@ -1,6 +1,6 @@
-# Qi frontend capabilities
+# Qi frontend capabilities (`qi_frontend` v1.9.0)
 
-The frontend owns source syntax, source namespaces and monomorphization. It emits the shared lyi typed IR. Module and generic helpers use shared typed functions and control flow. Function values, immutable List updates and primitive Map scans use the version 13 shared contract.
+The frontend (`#![forbid(unsafe_code)]`) owns source syntax, module namespaces, generic monomorphization, compile-time `const` folding, `@layout(c)` / `@repr(c)` C99 fixed-layout verification, `impl` / `interface` dynamic dispatch, first-class `policy table` BSP lowering with static dead/shadowed-rule auditing (`QI4801–QI4803`), compiler Auto-AC fusion, **reachable-function Tree-Shaking DCE (`DcePolicy::{None, PruneQiStd, EntryOnly}`, `prune_to_entry`)**, and a **bounded process-wide parsed AST cache (`prewarm_parse_cache`)**. It emits shared `lyi_hir::TypedProgram` targeting checked bytecode `v10–v16` (latest `v16`).
 
 ## Operators and strings
 

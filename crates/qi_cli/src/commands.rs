@@ -10,7 +10,7 @@ use lyi_diagnostics::{Diagnostic, SourceId, SourceMap};
 use lyi_vm::{
     run_checked_function_with_observer, DebugAction, DebugState, ExecutionObserver, ListPolicy,
 };
-use qi_frontend::{analyze_with_source_function_count, lexer, parser, QiSourceFile};
+use qi_frontend::{analyze_with_dce, lexer, parser, DcePolicy, QiSourceFile};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -933,7 +933,8 @@ fn check_json_loaded(project: LoadedProject) -> Result<String, CliError> {
         .iter()
         .map(|source| source.source_id)
         .collect();
-    match analyze_with_source_function_count(&files, &ids) {
+    let dce = crate::cache::effective_dce(false, DcePolicy::PruneQiStd);
+    match analyze_with_dce(&files, &ids, dce) {
         Ok(_) => Ok(diagnostics_json(&project.map, &[]).to_string()),
         Err(diagnostics) => Err(CliError::Diagnostics {
             rendered: diagnostics_json(&project.map, &diagnostics).to_string(),

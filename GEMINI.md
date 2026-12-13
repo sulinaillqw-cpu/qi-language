@@ -31,6 +31,12 @@ cargo test --workspace --offline
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
 pwsh -NoProfile -File scripts/verify-enterprise-suite.ps1 -Offline
 
+# Automated moat non-regression gate & reproducible benchmarks (cold-start + hot-path + Jin Tier-2 interop)
+python scripts/verify-no-regression.py --qi-bin target/release/qi.exe --with-release-perf
+pwsh -NoProfile -File scripts/bench/cold-start.ps1
+pwsh -NoProfile -File scripts/bench/run-all.ps1
+pwsh -NoProfile -File scripts/verify-jin-tier2-interop.ps1
+
 # Unix / macOS / Android cross-compile checks
 cargo check -p qi_app_runner --target x86_64-linux-android --offline
 cargo check -p qi_app_runner --target aarch64-linux-android --offline
