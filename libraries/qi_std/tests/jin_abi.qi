@@ -1,0 +1,124 @@
+import jin_abi
+
+fun main() {
+    // 0. Compile-time module constants & `lyi-cabi/1.0` constants
+    assert(jin_abi.JIN_CABI_API_VERSION_V1 == 65536)
+    assert(jin_abi.JIN_STATUS_BUSY == 7)
+    assert(jin_abi.JTP1_MAGIC == 0x3150544A)
+    assert(jin_abi.DTYPE_PGA3D_MOTOR == 14)
+    assert(jin_abi.DTYPE_BALL_F64 == 15)
+    assert(jin_abi.dtype_elem_bytes(jin_abi.DTYPE_PGA3D_MOTOR) == 64)
+    assert(jin_abi.dtype_elem_bytes(jin_abi.DTYPE_BALL_F64) == 16)
+
+    // 1. JTP-1 TensorView128 (128B = 16 x Int) zero-copy validation, transpose & row-slice
+    let mvf = jin_abi.pack_jtp_magic_ver_flags(jin_abi.JTP1_VERSION, jin_abi.FLAG_CONTIGUOUS | jin_abi.FLAG_READONLY)
+    let dnd = jin_abi.pack_jtp_dtype_ndim_dev(
+        jin_abi.DTYPE_BF16,
+        2,
+        jin_abi.DEV_CPU_FLAT,
+        6,
+        0x12345678
+    )
+    let tv = jin_abi.TensorView128(
+        magic_ver_flags: mvf,
+        dtype_ndim_dev: dnd,
+        data_ref: 256,
+        byte_len: 1024 * 64 * 2,
+        shape_0: 1024,
+        shape_1: 64,
+        shape_2: 1,
+        shape_3: 1,
+        stride_0: 128,
+        stride_1: 2,
+        stride_2: 0,
+        stride_3: 0,
+        scale_ref: 0,
+        aux_ref: 0,
+        epoch_gen: 7,
+        meta_hash: 65536
+    )
+    assert(jin_abi.tv_magic(tv) == jin_abi.JTP1_MAGIC)
+    assert(jin_abi.tv_version(tv) == 1)
+    assert(jin_abi.tv_flags(tv) == 5)
+    assert(jin_abi.tv_dtype(tv) == jin_abi.DTYPE_BF16)
+    assert(jin_abi.tv_ndim(tv) == 2)
+    assert(jin_abi.tv_device(tv) == jin_abi.DEV_CPU_FLAT)
+    assert(jin_abi.tv_align_log2(tv) == 6)
+    assert(jin_abi.tv_crc32(tv) == 0x12345678)
+    assert(jin_abi.validate_tensor_view(tv, 262144) == 0)
+    // Out-of-bounds backing rejected (-3)
+    assert(jin_abi.validate_tensor_view(tv, 1024) == -3)
+
+    // O(1) zero-copy 2D transpose swaps shape/stride and clears contiguous bit (5 -> 4)
+    let tr = jin_abi.transpose_2d(tv)
+    assert(tr.shape_0 == 64 && tr.shape_1 == 1024)
+    assert(tr.stride_0 == 2 && tr.stride_1 == 128)
+    assert(jin_abi.tv_flags(tr) == 4)
+    assert(jin_abi.tv_magic(tr) == jin_abi.JTP1_MAGIC && jin_abi.tv_version(tr) == 1)
+
+    // O(1) zero-copy row slice shifts data_ref by row_start * stride_0
+    let sl = jin_abi.slice_rows_flat(tv, 10, 32)
+    assert(sl.data_ref == 256 + 10 * 128)
+    assert(sl.byte_len == 32 * 128)
+    assert(sl.shape_0 == 32 && sl.shape_1 == 64)
+    assert(sl.meta_hash == 32 * 64)
+    assert(jin_abi.validate_tensor_view(sl, 262144) == 0)
+
+    // 2. SnapGuardPod64 -> SnapGuardDecision32 (all 5 reason codes + bad magic)
+    let mv = jin_abi.pack_sgp1_magic_ver(jin_abi.SGP1_VERSION)
+    let ok_d = jin_abi.guard_snap(jin_abi.SnapGuardPod64(
+        magic_ver: mv, has_license: 1, src_files: 30, changed_files: 4,
+        large_artifacts: 2, src_bytes: 90000, max_file_lines: 1200, total_large_mb: 32
+    ))
+    assert(ok_d.allowed == 1 && ok_d.reason_code == jin_abi.SNAP_REASON_OK && ok_d.max_lines_seen == 1200 && ok_d.policy_ver == 1)
+
+    let no_lic = jin_abi.guard_snap(jin_abi.SnapGuardPod64(
+        magic_ver: mv, has_license: 0, src_files: 10, changed_files: 1,
+        large_artifacts: 0, src_bytes: 1000, max_file_lines: 100, total_large_mb: 0
+    ))
+    assert(no_lic.allowed == 0 && no_lic.reason_code == jin_abi.SNAP_REASON_MISSING_LICENSE)
+
+    let mono = jin_abi.guard_snap(jin_abi.SnapGuardPod64(
+        magic_ver: mv, has_license: 1, src_files: 10, changed_files: 1,
+        large_artifacts: 0, src_bytes: 100000, max_file_lines: 2500, total_large_mb: 0
+    ))
+    assert(mono.allowed == 0 && mono.reason_code == jin_abi.SNAP_REASON_MONOLITH_LINES && mono.max_lines_seen == 2500)
+
+    let too_many_art = jin_abi.guard_snap(jin_abi.SnapGuardPod64(
+        magic_ver: mv, has_license: 1, src_files: 10, changed_files: 1,
+        large_artifacts: 9, src_bytes: 10000, max_file_lines: 400, total_large_mb: 20
+    ))
+    assert(too_many_art.allowed == 0 && too_many_art.reason_code == jin_abi.SNAP_REASON_TOO_MANY_LARGE_ARTIFACTS)
+
+    let too_big_mb = jin_abi.guard_snap(jin_abi.SnapGuardPod64(
+        magic_ver: mv, has_license: 1, src_files: 10, changed_files: 1,
+        large_artifacts: 2, src_bytes: 10000, max_file_lines: 400, total_large_mb: 300
+    ))
+    assert(too_big_mb.allowed == 0 && too_big_mb.reason_code == jin_abi.SNAP_REASON_TOTAL_LARGE_MB_EXCEEDED)
+
+    let bad_magic = jin_abi.guard_snap(jin_abi.SnapGuardPod64(
+        magic_ver: 0, has_license: 1, src_files: 1, changed_files: 1,
+        large_artifacts: 0, src_bytes: 100, max_file_lines: 10, total_large_mb: 0
+    ))
+    assert(bad_magic.allowed == 0 && bad_magic.reason_code == jin_abi.SNAP_REASON_BAD_MAGIC)
+
+    // 3. Motor64 (PGA3D rigid motor, 64 B) geometric product & SE(3) Study invariant
+    let m_id = jin_abi.motor_identity()
+    let m_t1 = jin_abi.motor_from_translation(2.0, -4.0, 6.0)
+    let m_t2 = jin_abi.motor_from_translation(3.0, 5.0, -1.0)
+    let m_sum = jin_abi.motor_mul(jin_abi.motor_mul(m_id, m_t1), m_t2)
+    assert(m_sum.s == 1.0 && m_sum.qx == 0.0 && m_sum.qy == 0.0 && m_sum.qz == 0.0)
+    assert(m_sum.dx == 2.5 && m_sum.dy == 0.5 && m_sum.dz == 2.5 && m_sum.dp == 0.0)
+    assert(jin_abi.motor_norm_sq(m_sum) == 1.0)
+    assert(jin_abi.motor_study_residual(m_sum) == 0.0)
+
+    // 4. BallF64 (certified ball arithmetic, 16 B) rounding bound & singularity check
+    let b1 = jin_abi.ball_exact(1.5)
+    let b2 = jin_abi.ball_exact(2.0)
+    let b_add = jin_abi.ball_add(b1, b2)
+    assert(jin_abi.ball_valid(b_add) && b_add.mid == 3.5 && b_add.rad > 0.0 && !jin_abi.ball_contains_zero(b_add))
+    let b_mul = jin_abi.ball_mul(b1, b2)
+    assert(b_mul.mid == 3.0 && b_mul.rad > 0.0)
+    let b_sing = jin_abi.ball_sub(b1, b1)
+    assert(jin_abi.ball_contains_zero(b_sing))
+}

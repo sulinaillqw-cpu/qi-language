@@ -14,6 +14,7 @@
 //! through `CapabilityGateway` without introducing any `unsafe` into Qi's core.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,11 +24,178 @@ use crate::capability::{
     CapabilityHandler, CapabilityUsage,
 };
 use crate::limits::OperationLimits;
+use crate::non_matrix_math::{route_hetero_op, HeteroRouteDecision, MathWorkloadKind};
+use crate::pod::TensorView128;
+
+/// Jin v30.1 `lyi-cabi/1.0` runtime ABI version (`0x0001_0000`).
+pub const JIN_CABI_API_VERSION_V1: i32 = 65_536;
+pub const JIN_STATUS_OK: i32 = 0;
+pub const JIN_STATUS_CAPACITY: i32 = 1;
+pub const JIN_STATUS_OVERFLOW: i32 = 2;
+pub const JIN_STATUS_ENCODING: i32 = 3;
+pub const JIN_STATUS_ARGUMENT: i32 = 4;
+pub const JIN_STATUS_PROVIDER: i32 = 5;
+pub const JIN_STATUS_LENGTH: i32 = 6;
+/// Non-blocking Warm Arena re-entrancy lock status from Jin v30.1 exported DLL/SO libraries.
+pub const JIN_STATUS_BUSY: i32 = 7;
+/// Maximum payload length accepted under `lyi-cabi/1.0` (64 MiB).
+pub const JIN_CABI_MAX_PAYLOAD_BYTES: usize = 67_108_864;
 
 /// Versioned contract identifier for Qi ↔ Jin native kernel exchanges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JinKernelAbiVersion {
     V1 = 1,
+    LyiCabiV1 = 65536,
+}
+
+/// Verified bidirectional library contract descriptor for Jin v30.1 `lyi-cabi/1.0`.
+///
+/// Mirrors `lyi_cabi_api_version_v1() -> 65536` and
+/// `jin_library_contract_v1(out32, 32) -> 0` (32-byte SHA-256 contract digest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JinCabiContractV1 {
+    pub api_version: i32,
+    pub contract_sha256: [u8; 32],
+    pub expected_sha256: Option<[u8; 32]>,
+}
+
+impl JinCabiContractV1 {
+    pub fn new(
+        api_version: i32,
+        contract_sha256: [u8; 32],
+        expected_sha256: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            api_version,
+            contract_sha256,
+            expected_sha256,
+        }
+    }
+
+    /// Strict handshake gate enforced before invoking any exported Jin symbol.
+    pub fn verify(&self) -> Result<(), CapabilityError> {
+        if self.api_version != JIN_CABI_API_VERSION_V1 {
+            return Err(CapabilityError::InvalidPayload {
+                message: format!(
+                    "lyi-cabi/1.0 version mismatch: expected {}, got {}",
+                    JIN_CABI_API_VERSION_V1, self.api_version
+                ),
+            });
+        }
+        if self.contract_sha256.iter().all(|&b| b == 0) {
+            return Err(CapabilityError::InvalidPayload {
+                message: "jin_library_contract_v1 returned all-zero SHA-256 digest".to_owned(),
+            });
+        }
+        if let Some(expected) = self.expected_sha256 {
+            if self.contract_sha256 != expected {
+                return Err(CapabilityError::InvalidPayload {
+                    message: format!(
+                        "jin_library_contract_v1 digest mismatch: expected {}, got {}",
+                        encode_hex(&expected),
+                        encode_hex(&self.contract_sha256)
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn contract_sha256_hex(&self) -> String {
+        encode_hex(&self.contract_sha256)
+    }
+}
+
+/// Bounded cooperative backoff policy for Jin v30.1 `JIN_STATUS_BUSY (7)`.
+///
+/// Never silently drops status `7` and always respects Qi's shared
+/// `CancellationToken` and absolute `deadline` between retry attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JinBusyRetryPolicy {
+    pub max_retries: u32,
+    pub initial_backoff_us: u64,
+    pub max_backoff_us: u64,
+}
+
+impl Default for JinBusyRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 64,
+            initial_backoff_us: 25,
+            max_backoff_us: 2_000,
+        }
+    }
+}
+
+impl JinBusyRetryPolicy {
+    /// Executes a `lyi-cabi/1.0` closure returning `Result<T, i32>` with bounded
+    /// backoff retries strictly for `JIN_STATUS_BUSY (7)`. All other non-zero
+    /// status codes are preserved verbatim in the returned `CapabilityError`.
+    pub fn execute_with_busy_retry<F, T>(
+        &self,
+        limits: &OperationLimits,
+        mut op: F,
+    ) -> Result<(T, u32), CapabilityError>
+    where
+        F: FnMut() -> Result<T, i32>,
+    {
+        let mut attempts: u32 = 0;
+        let mut backoff_us = self.initial_backoff_us.max(1);
+        loop {
+            check_limits(limits)?;
+            match op() {
+                Ok(val) => return Ok((val, attempts)),
+                Err(JIN_STATUS_BUSY) => {
+                    if attempts >= self.max_retries {
+                        return Err(CapabilityError::BudgetExceeded {
+                            resource: "jin.busy_retries".to_owned(),
+                            limit: self.max_retries as usize,
+                            attempted: attempts as usize + 1,
+                        });
+                    }
+                    attempts += 1;
+                    let mut sleep_dur = Duration::from_micros(backoff_us);
+                    if let Some(deadline) = limits.execution.execution.deadline {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(CapabilityError::DeadlineExceeded);
+                        }
+                        let rem = deadline.saturating_duration_since(now);
+                        if sleep_dur > rem {
+                            sleep_dur = rem;
+                        }
+                    }
+                    if sleep_dur.is_zero() {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(sleep_dur);
+                    }
+                    backoff_us = (backoff_us.saturating_mul(2)).min(self.max_backoff_us.max(1));
+                }
+                Err(status) => {
+                    return Err(map_jin_cabi_status(status));
+                }
+            }
+        }
+    }
+}
+
+/// Maps a non-zero `lyi-cabi/1.0` `i32` status code without losing audit fidelity.
+pub fn map_jin_cabi_status(status: i32) -> CapabilityError {
+    let (code, desc) = match status {
+        JIN_STATUS_CAPACITY => ("CABI_CAPACITY", "output buffer capacity insufficient"),
+        JIN_STATUS_OVERFLOW => ("CABI_OVERFLOW", "checked integer overflow in Jin provider"),
+        JIN_STATUS_ENCODING => ("CABI_ENCODING", "invalid UTF-8 encoding rejected by Jin provider"),
+        JIN_STATUS_ARGUMENT => ("CABI_ARGUMENT", "invalid pointer/length/overlap contract argument"),
+        JIN_STATUS_PROVIDER => ("CABI_PROVIDER", "controlled provider error inside Jin boundary"),
+        JIN_STATUS_LENGTH => ("CABI_LENGTH", "payload length exceeded lyi-cabi/1.0 64 MiB cap"),
+        JIN_STATUS_BUSY => ("JIN_STATUS_BUSY", "Jin Warm Arena busy after retry budget exhausted"),
+        _ => ("B_PROVIDER_PROTOCOL", "unregistered or negative lyi-cabi/1.0 status code"),
+    };
+    CapabilityError::HandlerFailed {
+        code: format!("{code}({status})"),
+        message: format!("Jin lyi-cabi/1.0 returned status {status}: {desc}"),
+    }
 }
 
 /// Declarative safety and resource contract for a registered Jin native kernel.
@@ -524,5 +692,232 @@ impl JinBinaryBridge {
         }
         usage.response_bytes = next_resp;
         Ok(out)
+    }
+
+    /// Invokes a Jin v30.1 `JTP-1` zero-JSON tensor kernel by validating the
+    /// 128-byte `TensorView128` descriptor first and framing `[128B View || payload]`
+    /// through the metered SHA-256 record/replay binary bridge.
+    pub fn invoke_jtp1_kernel(
+        &self,
+        kernel_name: &str,
+        view: &TensorView128,
+        payload: &[u8],
+        limits: &OperationLimits,
+        budget: &CapabilityBudget,
+        usage: &mut CapabilityUsage,
+    ) -> Result<Vec<u8>, CapabilityError> {
+        let rc = view.validate(payload.len());
+        if rc != 0 {
+            return Err(CapabilityError::InvalidPayload {
+                message: format!("invalid JTP-1 TensorView128 header (validate code {rc})"),
+            });
+        }
+        if payload.len() > JIN_CABI_MAX_PAYLOAD_BYTES {
+            return Err(CapabilityError::BudgetExceeded {
+                resource: "jin.cabi_max_payload_bytes".to_owned(),
+                limit: JIN_CABI_MAX_PAYLOAD_BYTES,
+                attempted: payload.len(),
+            });
+        }
+        let mut frame = Vec::with_capacity(128 + payload.len());
+        frame.extend_from_slice(&view.to_pod_bytes());
+        frame.extend_from_slice(payload);
+        self.invoke_pod_kernel(kernel_name, &frame, limits, budget, usage)
+    }
+
+    /// Evaluates `route_hetero_op` alongside a `JTP-1` tensor kernel dispatch so
+    /// callers obtain both the verified hardware/math routing decision and the
+    /// metered, replayable Jin kernel output.
+    pub fn invoke_jtp1_routed(
+        &self,
+        kernel_name: &str,
+        workload: MathWorkloadKind,
+        dim: usize,
+        view: &TensorView128,
+        payload: &[u8],
+        limits: &OperationLimits,
+        budget: &CapabilityBudget,
+        usage: &mut CapabilityUsage,
+    ) -> Result<(HeteroRouteDecision, Vec<u8>), CapabilityError> {
+        let route = route_hetero_op(workload, payload.len(), dim);
+        let out = self.invoke_jtp1_kernel(kernel_name, view, payload, limits, budget, usage)?;
+        Ok((route, out))
+    }
+}
+
+#[cfg(test)]
+mod lyi_cabi_v1_tests {
+    use super::*;
+    use crate::pod::{
+        JTP1_DEV_CPU_FLAT, JTP1_DTYPE_PGA3D_MOTOR, JTP1_FLAG_CONTIGUOUS, JTP1_VERSION,
+    };
+    use lyi_vm::CancellationToken;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct EchoJtpKernel {
+        spec: JinKernelSpec,
+    }
+
+    impl JinKernelInvoker for EchoJtpKernel {
+        fn spec(&self) -> &JinKernelSpec {
+            &self.spec
+        }
+
+        fn execute(
+            &self,
+            input: &[u8],
+            _limits: &OperationLimits,
+        ) -> Result<Vec<u8>, CapabilityError> {
+            // Return the 128-byte header + byte count summary
+            let view = TensorView128::from_pod_bytes(&input[..128]).map_err(|e| {
+                CapabilityError::InvalidPayload {
+                    message: e.to_string(),
+                }
+            })?;
+            Ok(view.to_pod_bytes().to_vec())
+        }
+    }
+
+    #[test]
+    fn jin_cabi_contract_v1_verifies_version_and_sha256_digest() {
+        let digest = [0xAB; 32];
+        let ok = JinCabiContractV1::new(JIN_CABI_API_VERSION_V1, digest, Some(digest));
+        assert!(ok.verify().is_ok());
+
+        let bad_ver = JinCabiContractV1::new(1, digest, Some(digest));
+        assert!(matches!(
+            bad_ver.verify(),
+            Err(CapabilityError::InvalidPayload { .. })
+        ));
+
+        let tampered = JinCabiContractV1::new(JIN_CABI_API_VERSION_V1, [0xCD; 32], Some(digest));
+        assert!(matches!(
+            tampered.verify(),
+            Err(CapabilityError::InvalidPayload { .. })
+        ));
+
+        let zero_digest = JinCabiContractV1::new(JIN_CABI_API_VERSION_V1, [0u8; 32], None);
+        assert!(matches!(
+            zero_digest.verify(),
+            Err(CapabilityError::InvalidPayload { .. })
+        ));
+    }
+
+    #[test]
+    fn jin_status_busy_retries_cooperatively_and_honors_cancellation() {
+        let policy = JinBusyRetryPolicy {
+            max_retries: 8,
+            initial_backoff_us: 1,
+            max_backoff_us: 5,
+        };
+        let limits = OperationLimits::default();
+        let hits = AtomicU32::new(0);
+        let (val, retries) = policy
+            .execute_with_busy_retry(&limits, || {
+                let n = hits.fetch_add(1, Ordering::Relaxed);
+                if n < 3 {
+                    Err(JIN_STATUS_BUSY)
+                } else {
+                    Ok(42i64)
+                }
+            })
+            .expect("should succeed after 3 BUSY retries");
+        assert_eq!(val, 42);
+        assert_eq!(retries, 3);
+
+        // Hard protocol failure (status 4) must NOT retry
+        let calls = AtomicU32::new(0);
+        let err = policy.execute_with_busy_retry(&limits, || -> Result<(), i32> {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(JIN_STATUS_ARGUMENT)
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(err, Err(CapabilityError::HandlerFailed { .. })));
+
+        // Cancellation aborts retry loop immediately
+        let token = CancellationToken::default();
+        token.cancel();
+        let mut cancelled_limits = OperationLimits::default();
+        cancelled_limits.execution.execution.cancellation = token;
+        let cancelled = policy.execute_with_busy_retry(&cancelled_limits, || -> Result<(), i32> {
+            Err(JIN_STATUS_BUSY)
+        });
+        assert!(matches!(cancelled, Err(CapabilityError::Cancelled)));
+    }
+
+    #[test]
+    fn jtp1_binary_bridge_validates_records_and_replays_offline() {
+        let mut rec = JinBinaryBridge::new_recording();
+        rec.register(EchoJtpKernel {
+            spec: JinKernelSpec {
+                name: "pga3d_step".to_owned(),
+                description: "Jin v30.1 PGA3D Motor step".to_owned(),
+                abi_version: JinKernelAbiVersion::LyiCabiV1,
+                max_input_bytes: 4096,
+                max_output_bytes: 256,
+                deterministic: true,
+                supports_cancellation: true,
+            },
+        });
+        let view = TensorView128 {
+            magic_ver_flags: TensorView128::pack_magic_ver_flags(
+                JTP1_VERSION,
+                JTP1_FLAG_CONTIGUOUS,
+            ),
+            dtype_ndim_dev: TensorView128::pack_dtype_ndim_dev(
+                JTP1_DTYPE_PGA3D_MOTOR,
+                1,
+                JTP1_DEV_CPU_FLAT,
+                6,
+                0,
+            ),
+            data_ref: 0,
+            byte_len: 64,
+            shape_0: 1,
+            shape_1: 1,
+            shape_2: 1,
+            shape_3: 1,
+            stride_0: 64,
+            stride_1: 0,
+            stride_2: 0,
+            stride_3: 0,
+            scale_ref: 0,
+            aux_ref: 0,
+            epoch_gen: 1,
+            meta_hash: 1,
+        };
+        let payload = [0u8; 64];
+        let limits = OperationLimits::default();
+        let budget = CapabilityBudget::default();
+        let mut usage = CapabilityUsage::default();
+        let (route, out) = rec
+            .invoke_jtp1_routed(
+                "pga3d_step",
+                MathWorkloadKind::LowD3DSpatialSearch,
+                3,
+                &view,
+                &payload,
+                &limits,
+                &budget,
+                &mut usage,
+            )
+            .expect("live JTP-1 dispatch");
+        assert_eq!(out, view.to_pod_bytes().to_vec());
+        assert_eq!(route, HeteroRouteDecision::CpuSpatialMultipole3D);
+
+        // Offline deterministic replay (zero registered kernels needed)
+        let replay = JinBinaryBridge::from_transcript(rec.snapshot_transcript());
+        let mut replay_usage = CapabilityUsage::default();
+        let replayed = replay
+            .invoke_jtp1_kernel("pga3d_step", &view, &payload, &limits, &budget, &mut replay_usage)
+            .expect("offline JTP-1 replay");
+        assert_eq!(replayed, out);
+        assert_eq!(replay_usage.replayed_calls, 1);
+
+        // Corrupt JTP-1 magic rejected before kernel call
+        let mut bad_view = view;
+        bad_view.magic_ver_flags = 0;
+        let bad = rec.invoke_jtp1_kernel("pga3d_step", &bad_view, &payload, &limits, &budget, &mut usage);
+        assert!(matches!(bad, Err(CapabilityError::InvalidPayload { .. })));
     }
 }

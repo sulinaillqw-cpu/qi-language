@@ -966,6 +966,7 @@ fn incomplete_context(
         matches!(
             token.kind,
             lexer::TokenKind::KwFun
+                | lexer::TokenKind::KwConst
                 | lexer::TokenKind::KwStruct
                 | lexer::TokenKind::KwEnum
                 | lexer::TokenKind::KwInterface
@@ -2309,6 +2310,7 @@ fn compute_semantic_tokens(text: &str) -> Vec<u32> {
         let next = tokens.get(idx + 1).map(|n| &n.kind);
         let token_type: Option<u32> = match &tok.kind {
             TokenKind::KwFun
+            | TokenKind::KwConst
             | TokenKind::KwModule
             | TokenKind::KwImport
             | TokenKind::KwStruct

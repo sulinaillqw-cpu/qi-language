@@ -201,6 +201,19 @@ fun main() {}
     fnPod.invokePod(inBuf, outBuf, { maxInstructions: 100_000, timeoutMs: 1000 });
     assert.equal(outBuf.readBigInt64LE(0), 42n);
 
+    // Zero-JSON Batch Frame fast path (`invokeFrameBatch` / `invokePodBatch`)
+    const batchN = 512;
+    const batchIn = Buffer.alloc(batchN * 16);
+    for (let i = 0; i < batchN; i++) {
+      batchIn.writeBigInt64LE(BigInt(i * 3), i * 16);
+      batchIn.writeBigInt64LE(BigInt(i + 7), i * 16 + 8);
+    }
+    const batchOut = Buffer.alloc(batchN * 8);
+    fnPod.invokeFrameBatch(batchN, batchIn, batchOut, { maxInstructions: 100_000, timeoutMs: 2000 });
+    for (let i = 0; i < batchN; i++) {
+      assert.equal(batchOut.readBigInt64LE(i * 8), BigInt(i * 4 + 7));
+    }
+
     const fnBin = bp.bind("check_bin");
     const deny = fnBin.invokeBin(["sql", '{"q":"DROP TABLE x"}', true], { maxInstructions: 100_000, timeoutMs: 1000 });
     assert.deepEqual(deny, { allow: false, tag: "DENY:sql" });

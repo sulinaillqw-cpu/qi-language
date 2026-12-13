@@ -166,6 +166,14 @@ fun main() {}
         pod_out = fn_pod.invoke_pod(_struct.pack("<qq", 19, 23), 8, max_instructions=100_000, timeout_ms=1000)
         assert _struct.unpack("<q", pod_out)[0] == 42
 
+        # Zero-JSON Batch Frame fast path (`invoke_frame_batch` / `invoke_pod_batch`)
+        batch_n = 512
+        batch_in = b"".join(_struct.pack("<qq", i * 3, i + 7) for i in range(batch_n))
+        batch_out = fn_pod.invoke_frame_batch(batch_n, batch_in, batch_n * 8, max_instructions=100_000, timeout_ms=2000)
+        vals = _struct.unpack(f"<{batch_n}q", batch_out)
+        for i in range(batch_n):
+            assert vals[i] == i * 4 + 7
+
         fn_bin = p_bin.bind("check_bin")
         res_deny = fn_bin.invoke_bin(["sql", '{"q":"DROP TABLE x"}', True], max_instructions=100_000, timeout_ms=1000)
         assert res_deny == {"allow": False, "tag": "DENY:sql"}

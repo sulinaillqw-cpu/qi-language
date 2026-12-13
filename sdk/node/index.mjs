@@ -153,6 +153,9 @@ export class BoundFunction {
     }
     return { inBytes: buf.readUInt32LE(4), outBytes: buf.readUInt32LE(8) };
   }
+  frameLayout() {
+    return this.podLayout();
+  }
   invokePod(inBuf, outBuf, options = {}) {
     if (this._handle <= 0n) {
       throw new QiRuntimeError({ stage: "pod", code: "ClosedHandle", message: "function handle is closed" });
@@ -165,6 +168,22 @@ export class BoundFunction {
       throw new QiInvocationError({ ok: false, status: rc, stage: "pod", code: `QI_POD_${rc}`, message: `invokePod failed with status ${rc}` });
     }
     return outBuf;
+  }
+  invokeFrameBatch(count, inBuf, outBuf, options = {}) {
+    if (this._handle <= 0n) {
+      throw new QiRuntimeError({ stage: "pod", code: "ClosedHandle", message: "function handle is closed" });
+    }
+    const maxIns = BigInt(options.maxInstructions ?? 0);
+    const timeoutMs = BigInt(options.timeoutMs ?? 0);
+    const cancelH = options.cancelToken ? options.cancelToken.handle : 0n;
+    const rc = this._addon.invokeFrameBatch(this._handle, count >>> 0, inBuf, outBuf, maxIns, timeoutMs, cancelH);
+    if (rc !== 0) {
+      throw new QiInvocationError({ ok: false, status: rc, stage: "pod", code: `QI_POD_${rc}`, message: `invokeFrameBatch failed with status ${rc}` });
+    }
+    return outBuf;
+  }
+  invokePodBatch(count, inBuf, outBuf, options = {}) {
+    return this.invokeFrameBatch(count, inBuf, outBuf, options);
   }
   invokeBin(args = [], options = {}) {
     if (this._handle <= 0n) {

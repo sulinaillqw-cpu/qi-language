@@ -246,7 +246,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
 
     if structs.is_empty() && functions.is_empty() {
         return Err(CliError::InvalidProject(format!(
-            "no `@repr(c)` structs or POD-compatible functions found in `{}`",
+            "no `@layout(c)` / `@repr(c)` structs or Frame/POD-compatible functions found in `{}`",
             file_path.display()
         )));
     }

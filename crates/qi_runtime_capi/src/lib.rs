@@ -27,6 +27,10 @@ use qi_host_sdk::{
     },
     jin_bridge::{BinaryTranscript, BinaryTranscriptEntry},
     node_vault::{NodeVaultConfig, QiNodeVault},
+    non_matrix_math::{
+        route_hetero_op, ButterflyOrthogonal, HadamardBitPlaneVault, HeteroRouteDecision,
+        MathWorkloadKind, SparseSemiringGraph, SpatialMultipole3D, SplitBf16Codec,
+    },
     schema_json::describe_type,
     services::ServiceLimits,
     BoundFunction, CancellationToken, HostError, HostErrorKind, OperationLimits, Program,
@@ -46,6 +50,7 @@ use sha2::{Digest, Sha256};
 
 const ABI_VERSION: u32 = 1;
 const MAX_REQUEST_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_NAME_BYTES: usize = 4096;
 
@@ -366,6 +371,10 @@ struct RuntimeState {
     aot_modules: HandleTable<LoadedAotModule>,
     transcripts: HandleTable<TranscriptSession>,
     vaults: HandleTable<QiNodeVault>,
+    math_butterfly: HandleTable<ButterflyOrthogonal>,
+    math_bitplane_vaults: HandleTable<RwLock<HadamardBitPlaneVault>>,
+    math_spatial3d: HandleTable<SpatialMultipole3D>,
+    math_graphs: HandleTable<RwLock<SparseSemiringGraph>>,
 }
 
 static STATE: OnceLock<RuntimeState> = OnceLock::new();
@@ -1103,6 +1112,10 @@ pub mod api {
             + st.aot_modules.live_count()
             + st.transcripts.live_count()
             + st.vaults.live_count()
+            + st.math_butterfly.live_count()
+            + st.math_bitplane_vaults.live_count()
+            + st.math_spatial3d.live_count()
+            + st.math_graphs.live_count()
     }
 
     fn map_host_error_to_pod_status(err: &HostError) -> i32 {
@@ -1172,6 +1185,30 @@ pub mod api {
                 .map_err(|e| map_host_error_to_pod_status(&e))
         })
         .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+        res
+    }
+
+    /// Executes `count` packed fixed-layout binary frames in one zero-JSON batch.
+    /// Returns `Ok((count, total_bytes_written))` or `Err((frames_executed, pod_status))`.
+    pub fn invoke_frame_batch(
+        fn_handle: i64,
+        count: usize,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        max_instructions: u64,
+        timeout_ms: u64,
+        cancel_handle: i64,
+    ) -> Result<(usize, usize), (usize, i32)> {
+        let limits =
+            build_pod_limits(max_instructions, timeout_ms, cancel_handle).map_err(|c| (0, c))?;
+        let res = with_cached_handle(&state().functions, &TLS_FUNCTIONS, fn_handle, |entry| {
+            entry
+                .program
+                .invoke_frame_batch(&entry.bound, count, in_bytes, out_buf, &limits)
+                .map(|written| (count, written))
+                .map_err(|(done, e)| (done, map_host_error_to_pod_status(&e)))
+        })
+        .map_err(|_| (0, QI_POD_ERR_INVALID_HANDLE))?;
         res
     }
 
@@ -2090,6 +2127,605 @@ pub unsafe extern "C" fn qi_runtime_invoke_pod(
     .unwrap_or(QI_POD_ERR_RUNTIME)
 }
 
+/// Zero-JSON fixed-layout binary batch execution (`Frame` / `POD` batch fast path).
+///
+/// Executes `count` contiguous packed input frames (`in_len == count * in_frame_bytes`)
+/// and writes `count` contiguous output frames (`out_cap >= count * out_frame_bytes`)
+/// in a single C ABI crossing, eliminating per-call FFI/ctypes/N-API overhead.
+///
+/// # Safety
+/// `in_ptr` must be valid for `in_len` bytes (or null when `in_len == 0`).
+/// `out_ptr` must be writable for `out_cap` bytes (or null when `out_cap == 0`).
+/// `out_frames_executed` and `out_bytes_written` may be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_invoke_frame_batch(
+    fn_handle: i64,
+    count: usize,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_frames_executed: *mut usize,
+    out_bytes_written: *mut usize,
+    max_instructions: u64,
+    timeout_ms: u64,
+    cancel_handle: i64,
+) -> i32 {
+    if !out_frames_executed.is_null() {
+        *out_frames_executed = 0;
+    }
+    if !out_bytes_written.is_null() {
+        *out_bytes_written = 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(in_slice) = read_slice(in_ptr, in_len, MAX_BATCH_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        if out_cap > MAX_BATCH_BYTES || (out_cap > 0 && out_ptr.is_null()) {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let out_slice = if out_cap == 0 {
+            &mut [][..]
+        } else {
+            slice::from_raw_parts_mut(out_ptr, out_cap)
+        };
+        match api::invoke_frame_batch(
+            fn_handle,
+            count,
+            in_slice,
+            out_slice,
+            max_instructions,
+            timeout_ms,
+            cancel_handle,
+        ) {
+            Ok((executed, written)) => {
+                if !out_frames_executed.is_null() {
+                    *out_frames_executed = executed;
+                }
+                if !out_bytes_written.is_null() {
+                    *out_bytes_written = written;
+                }
+                QI_POD_OK
+            }
+            Err((executed, code)) => {
+                if !out_frames_executed.is_null() {
+                    *out_frames_executed = executed;
+                }
+                code
+            }
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Backward-compatible alias for [`qi_runtime_invoke_frame_batch`].
+///
+/// # Safety
+/// Same safety invariants as [`qi_runtime_invoke_frame_batch`].
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_invoke_pod_batch(
+    fn_handle: i64,
+    count: usize,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_frames_executed: *mut usize,
+    out_bytes_written: *mut usize,
+    max_instructions: u64,
+    timeout_ms: u64,
+    cancel_handle: i64,
+) -> i32 {
+    qi_runtime_invoke_frame_batch(
+        fn_handle,
+        count,
+        in_ptr,
+        in_len,
+        out_ptr,
+        out_cap,
+        out_frames_executed,
+        out_bytes_written,
+        max_instructions,
+        timeout_ms,
+        cancel_handle,
+    )
+}
+
+/* ---------- Verified Non-Matrix Math Engine C ABI (`qi_runtime_math_*`) ---------- */
+
+/// Routes a math workload using empirical PCIe Gen4 x8 + Zen 5 crossover thresholds.
+/// Returns `0..=7` matching `QI_MATH_ROUTE_*`, or `-1` on unknown `workload_kind`.
+#[no_mangle]
+pub extern "C" fn qi_runtime_math_route_hetero_op(
+    workload_kind: u32,
+    payload_bytes: usize,
+    dim: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let kind = match workload_kind {
+            0 => MathWorkloadKind::NonlinearFloatOrExactSolver,
+            1 => MathWorkloadKind::ExactSecurityOrSymbolic,
+            2 => MathWorkloadKind::ControlPodOrTelemetry,
+            3 => MathWorkloadKind::CpuResidentOrthogonalBridge,
+            4 => MathWorkloadKind::GpuResidentDenseBatch,
+            5 => MathWorkloadKind::HighDParticleVault,
+            6 => MathWorkloadKind::LowD3DSpatialSearch,
+            7 => MathWorkloadKind::SparseTaintOrCausalGraph,
+            _ => return -1,
+        };
+        match route_hetero_op(kind, payload_bytes, dim) {
+            HeteroRouteDecision::KeepGpuExactFloatOrSplitBf16 => 0,
+            HeteroRouteDecision::KeepCpuExactDeterministic => 1,
+            HeteroRouteDecision::CpuPinnedAsyncPod => 2,
+            HeteroRouteDecision::CpuButterflyFwht => 3,
+            HeteroRouteDecision::CpuSmallDenseOrGivens => 4,
+            HeteroRouteDecision::CpuHadamardBitPlanePlusExactRerank => 5,
+            HeteroRouteDecision::CpuSpatialMultipole3D => 6,
+            HeteroRouteDecision::CpuSparseSemiringGraph => 7,
+        }
+    }))
+    .unwrap_or(-1)
+}
+
+/// Bit-exact `0-ULP` FP32 -> `(BF16_hi, u16_lo)` Split-BF16 pack.
+///
+/// # Safety
+/// All three pointers must be valid for `count` elements (or null when `count == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_math_split_bf16_pack(
+    src_f32: *const f32,
+    count: usize,
+    out_hi_bf16: *mut u16,
+    out_lo_u16: *mut u16,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if count == 0 {
+            return QI_POD_OK;
+        }
+        if count > MAX_BATCH_BYTES / 4
+            || src_f32.is_null()
+            || out_hi_bf16.is_null()
+            || out_lo_u16.is_null()
+        {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let src = slice::from_raw_parts(src_f32, count);
+        let hi = slice::from_raw_parts_mut(out_hi_bf16, count);
+        let lo = slice::from_raw_parts_mut(out_lo_u16, count);
+        SplitBf16Codec::pack_slice(src, hi, lo);
+        QI_POD_OK
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Bit-exact `0-ULP` `(BF16_hi, u16_lo)` -> FP32 Split-BF16 unpack.
+///
+/// # Safety
+/// All three pointers must be valid for `count` elements (or null when `count == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_math_split_bf16_unpack(
+    hi_bf16: *const u16,
+    lo_u16: *const u16,
+    count: usize,
+    out_f32: *mut f32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if count == 0 {
+            return QI_POD_OK;
+        }
+        if count > MAX_BATCH_BYTES / 4
+            || hi_bf16.is_null()
+            || lo_u16.is_null()
+            || out_f32.is_null()
+        {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let hi = slice::from_raw_parts(hi_bf16, count);
+        let lo = slice::from_raw_parts(lo_u16, count);
+        let out = slice::from_raw_parts_mut(out_f32, count);
+        SplitBf16Codec::unpack_slice(hi, lo, out);
+        QI_POD_OK
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Creates a deterministic `O(d log d)` `ButterflyOrthogonal` operator handle (0 on error).
+#[no_mangle]
+pub extern "C" fn qi_runtime_math_butterfly_create(dim: usize, seed: u64) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if dim > 1_048_576 {
+            return 0;
+        }
+        let Ok(op) = ButterflyOrthogonal::from_seed(dim, seed) else {
+            return 0;
+        };
+        state().math_butterfly.insert(Arc::new(op)).unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+/// Applies `ButterflyOrthogonal` forward (`inverse == 0`) or exact analytical inverse (`inverse != 0`).
+///
+/// # Safety
+/// `in_f32` and `out_f32` must be valid for `len` floats (`len == op.dim()`).
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_math_butterfly_apply(
+    handle: i64,
+    in_f32: *const f32,
+    out_f32: *mut f32,
+    len: usize,
+    inverse: i32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if in_f32.is_null() || out_f32.is_null() || len == 0 {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let Ok(op) = state().math_butterfly.get(handle) else {
+            return QI_POD_ERR_INVALID_HANDLE;
+        };
+        if len != op.dim() {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let inp = slice::from_raw_parts(in_f32, len);
+        let out = slice::from_raw_parts_mut(out_f32, len);
+        if inverse != 0 {
+            op.apply_inverse(inp, out);
+        } else {
+            op.apply(inp, out);
+        }
+        QI_POD_OK
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Frees a `ButterflyOrthogonal` handle. Returns 0 on success.
+#[no_mangle]
+pub extern "C" fn qi_runtime_math_butterfly_free(handle: i64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state().math_butterfly.remove(handle).is_ok() {
+            QI_POD_OK
+        } else {
+            QI_POD_ERR_INVALID_HANDLE
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Creates a `HadamardBitPlaneVault` (FWHT + 2-bit bit-plane + exact FP32 Top-K rerank) handle.
+#[no_mangle]
+pub extern "C" fn qi_runtime_math_vault_create(dim: usize, capacity: usize, seed: u64) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if dim > 65_536 || capacity > 4_000_000 {
+            return 0;
+        }
+        let Ok(v) = HadamardBitPlaneVault::with_capacity(dim, capacity, seed) else {
+            return 0;
+        };
+        state()
+            .math_bitplane_vaults
+            .insert(Arc::new(RwLock::new(v)))
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+/// Appends `num_vecs` contiguous `f32` vectors (`num_vecs * dim` floats) into a `HadamardBitPlaneVault`.
+///
+/// # Safety
+/// `flat_vecs` must be valid for `num_vecs * dim` floats (or null when `num_vecs == 0`).
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_math_vault_extend_f32(
+    handle: i64,
+    flat_vecs: *const f32,
+    num_vecs: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if num_vecs == 0 {
+            return QI_POD_OK;
+        }
+        if flat_vecs.is_null() {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let Ok(lock) = state().math_bitplane_vaults.get(handle) else {
+            return QI_POD_ERR_INVALID_HANDLE;
+        };
+        let mut vault = write_lock(&lock);
+        let Some(total_floats) = num_vecs.checked_mul(vault.dim()) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        if total_floats > MAX_BATCH_BYTES * 4 {
+            return QI_POD_ERR_LIMIT_EXCEEDED;
+        }
+        let data = slice::from_raw_parts(flat_vecs, total_floats);
+        vault.extend_flat(data);
+        QI_POD_OK
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Runs 2-bit bit-plane coarse filter + exact FP32 Top-K rerank on a `HadamardBitPlaneVault`.
+///
+/// # Safety
+/// `query_f32` must hold `query_len` floats (`== dim`); `out_ids` and `out_scores` must hold `top_k` elements.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_math_vault_search_top_k(
+    handle: i64,
+    query_f32: *const f32,
+    query_len: usize,
+    top_k: usize,
+    shortlist: usize,
+    out_ids: *mut u32,
+    out_scores: *mut f32,
+    out_count: *mut usize,
+) -> i32 {
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if query_f32.is_null() || query_len == 0 {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        if top_k > 0 && (out_ids.is_null() || out_scores.is_null()) {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let Ok(lock) = state().math_bitplane_vaults.get(handle) else {
+            return QI_POD_ERR_INVALID_HANDLE;
+        };
+        let vault = read_lock(&lock);
+        if query_len != vault.dim() {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let q = slice::from_raw_parts(query_f32, query_len);
+        let hits = vault.search_top_k(q, top_k, shortlist.max(top_k));
+        let n = hits.len().min(top_k);
+        if n > 0 {
+            let ids = slice::from_raw_parts_mut(out_ids, n);
+            let scores = slice::from_raw_parts_mut(out_scores, n);
+            for (i, &(id, sc)) in hits.iter().take(n).enumerate() {
+                ids[i] = id as u32;
+                scores[i] = sc;
+            }
+        }
+        if !out_count.is_null() {
+            *out_count = n;
+        }
+        QI_POD_OK
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Frees a `HadamardBitPlaneVault` handle. Returns 0 on success.
+#[no_mangle]
+pub extern "C" fn qi_runtime_math_vault_free(handle: i64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state().math_bitplane_vaults.remove(handle).is_ok() {
+            QI_POD_OK
+        } else {
+            QI_POD_ERR_INVALID_HANDLE
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Creates a strictly-3D exact `SpatialMultipole3D` handle from `num_points` packed `[x, y, z]` floats.
+/// If `cluster_ids` is null, builds a deterministic uniform 3D spatial grid automatically.
+///
+/// # Safety
+/// `xyz_flat` must hold `num_points * 3` floats; `cluster_ids` may be null or hold `num_points` `u32`s.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_math_spatial3d_create(
+    xyz_flat: *const f32,
+    cluster_ids: *const u32,
+    num_points: usize,
+    num_clusters: usize,
+) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if num_points == 0 || num_points > 4_000_000 || xyz_flat.is_null() {
+            return 0;
+        }
+        let flat = slice::from_raw_parts(xyz_flat, num_points * 3);
+        let mut pts = Vec::with_capacity(num_points);
+        let mut min_p = [f32::INFINITY; 3];
+        let mut max_p = [f32::NEG_INFINITY; 3];
+        for i in 0..num_points {
+            let p = [flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2]];
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                return 0;
+            }
+            for k in 0..3 {
+                if p[k] < min_p[k] {
+                    min_p[k] = p[k];
+                }
+                if p[k] > max_p[k] {
+                    max_p[k] = p[k];
+                }
+            }
+            pts.push(p);
+        }
+        let (cids, n_clusters) = if !cluster_ids.is_null() {
+            if num_clusters == 0 || num_clusters > 65_536 {
+                return 0;
+            }
+            let raw = slice::from_raw_parts(cluster_ids, num_points);
+            (raw.iter().map(|&c| c as usize).collect::<Vec<_>>(), num_clusters)
+        } else {
+            let side = ((num_clusters.max(1) as f64).cbrt().round() as usize).clamp(1, 32);
+            let total_c = side * side * side;
+            let span = [
+                (max_p[0] - min_p[0]).max(1e-6),
+                (max_p[1] - min_p[1]).max(1e-6),
+                (max_p[2] - min_p[2]).max(1e-6),
+            ];
+            let mut auto_ids = Vec::with_capacity(num_points);
+            for &p in &pts {
+                let gx = (((p[0] - min_p[0]) / span[0]) * (side as f32))
+                    .floor()
+                    .clamp(0.0, (side - 1) as f32) as usize;
+                let gy = (((p[1] - min_p[1]) / span[1]) * (side as f32))
+                    .floor()
+                    .clamp(0.0, (side - 1) as f32) as usize;
+                let gz = (((p[2] - min_p[2]) / span[2]) * (side as f32))
+                    .floor()
+                    .clamp(0.0, (side - 1) as f32) as usize;
+                auto_ids.push((gx * side + gy) * side + gz);
+            }
+            (auto_ids, total_c)
+        };
+        let Ok(index) = SpatialMultipole3D::build(pts, &cids, n_clusters) else {
+            return 0;
+        };
+        state().math_spatial3d.insert(Arc::new(index)).unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+/// Queries exact nearest `top_k` neighbors in a `SpatialMultipole3D` index.
+///
+/// # Safety
+/// `out_ids` and `out_dist_sq` must hold `top_k` elements; `out_count` and `out_evaluated` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_math_spatial3d_query(
+    handle: i64,
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    top_k: usize,
+    out_ids: *mut u32,
+    out_dist_sq: *mut f32,
+    out_count: *mut usize,
+    out_evaluated: *mut usize,
+) -> i32 {
+    if !out_count.is_null() {
+        *out_count = 0;
+    }
+    if !out_evaluated.is_null() {
+        *out_evaluated = 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if !qx.is_finite() || !qy.is_finite() || !qz.is_finite() {
+            return QI_POD_ERR_INVALID_VALUE;
+        }
+        if top_k > 0 && (out_ids.is_null() || out_dist_sq.is_null()) {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let Ok(index) = state().math_spatial3d.get(handle) else {
+            return QI_POD_ERR_INVALID_HANDLE;
+        };
+        let (hits, evaluated) = index.query_nearest([qx, qy, qz], top_k);
+        let n = hits.len().min(top_k);
+        if n > 0 {
+            let ids = slice::from_raw_parts_mut(out_ids, n);
+            let dists = slice::from_raw_parts_mut(out_dist_sq, n);
+            for (i, &(id, d2)) in hits.iter().take(n).enumerate() {
+                ids[i] = id as u32;
+                dists[i] = d2;
+            }
+        }
+        if !out_count.is_null() {
+            *out_count = n;
+        }
+        if !out_evaluated.is_null() {
+            *out_evaluated = evaluated;
+        }
+        QI_POD_OK
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Frees a `SpatialMultipole3D` handle. Returns 0 on success.
+#[no_mangle]
+pub extern "C" fn qi_runtime_math_spatial3d_free(handle: i64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state().math_spatial3d.remove(handle).is_ok() {
+            QI_POD_OK
+        } else {
+            QI_POD_ERR_INVALID_HANDLE
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Creates a `SparseSemiringGraph` handle for `num_nodes` nodes (`1..=1_000_000`).
+#[no_mangle]
+pub extern "C" fn qi_runtime_math_graph_create(num_nodes: usize) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if num_nodes == 0 || num_nodes > 1_000_000 {
+            return 0;
+        }
+        state()
+            .math_graphs
+            .insert(Arc::new(RwLock::new(SparseSemiringGraph::new(num_nodes))))
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+/// Adds a directed non-negative edge `(src -> dst, weight)` to a `SparseSemiringGraph`.
+#[no_mangle]
+pub extern "C" fn qi_runtime_math_graph_add_edge(
+    handle: i64,
+    src: usize,
+    dst: usize,
+    weight: i32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(lock) = state().math_graphs.get(handle) else {
+            return QI_POD_ERR_INVALID_HANDLE;
+        };
+        let mut g = write_lock(&lock);
+        match g.add_edge(src, dst, weight) {
+            Ok(()) => QI_POD_OK,
+            Err(_) => QI_POD_ERR_INVALID_VALUE,
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Computes exact Tropical `(min, +)` shortest causal paths from `src` into `out_dist[0..num_nodes]`.
+///
+/// # Safety
+/// `out_dist` must be writable for at least `num_nodes` `i32` entries (`out_len >= num_nodes`).
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_math_graph_tropical_shortest(
+    handle: i64,
+    src: usize,
+    out_dist: *mut i32,
+    out_len: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_dist.is_null() {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let Ok(lock) = state().math_graphs.get(handle) else {
+            return QI_POD_ERR_INVALID_HANDLE;
+        };
+        let g = read_lock(&lock);
+        if out_len < g.num_nodes() {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let Ok(dist) = g.tropical_shortest_paths(src) else {
+            return QI_POD_ERR_INVALID_VALUE;
+        };
+        let out = slice::from_raw_parts_mut(out_dist, dist.len());
+        out.copy_from_slice(&dist);
+        QI_POD_OK
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Frees a `SparseSemiringGraph` handle. Returns 0 on success.
+#[no_mangle]
+pub extern "C" fn qi_runtime_math_graph_free(handle: i64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state().math_graphs.remove(handle).is_ok() {
+            QI_POD_OK
+        } else {
+            QI_POD_ERR_INVALID_HANDLE
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
 /// # Safety
 /// Pointer parameters must be valid for their declared byte lengths.
 #[no_mangle]
@@ -2150,6 +2786,7 @@ pub unsafe extern "C" fn qi_runtime_registry_invoke_pod(
     }))
     .unwrap_or(QI_POD_ERR_RUNTIME)
 }
+
 
 /// # Safety
 /// `args_bin_ptr` must be valid for `args_bin_len` bytes.
@@ -2741,6 +3378,7 @@ pub unsafe extern "C" fn qi_runtime_invoke_qiaot_pod(
     .unwrap_or(QI_POD_ERR_RUNTIME)
 }
 
+
 #[no_mangle]
 pub extern "C" fn qi_runtime_aot_free(aot_handle: i64) -> i32 {
     catch_unwind(AssertUnwindSafe(|| api::aot_free(aot_handle))).unwrap_or(-1)
@@ -2915,6 +3553,7 @@ pub unsafe extern "C" fn qi_runtime_transcript_replay_pod(
     .unwrap_or(QI_POD_ERR_RUNTIME)
 }
 
+
 #[no_mangle]
 pub extern "C" fn qi_runtime_transcript_free(transcript_handle: i64) -> i32 {
     catch_unwind(AssertUnwindSafe(|| api::transcript_free(transcript_handle))).unwrap_or(-1)
@@ -3018,6 +3657,7 @@ pub unsafe extern "C" fn qi_runtime_vault_invoke_pod(
     }))
     .unwrap_or(QI_POD_ERR_RUNTIME)
 }
+
 
 #[no_mangle]
 pub extern "C" fn qi_runtime_vault_metrics(vault_handle: i64) -> QiByteBuffer {
@@ -4211,5 +4851,473 @@ fun main() {}
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn c_abi_jin_v301_jtp1_tensor_view_128_and_snap_guard_64_to_32_zero_leak() {
+        use qi_host_sdk::{
+            SnapGuardDecision32, SnapGuardPod64, TensorView128, JTP1_DEV_CPU_FLAT,
+            JTP1_DTYPE_BF16, JTP1_FLAG_CONTIGUOUS, JTP1_FLAG_READONLY, JTP1_MAGIC, JTP1_VERSION,
+            SNAP_REASON_BAD_MAGIC, SNAP_REASON_MISSING_LICENSE, SNAP_REASON_MONOLITH_LINES,
+            SNAP_REASON_OK, SNAP_REASON_TOO_MANY_LARGE_ARTIFACTS,
+            SNAP_REASON_TOTAL_LARGE_MB_EXCEEDED,
+        };
+
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let base_handles = qi_runtime_live_handle_count();
+
+        // Part 1: Standalone `policies/packs/jin_snap_guard.qi` with `include_std: "none"`
+        // (exact protocol used by `jin snap --guard-qi-dll`).
+        let snap_src = include_str!("../../../policies/packs/jin_snap_guard.qi");
+        let compile_snap = json!({
+            "name": "snap_guard.qi",
+            "include_std": "none",
+            "source": snap_src
+        })
+        .to_string();
+
+        unsafe {
+            let mut snap_prog = 0i64;
+            let comp_res = take_json(qi_runtime_compile(
+                compile_snap.as_ptr(),
+                compile_snap.len(),
+                &mut snap_prog,
+            ));
+            assert_eq!(comp_res["ok"], true, "{comp_res}");
+            assert!(snap_prog > 0);
+
+            let mut snap_fn = 0i64;
+            let bind_res = take_json(qi_runtime_bind_function(
+                snap_prog,
+                b"guard_snap".as_ptr(),
+                10,
+                ptr::null(),
+                0,
+                &mut snap_fn,
+            ));
+            assert_eq!(bind_res["ok"], true, "{bind_res}");
+            assert!(snap_fn > 0);
+
+            let mut in_sz = 0usize;
+            let mut out_sz = 0usize;
+            assert_eq!(
+                qi_runtime_function_pod_layout(snap_fn, &mut in_sz, &mut out_sz),
+                QI_POD_OK
+            );
+            assert_eq!(in_sz, 64);
+            assert_eq!(out_sz, 32);
+
+            let cases = [
+                (SnapGuardPod64::pack_magic_ver(1), 1, 800, 1, 16, 1, SNAP_REASON_OK),
+                (SnapGuardPod64::pack_magic_ver(1), 0, 100, 0, 0, 0, SNAP_REASON_MISSING_LICENSE),
+                (SnapGuardPod64::pack_magic_ver(1), 1, 2001, 0, 0, 0, SNAP_REASON_MONOLITH_LINES),
+                (SnapGuardPod64::pack_magic_ver(1), 1, 200, 9, 10, 0, SNAP_REASON_TOO_MANY_LARGE_ARTIFACTS),
+                (SnapGuardPod64::pack_magic_ver(1), 1, 200, 2, 257, 0, SNAP_REASON_TOTAL_LARGE_MB_EXCEEDED),
+                (0xDEADBEEF, 1, 10, 0, 0, 0, SNAP_REASON_BAD_MAGIC),
+            ];
+            for (mv, lic, lines, arts, mb, exp_allow, exp_reason) in cases {
+                let in_pod = SnapGuardPod64 {
+                    magic_ver: mv,
+                    has_license: lic,
+                    src_files: 25,
+                    changed_files: 4,
+                    large_artifacts: arts,
+                    src_bytes: 65_536,
+                    max_file_lines: lines,
+                    total_large_mb: mb,
+                };
+                let in_bytes = in_pod.to_pod_bytes();
+                let mut out_bytes = [0u8; 32];
+                let mut written = 0usize;
+                let rc = qi_runtime_invoke_pod(
+                    snap_fn,
+                    in_bytes.as_ptr(),
+                    in_bytes.len(),
+                    out_bytes.as_mut_ptr(),
+                    out_bytes.len(),
+                    &mut written,
+                    100_000,
+                    5_000,
+                    0,
+                );
+                assert_eq!(rc, QI_POD_OK);
+                assert_eq!(written, 32);
+                let dec = SnapGuardDecision32::from_pod_bytes(&out_bytes).unwrap();
+                assert_eq!(dec.allowed, exp_allow);
+                assert_eq!(dec.reason_code, exp_reason);
+                assert_eq!(dec.max_lines_seen, lines);
+                assert_eq!(dec.policy_ver, 1);
+            }
+            assert_eq!(qi_runtime_function_free(snap_fn), 0);
+            assert_eq!(qi_runtime_program_free(snap_prog), 0);
+
+            // Part 2: `qi_std.jin_abi` JTP-1 TensorView128 (128B -> 128B) over C ABI zero-JSON POD
+            let jtp_src = r#"
+import qi_std.jin_abi as j
+pub fun jtp_transpose(t: j.TensorView128) -> j.TensorView128 {
+    return j.transpose_2d(t)
+}
+fun main() {}
+"#;
+            let compile_jtp = json!({
+                "name": "jtp_bridge.qi",
+                "include_std": "auto",
+                "source": jtp_src
+            })
+            .to_string();
+            let mut jtp_prog = 0i64;
+            let jcomp = take_json(qi_runtime_compile(
+                compile_jtp.as_ptr(),
+                compile_jtp.len(),
+                &mut jtp_prog,
+            ));
+            assert_eq!(jcomp["ok"], true, "{jcomp}");
+            let mut jtp_fn = 0i64;
+            let jbind = take_json(qi_runtime_bind_function(
+                jtp_prog,
+                b"jtp_transpose".as_ptr(),
+                13,
+                ptr::null(),
+                0,
+                &mut jtp_fn,
+            ));
+            assert_eq!(jbind["ok"], true, "{jbind}");
+            let mut j_in_sz = 0usize;
+            let mut j_out_sz = 0usize;
+            assert_eq!(
+                qi_runtime_function_pod_layout(jtp_fn, &mut j_in_sz, &mut j_out_sz),
+                QI_POD_OK
+            );
+            assert_eq!(j_in_sz, 128);
+            assert_eq!(j_out_sz, 128);
+
+            let tv = TensorView128 {
+                magic_ver_flags: TensorView128::pack_magic_ver_flags(
+                    JTP1_VERSION,
+                    JTP1_FLAG_CONTIGUOUS | JTP1_FLAG_READONLY,
+                ),
+                dtype_ndim_dev: TensorView128::pack_dtype_ndim_dev(
+                    JTP1_DTYPE_BF16,
+                    2,
+                    JTP1_DEV_CPU_FLAT,
+                    6,
+                    0x1122_3344,
+                ),
+                data_ref: 1024,
+                byte_len: 512 * 128 * 2,
+                shape_0: 512,
+                shape_1: 128,
+                shape_2: 1,
+                shape_3: 1,
+                stride_0: 256,
+                stride_1: 2,
+                stride_2: 0,
+                stride_3: 0,
+                scale_ref: 0,
+                aux_ref: 0,
+                epoch_gen: 3,
+                meta_hash: 65_536,
+            };
+            let in128 = tv.to_pod_bytes();
+            let mut out128 = [0u8; 128];
+            let mut w128 = 0usize;
+            assert_eq!(
+                qi_runtime_invoke_pod(
+                    jtp_fn,
+                    in128.as_ptr(),
+                    128,
+                    out128.as_mut_ptr(),
+                    128,
+                    &mut w128,
+                    100_000,
+                    5_000,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(w128, 128);
+            let got = TensorView128::from_pod_bytes(&out128).unwrap();
+            assert_eq!(got.magic(), JTP1_MAGIC);
+            assert_eq!(got.flags(), JTP1_FLAG_READONLY);
+            assert_eq!(got.shape_0, 128);
+            assert_eq!(got.shape_1, 512);
+            assert_eq!(got.stride_0, 2);
+            assert_eq!(got.stride_1, 256);
+            assert_eq!(got.epoch_gen, 3);
+
+            assert_eq!(qi_runtime_function_free(jtp_fn), 0);
+            assert_eq!(qi_runtime_program_free(jtp_prog), 0);
+            assert_eq!(qi_runtime_live_handle_count(), base_handles);
+        }
+    }
+
+    #[test]
+    fn c_abi_frame_batch_and_non_matrix_math_zero_leak() {
+        use qi_host_sdk::{BallF64, Motor64};
+
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let base_handles = qi_runtime_live_handle_count();
+        unsafe {
+            // 1. Frame batch (`qi_runtime_invoke_frame_batch`) on `@layout(c)` `BallF64` (32B -> 16B)
+            let src = r#"
+import qi_std.jin_abi as j
+
+pub fun ball_mul_frame(a: j.BallF64, b: j.BallF64) -> j.BallF64 {
+    return j.ball_mul(a, b)
+}
+
+pub fun motor_mul_frame(a: j.Motor64, b: j.Motor64) -> j.Motor64 {
+    return j.motor_mul(a, b)
+}
+
+fun main() {}
+"#;
+            let compile_req = json!({
+                "name": "batch_math.qi",
+                "include_std": "auto",
+                "source": src
+            })
+            .to_string();
+            let mut prog = 0i64;
+            let c_res = take_json(qi_runtime_compile(
+                compile_req.as_ptr(),
+                compile_req.len(),
+                &mut prog,
+            ));
+            assert_eq!(c_res["ok"], true, "{c_res}");
+            let mut fn_ball = 0i64;
+            let b_res = take_json(qi_runtime_bind_function(
+                prog,
+                b"ball_mul_frame".as_ptr(),
+                14,
+                ptr::null(),
+                0,
+                &mut fn_ball,
+            ));
+            assert_eq!(b_res["ok"], true, "{b_res}");
+
+            let count = 64usize;
+            let mut in_buf = vec![0u8; count * 32];
+            for i in 0..count {
+                let a = BallF64::exact((i as f64) + 1.0).to_pod_bytes().unwrap();
+                let b = BallF64::exact(2.5).to_pod_bytes().unwrap();
+                in_buf[i * 32..i * 32 + 16].copy_from_slice(&a);
+                in_buf[i * 32 + 16..i * 32 + 32].copy_from_slice(&b);
+            }
+            let mut out_buf = vec![0u8; count * 16];
+            let mut executed = 0usize;
+            let mut written = 0usize;
+            assert_eq!(
+                qi_runtime_invoke_frame_batch(
+                    fn_ball,
+                    count,
+                    in_buf.as_ptr(),
+                    in_buf.len(),
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut executed,
+                    &mut written,
+                    1_000_000,
+                    5_000,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(executed, count);
+            assert_eq!(written, count * 16);
+            for i in 0..count {
+                let res = BallF64::from_pod_bytes(&out_buf[i * 16..(i + 1) * 16]).unwrap();
+                let expected = ((i as f64) + 1.0) * 2.5;
+                assert!((res.mid - expected).abs() < 1e-12);
+                assert!(res.rad > 0.0 && res.rad < 1e-12);
+            }
+
+            // Motor64 batch alias (`qi_runtime_invoke_pod_batch`)
+            let mut fn_mot = 0i64;
+            let bm_res = take_json(qi_runtime_bind_function(
+                prog,
+                b"motor_mul_frame".as_ptr(),
+                15,
+                ptr::null(),
+                0,
+                &mut fn_mot,
+            ));
+            assert_eq!(bm_res["ok"], true, "{bm_res}");
+            let mut mot_in = vec![0u8; 4 * 128];
+            let m_id = Motor64::identity().to_pod_bytes().unwrap();
+            for i in 0..4 {
+                let m_t = Motor64 {
+                    s: 1.0,
+                    dx: (i as f64) * 0.5,
+                    ..Motor64::identity()
+                }
+                .to_pod_bytes()
+                .unwrap();
+                mot_in[i * 128..i * 128 + 64].copy_from_slice(&m_id);
+                mot_in[i * 128 + 64..i * 128 + 128].copy_from_slice(&m_t);
+            }
+            let mut mot_out = vec![0u8; 4 * 64];
+            let mut m_exec = 0usize;
+            assert_eq!(
+                qi_runtime_invoke_pod_batch(
+                    fn_mot,
+                    4,
+                    mot_in.as_ptr(),
+                    mot_in.len(),
+                    mot_out.as_mut_ptr(),
+                    mot_out.len(),
+                    &mut m_exec,
+                    ptr::null_mut(),
+                    1_000_000,
+                    5_000,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(m_exec, 4);
+            let m3 = Motor64::from_pod_bytes(&mot_out[3 * 64..4 * 64]).unwrap();
+            assert!((m3.dx - 1.5).abs() < 1e-12);
+
+            // Cancelled token aborts batch cleanly at 0 frames
+            let cancel_h = qi_runtime_cancel_token_create();
+            assert_eq!(qi_runtime_cancel_token_cancel(cancel_h), 0);
+            let mut c_exec = 999usize;
+            assert_eq!(
+                qi_runtime_invoke_frame_batch(
+                    fn_ball,
+                    count,
+                    in_buf.as_ptr(),
+                    in_buf.len(),
+                    out_buf.as_mut_ptr(),
+                    out_buf.len(),
+                    &mut c_exec,
+                    ptr::null_mut(),
+                    1_000_000,
+                    5_000,
+                    cancel_h,
+                ),
+                QI_POD_ERR_CANCELLED
+            );
+            assert_eq!(c_exec, 0);
+            assert_eq!(qi_runtime_cancel_token_free(cancel_h), 0);
+            assert_eq!(qi_runtime_function_free(fn_mot), 0);
+            assert_eq!(qi_runtime_function_free(fn_ball), 0);
+            assert_eq!(qi_runtime_program_free(prog), 0);
+
+            // 2. Non-matrix math C ABI (`qi_runtime_math_*`) full suite + zero handle leak
+            assert_eq!(qi_runtime_math_route_hetero_op(3, 4096, 256), 3); // CpuButterflyFwht
+            assert_eq!(qi_runtime_math_route_hetero_op(3, 64, 16), 4);    // CpuSmallDenseOrGivens
+            assert_eq!(qi_runtime_math_route_hetero_op(4, 1_000_000, 1024), 0); // KeepGpuExactFloatOrSplitBf16
+            assert_eq!(qi_runtime_math_route_hetero_op(99, 0, 0), -1);
+
+            // Split-BF16 0-ULP roundtrip
+            let src_f = [0.0f32, -1.0, 3.1415927, 1.0 - 1e-4, 1e-30];
+            let mut hi = [0u16; 5];
+            let mut lo = [0u16; 5];
+            let mut rec = [0.0f32; 5];
+            assert_eq!(
+                qi_runtime_math_split_bf16_pack(src_f.as_ptr(), 5, hi.as_mut_ptr(), lo.as_mut_ptr()),
+                QI_POD_OK
+            );
+            assert_eq!(
+                qi_runtime_math_split_bf16_unpack(hi.as_ptr(), lo.as_ptr(), 5, rec.as_mut_ptr()),
+                QI_POD_OK
+            );
+            for i in 0..5 {
+                assert_eq!(src_f[i].to_bits(), rec[i].to_bits());
+            }
+
+            // Butterfly FWHT forward + exact analytical inverse
+            let bf = qi_runtime_math_butterfly_create(64, 42);
+            assert!(bf > 0);
+            let x: Vec<f32> = (0..64).map(|i| (i as f32) * 0.125 - 4.0).collect();
+            let mut y = vec![0.0f32; 64];
+            let mut x_rec = vec![0.0f32; 64];
+            assert_eq!(qi_runtime_math_butterfly_apply(bf, x.as_ptr(), y.as_mut_ptr(), 64, 0), QI_POD_OK);
+            assert_eq!(qi_runtime_math_butterfly_apply(bf, y.as_ptr(), x_rec.as_mut_ptr(), 64, 1), QI_POD_OK);
+            for i in 0..64 {
+                assert!((x[i] - x_rec[i]).abs() < 1e-5);
+            }
+            assert_eq!(qi_runtime_math_butterfly_free(bf), QI_POD_OK);
+
+            // Hadamard 2-Bit Bit-Plane Vault + exact FP32 Top-K rerank
+            let mv = qi_runtime_math_vault_create(64, 32, 7);
+            assert!(mv > 0);
+            let mut flat_vecs = vec![0.0f32; 32 * 64];
+            for i in 0..32 {
+                flat_vecs[i * 64 + (i % 64)] = 1.0;
+                flat_vecs[i * 64 + ((i * 7) % 64)] += 0.5;
+            }
+            assert_eq!(qi_runtime_math_vault_extend_f32(mv, flat_vecs.as_ptr(), 32), QI_POD_OK);
+            let mut hit_ids = [0u32; 4];
+            let mut hit_scores = [0.0f32; 4];
+            let mut hit_n = 0usize;
+            assert_eq!(
+                qi_runtime_math_vault_search_top_k(
+                    mv,
+                    flat_vecs[5 * 64..6 * 64].as_ptr(),
+                    64,
+                    4,
+                    16,
+                    hit_ids.as_mut_ptr(),
+                    hit_scores.as_mut_ptr(),
+                    &mut hit_n,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(hit_n, 4);
+            assert_eq!(hit_ids[0], 5);
+            assert_eq!(qi_runtime_math_vault_free(mv), QI_POD_OK);
+
+            // SpatialMultipole3D (auto-grid, 100% exact)
+            let pts_xyz = [
+                0.0f32, 0.0, 0.0,
+                10.0, 10.0, 10.0,
+                1.0, 0.0, 0.0,
+                -5.0, 2.0, 3.0,
+            ];
+            let sp = qi_runtime_math_spatial3d_create(pts_xyz.as_ptr(), ptr::null(), 4, 8);
+            assert!(sp > 0);
+            let mut sp_ids = [0u32; 2];
+            let mut sp_d2 = [0.0f32; 2];
+            let mut sp_n = 0usize;
+            let mut sp_eval = 0usize;
+            assert_eq!(
+                qi_runtime_math_spatial3d_query(
+                    sp,
+                    0.9,
+                    0.0,
+                    0.0,
+                    2,
+                    sp_ids.as_mut_ptr(),
+                    sp_d2.as_mut_ptr(),
+                    &mut sp_n,
+                    &mut sp_eval,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(sp_n, 2);
+            assert_eq!(sp_ids[0], 2);
+            assert_eq!(sp_ids[1], 0);
+            assert!(sp_eval > 0);
+            assert_eq!(qi_runtime_math_spatial3d_free(sp), QI_POD_OK);
+
+            // SparseSemiringGraph Tropical (min, +)
+            let gr = qi_runtime_math_graph_create(4);
+            assert!(gr > 0);
+            assert_eq!(qi_runtime_math_graph_add_edge(gr, 0, 1, 2), QI_POD_OK);
+            assert_eq!(qi_runtime_math_graph_add_edge(gr, 1, 2, 3), QI_POD_OK);
+            assert_eq!(qi_runtime_math_graph_add_edge(gr, 0, 2, 10), QI_POD_OK);
+            assert_eq!(qi_runtime_math_graph_add_edge(gr, 2, 3, 4), QI_POD_OK);
+            let mut dists = [0i32; 4];
+            assert_eq!(
+                qi_runtime_math_graph_tropical_shortest(gr, 0, dists.as_mut_ptr(), 4),
+                QI_POD_OK
+            );
+            assert_eq!(dists, [0, 2, 5, 9]);
+            assert_eq!(qi_runtime_math_graph_free(gr), QI_POD_OK);
+
+            assert_eq!(qi_runtime_live_handle_count(), base_handles);
+        }
     }
 }

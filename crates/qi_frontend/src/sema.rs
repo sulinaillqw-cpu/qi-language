@@ -31,6 +31,8 @@ mod application_extensions;
 mod arrays;
 #[path = "closures.rs"]
 mod closures;
+#[path = "consts.rs"]
+mod consts;
 #[path = "function_values.rs"]
 mod function_values;
 #[path = "generics.rs"]
@@ -186,6 +188,9 @@ fn analyze_units_profile(
     let normalized =
         modules::resolve_units(units, observe, definitions).map_err(|error| vec![error])?;
     let units = normalized.as_deref().unwrap_or(units);
+    let folded_consts =
+        consts::lower_units(units, observe).map_err(|error| vec![error])?;
+    let units = folded_consts.as_deref().unwrap_or(units);
     let lowered_arrays =
         arrays::lower_units(units, observe).map_err(|error| vec![error])?;
     let units = lowered_arrays.as_deref().unwrap_or(units);

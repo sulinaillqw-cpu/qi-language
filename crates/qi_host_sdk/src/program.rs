@@ -1113,6 +1113,149 @@ impl Program {
         })
     }
 
+    /// Zero-JSON fixed-layout binary batch execution (`Frame` / `POD` batch fast path).
+    ///
+    /// Executes `count` packed contiguous frames (`in_bytes` of length `count * in_size`,
+    /// writing `count * out_size` bytes to `out_buf`) in a single host call while enforcing
+    /// cooperative cancellation and absolute deadline checks before every frame.
+    /// Returns `Ok(total_bytes_written)` or `Err((frames_executed, HostError))`.
+    pub fn invoke_frame_batch(
+        &self,
+        function: &BoundFunction,
+        count: usize,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        limits: &OperationLimits,
+    ) -> Result<usize, (usize, HostError)> {
+        if !Arc::ptr_eq(&self.identity, &function.identity) {
+            return Err((0, self.binding_error("function belongs to another compiled program")));
+        }
+        let owned_layout;
+        let layout: &PodFunctionLayout = if let Some(cached) = function.cached_pod_layout() {
+            cached.as_ref()
+        } else {
+            owned_layout = self.function_pod_layout(function).map_err(|e| (0, e))?;
+            &owned_layout
+        };
+        let in_sz = layout.in_bytes;
+        let out_sz = layout.out_bytes;
+        let expected_in = count.checked_mul(in_sz).ok_or_else(|| {
+            (
+                0,
+                make_error(
+                    &self.sources,
+                    Stage::Input,
+                    HostErrorKind::Pod(PodError::SizeMismatch {
+                        direction: "input",
+                        expected: usize::MAX,
+                        actual: in_bytes.len(),
+                    }),
+                    None,
+                    OperationUsage::default(),
+                ),
+            )
+        })?;
+        if in_bytes.len() != expected_in {
+            return Err((
+                0,
+                make_error(
+                    &self.sources,
+                    Stage::Input,
+                    HostErrorKind::Pod(PodError::SizeMismatch {
+                        direction: "input",
+                        expected: expected_in,
+                        actual: in_bytes.len(),
+                    }),
+                    None,
+                    OperationUsage::default(),
+                ),
+            ));
+        }
+        let expected_out = count.checked_mul(out_sz).ok_or_else(|| {
+            (
+                0,
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Pod(PodError::SizeMismatch {
+                        direction: "output",
+                        expected: usize::MAX,
+                        actual: out_buf.len(),
+                    }),
+                    None,
+                    OperationUsage::default(),
+                ),
+            )
+        })?;
+        if out_buf.len() < expected_out {
+            return Err((
+                0,
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Pod(PodError::SizeMismatch {
+                        direction: "output",
+                        expected: expected_out,
+                        actual: out_buf.len(),
+                    }),
+                    None,
+                    OperationUsage::default(),
+                ),
+            ));
+        }
+        if count == 0 {
+            checkpoint(limits).map_err(|err| {
+                (
+                    0,
+                    make_error(
+                        &self.sources,
+                        Stage::Input,
+                        HostErrorKind::Value(err),
+                        None,
+                        OperationUsage::default(),
+                    ),
+                )
+            })?;
+            return Ok(0);
+        }
+
+        let mut total_written = 0usize;
+        for i in 0..count {
+            checkpoint(limits).map_err(|err| {
+                (
+                    i,
+                    make_error(
+                        &self.sources,
+                        Stage::Run,
+                        HostErrorKind::Value(err),
+                        None,
+                        OperationUsage::default(),
+                    ),
+                )
+            })?;
+            let in_slice = &in_bytes[i * in_sz..(i + 1) * in_sz];
+            let out_slice = &mut out_buf[i * out_sz..(i + 1) * out_sz];
+            let measured = self
+                .invoke_pod(function, in_slice, out_slice, limits)
+                .map_err(|err| (i, err))?;
+            total_written = total_written.saturating_add(measured.bytes_written);
+        }
+        Ok(total_written)
+    }
+
+    /// Backward-compatible alias for [`Program::invoke_frame_batch`].
+    #[inline]
+    pub fn invoke_pod_batch(
+        &self,
+        function: &BoundFunction,
+        count: usize,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        limits: &OperationLimits,
+    ) -> Result<usize, (usize, HostError)> {
+        self.invoke_frame_batch(function, count, in_bytes, out_buf, limits)
+    }
+
     /// Zero-JSON, zero-hex binary POD invocation (`QI_JIN_POD_ABI_V1`).
     ///
     /// Fast path: on x86-64 hosts, eligible `@repr(c)` POD functions execute

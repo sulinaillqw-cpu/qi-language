@@ -1,10 +1,10 @@
-# Qi 语言参考（v1.6.1）
+# Qi 语言参考（v1.6.2）
 
-> 本文档与当前 `qi 1.6.1`（共享字节码 `v16`，支持读取 `v10–v16` 制品）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
+> 本文档与当前 `qi 1.6.2`（共享字节码 `v16`，支持读取 `v10–v16` 制品）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
 
 ## 1. 程序结构、词法与基本类型
 
-普通程序入口为 `fun main() { ... }`，参数为空且返回 `Unit`。顶层支持 `fun`、`struct`、`enum`、`interface`、`impl` 声明。**语句通过换行分隔，不使用分号 `;`**（块末 `}` 可直接结束最后一条语句）；单行注释从 `//` 延续至行尾，`///` 为文档注释（LSP Hover/补全自动提取）。
+普通程序入口为 `fun main() { ... }`，参数为空且返回 `Unit`。顶层支持 `const`、`fun`、`struct`、`enum`、`interface`、`impl` 声明。**语句通过换行分隔，不使用分号 `;`**（块末 `}` 可直接结束最后一条语句）；单行注释从 `//` 延续至行尾，`///` 为文档注释（LSP Hover/补全自动提取）。
 
 ```qi
 struct Point {
@@ -36,17 +36,18 @@ fun main() {
 | `Float` | 有限 `f64`（禁止 `NaN` 与 `Infinity`）；支持小数与科学计数法；与 `Int` 转换必须显式调用 |
 | `Bool` | `true` / `false`，支持 `!`、`&&`、`||`（短路求值） |
 | `String` | 不可变 UTF-8 文本，字符索引按 Unicode scalar 计 |
-| `struct` / `enum` | 名义代数数据类型；支持泛型参数、`@repr(c)` POD 布局与 `impl` 方法 |
+| `struct` / `enum` | 名义代数数据类型；支持泛型参数、`@layout(c)` / `@repr(c)` 固定二进制帧布局与 `impl` 方法 |
 | `interface` | 零 `unsafe` 运行时多态接口（支持自动协变装箱与显式 `Iface::from(v)`） |
-| `[T; N]` | 定长标量数组（`Int` / `Float` / `Bool`），可用于 `@repr(c)` POD 结构体成员 |
+| `[T; N]` | 定长标量数组（`Int` / `Float` / `Bool`），可用于 `@layout(c)` / `@repr(c)` 固定帧结构体成员 |
 | `List<T>` | 不可变分块持久化序列（32 元素 chunk 结构共享） |
 | `Map<K, V>` | 不可变键值映射（确定性插入顺序；原语键首次探查零分配、复用自动懒建 `HashMap` O(1) 索引） |
 | `Option<T>` / `Result<T, E>` | 预置通用可空/错误枚举，配合后缀 `?` 传播错误 |
 | `fun(Int) -> Int` | 一等函数值与按值捕获闭包，按完整签名结构匹配 |
 | `Unit` | 无值返回类型 |
 
-### 绑定、可变重赋与类型标注
+### 模块级编译期常量、绑定与类型标注
 
+- **模块级编译期常量（v1.6.2）**：`[pub | priv] const NAME [: Type] = EXPR` 支持 `Int`、`Float`、`Bool`、`String` 编译期常量表达式折叠（含受检算术、位运算、字符串连接、跨模块 `alias.NAME` 引用、循环依赖检测 `QI4702`、禁止重赋 `QI4704` / 禁止调用 `QI4703`），零字节码与零运行期开销。
 - 函数参数必须显式标注类型；返回类型可标注或推断（递归函数需显式标注）。
 - `let` 支持类型推断（`let x = 1`）与可选显式类型标注（`let x: Int = 1`、`let r: Rule = MyRule()`，标注接口类型时支持自动装箱）。
 - 已有 `let` 局部绑定类型固定，可用 `=`、`+=`、`-=`、`*=`、`/=`、`%=`、`&=`、`|=`、`^=`、`<<=`、`>>=` 重新赋值同类型新值（参数、`match` 绑定和闭包捕获为只读）。
@@ -159,14 +160,15 @@ fun run_all(guards: List<Guard>, payload: String) -> Int {
 - 异构 `List<Guard>`、接口参数、接口返回值及带接口标注的 `let g: Guard = SqlGuard(strict: true)` 支持自动协变装箱；也可显式调用 `Guard::from(value)` 装箱。
 - 冲突方法名触发 `QI4705`，缺失实现/签名不符触发 `QI4701–QI4704`。
 
-## 5. `@repr(c)` POD 结构体与零 JSON 跨语言互操作
+## 5. 统一零 JSON 三层二进制模型：`Frame`（`@layout(c)`）、`View`（`JTP-1`）与 `Wire`（`QI_BIN_ABI_V1`）
 
-声明 `@repr(c)` 或 `@repr(c, size = N)` 固定 C99 布局结构体，可通过 `qi_runtime_invoke_pod` / `qi_runtime_registry_invoke_pod` 走无装箱 POD 原生 x86-64 JIT 热路径（零 JSON、零堆分配）：
+声明 **`@layout(c)`** / **`@layout(c, size = N)`**（与旧属性 `@repr(c)` / `@repr(c, size = N)` 100% 等价兼容）固定 C99 布局二进制帧结构体，可通过 `qi_runtime_invoke_pod` / **`qi_runtime_invoke_frame_batch`**（批量零拷贝帧直通，Python/Node 均摊延迟压至 `< 0.3 µs`）走无装箱原生 x86-64 JIT 热路径（零 JSON、零堆分配）：
 
 ```qi
 import qi_std.decimal as dec
+import qi_std.jin_abi as j
 
-@repr(c, size = 80)
+@layout(c, size = 80)
 struct ParticleState {
     id: Int
     score: Float
@@ -176,7 +178,8 @@ struct ParticleState {
 }
 ```
 
-- 允许成员类型：`Int`（8B）、`Float`（8B）、`Bool`（1B）、嵌套 `@repr(c)` 结构体、`qi_std.decimal.Decimal`（16B 固定布局）、以及定长标量数组 `[Int; N]` / `[Float; N]` / `[Bool; N]`。
+- 允许成员类型：`Int`（8B）、`Float`（8B）、`Bool`（1B）、嵌套 `@layout(c)`/`@repr(c)` 结构体、`qi_std.decimal.Decimal`（16B 固定布局）、以及定长标量数组 `[Int; N]` / `[Float; N]` / `[Bool; N]`。
+- 内置 **`qi_std.jin_abi`** 沉淀了与 **Jin v30.1** 逐字节对齐的标准契约：`TensorView128`（128B `JTP-1` 零拷贝张量视图）、`SnapGuardPod64` → `SnapGuardDecision32`（`SGP-1`）、`Motor64`（64B PGA3D 刚体运动子）、`BallF64`（16B 认证球数 `[mid ± rad]`）及 `lyi-cabi/1.0` 协议常量（含 `JIN_STATUS_BUSY = 7`）。
 - 用 `qi bindgen FILE.qi --lang c|rust|jin|all` 一键生成带编译期尺寸/偏移静态断言的 C99 / Rust / Jin 零胶水绑定。
 
 ## 6. 模块、泛型与标准库 / 官方外库
@@ -190,7 +193,7 @@ struct ParticleState {
   - `qi_std.bytes`（紧凑只读 `BytesView` 与字节缓冲）
   - `qi_std.hash` / `qi_std.codec` / `qi_std.jwt`（SHA-256 / HMAC-SHA256 / Hex / Base64URL / RFC 7519 HS256 JWT）
   - `qi_std.datetime` / `qi_std.net`（RFC 3339 时间窗口 / URL / IPv4 / CIDR / SSRF 防护）
-  - `qi_std.text` / `qi_std.list` / `qi_std.set`
+  - `qi_std.text` / `qi_std.list` / `qi_std.set` / `qi_std.jin_abi`（Jin v30.1 `JTP-1` / `SGP-1` / `Motor64` / `BallF64` / `lyi-cabi/1.0` 标准契约）
 - **官方外库 `libraries/qi_ext/`**：领域专用可插拔外库（`code_lint`、`curriculum`、`guardrails`），与纯语言核心解耦。详见 [qi_std 接口](../../libraries/qi_std/README.md) 与 [仓库导航](../REPO_INDEX.md)。
 
 ## 7. Application 宿主服务

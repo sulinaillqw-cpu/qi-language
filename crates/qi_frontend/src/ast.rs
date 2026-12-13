@@ -19,6 +19,8 @@ pub struct SourceUnit {
     pub module: Option<ModuleDecl>,
     /// Explicit module imports, scoped to this source unit.
     pub imports: Vec<ImportDecl>,
+    /// Module-level compile-time constants (`const NAME: Type = EXPR`), in source order.
+    pub consts: Vec<ConstDecl>,
     /// Functions declared at the top level, in source order.
     pub functions: Vec<FnDecl>,
     /// Nominal type declarations, in source order.
@@ -42,12 +44,29 @@ pub struct ImportDecl {
     pub span: Span,
 }
 
-/// Explicit C99 / `#[repr(C)]` fixed binary layout annotation (`@repr(c)` or `@repr(c, size = N)`).
+/// Explicit C99 / `#[repr(C)]` fixed binary layout annotation (`@layout(c)` / `@repr(c)` or `..., size = N`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructRepr {
     /// Optional compile-time byte size assertion (`size = N`).
     pub expected_size: Option<usize>,
     pub span: Span,
+}
+
+/// One top-level compile-time constant declaration (`[pub|priv] const NAME [: Type] = EXPR`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstDecl {
+    /// Declared constant name (canonicalized during namespace resolution).
+    pub name: String,
+    /// Name token span.
+    pub name_span: Span,
+    /// Whole declaration span.
+    pub span: Span,
+    /// Optional explicit type annotation (`Int`, `Float`, `Bool`, `String`).
+    pub ty: Option<TypeName>,
+    /// Compile-time constant initializer expression.
+    pub value: Expr,
+    /// `true` when declared with `priv const` (module-private).
+    pub is_private: bool,
 }
 
 /// One nominal aggregate declaration.

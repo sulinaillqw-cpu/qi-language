@@ -460,6 +460,246 @@ QiByteBuffer qi_runtime_vault_metrics(int64_t vault_handle);
 /** Releases a NodeVault handle. Returns 0 on success. */
 int32_t qi_runtime_vault_free(int64_t vault_handle);
 
+/* ---------- Canonical Jin v30.1 <-> Qi Shared Zero-JSON POD Contracts ---------- */
+
+/* 1. JTP-1 Zero-Copy Tensor Descriptor (`TensorView128` = 128 bytes = 16 x int64_t) */
+#define QI_JTP1_MAGIC              0x3150544AU /* "JTP1" LE */
+#define QI_JTP1_VERSION            1U
+
+#define QI_JTP1_DTYPE_F64          1U
+#define QI_JTP1_DTYPE_F32          2U
+#define QI_JTP1_DTYPE_F16          3U
+#define QI_JTP1_DTYPE_BF16         4U
+#define QI_JTP1_DTYPE_FP8_E4M3     5U
+#define QI_JTP1_DTYPE_I64          6U
+#define QI_JTP1_DTYPE_I32          7U
+#define QI_JTP1_DTYPE_I8           8U
+#define QI_JTP1_DTYPE_U8           9U
+#define QI_JTP1_DTYPE_Q8_64        10U
+#define QI_JTP1_DTYPE_Q4_0         11U
+#define QI_JTP1_DTYPE_Q2_32        12U
+#define QI_JTP1_DTYPE_BITNET_158   13U
+#define QI_JTP1_DTYPE_PGA3D_MOTOR  14U
+#define QI_JTP1_DTYPE_BALL_F64     15U
+
+#define QI_JTP1_DEV_CPU_FLAT       0U
+#define QI_JTP1_DEV_CPU_RESIDENT   1U
+#define QI_JTP1_DEV_CPU_PINNED     2U
+#define QI_JTP1_DEV_CUDA_VRAM      3U
+#define QI_JTP1_DEV_VULKAN_VRAM    4U
+#define QI_JTP1_DEV_METAL_SHARED   5U
+
+#define QI_JTP1_FLAG_CONTIGUOUS    1U
+#define QI_JTP1_FLAG_QUANT_BLOCK   2U
+#define QI_JTP1_FLAG_READONLY      4U
+#define QI_JTP1_FLAG_HAS_CRC32     8U
+
+typedef struct QiTensorView128 {
+    int64_t magic_ver_flags; /* low32=0x3150544A ("JTP1"), bits 32..47=ver(1), bits 48..63=flags */
+    int64_t dtype_ndim_dev;  /* b0=dtype(1..15), b1=ndim(1..4), b2=device(0..5), b3=align_log2, hi32=crc32 */
+    int64_t data_ref;        /* 64B-aligned JTP_BUNDLE offset or jin_resident_store/VRAM handle */
+    int64_t byte_len;        /* exact payload bytes */
+    int64_t shape_0;
+    int64_t shape_1;
+    int64_t shape_2;
+    int64_t shape_3;
+    int64_t stride_0;        /* byte stride along axis 0 (O(1) zero-copy transpose & slice) */
+    int64_t stride_1;
+    int64_t stride_2;
+    int64_t stride_3;
+    int64_t scale_ref;       /* quantized block scale offset/handle */
+    int64_t aux_ref;         /* zero-point / BallF64 radius offset/handle */
+    int64_t epoch_gen;       /* ABA / generational safety token */
+    int64_t meta_hash;       /* logical element count or structural fingerprint */
+} QiTensorView128;
+
+/* 2. `jin snap --guard-qi-dll` Binary Gate (`SnapGuardPod64` -> `SnapGuardDecision32`) */
+#define QI_SGP1_MAGIC              0x31504753U /* "SGP1" LE */
+#define QI_SGP1_VERSION            1U
+
+#define QI_SNAP_REASON_OK                       0
+#define QI_SNAP_REASON_MISSING_LICENSE          1
+#define QI_SNAP_REASON_MONOLITH_LINES           2
+#define QI_SNAP_REASON_TOO_MANY_LARGE_ARTIFACTS 3
+#define QI_SNAP_REASON_TOTAL_LARGE_MB_EXCEEDED  4
+#define QI_SNAP_REASON_BAD_MAGIC                5
+
+typedef struct QiSnapGuardPod64 {
+    int64_t magic_ver;       /* low32=0x31504753 ("SGP1"), bits 32..47=ver(1) */
+    int64_t has_license;     /* 1=LICENSE present, 0=missing */
+    int64_t src_files;
+    int64_t changed_files;
+    int64_t large_artifacts;
+    int64_t src_bytes;
+    int64_t max_file_lines;  /* max changed source lines (blocks monolith files) */
+    int64_t total_large_mb;
+} QiSnapGuardPod64;
+
+typedef struct QiSnapGuardDecision32 {
+    int64_t allowed;         /* 1=allow, 0=block */
+    int64_t reason_code;     /* 0=OK, 1=no LICENSE, 2=monolith lines, 3=large_artifacts, 4=total_mb, 5=bad magic */
+    int64_t max_lines_seen;
+    int64_t policy_ver;
+} QiSnapGuardDecision32;
+
+/* 3. Jin v30.1 `lyi-cabi/1.0` & Tier-2 Math Frames (`QiMotor64`, `QiBallF64`) */
+#define QI_JIN_CABI_API_VERSION_V1 65536
+#define QI_JIN_STATUS_OK           0
+#define QI_JIN_STATUS_CAPACITY     1
+#define QI_JIN_STATUS_OVERFLOW     2
+#define QI_JIN_STATUS_ENCODING     3
+#define QI_JIN_STATUS_ARGUMENT     4
+#define QI_JIN_STATUS_PROVIDER     5
+#define QI_JIN_STATUS_LENGTH       6
+#define QI_JIN_STATUS_BUSY         7
+
+typedef struct QiMotor64 {
+    double s;   /* [0] scalar (1) */
+    double qx;  /* [1] e23 */
+    double qy;  /* [2] e31 */
+    double qz;  /* [3] e12 */
+    double dx;  /* [4] e01 */
+    double dy;  /* [5] e02 */
+    double dz;  /* [6] e03 */
+    double dp;  /* [7] e0123 */
+} QiMotor64;
+
+typedef struct QiBallF64 {
+    double mid; /* midpoint */
+    double rad; /* non-negative certified rounding radius (>= 0.0) */
+} QiBallF64;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(QiTensorView128) == 128, "QiTensorView128 must be exactly 128 bytes");
+_Static_assert(sizeof(QiSnapGuardPod64) == 64, "QiSnapGuardPod64 must be exactly 64 bytes");
+_Static_assert(sizeof(QiSnapGuardDecision32) == 32, "QiSnapGuardDecision32 must be exactly 32 bytes");
+_Static_assert(sizeof(QiMotor64) == 64, "QiMotor64 must be exactly 64 bytes");
+_Static_assert(sizeof(QiBallF64) == 16, "QiBallF64 must be exactly 16 bytes");
+#endif
+
+/* ---------- Batch Zero-JSON Frame Execution (`Frame` / `POD` Batch Fast Path) ---------- */
+
+/**
+ * Executes `count` contiguous packed fixed-layout frames in one C ABI crossing,
+ * eliminating per-call FFI/ctypes/N-API overhead while enforcing cancellation and deadlines.
+ */
+int32_t qi_runtime_invoke_frame_batch(
+    int64_t fn_handle,
+    size_t count,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_frames_executed,
+    size_t *out_bytes_written,
+    uint64_t max_instructions,
+    uint64_t timeout_ms,
+    int64_t cancel_handle
+);
+
+/** Backward-compatible alias for `qi_runtime_invoke_frame_batch`. */
+int32_t qi_runtime_invoke_pod_batch(
+    int64_t fn_handle,
+    size_t count,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_frames_executed,
+    size_t *out_bytes_written,
+    uint64_t max_instructions,
+    uint64_t timeout_ms,
+    int64_t cancel_handle
+);
+
+/* ---------- Verified Non-Matrix Mathematical Computing Engines (`qi_runtime_math_*`) ---------- */
+
+#define QI_MATH_WORKLOAD_NONLINEAR_FLOAT       0U
+#define QI_MATH_WORKLOAD_EXACT_SECURITY        1U
+#define QI_MATH_WORKLOAD_CONTROL_FRAME         2U
+#define QI_MATH_WORKLOAD_CPU_ORTHOGONAL_BRIDGE 3U
+#define QI_MATH_WORKLOAD_GPU_DENSE_BATCH       4U
+#define QI_MATH_WORKLOAD_HIGHD_PARTICLE_VAULT  5U
+#define QI_MATH_WORKLOAD_LOWD_3D_SPATIAL       6U
+#define QI_MATH_WORKLOAD_SPARSE_SEMIRING_GRAPH 7U
+
+#define QI_MATH_ROUTE_KEEP_GPU_EXACT_OR_SPLIT_BF16 0
+#define QI_MATH_ROUTE_KEEP_CPU_EXACT_DETERMINISTIC 1
+#define QI_MATH_ROUTE_CPU_PINNED_ASYNC_FRAME       2
+#define QI_MATH_ROUTE_CPU_BUTTERFLY_FWHT           3
+#define QI_MATH_ROUTE_CPU_SMALL_DENSE_OR_GIVENS    4
+#define QI_MATH_ROUTE_CPU_HADAMARD_BITPLANE_VAULT  5
+#define QI_MATH_ROUTE_CPU_SPATIAL_MULTIPOLE_3D     6
+#define QI_MATH_ROUTE_CPU_SPARSE_SEMIRING_GRAPH    7
+
+int32_t qi_runtime_math_route_hetero_op(uint32_t workload_kind, size_t payload_bytes, size_t dim);
+
+int32_t qi_runtime_math_split_bf16_pack(
+    const float *src_f32,
+    size_t count,
+    uint16_t *out_hi_bf16,
+    uint16_t *out_lo_u16
+);
+int32_t qi_runtime_math_split_bf16_unpack(
+    const uint16_t *hi_bf16,
+    const uint16_t *lo_u16,
+    size_t count,
+    float *out_f32
+);
+
+int64_t qi_runtime_math_butterfly_create(size_t dim, uint64_t seed);
+int32_t qi_runtime_math_butterfly_apply(
+    int64_t handle,
+    const float *in_f32,
+    float *out_f32,
+    size_t len,
+    int32_t inverse
+);
+int32_t qi_runtime_math_butterfly_free(int64_t handle);
+
+int64_t qi_runtime_math_vault_create(size_t dim, size_t capacity, uint64_t seed);
+int32_t qi_runtime_math_vault_extend_f32(int64_t handle, const float *flat_vecs, size_t num_vecs);
+int32_t qi_runtime_math_vault_search_top_k(
+    int64_t handle,
+    const float *query_f32,
+    size_t query_len,
+    size_t top_k,
+    size_t shortlist,
+    uint32_t *out_ids,
+    float *out_scores,
+    size_t *out_count
+);
+int32_t qi_runtime_math_vault_free(int64_t handle);
+
+int64_t qi_runtime_math_spatial3d_create(
+    const float *xyz_flat,
+    const uint32_t *cluster_ids,
+    size_t num_points,
+    size_t num_clusters
+);
+int32_t qi_runtime_math_spatial3d_query(
+    int64_t handle,
+    float qx,
+    float qy,
+    float qz,
+    size_t top_k,
+    uint32_t *out_ids,
+    float *out_dist_sq,
+    size_t *out_count,
+    size_t *out_evaluated
+);
+int32_t qi_runtime_math_spatial3d_free(int64_t handle);
+
+int64_t qi_runtime_math_graph_create(size_t num_nodes);
+int32_t qi_runtime_math_graph_add_edge(int64_t handle, size_t src, size_t dst, int32_t weight);
+int32_t qi_runtime_math_graph_tropical_shortest(
+    int64_t handle,
+    size_t src,
+    int32_t *out_dist,
+    size_t out_len
+);
+int32_t qi_runtime_math_graph_free(int64_t handle);
+
 #ifdef __cplusplus
 }
 #endif

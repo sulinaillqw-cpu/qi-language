@@ -1,0 +1,474 @@
+module jin_abi
+
+// Standard Qi <-> Jin v30.1 Zero-JSON Binary Frame & Tensor Contracts
+// (`QI_JIN_POD_ABI_V1`, `JTP-1`, `SGP-1`, `lyi-cabi/1.0`, `PGA3D`, `BallF64`).
+//
+// 100% byte-for-byte aligned with Jin v30.1 (`stdlib/jin_tensor_pod.lyi`,
+// `stdlib/pga3d.lyi`, `stdlib/ball_linalg.lyi`, `projects/jin_snap/jin_snap.lyi`),
+// Rust `qi_host_sdk::pod`, and C99 `qi_runtime_capi.h` — zero padding holes,
+// zero JSON on the hot path, `#![forbid(unsafe_code)]`, and
+// `qi_runtime_live_handle_count() == 0`.
+
+// ============================================================================
+// 0. `lyi-cabi/1.0` Exported Native Library Protocol Constants
+// ============================================================================
+
+/// Jin v30.1 `lyi-cabi/1.0` ABI version returned by `lyi_cabi_api_version_v1()`.
+pub const JIN_CABI_API_VERSION_V1: Int = 65536
+pub const JIN_STATUS_OK: Int = 0
+pub const JIN_STATUS_CAPACITY: Int = 1
+pub const JIN_STATUS_OVERFLOW: Int = 2
+pub const JIN_STATUS_ENCODING: Int = 3
+pub const JIN_STATUS_ARGUMENT: Int = 4
+pub const JIN_STATUS_PROVIDER: Int = 5
+pub const JIN_STATUS_LENGTH: Int = 6
+/// Non-blocking Warm Arena re-entrancy status; host bridges execute bounded backoff retry.
+pub const JIN_STATUS_BUSY: Int = 7
+/// Maximum single payload length under `lyi-cabi/1.0` (64 MiB).
+pub const JIN_CABI_MAX_BYTES: Int = 67108864
+
+// ============================================================================
+// 1. JTP-1 Zero-Copy Tensor Descriptor (`TensorView128` = 128 B = 16 x Int)
+// ============================================================================
+
+/// Canonical 128-byte (2 x 64B cache lines) zero-copy tensor descriptor (`JTP-1`).
+@layout(c, size = 128)
+struct TensorView128 {
+    magic_ver_flags: Int
+    dtype_ndim_dev: Int
+    data_ref: Int
+    byte_len: Int
+    shape_0: Int
+    shape_1: Int
+    shape_2: Int
+    shape_3: Int
+    stride_0: Int
+    stride_1: Int
+    stride_2: Int
+    stride_3: Int
+    scale_ref: Int
+    aux_ref: Int
+    epoch_gen: Int
+    meta_hash: Int
+}
+
+// ---- JTP-1 Canonical Compile-Time Constants ----
+
+/// Little-endian ASCII "JTP1" = 0x3150544A (827348042).
+pub const JTP1_MAGIC: Int = 0x3150544A
+pub const JTP1_VERSION: Int = 1
+
+pub const DTYPE_F64: Int = 1
+pub const DTYPE_F32: Int = 2
+pub const DTYPE_F16: Int = 3
+pub const DTYPE_BF16: Int = 4
+pub const DTYPE_FP8_E4M3: Int = 5
+pub const DTYPE_I64: Int = 6
+pub const DTYPE_I32: Int = 7
+pub const DTYPE_I8: Int = 8
+pub const DTYPE_U8: Int = 9
+pub const DTYPE_Q8_64: Int = 10
+pub const DTYPE_Q4_0: Int = 11
+pub const DTYPE_Q2_32: Int = 12
+pub const DTYPE_BITNET_158: Int = 13
+pub const DTYPE_PGA3D_MOTOR: Int = 14
+pub const DTYPE_BALL_F64: Int = 15
+
+pub const DEV_CPU_FLAT: Int = 0
+pub const DEV_CPU_RESIDENT: Int = 1
+pub const DEV_CPU_PINNED: Int = 2
+pub const DEV_CUDA_VRAM: Int = 3
+pub const DEV_VULKAN_VRAM: Int = 4
+pub const DEV_METAL_SHARED: Int = 5
+
+pub const FLAG_CONTIGUOUS: Int = 1
+pub const FLAG_QUANT_BLOCK: Int = 2
+pub const FLAG_READONLY: Int = 4
+pub const FLAG_HAS_CRC32: Int = 8
+
+// Backward-compatible constant accessor wrappers (prefer `pub const` above).
+pub fun jtp1_magic() -> Int { return JTP1_MAGIC }
+pub fun jtp1_version() -> Int { return JTP1_VERSION }
+pub fun dtype_f64() -> Int { return DTYPE_F64 }
+pub fun dtype_f32() -> Int { return DTYPE_F32 }
+pub fun dtype_f16() -> Int { return DTYPE_F16 }
+pub fun dtype_bf16() -> Int { return DTYPE_BF16 }
+pub fun dtype_fp8_e4m3() -> Int { return DTYPE_FP8_E4M3 }
+pub fun dtype_i64() -> Int { return DTYPE_I64 }
+pub fun dtype_i32() -> Int { return DTYPE_I32 }
+pub fun dtype_i8() -> Int { return DTYPE_I8 }
+pub fun dtype_u8() -> Int { return DTYPE_U8 }
+pub fun dtype_q8_64() -> Int { return DTYPE_Q8_64 }
+pub fun dtype_q4_0() -> Int { return DTYPE_Q4_0 }
+pub fun dtype_q2_32() -> Int { return DTYPE_Q2_32 }
+pub fun dtype_bitnet_158() -> Int { return DTYPE_BITNET_158 }
+pub fun dtype_pga3d_motor() -> Int { return DTYPE_PGA3D_MOTOR }
+pub fun dtype_ball_f64() -> Int { return DTYPE_BALL_F64 }
+pub fun dev_cpu_flat() -> Int { return DEV_CPU_FLAT }
+pub fun dev_cpu_resident() -> Int { return DEV_CPU_RESIDENT }
+pub fun dev_cpu_pinned() -> Int { return DEV_CPU_PINNED }
+pub fun dev_cuda_vram() -> Int { return DEV_CUDA_VRAM }
+pub fun dev_vulkan_vram() -> Int { return DEV_VULKAN_VRAM }
+pub fun dev_metal_shared() -> Int { return DEV_METAL_SHARED }
+pub fun flag_contiguous() -> Int { return FLAG_CONTIGUOUS }
+pub fun flag_quant_block() -> Int { return FLAG_QUANT_BLOCK }
+pub fun flag_readonly() -> Int { return FLAG_READONLY }
+pub fun flag_has_crc32() -> Int { return FLAG_HAS_CRC32 }
+
+// ---- JTP-1 Field Bit-Packing & Unpacking Helpers ----
+
+pub fun pack_jtp_magic_ver_flags(version: Int, flags: Int) -> Int {
+    return (JTP1_MAGIC & 0xFFFFFFFF) | ((version & 0xFFFF) << 32) | ((flags & 0xFFFF) << 48)
+}
+
+pub fun pack_jtp_dtype_ndim_dev(dtype: Int, ndim: Int, device: Int, align_log2: Int, crc32: Int) -> Int {
+    let low32 = (dtype & 0xFF) | ((ndim & 0xFF) << 8) | ((device & 0xFF) << 16) | ((align_log2 & 0xFF) << 24)
+    return low32 | ((crc32 & 0xFFFFFFFF) << 32)
+}
+
+pub fun tv_magic(t: TensorView128) -> Int { return t.magic_ver_flags & 0xFFFFFFFF }
+pub fun tv_version(t: TensorView128) -> Int { return (t.magic_ver_flags >> 32) & 0xFFFF }
+pub fun tv_flags(t: TensorView128) -> Int { return (t.magic_ver_flags >> 48) & 0xFFFF }
+
+pub fun tv_dtype(t: TensorView128) -> Int { return t.dtype_ndim_dev & 0xFF }
+pub fun tv_ndim(t: TensorView128) -> Int { return (t.dtype_ndim_dev >> 8) & 0xFF }
+pub fun tv_device(t: TensorView128) -> Int { return (t.dtype_ndim_dev >> 16) & 0xFF }
+pub fun tv_align_log2(t: TensorView128) -> Int { return (t.dtype_ndim_dev >> 24) & 0xFF }
+pub fun tv_crc32(t: TensorView128) -> Int { return (t.dtype_ndim_dev >> 32) & 0xFFFFFFFF }
+
+/// Element byte width for dense dtypes (0 for block-quantized dtypes 10..=13).
+pub fun dtype_elem_bytes(dtype: Int) -> Int {
+    if dtype == DTYPE_F64 || dtype == DTYPE_I64 { return 8 }
+    if dtype == DTYPE_F32 || dtype == DTYPE_I32 { return 4 }
+    if dtype == DTYPE_F16 || dtype == DTYPE_BF16 { return 2 }
+    if dtype == DTYPE_FP8_E4M3 || dtype == DTYPE_I8 || dtype == DTYPE_U8 { return 1 }
+    if dtype == DTYPE_PGA3D_MOTOR { return 64 }
+    if dtype == DTYPE_BALL_F64 { return 16 }
+    return 0
+}
+
+/// Validates a `TensorView128` descriptor in O(1) without touching payload bytes:
+///   0 = OK
+///  -1 = bad magic or version
+///  -2 = invalid dtype / ndim / device / align_log2 or flat alignment violation
+///  -3 = non-positive shape / byte_len or out-of-bounds flat slice (`flat_backing_len > 0`)
+pub fun validate_tensor_view(t: TensorView128, flat_backing_len: Int) -> Int {
+    if tv_magic(t) != JTP1_MAGIC || tv_version(t) != JTP1_VERSION {
+        return -1
+    }
+    let dt = tv_dtype(t)
+    let nd = tv_ndim(t)
+    let dev = tv_device(t)
+    let al2 = tv_align_log2(t)
+    if dt < DTYPE_F64 || dt > DTYPE_BALL_F64 || nd < 1 || nd > 4 || dev < DEV_CPU_FLAT || dev > DEV_METAL_SHARED || al2 < 3 || al2 > 12 {
+        return -2
+    }
+    if t.shape_0 <= 0 || t.byte_len <= 0 {
+        return -3
+    }
+    if nd >= 2 && t.shape_1 <= 0 {
+        return -3
+    }
+    if dev == DEV_CPU_FLAT {
+        let mask = (1 << al2) - 1
+        if t.data_ref < 0 || (t.data_ref & mask) != 0 {
+            return -2
+        }
+        if flat_backing_len > 0 && t.data_ref + t.byte_len > flat_backing_len {
+            return -3
+        }
+    }
+    return 0
+}
+
+/// O(1) zero-copy 2D transpose in Qi control plane:
+/// swaps `shape_0 <-> shape_1` and `stride_0 <-> stride_1`, clears `FLAG_CONTIGUOUS` (bit 48).
+pub fun transpose_2d(t: TensorView128) -> TensorView128 {
+    let fl = tv_flags(t) & 0xFFFE
+    let low48 = t.magic_ver_flags & 0xFFFFFFFFFFFF
+    return TensorView128(
+        magic_ver_flags: low48 | (fl << 48),
+        dtype_ndim_dev: t.dtype_ndim_dev,
+        data_ref: t.data_ref,
+        byte_len: t.byte_len,
+        shape_0: t.shape_1,
+        shape_1: t.shape_0,
+        shape_2: t.shape_2,
+        shape_3: t.shape_3,
+        stride_0: t.stride_1,
+        stride_1: t.stride_0,
+        stride_2: t.stride_2,
+        stride_3: t.stride_3,
+        scale_ref: t.scale_ref,
+        aux_ref: t.aux_ref,
+        epoch_gen: t.epoch_gen,
+        meta_hash: t.meta_hash
+    )
+}
+
+/// O(1) zero-copy row slice on a flat-buffer 2D tensor:
+/// shifts `data_ref` by `row_start * stride_0` and updates `byte_len`, `shape_0`, `meta_hash`.
+/// On out-of-bounds input, returns a zero-magic descriptor (`magic_ver_flags == 0`).
+pub fun slice_rows_flat(t: TensorView128, row_start: Int, row_count: Int) -> TensorView128 {
+    if row_start < 0 || row_count <= 0 || row_start + row_count > t.shape_0 || t.stride_0 <= 0 {
+        return TensorView128(
+            magic_ver_flags: 0,
+            dtype_ndim_dev: 0,
+            data_ref: 0,
+            byte_len: 0,
+            shape_0: 0,
+            shape_1: 0,
+            shape_2: 0,
+            shape_3: 0,
+            stride_0: 0,
+            stride_1: 0,
+            stride_2: 0,
+            stride_3: 0,
+            scale_ref: 0,
+            aux_ref: 0,
+            epoch_gen: t.epoch_gen,
+            meta_hash: 0
+        )
+    }
+    return TensorView128(
+        magic_ver_flags: t.magic_ver_flags,
+        dtype_ndim_dev: t.dtype_ndim_dev,
+        data_ref: t.data_ref + row_start * t.stride_0,
+        byte_len: row_count * t.stride_0,
+        shape_0: row_count,
+        shape_1: t.shape_1,
+        shape_2: t.shape_2,
+        shape_3: t.shape_3,
+        stride_0: t.stride_0,
+        stride_1: t.stride_1,
+        stride_2: t.stride_2,
+        stride_3: t.stride_3,
+        scale_ref: t.scale_ref,
+        aux_ref: t.aux_ref,
+        epoch_gen: t.epoch_gen,
+        meta_hash: row_count * t.shape_1
+    )
+}
+
+// ============================================================================
+// 2. `jin snap --guard-qi-dll` Binary Gate (64 B Input -> 32 B Decision)
+// ============================================================================
+
+/// Canonical 64-byte input Frame sent by `jin snap --guard-qi-dll`.
+@layout(c, size = 64)
+struct SnapGuardPod64 {
+    magic_ver: Int
+    has_license: Int
+    src_files: Int
+    changed_files: Int
+    large_artifacts: Int
+    src_bytes: Int
+    max_file_lines: Int
+    total_large_mb: Int
+}
+
+/// Canonical 32-byte decision Frame returned to `jin snap --guard-qi-dll`.
+@layout(c, size = 32)
+struct SnapGuardDecision32 {
+    allowed: Int
+    reason_code: Int
+    max_lines_seen: Int
+    policy_ver: Int
+}
+
+/// Little-endian ASCII "SGP1" = 0x31504753 (827344723).
+pub const SGP1_MAGIC: Int = 0x31504753
+pub const SGP1_VERSION: Int = 1
+
+pub const SNAP_REASON_OK: Int = 0
+pub const SNAP_REASON_MISSING_LICENSE: Int = 1
+pub const SNAP_REASON_MONOLITH_LINES: Int = 2
+pub const SNAP_REASON_TOO_MANY_LARGE_ARTIFACTS: Int = 3
+pub const SNAP_REASON_TOTAL_LARGE_MB_EXCEEDED: Int = 4
+pub const SNAP_REASON_BAD_MAGIC: Int = 5
+
+pub fun sgp1_magic() -> Int { return SGP1_MAGIC }
+pub fun sgp1_version() -> Int { return SGP1_VERSION }
+pub fun snap_reason_ok() -> Int { return SNAP_REASON_OK }
+pub fun snap_reason_missing_license() -> Int { return SNAP_REASON_MISSING_LICENSE }
+pub fun snap_reason_monolith_lines() -> Int { return SNAP_REASON_MONOLITH_LINES }
+pub fun snap_reason_too_many_large_artifacts() -> Int { return SNAP_REASON_TOO_MANY_LARGE_ARTIFACTS }
+pub fun snap_reason_total_large_mb_exceeded() -> Int { return SNAP_REASON_TOTAL_LARGE_MB_EXCEEDED }
+pub fun snap_reason_bad_magic() -> Int { return SNAP_REASON_BAD_MAGIC }
+
+pub fun pack_sgp1_magic_ver(version: Int) -> Int {
+    return (SGP1_MAGIC & 0xFFFFFFFF) | ((version & 0xFFFF) << 32)
+}
+
+/// Evaluates `SnapGuardPod64` against explicit policy limits and emits `SnapGuardDecision32`.
+pub fun eval_snap_guard(
+    p: SnapGuardPod64,
+    max_lines_limit: Int,
+    max_large_artifacts: Int,
+    max_large_mb: Int,
+    policy_ver: Int
+) -> SnapGuardDecision32 {
+    let magic = p.magic_ver & 0xFFFFFFFF
+    let ver = (p.magic_ver >> 32) & 0xFFFF
+    if magic != SGP1_MAGIC || ver != SGP1_VERSION {
+        return SnapGuardDecision32(
+            allowed: 0,
+            reason_code: SNAP_REASON_BAD_MAGIC,
+            max_lines_seen: p.max_file_lines,
+            policy_ver: policy_ver
+        )
+    }
+    if p.has_license == 0 {
+        return SnapGuardDecision32(
+            allowed: 0,
+            reason_code: SNAP_REASON_MISSING_LICENSE,
+            max_lines_seen: p.max_file_lines,
+            policy_ver: policy_ver
+        )
+    }
+    if p.max_file_lines > max_lines_limit {
+        return SnapGuardDecision32(
+            allowed: 0,
+            reason_code: SNAP_REASON_MONOLITH_LINES,
+            max_lines_seen: p.max_file_lines,
+            policy_ver: policy_ver
+        )
+    }
+    if p.large_artifacts > max_large_artifacts {
+        return SnapGuardDecision32(
+            allowed: 0,
+            reason_code: SNAP_REASON_TOO_MANY_LARGE_ARTIFACTS,
+            max_lines_seen: p.max_file_lines,
+            policy_ver: policy_ver
+        )
+    }
+    if p.total_large_mb > max_large_mb {
+        return SnapGuardDecision32(
+            allowed: 0,
+            reason_code: SNAP_REASON_TOTAL_LARGE_MB_EXCEEDED,
+            max_lines_seen: p.max_file_lines,
+            policy_ver: policy_ver
+        )
+    }
+    return SnapGuardDecision32(
+        allowed: 1,
+        reason_code: SNAP_REASON_OK,
+        max_lines_seen: p.max_file_lines,
+        policy_ver: policy_ver
+    )
+}
+
+/// Standard `jin snap --guard-qi-dll` entry point (`64 B -> 32 B`, zero JSON).
+/// Default limits: LICENSE required, `max_file_lines <= 2000`, `large_artifacts <= 8`, `total_large_mb <= 256`.
+pub fun guard_snap(p: SnapGuardPod64) -> SnapGuardDecision32 {
+    return eval_snap_guard(p, 2000, 8, 256, 1)
+}
+
+// ============================================================================
+// 3. Jin v30.1 Tier-2 Math Frames (`Motor64` PGA3D & `BallF64` Certified Ball)
+// ============================================================================
+
+/// 3D Projective Geometric Algebra Cl(3,0,1) rigid-body Motor (64 B = 8 x Float).
+/// Exact 1:1 binary layout match with Jin `stdlib/pga3d.lyi` (`DTYPE_PGA3D_MOTOR = 14`):
+///   [0]=s(1), [1]=qx(e23), [2]=qy(e31), [3]=qz(e12),
+///   [4]=dx(e01), [5]=dy(e02), [6]=dz(e03), [7]=dp(e0123).
+@layout(c, size = 64)
+struct Motor64 {
+    s: Float
+    qx: Float
+    qy: Float
+    qz: Float
+    dx: Float
+    dy: Float
+    dz: Float
+    dp: Float
+}
+
+/// Identity SE(3) PGA3D Motor (no rotation, zero translation).
+pub fun motor_identity() -> Motor64 {
+    return Motor64(s: 1.0, qx: 0.0, qy: 0.0, qz: 0.0, dx: 0.0, dy: 0.0, dz: 0.0, dp: 0.0)
+}
+
+/// Pure translation PGA3D Motor (exact match with `pga3d.lyi::motor_from_rt` at theta = 0).
+pub fun motor_from_translation(tx: Float, ty: Float, tz: Float) -> Motor64 {
+    return Motor64(
+        s: 1.0,
+        qx: 0.0,
+        qy: 0.0,
+        qz: 0.0,
+        dx: 0.5 * tx,
+        dy: 0.5 * ty,
+        dz: 0.5 * tz,
+        dp: 0.0
+    )
+}
+
+/// Geometric product `a * b` of two PGA3D Motors (preserves SE(3) rigid group structure).
+pub fun motor_mul(a: Motor64, b: Motor64) -> Motor64 {
+    let r0 = a.s * b.s - a.qx * b.qx - a.qy * b.qy - a.qz * b.qz
+    let r1 = a.s * b.qx + a.qx * b.s + a.qy * b.qz - a.qz * b.qy
+    let r2 = a.s * b.qy - a.qx * b.qz + a.qy * b.s + a.qz * b.qx
+    let r3 = a.s * b.qz + a.qx * b.qy - a.qy * b.qx + a.qz * b.s
+    let d7 = (a.s * b.dp - a.qx * b.dx - a.qy * b.dy - a.qz * b.dz) + (a.dp * b.s - a.dx * b.qx - a.dy * b.qy - a.dz * b.qz)
+    let d4 = (a.s * b.dx + a.qx * b.dp + a.qy * b.dz - a.qz * b.dy) + (a.dp * b.qx + a.dx * b.s + a.dy * b.qz - a.dz * b.qy)
+    let d5 = (a.s * b.dy - a.qx * b.dz + a.qy * b.dp + a.qz * b.dx) + (a.dp * b.qy - a.dx * b.qz + a.dy * b.s + a.dz * b.qx)
+    let d6 = (a.s * b.dz + a.qx * b.dy - a.qy * b.dx + a.qz * b.dp) + (a.dp * b.qz + a.dx * b.qy - a.dy * b.qx + a.dz * b.s)
+    return Motor64(s: r0, qx: r1, qy: r2, qz: r3, dx: d4, dy: d5, dz: d6, dp: d7)
+}
+
+/// Squared norm of the real quaternion rotor part (`== 1.0` for unit SE(3) motors).
+pub fun motor_norm_sq(m: Motor64) -> Float {
+    return m.s * m.s + m.qx * m.qx + m.qy * m.qy + m.qz * m.qz
+}
+
+/// Study dual-orthogonality residual (`s*dp + qx*dx + qy*dy + qz*dz == 0.0` on exact SE(3)).
+pub fun motor_study_residual(m: Motor64) -> Float {
+    return m.s * m.dp + m.qx * m.dx + m.qy * m.dy + m.qz * m.dz
+}
+
+/// Certified IEEE-754 Ball Arithmetic element `[mid +/- rad]` (16 B = 2 x Float).
+/// Exact 1:1 binary layout match with Jin `stdlib/ball_linalg.lyi` (`DTYPE_BALL_F64 = 15`).
+@layout(c, size = 16)
+struct BallF64 {
+    mid: Float
+    rad: Float
+}
+
+/// Conservative binary64 rounding upper bound matching Jin `ball_linalg.lyi::eps_pad()`.
+pub const BALL_EPS_PAD: Float = 0.00000000000000025
+
+priv fun ball_abs_f(x: Float) -> Float {
+    if x < 0.0 { return -x }
+    return x
+}
+
+pub fun ball_exact(x: Float) -> BallF64 {
+    return BallF64(mid: x, rad: 0.0)
+}
+
+pub fun ball_valid(b: BallF64) -> Bool {
+    return b.rad >= 0.0
+}
+
+/// Returns `true` when 0 lies inside `[mid - rad, mid + rad]` (singular / uncertain sign).
+pub fun ball_contains_zero(b: BallF64) -> Bool {
+    return ball_abs_f(b.mid) <= b.rad
+}
+
+pub fun ball_add(a: BallF64, b: BallF64) -> BallF64 {
+    let m = a.mid + b.mid
+    let r = a.rad + b.rad + ball_abs_f(m) * BALL_EPS_PAD
+    return BallF64(mid: m, rad: r)
+}
+
+pub fun ball_sub(a: BallF64, b: BallF64) -> BallF64 {
+    let m = a.mid - b.mid
+    let r = a.rad + b.rad + ball_abs_f(m) * BALL_EPS_PAD
+    return BallF64(mid: m, rad: r)
+}
+
+pub fun ball_mul(a: BallF64, b: BallF64) -> BallF64 {
+    let m = a.mid * b.mid
+    let r = ball_abs_f(a.mid) * b.rad + ball_abs_f(b.mid) * a.rad + a.rad * b.rad + ball_abs_f(m) * BALL_EPS_PAD
+    return BallF64(mid: m, rad: r)
+}

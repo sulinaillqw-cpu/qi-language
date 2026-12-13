@@ -500,6 +500,59 @@ unsafe extern "C" fn cb_invoke_pod(env: NapiEnv, info: NapiCallbackInfo) -> Napi
     })
 }
 
+unsafe extern "C" fn cb_invoke_frame_batch(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_cb(env, info, |env, info, t| {
+        let [a0, a1, a2, a3, a4, a5, a6] = get_args::<7>(env, info, t).map_err(str::to_owned)?;
+        let fn_h = read_i64(env, a0, t).map_err(str::to_owned)?;
+        let count = read_u32(env, a1, t).map_err(str::to_owned)? as usize;
+
+        let mut in_is_buf = false;
+        if (t.is_buffer)(env, a2, &mut in_is_buf) != NAPI_OK || !in_is_buf {
+            return Err("expected Node Buffer argument".to_owned());
+        }
+        let mut in_ptr = ptr::null_mut();
+        let mut in_len = 0usize;
+        if (t.get_buffer_info)(env, a2, &mut in_ptr, &mut in_len) != NAPI_OK {
+            return Err("napi_get_buffer_info failed".to_owned());
+        }
+        if in_len > MAX_NAPI_BUFFER_BYTES {
+            return Err("buffer exceeds 32 MiB limit".to_owned());
+        }
+
+        let out_slice = read_buf_mut_slice(env, a3, t).map_err(str::to_owned)?;
+        let max_ins = read_i64(env, a4, t).map_err(str::to_owned)?.max(0) as u64;
+        let timeout_ms = read_i64(env, a5, t).map_err(str::to_owned)?.max(0) as u64;
+        let cancel_h = read_i64(env, a6, t).map_err(str::to_owned)?;
+
+        // Check aliasing between `in_ptr` and `out_slice` before zero-copy borrow.
+        let in_start = in_ptr as usize;
+        let in_end = in_start.saturating_add(in_len);
+        let out_start = out_slice.as_ptr() as usize;
+        let out_end = out_start.saturating_add(out_slice.len());
+        let overlaps = in_len > 0 && !out_slice.is_empty() && in_start < out_end && out_start < in_end;
+
+        let owned_in;
+        let in_slice: &[u8] = if in_len == 0 || in_ptr.is_null() {
+            &[]
+        } else if overlaps {
+            owned_in = slice::from_raw_parts(in_ptr as *const u8, in_len).to_vec();
+            &owned_in
+        } else {
+            slice::from_raw_parts(in_ptr as *const u8, in_len)
+        };
+
+        let rc = match api::invoke_frame_batch(
+            fn_h, count, in_slice, out_slice, max_ins, timeout_ms, cancel_h,
+        ) {
+            Ok(_) => 0i32,
+            Err((_, code)) => code,
+        };
+        let mut out = ptr::null_mut();
+        (t.create_int32)(env, rc, &mut out);
+        Ok(out)
+    })
+}
+
 unsafe extern "C" fn cb_registry_invoke_pod(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     wrap_cb(env, info, |env, info, t| {
         let [a0, a1, a2, a3, a4, a5, a6, a7] = get_args::<8>(env, info, t).map_err(str::to_owned)?;
@@ -599,6 +652,8 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
         (b"signRule\0", cb_sign_rule),
         (b"functionPodLayout\0", cb_function_pod_layout),
         (b"invokePod\0", cb_invoke_pod),
+        (b"invokeFrameBatch\0", cb_invoke_frame_batch),
+        (b"invokePodBatch\0", cb_invoke_frame_batch),
         (b"registryInvokePod\0", cb_registry_invoke_pod),
         (b"invokeBin\0", cb_invoke_bin),
         (b"registryInvokeBin\0", cb_registry_invoke_bin),

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 struct Symbol {
     canonical: String,
     is_type: bool,
+    is_const: bool,
     is_private: bool,
 }
 
@@ -79,19 +80,24 @@ fn resolve_namespaces(
         }
         let qualified = unit.module.is_some() || package.is_some() || implicit_nested(unit);
         let mut symbols = BTreeMap::new();
-        for (short, span, is_type, is_private) in unit
+        for (short, span, is_type, is_const, is_private) in unit
             .functions
             .iter()
-            .map(|decl| (&decl.name, decl.name_span, false, decl.is_private))
+            .map(|decl| (&decl.name, decl.name_span, false, false, decl.is_private))
+            .chain(
+                unit.consts
+                    .iter()
+                    .map(|decl| (&decl.name, decl.name_span, false, true, decl.is_private)),
+            )
             .chain(
                 unit.types
                     .iter()
-                    .map(|decl| (&decl.name, decl.name_span, true, decl.is_private)),
+                    .map(|decl| (&decl.name, decl.name_span, true, false, decl.is_private)),
             )
             .chain(
                 unit.interfaces
                     .iter()
-                    .map(|decl| (&decl.name, decl.name_span, true, decl.is_private)),
+                    .map(|decl| (&decl.name, decl.name_span, true, false, decl.is_private)),
             )
         {
             observe_semantic(observe, span)?;
@@ -102,8 +108,10 @@ fn resolve_namespaces(
                     span,
                 ));
             }
-            let entry =
-                package.is_none() && !is_type && matches!(short.as_str(), "main" | "app_main");
+            let entry = package.is_none()
+                && !is_type
+                && !is_const
+                && matches!(short.as_str(), "main" | "app_main");
             let flat_prelude_shadow = !qualified
                 && is_type
                 && matches!(short.as_str(), "Option" | "Result")
@@ -124,6 +132,7 @@ fn resolve_namespaces(
                     Symbol {
                         canonical: canonical.clone(),
                         is_type,
+                        is_const,
                         is_private,
                     },
                 )
@@ -260,6 +269,15 @@ fn resolve_namespaces(
                 resolver.block(&mut method.decl.body, 0)?;
             }
         }
+        for decl in &mut unit.consts {
+            resolver.local_names.borrow_mut().clear();
+            resolver.set_type_parameters(&[]);
+            decl.name = namespace.symbols[&decl.name].canonical.clone();
+            if let Some(ty) = &mut decl.ty {
+                resolver.ty(ty)?;
+            }
+            resolver.expression(&mut decl.value, 0)?;
+        }
         for function in &mut unit.functions {
             resolver.local_names.borrow_mut().clear();
             resolver.set_type_parameters(&function.type_params);
@@ -351,6 +369,7 @@ fn unit_span(unit: &SourceUnit) -> Span {
         .as_ref()
         .map(|module| module.span)
         .or_else(|| unit.imports.first().map(|import| import.span))
+        .or_else(|| unit.consts.first().map(|decl| decl.name_span))
         .or_else(|| unit.functions.first().map(|function| function.name_span))
         .or_else(|| unit.types.first().map(|declaration| declaration.name_span))
         .or_else(|| unit.interfaces.first().map(|iface| iface.name_span))
@@ -586,9 +605,30 @@ impl Resolver<'_> {
                     self.expression(value, depth + 1)?;
                     self.local_names.borrow_mut().insert(name.clone());
                 }
-                Stmt::Assign { value, .. }
-                | Stmt::Yield { value, .. }
-                | Stmt::Expr { expr: value, .. } => self.expression(value, depth + 1)?,
+                Stmt::Assign {
+                    name,
+                    name_span,
+                    value,
+                    ..
+                } => {
+                    if !self.local_names.borrow().contains(name.as_str())
+                        && self
+                            .namespace
+                            .symbols
+                            .get(name.as_str())
+                            .is_some_and(|s| s.is_const)
+                    {
+                        return Err(semantic(
+                            "QI4704",
+                            format!("cannot assign to constant `{name}`"),
+                            *name_span,
+                        ));
+                    }
+                    self.expression(value, depth + 1)?;
+                }
+                Stmt::Yield { value, .. } | Stmt::Expr { expr: value, .. } => {
+                    self.expression(value, depth + 1)?;
+                }
                 Stmt::Return { value, .. } => {
                     if let Some(value) = value {
                         self.expression(value, depth + 1)?;

@@ -67,7 +67,10 @@ export class BoundFunction {
   readonly signature: Record<string, unknown>;
   invoke<T = unknown>(args?: unknown, options?: InvokeOptions): InvocationResult<T>;
   podLayout(): { inBytes: number; outBytes: number };
+  frameLayout(): { inBytes: number; outBytes: number };
   invokePod(inBuf: Buffer, outBuf: Buffer, options?: InvokeOptions): Buffer;
+  invokeFrameBatch(count: number, inBuf: Buffer, outBuf: Buffer, options?: InvokeOptions): Buffer;
+  invokePodBatch(count: number, inBuf: Buffer, outBuf: Buffer, options?: InvokeOptions): Buffer;
   invokeBin<T = unknown>(args?: unknown, options?: InvokeOptions): T;
   close(): void;
 }

@@ -263,16 +263,18 @@ impl ReplSession {
             return Ok(());
         }
 
-        // Top-level imports and declarations (`import`, `fun`, `struct`, `enum`).
+        // Top-level imports and declarations (`import`, `const`, `fun`, `struct`, `enum`, `@layout(c)`).
         if matches!(
             first,
             Some(
                 lexer::TokenKind::KwImport
+                    | lexer::TokenKind::KwConst
                     | lexer::TokenKind::KwFun
                     | lexer::TokenKind::KwStruct
                     | lexer::TokenKind::KwEnum
                     | lexer::TokenKind::KwInterface
                     | lexer::TokenKind::KwImpl
+                    | lexer::TokenKind::At
             )
         ) {
             return self.apply_top_level(trimmed, out);

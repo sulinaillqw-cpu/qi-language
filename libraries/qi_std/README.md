@@ -12,6 +12,7 @@
 - **`qi_std.codec`**：纯 Qi 零 `unsafe` 字节与文本编解码模块，覆盖严格 RFC 3629 UTF-8（拒收过长编码与代理对）、RFC 4648 Hex（`hex_encode`/`hex_decode`/`is_valid_hex`）、标准 Base64（`base64_encode`/`base64_decode`，校验规范尾比特）、JWT/JWS 兼容 Base64URL（`base64url_encode`/`base64url_decode`）与 RFC 3986 URL 百分号编解码（`url_encode`/`url_decode`）。
 - **`qi_std.hash`**：零 `unsafe` 确定性密码学摘要与签名验签模块，提供 NIST FIPS 180-4 `sha256`/`sha256_bytes`、RFC 2104 / RFC 4231 `hmac_sha256`/`hmac_sha256_bytes`（支持超 64 字节密钥预哈希）、防时序侧信道 `constant_time_eq` 以及高速非密码学分片哈希 `fnv1a_32`（内部实现通过 `priv` 封装）。在共享字节码 v14 下，`sha256`/`hmac_sha256`/`constant_time_eq` 直接由受检 VM 原生纯 Rust 原语执行（微秒级，按 64 字节块精确扣减 `value_work` 并支持取消/超时检查），`sha256_bytes`/`hmac_sha256_bytes`/`fnv1a_32` 由原生受检 64 位位运算加速。
 - **`qi_std.jwt`**：纯 Qi 零 `unsafe` RFC 7519 JWT 解析、声明校验与 HS256 签发/验签模块（`decode_unverified` / `check_time_claims` / `verify_hs256` / `sign_hs256` / `claim_string_or` / `claim_int_or` / `claim_bool_or`），严格锁定 `alg == "HS256"` 防 `alg: "none"` 与算法混淆攻击、复用 `qi_std.json` 拒收重复键，并以调用方显式传入 UTC 秒时间戳校验 `exp`/`nbf`。
+- **`qi_std.jin_abi`**：与金语言 Jin v30.1 逐字节对齐的零 JSON 固定帧与张量视图契约模块（`TensorView128` 128B `JTP-1` 零拷贝张量描述符与 O(1) 转置/行切片/校验、`SnapGuardPod64`→`SnapGuardDecision32` 二进制门禁、`Motor64` 64B PGA3D 刚体运动子、`BallF64` 16B 认证球数 `[mid ± rad]`，以及 `lyi-cabi/1.0` 编译期 `pub const` 常量）。
 
 消费者的 qi.toml 可写成下面的形式。路径相对消费者的项目目录解析。
 

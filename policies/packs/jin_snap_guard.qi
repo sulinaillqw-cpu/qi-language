@@ -1,0 +1,95 @@
+// Standalone zero-import Qi policy for `jin snap --guard-qi-dll`.
+// Compiles under `"include_std": "none"` in < 1 ms and executes on the
+// unboxed x86-64 POD JIT hot path (`64 B -> 32 B`, zero JSON, zero handles leaked).
+//
+// Canonical layout matches `qi_std.jin_abi`, `qi_host_sdk::pod`, and `qi_runtime_capi.h`.
+
+@repr(c, size = 64)
+struct SnapGuardPod64 {
+    magic_ver: Int
+    has_license: Int
+    src_files: Int
+    changed_files: Int
+    large_artifacts: Int
+    src_bytes: Int
+    max_file_lines: Int
+    total_large_mb: Int
+}
+
+@repr(c, size = 32)
+struct SnapGuardDecision32 {
+    allowed: Int
+    reason_code: Int
+    max_lines_seen: Int
+    policy_ver: Int
+}
+
+/// Standard `jin snap --guard-qi-dll` binary gate entry point (`64 B -> 32 B`).
+///   reason_code: 0=OK, 1=missing LICENSE, 2=monolith file lines > 2000,
+///                3=too many large artifacts (> 8), 4=total large MB > 256, 5=bad SGP1 magic/ver.
+pub fun guard_snap(p: SnapGuardPod64) -> SnapGuardDecision32 {
+    let magic = p.magic_ver & 0xFFFFFFFF
+    let ver = (p.magic_ver >> 32) & 0xFFFF
+    if magic != 0x31504753 || ver != 1 {
+        return SnapGuardDecision32(
+            allowed: 0,
+            reason_code: 5,
+            max_lines_seen: p.max_file_lines,
+            policy_ver: 1
+        )
+    }
+    if p.has_license == 0 {
+        return SnapGuardDecision32(
+            allowed: 0,
+            reason_code: 1,
+            max_lines_seen: p.max_file_lines,
+            policy_ver: 1
+        )
+    }
+    if p.max_file_lines > 2000 {
+        return SnapGuardDecision32(
+            allowed: 0,
+            reason_code: 2,
+            max_lines_seen: p.max_file_lines,
+            policy_ver: 1
+        )
+    }
+    if p.large_artifacts > 8 {
+        return SnapGuardDecision32(
+            allowed: 0,
+            reason_code: 3,
+            max_lines_seen: p.max_file_lines,
+            policy_ver: 1
+        )
+    }
+    if p.total_large_mb > 256 {
+        return SnapGuardDecision32(
+            allowed: 0,
+            reason_code: 4,
+            max_lines_seen: p.max_file_lines,
+            policy_ver: 1
+        )
+    }
+    return SnapGuardDecision32(
+        allowed: 1,
+        reason_code: 0,
+        max_lines_seen: p.max_file_lines,
+        policy_ver: 1
+    )
+}
+
+fun main() {
+    let ok_in = SnapGuardPod64(
+        magic_ver: 0x31504753 | (1 << 32),
+        has_license: 1,
+        src_files: 42,
+        changed_files: 5,
+        large_artifacts: 1,
+        src_bytes: 120000,
+        max_file_lines: 650,
+        total_large_mb: 12
+    )
+    let d = guard_snap(ok_in)
+    assert(d.allowed == 1 && d.reason_code == 0 && d.max_lines_seen == 650 && d.policy_ver == 1)
+    println("JIN_SNAP_GUARD_OK")
+}

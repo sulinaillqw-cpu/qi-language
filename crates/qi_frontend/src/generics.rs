@@ -28,6 +28,7 @@ pub(super) fn specialize_units(
         units: units
             .iter()
             .map(|unit| SourceUnit {
+                consts: Vec::new(),
                 functions: Vec::new(),
                 types: Vec::new(),
                 interfaces: Vec::new(),

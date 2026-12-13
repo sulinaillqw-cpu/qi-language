@@ -141,6 +141,8 @@ pub enum TokenKind {
     ShlEq,
     /// `fun`
     KwFun,
+    /// `const`
+    KwConst,
     KwModule,
     KwImport,
     KwStruct,
@@ -1315,6 +1317,7 @@ fn is_ident_continue(byte: u8) -> bool {
 fn keyword_or_ident(word: &str) -> TokenKind {
     match word {
         "fun" => TokenKind::KwFun,
+        "const" => TokenKind::KwConst,
         "module" => TokenKind::KwModule,
         "import" => TokenKind::KwImport,
         "struct" => TokenKind::KwStruct,
@@ -1401,6 +1404,7 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::CaretEq => "^=",
         TokenKind::ShlEq => "<<=",
         TokenKind::KwFun => "fun",
+        TokenKind::KwConst => "const",
         TokenKind::KwModule => "module",
         TokenKind::KwImport => "import",
         TokenKind::KwStruct => "struct",

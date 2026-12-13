@@ -283,6 +283,7 @@ impl<'t> Parser<'t, '_> {
             });
             self.skip_newlines()?;
         }
+        let mut consts = Vec::new();
         let mut functions = Vec::new();
         let mut types = Vec::new();
         let mut interfaces = Vec::new();
@@ -306,6 +307,7 @@ impl<'t> Parser<'t, '_> {
                             self.tokens.get(self.pos + 1).map(|t| &t.kind),
                             Some(
                                 TokenKind::KwFun
+                                    | TokenKind::KwConst
                                     | TokenKind::KwStruct
                                     | TokenKind::KwEnum
                                     | TokenKind::KwInterface
@@ -322,10 +324,19 @@ impl<'t> Parser<'t, '_> {
                 Some(TokenKind::KwStruct) => {
                     types.push(self.parse_type_decl(is_private, repr_attr)?)
                 }
+                Some(TokenKind::KwConst) => {
+                    if let Some(attr) = repr_attr {
+                        return Err(self.error(
+                            "`@layout(c)` / `@repr(c)` is only supported on `struct` declarations, not `const`",
+                            attr.span,
+                        ));
+                    }
+                    consts.push(self.parse_const_decl(vis_span, is_private)?)
+                }
                 Some(TokenKind::KwEnum) => {
                     if let Some(attr) = repr_attr {
                         return Err(self.error(
-                            "`@repr(c)` is only supported on `struct` declarations, not `enum`",
+                            "`@layout(c)` / `@repr(c)` is only supported on `struct` declarations, not `enum`",
                             attr.span,
                         ));
                     }
@@ -334,7 +345,7 @@ impl<'t> Parser<'t, '_> {
                 Some(TokenKind::KwInterface) => {
                     if let Some(attr) = repr_attr {
                         return Err(self.error(
-                            "`@repr(c)` is only supported on `struct` declarations, not `interface`",
+                            "`@layout(c)` / `@repr(c)` is only supported on `struct` declarations, not `interface`",
                             attr.span,
                         ));
                     }
@@ -343,7 +354,7 @@ impl<'t> Parser<'t, '_> {
                 Some(TokenKind::KwImpl) => {
                     if let Some(attr) = repr_attr {
                         return Err(self.error(
-                            "`@repr(c)` is only supported on `struct` declarations, not `impl`",
+                            "`@layout(c)` / `@repr(c)` is only supported on `struct` declarations, not `impl`",
                             attr.span,
                         ));
                     }
@@ -352,7 +363,7 @@ impl<'t> Parser<'t, '_> {
                 _ => {
                     if let Some(attr) = repr_attr {
                         return Err(self.error(
-                            "`@repr(c)` must immediately precede a `struct` declaration",
+                            "`@layout(c)` / `@repr(c)` must immediately precede a `struct` declaration",
                             attr.span,
                         ));
                     }
@@ -364,6 +375,7 @@ impl<'t> Parser<'t, '_> {
             path: path.to_string(),
             module,
             imports,
+            consts,
             functions,
             types,
             interfaces,
@@ -371,22 +383,56 @@ impl<'t> Parser<'t, '_> {
         })
     }
 
-    /// ReprAttr := `@` `repr` `(` `c` (`,` `size` `=` Int)? `)`
+    /// ConstDecl := (`pub` | `priv`)? `const` Ident (`:` Type)? `=` Expr
+    fn parse_const_decl(
+        &mut self,
+        vis_span: Option<Span>,
+        is_private: bool,
+    ) -> Result<ConstDecl, ParseError> {
+        self.observe()?;
+        let kw_span = self.expect(TokenKind::KwConst, "`const`")?;
+        let start_span = vis_span.unwrap_or(kw_span);
+        let (name, name_span) = self.expect_ident("constant name")?;
+        let ty = if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
+            self.pos += 1;
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect(TokenKind::Eq, "`=` after constant name")?;
+        let value = self.parse_expr()?;
+        self.end_of_statement()?;
+        Ok(ConstDecl {
+            name,
+            name_span,
+            span: start_span.cover(value.span).unwrap_or(start_span),
+            ty,
+            value,
+            is_private,
+        })
+    }
+
+    /// ReprAttr := `@` (`layout` | `repr`) `(` `c` (`,` `size` `=` Int)? `)`
     fn parse_repr_attr(&mut self) -> Result<StructRepr, ParseError> {
         self.observe()?;
         let start = self.expect(TokenKind::At, "`@`")?;
-        let (attr_name, attr_span) = self.expect_ident("attribute name (expected `repr`)")?;
-        if attr_name != "repr" {
+        let (attr_name, attr_span) =
+            self.expect_ident("attribute name (expected `layout` or `repr`)")?;
+        if attr_name != "layout" && attr_name != "repr" {
             return Err(self.error(
-                format!("unknown attribute `@{attr_name}`; only `@repr(c)` and `@repr(c, size = N)` are supported"),
+                format!(
+                    "unknown attribute `@{attr_name}`; only `@layout(c)` / `@repr(c)` and `size = N` are supported"
+                ),
                 attr_span,
             ));
         }
-        self.expect(TokenKind::LParen, "`(` after `@repr`")?;
+        self.expect(TokenKind::LParen, &format!("`(` after `@{attr_name}`"))?;
         let (abi, abi_span) = self.expect_ident("layout ABI (`c`)")?;
         if abi != "c" {
             return Err(self.error(
-                format!("unsupported `@repr({abi})`; expected `@repr(c)` or `@repr(c, size = N)`"),
+                format!(
+                    "unsupported `@{attr_name}({abi})`; expected `@{attr_name}(c)` or `@{attr_name}(c, size = N)`"
+                ),
                 abi_span,
             ));
         }
@@ -396,7 +442,9 @@ impl<'t> Parser<'t, '_> {
             let (key, key_span) = self.expect_ident("`size`")?;
             if key != "size" {
                 return Err(self.error(
-                    format!("unknown `@repr(c, ...)` option `{key}`; expected `size = N`"),
+                    format!(
+                        "unknown `@{attr_name}(c, ...)` option `{key}`; expected `size = N`"
+                    ),
                     key_span,
                 ));
             }
@@ -407,7 +455,10 @@ impl<'t> Parser<'t, '_> {
                     span,
                 }) => {
                     let parsed = usize::try_from(*value).map_err(|_| {
-                        self.error("`@repr(c, size = N)` requires a non-negative byte size", *span)
+                        self.error(
+                            format!("`@{attr_name}(c, size = N)` requires a non-negative byte size"),
+                            *span,
+                        )
                     })?;
                     expected_size = Some(parsed);
                 }
@@ -419,7 +470,7 @@ impl<'t> Parser<'t, '_> {
                 }
             }
         }
-        let end = self.expect(TokenKind::RParen, "`)` after `@repr(...)`")?;
+        let end = self.expect(TokenKind::RParen, &format!("`)` after `@{attr_name}(...)`"))?;
         self.end_of_statement()?;
         Ok(StructRepr {
             expected_size,

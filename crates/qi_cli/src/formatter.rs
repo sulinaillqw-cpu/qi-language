@@ -46,6 +46,7 @@ fn is_keyword(kind: &TokenKind) -> bool {
     matches!(
         kind,
         TokenKind::KwFun
+            | TokenKind::KwConst
             | TokenKind::KwModule
             | TokenKind::KwImport
             | TokenKind::KwStruct
