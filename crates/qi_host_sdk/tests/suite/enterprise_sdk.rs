@@ -560,3 +560,111 @@ fun main() {}
         }
     }
 }
+
+#[test]
+fn v180_math_dispatch_and_semantic_vault_end_to_end() {
+    use qi_host_sdk::{
+        Markov2PrefetchConfig, MathRouteFrame, MathWorkloadFrame, NodeVaultConfig,
+        QiSemanticVaultRouter, MATH_ENGINE_JIN_PGA3D_MOTOR, MATH_ERR_HIGH_D_FMM_FORBIDDEN,
+        MATH_ROUTE_OK, MATH_WORKLOAD_LOW_D_3D_SPATIAL, MATH_WORKLOAD_RIGID_3D_KINEMATICS,
+    };
+
+    // 1. `qi_std.math` unified dispatch & Motor3D/Ball64 end-to-end
+    let src = r#"
+import qi_std.math as m
+pub fun route(spec: m.MathWorkloadFrame) -> m.MathRouteFrame {
+    return m.route_math_op(spec)
+}
+pub fun motor_check(tx: Float) -> Bool {
+    let mt = m.Motor3D::from_translation(tx, 0.0, 0.0)
+    let p = mt.transform_point(m.Point3D(x: 1.0, y: 2.0, z: 3.0))
+    let b = m.Ball64::exact(p.x).div(m.Ball64::exact(2.0))
+    return mt.is_valid_se3(0.000000001) && b.is_valid() && b.mid == (1.0 + tx) / 2.0
+}
+fun main() {}
+"#;
+    let prog = Program::compile_with_std(
+        &[QiSourceFile {
+            name: "src/main.qi".to_owned(),
+            text: src.to_owned(),
+        }],
+        StdAttachmentMode::Auto,
+    )
+    .expect("compile qi_std.math e2e");
+    let lim = OperationLimits::default();
+    let f_route = prog.bind_any("route").unwrap();
+    let mut out32 = [0u8; 32];
+    prog.invoke_pod(
+        &f_route,
+        &MathWorkloadFrame {
+            workload_kind: MATH_WORKLOAD_RIGID_3D_KINEMATICS,
+            dim: 3,
+            ..Default::default()
+        }
+        .to_frame_bytes(),
+        &mut out32,
+        &lim,
+    )
+    .unwrap();
+    let ok_dec = MathRouteFrame::from_frame_bytes(&out32).unwrap();
+    assert_eq!(ok_dec.status_code, MATH_ROUTE_OK);
+    assert_eq!(ok_dec.engine_id, MATH_ENGINE_JIN_PGA3D_MOTOR);
+
+    prog.invoke_pod(
+        &f_route,
+        &MathWorkloadFrame {
+            workload_kind: MATH_WORKLOAD_LOW_D_3D_SPATIAL,
+            dim: 128,
+            ..Default::default()
+        }
+        .to_frame_bytes(),
+        &mut out32,
+        &lim,
+    )
+    .unwrap();
+    let bad_dec = MathRouteFrame::from_frame_bytes(&out32).unwrap();
+    assert_eq!(bad_dec.status_code, MATH_ERR_HIGH_D_FMM_FORBIDDEN);
+
+    let f_motor = prog.bind_any("motor_check").unwrap();
+    let res = prog
+        .invoke_json_bytes(&f_motor, b"[5.0]", &lim, &ServiceLimits::default())
+        .unwrap();
+    assert_eq!(res.value, serde_json::json!(true));
+
+    // 2. `QiSemanticVaultRouter` linking 2-bit FWHT recall + bounded POD NodeVault
+    let mut router = QiSemanticVaultRouter::new(
+        64,
+        0x1800,
+        NodeVaultConfig {
+            max_resident_nodes: 4,
+            max_resident_bytes: 0,
+            base_admission_k: 1,
+            storm_admission_k: 3,
+            aging_window: 256,
+        },
+        Markov2PrefetchConfig::default(),
+    )
+    .unwrap();
+    let mut vecs = Vec::new();
+    for i in 0..8usize {
+        let mut v = vec![0.0f32; 64];
+        v[i] = 1.0;
+        let art = Program::compile(
+            &format!("r{i}.qi"),
+            &format!("@layout(c, size = 8)\nstruct I {{ x: Int }}\n@layout(c, size = 8)\nstruct O {{ y: Int }}\npub fun f(a: I) -> O {{ return O(y: a.x * 10 + {i}) }}\nfun main() {{}}"),
+        )
+        .unwrap()
+        .to_artifact_bytes()
+        .unwrap();
+        router.register_artifact(&v, "f", art).unwrap();
+        vecs.push(v);
+    }
+    let mut out8 = [0u8; 8];
+    let hit = router
+        .route_and_invoke_pod(&vecs[5], 2, 8, &7i64.to_le_bytes(), &mut out8, &lim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.winner_index, 5);
+    assert_eq!(i64::from_le_bytes(out8), 75);
+    assert!(router.metrics().vault.peak_resident_nodes <= 4);
+}

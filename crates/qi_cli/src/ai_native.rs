@@ -25,7 +25,8 @@ use crate::CliError;
 pub(crate) const LLMS_TXT: &str = include_str!("../../../llms.txt");
 
 pub(crate) const KNOWN_STD_MODULES: &[&str] = &[
-    "codec", "datetime", "decimal", "hash", "json", "jwt", "list", "net", "pattern", "set", "text",
+    "bytes", "codec", "datetime", "decimal", "hash", "jin_abi", "json", "jwt", "list", "math",
+    "net", "pattern", "set", "text",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

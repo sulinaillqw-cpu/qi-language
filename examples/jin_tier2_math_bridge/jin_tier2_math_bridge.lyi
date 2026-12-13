@@ -1,0 +1,282 @@
+module jin_tier2_math_bridge version 1
+
+# Real Jin v30.1 Tier-2 Math Library Export Bridge (`lyi-cabi/1.0` + `jin_pod_v1_*`).
+#
+# Compiled natively by `F:\lianyi编程语言\bin\lyi.exe library` into a standalone
+# x86-64 shared library (`jin_tier2_math.dll`) exposing ALL 5 Jin v30.1 Tier-2
+# mathematical libraries over Qi's zero-JSON `JTP-1` / `QI_JIN_POD_ABI_V1` protocol:
+#   1. `jin_pod_v1_pga3d_step`       -> `stdlib/pga3d.lyi` (SE(3) Cl(3,0,1) Motor)
+#   2. `jin_pod_v1_spectral_conv`    -> `stdlib/spectral_ops.lyi` (O(N log N) FFT conv)
+#   3. `jin_pod_v1_tensor_tt_mpo4`   -> `stdlib/tensor_net.lyi` (4-mode TT-MPO contraction)
+#   4. `jin_pod_v1_symplectic_step`  -> `stdlib/symplectic_lie.lyi` (Velocity-Verlet + SO(3))
+#   5. `jin_pod_v1_ball_lu_solve`    -> `stdlib/ball_linalg.lyi` (Certified BallF64 LU)
+
+import pga from "pga3d.lyi"
+import spec from "spectral_ops.lyi"
+import tnet from "tensor_net.lyi"
+import symp from "symplectic_lie.lyi"
+import blin from "ball_linalg.lyi"
+
+func bytes_to_buf(src: Bytes, src_off: Int, len: Int) -> Buffer
+    var b: Buffer = buffer_new(len)
+    var i: Int = 0
+    while i < len do
+        buffer_set(b, i, byte_at(src, src_off + i))
+        i = i + 1
+    end
+    return b
+end
+
+func copy_buf_into(dst: Buffer, dst_off: Int, src: Buffer, len: Int) -> Unit
+    var i: Int = 0
+    while i < len do
+        buffer_set(dst, dst_off + i, buffer_get(src, i))
+        i = i + 1
+    end
+end
+
+func getf(b: Buffer, idx: Int) -> Float64
+    return float64_from_bits(load_int(b, idx * 8))
+end
+
+func putf(b: Buffer, idx: Int, v: Float64) -> Unit
+    store_int(b, idx * 8, float_bits(v))
+end
+
+# Validate 128-byte JTP-1 header prefix (`magic == 0x3150544A = 827348042`, `ver == 1`, `dtype == expected_dtype`).
+func check_jtp1_header(in_bytes: Bytes, expected_dtype: Int) -> Int
+    if byte_count(in_bytes) < 128 then
+        return 4
+    end
+    var hdr: Buffer = bytes_to_buf(in_bytes, 0, 128)
+    var mvf: Int = load_int(hdr, 0)
+    var magic: Int = bit_and(mvf, 4294967295)
+    var ver: Int = bit_and(bit_shr(mvf, 32), 65535)
+    if magic != 827348042 or ver != 1 then
+        return 4
+    end
+    var dnd: Int = load_int(hdr, 8)
+    var dtype: Int = bit_and(dnd, 255)
+    if dtype != expected_dtype then
+        return 4
+    end
+    return 0
+end
+
+# ============================================================================
+# 1. PGA3D Cl(3,0,1) Rigid Motor Composition + Normalization + Point Transform
+# Input  (280 B): [128B JTP-1 (dtype=14) | Motor64 a (64B) | Motor64 b (64B) | Point3D (24B)]
+# Output  (96 B): [Motor64 norm(a*b) (64B) | Point3D transformed (24B) | study_residual (8B)]
+# ============================================================================
+export func jin_pod_v1_pga3d_step(
+    in_bytes: Bytes,
+    out_buf: Buffer,
+    out_written: Buffer,
+    cancel_ptr: Int,
+    deadline_ms: Int
+) -> Int
+    if check_jtp1_header(in_bytes, 14) != 0 then
+        return 4
+    end
+    if byte_count(in_bytes) < 280 or buffer_len(out_buf) < 96 then
+        return 4
+    end
+    var ma: Buffer = bytes_to_buf(in_bytes, 128, 64)
+    var mb: Buffer = bytes_to_buf(in_bytes, 192, 64)
+    var pt: Buffer = bytes_to_buf(in_bytes, 256, 24)
+    var mc: Buffer = buffer_new(64)
+    pga.motor_mul(ma, mb, mc)
+    pga.motor_normalize(mc)
+
+    # Exact f64 transform using motor_to_mat4(mc) * (px, py, pz, 1)
+    var mat4: Buffer = buffer_new(128)
+    pga.motor_to_mat4(mc, mat4)
+    var px: Float64 = getf(pt, 0)
+    var py: Float64 = getf(pt, 1)
+    var pz: Float64 = getf(pt, 2)
+    var ox: Float64 = getf(mat4, 0) * px + getf(mat4, 1) * py + getf(mat4, 2) * pz + getf(mat4, 3)
+    var oy: Float64 = getf(mat4, 4) * px + getf(mat4, 5) * py + getf(mat4, 6) * pz + getf(mat4, 7)
+    var oz: Float64 = getf(mat4, 8) * px + getf(mat4, 9) * py + getf(mat4, 10) * pz + getf(mat4, 11)
+
+    var study: Float64 = getf(mc, 0) * getf(mc, 7) + getf(mc, 1) * getf(mc, 4) + getf(mc, 2) * getf(mc, 5) + getf(mc, 3) * getf(mc, 6)
+
+    copy_buf_into(out_buf, 0, mc, 64)
+    putf(out_buf, 8, ox)
+    putf(out_buf, 9, oy)
+    putf(out_buf, 10, oz)
+    putf(out_buf, 11, study)
+    store_int(out_written, 0, 96)
+    return 0
+end
+
+# ============================================================================
+# 2. Spectral O(N log N) Circular Convolution (Radix-2 Cooley-Tukey FFT)
+# Input  (136 + 16*N B): [128B JTP-1 (dtype=1) | N: i64 | sig[N]: f64 | ker[N]: f64]
+# Output (8*N B):        [conv_fft(sig, ker)[N]: f64]
+# ============================================================================
+export func jin_pod_v1_spectral_conv(
+    in_bytes: Bytes,
+    out_buf: Buffer,
+    out_written: Buffer,
+    cancel_ptr: Int,
+    deadline_ms: Int
+) -> Int
+    if check_jtp1_header(in_bytes, 1) != 0 then
+        return 4
+    end
+    if byte_count(in_bytes) < 136 then
+        return 4
+    end
+    var meta: Buffer = bytes_to_buf(in_bytes, 128, 8)
+    var n: Int = load_int(meta, 0)
+    if n < 2 or n > 4096 or bit_and(n, n - 1) != 0 then
+        return 4
+    end
+    var vec_bytes: Int = n * 8
+    if byte_count(in_bytes) < 136 + vec_bytes * 2 or buffer_len(out_buf) < vec_bytes then
+        return 4
+    end
+    var sig: Buffer = bytes_to_buf(in_bytes, 136, vec_bytes)
+    var ker: Buffer = bytes_to_buf(in_bytes, 136 + vec_bytes, vec_bytes)
+    var out_v: Buffer = buffer_new(vec_bytes)
+    var sr: Buffer = buffer_new(vec_bytes)
+    var si: Buffer = buffer_new(vec_bytes)
+    var kr: Buffer = buffer_new(vec_bytes)
+    var ki: Buffer = buffer_new(vec_bytes)
+    spec.conv_fft(sig, ker, out_v, sr, si, kr, ki, n)
+    copy_buf_into(out_buf, 0, out_v, vec_bytes)
+    store_int(out_written, 0, vec_bytes)
+    return 0
+end
+
+# ============================================================================
+# 3. 4-Mode Tensor-Train MPO Contraction (`tensor_net.lyi`)
+# Input  (144 + (d^2*r + 2*r^2*d^2 + r*d^2 + d^4)*8 B):
+#   [128B JTP-1 (dtype=1) | d: i64 | r: i64 | g0 | g1 | g2 | g3 | x]
+# Output (d^4 * 8 B): [y = TT-MPO(x)]
+# ============================================================================
+export func jin_pod_v1_tensor_tt_mpo4(
+    in_bytes: Bytes,
+    out_buf: Buffer,
+    out_written: Buffer,
+    cancel_ptr: Int,
+    deadline_ms: Int
+) -> Int
+    if check_jtp1_header(in_bytes, 1) != 0 then
+        return 4
+    end
+    if byte_count(in_bytes) < 144 then
+        return 4
+    end
+    var meta: Buffer = bytes_to_buf(in_bytes, 128, 16)
+    var d: Int = load_int(meta, 0)
+    var r: Int = load_int(meta, 8)
+    if d < 2 or d > 8 or r < 1 or r > 16 then
+        return 4
+    end
+    var d2: Int = d * d
+    var d4: Int = d2 * d2
+    var b_g0: Int = d2 * r * 8
+    var b_g1: Int = r * d2 * r * 8
+    var b_g2: Int = b_g1
+    var b_g3: Int = r * d2 * 8
+    var b_x: Int = d4 * 8
+    var total_in: Int = 144 + b_g0 + b_g1 + b_g2 + b_g3 + b_x
+    if byte_count(in_bytes) < total_in or buffer_len(out_buf) < b_x then
+        return 4
+    end
+    var off: Int = 144
+    var g0: Buffer = bytes_to_buf(in_bytes, off, b_g0)
+    off = off + b_g0
+    var g1: Buffer = bytes_to_buf(in_bytes, off, b_g1)
+    off = off + b_g1
+    var g2: Buffer = bytes_to_buf(in_bytes, off, b_g2)
+    off = off + b_g2
+    var g3: Buffer = bytes_to_buf(in_bytes, off, b_g3)
+    off = off + b_g3
+    var x: Buffer = bytes_to_buf(in_bytes, off, b_x)
+    var y: Buffer = buffer_new(b_x)
+    var tmp_a: Buffer = buffer_new(r * d4 * 8)
+    var tmp_b: Buffer = buffer_new(r * d4 * 8)
+    tnet.tt_mpo4_matvec(g0, g1, g2, g3, x, y, tmp_a, tmp_b, d, r)
+    copy_buf_into(out_buf, 0, y, b_x)
+    store_int(out_written, 0, b_x)
+    return 0
+end
+
+# ============================================================================
+# 4. Symplectic Velocity-Verlet Kepler Orbit + SO(3) Lie-Group Exponential
+# Input  (168 B): [128B JTP-1 (dtype=1) | steps: i64 | dt: f64 | wx,wy,wz: 3*f64]
+# Output  (88 B): [final_energy: f64 | max_rel_drift: f64 | R_so3[9]: 9*f64]
+# ============================================================================
+export func jin_pod_v1_symplectic_step(
+    in_bytes: Bytes,
+    out_buf: Buffer,
+    out_written: Buffer,
+    cancel_ptr: Int,
+    deadline_ms: Int
+) -> Int
+    if check_jtp1_header(in_bytes, 1) != 0 then
+        return 4
+    end
+    if byte_count(in_bytes) < 168 or buffer_len(out_buf) < 88 then
+        return 4
+    end
+    var p: Buffer = bytes_to_buf(in_bytes, 128, 40)
+    var steps: Int = load_int(p, 0)
+    var dt: Float64 = getf(p, 1)
+    var wx: Float64 = getf(p, 2)
+    var wy: Float64 = getf(p, 3)
+    var wz: Float64 = getf(p, 4)
+    if steps < 1 or steps > 200000 then
+        return 4
+    end
+    var out2: Buffer = buffer_new(16)
+    var out9: Buffer = buffer_new(72)
+    symp.run_kepler_symplectic(steps, dt, out2)
+    symp.so3_exp(wx, wy, wz, out9)
+    copy_buf_into(out_buf, 0, out2, 16)
+    copy_buf_into(out_buf, 16, out9, 72)
+    store_int(out_written, 0, 88)
+    return 0
+end
+
+# ============================================================================
+# 5. Certified Ball Arithmetic LU Linear Solver (`ball_linalg.lyi`)
+# Input  (136 + (n*n + n)*16 B): [128B JTP-1 (dtype=15) | n: i64 | A_ball | rhs_ball]
+# Output (8 + n*16 B):           [solve_rc: i64 (0=certified, -2=singular) | x_ball[n]]
+# ============================================================================
+export func jin_pod_v1_ball_lu_solve(
+    in_bytes: Bytes,
+    out_buf: Buffer,
+    out_written: Buffer,
+    cancel_ptr: Int,
+    deadline_ms: Int
+) -> Int
+    if check_jtp1_header(in_bytes, 15) != 0 then
+        return 4
+    end
+    if byte_count(in_bytes) < 136 then
+        return 4
+    end
+    var meta: Buffer = bytes_to_buf(in_bytes, 128, 8)
+    var n: Int = load_int(meta, 0)
+    if n < 1 or n > 32 then
+        return 4
+    end
+    var b_a: Int = n * n * 16
+    var b_rhs: Int = n * 16
+    var total_in: Int = 136 + b_a + b_rhs
+    var total_out: Int = 8 + b_rhs
+    if byte_count(in_bytes) < total_in or buffer_len(out_buf) < total_out then
+        return 4
+    end
+    var ab: Buffer = bytes_to_buf(in_bytes, 136, b_a)
+    var rhb: Buffer = bytes_to_buf(in_bytes, 136 + b_a, b_rhs)
+    var xb: Buffer = buffer_new(b_rhs)
+    var rc: Int = blin.solve_lu_ball(ab, rhb, xb, n)
+    store_int(out_buf, 0, rc)
+    copy_buf_into(out_buf, 8, xb, b_rhs)
+    store_int(out_written, 0, total_out)
+    return 0
+end

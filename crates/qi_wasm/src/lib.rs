@@ -39,6 +39,8 @@ const QI_STD_HASH_QI: &str = include_str!("../../../libraries/qi_std/src/hash.qi
 const QI_STD_JWT_QI: &str = include_str!("../../../libraries/qi_std/src/jwt.qi");
 const QI_STD_SET_QI: &str = include_str!("../../../libraries/qi_std/src/set.qi");
 const QI_STD_BYTES_QI: &str = include_str!("../../../libraries/qi_std/src/bytes.qi");
+const QI_STD_JIN_ABI_QI: &str = include_str!("../../../libraries/qi_std/src/jin_abi.qi");
+const QI_STD_MATH_QI: &str = include_str!("../../../libraries/qi_std/src/math.qi");
 
 static LAST_LEN: AtomicUsize = AtomicUsize::new(0);
 const MAX_WASM_ALLOC: usize = 32 * 1024 * 1024;
@@ -143,6 +145,8 @@ fn std_module_source(name: &str) -> Option<(&'static str, &'static str)> {
         "jwt" => Some(("deps/qi_std/src/jwt.qi", QI_STD_JWT_QI)),
         "set" => Some(("deps/qi_std/src/set.qi", QI_STD_SET_QI)),
         "bytes" => Some(("deps/qi_std/src/bytes.qi", QI_STD_BYTES_QI)),
+        "jin_abi" => Some(("deps/qi_std/src/jin_abi.qi", QI_STD_JIN_ABI_QI)),
+        "math" => Some(("deps/qi_std/src/math.qi", QI_STD_MATH_QI)),
         _ => None,
     }
 }
@@ -171,6 +175,9 @@ fn attach_std_sources(source: &str) -> (Vec<QiSourceFile>, Vec<SourceId>, Source
                         needed.insert("hash");
                         needed.insert("json");
                         needed.insert("text");
+                    }
+                    if sub == "math" {
+                        needed.insert("jin_abi");
                     }
                 }
             }

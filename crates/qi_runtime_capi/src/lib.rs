@@ -4,6 +4,8 @@
 //! thin FFI crate. Core compilation, VM execution, JSON Schema codecs, and
 //! multi-tenant rule registries remain in `#![forbid(unsafe_code)]` crates.
 
+pub mod jin_cabi_loader;
+
 use std::{
     cell::RefCell,
     fs,
@@ -28,8 +30,9 @@ use qi_host_sdk::{
     jin_bridge::{BinaryTranscript, BinaryTranscriptEntry},
     node_vault::{NodeVaultConfig, QiNodeVault},
     non_matrix_math::{
-        route_hetero_op, ButterflyOrthogonal, HadamardBitPlaneVault, HeteroRouteDecision,
-        MathWorkloadKind, SparseSemiringGraph, SpatialMultipole3D, SplitBf16Codec,
+        route_hetero_op, route_math_frame, ButterflyOrthogonal, HadamardBitPlaneVault,
+        HeteroRouteDecision, MathRouteFrame, MathWorkloadFrame, MathWorkloadKind,
+        SparseSemiringGraph, SpatialMultipole3D, SplitBf16Codec,
     },
     schema_json::describe_type,
     services::ServiceLimits,
@@ -375,6 +378,7 @@ struct RuntimeState {
     math_bitplane_vaults: HandleTable<RwLock<HadamardBitPlaneVault>>,
     math_spatial3d: HandleTable<SpatialMultipole3D>,
     math_graphs: HandleTable<RwLock<SparseSemiringGraph>>,
+    jin_libs: HandleTable<jin_cabi_loader::JinDynamicLibrary>,
 }
 
 static STATE: OnceLock<RuntimeState> = OnceLock::new();
@@ -1116,6 +1120,7 @@ pub mod api {
             + st.math_bitplane_vaults.live_count()
             + st.math_spatial3d.live_count()
             + st.math_graphs.live_count()
+            + st.jin_libs.live_count()
     }
 
     fn map_host_error_to_pod_status(err: &HostError) -> i32 {
@@ -2718,6 +2723,172 @@ pub unsafe extern "C" fn qi_runtime_math_graph_tropical_shortest(
 pub extern "C" fn qi_runtime_math_graph_free(handle: i64) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if state().math_graphs.remove(handle).is_ok() {
+            QI_POD_OK
+        } else {
+            QI_POD_ERR_INVALID_HANDLE
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Evaluates Qi's unified `qi_std.math` 64B -> 32B hardware/anti-misuse router zero-JSON.
+///
+/// # Safety
+/// `in_64` must point to 64 readable bytes; `out_32` must point to 32 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_math_route_frame(in_64: *const u8, out_32: *mut u8) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if in_64.is_null() || out_32.is_null() {
+            return QI_POD_ERR_INVALID_VALUE;
+        }
+        let in_slice = slice::from_raw_parts(in_64, MathWorkloadFrame::BYTE_SIZE);
+        let Ok(spec) = MathWorkloadFrame::from_frame_bytes(in_slice) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        let decision: MathRouteFrame = route_math_frame(spec);
+        slice::from_raw_parts_mut(out_32, MathRouteFrame::BYTE_SIZE)
+            .copy_from_slice(&decision.to_frame_bytes());
+        QI_POD_OK
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Loads a native Jin v30.1 `lyi-cabi/1.0` shared library (`.dll` / `.so` / `.dylib`) and
+/// enforces the mandatory `lyi_cabi_api_version_v1() == 65536` + `jin_library_contract_v1()`
+/// 32-byte SHA-256 handshake (with optional expected 64-char hex digest pinning).
+///
+/// Returns a positive handle (`> 0`) on success, or `0` on failure.
+///
+/// # Safety
+/// `path_ptr` must be valid UTF-8 for `path_len` bytes; `expected_sha256_hex_ptr` may be null
+/// when `expected_sha256_hex_len == 0`.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_jin_load_library(
+    path_ptr: *const u8,
+    path_len: usize,
+    expected_sha256_hex_ptr: *const u8,
+    expected_sha256_hex_len: usize,
+) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(path_str) = read_utf8(path_ptr, path_len, MAX_NAME_BYTES) else {
+            return 0;
+        };
+        let expected = if expected_sha256_hex_len == 0 {
+            None
+        } else {
+            let Ok(hex_str) = read_utf8(expected_sha256_hex_ptr, expected_sha256_hex_len, 128)
+            else {
+                return 0;
+            };
+            let Ok(parsed) = jin_cabi_loader::parse_sha256_hex_32(hex_str) else {
+                return 0;
+            };
+            Some(parsed)
+        };
+        match jin_cabi_loader::JinDynamicLibrary::load(std::path::Path::new(path_str), expected) {
+            Ok(lib) => state().jin_libs.insert(Arc::new(lib)).unwrap_or(0),
+            Err(_) => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Copies the verified 32-byte SHA-256 contract digest of a loaded Jin library into `out_32`.
+///
+/// # Safety
+/// `out_32` must point to 32 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_jin_contract_sha256(
+    lib_handle: i64,
+    out_32: *mut u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_32.is_null() {
+            return QI_POD_ERR_INVALID_VALUE;
+        }
+        let Ok(lib) = state().jin_libs.get(lib_handle) else {
+            return QI_POD_ERR_INVALID_HANDLE;
+        };
+        slice::from_raw_parts_mut(out_32, 32).copy_from_slice(&lib.contract().contract_sha256);
+        QI_POD_OK
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Invokes a `jin_pod_v1_*` exported symbol inside a verified Jin v30.1 library zero-JSON,
+/// sharing Qi's `CancellationToken` (`cancel_handle`, 0 = none), `timeout_ms` (0 = none),
+/// and cooperative `JIN_STATUS_BUSY (7)` bounded backoff retry.
+///
+/// # Safety
+/// Pointer parameters must be valid for their declared byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_jin_invoke_pod_v1(
+    lib_handle: i64,
+    symbol_ptr: *const u8,
+    symbol_len: usize,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_written: *mut usize,
+    cancel_handle: i64,
+    timeout_ms: u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_written.is_null() {
+            *out_written = 0;
+        }
+        let Ok(lib) = state().jin_libs.get(lib_handle) else {
+            return QI_POD_ERR_INVALID_HANDLE;
+        };
+        let Ok(symbol) = read_utf8(symbol_ptr, symbol_len, MAX_NAME_BYTES) else {
+            return QI_POD_ERR_INVALID_VALUE;
+        };
+        let Ok(input) = read_slice(in_ptr, in_len, MAX_BATCH_BYTES) else {
+            return QI_POD_ERR_INVALID_VALUE;
+        };
+        if out_cap > 0 && out_ptr.is_null() {
+            return QI_POD_ERR_INVALID_VALUE;
+        }
+        let mut limits = OperationLimits::default();
+        if cancel_handle != 0 {
+            match state().cancels.get(cancel_handle) {
+                Ok(tok) => limits.execution.execution.cancellation = (*tok).clone(),
+                Err(_) => return QI_POD_ERR_INVALID_HANDLE,
+            }
+        }
+        if timeout_ms > 0 {
+            limits.execution.execution.deadline =
+                Some(Instant::now() + Duration::from_millis(timeout_ms));
+        }
+        let retry = qi_host_sdk::JinBusyRetryPolicy::default();
+        match lib.invoke_pod_v1(symbol, input, out_cap, &limits, &retry) {
+            Ok((bytes, _retries)) => {
+                if bytes.len() > out_cap {
+                    return QI_POD_ERR_LAYOUT_MISMATCH;
+                }
+                if !bytes.is_empty() {
+                    slice::from_raw_parts_mut(out_ptr, bytes.len()).copy_from_slice(&bytes);
+                }
+                if !out_written.is_null() {
+                    *out_written = bytes.len();
+                }
+                QI_POD_OK
+            }
+            Err(qi_host_sdk::CapabilityError::Cancelled) => QI_POD_ERR_CANCELLED,
+            Err(qi_host_sdk::CapabilityError::DeadlineExceeded)
+            | Err(qi_host_sdk::CapabilityError::BudgetExceeded { .. }) => QI_POD_ERR_LIMIT_EXCEEDED,
+            Err(_) => QI_POD_ERR_RUNTIME,
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
+/// Unloads a Jin `lyi-cabi/1.0` library handle and frees its OS module reference.
+#[no_mangle]
+pub extern "C" fn qi_runtime_jin_free_library(lib_handle: i64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state().jin_libs.remove(lib_handle).is_ok() {
             QI_POD_OK
         } else {
             QI_POD_ERR_INVALID_HANDLE
@@ -5319,5 +5490,31 @@ fun main() {}
 
             assert_eq!(qi_runtime_live_handle_count(), base_handles);
         }
+    }
+
+    #[test]
+    fn c_abi_v180_math_route_frame_and_jin_loader_zero_leak() {
+        let base_handles = qi_runtime_live_handle_count();
+        let spec = MathWorkloadFrame {
+            workload_kind: qi_host_sdk::MATH_WORKLOAD_LOW_D_3D_SPATIAL,
+            dim: 256,
+            ..Default::default()
+        };
+        let mut out32 = [0u8; 32];
+        unsafe {
+            assert_eq!(
+                qi_runtime_math_route_frame(spec.to_frame_bytes().as_ptr(), out32.as_mut_ptr()),
+                QI_POD_OK
+            );
+            let dec = MathRouteFrame::from_frame_bytes(&out32).unwrap();
+            assert_eq!(dec.status_code, qi_host_sdk::MATH_ERR_HIGH_D_FMM_FORBIDDEN);
+
+            // Missing Jin DLL path returns 0 & leaks 0 handles
+            let bad_path = b"nonexistent_jin_library_v180.dll";
+            let h = qi_runtime_jin_load_library(bad_path.as_ptr(), bad_path.len(), ptr::null(), 0);
+            assert_eq!(h, 0);
+            assert_eq!(qi_runtime_jin_free_library(999_999), QI_POD_ERR_INVALID_HANDLE);
+        }
+        assert_eq!(qi_runtime_live_handle_count(), base_handles);
     }
 }

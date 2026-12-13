@@ -846,6 +846,280 @@ pub fn route_hetero_op(
     }
 }
 
+// ============================================================================
+// 6. Unified `qi_std.math` 64B -> 32B Frame Contract (v1.8.0)
+// ============================================================================
+
+pub const MATH_WORKLOAD_NONLINEAR_FLOAT_OR_SOLVER: i64 = 0;
+pub const MATH_WORKLOAD_EXACT_SECURITY_OR_SYMBOLIC: i64 = 1;
+pub const MATH_WORKLOAD_CONTROL_FRAME_TELEMETRY: i64 = 2;
+pub const MATH_WORKLOAD_CPU_ORTHOGONAL_BRIDGE: i64 = 3;
+pub const MATH_WORKLOAD_GPU_DENSE_BATCH: i64 = 4;
+pub const MATH_WORKLOAD_HIGH_D_VAULT_RECALL: i64 = 5;
+pub const MATH_WORKLOAD_LOW_D_3D_SPATIAL: i64 = 6;
+pub const MATH_WORKLOAD_SPARSE_SEMIRING_GRAPH: i64 = 7;
+pub const MATH_WORKLOAD_RIGID_3D_KINEMATICS: i64 = 8;
+pub const MATH_WORKLOAD_SPECTRAL_CONV: i64 = 9;
+pub const MATH_WORKLOAD_TENSOR_TRAIN_MPO: i64 = 10;
+pub const MATH_WORKLOAD_SYMPLECTIC_HAMILTONIAN: i64 = 11;
+pub const MATH_WORKLOAD_ILL_CONDITIONED_SOLVE: i64 = 12;
+
+pub const MATH_BACKEND_REJECTED: i64 = 0;
+pub const MATH_BACKEND_QI_EXACT_CPU: i64 = 1;
+pub const MATH_BACKEND_QI_NON_MATRIX_CPU: i64 = 2;
+pub const MATH_BACKEND_JIN_TIER2_CPU: i64 = 3;
+pub const MATH_BACKEND_GPU_TENSOR_OR_SPLIT_BF16: i64 = 4;
+pub const MATH_BACKEND_CPU_PINNED_ASYNC_FRAME: i64 = 5;
+
+pub const MATH_ENGINE_GPU_EXACT_OR_SPLIT_BF16: i64 = 0;
+pub const MATH_ENGINE_CPU_EXACT_DETERMINISTIC: i64 = 1;
+pub const MATH_ENGINE_CPU_PINNED_ASYNC_FRAME: i64 = 2;
+pub const MATH_ENGINE_QI_BUTTERFLY_FWHT: i64 = 3;
+pub const MATH_ENGINE_CPU_SMALL_DENSE_GIVENS: i64 = 4;
+pub const MATH_ENGINE_QI_HADAMARD_2BIT_VAULT: i64 = 5;
+pub const MATH_ENGINE_QI_SPATIAL_MULTIPOLE_3D: i64 = 6;
+pub const MATH_ENGINE_QI_SPARSE_SEMIRING: i64 = 7;
+pub const MATH_ENGINE_JIN_PGA3D_MOTOR: i64 = 8;
+pub const MATH_ENGINE_MATRIX_4X4: i64 = 9;
+pub const MATH_ENGINE_JIN_SPECTRAL_FFT: i64 = 10;
+pub const MATH_ENGINE_CPU_DIRECT_CONV: i64 = 11;
+pub const MATH_ENGINE_JIN_TT_MPO: i64 = 12;
+pub const MATH_ENGINE_DENSE_GEMM: i64 = 13;
+pub const MATH_ENGINE_JIN_SYMPLECTIC_LIE: i64 = 14;
+pub const MATH_ENGINE_JIN_BALL_F64_LU: i64 = 15;
+pub const MATH_ENGINE_QI_DECIMAL_EXACT: i64 = 16;
+pub const MATH_ENGINE_REJECTED: i64 = -1;
+
+pub const MATH_PREC_AUTO: i64 = 0;
+pub const MATH_PREC_NAIVE_BF16: i64 = 4;
+pub const MATH_PREC_DECIMAL_EXACT: i64 = 5;
+
+pub const MATH_FLAG_NONE: i64 = 0;
+pub const MATH_FLAG_FORCE_UNRERANKED_1BIT: i64 = 1;
+pub const MATH_FLAG_FORCE_PROBABILISTIC_FILTER: i64 = 2;
+pub const MATH_FLAG_FORCE_CPU_OFFLOAD: i64 = 4;
+pub const MATH_FLAG_NON_UNIFORM_SCALE: i64 = 8;
+pub const MATH_FLAG_FINANCIAL_LEDGER: i64 = 16;
+pub const MATH_FLAG_DISSIPATIVE_SYSTEM: i64 = 32;
+
+pub const MATH_ROUTE_OK: i64 = 0;
+pub const MATH_ERR_HIGH_D_FMM_FORBIDDEN: i64 = -101;
+pub const MATH_ERR_UNRERANKED_1BIT_FORBIDDEN: i64 = -102;
+pub const MATH_ERR_APPROX_SECURITY_FORBIDDEN: i64 = -103;
+pub const MATH_ERR_NAIVE_BF16_FORBIDDEN: i64 = -104;
+pub const MATH_ERR_PCIE_OFFLOAD_FORBIDDEN: i64 = -105;
+pub const MATH_ERR_INVALID_DIMENSION: i64 = -106;
+pub const MATH_ERR_UNKNOWN_WORKLOAD: i64 = -107;
+
+/// 64-byte fixed binary Frame matching `qi_std.math.MathWorkloadFrame` byte-for-byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MathWorkloadFrame {
+    pub workload_kind: i64,
+    pub payload_bytes: i64,
+    pub dim: i64,
+    pub rank: i64,
+    pub edge_density_permille: i64,
+    pub device: i64,
+    pub precision_mode: i64,
+    pub flags: i64,
+}
+
+impl MathWorkloadFrame {
+    pub const BYTE_SIZE: usize = 64;
+
+    pub fn to_frame_bytes(&self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out[0..8].copy_from_slice(&self.workload_kind.to_le_bytes());
+        out[8..16].copy_from_slice(&self.payload_bytes.to_le_bytes());
+        out[16..24].copy_from_slice(&self.dim.to_le_bytes());
+        out[24..32].copy_from_slice(&self.rank.to_le_bytes());
+        out[32..40].copy_from_slice(&self.edge_density_permille.to_le_bytes());
+        out[40..48].copy_from_slice(&self.device.to_le_bytes());
+        out[48..56].copy_from_slice(&self.precision_mode.to_le_bytes());
+        out[56..64].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    pub fn from_frame_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != Self::BYTE_SIZE {
+            return Err(format!("MathWorkloadFrame requires 64 bytes, got {}", bytes.len()));
+        }
+        let r = |off: usize| i64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        Ok(Self {
+            workload_kind: r(0),
+            payload_bytes: r(8),
+            dim: r(16),
+            rank: r(24),
+            edge_density_permille: r(32),
+            device: r(40),
+            precision_mode: r(48),
+            flags: r(56),
+        })
+    }
+}
+
+/// 32-byte fixed binary Frame matching `qi_std.math.MathRouteFrame` byte-for-byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MathRouteFrame {
+    pub backend_target: i64,
+    pub engine_id: i64,
+    pub status_code: i64,
+    pub reason_code: i64,
+}
+
+impl MathRouteFrame {
+    pub const BYTE_SIZE: usize = 32;
+
+    pub fn to_frame_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&self.backend_target.to_le_bytes());
+        out[8..16].copy_from_slice(&self.engine_id.to_le_bytes());
+        out[16..24].copy_from_slice(&self.status_code.to_le_bytes());
+        out[24..32].copy_from_slice(&self.reason_code.to_le_bytes());
+        out
+    }
+
+    pub fn from_frame_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != Self::BYTE_SIZE {
+            return Err(format!("MathRouteFrame requires 32 bytes, got {}", bytes.len()));
+        }
+        let r = |off: usize| i64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        Ok(Self {
+            backend_target: r(0),
+            engine_id: r(8),
+            status_code: r(16),
+            reason_code: r(24),
+        })
+    }
+}
+
+#[inline]
+fn is_pow2_i64(n: i64) -> bool {
+    n >= 2 && (n & (n - 1)) == 0
+}
+
+/// Rust mirror of `qi_std.math.route_math_op(MathWorkloadFrame) -> MathRouteFrame`.
+pub fn route_math_frame(spec: MathWorkloadFrame) -> MathRouteFrame {
+    let rej = |code: i64| MathRouteFrame {
+        backend_target: MATH_BACKEND_REJECTED,
+        engine_id: MATH_ENGINE_REJECTED,
+        status_code: code,
+        reason_code: 99,
+    };
+    let ok = |backend: i64, engine: i64, reason: i64| MathRouteFrame {
+        backend_target: backend,
+        engine_id: engine,
+        status_code: MATH_ROUTE_OK,
+        reason_code: reason,
+    };
+
+    if (spec.flags & MATH_FLAG_FORCE_UNRERANKED_1BIT) != 0 {
+        return rej(MATH_ERR_UNRERANKED_1BIT_FORBIDDEN);
+    }
+    match spec.workload_kind {
+        MATH_WORKLOAD_EXACT_SECURITY_OR_SYMBOLIC => {
+            if (spec.flags & MATH_FLAG_FORCE_PROBABILISTIC_FILTER) != 0 {
+                rej(MATH_ERR_APPROX_SECURITY_FORBIDDEN)
+            } else {
+                ok(MATH_BACKEND_QI_EXACT_CPU, MATH_ENGINE_CPU_EXACT_DETERMINISTIC, 0)
+            }
+        }
+        MATH_WORKLOAD_NONLINEAR_FLOAT_OR_SOLVER => {
+            if spec.precision_mode == MATH_PREC_NAIVE_BF16 {
+                rej(MATH_ERR_NAIVE_BF16_FORBIDDEN)
+            } else {
+                ok(MATH_BACKEND_GPU_TENSOR_OR_SPLIT_BF16, MATH_ENGINE_GPU_EXACT_OR_SPLIT_BF16, 0)
+            }
+        }
+        MATH_WORKLOAD_CONTROL_FRAME_TELEMETRY => {
+            if spec.payload_bytes <= 16_384 {
+                ok(MATH_BACKEND_CPU_PINNED_ASYNC_FRAME, MATH_ENGINE_CPU_PINNED_ASYNC_FRAME, 0)
+            } else {
+                ok(MATH_BACKEND_GPU_TENSOR_OR_SPLIT_BF16, MATH_ENGINE_GPU_EXACT_OR_SPLIT_BF16, 7)
+            }
+        }
+        MATH_WORKLOAD_GPU_DENSE_BATCH => {
+            if (spec.flags & MATH_FLAG_FORCE_CPU_OFFLOAD) != 0 && spec.payload_bytes > 16_384 {
+                rej(MATH_ERR_PCIE_OFFLOAD_FORBIDDEN)
+            } else {
+                ok(MATH_BACKEND_GPU_TENSOR_OR_SPLIT_BF16, MATH_ENGINE_GPU_EXACT_OR_SPLIT_BF16, 0)
+            }
+        }
+        MATH_WORKLOAD_CPU_ORTHOGONAL_BRIDGE => {
+            if spec.dim >= 64 && is_pow2_i64(spec.dim) {
+                ok(MATH_BACKEND_QI_NON_MATRIX_CPU, MATH_ENGINE_QI_BUTTERFLY_FWHT, 0)
+            } else {
+                ok(MATH_BACKEND_QI_NON_MATRIX_CPU, MATH_ENGINE_CPU_SMALL_DENSE_GIVENS, 1)
+            }
+        }
+        MATH_WORKLOAD_HIGH_D_VAULT_RECALL => {
+            if spec.dim < 64 || !is_pow2_i64(spec.dim) {
+                rej(MATH_ERR_INVALID_DIMENSION)
+            } else {
+                ok(MATH_BACKEND_QI_NON_MATRIX_CPU, MATH_ENGINE_QI_HADAMARD_2BIT_VAULT, 0)
+            }
+        }
+        MATH_WORKLOAD_LOW_D_3D_SPATIAL => {
+            if spec.dim != 3 {
+                rej(MATH_ERR_HIGH_D_FMM_FORBIDDEN)
+            } else {
+                ok(MATH_BACKEND_QI_NON_MATRIX_CPU, MATH_ENGINE_QI_SPATIAL_MULTIPOLE_3D, 0)
+            }
+        }
+        MATH_WORKLOAD_SPARSE_SEMIRING_GRAPH => {
+            if spec.edge_density_permille <= 300 {
+                ok(MATH_BACKEND_QI_NON_MATRIX_CPU, MATH_ENGINE_QI_SPARSE_SEMIRING, 0)
+            } else {
+                ok(MATH_BACKEND_JIN_TIER2_CPU, MATH_ENGINE_DENSE_GEMM, 3)
+            }
+        }
+        MATH_WORKLOAD_RIGID_3D_KINEMATICS => {
+            if (spec.flags & MATH_FLAG_NON_UNIFORM_SCALE) != 0 {
+                ok(MATH_BACKEND_JIN_TIER2_CPU, MATH_ENGINE_MATRIX_4X4, 4)
+            } else {
+                ok(MATH_BACKEND_JIN_TIER2_CPU, MATH_ENGINE_JIN_PGA3D_MOTOR, 0)
+            }
+        }
+        MATH_WORKLOAD_SPECTRAL_CONV => {
+            if spec.dim >= 64 && is_pow2_i64(spec.dim) {
+                ok(MATH_BACKEND_JIN_TIER2_CPU, MATH_ENGINE_JIN_SPECTRAL_FFT, 0)
+            } else {
+                ok(MATH_BACKEND_JIN_TIER2_CPU, MATH_ENGINE_CPU_DIRECT_CONV, 1)
+            }
+        }
+        MATH_WORKLOAD_TENSOR_TRAIN_MPO => {
+            if spec.rank <= 0 {
+                rej(MATH_ERR_INVALID_DIMENSION)
+            } else if spec.rank <= 16 {
+                ok(MATH_BACKEND_JIN_TIER2_CPU, MATH_ENGINE_JIN_TT_MPO, 0)
+            } else if spec.rank >= 64 {
+                ok(MATH_BACKEND_GPU_TENSOR_OR_SPLIT_BF16, MATH_ENGINE_DENSE_GEMM, 2)
+            } else {
+                ok(MATH_BACKEND_JIN_TIER2_CPU, MATH_ENGINE_JIN_TT_MPO, 8)
+            }
+        }
+        MATH_WORKLOAD_SYMPLECTIC_HAMILTONIAN => {
+            if (spec.flags & MATH_FLAG_DISSIPATIVE_SYSTEM) != 0 {
+                ok(MATH_BACKEND_QI_NON_MATRIX_CPU, MATH_ENGINE_CPU_SMALL_DENSE_GIVENS, 6)
+            } else {
+                ok(MATH_BACKEND_JIN_TIER2_CPU, MATH_ENGINE_JIN_SYMPLECTIC_LIE, 0)
+            }
+        }
+        MATH_WORKLOAD_ILL_CONDITIONED_SOLVE => {
+            if spec.precision_mode == MATH_PREC_NAIVE_BF16 {
+                rej(MATH_ERR_NAIVE_BF16_FORBIDDEN)
+            } else if (spec.flags & MATH_FLAG_FINANCIAL_LEDGER) != 0
+                || spec.precision_mode == MATH_PREC_DECIMAL_EXACT
+            {
+                ok(MATH_BACKEND_QI_EXACT_CPU, MATH_ENGINE_QI_DECIMAL_EXACT, 5)
+            } else {
+                ok(MATH_BACKEND_JIN_TIER2_CPU, MATH_ENGINE_JIN_BALL_F64_LU, 0)
+            }
+        }
+        _ => rej(MATH_ERR_UNKNOWN_WORKLOAD),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1119,5 +1393,66 @@ mod tests {
             route_hetero_op(MathWorkloadKind::CpuResidentOrthogonalBridge, 4096, 1024),
             HeteroRouteDecision::CpuButterflyFwht
         );
+    }
+
+    #[test]
+    fn qi_std_math_route_frame_matches_rust_bit_for_bit_via_frame_jit() {
+        let src = r#"
+import qi_std.math as m
+pub fun dispatch(spec: m.MathWorkloadFrame) -> m.MathRouteFrame {
+    return m.route_math_op(spec)
+}
+fun main() {}
+"#;
+        let prog = crate::Program::compile_with_std(
+            &[qi_frontend::QiSourceFile {
+                name: "src/main.qi".to_owned(),
+                text: src.to_owned(),
+            }],
+            crate::StdAttachmentMode::Auto,
+        )
+        .expect("compile qi_std.math");
+        let bound = prog.bind_any("dispatch").expect("bind dispatch");
+        let limits = crate::OperationLimits::default();
+
+        let cases = [
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_NONLINEAR_FLOAT_OR_SOLVER, payload_bytes: 4096, dim: 64, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_NONLINEAR_FLOAT_OR_SOLVER, payload_bytes: 4096, dim: 64, precision_mode: MATH_PREC_NAIVE_BF16, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_EXACT_SECURITY_OR_SYMBOLIC, payload_bytes: 2048, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_EXACT_SECURITY_OR_SYMBOLIC, payload_bytes: 2048, flags: MATH_FLAG_FORCE_PROBABILISTIC_FILTER, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_CONTROL_FRAME_TELEMETRY, payload_bytes: 128, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_CONTROL_FRAME_TELEMETRY, payload_bytes: 32768, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_CPU_ORTHOGONAL_BRIDGE, payload_bytes: 1024, dim: 256, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_CPU_ORTHOGONAL_BRIDGE, payload_bytes: 64, dim: 16, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_GPU_DENSE_BATCH, payload_bytes: 65536, flags: MATH_FLAG_FORCE_CPU_OFFLOAD, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_HIGH_D_VAULT_RECALL, payload_bytes: 8192, dim: 256, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_HIGH_D_VAULT_RECALL, payload_bytes: 8192, dim: 256, flags: MATH_FLAG_FORCE_UNRERANKED_1BIT, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_LOW_D_3D_SPATIAL, dim: 3, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_LOW_D_3D_SPATIAL, dim: 256, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_SPARSE_SEMIRING_GRAPH, dim: 100, edge_density_permille: 50, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_SPARSE_SEMIRING_GRAPH, dim: 100, edge_density_permille: 500, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_RIGID_3D_KINEMATICS, dim: 3, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_RIGID_3D_KINEMATICS, dim: 3, flags: MATH_FLAG_NON_UNIFORM_SCALE, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_SPECTRAL_CONV, dim: 256, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_SPECTRAL_CONV, dim: 16, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_TENSOR_TRAIN_MPO, dim: 4096, rank: 8, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_TENSOR_TRAIN_MPO, dim: 4096, rank: 64, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_SYMPLECTIC_HAMILTONIAN, dim: 3, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_SYMPLECTIC_HAMILTONIAN, dim: 3, flags: MATH_FLAG_DISSIPATIVE_SYSTEM, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_ILL_CONDITIONED_SOLVE, dim: 8, ..Default::default() },
+            MathWorkloadFrame { workload_kind: MATH_WORKLOAD_ILL_CONDITIONED_SOLVE, dim: 8, flags: MATH_FLAG_FINANCIAL_LEDGER, ..Default::default() },
+            MathWorkloadFrame { workload_kind: 999, ..Default::default() },
+        ];
+
+        for case in cases {
+            let expected = route_math_frame(case);
+            let mut out = [0u8; 32];
+            let measured = prog
+                .invoke_pod(&bound, &case.to_frame_bytes(), &mut out, &limits)
+                .expect("invoke qi_std.math.route_math_op");
+            assert_eq!(measured.bytes_written, 32);
+            let got = MathRouteFrame::from_frame_bytes(&out).unwrap();
+            assert_eq!(got, expected, "mismatch for case {case:?}");
+        }
     }
 }

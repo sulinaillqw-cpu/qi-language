@@ -10,7 +10,7 @@ $cargoArgs = @()
 if ($Offline) { $cargoArgs += "--offline" }
 
 Write-Host "================================================================"
-Write-Host "  Qi v1.7.0 Reproducible Benchmark Suite (Dual Methodology)"
+Write-Host "  Qi v1.8.0 Reproducible Benchmark Suite (Dual Methodology)"
 Write-Host "  Part A: In-Process Resident (zero spawn / zero cold compile)"
 Write-Host "  Part B: CLI End-to-End (includes OS process startup & I/O)"
 Write-Host "================================================================"

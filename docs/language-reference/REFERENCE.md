@@ -1,6 +1,6 @@
-# Qi 语言参考（v1.7.0）
+# Qi 语言参考（v1.8.0）
 
-> 本文档与当前 `qi 1.7.0`（共享字节码 `v16`，支持读取 `v10–v16` 制品）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
+> 本文档与当前 `qi 1.8.0`（共享字节码 `v16`，支持读取 `v10–v16` 制品）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
 
 ## 1. 程序结构、词法与基本类型
 
@@ -221,6 +221,7 @@ struct ParticleState {
   - `qi_std.hash` / `qi_std.codec` / `qi_std.jwt`（SHA-256 / HMAC-SHA256 / Hex / Base64URL / RFC 7519 HS256 JWT）
   - `qi_std.datetime` / `qi_std.net`（RFC 3339 时间窗口 / URL / IPv4 / CIDR / SSRF 防护）
   - `qi_std.text` / `qi_std.list` / `qi_std.set` / `qi_std.jin_abi`（Jin v30.1 `JTP-1` / `SGP-1` / `Motor64` / `BallF64` / `lyi-cabi/1.0` 标准契约）
+  - `qi_std.math`（v1.8.0 统一数学调度层：`route_math_op` 64B→32B 异构路由与防误用硬闸门、`Motor3D` PGA3D 刚体变换、`Ball64` 认证球算术与奇异除零拒收、`TensorView128` 校验构建器、`SpectralOp`/`fwht_small`、`SparseGraph`、`TtMpo4`、`SymplecticOrbit`）
 - **官方外库 `libraries/qi_ext/`**：领域专用可插拔外库（`code_lint`、`curriculum`、`guardrails`），与纯语言核心解耦。详见 [qi_std 接口](../../libraries/qi_std/README.md) 与 [仓库导航](../REPO_INDEX.md)。
 
 ## 7. Application 宿主服务

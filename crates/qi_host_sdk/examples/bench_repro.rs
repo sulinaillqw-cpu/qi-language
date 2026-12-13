@@ -1,6 +1,7 @@
-//! Self-contained, one-command reproducible benchmark for Qi v1.7.0 in-process
+//! Self-contained, one-command reproducible benchmark for Qi v1.8.0 in-process
 //! resident engines (Pure Interpreter `lyi_vm`, Scalar JIT, Unboxed Frame/POD JIT,
 //! `policy table` BSP JIT, Auto-AC Fusion, `qi_ext/curriculum` Frame JIT,
+//! `qi_std.math.route_math_op` Frame JIT, `SemanticVaultRouter` Markov-2 + 2-bit Vault,
 //! `CompiledDecisionTree`, `AdaptiveGuardChain`, `NodeVault`, `qi_std` Byte-Class AC).
 //!
 //! Run:
@@ -14,8 +15,9 @@ use lyi_vm::run_checked_function_with_lists;
 use qi_frontend::QiSourceFile;
 use qi_host_sdk::{
     AdaptiveGuardChain, DecisionRule, DecisionTableCompiler, FastGuardVerdict, FeatureRange,
-    NodeVault, NodeVaultConfig, OperationLimits, PredicateGuard, Program, SecurityDecisionPod,
-    SecurityVerdict, StdAttachmentMode, TextLiteralGuard, ValueContext,
+    Markov2PrefetchConfig, MathWorkloadFrame, NodeVault, NodeVaultConfig, OperationLimits,
+    PredicateGuard, Program, SecurityDecisionPod, SecurityVerdict, SemanticVaultRouter,
+    StdAttachmentMode, TextLiteralGuard, ValueContext, MATH_WORKLOAD_RIGID_3D_KINEMATICS,
 };
 
 fn threads() -> usize {
@@ -69,7 +71,7 @@ fn unbounded_limits(max_instructions: u64) -> OperationLimits {
 
 fn main() {
     let nt = threads();
-    println!("=== Qi v1.7.0 Reproducible In-Process Resident Benchmark ===");
+    println!("=== Qi v1.8.0 Reproducible In-Process Resident Benchmark ===");
     println!("Logical CPUs detected: {nt}");
     println!("Note: All numbers below are in-process resident (zero process spawn / zero cold compile).\n");
 
@@ -1010,6 +1012,144 @@ fun main() {}
         pt_1t_rps / 1e6,
         pt_mt_rps / 1e6,
         pt_mt_rps / pt_1t_rps,
+    );
+
+    // 12. `qi_std.math.route_math_op` (64B -> 32B Unboxed Frame JIT, v1.8.0)
+    let math_src = r#"
+import qi_std.math as m
+pub fun route_op(spec: m.MathWorkloadFrame) -> m.MathRouteFrame {
+    return m.route_math_op(spec)
+}
+fun main() {}
+"#;
+    let math_prog = Arc::new(
+        Program::compile_with_std(
+            &[QiSourceFile {
+                name: "src/main.qi".to_owned(),
+                text: math_src.to_owned(),
+            }],
+            StdAttachmentMode::Auto,
+        )
+        .unwrap(),
+    );
+    let math_in = MathWorkloadFrame {
+        workload_kind: MATH_WORKLOAD_RIGID_3D_KINEMATICS,
+        payload_bytes: 64,
+        dim: 3,
+        ..Default::default()
+    }
+    .to_frame_bytes();
+    let p_clone = Arc::clone(&math_prog);
+    let (mr_1t_ns, mr_1t_rps) = bench_mt(1, 500_000, move |_, n| {
+        let f = p_clone.bind_any("route_op").unwrap();
+        let lim = unbounded_limits(100_000);
+        let mut out = [0u8; 32];
+        let mut acc = 0i64;
+        for _ in 0..n {
+            let _ = p_clone.invoke_pod(&f, &math_in, &mut out, &lim).unwrap();
+            acc ^= i64::from_le_bytes(out[8..16].try_into().unwrap());
+        }
+        acc
+    });
+    let p_clone = Arc::clone(&math_prog);
+    let (_, mr_mt_rps) = bench_mt(nt, 300_000, move |_, n| {
+        let f = p_clone.bind_any("route_op").unwrap();
+        let lim = unbounded_limits(100_000);
+        let mut out = [0u8; 32];
+        let mut acc = 0i64;
+        for _ in 0..n {
+            let _ = p_clone.invoke_pod(&f, &math_in, &mut out, &lim).unwrap();
+            acc ^= i64::from_le_bytes(out[8..16].try_into().unwrap());
+        }
+        acc
+    });
+    println!(
+        "[qi_std.math route_math_op (64B->32B JIT)]      1T: {:.0} ns ({:.2}M RPS) | {nt}T: {:.2}M RPS ({:.2}x)",
+        mr_1t_ns,
+        mr_1t_rps / 1e6,
+        mr_mt_rps / 1e6,
+        mr_mt_rps / mr_1t_rps,
+    );
+
+    // 13. `SemanticVaultRouter` (1,024 x 64D 2-bit FWHT + exact FP32 + bounded NodeVault cap 64 + Markov-2)
+    let sv_dim = 64usize;
+    let sv_n = 1024usize;
+    let mut sv_router = SemanticVaultRouter::<u64>::new(
+        sv_dim,
+        0x2026_1800,
+        NodeVaultConfig {
+            max_resident_nodes: 64,
+            max_resident_bytes: 0,
+            base_admission_k: 2,
+            storm_admission_k: 4,
+            aging_window: 2048,
+        },
+        Markov2PrefetchConfig::default(),
+    )
+    .unwrap();
+    let mut sv_vecs = Vec::with_capacity(sv_n);
+    let mut sv_seed = 0xCAFE_1800_55AAu64;
+    for _ in 0..sv_n {
+        let mut v = vec![0.0f32; sv_dim];
+        let mut s2 = 0.0f32;
+        for d in 0..sv_dim {
+            sv_seed = sv_seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let x = (((sv_seed >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+            v[d] = x;
+            s2 += x * x;
+        }
+        let inv = 1.0 / s2.sqrt();
+        for x in &mut v { *x *= inv; }
+        sv_router.push_embedding(&v);
+        sv_vecs.push(v);
+    }
+    let sv_router = Arc::new(sv_router);
+    let sv_vecs = Arc::new(sv_vecs);
+    // Warm hot chain (0..16)
+    for _ in 0..4 {
+        for i in 0..16 {
+            let _ = sv_router
+                .query_and_execute(&sv_vecs[i], 4, 24, |idx| Ok::<_, ()>((Arc::new(idx as u64), 64)), |x| *x)
+                .unwrap();
+        }
+    }
+    let r_c = Arc::clone(&sv_router);
+    let v_c = Arc::clone(&sv_vecs);
+    let (sv_1t_ns, sv_1t_rps) = bench_mt(1, 20_000, move |_, n| {
+        let mut acc = 0i64;
+        for i in 0..n {
+            let target = (i as usize) % 16;
+            let res = r_c
+                .query_and_execute(&v_c[target], 4, 24, |idx| Ok::<_, ()>((Arc::new(idx as u64), 64)), |x| *x)
+                .unwrap()
+                .unwrap();
+            acc ^= res.value as i64;
+        }
+        acc
+    });
+    let r_c = Arc::clone(&sv_router);
+    let v_c = Arc::clone(&sv_vecs);
+    let (_, sv_mt_rps) = bench_mt(nt, 15_000, move |tid, n| {
+        let mut acc = 0i64;
+        for i in 0..n {
+            let target = ((i as usize) + tid) % 16;
+            let res = r_c
+                .query_and_execute(&v_c[target], 4, 24, |idx| Ok::<_, ()>((Arc::new(idx as u64), 64)), |x| *x)
+                .unwrap()
+                .unwrap();
+            acc ^= res.value as i64;
+        }
+        acc
+    });
+    let sv_m = sv_router.metrics();
+    assert!(sv_m.vault.peak_resident_nodes <= 64);
+    println!(
+        "[SemanticVaultRouter 1024x64D (2bit+NodeVault)] 1T: {:.2} us ({:.1}k RPS) | {nt}T: {:.2}M RPS ({:.2}x, peak={}/64)",
+        sv_1t_ns / 1e3,
+        sv_1t_rps / 1e3,
+        sv_mt_rps / 1e6,
+        sv_mt_rps / sv_1t_rps,
+        sv_m.vault.peak_resident_nodes,
     );
 
     println!("\nALL_BENCH_REPRO_OK");

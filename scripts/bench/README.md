@@ -12,8 +12,9 @@ pwsh -NoProfile -File scripts/bench/run-all.ps1
 
 | 口径 | 命令 | 测量内容 |
 | --- | --- | --- |
-| **进程内常驻（零冷启）** | `cargo run --release -p qi_host_sdk --example bench_repro --offline` | 纯解释器 `lyi_vm` 精确指令 MIPS（0% JIT）、标量 JIT、无箱 Frame/POD JIT（`80B+32B->80B` 与 `qi_ext/curriculum` `216B->160B` `[Int;16]+Decimal`）、一等 `policy table`（64 规则 BSP -> 无箱 JIT）、编译器自动 AC 融合（8 字面量 × 2 KB）、纯 VM `W3` 对象热路径与 `interface` 动态派发、`CompiledDecisionTree`、`AdaptiveGuardChain`、`NodeVault`、常驻零拷贝 `lyi_stdlib` Byte-Class AC DFA 与沙箱 `qi_std.pattern.ac_first`（3,200 模式 × 2 KB 源码） |
+| **进程内常驻（零冷启）** | `cargo run --release -p qi_host_sdk --example bench_repro --offline` | 纯解释器 `lyi_vm` 精确指令 MIPS（0% JIT）、标量 JIT、无箱 Frame/POD JIT（`80B+32B->80B`、`qi_ext/curriculum` `216B->160B` 与 `qi_std.math.route_math_op` `64B->32B`）、一等 `policy table`（64 规则 BSP -> 无箱 JIT）、编译器自动 AC 融合（8 字面量 × 2 KB）、纯 VM `W3` 对象热路径与 `interface` 动态派发、`CompiledDecisionTree`、`AdaptiveGuardChain`、`NodeVault`、`SemanticVaultRouter`（2-bit FWHT + 精确 FP32 + 有界 `NodeVault` + 二阶马尔可夫预取）、常驻零拷贝 `lyi_stdlib` Byte-Class AC DFA 与沙箱 `qi_std.pattern.ac_first`（3,200 模式 × 2 KB 源码） |
 | **进程内 C ABI（零冷启）** | `cargo run --release -p qi_runtime_capi --example bench_capi_pod --offline` | `qi_runtime_invoke_pod` 与多租户 RCU `qi_runtime_registry_invoke_pod`（单核 & 满核，`live_handles = 0`） |
+| **Qi ↔ Jin 5 大 Tier-2 实机零 JSON 联调** | `pwsh -NoProfile -File scripts/verify-jin-tier2-interop.ps1` | 用 `lyi.exe library` 原生编译 5 大 Jin v30.1 Tier-2 数学库（`pga3d`/`spectral_ops`/`tensor_net`/`symplectic_lie`/`ball_linalg`）DLL，经 `lyi-cabi/1.0` + `JTP-1` 实机零 JSON 执行、卸载 DLL 并 100% 离线 SHA-256 录播回放 |
 | **CLI 端到端（含进程启动）** | `pwsh -NoProfile -File scripts/bench/run-all.ps1` Part B | `qi bench`、`qi replay --artifact --jobs auto`（10,010 条 6 大域 AI 安全总策略包 + 10,000 条轻量护栏全墙钟）、以及纯 Jin 零 Rust `qi-native.exe bench-lybc` |
 
 ## 口径说明（为何必须分开看）

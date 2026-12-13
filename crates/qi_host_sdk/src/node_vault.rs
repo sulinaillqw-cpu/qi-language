@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::limits::{OperationLimits, OperationUsage, Stage};
+use crate::non_matrix_math::HadamardBitPlaneVault;
 use crate::program::{BoundFunction, HostError, HostErrorKind, MeasuredPodInvocation, Program};
 
 /// Configuration for [`NodeVault`] and [`QiNodeVault`].
@@ -87,6 +88,28 @@ impl VaultRegime {
     }
 }
 
+/// Configuration for bounded 2nd-order Markov next-node prefetching (`v1.8.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Markov2PrefetchConfig {
+    /// Number of 2-way associative buckets (`16..=4096`, rounded to power of two).
+    /// Total entries = `2 * table_buckets` (default `256` buckets = 512 entries, ~20 KiB hard cap).
+    pub table_buckets: usize,
+    /// Minimum confidence (`1..=15`) required before issuing a proactive prefetch. Default: 2.
+    pub min_confidence: u8,
+    /// Maximum semantic/Markov lookahead prefetches per call (default: 1).
+    pub max_lookahead: usize,
+}
+
+impl Default for Markov2PrefetchConfig {
+    fn default() -> Self {
+        Self {
+            table_buckets: 256,
+            min_confidence: 2,
+            max_lookahead: 1,
+        }
+    }
+}
+
 /// Live telemetry snapshot of a [`NodeVault`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeVaultMetrics {
@@ -104,6 +127,9 @@ pub struct NodeVaultMetrics {
     pub active_admission_k: u8,
     pub cold_ratio_permille: u64,
     pub hit_rate_permille: u64,
+    pub markov2_predictions: u64,
+    pub markov2_prefetches: u64,
+    pub markov2_prefetch_hits: u64,
 }
 
 #[inline]
@@ -358,11 +384,104 @@ struct TlsVaultSlot {
 
 const TLS_VAULT_SLOTS: usize = 8;
 
+/// Bounded 2-way set-associative 2nd-order Markov transition predictor (`(prev2, prev1) -> next`).
+///
+/// Distinguishes branching paths that share the same immediate predecessor (`A -> B -> C` vs
+/// `D -> B -> E`) with strictly fixed memory (`2 * table_buckets` entries, zero dynamic growth)
+/// and 4-bit confidence hysteresis preventing transient noise from thrashing strong patterns.
+#[derive(Clone, Copy, Default)]
+struct Markov2Entry {
+    prev2: u64,
+    prev1: u64,
+    predicted: u64,
+    confidence: u8,
+    valid: bool,
+}
+
+struct Markov2Table {
+    mask: usize,
+    buckets: Vec<[Markov2Entry; 2]>,
+    tick: u64,
+}
+
+impl Markov2Table {
+    fn new(table_buckets: usize) -> Self {
+        let cap = table_buckets.clamp(16, 4096).next_power_of_two();
+        Self {
+            mask: cap - 1,
+            buckets: vec![[Markov2Entry::default(); 2]; cap],
+            tick: 0,
+        }
+    }
+
+    #[inline]
+    fn bucket_idx(&self, prev2: u64, prev1: u64) -> usize {
+        let h = hash_u64(prev2.rotate_left(17) ^ hash_u64(prev1.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        (h as usize) & self.mask
+    }
+
+    fn record(&mut self, prev2: u64, prev1: u64, next: u64) {
+        let b = self.bucket_idx(prev2, prev1);
+        self.tick = self.tick.wrapping_add(1);
+        let pair = &mut self.buckets[b];
+        for slot in pair.iter_mut() {
+            if slot.valid && slot.prev2 == prev2 && slot.prev1 == prev1 {
+                if slot.predicted == next {
+                    slot.confidence = slot.confidence.saturating_add(1).min(15);
+                } else if slot.confidence <= 1 {
+                    slot.predicted = next;
+                    slot.confidence = 1;
+                } else {
+                    slot.confidence -= 1;
+                }
+                return;
+            }
+        }
+        // Choose empty slot or lower-confidence slot (tie-break by tick parity).
+        let victim = if !pair[0].valid {
+            0
+        } else if !pair[1].valid {
+            1
+        } else if pair[0].confidence < pair[1].confidence {
+            0
+        } else if pair[1].confidence < pair[0].confidence {
+            1
+        } else {
+            (self.tick & 1) as usize
+        };
+        pair[victim] = Markov2Entry {
+            prev2,
+            prev1,
+            predicted: next,
+            confidence: 1,
+            valid: true,
+        };
+    }
+
+    #[inline]
+    fn predict(&self, prev2: u64, prev1: u64) -> Option<(u64, u8)> {
+        let b = self.bucket_idx(prev2, prev1);
+        for slot in &self.buckets[b] {
+            if slot.valid && slot.prev2 == prev2 && slot.prev1 == prev1 {
+                return Some((slot.predicted, slot.confidence));
+            }
+        }
+        None
+    }
+}
+
 struct TlsVaultCache {
     stripe: usize,
     hit_sample_tick: u32,
     slots: [TlsVaultSlot; TLS_VAULT_SLOTS],
     next_victim: usize,
+    // Per-thread 2nd-order Markov transition cursor (touched ONLY by `access_with_prefetch`).
+    m2_vault_id: u64,
+    m2_prev2: u64,
+    m2_prev1: u64,
+    m2_depth: u8,
+    m2_last_prefetched: u64,
+    m2_has_prefetched: bool,
 }
 
 static NEXT_STRIPE_SEED: AtomicUsize = AtomicUsize::new(0);
@@ -378,6 +497,12 @@ thread_local! {
             snap: None,
         }),
         next_victim: 0,
+        m2_vault_id: 0,
+        m2_prev2: 0,
+        m2_prev1: 0,
+        m2_depth: 0,
+        m2_last_prefetched: 0,
+        m2_has_prefetched: false,
     });
 }
 
@@ -385,6 +510,7 @@ thread_local! {
 pub struct NodeVault<V: Send + Sync + 'static> {
     vault_id: u64,
     config: NodeVaultConfig,
+    prefetch_cfg: Markov2PrefetchConfig,
     regions: Vec<VaultRegion<V>>,
     stripes: Box<[PaddedCounter; VAULT_COUNTER_STRIPES]>,
     resident_nodes: AtomicUsize,
@@ -395,10 +521,21 @@ pub struct NodeVault<V: Send + Sync + 'static> {
     /// EWMA cold ratio in permille (`0..=1000`), updated periodically on cold path.
     cold_ratio_permille: AtomicU64,
     active_admission_k: AtomicU64,
+    markov2: Mutex<Markov2Table>,
+    markov2_predictions: AtomicU64,
+    markov2_prefetches: AtomicU64,
+    markov2_prefetch_hits: AtomicU64,
 }
 
 impl<V: Send + Sync + 'static> NodeVault<V> {
     pub fn new(config: NodeVaultConfig) -> Self {
+        Self::with_markov2_prefetch(config, Markov2PrefetchConfig::default())
+    }
+
+    pub fn with_markov2_prefetch(
+        config: NodeVaultConfig,
+        prefetch_cfg: Markov2PrefetchConfig,
+    ) -> Self {
         let cap = config.max_resident_nodes.max(1);
         // Empirically proven partitioning rule:
         // - cap <= 256: Unified S=1 (zero birthday-paradox shard collisions!)
@@ -420,6 +557,11 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
             let r_cap = base_per + usize::from(r < rem);
             regions.push(VaultRegion::new(r_cap, bytes_per, config.aging_window));
         }
+        let prefetch_cfg = Markov2PrefetchConfig {
+            table_buckets: prefetch_cfg.table_buckets.clamp(16, 4096).next_power_of_two(),
+            min_confidence: prefetch_cfg.min_confidence.clamp(1, 15),
+            max_lookahead: prefetch_cfg.max_lookahead.clamp(1, 4),
+        };
 
         Self {
             vault_id: NEXT_VAULT_ID.fetch_add(1, Ordering::Relaxed),
@@ -429,6 +571,7 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
                 storm_admission_k: config.storm_admission_k.max(config.base_admission_k.max(1)),
                 ..config
             },
+            prefetch_cfg,
             regions,
             stripes: Box::new(std::array::from_fn(|_| PaddedCounter::default())),
             resident_nodes: AtomicUsize::new(0),
@@ -438,6 +581,10 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
             cold_bypasses: AtomicU64::new(0),
             cold_ratio_permille: AtomicU64::new(0),
             active_admission_k: AtomicU64::new(config.base_admission_k.max(1) as u64),
+            markov2: Mutex::new(Markov2Table::new(prefetch_cfg.table_buckets)),
+            markov2_predictions: AtomicU64::new(0),
+            markov2_prefetches: AtomicU64::new(0),
+            markov2_prefetch_hits: AtomicU64::new(0),
         }
     }
 
@@ -555,11 +702,156 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
         let res = (f_opt.take().expect("callback unused"))(&cold_val);
 
         // 4. Opportunistic non-blocking TinyLFU promotion (`try_lock` prevents 32T stalls).
-        self.try_promote(region, key, cold_val, node_bytes);
+        self.try_promote(region, key, cold_val, node_bytes, false);
         Ok(res)
     }
 
-    fn try_promote(&self, region: &VaultRegion<V>, key: u64, val: Arc<V>, node_bytes: usize) {
+    /// O(1) snapshot check whether `raw_key` is currently resident in its region.
+    pub fn is_resident_fast(&self, raw_key: u64) -> bool {
+        let key = Self::non_zero_key(raw_key);
+        let ridx = self.region_index(key);
+        let region = &self.regions[ridx];
+        let cur_epoch = region.epoch.load(Ordering::Relaxed);
+        let tls_found = TLS_VAULT.with(|cell| {
+            if let Ok(cache) = cell.try_borrow() {
+                for slot in &cache.slots {
+                    if slot.vault_id == self.vault_id
+                        && slot.region_idx == ridx
+                        && slot.epoch == cur_epoch
+                    {
+                        if let Some(ref any_snap) = slot.snap {
+                            if let Some(snap) = any_snap.downcast_ref::<FlatRegionSnapshot<V>>() {
+                                return Some(snap.get(key).is_some());
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        });
+        if let Some(found) = tls_found {
+            return found;
+        }
+        region.load_snapshot().get(key).is_some()
+    }
+
+    /// Explicitly predicts the next likely raw key following `(prev2, prev1)` using the bounded
+    /// 2nd-order Markov table (returns `Some((predicted_raw_key, confidence))`).
+    pub fn predict_next_key(&self, prev2: u64, prev1: u64) -> Option<(u64, u8)> {
+        let Ok(tbl) = self.markov2.try_lock() else {
+            return None;
+        };
+        tbl.predict(prev2, prev1)
+    }
+
+    /// Proactively loads and admits `raw_key` into the hot pool if not already resident,
+    /// strictly honoring `max_resident_nodes` and `max_resident_bytes` hard caps.
+    /// Returns `true` if a prefetch load was performed.
+    pub fn prefetch_key<E>(
+        &self,
+        raw_key: u64,
+        loader: impl FnOnce(u64) -> Result<(Arc<V>, usize), E>,
+    ) -> bool {
+        if self.is_resident_fast(raw_key) {
+            return false;
+        }
+        let Ok((val, node_bytes)) = loader(raw_key) else {
+            return false;
+        };
+        let key = Self::non_zero_key(raw_key);
+        let ridx = self.region_index(key);
+        let region = &self.regions[ridx];
+        self.try_promote(region, key, val, node_bytes, true);
+        self.markov2_prefetches.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Executes `f(&node)` on `raw_key` while updating the bounded 2nd-order Markov transition
+    /// model and opportunistically prefetching the predicted next key (strictly within hard caps).
+    pub fn access_with_prefetch<R, E>(
+        &self,
+        raw_key: u64,
+        mut loader: impl FnMut(u64) -> Result<(Arc<V>, usize), E>,
+        f: impl FnOnce(&V) -> R,
+    ) -> Result<R, E> {
+        let (was_prefetched, prev2_opt, prev1_opt) = TLS_VAULT.with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                if cache.m2_vault_id != self.vault_id {
+                    cache.m2_vault_id = self.vault_id;
+                    cache.m2_depth = 0;
+                    cache.m2_has_prefetched = false;
+                }
+                let hit_pf = cache.m2_has_prefetched && cache.m2_last_prefetched == raw_key;
+                cache.m2_has_prefetched = false;
+                let p2 = if cache.m2_depth >= 2 {
+                    Some(cache.m2_prev2)
+                } else {
+                    None
+                };
+                let p1 = if cache.m2_depth >= 1 {
+                    Some(cache.m2_prev1)
+                } else {
+                    None
+                };
+                if cache.m2_depth == 0 {
+                    cache.m2_prev1 = raw_key;
+                    cache.m2_depth = 1;
+                } else {
+                    cache.m2_prev2 = cache.m2_prev1;
+                    cache.m2_prev1 = raw_key;
+                    cache.m2_depth = 2;
+                }
+                (hit_pf, p2, p1)
+            } else {
+                (false, None, None)
+            }
+        });
+
+        let result = self.access_with(raw_key, || loader(raw_key), f)?;
+        if was_prefetched {
+            self.markov2_prefetch_hits.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Update bounded Markov-2 table & query predicted next key without blocking 32T callers.
+        let predicted = if let Ok(mut tbl) = self.markov2.try_lock() {
+            if let (Some(p2), Some(p1)) = (prev2_opt, prev1_opt) {
+                tbl.record(p2, p1, raw_key);
+            }
+            if let Some(p1) = prev1_opt {
+                tbl.predict(p1, raw_key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((pred_key, conf)) = predicted {
+            if conf >= self.prefetch_cfg.min_confidence && pred_key != raw_key {
+                self.markov2_predictions.fetch_add(1, Ordering::Relaxed);
+                let did_prefetch = self.prefetch_key(pred_key, |k| loader(k));
+                if did_prefetch {
+                    let _ = TLS_VAULT.try_with(|cell| {
+                        if let Ok(mut cache) = cell.try_borrow_mut() {
+                            cache.m2_last_prefetched = pred_key;
+                            cache.m2_has_prefetched = true;
+                        }
+                    });
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    fn try_promote(
+        &self,
+        region: &VaultRegion<V>,
+        key: u64,
+        val: Arc<V>,
+        node_bytes: usize,
+        markov_prefetched: bool,
+    ) {
         let Ok(mut st) = region.writer.try_lock() else {
             self.cold_bypasses.fetch_add(1, Ordering::Relaxed);
             return;
@@ -582,8 +874,13 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
             self.update_regime_policy();
         }
 
-        let freq = st.sketch.increment(key);
+        let mut freq = st.sketch.increment(key);
         let k_thresh = self.active_admission_k.load(Ordering::Relaxed) as u8;
+        if markov_prefetched && freq < k_thresh {
+            // High-confidence Markov-2 / semantic lookahead earns admission eligibility while
+            // still respecting victim frequency comparison and hard node/byte caps!
+            freq = k_thresh;
+        }
 
         // If byte cap is configured and a single node exceeds the entire region byte budget, bypass.
         if region.max_bytes > 0 && node_bytes > region.max_bytes {
@@ -745,6 +1042,9 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
             active_admission_k: self.active_admission_k.load(Ordering::Relaxed) as u8,
             cold_ratio_permille: cold_pm,
             hit_rate_permille,
+            markov2_predictions: self.markov2_predictions.load(Ordering::Relaxed),
+            markov2_prefetches: self.markov2_prefetches.load(Ordering::Relaxed),
+            markov2_prefetch_hits: self.markov2_prefetch_hits.load(Ordering::Relaxed),
         }
     }
 }
@@ -845,8 +1145,273 @@ impl QiNodeVault {
         result
     }
 
+    /// Executes `node_id` on the zero-JSON POD hot path with bounded 2nd-order Markov prefetching
+    /// for predictable multi-step rule/agent pipelines (strictly honoring resident hard caps).
+    pub fn invoke_pod_prefetch(
+        &self,
+        node_id: &str,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        limits: &OperationLimits,
+    ) -> Result<MeasuredPodInvocation, HostError> {
+        let key = hash_str_id(node_id);
+        let result = self.vault.access_with_prefetch(
+            key,
+            |k| self.load_cold_by_hash(k),
+            |node| node.program.invoke_pod(&node.bound, in_bytes, out_buf, limits),
+        )?;
+        result
+    }
+
+    fn load_cold_by_hash(&self, key_hash: u64) -> Result<(Arc<ResidentQiNode>, usize), HostError> {
+        let (fn_name, bytes) = {
+            let guard = self.cold_store.read().unwrap_or_else(|e| e.into_inner());
+            let Some((_, entry)) = guard.iter().find(|(id, _)| hash_str_id(id) == key_hash) else {
+                return Err(HostError {
+                    stage: Stage::Bind,
+                    kind: HostErrorKind::Binding(format!("unknown NodeVault key hash {key_hash:#x}")),
+                    location: None,
+                    backtrace: Vec::new(),
+                    usage: OperationUsage::default(),
+                });
+            };
+            (entry.fn_name.clone(), Arc::clone(&entry.artifact_bytes))
+        };
+        let est_bytes = bytes.len().max(1024);
+        let program = Program::from_artifact_bytes(&bytes)?;
+        let bound = program.bind_any(&fn_name)?;
+        Ok((Arc::new(ResidentQiNode { program, bound }), est_bytes))
+    }
+
     pub fn metrics(&self) -> NodeVaultMetrics {
         self.vault.metrics()
+    }
+}
+
+// ============================================================================
+// Tiered Linkage: `HadamardBitPlaneVault` (Cold Recall) + `NodeVault` (Hot Execution)
+// ============================================================================
+
+/// Combined telemetry for [`SemanticVaultRouter`] and [`QiSemanticVaultRouter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticVaultMetrics {
+    pub total_registered_nodes: usize,
+    pub coarse_index_bytes: usize,
+    pub semantic_queries: u64,
+    pub semantic_lookahead_prefetches: u64,
+    pub vault: NodeVaultMetrics,
+}
+
+/// Result of routing a high-D semantic query through `HadamardBitPlaneVault` into `NodeVault`.
+#[derive(Debug, Clone)]
+pub struct SemanticRouteOutcome<R> {
+    pub winner_index: usize,
+    pub winner_score: f32,
+    pub top_k: Vec<(usize, f32)>,
+    pub value: R,
+}
+
+/// Generic `#![forbid(unsafe_code)]` hot/cold tiered router linking:
+/// - **Cold semantic layer**: [`HadamardBitPlaneVault`] (FWHT 2-bit bit-plane index, 16x smaller
+///   than FP32, zero-float POPCNT coarse screen + mandatory exact FP32 Top-K rerank).
+/// - **Hot execution layer**: [`NodeVault`] (strict `max_resident_nodes`/`max_resident_bytes`
+///   hard cap + L1 TLS snapshot + bounded 2nd-order Markov & Top-2 lookahead prefetching).
+pub struct SemanticVaultRouter<V: Send + Sync + 'static> {
+    index: HadamardBitPlaneVault,
+    vault: NodeVault<V>,
+    semantic_queries: AtomicU64,
+    semantic_lookahead_prefetches: AtomicU64,
+    lookahead_k: usize,
+}
+
+impl<V: Send + Sync + 'static> SemanticVaultRouter<V> {
+    pub fn new(
+        dim: usize,
+        seed: u64,
+        vault_config: NodeVaultConfig,
+        prefetch_cfg: Markov2PrefetchConfig,
+    ) -> Result<Self, String> {
+        let index = HadamardBitPlaneVault::new(dim, seed)?;
+        let lookahead_k = prefetch_cfg.max_lookahead.clamp(1, 4);
+        Ok(Self {
+            index,
+            vault: NodeVault::with_markov2_prefetch(vault_config, prefetch_cfg),
+            semantic_queries: AtomicU64::new(0),
+            semantic_lookahead_prefetches: AtomicU64::new(0),
+            lookahead_k,
+        })
+    }
+
+    /// Inserts one node's semantic embedding vector; returns its assigned `usize` node index.
+    pub fn push_embedding(&mut self, embedding: &[f32]) -> usize {
+        let idx = self.index.len();
+        self.index.push(embedding);
+        idx
+    }
+
+    /// Batch-inserts flat embeddings (`n * dim` floats).
+    pub fn extend_embeddings_flat(&mut self, flat: &[f32]) {
+        self.index.extend_flat(flat);
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub fn dim(&self) -> usize {
+        self.index.dim()
+    }
+
+    /// Retrieves exact Top-K candidates via `HadamardBitPlaneVault`, executes the Top-1 winner
+    /// through `NodeVault::access_with_prefetch` (Markov-2 lookahead), and warms runner-up
+    /// semantic candidates (`top_k[1..=lookahead_k]`) strictly inside the resident hard cap.
+    pub fn query_and_execute<R, E>(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        shortlist_size: usize,
+        mut loader: impl FnMut(usize) -> Result<(Arc<V>, usize), E>,
+        f: impl FnOnce(&V) -> R,
+    ) -> Result<Option<SemanticRouteOutcome<R>>, E> {
+        if self.index.is_empty() || top_k == 0 {
+            return Ok(None);
+        }
+        self.semantic_queries.fetch_add(1, Ordering::Relaxed);
+        let hits = self.index.search_top_k(query, top_k.max(1), shortlist_size);
+        let Some(&(winner_idx, winner_score)) = hits.first() else {
+            return Ok(None);
+        };
+        let winner_key = (winner_idx as u64).wrapping_add(1);
+        let val = self.vault.access_with_prefetch(
+            winner_key,
+            |k| loader((k - 1) as usize),
+            f,
+        )?;
+
+        // Warm top semantic runner-ups strictly within hard resident caps.
+        for &(cand_idx, _) in hits.iter().skip(1).take(self.lookahead_k) {
+            let cand_key = (cand_idx as u64).wrapping_add(1);
+            if self.vault.prefetch_key(cand_key, |k| loader((k - 1) as usize)) {
+                self.semantic_lookahead_prefetches
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        Ok(Some(SemanticRouteOutcome {
+            winner_index: winner_idx,
+            winner_score,
+            top_k: hits,
+            value: val,
+        }))
+    }
+
+    pub fn metrics(&self) -> SemanticVaultMetrics {
+        SemanticVaultMetrics {
+            total_registered_nodes: self.index.len(),
+            coarse_index_bytes: self.index.coarse_index_bytes(),
+            semantic_queries: self.semantic_queries.load(Ordering::Relaxed),
+            semantic_lookahead_prefetches: self
+                .semantic_lookahead_prefetches
+                .load(Ordering::Relaxed),
+            vault: self.vault.metrics(),
+        }
+    }
+}
+
+/// Concrete Qi hot/cold semantic rule router combining `HadamardBitPlaneVault` (cold recall of
+/// thousands of `.lybc` rule cartridges) with `NodeVault` (bounded zero-JSON POD execution +
+/// 2nd-order Markov & Top-2 semantic lookahead prefetching).
+pub struct QiSemanticVaultRouter {
+    router: SemanticVaultRouter<ResidentQiNode>,
+    cold_nodes: Vec<ColdArtifactEntry>,
+}
+
+impl QiSemanticVaultRouter {
+    pub fn new(
+        dim: usize,
+        seed: u64,
+        vault_config: NodeVaultConfig,
+        prefetch_cfg: Markov2PrefetchConfig,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            router: SemanticVaultRouter::new(dim, seed, vault_config, prefetch_cfg)?,
+            cold_nodes: Vec::new(),
+        })
+    }
+
+    pub fn register_artifact(
+        &mut self,
+        embedding: &[f32],
+        fn_name: &str,
+        artifact_bytes: Vec<u8>,
+    ) -> Result<usize, String> {
+        if embedding.len() != self.router.dim() {
+            return Err(format!(
+                "embedding dim {} != router dim {}",
+                embedding.len(),
+                self.router.dim()
+            ));
+        }
+        if fn_name.is_empty() {
+            return Err("fn_name must be non-empty".to_owned());
+        }
+        let idx = self.router.push_embedding(embedding);
+        self.cold_nodes.push(ColdArtifactEntry {
+            fn_name: fn_name.to_owned(),
+            artifact_bytes: Arc::from(artifact_bytes.into_boxed_slice()),
+        });
+        Ok(idx)
+    }
+
+    /// Routes `query` through 2-bit FWHT + exact FP32 rerank and executes the top-matched
+    /// Qi cartridge on the zero-JSON POD hot path (with Markov-2 + Top-2 lookahead warming).
+    pub fn route_and_invoke_pod(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        shortlist_size: usize,
+        in_bytes: &[u8],
+        out_buf: &mut [u8],
+        limits: &OperationLimits,
+    ) -> Result<Option<SemanticRouteOutcome<MeasuredPodInvocation>>, HostError> {
+        let out = self.router.query_and_execute(
+            query,
+            top_k,
+            shortlist_size,
+            |idx| -> Result<(Arc<ResidentQiNode>, usize), HostError> {
+                let Some(entry) = self.cold_nodes.get(idx) else {
+                    return Err(HostError {
+                        stage: Stage::Bind,
+                        kind: HostErrorKind::Binding(format!("invalid semantic node index {idx}")),
+                        location: None,
+                        backtrace: Vec::new(),
+                        usage: OperationUsage::default(),
+                    });
+                };
+                let est_bytes = entry.artifact_bytes.len().max(1024);
+                let program = Program::from_artifact_bytes(&entry.artifact_bytes)?;
+                let bound = program.bind_any(&entry.fn_name)?;
+                Ok((Arc::new(ResidentQiNode { program, bound }), est_bytes))
+            },
+            |node| node.program.invoke_pod(&node.bound, in_bytes, out_buf, limits),
+        )?;
+        match out {
+            Some(outcome) => Ok(Some(SemanticRouteOutcome {
+                winner_index: outcome.winner_index,
+                winner_score: outcome.winner_score,
+                top_k: outcome.top_k,
+                value: outcome.value?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub fn metrics(&self) -> SemanticVaultMetrics {
+        self.router.metrics()
     }
 }
 
@@ -932,5 +1497,155 @@ mod tests {
             ..NodeVaultConfig::default()
         });
         assert_eq!(vault.metrics().num_regions, 4);
+    }
+
+    #[test]
+    fn markov2_disambiguates_branching_chains_and_enforces_hard_cap() {
+        let cfg = NodeVaultConfig {
+            max_resident_nodes: 8,
+            max_resident_bytes: 0,
+            base_admission_k: 2,
+            storm_admission_k: 4,
+            aging_window: 512,
+        };
+        let pf = Markov2PrefetchConfig {
+            table_buckets: 64,
+            min_confidence: 2,
+            max_lookahead: 1,
+        };
+        let vault = NodeVault::<u64>::with_markov2_prefetch(cfg, pf);
+
+        // Two branching sequences sharing identical immediate predecessor `20`:
+        //   Branch 1: 10 -> 20 -> 30
+        //   Branch 2: 40 -> 20 -> 50
+        // A 1st-order Markov predictor fails at `20`; 2nd-order distinguishes `(10,20)->30`
+        // from `(40,20)->50` with 100% accuracy!
+        let seq = [10u64, 20, 30, 40, 20, 50];
+        for _ in 0..8 {
+            for &k in &seq {
+                let v = vault
+                    .access_with_prefetch(k, |id| Ok::<_, ()>((Arc::new(id * 3), 64)), |x| *x)
+                    .unwrap();
+                assert_eq!(v, k * 3);
+            }
+        }
+
+        assert_eq!(vault.predict_next_key(10, 20).map(|(k, _)| k), Some(30));
+        assert_eq!(vault.predict_next_key(40, 20).map(|(k, _)| k), Some(50));
+
+        // Now force eviction of 30 & 50 by cycling unrelated keys, then walk Branch 1 & Branch 2:
+        // hitting `(10, 20)` must prefetch `30` BEFORE `30` is requested!
+        for _ in 0..6 {
+            for k in 1000..1016u64 {
+                let _ = vault
+                    .access_with_prefetch(k, |id| Ok::<_, ()>((Arc::new(id * 3), 64)), |x| *x)
+                    .unwrap();
+            }
+        }
+        let m_before = vault.metrics();
+        for &k in &seq {
+            let v = vault
+                .access_with_prefetch(k, |id| Ok::<_, ()>((Arc::new(id * 3), 64)), |x| *x)
+                .unwrap();
+            assert_eq!(v, k * 3);
+        }
+        let m_after = vault.metrics();
+        assert!(
+            m_after.peak_resident_nodes <= 8,
+            "hard cap violated under Markov-2 prefetch: peak={}",
+            m_after.peak_resident_nodes
+        );
+        assert!(m_after.markov2_predictions > m_before.markov2_predictions);
+        assert!(m_after.markov2_prefetches > m_before.markov2_prefetches);
+        assert!(
+            m_after.markov2_prefetch_hits > m_before.markov2_prefetch_hits,
+            "expected Markov-2 prefetch hits on branching sequence, got before={} after={}",
+            m_before.markov2_prefetch_hits,
+            m_after.markov2_prefetch_hits
+        );
+    }
+
+    #[test]
+    fn qi_semantic_vault_router_links_hadamard_2bit_recall_with_bounded_pod_node_vault() {
+        let dim = 64usize;
+        let num_nodes = 128usize;
+        let mut router = QiSemanticVaultRouter::new(
+            dim,
+            0x2026_1800,
+            NodeVaultConfig {
+                max_resident_nodes: 16,
+                max_resident_bytes: 0,
+                base_admission_k: 2,
+                storm_admission_k: 4,
+                aging_window: 512,
+            },
+            Markov2PrefetchConfig {
+                table_buckets: 64,
+                min_confidence: 2,
+                max_lookahead: 1,
+            },
+        )
+        .expect("create QiSemanticVaultRouter");
+
+        // Compile one shared `@layout(c)` POD artifact template per node (encoding node tag)
+        let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(num_nodes);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for i in 0..num_nodes {
+            let mut vec = vec![0.0f32; dim];
+            let mut norm2 = 0.0f32;
+            for d in 0..dim {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let v = (((seed >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+                vec[d] = v;
+                norm2 += v * v;
+            }
+            let inv = 1.0 / norm2.sqrt();
+            for v in &mut vec {
+                *v *= inv;
+            }
+            let src = format!(
+                "@layout(c, size = 8)\nstruct Req {{ x: Int }}\n@layout(c, size = 8)\nstruct Resp {{ y: Int }}\npub fun eval_node(r: Req) -> Resp {{ return Resp(y: r.x + {i}) }}\nfun main() {{}}\n"
+            );
+            let prog = Program::compile(&format!("node_{i}.qi"), &src).expect("compile node");
+            let art = prog.to_artifact_bytes().expect("artifact bytes");
+            let idx = router
+                .register_artifact(&vec, "eval_node", art)
+                .expect("register semantic node");
+            assert_eq!(idx, i);
+            embeddings.push(vec);
+        }
+
+        let limits = OperationLimits::default();
+        let req_bytes = 100i64.to_le_bytes();
+        let mut out_buf = [0u8; 8];
+
+        // Repeatedly traverse a 3-node semantic workflow: node 7 -> node 42 -> node 99
+        let chain = [7usize, 42, 99];
+        for _ in 0..5 {
+            for &target in &chain {
+                let outcome = router
+                    .route_and_invoke_pod(&embeddings[target], 4, 32, &req_bytes, &mut out_buf, &limits)
+                    .expect("route_and_invoke_pod")
+                    .expect("non-empty outcome");
+                assert_eq!(outcome.winner_index, target);
+                assert!(outcome.winner_score > 0.999);
+                let y = i64::from_le_bytes(out_buf);
+                assert_eq!(y, 100 + target as i64);
+            }
+        }
+
+        let m = router.metrics();
+        assert_eq!(m.total_registered_nodes, num_nodes);
+        assert!(m.coarse_index_bytes < num_nodes * dim * 4 / 8);
+        assert_eq!(m.semantic_queries, 15);
+        assert!(
+            m.vault.peak_resident_nodes <= 16,
+            "strict hard cap violated: peak={}",
+            m.vault.peak_resident_nodes
+        );
+        assert!(m.vault.hits >= 9, "expected hot hits after warming, got {}", m.vault.hits);
+        assert!(m.semantic_lookahead_prefetches > 0);
     }
 }

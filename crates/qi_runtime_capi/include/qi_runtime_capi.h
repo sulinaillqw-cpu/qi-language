@@ -700,6 +700,30 @@ int32_t qi_runtime_math_graph_tropical_shortest(
 );
 int32_t qi_runtime_math_graph_free(int64_t handle);
 
+/* ── v1.8.0: Unified `qi_std.math` 64B -> 32B Router & Live Jin `lyi-cabi/1.0` Bridge ── */
+int32_t qi_runtime_math_route_frame(const uint8_t *in_64, uint8_t *out_32);
+
+int64_t qi_runtime_jin_load_library(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    const uint8_t *expected_sha256_hex_ptr,
+    size_t expected_sha256_hex_len
+);
+int32_t qi_runtime_jin_contract_sha256(int64_t lib_handle, uint8_t *out_32);
+int32_t qi_runtime_jin_invoke_pod_v1(
+    int64_t lib_handle,
+    const uint8_t *symbol_ptr,
+    size_t symbol_len,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_written,
+    int64_t cancel_handle,
+    uint64_t timeout_ms
+);
+int32_t qi_runtime_jin_free_library(int64_t lib_handle);
+
 #ifdef __cplusplus
 }
 #endif

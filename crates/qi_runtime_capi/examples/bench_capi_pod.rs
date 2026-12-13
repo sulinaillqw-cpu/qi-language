@@ -17,7 +17,7 @@ fn main() {
     let nt = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    println!("=== Qi v1.7.0 Reproducible C ABI POD Benchmark ({nt} logical CPUs) ===");
+    println!("=== Qi v1.8.0 Reproducible C ABI POD Benchmark ({nt} logical CPUs) ===");
 
     let src = r#"
 @repr(c, size = 80)

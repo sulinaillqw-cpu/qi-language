@@ -1,0 +1,976 @@
+module math
+import jin_abi
+
+// Unified Mathematical Dispatch Layer (`qi_std.math`, v1.8.0).
+//
+// Zero-`unsafe`, 100% deterministic Qi control-plane math layer that unifies:
+//   1. Hardware-calibrated heterogeneous routing (`route_math_op`, `MathWorkloadFrame` 64B ->
+//      `MathRouteFrame` 32B) with strict compile-time/runtime anti-misuse guards across all
+//      11 verified mathematical families (dense matrix/GPU, certified `Ball64`, PGA3D `Motor3D`,
+//      symplectic Lie-group `SO(3)`, zero-mult Butterfly FWHT, TT-MPO, 2-bit Hadamard Vault +
+//      exact FP32 rerank, 3D Spatial Multipole, Sparse Semiring GraphBLAS, exact discrete AC/
+//      DecisionTree/Decimal, and 0-ULP Split-BF16).
+//   2. Ergonomic `impl` wrappers (`Motor3D`, `Ball64`, `Point3D`, `SpectralOp`, `SparseGraph`,
+//      `TtMpo4`, `SymplecticOrbit`) and validated `JTP-1` `TensorView128` constructors that are
+//      100% byte-aligned with Jin v30.1 Tier-2 libraries (`pga3d`, `spectral_ops`, `tensor_net`,
+//      `symplectic_lie`, `ball_linalg`) and `qi_host_sdk::non_matrix_math`.
+
+// ============================================================================
+// 1. Canonical Workload, Backend, Engine, Flag & Rejection Constants
+// ============================================================================
+
+// Workload classes (0..=12; 0..=7 match `qi_host_sdk::MathWorkloadKind` verbatim)
+pub const WORKLOAD_NONLINEAR_FLOAT_OR_SOLVER: Int = 0
+pub const WORKLOAD_EXACT_SECURITY_OR_SYMBOLIC: Int = 1
+pub const WORKLOAD_CONTROL_FRAME_TELEMETRY: Int = 2
+pub const WORKLOAD_CPU_ORTHOGONAL_BRIDGE: Int = 3
+pub const WORKLOAD_GPU_DENSE_BATCH: Int = 4
+pub const WORKLOAD_HIGH_D_VAULT_RECALL: Int = 5
+pub const WORKLOAD_LOW_D_3D_SPATIAL: Int = 6
+pub const WORKLOAD_SPARSE_SEMIRING_GRAPH: Int = 7
+pub const WORKLOAD_RIGID_3D_KINEMATICS: Int = 8
+pub const WORKLOAD_SPECTRAL_CONV: Int = 9
+pub const WORKLOAD_TENSOR_TRAIN_MPO: Int = 10
+pub const WORKLOAD_SYMPLECTIC_HAMILTONIAN: Int = 11
+pub const WORKLOAD_ILL_CONDITIONED_SOLVE: Int = 12
+
+// Backend execution domains
+pub const BACKEND_REJECTED: Int = 0
+pub const BACKEND_QI_EXACT_CPU: Int = 1
+pub const BACKEND_QI_NON_MATRIX_CPU: Int = 2
+pub const BACKEND_JIN_TIER2_CPU: Int = 3
+pub const BACKEND_GPU_TENSOR_OR_SPLIT_BF16: Int = 4
+pub const BACKEND_CPU_PINNED_ASYNC_FRAME: Int = 5
+
+// Concrete engine identifiers (0..=7 match `qi_host_sdk::HeteroRouteDecision` verbatim)
+pub const ENGINE_GPU_EXACT_OR_SPLIT_BF16: Int = 0
+pub const ENGINE_CPU_EXACT_DETERMINISTIC: Int = 1
+pub const ENGINE_CPU_PINNED_ASYNC_FRAME: Int = 2
+pub const ENGINE_QI_BUTTERFLY_FWHT: Int = 3
+pub const ENGINE_CPU_SMALL_DENSE_GIVENS: Int = 4
+pub const ENGINE_QI_HADAMARD_2BIT_VAULT: Int = 5
+pub const ENGINE_QI_SPATIAL_MULTIPOLE_3D: Int = 6
+pub const ENGINE_QI_SPARSE_SEMIRING: Int = 7
+pub const ENGINE_JIN_PGA3D_MOTOR: Int = 8
+pub const ENGINE_MATRIX_4X4: Int = 9
+pub const ENGINE_JIN_SPECTRAL_FFT: Int = 10
+pub const ENGINE_CPU_DIRECT_CONV: Int = 11
+pub const ENGINE_JIN_TT_MPO: Int = 12
+pub const ENGINE_DENSE_GEMM: Int = 13
+pub const ENGINE_JIN_SYMPLECTIC_LIE: Int = 14
+pub const ENGINE_JIN_BALL_F64_LU: Int = 15
+pub const ENGINE_QI_DECIMAL_EXACT: Int = 16
+pub const ENGINE_REJECTED: Int = -1
+
+// Precision mode selectors
+pub const PREC_AUTO: Int = 0
+pub const PREC_FP64: Int = 1
+pub const PREC_FP32: Int = 2
+pub const PREC_SPLIT_BF16: Int = 3
+pub const PREC_NAIVE_BF16: Int = 4
+pub const PREC_DECIMAL_EXACT: Int = 5
+pub const PREC_BALL_F64: Int = 6
+
+// Workload request flags (bitmask)
+pub const FLAG_NONE: Int = 0
+pub const FLAG_FORCE_UNRERANKED_1BIT: Int = 1
+pub const FLAG_FORCE_PROBABILISTIC_FILTER: Int = 2
+pub const FLAG_FORCE_CPU_OFFLOAD: Int = 4
+pub const FLAG_NON_UNIFORM_SCALE: Int = 8
+pub const FLAG_FINANCIAL_LEDGER: Int = 16
+pub const FLAG_DISSIPATIVE_SYSTEM: Int = 32
+
+// Status & anti-misuse rejection codes
+pub const ROUTE_OK: Int = 0
+pub const ERR_HIGH_D_FMM_FORBIDDEN: Int = -101
+pub const ERR_UNRERANKED_1BIT_FORBIDDEN: Int = -102
+pub const ERR_APPROX_SECURITY_FORBIDDEN: Int = -103
+pub const ERR_NAIVE_BF16_FORBIDDEN: Int = -104
+pub const ERR_PCIE_OFFLOAD_FORBIDDEN: Int = -105
+pub const ERR_INVALID_DIMENSION: Int = -106
+pub const ERR_UNKNOWN_WORKLOAD: Int = -107
+
+// Diagnostic reason codes
+pub const REASON_OPTIMAL_MATCH: Int = 0
+pub const REASON_SMALL_DIM_FALLBACK: Int = 1
+pub const REASON_HIGH_RANK_FALLBACK_GEMM: Int = 2
+pub const REASON_DENSE_GRAPH_FALLBACK_GEMM: Int = 3
+pub const REASON_NON_UNIFORM_FALLBACK_MAT4: Int = 4
+pub const REASON_FINANCIAL_EXACT_DECIMAL: Int = 5
+pub const REASON_DISSIPATIVE_FALLBACK: Int = 6
+pub const REASON_PAYLOAD_OVER_16KIB_GPU: Int = 7
+pub const REASON_TT_MODERATE_RANK: Int = 8
+pub const REASON_MISUSE_BLOCKED: Int = 99
+
+// Empirically calibrated crossover thresholds (RTX 5070 Ti + Zen 5 16C/32T)
+pub const BUTTERFLY_MIN_DIM: Int = 64
+pub const SPECTRAL_CONV_MIN_DIM: Int = 64
+pub const TT_MPO_FAST_MAX_RANK: Int = 16
+pub const TT_MPO_GEMM_CROSSOVER_RANK: Int = 64
+pub const SPARSE_GRAPH_MAX_DENSITY_PM: Int = 300
+pub const PINNED_ASYNC_MAX_BYTES: Int = 16384
+
+// Semiring modes for `SparseGraph`
+pub const SEMIRING_BOOLEAN_OR_AND: Int = 1
+pub const SEMIRING_TROPICAL_MIN_PLUS: Int = 2
+
+// ============================================================================
+// 2. Canonical Zero-JSON Routing Frames (`64 B -> 32 B`, Unboxed Frame JIT)
+// ============================================================================
+
+/// 64-byte fixed binary Frame describing a mathematical dispatch request.
+@layout(c, size = 64)
+struct MathWorkloadFrame {
+    workload_kind: Int
+    payload_bytes: Int
+    dim: Int
+    rank: Int
+    edge_density_permille: Int
+    device: Int
+    precision_mode: Int
+    flags: Int
+}
+
+/// 32-byte fixed binary Frame returned by `route_math_op` (compiles to Unboxed Frame JIT).
+@layout(c, size = 32)
+struct MathRouteFrame {
+    backend_target: Int
+    engine_id: Int
+    status_code: Int
+    reason_code: Int
+}
+
+pub fun is_power_of_two(n: Int) -> Bool {
+    return n >= 2 && (n & (n - 1)) == 0
+}
+
+pub fun make_workload(
+    workload_kind: Int,
+    payload_bytes: Int,
+    dim: Int,
+    rank: Int,
+    edge_density_permille: Int,
+    device: Int,
+    precision_mode: Int,
+    flags: Int
+) -> MathWorkloadFrame {
+    return MathWorkloadFrame(
+        workload_kind: workload_kind,
+        payload_bytes: payload_bytes,
+        dim: dim,
+        rank: rank,
+        edge_density_permille: edge_density_permille,
+        device: device,
+        precision_mode: precision_mode,
+        flags: flags
+    )
+}
+
+/// Deterministic, hardware-calibrated heterogeneous math router and anti-misuse gate.
+/// Strictly enforces empirical crossover boundaries and rejects provably degraded modes:
+///   - `ERR_HIGH_D_FMM_FORBIDDEN` (-101): `SpatialMultipole3D` requested for `dim != 3`
+///   - `ERR_UNRERANKED_1BIT_FORBIDDEN` (-102): pure 1-bit HDC without exact FP32 rerank
+///   - `ERR_APPROX_SECURITY_FORBIDDEN` (-103): Bloom/probabilistic filter on exact security
+///   - `ERR_NAIVE_BF16_FORBIDDEN` (-104): naive BF16 truncation on exact/ill-conditioned solvers
+///   - `ERR_PCIE_OFFLOAD_FORBIDDEN` (-105): forced CPU offload of GPU-resident dense batch > 16 KiB
+pub fun route_math_op(spec: MathWorkloadFrame) -> MathRouteFrame {
+    // Hard anti-misuse gates checked before engine selection
+    if (spec.flags & FLAG_FORCE_UNRERANKED_1BIT) != 0 {
+        return MathRouteFrame(
+            backend_target: BACKEND_REJECTED,
+            engine_id: ENGINE_REJECTED,
+            status_code: ERR_UNRERANKED_1BIT_FORBIDDEN,
+            reason_code: REASON_MISUSE_BLOCKED
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_EXACT_SECURITY_OR_SYMBOLIC {
+        if (spec.flags & FLAG_FORCE_PROBABILISTIC_FILTER) != 0 {
+            return MathRouteFrame(
+                backend_target: BACKEND_REJECTED,
+                engine_id: ENGINE_REJECTED,
+                status_code: ERR_APPROX_SECURITY_FORBIDDEN,
+                reason_code: REASON_MISUSE_BLOCKED
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_QI_EXACT_CPU,
+            engine_id: ENGINE_CPU_EXACT_DETERMINISTIC,
+            status_code: ROUTE_OK,
+            reason_code: REASON_OPTIMAL_MATCH
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_NONLINEAR_FLOAT_OR_SOLVER {
+        if spec.precision_mode == PREC_NAIVE_BF16 {
+            return MathRouteFrame(
+                backend_target: BACKEND_REJECTED,
+                engine_id: ENGINE_REJECTED,
+                status_code: ERR_NAIVE_BF16_FORBIDDEN,
+                reason_code: REASON_MISUSE_BLOCKED
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_GPU_TENSOR_OR_SPLIT_BF16,
+            engine_id: ENGINE_GPU_EXACT_OR_SPLIT_BF16,
+            status_code: ROUTE_OK,
+            reason_code: REASON_OPTIMAL_MATCH
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_CONTROL_FRAME_TELEMETRY {
+        if spec.payload_bytes <= PINNED_ASYNC_MAX_BYTES {
+            return MathRouteFrame(
+                backend_target: BACKEND_CPU_PINNED_ASYNC_FRAME,
+                engine_id: ENGINE_CPU_PINNED_ASYNC_FRAME,
+                status_code: ROUTE_OK,
+                reason_code: REASON_OPTIMAL_MATCH
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_GPU_TENSOR_OR_SPLIT_BF16,
+            engine_id: ENGINE_GPU_EXACT_OR_SPLIT_BF16,
+            status_code: ROUTE_OK,
+            reason_code: REASON_PAYLOAD_OVER_16KIB_GPU
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_GPU_DENSE_BATCH {
+        if (spec.flags & FLAG_FORCE_CPU_OFFLOAD) != 0 && spec.payload_bytes > PINNED_ASYNC_MAX_BYTES {
+            return MathRouteFrame(
+                backend_target: BACKEND_REJECTED,
+                engine_id: ENGINE_REJECTED,
+                status_code: ERR_PCIE_OFFLOAD_FORBIDDEN,
+                reason_code: REASON_MISUSE_BLOCKED
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_GPU_TENSOR_OR_SPLIT_BF16,
+            engine_id: ENGINE_GPU_EXACT_OR_SPLIT_BF16,
+            status_code: ROUTE_OK,
+            reason_code: REASON_OPTIMAL_MATCH
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_CPU_ORTHOGONAL_BRIDGE {
+        if spec.dim >= BUTTERFLY_MIN_DIM && is_power_of_two(spec.dim) {
+            return MathRouteFrame(
+                backend_target: BACKEND_QI_NON_MATRIX_CPU,
+                engine_id: ENGINE_QI_BUTTERFLY_FWHT,
+                status_code: ROUTE_OK,
+                reason_code: REASON_OPTIMAL_MATCH
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_QI_NON_MATRIX_CPU,
+            engine_id: ENGINE_CPU_SMALL_DENSE_GIVENS,
+            status_code: ROUTE_OK,
+            reason_code: REASON_SMALL_DIM_FALLBACK
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_HIGH_D_VAULT_RECALL {
+        if spec.dim < BUTTERFLY_MIN_DIM || !is_power_of_two(spec.dim) {
+            return MathRouteFrame(
+                backend_target: BACKEND_REJECTED,
+                engine_id: ENGINE_REJECTED,
+                status_code: ERR_INVALID_DIMENSION,
+                reason_code: REASON_MISUSE_BLOCKED
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_QI_NON_MATRIX_CPU,
+            engine_id: ENGINE_QI_HADAMARD_2BIT_VAULT,
+            status_code: ROUTE_OK,
+            reason_code: REASON_OPTIMAL_MATCH
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_LOW_D_3D_SPATIAL {
+        if spec.dim != 3 {
+            return MathRouteFrame(
+                backend_target: BACKEND_REJECTED,
+                engine_id: ENGINE_REJECTED,
+                status_code: ERR_HIGH_D_FMM_FORBIDDEN,
+                reason_code: REASON_MISUSE_BLOCKED
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_QI_NON_MATRIX_CPU,
+            engine_id: ENGINE_QI_SPATIAL_MULTIPOLE_3D,
+            status_code: ROUTE_OK,
+            reason_code: REASON_OPTIMAL_MATCH
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_SPARSE_SEMIRING_GRAPH {
+        if spec.edge_density_permille <= SPARSE_GRAPH_MAX_DENSITY_PM {
+            return MathRouteFrame(
+                backend_target: BACKEND_QI_NON_MATRIX_CPU,
+                engine_id: ENGINE_QI_SPARSE_SEMIRING,
+                status_code: ROUTE_OK,
+                reason_code: REASON_OPTIMAL_MATCH
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_JIN_TIER2_CPU,
+            engine_id: ENGINE_DENSE_GEMM,
+            status_code: ROUTE_OK,
+            reason_code: REASON_DENSE_GRAPH_FALLBACK_GEMM
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_RIGID_3D_KINEMATICS {
+        if (spec.flags & FLAG_NON_UNIFORM_SCALE) != 0 {
+            return MathRouteFrame(
+                backend_target: BACKEND_JIN_TIER2_CPU,
+                engine_id: ENGINE_MATRIX_4X4,
+                status_code: ROUTE_OK,
+                reason_code: REASON_NON_UNIFORM_FALLBACK_MAT4
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_JIN_TIER2_CPU,
+            engine_id: ENGINE_JIN_PGA3D_MOTOR,
+            status_code: ROUTE_OK,
+            reason_code: REASON_OPTIMAL_MATCH
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_SPECTRAL_CONV {
+        if spec.dim >= SPECTRAL_CONV_MIN_DIM && is_power_of_two(spec.dim) {
+            return MathRouteFrame(
+                backend_target: BACKEND_JIN_TIER2_CPU,
+                engine_id: ENGINE_JIN_SPECTRAL_FFT,
+                status_code: ROUTE_OK,
+                reason_code: REASON_OPTIMAL_MATCH
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_JIN_TIER2_CPU,
+            engine_id: ENGINE_CPU_DIRECT_CONV,
+            status_code: ROUTE_OK,
+            reason_code: REASON_SMALL_DIM_FALLBACK
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_TENSOR_TRAIN_MPO {
+        if spec.rank <= 0 {
+            return MathRouteFrame(
+                backend_target: BACKEND_REJECTED,
+                engine_id: ENGINE_REJECTED,
+                status_code: ERR_INVALID_DIMENSION,
+                reason_code: REASON_MISUSE_BLOCKED
+            )
+        }
+        if spec.rank <= TT_MPO_FAST_MAX_RANK {
+            return MathRouteFrame(
+                backend_target: BACKEND_JIN_TIER2_CPU,
+                engine_id: ENGINE_JIN_TT_MPO,
+                status_code: ROUTE_OK,
+                reason_code: REASON_OPTIMAL_MATCH
+            )
+        }
+        if spec.rank >= TT_MPO_GEMM_CROSSOVER_RANK {
+            return MathRouteFrame(
+                backend_target: BACKEND_GPU_TENSOR_OR_SPLIT_BF16,
+                engine_id: ENGINE_DENSE_GEMM,
+                status_code: ROUTE_OK,
+                reason_code: REASON_HIGH_RANK_FALLBACK_GEMM
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_JIN_TIER2_CPU,
+            engine_id: ENGINE_JIN_TT_MPO,
+            status_code: ROUTE_OK,
+            reason_code: REASON_TT_MODERATE_RANK
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_SYMPLECTIC_HAMILTONIAN {
+        if (spec.flags & FLAG_DISSIPATIVE_SYSTEM) != 0 {
+            return MathRouteFrame(
+                backend_target: BACKEND_QI_NON_MATRIX_CPU,
+                engine_id: ENGINE_CPU_SMALL_DENSE_GIVENS,
+                status_code: ROUTE_OK,
+                reason_code: REASON_DISSIPATIVE_FALLBACK
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_JIN_TIER2_CPU,
+            engine_id: ENGINE_JIN_SYMPLECTIC_LIE,
+            status_code: ROUTE_OK,
+            reason_code: REASON_OPTIMAL_MATCH
+        )
+    }
+
+    if spec.workload_kind == WORKLOAD_ILL_CONDITIONED_SOLVE {
+        if spec.precision_mode == PREC_NAIVE_BF16 {
+            return MathRouteFrame(
+                backend_target: BACKEND_REJECTED,
+                engine_id: ENGINE_REJECTED,
+                status_code: ERR_NAIVE_BF16_FORBIDDEN,
+                reason_code: REASON_MISUSE_BLOCKED
+            )
+        }
+        if (spec.flags & FLAG_FINANCIAL_LEDGER) != 0 || spec.precision_mode == PREC_DECIMAL_EXACT {
+            return MathRouteFrame(
+                backend_target: BACKEND_QI_EXACT_CPU,
+                engine_id: ENGINE_QI_DECIMAL_EXACT,
+                status_code: ROUTE_OK,
+                reason_code: REASON_FINANCIAL_EXACT_DECIMAL
+            )
+        }
+        return MathRouteFrame(
+            backend_target: BACKEND_JIN_TIER2_CPU,
+            engine_id: ENGINE_JIN_BALL_F64_LU,
+            status_code: ROUTE_OK,
+            reason_code: REASON_OPTIMAL_MATCH
+        )
+    }
+
+    return MathRouteFrame(
+        backend_target: BACKEND_REJECTED,
+        engine_id: ENGINE_REJECTED,
+        status_code: ERR_UNKNOWN_WORKLOAD,
+        reason_code: REASON_MISUSE_BLOCKED
+    )
+}
+
+/// Convenience helper matching the 3-argument Rust `route_hetero_op(kind, payload_bytes, dim)`.
+pub fun route_hetero_op(workload_kind: Int, payload_bytes: Int, dim: Int) -> MathRouteFrame {
+    return route_math_op(make_workload(
+        workload_kind,
+        payload_bytes,
+        dim,
+        0,
+        100,
+        jin_abi.DEV_CPU_FLAT,
+        PREC_AUTO,
+        FLAG_NONE
+    ))
+}
+
+// ============================================================================
+// 3. `Motor3D` — 3D Projective Geometric Algebra Cl(3,0,1) (64 B, SE(3))
+// ============================================================================
+
+@layout(c, size = 24)
+struct Point3D {
+    x: Float
+    y: Float
+    z: Float
+}
+
+/// High-level 64-byte SE(3) rigid-body Motor, bit-identical to `jin_abi.Motor64` & Jin `pga3d.lyi`.
+@layout(c, size = 64)
+struct Motor3D {
+    s: Float
+    qx: Float
+    qy: Float
+    qz: Float
+    dx: Float
+    dy: Float
+    dz: Float
+    dp: Float
+}
+
+priv fun abs_f(x: Float) -> Float {
+    if x < 0.0 { return -x }
+    return x
+}
+
+impl Motor3D {
+    pub fun identity() -> Motor3D {
+        return Motor3D(s: 1.0, qx: 0.0, qy: 0.0, qz: 0.0, dx: 0.0, dy: 0.0, dz: 0.0, dp: 0.0)
+    }
+
+    pub fun from_translation(tx: Float, ty: Float, tz: Float) -> Motor3D {
+        return Motor3D(
+            s: 1.0,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            dx: 0.5 * tx,
+            dy: 0.5 * ty,
+            dz: 0.5 * tz,
+            dp: 0.0
+        )
+    }
+
+    /// Builds a unit SE(3) Motor from unit axis `(nx, ny, nz)`, precomputed `(cos_half, sin_half)`,
+    /// and translation `(tx, ty, tz)`. Exact formula parity with Jin `pga3d.lyi::motor_from_rt`.
+    pub fun from_unit_axis_trig_t(
+        nx: Float,
+        ny: Float,
+        nz: Float,
+        cos_half: Float,
+        sin_half: Float,
+        tx: Float,
+        ty: Float,
+        tz: Float
+    ) -> Motor3D {
+        let qx = nx * sin_half
+        let qy = ny * sin_half
+        let qz = nz * sin_half
+        let hx = 0.5 * tx
+        let hy = 0.5 * ty
+        let hz = 0.5 * tz
+        let dp = -(hx * qx + hy * qy + hz * qz)
+        let dx = hx * cos_half + hy * qz - hz * qy
+        let dy = hy * cos_half + hz * qx - hx * qz
+        let dz = hz * cos_half + hx * qy - hy * qx
+        return Motor3D(s: cos_half, qx: qx, qy: qy, qz: qz, dx: dx, dy: dy, dz: dz, dp: dp)
+    }
+
+    pub fun from_frame(m: jin_abi.Motor64) -> Motor3D {
+        return Motor3D(s: m.s, qx: m.qx, qy: m.qy, qz: m.qz, dx: m.dx, dy: m.dy, dz: m.dz, dp: m.dp)
+    }
+
+    pub fun to_frame(self) -> jin_abi.Motor64 {
+        return jin_abi.Motor64(
+            s: self.s,
+            qx: self.qx,
+            qy: self.qy,
+            qz: self.qz,
+            dx: self.dx,
+            dy: self.dy,
+            dz: self.dz,
+            dp: self.dp
+        )
+    }
+
+    /// Geometric product `self * other` preserving SE(3) rigid group structure.
+    pub fun compose(self, other: Motor3D) -> Motor3D {
+        let r0 = self.s * other.s - self.qx * other.qx - self.qy * other.qy - self.qz * other.qz
+        let r1 = self.s * other.qx + self.qx * other.s + self.qy * other.qz - self.qz * other.qy
+        let r2 = self.s * other.qy - self.qx * other.qz + self.qy * other.s + self.qz * other.qx
+        let r3 = self.s * other.qz + self.qx * other.qy - self.qy * other.qx + self.qz * other.s
+        let d7 = (self.s * other.dp - self.qx * other.dx - self.qy * other.dy - self.qz * other.dz) + (self.dp * other.s - self.dx * other.qx - self.dy * other.qy - self.dz * other.qz)
+        let d4 = (self.s * other.dx + self.qx * other.dp + self.qy * other.dz - self.qz * other.dy) + (self.dp * other.qx + self.dx * other.s + self.dy * other.qz - self.dz * other.qy)
+        let d5 = (self.s * other.dy - self.qx * other.dz + self.qy * other.dp + self.qz * other.dx) + (self.dp * other.qy - self.dx * other.qz + self.dy * other.s + self.dz * other.qx)
+        let d6 = (self.s * other.dz + self.qx * other.dy - self.qy * other.dx + self.qz * other.dp) + (self.dp * other.qz + self.dx * other.qy - self.dy * other.qx + self.dz * other.s)
+        return Motor3D(s: r0, qx: r1, qy: r2, qz: r3, dx: d4, dy: d5, dz: d6, dp: d7)
+    }
+
+    /// Reverse / inverse motor `~M` for unit SE(3) motors (`M * ~M == Identity`).
+    pub fun reverse(self) -> Motor3D {
+        return Motor3D(
+            s: self.s,
+            qx: -self.qx,
+            qy: -self.qy,
+            qz: -self.qz,
+            dx: -self.dx,
+            dy: -self.dy,
+            dz: -self.dz,
+            dp: self.dp
+        )
+    }
+
+    pub fun norm_sq(self) -> Float {
+        return self.s * self.s + self.qx * self.qx + self.qy * self.qy + self.qz * self.qz
+    }
+
+    pub fun study_residual(self) -> Float {
+        return self.s * self.dp + self.qx * self.dx + self.qy * self.dy + self.qz * self.dz
+    }
+
+    pub fun is_valid_se3(self, tol: Float) -> Bool {
+        return abs_f(self.norm_sq() - 1.0) <= tol && abs_f(self.study_residual()) <= tol
+    }
+
+    /// Direct SE(3) sandwich transform matching Jin `pga3d.lyi::motor_transform_points_f32`.
+    pub fun transform_point(self, p: Point3D) -> Point3D {
+        let tx = 2.0 * (-self.dp * self.qx + self.dx * self.s - self.dy * self.qz + self.dz * self.qy)
+        let ty = 2.0 * (-self.dp * self.qy + self.dx * self.qz + self.dy * self.s - self.dz * self.qx)
+        let tz = 2.0 * (-self.dp * self.qz - self.dx * self.qy + self.dy * self.qx + self.dz * self.s)
+        let cx = self.qy * p.z - self.qz * p.y + self.s * p.x
+        let cy = self.qz * p.x - self.qx * p.z + self.s * p.y
+        let cz = self.qx * p.y - self.qy * p.x + self.s * p.z
+        return Point3D(
+            x: p.x + 2.0 * (self.qy * cz - self.qz * cy) + tx,
+            y: p.y + 2.0 * (self.qz * cx - self.qx * cz) + ty,
+            z: p.z + 2.0 * (self.qx * cy - self.qy * cx) + tz
+        )
+    }
+}
+
+// ============================================================================
+// 4. `Ball64` — Certified IEEE-754 Ball Arithmetic `[mid +/- rad]` (16 B)
+// ============================================================================
+
+/// High-level certified IEEE-754 Ball element, bit-identical to `jin_abi.BallF64` & `ball_linalg.lyi`.
+/// A negative `rad` signals a rejected / singular operation (e.g., division by a ball containing 0).
+@layout(c, size = 16)
+struct Ball64 {
+    mid: Float
+    rad: Float
+}
+
+impl Ball64 {
+    pub fun exact(x: Float) -> Ball64 {
+        return Ball64(mid: x, rad: 0.0)
+    }
+
+    pub fun from_bounds(mid: Float, rad: Float) -> Ball64 {
+        if rad < 0.0 {
+            return Ball64(mid: 0.0, rad: -1.0)
+        }
+        return Ball64(mid: mid, rad: rad)
+    }
+
+    pub fun from_frame(b: jin_abi.BallF64) -> Ball64 {
+        return Ball64(mid: b.mid, rad: b.rad)
+    }
+
+    pub fun to_frame(self) -> jin_abi.BallF64 {
+        return jin_abi.BallF64(mid: self.mid, rad: self.rad)
+    }
+
+    pub fun is_valid(self) -> Bool {
+        return self.rad >= 0.0
+    }
+
+    pub fun contains_zero(self) -> Bool {
+        if self.rad < 0.0 { return true }
+        return abs_f(self.mid) <= self.rad
+    }
+
+    pub fun is_certified_nonzero(self) -> Bool {
+        return self.rad >= 0.0 && abs_f(self.mid) > self.rad
+    }
+
+    pub fun width(self) -> Float {
+        if self.rad < 0.0 { return -1.0 }
+        return 2.0 * self.rad
+    }
+
+    pub fun add(self, other: Ball64) -> Ball64 {
+        if self.rad < 0.0 || other.rad < 0.0 {
+            return Ball64(mid: 0.0, rad: -1.0)
+        }
+        let m = self.mid + other.mid
+        let r = self.rad + other.rad + abs_f(m) * jin_abi.BALL_EPS_PAD
+        return Ball64(mid: m, rad: r)
+    }
+
+    pub fun sub(self, other: Ball64) -> Ball64 {
+        if self.rad < 0.0 || other.rad < 0.0 {
+            return Ball64(mid: 0.0, rad: -1.0)
+        }
+        let m = self.mid - other.mid
+        let r = self.rad + other.rad + abs_f(m) * jin_abi.BALL_EPS_PAD
+        return Ball64(mid: m, rad: r)
+    }
+
+    pub fun mul(self, other: Ball64) -> Ball64 {
+        if self.rad < 0.0 || other.rad < 0.0 {
+            return Ball64(mid: 0.0, rad: -1.0)
+        }
+        let m = self.mid * other.mid
+        let r = abs_f(self.mid) * other.rad + abs_f(other.mid) * self.rad + self.rad * other.rad + abs_f(m) * jin_abi.BALL_EPS_PAD
+        return Ball64(mid: m, rad: r)
+    }
+
+    /// Certified Ball division matching Jin `ball_linalg.lyi`.
+    /// Returns invalid sentinel (`rad = -1.0`) if divisor contains 0 (prevents silent singularity).
+    pub fun div(self, other: Ball64) -> Ball64 {
+        if self.rad < 0.0 || other.rad < 0.0 || abs_f(other.mid) <= other.rad {
+            return Ball64(mid: 0.0, rad: -1.0)
+        }
+        let m = self.mid / other.mid
+        let denom_lo = abs_f(other.mid) - other.rad
+        let r = (self.rad + abs_f(m) * other.rad) / denom_lo + abs_f(m) * jin_abi.BALL_EPS_PAD
+        return Ball64(mid: m, rad: r)
+    }
+}
+
+// ============================================================================
+// 5. Validated `JTP-1` `TensorView128` Constructors
+// ============================================================================
+
+/// Builds a validated 1D contiguous `JTP-1` `TensorView128` (64B aligned by default).
+pub fun tensor_view_1d(dtype: Int, len: Int, device: Int, data_ref: Int, epoch_gen: Int) -> jin_abi.TensorView128 {
+    let eb = jin_abi.dtype_elem_bytes(dtype)
+    let blen = len * eb
+    return jin_abi.TensorView128(
+        magic_ver_flags: jin_abi.pack_jtp_magic_ver_flags(jin_abi.JTP1_VERSION, jin_abi.FLAG_CONTIGUOUS),
+        dtype_ndim_dev: jin_abi.pack_jtp_dtype_ndim_dev(dtype, 1, device, 6, 0),
+        data_ref: data_ref,
+        byte_len: blen,
+        shape_0: len,
+        shape_1: 1,
+        shape_2: 1,
+        shape_3: 1,
+        stride_0: eb,
+        stride_1: 0,
+        stride_2: 0,
+        stride_3: 0,
+        scale_ref: 0,
+        aux_ref: 0,
+        epoch_gen: epoch_gen,
+        meta_hash: len
+    )
+}
+
+/// Builds a validated 2D row-major contiguous `JTP-1` `TensorView128`.
+pub fun tensor_view_2d(dtype: Int, rows: Int, cols: Int, device: Int, data_ref: Int, epoch_gen: Int) -> jin_abi.TensorView128 {
+    let eb = jin_abi.dtype_elem_bytes(dtype)
+    let row_stride = cols * eb
+    return jin_abi.TensorView128(
+        magic_ver_flags: jin_abi.pack_jtp_magic_ver_flags(jin_abi.JTP1_VERSION, jin_abi.FLAG_CONTIGUOUS),
+        dtype_ndim_dev: jin_abi.pack_jtp_dtype_ndim_dev(dtype, 2, device, 6, 0),
+        data_ref: data_ref,
+        byte_len: rows * row_stride,
+        shape_0: rows,
+        shape_1: cols,
+        shape_2: 1,
+        shape_3: 1,
+        stride_0: row_stride,
+        stride_1: eb,
+        stride_2: 0,
+        stride_3: 0,
+        scale_ref: 0,
+        aux_ref: 0,
+        epoch_gen: epoch_gen,
+        meta_hash: rows * cols
+    )
+}
+
+pub fun tensor_view_pga3d(count: Int, data_ref: Int, epoch_gen: Int) -> jin_abi.TensorView128 {
+    return tensor_view_1d(jin_abi.DTYPE_PGA3D_MOTOR, count, jin_abi.DEV_CPU_FLAT, data_ref, epoch_gen)
+}
+
+pub fun tensor_view_ball(count: Int, data_ref: Int, epoch_gen: Int) -> jin_abi.TensorView128 {
+    return tensor_view_1d(jin_abi.DTYPE_BALL_F64, count, jin_abi.DEV_CPU_FLAT, data_ref, epoch_gen)
+}
+
+pub fun tensor_validate(t: jin_abi.TensorView128, flat_backing_len: Int) -> Int {
+    return jin_abi.validate_tensor_view(t, flat_backing_len)
+}
+
+pub fun tensor_transpose_2d(t: jin_abi.TensorView128) -> jin_abi.TensorView128 {
+    return jin_abi.transpose_2d(t)
+}
+
+pub fun tensor_slice_rows(t: jin_abi.TensorView128, row_start: Int, row_count: Int) -> jin_abi.TensorView128 {
+    return jin_abi.slice_rows_flat(t, row_start, row_count)
+}
+
+// ============================================================================
+// 6. `SpectralOp`, `SparseGraph`, `TtMpo4` & `SymplecticOrbit` Descriptors
+// ============================================================================
+
+/// 32-byte Frame describing a Radix-2 FFT / FWHT spectral operator (`spectral_ops.lyi` / `ButterflyOrthogonal`).
+@layout(c, size = 32)
+struct SpectralOp {
+    n: Int
+    dir: Int
+    mode: Int
+    flags: Int
+}
+
+pub const SPECTRAL_MODE_FFT: Int = 1
+pub const SPECTRAL_MODE_FWHT: Int = 2
+
+impl SpectralOp {
+    pub fun fft(n: Int, dir: Int) -> SpectralOp {
+        return SpectralOp(n: n, dir: dir, mode: SPECTRAL_MODE_FFT, flags: 0)
+    }
+
+    pub fun fwht(n: Int) -> SpectralOp {
+        return SpectralOp(n: n, dir: 1, mode: SPECTRAL_MODE_FWHT, flags: 0)
+    }
+
+    pub fun is_valid(self) -> Bool {
+        return is_power_of_two(self.n) && (self.dir == 1 || self.dir == -1)
+    }
+
+    pub fun route(self) -> MathRouteFrame {
+        if self.mode == SPECTRAL_MODE_FWHT {
+            return route_math_op(make_workload(
+                WORKLOAD_CPU_ORTHOGONAL_BRIDGE,
+                self.n * 4,
+                self.n,
+                0,
+                0,
+                jin_abi.DEV_CPU_FLAT,
+                PREC_FP32,
+                self.flags
+            ))
+        }
+        return route_math_op(make_workload(
+            WORKLOAD_SPECTRAL_CONV,
+            self.n * 8,
+            self.n,
+            0,
+            0,
+            jin_abi.DEV_CPU_FLAT,
+            PREC_FP64,
+            self.flags
+        ))
+    }
+}
+
+/// Pure-Qi zero-multiplication unnormalized Walsh-Hadamard transform on small power-of-two `List<Float>`.
+/// Returns empty list if `xs.len()` is not a power of two >= 2.
+pub fun fwht_small(xs: List<Float>) -> List<Float> {
+    let n = list_length(xs)
+    if !is_power_of_two(n) {
+        return List<Float>()
+    }
+    let cur = xs
+    let h = 1
+    while h < n {
+        let step = h << 1
+        let next: List<Float> = List<Float>()
+        let base = 0
+        while base < n {
+            let k = 0
+            while k < h {
+                next = list_append(next, cur[base + k] + cur[base + h + k])
+                k += 1
+            }
+            let k2 = 0
+            while k2 < h {
+                next = list_append(next, cur[base + k2] - cur[base + h + k2])
+                k2 += 1
+            }
+            base += step
+        }
+        cur = next
+        h = step
+    }
+    return cur
+}
+
+/// 32-byte Frame describing a sparse GraphBLAS semiring workload (`SparseSemiringGraph`).
+@layout(c, size = 32)
+struct SparseGraph {
+    num_nodes: Int
+    num_edges: Int
+    semiring_kind: Int
+    max_hops: Int
+}
+
+impl SparseGraph {
+    pub fun boolean_reachability(num_nodes: Int, num_edges: Int, max_hops: Int) -> SparseGraph {
+        return SparseGraph(
+            num_nodes: num_nodes,
+            num_edges: num_edges,
+            semiring_kind: SEMIRING_BOOLEAN_OR_AND,
+            max_hops: max_hops
+        )
+    }
+
+    pub fun tropical_shortest(num_nodes: Int, num_edges: Int, max_hops: Int) -> SparseGraph {
+        return SparseGraph(
+            num_nodes: num_nodes,
+            num_edges: num_edges,
+            semiring_kind: SEMIRING_TROPICAL_MIN_PLUS,
+            max_hops: max_hops
+        )
+    }
+
+    pub fun density_permille(self) -> Int {
+        if self.num_nodes <= 0 { return 1000 }
+        let max_edges = self.num_nodes * self.num_nodes
+        if max_edges <= 0 { return 1000 }
+        let pm = (self.num_edges * 1000) / max_edges
+        if pm > 1000 { return 1000 }
+        return pm
+    }
+
+    pub fun route(self) -> MathRouteFrame {
+        return route_math_op(make_workload(
+            WORKLOAD_SPARSE_SEMIRING_GRAPH,
+            self.num_edges * 16,
+            self.num_nodes,
+            0,
+            self.density_permille(),
+            jin_abi.DEV_CPU_FLAT,
+            PREC_AUTO,
+            FLAG_NONE
+        ))
+    }
+}
+
+/// 32-byte Frame describing a 4-mode Tensor-Train MPO contraction (`tensor_net.lyi`).
+@layout(c, size = 32)
+struct TtMpo4 {
+    mode_d: Int
+    tt_rank: Int
+    batch: Int
+    flags: Int
+}
+
+impl TtMpo4 {
+    pub fun new(mode_d: Int, tt_rank: Int) -> TtMpo4 {
+        return TtMpo4(mode_d: mode_d, tt_rank: tt_rank, batch: 1, flags: 0)
+    }
+
+    pub fun dense_dim(self) -> Int {
+        let d2 = self.mode_d * self.mode_d
+        return d2 * d2
+    }
+
+    /// Total Float64 parameters across G0, G1, G2, G3 TT cores.
+    pub fun tt_param_count(self) -> Int {
+        let d2 = self.mode_d * self.mode_d
+        let r = self.tt_rank
+        return d2 * r + r * d2 * r + r * d2 * r + r * d2
+    }
+
+    /// Equivalent dense N x N matrix parameter count.
+    pub fun dense_param_count(self) -> Int {
+        let n = self.dense_dim()
+        return n * n
+    }
+
+    pub fun route(self) -> MathRouteFrame {
+        return route_math_op(make_workload(
+            WORKLOAD_TENSOR_TRAIN_MPO,
+            self.tt_param_count() * 8,
+            self.dense_dim(),
+            self.tt_rank,
+            0,
+            jin_abi.DEV_CPU_FLAT,
+            PREC_FP64,
+            self.flags
+        ))
+    }
+}
+
+/// 32-byte Frame describing a Symplectic Verlet + SO(3) Lie-group integration (`symplectic_lie.lyi`).
+@layout(c, size = 32)
+struct SymplecticOrbit {
+    steps: Int
+    dt_micros: Int
+    flags: Int
+    reserved: Int
+}
+
+impl SymplecticOrbit {
+    pub fun new(steps: Int, dt_micros: Int) -> SymplecticOrbit {
+        return SymplecticOrbit(steps: steps, dt_micros: dt_micros, flags: 0, reserved: 0)
+    }
+
+    pub fun route(self) -> MathRouteFrame {
+        return route_math_op(make_workload(
+            WORKLOAD_SYMPLECTIC_HAMILTONIAN,
+            88,
+            3,
+            0,
+            0,
+            jin_abi.DEV_CPU_FLAT,
+            PREC_FP64,
+            self.flags
+        ))
+    }
+}
+
+/// Computes `kepler_energy` (`E = 0.5*(vx^2 + vy^2) - 1/r`) given `r_inv = 1 / sqrt(qx^2 + qy^2)`
+/// for pure-Qi control-plane energy-drift auditing against Jin `symplectic_lie.lyi`.
+pub fun kepler_energy_from_rinv(vx: Float, vy: Float, r_inv: Float) -> Float {
+    return 0.5 * (vx * vx + vy * vy) - r_inv
+}

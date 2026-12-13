@@ -1,4 +1,4 @@
-# Qi (奇语言) v1.7.0 — AI Agent Reference Card (llms.txt)
+# Qi (奇语言) v1.8.0 — AI Agent Reference Card (llms.txt)
 # Deterministic, zero-unsafe, bounded-resource language bridging human/user intent <-> computing systems (.qi -> .lybc / .qiaot)
 # Repo: https://github.com/sulinaillqw-cpu/qi-language
 
@@ -52,6 +52,7 @@ Auto-embedded in `qi` CLI, `qi_host_sdk`, and `qi_wasm` — no `qi.toml` needed 
 - `qi_std.set`: Deterministic insertion-ordered `Set<T>` backed by O(1)-indexed `Map<T, Bool>`: `new<T>()`, `from_list<T>(xs)`, `length`, `is_empty`, `contains`, `insert`, `remove`, `to_list`, `union`, `intersection`, `difference`, `is_subset`
 - `qi_std.bytes`: Compact zero-`unsafe` packed byte buffer (`Bytes`, 8 bytes per `Int` word — 8× denser than `List<Int>`) with both module functions and `impl Bytes` methods: `Bytes::empty()`, `Bytes::from_utf8(s)`, `Bytes::from_hex(h)`, `buf.length()`, `buf.word_count()`, `buf.get_u8(i)`, `buf.set_u8(i, b)`, `buf.push_u8(b)`, `buf.read_u32_le(off)`, `buf.read_i64_le(off)`, `buf.slice(s, e)`, `buf.concat(other)`, `buf.equals(other)`, `buf.to_hex()`, `buf.to_utf8()`
 - `qi_std.jin_abi`: Standard Jin v30.1 zero-JSON contracts (`TensorView128` 128B JTP-1 view with O(1) `transpose_2d`/`slice_rows_flat`/`validate_tensor_view`, `SnapGuardPod64`→`SnapGuardDecision32`, `Motor64` 64B PGA3D rigid motor, `BallF64` 16B certified ball `[mid ± rad]`, and `lyi-cabi/1.0` constants `JIN_CABI_API_VERSION_V1`/`JIN_STATUS_BUSY`)
+- `qi_std.math`: Unified mathematical dispatch & anti-misuse guard layer (`route_math_op(MathWorkloadFrame) -> MathRouteFrame` 64B→32B Frame JIT routing across all 11 modern math families and rejecting high-D FMM / un-reranked 1-bit / probabilistic security / naive BF16 / PCIe dense offload; high-level `Motor3D`, `Ball64`, `Point3D`, `SpectralOp`, `fwht_small`, `SparseGraph`, `TtMpo4`, `SymplecticOrbit`, and validated `TensorView128` builders)
 
 ## 4. Minimal Idiomatic v1.0 Example (with `Result<T, E>` & `?`)
 ```qi
