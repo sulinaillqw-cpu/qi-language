@@ -16,18 +16,24 @@ use sha2::{Digest, Sha256};
 
 use crate::{artifact, project, CliError, LoadedProject};
 
-pub(crate) fn run_metrics() -> Result<String, CliError> {
-    run_metrics_loaded(crate::load_current_project()?)
+pub(crate) fn run_metrics(options: crate::RunOptions) -> Result<String, CliError> {
+    run_metrics_loaded(crate::load_current_project()?, options)
 }
 
-pub(crate) fn run_metrics_file(path: &Path) -> Result<String, CliError> {
-    run_metrics_loaded(crate::load_single_file(path)?)
+pub(crate) fn run_metrics_file(
+    path: &Path,
+    options: crate::RunOptions,
+) -> Result<String, CliError> {
+    run_metrics_loaded(crate::load_single_file(path)?, options)
 }
 
-fn run_metrics_loaded(loaded: LoadedProject) -> Result<String, CliError> {
+fn run_metrics_loaded(
+    loaded: LoadedProject,
+    options: crate::RunOptions,
+) -> Result<String, CliError> {
     let analyzed = crate::analyze_loaded_project(loaded)?;
     let prepared = artifact::prepare(&analyzed)?;
-    let limits = crate::checked_limits();
+    let limits = crate::checked_limits_for(options);
     let result = crate::execute_checked(&prepared, &limits);
     let (outcome, stdout, error, execution, values) = match &result {
         Ok(execution) => (
@@ -1124,6 +1130,9 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
 
     let mut base = Vec::new();
     for (index, file) in package.sources.iter().enumerate() {
+        if !package.has_explicit_qi_std && file.name.starts_with("deps/qi_std/") {
+            continue;
+        }
         if file.name.starts_with("deps/") {
             base.push(file.clone());
         } else {
@@ -1173,11 +1182,16 @@ pub(crate) fn test_project_with_args(args: &[String]) -> Result<String, CliError
                 name: source_name.clone(),
                 text,
             });
+            if !package.has_explicit_qi_std {
+                files = qi_host_sdk::stdlib::attach_qi_std(
+                    &files,
+                    qi_host_sdk::StdAttachmentMode::Auto,
+                );
+            }
             let mut loaded = project::register(files);
-            let last = loaded.sources.len() - 1;
             let mut map = SourceMap::new();
-            for (source_index, source) in loaded.sources.iter_mut().enumerate() {
-                let diagnostic_name = if source_index == last {
+            for source in &mut loaded.sources {
+                let diagnostic_name = if source.file.name == source_name {
                     relative.clone()
                 } else {
                     source.file.name.clone()

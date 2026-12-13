@@ -616,7 +616,9 @@ fn encode_json_arg(
                         if let Some(v) = obj.get("variant").and_then(Value::as_str) {
                             (v, obj.get("payload"))
                         } else if obj.len() == 1 {
-                            let (k, v) = obj.iter().next().unwrap();
+                            let Some((k, v)) = obj.iter().next() else {
+                                return Err(format!("invalid enum representation at {path}"));
+                            };
                             (k.as_str(), Some(v))
                         } else {
                             return Err(format!("invalid enum representation at {path}"));

@@ -1,10 +1,10 @@
-# Qi (奇语言) v1.5 — AI Agent Reference Card (llms.txt)
+# Qi (奇语言) v1.6.1 — AI Agent Reference Card (llms.txt)
 # Deterministic, zero-unsafe, bounded-resource language bridging human/user intent <-> computing systems (.qi -> .lybc / .qiaot)
 # Repo: https://github.com/sulinaillqw-cpu/qi-language
 
 ## 1. Hard Syntax Rules (Read First to Avoid 99% of Compile Errors)
 - **No semicolons `;`**: statements are newline-separated.
-- **Keywords**: `fun` (NOT `fn`), `let` (NOT `var`/`const`/`mut` — locals are reassignable; params, match bindings, and closure captures are read-only), `struct`, `enum`, `interface`, `impl`, `match`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `module`, `import`, `as`, `pub`, `priv`, `true`, `false`.
+- **Keywords**: `fun` (NOT `fn`), `let` (NOT `var`/`const`/`mut` — supports both inferred `let x = 1` and optional typed `let x: Int = 1` / `let r: Rule = MyRule()` with interface auto-boxing; locals are reassignable; params, match bindings, and closure captures are read-only), `struct`, `enum`, `interface`, `impl`, `match`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `module`, `import`, `as`, `pub`, `priv`, `true`, `false`.
 - **Inherent methods & runtime-polymorphic `interface`**:
   - Inherent & static methods: `impl Point { fun origin() -> Point { ... } fun norm(self) -> Int { ... } }` called via `Point::origin()` and `p.norm()` (compiled to direct static calls with zero closure overhead).
   - Dynamic dispatch interfaces: `interface Rule { fun allows(self, text: String) -> Bool }` + `impl Rule for SqlRule { ... }` compiles to zero-`unsafe` closure vtables with full checked VM metering! Concrete types coerce automatically into `Rule` on arguments, returns, assignments, struct fields, and `list_append` (or explicitly via `Rule::from(r)`), enabling heterogeneous `List<Rule>` pipelines (`QI4701`–`QI4705` enforce exact signature conformance).
@@ -23,7 +23,11 @@
   - `if cond { a } else { b }` and `if let Enum::V(x) = e { x } else { fb }` work as expressions (require `else`).
   - `match x { 200 | 201 => "ok", 401 if strict => "deny", _ => "other" }` works as expression (statement `match` arms use braces `{ ... }`).
   - Exhaustiveness: `enum` covers all variants or `_`; `Bool` covers `true` & `false` or `_`; `Int`/`String` require `_`. Guarded arms (`if cond`) do NOT satisfy exhaustiveness. Or-patterns (`A | B`) cannot bind variables.
-  - Loops: `for i in 0..n { ... }`, `for item in list { ... }`, `while cond { ... }`.
+  - Loops: `for i in 0..n { ... }`, `for item in list { ... }`, `for k in map { ... }` (deterministic insertion order), `while cond { ... }`.
+- **Built-in method sugar (chainable, zero import)**:
+  - `String`: `.len()`, `.is_empty()`, `.upper()`, `.lower()`, `.trim()`, `.contains(sub)`, `.starts_with(pre)`, `.ends_with(suf)`, `.index_of(sub [, from])`, `.char_at(i)`, `.slice(start, end)`, `.equals(other)`.
+  - `List<T>`: `.len()`, `.is_empty()`, `.get(i)`, `.push(v)` / `.append(v)`, `.set(i, v)`, `.remove(i)`.
+  - `Map<K, V>`: `.len()`, `.is_empty()`, `.contains(k)`, `.get(k, fallback)`, `.put(k, v)`, `.remove(k)`, `.keys()`, `.values()`.
 
 ## 2. Built-in Prelude Functions (Always Available, No Import Needed)
 - I/O & assertions: `print(v)`, `println(v)`, `assert(cond: Bool)`
@@ -38,7 +42,7 @@ Auto-embedded in `qi` CLI, `qi_host_sdk`, and `qi_wasm` — no `qi.toml` needed 
 - `qi_std.jwt`: `decode_unverified(tok) -> JwtResult`, `check_time_claims(tok, now_sec, leeway) -> JwtResult`, `verify_hs256(tok, secret, now_sec, leeway) -> JwtResult`, `sign_hs256(payload_json, secret) -> String`, `claim_string_or(tok, path, fb)`, `claim_int_or(tok, path, fb)`, `claim_bool_or(tok, path, fb)`
 - `qi_std.json`: `parse(s) -> JsonParseResult` (rejects duplicate keys), `root(doc)`, `kind_of(doc, node)`, `get_path(doc, path)`, `path_string_or(doc, path, fb)`, `path_int_or(doc, path, fb)`, `path_float_or(doc, path, fb)`, `path_bool_or(doc, path, fb)`, `stringify(doc, node)`, `escape_string(s)`, Builder: `field(k, v)`, `json_null()`, `json_bool(b)`, `json_int(n)`, `json_float(f)`, `json_string(s)`, `json_array(items)`, `json_object(fields)`
 - `qi_std.decimal`: `from_int(n)`, `parse(s) -> DecimalResult`, `add/sub/mul/div_round(a, b, scale, mode)`, `cmp(a, b)`, `to_string(d)`, `RoundingMode::{HalfUp, HalfEven, Trunc, Floor, Ceil}`
-- `qi_std.pattern`: Thompson NFA O(|states|*|text|) ReDoS-safe regex: `compile(pat)`, `compile_icase(pat)`, `matches(pat, text)`, `full_matches(pat, text)`, `prepare(pat)`, `compile_set(pats)`
+- `qi_std.pattern`: Single-regex pure-Qi Thompson NFA `O(|states|*|text|)` ReDoS-safe (`compile`, `compile_icase`, `matches`, `full_matches`, `prepare`, `compile_set`) + native zero-unsafe Byte-Class Compressed DFA Aho-Corasick multi-pattern scan up to 8,192 literals (`compile_multi`, `ac_any`, `ac_first`, `ac_count`, `ac_all_ids`)
 - `qi_std.net`: `parse_url(s) -> UrlResult`, `parse_ipv4(s) -> Ipv4Result`, `parse_ipv4_lenient(s) -> Ipv4Result`, `is_private_or_loopback_ipv4(ip) -> Bool`, `ipv4_in_cidr(ip, cidr) -> CidrResult`, `is_blocked_egress_host(host) -> Bool`
 - `qi_std.datetime`: `parse_rfc3339(s)`, `format_rfc3339(dt)`, `to_unix_seconds(dt)`, `from_unix_seconds(sec)`, `is_weekend(dt)`, `in_window(dt, start, end)`
 - `qi_std.text`: `trim_ascii`, `starts_with`, `ends_with`, `to_lower_ascii`, `to_upper_ascii`, `contains`, `contains_icase_ascii`, `index_of`, `split`, `join`, `replace_all`, `slice_chars`, `strip_prefix`, `strip_suffix`, `repeat`, `pad_left`, `pad_right`, `lines`

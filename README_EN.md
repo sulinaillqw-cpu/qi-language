@@ -1,8 +1,10 @@
-# Qi (奇语言 / 鳍) v1.6.0
+# Qi (奇语言 / 鳍) v1.6.1
 
-**Qi** is a **deterministic, zero-`unsafe`, bounded-resource application and rule programming language** designed for developers building software, interaction layers, business workflows, and AI Agent guardrails that bridge **human intent ↔ computing systems** — paired with **Jin** (low-level computing ↔ machine/hardware kernels) over a shared Typed IR, checked bytecode (`v10–v16`), and high-performance VM.
+**Qi** is a **deterministic, zero-`unsafe`, bounded-resource policy, rule, and controlled-application programming language** designed for bridging **human intent / business rules / AI guardrails ↔ computing systems** — paired with **Jin** (low-level computing ↔ hardware / native OS I/O & kernels) over a shared Typed IR, checked bytecode (`v10–v16`), and high-performance VM.
 
-[中文文档](README.md) · [Browser WASM Playground](https://sulinaillqw-cpu.github.io/qi-language/) · [AI Reference Card (`llms.txt`)](llms.txt) · [Quickstart](docs/QUICKSTART.md) · [Latest Release](https://github.com/sulinaillqw-cpu/qi-language/releases/latest)
+> **Honest Scope**: Qi excels as an embedded policy/rule/AI-guardrail engine, deterministic business validator, and microsecond control plane coupled to Jin native kernels. Qi deliberately omits implicit filesystem, socket, and wall-clock side effects; for unconstrained OS/network backends, use metered host `CapabilityGateway` bridges or Jin.
+
+[中文文档](README.md) · [Language Reference](docs/language-reference/REFERENCE.md) · [Repo & Doc Index](docs/REPO_INDEX.md) · [Dist Bundles](dist/README.md) · [Reproducible Benchmarks](scripts/bench/README.md) · [AI Reference (`llms.txt`)](llms.txt) · [Quickstart](docs/QUICKSTART.md) · [Browser WASM Playground](https://sulinaillqw-cpu.github.io/qi-language/)
 
 ---
 
@@ -10,12 +12,14 @@
 
 Embedding Python/JavaScript inside production services or AI agent gateways risks infinite loops, ReDoS regex stalls, accidental filesystem/network side effects, and unsafe rule rollouts. Qi solves all of these by design:
 
-1. **Hard Cooperative Bounds**: Every execution enforces instruction, `value_work`, memory slot, call depth, cancellation token, and wall-clock deadline limits—aborting runaway rules in milliseconds with zero leaked handles and zero partial state corruption.
+1. **Hard Cooperative Bounds (Unified in v1.6.1)**: Every execution enforces instruction, `value_work`, memory slot, call depth, cancellation token, and wall-clock deadline limits. Default `qi run` applies a uniform **50,000,000 instructions / 10,000 ms** limit across both scalar and v13–v16 bytecode (eliminating the hidden 100k cliff and automatically halting `while true {}`), while `qi run --bounded` defaults to **100,000 instructions / 1,000 ms** — both tunable via `--max-instructions N` and `--timeout-ms M`.
 2. **5× Faster Pure Interpreter (`lyi_vm`) + Dual-Arch JIT & `.qiaot` Native AOT (`qi_jit`)**: `#![forbid(unsafe_code)]` across CLI, frontend, host SDK, and `lyi_vm` (8-byte `CompactOp` stream, 32-instruction register-batched accounting, 2nd-probe lazy O(1) HashDoS-resistant `Map<K, V>` index, zero-hot-path-cost multi-frame backtraces, Bytecode `v16` native text/regex/JSON/SSRF primitives, and `qi_std.set`). Paired with isolated zero-dependency **x86-64 & ARM64 native JIT + Host Call Trampoline + SHA-256-sealed `.qiaot` Native AOT export (`qi build --native` / `qi run-native`, C99 header emission, zero JIT compile latency)** under a bounded **16 MiB / 128-program LRU resident cache**.
-3. **Expressive OOP & Compact Packed Bytes (`impl` / `interface` / `qi_std.bytes`)**: Zero-overhead inherent methods & associated functions (`impl Type { ... }`, `Type::new()`), zero-`unsafe` / zero-bytecode-bump runtime-polymorphic **`interface Name` + `impl Interface for Type`** (supporting heterogeneous `List<Rule>` dynamic dispatch with automatic coercion and `QI4701`–`QI4705` conformance checks), plus 8×-denser compact byte buffers **`qi_std.bytes`** (8 bytes packed per `i64` word via native checked bitwise ops).
-4. **Register-Unboxed `@repr(c)` POD JIT, Algorithm-Native Engines & Uncapped Multi-Core Scaling (v1.6.0)**:
-   - Compiles `@repr(c)` POD structs (including 16-byte `qi_std.decimal.Decimal` and fixed-size scalar arrays `[Float; 8]` / `[Int; 16]` / `[Bool; N]`) straight to register-unboxed x86-64 machine code with zero boxing and full cooperative limits. Combined with RCU pre-bound multi-tenant routing, zero-`Arc` TLS handle caching, and work-stealing `qi replay`, measured on a 16C/32T Ryzen 9 9955HX (`live_handles = 0`): **`invoke_pod` 5.05M RPS (0.20 µs) 1T / 62.77M RPS (12.42×) 32T**, **`registry_invoke_pod` 3.61M RPS 1T / 47.09M RPS (13.06×, 44× over v1.5.0) 32T**, **`invoke_bin` 4.62M RPS (9.05×) 32T**, and **`qi replay` 10,000 cases in 0.0827s (120,870 RPS)**!
-   - **Algorithm-Native Primitives (`#![forbid(unsafe_code)]`)**: Byte-Class Compressed DFA **Aho-Corasick** (`qi_std.pattern.compile_multi`, scanning 3,200 patterns × 2 KB source in **1.79 µs** 1T / **6.00M docs/sec** 32T), O(1) zero-copy **`BytesView`**, `AdaptiveGuardChain` (A+B1 Smith's Rule + AC auto-fusion), static conflict/dead-rule auditing **`DecisionTableCompiler`** + 3-state 32B **`SecurityDecisionPod`** (`Allow`/`Deny`/`EscalateGrayZone`), Regime-Adaptive bounded **`NodeVault`** hot-rotation engine (Unified `S=1` for `cap <= 256`, TinyLFU + O(1) L1 TLS snapshot + non-blocking cold bypass), direct C ABI loaders for Ed25519-signed cartridges / `.qiaot` / offline SHA-256 transcripts, and **Official External Libraries (`libraries/qi_ext/`: `code_lint`, `curriculum`, `guardrails` — 0 bytes embedded into `qi` / `qi_wasm`)**.
+3. **Everyday Ergonomics, OOP Polymorphism & Compact Packed Bytes (v1.6.1)**:
+   - **Ergonomics & Out-of-Box Templates**: Optional `let x: Type = expr` variable type annotations (including interface auto-boxing), zero-import chainable methods on `String` (`.len()`, `.upper()`, `.lower()`, `.trim()`, `.contains()`, `.starts_with()`, `.ends_with()`, `.slice()`, `.index_of()`), `List<T>` (`.len()`, `.push()`, `.get()`, `.set()`, `.remove()`), and `Map<K, V>` (`.len()`, `.contains()`, `.get()`, `.put()`, `.remove()`, `.keys()`, `.values()`), deterministic `for k in map` iteration, standalone `qi build FILE.qi [--out FILE]`, and automatic embedded `qi_std` attachment for all `qi.toml` projects (`crm` / `cmdb` / `guardrail`) and `qi test`.
+   - **OOP & Compact Bytes**: Zero-overhead inherent methods & associated functions (`impl Type { ... }`, `Type::new()`), zero-`unsafe` runtime-polymorphic **`interface Name` + `impl Interface for Type`** (`List<Rule>` dynamic dispatch + `QI4701`–`QI4705` conformance checks), plus 8×-denser compact byte buffers **`qi_std.bytes`**.
+4. **Register-Unboxed `@repr(c)` POD JIT, Algorithm-Native Engines & Uncapped Multi-Core Scaling (v1.6.0–v1.6.1)**:
+   - Compiles `@repr(c)` POD structs (including 16-byte `qi_std.decimal.Decimal` and fixed-size scalar arrays `[Float; 8]` / `[Int; 16]` / `[Bool; N]`) straight to register-unboxed x86-64 machine code with zero boxing and full cooperative limits. Combined with RCU pre-bound multi-tenant routing, zero-`Arc` TLS handle caching, and work-stealing `qi replay`.
+   - **Algorithm-Native Primitives (`#![forbid(unsafe_code)]`)**: Byte-Class Compressed DFA **Aho-Corasick** (resident `lyi_stdlib` engine zero-copy vs sandboxed `qi_std.pattern.ac_first` — both benchmarked separately below), O(1) zero-copy **`BytesView`**, `AdaptiveGuardChain` (A+B1 Smith's Rule + AC auto-fusion), static conflict/dead-rule auditing **`DecisionTableCompiler`** + 3-state 32B **`SecurityDecisionPod`** (`Allow`/`Deny`/`EscalateGrayZone`), Regime-Adaptive bounded **`NodeVault`** hot-rotation engine, direct C ABI loaders for Ed25519-signed cartridges / `.qiaot` / offline SHA-256 transcripts, and **Official External Libraries (`libraries/qi_ext/`: `code_lint`, `curriculum`, `guardrails` — 0 bytes embedded into `qi` / `qi_wasm`)**.
 5. **Dual Zero-JSON Binary ABIs (`QI_JIN_POD_ABI_V1` + `QI_BIN_ABI_V1`), `qi bindgen` & Metered Capability Gateway**:
    - **Fixed-Layout POD (`QI_JIN_POD_ABI_V1`)**: Declarative `@repr(c)` / `@repr(c, size = N)` structs (`QI4601`/`QI4602`, zero `unsafe` in `.qi`), single-source **`qi bindgen`** (C99 `_Static_assert` + Rust `#[repr(C)]` + Jin `.lyi`), **`qi_runtime_invoke_pod`** (**`194,203 RPS`** single-thread / **`1.91M RPS`** 32-thread multi-tenant registry in C ABI; **`151,168 RPS`**, P50 `6.50 µs` in-place V8 Buffer in Node.js).
    - **Full Variable-Length Binary Wire (`QI_BIN_ABI_V1`)**: Zero-dependency `#![forbid(unsafe_code)]` direct `&[u8] ⇄ CheckedValue` wire codec for `String`, `List<T>`, `Map<K, V>`, `Struct`, `Enum`, `Option`, and `Result` — shipped across **Python, Node.js N-API, C#/.NET 9, Java JNI, Go cgo, and Rust** (`1.71×–1.97×` faster end-to-end on real AI guardrails with zero JSON escaping, while preserving full JSON/HTTP/MCP compatibility).
@@ -47,17 +51,39 @@ qi playground
 
 ---
 
-## Measured Performance & Full-Spectrum Benchmarks (v1.6.0, Windows x64 Release, AMD Ryzen 9 9955HX 16C/32T)
+## Reproducible Benchmarks (v1.6.1, Windows x64 Release, AMD Ryzen 9 9955HX 16C/32T)
 
-All timings measured live on the same machine (`live_handles = 0`); Qi runs with **full sandbox metering, overflow guards, and cooperative cancellation**, while Python / Node / Rust baselines run unsandboxed. Verified via `scripts/verify-no-regression.py` and 21/21 enterprise gates with zero moat regression:
+Reproduce every number below locally with one command (zero external dependencies):
+```powershell
+pwsh -NoProfile -File scripts/bench/run-all.ps1
+```
+See [`scripts/bench/README.md`](scripts/bench/README.md) for methodology details. We separate **Part A (In-Process Resident, zero spawn / zero cold compile)** from **Part B (CLI End-to-End wall clock incl. process startup & JSONL parse)**, and measure the resident zero-copy `lyi_stdlib` Byte-Class AC DFA separately from sandboxed `qi_std.pattern.ac_first` (which transfers 80 KB of packed patterns per call). All runs verify `live_handles = 0`.
 
-- **v1.6.0 Full-Spectrum Native & Algorithm-Native Highlights (1T → 32T)**:
-  - **`CompiledDecisionTree`** (64 4-feature rules compiled to L1 array tree, 184 µs compile+conflict audit): 1T **`13 ns` (`77.77M RPS`)** → 32T **`808.70M RPS`** (**10.40×**).
-  - **Unboxed POD JIT (Rust direct SDK)**: `24B Decimal` 1T **`66 ns` (`15.12M RPS`)** → 32T **`147.03M RPS`**; `80B+32B→80B` `step_particle` 1T **`84 ns` (`11.85M RPS`, `66.5×` vs JSON)** → 32T **`131.63M RPS`**; `200B→72B` `[Float;8]+[Int;16]+[Bool;4]` Top-K 1T **`248 ns` (`4.03M RPS`)** → 32T **`44.91M RPS`**.
-  - **C ABI DLL (`qi_runtime_capi.dll`)**: `qi_runtime_invoke_pod` 1T **`198 ns` (`5.05M RPS`, `19.8×` vs v1.5)** → 32T **`62.77M RPS`** (**`28.1×` vs v1.5**); multi-tenant RCU `qi_runtime_registry_invoke_pod` 1T **`277 ns` (`3.61M RPS`)** → 32T **`47.09M RPS`** (**`44.0×` vs v1.5**); `qi_runtime_invoke_bin` 32T **`4.62M RPS`** (**9.05×**).
-  - **`AdaptiveGuardChain` (A+B1, 300 rules)** & **`NodeVault` (cap=64, 95/5)**: `AdaptiveGuardChain` 1T **`151 ns` (`6.63M RPS`)** → 32T **`82.17M RPS`** (**`6.53×` vs naive**); `NodeVault` 1T **`46 ns` (`21.60M RPS`)** → 32T **`78.49M RPS`** (**94.9% hit rate**, strict `64/64` cap).
-  - **Scalar JIT & `.qiaot` AOT vs Pure Interpreter VM (`lcg_10k`, 170k checked ins/call)**: Scalar JIT 1T **`12.59 µs` (`13.50 BIPS`)** → 32T **`171.90 BIPS`** (`1.01M RPS`); `.qiaot` AOT verify+map **`9.0 µs`**; Pure-VM `#![forbid(unsafe_code)]` 1T **`309.8 MIPS`** → 32T **`5,116.6 MIPS`** (**16.51×**).
-  - **`qi_std` Sandboxed Primitives & CLI**: Byte-Class AC (3,200 patterns × 2 KB doc, resident) **`1.79 µs`** (`557.5k` 1T / **`6.00M RPS`** 32T); SHA-256 **`256.7 MB/s`** 1T / **`1,677 MB/s`** 32T; RFC 8259 anti-smuggling JSON **`2.67 µs`** (`2.03M RPS` 32T); `qi replay` 10k 6-domain cases **`82.7 ms` (`120.9k RPS`)**; `qi fuzz` 20k iters **`53.9 ms` (`370.8k/s`)**; Node N-API POD **`3.00 µs` (`324.2k RPS`, `6.45×` vs JSON)**; Python ctypes POD **`3.70 µs` (`259.8k RPS`, `5.96×` vs JSON)**; `qi_wasm.wasm` (`2.26 MiB`) compiles in **`1.98 ms`** and runs small policies end-to-end in **`40 µs`**.
+### Part A — In-Process Resident (`bench_repro` & `bench_capi_pod`)
+
+| Workload | 1 Thread | **32 Threads** | Scaling & Scope Notes |
+| --- | ---: | ---: | --- |
+| **`CompiledDecisionTree`** (64 rules × 4 dims) | **17.1 ns** · 58.55M RPS | **979.96M RPS** | **16.74×** (zero-`unsafe` L1 array tree) |
+| **Unboxed POD JIT `80B+32B→80B`** (Rust direct) | **93 ns** · 10.72M RPS | **155.57M RPS** | **14.52×** (full cooperative limits) |
+| **`qi_runtime_invoke_pod`** (C ABI DLL) | **185 ns** · 5.40M RPS | **86.29M RPS** | **15.99×** (`live_handles = 0`) |
+| **`qi_runtime_registry_invoke_pod`** (C ABI RCU) | **273 ns** · 3.67M RPS | **62.17M RPS** | **16.95×** (`live_handles = 0`) |
+| **`NodeVault` Regime A** (cap 64, 95/5) | **44 ns** · 22.92M RPS | **72.37M RPS** | **3.16×** (strict `64/64` hard cap) |
+| **`AdaptiveGuardChain`** (300 rules + AC, 100B payload) | **1.32 µs** · 0.76M RPS | **20.99M RPS** | **27.74×** (Smith's Rule + fused AC) |
+| **Scalar JIT `lcg_10k`** (170,010 exact checked ins) | **11.67 µs** · 14.57 BIPS | **185.16 BIPS** | **12.71×** (matches `qi bench` P50 13 µs) |
+| **Pure-VM `lyi_vm` `lcg_10k`** (0% JIT, zero-`unsafe`) | **717.5 µs** · 237.0 MIPS *(237–300)* | **4,775.5 MIPS** | **20.15×** (exact `instructions_executed`) |
+| **Resident Byte-Class AC DFA** (`lyi_stdlib`, 3,200 × 2 KB, 0-copy) | **3.50 µs** · 285.9k RPS | **6.46M RPS** | **22.61×** (precompiled DFA, O(N) anti-ReDoS) |
+| **`qi_std.pattern.ac_first`** (sandboxed, 3,200 × 2 KB) | **75.77 µs** · 13.2k RPS | **0.30M RPS** | **22.83×** (incl. 80 KB pattern copy per call) |
+
+### Part B — CLI End-to-End Wall Clock (incl. OS Process Cold-Start & JSONL I/O)
+
+| CLI Command | Measured Result | Notes |
+| --- | ---: | --- |
+| **`qi bench`** (`lcg_10k`, 500 iters + 20 warmup) | **P50 `13 µs` / P95 `14 µs`** (`70,958 RPS`) | `170,010` exact ins/iter |
+| **`qi replay`** 10,010 rows — 6-Domain AI Security Pack (`--artifact --jobs auto`) | **`72.9 ms` (`137,400 RPS`)** | `10,010/10,010` matched, 0 errors |
+| **`qi replay`** 10,000 rows — Lightweight Guardrail (`--artifact --jobs auto`) | **`16.8 ms` (`595,362 RPS`)** | `10,000/10,000` matched, 0 errors |
+| **Pure-Jin Zero-Rust VM** (`qi-native.exe bench-lybc lcg_10k 500 42`) | **`201.3 MIPS`** (`844.6 µs/call`) | `kernel32`+`shell32` only, `arena_drift=0`, `live_handles=0` |
+
+### Historical Milestones (v1.1–v1.5 Baselines)
 - **Historical v1.5.0 Baseline (1 → 32 threads, 3.84M total calls, `live_handles = 0`)**:
   - `qi_runtime_invoke_bin` (`QI_BIN_ABI_V1` variable-length guardrail): 1T **`352,379 RPS`** → 8T **`1,951,141 RPS`** → 16T **`2,719,502 RPS`** → 32T **`3,476,948 RPS`** (**9.87×**).
   - `qi_runtime_registry_invoke_pod` (64-stripe padded counters + 64-shard `HandleTable`, 80B+32B→80B): 1T **`186,763 RPS`** (+18% vs v1.3.0) → 16T **`1,571,727 RPS`** → 32T **`1,905,874 RPS`** (**10.20×**).

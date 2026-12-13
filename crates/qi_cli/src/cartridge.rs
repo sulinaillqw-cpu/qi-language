@@ -540,7 +540,7 @@ pub(crate) fn new_template_project(name: &str, template: &str) -> Result<String,
         .map_err(|err| CliError::InvalidProject(format!("cannot write `golden.jsonl`: {err}")))?;
 
     Ok(format!(
-        "created `{template}` rule project `{name}`; next: cd {name} then `qi replay --dataset golden.jsonl`"
+        "created `{template}` rule project `{name}`; next: cd {name} then `qi run` or `qi replay --dataset golden.jsonl`"
     ))
 }
 
@@ -624,7 +624,18 @@ fun eval_quote(req: QuoteReq) -> QuoteResp {
     return QuoteResp(approved: true, discount_rate: rate_str, final_total: dec.to_string(final_dec), reason: "ok")
 }
 
-fun main() {}
+fun main() {
+    let sample = QuoteReq(
+        tier: "VIP",
+        unit_price: "19.99",
+        quantity: 3,
+        coupon: "PROMO-2026",
+        now_utc: "2026-12-07T02:00:00Z",
+        expires_utc: "2026-12-31T23:59:59Z"
+    )
+    let resp = eval_quote(sample)
+    println(f"approved={resp.approved} discount={resp.discount_rate} total={resp.final_total} reason={resp.reason}")
+}
 "#;
 
 const TEMPLATE_CRM_GOLDEN: &str = concat!(
@@ -684,7 +695,15 @@ fun eval_change(req: ChangeReq) -> ChangeDecision {
     }
 }
 
-fun main() {}
+fun main() {
+    let sample = ChangeReq(
+        ticket_id: "CHG-10001",
+        risk_score: 2,
+        now_utc: "2026-12-07T03:00:00Z"
+    )
+    let decision = eval_change(sample)
+    println(f"allow={decision.allow} rule={decision.rule_id} reason={decision.reason}")
+}
 "#;
 
 const TEMPLATE_CMDB_GOLDEN: &str = concat!(
@@ -741,7 +760,15 @@ fun check_tool_call(call: ToolCall) -> GuardDecision {
     return GuardDecision(allow: false, rule_id: "DEFAULT-DENY", reason: "unknown tool blocked")
 }
 
-fun main() {}
+fun main() {
+    let sample = ToolCall(
+        tool: "run_sql",
+        payload: "DROP TABLE orders",
+        amount_usd: "0.00"
+    )
+    let decision = check_tool_call(sample)
+    println(f"allow={decision.allow} rule={decision.rule_id} reason={decision.reason}")
+}
 "#;
 
 const TEMPLATE_GUARDRAIL_GOLDEN: &str = concat!(

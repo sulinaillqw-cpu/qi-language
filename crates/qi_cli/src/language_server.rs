@@ -57,6 +57,7 @@ fn load_project_sources(
                     own_paths: Vec::new(),
                     manifests: Vec::new(),
                     physical_paths,
+                    has_explicit_qi_std: false,
                 });
             }
             return Err(error);

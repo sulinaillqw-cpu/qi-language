@@ -15,6 +15,7 @@ pub(crate) struct Package {
     pub own_paths: Vec<PathBuf>,
     pub manifests: Vec<(String, String)>,
     pub physical_paths: BTreeMap<String, PathBuf>,
+    pub has_explicit_qi_std: bool,
 }
 
 fn problem(message: impl Into<String>) -> CliError {
@@ -304,6 +305,17 @@ pub(crate) fn load(root: &Path) -> Result<Package, CliError> {
     if let Some(text) = lock_text {
         resolver.manifests.push(("qi.lock".to_owned(), text));
     }
+    let has_explicit_qi_std = name == "qi_std"
+        || resolver
+            .sources
+            .iter()
+            .any(|file| file.name.starts_with("deps/qi_std/"));
+    if !has_explicit_qi_std {
+        resolver.sources = qi_host_sdk::stdlib::attach_qi_std(
+            &resolver.sources,
+            qi_host_sdk::StdAttachmentMode::Auto,
+        );
+    }
     resolver
         .sources
         .sort_by(|left, right| left.name.cmp(&right.name));
@@ -316,6 +328,7 @@ pub(crate) fn load(root: &Path) -> Result<Package, CliError> {
         own_paths,
         manifests: resolver.manifests,
         physical_paths: resolver.physical_paths,
+        has_explicit_qi_std,
     })
 }
 

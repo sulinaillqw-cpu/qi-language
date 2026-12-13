@@ -109,11 +109,11 @@ fn help_text() -> String {
         "USAGE:\n",
         "    qi new <name> [--template crm|cmdb|guardrail]  Create a new Qi project (never overwrites)\n",
         "    qi check [FILE.qi] [--json]  Analyze current project or standalone .qi file\n",
-        "    qi run [FILE.qi] [--bounded [--metrics] | --profile|--trace [--json] [--max-instructions N]]  Execute, profile, or emit OTLP decision trace\n",
+        "    qi run [FILE.qi] [--bounded [--metrics] | --profile|--trace [--json]] [--max-instructions N] [--timeout-ms M]  Execute, profile, or emit OTLP decision trace\n",
         "    qi eval EXPR           Evaluate a Qi expression or snippet immediately\n",
         "    qi repl                Launch interactive Qi terminal REPL (auto-attaches qi_std)\n",
         "    qi playground [--bind ADDR] [--file FILE.qi]  Launch local interactive Qi Web Playground\n",
-        "    qi build [--out FILE]  Compile a verified artifact and source identity\n",
+        "    qi build [FILE.qi] [--out FILE]  Compile a verified artifact and source identity\n",
         "    qi build --native [FILE.qi] [--out FILE.qiaot] [--c-header FILE.h] [--target host|aarch64-unix] [--json]  Export SHA-256-sealed native AOT machine code\n",
         "    qi bindgen FILE.qi [--lang c|rust|jin|all] [--out-dir DIR] [--prefix NAME] [--json]  Generate zero-glue C99/Rust/Jin POD ABI bindings\n",
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
@@ -163,9 +163,12 @@ fn help_text() -> String {
         "    qi --version     Print the toolchain version\n",
         "    qi --help        Print this help\n",
         "\n",
-        "BOUNDED LIMITS:\n",
-        "    100,000 instructions; 1,000 ms execution deadline; 65,536 UTF-8 bytes\n",
-        "    each for VM stdout and one string. read_line is rejected.\n",
+        "DEFAULT & BOUNDED LIMITS:\n",
+        "    Default `qi run`: 50,000,000 instructions; 10,000 ms execution deadline\n",
+        "    (interactive `read_line` programs read live stdin). Override with\n",
+        "    `--max-instructions N` and `--timeout-ms M`.\n",
+        "    `--bounded`: 100,000 instructions; 1,000 ms execution deadline; 65,536 UTF-8\n",
+        "    bytes each for VM stdout and one string. read_line is rejected.\n",
         "    Limits are cooperative and do not cover compilation or total memory.\n",
     ]
     .concat()
@@ -243,9 +246,22 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [command, flag, expr] if command == "eval" && flag == "--bounded" => {
             run_inline_eval(expr)
         }
-        [command] if command == "build" => artifact::build(None),
+        [command] if command == "build" => artifact::build(None, None),
         [command, flag, path] if command == "build" && flag == "--out" => {
-            artifact::build(Some(Path::new(path)))
+            artifact::build(None, Some(Path::new(path)))
+        }
+        [command, file] if command == "build" && is_qi_file_arg(file) => {
+            artifact::build(Some(Path::new(file)), None)
+        }
+        [command, file, flag, path]
+            if command == "build" && is_qi_file_arg(file) && flag == "--out" =>
+        {
+            artifact::build(Some(Path::new(file)), Some(Path::new(path)))
+        }
+        [command, flag, path, file]
+            if command == "build" && flag == "--out" && is_qi_file_arg(file) =>
+        {
+            artifact::build(Some(Path::new(file)), Some(Path::new(path)))
         }
         [command, rest @ ..]
             if command == "build" && rest.iter().any(|a| a == "--native") =>
@@ -388,10 +404,23 @@ struct AnalyzedProject {
     source_function_count: usize,
 }
 
-enum RunMode {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunMode {
     Interactive,
     Bounded,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct RunOptions {
+    pub(crate) mode: RunMode,
+    pub(crate) max_instructions: Option<u64>,
+    pub(crate) timeout_ms: Option<u64>,
+}
+
+const INTERACTIVE_MAX_INSTRUCTIONS: u64 = 50_000_000;
+const INTERACTIVE_TIMEOUT_MS: u64 = 10_000;
+const BOUNDED_MAX_INSTRUCTIONS: u64 = 100_000;
+const BOUNDED_TIMEOUT_MS: u64 = 1_000;
 
 /// Loads `./qi.toml` and every sorted `src/*.qi` into one source map.
 ///
@@ -539,7 +568,7 @@ fn check_loaded_project(loaded: LoadedProject) -> Result<String, CliError> {
     ))
 }
 
-/// `qi run [FILE.qi] [--bounded [--metrics] | --profile [--json] [--max-instructions N]]`
+/// `qi run [FILE.qi] [--bounded [--metrics] | --profile|--trace [--json]] [--max-instructions N] [--timeout-ms M]`
 fn dispatch_run(args: &[String]) -> Result<String, CliError> {
     let mut file: Option<&Path> = None;
     let mut bounded = false;
@@ -548,6 +577,7 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
     let mut trace = false;
     let mut as_json = false;
     let mut max_instructions: Option<u64> = None;
+    let mut timeout_ms: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -606,6 +636,26 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
                 max_instructions = Some(parsed);
                 i += 2;
             }
+            "--timeout-ms" => {
+                if timeout_ms.is_some() {
+                    return Err(CliError::Usage("duplicate `--timeout-ms` flag".into()));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage("`--timeout-ms` requires a positive integer".into())
+                })?;
+                let parsed = raw.parse::<u64>().map_err(|_| {
+                    CliError::Usage(format!(
+                        "`--timeout-ms` expects a positive integer, got `{raw}`"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(CliError::Usage(
+                        "`--timeout-ms` must be greater than 0".into(),
+                    ));
+                }
+                timeout_ms = Some(parsed);
+                i += 2;
+            }
             arg if is_qi_file_arg(arg) => {
                 if file.is_some() {
                     return Err(CliError::Usage(
@@ -644,12 +694,20 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
         }
         return commands::run_trace(file, as_json, max_instructions);
     }
-    if as_json || max_instructions.is_some() {
+    if as_json {
         return Err(CliError::Usage(
-            "`--json` and `--max-instructions` on `qi run` require `--profile` or `--trace`"
-                .into(),
+            "`--json` on `qi run` requires `--profile` or `--trace`".into(),
         ));
     }
+    let options = RunOptions {
+        mode: if bounded {
+            RunMode::Bounded
+        } else {
+            RunMode::Interactive
+        },
+        max_instructions,
+        timeout_ms,
+    };
     if metrics {
         if !bounded {
             return Err(CliError::Usage(
@@ -657,41 +715,43 @@ fn dispatch_run(args: &[String]) -> Result<String, CliError> {
             ));
         }
         return match file {
-            Some(path) => commands::run_metrics_file(path),
-            None => commands::run_metrics(),
+            Some(path) => commands::run_metrics_file(path, options),
+            None => commands::run_metrics(options),
         };
     }
-    let mode = if bounded {
-        RunMode::Bounded
-    } else {
-        RunMode::Interactive
-    };
     match file {
-        Some(path) => run_single_file(path, mode),
-        None => run_current_project(mode),
+        Some(path) => run_single_file(path, options),
+        None => run_current_project(options),
     }
 }
 
 /// `qi run [--bounded]`: frontend -> shared bytecode -> selected VM mode.
-fn run_current_project(mode: RunMode) -> Result<String, CliError> {
-    run_loaded_project(load_current_project()?, mode)
+fn run_current_project(options: RunOptions) -> Result<String, CliError> {
+    run_loaded_project(load_current_project()?, options)
 }
 
-fn run_single_file(path: &Path, mode: RunMode) -> Result<String, CliError> {
-    run_loaded_project(load_single_file(path)?, mode)
+fn run_single_file(path: &Path, options: RunOptions) -> Result<String, CliError> {
+    run_loaded_project(load_single_file(path)?, options)
 }
 
 fn run_inline_eval(snippet: &str) -> Result<String, CliError> {
     let wrapped = wrap_eval_snippet(snippet);
     let loaded = load_standalone_source("<eval>", wrapped);
-    let out = run_loaded_project(loaded, RunMode::Bounded)?;
+    let out = run_loaded_project(
+        loaded,
+        RunOptions {
+            mode: RunMode::Bounded,
+            max_instructions: None,
+            timeout_ms: None,
+        },
+    )?;
     Ok(out.trim_end_matches(&['\r', '\n'][..]).to_owned())
 }
 
-fn run_loaded_project(loaded: LoadedProject, mode: RunMode) -> Result<String, CliError> {
+fn run_loaded_project(loaded: LoadedProject, options: RunOptions) -> Result<String, CliError> {
     let analyzed = analyze_loaded_project(loaded)?;
     if analyzed.program.schema().is_some() {
-        return run_aggregate_project(&analyzed);
+        return run_aggregate_project(&analyzed, options);
     }
     let bytecode =
         lower_typed_program(&analyzed.program).map_err(|error| CliError::Diagnostics {
@@ -707,34 +767,39 @@ fn run_loaded_project(loaded: LoadedProject, mode: RunMode) -> Result<String, Cl
                 || instruction.requires_v13()
         })
     }) {
-        return run_aggregate_project(&analyzed);
+        return run_aggregate_project(&analyzed, options);
     }
-    let execution = match mode {
-        RunMode::Interactive => run(&bytecode).map_err(|error| CliError::Runtime {
+    let uses_input_line = bytecode.functions.iter().any(|function| {
+        function
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction, lyi_bytecode::Instruction::InputLine { .. }))
+    });
+    let execution = if options.mode == RunMode::Interactive
+        && uses_input_line
+        && options.max_instructions.is_none()
+        && options.timeout_ms.is_none()
+    {
+        run(&bytecode).map_err(|error| CliError::Runtime {
             rendered: format!("runtime error from the shared lyi VM ({error:?})"),
-        })?,
-        RunMode::Bounded => {
-            let vm = Vm::default();
-            // Create fresh limits after analysis and lowering. Keep these values
-            // explicit so shared API default changes cannot change the CLI contract.
-            let limits = ExecutionLimits {
-                max_instructions: 100_000,
-                deadline: Some(Instant::now() + Duration::from_millis(1_000)),
-                cancellation: CancellationToken::default(),
-                max_stdout_bytes: 65_536,
-                max_string_bytes: 65_536,
-            };
-            vm.run_with_limits(&bytecode, &limits)
-                .map_err(|error| CliError::Runtime {
-                    rendered: render_runtime_error(&analyzed.map, &error),
-                })?
-        }
+        })?
+    } else {
+        let vm = Vm::default();
+        let limits = execution_limits_for(options);
+        vm.run_with_limits(&bytecode, &limits)
+            .map_err(|error| CliError::Runtime {
+                rendered: render_runtime_error(&analyzed.map, &error),
+            })?
     };
     Ok(execution.stdout)
 }
 
-/// Schema programs always use the finite typed preparation and checked VM path.
-fn run_aggregate_project(analyzed: &AnalyzedProject) -> Result<String, CliError> {
+/// Schema programs and v13+ bytecode programs always use the finite typed
+/// preparation and checked VM path with mode-appropriate limits.
+fn run_aggregate_project(
+    analyzed: &AnalyzedProject,
+    options: RunOptions,
+) -> Result<String, CliError> {
     let bytecode = lower_typed_program_for_preparation(
         &analyzed.program,
         &TypedLoweringOptions {
@@ -769,36 +834,77 @@ fn run_aggregate_project(analyzed: &AnalyzedProject) -> Result<String, CliError>
         },
     )
     .map_err(|error| shared_diagnostic(&analyzed.map, "LYI0009", error.to_string(), error.span))?;
-    execute_prepared(&verified, &analyzed.map)
+    let limits = checked_limits_for(options);
+    execute_prepared_with_limits(&verified, &analyzed.map, &limits)
+}
+
+fn execution_limits_for(options: RunOptions) -> ExecutionLimits {
+    let (default_instr, default_ms, default_bytes) = match options.mode {
+        RunMode::Bounded => (BOUNDED_MAX_INSTRUCTIONS, BOUNDED_TIMEOUT_MS, 65_536usize),
+        RunMode::Interactive => (
+            INTERACTIVE_MAX_INSTRUCTIONS,
+            INTERACTIVE_TIMEOUT_MS,
+            1_048_576usize,
+        ),
+    };
+    let max_instructions = options.max_instructions.unwrap_or(default_instr);
+    let timeout_ms = options.timeout_ms.unwrap_or(default_ms);
+    ExecutionLimits {
+        max_instructions,
+        deadline: Some(Instant::now() + Duration::from_millis(timeout_ms)),
+        cancellation: CancellationToken::default(),
+        max_stdout_bytes: default_bytes,
+        max_string_bytes: default_bytes,
+    }
 }
 
 fn checked_limits() -> CheckedExecutionLimits {
+    checked_limits_for(RunOptions {
+        mode: RunMode::Bounded,
+        max_instructions: None,
+        timeout_ms: None,
+    })
+}
+
+pub(crate) fn checked_limits_for(options: RunOptions) -> CheckedExecutionLimits {
+    let execution = execution_limits_for(options);
+    let max_instr = execution.max_instructions;
+    let scaled_work = max_instr.saturating_mul(100).max(100_000_000);
+    let scaled_val_work = max_instr.saturating_mul(20).max(10_000_000);
+    let scaled_nodes = max_instr.saturating_mul(2).max(1_000_000);
     CheckedExecutionLimits {
-        execution: ExecutionLimits {
-            max_instructions: 100_000,
-            deadline: Some(Instant::now() + Duration::from_millis(1_000)),
-            cancellation: CancellationToken::default(),
-            max_stdout_bytes: 65_536,
-            max_string_bytes: 65_536,
-        },
+        execution,
         values: ValueLimits {
-            max_string_bytes: 65_536,
+            max_string_bytes: match options.mode {
+                RunMode::Bounded => 65_536,
+                RunMode::Interactive => 1_048_576,
+            },
             max_logical_nodes: 100_000,
             max_logical_slots: 100_000,
             max_logical_string_bytes: 1_048_576,
             max_depth: 64,
-            max_stored_nodes: 1_000_000,
-            max_stored_slots: 1_000_000,
+            max_stored_nodes: scaled_nodes,
+            max_stored_slots: scaled_nodes,
             max_stored_string_bytes: 16_777_216,
-            max_reference_copies: 1_000_000,
-            max_work: 10_000_000,
+            max_reference_copies: scaled_nodes,
+            max_work: scaled_val_work,
         },
         max_call_depth: 1024,
         max_operand_slots: 4096,
         max_frame_slots: 65_536,
         max_workspace_bytes: 268_435_456,
-        max_work: 100_000_000,
+        max_work: scaled_work,
     }
+}
+
+fn execute_prepared_with_limits(
+    verified: &lyi_bytecode::VerifiedProgram,
+    map: &SourceMap,
+    limits: &CheckedExecutionLimits,
+) -> Result<String, CliError> {
+    let execution =
+        execute_checked(verified, limits).map_err(|error| checked_error(map, &error))?;
+    Ok(execution.stdout)
 }
 
 fn execute_prepared(
@@ -806,9 +912,7 @@ fn execute_prepared(
     map: &SourceMap,
 ) -> Result<String, CliError> {
     let limits = checked_limits();
-    let execution =
-        execute_checked(verified, &limits).map_err(|error| checked_error(map, &error))?;
-    Ok(execution.stdout)
+    execute_prepared_with_limits(verified, map, &limits)
 }
 
 fn execute_checked(

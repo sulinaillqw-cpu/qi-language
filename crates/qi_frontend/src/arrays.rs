@@ -212,8 +212,13 @@ fn rewrite_block(
 ) -> Result<(), SemanticError> {
     for stmt in &mut block.stmts {
         match stmt {
-            Stmt::Let { value, .. }
-            | Stmt::Assign { value, .. }
+            Stmt::Let { ty, value, .. } => {
+                if let Some(t) = ty {
+                    rewrite_type(t, needed)?;
+                }
+                rewrite_expr(value, needed)?;
+            }
+            Stmt::Assign { value, .. }
             | Stmt::Yield { value, .. }
             | Stmt::Expr { expr: value, .. } => {
                 rewrite_expr(value, needed)?;
@@ -470,8 +475,10 @@ fn expr_has_fixed_array(expr: &Expr) -> bool {
 
 fn block_has_fixed_array(block: &Block) -> bool {
     block.stmts.iter().any(|s| match s {
-        Stmt::Let { value, .. }
-        | Stmt::Assign { value, .. }
+        Stmt::Let { ty, value, .. } => {
+            ty.as_ref().is_some_and(type_has_fixed_array) || expr_has_fixed_array(value)
+        }
+        Stmt::Assign { value, .. }
         | Stmt::Yield { value, .. }
         | Stmt::Expr { expr: value, .. } => expr_has_fixed_array(value),
         Stmt::Return { value, .. } => value.as_ref().is_some_and(expr_has_fixed_array),

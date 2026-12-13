@@ -310,10 +310,10 @@ fn check_analyzes_without_executing_runtime_assertions() {
     let executed = fixture.qi(&["run"]);
     assert_eq!(executed.status.code(), Some(1), "{executed:?}");
     assert!(executed.stdout.is_empty());
+    let err = stderr(&executed);
     assert!(
-        stderr(&executed).contains("runtime error from the shared lyi VM"),
-        "{}",
-        stderr(&executed)
+        err.contains("LYI5007") && err.contains("assertion evaluated to false"),
+        "{err}"
     );
 }
 
@@ -711,7 +711,8 @@ fn bounded_mode_rejects_unsupported_flags_and_is_documented_in_help() {
         &["run", "--bounded=1"],
         &["run", "--bounded", "--bounded"],
         &["run", "--bounded", "extra"],
-        &["run", "--bounded", "--max-instructions", "1"],
+        &["run", "--max-instructions", "0"],
+        &["run", "--timeout-ms", "0"],
     ];
     for args in invalid {
         assert_diagnostic(&fixture.qi(args), 2, "QI0001");

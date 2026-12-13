@@ -181,9 +181,27 @@ fn metadata(program: &VerifiedProgram, map: &SourceMap) -> ArtifactMetadata {
     ArtifactMetadata { sources, types }
 }
 
-fn compile() -> Result<(String, Vec<u8>, Value), CliError> {
-    let package = project::load(Path::new("."))?;
-    let analyzed = crate::analyze_loaded_project(project::register(package.sources))?;
+fn compile(file: Option<&Path>) -> Result<(String, Vec<u8>, Value), CliError> {
+    let (pkg_name, loaded, manifests) = match file {
+        Some(path) => {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| crate::is_valid_project_name(s))
+                .unwrap_or("program")
+                .to_owned();
+            (stem, crate::load_single_file(path)?, Vec::new())
+        }
+        None => {
+            let package = project::load(Path::new("."))?;
+            (
+                package.name,
+                project::register(package.sources),
+                package.manifests,
+            )
+        }
+    };
+    let analyzed = crate::analyze_loaded_project(loaded)?;
     let verified = prepare(&analyzed)?;
     let bytes = encode_latest_artifact(
         &verified,
@@ -195,16 +213,16 @@ fn compile() -> Result<(String, Vec<u8>, Value), CliError> {
         let source = analyzed.map.source(SourceId::new(index as u32)).expect("registered source");
         json!({"id": index, "path": source.name(), "text": source.text(), "sha256": fingerprint(source.text().as_bytes())})
     }).collect();
-    let manifests: Vec<_> = package.manifests.iter().map(|(path, text)| {
+    let manifests: Vec<_> = manifests.iter().map(|(path, text)| {
         json!({"path": path, "text": text, "sha256": fingerprint(text.as_bytes())})
     }).collect();
     let identity = json!({
-        "identity_version": 1, "package": package.name,
+        "identity_version": 1, "package": pkg_name,
         "toolchain": format!("qi {}", env!("CARGO_PKG_VERSION")),
         "artifact_format": LATEST_ARTIFACT_FORMAT_VERSION, "bytecode_version": lyi_bytecode::BYTECODE_VERSION,
         "artifact_sha256": fingerprint(&bytes), "sources": sources, "manifests": manifests,
     });
-    Ok((package.name, bytes, identity))
+    Ok((pkg_name, bytes, identity))
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
@@ -252,8 +270,8 @@ fn publish(path: &Path, bytes: &[u8], identity: &Value) -> Result<(), CliError> 
     Ok(())
 }
 
-pub(crate) fn build(output: Option<&Path>) -> Result<String, CliError> {
-    let (name, bytes, identity) = compile()?;
+pub(crate) fn build(file: Option<&Path>, output: Option<&Path>) -> Result<String, CliError> {
+    let (name, bytes, identity) = compile(file)?;
     let source_identity =
         serde_json::to_vec_pretty(&identity).map_err(|error| problem(error.to_string()))?;
     let digest = fingerprint(&source_identity);
@@ -369,7 +387,7 @@ pub(crate) fn run_artifact(path: &Path) -> Result<String, CliError> {
 }
 
 pub(crate) fn pack(output: Option<&Path>) -> Result<String, CliError> {
-    let (name, bytes, identity) = compile()?;
+    let (name, bytes, identity) = compile(None)?;
     let executable = std::env::current_exe().map_err(|error| problem(error.to_string()))?;
     let runner = read_bounded(&executable, 512 * 1_048_576)?;
     let default = PathBuf::from("dist").join(&name);

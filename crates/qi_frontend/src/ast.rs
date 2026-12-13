@@ -220,12 +220,14 @@ pub enum Stmt {
         scrutinee: Expr,
         arms: Vec<MatchArm>,
     },
-    /// `let name = initializer`.
+    /// `let name [: Type] = initializer`.
     Let {
         /// Binding name.
         name: String,
         /// Name token span.
         name_span: Span,
+        /// Optional explicit type annotation.
+        ty: Option<TypeName>,
         /// Whole-statement span.
         span: Span,
         /// Initializer expression.

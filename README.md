@@ -1,10 +1,10 @@
-# Qi（奇语言 / 鳍） v1.6.0
+# Qi（奇语言 / 鳍） v1.6.1
 
-> [English README](README_EN.md) · [AI 速查卡 (`llms.txt`)](llms.txt) · [在线 WASM Playground](https://sulinaillqw-cpu.github.io/qi-language/) · [3 分钟零环境上手](docs/QUICKSTART.md) · [最新版本下载](https://github.com/sulinaillqw-cpu/qi-language/releases/latest)
+> [English README](README_EN.md) · [语言参考 (`REFERENCE.md`)](docs/language-reference/REFERENCE.md) · [仓库与文档索引 (`REPO_INDEX.md`)](docs/REPO_INDEX.md) · [交付包索引 (`dist/README.md`)](dist/README.md) · [可复现压测套件 (`scripts/bench/`)](scripts/bench/README.md) · [AI 速查卡 (`llms.txt`)](llms.txt) · [3 分钟上手](docs/QUICKSTART.md) · [在线 WASM Playground](https://sulinaillqw-cpu.github.io/qi-language/)
 
-**Qi（鳍 / 奇语言）** 是一门面向软件开发者的**安全可控、强确定性应用与规则编程语言**——在双语言协同体系中，**奇语言（Qi）主攻「人类意图 / 用户交互 ↔ 计算系统」这一整类应用、工具、业务规则与 AI 护栏软件的开发**，**金语言（Jin）主攻「计算语言 ↔ 机器硬件」底层内核**，两者共享同一套 Typed IR、受检字节码（`v10–v16`）与高性能虚拟机底座，彼此协同拉高整体效率。
+**Qi（鳍 / 奇语言）** 是一门面向软件开发者的**安全可控、强确定性规则与受控应用编程语言**——在双语言协同体系中，**奇语言（Qi）主攻「人类意图 / 业务规则 / AI 护栏 / 受控交互层 ↔ 计算系统」**，**金语言（Jin）主攻「计算语言 ↔ 机器硬件 / 操作系统原生 I/O 与算子内核」**，两者共享同一套 Typed IR、受检字节码（`v10–v16`）与高性能虚拟机底座。
 
-当前已率先打穿并验证的企业级核心子集包括：单文件与工程级 `.qi` 工具链、**Ed25519 签名的 `.lybc` 规则卡带**、微秒级 AI Agent 护栏 / 业务规则引擎，以及可安全嵌入 Python、Node.js/TypeScript、Go、C#/.NET、Java、Rust、WebAssembly 与跨端客户端的多语言运行时。
+> **客观适用边界（先说清楚）**：Qi 最适合作为**嵌入式策略/规则/AI Agent 护栏引擎、强确定性业务校验核心、以及 Jin 原生算子的高频控制面**（需要毫秒级死循环熔断、零 `unsafe`、防 ReDoS/JSON 走私、Ed25519 签名热更与离线复现）。Qi 有意不内置隐式文件系统/Socket/系统时钟副作用——如果你需要无约束的通用 Web 后端或任意底层系统编程，请使用宿主的受控 `CapabilityGateway` 或交给 Jin 原生层。
 
 ---
 
@@ -13,13 +13,16 @@
 在金融定价、风控审批、运维变更门禁以及 **AI Agent 工具调用护栏（MCP / Function Calling）** 场景中，直接把脚本语言（如 Python/JS）嵌入主服务通常面临四大难题：**死循环拖垮宿主、正则表达式 ReDoS 攻击、隐式文件/网络副作用、以及规则热更新难以验证回滚**。
 
 **Qi（鳍）的核心价值：**
-1. **绝对可控，不失控不崩宿主**：每次执行均受指令数、工作量、槽位、调用深度、绝对 deadline 与取消令牌的协作式管控；超时或死循环毫秒级熔断，且不泄露中间态、不污染已提交数据。
-2. **强确定性与零 `unsafe` 安全内核**：无隐式文件/网络/时钟副作用，内置线性时间防 ReDoS 正则（`qi_std.pattern`）、精确无漂移定点数（`qi_std.decimal`）、拒收重复键防走私的 JSON 解析器（`qi_std.json`）与 SSRF 出站识别（`qi_std.net`）。
-3. **纯解释器 5× 提速 + 双架构原生 JIT & Native AOT 导出 + 极轻有界常驻内存**：共享虚拟机 `lyi_vm` 强制 `#![forbid(unsafe_code)]`，采用 **VM-1/VM-2 架构**（8 字节 `CompactOp` 紧凑指令流、L1i 冷热循环拆分、32 指令寄存器批次计费、第 2 次查询惰性晋升 O(1) HashDoS 防护 `Map` 索引与零热路径开销多帧回溯）与字节码 `v16` 原生文本/正则/防走私 JSON/SSRF 原语，**纯解释器吞吐达 272–280 MIPS**；原生后端 [`crates/qi_jit`](crates/qi_jit) 支持 **x86-64 与 ARM64 原生 JIT + 混合宿主调用跳板 + `.qiaot` Native AOT 离线机器码导出（`qi build --native` / `qi run-native`，SHA-256 防篡改、零 JIT 编译延迟、C99 头文件生成）**，严格保留 **16 MiB / 128 程序硬上限 LRU 常驻缓存**与精确指令/取消管控。
-4. **面向对象表达力与紧凑字节缓冲（`impl` / `interface` / `qi_std.bytes`）**：支持零闭包开销的固有方法与静态关联函数（`impl Type { ... }` / `Type::new()`）、零 `unsafe` / 零字节码升级的运行时多态 **`interface Name` + `impl Interface for Type`**（支持异构 `List<Rule>` 策略管线自动协变装箱与 `QI4701`–`QI4705` 签名一致性校验），以及每 64 位字打包 8 字节的紧凑二进制缓冲区 **`qi_std.bytes`**（内存密度为 `List<Int>` 的 **8×**）。
-5. **无箱 `@repr(c)` POD 原生 x86-64 JIT、算法原生引擎与不设核数上限的服务器扩展（v1.6.0）**：
-   - **无箱 POD 原生 JIT + RCU 零锁热路径**：`@repr(c)` POD 函数（含 `qi_std.decimal.Decimal` 16B 定点数与定长标量数组 `[Float; 8]` / `[Int; 16]` / `[Bool; N]`）直接编译为原生 x86-64 机器码（零装箱、零堆分配、精确指令/取消管控）；配合 `MultiTenantRuleRegistry` 纪元 RCU 预绑定路由与 `qi_runtime_capi` 零 `Arc` TLS 句柄缓存，16C/32T 主机实测 `invoke_pod` 达 **505.3 万 RPS（0.20 µs）单核 / 6,276.7 万 RPS（12.42×）32 线程**，`registry_invoke_pod` 达 **360.6 万 RPS 单核 / 4,708.9 万 RPS（13.06×，较 v1.5 暴涨 44×）32 线程**，`invoke_bin` 达 **462.4 万 RPS（9.05×）**，`qi replay` 10,000 条 6 大域 AI 护栏纯运行压至 **0.0827s（120,870 RPS）**。
-   - **算法原生核心原语**：内置 `#![forbid(unsafe_code)]` **Byte-Class 压缩 DFA Aho-Corasick**（`qi_std.pattern.compile_multi` / `ac_any` / `ac_first` / `ac_count` / `ac_all_ids`，3,200 模式 × 2 KB 源码仅 **1.79 µs / 篇**，32 线程 **600 万篇/秒**）、**`BytesView`** O(1) 零拷贝切片视图、`AdaptiveGuardChain`（A+B1 Smith's Rule 自重排+AC 自动融合）、**编译期冲突/死规则检测决策树编译器**（`DecisionTableCompiler` + 32B 三态 `SecurityDecisionPod`：`Allow` / `Deny` / `EscalateGrayZone`）与**工况自适应 `NodeVault` 有界节点轮换引擎**（`cap <= 256` 统一单池 `S=1` / `cap > 256` 多区 + O(1) L1 TLS 快照 + TinyLFU 频控淘汰，严守硬上限零超标）。
+1. **绝对可控，不失控不崩宿主**：每次执行均受指令数、工作量、槽位、调用深度、绝对 deadline 与取消令牌的协作式管控；CLI 默认 `qi run` 统一执行 **50,000,000 指令 / 10 秒**上限（`while true {}` 自动熔断，彻底消除新旧指令集之间的 100k 断崖），严格沙箱 `qi run --bounded` 默认 **100,000 指令 / 1 秒**，两者均支持 `--max-instructions N` 与 `--timeout-ms M` 自由调节，且熔断时不泄露中间态、不污染已提交数据。
+2. **强确定性与零 `unsafe` 安全内核**：无隐式文件/网络/时钟副作用，内置线性时间防 ReDoS 正则（`qi_std.pattern`）、Byte-Class 压缩 DFA 多模式自动机、精确无漂移定点数（`qi_std.decimal`）、拒收重复键防走私的 JSON 解析器（`qi_std.json`）与 SSRF 出站识别（`qi_std.net`）。
+3. **纯解释器 5× 提速 + 双架构原生 JIT & Native AOT 导出 + 极轻有界常驻内存**：共享虚拟机 `lyi_vm` 强制 `#![forbid(unsafe_code)]`，采用 **VM-1/VM-2 架构**（8 字节 `CompactOp` 紧凑指令流、L1i 冷热循环拆分、32 指令寄存器批次计费、第 2 次查询惰性晋升 O(1) HashDoS 防护 `Map` 索引与零热路径开销多帧回溯）与字节码 `v16` 原生文本/正则/防走私 JSON/SSRF 原语，**进程内纯解释器吞吐 237–300 MIPS（1T）/ 4,500–4,900 MIPS（32T）**；原生后端 [`crates/qi_jit`](crates/qi_jit) 支持 **x86-64 与 ARM64 原生 JIT + 混合宿主调用跳板 + `.qiaot` Native AOT 离线机器码导出（`qi build --native` / `qi run-native`，SHA-256 防篡改、零 JIT 编译延迟、C99 头文件生成）**，严格保留 **16 MiB / 128 程序硬上限 LRU 常驻缓存**与精确指令/取消管控。
+4. **现代日常手感、面向对象多态与紧凑字节缓冲（v1.6.1）**：
+   - **日常语法糖（v1.6.1 新增）**：支持可选变量类型注解 **`let x: Type = expr`**（含接口自动装箱）、零导入链式内建方法（`String` 的 `.len()`/`.upper()`/`.lower()`/`.trim()`/`.contains()`/`.starts_with()`/`.ends_with()`/`.slice()`/`.index_of()`，`List<T>` 的 `.len()`/`.push()`/`.get()`/`.set()`/`.remove()`，`Map<K, V>` 的 `.len()`/`.contains()`/`.get()`/`.put()`/`.remove()`/`.keys()`/`.values()`）、以及确定性插入序 **`for k in map`** 遍历。
+   - **开箱即用工程体验（v1.6.1 新增）**：`qi new --template crm|cmdb|guardrail` 及任意 `qi.toml` 工程与 `qi test` 均自动挂载内嵌 `qi_std`；`qi build [FILE.qi] [--out FILE]` 直接支持单文件编译为 `.lybc`。
+   - **面向对象与字节缓冲**：零闭包开销的固有方法与关联函数（`impl Type { ... }` / `Type::new()`）、零 `unsafe` 运行时多态 **`interface Name` + `impl Interface for Type`**（支持异构 `List<Rule>` 自动协变装箱与 `QI4701`–`QI4705` 校验），以及每 64 位字打包 8 字节的 **`qi_std.bytes`**（内存密度为 `List<Int>` 的 **8×**）。
+5. **无箱 `@repr(c)` POD 原生 x86-64 JIT、算法原生引擎与不设核数上限的服务器扩展（v1.6.0–v1.6.1）**：
+   - **无箱 POD 原生 JIT + RCU 零锁热路径**：`@repr(c)` POD 函数（含 `qi_std.decimal.Decimal` 16B 定点数与定长标量数组 `[Float; 8]` / `[Int; 16]` / `[Bool; N]`）直接编译为原生 x86-64 机器码（零装箱、零堆分配、精确指令/取消管控）；配合 `MultiTenantRuleRegistry` 纪元 RCU 预绑定路由与 `qi_runtime_capi` 零 `Arc` TLS 句柄缓存，16C/32T 主机一键脚本复现实测 `qi_runtime_invoke_pod` 达 **540 万 RPS（185 ns）单核 / 8,629 万 RPS（15.99×）32 线程**，`qi_runtime_registry_invoke_pod` 达 **367 万 RPS 单核 / 6,217 万 RPS（16.95×）32 线程**，`qi replay` 10,010 条 6 大域 AI 护栏（含完整进程冷启与 JSONL 解析）仅 **72.9 ms（137,400 RPS）**。
+   - **算法原生核心原语**：内置 `#![forbid(unsafe_code)]` **Byte-Class 压缩 DFA Aho-Corasick**（常驻引擎零拷贝扫描 3,200 模式 × 2 KB 源码仅 **3.5 µs / 篇**、32 线程 **646 万篇/秒**；经沙箱 `qi_std.pattern.ac_first` 每次重传 80 KB 规则串端到端 **75.8 µs / 篇**）、**`BytesView`** O(1) 零拷贝切片视图、`AdaptiveGuardChain`（A+B1 Smith's Rule 自重排+AC 自动融合）、**编译期冲突/死规则检测决策树编译器**（`DecisionTableCompiler` + 32B 三态 `SecurityDecisionPod`：`Allow` / `Deny` / `EscalateGrayZone`）与**工况自适应 `NodeVault` 有界节点轮换引擎**（`cap <= 256` 统一单池 `S=1` / `cap > 256` 多区 + O(1) L1 TLS 快照 + TinyLFU 频控淘汰，严守硬上限零超标）。
    - **官方外库生态（`libraries/qi_ext/`，0 字节内嵌核心/WASM）**：首批交付 `qi_ext/code_lint`（14 门编程语言语料质检门）、`qi_ext/curriculum`（24/7 训练配比与失衡回滚 POD 大脑）与 `qi_ext/guardrails`（Qi 快筛 → Jin 灰区语义二级协同包），以及 C ABI 直载 Ed25519 签名卡带、`.qiaot` 离线机器码与离线 SHA-256 二进制录播。
 6. **双层零 JSON 二进制直通通道（定长 `QI_JIN_POD_ABI_V1` + 变长 `QI_BIN_ABI_V1`）与受控能力网关**：
    - **定长数值 / Qi⇄Jin 高频控制面**：声明式 **`@repr(c)` / `@repr(c, size = N)`** 固定布局 POD 结构体 + **`qi bindgen`**（一键生成 C99/Rust/Jin 绑定）+ **`qi_runtime_invoke_pod`**（单核提升至 **194k RPS**、多租户 32 线程 **1.91M RPS**、Node.js N-API 原地 `Buffer` **151k RPS / P50 6.50 µs**），纯核心零 `unsafe`。
@@ -143,27 +146,39 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 > 客观边界：字符串/JSON/正则/SSRF 类规则在 `v1.1.0` 中经由共享字节码 `v16` 原生零 `unsafe` 原语 + `lyi_vm` 8 字节紧凑解释器微秒级执行；纯数值循环、递归与混合调用函数在 **x86-64（Windows/Linux/macOS）与 ARM64（macOS Apple Silicon / Linux / Android）** 上走 `qi_jit` 原生机器码，WASM 浏览器端自动回退到 `lyi_vm`。完整早期对照见 [QI_COMPARISON_PILOT_20261117.md](docs/QI_COMPARISON_PILOT_20261117.md)。
 
-### v1.6.0 全域 8 维性能图谱与算法原生引擎实测（Windows x64 Release，AMD Ryzen 9 9955HX 16C/32T）
+### v1.6.1 一键可复现双口径性能实测（Windows x64 Release，AMD Ryzen 9 9955HX 16C/32T）
 
-`v1.6.0` 落地 **无装箱 `@repr(c)` POD 原生 x86-64 JIT**（含 16B `qi_std.decimal.Decimal` 与定长标量数组 `[Float; 8]`/`[Int; 16]`/`[Bool; N]`）、**纪元 RCU 预绑定多租户路由与零 `Arc` TLS 句柄缓存**、**Work-Stealing `qi replay`**、**Byte-Class 压缩 DFA Aho-Corasick + `BytesView`**、**算法原生引擎**（`AdaptiveGuardChain` / `DecisionTableCompiler` / 工况自适应 `NodeVault`）、**C ABI 直载签名卡带 / `.qiaot` / 离线 SHA-256 录播**，以及零侵入官方外库 **`libraries/qi_ext/`**（`code_lint` / `curriculum` / `guardrails`）。全链路保持 `#![forbid(unsafe_code)]` 纯核心、`live_handles = 0`：
+> **一键复现命令（仓库内自带完整基准脚本，无需外部依赖）**：
+> ```powershell
+> pwsh -NoProfile -File scripts/bench/run-all.ps1
+> ```
+> 详见 [`scripts/bench/README.md`](scripts/bench/README.md)。下表严格区分 **Part A（进程内常驻，零冷启，对应嵌入式服务真实吞吐）** 与 **Part B（CLI 端到端全墙钟，含进程启动与磁盘/JSONL 解析）**，并单独标注零拷贝常驻引擎与沙箱每次传参口径的差异，避免跨口径误读。所有数字均为本机实测（`live_handles = 0`），不同系统负载下存在 ±10%–20% 波动属正常现象。
 
-| 全域压测路径（Windows x64 Release，Ryzen 9 9955HX 16C/32T） | 1 线程（延迟 / 吞吐） | **32 线程满核吞吐** | 扩展 / 相对提升 |
+#### Part A：进程内常驻（零进程冷启 / 零重复编译）
+
+| 压测项（`bench_repro` / `bench_capi_pod`） | 1 线程（延迟 / 吞吐） | **32 线程满核吞吐** | 扩展倍率与口径说明 |
 | --- | ---: | ---: | --- |
-| **`CompiledDecisionTree`**（64 条 4 维策略规则，L1 数组决策树） | **13 ns** · 77.77M RPS | **808.70M RPS** | **10.40×**（冲突审计+编译仅 184 µs） |
-| **无箱 POD JIT `24B Decimal` 定点折扣**（Rust 直调） | **66 ns** · 15.12M RPS | **147.03M RPS** | **9.73×**（银行级零浮点漂移） |
-| **无箱 POD JIT `80B+32B→80B` 粒子步进**（Rust 直调） | **84 ns** · 11.85M RPS | **131.63M RPS** | **11.11×**（同函数较 JSON 快 **66.5×**） |
-| **`qi_runtime_invoke_pod`**（C ABI DLL 80B+32B→80B） | **198 ns** · 5.05M RPS | **62.77M RPS** | **12.42×**（较 v1.5.0 暴涨 **28.1×**） |
-| **`qi_runtime_registry_invoke_pod`**（多租户 RCU 路由） | **277 ns** · 3.61M RPS | **47.09M RPS** | **13.06×**（较 v1.5.0 暴涨 **44.0×**） |
-| **无箱 POD JIT `200B→72B` `[Float;8]+[Int;16]` Top-K** | **248 ns** · 4.03M RPS | **44.91M RPS** | **11.15×**（零 JSON 向量重排） |
-| **`AdaptiveGuardChain`**（A+B1，300 条规则自重排+AC 融合） | **151 ns** · 6.63M RPS | **82.17M RPS** | **12.39×**（较朴素链快 **6.53×**） |
-| **`NodeVault` Regime A**（95/5 热池，硬上限 64/64） | **46 ns** · 21.60M RPS | **78.49M RPS** | 命中率 **94.9%**，零超标 |
-| **标量 JIT / `.qiaot` AOT `lcg_10k`**（170k 受检指令） | **12.59 µs** · 13.50 BIPS | **171.90 BIPS**（1.01M RPS） | **12.73×**（`.qiaot` 验签映射 9.0 µs） |
-| **纯解释器 `lyi_vm` `lcg_10k`**（0% JIT，零 `unsafe`） | **548.7 µs** · 309.8 MIPS | **5,116.6 MIPS** | **16.51×**（吃满 16 物理核） |
-| **`qi_std` Byte-Class AC**（3,200 模式 × 2 KB 源码，常驻） | **1.79 µs** · 557.5k RPS | **6.00M RPS** | **10.76×**（严防 ReDoS） |
-| **`qi_std` SHA-256 / RFC 8259 JSON**（沙箱内端到端） | **3.80 / 2.67 µs** | **1,677 MB/s · 2.03M RPS** | **6.53× / 5.43×** |
-| **Node N-API / Python `ctypes` POD**（80B+32B→80B） | **3.00 / 3.70 µs** | **324.2k / 259.8k RPS（1T）** | 较 JSON 快 **6.45× / 5.96×** |
-| **`qi replay` 10,000 条 6 大域 AI 护栏**（`--artifact`） | 261.1 ms（38.3k RPS） | **82.7 ms（120.9k RPS）** | **3.16×**（较 v1.5.0 提速 **2.40×**） |
-| **`qi fuzz` 20,000 次对抗模糊 / `qi_wasm.wasm` 小策略** | 155.8 ms / **40 µs**（WASM） | **53.9 ms（370.8k/s）** | `qi_wasm.wasm` 2.26 MiB，编译仅 1.98 ms |
+| **`CompiledDecisionTree`**（64 条 × 4 维规则，L1 决策树） | **17.1 ns** · 58.55M RPS | **979.96M RPS** | **16.74×**（纯零 `unsafe` 数组树） |
+| **无箱 POD JIT `80B+32B→80B`**（Rust SDK 直调） | **93 ns** · 10.72M RPS | **155.57M RPS** | **14.52×**（零装箱、精确指令管控） |
+| **`qi_runtime_invoke_pod`**（C ABI DLL `80B+32B→80B`） | **185 ns** · 5.40M RPS | **86.29M RPS** | **15.99×**（`live_handles = 0`） |
+| **`qi_runtime_registry_invoke_pod`**（C ABI 多租户 RCU） | **273 ns** · 3.67M RPS | **62.17M RPS** | **16.95×**（零锁读路径，`live_handles = 0`） |
+| **`NodeVault` Regime A**（cap 64，95/5 热池） | **44 ns** · 22.92M RPS | **72.37M RPS** | **3.16×**（严守 64/64 硬上限） |
+| **`AdaptiveGuardChain`**（300 条规则 + AC 融合，100B 负载） | **1.32 µs** · 0.76M RPS | **20.99M RPS** | **27.74×**（自动重排 + 批量 AC） |
+| **标量 JIT `lcg_10k`**（170,010 条精确受检指令） | **11.67 µs** · 14.57 BIPS | **185.16 BIPS** | **12.71×**（与 `qi bench` P50 13 µs 一致） |
+| **纯解释器 `lyi_vm` `lcg_10k`**（0% JIT，零 `unsafe`） | **717.5 µs** · 237.0 MIPS *(范围 237–300)* | **4,775.5 MIPS** | **20.15×**（按 `lyi_vm` 精确回报指令数计） |
+| **常驻 Byte-Class AC DFA**（`lyi_stdlib`，3,200 × 2 KB，零拷贝） | **3.50 µs** · 285.9k RPS | **6.46M RPS** | **22.61×**（预编译常驻 DFA，严防 ReDoS） |
+| **`qi_std.pattern.ac_first`**（沙箱端到端，3,200 × 2 KB） | **75.77 µs** · 13.2k RPS | **0.30M RPS** | **22.83×**（含每次调用 80 KB 规则串跨沙箱拷贝） |
+
+#### Part B：CLI 端到端全墙钟（含操作系统进程启动、磁盘读取与 JSONL 解析）
+
+| CLI 端到端命令（`scripts/bench/run-all.ps1` Part B） | 实测结果 | 口径说明 |
+| --- | --- | --- |
+| **`qi bench`**（`lcg_10k`，500 次迭代 + 20 预热） | **P50 `13 µs` / P95 `14 µs`**（`70,958 RPS`） | `170,010` 条精确指令/轮 |
+| **`qi replay`** 10,010 条 6 大域 AI 安全总策略包（`--artifact --jobs auto`） | **`72.9 ms`（`137,400 RPS`）** | `10,010/10,010` 全部匹配，0 误差，含冷启与 JSONL 解析 |
+| **`qi replay`** 10,000 条轻量字符串护栏（`--artifact --jobs auto`） | **`16.8 ms`（`595,362 RPS`）** | `10,000/10,000` 全部匹配，0 误差 |
+| **纯 Jin 零 Rust VM**（`native_bootstrap/out/qi-native.exe bench-lybc`） | **`201.3 MIPS`**（`844.6 µs/轮`） | 仅依赖 `kernel32.dll`+`shell32.dll`，`arena_drift_bytes=0`，`live_handles=0` |
+
+> 补充历史专项数据（v1.6.0）：`24B Decimal` POD JIT 66 ns (1T) / 147M RPS (32T)、`200B→72B` `[Float;8]+[Int;16]` Top-K POD JIT 248 ns (1T) / 44.9M RPS (32T)、Node N-API / Python `ctypes` POD 3.00 / 3.70 µs、`qi_wasm.wasm`（2.26 MiB）编译 1.98 ms / 小策略 40 µs。
 
 ### v1.5.0 不设核数上限多核并发扩展、语言表达力升级与纯 VM 对象热路径实测（Windows x64 Release，AMD Ryzen 9 9955HX 16C/32T）
 
@@ -292,11 +307,11 @@ cargo build --release -j 2 -p qi_cli -p qi_runtime_capi -p qi_runtime_jni -p qi_
 .\scripts\verify-enterprise-suite.ps1 -Offline
 
 # 打包并执行零环境裸机包验证
-python scripts\stage-release-archive.py --version 1.6.0 --target windows-x64 --package-sdks --verify-wheel
-python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.6.0-windows-x64.zip --target windows-x64
+python scripts\stage-release-archive.py --version 1.6.1 --target windows-x64 --package-sdks --verify-wheel
+python scripts\verify-zero-env-package.py --archive target\release-bundle\qi-enterprise-1.6.1-windows-x64.zip --target windows-x64
 python scripts\verify-no-regression.py --qi-bin target\release\qi.exe --with-release-perf
 ```
 
 ### 工作区目录与关键文档
 - **核心 Crate**：`crates/qi_frontend`（前端）· `crates/qi_jit`（x86-64 & AArch64 原生 CPU JIT + 宿主跳板 + 16 MiB 有界 LRU 缓存）· `crates/qi_cli`（CLI/LSP/DAP/Hub/Playground/MCP）· `crates/qi_host_sdk`（嵌入式治理 SDK）· `crates/qi_wasm`（浏览器 WASM 沙箱）· `crates/qi_runtime_{capi,jni,napi}`（多语言原生桥接）· `crates/qi_app_runner`（受限本地 I/O）· `crates/qi_inspection_{core,desktop,android,apple}`（跨端巡检业务与 SQLite 安全存储）
-- **使用文档**：[3 分钟上手指南](docs/QUICKSTART.md) · [语言参考](docs/language-reference/REFERENCE.md) · [标准库 `qi_std`](libraries/qi_std/README.md) · [工具链指南](docs/language-toolchain/README.md) · [宿主 SDK 文档](docs/host-sdk/README.md) · [官方策略包](policies/README.md) · [AI 框架集成](examples/integrations/README.md) · [开源协议 MIT](LICENSE)
+- **使用文档**：[3 分钟上手指南](docs/QUICKSTART.md) · [语言参考](docs/language-reference/REFERENCE.md) · [仓库与文档索引](docs/REPO_INDEX.md) · [交付包索引](dist/README.md) · [可复现压测套件](scripts/bench/README.md) · [标准库 `qi_std`](libraries/qi_std/README.md) · [工具链指南](docs/language-toolchain/README.md) · [宿主 SDK 文档](docs/host-sdk/README.md) · [官方策略包](policies/README.md) · [AI 框架集成](examples/integrations/README.md) · [开源协议 MIT](LICENSE)

@@ -1,17 +1,28 @@
-# Qi 语言参考
+# Qi 语言参考（v1.6.1）
 
-## 程序与类型
+> 本文档与当前 `qi 1.6.1`（共享字节码 `v16`，支持读取 `v10–v16` 制品）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
 
-普通程序入口为 `fun main() { ... }`，参数为空且返回 Unit。顶层提供函数、struct 和 enum 声明。语句通过换行分隔。块末的 `}` 可结束最后一条语句，注释从 `//` 延续至行尾。
+## 1. 程序结构、词法与基本类型
 
-```text
-struct Point { x: Int
-    y: Int }
-enum Event { Idle
-    Moved(Point) }
-fun twice(value: Int) -> Int { return value * 2 }
+普通程序入口为 `fun main() { ... }`，参数为空且返回 `Unit`。顶层支持 `fun`、`struct`、`enum`、`interface`、`impl` 声明。**语句通过换行分隔，不使用分号 `;`**（块末 `}` 可直接结束最后一条语句）；单行注释从 `//` 延续至行尾，`///` 为文档注释（LSP Hover/补全自动提取）。
+
+```qi
+struct Point {
+    x: Int
+    y: Int
+}
+
+enum Event {
+    Idle
+    Moved(Point)
+}
+
+fun twice(value: Int) -> Int {
+    return value * 2
+}
+
 fun main() {
-    let point = Point(x: twice(2), y: 3)
+    let point: Point = Point(x: twice(2), y: 3)
     match Event::Moved(point) {
         Event::Idle => {}
         Event::Moved(position) => { println(position.x) }
@@ -19,105 +30,188 @@ fun main() {
 }
 ```
 
-| 类型 | 值与操作 |
+| 类型 | 语义与保证 |
 | --- | --- |
-| Int | 有符号受检 i64，整数溢出、除零和越界有运行错误 |
-| Float | finite f64，支持小数和指数，Int 转换显式执行 |
-| Bool | true/false，支持 !、&&、|| |
-| String | 不可变 UTF-8，字符访问按 Unicode scalar |
-| struct/enum | 名义类型，字段与 payload 类型固定 |
-| List<T> | 不可变序列，元素可为 Int、Float、Bool、String、名义聚合或函数签名 |
-| Map<K,V> | 不可变映射，通过类型化 Map 操作建立与更新 |
-| fun(Int) -> Int | 可返回、传参并放入聚合的函数值，按完整签名匹配 |
-| Unit | 无值函数结果，用于函数返回位置 |
+| `Int` | 有符号受检 64 位整数（`i64`）；加减乘除、取模、位移越界均触发确定性受检运行错误 |
+| `Float` | 有限 `f64`（禁止 `NaN` 与 `Infinity`）；支持小数与科学计数法；与 `Int` 转换必须显式调用 |
+| `Bool` | `true` / `false`，支持 `!`、`&&`、`||`（短路求值） |
+| `String` | 不可变 UTF-8 文本，字符索引按 Unicode scalar 计 |
+| `struct` / `enum` | 名义代数数据类型；支持泛型参数、`@repr(c)` POD 布局与 `impl` 方法 |
+| `interface` | 零 `unsafe` 运行时多态接口（支持自动协变装箱与显式 `Iface::from(v)`） |
+| `[T; N]` | 定长标量数组（`Int` / `Float` / `Bool`），可用于 `@repr(c)` POD 结构体成员 |
+| `List<T>` | 不可变分块持久化序列（32 元素 chunk 结构共享） |
+| `Map<K, V>` | 不可变键值映射（确定性插入顺序；原语键首次探查零分配、复用自动懒建 `HashMap` O(1) 索引） |
+| `Option<T>` / `Result<T, E>` | 预置通用可空/错误枚举，配合后缀 `?` 传播错误 |
+| `fun(Int) -> Int` | 一等函数值与按值捕获闭包，按完整签名结构匹配 |
+| `Unit` | 无值返回类型 |
 
-函数参数需要类型标注。返回类型可标注或推断，递归函数需要显式返回类型。`let` 的类型由初值固定，随后可通过 `=`、`+=`、`-=`、`*=`、`/=`、`%=`、`&=`、`|=`、`^=`、`<<=`、`>>=` 对已有局部绑定重赋同类型新值（参数、match 绑定及闭包捕获只读）。结构字段通过构造新值或结构体展开更新语法 `User(role: "admin", ..base)`（或纯拷贝 `User(..base)`，基础表达式按源码顺序精确求值一次）生成不可变新值。聚合值的拥有关系必须无环，函数签名可引用包含该函数字段的名义类型。直接 List<List<T>> 仍受共享 schema 约束。
+### 绑定、可变重赋与类型标注
 
-## 表达式与控制流
+- 函数参数必须显式标注类型；返回类型可标注或推断（递归函数需显式标注）。
+- `let` 支持类型推断（`let x = 1`）与可选显式类型标注（`let x: Int = 1`、`let r: Rule = MyRule()`，标注接口类型时支持自动装箱）。
+- 已有 `let` 局部绑定类型固定，可用 `=`、`+=`、`-=`、`*=`、`/=`、`%=`、`&=`、`|=`、`^=`、`<<=`、`>>=` 重新赋值同类型新值（参数、`match` 绑定和闭包捕获为只读）。
+- 结构体不可变更新语法：`User(role: "admin", ..base)` 或纯拷贝 `User(..base)`（基础表达式按源码顺序精确求值一次）。
 
-优先级从高到低为一元 `-`/`!`/`~`，乘除与取模（`*` `/` `%`），加减（`+` `-`），位移（`<<` `>>`，受检移位范围 `0..64`），按位与（`&`），按位异或（`^`），按位或（`|`），比较（`< <= > >= == !=`），`&&`，`||`。同类型 Int 或 Float 可做数值比较和加减乘除，Int 额外支持受检取模 `%`（除零与 `i64::MIN % -1` 产生确定性受检运行错误）与受检 64 位位运算（`&`/`|`/`^`/`<<`/`>>`/`~`，移位越界 `<0` 或 `>=64` 产生受检运行错误），String 的 `+` 连接文本，String/Bool 支持相等与不等。密码学预置原语 `crypto_sha256(String) -> String`、`crypto_hmac_sha256(String, String) -> String`、`crypto_constant_time_eq(String, String) -> Bool` 在共享字节码 v14 下由受检 VM 直接执行并按每 64 字节块计费与响应取消/超时。
+## 2. 表达式、运算符与控制流
 
-`&&` 与 `||` 短路，执行到的操作数求值一次。跳过的分支仍需通过类型检查。同一名义类型的 struct/enum 递归比较内容，List 按长度与顺序比较，Map 按键值关联比较。不同名义类型不能比较。
+运算符优先级从高到低：
+1. 一元 `-` / `!` / `~`、后缀 `?`、方法调用 `.m(...)`、下标 `xs[i]`
+2. `*` `/` `%`（受检整数取模，除零与 `i64::MIN % -1` 触发确定性错误）
+3. `+` `-`（`String + String` 为连接）
+4. `<<` `>>`（受检 64 位位移，移位量 `< 0` 或 `>= 64` 触发错误）
+5. `&` → `^` → `|`（受检 64 位按位运算）
+6. `< <= > >= == !=`
+7. `&&` → `||`（短路求值）
 
-```text
-fun positive(value: Int) -> Bool {
-    return value != 0 && 10 / value > 0
-}
-fun main() {
-    let total = 0
-    for index in 0..4 { total = total + index }
-    while total > 0 {
-        total = total - 1
-        if total == 2 { continue }
-        if total == 1 { break }
+内置零 `unsafe` 密码学原语（共享字节码 `v14+`，按 64 字节块计费并响应取消/超时）：
+- `crypto_sha256(String) -> String`
+- `crypto_hmac_sha256(String, String) -> String`
+- `crypto_constant_time_eq(String, String) -> Bool`
+
+### 循环与模式匹配
+
+- `while cond { ... }`、`break`、`continue`。
+- `for` 支持四种集合/范围：
+  - 左闭右开整数范围：`for i in 0..n { ... }`
+  - `List<T>` 元素遍历：`for item in items { ... }`
+  - `Map<K, V>` 键遍历（按确定性插入顺序）：`for k in scores { ... }`
+  - 定长数组 `[T; N]` 遍历：`for v in arr { ... }`
+- `if` / `if let` 与 `match` 既可作语句也可作**求值表达式**（`let x = if cond { a } else { b }`、`return match ...` 等）：
+  - `if` 表达式必须包含 `else` 分支。
+  - `match` 块尾表达式以换行分隔（**无分号**）：
+    ```qi
+    let doubled = match code {
+        200 | 201 => {
+            let v = code
+            v * 2
+        }
+        c if c >= 400 => 0
+        _ => -1
     }
-    assert(!positive(0))
+    ```
+  - 支持枚举变体与 `Int`（含负数）/ `String` / `Bool` 字面量穷尽匹配、多模式 `|` 与短路条件守卫 `Pat if cond =>`。
+  - `if let Pattern = expr { ... } [else { ... }]` 为枚举解构语法糖。
+  - 后缀 `?` 支持 `Option<T>` / `Result<T, E>` / `OptionInt` / `ResultInt` 早退传播。
+
+## 3. 文本、数值与内置方法语法糖
+
+- 字符串支持转义 `\"`、`\\`、`\n`、`\r`、`\t`、`\uXXXX`（含 UTF-16 surrogate 对）与 `\u{H...}`，支持原始字符串 `r"..."` / `r#"..."#` 与插值字符串 `f"hello {name}, n={x + 1}"`（`{{` / `}}` 转义花括号）。
+- 整数字面量支持十进制、十六进制（`0xFF_00`）、二进制（`0b1010_0101`）、八进制（`0o755`）及下划线分隔符（`1_000_000`）。
+
+### 内置类型常用方法（零额外依赖，支持链式调用）
+
+| 接收者类型 | 内置方法 | 等价语义 |
+| --- | --- | --- |
+| `String` | `.len()` / `.is_empty()` | Unicode scalar 长度 / 判空 |
+| `String` | `.upper()` (`.to_upper()`) / `.lower()` (`.to_lower()`) / `.trim()` | ASCII 大小写转换与首尾空白裁剪 |
+| `String` | `.contains(sub)` / `.starts_with(pre)` / `.ends_with(suf)` / `.equals(other)` | 确定性子串与相等判断 |
+| `String` | `.index_of(sub [, from])` / `.char_at(i)` / `.slice(start, end)` | 按 scalar 索引定位与切片 |
+| `List<T>` | `.len()` / `.is_empty()` / `.get(i)` | 长度 / 判空 / 下标读取（亦支持 `xs[i]`） |
+| `List<T>` | `.push(v)` (`.append(v)`) / `.set(i, v)` / `.remove(i)` | 返回不可变新列表（尾部 `push` 仅复制 32 元素末块） |
+| `Map<K, V>` | `.len()` / `.is_empty()` / `.contains(k)` / `.get(k, fallback)` | 长度 / 判空 / 查键 / 带默认值取值 |
+| `Map<K, V>` | `.put(k, v)` / `.remove(k)` / `.keys()` / `.values()` | 返回不可变新映射 / 确定性顺序键列表与值列表 |
+
+函数式形式（`string_length`、`list_append`、`map_get`、`map_keys` 等）全部继续兼容。
+
+### `List<T>` 与 `Map<K, V>` 真实复杂度
+
+- **`List<T>`**：`lyi_vm` 采用 **32 元素分块持久化结构（`PersistentList`，`Arc<Vec>` 结构共享）**。`get` / `len` 为 O(1)；尾部 `push`/`append` 仅复制最后一个至多 32 元素的尾块，摊还接近 O(1)；`set` 仅复制目标块（32 元素）+ 块指针目录；`remove` 仅重排受影响后缀块。
+- **`Map<K, V>`**：底层以确定性插入顺序保存条目；对原语键（`Int` / 有限 `Float` / `Bool` / `String`）首次单次探查走零分配快速扫描，复用查询自动懒构建 `OnceLock<Box<HashMap<PrimitiveKey, usize>>>`，后续 `contains` / `get` 均为 **O(1)**；复合结构键走确定性深相等比较。
+
+## 4. `impl` 方法与 `interface` 运行时多态
+
+```qi
+interface Guard {
+    fun inspect(self, text: String) -> Int
+}
+
+struct SqlGuard {
+    strict: Bool
+}
+
+impl SqlGuard {
+    fun is_strict(self) -> Bool {
+        return self.strict
+    }
+}
+
+impl Guard for SqlGuard {
+    fun inspect(self, text: String) -> Int {
+        if text.upper().contains("DROP TABLE") {
+            return -201
+        }
+        return 0
+    }
+}
+
+fun run_all(guards: List<Guard>, payload: String) -> Int {
+    for g in guards {
+        let rc: Int = g.inspect(payload)
+        if rc != 0 {
+            return rc
+        }
+    }
+    return 0
 }
 ```
 
-`for` 同时支持左闭右开整数范围（`for i in 0..n`）与直接遍历 `List<T>` 元素（`for item in items`）。范围循环起点求值一次、终点逐轮求值；集合循环先对列表表达式求值一次，再按序绑定元素且与 `break`/`continue` 兼容。`if`/`while` 条件必须为 `Bool`。`if` / `if let` 与 `match` 既可作为语句也可作为**求值表达式**（`let x = if cond { a } else { b }`、`let y = match ...`、`return if ...`、`return match ...` 或函数实参/结构体字段中；`if` 表达式必须包含 `else` 分支，`match` 支持单行 `Pat => expr`、块尾表达式 `{ let v = ...; v * 2 }` 与可选逗号），同时支持 `enum` 变体与 **`Int`（含负数）/ `String` / `Bool` 标量字面量**穷尽匹配、多模式合并（`200 | 201 =>`、`Enum::A | Enum::B =>`，无绑定变量）与短路 `Bool` 条件守卫（`Pat if cond =>`，带守卫分支不计入穷尽覆盖，`Int`/`String` 仍需末尾 `_`，`Bool` 需覆盖 `true` 与 `false` 或 `_`）。`if let Pattern = expr { ... } [else { ... } | else if ...]` 为枚举解构语法糖（同样支持 `|` 多模式），在前端直接降级为 `match`。
+- 静态固有方法与唯一匹配的接口实现方法直接静态派发（零闭包开销）。
+- 异构 `List<Guard>`、接口参数、接口返回值及带接口标注的 `let g: Guard = SqlGuard(strict: true)` 支持自动协变装箱；也可显式调用 `Guard::from(value)` 装箱。
+- 冲突方法名触发 `QI4705`，缺失实现/签名不符触发 `QI4701–QI4704`。
 
-## 文本与数值
+## 5. `@repr(c)` POD 结构体与零 JSON 跨语言互操作
 
-字符串转义支持 `\"`、`\\`、`\n`、`\r`、`\t`、`\uXXXX` 和 `\u{H...}`。四位 Unicode 转义支持成对 UTF-16 surrogate，孤立 surrogate、空转义和超过 U+10FFFF 的码值被拒绝。此外支持原始字符串字面量 `r"..."` / `r#"..."#`（反斜杠与内嵌引号按字面保留，适合正则表达式）以及格式化插值字符串 `f"hello {name}, n={x + 1}"`（显式支持 `String`/`Int`/`Float`/`Bool`，使用 `{{` 与 `}}` 转义字面花括号，不影响普通 `"..."` 中 `${...}` 文本）。标识符使用 ASCII 字母、数字和下划线，并以字母或下划线开头。
+声明 `@repr(c)` 或 `@repr(c, size = N)` 固定 C99 布局结构体，可通过 `qi_runtime_invoke_pod` / `qi_runtime_registry_invoke_pod` 走无装箱 POD 原生 x86-64 JIT 热路径（零 JSON、零堆分配）：
 
-`string_length` 返回 scalar 数量，`string_char_at` 返回 scalar 整数码值，`string_from_char` 建立单字符文本。`string_with_char_at` 返回替换后的文本。`string_contains` 与 `string_equals` 使用原始内容比较。字符串操作保持原始 Unicode 序列。
+```qi
+import qi_std.decimal as dec
 
-Int 文本转换使用 `int_to_string` 和返回 ResultInt 的 `int_from_string`。整数字面量支持十进制、十六进制（`0xFF_00`）、二进制（`0b1010_0101`）、八进制（`0o755`）及下划线分隔符（`1_000_000`）。固定 OptionInt/ResultInt 预置函数继续可用。通用业务错误可使用自己的 enum 和 match 表达。
-
-Float 示例为 `1.25`、`3.141_592`、`1e3`、`1.25e-2`。小数点两侧需要数字，`1..3` 保持整数范围。转换函数为 `float_from_string`、`float_to_string`、`int_to_float`、`float_to_int`。NaN、infinity、非有限运算结果、除零及非法转换有明确错误。正负零数值相等。
-
-## 模块、本地包与泛型
-
-```text
-module geometry.model
-struct Box<T> { value: T }
-fun identity<T>(value: T) -> T { return value }
-```
-
-另一个文件可写 `import geometry.model as model`，再调用 `model.identity<Int>(1)` 或构造 `model.Box<Int>(value: 1)`。无 as 时别名为模块最后一段。类型标注与枚举模式也支持限定名及泛型实参。
-
-src 子目录按路径形成模块，依赖包在模块名之前加本地依赖别名。无 module 的旧 src 直属文件保留平铺调用。顶层 `fun`/`struct`/`enum` 支持可选可见性修饰符 `pub`（默认公开）与 `priv`（模块内私有，跨模块引用返回 `QI4306` 且在 LSP 补全中自动隐藏）。一个逻辑模块对应一个源码文件，公开声明对导入者可见。顶层声明预收集支持循环 import，依赖中的 main 无法替代根入口。
-
-泛型函数、struct 和 enum 通过 AST 单态化生成闭合类型。字面量、已知局部类型及显式普通函数返回签名可辅助推断函数类型实参，推断不足时使用显式类型实参。名义类型应用显式传参。每次编译限制为 4096 个具体实例、32 层同时展开及 1,000,000 次展开访问。递归实例膨胀返回 QI4403。
-
-本地包声明及版本行为见 qi_std。当前支持 path 依赖与构建身份核对，版本字段提供包描述，加载器尚不执行语义版本约束。[qi_std 接口](../../libraries/qi_std/README.md)
-
-## List、Map 与闭包
-
-```text
-fun main() {
-    let numbers = [3, 5, 8]
-    assert(list_length(numbers) == 3)
-    assert(numbers[0] == 3)
-    let scores = Map { "Qi": 3, "Std": 5 }
-    assert(map_get(scores, "Qi", -1) == 3)
-    let total = 0
-    total += numbers[1]
-    assert(total == 5)
-    let base = 4
-    let add = fun(value: Int) -> Int { return base + value }
-    base = 100
-    assert(add(2) == 6)
+@repr(c, size = 80)
+struct ParticleState {
+    id: Int
+    score: Float
+    active: Bool
+    trust: dec.Decimal
+    top_scores: [Float; 4]
 }
 ```
 
-List 支持非空字面量 `[a, b, c]`（支持多行与末尾逗号）、空构造 `List<T>()`、下标读取 `xs[i]`（等价于 `list_get(xs, i)`）及 `list_length`/`list_get`/`list_append`/`list_set`/`list_remove`。set 和 remove 返回新的 List，索引越界产生受检运行时错误。Map 支持非空字面量 `Map { k1: v1, k2: v2 }`、空构造 `Map<K, V>()` 及 `map_new`/`map_length`/`map_contains`/`map_get`/`map_put`/`map_remove`。缺键的 get 返回 fallback，fallback 按普通参数求值。Map 键使用语言相等规则，已有键更新保留位置，原 Map 保持可用。
+- 允许成员类型：`Int`（8B）、`Float`（8B）、`Bool`（1B）、嵌套 `@repr(c)` 结构体、`qi_std.decimal.Decimal`（16B 固定布局）、以及定长标量数组 `[Int; N]` / `[Float; N]` / `[Bool; N]`。
+- 用 `qi bindgen FILE.qi --lang c|rust|jin|all` 一键生成带编译期尺寸/偏移静态断言的 C99 / Rust / Jin 零胶水绑定。
 
-当前 List append/set/remove 各需要 O(n) 元素句柄复制。Map put 通过一次 set 或 append 更新，命中的 remove 通过一次 remove 更新，单次更新为 O(n) 复制，连续插入 n 个不同键累计为 O(n²) 复制。Int、有限 Float、Bool 和 String 键采用有预算控制的原生顺序扫描，复合键采用 Qi 深相等扫描，查询均最多比较 n 个键。Map 相等最多进行 O(n²) 键比较。数据规模、元素比较成本与 profile 决定实际可用容量。
+## 6. 模块、泛型与标准库 / 官方外库
 
-同一 Int 键采样在原 CLI 的 100000 指令、1000 ms 配置下，10/100/1000 项均已完成，分别使用 499/4189/41089 条指令。完整源码、失败对照、SDK 独立配置和用量见实测记录。[Map 规模与预算实测](MAP_MEASUREMENTS.md)
+- `module a.b` 声明模块，`import a.b as b` 导入；顶层支持 `pub`（默认公开）与 `priv`（模块私有，`QI4306`）。
+- 泛型函数/结构体/枚举采用受限 AST 单态化（单次编译上限 4096 实例、32 层展开、1,000,000 次访问；递归膨胀报 `QI4403`）。
+- **内置标准库 `qi_std` 自动挂载**：无论单文件 `qi run file.qi`、`qi build file.qi` 还是 `qi.toml` 项目（如 `qi new demo --template guardrail`），只要未在 `[dependencies]` 显式覆盖本地 `qi_std`，工具链都会按需自动挂载内嵌 `qi_std` 模块：
+  - `qi_std.decimal`（银行级零浮点漂移定点数）
+  - `qi_std.json`（RFC 8259 严格防重复键走私 JSON 解析与查询）
+  - `qi_std.pattern`：**单正则**采用纯 Qi 线性时间 Thompson NFA（`O(n*m)` 免疫 ReDoS）；**多模式批量匹配** `compile_multi` / `ac_any` / `ac_first` / `ac_count` / `ac_all_ids` 调用受检 VM 内置零 `unsafe` **Byte-Class 压缩 DFA Aho-Corasick**（支持最多 8,192 条字面模式）
+  - `qi_std.bytes`（紧凑只读 `BytesView` 与字节缓冲）
+  - `qi_std.hash` / `qi_std.codec` / `qi_std.jwt`（SHA-256 / HMAC-SHA256 / Hex / Base64URL / RFC 7519 HS256 JWT）
+  - `qi_std.datetime` / `qi_std.net`（RFC 3339 时间窗口 / URL / IPv4 / CIDR / SSRF 防护）
+  - `qi_std.text` / `qi_std.list` / `qi_std.set`
+- **官方外库 `libraries/qi_ext/`**：领域专用可插拔外库（`code_lint`、`curriculum`、`guardrails`），与纯语言核心解耦。详见 [qi_std 接口](../../libraries/qi_std/README.md) 与 [仓库导航](../REPO_INDEX.md)。
 
-函数类型写作 `fun(Int) -> Int`，省略返回部分的 `fun(Int)` 等价于 `fun(Int) -> Unit`。闭包在创建时按值保存捕获，参数类型显式标注，返回类型可推断。函数值可返回、传参、保存到 struct/enum/List/Map，同类型的局部绑定可重赋。被调用表达式先求值一次，随后按源码从左到右求值参数。函数值的相等比较产生 QI4201，跨 Program 使用产生受检错误。完整示例见函数值文档。[函数值与闭包](FUNCTION_VALUES.md)
+## 7. Application 宿主服务
 
-## Application 宿主服务
+Application 配置文件使用 `app_main(List<String>) -> AppResult`，显式声明外部文件读取、输出预检与可选时间/JSON/HTTP/DB 宿主服务，所有调用共享同一 `CancellationToken` 与绝对 `deadline`。详见 [宿主扩展契约](../host-sdk/APPLICATION_EXTENSIONS.md)。
 
-Application 使用 `app_main(List<String>) -> AppResult`，通过结果返回 stdout、stderr、exit_code 和输出计划。文件读取与输出预检使用显式能力。新时间、JSON、HTTP、数据库操作由配置后的宿主服务提供，参数、授权和计量遵循共享契约。
+## 8. CLI 运行模式、预算规则与完整工具链
 
-`sys_now_millis`、`sys_json_get`、`sys_http_get` 和 `sys_db_query` 返回可 match 的 Sys 结果。引用新操作或对应类型时追加完整新服务 prelude，旧 Application 源码保留原六个预置声明与顺序。普通 Typed 的 main 与指定函数调用使用独立入口。[宿主扩展契约](../host-sdk/APPLICATION_EXTENSIONS.md)
+### `qi run` 与 `qi build` 统一规则
 
-## 运行与工具
+- **默认 `qi run [FILE.qi]`**：
+  - 统一默认安全熔断上限：**`50,000,000` 条指令**、**`10,000 ms` 墙钟超时**（新旧字节码 `v10–v16` 行为一致，不存在“用位运算或结构体突然降为 10 万指令”的断崖；纯 `while true {}` 亦会自动熔断而不挂死）。
+  - 含 `read_line()` 的交互式终端程序在未指定限制标志时保留实时 `stdin` 读取。
+  - 可直接通过 `--max-instructions N` 与 `--timeout-ms M` 调整任意上限。
+- **严格沙箱 `qi run [FILE.qi] --bounded [--metrics] [--max-instructions N] [--timeout-ms M]`**：
+  - 严格默认限额：**`100,000` 条指令**、**`1,000 ms` 超时**、`65,536` UTF-8 字节 stdout/单字符串上限，禁止 `read_line()`（返回 `LYI5024`）。
+- **`qi build [FILE.qi] [--out FILE]`**：同时支持 `qi.toml` 项目与独立单文件 `.qi`（自动挂载 `qi_std`）编译出 `.lybc` 制品与 `.qi.json` 身份清单。
+- **`qi build --native [FILE.qi] --out FILE.qiaot`**：导出 SHA-256 封签的原生机器码 AOT 制品（`qi run-native` 直接运行）。
 
-当前 CLI 提供 `new`、`check`、`run`（含 `--bounded`、`--metrics`、`--profile [--json]`）、`eval`、`repl`、`bench`、`playground`、`build`、`run-artifact`、`test`（含 `--filter`、`--metrics`、`--json`）、`replay`、`cartridge`、`hub`、`fmt`、`pack`、`debug`、`explain`、`editor`、`lsp`（含 `///` 文档注释 Hover 与补全）和 `dap`。`check --json` 提供结构化诊断，源位置使用 UTF-8 字节偏移及可得行列。
+### 全套内置子命令
 
-运行资源限制采用协作检查。compile、lower、prepare、input、run、output 各阶段的覆盖范围和用量应分别记录。普通 Typed 启动编译尚无硬抢占保证。源码模块与泛型 helper 继续使用既有共享 IR，Float 与新服务使用共享 v12 契约，旧制品由对应版本兼容路径处理。
+`new`（含 `--template crm|cmdb|guardrail`）、`check [--json]`、`run`（含 `--bounded`/`--metrics`/`--profile`/`--trace`/`--max-instructions`/`--timeout-ms`）、`eval`、`repl`、`playground`、`build [--native]`、`run-artifact`、`run-native`、`bindgen`、`audit`、`test [--coverage] [--jobs]`、`fuzz [--jobs]`、`replay [--jobs]`、`bench`、`cartridge`（`keygen|sign|verify`）、`hub serve`、`fmt`、`fix`、`spec --ai`、`mcp`（stdio JSON-RPC 2.0 7 工具）、`lsp`、`dap`、`deps`、`release`、`self-update`、`pack`、`debug`、`explain`、`editor`。
+
+资源限制采用协作检查，失败时不泄露部分输出（`stdout` 保持完整原子性）。

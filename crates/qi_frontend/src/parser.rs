@@ -1068,12 +1068,19 @@ impl<'t> Parser<'t, '_> {
             Some(TokenKind::KwLet) => {
                 let start = self.next().unwrap().span;
                 let (name, name_span) = self.expect_ident("binding name")?;
+                let ty = if matches!(self.peek_kind(), Some(TokenKind::Colon)) {
+                    self.pos += 1;
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
                 self.expect(TokenKind::Eq, "`=` in `let`")?;
                 let value = self.parse_expr()?;
                 let span = start.cover(value.span).unwrap_or(start);
                 Ok(Stmt::Let {
                     name,
                     name_span,
+                    ty,
                     span,
                     value,
                 })

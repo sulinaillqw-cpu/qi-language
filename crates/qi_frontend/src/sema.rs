@@ -661,10 +661,11 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             Stmt::Let {
                 name,
                 name_span,
+                ty,
                 span,
                 value,
             } => {
-                let typed_value = self.type_expr(context, value)?;
+                let mut typed_value = self.type_expr(context, value)?;
                 if typed_value.ty == Type::Unit {
                     return Err(SemanticError {
                         code: "QI4102",
@@ -673,6 +674,28 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                                 .into(),
                         span: value.span,
                     });
+                }
+                if let Some(ann) = ty {
+                    let expected = resolve_type(ann, self.schema.as_ref(), &self.type_names)?;
+                    if expected == Type::Unit {
+                        return Err(SemanticError {
+                            code: "QI4102",
+                            message: "`let` bindings cannot have type Unit".into(),
+                            span: value.span,
+                        });
+                    }
+                    typed_value = self.coerce_to_expected(typed_value, &expected, value.span)?;
+                    if typed_value.ty != expected {
+                        return Err(SemanticError {
+                            code: "QI4102",
+                            message: format!(
+                                "`let` binding `{name}` declared as {}, found {}",
+                                expected.name(),
+                                typed_value.ty.name()
+                            ),
+                            span: value.span,
+                        });
+                    }
                 }
                 if is_reserved_name(name) {
                     return Err(SemanticError {
@@ -2257,30 +2280,56 @@ impl<'u, 'o> Analyzer<'u, 'o> {
     ) -> Result<Vec<TypedStmt>, SemanticError> {
         self.observe()?;
         let typed_iter = self.type_expr(context, iterable)?;
-        let fixed_arr_info = if let Type::Named(struct_id) = &typed_iter.ty {
+        let mut fixed_arr_info = None;
+        let mut map_iter_info = None;
+        if let Type::Named(struct_id) = &typed_iter.ty {
             let schema = self.schema.as_ref().unwrap();
             let decl = schema.declaration(struct_id).unwrap();
-            crate::decode_fixed_array_struct_name(&decl.name).map(|(elem_name, arr_len)| {
+            if let Some((elem_name, arr_len)) = crate::decode_fixed_array_struct_name(&decl.name) {
                 let elem_ty = match elem_name {
                     "Int" => Type::Int,
                     "Float" => Type::Float,
                     "Bool" => Type::Bool,
                     _ => unreachable!(),
                 };
-                (struct_id.clone(), elem_ty, arr_len)
-            })
-        } else {
-            None
-        };
+                fixed_arr_info = Some((struct_id.clone(), elem_ty, arr_len));
+            } else if decl.name.starts_with("_qi_generic_type_map_") {
+                if let RawDeclKind::Struct(fields) = &decl.kind {
+                    if let Some(entries_field) = fields.first() {
+                        if let Type::List(entries_list_id) = member_type(entries_field.ty, schema) {
+                            if let Ok(RawListElement::Named(entry_raw_id)) =
+                                schema.list_element(&entries_list_id)
+                            {
+                                if let Some(entry_struct_id) = schema.type_id(entry_raw_id) {
+                                    if let Ok(entry_decl) = schema.declaration(&entry_struct_id) {
+                                        if let RawDeclKind::Struct(entry_fields) = &entry_decl.kind
+                                        {
+                                            if let Some(key_field) = entry_fields.first() {
+                                                let key_ty = member_type(key_field.ty, schema);
+                                                map_iter_info = Some((
+                                                    entries_list_id,
+                                                    entry_struct_id,
+                                                    key_ty,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let list_id_opt = match &typed_iter.ty {
             Type::List(list_id) => Some(list_id.clone()),
             _ => None,
         };
-        if list_id_opt.is_none() && fixed_arr_info.is_none() {
+        if list_id_opt.is_none() && fixed_arr_info.is_none() && map_iter_info.is_none() {
             return Err(SemanticError {
                 code: "QI4102",
                 message: format!(
-                    "`for ... in` collection must be a List or fixed-size array, found {}",
+                    "`for ... in` collection must be a List, Map, or fixed-size array, found {}",
                     typed_iter.ty.name()
                 ),
                 span: iterable.span,
@@ -2307,6 +2356,8 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         let elem_ty = if let Some(ref list_id) = list_id_opt {
             let schema = self.schema.as_ref().unwrap();
             list_element_type(schema.list_element(list_id).unwrap(), schema)
+        } else if let Some((_, _, ref key_ty)) = map_iter_info {
+            key_ty.clone()
         } else {
             fixed_arr_info.as_ref().unwrap().1.clone()
         };
@@ -2372,6 +2423,47 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             (
                 TypedExpr::binary(span, BinaryOperator::LessThan, idx_ref, len_expr),
                 TypedStmt::let_binding(var_span, var_local, get_elem),
+            )
+        } else if let Some((entries_list_id, entry_struct_id, key_ty)) = map_iter_info {
+            let map_ref = TypedExpr::local(span, iter_local, typed_iter.ty.clone());
+            let entries_expr = TypedExpr {
+                span,
+                ty: Type::List(entries_list_id.clone()),
+                kind: TypedExprKind::FieldRead {
+                    value: Box::new(map_ref),
+                    field: 0,
+                    field_span: span,
+                },
+            };
+            let get_entry = TypedExpr {
+                span: var_span,
+                ty: Type::Named(entry_struct_id),
+                kind: TypedExprKind::ListGet {
+                    ty: entries_list_id.clone(),
+                    value: Box::new(entries_expr.clone()),
+                    index: Box::new(idx_ref.clone()),
+                },
+            };
+            let get_key = TypedExpr {
+                span: var_span,
+                ty: key_ty,
+                kind: TypedExprKind::FieldRead {
+                    value: Box::new(get_entry),
+                    field: 0,
+                    field_span: var_span,
+                },
+            };
+            let len_expr = TypedExpr {
+                span,
+                ty: Type::Int,
+                kind: TypedExprKind::ListLength {
+                    ty: entries_list_id,
+                    value: Box::new(entries_expr),
+                },
+            };
+            (
+                TypedExpr::binary(span, BinaryOperator::LessThan, idx_ref, len_expr),
+                TypedStmt::let_binding(var_span, var_local, get_key),
             )
         } else {
             let (struct_id, elem_ty, arr_len) = fixed_arr_info.unwrap();
@@ -5657,8 +5749,13 @@ fn collect_schema_mentions<'a>(
                 pending.extend(block.stmts.iter().rev().map(Visit::Statement));
             }
             Visit::Statement(statement) => match statement {
-                Stmt::Let { value, .. }
-                | Stmt::Assign { value, .. }
+                Stmt::Let { ty, value, .. } => {
+                    if let Some(ann) = ty {
+                        pending.push(Visit::Type(ann));
+                    }
+                    pending.push(Visit::Expression(value));
+                }
+                Stmt::Assign { value, .. }
                 | Stmt::Yield { value, .. }
                 | Stmt::Expr { expr: value, .. } => pending.push(Visit::Expression(value)),
                 Stmt::Return { value, .. } => {

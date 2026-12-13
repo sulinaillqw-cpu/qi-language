@@ -426,6 +426,31 @@ impl Analyzer<'_, '_> {
                     ));
                 }
             }
+            if typed_recv.ty == Type::String {
+                if let Some(result) = self.type_string_method(
+                    context,
+                    typed_recv.clone(),
+                    method_name,
+                    *field_span,
+                    args,
+                    span,
+                )? {
+                    return Ok(result);
+                }
+            }
+            if let Type::List(list_id) = typed_recv.ty.clone() {
+                if let Some(result) = self.type_list_method(
+                    context,
+                    typed_recv.clone(),
+                    list_id,
+                    method_name,
+                    *field_span,
+                    args,
+                    span,
+                )? {
+                    return Ok(result);
+                }
+            }
             return Err(semantic(
                 "QI4102",
                 format!(
@@ -437,6 +462,539 @@ impl Analyzer<'_, '_> {
         }
         let callee = self.type_expr(context, callee)?;
         self.type_indirect_call_typed(context, callee, args, span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn type_string_method(
+        &mut self,
+        context: &mut FnContext,
+        recv: TypedExpr,
+        method: &str,
+        _method_span: Span,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<TypedExpr>, SemanticError> {
+        let std_unary = |f: StdlibFunction, ret: Type| -> Result<Option<TypedExpr>, SemanticError> {
+            if !args.is_empty() {
+                return Err(semantic(
+                    "QI4006",
+                    format!(
+                        "method `{method}` on String takes 0 argument(s), found {}",
+                        args.len()
+                    ),
+                    span,
+                ));
+            }
+            Ok(Some(TypedExpr::call_with_type(
+                span,
+                ret,
+                CallTarget::Stdlib(f),
+                vec![recv.clone()],
+            )))
+        };
+        match method {
+            "len" => std_unary(StdlibFunction::StringLength, Type::Int),
+            "is_empty" => std_unary(StdlibFunction::StringIsEmpty, Type::Bool),
+            "upper" | "to_upper" | "to_upper_ascii" => {
+                std_unary(StdlibFunction::StringToUpperAscii, Type::String)
+            }
+            "lower" | "to_lower" | "to_lower_ascii" => {
+                std_unary(StdlibFunction::StringToLowerAscii, Type::String)
+            }
+            "trim" | "trim_ascii" => std_unary(StdlibFunction::StringTrimAscii, Type::String),
+            "contains" | "equals" | "starts_with" | "ends_with" => {
+                if args.len() != 1 {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `{method}` on String takes 1 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let before = context.pending_stmts.len();
+                let arg = self.type_expr(context, &args[0])?;
+                let mut prev = vec![recv];
+                if context.pending_stmts.len() > before {
+                    self.spill_earlier_exprs(context, before, &mut prev);
+                }
+                let recv = prev.pop().unwrap();
+                if arg.ty != Type::String {
+                    return Err(semantic(
+                        "QI4102",
+                        format!(
+                            "method `{method}` on String expects String argument, found {}",
+                            arg.ty.name()
+                        ),
+                        args[0].span,
+                    ));
+                }
+                match method {
+                    "contains" => Ok(Some(TypedExpr::call_with_type(
+                        span,
+                        Type::Bool,
+                        CallTarget::Stdlib(StdlibFunction::StringContains),
+                        vec![recv, arg],
+                    ))),
+                    "equals" => Ok(Some(TypedExpr::call_with_type(
+                        span,
+                        Type::Bool,
+                        CallTarget::Stdlib(StdlibFunction::StringEquals),
+                        vec![recv, arg],
+                    ))),
+                    "starts_with" => {
+                        let idx = TypedExpr::call_with_type(
+                            span,
+                            Type::Int,
+                            CallTarget::Stdlib(StdlibFunction::StringIndexOf),
+                            vec![recv, arg, TypedExpr::integer(span, 0)],
+                        );
+                        Ok(Some(TypedExpr::binary(
+                            span,
+                            BinaryOperator::Equal,
+                            idx,
+                            TypedExpr::integer(span, 0),
+                        )))
+                    }
+                    "ends_with" => {
+                        let s_id = LocalId::new(context.next_local);
+                        context.next_local += 1;
+                        context.locals.push(TypedLocal::new(
+                            s_id,
+                            format!("$qi$ew_s${}", s_id.raw()),
+                            span,
+                            Type::String,
+                        ));
+                        context.pending_stmts.push(TypedStmt::let_binding(span, s_id, recv));
+
+                        let t_id = LocalId::new(context.next_local);
+                        context.next_local += 1;
+                        context.locals.push(TypedLocal::new(
+                            t_id,
+                            format!("$qi$ew_t${}", t_id.raw()),
+                            span,
+                            Type::String,
+                        ));
+                        context.pending_stmts.push(TypedStmt::let_binding(span, t_id, arg));
+
+                        let sl_id = LocalId::new(context.next_local);
+                        context.next_local += 1;
+                        context.locals.push(TypedLocal::new(
+                            sl_id,
+                            format!("$qi$ew_sl${}", sl_id.raw()),
+                            span,
+                            Type::Int,
+                        ));
+                        context.pending_stmts.push(TypedStmt::let_binding(
+                            span,
+                            sl_id,
+                            TypedExpr::call_with_type(
+                                span,
+                                Type::Int,
+                                CallTarget::Stdlib(StdlibFunction::StringLength),
+                                vec![TypedExpr::local(span, s_id, Type::String)],
+                            ),
+                        ));
+
+                        let tl_id = LocalId::new(context.next_local);
+                        context.next_local += 1;
+                        context.locals.push(TypedLocal::new(
+                            tl_id,
+                            format!("$qi$ew_tl${}", tl_id.raw()),
+                            span,
+                            Type::Int,
+                        ));
+                        context.pending_stmts.push(TypedStmt::let_binding(
+                            span,
+                            tl_id,
+                            TypedExpr::call_with_type(
+                                span,
+                                Type::Int,
+                                CallTarget::Stdlib(StdlibFunction::StringLength),
+                                vec![TypedExpr::local(span, t_id, Type::String)],
+                            ),
+                        ));
+
+                        let sl = TypedExpr::local(span, sl_id, Type::Int);
+                        let tl = TypedExpr::local(span, tl_id, Type::Int);
+                        let ge = TypedExpr::binary(
+                            span,
+                            BinaryOperator::GreaterOrEqual,
+                            sl.clone(),
+                            tl.clone(),
+                        );
+                        let start = TypedExpr::binary(span, BinaryOperator::Subtract, sl.clone(), tl);
+                        let tail = TypedExpr::call_with_type(
+                            span,
+                            Type::String,
+                            CallTarget::Stdlib(StdlibFunction::StringSliceChars),
+                            vec![TypedExpr::local(span, s_id, Type::String), start, sl],
+                        );
+                        let eq = TypedExpr::call_with_type(
+                            span,
+                            Type::Bool,
+                            CallTarget::Stdlib(StdlibFunction::StringEquals),
+                            vec![tail, TypedExpr::local(span, t_id, Type::String)],
+                        );
+                        let res_id = LocalId::new(context.next_local);
+                        context.next_local += 1;
+                        context.locals.push(TypedLocal::new(
+                            res_id,
+                            format!("$qi$ew_r${}", res_id.raw()),
+                            span,
+                            Type::Bool,
+                        ));
+                        context.pending_stmts.push(TypedStmt::let_binding(
+                            span,
+                            res_id,
+                            TypedExpr::boolean(span, false),
+                        ));
+                        context.pending_stmts.push(TypedStmt::conditional(
+                            span,
+                            ge,
+                            TypedBlock::new(span, vec![TypedStmt::let_binding(span, res_id, eq)]),
+                            None,
+                        ));
+                        Ok(Some(TypedExpr::local(span, res_id, Type::Bool)))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "char_at" => {
+                if args.len() != 1 {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `char_at` on String takes 1 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let before = context.pending_stmts.len();
+                let idx = self.type_expr(context, &args[0])?;
+                let mut prev = vec![recv];
+                if context.pending_stmts.len() > before {
+                    self.spill_earlier_exprs(context, before, &mut prev);
+                }
+                let recv = prev.pop().unwrap();
+                if idx.ty != Type::Int {
+                    return Err(semantic(
+                        "QI4102",
+                        format!("method `char_at` expects Int index, found {}", idx.ty.name()),
+                        args[0].span,
+                    ));
+                }
+                Ok(Some(TypedExpr::call_with_type(
+                    span,
+                    Type::Int,
+                    CallTarget::Stdlib(StdlibFunction::StringCharAt),
+                    vec![recv, idx],
+                )))
+            }
+            "index_of" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `index_of` on String takes 1 or 2 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let mut evals = vec![recv];
+                let mut typed_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    let before = context.pending_stmts.len();
+                    let val = self.type_expr(context, arg)?;
+                    if context.pending_stmts.len() > before {
+                        self.spill_earlier_exprs(context, before, &mut evals);
+                        self.spill_earlier_exprs(context, before, &mut typed_args);
+                    }
+                    typed_args.push(val);
+                }
+                let recv = evals.pop().unwrap();
+                if typed_args[0].ty != Type::String {
+                    return Err(semantic(
+                        "QI4102",
+                        format!(
+                            "method `index_of` expects String needle, found {}",
+                            typed_args[0].ty.name()
+                        ),
+                        args[0].span,
+                    ));
+                }
+                let from = if typed_args.len() == 2 {
+                    if typed_args[1].ty != Type::Int {
+                        return Err(semantic(
+                            "QI4102",
+                            format!(
+                                "method `index_of` expects Int start index, found {}",
+                                typed_args[1].ty.name()
+                            ),
+                            args[1].span,
+                        ));
+                    }
+                    typed_args.pop().unwrap()
+                } else {
+                    TypedExpr::integer(span, 0)
+                };
+                let needle = typed_args.pop().unwrap();
+                Ok(Some(TypedExpr::call_with_type(
+                    span,
+                    Type::Int,
+                    CallTarget::Stdlib(StdlibFunction::StringIndexOf),
+                    vec![recv, needle, from],
+                )))
+            }
+            "slice" => {
+                if args.len() != 2 {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `slice` on String takes 2 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let mut evals = vec![recv];
+                let mut typed_args = Vec::with_capacity(2);
+                for arg in args {
+                    let before = context.pending_stmts.len();
+                    let val = self.type_expr(context, arg)?;
+                    if context.pending_stmts.len() > before {
+                        self.spill_earlier_exprs(context, before, &mut evals);
+                        self.spill_earlier_exprs(context, before, &mut typed_args);
+                    }
+                    typed_args.push(val);
+                }
+                let recv = evals.pop().unwrap();
+                if typed_args[0].ty != Type::Int || typed_args[1].ty != Type::Int {
+                    return Err(semantic(
+                        "QI4102",
+                        "method `slice` on String expects two Int indices",
+                        span,
+                    ));
+                }
+                let end = typed_args.pop().unwrap();
+                let start = typed_args.pop().unwrap();
+                Ok(Some(TypedExpr::call_with_type(
+                    span,
+                    Type::String,
+                    CallTarget::Stdlib(StdlibFunction::StringSliceChars),
+                    vec![recv, start, end],
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn type_list_method(
+        &mut self,
+        context: &mut FnContext,
+        recv: TypedExpr,
+        list_id: lyi_hir::schema::ListTypeId,
+        method: &str,
+        _method_span: Span,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<TypedExpr>, SemanticError> {
+        let elem_ty = {
+            let schema = self.schema.as_ref().unwrap();
+            list_element_type(schema.list_element(&list_id).unwrap(), schema)
+        };
+        match method {
+            "len" => {
+                if !args.is_empty() {
+                    return Err(semantic(
+                        "QI4006",
+                        format!("method `len` on List takes 0 argument(s), found {}", args.len()),
+                        span,
+                    ));
+                }
+                Ok(Some(TypedExpr {
+                    span,
+                    ty: Type::Int,
+                    kind: TypedExprKind::ListLength {
+                        ty: list_id,
+                        value: Box::new(recv),
+                    },
+                }))
+            }
+            "is_empty" => {
+                if !args.is_empty() {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `is_empty` on List takes 0 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let len = TypedExpr {
+                    span,
+                    ty: Type::Int,
+                    kind: TypedExprKind::ListLength {
+                        ty: list_id,
+                        value: Box::new(recv),
+                    },
+                };
+                Ok(Some(TypedExpr::binary(
+                    span,
+                    BinaryOperator::Equal,
+                    len,
+                    TypedExpr::integer(span, 0),
+                )))
+            }
+            "push" | "append" => {
+                if args.len() != 1 {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `{method}` on List takes 1 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let before = context.pending_stmts.len();
+                let item = self.type_expr(context, &args[0])?;
+                let mut prev = vec![recv];
+                if context.pending_stmts.len() > before {
+                    self.spill_earlier_exprs(context, before, &mut prev);
+                }
+                let recv = prev.pop().unwrap();
+                let item = self.coerce_to_expected(item, &elem_ty, args[0].span)?;
+                if item.ty != elem_ty {
+                    return Err(semantic(
+                        "QI4102",
+                        format!(
+                            "method `{method}` expects List element type {}, found {}",
+                            elem_ty.name(),
+                            item.ty.name()
+                        ),
+                        args[0].span,
+                    ));
+                }
+                Ok(Some(TypedExpr {
+                    span,
+                    ty: Type::List(list_id.clone()),
+                    kind: TypedExprKind::ListAppend {
+                        ty: list_id,
+                        value: Box::new(recv),
+                        item: Box::new(item),
+                    },
+                }))
+            }
+            "get" | "remove" => {
+                if args.len() != 1 {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `{method}` on List takes 1 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let before = context.pending_stmts.len();
+                let index = self.type_expr(context, &args[0])?;
+                let mut prev = vec![recv];
+                if context.pending_stmts.len() > before {
+                    self.spill_earlier_exprs(context, before, &mut prev);
+                }
+                let recv = prev.pop().unwrap();
+                if index.ty != Type::Int {
+                    return Err(semantic(
+                        "QI4102",
+                        format!(
+                            "method `{method}` expects Int index, found {}",
+                            index.ty.name()
+                        ),
+                        args[0].span,
+                    ));
+                }
+                if method == "get" {
+                    Ok(Some(TypedExpr {
+                        span,
+                        ty: elem_ty,
+                        kind: TypedExprKind::ListGet {
+                            ty: list_id,
+                            value: Box::new(recv),
+                            index: Box::new(index),
+                        },
+                    }))
+                } else {
+                    Ok(Some(TypedExpr {
+                        span,
+                        ty: Type::List(list_id.clone()),
+                        kind: TypedExprKind::ListRemove {
+                            ty: list_id,
+                            value: Box::new(recv),
+                            index: Box::new(index),
+                        },
+                    }))
+                }
+            }
+            "set" => {
+                if args.len() != 2 {
+                    return Err(semantic(
+                        "QI4006",
+                        format!("method `set` on List takes 2 argument(s), found {}", args.len()),
+                        span,
+                    ));
+                }
+                let mut evals = vec![recv];
+                let mut typed_args = Vec::with_capacity(2);
+                for arg in args {
+                    let before = context.pending_stmts.len();
+                    let val = self.type_expr(context, arg)?;
+                    if context.pending_stmts.len() > before {
+                        self.spill_earlier_exprs(context, before, &mut evals);
+                        self.spill_earlier_exprs(context, before, &mut typed_args);
+                    }
+                    typed_args.push(val);
+                }
+                let recv = evals.pop().unwrap();
+                let item = typed_args.pop().unwrap();
+                let index = typed_args.pop().unwrap();
+                if index.ty != Type::Int {
+                    return Err(semantic(
+                        "QI4102",
+                        format!("method `set` expects Int index, found {}", index.ty.name()),
+                        args[0].span,
+                    ));
+                }
+                let item = self.coerce_to_expected(item, &elem_ty, args[1].span)?;
+                if item.ty != elem_ty {
+                    return Err(semantic(
+                        "QI4102",
+                        format!(
+                            "method `set` expects List element type {}, found {}",
+                            elem_ty.name(),
+                            item.ty.name()
+                        ),
+                        args[1].span,
+                    ));
+                }
+                Ok(Some(TypedExpr {
+                    span,
+                    ty: Type::List(list_id.clone()),
+                    kind: TypedExprKind::ListSet {
+                        ty: list_id,
+                        value: Box::new(recv),
+                        index: Box::new(index),
+                        item: Box::new(item),
+                    },
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

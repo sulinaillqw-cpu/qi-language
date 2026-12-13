@@ -577,7 +577,12 @@ impl Resolver<'_> {
         let inherited = self.local_names.borrow().clone();
         for statement in &mut block.stmts {
             match statement {
-                Stmt::Let { name, value, .. } => {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
+                    if let Some(ty) = ty {
+                        self.ty(ty)?;
+                    }
                     self.expression(value, depth + 1)?;
                     self.local_names.borrow_mut().insert(name.clone());
                 }

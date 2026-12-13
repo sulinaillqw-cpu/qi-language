@@ -3,7 +3,8 @@
 *.exe
 
 # Packaged release archives & local binary artifacts (retained on disk, excluded from git)
-/dist/
+/dist/*
+!/dist/README.md
 verification/inspection-records/cloud-401/harness/dist/
 
 # Python caches
@@ -31,3 +32,6 @@ platforms/inspection-android/keystore.properties
 # Local agent harness metadata & private execution briefs
 /.codexfa/
 /EXECUTION_BRIEF.en.md
+
+# Compiled Pure-Jin + Pure-Qi bootstrap outputs (rebuilt cleanly via lyi.exe / qi-native.exe)
+/native_bootstrap/out/

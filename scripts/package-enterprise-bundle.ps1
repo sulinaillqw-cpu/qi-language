@@ -5,9 +5,10 @@ into `target/release-bundle/` (leaving historical `dist/` untouched), with
 a deterministic `SHA256SUMS.txt` manifest and zip archive.
 #>
 param(
-    [string]$Version = "1.6.0",
+    [string]$Version = "1.6.1",
     [switch]$Offline,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$CopyToDist
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,6 +76,12 @@ Copy-RequiredFile (Join-Path $RepoRoot "target\release\qi_runtime_napi.dll") (Jo
 Copy-RequiredFile (Join-Path $RepoRoot "crates\qi_runtime_capi\include\qi_runtime_capi.h") (Join-Path $StageDir "native")
 
 Copy-FilteredTree (Join-Path $RepoRoot "libraries\qi_std") (Join-Path $StageDir "libraries\qi_std")
+if (Test-Path (Join-Path $RepoRoot "libraries\qi_ext")) {
+    Copy-FilteredTree (Join-Path $RepoRoot "libraries\qi_ext") (Join-Path $StageDir "libraries\qi_ext")
+}
+if (Test-Path (Join-Path $RepoRoot "scripts\bench")) {
+    Copy-FilteredTree (Join-Path $RepoRoot "scripts\bench") (Join-Path $StageDir "scripts\bench")
+}
 Copy-FilteredTree (Join-Path $RepoRoot "policies") (Join-Path $StageDir "policies")
 Copy-FilteredTree (Join-Path $RepoRoot "sdk") (Join-Path $StageDir "sdk")
 Copy-FilteredTree (Join-Path $RepoRoot "examples") (Join-Path $StageDir "examples")
@@ -104,3 +111,36 @@ $zipHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant
 $zipSize = (Get-Item $ZipPath).Length
 
 Write-Host "ENTERPRISE_BUNDLE_OK files=$($files.Count) zip=$ZipPath bytes=$zipSize sha256=$zipHash" -ForegroundColor Green
+
+if ($CopyToDist) {
+    $DistRoot = Join-Path $RepoRoot "dist"
+    $DistName = "qi-toolchain-$Version-windows-x64"
+    $DistDir = Join-Path $DistRoot $DistName
+    $DistZip = Join-Path $DistRoot "$DistName.zip"
+    if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
+    if (Test-Path $DistZip) { Remove-Item -Force $DistZip }
+    New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+    Copy-Item -Path (Join-Path $StageDir "bin\qi.exe") -Destination $DistDir -Force
+    Copy-Item -Path (Join-Path $StageDir "native\*") -Destination $DistDir -Force
+    Copy-FilteredTree (Join-Path $StageDir "libraries\qi_std") (Join-Path $DistDir "libraries\qi_std")
+    if (Test-Path (Join-Path $StageDir "libraries\qi_ext")) {
+        Copy-FilteredTree (Join-Path $StageDir "libraries\qi_ext") (Join-Path $DistDir "libraries\qi_ext")
+    }
+    if (Test-Path (Join-Path $StageDir "scripts\bench")) {
+        Copy-FilteredTree (Join-Path $StageDir "scripts\bench") (Join-Path $DistDir "scripts\bench")
+    }
+    Copy-Item -Path (Join-Path $StageDir "README.md") -Destination $DistDir -Force
+    Copy-Item -Path (Join-Path $StageDir "docs\REFERENCE.md") -Destination $DistDir -Force
+    $distFiles = Get-ChildItem -Path $DistDir -Recurse -File | Sort-Object { $_.FullName.Substring($DistDir.Length + 1).Replace('\', '/') }
+    $distSums = [System.Collections.Generic.List[string]]::new()
+    foreach ($df in $distFiles) {
+        $dh = (Get-FileHash -Path $df.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $drel = $df.FullName.Substring($DistDir.Length + 1).Replace('\', '/')
+        $distSums.Add("$dh  $drel")
+    }
+    Set-Content -Path (Join-Path $DistDir "SHA256SUMS.txt") -Value ($distSums -join "`n") -Encoding utf8NoBOM
+    Compress-Archive -Path $DistDir -DestinationPath $DistZip -CompressionLevel Optimal
+    $distZipHash = (Get-FileHash -Path $DistZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -Path "$DistZip.sha256" -Value "$distZipHash  $DistName.zip" -Encoding utf8NoBOM
+    Write-Host "DIST_TOOLCHAIN_OK dir=$DistDir zip=$DistZip sha256=$distZipHash" -ForegroundColor Cyan
+}

@@ -1595,11 +1595,17 @@ pub mod api {
             match pt {
                 AotScalarType::Unit => return Err(QI_POD_ERR_LAYOUT_MISMATCH),
                 AotScalarType::Int => {
-                    let v = i64::from_le_bytes(in_bytes[off..off + 8].try_into().unwrap());
+                    let bytes: [u8; 8] = in_bytes[off..off + 8]
+                        .try_into()
+                        .map_err(|_| QI_POD_ERR_LAYOUT_MISMATCH)?;
+                    let v = i64::from_le_bytes(bytes);
                     args.push(vc.integer(v).map_err(|_| QI_POD_ERR_RUNTIME)?);
                 }
                 AotScalarType::Float => {
-                    let raw = f64::from_le_bytes(in_bytes[off..off + 8].try_into().unwrap());
+                    let bytes: [u8; 8] = in_bytes[off..off + 8]
+                        .try_into()
+                        .map_err(|_| QI_POD_ERR_LAYOUT_MISMATCH)?;
+                    let raw = f64::from_le_bytes(bytes);
                     let ff = FiniteFloat::new(raw).map_err(|_| QI_POD_ERR_INVALID_VALUE)?;
                     args.push(vc.float(ff).map_err(|_| QI_POD_ERR_RUNTIME)?);
                 }

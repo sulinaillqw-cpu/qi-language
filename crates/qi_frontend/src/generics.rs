@@ -627,23 +627,36 @@ impl Expander<'_> {
                 Stmt::Let {
                     name,
                     name_span,
+                    ty,
                     value,
                     ..
                 } => {
                     if let Some(origin) = origin {
                         *name_span = origin;
                     }
-                    self.expression(value, substitutions, environment, origin)?;
-                    if let Some(ty) = self.infer(value, environment) {
-                        environment.insert(name.clone(), ty);
+                    if let Some(ann) = ty {
+                        self.ty(ann, substitutions, origin)?;
+                        self.expression_expected(
+                            value,
+                            substitutions,
+                            environment,
+                            origin,
+                            Some(ann),
+                        )?;
+                        environment.insert(name.clone(), ann.clone());
                     } else {
-                        environment.insert(
-                            name.clone(),
-                            TypeName::Named {
-                                name: "$qi$unknown_local".into(),
-                                span: value.span,
-                            },
-                        );
+                        self.expression(value, substitutions, environment, origin)?;
+                        if let Some(inferred) = self.infer(value, environment) {
+                            environment.insert(name.clone(), inferred);
+                        } else {
+                            environment.insert(
+                                name.clone(),
+                                TypeName::Named {
+                                    name: "$qi$unknown_local".into(),
+                                    span: value.span,
+                                },
+                            );
+                        }
                     }
                 }
                 Stmt::Assign { name, value, .. } => {
@@ -746,6 +759,18 @@ impl Expander<'_> {
                                     },
                                 };
                                 nested.insert(var.clone(), elem_ty);
+                            } else if let Some((origin_name, type_args)) = self.origins.get(&name) {
+                                if origin_name == "Map" && !type_args.is_empty() {
+                                    nested.insert(var.clone(), type_args[0].clone());
+                                } else {
+                                    nested.insert(
+                                        var.clone(),
+                                        TypeName::Named {
+                                            name: "$qi$unknown_local".into(),
+                                            span: iterable.span,
+                                        },
+                                    );
+                                }
                             } else {
                                 nested.insert(
                                     var.clone(),
@@ -1018,6 +1043,7 @@ impl Expander<'_> {
                                         Stmt::Let {
                                             name: tmp,
                                             name_span: span,
+                                            ty: None,
                                             span,
                                             value: *value,
                                         },
@@ -1244,6 +1270,42 @@ impl Expander<'_> {
                     let exp = concrete_param_tys.as_ref().and_then(|ps| ps.get(idx));
                     self.expression_expected(argument, substitutions, environment, origin, exp)?;
                 }
+                // Desugar `map_var.method(...)` (or `obj.map_field.method(...)`) when the
+                // receiver resolves to a monomorphized `Map<K, V>`.
+                if callee.contains('.') {
+                    let mut parts = callee.split('.');
+                    let root = parts.next().unwrap_or(callee);
+                    if environment.contains_key(root) {
+                        let rest: Vec<&str> = parts.collect();
+                        if let Some((&method, prefix)) = rest.split_last() {
+                            let mut recv = Expr {
+                                span: *callee_span,
+                                kind: ExprKind::Ident(root.to_owned()),
+                            };
+                            for field in prefix {
+                                recv = Expr {
+                                    span: *callee_span,
+                                    kind: ExprKind::FieldRead {
+                                        value: Box::new(recv),
+                                        field: (*field).to_owned(),
+                                        field_span: *callee_span,
+                                    },
+                                };
+                            }
+                            if let Some(rewritten) = self.try_desugar_map_method(
+                                recv,
+                                method,
+                                *callee_span,
+                                args,
+                                expression.span,
+                                environment,
+                            )? {
+                                *expression = rewritten;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 if self.functions.contains_key(callee) && !environment.contains_key(callee) {
                     let template = self.functions[callee].declaration.clone();
                     if args.len() != template.params.len() {
@@ -1311,8 +1373,29 @@ impl Expander<'_> {
             }
             ExprKind::Invoke { callee, args } => {
                 self.expression(callee, substitutions, environment, origin)?;
-                for argument in args {
+                for argument in args.iter_mut() {
                     self.expression(argument, substitutions, environment, origin)?;
+                }
+                if let ExprKind::FieldRead {
+                    value: recv,
+                    field: method,
+                    field_span,
+                } = &callee.kind
+                {
+                    let recv_clone = (**recv).clone();
+                    let method_clone = method.clone();
+                    let mspan = *field_span;
+                    if let Some(rewritten) = self.try_desugar_map_method(
+                        recv_clone,
+                        &method_clone,
+                        mspan,
+                        args,
+                        expression.span,
+                        environment,
+                    )? {
+                        *expression = rewritten;
+                        return Ok(());
+                    }
                 }
             }
             ExprKind::StructConstruct {
@@ -1726,41 +1809,164 @@ impl Expander<'_> {
         }
     }
 
+    fn try_desugar_map_method(
+        &mut self,
+        recv: Expr,
+        method: &str,
+        method_span: Span,
+        args: &mut Vec<Expr>,
+        span: Span,
+        environment: &BTreeMap<String, TypeName>,
+    ) -> Result<Option<Expr>, SemanticError> {
+        let Some(TypeName::Named { name, .. }) = self.infer(&recv, environment) else {
+            return Ok(None);
+        };
+        let Some((origin_name, type_args)) = self.origins.get(&name).cloned() else {
+            return Ok(None);
+        };
+        if origin_name != "Map" || type_args.len() != 2 {
+            return Ok(None);
+        }
+        let (fn_name, expected_args, is_empty_cmp) = match method {
+            "len" => ("map_length", 0usize, false),
+            "is_empty" => ("map_length", 0usize, true),
+            "contains" => ("map_contains", 1, false),
+            "get" => ("map_get", 2, false),
+            "put" => ("map_put", 2, false),
+            "remove" => ("map_remove", 1, false),
+            "keys" => ("map_keys", 0, false),
+            "values" => ("map_values", 0, false),
+            _ => return Ok(None),
+        };
+        if args.len() != expected_args {
+            return Err(semantic(
+                "QI4006",
+                format!(
+                    "method `{method}` on Map takes {expected_args} argument(s), found {}",
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let instantiated = self.instantiate_function(fn_name, &type_args, span)?;
+        let mut call_args = Vec::with_capacity(args.len() + 1);
+        call_args.push(recv);
+        call_args.append(args);
+        let call_expr = Expr {
+            span,
+            kind: ExprKind::Call {
+                callee: instantiated,
+                callee_span: method_span,
+                args: call_args,
+            },
+        };
+        if is_empty_cmp {
+            Ok(Some(Expr {
+                span,
+                kind: ExprKind::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(call_expr),
+                    right: Box::new(Expr {
+                        span,
+                        kind: ExprKind::Int(0),
+                    }),
+                },
+            }))
+        } else {
+            Ok(Some(call_expr))
+        }
+    }
+
     fn infer_method_or_field_call(
         &self,
         receiver: &Expr,
         method: &str,
         environment: &BTreeMap<String, TypeName>,
     ) -> Option<TypeName> {
-        let TypeName::Named { name, .. } = self.infer(receiver, environment)? else {
-            return None;
-        };
-        if let Some(declaration) = self.concrete_types.get(&name) {
-            if let TypeDeclKind::Struct(fields) = &declaration.kind {
-                if let Some(member) = fields.iter().find(|f| f.name == method) {
-                    if let TypeName::Function { return_type, .. } = &member.ty {
-                        return return_type.clone().map(|ty| *ty);
+        let recv_ty = self.infer(receiver, environment)?;
+        match recv_ty {
+            TypeName::String => {
+                return match method {
+                    "len" | "index_of" | "char_at" => Some(TypeName::Int),
+                    "is_empty" | "contains" | "equals" | "starts_with" | "ends_with" => {
+                        Some(TypeName::Bool)
+                    }
+                    "upper"
+                    | "to_upper"
+                    | "to_upper_ascii"
+                    | "lower"
+                    | "to_lower"
+                    | "to_lower_ascii"
+                    | "trim"
+                    | "trim_ascii"
+                    | "slice" => Some(TypeName::String),
+                    _ => None,
+                };
+            }
+            TypeName::List { element, .. } => {
+                return match method {
+                    "len" => Some(TypeName::Int),
+                    "is_empty" => Some(TypeName::Bool),
+                    "get" => Some(*element),
+                    "push" | "append" | "set" | "remove" => Some(TypeName::List {
+                        element,
+                        span: receiver.span,
+                    }),
+                    _ => None,
+                };
+            }
+            TypeName::Named { name, .. } => {
+                if let Some((origin_name, type_args)) = self.origins.get(&name) {
+                    if origin_name == "Map" && type_args.len() == 2 {
+                        return match method {
+                            "len" => Some(TypeName::Int),
+                            "is_empty" | "contains" => Some(TypeName::Bool),
+                            "get" => Some(type_args[1].clone()),
+                            "put" | "remove" => Some(TypeName::Named {
+                                name: name.clone(),
+                                span: receiver.span,
+                            }),
+                            "keys" => Some(TypeName::List {
+                                element: Box::new(type_args[0].clone()),
+                                span: receiver.span,
+                            }),
+                            "values" => Some(TypeName::List {
+                                element: Box::new(type_args[1].clone()),
+                                span: receiver.span,
+                            }),
+                            _ => None,
+                        };
                     }
                 }
+                if let Some(declaration) = self.concrete_types.get(&name) {
+                    if let TypeDeclKind::Struct(fields) = &declaration.kind {
+                        if let Some(member) = fields.iter().find(|f| f.name == method) {
+                            if let TypeName::Function { return_type, .. } = &member.ty {
+                                return return_type.clone().map(|ty| *ty);
+                            }
+                        }
+                    }
+                }
+                if let Some(mangled) = self
+                    .traits
+                    .inherent_methods
+                    .get(&(name.clone(), method.to_owned()))
+                {
+                    return self.returns.get(mangled).cloned().flatten();
+                }
+                if let Some(impls) = self
+                    .traits
+                    .iface_methods
+                    .get(&(name, method.to_owned()))
+                {
+                    if impls.len() == 1 {
+                        return self.returns.get(&impls[0].1).cloned().flatten();
+                    }
+                }
+                None
             }
+            _ => None,
         }
-        if let Some(mangled) = self
-            .traits
-            .inherent_methods
-            .get(&(name.clone(), method.to_owned()))
-        {
-            return self.returns.get(mangled).cloned().flatten();
-        }
-        if let Some(impls) = self
-            .traits
-            .iface_methods
-            .get(&(name, method.to_owned()))
-        {
-            if impls.len() == 1 {
-                return self.returns.get(&impls[0].1).cloned().flatten();
-            }
-        }
-        None
     }
 
     fn infer_block_yield(
@@ -1775,9 +1981,13 @@ impl Expander<'_> {
                     return None;
                 }
                 match statement {
-                    Stmt::Let { name, value, .. } => {
-                        if let Some(ty) = self.infer(value, &env) {
-                            env.insert(name.clone(), ty);
+                    Stmt::Let {
+                        name, ty, value, ..
+                    } => {
+                        if let Some(ann) = ty {
+                            env.insert(name.clone(), ann.clone());
+                        } else if let Some(inferred) = self.infer(value, &env) {
+                            env.insert(name.clone(), inferred);
                         }
                     }
                     Stmt::Yield { value, .. } => {
@@ -1824,9 +2034,13 @@ impl Expander<'_> {
                     return None;
                 }
                 match statement {
-                    Stmt::Let { name, value, .. } => {
-                        if let Some(ty) = self.infer(value, &environment) {
-                            environment.insert(name.clone(), ty);
+                    Stmt::Let {
+                        name, ty, value, ..
+                    } => {
+                        if let Some(ann) = ty {
+                            environment.insert(name.clone(), ann.clone());
+                        } else if let Some(inferred) = self.infer(value, &environment) {
+                            environment.insert(name.clone(), inferred);
                         }
                     }
                     Stmt::Return {
@@ -2165,8 +2379,13 @@ fn needs_specialization(
             Visit::Block(block) => {
                 for statement in &block.stmts {
                     match statement {
-                        Stmt::Let { value, .. }
-                        | Stmt::Assign { value, .. }
+                        Stmt::Let { ty, value, .. } => {
+                            if let Some(ann) = ty {
+                                pending.push(Visit::Type(ann));
+                            }
+                            pending.push(Visit::Expression(value));
+                        }
+                        Stmt::Assign { value, .. }
                         | Stmt::Yield { value, .. }
                         | Stmt::Expr { expr: value, .. } => pending.push(Visit::Expression(value)),
                         Stmt::Return { value, .. } => {
