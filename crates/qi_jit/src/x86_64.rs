@@ -253,25 +253,42 @@ pub(crate) struct PodEntryMeta {
     pub(crate) entry_offset: usize,
     pub(crate) in_bytes: usize,
     pub(crate) out_bytes: usize,
+    pub(crate) out_has_padding: bool,
+    pub(crate) param_count: usize,
     pub(crate) float_offsets: Vec<usize>,
     pub(crate) bool_offsets: Vec<usize>,
+}
+
+pub(crate) fn map_to_dense<T>(map: HashMap<u32, T>, num_fns: usize) -> Box<[Option<T>]> {
+    let mut vec: Vec<Option<T>> = (0..num_fns).map(|_| None).collect();
+    for (fid, val) in map {
+        let idx = fid as usize;
+        if idx >= vec.len() {
+            vec.resize_with(idx + 1, || None);
+        }
+        vec[idx] = Some(val);
+    }
+    vec.into_boxed_slice()
 }
 
 /// A compiled native x86-64 module containing one or more JIT-eligible scalar
 /// and/or `@repr(c)` POD functions packed into a single 64-byte-aligned W^X
 /// executable memory region.
+///
+/// Uses dense `FunctionId`-indexed `Box<[Option<...>]>` tables for O(1) zero-hash
+/// dispatch on the nanosecond hot path.
 pub struct CompiledX86Module {
     buffer: ExecutableBuffer,
-    /// Maps each JIT-compiled scalar FunctionId -> byte offset of its outer C-ABI entry trampoline.
-    entries: HashMap<u32, usize>,
-    /// Maps each JIT-compiled `@repr(c)` POD FunctionId -> native unboxed POD entry & checks.
-    pod_entries: HashMap<u32, PodEntryMeta>,
+    /// Dense `FunctionId -> byte offset` of outer C-ABI entry trampoline.
+    entries: Box<[Option<usize>]>,
+    /// Dense `FunctionId -> PodEntryMeta` for native unboxed Frame/POD entry & checks.
+    pod_entries: Box<[Option<PodEntryMeta>]>,
     /// Exact instruction spans copied out for O(1) fault span lookup without retaining program.
     spans: HashMap<u32, Vec<Span>>,
-    /// Return types for each compiled function.
-    return_types: HashMap<u32, Type>,
-    /// Parameter types for each compiled function.
-    param_types: HashMap<u32, Vec<Type>>,
+    /// Dense `FunctionId -> return Type`.
+    return_types: Box<[Option<Type>]>,
+    /// Dense `FunctionId -> parameter Types`.
+    param_types: Box<[Option<Vec<Type>>]>,
 }
 
 impl CompiledX86Module {
@@ -283,20 +300,32 @@ impl CompiledX86Module {
         self.buffer.code_bytes()
     }
 
+    #[inline(always)]
     pub fn has_function(&self, id: FunctionId) -> bool {
-        self.entries.contains_key(&id.raw())
+        self.entries
+            .get(id.raw() as usize)
+            .is_some_and(Option::is_some)
     }
 
+    #[inline(always)]
     pub fn has_pod_function(&self, id: FunctionId) -> bool {
-        self.pod_entries.contains_key(&id.raw())
+        self.pod_entries
+            .get(id.raw() as usize)
+            .is_some_and(Option::is_some)
     }
 
+    #[inline(always)]
     pub fn param_types(&self, id: FunctionId) -> Option<&[Type]> {
-        self.param_types.get(&id.raw()).map(Vec::as_slice)
+        self.param_types
+            .get(id.raw() as usize)
+            .and_then(|o| o.as_deref())
     }
 
+    #[inline(always)]
     pub fn return_type(&self, id: FunctionId) -> Option<&Type> {
-        self.return_types.get(&id.raw())
+        self.return_types
+            .get(id.raw() as usize)
+            .and_then(Option::as_ref)
     }
 
     pub fn fault_span(&self, fn_id: u32, pc: usize) -> Option<Span> {
@@ -305,8 +334,9 @@ impl CompiledX86Module {
 
     /// Invokes a JIT-compiled scalar function directly on the host x86-64 CPU.
     #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+    #[inline]
     pub fn invoke(&self, id: FunctionId, ctx: &mut JitContext, args: &[i64]) -> u64 {
-        let offset = self.entries[&id.raw()];
+        let offset = self.entries[id.raw() as usize].expect("verified JIT entry");
         // SAFETY: `offset` points to a valid C-ABI trampoline inside `self.buffer`
         // whose pages are marked `PAGE_EXECUTE_READ` / `PROT_READ | PROT_EXEC`.
         unsafe {
@@ -320,14 +350,17 @@ impl CompiledX86Module {
     /// Invokes an unboxed `@repr(c)` POD function directly on the host x86-64 CPU
     /// with zero `ValueContext` / `CheckedValue` boxing and zero heap allocation.
     #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+    #[inline]
     pub fn invoke_pod(
         &self,
         id: FunctionId,
         ctx: &mut JitContext,
         in_bytes: &[u8],
         out_buf: &mut [u8],
-    ) -> Result<(u64, usize), PodJitInputError> {
-        let meta = &self.pod_entries[&id.raw()];
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        let meta = self.pod_entries[id.raw() as usize]
+            .as_ref()
+            .expect("verified POD JIT entry");
         if in_bytes.len() != meta.in_bytes {
             return Err(PodJitInputError::SizeMismatch {
                 direction: "input",
@@ -357,7 +390,7 @@ impl CompiledX86Module {
                 });
             }
         }
-        if meta.out_bytes > 0 {
+        if meta.out_has_padding && meta.out_bytes > 0 {
             out_buf[..meta.out_bytes].fill(0);
         }
         // SAFETY: `meta.entry_offset` points to a verified C-ABI POD trampoline inside
@@ -368,7 +401,10 @@ impl CompiledX86Module {
                 std::mem::transmute(entry_ptr);
             func(ctx as *mut JitContext, in_bytes.as_ptr(), out_buf.as_mut_ptr())
         };
-        Ok((fault, meta.out_bytes))
+        if fault != FAULT_NONE && meta.out_bytes > 0 {
+            out_buf[..meta.out_bytes].fill(0);
+        }
+        Ok((fault, meta.out_bytes, meta.param_count))
     }
 
     #[cfg(not(all(target_arch = "x86_64", any(windows, unix))))]
@@ -383,8 +419,8 @@ impl CompiledX86Module {
         _ctx: &mut JitContext,
         _in_bytes: &[u8],
         _out_buf: &mut [u8],
-    ) -> Result<(u64, usize), PodJitInputError> {
-        Ok((FAULT_CANCELLED, 0))
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        Ok((FAULT_CANCELLED, 0, 0))
     }
 }
 
@@ -1519,6 +1555,8 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
             continue;
         }
         let out_bytes = ret_layout.size();
+        let out_has_padding = ret_layout.has_padding();
+        let param_count = sig.parameter_types.len();
 
         asm.align64();
         let entry_offset = asm.pos();
@@ -1529,6 +1567,8 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
                 entry_offset,
                 in_bytes,
                 out_bytes,
+                out_has_padding,
+                param_count,
                 float_offsets,
                 bool_offsets,
             },
@@ -1543,14 +1583,15 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
         asm.patch_rel32(patch_pos, target_offset)?;
     }
 
+    let num_fns = program.functions.len();
     let buffer = ExecutableBuffer::from_code(&asm.code)?;
     Ok(Some(CompiledX86Module {
         buffer,
-        entries,
-        pod_entries,
+        entries: map_to_dense(entries, num_fns),
+        pod_entries: map_to_dense(pod_entries, num_fns),
         spans,
-        return_types,
-        param_types,
+        return_types: map_to_dense(return_types, num_fns),
+        param_types: map_to_dense(param_types, num_fns),
     }))
 }
 

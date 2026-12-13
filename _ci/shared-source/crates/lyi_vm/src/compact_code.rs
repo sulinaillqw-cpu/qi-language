@@ -66,6 +66,21 @@ pub(crate) const OP_LIST_APPEND: u8 = 39;
 /// Any opcode not specialized in the hot loop falls back to `exec_cold_op`,
 /// which reads the original `Instruction` directly from `BytecodeProgram`.
 pub(crate) const OP_COLD: u8 = 40;
+/// Exact-accounting superinstructions (`pc` stays 1:1 with original `BytecodeProgram`;
+/// fused op skips `k - 1` untouched follower ops on the fast path and falls back to
+/// `exec_cold_op(instr_pc)` near resource limits or on any trap/overflow).
+/// `LoadLocal(a) + ConstInt32(b) + IntAdd + StoreLocal(a)` (4 ins)
+pub(crate) const OP_INC_LOCAL: u8 = 41;
+/// `LoadLocal(a) + ConstInt32(b) + IntAdd` (3 ins)
+pub(crate) const OP_LOAD_LOCAL_CONST_ADD: u8 = 42;
+/// `LoadLocal(a) + LoadParam(aux) + IntLt + JumpIfFalse(b)` (4 ins)
+pub(crate) const OP_CMP_LT_LOCAL_PARAM_JIF: u8 = 43;
+/// `ConstInt32(b) + {aux: 0=Add, 1=Sub, 2=Mul, 3=BitAnd}` (2 ins)
+pub(crate) const OP_CONST_INT32_OP: u8 = 44;
+/// `LoadLocal(aux) + ReadField(a=field_idx, b=schema_idx)` (2 ins, 0 struct Arc clone/drop)
+pub(crate) const OP_LOAD_LOCAL_READ_FIELD: u8 = 45;
+/// `LoadParam(aux) + ReadField(a=field_idx, b=schema_idx)` (2 ins, 0 struct Arc clone/drop)
+pub(crate) const OP_LOAD_PARAM_READ_FIELD: u8 = 46;
 
 /// Fixed 8-byte instruction word (8 ops per 64-byte L1 cache line).
 #[repr(C)]
@@ -353,6 +368,124 @@ fn compile_compact(program: &BytecodeProgram) -> CompactProgram {
                 _ => CompactOp::cold(),
             };
             ops.push(compact);
+        }
+
+        // Jump-target-safe peephole superinstruction pass:
+        // Only fuses `ops[i..i+k]` into `ops[i]` if NO Jump / JumpIfFalse lands inside `(i+1)..(i+k)`,
+        // keeping `ops[i+1..i+k]` untouched so slow-path fallbacks stay 100% exact.
+        let n_ops = ops.len();
+        let mut is_jump_target = vec![false; n_ops];
+        for instr in &func.instructions {
+            match instr {
+                Instruction::Jump { target, .. } | Instruction::JumpIfFalse { target, .. } => {
+                    if *target < n_ops {
+                        is_jump_target[*target] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut i = 0usize;
+        while i < n_ops {
+            // 1. 4-op: LoadLocal(l) + ConstInt32(imm) + IntAdd + StoreLocal(l, FAST_TY_INT)
+            if i + 3 < n_ops
+                && !is_jump_target[i + 1]
+                && !is_jump_target[i + 2]
+                && !is_jump_target[i + 3]
+                && ops[i].op == OP_LOAD_LOCAL
+                && ops[i + 1].op == OP_CONST_INT32
+                && ops[i + 2].op == OP_INT_ADD
+                && ops[i + 3].op == OP_STORE_LOCAL
+                && ops[i + 3].b == ops[i].b
+                && ops[i + 3].aux == crate::checked_value::FAST_TY_INT
+                && ops[i].b <= u16::MAX as u32
+            {
+                ops[i] = CompactOp::with_ab(OP_INC_LOCAL, ops[i].b as u16, ops[i + 1].b);
+                i += 4;
+                continue;
+            }
+            // 2. 4-op: LoadLocal(l) + LoadParam(p) + IntLt + JumpIfFalse(target)
+            if i + 3 < n_ops
+                && !is_jump_target[i + 1]
+                && !is_jump_target[i + 2]
+                && !is_jump_target[i + 3]
+                && ops[i].op == OP_LOAD_LOCAL
+                && ops[i + 1].op == OP_LOAD_PARAM
+                && ops[i + 2].op == OP_INT_LT
+                && ops[i + 3].op == OP_JUMP_IF_FALSE
+                && ops[i].b <= u16::MAX as u32
+                && ops[i + 1].b <= u8::MAX as u32
+            {
+                ops[i] = CompactOp::full(
+                    OP_CMP_LT_LOCAL_PARAM_JIF,
+                    ops[i + 1].b as u8,
+                    ops[i].b as u16,
+                    ops[i + 3].b,
+                );
+                i += 4;
+                continue;
+            }
+            // 3. 3-op: LoadLocal(l) + ConstInt32(imm) + IntAdd
+            if i + 2 < n_ops
+                && !is_jump_target[i + 1]
+                && !is_jump_target[i + 2]
+                && ops[i].op == OP_LOAD_LOCAL
+                && ops[i + 1].op == OP_CONST_INT32
+                && ops[i + 2].op == OP_INT_ADD
+                && ops[i].b <= u16::MAX as u32
+            {
+                ops[i] = CompactOp::with_ab(OP_LOAD_LOCAL_CONST_ADD, ops[i].b as u16, ops[i + 1].b);
+                i += 3;
+                continue;
+            }
+            // 4. 2-op: LoadLocal(l) + ReadField(fidx, sidx)
+            if i + 1 < n_ops
+                && !is_jump_target[i + 1]
+                && ops[i].op == OP_LOAD_LOCAL
+                && ops[i + 1].op == OP_READ_FIELD
+                && ops[i].b <= u8::MAX as u32
+            {
+                ops[i] = CompactOp::full(
+                    OP_LOAD_LOCAL_READ_FIELD,
+                    ops[i].b as u8,
+                    ops[i + 1].a,
+                    ops[i + 1].b,
+                );
+                i += 2;
+                continue;
+            }
+            // 5. 2-op: LoadParam(p) + ReadField(fidx, sidx)
+            if i + 1 < n_ops
+                && !is_jump_target[i + 1]
+                && ops[i].op == OP_LOAD_PARAM
+                && ops[i + 1].op == OP_READ_FIELD
+                && ops[i].b <= u8::MAX as u32
+            {
+                ops[i] = CompactOp::full(
+                    OP_LOAD_PARAM_READ_FIELD,
+                    ops[i].b as u8,
+                    ops[i + 1].a,
+                    ops[i + 1].b,
+                );
+                i += 2;
+                continue;
+            }
+            // 6. 2-op: ConstInt32(imm) + {IntAdd | IntSub | IntMul | IntBitAnd}
+            if i + 1 < n_ops && !is_jump_target[i + 1] && ops[i].op == OP_CONST_INT32 {
+                let kind = match ops[i + 1].op {
+                    OP_INT_ADD => Some(0u8),
+                    OP_INT_SUB => Some(1u8),
+                    OP_INT_MUL => Some(2u8),
+                    OP_INT_BIT_AND => Some(3u8),
+                    _ => None,
+                };
+                if let Some(k) = kind {
+                    ops[i] = CompactOp::full(OP_CONST_INT32_OP, k, 0, ops[i].b);
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
         }
 
         functions.push(CompactFunction {

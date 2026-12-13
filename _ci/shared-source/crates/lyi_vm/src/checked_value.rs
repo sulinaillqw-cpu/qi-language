@@ -2689,6 +2689,41 @@ impl ValueContext {
         false
     }
 
+    /// Zero-mutation struct field read inside a pre-checked VM fast window (`fast_rem >= 2`).
+    /// Verifies exact program identity, struct nominal type, list guard, schema declaration,
+    /// node metrics, and child validity, returning `Some(child.clone())` without cloning/dropping
+    /// the parent struct `Arc`. Caller commits exact `val_work += 6, refs += 1` in registers.
+    #[inline]
+    pub(crate) fn field_in_window(
+        &self,
+        value: &CheckedValue,
+        expected_ty: &SchemaTypeId,
+        index: usize,
+    ) -> Option<CheckedValue> {
+        let ValueRepr::Heap(node) = &value.repr else {
+            return None;
+        };
+        if !self.fast_program_ok(node.program) || node.largest_list_length.is_some() {
+            return None;
+        }
+        let Payload::Struct { ty, fields } = &node.payload else {
+            return None;
+        };
+        if ty != expected_ty {
+            return None;
+        }
+        let schema = self.schema.as_ref()?;
+        let child = fields.get(index)?;
+        if schema.declaration(ty).is_ok()
+            && self.meter.check_metrics(node.metrics).is_ok()
+            && self.fast_child_valid(child)
+        {
+            Some(child.clone())
+        } else {
+            None
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn can_copy_aggregate_in_window(&self, value: &CheckedValue) -> bool {
         let ValueRepr::Heap(node) = &value.repr else {

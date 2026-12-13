@@ -15,7 +15,7 @@
 **Qi（鳍）的核心价值：**
 1. **绝对可控，不失控不崩宿主**：每次执行均受指令数、工作量、槽位、调用深度、绝对 deadline 与取消令牌的协作式管控；CLI 默认 `qi run` 统一执行 **50,000,000 指令 / 10 秒**上限（`while true {}` 自动熔断，彻底消除新旧指令集之间的 100k 断崖），严格沙箱 `qi run --bounded` 默认 **100,000 指令 / 1 秒**，两者均支持 `--max-instructions N` 与 `--timeout-ms M` 自由调节，且熔断时不泄露中间态、不污染已提交数据。
 2. **强确定性与零 `unsafe` 安全内核**：无隐式文件/网络/时钟副作用，内置线性时间防 ReDoS 正则（`qi_std.pattern`）、Byte-Class 压缩 DFA 多模式自动机、精确无漂移定点数（`qi_std.decimal`）、拒收重复键防走私的 JSON 解析器（`qi_std.json`）与 SSRF 出站识别（`qi_std.net`）。
-3. **纯解释器 409 MIPS + 32 核对象热路径翻四倍 + 双架构无箱 Frame JIT & Native AOT 导出**：共享虚拟机 `lyi_vm` 强制 `#![forbid(unsafe_code)]`，采用 **VM-1/VM-2 架构 + v1.7.0 零 `unsafe` TLS 值池与无锁 `u64` 身份标识**（8 字节 `CompactOp` 紧凑指令流、L1i 冷热循环拆分、32 指令寄存器批次计费、第 2 次查询惰性晋升 O(1) HashDoS 防护 `Map` 索引、有界 TLS 节点/分块 slab 复用与 `#[cold]` 冷析构分离）及字节码 `v16` 原生文本/SWAR 加速 AC/防走私 JSON/SSRF 原语，**进程内纯解释器吞吐达 `409.0 MIPS`（1T）/ `5,942.8 MIPS`（32T）**，复杂对象 `W3` 与 `interface` 动态派发 32 核扩展从 `3.2×–3.7×` 跃升至 **`11.1×–12.1×`**；原生后端 [`crates/qi_jit`](crates/qi_jit) 支持 **x86-64 与 AArch64 无箱 Frame/POD JIT（含 POD-to-POD 互调与 `[T; N]` 局部直写融合）+ 混合宿主调用跳板 + `.qiaot` Native AOT 离线机器码导出（`qi build --native` / `qi run-native`，SHA-256 防篡改、零 JIT 编译延迟、C99 头文件生成）**，严格保留 **16 MiB / 128 程序硬上限 LRU 常驻缓存**与精确指令/取消管控。
+3. **纯解释器 584 MIPS + 32 核对象热路径全面破纪录 + 双架构无箱 Frame JIT & Native AOT 导出**：共享虚拟机 `lyi_vm` 强制 `#![forbid(unsafe_code)]`，采用 **VM-1/VM-2 架构 + 零 `unsafe` TLS 值池 + 6 条精确记账超指令（`OP_INC_LOCAL` / `OP_CMP_LT_LOCAL_PARAM_JIF` / `OP_LOAD_LOCAL_CONST_ADD` / `OP_CONST_INT32_OP` / `OP_LOAD_LOCAL|PARAM_READ_FIELD`）与无锁 `u64` 身份标识**（8 字节 `CompactOp` 紧凑指令流、32 指令寄存器批次计费、寄存器缓存 `peak_ops`、免结构体 `Arc` 克隆直读字段、第 2 次查询惰性晋升 O(1) HashDoS 防护 `Map` 索引、有界 TLS 节点/分块 slab 复用）及字节码 `v16` 原生 SWAR `tzcnt` + 精确 2 字节 L1 过滤 AC/防走私 JSON/SSRF 原语，**进程内纯解释器吞吐跃升至 `571.9–584.5 MIPS`（1T）/ `7,770.1–7,873.0 MIPS`（32T）**，复杂对象 `W3` 达 `21,440 RPS`（`14.28×`）、`interface` 动态派发 32 核突破 `113,781 RPS`（`14.10×`）；原生后端 [`crates/qi_jit`](crates/qi_jit) 采用 **`FunctionId` 零哈希直索引表** 支持 **x86-64 与 AArch64 无箱 Frame/POD JIT（`policy table` `44–49 ns` / `347.75M RPS`、`80B+32B→80B` `57 ns` / `248.37M RPS`、`qi_std.math` `51–62 ns` / `282.72M RPS`）+ 混合宿主调用跳板 + `.qiaot` Native AOT 离线机器码导出**，严格保留 **16 MiB / 128 程序硬上限 LRU 常驻缓存**与精确指令/取消管控。
 4. **统一数学调度层 `qi_std.math`、二阶马尔可夫热冷联动、一等 `policy table` 与三层零拷贝模型（v1.6.1–v1.8.0）**：
    - **v1.8.0 统一数学调度层 (`qi_std.math`)、Markov-2 热冷联动与 Qi↔Jin 5 大 Tier-2 实机闭环**：
      - **内置 `qi_std.math` 统一数学调度层**（同步内嵌进 `qi` CLI、`qi_host_sdk` 与 `qi_wasm`）：提供 `@layout(c)` `64B → 32B` 硬件校准异构选核与防误用硬闸门 `route_math_op`（直出无箱 Frame JIT，实测 **`82 ns` / `12.13M RPS` 单核、`190.07M RPS` 32 核**），自动覆盖全部 11 大数学家族并硬拦截高维 FMM（`dim != 3` 报 `-101`）、无重排 1-bit HDC（`-102`）、精确安全场景误用概率布隆过滤（`-103`）、病态求解器误用 Naive BF16（`-104`）与大稠密块强制跨 PCIe 卸载（`-105`）；同步提供高层 `impl` 封装 **`Motor3D`**（64B PGA3D 刚体变换）、**`Ball64`**（16B 认证球算术与奇异除零拒收）、**`TensorView128`** 校验构建器、**`SpectralOp`/`fwht_small`**、**`SparseGraph`**、**`TtMpo4`** 与 **`SymplecticOrbit`**；
@@ -172,26 +172,26 @@ src/*.qi ──► qi_frontend（词法 / 语法 / 语义 / 模块 / 泛型单�
 
 | 压测项（`bench_repro` / `bench_capi_pod` / SDK Batch） | 1 线程（延迟 / 吞吐） | **32 线程满核吞吐** | 扩展倍率与较 v1.7.0 变化 |
 | --- | ---: | ---: | --- |
-| **`CompiledDecisionTree`**（64 条 × 4 维规则，L1 决策树） | **17.4 ns** · 57.42M RPS | **991.23M RPS** | **17.26×**（纯零 `unsafe` 数组树，逼近 10 亿 RPS ↑） |
-| **一等 `policy table`**（64 规则 × 2 维，BSP → 无箱 JIT，纯 `.qi`） | **79 ns** · 12.59M RPS | **209.95M RPS** | **16.67×**（32T `+30.5%` ↑，含 `QI4801`–`QI4803`） |
-| **无箱 Frame/POD JIT `80B+32B→80B`**（Rust SDK 直调） | **101 ns** · 9.92M RPS | **146.89M RPS** | **14.81×**（零装箱机器码 →） |
-| **`qi_std.math.route_math_op`**（`64B→32B` 11 大数学族路由 JIT） | **82 ns** · 12.13M RPS | **190.07M RPS** | **15.66×**（v1.8.0 新增：防误用硬闸门零堆分配） |
-| **`qi_runtime_invoke_pod`**（C ABI DLL `80B+32B→80B`） | **194 ns** · 5.14M RPS | **87.92M RPS** | **17.09×**（32T `+13.7%` ↑，`live_handles = 0`） |
-| **`qi_runtime_registry_invoke_pod`**（C ABI 多租户 RCU） | **272 ns** · 3.67M RPS | **61.67M RPS** | **16.79×**（1T `+7.3%` ↑ / 32T `+7.0%` ↑，`live_handles = 0`） |
-| **`qi_ext/curriculum` `216B→160B`**（`[Int; 16]` + `Decimal` + `&&`） | **310 ns** · 3.26M RPS | **33.13M RPS** | **10.15×**（保持较 v1.6.2 **51× 提速** →） |
+| **`CompiledDecisionTree`**（64 条 × 4 维规则，L1 决策树） | **14.4 ns** · 69.65M RPS | **1,023.52M RPS** | **14.70×**（纯零 `unsafe` 数组树，正式冲破 **10 亿 RPS ↑↑**） |
+| **一等 `policy table`**（64 规则 × 2 维，BSP → 无箱 JIT，纯 `.qi`） | **44–49 ns** · 22.66M RPS | **347.75M RPS** | **16.97×**（1T 快 **1.80×** / 32T 暴涨 **+116% ↑↑↑**） |
+| **无箱 Frame/POD JIT `80B+32B→80B`**（Rust SDK 直调） | **57 ns** · 17.68M RPS | **248.37M RPS** | **14.17×**（1T 快 **1.63×** / 32T **+42.2% ↑↑↑**） |
+| **`qi_std.math.route_math_op`**（`64B→32B` 11 大数学族路由 JIT） | **51–62 ns** · 19.51M RPS | **282.72M RPS** | **17.65×**（v1.8.0 新增：防误用硬闸门零哈希直派 ↑↑↑） |
+| **`qi_runtime_invoke_pod`**（C ABI DLL `80B+32B→80B`） | **147 ns** · 6.79M RPS | **109.67M RPS** | **16.15×**（1T **+28.6%** / 32T 首次破亿 **+49.0% ↑↑↑**，`live_handles = 0`） |
+| **`qi_runtime_registry_invoke_pod`**（C ABI 多租户 RCU） | **270 ns** · 3.71M RPS | **68.68M RPS** | **18.52×**（1T **+8.5%** / 32T **+19.1% ↑↑**，`live_handles = 0`） |
+| **`qi_ext/curriculum` `216B→160B`**（`[Int; 16]` + `Decimal` + `&&`） | **240 ns** · 4.12M RPS | **42.73M RPS** | **10.36×**（1T **+16.7%** / 32T **+12.7% ↑↑**，较 v1.6.2 **66×**） |
 | **Python `invoke_frame_batch`**（`ctypes`, N=10,000, `@layout(c)`） | **130 ns** · **7.72M RPS** | — | 较单条 `2.275 µs` 提速 **17.55× ↑↑**（`live_handles = 0`） |
 | **Node.js `invokeFrameBatch`**（`N-API`, N=10,000, `@layout(c)`） | **129 ns** · **7.74M RPS** | — | 较单条 `0.447 µs` 提速 **3.46× ↑**（`live_handles = 0`） |
-| **`NodeVault` Regime A**（cap 64，95/5 热池） | **51 ns** · 19.74M RPS | **75.51M RPS** | **3.82×**（含 L1 热层直扫索引 + Markov-2） |
-| **`SemanticVaultRouter` 热层命中**（`1,024×64D` L1 精确热池） | **377 ns** · **2.65M RPS** | **34.53M RPS** | **13.03×**（v1.8.0 新增：跨入纳秒级，`peak=33/64` ↑↑↑） |
-| **`SemanticVaultRouter` 冷层全扫**（`1,024×64D` 2-bit SWAR + FP32） | **3.19 µs** · 313.8k RPS | **4.28M RPS** | **13.64×**（v1.8.0 新增：全新冷查询精确重排 + Markov-2） |
-| **`AdaptiveGuardChain`**（300 条规则 + SWAR/L1 AC 融合） | **328 ns** · 3.05M RPS | **35.46M RPS** | **11.62×**（持平 →） |
-| **常驻 Byte-Class AC DFA**（`lyi_stdlib`，3,200 × 2 KB，零拷贝） | **600 ns** · 1,669.3k RPS | **20.60M RPS** | **12.34×**（O(N) 防 ReDoS，纳秒级 →） |
-| **编译器 Auto-AC 融合**（纯 `.qi` 8 条 `.contains \|\|` × 2 KB） | **2.01 µs** · 497.2k RPS | **6.01M RPS** | **12.10×**（持平 →） |
-| **`qi_std.pattern.ac_first`**（沙箱端到端，3,200 × 2 KB） | **83.19 µs** · 12.0k RPS | **0.29M RPS** | **24.43×**（含每次 80 KB 规则串跨沙箱拷贝 →） |
-| **标量 JIT `lcg_10k`**（170,010 条精确受检指令） | **12.58 µs** · 13.52 BIPS | **187.35 BIPS** | **13.86×**（单核 12.58 µs 持平 →） |
-| **纯解释器 `lyi_vm` `lcg_10k`**（0% JIT，零 `unsafe`） | **431.7 µs** · **393.8 MIPS** | **5,240.5 MIPS** | **13.31×**（零 `unsafe` 解释器 →） |
-| **纯解释器 `lyi_vm` `W3`**（0% JIT，1,000× 10 字段 Struct+Enum） | **738.0 µs** · 1,355 RPS | **16,692 RPS** | **12.32×**（保持较 v1.6.2 3.8× 跃迁 →） |
-| **纯解释器 `lyi_vm` `interface`**（0% JIT，300 次虚表派发） | **133.6 µs** · 7,486 RPS | **78,651 RPS** | **10.51×**（保持较 v1.6.2 2.9× 跃迁 →） |
+| **`NodeVault` Regime A**（cap 64，95/5 热池） | **45 ns** · 22.19M RPS | **250.37M RPS** | **11.28×**（隔离 64B 伪共享+分片旁路，32T 暴涨 **+205% ↑↑↑**） |
+| **`SemanticVaultRouter` 热层命中**（`1,024×64D` L1 精确热池） | **358 ns** · **2.79M RPS** | **37.38M RPS** | **13.38×**（v1.8.0 新增：纳秒级热层，`peak=33/64` ↑↑↑） |
+| **`SemanticVaultRouter` 冷层全扫**（`1,024×64D` 2-bit SWAR + FP32） | **3.02 µs** · 331.5k RPS | **4.72M RPS** | **14.24×**（v1.8.0 新增：全新冷查询精确重排 + Markov-2 ↑↑） |
+| **`AdaptiveGuardChain`**（300 条规则 + SWAR/L1 AC 融合） | **170 ns** · 5.89M RPS | **91.61M RPS** | **15.54×**（1T 快 **1.78×** / 32T 暴涨 **2.36× ↑↑↑**） |
+| **常驻 Byte-Class AC DFA**（`lyi_stdlib`，3,200 × 2 KB，零拷贝） | **240 ns** · 4,212.2k RPS | **70.14M RPS** | **16.65×**（SWAR `tzcnt` + 2B L1 过滤，1T 快 **2.46×** / 32T **2.83× ↑↑↑**） |
+| **编译器 Auto-AC 融合**（纯 `.qi` 8 条 `.contains \|\|` × 2 KB） | **1.97 µs** · 507.9k RPS | **6.57M RPS** | **12.94×**（32T **+5.0% ↑**） |
+| **`qi_std.pattern.ac_first`**（沙箱端到端，3,200 × 2 KB） | **76.63 µs** · 13.0k RPS | **0.34M RPS** | **25.91×**（32T **+9.7% ↑**，含每次 80 KB 规则串跨沙箱拷贝） |
+| **标量 JIT `lcg_10k`**（170,010 条精确受检指令） | **11.19 µs** · **15.19 BIPS** | **201.64 BIPS** | **13.28×**（单核冲破 12 µs 提速 **+12.3% ↑↑**） |
+| **纯解释器 `lyi_vm` `lcg_10k`**（0% JIT，零 `unsafe`） | **290.9 µs** · **584.5 MIPS** | **7,873.0 MIPS** | **13.47×**（超指令精确记账，1T **+42.9%** / 32T **+32.5% ↑↑↑**） |
+| **纯解释器 `lyi_vm` `W3`**（0% JIT，1,000× 10 字段 Struct+Enum） | **633.1 µs** · 1,580 RPS | **21,440 RPS** | **14.28×**（1T **+6.0%** / 32T **+18.8% ↑↑**） |
+| **纯解释器 `lyi_vm` `interface`**（0% JIT，300 次虚表派发） | **118.7 µs** · 8,427 RPS | **113,781 RPS** | **14.10×**（1T **+12.6%** / 32T 破十万 **+27.9% ↑↑**） |
 
 #### Part B：Qi v1.8.0 ↔ Jin v30.1 5 大 Tier-2 数学库实机零 JSON 纳秒联调（`lyi-cabi/1.0` + `JTP-1` + 离线 SHA-256 回放）
 

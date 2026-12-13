@@ -17,13 +17,15 @@ use lyi_stdlib::{STRING_CHAR_AT_NAME, STRING_FROM_CHAR_NAME, STRING_WITH_CHAR_AT
 use crate::checked_control::{CheckedControl, CheckedFailure, MeteredVec};
 use crate::checked_value::{FAST_TY_COMPLEX, FAST_TY_UNIT};
 use crate::compact_code::{
-    CompactOp, CompactProgram, OP_CALL, OP_COLD, OP_CONST_BOOL, OP_CONST_INT32, OP_CONST_INT64,
-    OP_CONST_STRING, OP_CONSTRUCT_ENUM, OP_CONSTRUCT_STRUCT, OP_DECOMPOSE_VARIANT, OP_INT_ADD,
-    OP_INT_BIT_AND, OP_INT_BIT_OR, OP_INT_BIT_XOR, OP_INT_DIV, OP_INT_EQ, OP_INT_GE, OP_INT_GT,
-    OP_INT_LE, OP_INT_LT, OP_INT_MUL, OP_INT_NE, OP_INT_NEG, OP_INT_SHL, OP_INT_SHR, OP_INT_SUB,
-    OP_JUMP, OP_JUMP_IF_FALSE, OP_LIST_APPEND, OP_LIST_GET, OP_LIST_LENGTH, OP_LOAD_LOCAL,
-    OP_LOAD_PARAM, OP_POP, OP_READ_FIELD, OP_RETURN, OP_RETURN_VALUE, OP_STORE_LOCAL,
-    OP_STRING_CHAR_AT, OP_STRING_EQUALS, OP_STRING_LENGTH, OP_TEST_VARIANT,
+    CompactOp, CompactProgram, OP_CALL, OP_CMP_LT_LOCAL_PARAM_JIF, OP_COLD, OP_CONST_BOOL,
+    OP_CONST_INT32, OP_CONST_INT32_OP, OP_CONST_INT64, OP_CONST_STRING, OP_CONSTRUCT_ENUM,
+    OP_CONSTRUCT_STRUCT, OP_DECOMPOSE_VARIANT, OP_INC_LOCAL, OP_INT_ADD, OP_INT_BIT_AND,
+    OP_INT_BIT_OR, OP_INT_BIT_XOR, OP_INT_DIV, OP_INT_EQ, OP_INT_GE, OP_INT_GT, OP_INT_LE,
+    OP_INT_LT, OP_INT_MUL, OP_INT_NE, OP_INT_NEG, OP_INT_SHL, OP_INT_SHR, OP_INT_SUB, OP_JUMP,
+    OP_JUMP_IF_FALSE, OP_LIST_APPEND, OP_LIST_GET, OP_LIST_LENGTH, OP_LOAD_LOCAL,
+    OP_LOAD_LOCAL_CONST_ADD, OP_LOAD_LOCAL_READ_FIELD, OP_LOAD_PARAM, OP_LOAD_PARAM_READ_FIELD,
+    OP_POP, OP_READ_FIELD, OP_RETURN, OP_RETURN_VALUE, OP_STORE_LOCAL, OP_STRING_CHAR_AT,
+    OP_STRING_EQUALS, OP_STRING_LENGTH, OP_TEST_VARIANT,
 };
 use crate::{
     CheckedExecutionLimits, CheckedExecutionUsage, CheckedRuntimeError, CheckedRuntimeErrorKind,
@@ -1596,9 +1598,14 @@ impl Engine<'_, '_, '_, '_, '_> {
         let mut p_val_work: u64 = 0;
         let mut p_nodes: u64 = 0;
         let mut p_refs: u64 = 0;
+        let mut peak_ops: usize = 0;
 
         macro_rules! flush_batch {
             () => {{
+                if peak_ops != 0 {
+                    self.control.record_operands(peak_ops);
+                    peak_ops = 0;
+                }
                 if p_instr != 0 {
                     self.control.commit_fast_batch(p_instr, p_vm_work);
                     self.values.commit_fast_batch(p_val_work, p_nodes, p_refs);
@@ -1743,6 +1750,9 @@ impl Engine<'_, '_, '_, '_, '_> {
 
         loop {
             let Some(&op) = ops.get(pc) else {
+                if peak_ops != 0 {
+                    self.control.record_operands(peak_ops);
+                }
                 if p_instr != 0 {
                     self.control.commit_fast_batch(p_instr, p_vm_work);
                     self.values.commit_fast_batch(p_val_work, p_nodes, p_refs);
@@ -1792,7 +1802,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                         p_val_work += 4;
                         p_nodes += 1;
                         self.operands.push(CheckedValue::from_int_metered(val));
-                        self.control.record_operands(op_len + 1);
+                        let nl = op_len + 1;
+                        if nl > peak_ops {
+                            peak_ops = nl;
+                        }
                     } else {
                         begin_slow_op!(instr_pc);
                         let span = self.span_at(cur_fn_idx, instr_pc);
@@ -1809,7 +1822,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                         p_val_work += 4;
                         p_nodes += 1;
                         self.operands.push(CheckedValue::from_int_metered(val));
-                        self.control.record_operands(op_len + 1);
+                        let nl = op_len + 1;
+                        if nl > peak_ops {
+                            peak_ops = nl;
+                        }
                     } else {
                         begin_slow_op!(instr_pc);
                         let span = self.span_at(cur_fn_idx, instr_pc);
@@ -1826,7 +1842,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                         p_val_work += 4;
                         p_nodes += 1;
                         self.operands.push(CheckedValue::from_bool_metered(val));
-                        self.control.record_operands(op_len + 1);
+                        let nl = op_len + 1;
+                        if nl > peak_ops {
+                            peak_ops = nl;
+                        }
                     } else {
                         begin_slow_op!(instr_pc);
                         let span = self.span_at(cur_fn_idx, instr_pc);
@@ -1848,7 +1867,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                             p_val_work += 4;
                             p_refs += 1;
                             self.operands.push(CheckedValue::from_int_metered(v));
-                            self.control.record_operands(op_len + 1);
+                            let nl = op_len + 1;
+                            if nl > peak_ops {
+                                peak_ops = nl;
+                            }
                             continue;
                         }
                         if slot.is_inline_scalar() {
@@ -1859,7 +1881,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                             p_refs += 1;
                             let copied = slot.clone();
                             self.operands.push(copied);
-                            self.control.record_operands(op_len + 1);
+                            let nl = op_len + 1;
+                            if nl > peak_ops {
+                                peak_ops = nl;
+                            }
                             continue;
                         }
                         if let Some(s) = slot.peek_str() {
@@ -1871,7 +1896,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                                 p_refs += 1;
                                 let copied = slot.clone();
                                 self.operands.push(copied);
-                                self.control.record_operands(op_len + 1);
+                                let nl = op_len + 1;
+                                if nl > peak_ops {
+                                    peak_ops = nl;
+                                }
                                 continue;
                             }
                         }
@@ -1883,7 +1911,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                             p_refs += 1;
                             let copied = slot.clone();
                             self.operands.push(copied);
-                            self.control.record_operands(op_len + 1);
+                            let nl = op_len + 1;
+                            if nl > peak_ops {
+                                peak_ops = nl;
+                            }
                             continue;
                         }
                     }
@@ -1915,7 +1946,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                                 p_val_work += 4;
                                 p_refs += 1;
                                 self.operands.push(CheckedValue::from_int_metered(v));
-                                self.control.record_operands(op_len + 1);
+                                let nl = op_len + 1;
+                                if nl > peak_ops {
+                                    peak_ops = nl;
+                                }
                                 continue;
                             }
                             if slot.is_inline_scalar() {
@@ -1926,7 +1960,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                                 p_refs += 1;
                                 let copied = slot.clone();
                                 self.operands.push(copied);
-                                self.control.record_operands(op_len + 1);
+                                let nl = op_len + 1;
+                                if nl > peak_ops {
+                                    peak_ops = nl;
+                                }
                                 continue;
                             }
                             if let Some(s) = slot.peek_str() {
@@ -1938,7 +1975,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                                     p_refs += 1;
                                     let copied = slot.clone();
                                     self.operands.push(copied);
-                                    self.control.record_operands(op_len + 1);
+                                    let nl = op_len + 1;
+                                    if nl > peak_ops {
+                                        peak_ops = nl;
+                                    }
                                     continue;
                                 }
                             }
@@ -1950,7 +1990,10 @@ impl Engine<'_, '_, '_, '_, '_> {
                                 p_refs += 1;
                                 let copied = slot.clone();
                                 self.operands.push(copied);
-                                self.control.record_operands(op_len + 1);
+                                let nl = op_len + 1;
+                                if nl > peak_ops {
+                                    peak_ops = nl;
+                                }
                                 continue;
                             }
                         }
@@ -2303,6 +2346,225 @@ impl Engine<'_, '_, '_, '_, '_> {
                     }
                     if let Some(value) = self.finish(Some(value), span)? {
                         return Ok((std::mem::take(&mut self.stdout), value));
+                    }
+                    reload_frame!();
+                }
+                OP_INC_LOCAL => {
+                    let idx = op.a as usize;
+                    let imm = (op.b as i32) as i64;
+                    let op_len = self.operands.len();
+                    if fast_rem >= 4
+                        && op_len + 2 <= self.operands.capacity()
+                        && op_len + 2 <= self.limits.max_operand_slots
+                        && idx < cur_fn.local_count
+                    {
+                        if let Some(existing) = self.local_storage[local_base + idx].as_mut() {
+                            if let Some(v) = existing.peek_int() {
+                                if let Some(res) = v.checked_add(imm) {
+                                    existing.set_int_in_place(res);
+                                    fast_rem -= 4;
+                                    p_instr += 4;
+                                    p_vm_work += 13;
+                                    p_val_work += 21;
+                                    p_nodes += 2;
+                                    p_refs += 1;
+                                    let nl = op_len + 2;
+                                    if nl > peak_ops {
+                                        peak_ops = nl;
+                                    }
+                                    pc += 3;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    self.frames.last_mut().unwrap().pc = pc;
+                    if let Some(ret) = self.exec_cold_op(cur_fn_idx, instr_pc)? {
+                        return Ok((std::mem::take(&mut self.stdout), ret));
+                    }
+                    reload_frame!();
+                }
+                OP_LOAD_LOCAL_CONST_ADD => {
+                    let idx = op.a as usize;
+                    let imm = (op.b as i32) as i64;
+                    let op_len = self.operands.len();
+                    if fast_rem >= 3
+                        && op_len + 2 <= self.operands.capacity()
+                        && op_len + 2 <= self.limits.max_operand_slots
+                        && idx < cur_fn.local_count
+                    {
+                        if let Some(slot) = self.local_storage[local_base + idx].as_ref() {
+                            if let Some(v) = slot.peek_int() {
+                                if let Some(res) = v.checked_add(imm) {
+                                    self.operands.push(CheckedValue::from_int_metered(res));
+                                    fast_rem -= 3;
+                                    p_instr += 3;
+                                    p_vm_work += 10;
+                                    p_val_work += 18;
+                                    p_nodes += 2;
+                                    p_refs += 1;
+                                    let nl = op_len + 2;
+                                    if nl > peak_ops {
+                                        peak_ops = nl;
+                                    }
+                                    pc += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    self.frames.last_mut().unwrap().pc = pc;
+                    if let Some(ret) = self.exec_cold_op(cur_fn_idx, instr_pc)? {
+                        return Ok((std::mem::take(&mut self.stdout), ret));
+                    }
+                    reload_frame!();
+                }
+                OP_CMP_LT_LOCAL_PARAM_JIF => {
+                    let lidx = op.a as usize;
+                    let pidx = op.aux as usize;
+                    let op_len = self.operands.len();
+                    if fast_rem >= 4
+                        && op_len + 2 <= self.operands.capacity()
+                        && op_len + 2 <= self.limits.max_operand_slots
+                        && lidx < cur_fn.local_count
+                        && pidx < cur_fn.arity
+                    {
+                        if let (Some(l), Some(r)) = (
+                            self.local_storage[local_base + lidx]
+                                .as_ref()
+                                .and_then(CheckedValue::peek_int),
+                            self.param_storage[param_base + pidx].peek_int(),
+                        ) {
+                            let cond = l < r;
+                            fast_rem -= 4;
+                            p_instr += 4;
+                            p_vm_work += if cond { 13 } else { 14 };
+                            p_val_work += 21;
+                            p_nodes += 1;
+                            p_refs += 2;
+                            let nl = op_len + 2;
+                            if nl > peak_ops {
+                                peak_ops = nl;
+                            }
+                            if cond {
+                                pc += 3;
+                            } else {
+                                pc = op.b as usize;
+                            }
+                            continue;
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    self.frames.last_mut().unwrap().pc = pc;
+                    if let Some(ret) = self.exec_cold_op(cur_fn_idx, instr_pc)? {
+                        return Ok((std::mem::take(&mut self.stdout), ret));
+                    }
+                    reload_frame!();
+                }
+                OP_CONST_INT32_OP => {
+                    let imm = (op.b as i32) as i64;
+                    let op_len = self.operands.len();
+                    if fast_rem >= 2
+                        && op_len > stack_base
+                        && op_len < self.operands.capacity()
+                        && op_len < self.limits.max_operand_slots
+                    {
+                        if let Some(l) = self.operands[op_len - 1].peek_int() {
+                            let res_opt = match op.aux {
+                                0 => l.checked_add(imm),
+                                1 => l.checked_sub(imm),
+                                2 => l.checked_mul(imm),
+                                _ => Some(l & imm),
+                            };
+                            if let Some(res) = res_opt {
+                                self.operands[op_len - 1].set_int_in_place(res);
+                                fast_rem -= 2;
+                                p_instr += 2;
+                                p_vm_work += 7;
+                                p_val_work += 14;
+                                p_nodes += 2;
+                                let nl = op_len + 1;
+                                if nl > peak_ops {
+                                    peak_ops = nl;
+                                }
+                                pc += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    self.frames.last_mut().unwrap().pc = pc;
+                    if let Some(ret) = self.exec_cold_op(cur_fn_idx, instr_pc)? {
+                        return Ok((std::mem::take(&mut self.stdout), ret));
+                    }
+                    reload_frame!();
+                }
+                OP_LOAD_LOCAL_READ_FIELD => {
+                    let lidx = op.aux as usize;
+                    let op_len = self.operands.len();
+                    if fast_rem >= 2
+                        && op_len < self.operands.capacity()
+                        && op_len < self.limits.max_operand_slots
+                        && lidx < cur_fn.local_count
+                    {
+                        if let Some(slot) = self.local_storage[local_base + lidx].as_ref() {
+                            let ty = &compact.schema_types[op.b as usize];
+                            if let Some(child) =
+                                self.values.field_in_window(slot, ty, op.a as usize)
+                            {
+                                self.operands.push(child);
+                                fast_rem -= 2;
+                                p_instr += 2;
+                                p_vm_work += 7;
+                                p_val_work += 10;
+                                p_refs += 2;
+                                let nl = op_len + 1;
+                                if nl > peak_ops {
+                                    peak_ops = nl;
+                                }
+                                pc += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    self.frames.last_mut().unwrap().pc = pc;
+                    if let Some(ret) = self.exec_cold_op(cur_fn_idx, instr_pc)? {
+                        return Ok((std::mem::take(&mut self.stdout), ret));
+                    }
+                    reload_frame!();
+                }
+                OP_LOAD_PARAM_READ_FIELD => {
+                    let pidx = op.aux as usize;
+                    let op_len = self.operands.len();
+                    if fast_rem >= 2
+                        && op_len < self.operands.capacity()
+                        && op_len < self.limits.max_operand_slots
+                        && pidx < cur_fn.arity
+                    {
+                        let slot = &self.param_storage[param_base + pidx];
+                        let ty = &compact.schema_types[op.b as usize];
+                        if let Some(child) = self.values.field_in_window(slot, ty, op.a as usize) {
+                            self.operands.push(child);
+                            fast_rem -= 2;
+                            p_instr += 2;
+                            p_vm_work += 7;
+                            p_val_work += 10;
+                            p_refs += 2;
+                            let nl = op_len + 1;
+                            if nl > peak_ops {
+                                peak_ops = nl;
+                            }
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    begin_slow_op!(instr_pc);
+                    self.frames.last_mut().unwrap().pc = pc;
+                    if let Some(ret) = self.exec_cold_op(cur_fn_idx, instr_pc)? {
+                        return Ok((std::mem::take(&mut self.stdout), ret));
                     }
                     reload_frame!();
                 }

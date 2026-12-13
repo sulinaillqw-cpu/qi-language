@@ -138,7 +138,7 @@ impl NativeModule {
         ctx: &mut JitContext,
         in_bytes: &[u8],
         out_buf: &mut [u8],
-    ) -> Result<(u64, usize), PodJitInputError> {
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
         match *self {
             #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
             Self::X86(ref m) => m.invoke_pod(id, ctx, in_bytes, out_buf),
@@ -779,10 +779,11 @@ pub fn try_run_pod_function(
             pod_out_ptr: std::ptr::null_mut(),
         };
 
-        let (fault, bytes_written) = match native.invoke_pod(function, &mut ctx, in_bytes, out_buf) {
-            Ok(pair) => pair,
-            Err(input_err) => return Some(Err(PodJitError::Input(input_err))),
-        };
+        let (fault, bytes_written, param_count) =
+            match native.invoke_pod(function, &mut ctx, in_bytes, out_buf) {
+                Ok(triple) => triple,
+                Err(input_err) => return Some(Err(PodJitError::Input(input_err))),
+            };
         let list_usage = *host_state.list_usage.borrow();
         let execution_usage = CheckedExecutionUsage {
             instructions: ctx.instructions,
@@ -790,7 +791,7 @@ pub fn try_run_pod_function(
             workspace_bytes: native.code_bytes() as u64,
             peak_operand_slots: 0,
             peak_frames: 1,
-            peak_frame_slots: native.param_types(function).map_or(0, |p| p.len()),
+            peak_frame_slots: param_count,
             stdout_bytes: 0,
         };
         if fault == FAULT_NONE {

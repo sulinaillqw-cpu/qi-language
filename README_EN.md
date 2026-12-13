@@ -13,7 +13,7 @@
 Embedding Python/JavaScript inside production services or AI agent gateways risks infinite loops, ReDoS regex stalls, accidental filesystem/network side effects, and unsafe rule rollouts. Qi solves all of these by design:
 
 1. **Hard Cooperative Bounds (Unified in v1.6.1)**: Every execution enforces instruction, `value_work`, memory slot, call depth, cancellation token, and wall-clock deadline limits. Default `qi run` applies a uniform **50,000,000 instructions / 10,000 ms** limit across both scalar and v13–v16 bytecode (eliminating the hidden 100k cliff and automatically halting `while true {}`), while `qi run --bounded` defaults to **100,000 instructions / 1,000 ms** — both tunable via `--max-instructions N` and `--timeout-ms M`.
-2. **409 MIPS Pure Interpreter (`lyi_vm`, Zero-`unsafe` TLS Value Pool) + Dual-Arch Unboxed Frame JIT & `.qiaot` Native AOT (`qi_jit`)**: `#![forbid(unsafe_code)]` across CLI, frontend, host SDK, `lyi_stdlib`, and `lyi_vm` (8-byte `CompactOp` stream, 32-instruction register-batched accounting, 2nd-probe lazy O(1) HashDoS-resistant `Map<K, V>` index, lock-free `u64` program/schema identities, bounded TLS node/chunk slab reuse with `#[cold]` drop separation lifting 32-thread `W3` / `interface` scaling from `3×` to **`11×–12×`**, and Bytecode `v16` native text/SWAR-accelerated AC/JSON/SSRF primitives). Paired with isolated zero-dependency **x86-64 & AArch64 Unboxed Frame/POD JIT (with POD-to-POD calls and `[T; N]` direct-to-local fusion) + Host Call Trampoline + SHA-256-sealed `.qiaot` Native AOT (`qi build --native` / `qi run-native`, C99 headers, zero JIT compile latency)** under a bounded **16 MiB / 128-program LRU resident cache**.
+2. **584 MIPS Pure Interpreter (`lyi_vm`, Exact-Accounting Superinstructions + Zero-`unsafe` TLS Value Pool) + Zero-Hash Dual-Arch Unboxed Frame JIT & `.qiaot` Native AOT (`qi_jit`)**: `#![forbid(unsafe_code)]` across CLI, frontend, host SDK, `lyi_stdlib`, and `lyi_vm` (8-byte `CompactOp` stream, 32-instruction register-batched accounting, register-cached `peak_ops`, 6 jump-target-safe exact-accounting superinstructions incl. zero-`Arc`-clone struct field reads, bounded TLS slab reuse, and Bytecode `v16` SWAR `tzcnt` + 2-byte L1-filtered AC/JSON/SSRF primitives — lifting pure-interpreter `lcg_10k` to **`584.5 MIPS` 1T / `7,873.0 MIPS` 32T** and `interface` 32T to **`113,781 RPS`**). Paired with isolated zero-dependency **x86-64 & AArch64 Unboxed Frame/POD JIT (dense O(1) `FunctionId` dispatch tables, zero SipHash: `policy table` `44–49 ns` / `347.75M RPS`, `80B+32B→80B` `57 ns` / `248.37M RPS`) + Host Call Trampoline + SHA-256-sealed `.qiaot` Native AOT** under a bounded **16 MiB / 128-program LRU resident cache**.
 3. **Unified `qi_std.math` Dispatch Layer, Markov-2 Hot/Cold Vault Linkage, First-Class `policy table` & 3-Tier Binary Model (v1.6.1–v1.8.0)**:
    - **v1.8.0 Unified `qi_std.math`, Markov-2 + Semantic Vault Linkage & Live 5-Library Jin Tier-2 Interop**:
      - **Embedded `qi_std.math` Dispatch Layer** (CLI, `qi_host_sdk`, and `qi_wasm`): `@layout(c)` `64B → 32B` hardware-calibrated heterogeneous router `route_math_op` compiled via Unboxed Frame JIT (**`82 ns` / `12.13M RPS` 1T, `190.07M RPS` 32T**), routing across all 11 modern math families while hard-rejecting high-D FMM (`dim != 3` → `-101`), un-reranked 1-bit HDC (`-102`), probabilistic Bloom on exact security (`-103`), naive BF16 on exact/ill-conditioned solvers (`-104`), and forced CPU PCIe offload of dense GPU batches > 16 KiB (`-105`); plus high-level `Motor3D`, `Ball64`, `Point3D`, `SpectralOp`/`fwht_small`, `SparseGraph`, `TtMpo4`, `SymplecticOrbit`, and validated `TensorView128` constructors;
@@ -74,26 +74,26 @@ See [`scripts/bench/README.md`](scripts/bench/README.md) for methodology details
 
 | Workload | 1 Thread | **32 Threads** | Scaling & Delta vs v1.7.0 |
 | --- | ---: | ---: | --- |
-| **`CompiledDecisionTree`** (64 rules × 4 dims) | **17.4 ns** · 57.42M RPS | **991.23M RPS** | **17.26×** (zero-`unsafe` L1 array tree ↑) |
-| **First-Class `policy table`** (64 rules × 2 dims, BSP → JIT) | **79 ns** · 12.59M RPS | **209.95M RPS** | **16.67×** (32T `+30.5%` ↑; `QI4801`–`QI4803`) |
-| **Unboxed Frame/POD JIT `80B+32B→80B`** (Rust direct) | **101 ns** · 9.92M RPS | **146.89M RPS** | **14.81×** (zero-box native code →) |
-| **`qi_std.math.route_math_op`** (`64B→32B` 11-family math router JIT) | **82 ns** · 12.13M RPS | **190.07M RPS** | **15.66×** (new in v1.8.0; hard anti-misuse gate) |
-| **`qi_runtime_invoke_pod`** (C ABI DLL) | **194 ns** · 5.14M RPS | **87.92M RPS** | **17.09×** (32T `+13.7%` ↑, `live_handles = 0`) |
-| **`qi_runtime_registry_invoke_pod`** (C ABI RCU) | **272 ns** · 3.67M RPS | **61.67M RPS** | **16.79×** (1T `+7.3%` ↑ / 32T `+7.0%` ↑, `live_handles = 0`) |
-| **`qi_ext/curriculum` `216B→160B`** (`[Int; 16]` + `Decimal`) | **310 ns** · 3.26M RPS | **33.13M RPS** | **10.15×** (keeps **51× speedup** vs v1.6.2 →) |
+| **`CompiledDecisionTree`** (64 rules × 4 dims) | **14.4 ns** · 69.65M RPS | **1,023.52M RPS** | **14.70×** (zero-`unsafe` L1 array tree, crosses **1B RPS ↑↑**) |
+| **First-Class `policy table`** (64 rules × 2 dims, BSP → JIT) | **44–49 ns** · 22.66M RPS | **347.75M RPS** | **16.97×** (1T **1.80×** / 32T **+116% ↑↑↑**) |
+| **Unboxed Frame/POD JIT `80B+32B→80B`** (Rust direct) | **57 ns** · 17.68M RPS | **248.37M RPS** | **14.17×** (1T **1.63×** / 32T **+42.2% ↑↑↑**) |
+| **`qi_std.math.route_math_op`** (`64B→32B` 11-family math router JIT) | **51–62 ns** · 19.51M RPS | **282.72M RPS** | **17.65×** (new in v1.8.0; zero-hash dense dispatch ↑↑↑) |
+| **`qi_runtime_invoke_pod`** (C ABI DLL) | **147 ns** · 6.79M RPS | **109.67M RPS** | **16.15×** (1T **+28.6%** / 32T **+49.0% ↑↑↑**, `live_handles = 0`) |
+| **`qi_runtime_registry_invoke_pod`** (C ABI RCU) | **270 ns** · 3.71M RPS | **68.68M RPS** | **18.52×** (1T **+8.5%** / 32T **+19.1% ↑↑**, `live_handles = 0`) |
+| **`qi_ext/curriculum` `216B→160B`** (`[Int; 16]` + `Decimal`) | **240 ns** · 4.12M RPS | **42.73M RPS** | **10.36×** (1T **+16.7%** / 32T **+12.7% ↑↑**, **66×** vs v1.6.2) |
 | **Python `invoke_frame_batch`** (`ctypes`, N=10,000) | **130 ns** · **7.72M RPS** | — | **17.55×** over single `2.275 µs` (`live_handles = 0`) |
 | **Node.js `invokeFrameBatch`** (`N-API`, N=10,000) | **129 ns** · **7.74M RPS** | — | **3.46×** over single `0.447 µs` (`live_handles = 0`) |
-| **`NodeVault` Regime A** (cap 64, 95/5) | **51 ns** · 19.74M RPS | **75.51M RPS** | **3.82×** (with L1 hot-entry scan + Markov-2) |
-| **`SemanticVaultRouter` Hot L1 Hit** (`1,024×64D` L1 exact tier) | **377 ns** · **2.65M RPS** | **34.53M RPS** | **13.03×** (new in v1.8.0; nanosecond tier, `peak=33/64` ↑↑↑) |
-| **`SemanticVaultRouter` Cold Scan** (`1,024×64D` 2-bit SWAR + FP32) | **3.19 µs** · 313.8k RPS | **4.28M RPS** | **13.64×** (new in v1.8.0; full cold scan + exact FP32 + Markov-2) |
-| **`AdaptiveGuardChain`** (300 rules + SWAR/L1 AC) | **328 ns** · 3.05M RPS | **35.46M RPS** | **11.62×** (flat →) |
-| **Resident Byte-Class AC DFA** (`lyi_stdlib`, 3,200 × 2 KB, 0-copy) | **600 ns** · 1,669.3k RPS | **20.60M RPS** | **12.34×** (O(N) anti-ReDoS, nanosecond tier →) |
-| **Compiler Auto-AC Fusion** (8 `.contains \|\|` × 2 KB, pure `.qi`) | **2.01 µs** · 497.2k RPS | **6.01M RPS** | **12.10×** (flat →) |
-| **`qi_std.pattern.ac_first`** (sandboxed, 3,200 × 2 KB) | **83.19 µs** · 12.0k RPS | **0.29M RPS** | **24.43×** (incl. 80 KB pattern copy per call →) |
-| **Scalar JIT `lcg_10k`** (170,010 exact checked ins) | **12.58 µs** · 13.52 BIPS | **187.35 BIPS** | **13.86×** (1T flat →) |
-| **Pure-VM `lyi_vm` `lcg_10k`** (0% JIT, zero-`unsafe`) | **431.7 µs** · **393.8 MIPS** | **5,240.5 MIPS** | **13.31×** (zero-`unsafe` interpreter →) |
-| **Pure-VM `lyi_vm` `W3`** (0% JIT, 1,000× 10-field Struct+Enum) | **738.0 µs** · 1,355 RPS | **16,692 RPS** | **12.32×** (keeps 3.8× jump over v1.6.2 →) |
-| **Pure-VM `lyi_vm` `interface`** (0% JIT, 300 vtable calls) | **133.6 µs** · 7,486 RPS | **78,651 RPS** | **10.51×** (keeps 2.9× jump over v1.6.2 →) |
+| **`NodeVault` Regime A** (cap 64, 95/5) | **45 ns** · 22.19M RPS | **250.37M RPS** | **11.28×** (64B cache-line isolated, 32T **+205% ↑↑↑**) |
+| **`SemanticVaultRouter` Hot L1 Hit** (`1,024×64D` L1 exact tier) | **358 ns** · **2.79M RPS** | **37.38M RPS** | **13.38×** (new in v1.8.0; nanosecond tier, `peak=33/64` ↑↑↑) |
+| **`SemanticVaultRouter` Cold Scan** (`1,024×64D` 2-bit SWAR + FP32) | **3.02 µs** · 331.5k RPS | **4.72M RPS** | **14.24×** (new in v1.8.0; full cold scan + exact FP32 + Markov-2 ↑↑) |
+| **`AdaptiveGuardChain`** (300 rules + SWAR/L1 AC) | **170 ns** · 5.89M RPS | **91.61M RPS** | **15.54×** (1T **1.78×** / 32T **2.36× ↑↑↑**) |
+| **Resident Byte-Class AC DFA** (`lyi_stdlib`, 3,200 × 2 KB, 0-copy) | **240 ns** · 4,212.2k RPS | **70.14M RPS** | **16.65×** (SWAR `tzcnt` + 2B filter, 1T **2.46×** / 32T **2.83× ↑↑↑**) |
+| **Compiler Auto-AC Fusion** (8 `.contains \|\|` × 2 KB, pure `.qi`) | **1.97 µs** · 507.9k RPS | **6.57M RPS** | **12.94×** (32T **+5.0% ↑**) |
+| **`qi_std.pattern.ac_first`** (sandboxed, 3,200 × 2 KB) | **76.63 µs** · 13.0k RPS | **0.34M RPS** | **25.91×** (32T **+9.7% ↑**, incl. 80 KB pattern copy per call) |
+| **Scalar JIT `lcg_10k`** (170,010 exact checked ins) | **11.19 µs** · **15.19 BIPS** | **201.64 BIPS** | **13.28×** (1T breaks 12 µs **+12.3% ↑↑**) |
+| **Pure-VM `lyi_vm` `lcg_10k`** (0% JIT, zero-`unsafe`) | **290.9 µs** · **584.5 MIPS** | **7,873.0 MIPS** | **13.47×** (exact superinstructions, 1T **+42.9%** / 32T **+32.5% ↑↑↑**) |
+| **Pure-VM `lyi_vm` `W3`** (0% JIT, 1,000× 10-field Struct+Enum) | **633.1 µs** · 1,580 RPS | **21,440 RPS** | **14.28×** (1T **+6.0%** / 32T **+18.8% ↑↑**) |
+| **Pure-VM `lyi_vm` `interface`** (0% JIT, 300 vtable calls) | **118.7 µs** · 8,427 RPS | **113,781 RPS** | **14.10×** (1T **+12.6%** / 32T **+27.9% ↑↑**) |
 
 ### Part B — Live Qi v1.8.0 ↔ Jin v30.1 All 5 Tier-2 Math Libraries Zero-JSON Interop (`lyi-cabi/1.0` + `JTP-1`)
 

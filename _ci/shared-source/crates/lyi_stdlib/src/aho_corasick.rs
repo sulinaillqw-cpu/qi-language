@@ -45,6 +45,10 @@ pub struct ByteClassAhoCorasick {
     /// branchless zero-`unsafe` 8-byte SWAR skipping.
     swar_starts: [u8; 3],
     swar_count: u8,
+    /// When `swar_count == 1` and the unique depth-1 state is non-accepting, `d1_next_valid[b]`
+    /// is `1` iff byte `b` keeps the DFA out of state `0` (exact 2-byte L1 root-pair filter).
+    d1_next_valid: [u8; 256],
+    d1_has_filter: bool,
     stride: usize,
     num_states: usize,
     num_patterns: usize,
@@ -252,12 +256,27 @@ impl ByteClassAhoCorasick {
         } else {
             0
         };
+        let mut d1_next_valid = [1u8; 256];
+        let mut d1_has_filter = false;
+        if swar_count == 1 {
+            let st1 = root_next[start_bytes[0] as usize] as usize;
+            if st1 != 0 && output_span[st1].1 == 0 {
+                let row_off = st1 * stride;
+                for b in 0..256usize {
+                    let cls = byte_classes[b] as usize;
+                    d1_next_valid[b] = u8::from(trans[row_off + cls] != 0);
+                }
+                d1_has_filter = true;
+            }
+        }
 
         Ok(Self {
             byte_classes,
             root_next,
             swar_starts: start_bytes,
             swar_count,
+            d1_next_valid,
+            d1_has_filter,
             stride,
             num_states,
             num_patterns: patterns.len(),
@@ -271,52 +290,61 @@ impl ByteClassAhoCorasick {
 
     /// Exact zero-`unsafe` root-state skip: advances from `pos` across bytes that
     /// keep the DFA in state `0` (cannot possibly emit a match), stopping at the
-    /// first byte that leaves state `0` or at `end`.
+    /// first byte that leaves state `0` (and survives exact depth-2 filtering when
+    /// `swar_count == 1`) or at `end`.
     #[inline]
     fn skip_root(&self, bytes: &[u8], mut pos: usize, end: usize) -> usize {
         if self.swar_count != 0 {
             const LO: u64 = 0x0101_0101_0101_0101;
             const HI: u64 = 0x8080_8080_8080_8080;
             #[inline(always)]
-            fn has_byte(word: u64, splat: u64) -> bool {
+            fn byte_mask(word: u64, splat: u64) -> u64 {
                 let x = word ^ splat;
-                (x.wrapping_sub(LO) & !x & HI) != 0
+                x.wrapping_sub(LO) & !x & HI
             }
             let s0 = (self.swar_starts[0] as u64) * LO;
             match self.swar_count {
                 1 => {
-                    while pos + 8 <= end {
-                        let w = u64::from_ne_bytes([
-                            bytes[pos],
-                            bytes[pos + 1],
-                            bytes[pos + 2],
-                            bytes[pos + 3],
-                            bytes[pos + 4],
-                            bytes[pos + 5],
-                            bytes[pos + 6],
-                            bytes[pos + 7],
-                        ]);
-                        if has_byte(w, s0) {
-                            break;
+                    if self.d1_has_filter {
+                        let d1v = &self.d1_next_valid;
+                        while pos + 8 <= end {
+                            let w = u64::from_le_bytes(
+                                bytes[pos..pos + 8].try_into().unwrap(),
+                            );
+                            let m = byte_mask(w, s0);
+                            if m == 0 {
+                                pos += 8;
+                                continue;
+                            }
+                            let hit = pos + ((m.trailing_zeros() as usize) >> 3);
+                            if hit + 1 < end && d1v[bytes[hit + 1] as usize] == 0 {
+                                pos = hit + 2;
+                                continue;
+                            }
+                            return hit;
                         }
-                        pos += 8;
+                    } else {
+                        while pos + 8 <= end {
+                            let w = u64::from_le_bytes(
+                                bytes[pos..pos + 8].try_into().unwrap(),
+                            );
+                            let m = byte_mask(w, s0);
+                            if m != 0 {
+                                return pos + ((m.trailing_zeros() as usize) >> 3);
+                            }
+                            pos += 8;
+                        }
                     }
                 }
                 2 => {
                     let s1 = (self.swar_starts[1] as u64) * LO;
                     while pos + 8 <= end {
-                        let w = u64::from_ne_bytes([
-                            bytes[pos],
-                            bytes[pos + 1],
-                            bytes[pos + 2],
-                            bytes[pos + 3],
-                            bytes[pos + 4],
-                            bytes[pos + 5],
-                            bytes[pos + 6],
-                            bytes[pos + 7],
-                        ]);
-                        if has_byte(w, s0) || has_byte(w, s1) {
-                            break;
+                        let w = u64::from_le_bytes(
+                            bytes[pos..pos + 8].try_into().unwrap(),
+                        );
+                        let m = byte_mask(w, s0) | byte_mask(w, s1);
+                        if m != 0 {
+                            return pos + ((m.trailing_zeros() as usize) >> 3);
                         }
                         pos += 8;
                     }
@@ -325,35 +353,34 @@ impl ByteClassAhoCorasick {
                     let s1 = (self.swar_starts[1] as u64) * LO;
                     let s2 = (self.swar_starts[2] as u64) * LO;
                     while pos + 8 <= end {
-                        let w = u64::from_ne_bytes([
-                            bytes[pos],
-                            bytes[pos + 1],
-                            bytes[pos + 2],
-                            bytes[pos + 3],
-                            bytes[pos + 4],
-                            bytes[pos + 5],
-                            bytes[pos + 6],
-                            bytes[pos + 7],
-                        ]);
-                        if has_byte(w, s0) || has_byte(w, s1) || has_byte(w, s2) {
-                            break;
+                        let w = u64::from_le_bytes(
+                            bytes[pos..pos + 8].try_into().unwrap(),
+                        );
+                        let m = byte_mask(w, s0) | byte_mask(w, s1) | byte_mask(w, s2);
+                        if m != 0 {
+                            return pos + ((m.trailing_zeros() as usize) >> 3);
                         }
                         pos += 8;
                     }
                 }
             }
         } else {
-            // 4-byte unrolled parallel L1 LUT skip (exact for any small/sparse pattern set).
+            // 8-byte unrolled parallel L1 LUT skip (zero per-byte bounds checks via slice chunks).
             let rn = &self.root_next;
-            while pos + 4 <= end {
-                let any = rn[bytes[pos] as usize]
-                    | rn[bytes[pos + 1] as usize]
-                    | rn[bytes[pos + 2] as usize]
-                    | rn[bytes[pos + 3] as usize];
-                if any != 0 {
+            let tail = &bytes[pos..end];
+            for chunk in tail.chunks_exact(8) {
+                let any0 = rn[chunk[0] as usize]
+                    | rn[chunk[1] as usize]
+                    | rn[chunk[2] as usize]
+                    | rn[chunk[3] as usize];
+                let any1 = rn[chunk[4] as usize]
+                    | rn[chunk[5] as usize]
+                    | rn[chunk[6] as usize]
+                    | rn[chunk[7] as usize];
+                if (any0 | any1) != 0 {
                     break;
                 }
-                pos += 4;
+                pos += 8;
             }
         }
         let rn = &self.root_next;

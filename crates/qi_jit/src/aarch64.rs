@@ -16,8 +16,8 @@ use lyi_diagnostics::Span;
 use crate::memory::ExecutableBuffer;
 use crate::x86_64::{
     align_up, compute_basic_blocks, compute_stack_depths, find_eligible_functions,
-    find_pod_eligible_functions, resolve_pod_schema_struct, resolve_pod_type, JitContext,
-    JitPodType, PodEntryMeta, PodJitInputError, CANCEL_STRIDE, FAULT_ASSERT_FAILED,
+    find_pod_eligible_functions, map_to_dense, resolve_pod_schema_struct, resolve_pod_type,
+    JitContext, JitPodType, PodEntryMeta, PodJitInputError, CANCEL_STRIDE, FAULT_ASSERT_FAILED,
     FAULT_CALL_DEPTH, FAULT_DIV_ZERO, FAULT_FLOAT_DIV_ZERO, FAULT_FLOAT_NON_FINITE,
     FAULT_FLOAT_OUT_OF_RANGE, FAULT_INT_OVERFLOW, FAULT_LIMIT_INSTRUCTIONS, FAULT_NONE,
     FAULT_SHIFT_RANGE, MAX_POD_STACK_ARENA_BYTES, OFF_CALL_DEPTH, OFF_ENTRY_RSP, OFF_FAULT_CODE,
@@ -31,11 +31,11 @@ use crate::x86_64::{
 /// executable memory region.
 pub struct CompiledAArch64Module {
     buffer: ExecutableBuffer,
-    entries: HashMap<u32, usize>,
-    pod_entries: HashMap<u32, PodEntryMeta>,
+    entries: Box<[Option<usize>]>,
+    pod_entries: Box<[Option<PodEntryMeta>]>,
     spans: HashMap<u32, Vec<Span>>,
-    return_types: HashMap<u32, Type>,
-    param_types: HashMap<u32, Vec<Type>>,
+    return_types: Box<[Option<Type>]>,
+    param_types: Box<[Option<Vec<Type>>]>,
 }
 
 impl CompiledAArch64Module {
@@ -47,20 +47,32 @@ impl CompiledAArch64Module {
         self.buffer.code_bytes()
     }
 
+    #[inline(always)]
     pub fn has_function(&self, id: FunctionId) -> bool {
-        self.entries.contains_key(&id.raw())
+        self.entries
+            .get(id.raw() as usize)
+            .is_some_and(Option::is_some)
     }
 
+    #[inline(always)]
     pub fn has_pod_function(&self, id: FunctionId) -> bool {
-        self.pod_entries.contains_key(&id.raw())
+        self.pod_entries
+            .get(id.raw() as usize)
+            .is_some_and(Option::is_some)
     }
 
+    #[inline(always)]
     pub fn param_types(&self, id: FunctionId) -> Option<&[Type]> {
-        self.param_types.get(&id.raw()).map(Vec::as_slice)
+        self.param_types
+            .get(id.raw() as usize)
+            .and_then(|o| o.as_deref())
     }
 
+    #[inline(always)]
     pub fn return_type(&self, id: FunctionId) -> Option<&Type> {
-        self.return_types.get(&id.raw())
+        self.return_types
+            .get(id.raw() as usize)
+            .and_then(Option::as_ref)
     }
 
     pub fn fault_span(&self, fn_id: u32, pc: usize) -> Option<Span> {
@@ -68,8 +80,9 @@ impl CompiledAArch64Module {
     }
 
     #[cfg(all(target_arch = "aarch64", unix))]
+    #[inline]
     pub fn invoke(&self, id: FunctionId, ctx: &mut JitContext, args: &[i64]) -> u64 {
-        let offset = self.entries[&id.raw()];
+        let offset = self.entries[id.raw() as usize].expect("verified AArch64 JIT entry");
         // SAFETY: `offset` points to a valid AAPCS64 trampoline inside W^X RX buffer.
         unsafe {
             let entry_ptr = self.buffer.as_ptr().add(offset);
@@ -80,14 +93,17 @@ impl CompiledAArch64Module {
     }
 
     #[cfg(all(target_arch = "aarch64", unix))]
+    #[inline]
     pub fn invoke_pod(
         &self,
         id: FunctionId,
         ctx: &mut JitContext,
         in_bytes: &[u8],
         out_buf: &mut [u8],
-    ) -> Result<(u64, usize), PodJitInputError> {
-        let meta = &self.pod_entries[&id.raw()];
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        let meta = self.pod_entries[id.raw() as usize]
+            .as_ref()
+            .expect("verified AArch64 POD JIT entry");
         if in_bytes.len() != meta.in_bytes {
             return Err(PodJitInputError::SizeMismatch {
                 direction: "input",
@@ -117,7 +133,7 @@ impl CompiledAArch64Module {
                 });
             }
         }
-        if meta.out_bytes > 0 {
+        if meta.out_has_padding && meta.out_bytes > 0 {
             out_buf[..meta.out_bytes].fill(0);
         }
         // SAFETY: `meta.entry_offset` points to a verified AAPCS64 POD trampoline inside
@@ -128,7 +144,10 @@ impl CompiledAArch64Module {
                 std::mem::transmute(entry_ptr);
             func(ctx as *mut JitContext, in_bytes.as_ptr(), out_buf.as_mut_ptr())
         };
-        Ok((fault, meta.out_bytes))
+        if fault != FAULT_NONE && meta.out_bytes > 0 {
+            out_buf[..meta.out_bytes].fill(0);
+        }
+        Ok((fault, meta.out_bytes, meta.param_count))
     }
 
     #[cfg(not(all(target_arch = "aarch64", unix)))]
@@ -143,8 +162,8 @@ impl CompiledAArch64Module {
         _ctx: &mut JitContext,
         _in_bytes: &[u8],
         _out_buf: &mut [u8],
-    ) -> Result<(u64, usize), PodJitInputError> {
-        Ok((crate::x86_64::FAULT_CANCELLED, 0))
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        Ok((crate::x86_64::FAULT_CANCELLED, 0, 0))
     }
 }
 
@@ -865,6 +884,8 @@ pub(crate) fn emit_aarch64_module_bytes(
             continue;
         }
         let out_bytes = ret_layout.size();
+        let out_has_padding = ret_layout.has_padding();
+        let param_count = sig.parameter_types.len();
 
         asm.align64();
         let entry_offset = asm.byte_pos();
@@ -875,6 +896,8 @@ pub(crate) fn emit_aarch64_module_bytes(
                 entry_offset,
                 in_bytes,
                 out_bytes,
+                out_has_padding,
+                param_count,
                 float_offsets,
                 bool_offsets,
             },
@@ -908,14 +931,15 @@ pub fn compile_program(
     else {
         return Ok(None);
     };
+    let num_fns = program.functions.len();
     let buffer = ExecutableBuffer::from_code(&bytes)?;
     Ok(Some(CompiledAArch64Module {
         buffer,
-        entries,
-        pod_entries,
+        entries: map_to_dense(entries, num_fns),
+        pod_entries: map_to_dense(pod_entries, num_fns),
         spans,
-        return_types,
-        param_types,
+        return_types: map_to_dense(return_types, num_fns),
+        param_types: map_to_dense(param_types, num_fns),
     }))
 }
 

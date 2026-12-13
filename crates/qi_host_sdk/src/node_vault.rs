@@ -33,7 +33,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::limits::{OperationLimits, OperationUsage, Stage};
@@ -304,16 +304,30 @@ struct RegionWriterState<V> {
 const HOT_RING_SIZE: usize = 64; // power of 2 sampled hot-hit feedback ring
 
 #[repr(align(64))]
+struct AlignedEpoch(AtomicU64);
+
+#[repr(align(64))]
+struct AlignedHotRing {
+    cursor: AtomicUsize,
+    ring: [AtomicU64; HOT_RING_SIZE],
+}
+
+#[repr(align(64))]
+struct AlignedWriter<V> {
+    busy: AtomicBool,
+    lock: Mutex<RegionWriterState<V>>,
+}
+
+/// Each hot-read, sampled-ring, and cold-writer field sits on its own 64-byte cache line
+/// so 32-thread cold promotions NEVER invalidate the L1 cache line holding `epoch`!
+#[repr(align(64))]
 struct VaultRegion<V> {
     max_nodes: usize,
     max_bytes: usize,
-    epoch: AtomicU64,
+    epoch: AlignedEpoch,
     snapshot: RwLock<Arc<FlatRegionSnapshot<V>>>,
-    writer: Mutex<RegionWriterState<V>>,
-    /// Lock-free sampled hot-hit feedback ring so TinyLFU sees hot resident frequencies
-    /// without ever touching a lock or bouncing cache lines on hot hits (1-in-64 sampled).
-    hot_ring: [AtomicU64; HOT_RING_SIZE],
-    hot_ring_cursor: AtomicUsize,
+    writer: AlignedWriter<V>,
+    hot_ring: AlignedHotRing,
 }
 
 impl<V> VaultRegion<V> {
@@ -321,27 +335,32 @@ impl<V> VaultRegion<V> {
         Self {
             max_nodes: max_nodes.max(1),
             max_bytes,
-            epoch: AtomicU64::new(1),
+            epoch: AlignedEpoch(AtomicU64::new(1)),
             snapshot: RwLock::new(Arc::new(FlatRegionSnapshot::empty(1))),
-            writer: Mutex::new(RegionWriterState {
-                slots: Vec::with_capacity(max_nodes.min(256)),
-                sketch: TinyLfuSketch::new(aging_window),
-                tick: 0,
-                resident_bytes: 0,
-            }),
-            hot_ring: std::array::from_fn(|_| AtomicU64::new(0)),
-            hot_ring_cursor: AtomicUsize::new(0),
+            writer: AlignedWriter {
+                busy: AtomicBool::new(false),
+                lock: Mutex::new(RegionWriterState {
+                    slots: Vec::with_capacity(max_nodes.min(256)),
+                    sketch: TinyLfuSketch::new(aging_window),
+                    tick: 0,
+                    resident_bytes: 0,
+                }),
+            },
+            hot_ring: AlignedHotRing {
+                cursor: AtomicUsize::new(0),
+                ring: std::array::from_fn(|_| AtomicU64::new(0)),
+            },
         }
     }
 
     #[inline]
     fn record_hot_sample(&self, key: u64) {
-        let idx = self.hot_ring_cursor.fetch_add(1, Ordering::Relaxed) & (HOT_RING_SIZE - 1);
-        self.hot_ring[idx].store(key, Ordering::Relaxed);
+        let idx = self.hot_ring.cursor.fetch_add(1, Ordering::Relaxed) & (HOT_RING_SIZE - 1);
+        self.hot_ring.ring[idx].store(key, Ordering::Relaxed);
     }
 
     fn drain_hot_samples_into(&self, st: &mut RegionWriterState<V>) {
-        for cell in &self.hot_ring {
+        for cell in &self.hot_ring.ring {
             let k = cell.swap(0, Ordering::Relaxed);
             if k != 0 {
                 st.sketch.increment(k);
@@ -364,6 +383,7 @@ const VAULT_COUNTER_STRIPES: usize = 64;
 struct PaddedCounter {
     hits: AtomicU64,
     misses: AtomicU64,
+    cold_bypasses: AtomicU64,
 }
 
 impl Default for PaddedCounter {
@@ -371,6 +391,7 @@ impl Default for PaddedCounter {
         Self {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            cold_bypasses: AtomicU64::new(0),
         }
     }
 }
@@ -525,7 +546,6 @@ pub struct NodeVault<V: Send + Sync + 'static> {
     peak_resident_nodes: AtomicUsize,
     resident_bytes: AtomicUsize,
     evictions: AtomicU64,
-    cold_bypasses: AtomicU64,
     /// EWMA cold ratio in permille (`0..=1000`), updated periodically on cold path.
     cold_ratio_permille: AtomicU64,
     active_admission_k: AtomicU64,
@@ -586,7 +606,6 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
             peak_resident_nodes: AtomicUsize::new(0),
             resident_bytes: AtomicUsize::new(0),
             evictions: AtomicU64::new(0),
-            cold_bypasses: AtomicU64::new(0),
             cold_ratio_permille: AtomicU64::new(0),
             active_admission_k: AtomicU64::new(config.base_admission_k.max(1) as u64),
             markov2: Mutex::new(Markov2Table::new(prefetch_cfg.table_buckets)),
@@ -627,33 +646,58 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
         let key = Self::non_zero_key(raw_key);
         let ridx = self.region_index(key);
         let region = &self.regions[ridx];
-        let cur_epoch = region.epoch.load(Ordering::Relaxed);
+        let cur_epoch = region.epoch.0.load(Ordering::Relaxed);
         let mut f_opt = Some(f);
 
         // 1. Ultra-fast zero-lock TLS snapshot probe (0 RwLock, 0 Arc::clone on hit!).
+        // Check MRU slot 0 directly before scanning slots 1..TLS_VAULT_SLOTS.
         let mut stripe_idx = 0usize;
         let mut sample_hot = false;
         let tls_hit = TLS_VAULT.with(|cell| {
             if let Ok(mut cache) = cell.try_borrow_mut() {
                 stripe_idx = cache.stripe;
-                for slot in &cache.slots {
+                let s0 = &cache.slots[0];
+                if s0.vault_id == self.vault_id && s0.region_idx == ridx && s0.epoch == cur_epoch {
+                    if let Some(ref any_snap) = s0.snap {
+                        if let Some(snap) = any_snap.downcast_ref::<FlatRegionSnapshot<V>>() {
+                            if let Some(val) = snap.get(key) {
+                                if let Some(cb) = f_opt.take() {
+                                    let out = cb(val);
+                                    cache.hit_sample_tick = cache.hit_sample_tick.wrapping_add(1);
+                                    if (cache.hit_sample_tick & 63) == 0 {
+                                        sample_hot = true;
+                                    }
+                                    return Some(out);
+                                }
+                            }
+                            return None;
+                        }
+                    }
+                }
+                let mut found_idx = None;
+                for idx in 1..TLS_VAULT_SLOTS {
+                    let slot = &cache.slots[idx];
                     if slot.vault_id == self.vault_id
                         && slot.region_idx == ridx
                         && slot.epoch == cur_epoch
                     {
-                        if let Some(ref any_snap) = slot.snap {
-                            if let Some(snap) = any_snap.downcast_ref::<FlatRegionSnapshot<V>>() {
-                                if let Some(val) = snap.get(key) {
-                                    if let Some(cb) = f_opt.take() {
-                                        let out = cb(val);
-                                        cache.hit_sample_tick = cache.hit_sample_tick.wrapping_add(1);
-                                        if (cache.hit_sample_tick & 63) == 0 {
-                                            sample_hot = true;
-                                        }
-                                        return Some(out);
+                        found_idx = Some(idx);
+                        break;
+                    }
+                }
+                if let Some(idx) = found_idx {
+                    cache.slots.swap(0, idx);
+                    if let Some(ref any_snap) = cache.slots[0].snap {
+                        if let Some(snap) = any_snap.downcast_ref::<FlatRegionSnapshot<V>>() {
+                            if let Some(val) = snap.get(key) {
+                                if let Some(cb) = f_opt.take() {
+                                    let out = cb(val);
+                                    cache.hit_sample_tick = cache.hit_sample_tick.wrapping_add(1);
+                                    if (cache.hit_sample_tick & 63) == 0 {
+                                        sample_hot = true;
                                     }
+                                    return Some(out);
                                 }
-                                return None;
                             }
                         }
                     }
@@ -709,8 +753,8 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
         let (cold_val, node_bytes) = cold_loader()?;
         let res = (f_opt.take().expect("callback unused"))(&cold_val);
 
-        // 4. Opportunistic non-blocking TinyLFU promotion (`try_lock` prevents 32T stalls).
-        self.try_promote(region, key, cold_val, node_bytes, false);
+        // 4. Opportunistic non-blocking TinyLFU promotion (`writer_busy` + `try_lock` prevents 32T stalls).
+        self.try_promote(region, key, cold_val, node_bytes, false, stripe_idx);
         Ok(res)
     }
 
@@ -730,7 +774,7 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
             return None;
         }
         let region = &self.regions[0];
-        let cur_epoch = region.epoch.load(Ordering::Relaxed);
+        let cur_epoch = region.epoch.0.load(Ordering::Relaxed);
         let mut f_opt = Some(f);
         let mut stripe_idx = 0usize;
         let mut sample_key = 0u64;
@@ -839,7 +883,7 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
         let key = Self::non_zero_key(raw_key);
         let ridx = self.region_index(key);
         let region = &self.regions[ridx];
-        let cur_epoch = region.epoch.load(Ordering::Relaxed);
+        let cur_epoch = region.epoch.0.load(Ordering::Relaxed);
         let tls_found = TLS_VAULT.with(|cell| {
             if let Ok(cache) = cell.try_borrow() {
                 for slot in &cache.slots {
@@ -889,7 +933,10 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
         let key = Self::non_zero_key(raw_key);
         let ridx = self.region_index(key);
         let region = &self.regions[ridx];
-        self.try_promote(region, key, val, node_bytes, true);
+        let stripe_idx = TLS_VAULT
+            .try_with(|c| c.try_borrow().map(|b| b.stripe).unwrap_or(0))
+            .unwrap_or(0);
+        self.try_promote(region, key, val, node_bytes, true, stripe_idx);
         self.markov2_prefetches.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -996,11 +1043,28 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
         val: Arc<V>,
         node_bytes: usize,
         markov_prefetched: bool,
+        stripe_idx: usize,
     ) {
-        let Ok(mut st) = region.writer.try_lock() else {
-            self.cold_bypasses.fetch_add(1, Ordering::Relaxed);
+        if region.writer.busy.load(Ordering::Relaxed) {
+            self.stripes[stripe_idx]
+                .cold_bypasses
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Ok(mut st) = region.writer.lock.try_lock() else {
+            self.stripes[stripe_idx]
+                .cold_bypasses
+                .fetch_add(1, Ordering::Relaxed);
             return;
         };
+        region.writer.busy.store(true, Ordering::Relaxed);
+        struct BusyReset<'a>(&'a AtomicBool);
+        impl Drop for BusyReset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Relaxed);
+            }
+        }
+        let _busy_guard = BusyReset(&region.writer.busy);
 
         // Drain sampled hot-hit feedback into TinyLFU sketch BEFORE admission/eviction!
         region.drain_hot_samples_into(&mut st);
@@ -1029,7 +1093,9 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
 
         // If byte cap is configured and a single node exceeds the entire region byte budget, bypass.
         if region.max_bytes > 0 && node_bytes > region.max_bytes {
-            self.cold_bypasses.fetch_add(1, Ordering::Relaxed);
+            self.stripes[stripe_idx]
+                .cold_bypasses
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
 
@@ -1056,7 +1122,9 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
 
         // Full pool: apply TinyLFU admission threshold (`freq >= k_thresh`) AND compare against victim!
         if freq < k_thresh {
-            self.cold_bypasses.fetch_add(1, Ordering::Relaxed);
+            self.stripes[stripe_idx]
+                .cold_bypasses
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
 
@@ -1079,7 +1147,9 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
             if !evicted_any && freq <= victim_freq {
                 // Require strictly hotter candidate than the coldest resident slot so equal-cold
                 // noise keys never churn the snapshot epoch under steady hot regimes.
-                self.cold_bypasses.fetch_add(1, Ordering::Relaxed);
+                self.stripes[stripe_idx]
+                    .cold_bypasses
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             }
             let removed = st.slots.swap_remove(victim_idx);
@@ -1105,12 +1175,12 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
     }
 
     fn publish_region_snapshot(&self, region: &VaultRegion<V>, slots: &[ResidentSlot<V>]) {
-        let next_epoch = region.epoch.load(Ordering::Relaxed).wrapping_add(1).max(1);
+        let next_epoch = region.epoch.0.load(Ordering::Relaxed).wrapping_add(1).max(1);
         let new_snap = Arc::new(FlatRegionSnapshot::build(next_epoch, slots));
         if let Ok(mut guard) = region.snapshot.write() {
             *guard = new_snap;
         }
-        region.epoch.store(next_epoch, Ordering::Release);
+        region.epoch.0.store(next_epoch, Ordering::Release);
     }
 
     fn update_regime_policy(&self) {
@@ -1144,6 +1214,14 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
             m = m.saturating_add(s.misses.load(Ordering::Relaxed));
         }
         (h, m)
+    }
+
+    fn sum_cold_bypasses(&self) -> u64 {
+        let mut b = 0u64;
+        for s in self.stripes.iter() {
+            b = b.saturating_add(s.cold_bypasses.load(Ordering::Relaxed));
+        }
+        b
     }
 
     /// Returns a consistent live telemetry snapshot of the vault.
@@ -1183,7 +1261,7 @@ impl<V: Send + Sync + 'static> NodeVault<V> {
             hits,
             misses,
             evictions: self.evictions.load(Ordering::Relaxed),
-            cold_bypasses: self.cold_bypasses.load(Ordering::Relaxed),
+            cold_bypasses: self.sum_cold_bypasses(),
             active_admission_k: self.active_admission_k.load(Ordering::Relaxed) as u8,
             cold_ratio_permille: cold_pm,
             hit_rate_permille,

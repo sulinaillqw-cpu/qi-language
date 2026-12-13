@@ -42,15 +42,6 @@ struct ExpectedSpec {
     expected_code: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct DatasetRow {
-    id: String,
-    line_no: usize,
-    function_name: Option<String>,
-    args: Value,
-    inline_expected: Option<ExpectedSpec>,
-}
-
 fn usage_error(msg: impl Into<String>) -> CliError {
     CliError::Usage(msg.into())
 }
@@ -274,39 +265,6 @@ fn parse_expected_from_map(obj: &serde_json::Map<String, Value>) -> Option<Expec
     })
 }
 
-fn parse_dataset_line(path: &Path, line_no: usize, trimmed: &str) -> Result<DatasetRow, CliError> {
-    let parsed: Value = serde_json::from_str(trimmed).map_err(|err| {
-        CliError::InvalidProject(format!(
-            "invalid JSON in dataset `{}` line {line_no}: {err}",
-            path.display()
-        ))
-    })?;
-    let obj = parsed.as_object().ok_or_else(|| {
-        CliError::InvalidProject(format!(
-            "dataset `{}` line {line_no} must be a JSON object",
-            path.display()
-        ))
-    })?;
-    let id = row_id_from_value(obj, line_no);
-    let function_name = obj
-        .get("function")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned);
-    let args = obj
-        .get("args")
-        .or_else(|| obj.get("input"))
-        .cloned()
-        .unwrap_or(Value::Array(Vec::new()));
-    let inline_expected = parse_expected_from_map(obj);
-    Ok(DatasetRow {
-        id,
-        line_no,
-        function_name,
-        args,
-        inline_expected,
-    })
-}
-
 fn read_dataset_raw_lines(path: &Path) -> Result<(String, Vec<(usize, usize, usize)>), CliError> {
     let raw = fs::read_to_string(path).map_err(|err| {
         CliError::InvalidProject(format!("cannot read dataset `{}`: {err}", path.display()))
@@ -428,11 +386,9 @@ fn percentile(sorted: &[u64], pct: usize) -> u64 {
     sorted[idx]
 }
 
-fn make_limits(max_instructions: u64, timeout_ms: u64) -> OperationLimits {
+fn make_worker_limits(max_instructions: u64) -> OperationLimits {
     let mut limits = OperationLimits::default();
     limits.execution.execution.max_instructions = max_instructions;
-    limits.execution.execution.deadline =
-        Instant::now().checked_add(Duration::from_millis(timeout_ms));
     limits
 }
 
@@ -482,35 +438,59 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
         recorded_line: Option<Value>,
     }
 
+    let timeout_dur = Duration::from_millis(config.timeout_ms);
+    let empty_args = Value::Array(Vec::new());
     let process_one = |row_idx: usize,
                        line_no: usize,
                        line_str: &str,
-                       bound_cache: &mut HashMap<String, BoundFunction>|
+                       bound_cache: &mut HashMap<String, BoundFunction>,
+                       last_bound: &mut Option<(String, BoundFunction)>,
+                       limits: &mut OperationLimits|
      -> Result<RowOutcome, CliError> {
-        let row = parse_dataset_line(&config.dataset_path, line_no, line_str)?;
+        let mut parsed: Value = serde_json::from_str(line_str).map_err(|err| {
+            CliError::InvalidProject(format!(
+                "invalid JSON in dataset `{}` line {line_no}: {err}",
+                config.dataset_path.display()
+            ))
+        })?;
+        let obj = parsed.as_object().ok_or_else(|| {
+            CliError::InvalidProject(format!(
+                "dataset `{}` line {line_no} must be a JSON object",
+                config.dataset_path.display()
+            ))
+        })?;
         let fn_name = config
             .function_override
             .as_deref()
-            .or(row.function_name.as_deref())
+            .or_else(|| obj.get("function").and_then(|v| v.as_str()))
             .unwrap_or("main");
-        let bound_res = if let Some(b) = bound_cache.get(fn_name) {
-            Ok(b)
-        } else {
-            match program.bind_any(fn_name) {
-                Ok(b) => {
-                    bound_cache.insert(fn_name.to_owned(), b);
-                    Ok(bound_cache.get(fn_name).expect("just inserted"))
+        let bound_res: Result<&BoundFunction, HostError> =
+            if last_bound.as_ref().is_some_and(|(n, _)| n == fn_name) {
+                Ok(&last_bound.as_ref().unwrap().1)
+            } else if let Some(b) = bound_cache.get(fn_name) {
+                *last_bound = Some((fn_name.to_owned(), b.clone()));
+                Ok(&last_bound.as_ref().unwrap().1)
+            } else {
+                match program.bind_any(fn_name) {
+                    Ok(b) => {
+                        bound_cache.insert(fn_name.to_owned(), b.clone());
+                        *last_bound = Some((fn_name.to_owned(), b));
+                        Ok(&last_bound.as_ref().unwrap().1)
+                    }
+                    Err(err) => Err(err),
                 }
-                Err(err) => Err(err),
-            }
-        };
-        let limits = make_limits(config.max_instructions, config.timeout_ms);
+            };
+        let args_ref = obj
+            .get("args")
+            .or_else(|| obj.get("input"))
+            .unwrap_or(&empty_args);
         let case_start = Instant::now();
+        limits.execution.execution.deadline = case_start.checked_add(timeout_dur);
         let exec_res = match bound_res {
             Ok(b) => program.invoke_json_value(
                 b,
-                &row.args,
-                &limits,
+                args_ref,
+                limits,
                 &service_limits,
                 case_start,
                 OperationUsage::default(),
@@ -554,10 +534,16 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             };
 
         if config.record {
+            let row_id = row_id_from_value(obj, line_no);
+            let fn_owned = fn_name.to_owned();
+            let args_owned = parsed
+                .as_object_mut()
+                .and_then(|m| m.remove("args").or_else(|| m.remove("input")))
+                .unwrap_or_else(|| Value::Array(Vec::new()));
             let mut rec = serde_json::Map::new();
-            rec.insert("id".into(), Value::String(row.id.clone()));
-            rec.insert("function".into(), Value::String(fn_name.to_owned()));
-            rec.insert("args".into(), row.args);
+            rec.insert("id".into(), Value::String(row_id.clone()));
+            rec.insert("function".into(), Value::String(fn_owned.clone()));
+            rec.insert("args".into(), args_owned);
             rec.insert(
                 "expected_outcome".into(),
                 Value::String(actual_outcome.to_owned()),
@@ -577,9 +563,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             rec.insert("duration_us".into(), json!(elapsed_us));
             let case_report = if config.json_output {
                 Some(json!({
-                    "id": row.id,
-                    "line": row.line_no,
-                    "function": fn_name,
+                    "id": row_id,
+                    "line": line_no,
+                    "function": fn_owned,
                     "status": "recorded",
                     "outcome": actual_outcome,
                     "value": actual_value,
@@ -599,67 +585,96 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             });
         }
 
-        let expected_opt = golden_map
+        // Borrow expected fields directly from `obj` (or `golden_map`) with zero deep Value cloning!
+        let golden_spec = golden_map
             .as_ref()
-            .and_then(|map| map.get(&row.id))
-            .or(row.inline_expected.as_ref());
-
-        let Some(expected) = expected_opt else {
-            return Ok(RowOutcome {
-                row_idx,
-                kind: RowKind::Error,
-                instrs,
-                elapsed_us,
-                case_report: Some(json!({
-                    "id": row.id,
-                    "line": row.line_no,
-                    "function": fn_name,
-                    "status": "error",
-                    "diffs": ["missing expected/expected_outcome and no matching entry in --golden"],
-                    "actual_outcome": actual_outcome,
-                    "instructions": instrs,
-                    "duration_us": elapsed_us,
-                })),
-                recorded_line: None,
+            .and_then(|map| {
+                let id_str = obj.get("id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+                if let Some(s) = id_str {
+                    map.get(s)
+                } else {
+                    map.get(&row_id_from_value(obj, line_no))
+                }
             });
+
+        let (exp_outcome, exp_value, exp_stdout, exp_code): (
+            &str,
+            Option<&Value>,
+            Option<&str>,
+            Option<&str>,
+        ) = if let Some(gs) = golden_spec {
+            (
+                gs.expected_outcome.as_str(),
+                gs.expected_value.as_ref(),
+                gs.expected_stdout.as_deref(),
+                gs.expected_code.as_deref(),
+            )
+        } else {
+            let exp_val = obj.get("expected");
+            let exp_out_opt = obj.get("expected_outcome").and_then(|v| v.as_str());
+            let exp_stdout = obj.get("expected_stdout").and_then(|v| v.as_str());
+            let exp_code = obj.get("expected_code").and_then(|v| v.as_str());
+            if exp_val.is_none()
+                && exp_out_opt.is_none()
+                && exp_stdout.is_none()
+                && exp_code.is_none()
+            {
+                let row_id = row_id_from_value(obj, line_no);
+                return Ok(RowOutcome {
+                    row_idx,
+                    kind: RowKind::Error,
+                    instrs,
+                    elapsed_us,
+                    case_report: Some(json!({
+                        "id": row_id,
+                        "line": line_no,
+                        "function": fn_name,
+                        "status": "error",
+                        "diffs": ["missing expected/expected_outcome and no matching entry in --golden"],
+                        "actual_outcome": actual_outcome,
+                        "instructions": instrs,
+                        "duration_us": elapsed_us,
+                    })),
+                    recorded_line: None,
+                });
+            }
+            (exp_out_opt.unwrap_or("ok"), exp_val, exp_stdout, exp_code)
         };
 
         let mut diffs = Vec::new();
-        if actual_outcome != expected.expected_outcome {
+        if actual_outcome != exp_outcome {
             diffs.push(format!(
-                "outcome: expected `{}`, got `{actual_outcome}`{}",
-                expected.expected_outcome,
+                "outcome: expected `{exp_outcome}`, got `{actual_outcome}`{}",
                 error_msg
                     .as_deref()
                     .map(|m| format!(" ({m})"))
                     .unwrap_or_default()
             ));
         }
-        if let (Some(exp_val), Some(act_val)) = (&expected.expected_value, actual_value) {
-            diff_json("$", exp_val, act_val, &mut diffs);
-        } else if expected.expected_value.is_some() && actual_value.is_none() && diffs.is_empty() {
+        if let (Some(ev), Some(av)) = (exp_value, actual_value) {
+            diff_json("$", ev, av, &mut diffs);
+        } else if exp_value.is_some() && actual_value.is_none() && diffs.is_empty() {
             diffs.push("expected a return value, got runtime failure".to_owned());
         }
-        if let Some(exp_stdout) = &expected.expected_stdout {
+        if let Some(es) = exp_stdout {
             let act_stdout = actual_stdout.unwrap_or("");
-            if exp_stdout != act_stdout {
-                diffs.push(format!(
-                    "stdout: expected `{exp_stdout}`, got `{act_stdout}`"
-                ));
+            if es != act_stdout {
+                diffs.push(format!("stdout: expected `{es}`, got `{act_stdout}`"));
             }
         }
-        if let Some(exp_code) = &expected.expected_code {
+        if let Some(ec) = exp_code {
             let act_code = actual_code.as_deref().unwrap_or("");
-            if exp_code != act_code {
-                diffs.push(format!("code: expected `{exp_code}`, got `{act_code}`"));
+            if ec != act_code {
+                diffs.push(format!("code: expected `{ec}`, got `{act_code}`"));
             }
         }
 
         if diffs.is_empty() {
             let case_report = if config.json_output {
+                let row_id = row_id_from_value(obj, line_no);
                 Some(json!({
-                    "id": row.id,
-                    "line": row.line_no,
+                    "id": row_id,
+                    "line": line_no,
                     "function": fn_name,
                     "status": "matched",
                     "outcome": actual_outcome,
@@ -678,7 +693,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                 recorded_line: None,
             })
         } else {
-            let is_err = expected.expected_outcome == "ok" && actual_outcome != "ok";
+            let row_id = row_id_from_value(obj, line_no);
+            let is_err = exp_outcome == "ok" && actual_outcome != "ok";
             let usage_json = match &exec_res {
                 Ok(inv) => usage_to_json(&inv.usage, Some(&inv.timings)),
                 Err(err) => usage_to_json(&err.usage, None),
@@ -689,13 +705,13 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                 instrs,
                 elapsed_us,
                 case_report: Some(json!({
-                    "id": row.id,
-                    "line": row.line_no,
+                    "id": row_id,
+                    "line": line_no,
                     "function": fn_name,
                     "status": if is_err { "error" } else { "changed" },
-                    "expected_outcome": expected.expected_outcome,
+                    "expected_outcome": exp_outcome,
                     "actual_outcome": actual_outcome,
-                    "expected": expected.expected_value,
+                    "expected": exp_value,
                     "actual": actual_value,
                     "error": error_msg,
                     "diffs": diffs,
@@ -730,8 +746,17 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     if effective_jobs <= 1 {
         // Zero-overhead streaming single-thread fast path (no intermediate Vec<RowOutcome>!)
         let mut bound_cache: HashMap<String, BoundFunction> = HashMap::new();
+        let mut last_bound: Option<(String, BoundFunction)> = None;
+        let mut limits = make_worker_limits(config.max_instructions);
         for (row_idx, &(line_no, start, end)) in raw_slices.iter().enumerate() {
-            let outcome = process_one(row_idx, line_no, &raw_text[start..end], &mut bound_cache)?;
+            let outcome = process_one(
+                row_idx,
+                line_no,
+                &raw_text[start..end],
+                &mut bound_cache,
+                &mut last_bound,
+                &mut limits,
+            )?;
             match outcome.kind {
                 RowKind::Matched => matched_count += 1,
                 RowKind::Changed => changed_count += 1,
@@ -751,13 +776,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
             }
         }
     } else {
-        // Dynamic micro-batch Work-Stealing across all worker cores (32 rows per batch):
+        // Dynamic micro-batch Work-Stealing across all worker cores (64 rows per batch):
         // idle cores automatically steal remaining batches on skewed workloads, and
         // JSONL parsing + execution + diffing all run fully in parallel!
-        const STEAL_BATCH: usize = 32;
+        const STEAL_BATCH: usize = 64;
         let next_idx = AtomicUsize::new(0);
         let raw_ref = raw_text.as_str();
         let slices_ref = raw_slices.as_slice();
+        let cap_hint = (total_rows / effective_jobs) + STEAL_BATCH;
+        let max_ins = config.max_instructions;
         let worker_results: Vec<Result<Vec<RowOutcome>, CliError>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(effective_jobs);
             for _ in 0..effective_jobs {
@@ -765,7 +792,9 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                 let p_one = &process_one;
                 handles.push(scope.spawn(move || -> Result<Vec<RowOutcome>, CliError> {
                     let mut bound_cache: HashMap<String, BoundFunction> = HashMap::new();
-                    let mut local = Vec::new();
+                    let mut last_bound: Option<(String, BoundFunction)> = None;
+                    let mut limits = make_worker_limits(max_ins);
+                    let mut local = Vec::with_capacity(cap_hint);
                     loop {
                         let start_idx = cursor.fetch_add(STEAL_BATCH, Ordering::Relaxed);
                         if start_idx >= slices_ref.len() {
@@ -774,7 +803,14 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                         let end_idx = (start_idx + STEAL_BATCH).min(slices_ref.len());
                         for row_idx in start_idx..end_idx {
                             let (line_no, s, e) = slices_ref[row_idx];
-                            local.push(p_one(row_idx, line_no, &raw_ref[s..e], &mut bound_cache)?);
+                            local.push(p_one(
+                                row_idx,
+                                line_no,
+                                &raw_ref[s..e],
+                                &mut bound_cache,
+                                &mut last_bound,
+                                &mut limits,
+                            )?);
                         }
                     }
                     Ok(local)
