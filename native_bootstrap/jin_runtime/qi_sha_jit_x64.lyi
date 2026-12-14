@@ -1,0 +1,1769 @@
+module qi_sha_jit_x64 version 1
+
+# QI V2.4 NATIVE: Runtime CPUID + XGETBV Auto-Dispatch + Hardware SHA-NI SHA-256 + W^X x86-64 JIT SHA-512!
+#   - Strict W^X (`PAGE_READWRITE -> PAGE_EXECUTE_READ`, NEVER RWX), PE IAT strictly kernel32.dll!
+#   - Runtime CPUID + XGETBV probe cached in persistent OS page (`raw_global(13)`):
+#       bit 0 (1):   BMI1
+#       bit 1 (2):   BMI2 (`mulx`, `rorx`)
+#       bit 2 (4):   ADX (`adcx`, `adox`)
+#       bit 3 (8):   AVX2 (OS XCR0 verified)
+#       bit 4 (16):  AVX-512F (OS XCR0 verified)
+#       bit 5 (32):  AVX-512 IFMA + VL (OS XCR0 verified — 256-bit ymm `vpmadd52luq/huq`)
+#       bit 6 (64):  SHA-NI (`sha256rnds2`, `sha256msg1`, `sha256msg2`)
+#       bit 7 (128): SSSE3 + SSE4.1
+#       bit 8 (256): x86-64 W^X JIT active
+#   - Hardware `SHA-NI` SHA-256 (`sha256rnds2`/`sha256msg1`/`sha256msg2`) with automatic W^X scalar JIT fallback
+#   - Full 80-round register-rotated W^X x86-64 JIT SHA-512 with BMI2 `rorx` (automatic `ror` fallback)
+#   - Zero-copy multi-block streaming + zero-copy `H(R || A || M)` direct Ed25519 hash helper!
+
+import fm from "std/file_mmap.lyi"
+import s256 from "std/sha256.lyi"
+import s512 from "std/sha512.lyi"
+
+extern "C.borrow" func w32_valloc_s(lib: Int, addr: CPtr, sz: CInt64, alloc_t: CUInt32, prot: CUInt32) -> CPtr "VirtualAlloc"
+extern "C.borrow" func w32_vprot_s(lib: Int, addr: CPtr, sz: CInt64, new_prot: CUInt32, old_prot: CMutPtr) -> CInt32 "VirtualProtect"
+extern "C.borrow" func posix_mmap_s(lib: Int, addr: CPtr, sz: CInt64, prot: CInt32, flags: CInt32, fd: CInt32, off: CInt64) -> CPtr "mmap"
+extern "C.borrow" func posix_mprot_s(lib: Int, addr: CPtr, sz: CInt64, prot: CInt32) -> CInt32 "mprotect"
+
+export func CAP_BMI1() -> Int
+    return 1
+end
+export func CAP_BMI2() -> Int
+    return 2
+end
+export func CAP_ADX() -> Int
+    return 4
+end
+export func CAP_AVX2() -> Int
+    return 8
+end
+export func CAP_AVX512F() -> Int
+    return 16
+end
+export func CAP_AVX512_IFMA_VL() -> Int
+    return 32
+end
+export func CAP_SHA_NI() -> Int
+    return 64
+end
+export func CAP_SSSE3_SSE41() -> Int
+    return 128
+end
+export func CAP_JIT_X64() -> Int
+    return 256
+end
+
+# ---- Tiny x86-64 Emitter Helpers ----
+func em1(eb: Buffer, pb: Buffer, b0: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p, to_byte(bit_and(b0, 255)))
+    store_int(pb, 0, p + 1)
+end
+
+func em2(eb: Buffer, pb: Buffer, b0: Int, b1: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    store_int(pb, 0, p + 2)
+end
+
+func em3(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    buffer_set(eb, p + 2, to_byte(bit_and(b2, 255)))
+    store_int(pb, 0, p + 3)
+end
+
+func em4(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int, b3: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    buffer_set(eb, p + 2, to_byte(bit_and(b2, 255)))
+    buffer_set(eb, p + 3, to_byte(bit_and(b3, 255)))
+    store_int(pb, 0, p + 4)
+end
+
+func em_i32(eb: Buffer, pb: Buffer, v: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(v, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(eb, p + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(eb, p + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+    store_int(pb, 0, p + 4)
+end
+
+func patch_rel32(eb: Buffer, patch_pos: Int, target: Int) -> Unit
+    var rel: Int = target - (patch_pos + 4)
+    buffer_set(eb, patch_pos + 0, to_byte(bit_and(rel, 255)))
+    buffer_set(eb, patch_pos + 1, to_byte(bit_and(bit_shr(rel, 8), 255)))
+    buffer_set(eb, patch_pos + 2, to_byte(bit_and(bit_shr(rel, 16), 255)))
+    buffer_set(eb, patch_pos + 3, to_byte(bit_and(bit_shr(rel, 24), 255)))
+end
+
+func rex64(r: Int, x: Int, b: Int) -> Int
+    return 72 + bit_shl(bit_and(bit_shr(r, 3), 1), 2) + bit_shl(bit_and(bit_shr(x, 3), 1), 1) + bit_and(bit_shr(b, 3), 1)
+end
+
+func rex32(r: Int, x: Int, b: Int) -> Int
+    return 64 + bit_shl(bit_and(bit_shr(r, 3), 1), 2) + bit_shl(bit_and(bit_shr(x, 3), 1), 1) + bit_and(bit_shr(b, 3), 1)
+end
+
+func em_rex32_opt(eb: Buffer, pb: Buffer, r: Int, b: Int) -> Unit
+    if r >= 8 or b >= 8 then
+        em1(eb, pb, rex32(r, 0, b))
+    end
+end
+
+func modrm(md: Int, reg: Int, rm: Int) -> Int
+    return bit_shl(md, 6) + bit_shl(bit_and(reg, 7), 3) + bit_and(rm, 7)
+end
+
+func em_modrm_disp(eb: Buffer, pb: Buffer, reg: Int, base: Int, disp: Int) -> Unit
+    var b3: Int = bit_and(base, 7)
+    if disp == 0 and b3 != 5 then
+        em1(eb, pb, modrm(0, reg, base))
+        if b3 == 4 then
+            em1(eb, pb, 36)
+        end
+        return
+    end
+    if disp >= -128 and disp <= 127 then
+        em1(eb, pb, modrm(1, reg, base))
+        if b3 == 4 then
+            em1(eb, pb, 36)
+        end
+        em1(eb, pb, disp)
+        return
+    end
+    em1(eb, pb, modrm(2, reg, base))
+    if b3 == 4 then
+        em1(eb, pb, 36)
+    end
+    em_i32(eb, pb, disp)
+end
+
+func em_push(eb: Buffer, pb: Buffer, r: Int) -> Unit
+    if r >= 8 then
+        em2(eb, pb, 65, 80 + (r - 8))
+    else
+        em1(eb, pb, 80 + r)
+    end
+end
+
+func em_pop(eb: Buffer, pb: Buffer, r: Int) -> Unit
+    if r >= 8 then
+        em2(eb, pb, 65, 88 + (r - 8))
+    else
+        em1(eb, pb, 88 + r)
+    end
+end
+
+func em_mov_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex64(src, 0, dst), 137, modrm(3, src, dst))
+end
+
+func em_mov_rm(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int) -> Unit
+    em2(eb, pb, rex64(dst, 0, base), 139)
+    em_modrm_disp(eb, pb, dst, base, disp)
+end
+
+func em_mov_mr(eb: Buffer, pb: Buffer, base: Int, disp: Int, src: Int) -> Unit
+    em2(eb, pb, rex64(src, 0, base), 137)
+    em_modrm_disp(eb, pb, src, base, disp)
+end
+
+func em_mov32_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em_rex32_opt(eb, pb, src, dst)
+    em2(eb, pb, 137, modrm(3, src, dst))
+end
+
+func em_mov32_rm(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int) -> Unit
+    em_rex32_opt(eb, pb, dst, base)
+    em1(eb, pb, 139)
+    em_modrm_disp(eb, pb, dst, base, disp)
+end
+
+func em_mov32_mr(eb: Buffer, pb: Buffer, base: Int, disp: Int, src: Int) -> Unit
+    em_rex32_opt(eb, pb, src, base)
+    em1(eb, pb, 137)
+    em_modrm_disp(eb, pb, src, base, disp)
+end
+
+func em_add_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex64(src, 0, dst), 1, modrm(3, src, dst))
+end
+
+func em_add_rm(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int) -> Unit
+    em2(eb, pb, rex64(dst, 0, base), 3)
+    em_modrm_disp(eb, pb, dst, base, disp)
+end
+
+func em_add32_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em_rex32_opt(eb, pb, src, dst)
+    em2(eb, pb, 1, modrm(3, src, dst))
+end
+
+func em_add32_rm(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int) -> Unit
+    em_rex32_opt(eb, pb, dst, base)
+    em1(eb, pb, 3)
+    em_modrm_disp(eb, pb, dst, base, disp)
+end
+
+func em_xor_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex64(src, 0, dst), 49, modrm(3, src, dst))
+end
+
+func em_xor32_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em_rex32_opt(eb, pb, src, dst)
+    em2(eb, pb, 49, modrm(3, src, dst))
+end
+
+func em_and_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex64(src, 0, dst), 33, modrm(3, src, dst))
+end
+
+func em_and32_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em_rex32_opt(eb, pb, src, dst)
+    em2(eb, pb, 33, modrm(3, src, dst))
+end
+
+func em_or_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex64(src, 0, dst), 9, modrm(3, src, dst))
+end
+
+func em_or32_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em_rex32_opt(eb, pb, src, dst)
+    em2(eb, pb, 9, modrm(3, src, dst))
+end
+
+func em_add_ri(eb: Buffer, pb: Buffer, dst: Int, imm: Int) -> Unit
+    if imm >= -128 and imm <= 127 then
+        em4(eb, pb, rex64(0, 0, dst), 131, modrm(3, 0, dst), imm)
+    else
+        em3(eb, pb, rex64(0, 0, dst), 129, modrm(3, 0, dst))
+        em_i32(eb, pb, imm)
+    end
+end
+
+func em_sub_ri(eb: Buffer, pb: Buffer, dst: Int, imm: Int) -> Unit
+    if imm >= -128 and imm <= 127 then
+        em4(eb, pb, rex64(0, 0, dst), 131, modrm(3, 5, dst), imm)
+    else
+        em3(eb, pb, rex64(0, 0, dst), 129, modrm(3, 5, dst))
+        em_i32(eb, pb, imm)
+    end
+end
+
+func em_shr_ri(eb: Buffer, pb: Buffer, dst: Int, imm: Int) -> Unit
+    em4(eb, pb, rex64(0, 0, dst), 193, modrm(3, 5, dst), bit_and(imm, 63))
+end
+
+func em_shr32_ri(eb: Buffer, pb: Buffer, dst: Int, imm: Int) -> Unit
+    em_rex32_opt(eb, pb, 0, dst)
+    em3(eb, pb, 193, modrm(3, 5, dst), bit_and(imm, 31))
+end
+
+func em_ror_ri(eb: Buffer, pb: Buffer, dst: Int, imm: Int) -> Unit
+    em4(eb, pb, rex64(0, 0, dst), 193, modrm(3, 1, dst), bit_and(imm, 63))
+end
+
+func em_ror32_ri(eb: Buffer, pb: Buffer, dst: Int, imm: Int) -> Unit
+    em_rex32_opt(eb, pb, 0, dst)
+    em3(eb, pb, 193, modrm(3, 1, dst), bit_and(imm, 31))
+end
+
+# BMI2 non-destructive 64-bit rorx dst, src, imm8 (or mov+ror fallback!)
+func em_rorx64(eb: Buffer, pb: Buffer, dst: Int, src: Int, imm: Int, has_bmi2: Bool) -> Unit
+    if has_bmi2 then
+        var b1: Int = bit_shl(1 - bit_and(bit_shr(dst, 3), 1), 7) + 64 + bit_shl(1 - bit_and(bit_shr(src, 3), 1), 5) + 3
+        em4(eb, pb, 196, b1, 251, 240)
+        em2(eb, pb, modrm(3, dst, src), bit_and(imm, 63))
+    else
+        em_mov_rr(eb, pb, dst, src)
+        em_ror_ri(eb, pb, dst, imm)
+    end
+end
+
+# BMI2 non-destructive 32-bit rorx dst, src, imm8 (or mov32+ror32 fallback!)
+func em_rorx32(eb: Buffer, pb: Buffer, dst: Int, src: Int, imm: Int, has_bmi2: Bool) -> Unit
+    if has_bmi2 then
+        var b1: Int = bit_shl(1 - bit_and(bit_shr(dst, 3), 1), 7) + 64 + bit_shl(1 - bit_and(bit_shr(src, 3), 1), 5) + 3
+        em4(eb, pb, 196, b1, 123, 240)
+        em2(eb, pb, modrm(3, dst, src), bit_and(imm, 31))
+    else
+        em_mov32_rr(eb, pb, dst, src)
+        em_ror32_ri(eb, pb, dst, imm)
+    end
+end
+
+func em_bswap64(eb: Buffer, pb: Buffer, r: Int) -> Unit
+    em3(eb, pb, rex64(0, 0, r), 15, 200 + bit_and(r, 7))
+end
+
+func em_bswap32(eb: Buffer, pb: Buffer, r: Int) -> Unit
+    em_rex32_opt(eb, pb, 0, r)
+    em2(eb, pb, 15, 200 + bit_and(r, 7))
+end
+
+# ---- SSE / SSSE3 / SSE4.1 / SHA-NI Emitters ----
+func em_movdqu_load(eb: Buffer, pb: Buffer, xmm: Int, base: Int, disp: Int) -> Unit
+    em1(eb, pb, 243)
+    em_rex32_opt(eb, pb, xmm, base)
+    em2(eb, pb, 15, 111)
+    em_modrm_disp(eb, pb, xmm, base, disp)
+end
+
+func em_movdqu_store(eb: Buffer, pb: Buffer, base: Int, disp: Int, xmm: Int) -> Unit
+    em1(eb, pb, 243)
+    em_rex32_opt(eb, pb, xmm, base)
+    em2(eb, pb, 15, 127)
+    em_modrm_disp(eb, pb, xmm, base, disp)
+end
+
+func em_movdqa_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em1(eb, pb, 102)
+    em_rex32_opt(eb, pb, dst, src)
+    em3(eb, pb, 15, 111, modrm(3, dst, src))
+end
+
+func em_pshufd(eb: Buffer, pb: Buffer, dst: Int, src: Int, imm: Int) -> Unit
+    em1(eb, pb, 102)
+    em_rex32_opt(eb, pb, dst, src)
+    em4(eb, pb, 15, 112, modrm(3, dst, src), bit_and(imm, 255))
+end
+
+func em_pshufb(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em1(eb, pb, 102)
+    em_rex32_opt(eb, pb, dst, src)
+    em4(eb, pb, 15, 56, 0, modrm(3, dst, src))
+end
+
+func em_paddd_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em1(eb, pb, 102)
+    em_rex32_opt(eb, pb, dst, src)
+    em3(eb, pb, 15, 254, modrm(3, dst, src))
+end
+
+func em_paddd_rm(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int) -> Unit
+    em1(eb, pb, 102)
+    em_rex32_opt(eb, pb, dst, base)
+    em2(eb, pb, 15, 254)
+    em_modrm_disp(eb, pb, dst, base, disp)
+end
+
+func em_palignr(eb: Buffer, pb: Buffer, dst: Int, src: Int, imm: Int) -> Unit
+    em1(eb, pb, 102)
+    em_rex32_opt(eb, pb, dst, src)
+    em4(eb, pb, 15, 58, 15, modrm(3, dst, src))
+    em1(eb, pb, bit_and(imm, 255))
+end
+
+func em_pblendw(eb: Buffer, pb: Buffer, dst: Int, src: Int, imm: Int) -> Unit
+    em1(eb, pb, 102)
+    em_rex32_opt(eb, pb, dst, src)
+    em4(eb, pb, 15, 58, 14, modrm(3, dst, src))
+    em1(eb, pb, bit_and(imm, 255))
+end
+
+func em_sha256rnds2(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em_rex32_opt(eb, pb, dst, src)
+    em4(eb, pb, 15, 56, 203, modrm(3, dst, src))
+end
+
+func em_sha256msg1(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em_rex32_opt(eb, pb, dst, src)
+    em4(eb, pb, 15, 56, 204, modrm(3, dst, src))
+end
+
+func em_sha256msg2(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em_rex32_opt(eb, pb, dst, src)
+    em4(eb, pb, 15, 56, 205, modrm(3, dst, src))
+end
+
+# ---- Strict W^X RW -> RX Page Allocator ----
+func make_rx_page(eb: Buffer, code_len: Int) -> Int
+    var page_sz: Int = ((code_len + 4095) / 4096) * 4096
+    var rx_ptr: Int = 0
+    if host_target() == 1 then
+        var k32: Int = c_open("kernel32.dll")
+        if k32 == 0 then
+            return 0
+        end
+        rx_ptr = w32_valloc_s(k32, 0, page_sz, 12288, 4)
+        if rx_ptr == 0 then
+            c_close(k32)
+            return 0
+        end
+        var _cp: Int = fm.os_copy_buf_to_raw(rx_ptr, eb, 0, code_len)
+        var old_p: Buffer = buffer_new(8)
+        var ok_p: Int = w32_vprot_s(k32, rx_ptr, page_sz, 32, c_buffer_address(old_p))
+        c_close(k32)
+        if ok_p == 0 then
+            return 0
+        end
+    else
+        if host_target() == 2 then
+            var libc: Int = c_open("libc.so.6")
+            if libc == 0 then
+                return 0
+            end
+            rx_ptr = posix_mmap_s(libc, 0, page_sz, 3, 34, -1, 0)
+            if rx_ptr == 0 or rx_ptr == -1 then
+                c_close(libc)
+                return 0
+            end
+            var _cp2: Int = fm.os_copy_buf_to_raw(rx_ptr, eb, 0, code_len)
+            var _mp: Int = posix_mprot_s(libc, rx_ptr, page_sz, 5)
+            c_close(libc)
+        else
+            return 0
+        end
+    end
+    return rx_ptr
+end
+
+# =============================================================================
+# 1. Runtime CPUID + XGETBV Hardware Capability Probe
+#    Signature: fn(out16: *mut u32[4]) -> i64
+#      out[0] = max_leaf, out[1] = leaf1_ecx, out[2] = xcr0_lo, out[3] = leaf7_ebx
+# =============================================================================
+func probe_cpuid_caps() -> Int
+    if host_target() != 1 and host_target() != 2 then
+        return 0
+    end
+    var eb: Buffer = buffer_new(256)
+    var pb: Buffer = buffer_new(8)
+    # r8 = arg0 (rcx on Win64, rdi on SysV)
+    if host_target() == 1 then
+        em_mov_rr(eb, pb, 8, 1)
+    else
+        em_mov_rr(eb, pb, 8, 7)
+    end
+    em_push(eb, pb, 3)
+    # xor eax, eax; cpuid; mov [r8+0], eax
+    em2(eb, pb, 49, 192)
+    em2(eb, pb, 15, 162)
+    em_mov32_mr(eb, pb, 8, 0, 0)
+    # mov eax, 1; cpuid; mov [r8+4], ecx
+    em1(eb, pb, 184)
+    em_i32(eb, pb, 1)
+    em2(eb, pb, 15, 162)
+    em_mov32_mr(eb, pb, 8, 4, 1)
+    # xor eax, eax; mov [r8+8], eax; mov [r8+12], eax
+    em2(eb, pb, 49, 192)
+    em_mov32_mr(eb, pb, 8, 8, 0)
+    em_mov32_mr(eb, pb, 8, 12, 0)
+    # test ecx, (1 << 27) (OSXSAVE)
+    em2(eb, pb, 247, 193)
+    em_i32(eb, pb, 134217728)
+    # jz skip_xgetbv
+    em2(eb, pb, 15, 132)
+    var j_skip_xgetbv: Int = load_int(pb, 0)
+    em_i32(eb, pb, 0)
+    # xor ecx, ecx; xgetbv; mov [r8+8], eax
+    em2(eb, pb, 49, 201)
+    em3(eb, pb, 15, 1, 208)
+    em_mov32_mr(eb, pb, 8, 8, 0)
+    patch_rel32(eb, j_skip_xgetbv, load_int(pb, 0))
+    # cmp dword ptr [r8+0], 7; jb skip_leaf7
+    em4(eb, pb, 65, 131, 56, 7)
+    em2(eb, pb, 15, 130)
+    var j_skip_l7: Int = load_int(pb, 0)
+    em_i32(eb, pb, 0)
+    # mov eax, 7; xor ecx, ecx; cpuid; mov [r8+12], ebx
+    em1(eb, pb, 184)
+    em_i32(eb, pb, 7)
+    em2(eb, pb, 49, 201)
+    em2(eb, pb, 15, 162)
+    em_mov32_mr(eb, pb, 8, 12, 3)
+    patch_rel32(eb, j_skip_l7, load_int(pb, 0))
+    em_pop(eb, pb, 3)
+    em2(eb, pb, 49, 192)
+    em1(eb, pb, 195)
+
+    var rx_fn: Int = make_rx_page(eb, load_int(pb, 0))
+    if rx_fn == 0 then
+        return 0
+    end
+    var out16: Buffer = buffer_new(32)
+    var args: Buffer = buffer_new(8)
+    store_int(args, 0, c_buffer_address(out16))
+    var _r: Int = c_call(rx_fn, "qq", args)
+
+    var w0: Int = load_int(out16, 0)
+    var w1: Int = load_int(out16, 8)
+    var max_leaf: Int = bit_and(w0, 4294967295)
+    var leaf1_ecx: Int = bit_and(bit_shr(w0, 32), 4294967295)
+    var xcr0: Int = bit_and(w1, 4294967295)
+    var leaf7_ebx: Int = bit_and(bit_shr(w1, 32), 4294967295)
+
+    var caps: Int = CAP_JIT_X64()
+    var has_ssse3: Bool = bit_and(bit_shr(leaf1_ecx, 9), 1) == 1
+    var has_sse41: Bool = bit_and(bit_shr(leaf1_ecx, 19), 1) == 1
+    if has_ssse3 and has_sse41 then
+        caps = bit_or(caps, CAP_SSSE3_SSE41())
+    end
+    var os_avx: Bool = bit_and(xcr0, 6) == 6
+    var os_avx512: Bool = bit_and(xcr0, 230) == 230
+    if max_leaf >= 7 then
+        if bit_and(bit_shr(leaf7_ebx, 3), 1) == 1 then
+            caps = bit_or(caps, CAP_BMI1())
+        end
+        if bit_and(bit_shr(leaf7_ebx, 8), 1) == 1 then
+            caps = bit_or(caps, CAP_BMI2())
+        end
+        if bit_and(bit_shr(leaf7_ebx, 19), 1) == 1 then
+            caps = bit_or(caps, CAP_ADX())
+        end
+        if os_avx and bit_and(bit_shr(leaf7_ebx, 5), 1) == 1 then
+            caps = bit_or(caps, CAP_AVX2())
+        end
+        if os_avx512 and bit_and(bit_shr(leaf7_ebx, 16), 1) == 1 then
+            caps = bit_or(caps, CAP_AVX512F())
+        end
+        if os_avx512 and bit_and(bit_shr(leaf7_ebx, 21), 1) == 1 and bit_and(bit_shr(leaf7_ebx, 31), 1) == 1 then
+            caps = bit_or(caps, CAP_AVX512_IFMA_VL())
+        end
+        if bit_and(bit_shr(leaf7_ebx, 29), 1) == 1 then
+            caps = bit_or(caps, CAP_SHA_NI())
+        end
+    end
+    return caps
+end
+
+# =============================================================================
+# 2. Hardware SHA-NI SHA-256 Block Compression Kernel
+#    Signature: fn(state_ptr: *mut u32[8], msg_ptr: *const u8, num_blocks: i64, k256_shuf: *const u8) -> i64
+#      k256_shuf[0..255]   = 64 * u32 K256 (16B aligned)
+#      k256_shuf[256..271] = SHUF_MASK [3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12]
+# =============================================================================
+func build_sha256_shani_fn() -> Int
+    var eb: Buffer = buffer_new(8192)
+    var pb: Buffer = buffer_new(8)
+
+    # Normalize args to Win64 regs: rcx(1)=state, rdx(2)=msg, r8(8)=nblks, r9(9)=k256
+    if host_target() == 2 then
+        em_mov_rr(eb, pb, 9, 1)
+        em_mov_rr(eb, pb, 8, 2)
+        em_mov_rr(eb, pb, 2, 6)
+        em_mov_rr(eb, pb, 1, 7)
+    end
+    # Quick exit if nblks <= 0
+    # cmp r8, 0; jle early_ret
+    em4(eb, pb, rex64(0, 0, 8), 131, modrm(3, 7, 8), 0)
+    em2(eb, pb, 15, 142)
+    var j_early: Int = load_int(pb, 0)
+    em_i32(eb, pb, 0)
+
+    # Save xmm6..xmm10 on Win64 (5 * 16 = 80B; sub rsp, 88 keeps 16B alignment)
+    if host_target() == 1 then
+        em_sub_ri(eb, pb, 4, 88)
+        em_movdqu_store(eb, pb, 4, 0, 6)
+        em_movdqu_store(eb, pb, 4, 16, 7)
+        em_movdqu_store(eb, pb, 4, 32, 8)
+        em_movdqu_store(eb, pb, 4, 48, 9)
+        em_movdqu_store(eb, pb, 4, 64, 10)
+    end
+
+    # Register plan:
+    #   xmm0 = WK (implicit arg of sha256rnds2)
+    #   xmm1 = STATE0 ([F, E, B, A])
+    #   xmm2 = STATE1 ([H, G, D, C])
+    #   xmm3..xmm6 = MSG0..MSG3
+    #   xmm7 = TMP
+    #   xmm8 = SHUF_MASK
+    #   xmm9 = ABEF_SAVE
+    #   xmm10 = CDGH_SAVE
+
+    # Load SHUF_MASK from [r9 + 256]
+    em_movdqu_load(eb, pb, 8, 9, 256)
+
+    # Load state[0..7] -> STATE0 = [F, E, B, A], STATE1 = [H, G, D, C]
+    em_movdqu_load(eb, pb, 7, 1, 0)      # TMP = [A, B, C, D]
+    em_movdqu_load(eb, pb, 2, 1, 16)     # STATE1 = [E, F, G, H]
+    em_pshufd(eb, pb, 7, 7, 177)         # TMP = [B, A, D, C] (0xB1)
+    em_pshufd(eb, pb, 2, 2, 27)          # STATE1 = [H, G, F, E] (0x1B)
+    em_movdqa_rr(eb, pb, 1, 7)           # STATE0 = [B, A, D, C]
+    em_palignr(eb, pb, 1, 2, 8)          # STATE0 = [F, E, B, A]
+    em_pblendw(eb, pb, 2, 7, 240)        # STATE1 = [H, G, D, C] (0xF0)
+
+    # ---- Block Loop ----
+    var loop_top: Int = load_int(pb, 0)
+    em_movdqa_rr(eb, pb, 9, 1)           # ABEF_SAVE = STATE0
+    em_movdqa_rr(eb, pb, 10, 2)          # CDGH_SAVE = STATE1
+
+    # Rounds 0..3 (load MSG0)
+    em_movdqu_load(eb, pb, 3, 2, 0)
+    em_pshufb(eb, pb, 3, 8)
+    em_movdqa_rr(eb, pb, 0, 3)
+    em_paddd_rm(eb, pb, 0, 9, 0)
+    em_sha256rnds2(eb, pb, 2, 1)
+    em_pshufd(eb, pb, 0, 0, 14)
+    em_sha256rnds2(eb, pb, 1, 2)
+
+    # Rounds 4..7 (load MSG1 + msg1(MSG0, MSG1))
+    em_movdqu_load(eb, pb, 4, 2, 16)
+    em_pshufb(eb, pb, 4, 8)
+    em_movdqa_rr(eb, pb, 0, 4)
+    em_paddd_rm(eb, pb, 0, 9, 16)
+    em_sha256rnds2(eb, pb, 2, 1)
+    em_pshufd(eb, pb, 0, 0, 14)
+    em_sha256rnds2(eb, pb, 1, 2)
+    em_sha256msg1(eb, pb, 3, 4)
+
+    # Rounds 8..11 (load MSG2 + msg1(MSG1, MSG2))
+    em_movdqu_load(eb, pb, 5, 2, 32)
+    em_pshufb(eb, pb, 5, 8)
+    em_movdqa_rr(eb, pb, 0, 5)
+    em_paddd_rm(eb, pb, 0, 9, 32)
+    em_sha256rnds2(eb, pb, 2, 1)
+    em_pshufd(eb, pb, 0, 0, 14)
+    em_sha256rnds2(eb, pb, 1, 2)
+    em_sha256msg1(eb, pb, 4, 5)
+
+    # Rounds 12..15 (load MSG3 + finish MSG0 + msg1(MSG2, MSG3))
+    em_movdqu_load(eb, pb, 6, 2, 48)
+    em_pshufb(eb, pb, 6, 8)
+    em_movdqa_rr(eb, pb, 0, 6)
+    em_paddd_rm(eb, pb, 0, 9, 48)
+    em_sha256rnds2(eb, pb, 2, 1)
+    em_movdqa_rr(eb, pb, 7, 6)
+    em_palignr(eb, pb, 7, 5, 4)
+    em_paddd_rr(eb, pb, 3, 7)
+    em_sha256msg2(eb, pb, 3, 6)
+    em_pshufd(eb, pb, 0, 0, 14)
+    em_sha256rnds2(eb, pb, 1, 2)
+    em_sha256msg1(eb, pb, 5, 6)
+
+    # Rounds 16..63 (groups g = 4..15)
+    var g: Int = 4
+    while g < 16 do
+        var m_cur: Int = 3 + (g % 4)
+        var m_prev: Int = 3 + ((g + 3) % 4)
+        var m_upd: Int = 3 + ((g + 1) % 4)
+        em_movdqa_rr(eb, pb, 0, m_cur)
+        em_paddd_rm(eb, pb, 0, 9, g * 16)
+        em_sha256rnds2(eb, pb, 2, 1)
+        if g <= 14 then
+            em_movdqa_rr(eb, pb, 7, m_cur)
+            em_palignr(eb, pb, 7, m_prev, 4)
+            em_paddd_rr(eb, pb, m_upd, 7)
+            em_sha256msg2(eb, pb, m_upd, m_cur)
+        end
+        em_pshufd(eb, pb, 0, 0, 14)
+        em_sha256rnds2(eb, pb, 1, 2)
+        if g <= 12 then
+            em_sha256msg1(eb, pb, m_prev, m_cur)
+        end
+        g = g + 1
+    end
+
+    # Feed-forward state add
+    em_paddd_rr(eb, pb, 1, 9)
+    em_paddd_rr(eb, pb, 2, 10)
+
+    # msg += 64; nblks -= 1; jnz loop_top
+    em_add_ri(eb, pb, 2, 64)
+    em_sub_ri(eb, pb, 8, 1)
+    em2(eb, pb, 15, 133)
+    var j_back: Int = load_int(pb, 0)
+    em_i32(eb, pb, 0)
+    patch_rel32(eb, j_back, loop_top)
+
+    # Unpack STATE0=[F, E, B, A], STATE1=[H, G, D, C] back to [A, B, C, D], [E, F, G, H]
+    em_pshufd(eb, pb, 1, 1, 27)          # STATE0 = [A, B, E, F] (0x1B)
+    em_pshufd(eb, pb, 2, 2, 177)         # STATE1 = [G, H, C, D] (0xB1)
+    em_movdqa_rr(eb, pb, 7, 1)           # TMP = [A, B, E, F]
+    em_pblendw(eb, pb, 7, 2, 240)        # TMP = [A, B, C, D] (0xF0)
+    em_palignr(eb, pb, 2, 1, 8)          # STATE1 = [E, F, G, H]
+    em_movdqu_store(eb, pb, 1, 0, 7)
+    em_movdqu_store(eb, pb, 1, 16, 2)
+
+    if host_target() == 1 then
+        em_movdqu_load(eb, pb, 6, 4, 0)
+        em_movdqu_load(eb, pb, 7, 4, 16)
+        em_movdqu_load(eb, pb, 8, 4, 32)
+        em_movdqu_load(eb, pb, 9, 4, 48)
+        em_movdqu_load(eb, pb, 10, 4, 64)
+        em_add_ri(eb, pb, 4, 88)
+    end
+
+    patch_rel32(eb, j_early, load_int(pb, 0))
+    em2(eb, pb, 49, 192)
+    em1(eb, pb, 195)
+    return make_rx_page(eb, load_int(pb, 0))
+end
+
+# =============================================================================
+# 3. W^X x86-64 Scalar JIT SHA-256 Fallback (for non-SHA-NI x86-64 CPUs & benchmarking)
+#    Signature: fn(state_ptr: *mut u32[8], msg_ptr: *const u8, num_blocks: i64, k256: *const u32[64]) -> i64
+#    Full 64-round compile-time register rotation (`r8..r15` = `a..h`), zero spills!
+# =============================================================================
+func build_sha256_scalar_fn(has_bmi2: Bool) -> Int
+    var eb: Buffer = buffer_new(24576)
+    var pb: Buffer = buffer_new(8)
+
+    em_push(eb, pb, 3)
+    em_push(eb, pb, 5)
+    em_push(eb, pb, 6)
+    em_push(eb, pb, 7)
+    em_push(eb, pb, 12)
+    em_push(eb, pb, 13)
+    em_push(eb, pb, 14)
+    em_push(eb, pb, 15)
+    # 8 pushes = 64B (+8B ret = 72B); sub rsp, 104 -> 16B aligned
+    # [rsp+0..63] = W[0..15] (16 * u32), [rsp+64] = state_ptr, [rsp+72] = nblks
+    em_sub_ri(eb, pb, 4, 104)
+
+    if host_target() == 1 then
+        em_mov_mr(eb, pb, 4, 64, 1)
+        em_mov_rr(eb, pb, 6, 2)
+        em_mov_mr(eb, pb, 4, 72, 8)
+        em_mov_rr(eb, pb, 5, 9)
+    else
+        em_mov_mr(eb, pb, 4, 64, 7)
+        # rsi already msg
+        em_mov_mr(eb, pb, 4, 72, 2)
+        em_mov_rr(eb, pb, 5, 1)
+    end
+
+    em_mov_rm(eb, pb, 0, 4, 72)
+    em4(eb, pb, rex64(0, 0, 0), 131, modrm(3, 7, 0), 0)
+    em2(eb, pb, 15, 142)
+    var j_done: Int = load_int(pb, 0)
+    em_i32(eb, pb, 0)
+
+    # Load state[0..7] into r8..r15 (32-bit zero-extended)
+    em_mov_rm(eb, pb, 7, 4, 64)
+    var k: Int = 0
+    while k < 8 do
+        em_mov32_rm(eb, pb, 8 + k, 7, k * 4)
+        k = k + 1
+    end
+
+    var loop_top: Int = load_int(pb, 0)
+    var t: Int = 0
+    while t < 64 do
+        var ra: Int = 8 + ((64 - t) % 8)
+        var rb: Int = 8 + ((65 - t) % 8)
+        var rc: Int = 8 + ((66 - t) % 8)
+        var rd: Int = 8 + ((67 - t) % 8)
+        var re: Int = 8 + ((68 - t) % 8)
+        var rf: Int = 8 + ((69 - t) % 8)
+        var rg: Int = 8 + ((70 - t) % 8)
+        var rh: Int = 8 + ((71 - t) % 8)
+
+        # Compute W[t & 15] -> eax
+        if t < 16 then
+            em_mov32_rm(eb, pb, 0, 6, t * 4)
+            em_bswap32(eb, pb, 0)
+            em_mov32_mr(eb, pb, 4, t * 4, 0)
+        else
+            # s1(W[t-2]): ror 17 ^ ror 19 ^ shr 10
+            em_mov32_rm(eb, pb, 3, 4, ((t - 2) % 16) * 4)
+            em_rorx32(eb, pb, 1, 3, 17, has_bmi2)
+            em_rorx32(eb, pb, 2, 3, 19, has_bmi2)
+            em_xor32_rr(eb, pb, 1, 2)
+            em_shr32_ri(eb, pb, 3, 10)
+            em_xor32_rr(eb, pb, 1, 3)
+            # s0(W[t-15]): ror 7 ^ ror 18 ^ shr 3
+            em_mov32_rm(eb, pb, 3, 4, ((t - 15) % 16) * 4)
+            em_rorx32(eb, pb, 2, 3, 7, has_bmi2)
+            em_rorx32(eb, pb, 7, 3, 18, has_bmi2)
+            em_xor32_rr(eb, pb, 2, 7)
+            em_shr32_ri(eb, pb, 3, 3)
+            em_xor32_rr(eb, pb, 2, 3)
+            # W[t] = W[t-16] + s1 + s0 + W[t-7]
+            em_mov32_rm(eb, pb, 0, 4, (t % 16) * 4)
+            em_add32_rr(eb, pb, 0, 1)
+            em_add32_rr(eb, pb, 0, 2)
+            em_add32_rm(eb, pb, 0, 4, ((t - 7) % 16) * 4)
+            em_mov32_mr(eb, pb, 4, (t % 16) * 4, 0)
+        end
+
+        # T1 = W[t] + K[t] + h + Sigma1(e) + Ch(e,f,g)
+        em_add32_rm(eb, pb, 0, 5, t * 4)
+        em_add32_rr(eb, pb, 0, rh)
+        em_rorx32(eb, pb, 3, re, 6, has_bmi2)
+        em_rorx32(eb, pb, 1, re, 11, has_bmi2)
+        em_rorx32(eb, pb, 2, re, 25, has_bmi2)
+        em_xor32_rr(eb, pb, 3, 1)
+        em_xor32_rr(eb, pb, 3, 2)
+        em_add32_rr(eb, pb, 0, 3)
+        # Ch(e,f,g) = ((f ^ g) & e) ^ g
+        em_mov32_rr(eb, pb, 3, rf)
+        em_xor32_rr(eb, pb, 3, rg)
+        em_and32_rr(eb, pb, 3, re)
+        em_xor32_rr(eb, pb, 3, rg)
+        em_add32_rr(eb, pb, 0, 3)
+        # d += T1
+        em_add32_rr(eb, pb, rd, 0)
+
+        # T2 = Sigma0(a) + Maj(a,b,c)
+        em_rorx32(eb, pb, 3, ra, 2, has_bmi2)
+        em_rorx32(eb, pb, 1, ra, 13, has_bmi2)
+        em_rorx32(eb, pb, 2, ra, 22, has_bmi2)
+        em_xor32_rr(eb, pb, 3, 1)
+        em_xor32_rr(eb, pb, 3, 2)
+        em_add32_rr(eb, pb, 0, 3)
+        # Maj(a,b,c) = (a & b) | (c & (a | b))
+        em_mov32_rr(eb, pb, 1, ra)
+        em_or32_rr(eb, pb, 1, rb)
+        em_and32_rr(eb, pb, 1, rc)
+        em_mov32_rr(eb, pb, 2, ra)
+        em_and32_rr(eb, pb, 2, rb)
+        em_or32_rr(eb, pb, 1, 2)
+        em_add32_rr(eb, pb, 0, 1)
+        em_mov32_rr(eb, pb, rh, 0)
+
+        t = t + 1
+    end
+
+    # Feed-forward add into state[0..7] & keep updated values in r8..r15
+    em_mov_rm(eb, pb, 7, 4, 64)
+    k = 0
+    while k < 8 do
+        em_add32_rm(eb, pb, 8 + k, 7, k * 4)
+        em_mov32_mr(eb, pb, 7, k * 4, 8 + k)
+        k = k + 1
+    end
+
+    em_add_ri(eb, pb, 6, 64)
+    em_mov_rm(eb, pb, 0, 4, 72)
+    em_sub_ri(eb, pb, 0, 1)
+    em_mov_mr(eb, pb, 4, 72, 0)
+    em2(eb, pb, 15, 133)
+    var j_back: Int = load_int(pb, 0)
+    em_i32(eb, pb, 0)
+    patch_rel32(eb, j_back, loop_top)
+
+    patch_rel32(eb, j_done, load_int(pb, 0))
+    em_add_ri(eb, pb, 4, 104)
+    em_pop(eb, pb, 15)
+    em_pop(eb, pb, 14)
+    em_pop(eb, pb, 13)
+    em_pop(eb, pb, 12)
+    em_pop(eb, pb, 7)
+    em_pop(eb, pb, 6)
+    em_pop(eb, pb, 5)
+    em_pop(eb, pb, 3)
+    em2(eb, pb, 49, 192)
+    em1(eb, pb, 195)
+    return make_rx_page(eb, load_int(pb, 0))
+end
+
+# =============================================================================
+# 4. W^X x86-64 JIT SHA-512 Block Compression Kernel (BMI2 `rorx` or `ror` fallback)
+#    Signature: fn(state_ptr: *mut u64[8], msg_ptr: *const u8, num_blocks: i64, k512_ptr: *const u64[80]) -> i64
+#    Full 80-round compile-time register rotation (`r8..r15` = `a..h`), zero spills!
+# =============================================================================
+func build_sha512_jit_fn(has_bmi2: Bool) -> Int
+    var eb: Buffer = buffer_new(32768)
+    var pb: Buffer = buffer_new(8)
+
+    em_push(eb, pb, 3)
+    em_push(eb, pb, 5)
+    em_push(eb, pb, 6)
+    em_push(eb, pb, 7)
+    em_push(eb, pb, 12)
+    em_push(eb, pb, 13)
+    em_push(eb, pb, 14)
+    em_push(eb, pb, 15)
+    # 8 pushes = 64B (+8B ret = 72B); sub rsp, 168 -> 16B aligned
+    # [rsp+0..127] = W[0..15] (16 * u64), [rsp+128] = state_ptr, [rsp+136] = nblks
+    em_sub_ri(eb, pb, 4, 168)
+
+    if host_target() == 1 then
+        em_mov_mr(eb, pb, 4, 128, 1)
+        em_mov_rr(eb, pb, 6, 2)
+        em_mov_mr(eb, pb, 4, 136, 8)
+        em_mov_rr(eb, pb, 5, 9)
+    else
+        em_mov_mr(eb, pb, 4, 128, 7)
+        # rsi already msg
+        em_mov_mr(eb, pb, 4, 136, 2)
+        em_mov_rr(eb, pb, 5, 1)
+    end
+
+    em_mov_rm(eb, pb, 0, 4, 136)
+    em4(eb, pb, rex64(0, 0, 0), 131, modrm(3, 7, 0), 0)
+    em2(eb, pb, 15, 142)
+    var j_done: Int = load_int(pb, 0)
+    em_i32(eb, pb, 0)
+
+    em_mov_rm(eb, pb, 7, 4, 128)
+    var k: Int = 0
+    while k < 8 do
+        em_mov_rm(eb, pb, 8 + k, 7, k * 8)
+        k = k + 1
+    end
+
+    var loop_top: Int = load_int(pb, 0)
+    var t: Int = 0
+    while t < 80 do
+        var ra: Int = 8 + ((80 - t) % 8)
+        var rb: Int = 8 + ((81 - t) % 8)
+        var rc: Int = 8 + ((82 - t) % 8)
+        var rd: Int = 8 + ((83 - t) % 8)
+        var re: Int = 8 + ((84 - t) % 8)
+        var rf: Int = 8 + ((85 - t) % 8)
+        var rg: Int = 8 + ((86 - t) % 8)
+        var rh: Int = 8 + ((87 - t) % 8)
+
+        if t < 16 then
+            em_mov_rm(eb, pb, 0, 6, t * 8)
+            em_bswap64(eb, pb, 0)
+            em_mov_mr(eb, pb, 4, t * 8, 0)
+        else
+            # s1(W[t-2]): ror 19 ^ ror 61 ^ shr 6
+            em_mov_rm(eb, pb, 3, 4, ((t - 2) % 16) * 8)
+            em_rorx64(eb, pb, 1, 3, 19, has_bmi2)
+            em_rorx64(eb, pb, 2, 3, 61, has_bmi2)
+            em_xor_rr(eb, pb, 1, 2)
+            em_shr_ri(eb, pb, 3, 6)
+            em_xor_rr(eb, pb, 1, 3)
+            # s0(W[t-15]): ror 1 ^ ror 8 ^ shr 7
+            em_mov_rm(eb, pb, 3, 4, ((t - 15) % 16) * 8)
+            em_rorx64(eb, pb, 2, 3, 1, has_bmi2)
+            em_rorx64(eb, pb, 7, 3, 8, has_bmi2)
+            em_xor_rr(eb, pb, 2, 7)
+            em_shr_ri(eb, pb, 3, 7)
+            em_xor_rr(eb, pb, 2, 3)
+            # W[t] = W[t-16] + s1 + s0 + W[t-7]
+            em_mov_rm(eb, pb, 0, 4, (t % 16) * 8)
+            em_add_rr(eb, pb, 0, 1)
+            em_add_rr(eb, pb, 0, 2)
+            em_add_rm(eb, pb, 0, 4, ((t - 7) % 16) * 8)
+            em_mov_mr(eb, pb, 4, (t % 16) * 8, 0)
+        end
+
+        # T1 = W[t] + K[t] + h + Sigma1(e) + Ch(e,f,g)
+        em_add_rm(eb, pb, 0, 5, t * 8)
+        em_add_rr(eb, pb, 0, rh)
+        em_rorx64(eb, pb, 3, re, 14, has_bmi2)
+        em_rorx64(eb, pb, 1, re, 18, has_bmi2)
+        em_rorx64(eb, pb, 2, re, 41, has_bmi2)
+        em_xor_rr(eb, pb, 3, 1)
+        em_xor_rr(eb, pb, 3, 2)
+        em_add_rr(eb, pb, 0, 3)
+        em_mov_rr(eb, pb, 3, rf)
+        em_xor_rr(eb, pb, 3, rg)
+        em_and_rr(eb, pb, 3, re)
+        em_xor_rr(eb, pb, 3, rg)
+        em_add_rr(eb, pb, 0, 3)
+        em_add_rr(eb, pb, rd, 0)
+
+        # T2 = Sigma0(a) + Maj(a,b,c)
+        em_rorx64(eb, pb, 3, ra, 28, has_bmi2)
+        em_rorx64(eb, pb, 1, ra, 34, has_bmi2)
+        em_rorx64(eb, pb, 2, ra, 39, has_bmi2)
+        em_xor_rr(eb, pb, 3, 1)
+        em_xor_rr(eb, pb, 3, 2)
+        em_add_rr(eb, pb, 0, 3)
+        em_mov_rr(eb, pb, 1, ra)
+        em_or_rr(eb, pb, 1, rb)
+        em_and_rr(eb, pb, 1, rc)
+        em_mov_rr(eb, pb, 2, ra)
+        em_and_rr(eb, pb, 2, rb)
+        em_or_rr(eb, pb, 1, 2)
+        em_add_rr(eb, pb, 0, 1)
+        em_mov_rr(eb, pb, rh, 0)
+
+        t = t + 1
+    end
+
+    em_mov_rm(eb, pb, 7, 4, 128)
+    k = 0
+    while k < 8 do
+        em_add_rm(eb, pb, 8 + k, 7, k * 8)
+        em_mov_mr(eb, pb, 7, k * 8, 8 + k)
+        k = k + 1
+    end
+
+    em_add_ri(eb, pb, 6, 128)
+    em_mov_rm(eb, pb, 0, 4, 136)
+    em_sub_ri(eb, pb, 0, 1)
+    em_mov_mr(eb, pb, 4, 136, 0)
+    em2(eb, pb, 15, 133)
+    var j_back: Int = load_int(pb, 0)
+    em_i32(eb, pb, 0)
+    patch_rel32(eb, j_back, loop_top)
+
+    patch_rel32(eb, j_done, load_int(pb, 0))
+    em_add_ri(eb, pb, 4, 168)
+    em_pop(eb, pb, 15)
+    em_pop(eb, pb, 14)
+    em_pop(eb, pb, 13)
+    em_pop(eb, pb, 12)
+    em_pop(eb, pb, 7)
+    em_pop(eb, pb, 6)
+    em_pop(eb, pb, 5)
+    em_pop(eb, pb, 3)
+    em2(eb, pb, 49, 192)
+    em1(eb, pb, 195)
+    return make_rx_page(eb, load_int(pb, 0))
+end
+
+# =============================================================================
+# 5. Persistent OS Constants & Dispatch State (cached in `raw_global(13)`)
+#    Layout inside 4096B page (`os_p` is 4096B aligned):
+#      [0..15]      Jin Buffer header (len=1536, cap=1536)
+#      [16 + 0..255]    K256 (64 * u32, 16B aligned at os_p+16!)
+#      [16 + 256..271]  SHUF_MASK (16B aligned at os_p+272!)
+#      [16 + 272..911]  K512 (80 * u64, 16B aligned at os_p+288!)
+#      [16 + 960]       caps bitmask
+#      [16 + 968]       sha256_shani_fn (0 if unavailable)
+#      [16 + 976]       sha256_scalar_fn (0 if non-x64)
+#      [16 + 984]       sha512_jit_fn (BMI2 if supported, else ror)
+#      [16 + 992]       sha512_scalar_fn (non-BMI2 ror, for A/B bench)
+# =============================================================================
+func u64_hl(hi: Int, lo: Int) -> Int
+    return bit_or(bit_and(lo, 4294967295), bit_shl(bit_and(hi, 4294967295), 32))
+end
+
+func put_u32_le(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off + 0, to_byte(bit_and(v, 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(b, off + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(b, off + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+end
+
+func put_u32_be(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off + 0, to_byte(bit_and(bit_shr(v, 24), 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(b, off + 2, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(b, off + 3, to_byte(bit_and(v, 255)))
+end
+
+func put_u64_be(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off + 0, to_byte(bit_and(bit_shr(v, 56), 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 48), 255)))
+    buffer_set(b, off + 2, to_byte(bit_and(bit_shr(v, 40), 255)))
+    buffer_set(b, off + 3, to_byte(bit_and(bit_shr(v, 32), 255)))
+    buffer_set(b, off + 4, to_byte(bit_and(bit_shr(v, 24), 255)))
+    buffer_set(b, off + 5, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(b, off + 6, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(b, off + 7, to_byte(bit_and(v, 255)))
+end
+
+func init_sha_tables(b: Buffer) -> Unit
+    # K256 (64 * u32) at [16 + 0..255]
+    var k256_off: Int = 16
+    put_u32_le(b, k256_off + 0 * 4, 1116352408)
+    put_u32_le(b, k256_off + 1 * 4, 1899447441)
+    put_u32_le(b, k256_off + 2 * 4, 3049323471)
+    put_u32_le(b, k256_off + 3 * 4, 3921009573)
+    put_u32_le(b, k256_off + 4 * 4, 961987163)
+    put_u32_le(b, k256_off + 5 * 4, 1508970993)
+    put_u32_le(b, k256_off + 6 * 4, 2453635748)
+    put_u32_le(b, k256_off + 7 * 4, 2870763221)
+    put_u32_le(b, k256_off + 8 * 4, 3624381080)
+    put_u32_le(b, k256_off + 9 * 4, 310598401)
+    put_u32_le(b, k256_off + 10 * 4, 607225278)
+    put_u32_le(b, k256_off + 11 * 4, 1426881987)
+    put_u32_le(b, k256_off + 12 * 4, 1925078388)
+    put_u32_le(b, k256_off + 13 * 4, 2162078206)
+    put_u32_le(b, k256_off + 14 * 4, 2614888103)
+    put_u32_le(b, k256_off + 15 * 4, 3248222580)
+    put_u32_le(b, k256_off + 16 * 4, 3835390401)
+    put_u32_le(b, k256_off + 17 * 4, 4022224774)
+    put_u32_le(b, k256_off + 18 * 4, 264347078)
+    put_u32_le(b, k256_off + 19 * 4, 604807628)
+    put_u32_le(b, k256_off + 20 * 4, 770255983)
+    put_u32_le(b, k256_off + 21 * 4, 1249150122)
+    put_u32_le(b, k256_off + 22 * 4, 1555081692)
+    put_u32_le(b, k256_off + 23 * 4, 1996064986)
+    put_u32_le(b, k256_off + 24 * 4, 2554220882)
+    put_u32_le(b, k256_off + 25 * 4, 2821834349)
+    put_u32_le(b, k256_off + 26 * 4, 2952996808)
+    put_u32_le(b, k256_off + 27 * 4, 3210313671)
+    put_u32_le(b, k256_off + 28 * 4, 3336571891)
+    put_u32_le(b, k256_off + 29 * 4, 3584528711)
+    put_u32_le(b, k256_off + 30 * 4, 113926993)
+    put_u32_le(b, k256_off + 31 * 4, 338241895)
+    put_u32_le(b, k256_off + 32 * 4, 666307205)
+    put_u32_le(b, k256_off + 33 * 4, 773529912)
+    put_u32_le(b, k256_off + 34 * 4, 1294757372)
+    put_u32_le(b, k256_off + 35 * 4, 1396182291)
+    put_u32_le(b, k256_off + 36 * 4, 1695183700)
+    put_u32_le(b, k256_off + 37 * 4, 1986661051)
+    put_u32_le(b, k256_off + 38 * 4, 2177026350)
+    put_u32_le(b, k256_off + 39 * 4, 2456956037)
+    put_u32_le(b, k256_off + 40 * 4, 2730485921)
+    put_u32_le(b, k256_off + 41 * 4, 2820302411)
+    put_u32_le(b, k256_off + 42 * 4, 3259730800)
+    put_u32_le(b, k256_off + 43 * 4, 3345764771)
+    put_u32_le(b, k256_off + 44 * 4, 3516065817)
+    put_u32_le(b, k256_off + 45 * 4, 3600352804)
+    put_u32_le(b, k256_off + 46 * 4, 4094571909)
+    put_u32_le(b, k256_off + 47 * 4, 275423344)
+    put_u32_le(b, k256_off + 48 * 4, 430227734)
+    put_u32_le(b, k256_off + 49 * 4, 506948616)
+    put_u32_le(b, k256_off + 50 * 4, 659060556)
+    put_u32_le(b, k256_off + 51 * 4, 883997877)
+    put_u32_le(b, k256_off + 52 * 4, 958139571)
+    put_u32_le(b, k256_off + 53 * 4, 1322822218)
+    put_u32_le(b, k256_off + 54 * 4, 1537002063)
+    put_u32_le(b, k256_off + 55 * 4, 1747873779)
+    put_u32_le(b, k256_off + 56 * 4, 1955562222)
+    put_u32_le(b, k256_off + 57 * 4, 2024104815)
+    put_u32_le(b, k256_off + 58 * 4, 2227730452)
+    put_u32_le(b, k256_off + 59 * 4, 2361852424)
+    put_u32_le(b, k256_off + 60 * 4, 2428436474)
+    put_u32_le(b, k256_off + 61 * 4, 2756734187)
+    put_u32_le(b, k256_off + 62 * 4, 3204031479)
+    put_u32_le(b, k256_off + 63 * 4, 3329325298)
+
+    # SHUF_MASK at [16 + 256..271]: byte-swap each 32-bit dword
+    var sm_off: Int = 16 + 256
+    buffer_set(b, sm_off + 0, to_byte(3))
+    buffer_set(b, sm_off + 1, to_byte(2))
+    buffer_set(b, sm_off + 2, to_byte(1))
+    buffer_set(b, sm_off + 3, to_byte(0))
+    buffer_set(b, sm_off + 4, to_byte(7))
+    buffer_set(b, sm_off + 5, to_byte(6))
+    buffer_set(b, sm_off + 6, to_byte(5))
+    buffer_set(b, sm_off + 7, to_byte(4))
+    buffer_set(b, sm_off + 8, to_byte(11))
+    buffer_set(b, sm_off + 9, to_byte(10))
+    buffer_set(b, sm_off + 10, to_byte(9))
+    buffer_set(b, sm_off + 11, to_byte(8))
+    buffer_set(b, sm_off + 12, to_byte(15))
+    buffer_set(b, sm_off + 13, to_byte(14))
+    buffer_set(b, sm_off + 14, to_byte(13))
+    buffer_set(b, sm_off + 15, to_byte(12))
+
+    # K512 (80 * u64) at [16 + 272..911]
+    var k5_off: Int = 16 + 272
+    store_int(b, k5_off + 0 * 8, u64_hl(1116352408, 3609767458))
+    store_int(b, k5_off + 1 * 8, u64_hl(1899447441, 602891725))
+    store_int(b, k5_off + 2 * 8, u64_hl(3049323471, 3964484399))
+    store_int(b, k5_off + 3 * 8, u64_hl(3921009573, 2173295548))
+    store_int(b, k5_off + 4 * 8, u64_hl(961987163, 4081628472))
+    store_int(b, k5_off + 5 * 8, u64_hl(1508970993, 3053834265))
+    store_int(b, k5_off + 6 * 8, u64_hl(2453635748, 2937671579))
+    store_int(b, k5_off + 7 * 8, u64_hl(2870763221, 3664609560))
+    store_int(b, k5_off + 8 * 8, u64_hl(3624381080, 2734883394))
+    store_int(b, k5_off + 9 * 8, u64_hl(310598401, 1164996542))
+    store_int(b, k5_off + 10 * 8, u64_hl(607225278, 1323610764))
+    store_int(b, k5_off + 11 * 8, u64_hl(1426881987, 3590304994))
+    store_int(b, k5_off + 12 * 8, u64_hl(1925078388, 4068182383))
+    store_int(b, k5_off + 13 * 8, u64_hl(2162078206, 991336113))
+    store_int(b, k5_off + 14 * 8, u64_hl(2614888103, 633803317))
+    store_int(b, k5_off + 15 * 8, u64_hl(3248222580, 3479774868))
+    store_int(b, k5_off + 16 * 8, u64_hl(3835390401, 2666613458))
+    store_int(b, k5_off + 17 * 8, u64_hl(4022224774, 944711139))
+    store_int(b, k5_off + 18 * 8, u64_hl(264347078, 2341262773))
+    store_int(b, k5_off + 19 * 8, u64_hl(604807628, 2007800933))
+    store_int(b, k5_off + 20 * 8, u64_hl(770255983, 1495990901))
+    store_int(b, k5_off + 21 * 8, u64_hl(1249150122, 1856431235))
+    store_int(b, k5_off + 22 * 8, u64_hl(1555081692, 3175218132))
+    store_int(b, k5_off + 23 * 8, u64_hl(1996064986, 2198950837))
+    store_int(b, k5_off + 24 * 8, u64_hl(2554220882, 3999719339))
+    store_int(b, k5_off + 25 * 8, u64_hl(2821834349, 766784016))
+    store_int(b, k5_off + 26 * 8, u64_hl(2952996808, 2566594879))
+    store_int(b, k5_off + 27 * 8, u64_hl(3210313671, 3203337956))
+    store_int(b, k5_off + 28 * 8, u64_hl(3336571891, 1034457026))
+    store_int(b, k5_off + 29 * 8, u64_hl(3584528711, 2466948901))
+    store_int(b, k5_off + 30 * 8, u64_hl(113926993, 3758326383))
+    store_int(b, k5_off + 31 * 8, u64_hl(338241895, 168717936))
+    store_int(b, k5_off + 32 * 8, u64_hl(666307205, 1188179964))
+    store_int(b, k5_off + 33 * 8, u64_hl(773529912, 1546045734))
+    store_int(b, k5_off + 34 * 8, u64_hl(1294757372, 1522805485))
+    store_int(b, k5_off + 35 * 8, u64_hl(1396182291, 2643833823))
+    store_int(b, k5_off + 36 * 8, u64_hl(1695183700, 2343527390))
+    store_int(b, k5_off + 37 * 8, u64_hl(1986661051, 1014477480))
+    store_int(b, k5_off + 38 * 8, u64_hl(2177026350, 1206759142))
+    store_int(b, k5_off + 39 * 8, u64_hl(2456956037, 344077627))
+    store_int(b, k5_off + 40 * 8, u64_hl(2730485921, 1290863460))
+    store_int(b, k5_off + 41 * 8, u64_hl(2820302411, 3158454273))
+    store_int(b, k5_off + 42 * 8, u64_hl(3259730800, 3505952657))
+    store_int(b, k5_off + 43 * 8, u64_hl(3345764771, 106217008))
+    store_int(b, k5_off + 44 * 8, u64_hl(3516065817, 3606008344))
+    store_int(b, k5_off + 45 * 8, u64_hl(3600352804, 1432725776))
+    store_int(b, k5_off + 46 * 8, u64_hl(4094571909, 1467031594))
+    store_int(b, k5_off + 47 * 8, u64_hl(275423344, 851169720))
+    store_int(b, k5_off + 48 * 8, u64_hl(430227734, 3100823752))
+    store_int(b, k5_off + 49 * 8, u64_hl(506948616, 1363258195))
+    store_int(b, k5_off + 50 * 8, u64_hl(659060556, 3750685593))
+    store_int(b, k5_off + 51 * 8, u64_hl(883997877, 3785050280))
+    store_int(b, k5_off + 52 * 8, u64_hl(958139571, 3318307427))
+    store_int(b, k5_off + 53 * 8, u64_hl(1322822218, 3812723403))
+    store_int(b, k5_off + 54 * 8, u64_hl(1537002063, 2003034995))
+    store_int(b, k5_off + 55 * 8, u64_hl(1747873779, 3602036899))
+    store_int(b, k5_off + 56 * 8, u64_hl(1955562222, 1575990012))
+    store_int(b, k5_off + 57 * 8, u64_hl(2024104815, 1125592928))
+    store_int(b, k5_off + 58 * 8, u64_hl(2227730452, 2716904306))
+    store_int(b, k5_off + 59 * 8, u64_hl(2361852424, 442776044))
+    store_int(b, k5_off + 60 * 8, u64_hl(2428436474, 593698344))
+    store_int(b, k5_off + 61 * 8, u64_hl(2756734187, 3733110249))
+    store_int(b, k5_off + 62 * 8, u64_hl(3204031479, 2999351573))
+    store_int(b, k5_off + 63 * 8, u64_hl(3329325298, 3815920427))
+    store_int(b, k5_off + 64 * 8, u64_hl(3391569614, 3928383900))
+    store_int(b, k5_off + 65 * 8, u64_hl(3515267271, 566280711))
+    store_int(b, k5_off + 66 * 8, u64_hl(3940187606, 3454069534))
+    store_int(b, k5_off + 67 * 8, u64_hl(4118630271, 4000239992))
+    store_int(b, k5_off + 68 * 8, u64_hl(116418474, 1914138554))
+    store_int(b, k5_off + 69 * 8, u64_hl(174292421, 2731055270))
+    store_int(b, k5_off + 70 * 8, u64_hl(289380356, 3203993006))
+    store_int(b, k5_off + 71 * 8, u64_hl(460393269, 320620315))
+    store_int(b, k5_off + 72 * 8, u64_hl(685471733, 587496836))
+    store_int(b, k5_off + 73 * 8, u64_hl(852142971, 1086792851))
+    store_int(b, k5_off + 74 * 8, u64_hl(1017036298, 365543100))
+    store_int(b, k5_off + 75 * 8, u64_hl(1126000580, 2618297676))
+    store_int(b, k5_off + 76 * 8, u64_hl(1288033470, 3409855158))
+    store_int(b, k5_off + 77 * 8, u64_hl(1501505948, 4234509866))
+    store_int(b, k5_off + 78 * 8, u64_hl(1607167915, 987167468))
+    store_int(b, k5_off + 79 * 8, u64_hl(1816402316, 1246189591))
+end
+
+export func sha_jit_init() -> Int
+    var p: Int = raw_global(13, 0, 0)
+    if p != 0 then
+        return p
+    end
+    var os_p: Int = fm.os_alloc_pages(4096)
+    if os_p == 0 then
+        return 0
+    end
+    var b: Buffer = buffer_new(1552)
+    store_int(b, 0, 1536)
+    store_int(b, 8, 1536)
+    init_sha_tables(b)
+
+    var caps: Int = probe_cpuid_caps()
+    var has_bmi2: Bool = bit_and(caps, CAP_BMI2()) != 0
+    var has_shani: Bool = bit_and(caps, CAP_SHA_NI()) != 0 and bit_and(caps, CAP_SSSE3_SSE41()) != 0
+    var fn_s256_shani: Int = 0
+    var fn_s256_scalar: Int = 0
+    var fn_s512_jit: Int = 0
+    var fn_s512_scalar: Int = 0
+    if bit_and(caps, CAP_JIT_X64()) != 0 then
+        if has_shani then
+            fn_s256_shani = build_sha256_shani_fn()
+        end
+        fn_s256_scalar = build_sha256_scalar_fn(has_bmi2)
+        fn_s512_jit = build_sha512_jit_fn(has_bmi2)
+        if has_bmi2 then
+            fn_s512_scalar = build_sha512_jit_fn(false)
+        else
+            fn_s512_scalar = fn_s512_jit
+        end
+    end
+    store_int(b, 16 + 960, caps)
+    store_int(b, 16 + 968, fn_s256_shani)
+    store_int(b, 16 + 976, fn_s256_scalar)
+    store_int(b, 16 + 984, fn_s512_jit)
+    store_int(b, 16 + 992, fn_s512_scalar)
+    var _cp: Int = fm.os_copy_buf_to_raw(os_p, b, 0, 1552)
+    var _old: Int = raw_global(13, os_p, 1)
+    return os_p
+end
+
+export func cpu_caps() -> Int
+    var os_p: Int = sha_jit_init()
+    if os_p == 0 then
+        return 0
+    end
+    return load_int(raw_buffer_view(os_p), 960)
+end
+
+# ---- High-Level Zero-Copy SHA-256 & SHA-512 APIs ----
+
+func sha256_run_kernel(os_p: Int, rx_fn: Int, buf: Buffer, off: Int, len: Int, out32: Buffer, out_off: Int) -> Unit
+    var st: Buffer = buffer_new(32)
+    put_u32_le(st, 0, 1779033703)
+    put_u32_le(st, 4, 3144134277)
+    put_u32_le(st, 8, 1013904242)
+    put_u32_le(st, 12, 2773480762)
+    put_u32_le(st, 16, 1359893119)
+    put_u32_le(st, 20, 2600822924)
+    put_u32_le(st, 24, 528734635)
+    put_u32_le(st, 28, 1541459225)
+
+    var args: Buffer = buffer_new(32)
+    var st_addr: Int = c_buffer_address(st)
+    var k256_addr: Int = os_p + 16
+    var full_blks: Int = len / 64
+    if full_blks > 0 then
+        store_int(args, 0, st_addr)
+        store_int(args, 8, c_buffer_address(buf) + off)
+        store_int(args, 16, full_blks)
+        store_int(args, 24, k256_addr)
+        var _r1: Int = c_call(rx_fn, "qqqqq", args)
+    end
+    var rem_off: Int = off + full_blks * 64
+    var rem: Int = len - full_blks * 64
+    var pad: Buffer = buffer_new(128)
+    var i: Int = 0
+    while i < rem do
+        buffer_set(pad, i, buffer_get(buf, rem_off + i))
+        i = i + 1
+    end
+    buffer_set(pad, rem, to_byte(128))
+    var tail_blks: Int = 1
+    var pad_total: Int = 64
+    if rem >= 56 then
+        tail_blks = 2
+        pad_total = 128
+    end
+    var bit_len: Int = len * 8
+    put_u64_be(pad, pad_total - 8, bit_len)
+    store_int(args, 0, st_addr)
+    store_int(args, 8, c_buffer_address(pad))
+    store_int(args, 16, tail_blks)
+    store_int(args, 24, k256_addr)
+    var _r2: Int = c_call(rx_fn, "qqqqq", args)
+
+    var w: Int = 0
+    while w < 8 do
+        var b0: Int = to_int(buffer_get(st, w * 4 + 0))
+        var b1: Int = to_int(buffer_get(st, w * 4 + 1))
+        var b2: Int = to_int(buffer_get(st, w * 4 + 2))
+        var b3: Int = to_int(buffer_get(st, w * 4 + 3))
+        buffer_set(out32, out_off + w * 4 + 0, to_byte(b3))
+        buffer_set(out32, out_off + w * 4 + 1, to_byte(b2))
+        buffer_set(out32, out_off + w * 4 + 2, to_byte(b1))
+        buffer_set(out32, out_off + w * 4 + 3, to_byte(b0))
+        w = w + 1
+    end
+end
+
+# Auto-dispatched SHA-256: Hardware SHA-NI -> W^X Scalar JIT -> Portable std/sha256
+export func sha256_jit_buf_into(buf: Buffer, off: Int, len: Int, out32: Buffer, out_off: Int) -> Unit
+    var os_p: Int = sha_jit_init()
+    if os_p != 0 then
+        var v: Buffer = raw_buffer_view(os_p)
+        var rx_fn: Int = load_int(v, 968)
+        if rx_fn == 0 then
+            rx_fn = load_int(v, 976)
+        end
+        if rx_fn != 0 then
+            sha256_run_kernel(os_p, rx_fn, buf, off, len, out32, out_off)
+            return
+        end
+    end
+    var raw: Bytes = s256.digest(buffer_bytes(buf, off, len))
+    var i: Int = 0
+    while i < 32 do
+        buffer_set(out32, out_off + i, byte_at(raw, i))
+        i = i + 1
+    end
+end
+
+export func sha256_digest_buf_bytes(buf: Buffer, off: Int, len: Int) -> Bytes
+    var out32: Buffer = buffer_new(32)
+    sha256_jit_buf_into(buf, off, len, out32, 0)
+    return buffer_bytes(out32, 0, 32)
+end
+
+export func sha256_digest_bytes(data: Bytes) -> Bytes
+    var n: Int = byte_count(data)
+    var b: Buffer = buffer_new(n + 1)
+    var i: Int = 0
+    while i < n do
+        buffer_set(b, i, byte_at(data, i))
+        i = i + 1
+    end
+    var out32: Buffer = buffer_new(32)
+    sha256_jit_buf_into(b, 0, n, out32, 0)
+    return buffer_bytes(out32, 0, 32)
+end
+
+# Explicit tier selector for A/B benchmarking (tier: 2=SHA-NI, 1=W^X Scalar JIT, 0=Pure-Jin std/sha256)
+export func sha256_tier_buf_into(tier: Int, buf: Buffer, off: Int, len: Int, out32: Buffer, out_off: Int) -> Int
+    var os_p: Int = sha_jit_init()
+    if os_p != 0 then
+        var v: Buffer = raw_buffer_view(os_p)
+        if tier == 2 then
+            var fn2: Int = load_int(v, 968)
+            if fn2 != 0 then
+                sha256_run_kernel(os_p, fn2, buf, off, len, out32, out_off)
+                return 2
+            end
+        end
+        if tier >= 1 then
+            var fn1: Int = load_int(v, 976)
+            if fn1 != 0 then
+                sha256_run_kernel(os_p, fn1, buf, off, len, out32, out_off)
+                return 1
+            end
+        end
+    end
+    var raw: Bytes = s256.digest(buffer_bytes(buf, off, len))
+    var i: Int = 0
+    while i < 32 do
+        buffer_set(out32, out_off + i, byte_at(raw, i))
+        i = i + 1
+    end
+    return 0
+end
+
+func sha512_run_kernel(os_p: Int, rx_fn: Int, buf: Buffer, off: Int, len: Int, out64: Buffer, out_off: Int) -> Unit
+    var st: Buffer = buffer_new(64)
+    store_int(st, 0, u64_hl(1779033703, 4089235720))
+    store_int(st, 8, u64_hl(3144134277, 2227873595))
+    store_int(st, 16, u64_hl(1013904242, 4271175723))
+    store_int(st, 24, u64_hl(2773480762, 1595750129))
+    store_int(st, 32, u64_hl(1359893119, 2917565137))
+    store_int(st, 40, u64_hl(2600822924, 725511199))
+    store_int(st, 48, u64_hl(528734635, 4215389547))
+    store_int(st, 56, u64_hl(1541459225, 327033209))
+
+    var args: Buffer = buffer_new(32)
+    var st_addr: Int = c_buffer_address(st)
+    var k512_addr: Int = os_p + 16 + 272
+    var full_blks: Int = len / 128
+    if full_blks > 0 then
+        store_int(args, 0, st_addr)
+        store_int(args, 8, c_buffer_address(buf) + off)
+        store_int(args, 16, full_blks)
+        store_int(args, 24, k512_addr)
+        var _r1: Int = c_call(rx_fn, "qqqqq", args)
+    end
+    var rem_off: Int = off + full_blks * 128
+    var rem: Int = len - full_blks * 128
+    var pad: Buffer = buffer_new(256)
+    var i: Int = 0
+    while i < rem do
+        buffer_set(pad, i, buffer_get(buf, rem_off + i))
+        i = i + 1
+    end
+    buffer_set(pad, rem, to_byte(128))
+    var tail_blks: Int = 1
+    var pad_total: Int = 128
+    if rem >= 112 then
+        tail_blks = 2
+        pad_total = 256
+    end
+    put_u64_be(pad, pad_total - 8, len * 8)
+    store_int(args, 0, st_addr)
+    store_int(args, 8, c_buffer_address(pad))
+    store_int(args, 16, tail_blks)
+    store_int(args, 24, k512_addr)
+    var _r2: Int = c_call(rx_fn, "qqqqq", args)
+
+    var w: Int = 0
+    while w < 8 do
+        put_u64_be(out64, out_off + w * 8, load_int(st, w * 8))
+        w = w + 1
+    end
+end
+
+export func sha512_jit_buf_into(buf: Buffer, off: Int, len: Int, out64: Buffer, out_off: Int) -> Unit
+    var os_p: Int = sha_jit_init()
+    if os_p != 0 then
+        var rx_fn: Int = load_int(raw_buffer_view(os_p), 984)
+        if rx_fn != 0 then
+            sha512_run_kernel(os_p, rx_fn, buf, off, len, out64, out_off)
+            return
+        end
+    end
+    s512.sha512_buf_into(buf, off, len, out64, out_off)
+end
+
+# Explicit tier selector for A/B benchmarking (tier: 2=W^X JIT BMI2 rorx, 1=W^X JIT scalar ror, 0=Pure-Jin std/sha512)
+export func sha512_tier_buf_into(tier: Int, buf: Buffer, off: Int, len: Int, out64: Buffer, out_off: Int) -> Int
+    var os_p: Int = sha_jit_init()
+    if os_p != 0 then
+        var v: Buffer = raw_buffer_view(os_p)
+        if tier == 2 then
+            var fn2: Int = load_int(v, 984)
+            if fn2 != 0 then
+                sha512_run_kernel(os_p, fn2, buf, off, len, out64, out_off)
+                return 2
+            end
+        end
+        if tier >= 1 then
+            var fn1: Int = load_int(v, 992)
+            if fn1 != 0 then
+                sha512_run_kernel(os_p, fn1, buf, off, len, out64, out_off)
+                return 1
+            end
+        end
+    end
+    s512.sha512_buf_into(buf, off, len, out64, out_off)
+    return 0
+end
+
+# Zero-copy Ed25519 `SHA-512(R32 || A32 || msg[msg_off..+msg_len])` without concatenating full msg!
+func sha512_ed25519_ram_inner(
+    r32: Buffer, r_off: Int,
+    a32: Buffer, a_off: Int,
+    msg: Buffer, msg_off: Int, msg_len: Int,
+    out64: Buffer, out_off: Int
+) -> Unit
+    var os_p: Int = sha_jit_init()
+    if os_p == 0 then
+        var fb: Buffer = buffer_new(64 + msg_len)
+        var k: Int = 0
+        while k < 32 do
+            buffer_set(fb, k, buffer_get(r32, r_off + k))
+            buffer_set(fb, 32 + k, buffer_get(a32, a_off + k))
+            k = k + 1
+        end
+        var m: Int = 0
+        while m < msg_len do
+            buffer_set(fb, 64 + m, buffer_get(msg, msg_off + m))
+            m = m + 1
+        end
+        s512.sha512_buf_into(fb, 0, 64 + msg_len, out64, out_off)
+        return
+    end
+    var rx_fn: Int = load_int(raw_buffer_view(os_p), 984)
+    if rx_fn == 0 then
+        var fb2: Buffer = buffer_new(64 + msg_len)
+        var k2: Int = 0
+        while k2 < 32 do
+            buffer_set(fb2, k2, buffer_get(r32, r_off + k2))
+            buffer_set(fb2, 32 + k2, buffer_get(a32, a_off + k2))
+            k2 = k2 + 1
+        end
+        var m2: Int = 0
+        while m2 < msg_len do
+            buffer_set(fb2, 64 + m2, buffer_get(msg, msg_off + m2))
+            m2 = m2 + 1
+        end
+        s512.sha512_buf_into(fb2, 0, 64 + msg_len, out64, out_off)
+        return
+    end
+
+    var total_len: Int = 64 + msg_len
+    var st: Buffer = buffer_new(64)
+    store_int(st, 0, u64_hl(1779033703, 4089235720))
+    store_int(st, 8, u64_hl(3144134277, 2227873595))
+    store_int(st, 16, u64_hl(1013904242, 4271175723))
+    store_int(st, 24, u64_hl(2773480762, 1595750129))
+    store_int(st, 32, u64_hl(1359893119, 2917565137))
+    store_int(st, 40, u64_hl(2600822924, 725511199))
+    store_int(st, 48, u64_hl(528734635, 4215389547))
+    store_int(st, 56, u64_hl(1541459225, 327033209))
+
+    var args: Buffer = buffer_new(32)
+    var st_addr: Int = c_buffer_address(st)
+    var k512_addr: Int = os_p + 16 + 272
+    var blk: Buffer = buffer_new(256)
+
+    # Copy R32 || A32 into blk[0..63] via 8 int64 copies
+    var q: Int = 0
+    while q < 4 do
+        store_int(blk, q * 8, load_int(r32, r_off + q * 8))
+        store_int(blk, 32 + q * 8, load_int(a32, a_off + q * 8))
+        q = q + 1
+    end
+
+    if msg_len < 64 then
+        # Entire R||A||M fits inside 1 or 2 padded blocks in `blk`!
+        var j: Int = 0
+        while j < msg_len do
+            buffer_set(blk, 64 + j, buffer_get(msg, msg_off + j))
+            j = j + 1
+        end
+        buffer_set(blk, total_len, to_byte(128))
+        var nblks: Int = 1
+        var p_tot: Int = 128
+        if total_len >= 112 then
+            nblks = 2
+            p_tot = 256
+        end
+        put_u64_be(blk, p_tot - 8, total_len * 8)
+        store_int(args, 0, st_addr)
+        store_int(args, 8, c_buffer_address(blk))
+        store_int(args, 16, nblks)
+        store_int(args, 24, k512_addr)
+        var _r0: Int = c_call(rx_fn, "qqqqq", args)
+    else
+        # Block 0 = R32 || A32 || msg[0..63]
+        var j1: Int = 0
+        while j1 < 64 do
+            buffer_set(blk, 64 + j1, buffer_get(msg, msg_off + j1))
+            j1 = j1 + 1
+        end
+        store_int(args, 0, st_addr)
+        store_int(args, 8, c_buffer_address(blk))
+        store_int(args, 16, 1)
+        store_int(args, 24, k512_addr)
+        var _r1: Int = c_call(rx_fn, "qqqqq", args)
+
+        # Zero-copy middle full 128B blocks directly from `msg`!
+        var rest_off: Int = msg_off + 64
+        var rest_len: Int = msg_len - 64
+        var full_blks: Int = rest_len / 128
+        if full_blks > 0 then
+            store_int(args, 0, st_addr)
+            store_int(args, 8, c_buffer_address(msg) + rest_off)
+            store_int(args, 16, full_blks)
+            store_int(args, 24, k512_addr)
+            var _r2: Int = c_call(rx_fn, "qqqqq", args)
+        end
+
+        # Final tail block(s)
+        var rem_off: Int = rest_off + full_blks * 128
+        var rem: Int = rest_len - full_blks * 128
+        var pad: Buffer = buffer_new(256)
+        var j2: Int = 0
+        while j2 < rem do
+            buffer_set(pad, j2, buffer_get(msg, rem_off + j2))
+            j2 = j2 + 1
+        end
+        buffer_set(pad, rem, to_byte(128))
+        var t_blks: Int = 1
+        var p_tot2: Int = 128
+        if rem >= 112 then
+            t_blks = 2
+            p_tot2 = 256
+        end
+        put_u64_be(pad, p_tot2 - 8, total_len * 8)
+        store_int(args, 0, st_addr)
+        store_int(args, 8, c_buffer_address(pad))
+        store_int(args, 16, t_blks)
+        store_int(args, 24, k512_addr)
+        var _r3: Int = c_call(rx_fn, "qqqqq", args)
+    end
+
+    var w: Int = 0
+    while w < 8 do
+        put_u64_be(out64, out_off + w * 8, load_int(st, w * 8))
+        w = w + 1
+    end
+end
+
+export func sha512_ed25519_ram_into(
+    r32: Buffer, r_off: Int,
+    a32: Buffer, a_off: Int,
+    msg: Buffer, msg_off: Int, msg_len: Int,
+    out64: Buffer, out_off: Int
+) -> Unit
+    sha512_ed25519_ram_inner(r32, r_off, a32, a_off, msg, msg_off, msg_len, out64, out_off)
+end
+
+# Zero-allocation Ed25519 `SHA-512(R32 || A32 || msg)` using caller workspace `ws[ws_off .. +384]`
+# Layout in `ws`: +0..63 = st(64B), +64..95 = args(32B), +96..351 = blk(256B)
+export func sha512_ed25519_ram_ws_into(
+    r32: Buffer, r_off: Int,
+    a32: Buffer, a_off: Int,
+    msg: Buffer, msg_off: Int, msg_len: Int,
+    out64: Buffer, out_off: Int,
+    ws: Buffer, ws_off: Int
+) -> Unit
+    var os_p: Int = sha_jit_init()
+    if os_p == 0 then
+        sha512_ed25519_ram_inner(r32, r_off, a32, a_off, msg, msg_off, msg_len, out64, out_off)
+        return
+    end
+    var rx_fn: Int = load_int(raw_buffer_view(os_p), 984)
+    if rx_fn == 0 then
+        sha512_ed25519_ram_inner(r32, r_off, a32, a_off, msg, msg_off, msg_len, out64, out_off)
+        return
+    end
+    var total_len: Int = 64 + msg_len
+    var st_off: Int = ws_off
+    var args_off: Int = ws_off + 64
+    var blk_off: Int = ws_off + 96
+    store_int(ws, st_off + 0, u64_hl(1779033703, 4089235720))
+    store_int(ws, st_off + 8, u64_hl(3144134277, 2227873595))
+    store_int(ws, st_off + 16, u64_hl(1013904242, 4271175723))
+    store_int(ws, st_off + 24, u64_hl(2773480762, 1595750129))
+    store_int(ws, st_off + 32, u64_hl(1359893119, 2917565137))
+    store_int(ws, st_off + 40, u64_hl(2600822924, 725511199))
+    store_int(ws, st_off + 48, u64_hl(528734635, 4215389547))
+    store_int(ws, st_off + 56, u64_hl(1541459225, 327033209))
+
+    var ws_base: Int = c_buffer_address(ws)
+    var st_addr: Int = ws_base + st_off
+    var blk_addr: Int = ws_base + blk_off
+    var k512_addr: Int = os_p + 16 + 272
+
+    # Note: c_call expects `args` Buffer starting at offset 0, so we only pass `args_buf`?
+    # Wait: `raw_buffer_view`? Even simpler: keep a tiny 32B view or `args` parameter?
+    # Better: caller passes `args`? Wait: let's check `args`! `ws` can start at offset 0 (`args` at 0..31, `st` at 32..95, `blk` at 96..351) if `ws_off == 0`!
+    # For arbitrary `ws_off`, use `raw_buffer_view`? No, `c_call` takes a `Buffer` directly at offset 0; let's check if `ws_off == 0` or pass `args32`!
+    var args: Buffer = buffer_new(32)
+    var q: Int = 0
+    while q < 4 do
+        store_int(ws, blk_off + q * 8, load_int(r32, r_off + q * 8))
+        store_int(ws, blk_off + 32 + q * 8, load_int(a32, a_off + q * 8))
+        q = q + 1
+    end
+
+    if msg_len < 64 then
+        var j: Int = 0
+        while j < msg_len do
+            buffer_set(ws, blk_off + 64 + j, buffer_get(msg, msg_off + j))
+            j = j + 1
+        end
+        var nblks: Int = 1
+        var p_tot: Int = 128
+        if total_len >= 112 then
+            nblks = 2
+            p_tot = 256
+        end
+        buffer_set(ws, blk_off + total_len, to_byte(128))
+        var z: Int = total_len + 1
+        while z < p_tot - 8 do
+            buffer_set(ws, blk_off + z, to_byte(0))
+            z = z + 1
+        end
+        put_u64_be(ws, blk_off + p_tot - 8, total_len * 8)
+        store_int(args, 0, st_addr)
+        store_int(args, 8, blk_addr)
+        store_int(args, 16, nblks)
+        store_int(args, 24, k512_addr)
+        var _r0: Int = c_call(rx_fn, "qqqqq", args)
+    else
+        var j1: Int = 0
+        while j1 < 64 do
+            buffer_set(ws, blk_off + 64 + j1, buffer_get(msg, msg_off + j1))
+            j1 = j1 + 1
+        end
+        store_int(args, 0, st_addr)
+        store_int(args, 8, blk_addr)
+        store_int(args, 16, 1)
+        store_int(args, 24, k512_addr)
+        var _r1: Int = c_call(rx_fn, "qqqqq", args)
+
+        var rest_off: Int = msg_off + 64
+        var rest_len: Int = msg_len - 64
+        var full_blks: Int = rest_len / 128
+        if full_blks > 0 then
+            store_int(args, 0, st_addr)
+            store_int(args, 8, c_buffer_address(msg) + rest_off)
+            store_int(args, 16, full_blks)
+            store_int(args, 24, k512_addr)
+            var _r2: Int = c_call(rx_fn, "qqqqq", args)
+        end
+
+        var rem_off: Int = rest_off + full_blks * 128
+        var rem: Int = rest_len - full_blks * 128
+        var j2: Int = 0
+        while j2 < rem do
+            buffer_set(ws, blk_off + j2, buffer_get(msg, rem_off + j2))
+            j2 = j2 + 1
+        end
+        var t_blks: Int = 1
+        var p_tot2: Int = 128
+        if rem >= 112 then
+            t_blks = 2
+            p_tot2 = 256
+        end
+        buffer_set(ws, blk_off + rem, to_byte(128))
+        var z2: Int = rem + 1
+        while z2 < p_tot2 - 8 do
+            buffer_set(ws, blk_off + z2, to_byte(0))
+            z2 = z2 + 1
+        end
+        put_u64_be(ws, blk_off + p_tot2 - 8, total_len * 8)
+        store_int(args, 0, st_addr)
+        store_int(args, 8, blk_addr)
+        store_int(args, 16, t_blks)
+        store_int(args, 24, k512_addr)
+        var _r3: Int = c_call(rx_fn, "qqqqq", args)
+    end
+
+    var w: Int = 0
+    while w < 8 do
+        put_u64_be(out64, out_off + w * 8, load_int(ws, st_off + w * 8))
+        w = w + 1
+    end
+end

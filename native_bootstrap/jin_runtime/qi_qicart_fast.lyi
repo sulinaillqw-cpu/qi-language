@@ -9,7 +9,7 @@ module qi_qicart_fast version 1
 #     SHA-256 artifact integrity, RFC 8032 Ed25519 verification, budget clamping
 #   - Shadow dual-run comparator (Active output untouched; exact byte divergence check)
 
-import s256 from "std/sha256.lyi"
+import sha from "qi_sha_jit_x64.lyi"
 import ed from "qi_ed25519_jit_x64.lyi"
 import kv from "qi_vm_kernel_fast.lyi"
 
@@ -374,9 +374,9 @@ func hex_decode_bytes_into(src: Bytes, dst: Buffer, dst_off: Int) -> Int
 end
 
 export func qicart_compute_key_id(pub32: Buffer, pub_off: Int) -> Bytes
-    var pb: Bytes = buffer_bytes(pub32, pub_off, 32)
-    var digest: Bytes = s256.digest(pb)
-    return hex_encode_bytes(digest, 0, 8)
+    var d32: Buffer = buffer_new(32)
+    sha.sha256_jit_buf_into(pub32, pub_off, 32, d32, 0)
+    return hex_encode_bytes(buffer_bytes(d32, 0, 32), 0, 8)
 end
 
 func is_slug_char(ch: Int) -> Bool
@@ -1180,7 +1180,9 @@ export func qicart_verify_buf(cart_buf: Buffer, cart_len: Int, policy: Buffer) -
     if art_len <= 0 or art_len != m_art_bytes_len then
         return err_verified(QICART_ERR_ARTIFACT_TAMPER())
     end
-    var sha_raw: Bytes = s256.digest(buffer_bytes(art_buf, 0, art_len))
+    var sha_buf: Buffer = buffer_new(32)
+    sha.sha256_jit_buf_into(art_buf, 0, art_len, sha_buf, 0)
+    var sha_raw: Bytes = buffer_bytes(sha_buf, 0, 32)
     var actual_sha_hex: Bytes = hex_encode_bytes(sha_raw, 0, 32)
     if not bytes_eq_ascii_ci(actual_sha_hex, m_art_sha256) then
         return err_verified(QICART_ERR_ARTIFACT_TAMPER())

@@ -22,7 +22,7 @@ $QicAotDll = Join-Path $Root "native_bootstrap\out\qic_v2_aot.dll"
 $QicAotGen = Join-Path $Root "native_bootstrap\out\qi_lybc_aot_to_jin.exe"
 $QicLybc = Join-Path $Root "native_bootstrap\out\qic_v2.lybc"
 
-Write-Host "=== [1/7] PE IAT Purity & Footprint Check (0% Rust / 0% CRT) ==="
+Write-Host "=== [1/8] PE IAT Purity & Footprint Check (0% Rust / 0% CRT) ==="
 python -c @"
 import struct
 from pathlib import Path
@@ -60,7 +60,7 @@ for p in [r'$QiNative', r'$QiDll', r'$QicAotDll', r'$QicAotGen']:
 "@
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [2/7] CLI Core Commands & Chinese Bilingual Identity ==="
+Write-Host "=== [2/8] CLI Core Commands & Chinese Bilingual Identity ==="
 & $QiNative --version
 $ev = (& $QiNative eval "6 * 7").Trim()
 if ($ev -ne "42") { throw "eval failed: $ev" }
@@ -77,22 +77,22 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative sha256 $QicLybc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [3/7] All 29/29 libraries/qi_std Tests (Multi-Core Zero-Rust) ==="
+Write-Host "=== [3/8] All 29/29 libraries/qi_std Tests (Multi-Core Zero-Rust) ==="
 & $QiNative test (Join-Path $Root "libraries\qi_std")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [4/7] All 5/5 libraries/qi_ext/* Official Extension Packages ==="
+Write-Host "=== [4/8] All 5/5 libraries/qi_ext/* Official Extension Packages ==="
 foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails")) {
     Write-Host -NoNewline "  $pkg`: "
     & $QiNative test (Join-Path $Root "libraries\qi_ext\$pkg")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-Write-Host "=== [5/7] 6-Domain AI Security Pack Golden Replay (26/26) ==="
+Write-Host "=== [5/8] 6-Domain AI Security Pack Golden Replay (26/26) ==="
 & $QiNative replay --source (Join-Path $Root "policies\ai_agent_security_pack.qi") --dataset (Join-Path $Root "policies\golden_ai_agent_security_pack.jsonl") --jobs 1 --json
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [6/7] Python ctypes Zero-Rust DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
+Write-Host "=== [6/8] Python ctypes Zero-Rust DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
 $tmpPy = Join-Path $env:TEMP "qi_v20_zero_rust_sdk_gate.py"
 @'
 import ctypes, json, threading, time
@@ -179,10 +179,14 @@ print("  ZERO_RUST_SDK_GATE_OK live_handles=0 intent_frame=" + str(list(fr)))
 python $tmpPy
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [7/7] Full 103,557-Char Hanzi5 + Five-State Chinese Intent Runtime (W^X JIT) ==="
+Write-Host "=== [7/8] Full 103,557-Char Hanzi5 + Five-State Chinese Intent Runtime (W^X JIT) ==="
 & $QiNative hanzi5 bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative intent-bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "`nALL ZERO-RUST QI V2.3 NATIVE GATES PASSED (0% Rust, 0% CRT)!"
+Write-Host "=== [8/8] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ==="
+& $QiNative crypto-bench
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host "`nALL ZERO-RUST QI V2.4 NATIVE GATES PASSED (0% Rust, 0% CRT)!"

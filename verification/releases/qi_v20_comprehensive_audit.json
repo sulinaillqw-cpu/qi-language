@@ -5,86 +5,86 @@
   "gpu_vram_note": "Qi is a deterministic CPU control/guardrail plane (0 B GPU VRAM allocated; GPU compute stays in Jin kernels).",
   "dim2_resources": {
     "binary_sizes_bytes": {
-      "qi_native_exe": 5367296,
-      "qi_runtime_jin_dll": 1323008,
+      "qi_native_exe": 6422528,
+      "qi_runtime_jin_dll": 1636352,
       "qic_v2_lybc": 797305,
       "rust_qi_exe": 11382272,
       "rust_qi_runtime_capi_dll": 7951872
     },
     "memory_native": {
-      "before_load_rss_kb": 16196.0,
-      "before_load_priv_kb": 8872.0,
-      "warm_rss_kb": 18892.0,
-      "warm_priv_kb": 22628.0,
-      "delta_load_rss_kb": 2696.0,
-      "delta_load_priv_kb": 13756.0,
+      "before_load_rss_kb": 16120.0,
+      "before_load_priv_kb": 8788.0,
+      "warm_rss_kb": 18960.0,
+      "warm_priv_kb": 22612.0,
+      "delta_load_rss_kb": 2840.0,
+      "delta_load_priv_kb": 13824.0,
       "steady_100k_drift_rss_kb": 0.0,
       "steady_100k_drift_priv_kb": 0.0,
       "live_handles": 0
     },
     "memory_rust": {
-      "before_load_rss_kb": 15952.0,
-      "before_load_priv_kb": 8632.0,
-      "warm_rss_kb": 17980.0,
-      "warm_priv_kb": 9832.0,
-      "delta_load_rss_kb": 2028.0,
-      "delta_load_priv_kb": 1200.0,
+      "before_load_rss_kb": 16140.0,
+      "before_load_priv_kb": 8812.0,
+      "warm_rss_kb": 18204.0,
+      "warm_priv_kb": 10024.0,
+      "delta_load_rss_kb": 2064.0,
+      "delta_load_priv_kb": 1212.0,
       "steady_100k_drift_rss_kb": 0.0,
       "steady_100k_drift_priv_kb": 0.0,
       "live_handles": 0
     },
     "scaling_pod80_native": {
       "1T": {
-        "rps": 63021201,
-        "ns_per_frame": 15.87,
+        "rps": 43477645,
+        "ns_per_frame": 23.0,
         "speedup_vs_1t": 1.0
       },
       "4T": {
-        "rps": 224493198,
-        "ns_per_frame": 4.45,
-        "speedup_vs_1t": 3.56
+        "rps": 143933936,
+        "ns_per_frame": 6.95,
+        "speedup_vs_1t": 3.31
       },
       "8T": {
-        "rps": 363478379,
-        "ns_per_frame": 2.75,
-        "speedup_vs_1t": 5.77
+        "rps": 238346818,
+        "ns_per_frame": 4.2,
+        "speedup_vs_1t": 5.48
       },
       "16T": {
-        "rps": 447726219,
-        "ns_per_frame": 2.23,
-        "speedup_vs_1t": 7.1
+        "rps": 377945490,
+        "ns_per_frame": 2.65,
+        "speedup_vs_1t": 8.69
       },
       "32T": {
-        "rps": 418537297,
-        "ns_per_frame": 2.39,
-        "speedup_vs_1t": 6.64
+        "rps": 379651983,
+        "ns_per_frame": 2.63,
+        "speedup_vs_1t": 8.73
       }
     },
     "scaling_pod80_rust": {
       "1T": {
-        "rps": 9509360,
-        "ns_per_frame": 105.16,
+        "rps": 8026263,
+        "ns_per_frame": 124.59,
         "speedup_vs_1t": 1.0
       },
       "4T": {
-        "rps": 36503825,
-        "ns_per_frame": 27.39,
-        "speedup_vs_1t": 3.84
+        "rps": 29088688,
+        "ns_per_frame": 34.38,
+        "speedup_vs_1t": 3.62
       },
       "8T": {
-        "rps": 64200123,
-        "ns_per_frame": 15.58,
-        "speedup_vs_1t": 6.75
+        "rps": 58433643,
+        "ns_per_frame": 17.11,
+        "speedup_vs_1t": 7.28
       },
       "16T": {
-        "rps": 114486660,
-        "ns_per_frame": 8.73,
-        "speedup_vs_1t": 12.04
+        "rps": 109819815,
+        "ns_per_frame": 9.11,
+        "speedup_vs_1t": 13.68
       },
       "32T": {
-        "rps": 165096903,
-        "ns_per_frame": 6.06,
-        "speedup_vs_1t": 17.36
+        "rps": 180181319,
+        "ns_per_frame": 5.55,
+        "speedup_vs_1t": 22.45
       }
     }
   },
@@ -102,7 +102,7 @@
       "bool_bad_byte": 3,
       "budget_cut": 4,
       "live_cancel": 5,
-      "cancel_preempt_us": 84.9
+      "cancel_preempt_us": 72.2
     },
     "traps_rust": {
       "null_view_ptr": 3,
@@ -117,21 +117,21 @@
       "bool_bad_byte": 3,
       "budget_cut": 4,
       "live_cancel": 5,
-      "cancel_preempt_us": 48.6
+      "cancel_preempt_us": 25.6
     },
     "all_12_traps_parity": true,
     "json_smuggling_and_redos_pass": true,
-    "redos_128a_total_ms": 65.85,
+    "redos_128a_total_ms": 2747.63,
     "cache_corruption_auto_heal_pass": true,
     "soak_16t_mixed": {
       "threads": 16,
       "total_ops": 102400,
-      "elapsed_ms": 828.39,
-      "rps": 123613,
+      "elapsed_ms": 938.29,
+      "rps": 109134,
       "errors": 0,
       "error_rate_pct": 0.0,
       "live_handles": 0,
-      "rss_drift_kb": 1520.0
+      "rss_drift_kb": 1568.0
     }
   },
   "dim4_precision": {

@@ -9,7 +9,8 @@ module qi_runtime_jin version 1
 #   - Official Projected-SoA + 4-way 64-bit SWAR Chinese Five-State Engine (`qi_runtime_hanzi5_*`)
 
 import fm from "std/file_mmap.lyi"
-import s256 from "std/sha256.lyi"
+import sha from "qi_sha_jit_x64.lyi"
+import ed from "qi_ed25519_jit_x64.lyi"
 import kv from "qi_vm_kernel_fast.lyi"
 import hp from "std/jin_qi_vm_heap.lyi"
 import bw from "std/jin_qi_bin_wire.lyi"
@@ -877,12 +878,7 @@ func persist_program_locked_core(state_addr: Int, art_buf: Buffer, art_len: Int,
     if skip_sha and byte_count(sha_hex) == 64 then
         var _dh: Int = hex_dec_to_buf(sha_hex, sha_b)
     else
-        var sha_raw: Bytes = s256.digest(buffer_bytes(art_buf, 0, art_len))
-        var si: Int = 0
-        while si < 32 do
-            buffer_set(sha_b, si, byte_at(sha_raw, si))
-            si = si + 1
-        end
+        sha.sha256_jit_buf_into(art_buf, 0, art_len, sha_b, 0)
     end
 
     var gen: Int = load_int(st, 80)
@@ -3122,8 +3118,8 @@ export func qi_runtime_transcript_record_pod(
     var kbytes: Bytes = read_bytes_from_raw(k_ptr, k_len)
     var in_bytes: Bytes = read_bytes_from_raw(in_ptr, in_len)
     var out_bytes: Bytes = read_bytes_from_raw(out_ptr, out_len)
-    var in_sha: Bytes = s256.digest(in_bytes)
-    var out_sha: Bytes = s256.digest(out_bytes)
+    var in_sha: Bytes = sha.sha256_digest_bytes(in_bytes)
+    var out_sha: Bytes = sha.sha256_digest_bytes(out_bytes)
 
     state_lock(sa)
     var st: Buffer = raw_buffer_view(sa)
@@ -3336,7 +3332,7 @@ export func qi_runtime_transcript_replay_pod(
     end
     var kbytes: Bytes = read_bytes_from_raw(k_ptr, k_len)
     var in_bytes: Bytes = read_bytes_from_raw(in_ptr, in_len)
-    var in_sha: Bytes = s256.digest(in_bytes)
+    var in_sha: Bytes = sha.sha256_digest_bytes(in_bytes)
 
     state_lock(sa)
     var st: Buffer = raw_buffer_view(sa)
@@ -3377,7 +3373,7 @@ export func qi_runtime_transcript_replay_pod(
     end
     # Verify output SHA-256 integrity before emitting replay output!
     var out_b: Bytes = buffer_bytes(tb, cur + 88 + kl, ol)
-    var chk_sha: Bytes = s256.digest(out_b)
+    var chk_sha: Bytes = sha.sha256_digest_bytes(out_b)
     i = 0
     while i < 32 do
         if to_int(buffer_get(tb, cur + 56 + i)) != to_int(byte_at(chk_sha, i)) then
@@ -3614,6 +3610,7 @@ export func qi_runtime_replay_slice_worker(ctx_ptr: Int) -> Int
     write_u64_raw(ctx_ptr + 56, failed)
     return 0
 end
+
 
 # ---- Parallel Raw-JSONL Replay Worker (parses JSONL + encodes wire + runs VM across 16 OS threads!) ----
 func rj_skip_ws(buf: Buffer, p: Int, end_p: Int) -> Int
@@ -4086,6 +4083,7 @@ export func qi_runtime_replay_jsonl_worker(ctx_ptr: Int) -> Int
     return 0
 end
 
+
 # ---- Multi-Core Zero-Rust Test Suite Worker (`LPTHREAD_START_ROUTINE` C ABI) ----
 # Compiles and executes bundled `.qi` test files across up to 16 concurrent OS threads (0% Rust!).
 # ctx_ptr layout (64 bytes, 8 x i64):
@@ -4273,7 +4271,7 @@ export func qi_runtime_test_slice_worker(ctx_ptr: Int) -> Int
                     buffer_set(hb_w, pn_h + si_w, buffer_get(blob, soff + si_w))
                     si_w = si_w + 1
                 end
-                var k_w: Bytes = hex_enc_bytes(s256.digest(buffer_bytes(hb_w, 0, pn_h + slen)))
+                var k_w: Bytes = hex_enc_bytes(sha.sha256_digest_buf_bytes(hb_w, 0, pn_h + slen))
                 var out_cp: Bytes = concat3(cdir_s, "/", concat2(k_w, ".lybc"))
                 var _wc: Int = fm.write_file_overwrite(out_cp, buffer_bytes(out_bin, 0, bin_len))
             end
@@ -4302,4 +4300,72 @@ export func qi_runtime_test_slice_worker(ctx_ptr: Int) -> Int
     write_u64_raw(ctx_ptr + 48, passed)
     write_u64_raw(ctx_ptr + 56, failed)
     return 0
+end
+
+# ---- Qi v2.4 Native Hardware Crypto C ABI Exports (0% Rust, live_handles == 0) ----
+
+export func qi_runtime_cpu_caps() -> Int
+    return sha.cpu_caps()
+end
+
+export func qi_runtime_ed25519_tier() -> Int
+    return ed.ed25519_active_tier()
+end
+
+# Cryptographic Randomized Batch Ed25519 Verification C ABI:
+#   count: number of signatures (0..4096)
+#   pubs_ptr: count * 32B packed Ed25519 public keys
+#   msgs_ptr / msgs_total_len: packed message bytes buffer
+#   msg_offs_ptr / msg_lens_ptr: count * i64 offsets & lengths into msgs_ptr
+#   sigs_ptr: count * 64B packed Ed25519 signatures
+#   out_flags_ptr: optional (0 = all-or-nothing fast path; non-zero = writes count bytes 1/0 per item)
+# Returns: valid signature count (== count iff all valid), or -1 on invalid pointer/bounds arguments!
+export func qi_runtime_verify_ed25519_batch(
+    count: Int,
+    pubs_ptr: Int,
+    msgs_ptr: Int,
+    msgs_total_len: Int,
+    msg_offs_ptr: Int,
+    msg_lens_ptr: Int,
+    sigs_ptr: Int,
+    out_flags_ptr: Int
+) -> Int
+    if count < 0 or count > 4096 then
+        return -1
+    end
+    if count == 0 then
+        return 0
+    end
+    if pubs_ptr == 0 or sigs_ptr == 0 or msg_offs_ptr == 0 or msg_lens_ptr == 0 then
+        return -1
+    end
+    if msgs_total_len < 0 or msgs_total_len > 67108864 then
+        return -1
+    end
+    if msgs_total_len > 0 and msgs_ptr == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(ensure_state())
+    var pubs: Buffer = buffer_new(count * 32)
+    var sigs: Buffer = buffer_new(count * 64)
+    var moffs: Buffer = buffer_new(count * 8)
+    var mlens: Buffer = buffer_new(count * 8)
+    var msgs: Buffer = buffer_new(msgs_total_len + 1)
+    copy_raw_to_buf_fast(st, pubs, pubs_ptr, count * 32)
+    copy_raw_to_buf_fast(st, sigs, sigs_ptr, count * 64)
+    copy_raw_to_buf_fast(st, moffs, msg_offs_ptr, count * 8)
+    copy_raw_to_buf_fast(st, mlens, msg_lens_ptr, count * 8)
+    if msgs_total_len > 0 then
+        copy_raw_to_buf_fast(st, msgs, msgs_ptr, msgs_total_len)
+    end
+    if out_flags_ptr == 0 then
+        if ed.ed25519_verify_batch_fast(count, pubs, 0, msgs, moffs, mlens, sigs, 0) then
+            return count
+        end
+        return 0
+    end
+    var flags: Buffer = buffer_new(count)
+    var vc: Int = ed.ed25519_verify_batch_each(count, pubs, 0, msgs, moffs, mlens, sigs, 0, flags, 0)
+    copy_buf_to_raw_fast(st, out_flags_ptr, flags, count)
+    return vc
 end
