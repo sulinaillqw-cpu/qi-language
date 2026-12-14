@@ -1,0 +1,1461 @@
+// =============================================================================
+// 02b_desugar_modules.qi — Pure-Qi Multi-Module Linker, Option/Result/Map
+// Prelude, `policy table` (`策略表`), `interface`/`impl`, `[T; N]`, Generic
+// Monomorphizer, `if let`, and Compound-Assignment Desugarer!
+// =============================================================================
+
+fun mk_tok(k: Int, s: String, v: Int, ln: Int) -> Tok {
+    return Tok(k: k, s: s, v: v, ln: ln)
+}
+
+fun list_str_index(xs: List<String>, target: String) -> Int {
+    let n = list_length(xs)
+    let i = 0
+    while i < n {
+        if xs[i] == target { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fun replace_dots_with_dunder(s: String) -> String {
+    let n = string_length(s)
+    let out = ""
+    let i = 0
+    while i < n {
+        let ch = string_char_at(s, i)
+        if ch == 46 {
+            out = out + "__"
+        } else {
+            out = out + string_from_char(ch)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Find matching closing bracket/brace/paren starting at `open_pos` (`toks[open_pos].k == open_k`)
+fun find_matching_tok(toks: List<Tok>, open_pos: Int, open_k: Int, close_k: Int) -> Int {
+    let n = list_length(toks)
+    let depth = 0
+    let i = open_pos
+    while i < n {
+        let k = toks[i].k
+        if k == open_k {
+            depth = depth + 1
+        } else if k == close_k {
+            depth = depth - 1
+            if depth == 0 { return i }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Find matching `>` for generic `<` starting at `open_pos` (`toks[open_pos].k == 33`).
+// Returns `gt * 2 + rem_gt` where `rem_gt == 1` iff `toks[gt].k == 46` (`>>`) had 1 outer `>` left over!
+fun find_matching_angle_rem(toks: List<Tok>, open_pos: Int) -> Int {
+    let n = list_length(toks)
+    let depth = 0
+    let i = open_pos
+    while i < n {
+        let k = toks[i].k
+        if k == 33 {
+            depth = depth + 1
+        } else if k == 35 {
+            depth = depth - 1
+            if depth == 0 { return i * 2 }
+        } else if k == 46 {
+            // `>>` closes TWO nested `<` levels (e.g. `Box<Box<Int>>` -> depth 2->0 rem=0; `List<MapEntry<K,V>>` -> depth 1->-1 rem=1)!
+            if depth == 1 { return i * 2 + 1 }
+            depth = depth - 2
+            if depth == 0 { return i * 2 }
+        } else if k == 22 || k == 23 || k == 58 || k == 99 || k == 10 || k == 6 {
+            return -1
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fun find_matching_angle(toks: List<Tok>, open_pos: Int) -> Int {
+    let r = find_matching_angle_rem(toks, open_pos)
+    if r < 0 { return -1 }
+    return r / 2
+}
+
+// Expand `>>` (46) into two `>` (35) tokens ONLY when closing nested generics `<...<...>>`
+fun split_double_angles_in_slice(toks: List<Tok>, start: Int, end_excl: Int) -> List<Tok> {
+    let out = List<Tok>()
+    let i = start
+    while i < end_excl {
+        if toks[i].k == 46 {
+            out = list_append(out, mk_tok(35, ">", 0, toks[i].ln))
+            out = list_append(out, mk_tok(35, ">", 0, toks[i].ln))
+        } else {
+            out = list_append(out, toks[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// =============================================================================
+// PASS 1: `policy table` (`策略表`) -> Deterministic `fun` Lowering
+// =============================================================================
+// Supports:
+//   [pub] policy table name(p0: T0, p1: T1) -> R {
+//       when a >= 900, b in 1..=5 => expr1
+//       default => expr_def
+//   }
+fun lower_policy_predicate(toks: List<Tok>, s: Int, e: Int) -> List<Tok> {
+    // Handles `lhs in lo..hi` -> `(lhs >= lo && lhs < hi)` and `lhs in lo..=hi` -> `(lhs >= lo && lhs <= hi)`
+    let in_pos = -1
+    let depth = 0
+    let i = s
+    while i < e && in_pos < 0 {
+        let k = toks[i].k
+        if k == 20 || k == 24 { depth = depth + 1 }
+        else if k == 21 || k == 25 { depth = depth - 1 }
+        else if k == 64 && depth == 0 { in_pos = i }
+        i = i + 1
+    }
+    if in_pos < 0 {
+        let out0 = List<Tok>()
+        let j = s
+        while j < e {
+            out0 = list_append(out0, toks[j])
+            j = j + 1
+        }
+        return out0
+    }
+    // Find `..` (55) or `..=` (56) after `in_pos`
+    let rng_pos = -1
+    let rng_inc = false
+    let d2 = 0
+    let j2 = in_pos + 1
+    while j2 < e && rng_pos < 0 {
+        let k2 = toks[j2].k
+        if k2 == 20 || k2 == 24 { d2 = d2 + 1 }
+        else if k2 == 21 || k2 == 25 { d2 = d2 - 1 }
+        else if (k2 == 55 || k2 == 56) && d2 == 0 {
+            rng_pos = j2
+            rng_inc = k2 == 56
+        }
+        j2 = j2 + 1
+    }
+    if rng_pos < 0 {
+        let out_fb = List<Tok>()
+        let jf = s
+        while jf < e {
+            out_fb = list_append(out_fb, toks[jf])
+            jf = jf + 1
+        }
+        return out_fb
+    }
+    let ln = toks[in_pos].ln
+    let out = List<Tok>()
+    out = list_append(out, mk_tok(20, "(", 0, ln))
+    // lhs >= lo
+    let a = s
+    while a < in_pos {
+            out = list_append(out, toks[a])
+            a = a + 1
+        }
+    out = list_append(out, mk_tok(36, ">=", 0, ln))
+    out = list_append(out, mk_tok(20, "(", 0, ln))
+    let b = in_pos + 1
+    while b < rng_pos {
+            out = list_append(out, toks[b])
+            b = b + 1
+        }
+    out = list_append(out, mk_tok(21, ")", 0, ln))
+    // && lhs (< | <=) hi
+    out = list_append(out, mk_tok(47, "&&", 0, ln))
+    a = s
+    while a < in_pos {
+            out = list_append(out, toks[a])
+            a = a + 1
+        }
+    if rng_inc {
+        out = list_append(out, mk_tok(34, "<=", 0, ln))
+    } else {
+        out = list_append(out, mk_tok(33, "<", 0, ln))
+    }
+    out = list_append(out, mk_tok(20, "(", 0, ln))
+    let c = rng_pos + 1
+    while c < e {
+            out = list_append(out, toks[c])
+            c = c + 1
+        }
+    out = list_append(out, mk_tok(21, ")", 0, ln))
+    out = list_append(out, mk_tok(21, ")", 0, ln))
+    return out
+}
+
+fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
+    let n = list_length(toks)
+    let out = List<Tok>()
+    let i = 0
+    while i < n {
+        if toks[i].k == 1 && toks[i].s == "policy" && i + 1 < n && toks[i + 1].k == 1 && toks[i + 1].s == "table" {
+            let ln = toks[i].ln
+            // Emit `fun` instead of `policy table`
+            out = list_append(out, mk_tok(4, "fun", 0, ln))
+            i = i + 2
+            // Copy signature tokens up to `{`
+            while i < n && toks[i].k != 22 && toks[i].k != 99 {
+                out = list_append(out, toks[i])
+                i = i + 1
+            }
+            if i >= n || toks[i].k != 22 {
+                return LexOut(ok: false, err: "QI4801: expected '{' in policy table", toks: out)
+            }
+            let body_end = find_matching_tok(toks, i, 22, 23)
+            if body_end < 0 {
+                return LexOut(ok: false, err: "QI4801: unterminated policy table body", toks: out)
+            }
+            out = list_append(out, mk_tok(22, "{", 0, toks[i].ln))
+            let p = i + 1
+            let has_default = false
+            while p < body_end {
+                if toks[p].k == 1 && toks[p].s == "when" {
+                    // `when pred1, pred2 => expr`
+                    let wln = toks[p].ln
+                    p = p + 1
+                    // Find `=>` (52) at depth 0
+                    let arrow = p
+                    let d = 0
+                    while arrow < body_end && !(toks[arrow].k == 52 && d == 0) {
+                        if toks[arrow].k == 20 || toks[arrow].k == 24 || toks[arrow].k == 22 { d = d + 1 }
+                        else if toks[arrow].k == 21 || toks[arrow].k == 25 || toks[arrow].k == 23 { d = d - 1 }
+                        arrow = arrow + 1
+                    }
+                    if arrow >= body_end {
+                        return LexOut(ok: false, err: "QI4802: expected '=>' in policy table when arm", toks: out)
+                    }
+                    // Emit `if (pred0) && (pred1) ... { return expr }`
+                    out = list_append(out, mk_tok(7, "if", 0, wln))
+                    let ps = p
+                    let cur = p
+                    let pd = 0
+                    let pcount = 0
+                    while cur <= arrow {
+                        let at_sep = (cur == arrow) || (toks[cur].k == 26 && pd == 0)
+                        if cur < arrow {
+                            if toks[cur].k == 20 || toks[cur].k == 24 { pd = pd + 1 }
+                            else if toks[cur].k == 21 || toks[cur].k == 25 { pd = pd - 1 }
+                        }
+                        if at_sep {
+                            if pcount > 0 {
+                                out = list_append(out, mk_tok(47, "&&", 0, wln))
+                            }
+                            out = list_append(out, mk_tok(20, "(", 0, wln))
+                            let lowered = lower_policy_predicate(toks, ps, cur)
+                            out = append_toks(out, lowered)
+                            out = list_append(out, mk_tok(21, ")", 0, wln))
+                            pcount = pcount + 1
+                            ps = cur + 1
+                        }
+                        cur = cur + 1
+                    }
+                    // Collect result expression up to next top-level `when` or `default` or `body_end`
+                    let es = arrow + 1
+                    let ee = es
+                    let ed = 0
+                    while ee < body_end && !(toks[ee].k == 1 && (toks[ee].s == "when" || toks[ee].s == "default") && ed == 0) {
+                        if toks[ee].k == 20 || toks[ee].k == 22 || toks[ee].k == 24 { ed = ed + 1 }
+                        else if toks[ee].k == 21 || toks[ee].k == 23 || toks[ee].k == 25 { ed = ed - 1 }
+                        ee = ee + 1
+                    }
+                    out = list_append(out, mk_tok(22, "{", 0, wln))
+                    out = list_append(out, mk_tok(10, "return", 0, wln))
+                    let ek = es
+                    while ek < ee {
+                        if !(ek == ee - 1 && toks[ek].k == 26) {
+                            out = list_append(out, toks[ek])
+                        }
+                        ek = ek + 1
+                    }
+                    out = list_append(out, mk_tok(23, "}", 0, wln))
+                    p = ee
+                } else if toks[p].k == 1 && toks[p].s == "default" {
+                    // `default => expr`
+                    let dln = toks[p].ln
+                    has_default = true
+                    p = p + 1
+                    if p >= body_end || toks[p].k != 52 {
+                        return LexOut(ok: false, err: "QI4802: expected '=>' after default", toks: out)
+                    }
+                    p = p + 1
+                    out = list_append(out, mk_tok(10, "return", 0, dln))
+                    while p < body_end {
+                        if !(p == body_end - 1 && toks[p].k == 26) {
+                            out = list_append(out, toks[p])
+                        }
+                        p = p + 1
+                    }
+                } else {
+                    p = p + 1
+                }
+            }
+            if !has_default {
+                return LexOut(ok: false, err: "QI4801: policy table requires default arm", toks: out)
+            }
+            out = list_append(out, mk_tok(23, "}", 0, toks[body_end].ln))
+            i = body_end + 1
+        } else {
+            out = list_append(out, toks[i])
+            i = i + 1
+        }
+    }
+    return LexOut(ok: true, err: "", toks: out)
+}
+
+// =============================================================================
+// PASS 2: `if let` & Compound Assignments (`+=`, `-=`, ..., `>>=`) Desugarer
+// =============================================================================
+fun compound_to_binop_k(ck: Int) -> Int {
+    if ck == 80 { return 37 }
+    if ck == 81 { return 38 }
+    if ck == 82 { return 39 }
+    if ck == 83 { return 40 }
+    if ck == 84 { return 41 }
+    if ck == 85 { return 42 }
+    if ck == 86 { return 43 }
+    if ck == 87 { return 44 }
+    if ck == 88 { return 45 }
+    return 46
+}
+
+fun desugar_if_let_and_assign(toks: List<Tok>) -> LexOut {
+    let n = list_length(toks)
+    let out = List<Tok>()
+    let i = 0
+    while i < n {
+        // 1. `if let Pat = expr { then_body } [else if let ... | else { else_body }]`
+        if toks[i].k == 7 && i + 1 < n && toks[i + 1].k == 6 {
+            let ln = toks[i].ln
+            let pat_s = i + 2
+            let eq_p = pat_s
+            let pd = 0
+            while eq_p < n && !(toks[eq_p].k == 30 && pd == 0) {
+                if toks[eq_p].k == 20 || toks[eq_p].k == 24 { pd = pd + 1 }
+                else if toks[eq_p].k == 21 || toks[eq_p].k == 25 { pd = pd - 1 }
+                eq_p = eq_p + 1
+            }
+            if eq_p >= n { return LexOut(ok: false, err: "expected '=' in if let", toks: out) }
+            let expr_s = eq_p + 1
+            let blk_s = expr_s
+            let ed = 0
+            while blk_s < n && !(toks[blk_s].k == 22 && ed == 0) {
+                if toks[blk_s].k == 20 || toks[blk_s].k == 24 { ed = ed + 1 }
+                else if toks[blk_s].k == 21 || toks[blk_s].k == 25 { ed = ed - 1 }
+                blk_s = blk_s + 1
+            }
+            let blk_e = find_matching_tok(toks, blk_s, 22, 23)
+            if blk_e < 0 { return LexOut(ok: false, err: "unterminated if let block", toks: out) }
+            // Recursively desugar inner then-block!
+            let inner_then = List<Tok>()
+            let ti = blk_s + 1
+            while ti < blk_e {
+                    inner_then = list_append(inner_then, toks[ti])
+                    ti = ti + 1
+                }
+            inner_then = list_append(inner_then, mk_tok(99, "", 0, ln))
+            let then_res = desugar_if_let_and_assign(inner_then)
+            if !then_res.ok { return then_res }
+
+            out = list_append(out, mk_tok(18, "match", 0, ln))
+            let ei = expr_s
+            while ei < blk_s {
+                    out = list_append(out, toks[ei])
+                    ei = ei + 1
+                }
+            out = list_append(out, mk_tok(22, "{", 0, ln))
+            let pi = pat_s
+            while pi < eq_p {
+                    out = list_append(out, toks[pi])
+                    pi = pi + 1
+                }
+            out = list_append(out, mk_tok(52, "=>", 0, ln))
+            out = list_append(out, mk_tok(22, "{", 0, ln))
+            out = append_toks(out, then_res.toks)
+            out = list_append(out, mk_tok(23, "}", 0, ln))
+            out = list_append(out, mk_tok(1, "_", 0, ln))
+            out = list_append(out, mk_tok(52, "=>", 0, ln))
+
+            let next_i = blk_e + 1
+            if next_i < n && toks[next_i].k == 8 {
+                if next_i + 1 < n && toks[next_i + 1].k == 22 {
+                    let eblk_e = find_matching_tok(toks, next_i + 1, 22, 23)
+                    if eblk_e < 0 { return LexOut(ok: false, err: "unterminated else block", toks: out) }
+                    let inner_else = List<Tok>()
+                    let ej = next_i + 2
+                    while ej < eblk_e {
+                        inner_else = list_append(inner_else, toks[ej])
+                        ej = ej + 1
+                    }
+                    inner_else = list_append(inner_else, mk_tok(99, "", 0, ln))
+                    let else_res = desugar_if_let_and_assign(inner_else)
+                    if !else_res.ok { return else_res }
+                    out = list_append(out, mk_tok(22, "{", 0, ln))
+                    out = append_toks(out, else_res.toks)
+                    out = list_append(out, mk_tok(23, "}", 0, ln))
+                    next_i = eblk_e + 1
+                } else if next_i + 1 < n && toks[next_i + 1].k == 7 {
+                    // `else if ...` -> wrap the chained `if` inside `{ ... }`
+                    // Scan end of chained `if`
+                    let ci = next_i + 1
+                    let scanning_el = true
+                    while ci < n && scanning_el {
+                        let cb = ci
+                        let cd = 0
+                        while cb < n && !(toks[cb].k == 22 && cd == 0) {
+                            if toks[cb].k == 20 || toks[cb].k == 24 { cd = cd + 1 }
+                            else if toks[cb].k == 21 || toks[cb].k == 25 { cd = cd - 1 }
+                            cb = cb + 1
+                        }
+                        let ce = find_matching_tok(toks, cb, 22, 23)
+                        if ce < 0 { return LexOut(ok: false, err: "unterminated else if", toks: out) }
+                        ci = ce + 1
+                        if ci < n && toks[ci].k == 8 {
+                            if ci + 1 < n && toks[ci + 1].k == 7 {
+                                ci = ci + 1
+                            } else if ci + 1 < n && toks[ci + 1].k == 22 {
+                                let fe = find_matching_tok(toks, ci + 1, 22, 23)
+                                if fe < 0 { return LexOut(ok: false, err: "unterminated final else", toks: out) }
+                                ci = fe + 1
+                                scanning_el = false
+                            } else {
+                                scanning_el = false
+                            }
+                        } else {
+                            scanning_el = false
+                        }
+                    }
+                    let chain_t = List<Tok>()
+                    let cj = next_i + 1
+                    while cj < ci {
+                            chain_t = list_append(chain_t, toks[cj])
+                            cj = cj + 1
+                        }
+                    chain_t = list_append(chain_t, mk_tok(99, "", 0, ln))
+                    let chain_res = desugar_if_let_and_assign(chain_t)
+                    if !chain_res.ok { return chain_res }
+                    out = list_append(out, mk_tok(22, "{", 0, ln))
+                    out = append_toks(out, chain_res.toks)
+                    out = list_append(out, mk_tok(23, "}", 0, ln))
+                    next_i = ci
+                } else {
+                    out = list_append(out, mk_tok(22, "{", 0, ln))
+                    out = list_append(out, mk_tok(23, "}", 0, ln))
+                }
+            } else {
+                out = list_append(out, mk_tok(22, "{", 0, ln))
+                out = list_append(out, mk_tok(23, "}", 0, ln))
+            }
+            out = list_append(out, mk_tok(23, "}", 0, ln))
+            i = next_i
+        } else {
+            out = list_append(out, toks[i])
+            i = i + 1
+        }
+    }
+    return LexOut(ok: true, err: "", toks: out)
+}
+
+fun break_dummy_nop() {}
+
+// =============================================================================
+// PASS 3: Inherent `impl Type { ... }` + Polymorphic `interface` Lowering
+// =============================================================================
+// Rewrites:
+//   - `impl Foo { fun bar(self, x: Int) -> Int { ... } }`
+//     -> `fun Foo__bar(self: Foo, x: Int) -> Int { ... }`
+//   - `impl Foo { fun make(x: Int) -> Foo { ... } }` (static method)
+//     -> `fun Foo__make(x: Int) -> Foo { ... }`
+//   - `interface Rule { fun check(self, x: Int) -> Bool }`
+//     + `impl Rule for FastRule { fun check(self, x: Int) -> Bool { ... } }`
+//     -> `enum Rule { __V_FastRule(FastRule) ... }`
+//     + `fun Rule__from__FastRule(v: FastRule) -> Rule { return Rule::__V_FastRule(v) }`
+//     + `fun FastRule__check(self: FastRule, x: Int) -> Bool { ... }`
+//     + `fun Rule__check(self: Rule, x: Int) -> Bool { match self { Rule::__V_FastRule(v) => { return FastRule__check(v, x) } ... } }`
+
+struct IfaceMethod {
+    iface: String
+    mname: String
+    // Raw signature tokens after `(self` up to `{` / newline
+    sig_toks: List<Tok>
+    param_names: List<String>
+    has_ret: Bool
+}
+
+fun desugar_impl_and_interface(toks: List<Tok>) -> LexOut {
+    let n = list_length(toks)
+    // 1. Scan all `interface` declarations and `impl Iface for Type` pairs
+    let if_names = List<String>()
+    let if_meths = List<IfaceMethod>()
+    let impl_ifaces = List<String>()
+    let impl_types = List<String>()
+
+    let i = 0
+    while i < n {
+        if toks[i].k == 68 && i + 2 < n && toks[i + 1].k == 1 && toks[i + 2].k == 22 {
+            let iname = toks[i + 1].s
+            if list_str_index(if_names, iname) < 0 {
+                if_names = list_append(if_names, iname)
+            }
+            let bend = find_matching_tok(toks, i + 2, 22, 23)
+            if bend < 0 { return LexOut(ok: false, err: "unterminated interface " + iname, toks: toks) }
+            let p = i + 3
+            while p < bend {
+                if toks[p].k == 4 && p + 2 < bend && toks[p + 1].k == 1 && toks[p + 2].k == 20 {
+                    let mname = toks[p + 1].s
+                    let rp = find_matching_tok(toks, p + 2, 20, 21)
+                    if rp < 0 { return LexOut(ok: false, err: "unterminated interface method params", toks: toks) }
+                    // Collect extra params (after `self`) and return type
+                    let sig_t = List<Tok>()
+                    let pnames = List<String>()
+                    let q = p + 3
+                    // skip `self` [: Type] [,]
+                    if q < rp && toks[q].k == 1 && toks[q].s == "self" {
+                        q = q + 1
+                        if q < rp && toks[q].k == 27 {
+                            q = q + 2
+                        }
+                        if q < rp && toks[q].k == 26 { q = q + 1 }
+                    }
+                    let q0 = q
+                    while q < rp {
+                        if toks[q].k == 1 && q + 1 < rp && toks[q + 1].k == 27 {
+                            pnames = list_append(pnames, toks[q].s)
+                        }
+                        sig_t = list_append(sig_t, toks[q])
+                        q = q + 1
+                    }
+                    sig_t = list_append(sig_t, mk_tok(21, ")", 0, toks[rp].ln))
+                    let has_r = false
+                    let r = rp + 1
+                    if r < bend && toks[r].k == 29 {
+                        has_r = true
+                        sig_t = list_append(sig_t, toks[r])
+                        r = r + 1
+                        let rln = toks[r].ln
+                        while r < bend && toks[r].ln == rln && toks[r].k != 4 && toks[r].k != 14 {
+                            sig_t = list_append(sig_t, toks[r])
+                            r = r + 1
+                        }
+                    }
+                    if_meths = list_append(if_meths, IfaceMethod(iface: iname, mname: mname, sig_toks: sig_t, param_names: pnames, has_ret: has_r))
+                    p = r
+                } else {
+                    p = p + 1
+                }
+            }
+            i = bend + 1
+        } else if toks[i].k == 67 && i + 4 < n && toks[i + 1].k == 1 && toks[i + 2].k == 63 && toks[i + 3].k == 1 && toks[i + 4].k == 22 {
+            // `impl Iface for ConcreteType { ... }`
+            impl_ifaces = list_append(impl_ifaces, toks[i + 1].s)
+            impl_types = list_append(impl_types, toks[i + 3].s)
+            let bend2 = find_matching_tok(toks, i + 4, 22, 23)
+            if bend2 < 0 { return LexOut(ok: false, err: "unterminated impl for block", toks: toks) }
+            i = bend2 + 1
+        } else {
+            i = i + 1
+        }
+    }
+
+    // 2. Rewrite tokens: strip `interface` blocks (emit synthesized enum + from + dispatchers),
+    //    flatten `impl Type { ... }` and `impl Iface for Type { ... }` into `fun Type__method(...)`
+    let out = List<Tok>()
+    i = 0
+    while i < n {
+        // Skip optional `pub` before `interface` (keep `pub` on synthesized enum!)
+        let is_pub_if = (toks[i].k == 14 && i + 1 < n && toks[i + 1].k == 68)
+        if is_pub_if || toks[i].k == 68 {
+            let start_if = if is_pub_if { i + 1 } else { i }
+            let iname = toks[start_if + 1].s
+            let ln = toks[start_if].ln
+            let bend = find_matching_tok(toks, start_if + 2, 22, 23)
+            // Emit `enum Iface { __V_T0(T0) ... }`
+            if is_pub_if { out = list_append(out, mk_tok(14, "pub", 0, ln)) }
+            out = list_append(out, mk_tok(17, "enum", 0, ln))
+            out = list_append(out, mk_tok(1, iname, 0, ln))
+            out = list_append(out, mk_tok(22, "{", 0, ln))
+            let icnt = list_length(impl_ifaces)
+            let k = 0
+            let vcnt = 0
+            while k < icnt {
+                if impl_ifaces[k] == iname {
+                    let ct = impl_types[k]
+                    out = list_append(out, mk_tok(1, "__V_" + ct, 0, ln))
+                    out = list_append(out, mk_tok(20, "(", 0, ln))
+                    out = list_append(out, mk_tok(1, ct, 0, ln))
+                    out = list_append(out, mk_tok(21, ")", 0, ln))
+                    vcnt = vcnt + 1
+                }
+                k = k + 1
+            }
+            if vcnt == 0 {
+                out = list_append(out, mk_tok(1, "__Empty", 0, ln))
+            }
+            out = list_append(out, mk_tok(23, "}", 0, ln))
+            // Emit `fun Iface__from__T(v: T) -> Iface` for each implementor
+            k = 0
+            while k < icnt {
+                if impl_ifaces[k] == iname {
+                    let ct = impl_types[k]
+                    out = list_append(out, mk_tok(4, "fun", 0, ln))
+                    out = list_append(out, mk_tok(1, iname + "__from__" + ct, 0, ln))
+                    out = list_append(out, mk_tok(20, "(", 0, ln))
+                    out = list_append(out, mk_tok(1, "v", 0, ln))
+                    out = list_append(out, mk_tok(27, ":", 0, ln))
+                    out = list_append(out, mk_tok(1, ct, 0, ln))
+                    out = list_append(out, mk_tok(21, ")", 0, ln))
+                    out = list_append(out, mk_tok(29, "->", 0, ln))
+                    out = list_append(out, mk_tok(1, iname, 0, ln))
+                    out = list_append(out, mk_tok(22, "{", 0, ln))
+                    out = list_append(out, mk_tok(10, "return", 0, ln))
+                    out = list_append(out, mk_tok(1, iname, 0, ln))
+                    out = list_append(out, mk_tok(51, "::", 0, ln))
+                    out = list_append(out, mk_tok(1, "__V_" + ct, 0, ln))
+                    out = list_append(out, mk_tok(20, "(", 0, ln))
+                    out = list_append(out, mk_tok(1, "v", 0, ln))
+                    out = list_append(out, mk_tok(21, ")", 0, ln))
+                    out = list_append(out, mk_tok(23, "}", 0, ln))
+                }
+                k = k + 1
+            }
+            // Emit polymorphic dispatchers `fun Iface__m(self: Iface, ...) -> R`
+            let mi = 0
+            while mi < list_length(if_meths) {
+                let im = if_meths[mi]
+                if im.iface == iname {
+                    out = list_append(out, mk_tok(4, "fun", 0, ln))
+                    out = list_append(out, mk_tok(1, iname + "__" + im.mname, 0, ln))
+                    out = list_append(out, mk_tok(20, "(", 0, ln))
+                    out = list_append(out, mk_tok(1, "self", 0, ln))
+                    out = list_append(out, mk_tok(27, ":", 0, ln))
+                    out = list_append(out, mk_tok(1, iname, 0, ln))
+                    if list_length(im.param_names) > 0 {
+                        out = list_append(out, mk_tok(26, ",", 0, ln))
+                    }
+                    out = append_toks(out, im.sig_toks)
+                    out = list_append(out, mk_tok(22, "{", 0, ln))
+                    out = list_append(out, mk_tok(18, "match", 0, ln))
+                    out = list_append(out, mk_tok(1, "self", 0, ln))
+                    out = list_append(out, mk_tok(22, "{", 0, ln))
+                    k = 0
+                    while k < icnt {
+                        if impl_ifaces[k] == iname {
+                            let ct = impl_types[k]
+                            out = list_append(out, mk_tok(1, iname, 0, ln))
+                            out = list_append(out, mk_tok(51, "::", 0, ln))
+                            out = list_append(out, mk_tok(1, "__V_" + ct, 0, ln))
+                            out = list_append(out, mk_tok(20, "(", 0, ln))
+                            out = list_append(out, mk_tok(1, "__v", 0, ln))
+                            out = list_append(out, mk_tok(21, ")", 0, ln))
+                            out = list_append(out, mk_tok(52, "=>", 0, ln))
+                            out = list_append(out, mk_tok(22, "{", 0, ln))
+                            if im.has_ret { out = list_append(out, mk_tok(10, "return", 0, ln)) }
+                            out = list_append(out, mk_tok(1, ct + "__" + im.mname, 0, ln))
+                            out = list_append(out, mk_tok(20, "(", 0, ln))
+                            out = list_append(out, mk_tok(1, "__v", 0, ln))
+                            let pk = 0
+                            while pk < list_length(im.param_names) {
+                                out = list_append(out, mk_tok(26, ",", 0, ln))
+                                out = list_append(out, mk_tok(1, im.param_names[pk], 0, ln))
+                                pk = pk + 1
+                            }
+                            out = list_append(out, mk_tok(21, ")", 0, ln))
+                            out = list_append(out, mk_tok(23, "}", 0, ln))
+                        }
+                        k = k + 1
+                    }
+                    out = list_append(out, mk_tok(23, "}", 0, ln))
+                    out = list_append(out, mk_tok(23, "}", 0, ln))
+                }
+                mi = mi + 1
+            }
+            i = bend + 1
+        } else if toks[i].k == 67 && i + 2 < n && toks[i + 1].k == 1 {
+            // `impl Type { ... }` OR `impl Iface for Type { ... }`
+            let target_ty = toks[i + 1].s
+            let brace_p = i + 2
+            if brace_p < n && toks[brace_p].k == 63 && brace_p + 2 < n && toks[brace_p + 1].k == 1 {
+                target_ty = toks[brace_p + 1].s
+                brace_p = brace_p + 2
+            }
+            if brace_p >= n || toks[brace_p].k != 22 {
+                return LexOut(ok: false, err: "expected '{' in impl block for " + target_ty, toks: out)
+            }
+            let bend = find_matching_tok(toks, brace_p, 22, 23)
+            if bend < 0 { return LexOut(ok: false, err: "unterminated impl block for " + target_ty, toks: out) }
+            let p = brace_p + 1
+            while p < bend {
+                let is_pub_m = false
+                if toks[p].k == 14 || toks[p].k == 15 {
+                    is_pub_m = toks[p].k == 14
+                    p = p + 1
+                }
+                if p < bend && toks[p].k == 4 && p + 2 < bend && toks[p + 1].k == 1 && toks[p + 2].k == 20 {
+                    let mln = toks[p].ln
+                    let mname = toks[p + 1].s
+                    if is_pub_m { out = list_append(out, mk_tok(14, "pub", 0, mln)) }
+                    out = list_append(out, mk_tok(4, "fun", 0, mln))
+                    out = list_append(out, mk_tok(1, target_ty + "__" + mname, 0, mln))
+                    out = list_append(out, toks[p + 2])
+                    let q = p + 3
+                    // Rewrite bare `self` param -> `self: TargetType`
+                    if q < bend && toks[q].k == 1 && toks[q].s == "self" {
+                        out = list_append(out, toks[q])
+                        q = q + 1
+                        if q < bend && toks[q].k != 27 {
+                            out = list_append(out, mk_tok(27, ":", 0, mln))
+                            out = list_append(out, mk_tok(1, target_ty, 0, mln))
+                        }
+                    }
+                    // Copy rest of signature up to `{`, then full method body!
+                    let mb_s = q
+                    while mb_s < bend && toks[mb_s].k != 22 {
+                        out = list_append(out, toks[mb_s])
+                        mb_s = mb_s + 1
+                    }
+                    let mb_e = find_matching_tok(toks, mb_s, 22, 23)
+                    if mb_e < 0 { return LexOut(ok: false, err: "unterminated method " + mname, toks: out) }
+                    let r = mb_s
+                    while r <= mb_e {
+                        // Also rewrite `Self` inside impl block -> `target_ty`!
+                        if toks[r].k == 1 && toks[r].s == "Self" {
+                            out = list_append(out, mk_tok(1, target_ty, 0, toks[r].ln))
+                        } else {
+                            out = list_append(out, toks[r])
+                        }
+                        r = r + 1
+                    }
+                    p = mb_e + 1
+                } else {
+                    p = p + 1
+                }
+            }
+            i = bend + 1
+        } else {
+            out = list_append(out, toks[i])
+            i = i + 1
+        }
+    }
+    return LexOut(ok: true, err: "", toks: out)
+}
+
+// =============================================================================
+// PASS 4: Fixed Arrays `[T; N]` Desugarer (Exact C99 `@repr(c)` POD Structs!)
+// Synthesizes `@repr(c, size = N*elem_sz) struct _qi_arr_<T>_<N> { e0: T, ..., e{N-1}: T }`
+// achieving 100% byte-identical C99 layout + unboxed W^X x86-64 POD JIT parity!
+// =============================================================================
+fun is_type_context_prev(k: Int) -> Bool {
+    return k == 27 || k == 29 || k == 33 || k == 26
+}
+
+fun farr_contains(names: List<String>, target: String) -> Bool {
+    let i = 0
+    let n = list_length(names)
+    while i < n {
+        if names[i] == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fun desugar_fixed_arrays(toks: List<Tok>) -> LexOut {
+    let n = list_length(toks)
+    let out = List<Tok>()
+    let need_names = List<String>()
+    let need_tys = List<String>()
+    let need_lens = List<Int>()
+    let i = 0
+    while i < n {
+        // 1. Detect `[TypeName ; INT]` in type position (after `:`, `->`, `<`, `,`) -> `_qi_arr_<T>_<N>`
+        if toks[i].k == 24 && i + 4 < n && toks[i + 1].k == 1 && toks[i + 2].k == 58 && toks[i + 3].k == 2 && toks[i + 4].k == 25 {
+            let prev_k = if i > 0 { toks[i - 1].k } else { 0 }
+            let ety = toks[i + 1].s
+            let alen = toks[i + 3].v
+            if is_type_context_prev(prev_k) && (ety == "Int" || ety == "Float" || ety == "Bool") && alen >= 1 && alen <= 64 {
+                let sname = "_qi_arr_" + ety + "_" + int_to_string(alen)
+                if !farr_contains(need_names, sname) {
+                    need_names = list_append(need_names, sname)
+                    need_tys = list_append(need_tys, ety)
+                    need_lens = list_append(need_lens, alen)
+                }
+                out = list_append(out, mk_tok(1, sname, 0, toks[i].ln))
+                i = i + 5
+            } else {
+                out = list_append(out, toks[i])
+                i = i + 1
+            }
+        } else {
+            // 2. Also detect scalar repeat literal `[lit; N]` so `let x = [0; 16]` synthesizes `_qi_arr_<T>_<N>`!
+            if toks[i].k == 24 && i + 4 < n && toks[i + 2].k == 58 && toks[i + 3].k == 2 && toks[i + 4].k == 25 {
+                let rlen = toks[i + 3].v
+                if rlen >= 1 && rlen <= 64 {
+                    let rty = ""
+                    if toks[i + 1].k == 2 { rty = "Int" }
+                    else if toks[i + 1].k == 54 { rty = "Float" }
+                    else if toks[i + 1].s == "true" || toks[i + 1].s == "false" { rty = "Bool" }
+                    if string_length(rty) > 0 {
+                        let rname = "_qi_arr_" + rty + "_" + int_to_string(rlen)
+                        if !farr_contains(need_names, rname) {
+                            need_names = list_append(need_names, rname)
+                            need_tys = list_append(need_tys, rty)
+                            need_lens = list_append(need_lens, rlen)
+                        }
+                    }
+                }
+            }
+            out = list_append(out, toks[i])
+            i = i + 1
+        }
+    }
+    let nc = list_length(need_names)
+    if nc == 0 {
+        return LexOut(ok: true, err: "", toks: out)
+    }
+    let synth = ""
+    let si = 0
+    while si < nc {
+        let sn = need_names[si]
+        let st_ty = need_tys[si]
+        let sl = need_lens[si]
+        let esz = if st_ty == "Bool" { 1 } else { 8 }
+        synth = synth + "@repr(c, size = " + int_to_string(sl * esz) + ")\nstruct " + sn + " {\n"
+        let fi = 0
+        while fi < sl {
+            synth = synth + "    e" + int_to_string(fi) + ": " + st_ty + "\n"
+            fi = fi + 1
+        }
+        synth = synth + "}\n"
+        si = si + 1
+    }
+    let slex = lex_source(synth)
+    if !slex.ok { return slex }
+    let final_toks = List<Tok>()
+    let li = 0
+    let ln_s = list_length(slex.toks)
+    while li < ln_s {
+        if slex.toks[li].k != 99 {
+            final_toks = list_append(final_toks, slex.toks[li])
+        }
+        li = li + 1
+    }
+    let oi = 0
+    let on = list_length(out)
+    while oi < on {
+        final_toks = list_append(final_toks, out[oi])
+        oi = oi + 1
+    }
+    return LexOut(ok: true, err: "", toks: final_toks)
+}
+
+// =============================================================================
+// PASS 5: Generic Monomorphizer + Pure-Qi Option<T> / Result<T,E> / Map<K,V>
+// =============================================================================
+fun opt_res_prelude_src() -> String {
+    return "enum Option<T> {\n    Some(T)\n    None\n}\nenum Result<T, E> {\n    Ok(T)\n    Err(E)\n}\n"
+}
+
+fun map_prelude_src() -> String {
+    return "struct MapEntry<K, V> {\n    key: K\n    value: V\n}\n" +
+        "struct Map<K, V> {\n    entries: List<MapEntry<K, V>>\n}\n"
+}
+
+struct GenTmpl {
+    kind: Int
+    name: String
+    tparams: List<String>
+    // Full declaration tokens AFTER `<T, ...>` (starting at `{` for struct/enum or `(` for fun)
+    body_toks: List<Tok>
+    is_pub: Bool
+}
+
+fun mangle_type_tokens(toks: List<Tok>, s: Int, e: Int) -> String {
+    let out = ""
+    let i = s
+    while i < e {
+        let k = toks[i].k
+        if k == 13 { out = out + "List" }
+        else if k == 74 { out = out + "Map" }
+        else if k == 1 { out = out + toks[i].s }
+        else if k == 33 { out = out + "_" }
+        else if k == 26 { out = out + "_" }
+        else if k == 4 { out = out + "Fn" }
+        i = i + 1
+    }
+    return out
+}
+
+// Parse comma-separated type arguments inside `toks[lt_pos + 1 .. gt_pos]` (with `>>` split!)
+struct TypeArgsRes {
+    ok: Bool
+    arg_starts: List<Int>
+    arg_ends: List<Int>
+    flat_toks: List<Tok>
+}
+
+fun parse_type_args(toks: List<Tok>, lt_pos: Int, gt_pos: Int, rem_gt: Int) -> TypeArgsRes {
+    let flat = split_double_angles_in_slice(toks, lt_pos + 1, gt_pos)
+    // Only append `>` when `toks[gt_pos]` was `>>` AND closed an inner generic (`rem_gt == 0`, e.g. `Box<Box<Int>>`)!
+    if toks[gt_pos].k == 46 && rem_gt == 0 {
+        flat = list_append(flat, mk_tok(35, ">", 0, toks[gt_pos].ln))
+    }
+    let fn_len = list_length(flat)
+    let starts = List<Int>()
+    let ends = List<Int>()
+    let cur_s = 0
+    let d = 0
+    let i = 0
+    while i < fn_len {
+        let k = flat[i].k
+        if k == 33 || k == 20 { d = d + 1 }
+        else if k == 35 || k == 21 { d = d - 1 }
+        else if k == 26 && d == 0 {
+            starts = list_append(starts, cur_s)
+            ends = list_append(ends, i)
+            cur_s = i + 1
+        }
+        i = i + 1
+    }
+    if fn_len > cur_s {
+        starts = list_append(starts, cur_s)
+        ends = list_append(ends, fn_len)
+    }
+    if d != 0 || list_length(starts) == 0 {
+        return TypeArgsRes(ok: false, arg_starts: starts, arg_ends: ends, flat_toks: flat)
+    }
+    return TypeArgsRes(ok: true, arg_starts: starts, arg_ends: ends, flat_toks: flat)
+}
+
+fun instantiate_generic_tmpl(tmpl: GenTmpl, mangled: String, ta: TypeArgsRes) -> List<Tok> {
+    let out = List<Tok>()
+    if tmpl.is_pub { out = list_append(out, mk_tok(14, "pub", 0, 1)) }
+    if tmpl.kind == 5 { out = list_append(out, mk_tok(5, "struct", 0, 1)) }
+    else if tmpl.kind == 17 { out = list_append(out, mk_tok(17, "enum", 0, 1)) }
+    else { out = list_append(out, mk_tok(4, "fun", 0, 1)) }
+    out = list_append(out, mk_tok(1, mangled, 0, 1))
+
+    let bn = list_length(tmpl.body_toks)
+    let i = 0
+    while i < bn {
+        let t = tmpl.body_toks[i]
+        if t.k == 1 {
+            let pidx = list_str_index(tmpl.tparams, t.s)
+            if pidx >= 0 && pidx < list_length(ta.arg_starts) {
+                let s0 = ta.arg_starts[pidx]
+                let e0 = ta.arg_ends[pidx]
+                let j = s0
+                while j < e0 {
+                    out = list_append(out, ta.flat_toks[j])
+                    j = j + 1
+                }
+            } else {
+                out = list_append(out, t)
+            }
+        } else {
+            out = list_append(out, t)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fun desugar_generics(toks_in: List<Tok>) -> LexOut {
+    // 1. Auto-inject Option/Result/Map preludes if referenced (and not already defined by user)
+    let toks = toks_in
+    let n0 = list_length(toks)
+    let need_opt_res = false
+    let need_map = false
+    let has_opt_decl = false
+    let has_res_decl = false
+    let k0 = 0
+    while k0 < n0 {
+        let tk = toks[k0]
+        if tk.k == 17 && k0 + 1 < n0 && toks[k0 + 1].s == "Option" { has_opt_decl = true }
+        if tk.k == 17 && k0 + 1 < n0 && toks[k0 + 1].s == "Result" { has_res_decl = true }
+        if tk.k == 1 && (tk.s == "Option" || tk.s == "Result") && k0 + 1 < n0 && toks[k0 + 1].k == 33 {
+            need_opt_res = true
+        }
+        if tk.k == 1 && (tk.s == "Map" || tk.s == "map_new" || tk.s == "map_put" || tk.s == "map_get" || tk.s == "map_contains" || tk.s == "map_length" || tk.s == "map_remove" || tk.s == "map_keys" || tk.s == "map_values" || tk.s == "map_merge" || tk.s == "map_filter" || tk.s == "map_map_values") {
+            need_map = true
+        }
+        k0 = k0 + 1
+    }
+    // Canonicalize `Map` token (74) -> IDENT `"Map"` so generic monomorphizer handles it uniformly!
+    let norm = List<Tok>()
+    if need_opt_res && !has_opt_decl && !has_res_decl {
+        let lp = lex_source(opt_res_prelude_src())
+        norm = append_toks(norm, lp.toks)
+    }
+    if need_map {
+        let mp = lex_source(map_prelude_src())
+        norm = append_toks(norm, mp.toks)
+    }
+    k0 = 0
+    while k0 < n0 {
+        if toks[k0].k == 74 {
+            norm = list_append(norm, mk_tok(1, "Map", 0, toks[k0].ln))
+        } else {
+            norm = list_append(norm, toks[k0])
+        }
+        k0 = k0 + 1
+    }
+    toks = norm
+
+    // 2. Extract all generic `struct` / `enum` / `fun` templates and remove raw templates from main stream
+    // Also preserve generic `fun` templates in `kept_gen_funs` so `03_compiler_core` can infer unannotated calls!
+    let tmpls = List<GenTmpl>()
+    let tmpl_names = List<String>()
+    let main_toks = List<Tok>()
+    let kept_gen_funs = List<Tok>()
+    let n = list_length(toks)
+    let i = 0
+    while i < n {
+        let is_pub = false
+        let start_i = i
+        if (toks[i].k == 14 || toks[i].k == 15) && i + 1 < n && (toks[i + 1].k == 4 || toks[i + 1].k == 5 || toks[i + 1].k == 17) {
+            is_pub = toks[i].k == 14
+            i = i + 1
+        }
+        let dk = toks[i].k
+        if (dk == 4 || dk == 5 || dk == 17) && i + 2 < n && toks[i + 1].k == 1 && toks[i + 2].k == 33 {
+            let gname = toks[i + 1].s
+            let gt = find_matching_angle(toks, i + 2)
+            if gt < 0 { return LexOut(ok: false, err: "unterminated generic params on " + gname, toks: main_toks) }
+            let tps = List<String>()
+            let p = i + 3
+            while p < gt {
+                if toks[p].k == 1 { tps = list_append(tps, toks[p].s) }
+                p = p + 1
+            }
+            // Find end of declaration body `{ ... }`
+            let bs = gt + 1
+            while bs < n && toks[bs].k != 22 && toks[bs].k != 99 { bs = bs + 1 }
+            let be = find_matching_tok(toks, bs, 22, 23)
+            if be < 0 { return LexOut(ok: false, err: "unterminated generic body on " + gname, toks: main_toks) }
+            let btoks = List<Tok>()
+            let q = gt + 1
+            while q <= be {
+                btoks = list_append(btoks, toks[q])
+                q = q + 1
+            }
+            tmpls = list_append(tmpls, GenTmpl(kind: dk, name: gname, tparams: tps, body_toks: btoks, is_pub: is_pub))
+            tmpl_names = list_append(tmpl_names, gname)
+            if dk == 4 {
+                let gq = i
+                while gq <= be {
+                    kept_gen_funs = list_append(kept_gen_funs, toks[gq])
+                    gq = gq + 1
+                }
+            }
+            i = be + 1
+        } else {
+            if start_i < i {
+                main_toks = list_append(main_toks, toks[start_i])
+            }
+            main_toks = list_append(main_toks, toks[i])
+            i = i + 1
+        }
+    }
+
+    if list_length(tmpls) == 0 {
+        return LexOut(ok: true, err: "", toks: main_toks)
+    }
+
+    // 3. Iteratively monomorphize concrete `Name<Arg0, ...>` instantiations to a fixpoint (max 8 rounds)
+    let inst_names = List<String>()
+    let cur_toks = main_toks
+    let round = 0
+    let changed = true
+    while changed && round < 8 {
+        changed = false
+        round = round + 1
+        let next_toks = List<Tok>()
+        let new_decls = List<Tok>()
+        let cn = list_length(cur_toks)
+        let ci = 0
+        while ci < cn {
+            if cur_toks[ci].k == 1 && ci + 1 < cn && cur_toks[ci + 1].k == 33 {
+                let tidx = list_str_index(tmpl_names, cur_toks[ci].s)
+                if tidx >= 0 {
+                    let gt_rem = find_matching_angle_rem(cur_toks, ci + 1)
+                    if gt_rem >= 0 {
+                        let gt = gt_rem / 2
+                        let rem_gt = gt_rem - gt * 2
+                        let ta = parse_type_args(cur_toks, ci + 1, gt, rem_gt)
+                        let tmpl = tmpls[tidx]
+                        if ta.ok && list_length(ta.arg_starts) == list_length(tmpl.tparams) {
+                            // Build mangled name: `Name__Arg0__Arg1`
+                            let mangled = tmpl.name
+                            let ai = 0
+                            while ai < list_length(ta.arg_starts) {
+                                mangled = mangled + "__" + mangle_type_tokens(ta.flat_toks, ta.arg_starts[ai], ta.arg_ends[ai])
+                                ai = ai + 1
+                            }
+                            if list_str_index(inst_names, mangled) < 0 {
+                                inst_names = list_append(inst_names, mangled)
+                                let inst_t = instantiate_generic_tmpl(tmpl, mangled, ta)
+                                new_decls = append_toks(new_decls, inst_t)
+                            }
+                            next_toks = list_append(next_toks, mk_tok(1, mangled, 0, cur_toks[ci].ln))
+                            if cur_toks[gt].k == 46 && rem_gt == 1 {
+                                // Emit remaining outer `>` of `>>`!
+                                next_toks = list_append(next_toks, mk_tok(35, ">", 0, cur_toks[gt].ln))
+                            }
+                            ci = gt + 1
+                            changed = true
+                        } else {
+                            next_toks = list_append(next_toks, cur_toks[ci])
+                            ci = ci + 1
+                        }
+                    } else {
+                        next_toks = list_append(next_toks, cur_toks[ci])
+                        ci = ci + 1
+                    }
+                } else {
+                    next_toks = list_append(next_toks, cur_toks[ci])
+                    ci = ci + 1
+                }
+            } else {
+                next_toks = list_append(next_toks, cur_toks[ci])
+                ci = ci + 1
+            }
+        }
+        if list_length(new_decls) > 0 {
+            let combined = append_toks(new_decls, next_toks)
+            combined = list_append(combined, mk_tok(99, "", 0, 1))
+            cur_toks = combined
+            changed = true
+        } else {
+            cur_toks = next_toks
+        }
+    }
+    if list_length(kept_gen_funs) > 0 {
+        let with_gf = append_toks(kept_gen_funs, cur_toks)
+        with_gf = list_append(with_gf, mk_tok(99, "", 0, 1))
+        cur_toks = with_gf
+    }
+    return LexOut(ok: true, err: "", toks: cur_toks)
+}
+
+// =============================================================================
+// PASS 0: Multi-Module Bundle Linker (`//@@MODULE:<name>` chunks)
+// =============================================================================
+struct ModChunk {
+    mod_name: String
+    prefix: String
+    toks: List<Tok>
+    decl_names: List<String>
+}
+
+fun collect_top_decl_names(toks: List<Tok>) -> List<String> {
+    let names = List<String>()
+    let n = list_length(toks)
+    let depth = 0
+    let i = 0
+    while i < n {
+        let k = toks[i].k
+        if k == 22 { depth = depth + 1 }
+        else if k == 23 { depth = depth - 1 }
+        else if depth == 0 {
+            if (k == 4 || k == 5 || k == 16 || k == 17 || k == 68) && i + 1 < n && toks[i + 1].k == 1 {
+                let nm = toks[i + 1].s
+                if list_str_index(names, nm) < 0 { names = list_append(names, nm) }
+            } else if k == 1 && toks[i].s == "policy" && i + 2 < n && toks[i + 1].k == 1 && toks[i + 1].s == "table" && toks[i + 2].k == 1 {
+                let nm2 = toks[i + 2].s
+                if list_str_index(names, nm2) < 0 { names = list_append(names, nm2) }
+            }
+        }
+        i = i + 1
+    }
+    return names
+}
+
+fun resolve_import_prefix(imp_path: String, mod_names: List<String>, mod_prefixes: List<String>) -> String {
+    let n = list_length(mod_names)
+    let i = 0
+    while i < n {
+        if mod_names[i] == imp_path { return mod_prefixes[i] }
+        i = i + 1
+    }
+    // Also match short stdlib name `decimal` <-> `qi_std.decimal`!
+    let std_alt = "qi_std." + imp_path
+    i = 0
+    while i < n {
+        if mod_names[i] == std_alt { return mod_prefixes[i] }
+        i = i + 1
+    }
+    // Or trailing segment match (e.g. `qi_ext.hanzi5` -> `hanzi5`)
+    let suf = "." + imp_path
+    let sl = string_length(suf)
+    i = 0
+    while i < n {
+        let mn = mod_names[i]
+        let ml = string_length(mn)
+        if ml > sl && string_slice_chars(mn, ml - sl, ml) == suf {
+            return mod_prefixes[i]
+        }
+        i = i + 1
+    }
+    return replace_dots_with_dunder(imp_path) + "__"
+}
+
+fun find_marker_at_bol(src: String, marker: String, from: Int) -> Int {
+    let p = from
+    let slen = string_length(src)
+    while p < slen {
+        let hit = string_index_of(src, marker, p)
+        if hit < 0 { return -1 }
+        if hit == 0 || string_char_at(src, hit - 1) == 10 {
+            return hit
+        }
+        p = hit + 1
+    }
+    return -1
+}
+
+fun link_and_preprocess(raw_src: String) -> LexOut {
+    let marker = "//@@" + "MODULE:"
+    let mlen = string_length(marker)
+    let first_m = find_marker_at_bol(raw_src, marker, 0)
+    let has_bundle = first_m >= 0
+    let merged = List<Tok>()
+
+    if !has_bundle {
+        let lx = lex_source(raw_src)
+        if !lx.ok { return lx }
+        let tn = list_length(lx.toks)
+        let has_mi = false
+        let mi = 0
+        while mi < tn {
+            if lx.toks[mi].k == 60 || lx.toks[mi].k == 61 {
+                has_mi = true
+            }
+            mi = mi + 1
+        }
+        if !has_mi {
+            merged = lx.toks
+        } else {
+            let ti = 0
+            while ti < tn {
+                if lx.toks[ti].k == 60 || lx.toks[ti].k == 61 {
+                    let mln = lx.toks[ti].ln
+                    while ti < tn && lx.toks[ti].ln == mln && lx.toks[ti].k != 99 { ti = ti + 1 }
+                } else {
+                    merged = list_append(merged, lx.toks[ti])
+                    ti = ti + 1
+                }
+            }
+        }
+    } else {
+        // Split bundle into ordered modules; last module is the entry module (unprefixed `main`/exports!)
+        let slen = string_length(raw_src)
+        let chunks = List<ModChunk>()
+        let mod_names = List<String>()
+        let mod_prefixes = List<String>()
+        let pos = first_m
+        while pos < slen {
+            let next_m = find_marker_at_bol(raw_src, marker, pos)
+            if next_m < 0 {
+                pos = slen
+            } else {
+                let nl = string_index_of(raw_src, "\n", next_m)
+                if nl < 0 { nl = slen }
+                let mname = string_slice_chars(raw_src, next_m + mlen, nl)
+                // Trim trailing \r
+                let ml_m = string_length(mname)
+                if ml_m > 0 && string_char_at(mname, ml_m - 1) == 13 {
+                    mname = string_slice_chars(mname, 0, ml_m - 1)
+                }
+                let body_s = if nl < slen { nl + 1 } else { slen }
+                let body_e = find_marker_at_bol(raw_src, marker, body_s)
+                if body_e < 0 { body_e = slen }
+                let body_src = string_slice_chars(raw_src, body_s, body_e)
+                let lx_m = lex_source(body_src)
+                if !lx_m.ok {
+                    return LexOut(ok: false, err: "lex(" + mname + "): " + lx_m.err, toks: List<Tok>())
+                }
+                let pfx = if mname == "__entry__" { "" } else { replace_dots_with_dunder(mname) + "__" }
+                let dnames = collect_top_decl_names(lx_m.toks)
+                chunks = list_append(chunks, ModChunk(mod_name: mname, prefix: pfx, toks: lx_m.toks, decl_names: dnames))
+                mod_names = list_append(mod_names, mname)
+                mod_prefixes = list_append(mod_prefixes, pfx)
+                pos = body_e
+            }
+        }
+
+        // Rewrite each module's tokens with its own prefix + import aliases
+        let ci = 0
+        let ccnt = list_length(chunks)
+        while ci < ccnt {
+            let ch = chunks[ci]
+            let ts = ch.toks
+            let tn = list_length(ts)
+            let alias_names = List<String>()
+            let alias_prefixes = List<String>()
+            let full_paths = List<String>()
+            let full_prefixes = List<String>()
+            // 1. Collect `import path [as alias]`
+            let i = 0
+            while i < tn {
+                if ts[i].k == 61 {
+                    let iln = ts[i].ln
+                    i = i + 1
+                    let ipath = ""
+                    let last_seg = ""
+                    while i < tn && ts[i].ln == iln && ts[i].k != 62 && ts[i].k != 99 {
+                        if ts[i].k == 1 {
+                            if string_length(ipath) > 0 { ipath = ipath + "." }
+                            ipath = ipath + ts[i].s
+                            last_seg = ts[i].s
+                        }
+                        i = i + 1
+                    }
+                    let al = last_seg
+                    if i < tn && ts[i].k == 62 && i + 1 < tn && ts[i + 1].k == 1 {
+                        al = ts[i + 1].s
+                        i = i + 2
+                    }
+                    let rpfx = resolve_import_prefix(ipath, mod_names, mod_prefixes)
+                    alias_names = list_append(alias_names, al)
+                    alias_prefixes = list_append(alias_prefixes, rpfx)
+                    full_paths = list_append(full_paths, ipath)
+                    full_prefixes = list_append(full_prefixes, rpfx)
+                } else {
+                    i = i + 1
+                }
+            }
+            // 2. Rewrite tokens (strip `module`/`import`, qualify aliases & internal decls!)
+            i = 0
+            let bdepth = 0
+            let local_shadows = List<String>()
+            while i < tn {
+                let t = ts[i]
+                if t.k == 22 { bdepth = bdepth + 1 }
+                else if t.k == 23 && bdepth > 0 {
+                    bdepth = bdepth - 1
+                    if bdepth == 0 { local_shadows = List<String>() }
+                }
+                if t.k == 99 {
+                    i = i + 1
+                } else if t.k == 60 || t.k == 61 {
+                    let dln = t.ln
+                    while i < tn && ts[i].ln == dln && ts[i].k != 99 { i = i + 1 }
+                } else if t.k == 1 && i + 2 < tn && ts[i + 1].k == 28 && ts[i + 2].k == 1 {
+                    // Check `alias.sym` or `a.b.sym` (dotted module path!)
+                    let matched_imp = false
+                    // First try longest dotted path `a.b.sym`
+                    if i + 4 < tn && ts[i + 3].k == 28 && ts[i + 4].k == 1 {
+                        let p2 = t.s + "." + ts[i + 2].s
+                        let fidx = list_str_index(full_paths, p2)
+                        if fidx >= 0 {
+                            merged = list_append(merged, mk_tok(1, full_prefixes[fidx] + ts[i + 4].s, 0, t.ln))
+                            i = i + 5
+                            matched_imp = true
+                        }
+                    }
+                    if !matched_imp {
+                        let aidx = list_str_index(alias_names, t.s)
+                        if aidx >= 0 {
+                            merged = list_append(merged, mk_tok(1, alias_prefixes[aidx] + ts[i + 2].s, 0, t.ln))
+                            i = i + 3
+                            matched_imp = true
+                        }
+                    }
+                    if !matched_imp {
+                        // Qualify own module decl if prefix != "" (and not field access after `.` or shadowed local/param!)
+                        let prev_k = if i > 0 { ts[i - 1].k } else { 0 }
+                        if string_length(ch.prefix) > 0 && prev_k != 28 && prev_k != 51 && list_str_index(local_shadows, t.s) < 0 && list_str_index(ch.decl_names, t.s) >= 0 {
+                            merged = list_append(merged, mk_tok(1, ch.prefix + t.s, 0, t.ln))
+                        } else {
+                            merged = list_append(merged, t)
+                        }
+                        i = i + 1
+                    }
+                } else if t.k == 1 && string_length(ch.prefix) > 0 {
+                    // Qualify own module decls (skip struct fields/params/labels before `:`, field access after `.`, enum variants after `::`, method names inside `impl`/`interface`, and shadowed local/param names!)
+                    let prev_k = if i > 0 { ts[i - 1].k } else { 0 }
+                    let next_k = if i + 1 < tn { ts[i + 1].k } else { 0 }
+                    let is_label = next_k == 27 && prev_k != 16
+                    let is_impl_meth = (prev_k == 4 && bdepth > 0)
+                    if is_label && (prev_k == 20 || prev_k == 26) && bdepth == 0 {
+                        // Top-level function parameter name shadows any module-level symbol!
+                        if list_str_index(local_shadows, t.s) < 0 {
+                            local_shadows = list_append(local_shadows, t.s)
+                        }
+                    } else if (prev_k == 6 || prev_k == 63) && bdepth > 0 {
+                        if list_str_index(local_shadows, t.s) < 0 {
+                            local_shadows = list_append(local_shadows, t.s)
+                        }
+                    }
+                    let is_shadowed = list_str_index(local_shadows, t.s) >= 0 && next_k != 20 && next_k != 33 && next_k != 51
+                    if prev_k != 28 && prev_k != 51 && prev_k != 6 && !is_label && !is_impl_meth && !is_shadowed && list_str_index(ch.decl_names, t.s) >= 0 {
+                        merged = list_append(merged, mk_tok(1, ch.prefix + t.s, 0, t.ln))
+                    } else {
+                        merged = list_append(merged, t)
+                    }
+                    i = i + 1
+                } else {
+                    merged = list_append(merged, t)
+                    i = i + 1
+                }
+            }
+            ci = ci + 1
+        }
+        merged = list_append(merged, mk_tok(99, "", 0, 1))
+    }
+
+    // Fast 1-pass feature scan so we skip unnecessary token-stream copies!
+    let has_pol = false
+    let has_ii = false
+    let has_farr = false
+    let has_gen = false
+    let has_ila = false
+    let mn = list_length(merged)
+    let si = 0
+    while si < mn {
+        let sk = merged[si].k
+        if sk == 1 && merged[si].s == "policy" && si + 1 < mn && merged[si + 1].k == 1 && merged[si + 1].s == "table" { has_pol = true }
+        else if sk == 67 || sk == 68 { has_ii = true }
+        else if sk == 58 { has_farr = true }
+        else if sk == 7 && si + 1 < mn && merged[si + 1].k == 6 { has_ila = true }
+        else if (sk == 4 || sk == 5 || sk == 17) && si + 2 < mn && merged[si + 2].k == 33 { has_gen = true }
+        else if sk == 1 && (merged[si].s == "Map" || merged[si].s == "map_new" || ((merged[si].s == "Option" || merged[si].s == "Result") && si + 1 < mn && merged[si + 1].k == 33)) { has_gen = true }
+        si = si + 1
+    }
+
+    let cur = merged
+    if has_pol {
+        let r1 = desugar_policy_tables(cur)
+        if !r1.ok { return r1 }
+        cur = r1.toks
+    }
+    if has_ii {
+        let r2 = desugar_impl_and_interface(cur)
+        if !r2.ok { return r2 }
+        cur = r2.toks
+    }
+    if has_farr {
+        let r3 = desugar_fixed_arrays(cur)
+        if !r3.ok { return r3 }
+        cur = r3.toks
+    }
+    if has_gen {
+        let r4 = desugar_generics(cur)
+        if !r4.ok { return r4 }
+        cur = r4.toks
+    }
+    if has_ila {
+        let r5 = desugar_if_let_and_assign(cur)
+        if !r5.ok { return r5 }
+        cur = r5.toks
+    }
+    return LexOut(ok: true, err: "", toks: cur)
+}

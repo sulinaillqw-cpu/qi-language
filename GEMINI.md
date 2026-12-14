@@ -17,8 +17,25 @@
 - **Zero-unsafe core (`qi_cli`, `qi_frontend`, `qi_host_sdk`, `qi_inspection_core`, `lyi_vm`)**: Preserve `#![forbid(unsafe_code)]` across these crates; confine W^X executable-memory emission strictly to `crates/qi_jit`. Package distribution, HTTP Registry serving, and release verification use Ed25519 root-signed `keys.json` with anti-rollback and revocation lists.
 - **No fabricated verification**: Never report untested platforms (physical arm64 / 16 KiB Android devices, macOS/iOS Xcode runs, or external cloud hosts) as verified; separate compile checks from live runtime evidence clearly.
 
+## Zero-Rust Native Qi v2.0 Primary Toolchain & Option A Rust Archive Policy
+- **Primary daily stack (0% Rust, 0% CRT)**:
+  - Pure-Qi self-hosted bilingual compiler: `native_bootstrap/qi_compiler/src/*.qi` → `native_bootstrap/out/qic_v2.lybc` (`C2 == C3` SHA-256 fixpoint, native Chinese + English `.lybc v16/v17`).
+  - Pure-Jin zero-Rust native runtime & CLI: `native_bootstrap/jin_runtime/*.lyi` → `native_bootstrap/out/qi-native.exe` & `native_bootstrap/out/qi_runtime_jin.dll` (PE IAT strictly `['kernel32.dll', 'shell32.dll']`, lock-free 64-slot TLS pools, strict W^X x86-64 JIT, official `hanzi5` Projected-SoA/SWAR + 5th-State `SenseSpan`).
+  - Official Chinese Five-State package: `libraries/qi_ext/hanzi5/`.
+- **Option A Frozen Rust Oracle Archive (`v1.9-rust-final` tag on `b857bb0`)**:
+  - Do NOT delete `crates/*.rs` — keep them untouched on disk as the frozen verification oracle / historical reference.
+  - Do NOT add new features to Rust `crates/*.rs` in routine development; build new compiler/runtime features directly in Pure-Qi (`native_bootstrap/qi_compiler/src/`) and Pure-Jin (`native_bootstrap/jin_runtime/`).
+- **Jin `0.42.0+` build notes**: When invoking `F:\lianyi编程语言\bin\lyi.exe` (`build` or `library`), run from `F:\lianyi编程语言` and remove any existing output file first (`D_OUTPUT_EXISTS`). The legacy `0.41.0` `ctx[464]` `.reloc` collision workaround (`--arena-cap-mb 262144`) is fixed in Jin `0.42.0+` (`ctx[7944]`); only `qi_bootstrap_runner.exe` passes `--arena-cap-mb 4096` for its >1 GiB self-compile runtime heap.
+
 ## Standard Commands (Windows PowerShell)
 ```powershell
+# Primary Zero-Rust Native Qi v2.0 end-to-end verification (strips cargo/rustc from PATH!)
+pwsh -NoProfile -File native_bootstrap/verify_zero_rust_v20.ps1
+
+# Reproducible 6-category Head-to-Head Benchmark (Pure Qi+Jin vs Frozen Rust v2.0-M2 oracle)
+python scripts/bench/verify-pure-qi-vs-rust.py
+
+# --- Frozen Rust Oracle (Option A Archive, tag v1.9-rust-final — reference / cross-check only) ---
 $env:PATH = 'C:\Users\Xiao Lin\.cargo\bin;' + $env:PATH
 
 # Shared VM tests

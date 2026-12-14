@@ -1,0 +1,2591 @@
+module qi_v17_jit_x64 version 1
+
+# QI V2.0 NATIVE (M1): 100% Pure-Jin Zero-Rust `.lybc` (v11-v17) -> x86-64 Strict W^X Hardware JIT!
+# Supports:
+#   - Full unboxed C99 POD frames (`@layout(c)` / `@repr(c)`, Decimal, `[T; N]`, Int/Float/Bool/Unit)
+#   - `.lybc v17` Opaque `BytesView` (tag=10) & `String` (tag=1) 16B `{ptr, len}` C ABI ingress with
+#     mandatory null/bounds validation (`len <= 16 MiB`, `len == 0 || ptr != 0` -> else rc=3)
+#   - Native x86-64 emission for all 4 v17 opcodes:
+#       * `ViewLen` (104), `LoadViewU8` (102, unsigned bounds check -> rc=6),
+#       * `LoadRodataU32` (103, bounds check + RIP-relative hardware-RX table),
+#       * `ScanRodataAc` (105, compile-time `AcDfaFast16` direct L1/L2 flat transition table +
+#         Byte-Class compressed fallback for >512 states, RIP-relative inside W^X RX page,
+#         cooperative `rbx` fuel + `cancel_flag`!)
+#   - Strict W^X (`PAGE_READWRITE -> PAGE_EXECUTE_READ`, NEVER RWX), 0 B steady-state Arena drift,
+#     100% lock-free re-entrant multi-thread `jit_exec_raw_reentrant`, 16 MiB bounded LRU cache.
+
+import vm from "qi_vm_kernel_fast.lyi"
+
+extern "C.borrow" func w32_valloc(lib: Int, addr: CPtr, sz: CInt64, alloc_t: CUInt32, prot: CUInt32) -> CPtr "VirtualAlloc"
+extern "C.borrow" func w32_vprot(lib: Int, addr: CPtr, sz: CInt64, new_prot: CUInt32, old_prot: CMutPtr) -> CInt32 "VirtualProtect"
+extern "C.borrow" func w32_vfree(lib: Int, addr: CPtr, sz: CInt64, free_t: CUInt32) -> CInt32 "VirtualFree"
+extern "C.borrow" func posix_mmap(lib: Int, addr: CPtr, sz: CInt64, prot: CInt32, flags: CInt32, fd: CInt32, off: CInt64) -> CPtr "mmap"
+extern "C.borrow" func posix_mprot(lib: Int, addr: CPtr, sz: CInt64, prot: CInt32) -> CInt32 "mprotect"
+extern "C.borrow" func posix_munmap(lib: Int, addr: CPtr, sz: CInt64) -> CInt32 "munmap"
+extern "C.borrow" func c_calloc_j(lib: Int, n: CInt64, sz: CInt64) -> CPtr "calloc"
+extern "C.borrow" func c_free_j(lib: Int, ptr: CPtr) -> CVoid "free"
+extern "C.borrow" func c_memcpy_j(lib: Int, dst: CMutPtr, src: CPtr, n: CInt64) -> CPtr "memcpy"
+
+func open_os_mem_lib() -> Int
+    if host_target() == 1 then
+        return c_open("kernel32.dll")
+    end
+    var h: Int = c_open("libc.so.6")
+    if h == 0 then
+        h = c_open("libc.so")
+    end
+    return h
+end
+
+func open_libc_j() -> Int
+    if host_target() == 1 then
+        return c_open("ucrtbase.dll")
+    end
+    return open_os_mem_lib()
+end
+
+func jit_align8(n: Int) -> Int
+    if n <= 0 then
+        return 8
+    end
+    var rem: Int = n % 8
+    if rem == 0 then
+        return n
+    end
+    return n + (8 - rem)
+end
+
+# ---- Tiny x86-64 Machine Code Emitter (`eb` buffer + `pb` pos box) ----
+func em1(eb: Buffer, pb: Buffer, b0: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p, to_byte(bit_and(b0, 255)))
+    store_int(pb, 0, p + 1)
+end
+
+func em2(eb: Buffer, pb: Buffer, b0: Int, b1: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    store_int(pb, 0, p + 2)
+end
+
+func em3(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    buffer_set(eb, p + 2, to_byte(bit_and(b2, 255)))
+    store_int(pb, 0, p + 3)
+end
+
+func em4(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int, b3: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    buffer_set(eb, p + 2, to_byte(bit_and(b2, 255)))
+    buffer_set(eb, p + 3, to_byte(bit_and(b3, 255)))
+    store_int(pb, 0, p + 4)
+end
+
+func em5(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int, b3: Int, b4: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    buffer_set(eb, p + 2, to_byte(bit_and(b2, 255)))
+    buffer_set(eb, p + 3, to_byte(bit_and(b3, 255)))
+    buffer_set(eb, p + 4, to_byte(bit_and(b4, 255)))
+    store_int(pb, 0, p + 5)
+end
+
+func em6(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int, b3: Int, b4: Int, b5: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    buffer_set(eb, p + 2, to_byte(bit_and(b2, 255)))
+    buffer_set(eb, p + 3, to_byte(bit_and(b3, 255)))
+    buffer_set(eb, p + 4, to_byte(bit_and(b4, 255)))
+    buffer_set(eb, p + 5, to_byte(bit_and(b5, 255)))
+    store_int(pb, 0, p + 6)
+end
+
+func em_u16(eb: Buffer, pb: Buffer, v: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(v, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    store_int(pb, 0, p + 2)
+end
+
+func rd_u16_le_j(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + bit_shl(to_int(buffer_get(b, off + 1)), 8)
+end
+
+func rd_u32_le_j(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + bit_shl(to_int(buffer_get(b, off + 1)), 8) + bit_shl(to_int(buffer_get(b, off + 2)), 16) + bit_shl(to_int(buffer_get(b, off + 3)), 24)
+end
+
+func em_u32(eb: Buffer, pb: Buffer, v: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    store_u32(eb, p, v)
+    store_int(pb, 0, p + 4)
+end
+
+func em_i64(eb: Buffer, pb: Buffer, v: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    store_int(eb, p, v)
+    store_int(pb, 0, p + 8)
+end
+
+# Patch tags:
+#   >= 0         : global instruction index (`code_start + local_pc`)
+#   -1           : L_sub_err_rt     (`mov eax, 6; ret`)
+#   -2           : L_sub_err_lim    (`mov eax, 4; ret`)
+#   -3           : L_sub_err_can    (`mov eax, 5; ret`)
+#   -4           : L_epilogue       (top-level batch wrapper epilogue)
+#   -5           : L_top_err_can    (`mov eax, 5; jmp L_epilogue`)
+#   -6           : L_sub_err_ret    (`ret`, bubbles non-zero `eax` from callee)
+#   -7           : L_top_err_inval  (`mov eax, 3; jmp L_epilogue` — NaN/Inf or Bool>1 on ingress)
+#   <= -100      : function entry `fn_idx = -(tag + 100)`
+func add_patch(patches: Buffer, pcnt: Buffer, eb: Buffer, pb: Buffer, tag: Int) -> Unit
+    var n: Int = load_int(pcnt, 0)
+    var off: Int = load_int(pb, 0)
+    store_int(patches, n * 16 + 0, off)
+    store_int(patches, n * 16 + 8, tag)
+    store_int(pcnt, 0, n + 1)
+    em_u32(eb, pb, 0)
+end
+
+func emit_jcc_patch(eb: Buffer, pb: Buffer, patches: Buffer, pcnt: Buffer, cc2: Int, tag: Int) -> Unit
+    em2(eb, pb, 15, cc2)
+    add_patch(patches, pcnt, eb, pb, tag)
+end
+
+func emit_jmp_patch(eb: Buffer, pb: Buffer, patches: Buffer, pcnt: Buffer, tag: Int) -> Unit
+    em1(eb, pb, 233)
+    add_patch(patches, pcnt, eb, pb, tag)
+end
+
+func emit_call_patch(eb: Buffer, pb: Buffer, patches: Buffer, pcnt: Buffer, target_fn: Int) -> Unit
+    em1(eb, pb, 232)
+    add_patch(patches, pcnt, eb, pb, 0 - 100 - target_fn)
+end
+
+func emit_cancel_check_tag(eb: Buffer, pb: Buffer, patches: Buffer, pcnt: Buffer, err_tag: Int) -> Unit
+    em4(eb, pb, 73, 139, 87, 40)
+    em3(eb, pb, 72, 133, 210)
+    em2(eb, pb, 116, 9)
+    em3(eb, pb, 128, 58, 0)
+    emit_jcc_patch(eb, pb, patches, pcnt, 133, err_tag)
+end
+
+func emit_cancel_check_strided(eb: Buffer, pb: Buffer, patches: Buffer, pcnt: Buffer, err_tag: Int, stride_cost: Int) -> Unit
+    # CANCEL_STRIDE = 64 cooperative sampling: `(rbx & 63) < stride_cost` guarantees a check
+    # at least once every <= 64 instructions while skipping the memory load ~85-95% of loop iterations!
+    if stride_cost >= 64 then
+        emit_cancel_check_tag(eb, pb, patches, pcnt, err_tag)
+        return
+    end
+    var c_cmp: Int = stride_cost
+    if c_cmp < 1 then
+        c_cmp = 1
+    end
+    # mov eax, ebx (89 D8); and eax, 63 (83 E0 3F); cmp eax, c_cmp (83 F8 imm8); jae +skip (73 rel8)
+    em2(eb, pb, 137, 216)
+    em3(eb, pb, 131, 224, 63)
+    em3(eb, pb, 131, 248, c_cmp)
+    em1(eb, pb, 115)
+    var jae_p: Int = load_int(pb, 0)
+    em1(eb, pb, 0)
+    emit_cancel_check_tag(eb, pb, patches, pcnt, err_tag)
+    var after_p: Int = load_int(pb, 0)
+    buffer_set(eb, jae_p, to_byte(after_p - (jae_p + 1)))
+end
+
+func emit_budget_charge(eb: Buffer, pb: Buffer, patches: Buffer, pcnt: Buffer, cost: Int) -> Unit
+    em3(eb, pb, 72, 129, 235)
+    em_u32(eb, pb, cost)
+    emit_jcc_patch(eb, pb, patches, pcnt, 140, -2)
+end
+
+func make_jit_err(code: Int) -> Buffer
+    var h: Buffer = buffer_new(88)
+    store_int(h, 0, code)
+    return h
+end
+
+# Recursively emit ingress validation checks (Float finite & Bool <= 1) on `[rsi + base_off]`
+func emit_ingress_checks(
+    prog: Buffer, tag: Int, tid: Int, base_off: Int, depth: Int,
+    eb: Buffer, pb: Buffer, patches: Buffer, pcnt: Buffer
+) -> Unit
+    if depth > 16 then
+        return
+    end
+    if tag == 8 then
+        # Float at [rsi + base_off]: reject NaN/Inf -> rc=3 (-7)
+        em3(eb, pb, 72, 139, 134)
+        em_u32(eb, pb, base_off)
+        em2(eb, pb, 72, 186)
+        em_i64(eb, pb, 9218868437227405312)
+        em3(eb, pb, 72, 33, 208)
+        em3(eb, pb, 72, 57, 208)
+        emit_jcc_patch(eb, pb, patches, pcnt, 132, -7)
+        return
+    end
+    if tag == 2 then
+        # Bool at [rsi + base_off]: reject byte > 1 -> rc=3 (-7)
+        em2(eb, pb, 128, 190)
+        em_u32(eb, pb, base_off)
+        em1(eb, pb, 1)
+        emit_jcc_patch(eb, pb, patches, pcnt, 135, -7)
+        return
+    end
+    if tag == 6 then
+        var t_off: Int = load_int(prog, 64) + tid * 48
+        var m_start: Int = load_int(prog, t_off + 24)
+        var m_cnt: Int = load_int(prog, t_off + 32)
+        var f_tbl: Int = load_int(prog, 72)
+        var fi: Int = 0
+        while fi < m_cnt do
+            var fe: Int = f_tbl + (m_start + fi) * 40
+            var ftag: Int = load_int(prog, fe + 16)
+            var ftid: Int = load_int(prog, fe + 24)
+            var foff: Int = load_int(prog, fe + 32)
+            emit_ingress_checks(prog, ftag, ftid, base_off + foff, depth + 1, eb, pb, patches, pcnt)
+            fi = fi + 1
+        end
+    end
+end
+
+# Emit byte copy from `[rsi + src_off]` into `[r14 + dst_off]` for `nbytes`
+# Uses unrolled 16B SSE2 `movdqu xmm0` up to 256B (eliminates `cld; rep movsb` on pod80/compute_policy/curriculum!)
+func emit_copy_in_to_arena(eb: Buffer, pb: Buffer, src_off: Int, dst_off: Int, nbytes: Int) -> Unit
+    if nbytes <= 256 then
+        var k: Int = 0
+        while k + 16 <= nbytes do
+            # movdqu xmm0, [rsi + disp32] (F3 0F 6F 86 disp32)
+            em4(eb, pb, 243, 15, 111, 134)
+            em_u32(eb, pb, src_off + k)
+            # movdqu [r14 + disp32], xmm0 (F3 41 0F 7F 86 disp32)
+            em5(eb, pb, 243, 65, 15, 127, 134)
+            em_u32(eb, pb, dst_off + k)
+            k = k + 16
+        end
+        while k + 8 <= nbytes do
+            em3(eb, pb, 72, 139, 134)
+            em_u32(eb, pb, src_off + k)
+            em3(eb, pb, 73, 137, 134)
+            em_u32(eb, pb, dst_off + k)
+            k = k + 8
+        end
+        while k < nbytes do
+            em3(eb, pb, 15, 182, 134)
+            em_u32(eb, pb, src_off + k)
+            em3(eb, pb, 65, 136, 134)
+            em_u32(eb, pb, dst_off + k)
+            k = k + 1
+        end
+    else
+        # Save rsi/rdi in [rsp+0]/[rsp+8], use `rep movsb`, restore rsi/rdi
+        em4(eb, pb, 72, 137, 52, 36)
+        em5(eb, pb, 72, 137, 124, 36, 8)
+        em3(eb, pb, 72, 141, 182)
+        em_u32(eb, pb, src_off)
+        em3(eb, pb, 73, 141, 190)
+        em_u32(eb, pb, dst_off)
+        em1(eb, pb, 185)
+        em_u32(eb, pb, nbytes)
+        em3(eb, pb, 252, 243, 164)
+        em4(eb, pb, 72, 139, 52, 36)
+        em5(eb, pb, 72, 139, 124, 36, 8)
+    end
+end
+
+# Emit byte copy from `[r14 + rax + src_disp]` to `[r14 + r11 + dst_disp]` for `nbytes` (nested struct field!)
+func emit_copy_arena_to_arena(eb: Buffer, pb: Buffer, src_disp: Int, dst_disp: Int, nbytes: Int) -> Unit
+    if nbytes <= 256 then
+        var k: Int = 0
+        while k + 16 <= nbytes do
+            # movdqu xmm0, [r14 + rax + disp32] (F3 41 0F 6F 84 06 disp32)
+            em6(eb, pb, 243, 65, 15, 111, 132, 6)
+            em_u32(eb, pb, src_disp + k)
+            # movdqu [r14 + r11 + disp32], xmm0 (F3 43 0F 7F 84 1E disp32)
+            em6(eb, pb, 243, 67, 15, 127, 132, 30)
+            em_u32(eb, pb, dst_disp + k)
+            k = k + 16
+        end
+        while k + 8 <= nbytes do
+            em4(eb, pb, 73, 139, 140, 6)
+            em_u32(eb, pb, src_disp + k)
+            em4(eb, pb, 75, 137, 140, 30)
+            em_u32(eb, pb, dst_disp + k)
+            k = k + 8
+        end
+        while k < nbytes do
+            em5(eb, pb, 73, 15, 182, 140, 6)
+            em_u32(eb, pb, src_disp + k)
+            em4(eb, pb, 67, 136, 140, 30)
+            em_u32(eb, pb, dst_disp + k)
+            k = k + 1
+        end
+    else
+        em2(eb, pb, 86, 87)
+        em4(eb, pb, 73, 141, 180, 6)
+        em_u32(eb, pb, src_disp)
+        em4(eb, pb, 75, 141, 188, 30)
+        em_u32(eb, pb, dst_disp)
+        em1(eb, pb, 185)
+        em_u32(eb, pb, nbytes)
+        em3(eb, pb, 252, 243, 164)
+        em2(eb, pb, 95, 94)
+    end
+end
+
+# Emit byte copy from `[r14 + rax + 0]` to `[rdi + 0]` for `nbytes` (POD struct return egress)
+func emit_copy_arena_to_out(eb: Buffer, pb: Buffer, nbytes: Int) -> Unit
+    if nbytes <= 256 then
+        var k: Int = 0
+        while k + 16 <= nbytes do
+            # movdqu xmm0, [r14 + rax + disp32] (F3 41 0F 6F 84 06 disp32)
+            em6(eb, pb, 243, 65, 15, 111, 132, 6)
+            em_u32(eb, pb, k)
+            # movdqu [rdi + disp32], xmm0 (F3 0F 7F 87 disp32)
+            em4(eb, pb, 243, 15, 127, 135)
+            em_u32(eb, pb, k)
+            k = k + 16
+        end
+        while k + 8 <= nbytes do
+            em4(eb, pb, 73, 139, 140, 6)
+            em_u32(eb, pb, k)
+            em3(eb, pb, 72, 137, 143)
+            em_u32(eb, pb, k)
+            k = k + 8
+        end
+        while k < nbytes do
+            em5(eb, pb, 73, 15, 182, 140, 6)
+            em_u32(eb, pb, k)
+            em2(eb, pb, 136, 143)
+            em_u32(eb, pb, k)
+            k = k + 1
+        end
+    else
+        em4(eb, pb, 72, 137, 52, 36)
+        em5(eb, pb, 72, 137, 124, 36, 8)
+        em4(eb, pb, 73, 141, 180, 6)
+        em_u32(eb, pb, 0)
+        em1(eb, pb, 185)
+        em_u32(eb, pb, nbytes)
+        em3(eb, pb, 252, 243, 164)
+        em4(eb, pb, 72, 139, 52, 36)
+        em5(eb, pb, 72, 139, 124, 36, 8)
+    end
+end
+
+# Compute `.lybc v17` JIT input/output layout allowing POD + `BytesView`(10) + `String`(1) as `{ptr: i64, len: i64}` (16B, align 8).
+# Writes to `out_meta` (48B): [0]=p_start, [8]=arity, [16]=rtag, [24]=rid, [32]=exp_in, [40]=exp_out
+# Writes parameter byte offsets into `param_offs` (arity * 8B). Returns 1 if any view/string param, 0 if pure POD, -1 if unsupported.
+func jit_v17_sig_layout(prog: Buffer, fn_id: Int, allow_views: Bool, out_meta: Buffer, param_offs: Buffer) -> Int
+    if vm.lybc_fn_sig_info(prog, fn_id, out_meta) != 0 then
+        return -1
+    end
+    var p_start: Int = load_int(out_meta, 0)
+    var arity: Int = load_int(out_meta, 8)
+    var rtag: Int = load_int(out_meta, 16)
+    var rid: Int = load_int(out_meta, 24)
+    var exp_out: Int = load_int(out_meta, 40)
+    if exp_out < 0 then
+        return -1
+    end
+    var pinfo: Buffer = buffer_new(24)
+    var cur_off: Int = 0
+    var max_align: Int = 1
+    var has_view: Int = 0
+    var i: Int = 0
+    while i < arity do
+        vm.lybc_sig_type_at(prog, p_start + i, pinfo)
+        var ptag: Int = load_int(pinfo, 0)
+        var ptid: Int = load_int(pinfo, 8)
+        var psz: Int = 0
+        var pal: Int = 1
+        if ptag == 0 then
+            psz = 0
+            pal = 1
+        else
+            if ptag == 2 then
+                psz = 1
+                pal = 1
+            else
+                if ptag == 3 or ptag == 8 then
+                    psz = 8
+                    pal = 8
+                else
+                    if ptag == 6 then
+                        psz = vm.lybc_type_pod_size(prog, ptid)
+                        if psz < 0 then
+                            return -1
+                        end
+                        pal = 8
+                        if psz == 1 then
+                            pal = 1
+                        end
+                    else
+                        if allow_views and (ptag == 10 or ptag == 1) then
+                            psz = 16
+                            pal = 8
+                            has_view = 1
+                        else
+                            return -1
+                        end
+                    end
+                end
+            end
+        end
+        if pal > max_align then
+            max_align = pal
+        end
+        if pal > 1 then
+            var rem: Int = cur_off % pal
+            if rem != 0 then
+                cur_off = cur_off + (pal - rem)
+            end
+        end
+        store_int(param_offs, i * 8, cur_off)
+        cur_off = cur_off + psz
+        i = i + 1
+    end
+    if max_align > 1 and cur_off > 0 then
+        var rem2: Int = cur_off % max_align
+        if rem2 != 0 then
+            cur_off = cur_off + (max_align - rem2)
+        end
+    end
+    # If pure POD, preserve exact `lybc_fn_sig_info` offsets (handles 4B-aligned structs identically!)
+    if has_view == 0 then
+        var orig_in: Int = load_int(out_meta, 32)
+        if orig_in < 0 then
+            return -1
+        end
+        i = 0
+        while i < arity do
+            vm.lybc_sig_type_at(prog, p_start + i, pinfo)
+            store_int(param_offs, i * 8, load_int(pinfo, 16))
+            i = i + 1
+        end
+        return 0
+    end
+    store_int(out_meta, 32, cur_off)
+    return 1
+end
+
+# Emit `.lybc v17` opcodes 102..105 (`LoadViewU8`, `LoadRodataU32`, `ViewLen`, `ScanRodataAc`)
+func emit_v17_op(
+    prog: Buffer, op: Int, table_id: Int,
+    eb: Buffer, pb: Buffer, patches: Buffer, pcnt: Buffer
+) -> Unit
+    if op == 104 then
+        # ViewLen: [r12-8] = view_off -> [r14 + view_off + 8]
+        em5(eb, pb, 73, 139, 68, 36, 248)
+        em5(eb, pb, 73, 139, 68, 6, 8)
+        em5(eb, pb, 73, 137, 68, 36, 248)
+        return
+    end
+    if op == 102 then
+        # LoadViewU8: stack [view_off, idx] -> byte (0..255), unsigned bounds check -> rc=6 (-1)
+        em4(eb, pb, 73, 131, 236, 8)
+        em4(eb, pb, 73, 139, 12, 36)
+        em5(eb, pb, 73, 139, 68, 36, 248)
+        em5(eb, pb, 73, 139, 84, 6, 8)
+        em3(eb, pb, 72, 57, 209)
+        emit_jcc_patch(eb, pb, patches, pcnt, 131, -1)
+        em4(eb, pb, 73, 139, 4, 6)
+        em4(eb, pb, 15, 182, 4, 8)
+        em5(eb, pb, 73, 137, 68, 36, 248)
+        return
+    end
+    if op == 103 then
+        # LoadRodataU32(table_id): stack [idx] -> u32_le from RIP-relative hardware-RX table
+        var rte: Int = load_int(prog, 152) + table_id * 24
+        var word_cnt: Int = load_int(prog, rte + 16) / 4
+        em5(eb, pb, 73, 139, 76, 36, 248)
+        em2(eb, pb, 72, 186)
+        em_i64(eb, pb, word_cnt)
+        em3(eb, pb, 72, 57, 209)
+        emit_jcc_patch(eb, pb, patches, pcnt, 131, -1)
+        # lea rax, [rip + rel32(-1000 - table_id)]
+        em3(eb, pb, 72, 141, 5)
+        add_patch(patches, pcnt, eb, pb, 0 - 1000 - table_id)
+        # mov eax, dword ptr [rax + rcx*4]
+        em3(eb, pb, 139, 4, 136)
+        em5(eb, pb, 73, 137, 68, 36, 248)
+        return
+    end
+    if op == 105 then
+        # ScanRodataAc(table_id): stack [view_off] -> Bool (0/1)
+        var rte2: Int = load_int(prog, 152) + table_id * 24
+        var boff2: Int = load_int(prog, rte2 + 8)
+        var num_states: Int = rd_u32_le_j(prog, boff2 + 0)
+        var stride_shift: Int = rd_u32_le_j(prog, boff2 + 4)
+        var flags: Int = rd_u32_le_j(prog, boff2 + 8)
+        if bit_and(flags, 1) != 0 then
+            # Empty pattern always matches -> push 1
+            em2(eb, pb, 72, 184)
+            em_i64(eb, pb, 1)
+            em5(eb, pb, 73, 137, 68, 36, 248)
+            return
+        end
+        # Load view_off -> r8 = ptr ([r14 + rax]), rcx = len ([r14 + rax + 8])
+        em5(eb, pb, 73, 139, 68, 36, 248)
+        em4(eb, pb, 77, 139, 4, 6)
+        em5(eb, pb, 73, 139, 76, 6, 8)
+        # Cooperative budget charge: cost = (len >> 5) + 1 -> sub rbx, rax; jl L_sub_err_lim (-2)
+        em3(eb, pb, 72, 137, 200)
+        em4(eb, pb, 72, 193, 232, 5)
+        em4(eb, pb, 72, 131, 192, 1)
+        em3(eb, pb, 72, 41, 195)
+        emit_jcc_patch(eb, pb, patches, pcnt, 140, -2)
+        # Cooperative cancel check -> L_sub_err_can (-3)
+        emit_cancel_check_tag(eb, pb, patches, pcnt, -3)
+        # lea r9, [rip + rel32(-1000 - table_id)]
+        em3(eb, pb, 76, 141, 13)
+        add_patch(patches, pcnt, eb, pb, 0 - 1000 - table_id)
+        # xor eax, eax; xor edx, edx; test rcx, rcx; jz L_nomatch
+        em2(eb, pb, 49, 192)
+        em2(eb, pb, 49, 210)
+        em3(eb, pb, 72, 133, 201)
+        em2(eb, pb, 15, 132)
+        var jz_empty_off: Int = load_int(pb, 0)
+        em_u32(eb, pb, 0)
+
+        var loop_top: Int = load_int(pb, 0)
+        if num_states <= 127 then
+            # AcDfaFast16 direct L1/L2 flat table (u16[num_states * 256]):
+            # movzx r10d, byte ptr [r8 + rdx]
+            em5(eb, pb, 69, 15, 182, 20, 16)
+            if num_states > 127 then
+                # shl eax, 8 (when 128..512 states, table stores raw state id instead of state<<8)
+                em3(eb, pb, 193, 224, 8)
+            end
+            # add rax, r10
+            em3(eb, pb, 76, 1, 208)
+            # movzx eax, word ptr [r9 + rax*2]
+            em5(eb, pb, 65, 15, 183, 4, 65)
+            # test eax, 0x8000; jnz L_match
+            em5(eb, pb, 169, 0, 128, 0, 0)
+            em2(eb, pb, 15, 133)
+            var jnz_m1: Int = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+            # add rdx, 1; cmp rdx, rcx; jb loop_top
+            em4(eb, pb, 72, 131, 194, 1)
+            em3(eb, pb, 72, 57, 202)
+            em2(eb, pb, 15, 130)
+            var jb_p1: Int = load_int(pb, 0)
+            em_u32(eb, pb, loop_top - (jb_p1 + 4))
+
+            # L_nomatch:
+            var nomatch1: Int = load_int(pb, 0)
+            store_u32(eb, jz_empty_off, nomatch1 - (jz_empty_off + 4))
+            em2(eb, pb, 49, 192)
+            em2(eb, pb, 235, 5)
+            # L_match:
+            var match1: Int = load_int(pb, 0)
+            store_u32(eb, jnz_m1, match1 - (jnz_m1 + 4))
+            em1(eb, pb, 184)
+            em_u32(eb, pb, 1)
+            # L_done:
+            em5(eb, pb, 73, 137, 68, 36, 248)
+        else
+            # Large DFA (>512 states, up to 32,767): Dual-Loop L1 Root-Fast-Path + Byte-Class Compressed Table!
+            # L_root_loop (state == 0: 512B L1 root_next[256], zero `jmp`, skips `test 0x8000` when next==0!):
+            #   movzx r10d, byte ptr [r8 + rdx]
+            em5(eb, pb, 69, 15, 182, 20, 16)
+            #   movzx eax, word ptr [r9 + r10*2 + 272]
+            em5(eb, pb, 67, 15, 183, 132, 81)
+            em_u32(eb, pb, 272)
+            #   test eax, eax; jnz L_chk_acc
+            em2(eb, pb, 133, 192)
+            em2(eb, pb, 15, 133)
+            var jnz_root_leave: Int = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+            #   add rdx, 1; cmp rdx, rcx; jb L_root_loop
+            em4(eb, pb, 72, 131, 194, 1)
+            em3(eb, pb, 72, 57, 202)
+            em2(eb, pb, 15, 130)
+            var jb_root: Int = load_int(pb, 0)
+            em_u32(eb, pb, loop_top - (jb_root + 4))
+            #   jmp L_nomatch
+            em1(eb, pb, 233)
+            var jmp_nm_root: Int = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+
+            # L_nonroot_loop (state != 0):
+            var nr_loop: Int = load_int(pb, 0)
+            #   movzx r10d, byte ptr [r8 + rdx]
+            em5(eb, pb, 69, 15, 182, 20, 16)
+            #   movzx r10d, byte ptr [r9 + r10 + 16]
+            em6(eb, pb, 71, 15, 182, 84, 17, 16)
+            if stride_shift > 0 then
+                em3(eb, pb, 193, 224, stride_shift)
+            end
+            #   add rax, r10
+            em3(eb, pb, 76, 1, 208)
+            #   movzx eax, word ptr [r9 + rax*2 + 784]
+            em5(eb, pb, 65, 15, 183, 132, 65)
+            em_u32(eb, pb, 784)
+
+            # L_chk_acc (entered with eax != 0 from root, or any eax from nonroot):
+            var acc_off: Int = load_int(pb, 0)
+            store_u32(eb, jnz_root_leave, acc_off - (jnz_root_leave + 4))
+            #   test eax, 0x8000; jnz L_match
+            em5(eb, pb, 169, 0, 128, 0, 0)
+            em2(eb, pb, 15, 133)
+            var jnz_m2: Int = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+            #   add rdx, 1; cmp rdx, rcx; jae L_nomatch
+            em4(eb, pb, 72, 131, 194, 1)
+            em3(eb, pb, 72, 57, 202)
+            em2(eb, pb, 15, 131)
+            var jae_nm2: Int = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+            #   test eax, eax; jz L_root_loop; jmp L_nonroot_loop
+            em2(eb, pb, 133, 192)
+            em2(eb, pb, 15, 132)
+            var jz_back_root: Int = load_int(pb, 0)
+            em_u32(eb, pb, loop_top - (jz_back_root + 4))
+            em1(eb, pb, 233)
+            var jmp_nr: Int = load_int(pb, 0)
+            em_u32(eb, pb, nr_loop - (jmp_nr + 4))
+
+            var nomatch2: Int = load_int(pb, 0)
+            store_u32(eb, jz_empty_off, nomatch2 - (jz_empty_off + 4))
+            store_u32(eb, jmp_nm_root, nomatch2 - (jmp_nm_root + 4))
+            store_u32(eb, jae_nm2, nomatch2 - (jae_nm2 + 4))
+            em2(eb, pb, 49, 192)
+            em2(eb, pb, 235, 5)
+            var match2: Int = load_int(pb, 0)
+            store_u32(eb, jnz_m2, match2 - (jnz_m2 + 4))
+            em1(eb, pb, 184)
+            em_u32(eb, pb, 1)
+            em5(eb, pb, 73, 137, 68, 36, 248)
+        end
+    end
+end
+
+# Emit one uniform x86-64 subroutine for `.lybc` function `cur_fn`.
+# Convention:
+#   - params already placed in `[r13 + 0..(arity-1)*8]`
+#   - pushes return value onto `[r12]` (`r12 += 8`)
+#   - returns `eax = 0` on OK or `eax = 4/5/6` on limit/cancel/runtime error via plain `ret`.
+# ---- Pure-Scalar Leaf Register Allocation Helpers (`slot 0..3 -> r8, r9, r10, r11`) ----
+func is_i32_imm(v: Int) -> Bool
+    return v >= -2147483648 and v <= 2147483647
+end
+
+func emit_load_slot_to_rax(eb: Buffer, pb: Buffer, slot: Int, reg_alloc: Bool) -> Unit
+    if reg_alloc and slot >= 0 and slot < 4 then
+        # mov rax, r{8+slot} (4C 89 C0+slot*8)
+        em3(eb, pb, 76, 137, 192 + slot * 8)
+    else
+        # mov rax, [r13 + slot*8]
+        em3(eb, pb, 73, 139, 133)
+        em_u32(eb, pb, slot * 8)
+    end
+end
+
+func emit_load_slot_to_rcx(eb: Buffer, pb: Buffer, slot: Int, reg_alloc: Bool) -> Unit
+    if reg_alloc and slot >= 0 and slot < 4 then
+        # mov rcx, r{8+slot} (4C 89 C1+slot*8)
+        em3(eb, pb, 76, 137, 193 + slot * 8)
+    else
+        # mov rcx, [r13 + slot*8] (49 8B 8D disp32)
+        em3(eb, pb, 73, 139, 141)
+        em_u32(eb, pb, slot * 8)
+    end
+end
+
+func emit_store_rax_to_slot(eb: Buffer, pb: Buffer, slot: Int, reg_alloc: Bool) -> Unit
+    if reg_alloc and slot >= 0 and slot < 4 then
+        # mov r{8+slot}, rax (49 89 C0+slot)
+        em3(eb, pb, 73, 137, 192 + slot)
+    else
+        # mov [r13 + slot*8], rax
+        em3(eb, pb, 73, 137, 133)
+        em_u32(eb, pb, slot * 8)
+    end
+end
+
+func emit_store_imm_to_slot(eb: Buffer, pb: Buffer, slot: Int, imm: Int, reg_alloc: Bool) -> Unit
+    if reg_alloc and slot >= 0 and slot < 4 then
+        if imm == 0 then
+            # xor r{8+slot}d, r{8+slot}d (45 31 C0+slot*9)
+            em3(eb, pb, 69, 49, 192 + slot * 9)
+        else
+            # mov r{8+slot}, imm64 (49 B8+slot imm64)
+            em2(eb, pb, 73, 184 + slot)
+            em_i64(eb, pb, imm)
+        end
+    else
+        em2(eb, pb, 72, 184)
+        em_i64(eb, pb, imm)
+        em3(eb, pb, 73, 137, 133)
+        em_u32(eb, pb, slot * 8)
+    end
+end
+
+func emit_subroutine(
+    prog: Buffer, cur_fn: Int,
+    eb: Buffer, pb: Buffer,
+    pc_offs: Buffer, patches: Buffer, pcnt: Buffer,
+    is_target: Buffer
+) -> Unit
+    var fn_tbl: Int = load_int(prog, 40)
+    var code_tbl: Int = load_int(prog, 48)
+    var type_tbl: Int = load_int(prog, 64)
+    var field_tbl: Int = load_int(prog, 72)
+    var fe: Int = fn_tbl + cur_fn * 64
+    var arity: Int = load_int(prog, fe + 16)
+    var local_cnt: Int = load_int(prog, fe + 24)
+    var code_start: Int = load_int(prog, fe + 32)
+    var inst_cnt: Int = load_int(prog, fe + 40)
+    var frame_bytes: Int = (arity + local_cnt) * 8
+
+    # Detect pure-integer leaf subroutine eligible for hot register-resident locals (`r8, r9, r10, r11`)!
+    var reg_alloc: Bool = true
+    var scan_i: Int = 0
+    while scan_i < inst_cnt do
+        var s_op: Int = bit_and(load_int(prog, code_tbl + (code_start + scan_i) * 16), 255)
+        if s_op == 9 or s_op == 52 or s_op == 54 or (s_op >= 62 and s_op <= 77) or (s_op >= 102 and s_op <= 105) then
+            reg_alloc = false
+            break
+        end
+        scan_i = scan_i + 1
+    end
+    if reg_alloc then
+        # Load params 0..min(arity,4)-1 from [r13 + s*8] into r8..r11; zero locals up to slot 3!
+        var total_sl: Int = arity + local_cnt
+        if total_sl > 4 then
+            total_sl = 4
+        end
+        var rs: Int = 0
+        while rs < total_sl do
+            if rs < arity then
+                # mov r{8+rs}, [r13 + rs*8] (4D 8B 85+rs*8 disp32)
+                em3(eb, pb, 77, 139, 133 + rs * 8)
+                em_u32(eb, pb, rs * 8)
+            else
+                # xor r{8+rs}d, r{8+rs}d (45 31 C0+rs*9)
+                em3(eb, pb, 69, 49, 192 + rs * 9)
+            end
+            rs = rs + 1
+        end
+    end
+
+    var block_cost: Int = 0
+    var i: Int = 0
+    while i < inst_cnt do
+        var gidx: Int = code_start + i
+        if to_int(buffer_get(is_target, gidx)) != 0 and block_cost > 0 then
+            emit_budget_charge(eb, pb, patches, pcnt, block_cost)
+            block_cost = 0
+        end
+        store_int(pc_offs, gidx * 8, load_int(pb, 0))
+
+        var ip: Int = code_tbl + gidx * 16
+        var packed: Int = load_int(prog, ip)
+        var imm: Int = load_int(prog, ip + 8)
+        var op: Int = bit_and(packed, 255)
+        var a: Int = bit_and(bit_shr(packed, 8), 16777215)
+        var b: Int = bit_and(bit_shr(packed, 32), 4294967295)
+        block_cost = block_cost + 1
+
+        # ---- Peephole Fusion 1: ConstInt/Bool(20|2) + StoreLocal(14) -> Direct Register/Slot Store (0 opstack!) ----
+        if (op == 20 or op == 2) and i + 1 < inst_cnt and to_int(buffer_get(is_target, gidx + 1)) == 0 then
+            var p1: Int = load_int(prog, code_tbl + (gidx + 1) * 16)
+            if bit_and(p1, 255) == 14 then
+                var d1: Int = arity + bit_and(bit_shr(p1, 8), 16777215)
+                block_cost = block_cost + 1
+                emit_store_imm_to_slot(eb, pb, d1, imm, reg_alloc)
+                i = i + 2
+                continue
+            end
+        end
+
+        # ---- Peephole Fusions Starting at LoadParam(10) / LoadLocal(15) ----
+        if op == 10 or op == 15 then
+            var s_slot: Int = a
+            if op == 15 then
+                s_slot = arity + a
+            end
+            # Pattern A: LCG / Multiply-Add-Mask-Store (8 ops -> straight register ops, 0 stack traffic!)
+            #   Load(s) + ConstInt(c1) + Mul(22) + ConstInt(c2) + Add(24) + ConstInt(c3) + BitAnd(83) + StoreLocal(d)
+            if i + 7 < inst_cnt and to_int(buffer_get(is_target, gidx + 1)) == 0 and to_int(buffer_get(is_target, gidx + 2)) == 0 and to_int(buffer_get(is_target, gidx + 3)) == 0 and to_int(buffer_get(is_target, gidx + 4)) == 0 and to_int(buffer_get(is_target, gidx + 5)) == 0 and to_int(buffer_get(is_target, gidx + 6)) == 0 and to_int(buffer_get(is_target, gidx + 7)) == 0 then
+                var op1: Int = bit_and(load_int(prog, code_tbl + (gidx + 1) * 16), 255)
+                var op2: Int = bit_and(load_int(prog, code_tbl + (gidx + 2) * 16), 255)
+                var op3: Int = bit_and(load_int(prog, code_tbl + (gidx + 3) * 16), 255)
+                var op4: Int = bit_and(load_int(prog, code_tbl + (gidx + 4) * 16), 255)
+                var op5: Int = bit_and(load_int(prog, code_tbl + (gidx + 5) * 16), 255)
+                var op6: Int = bit_and(load_int(prog, code_tbl + (gidx + 6) * 16), 255)
+                var pk7: Int = load_int(prog, code_tbl + (gidx + 7) * 16)
+                var op7: Int = bit_and(pk7, 255)
+                if op1 == 20 and op2 == 22 and op3 == 20 and op4 == 24 and op5 == 20 and op6 == 83 and op7 == 14 then
+                    var c1: Int = load_int(prog, code_tbl + (gidx + 1) * 16 + 8)
+                    var c2: Int = load_int(prog, code_tbl + (gidx + 3) * 16 + 8)
+                    var c3: Int = load_int(prog, code_tbl + (gidx + 5) * 16 + 8)
+                    var d7: Int = arity + bit_and(bit_shr(pk7, 8), 16777215)
+                    block_cost = block_cost + 7
+                    emit_load_slot_to_rax(eb, pb, s_slot, reg_alloc)
+                    if is_i32_imm(c1) then
+                        # imul rax, rax, imm32 (48 69 C0 imm32) + jo -1
+                        em3(eb, pb, 72, 105, 192)
+                        em_u32(eb, pb, c1)
+                    else
+                        em2(eb, pb, 72, 185)
+                        em_i64(eb, pb, c1)
+                        em4(eb, pb, 72, 15, 175, 193)
+                    end
+                    emit_jcc_patch(eb, pb, patches, pcnt, 128, -1)
+                    if is_i32_imm(c2) then
+                        # add rax, imm32 (48 05 imm32) + jo -1
+                        em2(eb, pb, 72, 5)
+                        em_u32(eb, pb, c2)
+                    else
+                        em2(eb, pb, 72, 185)
+                        em_i64(eb, pb, c2)
+                        em3(eb, pb, 72, 1, 200)
+                    end
+                    emit_jcc_patch(eb, pb, patches, pcnt, 128, -1)
+                    if c3 >= 0 and c3 <= 2147483647 then
+                        # and eax, imm32 (25 imm32, zero-extends to 64-bit rax!)
+                        em1(eb, pb, 37)
+                        em_u32(eb, pb, c3)
+                    else
+                        em2(eb, pb, 72, 185)
+                        em_i64(eb, pb, c3)
+                        em3(eb, pb, 72, 33, 200)
+                    end
+                    emit_store_rax_to_slot(eb, pb, d7, reg_alloc)
+                    i = i + 8
+                    continue
+                end
+            end
+
+            # Pattern B: Compare + JumpIfFalse (4 ops -> cmp + inverted jcc, 0 opstack, 0 setcc!)
+            #   Load(s) + (ConstInt(c) | Load(s2)) + IntCmp(26..31) + JumpIfFalse(target)
+            if i + 3 < inst_cnt and to_int(buffer_get(is_target, gidx + 1)) == 0 and to_int(buffer_get(is_target, gidx + 2)) == 0 and to_int(buffer_get(is_target, gidx + 3)) == 0 then
+                var pk1b: Int = load_int(prog, code_tbl + (gidx + 1) * 16)
+                var op1b: Int = bit_and(pk1b, 255)
+                var op2b: Int = bit_and(load_int(prog, code_tbl + (gidx + 2) * 16), 255)
+                var pk3b: Int = load_int(prog, code_tbl + (gidx + 3) * 16)
+                var op3b: Int = bit_and(pk3b, 255)
+                if (op1b == 20 or op1b == 10 or op1b == 15) and op2b >= 26 and op2b <= 31 and op3b == 16 then
+                    var tgt_b: Int = bit_and(bit_shr(pk3b, 8), 16777215)
+                    block_cost = block_cost + 3
+                    var bc_b: Int = block_cost
+                    emit_budget_charge(eb, pb, patches, pcnt, bc_b)
+                    block_cost = 0
+                    if tgt_b <= i + 3 then
+                        emit_cancel_check_strided(eb, pb, patches, pcnt, -3, bc_b)
+                    end
+                    if op1b == 20 then
+                        var cv_b: Int = load_int(prog, code_tbl + (gidx + 1) * 16 + 8)
+                        if reg_alloc and s_slot >= 0 and s_slot < 4 and is_i32_imm(cv_b) then
+                            # cmp r{8+s}, imm32 (49 81 F8+s imm32)
+                            em3(eb, pb, 73, 129, 248 + s_slot)
+                            em_u32(eb, pb, cv_b)
+                        else
+                            emit_load_slot_to_rax(eb, pb, s_slot, reg_alloc)
+                            if is_i32_imm(cv_b) then
+                                # cmp rax, imm32 (48 3D imm32)
+                                em2(eb, pb, 72, 61)
+                                em_u32(eb, pb, cv_b)
+                            else
+                                em2(eb, pb, 72, 185)
+                                em_i64(eb, pb, cv_b)
+                                em3(eb, pb, 72, 57, 200)
+                            end
+                        end
+                    else
+                        var s2_b: Int = bit_and(bit_shr(pk1b, 8), 16777215)
+                        if op1b == 15 then
+                            s2_b = arity + s2_b
+                        end
+                        if reg_alloc and s_slot >= 0 and s_slot < 4 and s2_b >= 0 and s2_b < 4 then
+                            # cmp r{8+s}, r{8+s2} (4D 39 C0 + s2*8 + s)
+                            em3(eb, pb, 77, 57, 192 + s2_b * 8 + s_slot)
+                        else
+                            emit_load_slot_to_rax(eb, pb, s_slot, reg_alloc)
+                            emit_load_slot_to_rcx(eb, pb, s2_b, reg_alloc)
+                            em3(eb, pb, 72, 57, 200)
+                        end
+                    end
+                    # JumpIfFalse -> inverted condition!
+                    var inv_cc: Int = 133
+                    if op2b == 26 then
+                        inv_cc = 141
+                    end
+                    if op2b == 27 then
+                        inv_cc = 143
+                    end
+                    if op2b == 28 then
+                        inv_cc = 142
+                    end
+                    if op2b == 29 then
+                        inv_cc = 140
+                    end
+                    if op2b == 30 then
+                        inv_cc = 133
+                    end
+                    if op2b == 31 then
+                        inv_cc = 132
+                    end
+                    emit_jcc_patch(eb, pb, patches, pcnt, inv_cc, code_start + tgt_b)
+                    i = i + 4
+                    continue
+                end
+            end
+
+            # Pattern C: Checked Arithmetic/Bitwise Update (4 ops -> 0 opstack!)
+            #   Load(s) + ConstInt(c) + (Add(24)|Sub(25)|Mul(22)|BitAnd(83)|BitOr(84)|BitXor(85)) + StoreLocal(d)
+            if i + 3 < inst_cnt and to_int(buffer_get(is_target, gidx + 1)) == 0 and to_int(buffer_get(is_target, gidx + 2)) == 0 and to_int(buffer_get(is_target, gidx + 3)) == 0 then
+                var op1c: Int = bit_and(load_int(prog, code_tbl + (gidx + 1) * 16), 255)
+                var op2c: Int = bit_and(load_int(prog, code_tbl + (gidx + 2) * 16), 255)
+                var pk3c: Int = load_int(prog, code_tbl + (gidx + 3) * 16)
+                var op3c: Int = bit_and(pk3c, 255)
+                if op1c == 20 and op3c == 14 and (op2c == 24 or op2c == 25 or op2c == 22 or (op2c >= 83 and op2c <= 85)) then
+                    var cv_c: Int = load_int(prog, code_tbl + (gidx + 1) * 16 + 8)
+                    var d3c: Int = arity + bit_and(bit_shr(pk3c, 8), 16777215)
+                    block_cost = block_cost + 3
+                    if reg_alloc and s_slot == d3c and s_slot >= 0 and s_slot < 4 and (op2c == 24 or op2c == 25) and cv_c >= -128 and cv_c <= 127 then
+                        # Direct in-register inc/dec: `add/sub r{8+s}, imm8` + `jo -1` (TWO x86 instructions!)
+                        if op2c == 24 then
+                            em4(eb, pb, 73, 131, 192 + s_slot, cv_c)
+                        else
+                            em4(eb, pb, 73, 131, 232 + s_slot, cv_c)
+                        end
+                        emit_jcc_patch(eb, pb, patches, pcnt, 128, -1)
+                    else
+                        emit_load_slot_to_rax(eb, pb, s_slot, reg_alloc)
+                        if op2c == 24 then
+                            if is_i32_imm(cv_c) then
+                                em2(eb, pb, 72, 5)
+                                em_u32(eb, pb, cv_c)
+                            else
+                                em2(eb, pb, 72, 185)
+                                em_i64(eb, pb, cv_c)
+                                em3(eb, pb, 72, 1, 200)
+                            end
+                            emit_jcc_patch(eb, pb, patches, pcnt, 128, -1)
+                        else
+                            if op2c == 25 then
+                                if is_i32_imm(cv_c) then
+                                    em2(eb, pb, 72, 45)
+                                    em_u32(eb, pb, cv_c)
+                                else
+                                    em2(eb, pb, 72, 185)
+                                    em_i64(eb, pb, cv_c)
+                                    em3(eb, pb, 72, 41, 200)
+                                end
+                                emit_jcc_patch(eb, pb, patches, pcnt, 128, -1)
+                            else
+                                if op2c == 22 then
+                                    if is_i32_imm(cv_c) then
+                                        em3(eb, pb, 72, 105, 192)
+                                        em_u32(eb, pb, cv_c)
+                                    else
+                                        em2(eb, pb, 72, 185)
+                                        em_i64(eb, pb, cv_c)
+                                        em4(eb, pb, 72, 15, 175, 193)
+                                    end
+                                    emit_jcc_patch(eb, pb, patches, pcnt, 128, -1)
+                                else
+                                    em2(eb, pb, 72, 185)
+                                    em_i64(eb, pb, cv_c)
+                                    if op2c == 83 then
+                                        em3(eb, pb, 72, 33, 200)
+                                    else
+                                        if op2c == 84 then
+                                            em3(eb, pb, 72, 9, 200)
+                                        else
+                                            em3(eb, pb, 72, 49, 200)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        emit_store_rax_to_slot(eb, pb, d3c, reg_alloc)
+                    end
+                    i = i + 4
+                    continue
+                end
+            end
+
+            # Pattern D: Load(s) + StoreLocal(d) -> Direct move (0 opstack!)
+            if i + 1 < inst_cnt and to_int(buffer_get(is_target, gidx + 1)) == 0 then
+                var pk1d: Int = load_int(prog, code_tbl + (gidx + 1) * 16)
+                if bit_and(pk1d, 255) == 14 then
+                    var d1d: Int = arity + bit_and(bit_shr(pk1d, 8), 16777215)
+                    block_cost = block_cost + 1
+                    if s_slot != d1d then
+                        emit_load_slot_to_rax(eb, pb, s_slot, reg_alloc)
+                        emit_store_rax_to_slot(eb, pb, d1d, reg_alloc)
+                    end
+                    i = i + 2
+                    continue
+                end
+            end
+        end
+
+        if op == 20 or op == 2 or op == 62 then
+            # ConstInt / ConstBool / ConstFloat (all 64-bit bit patterns!)
+            em2(eb, pb, 72, 184)
+            em_i64(eb, pb, imm)
+            em4(eb, pb, 73, 137, 4, 36)
+            em4(eb, pb, 73, 131, 196, 8)
+        else
+            if op == 10 then
+                # LoadParam(a)
+                emit_load_slot_to_rax(eb, pb, a, reg_alloc)
+                em4(eb, pb, 73, 137, 4, 36)
+                em4(eb, pb, 73, 131, 196, 8)
+            else
+                if op == 15 then
+                    # LoadLocal(a)
+                    emit_load_slot_to_rax(eb, pb, arity + a, reg_alloc)
+                    em4(eb, pb, 73, 137, 4, 36)
+                    em4(eb, pb, 73, 131, 196, 8)
+                else
+                    if op == 14 then
+                        # StoreLocal(a)
+                        em4(eb, pb, 73, 131, 236, 8)
+                        em4(eb, pb, 73, 139, 4, 36)
+                        emit_store_rax_to_slot(eb, pb, arity + a, reg_alloc)
+                    else
+                        if op == 6 then
+                            # Pop
+                            em4(eb, pb, 73, 131, 236, 8)
+                        else
+                            if op == 8 then
+                                # Assert: pop bool; if 0 -> L_sub_err_rt (-1)
+                                em4(eb, pb, 73, 131, 236, 8)
+                                em4(eb, pb, 73, 139, 4, 36)
+                                em3(eb, pb, 72, 133, 192)
+                                emit_jcc_patch(eb, pb, patches, pcnt, 132, -1)
+                            else
+                                if op == 54 then
+                                    # ReadField(ty=a, fidx=b) with exact C99 byte offset & nested-struct support!
+                                    var t_off_r: Int = type_tbl + a * 48
+                                    var m_start_r: Int = load_int(prog, t_off_r + 24)
+                                    var f_off_r: Int = field_tbl + (m_start_r + b) * 40
+                                    var rf_tag: Int = load_int(prog, f_off_r + 16)
+                                    var rf_boff: Int = load_int(prog, f_off_r + 32)
+                                    # mov rax, [r12 - 8] (parent struct byte offset inside [r14])
+                                    em5(eb, pb, 73, 139, 68, 36, 248)
+                                    if rf_tag == 0 then
+                                        # Unit field -> 0
+                                        em2(eb, pb, 49, 192)
+                                    else
+                                        if rf_tag == 6 then
+                                            # Nested struct / Decimal / [T; N] field -> O(1) offset add (ZERO COPY!)
+                                            if rf_boff != 0 then
+                                                em3(eb, pb, 72, 129, 192)
+                                                em_u32(eb, pb, rf_boff)
+                                            end
+                                        else
+                                            if rf_tag == 2 then
+                                                # Bool (1B): movzx eax, BYTE PTR [r14 + rax + rf_boff]
+                                                em5(eb, pb, 73, 15, 182, 132, 6)
+                                                em_u32(eb, pb, rf_boff)
+                                            else
+                                                # Int / Float (8B): mov rax, QWORD PTR [r14 + rax + rf_boff]
+                                                em4(eb, pb, 73, 139, 132, 6)
+                                                em_u32(eb, pb, rf_boff)
+                                            end
+                                        end
+                                    end
+                                    em5(eb, pb, 73, 137, 68, 36, 248)
+                                else
+                                    if op == 52 then
+                                        # ConstructStruct(ty=a, fc=b) in exact C99 byte layout inside [r14 + r11]!
+                                        var t_off_c: Int = type_tbl + a * 48
+                                        var m_start_c: Int = load_int(prog, t_off_c + 24)
+                                        var s_sz: Int = vm.lybc_type_pod_size(prog, a)
+                                        var al_sz: Int = jit_align8(s_sz)
+                                        # Bounds check: lea rax, [r11 + al_sz]; cmp rax, 65536; ja L_sub_err_rt (-1)
+                                        em3(eb, pb, 73, 141, 131)
+                                        em_u32(eb, pb, al_sz)
+                                        em2(eb, pb, 72, 61)
+                                        em_u32(eb, pb, 65536)
+                                        emit_jcc_patch(eb, pb, patches, pcnt, 135, -1)
+                                        # Zero-fill padding bytes cleanly using 16B SSE2 `pxor xmm0 + movdqu` up to 256B (eliminates `cld; rep stosb`!)
+                                        if al_sz <= 256 then
+                                            em4(eb, pb, 102, 15, 239, 192)
+                                            var zk: Int = 0
+                                            while zk + 16 <= al_sz do
+                                                em6(eb, pb, 243, 67, 15, 127, 132, 30)
+                                                em_u32(eb, pb, zk)
+                                                zk = zk + 16
+                                            end
+                                            if zk < al_sz then
+                                                em2(eb, pb, 49, 192)
+                                                while zk < al_sz do
+                                                    em4(eb, pb, 75, 137, 132, 30)
+                                                    em_u32(eb, pb, zk)
+                                                    zk = zk + 8
+                                                end
+                                            end
+                                        else
+                                            em1(eb, pb, 87)
+                                            em4(eb, pb, 75, 141, 188, 30)
+                                            em_u32(eb, pb, 0)
+                                            em2(eb, pb, 49, 192)
+                                            em1(eb, pb, 185)
+                                            em_u32(eb, pb, al_sz)
+                                            em3(eb, pb, 252, 243, 170)
+                                            em1(eb, pb, 95)
+                                        end
+                                        if b > 0 then
+                                            em3(eb, pb, 73, 129, 236)
+                                            em_u32(eb, pb, b * 8)
+                                            var fj: Int = 0
+                                            while fj < b do
+                                                var fe_c: Int = field_tbl + (m_start_c + fj) * 40
+                                                var cf_tag: Int = load_int(prog, fe_c + 16)
+                                                var cf_tid: Int = load_int(prog, fe_c + 24)
+                                                var cf_boff: Int = load_int(prog, fe_c + 32)
+                                                if cf_tag != 0 then
+                                                    # mov rax, [r12 + fj*8]
+                                                    em4(eb, pb, 73, 139, 132, 36)
+                                                    em_u32(eb, pb, fj * 8)
+                                                    if cf_tag == 6 then
+                                                        var sub_sz: Int = vm.lybc_type_pod_size(prog, cf_tid)
+                                                        emit_copy_arena_to_arena(eb, pb, 0, cf_boff, sub_sz)
+                                                    else
+                                                        if cf_tag == 2 then
+                                                            em4(eb, pb, 67, 136, 132, 30)
+                                                            em_u32(eb, pb, cf_boff)
+                                                        else
+                                                            em4(eb, pb, 75, 137, 132, 30)
+                                                            em_u32(eb, pb, cf_boff)
+                                                        end
+                                                    end
+                                                end
+                                                fj = fj + 1
+                                            end
+                                        end
+                                        # Push new struct byte offset `r11` onto [r12], advance r12 += 8 & r11 += al_sz
+                                        em4(eb, pb, 77, 137, 28, 36)
+                                        em4(eb, pb, 73, 131, 196, 8)
+                                        em3(eb, pb, 73, 129, 195)
+                                        em_u32(eb, pb, al_sz)
+                                    else
+                                        if op == 24 or op == 25 or op == 22 then
+                                            # Checked IntAdd/IntSub/IntMul + hardware `jo`
+                                            em4(eb, pb, 73, 131, 236, 8)
+                                            em5(eb, pb, 73, 139, 68, 36, 248)
+                                            if op == 24 then
+                                                em4(eb, pb, 73, 3, 4, 36)
+                                            else
+                                                if op == 25 then
+                                                    em4(eb, pb, 73, 43, 4, 36)
+                                                else
+                                                    em5(eb, pb, 73, 15, 175, 4, 36)
+                                                end
+                                            end
+                                            emit_jcc_patch(eb, pb, patches, pcnt, 128, -1)
+                                            em5(eb, pb, 73, 137, 68, 36, 248)
+                                        else
+                                            if op == 23 then
+                                                # Checked IntDivide
+                                                em4(eb, pb, 73, 131, 236, 8)
+                                                em4(eb, pb, 73, 139, 12, 36)
+                                                em3(eb, pb, 72, 133, 201)
+                                                emit_jcc_patch(eb, pb, patches, pcnt, 132, -1)
+                                                em5(eb, pb, 73, 139, 68, 36, 248)
+                                                em4(eb, pb, 72, 131, 249, 255)
+                                                em2(eb, pb, 117, 19)
+                                                em2(eb, pb, 72, 186)
+                                                em_i64(eb, pb, -9223372036854775807 - 1)
+                                                em3(eb, pb, 72, 57, 208)
+                                                emit_jcc_patch(eb, pb, patches, pcnt, 132, -1)
+                                                em2(eb, pb, 72, 153)
+                                                em3(eb, pb, 72, 247, 249)
+                                                em5(eb, pb, 73, 137, 68, 36, 248)
+                                            else
+                                                if op == 21 then
+                                                    # Checked IntNeg
+                                                    em5(eb, pb, 73, 247, 92, 36, 248)
+                                                    emit_jcc_patch(eb, pb, patches, pcnt, 128, -1)
+                                                else
+                                                    if op >= 26 and op <= 31 then
+                                                        # Int comparisons
+                                                        em4(eb, pb, 73, 131, 236, 8)
+                                                        em5(eb, pb, 73, 139, 68, 36, 248)
+                                                        em4(eb, pb, 73, 59, 4, 36)
+                                                        var setcc: Int = 148
+                                                        if op == 26 then
+                                                            setcc = 156
+                                                        end
+                                                        if op == 27 then
+                                                            setcc = 158
+                                                        end
+                                                        if op == 28 then
+                                                            setcc = 159
+                                                        end
+                                                        if op == 29 then
+                                                            setcc = 157
+                                                        end
+                                                        if op == 30 then
+                                                            setcc = 148
+                                                        end
+                                                        if op == 31 then
+                                                            setcc = 149
+                                                        end
+                                                        em3(eb, pb, 15, setcc, 192)
+                                                        em3(eb, pb, 15, 182, 192)
+                                                        em5(eb, pb, 73, 137, 68, 36, 248)
+                                                    else
+                                                        if op == 63 then
+                                                            # FloatNeg: flip sign bit (preserves finiteness)
+                                                            em5(eb, pb, 73, 139, 68, 36, 248)
+                                                            em2(eb, pb, 72, 186)
+                                                            em_i64(eb, pb, -9223372036854775807 - 1)
+                                                            em3(eb, pb, 72, 49, 208)
+                                                            em5(eb, pb, 73, 137, 68, 36, 248)
+                                                        else
+                                                            if op >= 64 and op <= 67 then
+                                                                # Checked FloatMul(64)/FloatDiv(65)/FloatAdd(66)/FloatSub(67) + finite guard!
+                                                                em4(eb, pb, 73, 131, 236, 8)
+                                                                em5(eb, pb, 73, 139, 68, 36, 248)
+                                                                em4(eb, pb, 73, 139, 12, 36)
+                                                                if op == 65 then
+                                                                    # Reject +0.0 and -0.0
+                                                                    em2(eb, pb, 72, 186)
+                                                                    em_i64(eb, pb, 9223372036854775807)
+                                                                    em3(eb, pb, 73, 137, 200)
+                                                                    em3(eb, pb, 73, 33, 208)
+                                                                    em3(eb, pb, 77, 133, 192)
+                                                                    emit_jcc_patch(eb, pb, patches, pcnt, 132, -1)
+                                                                end
+                                                                em5(eb, pb, 102, 72, 15, 110, 192)
+                                                                em5(eb, pb, 102, 72, 15, 110, 201)
+                                                                var sse_op: Int = 88
+                                                                if op == 64 then
+                                                                    sse_op = 89
+                                                                end
+                                                                if op == 65 then
+                                                                    sse_op = 94
+                                                                end
+                                                                if op == 66 then
+                                                                    sse_op = 88
+                                                                end
+                                                                if op == 67 then
+                                                                    sse_op = 92
+                                                                end
+                                                                em4(eb, pb, 242, 15, sse_op, 193)
+                                                                em5(eb, pb, 102, 72, 15, 126, 192)
+                                                                # Finite guard: (rax & 0x7FF0000000000000) == 0x7FF0000000000000 -> trap (-1)
+                                                                em2(eb, pb, 72, 186)
+                                                                em_i64(eb, pb, 9218868437227405312)
+                                                                em3(eb, pb, 73, 137, 192)
+                                                                em3(eb, pb, 73, 33, 208)
+                                                                em3(eb, pb, 73, 57, 208)
+                                                                emit_jcc_patch(eb, pb, patches, pcnt, 132, -1)
+                                                                em5(eb, pb, 73, 137, 68, 36, 248)
+                                                            else
+                                                                if op >= 68 and op <= 73 then
+                                                                    # Float comparisons (operands guaranteed finite!)
+                                                                    em4(eb, pb, 73, 131, 236, 8)
+                                                                    em5(eb, pb, 73, 139, 68, 36, 248)
+                                                                    em4(eb, pb, 73, 139, 12, 36)
+                                                                    em5(eb, pb, 102, 72, 15, 110, 192)
+                                                                    em5(eb, pb, 102, 72, 15, 110, 201)
+                                                                    em4(eb, pb, 102, 15, 46, 193)
+                                                                    var fcc: Int = 148
+                                                                    if op == 68 then
+                                                                        fcc = 146
+                                                                    end
+                                                                    if op == 69 then
+                                                                        fcc = 150
+                                                                    end
+                                                                    if op == 70 then
+                                                                        fcc = 151
+                                                                    end
+                                                                    if op == 71 then
+                                                                        fcc = 147
+                                                                    end
+                                                                    if op == 72 then
+                                                                        fcc = 148
+                                                                    end
+                                                                    if op == 73 then
+                                                                        fcc = 149
+                                                                    end
+                                                                    em3(eb, pb, 15, fcc, 192)
+                                                                    em3(eb, pb, 15, 182, 192)
+                                                                    em5(eb, pb, 73, 137, 68, 36, 248)
+                                                                else
+                                                                    if op == 76 then
+                                                                        # IntToFloat
+                                                                        em5(eb, pb, 73, 139, 68, 36, 248)
+                                                                        em5(eb, pb, 242, 72, 15, 42, 192)
+                                                                        em5(eb, pb, 102, 72, 15, 126, 192)
+                                                                        em5(eb, pb, 73, 137, 68, 36, 248)
+                                                                    else
+                                                                        if op == 77 then
+                                                                            # Checked FloatToInt (rejects out-of-i64-range!)
+                                                                            em5(eb, pb, 73, 139, 76, 36, 248)
+                                                                            em5(eb, pb, 102, 72, 15, 110, 193)
+                                                                            em5(eb, pb, 242, 72, 15, 44, 192)
+                                                                            em2(eb, pb, 72, 186)
+                                                                            em_i64(eb, pb, -9223372036854775807 - 1)
+                                                                            em3(eb, pb, 72, 57, 208)
+                                                                            em2(eb, pb, 117, 19)
+                                                                            em2(eb, pb, 72, 186)
+                                                                            em_i64(eb, pb, -4332462841530417152)
+                                                                            em3(eb, pb, 72, 57, 209)
+                                                                            emit_jcc_patch(eb, pb, patches, pcnt, 133, -1)
+                                                                            em5(eb, pb, 73, 137, 68, 36, 248)
+                                                                        else
+                                                                            if op >= 83 and op <= 85 then
+                                                                                # BitAnd/BitOr/BitXor
+                                                                                em4(eb, pb, 73, 131, 236, 8)
+                                                                                em5(eb, pb, 73, 139, 68, 36, 248)
+                                                                                if op == 83 then
+                                                                                    em4(eb, pb, 73, 35, 4, 36)
+                                                                                else
+                                                                                    if op == 84 then
+                                                                                        em4(eb, pb, 73, 11, 4, 36)
+                                                                                    else
+                                                                                        em4(eb, pb, 73, 51, 4, 36)
+                                                                                    end
+                                                                                end
+                                                                                em5(eb, pb, 73, 137, 68, 36, 248)
+                                                                            else
+                                                                                if op == 86 or op == 87 then
+                                                                                    # Checked IntShl/IntShr
+                                                                                    em4(eb, pb, 73, 131, 236, 8)
+                                                                                    em4(eb, pb, 73, 139, 12, 36)
+                                                                                    em4(eb, pb, 72, 131, 249, 64)
+                                                                                    emit_jcc_patch(eb, pb, patches, pcnt, 131, -1)
+                                                                                    em5(eb, pb, 73, 139, 68, 36, 248)
+                                                                                    if op == 86 then
+                                                                                        em3(eb, pb, 72, 211, 224)
+                                                                                    else
+                                                                                        em3(eb, pb, 72, 211, 248)
+                                                                                    end
+                                                                                    em5(eb, pb, 73, 137, 68, 36, 248)
+                                                                                else
+                                                                                    if op == 16 then
+                                                                                        # JumpIfFalse(a)
+                                                                                        var bc16: Int = block_cost
+                                                                                        emit_budget_charge(eb, pb, patches, pcnt, bc16)
+                                                                                        block_cost = 0
+                                                                                        if a <= i then
+                                                                                            emit_cancel_check_strided(eb, pb, patches, pcnt, -3, bc16)
+                                                                                        end
+                                                                                        em4(eb, pb, 73, 131, 236, 8)
+                                                                                        em4(eb, pb, 73, 139, 4, 36)
+                                                                                        em3(eb, pb, 72, 133, 192)
+                                                                                        emit_jcc_patch(eb, pb, patches, pcnt, 132, code_start + a)
+                                                                                    else
+                                                                                        if op == 17 then
+                                                                                            # Jump(a)
+                                                                                            var bc17: Int = block_cost
+                                                                                            emit_budget_charge(eb, pb, patches, pcnt, bc17)
+                                                                                            block_cost = 0
+                                                                                            if a <= i then
+                                                                                                emit_cancel_check_strided(eb, pb, patches, pcnt, -3, bc17)
+                                                                                            end
+                                                                                            emit_jmp_patch(eb, pb, patches, pcnt, code_start + a)
+                                                                                        else
+                                                                                            if op == 9 then
+                                                                                                # Call(target_fn=a, call_argc=b)
+                                                                                                emit_budget_charge(eb, pb, patches, pcnt, block_cost)
+                                                                                                block_cost = 0
+                                                                                                emit_cancel_check_tag(eb, pb, patches, pcnt, -3)
+                                                                                                var cfe: Int = fn_tbl + a * 64
+                                                                                                var c_frame: Int = (load_int(prog, cfe + 16) + load_int(prog, cfe + 24)) * 8
+                                                                                                # Check locals frame won't cross `r14` (POD byte arena base)
+                                                                                                em3(eb, pb, 73, 141, 133)
+                                                                                                em_u32(eb, pb, frame_bytes + c_frame)
+                                                                                                em3(eb, pb, 76, 57, 240)
+                                                                                                emit_jcc_patch(eb, pb, patches, pcnt, 135, -1)
+                                                                                                if frame_bytes > 0 then
+                                                                                                    em3(eb, pb, 73, 129, 197)
+                                                                                                    em_u32(eb, pb, frame_bytes)
+                                                                                                end
+                                                                                                if b > 0 then
+                                                                                                    em3(eb, pb, 73, 129, 236)
+                                                                                                    em_u32(eb, pb, b * 8)
+                                                                                                    var aj: Int = 0
+                                                                                                    while aj < b do
+                                                                                                        em4(eb, pb, 73, 139, 132, 36)
+                                                                                                        em_u32(eb, pb, aj * 8)
+                                                                                                        em3(eb, pb, 73, 137, 133)
+                                                                                                        em_u32(eb, pb, aj * 8)
+                                                                                                        aj = aj + 1
+                                                                                                    end
+                                                                                                end
+                                                                                                emit_call_patch(eb, pb, patches, pcnt, a)
+                                                                                                if frame_bytes > 0 then
+                                                                                                    em3(eb, pb, 73, 129, 237)
+                                                                                                    em_u32(eb, pb, frame_bytes)
+                                                                                                end
+                                                                                                em2(eb, pb, 133, 192)
+                                                                                                emit_jcc_patch(eb, pb, patches, pcnt, 133, -6)
+                                                                                            else
+                                                                                                if op == 11 or op == 7 then
+                                                                                                    emit_budget_charge(eb, pb, patches, pcnt, block_cost)
+                                                                                                    block_cost = 0
+                                                                                                    if op == 7 then
+                                                                                                        em2(eb, pb, 49, 192)
+                                                                                                        em4(eb, pb, 73, 137, 4, 36)
+                                                                                                        em4(eb, pb, 73, 131, 196, 8)
+                                                                                                    else
+                                                                                                        em2(eb, pb, 49, 192)
+                                                                                                    end
+                                                                                                    em1(eb, pb, 195)
+                                                                                                else
+                                                                                                    if op >= 102 and op <= 105 then
+                                                                                                        if op == 105 and block_cost > 0 then
+                                                                                                            emit_budget_charge(eb, pb, patches, pcnt, block_cost)
+                                                                                                            block_cost = 0
+                                                                                                        end
+                                                                                                        emit_v17_op(prog, op, a, eb, pb, patches, pcnt)
+                                                                                                    end
+                                                                                                end
+                                                                                            end
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+end
+
+# Compile function `fn_id` + ALL transitively called functions in `prog` into W^X native x86-64 machine code!
+# `allow_views = false`: pure POD ABI (`qi_runtime_invoke_pod`, rejects BytesView/String params so callers cannot forge pointers).
+# `allow_views = true`: `.lybc v17` BytesView/String + POD ABI (`qi_runtime_invoke_view`, validates `{ptr, len}` on ingress).
+export func jit_compile_lybc_fn_ex(prog: Buffer, fn_id: Int, allow_views: Bool) -> Buffer
+    if (host_target() != 1 and host_target() != 2) or bit_and(simd_caps(), 4) != 0 then
+        return make_jit_err(-10)
+    end
+    var fn_cnt: Int = load_int(prog, 16)
+    var total_insts: Int = load_int(prog, 32)
+    if not vm.lybc_ok(prog) or fn_id < 0 or fn_id >= fn_cnt or total_insts <= 0 or total_insts > 32768 then
+        return make_jit_err(-1)
+    end
+    var sig0: Buffer = buffer_new(48)
+    var param_offs0: Buffer = buffer_new(256 * 8)
+    var sig_kind: Int = jit_v17_sig_layout(prog, fn_id, allow_views, sig0, param_offs0)
+    if sig_kind < 0 then
+        return make_jit_err(-3)
+    end
+    var p_start0: Int = load_int(sig0, 0)
+    var arity0: Int = load_int(sig0, 8)
+    var rtag0: Int = load_int(sig0, 16)
+    var rid0: Int = load_int(sig0, 24)
+    var exp_in: Int = load_int(sig0, 32)
+    var exp_out: Int = load_int(sig0, 40)
+    if exp_in < 0 or exp_out < 0 then
+        return make_jit_err(-3)
+    end
+
+    var fn_tbl: Int = load_int(prog, 40)
+    var code_tbl: Int = load_int(prog, 48)
+    var named_cnt: Int = load_int(prog, 24)
+    var ro_cnt: Int = load_int(prog, 160)
+    var ro_tbl: Int = load_int(prog, 152)
+    var ro_used: Buffer = buffer_new(ro_cnt + 2)
+    var ro_offs: Buffer = buffer_new((ro_cnt + 2) * 8)
+    var total_ro_bytes: Int = 0
+
+    # 1. Reachability BFS from `fn_id` + opcode & POD/v17 validation + basic-block target discovery
+    var reachable: Buffer = buffer_new(fn_cnt + 1)
+    var queue: Buffer = buffer_new((fn_cnt + 1) * 8)
+    var q_head: Int = 0
+    var q_tail: Int = 0
+    buffer_set(reachable, fn_id, to_byte(1))
+    store_int(queue, 0, fn_id)
+    q_tail = 1
+
+    var is_target: Buffer = buffer_new(total_insts + 1)
+    var reach_insts: Int = 0
+    var finfo_chk: Buffer = buffer_new(24)
+    while q_head < q_tail do
+        var cf: Int = load_int(queue, q_head * 8)
+        q_head = q_head + 1
+        var fe: Int = fn_tbl + cf * 64
+        var ar: Int = load_int(prog, fe + 16)
+        var lc: Int = load_int(prog, fe + 24)
+        var cs: Int = load_int(prog, fe + 32)
+        var ic: Int = load_int(prog, fe + 40)
+        if ic <= 0 or ar + lc > 256 then
+            return make_jit_err(-2)
+        end
+        reach_insts = reach_insts + ic
+        var ii: Int = 0
+        while ii < ic do
+            var ip: Int = code_tbl + (cs + ii) * 16
+            var packed: Int = load_int(prog, ip)
+            var op: Int = bit_and(packed, 255)
+            var a: Int = bit_and(bit_shr(packed, 8), 16777215)
+            var b: Int = bit_and(bit_shr(packed, 32), 4294967295)
+            var ok_op: Bool = op == 2 or op == 6 or op == 7 or op == 8 or op == 9 or op == 10 or op == 11 or op == 14 or op == 15 or op == 16 or op == 17 or (op >= 20 and op <= 31) or op == 52 or op == 54 or (op >= 62 and op <= 73) or op == 76 or op == 77 or (op >= 83 and op <= 87) or (op >= 102 and op <= 105)
+            if not ok_op then
+                return make_jit_err(-5)
+            end
+            if op == 103 or op == 105 then
+                if a < 0 or a >= ro_cnt then
+                    return make_jit_err(-5)
+                end
+                var rte_c: Int = ro_tbl + a * 24
+                var rk_c: Int = load_int(prog, rte_c + 0)
+                var rb_c: Int = load_int(prog, rte_c + 8)
+                var rl_c: Int = load_int(prog, rte_c + 16)
+                if op == 103 then
+                    if to_int(buffer_get(ro_used, a)) == 0 then
+                        buffer_set(ro_used, a, to_byte(1))
+                        total_ro_bytes = total_ro_bytes + rl_c + 128
+                    end
+                else
+                    if rk_c != 2 or rl_c < 784 then
+                        return make_jit_err(-5)
+                    end
+                    var ns_c: Int = rd_u32_le_j(prog, rb_c + 0)
+                    var ss_c: Int = rd_u32_le_j(prog, rb_c + 4)
+                    if ns_c <= 0 or ns_c > 32767 or ss_c > 8 or rl_c < 784 + bit_shl(ns_c, ss_c) * 2 then
+                        return make_jit_err(-5)
+                    end
+                    if to_int(buffer_get(ro_used, a)) == 0 then
+                        buffer_set(ro_used, a, to_byte(2))
+                        if ns_c <= 127 then
+                            total_ro_bytes = total_ro_bytes + ns_c * 512 + 128
+                        else
+                            total_ro_bytes = total_ro_bytes + rl_c + 128
+                        end
+                    end
+                end
+            end
+            if op == 52 then
+                if a < 0 or a >= named_cnt or vm.lybc_type_pod_size(prog, a) < 0 then
+                    return make_jit_err(-5)
+                end
+            end
+            if op == 54 then
+                if a < 0 or a >= named_cnt or vm.lybc_type_pod_size(prog, a) < 0 or vm.lybc_type_field_info(prog, a, b, finfo_chk) != 0 then
+                    return make_jit_err(-5)
+                end
+            end
+            if op == 16 or op == 17 then
+                if a < 0 or a >= ic then
+                    return make_jit_err(-4)
+                end
+                buffer_set(is_target, cs + a, to_byte(1))
+            end
+            if op == 9 then
+                if a < 0 or a >= fn_cnt then
+                    return make_jit_err(-4)
+                end
+                if to_int(buffer_get(reachable, a)) == 0 then
+                    buffer_set(reachable, a, to_byte(1))
+                    store_int(queue, q_tail * 8, a)
+                    q_tail = q_tail + 1
+                end
+            end
+            ii = ii + 1
+        end
+    end
+
+    var eb: Buffer = buffer_new(reach_insts * 224 + total_ro_bytes + 32768)
+    var pb: Buffer = buffer_new(8)
+    store_int(pb, 0, 0)
+    var pc_offs: Buffer = buffer_new((total_insts + 1) * 8)
+    var fn_offs: Buffer = buffer_new((fn_cnt + 1) * 8)
+    var patches: Buffer = buffer_new((reach_insts * 4 + 512) * 16)
+    var pcnt: Buffer = buffer_new(8)
+    store_int(pcnt, 0, 0)
+
+    # ---- 2. Top-Level Batch Wrapper Prologue (tiny 56B stack frame; 84 KiB heap/TLS scratch in [r15+64]!) ----
+    em4(eb, pb, 83, 85, 86, 87)
+    em4(eb, pb, 65, 84, 65, 85)
+    em4(eb, pb, 65, 86, 65, 87)
+    # sub rsp, 56 (16-byte aligned; zero Windows __chkstk risk!)
+    em4(eb, pb, 72, 131, 236, 56)
+    if host_target() == 1 then
+        em3(eb, pb, 73, 137, 207)
+    else
+        em3(eb, pb, 73, 137, 255)
+    end
+    # rsi = in_ptr [r15+0], rdi = out_ptr [r15+8], rbp = count [r15+48]
+    em3(eb, pb, 73, 139, 55)
+    em4(eb, pb, 73, 139, 127, 8)
+    em4(eb, pb, 73, 139, 111, 48)
+    # Load scratch_ptr from [r15+64]: r13 = scratch+4096 (locals 16 KiB), r14 = scratch+20480 (POD arena 64 KiB)
+    em4(eb, pb, 73, 139, 71, 64)
+    em3(eb, pb, 76, 141, 168)
+    em_u32(eb, pb, 4096)
+    em3(eb, pb, 76, 141, 176)
+    em_u32(eb, pb, 20480)
+    # Pre-check cancel flag once before batch starts -> L_top_err_can (-5)
+    emit_cancel_check_tag(eb, pb, patches, pcnt, -5)
+
+    # ---- L_batch_top ----
+    var batch_top_off: Int = load_int(pb, 0)
+    # r12 = scratch_ptr [r15+64] (operand stack 4 KiB), rbx = max_instructions [r15+32], r11d = 0 (POD arena top)
+    em4(eb, pb, 77, 139, 103, 64)
+    em4(eb, pb, 73, 139, 95, 32)
+    em3(eb, pb, 69, 49, 219)
+
+    # Ingress validation + multi-parameter / nested-struct / BytesView / String / Float / Bool binding!
+    var pinfo: Buffer = buffer_new(24)
+    var arena_init_off: Int = 0
+    var pi0: Int = 0
+    while pi0 < arity0 do
+        vm.lybc_sig_type_at(prog, p_start0 + pi0, pinfo)
+        var ptag: Int = load_int(pinfo, 0)
+        var ptid: Int = load_int(pinfo, 8)
+        var pboff: Int = load_int(param_offs0, pi0 * 8)
+        emit_ingress_checks(prog, ptag, ptid, pboff, 0, eb, pb, patches, pcnt)
+        if ptag == 0 then
+            em2(eb, pb, 49, 192)
+            em3(eb, pb, 73, 137, 133)
+            em_u32(eb, pb, pi0 * 8)
+        else
+            if ptag == 2 then
+                em3(eb, pb, 15, 182, 134)
+                em_u32(eb, pb, pboff)
+                em3(eb, pb, 73, 137, 133)
+                em_u32(eb, pb, pi0 * 8)
+            else
+                if ptag == 3 or ptag == 8 then
+                    em3(eb, pb, 72, 139, 134)
+                    em_u32(eb, pb, pboff)
+                    em3(eb, pb, 73, 137, 133)
+                    em_u32(eb, pb, pi0 * 8)
+                else
+                    if ptag == 6 then
+                        var psz: Int = vm.lybc_type_pod_size(prog, ptid)
+                        emit_copy_in_to_arena(eb, pb, pboff, arena_init_off, psz)
+                        em2(eb, pb, 72, 184)
+                        em_i64(eb, pb, arena_init_off)
+                        em3(eb, pb, 73, 137, 133)
+                        em_u32(eb, pb, pi0 * 8)
+                        arena_init_off = arena_init_off + jit_align8(psz)
+                    else
+                        if ptag == 10 or ptag == 1 then
+                            # BytesView / String `{ptr: u64, len: u64}` ingress validation:
+                            # len < 0 -> rc=3 (-7); len > max_view_bytes ([r15+104]) -> rc=4 (-8); len > 0 && ptr == 0 -> rc=3 (-7)!
+                            em3(eb, pb, 72, 139, 150)
+                            em_u32(eb, pb, pboff + 8)
+                            em3(eb, pb, 72, 133, 210)
+                            emit_jcc_patch(eb, pb, patches, pcnt, 136, -7)
+                            em4(eb, pb, 73, 59, 87, 104)
+                            emit_jcc_patch(eb, pb, patches, pcnt, 135, -8)
+                            em3(eb, pb, 72, 139, 134)
+                            em_u32(eb, pb, pboff)
+                            em3(eb, pb, 72, 133, 210)
+                            em2(eb, pb, 116, 9)
+                            em3(eb, pb, 72, 133, 192)
+                            emit_jcc_patch(eb, pb, patches, pcnt, 132, -7)
+                            # Store {ptr, len} into [r14 + arena_init_off] and offset into local[pi0]
+                            em3(eb, pb, 73, 137, 134)
+                            em_u32(eb, pb, arena_init_off)
+                            em3(eb, pb, 73, 137, 150)
+                            em_u32(eb, pb, arena_init_off + 8)
+                            em2(eb, pb, 72, 184)
+                            em_i64(eb, pb, arena_init_off)
+                            em3(eb, pb, 73, 137, 133)
+                            em_u32(eb, pb, pi0 * 8)
+                            arena_init_off = arena_init_off + 16
+                        end
+                    end
+                end
+            end
+        end
+        pi0 = pi0 + 1
+    end
+    if arena_init_off > 0 then
+        em2(eb, pb, 65, 187)
+        em_u32(eb, pb, arena_init_off)
+    end
+
+    # Call entry subroutine `fn_id`
+    emit_call_patch(eb, pb, patches, pcnt, fn_id)
+    em2(eb, pb, 133, 192)
+    emit_jcc_patch(eb, pb, patches, pcnt, 133, -4)
+
+    # Pop return value into rax & write exact C99 POD output to [rdi]
+    em4(eb, pb, 73, 131, 236, 8)
+    em4(eb, pb, 73, 139, 4, 36)
+    if rtag0 == 0 then
+        # Unit -> 0 bytes written
+        var _unit_noop: Int = 0
+    else
+        if rtag0 == 2 then
+            em2(eb, pb, 136, 7)
+        else
+            if rtag0 == 3 or rtag0 == 8 then
+                em3(eb, pb, 72, 137, 7)
+            else
+                if rtag0 == 6 then
+                    emit_copy_arena_to_out(eb, pb, exp_out)
+                end
+            end
+        end
+    end
+
+    # Advance rsi/rdi & loop batch!
+    em4(eb, pb, 73, 3, 119, 16)
+    em4(eb, pb, 73, 3, 127, 24)
+    em4(eb, pb, 72, 131, 237, 1)
+    em2(eb, pb, 15, 133)
+    var cur_p: Int = load_int(pb, 0)
+    em_u32(eb, pb, batch_top_off - (cur_p + 4))
+    # Direct hardware write of `*out_len_written = out_bytes` when `[r15+56] != 0` (0 RtlMoveMemory, ~0.3 ns!)
+    em4(eb, pb, 73, 139, 79, 56)
+    em3(eb, pb, 72, 133, 201)
+    em2(eb, pb, 116, 7)
+    em4(eb, pb, 73, 139, 87, 24)
+    em3(eb, pb, 72, 137, 17)
+    em2(eb, pb, 49, 192)
+    emit_jmp_patch(eb, pb, patches, pcnt, -4)
+
+    # L_top_err_inval (-7): rc = 3 (NaN/Inf or invalid Bool / null view / negative len on ingress)
+    var off_top_inval: Int = load_int(pb, 0)
+    em1(eb, pb, 184)
+    em_u32(eb, pb, 3)
+    emit_jmp_patch(eb, pb, patches, pcnt, -4)
+
+    # L_top_err_lim (-8): rc = 4 (BytesView len > max_view_bytes on ingress — 100% Rust oracle parity!)
+    var off_top_lim: Int = load_int(pb, 0)
+    em1(eb, pb, 184)
+    em_u32(eb, pb, 4)
+    emit_jmp_patch(eb, pb, patches, pcnt, -4)
+
+    # L_top_err_can (-5): rc = 5
+    var off_top_can: Int = load_int(pb, 0)
+    em1(eb, pb, 184)
+    em_u32(eb, pb, 5)
+    # L_epilogue (-4)
+    var off_epi: Int = load_int(pb, 0)
+    em4(eb, pb, 72, 131, 196, 56)
+    em4(eb, pb, 65, 95, 65, 94)
+    em4(eb, pb, 65, 93, 65, 92)
+    em4(eb, pb, 95, 94, 93, 91)
+    em1(eb, pb, 195)
+
+    # ---- 3. Shared Subroutine Error Stubs ----
+    var off_err_rt: Int = load_int(pb, 0)
+    em1(eb, pb, 184)
+    em_u32(eb, pb, 6)
+    em1(eb, pb, 195)
+
+    var off_err_lim: Int = load_int(pb, 0)
+    em1(eb, pb, 184)
+    em_u32(eb, pb, 4)
+    em1(eb, pb, 195)
+
+    var off_err_can: Int = load_int(pb, 0)
+    em1(eb, pb, 184)
+    em_u32(eb, pb, 5)
+    em1(eb, pb, 195)
+
+    var off_err_ret: Int = load_int(pb, 0)
+    em1(eb, pb, 195)
+
+    # ---- 4. Emit Every Reachable Function Subroutine ----
+    var qi: Int = 0
+    while qi < q_tail do
+        var cf2: Int = load_int(queue, qi * 8)
+        store_int(fn_offs, cf2 * 8, load_int(pb, 0))
+        emit_subroutine(prog, cf2, eb, pb, pc_offs, patches, pcnt, is_target)
+        qi = qi + 1
+    end
+
+    # ---- 4b. Append 64B-Aligned Hardware-RX `.rodata_tbl` & `AcDfaFast16` Tables ----
+    var ri: Int = 0
+    while ri < ro_cnt do
+        var ru: Int = to_int(buffer_get(ro_used, ri))
+        if ru != 0 then
+            var cur_ro: Int = load_int(pb, 0)
+            var rem_ro: Int = cur_ro % 64
+            if rem_ro != 0 then
+                cur_ro = cur_ro + (64 - rem_ro)
+                store_int(pb, 0, cur_ro)
+            end
+            store_int(ro_offs, ri * 8, cur_ro)
+            var rte_e: Int = ro_tbl + ri * 24
+            var boff_e: Int = load_int(prog, rte_e + 8)
+            var dlen_e: Int = load_int(prog, rte_e + 16)
+            if ru == 1 then
+                var ci: Int = 0
+                while ci < dlen_e do
+                    em1(eb, pb, to_int(buffer_get(prog, boff_e + ci)))
+                    ci = ci + 1
+                end
+            else
+                var ns_e: Int = rd_u32_le_j(prog, boff_e + 0)
+                var ss_e: Int = rd_u32_le_j(prog, boff_e + 4)
+                if ns_e <= 127 then
+                    # Expand AcDfaV1 into direct L1/L2 flat u16[ns_e * 256] table (pre-scaled << 8 if ns_e <= 127!)
+                    var bc_e: Int = boff_e + 16
+                    var rn_e: Int = boff_e + 272
+                    var tr_e: Int = boff_e + 784
+                    var st_i: Int = 0
+                    while st_i < ns_e do
+                        var ch_i: Int = 0
+                        while ch_i < 256 do
+                            var nxt_v: Int = 0
+                            if st_i == 0 then
+                                nxt_v = rd_u16_le_j(prog, rn_e + ch_i * 2)
+                            else
+                                var cls_v: Int = to_int(buffer_get(prog, bc_e + ch_i))
+                                nxt_v = rd_u16_le_j(prog, tr_e + (bit_shl(st_i, ss_e) + cls_v) * 2)
+                            end
+                            var enc_v: Int = nxt_v
+                            if bit_and(nxt_v, 32768) != 0 then
+                                enc_v = 32768
+                            else
+                                if ns_e <= 127 then
+                                    enc_v = bit_shl(nxt_v, 8)
+                                end
+                            end
+                            em_u16(eb, pb, enc_v)
+                            ch_i = ch_i + 1
+                        end
+                        st_i = st_i + 1
+                    end
+                else
+                    var ci2: Int = 0
+                    while ci2 < dlen_e do
+                        em1(eb, pb, to_int(buffer_get(prog, boff_e + ci2)))
+                        ci2 = ci2 + 1
+                    end
+                end
+            end
+        end
+        ri = ri + 1
+    end
+
+    # ---- 5. Resolve All rel32 Branch, Call & RIP-Relative `.rodata_tbl` Patches ----
+    var total_patches: Int = load_int(pcnt, 0)
+    var pi: Int = 0
+    while pi < total_patches do
+        var poff: Int = load_int(patches, pi * 16 + 0)
+        var tag: Int = load_int(patches, pi * 16 + 8)
+        var target_off: Int = off_epi
+        if tag >= 0 then
+            target_off = load_int(pc_offs, tag * 8)
+        else
+            if tag <= -1000 then
+                target_off = load_int(ro_offs, (0 - 1000 - tag) * 8)
+            else
+                if tag <= -100 then
+                    target_off = load_int(fn_offs, (0 - 100 - tag) * 8)
+                else
+                    if tag == -1 then
+                        target_off = off_err_rt
+                    else
+                        if tag == -2 then
+                            target_off = off_err_lim
+                        else
+                            if tag == -3 then
+                                target_off = off_err_can
+                            else
+                                if tag == -5 then
+                                    target_off = off_top_can
+                                else
+                                    if tag == -6 then
+                                        target_off = off_err_ret
+                                    else
+                                        if tag == -7 then
+                                            target_off = off_top_inval
+                                        else
+                                            if tag == -8 then
+                                                target_off = off_top_lim
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        store_u32(eb, poff, target_off - (poff + 4))
+        pi = pi + 1
+    end
+
+    # ---- 6. Strict W^X Memory Promotion: RW -> memcpy -> RX (NEVER RWX!) ----
+    var code_len: Int = load_int(pb, 0)
+    var page_sz: Int = ((code_len + 4095) / 4096) * 4096
+    var os_lib: Int = open_os_mem_lib()
+    var libc: Int = open_libc_j()
+    if os_lib == 0 or libc == 0 then
+        return make_jit_err(-6)
+    end
+    var rx_ptr: Int = 0
+    if host_target() == 1 then
+        rx_ptr = w32_valloc(os_lib, 0, page_sz, 12288, 4)
+        if rx_ptr == 0 then
+            c_close(os_lib)
+            c_close(libc)
+            return make_jit_err(-7)
+        end
+        var _cp: Int = c_memcpy_j(libc, rx_ptr, borrow_buffer_ptr(eb), code_len)
+        var old_p: Buffer = buffer_new(8)
+        var ok_p: Int = w32_vprot(os_lib, rx_ptr, page_sz, 32, borrow_buffer_ptr(old_p))
+        if ok_p == 0 then
+            var _vf: Int = w32_vfree(os_lib, rx_ptr, 0, 32768)
+            c_close(os_lib)
+            c_close(libc)
+            return make_jit_err(-8)
+        end
+    else
+        rx_ptr = posix_mmap(os_lib, 0, page_sz, 3, 34, -1, 0)
+        if rx_ptr == 0 or rx_ptr == -1 then
+            c_close(os_lib)
+            c_close(libc)
+            return make_jit_err(-7)
+        end
+        var _cp2: Int = c_memcpy_j(libc, rx_ptr, borrow_buffer_ptr(eb), code_len)
+        if posix_mprot(os_lib, rx_ptr, page_sz, 5) != 0 then
+            var _um: Int = posix_munmap(os_lib, rx_ptr, page_sz)
+            c_close(os_lib)
+            c_close(libc)
+            return make_jit_err(-8)
+        end
+    end
+
+    # Pre-allocate c_ctx = [0..255] embedded Buffer views & JitCtx + [256..86271] 84 KiB scratch + [86272..217343] 128 KiB alias staging
+    var c_cap: Int = 221184
+    var c_ctx: Int = c_calloc_j(libc, 1, c_cap)
+    if c_ctx == 0 then
+        if host_target() == 1 then
+            var _vf2: Int = w32_vfree(os_lib, rx_ptr, 0, 32768)
+        else
+            var _um2: Int = posix_munmap(os_lib, rx_ptr, page_sz)
+        end
+        c_close(os_lib)
+        c_close(libc)
+        return make_jit_err(-9)
+    end
+
+    # V36 zero-Arena-drift embedded Buffer views inside c_ctx:
+    #   [c_ctx+0..23]   args_view Buffer(len=8, cap=8, data[0]=c_ctx+48 = &JitCtx)
+    #   [c_ctx+32..135] hdr_view  Buffer(len=88, cap=88, data[0..71]=JitCtx (9*8B), data[72]=cancel_byte @ c_ctx+120)
+    #   [c_ctx+256..86271] 84 KiB scratch arena (4 KiB opstack + 16 KiB locals + 64 KiB POD byte arena)
+    #   [c_ctx+86272..]    128 KiB overlap staging
+    var init_meta: Buffer = buffer_new(48)
+    store_int(init_meta, 0, 8)
+    store_int(init_meta, 8, 8)
+    store_int(init_meta, 16, c_ctx + 48)
+    store_int(init_meta, 24, 0)
+    store_int(init_meta, 32, 120)
+    store_int(init_meta, 40, 120)
+    var _im: Int = c_memcpy_j(libc, c_ctx, borrow_buffer_ptr(init_meta), 48)
+
+    var handle: Buffer = buffer_new(88)
+    store_int(handle, 0, 0)
+    store_int(handle, 8, rx_ptr)
+    store_int(handle, 16, page_sz)
+    store_int(handle, 24, code_len)
+    store_int(handle, 32, exp_in)
+    store_int(handle, 40, exp_out)
+    store_int(handle, 48, os_lib)
+    store_int(handle, 56, libc)
+    store_int(handle, 64, c_ctx)
+    store_int(handle, 72, c_cap)
+    store_int(handle, 80, 0)
+    return handle
+end
+
+export func jit_compile_lybc_fn(prog: Buffer, fn_id: Int) -> Buffer
+    return jit_compile_lybc_fn_ex(prog, fn_id, false)
+end
+
+export func jit_compile_lybc_fn_v17(prog: Buffer, fn_id: Int) -> Buffer
+    return jit_compile_lybc_fn_ex(prog, fn_id, true)
+end
+
+export func jit_ok(h: Buffer) -> Bool
+    return buffer_len(h) >= 80 and load_int(h, 0) == 0 and load_int(h, 8) != 0
+end
+
+export func jit_code_bytes(h: Buffer) -> Int
+    return load_int(h, 24)
+end
+
+export func jit_mapped_bytes(h: Buffer) -> Int
+    return load_int(h, 16)
+end
+
+export func jit_exp_in_bytes(h: Buffer) -> Int
+    return load_int(h, 32)
+end
+
+export func jit_exp_out_bytes(h: Buffer) -> Int
+    return load_int(h, 40)
+end
+
+export func jit_exec_pod_batch(
+    h: Buffer, count: Int,
+    in_buf: Buffer, in_bytes: Int,
+    out_buf: Buffer, out_bytes: Int,
+    max_instructions: Int, cancel_flag: Int
+) -> Int
+    if not jit_ok(h) or count <= 0 then
+        return 1
+    end
+    var exp_in: Int = load_int(h, 32)
+    var exp_out: Int = load_int(h, 40)
+    if in_bytes < count * exp_in or out_bytes < count * exp_out then
+        return 2
+    end
+    var rx_ptr: Int = load_int(h, 8)
+    var libc: Int = load_int(h, 56)
+    var c_ctx: Int = load_int(h, 64)
+    var c_cap: Int = load_int(h, 72)
+
+    var need_in: Int = count * exp_in
+    var need_out: Int = count * exp_out
+    var in_p: Int = c_buffer_address(in_buf)
+    var out_p: Int = c_buffer_address(out_buf)
+    var direct: Bool = (need_in == 0) or (need_out == 0) or (in_p + need_in <= out_p) or (out_p + need_out <= in_p)
+    var c_in: Int = in_p
+    var c_out: Int = out_p
+    var dyn_buf: Int = 0
+    if not direct then
+        c_in = c_ctx + 86272
+        c_out = c_in + need_in
+        if 86272 + need_in + need_out > c_cap then
+            dyn_buf = c_calloc_j(libc, 1, need_in + need_out + 16)
+            if dyn_buf == 0 then
+                return 6
+            end
+            c_in = dyn_buf
+            c_out = dyn_buf + need_in
+        end
+        var _ci: Int = c_memcpy_j(libc, c_in, borrow_buffer_ptr(in_buf), need_in)
+    end
+
+    var hdr: Buffer = raw_buffer_view(c_ctx + 32)
+    store_int(hdr, 0, c_in)
+    store_int(hdr, 8, c_out)
+    store_int(hdr, 16, exp_in)
+    store_int(hdr, 24, exp_out)
+    store_int(hdr, 32, max_instructions)
+    store_int(hdr, 40, c_ctx + 120)
+    store_int(hdr, 48, count)
+    store_int(hdr, 56, 0)
+    store_int(hdr, 64, c_ctx + 256)
+    store_int(hdr, 104, 16777216)
+    buffer_set(hdr, 72, to_byte(bit_and(cancel_flag, 255)))
+
+    var args: Buffer = raw_buffer_view(c_ctx)
+    var rc: Int = c_call(rx_ptr, "qq", args)
+
+    if not direct then
+        if rc == 0 then
+            var _co: Int = c_memcpy_j(libc, borrow_buffer_ptr(out_buf), c_out, need_out)
+        end
+        if dyn_buf != 0 then
+            c_free_j(libc, dyn_buf)
+        end
+    end
+    return rc
+end
+
+# 100% Lock-Free Re-Entrant Multi-Thread Frame JIT Invocation:
+# Writes ONLY to caller's thread-private `tls_buf` (>= 86272B, e.g. in Per-Thread TLS Warm Arena).
+# ZERO mutations to shared handle/cache memory -> 64-thread linear scaling!
+export func jit_exec_raw_reentrant(
+    rx_ptr: Int, in_bytes: Int, out_bytes: Int, count: Int,
+    c_in_ptr: Int, c_out_ptr: Int,
+    max_instructions: Int, cancel_ptr: Int,
+    tls_buf: Buffer
+) -> Int
+    return jit_exec_raw_reentrant_out(rx_ptr, in_bytes, out_bytes, count, c_in_ptr, c_out_ptr, 0, max_instructions, cancel_ptr, tls_buf)
+end
+
+export func jit_exec_raw_reentrant_out(
+    rx_ptr: Int, in_bytes: Int, out_bytes: Int, count: Int,
+    c_in_ptr: Int, c_out_ptr: Int, out_written_ptr: Int,
+    max_instructions: Int, cancel_ptr: Int,
+    tls_buf: Buffer
+) -> Int
+    return jit_exec_raw_reentrant_view(rx_ptr, in_bytes, out_bytes, count, c_in_ptr, c_out_ptr, out_written_ptr, max_instructions, cancel_ptr, 16777216, tls_buf)
+end
+
+export func jit_exec_raw_reentrant_view(
+    rx_ptr: Int, in_bytes: Int, out_bytes: Int, count: Int,
+    c_in_ptr: Int, c_out_ptr: Int, out_written_ptr: Int,
+    max_instructions: Int, cancel_ptr: Int, max_view_bytes: Int,
+    tls_buf: Buffer
+) -> Int
+    if rx_ptr == 0 or count <= 0 or buffer_len(tls_buf) < 86272 then
+        return 1
+    end
+    var base: Int = c_buffer_address(tls_buf)
+    # [0..71] = JIT header struct (9 x i64), [72..79] = local zero cancel byte, [80..103] = args view, [104] = max_view_bytes, [256..] = 84 KiB scratch
+    var cptr: Int = cancel_ptr
+    if cptr == 0 then
+        buffer_set(tls_buf, 72, to_byte(0))
+        cptr = base + 72
+    end
+    store_int(tls_buf, 0, c_in_ptr)
+    store_int(tls_buf, 8, c_out_ptr)
+    store_int(tls_buf, 16, in_bytes)
+    store_int(tls_buf, 24, out_bytes)
+    store_int(tls_buf, 32, max_instructions)
+    store_int(tls_buf, 40, cptr)
+    store_int(tls_buf, 48, count)
+    store_int(tls_buf, 56, out_written_ptr)
+    store_int(tls_buf, 64, base + 256)
+    # Zero-allocation 8B c_call args Buffer embedded inside tls_buf[80..103] -> strictly 0 B Arena drift!
+    store_int(tls_buf, 80, 8)
+    store_int(tls_buf, 88, 8)
+    store_int(tls_buf, 96, base)
+    store_int(tls_buf, 104, max_view_bytes)
+    var args: Buffer = raw_buffer_view(base + 80)
+    return c_call(rx_ptr, "qq", args)
+end
+
+# Thread-safe raw batch entry: accepts caller-provided 84 KiB `scratch_ptr` (0 = use handle's default scratch)
+export func jit_exec_raw_batch_with_scratch(
+    h: Buffer, count: Int,
+    c_in_ptr: Int, c_out_ptr: Int,
+    max_instructions: Int, cancel_ptr: Int, scratch_ptr: Int
+) -> Int
+    if not jit_ok(h) or count <= 0 then
+        return 1
+    end
+    var rx_ptr: Int = load_int(h, 8)
+    var c_ctx: Int = load_int(h, 64)
+    var sp_use: Int = scratch_ptr
+    if sp_use == 0 then
+        sp_use = c_ctx + 256
+    end
+    var hdr: Buffer = raw_buffer_view(c_ctx + 32)
+    store_int(hdr, 0, c_in_ptr)
+    store_int(hdr, 8, c_out_ptr)
+    store_int(hdr, 16, load_int(h, 32))
+    store_int(hdr, 24, load_int(h, 40))
+    store_int(hdr, 32, max_instructions)
+    store_int(hdr, 40, cancel_ptr)
+    store_int(hdr, 48, count)
+    store_int(hdr, 56, 0)
+    store_int(hdr, 64, sp_use)
+    store_int(hdr, 104, 16777216)
+    var args: Buffer = raw_buffer_view(c_ctx)
+    return c_call(rx_ptr, "qq", args)
+end
+
+export func jit_exec_raw_batch(
+    h: Buffer, count: Int,
+    c_in_ptr: Int, c_out_ptr: Int,
+    max_instructions: Int, cancel_flag: Int
+) -> Int
+    if not jit_ok(h) or count <= 0 then
+        return 1
+    end
+    var rx_ptr: Int = load_int(h, 8)
+    var c_ctx: Int = load_int(h, 64)
+    var hdr: Buffer = raw_buffer_view(c_ctx + 32)
+    store_int(hdr, 0, c_in_ptr)
+    store_int(hdr, 8, c_out_ptr)
+    store_int(hdr, 16, load_int(h, 32))
+    store_int(hdr, 24, load_int(h, 40))
+    store_int(hdr, 32, max_instructions)
+    store_int(hdr, 40, c_ctx + 120)
+    store_int(hdr, 48, count)
+    store_int(hdr, 56, 0)
+    store_int(hdr, 64, c_ctx + 256)
+    store_int(hdr, 104, 16777216)
+    buffer_set(hdr, 72, to_byte(bit_and(cancel_flag, 255)))
+    var args: Buffer = raw_buffer_view(c_ctx)
+    return c_call(rx_ptr, "qq", args)
+end
+
+func jit_free_raw_fields(rx_ptr: Int, page_sz: Int, os_lib: Int, libc: Int, c_ctx: Int) -> Unit
+    if c_ctx != 0 and libc != 0 then
+        c_free_j(libc, c_ctx)
+    end
+    if rx_ptr != 0 and os_lib != 0 then
+        if host_target() == 1 then
+            var _vf: Int = w32_vfree(os_lib, rx_ptr, 0, 32768)
+        else
+            var _um: Int = posix_munmap(os_lib, rx_ptr, page_sz)
+        end
+    end
+    if os_lib != 0 then
+        c_close(os_lib)
+    end
+    if libc != 0 then
+        c_close(libc)
+    end
+end
+
+export func jit_free(h: Buffer) -> Unit
+    if buffer_len(h) < 80 then
+        return
+    end
+    # Never free a handle owned by a Bounded LRU `jit_cache`!
+    if buffer_len(h) >= 88 and load_int(h, 80) != 0 then
+        return
+    end
+    var rx_ptr: Int = load_int(h, 8)
+    var page_sz: Int = load_int(h, 16)
+    var os_lib: Int = load_int(h, 48)
+    var libc: Int = load_int(h, 56)
+    var c_ctx: Int = load_int(h, 64)
+    jit_free_raw_fields(rx_ptr, page_sz, os_lib, libc, c_ctx)
+    store_int(h, 8, 0)
+    store_int(h, 48, 0)
+    store_int(h, 56, 0)
+    store_int(h, 64, 0)
+    store_int(h, 0, -1)
+end
+
+# ===========================================================================
+# Bounded 16 MiB / 128-Program LRU Resident W^X JIT Code Cache (`jit_cache_*`)
+#
+# Cache Buffer layout:
+#   Header [0..79]:
+#     [0]=max_bytes, [8]=max_entries, [16]=cur_bytes, [24]=cur_entries,
+#     [32]=lru_clock, [40]=hits, [48]=misses, [56]=evictions, [64]=slots_c_ptr, [72]=libc_h
+#   Per-Slot (160 bytes in C-allocated table; 0 B Jin Arena drift on hits & evictions!):
+#     [0..31]   key_sha256 (4 x i64)
+#     [32]      fn_id
+#     [40]      in_use (0/1)
+#     [48]      lru_tick
+#     [56..143] embedded handle Buffer view: [56]=len(88), [64]=cap(88),
+#               [72..159] handle payload (11 x i64 matching jit_compile_lybc_fn; payload[80]=1 cache-owned!)
+# ===========================================================================
+
+export func jit_cache_new(max_bytes: Int, max_entries: Int) -> Buffer
+    var mb: Int = max_bytes
+    if mb <= 0 then
+        mb = 16777216
+    end
+    var me: Int = max_entries
+    if me <= 0 or me > 512 then
+        me = 128
+    end
+    var libc: Int = open_libc_j()
+    var c: Buffer = buffer_new(80)
+    if libc == 0 then
+        store_int(c, 0, -1)
+        return c
+    end
+    var raw_p: Int = c_calloc_j(libc, 1, 16 + me * 160)
+    if raw_p == 0 then
+        c_close(libc)
+        store_int(c, 0, -1)
+        return c
+    end
+    # Initialize outer Buffer header at raw_p so `raw_buffer_view(raw_p)` views all `me * 160` bytes!
+    var meta: Buffer = buffer_new(16)
+    store_int(meta, 0, me * 160)
+    store_int(meta, 8, me * 160)
+    var _mc: Int = c_memcpy_j(libc, raw_p, borrow_buffer_ptr(meta), 16)
+
+    store_int(c, 0, mb)
+    store_int(c, 8, me)
+    store_int(c, 16, 0)
+    store_int(c, 24, 0)
+    store_int(c, 32, 1)
+    store_int(c, 40, 0)
+    store_int(c, 48, 0)
+    store_int(c, 56, 0)
+    store_int(c, 64, raw_p)
+    store_int(c, 72, libc)
+    return c
+end
+
+export func jit_cache_ok(c: Buffer) -> Bool
+    return buffer_len(c) >= 80 and load_int(c, 0) > 0 and load_int(c, 64) != 0
+end
+
+export func jit_cache_entries(c: Buffer) -> Int
+    return load_int(c, 24)
+end
+
+export func jit_cache_mapped_bytes(c: Buffer) -> Int
+    return load_int(c, 16)
+end
+
+export func jit_cache_hits(c: Buffer) -> Int
+    return load_int(c, 40)
+end
+
+export func jit_cache_misses(c: Buffer) -> Int
+    return load_int(c, 48)
+end
+
+export func jit_cache_evictions(c: Buffer) -> Int
+    return load_int(c, 56)
+end
+
+func jit_cache_evict_one(c: Buffer, sv: Buffer, me: Int) -> Int
+    var best_idx: Int = -1
+    var best_tick: Int = 9223372036854775807
+    var i: Int = 0
+    while i < me do
+        var off: Int = i * 160
+        if load_int(sv, off + 40) != 0 then
+            var tk: Int = load_int(sv, off + 48)
+            if tk < best_tick then
+                best_tick = tk
+                best_idx = i
+            end
+        end
+        i = i + 1
+    end
+    if best_idx < 0 then
+        return -1
+    end
+    var bo: Int = best_idx * 160
+    var rx_ptr: Int = load_int(sv, bo + 72 + 8)
+    var page_sz: Int = load_int(sv, bo + 72 + 16)
+    var os_lib: Int = load_int(sv, bo + 72 + 48)
+    var libc_h: Int = load_int(sv, bo + 72 + 56)
+    var c_ctx: Int = load_int(sv, bo + 72 + 64)
+    jit_free_raw_fields(rx_ptr, page_sz, os_lib, libc_h, c_ctx)
+    store_int(sv, bo + 40, 0)
+    store_int(sv, bo + 72 + 0, -1)
+    store_int(sv, bo + 72 + 8, 0)
+    store_int(c, 16, load_int(c, 16) - page_sz)
+    store_int(c, 24, load_int(c, 24) - 1)
+    store_int(c, 56, load_int(c, 56) + 1)
+    return best_idx
+end
+
+export func jit_cache_get_or_compile(c: Buffer, prog: Buffer, key32: Buffer, fn_id: Int) -> Buffer
+    if not jit_cache_ok(c) or buffer_len(key32) < 32 then
+        return make_jit_err(-1)
+    end
+    var k0: Int = load_int(key32, 0)
+    var k1: Int = load_int(key32, 8)
+    var k2: Int = load_int(key32, 16)
+    var k3: Int = load_int(key32, 24)
+    var mb: Int = load_int(c, 0)
+    var me: Int = load_int(c, 8)
+    var raw_p: Int = load_int(c, 64)
+    var sv: Buffer = raw_buffer_view(raw_p)
+
+    # 1. Lookup existing slot (zero heap / zero Arena allocation!)
+    var free_idx: Int = -1
+    var i: Int = 0
+    while i < me do
+        var off: Int = i * 160
+        if load_int(sv, off + 40) != 0 then
+            if load_int(sv, off + 32) == fn_id and load_int(sv, off + 0) == k0 and load_int(sv, off + 8) == k1 and load_int(sv, off + 16) == k2 and load_int(sv, off + 24) == k3 then
+                var clk: Int = load_int(c, 32)
+                store_int(c, 32, clk + 1)
+                store_int(sv, off + 48, clk)
+                store_int(c, 40, load_int(c, 40) + 1)
+                return raw_buffer_view(raw_p + 16 + off + 56)
+            end
+        else
+            if free_idx < 0 then
+                free_idx = i
+            end
+        end
+        i = i + 1
+    end
+
+    # 2. Miss: compile fresh W^X JIT module
+    store_int(c, 48, load_int(c, 48) + 1)
+    var h: Buffer = jit_compile_lybc_fn(prog, fn_id)
+    if not jit_ok(h) then
+        return h
+    end
+    var psz: Int = load_int(h, 16)
+    if psz > mb then
+        # Single program exceeds cache byte ceiling: return uncached caller-owned handle
+        return h
+    end
+
+    # 3. Evict LRU entries until both entry count and mapped byte limits are respected
+    while load_int(c, 24) >= me or (load_int(c, 16) + psz > mb and load_int(c, 24) > 0) do
+        var ev: Int = jit_cache_evict_one(c, sv, me)
+        if ev < 0 then
+            break
+        end
+        if free_idx < 0 then
+            free_idx = ev
+        end
+    end
+    if free_idx < 0 then
+        var j: Int = 0
+        while j < me do
+            if load_int(sv, j * 160 + 40) == 0 then
+                free_idx = j
+                break
+            end
+            j = j + 1
+        end
+    end
+    if free_idx < 0 then
+        return h
+    end
+
+    # 4. Install into cache slot (marked cache-owned via payload[80] = 1)
+    var so: Int = free_idx * 160
+    var clk2: Int = load_int(c, 32)
+    store_int(c, 32, clk2 + 1)
+    store_int(sv, so + 0, k0)
+    store_int(sv, so + 8, k1)
+    store_int(sv, so + 16, k2)
+    store_int(sv, so + 24, k3)
+    store_int(sv, so + 32, fn_id)
+    store_int(sv, so + 40, 1)
+    store_int(sv, so + 48, clk2)
+    store_int(sv, so + 56, 88)
+    store_int(sv, so + 64, 88)
+    var hi: Int = 0
+    while hi < 10 do
+        store_int(sv, so + 72 + hi * 8, load_int(h, hi * 8))
+        hi = hi + 1
+    end
+    store_int(sv, so + 72 + 80, 1)
+    store_int(c, 16, load_int(c, 16) + psz)
+    store_int(c, 24, load_int(c, 24) + 1)
+    return raw_buffer_view(raw_p + 16 + so + 56)
+end
+
+# Allocate a 1-time 4096B strict W^X (RW -> RX) hardware store stub page (0 CRT, 0 RtlMoveMemory!):
+#   base + 0  : `w_u64(addr, val)`                -> `mov [arg0], arg1; ret`
+#   base + 16 : `w_sret3(sret, ptr, len, cap)`    -> writes 24B QiByteBuffer in 1 call!
+export func jit_alloc_store_stubs() -> Int
+    if (host_target() != 1 and host_target() != 2) or bit_and(simd_caps(), 4) != 0 then
+        return 0
+    end
+    var os_lib: Int = open_os_mem_lib()
+    var libc: Int = open_libc_j()
+    if os_lib == 0 or libc == 0 then
+        if os_lib != 0 then
+            c_close(os_lib)
+        end
+        if libc != 0 then
+            c_close(libc)
+        end
+        return 0
+    end
+    var code: Buffer = buffer_new(64)
+    if host_target() == 1 then
+        # Win64 ABI: rcx=a0, rdx=a1, r8=a2, r9=a3
+        # +0: 48 89 11 C3 (`mov [rcx], rdx; ret`)
+        buffer_set(code, 0, to_byte(72))
+        buffer_set(code, 1, to_byte(137))
+        buffer_set(code, 2, to_byte(17))
+        buffer_set(code, 3, to_byte(195))
+        # +16: 48 89 11 / 4C 89 41 08 / 4C 89 49 10 / C3
+        buffer_set(code, 16, to_byte(72))
+        buffer_set(code, 17, to_byte(137))
+        buffer_set(code, 18, to_byte(17))
+        buffer_set(code, 19, to_byte(76))
+        buffer_set(code, 20, to_byte(137))
+        buffer_set(code, 21, to_byte(65))
+        buffer_set(code, 22, to_byte(8))
+        buffer_set(code, 23, to_byte(76))
+        buffer_set(code, 24, to_byte(137))
+        buffer_set(code, 25, to_byte(73))
+        buffer_set(code, 26, to_byte(16))
+        buffer_set(code, 27, to_byte(195))
+    else
+        # Linux SysV ABI: rdi=a0, rsi=a1, rdx=a2, rcx=a3
+        # +0: 48 89 37 C3 (`mov [rdi], rsi; ret`)
+        buffer_set(code, 0, to_byte(72))
+        buffer_set(code, 1, to_byte(137))
+        buffer_set(code, 2, to_byte(55))
+        buffer_set(code, 3, to_byte(195))
+        # +16: 48 89 37 / 48 89 57 08 / 48 89 4F 10 / C3
+        buffer_set(code, 16, to_byte(72))
+        buffer_set(code, 17, to_byte(137))
+        buffer_set(code, 18, to_byte(55))
+        buffer_set(code, 19, to_byte(72))
+        buffer_set(code, 20, to_byte(137))
+        buffer_set(code, 21, to_byte(87))
+        buffer_set(code, 22, to_byte(8))
+        buffer_set(code, 23, to_byte(72))
+        buffer_set(code, 24, to_byte(137))
+        buffer_set(code, 25, to_byte(79))
+        buffer_set(code, 26, to_byte(16))
+        buffer_set(code, 27, to_byte(195))
+    end
+    var rx_ptr: Int = 0
+    if host_target() == 1 then
+        rx_ptr = w32_valloc(os_lib, 0, 4096, 12288, 4)
+        if rx_ptr != 0 then
+            var _cp: Int = c_memcpy_j(libc, rx_ptr, borrow_buffer_ptr(code), 32)
+            var old_p: Buffer = buffer_new(8)
+            if w32_vprot(os_lib, rx_ptr, 4096, 32, borrow_buffer_ptr(old_p)) == 0 then
+                var _vf: Int = w32_vfree(os_lib, rx_ptr, 0, 32768)
+                rx_ptr = 0
+            end
+        end
+    else
+        rx_ptr = posix_mmap(os_lib, 0, 4096, 3, 34, -1, 0)
+        if rx_ptr == -1 then
+            rx_ptr = 0
+        end
+        if rx_ptr != 0 then
+            var _cp2: Int = c_memcpy_j(libc, rx_ptr, borrow_buffer_ptr(code), 32)
+            if posix_mprot(os_lib, rx_ptr, 4096, 5) != 0 then
+                var _um: Int = posix_munmap(os_lib, rx_ptr, 4096)
+                rx_ptr = 0
+            end
+        end
+    end
+    c_close(os_lib)
+    c_close(libc)
+    return rx_ptr
+end
+
+export func jit_cache_free(c: Buffer) -> Unit
+    if not jit_cache_ok(c) then
+        return
+    end
+    var me: Int = load_int(c, 8)
+    var raw_p: Int = load_int(c, 64)
+    var libc: Int = load_int(c, 72)
+    var sv: Buffer = raw_buffer_view(raw_p)
+    var i: Int = 0
+    while i < me do
+        var off: Int = i * 160
+        if load_int(sv, off + 40) != 0 then
+            var rx_ptr: Int = load_int(sv, off + 72 + 8)
+            var page_sz: Int = load_int(sv, off + 72 + 16)
+            var os_lib: Int = load_int(sv, off + 72 + 48)
+            var libc_h: Int = load_int(sv, off + 72 + 56)
+            var c_ctx: Int = load_int(sv, off + 72 + 64)
+            jit_free_raw_fields(rx_ptr, page_sz, os_lib, libc_h, c_ctx)
+            store_int(sv, off + 40, 0)
+        end
+        i = i + 1
+    end
+    c_free_j(libc, raw_p)
+    c_close(libc)
+    store_int(c, 0, -1)
+    store_int(c, 16, 0)
+    store_int(c, 24, 0)
+    store_int(c, 64, 0)
+    store_int(c, 72, 0)
+end

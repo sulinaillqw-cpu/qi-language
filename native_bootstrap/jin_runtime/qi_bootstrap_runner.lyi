@@ -1,0 +1,264 @@
+module qi_bootstrap_runner version 1
+
+# Fast 0%-Rust Pure-Jin Bootstrap Compiler Driver (runs qic*.lybc at 100+ MIPS on qi_vm_kernel_fast.lyi!)
+# Usage:
+#   qi_bootstrap_runner compile <qic.lybc> <src.qi> <out.lybc> [target_ver] [enable_dce]
+#   qi_bootstrap_runner run <prog.lybc> [fn_name]
+#   qi_bootstrap_runner fmt <qic.lybc> <src.qi> <lang_mode:0|1|2>
+#   qi_bootstrap_runner bindgen <qic.lybc> <src.qi> <stdlib_prefix>
+
+import vm from "qi_vm_kernel_fast.lyi"
+import hp from "std/jin_qi_vm_heap.lyi"
+import fm from "std/file_mmap.lyi"
+
+func out_s(s: Bytes) -> Unit
+    var _w: Int = write_stdout(s)
+end
+func out_i(v: Int) -> Unit
+    var _w: Int = write_stdout(int_bytes(v))
+end
+func out_ln(s: Bytes) -> Unit
+    out_s(s)
+    out_s("\n")
+end
+
+func str_eq(a: Bytes, b: Bytes) -> Bool
+    var n: Int = byte_count(a)
+    if n != byte_count(b) then
+        return false
+    end
+    var i: Int = 0
+    while i < n do
+        if byte_at(a, i) != byte_at(b, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func parse_int_arg(s: Bytes, def_v: Int) -> Int
+    var n: Int = byte_count(s)
+    if n <= 0 then
+        return def_v
+    end
+    var acc: Int = 0
+    var i: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(s, i))
+        if c < 48 or c > 57 then
+            return def_v
+        end
+        acc = acc * 10 + (c - 48)
+        i = i + 1
+    end
+    return acc
+end
+
+func hex_nib(c: Int) -> Int
+    if c >= 48 and c <= 57 then
+        return c - 48
+    end
+    if c >= 97 and c <= 102 then
+        return c - 87
+    end
+    if c >= 65 and c <= 70 then
+        return c - 55
+    end
+    return -1
+end
+
+func read_file_full(path: Bytes, out_len: Buffer) -> Buffer
+    var cap: Int = 8388608
+    var buf: Buffer = buffer_new(cap)
+    var n: Int = read_file(path, buf)
+    store_int(out_len, 0, n)
+    return buf
+end
+
+func get_arg(idx: Int) -> Bytes
+    var buf: Buffer = buffer_new(4096)
+    var n: Int = arg(idx, buf)
+    if n < 0 then
+        return ""
+    end
+    return buffer_bytes(buf, 0, n)
+end
+
+func main() -> Int
+    var ac: Int = argc()
+    if ac < 2 then
+        out_ln("Usage: qi_bootstrap_runner compile <qic.lybc> <src.qi> <out.lybc> [ver] [dce] | run <prog.lybc> [fn]")
+        return 2
+    end
+    var cmd: Bytes = get_arg(0)
+    var cbox: Buffer = buffer_new(8)
+    buffer_set(cbox, 0, to_byte(0))
+
+    if str_eq(cmd, "run") then
+        var ppath: Bytes = get_arg(1)
+        var fn_name: Bytes = "main"
+        if ac >= 3 then
+            fn_name = get_arg(2)
+        end
+        var lb: Buffer = buffer_new(8)
+        var raw: Buffer = read_file_full(ppath, lb)
+        var n: Int = load_int(lb, 0)
+        if n <= 0 then
+            out_ln("ERR: cannot read artifact")
+            return 1
+        end
+        var prog: Buffer = vm.lybc_load_bytes(raw, n)
+        if not vm.lybc_ok(prog) then
+            out_s("ERR: lybc_load_bytes code=")
+            out_i(load_int(prog, 0))
+            out_ln("")
+            return 2
+        end
+        var fid: Int = vm.lybc_find_function(prog, fn_name)
+        if fid < 0 then
+            out_ln("ERR: function not found")
+            return 3
+        end
+        var ws: Buffer = vm.vm_full_new_scaled(16777216, 16)
+        var t0: Int = monotonic_ns()
+        var rc: Int = vm.lybc_exec_noarg_full(prog, ws, fid, 200000000, 0, cbox)
+        var dt_us: Int = (monotonic_ns() - t0) / 1000
+        var slen: Int = hp.vm_full_stdout_len(ws)
+        if slen > 0 then
+            var sbuf: Buffer = buffer_new(slen + 16)
+            var _sc: Int = hp.vm_full_stdout_copy(ws, sbuf, 0)
+            out_s(buffer_bytes(sbuf, 0, slen))
+        end
+        if rc != 0 then
+            out_s("ERR_VM rc=")
+            out_i(rc)
+            out_s(" insts=")
+            out_i(load_int(ws, 8))
+            out_ln("")
+            return 10 + rc
+        end
+        return 0
+    end
+
+    if str_eq(cmd, "compile") or str_eq(cmd, "fmt") or str_eq(cmd, "bindgen") then
+        if ac < 4 then
+            out_ln("ERR: missing args")
+            return 2
+        end
+        var qic_path: Bytes = get_arg(1)
+        var src_path: Bytes = get_arg(2)
+        var out_path: Bytes = get_arg(3)
+
+        var lb1: Buffer = buffer_new(8)
+        var raw_qic: Buffer = read_file_full(qic_path, lb1)
+        var nq: Int = load_int(lb1, 0)
+        if nq <= 0 then
+            out_ln("ERR: cannot read qic.lybc")
+            return 1
+        end
+        var prog_qic: Buffer = vm.lybc_load_bytes(raw_qic, nq)
+        if not vm.lybc_ok(prog_qic) then
+            out_s("ERR: invalid qic.lybc code=")
+            out_i(load_int(prog_qic, 0))
+            out_ln("")
+            return 2
+        end
+        var lb2: Buffer = buffer_new(8)
+        var src_buf: Buffer = read_file_full(src_path, lb2)
+        var ns: Int = load_int(lb2, 0)
+        if ns <= 0 then
+            out_ln("ERR: cannot read source .qi")
+            return 3
+        end
+        var entry_name: Bytes = "compile_qi_to_lybc_hex"
+        if str_eq(cmd, "fmt") then
+            entry_name = "format_qi_entry"
+        end
+        if str_eq(cmd, "bindgen") then
+            entry_name = "bindgen_jin_entry"
+        end
+        var fid: Int = vm.lybc_find_function(prog_qic, entry_name)
+        if fid < 0 then
+            out_s("ERR: entry not found: ")
+            out_ln(entry_name)
+            return 4
+        end
+        var ws: Buffer = vm.vm_full_new_scaled(134217728, 128)
+        var t0: Int = monotonic_ns()
+        var rc: Int = vm.lybc_exec_str_view(prog_qic, ws, fid, src_buf, 0, ns, 2000000000, 0, cbox)
+        var dt_ms: Int = (monotonic_ns() - t0) / 1000000
+        if rc != 0 then
+            out_s("ERR_QIC_VM rc=")
+            out_i(rc)
+            out_s(" insts=")
+            out_i(load_int(ws, 8))
+            out_s(" lists=")
+            out_i(load_int(ws, 128))
+            out_s(" strs=")
+            out_i(load_int(ws, 64))
+            out_s(" objs=")
+            out_i(load_int(ws, 96))
+            out_s(" elapsed_ms=")
+            out_i(dt_ms)
+            out_ln("")
+            return 20 + rc
+        end
+        var ret_sid: Int = hp.vm_full_ret_val(ws)
+        var rlen: Int = hp.str_len_bytes(ws, ret_sid)
+        var rbuf: Buffer = buffer_new(rlen + 16)
+        var _cp: Int = hp.str_copy_to_buf(ws, prog_qic, src_buf, ret_sid, rbuf, 0)
+        if str_eq(cmd, "fmt") or str_eq(cmd, "bindgen") then
+            var wr_t: Int = fm.write_file_overwrite(out_path, buffer_bytes(rbuf, 0, rlen))
+            if wr_t != 0 then
+                out_ln("ERR: write output failed")
+                return 6
+            end
+            out_s("OK_TOOL bytes=")
+            out_i(rlen)
+            out_s(" ms=")
+            out_i(dt_ms)
+            out_ln("")
+            return 0
+        end
+        # Check "OK:" prefix
+        if rlen < 3 or to_int(buffer_get(rbuf, 0)) != 79 or to_int(buffer_get(rbuf, 1)) != 75 or to_int(buffer_get(rbuf, 2)) != 58 then
+            var show_n: Int = rlen
+            if show_n > 512 then
+                show_n = 512
+            end
+            out_ln(buffer_bytes(rbuf, 0, show_n))
+            return 5
+        end
+        var hex_len: Int = rlen - 3
+        var bin_len: Int = hex_len / 2
+        var bin_buf: Buffer = buffer_new(bin_len + 16)
+        var bi: Int = 0
+        while bi < bin_len do
+            var hi: Int = hex_nib(to_int(buffer_get(rbuf, 3 + bi * 2)))
+            var lo: Int = hex_nib(to_int(buffer_get(rbuf, 3 + bi * 2 + 1)))
+            if hi < 0 or lo < 0 then
+                out_ln("ERR: invalid hex in qic output")
+                return 6
+            end
+            buffer_set(bin_buf, bi, to_byte(bit_or(bit_shl(hi, 4), lo)))
+            bi = bi + 1
+        end
+        var wr: Int = fm.write_file_overwrite(out_path, buffer_bytes(bin_buf, 0, bin_len))
+        if wr != 0 then
+            out_ln("ERR: failed to write output .lybc")
+            return 7
+        end
+        out_s("OK_COMPILE bytes=")
+        out_i(bin_len)
+        out_s(" insts=")
+        out_i(load_int(ws, 8))
+        out_s(" ms=")
+        out_i(dt_ms)
+        out_ln("")
+        return 0
+    end
+
+    out_ln("ERR: unknown subcommand")
+    return 2
+end

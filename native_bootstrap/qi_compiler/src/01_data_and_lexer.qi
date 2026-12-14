@@ -1,0 +1,864 @@
+// =============================================================================
+// 01_data_and_lexer.qi — Qi v2.0 Native Zero-Rust Compiler: Core Types,
+// Full UTF-8 Bilingual (Chinese + English) Lexer, Formatter & Bindgen
+// =============================================================================
+// Strictly written in Qi-SelfCore so qic_v2 compiles ITSELF to a byte-for-byte
+// fixpoint (`SHA-256(C2) == SHA-256(C3)`) with 0% Rust!
+
+struct Tok {
+    k: Int
+    s: String
+    v: Int
+    ln: Int
+}
+
+struct Ins {
+    op: Int
+    a0: Int
+    a1: Int
+    s0: String
+}
+
+struct LexOut {
+    ok: Bool
+    err: String
+    toks: List<Tok>
+}
+
+struct ExtTables {
+    st_kind: List<Int>
+    st_req_size: List<Int>
+    var_names: List<String>
+    var_pstart: List<Int>
+    var_pcnt: List<Int>
+    vpay_types: List<Int>
+    const_names: List<String>
+    const_types: List<Int>
+    const_ints: List<Int>
+    const_strs: List<String>
+    pending_req_size: Int
+}
+
+struct V2Tables {
+    // `.lybc v17` Section 5 `.rodata_tbl` entries (kind: 1=U32, 2=AcDfaV1; hex payload)
+    ro_kinds: List<Int>
+    ro_hex: List<String>
+    ro_byte_lens: List<Int>
+    // Target artifact version (17 default, 16 compat) & DCE toggle (1=on, 0=off)
+    target_ver: Int
+    enable_dce: Int
+    // Function visibility (`1 = pub` / keep in DCE, `0 = priv`)
+    fn_pub: List<Int>
+    // Function schema types (kind=3 in Section 2, for closures & indirect calls!)
+    // Indexed by named_id (same space as st_names; st_kind == 3 -> ftype!)
+    ft_pstart: List<Int>
+    ft_pcnt: List<Int>
+    ft_ret: List<Int>
+    ft_ptypes: List<Int>
+    // Loop stack for `break` / `continue` patching inside nested loops
+    loop_depth: Int
+    brk_pcs: List<Int>
+    brk_depths: List<Int>
+    cnt_pcs: List<Int>
+    cnt_depths: List<Int>
+    // Pending closure lifted functions (appended & compiled after main scan)
+    lam_cnt: Int
+    // Inherent / interface method map: (recv_ty_id, method_name) -> fn_name
+    meth_recv: List<Int>
+    meth_names: List<String>
+    meth_fns: List<String>
+    // Auto-generated structural equality helpers cache
+    eq_tys: List<Int>
+    eq_fns: List<Int>
+    // Fixed array struct metadata: sid -> elem_ty, arr_len
+    arr_sids: List<Int>
+    arr_elem_tys: List<Int>
+    arr_lens: List<Int>
+    // Optional expected type hint (for empty `[]` / `None` / `Ok` / `Err`)
+    hint_ty: Int
+}
+
+struct ConstEval {
+    ok: Bool
+    err: String
+    pos: Int
+    ty: Int
+    iv: Int
+    sv: String
+}
+
+struct Comp {
+    ok: Bool
+    err: String
+    src_len: Int
+    toks: List<Tok>
+    pos: Int
+    tok_cnt: Int
+
+    st_names: List<String>
+    st_fstart: List<Int>
+    st_fcnt: List<Int>
+    fld_names: List<String>
+    fld_types: List<Int>
+
+    list_elems: List<Int>
+
+    fn_names: List<String>
+    fn_pstart: List<Int>
+    fn_pcnt: List<Int>
+    fn_ret: List<Int>
+    fn_lstart: List<Int>
+    fn_lcnt: List<Int>
+    fn_istart: List<Int>
+    fn_icnt: List<Int>
+    fn_body_pos: List<Int>
+
+    par_names: List<String>
+    par_types: List<Int>
+    all_loc_types: List<Int>
+
+    cur_fn: Int
+    cur_pstart: Int
+    cur_pcnt: Int
+    cur_ret: Int
+    cur_loc_names: List<String>
+    cur_loc_types: List<Int>
+    cur_ins_start: Int
+
+    ins: List<Ins>
+    last_ty: Int
+    ext: ExtTables
+    v2: V2Tables
+}
+
+// =============================================================================
+// TOKEN KINDS
+// =============================================================================
+// 1=IDENT, 2=INT, 3=STRING, 4=fun, 5=struct, 6=let, 7=if, 8=else, 9=while,
+// 10=return, 11=true, 12=false, 13=List, 14=pub, 15=priv, 16=const, 17=enum, 18=match
+// 20=( 21=) 22={ 23=} 24=[ 25=] 26=, 27=: 28=. 29=->
+// 30== 31=== 32=!= 33=< 34=<= 35=> 36=>= 37=+ 38=- 39=* 40=/ 41=%
+// 42=& 43=| 44=^ 45=<< 46=>> 47=&& 48=|| 49=! 50=@ 51=:: 52==> 53=~ 54=FLOAT
+// 55=.. 56=..= 57=? 58=;
+// 60=module 61=import 62=as 63=for 64=in 65=break 66=continue 67=impl 68=interface
+// 69=policy 70=table 71=when 72=default 74=Map
+// 80=+= 81=-= 82=*= 83=/= 84=%= 85=&= 86=|= 87=^= 88=<<= 89=>>=
+// 99=EOF
+
+fun is_cjk_punct(ch: Int) -> Bool {
+    // Fullwidth punctuation & CJK brackets/quotes are NOT identifier chars
+    return ch == 0xFF0C || ch == 0xFF08 || ch == 0xFF09 || ch == 0xFF5B || ch == 0xFF5D ||
+        ch == 0xFF1A || ch == 0xFF1B || ch == 0x3010 || ch == 0x3011 || ch == 0x3002 ||
+        ch == 0x3001 || ch == 0x201C || ch == 0x201D || ch == 0x2018 || ch == 0x2019 ||
+        ch == 0x300A || ch == 0x300B || ch == 0xFF01 || ch == 0xFF1F || ch == 0x2014 ||
+        ch == 0x2192 || ch == 0x21D2 || ch == 0x3000
+}
+
+fun is_alpha(ch: Int) -> Bool {
+    if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 {
+        return true
+    }
+    // Native UTF-8 Chinese / Unicode identifier support (CJK Unified + Ext + Latin Ext)!
+    if ch >= 128 && !is_cjk_punct(ch) {
+        return true
+    }
+    return false
+}
+
+fun is_digit(ch: Int) -> Bool {
+    return ch >= 48 && ch <= 57
+}
+
+fun hex_val(ch: Int) -> Int {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    return -1
+}
+
+fun is_alnum(ch: Int) -> Bool {
+    return is_alpha(ch) || is_digit(ch)
+}
+
+// Native Bilingual Keyword Table: English & Chinese map to IDENTICAL Token IDs -> 0% overhead!
+fun keyword_kind(w: String) -> Int {
+    if string_length(w) == 0 { return 1 }
+    if string_char_at(w, 0) < 128 {
+        if w == "fun" { return 4 }
+        if w == "struct" { return 5 }
+        if w == "let" { return 6 }
+        if w == "if" { return 7 }
+        if w == "else" { return 8 }
+        if w == "while" { return 9 }
+        if w == "return" { return 10 }
+        if w == "true" { return 11 }
+        if w == "false" { return 12 }
+        if w == "List" { return 13 }
+        if w == "pub" { return 14 }
+        if w == "priv" { return 15 }
+        if w == "const" { return 16 }
+        if w == "enum" { return 17 }
+        if w == "match" { return 18 }
+        if w == "module" { return 60 }
+        if w == "import" { return 61 }
+        if w == "as" { return 62 }
+        if w == "for" { return 63 }
+        if w == "in" { return 64 }
+        if w == "break" { return 65 }
+        if w == "continue" { return 66 }
+        if w == "impl" { return 67 }
+        if w == "interface" { return 68 }
+        return 1
+    }
+    if w == (string_from_char(20989) + string_from_char(25968)) { return 4 }
+    if w == (string_from_char(32467) + string_from_char(26500) + string_from_char(20307)) { return 5 }
+    if w == (string_from_char(21464) + string_from_char(37327)) { return 6 }
+    if w == (string_from_char(22914) + string_from_char(26524)) { return 7 }
+    if w == (string_from_char(21542) + string_from_char(21017)) { return 8 }
+    if w == (string_from_char(24490) + string_from_char(29615)) { return 9 }
+    if w == (string_from_char(36820) + string_from_char(22238)) { return 10 }
+    if w == string_from_char(30495) { return 11 }
+    if w == string_from_char(20551) { return 12 }
+    if w == (string_from_char(21015) + string_from_char(34920)) { return 13 }
+    if w == (string_from_char(20844) + string_from_char(24320)) { return 14 }
+    if w == (string_from_char(31169) + string_from_char(26377)) { return 15 }
+    if w == (string_from_char(24120) + string_from_char(37327)) { return 16 }
+    if w == (string_from_char(26522) + string_from_char(20030)) { return 17 }
+    if w == (string_from_char(21305) + string_from_char(37197)) { return 18 }
+    if w == (string_from_char(27169) + string_from_char(22359)) { return 60 }
+    if w == (string_from_char(23548) + string_from_char(20837)) { return 61 }
+    if w == (string_from_char(20316) + string_from_char(20026)) { return 62 }
+    if w == (string_from_char(23545) + string_from_char(20110)) { return 63 }
+    if w == string_from_char(22312) { return 64 }
+    if w == (string_from_char(36339) + string_from_char(20986)) { return 65 }
+    if w == (string_from_char(32487) + string_from_char(32493)) { return 66 }
+    if w == (string_from_char(23454) + string_from_char(29616)) { return 67 }
+    if w == (string_from_char(25509) + string_from_char(21475)) { return 68 }
+    if w == string_from_char(19988) { return 47 }
+    if w == string_from_char(25110) { return 48 }
+    if w == string_from_char(38750) { return 49 }
+    return 1
+}
+
+// Canonicalize Chinese primitive type & builtin names directly to standard Qi names
+// so Chinese and English sources compile to BYTE-FOR-BYTE IDENTICAL `.lybc v17`!
+fun canon_zh_ident(w: String) -> String {
+    if string_length(w) == 0 || string_char_at(w, 0) < 128 { return w }
+    if w == (string_from_char(25972) + string_from_char(25968)) { return "Int" }
+    if w == (string_from_char(28014) + string_from_char(28857)) { return "Float" }
+    if w == (string_from_char(24067) + string_from_char(23572)) { return "Bool" }
+    if w == (string_from_char(25991) + string_from_char(26412)) { return "String" }
+    if w == (string_from_char(23383) + string_from_char(33410) + string_from_char(35270) + string_from_char(22270)) { return "BytesView" }
+    if w == string_from_char(31354) { return "Unit" }
+    if w == (string_from_char(23383) + string_from_char(20856)) { return "Map" }
+    if w == (string_from_char(31574) + string_from_char(30053)) { return "policy" }
+    if w == string_from_char(34920) { return "table" }
+    if w == string_from_char(24403) { return "when" }
+    if w == (string_from_char(40664) + string_from_char(35748)) { return "default" }
+    if w == (string_from_char(20027) + string_from_char(20989) + string_from_char(25968)) { return "main" }
+    if w == (string_from_char(26029) + string_from_char(35328)) { return "assert" }
+    if w == (string_from_char(25171) + string_from_char(21360) + string_from_char(34892)) { return "println" }
+    if w == (string_from_char(25171) + string_from_char(21360)) { return "print" }
+    if w == (string_from_char(24067) + string_from_char(23616)) { return "layout" }
+    if w == (string_from_char(22823) + string_from_char(23567)) { return "size" }
+    return w
+}
+
+// Helper: append tokens of a sub-expression inside `f"..."` interpolation
+fun append_toks(dst_in: List<Tok>, src: List<Tok>) -> List<Tok> {
+    let d = dst_in
+    let n = list_length(src)
+    let i = 0
+    while i < n {
+        if src[i].k != 99 {
+            d = list_append(d, src[i])
+        }
+        i = i + 1
+    }
+    return d
+}
+
+fun lex_source(src: String) -> LexOut {
+    let n = string_length(src)
+    let toks = List<Tok>()
+    let i = 0
+    let line = 1
+    let ok = true
+    let err = ""
+
+    while i < n && ok {
+        let ch = string_char_at(src, i)
+        if ch == 32 || ch == 9 || ch == 13 || ch == 0x3000 || ch == 0xFEFF {
+            i = i + 1
+        } else if ch == 10 {
+            line = line + 1
+            i = i + 1
+        } else if ch == 47 && i + 1 < n && string_char_at(src, i + 1) == 47 {
+            i = i + 2
+            while i < n && string_char_at(src, i) != 10 {
+                i = i + 1
+            }
+        } else if ch == 47 && i + 1 < n && string_char_at(src, i + 1) == 42 {
+            // Block comment `/* ... */`
+            i = i + 2
+            let closed = false
+            while i + 1 < n && !closed {
+                if string_char_at(src, i) == 10 { line = line + 1 }
+                if string_char_at(src, i) == 42 && string_char_at(src, i + 1) == 47 {
+                    i = i + 2
+                    closed = true
+                } else {
+                    i = i + 1
+                }
+            }
+            if !closed {
+                ok = false
+                err = "unterminated block comment"
+            }
+        } else if ch == 114 && i + 1 < n && (string_char_at(src, i + 1) == 34 || string_char_at(src, i + 1) == 35) {
+            // Raw string: `r"..."` or `r#"..."#` (up to N `#`s)
+            let j = i + 1
+            let hashes = 0
+            while j < n && string_char_at(src, j) == 35 {
+                hashes = hashes + 1
+                j = j + 1
+            }
+            if j < n && string_char_at(src, j) == 34 {
+                j = j + 1
+                let start_s = j
+                let closed = false
+                while j < n && !closed {
+                    let rc = string_char_at(src, j)
+                    if rc == 10 { line = line + 1 }
+                    if rc == 34 {
+                        let hk = 0
+                        let match_h = true
+                        while hk < hashes && match_h {
+                            if j + 1 + hk >= n || string_char_at(src, j + 1 + hk) != 35 {
+                                match_h = false
+                            } else {
+                                hk = hk + 1
+                            }
+                        }
+                        if match_h {
+                            let val_s = string_slice_chars(src, start_s, j)
+                            toks = list_append(toks, Tok(k: 3, s: val_s, v: 0, ln: line))
+                            i = j + 1 + hashes
+                            closed = true
+                        } else {
+                            j = j + 1
+                        }
+                    } else {
+                        j = j + 1
+                    }
+                }
+                if !closed {
+                    ok = false
+                    err = "unterminated raw string"
+                }
+            } else {
+                // Identifier starting with `r`
+                let start_id = i
+                i = i + 1
+                while i < n && is_alnum(string_char_at(src, i)) { i = i + 1 }
+                let word_r = canon_zh_ident(string_slice_chars(src, start_id, i))
+                toks = list_append(toks, Tok(k: keyword_kind(word_r), s: word_r, v: 0, ln: line))
+            }
+        } else if ch == 102 && i + 1 < n && string_char_at(src, i + 1) == 34 {
+            // Format string `f"hello {expr}!"` -> desugared directly to `("hello " + __fmt(expr) + "!")`
+            i = i + 2
+            toks = list_append(toks, Tok(k: 20, s: "(", v: 0, ln: line))
+            let parts = 0
+            let seg = ""
+            let closed_f = false
+            while i < n && ok && !closed_f {
+                let fc = string_char_at(src, i)
+                if fc == 34 {
+                    if parts == 0 || string_length(seg) > 0 {
+                        if parts > 0 { toks = list_append(toks, Tok(k: 37, s: "+", v: 0, ln: line)) }
+                        toks = list_append(toks, Tok(k: 3, s: seg, v: 0, ln: line))
+                        parts = parts + 1
+                    }
+                    i = i + 1
+                    closed_f = true
+                } else if fc == 92 && i + 1 < n {
+                    let esc = string_char_at(src, i + 1)
+                    if esc == 110 { seg = seg + string_from_char(10) }
+                    else if esc == 114 { seg = seg + string_from_char(13) }
+                    else if esc == 116 { seg = seg + string_from_char(9) }
+                    else if esc == 34 { seg = seg + string_from_char(34) }
+                    else if esc == 92 { seg = seg + string_from_char(92) }
+                    else { seg = seg + string_from_char(esc) }
+                    i = i + 2
+                } else if fc == 123 && i + 1 < n && string_char_at(src, i + 1) == 123 {
+                    seg = seg + "{"
+                    i = i + 2
+                } else if fc == 125 && i + 1 < n && string_char_at(src, i + 1) == 125 {
+                    seg = seg + "}"
+                    i = i + 2
+                } else if fc == 123 {
+                    if string_length(seg) > 0 {
+                        if parts > 0 { toks = list_append(toks, Tok(k: 37, s: "+", v: 0, ln: line)) }
+                        toks = list_append(toks, Tok(k: 3, s: seg, v: 0, ln: line))
+                        parts = parts + 1
+                        seg = ""
+                    }
+                    i = i + 1
+                    let es = i
+                    let depth = 1
+                    let in_q = false
+                    while i < n && depth > 0 {
+                        let ec = string_char_at(src, i)
+                        if ec == 34 { in_q = !in_q }
+                        else if !in_q && ec == 123 { depth = depth + 1 }
+                        else if !in_q && ec == 125 { depth = depth - 1 }
+                        if depth > 0 { i = i + 1 }
+                    }
+                    if depth != 0 {
+                        ok = false
+                        err = "unterminated f-string interpolation"
+                    } else {
+                        let expr_s = string_slice_chars(src, es, i)
+                        i = i + 1
+                        let sub_lx = lex_source(expr_s)
+                        if !sub_lx.ok {
+                            ok = false
+                            err = sub_lx.err
+                        } else {
+                            if parts > 0 { toks = list_append(toks, Tok(k: 37, s: "+", v: 0, ln: line)) }
+                            toks = list_append(toks, Tok(k: 1, s: "__fmt", v: 0, ln: line))
+                            toks = list_append(toks, Tok(k: 20, s: "(", v: 0, ln: line))
+                            toks = append_toks(toks, sub_lx.toks)
+                            toks = list_append(toks, Tok(k: 21, s: ")", v: 0, ln: line))
+                            parts = parts + 1
+                        }
+                    }
+                } else {
+                    seg = seg + string_from_char(fc)
+                    i = i + 1
+                }
+            }
+            if !closed_f && ok {
+                ok = false
+                err = "unterminated f-string"
+            }
+            toks = list_append(toks, Tok(k: 21, s: ")", v: 0, ln: line))
+        } else if is_alpha(ch) {
+            let start = i
+            i = i + 1
+            while i < n && is_alnum(string_char_at(src, i)) {
+                i = i + 1
+            }
+            let raw_word = string_slice_chars(src, start, i)
+            if raw_word == (string_from_char(31574) + string_from_char(30053) + string_from_char(34920)) {
+                // Single Chinese compound keyword `策略表` expands directly to contextual `policy table`!
+                toks = list_append(toks, Tok(k: 1, s: "policy", v: 0, ln: line))
+                toks = list_append(toks, Tok(k: 1, s: "table", v: 0, ln: line))
+            } else {
+                let word = canon_zh_ident(raw_word)
+                let k = keyword_kind(word)
+                toks = list_append(toks, Tok(k: k, s: word, v: 0, ln: line))
+            }
+        } else if is_digit(ch) {
+            let nxt_n = if i + 1 < n { string_char_at(src, i + 1) } else { 0 }
+            if ch == 48 && (nxt_n == 120 || nxt_n == 88) {
+                i = i + 2
+                let val = 0
+                let scanning = true
+                while i < n && scanning {
+                    let hc = string_char_at(src, i)
+                    if hc == 95 { i = i + 1 }
+                    else {
+                        let hv = hex_val(hc)
+                        if hv >= 0 {
+                            val = val * 16 + hv
+                            i = i + 1
+                        }
+                        else { scanning = false }
+                    }
+                }
+                toks = list_append(toks, Tok(k: 2, s: "", v: val, ln: line))
+            } else if ch == 48 && (nxt_n == 98 || nxt_n == 66) {
+                i = i + 2
+                let val = 0
+                let scanning = true
+                while i < n && scanning {
+                    let bc = string_char_at(src, i)
+                    if bc == 95 { i = i + 1 }
+                    else if bc == 48 || bc == 49 {
+                        val = val * 2 + (bc - 48)
+                        i = i + 1
+                    }
+                    else { scanning = false }
+                }
+                toks = list_append(toks, Tok(k: 2, s: "", v: val, ln: line))
+            } else if ch == 48 && (nxt_n == 111 || nxt_n == 79) {
+                i = i + 2
+                let val = 0
+                let scanning = true
+                while i < n && scanning {
+                    let oc = string_char_at(src, i)
+                    if oc == 95 { i = i + 1 }
+                    else if oc >= 48 && oc <= 55 {
+                        val = val * 8 + (oc - 48)
+                        i = i + 1
+                    }
+                    else { scanning = false }
+                }
+                toks = list_append(toks, Tok(k: 2, s: "", v: val, ln: line))
+            } else {
+                let val = 0
+                let scanning_i = true
+                while i < n && scanning_i {
+                    let dc = string_char_at(src, i)
+                    if is_digit(dc) {
+                        val = val * 10 + (dc - 48)
+                        i = i + 1
+                    }
+                    else if dc == 95 { i = i + 1 }
+                    else { scanning_i = false }
+                }
+                if (i + 1 < n && string_char_at(src, i) == 46 && is_digit(string_char_at(src, i + 1))) ||
+                    (i < n && (string_char_at(src, i) == 101 || string_char_at(src, i) == 69)) {
+                    let frac_digits = 0
+                    let sig_digits = 0
+                    let tmp_v = val
+                    while tmp_v > 0 {
+                        sig_digits = sig_digits + 1
+                        tmp_v = tmp_v / 10
+                    }
+                    if i + 1 < n && string_char_at(src, i) == 46 && is_digit(string_char_at(src, i + 1)) {
+                        i = i + 1
+                        let scanning_f = true
+                        while i < n && scanning_f {
+                            let fc2 = string_char_at(src, i)
+                            if is_digit(fc2) {
+                                let dv = fc2 - 48
+                                if sig_digits == 0 && dv == 0 {
+                                    frac_digits = frac_digits + 1
+                                } else if sig_digits < 17 {
+                                    val = val * 10 + dv
+                                    sig_digits = sig_digits + 1
+                                    frac_digits = frac_digits + 1
+                                }
+                                i = i + 1
+                            } else if fc2 == 95 { i = i + 1 }
+                            else { scanning_f = false }
+                        }
+                    }
+                    if i < n && (string_char_at(src, i) == 101 || string_char_at(src, i) == 69) {
+                        i = i + 1
+                        let neg_e = false
+                        if i < n && string_char_at(src, i) == 45 {
+                            neg_e = true
+                            i = i + 1
+                        } else if i < n && string_char_at(src, i) == 43 {
+                            i = i + 1
+                        }
+                        let exp_v = 0
+                        while i < n && is_digit(string_char_at(src, i)) {
+                            exp_v = exp_v * 10 + (string_char_at(src, i) - 48)
+                            i = i + 1
+                        }
+                        if neg_e { frac_digits = frac_digits + exp_v }
+                        else { frac_digits = frac_digits - exp_v }
+                    }
+                    // Encode signed frac_digits as string: "0"*n for div 10^n, "+" + "0"*n for mul 10^n
+                    let fz = ""
+                    if frac_digits < 0 {
+                        fz = "+"
+                        let fi_p = 0
+                        let fneg = -frac_digits
+                        while fi_p < fneg {
+                            fz = fz + "0"
+                            fi_p = fi_p + 1
+                        }
+                    } else {
+                        let fi = 0
+                        while fi < frac_digits {
+                            fz = fz + "0"
+                            fi = fi + 1
+                        }
+                    }
+                    toks = list_append(toks, Tok(k: 54, s: fz, v: val, ln: line))
+                } else {
+                    toks = list_append(toks, Tok(k: 2, s: "", v: val, ln: line))
+                }
+            }
+        } else if ch == 34 {
+            i = i + 1
+            let s = ""
+            let done_s = false
+            while i < n && ok && !done_s {
+                let c2 = string_char_at(src, i)
+                if c2 == 34 {
+                    i = i + 1
+                    done_s = true
+                } else if c2 == 92 {
+                    if i + 1 >= n {
+                        ok = false
+                        err = "unterminated string escape"
+                    }
+                    else {
+                        let esc = string_char_at(src, i + 1)
+                        if esc == 110 {
+                            s = s + string_from_char(10)
+                            i = i + 2
+                        }
+                        else if esc == 114 {
+                            s = s + string_from_char(13)
+                            i = i + 2
+                        }
+                        else if esc == 116 {
+                            s = s + string_from_char(9)
+                            i = i + 2
+                        }
+                        else if esc == 48 {
+                            s = s + string_from_char(0)
+                            i = i + 2
+                        }
+                        else if esc == 34 {
+                            s = s + string_from_char(34)
+                            i = i + 2
+                        }
+                        else if esc == 92 {
+                            s = s + string_from_char(92)
+                            i = i + 2
+                        }
+                        else if esc == 120 && i + 3 < n {
+                            let h1 = hex_val(string_char_at(src, i + 2))
+                            let h2 = hex_val(string_char_at(src, i + 3))
+                            if h1 >= 0 && h2 >= 0 {
+                                s = s + string_from_char(h1 * 16 + h2)
+                                i = i + 4
+                            } else {
+                                s = s + string_from_char(esc)
+                                i = i + 2
+                            }
+                        } else {
+                            s = s + string_from_char(esc)
+                            i = i + 2
+                        }
+                    }
+                } else {
+                    s = s + string_from_char(c2)
+                    i = i + 1
+                }
+            }
+            if !done_s && ok {
+                ok = false
+                err = "unterminated string literal"
+            }
+            toks = list_append(toks, Tok(k: 3, s: s, v: 0, ln: line))
+        } else {
+            let nxt = if i + 1 < n { string_char_at(src, i + 1) } else { 0 }
+            let nxt2 = if i + 2 < n { string_char_at(src, i + 2) } else { 0 }
+            if ch == 60 && nxt == 60 && nxt2 == 61 {
+                toks = list_append(toks, Tok(k: 88, s: "<<=", v: 0, ln: line))
+                i = i + 3
+            }
+            else if ch == 62 && nxt == 62 && nxt2 == 61 {
+                toks = list_append(toks, Tok(k: 89, s: ">>=", v: 0, ln: line))
+                i = i + 3
+            }
+            else if ch == 46 && nxt == 46 && nxt2 == 61 {
+                toks = list_append(toks, Tok(k: 56, s: "..=", v: 0, ln: line))
+                i = i + 3
+            }
+            else if ch == 46 && nxt == 46 {
+                toks = list_append(toks, Tok(k: 55, s: "..", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 45 && nxt == 62 {
+                toks = list_append(toks, Tok(k: 29, s: "->", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 61 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 31, s: "==", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 61 && nxt == 62 {
+                toks = list_append(toks, Tok(k: 52, s: "=>", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 58 && nxt == 58 {
+                toks = list_append(toks, Tok(k: 51, s: "::", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 33 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 32, s: "!=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 60 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 34, s: "<=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 62 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 36, s: ">=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 60 && nxt == 60 {
+                toks = list_append(toks, Tok(k: 45, s: "<<", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 62 && nxt == 62 {
+                toks = list_append(toks, Tok(k: 46, s: ">>", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 38 && nxt == 38 {
+                toks = list_append(toks, Tok(k: 47, s: "&&", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 124 && nxt == 124 {
+                toks = list_append(toks, Tok(k: 48, s: "||", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 43 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 80, s: "+=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 45 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 81, s: "-=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 42 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 82, s: "*=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 47 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 83, s: "/=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 37 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 84, s: "%=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 38 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 85, s: "&=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 124 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 86, s: "|=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 94 && nxt == 61 {
+                toks = list_append(toks, Tok(k: 87, s: "^=", v: 0, ln: line))
+                i = i + 2
+            }
+            else if ch == 40 || ch == 0xFF08 {
+                toks = list_append(toks, Tok(k: 20, s: "(", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 41 || ch == 0xFF09 {
+                toks = list_append(toks, Tok(k: 21, s: ")", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 123 || ch == 0xFF5B {
+                toks = list_append(toks, Tok(k: 22, s: "{", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 125 || ch == 0xFF5D {
+                toks = list_append(toks, Tok(k: 23, s: "}", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 91 || ch == 0x3010 {
+                toks = list_append(toks, Tok(k: 24, s: "[", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 93 || ch == 0x3011 {
+                toks = list_append(toks, Tok(k: 25, s: "]", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 44 || ch == 0xFF0C {
+                toks = list_append(toks, Tok(k: 26, s: ",", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 58 || ch == 0xFF1A {
+                toks = list_append(toks, Tok(k: 27, s: ":", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 59 || ch == 0xFF1B {
+                toks = list_append(toks, Tok(k: 58, s: ";", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 46 {
+                toks = list_append(toks, Tok(k: 28, s: ".", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 61 {
+                toks = list_append(toks, Tok(k: 30, s: "=", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 60 {
+                toks = list_append(toks, Tok(k: 33, s: "<", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 62 {
+                toks = list_append(toks, Tok(k: 35, s: ">", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 43 {
+                toks = list_append(toks, Tok(k: 37, s: "+", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 45 {
+                toks = list_append(toks, Tok(k: 38, s: "-", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 42 {
+                toks = list_append(toks, Tok(k: 39, s: "*", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 47 {
+                toks = list_append(toks, Tok(k: 40, s: "/", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 37 {
+                toks = list_append(toks, Tok(k: 41, s: "%", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 38 {
+                toks = list_append(toks, Tok(k: 42, s: "&", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 124 {
+                toks = list_append(toks, Tok(k: 43, s: "|", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 94 {
+                toks = list_append(toks, Tok(k: 44, s: "^", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 33 || ch == 0xFF01 {
+                toks = list_append(toks, Tok(k: 49, s: "!", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 64 {
+                toks = list_append(toks, Tok(k: 50, s: "@", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 126 {
+                toks = list_append(toks, Tok(k: 53, s: "~", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 63 || ch == 0xFF1F {
+                toks = list_append(toks, Tok(k: 57, s: "?", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 0x2192 {
+                toks = list_append(toks, Tok(k: 29, s: "->", v: 0, ln: line))
+                i = i + 1
+            }
+            else if ch == 0x21D2 {
+                toks = list_append(toks, Tok(k: 52, s: "=>", v: 0, ln: line))
+                i = i + 1
+            }
+            else {
+                ok = false
+                err = "unexpected char " + int_to_string(ch) + " at line " + int_to_string(line)
+            }
+        }
+    }
+    toks = list_append(toks, Tok(k: 99, s: "", v: 0, ln: line))
+    return LexOut(ok: ok, err: err, toks: toks)
+}

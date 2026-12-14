@@ -1,0 +1,1767 @@
+module qi_ed25519 version 1
+
+# 100% Pure-Jin, Zero-Rust, Zero-OpenSSL RFC 8032 Ed25519 Signature Verifier
+# (FIPS 180-4 SHA-512 in overflow-free 32-bit halfwords + TweetNaCl GF(2^255-19)
+#  16x16-bit limbs + canonical S < L check matching Rust `ring`).
+
+func fill_sha512_k(k: Buffer) -> Unit
+    store_int(k, 0, 1116352408)
+    store_int(k, 8, 3609767458)
+    store_int(k, 16, 1899447441)
+    store_int(k, 24, 602891725)
+    store_int(k, 32, 3049323471)
+    store_int(k, 40, 3964484399)
+    store_int(k, 48, 3921009573)
+    store_int(k, 56, 2173295548)
+    store_int(k, 64, 961987163)
+    store_int(k, 72, 4081628472)
+    store_int(k, 80, 1508970993)
+    store_int(k, 88, 3053834265)
+    store_int(k, 96, 2453635748)
+    store_int(k, 104, 2937671579)
+    store_int(k, 112, 2870763221)
+    store_int(k, 120, 3664609560)
+    store_int(k, 128, 3624381080)
+    store_int(k, 136, 2734883394)
+    store_int(k, 144, 310598401)
+    store_int(k, 152, 1164996542)
+    store_int(k, 160, 607225278)
+    store_int(k, 168, 1323610764)
+    store_int(k, 176, 1426881987)
+    store_int(k, 184, 3590304994)
+    store_int(k, 192, 1925078388)
+    store_int(k, 200, 4068182383)
+    store_int(k, 208, 2162078206)
+    store_int(k, 216, 991336113)
+    store_int(k, 224, 2614888103)
+    store_int(k, 232, 633803317)
+    store_int(k, 240, 3248222580)
+    store_int(k, 248, 3479774868)
+    store_int(k, 256, 3835390401)
+    store_int(k, 264, 2666613458)
+    store_int(k, 272, 4022224774)
+    store_int(k, 280, 944711139)
+    store_int(k, 288, 264347078)
+    store_int(k, 296, 2341262773)
+    store_int(k, 304, 604807628)
+    store_int(k, 312, 2007800933)
+    store_int(k, 320, 770255983)
+    store_int(k, 328, 1495990901)
+    store_int(k, 336, 1249150122)
+    store_int(k, 344, 1856431235)
+    store_int(k, 352, 1555081692)
+    store_int(k, 360, 3175218132)
+    store_int(k, 368, 1996064986)
+    store_int(k, 376, 2198950837)
+    store_int(k, 384, 2554220882)
+    store_int(k, 392, 3999719339)
+    store_int(k, 400, 2821834349)
+    store_int(k, 408, 766784016)
+    store_int(k, 416, 2952996808)
+    store_int(k, 424, 2566594879)
+    store_int(k, 432, 3210313671)
+    store_int(k, 440, 3203337956)
+    store_int(k, 448, 3336571891)
+    store_int(k, 456, 1034457026)
+    store_int(k, 464, 3584528711)
+    store_int(k, 472, 2466948901)
+    store_int(k, 480, 113926993)
+    store_int(k, 488, 3758326383)
+    store_int(k, 496, 338241895)
+    store_int(k, 504, 168717936)
+    store_int(k, 512, 666307205)
+    store_int(k, 520, 1188179964)
+    store_int(k, 528, 773529912)
+    store_int(k, 536, 1546045734)
+    store_int(k, 544, 1294757372)
+    store_int(k, 552, 1522805485)
+    store_int(k, 560, 1396182291)
+    store_int(k, 568, 2643833823)
+    store_int(k, 576, 1695183700)
+    store_int(k, 584, 2343527390)
+    store_int(k, 592, 1986661051)
+    store_int(k, 600, 1014477480)
+    store_int(k, 608, 2177026350)
+    store_int(k, 616, 1206759142)
+    store_int(k, 624, 2456956037)
+    store_int(k, 632, 344077627)
+    store_int(k, 640, 2730485921)
+    store_int(k, 648, 1290863460)
+    store_int(k, 656, 2820302411)
+    store_int(k, 664, 3158454273)
+    store_int(k, 672, 3259730800)
+    store_int(k, 680, 3505952657)
+    store_int(k, 688, 3345764771)
+    store_int(k, 696, 106217008)
+    store_int(k, 704, 3516065817)
+    store_int(k, 712, 3606008344)
+    store_int(k, 720, 3600352804)
+    store_int(k, 728, 1432725776)
+    store_int(k, 736, 4094571909)
+    store_int(k, 744, 1467031594)
+    store_int(k, 752, 275423344)
+    store_int(k, 760, 851169720)
+    store_int(k, 768, 430227734)
+    store_int(k, 776, 3100823752)
+    store_int(k, 784, 506948616)
+    store_int(k, 792, 1363258195)
+    store_int(k, 800, 659060556)
+    store_int(k, 808, 3750685593)
+    store_int(k, 816, 883997877)
+    store_int(k, 824, 3785050280)
+    store_int(k, 832, 958139571)
+    store_int(k, 840, 3318307427)
+    store_int(k, 848, 1322822218)
+    store_int(k, 856, 3812723403)
+    store_int(k, 864, 1537002063)
+    store_int(k, 872, 2003034995)
+    store_int(k, 880, 1747873779)
+    store_int(k, 888, 3602036899)
+    store_int(k, 896, 1955562222)
+    store_int(k, 904, 1575990012)
+    store_int(k, 912, 2024104815)
+    store_int(k, 920, 1125592928)
+    store_int(k, 928, 2227730452)
+    store_int(k, 936, 2716904306)
+    store_int(k, 944, 2361852424)
+    store_int(k, 952, 442776044)
+    store_int(k, 960, 2428436474)
+    store_int(k, 968, 593698344)
+    store_int(k, 976, 2756734187)
+    store_int(k, 984, 3733110249)
+    store_int(k, 992, 3204031479)
+    store_int(k, 1000, 2999351573)
+    store_int(k, 1008, 3329325298)
+    store_int(k, 1016, 3815920427)
+    store_int(k, 1024, 3391569614)
+    store_int(k, 1032, 3928383900)
+    store_int(k, 1040, 3515267271)
+    store_int(k, 1048, 566280711)
+    store_int(k, 1056, 3940187606)
+    store_int(k, 1064, 3454069534)
+    store_int(k, 1072, 4118630271)
+    store_int(k, 1080, 4000239992)
+    store_int(k, 1088, 116418474)
+    store_int(k, 1096, 1914138554)
+    store_int(k, 1104, 174292421)
+    store_int(k, 1112, 2731055270)
+    store_int(k, 1120, 289380356)
+    store_int(k, 1128, 3203993006)
+    store_int(k, 1136, 460393269)
+    store_int(k, 1144, 320620315)
+    store_int(k, 1152, 685471733)
+    store_int(k, 1160, 587496836)
+    store_int(k, 1168, 852142971)
+    store_int(k, 1176, 1086792851)
+    store_int(k, 1184, 1017036298)
+    store_int(k, 1192, 365543100)
+    store_int(k, 1200, 1126000580)
+    store_int(k, 1208, 2618297676)
+    store_int(k, 1216, 1288033470)
+    store_int(k, 1224, 3409855158)
+    store_int(k, 1232, 1501505948)
+    store_int(k, 1240, 4234509866)
+    store_int(k, 1248, 1607167915)
+    store_int(k, 1256, 987167468)
+    store_int(k, 1264, 1816402316)
+    store_int(k, 1272, 1246189591)
+end
+
+# 64-bit unsigned ops on (hi32, lo32) stored in buffer slots [off]=hi, [off+8]=lo
+func u64_store(b: Buffer, off: Int, hi: Int, lo: Int) -> Unit
+    store_int(b, off, bit_and(hi, 4294967295))
+    store_int(b, off + 8, bit_and(lo, 4294967295))
+end
+
+func u64_add_into(dst: Buffer, doff: Int, h1: Int, l1: Int, h2: Int, l2: Int) -> Unit
+    var ls: Int = l1 + l2
+    var c: Int = bit_shr(ls, 32)
+    store_int(dst, doff, bit_and(h1 + h2 + c, 4294967295))
+    store_int(dst, doff + 8, bit_and(ls, 4294967295))
+end
+
+func u64_rotr_hi(h: Int, l: Int, n: Int) -> Int
+    if n == 32 then
+        return l
+    end
+    if n < 32 then
+        return bit_and(bit_or(bit_shr(h, n), bit_shl(l, 32 - n)), 4294967295)
+    end
+    var k: Int = n - 32
+    return bit_and(bit_or(bit_shr(l, k), bit_shl(h, 32 - k)), 4294967295)
+end
+
+func u64_rotr_lo(h: Int, l: Int, n: Int) -> Int
+    if n == 32 then
+        return h
+    end
+    if n < 32 then
+        return bit_and(bit_or(bit_shr(l, n), bit_shl(h, 32 - n)), 4294967295)
+    end
+    var k: Int = n - 32
+    return bit_and(bit_or(bit_shr(h, k), bit_shl(l, 32 - k)), 4294967295)
+end
+
+func u64_shr_hi(h: Int, l: Int, n: Int) -> Int
+    return bit_shr(h, n)
+end
+
+func u64_shr_lo(h: Int, l: Int, n: Int) -> Int
+    return bit_and(bit_or(bit_shr(l, n), bit_shl(h, 32 - n)), 4294967295)
+end
+
+func sha512_byte_at(p1: Buffer, o1: Int, l1: Int, p2: Buffer, o2: Int, l2: Int, idx: Int, total: Int, padded: Int) -> Int
+    if idx < l1 then
+        return to_int(buffer_get(p1, o1 + idx))
+    end
+    if idx < total then
+        return to_int(buffer_get(p2, o2 + (idx - l1)))
+    end
+    if idx == total then
+        return 128
+    end
+    if idx >= padded - 8 then
+        var bit_len: Int = total * 8
+        var sh: Int = (padded - idx - 1) * 8
+        return bit_and(bit_shr(bit_len, sh), 255)
+    end
+    return 0
+end
+
+# Compute 64-byte SHA-512 of `(p1[o1..o1+l1] || p2[o2..o2+l2])` into `out64[0..64]`.
+export func sha512_concat_into(
+    p1: Buffer, o1: Int, l1: Int,
+    p2: Buffer, o2: Int, l2: Int,
+    out64: Buffer
+) -> Unit
+    var k: Buffer = buffer_new(1280)
+    fill_sha512_k(k)
+    var h: Buffer = buffer_new(128)
+    u64_store(h, 0, 1779033703, 4089235720)
+    u64_store(h, 16, 3144134277, 2227873595)
+    u64_store(h, 32, 1013904242, 4271175723)
+    u64_store(h, 48, 2773480762, 1595750129)
+    u64_store(h, 64, 1359893119, 2917565137)
+    u64_store(h, 80, 2600822924, 725511199)
+    u64_store(h, 96, 528734635, 4215389547)
+    u64_store(h, 112, 1541459225, 327033209)
+
+    var w: Buffer = buffer_new(1280)
+    var st: Buffer = buffer_new(128)
+    var tmp: Buffer = buffer_new(64)
+    var total: Int = l1 + l2
+    var padded: Int = ((total + 17 + 127) / 128) * 128
+    var blk: Int = 0
+    while blk < padded do
+        var idx: Int = 0
+        while idx < 16 do
+            var b0: Int = sha512_byte_at(p1, o1, l1, p2, o2, l2, blk + idx * 8 + 0, total, padded)
+            var b1: Int = sha512_byte_at(p1, o1, l1, p2, o2, l2, blk + idx * 8 + 1, total, padded)
+            var b2: Int = sha512_byte_at(p1, o1, l1, p2, o2, l2, blk + idx * 8 + 2, total, padded)
+            var b3: Int = sha512_byte_at(p1, o1, l1, p2, o2, l2, blk + idx * 8 + 3, total, padded)
+            var b4: Int = sha512_byte_at(p1, o1, l1, p2, o2, l2, blk + idx * 8 + 4, total, padded)
+            var b5: Int = sha512_byte_at(p1, o1, l1, p2, o2, l2, blk + idx * 8 + 5, total, padded)
+            var b6: Int = sha512_byte_at(p1, o1, l1, p2, o2, l2, blk + idx * 8 + 6, total, padded)
+            var b7: Int = sha512_byte_at(p1, o1, l1, p2, o2, l2, blk + idx * 8 + 7, total, padded)
+            var hi: Int = bit_or(bit_or(bit_shl(b0, 24), bit_shl(b1, 16)), bit_or(bit_shl(b2, 8), b3))
+            var lo: Int = bit_or(bit_or(bit_shl(b4, 24), bit_shl(b5, 16)), bit_or(bit_shl(b6, 8), b7))
+            u64_store(w, idx * 16, hi, lo)
+            idx = idx + 1
+        end
+        while idx < 80 do
+            var xh: Int = load_int(w, (idx - 15) * 16)
+            var xl: Int = load_int(w, (idx - 15) * 16 + 8)
+            var s0h: Int = bit_xor(bit_xor(u64_rotr_hi(xh, xl, 1), u64_rotr_hi(xh, xl, 8)), u64_shr_hi(xh, xl, 7))
+            var s0l: Int = bit_xor(bit_xor(u64_rotr_lo(xh, xl, 1), u64_rotr_lo(xh, xl, 8)), u64_shr_lo(xh, xl, 7))
+            var yh: Int = load_int(w, (idx - 2) * 16)
+            var yl: Int = load_int(w, (idx - 2) * 16 + 8)
+            var s1h: Int = bit_xor(bit_xor(u64_rotr_hi(yh, yl, 19), u64_rotr_hi(yh, yl, 61)), u64_shr_hi(yh, yl, 6))
+            var s1l: Int = bit_xor(bit_xor(u64_rotr_lo(yh, yl, 19), u64_rotr_lo(yh, yl, 61)), u64_shr_lo(yh, yl, 6))
+            u64_add_into(tmp, 0, load_int(w, (idx - 16) * 16), load_int(w, (idx - 16) * 16 + 8), s0h, s0l)
+            u64_add_into(tmp, 16, load_int(w, (idx - 7) * 16), load_int(w, (idx - 7) * 16 + 8), s1h, s1l)
+            u64_add_into(w, idx * 16, load_int(tmp, 0), load_int(tmp, 8), load_int(tmp, 16), load_int(tmp, 24))
+            idx = idx + 1
+        end
+
+        var ci: Int = 0
+        while ci < 16 do
+            store_int(st, ci * 8, load_int(h, ci * 8))
+            ci = ci + 1
+        end
+
+        var r: Int = 0
+        while r < 80 do
+            var ah: Int = load_int(st, 0)
+            var al: Int = load_int(st, 8)
+            var bh: Int = load_int(st, 16)
+            var bl: Int = load_int(st, 24)
+            var ch: Int = load_int(st, 32)
+            var cl: Int = load_int(st, 40)
+            var dh: Int = load_int(st, 48)
+            var dl: Int = load_int(st, 56)
+            var eh: Int = load_int(st, 64)
+            var el: Int = load_int(st, 72)
+            var fh: Int = load_int(st, 80)
+            var fl: Int = load_int(st, 88)
+            var gh: Int = load_int(st, 96)
+            var gl: Int = load_int(st, 104)
+            var hh: Int = load_int(st, 112)
+            var hl: Int = load_int(st, 120)
+
+            var S1h: Int = bit_xor(bit_xor(u64_rotr_hi(eh, el, 14), u64_rotr_hi(eh, el, 18)), u64_rotr_hi(eh, el, 41))
+            var S1l: Int = bit_xor(bit_xor(u64_rotr_lo(eh, el, 14), u64_rotr_lo(eh, el, 18)), u64_rotr_lo(eh, el, 41))
+            var not_eh: Int = bit_xor(eh, 4294967295)
+            var not_el: Int = bit_xor(el, 4294967295)
+            var chh: Int = bit_xor(bit_and(eh, fh), bit_and(not_eh, gh))
+            var chl: Int = bit_xor(bit_and(el, fl), bit_and(not_el, gl))
+
+            u64_add_into(tmp, 0, hh, hl, S1h, S1l)
+            u64_add_into(tmp, 0, load_int(tmp, 0), load_int(tmp, 8), chh, chl)
+            u64_add_into(tmp, 0, load_int(tmp, 0), load_int(tmp, 8), load_int(k, r * 16), load_int(k, r * 16 + 8))
+            u64_add_into(tmp, 0, load_int(tmp, 0), load_int(tmp, 8), load_int(w, r * 16), load_int(w, r * 16 + 8))
+
+            var S0h: Int = bit_xor(bit_xor(u64_rotr_hi(ah, al, 28), u64_rotr_hi(ah, al, 34)), u64_rotr_hi(ah, al, 39))
+            var S0l: Int = bit_xor(bit_xor(u64_rotr_lo(ah, al, 28), u64_rotr_lo(ah, al, 34)), u64_rotr_lo(ah, al, 39))
+            var majh: Int = bit_xor(bit_xor(bit_and(ah, bh), bit_and(ah, ch)), bit_and(bh, ch))
+            var majl: Int = bit_xor(bit_xor(bit_and(al, bl), bit_and(al, cl)), bit_and(bl, cl))
+            u64_add_into(tmp, 16, S0h, S0l, majh, majl)
+
+            u64_store(st, 112, gh, gl)
+            u64_store(st, 96, fh, fl)
+            u64_store(st, 80, eh, el)
+            u64_add_into(st, 64, dh, dl, load_int(tmp, 0), load_int(tmp, 8))
+            u64_store(st, 48, ch, cl)
+            u64_store(st, 32, bh, bl)
+            u64_store(st, 16, ah, al)
+            u64_add_into(st, 0, load_int(tmp, 0), load_int(tmp, 8), load_int(tmp, 16), load_int(tmp, 24))
+            r = r + 1
+        end
+
+        var hi_i: Int = 0
+        while hi_i < 8 do
+            u64_add_into(h, hi_i * 16, load_int(h, hi_i * 16), load_int(h, hi_i * 16 + 8), load_int(st, hi_i * 16), load_int(st, hi_i * 16 + 8))
+            hi_i = hi_i + 1
+        end
+        blk = blk + 128
+    end
+
+    var oi: Int = 0
+    while oi < 8 do
+        var vh: Int = load_int(h, oi * 16)
+        var vl: Int = load_int(h, oi * 16 + 8)
+        buffer_set(out64, oi * 8 + 0, to_byte(bit_and(bit_shr(vh, 24), 255)))
+        buffer_set(out64, oi * 8 + 1, to_byte(bit_and(bit_shr(vh, 16), 255)))
+        buffer_set(out64, oi * 8 + 2, to_byte(bit_and(bit_shr(vh, 8), 255)))
+        buffer_set(out64, oi * 8 + 3, to_byte(bit_and(vh, 255)))
+        buffer_set(out64, oi * 8 + 4, to_byte(bit_and(bit_shr(vl, 24), 255)))
+        buffer_set(out64, oi * 8 + 5, to_byte(bit_and(bit_shr(vl, 16), 255)))
+        buffer_set(out64, oi * 8 + 6, to_byte(bit_and(bit_shr(vl, 8), 255)))
+        buffer_set(out64, oi * 8 + 7, to_byte(bit_and(vl, 255)))
+        oi = oi + 1
+    end
+end
+
+# ---- Field Element GF(2^255 - 19): 10 x Int (80B), alternating 26/25-bit non-negative limbs ----
+#   M26 = 67108863 (2^26 - 1), M25 = 33554431 (2^25 - 1)
+#   2p limbs: l0 = 134217690, even = 134217726, odd = 67108862
+
+func fe_zero(b: Buffer, off: Int) -> Unit
+    store_int(b, off + 0, 0)
+    store_int(b, off + 8, 0)
+    store_int(b, off + 16, 0)
+    store_int(b, off + 24, 0)
+    store_int(b, off + 32, 0)
+    store_int(b, off + 40, 0)
+    store_int(b, off + 48, 0)
+    store_int(b, off + 56, 0)
+    store_int(b, off + 64, 0)
+    store_int(b, off + 72, 0)
+end
+
+func fe_one(b: Buffer, off: Int) -> Unit
+    store_int(b, off + 0, 1)
+    store_int(b, off + 8, 0)
+    store_int(b, off + 16, 0)
+    store_int(b, off + 24, 0)
+    store_int(b, off + 32, 0)
+    store_int(b, off + 40, 0)
+    store_int(b, off + 48, 0)
+    store_int(b, off + 56, 0)
+    store_int(b, off + 64, 0)
+    store_int(b, off + 72, 0)
+end
+
+func fe_copy(dst: Buffer, doff: Int, src: Buffer, soff: Int) -> Unit
+    store_int(dst, doff + 0, load_int(src, soff + 0))
+    store_int(dst, doff + 8, load_int(src, soff + 8))
+    store_int(dst, doff + 16, load_int(src, soff + 16))
+    store_int(dst, doff + 24, load_int(src, soff + 24))
+    store_int(dst, doff + 32, load_int(src, soff + 32))
+    store_int(dst, doff + 40, load_int(src, soff + 40))
+    store_int(dst, doff + 48, load_int(src, soff + 48))
+    store_int(dst, doff + 56, load_int(src, soff + 56))
+    store_int(dst, doff + 64, load_int(src, soff + 64))
+    store_int(dst, doff + 72, load_int(src, soff + 72))
+end
+
+func fe_set10(
+    b: Buffer, off: Int,
+    l0: Int, l1: Int, l2: Int, l3: Int, l4: Int,
+    l5: Int, l6: Int, l7: Int, l8: Int, l9: Int
+) -> Unit
+    store_int(b, off + 0, l0)
+    store_int(b, off + 8, l1)
+    store_int(b, off + 16, l2)
+    store_int(b, off + 24, l3)
+    store_int(b, off + 32, l4)
+    store_int(b, off + 40, l5)
+    store_int(b, off + 48, l6)
+    store_int(b, off + 56, l7)
+    store_int(b, off + 64, l8)
+    store_int(b, off + 72, l9)
+end
+
+# Uncarried raw add/sub for immediate feeding into fe_mul/fe_sq (peak product < 0.55 * 2^63, zero overflow!)
+func fe_add_raw(o: Buffer, oo: Int, a: Buffer, ao: Int, b: Buffer, bo: Int) -> Unit
+    store_int(o, oo + 0, load_int(a, ao + 0) + load_int(b, bo + 0))
+    store_int(o, oo + 8, load_int(a, ao + 8) + load_int(b, bo + 8))
+    store_int(o, oo + 16, load_int(a, ao + 16) + load_int(b, bo + 16))
+    store_int(o, oo + 24, load_int(a, ao + 24) + load_int(b, bo + 24))
+    store_int(o, oo + 32, load_int(a, ao + 32) + load_int(b, bo + 32))
+    store_int(o, oo + 40, load_int(a, ao + 40) + load_int(b, bo + 40))
+    store_int(o, oo + 48, load_int(a, ao + 48) + load_int(b, bo + 48))
+    store_int(o, oo + 56, load_int(a, ao + 56) + load_int(b, bo + 56))
+    store_int(o, oo + 64, load_int(a, ao + 64) + load_int(b, bo + 64))
+    store_int(o, oo + 72, load_int(a, ao + 72) + load_int(b, bo + 72))
+end
+
+func fe_sub_raw(o: Buffer, oo: Int, a: Buffer, ao: Int, b: Buffer, bo: Int) -> Unit
+    store_int(o, oo + 0, load_int(a, ao + 0) - load_int(b, bo + 0) + 134217690)
+    store_int(o, oo + 8, load_int(a, ao + 8) - load_int(b, bo + 8) + 67108862)
+    store_int(o, oo + 16, load_int(a, ao + 16) - load_int(b, bo + 16) + 134217726)
+    store_int(o, oo + 24, load_int(a, ao + 24) - load_int(b, bo + 24) + 67108862)
+    store_int(o, oo + 32, load_int(a, ao + 32) - load_int(b, bo + 32) + 134217726)
+    store_int(o, oo + 40, load_int(a, ao + 40) - load_int(b, bo + 40) + 67108862)
+    store_int(o, oo + 48, load_int(a, ao + 48) - load_int(b, bo + 48) + 134217726)
+    store_int(o, oo + 56, load_int(a, ao + 56) - load_int(b, bo + 56) + 67108862)
+    store_int(o, oo + 64, load_int(a, ao + 64) - load_int(b, bo + 64) + 134217726)
+    store_int(o, oo + 72, load_int(a, ao + 72) - load_int(b, bo + 72) + 67108862)
+end
+
+func fe_add(o: Buffer, oo: Int, a: Buffer, ao: Int, b: Buffer, bo: Int) -> Unit
+    var h0: Int = load_int(a, ao + 0) + load_int(b, bo + 0)
+    var h1: Int = load_int(a, ao + 8) + load_int(b, bo + 8)
+    var h2: Int = load_int(a, ao + 16) + load_int(b, bo + 16)
+    var h3: Int = load_int(a, ao + 24) + load_int(b, bo + 24)
+    var h4: Int = load_int(a, ao + 32) + load_int(b, bo + 32)
+    var h5: Int = load_int(a, ao + 40) + load_int(b, bo + 40)
+    var h6: Int = load_int(a, ao + 48) + load_int(b, bo + 48)
+    var h7: Int = load_int(a, ao + 56) + load_int(b, bo + 56)
+    var h8: Int = load_int(a, ao + 64) + load_int(b, bo + 64)
+    var h9: Int = load_int(a, ao + 72) + load_int(b, bo + 72)
+    var c0: Int = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + c0
+    var c1: Int = bit_shr(h1, 25)
+    h1 = bit_and(h1, 33554431)
+    h2 = h2 + c1
+    var c2: Int = bit_shr(h2, 26)
+    h2 = bit_and(h2, 67108863)
+    h3 = h3 + c2
+    var c3: Int = bit_shr(h3, 25)
+    h3 = bit_and(h3, 33554431)
+    h4 = h4 + c3
+    var c4: Int = bit_shr(h4, 26)
+    h4 = bit_and(h4, 67108863)
+    h5 = h5 + c4
+    var c5: Int = bit_shr(h5, 25)
+    h5 = bit_and(h5, 33554431)
+    h6 = h6 + c5
+    var c6: Int = bit_shr(h6, 26)
+    h6 = bit_and(h6, 67108863)
+    h7 = h7 + c6
+    var c7: Int = bit_shr(h7, 25)
+    h7 = bit_and(h7, 33554431)
+    h8 = h8 + c7
+    var c8: Int = bit_shr(h8, 26)
+    h8 = bit_and(h8, 67108863)
+    h9 = h9 + c8
+    var c9: Int = bit_shr(h9, 25)
+    h9 = bit_and(h9, 33554431)
+    h0 = h0 + 19 * c9
+    c0 = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + c0
+    store_int(o, oo + 0, h0)
+    store_int(o, oo + 8, h1)
+    store_int(o, oo + 16, h2)
+    store_int(o, oo + 24, h3)
+    store_int(o, oo + 32, h4)
+    store_int(o, oo + 40, h5)
+    store_int(o, oo + 48, h6)
+    store_int(o, oo + 56, h7)
+    store_int(o, oo + 64, h8)
+    store_int(o, oo + 72, h9)
+end
+
+func fe_sub(o: Buffer, oo: Int, a: Buffer, ao: Int, b: Buffer, bo: Int) -> Unit
+    var h0: Int = load_int(a, ao + 0) - load_int(b, bo + 0) + 134217690
+    var h1: Int = load_int(a, ao + 8) - load_int(b, bo + 8) + 67108862
+    var h2: Int = load_int(a, ao + 16) - load_int(b, bo + 16) + 134217726
+    var h3: Int = load_int(a, ao + 24) - load_int(b, bo + 24) + 67108862
+    var h4: Int = load_int(a, ao + 32) - load_int(b, bo + 32) + 134217726
+    var h5: Int = load_int(a, ao + 40) - load_int(b, bo + 40) + 67108862
+    var h6: Int = load_int(a, ao + 48) - load_int(b, bo + 48) + 134217726
+    var h7: Int = load_int(a, ao + 56) - load_int(b, bo + 56) + 67108862
+    var h8: Int = load_int(a, ao + 64) - load_int(b, bo + 64) + 134217726
+    var h9: Int = load_int(a, ao + 72) - load_int(b, bo + 72) + 67108862
+    var c0: Int = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + c0
+    var c1: Int = bit_shr(h1, 25)
+    h1 = bit_and(h1, 33554431)
+    h2 = h2 + c1
+    var c2: Int = bit_shr(h2, 26)
+    h2 = bit_and(h2, 67108863)
+    h3 = h3 + c2
+    var c3: Int = bit_shr(h3, 25)
+    h3 = bit_and(h3, 33554431)
+    h4 = h4 + c3
+    var c4: Int = bit_shr(h4, 26)
+    h4 = bit_and(h4, 67108863)
+    h5 = h5 + c4
+    var c5: Int = bit_shr(h5, 25)
+    h5 = bit_and(h5, 33554431)
+    h6 = h6 + c5
+    var c6: Int = bit_shr(h6, 26)
+    h6 = bit_and(h6, 67108863)
+    h7 = h7 + c6
+    var c7: Int = bit_shr(h7, 25)
+    h7 = bit_and(h7, 33554431)
+    h8 = h8 + c7
+    var c8: Int = bit_shr(h8, 26)
+    h8 = bit_and(h8, 67108863)
+    h9 = h9 + c8
+    var c9: Int = bit_shr(h9, 25)
+    h9 = bit_and(h9, 33554431)
+    h0 = h0 + 19 * c9
+    c0 = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + c0
+    store_int(o, oo + 0, h0)
+    store_int(o, oo + 8, h1)
+    store_int(o, oo + 16, h2)
+    store_int(o, oo + 24, h3)
+    store_int(o, oo + 32, h4)
+    store_int(o, oo + 40, h5)
+    store_int(o, oo + 48, h6)
+    store_int(o, oo + 56, h7)
+    store_int(o, oo + 64, h8)
+    store_int(o, oo + 72, h9)
+end
+
+func fe_neg(o: Buffer, oo: Int, a: Buffer, ao: Int) -> Unit
+    var h0: Int = 134217690 - load_int(a, ao + 0)
+    var h1: Int = 67108862 - load_int(a, ao + 8)
+    var h2: Int = 134217726 - load_int(a, ao + 16)
+    var h3: Int = 67108862 - load_int(a, ao + 24)
+    var h4: Int = 134217726 - load_int(a, ao + 32)
+    var h5: Int = 67108862 - load_int(a, ao + 40)
+    var h6: Int = 134217726 - load_int(a, ao + 48)
+    var h7: Int = 67108862 - load_int(a, ao + 56)
+    var h8: Int = 134217726 - load_int(a, ao + 64)
+    var h9: Int = 67108862 - load_int(a, ao + 72)
+    var c0: Int = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + c0
+    var c1: Int = bit_shr(h1, 25)
+    h1 = bit_and(h1, 33554431)
+    h2 = h2 + c1
+    var c2: Int = bit_shr(h2, 26)
+    h2 = bit_and(h2, 67108863)
+    h3 = h3 + c2
+    var c3: Int = bit_shr(h3, 25)
+    h3 = bit_and(h3, 33554431)
+    h4 = h4 + c3
+    var c4: Int = bit_shr(h4, 26)
+    h4 = bit_and(h4, 67108863)
+    h5 = h5 + c4
+    var c5: Int = bit_shr(h5, 25)
+    h5 = bit_and(h5, 33554431)
+    h6 = h6 + c5
+    var c6: Int = bit_shr(h6, 26)
+    h6 = bit_and(h6, 67108863)
+    h7 = h7 + c6
+    var c7: Int = bit_shr(h7, 25)
+    h7 = bit_and(h7, 33554431)
+    h8 = h8 + c7
+    var c8: Int = bit_shr(h8, 26)
+    h8 = bit_and(h8, 67108863)
+    h9 = h9 + c8
+    var c9: Int = bit_shr(h9, 25)
+    h9 = bit_and(h9, 33554431)
+    h0 = h0 + 19 * c9
+    c0 = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + c0
+    store_int(o, oo + 0, h0)
+    store_int(o, oo + 8, h1)
+    store_int(o, oo + 16, h2)
+    store_int(o, oo + 24, h3)
+    store_int(o, oo + 32, h4)
+    store_int(o, oo + 40, h5)
+    store_int(o, oo + 48, h6)
+    store_int(o, oo + 56, h7)
+    store_int(o, oo + 64, h8)
+    store_int(o, oo + 72, h9)
+end
+
+# Fully unrolled Ref10 10-limb multiplication mod (2^255 - 19): 100 muls, 0 loops, peak <= 59 bits!
+func fe_mul(o: Buffer, oo: Int, a: Buffer, ao: Int, b: Buffer, bo: Int) -> Unit
+    var f0: Int = load_int(a, ao + 0)
+    var f1: Int = load_int(a, ao + 8)
+    var f2: Int = load_int(a, ao + 16)
+    var f3: Int = load_int(a, ao + 24)
+    var f4: Int = load_int(a, ao + 32)
+    var f5: Int = load_int(a, ao + 40)
+    var f6: Int = load_int(a, ao + 48)
+    var f7: Int = load_int(a, ao + 56)
+    var f8: Int = load_int(a, ao + 64)
+    var f9: Int = load_int(a, ao + 72)
+
+    var g0: Int = load_int(b, bo + 0)
+    var g1: Int = load_int(b, bo + 8)
+    var g2: Int = load_int(b, bo + 16)
+    var g3: Int = load_int(b, bo + 24)
+    var g4: Int = load_int(b, bo + 32)
+    var g5: Int = load_int(b, bo + 40)
+    var g6: Int = load_int(b, bo + 48)
+    var g7: Int = load_int(b, bo + 56)
+    var g8: Int = load_int(b, bo + 64)
+    var g9: Int = load_int(b, bo + 72)
+
+    var f1_2: Int = f1 + f1
+    var f3_2: Int = f3 + f3
+    var f5_2: Int = f5 + f5
+    var f7_2: Int = f7 + f7
+    var f9_2: Int = f9 + f9
+
+    var g1_19: Int = 19 * g1
+    var g2_19: Int = 19 * g2
+    var g3_19: Int = 19 * g3
+    var g4_19: Int = 19 * g4
+    var g5_19: Int = 19 * g5
+    var g6_19: Int = 19 * g6
+    var g7_19: Int = 19 * g7
+    var g8_19: Int = 19 * g8
+    var g9_19: Int = 19 * g9
+
+    var h0: Int = f0 * g0 + f1_2 * g9_19 + f2 * g8_19 + f3_2 * g7_19 + f4 * g6_19 + f5_2 * g5_19 + f6 * g4_19 + f7_2 * g3_19 + f8 * g2_19 + f9_2 * g1_19
+    var h1: Int = f0 * g1 + f1 * g0 + f2 * g9_19 + f3 * g8_19 + f4 * g7_19 + f5 * g6_19 + f6 * g5_19 + f7 * g4_19 + f8 * g3_19 + f9 * g2_19
+    var h2: Int = f0 * g2 + f1_2 * g1 + f2 * g0 + f3_2 * g9_19 + f4 * g8_19 + f5_2 * g7_19 + f6 * g6_19 + f7_2 * g5_19 + f8 * g4_19 + f9_2 * g3_19
+    var h3: Int = f0 * g3 + f1 * g2 + f2 * g1 + f3 * g0 + f4 * g9_19 + f5 * g8_19 + f6 * g7_19 + f7 * g6_19 + f8 * g5_19 + f9 * g4_19
+    var h4: Int = f0 * g4 + f1_2 * g3 + f2 * g2 + f3_2 * g1 + f4 * g0 + f5_2 * g9_19 + f6 * g8_19 + f7_2 * g7_19 + f8 * g6_19 + f9_2 * g5_19
+    var h5: Int = f0 * g5 + f1 * g4 + f2 * g3 + f3 * g2 + f4 * g1 + f5 * g0 + f6 * g9_19 + f7 * g8_19 + f8 * g7_19 + f9 * g6_19
+    var h6: Int = f0 * g6 + f1_2 * g5 + f2 * g4 + f3_2 * g3 + f4 * g2 + f5_2 * g1 + f6 * g0 + f7_2 * g9_19 + f8 * g8_19 + f9_2 * g7_19
+    var h7: Int = f0 * g7 + f1 * g6 + f2 * g5 + f3 * g4 + f4 * g3 + f5 * g2 + f6 * g1 + f7 * g0 + f8 * g9_19 + f9 * g8_19
+    var h8: Int = f0 * g8 + f1_2 * g7 + f2 * g6 + f3_2 * g5 + f4 * g4 + f5_2 * g3 + f6 * g2 + f7_2 * g1 + f8 * g0 + f9_2 * g9_19
+    var h9: Int = f0 * g9 + f1 * g8 + f2 * g7 + f3 * g6 + f4 * g5 + f5 * g4 + f6 * g3 + f7 * g2 + f8 * g1 + f9 * g0
+
+    var c0: Int = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + c0
+    var c1: Int = bit_shr(h1, 25)
+    h1 = bit_and(h1, 33554431)
+    h2 = h2 + c1
+    var c2: Int = bit_shr(h2, 26)
+    h2 = bit_and(h2, 67108863)
+    h3 = h3 + c2
+    var c3: Int = bit_shr(h3, 25)
+    h3 = bit_and(h3, 33554431)
+    h4 = h4 + c3
+    var c4: Int = bit_shr(h4, 26)
+    h4 = bit_and(h4, 67108863)
+    h5 = h5 + c4
+    var c5: Int = bit_shr(h5, 25)
+    h5 = bit_and(h5, 33554431)
+    h6 = h6 + c5
+    var c6: Int = bit_shr(h6, 26)
+    h6 = bit_and(h6, 67108863)
+    h7 = h7 + c6
+    var c7: Int = bit_shr(h7, 25)
+    h7 = bit_and(h7, 33554431)
+    h8 = h8 + c7
+    var c8: Int = bit_shr(h8, 26)
+    h8 = bit_and(h8, 67108863)
+    h9 = h9 + c8
+    var c9: Int = bit_shr(h9, 25)
+    h9 = bit_and(h9, 33554431)
+    h0 = h0 + 19 * c9
+    c0 = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + c0
+    c1 = bit_shr(h1, 25)
+    h1 = bit_and(h1, 33554431)
+    h2 = h2 + c1
+
+    store_int(o, oo + 0, h0)
+    store_int(o, oo + 8, h1)
+    store_int(o, oo + 16, h2)
+    store_int(o, oo + 24, h3)
+    store_int(o, oo + 32, h4)
+    store_int(o, oo + 40, h5)
+    store_int(o, oo + 48, h6)
+    store_int(o, oo + 56, h7)
+    store_int(o, oo + 64, h8)
+    store_int(o, oo + 72, h9)
+end
+
+# Dedicated 55-product unrolled Ref10 10-limb squaring mod (2^255 - 19)!
+func fe_sq(o: Buffer, oo: Int, a: Buffer, ao: Int) -> Unit
+    var f0: Int = load_int(a, ao + 0)
+    var f1: Int = load_int(a, ao + 8)
+    var f2: Int = load_int(a, ao + 16)
+    var f3: Int = load_int(a, ao + 24)
+    var f4: Int = load_int(a, ao + 32)
+    var f5: Int = load_int(a, ao + 40)
+    var f6: Int = load_int(a, ao + 48)
+    var f7: Int = load_int(a, ao + 56)
+    var f8: Int = load_int(a, ao + 64)
+    var f9: Int = load_int(a, ao + 72)
+
+    var f0_2: Int = f0 + f0
+    var f1_2: Int = f1 + f1
+    var f2_2: Int = f2 + f2
+    var f3_2: Int = f3 + f3
+    var f4_2: Int = f4 + f4
+    var f5_2: Int = f5 + f5
+    var f6_2: Int = f6 + f6
+    var f7_2: Int = f7 + f7
+    var f5_38: Int = 38 * f5
+    var f6_19: Int = 19 * f6
+    var f7_38: Int = 38 * f7
+    var f8_19: Int = 19 * f8
+    var f9_38: Int = 38 * f9
+
+    var h0: Int = f0 * f0 + f1_2 * f9_38 + f2_2 * f8_19 + f3_2 * f7_38 + f4_2 * f6_19 + f5 * f5_38
+    var h1: Int = f0_2 * f1 + f2 * f9_38 + f3_2 * f8_19 + f4 * f7_38 + f5_2 * f6_19
+    var h2: Int = f0_2 * f2 + f1_2 * f1 + f3_2 * f9_38 + f4_2 * f8_19 + f5_2 * f7_38 + f6 * f6_19
+    var h3: Int = f0_2 * f3 + f1_2 * f2 + f4 * f9_38 + f5_2 * f8_19 + f6 * f7_38
+    var h4: Int = f0_2 * f4 + f1_2 * f3_2 + f2 * f2 + f5_2 * f9_38 + f6_2 * f8_19 + f7 * f7_38
+    var h5: Int = f0_2 * f5 + f1_2 * f4 + f2_2 * f3 + f6 * f9_38 + f7_2 * f8_19
+    var h6: Int = f0_2 * f6 + f1_2 * f5_2 + f2_2 * f4 + f3_2 * f3 + f7_2 * f9_38 + f8 * f8_19
+    var h7: Int = f0_2 * f7 + f1_2 * f6 + f2_2 * f5 + f3_2 * f4 + f8 * f9_38
+    var h8: Int = f0_2 * f8 + f1_2 * f7_2 + f2_2 * f6 + f3_2 * f5_2 + f4 * f4 + f9 * f9_38
+    var h9: Int = f0_2 * f9 + f1_2 * f8 + f2_2 * f7 + f3_2 * f6 + f4_2 * f5
+
+    var c0: Int = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + c0
+    var c1: Int = bit_shr(h1, 25)
+    h1 = bit_and(h1, 33554431)
+    h2 = h2 + c1
+    var c2: Int = bit_shr(h2, 26)
+    h2 = bit_and(h2, 67108863)
+    h3 = h3 + c2
+    var c3: Int = bit_shr(h3, 25)
+    h3 = bit_and(h3, 33554431)
+    h4 = h4 + c3
+    var c4: Int = bit_shr(h4, 26)
+    h4 = bit_and(h4, 67108863)
+    h5 = h5 + c4
+    var c5: Int = bit_shr(h5, 25)
+    h5 = bit_and(h5, 33554431)
+    h6 = h6 + c5
+    var c6: Int = bit_shr(h6, 26)
+    h6 = bit_and(h6, 67108863)
+    h7 = h7 + c6
+    var c7: Int = bit_shr(h7, 25)
+    h7 = bit_and(h7, 33554431)
+    h8 = h8 + c7
+    var c8: Int = bit_shr(h8, 26)
+    h8 = bit_and(h8, 67108863)
+    h9 = h9 + c8
+    var c9: Int = bit_shr(h9, 25)
+    h9 = bit_and(h9, 33554431)
+    h0 = h0 + 19 * c9
+    c0 = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + c0
+    c1 = bit_shr(h1, 25)
+    h1 = bit_and(h1, 33554431)
+    h2 = h2 + c1
+
+    store_int(o, oo + 0, h0)
+    store_int(o, oo + 8, h1)
+    store_int(o, oo + 16, h2)
+    store_int(o, oo + 24, h3)
+    store_int(o, oo + 32, h4)
+    store_int(o, oo + 40, h5)
+    store_int(o, oo + 48, h6)
+    store_int(o, oo + 56, h7)
+    store_int(o, oo + 64, h8)
+    store_int(o, oo + 72, h9)
+end
+
+func fe_sq_n(o: Buffer, oo: Int, a: Buffer, ao: Int, count: Int) -> Unit
+    fe_sq(o, oo, a, ao)
+    var i: Int = 1
+    while i < count do
+        fe_sq(o, oo, o, oo)
+        i = i + 1
+    end
+end
+
+# Constant-time canonical reduction mod (2^255 - 19) into 32 little-endian bytes.
+func fe_tobytes(out32: Buffer, out_off: Int, a: Buffer, ao: Int) -> Unit
+    var h0: Int = load_int(a, ao + 0)
+    var h1: Int = load_int(a, ao + 8)
+    var h2: Int = load_int(a, ao + 16)
+    var h3: Int = load_int(a, ao + 24)
+    var h4: Int = load_int(a, ao + 32)
+    var h5: Int = load_int(a, ao + 40)
+    var h6: Int = load_int(a, ao + 48)
+    var h7: Int = load_int(a, ao + 56)
+    var h8: Int = load_int(a, ao + 64)
+    var h9: Int = load_int(a, ao + 72)
+
+    # Full 2-pass carry guarantees 0 <= v < 2^255 = p + 19 strictly
+    var pass: Int = 0
+    while pass < 2 do
+        var c0: Int = bit_shr(h0, 26)
+        h0 = bit_and(h0, 67108863)
+        h1 = h1 + c0
+        var c1: Int = bit_shr(h1, 25)
+        h1 = bit_and(h1, 33554431)
+        h2 = h2 + c1
+        var c2: Int = bit_shr(h2, 26)
+        h2 = bit_and(h2, 67108863)
+        h3 = h3 + c2
+        var c3: Int = bit_shr(h3, 25)
+        h3 = bit_and(h3, 33554431)
+        h4 = h4 + c3
+        var c4: Int = bit_shr(h4, 26)
+        h4 = bit_and(h4, 67108863)
+        h5 = h5 + c4
+        var c5: Int = bit_shr(h5, 25)
+        h5 = bit_and(h5, 33554431)
+        h6 = h6 + c5
+        var c6: Int = bit_shr(h6, 26)
+        h6 = bit_and(h6, 67108863)
+        h7 = h7 + c6
+        var c7: Int = bit_shr(h7, 25)
+        h7 = bit_and(h7, 33554431)
+        h8 = h8 + c7
+        var c8: Int = bit_shr(h8, 26)
+        h8 = bit_and(h8, 67108863)
+        h9 = h9 + c8
+        var c9: Int = bit_shr(h9, 25)
+        h9 = bit_and(h9, 33554431)
+        h0 = h0 + 19 * c9
+        pass = pass + 1
+    end
+
+    # Constant-time conditional subtraction of p: q = 1 iff v + 19 >= 2^255 (i.e. v >= p)
+    var q: Int = bit_shr(h0 + 19, 26)
+    q = bit_shr(h1 + q, 25)
+    q = bit_shr(h2 + q, 26)
+    q = bit_shr(h3 + q, 25)
+    q = bit_shr(h4 + q, 26)
+    q = bit_shr(h5 + q, 25)
+    q = bit_shr(h6 + q, 26)
+    q = bit_shr(h7 + q, 25)
+    q = bit_shr(h8 + q, 26)
+    q = bit_shr(h9 + q, 25)
+
+    h0 = h0 + 19 * q
+    var d0: Int = bit_shr(h0, 26)
+    h0 = bit_and(h0, 67108863)
+    h1 = h1 + d0
+    var d1: Int = bit_shr(h1, 25)
+    h1 = bit_and(h1, 33554431)
+    h2 = h2 + d1
+    var d2: Int = bit_shr(h2, 26)
+    h2 = bit_and(h2, 67108863)
+    h3 = h3 + d2
+    var d3: Int = bit_shr(h3, 25)
+    h3 = bit_and(h3, 33554431)
+    h4 = h4 + d3
+    var d4: Int = bit_shr(h4, 26)
+    h4 = bit_and(h4, 67108863)
+    h5 = h5 + d4
+    var d5: Int = bit_shr(h5, 25)
+    h5 = bit_and(h5, 33554431)
+    h6 = h6 + d5
+    var d6: Int = bit_shr(h6, 26)
+    h6 = bit_and(h6, 67108863)
+    h7 = h7 + d6
+    var d7: Int = bit_shr(h7, 25)
+    h7 = bit_and(h7, 33554431)
+    h8 = h8 + d7
+    var d8: Int = bit_shr(h8, 26)
+    h8 = bit_and(h8, 67108863)
+    h9 = bit_and(h9 + d8, 33554431)
+
+    buffer_set(out32, out_off + 0, to_byte(bit_and(h0, 255)))
+    buffer_set(out32, out_off + 1, to_byte(bit_and(bit_shr(h0, 8), 255)))
+    buffer_set(out32, out_off + 2, to_byte(bit_and(bit_shr(h0, 16), 255)))
+    buffer_set(out32, out_off + 3, to_byte(bit_and(bit_or(bit_shr(h0, 24), bit_shl(h1, 2)), 255)))
+    buffer_set(out32, out_off + 4, to_byte(bit_and(bit_shr(h1, 6), 255)))
+    buffer_set(out32, out_off + 5, to_byte(bit_and(bit_shr(h1, 14), 255)))
+    buffer_set(out32, out_off + 6, to_byte(bit_and(bit_or(bit_shr(h1, 22), bit_shl(h2, 3)), 255)))
+    buffer_set(out32, out_off + 7, to_byte(bit_and(bit_shr(h2, 5), 255)))
+    buffer_set(out32, out_off + 8, to_byte(bit_and(bit_shr(h2, 13), 255)))
+    buffer_set(out32, out_off + 9, to_byte(bit_and(bit_or(bit_shr(h2, 21), bit_shl(h3, 5)), 255)))
+    buffer_set(out32, out_off + 10, to_byte(bit_and(bit_shr(h3, 3), 255)))
+    buffer_set(out32, out_off + 11, to_byte(bit_and(bit_shr(h3, 11), 255)))
+    buffer_set(out32, out_off + 12, to_byte(bit_and(bit_or(bit_shr(h3, 19), bit_shl(h4, 6)), 255)))
+    buffer_set(out32, out_off + 13, to_byte(bit_and(bit_shr(h4, 2), 255)))
+    buffer_set(out32, out_off + 14, to_byte(bit_and(bit_shr(h4, 10), 255)))
+    buffer_set(out32, out_off + 15, to_byte(bit_and(bit_shr(h4, 18), 255)))
+    buffer_set(out32, out_off + 16, to_byte(bit_and(h5, 255)))
+    buffer_set(out32, out_off + 17, to_byte(bit_and(bit_shr(h5, 8), 255)))
+    buffer_set(out32, out_off + 18, to_byte(bit_and(bit_shr(h5, 16), 255)))
+    buffer_set(out32, out_off + 19, to_byte(bit_and(bit_or(bit_shr(h5, 24), bit_shl(h6, 1)), 255)))
+    buffer_set(out32, out_off + 20, to_byte(bit_and(bit_shr(h6, 7), 255)))
+    buffer_set(out32, out_off + 21, to_byte(bit_and(bit_shr(h6, 15), 255)))
+    buffer_set(out32, out_off + 22, to_byte(bit_and(bit_or(bit_shr(h6, 23), bit_shl(h7, 3)), 255)))
+    buffer_set(out32, out_off + 23, to_byte(bit_and(bit_shr(h7, 5), 255)))
+    buffer_set(out32, out_off + 24, to_byte(bit_and(bit_shr(h7, 13), 255)))
+    buffer_set(out32, out_off + 25, to_byte(bit_and(bit_or(bit_shr(h7, 21), bit_shl(h8, 4)), 255)))
+    buffer_set(out32, out_off + 26, to_byte(bit_and(bit_shr(h8, 4), 255)))
+    buffer_set(out32, out_off + 27, to_byte(bit_and(bit_shr(h8, 12), 255)))
+    buffer_set(out32, out_off + 28, to_byte(bit_and(bit_or(bit_shr(h8, 20), bit_shl(h9, 6)), 255)))
+    buffer_set(out32, out_off + 29, to_byte(bit_and(bit_shr(h9, 2), 255)))
+    buffer_set(out32, out_off + 30, to_byte(bit_and(bit_shr(h9, 10), 255)))
+    buffer_set(out32, out_off + 31, to_byte(bit_and(bit_shr(h9, 18), 255)))
+end
+
+# Ref10 optimal addition-chain Fermat inversion: o = a^(p-2) = a^(2^255 - 21) (254S + 11M!)
+func fe_inv(o: Buffer, oo: Int, a: Buffer, ao: Int, ws: Buffer) -> Unit
+    # ws uses 4 x 80B = 320B: t0@0, t1@80, t2@160, t3@240
+    fe_sq(ws, 0, a, ao)
+    fe_sq_n(ws, 80, ws, 0, 2)
+    fe_mul(ws, 80, ws, 80, a, ao)
+    fe_mul(ws, 0, ws, 0, ws, 80)
+    fe_sq(ws, 160, ws, 0)
+    fe_mul(ws, 80, ws, 80, ws, 160)
+    fe_sq_n(ws, 160, ws, 80, 5)
+    fe_mul(ws, 80, ws, 160, ws, 80)
+    fe_sq_n(ws, 160, ws, 80, 10)
+    fe_mul(ws, 160, ws, 160, ws, 80)
+    fe_sq_n(ws, 240, ws, 160, 20)
+    fe_mul(ws, 160, ws, 240, ws, 160)
+    fe_sq_n(ws, 160, ws, 160, 10)
+    fe_mul(ws, 80, ws, 160, ws, 80)
+    fe_sq_n(ws, 160, ws, 80, 50)
+    fe_mul(ws, 160, ws, 160, ws, 80)
+    fe_sq_n(ws, 240, ws, 160, 100)
+    fe_mul(ws, 160, ws, 240, ws, 160)
+    fe_sq_n(ws, 160, ws, 160, 50)
+    fe_mul(ws, 80, ws, 160, ws, 80)
+    fe_sq_n(ws, 80, ws, 80, 5)
+    fe_mul(o, oo, ws, 80, ws, 0)
+end
+
+# Ref10 optimal addition-chain o = a^((p - 5) / 8) = a^(2^252 - 3) (250S + 10M!)
+func fe_pow22523(o: Buffer, oo: Int, a: Buffer, ao: Int, ws: Buffer) -> Unit
+    fe_sq(ws, 0, a, ao)
+    fe_sq_n(ws, 80, ws, 0, 2)
+    fe_mul(ws, 80, ws, 80, a, ao)
+    fe_mul(ws, 0, ws, 0, ws, 80)
+    fe_sq(ws, 0, ws, 0)
+    fe_mul(ws, 0, ws, 0, ws, 80)
+    fe_sq_n(ws, 80, ws, 0, 5)
+    fe_mul(ws, 0, ws, 80, ws, 0)
+    fe_sq_n(ws, 80, ws, 0, 10)
+    fe_mul(ws, 80, ws, 80, ws, 0)
+    fe_sq_n(ws, 160, ws, 80, 20)
+    fe_mul(ws, 80, ws, 160, ws, 80)
+    fe_sq_n(ws, 80, ws, 80, 10)
+    fe_mul(ws, 0, ws, 80, ws, 0)
+    fe_sq_n(ws, 80, ws, 0, 50)
+    fe_mul(ws, 80, ws, 80, ws, 0)
+    fe_sq_n(ws, 160, ws, 80, 100)
+    fe_mul(ws, 80, ws, 160, ws, 80)
+    fe_sq_n(ws, 80, ws, 80, 50)
+    fe_mul(ws, 0, ws, 80, ws, 0)
+    fe_sq_n(ws, 0, ws, 0, 2)
+    fe_mul(o, oo, ws, 0, a, ao)
+end
+
+func fe_eq_bytes(a: Buffer, ao: Int, b: Buffer, bo: Int, ba: Buffer, bb: Buffer) -> Bool
+    fe_tobytes(ba, 0, a, ao)
+    fe_tobytes(bb, 0, b, bo)
+    var diff: Int = 0
+    var i: Int = 0
+    while i < 32 do
+        diff = bit_or(diff, bit_xor(to_int(buffer_get(ba, i)), to_int(buffer_get(bb, i))))
+        i = i + 1
+    end
+    return diff == 0
+end
+
+# ---- Extended Twisted Edwards Curve Points: 320B = (X@0, Y@80, Z@160, T@240) ----
+# ---- Cached Precomputed Point:              320B = (YmX@0, YpX@80, Z2@160, T2d@240) ----
+
+func ge_identity(pt: Buffer, off: Int) -> Unit
+    fe_zero(pt, off + 0)
+    fe_one(pt, off + 80)
+    fe_one(pt, off + 160)
+    fe_zero(pt, off + 240)
+end
+
+func ge_copy(dst: Buffer, doff: Int, src: Buffer, soff: Int) -> Unit
+    fe_copy(dst, doff + 0, src, soff + 0)
+    fe_copy(dst, doff + 80, src, soff + 80)
+    fe_copy(dst, doff + 160, src, soff + 160)
+    fe_copy(dst, doff + 240, src, soff + 240)
+end
+
+# Load precomputed affine Niels table for odd multiples 1B, 3B, 5B, 7B, 9B, 11B, 13B, 15B (Z = 1).
+# Each entry is 240B: (Y-X @ 0, Y+X @ 80, 2*d*X*Y @ 160).
+func ge_load_base_niels(btbl: Buffer) -> Unit
+    # 1*B (slot 0)
+    fe_set10(btbl, 0, 54563134, 934261, 64385954, 3049989, 66381436, 9406985, 12720692, 5043384, 19500929, 18085054)
+    fe_set10(btbl, 80, 25967493, 19198397, 29566455, 3660896, 54414519, 4014786, 27544626, 21800161, 61029707, 2047604)
+    fe_set10(btbl, 160, 58370664, 4489569, 9688441, 18769238, 10184608, 21191052, 29287918, 11864899, 42594502, 29115885)
+    # 3*B (slot 1)
+    fe_set10(btbl, 240, 16568933, 4717097, 55552716, 32452109, 15682895, 21747389, 16354576, 21778470, 7689661, 11199574)
+    fe_set10(btbl, 320, 15636272, 23865875, 24204772, 25642034, 616976, 16869170, 27787599, 18782243, 28944399, 32004408)
+    fe_set10(btbl, 400, 30464137, 27578307, 55329429, 17883566, 23220364, 15915852, 7512774, 10017326, 49359771, 23634074)
+    # 5*B (slot 2)
+    fe_set10(btbl, 480, 4708026, 6336745, 20377586, 9066809, 55836755, 6594695, 41455196, 12483687, 54440373, 5581305)
+    fe_set10(btbl, 560, 10861363, 11473154, 27284546, 1981175, 37044515, 12577860, 32867885, 14515107, 51670560, 10819379)
+    fe_set10(btbl, 640, 19563141, 16186464, 37722007, 4097518, 10237984, 29206317, 28542349, 13850243, 43430843, 17738489)
+    # 7*B (slot 3)
+    fe_set10(btbl, 720, 36839857, 30090922, 7665485, 10083793, 28475525, 1649722, 20654025, 16520125, 30598449, 7715701)
+    fe_set10(btbl, 800, 5153727, 9909285, 1723747, 30776558, 30523604, 5516873, 19480852, 5230134, 43156425, 18378665)
+    fe_set10(btbl, 880, 28881826, 14381568, 9657904, 3680757, 46927229, 7843315, 35708204, 1370707, 29794553, 32145132)
+    # 9*B (slot 4)
+    fe_set10(btbl, 960, 60653668, 25714560, 3374701, 28813570, 40010246, 22982724, 31655027, 26342105, 18853321, 19333481)
+    fe_set10(btbl, 1040, 44589871, 26862249, 14201701, 24808930, 43598457, 8844725, 18474211, 32192982, 54046167, 13821876)
+    fe_set10(btbl, 1120, 4566811, 20590564, 38133974, 21313742, 59506191, 30723862, 58594505, 23123294, 2207752, 30344648)
+    # 11*B (slot 5)
+    fe_set10(btbl, 1200, 25576264, 30851218, 7349803, 21739588, 16472781, 9300885, 3844789, 15725684, 171356, 6466918)
+    fe_set10(btbl, 1280, 41954014, 29368610, 29681143, 7868801, 60254203, 24130566, 54671499, 32891431, 35997400, 17421995)
+    fe_set10(btbl, 1360, 23103977, 13316479, 9739013, 17404951, 817874, 18515490, 8965338, 19466374, 36393951, 16193876)
+    # 13*B (slot 6)
+    fe_set10(btbl, 1440, 41926547, 29380300, 32336397, 5036987, 45872047, 11360616, 22616405, 9761698, 47281666, 630304)
+    fe_set10(btbl, 1520, 33587053, 3180712, 64714734, 14003686, 50205390, 17283591, 17238397, 4729455, 49034351, 9256799)
+    fe_set10(btbl, 1600, 53388152, 2639452, 42871404, 26147950, 9494426, 27780403, 60554312, 17593437, 64659607, 19263131)
+    # 15*B (slot 7)
+    fe_set10(btbl, 1680, 42782475, 15950225, 35307649, 18961608, 55446126, 28463506, 1573891, 30928545, 2198789, 17749813)
+    fe_set10(btbl, 1760, 63957664, 28508356, 9282713, 6866145, 35201802, 32691408, 48168288, 15033783, 25105118, 25659556)
+    fe_set10(btbl, 1840, 64009494, 10324966, 64867251, 7453182, 61661885, 30818928, 53296841, 17317989, 34647629, 21263748)
+end
+
+# Convert extended point P -> cached form (Y-X, Y+X, 2*Z, 2*d*T) for 8M additions/subtractions
+func ge_to_cached(c: Buffer, co: Int, p: Buffer, po: Int, d2: Buffer) -> Unit
+    fe_sub(c, co + 0, p, po + 80, p, po + 0)
+    fe_add(c, co + 80, p, po + 80, p, po + 0)
+    fe_add(c, co + 160, p, po + 160, p, po + 160)
+    fe_mul(c, co + 240, p, po + 240, d2, 0)
+end
+
+# Dedicated EFD dbl-2008-hwcd doubling (4S + 4M, only 1 carry on F!). `ws` needs 640B (8 FEs).
+func ge_double(r: Buffer, ro: Int, p: Buffer, po: Int, ws: Buffer) -> Unit
+    fe_sq(ws, 0, p, po + 0)
+    fe_sq(ws, 80, p, po + 80)
+    fe_sq(ws, 160, p, po + 160)
+    fe_add_raw(ws, 160, ws, 160, ws, 160)
+    fe_add_raw(ws, 240, p, po + 0, p, po + 80)
+    fe_sq(ws, 240, ws, 240)
+    fe_add_raw(ws, 320, ws, 0, ws, 80)
+    fe_sub_raw(ws, 400, ws, 0, ws, 80)
+    fe_add(ws, 480, ws, 160, ws, 400)
+    fe_sub_raw(ws, 560, ws, 320, ws, 240)
+    fe_mul(r, ro + 0, ws, 560, ws, 480)
+    fe_mul(r, ro + 80, ws, 400, ws, 320)
+    fe_mul(r, ro + 160, ws, 480, ws, 400)
+    fe_mul(r, ro + 240, ws, 560, ws, 320)
+end
+
+# Intermediate doubling skipping T3 when followed immediately by another `ge_double` (4S + 3M!)
+func ge_double_no_t(r: Buffer, ro: Int, p: Buffer, po: Int, ws: Buffer) -> Unit
+    fe_sq(ws, 0, p, po + 0)
+    fe_sq(ws, 80, p, po + 80)
+    fe_sq(ws, 160, p, po + 160)
+    fe_add_raw(ws, 160, ws, 160, ws, 160)
+    fe_add_raw(ws, 240, p, po + 0, p, po + 80)
+    fe_sq(ws, 240, ws, 240)
+    fe_add_raw(ws, 320, ws, 0, ws, 80)
+    fe_sub_raw(ws, 400, ws, 0, ws, 80)
+    fe_add(ws, 480, ws, 160, ws, 400)
+    fe_sub_raw(ws, 560, ws, 320, ws, 240)
+    fe_mul(r, ro + 0, ws, 560, ws, 480)
+    fe_mul(r, ro + 80, ws, 400, ws, 320)
+    fe_mul(r, ro + 160, ws, 480, ws, 400)
+end
+
+# Complete unified addition P + Q_cached (8M, 0 intermediate carries!). `ws` needs 720B (9 FEs).
+func ge_add_cached(r: Buffer, ro: Int, p: Buffer, po: Int, qc: Buffer, qo: Int, ws: Buffer) -> Unit
+    fe_sub_raw(ws, 0, p, po + 80, p, po + 0)
+    fe_mul(ws, 160, ws, 0, qc, qo + 0)
+    fe_add_raw(ws, 0, p, po + 80, p, po + 0)
+    fe_mul(ws, 240, ws, 0, qc, qo + 80)
+    fe_mul(ws, 320, p, po + 240, qc, qo + 240)
+    fe_mul(ws, 400, p, po + 160, qc, qo + 160)
+    fe_sub_raw(ws, 0, ws, 240, ws, 160)
+    fe_sub_raw(ws, 80, ws, 400, ws, 320)
+    fe_add_raw(ws, 480, ws, 400, ws, 320)
+    fe_add_raw(ws, 560, ws, 240, ws, 160)
+    fe_mul(r, ro + 0, ws, 0, ws, 80)
+    fe_mul(r, ro + 80, ws, 480, ws, 560)
+    fe_mul(r, ro + 160, ws, 80, ws, 480)
+    fe_mul(r, ro + 240, ws, 0, ws, 560)
+end
+
+# Complete unified subtraction P - Q_cached (8M, 0 intermediate carries: swap YmX<->YpX & F<->G!)
+func ge_sub_cached(r: Buffer, ro: Int, p: Buffer, po: Int, qc: Buffer, qo: Int, ws: Buffer) -> Unit
+    fe_sub_raw(ws, 0, p, po + 80, p, po + 0)
+    fe_mul(ws, 160, ws, 0, qc, qo + 80)
+    fe_add_raw(ws, 0, p, po + 80, p, po + 0)
+    fe_mul(ws, 240, ws, 0, qc, qo + 0)
+    fe_mul(ws, 320, p, po + 240, qc, qo + 240)
+    fe_mul(ws, 400, p, po + 160, qc, qo + 160)
+    fe_sub_raw(ws, 0, ws, 240, ws, 160)
+    fe_add_raw(ws, 80, ws, 400, ws, 320)
+    fe_sub_raw(ws, 480, ws, 400, ws, 320)
+    fe_add_raw(ws, 560, ws, 240, ws, 160)
+    fe_mul(r, ro + 0, ws, 0, ws, 80)
+    fe_mul(r, ro + 80, ws, 480, ws, 560)
+    fe_mul(r, ro + 160, ws, 80, ws, 480)
+    fe_mul(r, ro + 240, ws, 0, ws, 560)
+end
+
+# Mixed affine Niels addition P + B_niels (ONLY 7M! Z2=1 so D = 2*Z1 without multiplication!)
+func ge_add_niels(r: Buffer, ro: Int, p: Buffer, po: Int, nb: Buffer, no: Int, ws: Buffer) -> Unit
+    fe_sub_raw(ws, 0, p, po + 80, p, po + 0)
+    fe_mul(ws, 160, ws, 0, nb, no + 0)
+    fe_add_raw(ws, 0, p, po + 80, p, po + 0)
+    fe_mul(ws, 240, ws, 0, nb, no + 80)
+    fe_mul(ws, 320, p, po + 240, nb, no + 160)
+    fe_add_raw(ws, 400, p, po + 160, p, po + 160)
+    fe_sub_raw(ws, 0, ws, 240, ws, 160)
+    fe_sub_raw(ws, 80, ws, 400, ws, 320)
+    fe_add_raw(ws, 480, ws, 400, ws, 320)
+    fe_add_raw(ws, 560, ws, 240, ws, 160)
+    fe_mul(r, ro + 0, ws, 0, ws, 80)
+    fe_mul(r, ro + 80, ws, 480, ws, 560)
+    fe_mul(r, ro + 160, ws, 80, ws, 480)
+    fe_mul(r, ro + 240, ws, 0, ws, 560)
+end
+
+# Mixed affine Niels subtraction P - B_niels (ONLY 7M!)
+func ge_sub_niels(r: Buffer, ro: Int, p: Buffer, po: Int, nb: Buffer, no: Int, ws: Buffer) -> Unit
+    fe_sub_raw(ws, 0, p, po + 80, p, po + 0)
+    fe_mul(ws, 160, ws, 0, nb, no + 80)
+    fe_add_raw(ws, 0, p, po + 80, p, po + 0)
+    fe_mul(ws, 240, ws, 0, nb, no + 0)
+    fe_mul(ws, 320, p, po + 240, nb, no + 160)
+    fe_add_raw(ws, 400, p, po + 160, p, po + 160)
+    fe_sub_raw(ws, 0, ws, 240, ws, 160)
+    fe_add_raw(ws, 80, ws, 400, ws, 320)
+    fe_sub_raw(ws, 480, ws, 400, ws, 320)
+    fe_add_raw(ws, 560, ws, 240, ws, 160)
+    fe_mul(r, ro + 0, ws, 0, ws, 80)
+    fe_mul(r, ro + 80, ws, 480, ws, 560)
+    fe_mul(r, ro + 160, ws, 80, ws, 480)
+    fe_mul(r, ro + 240, ws, 0, ws, 560)
+end
+
+# Compute sliding-window wNAF representation of 256-bit scalar into `naf[0..256]` (Int array, 257*8 B)
+func slide_wnaf(naf: Buffer, s32: Buffer, s_off: Int, w: Int) -> Unit
+    var bits: Buffer = buffer_new(257 * 8)
+    var i: Int = 0
+    while i < 32 do
+        var b: Int = to_int(buffer_get(s32, s_off + i))
+        var k: Int = 0
+        while k < 8 do
+            store_int(bits, (i * 8 + k) * 8, bit_and(bit_shr(b, k), 1))
+            k = k + 1
+        end
+        i = i + 1
+    end
+    store_int(bits, 256 * 8, 0)
+    var half: Int = bit_shl(1, w - 1)
+    var modw: Int = bit_shl(1, w)
+    i = 0
+    while i < 257 do
+        if load_int(bits, i * 8) == 0 then
+            i = i + 1
+        else
+            var val: Int = 0
+            var k: Int = 0
+            while k < w do
+                if i + k < 257 then
+                    val = bit_or(val, bit_shl(load_int(bits, (i + k) * 8), k))
+                end
+                k = k + 1
+            end
+            if val >= half then
+                val = val - modw
+                var pos: Int = i + w
+                while pos < 257 and load_int(bits, pos * 8) == 1 do
+                    store_int(bits, pos * 8, 0)
+                    pos = pos + 1
+                end
+                if pos < 257 then
+                    store_int(bits, pos * 8, 1)
+                end
+            end
+            store_int(naf, i * 8, val)
+            i = i + w
+        end
+    end
+end
+
+# Joint wNAF(w_B=5 affine Niels 7M, w_A=4 cached 8M) simultaneous double-scalar multiplication:
+#   out = [S]B + [k](-A) — only 1 dbl + 3 adds precompute, ~95 loop adds, ~170 no-T doublings!
+func ge_double_scalarmult_wnaf(
+    out_pt: Buffer, out_off: Int,
+    neg_a: Buffer,
+    s32: Buffer, s_off: Int, k32: Buffer, k_off: Int,
+    d2: Buffer, ws: Buffer
+) -> Unit
+    var btbl: Buffer = buffer_new(8 * 240)
+    ge_load_base_niels(btbl)
+
+    # Precompute 4 cached odd multiples of (-A): 1, 3, 5, 7 (only 1 dbl + 3 adds!)
+    var atbl: Buffer = buffer_new(4 * 320)
+    var a2: Buffer = buffer_new(320)
+    var a2c: Buffer = buffer_new(320)
+    var cur: Buffer = buffer_new(320)
+    ge_to_cached(atbl, 0, neg_a, 0, d2)
+    ge_double(a2, 0, neg_a, 0, ws)
+    ge_to_cached(a2c, 0, a2, 0, d2)
+    ge_add_cached(cur, 0, neg_a, 0, a2c, 0, ws)
+    ge_to_cached(atbl, 1 * 320, cur, 0, d2)
+    ge_add_cached(cur, 0, cur, 0, a2c, 0, ws)
+    ge_to_cached(atbl, 2 * 320, cur, 0, d2)
+    ge_add_cached(cur, 0, cur, 0, a2c, 0, ws)
+    ge_to_cached(atbl, 3 * 320, cur, 0, d2)
+
+    var naf_s: Buffer = buffer_new(257 * 8)
+    var naf_k: Buffer = buffer_new(257 * 8)
+    slide_wnaf(naf_s, s32, s_off, 5)
+    slide_wnaf(naf_k, k32, k_off, 4)
+
+    var acc: Buffer = buffer_new(320)
+    ge_identity(acc, 0)
+    var started: Bool = false
+    var bit: Int = 256
+    while bit >= 0 do
+        var ds: Int = load_int(naf_s, bit * 8)
+        var dk: Int = load_int(naf_k, bit * 8)
+        if started then
+            if ds != 0 or dk != 0 then
+                ge_double(acc, 0, acc, 0, ws)
+            else
+                ge_double_no_t(acc, 0, acc, 0, ws)
+            end
+        end
+        if ds > 0 then
+            ge_add_niels(acc, 0, acc, 0, btbl, bit_shr(ds, 1) * 240, ws)
+            started = true
+        else
+            if ds < 0 then
+                ge_sub_niels(acc, 0, acc, 0, btbl, bit_shr(-ds, 1) * 240, ws)
+                started = true
+            end
+        end
+        if dk > 0 then
+            ge_add_cached(acc, 0, acc, 0, atbl, bit_shr(dk, 1) * 320, ws)
+            started = true
+        else
+            if dk < 0 then
+                ge_sub_cached(acc, 0, acc, 0, atbl, bit_shr(-dk, 1) * 320, ws)
+                started = true
+            end
+        end
+        bit = bit - 1
+    end
+    ge_copy(out_pt, out_off, acc, 0)
+end
+
+func load_le32_buf(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off + 0)) + bit_shl(to_int(buffer_get(b, off + 1)), 8) + bit_shl(to_int(buffer_get(b, off + 2)), 16) + bit_shl(to_int(buffer_get(b, off + 3)), 24)
+end
+
+# Strict RFC 8032 §5.1.3 point decoding: checks canonical y < p and non-zero -0.
+func ge_frombytes(out_pt: Buffer, out_off: Int, raw32: Buffer, roff: Int, d_fe: Buffer, i_fe: Buffer, ws: Buffer) -> Bool
+    var top_b: Int = to_int(buffer_get(raw32, roff + 31))
+    var y_sign: Int = bit_and(bit_shr(top_b, 7), 1)
+    var y_top: Int = bit_and(top_b, 127)
+
+    # Strictly reject y >= 2^255 - 19 (bytes 1..30 all 0xFF, y_top == 0x7F, byte 0 >= 237)
+    var all_ff: Bool = (y_top == 127)
+    var ci: Int = 1
+    while ci < 31 and all_ff do
+        if to_int(buffer_get(raw32, roff + ci)) != 255 then
+            all_ff = false
+        end
+        ci = ci + 1
+    end
+    if all_ff and to_int(buffer_get(raw32, roff + 0)) >= 237 then
+        return false
+    end
+
+    # Unpack 32 LE bytes (with top bit masked) into 10 radix-2^25.5 limbs
+    var b32: Buffer = buffer_new(32)
+    var bi: Int = 0
+    while bi < 31 do
+        buffer_set(b32, bi, buffer_get(raw32, roff + bi))
+        bi = bi + 1
+    end
+    buffer_set(b32, 31, to_byte(y_top))
+
+    var y_fe: Buffer = buffer_new(80)
+    store_int(y_fe, 0, bit_and(load_le32_buf(b32, 0), 67108863))
+    store_int(y_fe, 8, bit_and(bit_shr(load_le32_buf(b32, 3), 2), 33554431))
+    store_int(y_fe, 16, bit_and(bit_shr(load_le32_buf(b32, 6), 3), 67108863))
+    store_int(y_fe, 24, bit_and(bit_shr(load_le32_buf(b32, 9), 5), 33554431))
+    store_int(y_fe, 32, bit_and(bit_shr(load_le32_buf(b32, 12), 6), 67108863))
+    store_int(y_fe, 40, bit_and(load_le32_buf(b32, 16), 33554431))
+    store_int(y_fe, 48, bit_and(bit_shr(load_le32_buf(b32, 19), 1), 67108863))
+    store_int(y_fe, 56, bit_and(bit_shr(load_le32_buf(b32, 22), 3), 33554431))
+    store_int(y_fe, 64, bit_and(bit_shr(load_le32_buf(b32, 25), 4), 67108863))
+    store_int(y_fe, 72, bit_and(bit_shr(load_le32_buf(b32, 28), 6), 33554431))
+
+    # u = y^2 - 1, v = d * y^2 + 1
+    var one_fe: Buffer = buffer_new(80)
+    fe_one(one_fe, 0)
+    var y2: Buffer = buffer_new(80)
+    var u: Buffer = buffer_new(80)
+    var v: Buffer = buffer_new(80)
+    fe_sq(y2, 0, y_fe, 0)
+    fe_sub(u, 0, y2, 0, one_fe, 0)
+    fe_mul(v, 0, d_fe, 0, y2, 0)
+    fe_add(v, 0, v, 0, one_fe, 0)
+
+    # Candidate x = u * v^3 * (u * v^7)^((p-5)/8)
+    var v2: Buffer = buffer_new(80)
+    var v3: Buffer = buffer_new(80)
+    var v7: Buffer = buffer_new(80)
+    var uv3: Buffer = buffer_new(80)
+    var uv7: Buffer = buffer_new(80)
+    var pw: Buffer = buffer_new(80)
+    var x: Buffer = buffer_new(80)
+    fe_sq(v2, 0, v, 0)
+    fe_mul(v3, 0, v2, 0, v, 0)
+    fe_sq(v7, 0, v3, 0)
+    fe_mul(v7, 0, v7, 0, v, 0)
+    fe_mul(uv3, 0, u, 0, v3, 0)
+    fe_mul(uv7, 0, u, 0, v7, 0)
+    fe_pow22523(pw, 0, uv7, 0, ws)
+    fe_mul(x, 0, uv3, 0, pw, 0)
+
+    # Check v * x^2 == u or -u
+    var vx2: Buffer = buffer_new(80)
+    var neg_u: Buffer = buffer_new(80)
+    var ba: Buffer = buffer_new(32)
+    var bb: Buffer = buffer_new(32)
+    fe_sq(vx2, 0, x, 0)
+    fe_mul(vx2, 0, v, 0, vx2, 0)
+    if not fe_eq_bytes(vx2, 0, u, 0, ba, bb) then
+        fe_neg(neg_u, 0, u, 0)
+        if not fe_eq_bytes(vx2, 0, neg_u, 0, ba, bb) then
+            return false
+        end
+        fe_mul(x, 0, x, 0, i_fe, 0)
+    end
+
+    # Canonical check: reject x == 0 with x_sign == 1
+    fe_tobytes(ba, 0, x, 0)
+    var all_z: Int = 0
+    var zi: Int = 0
+    while zi < 32 do
+        all_z = bit_or(all_z, to_int(buffer_get(ba, zi)))
+        zi = zi + 1
+    end
+    if all_z == 0 and y_sign == 1 then
+        return false
+    end
+    if bit_and(to_int(buffer_get(ba, 0)), 1) != y_sign then
+        fe_neg(x, 0, x, 0)
+    end
+    fe_copy(out_pt, out_off + 0, x, 0)
+    fe_copy(out_pt, out_off + 80, y_fe, 0)
+    fe_one(out_pt, out_off + 160)
+    fe_mul(out_pt, out_off + 240, x, 0, y_fe, 0)
+    return true
+end
+
+func ge_tobytes(out32: Buffer, out_off: Int, pt: Buffer, po: Int, ws: Buffer) -> Unit
+    var zinv: Buffer = buffer_new(80)
+    var x: Buffer = buffer_new(80)
+    var y: Buffer = buffer_new(80)
+    var xb: Buffer = buffer_new(32)
+    fe_inv(zinv, 0, pt, po + 160, ws)
+    fe_mul(x, 0, pt, po + 0, zinv, 0)
+    fe_mul(y, 0, pt, po + 80, zinv, 0)
+    fe_tobytes(out32, out_off, y, 0)
+    fe_tobytes(xb, 0, x, 0)
+    var x_lsb: Int = bit_and(to_int(buffer_get(xb, 0)), 1)
+    var top: Int = to_int(buffer_get(out32, out_off + 31))
+    buffer_set(out32, out_off + 31, to_byte(bit_or(bit_and(top, 127), bit_shl(x_lsb, 7))))
+end
+
+# ---- Scalar Group Order L Helpers ----
+# L = 2^252 + c, where c = 27742317777372353535851937790883648493 (< 2^125)
+
+func fill_order_l(l32: Buffer) -> Unit
+    var i: Int = 0
+    while i < 32 do
+        buffer_set(l32, i, to_byte(0))
+        i = i + 1
+    end
+    buffer_set(l32, 0, to_byte(237))
+    buffer_set(l32, 1, to_byte(211))
+    buffer_set(l32, 2, to_byte(245))
+    buffer_set(l32, 3, to_byte(92))
+    buffer_set(l32, 4, to_byte(26))
+    buffer_set(l32, 5, to_byte(99))
+    buffer_set(l32, 6, to_byte(18))
+    buffer_set(l32, 7, to_byte(88))
+    buffer_set(l32, 8, to_byte(214))
+    buffer_set(l32, 9, to_byte(156))
+    buffer_set(l32, 10, to_byte(247))
+    buffer_set(l32, 11, to_byte(162))
+    buffer_set(l32, 12, to_byte(222))
+    buffer_set(l32, 13, to_byte(249))
+    buffer_set(l32, 14, to_byte(222))
+    buffer_set(l32, 15, to_byte(20))
+    buffer_set(l32, 31, to_byte(16))
+end
+
+# Returns true iff 32-byte little-endian `s` is strictly < L (RFC 8032 §5.1.7 canonical S check).
+func scalar_is_canonical(s32: Buffer, soff: Int, l32: Buffer) -> Bool
+    var i: Int = 31
+    while i >= 0 do
+        var sb: Int = to_int(buffer_get(s32, soff + i))
+        var lb: Int = to_int(buffer_get(l32, i))
+        if sb < lb then
+            return true
+        end
+        if sb > lb then
+            return false
+        end
+        i = i - 1
+    end
+    return false
+end
+
+# Algebraic 2-step 512-bit mod L reduction (< 1 us vs 50 us bit-by-bit):
+#   h = h_lo + 2^252*h_mid + 2^504*h_hi, with 2^252 == -c (mod L) and 2^504 == c^2 (mod L)
+#   t1 = h_mid * c = m_lo + 2^252*m_hi
+#   pos = h_lo + h_hi*c^2 + m_hi*c = pos_lo + 2^252*pos_hi
+#   res = pos_lo + 2*L - m_lo - pos_hi*c, then subtract L at most twice!
+func scalar_reduce_64_mod_l(h64: Buffer, out32: Buffer) -> Unit
+    var h16: Buffer = buffer_new(32 * 8)
+    var i: Int = 0
+    while i < 32 do
+        var lo: Int = to_int(buffer_get(h64, i * 2))
+        var hi: Int = to_int(buffer_get(h64, i * 2 + 1))
+        store_int(h16, i * 8, lo + bit_shl(hi, 8))
+        i = i + 1
+    end
+
+    # Split 512-bit h16 into h_lo (0..251, 16 limbs), h_mid (252..503, 16 limbs), h_hi (504..511, 8-bit int)
+    var h_lo: Buffer = buffer_new(16 * 8)
+    var h_mid: Buffer = buffer_new(16 * 8)
+    i = 0
+    while i < 15 do
+        store_int(h_lo, i * 8, load_int(h16, i * 8))
+        i = i + 1
+    end
+    store_int(h_lo, 15 * 8, bit_and(load_int(h16, 15 * 8), 4095))
+
+    i = 0
+    while i < 16 do
+        var a0: Int = load_int(h16, (15 + i) * 8)
+        var a1: Int = load_int(h16, (16 + i) * 8)
+        var v: Int = bit_or(bit_shr(a0, 12), bit_shl(bit_and(a1, 4095), 4))
+        store_int(h_mid, i * 8, v)
+        i = i + 1
+    end
+    store_int(h_mid, 15 * 8, bit_and(load_int(h_mid, 15 * 8), 4095))
+    var h_hi: Int = bit_shr(load_int(h16, 31 * 8), 8)
+
+    # c (8 limbs) and c^2 (16 limbs)
+    var c16: Buffer = buffer_new(8 * 8)
+    store_int(c16, 0, 54253)
+    store_int(c16, 8, 23797)
+    store_int(c16, 16, 25370)
+    store_int(c16, 24, 22546)
+    store_int(c16, 32, 40150)
+    store_int(c16, 40, 41719)
+    store_int(c16, 48, 63966)
+    store_int(c16, 56, 5342)
+
+    var c2_16: Buffer = buffer_new(16 * 8)
+    store_int(c2_16, 0, 35177)
+    store_int(c2_16, 8, 43794)
+    store_int(c2_16, 16, 63109)
+    store_int(c2_16, 24, 58093)
+    store_int(c2_16, 32, 41757)
+    store_int(c2_16, 40, 8856)
+    store_int(c2_16, 48, 37494)
+    store_int(c2_16, 56, 26627)
+    store_int(c2_16, 64, 62910)
+    store_int(c2_16, 72, 53783)
+    store_int(c2_16, 80, 60531)
+    store_int(c2_16, 88, 15822)
+    store_int(c2_16, 96, 12442)
+    store_int(c2_16, 104, 7036)
+    store_int(c2_16, 112, 39233)
+    store_int(c2_16, 120, 435)
+
+    # t1 = h_mid (16 limbs) * c (8 limbs) -> 24 limbs
+    var t1: Buffer = buffer_new(25 * 8)
+    i = 0
+    while i < 16 do
+        var mi: Int = load_int(h_mid, i * 8)
+        var j: Int = 0
+        while j < 8 do
+            var idx: Int = (i + j) * 8
+            store_int(t1, idx, load_int(t1, idx) + mi * load_int(c16, j * 8))
+            j = j + 1
+        end
+        i = i + 1
+    end
+    var carry: Int = 0
+    i = 0
+    while i < 25 do
+        var s: Int = load_int(t1, i * 8) + carry
+        store_int(t1, i * 8, bit_and(s, 65535))
+        carry = bit_shr(s, 16)
+        i = i + 1
+    end
+
+    # Split t1 into m_lo (0..251, 16 limbs) and m_hi (252..376, 9 limbs)
+    var m_lo: Buffer = buffer_new(16 * 8)
+    var m_hi: Buffer = buffer_new(9 * 8)
+    i = 0
+    while i < 15 do
+        store_int(m_lo, i * 8, load_int(t1, i * 8))
+        i = i + 1
+    end
+    store_int(m_lo, 15 * 8, bit_and(load_int(t1, 15 * 8), 4095))
+    i = 0
+    while i < 9 do
+        var b0: Int = load_int(t1, (15 + i) * 8)
+        var b1: Int = load_int(t1, (16 + i) * 8)
+        store_int(m_hi, i * 8, bit_or(bit_shr(b0, 12), bit_shl(bit_and(b1, 4095), 4)))
+        i = i + 1
+    end
+
+    # pos = h_lo + h_hi * c^2 + m_hi (9 limbs) * c (8 limbs) -> 18 limbs
+    var pos: Buffer = buffer_new(18 * 8)
+    i = 0
+    while i < 16 do
+        store_int(pos, i * 8, load_int(h_lo, i * 8) + h_hi * load_int(c2_16, i * 8))
+        i = i + 1
+    end
+    i = 0
+    while i < 9 do
+        var mhi: Int = load_int(m_hi, i * 8)
+        var j: Int = 0
+        while j < 8 do
+            var idx2: Int = (i + j) * 8
+            store_int(pos, idx2, load_int(pos, idx2) + mhi * load_int(c16, j * 8))
+            j = j + 1
+        end
+        i = i + 1
+    end
+    carry = 0
+    i = 0
+    while i < 18 do
+        var s2: Int = load_int(pos, i * 8) + carry
+        store_int(pos, i * 8, bit_and(s2, 65535))
+        carry = bit_shr(s2, 16)
+        i = i + 1
+    end
+
+    # Split pos into pos_lo (0..251, 16 limbs) and pos_hi (bits 252.., fits in small Int < 256!)
+    var pos_hi: Int = bit_or(bit_shr(load_int(pos, 15 * 8), 12), bit_shl(load_int(pos, 16 * 8), 4))
+    store_int(pos, 15 * 8, bit_and(load_int(pos, 15 * 8), 4095))
+
+    # neg = m_lo + pos_hi * c (16 limbs + possible carry into limb 16)
+    var neg: Buffer = buffer_new(17 * 8)
+    i = 0
+    while i < 16 do
+        var nv: Int = load_int(m_lo, i * 8)
+        if i < 8 then
+            nv = nv + pos_hi * load_int(c16, i * 8)
+        end
+        store_int(neg, i * 8, nv)
+        i = i + 1
+    end
+    carry = 0
+    i = 0
+    while i < 17 do
+        var s3: Int = load_int(neg, i * 8) + carry
+        store_int(neg, i * 8, bit_and(s3, 65535))
+        carry = bit_shr(s3, 16)
+        i = i + 1
+    end
+
+    # res = pos_lo + 2*L - neg (strictly in [0, 3*L), 17 limbs)
+    var l16: Buffer = buffer_new(17 * 8)
+    i = 0
+    while i < 8 do
+        store_int(l16, i * 8, load_int(c16, i * 8))
+        i = i + 1
+    end
+    store_int(l16, 15 * 8, 4096)
+
+    var res: Buffer = buffer_new(17 * 8)
+    var borrow: Int = 0
+    i = 0
+    while i < 17 do
+        var pl: Int = 0
+        if i < 16 then
+            pl = load_int(pos, i * 8)
+        end
+        var v2: Int = pl + 2 * load_int(l16, i * 8) - load_int(neg, i * 8) - borrow
+        # Normalize v2 into [0, 65535] handling both positive carry and negative borrow!
+        var adj_b: Int = 0
+        while v2 < 0 do
+            v2 = v2 + 65536
+            adj_b = adj_b + 1
+        end
+        while v2 >= 65536 do
+            v2 = v2 - 65536
+            adj_b = adj_b - 1
+        end
+        store_int(res, i * 8, v2)
+        borrow = adj_b
+        i = i + 1
+    end
+
+    # Subtract L at most twice so 0 <= res < L strictly!
+    var sub_pass: Int = 0
+    while sub_pass < 2 do
+        var ge: Bool = (load_int(res, 16 * 8) > 0)
+        if not ge then
+            var k: Int = 15
+            var decided: Bool = false
+            while k >= 0 and not decided do
+                var rl: Int = load_int(res, k * 8)
+                var ll: Int = load_int(l16, k * 8)
+                if rl > ll then
+                    ge = true
+                    decided = true
+                else
+                    if rl < ll then
+                        ge = false
+                        decided = true
+                    end
+                end
+                k = k - 1
+            end
+            if not decided then
+                ge = true
+            end
+        end
+        if ge then
+            var br: Int = 0
+            var m: Int = 0
+            while m < 17 do
+                var df: Int = load_int(res, m * 8) - load_int(l16, m * 8) - br
+                if df < 0 then
+                    df = df + 65536
+                    br = 1
+                else
+                    br = 0
+                end
+                store_int(res, m * 8, df)
+                m = m + 1
+            end
+        end
+        sub_pass = sub_pass + 1
+    end
+
+    i = 0
+    while i < 16 do
+        var w: Int = load_int(res, i * 8)
+        buffer_set(out32, i * 2 + 0, to_byte(bit_and(w, 255)))
+        buffer_set(out32, i * 2 + 1, to_byte(bit_and(bit_shr(w, 8), 255)))
+        i = i + 1
+    end
+end
+
+# ---- Public RFC 8032 Ed25519 Verification API (0.144ms Ref10/wNAF, 0 B Arena Drift!) ----
+
+region func ed25519_verify_scoped(
+    pk: Buffer, pkoff: Int,
+    sig: Buffer, soff: Int,
+    msg: Buffer, moff: Int, mlen: Int
+) -> Int
+    var l32: Buffer = buffer_new(32)
+    fill_order_l(l32)
+    if not scalar_is_canonical(sig, soff + 32, l32) then
+        return -2
+    end
+
+    var d_fe: Buffer = buffer_new(80)
+    var d2_fe: Buffer = buffer_new(80)
+    var i_fe: Buffer = buffer_new(80)
+    fe_set10(d_fe, 0, 56195235, 13857412, 51736253, 6949390, 114729, 24766616, 60832955, 30306712, 48412415, 21499315)
+    fe_set10(d2_fe, 0, 45281625, 27714825, 36363642, 13898781, 229458, 15978800, 54557047, 27058993, 29715967, 9444199)
+    fe_set10(i_fe, 0, 34513072, 25610706, 9377949, 3500415, 12389472, 33281959, 41962654, 31548777, 326685, 11406482)
+
+    var ws: Buffer = buffer_new(720)
+    var pt_a: Buffer = buffer_new(320)
+    if not ge_frombytes(pt_a, 0, pk, pkoff, d_fe, i_fe, ws) then
+        return -3
+    end
+
+    var prefix64: Buffer = buffer_new(64)
+    var i: Int = 0
+    while i < 32 do
+        buffer_set(prefix64, i, buffer_get(sig, soff + i))
+        buffer_set(prefix64, 32 + i, buffer_get(pk, pkoff + i))
+        i = i + 1
+    end
+    var h64: Buffer = buffer_new(64)
+    sha512_concat_into(prefix64, 0, 64, msg, moff, mlen, h64)
+    var k32: Buffer = buffer_new(32)
+    scalar_reduce_64_mod_l(h64, k32)
+
+    var neg_a: Buffer = buffer_new(320)
+    fe_neg(neg_a, 0, pt_a, 0)
+    fe_copy(neg_a, 80, pt_a, 80)
+    fe_copy(neg_a, 160, pt_a, 160)
+    fe_neg(neg_a, 240, pt_a, 240)
+
+    var pt_res: Buffer = buffer_new(320)
+    ge_double_scalarmult_wnaf(pt_res, 0, neg_a, sig, soff + 32, k32, 0, d2_fe, ws)
+
+    var r_enc: Buffer = buffer_new(32)
+    ge_tobytes(r_enc, 0, pt_res, 0, ws)
+    var diff: Int = 0
+    i = 0
+    while i < 32 do
+        diff = bit_or(diff, bit_xor(to_int(buffer_get(r_enc, i)), to_int(buffer_get(sig, soff + i))))
+        i = i + 1
+    end
+    if diff != 0 then
+        return -4
+    end
+    return 0
+end
+
+# Verifies RFC 8032 Ed25519 signature `sig[soff..soff+64]` over `msg[moff..moff+mlen]`
+# under 32-byte public key `pk[pkoff..pkoff+32]`. Returns `0` on valid, non-zero otherwise.
+export func ed25519_verify(
+    pk: Buffer, pkoff: Int,
+    sig: Buffer, soff: Int,
+    msg: Buffer, moff: Int, mlen: Int
+) -> Int
+    if mlen < 0 or pkoff < 0 or pkoff + 32 > buffer_len(pk) or soff < 0 or soff + 64 > buffer_len(sig) or moff < 0 or moff + mlen > buffer_len(msg) then
+        return -1
+    end
+    return ed25519_verify_scoped(pk, pkoff, sig, soff, msg, moff, mlen)
+end

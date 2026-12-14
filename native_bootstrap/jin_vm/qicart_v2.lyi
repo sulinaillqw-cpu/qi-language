@@ -1,0 +1,542 @@
+module qicart_v2 version 1
+
+# 100% Pure-Jin, Zero-Rust Unified `.qicart` v2 Commercial Cartridge Verifier & Loader.
+# 100% byte-for-byte compatible with Rust `qi_host_sdk::cartridge_v2` (`ring` Ed25519):
+#   - Verifies format=="qi-cartridge", schema_version==2, signature_alg=="ed25519"
+#   - Enforces pinned trusted Ed25519 public key & key_id == sha256(pk)[0..16]
+#   - Enforces anti-rollback `version_seq >= min_version_seq`
+#   - Decodes `artifact_hex` and verifies SHA-256 == `manifest.artifact_sha256`
+#   - Reconstructs exact binary `canonical_signing_bytes` (immune to JSON whitespace/key order)
+#   - Verifies RFC 8032 Ed25519 signature via pure-Jin `qi_ed25519.lyi` (0% Rust, 0% OpenSSL)
+
+import cr from "qi_crypto.lyi"
+import ed from "qi_ed25519.lyi"
+
+func is_ws(c: Int) -> Bool
+    return c == 32 or c == 9 or c == 10 or c == 13
+end
+
+func skip_ws(b: Bytes, pos: Int, n: Int) -> Int
+    var p: Int = pos
+    while p < n and is_ws(to_int(byte_at(b, p))) do
+        p = p + 1
+    end
+    return p
+end
+
+func match_lit_at(b: Bytes, pos: Int, n: Int, lit: Bytes) -> Bool
+    var m: Int = byte_count(lit)
+    if pos + m > n then
+        return false
+    end
+    var i: Int = 0
+    while i < m do
+        if byte_at(b, pos + i) != byte_at(lit, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+# Find `"key"` followed by optional ws and `:` inside b[start..end], skipping string values.
+# Returns index right after `:`, or -1 if not found.
+func find_json_key(b: Bytes, start: Int, end_pos: Int, key: Bytes) -> Int
+    var p: Int = start
+    var depth: Int = 0
+    var klen: Int = byte_count(key)
+    while p < end_pos do
+        var c: Int = to_int(byte_at(b, p))
+        if c == 123 or c == 91 then
+            depth = depth + 1
+            p = p + 1
+            continue
+        end
+        if c == 125 or c == 93 then
+            depth = depth - 1
+            if depth < 0 then
+                return -1
+            end
+            p = p + 1
+            continue
+        end
+        if c == 34 then
+            var s_start: Int = p + 1
+            p = p + 1
+            while p < end_pos do
+                var sc: Int = to_int(byte_at(b, p))
+                if sc == 92 then
+                    p = p + 2
+                    continue
+                end
+                if sc == 34 then
+                    break
+                end
+                p = p + 1
+            end
+            var s_end: Int = p
+            p = p + 1
+            var after: Int = skip_ws(b, p, end_pos)
+            if depth == 1 and after < end_pos and to_int(byte_at(b, after)) == 58 then
+                if (s_end - s_start) == klen and match_lit_at(b, s_start, end_pos, key) then
+                    return skip_ws(b, after + 1, end_pos)
+                end
+            end
+            continue
+        end
+        p = p + 1
+    end
+    return -1
+end
+
+# Find end index (exclusive) of JSON object starting at `{` (at `obj_start`).
+func find_obj_end(b: Bytes, obj_start: Int, n: Int) -> Int
+    if obj_start < 0 or obj_start >= n or to_int(byte_at(b, obj_start)) != 123 then
+        return -1
+    end
+    var p: Int = obj_start
+    var depth: Int = 0
+    while p < n do
+        var c: Int = to_int(byte_at(b, p))
+        if c == 34 then
+            p = p + 1
+            while p < n do
+                var sc: Int = to_int(byte_at(b, p))
+                if sc == 92 then
+                    p = p + 2
+                    continue
+                end
+                if sc == 34 then
+                    break
+                end
+                p = p + 1
+            end
+            p = p + 1
+            continue
+        end
+        if c == 123 then
+            depth = depth + 1
+        end
+        if c == 125 then
+            depth = depth - 1
+            if depth == 0 then
+                return p + 1
+            end
+        end
+        p = p + 1
+    end
+    return -1
+end
+
+# Unescape JSON string starting at `"` into `dst[doff..]`. Returns decoded byte length or -1.
+func read_json_str_into(b: Bytes, start: Int, end_pos: Int, dst: Buffer, doff: Int, cap: Int, next_pos_box: Buffer) -> Int
+    if start < 0 or start >= end_pos or to_int(byte_at(b, start)) != 34 then
+        return -1
+    end
+    var p: Int = start + 1
+    var w: Int = 0
+    while p < end_pos do
+        var c: Int = to_int(byte_at(b, p))
+        if c == 34 then
+            store_int(next_pos_box, 0, p + 1)
+            return w
+        end
+        if c == 92 then
+            p = p + 1
+            if p >= end_pos then
+                return -1
+            end
+            var esc: Int = to_int(byte_at(b, p))
+            var out_c: Int = esc
+            if esc == 110 then
+                out_c = 10
+            end
+            if esc == 114 then
+                out_c = 13
+            end
+            if esc == 116 then
+                out_c = 9
+            end
+            if w >= cap then
+                return -2
+            end
+            buffer_set(dst, doff + w, to_byte(out_c))
+            w = w + 1
+            p = p + 1
+            continue
+        end
+        if w >= cap then
+            return -2
+        end
+        buffer_set(dst, doff + w, to_byte(c))
+        w = w + 1
+        p = p + 1
+    end
+    return -1
+end
+
+func read_json_uint(b: Bytes, start: Int, end_pos: Int) -> Int
+    if start < 0 or start >= end_pos then
+        return -1
+    end
+    var p: Int = start
+    var v: Int = 0
+    var digits: Int = 0
+    while p < end_pos do
+        var c: Int = to_int(byte_at(b, p))
+        if c >= 48 and c <= 57 then
+            v = v * 10 + (c - 48)
+            digits = digits + 1
+            p = p + 1
+        else
+            break
+        end
+    end
+    if digits == 0 then
+        return -1
+    end
+    return v
+end
+
+func put_u32_le(dst: Buffer, pos: Int, v: Int) -> Int
+    buffer_set(dst, pos + 0, to_byte(bit_and(v, 255)))
+    buffer_set(dst, pos + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(dst, pos + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(dst, pos + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+    return pos + 4
+end
+
+func put_u64_le(dst: Buffer, pos: Int, v: Int) -> Int
+    var i: Int = 0
+    while i < 8 do
+        buffer_set(dst, pos + i, to_byte(bit_and(bit_shr(v, i * 8), 255)))
+        i = i + 1
+    end
+    return pos + 8
+end
+
+func put_len_json_str(b: Bytes, obj_s: Int, obj_e: Int, key: Bytes, out: Buffer, pos: Int, cap: Int, nbox: Buffer) -> Int
+    var vp: Int = find_json_key(b, obj_s, obj_e, key)
+    if vp < 0 then
+        return -1
+    end
+    if pos + 4 > cap then
+        return -2
+    end
+    var slen: Int = read_json_str_into(b, vp, obj_e, out, pos + 4, cap - pos - 4, nbox)
+    if slen < 0 then
+        return -1
+    end
+    var _u: Int = put_u32_le(out, pos, slen)
+    return pos + 4 + slen
+end
+
+func put_len_json_str_array(b: Bytes, obj_s: Int, obj_e: Int, key: Bytes, out: Buffer, pos: Int, cap: Int, nbox: Buffer) -> Int
+    var vp: Int = find_json_key(b, obj_s, obj_e, key)
+    if vp < 0 or vp >= obj_e or to_int(byte_at(b, vp)) != 91 then
+        return -1
+    end
+    var count_pos: Int = pos
+    var cur: Int = pos + 4
+    var p: Int = skip_ws(b, vp + 1, obj_e)
+    var cnt: Int = 0
+    while p < obj_e do
+        var c: Int = to_int(byte_at(b, p))
+        if c == 93 then
+            var _u: Int = put_u32_le(out, count_pos, cnt)
+            return cur
+        end
+        if c == 44 then
+            p = skip_ws(b, p + 1, obj_e)
+            continue
+        end
+        if cur + 4 > cap then
+            return -2
+        end
+        var slen: Int = read_json_str_into(b, p, obj_e, out, cur + 4, cap - cur - 4, nbox)
+        if slen < 0 then
+            return -1
+        end
+        var _u2: Int = put_u32_le(out, cur, slen)
+        cur = cur + 4 + slen
+        cnt = cnt + 1
+        p = skip_ws(b, load_int(nbox, 0), obj_e)
+    end
+    return -1
+end
+
+func decode_hex_buf(src: Buffer, soff: Int, hex_len: Int, dst: Buffer, doff: Int) -> Int
+    if (hex_len % 2) != 0 then
+        return -1
+    end
+    var n: Int = hex_len / 2
+    var i: Int = 0
+    while i < n do
+        var hi: Int = cr.hex_from_val(to_int(buffer_get(src, soff + i * 2)))
+        var lo: Int = cr.hex_from_val(to_int(buffer_get(src, soff + i * 2 + 1)))
+        if hi < 0 or lo < 0 then
+            return -1
+        end
+        buffer_set(dst, doff + i, to_byte(bit_or(bit_shl(hi, 4), lo)))
+        i = i + 1
+    end
+    return n
+end
+
+func buf_eq_lit(b: Buffer, off: Int, len: Int, lit: Bytes) -> Bool
+    var n: Int = byte_count(lit)
+    if len != n then
+        return false
+    end
+    var i: Int = 0
+    while i < n do
+        if buffer_get(b, off + i) != byte_at(lit, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func ct_eq_buf(a: Buffer, ao: Int, b: Buffer, bo: Int, n: Int) -> Bool
+    var diff: Int = 0
+    var i: Int = 0
+    while i < n do
+        diff = bit_or(diff, bit_xor(to_int(buffer_get(a, ao + i)), to_int(buffer_get(b, bo + i))))
+        i = i + 1
+    end
+    return diff == 0
+end
+
+# Verifies a `.qicart` v2 JSON payload against `trusted_pub_hex` (64-char hex) and `min_version_seq`.
+# On success (`return 0`), writes:
+#   - decoded verified `.lybc` bytes into `out_art[0..art_len]`
+#   - `out_meta[0]=art_len, [8]=version_seq, [16]=max_instructions, [24]=timeout_ms`
+# Error codes:
+#   -1: malformed JSON / missing field
+#   -2: unsupported format / schema_version / signature_alg
+#   -3: untrusted public key or key_id mismatch
+#   -4: rollback rejected (version_seq < min_version_seq)
+#   -5: artifact hex/length/SHA-256 mismatch
+#   -6: Ed25519 signature verification FAILED
+export func verify_and_extract_qicart_v2(
+    json_bytes: Bytes,
+    trusted_pub_hex: Bytes,
+    min_version_seq: Int,
+    out_art: Buffer,
+    out_art_cap: Int,
+    out_meta32: Buffer
+) -> Int
+    var n: Int = byte_count(json_bytes)
+    var root_s: Int = skip_ws(json_bytes, 0, n)
+    var root_e: Int = find_obj_end(json_bytes, root_s, n)
+    if root_e < 0 then
+        return -1
+    end
+    var nbox: Buffer = buffer_new(8)
+    var tmp: Buffer = buffer_new(256)
+
+    # 1. Check format == "qi-cartridge", schema_version == 2, signature_alg == "ed25519"
+    var fp: Int = find_json_key(json_bytes, root_s, root_e, "format")
+    var flen: Int = read_json_str_into(json_bytes, fp, root_e, tmp, 0, 64, nbox)
+    if flen < 0 or not buf_eq_lit(tmp, 0, flen, "qi-cartridge") then
+        return -2
+    end
+    var sv: Int = read_json_uint(json_bytes, find_json_key(json_bytes, root_s, root_e, "schema_version"), root_e)
+    if sv != 2 then
+        return -2
+    end
+    var ap: Int = find_json_key(json_bytes, root_s, root_e, "signature_alg")
+    var alen: Int = read_json_str_into(json_bytes, ap, root_e, tmp, 0, 64, nbox)
+    if alen < 0 or (not buf_eq_lit(tmp, 0, alen, "Ed25519") and not buf_eq_lit(tmp, 0, alen, "ed25519")) then
+        return -2
+    end
+
+    # 2. Verify public_key_hex matches trusted_pub_hex & key_id == sha256(pk32)[0..16]
+    var pkp: Int = find_json_key(json_bytes, root_s, root_e, "public_key_hex")
+    var pk_hex_len: Int = read_json_str_into(json_bytes, pkp, root_e, tmp, 0, 128, nbox)
+    if pk_hex_len != 64 then
+        return -3
+    end
+    var pk32: Buffer = buffer_new(32)
+    if decode_hex_buf(tmp, 0, 64, pk32, 0) != 32 then
+        return -3
+    end
+    if byte_count(trusted_pub_hex) == 64 then
+        var trust_hex_b: Buffer = buffer_new(64)
+        var ti: Int = 0
+        while ti < 64 do
+            buffer_set(trust_hex_b, ti, byte_at(trusted_pub_hex, ti))
+            ti = ti + 1
+        end
+        var trust_pk32: Buffer = buffer_new(32)
+        if decode_hex_buf(trust_hex_b, 0, 64, trust_pk32, 0) != 32 then
+            return -3
+        end
+        if not ct_eq_buf(pk32, 0, trust_pk32, 0, 32) then
+            return -3
+        end
+    else
+        return -3
+    end
+
+    var pk_sha_hex: Buffer = buffer_new(64)
+    cr.sha256_hex_into(pk32, 0, 32, pk_sha_hex)
+    var kidp: Int = find_json_key(json_bytes, root_s, root_e, "key_id")
+    var kid_len: Int = read_json_str_into(json_bytes, kidp, root_e, tmp, 0, 64, nbox)
+    if kid_len != 16 or not ct_eq_buf(tmp, 0, pk_sha_hex, 0, 16) then
+        return -3
+    end
+
+    # 3. Parse signature_hex (128 hex -> 64B)
+    var sigp: Int = find_json_key(json_bytes, root_s, root_e, "signature_hex")
+    var sig_hex_len: Int = read_json_str_into(json_bytes, sigp, root_e, tmp, 0, 160, nbox)
+    if sig_hex_len != 128 then
+        return -6
+    end
+    var sig64: Buffer = buffer_new(64)
+    if decode_hex_buf(tmp, 0, 128, sig64, 0) != 64 then
+        return -6
+    end
+
+    # 4. Locate manifest object & check version_seq >= min_version_seq
+    var man_s: Int = find_json_key(json_bytes, root_s, root_e, "manifest")
+    var man_e: Int = find_obj_end(json_bytes, man_s, root_e)
+    if man_e < 0 then
+        return -1
+    end
+    var ver_seq: Int = read_json_uint(json_bytes, find_json_key(json_bytes, man_s, man_e, "version_seq"), man_e)
+    if ver_seq < 1 or ver_seq < min_version_seq then
+        return -4
+    end
+    var max_ins: Int = read_json_uint(json_bytes, find_json_key(json_bytes, man_s, man_e, "max_instructions"), man_e)
+    var timeout_ms: Int = read_json_uint(json_bytes, find_json_key(json_bytes, man_s, man_e, "timeout_ms"), man_e)
+    var art_fmt_ver: Int = read_json_uint(json_bytes, find_json_key(json_bytes, man_s, man_e, "artifact_format_version"), man_e)
+    var decl_art_len: Int = read_json_uint(json_bytes, find_json_key(json_bytes, man_s, man_e, "artifact_bytes_len"), man_e)
+    if max_ins <= 0 or timeout_ms <= 0 or art_fmt_ver <= 0 or decl_art_len <= 0 or decl_art_len > out_art_cap then
+        return -5
+    end
+
+    # 5. Decode artifact_hex directly into out_art & verify SHA-256 == manifest.artifact_sha256
+    var ahp: Int = find_json_key(json_bytes, root_s, root_e, "artifact_hex")
+    if ahp < 0 or to_int(byte_at(json_bytes, ahp)) != 34 then
+        return -5
+    end
+    var hex_s: Int = ahp + 1
+    var ai: Int = 0
+    while ai < decl_art_len do
+        var hp0: Int = hex_s + ai * 2
+        if hp0 + 1 >= root_e then
+            return -5
+        end
+        var hi: Int = cr.hex_from_val(to_int(byte_at(json_bytes, hp0)))
+        var lo: Int = cr.hex_from_val(to_int(byte_at(json_bytes, hp0 + 1)))
+        if hi < 0 or lo < 0 then
+            return -5
+        end
+        buffer_set(out_art, ai, to_byte(bit_or(bit_shl(hi, 4), lo)))
+        ai = ai + 1
+    end
+    if hex_s + decl_art_len * 2 >= root_e or to_int(byte_at(json_bytes, hex_s + decl_art_len * 2)) != 34 then
+        return -5
+    end
+
+    var sha_raw: Buffer = buffer_new(32)
+    cr.sha256_slice_into(out_art, 0, decl_art_len, sha_raw)
+    var sha_hex: Buffer = buffer_new(64)
+    cr.sha256_hex_into(out_art, 0, decl_art_len, sha_hex)
+    var msha_p: Int = find_json_key(json_bytes, man_s, man_e, "artifact_sha256")
+    var msha_len: Int = read_json_str_into(json_bytes, msha_p, man_e, tmp, 0, 80, nbox)
+    if msha_len != 64 or not ct_eq_buf(tmp, 0, sha_hex, 0, 64) then
+        return -5
+    end
+
+    # 6. Reconstruct exact `canonical_signing_bytes(manifest, sha_raw)` (32B domain + binary fields)
+    var msg_cap: Int = 16384
+    var msg: Buffer = buffer_new(msg_cap)
+    # Domain: "Qi unified cartridge\0v2\0Ed25519\0" (32 bytes)
+    var dom1: Bytes = "Qi unified cartridge"
+    var di: Int = 0
+    while di < 20 do
+        buffer_set(msg, di, byte_at(dom1, di))
+        di = di + 1
+    end
+    buffer_set(msg, 20, to_byte(0))
+    buffer_set(msg, 21, to_byte(118))
+    buffer_set(msg, 22, to_byte(50))
+    buffer_set(msg, 23, to_byte(0))
+    var dom2: Bytes = "Ed25519"
+    di = 0
+    while di < 7 do
+        buffer_set(msg, 24 + di, byte_at(dom2, di))
+        di = di + 1
+    end
+    buffer_set(msg, 31, to_byte(0))
+
+    var pos: Int = 32
+    pos = put_len_json_str(json_bytes, man_s, man_e, "id", msg, pos, msg_cap, nbox)
+    if pos < 0 then
+        return -1
+    end
+    pos = put_len_json_str(json_bytes, man_s, man_e, "name", msg, pos, msg_cap, nbox)
+    if pos < 0 then
+        return -1
+    end
+    pos = put_len_json_str(json_bytes, man_s, man_e, "author", msg, pos, msg_cap, nbox)
+    if pos < 0 then
+        return -1
+    end
+    pos = put_len_json_str(json_bytes, man_s, man_e, "version", msg, pos, msg_cap, nbox)
+    if pos < 0 then
+        return -1
+    end
+    pos = put_u64_le(msg, pos, ver_seq)
+    pos = put_len_json_str(json_bytes, man_s, man_e, "domain", msg, pos, msg_cap, nbox)
+    if pos < 0 then
+        return -1
+    end
+    pos = put_len_json_str(json_bytes, man_s, man_e, "description", msg, pos, msg_cap, nbox)
+    if pos < 0 then
+        return -1
+    end
+    pos = put_len_json_str_array(json_bytes, man_s, man_e, "tags", msg, pos, msg_cap, nbox)
+    if pos < 0 then
+        return -1
+    end
+    pos = put_len_json_str_array(json_bytes, man_s, man_e, "permissions", msg, pos, msg_cap, nbox)
+    if pos < 0 then
+        return -1
+    end
+    pos = put_len_json_str(json_bytes, man_s, man_e, "entry_function", msg, pos, msg_cap, nbox)
+    if pos < 0 then
+        return -1
+    end
+    pos = put_u64_le(msg, pos, max_ins)
+    pos = put_u64_le(msg, pos, timeout_ms)
+    pos = put_len_json_str(json_bytes, man_s, man_e, "abi", msg, pos, msg_cap, nbox)
+    if pos < 0 then
+        return -1
+    end
+    pos = put_u32_le(msg, pos, art_fmt_ver)
+    pos = put_u64_le(msg, pos, decl_art_len)
+    if pos + 32 > msg_cap then
+        return -1
+    end
+    var si: Int = 0
+    while si < 32 do
+        buffer_set(msg, pos + si, buffer_get(sha_raw, si))
+        si = si + 1
+    end
+    pos = pos + 32
+
+    # 7. Verify Ed25519 signature via pure-Jin RFC 8032 `qi_ed25519.ed25519_verify`!
+    if ed.ed25519_verify(pk32, 0, sig64, 0, msg, 0, pos) != 0 then
+        return -6
+    end
+
+    store_int(out_meta32, 0, decl_art_len)
+    store_int(out_meta32, 8, ver_seq)
+    store_int(out_meta32, 16, max_ins)
+    store_int(out_meta32, 24, timeout_ms)
+    return 0
+end

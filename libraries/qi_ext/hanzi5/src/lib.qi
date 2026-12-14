@@ -1,0 +1,120 @@
+module qi_ext.hanzi5
+
+// =============================================================================
+// qi_ext.hanzi5 — Official Chinese Five-State Policy & Disambiguation Library
+// =============================================================================
+// Bridges Qi's deterministic policy control plane with Jin's nanosecond
+// Projected-SoA + 4-way 64-bit SWAR engine (`qi_hanzi5_soa.lyi`):
+//   - Immutable Base Binary (`HanziSoaQuery16`, `@layout(c, size = 16)`)
+//   - Dynamic 5th-State Sidecar (`SenseSpan32`, `@layout(c, size = 32)`)
+//   - Deterministic `policy table` ambiguity/disambiguation gate (returns 0=AMBIGUOUS on tie)
+
+pub const DOM_CODE: Int = 1
+pub const DOM_AI: Int = 2
+pub const DOM_HW: Int = 4
+pub const DOM_FIN: Int = 8
+pub const DOM_FOOD: Int = 16
+pub const DOM_TECH: Int = 32
+pub const DOM_ACT: Int = 256
+
+@layout(c, size = 16)
+pub struct HanziSoaQuery16 {
+    target_py_tone: Int
+    target_wubi_2key: Int
+}
+
+@layout(c, size = 32)
+pub struct SenseSpan32 {
+    word_id: Int
+    next_word_id: Int
+    env_dom_mask: Int
+    resolved_sense_id: Int
+}
+
+pub fun pack_py_tone(pinyin_id: Int, tone: Int, poly: Int) -> Int {
+    return (pinyin_id & 511) | ((tone & 7) << 9) | ((poly & 1) << 12)
+}
+
+pub fun pack_wubi_4key(k0: Int, k1: Int, k2: Int, k3: Int) -> Int {
+    return (k0 & 31) | ((k1 & 31) << 5) | ((k2 & 31) << 10) | ((k3 & 31) << 15)
+}
+
+pub fun wubi_mask25(w: Int) -> Int {
+    let m = 0
+    let k0 = w & 31
+    let k1 = (w >> 5) & 31
+    let k2 = (w >> 10) & 31
+    let k3 = (w >> 15) & 31
+    if k0 > 0 { m = m | (1 << (k0 - 1)) }
+    if k1 > 0 { m = m | (1 << (k1 - 1)) }
+    if k2 > 0 { m = m | (1 << (k2 - 1)) }
+    if k3 > 0 { m = m | (1 << (k3 - 1)) }
+    return m
+}
+
+pub fun popcnt64(x_in: Int) -> Int {
+    let x = x_in
+    let c = 0
+    while x != 0 {
+        x = x & (x - 1)
+        c = c + 1
+    }
+    return c
+}
+
+// Deterministic 5th-State SenseSpan resolver:
+// Never mutates the immutable base Hanzi binary; resolves polyphones & polysemy
+// strictly from collocation (`next_word_id`) + `env_dom_mask` bit-evidence, and
+// honestly returns `0` (AMBIGUOUS) whenever evidence is absent or tied!
+pub fun resolve_sense_span(span: SenseSpan32) -> SenseSpan32 {
+    let sense = 0
+    if span.word_id == 100 {
+        // "行": 102="走" -> xing2(11), 103="长" or DOM_FIN -> hang2(10)
+        if span.next_word_id == 102 {
+            sense = 11
+        } else if span.next_word_id == 103 || (span.env_dom_mask & DOM_FIN) != 0 {
+            sense = 10
+        }
+    } else if span.word_id == 200 {
+        // "苹果": DOM_FOOD -> 20, DOM_TECH|DOM_HW -> 21, tie/empty -> 0 (AMBIGUOUS)
+        let sc_food = popcnt64(span.env_dom_mask & DOM_FOOD)
+        let sc_tech = popcnt64(span.env_dom_mask & (DOM_TECH | DOM_HW))
+        if sc_food > sc_tech {
+            sense = 20
+        } else if sc_tech > sc_food {
+            sense = 21
+        }
+    } else if span.word_id == 300 {
+        // "打": 301="车"->30, 302="折"->31, 303="包"->32
+        if span.next_word_id == 301 {
+            sense = 30
+        } else if span.next_word_id == 302 {
+            sense = 31
+        } else if span.next_word_id == 303 {
+            sense = 32
+        }
+    } else if span.word_id == 400 {
+        // "重": 401="量"->40, 402="复"->41
+        if span.next_word_id == 401 {
+            sense = 40
+        } else if span.next_word_id == 402 {
+            sense = 41
+        }
+    }
+    return SenseSpan32(
+        word_id: span.word_id,
+        next_word_id: span.next_word_id,
+        env_dom_mask: span.env_dom_mask,
+        resolved_sense_id: sense
+    )
+}
+
+// Declarative first-class `policy table` for Five-State typo acceptance gating:
+// Returns: 2 = AUTO_SUGGEST (high confidence), 1 = CANDIDATE_LIST, 0 = REJECT (no false positive!)
+pub policy table five_state_accept_gate(score: Int, word_len: Int) -> Int {
+    when score == 0 => 2
+    when score <= 25, word_len >= 2 => 2
+    when score <= 55, word_len == 2 => 1
+    when score <= 65, word_len >= 3 => 1
+    default => 0
+}

@@ -1,0 +1,38 @@
+import qi_ext.hanzi5
+
+fun main() {
+    let s1 = qi_ext.hanzi5.resolve_sense_span(qi_ext.hanzi5.SenseSpan32(
+        word_id: 200, next_word_id: 0, env_dom_mask: qi_ext.hanzi5.DOM_FOOD, resolved_sense_id: 0
+    ))
+    assert(s1.resolved_sense_id == 20)
+
+    let s2 = qi_ext.hanzi5.resolve_sense_span(qi_ext.hanzi5.SenseSpan32(
+        word_id: 200, next_word_id: 0, env_dom_mask: qi_ext.hanzi5.DOM_TECH | qi_ext.hanzi5.DOM_HW, resolved_sense_id: 0
+    ))
+    assert(s2.resolved_sense_id == 21)
+
+    // Ambiguous ("苹果在哪里"): MUST honestly return 0!
+    let s3 = qi_ext.hanzi5.resolve_sense_span(qi_ext.hanzi5.SenseSpan32(
+        word_id: 200, next_word_id: 0, env_dom_mask: 0, resolved_sense_id: 0
+    ))
+    assert(s3.resolved_sense_id == 0)
+
+    // Polyphone "行走" vs "银行/行长"
+    let s4 = qi_ext.hanzi5.resolve_sense_span(qi_ext.hanzi5.SenseSpan32(
+        word_id: 100, next_word_id: 102, env_dom_mask: 0, resolved_sense_id: 0
+    ))
+    assert(s4.resolved_sense_id == 11)
+
+    // Policy table gate
+    assert(qi_ext.hanzi5.five_state_accept_gate(15, 2) == 2)
+    assert(qi_ext.hanzi5.five_state_accept_gate(50, 2) == 1)
+    assert(qi_ext.hanzi5.five_state_accept_gate(60, 3) == 1)
+    assert(qi_ext.hanzi5.five_state_accept_gate(90, 2) == 0)
+
+    // Wubi unordered radical overlap via popcnt
+    let m1 = qi_ext.hanzi5.wubi_mask25(qi_ext.hanzi5.pack_wubi_4key(21, 1, 11, 7))
+    let m2 = qi_ext.hanzi5.wubi_mask25(qi_ext.hanzi5.pack_wubi_4key(21, 23, 1, 20))
+    assert(qi_ext.hanzi5.popcnt64(m1 & m2) == 2)
+
+    println("HANZI5_QI_EXT_OK")
+}

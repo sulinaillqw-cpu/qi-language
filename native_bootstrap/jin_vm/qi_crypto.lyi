@@ -1,0 +1,271 @@
+module qi_crypto version 1
+
+# Self-contained Pure-Jin SHA-256, HMAC-SHA256, constant-time equality,
+# Hex, and Base64URL primitives for the Zero-Rust Qi VM (`native_bootstrap/jin_vm`).
+
+func fill_k(w: Buffer) -> Unit
+    store_int(w, 0, 1116352408)
+    store_int(w, 8, 1899447441)
+    store_int(w, 16, 3049323471)
+    store_int(w, 24, 3921009573)
+    store_int(w, 32, 961987163)
+    store_int(w, 40, 1508970993)
+    store_int(w, 48, 2453635748)
+    store_int(w, 56, 2870763221)
+    store_int(w, 64, 3624381080)
+    store_int(w, 72, 310598401)
+    store_int(w, 80, 607225278)
+    store_int(w, 88, 1426881987)
+    store_int(w, 96, 1925078388)
+    store_int(w, 104, 2162078206)
+    store_int(w, 112, 2614888103)
+    store_int(w, 120, 3248222580)
+    store_int(w, 128, 3835390401)
+    store_int(w, 136, 4022224774)
+    store_int(w, 144, 264347078)
+    store_int(w, 152, 604807628)
+    store_int(w, 160, 770255983)
+    store_int(w, 168, 1249150122)
+    store_int(w, 176, 1555081692)
+    store_int(w, 184, 1996064986)
+    store_int(w, 192, 2554220882)
+    store_int(w, 200, 2821834349)
+    store_int(w, 208, 2952996808)
+    store_int(w, 216, 3210313671)
+    store_int(w, 224, 3336571891)
+    store_int(w, 232, 3584528711)
+    store_int(w, 240, 113926993)
+    store_int(w, 248, 338241895)
+    store_int(w, 256, 666307205)
+    store_int(w, 264, 773529912)
+    store_int(w, 272, 1294757372)
+    store_int(w, 280, 1396182291)
+    store_int(w, 288, 1695183700)
+    store_int(w, 296, 1986661051)
+    store_int(w, 304, 2177026350)
+    store_int(w, 312, 2456956037)
+    store_int(w, 320, 2730485921)
+    store_int(w, 328, 2820302411)
+    store_int(w, 336, 3259730800)
+    store_int(w, 344, 3345764771)
+    store_int(w, 352, 3516065817)
+    store_int(w, 360, 3600352804)
+    store_int(w, 368, 4094571909)
+    store_int(w, 376, 275423344)
+    store_int(w, 384, 430227734)
+    store_int(w, 392, 506948616)
+    store_int(w, 400, 659060556)
+    store_int(w, 408, 883997877)
+    store_int(w, 416, 958139571)
+    store_int(w, 424, 1322822218)
+    store_int(w, 432, 1537002063)
+    store_int(w, 440, 1747873779)
+    store_int(w, 448, 1955562222)
+    store_int(w, 456, 2024104815)
+    store_int(w, 464, 2227730452)
+    store_int(w, 472, 2361852424)
+    store_int(w, 480, 2428436474)
+    store_int(w, 488, 2756734187)
+    store_int(w, 496, 3204031479)
+    store_int(w, 504, 3329325298)
+end
+
+# Compute 32-byte raw SHA-256 digest of `data[off..off+len]` into `out32[0..32]`.
+export func sha256_slice_into(data: Buffer, off: Int, len: Int, out32: Buffer) -> Unit
+    # work layout: [0..511]=K[64], [512..575]=H[8], [576..1087]=W[64]
+    var work: Buffer = buffer_new(1088)
+    fill_k(work)
+    store_int(work, 512, 1779033703)
+    store_int(work, 520, 3144134277)
+    store_int(work, 528, 1013904242)
+    store_int(work, 536, 2773480762)
+    store_int(work, 544, 1359893119)
+    store_int(work, 552, 2600822924)
+    store_int(work, 560, 528734635)
+    store_int(work, 568, 1541459225)
+    var padded: Int = ((len + 9 + 63) / 64) * 64
+    var bit_len: Int = len * 8
+    var block: Int = 0
+    while block < padded do
+        var idx: Int = 0
+        while idx < 16 do
+            var val: Int = 0
+            var p: Int = 0
+            while p < 4 do
+                var pos: Int = block + idx * 4 + p
+                var b: Int = 0
+                if pos < len then
+                    b = to_int(buffer_get(data, off + pos))
+                else
+                    if pos == len then
+                        b = 128
+                    else
+                        if pos >= padded - 8 then
+                            b = bit_and(bit_shr(bit_len, (padded - pos - 1) * 8), 255)
+                        end
+                    end
+                end
+                val = bit_or(bit_shl(val, 8), b)
+                p = p + 1
+            end
+            store_int(work, 576 + idx * 8, val)
+            idx = idx + 1
+        end
+        while idx < 64 do
+            var s0: Int = load_int(work, 576 + (idx - 15) * 8)
+            s0 = bit_xor(bit_xor(bit_rotr32(s0, 7), bit_rotr32(s0, 18)), bit_shr(s0, 3))
+            var s1: Int = load_int(work, 576 + (idx - 2) * 8)
+            s1 = bit_xor(bit_xor(bit_rotr32(s1, 17), bit_rotr32(s1, 19)), bit_shr(s1, 10))
+            var wv: Int = bit_and(load_int(work, 576 + (idx - 16) * 8) + s0 + load_int(work, 576 + (idx - 7) * 8) + s1, 4294967295)
+            store_int(work, 576 + idx * 8, wv)
+            idx = idx + 1
+        end
+        var a: Int = load_int(work, 512)
+        var b: Int = load_int(work, 520)
+        var c: Int = load_int(work, 528)
+        var d: Int = load_int(work, 536)
+        var e: Int = load_int(work, 544)
+        var f: Int = load_int(work, 552)
+        var g: Int = load_int(work, 560)
+        var h: Int = load_int(work, 568)
+        idx = 0
+        while idx < 64 do
+            var S1: Int = bit_xor(bit_xor(bit_rotr32(e, 6), bit_rotr32(e, 11)), bit_rotr32(e, 25))
+            var ch: Int = bit_xor(g, bit_and(e, bit_xor(f, g)))
+            var t1: Int = bit_and(h + S1 + ch + load_int(work, idx * 8) + load_int(work, 576 + idx * 8), 4294967295)
+            var S0: Int = bit_xor(bit_xor(bit_rotr32(a, 2), bit_rotr32(a, 13)), bit_rotr32(a, 22))
+            var maj: Int = bit_xor(bit_and(a, b), bit_and(c, bit_xor(a, b)))
+            var t2: Int = bit_and(S0 + maj, 4294967295)
+            h = g
+            g = f
+            f = e
+            e = bit_and(d + t1, 4294967295)
+            d = c
+            c = b
+            b = a
+            a = bit_and(t1 + t2, 4294967295)
+            idx = idx + 1
+        end
+        store_int(work, 512, bit_and(load_int(work, 512) + a, 4294967295))
+        store_int(work, 520, bit_and(load_int(work, 520) + b, 4294967295))
+        store_int(work, 528, bit_and(load_int(work, 528) + c, 4294967295))
+        store_int(work, 536, bit_and(load_int(work, 536) + d, 4294967295))
+        store_int(work, 544, bit_and(load_int(work, 544) + e, 4294967295))
+        store_int(work, 552, bit_and(load_int(work, 552) + f, 4294967295))
+        store_int(work, 560, bit_and(load_int(work, 560) + g, 4294967295))
+        store_int(work, 568, bit_and(load_int(work, 568) + h, 4294967295))
+        block = block + 64
+    end
+    var oi: Int = 0
+    while oi < 8 do
+        var hv: Int = load_int(work, 512 + oi * 8)
+        buffer_set(out32, oi * 4 + 0, to_byte(bit_and(bit_shr(hv, 24), 255)))
+        buffer_set(out32, oi * 4 + 1, to_byte(bit_and(bit_shr(hv, 16), 255)))
+        buffer_set(out32, oi * 4 + 2, to_byte(bit_and(bit_shr(hv, 8), 255)))
+        buffer_set(out32, oi * 4 + 3, to_byte(bit_and(hv, 255)))
+        oi = oi + 1
+    end
+end
+
+export func hex_nibble(v: Int) -> Int
+    if v < 10 then
+        return 48 + v
+    end
+    return 87 + v
+end
+
+export func hex_from_val(ch: Int) -> Int
+    if ch >= 48 and ch <= 57 then
+        return ch - 48
+    end
+    if ch >= 97 and ch <= 102 then
+        return ch - 87
+    end
+    if ch >= 65 and ch <= 70 then
+        return ch - 55
+    end
+    return -1
+end
+
+export func sha256_hex_into(data: Buffer, off: Int, len: Int, out64: Buffer) -> Unit
+    var raw32: Buffer = buffer_new(32)
+    sha256_slice_into(data, off, len, raw32)
+    var i: Int = 0
+    while i < 32 do
+        var b: Int = to_int(buffer_get(raw32, i))
+        buffer_set(out64, i * 2, to_byte(hex_nibble(bit_shr(b, 4))))
+        buffer_set(out64, i * 2 + 1, to_byte(hex_nibble(bit_and(b, 15))))
+        i = i + 1
+    end
+end
+
+export func hmac_sha256_hex_into(key: Buffer, koff: Int, klen: Int, msg: Buffer, moff: Int, mlen: Int, out64: Buffer) -> Unit
+    var kblock: Buffer = buffer_new(64)
+    if klen > 64 then
+        var kh: Buffer = buffer_new(32)
+        sha256_slice_into(key, koff, klen, kh)
+        var i: Int = 0
+        while i < 32 do
+            buffer_set(kblock, i, buffer_get(kh, i))
+            i = i + 1
+        end
+    else
+        var i2: Int = 0
+        while i2 < klen do
+            buffer_set(kblock, i2, buffer_get(key, koff + i2))
+            i2 = i2 + 1
+        end
+    end
+    var inner: Buffer = buffer_new(64 + mlen)
+    var i3: Int = 0
+    while i3 < 64 do
+        buffer_set(inner, i3, to_byte(bit_xor(to_int(buffer_get(kblock, i3)), 54)))
+        i3 = i3 + 1
+    end
+    var i4: Int = 0
+    while i4 < mlen do
+        buffer_set(inner, 64 + i4, buffer_get(msg, moff + i4))
+        i4 = i4 + 1
+    end
+    var inner_hash: Buffer = buffer_new(32)
+    sha256_slice_into(inner, 0, 64 + mlen, inner_hash)
+    var outer: Buffer = buffer_new(96)
+    var i5: Int = 0
+    while i5 < 64 do
+        buffer_set(outer, i5, to_byte(bit_xor(to_int(buffer_get(kblock, i5)), 92)))
+        i5 = i5 + 1
+    end
+    var i6: Int = 0
+    while i6 < 32 do
+        buffer_set(outer, 64 + i6, buffer_get(inner_hash, i6))
+        i6 = i6 + 1
+    end
+    sha256_hex_into(outer, 0, 96, out64)
+end
+
+export func constant_time_eq_slices(a: Buffer, aoff: Int, alen: Int, b: Buffer, boff: Int, blen: Int) -> Bool
+    var diff: Int = bit_xor(alen, blen)
+    var min_len: Int = alen
+    if blen < min_len then
+        min_len = blen
+    end
+    var i: Int = 0
+    while i < min_len do
+        diff = bit_or(diff, bit_xor(to_int(buffer_get(a, aoff + i)), to_int(buffer_get(b, boff + i))))
+        i = i + 1
+    end
+    return diff == 0
+end
+
+export func sha256_bytes_hex(data: Bytes) -> Bytes
+    var n: Int = byte_count(data)
+    var tmp: Buffer = buffer_new(n + 1)
+    var i: Int = 0
+    while i < n do
+        buffer_set(tmp, i, byte_at(data, i))
+        i = i + 1
+    end
+    var out64: Buffer = buffer_new(64)
+    sha256_hex_into(tmp, 0, n, out64)
+    return buffer_bytes(out64, 0, 64)
+end

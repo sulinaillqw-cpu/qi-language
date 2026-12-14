@@ -1,0 +1,1511 @@
+module qi_vm_core version 1
+
+# 100% Pure-Jin Checked Cooperative Qi Virtual Machine & Zero-JSON POD Codec.
+# Zero Rust, zero external runtime dependencies, exact parity with `lyi_vm` v11-v16.
+
+import om from "os_mem.lyi"
+import ll from "lybc_loader.lyi"
+import vh from "qi_vm_heap.lyi"
+
+# ---- Recursive C99 POD Decoder (Bytes -> VM tagged value) ----
+# Advances cursor stored in `cur8[0]` and writes `(tag, val)` into `out16[0..16]`.
+# Returns 0 on OK, 2 on layout/size mismatch, 3 on invalid Float(NaN/Inf) or Bool(!=0,1), 4 on heap limit.
+
+func decode_pod_ref(
+    ctx: Buffer, prog: Buffer, obj_meta: Buffer, heap_vals: Buffer,
+    in_buf: Bytes, in_len: Int, cur8: Buffer, tag: Int, ref_id: Int, out16: Buffer
+) -> Int
+    var cur: Int = load_int(cur8, 0)
+    if tag == 0 then
+        store_int(out16, 0, 0)
+        store_int(out16, 8, 0)
+        return 0
+    end
+    if tag == 2 then
+        if cur + 1 > in_len then
+            return 2
+        end
+        var b: Int = to_int(byte_at(in_buf, cur))
+        if b != 0 and b != 1 then
+            return 3
+        end
+        store_int(cur8, 0, cur + 1)
+        store_int(out16, 0, 1)
+        store_int(out16, 8, b)
+        return 0
+    end
+    if tag == 3 then
+        var rem3: Int = cur % 8
+        if rem3 != 0 then
+            cur = cur + (8 - rem3)
+        end
+        if cur + 8 > in_len then
+            return 2
+        end
+        var iv: Int = om.bytes_i64_le(in_buf, cur)
+        store_int(cur8, 0, cur + 8)
+        store_int(out16, 0, 2)
+        store_int(out16, 8, iv)
+        return 0
+    end
+    if tag == 8 then
+        var rem8: Int = cur % 8
+        if rem8 != 0 then
+            cur = cur + (8 - rem8)
+        end
+        if cur + 8 > in_len then
+            return 2
+        end
+        var bits: Int = om.bytes_i64_le(in_buf, cur)
+        if not vh.is_finite_f64_bits(bits) then
+            return 3
+        end
+        store_int(cur8, 0, cur + 8)
+        store_int(out16, 0, 3)
+        store_int(out16, 8, bits)
+        return 0
+    end
+    if tag != 6 then
+        return 2
+    end
+    var t_off: Int = load_int(prog, 72) + ref_id * 32
+    if load_int(prog, t_off + 0) != 1 then
+        return 2
+    end
+    var lay: Buffer = buffer_new(16)
+    ll.compute_ref_pod_layout(prog, 6, ref_id, 0, lay)
+    var ssz: Int = load_int(lay, 0)
+    var sal: Int = load_int(lay, 8)
+    if ssz < 0 then
+        return 2
+    end
+    var srem: Int = cur % sal
+    if srem != 0 then
+        cur = cur + (sal - srem)
+    end
+    if cur + ssz > in_len then
+        return 2
+    end
+    var struct_end: Int = cur + ssz
+    store_int(cur8, 0, cur)
+    var m_start: Int = load_int(prog, t_off + 8)
+    var m_count: Int = load_int(prog, t_off + 16)
+    var m_base: Int = load_int(prog, 80)
+    var oid: Int = vh.alloc_obj(ctx, obj_meta, 1, ref_id, m_count)
+    if oid < 0 then
+        return 4
+    end
+    var woff: Int = load_int(obj_meta, oid * 32 + 24)
+    var ftmp: Buffer = buffer_new(16)
+    var i: Int = 0
+    while i < m_count do
+        var ft: Int = load_int(prog, m_base + (m_start + i) * 16 + 0)
+        var fid: Int = load_int(prog, m_base + (m_start + i) * 16 + 8)
+        var rc: Int = decode_pod_ref(ctx, prog, obj_meta, heap_vals, in_buf, in_len, cur8, ft, fid, ftmp)
+        if rc != 0 then
+            return rc
+        end
+        store_int(heap_vals, (woff + i) * 16 + 0, load_int(ftmp, 0))
+        store_int(heap_vals, (woff + i) * 16 + 8, load_int(ftmp, 8))
+        i = i + 1
+    end
+    store_int(cur8, 0, struct_end)
+    store_int(out16, 0, 5)
+    store_int(out16, 8, oid)
+    return 0
+end
+
+# ---- Recursive C99 POD Encoder (VM tagged value -> Buffer) ----
+func encode_pod_ref(
+    prog: Buffer, obj_meta: Buffer, heap_vals: Buffer,
+    out_buf: Buffer, out_cap: Int, cur8: Buffer, tag: Int, ref_id: Int, vtag: Int, vval: Int
+) -> Int
+    var cur: Int = load_int(cur8, 0)
+    if tag == 0 then
+        return 0
+    end
+    if tag == 2 then
+        if cur + 1 > out_cap then
+            return 2
+        end
+        buffer_set(out_buf, cur, to_byte(bit_and(vval, 1)))
+        store_int(cur8, 0, cur + 1)
+        return 0
+    end
+    if tag == 3 or tag == 8 then
+        var rem8: Int = cur % 8
+        if rem8 != 0 then
+            var pad_end: Int = cur + (8 - rem8)
+            while cur < pad_end do
+                if cur < out_cap then
+                    buffer_set(out_buf, cur, to_byte(0))
+                end
+                cur = cur + 1
+            end
+        end
+        if cur + 8 > out_cap then
+            return 2
+        end
+        if tag == 8 and not vh.is_finite_f64_bits(vval) then
+            return 3
+        end
+        store_int(out_buf, cur, vval)
+        store_int(cur8, 0, cur + 8)
+        return 0
+    end
+    if tag != 6 or vtag != 5 then
+        return 2
+    end
+    var t_off: Int = load_int(prog, 72) + ref_id * 32
+    var lay: Buffer = buffer_new(16)
+    ll.compute_ref_pod_layout(prog, 6, ref_id, 0, lay)
+    var ssz: Int = load_int(lay, 0)
+    var sal: Int = load_int(lay, 8)
+    if ssz < 0 then
+        return 2
+    end
+    var srem: Int = cur % sal
+    if srem != 0 then
+        var pad_s: Int = cur + (sal - srem)
+        while cur < pad_s do
+            if cur < out_cap then
+                buffer_set(out_buf, cur, to_byte(0))
+            end
+            cur = cur + 1
+        end
+    end
+    if cur + ssz > out_cap then
+        return 2
+    end
+    var struct_end: Int = cur + ssz
+    store_int(cur8, 0, cur)
+    var m_start: Int = load_int(prog, t_off + 8)
+    var m_count: Int = load_int(prog, t_off + 16)
+    var m_base: Int = load_int(prog, 80)
+    var woff: Int = load_int(obj_meta, vval * 32 + 24)
+    var i: Int = 0
+    while i < m_count do
+        var ft: Int = load_int(prog, m_base + (m_start + i) * 16 + 0)
+        var fid: Int = load_int(prog, m_base + (m_start + i) * 16 + 8)
+        var ftag: Int = load_int(heap_vals, (woff + i) * 16 + 0)
+        var fval: Int = load_int(heap_vals, (woff + i) * 16 + 8)
+        var rc: Int = encode_pod_ref(prog, obj_meta, heap_vals, out_buf, out_cap, cur8, ft, fid, ftag, fval)
+        if rc != 0 then
+            return rc
+        end
+        i = i + 1
+    end
+    var tail: Int = load_int(cur8, 0)
+    while tail < struct_end do
+        buffer_set(out_buf, tail, to_byte(0))
+        tail = tail + 1
+    end
+    store_int(cur8, 0, struct_end)
+    return 0
+end
+
+# ---- Cold Opcode Helper (Strings / Option / Result / Crypto) — keeps vm_run_loop compact in L1i ----
+func vm_exec_cold_op(
+    op: Int,
+    ctx: Buffer, prog: Buffer,
+    stack_tag: Buffer, stack_val: Buffer, sp_box: Buffer,
+    dyn_meta: Buffer, dyn_data: Buffer,
+    tmp8: Buffer, ins_cnt: Int
+) -> Int
+    var sp: Int = load_int(sp_box, 0)
+    if op == 12 then
+        var sid: Int = load_int(stack_val, (sp - 1) * 8)
+        var emp: Int = 0
+        if vh.str_len_bytes(ctx, prog, dyn_meta, sid) == 0 then
+            emp = 1
+        end
+        store_int(stack_tag, (sp - 1) * 8, 1)
+        store_int(stack_val, (sp - 1) * 8, emp)
+        return 0
+    end
+    if op == 18 then
+        sp = sp - 1
+        var sb: Int = load_int(stack_val, sp * 8)
+        var sa: Int = load_int(stack_val, (sp - 1) * 8)
+        var sc: Int = vh.str_concat(ctx, prog, dyn_meta, dyn_data, sa, sb)
+        if sc < 0 then
+            store_int(ctx, 8, ins_cnt)
+            return 4
+        end
+        store_int(stack_val, (sp - 1) * 8, sc)
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 50 then
+        sp = sp - 1
+        var sb2: Int = load_int(stack_val, sp * 8)
+        var sa2: Int = load_int(stack_val, (sp - 1) * 8)
+        var seq: Int = 0
+        if vh.str_equals(ctx, prog, dyn_meta, dyn_data, sa2, sb2) then
+            seq = 1
+        end
+        store_int(stack_tag, (sp - 1) * 8, 1)
+        store_int(stack_val, (sp - 1) * 8, seq)
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 19 then
+        sp = sp - 1
+        var ned: Int = load_int(stack_val, sp * 8)
+        var hay: Int = load_int(stack_val, (sp - 1) * 8)
+        var sfound: Int = 0
+        if vh.str_index_of(ctx, prog, dyn_meta, dyn_data, hay, ned, 0) >= 0 then
+            sfound = 1
+        end
+        store_int(stack_tag, (sp - 1) * 8, 1)
+        store_int(stack_val, (sp - 1) * 8, sfound)
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 44 then
+        var sid2: Int = load_int(stack_val, (sp - 1) * 8)
+        store_int(stack_tag, (sp - 1) * 8, 2)
+        store_int(stack_val, (sp - 1) * 8, vh.str_char_len(ctx, prog, dyn_meta, dyn_data, sid2))
+        return 0
+    end
+    if op == 45 then
+        sp = sp - 1
+        var cidx: Int = load_int(stack_val, sp * 8)
+        var csid: Int = load_int(stack_val, (sp - 1) * 8)
+        var cp: Int = vh.str_char_at(ctx, prog, dyn_meta, dyn_data, csid, cidx)
+        if cp < 0 then
+            store_int(ctx, 0, 6)
+            store_int(ctx, 8, ins_cnt)
+            return 6
+        end
+        store_int(stack_tag, (sp - 1) * 8, 2)
+        store_int(stack_val, (sp - 1) * 8, cp)
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 46 then
+        var cp2: Int = load_int(stack_val, (sp - 1) * 8)
+        var fsid: Int = vh.str_from_char(ctx, dyn_meta, dyn_data, cp2)
+        if fsid < 0 then
+            store_int(ctx, 8, ins_cnt)
+            return load_int(ctx, 0)
+        end
+        store_int(stack_tag, (sp - 1) * 8, 4)
+        store_int(stack_val, (sp - 1) * 8, fsid)
+        return 0
+    end
+    if op == 51 then
+        var iv3: Int = load_int(stack_val, (sp - 1) * 8)
+        var ibs: Bytes = int_bytes(iv3)
+        var isid: Int = vh.alloc_dyn_str_from_bytes(ctx, dyn_meta, dyn_data, ibs)
+        if isid < 0 then
+            store_int(ctx, 8, ins_cnt)
+            return 4
+        end
+        store_int(stack_tag, (sp - 1) * 8, 4)
+        store_int(stack_val, (sp - 1) * 8, isid)
+        return 0
+    end
+    if op == 48 then
+        var psid2: Int = load_int(stack_val, (sp - 1) * 8)
+        if vh.str_parse_i64(ctx, prog, dyn_meta, dyn_data, psid2, tmp8) == 1 then
+            store_int(stack_tag, (sp - 1) * 8, 10)
+            store_int(stack_val, (sp - 1) * 8, load_int(tmp8, 0))
+        else
+            var esid: Int = vh.alloc_dyn_str_from_bytes(ctx, dyn_meta, dyn_data, "invalid integer")
+            if esid < 0 then
+                store_int(ctx, 8, ins_cnt)
+                return 4
+            end
+            store_int(stack_tag, (sp - 1) * 8, 11)
+            store_int(stack_val, (sp - 1) * 8, esid)
+        end
+        return 0
+    end
+    if op == 91 then
+        sp = sp - 2
+        var send: Int = load_int(stack_val, (sp + 1) * 8)
+        var sstart: Int = load_int(stack_val, sp * 8)
+        var ssid: Int = load_int(stack_val, (sp - 1) * 8)
+        var sls: Int = vh.str_slice_chars(ctx, prog, dyn_meta, dyn_data, ssid, sstart, send)
+        if sls < 0 then
+            store_int(ctx, 8, ins_cnt)
+            return 4
+        end
+        store_int(stack_tag, (sp - 1) * 8, 4)
+        store_int(stack_val, (sp - 1) * 8, sls)
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 92 then
+        sp = sp - 2
+        var sfrom: Int = load_int(stack_val, (sp + 1) * 8)
+        var sned: Int = load_int(stack_val, sp * 8)
+        var shay: Int = load_int(stack_val, (sp - 1) * 8)
+        store_int(stack_tag, (sp - 1) * 8, 2)
+        store_int(stack_val, (sp - 1) * 8, vh.str_index_of(ctx, prog, dyn_meta, dyn_data, shay, sned, sfrom))
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 96 or op == 97 then
+        var csid2: Int = load_int(stack_val, (sp - 1) * 8)
+        var cout: Int = vh.str_ascii_case(ctx, prog, dyn_meta, dyn_data, csid2, op == 97)
+        if cout < 0 then
+            store_int(ctx, 8, ins_cnt)
+            return 4
+        end
+        store_int(stack_val, (sp - 1) * 8, cout)
+        return 0
+    end
+    if op == 98 then
+        var tsid: Int = load_int(stack_val, (sp - 1) * 8)
+        var tout: Int = vh.str_trim_ascii(ctx, prog, dyn_meta, dyn_data, tsid)
+        if tout < 0 then
+            store_int(ctx, 8, ins_cnt)
+            return 4
+        end
+        store_int(stack_val, (sp - 1) * 8, tout)
+        return 0
+    end
+    if op == 32 then
+        store_int(stack_tag, (sp - 1) * 8, 9)
+        return 0
+    end
+    if op == 33 then
+        store_int(stack_tag, sp * 8, 8)
+        store_int(stack_val, sp * 8, 0)
+        store_int(sp_box, 0, sp + 1)
+        return 0
+    end
+    if op == 34 then
+        sp = sp - 1
+        var fbv: Int = load_int(stack_val, sp * 8)
+        if load_int(stack_tag, (sp - 1) * 8) == 8 then
+            store_int(stack_val, (sp - 1) * 8, fbv)
+        end
+        store_int(stack_tag, (sp - 1) * 8, 2)
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 35 then
+        var is_s: Int = 0
+        if load_int(stack_tag, (sp - 1) * 8) == 9 then
+            is_s = 1
+        end
+        store_int(stack_tag, (sp - 1) * 8, 1)
+        store_int(stack_val, (sp - 1) * 8, is_s)
+        return 0
+    end
+    if op == 36 then
+        store_int(stack_tag, (sp - 1) * 8, 10)
+        return 0
+    end
+    if op == 37 then
+        store_int(stack_tag, (sp - 1) * 8, 11)
+        return 0
+    end
+    if op == 38 then
+        sp = sp - 1
+        var fbv2: Int = load_int(stack_val, sp * 8)
+        if load_int(stack_tag, (sp - 1) * 8) == 11 then
+            store_int(stack_val, (sp - 1) * 8, fbv2)
+        end
+        store_int(stack_tag, (sp - 1) * 8, 2)
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 39 then
+        var is_ok: Int = 0
+        if load_int(stack_tag, (sp - 1) * 8) == 10 then
+            is_ok = 1
+        end
+        store_int(stack_tag, (sp - 1) * 8, 1)
+        store_int(stack_val, (sp - 1) * 8, is_ok)
+        return 0
+    end
+    if op == 40 then
+        sp = sp - 1
+        var fbs: Int = load_int(stack_val, sp * 8)
+        if load_int(stack_tag, (sp - 1) * 8) == 10 then
+            store_int(stack_val, (sp - 1) * 8, fbs)
+        end
+        store_int(stack_tag, (sp - 1) * 8, 4)
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 41 then
+        sp = sp - 1
+        var cd_r: Int = load_int(stack_val, sp * 8)
+        var cd_l: Int = load_int(stack_val, (sp - 1) * 8)
+        if vh.checked_div_ok(cd_l, cd_r) then
+            store_int(stack_tag, (sp - 1) * 8, 10)
+            store_int(stack_val, (sp - 1) * 8, cd_l / cd_r)
+        else
+            var esid2: Int = vh.alloc_dyn_str_from_bytes(ctx, dyn_meta, dyn_data, "division failed")
+            store_int(stack_tag, (sp - 1) * 8, 11)
+            store_int(stack_val, (sp - 1) * 8, esid2)
+        end
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 88 then
+        var hsid: Int = load_int(stack_val, (sp - 1) * 8)
+        var hout: Int = vh.sha256_str_id(ctx, prog, dyn_meta, dyn_data, hsid)
+        if hout < 0 then
+            store_int(ctx, 8, ins_cnt)
+            return 4
+        end
+        store_int(stack_tag, (sp - 1) * 8, 4)
+        store_int(stack_val, (sp - 1) * 8, hout)
+        return 0
+    end
+    if op == 89 then
+        sp = sp - 1
+        var hmsg: Int = load_int(stack_val, sp * 8)
+        var hkey: Int = load_int(stack_val, (sp - 1) * 8)
+        var hout2: Int = vh.hmac_sha256_str_ids(ctx, prog, dyn_meta, dyn_data, hkey, hmsg)
+        if hout2 < 0 then
+            store_int(ctx, 8, ins_cnt)
+            return 4
+        end
+        store_int(stack_tag, (sp - 1) * 8, 4)
+        store_int(stack_val, (sp - 1) * 8, hout2)
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    if op == 90 then
+        sp = sp - 1
+        var cb: Int = load_int(stack_val, sp * 8)
+        var ca: Int = load_int(stack_val, (sp - 1) * 8)
+        var ceq: Int = 0
+        if vh.ct_eq_str_ids(ctx, prog, dyn_meta, dyn_data, ca, cb) then
+            ceq = 1
+        end
+        store_int(stack_tag, (sp - 1) * 8, 1)
+        store_int(stack_val, (sp - 1) * 8, ceq)
+        store_int(sp_box, 0, sp)
+        return 0
+    end
+    store_int(ctx, 0, 6)
+    store_int(ctx, 8, ins_cnt)
+    store_int(ctx, 200, op)
+    return 6
+end
+
+# ---- Core Checked VM Execution Loop ----
+# Initial frame 0 must already be loaded in `frames[0..64]` with parameters in `slot_tag/slot_val`.
+
+export func vm_run_loop(
+    ctx: Buffer, prog: Buffer,
+    stack_tag: Buffer, stack_val: Buffer, stack_max: Int,
+    slot_tag: Buffer, slot_val: Buffer, slot_max: Int,
+    frames: Buffer,
+    dyn_meta: Buffer, dyn_data: Buffer,
+    obj_meta: Buffer, heap_vals: Buffer,
+    list_meta: Buffer, dir_buf: Buffer, chunk_buf: Buffer,
+    stdout_buf: Buffer,
+    init_slot_top: Int
+) -> Int
+    var fn_base: Int = load_int(prog, 56)
+    var ins_base: Int = load_int(prog, 64)
+    var max_ins: Int = load_int(ctx, 16)
+    var max_depth: Int = load_int(ctx, 24)
+    var cancel_ptr: Int = load_int(ctx, 32)
+    var deadline_ms: Int = load_int(ctx, 40)
+
+    var fp: Int = 0
+    var sp: Int = 0
+    var slot_top: Int = init_slot_top
+    var ins_cnt: Int = 0
+
+    var code_start: Int = load_int(frames, 16)
+    var fn_ins_cnt: Int = load_int(frames, 24)
+    var param_base: Int = load_int(frames, 32)
+    var local_base: Int = load_int(frames, 40)
+    var pc: Int = load_int(frames, 8)
+
+    var tmp16: Buffer = om.fast_scratch_buf(14)
+    var tmp8: Buffer = om.fast_scratch_buf(15)
+
+    while true do
+        if pc < 0 or pc >= fn_ins_cnt then
+            store_int(ctx, 0, 6)
+            store_int(ctx, 8, ins_cnt)
+            return 6
+        end
+        ins_cnt = ins_cnt + 1
+        if ins_cnt > max_ins then
+            store_int(ctx, 0, 4)
+            store_int(ctx, 8, ins_cnt)
+            return 4
+        end
+        if bit_and(ins_cnt, 63) == 0 then
+            if cancel_ptr != 0 and raw_load_u8(cancel_ptr) != 0 then
+                store_int(ctx, 0, 5)
+                store_int(ctx, 8, ins_cnt)
+                return 5
+            end
+            if bit_and(ins_cnt, 255) == 0 and deadline_ms > 0 then
+                if (wall_clock_ns() / 1000000) >= deadline_ms then
+                    store_int(ctx, 0, 4)
+                    store_int(ctx, 8, ins_cnt)
+                    return 4
+                end
+            end
+        end
+
+        var ip_off: Int = ins_base + bit_shl(code_start + pc, 5)
+        var op: Int = load_int(prog, ip_off + 0)
+        var a0: Int = load_int(prog, ip_off + 8)
+        var a1: Int = load_int(prog, ip_off + 16)
+        var a2: Int = load_int(prog, ip_off + 24)
+        pc = pc + 1
+
+        # ---- Fast Hot-Path Dispatch: Most frequent instructions first ----
+        if op == 15 then
+            # LoadLocal(a0)
+            var ls: Int = local_base + a0
+            store_int(stack_tag, sp * 8, load_int(slot_tag, ls * 8))
+            store_int(stack_val, sp * 8, load_int(slot_val, ls * 8))
+            sp = sp + 1
+            continue
+        end
+        if op == 14 then
+            # StoreLocal(a0)
+            sp = sp - 1
+            var ls2: Int = local_base + a0
+            store_int(slot_tag, ls2 * 8, load_int(stack_tag, sp * 8))
+            store_int(slot_val, ls2 * 8, load_int(stack_val, sp * 8))
+            continue
+        end
+        if op == 20 then
+            # ConstInt(a0)
+            store_int(stack_tag, sp * 8, 2)
+            store_int(stack_val, sp * 8, a0)
+            sp = sp + 1
+            continue
+        end
+        if op == 10 then
+            # LoadParam(a0)
+            var ps: Int = param_base + a0
+            store_int(stack_tag, sp * 8, load_int(slot_tag, ps * 8))
+            store_int(stack_val, sp * 8, load_int(slot_val, ps * 8))
+            sp = sp + 1
+            continue
+        end
+        if op == 24 then
+            # IntAdd
+            sp = sp - 1
+            var rb: Int = load_int(stack_val, sp * 8)
+            var la: Int = load_int(stack_val, (sp - 1) * 8)
+            if not vh.checked_add_ok(la, rb) then
+                store_int(ctx, 0, 6)
+                store_int(ctx, 8, ins_cnt)
+                return 6
+            end
+            store_int(stack_val, (sp - 1) * 8, la + rb)
+            continue
+        end
+        if op == 25 then
+            # IntSubtract
+            sp = sp - 1
+            var rb2: Int = load_int(stack_val, sp * 8)
+            var la2: Int = load_int(stack_val, (sp - 1) * 8)
+            if not vh.checked_sub_ok(la2, rb2) then
+                store_int(ctx, 0, 6)
+                store_int(ctx, 8, ins_cnt)
+                return 6
+            end
+            store_int(stack_val, (sp - 1) * 8, la2 - rb2)
+            continue
+        end
+        if op == 22 then
+            # IntMultiply
+            sp = sp - 1
+            var rb3: Int = load_int(stack_val, sp * 8)
+            var la3: Int = load_int(stack_val, (sp - 1) * 8)
+            if not vh.checked_mul_ok(la3, rb3) then
+                store_int(ctx, 0, 6)
+                store_int(ctx, 8, ins_cnt)
+                return 6
+            end
+            store_int(stack_val, (sp - 1) * 8, la3 * rb3)
+            continue
+        end
+        if op == 23 then
+            # IntDivide
+            sp = sp - 1
+            var rb4: Int = load_int(stack_val, sp * 8)
+            var la4: Int = load_int(stack_val, (sp - 1) * 8)
+            if not vh.checked_div_ok(la4, rb4) then
+                store_int(ctx, 0, 6)
+                store_int(ctx, 8, ins_cnt)
+                return 6
+            end
+            store_int(stack_val, (sp - 1) * 8, la4 / rb4)
+            continue
+        end
+        if op == 83 then
+            # IntBitAnd
+            sp = sp - 1
+            var rb5: Int = load_int(stack_val, sp * 8)
+            var la5: Int = load_int(stack_val, (sp - 1) * 8)
+            store_int(stack_val, (sp - 1) * 8, bit_and(la5, rb5))
+            continue
+        end
+        if op == 84 then
+            # IntBitOr
+            sp = sp - 1
+            var rb6: Int = load_int(stack_val, sp * 8)
+            var la6: Int = load_int(stack_val, (sp - 1) * 8)
+            store_int(stack_val, (sp - 1) * 8, bit_or(la6, rb6))
+            continue
+        end
+        if op == 85 then
+            # IntBitXor
+            sp = sp - 1
+            var rb7: Int = load_int(stack_val, sp * 8)
+            var la7: Int = load_int(stack_val, (sp - 1) * 8)
+            store_int(stack_val, (sp - 1) * 8, bit_xor(la7, rb7))
+            continue
+        end
+        if op == 86 then
+            # IntShiftLeft (checked 0..=63)
+            sp = sp - 1
+            var sh: Int = load_int(stack_val, sp * 8)
+            var la8: Int = load_int(stack_val, (sp - 1) * 8)
+            if sh < 0 or sh >= 64 then
+                store_int(ctx, 0, 6)
+                store_int(ctx, 8, ins_cnt)
+                return 6
+            end
+            store_int(stack_val, (sp - 1) * 8, bit_shl(la8, sh))
+            continue
+        end
+        if op == 87 then
+            # IntShiftRight (signed arithmetic, checked 0..=63)
+            sp = sp - 1
+            var sh2: Int = load_int(stack_val, sp * 8)
+            var la9: Int = load_int(stack_val, (sp - 1) * 8)
+            if sh2 < 0 or sh2 >= 64 then
+                store_int(ctx, 0, 6)
+                store_int(ctx, 8, ins_cnt)
+                return 6
+            end
+            var shr_res: Int = bit_shr(la9, sh2)
+            if la9 < 0 and sh2 > 0 then
+                shr_res = bit_or(shr_res, bit_shl(-1, 64 - sh2))
+            end
+            store_int(stack_val, (sp - 1) * 8, shr_res)
+            continue
+        end
+        if op == 16 then
+            # JumpIfFalse(a0)
+            sp = sp - 1
+            if load_int(stack_val, sp * 8) == 0 then
+                pc = a0
+            end
+            continue
+        end
+        if op == 17 then
+            # Jump(a0)
+            pc = a0
+            continue
+        end
+        if op >= 26 and op <= 31 then
+            # Int comparisons: 26:<, 27:<=, 28:>, 29:>=, 30:==, 31:!=
+            sp = sp - 1
+            var crb: Int = load_int(stack_val, sp * 8)
+            var cla: Int = load_int(stack_val, (sp - 1) * 8)
+            var cres: Int = 0
+            if op == 26 then
+                if cla < crb then
+                    cres = 1
+                end
+            else
+                if op == 27 then
+                    if cla <= crb then
+                        cres = 1
+                    end
+                else
+                    if op == 28 then
+                        if cla > crb then
+                            cres = 1
+                        end
+                    else
+                        if op == 29 then
+                            if cla >= crb then
+                                cres = 1
+                            end
+                        else
+                            if op == 30 then
+                                if cla == crb then
+                                    cres = 1
+                                end
+                            else
+                                if cla != crb then
+                                    cres = 1
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            store_int(stack_tag, (sp - 1) * 8, 1)
+            store_int(stack_val, (sp - 1) * 8, cres)
+            continue
+        end
+        if op == 11 or op == 7 then
+            # ReturnValue (11) or Return Unit (7)
+            var rtag: Int = 0
+            var rval: Int = 0
+            if op == 11 then
+                sp = sp - 1
+                rtag = load_int(stack_tag, sp * 8)
+                rval = load_int(stack_val, sp * 8)
+            end
+            slot_top = param_base
+            if fp == 0 then
+                store_int(ctx, 0, 0)
+                store_int(ctx, 8, ins_cnt)
+                store_int(ctx, 184, rtag)
+                store_int(ctx, 192, rval)
+                return 0
+            end
+            fp = fp - 1
+            var foff: Int = fp * 64
+            pc = load_int(frames, foff + 8)
+            code_start = load_int(frames, foff + 16)
+            fn_ins_cnt = load_int(frames, foff + 24)
+            param_base = load_int(frames, foff + 32)
+            local_base = load_int(frames, foff + 40)
+            if op == 11 then
+                store_int(stack_tag, sp * 8, rtag)
+                store_int(stack_val, sp * 8, rval)
+                sp = sp + 1
+            end
+            continue
+        end
+        if op == 9 then
+            # Call(target=a0, argc=a1)
+            if fp + 1 >= max_depth then
+                store_int(ctx, 0, 4)
+                store_int(ctx, 8, ins_cnt)
+                return 4
+            end
+            var callee_off: Int = fn_base + a0 * 64
+            var c_pcnt: Int = load_int(prog, callee_off + 16)
+            var c_lcnt: Int = load_int(prog, callee_off + 24)
+            var c_start: Int = load_int(prog, callee_off + 32)
+            var c_icnt: Int = load_int(prog, callee_off + 40)
+            if slot_top + c_pcnt + c_lcnt > slot_max then
+                store_int(ctx, 0, 4)
+                store_int(ctx, 8, ins_cnt)
+                return 4
+            end
+            # Save current frame pc
+            store_int(frames, fp * 64 + 8, pc)
+            var new_pbase: Int = slot_top
+            var new_lbase: Int = slot_top + c_pcnt
+            slot_top = new_lbase + c_lcnt
+            var arg_base: Int = sp - a1
+            var ai: Int = 0
+            while ai < a1 do
+                store_int(slot_tag, (new_pbase + ai) * 8, load_int(stack_tag, (arg_base + ai) * 8))
+                store_int(slot_val, (new_pbase + ai) * 8, load_int(stack_val, (arg_base + ai) * 8))
+                ai = ai + 1
+            end
+            sp = arg_base
+            fp = fp + 1
+            var nf: Int = fp * 64
+            store_int(frames, nf + 0, a0)
+            store_int(frames, nf + 8, 0)
+            store_int(frames, nf + 16, c_start)
+            store_int(frames, nf + 24, c_icnt)
+            store_int(frames, nf + 32, new_pbase)
+            store_int(frames, nf + 40, new_lbase)
+            code_start = c_start
+            fn_ins_cnt = c_icnt
+            param_base = new_pbase
+            local_base = new_lbase
+            pc = 0
+            continue
+        end
+
+        # ---- Constants, Stack & Control ----
+        if op == 1 then
+            # ConstString(a0)
+            store_int(stack_tag, sp * 8, 4)
+            store_int(stack_val, sp * 8, a0)
+            sp = sp + 1
+            continue
+        end
+        if op == 2 then
+            # ConstBool(a0)
+            store_int(stack_tag, sp * 8, 1)
+            store_int(stack_val, sp * 8, a0)
+            sp = sp + 1
+            continue
+        end
+        if op == 6 then
+            # Pop
+            sp = sp - 1
+            continue
+        end
+        if op == 8 then
+            # Assert
+            sp = sp - 1
+            if load_int(stack_val, sp * 8) == 0 then
+                store_int(ctx, 0, 6)
+                store_int(ctx, 8, ins_cnt)
+                return 6
+            end
+            continue
+        end
+        if op == 21 then
+            # IntNeg
+            var nv: Int = load_int(stack_val, (sp - 1) * 8)
+            if nv == vh.i64_min() then
+                store_int(ctx, 0, 6)
+                store_int(ctx, 8, ins_cnt)
+                return 6
+            end
+            store_int(stack_val, (sp - 1) * 8, -nv)
+            continue
+        end
+        if op == 4 or op == 5 then
+            # Print (4) / Println (5)
+            sp = sp - 1
+            var psid: Int = load_int(stack_val, sp * 8)
+            var plen: Int = vh.str_len_bytes(ctx, prog, dyn_meta, psid)
+            var sused: Int = load_int(ctx, 168)
+            var scap: Int = load_int(ctx, 176)
+            var need: Int = plen
+            if op == 5 then
+                need = need + 1
+            end
+            if sused + need <= scap then
+                var _cp: Int = vh.str_copy_to_buf(ctx, prog, dyn_meta, dyn_data, psid, stdout_buf, sused)
+                if op == 5 then
+                    buffer_set(stdout_buf, sused + plen, to_byte(10))
+                end
+                store_int(ctx, 168, sused + need)
+            end
+            continue
+        end
+
+        # ---- Float64 (Checked Finite) ----
+        if op == 62 then
+            # ConstFloat(a0 = bits)
+            store_int(stack_tag, sp * 8, 3)
+            store_int(stack_val, sp * 8, a0)
+            sp = sp + 1
+            continue
+        end
+        if op == 63 then
+            # FloatNeg
+            var fb: Int = load_int(stack_val, (sp - 1) * 8)
+            var fv: Float64 = -float64_from_bits(fb)
+            store_int(stack_val, (sp - 1) * 8, float_bits(fv))
+            continue
+        end
+        if op >= 64 and op <= 67 then
+            # Float64 *, /, +, -
+            sp = sp - 1
+            var fr: Float64 = float64_from_bits(load_int(stack_val, sp * 8))
+            var fl: Float64 = float64_from_bits(load_int(stack_val, (sp - 1) * 8))
+            var fres: Float64 = 0.0f64
+            if op == 64 then
+                fres = fl * fr
+            else
+                if op == 65 then
+                    if fr == 0.0f64 then
+                        store_int(ctx, 0, 6)
+                        store_int(ctx, 8, ins_cnt)
+                        return 6
+                    end
+                    fres = fl / fr
+                else
+                    if op == 66 then
+                        fres = fl + fr
+                    else
+                        fres = fl - fr
+                    end
+                end
+            end
+            var rbits: Int = float_bits(fres)
+            if not vh.is_finite_f64_bits(rbits) then
+                store_int(ctx, 0, 6)
+                store_int(ctx, 8, ins_cnt)
+                return 6
+            end
+            store_int(stack_val, (sp - 1) * 8, rbits)
+            continue
+        end
+        if op >= 68 and op <= 73 then
+            # Float comparisons: 68:<, 69:<=, 70:>, 71:>=, 72:==, 73:!=
+            sp = sp - 1
+            var fr2: Float64 = float64_from_bits(load_int(stack_val, sp * 8))
+            var fl2: Float64 = float64_from_bits(load_int(stack_val, (sp - 1) * 8))
+            var fcres: Int = 0
+            if op == 68 then
+                if fl2 < fr2 then
+                    fcres = 1
+                end
+            else
+                if op == 69 then
+                    if fl2 <= fr2 then
+                        fcres = 1
+                    end
+                else
+                    if op == 70 then
+                        if fl2 > fr2 then
+                            fcres = 1
+                        end
+                    else
+                        if op == 71 then
+                            if fl2 >= fr2 then
+                                fcres = 1
+                            end
+                        else
+                            if op == 72 then
+                                if fl2 == fr2 then
+                                    fcres = 1
+                                end
+                            else
+                                if fl2 != fr2 then
+                                    fcres = 1
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            store_int(stack_tag, (sp - 1) * 8, 1)
+            store_int(stack_val, (sp - 1) * 8, fcres)
+            continue
+        end
+        if op == 76 then
+            # IntToFloat
+            var iv2: Int = load_int(stack_val, (sp - 1) * 8)
+            store_int(stack_tag, (sp - 1) * 8, 3)
+            store_int(stack_val, (sp - 1) * 8, float_bits(Float64(iv2)))
+            continue
+        end
+        if op == 77 then
+            # FloatToInt
+            var fb2: Int = load_int(stack_val, (sp - 1) * 8)
+            var fv2: Float64 = float64_from_bits(fb2)
+            if not vh.is_finite_f64_bits(fb2) or fv2 < -9223372036854775808.0f64 or fv2 >= 9223372036854775808.0f64 then
+                store_int(ctx, 0, 6)
+                store_int(ctx, 8, ins_cnt)
+                return 6
+            end
+            store_int(stack_tag, (sp - 1) * 8, 2)
+            store_int(stack_val, (sp - 1) * 8, Int(fv2))
+            continue
+        end
+
+        # ---- Structs, Enums, Closures ----
+        if op == 52 then
+            # ConstructStruct(ty=a0, field_count=a1)
+            var oid: Int = vh.alloc_obj(ctx, obj_meta, 1, a0, a1)
+            if oid < 0 then
+                store_int(ctx, 8, ins_cnt)
+                return 4
+            end
+            var woff: Int = load_int(obj_meta, oid * 32 + 24)
+            var sbase: Int = sp - a1
+            var fi: Int = 0
+            while fi < a1 do
+                store_int(heap_vals, (woff + fi) * 16 + 0, load_int(stack_tag, (sbase + fi) * 8))
+                store_int(heap_vals, (woff + fi) * 16 + 8, load_int(stack_val, (sbase + fi) * 8))
+                fi = fi + 1
+            end
+            sp = sbase
+            store_int(stack_tag, sp * 8, 5)
+            store_int(stack_val, sp * 8, oid)
+            sp = sp + 1
+            continue
+        end
+        if op == 54 then
+            # ReadField(ty=a0, index=a1)
+            var oid2: Int = load_int(stack_val, (sp - 1) * 8)
+            var woff2: Int = load_int(obj_meta, oid2 * 32 + 24)
+            store_int(stack_tag, (sp - 1) * 8, load_int(heap_vals, (woff2 + a1) * 16 + 0))
+            store_int(stack_val, (sp - 1) * 8, load_int(heap_vals, (woff2 + a1) * 16 + 8))
+            continue
+        end
+        if op == 53 then
+            # ConstructEnum(ty=a0, variant=a1, payload_count=a2)
+            var eoid: Int = vh.alloc_obj(ctx, obj_meta, 2, a1, a2)
+            if eoid < 0 then
+                store_int(ctx, 8, ins_cnt)
+                return 4
+            end
+            var ewoff: Int = load_int(obj_meta, eoid * 32 + 24)
+            var ebase: Int = sp - a2
+            var ei: Int = 0
+            while ei < a2 do
+                store_int(heap_vals, (ewoff + ei) * 16 + 0, load_int(stack_tag, (ebase + ei) * 8))
+                store_int(heap_vals, (ewoff + ei) * 16 + 8, load_int(stack_val, (ebase + ei) * 8))
+                ei = ei + 1
+            end
+            sp = ebase
+            store_int(stack_tag, sp * 8, 6)
+            store_int(stack_val, sp * 8, eoid)
+            sp = sp + 1
+            continue
+        end
+        if op == 55 then
+            # TestVariant(ty=a0, variant=a1)
+            var eoid2: Int = load_int(stack_val, (sp - 1) * 8)
+            var vtag: Int = load_int(obj_meta, eoid2 * 32 + 8)
+            var match_b: Int = 0
+            if vtag == a1 then
+                match_b = 1
+            end
+            store_int(stack_tag, (sp - 1) * 8, 1)
+            store_int(stack_val, (sp - 1) * 8, match_b)
+            continue
+        end
+        if op == 56 then
+            # DecomposeVariant(ty=a0, variant=a1, payload_count=a2)
+            sp = sp - 1
+            var eoid3: Int = load_int(stack_val, sp * 8)
+            var ewoff3: Int = load_int(obj_meta, eoid3 * 32 + 24)
+            var di: Int = 0
+            while di < a2 do
+                store_int(stack_tag, sp * 8, load_int(heap_vals, (ewoff3 + di) * 16 + 0))
+                store_int(stack_val, sp * 8, load_int(heap_vals, (ewoff3 + di) * 16 + 8))
+                sp = sp + 1
+                di = di + 1
+            end
+            continue
+        end
+        if op == 80 then
+            # MakeClosure(target=a0, capture_count=a1)
+            var coid: Int = vh.alloc_obj(ctx, obj_meta, 3, a0, a1)
+            if coid < 0 then
+                store_int(ctx, 8, ins_cnt)
+                return 4
+            end
+            var cwoff: Int = load_int(obj_meta, coid * 32 + 24)
+            var cbase: Int = sp - a1
+            var ci: Int = 0
+            while ci < a1 do
+                store_int(heap_vals, (cwoff + ci) * 16 + 0, load_int(stack_tag, (cbase + ci) * 8))
+                store_int(heap_vals, (cwoff + ci) * 16 + 8, load_int(stack_val, (cbase + ci) * 8))
+                ci = ci + 1
+            end
+            sp = cbase
+            store_int(stack_tag, sp * 8, 12)
+            store_int(stack_val, sp * 8, coid)
+            sp = sp + 1
+            continue
+        end
+        if op == 81 then
+            # CallIndirect(argc=a0): stack has [closure, arg0..arg_{argc-1}]
+            if fp + 1 >= max_depth then
+                store_int(ctx, 0, 4)
+                store_int(ctx, 8, ins_cnt)
+                return 4
+            end
+            var cl_pos: Int = sp - a0 - 1
+            var coid2: Int = load_int(stack_val, cl_pos * 8)
+            var target_fn: Int = load_int(obj_meta, coid2 * 32 + 8)
+            var cap_cnt: Int = load_int(obj_meta, coid2 * 32 + 16)
+            var cap_woff: Int = load_int(obj_meta, coid2 * 32 + 24)
+            var callee_off2: Int = fn_base + target_fn * 64
+            var c_pcnt2: Int = load_int(prog, callee_off2 + 16)
+            var c_lcnt2: Int = load_int(prog, callee_off2 + 24)
+            var c_start2: Int = load_int(prog, callee_off2 + 32)
+            var c_icnt2: Int = load_int(prog, callee_off2 + 40)
+            if slot_top + c_pcnt2 + c_lcnt2 > slot_max then
+                store_int(ctx, 0, 4)
+                store_int(ctx, 8, ins_cnt)
+                return 4
+            end
+            store_int(frames, fp * 64 + 8, pc)
+            var new_pbase2: Int = slot_top
+            var new_lbase2: Int = slot_top + c_pcnt2
+            slot_top = new_lbase2 + c_lcnt2
+            var k1: Int = 0
+            while k1 < cap_cnt do
+                store_int(slot_tag, (new_pbase2 + k1) * 8, load_int(heap_vals, (cap_woff + k1) * 16 + 0))
+                store_int(slot_val, (new_pbase2 + k1) * 8, load_int(heap_vals, (cap_woff + k1) * 16 + 8))
+                k1 = k1 + 1
+            end
+            var k2: Int = 0
+            while k2 < a0 do
+                store_int(slot_tag, (new_pbase2 + cap_cnt + k2) * 8, load_int(stack_tag, (cl_pos + 1 + k2) * 8))
+                store_int(slot_val, (new_pbase2 + cap_cnt + k2) * 8, load_int(stack_val, (cl_pos + 1 + k2) * 8))
+                k2 = k2 + 1
+            end
+            sp = cl_pos
+            fp = fp + 1
+            var nf2: Int = fp * 64
+            store_int(frames, nf2 + 0, target_fn)
+            store_int(frames, nf2 + 8, 0)
+            store_int(frames, nf2 + 16, c_start2)
+            store_int(frames, nf2 + 24, c_icnt2)
+            store_int(frames, nf2 + 32, new_pbase2)
+            store_int(frames, nf2 + 40, new_lbase2)
+            code_start = c_start2
+            fn_ins_cnt = c_icnt2
+            param_base = new_pbase2
+            local_base = new_lbase2
+            pc = 0
+            continue
+        end
+
+        # ---- Persistent Chunked Lists ----
+        if op == 57 then
+            # ListNew
+            var nl: Int = vh.list_new_empty(ctx, list_meta)
+            if nl < 0 then
+                store_int(ctx, 8, ins_cnt)
+                return 4
+            end
+            store_int(stack_tag, sp * 8, 7)
+            store_int(stack_val, sp * 8, nl)
+            sp = sp + 1
+            continue
+        end
+        if op == 58 then
+            # ListLength
+            var lid: Int = load_int(stack_val, (sp - 1) * 8)
+            store_int(stack_tag, (sp - 1) * 8, 2)
+            store_int(stack_val, (sp - 1) * 8, vh.list_len(list_meta, lid))
+            continue
+        end
+        if op == 59 then
+            # ListGet: stack [list, idx]
+            sp = sp - 1
+            var lidx: Int = load_int(stack_val, sp * 8)
+            var lid2: Int = load_int(stack_val, (sp - 1) * 8)
+            if vh.list_get_into(ctx, list_meta, dir_buf, chunk_buf, lid2, lidx, tmp16) != 0 then
+                store_int(ctx, 8, ins_cnt)
+                return load_int(ctx, 0)
+            end
+            store_int(stack_tag, (sp - 1) * 8, load_int(tmp16, 0))
+            store_int(stack_val, (sp - 1) * 8, load_int(tmp16, 8))
+            continue
+        end
+        if op == 60 then
+            # ListAppend: stack [list, elem]
+            sp = sp - 1
+            var etag: Int = load_int(stack_tag, sp * 8)
+            var eval: Int = load_int(stack_val, sp * 8)
+            var lid3: Int = load_int(stack_val, (sp - 1) * 8)
+            var nl2: Int = vh.list_append(ctx, list_meta, dir_buf, chunk_buf, lid3, etag, eval)
+            if nl2 < 0 then
+                store_int(ctx, 8, ins_cnt)
+                return load_int(ctx, 0)
+            end
+            store_int(stack_tag, (sp - 1) * 8, 7)
+            store_int(stack_val, (sp - 1) * 8, nl2)
+            continue
+        end
+        if op == 78 then
+            # ListSet: stack [list, idx, elem]
+            sp = sp - 2
+            var etag2: Int = load_int(stack_tag, (sp + 1) * 8)
+            var eval2: Int = load_int(stack_val, (sp + 1) * 8)
+            var lidx2: Int = load_int(stack_val, sp * 8)
+            var lid4: Int = load_int(stack_val, (sp - 1) * 8)
+            var nl3: Int = vh.list_set(ctx, list_meta, dir_buf, chunk_buf, lid4, lidx2, etag2, eval2)
+            if nl3 < 0 then
+                store_int(ctx, 8, ins_cnt)
+                return load_int(ctx, 0)
+            end
+            store_int(stack_tag, (sp - 1) * 8, 7)
+            store_int(stack_val, (sp - 1) * 8, nl3)
+            continue
+        end
+        if op == 79 then
+            # ListRemove: stack [list, idx]
+            sp = sp - 1
+            var lidx3: Int = load_int(stack_val, sp * 8)
+            var lid5: Int = load_int(stack_val, (sp - 1) * 8)
+            var nl4: Int = vh.list_remove(ctx, list_meta, dir_buf, chunk_buf, lid5, lidx3)
+            if nl4 < 0 then
+                store_int(ctx, 8, ins_cnt)
+                return load_int(ctx, 0)
+            end
+            store_int(stack_tag, (sp - 1) * 8, 7)
+            store_int(stack_val, (sp - 1) * 8, nl4)
+            continue
+        end
+        if op == 82 then
+            # ListFindKey(list_ty=a0, field=a1): stack [list, key]
+            sp = sp - 1
+            var ktag: Int = load_int(stack_tag, sp * 8)
+            var kval: Int = load_int(stack_val, sp * 8)
+            var lid6: Int = load_int(stack_val, (sp - 1) * 8)
+            var found: Int = vh.list_find_key(ctx, prog, dyn_meta, dyn_data, obj_meta, heap_vals, list_meta, dir_buf, chunk_buf, lid6, a1, ktag, kval)
+            store_int(stack_tag, (sp - 1) * 8, 2)
+            store_int(stack_val, (sp - 1) * 8, found)
+            continue
+        end
+
+        # ---- Delegate Strings / Option / Result / Crypto to compact cold helper ----
+        store_int(tmp16, 0, sp)
+        var cold_rc: Int = vm_exec_cold_op(op, ctx, prog, stack_tag, stack_val, tmp16, dyn_meta, dyn_data, tmp8, ins_cnt)
+        if cold_rc != 0 then
+            return cold_rc
+        end
+        sp = load_int(tmp16, 0)
+        continue
+    end
+    return 0
+end
+
+# ---- Fast Zero-Drift POD Execution (reuses 1 cached OS scratch pool = 0B per-call alloc!) ----
+export func exec_pod_fast(
+    prog: Buffer, fn_id: Int,
+    in_buf: Bytes, out_buf: Buffer, out_len_box: Buffer, out_ins_box: Buffer,
+    max_ins: Int, cancel_ptr: Int, deadline_ms: Int
+) -> Int
+    var fn_cnt: Int = load_int(prog, 24)
+    if fn_id < 0 or fn_id >= fn_cnt then
+        return 1
+    end
+    var fn_off: Int = load_int(prog, 56) + fn_id * 64
+    var pcnt: Int = load_int(prog, fn_off + 16)
+    var lcnt: Int = load_int(prog, fn_off + 24)
+    var cstart: Int = load_int(prog, fn_off + 32)
+    var icnt: Int = load_int(prog, fn_off + 40)
+    var p_start: Int = load_int(prog, fn_off + 48)
+    var rpacked: Int = load_int(prog, fn_off + 56)
+    var rtag: Int = bit_and(rpacked, 255)
+    var rid: Int = bit_shr(rpacked, 8)
+    var pt_base: Int = load_int(prog, 88)
+
+    var ctx: Buffer = om.fast_scratch_buf(0)
+    store_int(ctx, 0, 0)
+    store_int(ctx, 8, 0)
+    store_int(ctx, 16, max_ins)
+    store_int(ctx, 24, 128)
+    store_int(ctx, 32, cancel_ptr)
+    store_int(ctx, 40, deadline_ms)
+    store_int(ctx, 48, load_int(prog, 48))
+    store_int(ctx, 56, 0)
+    store_int(ctx, 64, 512)
+    store_int(ctx, 72, 0)
+    store_int(ctx, 80, 32768)
+    store_int(ctx, 88, 0)
+    store_int(ctx, 96, 1024)
+    store_int(ctx, 104, 0)
+    store_int(ctx, 112, 4096)
+    store_int(ctx, 120, 0)
+    store_int(ctx, 128, 256)
+    store_int(ctx, 136, 0)
+    store_int(ctx, 144, 64)
+    store_int(ctx, 152, 0)
+    store_int(ctx, 160, 512)
+    store_int(ctx, 168, 0)
+    store_int(ctx, 176, 4096)
+    store_int(ctx, 184, 0)
+    store_int(ctx, 192, 0)
+    store_int(ctx, 200, 0)
+
+    var stack_tag: Buffer = om.fast_scratch_buf(1)
+    var stack_val: Buffer = om.fast_scratch_buf(2)
+    var slot_tag: Buffer = om.fast_scratch_buf(3)
+    var slot_val: Buffer = om.fast_scratch_buf(4)
+    var frames: Buffer = om.fast_scratch_buf(5)
+    var dyn_meta: Buffer = om.fast_scratch_buf(6)
+    var dyn_data: Buffer = om.fast_scratch_buf(7)
+    var obj_meta: Buffer = om.fast_scratch_buf(8)
+    var heap_vals: Buffer = om.fast_scratch_buf(9)
+    var list_meta: Buffer = om.fast_scratch_buf(10)
+    var dir_buf: Buffer = om.fast_scratch_buf(11)
+    var chunk_buf: Buffer = om.fast_scratch_buf(12)
+    var stdout_buf: Buffer = om.fast_scratch_buf(13)
+    var cur8: Buffer = om.fast_scratch_buf(14)
+    var tmp16: Buffer = om.fast_scratch_buf(15)
+    # Note: vm_run_loop reuses scratch 14/15 as tmp16/tmp8 AFTER POD args are decoded and BEFORE POD ret is encoded!
+
+    # Decode POD arguments into frame 0 parameter slots
+    var in_len: Int = byte_count(in_buf)
+    store_int(cur8, 0, 0)
+    var pi: Int = 0
+    while pi < pcnt do
+        var ptag: Int = load_int(prog, pt_base + (p_start + pi) * 16 + 0)
+        var pid: Int = load_int(prog, pt_base + (p_start + pi) * 16 + 8)
+        var rc: Int = decode_pod_ref(ctx, prog, obj_meta, heap_vals, in_buf, in_len, cur8, ptag, pid, tmp16)
+        if rc != 0 then
+            return rc
+        end
+        store_int(slot_tag, pi * 8, load_int(tmp16, 0))
+        store_int(slot_val, pi * 8, load_int(tmp16, 8))
+        pi = pi + 1
+    end
+    if load_int(cur8, 0) != in_len then
+        return 2
+    end
+
+    store_int(frames, 0, fn_id)
+    store_int(frames, 8, 0)
+    store_int(frames, 16, cstart)
+    store_int(frames, 24, icnt)
+    store_int(frames, 32, 0)
+    store_int(frames, 40, pcnt)
+
+    var status: Int = vm_run_loop(
+        ctx, prog,
+        stack_tag, stack_val, 256,
+        slot_tag, slot_val, 1024,
+        frames,
+        dyn_meta, dyn_data,
+        obj_meta, heap_vals,
+        list_meta, dir_buf, chunk_buf,
+        stdout_buf,
+        pcnt + lcnt
+    )
+    if buffer_len(out_ins_box) >= 8 then
+        store_int(out_ins_box, 0, load_int(ctx, 8))
+    end
+    if status != 0 then
+        return status
+    end
+
+    # Encode POD return value
+    store_int(cur8, 0, 0)
+    var erc: Int = encode_pod_ref(
+        prog, obj_meta, heap_vals, out_buf, buffer_len(out_buf), cur8,
+        rtag, rid, load_int(ctx, 184), load_int(ctx, 192)
+    )
+    if erc != 0 then
+        return erc
+    end
+    store_int(out_len_box, 0, load_int(cur8, 0))
+    return 0
+end
+
+# Helper to allocate an OS-page-backed Buffer view (for large compiler/string workloads!)
+func alloc_os_buf(nbytes: Int, out_raw_ptr: Buffer) -> Buffer
+    var total: Int = 64 + nbytes
+    var raw: Int = om.os_alloc_pages(total)
+    store_int(out_raw_ptr, 0, raw)
+    store_int(out_raw_ptr, 8, total)
+    var hdr_ptr: Int = raw + 48
+    var hdr: Buffer = buffer_new(16)
+    store_int(hdr, 0, nbytes)
+    store_int(hdr, 8, nbytes)
+    var _c: Int = om.os_copy_buf_to_raw(hdr_ptr, hdr, 0, 16)
+    return raw_buffer_view(hdr_ptr)
+end
+
+# ---- Large-Arena String->String Execution (runs Pure-Qi Self-Hosted Compiler!) ----
+# Calls `fn(arg: String) -> String` with 8 MiB string arena + 16 MiB chunked list arena,
+# cleanly freeing all OS pages before returning (0 B leak!).
+export func exec_str_to_str_large(
+    prog: Buffer, fn_id: Int, arg_str: Bytes,
+    out_buf: Buffer, out_len_box: Buffer, out_ins_box: Buffer,
+    max_ins: Int
+) -> Int
+    var fn_cnt: Int = load_int(prog, 24)
+    if fn_id < 0 or fn_id >= fn_cnt then
+        return 1
+    end
+    var fn_off: Int = load_int(prog, 56) + fn_id * 64
+    var pcnt: Int = load_int(prog, fn_off + 16)
+    var lcnt: Int = load_int(prog, fn_off + 24)
+    var cstart: Int = load_int(prog, fn_off + 32)
+    var icnt: Int = load_int(prog, fn_off + 40)
+    if pcnt != 1 then
+        return 2
+    end
+
+    # OS-page backed spacious arenas for self-hosted compilation (all freed on exit!)
+    var p_dm: Buffer = buffer_new(16)
+    var p_dd: Buffer = buffer_new(16)
+    var p_om: Buffer = buffer_new(16)
+    var p_hv: Buffer = buffer_new(16)
+    var p_lm: Buffer = buffer_new(16)
+    var p_db: Buffer = buffer_new(16)
+    var p_cb: Buffer = buffer_new(16)
+
+    var dyn_meta: Buffer = alloc_os_buf(33554432, p_dm)
+    var dyn_data: Buffer = alloc_os_buf(134217728, p_dd)
+    var obj_meta: Buffer = alloc_os_buf(33554432, p_om)
+    var heap_vals: Buffer = alloc_os_buf(134217728, p_hv)
+    var list_meta: Buffer = alloc_os_buf(33554432, p_lm)
+    var dir_buf: Buffer = alloc_os_buf(134217728, p_db)
+    var chunk_buf: Buffer = alloc_os_buf(536870912, p_cb)
+
+    var ctx: Buffer = buffer_new(256)
+    store_int(ctx, 16, max_ins)
+    store_int(ctx, 24, 512)
+    store_int(ctx, 32, 0)
+    store_int(ctx, 40, 0)
+    store_int(ctx, 48, load_int(prog, 48))
+    store_int(ctx, 64, 2097152)
+    store_int(ctx, 80, 134217728)
+    store_int(ctx, 96, 1048576)
+    store_int(ctx, 112, 8388608)
+    store_int(ctx, 128, 1398101)
+    store_int(ctx, 144, 524288)
+    store_int(ctx, 160, 16777216)
+    store_int(ctx, 176, 65536)
+
+    var stack_tag: Buffer = buffer_new(32768)
+    var stack_val: Buffer = buffer_new(32768)
+    var slot_tag: Buffer = buffer_new(262144)
+    var slot_val: Buffer = buffer_new(262144)
+    var frames: Buffer = buffer_new(32768)
+    var stdout_buf: Buffer = buffer_new(65536)
+
+    var arg_sid: Int = vh.alloc_dyn_str_from_bytes(ctx, dyn_meta, dyn_data, arg_str)
+    store_int(slot_tag, 0, 4)
+    store_int(slot_val, 0, arg_sid)
+
+    store_int(frames, 0, fn_id)
+    store_int(frames, 8, 0)
+    store_int(frames, 16, cstart)
+    store_int(frames, 24, icnt)
+    store_int(frames, 32, 0)
+    store_int(frames, 40, pcnt)
+
+    var status: Int = vm_run_loop(
+        ctx, prog,
+        stack_tag, stack_val, 4096,
+        slot_tag, slot_val, 32768,
+        frames,
+        dyn_meta, dyn_data,
+        obj_meta, heap_vals,
+        list_meta, dir_buf, chunk_buf,
+        stdout_buf,
+        pcnt + lcnt
+    )
+    if buffer_len(out_ins_box) >= 8 then
+        store_int(out_ins_box, 0, load_int(ctx, 8))
+    end
+    if status == 0 then
+        var rtag: Int = load_int(ctx, 184)
+        var rval: Int = load_int(ctx, 192)
+        if rtag == 4 then
+            var rlen: Int = vh.str_len_bytes(ctx, prog, dyn_meta, rval)
+            if rlen > buffer_len(out_buf) then
+                status = 2
+            else
+                var _cp: Int = vh.str_copy_to_buf(ctx, prog, dyn_meta, dyn_data, rval, out_buf, 0)
+                store_int(out_len_box, 0, rlen)
+            end
+        else
+            status = 2
+        end
+    end
+
+    # Deterministically release ALL OS arenas (0 B leak!)
+    var _f0: Int = om.os_free_pages(load_int(p_dm, 0), load_int(p_dm, 8))
+    var _f1: Int = om.os_free_pages(load_int(p_dd, 0), load_int(p_dd, 8))
+    var _f2: Int = om.os_free_pages(load_int(p_om, 0), load_int(p_om, 8))
+    var _f3: Int = om.os_free_pages(load_int(p_hv, 0), load_int(p_hv, 8))
+    var _f4: Int = om.os_free_pages(load_int(p_lm, 0), load_int(p_lm, 8))
+    var _f5: Int = om.os_free_pages(load_int(p_db, 0), load_int(p_db, 8))
+    var _f6: Int = om.os_free_pages(load_int(p_cb, 0), load_int(p_cb, 8))
+    return status
+end

@@ -1,0 +1,941 @@
+module qi_vm_heap version 1
+
+# Checked Heap, String Pool, UTF-8 Scalar Ops & O(1) Persistent Chunked List
+# for the 100% Pure-Jin, Zero-Rust Qi VM (`native_bootstrap/jin_vm`).
+#
+# VM Context Header Layout (`ctx: Buffer`, 256 bytes):
+#   [0]   = status (0=OK, 1..6=Qi ABI status)
+#   [8]   = ins_executed
+#   [16]  = max_instructions
+#   [24]  = max_call_depth
+#   [32]  = cancel_ptr
+#   [40]  = deadline_unix_ms
+#   [48]  = const_str_cnt (cached from prog)
+#   [56]  = dyn_str_cnt
+#   [64]  = dyn_str_max
+#   [72]  = dyn_str_bytes_used
+#   [80]  = dyn_str_bytes_cap
+#   [88]  = obj_cnt
+#   [96]  = obj_max
+#   [104] = heap_words_used (each word = 16B (tag, val))
+#   [112] = heap_words_cap
+#   [120] = list_cnt
+#   [128] = list_max
+#   [136] = chunk_cnt
+#   [144] = chunk_max
+#   [152] = dir_words_used (each word = 8B chunk_id)
+#   [160] = dir_words_cap
+#   [168] = stdout_bytes_used
+#   [176] = stdout_bytes_cap
+#   [184] = ret_tag
+#   [192] = ret_val
+#   [200] = err_code_detail
+
+import cr from "qi_crypto.lyi"
+
+# ---- Value Type Tags ----
+export func tag_unit() -> Int
+    return 0
+end
+export func tag_bool() -> Int
+    return 1
+end
+export func tag_int() -> Int
+    return 2
+end
+export func tag_float() -> Int
+    return 3
+end
+export func tag_string() -> Int
+    return 4
+end
+export func tag_struct() -> Int
+    return 5
+end
+export func tag_enum() -> Int
+    return 6
+end
+export func tag_list() -> Int
+    return 7
+end
+export func tag_opt_none() -> Int
+    return 8
+end
+export func tag_opt_some() -> Int
+    return 9
+end
+export func tag_res_ok() -> Int
+    return 10
+end
+export func tag_res_err() -> Int
+    return 11
+end
+export func tag_closure() -> Int
+    return 12
+end
+
+# ---- Checked i64 Arithmetic (zero host trap, exact Qi parity) ----
+
+export func i64_max() -> Int
+    return 9223372036854775807
+end
+
+export func i64_min() -> Int
+    return -9223372036854775807 - 1
+end
+
+export func checked_add_ok(a: Int, b: Int) -> Bool
+    if b > 0 and a > i64_max() - b then
+        return false
+    end
+    if b < 0 and a < i64_min() - b then
+        return false
+    end
+    return true
+end
+
+export func checked_sub_ok(a: Int, b: Int) -> Bool
+    if b < 0 and a > i64_max() + b then
+        return false
+    end
+    if b > 0 and a < i64_min() + b then
+        return false
+    end
+    return true
+end
+
+export func checked_mul_ok(a: Int, b: Int) -> Bool
+    if a == 0 or b == 0 then
+        return true
+    end
+    var mx: Int = i64_max()
+    var mn: Int = i64_min()
+    if a > 0 then
+        if b > 0 then
+            return a <= mx / b
+        else
+            return b >= mn / a
+        end
+    else
+        if b > 0 then
+            return a >= mn / b
+        else
+            if a == mn or b == mn then
+                return false
+            end
+            return (-a) <= mx / (-b)
+        end
+    end
+end
+
+export func checked_div_ok(a: Int, b: Int) -> Bool
+    if b == 0 then
+        return false
+    end
+    if a == i64_min() and b == -1 then
+        return false
+    end
+    return true
+end
+
+export func is_finite_f64_bits(bits: Int) -> Bool
+    return bit_and(bit_shr(bits, 52), 2047) != 2047
+end
+
+# ---- String Pool Helpers ----
+# String ID `sid`:
+#   if sid < const_str_cnt -> lives in `prog` at `str_blob_off + off`, length `len`
+#   else -> lives in `dyn_data` at `dyn_meta[(sid - const_str_cnt) * 16]`, length `+8`
+
+export func str_len_bytes(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, sid: Int) -> Int
+    var ccnt: Int = load_int(ctx, 48)
+    if sid < ccnt then
+        var sm_off: Int = load_int(prog, 96)
+        return load_int(prog, sm_off + sid * 16 + 8)
+    end
+    var d: Int = sid - ccnt
+    return bit_and(load_int(dyn_meta, d * 16 + 8), 1152921504606846975)
+end
+
+func str_is_dyn_ascii(ctx: Buffer, dyn_meta: Buffer, sid: Int) -> Bool
+    var ccnt: Int = load_int(ctx, 48)
+    if sid < ccnt then
+        return false
+    end
+    var d: Int = sid - ccnt
+    return bit_shr(load_int(dyn_meta, d * 16 + 8), 60) == 1
+end
+
+export func str_byte_at(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, sid: Int, idx: Int) -> Int
+    var ccnt: Int = load_int(ctx, 48)
+    if sid < ccnt then
+        var sm_off: Int = load_int(prog, 96)
+        var blob_off: Int = load_int(prog, 104)
+        var off: Int = load_int(prog, sm_off + sid * 16 + 0)
+        return to_int(buffer_get(prog, blob_off + off + idx))
+    end
+    var d: Int = sid - ccnt
+    var doff: Int = load_int(dyn_meta, d * 16 + 0)
+    return to_int(buffer_get(dyn_data, doff + idx))
+end
+
+export func alloc_dyn_str_reserve(ctx: Buffer, dyn_meta: Buffer, nbytes: Int, out_off_box: Buffer) -> Int
+    var dcnt: Int = load_int(ctx, 56)
+    var dmax: Int = load_int(ctx, 64)
+    var used: Int = load_int(ctx, 72)
+    var cap: Int = load_int(ctx, 80)
+    if dcnt >= dmax or nbytes < 0 or used + nbytes > cap then
+        store_int(ctx, 0, 4)
+        return -1
+    end
+    store_int(dyn_meta, dcnt * 16 + 0, used)
+    store_int(dyn_meta, dcnt * 16 + 8, nbytes)
+    store_int(ctx, 56, dcnt + 1)
+    store_int(ctx, 72, used + nbytes)
+    store_int(out_off_box, 0, used)
+    return load_int(ctx, 48) + dcnt
+end
+
+export func alloc_dyn_str_from_bytes(ctx: Buffer, dyn_meta: Buffer, dyn_data: Buffer, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var off_box: Buffer = buffer_new(8)
+    var sid: Int = alloc_dyn_str_reserve(ctx, dyn_meta, n, off_box)
+    if sid < 0 then
+        return -1
+    end
+    var dst: Int = load_int(off_box, 0)
+    var ascii: Int = 1
+    var i: Int = 0
+    while i < n do
+        var b: Byte = byte_at(s, i)
+        if to_int(b) >= 128 then
+            ascii = 0
+        end
+        buffer_set(dyn_data, dst + i, b)
+        i = i + 1
+    end
+    if ascii == 1 then
+        var d: Int = sid - load_int(ctx, 48)
+        store_int(dyn_meta, d * 16 + 8, bit_or(n, bit_shl(1, 60)))
+    end
+    return sid
+end
+
+export func alloc_dyn_str_from_buf(ctx: Buffer, dyn_meta: Buffer, dyn_data: Buffer, src: Buffer, soff: Int, n: Int) -> Int
+    var off_box: Buffer = buffer_new(8)
+    var sid: Int = alloc_dyn_str_reserve(ctx, dyn_meta, n, off_box)
+    if sid < 0 then
+        return -1
+    end
+    var dst: Int = load_int(off_box, 0)
+    var ascii: Int = 1
+    var i: Int = 0
+    while i < n do
+        var b: Byte = buffer_get(src, soff + i)
+        if to_int(b) >= 128 then
+            ascii = 0
+        end
+        buffer_set(dyn_data, dst + i, b)
+        i = i + 1
+    end
+    if ascii == 1 then
+        var d: Int = sid - load_int(ctx, 48)
+        store_int(dyn_meta, d * 16 + 8, bit_or(n, bit_shl(1, 60)))
+    end
+    return sid
+end
+
+export func str_copy_to_buf(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, sid: Int, dst: Buffer, doff: Int) -> Int
+    var n: Int = str_len_bytes(ctx, prog, dyn_meta, sid)
+    var ccnt: Int = load_int(ctx, 48)
+    if sid < ccnt then
+        var sm_off: Int = load_int(prog, 96)
+        var blob_off: Int = load_int(prog, 104)
+        var soff: Int = blob_off + load_int(prog, sm_off + sid * 16 + 0)
+        var i: Int = 0
+        while i < n do
+            buffer_set(dst, doff + i, buffer_get(prog, soff + i))
+            i = i + 1
+        end
+    else
+        var d: Int = sid - ccnt
+        var soff2: Int = load_int(dyn_meta, d * 16 + 0)
+        var i2: Int = 0
+        while i2 < n do
+            buffer_set(dst, doff + i2, buffer_get(dyn_data, soff2 + i2))
+            i2 = i2 + 1
+        end
+    end
+    return n
+end
+
+export func str_equals(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, a: Int, b: Int) -> Bool
+    if a == b then
+        return true
+    end
+    var la: Int = str_len_bytes(ctx, prog, dyn_meta, a)
+    var lb: Int = str_len_bytes(ctx, prog, dyn_meta, b)
+    if la != lb then
+        return false
+    end
+    var i: Int = 0
+    while i < la do
+        if str_byte_at(ctx, prog, dyn_meta, dyn_data, a, i) != str_byte_at(ctx, prog, dyn_meta, dyn_data, b, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+export func str_concat(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, a: Int, b: Int) -> Int
+    var la: Int = str_len_bytes(ctx, prog, dyn_meta, a)
+    var lb: Int = str_len_bytes(ctx, prog, dyn_meta, b)
+    if la == 0 then
+        return b
+    end
+    if lb == 0 then
+        return a
+    end
+    var off_box: Buffer = buffer_new(8)
+    var sid: Int = alloc_dyn_str_reserve(ctx, dyn_meta, la + lb, off_box)
+    if sid < 0 then
+        return -1
+    end
+    var dst: Int = load_int(off_box, 0)
+    var _n1: Int = str_copy_to_buf(ctx, prog, dyn_meta, dyn_data, a, dyn_data, dst)
+    var _n2: Int = str_copy_to_buf(ctx, prog, dyn_meta, dyn_data, b, dyn_data, dst + la)
+    return sid
+end
+
+# UTF-8 scalar length (number of Unicode code points)
+export func str_char_len(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, sid: Int) -> Int
+    var n: Int = str_len_bytes(ctx, prog, dyn_meta, sid)
+    if str_is_dyn_ascii(ctx, dyn_meta, sid) then
+        return n
+    end
+    var cnt: Int = 0
+    var i: Int = 0
+    while i < n do
+        var b: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, i)
+        if b < 128 then
+            i = i + 1
+        else
+            if b < 224 then
+                i = i + 2
+            else
+                if b < 240 then
+                    i = i + 3
+                else
+                    i = i + 4
+                end
+            end
+        end
+        cnt = cnt + 1
+    end
+    return cnt
+end
+
+# UTF-8 codepoint at scalar index `target` (returns -1 if out of bounds)
+export func str_char_at(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, sid: Int, target: Int) -> Int
+    if target < 0 then
+        return -1
+    end
+    var n: Int = str_len_bytes(ctx, prog, dyn_meta, sid)
+    if str_is_dyn_ascii(ctx, dyn_meta, sid) then
+        if target >= n then
+            return -1
+        end
+        var d0: Int = sid - load_int(ctx, 48)
+        var doff0: Int = load_int(dyn_meta, d0 * 16 + 0)
+        return to_int(buffer_get(dyn_data, doff0 + target))
+    end
+    var idx: Int = 0
+    var i: Int = 0
+    while i < n do
+        var b0: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, i)
+        if idx == target then
+            if b0 < 128 then
+                return b0
+            end
+            if b0 < 224 and i + 1 < n then
+                var b1: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, i + 1)
+                return bit_or(bit_shl(bit_and(b0, 31), 6), bit_and(b1, 63))
+            end
+            if b0 < 240 and i + 2 < n then
+                var b1b: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, i + 1)
+                var b2b: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, i + 2)
+                return bit_or(bit_or(bit_shl(bit_and(b0, 15), 12), bit_shl(bit_and(b1b, 63), 6)), bit_and(b2b, 63))
+            end
+            if i + 3 < n then
+                var b1c: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, i + 1)
+                var b2c: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, i + 2)
+                var b3c: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, i + 3)
+                return bit_or(bit_or(bit_shl(bit_and(b0, 7), 18), bit_shl(bit_and(b1c, 63), 12)), bit_or(bit_shl(bit_and(b2c, 63), 6), bit_and(b3c, 63)))
+            end
+            return -1
+        end
+        if b0 < 128 then
+            i = i + 1
+        else
+            if b0 < 224 then
+                i = i + 2
+            else
+                if b0 < 240 then
+                    i = i + 3
+                else
+                    i = i + 4
+                end
+            end
+        end
+        idx = idx + 1
+    end
+    return -1
+end
+
+# Convert Unicode scalar `cp` to 1..4 UTF-8 bytes in new dynamic string
+export func str_from_char(ctx: Buffer, dyn_meta: Buffer, dyn_data: Buffer, cp: Int) -> Int
+    if cp < 0 or cp > 1114111 or (cp >= 55296 and cp <= 57343) then
+        store_int(ctx, 0, 6)
+        return -1
+    end
+    var tmp: Buffer = buffer_new(4)
+    var n: Int = 1
+    if cp < 128 then
+        buffer_set(tmp, 0, to_byte(cp))
+        n = 1
+    else
+        if cp < 2048 then
+            buffer_set(tmp, 0, to_byte(bit_or(192, bit_shr(cp, 6))))
+            buffer_set(tmp, 1, to_byte(bit_or(128, bit_and(cp, 63))))
+            n = 2
+        else
+            if cp < 65536 then
+                buffer_set(tmp, 0, to_byte(bit_or(224, bit_shr(cp, 12))))
+                buffer_set(tmp, 1, to_byte(bit_or(128, bit_and(bit_shr(cp, 6), 63))))
+                buffer_set(tmp, 2, to_byte(bit_or(128, bit_and(cp, 63))))
+                n = 3
+            else
+                buffer_set(tmp, 0, to_byte(bit_or(240, bit_shr(cp, 18))))
+                buffer_set(tmp, 1, to_byte(bit_or(128, bit_and(bit_shr(cp, 12), 63))))
+                buffer_set(tmp, 2, to_byte(bit_or(128, bit_and(bit_shr(cp, 6), 63))))
+                buffer_set(tmp, 3, to_byte(bit_or(128, bit_and(cp, 63))))
+                n = 4
+            end
+        end
+    end
+    return alloc_dyn_str_from_buf(ctx, dyn_meta, dyn_data, tmp, 0, n)
+end
+
+# Slice UTF-8 string by scalar indices [start_c, end_c) (clamped cleanly like lyi_stdlib)
+export func str_slice_chars(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, sid: Int, start_c: Int, end_c: Int) -> Int
+    var sc: Int = start_c
+    var ec: Int = end_c
+    if sc < 0 then
+        sc = 0
+    end
+    if ec <= sc then
+        return alloc_dyn_str_from_bytes(ctx, dyn_meta, dyn_data, "")
+    end
+    var n: Int = str_len_bytes(ctx, prog, dyn_meta, sid)
+    if str_is_dyn_ascii(ctx, dyn_meta, sid) then
+        if sc >= n then
+            return alloc_dyn_str_from_bytes(ctx, dyn_meta, dyn_data, "")
+        end
+        if ec > n then
+            ec = n
+        end
+        var d0: Int = sid - load_int(ctx, 48)
+        var doff0: Int = load_int(dyn_meta, d0 * 16 + 0)
+        var slen0: Int = ec - sc
+        var off_box0: Buffer = buffer_new(8)
+        var out_sid0: Int = alloc_dyn_str_reserve(ctx, dyn_meta, slen0, off_box0)
+        if out_sid0 < 0 then
+            return -1
+        end
+        var dst0: Int = load_int(off_box0, 0)
+        var k0: Int = 0
+        while k0 < slen0 do
+            buffer_set(dyn_data, dst0 + k0, buffer_get(dyn_data, doff0 + sc + k0))
+            k0 = k0 + 1
+        end
+        var od0: Int = out_sid0 - load_int(ctx, 48)
+        store_int(dyn_meta, od0 * 16 + 8, bit_or(slen0, bit_shl(1, 60)))
+        return out_sid0
+    end
+    var b_start: Int = n
+    var b_end: Int = n
+    var ci: Int = 0
+    var i: Int = 0
+    while i < n do
+        if ci == sc then
+            b_start = i
+        end
+        if ci == ec then
+            b_end = i
+            break
+        end
+        var b0: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, i)
+        if b0 < 128 then
+            i = i + 1
+        else
+            if b0 < 224 then
+                i = i + 2
+            else
+                if b0 < 240 then
+                    i = i + 3
+                else
+                    i = i + 4
+                end
+            end
+        end
+        ci = ci + 1
+    end
+    if b_start >= b_end then
+        return alloc_dyn_str_from_bytes(ctx, dyn_meta, dyn_data, "")
+    end
+    var slen: Int = b_end - b_start
+    var off_box: Buffer = buffer_new(8)
+    var out_sid: Int = alloc_dyn_str_reserve(ctx, dyn_meta, slen, off_box)
+    if out_sid < 0 then
+        return -1
+    end
+    var dst: Int = load_int(off_box, 0)
+    var k: Int = 0
+    while k < slen do
+        buffer_set(dyn_data, dst + k, to_byte(str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, b_start + k)))
+        k = k + 1
+    end
+    return out_sid
+end
+
+# Substring byte check (contains) & index_of (returns scalar char index or -1)
+export func str_index_of(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, hay: Int, ned: Int, from_char: Int) -> Int
+    var fc: Int = from_char
+    if fc < 0 then
+        fc = 0
+    end
+    var hlen: Int = str_len_bytes(ctx, prog, dyn_meta, hay)
+    var nlen: Int = str_len_bytes(ctx, prog, dyn_meta, ned)
+    var ci: Int = 0
+    var i: Int = 0
+    while i <= hlen do
+        if ci >= fc then
+            if nlen == 0 then
+                return ci
+            end
+            if i + nlen <= hlen then
+                var eq: Bool = true
+                var k: Int = 0
+                while k < nlen do
+                    if str_byte_at(ctx, prog, dyn_meta, dyn_data, hay, i + k) != str_byte_at(ctx, prog, dyn_meta, dyn_data, ned, k) then
+                        eq = false
+                        break
+                    end
+                    k = k + 1
+                end
+                if eq then
+                    return ci
+                end
+            end
+        end
+        if i == hlen then
+            break
+        end
+        var b0: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, hay, i)
+        if b0 < 128 then
+            i = i + 1
+        else
+            if b0 < 224 then
+                i = i + 2
+            else
+                if b0 < 240 then
+                    i = i + 3
+                else
+                    i = i + 4
+                end
+            end
+        end
+        ci = ci + 1
+    end
+    return -1
+end
+
+# Strict signed i64 parser (matches lyi_stdlib int_from_string). Returns 1 if ok (writes out8), 0 on error.
+export func str_parse_i64(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, sid: Int, out8: Buffer) -> Int
+    var n: Int = str_len_bytes(ctx, prog, dyn_meta, sid)
+    if n == 0 then
+        return 0
+    end
+    var pos: Int = 0
+    var neg: Bool = false
+    var c0: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, 0)
+    if c0 == 45 then
+        neg = true
+        pos = 1
+    else
+        if c0 == 43 then
+            pos = 1
+        end
+    end
+    if pos >= n then
+        return 0
+    end
+    # Accumulate as negative magnitude to handle INT_MIN safely!
+    var acc: Int = 0
+    var mn: Int = i64_min()
+    var mn_div10: Int = mn / 10
+    while pos < n do
+        var ch: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, pos)
+        if ch < 48 or ch > 57 then
+            return 0
+        end
+        var d: Int = ch - 48
+        if acc < mn_div10 then
+            return 0
+        end
+        acc = acc * 10
+        if acc < mn + d then
+            return 0
+        end
+        acc = acc - d
+        pos = pos + 1
+    end
+    if neg then
+        store_int(out8, 0, acc)
+        return 1
+    end
+    if acc == mn then
+        return 0
+    end
+    store_int(out8, 0, -acc)
+    return 1
+end
+
+export func str_ascii_case(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, sid: Int, to_upper: Bool) -> Int
+    var n: Int = str_len_bytes(ctx, prog, dyn_meta, sid)
+    var off_box: Buffer = buffer_new(8)
+    var out_sid: Int = alloc_dyn_str_reserve(ctx, dyn_meta, n, off_box)
+    if out_sid < 0 then
+        return -1
+    end
+    var dst: Int = load_int(off_box, 0)
+    var i: Int = 0
+    while i < n do
+        var b: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, i)
+        if to_upper then
+            if b >= 97 and b <= 122 then
+                b = b - 32
+            end
+        else
+            if b >= 65 and b <= 90 then
+                b = b + 32
+            end
+        end
+        buffer_set(dyn_data, dst + i, to_byte(b))
+        i = i + 1
+    end
+    return out_sid
+end
+
+export func str_trim_ascii(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, sid: Int) -> Int
+    var n: Int = str_len_bytes(ctx, prog, dyn_meta, sid)
+    var s: Int = 0
+    while s < n do
+        var b: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, s)
+        if b == 32 or b == 9 or b == 10 or b == 13 or b == 12 then
+            s = s + 1
+        else
+            break
+        end
+    end
+    var e: Int = n
+    while e > s do
+        var b2: Int = str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, e - 1)
+        if b2 == 32 or b2 == 9 or b2 == 10 or b2 == 13 or b2 == 12 then
+            e = e - 1
+        else
+            break
+        end
+    end
+    var m: Int = e - s
+    var off_box: Buffer = buffer_new(8)
+    var out_sid: Int = alloc_dyn_str_reserve(ctx, dyn_meta, m, off_box)
+    if out_sid < 0 then
+        return -1
+    end
+    var dst: Int = load_int(off_box, 0)
+    var i: Int = 0
+    while i < m do
+        buffer_set(dyn_data, dst + i, to_byte(str_byte_at(ctx, prog, dyn_meta, dyn_data, sid, s + i)))
+        i = i + 1
+    end
+    return out_sid
+end
+
+# ---- Aggregate Objects (Struct / Enum / Closure) ----
+# `obj_meta` (32 bytes per object): [kind, aux0, aux1, word_off]
+# `heap_vals` (16 bytes per word): [tag, val]
+
+export func alloc_obj(ctx: Buffer, obj_meta: Buffer, kind: Int, aux0: Int, count: Int) -> Int
+    var ocnt: Int = load_int(ctx, 88)
+    var omax: Int = load_int(ctx, 96)
+    var wused: Int = load_int(ctx, 104)
+    var wcap: Int = load_int(ctx, 112)
+    if ocnt >= omax or wused + count > wcap then
+        store_int(ctx, 0, 4)
+        return -1
+    end
+    var o_off: Int = ocnt * 32
+    store_int(obj_meta, o_off + 0, kind)
+    store_int(obj_meta, o_off + 8, aux0)
+    store_int(obj_meta, o_off + 16, count)
+    store_int(obj_meta, o_off + 24, wused)
+    store_int(ctx, 88, ocnt + 1)
+    store_int(ctx, 104, wused + count)
+    return ocnt
+end
+
+# ---- O(1) Persistent 64-Element Chunked List ----
+# `list_meta` (24 bytes per list): [len, num_chunks, dir_off]
+# `dir_buf`   (8 bytes per entry): chunk_id
+# `chunk_buf` (1024 bytes per chunk = 64 elements * 16B (tag, val))
+
+export func list_new_empty(ctx: Buffer, list_meta: Buffer) -> Int
+    var lcnt: Int = load_int(ctx, 120)
+    var lmax: Int = load_int(ctx, 128)
+    if lcnt >= lmax then
+        store_int(ctx, 0, 4)
+        return -1
+    end
+    var l_off: Int = lcnt * 24
+    store_int(list_meta, l_off + 0, 0)
+    store_int(list_meta, l_off + 8, 0)
+    store_int(list_meta, l_off + 16, 0)
+    store_int(ctx, 120, lcnt + 1)
+    return lcnt
+end
+
+export func list_len(list_meta: Buffer, lid: Int) -> Int
+    return load_int(list_meta, lid * 24 + 0)
+end
+
+export func list_get_into(ctx: Buffer, list_meta: Buffer, dir_buf: Buffer, chunk_buf: Buffer, lid: Int, idx: Int, out16: Buffer) -> Int
+    var n: Int = load_int(list_meta, lid * 24 + 0)
+    if idx < 0 or idx >= n then
+        store_int(ctx, 0, 6)
+        return -1
+    end
+    var dir_off: Int = load_int(list_meta, lid * 24 + 16)
+    var ci: Int = bit_shr(idx, 6)
+    var slot: Int = bit_and(idx, 63)
+    var cid: Int = load_int(dir_buf, (dir_off + ci) * 8)
+    var e_off: Int = bit_shl(cid, 10) + bit_shl(slot, 4)
+    store_int(out16, 0, load_int(chunk_buf, e_off + 0))
+    store_int(out16, 8, load_int(chunk_buf, e_off + 8))
+    return 0
+end
+
+# O(1) persistent append (copies only directory + last partial chunk of <= 63 items!)
+export func list_append(ctx: Buffer, list_meta: Buffer, dir_buf: Buffer, chunk_buf: Buffer, lid: Int, etag: Int, eval: Int) -> Int
+    var lcnt: Int = load_int(ctx, 120)
+    var lmax: Int = load_int(ctx, 128)
+    var ccnt: Int = load_int(ctx, 136)
+    var cmax: Int = load_int(ctx, 144)
+    var dused: Int = load_int(ctx, 152)
+    var dcap: Int = load_int(ctx, 160)
+
+    var old_len: Int = load_int(list_meta, lid * 24 + 0)
+    var old_nc: Int = load_int(list_meta, lid * 24 + 8)
+    var old_doff: Int = load_int(list_meta, lid * 24 + 16)
+    var slot: Int = bit_and(old_len, 63)
+    var new_nc: Int = old_nc
+    if slot == 0 then
+        new_nc = old_nc + 1
+    end
+    if lcnt >= lmax or ccnt >= cmax or dused + new_nc > dcap then
+        store_int(ctx, 0, 4)
+        return -1
+    end
+    # Allocate 1 fresh chunk
+    var new_cid: Int = ccnt
+    store_int(ctx, 136, ccnt + 1)
+    var new_cbase: Int = bit_shl(new_cid, 10)
+    if slot > 0 then
+        var last_cid: Int = load_int(dir_buf, (old_doff + old_nc - 1) * 8)
+        var old_cbase: Int = bit_shl(last_cid, 10)
+        var k: Int = 0
+        while k < slot do
+            var offk: Int = bit_shl(k, 4)
+            store_int(chunk_buf, new_cbase + offk + 0, load_int(chunk_buf, old_cbase + offk + 0))
+            store_int(chunk_buf, new_cbase + offk + 8, load_int(chunk_buf, old_cbase + offk + 8))
+            k = k + 1
+        end
+    end
+    var tail_off: Int = new_cbase + bit_shl(slot, 4)
+    store_int(chunk_buf, tail_off + 0, etag)
+    store_int(chunk_buf, tail_off + 8, eval)
+
+    # Copy directory and point last entry to new_cid
+    var new_doff: Int = dused
+    store_int(ctx, 152, dused + new_nc)
+    var copy_nc: Int = new_nc - 1
+    var i: Int = 0
+    while i < copy_nc do
+        store_int(dir_buf, (new_doff + i) * 8, load_int(dir_buf, (old_doff + i) * 8))
+        i = i + 1
+    end
+    store_int(dir_buf, (new_doff + new_nc - 1) * 8, new_cid)
+
+    var new_lid: Int = lcnt
+    store_int(ctx, 120, lcnt + 1)
+    store_int(list_meta, new_lid * 24 + 0, old_len + 1)
+    store_int(list_meta, new_lid * 24 + 8, new_nc)
+    store_int(list_meta, new_lid * 24 + 16, new_doff)
+    return new_lid
+end
+
+# O(1) persistent set at `idx` (copies only directory + 1 chunk of <= 64 items!)
+export func list_set(ctx: Buffer, list_meta: Buffer, dir_buf: Buffer, chunk_buf: Buffer, lid: Int, idx: Int, etag: Int, eval: Int) -> Int
+    var old_len: Int = load_int(list_meta, lid * 24 + 0)
+    if idx < 0 or idx >= old_len then
+        store_int(ctx, 0, 6)
+        return -1
+    end
+    var old_nc: Int = load_int(list_meta, lid * 24 + 8)
+    var old_doff: Int = load_int(list_meta, lid * 24 + 16)
+    var lcnt: Int = load_int(ctx, 120)
+    var lmax: Int = load_int(ctx, 128)
+    var ccnt: Int = load_int(ctx, 136)
+    var cmax: Int = load_int(ctx, 144)
+    var dused: Int = load_int(ctx, 152)
+    var dcap: Int = load_int(ctx, 160)
+    if lcnt >= lmax or ccnt >= cmax or dused + old_nc > dcap then
+        store_int(ctx, 0, 4)
+        return -1
+    end
+    var target_ci: Int = bit_shr(idx, 6)
+    var target_slot: Int = bit_and(idx, 63)
+    var old_cid: Int = load_int(dir_buf, (old_doff + target_ci) * 8)
+    var new_cid: Int = ccnt
+    store_int(ctx, 136, ccnt + 1)
+    var old_cbase: Int = bit_shl(old_cid, 10)
+    var new_cbase: Int = bit_shl(new_cid, 10)
+    var k: Int = 0
+    while k < 64 do
+        var offk: Int = bit_shl(k, 4)
+        store_int(chunk_buf, new_cbase + offk + 0, load_int(chunk_buf, old_cbase + offk + 0))
+        store_int(chunk_buf, new_cbase + offk + 8, load_int(chunk_buf, old_cbase + offk + 8))
+        k = k + 1
+    end
+    var upd_off: Int = new_cbase + bit_shl(target_slot, 4)
+    store_int(chunk_buf, upd_off + 0, etag)
+    store_int(chunk_buf, upd_off + 8, eval)
+
+    var new_doff: Int = dused
+    store_int(ctx, 152, dused + old_nc)
+    var i: Int = 0
+    while i < old_nc do
+        store_int(dir_buf, (new_doff + i) * 8, load_int(dir_buf, (old_doff + i) * 8))
+        i = i + 1
+    end
+    store_int(dir_buf, (new_doff + target_ci) * 8, new_cid)
+
+    var new_lid: Int = lcnt
+    store_int(ctx, 120, lcnt + 1)
+    store_int(list_meta, new_lid * 24 + 0, old_len)
+    store_int(list_meta, new_lid * 24 + 8, old_nc)
+    store_int(list_meta, new_lid * 24 + 16, new_doff)
+    return new_lid
+end
+
+# Persistent list_remove(list, idx)
+export func list_remove(ctx: Buffer, list_meta: Buffer, dir_buf: Buffer, chunk_buf: Buffer, lid: Int, idx: Int) -> Int
+    var old_len: Int = load_int(list_meta, lid * 24 + 0)
+    if idx < 0 or idx >= old_len then
+        store_int(ctx, 0, 6)
+        return -1
+    end
+    var cur: Int = list_new_empty(ctx, list_meta)
+    if cur < 0 then
+        return -1
+    end
+    var elem: Buffer = buffer_new(16)
+    var i: Int = 0
+    while i < old_len do
+        if i != idx then
+            var _g: Int = list_get_into(ctx, list_meta, dir_buf, chunk_buf, lid, i, elem)
+            cur = list_append(ctx, list_meta, dir_buf, chunk_buf, cur, load_int(elem, 0), load_int(elem, 8))
+            if cur < 0 then
+                return -1
+            end
+        end
+        i = i + 1
+    end
+    return cur
+end
+
+# Linear key search in List<Struct> (used by Map<K, V> lookups in Qi)
+export func list_find_key(
+    ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer,
+    obj_meta: Buffer, heap_vals: Buffer, list_meta: Buffer, dir_buf: Buffer, chunk_buf: Buffer,
+    lid: Int, field_idx: Int, ktag: Int, kval: Int
+) -> Int
+    var n: Int = load_int(list_meta, lid * 24 + 0)
+    var elem: Buffer = buffer_new(16)
+    var i: Int = 0
+    while i < n do
+        var _g: Int = list_get_into(ctx, list_meta, dir_buf, chunk_buf, lid, i, elem)
+        var etag: Int = load_int(elem, 0)
+        var oid: Int = load_int(elem, 8)
+        if etag == 5 then
+            var woff: Int = load_int(obj_meta, oid * 32 + 24)
+            var ftag: Int = load_int(heap_vals, (woff + field_idx) * 16 + 0)
+            var fval: Int = load_int(heap_vals, (woff + field_idx) * 16 + 8)
+            if ftag == ktag then
+                if ftag == 4 then
+                    if str_equals(ctx, prog, dyn_meta, dyn_data, fval, kval) then
+                        return i
+                    end
+                else
+                    if fval == kval then
+                        return i
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+export func sha256_str_id(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, sid: Int) -> Int
+    var n: Int = str_len_bytes(ctx, prog, dyn_meta, sid)
+    var tmp: Buffer = buffer_new(n + 1)
+    var _c: Int = str_copy_to_buf(ctx, prog, dyn_meta, dyn_data, sid, tmp, 0)
+    var out64: Buffer = buffer_new(64)
+    cr.sha256_hex_into(tmp, 0, n, out64)
+    return alloc_dyn_str_from_buf(ctx, dyn_meta, dyn_data, out64, 0, 64)
+end
+
+export func hmac_sha256_str_ids(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, ksid: Int, msid: Int) -> Int
+    var kn: Int = str_len_bytes(ctx, prog, dyn_meta, ksid)
+    var mn: Int = str_len_bytes(ctx, prog, dyn_meta, msid)
+    var kbuf: Buffer = buffer_new(kn + 1)
+    var mbuf: Buffer = buffer_new(mn + 1)
+    var _c1: Int = str_copy_to_buf(ctx, prog, dyn_meta, dyn_data, ksid, kbuf, 0)
+    var _c2: Int = str_copy_to_buf(ctx, prog, dyn_meta, dyn_data, msid, mbuf, 0)
+    var out64: Buffer = buffer_new(64)
+    cr.hmac_sha256_hex_into(kbuf, 0, kn, mbuf, 0, mn, out64)
+    return alloc_dyn_str_from_buf(ctx, dyn_meta, dyn_data, out64, 0, 64)
+end
+
+export func ct_eq_str_ids(ctx: Buffer, prog: Buffer, dyn_meta: Buffer, dyn_data: Buffer, a: Int, b: Int) -> Bool
+    var an: Int = str_len_bytes(ctx, prog, dyn_meta, a)
+    var bn: Int = str_len_bytes(ctx, prog, dyn_meta, b)
+    var abuf: Buffer = buffer_new(an + 1)
+    var bbuf: Buffer = buffer_new(bn + 1)
+    var _c1: Int = str_copy_to_buf(ctx, prog, dyn_meta, dyn_data, a, abuf, 0)
+    var _c2: Int = str_copy_to_buf(ctx, prog, dyn_meta, dyn_data, b, bbuf, 0)
+    return cr.constant_time_eq_slices(abuf, 0, an, bbuf, 0, bn)
+end

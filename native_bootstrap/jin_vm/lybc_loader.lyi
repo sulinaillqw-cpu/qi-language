@@ -1,0 +1,626 @@
+module lybc_loader version 1
+
+# 100% Pure-Jin `.lybc` v11-v16 Binary Artifact Loader, Validator & C99 POD Layout Resolver.
+# Decodes standard Qi/Lianyi `.lybc` files into a flat OS-resident Buffer (`os_mem.resident_alloc`)
+# with 32-byte aligned decoded instruction slots for O(1) VM fetch.
+
+import om from "os_mem.lyi"
+
+# Ref type tags (identical to lyi_build::codec::Ref):
+#   0=Unit, 1=String, 2=Bool, 3=Int, 4=OptionInt, 5=ResultInt, 6=Named(id), 7=List(id), 8=Float, 9=Func(id)
+
+func skip_ref(data: Bytes, pos: Int, end_pos: Int) -> Int
+    if pos >= end_pos then
+        return -1
+    end
+    var tag: Int = to_int(byte_at(data, pos))
+    if tag == 6 or tag == 7 or tag == 9 then
+        if pos + 5 > end_pos then
+            return -1
+        end
+        return pos + 5
+    end
+    if tag >= 0 and tag <= 8 then
+        return pos + 1
+    end
+    return -1
+end
+
+func read_ref_tag(data: Bytes, pos: Int) -> Int
+    return to_int(byte_at(data, pos))
+end
+
+func read_ref_id(data: Bytes, pos: Int) -> Int
+    var tag: Int = to_int(byte_at(data, pos))
+    if tag == 6 or tag == 7 or tag == 9 then
+        return om.bytes_u32_le(data, pos + 1)
+    end
+    return 0
+end
+
+# Compute recursive C99 POD (size, align) for a type ref.
+# Writes [size, align] into out16[0..16]; sets size = -1 if not POD-compatible.
+export func compute_ref_pod_layout(prog: Buffer, tag: Int, ref_id: Int, depth: Int, out16: Buffer) -> Unit
+    if depth > 16 then
+        store_int(out16, 0, -1)
+        store_int(out16, 8, 1)
+        return
+    end
+    if tag == 0 then
+        store_int(out16, 0, 0)
+        store_int(out16, 8, 1)
+        return
+    end
+    if tag == 2 then
+        store_int(out16, 0, 1)
+        store_int(out16, 8, 1)
+        return
+    end
+    if tag == 3 or tag == 8 then
+        store_int(out16, 0, 8)
+        store_int(out16, 8, 8)
+        return
+    end
+    if tag != 6 then
+        store_int(out16, 0, -1)
+        store_int(out16, 8, 1)
+        return
+    end
+    var ntypes: Int = load_int(prog, 40)
+    if ref_id < 0 or ref_id >= ntypes then
+        store_int(out16, 0, -1)
+        store_int(out16, 8, 1)
+        return
+    end
+    var t_off: Int = load_int(prog, 72) + ref_id * 32
+    var kind: Int = load_int(prog, t_off + 0)
+    if kind != 1 then
+        store_int(out16, 0, -1)
+        store_int(out16, 8, 1)
+        return
+    end
+    var m_start: Int = load_int(prog, t_off + 8)
+    var m_count: Int = load_int(prog, t_off + 16)
+    var m_base: Int = load_int(prog, 80)
+    var cur_off: Int = 0
+    var max_align: Int = 1
+    var sub: Buffer = buffer_new(16)
+    var i: Int = 0
+    while i < m_count do
+        var ft: Int = load_int(prog, m_base + (m_start + i) * 16 + 0)
+        var fid: Int = load_int(prog, m_base + (m_start + i) * 16 + 8)
+        compute_ref_pod_layout(prog, ft, fid, depth + 1, sub)
+        var fsz: Int = load_int(sub, 0)
+        var fal: Int = load_int(sub, 8)
+        if fsz < 0 then
+            store_int(out16, 0, -1)
+            store_int(out16, 8, 1)
+            return
+        end
+        if fal > max_align then
+            max_align = fal
+        end
+        var rem: Int = cur_off % fal
+        if rem != 0 then
+            cur_off = cur_off + (fal - rem)
+        end
+        cur_off = cur_off + fsz
+        i = i + 1
+    end
+    var tail_rem: Int = cur_off % max_align
+    if tail_rem != 0 then
+        cur_off = cur_off + (max_align - tail_rem)
+    end
+    store_int(out16, 0, cur_off)
+    store_int(out16, 8, max_align)
+end
+
+# Load and verify a `.lybc` v11-v16 binary buffer into an OS-resident program handle.
+# Returns resident handle (> 0) on success, or negative error code on failure:
+#   -1 = bad magic / truncated header
+#   -2 = unsupported version (< 11 or > 16)
+#   -3 = invalid section directory
+#   -4 = invalid schema section
+#   -5 = invalid function section
+#   -6 = invalid instruction stream / opcode
+#   -7 = out of OS resident memory
+export func load_lybc_bytes(data: Bytes) -> Int
+    var total_len: Int = byte_count(data)
+    if total_len < 128 then
+        return -1
+    end
+    # Check magic "LYIBC\0"
+    if to_int(byte_at(data, 0)) != 76 or to_int(byte_at(data, 1)) != 89 or to_int(byte_at(data, 2)) != 73 or to_int(byte_at(data, 3)) != 66 or to_int(byte_at(data, 4)) != 67 or to_int(byte_at(data, 5)) != 0 then
+        return -1
+    end
+    var ver: Int = om.bytes_u16_le(data, 6)
+    var bc_ver: Int = om.bytes_u16_le(data, 8)
+    var hdr_len: Int = om.bytes_u32_le(data, 12)
+    var decl_total: Int = om.bytes_i64_le(data, 16)
+    var entry_fn: Int = om.bytes_u32_le(data, 24)
+    var sec_cnt: Int = om.bytes_u32_le(data, 28)
+    if ver < 11 or ver > 16 or bc_ver != 1 or hdr_len != 128 or sec_cnt != 4 then
+        return -2
+    end
+    if decl_total != total_len then
+        return -3
+    end
+
+    # Parse 4 section directory entries (24 bytes each at offset 32..128)
+    # Section 2 (idx 1): Schema, Section 3 (idx 2): Functions, Section 4 (idx 3): Code
+    var s2_off: Int = om.bytes_i64_le(data, 32 + 24 * 1 + 8)
+    var s2_len: Int = om.bytes_i64_le(data, 32 + 24 * 1 + 16)
+    var s3_cnt: Int = om.bytes_u32_le(data, 32 + 24 * 2 + 4)
+    var s3_off: Int = om.bytes_i64_le(data, 32 + 24 * 2 + 8)
+    var s3_len: Int = om.bytes_i64_le(data, 32 + 24 * 2 + 16)
+    var s4_cnt: Int = om.bytes_u32_le(data, 32 + 24 * 3 + 4)
+    var s4_off: Int = om.bytes_i64_le(data, 32 + 24 * 3 + 8)
+    var s4_len: Int = om.bytes_i64_le(data, 32 + 24 * 3 + 16)
+
+    if s2_off < 128 or s2_off + s2_len > total_len then
+        return -3
+    end
+    if s3_off < 128 or s3_off + s3_len > total_len then
+        return -3
+    end
+    if s4_off < 128 or s4_off + s4_len > total_len then
+        return -3
+    end
+    if s3_cnt <= 0 or s3_cnt > 16384 or s4_cnt > 1000000 then
+        return -3
+    end
+
+    # ---- Pass 1: Measure Section 2 (Schema) counts ----
+    if s2_len < 12 then
+        return -4
+    end
+    var named_cnt: Int = om.bytes_u32_le(data, s2_off + 4)
+    var total_members: Int = 0
+    var pos: Int = s2_off + 12
+    var s2_end: Int = s2_off + s2_len
+    var ni: Int = 0
+    while ni < named_cnt do
+        if pos + 4 > s2_end then
+            return -4
+        end
+        var rlen: Int = om.bytes_u32_le(data, pos)
+        var rec_start: Int = pos + 4
+        var rec_end: Int = rec_start + rlen
+        if rec_end > s2_end then
+            return -4
+        end
+        var p: Int = rec_start
+        if p + 4 > rec_end then
+            return -4
+        end
+        var nlen: Int = om.bytes_u32_le(data, p)
+        p = p + 4 + nlen + 12
+        if p + 5 > rec_end then
+            return -4
+        end
+        var kind: Int = to_int(byte_at(data, p))
+        var mcnt: Int = om.bytes_u32_le(data, p + 1)
+        if kind == 1 or kind == 2 then
+            total_members = total_members + mcnt
+        end
+        pos = rec_end
+        ni = ni + 1
+    end
+
+    # ---- Pass 1B: Measure Section 3 (Functions) counts & name bytes ----
+    if s3_len < 4 then
+        return -5
+    end
+    var total_params: Int = 0
+    var str_blob_bytes: Int = 0
+    pos = s3_off + 4
+    var s3_end: Int = s3_off + s3_len
+    var fi: Int = 0
+    while fi < s3_cnt do
+        if pos + 4 > s3_end then
+            return -5
+        end
+        var rlen: Int = om.bytes_u32_le(data, pos)
+        var rec_start: Int = pos + 4
+        var rec_end: Int = rec_start + rlen
+        if rec_end > s3_end then
+            return -5
+        end
+        var p: Int = rec_start
+        if p + 4 > rec_end then
+            return -5
+        end
+        var fn_nlen: Int = om.bytes_u32_le(data, p)
+        str_blob_bytes = str_blob_bytes + fn_nlen
+        p = p + 4 + fn_nlen + 12
+        if p + 4 > rec_end then
+            return -5
+        end
+        var pcnt: Int = om.bytes_u32_le(data, p)
+        total_params = total_params + pcnt
+        pos = rec_end
+        fi = fi + 1
+    end
+
+    # ---- Pass 1C: Measure Section 4 (Code) constant strings ----
+    var const_str_cnt: Int = 0
+    var s4_end: Int = s4_off + s4_len
+    pos = s4_off
+    var ii: Int = 0
+    while ii < s4_cnt do
+        if pos >= s4_end then
+            return -6
+        end
+        var op: Int = to_int(byte_at(data, pos))
+        pos = pos + 1
+        if op == 1 then
+            if pos + 4 > s4_end then
+                return -6
+            end
+            var slen: Int = om.bytes_u32_le(data, pos)
+            pos = pos + 4 + slen
+            const_str_cnt = const_str_cnt + 1
+            str_blob_bytes = str_blob_bytes + slen
+        else
+            if op == 2 then
+                pos = pos + 1
+            else
+                if op == 20 or op == 62 then
+                    pos = pos + 8
+                else
+                    if op == 9 or op == 53 or op == 54 or op == 55 or op == 56 or op == 81 or op == 82 then
+                        pos = pos + 8
+                    else
+                        if op == 10 or op == 14 or op == 15 or op == 16 or op == 17 or op == 52 or op == 57 or op == 58 or op == 59 or op == 60 or op == 78 or op == 79 then
+                            pos = pos + 4
+                        else
+                            if op == 80 then
+                                pos = pos + 12
+                            else
+                                if op == 61 then
+                                    pos = pos + 1
+                                    pos = skip_ref(data, pos, s4_end)
+                                    if pos < 0 then
+                                        return -6
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        pos = pos + 12
+        if pos > s4_end then
+            return -6
+        end
+        ii = ii + 1
+    end
+
+    # ---- Allocate single flat OS-resident Buffer for the entire decoded program ----
+    var fn_table_off: Int = 128
+    var ins_table_off: Int = fn_table_off + s3_cnt * 64
+    var type_table_off: Int = ins_table_off + s4_cnt * 32
+    var member_table_off: Int = type_table_off + named_cnt * 32
+    var param_types_off: Int = member_table_off + total_members * 16
+    var str_meta_off: Int = param_types_off + total_params * 16
+    var str_blob_off: Int = str_meta_off + const_str_cnt * 16
+    var alloc_size: Int = str_blob_off + str_blob_bytes + 64
+
+    var handle: Int = om.resident_alloc(alloc_size)
+    if handle <= 0 then
+        return -7
+    end
+    var prog: Buffer = om.resident_view(handle)
+
+    # Write Program Header
+    store_int(prog, 0, 5857292488585015552)
+    store_int(prog, 8, ver)
+    store_int(prog, 16, entry_fn)
+    store_int(prog, 24, s3_cnt)
+    store_int(prog, 32, s4_cnt)
+    store_int(prog, 40, named_cnt)
+    store_int(prog, 48, const_str_cnt)
+    store_int(prog, 56, fn_table_off)
+    store_int(prog, 64, ins_table_off)
+    store_int(prog, 72, type_table_off)
+    store_int(prog, 80, member_table_off)
+    store_int(prog, 88, param_types_off)
+    store_int(prog, 96, str_meta_off)
+    store_int(prog, 104, str_blob_off)
+    store_int(prog, 112, str_blob_bytes)
+    store_int(prog, 120, alloc_size)
+
+    # ---- Pass 2A: Populate Type & Member Tables (Section 2) ----
+    var m_cursor: Int = 0
+    pos = s2_off + 12
+    ni = 0
+    while ni < named_cnt do
+        var rlen2: Int = om.bytes_u32_le(data, pos)
+        var rec_start2: Int = pos + 4
+        var rec_end2: Int = rec_start2 + rlen2
+        var p2: Int = rec_start2
+        var nlen2: Int = om.bytes_u32_le(data, p2)
+        p2 = p2 + 4 + nlen2 + 12
+        var kind2: Int = to_int(byte_at(data, p2))
+        var mcnt2: Int = om.bytes_u32_le(data, p2 + 1)
+        p2 = p2 + 5
+        var t_off: Int = type_table_off + ni * 32
+        store_int(prog, t_off + 0, kind2)
+        store_int(prog, t_off + 8, m_cursor)
+        store_int(prog, t_off + 16, mcnt2)
+        store_int(prog, t_off + 24, -1)
+        if kind2 == 1 then
+            # Struct fields: text(fname), ref(fty), 12B span
+            var mi: Int = 0
+            while mi < mcnt2 do
+                var flen: Int = om.bytes_u32_le(data, p2)
+                p2 = p2 + 4 + flen
+                var ftag: Int = read_ref_tag(data, p2)
+                var fid: Int = read_ref_id(data, p2)
+                p2 = skip_ref(data, p2, rec_end2)
+                if p2 < 0 then
+                    var _f0: Int = om.resident_free(handle)
+                    return -4
+                end
+                p2 = p2 + 12
+                store_int(prog, member_table_off + m_cursor * 16 + 0, ftag)
+                store_int(prog, member_table_off + m_cursor * 16 + 8, fid)
+                m_cursor = m_cursor + 1
+                mi = mi + 1
+            end
+        else
+            if kind2 == 2 then
+                # Enum variants: text(vname), 12B span, u32 payload_cnt, payload_cnt * (ref + 12B span)
+                var vi: Int = 0
+                while vi < mcnt2 do
+                    var vlen: Int = om.bytes_u32_le(data, p2)
+                    p2 = p2 + 4 + vlen + 12
+                    var pcnt_v: Int = om.bytes_u32_le(data, p2)
+                    p2 = p2 + 4
+                    var pk: Int = 0
+                    while pk < pcnt_v do
+                        p2 = skip_ref(data, p2, rec_end2)
+                        if p2 < 0 then
+                            var _f1: Int = om.resident_free(handle)
+                            return -4
+                        end
+                        p2 = p2 + 12
+                        pk = pk + 1
+                    end
+                    store_int(prog, member_table_off + m_cursor * 16 + 0, pcnt_v)
+                    store_int(prog, member_table_off + m_cursor * 16 + 8, 0)
+                    m_cursor = m_cursor + 1
+                    vi = vi + 1
+                end
+            end
+        end
+        pos = rec_end2
+        ni = ni + 1
+    end
+
+    # Pre-compute C99 POD size for every struct type
+    var pod_tmp: Buffer = buffer_new(16)
+    ni = 0
+    while ni < named_cnt do
+        var t_off2: Int = type_table_off + ni * 32
+        if load_int(prog, t_off2 + 0) == 1 then
+            compute_ref_pod_layout(prog, 6, ni, 0, pod_tmp)
+            store_int(prog, t_off2 + 24, load_int(pod_tmp, 0))
+        end
+        ni = ni + 1
+    end
+
+    # ---- Pass 2B: Populate Function Table & Names (Section 3) ----
+    var blob_cursor: Int = 0
+    var param_cursor: Int = 0
+    var code_ins_cursor: Int = 0
+    pos = s3_off + 4
+    fi = 0
+    while fi < s3_cnt do
+        var rlen3: Int = om.bytes_u32_le(data, pos)
+        var rec_start3: Int = pos + 4
+        var rec_end3: Int = rec_start3 + rlen3
+        var p3: Int = rec_start3
+        var fn_nlen3: Int = om.bytes_u32_le(data, p3)
+        p3 = p3 + 4
+        var name_blob_off: Int = blob_cursor
+        var bi: Int = 0
+        while bi < fn_nlen3 do
+            buffer_set(prog, str_blob_off + blob_cursor, byte_at(data, p3 + bi))
+            blob_cursor = blob_cursor + 1
+            bi = bi + 1
+        end
+        p3 = p3 + fn_nlen3 + 12
+        var pcnt3: Int = om.bytes_u32_le(data, p3)
+        p3 = p3 + 4
+        var p_start: Int = param_cursor
+        var pi: Int = 0
+        while pi < pcnt3 do
+            var ptag: Int = read_ref_tag(data, p3)
+            var pid: Int = read_ref_id(data, p3)
+            p3 = skip_ref(data, p3, rec_end3)
+            if p3 < 0 then
+                var _f2: Int = om.resident_free(handle)
+                return -5
+            end
+            store_int(prog, param_types_off + param_cursor * 16 + 0, ptag)
+            store_int(prog, param_types_off + param_cursor * 16 + 8, pid)
+            param_cursor = param_cursor + 1
+            pi = pi + 1
+        end
+        var rtag: Int = read_ref_tag(data, p3)
+        var rid: Int = read_ref_id(data, p3)
+        p3 = skip_ref(data, p3, rec_end3)
+        if p3 < 0 then
+            var _f3: Int = om.resident_free(handle)
+            return -5
+        end
+        var lcnt3: Int = om.bytes_u32_le(data, p3)
+        p3 = p3 + 4
+        var li: Int = 0
+        while li < lcnt3 do
+            p3 = skip_ref(data, p3, rec_end3)
+            if p3 < 0 then
+                var _f4: Int = om.resident_free(handle)
+                return -5
+            end
+            li = li + 1
+        end
+        var icnt3: Int = om.bytes_u32_le(data, p3)
+        var fn_off: Int = fn_table_off + fi * 64
+        store_int(prog, fn_off + 0, name_blob_off)
+        store_int(prog, fn_off + 8, fn_nlen3)
+        store_int(prog, fn_off + 16, pcnt3)
+        store_int(prog, fn_off + 24, lcnt3)
+        store_int(prog, fn_off + 32, code_ins_cursor)
+        store_int(prog, fn_off + 40, icnt3)
+        store_int(prog, fn_off + 48, p_start)
+        store_int(prog, fn_off + 56, bit_or(rtag, bit_shl(rid, 8)))
+        code_ins_cursor = code_ins_cursor + icnt3
+        pos = rec_end3
+        fi = fi + 1
+    end
+
+    if code_ins_cursor != s4_cnt then
+        var _f5: Int = om.resident_free(handle)
+        return -5
+    end
+
+    # ---- Pass 2C: Decode Section 4 Instructions into flat 32-byte slots ----
+    var str_cursor: Int = 0
+    pos = s4_off
+    ii = 0
+    while ii < s4_cnt do
+        var op2: Int = to_int(byte_at(data, pos))
+        pos = pos + 1
+        var a0: Int = 0
+        var a1: Int = 0
+        var a2: Int = 0
+        if op2 == 1 then
+            # ConstString
+            var slen2: Int = om.bytes_u32_le(data, pos)
+            pos = pos + 4
+            var soff: Int = blob_cursor
+            var si: Int = 0
+            while si < slen2 do
+                buffer_set(prog, str_blob_off + blob_cursor, byte_at(data, pos + si))
+                blob_cursor = blob_cursor + 1
+                si = si + 1
+            end
+            pos = pos + slen2
+            store_int(prog, str_meta_off + str_cursor * 16 + 0, soff)
+            store_int(prog, str_meta_off + str_cursor * 16 + 8, slen2)
+            a0 = str_cursor
+            str_cursor = str_cursor + 1
+        else
+            if op2 == 2 then
+                a0 = to_int(byte_at(data, pos))
+                pos = pos + 1
+            else
+                if op2 == 20 or op2 == 62 then
+                    a0 = om.bytes_i64_le(data, pos)
+                    pos = pos + 8
+                else
+                    if op2 == 9 then
+                        # Call(target, argc)
+                        a0 = om.bytes_u32_le(data, pos)
+                        a1 = om.bytes_u32_le(data, pos + 4)
+                        pos = pos + 8
+                    else
+                        if op2 == 10 or op2 == 14 or op2 == 15 or op2 == 16 or op2 == 17 or op2 == 57 or op2 == 58 or op2 == 59 or op2 == 60 or op2 == 78 or op2 == 79 then
+                            a0 = om.bytes_u32_le(data, pos)
+                            pos = pos + 4
+                        else
+                            if op2 == 52 then
+                                # ConstructStruct(ty) -> pre-resolve field_count in a1
+                                a0 = om.bytes_u32_le(data, pos)
+                                pos = pos + 4
+                                if a0 >= 0 and a0 < named_cnt then
+                                    a1 = load_int(prog, type_table_off + a0 * 32 + 16)
+                                end
+                            else
+                                if op2 == 53 or op2 == 55 or op2 == 56 then
+                                    # ConstructEnum / TestVariant / DecomposeVariant(ty, variant) -> pre-resolve payload_count in a2
+                                    a0 = om.bytes_u32_le(data, pos)
+                                    a1 = om.bytes_u32_le(data, pos + 4)
+                                    pos = pos + 8
+                                    if a0 >= 0 and a0 < named_cnt then
+                                        var vm_start: Int = load_int(prog, type_table_off + a0 * 32 + 8)
+                                        a2 = load_int(prog, member_table_off + (vm_start + a1) * 16 + 0)
+                                    end
+                                else
+                                    if op2 == 54 or op2 == 82 then
+                                        # ReadField(ty, idx) / ListFindKey(list_ty, field)
+                                        a0 = om.bytes_u32_le(data, pos)
+                                        a1 = om.bytes_u32_le(data, pos + 4)
+                                        pos = pos + 8
+                                    else
+                                        if op2 == 80 then
+                                            # MakeClosure(ty, target, capture_count)
+                                            a2 = om.bytes_u32_le(data, pos)
+                                            a0 = om.bytes_u32_le(data, pos + 4)
+                                            a1 = om.bytes_u32_le(data, pos + 8)
+                                            pos = pos + 12
+                                        else
+                                            if op2 == 81 then
+                                                # CallIndirect(ty, argc)
+                                                a1 = om.bytes_u32_le(data, pos)
+                                                a0 = om.bytes_u32_le(data, pos + 4)
+                                                pos = pos + 8
+                                            else
+                                                if op2 == 61 then
+                                                    a0 = to_int(byte_at(data, pos))
+                                                    pos = pos + 1
+                                                    pos = skip_ref(data, pos, s4_end)
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        pos = pos + 12
+        var i_off: Int = ins_table_off + bit_shl(ii, 5)
+        store_int(prog, i_off + 0, op2)
+        store_int(prog, i_off + 8, a0)
+        store_int(prog, i_off + 16, a1)
+        store_int(prog, i_off + 24, a2)
+        ii = ii + 1
+    end
+    return handle
+end
+
+# Lookup function ID by exact UTF-8 name. Returns fn_id (>= 0) or -1 if not found.
+export func find_function_id(prog: Buffer, name: Bytes) -> Int
+    var fn_cnt: Int = load_int(prog, 24)
+    var fn_base: Int = load_int(prog, 56)
+    var blob_base: Int = load_int(prog, 104)
+    var want_len: Int = byte_count(name)
+    var i: Int = 0
+    while i < fn_cnt do
+        var f_off: Int = fn_base + i * 64
+        var nlen: Int = load_int(prog, f_off + 8)
+        if nlen == want_len then
+            var noff: Int = load_int(prog, f_off + 0)
+            var eq: Bool = true
+            var k: Int = 0
+            while k < want_len do
+                if buffer_get(prog, blob_base + noff + k) != byte_at(name, k) then
+                    eq = false
+                    break
+                end
+                k = k + 1
+            end
+            if eq then
+                return i
+            end
+        end
+        i = i + 1
+    end
+    return -1
+end
