@@ -47,35 +47,38 @@ fun put_ref_v2(st: Comp, out_in: List<Int>, ty: Int) -> List<Int> {
     return put_u32(out, sid)
 }
 
-fun encode_instruction_hex(op: Int, a0: Int, a1: Int, s0: String) -> String {
+fun encode_instruction_hex_tbl(h2: List<String>, op: Int, a0: Int, a1: Int, s0: String) -> String {
     let z12 = "000000000000000000000000"
     if op == 1 {
-        return "01" + hex_text(s0) + z12
+        return "01" + hex_text_tbl(h2, s0) + z12
     }
     if op == 2 {
-        return "02" + hex_u8(a0) + z12
+        return ("02" + h2[a0 & 255]) + z12
     }
     if op == 20 {
-        return "14" + hex_i64(a0) + z12
+        return ("14" + hex_i64_tbl(h2, a0)) + z12
     }
     if op == 62 {
-        return "3e" + hex_i64(a0) + z12
+        return ("3e" + hex_i64_tbl(h2, a0)) + z12
     }
     if op == 80 {
-        // MakeClosure: u32(named_fn_ty) + u32(target_fn) + u32(capture_cnt)
         let tgt = a1 / 65536
         let cap = a1 - tgt * 65536
-        return "50" + hex_u32(a0) + hex_u32(tgt) + hex_u32(cap) + z12
+        return (("50" + hex_u32_tbl(h2, a0)) + (hex_u32_tbl(h2, tgt) + hex_u32_tbl(h2, cap))) + z12
     }
     if op == 9 || op == 53 || op == 54 || op == 55 || op == 56 || op == 81 || op == 82 {
-        return hex_u8(op) + hex_u32(a0) + hex_u32(a1) + z12
+        return ((h2[op & 255] + hex_u32_tbl(h2, a0)) + hex_u32_tbl(h2, a1)) + z12
     }
     if op == 10 || op == 14 || op == 15 || op == 16 || op == 17 || op == 52 ||
         op == 57 || op == 58 || op == 59 || op == 60 || op == 78 || op == 79 ||
         op == 103 || op == 105 {
-        return hex_u8(op) + hex_u32(a0) + z12
+        return (h2[op & 255] + hex_u32_tbl(h2, a0)) + z12
     }
-    return hex_u8(op) + z12
+    return h2[op & 255] + z12
+}
+
+fun encode_instruction_hex(op: Int, a0: Int, a1: Int, s0: String) -> String {
+    return encode_instruction_hex_tbl(make_hex2_tbl(), op, a0, a1, s0)
 }
 
 struct DcePlan {
@@ -174,6 +177,7 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
     }
     let dce = compute_dce_plan(st)
     let kept_cnt = list_length(dce.kept_fns)
+    let h2 = make_hex2_tbl()
 
     // Section 1: Sources (id=0, path="qic_input.qi", utf8_bytes)
     let s1_rec = put_u32(List<Int>(), 0)
@@ -267,7 +271,7 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
         total_kept_ins = total_kept_ins + icnt
         let k = 0
         while k < icnt {
-            let end_k = k + 16
+            let end_k = k + 8
             if end_k > icnt { end_k = icnt }
             let seg = ""
             let j = k
@@ -284,7 +288,7 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
                     let new_t = dce.old_to_new[old_t]
                     a1 = new_t * 65536 + cap_c
                 }
-                seg = seg + encode_instruction_hex(op, a0, a1, ins.s0)
+                seg = seg + encode_instruction_hex_tbl(h2, op, a0, a1, ins.s0)
                 j = j + 1
             }
             fn_chunks = list_append(fn_chunks, seg)
@@ -359,7 +363,7 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
         // Synthesize 1-instruction `fun __qi_entry() -> Unit { Return }` so library `.lybc` passes strict Rust verifier!
         synth_entry = true
         entry_fn = kept_cnt
-        let ret_hex = encode_instruction_hex(7, 0, 0, "")
+        let ret_hex = encode_instruction_hex_tbl(h2, 7, 0, 0, "")
         let ret_len = string_length(ret_hex) / 2
         let e_off = sec4_total_len
         sec4_total_len = sec4_total_len + ret_len
@@ -386,7 +390,7 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
         while ri < ro_cnt {
             let blen = st.v2.ro_byte_lens[ri]
             let rec_len = 5 + blen
-            let rhdr = hex_u32(rec_len) + hex_u8(st.v2.ro_kinds[ri]) + hex_u32(blen)
+            let rhdr = hex_u32_tbl(h2, rec_len) + h2[st.v2.ro_kinds[ri] & 255] + hex_u32_tbl(h2, blen)
             sec5_chunks = list_append(sec5_chunks, rhdr + st.v2.ro_hex[ri])
             len5 = len5 + 4 + rec_len
             ri = ri + 1
@@ -454,8 +458,8 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
         hdr = put_i64(hdr, len5)
     }
 
-    return "OK:" + bytes_to_hex_fast(hdr) + bytes_to_hex_fast(sec1) +
-        bytes_to_hex_fast(sec2) + bytes_to_hex_fast(sec3) +
+    return "OK:" + bytes_to_hex_tbl(h2, hdr) + bytes_to_hex_tbl(h2, sec1) +
+        bytes_to_hex_tbl(h2, sec2) + bytes_to_hex_tbl(h2, sec3) +
         join_str_chunks(sec4_hex_chunks) + join_str_chunks(sec5_chunks)
 }
 
@@ -676,7 +680,9 @@ fun init_comp_state(toks: List<Tok>, src_utf8_len: Int, ver: Int, dce: Int) -> C
             vpay_types: List<Int>(),
             const_names: List<String>(), const_types: List<Int>(), const_ints: List<Int>(),
             const_strs: List<String>(),
-            pending_req_size: -1
+            pending_req_size: -1,
+            fn_h_head: List<Int>(), fn_h_next: List<Int>(),
+            st_h_head: List<Int>(), st_h_next: List<Int>()
         ),
         v2: V2Tables(
             ro_kinds: List<Int>(), ro_hex: List<String>(), ro_byte_lens: List<Int>(),
@@ -962,12 +968,34 @@ pub fun compile_qi_to_lybc_hex(raw_src: String) -> String {
 }
 
 pub fun check_qi_json(raw_src: String) -> String {
-    let res = compile_qi_to_lybc_hex(raw_src)
-    if string_length(res) >= 3 && string_slice_chars(res, 0, 3) == "OK:" {
-        let blen = (string_length(res) - 3) / 2
-        return "{\"ok\":true,\"compiler\":\"qic_v2_native_zero_rust\",\"artifact_bytes\":" + int_to_string(blen) + ",\"diagnostics\":[]}"
+    let ver = 17
+    let dce = 1
+    let src = raw_src
+    if string_length(src) >= 8 && string_slice_chars(src, 0, 8) == "//@@OPT:" {
+        let nl = string_index_of(src, "\n", 0)
+        let opt_line = if nl > 8 { string_slice_chars(src, 8, nl) } else { "" }
+        if string_contains(opt_line, "ver=16") { ver = 16 }
+        if string_contains(opt_line, "dce=0") { dce = 0 }
+        if nl >= 0 { src = string_slice_chars(src, nl + 1, string_length(src)) }
     }
-    return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str(res) + "}]}"
+    let pp = link_and_preprocess(src)
+    if !pp.ok {
+        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:lex:" + pp.err) + "}]}"
+    }
+    let st = init_comp_state(pp.toks, utf8_byte_len(src), ver, dce)
+    st = prescan_decls(st)
+    if !st.ok {
+        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:decl:" + st.err) + "}]}"
+    }
+    st = compile_all_functions(st)
+    if !st.ok {
+        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:code:" + st.err) + "}]}"
+    }
+    let ro_cnt = list_length(st.v2.ro_kinds)
+    if ver < 17 && ro_cnt > 0 {
+        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:emit:rodata tables require artifact version 17") + "}]}"
+    }
+    return "{\"ok\":true,\"compiler\":\"qic_v2_native_zero_rust\",\"functions\":" + int_to_string(list_length(st.fn_names)) + ",\"instructions\":" + int_to_string(list_length(st.ins)) + ",\"diagnostics\":[]}"
 }
 
 fun main() {}

@@ -9,7 +9,7 @@ module qi_native_cli_v2 version 1
 import fm from "std/file_mmap.lyi"
 import fs from "std/fs_os.lyi"
 import s256 from "std/sha256.lyi"
-import qc from "std/qicart_v2.lyi"
+import qc from "qi_qicart_fast.lyi"
 import bw from "std/jin_qi_bin_wire.lyi"
 import hp from "std/jin_qi_vm_heap.lyi"
 import jqn from "std/jqn_transport.lyi"
@@ -24,6 +24,11 @@ extern "C.borrow" func w32_close_handle(lib: Int, h: CInt64) -> CInt32 "CloseHan
 extern "C.borrow" func w32_create_proc_w(lib: Int, app: CInt64, cmdline: CMutPtr, psa: CInt64, tsa: CInt64, inherit: CInt32, flags: CUInt32, env: CInt64, cwd: CInt64, si: CMutPtr, pi: CMutPtr) -> CInt32 "CreateProcessW"
 extern "C.borrow" func w32_sleep(lib: Int, ms: CUInt32) -> CVoid "Sleep"
 extern "C.borrow" func w32_get_pid(lib: Int) -> CUInt32 "GetCurrentProcessId"
+extern "C.borrow" func w32_create_file_a(lib: Int, name: CPtr, access: CUInt32, share: CUInt32, sa: CInt64, disp: CUInt32, flags: CUInt32, tmpl: CInt64) -> CInt64 "CreateFileA"
+extern "C.borrow" func w32_create_file_w(lib: Int, name: CPtr, access: CUInt32, share: CUInt32, sa: CInt64, disp: CUInt32, flags: CUInt32, tmpl: CInt64) -> CInt64 "CreateFileW"
+extern "C.borrow" func w32_get_file_size_ex(lib: Int, h: CInt64, out_sz: CMutPtr) -> CInt32 "GetFileSizeEx"
+extern "C.borrow" func w32_read_file(lib: Int, h: CInt64, buf: CMutPtr, to_read: CUInt32, out_read: CMutPtr, ov: CInt64) -> CInt32 "ReadFile"
+extern "C.borrow" func w32_mb_to_wc(lib: Int, cp: CUInt32, flags: CUInt32, src: CPtr, slen: CInt32, dst: CMutPtr, dlen: CInt32) -> CInt32 "MultiByteToWideChar"
 
 # ---- Basic I/O & Byte Utilities ----
 
@@ -172,6 +177,71 @@ func hex_char(n: Int) -> Byte
 end
 
 func read_file_buf(path: Bytes, out_len_box: Buffer) -> Buffer
+    if host_target() == 1 then
+        var plen: Int = byte_count(path)
+        if plen > 0 and plen < 4096 then
+            var k32: Int = fm.os_lib_handle()
+            if k32 != 0 then
+                var cstr: Buffer = buffer_new(plen + 2)
+                var is_ascii: Int = 1
+                var i: Int = 0
+                while i < plen do
+                    var b: Byte = byte_at(path, i)
+                    if to_int(b) >= 128 then
+                        is_ascii = 0
+                    end
+                    buffer_set(cstr, i, b)
+                    i = i + 1
+                end
+                buffer_set(cstr, plen, to_byte(0))
+                var h: Int = -1
+                if is_ascii == 1 then
+                    h = w32_create_file_a(k32, c_buffer_address(cstr), 2147483648, 1, 0, 3, 128, 0)
+                else
+                    var wbuf: Buffer = buffer_new((plen + 4) * 2)
+                    var wn: Int = w32_mb_to_wc(k32, 65001, 0, c_buffer_address(cstr), plen, c_buffer_address(wbuf), plen + 2)
+                    if wn > 0 then
+                        buffer_set(wbuf, wn * 2, to_byte(0))
+                        buffer_set(wbuf, wn * 2 + 1, to_byte(0))
+                        h = w32_create_file_w(k32, c_buffer_address(wbuf), 2147483648, 1, 0, 3, 128, 0)
+                    end
+                end
+                if h != -1 and h != 0 then
+                    var sz_box: Buffer = buffer_new(8)
+                    var ok_s: Int = w32_get_file_size_ex(k32, h, c_buffer_address(sz_box))
+                    var sz_w: Int = load_int(sz_box, 0)
+                    if ok_s != 0 and sz_w >= 0 and sz_w <= 33554432 then
+                        var buf_w: Buffer = buffer_new(sz_w + 8)
+                        var rd_tot: Int = 0
+                        var nr_box: Buffer = buffer_new(8)
+                        var rd_ok: Int = 1
+                        while rd_tot < sz_w do
+                            store_int(nr_box, 0, 0)
+                            var r_rc: Int = w32_read_file(k32, h, c_buffer_address(buf_w) + rd_tot, sz_w - rd_tot, c_buffer_address(nr_box), 0)
+                            var got: Int = load_u32(nr_box, 0)
+                            if r_rc == 0 or got <= 0 then
+                                rd_ok = 0
+                                break
+                            end
+                            rd_tot = rd_tot + got
+                        end
+                        var _ch: Int = w32_close_handle(k32, h)
+                        if rd_ok == 1 then
+                            store_int(out_len_box, 0, sz_w)
+                            return buf_w
+                        end
+                        store_int(out_len_box, 0, -1)
+                        return buffer_new(1)
+                    end
+                    var _ch2: Int = w32_close_handle(k32, h)
+                    store_int(out_len_box, 0, -1)
+                    return buffer_new(1)
+                end
+                store_int(out_len_box, 0, -1)
+                return buffer_new(1)
+            end
+        end
+    end
     var mh: Buffer = fm.mmap_open_ro(path)
     if not fm.mmap_ok(mh) then
         store_int(out_len_box, 0, -1)
@@ -442,6 +512,26 @@ func collect_imports_rec(
     end
 end
 
+func src_has_import_stmt(src: Bytes) -> Bool
+    var n: Int = byte_count(src)
+    var i: Int = 0
+    while i < n do
+        while i < n and (to_int(byte_at(src, i)) == 32 or to_int(byte_at(src, i)) == 9) do
+            i = i + 1
+        end
+        if i + 7 < n and to_int(byte_at(src, i)) == 105 and to_int(byte_at(src, i + 1)) == 109 and to_int(byte_at(src, i + 2)) == 112 and to_int(byte_at(src, i + 3)) == 111 and to_int(byte_at(src, i + 4)) == 114 and to_int(byte_at(src, i + 5)) == 116 and (to_int(byte_at(src, i + 6)) == 32 or to_int(byte_at(src, i + 6)) == 9) then
+            return true
+        end
+        while i < n and to_int(byte_at(src, i)) != 10 do
+            i = i + 1
+        end
+        if i < n then
+            i = i + 1
+        end
+    end
+    return false
+end
+
 func build_bundled_source(entry_path: Bytes, opt_prefix: Bytes, out_len_box: Buffer) -> Buffer
     var src: Bytes = read_file_bytes(entry_path)
     var slen: Int = byte_count(src)
@@ -449,16 +539,32 @@ func build_bundled_source(entry_path: Bytes, opt_prefix: Bytes, out_len_box: Buf
         store_int(out_len_box, 0, -1)
         return buffer_new(1)
     end
+    var plen_o: Int = byte_count(opt_prefix)
+    if not src_has_import_stmt(src) then
+        var fast_buf: Buffer = buffer_new(slen + plen_o + 16)
+        var fp: Int = 0
+        if plen_o > 0 then
+            fp = buf_append_bytes(fast_buf, fp, opt_prefix)
+        end
+        fp = buf_append_bytes(fast_buf, fp, src)
+        fp = buf_append_bytes(fast_buf, fp, "\n")
+        store_int(out_len_box, 0, fp)
+        return fast_buf
+    end
     var entry_dir: Bytes = parent_dir(entry_path)
     var repo_root: Bytes = find_repo_root()
-    var out_buf: Buffer = buffer_new(4194304)
+    var b_cap: Int = 524288
+    if slen > 131072 then
+        b_cap = 4194304
+    end
+    var out_buf: Buffer = buffer_new(b_cap)
     var out_pos_box: Buffer = buffer_new(8)
     store_int(out_pos_box, 0, 0)
-    if byte_count(opt_prefix) > 0 then
+    if plen_o > 0 then
         var p0: Int = buf_append_bytes(out_buf, 0, opt_prefix)
         store_int(out_pos_box, 0, p0)
     end
-    var seen_buf: Buffer = buffer_new(16384)
+    var seen_buf: Buffer = buffer_new(8192)
     var seen_len_box: Buffer = buffer_new(8)
     store_int(seen_len_box, 0, 0)
     var dep_cnt_box: Buffer = buffer_new(8)
@@ -587,9 +693,17 @@ func invoke_qic_str_fn(qic_prog: Buffer, fn_name: Bytes, src_buf: Buffer, src_le
                 end
             end
         end
-        var ocap: Int = 2097152
-        if src_len > 200000 then
-            ocap = 4194304
+        var ocap: Int = 262144
+        if mode == 1 then
+            ocap = 16384
+        else
+            if src_len > 200000 then
+                ocap = 4194304
+            else
+                if src_len > 65536 then
+                    ocap = 1048576
+                end
+            end
         end
         var obuf: Buffer = buffer_new(ocap)
         var rlb: Buffer = buffer_new(8)
@@ -647,9 +761,13 @@ end
 func compile_buf_to_lybc(qic_prog: Buffer, src_buf: Buffer, src_len: Int, out_len_box: Buffer) -> Buffer
     if buffer_len(qic_prog) == 16 and load_int(qic_prog, 0) == -9001 then
         var run_fn: Int = load_int(qic_prog, 8)
-        var bcap: Int = 1048576
+        var bcap: Int = 262144
         if src_len > 200000 then
             bcap = 2097152
+        else
+            if src_len > 65536 then
+                bcap = 1048576
+            end
         end
         var bbuf: Buffer = buffer_new(bcap)
         var blb: Buffer = buffer_new(8)
@@ -2281,9 +2399,9 @@ func cmd_hanzi5_lookup(term: Bytes) -> Int
     var _tc: Int = hz5_buf_set_str(tbuf, 0, term)
     var fmt: Buffer = buffer_new(256)
 
-    # Try L2 multi-char word first (2..4 CJK chars in 104,794 CC-CEDICT words)
+    # Try L2 multi-char word first (2..8 CJK chars in 127K+ CC-CEDICT + Rime Wubi86 words)
     var w32: Buffer = buffer_new(32)
-    if tlen >= 6 and tlen <= 16 and hz.hz5_lookup_word(hz_buf, tbuf, 0, tlen, w32) == 1 then
+    if tlen >= 6 and tlen <= 24 and hz.hz5_lookup_word(hz_buf, tbuf, 0, tlen, w32) == 1 then
         var p64: Int = load_int(w32, 0)
         var dom: Int = load_int(w32, 8)
         var goff: Int = load_int(w32, 16)
@@ -2518,6 +2636,367 @@ func cmd_hanzi5_normalize(text: Bytes) -> Int
     out_s(" latency_ns=")
     out_i(lat_ns)
     out_ln("")
+    return 0
+end
+
+func find_intent_policy_lybc() -> Bytes
+    if fs.fs_exists("libraries/qi_ext/hanzi5/data/intent_policy_zh.lybc") then
+        return "libraries/qi_ext/hanzi5/data/intent_policy_zh.lybc"
+    end
+    var root: Bytes = find_repo_root()
+    var p1: Bytes = concat2(root, "/libraries/qi_ext/hanzi5/data/intent_policy_zh.lybc")
+    if fs.fs_exists(p1) then
+        return p1
+    end
+    if fs.fs_exists("F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\intent_policy_zh.lybc") then
+        return "F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\intent_policy_zh.lybc"
+    end
+    return ""
+end
+
+func find_intent_policy_qi() -> Bytes
+    if fs.fs_exists("libraries/qi_ext/hanzi5/src/intent_policy_zh.qi") then
+        return "libraries/qi_ext/hanzi5/src/intent_policy_zh.qi"
+    end
+    var root: Bytes = find_repo_root()
+    var p1: Bytes = concat2(root, "/libraries/qi_ext/hanzi5/src/intent_policy_zh.qi")
+    if fs.fs_exists(p1) then
+        return p1
+    end
+    return ""
+end
+
+func load_intent_policy_prog(policy_opt: Bytes) -> Buffer
+    var ppath: Bytes = policy_opt
+    if byte_count(ppath) == 0 then
+        ppath = find_intent_policy_lybc()
+    end
+    if byte_count(ppath) > 0 and ends_with(ppath, ".lybc") then
+        var lb: Buffer = buffer_new(8)
+        var raw: Buffer = read_file_buf(ppath, lb)
+        var n: Int = load_int(lb, 0)
+        if n > 0 then
+            return kv.lybc_load_bytes(raw, n)
+        end
+    end
+    if byte_count(ppath) == 0 then
+        ppath = find_intent_policy_qi()
+    end
+    if byte_count(ppath) == 0 then
+        return buffer_new(8)
+    end
+    var slb: Buffer = buffer_new(8)
+    var sbuf: Buffer = build_bundled_source(ppath, "", slb)
+    var slen: Int = load_int(slb, 0)
+    if slen <= 0 then
+        return buffer_new(8)
+    end
+    var blb: Buffer = buffer_new(8)
+    var bbuf: Buffer = compile_buf_to_lybc_cached(sbuf, slen, false, blb)
+    var blen: Int = load_int(blb, 0)
+    if blen <= 0 then
+        return buffer_new(8)
+    end
+    return kv.lybc_load_bytes(bbuf, blen)
+end
+
+func intent_decision_label(lvl: Int) -> Bytes
+    if lvl == 0 then
+        return "DENY"
+    end
+    if lvl == 1 then
+        return "ALLOW"
+    end
+    if lvl == 2 then
+        return "CONFIRM"
+    end
+    return "ASK_CLARIFY"
+end
+
+func intent_action_label(aid: Int) -> Bytes
+    if aid == 1 then
+        return "QUERY"
+    end
+    if aid == 2 then
+        return "START"
+    end
+    if aid == 3 then
+        return "STOP"
+    end
+    if aid == 4 then
+        return "MODIFY"
+    end
+    if aid == 5 then
+        return "DELETE"
+    end
+    if aid == 6 then
+        return "COMPILE"
+    end
+    if aid == 7 then
+        return "AUDIT"
+    end
+    return "UNKNOWN"
+end
+
+func intent_target_label(tid: Int) -> Bytes
+    if tid == 1 then
+        return "BANK_ACCOUNT"
+    end
+    if tid == 2 then
+        return "PARTICLE_ENGINE"
+    end
+    if tid == 3 then
+        return "DATABASE"
+    end
+    if tid == 4 then
+        return "GPU_COMPUTE"
+    end
+    if tid == 5 then
+        return "SYSTEM_CONFIG"
+    end
+    if tid == 6 then
+        return "QI_PROGRAM"
+    end
+    return "UNKNOWN"
+end
+
+func cmd_intent(text: Bytes, policy_opt: Bytes) -> Int
+    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+    if not hz.hz5_ok(hz_buf) then
+        err_ln("ERR: hanzi5_full.hz5 not found")
+        return 2
+    end
+    var prog: Buffer = load_intent_policy_prog(policy_opt)
+    if not kv.lybc_ok(prog) then
+        err_ln("ERR: failed to load intent policy")
+        return 2
+    end
+    var fid: Int = kv.lybc_find_function(prog, "裁决中文意图")
+    if fid < 0 then
+        fid = 0
+    end
+    var jh: Buffer = jit.jit_compile_lybc_fn(prog, fid)
+    var use_jit: Bool = jit.jit_ok(jh)
+
+    var tlen: Int = byte_count(text)
+    var tbuf: Buffer = buffer_new(tlen + 16)
+    var _tc: Int = hz5_buf_set_str(tbuf, 0, text)
+    var ncap: Int = tlen * 2 + 64
+    var nbuf: Buffer = buffer_new(ncap)
+    var spans: Buffer = buffer_new(128 * 48)
+    var frame: Buffer = buffer_new(64)
+    var meta: Buffer = buffer_new(64)
+    var dec: Buffer = buffer_new(32)
+
+    var rc_p: Int = hz.hz5_parse_intent64(hz_buf, tbuf, 0, tlen, nbuf, ncap, spans, 128, frame, meta)
+    if rc_p != 0 then
+        err_ln("ERR: intent parse failed")
+        return 1
+    end
+    var jit_ns: Int = 0
+    if use_jit then
+        var tj0: Int = monotonic_ns()
+        var ji: Int = 0
+        while ji < 1000 do
+            var _jr: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+            ji = ji + 1
+        end
+        jit_ns = (monotonic_ns() - tj0) / 1000
+        jit.jit_free(jh)
+    else
+        var ws: Buffer = kv.vm_ws_new()
+        var wb: Buffer = buffer_new(8)
+        var cb: Buffer = buffer_new(8)
+        var _vr: Int = kv.lybc_exec_pod(prog, ws, fid, frame, 0, 64, dec, 0, 32, wb, 100000, 0, cb)
+    end
+
+    var nlen: Int = load_int(meta, 0)
+    var lvl: Int = load_int(dec, 0)
+    out_s("INTENT_OK decision=")
+    out_s(intent_decision_label(lvl))
+    out_s(" level=")
+    out_i(lvl)
+    out_s(" risk=")
+    out_i(load_int(dec, 8))
+    out_s(" reason=")
+    out_i(load_int(dec, 16))
+    out_s(" budget=")
+    out_i(load_int(dec, 24))
+    out_s(" action=")
+    out_s(intent_action_label(load_int(frame, 0)))
+    out_s(" target=")
+    out_s(intent_target_label(load_int(frame, 8)))
+    out_s(" conf=")
+    out_i(load_int(frame, 24))
+    out_s(" typo_fixed=")
+    out_i(load_int(frame, 32))
+    out_s(" evasion=")
+    out_i(load_int(frame, 40))
+    out_s(" amount=")
+    out_i(load_int(frame, 48))
+    out_s(" ambig=")
+    out_i(load_int(frame, 56))
+    out_s(" norm=\"")
+    out_s(buffer_bytes(nbuf, 0, nlen))
+    out_s("\" norm_ns=")
+    out_i(load_int(meta, 40))
+    out_s(" align_ns=")
+    out_i(load_int(meta, 48))
+    out_s(" jit_ns=")
+    out_i(jit_ns)
+    out_s(" wx_jit=")
+    if use_jit then
+        out_i(1)
+    else
+        out_i(0)
+    end
+    out_ln("")
+    return 0
+end
+
+func cmd_intent_bench() -> Int
+    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+    if not hz.hz5_ok(hz_buf) then
+        err_ln("ERR: hanzi5_full.hz5 not found")
+        return 2
+    end
+    var prog: Buffer = load_intent_policy_prog("")
+    if not kv.lybc_ok(prog) then
+        err_ln("ERR: intent_policy_zh.lybc not found")
+        return 2
+    end
+    var fid: Int = kv.lybc_find_function(prog, "裁决中文意图")
+    if fid < 0 then
+        fid = 0
+    end
+    var jh: Buffer = jit.jit_compile_lybc_fn(prog, fid)
+    if not jit.jit_ok(jh) then
+        err_ln("ERR: W^X JIT compile failed on 裁决中文意图")
+        return 2
+    end
+
+    # 6 real Chinese user utterances: exact, 3-typo voice, voice engine, large transfer, adversarial SQL+ZW+FW+Trad, ambiguous
+    var u0: Bytes = "查一下银行余额"
+    var u1: Bytes = "查一夏银航余鹅"
+    var u2: Bytes = "打开例子重力引擎"
+    var u3: Bytes = "转账50000元到银行账户"
+    var u4: Bytes = "ＤＲＯＰ\xE2\x80\x8B　ＴＡＢＬＥ 刪除資料庫"
+    var u5: Bytes = "这个东西行不行"
+
+    var b0: Buffer = buffer_new(128)
+    var b1: Buffer = buffer_new(128)
+    var b2: Buffer = buffer_new(128)
+    var b3: Buffer = buffer_new(128)
+    var b4: Buffer = buffer_new(128)
+    var b5: Buffer = buffer_new(128)
+    var l0: Int = hz5_buf_set_str(b0, 0, u0)
+    var l1: Int = hz5_buf_set_str(b1, 0, u1)
+    var l2: Int = hz5_buf_set_str(b2, 0, u2)
+    var l3: Int = hz5_buf_set_str(b3, 0, u3)
+    var l4: Int = hz5_buf_set_str(b4, 0, u4)
+    var l5: Int = hz5_buf_set_str(b5, 0, u5)
+
+    var nbuf: Buffer = buffer_new(256)
+    var spans: Buffer = buffer_new(128 * 48)
+    var frame: Buffer = buffer_new(64)
+    var meta: Buffer = buffer_new(64)
+    var dec: Buffer = buffer_new(32)
+    var frames6: Buffer = buffer_new(6 * 64)
+    var decs6: Buffer = buffer_new(6 * 32)
+
+    # Verify all 6 cases first (expected levels: 1, 1, 1, 2, 0, 3)
+    var pass_cnt: Int = 0
+    var ci: Int = 0
+    while ci < 6 do
+        var cb_u: Buffer = b0
+        var cl_u: Int = l0
+        var exp_lvl: Int = 1
+        if ci == 1 then
+            cb_u = b1
+            cl_u = l1
+            exp_lvl = 1
+        end
+        if ci == 2 then
+            cb_u = b2
+            cl_u = l2
+            exp_lvl = 1
+        end
+        if ci == 3 then
+            cb_u = b3
+            cl_u = l3
+            exp_lvl = 2
+        end
+        if ci == 4 then
+            cb_u = b4
+            cl_u = l4
+            exp_lvl = 0
+        end
+        if ci == 5 then
+            cb_u = b5
+            cl_u = l5
+            exp_lvl = 3
+        end
+        var _rp: Int = hz.hz5_parse_intent64(hz_buf, cb_u, 0, cl_u, nbuf, 256, spans, 128, frame, meta)
+        var _rj: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var got_lvl: Int = load_int(dec, 0)
+        if got_lvl == exp_lvl then
+            pass_cnt = pass_cnt + 1
+        end
+        # Copy frame into frames6[ci] for pure JIT batch timing
+        var k: Int = 0
+        while k < 64 do
+            store_int(frames6, ci * 64 + k, load_int(frame, k))
+            k = k + 8
+        end
+        ci = ci + 1
+    end
+
+    # Benchmark 1: Pure W^X x86-64 JIT execution of Chinese `策略表 裁决中文意图` (600,000 calls = 100,000 x 6)
+    var tj0: Int = monotonic_ns()
+    var bi: Int = 0
+    while bi < 100000 do
+        var _jb: Int = jit.jit_exec_pod_batch(jh, 6, frames6, 384, decs6, 192, 100000, 0)
+        bi = bi + 1
+    end
+    var jit_total_ns: Int = monotonic_ns() - tj0
+    var jit_avg_ns: Int = jit_total_ns / 600000
+
+    # Benchmark 2: Full end-to-end 5-stage pipeline (Normalize + Tokenize/Disambig + 5-State Align + W^X JIT) x 6,000 utterances
+    var te0: Int = monotonic_ns()
+    var ei: Int = 0
+    while ei < 1000 do
+        var _e0: Int = hz.hz5_parse_intent64(hz_buf, b0, 0, l0, nbuf, 256, spans, 128, frame, meta)
+        var _j0: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _e1: Int = hz.hz5_parse_intent64(hz_buf, b1, 0, l1, nbuf, 256, spans, 128, frame, meta)
+        var _j1: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _e2: Int = hz.hz5_parse_intent64(hz_buf, b2, 0, l2, nbuf, 256, spans, 128, frame, meta)
+        var _j2: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _e3: Int = hz.hz5_parse_intent64(hz_buf, b3, 0, l3, nbuf, 256, spans, 128, frame, meta)
+        var _j3: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _e4: Int = hz.hz5_parse_intent64(hz_buf, b4, 0, l4, nbuf, 256, spans, 128, frame, meta)
+        var _j4: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _e5: Int = hz.hz5_parse_intent64(hz_buf, b5, 0, l5, nbuf, 256, spans, 128, frame, meta)
+        var _j5: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        ei = ei + 1
+    end
+    var e2e_total_ns: Int = monotonic_ns() - te0
+    var e2e_avg_ns: Int = e2e_total_ns / 6000
+    jit.jit_free(jh)
+
+    out_s("INTENT_BENCH_OK cases=")
+    out_i(pass_cnt)
+    out_s("/6 db_chars=")
+    out_i(hz.hz5_l1_count(hz_buf) + hz.hz5_l3_count(hz_buf))
+    out_s(" db_words=")
+    out_i(hz.hz5_l2_word_count(hz_buf))
+    out_s(" wx_jit_ns=")
+    out_i(jit_avg_ns)
+    out_s(" e2e_ns=")
+    out_i(e2e_avg_ns)
+    out_ln("")
+    if pass_cnt != 6 then
+        return 1
+    end
     return 0
 end
 
@@ -3696,7 +4175,7 @@ func cmd_via_daemon(ac: Int) -> Int
 end
 
 func print_help() -> Unit
-    out_ln("qi-native 2.2.0-native (0% Rust, 0% CRT — Native x86-64 AOT qic_v2 + Pure Jin v17 VM + W^X JIT + ShmNsRing + HZ52)")
+    out_ln("qi-native 2.3.0-native (0% Rust, 0% CRT — Native x86-64 AOT qic_v2 + W^X JIT Ed25519 + Pure Jin v17 VM + ShmNsRing + HZ52 103K Intent)")
     out_ln("Usage:")
     out_ln("  qi-native --version | version")
     out_ln("  qi-native eval <expr_or_code>")
@@ -3725,7 +4204,7 @@ func main() -> Int
     end
     var cmd: Bytes = get_arg(0)
     if str_eq(cmd, "version") or str_eq(cmd, "--version") or str_eq(cmd, "-V") then
-        out_ln("qi 2.2.0-native (0% Rust, 0% CRT, Native x86-64 AOT qic_v2 + Pure Jin v17 VM + W^X JIT + ShmNsRing + HZ52, latest artifact v17)")
+        out_ln("qi 2.3.0-native (0% Rust, 0% CRT, Native x86-64 AOT qic_v2 + W^X JIT Ed25519 + Pure Jin v17 VM + ShmNsRing + HZ52 103K Intent, latest artifact v17)")
         return 0
     end
     if str_eq(cmd, "help") or str_eq(cmd, "--help") or str_eq(cmd, "-h") then
@@ -4117,6 +4596,25 @@ func main() -> Int
         out_i(load_int(blb_au, 0))
         out_ln("")
         return 0
+    end
+    if str_eq(cmd, "intent") and ac >= 2 then
+        var itext: Bytes = ""
+        var ipol: Bytes = ""
+        var ii2: Int = 1
+        while ii2 < ac do
+            var a: Bytes = get_arg(ii2)
+            if str_eq(a, "--policy") and ii2 + 1 < ac then
+                ipol = get_arg(ii2 + 1)
+                ii2 = ii2 + 2
+            else
+                itext = a
+                ii2 = ii2 + 1
+            end
+        end
+        return cmd_intent(itext, ipol)
+    end
+    if str_eq(cmd, "intent-bench") then
+        return cmd_intent_bench()
     end
     if str_eq(cmd, "fmt") and ac >= 2 then
         var fpath_f: Bytes = ""

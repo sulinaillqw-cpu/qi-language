@@ -22,7 +22,7 @@ $QicAotDll = Join-Path $Root "native_bootstrap\out\qic_v2_aot.dll"
 $QicAotGen = Join-Path $Root "native_bootstrap\out\qi_lybc_aot_to_jin.exe"
 $QicLybc = Join-Path $Root "native_bootstrap\out\qic_v2.lybc"
 
-Write-Host "=== [1/6] PE IAT Purity & Footprint Check (0% Rust / 0% CRT) ==="
+Write-Host "=== [1/7] PE IAT Purity & Footprint Check (0% Rust / 0% CRT) ==="
 python -c @"
 import struct
 from pathlib import Path
@@ -60,7 +60,7 @@ for p in [r'$QiNative', r'$QiDll', r'$QicAotDll', r'$QicAotGen']:
 "@
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [2/6] CLI Core Commands & Chinese Bilingual Identity ==="
+Write-Host "=== [2/7] CLI Core Commands & Chinese Bilingual Identity ==="
 & $QiNative --version
 $ev = (& $QiNative eval "6 * 7").Trim()
 if ($ev -ne "42") { throw "eval failed: $ev" }
@@ -77,22 +77,22 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative sha256 $QicLybc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [3/6] All 29/29 libraries/qi_std Tests (Multi-Core Zero-Rust) ==="
+Write-Host "=== [3/7] All 29/29 libraries/qi_std Tests (Multi-Core Zero-Rust) ==="
 & $QiNative test (Join-Path $Root "libraries\qi_std")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [4/6] All 5/5 libraries/qi_ext/* Official Extension Packages ==="
+Write-Host "=== [4/7] All 5/5 libraries/qi_ext/* Official Extension Packages ==="
 foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails")) {
     Write-Host -NoNewline "  $pkg`: "
     & $QiNative test (Join-Path $Root "libraries\qi_ext\$pkg")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-Write-Host "=== [5/6] 6-Domain AI Security Pack Golden Replay (26/26) ==="
+Write-Host "=== [5/7] 6-Domain AI Security Pack Golden Replay (26/26) ==="
 & $QiNative replay --source (Join-Path $Root "policies\ai_agent_security_pack.qi") --dataset (Join-Path $Root "policies\golden_ai_agent_security_pack.jsonl") --jobs 1 --json
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [6/6] Python ctypes Zero-Rust DLL Lifecycle (live_handles == 0) ==="
+Write-Host "=== [6/7] Python ctypes Zero-Rust DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
 $tmpPy = Join-Path $env:TEMP "qi_v20_zero_rust_sdk_gate.py"
 @'
 import ctypes, json, threading, time
@@ -115,6 +115,8 @@ dll.qi_runtime_invoke_pod.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_
 dll.qi_runtime_invoke_pod.restype = ctypes.c_int32
 dll.qi_runtime_invoke_view.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t), ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int64, ctypes.c_size_t]
 dll.qi_runtime_invoke_view.restype = ctypes.c_int32
+dll.qi_runtime_hanzi5_intent.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p]
+dll.qi_runtime_hanzi5_intent.restype = ctypes.c_int64
 dll.qi_runtime_cancel_token_create.restype = ctypes.c_int64
 dll.qi_runtime_cancel_token_cancel.argtypes = [ctypes.c_int64]
 dll.qi_runtime_cancel_token_cancel.restype = ctypes.c_int32
@@ -166,10 +168,21 @@ t.join()
 assert dll.qi_runtime_cancel_token_free(tok) == 0
 for fh in (f1, f2, f3): assert dll.qi_runtime_function_free(fh.value) == 0
 assert dll.qi_runtime_program_free(ph.value) == 0
+# Verify Five-State Chinese Intent C ABI (`查一夏银航余鹅` -> QUERY BANK_ACCOUNT, 3 typos aligned)
+fr, mt = (ctypes.c_int64 * 8)(), (ctypes.c_int64 * 8)()
+u_b = "查一夏银航余鹅".encode("utf-8")
+assert dll.qi_runtime_hanzi5_intent(u_b, len(u_b), fr, mt) == 0
+assert fr[0] == 1 and fr[1] == 1 and fr[4] == 3
 assert dll.qi_runtime_live_handle_count() == 0
-print("  ZERO_RUST_SDK_GATE_OK live_handles=0")
+print("  ZERO_RUST_SDK_GATE_OK live_handles=0 intent_frame=" + str(list(fr)))
 '@.Replace("__QIDLL__", $QiDll) | Set-Content -Path $tmpPy -Encoding UTF8
 python $tmpPy
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "`nALL ZERO-RUST QI V2.0 NATIVE GATES PASSED (0% Rust, 0% CRT)!"
+Write-Host "=== [7/7] Full 103,557-Char Hanzi5 + Five-State Chinese Intent Runtime (W^X JIT) ==="
+& $QiNative hanzi5 bench
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $QiNative intent-bench
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host "`nALL ZERO-RUST QI V2.3 NATIVE GATES PASSED (0% Rust, 0% CRT)!"

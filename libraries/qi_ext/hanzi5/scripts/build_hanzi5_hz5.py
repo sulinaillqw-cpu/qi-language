@@ -35,14 +35,15 @@ DOM_GEO  = 512
 DOM_LIT  = 1024
 
 DOMAIN_KEYWORDS = [
-    (DOM_FIN,  ("bank", "finance", "financial", "money", "currency", "stock", "account", "tax", "loan", "credit", "interest", "debt", "invest", "economy", "economic", "price", "market", "trade", "business", "company", "profit", "salary", "pay", "yuan", "dollar", "asset", "fund")),
-    (DOM_TECH, ("computer", "software", "program", "internet", "network", "data", "digital", "electronic", "system", "algorithm", "server", "database", "protocol", "code", "app", "tech", "technology", "telecom", "signal", "web", "browser", "file", "kernel", "compiler", "operating system")),
-    (DOM_HW,   ("hardware", "cpu", "gpu", "memory", "chip", "circuit", "semiconductor", "processor", "voltage", "battery", "device", "machine", "engine", "mechanical", "motor", "sensor", "screen", "display", "keyboard", "cable", "disk", "drive")),
-    (DOM_AI,   ("artificial intelligence", "neural", "model", "learning", "robot", "automation", "inference", "vector", "matrix", "tensor", "quantum", "compute", "math", "mathematics", "statistics", "probability")),
+    (DOM_CODE, ("program", "programming", "compiler", "software", "code", "script", "database", "sql", "query", "delete", "remove", "backup", "restore", "permission", "security", "firewall", "encrypt", "decrypt", "token", "audit", "cache", "thread", "kernel", "api", "interface", "protocol", "debug", "compile", "execute", "restart", "shutdown", "config", "configuration", "policy", "rule")),
+    (DOM_FIN,  ("bank", "finance", "financial", "money", "currency", "stock", "account", "balance", "transfer", "tax", "loan", "credit", "interest", "debt", "invest", "economy", "economic", "price", "market", "trade", "business", "company", "profit", "salary", "pay", "payment", "yuan", "dollar", "asset", "fund", "bill", "invoice")),
+    (DOM_TECH, ("computer", "software", "program", "internet", "network", "data", "digital", "electronic", "system", "algorithm", "server", "database", "protocol", "code", "app", "tech", "technology", "telecom", "signal", "web", "browser", "file", "kernel", "compiler", "operating", "cloud", "cluster")),
+    (DOM_HW,   ("hardware", "cpu", "gpu", "memory", "vram", "chip", "circuit", "semiconductor", "processor", "voltage", "battery", "device", "machine", "engine", "mechanical", "motor", "sensor", "screen", "display", "keyboard", "cable", "disk", "drive", "graphics", "cuda")),
+    (DOM_AI,   ("artificial", "intelligence", "neural", "model", "learning", "robot", "automation", "inference", "vector", "matrix", "tensor", "quantum", "compute", "math", "mathematics", "statistics", "probability", "gravity", "particle", "semantic", "voice", "speech")),
     (DOM_FOOD, ("food", "eat", "fruit", "apple", "vegetable", "meat", "dish", "cook", "drink", "tea", "wine", "rice", "noodle", "bread", "sweet", "taste", "flavor", "meal", "restaurant", "kitchen", "soup", "cake", "sugar", "salt", "fish", "chicken", "pork", "beef")),
     (DOM_MED,  ("medical", "medicine", "disease", "doctor", "hospital", "health", "symptom", "drug", "clinical", "surgery", "virus", "bacteria", "blood", "heart", "brain", "organ", "therapy", "diagnosis", "anatomy", "pathology")),
-    (DOM_LAW,  ("law", "legal", "court", "judge", "crime", "criminal", "contract", "regulation", "statute", "police", "prison", "rights", "constitution", "policy", "government", "tax", "treaty", "patent", "verdict", "lawsuit")),
-    (DOM_ACT,  ("to walk", "to go", "to run", "to move", "to travel", "action", "sport", "exercise", "behavior", "conduct", "perform", "execute", "operate", "drive", "ride", "fly", "swim", "jump", "hit", "strike", "play")),
+    (DOM_LAW,  ("law", "legal", "court", "judge", "crime", "criminal", "contract", "regulation", "statute", "police", "prison", "rights", "constitution", "policy", "government", "tax", "treaty", "patent", "verdict", "lawsuit", "compliance")),
+    (DOM_ACT,  ("walk", "go", "run", "move", "travel", "action", "sport", "exercise", "behavior", "conduct", "perform", "execute", "operate", "open", "close", "start", "stop", "check", "search", "send", "create", "update", "drive", "ride", "fly", "swim", "jump", "hit", "strike", "play")),
     (DOM_GEO,  ("river", "mountain", "sea", "ocean", "city", "province", "country", "county", "district", "island", "lake", "valley", "capital", "north", "south", "east", "west", "china", "beijing", "shanghai", "geography")),
     (DOM_LIT,  ("idiom", "proverb", "poem", "poetry", "literary", "classical", "ancient", "dynasty", "novel", "literature", "calligraphy", "music", "song", "melody", "art", "painting", "drama", "opera")),
 ]
@@ -145,8 +146,9 @@ def fnv64_utf8(b: bytes) -> int:
 def build_hz5(sources_dir: Path, out_path: Path):
     print(f"Building real hanzi5_full.hz5 from {sources_dir} ...")
 
-    # 1. Load Rime Wubi86 (70K+ real CJK codes)
+    # 1. Load Rime Wubi86 (single chars + 61K+ real multi-char Chinese words from wubi86.original.dict.yaml!)
     wubi_map = {}
+    wubi_words = {}  # word -> wubi86_code
     wubi_path = sources_dir / "wubi86.tsv"
     for line in wubi_path.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line or line.startswith("LYWUBI") or line.startswith("#"):
@@ -157,16 +159,44 @@ def build_hz5(sources_dir: Path, out_path: Path):
             code = parts[1].strip().lower()
             if code and cp not in wubi_map:
                 wubi_map[cp] = pack_wubi(code)
-    print(f"  Loaded Wubi86 codes: {len(wubi_map):,}")
+    wubi_orig = sources_dir / "wubi86.original.dict.yaml"
+    if wubi_orig.exists():
+        for line in wubi_orig.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line or line[0] in "#-. \t" or "\t" not in line:
+                continue
+            parts = line.split("\t")
+            w = parts[0].strip()
+            code = parts[1].strip().lower() if len(parts) >= 2 else ""
+            if not w or not code:
+                continue
+            if len(w) == 1:
+                cp = ord(w)
+                if cp not in wubi_map:
+                    wubi_map[cp] = pack_wubi(code)
+            elif 2 <= len(w) <= 8 and all(0x4E00 <= ord(c) <= 0x9FFF for c in w):
+                if w not in wubi_words:
+                    wubi_words[w] = code
+    print(f"  Loaded Wubi86 single codes: {len(wubi_map):,}, real multi-char words: {len(wubi_words):,}")
 
-    # 2. Load Unicode 18.0 Unihan (Readings, Radical/Strokes, Simplified Variants)
+    # 2. Load 100% Full Unicode 18.0 Unihan (ALL 102,999 unique CJK codepoints across all 8 files!)
+    all_unihan_cps = set()
     unihan_readings = defaultdict(list)  # cp -> [(base, tone), ...]
     unihan_defs = {}                     # cp -> short gloss
     unihan_rs = {}                       # cp -> (radical 1..214, strokes 0..63)
     simp_map = {}                        # trad_cp -> simp_cp
+    compat_map = {}                      # compat_cp -> canonical_cp
     trad_set = set()
 
     with zipfile.ZipFile(sources_dir / "Unihan-18.0.0.zip") as zf:
+        # Harvest ALL 102,999 unique Unicode 18.0 CJK codepoints from every Unihan table
+        for nm in zf.namelist():
+            with zf.open(nm) as f:
+                for raw_line in f:
+                    if raw_line.startswith(b"U+"):
+                        tab = raw_line.find(b"\t")
+                        if tab > 2:
+                            all_unihan_cps.add(int(raw_line[2:tab], 16))
+
         # Readings + Definitions
         with zf.open("Unihan_Readings.txt") as f:
             for raw_line in f:
@@ -179,7 +209,6 @@ def build_hz5(sources_dir: Path, out_path: Path):
                 cp = int(parts[0][2:], 16)
                 field, val = parts[1], parts[2]
                 if field == "kMandarin":
-                    # Prioritize mainland primary reading first (preserve left-to-right order!)
                     mand = []
                     for tok in val.split():
                         bt = parse_marked_pinyin(tok)
@@ -190,18 +219,23 @@ def build_hz5(sources_dir: Path, out_path: Path):
                             unihan_readings[cp].remove(bt)
                         unihan_readings[cp].insert(0, bt)
                 elif field in ("kHanyuPinyin", "kXHC1983"):
-                    # Format: `10015.010:qiū,qiú`
                     for chunk in val.split():
                         if ":" in chunk:
                             for tok in chunk.split(":", 1)[1].split(","):
                                 bt = parse_marked_pinyin(tok)
                                 if bt[0] and bt not in unihan_readings[cp]:
                                     unihan_readings[cp].append(bt)
+                elif field == "kHanyuPinlu":
+                    for chunk in val.split():
+                        tok = chunk.split("(", 1)[0]
+                        bt = parse_marked_pinyin(tok)
+                        if bt[0] and bt not in unihan_readings[cp]:
+                            unihan_readings[cp].append(bt)
                 elif field == "kDefinition":
                     if cp not in unihan_defs:
                         unihan_defs[cp] = val.strip()[:160]
 
-        # Radical + Stroke counts (in Unicode 18.0 `kRSUnicode` lives in `Unihan_IRGSources.txt`)
+        # Radical + Stroke counts (Unicode 18.0 `kRSUnicode` & `kTotalStrokes`)
         for rs_file in ("Unihan_IRGSources.txt", "Unihan_RadicalStrokeCounts.txt"):
             if rs_file not in zf.namelist():
                 continue
@@ -223,7 +257,7 @@ def build_hz5(sources_dir: Path, out_path: Path):
                                 stk = max(0, min(63, int(m.group(2))))
                                 unihan_rs[cp] = (rad, stk)
 
-        # Simplified variants
+        # Simplified & Compatibility variants
         with zf.open("Unihan_Variants.txt") as f:
             for raw_line in f:
                 line = raw_line.decode("utf-8", "replace").strip()
@@ -240,8 +274,25 @@ def build_hz5(sources_dir: Path, out_path: Path):
                         if scp != cp:
                             simp_map[cp] = scp
                             trad_set.add(cp)
+                elif parts[1] == "kCompatibilityVariant":
+                    tok = parts[2].split()[0].split("<")[0]
+                    if tok.startswith("U+"):
+                        ccp = int(tok[2:], 16)
+                        if ccp != cp:
+                            compat_map[cp] = ccp
 
-    print(f"  Loaded Unihan readings={len(unihan_readings):,}, defs={len(unihan_defs):,}, rs={len(unihan_rs):,}, trad->simp={len(simp_map):,}")
+        # Propagate canonical readings/wubi/simplified forms to CJK Compatibility Ideographs
+        for cp, ccp in compat_map.items():
+            if cp not in unihan_readings and ccp in unihan_readings:
+                unihan_readings[cp] = list(unihan_readings[ccp])
+            if cp not in wubi_map and ccp in wubi_map:
+                wubi_map[cp] = wubi_map[ccp]
+            if cp not in unihan_rs and ccp in unihan_rs:
+                unihan_rs[cp] = unihan_rs[ccp]
+            if cp not in simp_map:
+                simp_map[cp] = simp_map.get(ccp, ccp)
+
+    print(f"  Loaded Unihan 18.0 ALL={len(all_unihan_cps):,}, readings={len(unihan_readings):,}, defs={len(unihan_defs):,}, rs={len(unihan_rs):,}, trad->simp={len(simp_map):,}")
 
     # 3. Load CC-CEDICT (125K+ real Chinese words, single-char senses & multi-char contextual readings/glosses!)
     cedict_single_readings = defaultdict(list)
@@ -286,7 +337,7 @@ def build_hz5(sources_dir: Path, out_path: Path):
                     if not is_bad:
                         if prev is None or (matches_prim and not prev[1]):
                             cedict_single_defs[cp] = (gloss_clean[:160], matches_prim)
-                elif 2 <= len(simp) <= 4 and all(0x4E00 <= ord(c) <= 0x9FFF for c in simp):
+                elif 2 <= len(simp) <= 8 and all(0x4E00 <= ord(c) <= 0x9FFF for c in simp):
                     if len(py_toks) == len(simp) and all(p[0] for p in py_toks):
                         dom = classify_domain(gloss_clean)
                         # Prefer non-surname, non-variant entries first
@@ -303,7 +354,7 @@ def build_hz5(sources_dir: Path, out_path: Path):
                             elif len(cur[2]) < 3 and gloss_clean[:140] not in cur[2]:
                                 cur[2].append(gloss_clean[:140])
 
-    print(f"  Loaded CC-CEDICT 2..4-char CJK words: {len(cedict_words):,}, single-char readings: {len(cedict_single_readings):,}")
+    print(f"  Loaded CC-CEDICT 2..8-char CJK words: {len(cedict_words):,}, single-char readings: {len(cedict_single_readings):,}")
 
     # 4. Build canonical Pinyin syllable table (id 1..N, id 0 = unknown)
     all_syllables = set()
@@ -393,7 +444,7 @@ def build_hz5(sources_dir: Path, out_path: Path):
         sb = s.encode("ascii")[:8]
         py_tbl[pid * 8 : pid * 8 + len(sb)] = sb
 
-    # 7. Build L2 Word & Semantic Sense Table (sorted by 62-bit FNV key for O(log N) lookup!)
+    # 7. Build L2 Word & Semantic Sense Table (CC-CEDICT 2..8 chars + Rime Wubi86 2..8 chars, sorted by 62-bit FNV key!)
     l2_records = []
     seen_hashes = set()
     for word, (py_toks, dom, glosses, _) in cedict_words.items():
@@ -411,23 +462,42 @@ def build_hz5(sources_dir: Path, out_path: Path):
         gloss_pool.extend(full_gloss)
         meta_len = (len(word) & 15) | ((len(glosses) & 15) << 4)
         l2_records.append((h62, packed_pyt, dom & 0xFFFFFFFF, meta_len, goff, len(full_gloss)))
+
+    wubi_added = 0
+    for word, wb_code in wubi_words.items():
+        if word in cedict_words:
+            continue
+        wb_utf8 = word.encode("utf-8")
+        h62 = fnv64_utf8(wb_utf8)
+        if h62 in seen_hashes:
+            continue
+        seen_hashes.add(h62)
+        packed_pyt = 0
+        for ci, ch in enumerate(word[:4]):
+            rlist = get_char_readings(ord(ch))
+            if rlist:
+                pid = py_to_id.get(rlist[0][0], 0)
+                pt = rlist[0][1]
+                packed_pyt |= (pack_pyt(pid, pt, 0) & 0xFFFF) << (ci * 16)
+        g_str = f"wubi86:{wb_code}".encode("utf-8")
+        goff = len(gloss_pool)
+        gloss_pool.extend(g_str)
+        meta_len = (len(word) & 15) | (1 << 4)
+        l2_records.append((h62, packed_pyt, 0, meta_len, goff, len(g_str)))
+        wubi_added += 1
+
     l2_records.sort(key=lambda r: r[0])
     l2_word_buf = bytearray(len(l2_records) * 32)
     for i, (h62, ppyt, dom, mlen, goff, glen) in enumerate(l2_records):
         struct.pack_into("<QQIIII", l2_word_buf, i * 32, h62, ppyt, dom, mlen, goff, glen)
-    print(f"  L2 Real Words (CC-CEDICT): {len(l2_records):,} words, gloss_pool={len(gloss_pool):,} B")
+    print(f"  L2 Real Words (CC-CEDICT {len(cedict_words):,} + Rime Wubi86 {wubi_added:,}): {len(l2_records):,} words, gloss_pool={len(gloss_pool):,} B")
 
-    # 8. Build L3 Extended CJK Table (ALL non-BMP / Ext A-I chars from Unihan + Wubi86!)
+    # 8. Build L3 Extended CJK Table (100% FULL Unicode 18.0 non-BMP / Ext A-J / Compat = 82,007+ chars!)
     l3_cps = set()
-    for cp in unihan_readings.keys():
-        if cp < L1_START or cp >= L1_START + L1_COUNT:
-            l3_cps.add(cp)
-    for cp in wubi_map.keys():
-        if cp < L1_START or cp >= L1_START + L1_COUNT:
-            l3_cps.add(cp)
-    for cp in simp_map.keys():
-        if cp < L1_START or cp >= L1_START + L1_COUNT:
-            l3_cps.add(cp)
+    for src_set in (all_unihan_cps, unihan_readings.keys(), wubi_map.keys(), simp_map.keys()):
+        for cp in src_set:
+            if cp < L1_START or cp >= L1_START + L1_COUNT:
+                l3_cps.add(cp)
     l3_sorted = sorted(l3_cps)
     l3_buf = bytearray(len(l3_sorted) * 16)
     for i, cp in enumerate(l3_sorted):

@@ -14,11 +14,16 @@ import kv from "qi_vm_kernel_fast.lyi"
 import hp from "std/jin_qi_vm_heap.lyi"
 import bw from "std/jin_qi_bin_wire.lyi"
 import jit from "qi_v17_jit_x64.lyi"
-import qc from "std/qicart_v2.lyi"
+import qc from "qi_qicart_fast.lyi"
 import hz from "qi_hanzi5_soa.lyi"
 
 extern "C.borrow" func k32_rtl_move_to_raw(lib: Int, dst: CInt64, src: CPtr, n: CInt64) -> CVoid "RtlMoveMemory"
 extern "C.borrow" func k32_rtl_move_to_buf(lib: Int, dst: CMutPtr, src: CInt64, n: CInt64) -> CVoid "RtlMoveMemory"
+extern "C.borrow" func k32_create_file_a(lib: Int, path_a: CPtr, access: CUInt32, share: CUInt32, sec: CInt64, disp: CUInt32, flags: CUInt32, tmpl: CInt64) -> CInt64 "CreateFileA"
+extern "C.borrow" func k32_create_file_w(lib: Int, path_w: CPtr, access: CUInt32, share: CUInt32, sec: CInt64, disp: CUInt32, flags: CUInt32, tmpl: CInt64) -> CInt64 "CreateFileW"
+extern "C.borrow" func k32_file_size(lib: Int, h: CInt64, out_sz: CMutPtr) -> CInt32 "GetFileSizeEx"
+extern "C.borrow" func k32_read_file(lib: Int, h: CInt64, buf: CMutPtr, n: CUInt32, out_n: CMutPtr, ov: CInt64) -> CInt32 "ReadFile"
+extern "C.borrow" func k32_close_h(lib: Int, h: CInt64) -> CInt32 "CloseHandle"
 
 # ---- Persistent OS State Layout (262,144 B = 64 pages in raw_global(8)) ----
 # [0..63]     OS Lock (Win64 SRWLOCK at [0], Linux pthread_mutex_t at [0..47])
@@ -66,6 +71,9 @@ func OFF_REG_JIT() -> Int
 end
 func OFF_REG_FAST() -> Int
     return 131072
+end
+func OFF_PROG_SLAB() -> Int
+    return 200000
 end
 func MAX_PROGS() -> Int
     return 64
@@ -806,7 +814,34 @@ end
 
 # ---- Persist a compiled `.lybc` program into OS pages (survives TLS Arena reset!) ----
 
-func persist_program_locked(state_addr: Int, art_buf: Buffer, art_len: Int, max_inst_cap: Int, timeout_cap: Int, ver_seq: Int) -> Int
+func alloc_prog_mem_locked(st: Buffer, alloc_sz: Int, out_tag_box: Buffer) -> Int
+    # Fast 4-slot 64 KiB slab for small/medium programs (0 VirtualAlloc / 0 VirtualFree / 0 kernel page-faults!)
+    if alloc_sz <= 65536 then
+        var base: Int = load_int(st, OFF_PROG_SLAB())
+        if base == 0 then
+            base = fm.os_alloc_pages(4 * 65536)
+            if base != 0 then
+                store_int(st, OFF_PROG_SLAB(), base)
+            end
+        end
+        if base != 0 then
+            var k: Int = 0
+            while k < 4 do
+                if load_int(st, OFF_PROG_SLAB() + 16 + k * 8) == 0 then
+                    store_int(st, OFF_PROG_SLAB() + 16 + k * 8, 1)
+                    store_int(out_tag_box, 0, -1 - k)
+                    return base + k * 65536
+                end
+                k = k + 1
+            end
+        end
+    end
+    var p: Int = fm.os_alloc_pages(alloc_sz)
+    store_int(out_tag_box, 0, alloc_sz)
+    return p
+end
+
+func persist_program_locked_core(state_addr: Int, art_buf: Buffer, art_len: Int, max_inst_cap: Int, timeout_cap: Int, ver_seq: Int, skip_sha: Bool, sha_hex: Bytes) -> Int
     var prog: Buffer = kv.lybc_load_bytes(art_buf, art_len)
     if not kv.lybc_ok(prog) then
         return 0
@@ -826,22 +861,28 @@ func persist_program_locked(state_addr: Int, art_buf: Buffer, art_len: Int, max_
     end
     var plen: Int = buffer_len(prog)
     var alloc_sz: Int = plen + 32
-    var os_p: Int = fm.os_alloc_pages(alloc_sz)
+    var tag_b: Buffer = buffer_new(8)
+    var os_p: Int = alloc_prog_mem_locked(st, alloc_sz, tag_b)
     if os_p == 0 then
         return 0
     end
+    var os_tag: Int = load_int(tag_b, 0)
     var hdr: Buffer = buffer_new(16)
     store_int(hdr, 0, plen)
     store_int(hdr, 8, plen)
     var _c1: Int = fm.os_copy_buf_to_raw(os_p, hdr, 0, 16)
     var _c2: Int = fm.os_copy_buf_to_raw(os_p + 16, prog, 0, plen)
 
-    var sha_raw: Bytes = s256.digest(buffer_bytes(art_buf, 0, art_len))
     var sha_b: Buffer = buffer_new(32)
-    var si: Int = 0
-    while si < 32 do
-        buffer_set(sha_b, si, byte_at(sha_raw, si))
-        si = si + 1
+    if skip_sha and byte_count(sha_hex) == 64 then
+        var _dh: Int = hex_dec_to_buf(sha_hex, sha_b)
+    else
+        var sha_raw: Bytes = s256.digest(buffer_bytes(art_buf, 0, art_len))
+        var si: Int = 0
+        while si < 32 do
+            buffer_set(sha_b, si, byte_at(sha_raw, si))
+            si = si + 1
+        end
     end
 
     var gen: Int = load_int(st, 80)
@@ -850,7 +891,7 @@ func persist_program_locked(state_addr: Int, art_buf: Buffer, art_len: Int, max_
     store_int(st, po + 0, 1)
     store_int(st, po + 8, gen)
     store_int(st, po + 16, os_p)
-    store_int(st, po + 24, alloc_sz)
+    store_int(st, po + 24, os_tag)
     store_int(st, po + 32, load_int(sha_b, 0))
     store_int(st, po + 40, load_int(sha_b, 8))
     store_int(st, po + 48, load_int(sha_b, 16))
@@ -860,6 +901,10 @@ func persist_program_locked(state_addr: Int, art_buf: Buffer, art_len: Int, max_
     store_int(st, po + 80, ver_seq)
     store_int(st, 88, load_int(st, 88) + 1)
     return pack_handle(slot, gen)
+end
+
+func persist_program_locked(state_addr: Int, art_buf: Buffer, art_len: Int, max_inst_cap: Int, timeout_cap: Int, ver_seq: Int) -> Int
+    return persist_program_locked_core(state_addr, art_buf, art_len, max_inst_cap, timeout_cap, ver_seq, false, "")
 end
 
 func lookup_prog_off(st: Buffer, prog_h: Int) -> Int
@@ -1290,22 +1335,71 @@ export func qi_runtime_compile_to_artifact(sret: Int, req_ptr: Int, req_len: Int
 end
 
 func read_file_to_buf(path: Bytes, out_len_box: Buffer) -> Buffer
+    if host_target() == 1 then
+        var k32: Int = fm.os_lib_handle()
+        if k32 != 0 then
+            var plen_f: Int = byte_count(path)
+            var is_asc: Bool = true
+            var pa: Buffer = buffer_new(plen_f + 2)
+            var pi_f: Int = 0
+            while pi_f < plen_f do
+                var ch_f: Int = to_int(byte_at(path, pi_f))
+                if ch_f >= 128 then
+                    is_asc = false
+                    break
+                end
+                buffer_set(pa, pi_f, to_byte(ch_f))
+                pi_f = pi_f + 1
+            end
+            var h: Int = -1
+            if is_asc then
+                buffer_set(pa, plen_f, to_byte(0))
+                h = k32_create_file_a(k32, c_buffer_address(pa), 2147483648, 1, 0, 3, 128, 0)
+            else
+                var pw: Buffer = fm.os_utf16le(path)
+                h = k32_create_file_w(k32, c_buffer_address(pw), 2147483648, 1, 0, 3, 128, 0)
+            end
+            if h == -1 or h == 0 then
+                store_int(out_len_box, 0, -1)
+                return buffer_new(1)
+            end
+            var szb: Buffer = buffer_new(8)
+            var ok_s: Int = k32_file_size(k32, h, c_buffer_address(szb))
+            var sz: Int = load_int(szb, 0)
+            if ok_s == 0 or sz <= 0 or sz > 33554432 then
+                var _c0: Int = k32_close_h(k32, h)
+                store_int(out_len_box, 0, -1)
+                return buffer_new(1)
+            end
+            var b: Buffer = buffer_new(sz + 8)
+            var gotb: Buffer = buffer_new(8)
+            var ok_r: Int = k32_read_file(k32, h, c_buffer_address(b), sz, c_buffer_address(gotb), 0)
+            var _c1: Int = k32_close_h(k32, h)
+            var got: Int = load_int(gotb, 0)
+            if ok_r == 0 or got <= 0 then
+                store_int(out_len_box, 0, -1)
+                return buffer_new(1)
+            end
+            store_int(out_len_box, 0, got)
+            return b
+        end
+    end
     var mh: Buffer = fm.mmap_open_ro(path)
     if not fm.mmap_ok(mh) then
         store_int(out_len_box, 0, -1)
         return buffer_new(1)
     end
-    var sz: Int = fm.mmap_size(mh)
-    if sz <= 0 or sz > 33554432 then
-        var _c0: Int = fm.mmap_close(mh)
+    var sz2: Int = fm.mmap_size(mh)
+    if sz2 <= 0 or sz2 > 33554432 then
+        var _c2: Int = fm.mmap_close(mh)
         store_int(out_len_box, 0, -1)
         return buffer_new(1)
     end
-    var b: Buffer = buffer_new(sz)
-    var _rd: Int = fm.mmap_read_into(mh, 0, b, 0, sz)
-    var _c1: Int = fm.mmap_close(mh)
-    store_int(out_len_box, 0, sz)
-    return b
+    var b2: Buffer = buffer_new(sz2)
+    var _rd: Int = fm.mmap_read_into(mh, 0, b2, 0, sz2)
+    var _c3: Int = fm.mmap_close(mh)
+    store_int(out_len_box, 0, sz2)
+    return b2
 end
 
 func resolve_pubkey_csv(pub_raw: Bytes) -> Bytes
@@ -1363,7 +1457,7 @@ export func qi_runtime_load_qicart_v2_file(
     var ab: Buffer = qc.qicart_extract_artifact_buf(vr)
     var alen: Int = qc.qicart_artifact_len(vr)
     state_lock(sa)
-    var ph: Int = persist_program_locked(sa, ab, alen, qc.qicart_max_instructions(vr), qc.qicart_timeout_ms(vr), qc.qicart_version_seq(vr))
+    var ph: Int = persist_program_locked_core(sa, ab, alen, qc.qicart_max_instructions(vr), qc.qicart_timeout_ms(vr), qc.qicart_version_seq(vr), true, qc.qicart_artifact_sha256_hex(vr))
     state_unlock(sa)
     if ph <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"failed to load verified .lybc\"}")
@@ -1401,6 +1495,14 @@ export func qi_runtime_program_free(prog_h: Int) -> Int
     store_int(st, po + 0, 0)
     store_int(st, po + 16, 0)
     store_int(st, 88, load_int(st, 88) - 1)
+    if os_b < 0 then
+        var sidx: Int = -1 - os_b
+        if sidx >= 0 and sidx < 4 then
+            store_int(st, OFF_PROG_SLAB() + 16 + sidx * 8, 0)
+        end
+        state_unlock(sa)
+        return 0
+    end
     state_unlock(sa)
     if os_p != 0 then
         var _f: Int = fm.os_free_pages(os_p, os_b)
@@ -1974,6 +2076,40 @@ func ensure_hanzi5_full(sa: Int) -> Int
     end
     state_unlock(sa)
     return hp_raw
+end
+
+export func qi_runtime_hanzi5_intent(
+    text_ptr: Int, text_len: Int,
+    out_frame64_ptr: Int, out_meta64_ptr: Int
+) -> Int
+    if text_ptr == 0 or text_len <= 0 or text_len > 65536 or out_frame64_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var hz_raw: Int = ensure_hanzi5_full(sa)
+    if hz_raw == 0 then
+        return -2
+    end
+    var hz_b: Buffer = raw_buffer_view(hz_raw)
+    var src_b: Buffer = buffer_new(text_len + 16)
+    var _cs: Int = fm.os_copy_raw_to_buf(src_b, 0, text_ptr, text_len)
+    var norm_cap: Int = text_len * 2 + 64
+    var norm_b: Buffer = buffer_new(norm_cap)
+    var spans_b: Buffer = buffer_new(128 * 48)
+    var frame_b: Buffer = buffer_new(64)
+    var meta_b: Buffer = buffer_new(64)
+    var rc: Int = hz.hz5_parse_intent64(hz_b, src_b, 0, text_len, norm_b, norm_cap, spans_b, 128, frame_b, meta_b)
+    if rc != 0 then
+        return rc
+    end
+    var _cf: Int = fm.os_copy_buf_to_raw(out_frame64_ptr, frame_b, 0, 64)
+    if out_meta64_ptr != 0 then
+        var _cm: Int = fm.os_copy_buf_to_raw(out_meta64_ptr, meta_b, 0, 64)
+    end
+    return 0
 end
 
 export func qi_runtime_hanzi5_normalize(

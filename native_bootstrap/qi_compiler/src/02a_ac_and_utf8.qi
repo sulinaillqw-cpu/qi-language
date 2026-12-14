@@ -139,24 +139,78 @@ fun join_str_chunks(chunks_in: List<String>) -> String {
     return chunks[0]
 }
 
-fun bytes_to_hex_fast(bs: List<Int>) -> String {
+fun make_hex2_tbl() -> List<String> {
+    let hd = List<String>()
+    hd = list_append(hd, "0")
+    hd = list_append(hd, "1")
+    hd = list_append(hd, "2")
+    hd = list_append(hd, "3")
+    hd = list_append(hd, "4")
+    hd = list_append(hd, "5")
+    hd = list_append(hd, "6")
+    hd = list_append(hd, "7")
+    hd = list_append(hd, "8")
+    hd = list_append(hd, "9")
+    hd = list_append(hd, "a")
+    hd = list_append(hd, "b")
+    hd = list_append(hd, "c")
+    hd = list_append(hd, "d")
+    hd = list_append(hd, "e")
+    hd = list_append(hd, "f")
+    let tbl = List<String>()
+    let hi = 0
+    while hi < 16 {
+        let hs = hd[hi]
+        let lo = 0
+        while lo < 16 {
+            tbl = list_append(tbl, hs + hd[lo])
+            lo = lo + 1
+        }
+        hi = hi + 1
+    }
+    return tbl
+}
+
+fun hex_u16_tbl(h2: List<String>, v: Int) -> String {
+    return h2[v & 255] + h2[(v >> 8) & 255]
+}
+
+fun hex_u32_tbl(h2: List<String>, v: Int) -> String {
+    return (h2[v & 255] + h2[(v >> 8) & 255]) + (h2[(v >> 16) & 255] + h2[(v >> 24) & 255])
+}
+
+fun hex_i64_tbl(h2: List<String>, v: Int) -> String {
+    return hex_u32_tbl(h2, v) + hex_u32_tbl(h2, (v >> 32) & 4294967295)
+}
+
+fun bytes_to_hex_tbl(h2: List<String>, bs: List<Int>) -> String {
     let n = list_length(bs)
     let chunks = List<String>()
     let i = 0
-    while i < n {
-        let end = i + 32
-        if end > n { end = n }
-        let seg = ""
-        let k = i
-        while k < end {
-            let v = bs[k]
-            seg = seg + hex_digit((v >> 4) & 15) + hex_digit(v & 15)
-            k = k + 1
+    while i + 8 <= n {
+        let s0 = (h2[bs[i] & 255] + h2[bs[i + 1] & 255]) + (h2[bs[i + 2] & 255] + h2[bs[i + 3] & 255])
+        let s1 = (h2[bs[i + 4] & 255] + h2[bs[i + 5] & 255]) + (h2[bs[i + 6] & 255] + h2[bs[i + 7] & 255])
+        chunks = list_append(chunks, s0 + s1)
+        i = i + 8
+    }
+    if i < n {
+        let tail = ""
+        while i < n {
+            tail = tail + h2[bs[i] & 255]
+            i = i + 1
         }
-        chunks = list_append(chunks, seg)
-        i = end
+        chunks = list_append(chunks, tail)
     }
     return join_str_chunks(chunks)
+}
+
+fun bytes_to_hex_fast(bs: List<Int>) -> String {
+    return bytes_to_hex_tbl(make_hex2_tbl(), bs)
+}
+
+fun hex_text_tbl(h2: List<String>, s: String) -> String {
+    let utf8 = str_to_utf8_bytes(s)
+    return hex_u32_tbl(h2, list_length(utf8)) + bytes_to_hex_tbl(h2, utf8)
 }
 
 fun hex_text(s: String) -> String {
@@ -361,27 +415,33 @@ fun build_ac_dfa_v1(patterns: List<String>) -> AcBuildOut {
         rn_i = rn_i + 1
     }
 
+    let h2 = make_hex2_tbl()
     let chunks = List<String>()
-    chunks = list_append(chunks, bytes_to_hex_fast(hdr))
+    chunks = list_append(chunks, bytes_to_hex_tbl(h2, hdr))
     let total_entries = num_states * stride
     let si = 0
     while si < num_states {
         let srow = rows[si].cols
         let k = 0
+        while k + 4 <= stride {
+            let v0 = srow[k]
+            if accept[v0] != 0 { v0 = v0 | 32768 }
+            let v1 = srow[k + 1]
+            if accept[v1] != 0 { v1 = v1 | 32768 }
+            let v2 = srow[k + 2]
+            if accept[v2] != 0 { v2 = v2 | 32768 }
+            let v3 = srow[k + 3]
+            if accept[v3] != 0 { v3 = v3 | 32768 }
+            let p0 = (h2[v0 & 255] + h2[(v0 >> 8) & 255]) + (h2[v1 & 255] + h2[(v1 >> 8) & 255])
+            let p1 = (h2[v2 & 255] + h2[(v2 >> 8) & 255]) + (h2[v3 & 255] + h2[(v3 >> 8) & 255])
+            chunks = list_append(chunks, p0 + p1)
+            k = k + 4
+        }
         while k < stride {
-            let end_k = k + 32
-            if end_k > stride { end_k = stride }
-            let seg = ""
-            while k < end_k {
-                let ns_v = srow[k]
-                let enc_v = ns_v
-                if accept[ns_v] != 0 {
-                    enc_v = ns_v | 32768
-                }
-                seg = seg + hex_u16(enc_v)
-                k = k + 1
-            }
-            chunks = list_append(chunks, seg)
+            let ns_v = srow[k]
+            if accept[ns_v] != 0 { ns_v = ns_v | 32768 }
+            chunks = list_append(chunks, h2[ns_v & 255] + h2[(ns_v >> 8) & 255])
+            k = k + 1
         }
         si = si + 1
     }

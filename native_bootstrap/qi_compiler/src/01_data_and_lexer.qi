@@ -37,6 +37,10 @@ struct ExtTables {
     const_ints: List<Int>
     const_strs: List<String>
     pending_req_size: Int
+    fn_h_head: List<Int>
+    fn_h_next: List<Int>
+    st_h_head: List<Int>
+    st_h_next: List<Int>
 }
 
 struct V2Tables {
@@ -706,6 +710,30 @@ fun lex_source(src: String) -> LexOut {
             }
             toks = list_append(toks, Tok(k: 3, s: s, v: 0, ln: line))
             }
+        } else if ch == 40 || ch == 0xFF08 {
+            toks = list_append(toks, Tok(k: 20, s: "(", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 41 || ch == 0xFF09 {
+            toks = list_append(toks, Tok(k: 21, s: ")", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 123 || ch == 0xFF5B {
+            toks = list_append(toks, Tok(k: 22, s: "{", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 125 || ch == 0xFF5D {
+            toks = list_append(toks, Tok(k: 23, s: "}", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 44 || ch == 0xFF0C {
+            toks = list_append(toks, Tok(k: 26, s: ",", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 91 || ch == 0x3010 {
+            toks = list_append(toks, Tok(k: 24, s: "[", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 93 || ch == 0x3011 {
+            toks = list_append(toks, Tok(k: 25, s: "]", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 59 || ch == 0xFF1B {
+            toks = list_append(toks, Tok(k: 58, s: ";", v: 0, ln: line))
+            i = i + 1
         } else {
             let nxt = if i + 1 < n { string_char_at(src, i + 1) } else { 0 }
             let nxt2 = if i + 2 < n { string_char_at(src, i + 2) } else { 0 }
@@ -801,40 +829,8 @@ fun lex_source(src: String) -> LexOut {
                 toks = list_append(toks, Tok(k: 87, s: "^=", v: 0, ln: line))
                 i = i + 2
             }
-            else if ch == 40 || ch == 0xFF08 {
-                toks = list_append(toks, Tok(k: 20, s: "(", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 41 || ch == 0xFF09 {
-                toks = list_append(toks, Tok(k: 21, s: ")", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 123 || ch == 0xFF5B {
-                toks = list_append(toks, Tok(k: 22, s: "{", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 125 || ch == 0xFF5D {
-                toks = list_append(toks, Tok(k: 23, s: "}", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 91 || ch == 0x3010 {
-                toks = list_append(toks, Tok(k: 24, s: "[", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 93 || ch == 0x3011 {
-                toks = list_append(toks, Tok(k: 25, s: "]", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 44 || ch == 0xFF0C {
-                toks = list_append(toks, Tok(k: 26, s: ",", v: 0, ln: line))
-                i = i + 1
-            }
             else if ch == 58 || ch == 0xFF1A {
                 toks = list_append(toks, Tok(k: 27, s: ":", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 59 || ch == 0xFF1B {
-                toks = list_append(toks, Tok(k: 58, s: ";", v: 0, ln: line))
                 i = i + 1
             }
             else if ch == 46 {

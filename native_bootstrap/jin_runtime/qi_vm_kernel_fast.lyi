@@ -3283,6 +3283,10 @@ func vm_reset_chunk_used(vm: Buffer) -> Unit
             prev_ch = cmax
         end
         var ci: Int = 0
+        while ci + 8 <= prev_ch do
+            store_int(vm, cu_base + ci, 0)
+            ci = ci + 8
+        end
         while ci < prev_ch do
             buffer_set(vm, cu_base + ci, to_byte(0))
             ci = ci + 1
@@ -3449,6 +3453,112 @@ export func vm_full_new_scaled(dyn_cap_in: Int, scale: Int) -> Buffer
     var vm: Buffer = buffer_new(total_bytes)
     vm_full_init_in_buf(vm, dyn_cap_in, scale)
     return vm
+end
+
+# Compact AOT workspace: native x86-64 AOT code keeps frames/locals/eval-stack on the
+# hardware CPU stack, so stk/slot/frame/stdout/scratch shrink from 22 MiB down to < 4 KiB!
+export func aot_vm_calc_bytes(dyn_cap_in: Int, scale: Int) -> Int
+    var dyn_cap: Int = dyn_cap_in
+    if dyn_cap < 65536 then
+        dyn_cap = 65536
+    end
+    var sc: Int = scale
+    if sc < 1 then
+        sc = 1
+    end
+    var stk_max: Int = 64
+    var slot_max: Int = 64
+    var frame_max: Int = 16
+    var str_max: Int = 8192 * sc
+    var obj_max: Int = 16384 * sc
+    var heap_cap: Int = 65536 * sc
+    var list_max: Int = 8192 * sc
+    var dir_cap: Int = 32768 * sc
+    var chunk_max: Int = 1024 * sc
+    var stdout_cap: Int = 64
+    var scratch_cap: Int = 64
+    var stk_tag_off: Int = 512
+    var stk_val_off: Int = stk_tag_off + stk_max * 8
+    var slot_tag_off: Int = stk_val_off + stk_max * 8
+    var slot_val_off: Int = slot_tag_off + slot_max * 8
+    var frames_off: Int = slot_val_off + slot_max * 8
+    var str_meta_off: Int = frames_off + frame_max * 64
+    var dyn_data_off: Int = str_meta_off + str_max * 24
+    var obj_meta_off: Int = dyn_data_off + dyn_cap
+    var heap_vals_off: Int = obj_meta_off + obj_max * 32
+    var list_meta_off: Int = heap_vals_off + heap_cap * 16
+    var dir_buf_off: Int = list_meta_off + list_max * 24
+    var chunk_buf_off: Int = dir_buf_off + dir_cap * 8
+    var stdout_off: Int = chunk_buf_off + chunk_max * 1024
+    var scratch_off: Int = stdout_off + stdout_cap
+    var chunk_used_off: Int = scratch_off + scratch_cap
+    return chunk_used_off + chunk_max + 64
+end
+
+export func aot_vm_init_in_buf(vm: Buffer, dyn_cap_in: Int, scale: Int) -> Unit
+    var dyn_cap: Int = dyn_cap_in
+    if dyn_cap < 65536 then
+        dyn_cap = 65536
+    end
+    var sc: Int = scale
+    if sc < 1 then
+        sc = 1
+    end
+    var stk_max: Int = 64
+    var slot_max: Int = 64
+    var frame_max: Int = 16
+    var str_max: Int = 8192 * sc
+    var obj_max: Int = 16384 * sc
+    var heap_cap: Int = 65536 * sc
+    var list_max: Int = 8192 * sc
+    var dir_cap: Int = 32768 * sc
+    var chunk_max: Int = 1024 * sc
+    var stdout_cap: Int = 64
+    var scratch_cap: Int = 64
+    var stk_tag_off: Int = 512
+    var stk_val_off: Int = stk_tag_off + stk_max * 8
+    var slot_tag_off: Int = stk_val_off + stk_max * 8
+    var slot_val_off: Int = slot_tag_off + slot_max * 8
+    var frames_off: Int = slot_val_off + slot_max * 8
+    var str_meta_off: Int = frames_off + frame_max * 64
+    var dyn_data_off: Int = str_meta_off + str_max * 24
+    var obj_meta_off: Int = dyn_data_off + dyn_cap
+    var heap_vals_off: Int = obj_meta_off + obj_max * 32
+    var list_meta_off: Int = heap_vals_off + heap_cap * 16
+    var dir_buf_off: Int = list_meta_off + list_max * 24
+    var chunk_buf_off: Int = dir_buf_off + dir_cap * 8
+    var stdout_off: Int = chunk_buf_off + chunk_max * 1024
+    var scratch_off: Int = stdout_off + stdout_cap
+    var chunk_used_off: Int = scratch_off + scratch_cap
+    store_int(vm, 24, frame_max)
+    store_int(vm, 72, str_max)
+    store_int(vm, 88, dyn_cap)
+    store_int(vm, 104, obj_max)
+    store_int(vm, 120, heap_cap)
+    store_int(vm, 136, list_max)
+    store_int(vm, 152, chunk_max)
+    store_int(vm, 168, dir_cap)
+    store_int(vm, 184, stdout_cap)
+    store_int(vm, 192, stk_tag_off)
+    store_int(vm, 200, stk_val_off)
+    store_int(vm, 208, slot_tag_off)
+    store_int(vm, 216, slot_val_off)
+    store_int(vm, 224, frames_off)
+    store_int(vm, 232, str_meta_off)
+    store_int(vm, 240, dyn_data_off)
+    store_int(vm, 248, obj_meta_off)
+    store_int(vm, 256, heap_vals_off)
+    store_int(vm, 264, list_meta_off)
+    store_int(vm, 272, dir_buf_off)
+    store_int(vm, 280, chunk_buf_off)
+    store_int(vm, 288, stdout_off)
+    store_int(vm, 296, scratch_off)
+    store_int(vm, 304, scratch_cap)
+    store_int(vm, 312, stk_max)
+    store_int(vm, 320, slot_max)
+    store_int(vm, 344, -1)
+    store_int(vm, 376, chunk_used_off)
+    store_int(vm, 384, -1)
 end
 
 func fast_list_append(vm: Buffer, lid: Int, etag: Int, eval: Int) -> Int
@@ -3733,12 +3843,22 @@ export func lybc_exec_str_view(
     end
     var is_asc: Int = 1
     var ai: Int = 0
-    while ai < vlen do
-        if to_int(buffer_get(view_buf, voff + ai)) >= 128 then
+    var mask80: Int = -9187201950435737472
+    while ai + 8 <= vlen do
+        if bit_and(load_int(view_buf, voff + ai), mask80) != 0 then
             is_asc = 0
             break
         end
-        ai = ai + 1
+        ai = ai + 8
+    end
+    if is_asc == 1 then
+        while ai < vlen do
+            if to_int(buffer_get(view_buf, voff + ai)) >= 128 then
+                is_asc = 0
+                break
+            end
+            ai = ai + 1
+        end
     end
     if is_asc == 1 then
         hp.str_mark_ascii(vm, sid, vlen)
@@ -3770,6 +3890,12 @@ export func aot_prep_str_view(vm: Buffer, view_buf: Buffer, voff: Int, vlen: Int
     vm_reset_chunk_used(vm)
     hp.vm_full_reset(vm, 2000000000, 0)
     store_int(vm, 384, -1)
+    # Reserve dummy object 0 (64 zero fields) & dummy empty list 0 so OOM returns 0 safely!
+    store_int(vm, 96, 1)
+    store_int(vm, 112, 64)
+    store_int(vm, 128, 1)
+    store_int(vm, load_int(vm, 248) + 24, 0)
+    store_int(vm, load_int(vm, 264) + 0, 0)
     var sid: Int = hp.str_alloc_bytes_view(vm, view_buf, voff, vlen)
     if sid < 0 then
         store_int(vm, 0, 4)
@@ -3777,12 +3903,22 @@ export func aot_prep_str_view(vm: Buffer, view_buf: Buffer, voff: Int, vlen: Int
     end
     var is_asc: Int = 1
     var ai: Int = 0
-    while ai < vlen do
-        if to_int(buffer_get(view_buf, voff + ai)) >= 128 then
+    var mask80: Int = -9187201950435737472
+    while ai + 8 <= vlen do
+        if bit_and(load_int(view_buf, voff + ai), mask80) != 0 then
             is_asc = 0
             break
         end
-        ai = ai + 1
+        ai = ai + 8
+    end
+    if is_asc == 1 then
+        while ai < vlen do
+            if to_int(buffer_get(view_buf, voff + ai)) >= 128 then
+                is_asc = 0
+                break
+            end
+            ai = ai + 1
+        end
     end
     if is_asc == 1 then
         hp.str_mark_ascii(vm, sid, vlen)

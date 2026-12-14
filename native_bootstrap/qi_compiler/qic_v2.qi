@@ -37,6 +37,10 @@ struct ExtTables {
     const_ints: List<Int>
     const_strs: List<String>
     pending_req_size: Int
+    fn_h_head: List<Int>
+    fn_h_next: List<Int>
+    st_h_head: List<Int>
+    st_h_next: List<Int>
 }
 
 struct V2Tables {
@@ -706,6 +710,30 @@ fun lex_source(src: String) -> LexOut {
             }
             toks = list_append(toks, Tok(k: 3, s: s, v: 0, ln: line))
             }
+        } else if ch == 40 || ch == 0xFF08 {
+            toks = list_append(toks, Tok(k: 20, s: "(", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 41 || ch == 0xFF09 {
+            toks = list_append(toks, Tok(k: 21, s: ")", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 123 || ch == 0xFF5B {
+            toks = list_append(toks, Tok(k: 22, s: "{", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 125 || ch == 0xFF5D {
+            toks = list_append(toks, Tok(k: 23, s: "}", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 44 || ch == 0xFF0C {
+            toks = list_append(toks, Tok(k: 26, s: ",", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 91 || ch == 0x3010 {
+            toks = list_append(toks, Tok(k: 24, s: "[", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 93 || ch == 0x3011 {
+            toks = list_append(toks, Tok(k: 25, s: "]", v: 0, ln: line))
+            i = i + 1
+        } else if ch == 59 || ch == 0xFF1B {
+            toks = list_append(toks, Tok(k: 58, s: ";", v: 0, ln: line))
+            i = i + 1
         } else {
             let nxt = if i + 1 < n { string_char_at(src, i + 1) } else { 0 }
             let nxt2 = if i + 2 < n { string_char_at(src, i + 2) } else { 0 }
@@ -801,40 +829,8 @@ fun lex_source(src: String) -> LexOut {
                 toks = list_append(toks, Tok(k: 87, s: "^=", v: 0, ln: line))
                 i = i + 2
             }
-            else if ch == 40 || ch == 0xFF08 {
-                toks = list_append(toks, Tok(k: 20, s: "(", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 41 || ch == 0xFF09 {
-                toks = list_append(toks, Tok(k: 21, s: ")", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 123 || ch == 0xFF5B {
-                toks = list_append(toks, Tok(k: 22, s: "{", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 125 || ch == 0xFF5D {
-                toks = list_append(toks, Tok(k: 23, s: "}", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 91 || ch == 0x3010 {
-                toks = list_append(toks, Tok(k: 24, s: "[", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 93 || ch == 0x3011 {
-                toks = list_append(toks, Tok(k: 25, s: "]", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 44 || ch == 0xFF0C {
-                toks = list_append(toks, Tok(k: 26, s: ",", v: 0, ln: line))
-                i = i + 1
-            }
             else if ch == 58 || ch == 0xFF1A {
                 toks = list_append(toks, Tok(k: 27, s: ":", v: 0, ln: line))
-                i = i + 1
-            }
-            else if ch == 59 || ch == 0xFF1B {
-                toks = list_append(toks, Tok(k: 58, s: ";", v: 0, ln: line))
                 i = i + 1
             }
             else if ch == 46 {
@@ -1060,24 +1056,78 @@ fun join_str_chunks(chunks_in: List<String>) -> String {
     return chunks[0]
 }
 
-fun bytes_to_hex_fast(bs: List<Int>) -> String {
+fun make_hex2_tbl() -> List<String> {
+    let hd = List<String>()
+    hd = list_append(hd, "0")
+    hd = list_append(hd, "1")
+    hd = list_append(hd, "2")
+    hd = list_append(hd, "3")
+    hd = list_append(hd, "4")
+    hd = list_append(hd, "5")
+    hd = list_append(hd, "6")
+    hd = list_append(hd, "7")
+    hd = list_append(hd, "8")
+    hd = list_append(hd, "9")
+    hd = list_append(hd, "a")
+    hd = list_append(hd, "b")
+    hd = list_append(hd, "c")
+    hd = list_append(hd, "d")
+    hd = list_append(hd, "e")
+    hd = list_append(hd, "f")
+    let tbl = List<String>()
+    let hi = 0
+    while hi < 16 {
+        let hs = hd[hi]
+        let lo = 0
+        while lo < 16 {
+            tbl = list_append(tbl, hs + hd[lo])
+            lo = lo + 1
+        }
+        hi = hi + 1
+    }
+    return tbl
+}
+
+fun hex_u16_tbl(h2: List<String>, v: Int) -> String {
+    return h2[v & 255] + h2[(v >> 8) & 255]
+}
+
+fun hex_u32_tbl(h2: List<String>, v: Int) -> String {
+    return (h2[v & 255] + h2[(v >> 8) & 255]) + (h2[(v >> 16) & 255] + h2[(v >> 24) & 255])
+}
+
+fun hex_i64_tbl(h2: List<String>, v: Int) -> String {
+    return hex_u32_tbl(h2, v) + hex_u32_tbl(h2, (v >> 32) & 4294967295)
+}
+
+fun bytes_to_hex_tbl(h2: List<String>, bs: List<Int>) -> String {
     let n = list_length(bs)
     let chunks = List<String>()
     let i = 0
-    while i < n {
-        let end = i + 32
-        if end > n { end = n }
-        let seg = ""
-        let k = i
-        while k < end {
-            let v = bs[k]
-            seg = seg + hex_digit((v >> 4) & 15) + hex_digit(v & 15)
-            k = k + 1
+    while i + 8 <= n {
+        let s0 = (h2[bs[i] & 255] + h2[bs[i + 1] & 255]) + (h2[bs[i + 2] & 255] + h2[bs[i + 3] & 255])
+        let s1 = (h2[bs[i + 4] & 255] + h2[bs[i + 5] & 255]) + (h2[bs[i + 6] & 255] + h2[bs[i + 7] & 255])
+        chunks = list_append(chunks, s0 + s1)
+        i = i + 8
+    }
+    if i < n {
+        let tail = ""
+        while i < n {
+            tail = tail + h2[bs[i] & 255]
+            i = i + 1
         }
-        chunks = list_append(chunks, seg)
-        i = end
+        chunks = list_append(chunks, tail)
     }
     return join_str_chunks(chunks)
+}
+
+fun bytes_to_hex_fast(bs: List<Int>) -> String {
+    return bytes_to_hex_tbl(make_hex2_tbl(), bs)
+}
+
+fun hex_text_tbl(h2: List<String>, s: String) -> String {
+    let utf8 = str_to_utf8_bytes(s)
+    return hex_u32_tbl(h2, list_length(utf8)) + bytes_to_hex_tbl(h2, utf8)
 }
 
 fun hex_text(s: String) -> String {
@@ -1282,27 +1332,33 @@ fun build_ac_dfa_v1(patterns: List<String>) -> AcBuildOut {
         rn_i = rn_i + 1
     }
 
+    let h2 = make_hex2_tbl()
     let chunks = List<String>()
-    chunks = list_append(chunks, bytes_to_hex_fast(hdr))
+    chunks = list_append(chunks, bytes_to_hex_tbl(h2, hdr))
     let total_entries = num_states * stride
     let si = 0
     while si < num_states {
         let srow = rows[si].cols
         let k = 0
+        while k + 4 <= stride {
+            let v0 = srow[k]
+            if accept[v0] != 0 { v0 = v0 | 32768 }
+            let v1 = srow[k + 1]
+            if accept[v1] != 0 { v1 = v1 | 32768 }
+            let v2 = srow[k + 2]
+            if accept[v2] != 0 { v2 = v2 | 32768 }
+            let v3 = srow[k + 3]
+            if accept[v3] != 0 { v3 = v3 | 32768 }
+            let p0 = (h2[v0 & 255] + h2[(v0 >> 8) & 255]) + (h2[v1 & 255] + h2[(v1 >> 8) & 255])
+            let p1 = (h2[v2 & 255] + h2[(v2 >> 8) & 255]) + (h2[v3 & 255] + h2[(v3 >> 8) & 255])
+            chunks = list_append(chunks, p0 + p1)
+            k = k + 4
+        }
         while k < stride {
-            let end_k = k + 32
-            if end_k > stride { end_k = stride }
-            let seg = ""
-            while k < end_k {
-                let ns_v = srow[k]
-                let enc_v = ns_v
-                if accept[ns_v] != 0 {
-                    enc_v = ns_v | 32768
-                }
-                seg = seg + hex_u16(enc_v)
-                k = k + 1
-            }
-            chunks = list_append(chunks, seg)
+            let ns_v = srow[k]
+            if accept[ns_v] != 0 { ns_v = ns_v | 32768 }
+            chunks = list_append(chunks, h2[ns_v & 255] + h2[(ns_v >> 8) & 255])
+            k = k + 1
         }
         si = si + 1
     }
@@ -3001,7 +3057,8 @@ fun intern_fn_type(st_in: Comp, ptypes: List<Int>, rty: Int) -> Comp {
         st_req_size: list_append(e.st_req_size, -1),
         var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
         const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
-        pending_req_size: e.pending_req_size
+        pending_req_size: e.pending_req_size,
+        fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
     )
     return Comp(
         ok: st_in.ok, err: st_in.err, src_len: st_in.src_len, toks: st_in.toks,
@@ -3113,9 +3170,63 @@ fun cur_local_pc(st: Comp) -> Int {
     return list_length(st.ins) - st.cur_ins_start
 }
 
+fun str_hash128(s: String) -> Int {
+    let n = string_length(s)
+    if n == 0 { return 0 }
+    let c0 = string_char_at(s, 0)
+    let c1 = string_char_at(s, n - 1)
+    let cm = string_char_at(s, n / 2)
+    return (c0 * 31 + c1 * 17 + cm * 7 + n * 13) & 127
+}
+
+fun build_lookup_hashes(st_in: Comp) -> Comp {
+    let fn_n = list_length(st_in.fn_names)
+    let st_n = list_length(st_in.st_names)
+    let fhead = make_fill_int_list(128, -1)
+    let fnext = List<Int>()
+    let fi = 0
+    while fi < fn_n {
+        let fh = str_hash128(st_in.fn_names[fi])
+        fnext = list_append(fnext, fhead[fh])
+        fhead = list_set(fhead, fh, fi)
+        fi = fi + 1
+    }
+    let shead = make_fill_int_list(64, -1)
+    let snext = List<Int>()
+    let si = 0
+    while si < st_n {
+        let sh = str_hash64(st_in.st_names[si])
+        snext = list_append(snext, shead[sh])
+        shead = list_set(shead, sh, si)
+        si = si + 1
+    }
+    let e = st_in.ext
+    return set_ext(st_in, ExtTables(
+        st_kind: e.st_kind, st_req_size: e.st_req_size,
+        var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
+        const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
+        pending_req_size: e.pending_req_size,
+        fn_h_head: fhead, fn_h_next: fnext, st_h_head: shead, st_h_next: snext
+    ))
+}
+
 fun find_struct(st: Comp, name: String) -> Int {
-    let i = 0
     let n = list_length(st.st_names)
+    let indexed = list_length(st.ext.st_h_next)
+    if indexed > 0 && list_length(st.ext.st_h_head) == 64 {
+        let idx = st.ext.st_h_head[str_hash64(name)]
+        while idx >= 0 {
+            if st.st_names[idx] == name { return idx }
+            idx = st.ext.st_h_next[idx]
+        }
+        let j = indexed
+        while j < n {
+            if st.st_names[j] == name { return j }
+            j = j + 1
+        }
+        return -1
+    }
+    let i = 0
     while i < n {
         if st.st_names[i] == name { return i }
         i = i + 1
@@ -3135,8 +3246,22 @@ fun find_field(st: Comp, sid: Int, fname: String) -> Int {
 }
 
 fun find_fn(st: Comp, name: String) -> Int {
-    let i = 0
     let n = list_length(st.fn_names)
+    let indexed = list_length(st.ext.fn_h_next)
+    if indexed > 0 && list_length(st.ext.fn_h_head) == 128 {
+        let idx = st.ext.fn_h_head[str_hash128(name)]
+        while idx >= 0 {
+            if st.fn_names[idx] == name { return idx }
+            idx = st.ext.fn_h_next[idx]
+        }
+        let j = indexed
+        while j < n {
+            if st.fn_names[j] == name { return j }
+            j = j + 1
+        }
+        return -1
+    }
+    let i = 0
     while i < n {
         if st.fn_names[i] == name { return i }
         i = i + 1
@@ -3398,7 +3523,8 @@ fun skip_attrs(st_in: Comp) -> Comp {
             st_kind: e.st_kind, st_req_size: e.st_req_size,
             var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
             const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
-            pending_req_size: req_sz
+            pending_req_size: req_sz,
+            fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
         )
     }
     return set_pos(set_ext(st_in, next_ext), p)
@@ -3578,7 +3704,8 @@ fun prescan_struct_names(st_in: Comp) -> Comp {
                 st_req_size: list_append(e.st_req_size, req_sz),
                 var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
                 const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
-                pending_req_size: -1
+                pending_req_size: -1,
+                fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
             )
             st = Comp(
                 ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
@@ -3704,7 +3831,8 @@ fun prescan_decls(st_in: Comp) -> Comp {
                             var_names: e0.var_names, var_pstart: e0.var_pstart, var_pcnt: e0.var_pcnt,
                             vpay_types: list_append(e0.vpay_types, pty_v),
                             const_names: e0.const_names, const_types: e0.const_types, const_ints: e0.const_ints, const_strs: e0.const_strs,
-                            pending_req_size: e0.pending_req_size
+                            pending_req_size: e0.pending_req_size,
+                            fn_h_head: e0.fn_h_head, fn_h_next: e0.fn_h_next, st_h_head: e0.st_h_head, st_h_next: e0.st_h_next
                         ))
                         pcnt_v = pcnt_v + 1
                         if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
@@ -3719,7 +3847,8 @@ fun prescan_decls(st_in: Comp) -> Comp {
                     var_pcnt: list_append(e1.var_pcnt, pcnt_v),
                     vpay_types: e1.vpay_types,
                     const_names: e1.const_names, const_types: e1.const_types, const_ints: e1.const_ints, const_strs: e1.const_strs,
-                    pending_req_size: e1.pending_req_size
+                    pending_req_size: e1.pending_req_size,
+                    fn_h_head: e1.fn_h_head, fn_h_next: e1.fn_h_next, st_h_head: e1.st_h_head, st_h_next: e1.st_h_next
                 ))
                 vcnt = vcnt + 1
                 if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
@@ -3770,7 +3899,8 @@ fun prescan_decls(st_in: Comp) -> Comp {
                 const_types: list_append(ec.const_types, cv.ty),
                 const_ints: list_append(ec.const_ints, cv.iv),
                 const_strs: list_append(ec.const_strs, cv.sv),
-                pending_req_size: ec.pending_req_size
+                pending_req_size: ec.pending_req_size,
+                fn_h_head: ec.fn_h_head, fn_h_next: ec.fn_h_next, st_h_head: ec.st_h_head, st_h_next: ec.st_h_next
             ))
         } else if k == 4 {
             // Parse fun signature & save body position (or register generic fun template `fun name<T>(...)`!)
@@ -4944,7 +5074,8 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
             st_kind: list_append(ee.st_kind, 1), st_req_size: list_append(ee.st_req_size, -1),
             var_names: ee.var_names, var_pstart: ee.var_pstart, var_pcnt: ee.var_pcnt, vpay_types: ee.vpay_types,
             const_names: ee.const_names, const_types: ee.const_types, const_ints: ee.const_ints, const_strs: ee.const_strs,
-            pending_req_size: ee.pending_req_size
+            pending_req_size: ee.pending_req_size,
+            fn_h_head: ee.fn_h_head, fn_h_next: ee.fn_h_next, st_h_head: ee.st_h_head, st_h_next: ee.st_h_next
         )
         st = Comp(
             ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks, pos: st.pos, tok_cnt: st.tok_cnt,
@@ -4971,7 +5102,8 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
         st_kind: list_append(ee2.st_kind, 1), st_req_size: list_append(ee2.st_req_size, -1),
         var_names: ee2.var_names, var_pstart: ee2.var_pstart, var_pcnt: ee2.var_pcnt, vpay_types: ee2.vpay_types,
         const_names: ee2.const_names, const_types: ee2.const_types, const_ints: ee2.const_ints, const_strs: ee2.const_strs,
-        pending_req_size: ee2.pending_req_size
+        pending_req_size: ee2.pending_req_size,
+        fn_h_head: ee2.fn_h_head, fn_h_next: ee2.fn_h_next, st_h_head: ee2.st_h_head, st_h_next: ee2.st_h_next
     )
     return Comp(
         ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks, pos: st.pos, tok_cnt: st.tok_cnt,
@@ -7798,7 +7930,7 @@ fun compile_one_function(st_in: Comp, fi: Int) -> Comp {
 }
 
 fun compile_all_functions(st_in: Comp) -> Comp {
-    let st = st_in
+    let st = build_lookup_hashes(st_in)
     if st.v2.enable_dce == 0 {
         let fi = 0
         while st.ok && fi < list_length(st.fn_names) {
@@ -7863,7 +7995,6 @@ fun compile_all_functions(st_in: Comp) -> Comp {
     return st
 }
 
-
 // =============================================================================
 // 04_emit_and_tools.qi — Reachable-Function DCE, `.lybc v17/v16` Binary Codec,
 // Pure-Qi Bilingual Formatter (`--lang preserve|zh|en`), RFC-QI-02 Zero-Drift
@@ -7913,35 +8044,38 @@ fun put_ref_v2(st: Comp, out_in: List<Int>, ty: Int) -> List<Int> {
     return put_u32(out, sid)
 }
 
-fun encode_instruction_hex(op: Int, a0: Int, a1: Int, s0: String) -> String {
+fun encode_instruction_hex_tbl(h2: List<String>, op: Int, a0: Int, a1: Int, s0: String) -> String {
     let z12 = "000000000000000000000000"
     if op == 1 {
-        return "01" + hex_text(s0) + z12
+        return "01" + hex_text_tbl(h2, s0) + z12
     }
     if op == 2 {
-        return "02" + hex_u8(a0) + z12
+        return ("02" + h2[a0 & 255]) + z12
     }
     if op == 20 {
-        return "14" + hex_i64(a0) + z12
+        return ("14" + hex_i64_tbl(h2, a0)) + z12
     }
     if op == 62 {
-        return "3e" + hex_i64(a0) + z12
+        return ("3e" + hex_i64_tbl(h2, a0)) + z12
     }
     if op == 80 {
-        // MakeClosure: u32(named_fn_ty) + u32(target_fn) + u32(capture_cnt)
         let tgt = a1 / 65536
         let cap = a1 - tgt * 65536
-        return "50" + hex_u32(a0) + hex_u32(tgt) + hex_u32(cap) + z12
+        return (("50" + hex_u32_tbl(h2, a0)) + (hex_u32_tbl(h2, tgt) + hex_u32_tbl(h2, cap))) + z12
     }
     if op == 9 || op == 53 || op == 54 || op == 55 || op == 56 || op == 81 || op == 82 {
-        return hex_u8(op) + hex_u32(a0) + hex_u32(a1) + z12
+        return ((h2[op & 255] + hex_u32_tbl(h2, a0)) + hex_u32_tbl(h2, a1)) + z12
     }
     if op == 10 || op == 14 || op == 15 || op == 16 || op == 17 || op == 52 ||
         op == 57 || op == 58 || op == 59 || op == 60 || op == 78 || op == 79 ||
         op == 103 || op == 105 {
-        return hex_u8(op) + hex_u32(a0) + z12
+        return (h2[op & 255] + hex_u32_tbl(h2, a0)) + z12
     }
-    return hex_u8(op) + z12
+    return h2[op & 255] + z12
+}
+
+fun encode_instruction_hex(op: Int, a0: Int, a1: Int, s0: String) -> String {
+    return encode_instruction_hex_tbl(make_hex2_tbl(), op, a0, a1, s0)
 }
 
 struct DcePlan {
@@ -8040,6 +8174,7 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
     }
     let dce = compute_dce_plan(st)
     let kept_cnt = list_length(dce.kept_fns)
+    let h2 = make_hex2_tbl()
 
     // Section 1: Sources (id=0, path="qic_input.qi", utf8_bytes)
     let s1_rec = put_u32(List<Int>(), 0)
@@ -8133,7 +8268,7 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
         total_kept_ins = total_kept_ins + icnt
         let k = 0
         while k < icnt {
-            let end_k = k + 16
+            let end_k = k + 8
             if end_k > icnt { end_k = icnt }
             let seg = ""
             let j = k
@@ -8150,7 +8285,7 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
                     let new_t = dce.old_to_new[old_t]
                     a1 = new_t * 65536 + cap_c
                 }
-                seg = seg + encode_instruction_hex(op, a0, a1, ins.s0)
+                seg = seg + encode_instruction_hex_tbl(h2, op, a0, a1, ins.s0)
                 j = j + 1
             }
             fn_chunks = list_append(fn_chunks, seg)
@@ -8225,7 +8360,7 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
         // Synthesize 1-instruction `fun __qi_entry() -> Unit { Return }` so library `.lybc` passes strict Rust verifier!
         synth_entry = true
         entry_fn = kept_cnt
-        let ret_hex = encode_instruction_hex(7, 0, 0, "")
+        let ret_hex = encode_instruction_hex_tbl(h2, 7, 0, 0, "")
         let ret_len = string_length(ret_hex) / 2
         let e_off = sec4_total_len
         sec4_total_len = sec4_total_len + ret_len
@@ -8252,7 +8387,7 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
         while ri < ro_cnt {
             let blen = st.v2.ro_byte_lens[ri]
             let rec_len = 5 + blen
-            let rhdr = hex_u32(rec_len) + hex_u8(st.v2.ro_kinds[ri]) + hex_u32(blen)
+            let rhdr = hex_u32_tbl(h2, rec_len) + h2[st.v2.ro_kinds[ri] & 255] + hex_u32_tbl(h2, blen)
             sec5_chunks = list_append(sec5_chunks, rhdr + st.v2.ro_hex[ri])
             len5 = len5 + 4 + rec_len
             ri = ri + 1
@@ -8320,8 +8455,8 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
         hdr = put_i64(hdr, len5)
     }
 
-    return "OK:" + bytes_to_hex_fast(hdr) + bytes_to_hex_fast(sec1) +
-        bytes_to_hex_fast(sec2) + bytes_to_hex_fast(sec3) +
+    return "OK:" + bytes_to_hex_tbl(h2, hdr) + bytes_to_hex_tbl(h2, sec1) +
+        bytes_to_hex_tbl(h2, sec2) + bytes_to_hex_tbl(h2, sec3) +
         join_str_chunks(sec4_hex_chunks) + join_str_chunks(sec5_chunks)
 }
 
@@ -8542,7 +8677,9 @@ fun init_comp_state(toks: List<Tok>, src_utf8_len: Int, ver: Int, dce: Int) -> C
             vpay_types: List<Int>(),
             const_names: List<String>(), const_types: List<Int>(), const_ints: List<Int>(),
             const_strs: List<String>(),
-            pending_req_size: -1
+            pending_req_size: -1,
+            fn_h_head: List<Int>(), fn_h_next: List<Int>(),
+            st_h_head: List<Int>(), st_h_next: List<Int>()
         ),
         v2: V2Tables(
             ro_kinds: List<Int>(), ro_hex: List<String>(), ro_byte_lens: List<Int>(),
@@ -8828,12 +8965,35 @@ pub fun compile_qi_to_lybc_hex(raw_src: String) -> String {
 }
 
 pub fun check_qi_json(raw_src: String) -> String {
-    let res = compile_qi_to_lybc_hex(raw_src)
-    if string_length(res) >= 3 && string_slice_chars(res, 0, 3) == "OK:" {
-        let blen = (string_length(res) - 3) / 2
-        return "{\"ok\":true,\"compiler\":\"qic_v2_native_zero_rust\",\"artifact_bytes\":" + int_to_string(blen) + ",\"diagnostics\":[]}"
+    let ver = 17
+    let dce = 1
+    let src = raw_src
+    if string_length(src) >= 8 && string_slice_chars(src, 0, 8) == "//@@OPT:" {
+        let nl = string_index_of(src, "\n", 0)
+        let opt_line = if nl > 8 { string_slice_chars(src, 8, nl) } else { "" }
+        if string_contains(opt_line, "ver=16") { ver = 16 }
+        if string_contains(opt_line, "dce=0") { dce = 0 }
+        if nl >= 0 { src = string_slice_chars(src, nl + 1, string_length(src)) }
     }
-    return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str(res) + "}]}"
+    let pp = link_and_preprocess(src)
+    if !pp.ok {
+        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:lex:" + pp.err) + "}]}"
+    }
+    let st = init_comp_state(pp.toks, utf8_byte_len(src), ver, dce)
+    st = prescan_decls(st)
+    if !st.ok {
+        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:decl:" + st.err) + "}]}"
+    }
+    st = compile_all_functions(st)
+    if !st.ok {
+        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:code:" + st.err) + "}]}"
+    }
+    let ro_cnt = list_length(st.v2.ro_kinds)
+    if ver < 17 && ro_cnt > 0 {
+        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:emit:rodata tables require artifact version 17") + "}]}"
+    }
+    return "{\"ok\":true,\"compiler\":\"qic_v2_native_zero_rust\",\"functions\":" + int_to_string(list_length(st.fn_names)) + ",\"instructions\":" + int_to_string(list_length(st.ins)) + ",\"diagnostics\":[]}"
 }
 
 fun main() {}
+

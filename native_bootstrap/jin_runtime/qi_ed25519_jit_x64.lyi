@@ -1,0 +1,1979 @@
+module qi_ed25519_jit_x64 version 1
+
+# QI V2.3 NATIVE: 100% Pure-Jin, Zero-Rust, Zero-OpenSSL W^X x86-64 JIT RFC 8032 Ed25519 Verifier!
+#   - Strict W^X (`PAGE_READWRITE -> PAGE_EXECUTE_READ`, NEVER RWX), PE IAT strictly kernel32.dll!
+#   - 5x51-bit (`fe51`, Curve25519 radix-2^51) native x86-64 `mul` (64x64->128) + `adc` + `shrd 51`
+#   - Precomputed affine Niels odd basepoint table `[1B, 3B, 5B, 7B, 9B, 11B, 13B, 15B]` (Z=1 -> 7M add!)
+#   - Entire `[S]B + [k](-A)` joint wNAF(5,4) + `ge_frombytes` + `fe_inv` runs in ONE W^X x86-64 call!
+#   - Graceful fallback to `std/ed25519_verify.lyi` on non-x86-64 targets.
+
+import fm from "std/file_mmap.lyi"
+import s512 from "std/sha512.lyi"
+import ed_fb from "std/ed25519_verify.lyi"
+
+extern "C.borrow" func w32_valloc_e(lib: Int, addr: CPtr, sz: CInt64, alloc_t: CUInt32, prot: CUInt32) -> CPtr "VirtualAlloc"
+extern "C.borrow" func w32_vprot_e(lib: Int, addr: CPtr, sz: CInt64, new_prot: CUInt32, old_prot: CMutPtr) -> CInt32 "VirtualProtect"
+extern "C.borrow" func posix_mmap_e(lib: Int, addr: CPtr, sz: CInt64, prot: CInt32, flags: CInt32, fd: CInt32, off: CInt64) -> CPtr "mmap"
+extern "C.borrow" func posix_mprot_e(lib: Int, addr: CPtr, sz: CInt64, prot: CInt32) -> CInt32 "mprotect"
+
+# ---- x86-64 Machine Code Emitter Helpers ----
+func em1(eb: Buffer, pb: Buffer, b0: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p, to_byte(bit_and(b0, 255)))
+    store_int(pb, 0, p + 1)
+end
+
+func em2(eb: Buffer, pb: Buffer, b0: Int, b1: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    store_int(pb, 0, p + 2)
+end
+
+func em3(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    buffer_set(eb, p + 2, to_byte(bit_and(b2, 255)))
+    store_int(pb, 0, p + 3)
+end
+
+func em4(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int, b3: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(b0, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(b1, 255)))
+    buffer_set(eb, p + 2, to_byte(bit_and(b2, 255)))
+    buffer_set(eb, p + 3, to_byte(bit_and(b3, 255)))
+    store_int(pb, 0, p + 4)
+end
+
+func em_i32(eb: Buffer, pb: Buffer, v: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p + 0, to_byte(bit_and(v, 255)))
+    buffer_set(eb, p + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(eb, p + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(eb, p + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+    store_int(pb, 0, p + 4)
+end
+
+func em_i64(eb: Buffer, pb: Buffer, v: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    var i: Int = 0
+    while i < 8 do
+        buffer_set(eb, p + i, to_byte(bit_and(bit_shr(v, i * 8), 255)))
+        i = i + 1
+    end
+    store_int(pb, 0, p + 8)
+end
+
+func patch_rel32(eb: Buffer, patch_pos: Int, target: Int) -> Unit
+    var rel: Int = target - (patch_pos + 4)
+    buffer_set(eb, patch_pos + 0, to_byte(bit_and(rel, 255)))
+    buffer_set(eb, patch_pos + 1, to_byte(bit_and(bit_shr(rel, 8), 255)))
+    buffer_set(eb, patch_pos + 2, to_byte(bit_and(bit_shr(rel, 16), 255)))
+    buffer_set(eb, patch_pos + 3, to_byte(bit_and(bit_shr(rel, 24), 255)))
+end
+
+func rex(r: Int, x: Int, b: Int) -> Int
+    return 72 + bit_shl(bit_and(bit_shr(r, 3), 1), 2) + bit_shl(bit_and(bit_shr(x, 3), 1), 1) + bit_and(bit_shr(b, 3), 1)
+end
+
+func modrm(md: Int, reg: Int, rm: Int) -> Int
+    return bit_shl(md, 6) + bit_shl(bit_and(reg, 7), 3) + bit_and(rm, 7)
+end
+
+# Universal `[base + disp]` memory operand emitter (supports rsp/r12 SIB & rbp/r13 disp0)
+func em_modrm_disp(eb: Buffer, pb: Buffer, reg: Int, base: Int, disp: Int) -> Unit
+    var b3: Int = bit_and(base, 7)
+    if disp == 0 and b3 != 5 then
+        em1(eb, pb, modrm(0, reg, base))
+        if b3 == 4 then
+            em1(eb, pb, 36)
+        end
+        return
+    end
+    if disp >= -128 and disp <= 127 then
+        em1(eb, pb, modrm(1, reg, base))
+        if b3 == 4 then
+            em1(eb, pb, 36)
+        end
+        em1(eb, pb, disp)
+        return
+    end
+    em1(eb, pb, modrm(2, reg, base))
+    if b3 == 4 then
+        em1(eb, pb, 36)
+    end
+    em_i32(eb, pb, disp)
+end
+
+func em_push(eb: Buffer, pb: Buffer, r: Int) -> Unit
+    if r >= 8 then
+        em2(eb, pb, 65, 80 + (r - 8))
+    else
+        em1(eb, pb, 80 + r)
+    end
+end
+
+func em_pop(eb: Buffer, pb: Buffer, r: Int) -> Unit
+    if r >= 8 then
+        em2(eb, pb, 65, 88 + (r - 8))
+    else
+        em1(eb, pb, 88 + r)
+    end
+end
+
+func em_mov_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex(src, 0, dst), 137, modrm(3, src, dst))
+end
+
+func em_mov_ri64(eb: Buffer, pb: Buffer, dst: Int, imm: Int) -> Unit
+    em2(eb, pb, rex(0, 0, dst), 184 + bit_and(dst, 7))
+    em_i64(eb, pb, imm)
+end
+
+func em_mov_rm(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int) -> Unit
+    em2(eb, pb, rex(dst, 0, base), 139)
+    em_modrm_disp(eb, pb, dst, base, disp)
+end
+
+func em_mov_mr(eb: Buffer, pb: Buffer, base: Int, disp: Int, src: Int) -> Unit
+    em2(eb, pb, rex(src, 0, base), 137)
+    em_modrm_disp(eb, pb, src, base, disp)
+end
+
+func em_lea(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int) -> Unit
+    em2(eb, pb, rex(dst, 0, base), 141)
+    em_modrm_disp(eb, pb, dst, base, disp)
+end
+
+func em_movsx_rm8(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int) -> Unit
+    em3(eb, pb, rex(dst, 0, base), 15, 190)
+    em_modrm_disp(eb, pb, dst, base, disp)
+end
+
+func em_movsx_r_base_idx(eb: Buffer, pb: Buffer, dst: Int, base: Int, idx: Int, disp: Int) -> Unit
+    # movsx dst, byte ptr [base + idx + disp] (idx != rsp/4)
+    em3(eb, pb, rex(dst, idx, base), 15, 190)
+    var sib: Int = bit_shl(bit_and(idx, 7), 3) + bit_and(base, 7)
+    if disp >= -128 and disp <= 127 then
+        em3(eb, pb, modrm(1, dst, 4), sib, disp)
+    else
+        em2(eb, pb, modrm(2, dst, 4), sib)
+        em_i32(eb, pb, disp)
+    end
+end
+
+func em_xor_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex(src, 0, dst), 49, modrm(3, src, dst))
+end
+
+func em_add_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex(src, 0, dst), 1, modrm(3, src, dst))
+end
+
+func em_adc_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex(src, 0, dst), 17, modrm(3, src, dst))
+end
+
+func em_sub_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex(src, 0, dst), 41, modrm(3, src, dst))
+end
+
+func em_and_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex(src, 0, dst), 33, modrm(3, src, dst))
+end
+
+func em_or_rr(eb: Buffer, pb: Buffer, dst: Int, src: Int) -> Unit
+    em3(eb, pb, rex(src, 0, dst), 9, modrm(3, src, dst))
+end
+
+func em_add_rm(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int) -> Unit
+    em2(eb, pb, rex(dst, 0, base), 3)
+    em_modrm_disp(eb, pb, dst, base, disp)
+end
+
+func em_sub_rm(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int) -> Unit
+    em2(eb, pb, rex(dst, 0, base), 43)
+    em_modrm_disp(eb, pb, dst, base, disp)
+end
+
+func em_add_ri(eb: Buffer, pb: Buffer, dst: Int, imm: Int) -> Unit
+    if imm >= -128 and imm <= 127 then
+        em4(eb, pb, rex(0, 0, dst), 131, modrm(3, 0, dst), imm)
+    else
+        em3(eb, pb, rex(0, 0, dst), 129, modrm(3, 0, dst))
+        em_i32(eb, pb, imm)
+    end
+end
+
+func em_sub_ri(eb: Buffer, pb: Buffer, dst: Int, imm: Int) -> Unit
+    if imm >= -128 and imm <= 127 then
+        em4(eb, pb, rex(0, 0, dst), 131, modrm(3, 5, dst), imm)
+    else
+        em3(eb, pb, rex(0, 0, dst), 129, modrm(3, 5, dst))
+        em_i32(eb, pb, imm)
+    end
+end
+
+func em_cmp_ri(eb: Buffer, pb: Buffer, dst: Int, imm8: Int) -> Unit
+    em4(eb, pb, rex(0, 0, dst), 131, modrm(3, 7, dst), imm8)
+end
+
+func em_neg_r(eb: Buffer, pb: Buffer, dst: Int) -> Unit
+    em3(eb, pb, rex(0, 0, dst), 247, modrm(3, 3, dst))
+end
+
+func em_mul_r(eb: Buffer, pb: Buffer, rm: Int) -> Unit
+    em3(eb, pb, rex(0, 0, rm), 247, modrm(3, 4, rm))
+end
+
+func em_mul_m(eb: Buffer, pb: Buffer, base: Int, disp: Int) -> Unit
+    em2(eb, pb, rex(0, 0, base), 247)
+    em_modrm_disp(eb, pb, 4, base, disp)
+end
+
+func em_imul_rri8(eb: Buffer, pb: Buffer, dst: Int, src: Int, imm8: Int) -> Unit
+    em4(eb, pb, rex(dst, 0, src), 107, modrm(3, dst, src), imm8)
+end
+
+func em_imul_rmi8(eb: Buffer, pb: Buffer, dst: Int, base: Int, disp: Int, imm8: Int) -> Unit
+    em2(eb, pb, rex(dst, 0, base), 107)
+    em_modrm_disp(eb, pb, dst, base, disp)
+    em1(eb, pb, imm8)
+end
+
+func em_shrd_rri8(eb: Buffer, pb: Buffer, dst: Int, src: Int, imm8: Int) -> Unit
+    em4(eb, pb, rex(src, 0, dst), 15, 172, modrm(3, src, dst))
+    em1(eb, pb, imm8)
+end
+
+func em_shr_ri8(eb: Buffer, pb: Buffer, dst: Int, imm8: Int) -> Unit
+    em4(eb, pb, rex(0, 0, dst), 193, modrm(3, 5, dst), imm8)
+end
+
+func em_shl_ri8(eb: Buffer, pb: Buffer, dst: Int, imm8: Int) -> Unit
+    em4(eb, pb, rex(0, 0, dst), 193, modrm(3, 4, dst), imm8)
+end
+
+func em_call_rel(eb: Buffer, pb: Buffer, target: Int) -> Unit
+    var cur: Int = load_int(pb, 0)
+    em1(eb, pb, 232)
+    em_i32(eb, pb, target - (cur + 5))
+end
+
+func em_jmp_patch(eb: Buffer, pb: Buffer) -> Int
+    em1(eb, pb, 233)
+    var p: Int = load_int(pb, 0)
+    em_i32(eb, pb, 0)
+    return p
+end
+
+func em_jcc_patch(eb: Buffer, pb: Buffer, cc: Int) -> Int
+    em2(eb, pb, 15, 128 + cc)
+    var p: Int = load_int(pb, 0)
+    em_i32(eb, pb, 0)
+    return p
+end
+
+func em_jcc_rel(eb: Buffer, pb: Buffer, cc: Int, target: Int) -> Unit
+    var cur: Int = load_int(pb, 0)
+    em2(eb, pb, 15, 128 + cc)
+    em_i32(eb, pb, target - (cur + 6))
+end
+
+func em_ret(eb: Buffer, pb: Buffer) -> Unit
+    em1(eb, pb, 195)
+end
+
+# ---- Register constants ----
+# RAX=0, RCX=1, RDX=2, RBX=3, RSP=4, RBP=5, RSI=6, RDI=7
+# R8=8,  R9=9,  R10=10, R11=11, R12=12, R13=13, R14=14, R15=15
+
+# =============================================================================
+# 1. Native x86-64 `fe51` Core Subroutines (r12 = MASK51 = 0x7FFFFFFFFFFFF)
+#    All preserve: rbx, rbp, rsi, rdi, r12 (and r13..r15 are scratch inside fe_mul/sq!)
+# =============================================================================
+
+# Helper: accumulate `a[ai] * b_reg` into (r8:rcx)
+func em_macc_r(eb: Buffer, pb: Buffer, ai: Int, b_reg: Int, first: Bool) -> Unit
+    em_mov_rm(eb, pb, 0, 6, ai * 8)
+    em_mul_r(eb, pb, b_reg)
+    if first then
+        em_mov_rr(eb, pb, 1, 0)
+        em_mov_rr(eb, pb, 8, 2)
+    else
+        em_add_rr(eb, pb, 1, 0)
+        em_adc_rr(eb, pb, 8, 2)
+    end
+end
+
+# Helper: accumulate `a[ai] * b[bi]` into (r8:rcx)
+func em_macc_m(eb: Buffer, pb: Buffer, ai: Int, bi: Int, first: Bool) -> Unit
+    em_mov_rm(eb, pb, 0, 6, ai * 8)
+    em_mul_m(eb, pb, 3, bi * 8)
+    if first then
+        em_mov_rr(eb, pb, 1, 0)
+        em_mov_rr(eb, pb, 8, 2)
+    else
+        em_add_rr(eb, pb, 1, 0)
+        em_adc_rr(eb, pb, 8, 2)
+    end
+end
+
+# `fe_mul(rdi=out, rsi=a, rbx=b)` — alias-safe 5x51-bit GF(2^255-19) multiply!
+func emit_fe_mul(eb: Buffer, pb: Buffer) -> Int
+    var entry: Int = load_int(pb, 0)
+    em_sub_ri(eb, pb, 4, 40)
+    # r13=19*b1, r14=19*b2, r15=19*b3, r9=19*b4
+    em_imul_rmi8(eb, pb, 13, 3, 8, 19)
+    em_imul_rmi8(eb, pb, 14, 3, 16, 19)
+    em_imul_rmi8(eb, pb, 15, 3, 24, 19)
+    em_imul_rmi8(eb, pb, 9, 3, 32, 19)
+
+    # c0 = a0*b0 + a1*(19*b4) + a2*(19*b3) + a3*(19*b2) + a4*(19*b1)
+    em_macc_m(eb, pb, 0, 0, true)
+    em_macc_r(eb, pb, 1, 9, false)
+    em_macc_r(eb, pb, 2, 15, false)
+    em_macc_r(eb, pb, 3, 14, false)
+    em_macc_r(eb, pb, 4, 13, false)
+    em_mov_rr(eb, pb, 10, 1)
+    em_shrd_rri8(eb, pb, 10, 8, 51)
+    em_and_rr(eb, pb, 1, 12)
+    em_mov_rr(eb, pb, 11, 1)
+
+    # c1 = carry0 + a0*b1 + a1*b0 + a2*(19*b4) + a3*(19*b3) + a4*(19*b2)
+    em_mov_rr(eb, pb, 1, 10)
+    em_xor_rr(eb, pb, 8, 8)
+    em_macc_m(eb, pb, 0, 1, false)
+    em_macc_m(eb, pb, 1, 0, false)
+    em_macc_r(eb, pb, 2, 9, false)
+    em_macc_r(eb, pb, 3, 15, false)
+    em_macc_r(eb, pb, 4, 14, false)
+    em_mov_rr(eb, pb, 10, 1)
+    em_shrd_rri8(eb, pb, 10, 8, 51)
+    em_and_rr(eb, pb, 1, 12)
+    em_mov_mr(eb, pb, 4, 8, 1)
+
+    # c2 = carry1 + a0*b2 + a1*b1 + a2*b0 + a3*(19*b4) + a4*(19*b3)
+    em_mov_rr(eb, pb, 1, 10)
+    em_xor_rr(eb, pb, 8, 8)
+    em_macc_m(eb, pb, 0, 2, false)
+    em_macc_m(eb, pb, 1, 1, false)
+    em_macc_m(eb, pb, 2, 0, false)
+    em_macc_r(eb, pb, 3, 9, false)
+    em_macc_r(eb, pb, 4, 15, false)
+    em_mov_rr(eb, pb, 10, 1)
+    em_shrd_rri8(eb, pb, 10, 8, 51)
+    em_and_rr(eb, pb, 1, 12)
+    em_mov_mr(eb, pb, 4, 16, 1)
+
+    # c3 = carry2 + a0*b3 + a1*b2 + a2*b1 + a3*b0 + a4*(19*b4)
+    em_mov_rr(eb, pb, 1, 10)
+    em_xor_rr(eb, pb, 8, 8)
+    em_macc_m(eb, pb, 0, 3, false)
+    em_macc_m(eb, pb, 1, 2, false)
+    em_macc_m(eb, pb, 2, 1, false)
+    em_macc_m(eb, pb, 3, 0, false)
+    em_macc_r(eb, pb, 4, 9, false)
+    em_mov_rr(eb, pb, 10, 1)
+    em_shrd_rri8(eb, pb, 10, 8, 51)
+    em_and_rr(eb, pb, 1, 12)
+    em_mov_mr(eb, pb, 4, 24, 1)
+
+    # c4 = carry3 + a0*b4 + a1*b3 + a2*b2 + a3*b1 + a4*b0
+    em_mov_rr(eb, pb, 1, 10)
+    em_xor_rr(eb, pb, 8, 8)
+    em_macc_m(eb, pb, 0, 4, false)
+    em_macc_m(eb, pb, 1, 3, false)
+    em_macc_m(eb, pb, 2, 2, false)
+    em_macc_m(eb, pb, 3, 1, false)
+    em_macc_m(eb, pb, 4, 0, false)
+    em_mov_rr(eb, pb, 10, 1)
+    em_shrd_rri8(eb, pb, 10, 8, 51)
+    em_and_rr(eb, pb, 1, 12)
+    em_mov_mr(eb, pb, 7, 32, 1)
+
+    # Wrap carry4 * 19 -> h0 -> h1
+    em_imul_rri8(eb, pb, 10, 10, 19)
+    em_add_rr(eb, pb, 11, 10)
+    em_mov_rr(eb, pb, 10, 11)
+    em_shr_ri8(eb, pb, 10, 51)
+    em_and_rr(eb, pb, 11, 12)
+    em_mov_mr(eb, pb, 7, 0, 11)
+
+    em_mov_rm(eb, pb, 1, 4, 8)
+    em_add_rr(eb, pb, 1, 10)
+    em_mov_mr(eb, pb, 7, 8, 1)
+    em_mov_rm(eb, pb, 1, 4, 16)
+    em_mov_mr(eb, pb, 7, 16, 1)
+    em_mov_rm(eb, pb, 1, 4, 24)
+    em_mov_mr(eb, pb, 7, 24, 1)
+
+    em_add_ri(eb, pb, 4, 40)
+    em_ret(eb, pb)
+    return entry
+end
+
+# `fe_sq(rdi=out, rsi=a)` — dedicated 15-mul 5x51-bit GF(2^255-19) squaring (~35% faster than fe_mul!)
+func emit_fe_sq(eb: Buffer, pb: Buffer) -> Int
+    var entry: Int = load_int(pb, 0)
+    em_sub_ri(eb, pb, 4, 40)
+    # Precompute: r9 = 2*a0, r13 = 2*a1, r14 = 38*a4, r15 = 38*a3
+    em_mov_rm(eb, pb, 9, 6, 0)
+    em_add_rr(eb, pb, 9, 9)
+    em_mov_rm(eb, pb, 13, 6, 8)
+    em_add_rr(eb, pb, 13, 13)
+    em_imul_rmi8(eb, pb, 14, 6, 32, 38)
+    em_imul_rmi8(eb, pb, 15, 6, 24, 38)
+
+    # c0 = a0*a0 + a1*(38*a4) + a2*(38*a3)
+    em_mov_rm(eb, pb, 0, 6, 0)
+    em_mul_r(eb, pb, 0)
+    em_mov_rr(eb, pb, 1, 0)
+    em_mov_rr(eb, pb, 8, 2)
+    em_macc_r(eb, pb, 1, 14, false)
+    em_macc_r(eb, pb, 2, 15, false)
+    em_mov_rr(eb, pb, 10, 1)
+    em_shrd_rri8(eb, pb, 10, 8, 51)
+    em_and_rr(eb, pb, 1, 12)
+    em_mov_rr(eb, pb, 11, 1)
+
+    # c1 = carry0 + (2*a0)*a1 + a2*(38*a4) + (19*a3)*a3
+    em_mov_rr(eb, pb, 1, 10)
+    em_xor_rr(eb, pb, 8, 8)
+    em_macc_r(eb, pb, 1, 9, false)
+    em_macc_r(eb, pb, 2, 14, false)
+    em_imul_rmi8(eb, pb, 0, 6, 24, 19)
+    em_mul_m(eb, pb, 6, 24)
+    em_add_rr(eb, pb, 1, 0)
+    em_adc_rr(eb, pb, 8, 2)
+    em_mov_rr(eb, pb, 10, 1)
+    em_shrd_rri8(eb, pb, 10, 8, 51)
+    em_and_rr(eb, pb, 1, 12)
+    em_mov_mr(eb, pb, 4, 8, 1)
+
+    # c2 = carry1 + (2*a0)*a2 + a1*a1 + a3*(38*a4)
+    em_mov_rr(eb, pb, 1, 10)
+    em_xor_rr(eb, pb, 8, 8)
+    em_macc_r(eb, pb, 2, 9, false)
+    em_mov_rm(eb, pb, 0, 6, 8)
+    em_mul_r(eb, pb, 0)
+    em_add_rr(eb, pb, 1, 0)
+    em_adc_rr(eb, pb, 8, 2)
+    em_macc_r(eb, pb, 3, 14, false)
+    em_mov_rr(eb, pb, 10, 1)
+    em_shrd_rri8(eb, pb, 10, 8, 51)
+    em_and_rr(eb, pb, 1, 12)
+    em_mov_mr(eb, pb, 4, 16, 1)
+
+    # c3 = carry2 + (2*a0)*a3 + (2*a1)*a2 + (19*a4)*a4
+    em_mov_rr(eb, pb, 1, 10)
+    em_xor_rr(eb, pb, 8, 8)
+    em_macc_r(eb, pb, 3, 9, false)
+    em_macc_r(eb, pb, 2, 13, false)
+    em_imul_rmi8(eb, pb, 0, 6, 32, 19)
+    em_mul_m(eb, pb, 6, 32)
+    em_add_rr(eb, pb, 1, 0)
+    em_adc_rr(eb, pb, 8, 2)
+    em_mov_rr(eb, pb, 10, 1)
+    em_shrd_rri8(eb, pb, 10, 8, 51)
+    em_and_rr(eb, pb, 1, 12)
+    em_mov_mr(eb, pb, 4, 24, 1)
+
+    # c4 = carry3 + (2*a0)*a4 + (2*a1)*a3 + a2*a2
+    em_mov_rr(eb, pb, 1, 10)
+    em_xor_rr(eb, pb, 8, 8)
+    em_macc_r(eb, pb, 4, 9, false)
+    em_macc_r(eb, pb, 3, 13, false)
+    em_mov_rm(eb, pb, 0, 6, 16)
+    em_mul_r(eb, pb, 0)
+    em_add_rr(eb, pb, 1, 0)
+    em_adc_rr(eb, pb, 8, 2)
+    em_mov_rr(eb, pb, 10, 1)
+    em_shrd_rri8(eb, pb, 10, 8, 51)
+    em_and_rr(eb, pb, 1, 12)
+    em_mov_mr(eb, pb, 7, 32, 1)
+
+    # Wrap carry4 * 19 -> h0 -> h1
+    em_imul_rri8(eb, pb, 10, 10, 19)
+    em_add_rr(eb, pb, 11, 10)
+    em_mov_rr(eb, pb, 10, 11)
+    em_shr_ri8(eb, pb, 10, 51)
+    em_and_rr(eb, pb, 11, 12)
+    em_mov_mr(eb, pb, 7, 0, 11)
+
+    em_mov_rm(eb, pb, 1, 4, 8)
+    em_add_rr(eb, pb, 1, 10)
+    em_mov_mr(eb, pb, 7, 8, 1)
+    em_mov_rm(eb, pb, 1, 4, 16)
+    em_mov_mr(eb, pb, 7, 16, 1)
+    em_mov_rm(eb, pb, 1, 4, 24)
+    em_mov_mr(eb, pb, 7, 24, 1)
+
+    em_add_ri(eb, pb, 4, 40)
+    em_ret(eb, pb)
+    return entry
+end
+
+# `fe_add(rdi=out, rsi=a, rbx=b)` — uncarried 5-limb add (alias-safe, 0 overflow!)
+func emit_fe_add(eb: Buffer, pb: Buffer) -> Int
+    var entry: Int = load_int(pb, 0)
+    var i: Int = 0
+    while i < 5 do
+        em_mov_rm(eb, pb, 0, 6, i * 8)
+        em_add_rm(eb, pb, 0, 3, i * 8)
+        em_mov_mr(eb, pb, 7, i * 8, 0)
+        i = i + 1
+    end
+    em_ret(eb, pb)
+    return entry
+end
+
+# `fe_sub(rdi=out, rsi=a, rbx=b)` — branchless `a + 4p - b` (strictly positive, alias-safe!)
+# 4p_0 = 0x001FFFFFFFFFFFB4 = 9007199254740916, 4p_1..4 = 0x001FFFFFFFFFFFFC = 9007199254740988
+func emit_fe_sub(eb: Buffer, pb: Buffer) -> Int
+    var entry: Int = load_int(pb, 0)
+    em_mov_ri64(eb, pb, 9, 9007199254740916)
+    em_mov_ri64(eb, pb, 10, 9007199254740988)
+    em_mov_rm(eb, pb, 0, 6, 0)
+    em_add_rr(eb, pb, 0, 9)
+    em_sub_rm(eb, pb, 0, 3, 0)
+    em_mov_mr(eb, pb, 7, 0, 0)
+    var i: Int = 1
+    while i < 5 do
+        em_mov_rm(eb, pb, 0, 6, i * 8)
+        em_add_rr(eb, pb, 0, 10)
+        em_sub_rm(eb, pb, 0, 3, i * 8)
+        em_mov_mr(eb, pb, 7, i * 8, 0)
+        i = i + 1
+    end
+    em_ret(eb, pb)
+    return entry
+end
+
+# `fe_copy(rdi=dst, rsi=src)`
+func emit_fe_copy(eb: Buffer, pb: Buffer) -> Int
+    var entry: Int = load_int(pb, 0)
+    var i: Int = 0
+    while i < 5 do
+        em_mov_rm(eb, pb, 0, 6, i * 8)
+        em_mov_mr(eb, pb, 7, i * 8, 0)
+        i = i + 1
+    end
+    em_ret(eb, pb)
+    return entry
+end
+
+# `fe_reduce(rdi=x)` — constant-time canonical reduction into `[0, p-1]`, leaves `rax = OR(limbs)` (0 iff zero!)
+func emit_fe_reduce(eb: Buffer, pb: Buffer) -> Int
+    var entry: Int = load_int(pb, 0)
+    # Load h0..h4 into r8, r9, r10, r11, r13
+    em_mov_rm(eb, pb, 8, 7, 0)
+    em_mov_rm(eb, pb, 9, 7, 8)
+    em_mov_rm(eb, pb, 10, 7, 16)
+    em_mov_rm(eb, pb, 11, 7, 24)
+    em_mov_rm(eb, pb, 13, 7, 32)
+    # Two carry passes guarantee all 5 limbs in [0, 2^51 - 1]
+    var pass: Int = 0
+    while pass < 2 do
+        em_mov_rr(eb, pb, 0, 8)
+        em_shr_ri8(eb, pb, 0, 51)
+        em_and_rr(eb, pb, 8, 12)
+        em_add_rr(eb, pb, 9, 0)
+
+        em_mov_rr(eb, pb, 0, 9)
+        em_shr_ri8(eb, pb, 0, 51)
+        em_and_rr(eb, pb, 9, 12)
+        em_add_rr(eb, pb, 10, 0)
+
+        em_mov_rr(eb, pb, 0, 10)
+        em_shr_ri8(eb, pb, 0, 51)
+        em_and_rr(eb, pb, 10, 12)
+        em_add_rr(eb, pb, 11, 0)
+
+        em_mov_rr(eb, pb, 0, 11)
+        em_shr_ri8(eb, pb, 0, 51)
+        em_and_rr(eb, pb, 11, 12)
+        em_add_rr(eb, pb, 13, 0)
+
+        em_mov_rr(eb, pb, 0, 13)
+        em_shr_ri8(eb, pb, 0, 51)
+        em_and_rr(eb, pb, 13, 12)
+        em_imul_rri8(eb, pb, 0, 0, 19)
+        em_add_rr(eb, pb, 8, 0)
+        pass = pass + 1
+    end
+    # Final carry h0->h1->...->h4 (now strictly < 2^255)
+    em_mov_rr(eb, pb, 0, 8)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_and_rr(eb, pb, 8, 12)
+    em_add_rr(eb, pb, 9, 0)
+    em_mov_rr(eb, pb, 0, 9)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_and_rr(eb, pb, 9, 12)
+    em_add_rr(eb, pb, 10, 0)
+    em_mov_rr(eb, pb, 0, 10)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_and_rr(eb, pb, 10, 12)
+    em_add_rr(eb, pb, 11, 0)
+    em_mov_rr(eb, pb, 0, 11)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_and_rr(eb, pb, 11, 12)
+    em_add_rr(eb, pb, 13, 0)
+
+    # Constant-time q = (x + 19) >> 255  (1 iff x >= p, 0 iff x < p)
+    em_mov_rr(eb, pb, 0, 8)
+    em_add_ri(eb, pb, 0, 19)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_add_rr(eb, pb, 0, 9)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_add_rr(eb, pb, 0, 10)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_add_rr(eb, pb, 0, 11)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_add_rr(eb, pb, 0, 13)
+    em_shr_ri8(eb, pb, 0, 51)
+
+    # x = (x + 19*q) mod 2^255
+    em_imul_rri8(eb, pb, 0, 0, 19)
+    em_add_rr(eb, pb, 8, 0)
+    em_mov_rr(eb, pb, 0, 8)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_and_rr(eb, pb, 8, 12)
+    em_add_rr(eb, pb, 9, 0)
+    em_mov_rr(eb, pb, 0, 9)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_and_rr(eb, pb, 9, 12)
+    em_add_rr(eb, pb, 10, 0)
+    em_mov_rr(eb, pb, 0, 10)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_and_rr(eb, pb, 10, 12)
+    em_add_rr(eb, pb, 11, 0)
+    em_mov_rr(eb, pb, 0, 11)
+    em_shr_ri8(eb, pb, 0, 51)
+    em_and_rr(eb, pb, 11, 12)
+    em_add_rr(eb, pb, 13, 0)
+    em_and_rr(eb, pb, 13, 12)
+
+    em_mov_mr(eb, pb, 7, 0, 8)
+    em_mov_mr(eb, pb, 7, 8, 9)
+    em_mov_mr(eb, pb, 7, 16, 10)
+    em_mov_mr(eb, pb, 7, 24, 11)
+    em_mov_mr(eb, pb, 7, 32, 13)
+
+    # Return rax = h0 | h1 | h2 | h3 | h4 (0 iff canonical zero!)
+    em_mov_rr(eb, pb, 0, 8)
+    em_or_rr(eb, pb, 0, 9)
+    em_or_rr(eb, pb, 0, 10)
+    em_or_rr(eb, pb, 0, 11)
+    em_or_rr(eb, pb, 0, 13)
+    em_ret(eb, pb)
+    return entry
+end
+
+# Helper to emit `n` repeated squarings: `out = fe_sq^n(in)` using scratch at `[rbp + off]`
+func em_sq_n(eb: Buffer, pb: Buffer, fn_sq: Int, dst_off: Int, src_off: Int, n: Int) -> Unit
+    em_lea(eb, pb, 7, 5, dst_off)
+    em_lea(eb, pb, 6, 5, src_off)
+    em_call_rel(eb, pb, fn_sq)
+    if n > 1 then
+        em_lea(eb, pb, 6, 5, dst_off)
+        em_mov_ri64(eb, pb, 3, n - 1)
+        var lp: Int = load_int(pb, 0)
+        em_call_rel(eb, pb, fn_sq)
+        em_sub_ri(eb, pb, 3, 1)
+        em_jcc_rel(eb, pb, 5, lp)
+    end
+end
+
+func em_call_mul_off(eb: Buffer, pb: Buffer, fn_mul: Int, d_o: Int, a_o: Int, b_o: Int) -> Unit
+    em_lea(eb, pb, 7, 5, d_o)
+    em_lea(eb, pb, 6, 5, a_o)
+    em_lea(eb, pb, 3, 5, b_o)
+    em_call_rel(eb, pb, fn_mul)
+end
+
+func em_call_add_off(eb: Buffer, pb: Buffer, fn_add: Int, d_o: Int, a_o: Int, b_o: Int) -> Unit
+    em_lea(eb, pb, 7, 5, d_o)
+    em_lea(eb, pb, 6, 5, a_o)
+    em_lea(eb, pb, 3, 5, b_o)
+    em_call_rel(eb, pb, fn_add)
+end
+
+func em_call_sub_off(eb: Buffer, pb: Buffer, fn_sub: Int, d_o: Int, a_o: Int, b_o: Int) -> Unit
+    em_lea(eb, pb, 7, 5, d_o)
+    em_lea(eb, pb, 6, 5, a_o)
+    em_lea(eb, pb, 3, 5, b_o)
+    em_call_rel(eb, pb, fn_sub)
+end
+
+# Shared Ref10 optimal chain `z^(2^250 - 1)` stored in `t1` (`s0=1760..`, `z` at `[rbp + s0]`)
+# Scratch slots: s0=1760 (z), s1=1800 (t0), s2=1840 (t1), s3=1880 (t2), s4=1920 (t3)
+func emit_pow250_sub1(eb: Buffer, pb: Buffer, fn_mul: Int, fn_sq: Int) -> Int
+    var entry: Int = load_int(pb, 0)
+    var s0: Int = 1760
+    var s1: Int = 1800
+    var s2: Int = 1840
+    var s3: Int = 1880
+    var s4: Int = 1920
+    # t0 = z^2
+    em_sq_n(eb, pb, fn_sq, s1, s0, 1)
+    # t1 = z^8
+    em_sq_n(eb, pb, fn_sq, s2, s1, 2)
+    # t1 = z^9
+    em_call_mul_off(eb, pb, fn_mul, s2, s0, s2)
+    # t0 = z^11
+    em_call_mul_off(eb, pb, fn_mul, s1, s1, s2)
+    # t2 = z^22
+    em_sq_n(eb, pb, fn_sq, s3, s1, 1)
+    # t1 = z^(2^5 - 1) = z^31
+    em_call_mul_off(eb, pb, fn_mul, s2, s2, s3)
+    # t2 = z^(2^10 - 2^5)
+    em_sq_n(eb, pb, fn_sq, s3, s2, 5)
+    # t1 = z^(2^10 - 1)
+    em_call_mul_off(eb, pb, fn_mul, s2, s3, s2)
+    # t2 = z^(2^20 - 2^10)
+    em_sq_n(eb, pb, fn_sq, s3, s2, 10)
+    # t2 = z^(2^20 - 1)
+    em_call_mul_off(eb, pb, fn_mul, s3, s3, s2)
+    # t3 = z^(2^40 - 2^20)
+    em_sq_n(eb, pb, fn_sq, s4, s3, 20)
+    # t2 = z^(2^40 - 1)
+    em_call_mul_off(eb, pb, fn_mul, s3, s4, s3)
+    # t2 = z^(2^50 - 2^10)
+    em_sq_n(eb, pb, fn_sq, s3, s3, 10)
+    # t1 = z^(2^50 - 1)
+    em_call_mul_off(eb, pb, fn_mul, s2, s3, s2)
+    # t2 = z^(2^100 - 2^50)
+    em_sq_n(eb, pb, fn_sq, s3, s2, 50)
+    # t2 = z^(2^100 - 1)
+    em_call_mul_off(eb, pb, fn_mul, s3, s3, s2)
+    # t3 = z^(2^200 - 2^100)
+    em_sq_n(eb, pb, fn_sq, s4, s3, 100)
+    # t2 = z^(2^200 - 1)
+    em_call_mul_off(eb, pb, fn_mul, s3, s4, s3)
+    # t2 = z^(2^250 - 2^50)
+    em_sq_n(eb, pb, fn_sq, s3, s3, 50)
+    # t1 = z^(2^250 - 1)
+    em_call_mul_off(eb, pb, fn_mul, s2, s3, s2)
+    # Leaves t0 = z^11 at s1 (1800), t1 = z^(2^250 - 1) at s2 (1840)!
+    em_ret(eb, pb)
+    return entry
+end
+
+# =============================================================================
+# 2. Curve25519 Extended Group Ops inside W^X JIT (all relative to `rbp`)
+#    Point layout (160B): X=+0, Y=+40, Z=+80, T=+120
+#    Cached point (160B): YpX=+0, YmX=+40, Z2=+80, T2d=+120
+#    Affine Niels (120B): YpX=+0, YmX=+40, T2d=+80 (Z=1 implicit!)
+# =============================================================================
+
+# `ge_double_r(want_t in r14: 0 or 1)`: doubles `pt_R` (`[rbp+640]`) in-place!
+# Uses scratch slots s0..s7 = 1760, 1800, 1840, 1880, 1920, 1960, 2000, 2040
+func emit_ge_double_pt(eb: Buffer, pb: Buffer, fn_mul: Int, fn_sq: Int, fn_add: Int, fn_sub: Int, pt_off: Int, with_t: Bool) -> Int
+    var entry: Int = load_int(pb, 0)
+    var x_o: Int = pt_off + 0
+    var y_o: Int = pt_off + 40
+    var z_o: Int = pt_off + 80
+    var t_o: Int = pt_off + 120
+    var A: Int = 1760
+    var B: Int = 1800
+    var C: Int = 1840
+    var E: Int = 1880
+    var G: Int = 1920
+    var F: Int = 1960
+    var H: Int = 2000
+    # A = X^2, B = Y^2, C = 2*Z^2
+    em_sq_n(eb, pb, fn_sq, A, x_o, 1)
+    em_sq_n(eb, pb, fn_sq, B, y_o, 1)
+    em_sq_n(eb, pb, fn_sq, C, z_o, 1)
+    em_call_add_off(eb, pb, fn_add, C, C, C)
+    # E = (X + Y)^2 - A - B
+    em_call_add_off(eb, pb, fn_add, E, x_o, y_o)
+    em_sq_n(eb, pb, fn_sq, E, E, 1)
+    em_call_add_off(eb, pb, fn_add, H, A, B)
+    em_call_sub_off(eb, pb, fn_sub, E, E, H)
+    # G = -A + B = B - A;  F = G - C;  H = -A - B => for a=-1:
+    # Ref10 dbl-2008-hwcd:
+    #   A = X^2, B = Y^2, C = 2*Z^2, D = -A
+    #   E = (X+Y)^2 - A - B
+    #   G = D + B = B - A
+    #   F = G - C
+    #   H = D - B = -(A + B)  ==> flip signs of (G, F, H) or keep exact:
+    #   Note: X3 = E * F, Y3 = G * H, T3 = E * H, Z3 = F * G
+    #   If we negate both F and H (equivalently negate (X3, Y3, Z3, T3) -> same projective point!):
+    #   Actually let's check sign:
+    #     Let G = B - A, H_pos = A + B (= -H), F_neg = C - G (= -F).
+    #     Then: E*(-F_neg) = -X3? Wait:
+    #       X3_orig = E * F = E * (G - C) = -(E * (C - G))
+    #       Y3_orig = G * H = -(G * (A + B))
+    #       Z3_orig = F * G = -( (C - G) * G )
+    #       T3_orig = E * H = -(E * (A + B))
+    #     EVERY SINGLE COORDINATE IS NEGATED -> (-X3, -Y3, -Z3, -T3) IS PROJECTIVELY IDENTICAL TO (X3, Y3, Z3, T3)!!
+    #     Wait: verify with identity (0, 1, 1, 0):
+    #       A=0, B=1, C=2, E=1-1=0, G=1, H_pos=1, F_neg=2-1=1 ->
+    #       X3 = 0*1 = 0, Y3 = 1*1 = 1, Z3 = 1*1 = 1, T3 = 0*1 = 0!! EXACT!!
+    #     Verify with (x, y, 1, xy):
+    #       X3/Z3 = (E*F_neg)/(F_neg*G) = E/G = 2xy/(y^2 - x^2)!
+    #       Y3/Z3 = (G*H_pos)/(F_neg*G) = (x^2+y^2)/(2 - (y^2-x^2)) = (y^2+x^2)/(2 - y^2 + x^2)!
+    #       Since -x^2 + y^2 = 1 + d x^2 y^2, 2 - (y^2 - x^2) = 1 - d x^2 y^2 -> EXACT EDWARDS DOUBLING!!
+    em_call_sub_off(eb, pb, fn_sub, G, B, A)
+    # F = C - G = (C + A) - B (algebraically identical, B < 2p so NEVER underflows!)
+    em_call_add_off(eb, pb, fn_add, F, C, A)
+    em_call_sub_off(eb, pb, fn_sub, F, F, B)
+    # X3 = E * F, Y3 = G * H, Z3 = F * G, T3 = E * H (where H = A + B already computed!)
+    em_call_mul_off(eb, pb, fn_mul, x_o, E, F)
+    em_call_mul_off(eb, pb, fn_mul, y_o, G, H)
+    em_call_mul_off(eb, pb, fn_mul, z_o, F, G)
+    if with_t then
+        em_call_mul_off(eb, pb, fn_mul, t_o, E, H)
+    end
+    em_ret(eb, pb)
+    return entry
+end
+
+# `ge_add_niels_r(r14 = ptr to 120B affine Niels (YpX, YmX, T2d), r15 = neg_flag (0 or 1))`:
+# Adds +/- Q_niels to `pt_R` (`[rbp+640]`) in-place using ONLY 7 multiplications!
+func emit_ge_add_niels_r(eb: Buffer, pb: Buffer, fn_mul: Int, fn_add: Int, fn_sub: Int) -> Int
+    var entry: Int = load_int(pb, 0)
+    # Save q_ptr (r14) and neg_flag (r15) to [rbp + 608] and [rbp + 616] because fn_mul clobbers r14/r15!
+    em_mov_mr(eb, pb, 5, 608, 14)
+    em_mov_mr(eb, pb, 5, 616, 15)
+    var x_o: Int = 640
+    var y_o: Int = 680
+    var z_o: Int = 720
+    var t_o: Int = 760
+    var sA: Int = 1760
+    var sB: Int = 1800
+    var sC: Int = 1840
+    var sD: Int = 1880
+    var sE: Int = 1920
+    var sF: Int = 1960
+    var sG: Int = 2000
+    var sH: Int = 2040
+    em_call_sub_off(eb, pb, fn_sub, sE, y_o, x_o)
+    em_call_add_off(eb, pb, fn_add, sF, y_o, x_o)
+    em_mov_rm(eb, pb, 0, 5, 616)
+    em_cmp_ri(eb, pb, 0, 0)
+    var j_neg: Int = em_jcc_patch(eb, pb, 5)
+    # Positive branch:
+    em_lea(eb, pb, 7, 5, sA)
+    em_lea(eb, pb, 6, 5, sE)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_add_ri(eb, pb, 3, 40)
+    em_call_rel(eb, pb, fn_mul)
+    em_lea(eb, pb, 7, 5, sB)
+    em_lea(eb, pb, 6, 5, sF)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_call_rel(eb, pb, fn_mul)
+    em_lea(eb, pb, 7, 5, sC)
+    em_lea(eb, pb, 6, 5, t_o)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_add_ri(eb, pb, 3, 80)
+    em_call_rel(eb, pb, fn_mul)
+    em_call_add_off(eb, pb, fn_add, sD, z_o, z_o)
+    em_call_sub_off(eb, pb, fn_sub, sF, sD, sC)
+    em_call_add_off(eb, pb, fn_add, sG, sD, sC)
+    var j_done: Int = em_jmp_patch(eb, pb)
+
+    # Negative branch:
+    patch_rel32(eb, j_neg, load_int(pb, 0))
+    em_lea(eb, pb, 7, 5, sA)
+    em_lea(eb, pb, 6, 5, sE)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_call_rel(eb, pb, fn_mul)
+    em_lea(eb, pb, 7, 5, sB)
+    em_lea(eb, pb, 6, 5, sF)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_add_ri(eb, pb, 3, 40)
+    em_call_rel(eb, pb, fn_mul)
+    em_lea(eb, pb, 7, 5, sC)
+    em_lea(eb, pb, 6, 5, t_o)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_add_ri(eb, pb, 3, 80)
+    em_call_rel(eb, pb, fn_mul)
+    em_call_add_off(eb, pb, fn_add, sD, z_o, z_o)
+    em_call_add_off(eb, pb, fn_add, sF, sD, sC)
+    em_call_sub_off(eb, pb, fn_sub, sG, sD, sC)
+
+    patch_rel32(eb, j_done, load_int(pb, 0))
+    em_call_sub_off(eb, pb, fn_sub, sE, sB, sA)
+    em_call_add_off(eb, pb, fn_add, sH, sB, sA)
+    em_call_mul_off(eb, pb, fn_mul, x_o, sE, sF)
+    em_call_mul_off(eb, pb, fn_mul, y_o, sG, sH)
+    em_call_mul_off(eb, pb, fn_mul, z_o, sF, sG)
+    em_call_mul_off(eb, pb, fn_mul, t_o, sE, sH)
+    em_ret(eb, pb)
+    return entry
+end
+
+# `ge_add_cached_r(r14 = ptr to 160B cached point (YpX, YmX, Z2, T2d), r15 = neg_flag (0 or 1))`:
+# Adds +/- Q_cached to `pt_R` (`[rbp+640]`) in-place (8M)!
+func emit_ge_add_cached_r(eb: Buffer, pb: Buffer, fn_mul: Int, fn_add: Int, fn_sub: Int) -> Int
+    var entry: Int = load_int(pb, 0)
+    em_mov_mr(eb, pb, 5, 608, 14)
+    em_mov_mr(eb, pb, 5, 616, 15)
+    var x_o: Int = 640
+    var y_o: Int = 680
+    var z_o: Int = 720
+    var t_o: Int = 760
+    var sA: Int = 1760
+    var sB: Int = 1800
+    var sC: Int = 1840
+    var sD: Int = 1880
+    var sE: Int = 1920
+    var sF: Int = 1960
+    var sG: Int = 2000
+    var sH: Int = 2040
+    em_call_sub_off(eb, pb, fn_sub, sE, y_o, x_o)
+    em_call_add_off(eb, pb, fn_add, sF, y_o, x_o)
+    # D = Z1 * Z2
+    em_lea(eb, pb, 7, 5, sD)
+    em_lea(eb, pb, 6, 5, z_o)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_add_ri(eb, pb, 3, 80)
+    em_call_rel(eb, pb, fn_mul)
+    # C = T1 * T2d
+    em_lea(eb, pb, 7, 5, sC)
+    em_lea(eb, pb, 6, 5, t_o)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_add_ri(eb, pb, 3, 120)
+    em_call_rel(eb, pb, fn_mul)
+
+    em_mov_rm(eb, pb, 0, 5, 616)
+    em_cmp_ri(eb, pb, 0, 0)
+    var j_neg: Int = em_jcc_patch(eb, pb, 5)
+    # Positive:
+    em_lea(eb, pb, 7, 5, sA)
+    em_lea(eb, pb, 6, 5, sE)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_add_ri(eb, pb, 3, 40)
+    em_call_rel(eb, pb, fn_mul)
+    em_lea(eb, pb, 7, 5, sB)
+    em_lea(eb, pb, 6, 5, sF)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_call_rel(eb, pb, fn_mul)
+    em_call_sub_off(eb, pb, fn_sub, sF, sD, sC)
+    em_call_add_off(eb, pb, fn_add, sG, sD, sC)
+    var j_done: Int = em_jmp_patch(eb, pb)
+
+    # Negative:
+    patch_rel32(eb, j_neg, load_int(pb, 0))
+    em_lea(eb, pb, 7, 5, sA)
+    em_lea(eb, pb, 6, 5, sE)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_call_rel(eb, pb, fn_mul)
+    em_lea(eb, pb, 7, 5, sB)
+    em_lea(eb, pb, 6, 5, sF)
+    em_mov_rm(eb, pb, 3, 5, 608)
+    em_add_ri(eb, pb, 3, 40)
+    em_call_rel(eb, pb, fn_mul)
+    em_call_add_off(eb, pb, fn_add, sF, sD, sC)
+    em_call_sub_off(eb, pb, fn_sub, sG, sD, sC)
+
+    patch_rel32(eb, j_done, load_int(pb, 0))
+    em_call_sub_off(eb, pb, fn_sub, sE, sB, sA)
+    em_call_add_off(eb, pb, fn_add, sH, sB, sA)
+    em_call_mul_off(eb, pb, fn_mul, x_o, sE, sF)
+    em_call_mul_off(eb, pb, fn_mul, y_o, sG, sH)
+    em_call_mul_off(eb, pb, fn_mul, z_o, sF, sG)
+    em_call_mul_off(eb, pb, fn_mul, t_o, sE, sH)
+    em_ret(eb, pb)
+    return entry
+end
+
+# Helper: emit `to_cached(dst_off, src_off)` where `consts_ptr` is at `[rbp + 584]` and `d2` is at `consts + 40`
+func em_to_cached(eb: Buffer, pb: Buffer, fn_mul: Int, fn_add: Int, fn_sub: Int, dst_o: Int, src_o: Int) -> Unit
+    em_call_add_off(eb, pb, fn_add, dst_o + 0, src_o + 40, src_o + 0)
+    em_call_sub_off(eb, pb, fn_sub, dst_o + 40, src_o + 40, src_o + 0)
+    em_call_add_off(eb, pb, fn_add, dst_o + 80, src_o + 80, src_o + 80)
+    em_lea(eb, pb, 7, 5, dst_o + 120)
+    em_lea(eb, pb, 6, 5, src_o + 120)
+    em_mov_rm(eb, pb, 3, 5, 584)
+    em_add_ri(eb, pb, 3, 40)
+    em_call_rel(eb, pb, fn_mul)
+end
+
+# Helper: set fe51 at `[rbp + off]` to small constant `v` (0 or 1)
+func em_fe_set_small(eb: Buffer, pb: Buffer, off: Int, v: Int) -> Unit
+    em_mov_ri64(eb, pb, 0, v)
+    em_mov_mr(eb, pb, 5, off + 0, 0)
+    em_xor_rr(eb, pb, 0, 0)
+    em_mov_mr(eb, pb, 5, off + 8, 0)
+    em_mov_mr(eb, pb, 5, off + 16, 0)
+    em_mov_mr(eb, pb, 5, off + 24, 0)
+    em_mov_mr(eb, pb, 5, off + 32, 0)
+end
+
+# =============================================================================
+# 3. Full Top-Level W^X x86-64 Entry: `jit_ed25519_verify_core(ctx_ptr)`
+#    Runs: unpack A -> build tbl_A[0..3] -> joint wNAF(5,4) -> fe_inv(Z) -> canonical (rx, ry)!
+#    Returns 1 in rax if valid point A and (rx, ry) written to [rbp+640..719], else 0!
+# =============================================================================
+func build_ed25519_jit_page() -> Int
+    var eb: Buffer = buffer_new(16384)
+    var pb: Buffer = buffer_new(8)
+    store_int(pb, 0, 0)
+
+    # Jump over helper subroutines to main entry!
+    var j_main: Int = em_jmp_patch(eb, pb)
+
+    var fn_mul: Int = emit_fe_mul(eb, pb)
+    var fn_sq: Int = emit_fe_sq(eb, pb)
+    var fn_add: Int = emit_fe_add(eb, pb)
+    var fn_sub: Int = emit_fe_sub(eb, pb)
+    var fn_copy: Int = emit_fe_copy(eb, pb)
+    var fn_reduce: Int = emit_fe_reduce(eb, pb)
+    var fn_pow250: Int = emit_pow250_sub1(eb, pb, fn_mul, fn_sq)
+    var fn_dbl_t: Int = emit_ge_double_pt(eb, pb, fn_mul, fn_sq, fn_add, fn_sub, 640, true)
+    var fn_dbl_nt: Int = emit_ge_double_pt(eb, pb, fn_mul, fn_sq, fn_add, fn_sub, 640, false)
+    var fn_add_niels: Int = emit_ge_add_niels_r(eb, pb, fn_mul, fn_add, fn_sub)
+    var fn_add_cached: Int = emit_ge_add_cached_r(eb, pb, fn_mul, fn_add, fn_sub)
+
+    # ---- Main C ABI Entry (ctx_ptr in rcx on Win64, rdi on SysV) ----
+    var main_off: Int = load_int(pb, 0)
+    patch_rel32(eb, j_main, main_off)
+
+    # Save callee-saved GPRs (7 pushes -> rsp aligned 16B after call's 8B retaddr!)
+    em_push(eb, pb, 3)
+    em_push(eb, pb, 5)
+    em_push(eb, pb, 6)
+    em_push(eb, pb, 7)
+    em_push(eb, pb, 12)
+    em_push(eb, pb, 13)
+    em_push(eb, pb, 14)
+    em_push(eb, pb, 15)
+    # 8 pushes + 8B return address = 72B -> subtract 56 so rsp % 16 == 0!
+    em_sub_ri(eb, pb, 4, 56)
+
+    if host_target() == 1 then
+        em_mov_rr(eb, pb, 5, 1)
+    else
+        em_mov_rr(eb, pb, 5, 7)
+    end
+    # r12 = MASK51 = (1 << 51) - 1 = 2251799813685247
+    em_mov_ri64(eb, pb, 12, 2251799813685247)
+
+    # ---- Step A: Decompress public key A from y at [rbp + 840] and sign_bit at [rbp + 600] ----
+    # Scratch slots: s0=1760..s4=1920 used by pow250; use s5=1960 (u), s6=2000 (v), s7=2040 (v3), s8=2080 (x), s9=2120 (check), s10=2160 (one)
+    var s0: Int = 1760
+    var s1: Int = 1800
+    var s2: Int = 1840
+    var s5: Int = 1960
+    var s6: Int = 2000
+    var s7: Int = 2040
+    var s8: Int = 2080
+    var s9: Int = 2120
+    var s10: Int = 2160
+
+    em_fe_set_small(eb, pb, s10, 1)
+    # s5 = y^2
+    em_sq_n(eb, pb, fn_sq, s5, 840, 1)
+    # s6 = d * y^2 + 1  (d is at consts_ptr + 0)
+    em_lea(eb, pb, 7, 5, s6)
+    em_lea(eb, pb, 6, 5, s5)
+    em_mov_rm(eb, pb, 3, 5, 584)
+    em_call_rel(eb, pb, fn_mul)
+    em_call_add_off(eb, pb, fn_add, s6, s6, s10)
+    # s5 = u = y^2 - 1 (reduce canonically so s5 < p before subtracting s5!)
+    em_call_sub_off(eb, pb, fn_sub, s5, s5, s10)
+    em_lea(eb, pb, 7, 5, s5)
+    em_call_rel(eb, pb, fn_reduce)
+
+    # s7 = v3 = v^3
+    em_sq_n(eb, pb, fn_sq, s7, s6, 1)
+    em_call_mul_off(eb, pb, fn_mul, s7, s7, s6)
+    # s0 = uv7 = u * v3^2 * v
+    em_sq_n(eb, pb, fn_sq, s0, s7, 1)
+    em_call_mul_off(eb, pb, fn_mul, s0, s0, s6)
+    em_call_mul_off(eb, pb, fn_mul, s0, s0, s5)
+
+    # Compute uv7^((p-5)/8) = uv7^(2^252 - 3):
+    #   pow250 -> s2 = uv7^(2^250 - 1)
+    #   sq 2 -> s2 = uv7^(2^252 - 4)
+    #   * s0 -> s2 = uv7^(2^252 - 3)
+    em_call_rel(eb, pb, fn_pow250)
+    em_sq_n(eb, pb, fn_sq, s2, s2, 2)
+    em_call_mul_off(eb, pb, fn_mul, s2, s2, s0)
+
+    # x = u * v3 * s2  (stored in s8)
+    em_call_mul_off(eb, pb, fn_mul, s8, s5, s7)
+    em_call_mul_off(eb, pb, fn_mul, s8, s8, s2)
+
+    # Check v * x^2 == u  (s9 = v * x^2)
+    em_sq_n(eb, pb, fn_sq, s9, s8, 1)
+    em_call_mul_off(eb, pb, fn_mul, s9, s9, s6)
+    # s0 = v*x^2 - u; reduce -> rax == 0 means OK!
+    em_call_sub_off(eb, pb, fn_sub, s0, s9, s5)
+    em_lea(eb, pb, 7, 5, s0)
+    em_call_rel(eb, pb, fn_reduce)
+    em_cmp_ri(eb, pb, 0, 0)
+    var j_x_ok1: Int = em_jcc_patch(eb, pb, 4)
+
+    # Else check v*x^2 + u == 0 -> x = x * I (I is at consts_ptr + 80)
+    em_call_add_off(eb, pb, fn_add, s0, s9, s5)
+    em_lea(eb, pb, 7, 5, s0)
+    em_call_rel(eb, pb, fn_reduce)
+    em_cmp_ri(eb, pb, 0, 0)
+    var j_fail_a: Int = em_jcc_patch(eb, pb, 5)
+    em_lea(eb, pb, 7, 5, s8)
+    em_lea(eb, pb, 6, 5, s8)
+    em_mov_rm(eb, pb, 3, 5, 584)
+    em_add_ri(eb, pb, 3, 80)
+    em_call_rel(eb, pb, fn_mul)
+
+    patch_rel32(eb, j_x_ok1, load_int(pb, 0))
+    # Reduce x canonically (rax = OR(limbs))
+    em_lea(eb, pb, 7, 5, s8)
+    em_call_rel(eb, pb, fn_reduce)
+    # Check -0 rejection: if x == 0 and sign_bit != 0 -> fail!
+    em_cmp_ri(eb, pb, 0, 0)
+    var j_x_nz: Int = em_jcc_patch(eb, pb, 5)
+    em_mov_rm(eb, pb, 1, 5, 600)
+    em_cmp_ri(eb, pb, 1, 0)
+    var j_fail_neg0: Int = em_jcc_patch(eb, pb, 5)
+    var j_sign_done: Int = em_jmp_patch(eb, pb)
+
+    patch_rel32(eb, j_x_nz, load_int(pb, 0))
+    # Compare (x[0] & 1) vs sign_bit at [rbp + 600]:
+    # Note: we want -A = (-X, Y, 1, -X*Y)!
+    # If (x[0] & 1) == sign_bit -> x is A.X -> we want -x for (-A).X!
+    # If (x[0] & 1) != sign_bit -> -x is A.X -> x is ALREADY (-A).X!!
+    em_mov_rm(eb, pb, 0, 5, s8)
+    em_mov_ri64(eb, pb, 1, 1)
+    em_and_rr(eb, pb, 0, 1)
+    em_mov_rm(eb, pb, 1, 5, 600)
+    em_xor_rr(eb, pb, 0, 1)
+    em_cmp_ri(eb, pb, 0, 0)
+    var j_keep_x: Int = em_jcc_patch(eb, pb, 5)
+    # Negate s8: s8 = 0 - s8 (via fe_sub(s8, zero, s8))
+    em_fe_set_small(eb, pb, s0, 0)
+    em_call_sub_off(eb, pb, fn_sub, s8, s0, s8)
+
+    patch_rel32(eb, j_keep_x, load_int(pb, 0))
+    patch_rel32(eb, j_sign_done, load_int(pb, 0))
+
+    # Build pt_A = -A at [rbp + 800]: X=s8, Y=[840], Z=1, T=X*Y
+    em_lea(eb, pb, 7, 5, 800)
+    em_lea(eb, pb, 6, 5, s8)
+    em_call_rel(eb, pb, fn_copy)
+    em_fe_set_small(eb, pb, 880, 1)
+    em_call_mul_off(eb, pb, fn_mul, 920, 800, 840)
+
+    # ---- Step B: Precompute tbl_A[0..3] = {1(-A), 3(-A), 5(-A), 7(-A)} at [rbp + 1120..1759] ----
+    # Copy pt_A -> pt_R (640), store tbl_A[0] (1120)
+    em_to_cached(eb, pb, fn_mul, fn_add, fn_sub, 1120, 800)
+    # Compute 2(-A) by doubling pt_A inside pt_R (640):
+    var cp_i: Int = 0
+    while cp_i < 4 do
+        em_lea(eb, pb, 7, 5, 640 + cp_i * 40)
+        em_lea(eb, pb, 6, 5, 800 + cp_i * 40)
+        em_call_rel(eb, pb, fn_copy)
+        cp_i = cp_i + 1
+    end
+    em_call_rel(eb, pb, fn_dbl_t)
+    # Store cached 2(-A) into pt_A2 slot [rbp + 960]
+    em_to_cached(eb, pb, fn_mul, fn_add, fn_sub, 960, 640)
+    # Restore pt_R = 1(-A) from pt_A (800), then add 2(-A) three times -> 3(-A), 5(-A), 7(-A)!
+    cp_i = 0
+    while cp_i < 4 do
+        em_lea(eb, pb, 7, 5, 640 + cp_i * 40)
+        em_lea(eb, pb, 6, 5, 800 + cp_i * 40)
+        em_call_rel(eb, pb, fn_copy)
+        cp_i = cp_i + 1
+    end
+    # 3(-A) -> tbl_A[1] (1280)
+    em_lea(eb, pb, 14, 5, 960)
+    em_xor_rr(eb, pb, 15, 15)
+    em_call_rel(eb, pb, fn_add_cached)
+    em_to_cached(eb, pb, fn_mul, fn_add, fn_sub, 1280, 640)
+    # 5(-A) -> tbl_A[2] (1440)
+    em_lea(eb, pb, 14, 5, 960)
+    em_xor_rr(eb, pb, 15, 15)
+    em_call_rel(eb, pb, fn_add_cached)
+    em_to_cached(eb, pb, fn_mul, fn_add, fn_sub, 1440, 640)
+    # 7(-A) -> tbl_A[3] (1600)
+    em_lea(eb, pb, 14, 5, 960)
+    em_xor_rr(eb, pb, 15, 15)
+    em_call_rel(eb, pb, fn_add_cached)
+    em_to_cached(eb, pb, fn_mul, fn_add, fn_sub, 1600, 640)
+
+    # ---- Step C: Joint wNAF(5, 4) Loop: pt_R = [S]B + [k](-A) ----
+    # Initialize pt_R = identity (0, 1, 1, 0)
+    em_fe_set_small(eb, pb, 640, 0)
+    em_fe_set_small(eb, pb, 680, 1)
+    em_fe_set_small(eb, pb, 720, 1)
+    em_fe_set_small(eb, pb, 760, 0)
+
+    # Loop counter i stored in `[rsp + 0]` (255 down to 0); `started` flag in `[rsp + 8]` (0/1)
+    em_mov_ri64(eb, pb, 0, 255)
+    em_mov_mr(eb, pb, 4, 0, 0)
+    em_xor_rr(eb, pb, 0, 0)
+    em_mov_mr(eb, pb, 4, 8, 0)
+
+    var loop_top: Int = load_int(pb, 0)
+    # Load i into r13, sd = s_naf[i] into [rsp+16], kd = k_naf[i] into [rsp+24]
+    em_mov_rm(eb, pb, 13, 4, 0)
+    em_movsx_r_base_idx(eb, pb, 0, 5, 13, 64)
+    em_mov_mr(eb, pb, 4, 16, 0)
+    em_movsx_r_base_idx(eb, pb, 1, 5, 13, 320)
+    em_mov_mr(eb, pb, 4, 24, 1)
+
+    # Check if started == 0: if sd == 0 && kd == 0, skip this bit!
+    em_mov_rm(eb, pb, 2, 4, 8)
+    em_cmp_ri(eb, pb, 2, 0)
+    var j_is_started: Int = em_jcc_patch(eb, pb, 5)
+    em_mov_rr(eb, pb, 2, 0)
+    em_or_rr(eb, pb, 2, 1)
+    em_cmp_ri(eb, pb, 2, 0)
+    var j_skip_bit: Int = em_jcc_patch(eb, pb, 4)
+    # Mark started = 1 and skip doubling on first active bit!
+    em_mov_ri64(eb, pb, 2, 1)
+    em_mov_mr(eb, pb, 4, 8, 2)
+    var j_after_dbl: Int = em_jmp_patch(eb, pb)
+
+    # Already started -> double pt_R (use fast no-T dbl if sd==0 && kd==0!)
+    patch_rel32(eb, j_is_started, load_int(pb, 0))
+    em_mov_rr(eb, pb, 2, 0)
+    em_or_rr(eb, pb, 2, 1)
+    em_cmp_ri(eb, pb, 2, 0)
+    var j_need_t: Int = em_jcc_patch(eb, pb, 5)
+    em_call_rel(eb, pb, fn_dbl_nt)
+    var j_next_bit1: Int = em_jmp_patch(eb, pb)
+
+    patch_rel32(eb, j_need_t, load_int(pb, 0))
+    em_call_rel(eb, pb, fn_dbl_t)
+
+    patch_rel32(eb, j_after_dbl, load_int(pb, 0))
+    # If sd != 0 -> add +/- tbl_B[abs(sd) >> 1] (each entry = 120 bytes!)
+    em_mov_rm(eb, pb, 0, 4, 16)
+    em_cmp_ri(eb, pb, 0, 0)
+    var j_no_sd: Int = em_jcc_patch(eb, pb, 4)
+    em_xor_rr(eb, pb, 15, 15)
+    em_cmp_ri(eb, pb, 0, 0)
+    var j_sd_pos: Int = em_jcc_patch(eb, pb, 15)
+    em_neg_r(eb, pb, 0)
+    em_mov_ri64(eb, pb, 15, 1)
+    patch_rel32(eb, j_sd_pos, load_int(pb, 0))
+    em_shr_ri8(eb, pb, 0, 1)
+    em_imul_rri8(eb, pb, 0, 0, 120)
+    em_mov_rm(eb, pb, 14, 5, 576)
+    em_add_rr(eb, pb, 14, 0)
+    em_call_rel(eb, pb, fn_add_niels)
+
+    patch_rel32(eb, j_no_sd, load_int(pb, 0))
+    # If kd != 0 -> add +/- tbl_A[abs(kd) >> 1] (at [rbp + 1120], each entry = 160 bytes!)
+    em_mov_rm(eb, pb, 0, 4, 24)
+    em_cmp_ri(eb, pb, 0, 0)
+    var j_no_kd: Int = em_jcc_patch(eb, pb, 4)
+    em_xor_rr(eb, pb, 15, 15)
+    em_cmp_ri(eb, pb, 0, 0)
+    var j_kd_pos: Int = em_jcc_patch(eb, pb, 15)
+    em_neg_r(eb, pb, 0)
+    em_mov_ri64(eb, pb, 15, 1)
+    patch_rel32(eb, j_kd_pos, load_int(pb, 0))
+    em_shr_ri8(eb, pb, 0, 1)
+    # idx * 160 = (idx * 5) << 5
+    em_imul_rri8(eb, pb, 0, 0, 5)
+    em_shl_ri8(eb, pb, 0, 5)
+    em_lea(eb, pb, 14, 5, 1120)
+    em_add_rr(eb, pb, 14, 0)
+    em_call_rel(eb, pb, fn_add_cached)
+
+    patch_rel32(eb, j_no_kd, load_int(pb, 0))
+    patch_rel32(eb, j_skip_bit, load_int(pb, 0))
+    patch_rel32(eb, j_next_bit1, load_int(pb, 0))
+    em_mov_rm(eb, pb, 0, 4, 0)
+    em_sub_ri(eb, pb, 0, 1)
+    em_mov_mr(eb, pb, 4, 0, 0)
+    em_cmp_ri(eb, pb, 0, 0)
+    em_jcc_rel(eb, pb, 13, loop_top)
+
+    # ---- Step D: Affine projection `rx = X / Z`, `ry = Y / Z` + canonical `fe_reduce` ----
+    # Copy pt_R.Z (720) -> s0 (1760); pow250 -> s1=z^11, s2=z^(2^250 - 1)
+    # inv = z^(p-2) = z^(2^255 - 21) = (z^(2^250 - 1))^(2^5) * z^11
+    em_lea(eb, pb, 7, 5, s0)
+    em_lea(eb, pb, 6, 5, 720)
+    em_call_rel(eb, pb, fn_copy)
+    em_call_rel(eb, pb, fn_pow250)
+    em_sq_n(eb, pb, fn_sq, s2, s2, 5)
+    em_call_mul_off(eb, pb, fn_mul, s2, s2, s1)
+    # pt_R.X = pt_R.X * inv, pt_R.Y = pt_R.Y * inv
+    em_call_mul_off(eb, pb, fn_mul, 640, 640, s2)
+    em_call_mul_off(eb, pb, fn_mul, 680, 680, s2)
+    em_lea(eb, pb, 7, 5, 640)
+    em_call_rel(eb, pb, fn_reduce)
+    em_lea(eb, pb, 7, 5, 680)
+    em_call_rel(eb, pb, fn_reduce)
+
+    # Return 1 (success!)
+    em_mov_ri64(eb, pb, 0, 1)
+    var j_epilogue: Int = em_jmp_patch(eb, pb)
+
+    # Failure path (invalid public key A)
+    patch_rel32(eb, j_fail_a, load_int(pb, 0))
+    patch_rel32(eb, j_fail_neg0, load_int(pb, 0))
+    em_xor_rr(eb, pb, 0, 0)
+
+    patch_rel32(eb, j_epilogue, load_int(pb, 0))
+    em_add_ri(eb, pb, 4, 56)
+    em_pop(eb, pb, 15)
+    em_pop(eb, pb, 14)
+    em_pop(eb, pb, 13)
+    em_pop(eb, pb, 12)
+    em_pop(eb, pb, 7)
+    em_pop(eb, pb, 6)
+    em_pop(eb, pb, 5)
+    em_pop(eb, pb, 3)
+    em_ret(eb, pb)
+
+    var code_len: Int = load_int(pb, 0)
+    var page_sz: Int = ((code_len + 4095) / 4096) * 4096
+    var rx_ptr: Int = 0
+    if host_target() == 1 then
+        var k32: Int = c_open("kernel32.dll")
+        if k32 == 0 then
+            return 0
+        end
+        rx_ptr = w32_valloc_e(k32, 0, page_sz, 12288, 4)
+        if rx_ptr == 0 then
+            c_close(k32)
+            return 0
+        end
+        var _cp: Int = fm.os_copy_buf_to_raw(rx_ptr, eb, 0, code_len)
+        var old_p: Buffer = buffer_new(8)
+        var ok_p: Int = w32_vprot_e(k32, rx_ptr, page_sz, 32, c_buffer_address(old_p))
+        c_close(k32)
+        if ok_p == 0 then
+            return 0
+        end
+    else
+        if host_target() == 2 then
+            var libc: Int = c_open("libc.so.6")
+            if libc == 0 then
+                return 0
+            end
+            rx_ptr = posix_mmap_e(libc, 0, page_sz, 3, 34, -1, 0)
+            if rx_ptr == 0 or rx_ptr == -1 then
+                c_close(libc)
+                return 0
+            end
+            var _cp2: Int = fm.os_copy_buf_to_raw(rx_ptr, eb, 0, code_len)
+            var _mp: Int = posix_mprot_e(libc, rx_ptr, page_sz, 5)
+            c_close(libc)
+        else
+            return 0
+        end
+    end
+    return rx_ptr
+end
+
+# ---- Persistent Precomputed Constants & Affine Niels Table [1B, 3B, ..., 15B] ----
+func put5(b: Buffer, off: Int, l0: Int, l1: Int, l2: Int, l3: Int, l4: Int) -> Unit
+    store_int(b, off + 0, l0)
+    store_int(b, off + 8, l1)
+    store_int(b, off + 16, l2)
+    store_int(b, off + 24, l3)
+    store_int(b, off + 32, l4)
+end
+
+func build_ed25519_tables_os() -> Int
+    # Persistent 4096B OS page holding:
+    #   [0..119]    consts: d(40B), d2(40B), I(40B)
+    #   [128..1087] tbl_B[0..7]: 8 * 120B affine Niels (YpX, YmX, T2d)
+    #   [1200]      rx_fn_ptr
+    #   [1208]      init_done
+    var os_p: Int = fm.os_alloc_pages(4096)
+    if os_p == 0 then
+        return 0
+    end
+    var b: Buffer = buffer_new(1296)
+    # 16-byte Jin Buffer header at [0..15] so `raw_buffer_view(os_p)` works with 0 copies!
+    store_int(b, 0, 1280)
+    store_int(b, 8, 1280)
+    # Data starts at +16 (raw addr = os_p + 16):
+    #   [16..135]    consts: d(40B), d2(40B), I(40B)
+    #   [144..1103]  tbl_B[0..7]: 8 * 120B affine Niels (YpX, YmX, T2d)
+    #   [1216]       rx_fn_ptr
+    #   [1224]       init_done
+    put5(b, 16 + 0, 929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575)
+    put5(b, 16 + 40, 1859910466990425, 932731440258426, 1072319116312658, 1815898335770999, 633789495995903)
+    put5(b, 16 + 80, 1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133)
+    # B[1]
+    put5(b, 16 + 128 + 0, 1288382639258501, 245678601348599, 269427782077623, 1462984067271730, 137412439391563)
+    put5(b, 16 + 128 + 40, 62697248952638, 204681361388450, 631292143396476, 338455783676468, 1213667448819585)
+    put5(b, 16 + 128 + 80, 301289933810280, 1259582250014073, 1422107436869536, 796239922652654, 1953934009299142)
+    # B[3]
+    put5(b, 16 + 248 + 0, 1601611775252272, 1720807796594148, 1132070835939856, 1260455018889551, 2147779492816911)
+    put5(b, 16 + 248 + 40, 316559037616741, 2177824224946892, 1459442586438991, 1461528397712656, 751590696113597)
+    put5(b, 16 + 248 + 80, 1850748884277385, 1200145853858453, 1068094770532492, 672251375690438, 1586055907191707)
+    # B[5]
+    put5(b, 16 + 368 + 0, 769950342298419, 132954430919746, 844085933195555, 974092374476333, 726076285546016)
+    put5(b, 16 + 368 + 40, 425251763115706, 608463272472562, 442562545713235, 837766094556764, 374555092627893)
+    put5(b, 16 + 368 + 80, 1086255230780037, 274979815921559, 1960002765731872, 929474102396301, 1190409889297339)
+    # B[7]
+    put5(b, 16 + 488 + 0, 665000864555967, 2065379846933859, 370231110385876, 350988370788628, 1233371373142985)
+    put5(b, 16 + 488 + 40, 2019367628972465, 676711900706637, 110710997811333, 1108646842542025, 517791959672113)
+    put5(b, 16 + 488 + 80, 965130719900578, 247011430587952, 526356006571389, 91986625355052, 2157223321444601)
+    # B[9]
+    put5(b, 16 + 608 + 0, 1802695059465007, 1664899123557221, 593559490740857, 2160434469266659, 927570450755031)
+    put5(b, 16 + 608 + 40, 1725674970513508, 1933645953859181, 1542344539275782, 1767788773573747, 1297447965928905)
+    put5(b, 16 + 608 + 80, 1381809363726107, 1430341051343062, 2061843536018959, 1551778050872521, 2036394857967624)
+    # B[11]
+    put5(b, 16 + 728 + 0, 1970894096313054, 528066325833207, 1619374932191227, 2207306624415883, 1169170329061080)
+    put5(b, 16 + 728 + 40, 2070390218572616, 1458919061857835, 624171843017421, 1055332792707765, 433987520732508)
+    put5(b, 16 + 728 + 80, 893653801273833, 1168026499324677, 1242553501121234, 1306366254304474, 1086752658510815)
+    # B[13]
+    put5(b, 16 + 848 + 0, 213454002618221, 939771523987438, 1159882208056014, 317388369627517, 621213314200687)
+    put5(b, 16 + 848 + 40, 1971678598905747, 338026507889165, 762398079972271, 655096486107477, 42299032696322)
+    put5(b, 16 + 848 + 80, 177130678690680, 1754759263300204, 1864311296286618, 1180675631479880, 1292726903152791)
+    # B[15]
+    put5(b, 16 + 968 + 0, 1913163449625248, 460779200291993, 2193883288642314, 1008900146920800, 1721983679009502)
+    put5(b, 16 + 968 + 40, 1070401523076875, 1272492007800961, 1910153608563310, 2075579521696771, 1191169788841221)
+    put5(b, 16 + 968 + 80, 692896803108118, 500174642072499, 2068223309439677, 1162190621851337, 1426986007309901)
+
+    var rx_fn: Int = build_ed25519_jit_page()
+    store_int(b, 16 + 1200, rx_fn)
+    store_int(b, 16 + 1208, 1)
+    var _cp: Int = fm.os_copy_buf_to_raw(os_p, b, 0, 1296)
+    return os_p
+end
+
+export func ed25519_jit_init() -> Int
+    var p: Int = raw_global(11, 0, 0)
+    if p != 0 then
+        return p
+    end
+    var np: Int = build_ed25519_tables_os()
+    if np == 0 then
+        return 0
+    end
+    var _o: Int = raw_global(11, np, 1)
+    return np
+end
+
+# ---- Scalar & Encoding Helpers (Pure-Jin, 0 B Arena Drift via `region func`) ----
+
+func scalar_is_canonical_l(b: Buffer, off: Int) -> Bool
+    # Group order L (little-endian 32 bytes):
+    # 0xed,0xd3,0xf5,0x5c,0x1a,0x63,0x12,0x58, 0xd6,0x9c,0xf7,0xa2,0xde,0xf9,0xde,0x14,
+    # 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x10
+    var b31: Int = to_int(buffer_get(b, off + 31))
+    if b31 < 16 then
+        return true
+    end
+    if b31 > 16 then
+        return false
+    end
+    var i: Int = 30
+    while i >= 16 do
+        if to_int(buffer_get(b, off + i)) != 0 then
+            return false
+        end
+        i = i - 1
+    end
+    # Compare bytes 15..0 against L[15..0]
+    var llo: Int = 1495763699550682326
+    # Actually compare directly via two little-endian u64s:
+    # L_w1 (bytes 8..15) = 0x14def9dea2f79cd6, L_w0 (bytes 0..7) = 0x5812631a5cf5d3ed
+    var w1: Int = load_int(b, off + 8)
+    var w0: Int = load_int(b, off + 0)
+    # Unsigned compare using high/low 32-bit halves to stay strictly >= 0!
+    var w1h: Int = bit_and(bit_shr(w1, 32), 4294967295)
+    var l1h: Int = 350157278
+    if w1h < l1h then
+        return true
+    end
+    if w1h > l1h then
+        return false
+    end
+    var w1l: Int = bit_and(w1, 4294967295)
+    var l1l: Int = 2734136534
+    if w1l < l1l then
+        return true
+    end
+    if w1l > l1l then
+        return false
+    end
+    var w0h: Int = bit_and(bit_shr(w0, 32), 4294967295)
+    var l0h: Int = 1477599994
+    if w0h < l0h then
+        return true
+    end
+    if w0h > l0h then
+        return false
+    end
+    var w0l: Int = bit_and(w0, 4294967295)
+    var l0l: Int = 1559614445
+    return w0l < l0l
+end
+
+# Strict canonical y < 2^255 - 19 check on 32B public key
+func pub_y_is_canonical(b: Buffer, off: Int) -> Bool
+    var w3: Int = bit_and(load_int(b, off + 24), 9223372036854775807)
+    if w3 != 9223372036854775807 then
+        return true
+    end
+    if load_int(b, off + 16) != -1 or load_int(b, off + 8) != -1 then
+        return true
+    end
+    var w0: Int = load_int(b, off + 0)
+    # p_w0 = 0xFFFFFFFFFFFFFFED = -19; non-canonical iff unsigned w0 >= 0xFFFFFFFFFFFFFFED (signed w0 >= -19 and w0 < 0)
+    if w0 < 0 and w0 >= -19 then
+        return false
+    end
+    return true
+end
+
+# Unpack 32B little-endian y (clearing top bit 255) into 5x51-bit limbs at `dst[doff..+40]`
+func unpack_y_to_fe51(src: Buffer, soff: Int, dst: Buffer, doff: Int) -> Int
+    var w0: Int = load_int(src, soff + 0)
+    var w1: Int = load_int(src, soff + 8)
+    var w2: Int = load_int(src, soff + 16)
+    var w3: Int = load_int(src, soff + 24)
+    var sign_bit: Int = bit_and(bit_shr(w3, 63), 1)
+    var m51: Int = 2251799813685247
+    var h0: Int = bit_and(w0, m51)
+    var h1: Int = bit_and(bit_or(bit_shr(w0, 51), bit_shl(w1, 13)), m51)
+    var h2: Int = bit_and(bit_or(bit_shr(w1, 38), bit_shl(w2, 26)), m51)
+    var h3: Int = bit_and(bit_or(bit_shr(w2, 25), bit_shl(w3, 39)), m51)
+    var h4: Int = bit_and(bit_shr(w3, 12), m51)
+    store_int(dst, doff + 0, h0)
+    store_int(dst, doff + 8, h1)
+    store_int(dst, doff + 16, h2)
+    store_int(dst, doff + 24, h3)
+    store_int(dst, doff + 32, h4)
+    return sign_bit
+end
+
+# Pack canonical 5x51-bit (rx, ry) into 32B little-endian Ed25519 compressed point
+func pack_fe51_to_r32(ctx: Buffer, rx_off: Int, ry_off: Int, out32: Buffer) -> Unit
+    var h0: Int = load_int(ctx, ry_off + 0)
+    var h1: Int = load_int(ctx, ry_off + 8)
+    var h2: Int = load_int(ctx, ry_off + 16)
+    var h3: Int = load_int(ctx, ry_off + 24)
+    var h4: Int = load_int(ctx, ry_off + 32)
+    var x_sign: Int = bit_and(load_int(ctx, rx_off + 0), 1)
+    var w0: Int = bit_or(h0, bit_shl(h1, 51))
+    var w1: Int = bit_or(bit_shr(h1, 13), bit_shl(h2, 38))
+    var w2: Int = bit_or(bit_shr(h2, 26), bit_shl(h3, 25))
+    var w3: Int = bit_or(bit_or(bit_shr(h3, 39), bit_shl(h4, 12)), bit_shl(x_sign, 63))
+    store_int(out32, 0, w0)
+    store_int(out32, 8, w1)
+    store_int(out32, 16, w2)
+    store_int(out32, 24, w3)
+end
+
+# Fast 64-bit word-shift wNAF(w) encoder (0 `buffer_new`, ~4x faster than bit-array loop!)
+func encode_wnaf(s: Buffer, soff: Int, out: Buffer, ooff: Int, w: Int) -> Unit
+    var w0: Int = load_int(s, soff + 0)
+    var w1: Int = load_int(s, soff + 8)
+    var w2: Int = load_int(s, soff + 16)
+    var w3: Int = load_int(s, soff + 24)
+    var width: Int = bit_shl(1, w)
+    var half: Int = bit_shl(1, w - 1)
+    var mask: Int = width - 1
+    var pos: Int = 0
+    var carry: Int = 0
+    while pos < 256 do
+        var q: Int = bit_shr(pos, 6)
+        var b: Int = bit_and(pos, 63)
+        var cur_w: Int = w0
+        var nxt_w: Int = w1
+        if q == 1 then
+            cur_w = w1
+            nxt_w = w2
+        else
+            if q == 2 then
+                cur_w = w2
+                nxt_w = w3
+            else
+                if q == 3 then
+                    cur_w = w3
+                    nxt_w = 0
+                end
+            end
+        end
+        var win: Int = bit_shr(cur_w, b)
+        if b > 64 - w then
+            win = bit_or(win, bit_shl(nxt_w, 64 - b))
+        end
+        var cur: Int = bit_and(win, mask) + carry
+        if bit_and(cur, 1) == 0 then
+            buffer_set(out, ooff + pos, to_byte(0))
+            carry = bit_shr(bit_and(win, 1) + carry, 1)
+            pos = pos + 1
+        else
+            var dig: Int = bit_and(cur, mask)
+            if dig >= half then
+                dig = dig - width
+            end
+            buffer_set(out, ooff + pos, to_byte(bit_and(dig, 255)))
+            # Advance across the w-1 zero slots immediately? Wait: next w-1 positions are guaranteed 0 in wNAF!
+            var new_carry: Int = 0
+            if cur - dig >= width then
+                new_carry = 1
+            end
+            # Actually cur = win_w + old_carry (max (2^w - 1) + 1 = 2^w);
+            # cur - dig is a multiple of 2^w -> carry into bit (pos + w) is (cur - dig) >> w!
+            var c_after_w: Int = bit_shr(cur - dig, w)
+            var z: Int = 1
+            while z < w and pos + z < 256 do
+                buffer_set(out, ooff + pos + z, to_byte(0))
+                z = z + 1
+            end
+            carry = c_after_w
+            pos = pos + w
+        end
+    end
+end
+
+# Algebraic 512-bit mod L reduction (`2^252 == -c`, `2^504 == c^2 mod L`, identical to `ed25519_verify.lyi`)
+func scalar_reduce_64_mod_l_fast(h64: Buffer, out32: Buffer) -> Unit
+    var l16: Buffer = buffer_new(17 * 8)
+    store_int(l16, 0, 54253)
+    store_int(l16, 8, 23797)
+    store_int(l16, 16, 25370)
+    store_int(l16, 24, 22546)
+    store_int(l16, 32, 40150)
+    store_int(l16, 40, 41719)
+    store_int(l16, 48, 63966)
+    store_int(l16, 56, 5342)
+    store_int(l16, 120, 4096)
+
+    var c8: Buffer = buffer_new(8 * 8)
+    store_int(c8, 0, 54253)
+    store_int(c8, 8, 23797)
+    store_int(c8, 16, 25370)
+    store_int(c8, 24, 22546)
+    store_int(c8, 32, 40150)
+    store_int(c8, 40, 41719)
+    store_int(c8, 48, 63966)
+    store_int(c8, 56, 5342)
+
+    var s0: Buffer = buffer_new(17 * 8)
+    var s1: Buffer = buffer_new(17 * 8)
+    var i: Int = 0
+    while i < 16 do
+        var lo: Int = to_int(buffer_get(h64, i * 2)) + bit_shl(to_int(buffer_get(h64, i * 2 + 1)), 8)
+        if i == 15 then
+            store_int(s0, 15 * 8, bit_and(lo, 4095))
+            var hi0: Int = bit_shr(lo, 12)
+            var b32: Int = to_int(buffer_get(h64, 32)) + bit_shl(to_int(buffer_get(h64, 33)), 8)
+            store_int(s1, 0, bit_and(hi0 + bit_shl(b32, 4), 65535))
+        else
+            store_int(s0, i * 8, lo)
+        end
+        i = i + 1
+    end
+    i = 1
+    while i < 16 do
+        var prev: Int = to_int(buffer_get(h64, 32 + (i - 1) * 2 + 1))
+        var cur: Int = to_int(buffer_get(h64, 32 + i * 2)) + bit_shl(to_int(buffer_get(h64, 32 + i * 2 + 1)), 8)
+        var wv: Int = bit_shr(prev, 4) + bit_shl(cur, 4)
+        if i == 15 then
+            store_int(s1, 15 * 8, bit_and(wv, 4095))
+        else
+            store_int(s1, i * 8, bit_and(wv, 65535))
+        end
+        i = i + 1
+    end
+    var s2: Int = to_int(buffer_get(h64, 63))
+
+    # First reduction: t = s0 - s1 * c + s2 * c^2
+    # Wait: compute p1 = s1 * c (24 limbs of 16-bit), split at 2^252 -> q1 * 2^252 + r1,
+    # then t = s0 - r1 + (q1 + s2*c) * c!
+    var p1: Buffer = buffer_new(26 * 8)
+    i = 0
+    while i < 16 do
+        var ai: Int = load_int(s1, i * 8)
+        if ai != 0 then
+            var j: Int = 0
+            while j < 8 do
+                var off: Int = (i + j) * 8
+                store_int(p1, off, load_int(p1, off) + ai * load_int(c8, j * 8))
+                j = j + 1
+            end
+        end
+        i = i + 1
+    end
+    var car: Int = 0
+    i = 0
+    while i < 25 do
+        var sm: Int = load_int(p1, i * 8) + car
+        store_int(p1, i * 8, bit_and(sm, 65535))
+        car = bit_shr(sm, 16)
+        i = i + 1
+    end
+
+    # q1 = p1 >> 252 (10 limbs), plus s2 * c (9 limbs)
+    var q1: Buffer = buffer_new(12 * 8)
+    i = 0
+    while i < 10 do
+        var loq: Int = bit_shr(load_int(p1, (15 + i) * 8), 12)
+        var hiq: Int = 0
+        if 16 + i < 25 then
+            hiq = bit_shl(bit_and(load_int(p1, (16 + i) * 8), 4095), 4)
+        end
+        var qv: Int = loq + hiq
+        if i < 8 and s2 != 0 then
+            qv = qv + s2 * load_int(c8, i * 8)
+        end
+        store_int(q1, i * 8, qv)
+        i = i + 1
+    end
+    car = 0
+    i = 0
+    while i < 11 do
+        var sm2: Int = load_int(q1, i * 8) + car
+        store_int(q1, i * 8, bit_and(sm2, 65535))
+        car = bit_shr(sm2, 16)
+        i = i + 1
+    end
+
+    # p2 = q1 * c (19 limbs), split at 2^252 -> q2 * 2^252 + r2
+    var p2: Buffer = buffer_new(21 * 8)
+    i = 0
+    while i < 11 do
+        var qi: Int = load_int(q1, i * 8)
+        if qi != 0 then
+            var j2: Int = 0
+            while j2 < 8 do
+                var off2: Int = (i + j2) * 8
+                store_int(p2, off2, load_int(p2, off2) + qi * load_int(c8, j2 * 8))
+                j2 = j2 + 1
+            end
+        end
+        i = i + 1
+    end
+    car = 0
+    i = 0
+    while i < 20 do
+        var sm3: Int = load_int(p2, i * 8) + car
+        store_int(p2, i * 8, bit_and(sm3, 65535))
+        car = bit_shr(sm3, 16)
+        i = i + 1
+    end
+
+    var q2: Int = bit_shr(load_int(p2, 15 * 8), 12) + bit_shl(load_int(p2, 16 * 8), 4) + bit_shl(load_int(p2, 17 * 8), 20)
+
+    # res = s0 + 2*L - r1 + r2 - q2 * c  (guaranteed >= 0 and < 4*L!)
+    var res: Buffer = buffer_new(18 * 8)
+    var brw: Int = 0
+    i = 0
+    while i < 17 do
+        var v: Int = load_int(s0, i * 8) + 2 * load_int(l16, i * 8) - brw
+        if i < 15 then
+            v = v - load_int(p1, i * 8) + load_int(p2, i * 8)
+        else
+            if i == 15 then
+                v = v - bit_and(load_int(p1, 15 * 8), 4095) + bit_and(load_int(p2, 15 * 8), 4095)
+            end
+        end
+        if i < 8 then
+            v = v - q2 * load_int(c8, i * 8)
+        end
+        var adj: Int = 0
+        while v < 0 do
+            v = v + 65536
+            adj = adj + 1
+        end
+        while v >= 65536 do
+            v = v - 65536
+            adj = adj - 1
+        end
+        store_int(res, i * 8, v)
+        brw = adj
+        i = i + 1
+    end
+
+    # Subtract L at most 3 times so 0 <= res < L strictly
+    var pass: Int = 0
+    while pass < 3 do
+        var ge: Bool = load_int(res, 16 * 8) > 0
+        if not ge then
+            var k: Int = 15
+            var dec: Bool = false
+            while k >= 0 and not dec do
+                var rl: Int = load_int(res, k * 8)
+                var ll: Int = load_int(l16, k * 8)
+                if rl > ll then
+                    ge = true
+                    dec = true
+                else
+                    if rl < ll then
+                        ge = false
+                        dec = true
+                    end
+                end
+                k = k - 1
+            end
+            if not dec then
+                ge = true
+            end
+        end
+        if ge then
+            var b2: Int = 0
+            var m: Int = 0
+            while m < 17 do
+                var df: Int = load_int(res, m * 8) - load_int(l16, m * 8) - b2
+                if df < 0 then
+                    df = df + 65536
+                    b2 = 1
+                else
+                    b2 = 0
+                end
+                store_int(res, m * 8, df)
+                m = m + 1
+            end
+        else
+            break
+        end
+        pass = pass + 1
+    end
+
+    i = 0
+    while i < 16 do
+        var w: Int = load_int(res, i * 8)
+        buffer_set(out32, i * 2 + 0, to_byte(bit_and(w, 255)))
+        buffer_set(out32, i * 2 + 1, to_byte(bit_and(bit_shr(w, 8), 255)))
+        i = i + 1
+    end
+end
+
+region func prep_ed25519_ctx(
+    tbl_os: Int,
+    pub32: Buffer, pub_off: Int,
+    msg: Buffer, msg_off: Int, msg_len: Int,
+    sig64: Buffer, sig_off: Int,
+    ctx: Buffer
+) -> Bool
+    # 1. Strict canonical S < L & canonical y < p
+    if not scalar_is_canonical_l(sig64, sig_off + 32) then
+        return false
+    end
+    if not pub_y_is_canonical(pub32, pub_off) then
+        return false
+    end
+
+    # 2. Compute k = SHA-512(R || A || M) mod L (strictly inside region -> 0 B Arena drift!)
+    var h_in: Buffer = buffer_new(64 + msg_len)
+    var i: Int = 0
+    while i < 32 do
+        buffer_set(h_in, i, buffer_get(sig64, sig_off + i))
+        buffer_set(h_in, 32 + i, buffer_get(pub32, pub_off + i))
+        i = i + 1
+    end
+    var j: Int = 0
+    while j < msg_len do
+        buffer_set(h_in, 64 + j, buffer_get(msg, msg_off + j))
+        j = j + 1
+    end
+    var h64: Buffer = buffer_new(64)
+    s512.sha512_buf_into(h_in, 0, 64 + msg_len, h64, 0)
+    var k32: Buffer = buffer_new(32)
+    scalar_reduce_64_mod_l_fast(h64, k32)
+
+    # 3. Populate flat context for single-shot W^X x86-64 JIT execution
+    var sign_bit: Int = unpack_y_to_fe51(pub32, pub_off, ctx, 840)
+    store_int(ctx, 576, tbl_os + 16 + 128)
+    store_int(ctx, 584, tbl_os + 16)
+    store_int(ctx, 600, sign_bit)
+    encode_wnaf(sig64, sig_off + 32, ctx, 64, 5)
+    encode_wnaf(k32, 0, ctx, 320, 4)
+    return true
+end
+
+func ed25519_verify_jit_scoped(
+    tbl_os: Int, rx_fn: Int,
+    pub32: Buffer, pub_off: Int,
+    msg: Buffer, msg_off: Int, msg_len: Int,
+    sig64: Buffer, sig_off: Int
+) -> Bool
+    var ctx: Buffer = buffer_new(2560)
+    if not prep_ed25519_ctx(tbl_os, pub32, pub_off, msg, msg_off, msg_len, sig64, sig_off, ctx) then
+        return false
+    end
+    var args: Buffer = buffer_new(8)
+    store_int(args, 0, c_buffer_address(ctx))
+    var ok_jit: Int = c_call(rx_fn, "qq", args)
+    if ok_jit != 1 then
+        return false
+    end
+    # 4. Pack canonical R' and constant-time compare with sig64[0..32]
+    var r_enc: Buffer = buffer_new(32)
+    pack_fe51_to_r32(ctx, 640, 680, r_enc)
+    var diff: Int = 0
+    var c: Int = 0
+    while c < 32 do
+        diff = bit_or(diff, bit_xor(to_int(buffer_get(r_enc, c)), to_int(buffer_get(sig64, sig_off + c))))
+        c = c + 1
+    end
+    return diff == 0
+end
+
+# Zero-allocation variant using caller-supplied reusable 2560B `ctx` + 8B `args` + 32B `r_enc` (strict 0 B Arena drift!)
+export func ed25519_verify_buf_fast_ws(
+    pub32: Buffer, pub_off: Int,
+    msg: Buffer, msg_off: Int, msg_len: Int,
+    sig64: Buffer, sig_off: Int,
+    ctx: Buffer, args: Buffer, r_enc: Buffer
+) -> Bool
+    if pub_off < 0 or pub_off + 32 > buffer_len(pub32) then
+        return false
+    end
+    if sig_off < 0 or sig_off + 64 > buffer_len(sig64) then
+        return false
+    end
+    if msg_len < 0 or msg_off < 0 or msg_off + msg_len > buffer_len(msg) then
+        return false
+    end
+    var tbl_os: Int = ed25519_jit_init()
+    if tbl_os != 0 then
+        var rx_fn: Int = load_int(raw_buffer_view(tbl_os), 1200)
+        if rx_fn != 0 then
+            if not prep_ed25519_ctx(tbl_os, pub32, pub_off, msg, msg_off, msg_len, sig64, sig_off, ctx) then
+                return false
+            end
+            store_int(args, 0, c_buffer_address(ctx))
+            var ok_jit: Int = c_call(rx_fn, "qq", args)
+            if ok_jit != 1 then
+                return false
+            end
+            pack_fe51_to_r32(ctx, 640, 680, r_enc)
+            var diff: Int = 0
+            var c: Int = 0
+            while c < 32 do
+                diff = bit_or(diff, bit_xor(to_int(buffer_get(r_enc, c)), to_int(buffer_get(sig64, sig_off + c))))
+                c = c + 1
+            end
+            return diff == 0
+        end
+    end
+    return ed_fb.ed25519_verify_buf(pub32, pub_off, msg, msg_off, msg_len, sig64, sig_off)
+end
+
+export func ed25519_verify_buf_fast(
+    pub32: Buffer, pub_off: Int,
+    msg: Buffer, msg_off: Int, msg_len: Int,
+    sig64: Buffer, sig_off: Int
+) -> Bool
+    if pub_off < 0 or pub_off + 32 > buffer_len(pub32) then
+        return false
+    end
+    if sig_off < 0 or sig_off + 64 > buffer_len(sig64) then
+        return false
+    end
+    if msg_len < 0 or msg_off < 0 or msg_off + msg_len > buffer_len(msg) then
+        return false
+    end
+    var tbl_os: Int = ed25519_jit_init()
+    if tbl_os != 0 then
+        var rx_fn: Int = load_int(raw_buffer_view(tbl_os), 1200)
+        if rx_fn != 0 then
+            return ed25519_verify_jit_scoped(tbl_os, rx_fn, pub32, pub_off, msg, msg_off, msg_len, sig64, sig_off)
+        end
+    end
+    return ed_fb.ed25519_verify_buf(pub32, pub_off, msg, msg_off, msg_len, sig64, sig_off)
+end

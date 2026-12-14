@@ -173,7 +173,8 @@ fun intern_fn_type(st_in: Comp, ptypes: List<Int>, rty: Int) -> Comp {
         st_req_size: list_append(e.st_req_size, -1),
         var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
         const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
-        pending_req_size: e.pending_req_size
+        pending_req_size: e.pending_req_size,
+        fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
     )
     return Comp(
         ok: st_in.ok, err: st_in.err, src_len: st_in.src_len, toks: st_in.toks,
@@ -285,9 +286,63 @@ fun cur_local_pc(st: Comp) -> Int {
     return list_length(st.ins) - st.cur_ins_start
 }
 
+fun str_hash128(s: String) -> Int {
+    let n = string_length(s)
+    if n == 0 { return 0 }
+    let c0 = string_char_at(s, 0)
+    let c1 = string_char_at(s, n - 1)
+    let cm = string_char_at(s, n / 2)
+    return (c0 * 31 + c1 * 17 + cm * 7 + n * 13) & 127
+}
+
+fun build_lookup_hashes(st_in: Comp) -> Comp {
+    let fn_n = list_length(st_in.fn_names)
+    let st_n = list_length(st_in.st_names)
+    let fhead = make_fill_int_list(128, -1)
+    let fnext = List<Int>()
+    let fi = 0
+    while fi < fn_n {
+        let fh = str_hash128(st_in.fn_names[fi])
+        fnext = list_append(fnext, fhead[fh])
+        fhead = list_set(fhead, fh, fi)
+        fi = fi + 1
+    }
+    let shead = make_fill_int_list(64, -1)
+    let snext = List<Int>()
+    let si = 0
+    while si < st_n {
+        let sh = str_hash64(st_in.st_names[si])
+        snext = list_append(snext, shead[sh])
+        shead = list_set(shead, sh, si)
+        si = si + 1
+    }
+    let e = st_in.ext
+    return set_ext(st_in, ExtTables(
+        st_kind: e.st_kind, st_req_size: e.st_req_size,
+        var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
+        const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
+        pending_req_size: e.pending_req_size,
+        fn_h_head: fhead, fn_h_next: fnext, st_h_head: shead, st_h_next: snext
+    ))
+}
+
 fun find_struct(st: Comp, name: String) -> Int {
-    let i = 0
     let n = list_length(st.st_names)
+    let indexed = list_length(st.ext.st_h_next)
+    if indexed > 0 && list_length(st.ext.st_h_head) == 64 {
+        let idx = st.ext.st_h_head[str_hash64(name)]
+        while idx >= 0 {
+            if st.st_names[idx] == name { return idx }
+            idx = st.ext.st_h_next[idx]
+        }
+        let j = indexed
+        while j < n {
+            if st.st_names[j] == name { return j }
+            j = j + 1
+        }
+        return -1
+    }
+    let i = 0
     while i < n {
         if st.st_names[i] == name { return i }
         i = i + 1
@@ -307,8 +362,22 @@ fun find_field(st: Comp, sid: Int, fname: String) -> Int {
 }
 
 fun find_fn(st: Comp, name: String) -> Int {
-    let i = 0
     let n = list_length(st.fn_names)
+    let indexed = list_length(st.ext.fn_h_next)
+    if indexed > 0 && list_length(st.ext.fn_h_head) == 128 {
+        let idx = st.ext.fn_h_head[str_hash128(name)]
+        while idx >= 0 {
+            if st.fn_names[idx] == name { return idx }
+            idx = st.ext.fn_h_next[idx]
+        }
+        let j = indexed
+        while j < n {
+            if st.fn_names[j] == name { return j }
+            j = j + 1
+        }
+        return -1
+    }
+    let i = 0
     while i < n {
         if st.fn_names[i] == name { return i }
         i = i + 1
@@ -570,7 +639,8 @@ fun skip_attrs(st_in: Comp) -> Comp {
             st_kind: e.st_kind, st_req_size: e.st_req_size,
             var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
             const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
-            pending_req_size: req_sz
+            pending_req_size: req_sz,
+            fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
         )
     }
     return set_pos(set_ext(st_in, next_ext), p)
@@ -750,7 +820,8 @@ fun prescan_struct_names(st_in: Comp) -> Comp {
                 st_req_size: list_append(e.st_req_size, req_sz),
                 var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
                 const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
-                pending_req_size: -1
+                pending_req_size: -1,
+                fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
             )
             st = Comp(
                 ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
@@ -876,7 +947,8 @@ fun prescan_decls(st_in: Comp) -> Comp {
                             var_names: e0.var_names, var_pstart: e0.var_pstart, var_pcnt: e0.var_pcnt,
                             vpay_types: list_append(e0.vpay_types, pty_v),
                             const_names: e0.const_names, const_types: e0.const_types, const_ints: e0.const_ints, const_strs: e0.const_strs,
-                            pending_req_size: e0.pending_req_size
+                            pending_req_size: e0.pending_req_size,
+                            fn_h_head: e0.fn_h_head, fn_h_next: e0.fn_h_next, st_h_head: e0.st_h_head, st_h_next: e0.st_h_next
                         ))
                         pcnt_v = pcnt_v + 1
                         if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
@@ -891,7 +963,8 @@ fun prescan_decls(st_in: Comp) -> Comp {
                     var_pcnt: list_append(e1.var_pcnt, pcnt_v),
                     vpay_types: e1.vpay_types,
                     const_names: e1.const_names, const_types: e1.const_types, const_ints: e1.const_ints, const_strs: e1.const_strs,
-                    pending_req_size: e1.pending_req_size
+                    pending_req_size: e1.pending_req_size,
+                    fn_h_head: e1.fn_h_head, fn_h_next: e1.fn_h_next, st_h_head: e1.st_h_head, st_h_next: e1.st_h_next
                 ))
                 vcnt = vcnt + 1
                 if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
@@ -942,7 +1015,8 @@ fun prescan_decls(st_in: Comp) -> Comp {
                 const_types: list_append(ec.const_types, cv.ty),
                 const_ints: list_append(ec.const_ints, cv.iv),
                 const_strs: list_append(ec.const_strs, cv.sv),
-                pending_req_size: ec.pending_req_size
+                pending_req_size: ec.pending_req_size,
+                fn_h_head: ec.fn_h_head, fn_h_next: ec.fn_h_next, st_h_head: ec.st_h_head, st_h_next: ec.st_h_next
             ))
         } else if k == 4 {
             // Parse fun signature & save body position (or register generic fun template `fun name<T>(...)`!)
@@ -2116,7 +2190,8 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
             st_kind: list_append(ee.st_kind, 1), st_req_size: list_append(ee.st_req_size, -1),
             var_names: ee.var_names, var_pstart: ee.var_pstart, var_pcnt: ee.var_pcnt, vpay_types: ee.vpay_types,
             const_names: ee.const_names, const_types: ee.const_types, const_ints: ee.const_ints, const_strs: ee.const_strs,
-            pending_req_size: ee.pending_req_size
+            pending_req_size: ee.pending_req_size,
+            fn_h_head: ee.fn_h_head, fn_h_next: ee.fn_h_next, st_h_head: ee.st_h_head, st_h_next: ee.st_h_next
         )
         st = Comp(
             ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks, pos: st.pos, tok_cnt: st.tok_cnt,
@@ -2143,7 +2218,8 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
         st_kind: list_append(ee2.st_kind, 1), st_req_size: list_append(ee2.st_req_size, -1),
         var_names: ee2.var_names, var_pstart: ee2.var_pstart, var_pcnt: ee2.var_pcnt, vpay_types: ee2.vpay_types,
         const_names: ee2.const_names, const_types: ee2.const_types, const_ints: ee2.const_ints, const_strs: ee2.const_strs,
-        pending_req_size: ee2.pending_req_size
+        pending_req_size: ee2.pending_req_size,
+        fn_h_head: ee2.fn_h_head, fn_h_next: ee2.fn_h_next, st_h_head: ee2.st_h_head, st_h_next: ee2.st_h_next
     )
     return Comp(
         ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks, pos: st.pos, tok_cnt: st.tok_cnt,
@@ -4970,7 +5046,7 @@ fun compile_one_function(st_in: Comp, fi: Int) -> Comp {
 }
 
 fun compile_all_functions(st_in: Comp) -> Comp {
-    let st = st_in
+    let st = build_lookup_hashes(st_in)
     if st.v2.enable_dce == 0 {
         let fi = 0
         while st.ok && fi < list_length(st.fn_names) {
