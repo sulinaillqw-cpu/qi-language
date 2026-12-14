@@ -1,6 +1,10 @@
 module qi_hanzi5_soa version 1
 
-# QI V2.0 NATIVE: Production Projected-SoA + 4-Way 64-Bit SWAR Chinese Five-State Engine
+import fm from "std/file_mmap.lyi"
+import crc from "std/crc32.lyi"
+
+# QI V2.2 NATIVE: Production Projected-SoA + 4-Way 64-Bit SWAR Chinese Five-State Engine
+# Backed by REAL Full-Scale 3-Tier `hanzi5_full.hz5` (`HZ52`: 73,566 real CJK chars + 104,794 CC-CEDICT words!)
 # Architecture (empirically verified winner over UTF-8, ZH16+LUT, LY128 AoS, and ZH64 AoS):
 #   - Infinite Extensibility: each dimension lives in its own aligned SoA column (NEVER overflows 64 bits;
 #     adding visual-skeleton `c_skel`, dialect, or Traditional/Simplified columns costs 0 bytes on hot scan!)
@@ -469,4 +473,699 @@ export func resolve_5th_state(word_id: Int, next_word_id: Int, env_dom: Int) -> 
         return 0
     end
     return 0
+end
+
+# =============================================================================
+# REAL FULL-SCALE `HZ52` 3-TIER LEXICON ENGINE (`hanzi5_full.hz5`)
+#   - L1 BMP (20,992 real chars): O(1) Pinyin+Tone+Polyphone+Wubi86+Radical+Strokes+Trad->Simp+Gloss
+#   - L2 Words (104,794 real CC-CEDICT words): O(log N) contextual polyphone + domain + semantic gloss
+#   - L3 Ext-CJK (52,574 real Ext A-I rare/classical chars): O(log N) binary search
+#   - Text Security Normalizer (fullwidth->halfwidth, zero-width strip, Trad->Simp via real L1b/L3!)
+#   - Five-State Chinese Identifier Typo Suggester (real homophone/polyphone/Wubi86 popcnt/radical!)
+#   - Zero-Copy TextSpan Mixed CJK/ASCII Tokenizer + Real Sentence Polyphone/Sense Disambiguator!
+# =============================================================================
+
+export func hz5_load_file(path: Bytes) -> Buffer
+    var mm: Buffer = fm.mmap_open_ro(path)
+    if not fm.mmap_ok(mm) then
+        return buffer_new(16)
+    end
+    var sz: Int = fm.mmap_size(mm)
+    if sz < 256 or sz > 67108864 then
+        var _c0: Int = fm.mmap_close(mm)
+        return buffer_new(16)
+    end
+    var raw: Buffer = buffer_new(sz)
+    var _rd: Int = fm.mmap_read_into(mm, 0, raw, 0, sz)
+    var _c1: Int = fm.mmap_close(mm)
+    # Verify magic "HZ52\0\0\0\0" == 842357320 and version == 2
+    if load_int(raw, 0) != 842357320 or load_int(raw, 8) != 2 or load_int(raw, 112) != sz then
+        return buffer_new(16)
+    end
+    return raw
+end
+
+export func hz5_ok(hz: Buffer) -> Bool
+    return buffer_len(hz) >= 256 and load_int(hz, 0) == 842357320 and load_int(hz, 8) == 2
+end
+
+export func hz5_verify_crc(hz: Buffer) -> Bool
+    if not hz5_ok(hz) then
+        return false
+    end
+    var sz: Int = load_int(hz, 112)
+    var expected: Int = load_int(hz, 120)
+    var tbl: Buffer = buffer_new(2048)
+    crc.fill_table_into(tbl, 0)
+    var calc: Int = crc.compute_buffer_table(tbl, 0, hz, 128, sz - 128)
+    return calc == expected
+end
+
+export func hz5_l1_count(hz: Buffer) -> Int
+    return load_int(hz, 16)
+end
+export func hz5_l2_word_count(hz: Buffer) -> Int
+    return load_int(hz, 64)
+end
+export func hz5_l3_count(hz: Buffer) -> Int
+    return load_int(hz, 96)
+end
+
+# Overflow-free 62-bit hash matching `build_hanzi5_hz5.py::fnv64_utf8`!
+export func hz5_hash_slice(buf: Buffer, off: Int, len: Int) -> Int
+    var h: Int = 2166136261
+    var mask48: Int = 281474976710655
+    var i: Int = 0
+    while i < len do
+        var b: Int = to_int(buffer_get(buf, off + i))
+        h = bit_and(bit_xor(h, b) * 131 + 17, mask48)
+        i = i + 1
+    end
+    return bit_or(h, bit_shl(bit_and(len, 16383), 48))
+end
+
+# Lookup ANY Unicode CJK codepoint (L1 O(1) BMP U+4E00..U+9FFF + L3 O(log N) Ext A-I 52K+ chars!)
+# Writes `out32`: [0]=packed64 (pyt0|wb|rad|stk_flg), [8]=simp_cp, [16]=alt_pyt_1, [24]=alt_pyt_2
+# Returns 1 if found in L1, 3 if found in L3, 0 if not in lexicon.
+export func hz5_lookup_cp(hz: Buffer, cp: Int, out32: Buffer) -> Int
+    store_int(out32, 0, 0)
+    store_int(out32, 8, 0)
+    store_int(out32, 16, 0)
+    store_int(out32, 24, 0)
+    if not hz5_ok(hz) then
+        return 0
+    end
+    if cp >= 19968 and cp < 19968 + load_int(hz, 16) then
+        var idx: Int = cp - 19968
+        var p64: Int = load_int(hz, load_int(hz, 24) + idx * 8)
+        var a_off: Int = load_int(hz, 32) + idx * 8
+        store_int(out32, 0, p64)
+        store_int(out32, 8, load_u32(hz, a_off))
+        store_int(out32, 16, load_u16(hz, a_off + 4))
+        store_int(out32, 24, load_u16(hz, a_off + 6))
+        return 1
+    end
+    # L3 binary search over 52,574+ Ext A-I chars (16B each: u32 cp, u32 simp_cp, u64 packed64)
+    var l3_off: Int = load_int(hz, 88)
+    var l3_cnt: Int = load_int(hz, 96)
+    var lo: Int = 0
+    var hi: Int = l3_cnt - 1
+    while lo <= hi do
+        var mid: Int = bit_shr(lo + hi, 1)
+        var eoff: Int = l3_off + mid * 16
+        var mcp: Int = load_u32(hz, eoff)
+        if mcp == cp then
+            store_int(out32, 0, load_int(hz, eoff + 8))
+            store_int(out32, 8, load_u32(hz, eoff + 4))
+            return 3
+        end
+        if mcp < cp then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+
+# Lookup REAL 2..4-char Chinese word in L2 (104,794 CC-CEDICT words, O(log N) binary search!)
+# Writes `out32`: [0]=packed_pyt_4chars, [8]=domain_mask, [16]=gloss_abs_off, [24]=gloss_len
+# Returns 1 if found, 0 otherwise.
+export func hz5_lookup_word(hz: Buffer, utf8_buf: Buffer, off: Int, len: Int, out32: Buffer) -> Int
+    store_int(out32, 0, 0)
+    store_int(out32, 8, 0)
+    store_int(out32, 16, 0)
+    store_int(out32, 24, 0)
+    if not hz5_ok(hz) or len < 6 or len > 16 then
+        return 0
+    end
+    var key: Int = hz5_hash_slice(utf8_buf, off, len)
+    var w_off: Int = load_int(hz, 56)
+    var w_cnt: Int = load_int(hz, 64)
+    var lo: Int = 0
+    var hi: Int = w_cnt - 1
+    while lo <= hi do
+        var mid: Int = bit_shr(lo + hi, 1)
+        var eoff: Int = w_off + mid * 32
+        var mk: Int = load_int(hz, eoff)
+        if mk == key then
+            store_int(out32, 0, load_int(hz, eoff + 8))
+            store_int(out32, 8, load_u32(hz, eoff + 16))
+            store_int(out32, 16, load_int(hz, 72) + load_u32(hz, eoff + 24))
+            store_int(out32, 24, load_u32(hz, eoff + 28))
+            return 1
+        end
+        if mk < key then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+
+# Lookup single-char semantic gloss (L1 BMP): writes [0]=abs_off, [8]=len into `out16`
+export func hz5_lookup_char_gloss(hz: Buffer, cp: Int, out16: Buffer) -> Int
+    store_int(out16, 0, 0)
+    store_int(out16, 8, 0)
+    if not hz5_ok(hz) or cp < 19968 or cp >= 19968 + load_int(hz, 16) then
+        return 0
+    end
+    var go: Int = load_int(hz, 104) + (cp - 19968) * 8
+    var rel: Int = load_u32(hz, go)
+    var gl: Int = load_u32(hz, go + 4)
+    if gl <= 0 then
+        return 0
+    end
+    store_int(out16, 0, load_int(hz, 72) + rel)
+    store_int(out16, 8, gl)
+    return 1
+end
+
+# Format canonical Pinyin+Tone string (e.g. "hang2") into `dst[pos..]` -> returns new pos
+export func hz5_format_pyt(hz: Buffer, pyt: Int, dst: Buffer, pos: Int) -> Int
+    var py_id: Int = bit_and(pyt, 511)
+    var tone: Int = bit_and(bit_shr(pyt, 9), 7)
+    var p: Int = pos
+    if py_id <= 0 or py_id >= load_int(hz, 48) then
+        buffer_set(dst, p, to_byte(63))
+        return p + 1
+    end
+    var base: Int = load_int(hz, 40) + py_id * 8
+    var i: Int = 0
+    while i < 8 do
+        var c: Int = to_int(buffer_get(hz, base + i))
+        if c == 0 then
+            break
+        end
+        buffer_set(dst, p, to_byte(c))
+        p = p + 1
+        i = i + 1
+    end
+    if tone >= 1 and tone <= 5 then
+        buffer_set(dst, p, to_byte(48 + tone))
+        p = p + 1
+    end
+    return p
+end
+
+# Format Wubi86 4-key code (e.g. "tfh") into `dst[pos..]` -> returns new pos
+export func hz5_format_wubi(wb: Int, dst: Buffer, pos: Int) -> Int
+    var p: Int = pos
+    var i: Int = 0
+    while i < 4 do
+        var k: Int = bit_and(bit_shr(wb, i * 5), 31)
+        if k <= 0 or k > 25 then
+            break
+        end
+        buffer_set(dst, p, to_byte(96 + k))
+        p = p + 1
+        i = i + 1
+    end
+    if p == pos then
+        buffer_set(dst, p, to_byte(45))
+        return p + 1
+    end
+    return p
+end
+
+# Real 20,992-char 4-way 64-bit packed SoA encoder backed directly by `hanzi5_full.hz5` L1 table!
+export func hz5_encode_soa_4way_all3(
+    hz: Buffer, src: Buffer, n_chars: Int,
+    out_id: Buffer, out_pyt: Buffer, out_wb: Buffer
+) -> Int
+    var l1_off: Int = load_int(hz, 24)
+    var l1_n: Int = load_int(hz, 16)
+    var j: Int = 0
+    var lim4: Int = n_chars - (n_chars % 4)
+    while j < lim4 do
+        var p: Int = j * 3
+        var r0: Int = load_int(src, p)
+        var r1: Int = load_u32(src, p + 8)
+        var id0: Int = dec_u3(r0) - 19968
+        var id1: Int = dec_u3(bit_shr(r0, 24)) - 19968
+        var c2w: Int = bit_or(bit_shr(r0, 48), bit_shl(bit_and(r1, 255), 16))
+        var id2: Int = dec_u3(c2w) - 19968
+        var id3: Int = dec_u3(bit_shr(r1, 8)) - 19968
+        if id0 < 0 or id0 >= l1_n then
+            id0 = 0
+        end
+        if id1 < 0 or id1 >= l1_n then
+            id1 = 0
+        end
+        if id2 < 0 or id2 >= l1_n then
+            id2 = 0
+        end
+        if id3 < 0 or id3 >= l1_n then
+            id3 = 0
+        end
+        var z0: Int = load_int(hz, l1_off + id0 * 8)
+        var z1: Int = load_int(hz, l1_off + id1 * 8)
+        var z2: Int = load_int(hz, l1_off + id2 * 8)
+        var z3: Int = load_int(hz, l1_off + id3 * 8)
+
+        var p_id: Int = bit_or(bit_or(id0, bit_shl(id1, 16)), bit_or(bit_shl(id2, 32), bit_shl(id3, 48)))
+        var p_pyt: Int = bit_or(
+            bit_or(bit_and(z0, 65535), bit_shl(bit_and(z1, 65535), 16)),
+            bit_or(bit_shl(bit_and(z2, 65535), 32), bit_shl(bit_and(z3, 65535), 48))
+        )
+        var p_wb01: Int = bit_or(bit_and(bit_shr(z0, 16), 1048575), bit_shl(bit_and(bit_shr(z1, 16), 1048575), 32))
+        var p_wb23: Int = bit_or(bit_and(bit_shr(z2, 16), 1048575), bit_shl(bit_and(bit_shr(z3, 16), 1048575), 32))
+
+        store_int(out_id, j * 2, p_id)
+        store_int(out_pyt, j * 2, p_pyt)
+        store_int(out_wb, j * 4, p_wb01)
+        store_int(out_wb, j * 4 + 8, p_wb23)
+        j = j + 4
+    end
+    while j < n_chars do
+        var pt: Int = j * 3
+        var u: Int = bit_or(bit_shl(bit_and(to_int(buffer_get(src, pt)), 15), 12), bit_or(bit_shl(bit_and(to_int(buffer_get(src, pt + 1)), 63), 6), bit_and(to_int(buffer_get(src, pt + 2)), 63)))
+        var idt: Int = u - 19968
+        if idt < 0 or idt >= l1_n then
+            idt = 0
+        end
+        var zt: Int = load_int(hz, l1_off + idt * 8)
+        store_u16(out_id, j * 2, idt)
+        store_u16(out_pyt, j * 2, bit_and(zt, 65535))
+        store_u32(out_wb, j * 4, bit_and(bit_shr(zt, 16), 1048575))
+        j = j + 1
+    end
+    return n_chars
+end
+
+# ---- Upgrade 3: Single-Pass Zero-Alloc Text Security Normalizer ----
+# Strips zero-width evasion chars (U+200B..200F, U+202A..202E, U+2060..2064, U+FEFF, U+00AD),
+# folds fullwidth ASCII (U+FF01..FF5E, U+3000 -> ASCII), and maps ALL 6,870 real Traditional -> Simplified!
+# Writes telemetry into `out_stats32`: [0]=zw_stripped, [8]=fw_folded, [16]=trad_simplified, [24]=cjk_chars.
+# Returns normalized UTF-8 byte length written to `out_buf`.
+func utf8_emit_cp(dst: Buffer, pos: Int, cap: Int, cp: Int) -> Int
+    if cp < 128 then
+        if pos + 1 > cap then
+            return pos
+        end
+        buffer_set(dst, pos, to_byte(cp))
+        return pos + 1
+    end
+    if cp < 2048 then
+        if pos + 2 > cap then
+            return pos
+        end
+        buffer_set(dst, pos, to_byte(bit_or(192, bit_shr(cp, 6))))
+        buffer_set(dst, pos + 1, to_byte(bit_or(128, bit_and(cp, 63))))
+        return pos + 2
+    end
+    if cp < 65536 then
+        if pos + 3 > cap then
+            return pos
+        end
+        buffer_set(dst, pos, to_byte(bit_or(224, bit_shr(cp, 12))))
+        buffer_set(dst, pos + 1, to_byte(bit_or(128, bit_and(bit_shr(cp, 6), 63))))
+        buffer_set(dst, pos + 2, to_byte(bit_or(128, bit_and(cp, 63))))
+        return pos + 3
+    end
+    if pos + 4 > cap then
+        return pos
+    end
+    buffer_set(dst, pos, to_byte(bit_or(240, bit_shr(cp, 18))))
+    buffer_set(dst, pos + 1, to_byte(bit_or(128, bit_and(bit_shr(cp, 12), 63))))
+    buffer_set(dst, pos + 2, to_byte(bit_or(128, bit_and(bit_shr(cp, 6), 63))))
+    buffer_set(dst, pos + 3, to_byte(bit_or(128, bit_and(cp, 63))))
+    return pos + 4
+end
+
+export func hz5_security_normalize(
+    hz: Buffer, src: Buffer, src_off: Int, src_len: Int,
+    out_buf: Buffer, out_cap: Int, out_stats32: Buffer
+) -> Int
+    var has_hz: Bool = hz5_ok(hz)
+    var l1_aux_off: Int = 0
+    var l1_n: Int = 0
+    if has_hz then
+        l1_aux_off = load_int(hz, 32)
+        l1_n = load_int(hz, 16)
+    end
+    var zw_cnt: Int = 0
+    var fw_cnt: Int = 0
+    var trad_cnt: Int = 0
+    var cjk_cnt: Int = 0
+    var i: Int = 0
+    var o: Int = 0
+    while i < src_len do
+        var b0: Int = to_int(buffer_get(src, src_off + i))
+        if b0 < 128 then
+            if o < out_cap then
+                buffer_set(out_buf, o, to_byte(b0))
+                o = o + 1
+            end
+            i = i + 1
+            continue
+        end
+        var cp: Int = 0
+        var step: Int = 1
+        if b0 >= 192 and b0 < 224 and i + 1 < src_len then
+            cp = bit_or(bit_shl(bit_and(b0, 31), 6), bit_and(to_int(buffer_get(src, src_off + i + 1)), 63))
+            step = 2
+        else
+            if b0 >= 224 and b0 < 240 and i + 2 < src_len then
+                cp = bit_or(
+                    bit_shl(bit_and(b0, 15), 12),
+                    bit_or(bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 1)), 63), 6), bit_and(to_int(buffer_get(src, src_off + i + 2)), 63))
+                )
+                step = 3
+            else
+                if b0 >= 240 and i + 3 < src_len then
+                    cp = bit_or(
+                        bit_shl(bit_and(b0, 7), 18),
+                        bit_or(
+                            bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 1)), 63), 12),
+                            bit_or(bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 2)), 63), 6), bit_and(to_int(buffer_get(src, src_off + i + 3)), 63))
+                        )
+                    )
+                    step = 4
+                else
+                    i = i + 1
+                    continue
+                end
+            end
+        end
+        i = i + step
+        # 1. Strip zero-width & directional stealth evasion chars
+        if cp == 173 or (cp >= 8203 and cp <= 8207) or (cp >= 8234 and cp <= 8238) or (cp >= 8288 and cp <= 8292) or cp == 65279 then
+            zw_cnt = zw_cnt + 1
+            continue
+        end
+        # 2. Fold fullwidth ASCII (U+FF01..U+FF5E -> 0x21..0x7E) & ideographic space (U+3000 -> 0x20)
+        if cp == 12288 then
+            fw_cnt = fw_cnt + 1
+            o = utf8_emit_cp(out_buf, o, out_cap, 32)
+            continue
+        end
+        if cp >= 65281 and cp <= 65374 then
+            fw_cnt = fw_cnt + 1
+            o = utf8_emit_cp(out_buf, o, out_cap, cp - 65248)
+            continue
+        end
+        # 3. Real Traditional -> Simplified mapping via O(1) L1b table
+        if has_hz and cp >= 19968 and cp < 19968 + l1_n then
+            cjk_cnt = cjk_cnt + 1
+            var scp: Int = load_u32(hz, l1_aux_off + (cp - 19968) * 8)
+            if scp > 0 and scp != cp then
+                trad_cnt = trad_cnt + 1
+                cp = scp
+            end
+        end
+        o = utf8_emit_cp(out_buf, o, out_cap, cp)
+    end
+    store_int(out_stats32, 0, zw_cnt)
+    store_int(out_stats32, 8, fw_cnt)
+    store_int(out_stats32, 16, trad_cnt)
+    store_int(out_stats32, 24, cjk_cnt)
+    return o
+end
+
+# ---- Upgrade 2: Real 20,992-Char Five-State Typo Distance for Chinese Identifiers ----
+# Computes per-char distance using REAL Unihan Pinyin+Tone+Polyphones + REAL Rime Wubi86 popcnt + KangXi radical!
+export func hz5_real_char_dist(hz: Buffer, cp_a: Int, cp_b: Int) -> Int
+    if cp_a == cp_b then
+        return 0
+    end
+    if not hz5_ok(hz) then
+        return 20
+    end
+    var l1_n: Int = load_int(hz, 16)
+    if cp_a < 19968 or cp_a >= 19968 + l1_n or cp_b < 19968 or cp_b >= 19968 + l1_n then
+        return 20
+    end
+    var l1_off: Int = load_int(hz, 24)
+    var aux_off: Int = load_int(hz, 32)
+    var ia: Int = cp_a - 19968
+    var ib: Int = cp_b - 19968
+    var pa: Int = load_int(hz, l1_off + ia * 8)
+    var pb: Int = load_int(hz, l1_off + ib * 8)
+
+    var pyta: Int = bit_and(pa, 4095)
+    var pytb: Int = bit_and(pb, 4095)
+    var pya: Int = bit_and(pyta, 511)
+    var pyb: Int = bit_and(pytb, 511)
+    var best: Int = 20
+
+    # 1. Exact homophone (same pinyin + same tone) -> dist 1; same pinyin diff tone -> dist 2
+    if pya > 0 and pya == pyb then
+        if pyta == pytb then
+            best = 1
+        else
+            best = 2
+        end
+    else
+        # Check alternate polyphone readings (`alt_pyt_1` / `alt_pyt_2`)
+        var a1: Int = bit_and(load_u16(hz, aux_off + ia * 8 + 4), 511)
+        var a2: Int = bit_and(load_u16(hz, aux_off + ia * 8 + 6), 511)
+        var b1: Int = bit_and(load_u16(hz, aux_off + ib * 8 + 4), 511)
+        var b2: Int = bit_and(load_u16(hz, aux_off + ib * 8 + 6), 511)
+        if pya > 0 and (pya == b1 or pya == b2) then
+            best = 2
+        else
+            if pyb > 0 and (pyb == a1 or pyb == a2) then
+                best = 2
+            end
+        end
+    end
+
+    # 2. Real Wubi86 4-key unordered root overlap via hardware mask popcnt
+    var wa: Int = bit_and(bit_shr(pa, 16), 1048575)
+    var wb: Int = bit_and(bit_shr(pb, 16), 1048575)
+    if wa > 0 and wb > 0 then
+        var ov: Int = popcnt64(bit_and(wubi_mask25(wa), wubi_mask25(wb)))
+        if ov >= 3 and 2 < best then
+            best = 2
+        else
+            if ov >= 2 and 4 < best then
+                best = 4
+            end
+        end
+    end
+
+    # 3. Same KangXi radical + similar stroke count (visual shape confusion)
+    var rad_a: Int = bit_and(bit_shr(pa, 48), 255)
+    var rad_b: Int = bit_and(bit_shr(pb, 48), 255)
+    if rad_a > 0 and rad_a == rad_b then
+        var stk_a: Int = bit_and(bit_shr(pa, 56), 63)
+        var stk_b: Int = bit_and(bit_shr(pb, 56), 63)
+        var diff_s: Int = stk_a - stk_b
+        if diff_s < 0 then
+            diff_s = 0 - diff_s
+        end
+        if diff_s <= 2 and 4 < best then
+            best = 4
+        end
+    end
+    return best
+end
+
+# Compute Five-State distance between two UTF-8 Chinese identifiers (`a` and `b`)
+# Returns 0 on exact match, <= 60 on strong typo candidate, >= 100 on unrelated.
+export func hz5_ident_distance(hz: Buffer, a: Bytes, b: Bytes) -> Int
+    var na: Int = byte_count(a)
+    var nb: Int = byte_count(b)
+    var cpa: Buffer = buffer_new(128)
+    var cpb: Buffer = buffer_new(128)
+    var la: Int = 0
+    var i: Int = 0
+    while i < na and la < 32 do
+        var b0: Int = to_int(byte_at(a, i))
+        if b0 < 128 then
+            store_u32(cpa, la * 4, b0)
+            i = i + 1
+        else
+            if b0 >= 224 and b0 < 240 and i + 2 < na then
+                var u: Int = bit_or(bit_shl(bit_and(b0, 15), 12), bit_or(bit_shl(bit_and(to_int(byte_at(a, i + 1)), 63), 6), bit_and(to_int(byte_at(a, i + 2)), 63)))
+                store_u32(cpa, la * 4, u)
+                i = i + 3
+            else
+                i = i + 1
+                continue
+            end
+        end
+        la = la + 1
+    end
+    var lb: Int = 0
+    i = 0
+    while i < nb and lb < 32 do
+        var b0b: Int = to_int(byte_at(b, i))
+        if b0b < 128 then
+            store_u32(cpb, lb * 4, b0b)
+            i = i + 1
+        else
+            if b0b >= 224 and b0b < 240 and i + 2 < nb then
+                var ub: Int = bit_or(bit_shl(bit_and(b0b, 15), 12), bit_or(bit_shl(bit_and(to_int(byte_at(b, i + 1)), 63), 6), bit_and(to_int(byte_at(b, i + 2)), 63)))
+                store_u32(cpb, lb * 4, ub)
+                i = i + 3
+            else
+                i = i + 1
+                continue
+            end
+        end
+        lb = lb + 1
+    end
+    if la != lb or la == 0 then
+        return 999
+    end
+    var tot: Int = 0
+    var k: Int = 0
+    while k < la do
+        var ca: Int = load_u32(cpa, k * 4)
+        var cb: Int = load_u32(cpb, k * 4)
+        if ca != cb then
+            if ca < 128 or cb < 128 then
+                tot = tot + 15
+            else
+                tot = tot + hz5_real_char_dist(hz, ca, cb) * 10
+            end
+        end
+        k = k + 1
+    end
+    return tot
+end
+
+# ---- Upgrade 4: Zero-Copy TextSpan Mixed CJK/ASCII Maximal-Match Tokenizer & Real Contextual Disambiguator ----
+# Each span written to `out_spans` is 48 bytes (zero heap alloc per token!):
+#   [0]=byte_off, [8]=byte_len, [16]=kind (1=L2_WORD, 2=L1_CHAR, 3=L3_CHAR, 4=ASCII_WORD, 5=PUNCT),
+#   [24]=packed_pyt64 (exact contextual pinyin+tone!), [32]=dom_mask, [40]=gloss_off_lo32 | (gloss_len_hi32 << 32)
+export func hz5_tokenize_and_disambig(
+    hz: Buffer, src: Buffer, src_off: Int, src_len: Int,
+    out_spans: Buffer, max_spans: Int
+) -> Int
+    var has_hz: Bool = hz5_ok(hz)
+    var w32: Buffer = buffer_new(32)
+    var c32: Buffer = buffer_new(32)
+    var g16: Buffer = buffer_new(16)
+    var n_sp: Int = 0
+    var i: Int = 0
+    while i < src_len and n_sp < max_spans do
+        var b0: Int = to_int(buffer_get(src, src_off + i))
+        # Skip ASCII whitespace
+        if b0 == 32 or b0 == 9 or b0 == 10 or b0 == 13 then
+            i = i + 1
+            continue
+        end
+        # ASCII identifier / number span
+        if (b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or (b0 >= 48 and b0 <= 57) or b0 == 95 then
+            var s0: Int = i
+            while i < src_len do
+                var bc: Int = to_int(buffer_get(src, src_off + i))
+                if (bc >= 65 and bc <= 90) or (bc >= 97 and bc <= 122) or (bc >= 48 and bc <= 57) or bc == 95 then
+                    i = i + 1
+                else
+                    break
+                end
+            end
+            var so: Int = n_sp * 48
+            store_int(out_spans, so + 0, src_off + s0)
+            store_int(out_spans, so + 8, i - s0)
+            store_int(out_spans, so + 16, 4)
+            store_int(out_spans, so + 24, 0)
+            store_int(out_spans, so + 32, 0)
+            store_int(out_spans, so + 40, 0)
+            n_sp = n_sp + 1
+            continue
+        end
+        # 3-byte BMP CJK maximal-match (4 -> 3 -> 2 chars in L2 104,794-word CC-CEDICT!)
+        if has_hz and b0 >= 224 and b0 < 240 and i + 2 < src_len then
+            var matched: Bool = false
+            var wchars: Int = 4
+            while wchars >= 2 do
+                var wbytes: Int = wchars * 3
+                if i + wbytes <= src_len then
+                    if hz5_lookup_word(hz, src, src_off + i, wbytes, w32) == 1 then
+                        var so2: Int = n_sp * 48
+                        store_int(out_spans, so2 + 0, src_off + i)
+                        store_int(out_spans, so2 + 8, wbytes)
+                        store_int(out_spans, so2 + 16, 1)
+                        store_int(out_spans, so2 + 24, load_int(w32, 0))
+                        store_int(out_spans, so2 + 32, load_int(w32, 8))
+                        store_int(out_spans, so2 + 40, bit_or(load_int(w32, 16), bit_shl(load_int(w32, 24), 32)))
+                        n_sp = n_sp + 1
+                        i = i + wbytes
+                        matched = true
+                        break
+                    end
+                end
+                wchars = wchars - 1
+            end
+            if matched then
+                continue
+            end
+            # Single BMP char fallback (L1 lookup + single-char gloss; polyphone flag preserved!)
+            var cp1: Int = bit_or(
+                bit_shl(bit_and(b0, 15), 12),
+                bit_or(bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 1)), 63), 6), bit_and(to_int(buffer_get(src, src_off + i + 2)), 63))
+            )
+            var lv: Int = hz5_lookup_cp(hz, cp1, c32)
+            var goff1: Int = 0
+            var glen1: Int = 0
+            if lv == 1 and hz5_lookup_char_gloss(hz, cp1, g16) == 1 then
+                goff1 = load_int(g16, 0)
+                glen1 = load_int(g16, 8)
+            end
+            var so3: Int = n_sp * 48
+            store_int(out_spans, so3 + 0, src_off + i)
+            store_int(out_spans, so3 + 8, 3)
+            if lv == 1 then
+                store_int(out_spans, so3 + 16, 2)
+            else
+                if lv == 3 then
+                    store_int(out_spans, so3 + 16, 3)
+                else
+                    store_int(out_spans, so3 + 16, 5)
+                end
+            end
+            store_int(out_spans, so3 + 24, bit_and(load_int(c32, 0), 65535))
+            store_int(out_spans, so3 + 32, 0)
+            store_int(out_spans, so3 + 40, bit_or(goff1, bit_shl(glen1, 32)))
+            n_sp = n_sp + 1
+            i = i + 3
+            continue
+        end
+        # 4-byte non-BMP Ext B-I CJK char (L3 lookup!)
+        if has_hz and b0 >= 240 and i + 3 < src_len then
+            var cp4: Int = bit_or(
+                bit_shl(bit_and(b0, 7), 18),
+                bit_or(
+                    bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 1)), 63), 12),
+                    bit_or(bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 2)), 63), 6), bit_and(to_int(buffer_get(src, src_off + i + 3)), 63))
+                )
+            )
+            var lv4: Int = hz5_lookup_cp(hz, cp4, c32)
+            var so4: Int = n_sp * 48
+            store_int(out_spans, so4 + 0, src_off + i)
+            store_int(out_spans, so4 + 8, 4)
+            store_int(out_spans, so4 + 16, 3)
+            store_int(out_spans, so4 + 24, bit_and(load_int(c32, 0), 65535))
+            store_int(out_spans, so4 + 32, 0)
+            store_int(out_spans, so4 + 40, 0)
+            n_sp = n_sp + 1
+            i = i + 4
+            continue
+        end
+        # Single punctuation / symbol byte
+        var step_p: Int = 1
+        if b0 >= 192 and b0 < 224 and i + 1 < src_len then
+            step_p = 2
+        else
+            if b0 >= 224 and b0 < 240 and i + 2 < src_len then
+                step_p = 3
+            end
+        end
+        var so5: Int = n_sp * 48
+        store_int(out_spans, so5 + 0, src_off + i)
+        store_int(out_spans, so5 + 8, step_p)
+        store_int(out_spans, so5 + 16, 5)
+        store_int(out_spans, so5 + 24, 0)
+        store_int(out_spans, so5 + 32, 0)
+        store_int(out_spans, so5 + 40, 0)
+        n_sp = n_sp + 1
+        i = i + step_p
+    end
+    return n_sp
 end

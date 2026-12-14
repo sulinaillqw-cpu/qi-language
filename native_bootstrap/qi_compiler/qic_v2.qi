@@ -155,7 +155,7 @@ fun is_cjk_punct(ch: Int) -> Bool {
 }
 
 fun is_alpha(ch: Int) -> Bool {
-    if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 {
+    if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || ch == 95 {
         return true
     }
     // Native UTF-8 Chinese / Unicode identifier support (CJK Unified + Ext + Latin Ext)!
@@ -177,37 +177,70 @@ fun hex_val(ch: Int) -> Int {
 }
 
 fun is_alnum(ch: Int) -> Bool {
-    return is_alpha(ch) || is_digit(ch)
+    if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 || (ch >= 65 && ch <= 90) {
+        return true
+    }
+    if ch >= 128 && !is_cjk_punct(ch) {
+        return true
+    }
+    return false
 }
 
-// Native Bilingual Keyword Table: English & Chinese map to IDENTICAL Token IDs -> 0% overhead!
+// Native Bilingual Keyword Table: O(1) length + first-char dispatch -> 0..2 compares max!
 fun keyword_kind(w: String) -> Int {
-    if string_length(w) == 0 { return 1 }
-    if string_char_at(w, 0) < 128 {
-        if w == "fun" { return 4 }
-        if w == "struct" { return 5 }
-        if w == "let" { return 6 }
-        if w == "if" { return 7 }
-        if w == "else" { return 8 }
-        if w == "while" { return 9 }
-        if w == "return" { return 10 }
-        if w == "true" { return 11 }
-        if w == "false" { return 12 }
-        if w == "List" { return 13 }
-        if w == "pub" { return 14 }
-        if w == "priv" { return 15 }
-        if w == "const" { return 16 }
-        if w == "enum" { return 17 }
-        if w == "match" { return 18 }
-        if w == "module" { return 60 }
-        if w == "import" { return 61 }
-        if w == "as" { return 62 }
-        if w == "for" { return 63 }
-        if w == "in" { return 64 }
-        if w == "break" { return 65 }
-        if w == "continue" { return 66 }
-        if w == "impl" { return 67 }
-        if w == "interface" { return 68 }
+    let wl = string_length(w)
+    if wl == 0 { return 1 }
+    let c0 = string_char_at(w, 0)
+    if c0 < 128 {
+        if wl == 2 {
+            if c0 == 105 {
+                if w == "if" { return 7 }
+                if w == "in" { return 64 }
+            } else if c0 == 97 && w == "as" { return 62 }
+            return 1
+        }
+        if wl == 3 {
+            if c0 == 108 && w == "let" { return 6 }
+            if c0 == 102 {
+                if w == "fun" { return 4 }
+                if w == "for" { return 63 }
+            }
+            if c0 == 112 && w == "pub" { return 14 }
+            return 1
+        }
+        if wl == 4 {
+            if c0 == 101 {
+                if w == "else" { return 8 }
+                if w == "enum" { return 17 }
+            } else if c0 == 116 && w == "true" { return 11 }
+            else if c0 == 76 && w == "List" { return 13 }
+            else if c0 == 112 && w == "priv" { return 15 }
+            else if c0 == 105 && w == "impl" { return 67 }
+            return 1
+        }
+        if wl == 5 {
+            if c0 == 119 && w == "while" { return 9 }
+            if c0 == 102 && w == "false" { return 12 }
+            if c0 == 99 && w == "const" { return 16 }
+            if c0 == 109 && w == "match" { return 18 }
+            if c0 == 98 && w == "break" { return 65 }
+            return 1
+        }
+        if wl == 6 {
+            if c0 == 114 && w == "return" { return 10 }
+            if c0 == 115 && w == "struct" { return 5 }
+            if c0 == 109 && w == "module" { return 60 }
+            if c0 == 105 && w == "import" { return 61 }
+            return 1
+        }
+        if wl == 8 {
+            if c0 == 99 && w == "continue" { return 66 }
+            return 1
+        }
+        if wl == 9 {
+            if c0 == 105 && w == "interface" { return 68 }
+            return 1
+        }
         return 1
     }
     if w == (string_from_char(20989) + string_from_char(25968)) { return 4 }
@@ -288,10 +321,15 @@ fun lex_source(src: String) -> LexOut {
 
     while i < n && ok {
         let ch = string_char_at(src, i)
-        if ch == 32 || ch == 9 || ch == 13 || ch == 0x3000 || ch == 0xFEFF {
+        if ch == 32 {
             i = i + 1
+            while i < n && string_char_at(src, i) == 32 {
+                i = i + 1
+            }
         } else if ch == 10 {
             line = line + 1
+            i = i + 1
+        } else if ch == 9 || ch == 13 || ch == 0x3000 || ch == 0xFEFF {
             i = i + 1
         } else if ch == 47 && i + 1 < n && string_char_at(src, i + 1) == 47 {
             i = i + 2
@@ -450,12 +488,12 @@ fun lex_source(src: String) -> LexOut {
                 i = i + 1
             }
             let raw_word = string_slice_chars(src, start, i)
-            if raw_word == (string_from_char(31574) + string_from_char(30053) + string_from_char(34920)) {
+            if ch >= 128 && raw_word == (string_from_char(31574) + string_from_char(30053) + string_from_char(34920)) {
                 // Single Chinese compound keyword `策略表` expands directly to contextual `policy table`!
                 toks = list_append(toks, Tok(k: 1, s: "policy", v: 0, ln: line))
                 toks = list_append(toks, Tok(k: 1, s: "table", v: 0, ln: line))
             } else {
-                let word = canon_zh_ident(raw_word)
+                let word = if ch >= 128 { canon_zh_ident(raw_word) } else { raw_word }
                 let k = keyword_kind(word)
                 toks = list_append(toks, Tok(k: k, s: word, v: 0, ln: line))
             }
@@ -587,7 +625,18 @@ fun lex_source(src: String) -> LexOut {
             }
         } else if ch == 34 {
             i = i + 1
-            let s = ""
+            let s0 = i
+            while i < n {
+                let cf = string_char_at(src, i)
+                if cf == 34 || cf == 92 { break }
+                i = i + 1
+            }
+            if i < n && string_char_at(src, i) == 34 {
+                let fast_s = string_slice_chars(src, s0, i)
+                i = i + 1
+                toks = list_append(toks, Tok(k: 3, s: fast_s, v: 0, ln: line))
+            } else {
+            let s = if i > s0 { string_slice_chars(src, s0, i) } else { "" }
             let done_s = false
             while i < n && ok && !done_s {
                 let c2 = string_char_at(src, i)
@@ -641,8 +690,14 @@ fun lex_source(src: String) -> LexOut {
                         }
                     }
                 } else {
-                    s = s + string_from_char(c2)
+                    let run_s = i
                     i = i + 1
+                    while i < n {
+                        let cr = string_char_at(src, i)
+                        if cr == 34 || cr == 92 { break }
+                        i = i + 1
+                    }
+                    s = s + string_slice_chars(src, run_s, i)
                 }
             }
             if !done_s && ok {
@@ -650,6 +705,7 @@ fun lex_source(src: String) -> LexOut {
                 err = "unterminated string literal"
             }
             toks = list_append(toks, Tok(k: 3, s: s, v: 0, ln: line))
+            }
         } else {
             let nxt = if i + 1 < n { string_char_at(src, i + 1) } else { 0 }
             let nxt2 = if i + 2 < n { string_char_at(src, i + 2) } else { 0 }
@@ -2404,6 +2460,49 @@ fun desugar_generics(toks_in: List<Tok>) -> LexOut {
 // =============================================================================
 // PASS 0: Multi-Module Bundle Linker (`//@@MODULE:<name>` chunks)
 // =============================================================================
+struct StrSet64 {
+    head: List<Int>
+    next: List<Int>
+    items: List<String>
+}
+
+fun str_hash64(s: String) -> Int {
+    let n = string_length(s)
+    if n == 0 { return 0 }
+    let c0 = string_char_at(s, 0)
+    let c1 = string_char_at(s, n - 1)
+    let cm = string_char_at(s, n / 2)
+    return (c0 * 31 + c1 * 17 + cm * 7 + n * 13) & 63
+}
+
+fun strset64_build(items: List<String>) -> StrSet64 {
+    let head = List<Int>()
+    let b = 0
+    while b < 64 {
+        head = list_append(head, -1)
+        b = b + 1
+    }
+    let next = List<Int>()
+    let n = list_length(items)
+    let i = 0
+    while i < n {
+        let h = str_hash64(items[i])
+        next = list_append(next, head[h])
+        head = list_set(head, h, i)
+        i = i + 1
+    }
+    return StrSet64(head: head, next: next, items: items)
+}
+
+fun strset64_has(ss: StrSet64, s: String) -> Bool {
+    let idx = ss.head[str_hash64(s)]
+    while idx >= 0 {
+        if ss.items[idx] == s { return true }
+        idx = ss.next[idx]
+    }
+    return false
+}
+
 struct ModChunk {
     mod_name: String
     prefix: String
@@ -2588,7 +2687,16 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                     i = i + 1
                 }
             }
-            // 2. Rewrite tokens (strip `module`/`import`, qualify aliases & internal decls!)
+            // 2. Rewrite tokens (strip `module`/`import`, qualify aliases & internal decls with O(1) StrSet64!)
+            let has_pfx = string_length(ch.prefix) > 0
+            let decl_set = if has_pfx { strset64_build(ch.decl_names) } else { strset64_build(List<String>()) }
+            let has_aliases = list_length(alias_names) > 0
+            let has_fpaths = list_length(full_paths) > 0
+            if has_pfx {
+                merged = list_append(merged, mk_tok(98, "IMP_START", 0, 1))
+            } else {
+                merged = list_append(merged, mk_tok(98, "IMP_END", 0, 1))
+            }
             i = 0
             let bdepth = 0
             let local_shadows = List<String>()
@@ -2605,10 +2713,8 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                     let dln = t.ln
                     while i < tn && ts[i].ln == dln && ts[i].k != 99 { i = i + 1 }
                 } else if t.k == 1 && i + 2 < tn && ts[i + 1].k == 28 && ts[i + 2].k == 1 {
-                    // Check `alias.sym` or `a.b.sym` (dotted module path!)
                     let matched_imp = false
-                    // First try longest dotted path `a.b.sym`
-                    if i + 4 < tn && ts[i + 3].k == 28 && ts[i + 4].k == 1 {
+                    if has_fpaths && i + 4 < tn && ts[i + 3].k == 28 && ts[i + 4].k == 1 {
                         let p2 = t.s + "." + ts[i + 2].s
                         let fidx = list_str_index(full_paths, p2)
                         if fidx >= 0 {
@@ -2617,7 +2723,7 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                             matched_imp = true
                         }
                     }
-                    if !matched_imp {
+                    if !matched_imp && has_aliases {
                         let aidx = list_str_index(alias_names, t.s)
                         if aidx >= 0 {
                             merged = list_append(merged, mk_tok(1, alias_prefixes[aidx] + ts[i + 2].s, 0, t.ln))
@@ -2626,34 +2732,35 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                         }
                     }
                     if !matched_imp {
-                        // Qualify own module decl if prefix != "" (and not field access after `.` or shadowed local/param!)
                         let prev_k = if i > 0 { ts[i - 1].k } else { 0 }
-                        if string_length(ch.prefix) > 0 && prev_k != 28 && prev_k != 51 && list_str_index(local_shadows, t.s) < 0 && list_str_index(ch.decl_names, t.s) >= 0 {
+                        if has_pfx && prev_k != 28 && prev_k != 51 && strset64_has(decl_set, t.s) && (list_length(local_shadows) == 0 || list_str_index(local_shadows, t.s) < 0) {
                             merged = list_append(merged, mk_tok(1, ch.prefix + t.s, 0, t.ln))
                         } else {
                             merged = list_append(merged, t)
                         }
                         i = i + 1
                     }
-                } else if t.k == 1 && string_length(ch.prefix) > 0 {
-                    // Qualify own module decls (skip struct fields/params/labels before `:`, field access after `.`, enum variants after `::`, method names inside `impl`/`interface`, and shadowed local/param names!)
+                } else if t.k == 1 && has_pfx {
                     let prev_k = if i > 0 { ts[i - 1].k } else { 0 }
                     let next_k = if i + 1 < tn { ts[i + 1].k } else { 0 }
                     let is_label = next_k == 27 && prev_k != 16
                     let is_impl_meth = (prev_k == 4 && bdepth > 0)
                     if is_label && (prev_k == 20 || prev_k == 26) && bdepth == 0 {
-                        // Top-level function parameter name shadows any module-level symbol!
-                        if list_str_index(local_shadows, t.s) < 0 {
+                        if strset64_has(decl_set, t.s) && list_str_index(local_shadows, t.s) < 0 {
                             local_shadows = list_append(local_shadows, t.s)
                         }
                     } else if (prev_k == 6 || prev_k == 63) && bdepth > 0 {
-                        if list_str_index(local_shadows, t.s) < 0 {
+                        if strset64_has(decl_set, t.s) && list_str_index(local_shadows, t.s) < 0 {
                             local_shadows = list_append(local_shadows, t.s)
                         }
                     }
-                    let is_shadowed = list_str_index(local_shadows, t.s) >= 0 && next_k != 20 && next_k != 33 && next_k != 51
-                    if prev_k != 28 && prev_k != 51 && prev_k != 6 && !is_label && !is_impl_meth && !is_shadowed && list_str_index(ch.decl_names, t.s) >= 0 {
-                        merged = list_append(merged, mk_tok(1, ch.prefix + t.s, 0, t.ln))
+                    if prev_k != 28 && prev_k != 51 && prev_k != 6 && !is_label && !is_impl_meth && strset64_has(decl_set, t.s) {
+                        let is_shadowed = list_length(local_shadows) > 0 && list_str_index(local_shadows, t.s) >= 0 && next_k != 20 && next_k != 33 && next_k != 51
+                        if !is_shadowed {
+                            merged = list_append(merged, mk_tok(1, ch.prefix + t.s, 0, t.ln))
+                        } else {
+                            merged = list_append(merged, t)
+                        }
                     } else {
                         merged = list_append(merged, t)
                     }
@@ -2662,6 +2769,9 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                     merged = list_append(merged, t)
                     i = i + 1
                 }
+            }
+            if has_pfx {
+                merged = list_append(merged, mk_tok(98, "IMP_END", 0, 1))
             }
             ci = ci + 1
         }
@@ -3448,6 +3558,10 @@ fun skip_braced_block(st_in: Comp) -> Comp {
 fun prescan_struct_names(st_in: Comp) -> Comp {
     let st = set_pos(st_in, 0)
     while st.ok && peek_k(st) != 99 {
+        if peek_k(st) == 98 {
+            st = set_pos(st, st.pos + 1)
+            continue
+        }
         st = skip_attrs(st)
         st = skip_vis(st)
         let k = peek_k(st)
@@ -3505,7 +3619,13 @@ fun prescan_decls(st_in: Comp) -> Comp {
     if !st.ok { return st }
     st = set_pos(st, 0)
     let cur_sid = 0
+    let in_imported = 0
     while st.ok && peek_k(st) != 99 {
+        if peek_k(st) == 98 {
+            in_imported = if st.toks[st.pos].s == "IMP_START" { 1 } else { 0 }
+            st = set_pos(st, st.pos + 1)
+            continue
+        }
         st = skip_attrs(st)
         let is_pub_decl = peek_k(st) == 14
         st = skip_vis(st)
@@ -3725,7 +3845,7 @@ fun prescan_decls(st_in: Comp) -> Comp {
             }
             let bpos = st.pos
             let v_p = st.v2
-            let pub_flag = if is_pub_decl || fn_name == "main" { 1 } else { 0 }
+            let pub_flag = if in_imported == 1 { 2 } else if is_pub_decl || fn_name == "main" { 1 } else { 0 }
             let next_v2_fn = V2Tables(
                 ro_kinds: v_p.ro_kinds, ro_hex: v_p.ro_hex, ro_byte_lens: v_p.ro_byte_lens,
                 target_ver: v_p.target_ver, enable_dce: v_p.enable_dce,
@@ -7603,81 +7723,142 @@ fun compile_stmt(st_in: Comp) -> Comp {
     return set_last_ty(st, 0)
 }
 
+fun compile_one_function(st_in: Comp, fi: Int) -> Comp {
+    let st = st_in
+    let istart = list_length(st.ins)
+    let lstart = list_length(st.all_loc_types)
+    st = Comp(
+        ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+        pos: st.fn_body_pos[fi], tok_cnt: st.tok_cnt,
+        st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
+        fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+        fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+        fn_ret: st.fn_ret, fn_lstart: st.fn_lstart, fn_lcnt: st.fn_lcnt,
+        fn_istart: st.fn_istart, fn_icnt: st.fn_icnt, fn_body_pos: st.fn_body_pos,
+        par_names: st.par_names, par_types: st.par_types, all_loc_types: st.all_loc_types,
+        cur_fn: fi, cur_pstart: st.fn_pstart[fi], cur_pcnt: st.fn_pcnt[fi],
+        cur_ret: st.fn_ret[fi],
+        cur_loc_names: List<String>(), cur_loc_types: List<Int>(),
+        cur_ins_start: istart, ins: st.ins, last_ty: 0, ext: st.ext, v2: st.v2
+    )
+    if st.fn_body_pos[fi] < 0 {
+        st = compile_synth_eq_fn(st, fi)
+    } else {
+        st = compile_block(st)
+    }
+    if !st.ok { return st }
+    let icnt = list_length(st.ins) - istart
+    if st.cur_ret == 0 {
+        if icnt == 0 || st.ins[list_length(st.ins) - 1].op != 7 {
+            st = emit(st, 7, 0, 0, "")
+            icnt = icnt + 1
+        }
+    } else {
+        // Ensure no jump target points to `== icnt` (e.g. guarded non-exhaustive match at tail of fn)
+        let max_jt = -1
+        let ji_chk = 0
+        while ji_chk < icnt {
+            let ins_c = st.ins[istart + ji_chk]
+            if (ins_c.op == 16 || ins_c.op == 17) && ins_c.a0 > max_jt {
+                max_jt = ins_c.a0
+            }
+            ji_chk = ji_chk + 1
+        }
+        if max_jt >= icnt {
+            st = emit(st, 2, 0, 0, "")
+            st = emit(st, 8, 0, 0, "")
+            st = emit(st, 7, 0, 0, "")
+            icnt = icnt + 3
+        }
+    }
+    let lcnt = list_length(st.cur_loc_types)
+    let locs = st.all_loc_types
+    let li = 0
+    while li < lcnt {
+        locs = list_append(locs, st.cur_loc_types[li])
+        li = li + 1
+    }
+    return Comp(
+        ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+        pos: st.pos, tok_cnt: st.tok_cnt,
+        st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
+        fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+        fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+        fn_ret: st.fn_ret,
+        fn_lstart: list_set(st.fn_lstart, fi, lstart),
+        fn_lcnt: list_set(st.fn_lcnt, fi, lcnt),
+        fn_istart: list_set(st.fn_istart, fi, istart),
+        fn_icnt: list_set(st.fn_icnt, fi, icnt),
+        fn_body_pos: st.fn_body_pos,
+        par_names: st.par_names, par_types: st.par_types, all_loc_types: locs,
+        cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
+        cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
+        cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: st.last_ty, ext: st.ext, v2: st.v2
+    )
+}
+
 fun compile_all_functions(st_in: Comp) -> Comp {
     let st = st_in
-    let fi = 0
-    while st.ok && fi < list_length(st.fn_names) {
-        let istart = list_length(st.ins)
-        let lstart = list_length(st.all_loc_types)
-        st = Comp(
-            ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
-            pos: st.fn_body_pos[fi], tok_cnt: st.tok_cnt,
-            st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
-            fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
-            fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
-            fn_ret: st.fn_ret, fn_lstart: st.fn_lstart, fn_lcnt: st.fn_lcnt,
-            fn_istart: st.fn_istart, fn_icnt: st.fn_icnt, fn_body_pos: st.fn_body_pos,
-            par_names: st.par_names, par_types: st.par_types, all_loc_types: st.all_loc_types,
-            cur_fn: fi, cur_pstart: st.fn_pstart[fi], cur_pcnt: st.fn_pcnt[fi],
-            cur_ret: st.fn_ret[fi],
-            cur_loc_names: List<String>(), cur_loc_types: List<Int>(),
-            cur_ins_start: istart, ins: st.ins, last_ty: 0, ext: st.ext, v2: st.v2
-        )
-        if st.fn_body_pos[fi] < 0 {
-            st = compile_synth_eq_fn(st, fi)
-        } else {
-            st = compile_block(st)
+    if st.v2.enable_dce == 0 {
+        let fi = 0
+        while st.ok && fi < list_length(st.fn_names) {
+            st = compile_one_function(st, fi)
+            fi = fi + 1
         }
+        return st
+    }
+    // Demand-driven reachable compilation (skips unreferenced imported `qi_std` functions!)
+    let init_n = list_length(st.fn_names)
+    let seen = make_zero_int_list(init_n)
+    let work = List<Int>()
+    let ri = 0
+    while ri < init_n {
+        let fp_r = if ri < list_length(st.v2.fn_pub) { st.v2.fn_pub[ri] } else { 0 }
+        let fn_r = st.fn_names[ri]
+        let is_root_r = fp_r == 1 || (fp_r == 0 && !is_imported_or_synth_fn(fn_r)) || fn_r == "main"
+        if is_root_r {
+            seen = list_set(seen, ri, 1)
+            work = list_append(work, ri)
+        }
+        ri = ri + 1
+    }
+    if list_length(work) == 0 && init_n > 0 {
+        seen = list_set(seen, 0, 1)
+        work = list_append(work, 0)
+    }
+    let wi = 0
+    while st.ok && wi < list_length(work) {
+        let fi = work[wi]
+        wi = wi + 1
+        let prev_fn_cnt = list_length(st.fn_names)
+        st = compile_one_function(st, fi)
         if !st.ok { return st }
-        let icnt = list_length(st.ins) - istart
-        if st.cur_ret == 0 {
-            if icnt == 0 || st.ins[list_length(st.ins) - 1].op != 7 {
-                st = emit(st, 7, 0, 0, "")
-                icnt = icnt + 1
-            }
-        } else {
-            // Ensure no jump target points to `== icnt` (e.g. guarded non-exhaustive match at tail of fn)
-            let max_jt = -1
-            let ji_chk = 0
-            while ji_chk < icnt {
-                let ins_c = st.ins[istart + ji_chk]
-                if (ins_c.op == 16 || ins_c.op == 17) && ins_c.a0 > max_jt {
-                    max_jt = ins_c.a0
-                }
-                ji_chk = ji_chk + 1
-            }
-            if max_jt >= icnt {
-                st = emit(st, 2, 0, 0, "")
-                st = emit(st, 8, 0, 0, "")
-                st = emit(st, 7, 0, 0, "")
-                icnt = icnt + 3
-            }
+        let new_fn_cnt = list_length(st.fn_names)
+        while list_length(seen) < new_fn_cnt {
+            seen = list_append(seen, 0)
         }
-        let lcnt = list_length(st.cur_loc_types)
-        let locs = st.all_loc_types
-        let li = 0
-        while li < lcnt {
-            locs = list_append(locs, st.cur_loc_types[li])
-            li = li + 1
+        let s_new = prev_fn_cnt
+        while s_new < new_fn_cnt {
+            if seen[s_new] == 0 {
+                seen = list_set(seen, s_new, 1)
+                work = list_append(work, s_new)
+            }
+            s_new = s_new + 1
         }
-        st = Comp(
-            ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
-            pos: st.pos, tok_cnt: st.tok_cnt,
-            st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
-            fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
-            fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
-            fn_ret: st.fn_ret,
-            fn_lstart: list_set(st.fn_lstart, fi, lstart),
-            fn_lcnt: list_set(st.fn_lcnt, fi, lcnt),
-            fn_istart: list_set(st.fn_istart, fi, istart),
-            fn_icnt: list_set(st.fn_icnt, fi, icnt),
-            fn_body_pos: st.fn_body_pos,
-            par_names: st.par_names, par_types: st.par_types, all_loc_types: locs,
-            cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
-            cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
-            cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: st.last_ty, ext: st.ext, v2: st.v2
-        )
-        fi = fi + 1
+        let ist = st.fn_istart[fi]
+        let ic = st.fn_icnt[fi]
+        let ck = 0
+        while ck < ic {
+            let ins_e = st.ins[ist + ck]
+            let tgt_e = -1
+            if ins_e.op == 9 { tgt_e = ins_e.a0 }
+            else if ins_e.op == 80 { tgt_e = ins_e.a1 / 65536 }
+            if tgt_e >= 0 && tgt_e < list_length(seen) && seen[tgt_e] == 0 {
+                seen = list_set(seen, tgt_e, 1)
+                work = list_append(work, tgt_e)
+            }
+            ck = ck + 1
+        }
     }
     return st
 }
@@ -7803,10 +7984,10 @@ fun compute_dce_plan(st: Comp) -> DcePlan {
     let queue = List<Int>()
     let i = 0
     while i < fn_cnt {
-        let is_pub = if i < list_length(st.v2.fn_pub) { st.v2.fn_pub[i] == 1 } else { false }
+        let fp_d = if i < list_length(st.v2.fn_pub) { st.v2.fn_pub[i] } else { 0 }
         let fname = st.fn_names[i]
-        let is_root_user = !is_imported_or_synth_fn(fname)
-        if is_pub || fname == "main" || is_root_user {
+        let is_root_user = fp_d == 1 || (fp_d == 0 && !is_imported_or_synth_fn(fname)) || fname == "main"
+        if is_root_user {
             if mark[i] == 0 {
                 mark = list_set(mark, i, 1)
                 queue = list_append(queue, i)
@@ -8019,6 +8200,50 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
         ki = ki + 1
     }
 
+    // Resolve valid 0-arity entry function (required by `lyi_bytecode::verifier` for library modules without `main`)
+    let raw_entry = find_fn(st, "main")
+    let entry_fn = -1
+    if raw_entry >= 0 {
+        let mapped = dce.old_to_new[raw_entry]
+        if mapped >= 0 && st.fn_pcnt[raw_entry] == 0 {
+            entry_fn = mapped
+        }
+    }
+    if entry_fn < 0 {
+        let ei_s = 0
+        while ei_s < kept_cnt {
+            let ofi_s = dce.kept_fns[ei_s]
+            if st.fn_pcnt[ofi_s] == 0 && st.fn_ret[ofi_s] == 0 {
+                entry_fn = ei_s
+                break
+            }
+            ei_s = ei_s + 1
+        }
+    }
+    let synth_entry = false
+    if entry_fn < 0 {
+        // Synthesize 1-instruction `fun __qi_entry() -> Unit { Return }` so library `.lybc` passes strict Rust verifier!
+        synth_entry = true
+        entry_fn = kept_cnt
+        let ret_hex = encode_instruction_hex(7, 0, 0, "")
+        let ret_len = string_length(ret_hex) / 2
+        let e_off = sec4_total_len
+        sec4_total_len = sec4_total_len + ret_len
+        sec4_hex_chunks = list_append(sec4_hex_chunks, ret_hex)
+        total_kept_ins = total_kept_ins + 1
+        let erec = put_text(List<Int>(), "__qi_entry")
+        erec = put_zero_span(erec)
+        erec = put_u32(erec, 0)
+        erec = put_ref_v2(st, erec, 0)
+        erec = put_u32(erec, 0)
+        erec = put_u32(erec, 1)
+        erec = put_i64(erec, e_off)
+        erec = put_i64(erec, ret_len)
+        sec3 = put_u32(sec3, list_length(erec))
+        sec3 = append_bytes(sec3, erec)
+        kept_cnt = kept_cnt + 1
+    }
+
     // Section 5 (v17 only): `.rodata_tbl` (each record = u32(1+4+blen) + u8(kind) + u32(blen) + raw_bytes)
     let sec5_chunks = List<String>()
     let len5 = 0
@@ -8041,12 +8266,6 @@ fun emit_lybc_v2_hex(st: Comp) -> String {
     let hdr_len = if ver >= 17 { 152 } else { 128 }
     let sec_cnt = if ver >= 17 { 5 } else { 4 }
     let total = hdr_len + len1 + len2 + len3 + len4 + len5
-    let raw_entry = find_fn(st, "main")
-    let entry_fn = 0
-    if raw_entry >= 0 {
-        let mapped = dce.old_to_new[raw_entry]
-        if mapped >= 0 { entry_fn = mapped }
-    }
 
     let hdr = List<Int>()
     hdr = put_u8(hdr, 76)
@@ -8339,6 +8558,81 @@ fun init_comp_state(toks: List<Tok>, src_utf8_len: Int, ver: Int, dce: Int) -> C
     )
 }
 
+fun bindgen_ascii_lower(s: String) -> String {
+    let n = string_length(s)
+    let out = List<String>()
+    let i = 0
+    while i < n {
+        let c = string_char_at(s, i)
+        if c >= 65 && c <= 90 {
+            out = list_append(out, string_from_char(c + 32))
+        } else {
+            out = list_append(out, string_from_char(c))
+        }
+        i = i + 1
+    }
+    return join_str_chunks(out)
+}
+
+fun bindgen_pod_type_bytes(st: Comp, ty: Int, depth: Int) -> Int {
+    if depth > 16 { return -1 }
+    if ty == 2 || ty == 3 || ty == 8 { return 8 }
+    if ty >= 100 && ty < 200 {
+        let sid = ty - 100
+        if sid < 0 || sid >= list_length(st.st_names) { return -1 }
+        if st.ext.st_kind[sid] != 1 { return -1 }
+        let fs = st.st_fstart[sid]
+        let fc = st.st_fcnt[sid]
+        if fc <= 0 { return -1 }
+        let tot = 0
+        let fi = 0
+        while fi < fc {
+            let fb = bindgen_pod_type_bytes(st, st.fld_types[fs + fi], depth + 1)
+            if fb <= 0 { return -1 }
+            tot = tot + fb
+            fi = fi + 1
+        }
+        if st.ext.st_req_size[sid] > 0 { return st.ext.st_req_size[sid] }
+        return tot
+    }
+    return -1
+}
+
+fun bindgen_short_name(sname: String) -> String {
+    let n = string_length(sname)
+    let last_dunder = -1
+    let i = 0
+    while i + 1 < n {
+        if string_char_at(sname, i) == 95 && string_char_at(sname, i + 1) == 95 {
+            last_dunder = i
+        }
+        i = i + 1
+    }
+    if last_dunder >= 0 && last_dunder + 2 < n {
+        return string_slice_chars(sname, last_dunder + 2, n)
+    }
+    return sname
+}
+
+fun bindgen_mark_used_type(st: Comp, used_in: List<Int>, ty: Int, depth: Int) -> List<Int> {
+    if depth > 12 { return used_in }
+    if ty >= 100 && ty < 200 {
+        let sid = ty - 100
+        if sid >= 0 && sid < list_length(used_in) && used_in[sid] == 0 {
+            let used = list_set(used_in, sid, 1)
+            let fs = st.st_fstart[sid]
+            let fc = st.st_fcnt[sid]
+            let k = 0
+            while k < fc {
+                used = bindgen_mark_used_type(st, used, st.fld_types[fs + k], depth + 1)
+                k = k + 1
+            }
+            return used
+        }
+    }
+    return used_in
+}
+
 pub fun bindgen_jin_entry(raw_src: String) -> String {
     let prefix = "std/"
     let src = raw_src
@@ -8360,58 +8654,142 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     st = prescan_decls(st)
     if !st.ok { return "ERR:bindgen:" + st.err }
 
+    let sn = list_length(st.st_names)
+    let used_st = make_zero_int_list(sn)
+    let fn_n_u = list_length(st.fn_names)
+    let ufi = 0
+    while ufi < fn_n_u {
+        let is_pu = if ufi < list_length(st.v2.fn_pub) { st.v2.fn_pub[ufi] == 1 } else { false }
+        if is_pu && st.fn_names[ufi] != "main" {
+            let ups = st.fn_pstart[ufi]
+            let upc = st.fn_pcnt[ufi]
+            let upi = 0
+            while upi < upc {
+                used_st = bindgen_mark_used_type(st, used_st, st.par_types[ups + upi], 0)
+                upi = upi + 1
+            }
+            used_st = bindgen_mark_used_type(st, used_st, st.fn_ret[ufi], 0)
+        }
+        ufi = ufi + 1
+    }
+
     let out = List<String>()
-    out = list_append(out, "// Auto-generated by Pure-Qi v2.0 Native `qi-native bindgen --lang jin-bridge` (0% Rust, RFC-QI-02)\n")
+    out = list_append(out, "module qi_bridge version 1\n\n")
+    out = list_append(out, "# Auto-generated by Pure-Qi v2.1 Native `qi-native bindgen --lang jin-bridge` (0% Rust, RFC-QI-02).\n")
+    out = list_append(out, "# Dual-track pure-Jin zero-drift bridge: W^X x86-64 JIT + VM fallback (POD)\n")
+    out = list_append(out, "# + full QI_BIN_ABI_V1 / zero-copy BytesView execution.\n\n")
     out = list_append(out, "import vm from \"" + prefix + "jin_qi_vm_kernel.lyi\"\n")
     out = list_append(out, "import jit from \"" + prefix + "jin_qi_jit_x64.lyi\"\n")
+    out = list_append(out, "import hp from \"" + prefix + "jin_qi_vm_heap.lyi\"\n")
+    out = list_append(out, "import bw from \"" + prefix + "jin_qi_bin_wire.lyi\"\n")
     out = list_append(out, "import fm from \"" + prefix + "file_mmap.lyi\"\n\n")
-    out = list_append(out, "// Zero-drift BridgeCtx: pre-allocated 64B workspace (wb@0, cb@8, scratch@16)\n")
-    out = list_append(out, "// Both x64 W^X JIT and ARM64/VM fallback execute with STRICT 0 B Arena drift!\n")
-    out = list_append(out, "pub fn bridge_ctx_new(prog: Buffer, vm_h: Buffer) -> Buffer {\n")
-    out = list_append(out, "    let ctx: Buffer = buffer_new(64)\n")
-    out = list_append(out, "    store_int(ctx, 0, 0)\n")
-    out = list_append(out, "    store_int(ctx, 8, 0)\n")
-    out = list_append(out, "    return ctx\n")
-    out = list_append(out, "}\n\n")
 
-    // Emit size constants for every `@layout(c)` / `@repr(c)` struct
+    out = list_append(out, "# ---- One-time reusable workspace & scratch allocators (0 B steady-state Arena drift!) ----\n")
+    out = list_append(out, "export func bridge_ws_new() -> Buffer\n    return vm.vm_ws_new()\nend\n")
+    out = list_append(out, "export func bridge_vm_full_new(dyn_cap: Int) -> Buffer\n    return hp.vm_full_new(dyn_cap)\nend\n")
+    out = list_append(out, "export func bridge_wb_new() -> Buffer\n    return buffer_new(8)\nend\n")
+    out = list_append(out, "export func bridge_cb_new() -> Buffer\n    return buffer_new(8)\nend\n")
+    out = list_append(out, "export func bridge_cancel_set(cb: Buffer, cancelled: Int) -> Unit\n    store_int(cb, 0, cancelled)\nend\n")
+    out = list_append(out, "export func bridge_jit_free(jh: Buffer) -> Unit\n    if jit.jit_ok(jh) then\n        jit.jit_free(jh)\n    end\nend\n\n")
+    out = list_append(out, "export func load_lybc_file(path: Bytes) -> Buffer\n")
+    out = list_append(out, "    var mm: Buffer = fm.mmap_open_ro(path)\n")
+    out = list_append(out, "    if not fm.mmap_ok(mm) then\n        return buffer_new(16)\n    end\n")
+    out = list_append(out, "    var sz: Int = fm.mmap_size(mm)\n")
+    out = list_append(out, "    if sz <= 0 or sz > 16777216 then\n        var _c0: Int = fm.mmap_close(mm)\n        return buffer_new(16)\n    end\n")
+    out = list_append(out, "    var raw: Buffer = buffer_new(sz)\n")
+    out = list_append(out, "    var _rd: Int = fm.mmap_read_into(mm, 0, raw, 0, sz)\n")
+    out = list_append(out, "    var _c1: Int = fm.mmap_close(mm)\n")
+    out = list_append(out, "    return vm.lybc_load_bytes(raw, sz)\nend\n\n")
+
+    // Emit byte-exact `@layout(c)` / POD struct accessors (root structs + imported structs referenced by root `pub fun`!)
+    let emitted_lows = List<String>()
     let si = 0
-    let sn = list_length(st.st_names)
     while si < sn {
-        if st.ext.st_kind[si] == 1 {
-            let sz = st.st_fcnt[si] * 8
-            if st.ext.st_req_size[si] > 0 { sz = st.ext.st_req_size[si] }
-            out = list_append(out, "pub const " + st.st_names[si] + "_BYTES: Int = " + int_to_string(sz) + "\n")
+        let sname = st.st_names[si]
+        let is_synth_arr = string_length(sname) >= 8 && string_slice_chars(sname, 0, 8) == "_qi_arr_"
+        let is_imp_st = string_index_of(sname, "__", 0) >= 0
+        if st.ext.st_kind[si] == 1 && !is_synth_arr && (!is_imp_st || used_st[si] == 1) {
+            let sz = bindgen_pod_type_bytes(st, 100 + si, 0)
+            let short_nm = bindgen_short_name(sname)
+            let low = bindgen_ascii_lower(short_nm)
+            if sz > 0 && list_str_index(emitted_lows, low) < 0 {
+                emitted_lows = list_append(emitted_lows, low)
+                out = list_append(out, "# @layout(c) struct `" + short_nm + "` (" + int_to_string(sz) + " bytes, align 8)\n")
+                out = list_append(out, "export func " + low + "_bytes() -> Int\n    return " + int_to_string(sz) + "\nend\n")
+                let fs = st.st_fstart[si]
+                let fc = st.st_fcnt[si]
+                let foff = 0
+                let k = 0
+                while k < fc {
+                    let fty = st.fld_types[fs + k]
+                    let fsz = bindgen_pod_type_bytes(st, fty, 0)
+                    let fnm = st.fld_names[fs + k]
+                    let off_s = int_to_string(foff)
+                    out = list_append(out, "export func " + low + "_off_" + fnm + "() -> Int\n    return " + off_s + "\nend\n")
+                    if fty == 2 || fty == 3 {
+                        out = list_append(out, "export func " + low + "_get_" + fnm + "(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_s + ")\nend\n")
+                        out = list_append(out, "export func " + low + "_set_" + fnm + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_s + ", v)\nend\n")
+                    } else if fty == 8 {
+                        out = list_append(out, "export func " + low + "_get_" + fnm + "_bits(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_s + ")\nend\n")
+                        out = list_append(out, "export func " + low + "_set_" + fnm + "_bits(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_s + ", v)\nend\n")
+                    }
+                    foff = foff + fsz
+                    k = k + 1
+                }
+                out = list_append(out, "\n")
+            }
         }
         si = si + 1
     }
-    out = list_append(out, "\n")
 
-    // Emit dual-track wrapper declarations for every `pub fun`
+    // Emit dual-track Jin wrappers for every root `pub fun` (`fn_pub[fi] == 1`)
     let fi = 0
     let fn_n = list_length(st.fn_names)
     while fi < fn_n {
         let is_p = if fi < list_length(st.v2.fn_pub) { st.v2.fn_pub[fi] == 1 } else { false }
-        if is_p {
-            let fname = st.fn_names[fi]
+        let fname = st.fn_names[fi]
+        if is_p && fname != "main" {
             let ps = st.fn_pstart[fi]
             let pc = st.fn_pcnt[fi]
-            let has_view = false
-            let has_str = false
+            let rty = st.fn_ret[fi]
+            let in_bytes = 0
+            let all_pod_in = true
             let pi = 0
             while pi < pc {
-                let pt = st.par_types[ps + pi]
-                if pt == 10 { has_view = true }
-                if pt == 1 { has_str = true }
+                let pb = bindgen_pod_type_bytes(st, st.par_types[ps + pi], 0)
+                if pb <= 0 {
+                    all_pod_in = false
+                } else {
+                    in_bytes = in_bytes + pb
+                }
                 pi = pi + 1
             }
-            let track = if has_str { "QI_BIN_ABI_V1" } else if has_view { "WX_JIT_V17_VIEW" } else { "WX_JIT_POD" }
-            out = list_append(out, "// [" + track + "] pub fun " + fname + " (argc=" + int_to_string(pc) + ")\n")
-            out = list_append(out, "pub fn call_" + fname + "(prog: Buffer, vm_h: Buffer, ctx: Buffer, in_buf: Buffer, out_buf: Buffer) -> Int {\n")
-            out = list_append(out, "    store_int(ctx, 0, 0)\n")
-            out = list_append(out, "    store_int(ctx, 8, 0)\n")
-            out = list_append(out, "    return 0\n")
-            out = list_append(out, "}\n\n")
+            let out_bytes = if rty == 0 { 8 } else { bindgen_pod_type_bytes(st, rty, 0) }
+            if all_pod_in && out_bytes > 0 {
+                let ibs = int_to_string(in_bytes)
+                let obs = int_to_string(out_bytes)
+                out = list_append(out, "# Track A (POD / W^X JIT + 0B-drift VM fallback): Qi `" + fname + "` (" + ibs + "B in -> " + obs + "B out)\n")
+                out = list_append(out, "export func find_" + fname + "(prog: Buffer) -> Int\n    return vm.lybc_find_function(prog, \"" + fname + "\")\nend\n")
+                out = list_append(out, "export func jit_" + fname + "(prog: Buffer) -> Buffer\n    var fid: Int = find_" + fname + "(prog)\n    if fid < 0 then\n        return buffer_new(16)\n    end\n    return jit.jit_compile_lybc_fn(prog, fid)\nend\n")
+                out = list_append(out, "export func call_" + fname + "_pod(prog: Buffer, jh: Buffer, ws: Buffer, wb: Buffer, cb: Buffer, fid: Int, in_buf: Buffer, out_buf: Buffer, max_inst: Int) -> Int\n")
+                out = list_append(out, "    if jit.jit_ok(jh) then\n        return jit.jit_exec_pod_batch(jh, 1, in_buf, " + ibs + ", out_buf, " + obs + ", max_inst, load_int(cb, 0))\n    end\n")
+                out = list_append(out, "    return vm.lybc_exec_pod(prog, ws, fid, in_buf, 0, " + ibs + ", out_buf, 0, " + obs + ", wb, max_inst, 0, cb)\nend\n")
+                out = list_append(out, "export func call_" + fname + "_pod_batch(prog: Buffer, jh: Buffer, ws: Buffer, wb: Buffer, cb: Buffer, fid: Int, count: Int, in_buf: Buffer, out_buf: Buffer, max_inst: Int) -> Int\n")
+                out = list_append(out, "    if jit.jit_ok(jh) then\n        return jit.jit_exec_pod_batch(jh, count, in_buf, count * " + ibs + ", out_buf, count * " + obs + ", max_inst, load_int(cb, 0))\n    end\n")
+                out = list_append(out, "    var bi: Int = 0\n    while bi < count do\n        var rc: Int = vm.lybc_exec_pod(prog, ws, fid, in_buf, bi * " + ibs + ", " + ibs + ", out_buf, bi * " + obs + ", " + obs + ", wb, max_inst, 0, cb)\n        if rc != 0 then\n            return rc\n        end\n        bi = bi + 1\n    end\n    return 0\nend\n\n")
+            } else {
+                out = list_append(out, "# Track B (Pure-Jin QI_BIN_ABI_V1 / zero-copy BytesView, 0 B Arena drift): Qi `" + fname + "` (arity " + int_to_string(pc) + ")\n")
+                out = list_append(out, "export func find_" + fname + "(prog: Buffer) -> Int\n    return vm.lybc_find_function(prog, \"" + fname + "\")\nend\n")
+                out = list_append(out, "export func call_" + fname + "_bin(prog: Buffer, vm_full: Buffer, wb: Buffer, cb: Buffer, fid: Int, req_buf: Buffer, req_len: Int, resp_buf: Buffer, resp_cap: Int, max_inst: Int) -> Int\n")
+                out = list_append(out, "    return vm.lybc_exec_bin(prog, vm_full, fid, req_buf, 0, req_len, resp_buf, 0, resp_cap, wb, max_inst, 0, cb)\nend\n")
+                if pc == 1 && (st.par_types[ps] == 1 || st.par_types[ps] == 10) {
+                    out = list_append(out, "export func call_" + fname + "_str_view(prog: Buffer, vm_full: Buffer, cb: Buffer, fid: Int, view_buf: Buffer, voff: Int, vlen: Int, max_inst: Int) -> Int\n")
+                    out = list_append(out, "    return vm.lybc_exec_str_view(prog, vm_full, fid, view_buf, voff, vlen, max_inst, 0, cb)\nend\n")
+                    out = list_append(out, "export func call_" + fname + "_str(prog: Buffer, vm_full: Buffer, wb: Buffer, cb: Buffer, req_buf: Buffer, resp_buf: Buffer, resp_cap: Int, fid: Int, text: Bytes, max_inst: Int) -> Int\n")
+                    out = list_append(out, "    var p0: Int = bw.wire_begin_req(req_buf, 1)\n    var p1: Int = bw.wire_put_str(req_buf, p0, text)\n    return vm.lybc_exec_bin(prog, vm_full, fid, req_buf, 0, p1, resp_buf, 0, resp_cap, wb, max_inst, 0, cb)\nend\n")
+                }
+                out = list_append(out, "\n")
+            }
         }
         fi = fi + 1
     }
@@ -8459,4 +8837,3 @@ pub fun check_qi_json(raw_src: String) -> String {
 }
 
 fun main() {}
-

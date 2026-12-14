@@ -1,0 +1,1516 @@
+module qi_lybc_aot_to_jin version 1
+
+# =============================================================================
+# QI V2.2 NATIVE: 0%-Rust Pure-Jin `.lybc` -> `.lyi` Native x86-64 AOT Compiler
+#
+# Compiles Pure-Qi self-hosted compiler bytecode (`qic_v2.lybc`, 156 fns,
+# 42,271 insts, 43 opcodes) directly into compact, ultra-fast native Jin code
+# (`qic_v2_native_aot.lyi`) with:
+#   - Embedded deduplicated ~9.4 KB string pool (0 ms loading qic_v2.lybc!)
+#   - Intra-block symbolic leaf folding (Const/LoadParam/LoadLocal -> 0 extra moves!)
+#   - Direct `Op + StoreLocal` target fusion (`l3 = l3 + 1`, `l6 = rf(vm, l5, 2)`)
+#   - `Cmp + JumpIfFalse` branch fusion (`if l1 >= l2 then bb = N; continue end`)
+#   - Balanced O(log B) binary-tree basic-block dispatch + 1-block fast path
+#   - ~3.5x smaller token/AST footprint (fits comfortably inside Jin 0.42.0 limits!)
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import kv from "qi_vm_kernel_fast.lyi"
+
+func out_s(s: Bytes) -> Unit
+    var _w: Int = write_stdout(s)
+end
+
+func out_i(v: Int) -> Unit
+    var _w: Int = write_stdout(int_bytes(v))
+end
+
+func err_ln(s: Bytes) -> Unit
+    var _w: Int = write_stderr(s)
+    var _w2: Int = write_stderr("\n")
+end
+
+func get_arg(idx: Int) -> Bytes
+    var buf: Buffer = buffer_new(4096)
+    var n: Int = arg(idx, buf)
+    if n < 0 then
+        return ""
+    end
+    return buffer_bytes(buf, 0, n)
+end
+
+# ---- Fast Output Text Builder ----
+
+func emit_str(ob: Buffer, pos_box: Buffer, s: Bytes) -> Unit
+    var p: Int = load_int(pos_box, 0)
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        buffer_set(ob, p + i, byte_at(s, i))
+        i = i + 1
+    end
+    store_int(pos_box, 0, p + n)
+end
+
+func emit_int(ob: Buffer, pos_box: Buffer, v: Int) -> Unit
+    if v == (-9223372036854775807 - 1) then
+        emit_str(ob, pos_box, "(-9223372036854775807 - 1)")
+        return
+    end
+    emit_str(ob, pos_box, int_bytes(v))
+end
+
+func emit_nl(ob: Buffer, pos_box: Buffer) -> Unit
+    var p: Int = load_int(pos_box, 0)
+    buffer_set(ob, p, to_byte(10))
+    store_int(pos_box, 0, p + 1)
+end
+
+func buf_slice_eq(a: Buffer, aoff: Int, b: Buffer, boff: Int, n: Int) -> Bool
+    var i: Int = 0
+    while i < n do
+        if buffer_get(a, aoff + i) != buffer_get(b, boff + i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func prog_fn_name_eq(prog: Buffer, fi: Int, target: Bytes) -> Bool
+    var fe: Int = load_int(prog, 40) + fi * 64
+    var noff: Int = load_int(prog, fe + 0)
+    var nlen: Int = load_int(prog, fe + 8)
+    if nlen != byte_count(target) then
+        return false
+    end
+    var i: Int = 0
+    while i < nlen do
+        if buffer_get(prog, noff + i) != byte_at(target, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+# ---- Build Deduplicated String Pool ----
+
+func build_dedup_str_pool(prog: Buffer, sp_buf: Buffer, sp_len_box: Buffer, const_sid_map: Buffer) -> Int
+    var total_insts: Int = load_int(prog, 32)
+    var code_tbl: Int = load_int(prog, 48)
+    var uniq_offs: Buffer = buffer_new(4096 * 8)
+    var uniq_lens: Buffer = buffer_new(4096 * 8)
+    var u_cnt: Int = 0
+    var sp_pos: Int = 0
+
+    var g: Int = 0
+    while g < total_insts do
+        var ioff: Int = code_tbl + g * 16
+        var pk: Int = load_int(prog, ioff + 0)
+        var op: Int = bit_and(pk, 255)
+        if op == 1 then
+            var soff: Int = load_int(prog, ioff + 8)
+            var slen: Int = bit_and(bit_shr(pk, 32), 4294967295)
+            var found_off: Int = -1
+            var ui: Int = 0
+            while ui < u_cnt do
+                if load_int(uniq_lens, ui * 8) == slen then
+                    var uo: Int = load_int(uniq_offs, ui * 8)
+                    if buf_slice_eq(sp_buf, uo, prog, soff, slen) then
+                        found_off = uo
+                        break
+                    end
+                end
+                ui = ui + 1
+            end
+            if found_off < 0 then
+                found_off = sp_pos
+                var bi: Int = 0
+                while bi < slen do
+                    buffer_set(sp_buf, sp_pos + bi, buffer_get(prog, soff + bi))
+                    bi = bi + 1
+                end
+                store_int(uniq_offs, u_cnt * 8, found_off)
+                store_int(uniq_lens, u_cnt * 8, slen)
+                u_cnt = u_cnt + 1
+                sp_pos = sp_pos + slen
+            end
+            var raw_enc: Int = bit_or(found_off, bit_shl(slen, 32))
+            store_int(const_sid_map, g * 8, -1 - raw_enc)
+        end
+        g = g + 1
+    end
+    store_int(sp_len_box, 0, sp_pos)
+    return u_cnt
+end
+
+# ---- Symbolic Operand Stack Helpers (Zero Redundant Moves!) ----
+# sym_kind[slot]: 0 = materialized s<slot>, 1 = const int/bool/str literal, 2 = p<idx>, 3 = l<idx>
+
+func emit_opnd(ob: Buffer, pos_box: Buffer, sym_k: Buffer, sym_v: Buffer, slot: Int) -> Unit
+    var k: Int = load_int(sym_k, slot * 8)
+    var v: Int = load_int(sym_v, slot * 8)
+    if k == 1 then
+        emit_int(ob, pos_box, v)
+        return
+    end
+    if k == 2 then
+        emit_str(ob, pos_box, "p")
+        emit_int(ob, pos_box, v)
+        return
+    end
+    if k == 3 then
+        emit_str(ob, pos_box, "l")
+        emit_int(ob, pos_box, v)
+        return
+    end
+    emit_str(ob, pos_box, "s")
+    emit_int(ob, pos_box, slot)
+end
+
+func flush_local_alias(ob: Buffer, pos_box: Buffer, sym_k: Buffer, sym_v: Buffer, lim_sp: Int, loc_idx: Int) -> Unit
+    var j: Int = 0
+    while j < lim_sp do
+        if load_int(sym_k, j * 8) == 3 and load_int(sym_v, j * 8) == loc_idx then
+            emit_str(ob, pos_box, "s")
+            emit_int(ob, pos_box, j)
+            emit_str(ob, pos_box, " = l")
+            emit_int(ob, pos_box, loc_idx)
+            emit_nl(ob, pos_box)
+            store_int(sym_k, j * 8, 0)
+        end
+        j = j + 1
+    end
+end
+
+func flush_all_sym(ob: Buffer, pos_box: Buffer, sym_k: Buffer, sym_v: Buffer, n_sp: Int) -> Unit
+    var j: Int = 0
+    while j < n_sp do
+        var k: Int = load_int(sym_k, j * 8)
+        if k != 0 then
+            emit_str(ob, pos_box, "s")
+            emit_int(ob, pos_box, j)
+            emit_str(ob, pos_box, " = ")
+            emit_opnd(ob, pos_box, sym_k, sym_v, j)
+            emit_nl(ob, pos_box)
+            store_int(sym_k, j * 8, 0)
+        end
+        j = j + 1
+    end
+end
+
+# Check if next instruction in the same basic block is `StoreLocal(loc_a)` consuming this result
+func peek_next_store_local(prog: Buffer, code_tbl: Int, code_start: Int, pc: Int, b_en: Int) -> Int
+    if pc + 1 >= b_en then
+        return -1
+    end
+    var pk: Int = load_int(prog, code_tbl + (code_start + pc + 1) * 16)
+    if bit_and(pk, 255) == 14 then
+        return bit_and(bit_shr(pk, 8), 16777215)
+    end
+    return -1
+end
+
+func emit_dst_lhs(ob: Buffer, pos_box: Buffer, sym_k: Buffer, sym_v: Buffer, dst_sp: Int, fused_loc: Int) -> Unit
+    if fused_loc >= 0 then
+        flush_local_alias(ob, pos_box, sym_k, sym_v, dst_sp, fused_loc)
+        emit_str(ob, pos_box, "l")
+        emit_int(ob, pos_box, fused_loc)
+        emit_str(ob, pos_box, " = ")
+    else
+        emit_str(ob, pos_box, "s")
+        emit_int(ob, pos_box, dst_sp)
+        emit_str(ob, pos_box, " = ")
+        store_int(sym_k, dst_sp * 8, 0)
+    end
+end
+
+# ---- Emit Basic Block Body (`bb_id`) with Fallthrough Block Chaining! ----
+
+func emit_block(
+    ob: Buffer, pos_box: Buffer, prog: Buffer, const_sid_map: Buffer,
+    code_start: Int, f_icnt: Int,
+    bb_id: Int, bb_cnt: Int, bb_starts: Buffer, bb_ends: Buffer,
+    pc_to_bb: Buffer, sp_at: Buffer, fn_ret_unit: Buffer,
+    sym_k: Buffer, sym_v: Buffer, bb_inlined: Buffer
+) -> Unit
+    var code_tbl: Int = load_int(prog, 48)
+    var cur_bb: Int = bb_id
+    while true do
+        var b_st: Int = load_int(bb_starts, cur_bb * 8)
+        var b_en: Int = load_int(bb_ends, cur_bb * 8)
+        var init_sp: Int = load_int(sp_at, b_st * 8)
+        if init_sp < 0 then
+            emit_str(ob, pos_box, "return 0\n")
+            return
+        end
+        var zi: Int = 0
+        while zi < 128 do
+            store_int(sym_k, zi * 8, 0)
+            zi = zi + 1
+        end
+
+        var pc: Int = b_st
+        var cur_out_sp: Int = init_sp
+        var terminated: Bool = false
+        var fallthrough_next: Bool = false
+
+        while pc < b_en do
+            var sp: Int = load_int(sp_at, pc * 8)
+            if sp < 0 then
+                pc = pc + 1
+                continue
+            end
+            cur_out_sp = sp
+            var gidx: Int = code_start + pc
+            var ioff: Int = code_tbl + gidx * 16
+            var pk: Int = load_int(prog, ioff + 0)
+            var imm: Int = load_int(prog, ioff + 8)
+            var op: Int = bit_and(pk, 255)
+            var a: Int = bit_and(bit_shr(pk, 8), 16777215)
+            var b: Int = bit_and(bit_shr(pk, 32), 4294967295)
+
+            if op == 1 then
+                store_int(sym_k, sp * 8, 1)
+                store_int(sym_v, sp * 8, load_int(const_sid_map, gidx * 8))
+                cur_out_sp = sp + 1
+                pc = pc + 1
+                continue
+            end
+            if op == 2 or op == 20 then
+                store_int(sym_k, sp * 8, 1)
+                store_int(sym_v, sp * 8, imm)
+                cur_out_sp = sp + 1
+                pc = pc + 1
+                continue
+            end
+            if op == 10 then
+                store_int(sym_k, sp * 8, 2)
+                store_int(sym_v, sp * 8, a)
+                cur_out_sp = sp + 1
+                pc = pc + 1
+                continue
+            end
+            if op == 15 then
+                store_int(sym_k, sp * 8, 3)
+                store_int(sym_v, sp * 8, a)
+                cur_out_sp = sp + 1
+                pc = pc + 1
+                continue
+            end
+
+            if op == 14 then
+                flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 1, a)
+                if not (load_int(sym_k, (sp - 1) * 8) == 3 and load_int(sym_v, (sp - 1) * 8) == a) then
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, a)
+                    emit_str(ob, pos_box, " = ")
+                    emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                    emit_nl(ob, pos_box)
+                end
+                cur_out_sp = sp - 1
+                pc = pc + 1
+                continue
+            end
+
+            if op == 7 then
+                emit_str(ob, pos_box, "return 0\n")
+                terminated = true
+                pc = pc + 1
+                continue
+            end
+            if op == 11 then
+                emit_str(ob, pos_box, "return ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_nl(ob, pos_box)
+                terminated = true
+                pc = pc + 1
+                continue
+            end
+
+            if op == 17 then
+                flush_all_sym(ob, pos_box, sym_k, sym_v, sp)
+                var t17: Int = load_int(pc_to_bb, a * 8)
+                if t17 > cur_bb and to_int(buffer_get(bb_inlined, t17)) != 0 then
+                    cur_bb = t17
+                    fallthrough_next = true
+                    terminated = true
+                    pc = pc + 1
+                    continue
+                end
+                if t17 <= cur_bb then
+                    emit_str(ob, pos_box, "if load_int(vm, 0) != 0 then\nreturn 0\nend\n")
+                end
+                emit_str(ob, pos_box, "bb = ")
+                emit_int(ob, pos_box, t17)
+                emit_str(ob, pos_box, "\ncontinue\n")
+                terminated = true
+                pc = pc + 1
+                continue
+            end
+            if op == 16 then
+                flush_all_sym(ob, pos_box, sym_k, sym_v, sp - 1)
+                var t16: Int = load_int(pc_to_bb, a * 8)
+                var inl_f16: Bool = (t16 > cur_bb and to_int(buffer_get(bb_inlined, t16)) != 0)
+                var inl_t16: Bool = (cur_bb + 1 < bb_cnt and to_int(buffer_get(bb_inlined, cur_bb + 1)) != 0)
+                if inl_f16 and inl_t16 then
+                    emit_str(ob, pos_box, "if ")
+                    emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                    emit_str(ob, pos_box, " != 0 then\n")
+                    emit_block(ob, pos_box, prog, const_sid_map, code_start, f_icnt, cur_bb + 1, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, bb_inlined)
+                    emit_str(ob, pos_box, "end\n")
+                    cur_bb = t16
+                    fallthrough_next = true
+                else
+                    if inl_f16 then
+                        emit_str(ob, pos_box, "if ")
+                        emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                        emit_str(ob, pos_box, " != 0 then\n")
+                        if cur_bb + 1 < bb_cnt then
+                            emit_str(ob, pos_box, "bb = ")
+                            emit_int(ob, pos_box, cur_bb + 1)
+                            emit_str(ob, pos_box, "\ncontinue\n")
+                        else
+                            emit_str(ob, pos_box, "return 0\n")
+                        end
+                        emit_str(ob, pos_box, "end\n")
+                        cur_bb = t16
+                        fallthrough_next = true
+                    else
+                        emit_str(ob, pos_box, "if ")
+                        emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                        emit_str(ob, pos_box, " == 0 then\n")
+                        if t16 <= cur_bb then
+                            emit_str(ob, pos_box, "if load_int(vm, 0) != 0 then\nreturn 0\nend\n")
+                        end
+                        emit_str(ob, pos_box, "bb = ")
+                        emit_int(ob, pos_box, t16)
+                        emit_str(ob, pos_box, "\ncontinue\nend\n")
+                        if inl_t16 then
+                            cur_bb = cur_bb + 1
+                            fallthrough_next = true
+                        else
+                            if cur_bb + 1 < bb_cnt then
+                                emit_str(ob, pos_box, "bb = ")
+                                emit_int(ob, pos_box, cur_bb + 1)
+                                emit_str(ob, pos_box, "\ncontinue\n")
+                            else
+                                emit_str(ob, pos_box, "return 0\n")
+                            end
+                        end
+                    end
+                end
+                terminated = true
+                pc = pc + 1
+                continue
+            end
+
+            if op == 9 then
+                var is_u: Int = load_int(fn_ret_unit, a * 8)
+                var base_sp: Int = sp - b
+                var fl_c: Int = -1
+                if is_u == 0 then
+                    fl_c = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                end
+                if is_u != 0 then
+                    emit_str(ob, pos_box, "_u = ")
+                else
+                    if fl_c >= 0 then
+                        flush_local_alias(ob, pos_box, sym_k, sym_v, base_sp, fl_c)
+                        emit_str(ob, pos_box, "l")
+                        emit_int(ob, pos_box, fl_c)
+                        emit_str(ob, pos_box, " = ")
+                    else
+                        emit_str(ob, pos_box, "s")
+                        emit_int(ob, pos_box, base_sp)
+                        emit_str(ob, pos_box, " = ")
+                    end
+                end
+                emit_str(ob, pos_box, "qf_")
+                emit_int(ob, pos_box, a)
+                emit_str(ob, pos_box, "(prog, vm, vb")
+                var ai: Int = 0
+                while ai < b do
+                    emit_str(ob, pos_box, ", ")
+                    emit_opnd(ob, pos_box, sym_k, sym_v, base_sp + ai)
+                    ai = ai + 1
+                end
+                emit_str(ob, pos_box, ")\n")
+                if is_u == 0 and fl_c < 0 then
+                    store_int(sym_k, base_sp * 8, 0)
+                end
+                if is_u != 0 then
+                    cur_out_sp = base_sp
+                    pc = pc + 1
+                else
+                    if fl_c >= 0 then
+                        cur_out_sp = base_sp
+                        pc = pc + 2
+                    else
+                        cur_out_sp = base_sp + 1
+                        pc = pc + 1
+                    end
+                end
+                continue
+            end
+
+            if op == 21 then
+                var fl21: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl21 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 1, fl21)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl21)
+                    emit_str(ob, pos_box, " = 0 - ")
+                    emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                    emit_nl(ob, pos_box)
+                    cur_out_sp = sp - 1
+                    pc = pc + 2
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 1)
+                    emit_str(ob, pos_box, " = 0 - ")
+                    emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                    emit_nl(ob, pos_box)
+                    store_int(sym_k, (sp - 1) * 8, 0)
+                    cur_out_sp = sp
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op == 22 or op == 24 or op == 25 then
+                var fl22: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl22 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 2, fl22)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl22)
+                    emit_str(ob, pos_box, " = ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 2)
+                    emit_str(ob, pos_box, " = ")
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                if op == 22 then
+                    emit_str(ob, pos_box, " * ")
+                else
+                    if op == 24 then
+                        emit_str(ob, pos_box, " + ")
+                    else
+                        emit_str(ob, pos_box, " - ")
+                    end
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_nl(ob, pos_box)
+                if fl22 >= 0 then
+                    cur_out_sp = sp - 2
+                    pc = pc + 2
+                else
+                    store_int(sym_k, (sp - 2) * 8, 0)
+                    cur_out_sp = sp - 1
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op == 23 then
+                var fl23: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl23 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 2, fl23)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl23)
+                    emit_str(ob, pos_box, " = idiv(vm, ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 2)
+                    emit_str(ob, pos_box, " = idiv(vm, ")
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                emit_str(ob, pos_box, ", ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_str(ob, pos_box, ")\n")
+                if fl23 >= 0 then
+                    cur_out_sp = sp - 2
+                    pc = pc + 2
+                else
+                    store_int(sym_k, (sp - 2) * 8, 0)
+                    cur_out_sp = sp - 1
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op >= 26 and op <= 31 then
+                if pc + 1 < b_en then
+                    var pk_n: Int = load_int(prog, code_tbl + (code_start + pc + 1) * 16)
+                    if bit_and(pk_n, 255) == 16 then
+                        flush_all_sym(ob, pos_box, sym_k, sym_v, sp - 2)
+                        var tgt_f: Int = load_int(pc_to_bb, bit_and(bit_shr(pk_n, 8), 16777215) * 8)
+                        var inl_f: Bool = (tgt_f > cur_bb and to_int(buffer_get(bb_inlined, tgt_f)) != 0)
+                        var inl_t: Bool = (cur_bb + 1 < bb_cnt and to_int(buffer_get(bb_inlined, cur_bb + 1)) != 0)
+                        if inl_f then
+                            emit_str(ob, pos_box, "if ")
+                            emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                            if op == 26 then
+                                emit_str(ob, pos_box, " < ")
+                            else
+                                if op == 27 then
+                                    emit_str(ob, pos_box, " <= ")
+                                else
+                                    if op == 28 then
+                                        emit_str(ob, pos_box, " > ")
+                                    else
+                                        if op == 29 then
+                                            emit_str(ob, pos_box, " >= ")
+                                        else
+                                            if op == 30 then
+                                                emit_str(ob, pos_box, " == ")
+                                            else
+                                                emit_str(ob, pos_box, " != ")
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                            emit_str(ob, pos_box, " then\n")
+                            if inl_t then
+                                emit_block(ob, pos_box, prog, const_sid_map, code_start, f_icnt, cur_bb + 1, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, bb_inlined)
+                            else
+                                if cur_bb + 1 < bb_cnt then
+                                    emit_str(ob, pos_box, "bb = ")
+                                    emit_int(ob, pos_box, cur_bb + 1)
+                                    emit_str(ob, pos_box, "\ncontinue\n")
+                                else
+                                    emit_str(ob, pos_box, "return 0\n")
+                                end
+                            end
+                            emit_str(ob, pos_box, "end\n")
+                            cur_bb = tgt_f
+                            fallthrough_next = true
+                        else
+                            emit_str(ob, pos_box, "if ")
+                            emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                            if op == 26 then
+                                emit_str(ob, pos_box, " >= ")
+                            else
+                                if op == 27 then
+                                    emit_str(ob, pos_box, " > ")
+                                else
+                                    if op == 28 then
+                                        emit_str(ob, pos_box, " <= ")
+                                    else
+                                        if op == 29 then
+                                            emit_str(ob, pos_box, " < ")
+                                        else
+                                            if op == 30 then
+                                                emit_str(ob, pos_box, " != ")
+                                            else
+                                                emit_str(ob, pos_box, " == ")
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                            emit_str(ob, pos_box, " then\n")
+                            if tgt_f <= cur_bb then
+                                emit_str(ob, pos_box, "if load_int(vm, 0) != 0 then\nreturn 0\nend\n")
+                            end
+                            emit_str(ob, pos_box, "bb = ")
+                            emit_int(ob, pos_box, tgt_f)
+                            emit_str(ob, pos_box, "\ncontinue\nend\n")
+                            if inl_t then
+                                cur_bb = cur_bb + 1
+                                fallthrough_next = true
+                            else
+                                if cur_bb + 1 < bb_cnt then
+                                    emit_str(ob, pos_box, "bb = ")
+                                    emit_int(ob, pos_box, cur_bb + 1)
+                                    emit_str(ob, pos_box, "\ncontinue\n")
+                                else
+                                    emit_str(ob, pos_box, "return 0\n")
+                                end
+                            end
+                        end
+                        terminated = true
+                        pc = pc + 2
+                        continue
+                    end
+                end
+                var fl26: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl26 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 2, fl26)
+                end
+                emit_str(ob, pos_box, "if ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                if op == 26 then
+                    emit_str(ob, pos_box, " < ")
+                else
+                    if op == 27 then
+                        emit_str(ob, pos_box, " <= ")
+                    else
+                        if op == 28 then
+                            emit_str(ob, pos_box, " > ")
+                        else
+                            if op == 29 then
+                                emit_str(ob, pos_box, " >= ")
+                            else
+                                if op == 30 then
+                                    emit_str(ob, pos_box, " == ")
+                                else
+                                    emit_str(ob, pos_box, " != ")
+                                end
+                            end
+                        end
+                    end
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                if fl26 >= 0 then
+                    emit_str(ob, pos_box, " then\nl")
+                    emit_int(ob, pos_box, fl26)
+                    emit_str(ob, pos_box, " = 1\nelse\nl")
+                    emit_int(ob, pos_box, fl26)
+                    emit_str(ob, pos_box, " = 0\nend\n")
+                    cur_out_sp = sp - 2
+                    pc = pc + 2
+                else
+                    emit_str(ob, pos_box, " then\ns")
+                    emit_int(ob, pos_box, sp - 2)
+                    emit_str(ob, pos_box, " = 1\nelse\ns")
+                    emit_int(ob, pos_box, sp - 2)
+                    emit_str(ob, pos_box, " = 0\nend\n")
+                    store_int(sym_k, (sp - 2) * 8, 0)
+                    cur_out_sp = sp - 1
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op >= 83 and op <= 87 then
+                var fl83: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl83 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 2, fl83)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl83)
+                    emit_str(ob, pos_box, " = ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 2)
+                    emit_str(ob, pos_box, " = ")
+                end
+                if op == 83 then
+                    emit_str(ob, pos_box, "bit_and(")
+                else
+                    if op == 84 then
+                        emit_str(ob, pos_box, "bit_or(")
+                    else
+                        if op == 85 then
+                            emit_str(ob, pos_box, "bit_xor(")
+                        else
+                            if op == 86 then
+                                emit_str(ob, pos_box, "bit_shl(")
+                            else
+                                emit_str(ob, pos_box, "ashr(")
+                            end
+                        end
+                    end
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                emit_str(ob, pos_box, ", ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_str(ob, pos_box, ")\n")
+                if fl83 >= 0 then
+                    cur_out_sp = sp - 2
+                    pc = pc + 2
+                else
+                    store_int(sym_k, (sp - 2) * 8, 0)
+                    cur_out_sp = sp - 1
+                    pc = pc + 1
+                end
+                continue
+            end
+
+            if op == 18 or op == 19 or op == 45 or op == 50 then
+                var fls2: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fls2 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 2, fls2)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fls2)
+                    emit_str(ob, pos_box, " = ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 2)
+                    emit_str(ob, pos_box, " = ")
+                end
+                if op == 18 then
+                    emit_str(ob, pos_box, "sc(vm, prog, vb, ")
+                else
+                    if op == 19 then
+                        emit_str(ob, pos_box, "sh(vm, prog, vb, ")
+                    else
+                        if op == 45 then
+                            emit_str(ob, pos_box, "ca(vm, prog, vb, ")
+                        else
+                            emit_str(ob, pos_box, "se(vm, prog, vb, ")
+                        end
+                    end
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                emit_str(ob, pos_box, ", ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_str(ob, pos_box, ")\n")
+                if fls2 >= 0 then
+                    cur_out_sp = sp - 2
+                    pc = pc + 2
+                else
+                    store_int(sym_k, (sp - 2) * 8, 0)
+                    cur_out_sp = sp - 1
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op == 44 or op == 46 or op == 51 then
+                var fls1: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fls1 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 1, fls1)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fls1)
+                    emit_str(ob, pos_box, " = ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 1)
+                    emit_str(ob, pos_box, " = ")
+                end
+                if op == 44 then
+                    emit_str(ob, pos_box, "sl(vm, prog, vb, ")
+                else
+                    if op == 46 then
+                        emit_str(ob, pos_box, "fc(vm, ")
+                    else
+                        emit_str(ob, pos_box, "its(vm, ")
+                    end
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_str(ob, pos_box, ")\n")
+                if fls1 >= 0 then
+                    cur_out_sp = sp - 1
+                    pc = pc + 2
+                else
+                    store_int(sym_k, (sp - 1) * 8, 0)
+                    cur_out_sp = sp
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op == 91 or op == 92 then
+                var fls3: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fls3 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 3, fls3)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fls3)
+                    emit_str(ob, pos_box, " = ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 3)
+                    emit_str(ob, pos_box, " = ")
+                end
+                if op == 91 then
+                    emit_str(ob, pos_box, "ss(vm, prog, vb, ")
+                else
+                    emit_str(ob, pos_box, "si(vm, prog, vb, ")
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 3)
+                emit_str(ob, pos_box, ", ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                emit_str(ob, pos_box, ", ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_str(ob, pos_box, ")\n")
+                if fls3 >= 0 then
+                    cur_out_sp = sp - 3
+                    pc = pc + 2
+                else
+                    store_int(sym_k, (sp - 3) * 8, 0)
+                    cur_out_sp = sp - 2
+                    pc = pc + 1
+                end
+                continue
+            end
+
+            if op == 52 then
+                var sbase52: Int = sp - b
+                var fl52: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl52 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sbase52, fl52)
+                end
+                emit_str(ob, pos_box, "_oid = mk(vm, ")
+                emit_int(ob, pos_box, a)
+                emit_str(ob, pos_box, ", ")
+                emit_int(ob, pos_box, b)
+                emit_str(ob, pos_box, ")\n")
+                if b > 0 then
+                    emit_str(ob, pos_box, "if _oid >= 0 then\n_hb = load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(_oid, 5) + 24), 4)\n")
+                    var fi52: Int = 0
+                    while fi52 < b do
+                        emit_str(ob, pos_box, "store_int(vm, _hb + ")
+                        emit_int(ob, pos_box, fi52 * 16 + 8)
+                        emit_str(ob, pos_box, ", ")
+                        emit_opnd(ob, pos_box, sym_k, sym_v, sbase52 + fi52)
+                        emit_str(ob, pos_box, ")\n")
+                        fi52 = fi52 + 1
+                    end
+                    emit_str(ob, pos_box, "end\n")
+                end
+                if fl52 >= 0 then
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl52)
+                    emit_str(ob, pos_box, " = _oid\n")
+                    cur_out_sp = sbase52
+                    pc = pc + 2
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sbase52)
+                    emit_str(ob, pos_box, " = _oid\n")
+                    store_int(sym_k, sbase52 * 8, 0)
+                    cur_out_sp = sbase52 + 1
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op == 54 then
+                var fl54: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl54 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 1, fl54)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl54)
+                    emit_str(ob, pos_box, " = rf(vm, ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 1)
+                    emit_str(ob, pos_box, " = rf(vm, ")
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_str(ob, pos_box, ", ")
+                emit_int(ob, pos_box, b)
+                emit_str(ob, pos_box, ")\n")
+                if fl54 >= 0 then
+                    cur_out_sp = sp - 1
+                    pc = pc + 2
+                else
+                    store_int(sym_k, (sp - 1) * 8, 0)
+                    cur_out_sp = sp
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op == 57 then
+                var fl57: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl57 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp, fl57)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl57)
+                    emit_str(ob, pos_box, " = ln(vm)\n")
+                    cur_out_sp = sp
+                    pc = pc + 2
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp)
+                    emit_str(ob, pos_box, " = ln(vm)\n")
+                    store_int(sym_k, sp * 8, 0)
+                    cur_out_sp = sp + 1
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op == 58 then
+                var fl58: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl58 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 1, fl58)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl58)
+                    emit_str(ob, pos_box, " = ll(vm, ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 1)
+                    emit_str(ob, pos_box, " = ll(vm, ")
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_str(ob, pos_box, ")\n")
+                if fl58 >= 0 then
+                    cur_out_sp = sp - 1
+                    pc = pc + 2
+                else
+                    store_int(sym_k, (sp - 1) * 8, 0)
+                    cur_out_sp = sp
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op == 59 or op == 60 then
+                var fl59: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl59 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 2, fl59)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl59)
+                    emit_str(ob, pos_box, " = ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 2)
+                    emit_str(ob, pos_box, " = ")
+                end
+                if op == 59 then
+                    emit_str(ob, pos_box, "lg(vm, ")
+                else
+                    emit_str(ob, pos_box, "la(vm, ")
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                emit_str(ob, pos_box, ", ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_str(ob, pos_box, ")\n")
+                if fl59 >= 0 then
+                    cur_out_sp = sp - 2
+                    pc = pc + 2
+                else
+                    store_int(sym_k, (sp - 2) * 8, 0)
+                    cur_out_sp = sp - 1
+                    pc = pc + 1
+                end
+                continue
+            end
+            if op == 78 then
+                var fl78: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
+                if fl78 >= 0 then
+                    flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 3, fl78)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl78)
+                    emit_str(ob, pos_box, " = ls(vm, ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 3)
+                    emit_str(ob, pos_box, " = ls(vm, ")
+                end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 3)
+                emit_str(ob, pos_box, ", ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                emit_str(ob, pos_box, ", ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_str(ob, pos_box, ")\n")
+                if fl78 >= 0 then
+                    cur_out_sp = sp - 3
+                    pc = pc + 2
+                else
+                    store_int(sym_k, (sp - 3) * 8, 0)
+                    cur_out_sp = sp - 2
+                    pc = pc + 1
+                end
+                continue
+            end
+
+            err_ln("ERR: unsupported opcode in AOT compiler")
+            emit_str(ob, pos_box, "store_int(vm, 0, 6)\nreturn 0\n")
+            terminated = true
+            pc = pc + 1
+        end
+
+        if fallthrough_next then
+            continue
+        end
+        if not terminated then
+            flush_all_sym(ob, pos_box, sym_k, sym_v, cur_out_sp)
+            if cur_bb + 1 < bb_cnt and to_int(buffer_get(bb_inlined, cur_bb + 1)) != 0 then
+                cur_bb = cur_bb + 1
+                continue
+            end
+            if bb_cnt > 1 and cur_bb + 1 < bb_cnt then
+                emit_str(ob, pos_box, "bb = ")
+                emit_int(ob, pos_box, cur_bb + 1)
+                emit_str(ob, pos_box, "\ncontinue\n")
+            else
+                emit_str(ob, pos_box, "return 0\n")
+            end
+        end
+        break
+    end
+end
+
+# ---- Balanced Binary Search Tree Over Non-Inlined Basic Blocks Only! ----
+
+func emit_bb_tree(
+    ob: Buffer, pos_box: Buffer, prog: Buffer, const_sid_map: Buffer,
+    code_start: Int, f_icnt: Int,
+    lo: Int, hi: Int, bb_cnt: Int, bb_starts: Buffer, bb_ends: Buffer,
+    pc_to_bb: Buffer, sp_at: Buffer, fn_ret_unit: Buffer,
+    sym_k: Buffer, sym_v: Buffer, active_bbs: Buffer, bb_inlined: Buffer
+) -> Unit
+    if lo == hi then
+        var bid: Int = load_int(active_bbs, lo * 8)
+        emit_block(ob, pos_box, prog, const_sid_map, code_start, f_icnt, bid, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, bb_inlined)
+        return
+    end
+    var mid: Int = (lo + hi + 1) / 2
+    var mid_bb: Int = load_int(active_bbs, mid * 8)
+    emit_str(ob, pos_box, "if bb < ")
+    emit_int(ob, pos_box, mid_bb)
+    emit_str(ob, pos_box, " then\n")
+    emit_bb_tree(ob, pos_box, prog, const_sid_map, code_start, f_icnt, lo, mid - 1, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, active_bbs, bb_inlined)
+    emit_str(ob, pos_box, "else\n")
+    emit_bb_tree(ob, pos_box, prog, const_sid_map, code_start, f_icnt, mid, hi, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, active_bbs, bb_inlined)
+    emit_str(ob, pos_box, "end\n")
+end
+
+# ---- Compile One Function ----
+
+func emit_function(ob: Buffer, pos_box: Buffer, prog: Buffer, const_sid_map: Buffer, fn_ret_unit: Buffer, fi: Int, sym_k: Buffer, sym_v: Buffer) -> Int
+    var fe: Int = load_int(prog, 40) + fi * 64
+    var arity: Int = load_int(prog, fe + 16)
+    var local_cnt: Int = load_int(prog, fe + 24)
+    var code_start: Int = load_int(prog, fe + 32)
+    var f_icnt: Int = load_int(prog, fe + 40)
+    var code_tbl: Int = load_int(prog, 48)
+
+    var is_ldr: Buffer = buffer_new(f_icnt + 4)
+    buffer_set(is_ldr, 0, to_byte(1))
+    var uses_struct_new: Bool = false
+    var uses_unit_call: Bool = false
+
+    var ii: Int = 0
+    while ii < f_icnt do
+        var pk: Int = load_int(prog, code_tbl + (code_start + ii) * 16)
+        var op: Int = bit_and(pk, 255)
+        var a: Int = bit_and(bit_shr(pk, 8), 16777215)
+        if op == 16 or op == 17 then
+            if a >= 0 and a < f_icnt then
+                buffer_set(is_ldr, a, to_byte(1))
+            end
+            if ii + 1 < f_icnt then
+                buffer_set(is_ldr, ii + 1, to_byte(1))
+            end
+        else
+            if (op == 7 or op == 11) and ii + 1 < f_icnt then
+                buffer_set(is_ldr, ii + 1, to_byte(1))
+            end
+        end
+        if op == 52 then
+            uses_struct_new = true
+        end
+        if op == 9 and load_int(fn_ret_unit, a * 8) != 0 then
+            uses_unit_call = true
+        end
+        ii = ii + 1
+    end
+
+    var pc_to_bb: Buffer = buffer_new((f_icnt + 2) * 8)
+    var bb_starts: Buffer = buffer_new((f_icnt + 2) * 8)
+    var bb_ends: Buffer = buffer_new((f_icnt + 2) * 8)
+    var bb_cnt: Int = 0
+    ii = 0
+    while ii < f_icnt do
+        if to_int(buffer_get(is_ldr, ii)) != 0 then
+            if bb_cnt > 0 then
+                store_int(bb_ends, (bb_cnt - 1) * 8, ii)
+            end
+            store_int(bb_starts, bb_cnt * 8, ii)
+            bb_cnt = bb_cnt + 1
+        end
+        store_int(pc_to_bb, ii * 8, bb_cnt - 1)
+        ii = ii + 1
+    end
+    if bb_cnt > 0 then
+        store_int(bb_ends, (bb_cnt - 1) * 8, f_icnt)
+    end
+
+    var sp_at: Buffer = buffer_new((f_icnt + 2) * 8)
+    ii = 0
+    while ii < f_icnt do
+        store_int(sp_at, ii * 8, -1)
+        ii = ii + 1
+    end
+    var wk_pc: Buffer = buffer_new((f_icnt * 4 + 16) * 8)
+    var wk_sp: Buffer = buffer_new((f_icnt * 4 + 16) * 8)
+    var wk_top: Int = 1
+    store_int(wk_pc, 0, 0)
+    store_int(wk_sp, 0, 0)
+    var max_sp: Int = 1
+
+    while wk_top > 0 do
+        wk_top = wk_top - 1
+        var cpc: Int = load_int(wk_pc, wk_top * 8)
+        var csp: Int = load_int(wk_sp, wk_top * 8)
+        if cpc < 0 or cpc >= f_icnt then
+            continue
+        end
+        var prev_sp: Int = load_int(sp_at, cpc * 8)
+        if prev_sp >= 0 then
+            if prev_sp != csp then
+                err_ln("ERR: stack height mismatch in AOT")
+                return -1
+            end
+            continue
+        end
+        store_int(sp_at, cpc * 8, csp)
+        if csp + 1 > max_sp then
+            max_sp = csp + 1
+        end
+        var pk2: Int = load_int(prog, code_tbl + (code_start + cpc) * 16)
+        var op2: Int = bit_and(pk2, 255)
+        var a2: Int = bit_and(bit_shr(pk2, 8), 16777215)
+        var b2: Int = bit_and(bit_shr(pk2, 32), 4294967295)
+        if op2 == 7 or op2 == 11 then
+            continue
+        end
+        if op2 == 17 then
+            store_int(wk_pc, wk_top * 8, a2)
+            store_int(wk_sp, wk_top * 8, csp)
+            wk_top = wk_top + 1
+            continue
+        end
+        if op2 == 16 then
+            store_int(wk_pc, wk_top * 8, a2)
+            store_int(wk_sp, wk_top * 8, csp - 1)
+            wk_top = wk_top + 1
+            store_int(wk_pc, wk_top * 8, cpc + 1)
+            store_int(wk_sp, wk_top * 8, csp - 1)
+            wk_top = wk_top + 1
+            continue
+        end
+        var nsp: Int = csp
+        if op2 == 1 or op2 == 2 or op2 == 10 or op2 == 15 or op2 == 20 or op2 == 57 then
+            nsp = csp + 1
+        else
+            if op2 == 14 or op2 == 18 or op2 == 19 or (op2 >= 22 and op2 <= 31) or op2 == 45 or op2 == 50 or op2 == 59 or op2 == 60 or (op2 >= 83 and op2 <= 87) then
+                nsp = csp - 1
+            else
+                if op2 == 78 or op2 == 91 or op2 == 92 then
+                    nsp = csp - 2
+                else
+                    if op2 == 52 then
+                        nsp = csp - b2 + 1
+                    else
+                        if op2 == 9 then
+                            var add_r: Int = 1
+                            if load_int(fn_ret_unit, a2 * 8) != 0 then
+                                add_r = 0
+                            end
+                            nsp = csp - b2 + add_r
+                        end
+                    end
+                end
+            end
+        end
+        if nsp > max_sp then
+            max_sp = nsp
+        end
+        store_int(wk_pc, wk_top * 8, cpc + 1)
+        store_int(wk_sp, wk_top * 8, nsp)
+        wk_top = wk_top + 1
+    end
+
+    emit_str(ob, pos_box, "func qf_")
+    emit_int(ob, pos_box, fi)
+    emit_str(ob, pos_box, "(prog: Buffer, vm: Buffer, vb: Buffer")
+    var pi: Int = 0
+    while pi < arity do
+        emit_str(ob, pos_box, ", p")
+        emit_int(ob, pos_box, pi)
+        emit_str(ob, pos_box, ": Int")
+        pi = pi + 1
+    end
+    emit_str(ob, pos_box, ") -> Int\n")
+
+    if uses_struct_new then
+        emit_str(ob, pos_box, "var _oid: Int = 0\nvar _hb: Int = 0\n")
+    end
+    if uses_unit_call then
+        emit_str(ob, pos_box, "var _u: Int = 0\n")
+    end
+    var li: Int = 0
+    while li < local_cnt do
+        emit_str(ob, pos_box, "var l")
+        emit_int(ob, pos_box, li)
+        emit_str(ob, pos_box, ": Int = 0\n")
+        li = li + 1
+    end
+    var si: Int = 0
+    while si < max_sp do
+        emit_str(ob, pos_box, "var s")
+        emit_int(ob, pos_box, si)
+        emit_str(ob, pos_box, ": Int = 0\n")
+        si = si + 1
+    end
+
+    # Count exact CFG predecessors per reachable BB so ALL single-predecessor forward blocks
+    # (BOTH then-branches AND else-if chains!) get reconstructed into flat native x86-64 `if` code!
+    var bb_preds: Buffer = buffer_new((bb_cnt + 2) * 8)
+    store_int(bb_preds, 0, 2)
+    var bi_p: Int = 0
+    while bi_p < bb_cnt do
+        var b_st_p: Int = load_int(bb_starts, bi_p * 8)
+        if load_int(sp_at, b_st_p * 8) >= 0 then
+            var lpc: Int = load_int(bb_ends, bi_p * 8) - 1
+            if lpc >= b_st_p and load_int(sp_at, lpc * 8) >= 0 then
+                var pkl: Int = load_int(prog, code_tbl + (code_start + lpc) * 16)
+                var opl: Int = bit_and(pkl, 255)
+                if opl == 17 then
+                    var tb17: Int = load_int(pc_to_bb, bit_and(bit_shr(pkl, 8), 16777215) * 8)
+                    store_int(bb_preds, tb17 * 8, load_int(bb_preds, tb17 * 8) + 1)
+                else
+                    if opl == 16 then
+                        var tb16: Int = load_int(pc_to_bb, bit_and(bit_shr(pkl, 8), 16777215) * 8)
+                        store_int(bb_preds, tb16 * 8, load_int(bb_preds, tb16 * 8) + 1)
+                        if bi_p + 1 < bb_cnt then
+                            store_int(bb_preds, (bi_p + 1) * 8, load_int(bb_preds, (bi_p + 1) * 8) + 1)
+                        end
+                    else
+                        if opl != 7 and opl != 11 and bi_p + 1 < bb_cnt then
+                            store_int(bb_preds, (bi_p + 1) * 8, load_int(bb_preds, (bi_p + 1) * 8) + 1)
+                        end
+                    end
+                end
+            end
+        end
+        bi_p = bi_p + 1
+    end
+
+    var bb_inlined: Buffer = buffer_new(bb_cnt + 4)
+    var bb_depth: Buffer = buffer_new((bb_cnt + 2) * 8)
+    bi_p = 0
+    while bi_p < bb_cnt do
+        var b_st_d: Int = load_int(bb_starts, bi_p * 8)
+        if load_int(sp_at, b_st_d * 8) < 0 then
+            buffer_set(bb_inlined, bi_p, to_byte(1))
+            bi_p = bi_p + 1
+            continue
+        end
+        var cur_d: Int = load_int(bb_depth, bi_p * 8)
+        var lpc_d: Int = load_int(bb_ends, bi_p * 8) - 1
+        if lpc_d >= b_st_d and load_int(sp_at, lpc_d * 8) >= 0 then
+            var pkd: Int = load_int(prog, code_tbl + (code_start + lpc_d) * 16)
+            var opd: Int = bit_and(pkd, 255)
+            if opd == 17 then
+                var t17d: Int = load_int(pc_to_bb, bit_and(bit_shr(pkd, 8), 16777215) * 8)
+                if t17d > bi_p and load_int(bb_preds, t17d * 8) == 1 then
+                    buffer_set(bb_inlined, t17d, to_byte(1))
+                    store_int(bb_depth, t17d * 8, cur_d)
+                end
+            else
+                if opd == 16 then
+                    var t16d: Int = load_int(pc_to_bb, bit_and(bit_shr(pkd, 8), 16777215) * 8)
+                    var can_f: Bool = (t16d > bi_p and load_int(bb_preds, t16d * 8) == 1)
+                    var can_t: Bool = (bi_p + 1 < bb_cnt and load_int(bb_preds, (bi_p + 1) * 8) == 1)
+                    if can_f then
+                        buffer_set(bb_inlined, t16d, to_byte(1))
+                        store_int(bb_depth, t16d * 8, cur_d)
+                        if can_t and cur_d < 10 then
+                            buffer_set(bb_inlined, bi_p + 1, to_byte(1))
+                            store_int(bb_depth, (bi_p + 1) * 8, cur_d + 1)
+                        end
+                    else
+                        if can_t then
+                            buffer_set(bb_inlined, bi_p + 1, to_byte(1))
+                            store_int(bb_depth, (bi_p + 1) * 8, cur_d)
+                        end
+                    end
+                else
+                    if opd != 7 and opd != 11 and bi_p + 1 < bb_cnt and load_int(bb_preds, (bi_p + 1) * 8) == 1 then
+                        buffer_set(bb_inlined, bi_p + 1, to_byte(1))
+                        store_int(bb_depth, (bi_p + 1) * 8, cur_d)
+                    end
+                end
+            end
+        end
+        bi_p = bi_p + 1
+    end
+
+    var active_bbs: Buffer = buffer_new((bb_cnt + 2) * 8)
+    var active_cnt: Int = 0
+    var bi_c: Int = 0
+    while bi_c < bb_cnt do
+        if to_int(buffer_get(bb_inlined, bi_c)) == 0 then
+            store_int(active_bbs, active_cnt * 8, bi_c)
+            active_cnt = active_cnt + 1
+        end
+        bi_c = bi_c + 1
+    end
+
+    if active_cnt <= 1 then
+        emit_block(ob, pos_box, prog, const_sid_map, code_start, f_icnt, 0, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, bb_inlined)
+    else
+        emit_str(ob, pos_box, "var bb: Int = 0\nwhile true do\n")
+        emit_bb_tree(ob, pos_box, prog, const_sid_map, code_start, f_icnt, 0, active_cnt - 1, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, active_bbs, bb_inlined)
+        emit_str(ob, pos_box, "end\nreturn 0\n")
+    end
+    emit_str(ob, pos_box, "end\n")
+    return 0
+end
+
+# ---- Main Entry ----
+
+func main() -> Int
+    var ac: Int = argc()
+    if ac < 2 then
+        err_ln("Usage: qi_lybc_aot_to_jin <in.lybc> <out.lyi>")
+        return 1
+    end
+    var in_path: Bytes = get_arg(0)
+    var out_path: Bytes = get_arg(1)
+    var t0: Int = monotonic_ns()
+
+    var mh: Buffer = fm.mmap_open_ro(in_path)
+    if not fm.mmap_ok(mh) then
+        err_ln("ERR: cannot open input .lybc")
+        return 2
+    end
+    var rsz: Int = fm.mmap_size(mh)
+    var raw: Buffer = buffer_new(rsz + 16)
+    var _rd: Int = fm.mmap_read_into(mh, 0, raw, 0, rsz)
+    var _mc: Int = fm.mmap_close(mh)
+
+    var prog: Buffer = kv.lybc_load_bytes(raw, rsz)
+    if not kv.lybc_ok(prog) then
+        err_ln("ERR: invalid .lybc artifact")
+        return 3
+    end
+
+    var fn_cnt: Int = load_int(prog, 16)
+    var total_insts: Int = load_int(prog, 32)
+    var fn_sig_tbl: Int = load_int(prog, 80)
+
+    var sp_buf: Buffer = buffer_new(131072)
+    var sp_len_box: Buffer = buffer_new(8)
+    var const_sid_map: Buffer = buffer_new((total_insts + 4) * 8)
+    var u_cnt: Int = build_dedup_str_pool(prog, sp_buf, sp_len_box, const_sid_map)
+    var sp_len: Int = load_int(sp_len_box, 0)
+
+    var fn_ret_unit: Buffer = buffer_new((fn_cnt + 2) * 8)
+    var id_compile: Int = -1
+    var id_check: Int = -1
+    var id_fmt: Int = -1
+    var id_bindgen: Int = -1
+    var fi: Int = 0
+    while fi < fn_cnt do
+        var rtag: Int = load_int(prog, fn_sig_tbl + fi * 48 + 16)
+        if rtag == 0 then
+            store_int(fn_ret_unit, fi * 8, 1)
+        else
+            store_int(fn_ret_unit, fi * 8, 0)
+        end
+        if prog_fn_name_eq(prog, fi, "compile_qi_to_lybc_hex") then
+            id_compile = fi
+        end
+        if prog_fn_name_eq(prog, fi, "check_qi_json") then
+            id_check = fi
+        end
+        if prog_fn_name_eq(prog, fi, "format_qi_entry") then
+            id_fmt = fi
+        end
+        if prog_fn_name_eq(prog, fi, "bindgen_jin_entry") then
+            id_bindgen = fi
+        end
+        fi = fi + 1
+    end
+
+    var ob: Buffer = buffer_new(8388608)
+    var pos_box: Buffer = buffer_new(8)
+    store_int(pos_box, 0, 0)
+
+    emit_str(ob, pos_box, "module qic_v2_native_aot version 1\n")
+    emit_str(ob, pos_box, "# AUTO-GENERATED BY 0%-RUST PURE-JIN `qi_lybc_aot_to_jin.lyi` -> `qic_v2_aot.dll`\n")
+    emit_str(ob, pos_box, "import fm from \"std/file_mmap.lyi\"\n")
+    emit_str(ob, pos_box, "import hp from \"std/jin_qi_vm_heap.lyi\"\n")
+    emit_str(ob, pos_box, "import kv from \"qi_vm_kernel_fast.lyi\"\n\n")
+
+    # Single-hop direct fast helpers (0 double/triple trampoline call bounce + O(1) zero-copy ASCII slice!)
+    emit_str(ob, pos_box, "func rf(vm: Buffer, oid: Int, f: Int) -> Int\n    if oid < 0 then\n        return 0\n    end\n    return load_int(vm, load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24) + f, 4) + 8)\nend\n")
+    emit_str(ob, pos_box, "func ll(vm: Buffer, lid: Int) -> Int\n    if lid < 0 then\n        return 0\n    end\n    return load_int(vm, load_int(vm, 264) + lid * 24)\nend\n")
+    emit_str(ob, pos_box, "func ln(vm: Buffer) -> Int\n    if load_int(vm, 0) != 0 then\n        return 0\n    end\n    var lcnt: Int = load_int(vm, 128)\n    if lcnt >= load_int(vm, 136) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var l_off: Int = load_int(vm, 264) + lcnt * 24\n    store_int(vm, l_off + 0, 0)\n    store_int(vm, l_off + 8, 0)\n    store_int(vm, l_off + 16, 0)\n    store_int(vm, 128, lcnt + 1)\n    return lcnt\nend\n")
+    emit_str(ob, pos_box, "func lg(vm: Buffer, lid: Int, idx: Int) -> Int\n    if lid < 0 or idx < 0 or load_int(vm, 0) != 0 then\n        return 0\n    end\n    var lmb: Int = load_int(vm, 264) + lid * 24\n    if idx >= load_int(vm, lmb) then\n        store_int(vm, 0, 6)\n        return 0\n    end\n    var cid: Int = load_int(vm, load_int(vm, 272) + bit_shl(load_int(vm, lmb + 16) + bit_shr(idx, 6), 3))\n    return load_int(vm, load_int(vm, 280) + bit_shl(cid, 10) + bit_shl(bit_and(idx, 63), 4) + 8)\nend\n")
+    emit_str(ob, pos_box, "func la(vm: Buffer, lid: Int, v: Int) -> Int\n    if lid < 0 or load_int(vm, 0) != 0 then\n        return 0\n    end\n    var lcnt: Int = load_int(vm, 128)\n    if lcnt < load_int(vm, 136) then\n        var lm_b: Int = load_int(vm, 264)\n        var old_len: Int = load_int(vm, lm_b + lid * 24)\n        var slot: Int = bit_and(old_len, 63)\n        if slot > 0 then\n            var old_nc: Int = load_int(vm, lm_b + lid * 24 + 8)\n            var old_doff: Int = load_int(vm, lm_b + lid * 24 + 16)\n            var cu_b: Int = load_int(vm, 376)\n            var last_cid: Int = load_int(vm, load_int(vm, 272) + (old_doff + old_nc - 1) * 8)\n            if to_int(buffer_get(vm, cu_b + last_cid)) == slot then\n                var toff: Int = load_int(vm, 280) + bit_shl(last_cid, 10) + bit_shl(slot, 4)\n                store_int(vm, toff + 8, v)\n                buffer_set(vm, cu_b + last_cid, to_byte(slot + 1))\n                store_int(vm, 128, lcnt + 1)\n                store_int(vm, lm_b + lcnt * 24, old_len + 1)\n                store_int(vm, lm_b + lcnt * 24 + 8, old_nc)\n                store_int(vm, lm_b + lcnt * 24 + 16, old_doff)\n                return lcnt\n            end\n        end\n    end\n    return kv.aot_list_append(vm, lid, v)\nend\n")
+    emit_str(ob, pos_box, "func ls(vm: Buffer, lid: Int, idx: Int, v: Int) -> Int\n    return kv.aot_list_set(vm, lid, idx, v)\nend\n")
+    emit_str(ob, pos_box, "func mk(vm: Buffer, sty: Int, fc: Int) -> Int\n    if load_int(vm, 0) != 0 then\n        return -1\n    end\n    var ocnt: Int = load_int(vm, 96)\n    var wused: Int = load_int(vm, 112)\n    if ocnt >= load_int(vm, 104) or wused + fc > load_int(vm, 120) then\n        store_int(vm, 0, 4)\n        return -1\n    end\n    var om: Int = load_int(vm, 248) + bit_shl(ocnt, 5)\n    store_int(vm, om + 0, 1)\n    store_int(vm, om + 8, sty)\n    store_int(vm, om + 16, fc)\n    store_int(vm, om + 24, wused)\n    store_int(vm, 96, ocnt + 1)\n    store_int(vm, 112, wused + fc)\n    return ocnt\nend\n")
+    emit_str(ob, pos_box, "func sc(vm: Buffer, p: Buffer, vb: Buffer, a: Int, b: Int) -> Int\n    return kv.aot_str_concat(vm, p, vb, a, b)\nend\n")
+    emit_str(ob, pos_box, "func sh(vm: Buffer, p: Buffer, vb: Buffer, a: Int, b: Int) -> Int\n    return kv.aot_str_contains(vm, p, vb, a, b)\nend\n")
+    emit_str(ob, pos_box, "func se(vm: Buffer, p: Buffer, vb: Buffer, a: Int, b: Int) -> Int\n    if a == b then\n        return 1\n    end\n    var sm_b: Int = load_int(vm, 232)\n    var la: Int = 0\n    var oa: Int = 0\n    var ka: Int = 0\n    if a < 0 then\n        var ra: Int = -1 - a\n        la = bit_shr(ra, 32)\n        oa = bit_and(ra, 4294967295)\n    else\n        var sma: Int = sm_b + a * 24\n        ka = load_int(vm, sma)\n        oa = load_int(vm, sma + 8)\n        la = bit_and(load_int(vm, sma + 16), 1152921504606846975)\n    end\n    var lb: Int = 0\n    var ob_s: Int = 0\n    var kb: Int = 0\n    if b < 0 then\n        var rb: Int = -1 - b\n        lb = bit_shr(rb, 32)\n        ob_s = bit_and(rb, 4294967295)\n    else\n        var smb: Int = sm_b + b * 24\n        kb = load_int(vm, smb)\n        ob_s = load_int(vm, smb + 8)\n        lb = bit_and(load_int(vm, smb + 16), 1152921504606846975)\n    end\n    if la != lb then\n        return 0\n    end\n    if la == 0 then\n        return 1\n    end\n    var db_s: Int = load_int(vm, 240)\n    if ka == 1 then\n        oa = db_s + oa\n    end\n    if kb == 1 then\n        ob_s = db_s + ob_s\n    end\n    var ba: Buffer = p\n    if ka == 1 then\n        ba = vm\n    else\n        if ka == 2 then\n            ba = vb\n        end\n    end\n    var bb_s: Buffer = p\n    if kb == 1 then\n        bb_s = vm\n    else\n        if kb == 2 then\n            bb_s = vb\n        end\n    end\n    var i: Int = 0\n    while i < la do\n        if buffer_get(ba, oa + i) != buffer_get(bb_s, ob_s + i) then\n            return 0\n        end\n        i = i + 1\n    end\n    return 1\nend\n")
+    emit_str(ob, pos_box, "func sl(vm: Buffer, p: Buffer, vb: Buffer, s: Int) -> Int\n    if s >= 0 then\n        var m: Int = load_int(vm, load_int(vm, 232) + s * 24 + 16)\n        if bit_shr(m, 60) == 1 then\n            return bit_and(m, 1152921504606846975)\n        end\n    end\n    return kv.aot_str_len(vm, p, vb, s)\nend\n")
+    emit_str(ob, pos_box, "func ca(vm: Buffer, p: Buffer, vb: Buffer, s: Int, i: Int) -> Int\n    if s >= 0 and i >= 0 then\n        var sm: Int = load_int(vm, 232) + s * 24\n        var m: Int = load_int(vm, sm + 16)\n        if bit_shr(m, 60) == 1 then\n            var ln_c: Int = bit_and(m, 1152921504606846975)\n            if i < ln_c then\n                if load_int(vm, sm) == 2 then\n                    return to_int(buffer_get(vb, load_int(vm, sm + 8) + i))\n                end\n                return to_int(buffer_get(vm, load_int(vm, 240) + load_int(vm, sm + 8) + i))\n            end\n        end\n    end\n    return kv.aot_str_char_at(vm, p, vb, s, i)\nend\n")
+    emit_str(ob, pos_box, "func fc(vm: Buffer, c: Int) -> Int\n    return kv.aot_str_from_char(vm, c)\nend\n")
+    emit_str(ob, pos_box, "func its(vm: Buffer, v: Int) -> Int\n    return kv.aot_int_to_str(vm, v)\nend\n")
+    emit_str(ob, pos_box, "func ss(vm: Buffer, p: Buffer, vb: Buffer, s: Int, a: Int, b: Int) -> Int\n    if s >= 0 and load_int(vm, 0) == 0 then\n        var sm_b: Int = load_int(vm, 232)\n        var sm: Int = sm_b + s * 24\n        var m: Int = load_int(vm, sm + 16)\n        if bit_shr(m, 60) == 1 then\n            var ln_s: Int = bit_and(m, 1152921504606846975)\n            var sa: Int = a\n            if sa < 0 then\n                sa = 0\n            end\n            var sb: Int = b\n            if sb > ln_s then\n                sb = ln_s\n            end\n            if sa == 0 and sb == ln_s then\n                return s\n            end\n            var nl: Int = sb - sa\n            if nl < 0 then\n                nl = 0\n                sa = 0\n            end\n            var scnt: Int = load_int(vm, 64)\n            if scnt < load_int(vm, 72) then\n                var dm: Int = sm_b + scnt * 24\n                store_int(vm, dm + 0, load_int(vm, sm + 0))\n                store_int(vm, dm + 8, load_int(vm, sm + 8) + sa)\n                store_int(vm, dm + 16, bit_or(nl, bit_shl(1, 60)))\n                store_int(vm, 64, scnt + 1)\n                return scnt\n            end\n            store_int(vm, 0, 4)\n            return 0\n        end\n    end\n    return kv.aot_str_slice(vm, p, vb, s, a, b)\nend\n")
+    emit_str(ob, pos_box, "func si(vm: Buffer, p: Buffer, vb: Buffer, h: Int, n: Int, f: Int) -> Int\n    return kv.aot_str_index_of(vm, p, vb, h, n, f)\nend\n")
+    emit_str(ob, pos_box, "func ashr(a: Int, b: Int) -> Int\n    return kv.aot_ashr(a, b)\nend\n")
+    emit_str(ob, pos_box, "func idiv(vm: Buffer, a: Int, b: Int) -> Int\n    if b == 0 then\n        if load_int(vm, 0) == 0 then\n            store_int(vm, 0, 6)\n        end\n        return 0\n    end\n    return a / b\nend\n\n")
+
+    # Embedded deduplicated string pool builder (internal; cached in raw_global(9))
+    var sp_aligned: Int = ((sp_len + 7) / 8) * 8
+    emit_str(ob, pos_box, "func aot_make_str_pool() -> Buffer\nvar b: Buffer = buffer_new(")
+    emit_int(ob, pos_box, sp_aligned + 16)
+    emit_str(ob, pos_box, ")\n")
+    var wo: Int = 0
+    while wo < sp_aligned do
+        var wv: Int = load_int(sp_buf, wo)
+        if wv != 0 then
+            emit_str(ob, pos_box, "store_int(b, ")
+            emit_int(ob, pos_box, wo)
+            emit_str(ob, pos_box, ", ")
+            emit_int(ob, pos_box, wv)
+            emit_str(ob, pos_box, ")\n")
+        end
+        wo = wo + 8
+    end
+    emit_str(ob, pos_box, "return b\nend\n")
+
+    var sym_k: Buffer = buffer_new(128 * 8)
+    var sym_v: Buffer = buffer_new(128 * 8)
+    fi = 0
+    while fi < fn_cnt do
+        var rc_f: Int = emit_function(ob, pos_box, prog, const_sid_map, fn_ret_unit, fi, sym_k, sym_v)
+        if rc_f != 0 then
+            return 4
+        end
+        fi = fi + 1
+    end
+
+    emit_str(ob, pos_box, "func hex_nib_aot(c: Int) -> Int\n    if c >= 48 and c <= 57 then\n        return c - 48\n    end\n    if c >= 97 and c <= 102 then\n        return c - 87\n    end\n    if c >= 65 and c <= 70 then\n        return c - 55\n    end\n    return -1\nend\n\n")
+
+    emit_str(ob, pos_box, "func write_i64_raw(ptr: Int, v: Int) -> Unit\n    if ptr == 0 then\n        return\n    end\n    var b: Buffer = buffer_new(8)\n    store_int(b, 0, v)\n    var _c: Int = fm.os_copy_buf_to_raw(ptr, b, 0, 8)\nend\n\n")
+
+    emit_str(ob, pos_box, "export func qi_runtime_aot_abi_version() -> Int\n    return 1\nend\n\n")
+
+    emit_str(ob, pos_box, "export func qi_runtime_aot_init() -> Int\n    var sp_p: Int = raw_global(9, 0, 0)\n    if sp_p == 0 then\n        var pool: Buffer = aot_make_str_pool()\n        var plen: Int = buffer_len(pool)\n        var os_p: Int = fm.os_alloc_pages(plen + 32)\n        if os_p == 0 then\n            return -1\n        end\n        var hdr: Buffer = buffer_new(16)\n        store_int(hdr, 0, plen)\n        store_int(hdr, 8, plen)\n        var _c1: Int = fm.os_copy_buf_to_raw(os_p, hdr, 0, 16)\n        var _c2: Int = fm.os_copy_buf_to_raw(os_p + 16, pool, 0, plen)\n        var _o1: Int = raw_global(9, os_p, 1)\n    end\n    var tls_p: Int = raw_global(10, 0, 0)\n    if tls_p == 0 then\n        var t_os: Int = fm.os_alloc_pages(8192)\n        if t_os == 0 then\n            return -2\n        end\n        var thdr: Buffer = buffer_new(16)\n        store_int(thdr, 0, 8176)\n        store_int(thdr, 8, 8176)\n        var _ct: Int = fm.os_copy_buf_to_raw(t_os, thdr, 0, 16)\n        var tv: Buffer = raw_buffer_view(t_os)\n        var llib: Int = fm.os_lib_handle()\n        if llib != 0 and host_target() == 1 then\n            store_int(tv, 4096, c_symbol(llib, \"AcquireSRWLockExclusive\"))\n            store_int(tv, 4104, c_symbol(llib, \"ReleaseSRWLockExclusive\"))\n        end\n        var _o2: Int = raw_global(10, t_os, 1)\n    end\n    return 0\nend\n\n")
+
+    emit_str(ob, pos_box, "func aot_lock(tls_p: Int, tv: Buffer) -> Unit\n    var fn_a: Int = load_int(tv, 4096)\n    if fn_a != 0 then\n        var ab: Buffer = buffer_new(8)\n        store_int(ab, 0, tls_p + 16 + 4128)\n        var _r: Int = c_call(fn_a, \"qq\", ab)\n    end\nend\n\nfunc aot_unlock(tls_p: Int, tv: Buffer) -> Unit\n    var fn_r: Int = load_int(tv, 4104)\n    if fn_r != 0 then\n        var ab: Buffer = buffer_new(8)\n        store_int(ab, 0, tls_p + 16 + 4128)\n        var _r: Int = c_call(fn_r, \"qq\", ab)\n    end\nend\n\n")
+
+    emit_str(ob, pos_box, "func alloc_os_ws(dyn_cap: Int, scale: Int, out_alloc_box: Buffer) -> Int\n    var wb: Int = kv.vm_full_calc_bytes(dyn_cap, scale)\n    var asz: Int = wb + 32\n    var os_p: Int = fm.os_alloc_pages(asz)\n    if os_p == 0 then\n        return 0\n    end\n    var hdr: Buffer = buffer_new(16)\n    store_int(hdr, 0, wb)\n    store_int(hdr, 8, wb)\n    var _c1: Int = fm.os_copy_buf_to_raw(os_p, hdr, 0, 16)\n    kv.vm_full_init_in_buf(raw_buffer_view(os_p), dyn_cap, scale)\n    store_int(out_alloc_box, 0, asz)\n    return os_p\nend\n\n")
+
+    emit_str(ob, pos_box, "func get_tls_ws(need_tier: Int) -> Int\n    var tls_p: Int = raw_global(10, 0, 0)\n    if tls_p == 0 then\n        return 0\n    end\n    var tbl: Buffer = raw_buffer_view(tls_p)\n    var probe: Buffer = buffer_new(8)\n    var tag: Int = bit_shr(c_buffer_address(probe), 20)\n    var h: Int = bit_and(bit_shr(tag * 2654435761, 26), 63)\n    var slot: Int = -1\n    var i: Int = 0\n    while i < 64 do\n        var idx: Int = bit_and(h + i, 63)\n        var cur_t: Int = load_int(tbl, idx * 32 + 0)\n        if cur_t == tag then\n            slot = idx\n            break\n        end\n        if cur_t == 0 then\n            break\n        end\n        i = i + 1\n    end\n    if slot < 0 then\n        aot_lock(tls_p, tbl)\n        i = 0\n        while i < 64 do\n            var idx2: Int = bit_and(h + i, 63)\n            var ct2: Int = load_int(tbl, idx2 * 32 + 0)\n            if ct2 == tag then\n                slot = idx2\n                break\n            end\n            if ct2 == 0 then\n                store_int(tbl, idx2 * 32 + 0, tag)\n                slot = idx2\n                break\n            end\n            i = i + 1\n        end\n        aot_unlock(tls_p, tbl)\n    end\n    if slot < 0 then\n        return 0\n    end\n    var cur_p: Int = load_int(tbl, slot * 32 + 8)\n    var cur_tier: Int = load_int(tbl, slot * 32 + 16)\n    var cur_asz: Int = load_int(tbl, slot * 32 + 24)\n    if cur_p != 0 and cur_tier >= need_tier then\n        return cur_p\n    end\n    var dyn_cap: Int = 2097152\n    var scale: Int = 4\n    if need_tier == 2 then\n        dyn_cap = 16777216\n        scale = 24\n    else\n        if need_tier == 3 then\n            dyn_cap = 33554432\n            scale = 64\n        else\n            if need_tier >= 4 then\n                dyn_cap = 134217728\n                scale = 128\n            end\n        end\n    end\n    var ab: Buffer = buffer_new(8)\n    var new_p: Int = alloc_os_ws(dyn_cap, scale, ab)\n    if new_p == 0 then\n        return 0\n    end\n    if cur_p != 0 and cur_asz > 0 then\n        var _fr: Int = fm.os_free_pages(cur_p, cur_asz)\n    end\n    store_int(tbl, slot * 32 + 8, new_p)\n    store_int(tbl, slot * 32 + 16, need_tier)\n    store_int(tbl, slot * 32 + 24, load_int(ab, 0))\n    return new_p\nend\n\n")
+
+    emit_str(ob, pos_box, "func aot_exec_mode(mode: Int, str_pool: Buffer, vm: Buffer, vb: Buffer, vlen: Int) -> Int\n    var sid: Int = kv.aot_prep_str_view(vm, vb, 0, vlen)\n    if sid < 0 then\n        return 4\n    end\n    var r: Int = 0\n    if mode == 0 or mode == 4 then\n        r = qf_")
+    emit_int(ob, pos_box, id_compile)
+    emit_str(ob, pos_box, "(str_pool, vm, vb, sid)\n    else\n        if mode == 1 then\n            r = qf_")
+    emit_int(ob, pos_box, id_check)
+    emit_str(ob, pos_box, "(str_pool, vm, vb, sid)\n        else\n            if mode == 2 then\n                r = qf_")
+    emit_int(ob, pos_box, id_fmt)
+    emit_str(ob, pos_box, "(str_pool, vm, vb, sid)\n            else\n                r = qf_")
+    emit_int(ob, pos_box, id_bindgen)
+    emit_str(ob, pos_box, "(str_pool, vm, vb, sid)\n            end\n        end\n    end\n    return kv.aot_finish_str_ret(vm, r)\nend\n\n")
+
+    emit_str(ob, pos_box, "export func qi_runtime_aot_run_raw(mode: Int, src_ptr: Int, src_len: Int, out_ptr: Int, out_cap: Int, out_len_ptr: Int) -> Int\n    if src_ptr == 0 or src_len <= 0 or out_ptr == 0 or out_cap <= 0 then\n        write_i64_raw(out_len_ptr, -1)\n        return -1\n    end\n    if raw_global(9, 0, 0) == 0 then\n        if qi_runtime_aot_init() != 0 then\n            write_i64_raw(out_len_ptr, -1)\n            return -1\n        end\n    end\n    var str_pool: Buffer = raw_buffer_view(raw_global(9, 0, 0))\n    var vb: Buffer = buffer_new(src_len + 16)\n    var _cs: Int = fm.os_copy_raw_to_buf(vb, 0, src_ptr, src_len)\n    var tier: Int = 1\n    if src_len > 200000 then\n        tier = 4\n    else\n        if src_len > 60000 then\n            tier = 3\n        else\n            if src_len > 16000 then\n                tier = 2\n            end\n        end\n    end\n    var ws_p: Int = get_tls_ws(tier)\n    if ws_p == 0 then\n        write_i64_raw(out_len_ptr, -4)\n        return -4\n    end\n    var ws: Buffer = raw_buffer_view(ws_p)\n    var rc: Int = aot_exec_mode(mode, str_pool, ws, vb, src_len)\n    if rc == 4 and tier < 4 then\n        tier = tier + 1\n        if tier < 3 then\n            tier = 3\n        end\n        ws_p = get_tls_ws(tier)\n        if ws_p != 0 then\n            ws = raw_buffer_view(ws_p)\n            rc = aot_exec_mode(mode, str_pool, ws, vb, src_len)\n            if rc == 4 and tier < 4 then\n                ws_p = get_tls_ws(4)\n                if ws_p != 0 then\n                    ws = raw_buffer_view(ws_p)\n                    rc = aot_exec_mode(mode, str_pool, ws, vb, src_len)\n                end\n            end\n        end\n    end\n    if rc != 0 then\n        write_i64_raw(out_len_ptr, 0 - rc)\n        return 0 - rc\n    end\n    var ret_sid: Int = hp.vm_full_ret_val(ws)\n    var rlen: Int = hp.str_len_bytes(ws, ret_sid)\n    var rbuf: Buffer = buffer_new(rlen + 16)\n    var _cp: Int = hp.str_copy_to_buf(ws, str_pool, vb, ret_sid, rbuf, 0)\n    if mode == 0 then\n        if rlen < 3 or to_int(buffer_get(rbuf, 0)) != 79 or to_int(buffer_get(rbuf, 1)) != 75 or to_int(buffer_get(rbuf, 2)) != 58 then\n            var el: Int = rlen\n            if el > out_cap then\n                el = out_cap\n            end\n            if el > 0 then\n                var _ce: Int = fm.os_copy_buf_to_raw(out_ptr, rbuf, 0, el)\n            end\n            write_i64_raw(out_len_ptr, el)\n            return -2\n        end\n        var bin_len: Int = (rlen - 3) / 2\n        if bin_len > out_cap then\n            write_i64_raw(out_len_ptr, bin_len)\n            return -3\n        end\n        var bin_b: Buffer = buffer_new(bin_len + 8)\n        var bi: Int = 0\n        while bi < bin_len do\n            var hi: Int = hex_nib_aot(to_int(buffer_get(rbuf, 3 + bi * 2)))\n            var lo: Int = hex_nib_aot(to_int(buffer_get(rbuf, 4 + bi * 2)))\n            buffer_set(bin_b, bi, to_byte(hi * 16 + lo))\n            bi = bi + 1\n        end\n        var _cb: Int = fm.os_copy_buf_to_raw(out_ptr, bin_b, 0, bin_len)\n        write_i64_raw(out_len_ptr, bin_len)\n        return 0\n    end\n    if rlen > out_cap then\n        write_i64_raw(out_len_ptr, rlen)\n        return -3\n    end\n    if rlen > 0 then\n        var _co: Int = fm.os_copy_buf_to_raw(out_ptr, rbuf, 0, rlen)\n    end\n    write_i64_raw(out_len_ptr, rlen)\n    return 0\nend\n")
+
+    var out_len: Int = load_int(pos_box, 0)
+    var wrc: Int = fm.write_file_overwrite(out_path, buffer_bytes(ob, 0, out_len))
+    if wrc != 0 then
+        err_ln("ERR: failed to write output .lyi")
+        return 5
+    end
+    var dt_ms: Int = (monotonic_ns() - t0) / 1000000
+    out_s("AOT_GEN_OK fns=")
+    out_i(fn_cnt)
+    out_s(" insts=")
+    out_i(total_insts)
+    out_s(" uniq_strs=")
+    out_i(u_cnt)
+    out_s(" sp_bytes=")
+    out_i(sp_len)
+    out_s(" out_bytes=")
+    out_i(out_len)
+    out_s(" elapsed_ms=")
+    out_i(dt_ms)
+    out_s("\n")
+    return 0
+end

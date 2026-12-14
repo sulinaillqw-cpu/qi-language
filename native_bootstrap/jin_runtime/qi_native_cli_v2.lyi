@@ -13,6 +13,7 @@ import qc from "std/qicart_v2.lyi"
 import bw from "std/jin_qi_bin_wire.lyi"
 import hp from "std/jin_qi_vm_heap.lyi"
 import jqn from "std/jqn_transport.lyi"
+import nsr from "std/jin_ns_ring.lyi"
 import kv from "qi_vm_kernel_fast.lyi"
 import jit from "qi_v17_jit_x64.lyi"
 import hz from "qi_hanzi5_soa.lyi"
@@ -20,6 +21,9 @@ import hz from "qi_hanzi5_soa.lyi"
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
 extern "C.borrow" func w32_close_handle(lib: Int, h: CInt64) -> CInt32 "CloseHandle"
+extern "C.borrow" func w32_create_proc_w(lib: Int, app: CInt64, cmdline: CMutPtr, psa: CInt64, tsa: CInt64, inherit: CInt32, flags: CUInt32, env: CInt64, cwd: CInt64, si: CMutPtr, pi: CMutPtr) -> CInt32 "CreateProcessW"
+extern "C.borrow" func w32_sleep(lib: Int, ms: CUInt32) -> CVoid "Sleep"
+extern "C.borrow" func w32_get_pid(lib: Int) -> CUInt32 "GetCurrentProcessId"
 
 # ---- Basic I/O & Byte Utilities ----
 
@@ -470,9 +474,69 @@ func build_bundled_source(entry_path: Bytes, opt_prefix: Bytes, out_len_box: Buf
     return out_buf
 end
 
-# ---- Run Pure-Qi `qic_v2.lybc` Compiler / Formatter / Bindgen ----
+# ---- Run Pure-Qi `qic_v2` Compiler / Formatter / Bindgen (Native x86-64 AOT DLL Default + VM Oracle Fallback) ----
 
-func load_qic_v2_prog() -> Buffer
+func find_qic_aot_dll_path() -> Bytes
+    var eb: Buffer = buffer_new(2048)
+    var elen: Int = fs.fs_exe_path(eb)
+    if elen > 0 then
+        var edir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+        var sib: Bytes = concat2(edir, "/qic_v2_aot.dll")
+        if fs.fs_exists(sib) then
+            return sib
+        end
+    end
+    if fs.fs_exists("native_bootstrap/out/qic_v2_aot.dll") then
+        return "native_bootstrap/out/qic_v2_aot.dll"
+    end
+    if fs.fs_exists("qic_v2_aot.dll") then
+        return "qic_v2_aot.dll"
+    end
+    if fs.fs_exists("F:\\qi语言\\native_bootstrap\\out\\qic_v2_aot.dll") then
+        return "F:\\qi语言\\native_bootstrap\\out\\qic_v2_aot.dll"
+    end
+    return ""
+end
+
+func ensure_qic_aot_run_fn() -> Int
+    var fn_p: Int = raw_global(12, 0, 0)
+    if fn_p != 0 then
+        return fn_p
+    end
+    var dp: Bytes = find_qic_aot_dll_path()
+    if byte_count(dp) == 0 then
+        return 0
+    end
+    var dh: Int = c_open(dp)
+    if dh == 0 then
+        return 0
+    end
+    var init_fn: Int = c_symbol(dh, "qi_runtime_aot_init")
+    var run_fn: Int = c_symbol(dh, "qi_runtime_aot_run_raw")
+    if run_fn == 0 then
+        c_close(dh)
+        return 0
+    end
+    if init_fn != 0 then
+        var _ir: Int = c_call(init_fn, "q", buffer_new(8))
+    end
+    var _o1: Int = raw_global(11, dh, 1)
+    var _o2: Int = raw_global(12, run_fn, 1)
+    return run_fn
+end
+
+func call_qic_aot_raw(run_fn: Int, mode: Int, src_buf: Buffer, src_off: Int, src_len: Int, out_buf: Buffer, out_cap: Int, out_len_box: Buffer) -> Int
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, mode)
+    store_int(args, 8, c_buffer_address(src_buf) + src_off)
+    store_int(args, 16, src_len)
+    store_int(args, 24, c_buffer_address(out_buf))
+    store_int(args, 32, out_cap)
+    store_int(args, 40, c_buffer_address(out_len_box))
+    return c_call(run_fn, "qqqqqqq", args)
+end
+
+func load_qic_v2_prog_vm() -> Buffer
     var qpath: Bytes = find_qic_v2_path()
     if byte_count(qpath) == 0 then
         err_ln("ERR: qic_v2.lybc not found next to qi-native.exe or native_bootstrap/out/")
@@ -488,8 +552,55 @@ func load_qic_v2_prog() -> Buffer
     return kv.lybc_load_bytes(raw, n)
 end
 
+func qic_prog_ok(qic_prog: Buffer) -> Bool
+    if buffer_len(qic_prog) == 16 and load_int(qic_prog, 0) == -9001 then
+        return true
+    end
+    return kv.lybc_ok(qic_prog)
+end
+
+func load_qic_v2_prog() -> Buffer
+    # Fast Native x86-64 AOT path (`qic_v2_aot.dll`): 0 ms parsing 780 KB qic_v2.lybc!
+    var run_fn: Int = ensure_qic_aot_run_fn()
+    if run_fn != 0 then
+        var tag_b: Buffer = buffer_new(16)
+        store_int(tag_b, 0, -9001)
+        store_int(tag_b, 8, run_fn)
+        return tag_b
+    end
+    return load_qic_v2_prog_vm()
+end
+
 func invoke_qic_str_fn(qic_prog: Buffer, fn_name: Bytes, src_buf: Buffer, src_len: Int, out_len_box: Buffer) -> Buffer
     store_int(out_len_box, 0, -1)
+    if buffer_len(qic_prog) == 16 and load_int(qic_prog, 0) == -9001 then
+        var run_fn: Int = load_int(qic_prog, 8)
+        var mode: Int = 4
+        if str_eq(fn_name, "check_qi_json") then
+            mode = 1
+        else
+            if str_eq(fn_name, "format_qi_entry") then
+                mode = 2
+            else
+                if str_eq(fn_name, "bindgen_jin_entry") then
+                    mode = 3
+                end
+            end
+        end
+        var ocap: Int = 2097152
+        if src_len > 200000 then
+            ocap = 4194304
+        end
+        var obuf: Buffer = buffer_new(ocap)
+        var rlb: Buffer = buffer_new(8)
+        var rc_a: Int = call_qic_aot_raw(run_fn, mode, src_buf, 0, src_len, obuf, ocap, rlb)
+        if rc_a != 0 then
+            store_int(out_len_box, 0, rc_a)
+            return buffer_new(1)
+        end
+        store_int(out_len_box, 0, load_int(rlb, 0))
+        return obuf
+    end
     if not kv.lybc_ok(qic_prog) then
         return buffer_new(1)
     end
@@ -498,18 +609,18 @@ func invoke_qic_str_fn(qic_prog: Buffer, fn_name: Bytes, src_buf: Buffer, src_le
         return buffer_new(1)
     end
     var scale: Int = 2
-    var dyn_cap: Int = 2097152
-    if src_len > 80000 then
+    var dyn_cap: Int = 1048576
+    if src_len > 120000 then
         scale = 64
-        dyn_cap = 67108864
+        dyn_cap = 33554432
     else
-        if src_len > 25000 then
+        if src_len > 40000 then
             scale = 24
             dyn_cap = 16777216
         else
             if src_len > 8000 then
                 scale = 8
-                dyn_cap = 8388608
+                dyn_cap = 4194304
             end
         end
     end
@@ -518,7 +629,7 @@ func invoke_qic_str_fn(qic_prog: Buffer, fn_name: Bytes, src_buf: Buffer, src_le
     buffer_set(cbox, 0, to_byte(0))
     var rc: Int = kv.lybc_exec_str_view(qic_prog, ws, fid, src_buf, 0, src_len, 2000000000, 0, cbox)
     if rc == 4 and scale < 64 then
-        ws = kv.vm_full_new_scaled(33554432, 64)
+        ws = kv.vm_full_new_scaled(67108864, 64)
         rc = kv.lybc_exec_str_view(qic_prog, ws, fid, src_buf, 0, src_len, 2000000000, 0, cbox)
     end
     if rc != 0 then
@@ -534,6 +645,34 @@ func invoke_qic_str_fn(qic_prog: Buffer, fn_name: Bytes, src_buf: Buffer, src_le
 end
 
 func compile_buf_to_lybc(qic_prog: Buffer, src_buf: Buffer, src_len: Int, out_len_box: Buffer) -> Buffer
+    if buffer_len(qic_prog) == 16 and load_int(qic_prog, 0) == -9001 then
+        var run_fn: Int = load_int(qic_prog, 8)
+        var bcap: Int = 1048576
+        if src_len > 200000 then
+            bcap = 2097152
+        end
+        var bbuf: Buffer = buffer_new(bcap)
+        var blb: Buffer = buffer_new(8)
+        var rc_a: Int = call_qic_aot_raw(run_fn, 0, src_buf, 0, src_len, bbuf, bcap, blb)
+        if rc_a == 0 then
+            store_int(out_len_box, 0, load_int(blb, 0))
+            return bbuf
+        end
+        if rc_a == -2 then
+            var elen: Int = load_int(blb, 0)
+            if elen > 512 then
+                elen = 512
+            end
+            if elen > 0 then
+                err_ln(buffer_bytes(bbuf, 0, elen))
+            end
+            store_int(out_len_box, 0, -2)
+            return buffer_new(1)
+        end
+        err_ln("ERR: Pure-Qi AOT compiler failure")
+        store_int(out_len_box, 0, -1)
+        return buffer_new(1)
+    end
     var rlb: Buffer = buffer_new(8)
     var rbuf: Buffer = invoke_qic_str_fn(qic_prog, "compile_qi_to_lybc_hex", src_buf, src_len, rlb)
     var rlen: Int = load_int(rlb, 0)
@@ -1700,7 +1839,7 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
 
     if file_cnt > 0 then
     var qic: Buffer = load_qic_v2_prog()
-    if not kv.lybc_ok(qic) then
+    if not qic_prog_ok(qic) then
         return 2
     end
     # If cache is enabled and misses exist, populate `.qi-cache` on single-file or run parallel workers
@@ -1728,7 +1867,15 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
         var blob_sz_b: Buffer = buffer_new(8)
         var fmeta_sz_b: Buffer = buffer_new(8)
         var cpfx_sz_b: Buffer = buffer_new(8)
-        var qic_os: Int = persist_buf_os(qic, qic_sz_b)
+        var qic_os: Int = 0
+        var qic_fid: Int = 0
+        if buffer_len(qic) == 16 and load_int(qic, 0) == -9001 then
+            # Native x86-64 AOT mode: pass `qi_runtime_aot_run_raw` ptr in `qic_fid` slot with `qic_os == 0`!
+            qic_fid = load_int(qic, 8)
+        else
+            qic_os = persist_buf_os(qic, qic_sz_b)
+            qic_fid = kv.lybc_find_function(qic, "compile_qi_to_lybc_hex")
+        end
         var blob_os: Int = persist_buf_os(src_blob, blob_sz_b)
         var cpfx_os: Int = 0
         if use_c and byte_count(cdir_t) > 0 then
@@ -1746,7 +1893,6 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
             fi2 = fi2 + 1
         end
         var fmeta_os: Int = persist_buf_os(fmeta, fmeta_sz_b)
-        var qic_fid: Int = kv.lybc_find_function(qic, "compile_qi_to_lybc_hex")
         var wctx_sz: Int = n_workers * 64 + 64
         var wctx_os: Int = fm.os_alloc_pages(wctx_sz)
         var wctx_tmp: Buffer = buffer_new(64)
@@ -1794,7 +1940,9 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
         var _f1: Int = fm.os_free_pages(wctx_os, wctx_sz)
         var _f2: Int = fm.os_free_pages(fmeta_os, load_int(fmeta_sz_b, 0))
         var _f3: Int = fm.os_free_pages(blob_os, load_int(blob_sz_b, 0))
-        var _f4: Int = fm.os_free_pages(qic_os, load_int(qic_sz_b, 0))
+        if qic_os != 0 then
+            var _f4: Int = fm.os_free_pages(qic_os, load_int(qic_sz_b, 0))
+        end
         c_close(k32_h)
         c_close(dll_h)
     else
@@ -1859,75 +2007,236 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
     return 0
 end
 
+func find_hanzi5_hz5_path() -> Bytes
+    var eb: Buffer = buffer_new(2048)
+    var elen: Int = fs.fs_exe_path(eb)
+    if elen > 0 then
+        var edir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+        var sib: Bytes = concat2(edir, "/hanzi5_full.hz5")
+        if fs.fs_exists(sib) then
+            return sib
+        end
+        var up1: Bytes = parent_dir(edir)
+        var up2: Bytes = parent_dir(up1)
+        var repo_p: Bytes = concat2(up2, "/libraries/qi_ext/hanzi5/data/hanzi5_full.hz5")
+        if fs.fs_exists(repo_p) then
+            return repo_p
+        end
+    end
+    if fs.fs_exists("libraries/qi_ext/hanzi5/data/hanzi5_full.hz5") then
+        return "libraries/qi_ext/hanzi5/data/hanzi5_full.hz5"
+    end
+    if fs.fs_exists("hanzi5_full.hz5") then
+        return "hanzi5_full.hz5"
+    end
+    if fs.fs_exists("F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\hanzi5_full.hz5") then
+        return "F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\hanzi5_full.hz5"
+    end
+    return ""
+end
+
+func hz5_buf_set_str(dst: Buffer, off: Int, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        buffer_set(dst, off + i, byte_at(s, i))
+        i = i + 1
+    end
+    return n
+end
+
+func hz5_print_dom(dom: Int) -> Unit
+    if dom == 0 then
+        out_s("general")
+        return
+    end
+    var first: Bool = true
+    if bit_and(dom, 1) != 0 then
+        out_s("code")
+        first = false
+    end
+    if bit_and(dom, 2) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("math")
+        first = false
+    end
+    if bit_and(dom, 4) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("hw")
+        first = false
+    end
+    if bit_and(dom, 8) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("finance")
+        first = false
+    end
+    if bit_and(dom, 16) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("food")
+        first = false
+    end
+    if bit_and(dom, 32) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("tech")
+        first = false
+    end
+    if bit_and(dom, 64) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("law")
+        first = false
+    end
+    if bit_and(dom, 128) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("med")
+        first = false
+    end
+    if bit_and(dom, 256) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("action")
+        first = false
+    end
+    if bit_and(dom, 512) != 0 then
+        if not first then
+            out_s("|")
+        end
+        out_s("arts")
+        first = false
+    end
+    if first then
+        out_s("general")
+    end
+end
+
+func hz5_print_cp_hex(cp: Int) -> Unit
+    out_s("U+")
+    var dig: Buffer = buffer_new(8)
+    var v: Int = cp
+    var n: Int = 0
+    if v == 0 then
+        out_s("0000")
+        return
+    end
+    while v > 0 and n < 8 do
+        var nib: Int = bit_and(v, 15)
+        if nib < 10 then
+            buffer_set(dig, n, to_byte(48 + nib))
+        else
+            buffer_set(dig, n, to_byte(55 + nib))
+        end
+        v = bit_shr(v, 4)
+        n = n + 1
+    end
+    while n < 4 do
+        buffer_set(dig, n, to_byte(48))
+        n = n + 1
+    end
+    var rev: Buffer = buffer_new(8)
+    var i: Int = 0
+    while i < n do
+        buffer_set(rev, i, buffer_get(dig, n - 1 - i))
+        i = i + 1
+    end
+    out_s(buffer_bytes(rev, 0, n))
+end
+
 func cmd_hanzi5_bench() -> Int
-    # Live Pure-Jin hardware benchmark of Projected-SoA + 4-way 64-bit SWAR + 5th-State SenseSpan!
-    var dict_n: Int = 6505
-    var dict_pack: Buffer = hz.build_default_dict_pack(dict_n)
+    # Live Pure-Jin hardware benchmark backed by REAL 3-tier `hanzi5_full.hz5` (73,566 CJK chars + 104,794 CC-CEDICT words)!
+    var hz_path: Bytes = find_hanzi5_hz5_path()
+    var hz_buf: Buffer = hz.hz5_load_file(hz_path)
+    var use_real: Bool = hz.hz5_ok(hz_buf)
+    var crc_ok: Int = 0
+    var l1_cnt: Int = 0
+    var l2_cnt: Int = 0
+    var l3_cnt: Int = 0
+    if use_real then
+        if hz.hz5_verify_crc(hz_buf) then
+            crc_ok = 1
+        end
+        l1_cnt = hz.hz5_l1_count(hz_buf)
+        l2_cnt = hz.hz5_l2_word_count(hz_buf)
+        l3_cnt = hz.hz5_l3_count(hz_buf)
+    end
     var n_chars: Int = 65536
     var utf8: Buffer = buffer_new(n_chars * 3 + 16)
+    # Fill stream with real Chinese text ("粒子重力银行行走音乐快乐计算语言") repeated to 65,536 chars
+    var sample: Bytes = "粒子重力银行行走音乐快乐计算语言"
+    var slen: Int = byte_count(sample)
     var ci: Int = 0
-    while ci < n_chars do
-        var m: Int = bit_and(ci, 3)
-        if m == 0 then
-            buffer_set(utf8, ci * 3 + 0, to_byte(231))
-            buffer_set(utf8, ci * 3 + 1, to_byte(178))
-            buffer_set(utf8, ci * 3 + 2, to_byte(146))
-        else
-            if m == 1 then
-                buffer_set(utf8, ci * 3 + 0, to_byte(229))
-                buffer_set(utf8, ci * 3 + 1, to_byte(173))
-                buffer_set(utf8, ci * 3 + 2, to_byte(144))
-            else
-                if m == 2 then
-                    buffer_set(utf8, ci * 3 + 0, to_byte(233))
-                    buffer_set(utf8, ci * 3 + 1, to_byte(135))
-                    buffer_set(utf8, ci * 3 + 2, to_byte(145))
-                else
-                    buffer_set(utf8, ci * 3 + 0, to_byte(229))
-                    buffer_set(utf8, ci * 3 + 1, to_byte(165))
-                    buffer_set(utf8, ci * 3 + 2, to_byte(135))
-                end
-            end
+    while ci < n_chars * 3 do
+        var bi: Int = 0
+        while bi < slen and ci < n_chars * 3 do
+            buffer_set(utf8, ci, byte_at(sample, bi))
+            ci = ci + 1
+            bi = bi + 1
         end
-        ci = ci + 1
     end
+    var c_id: Buffer = buffer_new(n_chars * 2 + 16)
     var c_py: Buffer = buffer_new(n_chars * 2 + 16)
     var c_wb: Buffer = buffer_new(n_chars * 4 + 16)
-    var c_sk: Buffer = buffer_new(n_chars * 4 + 16)
 
-    # 1. Measure 16-char hot encode (nanosecond scale!)
-    var te0: Int = monotonic_ns()
-    var r_i: Int = 0
-    while r_i < 10000 do
-        var _e16: Int = hz.encode_soa_4way_all3(utf8, 16, dict_pack, dict_n, c_py, c_wb, c_sk)
-        r_i = r_i + 1
+    var enc16_ns: Int = 0
+    var enc_cnt: Int = 0
+    if use_real then
+        # 1. Measure 16-char hot encode against REAL 20,992-char L1 Unihan+Wubi86 table!
+        var te0: Int = monotonic_ns()
+        var r_i: Int = 0
+        while r_i < 10000 do
+            var _e16: Int = hz.hz5_encode_soa_4way_all3(hz_buf, utf8, 16, c_id, c_py, c_wb)
+            r_i = r_i + 1
+        end
+        enc16_ns = (monotonic_ns() - te0) / 10000
+        enc_cnt = hz.hz5_encode_soa_4way_all3(hz_buf, utf8, n_chars, c_id, c_py, c_wb)
+    else
+        var dict_n: Int = 6505
+        var dict_pack: Buffer = hz.build_default_dict_pack(dict_n)
+        var te0f: Int = monotonic_ns()
+        var r_if: Int = 0
+        while r_if < 10000 do
+            var _e16f: Int = hz.encode_soa_4way_all3(utf8, 16, dict_pack, dict_n, c_py, c_wb, c_id)
+            r_if = r_if + 1
+        end
+        enc16_ns = (monotonic_ns() - te0f) / 10000
+        enc_cnt = hz.encode_soa_4way_all3(utf8, n_chars, dict_pack, dict_n, c_py, c_wb, c_id)
     end
-    var enc16_ns: Int = (monotonic_ns() - te0) / 10000
 
-    # 2. Full 65,536-char SoA encode + 200x SWAR Q1/Q2 scan
-    var enc_cnt: Int = hz.encode_soa_4way_all3(utf8, n_chars, dict_pack, dict_n, c_py, c_wb, c_sk)
     var target_py: Int = to_int(buffer_get(c_py, 0)) + to_int(buffer_get(c_py, 1)) * 256
     var target_wb: Int = to_int(buffer_get(c_wb, 0)) + to_int(buffer_get(c_wb, 1)) * 256 + to_int(buffer_get(c_wb, 2)) * 65536 + to_int(buffer_get(c_wb, 3)) * 16777216
 
     var tq1: Int = monotonic_ns()
     var hits_q1: Int = 0
-    r_i = 0
-    while r_i < 200 do
+    var rq1: Int = 0
+    while rq1 < 200 do
         hits_q1 = hz.scan_swar_q1_pytone(c_py, enc_cnt, target_py)
-        r_i = r_i + 1
+        rq1 = rq1 + 1
     end
     var q1_ps_per_char: Int = ((monotonic_ns() - tq1) * 1000) / (200 * enc_cnt)
 
     var tq2: Int = monotonic_ns()
     var hits_q2: Int = 0
-    r_i = 0
-    while r_i < 200 do
+    var rq2: Int = 0
+    while rq2 < 200 do
         hits_q2 = hz.scan_swar_q2_dual(c_py, c_wb, enc_cnt, target_py, target_wb)
-        r_i = r_i + 1
+        rq2 = rq2 + 1
     end
     var q2_ps_per_char: Int = ((monotonic_ns() - tq2) * 1000) / (200 * enc_cnt)
 
-    # 3. 5th-State SenseSpan dynamic resolution (行: 金融=10 vs 行走=11 vs 歧义=0; 苹果: 水果=20 vs 科技=21 vs 歧义=0!)
+    # 3. 5th-State SenseSpan dynamic resolution
     var s_fin: Int = hz.resolve_5th_state(100, 103, hz.HANZI_DOM_FIN())
     var s_riv: Int = hz.resolve_5th_state(100, 102, 0)
     var s_tie: Int = hz.resolve_5th_state(200, 0, 0)
@@ -1949,12 +2258,1246 @@ func cmd_hanzi5_bench() -> Int
     out_i(s_riv)
     out_s(" sense_ambig=")
     out_i(s_tie)
+    out_s(" hz5_l1=")
+    out_i(l1_cnt)
+    out_s(" hz5_l2=")
+    out_i(l2_cnt)
+    out_s(" hz5_l3=")
+    out_i(l3_cnt)
+    out_s(" crc_ok=")
+    out_i(crc_ok)
     out_ln("")
     return 0
 end
 
-func cmd_daemon_ping() -> Int
-    # Verify Pure-Jin JQN1 frame pack/unpack + CRC32C loopback (0% Rust!)
+func cmd_hanzi5_lookup(term: Bytes) -> Int
+    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+    if not hz.hz5_ok(hz_buf) then
+        err_ln("ERR: hanzi5_full.hz5 not found")
+        return 2
+    end
+    var tlen: Int = byte_count(term)
+    var tbuf: Buffer = buffer_new(tlen + 16)
+    var _tc: Int = hz5_buf_set_str(tbuf, 0, term)
+    var fmt: Buffer = buffer_new(256)
+
+    # Try L2 multi-char word first (2..4 CJK chars in 104,794 CC-CEDICT words)
+    var w32: Buffer = buffer_new(32)
+    if tlen >= 6 and tlen <= 16 and hz.hz5_lookup_word(hz_buf, tbuf, 0, tlen, w32) == 1 then
+        var p64: Int = load_int(w32, 0)
+        var dom: Int = load_int(w32, 8)
+        var goff: Int = load_int(w32, 16)
+        var glen: Int = load_int(w32, 24)
+        out_s("HANZI5_WORD term=")
+        out_s(term)
+        out_s(" tier=L2 pinyin=")
+        var fp: Int = 0
+        var wi: Int = 0
+        while wi < 4 do
+            var pyt: Int = bit_and(bit_shr(p64, wi * 16), 65535)
+            if pyt == 0 then
+                break
+            end
+            if wi > 0 then
+                buffer_set(fmt, fp, to_byte(32))
+                fp = fp + 1
+            end
+            fp = hz.hz5_format_pyt(hz_buf, pyt, fmt, fp)
+            wi = wi + 1
+        end
+        out_s(buffer_bytes(fmt, 0, fp))
+        out_s(" domain=")
+        hz5_print_dom(dom)
+        out_s(" gloss=\"")
+        if glen > 0 then
+            out_s(buffer_bytes(hz_buf, goff, glen))
+        end
+        out_ln("\"")
+        return 0
+    end
+
+    # Single UTF-8 char (L1 BMP 20,992 chars or L3 Ext A-I 52,574 chars)
+    if tlen < 3 then
+        err_ln("ERR: expected Chinese character or 2-4 char word")
+        return 1
+    end
+    var b0: Int = to_int(byte_at(term, 0))
+    var cp: Int = 0
+    if b0 >= 224 and b0 < 240 and tlen >= 3 then
+        cp = bit_or(bit_shl(bit_and(b0, 15), 12), bit_or(bit_shl(bit_and(to_int(byte_at(term, 1)), 63), 6), bit_and(to_int(byte_at(term, 2)), 63)))
+    else
+        if b0 >= 240 and tlen >= 4 then
+            cp = bit_or(bit_shl(bit_and(b0, 7), 18), bit_or(bit_shl(bit_and(to_int(byte_at(term, 1)), 63), 12), bit_or(bit_shl(bit_and(to_int(byte_at(term, 2)), 63), 6), bit_and(to_int(byte_at(term, 3)), 63))))
+        end
+    end
+    var c32: Buffer = buffer_new(32)
+    var tier: Int = hz.hz5_lookup_cp(hz_buf, cp, c32)
+    if tier == 0 then
+        out_s("HANZI5_NOT_FOUND cp=")
+        hz5_print_cp_hex(cp)
+        out_ln("")
+        return 1
+    end
+    var p64c: Int = load_int(c32, 0)
+    var simp_cp: Int = load_int(c32, 8)
+    var alt1: Int = load_int(c32, 16)
+    var alt2: Int = load_int(c32, 24)
+    var pyt0: Int = bit_and(p64c, 4095)
+    var is_poly: Int = bit_and(bit_shr(p64c, 12), 1)
+    var wb: Int = bit_and(bit_shr(p64c, 16), 1048575)
+    var rad: Int = bit_and(bit_shr(p64c, 48), 255)
+    var stk: Int = bit_and(bit_shr(p64c, 56), 63)
+
+    out_s("HANZI5_CHAR char=")
+    out_s(term)
+    out_s(" cp=")
+    hz5_print_cp_hex(cp)
+    out_s(" tier=L")
+    out_i(tier)
+    out_s(" pinyin=")
+    var p1: Int = hz.hz5_format_pyt(hz_buf, pyt0, fmt, 0)
+    out_s(buffer_bytes(fmt, 0, p1))
+    if is_poly != 0 or alt1 > 0 or alt2 > 0 then
+        out_s(" polyphone=1")
+        if alt1 > 0 then
+            out_s(" alt1=")
+            var pa1: Int = hz.hz5_format_pyt(hz_buf, alt1, fmt, 0)
+            out_s(buffer_bytes(fmt, 0, pa1))
+        end
+        if alt2 > 0 then
+            out_s(" alt2=")
+            var pa2: Int = hz.hz5_format_pyt(hz_buf, alt2, fmt, 0)
+            out_s(buffer_bytes(fmt, 0, pa2))
+        end
+    else
+        out_s(" polyphone=0")
+    end
+    out_s(" wubi86=")
+    var pw: Int = hz.hz5_format_wubi(wb, fmt, 0)
+    out_s(buffer_bytes(fmt, 0, pw))
+    out_s(" radical=")
+    out_i(rad)
+    out_s(" strokes=")
+    out_i(stk)
+    if simp_cp > 0 and simp_cp != cp then
+        out_s(" simp=")
+        hz5_print_cp_hex(simp_cp)
+    end
+    var g16: Buffer = buffer_new(16)
+    if tier == 1 and hz.hz5_lookup_char_gloss(hz_buf, cp, g16) == 1 then
+        out_s(" gloss=\"")
+        out_s(buffer_bytes(hz_buf, load_int(g16, 0), load_int(g16, 8)))
+        out_s("\"")
+    end
+    out_ln("")
+    return 0
+end
+
+func cmd_hanzi5_disambig(text: Bytes) -> Int
+    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+    if not hz.hz5_ok(hz_buf) then
+        err_ln("ERR: hanzi5_full.hz5 not found")
+        return 2
+    end
+    var tlen: Int = byte_count(text)
+    var tbuf: Buffer = buffer_new(tlen + 16)
+    var _tc: Int = hz5_buf_set_str(tbuf, 0, text)
+    var spans: Buffer = buffer_new(256 * 48)
+    var t0: Int = monotonic_ns()
+    var n_sp: Int = hz.hz5_tokenize_and_disambig(hz_buf, tbuf, 0, tlen, spans, 256)
+    var dt_ns: Int = monotonic_ns() - t0
+    var fmt: Buffer = buffer_new(256)
+    out_s("HANZI5_DISAMBIG spans=")
+    out_i(n_sp)
+    out_s(" latency_ns=")
+    out_i(dt_ns)
+    out_ln("")
+    var i: Int = 0
+    while i < n_sp do
+        var so: Int = i * 48
+        var boff: Int = load_int(spans, so + 0)
+        var blen: Int = load_int(spans, so + 8)
+        var kind: Int = load_int(spans, so + 16)
+        var p64: Int = load_int(spans, so + 24)
+        var dom: Int = load_int(spans, so + 32)
+        var gpack: Int = load_int(spans, so + 40)
+        var goff: Int = bit_and(gpack, 4294967295)
+        var glen: Int = bit_shr(gpack, 32)
+        out_s("  [")
+        out_i(i)
+        out_s("] ")
+        out_s(buffer_bytes(tbuf, boff, blen))
+        if kind == 1 then
+            out_s(" (L2_WORD) pinyin=")
+            var fp: Int = 0
+            var wi: Int = 0
+            while wi < 4 do
+                var pyt: Int = bit_and(bit_shr(p64, wi * 16), 65535)
+                if pyt == 0 then
+                    break
+                end
+                if wi > 0 then
+                    buffer_set(fmt, fp, to_byte(32))
+                    fp = fp + 1
+                end
+                fp = hz.hz5_format_pyt(hz_buf, pyt, fmt, fp)
+                wi = wi + 1
+            end
+            out_s(buffer_bytes(fmt, 0, fp))
+            out_s(" domain=")
+            hz5_print_dom(dom)
+        else
+            if kind == 2 then
+                var is_poly: Int = bit_and(bit_shr(p64, 12), 1)
+                if is_poly != 0 then
+                    out_s(" (L1_CHAR AMBIGUOUS_POLYPHONE) default=")
+                else
+                    out_s(" (L1_CHAR) pinyin=")
+                end
+                var fp1: Int = hz.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
+                out_s(buffer_bytes(fmt, 0, fp1))
+            else
+                if kind == 3 then
+                    out_s(" (L3_EXT_CHAR) pinyin=")
+                    var fp3: Int = hz.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
+                    out_s(buffer_bytes(fmt, 0, fp3))
+                else
+                    if kind == 4 then
+                        out_s(" (ASCII)")
+                    else
+                        out_s(" (PUNCT)")
+                    end
+                end
+            end
+        end
+        if glen > 0 then
+            var show_g: Int = glen
+            if show_g > 96 then
+                show_g = 96
+            end
+            out_s(" gloss=\"")
+            out_s(buffer_bytes(hz_buf, goff, show_g))
+            out_s("\"")
+        end
+        out_ln("")
+        i = i + 1
+    end
+    return 0
+end
+
+func cmd_hanzi5_normalize(text: Bytes) -> Int
+    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+    if not hz.hz5_ok(hz_buf) then
+        err_ln("ERR: hanzi5_full.hz5 not found")
+        return 2
+    end
+    var tlen: Int = byte_count(text)
+    var tbuf: Buffer = buffer_new(tlen + 16)
+    var _tc: Int = hz5_buf_set_str(tbuf, 0, text)
+    var out_cap: Int = tlen * 2 + 64
+    var out_b: Buffer = buffer_new(out_cap)
+    var stats: Buffer = buffer_new(32)
+    var olen: Int = 0
+    var t0: Int = monotonic_ns()
+    var ri: Int = 0
+    while ri < 1000 do
+        olen = hz.hz5_security_normalize(hz_buf, tbuf, 0, tlen, out_b, out_cap, stats)
+        ri = ri + 1
+    end
+    var lat_ns: Int = (monotonic_ns() - t0) / 1000
+    out_s("HANZI5_NORM text=\"")
+    out_s(buffer_bytes(out_b, 0, olen))
+    out_s("\" zw_stripped=")
+    out_i(load_int(stats, 0))
+    out_s(" fw_folded=")
+    out_i(load_int(stats, 8))
+    out_s(" trad_simplified=")
+    out_i(load_int(stats, 16))
+    out_s(" cjk_chars=")
+    out_i(load_int(stats, 24))
+    out_s(" latency_ns=")
+    out_i(lat_ns)
+    out_ln("")
+    return 0
+end
+
+func cmd_hanzi5_entry(ac: Int) -> Int
+    if ac < 2 then
+        return cmd_hanzi5_bench()
+    end
+    var sub: Bytes = get_arg(1)
+    if str_eq(sub, "bench") then
+        return cmd_hanzi5_bench()
+    end
+    if str_eq(sub, "lookup") and ac >= 3 then
+        return cmd_hanzi5_lookup(get_arg(2))
+    end
+    if str_eq(sub, "disambig") and ac >= 3 then
+        return cmd_hanzi5_disambig(get_arg(2))
+    end
+    if str_eq(sub, "normalize") and ac >= 3 then
+        return cmd_hanzi5_normalize(get_arg(2))
+    end
+    err_ln("Usage: qi-native hanzi5 [bench | lookup <char/word> | disambig <sentence> | normalize <text>]")
+    return 1
+end
+
+# ---- Upgrade 2: Real Five-State Chinese Typo Diagnostics in `qi-native check` ----
+func hz5_find_sub(s: Bytes, pat: Bytes) -> Int
+    var sn: Int = byte_count(s)
+    var pn: Int = byte_count(pat)
+    if pn == 0 or pn > sn then
+        return -1
+    end
+    var i: Int = 0
+    while i + pn <= sn do
+        var j: Int = 0
+        var ok: Bool = true
+        while j < pn do
+            if byte_at(s, i + j) != byte_at(pat, j) then
+                ok = false
+                break
+            end
+            j = j + 1
+        end
+        if ok then
+            return i
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+func hz5_has_non_ascii(s: Bytes) -> Bool
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        if to_int(byte_at(s, i)) >= 128 then
+            return true
+        end
+        i = i + 1
+    end
+    return false
+end
+
+func hz5_extract_unknown_ident(err_json: Bytes) -> Bytes
+    var p: Int = hz5_find_sub(err_json, "unknown ")
+    if p < 0 then
+        return ""
+    end
+    var n: Int = byte_count(err_json)
+    var i: Int = p + 8
+    # Skip kind word (e.g. "variable ", "function ", "local ", "type ", "const ", "field ", "struct field ")
+    while i < n and to_int(byte_at(err_json, i)) != 32 and to_int(byte_at(err_json, i)) != 34 do
+        i = i + 1
+    end
+    if i >= n or to_int(byte_at(err_json, i)) != 32 then
+        return ""
+    end
+    i = i + 1
+    if hz5_find_sub(slice_bytes(err_json, i, n), "field ") == 0 then
+        i = i + 6
+    end
+    var st: Int = i
+    while i < n do
+        var c: Int = to_int(byte_at(err_json, i))
+        if c == 34 or c == 32 or c == 10 or c == 13 or c == 92 then
+            break
+        end
+        i = i + 1
+    end
+    if i <= st then
+        return ""
+    end
+    return slice_bytes(err_json, st, i)
+end
+
+func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes) -> Bytes
+    var typo: Bytes = hz5_extract_unknown_ident(err_json)
+    if byte_count(typo) == 0 or not hz5_has_non_ascii(typo) then
+        return err_json
+    end
+    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+    if not hz.hz5_ok(hz_buf) then
+        return err_json
+    end
+    # Scan all Chinese identifiers from source (skipping // comments and "..." strings)
+    var best_cand: Bytes = ""
+    var best_dist: Int = 999
+    var i: Int = 0
+    while i < src_len do
+        var b0: Int = to_int(buffer_get(src_buf, i))
+        # Skip line comments //
+        if b0 == 47 and i + 1 < src_len and to_int(buffer_get(src_buf, i + 1)) == 47 then
+            while i < src_len and to_int(buffer_get(src_buf, i)) != 10 do
+                i = i + 1
+            end
+            continue
+        end
+        # Skip string literals "..."
+        if b0 == 34 then
+            i = i + 1
+            while i < src_len do
+                var sc: Int = to_int(buffer_get(src_buf, i))
+                if sc == 92 and i + 1 < src_len then
+                    i = i + 2
+                    continue
+                end
+                if sc == 34 then
+                    i = i + 1
+                    break
+                end
+                i = i + 1
+            end
+            continue
+        end
+        # Start of identifier containing BMP CJK (0xE4..0xE9) or ASCII ident char
+        var is_cjk0: Bool = (b0 >= 228 and b0 <= 233 and i + 2 < src_len)
+        var is_asc0: Bool = ((b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or b0 == 95)
+        if is_cjk0 or is_asc0 then
+            var id_st: Int = i
+            var has_cjk: Bool = false
+            while i < src_len do
+                var bc: Int = to_int(buffer_get(src_buf, i))
+                if bc >= 228 and bc <= 233 and i + 2 < src_len then
+                    has_cjk = true
+                    i = i + 3
+                else
+                    if (bc >= 65 and bc <= 90) or (bc >= 97 and bc <= 122) or (bc >= 48 and bc <= 57) or bc == 95 then
+                        i = i + 1
+                    else
+                        break
+                    end
+                end
+            end
+            if has_cjk then
+                var cand: Bytes = buffer_bytes(src_buf, id_st, i - id_st)
+                if not str_eq(cand, typo) then
+                    var d: Int = hz.hz5_ident_distance(hz_buf, typo, cand)
+                    if d > 0 and d < best_dist then
+                        best_dist = d
+                        best_cand = cand
+                    end
+                end
+            end
+            continue
+        end
+        i = i + 1
+    end
+    if best_dist > 60 or byte_count(best_cand) == 0 then
+        return err_json
+    end
+    var en: Int = byte_count(err_json)
+    if en >= 2 and to_int(byte_at(err_json, en - 1)) == 125 then
+        var pfx: Bytes = slice_bytes(err_json, 0, en - 1)
+        var extra: Bytes = concat3(",\"hanzi5_suggestion\":\"", best_cand, concat3("\",\"hanzi5_distance\":", int_bytes(best_dist), "}"))
+        return concat2(pfx, extra)
+    end
+    return err_json
+end
+
+# =============================================================================
+# Zero-Rust Shared-Memory `qi-native daemon` over Jin `ShmNsRing` (JQN1+CRC32)
+#   - Default OFF; explicit `qi-native daemon start` / `--daemon ...`
+#   - Auto-exits after `--idle-secs` (default 300s), 0.0% idle CPU via OS Event
+#   - Zero TCP/UDP sockets, zero `ws2_32.dll` (PE IAT stays kernel32 + shell32)
+#   - Preloaded `qic_v2.lybc` + 16-slot RAM Wave-Particle cache + `region func` 0 B drift!
+# =============================================================================
+
+func DMN_SLOTS() -> Int
+    return 8
+end
+func DMN_SLOT_BYTES() -> Int
+    return 65536
+end
+func DMN_OP_PING() -> Int
+    return 1
+end
+func DMN_OP_STATUS() -> Int
+    return 2
+end
+func DMN_OP_STOP() -> Int
+    return 3
+end
+func DMN_OP_EVAL() -> Int
+    return 4
+end
+func DMN_OP_CHECK() -> Int
+    return 5
+end
+func DMN_OP_RUN() -> Int
+    return 6
+end
+func DMN_OP_BUILD() -> Int
+    return 7
+end
+func DMN_OP_ECHO() -> Int
+    return 8
+end
+func DMN_CACHE_SLOTS() -> Int
+    return 16
+end
+func DMN_CACHE_STRIDE() -> Int
+    return 524288
+end
+func DMN_JSON_STRIDE() -> Int
+    return 2048
+end
+
+func dmn_utf16_buf(s: Bytes) -> Buffer
+    var n: Int = byte_count(s)
+    var b: Buffer = buffer_new(n * 2 + 8)
+    var i: Int = 0
+    var o: Int = 0
+    while i < n do
+        var b0: Int = to_int(byte_at(s, i))
+        var cp: Int = 0
+        if b0 < 128 then
+            cp = b0
+            i = i + 1
+        else
+            if b0 >= 192 and b0 < 224 and i + 1 < n then
+                var b1: Int = to_int(byte_at(s, i + 1))
+                cp = bit_or(bit_shl(bit_and(b0, 31), 6), bit_and(b1, 63))
+                i = i + 2
+            else
+                if b0 >= 224 and b0 < 240 and i + 2 < n then
+                    var c1: Int = to_int(byte_at(s, i + 1))
+                    var c2: Int = to_int(byte_at(s, i + 2))
+                    cp = bit_or(bit_shl(bit_and(b0, 15), 12), bit_or(bit_shl(bit_and(c1, 63), 6), bit_and(c2, 63)))
+                    i = i + 3
+                else
+                    if b0 >= 240 and i + 3 < n then
+                        var d1: Int = to_int(byte_at(s, i + 1))
+                        var d2: Int = to_int(byte_at(s, i + 2))
+                        var d3: Int = to_int(byte_at(s, i + 3))
+                        cp = bit_or(bit_shl(bit_and(b0, 7), 18), bit_or(bit_shl(bit_and(d1, 63), 12), bit_or(bit_shl(bit_and(d2, 63), 6), bit_and(d3, 63))))
+                        i = i + 4
+                    else
+                        cp = 63
+                        i = i + 1
+                    end
+                end
+            end
+        end
+        if cp <= 65535 then
+            buffer_set(b, o, to_byte(bit_and(cp, 255)))
+            buffer_set(b, o + 1, to_byte(bit_and(bit_shr(cp, 8), 255)))
+            o = o + 2
+        else
+            var u: Int = cp - 65536
+            var hi_s: Int = 55296 + bit_shr(u, 10)
+            var lo_s: Int = 56320 + bit_and(u, 1023)
+            buffer_set(b, o, to_byte(bit_and(hi_s, 255)))
+            buffer_set(b, o + 1, to_byte(bit_and(bit_shr(hi_s, 8), 255)))
+            buffer_set(b, o + 2, to_byte(bit_and(lo_s, 255)))
+            buffer_set(b, o + 3, to_byte(bit_and(bit_shr(lo_s, 8), 255)))
+            o = o + 4
+        end
+    end
+    buffer_set(b, o, to_byte(0))
+    buffer_set(b, o + 1, to_byte(0))
+    return b
+end
+
+func dmn_buf_copy(dst: Buffer, doff: Int, src: Buffer, soff: Int, n: Int) -> Unit
+    var i: Int = 0
+    while i + 8 <= n do
+        store_int(dst, doff + i, load_int(src, soff + i))
+        i = i + 8
+    end
+    while i < n do
+        buffer_set(dst, doff + i, buffer_get(src, soff + i))
+        i = i + 1
+    end
+end
+
+func dmn_cache_find(cache_keys: Buffer, cache_lens: Buffer, dig: Bytes) -> Int
+    var slot: Int = 0
+    while slot < DMN_CACHE_SLOTS() do
+        if load_int(cache_lens, slot * 8) > 0 then
+            var kb: Int = slot * 32
+            var ok: Bool = true
+            var i: Int = 0
+            while i < 32 do
+                if buffer_get(cache_keys, kb + i) != byte_at(dig, i) then
+                    ok = false
+                    break
+                end
+                i = i + 1
+            end
+            if ok then
+                return slot
+            end
+        end
+        slot = slot + 1
+    end
+    return -1
+end
+
+func dmn_cache_put(
+    cache_keys: Buffer, cache_lens: Buffer, cache_data: Buffer,
+    cache_jlen: Buffer, cache_json: Buffer, cache_meta: Buffer,
+    dig: Bytes, bin_buf: Buffer, blen: Int, json_s: Bytes
+) -> Int
+    if blen <= 0 or blen > DMN_CACHE_STRIDE() then
+        return -1
+    end
+    var slot: Int = dmn_cache_find(cache_keys, cache_lens, dig)
+    if slot < 0 then
+        slot = load_int(cache_meta, 0)
+        var next_s: Int = slot + 1
+        if next_s >= DMN_CACHE_SLOTS() then
+            next_s = 0
+        end
+        store_int(cache_meta, 0, next_s)
+        if load_int(cache_lens, slot * 8) == 0 then
+            store_int(cache_meta, 32, load_int(cache_meta, 32) + 1)
+        end
+    end
+    var kb: Int = slot * 32
+    var i: Int = 0
+    while i < 32 do
+        buffer_set(cache_keys, kb + i, byte_at(dig, i))
+        i = i + 1
+    end
+    dmn_buf_copy(cache_data, slot * DMN_CACHE_STRIDE(), bin_buf, 0, blen)
+    store_int(cache_lens, slot * 8, blen)
+    var jn: Int = byte_count(json_s)
+    if jn > DMN_JSON_STRIDE() then
+        jn = DMN_JSON_STRIDE()
+    end
+    var ji: Int = 0
+    while ji < jn do
+        buffer_set(cache_json, slot * DMN_JSON_STRIDE() + ji, byte_at(json_s, ji))
+        ji = ji + 1
+    end
+    store_int(cache_jlen, slot * 8, jn)
+    return slot
+end
+
+func dmn_write_resp(resp_buf: Buffer, rc_byte: Int, msg: Bytes) -> Int
+    var n: Int = byte_count(msg)
+    if n > 65000 then
+        n = 65000
+    end
+    buffer_set(resp_buf, 0, to_byte(bit_and(rc_byte, 255)))
+    var i: Int = 0
+    while i < n do
+        buffer_set(resp_buf, 1 + i, byte_at(msg, i))
+        i = i + 1
+    end
+    return 1 + n
+end
+
+# Reusable-workspace zero-churn daemon kernels (no per-call 2 MiB VM reallocation!)
+func daemon_exec_lybc_hot(ws_hot: Buffer, bin_buf: Buffer, blen: Int, fn_name: Bytes, max_ins: Int, resp_buf: Buffer) -> Int
+    var prog_r: Buffer = kv.lybc_load_bytes(bin_buf, blen)
+    if not kv.lybc_ok(prog_r) then
+        return dmn_write_resp(resp_buf, 3, "ERR: invalid lybc artifact\n")
+    end
+    var fid_r: Int = kv.lybc_find_function(prog_r, fn_name)
+    if fid_r < 0 then
+        return dmn_write_resp(resp_buf, 2, "ERR: function not found\n")
+    end
+    var cb_r: Buffer = buffer_new(8)
+    buffer_set(cb_r, 0, to_byte(0))
+    var rc_r: Int = kv.lybc_exec_noarg_full(prog_r, ws_hot, fid_r, max_ins, 0, cb_r)
+    var sl_r: Int = hp.vm_full_stdout_len(ws_hot)
+    if sl_r > 65000 then
+        sl_r = 65000
+    end
+    buffer_set(resp_buf, 0, to_byte(bit_and(rc_r, 255)))
+    if sl_r > 0 then
+        var _sc_r: Int = hp.vm_full_stdout_copy(ws_hot, resp_buf, 1)
+    end
+    return 1 + sl_r
+end
+
+func daemon_compile_qic_hot(qic_prog: Buffer, src_buf: Buffer, src_len: Int, out_bin: Buffer, out_cap: Int, out_len_box: Buffer) -> Int
+    if buffer_len(qic_prog) == 16 and load_int(qic_prog, 0) == -9001 then
+        var run_fn: Int = load_int(qic_prog, 8)
+        var rc_d: Int = call_qic_aot_raw(run_fn, 0, src_buf, 0, src_len, out_bin, out_cap, out_len_box)
+        return rc_d
+    end
+    var rlb: Buffer = buffer_new(8)
+    var rbuf: Buffer = invoke_qic_str_fn(qic_prog, "compile_qi_to_lybc_hex", src_buf, src_len, rlb)
+    var rlen: Int = load_int(rlb, 0)
+    if rlen < 3 then
+        store_int(out_len_box, 0, -1)
+        return -1
+    end
+    if to_int(buffer_get(rbuf, 0)) != 79 or to_int(buffer_get(rbuf, 1)) != 75 or to_int(buffer_get(rbuf, 2)) != 58 then
+        var show_n: Int = rlen
+        if show_n > 512 then
+            show_n = 512
+        end
+        if show_n > out_cap then
+            show_n = out_cap
+        end
+        dmn_buf_copy(out_bin, 0, rbuf, 0, show_n)
+        store_int(out_len_box, 0, show_n)
+        return -2
+    end
+    var hex_len: Int = rlen - 3
+    var bin_len: Int = hex_len / 2
+    if bin_len > out_cap then
+        store_int(out_len_box, 0, -3)
+        return -3
+    end
+    var i: Int = 0
+    while i < bin_len do
+        var hi: Int = hex_nib(to_int(buffer_get(rbuf, 3 + i * 2)))
+        var lo: Int = hex_nib(to_int(buffer_get(rbuf, 4 + i * 2)))
+        buffer_set(out_bin, i, to_byte(hi * 16 + lo))
+        i = i + 1
+    end
+    store_int(out_len_box, 0, bin_len)
+    return 0
+end
+
+func dmn_put_u64_ascii(dst: Buffer, pos: Int, val: Int) -> Int
+    if val == 0 then
+        buffer_set(dst, pos, to_byte(48))
+        return pos + 1
+    end
+    var v: Int = val
+    var p: Int = pos
+    if v < 0 then
+        buffer_set(dst, p, to_byte(45))
+        p = p + 1
+        v = 0 - v
+    end
+    var start: Int = p
+    while v > 0 do
+        buffer_set(dst, p, to_byte(48 + (v % 10)))
+        v = v / 10
+        p = p + 1
+    end
+    var lo: Int = start
+    var hi: Int = p - 1
+    while lo < hi do
+        var tmp: Byte = buffer_get(dst, lo)
+        buffer_set(dst, lo, buffer_get(dst, hi))
+        buffer_set(dst, hi, tmp)
+        lo = lo + 1
+        hi = hi - 1
+    end
+    return p
+end
+
+func daemon_handle_one(
+    qic_prog: Buffer, ws_hot: Buffer,
+    cache_keys: Buffer, cache_lens: Buffer, cache_data: Buffer,
+    cache_jlen: Buffer, cache_json: Buffer, cache_meta: Buffer,
+    scratch_bin: Buffer,
+    opcode: Int, req_buf: Buffer, req_len: Int, resp_buf: Buffer,
+    idle_secs: Int, pid: Int
+) -> Int
+    store_int(cache_meta, 8, load_int(cache_meta, 8) + 1)
+    if opcode == DMN_OP_PING() then
+        # Zero-allocation ping response (0 B Arena drift across 100k+ pings!)
+        var pp: Int = buf_append_bytes(resp_buf, 0, "PONG|v2.1-shm|pid=")
+        pp = dmn_put_u64_ascii(resp_buf, pp, pid)
+        pp = buf_append_bytes(resp_buf, pp, "|reqs=")
+        pp = dmn_put_u64_ascii(resp_buf, pp, load_int(cache_meta, 8))
+        pp = buf_append_bytes(resp_buf, pp, "|hits=")
+        pp = dmn_put_u64_ascii(resp_buf, pp, load_int(cache_meta, 16))
+        pp = buf_append_bytes(resp_buf, pp, "|entries=")
+        pp = dmn_put_u64_ascii(resp_buf, pp, load_int(cache_meta, 32))
+        return pp
+    end
+    if opcode == DMN_OP_ECHO() then
+        var en: Int = req_len
+        if en > 65000 then
+            en = 65000
+        end
+        dmn_buf_copy(resp_buf, 0, req_buf, 0, en)
+        return en
+    end
+    if opcode == DMN_OP_STATUS() then
+        var sp: Int = buf_append_bytes(resp_buf, 0, "{\"running\":true,\"version\":\"2.1.0-native\",\"transport\":\"ShmNsRing\",\"protocol\":\"JQN1+CRC32\",\"qic_preloaded\":true,\"pid\":")
+        sp = dmn_put_u64_ascii(resp_buf, sp, pid)
+        sp = buf_append_bytes(resp_buf, sp, ",\"idle_secs\":")
+        sp = dmn_put_u64_ascii(resp_buf, sp, idle_secs)
+        sp = buf_append_bytes(resp_buf, sp, ",\"reqs\":")
+        sp = dmn_put_u64_ascii(resp_buf, sp, load_int(cache_meta, 8))
+        sp = buf_append_bytes(resp_buf, sp, ",\"cache_hits\":")
+        sp = dmn_put_u64_ascii(resp_buf, sp, load_int(cache_meta, 16))
+        sp = buf_append_bytes(resp_buf, sp, ",\"compiled\":")
+        sp = dmn_put_u64_ascii(resp_buf, sp, load_int(cache_meta, 24))
+        sp = buf_append_bytes(resp_buf, sp, ",\"cache_entries\":")
+        sp = dmn_put_u64_ascii(resp_buf, sp, load_int(cache_meta, 32))
+        sp = buf_append_bytes(resp_buf, sp, "}")
+        return sp
+    end
+    if opcode == DMN_OP_STOP() then
+        var _wst: Int = buf_append_bytes(resp_buf, 0, "STOPPING")
+        return -100
+    end
+    if opcode == DMN_OP_EVAL() then
+        var expr: Bytes = buffer_bytes(req_buf, 0, req_len)
+        var wrapped: Bytes = concat3("fun main() {\n    println(__fmt(", expr, "))\n}\n")
+        var wlen: Int = byte_count(wrapped)
+        var dig_e: Bytes = s256.digest(wrapped)
+        var slot_e: Int = dmn_cache_find(cache_keys, cache_lens, dig_e)
+        var blen_e: Int = 0
+        if slot_e >= 0 then
+            store_int(cache_meta, 16, load_int(cache_meta, 16) + 1)
+            blen_e = load_int(cache_lens, slot_e * 8)
+            dmn_buf_copy(scratch_bin, 0, cache_data, slot_e * DMN_CACHE_STRIDE(), blen_e)
+        else
+            var sbuf_e: Buffer = buffer_new(wlen + 8)
+            var _we: Int = buf_append_bytes(sbuf_e, 0, wrapped)
+            var blb_e: Buffer = buffer_new(8)
+            var crc_e: Int = daemon_compile_qic_hot(qic_prog, sbuf_e, wlen, scratch_bin, DMN_CACHE_STRIDE(), blb_e)
+            blen_e = load_int(blb_e, 0)
+            if crc_e != 0 or blen_e <= 0 then
+                return dmn_write_resp(resp_buf, 3, "ERR: eval compile failed\n")
+            end
+            store_int(cache_meta, 24, load_int(cache_meta, 24) + 1)
+            var _pe: Int = dmn_cache_put(cache_keys, cache_lens, cache_data, cache_jlen, cache_json, cache_meta, dig_e, scratch_bin, blen_e, "")
+        end
+        return daemon_exec_lybc_hot(ws_hot, scratch_bin, blen_e, "main", 10000000, resp_buf)
+    end
+    if opcode == DMN_OP_CHECK() then
+        var fpath_c: Bytes = buffer_bytes(req_buf, 0, req_len)
+        var slb_c: Buffer = buffer_new(8)
+        var sbuf_c: Buffer = build_bundled_source(fpath_c, "", slb_c)
+        var slen_c: Int = load_int(slb_c, 0)
+        if slen_c <= 0 then
+            return dmn_write_resp(resp_buf, 2, "ERR: cannot read source")
+        end
+        var dig_c: Bytes = s256.digest(buffer_bytes(sbuf_c, 0, slen_c))
+        var slot_c: Int = dmn_cache_find(cache_keys, cache_lens, dig_c)
+        if slot_c >= 0 and load_int(cache_jlen, slot_c * 8) > 0 then
+            store_int(cache_meta, 16, load_int(cache_meta, 16) + 1)
+            var jn_c: Int = load_int(cache_jlen, slot_c * 8)
+            buffer_set(resp_buf, 0, to_byte(0))
+            dmn_buf_copy(resp_buf, 1, cache_json, slot_c * DMN_JSON_STRIDE(), jn_c)
+            return 1 + jn_c
+        end
+        var blb_c: Buffer = buffer_new(8)
+        var crc_c: Int = daemon_compile_qic_hot(qic_prog, sbuf_c, slen_c, scratch_bin, DMN_CACHE_STRIDE(), blb_c)
+        var blen_c: Int = load_int(blb_c, 0)
+        if crc_c == 0 and blen_c > 0 then
+            store_int(cache_meta, 24, load_int(cache_meta, 24) + 1)
+            var ok_js: Bytes = concat3("{\"ok\":true,\"compiler\":\"qic_v2_native_zero_rust\",\"artifact_bytes\":", int_bytes(blen_c), ",\"diagnostics\":[]}")
+            var _pc: Int = dmn_cache_put(cache_keys, cache_lens, cache_data, cache_jlen, cache_json, cache_meta, dig_c, scratch_bin, blen_c, ok_js)
+            return dmn_write_resp(resp_buf, 0, ok_js)
+        end
+        var rlb_c: Buffer = buffer_new(8)
+        var rbuf_c: Buffer = invoke_qic_str_fn(qic_prog, "check_qi_json", sbuf_c, slen_c, rlb_c)
+        var rlen_c: Int = load_int(rlb_c, 0)
+        if rlen_c <= 0 then
+            return dmn_write_resp(resp_buf, 3, "{\"ok\":false,\"diagnostics\":[{\"severity\":\"error\",\"message\":\"check failed\"}]}")
+        end
+        return dmn_write_resp(resp_buf, 1, buffer_bytes(rbuf_c, 0, rlen_c))
+    end
+    if opcode == DMN_OP_RUN() then
+        var sep_r: Int = -1
+        var ri: Int = 0
+        while ri < req_len do
+            if to_int(buffer_get(req_buf, ri)) == 0 then
+                sep_r = ri
+                break
+            end
+            ri = ri + 1
+        end
+        var fpath_r: Bytes = buffer_bytes(req_buf, 0, req_len)
+        var fn_r: Bytes = "main"
+        if sep_r > 0 then
+            fpath_r = buffer_bytes(req_buf, 0, sep_r)
+            if sep_r + 1 < req_len then
+                fn_r = buffer_bytes(req_buf, sep_r + 1, req_len - sep_r - 1)
+            end
+        end
+        var slb_r: Buffer = buffer_new(8)
+        var sbuf_r: Buffer = build_bundled_source(fpath_r, "", slb_r)
+        var slen_r: Int = load_int(slb_r, 0)
+        if slen_r <= 0 then
+            return dmn_write_resp(resp_buf, 2, "ERR: cannot read source\n")
+        end
+        var dig_r: Bytes = s256.digest(buffer_bytes(sbuf_r, 0, slen_r))
+        var slot_r: Int = dmn_cache_find(cache_keys, cache_lens, dig_r)
+        var blen_r: Int = 0
+        if slot_r >= 0 then
+            store_int(cache_meta, 16, load_int(cache_meta, 16) + 1)
+            blen_r = load_int(cache_lens, slot_r * 8)
+            dmn_buf_copy(scratch_bin, 0, cache_data, slot_r * DMN_CACHE_STRIDE(), blen_r)
+        else
+            var blb_r: Buffer = buffer_new(8)
+            var crc_r: Int = daemon_compile_qic_hot(qic_prog, sbuf_r, slen_r, scratch_bin, DMN_CACHE_STRIDE(), blb_r)
+            blen_r = load_int(blb_r, 0)
+            if crc_r != 0 or blen_r <= 0 then
+                return dmn_write_resp(resp_buf, 3, "ERR: compile failed\n")
+            end
+            store_int(cache_meta, 24, load_int(cache_meta, 24) + 1)
+            var ok_jr: Bytes = concat3("{\"ok\":true,\"compiler\":\"qic_v2_native_zero_rust\",\"artifact_bytes\":", int_bytes(blen_r), ",\"diagnostics\":[]}")
+            var _pr: Int = dmn_cache_put(cache_keys, cache_lens, cache_data, cache_jlen, cache_json, cache_meta, dig_r, scratch_bin, blen_r, ok_jr)
+        end
+        return daemon_exec_lybc_hot(ws_hot, scratch_bin, blen_r, fn_r, 50000000, resp_buf)
+    end
+    if opcode == DMN_OP_BUILD() then
+        var sep_b: Int = -1
+        var bi: Int = 0
+        while bi < req_len do
+            if to_int(buffer_get(req_buf, bi)) == 0 then
+                sep_b = bi
+                break
+            end
+            bi = bi + 1
+        end
+        if sep_b <= 0 or sep_b + 1 >= req_len then
+            return dmn_write_resp(resp_buf, 2, "ERR: invalid build payload\n")
+        end
+        var src_b: Bytes = buffer_bytes(req_buf, 0, sep_b)
+        var out_b: Bytes = buffer_bytes(req_buf, sep_b + 1, req_len - sep_b - 1)
+        var slb_b: Buffer = buffer_new(8)
+        var sbuf_b: Buffer = build_bundled_source(src_b, "", slb_b)
+        var slen_b: Int = load_int(slb_b, 0)
+        if slen_b <= 0 then
+            return dmn_write_resp(resp_buf, 2, "ERR: cannot read source\n")
+        end
+        var dig_b: Bytes = s256.digest(buffer_bytes(sbuf_b, 0, slen_b))
+        var slot_b: Int = dmn_cache_find(cache_keys, cache_lens, dig_b)
+        var blen_b: Int = 0
+        if slot_b >= 0 then
+            store_int(cache_meta, 16, load_int(cache_meta, 16) + 1)
+            blen_b = load_int(cache_lens, slot_b * 8)
+            dmn_buf_copy(scratch_bin, 0, cache_data, slot_b * DMN_CACHE_STRIDE(), blen_b)
+        else
+            var blb_b: Buffer = buffer_new(8)
+            var crc_b: Int = daemon_compile_qic_hot(qic_prog, sbuf_b, slen_b, scratch_bin, DMN_CACHE_STRIDE(), blb_b)
+            blen_b = load_int(blb_b, 0)
+            if crc_b != 0 or blen_b <= 0 then
+                return dmn_write_resp(resp_buf, 3, "ERR: compile failed\n")
+            end
+            store_int(cache_meta, 24, load_int(cache_meta, 24) + 1)
+            var ok_jb: Bytes = concat3("{\"ok\":true,\"compiler\":\"qic_v2_native_zero_rust\",\"artifact_bytes\":", int_bytes(blen_b), ",\"diagnostics\":[]}")
+            var _pb: Int = dmn_cache_put(cache_keys, cache_lens, cache_data, cache_jlen, cache_json, cache_meta, dig_b, scratch_bin, blen_b, ok_jb)
+        end
+        var wrc_b: Int = fm.write_file_overwrite(out_b, buffer_bytes(scratch_bin, 0, blen_b))
+        if wrc_b != 0 then
+            return dmn_write_resp(resp_buf, 2, "ERR: cannot write output\n")
+        end
+        return dmn_write_resp(resp_buf, 0, concat3("BUILD_OK ver=17 bytes=", int_bytes(blen_b), concat3(" out=", out_b, "\n")))
+    end
+    return dmn_write_resp(resp_buf, 2, "ERR: unknown daemon opcode\n")
+end
+
+func cmd_daemon_serve(chan: Bytes, idle_secs: Int) -> Int
+    var qic_prog: Buffer = load_qic_v2_prog()
+    if not qic_prog_ok(qic_prog) then
+        err_ln("ERR: daemon failed to preload qic_v2 compiler")
+        return 2
+    end
+    var ring: Buffer = nsr.shm_ring_create(chan, DMN_SLOTS(), DMN_SLOT_BYTES())
+    if not nsr.shm_ring_ok(ring) then
+        err_ln("ERR: daemon failed to create ShmNsRing")
+        return 3
+    end
+    nsr.shm_ring_set_spin_us(ring, 50)
+    var pid: Int = 0
+    if host_target() == 1 then
+        var k32: Int = c_open("kernel32.dll")
+        if k32 != 0 then
+            pid = w32_get_pid(k32)
+            c_close(k32)
+        end
+    end
+    var cache_keys: Buffer = buffer_new(DMN_CACHE_SLOTS() * 32)
+    var cache_lens: Buffer = buffer_new(DMN_CACHE_SLOTS() * 8)
+    var cache_data: Buffer = buffer_new(DMN_CACHE_SLOTS() * DMN_CACHE_STRIDE())
+    var cache_jlen: Buffer = buffer_new(DMN_CACHE_SLOTS() * 8)
+    var cache_json: Buffer = buffer_new(DMN_CACHE_SLOTS() * DMN_JSON_STRIDE())
+    var cache_meta: Buffer = buffer_new(64)
+    var ws_hot: Buffer = kv.vm_full_new_scaled(2097152, 2)
+    var scratch_bin: Buffer = buffer_new(DMN_CACHE_STRIDE())
+    var req_buf: Buffer = buffer_new(DMN_SLOT_BYTES())
+    var resp_buf: Buffer = buffer_new(DMN_SLOT_BYTES())
+    var meta24: Buffer = buffer_new(24)
+    var sc64: Buffer = buffer_new(64)
+    var ts16: Buffer = buffer_new(16)
+
+    var idle_ns: Int = idle_secs * 1000000000
+    var last_ns: Int = monotonic_ns()
+    var running: Bool = true
+    while running do
+        var rrc: Int = nsr.shm_ring_recv_jqn(ring, 0, 1000, meta24, req_buf, sc64, ts16)
+        if rrc == 1 then
+            if idle_ns > 0 and (monotonic_ns() - last_ns) >= idle_ns then
+                break
+            end
+            continue
+        end
+        if rrc != 0 then
+            continue
+        end
+        last_ns = monotonic_ns()
+        var op: Int = load_int(meta24, 0)
+        var req_id: Int = load_int(meta24, 8)
+        var blen: Int = load_int(meta24, 16)
+        var rlen: Int = daemon_handle_one(
+            qic_prog, ws_hot, cache_keys, cache_lens, cache_data, cache_jlen, cache_json, cache_meta,
+            scratch_bin, op, req_buf, blen, resp_buf, idle_secs, pid
+        )
+        if rlen == -100 then
+            var _sstop: Int = nsr.shm_ring_send_jqn(ring, 1, op, req_id, resp_buf, 0, 8, sc64)
+            running = false
+        else
+            if rlen < 0 then
+                rlen = 0
+            end
+            var _sr: Int = nsr.shm_ring_send_jqn(ring, 1, op, req_id, resp_buf, 0, rlen, sc64)
+        end
+    end
+    var _cl: Int = nsr.shm_ring_close(ring, chan)
+    return 0
+end
+
+func dmn_client_rpc(
+    chan: Bytes, opcode: Int,
+    req_buf: Buffer, req_len: Int,
+    resp_buf: Buffer, resp_len_box: Buffer, timeout_ms: Int
+) -> Int
+    var ring: Buffer = nsr.shm_ring_open(chan, DMN_SLOTS(), DMN_SLOT_BYTES())
+    if not nsr.shm_ring_ok(ring) then
+        return -1
+    end
+    nsr.shm_ring_set_spin_us(ring, 50)
+    var sc64: Buffer = buffer_new(64)
+    var ts16: Buffer = buffer_new(16)
+    var meta24: Buffer = buffer_new(24)
+    var req_id: Int = bit_and(monotonic_ns(), 2147483647)
+    var src: Int = nsr.shm_ring_send_jqn(ring, 0, opcode, req_id, req_buf, 0, req_len, sc64)
+    if src != 0 then
+        var _c0: Int = nsr.shm_ring_close(ring, "")
+        return -2
+    end
+    var rrc: Int = nsr.shm_ring_recv_jqn(ring, 1, timeout_ms, meta24, resp_buf, sc64, ts16)
+    var _c1: Int = nsr.shm_ring_close(ring, "")
+    if rrc != 0 then
+        return -3
+    end
+    store_int(resp_len_box, 0, load_int(meta24, 16))
+    return 0
+end
+
+func cmd_daemon_start(chan: Bytes, idle_secs: Int) -> Int
+    # If already running, just report OK
+    var tmp_req: Buffer = buffer_new(64)
+    var tmp_rsp: Buffer = buffer_new(4096)
+    var rlb: Buffer = buffer_new(8)
+    if dmn_client_rpc(chan, DMN_OP_PING(), tmp_req, 0, tmp_rsp, rlb, 200) == 0 then
+        out_s("DAEMON_ALREADY_RUNNING ")
+        out_ln(buffer_bytes(tmp_rsp, 0, load_int(rlb, 0)))
+        return 0
+    end
+    var eb: Buffer = buffer_new(2048)
+    var elen: Int = fs.fs_exe_path(eb)
+    if elen <= 0 then
+        err_ln("ERR: cannot resolve qi-native executable path")
+        return 2
+    end
+    var exe_p: Bytes = buffer_bytes(eb, 0, elen)
+    var cmdline: Bytes = concat3(
+        "\"", exe_p,
+        concat3("\" daemon serve --channel ", chan, concat2(" --idle-secs ", int_bytes(idle_secs)))
+    )
+    if host_target() != 1 then
+        err_ln("ERR: detached daemon start currently supports Windows x64; use `qi-native daemon serve &` on Linux")
+        return 2
+    end
+    var k32: Int = c_open("kernel32.dll")
+    if k32 == 0 then
+        err_ln("ERR: kernel32.dll unavailable")
+        return 2
+    end
+    var cmd_w: Buffer = dmn_utf16_buf(cmdline)
+    var si: Buffer = buffer_new(112)
+    store_u32(si, 0, 104)
+    var pi: Buffer = buffer_new(32)
+    # DETACHED_PROCESS (0x08) | CREATE_NO_WINDOW (0x08000000) = 134217736, bInheritHandles = 0!
+    var ok_sp: Int = w32_create_proc_w(k32, 0, borrow_buffer_ptr(cmd_w), 0, 0, 0, 134217736, 0, 0, borrow_buffer_ptr(si), borrow_buffer_ptr(pi))
+    if ok_sp == 0 then
+        c_close(k32)
+        err_ln("ERR: CreateProcessW failed starting daemon")
+        return 3
+    end
+    var hproc: Int = load_int(pi, 0)
+    var hthr: Int = load_int(pi, 8)
+    var child_pid: Int = load_u32(pi, 16)
+    var _ch1: Int = w32_close_handle(k32, hthr)
+    var _ch2: Int = w32_close_handle(k32, hproc)
+    var tries: Int = 0
+    var ready: Bool = false
+    while tries < 100 do
+        w32_sleep(k32, 20)
+        if dmn_client_rpc(chan, DMN_OP_PING(), tmp_req, 0, tmp_rsp, rlb, 500) == 0 then
+            ready = true
+            break
+        end
+        tries = tries + 1
+    end
+    c_close(k32)
+    if not ready then
+        err_ln("ERR: daemon started but ShmNsRing handshake timed out")
+        return 4
+    end
+    out_s("DAEMON_STARTED transport=ShmNsRing channel=")
+    out_s(chan)
+    out_s(" pid=")
+    out_i(child_pid)
+    out_s(" idle_secs=")
+    out_i(idle_secs)
+    out_s(" ")
+    out_ln(buffer_bytes(tmp_rsp, 0, load_int(rlb, 0)))
+    return 0
+end
+
+func cmd_daemon_bench(chan: Bytes, iters: Int) -> Int
+    var ring: Buffer = nsr.shm_ring_open(chan, DMN_SLOTS(), DMN_SLOT_BYTES())
+    if not nsr.shm_ring_ok(ring) then
+        err_ln("ERR: qi-native daemon not running (start with: qi-native daemon start)")
+        return 1
+    end
+    nsr.shm_ring_set_spin_us(ring, 50)
+    var req_b: Buffer = buffer_new(DMN_SLOT_BYTES())
+    var rsp_b: Buffer = buffer_new(DMN_SLOT_BYTES())
+    var meta24: Buffer = buffer_new(24)
+    var sc64: Buffer = buffer_new(64)
+    var ts16: Buffer = buffer_new(16)
+    var _p0: Int = buf_append_bytes(req_b, 0, "QI21")
+
+    # Warmup 32 frames
+    var wi: Int = 0
+    while wi < 32 do
+        var _s0: Int = nsr.shm_ring_send_jqn(ring, 0, DMN_OP_PING(), wi + 1, req_b, 0, 4, sc64)
+        var _r0: Int = nsr.shm_ring_recv_jqn(ring, 1, 2000, meta24, rsp_b, sc64, ts16)
+        wi = wi + 1
+    end
+
+    # 1. Measure cross-process ShmNsRing OP_PING burst RTT
+    var t0: Int = monotonic_ns()
+    var ok_n: Int = 0
+    var i: Int = 0
+    while i < iters do
+        var s_rc: Int = nsr.shm_ring_send_jqn(ring, 0, DMN_OP_PING(), 1000 + i, req_b, 0, 4, sc64)
+        if s_rc == 0 then
+            var r_rc: Int = nsr.shm_ring_recv_jqn(ring, 1, 2000, meta24, rsp_b, sc64, ts16)
+            if r_rc == 0 then
+                ok_n = ok_n + 1
+            end
+        end
+        i = i + 1
+    end
+    var dt_ping: Int = monotonic_ns() - t0
+    if dt_ping <= 0 then
+        dt_ping = 1
+    end
+    var ping_ns: Int = dt_ping / iters
+    var ping_rps: Int = (iters * 1000000000) / dt_ping
+
+    # 2. Measure warm OP_EVAL (`6 * 7`) over ShmNsRing (100 iters)
+    var eval_s: Bytes = "6 * 7"
+    var elen: Int = buf_append_bytes(req_b, 0, eval_s)
+    var _es0: Int = nsr.shm_ring_send_jqn(ring, 0, DMN_OP_EVAL(), 90001, req_b, 0, elen, sc64)
+    var _er0: Int = nsr.shm_ring_recv_jqn(ring, 1, 5000, meta24, rsp_b, sc64, ts16)
+    var te0: Int = monotonic_ns()
+    var ei: Int = 0
+    var eval_ok: Int = 0
+    while ei < 50 do
+        var _es: Int = nsr.shm_ring_send_jqn(ring, 0, DMN_OP_EVAL(), 90100 + ei, req_b, 0, elen, sc64)
+        var erc: Int = nsr.shm_ring_recv_jqn(ring, 1, 5000, meta24, rsp_b, sc64, ts16)
+        if erc == 0 and to_int(buffer_get(rsp_b, 0)) == 0 then
+            eval_ok = eval_ok + 1
+        end
+        ei = ei + 1
+    end
+    var eval_us: Int = (monotonic_ns() - te0) / (50 * 1000)
+
+    # 3. Measure warm OP_CHECK (`libraries/qi_std/tests/decimal.qi`, 20 iters)
+    var dec_p: Bytes = "libraries/qi_std/tests/decimal.qi"
+    var dlen: Int = buf_append_bytes(req_b, 0, dec_p)
+    var _cs0: Int = nsr.shm_ring_send_jqn(ring, 0, DMN_OP_CHECK(), 91001, req_b, 0, dlen, sc64)
+    var _cr0: Int = nsr.shm_ring_recv_jqn(ring, 1, 10000, meta24, rsp_b, sc64, ts16)
+    var tc0: Int = monotonic_ns()
+    var ci: Int = 0
+    var chk_ok: Int = 0
+    while ci < 20 do
+        var _cs: Int = nsr.shm_ring_send_jqn(ring, 0, DMN_OP_CHECK(), 91100 + ci, req_b, 0, dlen, sc64)
+        var crc_v: Int = nsr.shm_ring_recv_jqn(ring, 1, 10000, meta24, rsp_b, sc64, ts16)
+        if crc_v == 0 and to_int(buffer_get(rsp_b, 0)) == 0 then
+            chk_ok = chk_ok + 1
+        end
+        ci = ci + 1
+    end
+    var chk_us: Int = (monotonic_ns() - tc0) / (20 * 1000)
+
+    # 4. Measure warm OP_RUN (`libraries/qi_std/tests/decimal.qi`, 20 iters)
+    var _rs0: Int = nsr.shm_ring_send_jqn(ring, 0, DMN_OP_RUN(), 92001, req_b, 0, dlen, sc64)
+    var _rr0: Int = nsr.shm_ring_recv_jqn(ring, 1, 10000, meta24, rsp_b, sc64, ts16)
+    var tr0: Int = monotonic_ns()
+    var ri: Int = 0
+    var run_ok: Int = 0
+    while ri < 20 do
+        var _rs: Int = nsr.shm_ring_send_jqn(ring, 0, DMN_OP_RUN(), 92100 + ri, req_b, 0, dlen, sc64)
+        var rrc_v: Int = nsr.shm_ring_recv_jqn(ring, 1, 10000, meta24, rsp_b, sc64, ts16)
+        if rrc_v == 0 and to_int(buffer_get(rsp_b, 0)) == 0 then
+            run_ok = run_ok + 1
+        end
+        ri = ri + 1
+    end
+    var run_us: Int = (monotonic_ns() - tr0) / (20 * 1000)
+
+    var st24: Buffer = buffer_new(24)
+    nsr.shm_ring_stats(ring, st24)
+    var _clb: Int = nsr.shm_ring_close(ring, "")
+
+    out_s("{\"ok\":true,\"transport\":\"ShmNsRing\",\"ping_iters\":")
+    out_i(ok_n)
+    out_s(",\"ping_ns\":")
+    out_i(ping_ns)
+    out_s(",\"ping_rps\":")
+    out_i(ping_rps)
+    out_s(",\"eval_ok\":")
+    out_i(eval_ok)
+    out_s(",\"eval_us\":")
+    out_i(eval_us)
+    out_s(",\"check_dec_ok\":")
+    out_i(chk_ok)
+    out_s(",\"check_dec_us\":")
+    out_i(chk_us)
+    out_s(",\"run_dec_ok\":")
+    out_i(run_ok)
+    out_s(",\"run_dec_us\":")
+    out_i(run_us)
+    out_s(",\"spin_hits\":")
+    out_i(load_int(st24, 0))
+    out_s(",\"event_wakes\":")
+    out_i(load_int(st24, 8))
+    out_s(",\"crc_errors\":")
+    out_i(load_int(st24, 16))
+    out_ln("}")
+    return 0
+end
+
+func cmd_daemon_ping(chan: Bytes) -> Int
+    # First probe live cross-process ShmNsRing daemon; fallback to JQN1 frame self-test if daemon is OFF!
+    var req_b: Buffer = buffer_new(64)
+    var rsp_b: Buffer = buffer_new(4096)
+    var rlb: Buffer = buffer_new(8)
+    var t0: Int = monotonic_ns()
+    if dmn_client_rpc(chan, DMN_OP_PING(), req_b, 0, rsp_b, rlb, 1000) == 0 then
+        var rtt_us: Int = (monotonic_ns() - t0) / 1000
+        out_s("DAEMON_SHM_PONG rtt_us=")
+        out_i(rtt_us)
+        out_s(" ")
+        out_ln(buffer_bytes(rsp_b, 0, load_int(rlb, 0)))
+        return 0
+    end
+    # Daemon is OFF (default): verify Pure-Jin JQN1 frame pack/unpack + CRC32 loopback (0% Rust!)
     var payload: Buffer = buffer_new(64)
     buffer_set(payload, 0, to_byte(81))
     buffer_set(payload, 1, to_byte(73))
@@ -1974,16 +3517,194 @@ func cmd_daemon_ping() -> Int
     return vrc
 end
 
+func cmd_daemon_entry(ac: Int) -> Int
+    var sub: Bytes = "ping"
+    if ac >= 2 then
+        sub = get_arg(1)
+    end
+    var chan: Bytes = "qi_native_daemon_v2"
+    var idle_s: Int = 300
+    var iters: Int = 2000
+    var i: Int = 2
+    while i < ac do
+        var a: Bytes = get_arg(i)
+        if str_eq(a, "--channel") and i + 1 < ac then
+            chan = get_arg(i + 1)
+            i = i + 2
+        else
+            if str_eq(a, "--idle-secs") and i + 1 < ac then
+                idle_s = parse_int_arg(get_arg(i + 1), 300)
+                i = i + 2
+            else
+                if str_eq(a, "--iters") and i + 1 < ac then
+                    iters = parse_int_arg(get_arg(i + 1), 2000)
+                    i = i + 2
+                else
+                    i = i + 1
+                end
+            end
+        end
+    end
+    if str_eq(sub, "serve") then
+        return cmd_daemon_serve(chan, idle_s)
+    end
+    if str_eq(sub, "start") then
+        return cmd_daemon_start(chan, idle_s)
+    end
+    if str_eq(sub, "stop") then
+        var rq: Buffer = buffer_new(16)
+        var rs: Buffer = buffer_new(256)
+        var rlb: Buffer = buffer_new(8)
+        if dmn_client_rpc(chan, DMN_OP_STOP(), rq, 0, rs, rlb, 2000) == 0 then
+            out_ln("DAEMON_STOPPED")
+            return 0
+        end
+        out_ln("DAEMON_NOT_RUNNING")
+        return 0
+    end
+    if str_eq(sub, "status") then
+        var rq2: Buffer = buffer_new(16)
+        var rs2: Buffer = buffer_new(4096)
+        var rlb2: Buffer = buffer_new(8)
+        if dmn_client_rpc(chan, DMN_OP_STATUS(), rq2, 0, rs2, rlb2, 1000) == 0 then
+            out_ln(buffer_bytes(rs2, 0, load_int(rlb2, 0)))
+            return 0
+        end
+        out_ln("{\"running\":false,\"transport\":\"ShmNsRing\"}")
+        return 0
+    end
+    if str_eq(sub, "bench") then
+        return cmd_daemon_bench(chan, iters)
+    end
+    return cmd_daemon_ping(chan)
+end
+
+func cmd_via_daemon(ac: Int) -> Int
+    # `qi-native --daemon [--channel NAME] <eval|check|run|build> ...`
+    var chan: Bytes = "qi_native_daemon_v2"
+    var idx: Int = 1
+    if idx + 1 < ac and str_eq(get_arg(idx), "--channel") then
+        chan = get_arg(idx + 1)
+        idx = idx + 2
+    end
+    if idx >= ac then
+        err_ln("ERR: missing command after --daemon")
+        return 2
+    end
+    var sub: Bytes = get_arg(idx)
+    var req_b: Buffer = buffer_new(DMN_SLOT_BYTES())
+    var rsp_b: Buffer = buffer_new(DMN_SLOT_BYTES())
+    var rlb: Buffer = buffer_new(8)
+    var op: Int = 0
+    var req_len: Int = 0
+    var json_mode: Bool = false
+
+    if str_eq(sub, "eval") and idx + 1 < ac then
+        op = DMN_OP_EVAL()
+        req_len = buf_append_bytes(req_b, 0, get_arg(idx + 1))
+    else
+        if str_eq(sub, "check") and idx + 1 < ac then
+            op = DMN_OP_CHECK()
+            var fp_c: Bytes = ""
+            var ci: Int = idx + 1
+            while ci < ac do
+                var a: Bytes = get_arg(ci)
+                if str_eq(a, "--json") then
+                    json_mode = true
+                else
+                    fp_c = a
+                end
+                ci = ci + 1
+            end
+            req_len = buf_append_bytes(req_b, 0, fp_c)
+        else
+            if str_eq(sub, "run") and idx + 1 < ac then
+                op = DMN_OP_RUN()
+                var fp_r: Bytes = ""
+                var fn_r: Bytes = "main"
+                var ri: Int = idx + 1
+                while ri < ac do
+                    var a: Bytes = get_arg(ri)
+                    if str_eq(a, "--fn") and ri + 1 < ac then
+                        fn_r = get_arg(ri + 1)
+                        ri = ri + 2
+                    else
+                        fp_r = a
+                        ri = ri + 1
+                    end
+                end
+                var p0: Int = buf_append_bytes(req_b, 0, fp_r)
+                buffer_set(req_b, p0, to_byte(0))
+                req_len = buf_append_bytes(req_b, p0 + 1, fn_r)
+            else
+                if str_eq(sub, "build") and idx + 1 < ac then
+                    op = DMN_OP_BUILD()
+                    var fp_b: Bytes = ""
+                    var out_b: Bytes = "out.lybc"
+                    var bi: Int = idx + 1
+                    while bi < ac do
+                        var a: Bytes = get_arg(bi)
+                        if (str_eq(a, "-o") or str_eq(a, "--out")) and bi + 1 < ac then
+                            out_b = get_arg(bi + 1)
+                            bi = bi + 2
+                        else
+                            fp_b = a
+                            bi = bi + 1
+                        end
+                    end
+                    var pb0: Int = buf_append_bytes(req_b, 0, fp_b)
+                    buffer_set(req_b, pb0, to_byte(0))
+                    req_len = buf_append_bytes(req_b, pb0 + 1, out_b)
+                else
+                    err_ln("ERR: --daemon supports: eval, check, run, build")
+                    return 2
+                end
+            end
+        end
+    end
+
+    var rc_rpc: Int = dmn_client_rpc(chan, op, req_b, req_len, rsp_b, rlb, 30000)
+    if rc_rpc != 0 then
+        err_ln("ERR: qi-native daemon is not running (start with: qi-native daemon start)")
+        return 1
+    end
+    var rlen: Int = load_int(rlb, 0)
+    if rlen <= 0 then
+        return 1
+    end
+    var status_rc: Int = to_int(buffer_get(rsp_b, 0))
+    var body_s: Bytes = ""
+    if rlen > 1 then
+        body_s = buffer_bytes(rsp_b, 1, rlen - 1)
+    end
+    if op == DMN_OP_CHECK() then
+        if json_mode then
+            out_ln(body_s)
+        else
+            if status_rc == 0 then
+                out_ln("CHECK_OK (daemon)")
+            else
+                err_ln(body_s)
+            end
+        end
+    else
+        if byte_count(body_s) > 0 then
+            out_s(body_s)
+        end
+    end
+    return status_rc
+end
+
 func print_help() -> Unit
-    out_ln("qi-native 2.0.0-native (0% Rust, 0% CRT — Pure Qi qic_v2 + Pure Jin v17 Fast VM + W^X JIT)")
+    out_ln("qi-native 2.2.0-native (0% Rust, 0% CRT — Native x86-64 AOT qic_v2 + Pure Jin v17 VM + W^X JIT + ShmNsRing + HZ52)")
     out_ln("Usage:")
     out_ln("  qi-native --version | version")
     out_ln("  qi-native eval <expr_or_code>")
-    out_ln("  qi-native check [--json] <file.qi>")
-    out_ln("  qi-native build <file.qi> [-o out.lybc] [--artifact-version 16|17] [--no-dce]")
-    out_ln("  qi-native run <file.qi> [--bounded] [--max-instructions N] [--timeout-ms N] [--fn name]")
+    out_ln("  qi-native check [--json] [--no-cache] <file.qi>")
+    out_ln("  qi-native build <file.qi> [-o out.lybc] [--artifact-version 16|17] [--no-dce] [--no-cache]")
+    out_ln("  qi-native run <file.qi> [--bounded] [--max-instructions N] [--timeout-ms N] [--fn name] [--no-cache]")
     out_ln("  qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--arg0 N] [--arg1 N]")
-    out_ln("  qi-native test <dir_or_file>")
+    out_ln("  qi-native test [--no-cache] <dir_or_file>")
     out_ln("  qi-native replay [--source <file.qi> | --artifact <file.lybc>] --dataset <file.jsonl> [--fn name] [--jobs auto|N] [--json]")
     out_ln("  qi-native bench <file.qi|file.lybc> [--fn name] [--iters N] [--arg0 N] [--vm]")
     out_ln("  qi-native audit <file.qi> [--dataset <file.jsonl>]")
@@ -1991,7 +3712,8 @@ func print_help() -> Unit
     out_ln("  qi-native bindgen <file.qi> [--lang jin-bridge] [--stdlib-prefix std/] [-o out.lyi]")
     out_ln("  qi-native cartridge verify <file.qicart> <pubkey_hex_or_file> [min_seq]")
     out_ln("  qi-native hanzi5 bench")
-    out_ln("  qi-native daemon ping")
+    out_ln("  qi-native daemon start|stop|status|ping|bench|serve [--idle-secs 300] [--channel NAME]")
+    out_ln("  qi-native --daemon [--channel NAME] eval|check|run|build ...")
     out_ln("  qi-native sha256 <file>")
 end
 
@@ -2003,12 +3725,15 @@ func main() -> Int
     end
     var cmd: Bytes = get_arg(0)
     if str_eq(cmd, "version") or str_eq(cmd, "--version") or str_eq(cmd, "-V") then
-        out_ln("qi 2.0.0-native (0% Rust, 0% CRT, Pure Qi qic_v2 + Pure Jin v17 VM + W^X JIT, latest artifact v17)")
+        out_ln("qi 2.2.0-native (0% Rust, 0% CRT, Native x86-64 AOT qic_v2 + Pure Jin v17 VM + W^X JIT + ShmNsRing + HZ52, latest artifact v17)")
         return 0
     end
     if str_eq(cmd, "help") or str_eq(cmd, "--help") or str_eq(cmd, "-h") then
         print_help()
         return 0
+    end
+    if str_eq(cmd, "--daemon") then
+        return cmd_via_daemon(ac)
     end
     if str_eq(cmd, "sha256") and ac >= 2 then
         var data: Bytes = read_file_bytes(get_arg(1))
@@ -2025,10 +3750,10 @@ func main() -> Int
         return 0
     end
     if str_eq(cmd, "hanzi5") then
-        return cmd_hanzi5_bench()
+        return cmd_hanzi5_entry(ac)
     end
     if str_eq(cmd, "daemon") then
-        return cmd_daemon_ping()
+        return cmd_daemon_entry(ac)
     end
     if str_eq(cmd, "eval") and ac >= 2 then
         var expr: Bytes = get_arg(1)
@@ -2088,6 +3813,9 @@ func main() -> Int
             return 3
         end
         var res_s: Bytes = buffer_bytes(rbuf_c, 0, rlen_c)
+        if not starts_with(res_s, "{\"ok\":true") then
+            res_s = hz5_augment_check_error(sbuf_c, load_int(slb_c, 0), res_s)
+        end
         if json_m then
             out_ln(res_s)
         else
@@ -2109,6 +3837,7 @@ func main() -> Int
         var ver_b: Bytes = "17"
         var dce_b: Bytes = "1"
         var no_cache_b: Bool = false
+        var vm_comp_b: Bool = false
         var bi: Int = 1
         while bi < ac do
             var a: Bytes = get_arg(bi)
@@ -2128,8 +3857,14 @@ func main() -> Int
                             no_cache_b = true
                             bi = bi + 1
                         else
-                            fpath_b = a
-                            bi = bi + 1
+                            if str_eq(a, "--vm-compiler") then
+                                vm_comp_b = true
+                                no_cache_b = true
+                                bi = bi + 1
+                            else
+                                fpath_b = a
+                                bi = bi + 1
+                            end
                         end
                     end
                 end
@@ -2143,7 +3878,13 @@ func main() -> Int
             return 2
         end
         var blb_b: Buffer = buffer_new(8)
-        var bin_b: Buffer = compile_buf_to_lybc_cached(sbuf_b, load_int(slb_b, 0), no_cache_b, blb_b)
+        var bin_b: Buffer = buffer_new(1)
+        if vm_comp_b then
+            var qic_vm_b: Buffer = load_qic_v2_prog_vm()
+            bin_b = compile_buf_to_lybc(qic_vm_b, sbuf_b, load_int(slb_b, 0), blb_b)
+        else
+            bin_b = compile_buf_to_lybc_cached(sbuf_b, load_int(slb_b, 0), no_cache_b, blb_b)
+        end
         var blen_b: Int = load_int(blb_b, 0)
         if blen_b <= 0 then
             return 3

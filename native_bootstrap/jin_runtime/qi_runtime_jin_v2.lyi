@@ -126,6 +126,8 @@ func ensure_state() -> Int
     store_int(st, 208, 0)
     store_int(st, 216, 0)
     store_int(st, 224, 0)
+    store_int(st, 232, 0)
+    store_int(st, 240, 0)
     var stub_rx: Int = jit.jit_alloc_store_stubs()
     if stub_rx != 0 then
         store_int(st, 208, stub_rx)
@@ -1073,8 +1075,70 @@ func ensure_qic_compiler(sa: Int) -> Int
     return os_p
 end
 
+func ensure_qic_aot_run_fn(sa: Int) -> Int
+    var st: Buffer = raw_buffer_view(sa)
+    var cached: Int = load_int(st, 240)
+    if cached != 0 then
+        return cached
+    end
+    state_lock(sa)
+    cached = load_int(st, 240)
+    if cached == 0 then
+        var dh: Int = c_open("native_bootstrap/out/qic_v2_aot.dll")
+        if dh == 0 then
+            dh = c_open("qic_v2_aot.dll")
+        end
+        if dh == 0 then
+            dh = c_open("F:\\qi语言\\native_bootstrap\\out\\qic_v2_aot.dll")
+        end
+        if dh != 0 then
+            var init_fn: Int = c_symbol(dh, "qi_runtime_aot_init")
+            var run_fn: Int = c_symbol(dh, "qi_runtime_aot_run_raw")
+            if run_fn != 0 then
+                if init_fn != 0 then
+                    var _ir: Int = c_call(init_fn, "q", buffer_new(8))
+                end
+                store_int(st, 240, run_fn)
+                cached = run_fn
+            else
+                c_close(dh)
+            end
+        end
+    end
+    state_unlock(sa)
+    return cached
+end
+
 func compile_qi_src_to_lybc(sa: Int, src_buf: Buffer, src_len: Int, out_len_box: Buffer) -> Buffer
     store_int(out_len_box, 0, -1)
+    # Fast Native x86-64 AOT path (`qic_v2_aot.dll`, persistent TLS workspace -> microsecond in-process compile!)
+    var run_fn: Int = ensure_qic_aot_run_fn(sa)
+    if run_fn != 0 then
+        var bcap: Int = 1048576
+        if src_len > 200000 then
+            bcap = 2097152
+        end
+        var out_b: Buffer = buffer_new(bcap)
+        var blb: Buffer = buffer_new(8)
+        var args: Buffer = buffer_new(48)
+        store_int(args, 0, 0)
+        store_int(args, 8, c_buffer_address(src_buf))
+        store_int(args, 16, src_len)
+        store_int(args, 24, c_buffer_address(out_b))
+        store_int(args, 32, bcap)
+        store_int(args, 40, c_buffer_address(blb))
+        var rc_a: Int = c_call(run_fn, "qqqqqqq", args)
+        if rc_a == 0 then
+            store_int(out_len_box, 0, load_int(blb, 0))
+            return out_b
+        end
+        if rc_a == -2 then
+            store_int(out_len_box, 0, 0 - load_int(blb, 0) - 100)
+            return out_b
+        end
+        store_int(out_len_box, 0, -2)
+        return buffer_new(1)
+    end
     var qic_p: Int = ensure_qic_compiler(sa)
     if qic_p == 0 then
         return buffer_new(1)
@@ -1875,6 +1939,76 @@ func ensure_hanzi5_dict(sa: Int) -> Int
     return dp
 end
 
+func ensure_hanzi5_full(sa: Int) -> Int
+    var st: Buffer = raw_buffer_view(sa)
+    var hp_raw: Int = load_int(st, 232)
+    if hp_raw != 0 then
+        return hp_raw
+    end
+    state_lock(sa)
+    hp_raw = load_int(st, 232)
+    if hp_raw == 0 then
+        var lb: Buffer = buffer_new(8)
+        var raw: Buffer = read_file_to_buf("libraries/qi_ext/hanzi5/data/hanzi5_full.hz5", lb)
+        var n: Int = load_int(lb, 0)
+        if n <= 0 then
+            raw = read_file_to_buf("hanzi5_full.hz5", lb)
+            n = load_int(lb, 0)
+        end
+        if n <= 0 then
+            raw = read_file_to_buf("F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\hanzi5_full.hz5", lb)
+            n = load_int(lb, 0)
+        end
+        if n >= 256 and hz.hz5_ok(raw) then
+            var os_p: Int = fm.os_alloc_pages(n + 64)
+            if os_p != 0 then
+                var hdr: Buffer = buffer_new(16)
+                store_int(hdr, 0, n)
+                store_int(hdr, 8, n)
+                var _ch: Int = fm.os_copy_buf_to_raw(os_p, hdr, 0, 16)
+                var _cd: Int = fm.os_copy_buf_to_raw(os_p + 16, raw, 0, n)
+                store_int(st, 232, os_p)
+                hp_raw = os_p
+            end
+        end
+    end
+    state_unlock(sa)
+    return hp_raw
+end
+
+export func qi_runtime_hanzi5_normalize(
+    in_ptr: Int, in_len: Int,
+    out_ptr: Int, out_cap: Int,
+    stats32_ptr: Int
+) -> Int
+    if in_ptr == 0 or in_len < 0 or in_len > 16777216 or out_ptr == 0 or out_cap <= 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var hz_raw: Int = ensure_hanzi5_full(sa)
+    var hz_b: Buffer = buffer_new(16)
+    if hz_raw != 0 then
+        hz_b = raw_buffer_view(hz_raw)
+    end
+    var src_b: Buffer = buffer_new(in_len + 8)
+    if in_len > 0 then
+        var _cs: Int = fm.os_copy_raw_to_buf(src_b, 0, in_ptr, in_len)
+    end
+    var out_b: Buffer = buffer_new(out_cap + 16)
+    var st_b: Buffer = buffer_new(32)
+    var olen: Int = hz.hz5_security_normalize(hz_b, src_b, 0, in_len, out_b, out_cap, st_b)
+    if olen > 0 then
+        var _co: Int = fm.os_copy_buf_to_raw(out_ptr, out_b, 0, olen)
+    end
+    if stats32_ptr != 0 then
+        var _ct: Int = fm.os_copy_buf_to_raw(stats32_ptr, st_b, 0, 32)
+    end
+    return olen
+end
+
 export func qi_runtime_hanzi5_encode_soa(
     utf8_ptr: Int, n_chars: Int,
     out_id_ptr: Int, out_pyt_ptr: Int, out_wb_ptr: Int,
@@ -1887,14 +2021,24 @@ export func qi_runtime_hanzi5_encode_soa(
     if sa == 0 then
         return -1
     end
+    var src_b: Buffer = buffer_new(n_chars * 3 + 16)
+    var _cs: Int = fm.os_copy_raw_to_buf(src_b, 0, utf8_ptr, n_chars * 3)
+    var pyt_b: Buffer = buffer_new(n_chars * 2 + 16)
+    var hz_raw: Int = ensure_hanzi5_full(sa)
+    if hz_raw != 0 and pyt_only_mode == 0 and out_id_ptr != 0 and out_wb_ptr != 0 then
+        var id_b_r: Buffer = buffer_new(n_chars * 2 + 16)
+        var wb_b_r: Buffer = buffer_new(n_chars * 4 + 16)
+        var r_real: Int = hz.hz5_encode_soa_4way_all3(raw_buffer_view(hz_raw), src_b, n_chars, id_b_r, pyt_b, wb_b_r)
+        var _ci_r: Int = fm.os_copy_buf_to_raw(out_id_ptr, id_b_r, 0, n_chars * 2)
+        var _cp_r: Int = fm.os_copy_buf_to_raw(out_pyt_ptr, pyt_b, 0, n_chars * 2)
+        var _cw_r: Int = fm.os_copy_buf_to_raw(out_wb_ptr, wb_b_r, 0, n_chars * 4)
+        return r_real
+    end
     var dp_raw: Int = ensure_hanzi5_dict(sa)
     if dp_raw == 0 then
         return -1
     end
     var dict_pack: Buffer = raw_buffer_view(dp_raw)
-    var src_b: Buffer = buffer_new(n_chars * 3 + 16)
-    var _cs: Int = fm.os_copy_raw_to_buf(src_b, 0, utf8_ptr, n_chars * 3)
-    var pyt_b: Buffer = buffer_new(n_chars * 2 + 16)
     if pyt_only_mode != 0 then
         var r1: Int = hz.encode_soa_4way_pyt_only(src_b, n_chars, dict_pack, 8192, pyt_b)
         var _cp1: Int = fm.os_copy_buf_to_raw(out_pyt_ptr, pyt_b, 0, n_chars * 2)
@@ -3858,15 +4002,27 @@ export func qi_runtime_test_slice_worker(ctx_ptr: Int) -> Int
             cpfx_s = buffer_bytes(p_b, 0, p_n)
         end
     end
-    if qic_p == 0 or blob_p == 0 or fmeta_p == 0 or f_end <= f_start then
+    if blob_p == 0 or fmeta_p == 0 or f_end <= f_start then
         write_u64_raw(ctx_ptr + 48, 0)
         write_u64_raw(ctx_ptr + 56, 0)
         return 0
     end
-    var qic: Buffer = raw_buffer_view(qic_p)
+    var use_aot: Bool = (qic_p == 0 and qic_fid != 0)
+    var qic: Buffer = buffer_new(16)
+    if not use_aot then
+        if qic_p == 0 then
+            write_u64_raw(ctx_ptr + 48, 0)
+            write_u64_raw(ctx_ptr + 56, 0)
+            return 0
+        end
+        qic = raw_buffer_view(qic_p)
+    end
     var blob: Buffer = raw_buffer_view(blob_p)
     var fmeta: Buffer = raw_buffer_view(fmeta_p)
-    var ws_comp: Buffer = kv.vm_full_new_scaled(8388608, 16)
+    var ws_comp: Buffer = buffer_new(16)
+    if not use_aot then
+        ws_comp = kv.vm_full_new_scaled(8388608, 16)
+    end
     var ws_run: Buffer = kv.vm_full_new_scaled(4194304, 4)
     var big_os: Int = 0
     var big_sz: Int = 0
@@ -3874,6 +4030,8 @@ export func qi_runtime_test_slice_worker(ctx_ptr: Int) -> Int
     buffer_set(cbox, 0, to_byte(0))
     var rbuf: Buffer = buffer_new(2097152)
     var out_bin: Buffer = buffer_new(1048576)
+    var aot_args: Buffer = buffer_new(48)
+    var aot_len_box: Buffer = buffer_new(8)
     var passed: Int = 0
     var failed: Int = 0
     var first_err: Int = 0
@@ -3881,100 +4039,122 @@ export func qi_runtime_test_slice_worker(ctx_ptr: Int) -> Int
     while fi < f_end do
         var soff: Int = load_int(fmeta, fi * 16 + 0)
         var slen: Int = load_int(fmeta, fi * 16 + 8)
-        var use_ws: Buffer = ws_comp
-        var rc_c: Int = kv.lybc_exec_str_view(qic, ws_comp, qic_fid, blob, soff, slen, 2000000000, 0, cbox)
-        if rc_c == 4 then
-            if big_os == 0 then
-                var bbytes: Int = kv.vm_full_calc_bytes(33554432, 64)
-                big_sz = bbytes + 32
-                big_os = fm.os_alloc_pages(big_sz)
-                if big_os != 0 then
-                    var bhdr: Buffer = buffer_new(16)
-                    store_int(bhdr, 0, bbytes)
-                    store_int(bhdr, 8, bbytes)
-                    var _ch: Int = fm.os_copy_buf_to_raw(big_os, bhdr, 0, 16)
-                    kv.vm_full_init_in_buf(raw_buffer_view(big_os), 33554432, 64)
-                end
-            end
-            if big_os != 0 then
-                use_ws = raw_buffer_view(big_os)
-                rc_c = kv.lybc_exec_str_view(qic, use_ws, qic_fid, blob, soff, slen, 2000000000, 0, cbox)
-            end
-        end
-        if rc_c != 0 then
-            failed = failed + 1
-            if first_err == 0 then
-                first_err = 100000 + fi * 100 + rc_c
-            end
-        else
-            var ret_sid: Int = hp.vm_full_ret_val(use_ws)
-            var rlen: Int = hp.str_len_bytes(use_ws, ret_sid)
-            if rlen < 5 or rlen > 2097150 then
+        var bin_len: Int = -1
+        if use_aot then
+            store_int(aot_args, 0, 0)
+            store_int(aot_args, 8, blob_p + 16 + soff)
+            store_int(aot_args, 16, slen)
+            store_int(aot_args, 24, c_buffer_address(out_bin))
+            store_int(aot_args, 32, 1048576)
+            store_int(aot_args, 40, c_buffer_address(aot_len_box))
+            var rc_a: Int = c_call(qic_fid, "qqqqqqq", aot_args)
+            if rc_a == 0 then
+                bin_len = load_int(aot_len_box, 0)
+            else
                 failed = failed + 1
                 if first_err == 0 then
-                    first_err = 200000 + fi * 100
+                    first_err = 100000 + fi * 100 + (0 - rc_a)
+                end
+            end
+        else
+            var use_ws: Buffer = ws_comp
+            var rc_c: Int = kv.lybc_exec_str_view(qic, ws_comp, qic_fid, blob, soff, slen, 2000000000, 0, cbox)
+            if rc_c == 4 then
+                if big_os == 0 then
+                    var bbytes: Int = kv.vm_full_calc_bytes(33554432, 64)
+                    big_sz = bbytes + 32
+                    big_os = fm.os_alloc_pages(big_sz)
+                    if big_os != 0 then
+                        var bhdr: Buffer = buffer_new(16)
+                        store_int(bhdr, 0, bbytes)
+                        store_int(bhdr, 8, bbytes)
+                        var _ch: Int = fm.os_copy_buf_to_raw(big_os, bhdr, 0, 16)
+                        kv.vm_full_init_in_buf(raw_buffer_view(big_os), 33554432, 64)
+                    end
+                end
+                if big_os != 0 then
+                    use_ws = raw_buffer_view(big_os)
+                    rc_c = kv.lybc_exec_str_view(qic, use_ws, qic_fid, blob, soff, slen, 2000000000, 0, cbox)
+                end
+            end
+            if rc_c != 0 then
+                failed = failed + 1
+                if first_err == 0 then
+                    first_err = 100000 + fi * 100 + rc_c
                 end
             else
-                var _cp: Int = hp.str_copy_to_buf(use_ws, qic, blob, ret_sid, rbuf, 0)
-                if to_int(buffer_get(rbuf, 0)) != 79 or to_int(buffer_get(rbuf, 1)) != 75 or to_int(buffer_get(rbuf, 2)) != 58 then
+                var ret_sid: Int = hp.vm_full_ret_val(use_ws)
+                var rlen: Int = hp.str_len_bytes(use_ws, ret_sid)
+                if rlen < 5 or rlen > 2097150 then
                     failed = failed + 1
                     if first_err == 0 then
-                        first_err = 300000 + fi * 100
+                        first_err = 200000 + fi * 100
                     end
                 else
-                    var bin_len: Int = (rlen - 3) / 2
-                    var bi: Int = 0
-                    var ok_hex: Bool = true
-                    while bi < bin_len do
-                        var hi: Int = hex_nib_r(to_int(buffer_get(rbuf, 3 + bi * 2)))
-                        var lo: Int = hex_nib_r(to_int(buffer_get(rbuf, 4 + bi * 2)))
-                        if hi < 0 or lo < 0 then
-                            ok_hex = false
-                            break
-                        end
-                        buffer_set(out_bin, bi, to_byte(hi * 16 + lo))
-                        bi = bi + 1
-                    end
-                    if not ok_hex then
+                    var _cp: Int = hp.str_copy_to_buf(use_ws, qic, blob, ret_sid, rbuf, 0)
+                    if to_int(buffer_get(rbuf, 0)) != 79 or to_int(buffer_get(rbuf, 1)) != 75 or to_int(buffer_get(rbuf, 2)) != 58 then
                         failed = failed + 1
                         if first_err == 0 then
-                            first_err = 400000 + fi * 100
+                            first_err = 300000 + fi * 100
                         end
                     else
-                        if byte_count(cdir_s) > 0 and byte_count(cpfx_s) > 0 then
-                            var pn_h: Int = byte_count(cpfx_s)
-                            var hb_w: Buffer = buffer_new(pn_h + slen + 8)
-                            var hi_w: Int = 0
-                            while hi_w < pn_h do
-                                buffer_set(hb_w, hi_w, byte_at(cpfx_s, hi_w))
-                                hi_w = hi_w + 1
+                        var bl_vm: Int = (rlen - 3) / 2
+                        var bi: Int = 0
+                        var ok_hex: Bool = true
+                        while bi < bl_vm do
+                            var hi: Int = hex_nib_r(to_int(buffer_get(rbuf, 3 + bi * 2)))
+                            var lo: Int = hex_nib_r(to_int(buffer_get(rbuf, 4 + bi * 2)))
+                            if hi < 0 or lo < 0 then
+                                ok_hex = false
+                                break
                             end
-                            var si_w: Int = 0
-                            while si_w < slen do
-                                buffer_set(hb_w, pn_h + si_w, buffer_get(blob, soff + si_w))
-                                si_w = si_w + 1
-                            end
-                            var k_w: Bytes = hex_enc_bytes(s256.digest(buffer_bytes(hb_w, 0, pn_h + slen)))
-                            var out_cp: Bytes = concat3(cdir_s, "/", concat2(k_w, ".lybc"))
-                            var _wc: Int = fm.write_file_overwrite(out_cp, buffer_bytes(out_bin, 0, bin_len))
+                            buffer_set(out_bin, bi, to_byte(hi * 16 + lo))
+                            bi = bi + 1
                         end
-                        var prog: Buffer = kv.lybc_load_bytes(out_bin, bin_len)
-                        var main_fid: Int = kv.lybc_find_function(prog, "main")
-                        if main_fid >= 0 then
-                            var rc_r: Int = kv.lybc_exec_noarg_full(prog, ws_run, main_fid, 200000000, 0, cbox)
-                            if rc_r == 0 then
-                                passed = passed + 1
-                            else
-                                failed = failed + 1
-                                if first_err == 0 then
-                                    first_err = 500000 + fi * 100 + rc_r
-                                end
-                            end
+                        if ok_hex then
+                            bin_len = bl_vm
                         else
-                            passed = passed + 1
+                            failed = failed + 1
+                            if first_err == 0 then
+                                first_err = 400000 + fi * 100
+                            end
                         end
                     end
                 end
+            end
+        end
+        if bin_len > 0 then
+            if byte_count(cdir_s) > 0 and byte_count(cpfx_s) > 0 then
+                var pn_h: Int = byte_count(cpfx_s)
+                var hb_w: Buffer = buffer_new(pn_h + slen + 8)
+                var hi_w: Int = 0
+                while hi_w < pn_h do
+                    buffer_set(hb_w, hi_w, byte_at(cpfx_s, hi_w))
+                    hi_w = hi_w + 1
+                end
+                var si_w: Int = 0
+                while si_w < slen do
+                    buffer_set(hb_w, pn_h + si_w, buffer_get(blob, soff + si_w))
+                    si_w = si_w + 1
+                end
+                var k_w: Bytes = hex_enc_bytes(s256.digest(buffer_bytes(hb_w, 0, pn_h + slen)))
+                var out_cp: Bytes = concat3(cdir_s, "/", concat2(k_w, ".lybc"))
+                var _wc: Int = fm.write_file_overwrite(out_cp, buffer_bytes(out_bin, 0, bin_len))
+            end
+            var prog: Buffer = kv.lybc_load_bytes(out_bin, bin_len)
+            var main_fid: Int = kv.lybc_find_function(prog, "main")
+            if main_fid >= 0 then
+                var rc_r: Int = kv.lybc_exec_noarg_full(prog, ws_run, main_fid, 200000000, 0, cbox)
+                if rc_r == 0 then
+                    passed = passed + 1
+                else
+                    failed = failed + 1
+                    if first_err == 0 then
+                        first_err = 500000 + fi * 100 + rc_r
+                    end
+                end
+            else
+                passed = passed + 1
             end
         end
         fi = fi + 1

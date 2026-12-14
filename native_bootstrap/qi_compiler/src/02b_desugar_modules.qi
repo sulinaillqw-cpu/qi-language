@@ -1148,6 +1148,49 @@ fun desugar_generics(toks_in: List<Tok>) -> LexOut {
 // =============================================================================
 // PASS 0: Multi-Module Bundle Linker (`//@@MODULE:<name>` chunks)
 // =============================================================================
+struct StrSet64 {
+    head: List<Int>
+    next: List<Int>
+    items: List<String>
+}
+
+fun str_hash64(s: String) -> Int {
+    let n = string_length(s)
+    if n == 0 { return 0 }
+    let c0 = string_char_at(s, 0)
+    let c1 = string_char_at(s, n - 1)
+    let cm = string_char_at(s, n / 2)
+    return (c0 * 31 + c1 * 17 + cm * 7 + n * 13) & 63
+}
+
+fun strset64_build(items: List<String>) -> StrSet64 {
+    let head = List<Int>()
+    let b = 0
+    while b < 64 {
+        head = list_append(head, -1)
+        b = b + 1
+    }
+    let next = List<Int>()
+    let n = list_length(items)
+    let i = 0
+    while i < n {
+        let h = str_hash64(items[i])
+        next = list_append(next, head[h])
+        head = list_set(head, h, i)
+        i = i + 1
+    }
+    return StrSet64(head: head, next: next, items: items)
+}
+
+fun strset64_has(ss: StrSet64, s: String) -> Bool {
+    let idx = ss.head[str_hash64(s)]
+    while idx >= 0 {
+        if ss.items[idx] == s { return true }
+        idx = ss.next[idx]
+    }
+    return false
+}
+
 struct ModChunk {
     mod_name: String
     prefix: String
@@ -1332,7 +1375,16 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                     i = i + 1
                 }
             }
-            // 2. Rewrite tokens (strip `module`/`import`, qualify aliases & internal decls!)
+            // 2. Rewrite tokens (strip `module`/`import`, qualify aliases & internal decls with O(1) StrSet64!)
+            let has_pfx = string_length(ch.prefix) > 0
+            let decl_set = if has_pfx { strset64_build(ch.decl_names) } else { strset64_build(List<String>()) }
+            let has_aliases = list_length(alias_names) > 0
+            let has_fpaths = list_length(full_paths) > 0
+            if has_pfx {
+                merged = list_append(merged, mk_tok(98, "IMP_START", 0, 1))
+            } else {
+                merged = list_append(merged, mk_tok(98, "IMP_END", 0, 1))
+            }
             i = 0
             let bdepth = 0
             let local_shadows = List<String>()
@@ -1349,10 +1401,8 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                     let dln = t.ln
                     while i < tn && ts[i].ln == dln && ts[i].k != 99 { i = i + 1 }
                 } else if t.k == 1 && i + 2 < tn && ts[i + 1].k == 28 && ts[i + 2].k == 1 {
-                    // Check `alias.sym` or `a.b.sym` (dotted module path!)
                     let matched_imp = false
-                    // First try longest dotted path `a.b.sym`
-                    if i + 4 < tn && ts[i + 3].k == 28 && ts[i + 4].k == 1 {
+                    if has_fpaths && i + 4 < tn && ts[i + 3].k == 28 && ts[i + 4].k == 1 {
                         let p2 = t.s + "." + ts[i + 2].s
                         let fidx = list_str_index(full_paths, p2)
                         if fidx >= 0 {
@@ -1361,7 +1411,7 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                             matched_imp = true
                         }
                     }
-                    if !matched_imp {
+                    if !matched_imp && has_aliases {
                         let aidx = list_str_index(alias_names, t.s)
                         if aidx >= 0 {
                             merged = list_append(merged, mk_tok(1, alias_prefixes[aidx] + ts[i + 2].s, 0, t.ln))
@@ -1370,34 +1420,35 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                         }
                     }
                     if !matched_imp {
-                        // Qualify own module decl if prefix != "" (and not field access after `.` or shadowed local/param!)
                         let prev_k = if i > 0 { ts[i - 1].k } else { 0 }
-                        if string_length(ch.prefix) > 0 && prev_k != 28 && prev_k != 51 && list_str_index(local_shadows, t.s) < 0 && list_str_index(ch.decl_names, t.s) >= 0 {
+                        if has_pfx && prev_k != 28 && prev_k != 51 && strset64_has(decl_set, t.s) && (list_length(local_shadows) == 0 || list_str_index(local_shadows, t.s) < 0) {
                             merged = list_append(merged, mk_tok(1, ch.prefix + t.s, 0, t.ln))
                         } else {
                             merged = list_append(merged, t)
                         }
                         i = i + 1
                     }
-                } else if t.k == 1 && string_length(ch.prefix) > 0 {
-                    // Qualify own module decls (skip struct fields/params/labels before `:`, field access after `.`, enum variants after `::`, method names inside `impl`/`interface`, and shadowed local/param names!)
+                } else if t.k == 1 && has_pfx {
                     let prev_k = if i > 0 { ts[i - 1].k } else { 0 }
                     let next_k = if i + 1 < tn { ts[i + 1].k } else { 0 }
                     let is_label = next_k == 27 && prev_k != 16
                     let is_impl_meth = (prev_k == 4 && bdepth > 0)
                     if is_label && (prev_k == 20 || prev_k == 26) && bdepth == 0 {
-                        // Top-level function parameter name shadows any module-level symbol!
-                        if list_str_index(local_shadows, t.s) < 0 {
+                        if strset64_has(decl_set, t.s) && list_str_index(local_shadows, t.s) < 0 {
                             local_shadows = list_append(local_shadows, t.s)
                         }
                     } else if (prev_k == 6 || prev_k == 63) && bdepth > 0 {
-                        if list_str_index(local_shadows, t.s) < 0 {
+                        if strset64_has(decl_set, t.s) && list_str_index(local_shadows, t.s) < 0 {
                             local_shadows = list_append(local_shadows, t.s)
                         }
                     }
-                    let is_shadowed = list_str_index(local_shadows, t.s) >= 0 && next_k != 20 && next_k != 33 && next_k != 51
-                    if prev_k != 28 && prev_k != 51 && prev_k != 6 && !is_label && !is_impl_meth && !is_shadowed && list_str_index(ch.decl_names, t.s) >= 0 {
-                        merged = list_append(merged, mk_tok(1, ch.prefix + t.s, 0, t.ln))
+                    if prev_k != 28 && prev_k != 51 && prev_k != 6 && !is_label && !is_impl_meth && strset64_has(decl_set, t.s) {
+                        let is_shadowed = list_length(local_shadows) > 0 && list_str_index(local_shadows, t.s) >= 0 && next_k != 20 && next_k != 33 && next_k != 51
+                        if !is_shadowed {
+                            merged = list_append(merged, mk_tok(1, ch.prefix + t.s, 0, t.ln))
+                        } else {
+                            merged = list_append(merged, t)
+                        }
                     } else {
                         merged = list_append(merged, t)
                     }
@@ -1406,6 +1457,9 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                     merged = list_append(merged, t)
                     i = i + 1
                 }
+            }
+            if has_pfx {
+                merged = list_append(merged, mk_tok(98, "IMP_END", 0, 1))
             }
             ci = ci + 1
         }

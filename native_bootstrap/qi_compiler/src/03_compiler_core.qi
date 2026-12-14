@@ -730,6 +730,10 @@ fun skip_braced_block(st_in: Comp) -> Comp {
 fun prescan_struct_names(st_in: Comp) -> Comp {
     let st = set_pos(st_in, 0)
     while st.ok && peek_k(st) != 99 {
+        if peek_k(st) == 98 {
+            st = set_pos(st, st.pos + 1)
+            continue
+        }
         st = skip_attrs(st)
         st = skip_vis(st)
         let k = peek_k(st)
@@ -787,7 +791,13 @@ fun prescan_decls(st_in: Comp) -> Comp {
     if !st.ok { return st }
     st = set_pos(st, 0)
     let cur_sid = 0
+    let in_imported = 0
     while st.ok && peek_k(st) != 99 {
+        if peek_k(st) == 98 {
+            in_imported = if st.toks[st.pos].s == "IMP_START" { 1 } else { 0 }
+            st = set_pos(st, st.pos + 1)
+            continue
+        }
         st = skip_attrs(st)
         let is_pub_decl = peek_k(st) == 14
         st = skip_vis(st)
@@ -1007,7 +1017,7 @@ fun prescan_decls(st_in: Comp) -> Comp {
             }
             let bpos = st.pos
             let v_p = st.v2
-            let pub_flag = if is_pub_decl || fn_name == "main" { 1 } else { 0 }
+            let pub_flag = if in_imported == 1 { 2 } else if is_pub_decl || fn_name == "main" { 1 } else { 0 }
             let next_v2_fn = V2Tables(
                 ro_kinds: v_p.ro_kinds, ro_hex: v_p.ro_hex, ro_byte_lens: v_p.ro_byte_lens,
                 target_ver: v_p.target_ver, enable_dce: v_p.enable_dce,
@@ -4885,81 +4895,142 @@ fun compile_stmt(st_in: Comp) -> Comp {
     return set_last_ty(st, 0)
 }
 
+fun compile_one_function(st_in: Comp, fi: Int) -> Comp {
+    let st = st_in
+    let istart = list_length(st.ins)
+    let lstart = list_length(st.all_loc_types)
+    st = Comp(
+        ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+        pos: st.fn_body_pos[fi], tok_cnt: st.tok_cnt,
+        st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
+        fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+        fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+        fn_ret: st.fn_ret, fn_lstart: st.fn_lstart, fn_lcnt: st.fn_lcnt,
+        fn_istart: st.fn_istart, fn_icnt: st.fn_icnt, fn_body_pos: st.fn_body_pos,
+        par_names: st.par_names, par_types: st.par_types, all_loc_types: st.all_loc_types,
+        cur_fn: fi, cur_pstart: st.fn_pstart[fi], cur_pcnt: st.fn_pcnt[fi],
+        cur_ret: st.fn_ret[fi],
+        cur_loc_names: List<String>(), cur_loc_types: List<Int>(),
+        cur_ins_start: istart, ins: st.ins, last_ty: 0, ext: st.ext, v2: st.v2
+    )
+    if st.fn_body_pos[fi] < 0 {
+        st = compile_synth_eq_fn(st, fi)
+    } else {
+        st = compile_block(st)
+    }
+    if !st.ok { return st }
+    let icnt = list_length(st.ins) - istart
+    if st.cur_ret == 0 {
+        if icnt == 0 || st.ins[list_length(st.ins) - 1].op != 7 {
+            st = emit(st, 7, 0, 0, "")
+            icnt = icnt + 1
+        }
+    } else {
+        // Ensure no jump target points to `== icnt` (e.g. guarded non-exhaustive match at tail of fn)
+        let max_jt = -1
+        let ji_chk = 0
+        while ji_chk < icnt {
+            let ins_c = st.ins[istart + ji_chk]
+            if (ins_c.op == 16 || ins_c.op == 17) && ins_c.a0 > max_jt {
+                max_jt = ins_c.a0
+            }
+            ji_chk = ji_chk + 1
+        }
+        if max_jt >= icnt {
+            st = emit(st, 2, 0, 0, "")
+            st = emit(st, 8, 0, 0, "")
+            st = emit(st, 7, 0, 0, "")
+            icnt = icnt + 3
+        }
+    }
+    let lcnt = list_length(st.cur_loc_types)
+    let locs = st.all_loc_types
+    let li = 0
+    while li < lcnt {
+        locs = list_append(locs, st.cur_loc_types[li])
+        li = li + 1
+    }
+    return Comp(
+        ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+        pos: st.pos, tok_cnt: st.tok_cnt,
+        st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
+        fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+        fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+        fn_ret: st.fn_ret,
+        fn_lstart: list_set(st.fn_lstart, fi, lstart),
+        fn_lcnt: list_set(st.fn_lcnt, fi, lcnt),
+        fn_istart: list_set(st.fn_istart, fi, istart),
+        fn_icnt: list_set(st.fn_icnt, fi, icnt),
+        fn_body_pos: st.fn_body_pos,
+        par_names: st.par_names, par_types: st.par_types, all_loc_types: locs,
+        cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
+        cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
+        cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: st.last_ty, ext: st.ext, v2: st.v2
+    )
+}
+
 fun compile_all_functions(st_in: Comp) -> Comp {
     let st = st_in
-    let fi = 0
-    while st.ok && fi < list_length(st.fn_names) {
-        let istart = list_length(st.ins)
-        let lstart = list_length(st.all_loc_types)
-        st = Comp(
-            ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
-            pos: st.fn_body_pos[fi], tok_cnt: st.tok_cnt,
-            st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
-            fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
-            fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
-            fn_ret: st.fn_ret, fn_lstart: st.fn_lstart, fn_lcnt: st.fn_lcnt,
-            fn_istart: st.fn_istart, fn_icnt: st.fn_icnt, fn_body_pos: st.fn_body_pos,
-            par_names: st.par_names, par_types: st.par_types, all_loc_types: st.all_loc_types,
-            cur_fn: fi, cur_pstart: st.fn_pstart[fi], cur_pcnt: st.fn_pcnt[fi],
-            cur_ret: st.fn_ret[fi],
-            cur_loc_names: List<String>(), cur_loc_types: List<Int>(),
-            cur_ins_start: istart, ins: st.ins, last_ty: 0, ext: st.ext, v2: st.v2
-        )
-        if st.fn_body_pos[fi] < 0 {
-            st = compile_synth_eq_fn(st, fi)
-        } else {
-            st = compile_block(st)
+    if st.v2.enable_dce == 0 {
+        let fi = 0
+        while st.ok && fi < list_length(st.fn_names) {
+            st = compile_one_function(st, fi)
+            fi = fi + 1
         }
+        return st
+    }
+    // Demand-driven reachable compilation (skips unreferenced imported `qi_std` functions!)
+    let init_n = list_length(st.fn_names)
+    let seen = make_zero_int_list(init_n)
+    let work = List<Int>()
+    let ri = 0
+    while ri < init_n {
+        let fp_r = if ri < list_length(st.v2.fn_pub) { st.v2.fn_pub[ri] } else { 0 }
+        let fn_r = st.fn_names[ri]
+        let is_root_r = fp_r == 1 || (fp_r == 0 && !is_imported_or_synth_fn(fn_r)) || fn_r == "main"
+        if is_root_r {
+            seen = list_set(seen, ri, 1)
+            work = list_append(work, ri)
+        }
+        ri = ri + 1
+    }
+    if list_length(work) == 0 && init_n > 0 {
+        seen = list_set(seen, 0, 1)
+        work = list_append(work, 0)
+    }
+    let wi = 0
+    while st.ok && wi < list_length(work) {
+        let fi = work[wi]
+        wi = wi + 1
+        let prev_fn_cnt = list_length(st.fn_names)
+        st = compile_one_function(st, fi)
         if !st.ok { return st }
-        let icnt = list_length(st.ins) - istart
-        if st.cur_ret == 0 {
-            if icnt == 0 || st.ins[list_length(st.ins) - 1].op != 7 {
-                st = emit(st, 7, 0, 0, "")
-                icnt = icnt + 1
-            }
-        } else {
-            // Ensure no jump target points to `== icnt` (e.g. guarded non-exhaustive match at tail of fn)
-            let max_jt = -1
-            let ji_chk = 0
-            while ji_chk < icnt {
-                let ins_c = st.ins[istart + ji_chk]
-                if (ins_c.op == 16 || ins_c.op == 17) && ins_c.a0 > max_jt {
-                    max_jt = ins_c.a0
-                }
-                ji_chk = ji_chk + 1
-            }
-            if max_jt >= icnt {
-                st = emit(st, 2, 0, 0, "")
-                st = emit(st, 8, 0, 0, "")
-                st = emit(st, 7, 0, 0, "")
-                icnt = icnt + 3
-            }
+        let new_fn_cnt = list_length(st.fn_names)
+        while list_length(seen) < new_fn_cnt {
+            seen = list_append(seen, 0)
         }
-        let lcnt = list_length(st.cur_loc_types)
-        let locs = st.all_loc_types
-        let li = 0
-        while li < lcnt {
-            locs = list_append(locs, st.cur_loc_types[li])
-            li = li + 1
+        let s_new = prev_fn_cnt
+        while s_new < new_fn_cnt {
+            if seen[s_new] == 0 {
+                seen = list_set(seen, s_new, 1)
+                work = list_append(work, s_new)
+            }
+            s_new = s_new + 1
         }
-        st = Comp(
-            ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
-            pos: st.pos, tok_cnt: st.tok_cnt,
-            st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
-            fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
-            fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
-            fn_ret: st.fn_ret,
-            fn_lstart: list_set(st.fn_lstart, fi, lstart),
-            fn_lcnt: list_set(st.fn_lcnt, fi, lcnt),
-            fn_istart: list_set(st.fn_istart, fi, istart),
-            fn_icnt: list_set(st.fn_icnt, fi, icnt),
-            fn_body_pos: st.fn_body_pos,
-            par_names: st.par_names, par_types: st.par_types, all_loc_types: locs,
-            cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
-            cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
-            cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: st.last_ty, ext: st.ext, v2: st.v2
-        )
-        fi = fi + 1
+        let ist = st.fn_istart[fi]
+        let ic = st.fn_icnt[fi]
+        let ck = 0
+        while ck < ic {
+            let ins_e = st.ins[ist + ck]
+            let tgt_e = -1
+            if ins_e.op == 9 { tgt_e = ins_e.a0 }
+            else if ins_e.op == 80 { tgt_e = ins_e.a1 / 65536 }
+            if tgt_e >= 0 && tgt_e < list_length(seen) && seen[tgt_e] == 0 {
+                seen = list_set(seen, tgt_e, 1)
+                work = list_append(work, tgt_e)
+            }
+            ck = ck + 1
+        }
     }
     return st
 }

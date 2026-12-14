@@ -399,6 +399,23 @@ func build_fast_code_for_fn(prog: Buffer, code_start: Int, f_icnt: Int, si_cap: 
             end
         end
 
+        # 6. SI_LOAD_READ_FIELD (op=134, cost=2): (LoadLocal(s) | LoadParam(s)); ReadField(fidx)
+        if (op0 == 15 or op0 == 10) and k + 2 <= f_icnt and to_int(buffer_get(is_tgt, k + 1)) == 0 then
+            var pk1f: Int = load_int(prog, o0 + 16)
+            if bit_and(pk1f, 255) == 54 then
+                var fidx_f: Int = bit_and(bit_shr(pk1f, 32), 4294967295)
+                var is_p_f: Int = 0
+                if op0 == 10 then
+                    is_p_f = 1
+                end
+                var fo7: Int = fast_tbl + (code_start + k) * 16
+                store_int(prog, fo7 + 0, bit_or(134, bit_or(bit_shl(bit_and(a0, 8388607), 8), bit_or(bit_shl(is_p_f, 31), bit_shl(fidx_f, 32)))))
+                store_int(prog, fo7 + 8, 0)
+                k = k + 2
+                continue
+            end
+        end
+
         k = k + 1
     end
 end
@@ -1428,6 +1445,23 @@ export func lybc_exec_pod(
             batch_rem = batch_rem - 3
             continue
         end
+        if op == 134 then
+            # SI_LOAD_READ_FIELD (cost=2)
+            var sl_f: Int = bit_and(bit_shr(packed, 8), 8388607)
+            var is_pf: Int = bit_and(bit_shr(packed, 31), 1)
+            var fidx_rf: Int = bit_and(bit_shr(packed, 32), 4294967295)
+            var sbase_rf: Int = 0
+            if is_pf != 0 then
+                sbase_rf = load_int(ws, param_b + bit_shl(sl_f, 3))
+            else
+                sbase_rf = load_int(ws, local_b + bit_shl(sl_f, 3))
+            end
+            store_int(ws, stk_off + bit_shl(sp, 3), load_int(ws, sa_off + bit_shl(sbase_rf + fidx_rf, 3)))
+            sp = sp + 1
+            pc = pc + 2
+            batch_rem = batch_rem - 2
+            continue
+        end
         if op == 133 then
             # SI_CONST_STORE (cost=2)
             var lcs: Int = bit_and(bit_shr(packed, 8), 16777215)
@@ -1811,7 +1845,12 @@ export func lybc_exec_full_loop(prog: Buffer, vm: Buffer, view_buf: Buffer, fn_i
     var slt_off: Int = load_int(vm, 208)
     var slv_off: Int = load_int(vm, 216)
     var fr_off: Int = load_int(vm, 224)
+    var sm_base_vm: Int = load_int(vm, 232)
+    var om_off: Int = load_int(vm, 248)
     var hv_off: Int = load_int(vm, 256)
+    var lm_off: Int = load_int(vm, 264)
+    var dir_base_vm: Int = load_int(vm, 272)
+    var ch_base_vm: Int = load_int(vm, 280)
     var slot_max: Int = load_int(vm, 320)
 
     var has_cancel: Int = 0
@@ -2013,6 +2052,24 @@ export func lybc_exec_full_loop(prog: Buffer, vm: Buffer, view_buf: Buffer, fn_i
             sp = sp + 1
             pc = pc + 3
             batch_rem = batch_rem - 3
+            continue
+        end
+        if op == 134 then
+            var sl_f: Int = bit_and(bit_shr(packed, 8), 8388607)
+            var is_pf: Int = bit_and(bit_shr(packed, 31), 1)
+            var fidx_rf: Int = bit_and(bit_shr(packed, 32), 4294967295)
+            var base_rf: Int = local_base
+            if is_pf != 0 then
+                base_rf = param_base
+            end
+            var oid_rf: Int = load_int(vm, slv_off + bit_shl(base_rf + sl_f, 3))
+            var woff_rf: Int = load_int(vm, om_off + bit_shl(oid_rf, 5) + 24)
+            var hwo_rf: Int = hv_off + bit_shl(woff_rf + fidx_rf, 4)
+            store_int(vm, st_off + bit_shl(sp, 3), load_int(vm, hwo_rf + 0))
+            store_int(vm, sv_off + bit_shl(sp, 3), load_int(vm, hwo_rf + 8))
+            sp = sp + 1
+            pc = pc + 2
+            batch_rem = batch_rem - 2
             continue
         end
         if op == 133 then
@@ -2404,9 +2461,10 @@ export func lybc_exec_full_loop(prog: Buffer, vm: Buffer, view_buf: Buffer, fn_i
         if op == 54 then
             var fidx: Int = bit_and(bit_shr(packed, 32), 4294967295)
             var oid2: Int = load_int(vm, sv_off + bit_shl(sp - 1, 3))
-            var woff2: Int = hp.obj_word_off(vm, oid2)
-            store_int(vm, st_off + bit_shl(sp - 1, 3), load_int(vm, hv_off + (woff2 + fidx) * 16 + 0))
-            store_int(vm, sv_off + bit_shl(sp - 1, 3), load_int(vm, hv_off + (woff2 + fidx) * 16 + 8))
+            var woff2: Int = load_int(vm, om_off + bit_shl(oid2, 5) + 24)
+            var hwo2: Int = hv_off + bit_shl(woff2 + fidx, 4)
+            store_int(vm, st_off + bit_shl(sp - 1, 3), load_int(vm, hwo2 + 0))
+            store_int(vm, sv_off + bit_shl(sp - 1, 3), load_int(vm, hwo2 + 8))
             continue
         end
         if op == 53 then
@@ -2557,19 +2615,24 @@ export func lybc_exec_full_loop(prog: Buffer, vm: Buffer, view_buf: Buffer, fn_i
         if op == 58 then
             var lid: Int = load_int(vm, sv_off + bit_shl(sp - 1, 3))
             store_int(vm, st_off + bit_shl(sp - 1, 3), 2)
-            store_int(vm, sv_off + bit_shl(sp - 1, 3), hp.list_len(vm, lid))
+            store_int(vm, sv_off + bit_shl(sp - 1, 3), load_int(vm, lm_off + lid * 24 + 0))
             continue
         end
         if op == 59 then
             sp = sp - 1
             var lidx2: Int = load_int(vm, sv_off + bit_shl(sp, 3))
             var lid2: Int = load_int(vm, sv_off + bit_shl(sp - 1, 3))
-            if hp.list_get_to_scratch(vm, lid2, lidx2, sc_tmp) != 0 then
+            var lmb2: Int = lm_off + lid2 * 24
+            var ln2: Int = load_int(vm, lmb2 + 0)
+            if lidx2 < 0 or lidx2 >= ln2 then
+                store_int(vm, 0, 6)
                 store_int(vm, 8, executed + (batch_size - batch_rem))
-                return load_int(vm, 0)
+                return 6
             end
-            store_int(vm, st_off + bit_shl(sp - 1, 3), load_int(vm, sc_tmp + 0))
-            store_int(vm, sv_off + bit_shl(sp - 1, 3), load_int(vm, sc_tmp + 8))
+            var cid2: Int = load_int(vm, dir_base_vm + bit_shl(load_int(vm, lmb2 + 16) + bit_shr(lidx2, 6), 3))
+            var eo2: Int = ch_base_vm + bit_shl(cid2, 10) + bit_shl(bit_and(lidx2, 63), 4)
+            store_int(vm, st_off + bit_shl(sp - 1, 3), load_int(vm, eo2 + 0))
+            store_int(vm, sv_off + bit_shl(sp - 1, 3), load_int(vm, eo2 + 8))
             continue
         end
         if op == 60 then
@@ -2701,6 +2764,60 @@ export func lybc_exec_full_loop(prog: Buffer, vm: Buffer, view_buf: Buffer, fn_i
             continue
         end
 
+        # ---- Fast Inline StringEq (50), StringConcat (18), StringLength (44), IntToString (51) ----
+        if op == 50 then
+            sp = sp - 1
+            var sb50: Int = load_int(vm, sv_off + bit_shl(sp, 3))
+            var sa50: Int = load_int(vm, sv_off + bit_shl(sp - 1, 3))
+            var eq50: Int = exec_fast_str_equals(vm, prog, view_buf, sa50, sb50)
+            store_int(vm, st_off + bit_shl(sp - 1, 3), 1)
+            store_int(vm, sv_off + bit_shl(sp - 1, 3), eq50)
+            continue
+        end
+        if op == 18 then
+            sp = sp - 1
+            var sb18: Int = load_int(vm, sv_off + bit_shl(sp, 3))
+            var sa18: Int = load_int(vm, sv_off + bit_shl(sp - 1, 3))
+            var sc18: Int = exec_fast_str_concat(vm, prog, view_buf, sa18, sb18)
+            if sc18 == -1 then
+                store_int(vm, 0, 4)
+                store_int(vm, 8, executed + (batch_size - batch_rem))
+                return 4
+            end
+            store_int(vm, st_off + bit_shl(sp - 1, 3), 4)
+            store_int(vm, sv_off + bit_shl(sp - 1, 3), sc18)
+            continue
+        end
+        if op == 44 then
+            var sid44: Int = load_int(vm, sv_off + bit_shl(sp - 1, 3))
+            var clen44: Int = 0
+            if sid44 >= 0 then
+                var meta44: Int = load_int(vm, sm_base_vm + sid44 * 24 + 16)
+                if bit_shr(meta44, 60) == 1 then
+                    clen44 = bit_and(meta44, 1152921504606846975)
+                else
+                    clen44 = hp.str_char_len(vm, prog, view_buf, sid44)
+                end
+            else
+                clen44 = hp.str_char_len(vm, prog, view_buf, sid44)
+            end
+            store_int(vm, st_off + bit_shl(sp - 1, 3), 2)
+            store_int(vm, sv_off + bit_shl(sp - 1, 3), clen44)
+            continue
+        end
+        if op == 51 then
+            var iv51: Int = load_int(vm, sv_off + bit_shl(sp - 1, 3))
+            var sv51: Int = hp.str_from_i64_zero_alloc(vm, iv51)
+            if sv51 < 0 then
+                store_int(vm, 0, 4)
+                store_int(vm, 8, executed + (batch_size - batch_rem))
+                return 4
+            end
+            store_int(vm, st_off + bit_shl(sp - 1, 3), 4)
+            store_int(vm, sv_off + bit_shl(sp - 1, 3), sv51)
+            continue
+        end
+
         # ---- Fast Inline 8B SWAR StringContains (op == 19) & Direct-Buffer ScanRodataAc (op == 105) ----
         if op == 19 then
             sp = sp - 1
@@ -2775,6 +2892,202 @@ export func lybc_exec_full_loop(prog: Buffer, vm: Buffer, view_buf: Buffer, fn_i
         continue
     end
     return 6
+end
+
+# ---- Fast 8B-Word StringEquals (op == 50) & StringConcat (op == 18) ----
+
+func fast_buf_eq(abuf: Buffer, abase: Int, bbuf: Buffer, bbase: Int, n: Int) -> Int
+    var i: Int = 0
+    while i + 8 <= n do
+        if load_int(abuf, abase + i) != load_int(bbuf, bbase + i) then
+            return 0
+        end
+        i = i + 8
+    end
+    while i < n do
+        if buffer_get(abuf, abase + i) != buffer_get(bbuf, bbase + i) then
+            return 0
+        end
+        i = i + 1
+    end
+    return 1
+end
+
+func exec_fast_str_equals(vm: Buffer, prog: Buffer, view_buf: Buffer, a: Int, b: Int) -> Int
+    if a == b then
+        return 1
+    end
+    var ak: Int = 0
+    var ab: Int = 0
+    var al: Int = 0
+    if a < 0 then
+        var ra: Int = -1 - a
+        ab = bit_and(ra, 4294967295)
+        al = bit_shr(ra, 32)
+    else
+        var sma: Int = load_int(vm, 232) + a * 24
+        var ka: Int = load_int(vm, sma)
+        al = bit_and(load_int(vm, sma + 16), 1152921504606846975)
+        if ka == 2 then
+            ak = 2
+            ab = load_int(vm, sma + 8)
+        else
+            ak = 1
+            ab = load_int(vm, 240) + load_int(vm, sma + 8)
+        end
+    end
+    var bk: Int = 0
+    var bb: Int = 0
+    var bl: Int = 0
+    if b < 0 then
+        var rb: Int = -1 - b
+        bb = bit_and(rb, 4294967295)
+        bl = bit_shr(rb, 32)
+    else
+        var smb: Int = load_int(vm, 232) + b * 24
+        var kb: Int = load_int(vm, smb)
+        bl = bit_and(load_int(vm, smb + 16), 1152921504606846975)
+        if kb == 2 then
+            bk = 2
+            bb = load_int(vm, smb + 8)
+        else
+            bk = 1
+            bb = load_int(vm, 240) + load_int(vm, smb + 8)
+        end
+    end
+    if al != bl then
+        return 0
+    end
+    if al == 0 then
+        return 1
+    end
+    if ak == 1 then
+        if bk == 1 then
+            return fast_buf_eq(vm, ab, vm, bb, al)
+        end
+        if bk == 0 then
+            return fast_buf_eq(vm, ab, prog, bb, al)
+        end
+        return fast_buf_eq(vm, ab, view_buf, bb, al)
+    end
+    if ak == 0 then
+        if bk == 1 then
+            return fast_buf_eq(prog, ab, vm, bb, al)
+        end
+        if bk == 0 then
+            return fast_buf_eq(prog, ab, prog, bb, al)
+        end
+        return fast_buf_eq(prog, ab, view_buf, bb, al)
+    end
+    if bk == 1 then
+        return fast_buf_eq(view_buf, ab, vm, bb, al)
+    end
+    if bk == 0 then
+        return fast_buf_eq(view_buf, ab, prog, bb, al)
+    end
+    return fast_buf_eq(view_buf, ab, view_buf, bb, al)
+end
+
+func fast_copy_and_check_ascii(dst: Buffer, doff: Int, src: Buffer, soff: Int, n: Int) -> Int
+    var hi_acc: Int = 0
+    var i: Int = 0
+    while i + 8 <= n do
+        var w: Int = load_int(src, soff + i)
+        store_int(dst, doff + i, w)
+        hi_acc = bit_or(hi_acc, w)
+        i = i + 8
+    end
+    var mask80: Int = bit_or(bit_shl(2155905152, 32), 2155905152)
+    var non_ascii: Int = 0
+    if bit_and(hi_acc, mask80) != 0 then
+        non_ascii = 1
+    end
+    while i < n do
+        var bt: Byte = buffer_get(src, soff + i)
+        if to_int(bt) >= 128 then
+            non_ascii = 1
+        end
+        buffer_set(dst, doff + i, bt)
+        i = i + 1
+    end
+    return non_ascii
+end
+
+func exec_fast_str_concat(vm: Buffer, prog: Buffer, view_buf: Buffer, a: Int, b: Int) -> Int
+    var ak: Int = 0
+    var ab: Int = 0
+    var al: Int = 0
+    if a < 0 then
+        var ra: Int = -1 - a
+        ab = bit_and(ra, 4294967295)
+        al = bit_shr(ra, 32)
+    else
+        var sma: Int = load_int(vm, 232) + a * 24
+        var ka: Int = load_int(vm, sma)
+        al = bit_and(load_int(vm, sma + 16), 1152921504606846975)
+        if ka == 2 then
+            ak = 2
+            ab = load_int(vm, sma + 8)
+        else
+            ak = 1
+            ab = load_int(vm, 240) + load_int(vm, sma + 8)
+        end
+    end
+    var bk: Int = 0
+    var bb: Int = 0
+    var bl: Int = 0
+    if b < 0 then
+        var rb: Int = -1 - b
+        bb = bit_and(rb, 4294967295)
+        bl = bit_shr(rb, 32)
+    else
+        var smb: Int = load_int(vm, 232) + b * 24
+        var kb: Int = load_int(vm, smb)
+        bl = bit_and(load_int(vm, smb + 16), 1152921504606846975)
+        if kb == 2 then
+            bk = 2
+            bb = load_int(vm, smb + 8)
+        else
+            bk = 1
+            bb = load_int(vm, 240) + load_int(vm, smb + 8)
+        end
+    end
+    if al == 0 then
+        return b
+    end
+    if bl == 0 then
+        return a
+    end
+    var tot: Int = al + bl
+    var out_sid: Int = hp.str_alloc_dyn_reserve(vm, tot)
+    if out_sid < 0 then
+        return -1
+    end
+    var dst: Int = load_int(vm, 240) + load_int(vm, load_int(vm, 232) + out_sid * 24 + 8)
+    var na: Int = 0
+    if ak == 1 then
+        na = fast_copy_and_check_ascii(vm, dst, vm, ab, al)
+    else
+        if ak == 0 then
+            na = fast_copy_and_check_ascii(vm, dst, prog, ab, al)
+        else
+            na = fast_copy_and_check_ascii(vm, dst, view_buf, ab, al)
+        end
+    end
+    var nb: Int = 0
+    if bk == 1 then
+        nb = fast_copy_and_check_ascii(vm, dst + al, vm, bb, bl)
+    else
+        if bk == 0 then
+            nb = fast_copy_and_check_ascii(vm, dst + al, prog, bb, bl)
+        else
+            nb = fast_copy_and_check_ascii(vm, dst + al, view_buf, bb, bl)
+        end
+    end
+    if na == 0 and nb == 0 then
+        hp.str_mark_ascii(vm, out_sid, tot)
+    end
+    return out_sid
 end
 
 # ---- Fast 8B SWAR `StringContains (op == 19)` & Direct-Buffer `ScanRodataAc (op == 105)` ----
@@ -3447,4 +3760,354 @@ export func lybc_exec_noarg_full(
     hp.vm_full_reset(vm, max_instructions, deadline_unix_ms)
     store_int(vm, 384, -1)
     return lybc_exec_full_loop(prog, vm, vm, fn_id, cancel_box)
+end
+
+# ===========================================================================
+# 5. Direct Native AOT Runtime Support (`qic_v2_native_aot.lyi` -> x86-64!)
+# ===========================================================================
+
+export func aot_prep_str_view(vm: Buffer, view_buf: Buffer, voff: Int, vlen: Int) -> Int
+    vm_reset_chunk_used(vm)
+    hp.vm_full_reset(vm, 2000000000, 0)
+    store_int(vm, 384, -1)
+    var sid: Int = hp.str_alloc_bytes_view(vm, view_buf, voff, vlen)
+    if sid < 0 then
+        store_int(vm, 0, 4)
+        return -1
+    end
+    var is_asc: Int = 1
+    var ai: Int = 0
+    while ai < vlen do
+        if to_int(buffer_get(view_buf, voff + ai)) >= 128 then
+            is_asc = 0
+            break
+        end
+        ai = ai + 1
+    end
+    if is_asc == 1 then
+        hp.str_mark_ascii(vm, sid, vlen)
+    end
+    return sid
+end
+
+export func aot_finish_str_ret(vm: Buffer, ret_sid: Int) -> Int
+    var st: Int = load_int(vm, 0)
+    if st != 0 then
+        return st
+    end
+    store_int(vm, 40, 4)
+    store_int(vm, 48, ret_sid)
+    return 0
+end
+
+export func aot_ashr(bl: Int, br: Int) -> Int
+    var res: Int = bit_shr(bl, br)
+    if bl < 0 and br > 0 then
+        res = bit_or(res, bit_shl(-1, 64 - br))
+    end
+    return res
+end
+
+export func aot_str_eq(vm: Buffer, prog: Buffer, vb: Buffer, a: Int, b: Int) -> Int
+    if load_int(vm, 0) != 0 then
+        return 0
+    end
+    return exec_fast_str_equals(vm, prog, vb, a, b)
+end
+
+export func aot_str_concat(vm: Buffer, prog: Buffer, vb: Buffer, a: Int, b: Int) -> Int
+    if load_int(vm, 0) != 0 then
+        return 0
+    end
+    var sc: Int = exec_fast_str_concat(vm, prog, vb, a, b)
+    if sc == -1 then
+        store_int(vm, 0, 4)
+        return 0
+    end
+    return sc
+end
+
+export func aot_str_contains(vm: Buffer, prog: Buffer, vb: Buffer, hay: Int, ned: Int) -> Int
+    return exec_fast_str_contains(vm, prog, vb, hay, ned)
+end
+
+export func aot_str_len(vm: Buffer, prog: Buffer, vb: Buffer, sid: Int) -> Int
+    if load_int(vm, 0) != 0 then
+        return 0
+    end
+    if sid >= 0 then
+        var meta: Int = load_int(vm, load_int(vm, 232) + sid * 24 + 16)
+        if bit_shr(meta, 60) == 1 then
+            return bit_and(meta, 1152921504606846975)
+        end
+    end
+    return hp.str_char_len(vm, prog, vb, sid)
+end
+
+export func aot_str_char_at(vm: Buffer, prog: Buffer, vb: Buffer, sid: Int, target: Int) -> Int
+    if load_int(vm, 0) != 0 then
+        return 0
+    end
+    if target < 0 then
+        store_int(vm, 0, 6)
+        return 0
+    end
+    var n: Int = hp.str_len_bytes(vm, sid)
+    if hp.str_is_known_ascii(vm, sid) then
+        if target >= n then
+            store_int(vm, 0, 6)
+            return 0
+        end
+        return hp.str_byte_at(vm, prog, vb, sid, target)
+    end
+    var idx: Int = 0
+    var i: Int = 0
+    if load_int(vm, 344) == sid then
+        var cur_idx: Int = load_int(vm, 352)
+        var cur_i: Int = load_int(vm, 360)
+        if target >= cur_idx then
+            idx = cur_idx
+            i = cur_i
+        else
+            if cur_idx - target < target then
+                idx = cur_idx
+                i = cur_i
+                while idx > target and i > 0 do
+                    i = i - 1
+                    while i > 0 and bit_and(hp.str_byte_at(vm, prog, vb, sid, i), 192) == 128 do
+                        i = i - 1
+                    end
+                    idx = idx - 1
+                end
+            end
+        end
+    end
+    while i < n do
+        var b0: Int = hp.str_byte_at(vm, prog, vb, sid, i)
+        var step: Int = 1
+        var cp: Int = b0
+        if b0 >= 128 then
+            if b0 < 224 and i + 1 < n then
+                var b1: Int = hp.str_byte_at(vm, prog, vb, sid, i + 1)
+                cp = bit_or(bit_shl(bit_and(b0, 31), 6), bit_and(b1, 63))
+                step = 2
+            else
+                if b0 < 240 and i + 2 < n then
+                    var b1b: Int = hp.str_byte_at(vm, prog, vb, sid, i + 1)
+                    var b2b: Int = hp.str_byte_at(vm, prog, vb, sid, i + 2)
+                    cp = bit_or(bit_or(bit_shl(bit_and(b0, 15), 12), bit_shl(bit_and(b1b, 63), 6)), bit_and(b2b, 63))
+                    step = 3
+                else
+                    if i + 3 < n then
+                        var b1c: Int = hp.str_byte_at(vm, prog, vb, sid, i + 1)
+                        var b2c: Int = hp.str_byte_at(vm, prog, vb, sid, i + 2)
+                        var b3c: Int = hp.str_byte_at(vm, prog, vb, sid, i + 3)
+                        cp = bit_or(bit_or(bit_shl(bit_and(b0, 7), 18), bit_shl(bit_and(b1c, 63), 12)), bit_or(bit_shl(bit_and(b2c, 63), 6), bit_and(b3c, 63)))
+                        step = 4
+                    else
+                        store_int(vm, 0, 6)
+                        return 0
+                    end
+                end
+            end
+        end
+        i = i + step
+        if idx == target then
+            store_int(vm, 344, sid)
+            store_int(vm, 352, idx + 1)
+            store_int(vm, 360, i)
+            return cp
+        end
+        idx = idx + 1
+    end
+    store_int(vm, 0, 6)
+    return 0
+end
+
+export func aot_str_from_char(vm: Buffer, cp: Int) -> Int
+    var s: Int = hp.str_from_char(vm, cp)
+    if s < 0 then
+        if load_int(vm, 0) == 0 then
+            store_int(vm, 0, 4)
+        end
+        return 0
+    end
+    return s
+end
+
+export func aot_int_to_str(vm: Buffer, v: Int) -> Int
+    var s: Int = hp.str_from_i64_zero_alloc(vm, v)
+    if s < 0 then
+        store_int(vm, 0, 4)
+        return 0
+    end
+    return s
+end
+
+export func aot_str_slice(vm: Buffer, prog: Buffer, vb: Buffer, sid: Int, sc_in: Int, ec: Int) -> Int
+    if load_int(vm, 0) != 0 then
+        return 0
+    end
+    var sc: Int = sc_in
+    var out_sid: Int = -1
+    if hp.str_is_known_ascii(vm, sid) then
+        out_sid = hp.str_slice_chars(vm, prog, vb, sid, sc, ec)
+    else
+        if sc < 0 then
+            sc = 0
+        end
+        if ec <= sc then
+            out_sid = hp.str_alloc_dyn_reserve(vm, 0)
+        else
+            var n: Int = hp.str_len_bytes(vm, sid)
+            var b_start: Int = n
+            var b_end: Int = n
+            var ci: Int = 0
+            var i: Int = 0
+            if load_int(vm, 384) == sid and sc >= load_int(vm, 392) then
+                ci = load_int(vm, 392)
+                i = load_int(vm, 400)
+            end
+            while i < n do
+                if ci == sc then
+                    b_start = i
+                    store_int(vm, 384, sid)
+                    store_int(vm, 392, ci)
+                    store_int(vm, 400, i)
+                end
+                if ci == ec then
+                    b_end = i
+                    break
+                end
+                var b0: Int = hp.str_byte_at(vm, prog, vb, sid, i)
+                if b0 < 128 then
+                    i = i + 1
+                else
+                    if b0 < 224 then
+                        i = i + 2
+                    else
+                        if b0 < 240 then
+                            i = i + 3
+                        else
+                            i = i + 4
+                        end
+                    end
+                end
+                ci = ci + 1
+            end
+            if b_start >= b_end then
+                out_sid = hp.str_alloc_dyn_reserve(vm, 0)
+            else
+                var slen: Int = b_end - b_start
+                out_sid = hp.str_alloc_dyn_reserve(vm, slen)
+                if out_sid >= 0 then
+                    var dst: Int = hp.str_dyn_abs_off(vm, out_sid)
+                    var ascii: Int = 1
+                    var k: Int = 0
+                    while k < slen do
+                        var bb: Int = hp.str_byte_at(vm, prog, vb, sid, b_start + k)
+                        if bb >= 128 then
+                            ascii = 0
+                        end
+                        buffer_set(vm, dst + k, to_byte(bb))
+                        k = k + 1
+                    end
+                    if ascii == 1 then
+                        hp.str_mark_ascii(vm, out_sid, slen)
+                    end
+                end
+            end
+        end
+    end
+    if out_sid < 0 then
+        store_int(vm, 0, 4)
+        return 0
+    end
+    return out_sid
+end
+
+export func aot_str_index_of(vm: Buffer, prog: Buffer, vb: Buffer, hay: Int, ned: Int, from_i: Int) -> Int
+    return hp.str_index_of(vm, prog, vb, hay, ned, from_i)
+end
+
+export func aot_list_new(vm: Buffer) -> Int
+    var nl: Int = hp.list_new_empty(vm)
+    if nl < 0 then
+        store_int(vm, 0, 4)
+        return 0
+    end
+    return nl
+end
+
+export func aot_list_get(vm: Buffer, lid: Int, idx: Int) -> Int
+    if lid < 0 or load_int(vm, 0) != 0 then
+        return 0
+    end
+    var lmb: Int = load_int(vm, 264) + lid * 24
+    var ln: Int = load_int(vm, lmb + 0)
+    if idx < 0 or idx >= ln then
+        store_int(vm, 0, 6)
+        return 0
+    end
+    var cid: Int = load_int(vm, load_int(vm, 272) + bit_shl(load_int(vm, lmb + 16) + bit_shr(idx, 6), 3))
+    return load_int(vm, load_int(vm, 280) + bit_shl(cid, 10) + bit_shl(bit_and(idx, 63), 4) + 8)
+end
+
+export func aot_list_append(vm: Buffer, lid: Int, val: Int) -> Int
+    if lid < 0 or load_int(vm, 0) != 0 then
+        return 0
+    end
+    var nl: Int = fast_list_append(vm, lid, 0, val)
+    if nl < 0 then
+        if load_int(vm, 0) == 0 then
+            store_int(vm, 0, 4)
+        end
+        return 0
+    end
+    return nl
+end
+
+export func aot_list_set(vm: Buffer, lid: Int, idx: Int, val: Int) -> Int
+    if lid < 0 or load_int(vm, 0) != 0 then
+        return 0
+    end
+    var nl: Int = hp.list_set(vm, lid, idx, 0, val)
+    if nl < 0 then
+        if load_int(vm, 0) == 0 then
+            store_int(vm, 0, 4)
+        end
+        return 0
+    end
+    return nl
+end
+
+export func aot_struct_alloc(vm: Buffer, sty: Int, fc: Int) -> Int
+    var oid: Int = hp.alloc_obj(vm, 1, sty, fc)
+    if oid < 0 then
+        store_int(vm, 0, 4)
+        return -1
+    end
+    return oid
+end
+
+export func aot_struct_hv_base(vm: Buffer, oid: Int) -> Int
+    return load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24), 4)
+end
+
+export func aot_rf(vm: Buffer, oid: Int, fidx: Int) -> Int
+    if oid < 0 or load_int(vm, 0) != 0 then
+        return 0
+    end
+    return load_int(vm, load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24) + fidx, 4) + 8)
+end
+
+export func aot_ll(vm: Buffer, lid: Int) -> Int
+    if lid < 0 or load_int(vm, 0) != 0 then
+        return 0
+    end
+    return load_int(vm, load_int(vm, 264) + lid * 24)
+end
+
+export func aot_sput(vm: Buffer, hb: Int, idx: Int, val: Int) -> Unit
+    store_int(vm, hb + idx * 16 + 8, val)
 end

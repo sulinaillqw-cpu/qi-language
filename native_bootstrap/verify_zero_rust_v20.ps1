@@ -18,6 +18,8 @@ $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'cargo|rust' }) 
 $Root = (Resolve-Path "$PSScriptRoot\..").Path
 $QiNative = Join-Path $Root "native_bootstrap\out\qi-native.exe"
 $QiDll = Join-Path $Root "native_bootstrap\out\qi_runtime_jin.dll"
+$QicAotDll = Join-Path $Root "native_bootstrap\out\qic_v2_aot.dll"
+$QicAotGen = Join-Path $Root "native_bootstrap\out\qi_lybc_aot_to_jin.exe"
 $QicLybc = Join-Path $Root "native_bootstrap\out\qic_v2.lybc"
 
 Write-Host "=== [1/6] PE IAT Purity & Footprint Check (0% Rust / 0% CRT) ==="
@@ -51,7 +53,7 @@ def pe_imports(p):
         dlls.append(d[no:d.index(b'\x00', no)].decode('ascii').lower())
         ioff += 20
     return dlls
-for p in [r'$QiNative', r'$QiDll']:
+for p in [r'$QiNative', r'$QiDll', r'$QicAotDll', r'$QicAotGen']:
     iat = pe_imports(p)
     assert set(iat).issubset({'kernel32.dll', 'shell32.dll', 'ws2_32.dll'}), f'Non-OS import: {iat}'
     print(f'  OK {Path(p).name}: {Path(p).stat().st_size:,} B | IAT={iat}')
@@ -63,6 +65,12 @@ Write-Host "=== [2/6] CLI Core Commands & Chinese Bilingual Identity ==="
 $ev = (& $QiNative eval "6 * 7").Trim()
 if ($ev -ne "42") { throw "eval failed: $ev" }
 & $QiNative hanzi5 bench
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $QiNative hanzi5 lookup 银行
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $QiNative hanzi5 disambig 我在银行行走听音乐感到快乐重复测量重量
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $QiNative hanzi5 normalize "ＤＲＯＰ　ＴＡＢＬＥ 刪除資料庫"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative daemon ping
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

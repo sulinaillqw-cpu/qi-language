@@ -1,8 +1,9 @@
 module qi_ed25519 version 1
 
 # 100% Pure-Jin, Zero-Rust, Zero-OpenSSL RFC 8032 Ed25519 Signature Verifier
-# (FIPS 180-4 SHA-512 in overflow-free 32-bit halfwords + TweetNaCl GF(2^255-19)
-#  16x16-bit limbs + canonical S < L check matching Rust `ring`).
+# (Synced with Jin stdlib `ed25519_verify.lyi` @ f2b9fca: Ref10 radix-2^25.5 unrolled
+#  GF(2^255-19) + affine Niels 1B..15B + joint wNAF(5,4) + algebraic mod L +
+#  `region func` 0 B steady-state Arena drift + canonical S < L check matching `ring`).
 
 func fill_sha512_k(k: Buffer) -> Unit
     store_int(k, 0, 1116352408)

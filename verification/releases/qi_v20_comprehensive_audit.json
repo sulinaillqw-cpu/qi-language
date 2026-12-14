@@ -1,0 +1,178 @@
+{
+  "platform": "Windows-11-10.0.26300-SP0",
+  "cpu_count": 32,
+  "gpu_vram_footprint_bytes": 0,
+  "gpu_vram_note": "Qi is a deterministic CPU control/guardrail plane (0 B GPU VRAM allocated; GPU compute stays in Jin kernels).",
+  "dim2_resources": {
+    "binary_sizes_bytes": {
+      "qi_native_exe": 4733952,
+      "qi_runtime_jin_dll": 1129472,
+      "qic_v2_lybc": 780590,
+      "rust_qi_exe": 11382272,
+      "rust_qi_runtime_capi_dll": 7951872
+    },
+    "memory_native": {
+      "before_load_rss_kb": 15500.0,
+      "before_load_priv_kb": 8664.0,
+      "warm_rss_kb": 18176.0,
+      "warm_priv_kb": 22296.0,
+      "delta_load_rss_kb": 2676.0,
+      "delta_load_priv_kb": 13632.0,
+      "steady_100k_drift_rss_kb": 0.0,
+      "steady_100k_drift_priv_kb": 0.0,
+      "live_handles": 0
+    },
+    "memory_rust": {
+      "before_load_rss_kb": 15492.0,
+      "before_load_priv_kb": 8644.0,
+      "warm_rss_kb": 17460.0,
+      "warm_priv_kb": 9664.0,
+      "delta_load_rss_kb": 1968.0,
+      "delta_load_priv_kb": 1020.0,
+      "steady_100k_drift_rss_kb": 0.0,
+      "steady_100k_drift_priv_kb": 0.0,
+      "live_handles": 0
+    },
+    "scaling_pod80_native": {
+      "1T": {
+        "rps": 56429873,
+        "ns_per_frame": 17.72,
+        "speedup_vs_1t": 1.0
+      },
+      "4T": {
+        "rps": 182583064,
+        "ns_per_frame": 5.48,
+        "speedup_vs_1t": 3.24
+      },
+      "8T": {
+        "rps": 336111927,
+        "ns_per_frame": 2.98,
+        "speedup_vs_1t": 5.96
+      },
+      "16T": {
+        "rps": 474514583,
+        "ns_per_frame": 2.11,
+        "speedup_vs_1t": 8.41
+      },
+      "32T": {
+        "rps": 457742867,
+        "ns_per_frame": 2.18,
+        "speedup_vs_1t": 8.11
+      }
+    },
+    "scaling_pod80_rust": {
+      "1T": {
+        "rps": 8160180,
+        "ns_per_frame": 122.55,
+        "speedup_vs_1t": 1.0
+      },
+      "4T": {
+        "rps": 31408523,
+        "ns_per_frame": 31.84,
+        "speedup_vs_1t": 3.85
+      },
+      "8T": {
+        "rps": 63016414,
+        "ns_per_frame": 15.87,
+        "speedup_vs_1t": 7.72
+      },
+      "16T": {
+        "rps": 111052179,
+        "ns_per_frame": 9.0,
+        "speedup_vs_1t": 13.61
+      },
+      "32T": {
+        "rps": 167865054,
+        "ns_per_frame": 5.96,
+        "speedup_vs_1t": 20.57
+      }
+    }
+  },
+  "dim3_robustness": {
+    "traps_native": {
+      "null_view_ptr": 3,
+      "oversized_view": 4,
+      "negative_view_len": 3,
+      "oob_load_view_u8": 6,
+      "i64_add_overflow": 6,
+      "i64_div_zero": 6,
+      "i64_div_min_neg1": 6,
+      "float_nan_ingress": 3,
+      "float_inf_ingress": 3,
+      "bool_bad_byte": 3,
+      "budget_cut": 4,
+      "live_cancel": 5,
+      "cancel_preempt_us": 50.0
+    },
+    "traps_rust": {
+      "null_view_ptr": 3,
+      "oversized_view": 4,
+      "negative_view_len": 3,
+      "oob_load_view_u8": 6,
+      "i64_add_overflow": 6,
+      "i64_div_zero": 6,
+      "i64_div_min_neg1": 6,
+      "float_nan_ingress": 3,
+      "float_inf_ingress": 3,
+      "bool_bad_byte": 3,
+      "budget_cut": 4,
+      "live_cancel": 5,
+      "cancel_preempt_us": 48.3
+    },
+    "all_12_traps_parity": true,
+    "json_smuggling_and_redos_pass": true,
+    "redos_128a_total_ms": 71.19,
+    "cache_corruption_auto_heal_pass": true,
+    "soak_16t_mixed": {
+      "threads": 16,
+      "total_ops": 102400,
+      "elapsed_ms": 657.01,
+      "rps": 155857,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "live_handles": 0,
+      "rss_drift_kb": 1592.0
+    }
+  },
+  "dim4_precision": {
+    "total_oracle_cases": 374,
+    "total_mismatches": 0,
+    "oracle_divergence_rate_pct": 0.0,
+    "per_workload_mismatches": {
+      "lcg_10k_20": 0,
+      "pod80_50": 0,
+      "policy64_64": 0,
+      "curriculum_20": 0,
+      "compute_policy_20": 0,
+      "v17_auto_ac_150": 0,
+      "bin_guard_50": 0
+    },
+    "decimal_banking_drift": 0.0
+  },
+  "dim5_intelligence": {
+    "bilingual_en_zh_sha256_identical": true,
+    "bilingual_sha256": "a7007bea1ab05f393bb0036d35d54ae4f9e3cf30b196b8017ba316372d49022b",
+    "hanzi5_5th_state_accuracy": "12/12 (100.0%)",
+    "hanzi5_ambiguous_hallucination_rate_pct": 0.0,
+    "fmt_zh_en_roundtrip": true,
+    "bindgen_rfc_qi_02_std_prefix": true
+  },
+  "dim6_coding_capability": {
+    "pillars_passed": "11/11",
+    "features": [
+      "struct/enum/match",
+      "generics+nested_>>",
+      "closures",
+      "interface_dynamic_dispatch",
+      "policy_table",
+      "string+bytesview_auto_ac",
+      "@repr(c)_[T;N]_pod_arrays",
+      "Map<K,V>+Option/Result",
+      "bilingual_zh_en+fmt",
+      "rfc_qi_02_bindgen",
+      "c2==c3_self_host_fixpoint"
+    ],
+    "qic_v2_fixpoint_sha256": "ad7f15ce28251219a1310786df546809efad4d3cf817bd6a21971094725759c8"
+  },
+  "h2h_benchmark_ref": "F:\\qi语言\\verification\\releases\\pure_qi_v20_vs_rust_benchmark.json"
+}
