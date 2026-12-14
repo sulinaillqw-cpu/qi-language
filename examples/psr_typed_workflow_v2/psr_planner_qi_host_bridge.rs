@@ -407,14 +407,16 @@ pub struct PsrPlannerBridge {
     program: Arc<Program>,
     cartridge: Option<VerifiedQicartV2>,
     fn_plan_scene: BoundFunction,
+    fn_plan_scene_checked: BoundFunction,
     fn_eval_brush_pod: BoundFunction,
 }
 
 impl PsrPlannerBridge {
     fn from_program(program: Arc<Program>, cartridge: Option<VerifiedQicartV2>) -> Result<Self, String> {
         let fn_plan_scene = program.bind_any("plan_scene").map_err(|e| e.describe(None))?;
+        let fn_plan_scene_checked = program.bind_any("plan_scene_checked").map_err(|e| e.describe(None))?;
         let fn_eval_brush_pod = program.bind_any("eval_brush_pod").map_err(|e| e.describe(None))?;
-        Ok(Self { program, cartridge, fn_plan_scene, fn_eval_brush_pod })
+        Ok(Self { program, cartridge, fn_plan_scene, fn_plan_scene_checked, fn_eval_brush_pod })
     }
 
     pub fn from_source(source: &str) -> Result<Self, String> {
@@ -468,6 +470,38 @@ impl PsrPlannerBridge {
         let mut pos_val = 2usize;
         let pos = &mut pos_val;
         Ok(ScenePlan::decode_bin(buf, pos)?)
+    }
+
+    /// Zero-JSON `QI_BIN_ABI_V1` typed call.
+    pub fn plan_scene_checked(&self, snap: &SceneSnapshot, preset_override: &Option<String>, param_overrides: &Vec<(String, f64)>, limits: &OperationLimits) -> Result<Result<ScenePlan, String>, String> {
+        let lim = self.effective_limits(limits);
+        let mut wire_buf = Vec::with_capacity(64);
+        wire_buf.push(1u8); // QI_BIN_VERSION
+        wire_buf.extend_from_slice(&(3u32).to_le_bytes());
+        let wire_out = &mut wire_buf;
+        (snap).encode_bin(wire_out)?;
+        match (preset_override).as_ref() {
+            None => wire_out.push(0x0B),
+            Some(_ov) => {
+                wire_out.push(0x0C);
+                wire_write_str(wire_out, &(_ov));
+            }
+        }
+        wire_out.push(0x0A);
+        wire_out.extend_from_slice(&( (param_overrides).len() as u32 ).to_le_bytes());
+        for (_mk, _mv) in (param_overrides).iter() {
+            wire_write_str(wire_out, &(_mk));
+            if !(*_mv).is_finite() { return Err("non-finite Float".into()); }
+            wire_out.push(0x04);
+            wire_out.extend_from_slice(&(*_mv).to_le_bytes());
+        }
+        let resp = self.program.invoke_bin(&self.fn_plan_scene_checked, &wire_buf, &lim).map_err(|e| e.describe(None))?;
+        let buf = resp.value.as_slice();
+        if buf.len() < 2 || buf[0] != 1 { return Err("invalid QI_BIN_ABI_V1 response".into()); }
+        if buf[1] != 0 { return Err(format!("Qi call failed with wire status {}", buf[1])); }
+        let mut pos_val = 2usize;
+        let pos = &mut pos_val;
+        Ok({ let (_rv, _rc) = wire_read_enum_hdr(buf, pos)?; if _rc != 1 { return Err("expected 1 payload for Result".into()); } match _rv.as_str() { "Ok" => Ok(ScenePlan::decode_bin(buf, pos)?), "Err" => Err(wire_read_string(buf, pos)?), _ => return Err(format!("unknown Result variant `{_rv}`")) } })
     }
 
     /// Zero-copy `QI_JIN_POD_ABI_V1` call (32B in -> 24B out).
@@ -538,6 +572,26 @@ fn wire_read_string(buf: &[u8], pos: &mut usize) -> Result<String, String> {
 fn wire_read_list_len(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
     if wire_read_u8(buf, pos)? != 0x06 { return Err("expected List tag".into()); }
     Ok(wire_read_u32(buf, pos)? as usize)
+}
+fn wire_read_map_len(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
+    if wire_read_u8(buf, pos)? != 0x0A { return Err("expected Map tag".into()); }
+    Ok(wire_read_u32(buf, pos)? as usize)
+}
+fn wire_read_option_hdr(buf: &[u8], pos: &mut usize) -> Result<bool, String> {
+    match wire_read_u8(buf, pos)? {
+        0x0B | 0x00 => Ok(false),
+        0x0C => Ok(true),
+        0x09 => {
+            let name = wire_read_raw_str(buf, pos)?;
+            let cnt = wire_read_u32(buf, pos)? as usize;
+            match (name.as_str(), cnt) {
+                ("None", 0) => Ok(false),
+                ("Some", 1) => Ok(true),
+                _ => Err(format!("invalid Option variant `{name}` (arity {cnt})")),
+            }
+        }
+        other => Err(format!("expected Option tag, got 0x{other:02x}")),
+    }
 }
 fn wire_read_struct_hdr(buf: &[u8], pos: &mut usize) -> Result<(bool, usize), String> {
     let tag = wire_read_u8(buf, pos)?;

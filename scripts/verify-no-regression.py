@@ -4,7 +4,7 @@
 Verifies that scaling Qi (new data structures, Capability Gateway, Qi<->Jin
 bridge, Native AOT export, AI guardrail packs) never erodes core advantages:
   1. Zero-unsafe core (#![forbid(unsafe_code)] across pure core crates)
-  2. Bytecode v10-v16 compatibility policy (verification/compatibility/check-policy.py)
+  2. Bytecode v10-v17 compatibility policy (verification/compatibility/check-policy.py)
   3. AI guardrail packs deterministic replay + adversarial fuzz (qi audit)
   4. Native AOT (.qiaot) build, run, exact limits & SHA-256 tamper rejection
   5. Optional release performance floors (26-case policy pack P50, O(1) Map<K,V>)
@@ -103,7 +103,7 @@ def check_compat_policy() -> dict:
             str(out_dir),
         ])
     return {
-        "name": "compatibility_policy_v10_v16",
+        "name": "compatibility_policy_v10_v17",
         "ok": proc.returncode == 0,
         "stdout": proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "",
         "stderr": proc.stderr.strip(),

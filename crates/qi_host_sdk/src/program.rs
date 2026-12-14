@@ -6,9 +6,9 @@ use crate::schema_json::{decode_value, describe_type, encode_value, JsonSchemaEr
 use crate::services::{json as bounded_json, ServiceError, ServiceLimits};
 use crate::stdlib::{attach_qi_std, StdAttachmentMode};
 use lyi_build::{
-    decode_artifact, encode_latest_artifact, ArtifactMemberSpans, ArtifactMetadata,
-    ArtifactSource, ArtifactTypeSpans, CodecAbort, CodecControl, CodecError, CodecLimits,
-    CodecOptions, DecodedProgram,
+    decode_artifact, encode_latest_artifact, encode_v16_artifact, ArtifactMemberSpans,
+    ArtifactMetadata, ArtifactSource, ArtifactTypeSpans, CodecAbort, CodecControl, CodecError,
+    CodecLimits, CodecOptions, DecodedProgram,
 };
 use lyi_bytecode::{
     lower_application_for_preparation, lower_typed_program_for_preparation, prepare_application,
@@ -387,6 +387,17 @@ impl Program {
         Self::compile_profile(&augmented, false)
     }
 
+    /// Compiles with `qi_std` attached in `.lybc v16` compatibility mode (lowers `String`
+    /// Auto-AC chains via v16 `PatternExecNative` instead of v17 Section 5 `.rodata_tbl`
+    /// so Jin v36.5 `lybc_load_bytes` consumes the resulting artifact directly).
+    pub fn compile_with_std_v16_compat(
+        files: &[QiSourceFile],
+        std_mode: StdAttachmentMode,
+    ) -> Result<Self, HostError> {
+        let augmented = attach_qi_std(files, std_mode);
+        Self::compile_profile_compat(&augmented, false, false)
+    }
+
     pub fn compile_application(name: &str, source: &str) -> Result<Self, HostError> {
         Self::compile_profile(
             &[QiSourceFile {
@@ -400,6 +411,16 @@ impl Program {
     /// Serializes this verified typed program into a portable `.lybc` artifact
     /// ready for Ed25519 signing and zero-compile production hot-swap.
     pub fn to_artifact_bytes(&self) -> Result<Vec<u8>, HostError> {
+        self.encode_artifact_version(false)
+    }
+
+    /// Serializes this verified typed program as a 4-section `.lybc v16` artifact
+    /// compatible with Jin v36.5 `lybc_load_bytes` (requires no v17 `BytesView`/`.rodata_tbl`).
+    pub fn to_v16_artifact_bytes(&self) -> Result<Vec<u8>, HostError> {
+        self.encode_artifact_version(true)
+    }
+
+    fn encode_artifact_version(&self, force_v16: bool) -> Result<Vec<u8>, HostError> {
         let codec_limits = default_codec_limits();
         let schema_limits = default_schema_limits();
         let list_limits = default_list_schema_limits();
@@ -460,7 +481,12 @@ impl Program {
             })
             .collect();
         let metadata = ArtifactMetadata { sources, types };
-        encode_latest_artifact(&self.verified, &metadata, &options).map_err(|error| {
+        let encoded = if force_v16 {
+            encode_v16_artifact(&self.verified, &metadata, &options)
+        } else {
+            encode_latest_artifact(&self.verified, &metadata, &options)
+        };
+        encoded.map_err(|error| {
             make_error(
                 &self.sources,
                 Stage::Prepare,
@@ -536,6 +562,14 @@ impl Program {
     }
 
     fn compile_profile(files: &[QiSourceFile], application: bool) -> Result<Self, HostError> {
+        Self::compile_profile_compat(files, application, true)
+    }
+
+    fn compile_profile_compat(
+        files: &[QiSourceFile],
+        application: bool,
+        emit_rodata_ac: bool,
+    ) -> Result<Self, HostError> {
         let mut sources = SourceMap::new();
         let mut hasher = Sha256::new();
         let source_ids = files
@@ -552,8 +586,13 @@ impl Program {
         let typed = if application {
             qi_frontend::analyze_application(files, &source_ids)
         } else {
-            qi_frontend::analyze_with_dce(files, &source_ids, qi_frontend::DcePolicy::PruneQiStd)
-                .map(|(program, _)| program)
+            qi_frontend::analyze_with_dce_and_compat(
+                files,
+                &source_ids,
+                qi_frontend::DcePolicy::PruneQiStd,
+                emit_rodata_ac,
+            )
+            .map(|(program, _)| program)
         }
         .map_err(|diagnostics| {
             let span = diagnostics
@@ -1277,6 +1316,284 @@ impl Program {
         self.invoke_frame_batch(function, count, in_bytes, out_buf, limits)
     }
 
+    /// Invokes a Qi function taking any mix of `@layout(c)` POD structs/scalars and
+    /// read-only `BytesView`/`String` slices (`views`), returning a non-escaping POD/scalar.
+    ///
+    /// Executes directly on the W^X JIT with `.rodata` Byte-Class Auto-AC (zero heap
+    /// allocation, `0 B` Arena drift) when eligible, and falls back transparently to the
+    /// `#![forbid(unsafe_code)]` checked VM with identical semantics and error codes.
+    pub fn invoke_view_pod(
+        &self,
+        function: &BoundFunction,
+        pod_in_bytes: &[u8],
+        views: &[&[u8]],
+        out_buf: &mut [u8],
+        limits: &OperationLimits,
+        max_view_bytes: usize,
+    ) -> Result<MeasuredPodInvocation, HostError> {
+        if !Arc::ptr_eq(&self.identity, &function.identity) {
+            return Err(self.binding_error("function belongs to another compiled program"));
+        }
+        let view_limit = if max_view_bytes == 0 {
+            qi_jit::DEFAULT_MAX_VIEW_BYTES
+        } else {
+            max_view_bytes
+        };
+
+        if let Some(jit_res) = qi_jit::try_run_view_pod_function(
+            &self.verified,
+            self.jit_cache_key(),
+            function.function,
+            pod_in_bytes,
+            views,
+            out_buf,
+            &limits.execution,
+            Some(&limits.lists),
+            view_limit,
+        ) {
+            return match jit_res {
+                Ok(exec) => {
+                    let mut usage = OperationUsage::default();
+                    usage.execution = Some(exec.execution_usage);
+                    usage.runtime_values = Some(exec.value_usage);
+                    usage.runtime_lists = Some(exec.list_usage);
+                    Ok(MeasuredPodInvocation {
+                        bytes_written: exec.bytes_written,
+                        stdout: String::new(),
+                        usage,
+                        timings: StageTimingsUs {
+                            input_us: 0,
+                            run_us: 0,
+                            output_us: 0,
+                            total_us: 0,
+                        },
+                    })
+                }
+                Err(qi_jit::PodJitError::Input(input_err)) => {
+                    let pod_err = match input_err {
+                        qi_jit::PodJitInputError::SizeMismatch {
+                            direction,
+                            expected,
+                            actual,
+                        } => PodError::SizeMismatch {
+                            direction,
+                            expected,
+                            actual,
+                        },
+                        qi_jit::PodJitInputError::NonFiniteFloat { offset } => {
+                            PodError::NonFiniteFloat { offset }
+                        }
+                        qi_jit::PodJitInputError::InvalidBool { offset, byte } => {
+                            PodError::InvalidBool { offset, byte }
+                        }
+                        qi_jit::PodJitInputError::ViewCountMismatch { expected, actual } => {
+                            PodError::ViewCountMismatch { expected, actual }
+                        }
+                        qi_jit::PodJitInputError::InvalidView { index, reason } => {
+                            PodError::InvalidView { index, reason }
+                        }
+                        qi_jit::PodJitInputError::ViewLengthExceeded {
+                            index,
+                            len,
+                            max_bytes,
+                        } => PodError::ViewLengthExceeded {
+                            index,
+                            len,
+                            max_bytes,
+                        },
+                    };
+                    let stage = match pod_err {
+                        PodError::SizeMismatch {
+                            direction: "output",
+                            ..
+                        } => Stage::Output,
+                        _ => Stage::Input,
+                    };
+                    Err(make_error(
+                        &self.sources,
+                        stage,
+                        HostErrorKind::Pod(pod_err),
+                        None,
+                        OperationUsage::default(),
+                    ))
+                }
+                Err(qi_jit::PodJitError::Runtime(error, list_usage)) => {
+                    let mut usage = OperationUsage::default();
+                    usage.execution = Some(error.execution_usage);
+                    usage.runtime_values = Some(error.value_usage);
+                    usage.runtime_lists = Some(list_usage);
+                    Err(make_runtime_error(
+                        &self.sources,
+                        Stage::Run,
+                        HostErrorKind::Runtime(error.kind),
+                        error.span,
+                        &error.backtrace,
+                        usage,
+                    ))
+                }
+            };
+        }
+
+        let total_start = Instant::now();
+        let mut usage = OperationUsage::default();
+        let (param_types, return_type) = self.function_signature(function)?;
+        let layout = crate::pod::function_view_pod_layout(
+            self.schema(),
+            &param_types,
+            &return_type,
+        )
+        .map_err(|err| {
+            make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Pod(err),
+                None,
+                usage.clone(),
+            )
+        })?;
+        if pod_in_bytes.len() != layout.pod_in_bytes {
+            return Err(make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Pod(PodError::SizeMismatch {
+                    direction: "input",
+                    expected: layout.pod_in_bytes,
+                    actual: pod_in_bytes.len(),
+                }),
+                None,
+                usage,
+            ));
+        }
+        if out_buf.len() < layout.out_bytes {
+            return Err(make_error(
+                &self.sources,
+                Stage::Output,
+                HostErrorKind::Pod(PodError::SizeMismatch {
+                    direction: "output",
+                    expected: layout.out_bytes,
+                    actual: out_buf.len(),
+                }),
+                None,
+                usage,
+            ));
+        }
+
+        let input_start = Instant::now();
+        let mut input = self.context(limits).map_err(|error| {
+            make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Value(error),
+                None,
+                usage.clone(),
+            )
+        })?;
+        let encoded_res =
+            crate::pod::encode_view_pod_args(&mut input, &layout, pod_in_bytes, views, view_limit)
+                .and_then(|args| {
+                    checkpoint(limits)?;
+                    Ok(args)
+                });
+        usage.input_values = Some(input.usage());
+        usage.input_lists = Some(input.list_usage());
+        let input_us = input_start.elapsed().as_micros() as u64;
+        let encoded_args = encoded_res.map_err(|err| {
+            make_error(
+                &self.sources,
+                Stage::Input,
+                HostErrorKind::Pod(err),
+                None,
+                usage.clone(),
+            )
+        })?;
+        drop(input);
+
+        let run_start = Instant::now();
+        let result = run_checked_function_with_lists(
+            &self.verified,
+            function.function,
+            &encoded_args,
+            &limits.execution,
+            &limits.lists,
+        );
+        let run_us = run_start.elapsed().as_micros() as u64;
+        let execution = match result {
+            Ok(res) => {
+                usage.execution = Some(res.execution.execution_usage);
+                usage.runtime_values = Some(res.execution.value_usage);
+                usage.runtime_lists = Some(res.list_usage);
+                res.execution
+            }
+            Err(failure) => {
+                usage.execution = Some(failure.error.execution_usage);
+                usage.runtime_values = Some(failure.error.value_usage);
+                usage.runtime_lists = Some(failure.list_usage);
+                return Err(make_runtime_error(
+                    &self.sources,
+                    Stage::Run,
+                    HostErrorKind::Runtime(failure.error.kind),
+                    failure.error.span,
+                    &failure.error.backtrace,
+                    usage,
+                ));
+            }
+        };
+
+        let output_start = Instant::now();
+        let bytes_written = if layout.out_bytes == 0 {
+            checkpoint(limits).map_err(|error| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Value(error),
+                    None,
+                    usage.clone(),
+                )
+            })?;
+            0
+        } else {
+            let mut output = self.context(limits).map_err(|error| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Value(error),
+                    None,
+                    usage.clone(),
+                )
+            })?;
+            let decoded =
+                decode_pod_return(&mut output, &layout.ret, execution.return_value.as_ref(), out_buf)
+                    .and_then(|n| {
+                        checkpoint(limits)?;
+                        Ok(n)
+                    });
+            usage.output_values = Some(output.usage());
+            usage.output_lists = Some(output.list_usage());
+            decoded.map_err(|err| {
+                make_error(
+                    &self.sources,
+                    Stage::Output,
+                    HostErrorKind::Pod(err),
+                    None,
+                    usage.clone(),
+                )
+            })?
+        };
+        let output_us = output_start.elapsed().as_micros() as u64;
+        let total_us = total_start.elapsed().as_micros() as u64;
+        Ok(MeasuredPodInvocation {
+            bytes_written,
+            stdout: execution.stdout,
+            usage,
+            timings: StageTimingsUs {
+                input_us,
+                run_us,
+                output_us,
+                total_us,
+            },
+        })
+    }
+
     /// Zero-JSON, zero-hex binary POD invocation (`QI_JIN_POD_ABI_V1`).
     ///
     /// Fast path: on x86-64 hosts, eligible `@repr(c)` POD functions execute
@@ -1340,6 +1657,21 @@ impl Program {
                         qi_jit::PodJitInputError::InvalidBool { offset, byte } => {
                             PodError::InvalidBool { offset, byte }
                         }
+                        qi_jit::PodJitInputError::ViewCountMismatch { expected, actual } => {
+                            PodError::ViewCountMismatch { expected, actual }
+                        }
+                        qi_jit::PodJitInputError::InvalidView { index, reason } => {
+                            PodError::InvalidView { index, reason }
+                        }
+                        qi_jit::PodJitInputError::ViewLengthExceeded {
+                            index,
+                            len,
+                            max_bytes,
+                        } => PodError::ViewLengthExceeded {
+                            index,
+                            len,
+                            max_bytes,
+                        },
                     };
                     let stage = match pod_err {
                         PodError::SizeMismatch { direction: "output", .. } => Stage::Output,

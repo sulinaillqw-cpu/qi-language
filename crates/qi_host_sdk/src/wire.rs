@@ -50,6 +50,7 @@ pub const TAG_ENUM: u8 = 0x09;
 pub const TAG_MAP: u8 = 0x0A;
 pub const TAG_NONE: u8 = 0x0B;
 pub const TAG_SOME: u8 = 0x0C;
+pub const TAG_BYTES: u8 = 0x0D;
 
 const MAX_WIRE_DEPTH: usize = 64;
 const MAX_WIRE_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -179,6 +180,22 @@ impl<'a> Reader<'a> {
             return Err(WireError::NonFiniteFloat { offset: start });
         }
         Ok(val)
+    }
+
+    fn read_bytes(&mut self) -> Result<&'a [u8], WireError> {
+        let start = self.pos;
+        let len = self.read_u32()? as usize;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| WireError::Format("bytes length overflow".into()))?;
+        let raw = self.bytes.get(self.pos..end).ok_or_else(|| {
+            WireError::Format(format!(
+                "truncated bytes of {len} byte(s) at offset {start}"
+            ))
+        })?;
+        self.pos = end;
+        Ok(raw)
     }
 
     fn read_str(&mut self) -> Result<&'a str, WireError> {
@@ -352,6 +369,15 @@ fn decode_value(
             }
             let s = reader.read_str()?;
             Ok(context.string(s)?)
+        }
+        Type::BytesView => {
+            if tag != TAG_BYTES && tag != TAG_STRING {
+                return Err(WireError::Format(format!(
+                    "expected BytesView tag (0x0D or 0x05), got 0x{tag:02x} at offset {tag_offset}"
+                )));
+            }
+            let raw = reader.read_bytes()?;
+            Ok(context.bytes_view(raw)?)
         }
         Type::OptionInt => match tag {
             TAG_NONE | TAG_UNIT => Ok(context.option_int(None)?),
@@ -934,6 +960,9 @@ fn encode_value(
             out.push(TAG_STRING);
             write_str(out, s)
         }
+        Type::BytesView => Err(WireError::Format(
+            "BytesView cannot escape as an output over QI_BIN_ABI_V1".into(),
+        )),
         Type::OptionInt => match context.as_option_int(value)? {
             None => {
                 check_out_cap(out, 1)?;

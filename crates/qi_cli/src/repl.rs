@@ -696,6 +696,10 @@ fn format_value_inner(
             }
             format!("{}::{}({})", decl.name, variant.name, parts.join(", "))
         }
+        CheckedValueKind::BytesView => {
+            let len = ctx.as_view_bytes(value).map(|b| b.len()).unwrap_or(0);
+            format!("BytesView({len} bytes)")
+        }
     }
 }
 

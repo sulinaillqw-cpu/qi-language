@@ -49,6 +49,7 @@ fn describe_type_depth(schema: Option<&Schema>, ty: &Type, depth: usize) -> Valu
         Type::Int => serde_json::json!({"kind": "Int"}),
         Type::Float => serde_json::json!({"kind": "Float"}),
         Type::String => serde_json::json!({"kind": "String"}),
+        Type::BytesView => serde_json::json!({"kind": "BytesView"}),
         Type::OptionInt => serde_json::json!({"kind": "OptionInt"}),
         Type::ResultInt => serde_json::json!({"kind": "ResultInt"}),
         Type::List(list_id) => {
@@ -253,6 +254,36 @@ fn encode_value_depth(
             }
             Ok(context.string(text)?)
         }
+        Type::BytesView => match json {
+            Value::String(text) => {
+                if text.len() > service_limits.max_bytes {
+                    return Err(JsonSchemaError::Codec(format!(
+                        "BytesView exceeds max_bytes at {path}"
+                    )));
+                }
+                Ok(context.bytes_view(text.as_bytes())?)
+            }
+            Value::Array(arr) => {
+                if arr.len() > service_limits.max_bytes {
+                    return Err(JsonSchemaError::Codec(format!(
+                        "BytesView exceeds max_bytes at {path}"
+                    )));
+                }
+                let mut bytes = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let b = item.as_u64().and_then(|v| u8::try_from(v).ok()).ok_or_else(|| {
+                        JsonSchemaError::Codec(format!(
+                            "expected byte 0..=255 at {path}[{i}]"
+                        ))
+                    })?;
+                    bytes.push(b);
+                }
+                Ok(context.bytes_view(&bytes)?)
+            }
+            _ => Err(JsonSchemaError::Codec(format!(
+                "expected String or byte array for BytesView at {path}"
+            ))),
+        },
         Type::OptionInt => match json {
             Value::Null => Ok(context.option_int(None)?),
             Value::Number(_) => {
@@ -736,6 +767,9 @@ fn decode_value_depth(
                 .ok_or_else(|| JsonSchemaError::Codec("non-finite Float output".into()))
         }
         Type::String => Ok(Value::String(context.as_string(value)?.to_owned())),
+        Type::BytesView => Err(JsonSchemaError::Codec(
+            "BytesView cannot escape as an output".into(),
+        )),
         Type::OptionInt => match context.as_option_int(value)? {
             Some(v) => Ok(Value::Number(Number::from(v))),
             None => Ok(Value::Null),

@@ -404,6 +404,10 @@ fn write_instruction(writer: &mut impl Write, instruction: &Instruction) -> io::
         | Instruction::ListLength { .. }
         | Instruction::ListGet { .. }
         | Instruction::ListAppend { .. }
+        | Instruction::LoadViewU8 { .. }
+        | Instruction::LoadRodataU32 { .. }
+        | Instruction::ViewLen { .. }
+        | Instruction::ScanRodataAc { .. }
         | Instruction::SystemCall { .. } => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "aggregate instructions have no legacy wire encoding",

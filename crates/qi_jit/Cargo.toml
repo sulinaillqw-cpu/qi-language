@@ -10,4 +10,5 @@ description = "Zero-dependency native x86-64 & AArch64 CPU JIT backend with Host
 lyi_bytecode = { path = "../../../lianyi编程语言/crates/lyi_bytecode" }
 lyi_diagnostics = { path = "../../../lianyi编程语言/crates/lyi_diagnostics" }
 lyi_hir = { path = "../../../lianyi编程语言/crates/lyi_hir" }
+lyi_stdlib = { path = "../../../lianyi编程语言/crates/lyi_stdlib" }
 lyi_vm = { path = "../../../lianyi编程语言/crates/lyi_vm" }

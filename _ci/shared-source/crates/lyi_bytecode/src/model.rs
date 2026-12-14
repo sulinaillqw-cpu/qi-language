@@ -8,7 +8,7 @@ use std::fmt;
 use lyi_diagnostics::Span;
 use lyi_hir::{
     schema::{ListTypeId, RawDeclKind, RawListElement, RawType, Schema, SchemaTypeId},
-    SystemOperation, Type,
+    RodataTable, SystemOperation, Type,
 };
 
 /// In-memory bytecode format version accepted by this CPU reference VM
@@ -467,6 +467,8 @@ pub struct BytecodeProgram {
     profile: BytecodeProfile,
     schema: Option<Schema>,
     signatures: Option<Vec<FunctionSignature>>,
+    /// Shared v17: compile-time built read-only constant tables (`.rodata_tbl`).
+    rodata_tables: Vec<RodataTable>,
 }
 
 impl BytecodeProgram {
@@ -484,6 +486,7 @@ impl BytecodeProgram {
             profile: BytecodeProfile::Legacy,
             schema: None,
             signatures: None,
+            rodata_tables: Vec::new(),
         }
     }
 
@@ -504,7 +507,39 @@ impl BytecodeProgram {
             profile,
             schema,
             signatures,
+            rodata_tables: Vec::new(),
         }
+    }
+
+    /// Attaches `.rodata_tbl` immutable constant tables (`.lybc v17`).
+    pub fn with_rodata_tables(mut self, rodata_tables: Vec<RodataTable>) -> Self {
+        self.rodata_tables = rodata_tables;
+        self
+    }
+
+    /// Returns the `.rodata_tbl` immutable constant tables.
+    pub fn rodata_tables(&self) -> &[RodataTable] {
+        &self.rodata_tables
+    }
+
+    /// Returns true if this program requires `.lybc v17` features
+    /// (`.rodata_tbl`, `Type::BytesView`, or v17 opcodes `102..=105`).
+    pub fn requires_v17(&self) -> bool {
+        if !self.rodata_tables.is_empty() {
+            return true;
+        }
+        if let Some(sigs) = &self.signatures {
+            if sigs.iter().any(|sig| {
+                sig.parameter_types.contains(&Type::BytesView)
+                    || sig.local_types.contains(&Type::BytesView)
+                    || sig.return_type == Type::BytesView
+            }) {
+                return true;
+            }
+        }
+        self.functions
+            .iter()
+            .any(|f| f.instructions.iter().any(Instruction::requires_v17))
     }
 
     pub fn typed(
@@ -672,6 +707,10 @@ impl BytecodeProgram {
                     | Instruction::PatternExecNative { .. }
                     | Instruction::JsonQueryNative { .. }
                     | Instruction::NetInspectNative { .. }
+                    | Instruction::LoadViewU8 { .. }
+                    | Instruction::LoadRodataU32 { .. }
+                    | Instruction::ViewLen { .. }
+                    | Instruction::ScanRodataAc { .. }
                     | Instruction::IntLess { .. }
                     | Instruction::IntLessOrEqual { .. }
                     | Instruction::IntGreater { .. }
@@ -921,6 +960,10 @@ fn is_legacy_instruction(instruction: &Instruction) -> bool {
         | Instruction::PatternExecNative { .. }
         | Instruction::JsonQueryNative { .. }
         | Instruction::NetInspectNative { .. }
+        | Instruction::LoadViewU8 { .. }
+        | Instruction::LoadRodataU32 { .. }
+        | Instruction::ViewLen { .. }
+        | Instruction::ScanRodataAc { .. }
         | Instruction::SystemCall { .. } => false,
     }
 }
@@ -1026,6 +1069,24 @@ pub enum Instruction {
     },
     /// Shared v16: strict URL & SSRF egress classifier `net_inspect_native(input, mode) -> String`.
     NetInspectNative {
+        span: Span,
+    },
+    /// Shared v17 (opcode 102): bounds-checked read of unsigned byte (`0..=255`) from `BytesView | String`.
+    LoadViewU8 {
+        span: Span,
+    },
+    /// Shared v17 (opcode 103): bounds-checked read of LE `u32` from `.rodata_tbl[table_id]`.
+    LoadRodataU32 {
+        table_id: u32,
+        span: Span,
+    },
+    /// Shared v17 (opcode 104): byte length of `BytesView | String` (`-> Int`).
+    ViewLen {
+        span: Span,
+    },
+    /// Shared v17 (opcode 105): linear-time Byte-Class DFA scan against `.rodata_tbl[table_id]` (`AcDfaV1`) (`-> Bool`).
+    ScanRodataAc {
+        table_id: u32,
         span: Span,
     },
     ConstFloat {
@@ -1367,6 +1428,15 @@ pub enum Instruction {
 }
 
 impl Instruction {
+    pub const fn requires_v17(&self) -> bool {
+        matches!(
+            self,
+            Self::LoadViewU8 { .. }
+                | Self::LoadRodataU32 { .. }
+                | Self::ViewLen { .. }
+                | Self::ScanRodataAc { .. }
+        )
+    }
     pub const fn requires_v16(&self) -> bool {
         matches!(
             self,
@@ -1463,6 +1533,10 @@ impl Instruction {
             | Self::PatternExecNative { span }
             | Self::JsonQueryNative { span }
             | Self::NetInspectNative { span }
+            | Self::LoadViewU8 { span }
+            | Self::LoadRodataU32 { span, .. }
+            | Self::ViewLen { span }
+            | Self::ScanRodataAc { span, .. }
             | Self::ListNew { span, .. }
             | Self::ListLength { span, .. }
             | Self::ListGet { span, .. }

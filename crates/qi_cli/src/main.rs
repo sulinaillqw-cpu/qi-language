@@ -22,7 +22,7 @@ use lyi_vm::{
     CheckedExecutionLimits, CheckedRuntimeErrorKind, ExecutionLimits, ListPolicy, RuntimeError,
     ValueLimits, Vm,
 };
-use qi_frontend::{analyze_with_dce, DcePolicy, QiSourceFile};
+use qi_frontend::{DcePolicy, QiSourceFile};
 
 mod ai_native;
 mod artifact;
@@ -117,7 +117,7 @@ fn help_text() -> String {
         "    qi playground [--bind ADDR] [--file FILE.qi]  Launch local interactive Qi Web Playground\n",
         "    qi build [FILE.qi] [--out FILE] [--no-dce] [--daemon]  Compile a verified artifact and source identity\n",
         "    qi build --native [FILE.qi] [--out FILE.qiaot] [--c-header FILE.h] [--target host|aarch64-unix] [--json]  Export SHA-256-sealed native AOT machine code\n",
-        "    qi bindgen FILE.qi [--lang c|rust|jin|rust-bridge|jin-bridge|all] [--out-dir DIR] [--prefix NAME] [--json]  Generate zero-glue C99/Rust/Jin POD & typed host bridges\n",
+        "    qi bindgen FILE.qi [--lang c|rust|jin|rust-bridge|jin-bridge|all] [--out-dir DIR] [--prefix NAME] [--stdlib-prefix std/] [--json]  Generate zero-glue C99/Rust/Jin POD & dual-track typed host bridges\n",
         "    qi run-artifact FILE   Decode, verify and execute an artifact\n",
         "    qi run-native FILE.qiaot [--function NAME] [--arg VAL ...] [--max-instructions N] [--timeout-ms N] [--json]  Load & run native AOT artifact with zero compile latency\n",
         "    qi audit FILE.qi [--dataset FILE.jsonl] [--function NAME] [--fuzz-iters N] [--json]  One-command static check + golden replay + adversarial fuzz audit\n",
@@ -231,7 +231,7 @@ fn dispatch(args: &[String]) -> Result<String, CliError> {
         [] => Err(CliError::Usage("a command is required".into())),
         [flag] if flag == "--help" || flag == "-h" => Ok(help_text()),
         [flag] if flag == "--version" || flag == "-V" => Ok(format!(
-            "qi {} (shared lyi VM, latest artifact v{}, reads v10/v11/v12/v13/v14/v15/v{})",
+            "qi {} (shared lyi VM, latest artifact v{}, reads v10/v11/v12/v13/v14/v15/v16/v{})",
             env!("CARGO_PKG_VERSION"),
             lyi_build::LATEST_ARTIFACT_FORMAT_VERSION,
             lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
@@ -552,6 +552,14 @@ fn analyze_loaded_project_with_dce(
     project: LoadedProject,
     dce: DcePolicy,
 ) -> Result<AnalyzedProject, CliError> {
+    analyze_loaded_project_with_dce_and_compat(project, dce, true)
+}
+
+fn analyze_loaded_project_with_dce_and_compat(
+    project: LoadedProject,
+    dce: DcePolicy,
+    emit_rodata_ac: bool,
+) -> Result<AnalyzedProject, CliError> {
     let files: Vec<QiSourceFile> = project
         .sources
         .iter()
@@ -559,11 +567,12 @@ fn analyze_loaded_project_with_dce(
         .collect();
     let ids: Vec<SourceId> = project.sources.iter().map(|item| item.source_id).collect();
 
-    let (program, source_function_count) = analyze_with_dce(&files, &ids, dce).map_err(|diagnostics| {
-        CliError::Diagnostics {
-            rendered: render_diagnostics(&project.map, &diagnostics),
-        }
-    })?;
+    let (program, source_function_count) =
+        qi_frontend::analyze_with_dce_and_compat(&files, &ids, dce, emit_rodata_ac).map_err(
+            |diagnostics| CliError::Diagnostics {
+                rendered: render_diagnostics(&project.map, &diagnostics),
+            },
+        )?;
     Ok(AnalyzedProject {
         program,
         map: project.map,
@@ -575,6 +584,7 @@ fn dispatch_build(args: &[String]) -> Result<String, CliError> {
     let mut file: Option<&Path> = None;
     let mut output: Option<&Path> = None;
     let mut no_dce = false;
+    let mut artifact_version: Option<u16> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -586,6 +596,23 @@ fn dispatch_build(args: &[String]) -> Result<String, CliError> {
                     CliError::Usage("`qi build --out` requires an output path".into())
                 })?;
                 output = Some(Path::new(val));
+                i += 2;
+            }
+            "--artifact-version" => {
+                if artifact_version.is_some() {
+                    return Err(CliError::Usage(
+                        "duplicate `--artifact-version` flag".into(),
+                    ));
+                }
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage("`qi build --artifact-version` requires 16 or 17".into())
+                })?;
+                let parsed = val.parse::<u16>().map_err(|_| {
+                    CliError::Usage(format!(
+                        "invalid `--artifact-version` value `{val}`; expected 16 or 17"
+                    ))
+                })?;
+                artifact_version = Some(parsed);
                 i += 2;
             }
             "--no-dce" => {
@@ -611,7 +638,7 @@ fn dispatch_build(args: &[String]) -> Result<String, CliError> {
             }
         }
     }
-    artifact::build_with_options(file, output, no_dce)
+    artifact::build_with_options(file, output, no_dce, artifact_version)
 }
 
 /// `qi check`: frontend only; no bytecode, no execution.

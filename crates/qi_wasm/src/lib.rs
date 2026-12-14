@@ -679,6 +679,21 @@ fn encode_json_arg(
                 }
             }
         }
+        Type::BytesView => match val {
+            Value::String(s) => ctx.bytes_view(s.as_bytes()).map_err(|e| e.to_string()),
+            Value::Array(arr) => {
+                let mut bytes = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let b = item
+                        .as_u64()
+                        .and_then(|v| u8::try_from(v).ok())
+                        .ok_or_else(|| format!("expected byte 0..=255 at {path}[{i}]"))?;
+                    bytes.push(b);
+                }
+                ctx.bytes_view(&bytes).map_err(|e| e.to_string())
+            }
+            _ => Err(format!("expected String or byte array for BytesView at {path}")),
+        },
         Type::Function(_) => Err(format!("function values cannot be passed via JSON at {path}")),
     }
 }
@@ -828,6 +843,7 @@ fn decode_checked_val(
                 RawDeclKind::Function { .. } => Ok(Value::String("<function>".into())),
             }
         }
+        Type::BytesView => Err("BytesView cannot escape as an output".into()),
         Type::Function(_) => Ok(Value::String("<function>".into())),
     }
 }

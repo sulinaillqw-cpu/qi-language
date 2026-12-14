@@ -106,7 +106,9 @@ fn resolve_namespaces(
             )
         {
             observe_semantic(observe, span)?;
-            if is_reserved_name(short) || is_scalar_type_name(short) {
+            if is_reserved_name(short)
+                || (is_scalar_type_name(short) && !(is_type && qualified && short == "BytesView"))
+            {
                 return Err(semantic(
                     "QI4005",
                     format!("declaration `{short}` collides with a reserved name"),
@@ -554,7 +556,7 @@ impl Resolver<'_> {
             return Ok(());
         } else if is_reserved_name(name)
             || is_scalar_type_name(name)
-            || matches!(name.as_str(), "Option" | "Result")
+            || matches!(name.as_str(), "Option" | "Result" | "view_len" | "load_view_u8")
         {
             return Ok(());
         } else {

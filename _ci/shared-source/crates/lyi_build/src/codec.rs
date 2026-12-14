@@ -2,8 +2,8 @@
 use lyi_bytecode::{
     prepare_application_controlled, prepare_program_controlled, schema::*, BytecodeFunction,
     BytecodeProfile, BytecodeProgram, FunctionId, FunctionSignature, Instruction,
-    PreparationErrorKind, PreparationLimits, SystemOperation, Type, VerifiedProgram,
-    BYTECODE_VERSION,
+    PreparationErrorKind, PreparationLimits, RodataTable, RodataTableKind, SystemOperation, Type,
+    VerifiedProgram, BYTECODE_VERSION,
 };
 use lyi_diagnostics::{SourceId, Span};
 use std::{fmt, fs, io::Write, mem::size_of, path::Path};
@@ -13,8 +13,12 @@ pub const FLOAT_ARTIFACT_FORMAT_VERSION: u16 = 12;
 pub const V13_ARTIFACT_FORMAT_VERSION: u16 = 13;
 pub const V14_ARTIFACT_FORMAT_VERSION: u16 = 14;
 pub const V15_ARTIFACT_FORMAT_VERSION: u16 = 15;
-pub const LATEST_ARTIFACT_FORMAT_VERSION: u16 = 16;
+pub const V16_ARTIFACT_FORMAT_VERSION: u16 = 16;
+pub const V17_ARTIFACT_FORMAT_VERSION: u16 = 17;
+pub const LATEST_ARTIFACT_FORMAT_VERSION: u16 = 17;
 const HEADER: u64 = 128;
+const HEADER_V17: u64 = 152;
+const MAX_RODATA_TABLES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecAbort {
@@ -288,6 +292,7 @@ pub fn decode_artifact(
         14 => decode_version(bytes, options, 14),
         15 => decode_version(bytes, options, 15),
         16 => decode_version(bytes, options, 16),
+        17 => decode_version(bytes, options, 17),
         _ => Err(empty(CodecErrorKind::UnsupportedVersion)),
     }
 }
@@ -379,6 +384,21 @@ pub fn write_v15_artifact(
         path,
         options,
         V15_ARTIFACT_FORMAT_VERSION,
+    )
+}
+/// Explicit v16 pattern/json/net format, preserved after v17.
+pub fn write_v16_artifact(
+    program: &VerifiedProgram,
+    metadata: &ArtifactMetadata,
+    path: &Path,
+    options: &CodecOptions<'_>,
+) -> Result<(), CodecError> {
+    write_artifact_version(
+        program,
+        metadata,
+        path,
+        options,
+        V16_ARTIFACT_FORMAT_VERSION,
     )
 }
 fn write_artifact_version(
@@ -594,6 +614,7 @@ enum Ref {
     Named(u32),
     Function(u32),
     List(u32),
+    BytesView,
 }
 fn read_ref(r: &mut Reader<'_>, m: &mut Meter<'_>) -> Result<Ref, CodecError> {
     Ok(match r.u8(m)? {
@@ -603,6 +624,7 @@ fn read_ref(r: &mut Reader<'_>, m: &mut Meter<'_>) -> Result<Ref, CodecError> {
         3 => Ref::Int,
         8 if m.version >= 12 => Ref::Float,
         9 if m.version >= 13 => Ref::Function(r.u32(m)?),
+        10 if m.version >= 17 => Ref::BytesView,
         4 => Ref::OptionInt,
         5 => Ref::ResultInt,
         6 => Ref::Named(r.u32(m)?),
@@ -670,6 +692,7 @@ fn bound_ref(
         Ref::Float => Type::Float,
         Ref::OptionInt => Type::OptionInt,
         Ref::ResultInt => Type::ResultInt,
+        Ref::BytesView => Type::BytesView,
         Ref::Function(id) => {
             let schema = schema.ok_or_else(|| m.error(CodecErrorKind::InvalidType, at))?;
             m.charge(schema.declaration_count() as u64, at)?;
@@ -854,6 +877,8 @@ impl Names {
             Type::Function(_) => return Err(m.error(CodecErrorKind::InvalidType, 0)),
             Type::Named(id) => Ref::Named(self.named_id(id, m)?),
             Type::List(id) => Ref::List(self.list_id(id, m)?),
+            Type::BytesView if m.version >= 17 => Ref::BytesView,
+            Type::BytesView => return Err(m.error(CodecErrorKind::InvalidType, 0)),
         })
     }
 }
@@ -979,6 +1004,13 @@ impl<'a> Output<'a> {
                 self.u8(7, m)?;
                 self.u32(id, m)
             }
+            Ref::BytesView => {
+                if m.version >= 17 {
+                    self.u8(10, m)
+                } else {
+                    Err(m.error(CodecErrorKind::InvalidType, self.len))
+                }
+            }
         }
     }
 }
@@ -1022,6 +1054,10 @@ fn write_instruction(
         Instruction::PatternExecNative { .. } => 99,
         Instruction::JsonQueryNative { .. } => 100,
         Instruction::NetInspectNative { .. } => 101,
+        Instruction::LoadViewU8 { .. } => 102,
+        Instruction::LoadRodataU32 { .. } => 103,
+        Instruction::ViewLen { .. } => 104,
+        Instruction::ScanRodataAc { .. } => 105,
         Instruction::ListFindKey { .. } => 82,
         Instruction::ListSet { .. } => 78,
         Instruction::ListRemove { .. } => 79,
@@ -1104,6 +1140,9 @@ fn write_instruction(
         Instruction::ListAppend { .. } => 60,
         Instruction::SystemCall { .. } => 61,
     };
+    if instruction.requires_v17() && m.version < 17 {
+        return Err(m.error(CodecErrorKind::InvalidInstruction, out.len));
+    }
     if instruction.requires_v16() && m.version < 16 {
         return Err(m.error(CodecErrorKind::InvalidInstruction, out.len));
     }
@@ -1132,6 +1171,8 @@ fn write_instruction(
         Instruction::LoadParam { index, .. }
         | Instruction::StoreLocal { index, .. }
         | Instruction::LoadLocal { index, .. } => out.len32(*index, m)?,
+        Instruction::LoadRodataU32 { table_id, .. }
+        | Instruction::ScanRodataAc { table_id, .. } => out.u32(*table_id, m)?,
         Instruction::Jump { target, .. } | Instruction::JumpIfFalse { target, .. } => {
             out.len32(*target, m)?
         }
@@ -1238,6 +1279,18 @@ fn validate_encoder(
         BytecodeProfile::Typed | BytecodeProfile::Application
     ) {
         return Err(m.error(CodecErrorKind::UnsupportedProfile, 0));
+    }
+    if !program.rodata_tables().is_empty() && m.version < 17 {
+        return Err(m.error(CodecErrorKind::InvalidMetadata, 0));
+    }
+    if program.rodata_tables().len() > MAX_RODATA_TABLES {
+        return Err(m.error(CodecErrorKind::InvalidMetadata, 0));
+    }
+    for table in program.rodata_tables() {
+        m.charge(1 + (table.data.len() as u64) / 64, 0)?;
+        table
+            .validate()
+            .map_err(|_| m.error(CodecErrorKind::InvalidMetadata, 0))?;
     }
     if metadata.types.len() != names.named.len() {
         return Err(m.error(CodecErrorKind::InvalidMetadata, 0));
@@ -1560,6 +1613,15 @@ fn section_body(
                 }
             }
         }
+        4 => {
+            for table in program.rodata_tables() {
+                record(out, m, |out, m| {
+                    out.u8(table.kind as u8, m)?;
+                    out.len32(table.data.len(), m)?;
+                    out.put(&table.data, m)
+                })?;
+            }
+        }
         _ => unreachable!(),
     }
     Ok(())
@@ -1620,6 +1682,14 @@ pub fn encode_v15_artifact(
     encode_metered_version(program, metadata, options, V15_ARTIFACT_FORMAT_VERSION)
         .map(|(bytes, _)| bytes)
 }
+pub fn encode_v16_artifact(
+    program: &VerifiedProgram,
+    metadata: &ArtifactMetadata,
+    options: &CodecOptions<'_>,
+) -> Result<Vec<u8>, CodecError> {
+    encode_metered_version(program, metadata, options, V16_ARTIFACT_FORMAT_VERSION)
+        .map(|(bytes, _)| bytes)
+}
 fn encode_metered_version(
     program: &VerifiedProgram,
     metadata: &ArtifactMetadata,
@@ -1644,10 +1714,12 @@ fn encode_metered_version(
             .checked_add(function.instructions.len())
             .ok_or_else(|| m.error(CodecErrorKind::ArithmeticOverflow, 0))?;
     }
-    let mut lengths = [0u64; 4];
-    let mut total = HEADER;
+    let section_count: usize = if version >= 17 { 5 } else { 4 };
+    let header_len: u64 = if version >= 17 { HEADER_V17 } else { HEADER };
+    let mut lengths = [0u64; 5];
+    let mut total = header_len;
     let mut text = 0u64;
-    for (section, length) in lengths.iter_mut().enumerate() {
+    for (section, length) in lengths.iter_mut().take(section_count).enumerate() {
         let mut counter = Output::counter(true);
         section_body(
             section,
@@ -1695,10 +1767,10 @@ fn encode_metered_version(
     out.u16(version, &mut m)?;
     out.u16(BYTECODE_VERSION, &mut m)?;
     out.u16(0, &mut m)?;
-    out.u32(HEADER as u32, &mut m)?;
+    out.u32(header_len as u32, &mut m)?;
     out.u64(total as u64, &mut m)?;
     out.u32(program.entry.raw(), &mut m)?;
-    out.u32(4, &mut m)?;
+    out.u32(section_count as u32, &mut m)?;
     let counts = [
         metadata.sources.len(),
         names
@@ -1708,9 +1780,10 @@ fn encode_metered_version(
             .ok_or_else(|| m.error(CodecErrorKind::ArithmeticOverflow, 0))?,
         program.functions.len(),
         instruction_count,
+        program.rodata_tables().len(),
     ];
-    let mut offset = HEADER;
-    for section in 0..4 {
+    let mut offset = header_len;
+    for section in 0..section_count {
         out.u16((section + 1) as u16, &mut m)?;
         out.u16(0, &mut m)?;
         out.len32(counts[section], &mut m)?;
@@ -1718,7 +1791,7 @@ fn encode_metered_version(
         out.u64(lengths[section], &mut m)?;
         offset += lengths[section];
     }
-    for section in 0..4 {
+    for section in 0..section_count {
         section_body(
             section,
             &mut out,
@@ -2048,6 +2121,10 @@ fn read_instruction(
         83..=90 if m.version >= 14 => {}
         91..=95 if m.version >= 15 => {}
         96..=101 if m.version >= 16 => {}
+        102 | 104 if m.version >= 17 => {}
+        103 | 105 if m.version >= 17 => {
+            a = r.u32(m)?;
+        }
         82 if m.version >= 13 => {
             a = r.u32(m)?;
             b = r.u32(m)?;
@@ -2139,6 +2216,10 @@ fn read_instruction(
         99 => Instruction::PatternExecNative { span },
         100 => Instruction::JsonQueryNative { span },
         101 => Instruction::NetInspectNative { span },
+        102 => Instruction::LoadViewU8 { span },
+        103 => Instruction::LoadRodataU32 { table_id: a, span },
+        104 => Instruction::ViewLen { span },
+        105 => Instruction::ScanRodataAc { table_id: a, span },
         82 => Instruction::ListFindKey {
             ty: list.unwrap(),
             field: b as usize,
@@ -2312,6 +2393,48 @@ fn read_instruction(
     })
 }
 
+fn read_rodata_tables(
+    bytes: &[u8],
+    directory: Directory,
+    m: &mut Meter<'_>,
+) -> Result<Vec<RodataTable>, CodecError> {
+    let mut r = Reader::new(bytes, directory.offset as u64);
+    if directory.count > MAX_RODATA_TABLES {
+        return Err(m.error(CodecErrorKind::InvalidMetadata, r.at()));
+    }
+    if directory
+        .count
+        .checked_mul(9)
+        .filter(|n| *n <= bytes.len())
+        .is_none()
+    {
+        return Err(m.error(CodecErrorKind::Truncated, r.at()));
+    }
+    m.reserve::<RodataTable>(directory.count, r.at())?;
+    let mut tables = Vec::with_capacity(directory.count);
+    for _ in 0..directory.count {
+        let mut item = r.record(m)?;
+        let kind_tag = item.u8(m)?;
+        let Some(kind) = RodataTableKind::from_tag(kind_tag) else {
+            return Err(m.error(CodecErrorKind::InvalidTag, item.at() - 1));
+        };
+        let byte_len = item.u32(m)? as usize;
+        if byte_len > lyi_bytecode::MAX_RODATA_TABLE_BYTES || byte_len % 4 != 0 {
+            return Err(m.error(CodecErrorKind::InvalidLength, item.at() - 4));
+        }
+        m.reserve::<u8>(byte_len, item.at())?;
+        let raw = item.take(byte_len, m)?.to_vec();
+        item.finish(m)?;
+        let table = RodataTable { kind, data: raw };
+        table
+            .validate()
+            .map_err(|_| m.error(CodecErrorKind::InvalidMetadata, item.at()))?;
+        tables.push(table);
+    }
+    r.finish(m)?;
+    Ok(tables)
+}
+
 fn decode_version(
     bytes: &[u8],
     options: &CodecOptions<'_>,
@@ -2319,6 +2442,8 @@ fn decode_version(
 ) -> Result<DecodedArtifact, CodecError> {
     let mut m = Meter::new(options, bytes.len())?;
     m.version = version;
+    let section_count: usize = if version >= 17 { 5 } else { 4 };
+    let expected_header: u64 = if version >= 17 { HEADER_V17 } else { HEADER };
     let mut header = Reader::new(bytes, 0);
     if header.take(6, &mut m)? != crate::ARTIFACT_MAGIC {
         return Err(m.error(CodecErrorKind::BadMagic, 0));
@@ -2332,19 +2457,19 @@ fn decode_version(
     if header.u16(&mut m)? != 0 {
         return Err(m.error(CodecErrorKind::InvalidFlags, 10));
     }
-    if header.u32(&mut m)? != HEADER as u32 {
+    if header.u32(&mut m)? != expected_header as u32 {
         return Err(m.error(CodecErrorKind::InvalidDirectory, 12));
     }
     if header.u64(&mut m)? != bytes.len() as u64 {
         return Err(m.error(CodecErrorKind::InvalidLength, 16));
     }
     let entry = FunctionId::new(header.u32(&mut m)?);
-    if header.u32(&mut m)? != 4 {
+    if header.u32(&mut m)? != section_count as u32 {
         return Err(m.error(CodecErrorKind::InvalidDirectory, 28));
     }
-    let mut directories = [Directory::default(); 4];
-    let mut next = HEADER;
-    for (index, directory) in directories.iter_mut().enumerate() {
+    let mut directories = [Directory::default(); 5];
+    let mut next = expected_header;
+    for (index, directory) in directories.iter_mut().take(section_count).enumerate() {
         if header.u16(&mut m)? != (index + 1) as u16 || header.u16(&mut m)? != 0 {
             return Err(m.error(CodecErrorKind::InvalidDirectory, header.at()));
         }
@@ -2368,10 +2493,11 @@ fn decode_version(
                 CodecLimitKind::NamedTypes,
             ),
             2 => (options.limits.max_functions, CodecLimitKind::Functions),
-            _ => (
+            3 => (
                 options.limits.max_instructions,
                 CodecLimitKind::Instructions,
             ),
+            _ => (MAX_RODATA_TABLES, CodecLimitKind::Members),
         };
         m.limit(count as u64, max as u64, kind, header.at())?;
         *directory = Directory {
@@ -2383,7 +2509,7 @@ fn decode_version(
         };
         next = end;
     }
-    if next != bytes.len() as u64 || header.at() != HEADER {
+    if next != bytes.len() as u64 || header.at() != expected_header {
         return Err(m.error(CodecErrorKind::InvalidDirectory, header.at()));
     }
     let section =
@@ -2526,6 +2652,11 @@ fn decode_version(
     {
         return Err(m.error(CodecErrorKind::InvalidDirectory, r.at()));
     }
+    let rodata_tables = if version >= 17 {
+        read_rodata_tables(section(directories[4]), directories[4], &mut m)?
+    } else {
+        Vec::new()
+    };
     let program = BytecodeProgram::with_metadata(
         BYTECODE_VERSION,
         entry,
@@ -2533,7 +2664,8 @@ fn decode_version(
         profile,
         schema,
         Some(signatures),
-    );
+    )
+    .with_rodata_tables(rodata_tables);
     // Every preparation visit observes the same codec budget and cancellation source.
     // Schema validation above remains separately bounded, observed at both boundaries.
     let (prepared, failure) = {

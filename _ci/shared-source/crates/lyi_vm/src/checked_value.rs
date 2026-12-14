@@ -48,6 +48,7 @@ pub enum CheckedValueKind {
     OptionInt,
     ResultInt,
     List,
+    BytesView,
 }
 
 /// Explicit opt-in. Array requests are cumulative; destruction never refunds.
@@ -692,6 +693,7 @@ enum Payload {
         key_index: OnceLock<Box<HashMap<PrimitiveKey, usize>>>,
     },
     String(String),
+    BytesView(Vec<u8>),
     ResultErrInt(FixedResultError),
     Struct {
         ty: SchemaTypeId,
@@ -804,7 +806,7 @@ fn recycle_node_arc(mut arc: Arc<Node>) {
             }
             4u8
         }
-        Payload::ResultErrInt(_) => return,
+        Payload::BytesView(_) | Payload::ResultErrInt(_) => return,
     };
     let _ = TLS_VALUE_POOL.try_with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
@@ -850,7 +852,7 @@ pub(crate) fn type_to_fast_tag(ty: &Type) -> u8 {
         Type::OptionInt => FAST_TY_OPTION_INT,
         Type::ResultInt => FAST_TY_RESULT_INT,
         Type::Unit => FAST_TY_UNIT,
-        Type::Named(_) | Type::List(_) | Type::Function(_) => FAST_TY_COMPLEX,
+        Type::Named(_) | Type::List(_) | Type::Function(_) | Type::BytesView => FAST_TY_COMPLEX,
     }
 }
 
@@ -953,6 +955,7 @@ impl CheckedValue {
                 Payload::Function { .. } => CheckedValueKind::Function,
                 Payload::List { .. } => CheckedValueKind::List,
                 Payload::String(_) => CheckedValueKind::String,
+                Payload::BytesView(_) => CheckedValueKind::BytesView,
                 Payload::ResultErrInt(_) => CheckedValueKind::ResultInt,
                 Payload::Struct { .. } => CheckedValueKind::Struct,
                 Payload::Enum { .. } => CheckedValueKind::Enum,
@@ -2165,6 +2168,26 @@ impl ValueContext {
         )
     }
 
+    /// Shared v17: constructs an immutable read-only `BytesView` value (accepts arbitrary bytes, no UTF-8 check).
+    pub fn bytes_view(&mut self, bytes: &[u8]) -> Result<CheckedValue, ValueError> {
+        self.meter.charge(1)?;
+        let metrics = scalar_metrics(bytes.len());
+        self.meter.check_candidate_metrics(metrics)?;
+        let candidate = self.meter.candidate(Storage {
+            nodes: 1,
+            slots: 0,
+            string_bytes: to_u64(bytes.len())?,
+            references: 0,
+        })?;
+        self.meter.charge(1)?;
+        check_allocation::<u8>(bytes.len())?;
+        self.meter.charge(to_u64(bytes.len())?)?;
+        self.meter.prepare_node()?;
+        let result = make_value(Payload::BytesView(bytes.to_vec()), metrics);
+        self.meter.commit(candidate);
+        Ok(result)
+    }
+
     /// Copies the original UTF-8 bytes. Successful cost: 5 + byte length.
     pub fn string(&mut self, value: &str) -> Result<CheckedValue, ValueError> {
         self.meter.charge(1)?;
@@ -2601,7 +2624,7 @@ impl ValueContext {
                             .is_some_and(|s| s.function_signature(ty).is_ok())
                             && self.meter.check_metrics(cnode.metrics).is_ok()
                     }
-                    Payload::ResultErrInt(_) => false,
+                    Payload::BytesView(_) | Payload::ResultErrInt(_) => false,
                 }
             }
             _ => l.max_logical_nodes >= 1 && l.max_depth >= 1,
@@ -3026,6 +3049,51 @@ impl ValueContext {
         }
     }
 
+    /// Shared v17: borrows raw read-only bytes from either a `BytesView` or a `String`.
+    #[inline(always)]
+    pub fn as_view_bytes<'a>(&mut self, value: &'a CheckedValue) -> Result<&'a [u8], ValueError> {
+        if let ValueRepr::Heap(node) = &value.repr {
+            let bytes = match &node.payload {
+                Payload::BytesView(b) => Some(b.as_slice()),
+                Payload::String(s) => Some(s.as_bytes()),
+                _ => None,
+            };
+            if let Some(bytes) = bytes {
+                let u = &mut self.meter.usage;
+                let l = &self.meter.limits;
+                let n = bytes.len();
+                if let Some(nw) = u.work.checked_add(3) {
+                    if nw <= l.max_work
+                        && n <= l.max_string_bytes
+                        && n <= l.max_logical_string_bytes
+                        && l.max_logical_nodes >= 1
+                        && l.max_depth >= 1
+                    {
+                        u.work = nw;
+                        return Ok(bytes);
+                    }
+                }
+            }
+        }
+        self.meter.charge(1)?;
+        check_input(
+            self.schema.as_ref(),
+            self.list.as_ref(),
+            self.program.as_ref(),
+            &mut self.meter,
+            value,
+        )?;
+        self.meter.charge(1)?;
+        match &value.repr {
+            ValueRepr::Heap(node) => match &node.payload {
+                Payload::BytesView(b) => Ok(b.as_slice()),
+                Payload::String(s) => Ok(s.as_bytes()),
+                _ => Err(wrong_kind(CheckedValueKind::BytesView, value)),
+            },
+            _ => Err(wrong_kind(CheckedValueKind::BytesView, value)),
+        }
+    }
+
     #[inline(always)]
     pub fn as_bool(&mut self, value: &CheckedValue) -> Result<bool, ValueError> {
         if let ValueRepr::Bool(v) = value.repr {
@@ -3182,6 +3250,16 @@ impl ValueContext {
                 }
                 _ => false,
             },
+            (ValueRepr::Heap(node), Type::BytesView) => match &node.payload {
+                Payload::BytesView(bytes) => {
+                    let n = bytes.len();
+                    n <= l.max_string_bytes
+                        && n <= l.max_logical_string_bytes
+                        && l.max_logical_nodes >= 1
+                        && l.max_depth >= 1
+                }
+                _ => false,
+            },
             (ValueRepr::Heap(node), Type::Named(expected)) => match &node.payload {
                 Payload::Struct { ty, .. } | Payload::Enum { ty, .. } => {
                     ty == expected
@@ -3312,6 +3390,7 @@ impl ValueContext {
         let matches = match expected {
             Type::Unit => false,
             Type::String => value.kind() == CheckedValueKind::String,
+            Type::BytesView => value.kind() == CheckedValueKind::BytesView,
             Type::Bool => value.kind() == CheckedValueKind::Bool,
             Type::Int => value.kind() == CheckedValueKind::Int,
             Type::Float => value.kind() == CheckedValueKind::Float,
@@ -3894,7 +3973,7 @@ fn check_input(
                 .declaration(ty)
                 .map_err(|_| ValueError::ForeignSchema)?;
         }
-        Payload::String(_) | Payload::ResultErrInt(_) => {}
+        Payload::String(_) | Payload::BytesView(_) | Payload::ResultErrInt(_) => {}
     }
     meter.check_metrics(node.metrics)
 }

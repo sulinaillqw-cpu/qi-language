@@ -10,9 +10,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lyi_bytecode::{BytecodeFunction, BytecodeProgram, FunctionId, Instruction, Type};
+use lyi_bytecode::{
+    BytecodeFunction, BytecodeProgram, FunctionId, Instruction, RodataTableKind, Type,
+};
 use lyi_diagnostics::Span;
 use lyi_hir::schema::{RawDeclKind, RawType, Schema, SchemaTypeId};
+use lyi_stdlib::{ByteClassAhoCorasick, CompactAcDfa};
 
 use crate::memory::ExecutableBuffer;
 
@@ -30,6 +33,13 @@ pub const FAULT_DEADLINE: u64 = 9;
 pub const FAULT_FLOAT_DIV_ZERO: u64 = 10;
 pub const FAULT_FLOAT_OUT_OF_RANGE: u64 = 11;
 pub const FAULT_HOST_ERROR: u64 = 12;
+/// Read-only `BytesView` / `String` out-of-bounds index or invalid `(ptr, len)` trap (`status = 6`).
+pub const FAULT_VIEW_OOB: u64 = 13;
+
+/// Maximum flattened Byte-Class Compressed AC DFA table size embedded into W^X `.rodata` (2 MiB).
+pub const MAX_JIT_AC_DFA_BYTES: usize = 2 * 1024 * 1024;
+/// Default maximum byte length accepted for a single read-only `BytesView` parameter (4 MiB).
+pub const DEFAULT_MAX_VIEW_BYTES: usize = 4 * 1024 * 1024;
 
 /// Shared C-layout execution context pinned in `rbx` (x86-64) / `x19` (AArch64).
 #[repr(C)]
@@ -94,6 +104,19 @@ pub enum PodJitInputError {
         offset: usize,
         byte: u8,
     },
+    ViewCountMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    InvalidView {
+        index: usize,
+        reason: &'static str,
+    },
+    ViewLengthExceeded {
+        index: usize,
+        len: usize,
+        max_bytes: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +125,9 @@ pub(crate) enum JitPodType {
     Int,
     Float,
     Bool,
+    /// Opaque, read-only, non-escaping 16-byte boundary view `{ ptr: *const u8, len: i64 }`.
+    /// Never exposed as raw integers in `.qi`; strictly validated before dereference.
+    ReadOnlyView,
     Struct {
         size: usize,
         align: usize,
@@ -115,6 +141,7 @@ impl JitPodType {
             Self::Unit => 0,
             Self::Int | Self::Float => 8,
             Self::Bool => 1,
+            Self::ReadOnlyView => 16,
             Self::Struct { size, .. } => *size,
         }
     }
@@ -122,14 +149,14 @@ impl JitPodType {
     pub(crate) fn align(&self) -> usize {
         match self {
             Self::Unit | Self::Bool => 1,
-            Self::Int | Self::Float => 8,
+            Self::Int | Self::Float | Self::ReadOnlyView => 8,
             Self::Struct { align, .. } => *align,
         }
     }
 
     pub(crate) fn has_padding(&self) -> bool {
         match self {
-            Self::Unit | Self::Int | Self::Float | Self::Bool => false,
+            Self::Unit | Self::Int | Self::Float | Self::Bool | Self::ReadOnlyView => false,
             Self::Struct { size, fields, .. } => {
                 let mut cursor = 0usize;
                 for (foff, fty) in fields {
@@ -147,7 +174,7 @@ impl JitPodType {
         match self {
             Self::Struct { fields, .. } => fields
                 .iter()
-                .all(|(_, fty)| !matches!(fty, Self::Struct { .. })),
+                .all(|(_, fty)| !matches!(fty, Self::Struct { .. } | Self::ReadOnlyView)),
             _ => false,
         }
     }
@@ -159,7 +186,7 @@ impl JitPodType {
         bools: &mut Vec<usize>,
     ) {
         match self {
-            Self::Unit | Self::Int => {}
+            Self::Unit | Self::Int | Self::ReadOnlyView => {}
             Self::Float => floats.push(base_offset),
             Self::Bool => bools.push(base_offset),
             Self::Struct { fields, .. } => {
@@ -249,6 +276,17 @@ pub(crate) fn resolve_pod_schema_struct(
     })
 }
 
+pub(crate) fn resolve_pod_or_view_param_type(
+    schema: Option<&Schema>,
+    ty: &Type,
+    depth: usize,
+) -> Option<JitPodType> {
+    if matches!(ty, Type::String | Type::BytesView) {
+        return Some(JitPodType::ReadOnlyView);
+    }
+    resolve_pod_type(schema, ty, depth)
+}
+
 pub(crate) struct PodEntryMeta {
     pub(crate) entry_offset: usize,
     pub(crate) in_bytes: usize,
@@ -257,6 +295,33 @@ pub(crate) struct PodEntryMeta {
     pub(crate) param_count: usize,
     pub(crate) float_offsets: Vec<usize>,
     pub(crate) bool_offsets: Vec<usize>,
+}
+
+/// Maps one parameter in a View+POD function into the packed trampoline frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ViewPodParamSlot {
+    Pod {
+        pod_off: usize,
+        frame_off: usize,
+        size: usize,
+    },
+    View {
+        view_idx: usize,
+        frame_off: usize,
+    },
+}
+
+pub(crate) struct ViewPodEntryMeta {
+    pub(crate) entry_offset: usize,
+    pub(crate) frame_in_bytes: usize,
+    pub(crate) pod_in_bytes: usize,
+    pub(crate) view_count: usize,
+    pub(crate) out_bytes: usize,
+    pub(crate) out_has_padding: bool,
+    pub(crate) param_count: usize,
+    pub(crate) float_offsets: Vec<usize>,
+    pub(crate) bool_offsets: Vec<usize>,
+    pub(crate) param_slots: Vec<ViewPodParamSlot>,
 }
 
 pub(crate) fn map_to_dense<T>(map: HashMap<u32, T>, num_fns: usize) -> Box<[Option<T>]> {
@@ -283,6 +348,8 @@ pub struct CompiledX86Module {
     entries: Box<[Option<usize>]>,
     /// Dense `FunctionId -> PodEntryMeta` for native unboxed Frame/POD entry & checks.
     pod_entries: Box<[Option<PodEntryMeta>]>,
+    /// Dense `FunctionId -> ViewPodEntryMeta` for zero-alloc ReadOnlyView (`BytesView`) + POD + Auto-AC entry.
+    view_pod_entries: Box<[Option<ViewPodEntryMeta>]>,
     /// Exact instruction spans copied out for O(1) fault span lookup without retaining program.
     spans: HashMap<u32, Vec<Span>>,
     /// Dense `FunctionId -> return Type`.
@@ -312,6 +379,21 @@ impl CompiledX86Module {
         self.pod_entries
             .get(id.raw() as usize)
             .is_some_and(Option::is_some)
+    }
+
+    #[inline(always)]
+    pub fn has_view_pod_function(&self, id: FunctionId) -> bool {
+        self.view_pod_entries
+            .get(id.raw() as usize)
+            .is_some_and(Option::is_some)
+    }
+
+    #[inline(always)]
+    pub fn view_pod_expected_counts(&self, id: FunctionId) -> Option<(usize, usize, usize)> {
+        self.view_pod_entries
+            .get(id.raw() as usize)
+            .and_then(Option::as_ref)
+            .map(|m| (m.pod_in_bytes, m.view_count, m.out_bytes))
     }
 
     #[inline(always)]
@@ -407,6 +489,248 @@ impl CompiledX86Module {
         Ok((fault, meta.out_bytes, meta.param_count))
     }
 
+    /// Invokes a W^X JIT View+POD / Auto-AC function with safe Rust read-only byte slices
+    /// (`&[&[u8]]`) and optional POD input bytes — zero heap allocation, zero Arena drift!
+    #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+    #[inline]
+    pub fn invoke_view_pod(
+        &self,
+        id: FunctionId,
+        ctx: &mut JitContext,
+        pod_in_bytes: &[u8],
+        views: &[&[u8]],
+        out_buf: &mut [u8],
+        max_view_bytes: usize,
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        if views.len() == 1 {
+            let single = [(views[0].as_ptr() as u64, views[0].len() as i64)];
+            // SAFETY: `(ptr, len)` came directly from a live Rust `&[u8]` slice.
+            return unsafe {
+                self.invoke_view_pod_raw(id, ctx, pod_in_bytes, &single, out_buf, max_view_bytes)
+            };
+        }
+        if views.is_empty() {
+            return unsafe {
+                self.invoke_view_pod_raw(id, ctx, pod_in_bytes, &[], out_buf, max_view_bytes)
+            };
+        }
+        let mut raw_views_stack = [(0u64, 0i64); 16];
+        if views.len() <= raw_views_stack.len() {
+            for (i, s) in views.iter().enumerate() {
+                raw_views_stack[i] = (s.as_ptr() as u64, s.len() as i64);
+            }
+            // SAFETY: every `(ptr, len)` came directly from a live Rust `&[u8]` slice.
+            unsafe {
+                self.invoke_view_pod_raw(
+                    id,
+                    ctx,
+                    pod_in_bytes,
+                    &raw_views_stack[..views.len()],
+                    out_buf,
+                    max_view_bytes,
+                )
+            }
+        } else {
+            let raw_views: Vec<(u64, i64)> = views
+                .iter()
+                .map(|s| (s.as_ptr() as u64, s.len() as i64))
+                .collect();
+            // SAFETY: every `(ptr, len)` came directly from a live Rust `&[u8]` slice.
+            unsafe {
+                self.invoke_view_pod_raw(
+                    id,
+                    ctx,
+                    pod_in_bytes,
+                    &raw_views,
+                    out_buf,
+                    max_view_bytes,
+                )
+            }
+        }
+    }
+
+    /// Invokes a W^X JIT View+POD / Auto-AC function with raw C-ABI `(ptr, len)` view
+    /// pairs after strictly enforcing `len >= 0`, `len <= max_view_bytes`, and
+    /// `len == 0 || ptr != 0` before any dereference.
+    ///
+    /// # Safety
+    /// For every `(ptr, len)` with `len > 0` that passes validation (`ptr != 0` and
+    /// `len <= max_view_bytes`), `ptr` must be valid for reads of `len` bytes for
+    /// the duration of this call.
+    #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+    #[inline]
+    pub unsafe fn invoke_view_pod_raw(
+        &self,
+        id: FunctionId,
+        ctx: &mut JitContext,
+        pod_in_bytes: &[u8],
+        raw_views: &[(u64, i64)],
+        out_buf: &mut [u8],
+        max_view_bytes: usize,
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        let meta = self.view_pod_entries[id.raw() as usize]
+            .as_ref()
+            .expect("verified View+POD JIT entry");
+        if pod_in_bytes.len() != meta.pod_in_bytes {
+            return Err(PodJitInputError::SizeMismatch {
+                direction: "input",
+                expected: meta.pod_in_bytes,
+                actual: pod_in_bytes.len(),
+            });
+        }
+        if raw_views.len() != meta.view_count {
+            return Err(PodJitInputError::ViewCountMismatch {
+                expected: meta.view_count,
+                actual: raw_views.len(),
+            });
+        }
+        if out_buf.len() < meta.out_bytes {
+            return Err(PodJitInputError::SizeMismatch {
+                direction: "output",
+                expected: meta.out_bytes,
+                actual: out_buf.len(),
+            });
+        }
+        let limit = if max_view_bytes == 0 {
+            DEFAULT_MAX_VIEW_BYTES
+        } else {
+            max_view_bytes
+        };
+        for (idx, &(ptr, len)) in raw_views.iter().enumerate() {
+            if len < 0 {
+                return Err(PodJitInputError::InvalidView {
+                    index: idx,
+                    reason: "negative BytesView length",
+                });
+            }
+            let ulen = len as usize;
+            if ulen > limit {
+                return Err(PodJitInputError::ViewLengthExceeded {
+                    index: idx,
+                    len: ulen,
+                    max_bytes: limit,
+                });
+            }
+            if ulen > 0 && ptr == 0 {
+                return Err(PodJitInputError::InvalidView {
+                    index: idx,
+                    reason: "null BytesView pointer with non-zero length",
+                });
+            }
+        }
+        // Ultra-fast single-view zero-POD path (e.g. `check_prompt_ac50(text: String) -> Bool`):
+        // avoids 512B frame zeroing and param_slots loop completely!
+        if meta.pod_in_bytes == 0 && meta.view_count == 1 && meta.frame_in_bytes == 16 {
+            let mut single_view_frame = [0u8; 16];
+            let (ptr, len) = raw_views[0];
+            single_view_frame[0..8].copy_from_slice(&ptr.to_le_bytes());
+            single_view_frame[8..16].copy_from_slice(&len.to_le_bytes());
+            if meta.out_has_padding && meta.out_bytes > 0 {
+                out_buf[..meta.out_bytes].fill(0);
+            }
+            let entry_ptr = self.buffer.as_ptr().add(meta.entry_offset);
+            let func: extern "C" fn(*mut JitContext, *const u8, *mut u8) -> u64 =
+                std::mem::transmute(entry_ptr);
+            let fault = func(
+                ctx as *mut JitContext,
+                single_view_frame.as_ptr(),
+                out_buf.as_mut_ptr(),
+            );
+            if fault != FAULT_NONE && meta.out_bytes > 0 {
+                out_buf[..meta.out_bytes].fill(0);
+            }
+            return Ok((fault, meta.out_bytes, meta.param_count));
+        }
+
+        let mut small_frame: [u8; 64];
+        let mut med_frame: [u8; 512];
+        let mut heap_frame: Vec<u8>;
+        let frame_slice: &mut [u8] = if meta.frame_in_bytes <= 64 {
+            small_frame = [0u8; 64];
+            &mut small_frame[..meta.frame_in_bytes]
+        } else if meta.frame_in_bytes <= 512 {
+            med_frame = [0u8; 512];
+            &mut med_frame[..meta.frame_in_bytes]
+        } else {
+            heap_frame = vec![0u8; meta.frame_in_bytes];
+            &mut heap_frame[..]
+        };
+        for &slot in &meta.param_slots {
+            match slot {
+                ViewPodParamSlot::Pod {
+                    pod_off,
+                    frame_off,
+                    size,
+                } => {
+                    if size > 0 {
+                        frame_slice[frame_off..frame_off + size]
+                            .copy_from_slice(&pod_in_bytes[pod_off..pod_off + size]);
+                    }
+                }
+                ViewPodParamSlot::View {
+                    view_idx,
+                    frame_off,
+                } => {
+                    let (ptr, len) = raw_views[view_idx];
+                    frame_slice[frame_off..frame_off + 8].copy_from_slice(&ptr.to_le_bytes());
+                    frame_slice[frame_off + 8..frame_off + 16].copy_from_slice(&len.to_le_bytes());
+                }
+            }
+        }
+        for &off in &meta.float_offsets {
+            let bits = u64::from_le_bytes(frame_slice[off..off + 8].try_into().unwrap());
+            if !f64::from_bits(bits).is_finite() {
+                return Err(PodJitInputError::NonFiniteFloat { offset: off });
+            }
+        }
+        for &off in &meta.bool_offsets {
+            let b = frame_slice[off];
+            if b > 1 {
+                return Err(PodJitInputError::InvalidBool {
+                    offset: off,
+                    byte: b,
+                });
+            }
+        }
+        if meta.out_has_padding && meta.out_bytes > 0 {
+            out_buf[..meta.out_bytes].fill(0);
+        }
+        let entry_ptr = self.buffer.as_ptr().add(meta.entry_offset);
+        let func: extern "C" fn(*mut JitContext, *const u8, *mut u8) -> u64 =
+            std::mem::transmute(entry_ptr);
+        let fault = func(ctx as *mut JitContext, frame_slice.as_ptr(), out_buf.as_mut_ptr());
+        if fault != FAULT_NONE && meta.out_bytes > 0 {
+            out_buf[..meta.out_bytes].fill(0);
+        }
+        Ok((fault, meta.out_bytes, meta.param_count))
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", any(windows, unix))))]
+    pub fn invoke_view_pod(
+        &self,
+        _id: FunctionId,
+        _ctx: &mut JitContext,
+        _pod_in_bytes: &[u8],
+        _views: &[&[u8]],
+        _out_buf: &mut [u8],
+        _max_view_bytes: usize,
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        Ok((FAULT_CANCELLED, 0, 0))
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", any(windows, unix))))]
+    pub unsafe fn invoke_view_pod_raw(
+        &self,
+        _id: FunctionId,
+        _ctx: &mut JitContext,
+        _pod_in_bytes: &[u8],
+        _raw_views: &[(u64, i64)],
+        _out_buf: &mut [u8],
+        _max_view_bytes: usize,
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        Ok((FAULT_CANCELLED, 0, 0))
+    }
+
     #[cfg(not(all(target_arch = "x86_64", any(windows, unix))))]
     pub fn invoke(&self, _id: FunctionId, _ctx: &mut JitContext, _args: &[i64]) -> u64 {
         FAULT_CANCELLED
@@ -476,8 +800,32 @@ fn is_jit_instruction(inst: &Instruction) -> bool {
     )
 }
 
-fn is_pod_jit_instruction(inst: &Instruction) -> bool {
+pub(crate) fn is_valid_rodata_u32_table(program: &BytecodeProgram, table_id: u32) -> bool {
+    program
+        .rodata_tables()
+        .get(table_id as usize)
+        .is_some_and(|t| t.kind == RodataTableKind::U32Array && t.data.len() % 4 == 0)
+}
+
+pub(crate) fn is_valid_rodata_ac_table(program: &BytecodeProgram, table_id: u32) -> bool {
+    program.rodata_tables().get(table_id as usize).is_some_and(|t| {
+        t.kind == RodataTableKind::AcDfaV1
+            && t.ac_dfa_header().is_some()
+            && t.ac_dfa_body().is_some()
+    })
+}
+
+fn is_jit_instruction_for_program(program: &BytecodeProgram, inst: &Instruction) -> bool {
     is_jit_instruction(inst)
+        || matches!(
+            inst,
+            Instruction::LoadRodataU32 { table_id, .. }
+                if is_valid_rodata_u32_table(program, *table_id)
+        )
+}
+
+fn is_pod_jit_instruction(program: &BytecodeProgram, inst: &Instruction) -> bool {
+    is_jit_instruction_for_program(program, inst)
         || matches!(
             inst,
             Instruction::ReadField { .. } | Instruction::ConstructStruct { .. }
@@ -576,7 +924,11 @@ pub fn find_pod_eligible_functions(
         if !(params_ok && locals_ok && ret_ok) {
             continue;
         }
-        if !f.instructions.iter().all(is_pod_jit_instruction) {
+        if !f
+            .instructions
+            .iter()
+            .all(|inst| is_pod_jit_instruction(program, inst))
+        {
             continue;
         }
         let mut ops_ok = true;
@@ -645,6 +997,374 @@ pub fn find_pod_eligible_functions(
     pod_eligible
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ViewLoadSource {
+    Param(usize),
+    Local(usize),
+}
+
+pub(crate) enum FusedViewOp<'a> {
+    /// 2-op v17 `.rodata_tbl` Auto-AC fusion: `Load(view) + ScanRodataAc { table_id }`
+    RodataAc {
+        view: ViewLoadSource,
+        table_id: u32,
+        consumed: usize,
+    },
+    /// 6-op v16 Auto-AC fusion: `ConstString(packed) + Load(view) + ConstInt(10|11) + PatternExecNative + ConstString("1") + StringEquals`
+    AutoAc {
+        view: ViewLoadSource,
+        packed: &'a str,
+        ignore_case: bool,
+        consumed: usize,
+    },
+    /// 3-op literal contains: `Load(view) + ConstString(needle) + StringContains`
+    LiteralContains {
+        view: ViewLoadSource,
+        needle: &'a str,
+        consumed: usize,
+    },
+    /// 3-op literal equality: `Load(view) + ConstString(lit) + StringEquals` (either order)
+    LiteralEquals {
+        view: ViewLoadSource,
+        literal: &'a str,
+        consumed: usize,
+    },
+}
+
+fn match_view_load(inst: &Instruction, sig: &lyi_bytecode::FunctionSignature) -> Option<ViewLoadSource> {
+    match inst {
+        Instruction::LoadParam { index, .. }
+            if matches!(
+                sig.parameter_types.get(*index),
+                Some(Type::String | Type::BytesView)
+            ) =>
+        {
+            Some(ViewLoadSource::Param(*index))
+        }
+        Instruction::LoadLocal { index, .. }
+            if matches!(
+                sig.local_types.get(*index),
+                Some(Type::String | Type::BytesView)
+            ) =>
+        {
+            Some(ViewLoadSource::Local(*index))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn compile_compact_ac_dfa(packed: &str, ignore_case: bool) -> Option<CompactAcDfa> {
+    if packed.is_empty() {
+        return None;
+    }
+    let pats: Vec<&str> = packed.split('\x1F').collect();
+    if pats.is_empty() || pats.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let ac = ByteClassAhoCorasick::compile(&pats, ignore_case).ok()?;
+    ac.export_compact_dfa(MAX_JIT_AC_DFA_BYTES)
+}
+
+pub(crate) fn match_fused_view_op<'a>(
+    f: &'a BytecodeFunction,
+    sig: &lyi_bytecode::FunctionSignature,
+    is_bb_start: &[bool],
+    pc: usize,
+) -> Option<FusedViewOp<'a>> {
+    let n = f.instructions.len();
+    // 0. 2-op `.lybc v17` `.rodata_tbl` Auto-AC fusion (`Load(view) + ScanRodataAc { table_id }`)
+    if pc + 1 < n && !is_bb_start[pc + 1] {
+        if let (Some(view), Instruction::ScanRodataAc { table_id, .. }) =
+            (match_view_load(&f.instructions[pc], sig), &f.instructions[pc + 1])
+        {
+            return Some(FusedViewOp::RodataAc {
+                view,
+                table_id: *table_id,
+                consumed: 2,
+            });
+        }
+    }
+    // 1. 6-op v16 Auto-AC (`ConstString(packed) + Load(view) + ConstInt(10|11) + PatternExecNative + ConstString("1") + StringEquals`)
+    if pc + 5 < n
+        && !is_bb_start[pc + 1]
+        && !is_bb_start[pc + 2]
+        && !is_bb_start[pc + 3]
+        && !is_bb_start[pc + 4]
+        && !is_bb_start[pc + 5]
+    {
+        if let (
+            Instruction::ConstString { value: packed, .. },
+            Some(view),
+            Instruction::ConstInt { value: mode, .. },
+            Instruction::PatternExecNative { .. },
+            Instruction::ConstString { value: one, .. },
+            Instruction::StringEquals { .. },
+        ) = (
+            &f.instructions[pc],
+            match_view_load(&f.instructions[pc + 1], sig),
+            &f.instructions[pc + 2],
+            &f.instructions[pc + 3],
+            &f.instructions[pc + 4],
+            &f.instructions[pc + 5],
+        ) {
+            if (*mode == 10 || *mode == 11) && one == "1" {
+                return Some(FusedViewOp::AutoAc {
+                    view,
+                    packed: packed.as_str(),
+                    ignore_case: *mode == 11,
+                    consumed: 6,
+                });
+            }
+        }
+    }
+    // 2. 3-op single literal `contains` (`Load(view) + ConstString(needle) + StringContains`)
+    if pc + 2 < n && !is_bb_start[pc + 1] && !is_bb_start[pc + 2] {
+        if let (
+            Some(view),
+            Instruction::ConstString { value: needle, .. },
+            Instruction::StringContains { .. },
+        ) = (
+            match_view_load(&f.instructions[pc], sig),
+            &f.instructions[pc + 1],
+            &f.instructions[pc + 2],
+        ) {
+            return Some(FusedViewOp::LiteralContains {
+                view,
+                needle: needle.as_str(),
+                consumed: 3,
+            });
+        }
+        // 3. 3-op literal `equals` (either operand order!)
+        if let (
+            Some(view),
+            Instruction::ConstString { value: lit, .. },
+            Instruction::StringEquals { .. },
+        ) = (
+            match_view_load(&f.instructions[pc], sig),
+            &f.instructions[pc + 1],
+            &f.instructions[pc + 2],
+        ) {
+            if lit.len() <= 65_536 {
+                return Some(FusedViewOp::LiteralEquals {
+                    view,
+                    literal: lit.as_str(),
+                    consumed: 3,
+                });
+            }
+        }
+        if let (
+            Instruction::ConstString { value: lit, .. },
+            Some(view),
+            Instruction::StringEquals { .. },
+        ) = (
+            &f.instructions[pc],
+            match_view_load(&f.instructions[pc + 1], sig),
+            &f.instructions[pc + 2],
+        ) {
+            if lit.len() <= 65_536 {
+                return Some(FusedViewOp::LiteralEquals {
+                    view,
+                    literal: lit.as_str(),
+                    consumed: 3,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Computes the set of functions eligible for zero-allocation W^X JIT with
+/// opaque read-only `BytesView`/`String` parameters, mixed `@layout(c)` POD
+/// structs, and compile-time Byte-Class `.rodata` Auto-AC DFAs.
+///
+/// Security invariant: return types are strictly pure POD/scalars (non-escaping!).
+pub fn find_view_pod_eligible_functions(
+    program: &BytecodeProgram,
+    scalar_eligible: &HashSet<u32>,
+    pod_eligible: &HashSet<u32>,
+) -> HashSet<u32> {
+    let mut view_eligible = HashSet::new();
+    let Some(sigs) = program.signatures() else {
+        return view_eligible;
+    };
+    if sigs.len() != program.functions.len() {
+        return view_eligible;
+    }
+    let schema = program.schema();
+    for (idx, (f, sig)) in program.functions.iter().zip(sigs.iter()).enumerate() {
+        let fid = idx as u32;
+        if scalar_eligible.contains(&fid) || pod_eligible.contains(&fid) {
+            continue;
+        }
+        if f.instructions.is_empty() || f.instructions.len() > 8192 {
+            continue;
+        }
+        if sig.parameter_types.len() != f.arity || sig.local_types.len() != f.local_count {
+            continue;
+        }
+        // Must have at least one `Type::String` or `Type::BytesView` read-only view parameter,
+        // and return type MUST NOT escape a view!
+        if !sig
+            .parameter_types
+            .iter()
+            .any(|t| matches!(t, Type::String | Type::BytesView))
+        {
+            continue;
+        }
+        let params_ok = sig
+            .parameter_types
+            .iter()
+            .all(|t| resolve_pod_or_view_param_type(schema, t, 0).is_some());
+        let locals_ok = sig
+            .local_types
+            .iter()
+            .all(|t| resolve_pod_or_view_param_type(schema, t, 0).is_some());
+        let ret_ok = resolve_pod_type(schema, &sig.return_type, 0).is_some();
+        if !(params_ok && locals_ok && ret_ok) {
+            continue;
+        }
+        let (is_bb_start, _) = compute_basic_blocks(f);
+        let mut pc = 0usize;
+        let mut ops_ok = true;
+        while pc < f.instructions.len() {
+            if let Some(fused) = match_fused_view_op(f, sig, &is_bb_start, pc) {
+                match fused {
+                    FusedViewOp::RodataAc {
+                        table_id, consumed, ..
+                    } => {
+                        if !is_valid_rodata_ac_table(program, table_id) {
+                            ops_ok = false;
+                            break;
+                        }
+                        pc += consumed;
+                        continue;
+                    }
+                    FusedViewOp::AutoAc {
+                        packed,
+                        ignore_case,
+                        consumed,
+                        ..
+                    } => {
+                        if compile_compact_ac_dfa(packed, ignore_case).is_none() {
+                            ops_ok = false;
+                            break;
+                        }
+                        pc += consumed;
+                        continue;
+                    }
+                    FusedViewOp::LiteralContains {
+                        needle, consumed, ..
+                    } => {
+                        if !needle.is_empty() && compile_compact_ac_dfa(needle, false).is_none() {
+                            ops_ok = false;
+                            break;
+                        }
+                        pc += consumed;
+                        continue;
+                    }
+                    FusedViewOp::LiteralEquals { consumed, .. } => {
+                        pc += consumed;
+                        continue;
+                    }
+                }
+            }
+            let inst = &f.instructions[pc];
+            match inst {
+                Instruction::StringIsEmpty { .. }
+                | Instruction::StringLength { .. }
+                | Instruction::StringCharAt { .. }
+                | Instruction::ViewLen { .. }
+                | Instruction::LoadViewU8 { .. } => {
+                    pc += 1;
+                }
+                Instruction::LoadRodataU32 { table_id, .. } => {
+                    if !is_valid_rodata_u32_table(program, *table_id) {
+                        ops_ok = false;
+                        break;
+                    }
+                    pc += 1;
+                }
+                Instruction::ScanRodataAc { table_id, .. } => {
+                    if !is_valid_rodata_ac_table(program, *table_id) {
+                        ops_ok = false;
+                        break;
+                    }
+                    pc += 1;
+                }
+                Instruction::ReadField { ty, index, .. } => {
+                    let Some(JitPodType::Struct { fields, .. }) =
+                        schema.and_then(|s| resolve_pod_schema_struct(s, ty, 0))
+                    else {
+                        ops_ok = false;
+                        break;
+                    };
+                    if *index >= fields.len() {
+                        ops_ok = false;
+                        break;
+                    }
+                    pc += 1;
+                }
+                Instruction::ConstructStruct { ty, .. } => {
+                    if schema
+                        .and_then(|s| resolve_pod_schema_struct(s, ty, 0))
+                        .is_none()
+                    {
+                        ops_ok = false;
+                        break;
+                    }
+                    pc += 1;
+                }
+                other if is_jit_instruction(other) => {
+                    pc += 1;
+                }
+                _ => {
+                    ops_ok = false;
+                    break;
+                }
+            }
+        }
+        if !ops_ok {
+            continue;
+        }
+        let Some(arena) = estimate_pod_arena_bytes(program, fid) else {
+            continue;
+        };
+        if arena <= MAX_POD_STACK_ARENA_BYTES {
+            view_eligible.insert(fid);
+        }
+    }
+
+    // Fixed-point prune: every `Call` inside a View+POD function must target a compiled
+    // scalar, POD, or View+POD function inside this same W^X module.
+    loop {
+        let mut removed = Vec::new();
+        for &fid in &view_eligible {
+            if let Some(f) = program.function(FunctionId::new(fid)) {
+                for inst in &f.instructions {
+                    if let Instruction::Call { target, .. } = inst {
+                        let t = target.raw();
+                        if !scalar_eligible.contains(&t)
+                            && !pod_eligible.contains(&t)
+                            && !view_eligible.contains(&t)
+                        {
+                            removed.push(fid);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for fid in removed {
+            view_eligible.remove(&fid);
+        }
+    }
+
+    view_eligible
+}
+
 /// Computes the exact set of functions in `program` that are transitively
 /// JIT-eligible (every instruction and every reachable callee is scalar/JIT-supported).
 pub fn find_eligible_functions(program: &BytecodeProgram) -> HashSet<u32> {
@@ -664,7 +1384,11 @@ pub fn find_eligible_functions(program: &BytecodeProgram) -> HashSet<u32> {
             && sig.parameter_types.iter().all(is_scalar_type)
             && sig.local_types.iter().all(is_scalar_type)
             && is_scalar_type(&sig.return_type);
-        if sig_ok && f.instructions.iter().all(is_jit_instruction) {
+        if sig_ok
+            && f.instructions
+                .iter()
+                .all(|inst| is_jit_instruction_for_program(program, inst))
+        {
             eligible.insert(idx as u32);
         }
     }
@@ -719,7 +1443,11 @@ pub(crate) fn find_standalone_aot_functions(program: &BytecodeProgram) -> HashSe
             && sig.parameter_types.iter().all(is_scalar_type)
             && sig.local_types.iter().all(is_scalar_type)
             && is_scalar_type(&sig.return_type);
-        if sig_ok && f.instructions.iter().all(is_jit_instruction) {
+        if sig_ok
+            && f.instructions
+                .iter()
+                .all(|inst| is_jit_instruction_for_program(program, inst))
+        {
             eligible.insert(idx as u32);
         }
     }
@@ -776,6 +1504,7 @@ pub(crate) fn compute_stack_depths(
             Instruction::ConstInt { .. }
             | Instruction::ConstBool { .. }
             | Instruction::ConstFloat { .. }
+            | Instruction::ConstString { .. }
             | Instruction::LoadParam { .. }
             | Instruction::LoadLocal { .. } => {
                 let next_sp = sp + 1;
@@ -793,7 +1522,12 @@ pub(crate) fn compute_stack_depths(
             Instruction::IntNeg { .. }
             | Instruction::FloatNeg { .. }
             | Instruction::IntToFloat { .. }
-            | Instruction::FloatToInt { .. } => {
+            | Instruction::FloatToInt { .. }
+            | Instruction::StringIsEmpty { .. }
+            | Instruction::StringLength { .. }
+            | Instruction::ViewLen { .. }
+            | Instruction::LoadRodataU32 { .. }
+            | Instruction::ScanRodataAc { .. } => {
                 if sp < 1 {
                     return Err("stack underflow");
                 }
@@ -823,11 +1557,21 @@ pub(crate) fn compute_stack_depths(
             | Instruction::FloatGreater { .. }
             | Instruction::FloatGreaterOrEqual { .. }
             | Instruction::FloatEqual { .. }
-            | Instruction::FloatNotEqual { .. } => {
+            | Instruction::FloatNotEqual { .. }
+            | Instruction::StringCharAt { .. }
+            | Instruction::StringContains { .. }
+            | Instruction::StringEquals { .. }
+            | Instruction::LoadViewU8 { .. } => {
                 if sp < 2 {
                     return Err("stack underflow");
                 }
                 worklist.push((pc + 1, sp - 1));
+            }
+            Instruction::PatternExecNative { .. } => {
+                if sp < 3 {
+                    return Err("stack underflow on PatternExecNative");
+                }
+                worklist.push((pc + 1, sp - 2));
             }
             Instruction::Jump { target, .. } => {
                 worklist.push((*target, sp));
@@ -962,6 +1706,8 @@ const RDI: u8 = 7;
 const R8: u8 = 8;
 #[allow(dead_code)]
 const R9: u8 = 9;
+#[allow(dead_code)]
+const R10: u8 = 10;
 const R11: u8 = 11;
 const R12: u8 = 12;
 const R13: u8 = 13;
@@ -970,13 +1716,156 @@ const R15: u8 = 15;
 
 // x86-64 `jcc rel32` second-byte opcodes (following `0x0F`).
 const CC_O: u8 = 0x80;
+const CC_B: u8 = 0x82;
+const CC_AE: u8 = 0x83;
 const CC_E: u8 = 0x84;
 const CC_NE: u8 = 0x85;
 const CC_A: u8 = 0x87;
+const CC_S: u8 = 0x88;
 const CC_L: u8 = 0x8C;
 const CC_GE: u8 = 0x8D;
 const CC_LE: u8 = 0x8E;
 const CC_G: u8 = 0x8F;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RodataKey {
+    AcDfa { packed: String, ignore_case: bool },
+    AcDfaFast16 { packed: String, ignore_case: bool },
+    ProgramTable(u32),
+    ProgramAcFast16(u32),
+    Literal(Vec<u8>),
+}
+
+/// Converts a standard `AcDfaV1` body (`byte_classes[256] + root_next[256] + trans[...]`)
+/// into a pre-scaled direct byte-offset `u16` table where every state entry encodes
+/// `(next_state << (stride_shift + 1)) | accept_bit0`.
+///
+/// When `trans` fits in `<= 65536` bytes (`num_states << stride_shift <= 32768`), every
+/// non-root DFA step eliminates `shl` and `add` from the critical path, collapsing the
+/// loop-carried dependency chain to a single 4-cycle `[rax + rdx]` L1 load + 3B `test dl, 1`.
+fn build_fast16_ac_rodata(body: &[u8], stride_shift: u8) -> Option<Vec<u8>> {
+    if body.len() < 768 || stride_shift > 8 {
+        return None;
+    }
+    let trans_bytes = body.len() - 768;
+    if trans_bytes == 0 || trans_bytes > 65_536 || (trans_bytes & 1) != 0 {
+        return None;
+    }
+    let shift = u32::from(stride_shift) + 1;
+    let mut out = Vec::with_capacity(body.len());
+    out.extend_from_slice(&body[..256]);
+    for chunk in body[256..].chunks_exact(2) {
+        let e = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let state = usize::from(e & 0x7FFF);
+        let acc = (e >> 15) & 1;
+        let byte_off = state.checked_shl(shift)?;
+        if byte_off >= trans_bytes || byte_off > 0xFFFE {
+            return None;
+        }
+        let encoded = (byte_off as u16) | acc;
+        out.extend_from_slice(&encoded.to_le_bytes());
+    }
+    Some(out)
+}
+
+/// Deduplicated 64-byte-aligned read-only `.rodata` pool appended to the W^X `RX` buffer.
+struct RodataPool {
+    blobs: Vec<Vec<u8>>,
+    index: HashMap<RodataKey, usize>,
+    pending: Vec<(usize, usize)>,
+}
+
+impl RodataPool {
+    fn new() -> Self {
+        Self {
+            blobs: Vec::new(),
+            index: HashMap::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    fn intern_ac_dfa(&mut self, packed: &str, ignore_case: bool, dfa: &CompactAcDfa) -> (usize, bool) {
+        let raw = dfa.to_rodata_bytes();
+        if let Some(fast) = build_fast16_ac_rodata(&raw, dfa.stride_shift) {
+            let key = RodataKey::AcDfaFast16 {
+                packed: packed.to_owned(),
+                ignore_case,
+            };
+            if let Some(&id) = self.index.get(&key) {
+                return (id, true);
+            }
+            let id = self.blobs.len();
+            self.blobs.push(fast);
+            self.index.insert(key, id);
+            return (id, true);
+        }
+        let key = RodataKey::AcDfa {
+            packed: packed.to_owned(),
+            ignore_case,
+        };
+        if let Some(&id) = self.index.get(&key) {
+            return (id, false);
+        }
+        let id = self.blobs.len();
+        self.blobs.push(raw);
+        self.index.insert(key, id);
+        (id, false)
+    }
+
+    fn intern_program_rodata(&mut self, table_id: u32, bytes: &[u8]) -> usize {
+        let key = RodataKey::ProgramTable(table_id);
+        if let Some(&id) = self.index.get(&key) {
+            return id;
+        }
+        let id = self.blobs.len();
+        self.blobs.push(bytes.to_vec());
+        self.index.insert(key, id);
+        id
+    }
+
+    fn intern_program_ac_rodata(
+        &mut self,
+        table_id: u32,
+        body: &[u8],
+        stride_shift: u8,
+    ) -> (usize, bool) {
+        if let Some(fast) = build_fast16_ac_rodata(body, stride_shift) {
+            let key = RodataKey::ProgramAcFast16(table_id);
+            if let Some(&id) = self.index.get(&key) {
+                return (id, true);
+            }
+            let id = self.blobs.len();
+            self.blobs.push(fast);
+            self.index.insert(key, id);
+            return (id, true);
+        }
+        (self.intern_program_rodata(table_id, body), false)
+    }
+
+    fn intern_literal(&mut self, bytes: &[u8]) -> usize {
+        let key = RodataKey::Literal(bytes.to_vec());
+        if let Some(&id) = self.index.get(&key) {
+            return id;
+        }
+        let id = self.blobs.len();
+        self.blobs.push(bytes.to_vec());
+        self.index.insert(key, id);
+        id
+    }
+
+    fn emit_and_patch(&self, asm: &mut Asm) -> Result<(), &'static str> {
+        let mut offsets = Vec::with_capacity(self.blobs.len());
+        for blob in &self.blobs {
+            asm.align64();
+            offsets.push(asm.pos());
+            asm.emit_slice(blob);
+        }
+        for &(patch_pos, blob_id) in &self.pending {
+            asm.patch_rel32(patch_pos, offsets[blob_id])?;
+        }
+        Ok(())
+    }
+}
 
 struct Asm {
     code: Vec<u8>,
@@ -1365,6 +2254,7 @@ struct ColdInterrupt {
     fault_pc: usize,
     fault_fn: u32,
     bb_rewind: i32,
+    save_loop_regs: bool,
 }
 
 fn slot_disp(num_locals: usize, stack_slot: usize) -> i32 {
@@ -1401,6 +2291,7 @@ pub(crate) fn emit_x86_64_bytes_for_set(
     let sigs = program.signatures().ok_or("missing function signatures")?;
 
     let mut asm = Asm::new();
+    let mut rodata = RodataPool::new();
     let mut fn_body_offsets: HashMap<u32, usize> = HashMap::new();
     let mut pending_calls: Vec<(usize, u32)> = Vec::new();
     let mut spans: HashMap<u32, Vec<Span>> = HashMap::new();
@@ -1421,7 +2312,15 @@ pub(crate) fn emit_x86_64_bytes_for_set(
         return_types.insert(fid, sig.return_type.clone());
         param_types.insert(fid, sig.parameter_types.clone());
 
-        compile_function(program, eligible, fid, f, &mut asm, &mut pending_calls)?;
+        compile_function(
+            program,
+            eligible,
+            fid,
+            f,
+            &mut asm,
+            &mut pending_calls,
+            Some(&mut rodata),
+        )?;
     }
 
     // 2. Emit outer C-ABI entry trampolines for every eligible function.
@@ -1445,22 +2344,29 @@ pub(crate) fn emit_x86_64_bytes_for_set(
         asm.patch_rel32(patch_pos, target_offset)?;
     }
 
+    // 4. Emit any 64B-aligned `.rodata_tbl` blobs (e.g. `LoadRodataU32` tables in AOT/scalar code).
+    rodata.emit_and_patch(&mut asm)?;
+
     Ok(Some((asm.code, entries, spans, return_types, param_types)))
 }
 
-/// Compiles all JIT-eligible scalar and `@repr(c)` POD functions in `program`
-/// into a single cache-line-aligned W^X executable buffer. Returns `Ok(None)` if
-/// no functions are JIT-eligible.
+/// Compiles all JIT-eligible scalar, `@repr(c)` POD, and read-only `BytesView` + Auto-AC
+/// functions in `program` into a single cache-line-aligned W^X executable buffer (with
+/// 64-byte-aligned read-only `.rodata` DFA tables appended to the same `RX` region).
+/// Returns `Ok(None)` if no functions are JIT-eligible.
 pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Module>, &'static str> {
     let scalar_eligible = find_eligible_functions(program);
     let pod_eligible = find_pod_eligible_functions(program, &scalar_eligible);
-    if scalar_eligible.is_empty() && pod_eligible.is_empty() {
+    let view_pod_eligible =
+        find_view_pod_eligible_functions(program, &scalar_eligible, &pod_eligible);
+    if scalar_eligible.is_empty() && pod_eligible.is_empty() && view_pod_eligible.is_empty() {
         return Ok(None);
     }
     let sigs = program.signatures().ok_or("missing function signatures")?;
     let schema = program.schema();
 
     let mut asm = Asm::new();
+    let mut rodata = RodataPool::new();
     let mut fn_body_offsets: HashMap<u32, usize> = HashMap::new();
     let mut pending_calls: Vec<(usize, u32)> = Vec::new();
     let mut spans: HashMap<u32, Vec<Span>> = HashMap::new();
@@ -1470,21 +2376,32 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
 
     let mut all_eligible: HashSet<u32> = scalar_eligible.clone();
     all_eligible.extend(pod_eligible.iter().copied());
+    all_eligible.extend(view_pod_eligible.iter().copied());
 
-    // 1. Emit internal JIT bodies for every scalar or POD eligible function (64-byte aligned!).
+    // 1. Emit internal JIT bodies for every scalar, POD, or View+POD eligible function (64-byte aligned!).
     for (idx, f) in program.functions.iter().enumerate() {
         let fid = idx as u32;
         let is_scalar = scalar_eligible.contains(&fid);
         let is_pod = pod_eligible.contains(&fid);
-        if !is_scalar && !is_pod {
+        let is_view_pod = view_pod_eligible.contains(&fid);
+        if !is_scalar && !is_pod && !is_view_pod {
             continue;
         }
         let sig = &sigs[idx];
         let snapshot_pos = asm.pos();
         let snapshot_calls = pending_calls.len();
+        let snapshot_rodata_pending = rodata.pending.len();
         asm.align64();
         let fn_start = asm.pos();
-        match compile_function(program, &all_eligible, fid, f, &mut asm, &mut pending_calls) {
+        match compile_function(
+            program,
+            &all_eligible,
+            fid,
+            f,
+            &mut asm,
+            &mut pending_calls,
+            Some(&mut rodata),
+        ) {
             Ok(()) => {
                 fn_body_offsets.insert(fid, fn_start);
                 spans.insert(fid, f.instructions.iter().map(Instruction::span).collect());
@@ -1496,9 +2413,10 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
                 if is_scalar {
                     return Err(err);
                 }
-                // Roll back POD-only function that exceeded stack arena budget cleanly.
+                // Roll back POD / View+POD function cleanly.
                 asm.code.truncate(snapshot_pos);
                 pending_calls.truncate(snapshot_calls);
+                rodata.pending.truncate(snapshot_rodata_pending);
             }
         }
     }
@@ -1575,6 +2493,85 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
         );
     }
 
+    // 3b. Emit outer C-ABI View+POD trampolines for read-only `BytesView` + POD + Auto-AC functions.
+    let mut view_pod_entries: HashMap<u32, ViewPodEntryMeta> = HashMap::new();
+    for (idx, _f) in program.functions.iter().enumerate() {
+        let fid = idx as u32;
+        if !view_pod_eligible.contains(&fid) || !compiled_bodies.contains(&fid) {
+            continue;
+        }
+        let sig = &sigs[idx];
+        let mut param_layouts: Vec<(usize, JitPodType)> = Vec::with_capacity(sig.parameter_types.len());
+        let mut param_slots: Vec<ViewPodParamSlot> = Vec::with_capacity(sig.parameter_types.len());
+        let mut frame_off = 0usize;
+        let mut frame_align = 1usize;
+        let mut pod_off = 0usize;
+        let mut pod_align = 1usize;
+        let mut view_idx = 0usize;
+        let mut float_offsets = Vec::new();
+        let mut bool_offsets = Vec::new();
+        let mut ok = true;
+        for pt in &sig.parameter_types {
+            let Some(pl) = resolve_pod_or_view_param_type(schema, pt, 0) else {
+                ok = false;
+                break;
+            };
+            let pa = pl.align();
+            frame_align = frame_align.max(pa);
+            frame_off = align_up(frame_off, pa);
+            let psize = pl.size();
+            if matches!(pl, JitPodType::ReadOnlyView) {
+                param_slots.push(ViewPodParamSlot::View {
+                    view_idx,
+                    frame_off,
+                });
+                view_idx += 1;
+            } else {
+                pod_align = pod_align.max(pa);
+                pod_off = align_up(pod_off, pa);
+                pl.collect_checks(frame_off, &mut float_offsets, &mut bool_offsets);
+                param_slots.push(ViewPodParamSlot::Pod {
+                    pod_off,
+                    frame_off,
+                    size: psize,
+                });
+                pod_off += psize;
+            }
+            param_layouts.push((frame_off, pl));
+            frame_off += psize;
+        }
+        let frame_in_bytes = align_up(frame_off, frame_align);
+        let pod_in_bytes = align_up(pod_off, pod_align);
+        let Some(ret_layout) = resolve_pod_type(schema, &sig.return_type, 0) else {
+            continue;
+        };
+        if !ok {
+            continue;
+        }
+        let out_bytes = ret_layout.size();
+        let out_has_padding = ret_layout.has_padding();
+        let param_count = sig.parameter_types.len();
+
+        asm.align64();
+        let entry_offset = asm.pos();
+        emit_pod_trampoline(&mut asm, &param_layouts, &ret_layout, fid, &mut pending_calls)?;
+        view_pod_entries.insert(
+            fid,
+            ViewPodEntryMeta {
+                entry_offset,
+                frame_in_bytes,
+                pod_in_bytes,
+                view_count: view_idx,
+                out_bytes,
+                out_has_padding,
+                param_count,
+                float_offsets,
+                bool_offsets,
+                param_slots,
+            },
+        );
+    }
+
     // 4. Link all direct `call rel32` sites inside the contiguous buffer.
     for (patch_pos, target_fid) in pending_calls {
         let target_offset = *fn_body_offsets
@@ -1583,12 +2580,16 @@ pub fn compile_program(program: &BytecodeProgram) -> Result<Option<CompiledX86Mo
         asm.patch_rel32(patch_pos, target_offset)?;
     }
 
+    // 5. Emit 64-byte-aligned read-only `.rodata` Byte-Class AC DFAs & literals and patch RIP-rel offsets!
+    rodata.emit_and_patch(&mut asm)?;
+
     let num_fns = program.functions.len();
     let buffer = ExecutableBuffer::from_code(&asm.code)?;
     Ok(Some(CompiledX86Module {
         buffer,
         entries: map_to_dense(entries, num_fns),
         pod_entries: map_to_dense(pod_entries, num_fns),
+        view_pod_entries: map_to_dense(view_pod_entries, num_fns),
         spans,
         return_types: map_to_dense(return_types, num_fns),
         param_types: map_to_dense(param_types, num_fns),
@@ -1656,7 +2657,9 @@ fn emit_pod_trampoline(
             JitPodType::Unit => asm.mov_ri64(RAX, 0),
             JitPodType::Int | JitPodType::Float => asm.load_mem64(RAX, R11, *off as i32),
             JitPodType::Bool => asm.load_mem8_zx(RAX, R11, *off as i32),
-            JitPodType::Struct { .. } => asm.lea_mem(RAX, R11, *off as i32),
+            JitPodType::Struct { .. } | JitPodType::ReadOnlyView => {
+                asm.lea_mem(RAX, R11, *off as i32)
+            }
         }
         asm.push_r(RAX);
     }
@@ -1687,6 +2690,9 @@ fn emit_pod_trampoline(
                 let after_copy = asm.pos();
                 asm.patch_rel32(skip_copy, after_copy)?;
             }
+        }
+        JitPodType::ReadOnlyView => {
+            return Err("read-only BytesView cannot escape as return value");
         }
     }
 
@@ -1816,6 +2822,373 @@ fn emit_trampoline(
     Ok(())
 }
 
+fn emit_load_view_desc(asm: &mut Asm, view: ViewLoadSource, dst: u8) {
+    match view {
+        ViewLoadSource::Param(index) => asm.load_rbp(dst, param_disp(index)),
+        ViewLoadSource::Local(index) => asm.load_rbp(dst, local_disp(index)),
+    }
+}
+
+/// Emits a zero-allocation, L1-cache-resident Byte-Class Compressed Auto-AC DFA scan loop
+/// over the 16-byte read-only view descriptor in `R11` (`[+0] ptr`, `[+8] len`).
+///
+/// Writes `0` or `1` into `RAX`. Enforces hardware null/negative guards (`FAULT_VIEW_OOB`),
+/// cooperative instruction fuel (`r13`/`r14`), and cooperative cancellation (`r12`).
+#[allow(clippy::too_many_arguments)]
+fn emit_ac_dfa_scan(
+    asm: &mut Asm,
+    rodata: &mut RodataPool,
+    blob_id: usize,
+    stride_shift: u8,
+    fast16_byte_offset: bool,
+    fid: u32,
+    pc: usize,
+    current_bb_start: usize,
+    rewind_on_fault: i32,
+    cold_traps: &mut Vec<ColdTrap>,
+    cold_interrupts: &mut Vec<ColdInterrupt>,
+) -> Result<(), &'static str> {
+    // Load `rsi = ptr`, `rcx = len`
+    asm.load_mem64(RSI, R11, 0);
+    asm.load_mem64(RCX, R11, 8);
+
+    // Hardware defense-in-depth guards:
+    //   len < 0 -> FAULT_VIEW_OOB
+    //   len == 0 -> not found (0)
+    //   ptr == 0 (when len > 0) -> FAULT_VIEW_OOB
+    asm.emit_slice(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    let neg_len = asm.jcc_placeholder(CC_S);
+    cold_traps.push(ColdTrap {
+        patch_pos: neg_len,
+        fault_code: FAULT_VIEW_OOB,
+        fault_pc: pc,
+        fault_fn: fid,
+        op_kind: 0,
+        bb_rewind: Some(rewind_on_fault),
+        is_limit_trap: false,
+        bb_start_pc: current_bb_start,
+    });
+    let zero_len = asm.jcc_placeholder(CC_E);
+    asm.emit_slice(&[0x48, 0x85, 0xF6]); // test rsi, rsi
+    let null_ptr = asm.jcc_placeholder(CC_E);
+    cold_traps.push(ColdTrap {
+        patch_pos: null_ptr,
+        fault_code: FAULT_VIEW_OOB,
+        fault_pc: pc,
+        fault_fn: fid,
+        op_kind: 0,
+        bb_rewind: Some(rewind_on_fault),
+        is_limit_trap: false,
+        bb_start_pc: current_bb_start,
+    });
+
+    // Load `.rodata` Byte-Class DFA base pointers via RIP-relative `lea`:
+    //   r8  = &byte_classes[0] (256 B)
+    //   r10 = &root_next[0]    (512 B, u16 with bit-15 accept)
+    //   r9  = &trans[0]        (num_states << stride_shift u16 entries with bit-15 accept)
+    let ro_patch = asm.lea_rip_placeholder(R8);
+    rodata.pending.push((ro_patch, blob_id));
+    asm.emit_slice(&[0x4D, 0x8D, 0x90, 0x00, 0x01, 0x00, 0x00]); // lea r10, [r8 + 256]
+    asm.emit_slice(&[0x4D, 0x8D, 0x88, 0x00, 0x03, 0x00, 0x00]); // lea r9,  [r8 + 768]
+
+    asm.emit_slice(&[0x31, 0xFF]); // xor edi, edi  (idx = 0)
+    asm.emit_slice(&[0x31, 0xD2]); // xor edx, edx  (state = 0)
+
+    // Outer 256-byte cooperative chunk loop (128B inputs execute in 1 single chunk!)
+    let chunk_loop = asm.pos();
+    asm.emit_slice(&[0x48, 0x39, 0xCF]); // cmp rdi, rcx
+    let done_eof = asm.jcc_placeholder(CC_AE);
+
+    // r11 = min(rdi + 256, rcx)
+    asm.emit_slice(&[0x4C, 0x8D, 0x9F, 0x00, 0x01, 0x00, 0x00]); // lea r11, [rdi + 256]
+    asm.emit_slice(&[0x49, 0x39, 0xCB]); // cmp r11, rcx
+    asm.emit_slice(&[0x4C, 0x0F, 0x47, 0xD9]); // cmova r11, rcx
+
+    // Cooperative instruction fuel (+8 per <=256B chunk) & cancel stride check
+    asm.emit_slice(&[0x49, 0x83, 0xC5, 0x08]); // add r13, 8
+    asm.emit_slice(&[0x4D, 0x39, 0xF5]); // cmp r13, r14
+    let fuel_trap = asm.jcc_placeholder(CC_A);
+    cold_traps.push(ColdTrap {
+        patch_pos: fuel_trap,
+        fault_code: FAULT_LIMIT_INSTRUCTIONS,
+        fault_pc: pc,
+        fault_fn: fid,
+        op_kind: 0,
+        bb_rewind: None,
+        is_limit_trap: false,
+        bb_start_pc: current_bb_start,
+    });
+    asm.emit_slice(&[0x49, 0xFF, 0xCC]); // dec r12
+    let int_patch = asm.jcc_placeholder(CC_E);
+    let int_resume = asm.pos();
+    cold_interrupts.push(ColdInterrupt {
+        patch_pos: int_patch,
+        resume_pos: int_resume,
+        fault_pc: pc,
+        fault_fn: fid,
+        bb_rewind: 0,
+        save_loop_regs: true,
+    });
+
+    // Dispatch to `non_root` if `edx != 0`
+    asm.emit_slice(&[0x85, 0xD2]); // test edx, edx
+    let to_non_root = asm.jcc_placeholder(CC_NE);
+
+    // Hot inner loop 1a: 4x unrolled root-state fast skip (512B L1 `root_next` LUT!)
+    let root_fast4 = asm.pos();
+    asm.emit_slice(&[0x48, 0x8D, 0x47, 0x04]); // lea rax, [rdi + 4]
+    asm.emit_slice(&[0x4C, 0x39, 0xD8]); // cmp rax, r11
+    let to_root_scalar = asm.jcc_placeholder(CC_A);
+    // byte 0
+    asm.emit_slice(&[0x0F, 0xB6, 0x04, 0x3E]); // movzx eax, [rsi + rdi]
+    asm.emit_slice(&[0x41, 0x0F, 0xB7, 0x14, 0x42]); // movzx edx, word [r10 + rax*2]
+    asm.emit_slice(&[0x85, 0xD2]); // test edx, edx
+    let hit_b0 = asm.jcc_placeholder(CC_NE);
+    // byte 1
+    asm.emit_slice(&[0x0F, 0xB6, 0x44, 0x3E, 0x01]); // movzx eax, [rsi + rdi + 1]
+    asm.emit_slice(&[0x41, 0x0F, 0xB7, 0x14, 0x42]); // movzx edx, word [r10 + rax*2]
+    asm.emit_slice(&[0x85, 0xD2]); // test edx, edx
+    let hit_b1 = asm.jcc_placeholder(CC_NE);
+    // byte 2
+    asm.emit_slice(&[0x0F, 0xB6, 0x44, 0x3E, 0x02]); // movzx eax, [rsi + rdi + 2]
+    asm.emit_slice(&[0x41, 0x0F, 0xB7, 0x14, 0x42]); // movzx edx, word [r10 + rax*2]
+    asm.emit_slice(&[0x85, 0xD2]); // test edx, edx
+    let hit_b2 = asm.jcc_placeholder(CC_NE);
+    // byte 3
+    asm.emit_slice(&[0x0F, 0xB6, 0x44, 0x3E, 0x03]); // movzx eax, [rsi + rdi + 3]
+    asm.emit_slice(&[0x41, 0x0F, 0xB7, 0x14, 0x42]); // movzx edx, word [r10 + rax*2]
+    asm.emit_slice(&[0x48, 0x83, 0xC7, 0x04]); // add rdi, 4
+    asm.emit_slice(&[0x85, 0xD2]); // test edx, edx
+    let root4_again = asm.jcc_placeholder(CC_E);
+    asm.patch_rel32(root4_again, root_fast4)?;
+    let hit_b3 = asm.jmp_placeholder();
+
+    // Hot inner loop 1b: scalar tail (0..3 remaining bytes in chunk)
+    let root_scalar = asm.pos();
+    asm.patch_rel32(to_root_scalar, root_scalar)?;
+    asm.emit_slice(&[0x4C, 0x39, 0xDF]); // cmp rdi, r11
+    let root_scalar_done = asm.jcc_placeholder(CC_AE);
+    asm.patch_rel32(root_scalar_done, chunk_loop)?;
+    asm.emit_slice(&[0x0F, 0xB6, 0x04, 0x3E]); // movzx eax, byte ptr [rsi + rdi]
+    asm.emit_slice(&[0x48, 0xFF, 0xC7]); // inc rdi
+    asm.emit_slice(&[0x41, 0x0F, 0xB7, 0x14, 0x42]); // movzx edx, word ptr [r10 + rax*2]
+    asm.emit_slice(&[0x85, 0xD2]); // test edx, edx
+    let left_root = asm.jcc_placeholder(CC_NE);
+    let root_scalar_more = asm.jmp_placeholder();
+    asm.patch_rel32(root_scalar_more, root_scalar)?;
+
+    // Unrolled root-leave index fixups
+    let fix_b0 = asm.pos();
+    asm.patch_rel32(hit_b0, fix_b0)?;
+    asm.emit_slice(&[0x48, 0xFF, 0xC7]); // inc rdi
+    let fix_b0_j = asm.jmp_placeholder();
+
+    let fix_b1 = asm.pos();
+    asm.patch_rel32(hit_b1, fix_b1)?;
+    asm.emit_slice(&[0x48, 0x83, 0xC7, 0x02]); // add rdi, 2
+    let fix_b1_j = asm.jmp_placeholder();
+
+    let fix_b2 = asm.pos();
+    asm.patch_rel32(hit_b2, fix_b2)?;
+    asm.emit_slice(&[0x48, 0x83, 0xC7, 0x03]); // add rdi, 3
+
+    // Left root state: test inline accept bit (`0x01` in fast16 direct-offset mode, `0x8000` otherwise)!
+    let check_root_accept = asm.pos();
+    asm.patch_rel32(left_root, check_root_accept)?;
+    asm.patch_rel32(hit_b3, check_root_accept)?;
+    asm.patch_rel32(fix_b0_j, check_root_accept)?;
+    asm.patch_rel32(fix_b1_j, check_root_accept)?;
+    if fast16_byte_offset {
+        asm.emit_slice(&[0xF6, 0xC2, 0x01]); // test dl, 1
+    } else {
+        asm.emit_slice(&[0xF7, 0xC2, 0x00, 0x80, 0x00, 0x00]); // test edx, 0x8000
+    }
+    let matched_root = asm.jcc_placeholder(CC_NE);
+    asm.emit_slice(&[0x4C, 0x39, 0xDF]); // cmp rdi, r11
+    let left_root_chunk = asm.jcc_placeholder(CC_AE);
+    asm.patch_rel32(left_root_chunk, chunk_loop)?;
+
+    // Hot inner loop 2: state != 0
+    let non_root = asm.pos();
+    asm.patch_rel32(to_non_root, non_root)?;
+    asm.emit_slice(&[0x0F, 0xB6, 0x04, 0x3E]); // movzx eax, byte ptr [rsi + rdi]
+    asm.emit_slice(&[0x48, 0xFF, 0xC7]); // inc rdi
+    asm.emit_slice(&[0x41, 0x0F, 0xB6, 0x04, 0x00]); // movzx eax, byte ptr [r8 + rax]
+    if fast16_byte_offset {
+        // Pre-scaled direct byte-offset table: `rax = &trans[0][cls]` executes out-of-order
+        // independently of `rdx`, leaving only ONE 4-cycle L1 load on the `rdx` critical path!
+        asm.emit_slice(&[0x49, 0x8D, 0x04, 0x41]); // lea rax, [r9 + rax*2]
+        asm.emit_slice(&[0x0F, 0xB7, 0x14, 0x10]); // movzx edx, word ptr [rax + rdx]
+        asm.emit_slice(&[0xF6, 0xC2, 0x01]); // test dl, 1
+    } else {
+        if stride_shift > 0 {
+            asm.emit_slice(&[0xC1, 0xE2, stride_shift]); // shl edx, stride_shift
+        }
+        asm.emit_slice(&[0x01, 0xD0]); // add eax, edx
+        asm.emit_slice(&[0x41, 0x0F, 0xB7, 0x14, 0x41]); // movzx edx, word ptr [r9 + rax*2]
+        asm.emit_slice(&[0xF7, 0xC2, 0x00, 0x80, 0x00, 0x00]); // test edx, 0x8000
+    }
+    let matched_non_root = asm.jcc_placeholder(CC_NE);
+    asm.emit_slice(&[0x4C, 0x39, 0xDF]); // cmp rdi, r11
+    let nr_next_chunk = asm.jcc_placeholder(CC_AE);
+    asm.patch_rel32(nr_next_chunk, chunk_loop)?;
+    asm.emit_slice(&[0x85, 0xD2]); // test edx, edx
+    let nr_back_root = asm.jcc_placeholder(CC_E);
+    asm.patch_rel32(nr_back_root, root_fast4)?;
+    let nr_loop = asm.jmp_placeholder();
+    asm.patch_rel32(nr_loop, non_root)?;
+
+    let not_found = asm.pos();
+    asm.patch_rel32(zero_len, not_found)?;
+    asm.patch_rel32(done_eof, not_found)?;
+    asm.mov_ri64(RAX, 0);
+    let done_jmp = asm.jmp_placeholder();
+
+    let matched = asm.pos();
+    asm.patch_rel32(matched_root, matched)?;
+    asm.patch_rel32(matched_non_root, matched)?;
+    asm.mov_ri64(RAX, 1);
+
+    let done = asm.pos();
+    asm.patch_rel32(done_jmp, done)?;
+    Ok(())
+}
+
+/// Emits a `.lybc v17` precompiled `.rodata_tbl` `AcDfaV1` scan over the view descriptor in `R11`.
+#[allow(clippy::too_many_arguments)]
+fn emit_rodata_ac_scan(
+    program: &BytecodeProgram,
+    table_id: u32,
+    asm: &mut Asm,
+    ro: &mut RodataPool,
+    fid: u32,
+    pc: usize,
+    current_bb_start: usize,
+    rewind_on_fault: i32,
+    cold_traps: &mut Vec<ColdTrap>,
+    cold_interrupts: &mut Vec<ColdInterrupt>,
+) -> Result<(), &'static str> {
+    let table = program
+        .rodata_tables()
+        .get(table_id as usize)
+        .ok_or("missing .rodata_tbl AC table")?;
+    let (_num_states, stride_shift, root_accept) = table
+        .ac_dfa_header()
+        .ok_or("invalid .rodata_tbl AcDfaV1 header")?;
+    if root_accept {
+        asm.load_mem64(RCX, R11, 8);
+        asm.emit_slice(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+        let neg_len = asm.jcc_placeholder(CC_S);
+        cold_traps.push(ColdTrap {
+            patch_pos: neg_len,
+            fault_code: FAULT_VIEW_OOB,
+            fault_pc: pc,
+            fault_fn: fid,
+            op_kind: 0,
+            bb_rewind: Some(rewind_on_fault),
+            is_limit_trap: false,
+            bb_start_pc: current_bb_start,
+        });
+        asm.mov_ri64(RAX, 1);
+        return Ok(());
+    }
+    let stride_shift = u8::try_from(stride_shift).map_err(|_| "invalid AcDfaV1 stride_shift")?;
+    let body = table
+        .ac_dfa_body()
+        .ok_or("invalid .rodata_tbl AcDfaV1 body")?;
+    let (blob_id, fast16) = ro.intern_program_ac_rodata(table_id, body, stride_shift);
+    emit_ac_dfa_scan(
+        asm,
+        ro,
+        blob_id,
+        stride_shift,
+        fast16,
+        fid,
+        pc,
+        current_bb_start,
+        rewind_on_fault,
+        cold_traps,
+        cold_interrupts,
+    )
+}
+
+/// Emits zero-alloc read-only literal byte comparison (`view == lit`) into `RAX` (`0`/`1`).
+#[allow(clippy::too_many_arguments)]
+fn emit_view_eq_lit(
+    asm: &mut Asm,
+    rodata: &mut RodataPool,
+    lit: &[u8],
+    fid: u32,
+    pc: usize,
+    current_bb_start: usize,
+    rewind_on_fault: i32,
+    cold_traps: &mut Vec<ColdTrap>,
+) -> Result<(), &'static str> {
+    asm.load_mem64(RSI, R11, 0);
+    asm.load_mem64(RCX, R11, 8);
+    asm.emit_slice(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    let neg_len = asm.jcc_placeholder(CC_S);
+    cold_traps.push(ColdTrap {
+        patch_pos: neg_len,
+        fault_code: FAULT_VIEW_OOB,
+        fault_pc: pc,
+        fault_fn: fid,
+        op_kind: 0,
+        bb_rewind: Some(rewind_on_fault),
+        is_limit_trap: false,
+        bb_start_pc: current_bb_start,
+    });
+    asm.mov_ri64(RDX, lit.len() as i64);
+    asm.emit_slice(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx
+    let len_ne = asm.jcc_placeholder(CC_NE);
+    if lit.is_empty() {
+        asm.mov_ri64(RAX, 1);
+        let done_empty = asm.jmp_placeholder();
+        let ret_false = asm.pos();
+        asm.patch_rel32(len_ne, ret_false)?;
+        asm.mov_ri64(RAX, 0);
+        let done = asm.pos();
+        asm.patch_rel32(done_empty, done)?;
+        return Ok(());
+    }
+    asm.emit_slice(&[0x48, 0x85, 0xF6]); // test rsi, rsi
+    let null_ptr = asm.jcc_placeholder(CC_E);
+    cold_traps.push(ColdTrap {
+        patch_pos: null_ptr,
+        fault_code: FAULT_VIEW_OOB,
+        fault_pc: pc,
+        fault_fn: fid,
+        op_kind: 0,
+        bb_rewind: Some(rewind_on_fault),
+        is_limit_trap: false,
+        bb_start_pc: current_bb_start,
+    });
+    let blob_id = rodata.intern_literal(lit);
+    let ro_patch = asm.lea_rip_placeholder(R8);
+    rodata.pending.push((ro_patch, blob_id));
+    asm.emit_slice(&[0x31, 0xFF]); // xor edi, edi
+    let cmp_loop = asm.pos();
+    asm.emit_slice(&[0x0F, 0xB6, 0x04, 0x3E]); // movzx eax, byte ptr [rsi + rdi]
+    asm.emit_slice(&[0x41, 0x0F, 0xB6, 0x14, 0x38]); // movzx edx, byte ptr [r8 + rdi] (REX.B=1, 0F B6, modrm(0,2,4)=0x14, sib(0,7,0)=0x38)
+    asm.emit_slice(&[0x39, 0xD0]); // cmp eax, edx
+    let byte_ne = asm.jcc_placeholder(CC_NE);
+    asm.emit_slice(&[0x48, 0xFF, 0xC7]); // inc rdi
+    asm.emit_slice(&[0x48, 0x39, 0xCF]); // cmp rdi, rcx
+    let more = asm.jcc_placeholder(CC_B);
+    asm.patch_rel32(more, cmp_loop)?;
+    asm.mov_ri64(RAX, 1);
+    let done_eq = asm.jmp_placeholder();
+
+    let ret_false = asm.pos();
+    asm.patch_rel32(len_ne, ret_false)?;
+    asm.patch_rel32(byte_ne, ret_false)?;
+    asm.mov_ri64(RAX, 0);
+
+    let done = asm.pos();
+    asm.patch_rel32(done_eq, done)?;
+    Ok(())
+}
+
 fn compile_function(
     program: &BytecodeProgram,
     eligible: &HashSet<u32>,
@@ -1823,6 +3196,7 @@ fn compile_function(
     f: &BytecodeFunction,
     asm: &mut Asm,
     pending_calls: &mut Vec<(usize, u32)>,
+    mut rodata: Option<&mut RodataPool>,
 ) -> Result<(), &'static str> {
     let n = f.instructions.len();
     let num_locals = f.local_count;
@@ -1963,6 +3337,7 @@ fn compile_function(
         fault_pc: 0,
         fault_fn: fid,
         bb_rewind: 0,
+        save_loop_regs: false,
     });
 
     let mut pc_offsets: Vec<usize> = vec![0; n];
@@ -2005,6 +3380,126 @@ fn compile_function(
         // At BB start we added `current_bb_len`, whereas only `(pc - current_bb_start + 1)`
         // instructions have executed up to and including `pc`!
         let rewind_on_fault = (current_bb_start + current_bb_len - (pc + 1)) as i32;
+
+        // ---------- Peephole View-0: Fused Read-Only BytesView / Auto-AC `.rodata` DFA! ----------
+        if let Some(fused) = match_fused_view_op(f, sig, &is_bb_start, pc) {
+            let ro = rodata
+                .as_deref_mut()
+                .ok_or("view/Auto-AC JIT requires rodata pool")?;
+            match fused {
+                FusedViewOp::RodataAc {
+                    view,
+                    table_id,
+                    consumed,
+                } => {
+                    emit_load_view_desc(asm, view, R11);
+                    emit_rodata_ac_scan(
+                        program,
+                        table_id,
+                        asm,
+                        ro,
+                        fid,
+                        pc,
+                        current_bb_start,
+                        rewind_on_fault,
+                        &mut cold_traps,
+                        &mut cold_interrupts,
+                    )?;
+                    asm.store_rbp(slot_disp(num_locals, sp), RAX);
+                    for k in 1..consumed {
+                        pc_offsets[pc + k] = pc_offsets[pc];
+                    }
+                    pc += consumed;
+                    continue;
+                }
+                FusedViewOp::AutoAc {
+                    view,
+                    packed,
+                    ignore_case,
+                    consumed,
+                } => {
+                    let dfa = compile_compact_ac_dfa(packed, ignore_case)
+                        .ok_or("failed to compile compact Auto-AC DFA")?;
+                    let (blob_id, fast16) = ro.intern_ac_dfa(packed, ignore_case, &dfa);
+                    emit_load_view_desc(asm, view, R11);
+                    emit_ac_dfa_scan(
+                        asm,
+                        ro,
+                        blob_id,
+                        dfa.stride_shift,
+                        fast16,
+                        fid,
+                        pc,
+                        current_bb_start,
+                        rewind_on_fault,
+                        &mut cold_traps,
+                        &mut cold_interrupts,
+                    )?;
+                    asm.store_rbp(slot_disp(num_locals, sp), RAX);
+                    for k in 1..consumed {
+                        pc_offsets[pc + k] = pc_offsets[pc];
+                    }
+                    pc += consumed;
+                    continue;
+                }
+                FusedViewOp::LiteralContains {
+                    view,
+                    needle,
+                    consumed,
+                } => {
+                    if needle.is_empty() {
+                        asm.mov_ri64(RAX, 1);
+                    } else {
+                        let dfa = compile_compact_ac_dfa(needle, false)
+                            .ok_or("failed to compile single-literal AC DFA")?;
+                        let (blob_id, fast16) = ro.intern_ac_dfa(needle, false, &dfa);
+                        emit_load_view_desc(asm, view, R11);
+                        emit_ac_dfa_scan(
+                            asm,
+                            ro,
+                            blob_id,
+                            dfa.stride_shift,
+                            fast16,
+                            fid,
+                            pc,
+                            current_bb_start,
+                            rewind_on_fault,
+                            &mut cold_traps,
+                            &mut cold_interrupts,
+                        )?;
+                    }
+                    asm.store_rbp(slot_disp(num_locals, sp), RAX);
+                    for k in 1..consumed {
+                        pc_offsets[pc + k] = pc_offsets[pc];
+                    }
+                    pc += consumed;
+                    continue;
+                }
+                FusedViewOp::LiteralEquals {
+                    view,
+                    literal,
+                    consumed,
+                } => {
+                    emit_load_view_desc(asm, view, R11);
+                    emit_view_eq_lit(
+                        asm,
+                        ro,
+                        literal.as_bytes(),
+                        fid,
+                        pc,
+                        current_bb_start,
+                        rewind_on_fault,
+                        &mut cold_traps,
+                    )?;
+                    asm.store_rbp(slot_disp(num_locals, sp), RAX);
+                    for k in 1..consumed {
+                        pc_offsets[pc + k] = pc_offsets[pc];
+                    }
+                    pc += consumed;
+                    continue;
+                }
+            }
+        }
 
         // ---------- Peephole 0: LoadLocal/LoadParam + ConstInt(imm32) + IntCmp + JumpIfFalse (4-op fusion!) ----------
         if pc + 3 < n && !is_bb_start[pc + 1] && !is_bb_start[pc + 2] && !is_bb_start[pc + 3] {
@@ -2054,6 +3549,7 @@ fn compile_function(
                                 fault_pc: *target,
                                 fault_fn: fid,
                                 bb_rewind: 0,
+                                save_loop_regs: false,
                             });
                             let jp = asm.jmp_placeholder();
                             pending_jumps.push((jp, *target));
@@ -2116,6 +3612,7 @@ fn compile_function(
                             fault_pc: *target,
                             fault_fn: fid,
                             bb_rewind: 0,
+                            save_loop_regs: false,
                         });
                         let jp = asm.jmp_placeholder();
                         pending_jumps.push((jp, *target));
@@ -2213,6 +3710,7 @@ fn compile_function(
                             fault_pc: target,
                             fault_fn: fid,
                             bb_rewind: 0,
+                            save_loop_regs: false,
                         });
                         let jp = asm.jmp_placeholder();
                         pending_jumps.push((jp, target));
@@ -2355,6 +3853,7 @@ fn compile_function(
                     JitPodType::Int | JitPodType::Float => asm.load_mem64(RAX, RAX, *field_off as i32),
                     JitPodType::Bool => asm.load_mem8_zx(RAX, RAX, *field_off as i32),
                     JitPodType::Struct { .. } => asm.lea_mem(RAX, RAX, *field_off as i32),
+                    JitPodType::ReadOnlyView => return Err("BytesView field not allowed inside POD struct"),
                 }
                 asm.store_rbp(slot_disp(num_locals, sp - 1), RAX);
             }
@@ -2397,6 +3896,9 @@ fn compile_function(
                         JitPodType::Struct { size: sub_size, .. } => {
                             asm.load_rbp(RCX, sdisp);
                             asm.emit_memcpy_const(R11, *field_off as i32, RCX, 0, *sub_size);
+                        }
+                        JitPodType::ReadOnlyView => {
+                            return Err("BytesView field not allowed inside POD struct");
                         }
                     }
                 }
@@ -2717,6 +4219,7 @@ fn compile_function(
                         fault_pc: *target,
                         fault_fn: fid,
                         bb_rewind: 0,
+                        save_loop_regs: false,
                     });
                 }
                 let jp = asm.jmp_placeholder();
@@ -2736,6 +4239,7 @@ fn compile_function(
                         fault_pc: *target,
                         fault_fn: fid,
                         bb_rewind: 0,
+                        save_loop_regs: false,
                     });
                     let jp = asm.jmp_placeholder();
                     pending_jumps.push((jp, *target));
@@ -2818,6 +4322,377 @@ fn compile_function(
                     }
                 }
             }
+            Instruction::StringIsEmpty { .. } => {
+                asm.load_rbp(R11, slot_disp(num_locals, sp - 1));
+                asm.load_mem64(RCX, R11, 8);
+                asm.emit_slice(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                let neg = asm.jcc_placeholder(CC_S);
+                cold_traps.push(ColdTrap {
+                    patch_pos: neg,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.mov_ri64(RAX, 0);
+                asm.emit_slice(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                asm.emit_slice(&[0x0F, 0x94, 0xC0]); // sete al
+                asm.store_rbp(slot_disp(num_locals, sp - 1), RAX);
+            }
+            Instruction::StringLength { .. } => {
+                // Exact UTF-8 scalar count: counts bytes where `(b & 0xC0) != 0x80`,
+                // matching `lyi_stdlib::string_length` 1:1 with cooperative fuel/cancel checks.
+                asm.load_rbp(R11, slot_disp(num_locals, sp - 1));
+                asm.load_mem64(RSI, R11, 0);
+                asm.load_mem64(RCX, R11, 8);
+                asm.emit_slice(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                let neg = asm.jcc_placeholder(CC_S);
+                cold_traps.push(ColdTrap {
+                    patch_pos: neg,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                let empty_j = asm.jcc_placeholder(CC_E);
+                asm.emit_slice(&[0x48, 0x85, 0xF6]); // test rsi, rsi
+                let null_p = asm.jcc_placeholder(CC_E);
+                cold_traps.push(ColdTrap {
+                    patch_pos: null_p,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.emit_slice(&[0x31, 0xFF]); // xor edi, edi (byte_idx = 0)
+                asm.emit_slice(&[0x31, 0xD2]); // xor edx, edx (char_count = 0)
+                let len_chunk = asm.pos();
+                asm.emit_slice(&[0x48, 0x39, 0xCF]); // cmp rdi, rcx
+                let len_done_j = asm.jcc_placeholder(CC_AE);
+                asm.emit_slice(&[0x4C, 0x8D, 0x5F, 0x40]); // lea r11, [rdi + 64]
+                asm.emit_slice(&[0x49, 0x39, 0xCB]); // cmp r11, rcx
+                asm.emit_slice(&[0x4C, 0x0F, 0x47, 0xD9]); // cmova r11, rcx
+                asm.emit_slice(&[0x49, 0x83, 0xC5, 0x04]); // add r13, 4
+                asm.emit_slice(&[0x4D, 0x39, 0xF5]); // cmp r13, r14
+                let len_lim = asm.jcc_placeholder(CC_A);
+                cold_traps.push(ColdTrap {
+                    patch_pos: len_lim,
+                    fault_code: FAULT_LIMIT_INSTRUCTIONS,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: None,
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.emit_slice(&[0x49, 0xFF, 0xCC]); // dec r12
+                let len_int = asm.jcc_placeholder(CC_E);
+                let len_int_res = asm.pos();
+                cold_interrupts.push(ColdInterrupt {
+                    patch_pos: len_int,
+                    resume_pos: len_int_res,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    bb_rewind: 0,
+                    save_loop_regs: true,
+                });
+                let len_inner = asm.pos();
+                asm.emit_slice(&[0x0F, 0xB6, 0x04, 0x3E]); // movzx eax, byte ptr [rsi + rdi]
+                asm.emit_slice(&[0x48, 0xFF, 0xC7]); // inc rdi
+                asm.emit_slice(&[0x83, 0xE0, 0xC0]); // and eax, 0xC0
+                asm.emit_slice(&[0x3D, 0x80, 0x00, 0x00, 0x00]); // cmp eax, 0x80
+                asm.emit_slice(&[0x0F, 0x95, 0xC0]); // setne al
+                asm.emit_slice(&[0x0F, 0xB6, 0xC0]); // movzx eax, al
+                asm.emit_slice(&[0x48, 0x01, 0xC2]); // add rdx, rax
+                asm.emit_slice(&[0x4C, 0x39, 0xDF]); // cmp rdi, r11
+                let len_more = asm.jcc_placeholder(CC_B);
+                asm.patch_rel32(len_more, len_inner)?;
+                let len_next = asm.jmp_placeholder();
+                asm.patch_rel32(len_next, len_chunk)?;
+
+                let len_zero = asm.pos();
+                asm.patch_rel32(empty_j, len_zero)?;
+                asm.emit_slice(&[0x31, 0xD2]); // xor edx, edx
+
+                let len_fin = asm.pos();
+                asm.patch_rel32(len_done_j, len_fin)?;
+                asm.store_rbp(slot_disp(num_locals, sp - 1), RDX);
+            }
+            Instruction::StringCharAt { .. } => {
+                // Hardware bounds-checked scalar/byte read matching `lyi_vm::char_at` 1:1.
+                // Traps with `FAULT_VIEW_OOB` (`status = 6`) on negative or OOB index or null ptr!
+                asm.load_rbp(R8, slot_disp(num_locals, sp - 1)); // target_idx
+                asm.load_rbp(R11, slot_disp(num_locals, sp - 2)); // view desc
+                asm.load_mem64(RSI, R11, 0); // ptr
+                asm.load_mem64(RCX, R11, 8); // byte_len
+
+                let push_oob = |patch_pos: usize, cold_traps: &mut Vec<ColdTrap>| {
+                    cold_traps.push(ColdTrap {
+                        patch_pos,
+                        fault_code: FAULT_VIEW_OOB,
+                        fault_pc: pc,
+                        fault_fn: fid,
+                        op_kind: 0,
+                        bb_rewind: Some(rewind_on_fault),
+                        is_limit_trap: false,
+                        bb_start_pc: current_bb_start,
+                    });
+                };
+                asm.emit_slice(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+                let oob1 = asm.jcc_placeholder(CC_S);
+                push_oob(oob1, &mut cold_traps);
+                asm.emit_slice(&[0x4D, 0x85, 0xC0]); // test r8, r8
+                let oob2 = asm.jcc_placeholder(CC_S);
+                push_oob(oob2, &mut cold_traps);
+                asm.emit_slice(&[0x49, 0x39, 0xC8]); // cmp r8, rcx (REX=0x49, 39, modrm(3,1,0)=0xC8)
+                let oob3 = asm.jcc_placeholder(CC_AE);
+                push_oob(oob3, &mut cold_traps);
+                asm.emit_slice(&[0x48, 0x85, 0xF6]); // test rsi, rsi
+                let oob4 = asm.jcc_placeholder(CC_E);
+                push_oob(oob4, &mut cold_traps);
+
+                asm.emit_slice(&[0x31, 0xFF]); // xor edi, edi (byte_pos = 0)
+                asm.emit_slice(&[0x31, 0xD2]); // xor edx, edx (char_idx = 0)
+                let ca_loop = asm.pos();
+                asm.emit_slice(&[0x48, 0x39, 0xCF]); // cmp rdi, rcx
+                let oob5 = asm.jcc_placeholder(CC_AE);
+                push_oob(oob5, &mut cold_traps);
+
+                // Periodic cooperative fuel/cancel check every 64 chars
+                asm.emit_slice(&[0xF7, 0xC2, 0x3F, 0x00, 0x00, 0x00]); // test edx, 63
+                let ca_skip_fuel = asm.jcc_placeholder(CC_NE);
+                asm.emit_slice(&[0x49, 0x83, 0xC5, 0x04]); // add r13, 4
+                asm.emit_slice(&[0x4D, 0x39, 0xF5]); // cmp r13, r14
+                let ca_lim = asm.jcc_placeholder(CC_A);
+                cold_traps.push(ColdTrap {
+                    patch_pos: ca_lim,
+                    fault_code: FAULT_LIMIT_INSTRUCTIONS,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: None,
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.emit_slice(&[0x49, 0xFF, 0xCC]); // dec r12
+                let ca_int = asm.jcc_placeholder(CC_E);
+                let ca_int_res = asm.pos();
+                cold_interrupts.push(ColdInterrupt {
+                    patch_pos: ca_int,
+                    resume_pos: ca_int_res,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    bb_rewind: 0,
+                    save_loop_regs: true,
+                });
+
+                let ca_step = asm.pos();
+                asm.patch_rel32(ca_skip_fuel, ca_step)?;
+                asm.emit_slice(&[0x0F, 0xB6, 0x04, 0x3E]); // movzx eax, byte ptr [rsi + rdi]
+                asm.emit_slice(&[0x3D, 0x80, 0x00, 0x00, 0x00]); // cmp eax, 0x80
+                let ca_utf8 = asm.jcc_placeholder(CC_AE);
+                // ASCII 1-byte fast path
+                asm.emit_slice(&[0x4C, 0x39, 0xC2]); // cmp rdx, r8
+                let ca_found_ascii = asm.jcc_placeholder(CC_E);
+                asm.emit_slice(&[0x48, 0xFF, 0xC7]); // inc rdi
+                asm.emit_slice(&[0x48, 0xFF, 0xC2]); // inc rdx
+                let ca_back1 = asm.jmp_placeholder();
+                asm.patch_rel32(ca_back1, ca_loop)?;
+
+                // Multi-byte UTF-8 decode (2, 3, or 4 bytes)
+                let ca_utf8_pos = asm.pos();
+                asm.patch_rel32(ca_utf8, ca_utf8_pos)?;
+                asm.emit_slice(&[0x3D, 0xE0, 0x00, 0x00, 0x00]); // cmp eax, 0xE0
+                let ca_3or4 = asm.jcc_placeholder(CC_AE);
+                // 2-byte UTF-8
+                asm.emit_slice(&[0x4C, 0x8D, 0x57, 0x02]); // lea r10, [rdi + 2]
+                asm.emit_slice(&[0x49, 0x39, 0xCA]); // cmp r10, rcx
+                let oob_u2 = asm.jcc_placeholder(CC_A);
+                push_oob(oob_u2, &mut cold_traps);
+                asm.emit_slice(&[0x83, 0xE0, 0x1F]); // and eax, 0x1F
+                asm.emit_slice(&[0xC1, 0xE0, 0x06]); // shl eax, 6
+                asm.emit_slice(&[0x44, 0x0F, 0xB6, 0x4C, 0x3E, 0x01]); // movzx r9d, [rsi+rdi+1]
+                asm.emit_slice(&[0x41, 0x83, 0xE1, 0x3F]); // and r9d, 0x3F
+                asm.emit_slice(&[0x44, 0x09, 0xC8]); // or eax, r9d
+                asm.emit_slice(&[0x48, 0x83, 0xC7, 0x02]); // add rdi, 2
+                let ca_u2_done = asm.jmp_placeholder();
+
+                let ca_3or4_pos = asm.pos();
+                asm.patch_rel32(ca_3or4, ca_3or4_pos)?;
+                asm.emit_slice(&[0x3D, 0xF0, 0x00, 0x00, 0x00]); // cmp eax, 0xF0
+                let ca_4 = asm.jcc_placeholder(CC_AE);
+                // 3-byte UTF-8
+                asm.emit_slice(&[0x4C, 0x8D, 0x57, 0x03]); // lea r10, [rdi + 3]
+                asm.emit_slice(&[0x49, 0x39, 0xCA]); // cmp r10, rcx
+                let oob_u3 = asm.jcc_placeholder(CC_A);
+                push_oob(oob_u3, &mut cold_traps);
+                asm.emit_slice(&[0x83, 0xE0, 0x0F]); // and eax, 0x0F
+                asm.emit_slice(&[0xC1, 0xE0, 0x06]); // shl eax, 6
+                asm.emit_slice(&[0x44, 0x0F, 0xB6, 0x4C, 0x3E, 0x01]);
+                asm.emit_slice(&[0x41, 0x83, 0xE1, 0x3F]);
+                asm.emit_slice(&[0x44, 0x09, 0xC8]);
+                asm.emit_slice(&[0xC1, 0xE0, 0x06]); // shl eax, 6
+                asm.emit_slice(&[0x44, 0x0F, 0xB6, 0x4C, 0x3E, 0x02]);
+                asm.emit_slice(&[0x41, 0x83, 0xE1, 0x3F]);
+                asm.emit_slice(&[0x44, 0x09, 0xC8]);
+                asm.emit_slice(&[0x48, 0x83, 0xC7, 0x03]); // add rdi, 3
+                let ca_u3_done = asm.jmp_placeholder();
+
+                // 4-byte UTF-8
+                let ca_4_pos = asm.pos();
+                asm.patch_rel32(ca_4, ca_4_pos)?;
+                asm.emit_slice(&[0x4C, 0x8D, 0x57, 0x04]); // lea r10, [rdi + 4]
+                asm.emit_slice(&[0x49, 0x39, 0xCA]); // cmp r10, rcx
+                let oob_u4 = asm.jcc_placeholder(CC_A);
+                push_oob(oob_u4, &mut cold_traps);
+                asm.emit_slice(&[0x83, 0xE0, 0x07]); // and eax, 0x07
+                asm.emit_slice(&[0xC1, 0xE0, 0x06]);
+                asm.emit_slice(&[0x44, 0x0F, 0xB6, 0x4C, 0x3E, 0x01]);
+                asm.emit_slice(&[0x41, 0x83, 0xE1, 0x3F]);
+                asm.emit_slice(&[0x44, 0x09, 0xC8]);
+                asm.emit_slice(&[0xC1, 0xE0, 0x06]);
+                asm.emit_slice(&[0x44, 0x0F, 0xB6, 0x4C, 0x3E, 0x02]);
+                asm.emit_slice(&[0x41, 0x83, 0xE1, 0x3F]);
+                asm.emit_slice(&[0x44, 0x09, 0xC8]);
+                asm.emit_slice(&[0xC1, 0xE0, 0x06]);
+                asm.emit_slice(&[0x44, 0x0F, 0xB6, 0x4C, 0x3E, 0x03]);
+                asm.emit_slice(&[0x41, 0x83, 0xE1, 0x3F]);
+                asm.emit_slice(&[0x44, 0x09, 0xC8]);
+                asm.emit_slice(&[0x48, 0x83, 0xC7, 0x04]); // add rdi, 4
+
+                let ca_chk_utf8 = asm.pos();
+                asm.patch_rel32(ca_u2_done, ca_chk_utf8)?;
+                asm.patch_rel32(ca_u3_done, ca_chk_utf8)?;
+                asm.emit_slice(&[0x4C, 0x39, 0xC2]); // cmp rdx, r8
+                let ca_found_utf8 = asm.jcc_placeholder(CC_E);
+                asm.emit_slice(&[0x48, 0xFF, 0xC2]); // inc rdx
+                let ca_back2 = asm.jmp_placeholder();
+                asm.patch_rel32(ca_back2, ca_loop)?;
+
+                let ca_done = asm.pos();
+                asm.patch_rel32(ca_found_ascii, ca_done)?;
+                asm.patch_rel32(ca_found_utf8, ca_done)?;
+                asm.store_rbp(slot_disp(num_locals, sp - 2), RAX);
+            }
+            Instruction::ViewLen { .. } => {
+                asm.load_rbp(R11, slot_disp(num_locals, sp - 1));
+                asm.load_mem64(RAX, R11, 8);
+                asm.emit_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+                let neg = asm.jcc_placeholder(CC_S);
+                cold_traps.push(ColdTrap {
+                    patch_pos: neg,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.store_rbp(slot_disp(num_locals, sp - 1), RAX);
+            }
+            Instruction::LoadViewU8 { .. } => {
+                asm.load_rbp(RCX, slot_disp(num_locals, sp - 1)); // idx
+                asm.load_rbp(R11, slot_disp(num_locals, sp - 2)); // view desc
+                asm.load_mem64(RSI, R11, 0); // ptr
+                asm.load_mem64(RDX, R11, 8); // len
+                asm.emit_slice(&[0x48, 0x85, 0xD2]); // test rdx, rdx
+                let neg_len = asm.jcc_placeholder(CC_S);
+                cold_traps.push(ColdTrap {
+                    patch_pos: neg_len,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                // Single unsigned compare catches BOTH idx < 0 and idx >= len!
+                asm.emit_slice(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx
+                let oob = asm.jcc_placeholder(CC_AE);
+                cold_traps.push(ColdTrap {
+                    patch_pos: oob,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.emit_slice(&[0x48, 0x85, 0xF6]); // test rsi, rsi
+                let null_p = asm.jcc_placeholder(CC_E);
+                cold_traps.push(ColdTrap {
+                    patch_pos: null_p,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.emit_slice(&[0x0F, 0xB6, 0x04, 0x0E]); // movzx eax, byte ptr [rsi + rcx]
+                asm.store_rbp(slot_disp(num_locals, sp - 2), RAX);
+            }
+            Instruction::LoadRodataU32 { table_id, .. } => {
+                let ro = rodata
+                    .as_deref_mut()
+                    .ok_or("LoadRodataU32 JIT requires rodata pool")?;
+                let table = program
+                    .rodata_tables()
+                    .get(*table_id as usize)
+                    .ok_or("missing .rodata_tbl U32Array table")?;
+                let u32_len = table.u32_len();
+                let blob_id = ro.intern_program_rodata(*table_id, &table.data);
+                asm.load_rbp(RCX, slot_disp(num_locals, sp - 1));
+                asm.mov_ri64(RDX, u32_len as i64);
+                asm.emit_slice(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx
+                let oob = asm.jcc_placeholder(CC_AE);
+                cold_traps.push(ColdTrap {
+                    patch_pos: oob,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                let ro_patch = asm.lea_rip_placeholder(R8);
+                ro.pending.push((ro_patch, blob_id));
+                asm.emit_slice(&[0x41, 0x8B, 0x04, 0x88]); // mov eax, dword ptr [r8 + rcx*4]
+                asm.store_rbp(slot_disp(num_locals, sp - 1), RAX);
+            }
+            Instruction::ScanRodataAc { table_id, .. } => {
+                let ro = rodata
+                    .as_deref_mut()
+                    .ok_or("ScanRodataAc JIT requires rodata pool")?;
+                asm.load_rbp(R11, slot_disp(num_locals, sp - 1));
+                emit_rodata_ac_scan(
+                    program,
+                    *table_id,
+                    asm,
+                    ro,
+                    fid,
+                    pc,
+                    current_bb_start,
+                    rewind_on_fault,
+                    &mut cold_traps,
+                    &mut cold_interrupts,
+                )?;
+                asm.store_rbp(slot_disp(num_locals, sp - 1), RAX);
+            }
             Instruction::Assert { .. } => {
                 asm.load_rbp(RAX, slot_disp(num_locals, sp - 1));
                 asm.emit_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
@@ -2876,6 +4751,17 @@ fn compile_function(
         let stub_pos = asm.pos();
         asm.patch_rel32(ci.patch_pos, stub_pos)?;
         asm.mov_ri64(R12, CANCEL_STRIDE as i64);
+        if ci.save_loop_regs {
+            // Preserve all 8 loop scratch registers across C interrupt callback (8*8=64B -> rsp%16==0!).
+            asm.push_r(RSI);
+            asm.push_r(RDI);
+            asm.push_r(RCX);
+            asm.push_r(RDX);
+            asm.push_r(R8);
+            asm.push_r(R9);
+            asm.push_r(R10);
+            asm.push_r(R11);
+        }
         // Check if interrupt_fn != 0; call extern "C" fn(*mut JitContext) -> u64
         asm.load_rbx(RAX, OFF_INTERRUPT_FN);
         asm.emit_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
@@ -2895,6 +4781,7 @@ fn compile_function(
         asm.emit_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
         let ok_res = asm.jcc_placeholder(CC_E);
         // Interrupted! rax holds FAULT_CANCELLED (2) or FAULT_DEADLINE (9)
+        // (`jmp [rbx+OFF_TRAP_TARGET]` resets RSP = OFF_ENTRY_RSP automatically.)
         if ci.bb_rewind > 0 {
             asm.emit_slice(&[0x49, 0x81, 0xED]); // sub r13, imm32
             asm.emit_i32(ci.bb_rewind);
@@ -2907,6 +4794,16 @@ fn compile_function(
         let resume_jmp_pos = asm.pos();
         asm.patch_rel32(no_cb, resume_jmp_pos)?;
         asm.patch_rel32(ok_res, resume_jmp_pos)?;
+        if ci.save_loop_regs {
+            asm.pop_r(R11);
+            asm.pop_r(R10);
+            asm.pop_r(R9);
+            asm.pop_r(R8);
+            asm.pop_r(RDX);
+            asm.pop_r(RCX);
+            asm.pop_r(RDI);
+            asm.pop_r(RSI);
+        }
         let back = asm.jmp_placeholder();
         asm.patch_rel32(back, ci.resume_pos)?;
     }

@@ -75,6 +75,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
     let mut lang = TargetLang::All;
     let mut out_dir: Option<PathBuf> = None;
     let mut prefix: Option<String> = None;
+    let mut stdlib_prefix = "std/".to_owned();
     let mut json_mode = false;
 
     let mut i = 0usize;
@@ -113,6 +114,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
                     return Err(CliError::Usage("`--prefix` requires an identifier".into()));
                 };
                 prefix = Some(val.clone());
+                i += 2;
+            }
+            "--stdlib-prefix" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(CliError::Usage(
+                        "`--stdlib-prefix` requires a prefix string (e.g. `std/` or `\"\"`)".into(),
+                    ));
+                };
+                stdlib_prefix = val.clone();
                 i += 2;
             }
             "--json" => {
@@ -305,7 +315,14 @@ pub(crate) fn dispatch(args: &[String]) -> Result<String, CliError> {
         )
     });
     let jin_bridge_code = matches!(lang, TargetLang::JinBridge).then(|| {
-        generate_jin_inproc_bridge(&source_name, &safe_prefix, &structs, &functions)
+        generate_jin_inproc_bridge(
+            &source_name,
+            &safe_prefix,
+            &stdlib_prefix,
+            &structs,
+            &functions,
+            &bridge_functions,
+        )
     });
 
     let mut written_files: Vec<Value> = Vec::new();
@@ -1181,6 +1198,50 @@ fn pascal_case(raw: &str) -> String {
     }
 }
 
+enum GenericNamed {
+    None,
+    Map(RawType, RawType),
+    Option(RawType),
+    Result(RawType, RawType),
+}
+
+fn classify_generic_named(schema: &Schema, decl: &lyi_hir::schema::RawDecl) -> GenericNamed {
+    if decl.name.starts_with("_qi_generic_type_map_") {
+        if let RawDeclKind::Struct(fields) = &decl.kind {
+            if fields.len() == 1 && fields[0].name == "entries" {
+                if let RawType::List(RawListElement::Named(entry_raw_id)) = fields[0].ty {
+                    if let Some(entry_tid) = schema.type_id(entry_raw_id) {
+                        if let Ok(entry_decl) = schema.declaration(&entry_tid) {
+                            if let RawDeclKind::Struct(ef) = &entry_decl.kind {
+                                if ef.len() == 2 && ef[0].name == "key" && ef[1].name == "value" {
+                                    return GenericNamed::Map(ef[0].ty, ef[1].ty);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if decl.name.starts_with("_qi_generic_type_") {
+        if let RawDeclKind::Enum(variants) = &decl.kind {
+            if variants.len() == 2 {
+                let none_v = variants.iter().find(|v| v.name == "None" && v.payloads.is_empty());
+                let some_v = variants.iter().find(|v| v.name == "Some" && v.payloads.len() == 1);
+                if let (Some(_), Some(sv)) = (none_v, some_v) {
+                    return GenericNamed::Option(sv.payloads[0]);
+                }
+                let ok_v = variants.iter().find(|v| v.name == "Ok" && v.payloads.len() == 1);
+                let err_v = variants.iter().find(|v| v.name == "Err" && v.payloads.len() == 1);
+                if let (Some(ov), Some(ev)) = (ok_v, err_v) {
+                    return GenericNamed::Result(ov.payloads[0], ev.payloads[0]);
+                }
+            }
+        }
+    }
+    GenericNamed::None
+}
+
 fn collect_bridge_named_types(
     schema: &Schema,
     ty: &Type,
@@ -1199,10 +1260,35 @@ fn collect_bridge_named_types(
             let Ok(decl) = schema.declaration(tid) else {
                 return;
             };
-            if qi_frontend::decode_fixed_array_struct_name(&decl.name).is_some()
-                || decl.name.starts_with("_qi_generic_type_map_")
-            {
+            if qi_frontend::decode_fixed_array_struct_name(&decl.name).is_some() {
                 return;
+            }
+            match classify_generic_named(schema, decl) {
+                GenericNamed::Map(k, v) => {
+                    if let Some(kt) = bridge_raw_to_type(schema, k) {
+                        collect_bridge_named_types(schema, &kt, visited, order);
+                    }
+                    if let Some(vt) = bridge_raw_to_type(schema, v) {
+                        collect_bridge_named_types(schema, &vt, visited, order);
+                    }
+                    return;
+                }
+                GenericNamed::Option(inner) => {
+                    if let Some(it) = bridge_raw_to_type(schema, inner) {
+                        collect_bridge_named_types(schema, &it, visited, order);
+                    }
+                    return;
+                }
+                GenericNamed::Result(ok, err) => {
+                    if let Some(ot) = bridge_raw_to_type(schema, ok) {
+                        collect_bridge_named_types(schema, &ot, visited, order);
+                    }
+                    if let Some(et) = bridge_raw_to_type(schema, err) {
+                        collect_bridge_named_types(schema, &et, visited, order);
+                    }
+                    return;
+                }
+                GenericNamed::None => {}
             }
             if !visited.insert(decl.name.clone()) {
                 return;
@@ -1254,6 +1340,7 @@ fn bridge_rust_type(schema: Option<&Schema>, ty: &Type) -> Option<String> {
         Type::Int => "i64".to_owned(),
         Type::Float => "f64".to_owned(),
         Type::String => "String".to_owned(),
+        Type::BytesView => "Vec<u8>".to_owned(),
         Type::OptionInt => "Option<i64>".to_owned(),
         Type::ResultInt => "Result<i64, String>".to_owned(),
         Type::List(list_id) => {
@@ -1283,8 +1370,30 @@ fn bridge_rust_type(schema: Option<&Schema>, ty: &Type) -> Option<String> {
                 };
                 return Some(format!("[{rs_elem}; {len}]"));
             }
-            if decl.name.starts_with("_qi_generic_type_map_") {
-                return None;
+            match classify_generic_named(s, decl) {
+                GenericNamed::Map(k, v) => {
+                    let kt = bridge_raw_to_type(s, k)?;
+                    let vt = bridge_raw_to_type(s, v)?;
+                    return Some(format!(
+                        "Vec<({}, {})>",
+                        bridge_rust_type(schema, &kt)?,
+                        bridge_rust_type(schema, &vt)?
+                    ));
+                }
+                GenericNamed::Option(inner) => {
+                    let it = bridge_raw_to_type(s, inner)?;
+                    return Some(format!("Option<{}>", bridge_rust_type(schema, &it)?));
+                }
+                GenericNamed::Result(ok, err) => {
+                    let ot = bridge_raw_to_type(s, ok)?;
+                    let et = bridge_raw_to_type(s, err)?;
+                    return Some(format!(
+                        "Result<{}, {}>",
+                        bridge_rust_type(schema, &ot)?,
+                        bridge_rust_type(schema, &et)?
+                    ));
+                }
+                GenericNamed::None => {}
             }
             clean_struct_name(&decl.name)
         }
@@ -1312,6 +1421,9 @@ fn emit_bin_encode(out: &mut String, indent: &str, schema: Option<&Schema>, ty: 
         Type::String => {
             let _ = writeln!(out, "{indent}wire_write_str(wire_out, &({expr}));");
         }
+        Type::BytesView => {
+            let _ = writeln!(out, "{indent}wire_write_bytes(wire_out, &({expr}));");
+        }
         Type::OptionInt => {
             let _ = writeln!(out, "{indent}match {expr} {{");
             let _ = writeln!(out, "{indent}    None => wire_out.push(0x0B),");
@@ -1319,7 +1431,7 @@ fn emit_bin_encode(out: &mut String, indent: &str, schema: Option<&Schema>, ty: 
             let _ = writeln!(out, "{indent}}}");
         }
         Type::ResultInt => {
-            let _ = writeln!(out, "{indent}match &({expr}) {{");
+            let _ = writeln!(out, "{indent}match ({expr}).as_ref() {{");
             let _ = writeln!(out, "{indent}    Ok(v) => {{ wire_out.push(0x09); wire_write_raw_str(wire_out, \"Ok\"); wire_out.extend_from_slice(&1u32.to_le_bytes()); wire_out.push(0x03); wire_out.extend_from_slice(&v.to_le_bytes()); }}");
             let _ = writeln!(out, "{indent}    Err(e) => {{ wire_out.push(0x09); wire_write_raw_str(wire_out, \"Err\"); wire_out.extend_from_slice(&1u32.to_le_bytes()); wire_write_str(wire_out, e); }}");
             let _ = writeln!(out, "{indent}}}");
@@ -1367,6 +1479,78 @@ fn emit_bin_encode(out: &mut String, indent: &str, schema: Option<&Schema>, ty: 
                         let _ = writeln!(out, "{indent}}}");
                         return;
                     }
+                    match classify_generic_named(s, decl) {
+                        GenericNamed::Map(k, v) => {
+                            if let (Some(kt), Some(vt)) =
+                                (bridge_raw_to_type(s, k), bridge_raw_to_type(s, v))
+                            {
+                                let _ = writeln!(out, "{indent}wire_out.push(0x0A);");
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}wire_out.extend_from_slice(&( ({expr}).len() as u32 ).to_le_bytes());"
+                                );
+                                let _ = writeln!(out, "{indent}for (_mk, _mv) in ({expr}).iter() {{");
+                                let k_expr = match kt {
+                                    Type::Int | Type::Float | Type::Bool | Type::OptionInt => "*_mk",
+                                    _ => "_mk",
+                                };
+                                let v_expr = match vt {
+                                    Type::Int | Type::Float | Type::Bool | Type::OptionInt => "*_mv",
+                                    _ => "_mv",
+                                };
+                                emit_bin_encode(out, &format!("{indent}    "), schema, &kt, k_expr);
+                                emit_bin_encode(out, &format!("{indent}    "), schema, &vt, v_expr);
+                                let _ = writeln!(out, "{indent}}}");
+                                return;
+                            }
+                        }
+                        GenericNamed::Option(inner) => {
+                            if let Some(it) = bridge_raw_to_type(s, inner) {
+                                let i_expr = match it {
+                                    Type::Int | Type::Float | Type::Bool | Type::OptionInt => "*_ov",
+                                    _ => "_ov",
+                                };
+                                let _ = writeln!(out, "{indent}match ({expr}).as_ref() {{");
+                                let _ = writeln!(out, "{indent}    None => wire_out.push(0x0B),");
+                                let _ = writeln!(out, "{indent}    Some(_ov) => {{");
+                                let _ = writeln!(out, "{indent}        wire_out.push(0x0C);");
+                                emit_bin_encode(out, &format!("{indent}        "), schema, &it, i_expr);
+                                let _ = writeln!(out, "{indent}    }}");
+                                let _ = writeln!(out, "{indent}}}");
+                                return;
+                            }
+                        }
+                        GenericNamed::Result(ok, err) => {
+                            if let (Some(ot), Some(et)) =
+                                (bridge_raw_to_type(s, ok), bridge_raw_to_type(s, err))
+                            {
+                                let o_expr = match ot {
+                                    Type::Int | Type::Float | Type::Bool | Type::OptionInt => "*_rv",
+                                    _ => "_rv",
+                                };
+                                let e_expr = match et {
+                                    Type::Int | Type::Float | Type::Bool | Type::OptionInt => "*_re",
+                                    _ => "_re",
+                                };
+                                let _ = writeln!(out, "{indent}match ({expr}).as_ref() {{");
+                                let _ = writeln!(out, "{indent}    Ok(_rv) => {{");
+                                let _ = writeln!(out, "{indent}        wire_out.push(0x09);");
+                                let _ = writeln!(out, "{indent}        wire_write_raw_str(wire_out, \"Ok\");");
+                                let _ = writeln!(out, "{indent}        wire_out.extend_from_slice(&1u32.to_le_bytes());");
+                                emit_bin_encode(out, &format!("{indent}        "), schema, &ot, o_expr);
+                                let _ = writeln!(out, "{indent}    }}");
+                                let _ = writeln!(out, "{indent}    Err(_re) => {{");
+                                let _ = writeln!(out, "{indent}        wire_out.push(0x09);");
+                                let _ = writeln!(out, "{indent}        wire_write_raw_str(wire_out, \"Err\");");
+                                let _ = writeln!(out, "{indent}        wire_out.extend_from_slice(&1u32.to_le_bytes());");
+                                emit_bin_encode(out, &format!("{indent}        "), schema, &et, e_expr);
+                                let _ = writeln!(out, "{indent}    }}");
+                                let _ = writeln!(out, "{indent}}}");
+                                return;
+                            }
+                        }
+                        GenericNamed::None => {}
+                    }
                 }
             }
             let _ = writeln!(out, "{indent}({expr}).encode_bin(wire_out)?;");
@@ -1382,6 +1566,7 @@ fn bin_decode_expr(schema: Option<&Schema>, ty: &Type) -> String {
         Type::Int => "wire_read_int(buf, pos)?".to_owned(),
         Type::Float => "wire_read_float(buf, pos)?".to_owned(),
         Type::String => "wire_read_string(buf, pos)?".to_owned(),
+        Type::BytesView => "return Err(\"BytesView cannot escape as output\".into())".to_owned(),
         Type::OptionInt => "wire_read_option_int(buf, pos)?".to_owned(),
         Type::ResultInt => "wire_read_result_int(buf, pos)?".to_owned(),
         Type::List(list_id) => {
@@ -1419,6 +1604,39 @@ fn bin_decode_expr(schema: Option<&Schema>, ty: &Type) -> String {
                         return format!(
                             "{{ let (_named, _cnt) = wire_read_struct_hdr(buf, pos)?; if _cnt != {len} {{ return Err(\"array length mismatch\".into()); }} let mut _a = [{def}; {len}]; for _i in 0..{len} {{ if _named {{ let _ = wire_read_raw_str(buf, pos)?; }} _a[_i] = {reader}; }} _a }}"
                         );
+                    }
+                    match classify_generic_named(s, decl) {
+                        GenericNamed::Map(k, v) => {
+                            if let (Some(kt), Some(vt)) =
+                                (bridge_raw_to_type(s, k), bridge_raw_to_type(s, v))
+                            {
+                                let dk = bin_decode_expr(schema, &kt);
+                                let dv = bin_decode_expr(schema, &vt);
+                                return format!(
+                                    "{{ let _n = wire_read_map_len(buf, pos)?; let mut _m = Vec::with_capacity(_n); for _ in 0.._n {{ let _k = {dk}; let _v = {dv}; _m.push((_k, _v)); }} _m }}"
+                                );
+                            }
+                        }
+                        GenericNamed::Option(inner) => {
+                            if let Some(it) = bridge_raw_to_type(s, inner) {
+                                let di = bin_decode_expr(schema, &it);
+                                return format!(
+                                    "match wire_read_option_hdr(buf, pos)? {{ false => None, true => Some({di}) }}"
+                                );
+                            }
+                        }
+                        GenericNamed::Result(ok, err) => {
+                            if let (Some(ot), Some(et)) =
+                                (bridge_raw_to_type(s, ok), bridge_raw_to_type(s, err))
+                            {
+                                let dok = bin_decode_expr(schema, &ot);
+                                let derr = bin_decode_expr(schema, &et);
+                                return format!(
+                                    "{{ let (_rv, _rc) = wire_read_enum_hdr(buf, pos)?; if _rc != 1 {{ return Err(\"expected 1 payload for Result\".into()); }} match _rv.as_str() {{ \"Ok\" => Ok({dok}), \"Err\" => Err({derr}), _ => return Err(format!(\"unknown Result variant `{{_rv}}`\")) }} }}"
+                                );
+                            }
+                        }
+                        GenericNamed::None => {}
                     }
                     let name = clean_struct_name(&decl.name);
                     return format!("{name}::decode_bin(buf, pos)?");
@@ -1696,6 +1914,7 @@ fn generate_rust_host_bridge(
                 let arg_ty = match pt {
                     Type::Int | Type::Float | Type::Bool | Type::Unit | Type::OptionInt => rs,
                     Type::String => "&str".to_owned(),
+                    Type::BytesView => "&[u8]".to_owned(),
                     _ => format!("&{rs}"),
                 };
                 format!("{}: {arg_ty}", f.param_names[idx])
@@ -1724,6 +1943,45 @@ fn generate_rust_host_bridge(
             let dec = rust_decode_expr(&pl.ret, "out_buf", 0);
             let _ = writeln!(out, "        (|| -> Result<{ret_rs}, &'static str> {{ Ok({dec}) }})().map_err(str::to_owned)");
             let _ = writeln!(out, "    }}\n");
+        } else if f.param_types.iter().any(|t| matches!(t, Type::BytesView))
+            && qi_host_sdk::pod::function_view_pod_layout(schema, &f.param_types, &f.return_type)
+                .is_ok()
+        {
+            let vl = qi_host_sdk::pod::function_view_pod_layout(
+                schema,
+                &f.param_types,
+                &f.return_type,
+            )
+            .unwrap();
+            let _ = writeln!(
+                out,
+                "    /// Zero-allocation W^X JIT `BytesView` + POD call ({}B POD + {} view(s) -> {}B out).",
+                vl.pod_in_bytes, vl.view_count, vl.out_bytes
+            );
+            let _ = writeln!(out, "    pub fn {}({param_list}) -> Result<{ret_rs}, String> {{", f.ident);
+            let _ = writeln!(out, "        let lim = self.effective_limits(limits);");
+            let _ = writeln!(out, "        let mut buf = [0u8; {}];", vl.pod_in_bytes);
+            let mut view_exprs = Vec::new();
+            for (idx, vp) in vl.params.iter().enumerate() {
+                match vp {
+                    qi_host_sdk::pod::ViewPodParam::Pod { offset, layout } => {
+                        emit_rust_encode_into(&mut out, &f.param_names[idx], layout, *offset, "        ");
+                    }
+                    qi_host_sdk::pod::ViewPodParam::View { is_raw_bytes, .. } => {
+                        if *is_raw_bytes {
+                            view_exprs.push(f.param_names[idx].clone());
+                        } else {
+                            view_exprs.push(format!("{}.as_bytes()", f.param_names[idx]));
+                        }
+                    }
+                }
+            }
+            let _ = writeln!(out, "        let views: &[&[u8]] = &[{}];", view_exprs.join(", "));
+            let _ = writeln!(out, "        let mut out_buf = [0u8; {}];", vl.out_bytes);
+            let _ = writeln!(out, "        let _m = self.program.invoke_view_pod(&self.fn_{}, &buf, views, &mut out_buf, &lim, 0).map_err(|e| e.describe(None))?;", f.ident);
+            let dec = rust_decode_expr(&vl.ret, "out_buf", 0);
+            let _ = writeln!(out, "        (|| -> Result<{ret_rs}, &'static str> {{ Ok({dec}) }})().map_err(str::to_owned)");
+            let _ = writeln!(out, "    }}\n");
         } else {
             let _ = writeln!(out, "    /// Zero-JSON `QI_BIN_ABI_V1` typed call.");
             let _ = writeln!(out, "    pub fn {}({param_list}) -> Result<{ret_rs}, String> {{", f.ident);
@@ -1749,6 +2007,12 @@ fn generate_rust_host_bridge(
     let _ = writeln!(out, "}}\n");
 
     // 4. Emit compact zero-unsafe QI_BIN_ABI_V1 primitive reader/writer helpers.
+    let needs_wire_bytes = usable_funcs.iter().any(|f| {
+        f.pod_layout.is_none()
+            && f.param_types.iter().any(|t| matches!(t, Type::BytesView))
+            && qi_host_sdk::pod::function_view_pod_layout(schema, &f.param_types, &f.return_type)
+                .is_err()
+    });
     out.push_str(
 r#"fn wire_write_raw_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -1758,7 +2022,18 @@ fn wire_write_str(out: &mut Vec<u8>, s: &str) {
     out.push(0x05);
     wire_write_raw_str(out, s);
 }
-fn wire_read_u8(buf: &[u8], pos: &mut usize) -> Result<u8, String> {
+"#);
+    if needs_wire_bytes {
+        out.push_str(
+r#"fn wire_write_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.push(0x0D);
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+"#);
+    }
+    out.push_str(
+r#"fn wire_read_u8(buf: &[u8], pos: &mut usize) -> Result<u8, String> {
     let b = *buf.get(*pos).ok_or_else(|| "unexpected EOF".to_owned())?;
     *pos += 1;
     Ok(b)
@@ -1807,6 +2082,26 @@ fn wire_read_list_len(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
     if wire_read_u8(buf, pos)? != 0x06 { return Err("expected List tag".into()); }
     Ok(wire_read_u32(buf, pos)? as usize)
 }
+fn wire_read_map_len(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
+    if wire_read_u8(buf, pos)? != 0x0A { return Err("expected Map tag".into()); }
+    Ok(wire_read_u32(buf, pos)? as usize)
+}
+fn wire_read_option_hdr(buf: &[u8], pos: &mut usize) -> Result<bool, String> {
+    match wire_read_u8(buf, pos)? {
+        0x0B | 0x00 => Ok(false),
+        0x0C => Ok(true),
+        0x09 => {
+            let name = wire_read_raw_str(buf, pos)?;
+            let cnt = wire_read_u32(buf, pos)? as usize;
+            match (name.as_str(), cnt) {
+                ("None", 0) => Ok(false),
+                ("Some", 1) => Ok(true),
+                _ => Err(format!("invalid Option variant `{name}` (arity {cnt})")),
+            }
+        }
+        other => Err(format!("expected Option tag, got 0x{other:02x}")),
+    }
+}
 fn wire_read_struct_hdr(buf: &[u8], pos: &mut usize) -> Result<(bool, usize), String> {
     let tag = wire_read_u8(buf, pos)?;
     let named = match tag {
@@ -1851,8 +2146,10 @@ fn wire_read_result_int(buf: &[u8], pos: &mut usize) -> Result<Result<i64, Strin
 fn generate_jin_inproc_bridge(
     source_name: &str,
     prefix: &str,
+    stdlib_prefix: &str,
     structs: &[BindgenStruct],
     functions: &[BindgenFunction],
+    bridge_functions: &[BridgeFunction],
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "module qi_bridge.{prefix} version 1\n");
@@ -1862,10 +2159,35 @@ fn generate_jin_inproc_bridge(
         env!("CARGO_PKG_VERSION")
     );
     let _ = writeln!(out, "# Source: {source_name}");
-    let _ = writeln!(out, "# Zero-glue pure-Jin in-process W^X x86-64 JIT + portable ARM64 VM bridge.\n");
-    let _ = writeln!(out, "import vm from \"jin_qi_vm_kernel.lyi\"");
-    let _ = writeln!(out, "import jit from \"jin_qi_jit_x64.lyi\"");
-    let _ = writeln!(out, "import fm from \"file_mmap.lyi\"\n");
+    let _ = writeln!(out, "# Dual-track pure-Jin zero-drift bridge: W^X x86-64 JIT + ARM64 VM fallback (POD)");
+    let _ = writeln!(out, "# + full QI_BIN_ABI_V1 / zero-copy BytesView execution (`std/jin_qi_vm_kernel.lyi`).\n");
+    let _ = writeln!(out, "import vm from \"{stdlib_prefix}jin_qi_vm_kernel.lyi\"");
+    let _ = writeln!(out, "import jit from \"{stdlib_prefix}jin_qi_jit_x64.lyi\"");
+    let _ = writeln!(out, "import hp from \"{stdlib_prefix}jin_qi_vm_heap.lyi\"");
+    let _ = writeln!(out, "import bw from \"{stdlib_prefix}jin_qi_bin_wire.lyi\"");
+    let _ = writeln!(out, "import fm from \"{stdlib_prefix}file_mmap.lyi\"\n");
+
+    let _ = writeln!(out, "# ---- One-time reusable workspace & scratch allocators (0 B steady-state Arena drift!) ----");
+    let _ = writeln!(out, "export func bridge_ws_new() -> Buffer");
+    let _ = writeln!(out, "    return vm.vm_ws_new()");
+    let _ = writeln!(out, "end");
+    let _ = writeln!(out, "export func bridge_vm_full_new(dyn_cap: Int) -> Buffer");
+    let _ = writeln!(out, "    return hp.vm_full_new(dyn_cap)");
+    let _ = writeln!(out, "end");
+    let _ = writeln!(out, "export func bridge_wb_new() -> Buffer");
+    let _ = writeln!(out, "    return buffer_new(8)");
+    let _ = writeln!(out, "end");
+    let _ = writeln!(out, "export func bridge_cb_new() -> Buffer");
+    let _ = writeln!(out, "    return buffer_new(8)");
+    let _ = writeln!(out, "end");
+    let _ = writeln!(out, "export func bridge_cancel_set(cb: Buffer, cancelled: Int) -> Unit");
+    let _ = writeln!(out, "    store_int(cb, 0, cancelled)");
+    let _ = writeln!(out, "end");
+    let _ = writeln!(out, "export func bridge_jit_free(jh: Buffer) -> Unit");
+    let _ = writeln!(out, "    if jit.jit_ok(jh) then");
+    let _ = writeln!(out, "        jit.jit_free(jh)");
+    let _ = writeln!(out, "    end");
+    let _ = writeln!(out, "end\n");
 
     let _ = writeln!(out, "export func load_lybc_file(path: Bytes) -> Buffer");
     let _ = writeln!(out, "    var mm: Buffer = fm.mmap_open_ro(path)");
@@ -1921,7 +2243,7 @@ fn generate_jin_inproc_bridge(
         let name = &func.ident;
         let _ = writeln!(
             out,
-            "# Typed Jin wrapper for Qi `{}` ({}B in -> {}B out)",
+            "# Track A (POD / W^X JIT + 0B-drift VM fallback): Qi `{}` ({}B in -> {}B out)",
             func.qi_name, func.layout.in_bytes, func.layout.out_bytes
         );
         let _ = writeln!(out, "export func find_{name}(prog: Buffer) -> Int");
@@ -1936,25 +2258,48 @@ fn generate_jin_inproc_bridge(
         let _ = writeln!(out, "end");
         let _ = writeln!(
             out,
-            "export func call_{name}_pod(prog: Buffer, jh: Buffer, ws: Buffer, fid: Int, in_buf: Buffer, out_buf: Buffer, max_inst: Int) -> Int"
+            "export func call_{name}_pod(prog: Buffer, jh: Buffer, ws: Buffer, wb: Buffer, cb: Buffer, fid: Int, in_buf: Buffer, out_buf: Buffer, max_inst: Int) -> Int"
         );
         let _ = writeln!(out, "    if jit.jit_ok(jh) then");
         let _ = writeln!(
             out,
-            "        return jit.jit_exec_pod_batch(jh, 1, in_buf, {}, out_buf, {}, max_inst, 0)",
+            "        return jit.jit_exec_pod_batch(jh, 1, in_buf, {}, out_buf, {}, max_inst, load_int(cb, 0))",
             func.layout.in_bytes, func.layout.out_bytes
         );
         let _ = writeln!(out, "    end");
-        let _ = writeln!(out, "    var wb: Buffer = buffer_new(8)");
-        let _ = writeln!(out, "    var cb: Buffer = buffer_new(8)");
         let _ = writeln!(
             out,
             "    return vm.lybc_exec_pod(prog, ws, fid, in_buf, 0, {}, out_buf, 0, {}, wb, max_inst, 0, cb)",
             func.layout.in_bytes, func.layout.out_bytes
         );
         let _ = writeln!(out, "end");
+        let _ = writeln!(
+            out,
+            "export func call_{name}_pod_batch(prog: Buffer, jh: Buffer, ws: Buffer, wb: Buffer, cb: Buffer, fid: Int, count: Int, in_buf: Buffer, out_buf: Buffer, max_inst: Int) -> Int"
+        );
+        let _ = writeln!(out, "    if jit.jit_ok(jh) then");
+        let _ = writeln!(
+            out,
+            "        return jit.jit_exec_pod_batch(jh, count, in_buf, count * {}, out_buf, count * {}, max_inst, load_int(cb, 0))",
+            func.layout.in_bytes, func.layout.out_bytes
+        );
+        let _ = writeln!(out, "    end");
+        let _ = writeln!(out, "    var bi: Int = 0");
+        let _ = writeln!(out, "    while bi < count do");
+        let _ = writeln!(
+            out,
+            "        var rc: Int = vm.lybc_exec_pod(prog, ws, fid, in_buf, bi * {}, {}, out_buf, bi * {}, {}, wb, max_inst, 0, cb)",
+            func.layout.in_bytes, func.layout.in_bytes, func.layout.out_bytes, func.layout.out_bytes
+        );
+        let _ = writeln!(out, "        if rc != 0 then");
+        let _ = writeln!(out, "            return rc");
+        let _ = writeln!(out, "        end");
+        let _ = writeln!(out, "        bi = bi + 1");
+        let _ = writeln!(out, "    end");
+        let _ = writeln!(out, "    return 0");
+        let _ = writeln!(out, "end");
 
-        // If all parameters and return value are scalar `Int`, also emit a direct ergonomic scalar wrapper!
+        // If all parameters and return value are scalar `Int`, also emit a zero-drift scalar helper taking pre-allocated `wb`/`cb`/`inb`/`outb`.
         let all_int = func.layout.params.iter().all(|(_, l)| matches!(l, PodLayout::Int))
             && matches!(func.layout.ret, PodLayout::Int);
         if all_int {
@@ -1970,18 +2315,75 @@ fn generate_jin_inproc_bridge(
             };
             let _ = writeln!(
                 out,
-                "export func call_{name}(prog: Buffer, jh: Buffer, ws: Buffer, fid: Int{extra}, max_inst: Int) -> Int"
+                "export func call_{name}_i64(prog: Buffer, jh: Buffer, ws: Buffer, wb: Buffer, cb: Buffer, inb: Buffer, outb: Buffer, fid: Int{extra}, max_inst: Int) -> Int"
             );
-            let _ = writeln!(out, "    var inb: Buffer = buffer_new({})", func.layout.in_bytes.max(8));
-            let _ = writeln!(out, "    var outb: Buffer = buffer_new(8)");
             for (idx, (off, _)) in func.layout.params.iter().enumerate() {
                 let _ = writeln!(out, "    store_int(inb, {off}, {})", func.param_names[idx]);
             }
-            let _ = writeln!(out, "    var rc: Int = call_{name}_pod(prog, jh, ws, fid, inb, outb, max_inst)");
+            let _ = writeln!(
+                out,
+                "    var rc: Int = call_{name}_pod(prog, jh, ws, wb, cb, fid, inb, outb, max_inst)"
+            );
             let _ = writeln!(out, "    if rc != 0 then");
             let _ = writeln!(out, "        return -900000 - rc");
             let _ = writeln!(out, "    end");
             let _ = writeln!(out, "    return load_int(outb, 0)");
+            let _ = writeln!(out, "end");
+        }
+        let _ = writeln!(out);
+    }
+
+    // Track B: Non-POD functions (String / List / Struct / Enum / Map / Option / Result)
+    // Exported in the SAME bridge file over pure-Jin `QI_BIN_ABI_V1` (`vm.lybc_exec_bin`)
+    // and zero-copy `BytesView` (`vm.lybc_exec_str_view`) with 0 B Arena drift!
+    let pod_names: BTreeSet<&str> = functions.iter().map(|f| f.qi_name.as_str()).collect();
+    for bf in bridge_functions {
+        if pod_names.contains(bf.qi_name.as_str()) {
+            continue;
+        }
+        let name = &bf.ident;
+        let _ = writeln!(
+            out,
+            "# Track B (Pure-Jin QI_BIN_ABI_V1 / zero-copy BytesView, 0 B Arena drift): Qi `{}` (arity {})",
+            bf.qi_name,
+            bf.param_types.len()
+        );
+        let _ = writeln!(out, "export func find_{name}(prog: Buffer) -> Int");
+        let _ = writeln!(out, "    return vm.lybc_find_function(prog, \"{}\")", bf.qi_name);
+        let _ = writeln!(out, "end");
+        let _ = writeln!(
+            out,
+            "export func call_{name}_bin(prog: Buffer, vm_full: Buffer, wb: Buffer, cb: Buffer, fid: Int, req_buf: Buffer, req_len: Int, resp_buf: Buffer, resp_cap: Int, max_inst: Int) -> Int"
+        );
+        let _ = writeln!(
+            out,
+            "    return vm.lybc_exec_bin(prog, vm_full, fid, req_buf, 0, req_len, resp_buf, 0, resp_cap, wb, max_inst, 0, cb)"
+        );
+        let _ = writeln!(out, "end");
+        if bf.param_types.len() == 1 && matches!(bf.param_types[0], Type::String | Type::BytesView) {
+            let _ = writeln!(
+                out,
+                "# Zero-copy single-String BytesView fast entrypoint (0 bytes copied from host buffer!)"
+            );
+            let _ = writeln!(
+                out,
+                "export func call_{name}_str_view(prog: Buffer, vm_full: Buffer, cb: Buffer, fid: Int, view_buf: Buffer, voff: Int, vlen: Int, max_inst: Int) -> Int"
+            );
+            let _ = writeln!(
+                out,
+                "    return vm.lybc_exec_str_view(prog, vm_full, fid, view_buf, voff, vlen, max_inst, 0, cb)"
+            );
+            let _ = writeln!(out, "end");
+            let _ = writeln!(
+                out,
+                "export func call_{name}_str(prog: Buffer, vm_full: Buffer, wb: Buffer, cb: Buffer, req_buf: Buffer, resp_buf: Buffer, resp_cap: Int, fid: Int, text: Bytes, max_inst: Int) -> Int"
+            );
+            let _ = writeln!(out, "    var p0: Int = bw.wire_begin_req(req_buf, 1)");
+            let _ = writeln!(out, "    var p1: Int = bw.wire_put_str(req_buf, p0, text)");
+            let _ = writeln!(
+                out,
+                "    return vm.lybc_exec_bin(prog, vm_full, fid, req_buf, 0, p1, resp_buf, 0, resp_cap, wb, max_inst, 0, cb)"
+            );
             let _ = writeln!(out, "end");
         }
         let _ = writeln!(out);

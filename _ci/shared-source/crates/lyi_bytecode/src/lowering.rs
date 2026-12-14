@@ -658,7 +658,11 @@ fn lower_expression(
         | TypedExprKind::SystemCall { .. }
         | TypedExprKind::StructConstruct { .. }
         | TypedExprKind::FieldRead { .. }
-        | TypedExprKind::EnumConstruct { .. } => Err(BytecodeLoweringError::UnsupportedNamedType {
+        | TypedExprKind::EnumConstruct { .. }
+        | TypedExprKind::ViewLen { .. }
+        | TypedExprKind::LoadViewU8 { .. }
+        | TypedExprKind::LoadRodataU32 { .. }
+        | TypedExprKind::ScanRodataAc { .. } => Err(BytecodeLoweringError::UnsupportedNamedType {
             function: owner.id,
             span: expression.span,
         }),
@@ -1552,6 +1556,7 @@ mod controlled_lowering {
         PatternOutsideArm,
         ReadOnlyPattern,
         InvalidList,
+        InvalidRodataTable,
         SystemOperationNotAllowed,
         InvalidSystemPrelude,
         ControlAborted,
@@ -2477,6 +2482,17 @@ mod controlled_lowering {
                             meter.pending(&mut pending, Check::Expression(value))?;
                         }
                         TypedExprKind::ListNew { .. } => {}
+                        TypedExprKind::ViewLen { view }
+                        | TypedExprKind::ScanRodataAc { view, .. } => {
+                            meter.pending(&mut pending, Check::Expression(view))?;
+                        }
+                        TypedExprKind::LoadViewU8 { view, index } => {
+                            meter.pending(&mut pending, Check::Expression(index))?;
+                            meter.pending(&mut pending, Check::Expression(view))?;
+                        }
+                        TypedExprKind::LoadRodataU32 { index, .. } => {
+                            meter.pending(&mut pending, Check::Expression(index))?;
+                        }
                         TypedExprKind::String(_)
                         | TypedExprKind::Bool(_)
                         | TypedExprKind::Int(_)
@@ -2871,6 +2887,38 @@ mod controlled_lowering {
                     TypedLoweringErrorKind::InvalidTryReturn,
                 )
             }
+            TypedExprKind::ViewLen { view } => {
+                if !matches!(view.ty, Type::BytesView | Type::String) {
+                    return Err(meter.error(operand));
+                }
+                meter.require_type(&expression.ty, &Type::Int, annotation)
+            }
+            TypedExprKind::LoadViewU8 { view, index } => {
+                if !matches!(view.ty, Type::BytesView | Type::String) {
+                    return Err(meter.error(operand));
+                }
+                meter.require_type(&index.ty, &Type::Int, operand)?;
+                meter.require_type(&expression.ty, &Type::Int, annotation)
+            }
+            TypedExprKind::LoadRodataU32 { table_id, index } => {
+                if (*table_id as usize) >= program.rodata_tables().len() {
+                    return Err(meter.error(TypedLoweringErrorKind::InvalidRodataTable));
+                }
+                meter.require_type(&index.ty, &Type::Int, operand)?;
+                meter.require_type(&expression.ty, &Type::Int, annotation)
+            }
+            TypedExprKind::ScanRodataAc { table_id, view } => {
+                let Some(tbl) = program.rodata_tables().get(*table_id as usize) else {
+                    return Err(meter.error(TypedLoweringErrorKind::InvalidRodataTable));
+                };
+                if tbl.kind != lyi_hir::RodataTableKind::AcDfaV1 {
+                    return Err(meter.error(TypedLoweringErrorKind::InvalidRodataTable));
+                }
+                if !matches!(view.ty, Type::BytesView | Type::String) {
+                    return Err(meter.error(operand));
+                }
+                meter.require_type(&expression.ty, &Type::Bool, annotation)
+            }
         }
     }
 
@@ -3123,6 +3171,16 @@ mod controlled_lowering {
                 Type::OptionInt => Instruction::TryOptionInt { span },
                 Type::ResultInt => Instruction::TryResultInt { span },
                 _ => return Err(meter.error(TypedLoweringErrorKind::InvalidTryContainer)),
+            },
+            TypedExprKind::ViewLen { .. } => Instruction::ViewLen { span },
+            TypedExprKind::LoadViewU8 { .. } => Instruction::LoadViewU8 { span },
+            TypedExprKind::LoadRodataU32 { table_id, .. } => Instruction::LoadRodataU32 {
+                table_id: *table_id,
+                span,
+            },
+            TypedExprKind::ScanRodataAc { table_id, .. } => Instruction::ScanRodataAc {
+                table_id: *table_id,
+                span,
             },
             // Only compound expressions are scheduled as AfterExpression.
             TypedExprKind::String(_)
@@ -3558,6 +3616,20 @@ mod controlled_lowering {
                             meter.pending(&mut pending, Emit::AfterExpression(expression))?;
                             meter.pending(&mut pending, Emit::Expression(value))?;
                         }
+                        TypedExprKind::ViewLen { view }
+                        | TypedExprKind::ScanRodataAc { view, .. } => {
+                            meter.pending(&mut pending, Emit::AfterExpression(expression))?;
+                            meter.pending(&mut pending, Emit::Expression(view))?;
+                        }
+                        TypedExprKind::LoadViewU8 { view, index } => {
+                            meter.pending(&mut pending, Emit::AfterExpression(expression))?;
+                            meter.pending(&mut pending, Emit::Expression(index))?;
+                            meter.pending(&mut pending, Emit::Expression(view))?;
+                        }
+                        TypedExprKind::LoadRodataU32 { index, .. } => {
+                            meter.pending(&mut pending, Emit::AfterExpression(expression))?;
+                            meter.pending(&mut pending, Emit::Expression(index))?;
+                        }
                     }
                 }
                 Emit::AfterExpression(expression) => {
@@ -3703,6 +3775,10 @@ mod controlled_lowering {
                 | Instruction::PatternExecNative { .. }
                 | Instruction::JsonQueryNative { .. }
                 | Instruction::NetInspectNative { .. }
+                | Instruction::LoadViewU8 { .. }
+                | Instruction::LoadRodataU32 { .. }
+                | Instruction::ViewLen { .. }
+                | Instruction::ScanRodataAc { .. }
                 | Instruction::IntLess { .. }
                 | Instruction::IntLessOrEqual { .. }
                 | Instruction::IntGreater { .. }
@@ -3816,7 +3892,28 @@ mod controlled_lowering {
         let entry = validate_structure(program, &mut meter)?;
         for function in &program.functions {
             meter.charge(1)?;
+            if function.return_type == Type::BytesView {
+                meter.locate(Some(function.id), Some(function.span));
+                return Err(meter.error(TypedLoweringErrorKind::InvalidReturn));
+            }
             validate_function(program, function, &mut meter)?;
+        }
+        let mut rodata_tables = Vec::new();
+        for table in program.rodata_tables() {
+            meter.charge(1 + (table.data.len() as u64) / 64)?;
+            table
+                .validate()
+                .map_err(|_| meter.error(TypedLoweringErrorKind::InvalidRodataTable))?;
+            meter.workspace_bytes = meter
+                .workspace_bytes
+                .checked_add(table.data.len() as u64)
+                .ok_or_else(|| meter.overflow())?;
+            if meter.workspace_bytes > meter.options.max_workspace_bytes {
+                return Err(meter.error(TypedLoweringErrorKind::LimitExceeded {
+                    kind: TypedLoweringLimitKind::WorkspaceBytes,
+                }));
+            }
+            meter.push(&mut rodata_tables, table.clone())?;
         }
         let mut functions = Vec::new();
         let mut signatures = Vec::new();
@@ -3866,7 +3963,8 @@ mod controlled_lowering {
             },
             schema,
             Some(signatures),
-        ))
+        )
+        .with_rodata_tables(rodata_tables))
     }
 
     #[cfg(test)]
@@ -3988,7 +4086,11 @@ mod controlled_lowering {
                     StdlibFunction::ResultOkInt,
                     vec![TypedExpr::integer(span(), 3)],
                 ),
-                Type::Unit | Type::Named(_) | Type::Function(_) | Type::List(_) => {
+                Type::Unit
+                | Type::Named(_)
+                | Type::Function(_)
+                | Type::List(_)
+                | Type::BytesView => {
                     panic!("test needs a scalar literal")
                 }
             }

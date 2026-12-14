@@ -69,6 +69,16 @@
       "source": "v16.qi",
       "source_sha256": "547c0e7d30d1ee8dbf5de379cec4f425e0d18512a5bc4b873f6d2f379b268fef",
       "version": 16
+    },
+    {
+      "bytes": 4392,
+      "expected_stdout": "v17:22:97:true:false\n",
+      "origin": "Explicit current shared v17 writer (opaque non-escaping BytesView, Section 5 .rodata_tbl U32Array/AcDfaV1, opcodes 102..105); frozen fixture for compatibility verification",
+      "path": "v17.lybc",
+      "sha256": "07bcf4f03b0fcf56fb9a949cce99148d25105a0853b5f282b2f8f52c60767dde",
+      "source": "v17.qi",
+      "source_sha256": "c911b6804bdd6219a9b53500b476f3fded604f2d55a76975eb1229c206a4423d",
+      "version": 17
     }
   ],
   "format_version": 1,

@@ -23,7 +23,10 @@ pub use model::{
 
 // These are the same HIR identities, not a second schema or type layer.
 pub use lyi_hir::schema::ListTypeId;
-pub use lyi_hir::{schema, FiniteFloat, FloatError, SystemOperation, Type};
+pub use lyi_hir::{
+    schema, FiniteFloat, FloatError, RodataTable, RodataTableKind, RodataValidationError,
+    SystemOperation, Type, MAX_RODATA_TABLE_BYTES,
+};
 pub use verifier::{
     prepare_application, prepare_application_controlled, prepare_program,
     prepare_program_controlled, PreparationError, PreparationErrorKind, PreparationLimitKind,

@@ -12,6 +12,9 @@
 #[path = "../../../examples/psr_typed_workflow_v2/psr_planner_qi_host_bridge.rs"]
 mod psr_bridge;
 
+#[path = "../../../examples/psr_typed_workflow_v2/psr_liucheng_v2_qi_host_bridge.rs"]
+mod psr_liucheng_v2_bridge;
+
 use psr_bridge::{
     BrushStrokePod, CreativeDomain, PsrPlannerBridge, SceneSnapshot, StepAction,
 };
@@ -192,6 +195,48 @@ fn generated_psr_rust_bridge_compiles_and_executes_qicart_v2_bin_and_pod_zero_js
     assert!((brush.effective_radius - 34.0).abs() < 1e-9);
     assert!((brush.effective_opacity - 0.41).abs() < 1e-9);
     assert!((brush.spacing_px - 5.44).abs() < 1e-9);
+
+    // 5. Generic Result<ScenePlan, String> + Option<String> + Map<String, Float> (v2.0-M2!)
+    let checked_ok = bridge
+        .plan_scene_checked(
+            &SceneSnapshot {
+                domain: CreativeDomain::Photo,
+                asset_name: "studio_raw.dng".to_owned(),
+                poly_count: 0,
+                exposure_ev: -0.5,
+                noise_floor_db: -52.0,
+                target_fps: 60,
+                allow_destructive: false,
+            },
+            &Some("filmic_pro".to_owned()),
+            &vec![("intensity".to_owned(), 1.75)],
+            &limits,
+        )
+        .expect("wire call plan_scene_checked")
+        .expect("Ok(ScenePlan)");
+    assert!(checked_ok.summary.contains("[preset=filmic_pro]"));
+    assert!((checked_ok.steps[0].intensity - 1.75).abs() < 1e-9);
+
+    let checked_err = bridge
+        .plan_scene_checked(
+            &SceneSnapshot {
+                domain: CreativeDomain::Photo,
+                asset_name: String::new(),
+                poly_count: 0,
+                exposure_ev: 0.0,
+                noise_floor_db: -50.0,
+                target_fps: 60,
+                allow_destructive: false,
+            },
+            &None,
+            &Vec::new(),
+            &limits,
+        )
+        .expect("wire call plan_scene_checked Err");
+    assert!(
+        checked_err.is_err(),
+        "empty asset_name must return Result::Err"
+    );
 }
 
 #[test]
@@ -384,4 +429,67 @@ fn bench_v20_m1_release_metrics() {
         "BENCH_V20_M1 agent_loop_e2e_ms={:.2}",
         dt_agent * 1e3 / iters_agent as f64
     );
+}
+
+#[test]
+fn psr_liucheng_v2_dropin_generic_bridge_replaces_bitpacking_zero_unsafe() {
+    use psr_liucheng_v2_bridge::{LightingRig, PsrLiuchengV2Bridge, RgbaColor};
+
+    let src = include_str!("../../../examples/psr_typed_workflow_v2/psr_liucheng_dropin.qi");
+    let bridge = PsrLiuchengV2Bridge::from_source(src).expect("bind PsrLiuchengV2Bridge");
+    let limits = OperationLimits::default();
+
+    // 1. Native Result<RgbaColor, String> replacing `r*16777216+...` bit-packing & `-1` sentinel
+    let ok_rgba = bridge
+        .validate_fill_rgba(255, 128, 64, 255, &limits)
+        .expect("call validate_fill_rgba");
+    assert_eq!(
+        ok_rgba,
+        Ok(RgbaColor {
+            r: 255,
+            g: 128,
+            b: 64,
+            a: 255
+        })
+    );
+    let err_rgba = bridge
+        .validate_fill_rgba(300, 0, 0, 255, &limits)
+        .expect("call invalid rgba");
+    assert!(err_rgba.is_err());
+
+    // 2. Native Map<String, Int> overrides + Result<GlowParams, String>
+    let glow = bridge
+        .validate_glow(
+            500,
+            1000,
+            &vec![("threshold".to_owned(), 750), ("intensity".to_owned(), 4200)],
+            &limits,
+        )
+        .expect("call validate_glow")
+        .expect("valid glow");
+    assert_eq!(glow.threshold_permille, 750);
+    assert_eq!(glow.intensity_permille, 4200);
+
+    // 3. Native Option<String> preset override + Result<GradientPreset, String>
+    let g_def = bridge
+        .validate_gradient(&None, 90, &limits)
+        .expect("call default gradient")
+        .expect("valid default gradient");
+    assert_eq!(g_def.preset_name, "studio_soft");
+    assert_eq!(g_def.angle_deg, 90);
+    let g_custom = bridge
+        .validate_gradient(&Some("cinema_sunset".to_owned()), 180, &limits)
+        .expect("call custom gradient")
+        .expect("valid custom gradient");
+    assert_eq!(g_custom.preset_name, "cinema_sunset");
+
+    // 4. Native Result<LightingRig, String> typed enum
+    let rig = bridge
+        .select_lighting_rig(2, &limits)
+        .expect("call select_lighting_rig");
+    assert_eq!(rig, Ok(LightingRig::RimDramatic));
+    let bad_rig = bridge
+        .select_lighting_rig(99, &limits)
+        .expect("call invalid lighting rig");
+    assert!(bad_rig.is_err());
 }

@@ -489,6 +489,14 @@ impl Inspection {
                 }
                 name
             }
+            CheckedValueKind::BytesView => {
+                let len = self
+                    .values
+                    .as_view_bytes(value)
+                    .map(|b| b.len())
+                    .unwrap_or(0);
+                format!("BytesView({len} bytes)")
+            }
         };
         let reference = if children {
             let copy = self

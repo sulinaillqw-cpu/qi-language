@@ -111,6 +111,14 @@ struct Analyzer<'u, 'o> {
     /// Per-operation internal functions, never entered in source name lookup
     /// or recursive source-return inference. Appended after all source IDs.
     comparison_helpers: Vec<TypedFunction>,
+    /// Shared v17 compile-time read-only constant tables (`.rodata_tbl`).
+    rodata_tables: Vec<lyi_hir::RodataTable>,
+    /// Deduplication map from packed `\x1F`-delimited AC pattern key to `table_id`.
+    rodata_ac_dedup: HashMap<String, u32>,
+    /// When `true` (default v17), `String` Auto-AC chains emit Section 5 `.rodata_tbl`
+    /// `ScanRodataAc`. When `false` (`--artifact-version 16`), `String` Auto-AC falls back
+    /// cleanly to v16 `PatternExecNative (mode 10)` so Jin v36.5 (`ver <= 16, sec == 4`) loads it.
+    emit_rodata_ac: bool,
 }
 
 /// Existing typed control flow implements these without shared IR changes.
@@ -161,21 +169,22 @@ struct FnContext {
 
 /// Runs the full semantic pass and lowers to the shared typed program.
 pub fn analyze_units(units: &[SourceUnit]) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, false, None, None, crate::dce::DcePolicy::PruneQiStd)
+    analyze_units_profile(units, false, None, None, crate::dce::DcePolicy::PruneQiStd, true)
 }
 
-pub(crate) fn analyze_units_indexed(
+pub(crate) fn analyze_units_indexed_compat(
     units: &[SourceUnit],
     observe: Option<&dyn Fn(u64) -> bool>,
     definitions: Option<&DefinitionIndex>,
     dce: crate::dce::DcePolicy,
+    emit_rodata_ac: bool,
 ) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, false, observe, definitions, dce)
+    analyze_units_profile(units, false, observe, definitions, dce, emit_rodata_ac)
 }
 
 /// Explicit system/application analysis; no implicit changes to ordinary main.
 pub fn analyze_application_units(units: &[SourceUnit]) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, true, None, None, crate::dce::DcePolicy::PruneQiStd)
+    analyze_units_profile(units, true, None, None, crate::dce::DcePolicy::PruneQiStd, true)
 }
 
 pub(crate) fn analyze_application_units_observed(
@@ -183,7 +192,7 @@ pub(crate) fn analyze_application_units_observed(
     observe: Option<&dyn Fn(u64) -> bool>,
     dce: crate::dce::DcePolicy,
 ) -> Result<TypedProgram, Vec<SemanticError>> {
-    analyze_units_profile(units, true, observe, None, dce)
+    analyze_units_profile(units, true, observe, None, dce, true)
 }
 
 fn is_qi_std_dep(path: &str) -> bool {
@@ -200,6 +209,7 @@ fn analyze_units_profile(
     observe: Option<&dyn Fn(u64) -> bool>,
     definitions: Option<&DefinitionIndex>,
     dce: crate::dce::DcePolicy,
+    emit_rodata_ac: bool,
 ) -> Result<TypedProgram, Vec<SemanticError>> {
     let normalized =
         modules::resolve_units(units, observe, definitions).map_err(|error| vec![error])?;
@@ -231,6 +241,7 @@ fn analyze_units_profile(
         effective_dce,
         observe,
         definitions,
+        emit_rodata_ac,
     )
     .and_then(|analyzer| analyzer.run())
     {
@@ -269,6 +280,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         dce: crate::dce::DcePolicy,
         observe: Option<&'o dyn Fn(u64) -> bool>,
         definitions: Option<&'o DefinitionIndex>,
+        emit_rodata_ac: bool,
     ) -> Result<Self, SemanticError> {
         let (schema, type_names) = collect_schema(units, application, observe)?;
         let mut signatures = Vec::new();
@@ -317,11 +329,21 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                             Ok(ty)
                         })
                         .collect::<Result<_, _>>()?,
-                    declared_return: decl
-                        .declared_return
-                        .as_ref()
-                        .map(|ty| resolve_type(ty, schema.as_ref(), &type_names))
-                        .transpose()?,
+                    declared_return: {
+                        let ret = decl
+                            .declared_return
+                            .as_ref()
+                            .map(|ty| resolve_type(ty, schema.as_ref(), &type_names))
+                            .transpose()?;
+                        if ret == Some(Type::BytesView) {
+                            return Err(semantic(
+                                "QI4603",
+                                "read-only `BytesView` cannot be returned from a function",
+                                decl.name_span,
+                            ));
+                        }
+                        ret
+                    },
                 });
             }
         }
@@ -343,6 +365,9 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             states: vec![TypedState::Pending; count],
             typed: vec![None; count],
             comparison_helpers: Vec::new(),
+            rodata_tables: Vec::new(),
+            rodata_ac_dedup: HashMap::new(),
+            emit_rodata_ac,
         })
     }
 
@@ -519,7 +544,7 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
             functions.extend(self.comparison_helpers);
 
-            return Ok(match self.schema {
+            let built = match self.schema {
                 Some(schema) => TypedProgram::with_schema(
                     FunctionId::new(entry as u32),
                     modules,
@@ -527,7 +552,8 @@ impl<'u, 'o> Analyzer<'u, 'o> {
                     schema,
                 ),
                 None => TypedProgram::new(FunctionId::new(entry as u32), modules, functions),
-            });
+            };
+            return Ok(built.with_rodata_tables(self.rodata_tables));
         }
 
         // Compact surviving reachable functions densely (0..K) while keeping
@@ -592,10 +618,36 @@ impl<'u, 'o> Analyzer<'u, 'o> {
         }
 
         let new_entry = remap[&(entry as u32)];
-        Ok(match self.schema {
+        let built = match self.schema {
             Some(schema) => TypedProgram::with_schema(new_entry, modules, functions, schema),
             None => TypedProgram::new(new_entry, modules, functions),
-        })
+        };
+        Ok(built.with_rodata_tables(self.rodata_tables))
+    }
+
+    /// Compiles and deduplicates a compile-time `AcDfaV1` `.rodata_tbl` entry.
+    pub(super) fn intern_rodata_ac_table(
+        &mut self,
+        patterns: &[&str],
+        span: Span,
+    ) -> Result<u32, SemanticError> {
+        let key = patterns.join("\x1F");
+        if let Some(&existing) = self.rodata_ac_dedup.get(&key) {
+            return Ok(existing);
+        }
+        let table = lyi_hir::RodataTable::compile_ac_dfa(patterns, false).map_err(|err| {
+            semantic(
+                "QI4604",
+                format!("failed to compile .rodata_tbl Auto-AC DFA: {err}"),
+                span,
+            )
+        })?;
+        let id = u32::try_from(self.rodata_tables.len()).map_err(|_| {
+            semantic("QI4604", ".rodata_tbl count overflow", span)
+        })?;
+        self.rodata_tables.push(table);
+        self.rodata_ac_dedup.insert(key, id);
+        Ok(id)
     }
 
     /// Coerces a concrete nominal value `T` into an interface vtable `I`
@@ -743,6 +795,13 @@ impl<'u, 'o> Analyzer<'u, 'o> {
 
         // A value-returning function must return on every reachable path.
         let return_type = context.return_type.unwrap_or(Type::Unit);
+        if return_type == Type::BytesView {
+            return Err(semantic(
+                "QI4603",
+                "read-only `BytesView` cannot be returned from a function",
+                self.decl_of(index).map(|decl| decl.name_span).unwrap(),
+            ));
+        }
         if return_type != Type::Unit && !block_returns(&body_decls) {
             return Err(SemanticError {
                 code: "QI4108",
@@ -4204,6 +4263,65 @@ impl<'u, 'o> Analyzer<'u, 'o> {
             }
             return self.type_structure(context, callee, callee_span, &[], None, call_span);
         }
+        if callee == "view_len" {
+            if args.len() != 1 {
+                return Err(semantic(
+                    "QI4006",
+                    format!("`view_len` takes 1 argument(s), found {}", args.len()),
+                    call_span,
+                ));
+            }
+            let view = self.type_expr(context, &args[0])?;
+            if !matches!(view.ty, Type::BytesView | Type::String) {
+                return Err(semantic(
+                    "QI4102",
+                    format!(
+                        "`view_len` expects BytesView or String, found {}",
+                        view.ty.name()
+                    ),
+                    args[0].span,
+                ));
+            }
+            return Ok(TypedExpr::view_len(call_span, view));
+        }
+        if callee == "load_view_u8" {
+            if args.len() != 2 {
+                return Err(semantic(
+                    "QI4006",
+                    format!("`load_view_u8` takes 2 argument(s), found {}", args.len()),
+                    call_span,
+                ));
+            }
+            let view = self.type_expr(context, &args[0])?;
+            let before = context.pending_stmts.len();
+            let idx = self.type_expr(context, &args[1])?;
+            let mut prev = vec![view];
+            if context.pending_stmts.len() > before {
+                self.spill_earlier_exprs(context, before, &mut prev);
+            }
+            let view = prev.pop().unwrap();
+            if !matches!(view.ty, Type::BytesView | Type::String) {
+                return Err(semantic(
+                    "QI4102",
+                    format!(
+                        "`load_view_u8` expects BytesView or String as argument 1, found {}",
+                        view.ty.name()
+                    ),
+                    args[0].span,
+                ));
+            }
+            if idx.ty != Type::Int {
+                return Err(semantic(
+                    "QI4102",
+                    format!(
+                        "`load_view_u8` expects Int as argument 2, found {}",
+                        idx.ty.name()
+                    ),
+                    args[1].span,
+                ));
+            }
+            return Ok(TypedExpr::load_view_u8(call_span, view, idx));
+        }
         if let Some(builtin) = builtin_by_name(callee) {
             return self.type_builtin(context, builtin, args, call_span);
         }
@@ -5254,6 +5372,13 @@ fn typed_expr_contains_try(expr: &TypedExpr) -> bool {
             payloads.iter().any(typed_expr_contains_try)
         }
         TypedExprKind::Closure { captures, .. } => captures.iter().any(typed_expr_contains_try),
+        TypedExprKind::ViewLen { view } | TypedExprKind::ScanRodataAc { view, .. } => {
+            typed_expr_contains_try(view)
+        }
+        TypedExprKind::LoadViewU8 { view, index } => {
+            typed_expr_contains_try(view) || typed_expr_contains_try(index)
+        }
+        TypedExprKind::LoadRodataU32 { index, .. } => typed_expr_contains_try(index),
         TypedExprKind::Bool(_)
         | TypedExprKind::Int(_)
         | TypedExprKind::Float(_)
@@ -5410,6 +5535,7 @@ fn resolve_type(
         TypeName::Named { name, .. } if name == "Unit" => Type::Unit,
         TypeName::Named { name, .. } if name == "OptionInt" => Type::OptionInt,
         TypeName::Named { name, .. } if name == "ResultInt" => Type::ResultInt,
+        TypeName::Named { name, .. } if name == "BytesView" => Type::BytesView,
         TypeName::Named { name, span } => {
             let raw = names
                 .get(name)
@@ -5457,7 +5583,7 @@ fn semantic(code: &'static str, message: impl Into<String>, span: Span) -> Seman
 fn is_scalar_type_name(name: &str) -> bool {
     matches!(
         name,
-        "String" | "Bool" | "Int" | "Float" | "Unit" | "OptionInt" | "ResultInt"
+        "String" | "Bool" | "Int" | "Float" | "Unit" | "OptionInt" | "ResultInt" | "BytesView"
     )
 }
 
@@ -5484,6 +5610,13 @@ fn raw_type(ty: &TypeName, names: &HashMap<String, u32>) -> Result<RawType, Sema
         TypeName::Named { name, .. } if name == "ResultInt" => RawType::ResultInt,
         TypeName::Named { name, span } if name == "Unit" => {
             return Err(semantic("QI4101", "unknown type `Unit`", *span));
+        }
+        TypeName::Named { name, span } if name == "BytesView" => {
+            return Err(semantic(
+                "QI4603",
+                "read-only `BytesView` cannot escape into structs, enums, lists, maps, or closures",
+                *span,
+            ));
         }
         TypeName::Named { name, span } => RawType::Named(
             *names

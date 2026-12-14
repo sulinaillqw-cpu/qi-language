@@ -82,7 +82,7 @@ fn build_and_consume_shared_checked_artifact_outside_project() {
     let version = fixture.qi(&["--version"]);
     success(&version);
     assert!(text(&version.stdout).contains(&format!(
-        "reads v10/v11/v12/v13/v14/v15/v{}",
+        "reads v10/v11/v12/v13/v14/v15/v16/v{}",
         lyi_build::LATEST_ARTIFACT_FORMAT_VERSION
     )));
     fixture.project("fun main() {\n    println(\"制品 😀\")\n}\n");
@@ -475,10 +475,10 @@ fn legacy_v10_and_non_float_v11_artifacts_remain_consumable() {
     let old = fixture.qi(&["run-artifact", "legacy-v10.lybc"]);
     success(&old);
     assert_eq!(text(&old.stdout).trim_end(), "compat");
-    success(&fixture.qi(&["build", "--out", "latest.lybc"]));
-    // The no-Float v12 sections retain the v11 representation. Select its
+    success(&fixture.qi(&["build", "--artifact-version", "16", "--out", "compat16.lybc"]));
+    // The 4-section v16 envelope shares the 128-byte header with v11..v16. Select its
     // historical envelope version to exercise the actual v11 decoder path.
-    let mut v11 = fs::read(fixture.root.join("latest.lybc")).unwrap();
+    let mut v11 = fs::read(fixture.root.join("compat16.lybc")).unwrap();
     let start = lyi_build::ARTIFACT_MAGIC.len();
     v11[start..start + 2].copy_from_slice(&lyi_build::NEW_ARTIFACT_FORMAT_VERSION.to_le_bytes());
     fs::write(fixture.root.join("compat-v11.lybc"), v11).unwrap();

@@ -224,7 +224,9 @@ fn opt_in_daemon_serves_check_and_run_and_stops_cleanly() {
     assert_eq!(v1["running"], serde_json::json!(true));
     assert!(v1["udp_port"].as_u64().unwrap_or(0) > 0);
     assert!(v1["requests_served"].as_u64().unwrap_or(0) >= 2);
-    assert!(v1["jqn_udp_requests"].as_u64().unwrap_or(0) >= 2);
+    let jqn_total = v1["jqn_stream_requests"].as_u64().unwrap_or(0)
+        + v1["jqn_udp_requests"].as_u64().unwrap_or(0);
+    assert!(jqn_total >= 2);
 
     // Second run hits Wave-Particle in-memory hot slot.
     let run_hot = Command::new(qi_bin())

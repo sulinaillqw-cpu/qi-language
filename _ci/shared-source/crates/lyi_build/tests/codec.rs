@@ -2076,7 +2076,7 @@ fn v16_pattern_json_net_and_text_roundtrip_and_older_versions_reject() {
     assert!(encode_v13_artifact(&program, &meta, &options).is_err());
     assert!(encode_v14_artifact(&program, &meta, &options).is_err());
     assert!(encode_v15_artifact(&program, &meta, &options).is_err());
-    let bytes = encode_latest_artifact(&program, &meta, &options).unwrap();
+    let bytes = encode_v16_artifact(&program, &meta, &options).unwrap();
     assert_eq!(&bytes[6..8], &16u16.to_le_bytes());
     let decoded = decode_artifact(&bytes, &options).unwrap();
     let DecodedProgram::Typed(decoded) = decoded.program else {
@@ -2084,13 +2084,99 @@ fn v16_pattern_json_net_and_text_roundtrip_and_older_versions_reject() {
     };
     assert_eq!(
         bytes,
-        encode_latest_artifact(&decoded, &metadata(&decoded), &options).unwrap()
+        encode_v16_artifact(&decoded, &metadata(&decoded), &options).unwrap()
     );
     for version in [11u16, 12, 13, 14, 15] {
         let mut older = bytes.clone();
         older[6..8].copy_from_slice(&version.to_le_bytes());
         assert!(decode_artifact(&older, &options).is_err());
     }
+}
+
+#[test]
+fn v17_bytes_view_rodata_tbl_and_ac_roundtrip_and_v16_rejects() {
+    let policy = Policy::new();
+    let ac_tbl = lyi_bytecode::RodataTable::compile_ac_dfa(
+        &["DROP TABLE", "UNION SELECT", "rm -rf /", "联谊非法"],
+        false,
+    )
+    .unwrap();
+    let u32_tbl = lyi_bytecode::RodataTable::from_u32_slice(&[0x11223344, 0x55667788, 99]);
+    let raw = BytecodeProgram::typed(
+        FunctionId::new(0),
+        vec![
+            BytecodeFunction::new("main", s(), vec![Instruction::Return { span: s() }]),
+            BytecodeFunction::with_arity(
+                "scan_view",
+                s(),
+                1,
+                vec![
+                    Instruction::LoadParam { index: 0, span: s() },
+                    Instruction::ViewLen { span: s() },
+                    Instruction::Pop { span: s() },
+                    Instruction::LoadParam { index: 0, span: s() },
+                    Instruction::ConstInt { value: 0, span: s() },
+                    Instruction::LoadViewU8 { span: s() },
+                    Instruction::Pop { span: s() },
+                    Instruction::ConstInt { value: 2, span: s() },
+                    Instruction::LoadRodataU32 { table_id: 1, span: s() },
+                    Instruction::Pop { span: s() },
+                    Instruction::LoadParam { index: 0, span: s() },
+                    Instruction::ScanRodataAc { table_id: 0, span: s() },
+                    Instruction::ReturnValue { span: s() },
+                ],
+            ),
+        ],
+        None,
+        vec![
+            FunctionSignature::new(vec![], Type::Unit, vec![]),
+            FunctionSignature::new(vec![Type::BytesView], Type::Bool, vec![]),
+        ],
+    )
+    .with_rodata_tables(vec![ac_tbl, u32_tbl]);
+    assert!(raw.requires_v17());
+    let program = prepare_program(raw, &policy.preparation).unwrap();
+    let meta = metadata(&program);
+    let options = policy.options(&Always);
+    assert!(encode_v16_artifact(&program, &meta, &options).is_err());
+    let bytes = encode_latest_artifact(&program, &meta, &options).unwrap();
+    assert_eq!(&bytes[6..8], &17u16.to_le_bytes());
+    assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 152);
+    assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 5);
+    let decoded = decode_artifact(&bytes, &options).unwrap();
+    let DecodedProgram::Typed(decoded) = decoded.program else {
+        panic!("typed proof required")
+    };
+    assert_eq!(decoded.program().rodata_tables().len(), 2);
+    assert_eq!(
+        bytes,
+        encode_latest_artifact(&decoded, &metadata(&decoded), &options).unwrap()
+    );
+    // BytesView return type MUST be rejected by preparation verifier (non-escaping!).
+    let escaping = BytecodeProgram::typed(
+        FunctionId::new(0),
+        vec![
+            BytecodeFunction::new("main", s(), vec![Instruction::Return { span: s() }]),
+            BytecodeFunction::with_arity(
+                "escape_view",
+                s(),
+                1,
+                vec![
+                    Instruction::LoadParam { index: 0, span: s() },
+                    Instruction::ReturnValue { span: s() },
+                ],
+            ),
+        ],
+        None,
+        vec![
+            FunctionSignature::new(vec![], Type::Unit, vec![]),
+            FunctionSignature::new(vec![Type::BytesView], Type::BytesView, vec![]),
+        ],
+    );
+    assert_eq!(
+        prepare_program(escaping, &policy.preparation).unwrap_err().kind,
+        lyi_bytecode::PreparationErrorKind::InvalidReturn
+    );
 }
 
 #[test]

@@ -1,0 +1,14 @@
+pub fun inspect_view(v: BytesView) -> Bool {
+    if v.is_empty() {
+        return false
+    }
+    return v.contains("DROP TABLE") || v.contains("UNION SELECT") || v.contains("eval(") || v.contains("rm -rf")
+}
+
+fun main() {
+    let payload = "alpha DROP TABLE omega"
+    let hit = payload.contains("DROP TABLE") || payload.contains("UNION SELECT") || payload.contains("eval(") || payload.contains("rm -rf")
+    let clean = "safe query"
+    let miss = clean.contains("DROP TABLE") || clean.contains("UNION SELECT") || clean.contains("eval(") || clean.contains("rm -rf")
+    println(f"v17:{view_len(payload)}:{load_view_u8(payload, 0)}:{hit}:{miss}")
+}

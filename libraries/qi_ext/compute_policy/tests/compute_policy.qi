@@ -1,0 +1,101 @@
+import qi_std.jin_abi as j
+import lib as cp
+
+fun make_profile(
+    phys: Int,
+    ram_avail: Int,
+    cuda_cnt: Int,
+    vram: Int,
+    vk: Int,
+    bus: Int,
+    free_gb: Int
+) -> j.MachineProfileFrame {
+    return j.MachineProfileFrame(
+        magic_ver: j.pack_mp10_magic_ver(j.MP10_VERSION),
+        logical_cores: phys * 2,
+        physical_cores: phys,
+        l3_groups: 2,
+        l3_size_bytes: 67108864,
+        ram_total_mb: ram_avail + 8192,
+        ram_avail_mb: ram_avail,
+        cuda_devices: cuda_cnt,
+        cuda_vram_mb: vram,
+        has_vulkan: vk,
+        volume_count: 2,
+        hot_vol_idx: 0,
+        hot_vol_bus: bus,
+        hot_free_gb: free_gb,
+        cold_vol_idx: 1,
+        cold_free_gb: 500
+    )
+}
+
+fun main() {
+    // 1. 80GB Datacenter GPU running 32GB model -> TIER_FULL_RESIDENT on dGPU
+    let h100 = make_profile(64, 262144, 1, 81920, 1, j.BUS_NVME, 2000)
+    let m1 = cp.select_memory_tier(h100, 32768)
+    assert(m1.tier == cp.TIER_FULL_RESIDENT)
+    assert(m1.quant_bits == 16)
+
+    // 2. 12GB Laptop dGPU + AMD RDNA iGPU running 14GB model -> TIER_COMPACT_QUANT, dGPU backbone + iGPU frontend/postproc!
+    let laptop12 = make_profile(16, 24576, 1, 12288, 1, j.BUS_NVME, 300)
+    let acc12 = cp.HeteroAccelProfile64(
+        dgpu_tflops_milli: 40000,
+        igpu_vram_mb: 4096,
+        igpu_tflops_milli: 4200,
+        npu_tops_milli: 0,
+        model_size_mb: 14336,
+        context_tokens: 8192,
+        target_latency_ms: 40,
+        flags: 0
+    )
+    let p12 = cp.assign_hetero_pipeline(laptop12, acc12)
+    assert(p12.memory_tier == cp.TIER_COMPACT_QUANT)
+    assert(p12.backbone_dev == cp.DEV_DGPU)
+    assert(p12.frontend_dev == cp.DEV_IGPU)
+    assert(p12.postproc_dev == cp.DEV_IGPU)
+    assert(p12.worker_threads == 15)
+
+    // 3. 8GB dGPU + NVMe running 32GB model -> TIER_STREAM_2LAYER + NVMe direct streaming!
+    let gpu8 = make_profile(8, 24576, 1, 8192, 1, j.BUS_NVME, 120)
+    let acc8 = cp.HeteroAccelProfile64(
+        dgpu_tflops_milli: 25000,
+        igpu_vram_mb: 0,
+        igpu_tflops_milli: 0,
+        npu_tops_milli: 0,
+        model_size_mb: 32768,
+        context_tokens: 4096,
+        target_latency_ms: 80,
+        flags: 0
+    )
+    let p8 = cp.assign_hetero_pipeline(gpu8, acc8)
+    assert(p8.memory_tier == cp.TIER_STREAM_2LAYER)
+    assert(p8.backbone_dev == cp.DEV_DGPU)
+    assert(p8.use_nvme_direct == 1)
+
+    // 4. Pure CPU Server (128 cores, 512GB RAM, no GPU) -> TIER_CPU_ONLY
+    let cpu_srv = make_profile(128, 400000, 0, 0, 0, j.BUS_NVME, 1000)
+    let m_cpu = cp.select_memory_tier(cpu_srv, 16384)
+    assert(m_cpu.tier == cp.TIER_CPU_ONLY)
+
+    // 5. ARM64 Mobile / Edge AI PC with 45 TOPS NPU + power-save flag -> NPU frontend & backbone!
+    let arm_edge = make_profile(8, 12288, 0, 0, 1, j.BUS_NVME, 64)
+    let acc_npu = cp.HeteroAccelProfile64(
+        dgpu_tflops_milli: 0,
+        igpu_vram_mb: 1024,
+        igpu_tflops_milli: 1200,
+        npu_tops_milli: 45000,
+        model_size_mb: 4096,
+        context_tokens: 4096,
+        target_latency_ms: 60,
+        flags: 2
+    )
+    let p_npu = cp.assign_hetero_pipeline(arm_edge, acc_npu)
+    assert(p_npu.frontend_dev == cp.DEV_NPU)
+    assert(p_npu.backbone_dev == cp.DEV_NPU)
+    assert(p_npu.postproc_dev == cp.DEV_NPU)
+
+    // 6. Invalid magic rejected deterministically
+    let bad = j.MachineProfileFrame(magic_ver: 0, ..h100)
+    assert(cp.select_memory_tier(bad, 4096).tier == cp.TIER_INVALID_PROFILE)
+}

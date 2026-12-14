@@ -1,6 +1,6 @@
 # Qi 语言参考（v1.9.0）
 
-> 本文档与当前 `qi 1.9.0`（共享字节码 `v16`，支持读取 `v10–v16` 制品）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
+> 本文档与当前 `qi 1.9.0`（共享字节码默认输出 `v17`，支持读取 `v10–v17` 制品，可选 `--artifact-version 16` 兼容导出）编译器、受检虚拟机 `lyi_vm` 与工具链保持严格同步。
 
 ## 1. 程序结构、词法与基本类型
 
@@ -36,6 +36,7 @@ fun main() {
 | `Float` | 有限 `f64`（禁止 `NaN` 与 `Infinity`）；支持小数与科学计数法；与 `Int` 转换必须显式调用 |
 | `Bool` | `true` / `false`，支持 `!`、`&&`、`||`（短路求值） |
 | `String` | 不可变 UTF-8 文本，字符索引按 Unicode scalar 计 |
+| `BytesView` | `.lybc v17` 一等不透明只读不可逃逸字节切片视图（可容纳原始非 UTF-8 字节，支持 `.len()`/`.is_empty()`/`.byte_at(i)`/`.contains(...)` 与 `view_len`/`load_view_u8`，编译期 `QI4603` 与字节码校验器双重禁止逃逸至返回值/结构体/枚举/列表/字典/闭包，零裸指针、零堆分配直通 W^X JIT） |
 | `struct` / `enum` | 名义代数数据类型；支持泛型参数、`@layout(c)` / `@repr(c)` 固定二进制帧布局与 `impl` 方法 |
 | `interface` | 零 `unsafe` 运行时多态接口（支持自动协变装箱与显式 `Iface::from(v)`） |
 | `[T; N]` | 定长标量数组（`Int` / `Float` / `Bool`），可用于 `@layout(c)` / `@repr(c)` 固定帧结构体成员 |
@@ -103,6 +104,7 @@ fun main() {
 
 | 接收者类型 | 内置方法 | 等价语义 |
 | --- | --- | --- |
+| `BytesView` | `.len()` / `.is_empty()` / `.byte_at(i)` / `.contains("lit")` | 字节长度 / 判空 / 越界受检字节读取（`0..255`，越界报 `LYI5027`）/ 字面子串或编译期 `.rodata_tbl` Auto-AC 扫描 |
 | `String` | `.len()` / `.is_empty()` | Unicode scalar 长度 / 判空 |
 | `String` | `.upper()` (`.to_upper()`) / `.lower()` (`.to_lower()`) / `.trim()` | ASCII 大小写转换与首尾空白裁剪 |
 | `String` | `.contains(sub)` / `.starts_with(pre)` / `.ends_with(suf)` / `.equals(other)` | 确定性子串与相等判断 |
@@ -206,8 +208,9 @@ struct ParticleState {
 ```
 
 - 允许成员类型：`Int`（8B）、`Float`（8B）、`Bool`（1B）、嵌套 `@layout(c)`/`@repr(c)` 结构体、`qi_std.decimal.Decimal`（16B 固定布局）、以及定长标量数组 `[Int; N]` / `[Float; N]` / `[Bool; N]`。
-- 内置 **`qi_std.jin_abi`** 沉淀了与 **Jin v30.1** 逐字节对齐的标准契约：`TensorView128`（128B `JTP-1` 零拷贝张量视图）、`SnapGuardPod64` → `SnapGuardDecision32`（`SGP-1`）、`Motor64`（64B PGA3D 刚体运动子）、`BallF64`（16B 认证球数 `[mid ± rad]`）及 `lyi-cabi/1.0` 协议常量（含 `JIN_STATUS_BUSY = 7`）。
-- 用 `qi bindgen FILE.qi --lang c|rust|jin|rust-bridge|jin-bridge|all` 一键生成带编译期尺寸/偏移静态断言的 C99 / Rust / Jin POD 绑定，以及同时覆盖 `QI_BIN_ABI_V1` + `QI_JIN_POD_ABI_V1` + `.qicart` v2 的零 `unsafe` Rust 宿主桥（`--lang rust-bridge`）和纯 Jin 进程内 W^X JIT 桥（`--lang jin-bridge`）。
+- 内置 **`qi_std.jin_abi`** 沉淀了与 **Jin v30.1–v35** 逐字节对齐的标准契约：`TensorView128`（128B `JTP-1` 零拷贝张量视图）、`MachineProfileFrame`（128B `MP10` v1 硬件画像帧）、`SnapGuardPod64` → `SnapGuardDecision32`（`SGP-1`）、`Motor64`（64B PGA3D 刚体运动子）、`BallF64`（16B 认证球数 `[mid ± rad]`）及 `lyi-cabi/1.0` 协议常量（含 `JIN_STATUS_BUSY = 7`）。
+- **一等只读 `BytesView` + `.lybc v17` Section 5 `.rodata_tbl` Auto-AC（RFC-QI-01）**：源码可直接声明 `BytesView` 参数（不暴露任何裸指针，`QI4603` 与 `lyi_bytecode` 校验器静态禁止逃逸至返回值/结构体/枚举/容器/闭包），或沿用 `String` 参数；编译器在 `qi build` 阶段将 $\ge 4$ 条 `.contains("...")` `||` 链直接编译为去重只读常量段 Section 5 **`.rodata_tbl`**（`U32Array` / `AcDfaV1`）与 4 条受检只读指令（`LoadViewU8 (102)`、`LoadRodataU32 (103)`、`ViewLen (104)`、`ScanRodataAc (105)`），宿主经 `qi_runtime_invoke_view` / `Program::invoke_view_pod` 单次调用即可在 x86-64 / AArch64 W^X JIT 中完成原始二进制/文本安检 + `@layout(c)` 数值决策（零堆分配、0 B 漂移、越界统一返回 `LYI5027` / `status = 6`）。
+- 用 `qi bindgen FILE.qi --lang c|rust|jin|rust-bridge|jin-bridge|all [--stdlib-prefix std/]` 一键生成带编译期尺寸/偏移静态断言的 C99 / Rust / Jin POD 绑定，以及同时覆盖 `QI_BIN_ABI_V1`（含泛型 `Option<T>` / `Result<T, E>` / `Map<K, V>`）+ `QI_JIN_POD_ABI_V1` + `.qicart` v2 的零 `unsafe` Rust 宿主桥（`--lang rust-bridge`）和双轨零漂移纯 Jin 进程内 W^X JIT 桥（`--lang jin-bridge`）。
 
 ## 6. 模块、泛型与标准库 / 官方外库
 
@@ -222,7 +225,7 @@ struct ParticleState {
   - `qi_std.datetime` / `qi_std.net`（RFC 3339 时间窗口 / URL / IPv4 / CIDR / SSRF 防护）
   - `qi_std.text` / `qi_std.list` / `qi_std.set` / `qi_std.jin_abi`（Jin v30.1 `JTP-1` / `SGP-1` / `Motor64` / `BallF64` / `lyi-cabi/1.0` 标准契约）
   - `qi_std.math`（统一数学调度层：`route_math_op` 64B→32B 异构路由与防误用硬闸门、`Motor3D` PGA3D 刚体变换与 `from_rotation_{x,y,z}`、`Point3D` 向量运算、`Ball64` 认证球算术与 `from_interval` 区间构造、`TensorView128` 校验构建器、`SpectralOp`/`fwht_small`、`SparseGraph`、`TtMpo4`、`SymplecticOrbit`）
-- **官方外库 `libraries/qi_ext/`**：领域专用可插拔外库（`code_lint`、`curriculum`、`guardrails`），与纯语言核心解耦。详见 [qi_std 接口](../../libraries/qi_std/README.md) 与 [仓库导航](../REPO_INDEX.md)。
+- **官方外库 `libraries/qi_ext/`**：领域专用可插拔外库（`code_lint`、`curriculum`、`guardrails`、`compute_policy` 硬件无关异构算力路由），与纯语言核心解耦（0 字节内嵌核心/WASM）。详见 [qi_std 接口](../../libraries/qi_std/README.md) 与 [仓库导航](../REPO_INDEX.md)。
 
 ## 7. Application 宿主服务
 
@@ -233,12 +236,12 @@ Application 配置文件使用 `app_main(List<String>) -> AppResult`，显式声
 ### `qi run` 与 `qi build` 统一规则
 
 - **默认 `qi run [FILE.qi]`**：
-  - 统一默认安全熔断上限：**`50,000,000` 条指令**、**`10,000 ms` 墙钟超时**（新旧字节码 `v10–v16` 行为一致，不存在“用位运算或结构体突然降为 10 万指令”的断崖；纯 `while true {}` 亦会自动熔断而不挂死）。
+  - 统一默认安全熔断上限：**`50,000,000` 条指令**、**`10,000 ms` 墙钟超时**（新旧字节码 `v10–v17` 行为一致，不存在“用位运算或结构体突然降为 10 万指令”的断崖；纯 `while true {}` 亦会自动熔断而不挂死）。
   - 含 `read_line()` 的交互式终端程序在未指定限制标志时保留实时 `stdin` 读取。
   - 可直接通过 `--max-instructions N` 与 `--timeout-ms M` 调整任意上限。
 - **严格沙箱 `qi run [FILE.qi] --bounded [--metrics] [--max-instructions N] [--timeout-ms M]`**：
   - 严格默认限额：**`100,000` 条指令**、**`1,000 ms` 超时**、`65,536` UTF-8 字节 stdout/单字符串上限，禁止 `read_line()`（返回 `LYI5024`）。
-- **`qi build [FILE.qi] [--out FILE] [--no-dce]`**：同时支持 `qi.toml` 项目与独立单文件 `.qi`（自动挂载 `qi_std`）编译出 `.lybc` 制品与 `.qi.json` 身份清单。默认启用**确定性可达函数树摇（DCE）**剪枝未使用的 `qi_std` 死函数（保留全部用户侧导出函数）；可通过 `--no-dce` 或 `QI_NO_DCE=1` 关闭。
+- **`qi build [FILE.qi] [--out FILE] [--no-dce] [--artifact-version 16|17]`**：同时支持 `qi.toml` 项目与独立单文件 `.qi`（自动挂载 `qi_std`）编译出 `.lybc` 制品（默认输出 `v17`，指定 `--artifact-version 16` 可导出不含 `.rodata_tbl` 的旧版 `v16`）与 `.qi.json` 身份清单。默认启用**确定性可达函数树摇（DCE）**剪枝未使用的 `qi_std` 死函数（保留全部用户侧导出函数）；可通过 `--no-dce` 或 `QI_NO_DCE=1` 关闭。
 - **`qi build --native [FILE.qi] --out FILE.qiaot`**：导出 SHA-256 封签的原生机器码 AOT 制品（`qi run-native` 直接运行）。
 - **冷启动加速与本地缓存（v1.9.0）**：
   - 进程级不可变 AST 解析缓存自动复用重复解析的 `qi_std` 与项目源码（显著加速 `qi test`、`qi daemon` 与 `qi mcp`）。
@@ -247,6 +250,6 @@ Application 配置文件使用 `app_main(List<String>) -> AppResult`，显式声
 
 ### 全套内置子命令
 
-`new`（含 `--template crm|cmdb|guardrail`）、`check [--json] [--daemon]`、`run`（含 `--bounded`/`--metrics`/`--profile`/`--trace`/`--max-instructions`/`--timeout-ms`/`--no-cache`/`--no-dce`/`--daemon`）、`eval`、`repl`、`playground`、`build [--native] [--no-dce]`、`run-artifact`、`run-native`、`bindgen [--lang c|rust|jin|rust-bridge|jin-bridge|all]`、`audit`、`test [--coverage] [--jobs] [--no-cache]`、`fuzz [--jobs]`、`replay [--jobs] [--no-cache]`、`bench`、`daemon`（`start|status|stop`）、`cartridge`（`keygen|pack|inspect|sign|verify`）、`hub serve`、`fmt`、`fix`、`spec --ai`、`mcp`（stdio JSON-RPC 2.0 7 工具）、`lsp`、`dap`、`deps`、`release`、`self-update`、`pack`、`debug`、`explain`、`editor`。
+`new`（含 `--template crm|cmdb|guardrail`）、`check [--json] [--daemon]`、`run`（含 `--bounded`/`--metrics`/`--profile`/`--trace`/`--max-instructions`/`--timeout-ms`/`--no-cache`/`--no-dce`/`--daemon`）、`eval`、`repl`、`playground`、`build [--native] [--no-dce]`、`run-artifact`、`run-native`、`bindgen [--lang c|rust|jin|rust-bridge|jin-bridge|all] [--stdlib-prefix std/]`、`audit`、`test [--coverage] [--jobs] [--no-cache]`、`fuzz [--jobs]`、`replay [--jobs] [--no-cache]`、`bench`、`daemon`（`start|status|stop`）、`cartridge`（`keygen|pack|inspect|sign|verify`）、`hub serve`、`fmt`、`fix`、`spec --ai`、`mcp`（stdio JSON-RPC 2.0 7 工具）、`lsp`、`dap`、`deps`、`release`、`self-update`、`pack`、`debug`、`explain`、`editor`。
 
 资源限制采用协作检查，失败时不泄露部分输出（`stdout` 保持完整原子性）。

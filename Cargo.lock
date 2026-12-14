@@ -2765,6 +2765,7 @@ dependencies = [
  "lyi_bytecode",
  "lyi_diagnostics",
  "lyi_hir",
+ "lyi_stdlib",
  "lyi_vm",
 ]
 

@@ -124,8 +124,17 @@ pub(crate) fn collect_function_refs(func: &TypedFunction, out: &mut Vec<Function
                     }
                 }
                 TypedExprKind::FieldRead { value, .. }
-                | TypedExprKind::ListLength { value, .. } => {
+                | TypedExprKind::ListLength { value, .. }
+                | TypedExprKind::ViewLen { view: value }
+                | TypedExprKind::ScanRodataAc { view: value, .. } => {
                     stack.push(VisitNode::Expr(value));
+                }
+                TypedExprKind::LoadViewU8 { view, index } => {
+                    stack.push(VisitNode::Expr(index));
+                    stack.push(VisitNode::Expr(view));
+                }
+                TypedExprKind::LoadRodataU32 { index, .. } => {
+                    stack.push(VisitNode::Expr(index));
                 }
                 TypedExprKind::ListGet { value, index, .. }
                 | TypedExprKind::ListRemove { value, index, .. } => {
@@ -255,8 +264,17 @@ pub(crate) fn remap_function_refs(func: &mut TypedFunction, remap: &HashMap<u32,
                     }
                 }
                 TypedExprKind::FieldRead { value, .. }
-                | TypedExprKind::ListLength { value, .. } => {
+                | TypedExprKind::ListLength { value, .. }
+                | TypedExprKind::ViewLen { view: value }
+                | TypedExprKind::ScanRodataAc { view: value, .. } => {
                     stack.push(MutVisitNode::Expr(value));
+                }
+                TypedExprKind::LoadViewU8 { view, index } => {
+                    stack.push(MutVisitNode::Expr(index));
+                    stack.push(MutVisitNode::Expr(view));
+                }
+                TypedExprKind::LoadRodataU32 { index, .. } => {
+                    stack.push(MutVisitNode::Expr(index));
                 }
                 TypedExprKind::ListGet { value, index, .. }
                 | TypedExprKind::ListRemove { value, index, .. } => {
@@ -345,6 +363,7 @@ pub fn prune_to_entry(program: TypedProgram) -> TypedProgram {
     }
 
     let schema = program.schema().cloned();
+    let rodata_tables = program.rodata_tables().to_vec();
     let mut remap: HashMap<u32, FunctionId> = HashMap::with_capacity(kept_count);
     let mut next_id = 0u32;
     for (pos, func) in program.functions.iter().enumerate() {
@@ -375,10 +394,11 @@ pub fn prune_to_entry(program: TypedProgram) -> TypedProgram {
             .and_then(|old_id| remap.get(&old_id.raw()).copied());
     }
 
-    match schema {
+    let rebuilt = match schema {
         Some(schema) => TypedProgram::with_schema(new_entry, modules, kept_functions, schema),
         None => TypedProgram::new(new_entry, modules, kept_functions),
-    }
+    };
+    rebuilt.with_rodata_tables(rodata_tables)
 }
 
 #[cfg(test)]

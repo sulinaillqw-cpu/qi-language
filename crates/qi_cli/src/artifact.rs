@@ -5,9 +5,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use lyi_build::{
-    decode_artifact, encode_latest_artifact, ArtifactMemberSpans, ArtifactMetadata, ArtifactSource,
-    ArtifactTypeSpans, CodecAbort, CodecControl, CodecLimits, CodecOptions, DecodedProgram,
-    LATEST_ARTIFACT_FORMAT_VERSION,
+    decode_artifact, encode_latest_artifact, encode_v16_artifact, ArtifactMemberSpans,
+    ArtifactMetadata, ArtifactSource, ArtifactTypeSpans, CodecAbort, CodecControl, CodecLimits,
+    CodecOptions, DecodedProgram, LATEST_ARTIFACT_FORMAT_VERSION, V16_ARTIFACT_FORMAT_VERSION,
 };
 use lyi_bytecode::{
     lower_typed_program_for_preparation, prepare_program, schema::*, PreparationLimits,
@@ -199,7 +199,17 @@ pub(crate) fn decode_verified_bytes(bytes: &[u8]) -> Result<VerifiedProgram, Cli
     }
 }
 
-fn compile(file: Option<&Path>, no_dce: bool) -> Result<(String, Vec<u8>, Value), CliError> {
+fn compile(
+    file: Option<&Path>,
+    no_dce: bool,
+    artifact_version: Option<u16>,
+) -> Result<(String, Vec<u8>, Value), CliError> {
+    let target_ver = artifact_version.unwrap_or(LATEST_ARTIFACT_FORMAT_VERSION);
+    if target_ver != V16_ARTIFACT_FORMAT_VERSION && target_ver != LATEST_ARTIFACT_FORMAT_VERSION {
+        return Err(CliError::Usage(format!(
+            "unsupported `--artifact-version {target_ver}`; expected {V16_ARTIFACT_FORMAT_VERSION} or {LATEST_ARTIFACT_FORMAT_VERSION}"
+        )));
+    }
     let (pkg_name, loaded, manifests) = match file {
         Some(path) => {
             let stem = path
@@ -220,13 +230,16 @@ fn compile(file: Option<&Path>, no_dce: bool) -> Result<(String, Vec<u8>, Value)
         }
     };
     let dce = crate::cache::effective_dce(no_dce, qi_frontend::DcePolicy::PruneQiStd);
-    let analyzed = crate::analyze_loaded_project_with_dce(loaded, dce)?;
+    let emit_rodata_ac = target_ver != V16_ARTIFACT_FORMAT_VERSION;
+    let analyzed = crate::analyze_loaded_project_with_dce_and_compat(loaded, dce, emit_rodata_ac)?;
     let verified = prepare(&analyzed)?;
-    let bytes = encode_latest_artifact(
-        &verified,
-        &metadata(&verified, &analyzed.map),
-        &Policy::new().options(),
-    )
+    let meta = metadata(&verified, &analyzed.map);
+    let policy = Policy::new();
+    let bytes = if target_ver == V16_ARTIFACT_FORMAT_VERSION {
+        encode_v16_artifact(&verified, &meta, &policy.options())
+    } else {
+        encode_latest_artifact(&verified, &meta, &policy.options())
+    }
     .map_err(|error| problem(error.to_string()))?;
     let sources: Vec<_> = (0..analyzed.map.len()).map(|index| {
         let source = analyzed.map.source(SourceId::new(index as u32)).expect("registered source");
@@ -238,7 +251,7 @@ fn compile(file: Option<&Path>, no_dce: bool) -> Result<(String, Vec<u8>, Value)
     let identity = json!({
         "identity_version": 1, "package": pkg_name,
         "toolchain": format!("qi {}", env!("CARGO_PKG_VERSION")),
-        "artifact_format": LATEST_ARTIFACT_FORMAT_VERSION, "bytecode_version": lyi_bytecode::BYTECODE_VERSION,
+        "artifact_format": target_ver, "bytecode_version": lyi_bytecode::BYTECODE_VERSION,
         "artifact_sha256": fingerprint(&bytes), "sources": sources, "manifests": manifests,
     });
     Ok((pkg_name, bytes, identity))
@@ -293,8 +306,9 @@ pub(crate) fn build_with_options(
     file: Option<&Path>,
     output: Option<&Path>,
     no_dce: bool,
+    artifact_version: Option<u16>,
 ) -> Result<String, CliError> {
-    let (name, bytes, identity) = compile(file, no_dce)?;
+    let (name, bytes, identity) = compile(file, no_dce, artifact_version)?;
     let source_identity =
         serde_json::to_vec_pretty(&identity).map_err(|error| problem(error.to_string()))?;
     let digest = fingerprint(&source_identity);
@@ -410,7 +424,7 @@ pub(crate) fn run_artifact(path: &Path) -> Result<String, CliError> {
 }
 
 pub(crate) fn pack(output: Option<&Path>) -> Result<String, CliError> {
-    let (name, bytes, identity) = compile(None, false)?;
+    let (name, bytes, identity) = compile(None, false, None)?;
     let executable = std::env::current_exe().map_err(|error| problem(error.to_string()))?;
     let runner = read_bounded(&executable, 512 * 1_048_576)?;
     let default = PathBuf::from("dist").join(&name);

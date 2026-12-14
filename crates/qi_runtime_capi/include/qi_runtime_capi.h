@@ -569,13 +569,76 @@ typedef struct QiBallF64 {
     double rad; /* non-negative certified rounding radius (>= 0.0) */
 } QiBallF64;
 
+/* 4. Hardware-Agnostic Machine Profile (`QiMachineProfile128` = 128 bytes, magic "MP10") */
+#define QI_MP10_MAGIC              0x3031504DU /* "MP10" LE */
+#define QI_MP10_VERSION            1U
+#define QI_MP10_BUS_UNKNOWN        0
+#define QI_MP10_BUS_USB            7
+#define QI_MP10_BUS_RAID           8
+#define QI_MP10_BUS_SAS            10
+#define QI_MP10_BUS_SATA           11
+#define QI_MP10_BUS_VIRTUAL        14
+#define QI_MP10_BUS_NVME           17
+
+typedef struct QiMachineProfile128 {
+    int64_t magic_ver;
+    int64_t logical_cores;
+    int64_t physical_cores;
+    int64_t l3_groups;
+    int64_t l3_size_bytes;
+    int64_t ram_total_mb;
+    int64_t ram_avail_mb;
+    int64_t cuda_devices;
+    int64_t cuda_vram_mb;
+    int64_t has_vulkan;
+    int64_t volume_count;
+    int64_t hot_vol_idx;
+    int64_t hot_vol_bus;
+    int64_t hot_free_gb;
+    int64_t cold_vol_idx;
+    int64_t cold_free_gb;
+} QiMachineProfile128;
+
+/**
+ * Opaque 16-byte C99 read-only byte-slice view descriptor (RFC-QI-01).
+ * Strictly validated at entry for `len >= 0`, `len <= max_view_bytes`, and
+ * `len == 0 || ptr != NULL` before any byte is read.
+ */
+typedef struct QiBytesView {
+    const uint8_t *ptr;
+    int64_t len;
+} QiBytesView;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(QiTensorView128) == 128, "QiTensorView128 must be exactly 128 bytes");
 _Static_assert(sizeof(QiSnapGuardPod64) == 64, "QiSnapGuardPod64 must be exactly 64 bytes");
 _Static_assert(sizeof(QiSnapGuardDecision32) == 32, "QiSnapGuardDecision32 must be exactly 32 bytes");
 _Static_assert(sizeof(QiMotor64) == 64, "QiMotor64 must be exactly 64 bytes");
 _Static_assert(sizeof(QiBallF64) == 16, "QiBallF64 must be exactly 16 bytes");
+_Static_assert(sizeof(QiMachineProfile128) == 128, "QiMachineProfile128 must be exactly 128 bytes");
+_Static_assert(sizeof(QiBytesView) == 16, "QiBytesView must be exactly 16 bytes");
 #endif
+
+/**
+ * Zero-JSON, zero-allocation W^X JIT invocation for Qi functions taking any mix of
+ * `@layout(c)` POD structs/scalars and read-only `QiBytesView` slices (including
+ * compile-time Byte-Class `.rodata` Auto-AC DFAs), returning a non-escaping POD/scalar.
+ * Pass `max_view_bytes == 0` for the default 4 MiB ceiling.
+ */
+int32_t qi_runtime_invoke_view(
+    int64_t fn_handle,
+    const uint8_t *pod_in_ptr,
+    size_t pod_in_len,
+    const QiBytesView *views_ptr,
+    size_t views_len,
+    uint8_t *out_ptr,
+    size_t out_cap,
+    size_t *out_len_written,
+    uint64_t max_instructions,
+    uint64_t timeout_ms,
+    int64_t cancel_handle,
+    size_t max_view_bytes
+);
 
 /* ---------- Batch Zero-JSON Frame Execution (`Frame` / `POD` Batch Fast Path) ---------- */
 

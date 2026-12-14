@@ -186,6 +186,7 @@ fn cmd_sign(args: &[String]) -> Result<String, CliError> {
     let mut project_dir: Option<PathBuf> = None;
     let mut source_paths: Vec<PathBuf> = Vec::new();
     let mut std_mode = StdAttachmentMode::Auto;
+    let mut artifact_version: Option<u16> = None;
     let mut force = false;
     let mut json_output = false;
 
@@ -208,6 +209,18 @@ fn cmd_sign(args: &[String]) -> Result<String, CliError> {
             "--project" => project_dir = Some(PathBuf::from(next_val(&mut i, "--project")?)),
             "--source" => source_paths.push(PathBuf::from(next_val(&mut i, "--source")?)),
             "--include-std" => std_mode = parse_std_mode(&next_val(&mut i, "--include-std")?)?,
+            "--artifact-version" => {
+                let raw = next_val(&mut i, "--artifact-version")?;
+                let parsed = raw.parse::<u16>().map_err(|_| {
+                    usage(format!("invalid `--artifact-version` `{raw}`; expected 16 or 17"))
+                })?;
+                if parsed != 16 && parsed != 17 {
+                    return Err(usage(format!(
+                        "unsupported `--artifact-version {parsed}`; expected 16 or 17"
+                    )));
+                }
+                artifact_version = Some(parsed);
+            }
             "--force" => force = true,
             "--json" => json_output = true,
             other => return Err(usage(format!("unknown `qi cartridge sign` flag `{other}`"))),
@@ -263,12 +276,21 @@ fn cmd_sign(args: &[String]) -> Result<String, CliError> {
                 text,
             });
         }
-        let prog = Program::compile_with_std(&files, std_mode).map_err(|err| {
-            CliError::Diagnostics {
-                rendered: format!("{}: {}", err.code(), err.describe(None)),
-            }
+        let force_v16 = artifact_version == Some(16);
+        let prog = if force_v16 {
+            Program::compile_with_std_v16_compat(&files, std_mode)
+        } else {
+            Program::compile_with_std(&files, std_mode)
+        }
+        .map_err(|err| CliError::Diagnostics {
+            rendered: format!("{}: {}", err.code(), err.describe(None)),
         })?;
-        let bytes = prog.to_artifact_bytes().map_err(|err| CliError::Diagnostics {
+        let bytes = if force_v16 {
+            prog.to_v16_artifact_bytes()
+        } else {
+            prog.to_artifact_bytes()
+        }
+        .map_err(|err| CliError::Diagnostics {
             rendered: format!("{}: {}", err.code(), err.describe(None)),
         })?;
         (prog, bytes)
@@ -285,12 +307,21 @@ fn cmd_sign(args: &[String]) -> Result<String, CliError> {
         } else {
             std_mode
         };
-        let prog = Program::compile_with_std(&package.sources, effective_std).map_err(|err| {
-            CliError::Diagnostics {
-                rendered: format!("{}: {}", err.code(), err.describe(None)),
-            }
+        let force_v16 = artifact_version == Some(16);
+        let prog = if force_v16 {
+            Program::compile_with_std_v16_compat(&package.sources, effective_std)
+        } else {
+            Program::compile_with_std(&package.sources, effective_std)
+        }
+        .map_err(|err| CliError::Diagnostics {
+            rendered: format!("{}: {}", err.code(), err.describe(None)),
         })?;
-        let bytes = prog.to_artifact_bytes().map_err(|err| CliError::Diagnostics {
+        let bytes = if force_v16 {
+            prog.to_v16_artifact_bytes()
+        } else {
+            prog.to_artifact_bytes()
+        }
+        .map_err(|err| CliError::Diagnostics {
             rendered: format!("{}: {}", err.code(), err.describe(None)),
         })?;
         (prog, bytes)
@@ -637,6 +668,7 @@ fn cmd_pack_v2(args: &[String]) -> Result<String, CliError> {
     let mut project_dir: Option<PathBuf> = None;
     let mut source_paths: Vec<PathBuf> = Vec::new();
     let mut std_mode = StdAttachmentMode::Auto;
+    let mut artifact_version: Option<u16> = None;
     let mut force = false;
     let mut json_output = false;
 
@@ -698,6 +730,18 @@ fn cmd_pack_v2(args: &[String]) -> Result<String, CliError> {
             "--project" => project_dir = Some(PathBuf::from(next_val(&mut i, "--project")?)),
             "--source" => source_paths.push(PathBuf::from(next_val(&mut i, "--source")?)),
             "--include-std" => std_mode = parse_std_mode(&next_val(&mut i, "--include-std")?)?,
+            "--artifact-version" => {
+                let raw = next_val(&mut i, "--artifact-version")?;
+                let parsed = raw.parse::<u16>().map_err(|_| {
+                    usage(format!("invalid `--artifact-version` `{raw}`; expected 16 or 17"))
+                })?;
+                if parsed != 16 && parsed != 17 {
+                    return Err(usage(format!(
+                        "unsupported `--artifact-version {parsed}`; expected 16 or 17"
+                    )));
+                }
+                artifact_version = Some(parsed);
+            }
             "--force" => force = true,
             "--json" => json_output = true,
             other => return Err(usage(format!("unknown `qi cartridge pack` flag `{other}`"))),
@@ -729,23 +773,41 @@ fn cmd_pack_v2(args: &[String]) -> Result<String, CliError> {
                 text,
             });
         }
-        let prog = Program::compile_with_std(&files, std_mode).map_err(|err| {
-            CliError::Diagnostics {
-                rendered: format!("{}: {}", err.code(), err.describe(None)),
-            }
+        let force_v16 = artifact_version == Some(16);
+        let prog = if force_v16 {
+            Program::compile_with_std_v16_compat(&files, std_mode)
+        } else {
+            Program::compile_with_std(&files, std_mode)
+        }
+        .map_err(|err| CliError::Diagnostics {
+            rendered: format!("{}: {}", err.code(), err.describe(None)),
         })?;
-        prog.to_artifact_bytes().map_err(|err| CliError::Diagnostics {
+        let encoded = if force_v16 {
+            prog.to_v16_artifact_bytes()
+        } else {
+            prog.to_artifact_bytes()
+        };
+        encoded.map_err(|err| CliError::Diagnostics {
             rendered: format!("{}: {}", err.code(), err.describe(None)),
         })?
     } else {
         let dir = project_dir.unwrap_or_else(|| PathBuf::from("."));
         let package = project::load(&dir)?;
-        let prog = Program::compile_with_std(&package.sources, std_mode).map_err(|err| {
-            CliError::Diagnostics {
-                rendered: format!("{}: {}", err.code(), err.describe(None)),
-            }
+        let force_v16 = artifact_version == Some(16);
+        let prog = if force_v16 {
+            Program::compile_with_std_v16_compat(&package.sources, std_mode)
+        } else {
+            Program::compile_with_std(&package.sources, std_mode)
+        }
+        .map_err(|err| CliError::Diagnostics {
+            rendered: format!("{}: {}", err.code(), err.describe(None)),
         })?;
-        prog.to_artifact_bytes().map_err(|err| CliError::Diagnostics {
+        let encoded = if force_v16 {
+            prog.to_v16_artifact_bytes()
+        } else {
+            prog.to_artifact_bytes()
+        };
+        encoded.map_err(|err| CliError::Diagnostics {
             rendered: format!("{}: {}", err.code(), err.describe(None)),
         })?
     };

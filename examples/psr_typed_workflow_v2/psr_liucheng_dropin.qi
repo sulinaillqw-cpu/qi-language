@@ -1,0 +1,131 @@
+// ============================================================================
+// PSR-Ziyan `crates/liucheng` Zero-Bit-Packing Drop-In Upgrade (`Qi v2.0-M2`)
+//
+// Replaces manual bit-packing (`r*16777216 + g*65536 + ...`) and magic `-1`
+// error sentinels in `F:\PSR-Ziyan\crates\liucheng\workflows\typed.qi` with
+// strongly-typed `struct`, `enum`, `Option<T>`, `Result<T, E>`, and `Map<K, V>`
+// compiled to zero-`unsafe` Rust bindings via `qi bindgen --lang rust-bridge`.
+// ============================================================================
+
+struct RgbaColor {
+    r: Int
+    g: Int
+    b: Int
+    a: Int
+}
+
+struct GlowParams {
+    threshold_permille: Int
+    intensity_permille: Int
+}
+
+struct SharpenParams {
+    amount_milli: Int
+    radius_px: Int
+}
+
+struct RemoveBgParams {
+    tolerance: Int
+    feather_tenths: Int
+}
+
+struct GradientPreset {
+    preset_name: String
+    angle_deg: Int
+}
+
+enum LightingRig {
+    Neutral
+    ThreePointStudio
+    RimDramatic
+    SoftProduct
+    OutdoorSun
+}
+
+/// Replaces bit-packed `fill_rgba(r,g,b,a) -> Int` with native `Result<RgbaColor, String>`.
+pub fun validate_fill_rgba(r: Int, g: Int, b: Int, a: Int) -> Result<RgbaColor, String> {
+    if r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255 || a < 0 || a > 255 {
+        return Result::Err("RGBA channels must each be in 0..=255")
+    }
+    return Result::Ok(RgbaColor(r: r, g: g, b: b, a: a))
+}
+
+/// Replaces `glow_pack(t, i) -> t*8001+i` with native `Result<GlowParams, String>`.
+pub fun validate_glow(
+    threshold_permille: Int,
+    intensity_permille: Int,
+    overrides: Map<String, Int>
+) -> Result<GlowParams, String> {
+    let t = overrides.get("threshold", threshold_permille)
+    let i = overrides.get("intensity", intensity_permille)
+    if t < 0 || t > 1000 {
+        return Result::Err("glow threshold_permille out of range 0..=1000")
+    }
+    if i < 0 || i > 8000 {
+        return Result::Err("glow intensity_permille out of range 0..=8000")
+    }
+    return Result::Ok(GlowParams(threshold_permille: t, intensity_permille: i))
+}
+
+/// Replaces `sharpen_pack` with native `Result<SharpenParams, String>`.
+pub fun validate_sharpen(amount_milli: Int, radius_px: Int) -> Result<SharpenParams, String> {
+    if amount_milli < 0 || amount_milli > 4000 {
+        return Result::Err("sharpen amount_milli out of range 0..=4000")
+    }
+    if radius_px < 1 || radius_px > 8 {
+        return Result::Err("sharpen radius_px out of range 1..=8")
+    }
+    return Result::Ok(SharpenParams(amount_milli: amount_milli, radius_px: radius_px))
+}
+
+/// Replaces `remove_bg_pack` with native `Result<RemoveBgParams, String>`.
+pub fun validate_remove_bg(tolerance: Int, feather_tenths: Int) -> Result<RemoveBgParams, String> {
+    if tolerance < 0 || tolerance > 255 {
+        return Result::Err("remove_bg tolerance out of range 0..=255")
+    }
+    if feather_tenths < 0 || feather_tenths > 80 {
+        return Result::Err("remove_bg feather_tenths out of range 0..=80")
+    }
+    return Result::Ok(RemoveBgParams(tolerance: tolerance, feather_tenths: feather_tenths))
+}
+
+/// Replaces `gradient_preset_pack` with optional preset override & validated angle.
+pub fun validate_gradient(
+    preset_override: Option<String>,
+    angle_deg: Int
+) -> Result<GradientPreset, String> {
+    if angle_deg < 0 || angle_deg > 360 {
+        return Result::Err("gradient angle_deg out of range 0..=360")
+    }
+    let name = match preset_override {
+        Option::Some(p) => p
+        Option::None => "studio_soft"
+    }
+    return Result::Ok(GradientPreset(preset_name: name, angle_deg: angle_deg))
+}
+
+/// Replaces raw `lighting_preset(idx: Int) -> Int` with an exhaustive typed enum.
+pub fun select_lighting_rig(preset_idx: Int) -> Result<LightingRig, String> {
+    if preset_idx == 0 {
+        return Result::Ok(LightingRig::Neutral)
+    }
+    if preset_idx == 1 {
+        return Result::Ok(LightingRig::ThreePointStudio)
+    }
+    if preset_idx == 2 {
+        return Result::Ok(LightingRig::RimDramatic)
+    }
+    if preset_idx == 3 {
+        return Result::Ok(LightingRig::SoftProduct)
+    }
+    if preset_idx == 4 {
+        return Result::Ok(LightingRig::OutdoorSun)
+    }
+    return Result::Err("lighting preset_idx out of range 0..=4")
+}
+
+pub fun main() {
+    let _c = validate_fill_rgba(255, 128, 64, 255)
+    let _g = validate_gradient(Option::None, 45)
+    let _l = select_lighting_rig(1)
+}

@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qi_host_sdk::{
@@ -362,6 +362,81 @@ fn psr_and_wuma_qicart_v2_cli_pack_inspect_verify_tamper_rollback_and_bindgen_re
             .unwrap();
     assert_eq!(gen_lyi, ref_lyi, "checked-in Wuma jin-bridge must match live `qi bindgen` output");
 
+    // 11. v2.0-M2: verify PSR-Ziyan generic drop-in bridge, Wuma v45 dual-track bridge, and RFC-QI-03 20-profile compute_policy replay!
+    let bg_psr2 = Command::new(qi_bin())
+        .current_dir(&root)
+        .args([
+            "bindgen",
+            "examples/psr_typed_workflow_v2/psr_liucheng_dropin.qi",
+            "--lang",
+            "rust-bridge",
+            "--prefix",
+            "psr_liucheng_v2",
+            "--out-dir",
+            bg_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(bg_psr2.status.success(), "psr_liucheng_v2 rust-bridge failed: {}", String::from_utf8_lossy(&bg_psr2.stderr));
+    assert_eq!(
+        fs::read_to_string(bg_out.join("psr_liucheng_v2_qi_host_bridge.rs")).unwrap(),
+        fs::read_to_string(root.join("examples/psr_typed_workflow_v2/psr_liucheng_v2_qi_host_bridge.rs")).unwrap(),
+        "checked-in PSR liucheng v2 drop-in bridge must match live `qi bindgen` output"
+    );
+
+    let bg_wuma45 = Command::new(qi_bin())
+        .current_dir(&root)
+        .args([
+            "bindgen",
+            "examples/wuma_v44_unified_v2/wuma_v45_dropin_gateway.qi",
+            "--lang",
+            "jin-bridge",
+            "--prefix",
+            "wuma_v45_dropin",
+            "--out-dir",
+            bg_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(bg_wuma45.status.success(), "wuma_v45 jin-bridge failed: {}", String::from_utf8_lossy(&bg_wuma45.stderr));
+    let gen_w45 = fs::read_to_string(bg_out.join("wuma_v45_dropin_jin_inproc_bridge.lyi")).unwrap();
+    assert!(gen_w45.contains("import vm from \"std/jin_qi_vm_kernel.lyi\""));
+    assert!(gen_w45.contains("call_check_egress_ssrf_str_view"));
+    assert_eq!(
+        gen_w45,
+        fs::read_to_string(root.join("examples/wuma_v44_unified_v2/wuma_v45_dropin_jin_inproc_bridge.lyi")).unwrap(),
+        "checked-in Wuma v45 drop-in jin-bridge must match live `qi bindgen` output"
+    );
+
+    let replay_cp = Command::new(qi_bin())
+        .current_dir(&root)
+        .args([
+            "replay",
+            "--project",
+            "libraries/qi_ext/compute_policy",
+            "--function",
+            "evaluate_profile_code",
+            "--dataset",
+            "libraries/qi_ext/compute_policy/dataset_20_profiles.jsonl",
+            "--golden",
+            "libraries/qi_ext/compute_policy/golden_20_profiles.jsonl",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        replay_cp.status.success(),
+        "compute_policy 20-profile replay failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&replay_cp.stdout),
+        String::from_utf8_lossy(&replay_cp.stderr)
+    );
+    let rep_val: Value = serde_json::from_slice(&replay_cp.stdout).unwrap();
+    assert_eq!(rep_val["passed"], true);
+    assert_eq!(rep_val["summary"]["total"], 20);
+    assert_eq!(rep_val["summary"]["matched"], 20);
+    assert_eq!(rep_val["summary"]["changed"], 0);
+    assert_eq!(rep_val["summary"]["errors"], 0);
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -376,13 +451,12 @@ fn jqn_client_live_daemon_udp_and_keepalive_roundtrip() {
         .env("QI_DAEMON_STATE", &state_file)
         .env("QI_CACHE_DIR", &cache_dir)
         .args(["daemon", "start", "--idle-secs", "30"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
         .unwrap();
-    assert!(
-        start.status.success(),
-        "daemon start failed: {}",
-        String::from_utf8_lossy(&start.stderr)
-    );
+    assert!(start.success(), "daemon start failed: {start:?}");
 
     let ep = JqnDaemonEndpoint::from_state_file(&state_file).expect("read JqnDaemonEndpoint");
     assert!(ep.tcp_port > 0);

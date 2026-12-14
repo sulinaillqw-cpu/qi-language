@@ -1,0 +1,36 @@
+import lib as cp
+
+pub fun evaluate_profile_code(
+    physical_cores: Int,
+    ram_avail_mb: Int,
+    cuda_devices: Int,
+    cuda_vram_mb: Int,
+    has_vulkan: Int,
+    hot_vol_bus: Int,
+    hot_free_gb: Int,
+    igpu_vram_mb: Int,
+    igpu_tflops_milli: Int,
+    npu_tops_milli: Int,
+    model_size_mb: Int,
+    flags: Int
+) -> Int {
+    return cp.evaluate_profile_code(
+        physical_cores,
+        ram_avail_mb,
+        cuda_devices,
+        cuda_vram_mb,
+        has_vulkan,
+        hot_vol_bus,
+        hot_free_gb,
+        igpu_vram_mb,
+        igpu_tflops_milli,
+        npu_tops_milli,
+        model_size_mb,
+        flags
+    )
+}
+
+fun main() {
+    let code = evaluate_profile_code(16, 24576, 1, 12288, 1, 17, 300, 4096, 4200, 0, 14336, 0)
+    assert(code == 12120)
+}

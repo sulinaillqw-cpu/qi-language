@@ -22,10 +22,15 @@ Qi separates its library ecosystem into **three strict layers** so the language 
    - Standard **Qi Hard-Rule Fast Filter → Jin Lightweight Semantic Escalation** two-stage security protocol (`QI_JIN_SECURITY_PROTOCOL_V1`).
    - Uses Byte-Class Aho-Corasick (`qi_std.pattern.compile_multi`) to classify payloads into `0 = Allow`, `1 = Deny` (DLP/SQLi/SSRF/prompt-injection hard blocks), or `2 = EscalateGrayZone` (dispatched via 32-byte `@repr(c)` `SecurityDecisionPod` to Jin's lightweight semantic classifier).
 
+4. **`libraries/qi_ext/compute_policy/` (`RFC-QI-03`)**
+   - Hardware-agnostic heterogeneous compute & memory-tier policy brain consuming Jin's canonical 128-byte `qi_std.jin_abi.MachineProfileFrame` (`MP10`) + optional 64-byte `HeteroAccelProfile64` extension frame.
+   - Uses compile-time-audited first-class `policy table` (`select_memory_tier`, `assign_hetero_pipeline`) with zero hardcoded GPU names or drive letters, verified across 20 virtual hardware profiles (`dataset_20_profiles.jsonl`).
+
 ## Testing Every External Library
 
 ```powershell
-Push-Location libraries\qi_ext\code_lint;   ..\..\..\target\release\qi.exe test; Pop-Location
-Push-Location libraries\qi_ext\curriculum;  ..\..\..\target\release\qi.exe test; Pop-Location
-Push-Location libraries\qi_ext\guardrails;  ..\..\..\target\release\qi.exe test; Pop-Location
+Push-Location libraries\qi_ext\code_lint;      ..\..\..\target\release\qi.exe test; Pop-Location
+Push-Location libraries\qi_ext\curriculum;     ..\..\..\target\release\qi.exe test; Pop-Location
+Push-Location libraries\qi_ext\guardrails;     ..\..\..\target\release\qi.exe test; Pop-Location
+Push-Location libraries\qi_ext\compute_policy; ..\..\..\target\release\qi.exe test; Pop-Location
 ```

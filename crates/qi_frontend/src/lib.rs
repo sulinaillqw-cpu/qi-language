@@ -269,7 +269,18 @@ pub fn analyze_with_dce(
     source_ids: &[SourceId],
     dce: DcePolicy,
 ) -> Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>> {
-    analyze_profile_indexed(files, source_ids, false, None, None, dce)
+    analyze_profile_indexed_compat(files, source_ids, false, None, None, dce, true)
+}
+
+/// Analyzes a project with explicit [`DcePolicy`] and v16/v17 `.rodata_tbl` Auto-AC toggle.
+/// Pass `emit_rodata_ac = false` when targeting `.lybc v16` (`--artifact-version 16`).
+pub fn analyze_with_dce_and_compat(
+    files: &[QiSourceFile],
+    source_ids: &[SourceId],
+    dce: DcePolicy,
+    emit_rodata_ac: bool,
+) -> Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>> {
+    analyze_profile_indexed_compat(files, source_ids, false, None, None, dce, emit_rodata_ac)
 }
 
 /// Performs ordinary analysis and records exact source binding resolutions.
@@ -430,6 +441,18 @@ fn analyze_profile_indexed(
     definitions: Option<&sema::DefinitionIndex>,
     dce: DcePolicy,
 ) -> Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>> {
+    analyze_profile_indexed_compat(files, source_ids, application, observe, definitions, dce, true)
+}
+
+fn analyze_profile_indexed_compat(
+    files: &[QiSourceFile],
+    source_ids: &[SourceId],
+    application: bool,
+    observe: Option<&dyn Fn(u64) -> bool>,
+    definitions: Option<&sema::DefinitionIndex>,
+    dce: DcePolicy,
+    emit_rodata_ac: bool,
+) -> Result<(lyi_hir::TypedProgram, usize), Vec<Diagnostic>> {
     if observe.is_some_and(|observe| !observe(1)) {
         return Err(Vec::new());
     }
@@ -518,7 +541,7 @@ fn analyze_profile_indexed(
     let result = if application {
         sema::analyze_application_units_observed(&units, observe, dce)
     } else {
-        sema::analyze_units_indexed(&units, observe, definitions, dce)
+        sema::analyze_units_indexed_compat(&units, observe, definitions, dce, emit_rodata_ac)
     };
     result
         .map(|program| (program, source_function_count))

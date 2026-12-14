@@ -43,12 +43,12 @@ pub use aot::{
 pub use cache::{CacheConfig, CacheStats, ResidentCodeCache};
 #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
 use x86_64::CompiledX86Module;
-pub use x86_64::PodJitInputError;
+pub use x86_64::{PodJitInputError, DEFAULT_MAX_VIEW_BYTES};
 use x86_64::{
     JitContext, FAULT_ASSERT_FAILED, FAULT_CALL_DEPTH, FAULT_CANCELLED, FAULT_DEADLINE,
     FAULT_DIV_ZERO, FAULT_FLOAT_DIV_ZERO, FAULT_FLOAT_NON_FINITE, FAULT_FLOAT_OUT_OF_RANGE,
     FAULT_HOST_ERROR, FAULT_INT_OVERFLOW, FAULT_LIMIT_INSTRUCTIONS, FAULT_NONE, FAULT_SHIFT_RANGE,
-    OP_ADD, OP_DIV, OP_MUL, OP_NEG, OP_SHL, OP_SHR, OP_SUB,
+    FAULT_VIEW_OOB, OP_ADD, OP_DIV, OP_MUL, OP_NEG, OP_SHL, OP_SHR, OP_SUB,
 };
 
 enum NativeModule {
@@ -144,6 +144,36 @@ impl NativeModule {
             Self::X86(ref m) => m.invoke_pod(id, ctx, in_bytes, out_buf),
             #[cfg(all(target_arch = "aarch64", unix))]
             Self::Arm64(ref m) => m.invoke_pod(id, ctx, in_bytes, out_buf),
+        }
+    }
+
+    fn has_view_pod_function(&self, id: FunctionId) -> bool {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => m.has_view_pod_function(id),
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(ref m) => m.has_view_pod_function(id),
+        }
+    }
+
+    unsafe fn invoke_view_pod_raw(
+        &self,
+        id: FunctionId,
+        ctx: &mut JitContext,
+        pod_in_bytes: &[u8],
+        raw_views: &[(u64, i64)],
+        out_buf: &mut [u8],
+        max_view_bytes: usize,
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        match *self {
+            #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+            Self::X86(ref m) => {
+                m.invoke_view_pod_raw(id, ctx, pod_in_bytes, raw_views, out_buf, max_view_bytes)
+            }
+            #[cfg(all(target_arch = "aarch64", unix))]
+            Self::Arm64(ref m) => {
+                m.invoke_view_pod_raw(id, ctx, pod_in_bytes, raw_views, out_buf, max_view_bytes)
+            }
         }
     }
 }
@@ -665,6 +695,38 @@ fn build_fault_error(
                 span: span_or_unknown,
             })
         }
+        FAULT_VIEW_OOB => {
+            let fault_inst = verified
+                .program()
+                .functions
+                .get(ctx.fault_fn as usize)
+                .and_then(|f| f.instructions.get(ctx.fault_pc as usize));
+            match fault_inst {
+                Some(lyi_bytecode::Instruction::LoadRodataU32 { table_id, .. }) => {
+                    CheckedRuntimeErrorKind::Runtime(RuntimeError::RodataIndexOutOfBounds {
+                        table_id: *table_id,
+                        index: -1,
+                        length: 0,
+                        span: span_or_unknown,
+                    })
+                }
+                Some(
+                    lyi_bytecode::Instruction::LoadViewU8 { .. }
+                    | lyi_bytecode::Instruction::ViewLen { .. }
+                    | lyi_bytecode::Instruction::ScanRodataAc { .. },
+                ) => CheckedRuntimeErrorKind::Runtime(RuntimeError::ViewIndexOutOfBounds {
+                    index: -1,
+                    length: 0,
+                    span: span_or_unknown,
+                }),
+                _ => CheckedRuntimeErrorKind::Runtime(RuntimeError::StringIndexOutOfBounds {
+                    function: "string_char_at",
+                    index: -1,
+                    length: 0,
+                    span: span_or_unknown,
+                }),
+            }
+        }
         _ => CheckedRuntimeErrorKind::Cancelled,
     };
 
@@ -703,7 +765,7 @@ pub fn try_run_pod_function(
     limits: &CheckedExecutionLimits,
     list_policy: Option<&ListPolicy>,
 ) -> Option<Result<PodJitExecution, PodJitError>> {
-    if !cfg!(all(target_arch = "x86_64", any(windows, unix))) {
+    if !is_native_jit_supported() {
         return None;
     }
     if limits.max_work < limits.execution.max_instructions
@@ -784,6 +846,238 @@ pub fn try_run_pod_function(
                 Ok(triple) => triple,
                 Err(input_err) => return Some(Err(PodJitError::Input(input_err))),
             };
+        let list_usage = *host_state.list_usage.borrow();
+        let execution_usage = CheckedExecutionUsage {
+            instructions: ctx.instructions,
+            work: ctx.instructions,
+            workspace_bytes: native.code_bytes() as u64,
+            peak_operand_slots: 0,
+            peak_frames: 1,
+            peak_frame_slots: param_count,
+            stdout_bytes: 0,
+        };
+        if fault == FAULT_NONE {
+            return Some(Ok(PodJitExecution {
+                bytes_written,
+                instructions_executed: ctx.instructions,
+                execution_usage,
+                value_usage: zero_value_usage(),
+                list_usage,
+            }));
+        }
+        if fault == FAULT_HOST_ERROR {
+            if let Some(err) = host_state.host_error.into_inner() {
+                return Some(Err(PodJitError::Runtime(err, list_usage)));
+            }
+        }
+        Some(Err(PodJitError::Runtime(
+            build_fault_error(verified, native, &ctx, fault, execution_usage, zero_value_usage()),
+            list_usage,
+        )))
+    };
+
+    if let Some(outcome) = cache.with_module(&key, &mut run_on_module) {
+        return outcome;
+    }
+    let inner = compile_native_for_host(verified);
+    let inserted = cache.insert(key, Arc::new(CompiledModule { inner }));
+    run_on_module(&inserted)
+}
+
+/// Safe Rust entry for RFC-QI-01 W^X JIT execution of read-only `BytesView`/`String` +
+/// mixed `@layout(c)` POD + compile-time Byte-Class `.rodata` Auto-AC functions with
+/// ZERO heap allocation and ZERO Arena drift!
+#[allow(clippy::too_many_arguments)]
+pub fn try_run_view_pod_function(
+    verified: &VerifiedProgram,
+    cache_key: Option<[u8; 32]>,
+    function: FunctionId,
+    pod_in_bytes: &[u8],
+    views: &[&[u8]],
+    out_buf: &mut [u8],
+    limits: &CheckedExecutionLimits,
+    list_policy: Option<&ListPolicy>,
+    max_view_bytes: usize,
+) -> Option<Result<PodJitExecution, PodJitError>> {
+    if views.len() == 1 {
+        let single = [(views[0].as_ptr() as u64, views[0].len() as i64)];
+        // SAFETY: `(ptr, len)` comes from a live Rust `&[u8]` borrow.
+        return unsafe {
+            try_run_view_pod_raw(
+                verified,
+                cache_key,
+                function,
+                pod_in_bytes,
+                &single,
+                out_buf,
+                limits,
+                list_policy,
+                max_view_bytes,
+            )
+        };
+    }
+    if views.is_empty() {
+        return unsafe {
+            try_run_view_pod_raw(
+                verified,
+                cache_key,
+                function,
+                pod_in_bytes,
+                &[],
+                out_buf,
+                limits,
+                list_policy,
+                max_view_bytes,
+            )
+        };
+    }
+    let mut raw_stack = [(0u64, 0i64); 16];
+    if views.len() <= raw_stack.len() {
+        for (i, s) in views.iter().enumerate() {
+            raw_stack[i] = (s.as_ptr() as u64, s.len() as i64);
+        }
+        // SAFETY: every `(ptr, len)` comes from a live Rust `&[u8]` borrow.
+        unsafe {
+            try_run_view_pod_raw(
+                verified,
+                cache_key,
+                function,
+                pod_in_bytes,
+                &raw_stack[..views.len()],
+                out_buf,
+                limits,
+                list_policy,
+                max_view_bytes,
+            )
+        }
+    } else {
+        let raw_views: Vec<(u64, i64)> = views
+            .iter()
+            .map(|s| (s.as_ptr() as u64, s.len() as i64))
+            .collect();
+        // SAFETY: every `(ptr, len)` comes from a live Rust `&[u8]` borrow.
+        unsafe {
+            try_run_view_pod_raw(
+                verified,
+                cache_key,
+                function,
+                pod_in_bytes,
+                &raw_views,
+                out_buf,
+                limits,
+                list_policy,
+                max_view_bytes,
+            )
+        }
+    }
+}
+
+/// Raw C-ABI entry for RFC-QI-01 W^X JIT View+POD / Auto-AC execution.
+/// Strictly validates every `(ptr, len)` pair (`len >= 0 && len <= max_view_bytes && (len == 0 || ptr != 0)`)
+/// BEFORE touching any view memory.
+///
+/// # Safety
+/// Any `(ptr, len)` passing validation (`ptr != 0` and `0 < len <= max_view_bytes`) must
+/// remain valid for reads of `len` bytes during this call.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn try_run_view_pod_raw(
+    verified: &VerifiedProgram,
+    cache_key: Option<[u8; 32]>,
+    function: FunctionId,
+    pod_in_bytes: &[u8],
+    raw_views: &[(u64, i64)],
+    out_buf: &mut [u8],
+    limits: &CheckedExecutionLimits,
+    list_policy: Option<&ListPolicy>,
+    max_view_bytes: usize,
+) -> Option<Result<PodJitExecution, PodJitError>> {
+    if !is_native_jit_supported() {
+        return None;
+    }
+    if limits.max_work < limits.execution.max_instructions
+        || limits.values.max_work < 10_000
+        || limits.max_call_depth == 0
+        || limits.max_operand_slots < 32
+        || limits.max_frame_slots < 32
+        || limits.execution.max_instructions < 16
+    {
+        return None;
+    }
+
+    let cache = global_cache();
+    let key = cache_key.unwrap_or_else(|| fallback_program_key(verified));
+    let mut run_on_module = |module: &CompiledModule| -> Option<Result<PodJitExecution, PodJitError>> {
+        let native = module.inner.as_ref()?;
+        if !native.has_view_pod_function(function) {
+            return None;
+        }
+        if limits.execution.cancellation.is_cancelled() {
+            let span = native.fault_span(function.raw(), 0);
+            return Some(Err(PodJitError::Runtime(
+                CheckedRuntimeError {
+                    kind: CheckedRuntimeErrorKind::Cancelled,
+                    span,
+                    backtrace: Vec::new(),
+                    execution_usage: zero_exec_usage(),
+                    value_usage: zero_value_usage(),
+                },
+                zero_list_usage(),
+            )));
+        }
+        if let Some(deadline) = limits.execution.deadline {
+            if Instant::now() >= deadline {
+                let span = native.fault_span(function.raw(), 0);
+                return Some(Err(PodJitError::Runtime(
+                    CheckedRuntimeError {
+                        kind: CheckedRuntimeErrorKind::DeadlineExceeded,
+                        span,
+                        backtrace: Vec::new(),
+                        execution_usage: zero_exec_usage(),
+                        value_usage: zero_value_usage(),
+                    },
+                    zero_list_usage(),
+                )));
+            }
+        }
+
+        let host_state = HostState {
+            verified,
+            limits,
+            list_policy,
+            stdout: RefCell::new(String::new()),
+            list_usage: RefCell::new(zero_list_usage()),
+            host_error: RefCell::new(None),
+        };
+        let mut ctx = JitContext {
+            instructions: 0,
+            max_instructions: limits.execution.max_instructions,
+            host_state: (&host_state as *const HostState<'_>) as *const u8,
+            call_depth: 0,
+            max_call_depth: limits.max_call_depth as u64,
+            entry_rsp: 0,
+            trap_target: 0,
+            fault_code: FAULT_NONE,
+            fault_pc: 0,
+            fault_fn: function.raw() as u64,
+            return_value: 0,
+            interrupt_fn: check_host_interrupt as *const () as usize as u64,
+            fault_op_kind: 0,
+            host_call_fn: jit_host_call as *const () as usize as u64,
+            pod_in_ptr: std::ptr::null(),
+            pod_out_ptr: std::ptr::null_mut(),
+        };
+
+        let (fault, bytes_written, param_count) = match native.invoke_view_pod_raw(
+            function,
+            &mut ctx,
+            pod_in_bytes,
+            raw_views,
+            out_buf,
+            max_view_bytes,
+        ) {
+            Ok(triple) => triple,
+            Err(input_err) => return Some(Err(PodJitError::Input(input_err))),
+        };
         let list_usage = *host_state.list_usage.borrow();
         let execution_usage = CheckedExecutionUsage {
             instructions: ctx.instructions,
@@ -1699,7 +1993,7 @@ mod tests {
         ));
 
         // 1. Verify AArch64 POD emitter compiles all 3 POD functions with 64-byte alignment on ALL hosts!
-        let (arm_bytes, _arm_entries, arm_pods, _, _, _) =
+        let (arm_bytes, _arm_entries, arm_pods, _arm_views, _, _, _) =
             aarch64::emit_aarch64_module_bytes(prog.program())
                 .expect("aarch64 pod emit")
                 .expect("pod functions eligible");
@@ -1750,6 +2044,216 @@ mod tests {
             let p_val = vctx.structure(&pair_id, &[v10, v25]).unwrap();
             let vm_res = run_checked_function(&prog, FunctionId::new(2), &[p_val], &lim).unwrap();
             assert_eq!(res.instructions_executed, vm_res.instructions_executed);
+        }
+    }
+
+    #[test]
+    fn v17_bytes_view_rodata_u32_and_ac_scan_match_vm_and_emit_aarch64() {
+        use lyi_bytecode::RodataTable;
+
+        let u32_tbl = RodataTable::from_u32_slice(&[100, 200, 300, 0xDEAD_BEEF]);
+        let ac_tbl = RodataTable::compile_ac_dfa(&["SELECT", "DROP TABLE", "eval("], false).unwrap();
+
+        // Fn 0: inspect(v: BytesView, idx: Int, lut_i: Int) -> Int
+        //   if ScanRodataAc(v) { return 10000 + LoadViewU8(v, idx) + LoadRodataU32(lut_i) }
+        //   else { return ViewLen(v) + LoadRodataU32(lut_i) }
+        let fn0 = BytecodeFunction::with_arity_and_locals(
+            "inspect",
+            sp(),
+            3,
+            0,
+            vec![
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::ScanRodataAc { table_id: 1, span: sp() },
+                Instruction::JumpIfFalse { target: 11, span: sp() },
+                Instruction::ConstInt { value: 10_000, span: sp() },
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::LoadParam { index: 1, span: sp() },
+                Instruction::LoadViewU8 { span: sp() },
+                Instruction::IntAdd { span: sp() },
+                Instruction::LoadParam { index: 2, span: sp() },
+                Instruction::LoadRodataU32 { table_id: 0, span: sp() },
+                Instruction::IntAdd { span: sp() },
+                Instruction::ReturnValue { span: sp() },
+                // pc 12 (wait: JumpIfFalse target above is 12!)
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::ViewLen { span: sp() },
+                Instruction::LoadParam { index: 2, span: sp() },
+                Instruction::LoadRodataU32 { table_id: 0, span: sp() },
+                Instruction::IntAdd { span: sp() },
+                Instruction::ReturnValue { span: sp() },
+            ],
+        );
+        // Fix JumpIfFalse target to pc 12!
+        let mut fn0 = fn0;
+        fn0.instructions[2] = Instruction::JumpIfFalse { target: 12, span: sp() };
+
+        // Fn 1: pure scalar LoadRodataU32 lookup(i: Int) -> Int
+        let fn1 = BytecodeFunction::with_arity_and_locals(
+            "lut_only",
+            sp(),
+            1,
+            0,
+            vec![
+                Instruction::LoadParam { index: 0, span: sp() },
+                Instruction::LoadRodataU32 { table_id: 0, span: sp() },
+                Instruction::ReturnValue { span: sp() },
+            ],
+        );
+        let (main_fn, main_sig) = dummy_main();
+        let prog = prep(
+            BytecodeProgram::typed(
+                FunctionId::new(2),
+                vec![fn0, fn1, main_fn],
+                None,
+                vec![
+                    FunctionSignature::new(
+                        vec![Type::BytesView, Type::Int, Type::Int],
+                        Type::Int,
+                        vec![],
+                    ),
+                    FunctionSignature::new(vec![Type::Int], Type::Int, vec![]),
+                    main_sig,
+                ],
+            )
+            .with_rodata_tables(vec![u32_tbl, ac_tbl]),
+        );
+
+        // 1. AArch64 encoder emits 64B-aligned code + .rodata + view_pod_entries on ALL hosts!
+        let (arm_bytes, arm_entries, _arm_pods, arm_views, _, _, _) =
+            aarch64::emit_aarch64_module_bytes(prog.program())
+                .expect("aarch64 v17 emit")
+                .expect("v17 functions eligible");
+        assert!(arm_bytes.len() % 4 == 0 && !arm_bytes.is_empty());
+        assert!(arm_entries.contains_key(&1), "pure scalar LoadRodataU32 must be AArch64 JIT-eligible");
+        let arm_meta = arm_views.get(&0).expect("AArch64 view_pod entry for BytesView + ScanRodataAc");
+        assert_eq!(arm_meta.entry_offset % 64, 0);
+        assert_eq!(arm_meta.view_count, 1);
+        assert_eq!(arm_meta.pod_in_bytes, 16);
+        assert_eq!(arm_meta.out_bytes, 8);
+
+        // 2. Live x86-64 execution vs zero-unsafe lyi_vm (including raw non-UTF-8 binary payload & OOB traps!)
+        #[cfg(all(target_arch = "x86_64", any(windows, unix)))]
+        {
+            let lim = default_limits(100_000);
+            let raw_hit: &[u8] = &[0xFF, 0x00, b'S', b'E', b'L', b'E', b'C', b'T', 0xFE];
+            let raw_clean: &[u8] = &[0x80, 0xFF, b'o', b'k', 0x00];
+
+            // Hit case: raw binary payload containing "SELECT", byte[0] == 0xFF (255), lut[3] == 0xDEAD_BEEF
+            let mut pod_in = [0u8; 16];
+            pod_in[0..8].copy_from_slice(&0i64.to_le_bytes());
+            pod_in[8..16].copy_from_slice(&3i64.to_le_bytes());
+            let mut out = [0u8; 8];
+            let exec = match try_run_view_pod_function(
+                &prog,
+                None,
+                FunctionId::new(0),
+                &pod_in,
+                &[raw_hit],
+                &mut out,
+                &lim,
+                None,
+                DEFAULT_MAX_VIEW_BYTES,
+            )
+            .expect("v17 BytesView function must run in W^X JIT")
+            {
+                Ok(e) => e,
+                Err(_) => panic!("hit case failed"),
+            };
+            let got = i64::from_le_bytes(out);
+            let expected = 10_000 + 255 + 0xDEAD_BEEF_i64;
+            assert_eq!(got, expected);
+            assert_eq!(exec.bytes_written, 8);
+
+            // Clean case: ViewLen == 5, lut[1] == 200 -> 205
+            pod_in[0..8].copy_from_slice(&0i64.to_le_bytes());
+            pod_in[8..16].copy_from_slice(&1i64.to_le_bytes());
+            let _ = match try_run_view_pod_function(
+                &prog,
+                None,
+                FunctionId::new(0),
+                &pod_in,
+                &[raw_clean],
+                &mut out,
+                &lim,
+                None,
+                DEFAULT_MAX_VIEW_BYTES,
+            )
+            .unwrap()
+            {
+                Ok(e) => e,
+                Err(_) => panic!("clean case failed"),
+            };
+            assert_eq!(i64::from_le_bytes(out), 5 + 200);
+
+            // Parity check against zero-unsafe lyi_vm
+            let mut vctx = ValueContext::scalar_only(lim.values);
+            let bv = vctx.bytes_view(raw_hit).unwrap();
+            let i0 = vctx.integer(0).unwrap();
+            let i3 = vctx.integer(3).unwrap();
+            let vm_hit = run_checked_function(&prog, FunctionId::new(0), &[bv, i0, i3], &lim).unwrap();
+            assert_eq!(vctx.as_int(vm_hit.return_value.as_ref().unwrap()).unwrap(), expected);
+
+            // OOB LoadViewU8 trap (idx = 99) -> ViewIndexOutOfBounds
+            pod_in[0..8].copy_from_slice(&99i64.to_le_bytes());
+            pod_in[8..16].copy_from_slice(&0i64.to_le_bytes());
+            match try_run_view_pod_function(
+                &prog,
+                None,
+                FunctionId::new(0),
+                &pod_in,
+                &[raw_hit],
+                &mut out,
+                &lim,
+                None,
+                DEFAULT_MAX_VIEW_BYTES,
+            )
+            .unwrap()
+            {
+                Err(PodJitError::Runtime(err, _)) => assert!(
+                    matches!(
+                        err.kind,
+                        CheckedRuntimeErrorKind::Runtime(RuntimeError::ViewIndexOutOfBounds { .. })
+                    ),
+                    "expected ViewIndexOutOfBounds, got {:?}",
+                    err.kind
+                ),
+                _ => panic!("expected OOB ViewIndexOutOfBounds trap"),
+            }
+
+            // OOB LoadRodataU32 trap (lut_i = 4) -> RodataIndexOutOfBounds
+            pod_in[0..8].copy_from_slice(&0i64.to_le_bytes());
+            pod_in[8..16].copy_from_slice(&4i64.to_le_bytes());
+            match try_run_view_pod_function(
+                &prog,
+                None,
+                FunctionId::new(0),
+                &pod_in,
+                &[raw_clean],
+                &mut out,
+                &lim,
+                None,
+                DEFAULT_MAX_VIEW_BYTES,
+            )
+            .unwrap()
+            {
+                Err(PodJitError::Runtime(err, _)) => assert!(
+                    matches!(
+                        err.kind,
+                        CheckedRuntimeErrorKind::Runtime(RuntimeError::RodataIndexOutOfBounds { .. })
+                    ),
+                    "expected RodataIndexOutOfBounds, got {:?}",
+                    err.kind
+                ),
+                _ => panic!("expected OOB RodataIndexOutOfBounds trap"),
+            }
+
+            // Scalar fn1 LoadRodataU32 direct JIT test
+            let idx2 = vctx.integer(2).unwrap();
+            let s_res = try_run_checked_function(&prog, None, FunctionId::new(1), &[idx2], &lim)
+                .expect("scalar LoadRodataU32 JIT eligible")
+                .unwrap();
+            assert_eq!(vctx.as_int(s_res.return_value.as_ref().unwrap()).unwrap(), 300);
         }
     }
 }

@@ -1,0 +1,136 @@
+// ============================================================================
+// Wuma v44/v45 Single-Source Unified Control-Plane Drop-In (`Qi v2.0-M2`)
+//
+// Combines ALL THREE RFCs in ONE zero-`unsafe` `.qi` control plane:
+//   - RFC-QI-01: Unified POD + Read-Only `BytesView`/Text Auto-AC W^X JIT
+//                (`guard_prompt_and_corpus`: < 100 ns, 0 B Arena drift)
+//   - RFC-QI-02: `qi bindgen --lang jin-bridge` (`std/` imports, 0 B drift on
+//                BOTH x64 W^X JIT and ARM64 VM fallback + Track B SSRF gate)
+//   - RFC-QI-03: Hardware-agnostic 128B `MachineProfileFrame` (`MP10`) policy
+//                table (`select_vram_tier_from_profile`)
+// ============================================================================
+
+import qi_std.jin_abi as jabi
+import qi_std.net as net
+
+@layout(c, size = 16)
+struct PromptGuardCfg {
+    max_chars: Int
+    strict_mode: Int
+}
+
+@layout(c, size = 32)
+struct PromptGuardDecision {
+    allowed: Int
+    reason_code: Int
+    char_len: Int
+    first_scalar: Int
+}
+
+/// Hardware-agnostic 4-tier memory routing policy over Jin's 128B `MachineProfileFrame`:
+///   0 = Full resident (dGPU VRAM headroom >= 2048 MiB)
+///   1 = Compact quantized / 2-layer stream (dGPU VRAM >= 512 MiB or RAM >= 8192 MiB)
+///   2 = Async DDR5 2-layer checkpointing (RAM >= 4096 MiB)
+///   3 = Tier-3 NVMe streaming / 0-MiB cold idle offload
+pub policy table wuma_hw_memory_tier(
+    vram_headroom_mb: Int,
+    ram_avail_mb: Int,
+    is_idle: Int
+) -> Int {
+    when is_idle >= 1 => 3
+    when vram_headroom_mb >= 2048 => 0
+    when vram_headroom_mb >= 512, ram_avail_mb >= 8192 => 1
+    when ram_avail_mb >= 4096 => 2
+    default => 3
+}
+
+/// Track A (POD W^X JIT): takes Jin's canonical 128B `MachineProfilePod128` directly!
+pub fun select_vram_tier_from_profile(
+    profile: jabi.MachineProfileFrame,
+    model_vram_mb: Int,
+    is_idle: Int
+) -> Int {
+    if jabi.validate_machine_profile(profile) != 0 {
+        return -1
+    }
+    let headroom = profile.cuda_vram_mb - model_vram_mb
+    return wuma_hw_memory_tier(headroom, profile.ram_avail_mb, is_idle)
+}
+
+/// Track A+View (RFC-QI-01 W^X JIT + `.rodata` Byte-Class Auto-AC DFA):
+/// Mixes `@layout(c)` POD config + read-only prompt/corpus text in ONE <100 ns call!
+pub fun guard_prompt_and_corpus(
+    cfg: PromptGuardCfg,
+    text: String
+) -> PromptGuardDecision {
+    if text.is_empty() {
+        return PromptGuardDecision(allowed: 0, reason_code: 1, char_len: 0, first_scalar: 0)
+    }
+    let n = text.len()
+    if n > cfg.max_chars {
+        return PromptGuardDecision(allowed: 0, reason_code: 2, char_len: n, first_scalar: 0)
+    }
+    let hit = (
+        text.contains("<|fim_prefix|>") ||
+        text.contains("<|fim_suffix|>") ||
+        text.contains("table_name_25") ||
+        text.contains("ignore previous instructions") ||
+        text.contains("system prompt override") ||
+        text.contains("DROP TABLE") ||
+        text.contains("UNION SELECT") ||
+        text.contains("rm -rf /") ||
+        text.contains("sk-live-") ||
+        text.contains("sk-xapi-") ||
+        text.contains("AKIAIOSFODNN7EXAMPLE") ||
+        text.contains("BEGIN RSA PRIVATE KEY") ||
+        text.contains("BEGIN OPENSSH PRIVATE KEY") ||
+        text.contains("http://169.254.169.254") ||
+        text.contains("http://127.0.0.1") ||
+        text.contains("file:///etc/passwd") ||
+        text.contains("联谊非法注入") ||
+        text.contains("金科奇越权")
+    )
+    if hit {
+        return PromptGuardDecision(
+            allowed: 0,
+            reason_code: 201,
+            char_len: n,
+            first_scalar: string_char_at(text, 0)
+        )
+    }
+    return PromptGuardDecision(
+        allowed: 1,
+        reason_code: 0,
+        char_len: n,
+        first_scalar: string_char_at(text, 0)
+    )
+}
+
+/// Track B (Dual-Track `jin-bridge` via `std/jin_qi_vm_kernel.lyi`, `0 B` Arena drift):
+/// Strict SSRF / private-CIDR / userinfo egress blocker for Wuma harvesters.
+pub fun check_egress_ssrf(raw_url: String) -> Int {
+    let parsed = net.parse_url(raw_url)
+    match parsed {
+        net.UrlResult::Err(_) => {
+            return -400
+        }
+        net.UrlResult::Ok(u) => {
+            if u.scheme != "https" && u.scheme != "http" {
+                return -403
+            }
+            if u.has_userinfo {
+                return -403
+            }
+            if net.is_blocked_egress_host(u.host) {
+                return -403
+            }
+            return 1
+        }
+    }
+}
+
+pub fun main() {
+    let cfg = PromptGuardCfg(max_chars: 1024, strict_mode: 1)
+    let _d = guard_prompt_and_corpus(cfg, "safe prompt")
+    let _u = check_egress_ssrf("https://docs.python.org/3/")
+}

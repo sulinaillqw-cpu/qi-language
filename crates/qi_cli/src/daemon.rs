@@ -14,6 +14,7 @@
 //!   5 minutes) with 0% idle CPU and removes its own state file on exit.
 //! - Zero `unsafe` code (inherits crate-level `#![forbid(unsafe_code)]`).
 
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -31,6 +32,11 @@ use crate::CliError;
 const DEFAULT_IDLE_SECS: u64 = 300;
 const MAX_JSON_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_STREAM_CLIENTS: usize = 64;
+const MAX_UDP_WORKERS: usize = 32;
+const MAX_RESULT_CACHE_ENTRIES: usize = 64;
+const MAX_RESULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const RESULT_CACHE_TTL: Duration = Duration::from_secs(30);
+const UDP_FAST_RECV_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 // ---- Jin `jqn_transport.lyi` 24-byte wire protocol constants ----
 pub(crate) const JQN_MAGIC: u32 = 0x314E_514A; // "JQN1" (LE)
@@ -41,12 +47,14 @@ const JQN_PKT_CTRL: u16 = 3;
 const JQN_CHAN_UDP: u16 = 1;
 const JQN_CHAN_STREAM: u16 = 2;
 const JQN_UDP_MAX_PAYLOAD: usize = 60_000;
-const JQN_STREAM_MAX_PAYLOAD: usize = 16 * 1024 * 1024;
+const JQN_STREAM_MAX_PAYLOAD: usize = 24 * 1024 * 1024;
 
 // ---- Binary RPC opcodes & status codes ----
 const OP_PING: u8 = 1;
 const OP_STOP: u8 = 2;
 const OP_DISPATCH: u8 = 3;
+const OP_FETCH_RESULT: u8 = 4;
+const OP_DISPATCH_V2: u8 = 5;
 
 const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
@@ -55,13 +63,19 @@ const STATUS_PING_OK: u8 = 3;
 const STATUS_UNAUTHORIZED: u8 = 4;
 
 static CLIENT_SEQ: AtomicU32 = AtomicU32::new(1);
+static CLIENT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_id() -> u64 {
+    let seq = CLIENT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    ((std::process::id() as u64) << 32) ^ seq ^ 0x5149_4A49_4E33_3600
+}
 
 // ============================================================================
-// Pure-Safe IEEE 802.3 CRC-32 (100% compatible with Jin `stdlib/crc32.lyi`)
+// Pure-Safe Slicing-by-8 IEEE 802.3 CRC-32 (100% compatible with Jin `crc32.lyi`)
 // ============================================================================
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_crc32_slice8_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -74,18 +88,41 @@ const fn build_crc32_table() -> [u32; 256] {
             }
             k += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = tables[0][(prev & 0xFF) as usize] ^ (prev >> 8);
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-const CRC32_TABLE: [u32; 256] = build_crc32_table();
+const CRC32_SLICE8: [[u32; 256]; 8] = build_crc32_slice8_tables();
 
 fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = CRC32_SLICE8[7][(lo & 0xFF) as usize]
+            ^ CRC32_SLICE8[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[4][((lo >> 24) & 0xFF) as usize]
+            ^ CRC32_SLICE8[3][(hi & 0xFF) as usize]
+            ^ CRC32_SLICE8[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[0][((hi >> 24) & 0xFF) as usize];
+    }
+    for &b in chunks.remainder() {
         let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = CRC32_TABLE[idx] ^ (crc >> 8);
+        crc = CRC32_SLICE8[0][idx] ^ (crc >> 8);
     }
     crc
 }
@@ -177,6 +214,35 @@ fn encode_req_simple(token: &[u8; 32], op: u8) -> Vec<u8> {
     buf
 }
 
+fn encode_req_dispatch_v2(token: &[u8; 32], request_id: u64, cwd: &str, args: &[String]) -> Vec<u8> {
+    let mut cap = 33 + 8 + 4 + cwd.len() + 2;
+    for a in args {
+        cap += 4 + a.len();
+    }
+    let mut buf = Vec::with_capacity(cap);
+    buf.extend_from_slice(token);
+    buf.push(OP_DISPATCH_V2);
+    buf.extend_from_slice(&request_id.to_le_bytes());
+    buf.extend_from_slice(&(cwd.len() as u32).to_le_bytes());
+    buf.extend_from_slice(cwd.as_bytes());
+    buf.extend_from_slice(&(args.len().min(u16::MAX as usize) as u16).to_le_bytes());
+    for a in args.iter().take(u16::MAX as usize) {
+        buf.extend_from_slice(&(a.len() as u32).to_le_bytes());
+        buf.extend_from_slice(a.as_bytes());
+    }
+    buf
+}
+
+fn encode_req_fetch_result(token: &[u8; 32], request_id: u64) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(41);
+    buf.extend_from_slice(token);
+    buf.push(OP_FETCH_RESULT);
+    buf.extend_from_slice(&request_id.to_le_bytes());
+    buf
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn encode_req_dispatch(token: &[u8; 32], cwd: &str, args: &[String]) -> Vec<u8> {
     let mut cap = 33 + 4 + cwd.len() + 2;
     for a in args {
@@ -492,6 +558,11 @@ fn write_state(state: &DaemonState) -> Result<(), CliError> {
     let tmp = path.with_extension(format!("{}.tmp", state.pid));
     fs::write(&tmp, body)
         .map_err(|e| CliError::InvalidProject(format!("cannot write daemon state: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     fs::rename(&tmp, &path)
         .map_err(|e| CliError::InvalidProject(format!("cannot commit daemon state: {e}")))?;
     Ok(())
@@ -526,7 +597,9 @@ fn send_jqn_udp(
     jqn_pack_into(&mut wire, pkt_type, JQN_CHAN_UDP, seq, payload);
 
     let sock = UdpSocket::bind(("127.0.0.1", 0)).map_err(|e| format!("udp bind failed: {e}"))?;
-    let _ = sock.set_read_timeout(Some(timeout));
+    // Cap UDP wait strictly to <= 1.5s so a dropped datagram can NEVER cause a 120s silent hang.
+    let bounded_timeout = timeout.min(UDP_FAST_RECV_TIMEOUT);
+    let _ = sock.set_read_timeout(Some(bounded_timeout));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
     let target = SocketAddr::from(([127, 0, 0, 1], udp_port));
     sock.send_to(&wire, target)
@@ -609,16 +682,28 @@ fn send_jqn_rpc(
     payload: &[u8],
     timeout: Duration,
 ) -> Result<BinaryRpcReply, String> {
-    if state.udp_port != 0 && payload.len() <= JQN_UDP_MAX_PAYLOAD {
+    // Primary reliable JQN1 stream transport (`AF_UNIX` on Unix, `TCP_NODELAY` on Windows):
+    // eliminates loopback UDP silent hangs, 60 KiB MTU truncation, and AF_UNIX hijacking.
+    // Opt-in UDP primary (for JQN1 UDP diagnostics) is only used if `QI_DAEMON_PREFER_UDP=1`.
+    let prefer_udp = std::env::var("QI_DAEMON_PREFER_UDP")
+        .is_ok_and(|v| v.trim() == "1");
+    if prefer_udp && state.udp_port != 0 && payload.len() <= JQN_UDP_MAX_PAYLOAD {
         match send_jqn_udp(state.udp_port, pkt_type, payload, timeout) {
             Ok(BinaryRpcReply::TooLarge) => {
-                // Reply exceeded safe 60 KiB UDP MTU: seamlessly retry over JQN1 stream.
+                // If this was an idempotent OP_DISPATCH_V2, fetch cached result over stream
+                // without re-executing the command!
+                if payload.len() >= 41 && payload[32] == OP_DISPATCH_V2 {
+                    let req_id = u64::from_le_bytes([
+                        payload[33], payload[34], payload[35], payload[36],
+                        payload[37], payload[38], payload[39], payload[40],
+                    ]);
+                    let fetch = encode_req_fetch_result(&state.token_bytes, req_id);
+                    return send_jqn_stream(state, JQN_PKT_DATA, &fetch, timeout);
+                }
                 return send_jqn_stream(state, pkt_type, payload, timeout);
             }
             Ok(reply) => return Ok(reply),
-            Err(_) => {
-                // Fall back to JQN1 stream if UDP packet was dropped or unavailable.
-            }
+            Err(_) => {}
         }
     }
     send_jqn_stream(state, pkt_type, payload, timeout)
@@ -734,29 +819,53 @@ fn spawn_detached(idle_secs: u64) -> Result<DaemonState, CliError> {
         .map_err(|e| CliError::InvalidProject(format!("cannot locate qi executable: {e}")))?;
     #[cfg(windows)]
     {
+        use std::io::IsTerminal;
         use std::os::windows::process::CommandExt;
+        // Native Win32 detached daemon spawn (zero unsafe!):
+        // - When stdout/stderr are NOT captured pipes (normal interactive CLI use),
+        //   launch directly via Win32 CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        //   in ~20ms (ZERO powershell.exe overhead!).
+        // - When stdout/stderr ARE redirected pipes (e.g., CI / subprocess capture),
+        //   Rust std::process::Command sets bInheritHandles=TRUE which leaks capture
+        //   pipe handles into the daemon; use Start-Process (ShellExecuteExW,
+        //   bInheritHandles=FALSE) so the parent's pipe closes immediately without hanging.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = format!(
-            "Start-Process -WindowStyle Hidden -FilePath $env:QI_DAEMON_EXE -ArgumentList @('daemon','serve','--idle-secs','{idle_secs}')"
-        );
-        let launched = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ])
-            .env("QI_DAEMON_EXE", &exe)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        match launched {
-            Ok(st) if st.success() => {}
-            _ => {
+        let pipes_captured =
+            !io::stdout().is_terminal() || !io::stderr().is_terminal();
+        if !pipes_captured {
+            let mut cmd = Command::new(&exe);
+            cmd.arg("daemon")
+                .arg("serve")
+                .arg("--idle-secs")
+                .arg(idle_secs.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+            let _child = cmd.spawn().map_err(|e| {
+                CliError::InvalidProject(format!("failed to start qi daemon: {e}"))
+            })?;
+        } else {
+            let script = format!(
+                "Start-Process -WindowStyle Hidden -FilePath $env:QI_DAEMON_EXE -ArgumentList @('daemon','serve','--idle-secs','{idle_secs}')"
+            );
+            let launched = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &script,
+                ])
+                .env("QI_DAEMON_EXE", &exe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            if !matches!(launched, Ok(st) if st.success()) {
                 let mut cmd = Command::new(&exe);
                 cmd.arg("daemon")
                     .arg("serve")
@@ -765,7 +874,7 @@ fn spawn_detached(idle_secs: u64) -> Result<DaemonState, CliError> {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW);
+                    .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
                 let _child = cmd.spawn().map_err(|e| {
                     CliError::InvalidProject(format!("failed to start qi daemon: {e}"))
                 })?;
@@ -864,19 +973,34 @@ fn cmd_stop() -> Result<String, CliError> {
 }
 
 /// Forwards an explicit `--daemon` CLI invocation (`qi run --daemon ...` or
-/// `qi check --daemon ...`) to the local daemon over `JQN1` binary UDP
-/// (with automatic `JQN1` stream fallback for large outputs), auto-starting
-/// the daemon on demand if not yet running.
+/// `qi check --daemon ...`) to the local daemon in a SINGLE RTT over reliable
+/// `JQN1` binary stream (`AF_UNIX` / `TCP_NODELAY`) with idempotent `request_id`
+/// (zero redundant pre-ping RTT, zero double execution on retries), auto-starting
+/// the daemon only when absent or unreachable.
 pub(crate) fn forward_cli(args: &[String]) -> Result<String, CliError> {
-    let state = match ping_live() {
-        Some((s, _)) => s,
-        None => spawn_detached(DEFAULT_IDLE_SECS)?,
-    };
     let cwd = std::env::current_dir()
         .map_err(|e| CliError::InvalidProject(format!("cannot read cwd: {e}")))?;
     let cwd_str = cwd.to_string_lossy();
-    let payload = encode_req_dispatch(&state.token_bytes, &cwd_str, args);
-    match send_jqn_rpc(&state, JQN_PKT_DATA, &payload, Duration::from_secs(120)) {
+    let req_id = next_request_id();
+
+    let reply = if let Some(state) = read_state().filter(|s| s.version == env!("CARGO_PKG_VERSION")) {
+        let payload = encode_req_dispatch_v2(&state.token_bytes, req_id, &cwd_str, args);
+        match send_jqn_rpc(&state, JQN_PKT_DATA, &payload, Duration::from_secs(120)) {
+            Ok(r) => Ok(r),
+            Err(_) => {
+                // Stale state file or daemon exited — respawn cleanly once.
+                let fresh = spawn_detached(DEFAULT_IDLE_SECS)?;
+                let fresh_payload = encode_req_dispatch_v2(&fresh.token_bytes, req_id, &cwd_str, args);
+                send_jqn_rpc(&fresh, JQN_PKT_DATA, &fresh_payload, Duration::from_secs(120))
+            }
+        }
+    } else {
+        let fresh = spawn_detached(DEFAULT_IDLE_SECS)?;
+        let fresh_payload = encode_req_dispatch_v2(&fresh.token_bytes, req_id, &cwd_str, args);
+        send_jqn_rpc(&fresh, JQN_PKT_DATA, &fresh_payload, Duration::from_secs(120))
+    };
+
+    match reply {
         Ok(BinaryRpcReply::Ok(output)) => Ok(output),
         Ok(BinaryRpcReply::Err { exit_code, message }) => {
             if exit_code == 2 {
@@ -901,6 +1025,72 @@ pub(crate) fn forward_cli(args: &[String]) -> Result<String, CliError> {
 // Daemon Server Core (Multi-Transport: JQN1 UDP + JQN1 Keep-Alive + Legacy JSON)
 // ============================================================================
 
+struct CachedReply {
+    encoded: Arc<Vec<u8>>,
+    created: Instant,
+}
+
+#[derive(Default)]
+struct IdempotentResultCache {
+    entries: HashMap<u64, CachedReply>,
+    order: VecDeque<u64>,
+    total_bytes: usize,
+}
+
+impl IdempotentResultCache {
+    fn prune_expired(&mut self) {
+        let now = Instant::now();
+        while let Some(&front) = self.order.front() {
+            let expired = self
+                .entries
+                .get(&front)
+                .is_none_or(|e| now.duration_since(e.created) >= RESULT_CACHE_TTL);
+            if expired {
+                self.order.pop_front();
+                if let Some(old) = self.entries.remove(&front) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.encoded.len());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn get(&mut self, req_id: u64) -> Option<Arc<Vec<u8>>> {
+        self.prune_expired();
+        self.entries.get(&req_id).map(|e| Arc::clone(&e.encoded))
+    }
+
+    fn put(&mut self, req_id: u64, encoded: Arc<Vec<u8>>) {
+        self.prune_expired();
+        if encoded.len() > MAX_RESULT_CACHE_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&req_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.encoded.len());
+        }
+        while self.entries.len() >= MAX_RESULT_CACHE_ENTRIES
+            || self.total_bytes + encoded.len() > MAX_RESULT_CACHE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.encoded.len());
+            }
+        }
+        self.total_bytes += encoded.len();
+        self.entries.insert(
+            req_id,
+            CachedReply {
+                encoded,
+                created: Instant::now(),
+            },
+        );
+        self.order.push_back(req_id);
+    }
+}
+
 struct DaemonCore {
     token_hex: String,
     token_bytes: [u8; 32],
@@ -914,12 +1104,14 @@ struct DaemonCore {
     last_activity_ms: AtomicU64,
     in_flight: AtomicUsize,
     active_stream_clients: AtomicUsize,
+    active_udp_workers: AtomicUsize,
     shutting_down: AtomicBool,
     requests_served: AtomicU64,
     jqn_udp_requests: AtomicU64,
     jqn_stream_requests: AtomicU64,
     legacy_json_requests: AtomicU64,
     cwd_lock: Mutex<()>,
+    result_cache: Mutex<IdempotentResultCache>,
 }
 
 struct InFlightGuard<'a>(&'a DaemonCore);
@@ -1054,8 +1246,51 @@ impl DaemonCore {
         match op {
             OP_PING => (encode_resp_ping(&self.ping_info()), false),
             OP_STOP => (encode_resp_ok("stopping"), true),
-            OP_DISPATCH => {
+            OP_FETCH_RESULT => {
                 let mut pos = 33usize;
+                let Some(req_id) = read_u64_cursor(payload, &mut pos) else {
+                    return (encode_resp_err(2, "malformed OP_FETCH_RESULT request_id"), false);
+                };
+                let cached = self
+                    .result_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(req_id);
+                match cached {
+                    Some(enc) => {
+                        if is_udp && enc.len() > JQN_UDP_MAX_PAYLOAD {
+                            (encode_resp_too_large(enc.len()), false)
+                        } else {
+                            ((*enc).clone(), false)
+                        }
+                    }
+                    None => (encode_resp_err(1, "cached result expired or unknown"), false),
+                }
+            }
+            OP_DISPATCH | OP_DISPATCH_V2 => {
+                let mut pos = 33usize;
+                let req_id_opt = if op == OP_DISPATCH_V2 {
+                    let Some(id) = read_u64_cursor(payload, &mut pos) else {
+                        return (encode_resp_err(2, "malformed binary dispatch request_id"), false);
+                    };
+                    Some(id)
+                } else {
+                    None
+                };
+                if let Some(req_id) = req_id_opt {
+                    if let Some(cached) = self
+                        .result_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(req_id)
+                    {
+                        return if is_udp && cached.len() > JQN_UDP_MAX_PAYLOAD {
+                            (encode_resp_too_large(cached.len()), false)
+                        } else {
+                            ((*cached).clone(), false)
+                        };
+                    }
+                }
                 let Some(cwd) = read_str_u32_cursor(payload, &mut pos) else {
                     return (encode_resp_err(2, "malformed binary dispatch cwd"), false);
                 };
@@ -1079,6 +1314,12 @@ impl DaemonCore {
                     Ok(output) => encode_resp_ok(&output),
                     Err((code, msg)) => encode_resp_err(code, &msg),
                 };
+                if let Some(req_id) = req_id_opt {
+                    self.result_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .put(req_id, Arc::new(encoded.clone()));
+                }
                 if is_udp && encoded.len() > JQN_UDP_MAX_PAYLOAD {
                     (encode_resp_too_large(encoded.len()), false)
                 } else {
@@ -1133,25 +1374,48 @@ fn run_udp_loop(sock: UdpSocket, core: Arc<DaemonCore>) {
                 if n < JQN_HDR_BYTES {
                     continue;
                 }
-                let (seq, reply_payload, should_stop) = match jqn_verify_packet(&rbuf[..n]) {
+                match jqn_verify_packet(&rbuf[..n]) {
                     Ok((seq, pay)) => {
+                        let is_heavy = pay.len() >= 33
+                            && matches!(pay[32], OP_DISPATCH | OP_DISPATCH_V2);
+                        if is_heavy {
+                            // Offload heavy command execution to a bounded worker thread
+                            // so slow requests NEVER block UDP pings or fast parallel queries!
+                            if core.active_udp_workers.fetch_add(1, Ordering::SeqCst)
+                                < MAX_UDP_WORKERS
+                            {
+                                if let Ok(reply_sock) = sock.try_clone() {
+                                    let owned_pay = pay.to_vec();
+                                    let c = Arc::clone(&core);
+                                    std::thread::spawn(move || {
+                                        let (rep, stop) = c.handle_jqn_payload(&owned_pay, true);
+                                        let mut out = Vec::with_capacity(JQN_HDR_BYTES + rep.len());
+                                        jqn_pack_into(&mut out, JQN_PKT_DATA, JQN_CHAN_UDP, seq, &rep);
+                                        let _ = reply_sock.send_to(&out, peer);
+                                        c.active_udp_workers.fetch_sub(1, Ordering::SeqCst);
+                                        if stop {
+                                            c.trigger_shutdown();
+                                        }
+                                    });
+                                    continue;
+                                }
+                            }
+                            core.active_udp_workers.fetch_sub(1, Ordering::SeqCst);
+                        }
                         let (rep, stop) = core.handle_jqn_payload(pay, true);
-                        (seq, rep, stop)
+                        jqn_pack_into(&mut wbuf, JQN_PKT_DATA, JQN_CHAN_UDP, seq, &rep);
+                        let _ = sock.send_to(&wbuf, peer);
+                        if stop {
+                            core.trigger_shutdown();
+                            break;
+                        }
                     }
                     Err(msg) => {
-                        let seq = if n >= 12 {
-                            u32::from_le_bytes([rbuf[8], rbuf[9], rbuf[10], rbuf[11]])
-                        } else {
-                            0
-                        };
-                        (seq, encode_resp_err(2, msg), false)
+                        let seq = u32::from_le_bytes([rbuf[8], rbuf[9], rbuf[10], rbuf[11]]);
+                        let rep = encode_resp_err(2, msg);
+                        jqn_pack_into(&mut wbuf, JQN_PKT_DATA, JQN_CHAN_UDP, seq, &rep);
+                        let _ = sock.send_to(&wbuf, peer);
                     }
-                };
-                jqn_pack_into(&mut wbuf, JQN_PKT_DATA, JQN_CHAN_UDP, seq, &reply_payload);
-                let _ = sock.send_to(&wbuf, peer);
-                if should_stop {
-                    core.trigger_shutdown();
-                    break;
                 }
             }
             Err(e) => {
@@ -1467,7 +1731,11 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
         }
         let _ = fs::remove_file(&path);
         match std::os::unix::net::UnixListener::bind(&path) {
-            Ok(l) => (Some(l), Some(path)),
+            Ok(l) => {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                (Some(l), Some(path))
+            }
             Err(_) => (None, None),
         }
     };
@@ -1499,12 +1767,14 @@ fn cmd_serve(args: &[String]) -> Result<String, CliError> {
         last_activity_ms: AtomicU64::new(0),
         in_flight: AtomicUsize::new(0),
         active_stream_clients: AtomicUsize::new(0),
+        active_udp_workers: AtomicUsize::new(0),
         shutting_down: AtomicBool::new(false),
         requests_served: AtomicU64::new(0),
         jqn_udp_requests: AtomicU64::new(0),
         jqn_stream_requests: AtomicU64::new(0),
         legacy_json_requests: AtomicU64::new(0),
         cwd_lock: Mutex::new(()),
+        result_cache: Mutex::new(IdempotentResultCache::default()),
     });
 
     // 1. Background idle watchdog (0% idle CPU, never interrupts in-flight requests).
@@ -1692,5 +1962,26 @@ mod tests {
             }
             _ => panic!("expected Ping reply"),
         }
+    }
+
+    #[test]
+    fn slicing_by_8_crc32_and_idempotent_result_cache_prevent_double_exec() {
+        // Verify Slicing-by-8 CRC-32 across aligned + unaligned lengths matches reference bit-for-bit.
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        let big = vec![0x5Au8; 131_077];
+        let mut ref_crc = 0xFFFF_FFFFu32;
+        for &b in &big {
+            let idx = ((ref_crc ^ (b as u32)) & 0xFF) as usize;
+            ref_crc = CRC32_SLICE8[0][idx] ^ (ref_crc >> 8);
+        }
+        assert_eq!(crc32_ieee(&big), !ref_crc);
+
+        // Verify idempotent result cache stores large (>60 KiB) reply and serves fetch without re-exec.
+        let mut cache = IdempotentResultCache::default();
+        let big_reply = Arc::new(encode_resp_ok(&"X".repeat(120_000)));
+        cache.put(42_001, Arc::clone(&big_reply));
+        let fetched = cache.get(42_001).expect("cached large reply");
+        assert_eq!(fetched.len(), big_reply.len());
+        assert_eq!(cache.get(99_999), None);
     }
 }

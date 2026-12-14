@@ -259,6 +259,19 @@ pub enum RuntimeError {
         limit: usize,
         span: Span,
     },
+    /// Shared v17: `LoadViewU8` addressed outside `[0, view.len())`.
+    ViewIndexOutOfBounds {
+        index: i64,
+        length: i64,
+        span: Span,
+    },
+    /// Shared v17: `LoadRodataU32` addressed outside `[0, table.u32_len())`.
+    RodataIndexOutOfBounds {
+        table_id: u32,
+        index: i64,
+        length: i64,
+        span: Span,
+    },
 }
 
 impl RuntimeError {
@@ -294,6 +307,8 @@ impl RuntimeError {
             Self::ExecutionDeadlineExceeded { .. } => "LYI5023",
             Self::CapabilityDenied { .. } => "LYI5024",
             Self::ExecutionSizeExceeded { .. } => "LYI5025",
+            Self::ViewIndexOutOfBounds { .. } => "LYI5027",
+            Self::RodataIndexOutOfBounds { .. } => "LYI5028",
         }
     }
 
@@ -328,7 +343,9 @@ impl RuntimeError {
             | Self::ExecutionCancelled { span }
             | Self::ExecutionDeadlineExceeded { span }
             | Self::CapabilityDenied { span, .. }
-            | Self::ExecutionSizeExceeded { span, .. } => Some(*span),
+            | Self::ExecutionSizeExceeded { span, .. }
+            | Self::ViewIndexOutOfBounds { span, .. }
+            | Self::RodataIndexOutOfBounds { span, .. } => Some(*span),
         }
     }
 }
@@ -469,6 +486,19 @@ impl fmt::Display for RuntimeError {
             Self::ExecutionDeadlineExceeded { .. } => write!(formatter, "LYI5023: execution deadline exceeded"),
             Self::CapabilityDenied { capability, .. } => write!(formatter, "LYI5024: capability {capability} is disabled in limited execution"),
             Self::ExecutionSizeExceeded { resource, limit, .. } => write!(formatter, "LYI5025: {resource} exceeds byte limit {limit}"),
+            Self::ViewIndexOutOfBounds { index, length, .. } => write!(
+                formatter,
+                "LYI5027: BytesView index {index} is out of bounds for length {length}"
+            ),
+            Self::RodataIndexOutOfBounds {
+                table_id,
+                index,
+                length,
+                ..
+            } => write!(
+                formatter,
+                "LYI5028: rodata table {table_id} index {index} is out of bounds for length {length}"
+            ),
         }
     }
 }
@@ -687,6 +717,10 @@ impl Vm {
                 | Instruction::PatternExecNative { .. }
                 | Instruction::JsonQueryNative { .. }
                 | Instruction::NetInspectNative { .. }
+                | Instruction::LoadViewU8 { .. }
+                | Instruction::LoadRodataU32 { .. }
+                | Instruction::ViewLen { .. }
+                | Instruction::ScanRodataAc { .. }
                 | Instruction::ListNew { .. }
                 | Instruction::ListLength { .. }
                 | Instruction::ListGet { .. }

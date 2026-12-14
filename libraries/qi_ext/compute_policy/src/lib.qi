@@ -1,0 +1,265 @@
+module lib
+
+import qi_std.jin_abi as j
+
+// Hardware-Agnostic Heterogeneous Compute & Memory Tier Policy Library (`qi_ext/compute_policy`).
+//
+// Zero hardcoded GPU names, zero hardcoded drive letters, zero `unsafe`, 100% deterministic.
+// Consumes Jin's canonical 128-byte `MachineProfileFrame` (`MP10`) plus an optional 64-byte
+// `HeteroAccelProfile64` extension frame (for iGPU/NPU/workload hints) and compiles straight
+// through Qi's first-class `policy table` -> balanced BSP -> unboxed W^X Frame JIT!
+
+// ---- Memory residency tiers ----
+pub const TIER_FULL_RESIDENT: Int = 0       // Full FP16/BF16 or Q8 weights resident on primary dGPU
+pub const TIER_COMPACT_QUANT: Int = 1       // Q4/Q2 compact quantized weights resident on GPU
+pub const TIER_STREAM_2LAYER: Int = 2       // 2-layer overlapped DMA streaming (tight VRAM + NVMe/RAM)
+pub const TIER_OFFLOAD_ZERO_VRAM: Int = 3   // Tier-3 0 MiB VRAM offload (CPU/RAM + iGPU assist)
+pub const TIER_CPU_ONLY: Int = 4            // Pure CPU execution (no CUDA/Vulkan GPU)
+pub const TIER_INVALID_PROFILE: Int = -1
+
+// ---- Device targets for heterogeneous 3-stage pipeline ----
+pub const DEV_CPU: Int = 0
+pub const DEV_DGPU: Int = 1
+pub const DEV_IGPU: Int = 2
+pub const DEV_NPU: Int = 3
+
+/// Optional 64-byte extension frame for workloads needing explicit iGPU/NPU/model hints
+/// beyond the base 128B `MachineProfileFrame` (`MP10`).
+@layout(c, size = 64)
+struct HeteroAccelProfile64 {
+    dgpu_tflops_milli: Int   // offset  0: discrete GPU compute score (1000 = 1.0 TFLOPS)
+    igpu_vram_mb: Int        // offset  8: integrated GPU shared/dedicated budget in MiB
+    igpu_tflops_milli: Int   // offset 16: integrated GPU compute score (milli-TFLOPS)
+    npu_tops_milli: Int      // offset 24: NPU throughput score (1000 = 1.0 TOPS)
+    model_size_mb: Int       // offset 32: baseline FP16 model footprint in MiB
+    context_tokens: Int      // offset 40: target KV-cache context length
+    target_latency_ms: Int   // offset 48: SLA ceiling in ms
+    flags: Int               // offset 56: bit0=require_zero_vram_headroom, bit1=edge_power_save
+}
+
+/// 32-byte deterministic memory tier decision (`QI_JIN_POD_ABI_V1`).
+@layout(c, size = 32)
+struct MemoryTierDecision {
+    tier: Int                // 0..=4 or -1 on invalid profile
+    quant_bits: Int          // 16=FP16/BF16, 8=Q8, 4=Q4, 2=Q2
+    kv_budget_mb: Int        // safe KV-cache allocation ceiling in MiB
+    reason_code: Int         // diagnostic code (0=valid, negative=error)
+}
+
+/// 48-byte deterministic 3-stage heterogeneous pipeline assignment (`QI_JIN_POD_ABI_V1`).
+@layout(c, size = 48)
+struct HeteroPipelineDecision {
+    memory_tier: Int         // 0..=4 or -1
+    frontend_dev: Int        // tokenization / audio-enc / vision-enc (0=CPU,1=dGPU,2=iGPU,3=NPU)
+    backbone_dev: Int        // transformer / diffusion core
+    postproc_dev: Int        // vocoder / sampler / renderer
+    worker_threads: Int      // optimal CPU worker thread count
+    use_nvme_direct: Int     // 1 if NVMe direct I/O streaming recommended
+}
+
+/// Declarative first-class `policy table` mapping `(vram_ratio_pct, ram_avail_mb)` to memory tier.
+/// `vram_ratio_pct = (effective_vram_mb * 100) / model_size_mb` (clamped 0..=10000).
+/// Audited at compile time for dead/shadowed rules (`QI4801`–`QI4803`) -> O(log R) BSP Frame JIT.
+pub policy table classify_memory_tier_code(vram_ratio_pct: Int, ram_avail_mb: Int) -> Int {
+    when vram_ratio_pct >= 130, ram_avail_mb >= 4096 => TIER_FULL_RESIDENT
+    when vram_ratio_pct >= 55, ram_avail_mb >= 4096 => TIER_COMPACT_QUANT
+    when vram_ratio_pct >= 18, ram_avail_mb >= 8192 => TIER_STREAM_2LAYER
+    when vram_ratio_pct >= 1, ram_avail_mb >= 4096 => TIER_OFFLOAD_ZERO_VRAM
+    default => TIER_CPU_ONLY
+}
+
+/// Selects the optimal deterministic memory residency tier for any PC/server/edge device.
+pub fun select_memory_tier(profile: j.MachineProfileFrame, model_size_mb: Int) -> MemoryTierDecision {
+    let valid = j.validate_machine_profile(profile)
+    if valid != 0 || model_size_mb <= 0 {
+        return MemoryTierDecision(
+            tier: TIER_INVALID_PROFILE,
+            quant_bits: 0,
+            kv_budget_mb: 0,
+            reason_code: -10
+        )
+    }
+    if profile.cuda_devices <= 0 && profile.has_vulkan <= 0 {
+        let cpu_kv = profile.ram_avail_mb / 6
+        if cpu_kv > 8192 {
+            cpu_kv = 8192
+        }
+        return MemoryTierDecision(
+            tier: TIER_CPU_ONLY,
+            quant_bits: 4,
+            kv_budget_mb: cpu_kv,
+            reason_code: 40
+        )
+    }
+    let eff_vram = profile.cuda_vram_mb
+    if eff_vram <= 0 && profile.has_vulkan > 0 {
+        // Integrated / Vulkan-only GPU: conservatively treat up to 35% of available RAM (capped 8 GiB) as shared VRAM.
+        eff_vram = (profile.ram_avail_mb * 35) / 100
+        if eff_vram > 8192 {
+            eff_vram = 8192
+        }
+    }
+    let ratio = (eff_vram * 100) / model_size_mb
+    if ratio > 10000 {
+        ratio = 10000
+    }
+    let tier = classify_memory_tier_code(ratio, profile.ram_avail_mb)
+    if tier == TIER_FULL_RESIDENT {
+        let kv = (eff_vram - model_size_mb) / 2
+        if kv < 512 {
+            kv = 512
+        }
+        return MemoryTierDecision(tier: tier, quant_bits: 16, kv_budget_mb: kv, reason_code: 0)
+    }
+    if tier == TIER_COMPACT_QUANT {
+        let kv = eff_vram / 4
+        if kv < 256 {
+            kv = 256
+        }
+        return MemoryTierDecision(tier: tier, quant_bits: 4, kv_budget_mb: kv, reason_code: 10)
+    }
+    if tier == TIER_STREAM_2LAYER {
+        let kv = eff_vram / 5
+        if kv < 128 {
+            kv = 128
+        }
+        return MemoryTierDecision(tier: tier, quant_bits: 4, kv_budget_mb: kv, reason_code: 20)
+    }
+    if tier == TIER_OFFLOAD_ZERO_VRAM {
+        let kv = profile.ram_avail_mb / 8
+        if kv > 4096 {
+            kv = 4096
+        }
+        return MemoryTierDecision(tier: tier, quant_bits: 2, kv_budget_mb: kv, reason_code: 30)
+    }
+    return MemoryTierDecision(tier: TIER_CPU_ONLY, quant_bits: 4, kv_budget_mb: 256, reason_code: 41)
+}
+
+/// Assigns frontend / backbone / post-processing across dGPU, iGPU, NPU, and CPU dynamically.
+pub fun assign_hetero_pipeline(
+    profile: j.MachineProfileFrame,
+    accel: HeteroAccelProfile64
+) -> HeteroPipelineDecision {
+    let mem = select_memory_tier(profile, accel.model_size_mb)
+    if mem.tier == TIER_INVALID_PROFILE {
+        return HeteroPipelineDecision(
+            memory_tier: TIER_INVALID_PROFILE,
+            frontend_dev: DEV_CPU,
+            backbone_dev: DEV_CPU,
+            postproc_dev: DEV_CPU,
+            worker_threads: 1,
+            use_nvme_direct: 0
+        )
+    }
+
+    let has_dgpu = profile.cuda_devices > 0 && profile.cuda_vram_mb >= 4096
+    let has_igpu = accel.igpu_vram_mb >= 2048 && accel.igpu_tflops_milli >= 1500
+    let has_npu = accel.npu_tops_milli >= 10000
+    let edge_save = (accel.flags & 2) != 0
+
+    // Backbone assignment
+    let backbone = DEV_CPU
+    if has_dgpu && mem.tier <= TIER_STREAM_2LAYER {
+        backbone = DEV_DGPU
+    } else if has_igpu && profile.has_vulkan > 0 && mem.tier <= TIER_COMPACT_QUANT {
+        backbone = DEV_IGPU
+    } else if has_npu && edge_save {
+        backbone = DEV_NPU
+    }
+
+    // Frontend (encoder/prefill) assignment: offload to NPU or iGPU when dGPU is saturated!
+    let frontend = DEV_CPU
+    if has_npu && (edge_save || mem.tier >= TIER_COMPACT_QUANT) {
+        frontend = DEV_NPU
+    } else if has_igpu && backbone == DEV_DGPU && mem.tier >= TIER_COMPACT_QUANT {
+        frontend = DEV_IGPU
+    } else if has_dgpu && mem.tier == TIER_FULL_RESIDENT {
+        frontend = DEV_DGPU
+    } else if has_igpu && profile.has_vulkan > 0 {
+        frontend = DEV_IGPU
+    }
+
+    // Post-processing (vocoder / sampler / UI compositor)
+    let postproc = DEV_CPU
+    if has_igpu && backbone == DEV_DGPU {
+        postproc = DEV_IGPU
+    } else if has_dgpu && mem.tier <= TIER_COMPACT_QUANT {
+        postproc = DEV_DGPU
+    } else if has_npu && edge_save {
+        postproc = DEV_NPU
+    }
+
+    // Worker threads: leave headroom for GPU submission thread when physical_cores >= 4
+    let workers = profile.physical_cores
+    if backbone == DEV_DGPU && workers > 4 {
+        workers = workers - 1
+    }
+    if workers < 1 {
+        workers = 1
+    }
+
+    let use_nvme = 0
+    if profile.hot_vol_bus == j.BUS_NVME && profile.hot_free_gb >= 16 && mem.tier >= TIER_STREAM_2LAYER {
+        use_nvme = 1
+    }
+
+    return HeteroPipelineDecision(
+        memory_tier: mem.tier,
+        frontend_dev: frontend,
+        backbone_dev: backbone,
+        postproc_dev: postproc,
+        worker_threads: workers,
+        use_nvme_direct: use_nvme
+    )
+}
+
+/// Replay-friendly flat wrapper accepting `(physical_cores, ram_avail_mb, cuda_devices, cuda_vram_mb, has_vulkan, hot_vol_bus, hot_free_gb, igpu_vram_mb, igpu_tflops_milli, npu_tops_milli, model_size_mb, flags)`
+/// and returning `memory_tier * 10000 + frontend * 1000 + backbone * 100 + postproc * 10 + use_nvme`.
+pub fun evaluate_profile_code(
+    physical_cores: Int,
+    ram_avail_mb: Int,
+    cuda_devices: Int,
+    cuda_vram_mb: Int,
+    has_vulkan: Int,
+    hot_vol_bus: Int,
+    hot_free_gb: Int,
+    igpu_vram_mb: Int,
+    igpu_tflops_milli: Int,
+    npu_tops_milli: Int,
+    model_size_mb: Int,
+    flags: Int
+) -> Int {
+    let prof = j.MachineProfileFrame(
+        magic_ver: j.pack_mp10_magic_ver(j.MP10_VERSION),
+        logical_cores: physical_cores * 2,
+        physical_cores: physical_cores,
+        l3_groups: 1,
+        l3_size_bytes: 33554432,
+        ram_total_mb: ram_avail_mb + 4096,
+        ram_avail_mb: ram_avail_mb,
+        cuda_devices: cuda_devices,
+        cuda_vram_mb: cuda_vram_mb,
+        has_vulkan: has_vulkan,
+        volume_count: 1,
+        hot_vol_idx: 0,
+        hot_vol_bus: hot_vol_bus,
+        hot_free_gb: hot_free_gb,
+        cold_vol_idx: 0,
+        cold_free_gb: hot_free_gb
+    )
+    let accel = HeteroAccelProfile64(
+        dgpu_tflops_milli: cuda_vram_mb * 4,
+        igpu_vram_mb: igpu_vram_mb,
+        igpu_tflops_milli: igpu_tflops_milli,
+        npu_tops_milli: npu_tops_milli,
+        model_size_mb: model_size_mb,
+        context_tokens: 8192,
+        target_latency_ms: 50,
+        flags: flags
+    )
+    let d = assign_hetero_pipeline(prof, accel)
+    if d.memory_tier < 0 {
+        return -1
+    }
+    return d.memory_tier * 10000 + d.frontend_dev * 1000 + d.backbone_dev * 100 + d.postproc_dev * 10 + d.use_nvme_direct
+}

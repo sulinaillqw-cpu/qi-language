@@ -472,3 +472,73 @@ pub fun ball_mul(a: BallF64, b: BallF64) -> BallF64 {
     let r = ball_abs_f(a.mid) * b.rad + ball_abs_f(b.mid) * a.rad + a.rad * b.rad + ball_abs_f(m) * BALL_EPS_PAD
     return BallF64(mid: m, rad: r)
 }
+
+// ============================================================================
+// 4. Hardware-Agnostic Machine Profile (`MachineProfileFrame` = 128 B = 16 x Int)
+//    Exact 1:1 binary layout match with Jin `stdlib/machine_auto_profile.lyi`
+//    (`MachineProfilePod128`, magic = "MP10" = 0x3031504D, version = 1).
+// ============================================================================
+
+/// Little-endian ASCII "MP10" = 0x3031504D (808538189).
+pub const MP10_MAGIC: Int = 0x3031504D
+pub const MP10_VERSION: Int = 1
+
+/// Storage physical bus types matching Jin `machine_auto_profile.lyi`.
+pub const BUS_UNKNOWN: Int = 0
+pub const BUS_USB: Int = 7
+pub const BUS_RAID: Int = 8
+pub const BUS_SAS: Int = 10
+pub const BUS_SATA: Int = 11
+pub const BUS_VIRTUAL: Int = 14
+pub const BUS_NVME: Int = 17
+
+/// Canonical 128-byte (2 x 64B cache lines) zero-JSON hardware topology & storage snapshot.
+/// Populated dynamically by Jin (`machine_auto_profile.lyi`) with zero hardcoded drives or GPUs.
+@layout(c, size = 128)
+struct MachineProfileFrame {
+    magic_ver: Int       // offset   0: low32=0x3031504D ("MP10"), bits 32..47=version(1)
+    logical_cores: Int   // offset   8: hardware logical threads
+    physical_cores: Int  // offset  16: physical CPU cores
+    l3_groups: Int       // offset  24: CCD / L3 cache domains
+    l3_size_bytes: Int   // offset  32: per-domain L3 cache size in bytes
+    ram_total_mb: Int    // offset  40: total system RAM in MiB
+    ram_avail_mb: Int    // offset  48: currently available RAM in MiB
+    cuda_devices: Int    // offset  56: NVIDIA CUDA GPU count
+    cuda_vram_mb: Int    // offset  64: primary CUDA GPU VRAM in MiB
+    has_vulkan: Int      // offset  72: 1 if Vulkan ICD available, 0 otherwise
+    volume_count: Int    // offset  80: discovered local storage volumes
+    hot_vol_idx: Int     // offset  88: fastest bus volume index
+    hot_vol_bus: Int     // offset  96: hot volume bus type (17=NVMe, 11=SATA, 7=USB, ...)
+    hot_free_gb: Int     // offset 104: hot volume free space in GiB
+    cold_vol_idx: Int    // offset 112: archive volume index
+    cold_free_gb: Int    // offset 120: archive volume free space in GiB
+}
+
+pub fun pack_mp10_magic_ver(version: Int) -> Int {
+    return MP10_MAGIC | ((version & 0xFFFF) << 32)
+}
+
+pub fun mp10_magic(p: MachineProfileFrame) -> Int {
+    return p.magic_ver & 0xFFFFFFFF
+}
+
+pub fun mp10_version(p: MachineProfileFrame) -> Int {
+    return (p.magic_ver >> 32) & 0xFFFF
+}
+
+/// Validates a `MachineProfileFrame` (`0 = OK`, negative error code otherwise).
+pub fun validate_machine_profile(p: MachineProfileFrame) -> Int {
+    if mp10_magic(p) != MP10_MAGIC {
+        return -1
+    }
+    if mp10_version(p) != MP10_VERSION {
+        return -2
+    }
+    if p.logical_cores <= 0 || p.physical_cores <= 0 || p.ram_total_mb <= 0 {
+        return -3
+    }
+    if p.ram_avail_mb < 0 || p.cuda_devices < 0 || p.cuda_vram_mb < 0 {
+        return -4
+    }
+    return 0
+}

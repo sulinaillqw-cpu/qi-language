@@ -170,6 +170,10 @@ pub enum Type {
     Function(SchemaTypeId),
     /// An immutable List identity belonging to one validated schema.
     List(ListTypeId),
+    /// Shared v17: opaque read-only non-escaping byte slice view (`BytesView`).
+    /// Never exposes raw pointers in source or bytecode, cannot be stored in
+    /// structs/enums/lists/closures, and cannot be returned from functions.
+    BytesView,
 }
 
 impl Type {
@@ -186,6 +190,203 @@ impl Type {
             Self::Named(_) => "Named",
             Self::Function(_) => "Function",
             Self::List(_) => "List",
+            Self::BytesView => "BytesView",
+        }
+    }
+}
+
+/// Shared v17: typed kind tag for one entry in Section 5 (`.rodata_tbl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum RodataTableKind {
+    /// Generic little-endian `u32` constant table (`kind = 1`).
+    U32Array = 1,
+    /// Compile-time built & verified Byte-Class Compressed Aho-Corasick DFA (`kind = 2`).
+    ///
+    /// Exact little-endian byte layout (`len == 784 + 2 * (num_states << stride_shift)`):
+    /// - `[0..4)`     `num_states: u32` (`1..=32767`)
+    /// - `[4..8)`     `stride_shift: u32` (`0..=8`, `stride = 1 << stride_shift`)
+    /// - `[8..12)`    `flags: u32` (`bit 0 = root_accept`; bits `1..31` must be `0`)
+    /// - `[12..16)`   `reserved: u32` (must be `0`)
+    /// - `[16..272)`  `byte_classes: [u8; 256]` (each entry `< (1 << stride_shift)`)
+    /// - `[272..784)` `root_next: [u16; 256]` (LE `u16`; bit 15 `0x8000` = accept, low 15 bits `< num_states`)
+    /// - `[784..)`    `trans: [u16; num_states << stride_shift]` (LE `u16`; bit 15 = accept, low 15 bits `< num_states`)
+    AcDfaV1 = 2,
+}
+
+impl RodataTableKind {
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::U32Array),
+            2 => Some(Self::AcDfaV1),
+            _ => None,
+        }
+    }
+}
+
+/// Validation failure for one `.rodata_tbl` constant table entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RodataValidationError {
+    MisalignedLength,
+    TooLarge,
+    InvalidAcHeader,
+    AcLengthMismatch,
+    AcByteClassOutOfRange,
+    AcStateOutOfRange,
+}
+
+/// Maximum byte size of a single `.rodata_tbl` entry (4 MiB).
+pub const MAX_RODATA_TABLE_BYTES: usize = 4 * 1024 * 1024;
+/// Byte offset of `[byte_classes; 256]` inside an `AcDfaV1` `.rodata_tbl` payload.
+pub const AC_DFA_V1_HEADER_BYTES: usize = 16;
+/// Byte offset of `[root_next; 256]` inside an `AcDfaV1` `.rodata_tbl` payload.
+pub const AC_DFA_V1_ROOT_NEXT_OFFSET: usize = 16 + 256;
+/// Byte offset of `trans` inside an `AcDfaV1` `.rodata_tbl` payload.
+pub const AC_DFA_V1_TRANS_OFFSET: usize = 16 + 256 + 512;
+
+/// One immutable constant table stored in `.lybc v17` Section 5 (`.rodata_tbl`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RodataTable {
+    pub kind: RodataTableKind,
+    /// Little-endian payload bytes (length is always a multiple of 4).
+    pub data: Vec<u8>,
+}
+
+impl RodataTable {
+    /// Builds a generic `U32Array` `.rodata_tbl` entry from `u32` words.
+    pub fn from_u32_slice(words: &[u32]) -> Self {
+        let mut data = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+        Self {
+            kind: RodataTableKind::U32Array,
+            data,
+        }
+    }
+
+    /// Builds an `AcDfaV1` `.rodata_tbl` entry from a compiled `lyi_stdlib::CompactAcDfa`.
+    pub fn from_compact_ac_dfa(dfa: &lyi_stdlib::CompactAcDfa) -> Self {
+        let body = dfa.to_rodata_bytes();
+        let mut data = Vec::with_capacity(AC_DFA_V1_HEADER_BYTES + body.len() + 2);
+        data.extend_from_slice(&(dfa.num_states as u32).to_le_bytes());
+        data.extend_from_slice(&(dfa.stride_shift as u32).to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&body);
+        debug_assert!(body.len() % 2 == 0);
+        if data.len() % 4 != 0 {
+            data.extend_from_slice(&[0u8; 2]);
+        }
+        Self {
+            kind: RodataTableKind::AcDfaV1,
+            data,
+        }
+    }
+
+    /// Compiles UTF-8 literal patterns into a validated `AcDfaV1` `.rodata_tbl` entry.
+    pub fn compile_ac_dfa(patterns: &[&str], ignore_case: bool) -> Result<Self, String> {
+        let ac = lyi_stdlib::ByteClassAhoCorasick::compile(patterns, ignore_case)?;
+        let compact = ac
+            .export_compact_dfa(MAX_RODATA_TABLE_BYTES - AC_DFA_V1_HEADER_BYTES)
+            .ok_or_else(|| "Aho-Corasick DFA exceeds compact 15-bit state/size limit".to_owned())?;
+        let table = Self::from_compact_ac_dfa(&compact);
+        table
+            .validate()
+            .map_err(|err| format!("invalid compiled AcDfaV1 table: {err:?}"))?;
+        Ok(table)
+    }
+
+    /// Number of little-endian `u32` words readable via `LoadRodataU32`.
+    #[inline]
+    pub fn u32_len(&self) -> usize {
+        self.data.len() / 4
+    }
+
+    /// Checked read of one little-endian `u32` word.
+    #[inline]
+    pub fn read_u32(&self, index: usize) -> Option<u32> {
+        let off = index.checked_mul(4)?;
+        let slice = self.data.get(off..off + 4)?;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    /// Parses the 16-byte header of an `AcDfaV1` table:
+    /// `(num_states, stride_shift, root_accept)`.
+    #[inline]
+    pub fn ac_dfa_header(&self) -> Option<(usize, u32, bool)> {
+        if self.kind != RodataTableKind::AcDfaV1 || self.data.len() < AC_DFA_V1_TRANS_OFFSET {
+            return None;
+        }
+        let num_states = u32::from_le_bytes(self.data[0..4].try_into().ok()?) as usize;
+        let stride_shift = u32::from_le_bytes(self.data[4..8].try_into().ok()?);
+        let flags = u32::from_le_bytes(self.data[8..12].try_into().ok()?);
+        let reserved = u32::from_le_bytes(self.data[12..16].try_into().ok()?);
+        if num_states == 0 || num_states > 32_767 || stride_shift > 8 || (flags & !1) != 0 || reserved != 0 {
+            return None;
+        }
+        Some((num_states, stride_shift, (flags & 1) != 0))
+    }
+
+    /// Raw `[byte_classes: 256B][root_next: 512B][trans: u16 << stride_shift]` bytes
+    /// suitable for 64B-aligned copy directly into W^X `RX` JIT `.rodata`.
+    #[inline]
+    pub fn ac_dfa_body(&self) -> Option<&[u8]> {
+        let (num_states, stride_shift, _) = self.ac_dfa_header()?;
+        let body_len = 256usize
+            .checked_add(512)?
+            .checked_add(num_states.checked_shl(stride_shift)?.checked_mul(2)?)?;
+        self.data.get(AC_DFA_V1_HEADER_BYTES..AC_DFA_V1_HEADER_BYTES + body_len)
+    }
+
+    /// Validates all structural and state-bound invariants so neither `lyi_vm`
+    /// nor `qi_jit` can ever observe an out-of-range DFA state transition.
+    pub fn validate(&self) -> Result<(), RodataValidationError> {
+        if self.data.len() > MAX_RODATA_TABLE_BYTES {
+            return Err(RodataValidationError::TooLarge);
+        }
+        if self.data.len() % 4 != 0 {
+            return Err(RodataValidationError::MisalignedLength);
+        }
+        match self.kind {
+            RodataTableKind::U32Array => Ok(()),
+            RodataTableKind::AcDfaV1 => {
+                let (num_states, stride_shift, _) = self
+                    .ac_dfa_header()
+                    .ok_or(RodataValidationError::InvalidAcHeader)?;
+                let trans_entries = num_states
+                    .checked_shl(stride_shift)
+                    .ok_or(RodataValidationError::InvalidAcHeader)?;
+                let raw_len = AC_DFA_V1_TRANS_OFFSET
+                    .checked_add(
+                        trans_entries
+                            .checked_mul(2)
+                            .ok_or(RodataValidationError::InvalidAcHeader)?,
+                    )
+                    .ok_or(RodataValidationError::InvalidAcHeader)?;
+                let padded_len = (raw_len + 3) & !3;
+                if self.data.len() != padded_len {
+                    return Err(RodataValidationError::AcLengthMismatch);
+                }
+                if padded_len > raw_len
+                    && self.data[raw_len..padded_len].iter().any(|&b| b != 0)
+                {
+                    return Err(RodataValidationError::AcLengthMismatch);
+                }
+                let stride = 1usize << stride_shift;
+                for &cls in &self.data[AC_DFA_V1_HEADER_BYTES..AC_DFA_V1_ROOT_NEXT_OFFSET] {
+                    if (cls as usize) >= stride {
+                        return Err(RodataValidationError::AcByteClassOutOfRange);
+                    }
+                }
+                for chunk in self.data[AC_DFA_V1_ROOT_NEXT_OFFSET..raw_len].chunks_exact(2) {
+                    let entry = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    if ((entry & 0x7FFF) as usize) >= num_states {
+                        return Err(RodataValidationError::AcStateOutOfRange);
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -893,6 +1094,8 @@ pub struct TypedProgram {
     /// Functions in semantic-analysis order.
     pub functions: Vec<TypedFunction>,
     schema: Option<Schema>,
+    /// Shared v17: compile-time built read-only constant tables (`.rodata_tbl`).
+    rodata_tables: Vec<RodataTable>,
 }
 
 impl TypedProgram {
@@ -907,6 +1110,7 @@ impl TypedProgram {
             modules,
             functions,
             schema: None,
+            rodata_tables: Vec::new(),
         }
     }
 
@@ -922,7 +1126,19 @@ impl TypedProgram {
             modules,
             functions,
             schema: Some(schema),
+            rodata_tables: Vec::new(),
         }
+    }
+
+    /// Attaches compile-time read-only constant tables (`.rodata_tbl`, `.lybc v17`).
+    pub fn with_rodata_tables(mut self, tables: Vec<RodataTable>) -> Self {
+        self.rodata_tables = tables;
+        self
+    }
+
+    /// Returns the attached read-only constant tables (`.rodata_tbl`).
+    pub fn rodata_tables(&self) -> &[RodataTable] {
+        &self.rodata_tables
     }
 
     /// Returns only immutable access to the bound schema.
@@ -1298,6 +1514,17 @@ impl TypedProgram {
                             }
                             TypedExprKind::FieldRead { value, .. } => {
                                 traversal.push(TypeBindingNode::Expression(value))?;
+                            }
+                            TypedExprKind::ViewLen { view }
+                            | TypedExprKind::ScanRodataAc { view, .. } => {
+                                traversal.push(TypeBindingNode::Expression(view))?;
+                            }
+                            TypedExprKind::LoadViewU8 { view, index } => {
+                                traversal.push(TypeBindingNode::Expression(index))?;
+                                traversal.push(TypeBindingNode::Expression(view))?;
+                            }
+                            TypedExprKind::LoadRodataU32 { index, .. } => {
+                                traversal.push(TypeBindingNode::Expression(index))?;
                             }
                             TypedExprKind::String(_)
                             | TypedExprKind::Bool(_)
@@ -2091,6 +2318,53 @@ impl TypedExpr {
             kind: TypedExprKind::Local(id),
         }
     }
+
+    /// Shared v17: byte length of an opaque `BytesView` or UTF-8 `String`.
+    pub fn view_len(span: Span, view: TypedExpr) -> Self {
+        Self {
+            span,
+            ty: Type::Int,
+            kind: TypedExprKind::ViewLen {
+                view: Box::new(view),
+            },
+        }
+    }
+
+    /// Shared v17: bounds-checked unsigned byte load from `BytesView` or `String`.
+    pub fn load_view_u8(span: Span, view: TypedExpr, index: TypedExpr) -> Self {
+        Self {
+            span,
+            ty: Type::Int,
+            kind: TypedExprKind::LoadViewU8 {
+                view: Box::new(view),
+                index: Box::new(index),
+            },
+        }
+    }
+
+    /// Shared v17: bounds-checked `u32` constant load from `.rodata_tbl[table_id]`.
+    pub fn load_rodata_u32(span: Span, table_id: u32, index: TypedExpr) -> Self {
+        Self {
+            span,
+            ty: Type::Int,
+            kind: TypedExprKind::LoadRodataU32 {
+                table_id,
+                index: Box::new(index),
+            },
+        }
+    }
+
+    /// Shared v17: linear-time Byte-Class DFA Auto-AC scan over `.rodata_tbl[table_id]`.
+    pub fn scan_rodata_ac(span: Span, table_id: u32, view: TypedExpr) -> Self {
+        Self {
+            span,
+            ty: Type::Bool,
+            kind: TypedExprKind::ScanRodataAc {
+                table_id,
+                view: Box::new(view),
+            },
+        }
+    }
 }
 
 /// Typed expression variants admitted to bytecode lowering.
@@ -2234,6 +2508,25 @@ pub enum TypedExprKind {
     Parameter(ParameterId),
     /// Read of an immutable function-local binding slot.
     Local(LocalId),
+    /// Shared v17: byte length of a `BytesView` or `String` (`-> Int`).
+    ViewLen {
+        view: Box<TypedExpr>,
+    },
+    /// Shared v17: bounds-checked unsigned byte load from `BytesView` or `String` (`-> Int 0..=255`).
+    LoadViewU8 {
+        view: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+    },
+    /// Shared v17: bounds-checked `u32` load from `.rodata_tbl[table_id]` (`-> Int 0..=u32::MAX`).
+    LoadRodataU32 {
+        table_id: u32,
+        index: Box<TypedExpr>,
+    },
+    /// Shared v17: compile-time verified `AcDfaV1` `.rodata_tbl[table_id]` scan (`-> Bool`).
+    ScanRodataAc {
+        table_id: u32,
+        view: Box<TypedExpr>,
+    },
 }
 
 #[cfg(test)]

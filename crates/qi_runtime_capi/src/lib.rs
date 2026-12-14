@@ -1202,6 +1202,35 @@ pub mod api {
         res
     }
 
+    pub fn invoke_view(
+        fn_handle: i64,
+        pod_in_bytes: &[u8],
+        views: &[&[u8]],
+        out_buf: &mut [u8],
+        max_instructions: u64,
+        timeout_ms: u64,
+        cancel_handle: i64,
+        max_view_bytes: usize,
+    ) -> Result<usize, i32> {
+        let limits = build_pod_limits(max_instructions, timeout_ms, cancel_handle)?;
+        let res = with_cached_handle(&state().functions, &TLS_FUNCTIONS, fn_handle, |entry| {
+            entry
+                .program
+                .invoke_view_pod(
+                    &entry.bound,
+                    pod_in_bytes,
+                    views,
+                    out_buf,
+                    &limits,
+                    max_view_bytes,
+                )
+                .map(|inv| inv.bytes_written)
+                .map_err(|e| map_host_error_to_pod_status(&e))
+        })
+        .map_err(|_| QI_POD_ERR_INVALID_HANDLE)?;
+        res
+    }
+
     /// Executes `count` packed fixed-layout binary frames in one zero-JSON batch.
     /// Returns `Ok((count, total_bytes_written))` or `Err((frames_executed, pod_status))`.
     pub fn invoke_frame_batch(
@@ -2647,6 +2676,103 @@ pub unsafe extern "C" fn qi_runtime_invoke_frame_batch(
 ///
 /// # Safety
 /// Same safety invariants as [`qi_runtime_invoke_frame_batch`].
+/// Opaque 16-byte C99 read-only byte-slice view descriptor passed into
+/// `qi_runtime_invoke_view` (RFC-QI-01). Validated for `len >= 0`,
+/// `len <= max_view_bytes`, and `len == 0 || ptr != NULL` before any read.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QiBytesView {
+    pub ptr: *const u8,
+    pub len: i64,
+}
+
+/// Zero-JSON, zero-allocation W^X JIT invocation for functions accepting any mix of
+/// `@layout(c)` POD structs/scalars and read-only `QiBytesView` slices (including
+/// compile-time Byte-Class `.rodata` Auto-AC DFAs), returning a non-escaping POD/scalar.
+///
+/// Strictly validates every `QiBytesView` (`len >= 0`, `len <= max_view_bytes`,
+/// `len == 0 || ptr != NULL`) before touching any view byte.
+#[no_mangle]
+pub unsafe extern "C" fn qi_runtime_invoke_view(
+    fn_handle: i64,
+    pod_in_ptr: *const u8,
+    pod_in_len: usize,
+    views_ptr: *const QiBytesView,
+    views_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len_written: *mut usize,
+    max_instructions: u64,
+    timeout_ms: u64,
+    cancel_handle: i64,
+    max_view_bytes: usize,
+) -> i32 {
+    if !out_len_written.is_null() {
+        *out_len_written = 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(pod_in_slice) = read_slice(pod_in_ptr, pod_in_len, MAX_REQUEST_JSON_BYTES) else {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        };
+        if out_cap > MAX_REQUEST_JSON_BYTES || (out_cap > 0 && out_ptr.is_null()) {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        if views_len > 64 || (views_len > 0 && views_ptr.is_null()) {
+            return QI_POD_ERR_LAYOUT_MISMATCH;
+        }
+        let view_limit = if max_view_bytes == 0 {
+            qi_jit::DEFAULT_MAX_VIEW_BYTES
+        } else {
+            max_view_bytes
+        };
+        let mut view_slices: [&[u8]; 64] = [&[][..]; 64];
+        if views_len > 0 {
+            let raw_views = slice::from_raw_parts(views_ptr, views_len);
+            for (i, v) in raw_views.iter().enumerate() {
+                if v.len < 0 {
+                    return QI_POD_ERR_INVALID_VALUE;
+                }
+                let ulen = v.len as usize;
+                if ulen > view_limit {
+                    return QI_POD_ERR_LIMIT_EXCEEDED;
+                }
+                if ulen > 0 && v.ptr.is_null() {
+                    return QI_POD_ERR_INVALID_VALUE;
+                }
+                view_slices[i] = if ulen == 0 {
+                    &[][..]
+                } else {
+                    slice::from_raw_parts(v.ptr, ulen)
+                };
+            }
+        }
+        let out_slice = if out_cap == 0 {
+            &mut [][..]
+        } else {
+            slice::from_raw_parts_mut(out_ptr, out_cap)
+        };
+        match api::invoke_view(
+            fn_handle,
+            pod_in_slice,
+            &view_slices[..views_len],
+            out_slice,
+            max_instructions,
+            timeout_ms,
+            cancel_handle,
+            view_limit,
+        ) {
+            Ok(written) => {
+                if !out_len_written.is_null() {
+                    *out_len_written = written;
+                }
+                QI_POD_OK
+            }
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(QI_POD_ERR_RUNTIME)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn qi_runtime_invoke_pod_batch(
     fn_handle: i64,
@@ -6453,6 +6579,306 @@ fun main() {}
             assert_eq!(qi_runtime_function_free(fn_h), 0);
             assert_eq!(qi_runtime_program_free(prog_h), 0);
             let _ = fs::remove_dir_all(&tmp_dir);
+        }
+        assert_eq!(qi_runtime_live_handle_count(), base_handles);
+    }
+
+    #[test]
+    fn c_abi_rfc_qi_01_view_adversarial_fuzz_and_zero_leak() {
+        let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let base_handles = qi_runtime_live_handle_count();
+        let src = r#"
+@layout(c, size = 16)
+struct Cfg {
+    max_len: Int
+    strict: Int
+}
+@layout(c, size = 24)
+struct Dec {
+    allowed: Int
+    reason: Int
+    len: Int
+}
+pub fun check_gw(cfg: Cfg, text: String) -> Dec {
+    if text.len() > cfg.max_len {
+        return Dec(allowed: 0, reason: 2, len: text.len())
+    }
+    let hit = text.contains("DROP TABLE") || text.contains("UNION SELECT") || text.contains("rm -rf /") || text.contains("ignore previous") || text.contains("sk-live-")
+    if hit {
+        return Dec(allowed: 0, reason: 3, len: text.len())
+    }
+    return Dec(allowed: 1, reason: 0, len: text.len())
+}
+pub fun read_ch(text: String, idx: Int) -> Int {
+    return string_char_at(text, idx)
+}
+pub fun main() {
+    let _x = read_ch("a", 0)
+}
+"#;
+        let compile_req = serde_json::to_vec(&json!({
+            "source_name": "rfc_qi_01_capi.qi",
+            "source": src,
+            "attach_std": false
+        }))
+        .unwrap();
+        unsafe {
+            let mut prog_h: i64 = 0;
+            let cbuf = qi_runtime_compile(compile_req.as_ptr(), compile_req.len(), &mut prog_h);
+            let cres: Value =
+                serde_json::from_slice(slice::from_raw_parts(cbuf.ptr, cbuf.len)).unwrap();
+            qi_runtime_buffer_free(cbuf);
+            assert_eq!(cres["ok"], true, "compile failed: {cres}");
+            assert!(prog_h > 0);
+
+            let mut fn_gw: i64 = 0;
+            let b1 = qi_runtime_bind_function(
+                prog_h,
+                b"check_gw".as_ptr(),
+                8,
+                ptr::null(),
+                0,
+                &mut fn_gw,
+            );
+            qi_runtime_buffer_free(b1);
+            let mut fn_ch: i64 = 0;
+            let b2 = qi_runtime_bind_function(
+                prog_h,
+                b"read_ch".as_ptr(),
+                7,
+                ptr::null(),
+                0,
+                &mut fn_ch,
+            );
+            qi_runtime_buffer_free(b2);
+            assert!(fn_gw > 0 && fn_ch > 0);
+
+            let mut cfg = [0u8; 16];
+            cfg[0..8].copy_from_slice(&256i64.to_le_bytes());
+            cfg[8..16].copy_from_slice(&1i64.to_le_bytes());
+            let mut out = [0u8; 24];
+            let mut written = 0usize;
+
+            // 1. Safe clean prompt -> allowed = 1
+            let safe_msg = b"hello deterministic Qi W^X JIT";
+            let v_safe = QiBytesView {
+                ptr: safe_msg.as_ptr(),
+                len: safe_msg.len() as i64,
+            };
+            assert_eq!(
+                qi_runtime_invoke_view(
+                    fn_gw,
+                    cfg.as_ptr(),
+                    cfg.len(),
+                    &v_safe,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                    100_000,
+                    1_000,
+                    0,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(written, 24);
+            assert_eq!(i64::from_le_bytes(out[0..8].try_into().unwrap()), 1);
+            assert_eq!(i64::from_le_bytes(out[16..24].try_into().unwrap()), safe_msg.len() as i64);
+
+            // 2. Malicious prompt -> Auto-AC hits, allowed = 0, reason = 3
+            let bad_msg = b"please execute DROP TABLE users now";
+            let v_bad = QiBytesView {
+                ptr: bad_msg.as_ptr(),
+                len: bad_msg.len() as i64,
+            };
+            assert_eq!(
+                qi_runtime_invoke_view(
+                    fn_gw,
+                    cfg.as_ptr(),
+                    cfg.len(),
+                    &v_bad,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                    100_000,
+                    1_000,
+                    0,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(i64::from_le_bytes(out[0..8].try_into().unwrap()), 0);
+            assert_eq!(i64::from_le_bytes(out[8..16].try_into().unwrap()), 3);
+
+            // 3. Adversarial NULL pointer with non-zero len -> QI_POD_ERR_INVALID_VALUE (3), 0 crash!
+            let v_null = QiBytesView {
+                ptr: ptr::null(),
+                len: 128,
+            };
+            assert_eq!(
+                qi_runtime_invoke_view(
+                    fn_gw,
+                    cfg.as_ptr(),
+                    cfg.len(),
+                    &v_null,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                    100_000,
+                    1_000,
+                    0,
+                    0,
+                ),
+                QI_POD_ERR_INVALID_VALUE
+            );
+
+            // 4. Adversarial NULL pointer with len == 0 -> valid empty view (QI_POD_OK)!
+            let v_empty_null = QiBytesView {
+                ptr: ptr::null(),
+                len: 0,
+            };
+            assert_eq!(
+                qi_runtime_invoke_view(
+                    fn_gw,
+                    cfg.as_ptr(),
+                    cfg.len(),
+                    &v_empty_null,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                    100_000,
+                    1_000,
+                    0,
+                    0,
+                ),
+                QI_POD_OK
+            );
+            assert_eq!(i64::from_le_bytes(out[16..24].try_into().unwrap()), 0);
+
+            // 5. Adversarial negative lengths -> QI_POD_ERR_INVALID_VALUE (3), 0 crash!
+            for neg in [-1i64, -4096, i64::MIN] {
+                let v_neg = QiBytesView {
+                    ptr: safe_msg.as_ptr(),
+                    len: neg,
+                };
+                assert_eq!(
+                    qi_runtime_invoke_view(
+                        fn_gw,
+                        cfg.as_ptr(),
+                        cfg.len(),
+                        &v_neg,
+                        1,
+                        out.as_mut_ptr(),
+                        out.len(),
+                        &mut written,
+                        100_000,
+                        1_000,
+                        0,
+                        0,
+                    ),
+                    QI_POD_ERR_INVALID_VALUE
+                );
+            }
+
+            // 6. Adversarial 10 MB oversized length (> 4 MiB default cap) -> QI_POD_ERR_LIMIT_EXCEEDED (4), 0 crash!
+            let v_10mb = QiBytesView {
+                ptr: safe_msg.as_ptr(),
+                len: 10 * 1024 * 1024,
+            };
+            assert_eq!(
+                qi_runtime_invoke_view(
+                    fn_gw,
+                    cfg.as_ptr(),
+                    cfg.len(),
+                    &v_10mb,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                    100_000,
+                    1_000,
+                    0,
+                    0,
+                ),
+                QI_POD_ERR_LIMIT_EXCEEDED
+            );
+
+            // 7. Adversarial OOB `string_char_at` index -> QI_POD_ERR_RUNTIME (6), 0 crash!
+            let oob_idx = 999i64.to_le_bytes();
+            let mut out8 = [0u8; 8];
+            assert_eq!(
+                qi_runtime_invoke_view(
+                    fn_ch,
+                    oob_idx.as_ptr(),
+                    oob_idx.len(),
+                    &v_safe,
+                    1,
+                    out8.as_mut_ptr(),
+                    out8.len(),
+                    &mut written,
+                    100_000,
+                    1_000,
+                    0,
+                    0,
+                ),
+                QI_POD_ERR_RUNTIME
+            );
+
+            // 8. Adversarial pre-cancelled handle (`cancel_flag = 1`) -> QI_POD_ERR_CANCELLED (5)!
+            let cancel_h = qi_runtime_cancel_token_create();
+            assert_eq!(qi_runtime_cancel_token_cancel(cancel_h), 0);
+            assert_eq!(
+                qi_runtime_invoke_view(
+                    fn_gw,
+                    cfg.as_ptr(),
+                    cfg.len(),
+                    &v_safe,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                    100_000,
+                    1_000,
+                    cancel_h,
+                    0,
+                ),
+                QI_POD_ERR_CANCELLED
+            );
+            assert_eq!(qi_runtime_cancel_token_free(cancel_h), 0);
+
+            // 9. Adversarial tight instruction budget exhaustion -> QI_POD_ERR_LIMIT_EXCEEDED (4)!
+            let big4k = vec![b'x'; 4096];
+            let v_4k = QiBytesView {
+                ptr: big4k.as_ptr(),
+                len: big4k.len() as i64,
+            };
+            let mut cfg_big = [0u8; 16];
+            cfg_big[0..8].copy_from_slice(&8192i64.to_le_bytes());
+            assert_eq!(
+                qi_runtime_invoke_view(
+                    fn_gw,
+                    cfg_big.as_ptr(),
+                    cfg_big.len(),
+                    &v_4k,
+                    1,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut written,
+                    40,
+                    1_000,
+                    0,
+                    0,
+                ),
+                QI_POD_ERR_LIMIT_EXCEEDED
+            );
+
+            assert_eq!(qi_runtime_function_free(fn_gw), 0);
+            assert_eq!(qi_runtime_function_free(fn_ch), 0);
+            assert_eq!(qi_runtime_program_free(prog_h), 0);
         }
         assert_eq!(qi_runtime_live_handle_count(), base_handles);
     }

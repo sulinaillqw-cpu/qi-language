@@ -119,6 +119,13 @@ fn raw_value_type(ty: &Type, schema: &Schema, span: Span) -> Result<RawType, Sem
                 .list_element(id)
                 .map_err(|error| semantic("QI4102", error.to_string(), span))?,
         ),
+        Type::BytesView => {
+            return Err(semantic(
+                "QI4603",
+                "`BytesView` is a non-escaping read-only view and cannot be captured or stored in function types",
+                span,
+            ))
+        }
         Type::Unit => {
             return Err(semantic(
                 "QI4102",
@@ -426,6 +433,18 @@ impl Analyzer<'_, '_> {
                     ));
                 }
             }
+            if typed_recv.ty == Type::BytesView {
+                if let Some(result) = self.type_bytes_view_method(
+                    context,
+                    typed_recv.clone(),
+                    method_name,
+                    *field_span,
+                    args,
+                    span,
+                )? {
+                    return Ok(result);
+                }
+            }
             if typed_recv.ty == Type::String {
                 if let Some(result) = self.type_string_method(
                     context,
@@ -462,6 +481,107 @@ impl Analyzer<'_, '_> {
         }
         let callee = self.type_expr(context, callee)?;
         self.type_indirect_call_typed(context, callee, args, span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn type_bytes_view_method(
+        &mut self,
+        context: &mut FnContext,
+        recv: TypedExpr,
+        method: &str,
+        _method_span: Span,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<TypedExpr>, SemanticError> {
+        match method {
+            "len" => {
+                if !args.is_empty() {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `len` on BytesView takes 0 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                Ok(Some(TypedExpr::view_len(span, recv)))
+            }
+            "is_empty" => {
+                if !args.is_empty() {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `is_empty` on BytesView takes 0 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                Ok(Some(TypedExpr::binary(
+                    span,
+                    BinaryOperator::Equal,
+                    TypedExpr::view_len(span, recv),
+                    TypedExpr::integer(span, 0),
+                )))
+            }
+            "byte_at" => {
+                if args.len() != 1 {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `byte_at` on BytesView takes 1 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let before = context.pending_stmts.len();
+                let idx = self.type_expr(context, &args[0])?;
+                let mut prev = vec![recv];
+                if context.pending_stmts.len() > before {
+                    self.spill_earlier_exprs(context, before, &mut prev);
+                }
+                let recv = prev.pop().unwrap();
+                if idx.ty != Type::Int {
+                    return Err(semantic(
+                        "QI4102",
+                        format!(
+                            "method `byte_at` on BytesView expects Int argument, found {}",
+                            idx.ty.name()
+                        ),
+                        args[0].span,
+                    ));
+                }
+                Ok(Some(TypedExpr::load_view_u8(span, recv, idx)))
+            }
+            "contains" => {
+                if args.len() != 1 {
+                    return Err(semantic(
+                        "QI4006",
+                        format!(
+                            "method `contains` on BytesView takes 1 argument(s), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                }
+                let ExprKind::Str(lit) = &args[0].kind else {
+                    return Err(semantic(
+                        "QI4102",
+                        "method `contains` on BytesView requires a compile-time String literal pattern (for zero-alloc .rodata_tbl DFA lowering)",
+                        args[0].span,
+                    ));
+                };
+                if lit.is_empty() {
+                    return Ok(Some(TypedExpr::boolean(span, true)));
+                }
+                let table_id = self
+                    .intern_rodata_ac_table(&[lit.as_str()], span)?;
+                Ok(Some(TypedExpr::scan_rodata_ac(span, table_id, recv)))
+            }
+            _ => Ok(None),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1171,6 +1291,15 @@ impl Analyzer<'_, '_> {
             let Some((binding, ty)) = self.lookup(context, &name) else {
                 continue;
             };
+            if ty == Type::BytesView {
+                return Err(semantic(
+                    "QI4603",
+                    format!(
+                        "closure cannot capture non-escaping `BytesView` `{name}`"
+                    ),
+                    expression.span,
+                ));
+            }
             let value = match binding {
                 Binding::Param(id) => TypedExpr::parameter(expression.span, id, ty.clone()),
                 Binding::Local(id) | Binding::Pattern(id) => {
@@ -1199,6 +1328,13 @@ impl Analyzer<'_, '_> {
                 ));
             }
             let ty = resolve_type(&parameter.ty, self.schema.as_ref(), &self.type_names)?;
+            if ty == Type::BytesView {
+                return Err(semantic(
+                    "QI4603",
+                    "`BytesView` is a non-escaping read-only view and cannot be a closure parameter",
+                    parameter.span,
+                ));
+            }
             if ty == Type::Unit {
                 return Err(semantic(
                     "QI4102",

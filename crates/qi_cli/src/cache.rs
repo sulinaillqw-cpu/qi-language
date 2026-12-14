@@ -226,20 +226,21 @@ pub(crate) enum HotProgramArtifact {
 
 struct HotRunEntry {
     fp: HotFileFingerprint,
+    deps: Vec<(PathBuf, HotFileFingerprint)>,
     artifact: HotProgramArtifact,
-    last_used: u64,
+    last_used: AtomicU64,
 }
 
-#[derive(Clone)]
 struct HotCheckEntry {
     fp: HotFileFingerprint,
+    deps: Vec<(PathBuf, HotFileFingerprint)>,
     outcome: Result<String, String>,
-    last_used: u64,
+    last_used: AtomicU64,
 }
 
 struct HotKeyedVerifiedEntry {
     verified: Arc<VerifiedProgram>,
-    last_used: u64,
+    last_used: AtomicU64,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -265,18 +266,18 @@ fn dce_tag(dce: DcePolicy) -> u8 {
     }
 }
 
-fn hot_run_map() -> &'static RwLock<HashMap<HotRunKey, HotRunEntry>> {
-    static MAP: OnceLock<RwLock<HashMap<HotRunKey, HotRunEntry>>> = OnceLock::new();
+fn hot_run_map() -> &'static RwLock<HashMap<HotRunKey, Arc<HotRunEntry>>> {
+    static MAP: OnceLock<RwLock<HashMap<HotRunKey, Arc<HotRunEntry>>>> = OnceLock::new();
     MAP.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn hot_check_map() -> &'static RwLock<HashMap<HotCheckKey, HotCheckEntry>> {
-    static MAP: OnceLock<RwLock<HashMap<HotCheckKey, HotCheckEntry>>> = OnceLock::new();
+fn hot_check_map() -> &'static RwLock<HashMap<HotCheckKey, Arc<HotCheckEntry>>> {
+    static MAP: OnceLock<RwLock<HashMap<HotCheckKey, Arc<HotCheckEntry>>>> = OnceLock::new();
     MAP.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn hot_keyed_verified_map() -> &'static RwLock<HashMap<String, HotKeyedVerifiedEntry>> {
-    static MAP: OnceLock<RwLock<HashMap<String, HotKeyedVerifiedEntry>>> = OnceLock::new();
+fn hot_keyed_verified_map() -> &'static RwLock<HashMap<String, Arc<HotKeyedVerifiedEntry>>> {
+    static MAP: OnceLock<RwLock<HashMap<String, Arc<HotKeyedVerifiedEntry>>>> = OnceLock::new();
     MAP.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -363,6 +364,94 @@ fn build_fingerprint(path: &Path, text: &str) -> Option<(PathBuf, HotFileFingerp
     ))
 }
 
+fn collect_local_import_deps(
+    root_path: &Path,
+    root_text: &str,
+) -> Vec<(PathBuf, HotFileFingerprint)> {
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(normalize_path_key(root_path));
+    let mut queue: Vec<(PathBuf, String)> = vec![(root_path.to_path_buf(), root_text.to_owned())];
+    let mut deps = Vec::new();
+    const MAX_DEPS: usize = 64;
+
+    while let Some((cur_path, cur_text)) = queue.pop() {
+        let Some(parent) = cur_path.parent() else {
+            continue;
+        };
+        for raw_line in cur_text.lines() {
+            let line = raw_line.trim();
+            if !(line.starts_with("import ") || line.starts_with("from ")) {
+                continue;
+            }
+            // Extract candidate local module specifiers:
+            //   import foo from "./bar.qi"  /  import "./bar.qi"  /  import foo.bar
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(q1) = line.find('"') {
+                if let Some(q2_rel) = line[q1 + 1..].find('"') {
+                    let spec = &line[q1 + 1..q1 + 1 + q2_rel];
+                    if !spec.is_empty() {
+                        let p = parent.join(spec);
+                        candidates.push(p.clone());
+                        if p.extension().is_none() {
+                            candidates.push(p.with_extension("qi"));
+                        }
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("import ") {
+                let ident = rest
+                    .split(|c: char| c.is_whitespace() || c == '{' || c == ';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !ident.is_empty() && !ident.starts_with("qi_std") {
+                    let rel = ident.replace('.', "/");
+                    candidates.push(parent.join(format!("{rel}.qi")));
+                    candidates.push(parent.join(&rel).join("mod.qi"));
+                    if let Some(gp) = parent.parent() {
+                        candidates.push(gp.join(format!("{rel}.qi")));
+                        candidates.push(gp.join("src").join(format!("{rel}.qi")));
+                    }
+                }
+            }
+            for cand in candidates {
+                if deps.len() >= MAX_DEPS {
+                    break;
+                }
+                if !cand.is_file() {
+                    continue;
+                }
+                let norm = normalize_path_key(&cand);
+                if !visited.insert(norm) {
+                    continue;
+                }
+                if let Ok(text) = fs::read_to_string(&cand) {
+                    if let Some((_n, fp)) = build_fingerprint(&cand, &text) {
+                        deps.push((cand.clone(), fp));
+                        queue.push((cand, text));
+                    }
+                }
+            }
+        }
+    }
+    deps
+}
+
+fn entry_matches_all_files(
+    root_path: &Path,
+    root_fp: &HotFileFingerprint,
+    deps: &[(PathBuf, HotFileFingerprint)],
+) -> bool {
+    if !stat_matches_fingerprint(root_path, root_fp) {
+        return false;
+    }
+    for (dep_path, dep_fp) in deps {
+        if !stat_matches_fingerprint(dep_path, dep_fp) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn hot_run_lookup(
     path: &Path,
     display_name: &str,
@@ -374,14 +463,20 @@ pub(crate) fn hot_run_lookup(
         display_name: display_name.to_owned(),
         dce: dce_tag(dce),
     };
-    let hit = {
+    // Clone Arc and update true LRU tick inside a brief read lock, then DROP
+    // the lock before any filesystem stat()/read() syscalls!
+    let candidate = {
         let guard = hot_run_map().read().ok()?;
         let entry = guard.get(&key)?;
-        if stat_matches_fingerprint(path, &entry.fp) {
-            Some(entry.artifact.clone())
-        } else {
-            None
-        }
+        entry
+            .last_used
+            .store(HOT_LRU_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        Arc::clone(entry)
+    };
+    let hit = if entry_matches_all_files(path, &candidate.fp, &candidate.deps) {
+        Some(candidate.artifact.clone())
+    } else {
+        None
     };
     if hit.is_some() {
         HOT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
@@ -401,29 +496,29 @@ pub(crate) fn hot_run_insert(
     let Some((canonical, fp)) = build_fingerprint(path, user_text) else {
         return;
     };
+    let deps = collect_local_import_deps(path, user_text);
     let key = HotRunKey {
         canonical_path: canonical,
         display_name: display_name.to_owned(),
         dce: dce_tag(dce),
     };
+    let entry = Arc::new(HotRunEntry {
+        fp,
+        deps,
+        artifact,
+        last_used: AtomicU64::new(HOT_LRU_TICK.fetch_add(1, Ordering::Relaxed)),
+    });
     if let Ok(mut guard) = hot_run_map().write() {
         if guard.len() >= HOT_RUN_MAX_SLOTS && !guard.contains_key(&key) {
             if let Some(oldest) = guard
                 .iter()
-                .min_by_key(|(_, v)| v.last_used)
+                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone())
             {
                 guard.remove(&oldest);
             }
         }
-        guard.insert(
-            key,
-            HotRunEntry {
-                fp,
-                artifact,
-                last_used: HOT_LRU_TICK.fetch_add(1, Ordering::Relaxed),
-            },
-        );
+        guard.insert(key, entry);
     }
 }
 
@@ -440,14 +535,19 @@ pub(crate) fn hot_check_lookup(
         dce: dce_tag(dce),
         as_json,
     };
-    let hit = {
+    // Clone Arc and bump true LRU outside filesystem I/O.
+    let candidate = {
         let guard = hot_check_map().read().ok()?;
         let entry = guard.get(&key)?;
-        if stat_matches_fingerprint(path, &entry.fp) {
-            Some(entry.outcome.clone())
-        } else {
-            None
-        }
+        entry
+            .last_used
+            .store(HOT_LRU_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        Arc::clone(entry)
+    };
+    let hit = if entry_matches_all_files(path, &candidate.fp, &candidate.deps) {
+        Some(candidate.outcome.clone())
+    } else {
+        None
     };
     if hit.is_some() {
         HOT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
@@ -468,30 +568,30 @@ pub(crate) fn hot_check_insert(
     let Some((canonical, fp)) = build_fingerprint(path, user_text) else {
         return;
     };
+    let deps = collect_local_import_deps(path, user_text);
     let key = HotCheckKey {
         canonical_path: canonical,
         display_name: display_name.to_owned(),
         dce: dce_tag(dce),
         as_json,
     };
+    let entry = Arc::new(HotCheckEntry {
+        fp,
+        deps,
+        outcome,
+        last_used: AtomicU64::new(HOT_LRU_TICK.fetch_add(1, Ordering::Relaxed)),
+    });
     if let Ok(mut guard) = hot_check_map().write() {
         if guard.len() >= HOT_CHECK_MAX_SLOTS && !guard.contains_key(&key) {
             if let Some(oldest) = guard
                 .iter()
-                .min_by_key(|(_, v)| v.last_used)
+                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone())
             {
                 guard.remove(&oldest);
             }
         }
-        guard.insert(
-            key,
-            HotCheckEntry {
-                fp,
-                outcome,
-                last_used: HOT_LRU_TICK.fetch_add(1, Ordering::Relaxed),
-            },
-        );
+        guard.insert(key, entry);
     }
 }
 
@@ -501,6 +601,9 @@ pub(crate) fn hot_check_insert(
 pub(crate) fn load_verified_arc(key: &str) -> Option<Arc<VerifiedProgram>> {
     if let Ok(guard) = hot_keyed_verified_map().read() {
         if let Some(entry) = guard.get(key) {
+            entry
+                .last_used
+                .store(HOT_LRU_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
             HOT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return Some(Arc::clone(&entry.verified));
         }
@@ -511,23 +614,21 @@ pub(crate) fn load_verified_arc(key: &str) -> Option<Arc<VerifiedProgram>> {
 }
 
 pub(crate) fn store_verified_in_memory(key: &str, verified: Arc<VerifiedProgram>) {
+    let entry = Arc::new(HotKeyedVerifiedEntry {
+        verified,
+        last_used: AtomicU64::new(HOT_LRU_TICK.fetch_add(1, Ordering::Relaxed)),
+    });
     if let Ok(mut guard) = hot_keyed_verified_map().write() {
         if guard.len() >= HOT_KEYED_VERIFIED_MAX_SLOTS && !guard.contains_key(key) {
             if let Some(oldest) = guard
                 .iter()
-                .min_by_key(|(_, v)| v.last_used)
+                .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone())
             {
                 guard.remove(&oldest);
             }
         }
-        guard.insert(
-            key.to_owned(),
-            HotKeyedVerifiedEntry {
-                verified,
-                last_used: HOT_LRU_TICK.fetch_add(1, Ordering::Relaxed),
-            },
-        );
+        guard.insert(key.to_owned(), entry);
     }
 }
 
@@ -618,6 +719,47 @@ mod tests {
             None
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave_particle_hot_check_invalidates_rapid_edit_to_local_import_dep() {
+        let dir = std::env::temp_dir().join(format!(
+            "qi_wave_particle_dep_test_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dep = dir.join("helper.qi");
+        let main = dir.join("main.qi");
+        let dep_v1 = "pub fun factor() -> Int { 10 }\n";
+        let dep_v2 = "pub fun factor() -> Int { 20 }\n";
+        let main_src = "import helper\nfun main() { println(helper.factor()) }\n";
+        assert_eq!(dep_v1.len(), dep_v2.len());
+        fs::write(&dep, dep_v1).unwrap();
+        fs::write(&main, main_src).unwrap();
+
+        hot_check_insert(
+            &main,
+            "main.qi",
+            DcePolicy::PruneQiStd,
+            false,
+            main_src,
+            Ok("ok-dep-v1".to_owned()),
+        );
+        assert_eq!(
+            hot_check_lookup(&main, "main.qi", DcePolicy::PruneQiStd, false),
+            Some(Ok("ok-dep-v1".to_owned()))
+        );
+
+        // Immediately edit the imported dependency file (same byte length, < 1 ms)
+        // WITHOUT touching main.qi -> cache MUST invalidate (0 stale hits)!
+        fs::write(&dep, dep_v2).unwrap();
+        assert_eq!(
+            hot_check_lookup(&main, "main.qi", DcePolicy::PruneQiStd, false),
+            None
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

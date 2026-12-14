@@ -12,27 +12,32 @@ use std::collections::{HashMap, HashSet};
 
 use lyi_bytecode::{BytecodeFunction, BytecodeProgram, FunctionId, Instruction, Type};
 use lyi_diagnostics::Span;
+use lyi_stdlib::CompactAcDfa;
 
 use crate::memory::ExecutableBuffer;
 use crate::x86_64::{
-    align_up, compute_basic_blocks, compute_stack_depths, find_eligible_functions,
-    find_pod_eligible_functions, map_to_dense, resolve_pod_schema_struct, resolve_pod_type,
-    JitContext, JitPodType, PodEntryMeta, PodJitInputError, CANCEL_STRIDE, FAULT_ASSERT_FAILED,
-    FAULT_CALL_DEPTH, FAULT_DIV_ZERO, FAULT_FLOAT_DIV_ZERO, FAULT_FLOAT_NON_FINITE,
-    FAULT_FLOAT_OUT_OF_RANGE, FAULT_INT_OVERFLOW, FAULT_LIMIT_INSTRUCTIONS, FAULT_NONE,
-    FAULT_SHIFT_RANGE, MAX_POD_STACK_ARENA_BYTES, OFF_CALL_DEPTH, OFF_ENTRY_RSP, OFF_FAULT_CODE,
-    OFF_FAULT_FN, OFF_FAULT_OP_KIND, OFF_FAULT_PC, OFF_HOST_CALL_FN, OFF_INSTRUCTIONS,
-    OFF_INTERRUPT_FN, OFF_MAX_CALL_DEPTH, OFF_MAX_INSTRUCTIONS, OFF_POD_IN_PTR, OFF_POD_OUT_PTR,
-    OFF_RETURN_VALUE, OFF_TRAP_TARGET, OP_ADD, OP_DIV, OP_MUL, OP_NEG, OP_SHL, OP_SHR, OP_SUB,
+    align_up, compile_compact_ac_dfa, compute_basic_blocks, compute_stack_depths,
+    find_eligible_functions, find_pod_eligible_functions, find_view_pod_eligible_functions,
+    map_to_dense, match_fused_view_op, resolve_pod_or_view_param_type, resolve_pod_schema_struct,
+    resolve_pod_type, FusedViewOp, JitContext, JitPodType, PodEntryMeta, PodJitInputError,
+    ViewLoadSource, ViewPodEntryMeta, ViewPodParamSlot, CANCEL_STRIDE,
+    FAULT_ASSERT_FAILED, FAULT_CALL_DEPTH, FAULT_DIV_ZERO, FAULT_FLOAT_DIV_ZERO,
+    FAULT_FLOAT_NON_FINITE, FAULT_FLOAT_OUT_OF_RANGE, FAULT_INT_OVERFLOW,
+    FAULT_LIMIT_INSTRUCTIONS, FAULT_NONE, FAULT_SHIFT_RANGE, FAULT_VIEW_OOB,
+    MAX_POD_STACK_ARENA_BYTES, OFF_CALL_DEPTH, OFF_ENTRY_RSP, OFF_FAULT_CODE, OFF_FAULT_FN,
+    OFF_FAULT_OP_KIND, OFF_FAULT_PC, OFF_HOST_CALL_FN, OFF_INSTRUCTIONS, OFF_INTERRUPT_FN,
+    OFF_MAX_CALL_DEPTH, OFF_MAX_INSTRUCTIONS, OFF_POD_IN_PTR, OFF_POD_OUT_PTR, OFF_RETURN_VALUE,
+    OFF_TRAP_TARGET, OP_ADD, OP_DIV, OP_MUL, OP_NEG, OP_SHL, OP_SHR, OP_SUB,
 };
 
-/// A compiled native AArch64 module containing all JIT-eligible scalar and
-/// `@repr(c)` / `@layout(c)` Frame functions in a single 64-byte-aligned W^X
-/// executable memory region.
+/// A compiled native AArch64 module containing all JIT-eligible scalar,
+/// `@repr(c)` / `@layout(c)` Frame, and `.lybc v17` `BytesView` + `.rodata_tbl` Auto-AC
+/// functions in a single 64-byte-aligned W^X executable memory region.
 pub struct CompiledAArch64Module {
     buffer: ExecutableBuffer,
     entries: Box<[Option<usize>]>,
     pod_entries: Box<[Option<PodEntryMeta>]>,
+    view_pod_entries: Box<[Option<ViewPodEntryMeta>]>,
     spans: HashMap<u32, Vec<Span>>,
     return_types: Box<[Option<Type>]>,
     param_types: Box<[Option<Vec<Type>>]>,
@@ -59,6 +64,240 @@ impl CompiledAArch64Module {
         self.pod_entries
             .get(id.raw() as usize)
             .is_some_and(Option::is_some)
+    }
+
+    #[inline(always)]
+    pub fn has_view_pod_function(&self, id: FunctionId) -> bool {
+        self.view_pod_entries
+            .get(id.raw() as usize)
+            .is_some_and(Option::is_some)
+    }
+
+    #[cfg(all(target_arch = "aarch64", unix))]
+    #[inline]
+    pub fn invoke_view_pod(
+        &self,
+        id: FunctionId,
+        ctx: &mut JitContext,
+        pod_in_bytes: &[u8],
+        views: &[&[u8]],
+        out_buf: &mut [u8],
+        max_view_bytes: usize,
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        if views.len() == 1 {
+            let single = [(views[0].as_ptr() as u64, views[0].len() as i64)];
+            return unsafe {
+                self.invoke_view_pod_raw(id, ctx, pod_in_bytes, &single, out_buf, max_view_bytes)
+            };
+        }
+        if views.is_empty() {
+            return unsafe {
+                self.invoke_view_pod_raw(id, ctx, pod_in_bytes, &[], out_buf, max_view_bytes)
+            };
+        }
+        let mut raw_views_stack = [(0u64, 0i64); 16];
+        if views.len() <= raw_views_stack.len() {
+            for (i, s) in views.iter().enumerate() {
+                raw_views_stack[i] = (s.as_ptr() as u64, s.len() as i64);
+            }
+            unsafe {
+                self.invoke_view_pod_raw(
+                    id,
+                    ctx,
+                    pod_in_bytes,
+                    &raw_views_stack[..views.len()],
+                    out_buf,
+                    max_view_bytes,
+                )
+            }
+        } else {
+            let raw_views: Vec<(u64, i64)> = views
+                .iter()
+                .map(|s| (s.as_ptr() as u64, s.len() as i64))
+                .collect();
+            unsafe {
+                self.invoke_view_pod_raw(
+                    id,
+                    ctx,
+                    pod_in_bytes,
+                    &raw_views,
+                    out_buf,
+                    max_view_bytes,
+                )
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", unix))]
+    #[inline]
+    pub unsafe fn invoke_view_pod_raw(
+        &self,
+        id: FunctionId,
+        ctx: &mut JitContext,
+        pod_in_bytes: &[u8],
+        raw_views: &[(u64, i64)],
+        out_buf: &mut [u8],
+        max_view_bytes: usize,
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        let meta = self.view_pod_entries[id.raw() as usize]
+            .as_ref()
+            .expect("verified AArch64 View+POD JIT entry");
+        if pod_in_bytes.len() != meta.pod_in_bytes {
+            return Err(PodJitInputError::SizeMismatch {
+                direction: "input",
+                expected: meta.pod_in_bytes,
+                actual: pod_in_bytes.len(),
+            });
+        }
+        if raw_views.len() != meta.view_count {
+            return Err(PodJitInputError::ViewCountMismatch {
+                expected: meta.view_count,
+                actual: raw_views.len(),
+            });
+        }
+        if out_buf.len() < meta.out_bytes {
+            return Err(PodJitInputError::SizeMismatch {
+                direction: "output",
+                expected: meta.out_bytes,
+                actual: out_buf.len(),
+            });
+        }
+        let limit = if max_view_bytes == 0 {
+            crate::x86_64::DEFAULT_MAX_VIEW_BYTES
+        } else {
+            max_view_bytes
+        };
+        for (idx, &(ptr, len)) in raw_views.iter().enumerate() {
+            if len < 0 {
+                return Err(PodJitInputError::InvalidView {
+                    index: idx,
+                    reason: "negative BytesView length",
+                });
+            }
+            let ulen = len as usize;
+            if ulen > limit {
+                return Err(PodJitInputError::ViewLengthExceeded {
+                    index: idx,
+                    len: ulen,
+                    max_bytes: limit,
+                });
+            }
+            if ulen > 0 && ptr == 0 {
+                return Err(PodJitInputError::InvalidView {
+                    index: idx,
+                    reason: "null BytesView pointer with non-zero length",
+                });
+            }
+        }
+        if meta.pod_in_bytes == 0 && meta.view_count == 1 && meta.frame_in_bytes == 16 {
+            let mut single_view_frame = [0u8; 16];
+            let (ptr, len) = raw_views[0];
+            single_view_frame[0..8].copy_from_slice(&ptr.to_le_bytes());
+            single_view_frame[8..16].copy_from_slice(&len.to_le_bytes());
+            if meta.out_has_padding && meta.out_bytes > 0 {
+                out_buf[..meta.out_bytes].fill(0);
+            }
+            let entry_ptr = self.buffer.as_ptr().add(meta.entry_offset);
+            let func: extern "C" fn(*mut JitContext, *const u8, *mut u8) -> u64 =
+                std::mem::transmute(entry_ptr);
+            let fault = func(
+                ctx as *mut JitContext,
+                single_view_frame.as_ptr(),
+                out_buf.as_mut_ptr(),
+            );
+            if fault != FAULT_NONE && meta.out_bytes > 0 {
+                out_buf[..meta.out_bytes].fill(0);
+            }
+            return Ok((fault, meta.out_bytes, meta.param_count));
+        }
+
+        let mut small_frame: [u8; 64];
+        let mut med_frame: [u8; 512];
+        let mut heap_frame: Vec<u8>;
+        let frame_slice: &mut [u8] = if meta.frame_in_bytes <= 64 {
+            small_frame = [0u8; 64];
+            &mut small_frame[..meta.frame_in_bytes]
+        } else if meta.frame_in_bytes <= 512 {
+            med_frame = [0u8; 512];
+            &mut med_frame[..meta.frame_in_bytes]
+        } else {
+            heap_frame = vec![0u8; meta.frame_in_bytes];
+            &mut heap_frame[..]
+        };
+        for &slot in &meta.param_slots {
+            match slot {
+                ViewPodParamSlot::Pod {
+                    pod_off,
+                    frame_off,
+                    size,
+                } => {
+                    if size > 0 {
+                        frame_slice[frame_off..frame_off + size]
+                            .copy_from_slice(&pod_in_bytes[pod_off..pod_off + size]);
+                    }
+                }
+                ViewPodParamSlot::View {
+                    view_idx,
+                    frame_off,
+                } => {
+                    let (ptr, len) = raw_views[view_idx];
+                    frame_slice[frame_off..frame_off + 8].copy_from_slice(&ptr.to_le_bytes());
+                    frame_slice[frame_off + 8..frame_off + 16].copy_from_slice(&len.to_le_bytes());
+                }
+            }
+        }
+        for &off in &meta.float_offsets {
+            let bits = u64::from_le_bytes(frame_slice[off..off + 8].try_into().unwrap());
+            if !f64::from_bits(bits).is_finite() {
+                return Err(PodJitInputError::NonFiniteFloat { offset: off });
+            }
+        }
+        for &off in &meta.bool_offsets {
+            let b = frame_slice[off];
+            if b > 1 {
+                return Err(PodJitInputError::InvalidBool {
+                    offset: off,
+                    byte: b,
+                });
+            }
+        }
+        if meta.out_has_padding && meta.out_bytes > 0 {
+            out_buf[..meta.out_bytes].fill(0);
+        }
+        let entry_ptr = self.buffer.as_ptr().add(meta.entry_offset);
+        let func: extern "C" fn(*mut JitContext, *const u8, *mut u8) -> u64 =
+            std::mem::transmute(entry_ptr);
+        let fault = func(ctx as *mut JitContext, frame_slice.as_ptr(), out_buf.as_mut_ptr());
+        if fault != FAULT_NONE && meta.out_bytes > 0 {
+            out_buf[..meta.out_bytes].fill(0);
+        }
+        Ok((fault, meta.out_bytes, meta.param_count))
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", unix)))]
+    pub fn invoke_view_pod(
+        &self,
+        _id: FunctionId,
+        _ctx: &mut JitContext,
+        _pod_in_bytes: &[u8],
+        _views: &[&[u8]],
+        _out_buf: &mut [u8],
+        _max_view_bytes: usize,
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        Ok((crate::x86_64::FAULT_CANCELLED, 0, 0))
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", unix)))]
+    pub unsafe fn invoke_view_pod_raw(
+        &self,
+        _id: FunctionId,
+        _ctx: &mut JitContext,
+        _pod_in_bytes: &[u8],
+        _raw_views: &[(u64, i64)],
+        _out_buf: &mut [u8],
+        _max_view_bytes: usize,
+    ) -> Result<(u64, usize, usize), PodJitInputError> {
+        Ok((crate::x86_64::FAULT_CANCELLED, 0, 0))
     }
 
     #[inline(always)]
@@ -173,6 +412,11 @@ const X0: u32 = 0;
 const X1: u32 = 1;
 const X2: u32 = 2;
 const X3: u32 = 3;
+const X4: u32 = 4;
+const X5: u32 = 5;
+const X6: u32 = 6;
+const X7: u32 = 7;
+const X8: u32 = 8;
 const X9: u32 = 9;
 const X10: u32 = 10;
 const X11: u32 = 11;
@@ -195,6 +439,7 @@ const XZR: u32 = 31;
 const COND_EQ: u32 = 0x0;
 const COND_NE: u32 = 0x1;
 const COND_HS: u32 = 0x2; // unsigned >=
+const COND_LO: u32 = 0x3; // unsigned <
 const COND_MI: u32 = 0x4; // float < (N==1)
 const COND_VS: u32 = 0x6; // overflow / unordered
 const COND_HI: u32 = 0x8; // unsigned >
@@ -203,6 +448,88 @@ const COND_GE: u32 = 0xA; // signed >=
 const COND_LT: u32 = 0xB; // signed <
 const COND_GT: u32 = 0xC; // signed >
 const COND_LE: u32 = 0xD; // signed <=
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ArmRodataKey {
+    AcDfa { packed: String, ignore_case: bool },
+    ProgramTable(u32),
+    Literal(Vec<u8>),
+}
+
+/// Deduplicated 64-byte-aligned read-only `.rodata` pool appended to the AArch64 W^X `RX` buffer.
+struct ArmRodataPool {
+    blobs: Vec<Vec<u8>>,
+    index: HashMap<ArmRodataKey, usize>,
+    pending: Vec<(usize, usize)>,
+}
+
+impl ArmRodataPool {
+    fn new() -> Self {
+        Self {
+            blobs: Vec::new(),
+            index: HashMap::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    fn intern_ac_dfa(&mut self, packed: &str, ignore_case: bool, dfa: &CompactAcDfa) -> usize {
+        let key = ArmRodataKey::AcDfa {
+            packed: packed.to_owned(),
+            ignore_case,
+        };
+        if let Some(&id) = self.index.get(&key) {
+            return id;
+        }
+        let id = self.blobs.len();
+        self.blobs.push(dfa.to_rodata_bytes());
+        self.index.insert(key, id);
+        id
+    }
+
+    fn intern_program_rodata(&mut self, table_id: u32, bytes: &[u8]) -> usize {
+        let key = ArmRodataKey::ProgramTable(table_id);
+        if let Some(&id) = self.index.get(&key) {
+            return id;
+        }
+        let id = self.blobs.len();
+        self.blobs.push(bytes.to_vec());
+        self.index.insert(key, id);
+        id
+    }
+
+    fn intern_literal(&mut self, bytes: &[u8]) -> usize {
+        let key = ArmRodataKey::Literal(bytes.to_vec());
+        if let Some(&id) = self.index.get(&key) {
+            return id;
+        }
+        let id = self.blobs.len();
+        self.blobs.push(bytes.to_vec());
+        self.index.insert(key, id);
+        id
+    }
+
+    fn emit_and_patch(&self, asm: &mut ArmAsm) -> Result<(), &'static str> {
+        let mut offsets = Vec::with_capacity(self.blobs.len());
+        for blob in &self.blobs {
+            asm.align64();
+            offsets.push(asm.byte_pos());
+            let mut chunks = blob.chunks_exact(4);
+            for chunk in &mut chunks {
+                asm.emit(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            let rem = chunks.remainder();
+            if !rem.is_empty() {
+                let mut tail = [0u8; 4];
+                tail[..rem.len()].copy_from_slice(rem);
+                asm.emit(u32::from_le_bytes(tail));
+            }
+        }
+        for &(adrp_word, blob_id) in &self.pending {
+            asm.patch_adrp_add(adrp_word, offsets[blob_id])?;
+        }
+        Ok(())
+    }
+}
 
 struct ArmAsm {
     words: Vec<u32>,
@@ -395,6 +722,22 @@ impl ArmAsm {
         }
     }
 
+    // Register-indexed zero-extending loads for v17 `BytesView` and `.rodata_tbl`:
+    // `ldrb wt, [rn, rm]`
+    fn ldrb_reg(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0x3860_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    // `ldrh wt, [rn, rm, lsl #1]`
+    fn ldrh_reg_lsl1(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0x7860_7800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    // `ldr wt, [rn, rm, lsl #2]` (zero-extends 32-bit word into 64-bit `xt`)
+    fn ldr_w_reg_lsl2(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0xB860_7800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+    }
+
     // Unsigned-offset 8-bit store: `strb wt, [base, #uoff]`.
     fn strb_uoff(&mut self, rt: u32, base: u32, uoff: u32) {
         if uoff <= 4095 {
@@ -523,6 +866,22 @@ impl ArmAsm {
         // `sbfm rd, rn, #shift, #63`
         self.emit(0x9340_FC00 | ((shift & 63) << 16) | ((rn & 31) << 5) | (rd & 31));
     }
+    fn lsl_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+        // `ubfm rd, rn, #(64 - shift), #(63 - shift)`
+        debug_assert!((1..=63).contains(&shift));
+        let immr = (64 - shift) & 63;
+        let imms = (63 - shift) & 63;
+        self.emit(0xD340_0000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31));
+    }
+    fn csel(&mut self, rd: u32, rn: u32, rm: u32, cond: u32) {
+        self.emit(
+            0x9A80_0000
+                | ((rm & 31) << 16)
+                | ((cond & 15) << 12)
+                | ((rn & 31) << 5)
+                | (rd & 31),
+        );
+    }
     fn sdiv_rr(&mut self, rd: u32, rn: u32, rm: u32) {
         self.emit(0x9AC0_0C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
     }
@@ -610,6 +969,19 @@ impl ArmAsm {
         self.emit(0x1000_0000 | (rd & 31));
         p
     }
+    fn adrp_add_placeholder(&mut self, rd: u32) -> usize {
+        let p = self.word_pos();
+        self.emit(0x9000_0000 | (rd & 31)); // adrp rd, #0
+        self.emit(0x9100_0000 | ((rd & 31) << 5) | (rd & 31)); // add rd, rd, #0
+        p
+    }
+    fn tbnz_placeholder(&mut self, rt: u32, bit: u32) -> usize {
+        let p = self.word_pos();
+        let b5 = (bit >> 5) & 1;
+        let b40 = bit & 31;
+        self.emit(0x3700_0000 | (b5 << 31) | (b40 << 19) | (rt & 31));
+        p
+    }
     fn br(&mut self, rn: u32) {
         self.emit(0xD61F_0000 | ((rn & 31) << 5));
     }
@@ -640,6 +1012,16 @@ impl ArmAsm {
         Ok(())
     }
 
+    fn patch_tbz14(&mut self, patch_word: usize, target_word: usize) -> Result<(), &'static str> {
+        let diff = (target_word as isize) - (patch_word as isize);
+        if !(-(1 << 13)..(1 << 13)).contains(&diff) {
+            return Err("AArch64 tbnz/tbz target out of range");
+        }
+        let imm14 = (diff as u32) & 0x3FFF;
+        self.words[patch_word] = (self.words[patch_word] & 0xFFF8_001F) | (imm14 << 5);
+        Ok(())
+    }
+
     fn patch_adr(&mut self, patch_word: usize, target_word: usize) -> Result<(), &'static str> {
         let byte_diff = ((target_word as isize) - (patch_word as isize)) * 4;
         if !(-(1 << 20)..(1 << 20)).contains(&byte_diff) {
@@ -649,6 +1031,23 @@ impl ArmAsm {
         let immlo = imm & 0x3;
         let immhi = (imm >> 2) & 0x7_FFFF;
         self.words[patch_word] = (self.words[patch_word] & 0x9F00_001F) | (immlo << 29) | (immhi << 5);
+        Ok(())
+    }
+
+    fn patch_adrp_add(&mut self, adrp_word: usize, target_byte: usize) -> Result<(), &'static str> {
+        let patch_byte = adrp_word * 4;
+        let page_diff = ((target_byte >> 12) as isize) - ((patch_byte >> 12) as isize);
+        if !(-(1 << 20)..(1 << 20)).contains(&page_diff) {
+            return Err("AArch64 adrp target out of range");
+        }
+        let imm = (page_diff as u32) & 0x1F_FFFF;
+        let immlo = imm & 0x3;
+        let immhi = (imm >> 2) & 0x7_FFFF;
+        self.words[adrp_word] =
+            (self.words[adrp_word] & 0x9F00_001F) | (immlo << 29) | (immhi << 5);
+        let page_off = (target_byte & 0xFFF) as u32;
+        self.words[adrp_word + 1] =
+            (self.words[adrp_word + 1] & 0xFFC0_03FF) | (page_off << 10);
         Ok(())
     }
 }
@@ -671,6 +1070,7 @@ struct ColdInterrupt {
     fault_pc: usize,
     fault_fn: u32,
     bb_rewind: i32,
+    save_loop_regs: bool,
 }
 
 fn slot_disp(num_locals: usize, stack_slot: usize) -> i32 {
@@ -707,6 +1107,7 @@ pub(crate) fn emit_aarch64_bytes_for_set(
     let sigs = program.signatures().ok_or("missing function signatures")?;
 
     let mut asm = ArmAsm::new();
+    let mut rodata = ArmRodataPool::new();
     let mut fn_body_words: HashMap<u32, usize> = HashMap::new();
     let mut pending_calls: Vec<(usize, u32)> = Vec::new();
     let mut spans: HashMap<u32, Vec<Span>> = HashMap::new();
@@ -725,7 +1126,15 @@ pub(crate) fn emit_aarch64_bytes_for_set(
         return_types.insert(fid, sig.return_type.clone());
         param_types.insert(fid, sig.parameter_types.clone());
 
-        compile_function(program, eligible, fid, f, &mut asm, &mut pending_calls)?;
+        compile_function(
+            program,
+            eligible,
+            fid,
+            f,
+            &mut asm,
+            &mut pending_calls,
+            Some(&mut rodata),
+        )?;
     }
 
     let mut entries: HashMap<u32, usize> = HashMap::new();
@@ -745,6 +1154,8 @@ pub(crate) fn emit_aarch64_bytes_for_set(
             .ok_or("missing AArch64 JIT call target")?;
         asm.patch_b26(patch_word, target_word)?;
     }
+
+    rodata.emit_and_patch(&mut asm)?;
 
     Ok(Some((asm.to_bytes(), entries, spans, return_types, param_types)))
 }
@@ -768,9 +1179,10 @@ pub fn emit_aarch64_bytes(
     emit_aarch64_bytes_for_set(program, &eligible)
 }
 
-/// Emits pure AArch64 machine code bytes for both scalar and unboxed `@repr(c)` /
-/// `@layout(c)` Frame functions without mapping executable memory (directly testable
-/// on x86-64 hosts to verify instruction encoding, alignment, and POD layout metadata).
+/// Emits pure AArch64 machine code bytes for scalar, unboxed `@repr(c)` / `@layout(c)`
+/// Frame, and `.lybc v17` `BytesView` + `.rodata_tbl` Auto-AC functions without mapping
+/// executable memory (directly testable on x86-64 hosts to verify instruction encoding,
+/// 64B alignment, ADRP+ADD `.rodata` patching, and View+POD layout metadata).
 #[allow(clippy::type_complexity)]
 pub(crate) fn emit_aarch64_module_bytes(
     program: &BytecodeProgram,
@@ -779,6 +1191,7 @@ pub(crate) fn emit_aarch64_module_bytes(
         Vec<u8>,
         HashMap<u32, usize>,
         HashMap<u32, PodEntryMeta>,
+        HashMap<u32, ViewPodEntryMeta>,
         HashMap<u32, Vec<Span>>,
         HashMap<u32, Type>,
         HashMap<u32, Vec<Type>>,
@@ -787,7 +1200,9 @@ pub(crate) fn emit_aarch64_module_bytes(
 > {
     let scalar_eligible = find_eligible_functions(program);
     let pod_eligible = find_pod_eligible_functions(program, &scalar_eligible);
-    if scalar_eligible.is_empty() && pod_eligible.is_empty() {
+    let view_pod_eligible =
+        find_view_pod_eligible_functions(program, &scalar_eligible, &pod_eligible);
+    if scalar_eligible.is_empty() && pod_eligible.is_empty() && view_pod_eligible.is_empty() {
         return Ok(None);
     }
     let sigs = program.signatures().ok_or("missing function signatures")?;
@@ -795,8 +1210,10 @@ pub(crate) fn emit_aarch64_module_bytes(
 
     let mut all_eligible: HashSet<u32> = scalar_eligible.clone();
     all_eligible.extend(pod_eligible.iter().copied());
+    all_eligible.extend(view_pod_eligible.iter().copied());
 
     let mut asm = ArmAsm::new();
+    let mut rodata = ArmRodataPool::new();
     let mut fn_body_words: HashMap<u32, usize> = HashMap::new();
     let mut pending_calls: Vec<(usize, u32)> = Vec::new();
     let mut spans: HashMap<u32, Vec<Span>> = HashMap::new();
@@ -808,15 +1225,25 @@ pub(crate) fn emit_aarch64_module_bytes(
         let fid = idx as u32;
         let is_scalar = scalar_eligible.contains(&fid);
         let is_pod = pod_eligible.contains(&fid);
-        if !is_scalar && !is_pod {
+        let is_view_pod = view_pod_eligible.contains(&fid);
+        if !is_scalar && !is_pod && !is_view_pod {
             continue;
         }
         let sig = &sigs[idx];
         let snap_words = asm.words.len();
         let snap_calls = pending_calls.len();
+        let snap_rodata_pending = rodata.pending.len();
         asm.align64();
         let fn_start = asm.word_pos();
-        match compile_function(program, &all_eligible, fid, f, &mut asm, &mut pending_calls) {
+        match compile_function(
+            program,
+            &all_eligible,
+            fid,
+            f,
+            &mut asm,
+            &mut pending_calls,
+            Some(&mut rodata),
+        ) {
             Ok(()) => {
                 fn_body_words.insert(fid, fn_start);
                 spans.insert(fid, f.instructions.iter().map(Instruction::span).collect());
@@ -830,6 +1257,7 @@ pub(crate) fn emit_aarch64_module_bytes(
                 }
                 asm.words.truncate(snap_words);
                 pending_calls.truncate(snap_calls);
+                rodata.pending.truncate(snap_rodata_pending);
             }
         }
     }
@@ -904,6 +1332,86 @@ pub(crate) fn emit_aarch64_module_bytes(
         );
     }
 
+    let mut view_pod_entries: HashMap<u32, ViewPodEntryMeta> = HashMap::new();
+    for (idx, _f) in program.functions.iter().enumerate() {
+        let fid = idx as u32;
+        if !view_pod_eligible.contains(&fid) || !compiled_bodies.contains(&fid) {
+            continue;
+        }
+        let sig = &sigs[idx];
+        let mut param_layouts: Vec<(usize, JitPodType)> =
+            Vec::with_capacity(sig.parameter_types.len());
+        let mut param_slots: Vec<ViewPodParamSlot> =
+            Vec::with_capacity(sig.parameter_types.len());
+        let mut frame_off = 0usize;
+        let mut frame_align = 1usize;
+        let mut pod_off = 0usize;
+        let mut pod_align = 1usize;
+        let mut view_idx = 0usize;
+        let mut float_offsets = Vec::new();
+        let mut bool_offsets = Vec::new();
+        let mut ok = true;
+        for pt in &sig.parameter_types {
+            let Some(pl) = resolve_pod_or_view_param_type(schema, pt, 0) else {
+                ok = false;
+                break;
+            };
+            let pa = pl.align();
+            frame_align = frame_align.max(pa);
+            frame_off = align_up(frame_off, pa);
+            let psize = pl.size();
+            if matches!(pl, JitPodType::ReadOnlyView) {
+                param_slots.push(ViewPodParamSlot::View {
+                    view_idx,
+                    frame_off,
+                });
+                view_idx += 1;
+            } else {
+                pod_align = pod_align.max(pa);
+                pod_off = align_up(pod_off, pa);
+                pl.collect_checks(frame_off, &mut float_offsets, &mut bool_offsets);
+                param_slots.push(ViewPodParamSlot::Pod {
+                    pod_off,
+                    frame_off,
+                    size: psize,
+                });
+                pod_off += psize;
+            }
+            param_layouts.push((frame_off, pl));
+            frame_off += psize;
+        }
+        let frame_in_bytes = align_up(frame_off, frame_align);
+        let pod_in_bytes = align_up(pod_off, pod_align);
+        let Some(ret_layout) = resolve_pod_type(schema, &sig.return_type, 0) else {
+            continue;
+        };
+        if !ok {
+            continue;
+        }
+        let out_bytes = ret_layout.size();
+        let out_has_padding = ret_layout.has_padding();
+        let param_count = sig.parameter_types.len();
+
+        asm.align64();
+        let entry_offset = asm.byte_pos();
+        emit_pod_trampoline(&mut asm, &param_layouts, &ret_layout, fid, &mut pending_calls)?;
+        view_pod_entries.insert(
+            fid,
+            ViewPodEntryMeta {
+                entry_offset,
+                frame_in_bytes,
+                pod_in_bytes,
+                view_count: view_idx,
+                out_bytes,
+                out_has_padding,
+                param_count,
+                float_offsets,
+                bool_offsets,
+                param_slots,
+            },
+        );
+    }
+
     for (patch_word, target_fid) in pending_calls {
         let target_word = *fn_body_words
             .get(&target_fid)
@@ -911,22 +1419,25 @@ pub(crate) fn emit_aarch64_module_bytes(
         asm.patch_b26(patch_word, target_word)?;
     }
 
+    rodata.emit_and_patch(&mut asm)?;
+
     Ok(Some((
         asm.to_bytes(),
         entries,
         pod_entries,
+        view_pod_entries,
         spans,
         return_types,
         param_types,
     )))
 }
 
-/// Compiles all JIT-eligible scalar and `@repr(c)` / `@layout(c)` Frame functions
-/// in `program` into an AArch64 W^X executable buffer.
+/// Compiles all JIT-eligible scalar, `@repr(c)` / `@layout(c)` Frame, and `.lybc v17`
+/// `BytesView` + `.rodata_tbl` Auto-AC functions in `program` into an AArch64 W^X executable buffer.
 pub fn compile_program(
     program: &BytecodeProgram,
 ) -> Result<Option<CompiledAArch64Module>, &'static str> {
-    let Some((bytes, entries, pod_entries, spans, return_types, param_types)) =
+    let Some((bytes, entries, pod_entries, view_pod_entries, spans, return_types, param_types)) =
         emit_aarch64_module_bytes(program)?
     else {
         return Ok(None);
@@ -937,6 +1448,7 @@ pub fn compile_program(
         buffer,
         entries: map_to_dense(entries, num_fns),
         pod_entries: map_to_dense(pod_entries, num_fns),
+        view_pod_entries: map_to_dense(view_pod_entries, num_fns),
         spans,
         return_types: map_to_dense(return_types, num_fns),
         param_types: map_to_dense(param_types, num_fns),
@@ -983,7 +1495,9 @@ fn emit_pod_trampoline(
                 JitPodType::Unit => asm.mov_ri64(X9, 0),
                 JitPodType::Int | JitPodType::Float => asm.ldr_mem64(X9, X24, *off as u32),
                 JitPodType::Bool => asm.ldrb_uoff(X9, X24, *off as u32),
-                JitPodType::Struct { .. } => asm.add_imm(X9, X24, *off as u64),
+                JitPodType::Struct { .. } | JitPodType::ReadOnlyView => {
+                    asm.add_imm(X9, X24, *off as u64)
+                }
             }
             asm.str_uoff(X9, SP, (i * 8) as u32);
         }
@@ -1016,6 +1530,9 @@ fn emit_pod_trampoline(
                 let after = asm.word_pos();
                 asm.patch_b19(skip, after)?;
             }
+        }
+        JitPodType::ReadOnlyView => {
+            return Err("read-only BytesView cannot escape as return value");
         }
     }
 
@@ -1112,6 +1629,292 @@ fn emit_trampoline(
     Ok(())
 }
 
+fn emit_arm_load_view_desc(asm: &mut ArmAsm, view: ViewLoadSource, dst: u32) {
+    match view {
+        ViewLoadSource::Param(index) => asm.load_fp(dst, param_disp(index)),
+        ViewLoadSource::Local(index) => asm.load_fp(dst, local_disp(index)),
+    }
+}
+
+/// Emits a zero-allocation, L1-cache-resident Byte-Class Compressed Auto-AC DFA scan loop
+/// on AArch64 over the 16-byte read-only view descriptor in `X11` (`[+0] ptr`, `[+8] len`).
+/// Writes `0` or `1` into `X9`. Uses `X4..X11` for live loop state (saved on ColdInterrupt).
+#[allow(clippy::too_many_arguments)]
+fn emit_arm_ac_dfa_scan(
+    asm: &mut ArmAsm,
+    rodata: &mut ArmRodataPool,
+    blob_id: usize,
+    stride_shift: u8,
+    fid: u32,
+    pc: usize,
+    current_bb_start: usize,
+    rewind_on_fault: i32,
+    cold_traps: &mut Vec<ColdTrap>,
+    cold_interrupts: &mut Vec<ColdInterrupt>,
+) -> Result<(), &'static str> {
+    asm.ldr_uoff(X4, X11, 0); // ptr
+    asm.ldr_uoff(X5, X11, 8); // len
+
+    // Hardware defense-in-depth guards: len < 0 -> FAULT_VIEW_OOB; len == 0 -> false; ptr == 0 -> FAULT_VIEW_OOB
+    asm.cmp_imm(X5, 0);
+    let neg_len = asm.b_cond_placeholder(COND_LT);
+    cold_traps.push(ColdTrap {
+        patch_word: neg_len,
+        is_b26: false,
+        fault_code: FAULT_VIEW_OOB,
+        fault_pc: pc,
+        fault_fn: fid,
+        op_kind: 0,
+        bb_rewind: Some(rewind_on_fault),
+        is_limit_trap: false,
+        bb_start_pc: current_bb_start,
+    });
+    let zero_len = asm.cbz_placeholder(X5);
+    let null_ptr = asm.cbz_placeholder(X4);
+    cold_traps.push(ColdTrap {
+        patch_word: null_ptr,
+        is_b26: false,
+        fault_code: FAULT_VIEW_OOB,
+        fault_pc: pc,
+        fault_fn: fid,
+        op_kind: 0,
+        bb_rewind: Some(rewind_on_fault),
+        is_limit_trap: false,
+        bb_start_pc: current_bb_start,
+    });
+
+    let ro_patch = asm.adrp_add_placeholder(X6);
+    rodata.pending.push((ro_patch, blob_id));
+    asm.add_imm(X7, X6, 256); // root_next[256] (512B)
+    asm.add_imm(X8, X6, 768); // trans[...]
+    asm.mov_ri64(X9, 0); // idx = 0
+    asm.mov_ri64(X11, 0); // state = 0
+
+    let chunk_loop = asm.word_pos();
+    asm.cmp_rr(X9, X5);
+    let done_eof = asm.b_cond_placeholder(COND_HS);
+
+    // X10 = min(idx + 256, len)
+    asm.add_imm(X10, X9, 256);
+    asm.cmp_rr(X10, X5);
+    asm.csel(X10, X5, X10, COND_HI);
+
+    // Cooperative fuel (+8 per <=256B chunk) & cancel check
+    asm.add_imm(X20, X20, 8);
+    asm.cmp_rr(X20, X21);
+    let fuel_trap = asm.b_cond_placeholder(COND_HI);
+    cold_traps.push(ColdTrap {
+        patch_word: fuel_trap,
+        is_b26: false,
+        fault_code: FAULT_LIMIT_INSTRUCTIONS,
+        fault_pc: pc,
+        fault_fn: fid,
+        op_kind: 0,
+        bb_rewind: None,
+        is_limit_trap: false,
+        bb_start_pc: current_bb_start,
+    });
+    asm.sub_imm(X23, X23, 1);
+    let int_p = asm.cbz_placeholder(X23);
+    let int_res = asm.word_pos();
+    cold_interrupts.push(ColdInterrupt {
+        patch_word: int_p,
+        resume_word: int_res,
+        fault_pc: pc,
+        fault_fn: fid,
+        bb_rewind: 0,
+        save_loop_regs: true,
+    });
+
+    let to_non_root = asm.cbnz_placeholder(X11);
+
+    // Hot inner loop 1: root-state fast skip via 512B L1 `root_next` table
+    let root_loop = asm.word_pos();
+    asm.cmp_rr(X9, X10);
+    let root_chunk = asm.b_cond_placeholder(COND_HS);
+    asm.patch_b19(root_chunk, chunk_loop)?;
+    asm.ldrb_reg(X12, X4, X9);
+    asm.add_imm(X9, X9, 1);
+    asm.ldrh_reg_lsl1(X11, X7, X12);
+    let stay_root = asm.cbz_placeholder(X11);
+    asm.patch_b19(stay_root, root_loop)?;
+    let matched_root = asm.tbnz_placeholder(X11, 15);
+    asm.cmp_rr(X9, X10);
+    let left_root_chunk = asm.b_cond_placeholder(COND_HS);
+    asm.patch_b19(left_root_chunk, chunk_loop)?;
+
+    // Hot inner loop 2: non-root state (`byte_classes` + `stride_shift` + `trans`)
+    let non_root = asm.word_pos();
+    asm.patch_b19(to_non_root, non_root)?;
+    asm.ldrb_reg(X12, X4, X9);
+    asm.add_imm(X9, X9, 1);
+    asm.ldrb_reg(X12, X6, X12);
+    if stride_shift > 0 {
+        asm.lsl_imm(X11, X11, stride_shift as u32);
+    }
+    asm.add_rr(X12, X11, X12);
+    asm.ldrh_reg_lsl1(X11, X8, X12);
+    let matched_nr = asm.tbnz_placeholder(X11, 15);
+    asm.cmp_rr(X9, X10);
+    let nr_chunk = asm.b_cond_placeholder(COND_HS);
+    asm.patch_b19(nr_chunk, chunk_loop)?;
+    let nr_back_root = asm.cbz_placeholder(X11);
+    asm.patch_b19(nr_back_root, root_loop)?;
+    let nr_more = asm.b_placeholder();
+    asm.patch_b26(nr_more, non_root)?;
+
+    let not_found = asm.word_pos();
+    asm.patch_b19(zero_len, not_found)?;
+    asm.patch_b19(done_eof, not_found)?;
+    asm.mov_ri64(X9, 0);
+    let done_j = asm.b_placeholder();
+
+    let matched = asm.word_pos();
+    asm.patch_tbz14(matched_root, matched)?;
+    asm.patch_tbz14(matched_nr, matched)?;
+    asm.mov_ri64(X9, 1);
+
+    let done = asm.word_pos();
+    asm.patch_b26(done_j, done)?;
+    Ok(())
+}
+
+/// Emits a `.lybc v17` precompiled `.rodata_tbl` `AcDfaV1` scan over the view descriptor in `X11`.
+#[allow(clippy::too_many_arguments)]
+fn emit_arm_rodata_ac_scan(
+    program: &BytecodeProgram,
+    table_id: u32,
+    asm: &mut ArmAsm,
+    ro: &mut ArmRodataPool,
+    fid: u32,
+    pc: usize,
+    current_bb_start: usize,
+    rewind_on_fault: i32,
+    cold_traps: &mut Vec<ColdTrap>,
+    cold_interrupts: &mut Vec<ColdInterrupt>,
+) -> Result<(), &'static str> {
+    let table = program
+        .rodata_tables()
+        .get(table_id as usize)
+        .ok_or("missing .rodata_tbl AC table")?;
+    let (_num_states, stride_shift, root_accept) = table
+        .ac_dfa_header()
+        .ok_or("invalid .rodata_tbl AcDfaV1 header")?;
+    if root_accept {
+        asm.ldr_uoff(X5, X11, 8);
+        asm.cmp_imm(X5, 0);
+        let neg_len = asm.b_cond_placeholder(COND_LT);
+        cold_traps.push(ColdTrap {
+            patch_word: neg_len,
+            is_b26: false,
+            fault_code: FAULT_VIEW_OOB,
+            fault_pc: pc,
+            fault_fn: fid,
+            op_kind: 0,
+            bb_rewind: Some(rewind_on_fault),
+            is_limit_trap: false,
+            bb_start_pc: current_bb_start,
+        });
+        asm.mov_ri64(X9, 1);
+        return Ok(());
+    }
+    let stride_shift = u8::try_from(stride_shift).map_err(|_| "invalid AcDfaV1 stride_shift")?;
+    let body = table
+        .ac_dfa_body()
+        .ok_or("invalid .rodata_tbl AcDfaV1 body")?;
+    let blob_id = ro.intern_program_rodata(table_id, body);
+    emit_arm_ac_dfa_scan(
+        asm,
+        ro,
+        blob_id,
+        stride_shift,
+        fid,
+        pc,
+        current_bb_start,
+        rewind_on_fault,
+        cold_traps,
+        cold_interrupts,
+    )
+}
+
+/// Emits AArch64 zero-alloc literal byte comparison (`view == lit`) into `X9` (`0`/`1`).
+#[allow(clippy::too_many_arguments)]
+fn emit_arm_view_eq_lit(
+    asm: &mut ArmAsm,
+    rodata: &mut ArmRodataPool,
+    lit: &[u8],
+    fid: u32,
+    pc: usize,
+    current_bb_start: usize,
+    rewind_on_fault: i32,
+    cold_traps: &mut Vec<ColdTrap>,
+) -> Result<(), &'static str> {
+    asm.ldr_uoff(X4, X11, 0); // ptr
+    asm.ldr_uoff(X5, X11, 8); // len
+    asm.cmp_imm(X5, 0);
+    let neg_len = asm.b_cond_placeholder(COND_LT);
+    cold_traps.push(ColdTrap {
+        patch_word: neg_len,
+        is_b26: false,
+        fault_code: FAULT_VIEW_OOB,
+        fault_pc: pc,
+        fault_fn: fid,
+        op_kind: 0,
+        bb_rewind: Some(rewind_on_fault),
+        is_limit_trap: false,
+        bb_start_pc: current_bb_start,
+    });
+    asm.mov_ri64(X12, lit.len() as u64);
+    asm.cmp_rr(X5, X12);
+    let len_ne = asm.b_cond_placeholder(COND_NE);
+    if lit.is_empty() {
+        asm.mov_ri64(X9, 1);
+        let done_e = asm.b_placeholder();
+        let ret_f = asm.word_pos();
+        asm.patch_b19(len_ne, ret_f)?;
+        asm.mov_ri64(X9, 0);
+        let done = asm.word_pos();
+        asm.patch_b26(done_e, done)?;
+        return Ok(());
+    }
+    let null_p = asm.cbz_placeholder(X4);
+    cold_traps.push(ColdTrap {
+        patch_word: null_p,
+        is_b26: false,
+        fault_code: FAULT_VIEW_OOB,
+        fault_pc: pc,
+        fault_fn: fid,
+        op_kind: 0,
+        bb_rewind: Some(rewind_on_fault),
+        is_limit_trap: false,
+        bb_start_pc: current_bb_start,
+    });
+    let blob_id = rodata.intern_literal(lit);
+    let ro_patch = asm.adrp_add_placeholder(X6);
+    rodata.pending.push((ro_patch, blob_id));
+    asm.mov_ri64(X9, 0);
+    let cmp_loop = asm.word_pos();
+    asm.ldrb_reg(X12, X4, X9);
+    asm.ldrb_reg(X13, X6, X9);
+    asm.cmp_rr(X12, X13);
+    let byte_ne = asm.b_cond_placeholder(COND_NE);
+    asm.add_imm(X9, X9, 1);
+    asm.cmp_rr(X9, X5);
+    let more = asm.b_cond_placeholder(COND_LO);
+    asm.patch_b19(more, cmp_loop)?;
+    asm.mov_ri64(X9, 1);
+    let done_eq = asm.b_placeholder();
+
+    let ret_false = asm.word_pos();
+    asm.patch_b19(len_ne, ret_false)?;
+    asm.patch_b19(byte_ne, ret_false)?;
+    asm.mov_ri64(X9, 0);
+
+    let done = asm.word_pos();
+    asm.patch_b26(done_eq, done)?;
+    Ok(())
+}
+
 fn compile_function(
     program: &BytecodeProgram,
     eligible: &HashSet<u32>,
@@ -1119,6 +1922,7 @@ fn compile_function(
     f: &BytecodeFunction,
     asm: &mut ArmAsm,
     pending_calls: &mut Vec<(usize, u32)>,
+    mut rodata: Option<&mut ArmRodataPool>,
 ) -> Result<(), &'static str> {
     let n = f.instructions.len();
     let num_locals = f.local_count;
@@ -1254,6 +2058,7 @@ fn compile_function(
         fault_pc: 0,
         fault_fn: fid,
         bb_rewind: 0,
+        save_loop_regs: false,
     });
 
     let mut pc_words: Vec<usize> = vec![0; n];
@@ -1289,6 +2094,123 @@ fn compile_function(
         let sp = stack_depths[pc];
         let executed_in_bb = (pc - current_bb_start) + 1;
         let rewind_on_fault = (current_bb_len - executed_in_bb) as i32;
+
+        if let Some(fused) = match_fused_view_op(f, sig, &is_bb_start, pc) {
+            let ro = rodata
+                .as_deref_mut()
+                .ok_or("view/Auto-AC AArch64 JIT requires rodata pool")?;
+            match fused {
+                FusedViewOp::RodataAc {
+                    view,
+                    table_id,
+                    consumed,
+                } => {
+                    emit_arm_load_view_desc(asm, view, X11);
+                    emit_arm_rodata_ac_scan(
+                        program,
+                        table_id,
+                        asm,
+                        ro,
+                        fid,
+                        pc,
+                        current_bb_start,
+                        rewind_on_fault,
+                        &mut cold_traps,
+                        &mut cold_interrupts,
+                    )?;
+                    asm.store_fp(slot_disp(num_locals, sp), X9);
+                    for k in 1..consumed {
+                        pc_words[pc + k] = pc_words[pc];
+                    }
+                    pc += consumed;
+                    continue;
+                }
+                FusedViewOp::AutoAc {
+                    view,
+                    packed,
+                    ignore_case,
+                    consumed,
+                } => {
+                    let dfa = compile_compact_ac_dfa(packed, ignore_case)
+                        .ok_or("failed to compile compact Auto-AC DFA")?;
+                    let blob_id = ro.intern_ac_dfa(packed, ignore_case, &dfa);
+                    emit_arm_load_view_desc(asm, view, X11);
+                    emit_arm_ac_dfa_scan(
+                        asm,
+                        ro,
+                        blob_id,
+                        dfa.stride_shift,
+                        fid,
+                        pc,
+                        current_bb_start,
+                        rewind_on_fault,
+                        &mut cold_traps,
+                        &mut cold_interrupts,
+                    )?;
+                    asm.store_fp(slot_disp(num_locals, sp), X9);
+                    for k in 1..consumed {
+                        pc_words[pc + k] = pc_words[pc];
+                    }
+                    pc += consumed;
+                    continue;
+                }
+                FusedViewOp::LiteralContains {
+                    view,
+                    needle,
+                    consumed,
+                } => {
+                    if needle.is_empty() {
+                        asm.mov_ri64(X9, 1);
+                    } else {
+                        let dfa = compile_compact_ac_dfa(needle, false)
+                            .ok_or("failed to compile single-literal AC DFA")?;
+                        let blob_id = ro.intern_ac_dfa(needle, false, &dfa);
+                        emit_arm_load_view_desc(asm, view, X11);
+                        emit_arm_ac_dfa_scan(
+                            asm,
+                            ro,
+                            blob_id,
+                            dfa.stride_shift,
+                            fid,
+                            pc,
+                            current_bb_start,
+                            rewind_on_fault,
+                            &mut cold_traps,
+                            &mut cold_interrupts,
+                        )?;
+                    }
+                    asm.store_fp(slot_disp(num_locals, sp), X9);
+                    for k in 1..consumed {
+                        pc_words[pc + k] = pc_words[pc];
+                    }
+                    pc += consumed;
+                    continue;
+                }
+                FusedViewOp::LiteralEquals {
+                    view,
+                    literal,
+                    consumed,
+                } => {
+                    emit_arm_load_view_desc(asm, view, X11);
+                    emit_arm_view_eq_lit(
+                        asm,
+                        ro,
+                        literal.as_bytes(),
+                        fid,
+                        pc,
+                        current_bb_start,
+                        rewind_on_fault,
+                        &mut cold_traps,
+                    )?;
+                    asm.store_fp(slot_disp(num_locals, sp), X9);
+                    for k in 1..consumed {
+                        pc_words[pc + k] = pc_words[pc];
+                    }
+                    pc += consumed;
+                    continue;
+                }
+            }
+        }
 
         match &f.instructions[pc] {
             Instruction::ConstInt { value, .. } => {
@@ -1339,6 +2261,9 @@ fn compile_function(
                     }
                     JitPodType::Bool => asm.ldrb_uoff(X9, X9, *field_off as u32),
                     JitPodType::Struct { .. } => asm.add_imm(X9, X9, *field_off as u64),
+                    JitPodType::ReadOnlyView => {
+                        return Err("BytesView field not allowed inside POD struct");
+                    }
                 }
                 asm.store_fp(slot_disp(num_locals, sp - 1), X9);
             }
@@ -1380,6 +2305,9 @@ fn compile_function(
                         JitPodType::Struct { size: sub_size, .. } => {
                             asm.load_fp(X10, sdisp);
                             asm.emit_memcpy_const(X11, *field_off as u32, X10, 0, *sub_size);
+                        }
+                        JitPodType::ReadOnlyView => {
+                            return Err("BytesView field not allowed inside POD struct");
                         }
                     }
                 }
@@ -1700,6 +2628,7 @@ fn compile_function(
                         fault_pc: *target,
                         fault_fn: fid,
                         bb_rewind: 0,
+                        save_loop_regs: false,
                     });
                 }
                 let jp = asm.b_placeholder();
@@ -1718,6 +2647,7 @@ fn compile_function(
                         fault_pc: *target,
                         fault_fn: fid,
                         bb_rewind: 0,
+                        save_loop_regs: false,
                     });
                     let jp = asm.b_placeholder();
                     pending_jumps.push((jp, *target, true));
@@ -1792,6 +2722,385 @@ fn compile_function(
                     }
                 }
             }
+            Instruction::StringIsEmpty { .. } => {
+                asm.load_fp(X11, slot_disp(num_locals, sp - 1));
+                asm.ldr_uoff(X10, X11, 8);
+                asm.cmp_imm(X10, 0);
+                let neg = asm.b_cond_placeholder(COND_LT);
+                cold_traps.push(ColdTrap {
+                    patch_word: neg,
+                    is_b26: false,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.cset(X9, COND_EQ);
+                asm.store_fp(slot_disp(num_locals, sp - 1), X9);
+            }
+            Instruction::StringLength { .. } => {
+                asm.load_fp(X11, slot_disp(num_locals, sp - 1));
+                asm.ldr_uoff(X4, X11, 0); // ptr
+                asm.ldr_uoff(X5, X11, 8); // len
+                asm.cmp_imm(X5, 0);
+                let neg = asm.b_cond_placeholder(COND_LT);
+                cold_traps.push(ColdTrap {
+                    patch_word: neg,
+                    is_b26: false,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                let empty_j = asm.cbz_placeholder(X5);
+                let null_p = asm.cbz_placeholder(X4);
+                cold_traps.push(ColdTrap {
+                    patch_word: null_p,
+                    is_b26: false,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.mov_ri64(X9, 0); // byte_idx
+                asm.mov_ri64(X11, 0); // char_count
+                asm.mov_ri64(X6, 0xC0);
+                asm.mov_ri64(X7, 0x80);
+                let len_chunk = asm.word_pos();
+                asm.cmp_rr(X9, X5);
+                let len_done_j = asm.b_cond_placeholder(COND_HS);
+                asm.add_imm(X10, X9, 64);
+                asm.cmp_rr(X10, X5);
+                asm.csel(X10, X5, X10, COND_HI);
+                asm.add_imm(X20, X20, 4);
+                asm.cmp_rr(X20, X21);
+                let len_lim = asm.b_cond_placeholder(COND_HI);
+                cold_traps.push(ColdTrap {
+                    patch_word: len_lim,
+                    is_b26: false,
+                    fault_code: FAULT_LIMIT_INSTRUCTIONS,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: None,
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.sub_imm(X23, X23, 1);
+                let len_int = asm.cbz_placeholder(X23);
+                let len_int_res = asm.word_pos();
+                cold_interrupts.push(ColdInterrupt {
+                    patch_word: len_int,
+                    resume_word: len_int_res,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    bb_rewind: 0,
+                    save_loop_regs: true,
+                });
+                let len_inner = asm.word_pos();
+                asm.ldrb_reg(X12, X4, X9);
+                asm.add_imm(X9, X9, 1);
+                asm.and_rr(X12, X12, X6);
+                asm.cmp_rr(X12, X7);
+                asm.cset(X12, COND_NE);
+                asm.add_rr(X11, X11, X12);
+                asm.cmp_rr(X9, X10);
+                let len_more = asm.b_cond_placeholder(COND_LO);
+                asm.patch_b19(len_more, len_inner)?;
+                let len_next = asm.b_placeholder();
+                asm.patch_b26(len_next, len_chunk)?;
+
+                let len_zero = asm.word_pos();
+                asm.patch_b19(empty_j, len_zero)?;
+                asm.mov_ri64(X11, 0);
+
+                let len_fin = asm.word_pos();
+                asm.patch_b19(len_done_j, len_fin)?;
+                asm.store_fp(slot_disp(num_locals, sp - 1), X11);
+            }
+            Instruction::StringCharAt { .. } => {
+                asm.load_fp(X8, slot_disp(num_locals, sp - 1)); // target_idx
+                asm.load_fp(X11, slot_disp(num_locals, sp - 2)); // view desc
+                asm.ldr_uoff(X4, X11, 0); // ptr
+                asm.ldr_uoff(X5, X11, 8); // byte_len
+                let push_oob = |patch_word: usize, cold_traps: &mut Vec<ColdTrap>| {
+                    cold_traps.push(ColdTrap {
+                        patch_word,
+                        is_b26: false,
+                        fault_code: FAULT_VIEW_OOB,
+                        fault_pc: pc,
+                        fault_fn: fid,
+                        op_kind: 0,
+                        bb_rewind: Some(rewind_on_fault),
+                        is_limit_trap: false,
+                        bb_start_pc: current_bb_start,
+                    });
+                };
+                asm.cmp_imm(X5, 0);
+                let oob1 = asm.b_cond_placeholder(COND_LT);
+                push_oob(oob1, &mut cold_traps);
+                asm.cmp_rr(X8, X5);
+                let oob2 = asm.b_cond_placeholder(COND_HS); // catches target_idx < 0 or >= byte_len
+                push_oob(oob2, &mut cold_traps);
+                let oob3 = asm.cbz_placeholder(X4);
+                push_oob(oob3, &mut cold_traps);
+
+                asm.mov_ri64(X9, 0); // byte_pos
+                asm.mov_ri64(X10, 0); // char_idx
+                let ca_loop = asm.word_pos();
+                asm.cmp_rr(X9, X5);
+                let oob4 = asm.b_cond_placeholder(COND_HS);
+                push_oob(oob4, &mut cold_traps);
+
+                asm.mov_ri64(X12, 63);
+                asm.and_rr(X12, X10, X12);
+                let ca_skip_fuel = asm.cbnz_placeholder(X12);
+                asm.add_imm(X20, X20, 4);
+                asm.cmp_rr(X20, X21);
+                let ca_lim = asm.b_cond_placeholder(COND_HI);
+                cold_traps.push(ColdTrap {
+                    patch_word: ca_lim,
+                    is_b26: false,
+                    fault_code: FAULT_LIMIT_INSTRUCTIONS,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: None,
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.sub_imm(X23, X23, 1);
+                let ca_int = asm.cbz_placeholder(X23);
+                let ca_int_res = asm.word_pos();
+                cold_interrupts.push(ColdInterrupt {
+                    patch_word: ca_int,
+                    resume_word: ca_int_res,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    bb_rewind: 0,
+                    save_loop_regs: true,
+                });
+
+                let ca_step = asm.word_pos();
+                asm.patch_b19(ca_skip_fuel, ca_step)?;
+                asm.ldrb_reg(X12, X4, X9);
+                asm.cmp_imm(X12, 0x80);
+                let ca_utf8 = asm.b_cond_placeholder(COND_HS);
+                // ASCII 1-byte
+                asm.cmp_rr(X10, X8);
+                let ca_found_ascii = asm.b_cond_placeholder(COND_EQ);
+                asm.add_imm(X9, X9, 1);
+                asm.add_imm(X10, X10, 1);
+                let ca_back1 = asm.b_placeholder();
+                asm.patch_b26(ca_back1, ca_loop)?;
+
+                // Multi-byte UTF-8 (2, 3, or 4 bytes)
+                let ca_utf8_pos = asm.word_pos();
+                asm.patch_b19(ca_utf8, ca_utf8_pos)?;
+                asm.mov_ri64(X15, 0x3F);
+                asm.cmp_imm(X12, 0xE0);
+                let ca_3or4 = asm.b_cond_placeholder(COND_HS);
+                // 2-byte UTF-8
+                asm.add_imm(X13, X9, 2);
+                asm.cmp_rr(X13, X5);
+                let oob_u2 = asm.b_cond_placeholder(COND_HI);
+                push_oob(oob_u2, &mut cold_traps);
+                asm.mov_ri64(X14, 0x1F);
+                asm.and_rr(X12, X12, X14);
+                asm.lsl_imm(X12, X12, 6);
+                asm.add_imm(X13, X9, 1);
+                asm.ldrb_reg(X14, X4, X13);
+                asm.and_rr(X14, X14, X15);
+                asm.orr_rr(X12, X12, X14);
+                asm.add_imm(X9, X9, 2);
+                let ca_u2_done = asm.b_placeholder();
+
+                let ca_3or4_pos = asm.word_pos();
+                asm.patch_b19(ca_3or4, ca_3or4_pos)?;
+                asm.cmp_imm(X12, 0xF0);
+                let ca_4 = asm.b_cond_placeholder(COND_HS);
+                // 3-byte UTF-8
+                asm.add_imm(X13, X9, 3);
+                asm.cmp_rr(X13, X5);
+                let oob_u3 = asm.b_cond_placeholder(COND_HI);
+                push_oob(oob_u3, &mut cold_traps);
+                asm.mov_ri64(X14, 0x0F);
+                asm.and_rr(X12, X12, X14);
+                asm.lsl_imm(X12, X12, 6);
+                asm.add_imm(X13, X9, 1);
+                asm.ldrb_reg(X14, X4, X13);
+                asm.and_rr(X14, X14, X15);
+                asm.orr_rr(X12, X12, X14);
+                asm.lsl_imm(X12, X12, 6);
+                asm.add_imm(X13, X9, 2);
+                asm.ldrb_reg(X14, X4, X13);
+                asm.and_rr(X14, X14, X15);
+                asm.orr_rr(X12, X12, X14);
+                asm.add_imm(X9, X9, 3);
+                let ca_u3_done = asm.b_placeholder();
+
+                // 4-byte UTF-8
+                let ca_4_pos = asm.word_pos();
+                asm.patch_b19(ca_4, ca_4_pos)?;
+                asm.add_imm(X13, X9, 4);
+                asm.cmp_rr(X13, X5);
+                let oob_u4 = asm.b_cond_placeholder(COND_HI);
+                push_oob(oob_u4, &mut cold_traps);
+                asm.mov_ri64(X14, 0x07);
+                asm.and_rr(X12, X12, X14);
+                asm.lsl_imm(X12, X12, 6);
+                asm.add_imm(X13, X9, 1);
+                asm.ldrb_reg(X14, X4, X13);
+                asm.and_rr(X14, X14, X15);
+                asm.orr_rr(X12, X12, X14);
+                asm.lsl_imm(X12, X12, 6);
+                asm.add_imm(X13, X9, 2);
+                asm.ldrb_reg(X14, X4, X13);
+                asm.and_rr(X14, X14, X15);
+                asm.orr_rr(X12, X12, X14);
+                asm.lsl_imm(X12, X12, 6);
+                asm.add_imm(X13, X9, 3);
+                asm.ldrb_reg(X14, X4, X13);
+                asm.and_rr(X14, X14, X15);
+                asm.orr_rr(X12, X12, X14);
+                asm.add_imm(X9, X9, 4);
+
+                let ca_chk_utf8 = asm.word_pos();
+                asm.patch_b26(ca_u2_done, ca_chk_utf8)?;
+                asm.patch_b26(ca_u3_done, ca_chk_utf8)?;
+                asm.cmp_rr(X10, X8);
+                let ca_found_utf8 = asm.b_cond_placeholder(COND_EQ);
+                asm.add_imm(X10, X10, 1);
+                let ca_back2 = asm.b_placeholder();
+                asm.patch_b26(ca_back2, ca_loop)?;
+
+                let ca_done = asm.word_pos();
+                asm.patch_b19(ca_found_ascii, ca_done)?;
+                asm.patch_b19(ca_found_utf8, ca_done)?;
+                asm.store_fp(slot_disp(num_locals, sp - 2), X12);
+            }
+            Instruction::ViewLen { .. } => {
+                asm.load_fp(X11, slot_disp(num_locals, sp - 1));
+                asm.ldr_uoff(X9, X11, 8);
+                asm.cmp_imm(X9, 0);
+                let neg = asm.b_cond_placeholder(COND_LT);
+                cold_traps.push(ColdTrap {
+                    patch_word: neg,
+                    is_b26: false,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.store_fp(slot_disp(num_locals, sp - 1), X9);
+            }
+            Instruction::LoadViewU8 { .. } => {
+                asm.load_fp(X10, slot_disp(num_locals, sp - 1)); // idx
+                asm.load_fp(X11, slot_disp(num_locals, sp - 2)); // view desc
+                asm.ldr_uoff(X4, X11, 0); // ptr
+                asm.ldr_uoff(X5, X11, 8); // len
+                asm.cmp_imm(X5, 0);
+                let neg_len = asm.b_cond_placeholder(COND_LT);
+                cold_traps.push(ColdTrap {
+                    patch_word: neg_len,
+                    is_b26: false,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.cmp_rr(X10, X5);
+                let oob = asm.b_cond_placeholder(COND_HS); // unsigned >= catches idx < 0 or >= len
+                cold_traps.push(ColdTrap {
+                    patch_word: oob,
+                    is_b26: false,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                let null_p = asm.cbz_placeholder(X4);
+                cold_traps.push(ColdTrap {
+                    patch_word: null_p,
+                    is_b26: false,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                asm.ldrb_reg(X9, X4, X10);
+                asm.store_fp(slot_disp(num_locals, sp - 2), X9);
+            }
+            Instruction::LoadRodataU32 { table_id, .. } => {
+                let ro = rodata
+                    .as_deref_mut()
+                    .ok_or("LoadRodataU32 AArch64 JIT requires rodata pool")?;
+                let table = program
+                    .rodata_tables()
+                    .get(*table_id as usize)
+                    .ok_or("missing .rodata_tbl U32Array table")?;
+                let u32_len = table.u32_len();
+                let blob_id = ro.intern_program_rodata(*table_id, &table.data);
+                asm.load_fp(X10, slot_disp(num_locals, sp - 1));
+                asm.mov_ri64(X11, u32_len as u64);
+                asm.cmp_rr(X10, X11);
+                let oob = asm.b_cond_placeholder(COND_HS);
+                cold_traps.push(ColdTrap {
+                    patch_word: oob,
+                    is_b26: false,
+                    fault_code: FAULT_VIEW_OOB,
+                    fault_pc: pc,
+                    fault_fn: fid,
+                    op_kind: 0,
+                    bb_rewind: Some(rewind_on_fault),
+                    is_limit_trap: false,
+                    bb_start_pc: current_bb_start,
+                });
+                let ro_patch = asm.adrp_add_placeholder(X12);
+                ro.pending.push((ro_patch, blob_id));
+                asm.ldr_w_reg_lsl2(X9, X12, X10);
+                asm.store_fp(slot_disp(num_locals, sp - 1), X9);
+            }
+            Instruction::ScanRodataAc { table_id, .. } => {
+                let ro = rodata
+                    .as_deref_mut()
+                    .ok_or("ScanRodataAc AArch64 JIT requires rodata pool")?;
+                asm.load_fp(X11, slot_disp(num_locals, sp - 1));
+                emit_arm_rodata_ac_scan(
+                    program,
+                    *table_id,
+                    asm,
+                    ro,
+                    fid,
+                    pc,
+                    current_bb_start,
+                    rewind_on_fault,
+                    &mut cold_traps,
+                    &mut cold_interrupts,
+                )?;
+                asm.store_fp(slot_disp(num_locals, sp - 1), X9);
+            }
             Instruction::Assert { .. } => {
                 asm.load_fp(X9, slot_disp(num_locals, sp - 1));
                 let bad = asm.cbz_placeholder(X9);
@@ -1850,6 +3159,13 @@ fn compile_function(
         let stub = asm.word_pos();
         asm.patch_b19(ci.patch_word, stub)?;
         asm.mov_ri64(X23, CANCEL_STRIDE as u64);
+        if ci.save_loop_regs {
+            // Preserve live loop state X4..X11 across C interrupt callback (8*8=64B -> SP%16==0).
+            asm.stp_pre(X4, X5, SP, -16);
+            asm.stp_pre(X6, X7, SP, -16);
+            asm.stp_pre(X8, X9, SP, -16);
+            asm.stp_pre(X10, X11, SP, -16);
+        }
         asm.load_ctx(X9, OFF_INTERRUPT_FN);
         let no_cb = asm.cbz_placeholder(X9);
         asm.mov_rr(X0, X19);
@@ -1866,6 +3182,12 @@ fn compile_function(
         let resume_here = asm.word_pos();
         asm.patch_b19(no_cb, resume_here)?;
         asm.patch_b19(ok_res, resume_here)?;
+        if ci.save_loop_regs {
+            asm.ldp_post(X10, X11, SP, 16);
+            asm.ldp_post(X8, X9, SP, 16);
+            asm.ldp_post(X6, X7, SP, 16);
+            asm.ldp_post(X4, X5, SP, 16);
+        }
         let back = asm.b_placeholder();
         asm.patch_b26(back, ci.resume_word)?;
     }

@@ -263,38 +263,64 @@ impl Analyzer<'_, '_> {
                     }
 
                     if unique.len() >= AUTO_AC_MIN_LITERALS {
-                        // Type-check target once: only fuse if target is strictly `Type::String`!
+                        // Type-check target once: only fuse if target is `Type::String` or `Type::BytesView`!
                         // (Never accidentally fuse `Map<String, V>.contains(...)` or custom impl methods.)
                         let pending_mark = context.pending_stmts.len();
                         let typed_target_res = self.type_expr(context, target_expr);
                         let target_hoisted = context.pending_stmts.len() != pending_mark;
                         if let Ok(typed_target) = typed_target_res {
-                            if typed_target.ty == Type::String && !target_hoisted {
+                            if matches!(typed_target.ty, Type::String | Type::BytesView)
+                                && !target_hoisted
+                            {
                                 let run_span = first_span.cover(last_span).unwrap_or(whole_span);
-                                let packed = unique.join("\x1F");
-                                let ac_call = TypedExpr::call_with_type(
-                                    run_span,
-                                    Type::String,
-                                    CallTarget::Stdlib(StdlibFunction::PatternExecNative),
-                                    vec![
-                                        TypedExpr::string(run_span, packed),
-                                        typed_target,
-                                        TypedExpr::integer(run_span, 10),
-                                    ],
-                                );
-                                let is_hit = TypedExpr::call_with_type(
-                                    run_span,
-                                    Type::Bool,
-                                    CallTarget::Stdlib(StdlibFunction::StringEquals),
-                                    vec![ac_call, TypedExpr::string(run_span, "1".to_owned())],
-                                );
-                                segments.push(Segment::Fused(is_hit));
-                                fused_any = true;
-                                idx = end;
-                                continue;
+                                // Shared v17 (RFC-QI-01): compile Byte-Class Compressed DFA ONCE at
+                                // compile time into `.rodata_tbl` and emit `ScanRodataAc { table_id }`!
+                                // When `--artifact-version 16` (`emit_rodata_ac == false`) is requested
+                                // on a `String` target, fall through cleanly to v16 `PatternExecNative`.
+                                let try_v17_rodata =
+                                    self.emit_rodata_ac || typed_target.ty == Type::BytesView;
+                                if try_v17_rodata {
+                                    if let Ok(table_id) =
+                                        self.intern_rodata_ac_table(&unique, run_span)
+                                    {
+                                        let is_hit = TypedExpr::scan_rodata_ac(
+                                            run_span,
+                                            table_id,
+                                            typed_target,
+                                        );
+                                        segments.push(Segment::Fused(is_hit));
+                                        fused_any = true;
+                                        idx = end;
+                                        continue;
+                                    }
+                                }
+                                if typed_target.ty == Type::String {
+                                    // v16-compatible Auto-AC (`PatternExecNative` mode 10, 4-section `.lybc v16`)
+                                    let packed = unique.join("\x1F");
+                                    let ac_call = TypedExpr::call_with_type(
+                                        run_span,
+                                        Type::String,
+                                        CallTarget::Stdlib(StdlibFunction::PatternExecNative),
+                                        vec![
+                                            TypedExpr::string(run_span, packed),
+                                            typed_target,
+                                            TypedExpr::integer(run_span, 10),
+                                        ],
+                                    );
+                                    let is_hit = TypedExpr::call_with_type(
+                                        run_span,
+                                        Type::Bool,
+                                        CallTarget::Stdlib(StdlibFunction::StringEquals),
+                                        vec![ac_call, TypedExpr::string(run_span, "1".to_owned())],
+                                    );
+                                    segments.push(Segment::Fused(is_hit));
+                                    fused_any = true;
+                                    idx = end;
+                                    continue;
+                                }
                             }
                         }
-                        // Roll back any pending statements if target wasn't a plain String.
+                        // Roll back any pending statements if target wasn't a plain String/BytesView.
                         context.pending_stmts.truncate(pending_mark);
                     }
                 }
@@ -445,6 +471,43 @@ mod tests {
         n
     }
 
+    fn count_rodata_ac_expr(expr: &TypedExpr) -> usize {
+        match &expr.kind {
+            TypedExprKind::ScanRodataAc { view, .. } => 1 + count_rodata_ac_expr(view),
+            TypedExprKind::Call { arguments, .. } => {
+                arguments.iter().map(count_rodata_ac_expr).sum()
+            }
+            TypedExprKind::Binary { left, right, .. } => {
+                count_rodata_ac_expr(left) + count_rodata_ac_expr(right)
+            }
+            TypedExprKind::Unary { operand, .. } => count_rodata_ac_expr(operand),
+            _ => 0,
+        }
+    }
+
+    fn count_rodata_ac_block(block: &TypedBlock) -> usize {
+        let mut n = 0;
+        for s in &block.statements {
+            match &s.kind {
+                TypedStmtKind::Let { initializer, .. } => n += count_rodata_ac_expr(initializer),
+                TypedStmtKind::Return(v) => n += count_rodata_ac_expr(v),
+                TypedStmtKind::Conditional {
+                    condition,
+                    then_block,
+                    else_block,
+                } => {
+                    n += count_rodata_ac_expr(condition);
+                    n += count_rodata_ac_block(then_block);
+                    if let Some(eb) = else_block {
+                        n += count_rodata_ac_block(eb);
+                    }
+                }
+                _ => {}
+            }
+        }
+        n
+    }
+
     #[test]
     fn auto_ac_fuses_four_or_more_string_contains_into_one_native_ac_call() {
         let prog = compile_one(
@@ -455,16 +518,76 @@ pub fun is_sqli(s: String) -> Bool {
     return s.contains("DROP TABLE") || s.contains("UNION SELECT") || string_contains(s, "TRUNCATE ") || s.contains(P4)
 }
 
+pub fun is_sqli_view(v: BytesView) -> Bool {
+    return v.contains("DROP TABLE") || v.contains("UNION SELECT") || v.contains("TRUNCATE ") || v.contains(P4)
+}
+
 fun main() {
     assert(is_sqli("foo UNION SELECT bar"))
     assert(!is_sqli("SELECT id FROM orders"))
 }
 "#,
         );
+        // Both String and BytesView share the exact same deduplicated .rodata_tbl AcDfaV1 entry!
+        assert_eq!(prog.rodata_tables().len(), 1);
+        assert_eq!(
+            prog.rodata_tables()[0].kind,
+            lyi_hir::RodataTableKind::AcDfaV1
+        );
         let f = prog.functions.iter().find(|f| f.name == "is_sqli").unwrap();
         let body = TypedBlock::new(f.span, f.body.clone());
-        assert_eq!(count_stdlib_calls_block(&body, StdlibFunction::PatternExecNative), 1);
+        assert_eq!(count_rodata_ac_block(&body), 1);
         assert_eq!(count_stdlib_calls_block(&body, StdlibFunction::StringContains), 0);
+
+        let fv = prog.functions.iter().find(|f| f.name == "is_sqli_view").unwrap();
+        let body_v = TypedBlock::new(fv.span, fv.body.clone());
+        assert_eq!(count_rodata_ac_block(&body_v), 1);
+    }
+
+    #[test]
+    fn bytes_view_escape_into_struct_or_return_rejected_with_qi4603() {
+        let check_err = |src: &str| {
+            let mut map = SourceMap::new();
+            let id = map.add_source("src/main.qi".to_owned(), src.to_owned());
+            let err = analyze(
+                &[QiSourceFile {
+                    name: "src/main.qi".to_owned(),
+                    text: src.to_owned(),
+                }],
+                &[id],
+            )
+            .unwrap_err();
+            assert!(
+                err.iter().any(|d| d.code() == "QI4603"),
+                "expected QI4603, got {:?}",
+                err
+            );
+        };
+        check_err(
+            r#"
+pub fun leak(v: BytesView) -> BytesView {
+    return v
+}
+fun main() {}
+"#,
+        );
+        check_err(
+            r#"
+struct Bad {
+    v: BytesView
+}
+fun main() {}
+"#,
+        );
+        check_err(
+            r#"
+pub fun leak_closure(v: BytesView) -> Int {
+    let f = fun(x: Int) -> Int { return v.len() + x }
+    return f(1)
+}
+fun main() {}
+"#,
+        );
     }
 
     #[test]
@@ -482,12 +605,13 @@ pub fun map_check(m: Map<String, Int>) -> Bool {
 fun main() {}
 "#,
         );
+        assert!(prog.rodata_tables().is_empty());
         let small = prog.functions.iter().find(|f| f.name == "small_check").unwrap();
         let small_body = TypedBlock::new(small.span, small.body.clone());
-        assert_eq!(count_stdlib_calls_block(&small_body, StdlibFunction::PatternExecNative), 0);
+        assert_eq!(count_rodata_ac_block(&small_body), 0);
 
         let mc = prog.functions.iter().find(|f| f.name == "map_check").unwrap();
         let mc_body = TypedBlock::new(mc.span, mc.body.clone());
-        assert_eq!(count_stdlib_calls_block(&mc_body, StdlibFunction::PatternExecNative), 0);
+        assert_eq!(count_rodata_ac_block(&mc_body), 0);
     }
 }

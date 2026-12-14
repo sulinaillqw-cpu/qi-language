@@ -207,6 +207,40 @@ pub fun plan_scene(snap: SceneSnapshot) -> ScenePlan {
     }
 }
 
+/// Strongly-typed generic wrapper (`Option<String>` + `Map<String, Float>` -> `Result<ScenePlan, String>`).
+/// Exercises full `QI_BIN_ABI_V1` generics in `qi bindgen --lang rust-bridge` with ZERO JSON strings!
+pub fun plan_scene_checked(
+    snap: SceneSnapshot,
+    preset_override: Option<String>,
+    param_overrides: Map<String, Float>
+) -> Result<ScenePlan, String> {
+    let base = plan_scene(snap)
+    if !base.accepted {
+        return Result::Err(base.summary)
+    }
+    let summary = base.summary
+    match preset_override {
+        Option::Some(tag) => {
+            if string_length(tag) > 0 {
+                summary = summary + " [preset=" + tag + "]"
+            }
+        }
+        Option::None => {}
+    }
+    let custom_intensity = map_get(param_overrides, "intensity", -1.0)
+    if custom_intensity >= 0.0 && list_length(base.steps) > 0 {
+        let first = base.steps[0]
+        let clamped = custom_intensity
+        if clamped > 2.0 {
+            clamped = 2.0
+        }
+        let updated = WorkflowStep(intensity: clamped, ..first)
+        let new_steps = list_set(base.steps, 0, updated)
+        return Result::Ok(ScenePlan(summary: summary, steps: new_steps, ..base))
+    }
+    return Result::Ok(ScenePlan(summary: summary, ..base))
+}
+
 /// Nanosecond fixed-layout POD hot path coexisting in the same module (`QI_JIN_POD_ABI_V1`).
 @layout(c, size = 32)
 struct BrushStrokePod {

@@ -239,6 +239,7 @@ impl Analyzer<'_, '_> {
             Type::Float => "Float".to_owned(),
             Type::Bool => "Bool".to_owned(),
             Type::String => "String".to_owned(),
+            Type::BytesView => "BytesView".to_owned(),
             Type::Unit => "Unit".to_owned(),
             Type::OptionInt => "OptionInt".to_owned(),
             Type::ResultInt => "ResultInt".to_owned(),

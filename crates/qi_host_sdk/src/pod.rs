@@ -93,16 +93,32 @@ pub enum PodError {
         offset: usize,
         byte: u8,
     },
+    ViewCountMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    InvalidView {
+        index: usize,
+        reason: &'static str,
+    },
+    ViewLengthExceeded {
+        index: usize,
+        len: usize,
+        max_bytes: usize,
+    },
     Value(ValueError),
 }
 
 impl PodError {
     pub fn abi_status(&self) -> i32 {
         match self {
-            PodError::NotPod(_) | PodError::SizeMismatch { .. } => QI_POD_ERR_LAYOUT_MISMATCH,
-            PodError::NonFiniteFloat { .. } | PodError::InvalidBool { .. } => {
-                QI_POD_ERR_INVALID_VALUE
-            }
+            PodError::NotPod(_)
+            | PodError::SizeMismatch { .. }
+            | PodError::ViewCountMismatch { .. } => QI_POD_ERR_LAYOUT_MISMATCH,
+            PodError::NonFiniteFloat { .. }
+            | PodError::InvalidBool { .. }
+            | PodError::InvalidView { .. } => QI_POD_ERR_INVALID_VALUE,
+            PodError::ViewLengthExceeded { .. } => QI_POD_ERR_LIMIT_EXCEEDED,
             PodError::Value(ValueError::Cancelled) => QI_POD_ERR_CANCELLED,
             PodError::Value(
                 ValueError::DeadlineExceeded
@@ -132,6 +148,22 @@ impl fmt::Display for PodError {
             }
             PodError::InvalidBool { offset, byte } => {
                 write!(f, "invalid Bool byte 0x{byte:02x} in POD buffer at byte offset {offset} (expected 0 or 1)")
+            }
+            PodError::ViewCountMismatch { expected, actual } => {
+                write!(f, "BytesView argument count mismatch: expected {expected}, got {actual}")
+            }
+            PodError::InvalidView { index, reason } => {
+                write!(f, "invalid BytesView at index {index}: {reason}")
+            }
+            PodError::ViewLengthExceeded {
+                index,
+                len,
+                max_bytes,
+            } => {
+                write!(
+                    f,
+                    "BytesView at index {index} length {len} exceeds max_view_bytes limit {max_bytes}"
+                )
             }
             PodError::Value(err) => write!(f, "{err}"),
         }
@@ -267,6 +299,137 @@ pub fn layout_for_function(
         ret,
         out_bytes,
     })
+}
+
+/// One parameter slot in a mixed Read-Only `BytesView`/`String` + POD function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewPodParam {
+    Pod { offset: usize, layout: PodLayout },
+    View { index: usize, is_raw_bytes: bool },
+}
+
+/// Complete binary C-ABI layout for a read-only View + POD Qi function.
+/// Return value is strictly pure POD/scalar (non-escaping!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewPodFunctionLayout {
+    pub params: Vec<ViewPodParam>,
+    pub pod_in_bytes: usize,
+    pub view_count: usize,
+    pub ret: PodLayout,
+    pub out_bytes: usize,
+}
+
+/// Computes the binary layout of a function accepting any mix of POD structs/scalars
+/// and read-only `String`/`BytesView` parameters, returning a non-escaping POD/scalar.
+pub fn function_view_pod_layout(
+    schema: Option<&Schema>,
+    param_types: &[Type],
+    return_type: &Type,
+) -> Result<ViewPodFunctionLayout, PodError> {
+    let mut params = Vec::with_capacity(param_types.len());
+    let mut pod_off = 0usize;
+    let mut max_align = 1usize;
+    let mut view_idx = 0usize;
+    for ty in param_types {
+        if matches!(ty, Type::String | Type::BytesView) {
+            params.push(ViewPodParam::View {
+                index: view_idx,
+                is_raw_bytes: matches!(ty, Type::BytesView),
+            });
+            view_idx += 1;
+            continue;
+        }
+        let layout = layout_for_type(schema, ty, 0)?;
+        let align = layout.align();
+        let size = layout.size();
+        pod_off = align_up(pod_off, align)?;
+        params.push(ViewPodParam::Pod {
+            offset: pod_off,
+            layout,
+        });
+        pod_off = pod_off
+            .checked_add(size)
+            .ok_or_else(|| PodError::NotPod("parameter block size overflow".to_owned()))?;
+        max_align = max_align.max(align);
+    }
+    let pod_in_bytes = if pod_off == 0 {
+        0
+    } else {
+        align_up(pod_off, max_align)?
+    };
+    let ret = layout_for_type(schema, return_type, 0)?;
+    let out_bytes = ret.size();
+    Ok(ViewPodFunctionLayout {
+        params,
+        pod_in_bytes,
+        view_count: view_idx,
+        ret,
+        out_bytes,
+    })
+}
+
+/// Encodes mixed POD bytes + read-only byte slices into `CheckedValue`s for the
+/// zero-`unsafe` `lyi_vm` fallback path (100% parity with W^X JIT).
+pub fn encode_view_pod_args(
+    ctx: &mut ValueContext,
+    layout: &ViewPodFunctionLayout,
+    pod_in_bytes: &[u8],
+    views: &[&[u8]],
+    max_view_bytes: usize,
+) -> Result<Vec<CheckedValue>, PodError> {
+    if pod_in_bytes.len() != layout.pod_in_bytes {
+        return Err(PodError::SizeMismatch {
+            direction: "input",
+            expected: layout.pod_in_bytes,
+            actual: pod_in_bytes.len(),
+        });
+    }
+    if views.len() != layout.view_count {
+        return Err(PodError::ViewCountMismatch {
+            expected: layout.view_count,
+            actual: views.len(),
+        });
+    }
+    let limit = if max_view_bytes == 0 {
+        qi_jit::DEFAULT_MAX_VIEW_BYTES
+    } else {
+        max_view_bytes
+    };
+    for (idx, v) in views.iter().enumerate() {
+        if v.len() > limit {
+            return Err(PodError::ViewLengthExceeded {
+                index: idx,
+                len: v.len(),
+                max_bytes: limit,
+            });
+        }
+    }
+    let mut out = Vec::with_capacity(layout.params.len());
+    for param in &layout.params {
+        match param {
+            ViewPodParam::Pod {
+                offset,
+                layout: pl,
+            } => out.push(encode_pod_value(ctx, pl, pod_in_bytes, *offset)?),
+            ViewPodParam::View {
+                index,
+                is_raw_bytes,
+            } => {
+                if *is_raw_bytes {
+                    out.push(ctx.bytes_view(views[*index])?);
+                } else {
+                    let text = std::str::from_utf8(views[*index]).map_err(|_| {
+                        PodError::InvalidView {
+                            index: *index,
+                            reason: "String view is not valid UTF-8 for VM fallback",
+                        }
+                    })?;
+                    out.push(ctx.string(text)?);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Decodes raw C99 little-endian POD argument bytes directly into `CheckedValue`s.
@@ -553,7 +716,105 @@ const _: () = {
     assert!(std::mem::align_of::<BallF64>() == 8);
     assert!(std::mem::offset_of!(BallF64, mid) == 0);
     assert!(std::mem::offset_of!(BallF64, rad) == 8);
+
+    assert!(std::mem::size_of::<MachineProfileFrame128>() == 128);
+    assert!(std::mem::align_of::<MachineProfileFrame128>() == 8);
+    assert!(std::mem::offset_of!(MachineProfileFrame128, magic_ver) == 0);
+    assert!(std::mem::offset_of!(MachineProfileFrame128, logical_cores) == 8);
+    assert!(std::mem::offset_of!(MachineProfileFrame128, physical_cores) == 16);
+    assert!(std::mem::offset_of!(MachineProfileFrame128, cuda_devices) == 56);
+    assert!(std::mem::offset_of!(MachineProfileFrame128, cuda_vram_mb) == 64);
+    assert!(std::mem::offset_of!(MachineProfileFrame128, cold_free_gb) == 120);
 };
+
+pub const MP10_MAGIC: u32 = 0x3031_504D; // "MP10" LE
+pub const MP10_VERSION: u16 = 1;
+pub const MP10_BUS_UNKNOWN: i64 = 0;
+pub const MP10_BUS_USB: i64 = 7;
+pub const MP10_BUS_RAID: i64 = 8;
+pub const MP10_BUS_SAS: i64 = 10;
+pub const MP10_BUS_SATA: i64 = 11;
+pub const MP10_BUS_VIRTUAL: i64 = 14;
+pub const MP10_BUS_NVME: i64 = 17;
+
+/// Canonical 128-byte hardware profile matching Jin `stdlib/machine_auto_profile.lyi`
+/// (`MachineProfilePod128`) and Qi `qi_std.jin_abi.MachineProfileFrame`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MachineProfileFrame128 {
+    pub magic_ver: i64,
+    pub logical_cores: i64,
+    pub physical_cores: i64,
+    pub l3_groups: i64,
+    pub l3_size_bytes: i64,
+    pub ram_total_mb: i64,
+    pub ram_avail_mb: i64,
+    pub cuda_devices: i64,
+    pub cuda_vram_mb: i64,
+    pub has_vulkan: i64,
+    pub volume_count: i64,
+    pub hot_vol_idx: i64,
+    pub hot_vol_bus: i64,
+    pub hot_free_gb: i64,
+    pub cold_vol_idx: i64,
+    pub cold_free_gb: i64,
+}
+
+impl MachineProfileFrame128 {
+    #[inline]
+    pub const fn pack_magic_ver(version: u16) -> i64 {
+        ((MP10_MAGIC as u64) | ((version as u64) << 32)) as i64
+    }
+
+    pub fn to_pod_bytes(&self) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        put_i64_le(&mut out, 0, self.magic_ver);
+        put_i64_le(&mut out, 8, self.logical_cores);
+        put_i64_le(&mut out, 16, self.physical_cores);
+        put_i64_le(&mut out, 24, self.l3_groups);
+        put_i64_le(&mut out, 32, self.l3_size_bytes);
+        put_i64_le(&mut out, 40, self.ram_total_mb);
+        put_i64_le(&mut out, 48, self.ram_avail_mb);
+        put_i64_le(&mut out, 56, self.cuda_devices);
+        put_i64_le(&mut out, 64, self.cuda_vram_mb);
+        put_i64_le(&mut out, 72, self.has_vulkan);
+        put_i64_le(&mut out, 80, self.volume_count);
+        put_i64_le(&mut out, 88, self.hot_vol_idx);
+        put_i64_le(&mut out, 96, self.hot_vol_bus);
+        put_i64_le(&mut out, 104, self.hot_free_gb);
+        put_i64_le(&mut out, 112, self.cold_vol_idx);
+        put_i64_le(&mut out, 120, self.cold_free_gb);
+        out
+    }
+
+    pub fn from_pod_bytes(buf: &[u8]) -> Result<Self, PodError> {
+        if buf.len() != 128 {
+            return Err(PodError::SizeMismatch {
+                direction: "input",
+                expected: 128,
+                actual: buf.len(),
+            });
+        }
+        Ok(Self {
+            magic_ver: get_i64_le(buf, 0),
+            logical_cores: get_i64_le(buf, 8),
+            physical_cores: get_i64_le(buf, 16),
+            l3_groups: get_i64_le(buf, 24),
+            l3_size_bytes: get_i64_le(buf, 32),
+            ram_total_mb: get_i64_le(buf, 40),
+            ram_avail_mb: get_i64_le(buf, 48),
+            cuda_devices: get_i64_le(buf, 56),
+            cuda_vram_mb: get_i64_le(buf, 64),
+            has_vulkan: get_i64_le(buf, 72),
+            volume_count: get_i64_le(buf, 80),
+            hot_vol_idx: get_i64_le(buf, 88),
+            hot_vol_bus: get_i64_le(buf, 96),
+            hot_free_gb: get_i64_le(buf, 104),
+            cold_vol_idx: get_i64_le(buf, 112),
+            cold_free_gb: get_i64_le(buf, 120),
+        })
+    }
+}
 
 #[inline]
 fn put_f64_le(buf: &mut [u8], off: usize, v: f64) -> Result<(), PodError> {

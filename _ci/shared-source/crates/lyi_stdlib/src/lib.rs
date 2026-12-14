@@ -17,8 +17,8 @@ mod fast_pattern;
 mod fast_text_codec;
 mod float;
 pub use aho_corasick::{
-    AcMatch, ByteClassAhoCorasick, MAX_AC_PATTERNS, MAX_AC_STATES, MAX_AC_TABLE_CELLS,
-    MAX_AC_TOTAL_BYTES,
+    AcMatch, ByteClassAhoCorasick, CompactAcDfa, MAX_AC_PATTERNS, MAX_AC_STATES,
+    MAX_AC_TABLE_CELLS, MAX_AC_TOTAL_BYTES,
 };
 pub use crypto::{
     constant_time_eq_checked, crypto_constant_time_eq, crypto_hmac_sha256, crypto_sha256,

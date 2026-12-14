@@ -689,6 +689,114 @@ impl ByteClassAhoCorasick {
         self.matched_pattern_ids_checked::<(), _>(text, usize::MAX, 0, |_| Ok(()))
             .unwrap_or_default()
     }
+
+    /// Exports a compact, L1-cache-friendly flat Byte-Class DFA with bit-15 (`0x8000`)
+    /// inline accept flags and power-of-2 row stride (`1 << stride_shift`) for
+    /// zero-allocation W^X JIT `.rodata` embedding.
+    ///
+    /// Returns `None` if `num_states > 32_767` (bit 15 reserved for accept) or
+    /// the flattened table exceeds `max_table_bytes`.
+    pub fn export_compact_dfa(&self, max_table_bytes: usize) -> Option<CompactAcDfa> {
+        if self.num_states == 0 || self.num_states > 32_767 || self.stride == 0 || self.stride > 256
+        {
+            return None;
+        }
+        let stride_pow2 = self.stride.next_power_of_two();
+        let stride_shift = stride_pow2.trailing_zeros() as u8;
+        let total_cells = self.num_states.checked_mul(stride_pow2)?;
+        let total_bytes = 256usize
+            .checked_add(512)?
+            .checked_add(total_cells.checked_mul(2)?)?;
+        if total_bytes > max_table_bytes {
+            return None;
+        }
+        let mut root_next = [0u16; 256];
+        for b in 0..256usize {
+            let nxt = self.root_next[b];
+            let acc = if self.output_span[nxt as usize].1 > 0 {
+                0x8000u16
+            } else {
+                0u16
+            };
+            root_next[b] = nxt | acc;
+        }
+        let mut trans = vec![0u16; total_cells];
+        for s in 0..self.num_states {
+            let src_row = s * self.stride;
+            let dst_row = s * stride_pow2;
+            for c in 0..self.stride {
+                let nxt = self.trans[src_row + c];
+                let acc = if self.output_span[nxt as usize].1 > 0 {
+                    0x8000u16
+                } else {
+                    0u16
+                };
+                trans[dst_row + c] = nxt | acc;
+            }
+        }
+        Some(CompactAcDfa {
+            byte_classes: self.byte_classes,
+            root_next,
+            stride_shift,
+            num_states: self.num_states as u16,
+            trans,
+        })
+    }
+}
+
+/// Compact read-only Byte-Class Compressed DFA layout with bit-15 (`0x8000`)
+/// inline accept bits and power-of-2 row stride (`1 << stride_shift`).
+///
+/// Binary `.rodata` layout produced by [`CompactAcDfa::to_rodata_bytes`]:
+/// - `[0..256]`: `byte_classes: [u8; 256]`
+/// - `[256..768]`: `root_next: [u16; 256]` (little-endian, bit 15 = accept)
+/// - `[768..]`: `trans: [u16; num_states << stride_shift]` (little-endian, bit 15 = accept)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactAcDfa {
+    pub byte_classes: [u8; 256],
+    pub root_next: [u16; 256],
+    pub stride_shift: u8,
+    pub num_states: u16,
+    pub trans: Vec<u16>,
+}
+
+impl CompactAcDfa {
+    pub const OFFSET_BYTE_CLASSES: usize = 0;
+    pub const OFFSET_ROOT_NEXT: usize = 256;
+    pub const OFFSET_TRANS: usize = 768;
+
+    /// Serializes into a flat little-endian read-only `.rodata` byte blob.
+    pub fn to_rodata_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(768 + self.trans.len() * 2);
+        out.extend_from_slice(&self.byte_classes);
+        for &w in &self.root_next {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &w in &self.trans {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    /// Reference pure-Rust `#![forbid(unsafe_code)]` scan over arbitrary bytes
+    /// (exact semantic oracle for W^X JIT x86-64 / AArch64 differential tests).
+    pub fn matches_any_bytes(&self, bytes: &[u8]) -> bool {
+        let mut state = 0usize;
+        let shift = self.stride_shift as usize;
+        for &b in bytes {
+            let entry = if state == 0 {
+                self.root_next[b as usize]
+            } else {
+                let cls = self.byte_classes[b as usize] as usize;
+                self.trans[(state << shift) + cls]
+            };
+            if (entry & 0x8000) != 0 {
+                return true;
+            }
+            state = entry as usize;
+        }
+        false
+    }
 }
 
 #[cfg(test)]

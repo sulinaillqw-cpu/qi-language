@@ -78,6 +78,10 @@ fn frozen_v15_fast_text_codec_is_consumed() {
 fn frozen_v16_pattern_json_net_text_is_consumed() {
     fixture(16)
 }
+#[test]
+fn frozen_v17_bytes_view_rodata_ac_is_consumed() {
+    fixture(17)
+}
 
 #[test]
 fn existing_six_v10_goldens_keep_their_exact_results() {
@@ -127,7 +131,7 @@ fn unknown_versions_and_truncation_fail_without_running() {
             Err(e) => panic!("{e}"),
         }
     };
-    for version in [0u16, 9, 17, u16::MAX] {
+    for version in [0u16, 9, 18, u16::MAX] {
         let mut bytes = original.clone();
         bytes[6..8].copy_from_slice(&version.to_le_bytes());
         let file = directory.join(format!("unsupported-{version}.lybc"));
@@ -185,4 +189,97 @@ fn standard_library_and_registered_consumer_keep_working() {
         .unwrap();
     assert!(result.status.success(), "{:?}", result);
     assert_eq!(vm_stdout(result.stdout), "Qi / 中文\ncount=3\ntotal=16\n");
+}
+
+#[test]
+fn v17_bytes_view_rodata_ac_builds_and_runs_and_v16_flag_preserves_v16() {
+    let parent = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let directory = loop {
+        let directory = parent.join(format!(
+            "qi-compat-v17-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&directory) {
+            Ok(()) => break directory,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("{e}"),
+        }
+    };
+
+    let src_v17 = directory.join("v17_ac.qi");
+    fs::write(
+        &src_v17,
+        r#"
+pub fun scan_view(v: BytesView) -> Bool {
+    if v.is_empty() {
+        return false
+    }
+    return v.contains("DROP TABLE") || v.contains("UNION SELECT") || v.contains("eval(") || v.contains("rm -rf")
+}
+fun main() {
+    let s = "hello DROP TABLE world"
+    let hit = s.contains("DROP TABLE") || s.contains("UNION SELECT") || s.contains("eval(") || s.contains("rm -rf")
+    if hit {
+        print("v17-ac-hit")
+    } else {
+        print("v17-ac-miss")
+    }
+}
+"#,
+    )
+    .unwrap();
+    let out_v17 = directory.join("v17_ac.lybc");
+    let build_v17 = Command::new(env!("CARGO_BIN_EXE_qi"))
+        .args(["build", src_v17.to_str().unwrap(), "--out", out_v17.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(build_v17.status.success(), "{:?}", build_v17);
+    let bytes_v17 = fs::read(&out_v17).unwrap();
+    assert_eq!(u16::from_le_bytes([bytes_v17[6], bytes_v17[7]]), 17);
+    assert_eq!(u32::from_le_bytes(bytes_v17[28..32].try_into().unwrap()), 5);
+
+    let run_v17 = Command::new(env!("CARGO_BIN_EXE_qi"))
+        .args(["run-artifact", out_v17.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(run_v17.status.success(), "{:?}", run_v17);
+    assert_eq!(vm_stdout(run_v17.stdout), "v17-ac-hit");
+
+    // Verify `--artifact-version 16` emits a v16 artifact for non-v17 programs
+    let src_v16 = directory.join("v16_pod.qi");
+    fs::write(
+        &src_v16,
+        "pub fun add(a: Int, b: Int) -> Int { return a + b }\nfun main() { print(\"v16-ok\") }\n",
+    )
+    .unwrap();
+    let out_v16 = directory.join("v16_pod.lybc");
+    let build_v16 = Command::new(env!("CARGO_BIN_EXE_qi"))
+        .args([
+            "build",
+            src_v16.to_str().unwrap(),
+            "--artifact-version",
+            "16",
+            "--out",
+            out_v16.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(build_v16.status.success(), "{:?}", build_v16);
+    let bytes_v16 = fs::read(&out_v16).unwrap();
+    assert_eq!(u16::from_le_bytes([bytes_v16[6], bytes_v16[7]]), 16);
+    assert_eq!(u32::from_le_bytes(bytes_v16[28..32].try_into().unwrap()), 4);
+
+    let run_v16 = Command::new(env!("CARGO_BIN_EXE_qi"))
+        .args(["run-artifact", out_v16.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(run_v16.status.success(), "{:?}", run_v16);
+    assert_eq!(vm_stdout(run_v16.stdout), "v16-ok");
+
+    fs::remove_dir_all(&directory).unwrap();
 }

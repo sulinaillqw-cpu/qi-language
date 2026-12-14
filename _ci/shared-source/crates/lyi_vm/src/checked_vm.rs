@@ -1037,7 +1037,8 @@ impl Engine<'_, '_, '_, '_, '_> {
             | CheckedValueKind::Enum
             | CheckedValueKind::OptionInt
             | CheckedValueKind::ResultInt
-            | CheckedValueKind::List => Err(invalid(Some(span))),
+            | CheckedValueKind::List
+            | CheckedValueKind::BytesView => Err(invalid(Some(span))),
         }
     }
 
@@ -3678,6 +3679,77 @@ impl Engine<'_, '_, '_, '_, '_> {
                     };
                     self.new_string(&result, span)?;
                 }
+                Instruction::ViewLen { .. } => {
+                    let view_val = self.pop(span)?;
+                    let len = self
+                        .values
+                        .as_view_bytes(&view_val)
+                        .map_err(|error| CheckedFailure::value(error, Some(span)))?
+                        .len();
+                    let len_i64 = i64::try_from(len).map_err(|_| overflow(Some(span)))?;
+                    self.produce(span, |values| values.integer(len_i64))?;
+                }
+                Instruction::LoadViewU8 { .. } => {
+                    let idx = self.integer(span)?;
+                    let view_val = self.pop(span)?;
+                    let byte = {
+                        let bytes = self
+                            .values
+                            .as_view_bytes(&view_val)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        if idx < 0 || (idx as usize) >= bytes.len() {
+                            return Err(CheckedFailure::runtime(
+                                RuntimeError::ViewIndexOutOfBounds {
+                                    index: idx,
+                                    length: bytes.len() as i64,
+                                    span,
+                                },
+                            ));
+                        }
+                        bytes[idx as usize] as i64
+                    };
+                    self.produce(span, |values| values.integer(byte))?;
+                }
+                Instruction::LoadRodataU32 { table_id, .. } => {
+                    let idx = self.integer(span)?;
+                    let table = self
+                        .program
+                        .rodata_tables()
+                        .get(*table_id as usize)
+                        .ok_or_else(|| invalid(Some(span)))?;
+                    let word = if idx < 0 {
+                        None
+                    } else {
+                        table.read_u32(idx as usize)
+                    };
+                    let Some(word) = word else {
+                        return Err(CheckedFailure::runtime(
+                            RuntimeError::RodataIndexOutOfBounds {
+                                table_id: *table_id,
+                                index: idx,
+                                length: table.u32_len() as i64,
+                                span,
+                            },
+                        ));
+                    };
+                    self.produce(span, |values| values.integer(word as i64))?;
+                }
+                Instruction::ScanRodataAc { table_id, .. } => {
+                    let view_val = self.pop(span)?;
+                    let table = self
+                        .program
+                        .rodata_tables()
+                        .get(*table_id as usize)
+                        .ok_or_else(|| invalid(Some(span)))?;
+                    let hit = {
+                        let bytes = self
+                            .values
+                            .as_view_bytes(&view_val)
+                            .map_err(|error| CheckedFailure::value(error, Some(span)))?;
+                        scan_rodata_ac_checked(table, bytes, &mut self.control, span)?
+                    };
+                    self.produce(span, |values| values.boolean(hit))?;
+                }
                 Instruction::IntLess { .. } => self.compare(span, |left, right| left < right)?,
                 Instruction::IntLessOrEqual { .. } => {
                     self.compare(span, |left, right| left <= right)?
@@ -3949,4 +4021,104 @@ fn decimal<'a>(value: i64, buffer: &'a mut [u8; 20]) -> Option<&'a str> {
         buffer[index] = b'-';
     }
     std::str::from_utf8(&buffer[index..]).ok()
+}
+
+/// Shared v17 zero-`unsafe`, zero-allocation 4x-unrolled Byte-Class AC DFA scanner
+/// over a statically verified `.rodata_tbl` `AcDfaV1` table.
+fn scan_rodata_ac_checked(
+    table: &lyi_hir::RodataTable,
+    haystack: &[u8],
+    control: &mut CheckedControl<'_>,
+    span: Span,
+) -> Result<bool, CheckedFailure> {
+    let Some((_num_states, stride_shift, root_accept)) = table.ac_dfa_header() else {
+        return Err(invalid(Some(span)));
+    };
+    if root_accept {
+        control.charge_work(1, Some(span))?;
+        return Ok(true);
+    }
+    let Some(body) = table.ac_dfa_body() else {
+        return Err(invalid(Some(span)));
+    };
+    let byte_classes = &body[0..256];
+    let root_next_bytes = &body[256..768];
+    let trans_bytes = &body[768..];
+    let mut state: usize = 0;
+    let mut i: usize = 0;
+    let n = haystack.len();
+    control.charge_work(1, Some(span))?;
+    while i < n {
+        let chunk_end = (i + 256).min(n);
+        let chunk_len = chunk_end - i;
+        control.charge_work(((chunk_len as u64) + 63) / 64, Some(span))?;
+        control.checkpoint(Some(span))?;
+        while i < chunk_end {
+            if state == 0 {
+                while i + 4 <= chunk_end {
+                    let b0 = (haystack[i] as usize) * 2;
+                    let r0 = u16::from_le_bytes([root_next_bytes[b0], root_next_bytes[b0 + 1]]);
+                    if r0 != 0 {
+                        if (r0 & 0x8000) != 0 {
+                            return Ok(true);
+                        }
+                        state = r0 as usize;
+                        i += 1;
+                        break;
+                    }
+                    let b1 = (haystack[i + 1] as usize) * 2;
+                    let r1 = u16::from_le_bytes([root_next_bytes[b1], root_next_bytes[b1 + 1]]);
+                    if r1 != 0 {
+                        if (r1 & 0x8000) != 0 {
+                            return Ok(true);
+                        }
+                        state = r1 as usize;
+                        i += 2;
+                        break;
+                    }
+                    let b2 = (haystack[i + 2] as usize) * 2;
+                    let r2 = u16::from_le_bytes([root_next_bytes[b2], root_next_bytes[b2 + 1]]);
+                    if r2 != 0 {
+                        if (r2 & 0x8000) != 0 {
+                            return Ok(true);
+                        }
+                        state = r2 as usize;
+                        i += 3;
+                        break;
+                    }
+                    let b3 = (haystack[i + 3] as usize) * 2;
+                    let r3 = u16::from_le_bytes([root_next_bytes[b3], root_next_bytes[b3 + 1]]);
+                    if r3 != 0 {
+                        if (r3 & 0x8000) != 0 {
+                            return Ok(true);
+                        }
+                        state = r3 as usize;
+                        i += 4;
+                        break;
+                    }
+                    i += 4;
+                }
+                if state != 0 || i >= chunk_end {
+                    continue;
+                }
+                let b = (haystack[i] as usize) * 2;
+                let r = u16::from_le_bytes([root_next_bytes[b], root_next_bytes[b + 1]]);
+                i += 1;
+                if (r & 0x8000) != 0 {
+                    return Ok(true);
+                }
+                state = r as usize;
+            } else {
+                let cls = byte_classes[haystack[i] as usize] as usize;
+                let off = ((state << stride_shift) + cls) * 2;
+                let next = u16::from_le_bytes([trans_bytes[off], trans_bytes[off + 1]]);
+                i += 1;
+                if (next & 0x8000) != 0 {
+                    return Ok(true);
+                }
+                state = next as usize;
+            }
+        }
+    }
+    Ok(false)
 }

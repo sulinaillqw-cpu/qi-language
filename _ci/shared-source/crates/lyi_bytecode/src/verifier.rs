@@ -96,6 +96,7 @@ pub enum PreparationErrorKind {
     UninitializedLocal,
     InvalidReturn,
     InvalidTryReturn,
+    InvalidRodataTable,
     Fallthrough,
     UnreachableInstruction,
     LimitExceeded { kind: PreparationLimitKind },
@@ -587,7 +588,8 @@ fn check_type(
         | Type::Int
         | Type::Float
         | Type::OptionInt
-        | Type::ResultInt => Ok(()),
+        | Type::ResultInt
+        | Type::BytesView => Ok(()),
     }
 }
 
@@ -639,6 +641,16 @@ fn check_metadata(
             return Err(global.error(PreparationErrorKind::InvalidSystemPrelude));
         }
     }
+    let mut total_rodata_bytes = 0usize;
+    for table in program.rodata_tables() {
+        budget.charge(1 + (table.data.len() as u64) / 64, global)?;
+        total_rodata_bytes = add(total_rodata_bytes, table.data.len(), global)?;
+        budget.workspace::<u8>(table.data.len(), global)?;
+        table
+            .validate()
+            .map_err(|_| global.error(PreparationErrorKind::InvalidRodataTable))?;
+    }
+    let _ = total_rodata_bytes;
     let mut instructions = 0;
     let mut type_slots = 0;
     let mut text_bytes = 0;
@@ -672,6 +684,9 @@ fn check_metadata(
             PreparationLimitKind::TypeSlots,
             at,
         )?;
+        if signature.return_type == Type::BytesView {
+            return Err(at.error(PreparationErrorKind::InvalidReturn));
+        }
         check_type(program, &signature.return_type, true, budget, at)?;
         for ty in signature
             .parameter_types
@@ -741,6 +756,12 @@ fn check_metadata(
                     {
                         return Err(at.error(PreparationErrorKind::InvalidCallArity));
                     }
+                    if target_signature.parameter_types[..*capture_count]
+                        .iter()
+                        .any(|ty| *ty == Type::BytesView)
+                    {
+                        return Err(at.error(PreparationErrorKind::OperandTypeMismatch));
+                    }
                     for (parameter, actual) in parameters
                         .iter()
                         .zip(&target_signature.parameter_types[*capture_count..])
@@ -769,6 +790,19 @@ fn check_metadata(
                         return Err(at.error(PreparationErrorKind::InvalidCallArity));
                     }
                     aggregate_type_slots(&mut type_slots, 1 + parameters.len(), budget, at)?;
+                }
+                Instruction::LoadRodataU32 { table_id, .. } => {
+                    if (*table_id as usize) >= program.rodata_tables().len() {
+                        return Err(at.error(PreparationErrorKind::InvalidRodataTable));
+                    }
+                }
+                Instruction::ScanRodataAc { table_id, .. } => {
+                    let Some(table) = program.rodata_tables().get(*table_id as usize) else {
+                        return Err(at.error(PreparationErrorKind::InvalidRodataTable));
+                    };
+                    if table.kind != lyi_hir::RodataTableKind::AcDfaV1 {
+                        return Err(at.error(PreparationErrorKind::InvalidRodataTable));
+                    }
                 }
                 Instruction::SystemCall {
                     operation,
@@ -936,7 +970,9 @@ fn check_metadata(
                 | Instruction::Assert { .. }
                 | Instruction::Pop { .. }
                 | Instruction::Return { .. }
-                | Instruction::ReturnValue { .. } => {}
+                | Instruction::ReturnValue { .. }
+                | Instruction::LoadViewU8 { .. }
+                | Instruction::ViewLen { .. } => {}
             }
         }
     }
@@ -1213,6 +1249,19 @@ fn expect(
     let actual = pop(state, budget, at)?;
     budget.charge(1, at)?;
     if &actual.ty != ty {
+        return Err(at.error(PreparationErrorKind::OperandTypeMismatch));
+    }
+    Ok(())
+}
+
+fn expect_view_or_string(
+    state: &mut State,
+    budget: &mut Budget<'_>,
+    at: Location,
+) -> Result<(), PreparationError> {
+    let actual = pop(state, budget, at)?;
+    budget.charge(1, at)?;
+    if !matches!(actual.ty, Type::BytesView | Type::String) {
         return Err(at.error(PreparationErrorKind::OperandTypeMismatch));
     }
     Ok(())
@@ -1688,6 +1737,32 @@ fn transfer(
             expect(state, &Type::Int, budget, at)?;
             expect(state, &Type::String, budget, at)?;
             push(state, Type::String, budget, at)?;
+        }
+        Instruction::ViewLen { .. } => {
+            expect_view_or_string(state, budget, at)?;
+            push(state, Type::Int, budget, at)?;
+        }
+        Instruction::LoadViewU8 { .. } => {
+            expect(state, &Type::Int, budget, at)?;
+            expect_view_or_string(state, budget, at)?;
+            push(state, Type::Int, budget, at)?;
+        }
+        Instruction::LoadRodataU32 { table_id, .. } => {
+            if (*table_id as usize) >= program.rodata_tables().len() {
+                return Err(at.error(PreparationErrorKind::InvalidRodataTable));
+            }
+            expect(state, &Type::Int, budget, at)?;
+            push(state, Type::Int, budget, at)?;
+        }
+        Instruction::ScanRodataAc { table_id, .. } => {
+            let Some(table) = program.rodata_tables().get(*table_id as usize) else {
+                return Err(at.error(PreparationErrorKind::InvalidRodataTable));
+            };
+            if table.kind != lyi_hir::RodataTableKind::AcDfaV1 {
+                return Err(at.error(PreparationErrorKind::InvalidRodataTable));
+            }
+            expect_view_or_string(state, budget, at)?;
+            push(state, Type::Bool, budget, at)?;
         }
         Instruction::IntLess { .. }
         | Instruction::IntLessOrEqual { .. }

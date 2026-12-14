@@ -314,6 +314,14 @@ pub fn pack_qicart_v2_from_artifact(
     tags.sort();
     tags.dedup();
 
+    let detected_format_version = if artifact_bytes.len() >= 8
+        && &artifact_bytes[..6] == lyi_build::ARTIFACT_MAGIC
+    {
+        u16::from_le_bytes([artifact_bytes[6], artifact_bytes[7]]) as u32
+    } else {
+        lyi_build::LATEST_ARTIFACT_FORMAT_VERSION as u32
+    };
+
     let manifest = QicartManifest {
         id: meta.id.trim().to_owned(),
         name: meta.name.trim().to_owned(),
@@ -328,7 +336,7 @@ pub fn pack_qicart_v2_from_artifact(
         max_instructions: meta.max_instructions,
         timeout_ms: meta.timeout_ms,
         abi: meta.abi.trim().to_owned(),
-        artifact_format_version: lyi_build::LATEST_ARTIFACT_FORMAT_VERSION as u32,
+        artifact_format_version: detected_format_version,
         artifact_sha256: hex_encode(&sha_raw),
         artifact_bytes_len: artifact_bytes.len(),
     };
