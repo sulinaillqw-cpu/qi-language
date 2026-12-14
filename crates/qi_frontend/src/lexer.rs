@@ -626,9 +626,9 @@ pub(crate) fn lex_observed(
                     index = next_index;
                     tokens.push(token);
                 } else {
-                    while index < bytes.len() && is_ident_continue(bytes[index]) {
+                    while let Some(width) = ident_continue_width(text, index) {
                         observe_scan(observe, source_id, index, 1)?;
-                        index += 1;
+                        index += width;
                     }
                     let word = &text[start..index];
                     let kind = keyword_or_ident(word);
@@ -831,10 +831,14 @@ pub(crate) fn lex_observed(
                     span: Span::new(source_id, start as u32, index as u32),
                 });
             }
-            _ if is_ident_start(byte) => {
-                while index < bytes.len() && is_ident_continue(bytes[index]) {
-                    observe_scan(observe, source_id, index, 1)?;
-                    index += 1;
+            _ if is_ident_start_at(text, index) => {
+                while index < bytes.len() {
+                    if let Some(width) = ident_continue_width(text, index) {
+                        observe_scan(observe, source_id, index, 1)?;
+                        index += width;
+                    } else {
+                        break;
+                    }
                 }
                 let word = &text[start..index];
                 if word.starts_with("_qi_generic_type_") {
@@ -1304,38 +1308,75 @@ fn observe_scan(
     Ok(())
 }
 
-fn is_ident_start(byte: u8) -> bool {
-    byte == b'_' || byte.is_ascii_alphabetic()
+fn is_cjk_ident_char(ch: char) -> bool {
+    let cp = ch as u32;
+    cp == 0x3007
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0x4E00..=0x9FFF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0x20000..=0x2EE5F).contains(&cp)
 }
 
-fn is_ident_continue(byte: u8) -> bool {
-    byte == b'_' || byte.is_ascii_alphanumeric()
+fn is_ident_start_at(text: &str, index: usize) -> bool {
+    let bytes = text.as_bytes();
+    if index >= bytes.len() {
+        return false;
+    }
+    let byte = bytes[index];
+    if byte < 0x80 {
+        return byte == b'_' || byte.is_ascii_alphabetic();
+    }
+    text[index..]
+        .chars()
+        .next()
+        .is_some_and(is_cjk_ident_char)
 }
 
-/// Splits reserved words from plain identifiers. Reserved loop keywords get a
-/// dedicated token so the parser can point at qi's roadmap in its error.
+fn ident_continue_width(text: &str, index: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if index >= bytes.len() {
+        return None;
+    }
+    let byte = bytes[index];
+    if byte < 0x80 {
+        if byte == b'_' || byte.is_ascii_alphanumeric() {
+            return Some(1);
+        }
+        return None;
+    }
+    text[index..]
+        .chars()
+        .next()
+        .filter(|ch| is_cjk_ident_char(*ch))
+        .map(char::len_utf8)
+}
+
+/// Splits reserved words from plain identifiers. Supports deterministic bilingual
+/// Chinese keywords mapping directly onto the exact same AST/token representation.
 fn keyword_or_ident(word: &str) -> TokenKind {
     match word {
-        "fun" => TokenKind::KwFun,
-        "const" => TokenKind::KwConst,
-        "module" => TokenKind::KwModule,
-        "import" => TokenKind::KwImport,
-        "struct" => TokenKind::KwStruct,
-        "enum" => TokenKind::KwEnum,
-        "interface" => TokenKind::KwInterface,
-        "impl" => TokenKind::KwImpl,
-        "match" => TokenKind::KwMatch,
-        "let" => TokenKind::KwLet,
-        "return" => TokenKind::KwReturn,
-        "if" => TokenKind::KwIf,
-        "else" => TokenKind::KwElse,
-        "while" => TokenKind::KwWhile,
-        "for" => TokenKind::KwFor,
-        "in" => TokenKind::KwIn,
-        "break" => TokenKind::KwBreak,
-        "continue" => TokenKind::KwContinue,
-        "true" => TokenKind::KwTrue,
-        "false" => TokenKind::KwFalse,
+        "fun" | "函数" => TokenKind::KwFun,
+        "const" | "常量" => TokenKind::KwConst,
+        "module" | "模块" => TokenKind::KwModule,
+        "import" | "导入" => TokenKind::KwImport,
+        "struct" | "结构" => TokenKind::KwStruct,
+        "enum" | "枚举" => TokenKind::KwEnum,
+        "interface" | "接口" => TokenKind::KwInterface,
+        "impl" | "实现" => TokenKind::KwImpl,
+        "match" | "匹配" => TokenKind::KwMatch,
+        "let" | "令" => TokenKind::KwLet,
+        "return" | "返回" => TokenKind::KwReturn,
+        "if" | "如果" => TokenKind::KwIf,
+        "else" | "否则" => TokenKind::KwElse,
+        "while" | "循环" => TokenKind::KwWhile,
+        "for" | "遍历" => TokenKind::KwFor,
+        "in" | "在" => TokenKind::KwIn,
+        "break" | "跳出" => TokenKind::KwBreak,
+        "continue" | "继续" => TokenKind::KwContinue,
+        "true" | "真" => TokenKind::KwTrue,
+        "false" | "假" => TokenKind::KwFalse,
+        "公开" => TokenKind::Ident("pub".to_string()),
+        "私有" => TokenKind::Ident("priv".to_string()),
         "loop" => TokenKind::KwReserved("loop"),
         _ => TokenKind::Ident(word.to_string()),
     }
@@ -1424,5 +1465,28 @@ fn punctuation_spelling(kind: &TokenKind) -> &'static str {
         TokenKind::KwTrue => "true",
         TokenKind::KwFalse => "false",
         _ => "token",
+    }
+}
+
+#[cfg(test)]
+mod bilingual_zh_tests {
+    use super::*;
+
+    #[test]
+    fn bilingual_chinese_keywords_and_identifiers_match_english_tokens() {
+        let sid = SourceId::new(0);
+        let zh = "公开 函数 计算和(甲: Int, 乙: Int) -> Int {\n    令 结果 = 甲 + 乙\n    如果 结果 > 10 {\n        返回 结果\n    } 否则 {\n        返回 0\n    }\n}\n";
+        let en = "pub fun sum_it(a: Int, b: Int) -> Int {\n    let res = a + b\n    if res > 10 {\n        return res\n    } else {\n        return 0\n    }\n}\n";
+        let tz = lex(sid, zh).expect("chinese qi source should lex cleanly");
+        let te = lex(sid, en).expect("english qi source should lex cleanly");
+        assert_eq!(tz.len(), te.len());
+        assert_eq!(tz[0].kind, TokenKind::Ident("pub".to_string()));
+        assert_eq!(tz[1].kind, TokenKind::KwFun);
+        assert_eq!(tz[2].kind, TokenKind::Ident("计算和".to_string()));
+        assert_eq!(tz[16].kind, TokenKind::KwLet);
+        assert_eq!(tz[17].kind, TokenKind::Ident("结果".to_string()));
+        // Verify full-width punctuation is deterministically rejected (never merged into ident)
+        let bad = lex(sid, "令 甲，乙 = 1");
+        assert!(bad.is_err(), "full-width comma must fail lexing cleanly");
     }
 }

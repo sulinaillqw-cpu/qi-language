@@ -297,7 +297,7 @@ fn recursive_return_inference_requires_an_annotation() {
 
 #[test]
 fn lexical_and_syntax_errors_are_collected_with_each_files_source_location() {
-    let lexical = "fun main() {\n    雪\n}\n";
+    let lexical = "fun main() {\n    ❄\n}\n";
     let syntax = "fun helper( {}\n";
     let (map, result) = analyze_sources(&[("src/unicode.qi", lexical), ("src/broken.qi", syntax)]);
     let errors = result.unwrap_err();
@@ -305,7 +305,7 @@ fn lexical_and_syntax_errors_are_collected_with_each_files_source_location() {
     assert_eq!(errors[0].code(), "QI3001");
     assert_eq!(errors[1].code(), "QI3002");
     let span = errors[0].labels()[0].span();
-    assert_eq!(&lexical[span.start() as usize..span.end() as usize], "雪");
+    assert_eq!(&lexical[span.start() as usize..span.end() as usize], "❄");
     assert_ne!(span.source_id(), errors[1].labels()[0].span().source_id());
     assert!(errors[0].render(&map).contains("src/unicode.qi:2:5"));
     assert!(errors[1].render(&map).contains("src/broken.qi:1:"));
