@@ -7,7 +7,7 @@ module qi_bootstrap_runner version 1
 #   qi_bootstrap_runner fmt <qic.lybc> <src.qi> <lang_mode:0|1|2>
 #   qi_bootstrap_runner bindgen <qic.lybc> <src.qi> <stdlib_prefix>
 
-import vm from "qi_vm_kernel_fast.lyi"
+import vm from "std/qi_vm_kernel_fast.lyi"
 import hp from "std/jin_qi_vm_heap.lyi"
 import fm from "std/file_mmap.lyi"
 

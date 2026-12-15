@@ -14,7 +14,7 @@ import fm from "std/file_mmap.lyi"
 import fs from "std/fs_os.lyi"
 import proc from "std/process.lyi"
 import bb from "std/bytes_builder.lyi"
-import sha from "../jin_runtime/qi_sha_jit_x64.lyi"
+import sha from "std/qi_sha_jit_x64.lyi"
 
 extern "C.borrow" func k32_get_cur_proc(lib: Int) -> CInt64 "GetCurrentProcess"
 extern "C.borrow" func k32_get_proc_mem(lib: Int, hproc: CInt64, pmc: CMutPtr, cb: CUInt32) -> CInt32 "K32GetProcessMemoryInfo"

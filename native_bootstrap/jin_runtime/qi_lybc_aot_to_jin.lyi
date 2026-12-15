@@ -15,7 +15,7 @@ module qi_lybc_aot_to_jin version 1
 # =============================================================================
 
 import fm from "std/file_mmap.lyi"
-import kv from "qi_vm_kernel_fast.lyi"
+import kv from "std/qi_vm_kernel_fast.lyi"
 
 func out_s(s: Bytes) -> Unit
     var _w: Int = write_stdout(s)

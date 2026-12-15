@@ -9,15 +9,15 @@ module qi_runtime_jin version 1
 #   - Official Projected-SoA + 4-way 64-bit SWAR Chinese Five-State Engine (`qi_runtime_hanzi5_*`)
 
 import fm from "std/file_mmap.lyi"
-import sha from "qi_sha_jit_x64.lyi"
-import ed from "qi_ed25519_jit_x64.lyi"
-import kv from "qi_vm_kernel_fast.lyi"
+import sha from "std/qi_sha_jit_x64.lyi"
+import ed from "std/qi_ed25519_jit_x64.lyi"
+import kv from "std/qi_vm_kernel_fast.lyi"
 import hp from "std/jin_qi_vm_heap.lyi"
 import bw from "std/jin_qi_bin_wire.lyi"
-import jit from "qi_v17_jit_x64.lyi"
-import dlut from "qi_dlut_simd_jit.lyi"
-import qc from "qi_qicart_fast.lyi"
-import hz from "qi_hanzi5_soa.lyi"
+import jit from "std/qi_v17_jit_x64.lyi"
+import dlut from "std/qi_dlut_simd_jit.lyi"
+import qc from "std/qi_qicart_fast.lyi"
+import hz from "std/qi_hanzi5_soa.lyi"
 
 extern "C.borrow" func k32_rtl_move_to_raw(lib: Int, dst: CInt64, src: CPtr, n: CInt64) -> CVoid "RtlMoveMemory"
 extern "C.borrow" func k32_rtl_move_to_buf(lib: Int, dst: CMutPtr, src: CInt64, n: CInt64) -> CVoid "RtlMoveMemory"
