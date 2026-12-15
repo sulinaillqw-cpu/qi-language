@@ -2,6 +2,7 @@ module qi_hanzi5_soa version 1
 
 import fm from "std/file_mmap.lyi"
 import crc from "std/crc32.lyi"
+import sh from "std/sha256_into.lyi"
 
 # QI V2.2 NATIVE: Production Projected-SoA + 4-Way 64-Bit SWAR Chinese Five-State Engine
 # Backed by REAL Full-Scale 3-Tier `hanzi5_full.hz5` (`HZ52`: 73,566 real CJK chars + 104,794 CC-CEDICT words!)
@@ -498,12 +499,13 @@ export func hz5_load_file(path: Bytes) -> Buffer
     var raw: Buffer = buffer_new(sz)
     var _rd: Int = fm.mmap_read_into(mm, 0, raw, 0, sz)
     var _c1: Int = fm.mmap_close(mm)
-    # Accept BOTH HZ52 (magic=842357320, ver=2) and HZ53 (magic=859134536, ver=3)
+    # Accept HZ52 (magic=842357320, ver=2), HZ53 (magic=859134536, ver=3), AND Unified HZ54 (magic=875911752, ver=4)!
     var mg: Int = load_int(raw, 0)
     var ver: Int = load_int(raw, 8)
     var ok_v2: Bool = (mg == 842357320 and ver == 2)
     var ok_v3: Bool = (mg == 859134536 and ver == 3)
-    if (not ok_v2 and not ok_v3) or load_int(raw, 112) != sz then
+    var ok_v4: Bool = (mg == 875911752 and ver == 4 and sz >= 320)
+    if (not ok_v2 and not ok_v3 and not ok_v4) or load_int(raw, 112) != sz then
         return buffer_new(16)
     end
     return raw
@@ -515,7 +517,7 @@ export func hz5_ok(hz: Buffer) -> Bool
     end
     var mg: Int = load_int(hz, 0)
     var ver: Int = load_int(hz, 8)
-    return (mg == 842357320 and ver == 2) or (mg == 859134536 and ver == 3)
+    return (mg == 842357320 and ver == 2) or (mg == 859134536 and ver == 3) or (mg == 875911752 and ver == 4 and buffer_len(hz) >= 320)
 end
 
 export func hz5_version(hz: Buffer) -> Int
@@ -531,14 +533,37 @@ export func hz5_verify_crc(hz: Buffer) -> Bool
     end
     var sz: Int = load_int(hz, 112)
     var expected: Int = load_int(hz, 120)
+    var ver: Int = load_int(hz, 8)
     var hdr_len: Int = 128
-    if load_int(hz, 8) >= 3 then
+    if ver == 3 then
         hdr_len = 192
+    else
+        if ver >= 4 then
+            hdr_len = 320
+        end
     end
     var tbl: Buffer = buffer_new(2048)
     crc.fill_table_into(tbl, 0)
     var calc: Int = crc.compute_buffer_table(tbl, 0, hz, hdr_len, sz - hdr_len)
     return calc == expected
+end
+
+export func hz5_verify_sha256(hz: Buffer) -> Bool
+    if not hz5_ok(hz) or load_int(hz, 8) < 4 then
+        return false
+    end
+    var sz: Int = load_int(hz, 112)
+    var hdr_len: Int = 320
+    var d32: Buffer = buffer_new(32)
+    var _r: Int = sh.digest_into(buffer_bytes(hz, hdr_len, sz - hdr_len), d32)
+    var i: Int = 0
+    while i < 32 do
+        if buffer_get(d32, i) != buffer_get(hz, 256 + i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
 end
 
 export func hz5_l1_count(hz: Buffer) -> Int
@@ -620,7 +645,7 @@ export func hz5_lookup_word(hz: Buffer, utf8_buf: Buffer, off: Int, len: Int, ou
     if buffer_len(out32) >= 40 then
         store_int(out32, 32, 0)
     end
-    if not hz5_ok(hz) or len < 6 or len > 24 then
+    if not hz5_ok(hz) or len < 6 or len > 36 then
         return 0
     end
     var key: Int = hz5_hash_slice(utf8_buf, off, len)
@@ -2910,6 +2935,259 @@ export func hz5_parse_intent64_schema(
         store_int(out_meta64, 40, t1 - t0)
         store_int(out_meta64, 48, t2 - t1)
         store_int(out_meta64, 56, n_cjk)
+    end
+    return 0
+end
+
+# =============================================================================
+# UNIFIED HZ54 SHARED EXTENSIONS: L2b PolyContext (7,800+ rules) & L2c O(1) Fuzzy ASR Index
+# =============================================================================
+
+export func hz5_l2b_count(hz: Buffer) -> Int
+    if not hz5_ok(hz) or load_int(hz, 8) < 4 then
+        return 0
+    end
+    return load_int(hz, 208)
+end
+
+export func hz5_l2c_bucket_cap(hz: Buffer) -> Int
+    if not hz5_ok(hz) or load_int(hz, 8) < 4 then
+        return 0
+    end
+    return load_int(hz, 224)
+end
+
+export func hz5_l2b_poly_lookup(hz: Buffer, target_cp: Int, cue_cp: Int, is_left: Int, out24: Buffer) -> Int
+    if not hz5_ok(hz) or load_int(hz, 8) < 4 then
+        return 0
+    end
+    var p_off: Int = load_int(hz, 200)
+    var p_cnt: Int = load_int(hz, 208)
+    if p_off <= 0 or p_cnt <= 0 then
+        return 0
+    end
+    var key: Int = bit_or(bit_or(bit_shl(bit_and(target_cp, 2097151), 22), bit_shl(bit_and(cue_cp, 2097151), 1)), bit_and(is_left, 1))
+    var lo: Int = 0
+    var hi: Int = p_cnt - 1
+    while lo <= hi do
+        var mid: Int = bit_shr(lo + hi, 1)
+        var ro: Int = p_off + mid * 24
+        var mk: Int = load_int(hz, ro)
+        if mk == key then
+            store_int(out24, 0, load_u32(hz, ro + 8))
+            store_int(out24, 8, load_u32(hz, ro + 12))
+            store_int(out24, 16, bit_or(load_u32(hz, ro + 16), bit_shl(load_u32(hz, ro + 20), 32)))
+            return 1
+        end
+        if mk < key then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+
+func hz54_append_fuzzy_syl(hz: Buffer, py_off: Int, py_id: Int, dst: Buffer, pos: Int) -> Int
+    var base: Int = py_off + bit_shl(py_id, 3)
+    var slen: Int = 0
+    while slen < 8 do
+        if to_int(buffer_get(hz, base + slen)) == 0 then
+            break
+        end
+        slen = slen + 1
+    end
+    if slen == 0 then
+        return pos
+    end
+    var c0: Int = to_int(buffer_get(hz, base))
+    var c1: Int = 0
+    if slen >= 2 then
+        c1 = to_int(buffer_get(hz, base + 1))
+    end
+    var end_trim: Int = slen
+    if slen >= 3 then
+        var e1: Int = to_int(buffer_get(hz, base + slen - 1))
+        var e2: Int = to_int(buffer_get(hz, base + slen - 2))
+        var e3: Int = to_int(buffer_get(hz, base + slen - 3))
+        if e1 == 103 and e2 == 110 and (e3 == 97 or e3 == 101 or e3 == 105) then
+            end_trim = slen - 1
+        end
+    end
+    var start: Int = 0
+    var p: Int = pos
+    if slen >= 2 and c1 == 104 and (c0 == 122 or c0 == 99 or c0 == 115) then
+        buffer_set(dst, p, to_byte(c0))
+        p = p + 1
+        start = 2
+    else
+        if c0 == 108 or c0 == 114 then
+            buffer_set(dst, p, to_byte(110))
+            p = p + 1
+            start = 1
+        else
+            if c0 == 104 then
+                buffer_set(dst, p, to_byte(102))
+                p = p + 1
+                start = 1
+            end
+        end
+    end
+    var i: Int = start
+    while i < end_trim do
+        buffer_set(dst, p, buffer_get(hz, base + i))
+        p = p + 1
+        i = i + 1
+    end
+    return p
+end
+
+# O(1) HZ54 Fuzzy-Pinyin ASR/Typo Corrector directly inside Qi runtime!
+# Writes corrected UTF-8 word into `out_utf8[0..ret)` and `out_meta32`: [0]=corrected(1/0), [8]=l2_idx, [16]=score, [24]=dom
+export func hz5_l2c_fuzzy_correct(
+    hz: Buffer, src: Buffer, soff: Int, slen: Int, env_dom: Int,
+    out_utf8: Buffer, out_cap: Int, out_meta32: Buffer
+) -> Int
+    store_int(out_meta32, 0, 0)
+    store_int(out_meta32, 8, -1)
+    store_int(out_meta32, 16, 0)
+    store_int(out_meta32, 24, 0)
+    if not hz5_ok(hz) or load_int(hz, 8) < 4 then
+        return 0
+    end
+    var l1_off: Int = load_int(hz, 24)
+    var py_off: Int = load_int(hz, 40)
+    var tmp: Buffer = buffer_new(64)
+    var pos: Int = 0
+    var n_chars: Int = 0
+    var in_wb: Int = 0
+    var i: Int = 0
+    while i < slen do
+        var b0: Int = to_int(buffer_get(src, soff + i))
+        if b0 < 224 or b0 >= 240 or i + 2 >= slen then
+            return 0
+        end
+        var b1: Int = to_int(buffer_get(src, soff + i + 1))
+        var b2: Int = to_int(buffer_get(src, soff + i + 2))
+        var cp: Int = bit_or(bit_shl(bit_and(b0, 15), 12), bit_or(bit_shl(bit_and(b1, 63), 6), bit_and(b2, 63)))
+        if cp < 19968 or cp >= 40960 then
+            return 0
+        end
+        var v64: Int = load_int(hz, l1_off + bit_shl(cp - 19968, 3))
+        var py_id: Int = bit_and(v64, 511)
+        in_wb = bit_or(in_wb, wubi_mask25(bit_and(bit_shr(v64, 16), 1048575)))
+        if n_chars > 0 then
+            buffer_set(tmp, pos, to_byte(124))
+            pos = pos + 1
+        end
+        pos = hz54_append_fuzzy_syl(hz, py_off, py_id, tmp, pos)
+        n_chars = n_chars + 1
+        i = i + 3
+        if n_chars > 6 then
+            return 0
+        end
+    end
+    if n_chars < 2 or pos <= 0 then
+        return 0
+    end
+    var h: Int = 2166136261
+    var mask48: Int = 281474976710655
+    var hk: Int = 0
+    while hk < pos do
+        h = bit_and((bit_xor(h, to_int(buffer_get(tmp, hk))) * 131) + 17, mask48)
+        hk = hk + 1
+    end
+    var fk: Int = bit_or(h, bit_shl(bit_and(n_chars, 16383), 48))
+    if fk == 0 then
+        fk = 1
+    end
+    var tbl_off: Int = load_int(hz, 216)
+    var cap: Int = load_int(hz, 224)
+    var cand_off: Int = load_int(hz, 232)
+    var wp_off: Int = load_int(hz, 176)
+    var w_off: Int = load_int(hz, 56)
+    var ext_off: Int = load_int(hz, 192)
+    if tbl_off <= 0 or cap <= 0 then
+        return 0
+    end
+    var mask: Int = cap - 1
+    var slot: Int = bit_and(fk, mask)
+    var f_off: Int = -1
+    var f_cnt: Int = 0
+    var pr: Int = 0
+    while pr < 64 do
+        var bo: Int = tbl_off + bit_shl(slot, 4)
+        var bk: Int = load_int(hz, bo)
+        if bk == 0 then
+            break
+        end
+        if bk == fk then
+            f_off = load_u32(hz, bo + 8)
+            f_cnt = load_u32(hz, bo + 12)
+            break
+        end
+        slot = bit_and(slot + 1, mask)
+        pr = pr + 1
+    end
+    if f_cnt <= 0 then
+        return 0
+    end
+    var best_idx: Int = -1
+    var best_sc: Int = -1
+    var best_dom: Int = 0
+    var best_poff: Int = 0
+    var best_plen: Int = 0
+    var best_ex: Bool = false
+    var ci: Int = 0
+    while ci < f_cnt do
+        var l2_idx: Int = load_u32(hz, cand_off + bit_shl(f_off + ci, 2))
+        var ro: Int = w_off + bit_shl(l2_idx, 5)
+        var eo: Int = ext_off + bit_shl(l2_idx, 4)
+        var c_dom: Int = load_u32(hz, ro + 16)
+        var poff: Int = load_u32(hz, eo + 0)
+        var plen: Int = load_u32(hz, eo + 4)
+        var jmf: Int = load_u32(hz, eo + 8)
+        var ftier: Int = bit_and(bit_shr(jmf, 24), 255)
+        var is_ex: Bool = false
+        if plen == slen then
+            is_ex = true
+            var ei: Int = 0
+            while ei < slen do
+                if buffer_get(hz, wp_off + poff + ei) != buffer_get(src, soff + ei) then
+                    is_ex = false
+                    break
+                end
+                ei = ei + 1
+            end
+        end
+        var dom_hits: Int = popcnt64(bit_and(c_dom, env_dom))
+        var sc: Int = ftier + dom_hits * 95
+        if is_ex then
+            sc = sc + 55
+        end
+        if sc > best_sc then
+            best_sc = sc
+            best_idx = l2_idx
+            best_dom = c_dom
+            best_poff = poff
+            best_plen = plen
+            best_ex = is_ex
+        end
+        ci = ci + 1
+    end
+    if best_idx >= 0 and best_plen > 0 and best_plen <= out_cap then
+        var k: Int = 0
+        while k < best_plen do
+            buffer_set(out_utf8, k, buffer_get(hz, wp_off + best_poff + k))
+            k = k + 1
+        end
+        if not best_ex then
+            store_int(out_meta32, 0, 1)
+        end
+        store_int(out_meta32, 8, best_idx)
+        store_int(out_meta32, 16, best_sc)
+        store_int(out_meta32, 24, best_dom)
+        return best_plen
     end
     return 0
 end

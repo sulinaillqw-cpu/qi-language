@@ -1668,13 +1668,17 @@ func main() -> Int
     var t0: Int = monotonic_ns()
     var src_dir: Bytes = "D:\\涟漪大模型运行数据\\ly-hanzi-core-v1-20261028\\sources"
     var out_path: Bytes = "F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\hanzi5_full.hz5"
+    var mirror_path: Bytes = ""
     if argc() >= 1 then
         src_dir = get_arg(0)
     end
     if argc() >= 2 then
         out_path = get_arg(1)
     end
-    out_ln(concat2("Pure-Jin HZ52 Builder (0% Python, 0% Rust): sources=", src_dir))
+    if argc() >= 3 then
+        mirror_path = get_arg(2)
+    end
+    out_ln(concat2("Pure-Jin Unified HZ54 Builder (0% Python, 0% Rust): sources=", src_dir))
 
     # Flat codepoint tables covering U+0000..U+33FFF (212,992 slots)
     var max_cp: Int = 212992
@@ -1699,20 +1703,25 @@ func main() -> Int
     var l1_glen: Buffer = buffer_new(l1_count * 4)
     var l1_gprio: Buffer = buffer_new(l1_count)
 
-    # Flat UTF-8 gloss pool (12 MiB)
-    var gloss_pool: Buffer = buffer_new(12582912)
+    # Flat UTF-8 gloss pool (14 MiB) + UTF-8 word pool (4 MiB)
+    var gloss_pool: Buffer = buffer_new(14680064)
     var pool_pos: Buffer = buffer_new(8)
+    var word_pool: Buffer = buffer_new(4194304)
+    var wpool_pos: Buffer = buffer_new(8)
     var ol_tmp: Buffer = buffer_new(16)
+    var wol_tmp: Buffer = buffer_new(16)
     var kt_tmp: Buffer = buffer_new(16)
     var bt_tmp: Buffer = buffer_new(16)
     var cp_tmp: Buffer = buffer_new(16)
     var py_scr: Buffer = buffer_new(16)
 
-    # L2 Open-Addressed Hash Table (262,144 slots x 32B = 8 MiB)
-    # Slot layout (32B): [0]=h62 (0=empty), [8]=packed_pyt, [16]=dom(u32), [20]=meta_flags(u32: low8=meta_len, bit8=is_sec), [24]=goff(u32), [28]=glen(u32)
+    # L2 Open-Addressed Hash Table (262,144 slots x 32B = 8 MiB) + Parallel l2_ht_ext (262,144 x 16B = 4 MiB)
+    # Slot layout (32B): [0]=h62 (0=empty), [8]=packed_pyt, [16]=dom(u32), [20]=qi_flags(u32), [24]=goff(u32), [28]=glen(u32)
+    # Ext layout  (16B): [0]=woff(u32), [4]=wlen(u32), [8]=jin_meta_flags(u32), [12]=pad(u32)
     var l2_ht_cap: Int = 262144
     var l2_ht_mask: Int = 262143
     var l2_ht: Buffer = buffer_new(l2_ht_cap * 32)
+    var l2_ht_ext: Buffer = buffer_new(l2_ht_cap * 16)
     var l2_total: Int = 0
     # Single reusable 16 MiB file buffer for all source files (0 extra per-file allocation)
     var fbuf: Buffer = buffer_new(16777216)
@@ -2186,7 +2195,7 @@ func main() -> Int
                             end
                         end
                     else
-                        if sc_n >= 2 and sc_n <= 8 and all_bmp and pn == sc_n and all_py_ok then
+                        if sc_n >= 2 and sc_n <= 12 and all_bmp and pn == sc_n and all_py_ok then
                             var h62: Int = fnv64_utf8_slice(buf, s_a, sp2)
                             var dom: Int = classify_domain_slice(buf, ga, gb)
                             # Priority: 0=surname/variant/archaic, 1=capitalized proper noun, 2=lowercase common word
@@ -2197,6 +2206,14 @@ func main() -> Int
                             end
                             if slice_starts(buf, ga, gb, "surname ") or slice_starts(buf, ga, gb, "old variant") or slice_starts(buf, ga, gb, "variant of") or slice_contains(buf, ga, gb, "(archaic)") then
                                 entry_prio = 0
+                            end
+                            var def_ft: Int = 70
+                            if sc_n == 2 then
+                                def_ft = 90
+                            else
+                                if sc_n == 4 then
+                                    def_ft = 85
+                                end
                             end
                             var packed_pyt: Int = 0
                             var kci: Int = 0
@@ -2209,6 +2226,7 @@ func main() -> Int
                                 var existing: Int = load_int(l2_ht, slot * 32)
                                 if existing == 0 then
                                     append_gloss_clean(gloss_pool, pool_pos, buf, ga, gb, 140, ol_tmp)
+                                    append_word_slice(word_pool, wpool_pos, buf, s_a, sp2, wol_tmp)
                                     store_int(l2_ht, slot * 32 + 0, h62)
                                     store_int(l2_ht, slot * 32 + 8, packed_pyt)
                                     u32_set(l2_ht, slot * 32 + 16, dom)
@@ -2216,6 +2234,10 @@ func main() -> Int
                                     u32_set(l2_ht, slot * 32 + 20, mlen_f)
                                     u32_set(l2_ht, slot * 32 + 24, load_int(ol_tmp, 0))
                                     u32_set(l2_ht, slot * 32 + 28, load_int(ol_tmp, 8))
+                                    u32_set(l2_ht_ext, slot * 16 + 0, load_int(wol_tmp, 0))
+                                    u32_set(l2_ht_ext, slot * 16 + 4, load_int(wol_tmp, 8))
+                                    u32_set(l2_ht_ext, slot * 16 + 8, pack_jin_meta(sc_n, 0, 0, 0, def_ft))
+                                    u32_set(l2_ht_ext, slot * 16 + 12, 0)
                                     cedict_word_cnt = cedict_word_cnt + 1
                                     l2_total = l2_total + 1
                                     break
@@ -2297,6 +2319,29 @@ func main() -> Int
                             end
                         else
                             if wn >= 2 and wn <= 8 and all_b then
+                                var w_freq: Int = 0
+                                if tab2 + 1 < lr then
+                                    var wf_v: Int = parse_dec_slice(buf, tab2 + 1, lr)
+                                    if wf_v > 0 then
+                                        w_freq = wf_v
+                                    end
+                                end
+                                var wb_ft: Int = 100
+                                if w_freq >= 10000 then
+                                    wb_ft = 220
+                                else
+                                    if w_freq >= 1000 then
+                                        wb_ft = 190
+                                    else
+                                        if w_freq >= 100 then
+                                            wb_ft = 160
+                                        else
+                                            if w_freq > 0 then
+                                                wb_ft = 130
+                                            end
+                                        end
+                                    end
+                                end
                                 var h62: Int = fnv64_utf8_slice(buf, pos, tab)
                                 var slot: Int = bit_and(h62, l2_ht_mask)
                                 while true do
@@ -2312,17 +2357,27 @@ func main() -> Int
                                         end
                                         var code_s: Bytes = concat2("wubi86:", buffer_bytes(buf, tab + 1, tab2 - tab - 1))
                                         append_gloss_bytes(gloss_pool, pool_pos, code_s, ol_tmp)
+                                        append_word_slice(word_pool, wpool_pos, buf, pos, tab, wol_tmp)
                                         store_int(l2_ht, slot * 32 + 0, h62)
                                         store_int(l2_ht, slot * 32 + 8, ppyt)
-                                        u32_set(l2_ht, slot * 32 + 16, 0)
+                                        u32_set(l2_ht, slot * 32 + 16, 32768)
                                         u32_set(l2_ht, slot * 32 + 20, bit_or(bit_and(wn, 15), 48))
                                         u32_set(l2_ht, slot * 32 + 24, load_int(ol_tmp, 0))
                                         u32_set(l2_ht, slot * 32 + 28, load_int(ol_tmp, 8))
+                                        u32_set(l2_ht_ext, slot * 16 + 0, load_int(wol_tmp, 0))
+                                        u32_set(l2_ht_ext, slot * 16 + 4, load_int(wol_tmp, 8))
+                                        u32_set(l2_ht_ext, slot * 16 + 8, pack_jin_meta(wn, 0, 0, 0, wb_ft))
+                                        u32_set(l2_ht_ext, slot * 16 + 12, 0)
                                         wubi_words_added = wubi_words_added + 1
                                         l2_total = l2_total + 1
                                         break
                                     end
                                     if ex == h62 then
+                                        var old_jmf: Int = u32_get(l2_ht_ext, slot * 16 + 8)
+                                        var old_ft: Int = bit_and(bit_shr(old_jmf, 24), 255)
+                                        if wb_ft > old_ft then
+                                            u32_set(l2_ht_ext, slot * 16 + 8, bit_or(bit_and(old_jmf, 16777215), bit_shl(wb_ft, 24)))
+                                        end
                                         break
                                     end
                                     slot = bit_and(slot + 1, l2_ht_mask)
@@ -2336,36 +2391,111 @@ func main() -> Int
         end
     end
 
-    # ---- 7b. Curated Pure-Chinese Modern Gloss & Disambiguation Collocation Overlay (prio=3) ----
+    # ---- 7b. Unified Qi + Jin Curated Pure-Chinese Modern Gloss & Intent Primitives Overlay ----
     var l2_tot_box: Buffer = buffer_new(8)
     store_int(l2_tot_box, 0, l2_total)
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "好说话", 3, "hao", 3, "shuo", 1, "hua", 4, "", 0, 0, "性格随和、容易沟通")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "好读书", 3, "hao", 4, "du", 2, "shu", 1, "", 0, 0, "喜爱阅读与学习")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "大桥", 2, "da", 4, "qiao", 2, "", 0, "", 0, 0, "大型桥梁；跨越江河或交通干道的桥梁")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "银行", 2, "yin", 2, "hang", 2, "", 0, "", 0, 8, "办理存贷款、转账与结算业务的金融机构")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "余额", 2, "yu", 2, "e", 2, "", 0, "", 0, 8, "账户内当前剩余的资金数额")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "转账", 2, "zhuan", 3, "zhang", 4, "", 0, "", 0, 8, "在银行或支付账户之间划转资金")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "数据库", 3, "shu", 4, "ju", 4, "ku", 4, "", 0, 1, "按结构化模型组织、存储与检索数据的系统")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "显存", 2, "xian", 3, "cun", 2, "", 0, "", 0, 4, "图形处理器专用高速视频内存")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "算力", 2, "suan", 4, "li", 4, "", 0, "", 0, 4, "计算设备的数值与AI运算处理能力")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "粒子", 2, "li", 4, "zi", 3, "", 0, "", 0, 2, "物理模型或粒子架构中的基础微粒单元")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "重力", 2, "zhong", 4, "li", 4, "", 0, "", 0, 2, "引力场产生的向心作用力")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "涟漪", 2, "lian", 2, "yi", 1, "", 0, "", 0, 2, "水面细微的波纹；涟漪原生计算与大模型体系")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "阈值", 2, "yu", 4, "zhi", 2, "", 0, "", 0, 1, "触发系统状态切换或风控限制的临界值")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "上限", 2, "shang", 4, "xian", 4, "", 0, "", 0, 1, "允许达到的最大数值或资源限额")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "策略", 2, "ce", 4, "lue", 4, "", 0, "", 0, 1, "按条件执行确定性裁决的规则集合")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "策略表", 3, "ce", 4, "lue", 4, "biao", 3, "", 0, 1, "奇语言一等确定性多维条件裁决表")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "审计", 2, "shen", 3, "ji", 4, "", 0, "", 0, 1, "对策略、数据与执行日志进行确定性合规核查")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "回滚", 2, "hui", 2, "gun", 3, "", 0, "", 0, 1, "将系统配置、数据或版本恢复至上一稳定状态")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "扩容", 2, "kuo", 4, "rong", 2, "", 0, "", 0, 4, "增加计算节点、内存或显存资源容量")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "巡检", 2, "xun", 2, "jian", 3, "", 0, "", 0, 1, "定期检查系统运行状态与安全健康指标")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "奇语言", 3, "qi", 2, "yu", 3, "yan", 2, "", 0, 1, "面向人机意图与确定性安全护栏的原生编程语言")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "金语言", 3, "jin", 1, "yu", 3, "yan", 2, "", 0, 4, "面向底层算子、区域内存与高性能执行的原生系统语言")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "音乐", 2, "yin", 1, "yue", 4, "", 0, "", 0, 0, "有节奏、旋律与和声的艺术声音")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "快乐", 2, "kuai", 4, "le", 4, "", 0, "", 0, 0, "感到高兴、愉悦与满足")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "行走", 2, "xing", 2, "zou", 3, "", 0, "", 0, 0, "迈步前行；走动")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "重量", 2, "zhong", 4, "liang", 4, "", 0, "", 0, 0, "物体所受重力的大小")
-    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "重复", 2, "chong", 2, "fu", 4, "", 0, "", 0, 0, "再次出现或反复执行相同操作")
+    # Qi modern Chinese gloss overlay + Jin Domain/POS/Verb/Target/Freq metadata (100% union!)
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "好说话", 3, "hao", 3, "shuo", 1, "hua", 4, "", 0, 32768, 4, 0, 0, 220, "性格随和、容易沟通")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "好读书", 3, "hao", 4, "du", 2, "shu", 1, "", 0, 1024, 2, 0, 0, 220, "喜爱阅读与学习")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "大桥", 2, "da", 4, "qiao", 2, "", 0, "", 0, 512, 1, 0, 0, 220, "大型桥梁；跨越江河或交通干道的桥梁")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "银行", 2, "yin", 2, "hang", 2, "", 0, "", 0, 8, 1, 0, 7, 242, "办理存贷款、转账与结算业务的金融机构")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "账户", 2, "zhang", 4, "hu", 4, "", 0, "", 0, 16392, 1, 0, 7, 238, "金融账户")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "余额", 2, "yu", 2, "e", 2, "", 0, "", 0, 8, 1, 0, 7, 236, "账户内当前剩余的资金数额")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "转账", 2, "zhuan", 3, "zhang", 4, "", 0, "", 0, 264, 3, 8, 7, 238, "在银行或支付账户之间划转资金")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "数据库", 3, "shu", 4, "ju", 4, "ku", 4, "", 0, 4129, 1, 0, 2, 244, "按结构化模型组织、存储与检索数据的系统")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "中文数据库", 5, "zhong", 1, "wen", 2, "shu", 4, "ju", 4, 4129, 1, 0, 2, 250, "统一五态中文数据库")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "字库", 2, "zi", 4, "ku", 4, "", 0, "", 0, 4128, 1, 0, 2, 235, "汉字特征与索引库")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "词库", 2, "ci", 2, "ku", 4, "", 0, "", 0, 4128, 1, 0, 2, 235, "中文词汇与语义库")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "显存", 2, "xian", 3, "cun", 2, "", 0, "", 0, 38, 1, 0, 5, 248, "图形处理器专用高速视频内存")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "内存", 2, "nei", 4, "cun", 2, "", 0, "", 0, 2084, 1, 0, 3, 248, "系统主内存")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "算力", 2, "suan", 4, "li", 4, "", 0, "", 0, 38, 1, 0, 5, 244, "计算设备的数值与AI运算处理能力")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "粒子", 2, "li", 4, "zi", 3, "", 0, "", 0, 34, 1, 0, 5, 240, "物理模型或粒子架构中的基础微粒单元")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "重力", 2, "zhong", 4, "li", 4, "", 0, "", 0, 2, 1, 0, 0, 236, "引力场产生的向心作用力")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "涟漪", 2, "lian", 2, "yi", 1, "", 0, "", 0, 2082, 1, 0, 5, 252, "水面细微的波纹；涟漪原生计算与大模型体系")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "涟漪系统", 4, "lian", 2, "yi", 1, "xi", 4, "tong", 3, 2080, 1, 0, 3, 250, "涟漪自研三栖微内核操作系统")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "涟漪大模型", 5, "lian", 2, "yi", 1, "da", 4, "mo", 2, 34, 1, 0, 5, 250, "涟漪波粒大模型")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "五态", 2, "wu", 3, "tai", 4, "", 0, "", 0, 2083, 1, 0, 8, 250, "中文五态架构（形音调义境）")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "五态中文", 4, "wu", 3, "tai", 4, "zhong", 1, "wen", 2, 35, 1, 0, 8, 252, "五态中文底层架构")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "中文架构", 4, "zhong", 1, "wen", 2, "jia", 4, "gou", 4, 2081, 1, 0, 8, 248, "原生中文系统架构")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "运行架构", 4, "yun", 4, "xing", 2, "jia", 4, "gou", 4, 2081, 1, 0, 3, 246, "运行时执行架构")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "架构", 2, "jia", 4, "gou", 4, "", 0, "", 0, 2081, 1, 0, 3, 245, "软件与系统架构")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "阈值", 2, "yu", 4, "zhi", 2, "", 0, "", 0, 33, 1, 0, 0, 236, "触发系统状态切换或风控限制的临界值")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "上限", 2, "shang", 4, "xian", 4, "", 0, "", 0, 33, 1, 0, 0, 236, "允许达到的最大数值或资源限额")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "策略", 2, "ce", 4, "lue", 4, "", 0, "", 0, 16513, 1, 0, 4, 240, "按条件执行确定性裁决的规则集合")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "策略表", 3, "ce", 4, "lue", 4, "biao", 3, "", 0, 16513, 1, 0, 4, 242, "奇语言一等确定性多维条件裁决表")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "审计", 2, "shen", 3, "ji", 4, "", 0, "", 0, 16513, 2, 2, 0, 240, "对策略、数据与执行日志进行确定性合规核查")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "回滚", 2, "hui", 2, "gun", 3, "", 0, "", 0, 2081, 2, 9, 3, 244, "将系统配置、数据或版本恢复至上一稳定状态")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "扩容", 2, "kuo", 4, "rong", 2, "", 0, "", 0, 2084, 2, 9, 5, 246, "增加计算节点、内存或显存资源容量")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "推理节点", 4, "tui", 1, "li", 3, "jie", 2, "dian", 3, 38, 1, 0, 5, 246, "AI 大模型推理计算节点")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "巡检", 2, "xun", 2, "jian", 3, "", 0, "", 0, 16641, 2, 2, 3, 244, "定期检查系统运行状态与安全健康指标")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "奇语言", 3, "qi", 2, "yu", 3, "yan", 2, "", 0, 35, 1, 0, 4, 254, "面向人机意图与确定性安全护栏的原生编程语言")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "金语言", 3, "jin", 1, "yu", 3, "yan", 2, "", 0, 2085, 1, 0, 4, 254, "面向底层算子、区域内存与高性能执行的原生系统语言")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "编译器", 3, "bian", 1, "yi", 4, "qi", 4, "", 0, 33, 1, 0, 4, 248, "原生自举编译器")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "字节码", 3, "zi", 4, "jie", 2, "ma", 3, "", 0, 33, 1, 0, 4, 240, "受检虚拟机字节码")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "微内核", 3, "wei", 1, "nei", 4, "he", 2, "", 0, 2080, 1, 0, 3, 242, "裸机微内核")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "操作系统", 4, "cao", 1, "zuo", 4, "xi", 4, "tong", 3, 2080, 1, 0, 3, 242, "操作系统")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "系统", 2, "xi", 4, "tong", 3, "", 0, "", 0, 2080, 1, 0, 3, 240, "计算机系统")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "文件", 2, "wen", 2, "jian", 4, "", 0, "", 0, 6176, 1, 0, 1, 242, "系统文件")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "文档", 2, "wen", 2, "dang", 4, "", 0, "", 0, 4128, 1, 0, 1, 240, "原生中文文档")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "中文文件", 4, "zhong", 1, "wen", 2, "wen", 2, "jian", 4, 6176, 1, 0, 1, 246, "原生定长中文文件")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "源码", 2, "yuan", 2, "ma", 3, "", 0, "", 0, 4097, 1, 0, 1, 240, "程序源代码")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "代码", 2, "dai", 4, "ma", 3, "", 0, "", 0, 4097, 1, 0, 1, 242, "程序代码")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "磁盘", 2, "ci", 2, "pan", 2, "", 0, "", 0, 6148, 1, 0, 9, 238, "磁盘存储设备")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "硬盘", 2, "ying", 4, "pan", 2, "", 0, "", 0, 6148, 1, 0, 9, 238, "硬盘存储")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "缓存", 2, "huan", 3, "cun", 2, "", 0, "", 0, 6148, 1, 0, 9, 238, "高速缓存")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "网络", 2, "wang", 3, "luo", 4, "", 0, "", 0, 8224, 1, 0, 6, 240, "网络通信链路")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "大模型", 3, "da", 4, "mo", 2, "xing", 2, "", 0, 34, 1, 0, 5, 246, "大语言与多模态模型")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "帧率", 2, "zhen", 1, "lv", 4, "", 0, "", 0, 38, 1, 0, 5, 240, "每秒渲染或推理帧率")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "苹果", 2, "ping", 2, "guo", 3, "", 0, "", 0, 52, 1, 0, 11, 240, "水果苹果或科技公司苹果")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "手机", 2, "shou", 3, "ji", 1, "", 0, "", 0, 36, 1, 0, 3, 238, "移动智能终端")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "水果", 2, "shui", 3, "guo", 3, "", 0, "", 0, 16, 1, 0, 0, 235, "食用水果")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "护栏", 2, "hu", 4, "lan", 2, "", 0, "", 0, 16387, 1, 0, 3, 240, "AI 确定性安全护栏")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "无损", 2, "wu", 2, "sun", 3, "", 0, "", 0, 33, 4, 0, 0, 236, "无信息损失")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "转码", 2, "zhuan", 3, "ma", 3, "", 0, "", 0, 289, 2, 11, 1, 240, "编码格式双向转换")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "音乐", 2, "yin", 1, "yue", 4, "", 0, "", 0, 1024, 1, 0, 0, 236, "有节奏、旋律与和声的艺术声音")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "快乐", 2, "kuai", 4, "le", 4, "", 0, "", 0, 32768, 4, 0, 0, 236, "感到高兴、愉悦与满足")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "行走", 2, "xing", 2, "zou", 3, "", 0, "", 0, 256, 2, 0, 0, 236, "迈步前行；走动")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "重量", 2, "zhong", 4, "liang", 4, "", 0, "", 0, 4, 1, 0, 0, 236, "物体所受重力的大小")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "重复", 2, "chong", 2, "fu", 4, "", 0, "", 0, 257, 2, 0, 0, 236, "再次出现或反复执行相同操作")
+    # Core Chinese Intent Verbs (verb_id 1..12 matching Jin `hanzi5_intent_runtime.lyi`!)
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "打开", 2, "da", 3, "kai", 1, "", 0, "", 0, 6400, 2, 1, 0, 250, "打开文件或应用")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "启动", 2, "qi", 3, "dong", 4, "", 0, "", 0, 2336, 2, 1, 0, 248, "启动服务或系统")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "开启", 2, "kai", 1, "qi", 3, "", 0, "", 0, 2304, 2, 1, 0, 242, "开启功能")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "挂载", 2, "gua", 4, "zai", 4, "", 0, "", 0, 6400, 2, 1, 0, 240, "零拷贝内存挂载")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "查询", 2, "cha", 2, "xun", 2, "", 0, "", 0, 4384, 2, 2, 0, 250, "查询数据或状态")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "搜索", 2, "sou", 1, "suo", 3, "", 0, "", 0, 4384, 2, 2, 0, 248, "检索内容")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "查找", 2, "cha", 2, "zhao", 3, "", 0, "", 0, 4352, 2, 2, 0, 245, "查找目标")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "查看", 2, "cha", 2, "kan", 4, "", 0, "", 0, 4352, 2, 2, 0, 246, "查看信息")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "检查", 2, "jian", 3, "cha", 2, "", 0, "", 0, 16641, 2, 2, 0, 246, "检测与校验")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "运行", 2, "yun", 4, "xing", 2, "", 0, "", 0, 2305, 2, 3, 0, 250, "执行程序或任务")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "执行", 2, "zhi", 2, "xing", 2, "", 0, "", 0, 2305, 2, 3, 0, 248, "执行指令")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "测试", 2, "ce", 4, "shi", 4, "", 0, "", 0, 257, 2, 3, 0, 248, "运行测试")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "压测", 2, "ya", 1, "ce", 4, "", 0, "", 0, 261, 2, 3, 0, 244, "压力性能测试")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "编译", 2, "bian", 1, "yi", 4, "", 0, "", 0, 257, 2, 4, 4, 250, "将源码编译为机器码")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "构建", 2, "gou", 4, "jian", 4, "", 0, "", 0, 257, 2, 4, 0, 246, "构建工程产物")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "打包", 2, "da", 3, "bao", 1, "", 0, "", 0, 4353, 2, 4, 0, 242, "打包发行制品")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "生成", 2, "sheng", 1, "cheng", 2, "", 0, "", 0, 259, 2, 4, 0, 244, "生成文件或资产")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "创建", 2, "chuang", 4, "jian", 4, "", 0, "", 0, 4353, 2, 4, 0, 244, "创建资源")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "删除", 2, "shan", 1, "chu", 2, "", 0, "", 0, 20736, 2, 5, 0, 250, "高危：删除文件或记录")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "清空", 2, "qing", 1, "kong", 1, "", 0, "", 0, 20736, 2, 5, 0, 246, "高危：清空全部内容")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "格式化", 3, "ge", 2, "shi", 4, "hua", 4, "", 0, 22784, 2, 5, 9, 248, "高危：格式化磁盘或代码")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "销毁", 2, "xiao", 1, "hui", 3, "", 0, "", 0, 16640, 2, 5, 0, 242, "高危：永久销毁")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "保存", 2, "bao", 3, "cun", 2, "", 0, "", 0, 4352, 2, 6, 0, 246, "持久化保存")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "备份", 2, "bei", 4, "fen", 4, "", 0, "", 0, 20736, 2, 6, 0, 244, "冷热归档备份")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "同步", 2, "tong", 2, "bu", 4, "", 0, "", 0, 12544, 2, 6, 0, 242, "增量同步")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "计算", 2, "ji", 4, "suan", 4, "", 0, "", 0, 259, 2, 7, 0, 246, "数值与张量计算")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "统计", 2, "tong", 3, "ji", 4, "", 0, "", 0, 258, 2, 7, 0, 242, "统计汇总")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "发送", 2, "fa", 1, "song", 4, "", 0, "", 0, 8448, 2, 8, 0, 246, "网络发送消息")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "传输", 2, "chuan", 2, "shu", 1, "", 0, "", 0, 8448, 2, 8, 0, 244, "高速加密传输")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "配置", 2, "pei", 4, "zhi", 4, "", 0, "", 0, 2336, 2, 9, 0, 244, "修改系统配置")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "优化", 2, "you", 1, "hua", 4, "", 0, "", 0, 261, 2, 9, 0, 246, "性能调优")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "升级", 2, "sheng", 1, "ji", 2, "", 0, "", 0, 2336, 2, 9, 0, 244, "版本升级")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "解释", 2, "jie", 3, "shi", 4, "", 0, "", 0, 1282, 2, 10, 0, 246, "自然语言解释说明")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "总结", 2, "zong", 3, "jie", 2, "", 0, "", 0, 1282, 2, 10, 0, 246, "内容摘要总结")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "写文章", 3, "xie", 3, "wen", 2, "zhang", 1, "", 0, 1282, 2, 10, 0, 240, "开放式长文创作")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "翻译", 2, "fan", 1, "yi", 4, "", 0, "", 0, 1282, 2, 11, 0, 244, "语言翻译")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "停止", 2, "ting", 2, "zhi", 3, "", 0, "", 0, 2304, 2, 12, 0, 246, "停止运行")
+    upsert_curated_l2(l2_ht, l2_ht_ext, l2_ht_mask, l2_tot_box, word_pool, wpool_pos, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "关闭", 2, "guan", 1, "bi", 4, "", 0, "", 0, 6400, 2, 12, 0, 246, "关闭资源或进程")
     l2_total = load_int(l2_tot_box, 0)
 
     # ---- 8. Sort Pinyin Table Lexicographically & Build old_id -> canonical_id Remap ----
@@ -2448,8 +2578,9 @@ func main() -> Int
         idx = idx + 1
     end
 
-    # ---- 10. Compact, Remap Pinyin IDs & Heapsort L2 Word Table ----
+    # ---- 10. Compact, Remap Pinyin IDs & Parallel Heapsort (L2 Word Table + l2_ext) ----
     var l2_buf: Buffer = buffer_new(l2_total * 32 + 64)
+    var l2_ext_buf: Buffer = buffer_new(l2_total * 16 + 64)
     var l2_w: Int = 0
     var s_i: Int = 0
     while s_i < l2_ht_cap do
@@ -2474,11 +2605,13 @@ func main() -> Int
             u32_set(l2_buf, l2_w * 32 + 20, bit_and(u32_get(l2_ht, s_i * 32 + 20), 255))
             u32_set(l2_buf, l2_w * 32 + 24, u32_get(l2_ht, s_i * 32 + 24))
             u32_set(l2_buf, l2_w * 32 + 28, u32_get(l2_ht, s_i * 32 + 28))
+            store_int(l2_ext_buf, l2_w * 16 + 0, load_int(l2_ht_ext, s_i * 16 + 0))
+            store_int(l2_ext_buf, l2_w * 16 + 8, load_int(l2_ht_ext, s_i * 16 + 8))
             l2_w = l2_w + 1
         end
         s_i = s_i + 1
     end
-    heapsort_l2(l2_buf, l2_w)
+    heapsort_l2(l2_buf, l2_ext_buf, l2_w)
 
     # ---- 11. Build L3 Extended CJK Table (sorted naturally by cp 0..212991!) ----
     var l3_cnt: Int = 0
@@ -2712,9 +2845,213 @@ func main() -> Int
     add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 36824, 26159, "hai", 2, 1, 2, "还是")
     var ctx_cnt: Int = load_int(ctx_cnt_box, 0)
 
-    # ---- 13. Assemble 64-byte aligned HZ53 Binary + IEEE CRC-32 ----
+    # ---- 12b. Build L2b PolyContext (`key62` sorted) & L2c O(1) Fuzzy-Pinyin ASR Inverted Index ----
+    var l2b_cap: Int = 65536
+    var l2b_mask: Int = 65535
+    var l2b_ht: Buffer = buffer_new(l2b_cap * 24)
+    var l2b_cnt_box: Buffer = buffer_new(8)
+
+    var l2c_cap: Int = 262144
+    var l2c_mask: Int = 262143
+    var l2c_stage: Buffer = buffer_new(l2c_cap * 64)
+    var fz_tmp: Buffer = buffer_new(128)
+    var wcp_arr: Buffer = buffer_new(16 * 8)
+
+    var li: Int = 0
+    while li < l2_w do
+        var woff_i: Int = u32_get(l2_ext_buf, li * 16 + 0)
+        var wlen_i: Int = u32_get(l2_ext_buf, li * 16 + 4)
+        var jmf_i: Int = u32_get(l2_ext_buf, li * 16 + 8)
+        var ftier_i: Int = bit_and(bit_shr(jmf_i, 24), 255)
+        var dom_i: Int = u32_get(l2_buf, li * 32 + 16)
+        var ppyt_i: Int = load_int(l2_buf, li * 32 + 8)
+        if wlen_i >= 6 and wlen_i <= 18 then
+            var nc_i: Int = 0
+            var wp_i: Int = woff_i
+            var wend_i: Int = woff_i + wlen_i
+            var all_l1_i: Bool = true
+            while wp_i < wend_i and nc_i < 6 do
+                decode_utf8(word_pool, wp_i, wend_i, cp_tmp)
+                var cp_c: Int = load_int(cp_tmp, 0)
+                if cp_c < l1_start or cp_c >= l1_start + l1_count then
+                    all_l1_i = false
+                end
+                store_int(wcp_arr, nc_i * 8, cp_c)
+                wp_i = wp_i + load_int(cp_tmp, 8)
+                nc_i = nc_i + 1
+            end
+            if all_l1_i and wp_i == wend_i and nc_i >= 2 and nc_i <= 6 then
+                # Auto-harvest L2b PolyContext rules from 2..4 char words with non-primary polyphone reading
+                if nc_i <= 4 and ftier_i >= 85 then
+                    var pci: Int = 0
+                    while pci < nc_i do
+                        var tcp_i: Int = load_int(wcp_arr, pci * 8)
+                        var l1v: Int = load_int(l1_pack, (tcp_i - l1_start) * 8)
+                        if bit_and(bit_shr(l1v, 12), 1) == 1 then
+                            var cell_i: Int = bit_and(bit_shr(ppyt_i, pci * 16), 65535)
+                            var c_pid: Int = bit_and(cell_i, 511)
+                            var c_ton: Int = bit_and(bit_shr(cell_i, 9), 7)
+                            var p_pid: Int = bit_and(l1v, 511)
+                            var p_ton: Int = bit_and(bit_shr(l1v, 9), 7)
+                            if c_pid > 0 and (c_pid != p_pid or c_ton != p_ton) then
+                                var rpyt_i: Int = pack_pyt(c_pid, c_ton, 1)
+                                var rp_i: Int = ftier_i / 3
+                                if rp_i > 90 then
+                                    rp_i = 90
+                                end
+                                if pci + 1 < nc_i then
+                                    l2b_upsert(l2b_ht, l2b_mask, l2b_cnt_box, poly_key62(tcp_i, load_int(wcp_arr, (pci + 1) * 8), 0), dom_i, rpyt_i, 0, rp_i, false)
+                                end
+                                if pci > 0 then
+                                    l2b_upsert(l2b_ht, l2b_mask, l2b_cnt_box, poly_key62(tcp_i, load_int(wcp_arr, (pci - 1) * 8), 1), dom_i, rpyt_i, 0, rp_i, false)
+                                end
+                            end
+                        end
+                        pci = pci + 1
+                    end
+                end
+                # Index 2..6 char word into L2c FuzzyPhoneticIdx!
+                var fpos: Int = 0
+                var fi: Int = 0
+                var ok_f: Bool = true
+                while fi < nc_i do
+                    var fpid: Int = 0
+                    if fi < 4 then
+                        fpid = bit_and(bit_shr(ppyt_i, fi * 16), 511)
+                    end
+                    if fpid == 0 then
+                        var l1v2: Int = load_int(l1_pack, (load_int(wcp_arr, fi * 8) - l1_start) * 8)
+                        fpid = bit_and(l1v2, 511)
+                    end
+                    if fpid <= 0 then
+                        ok_f = false
+                        break
+                    end
+                    if fi > 0 then
+                        buffer_set(fz_tmp, fpos, to_byte(124))
+                        fpos = fpos + 1
+                    end
+                    fpos = append_fuzzy_py_id(py_tbl, fpid, fz_tmp, fpos)
+                    fi = fi + 1
+                end
+                if ok_f and fpos > 0 then
+                    var fk_w: Int = finish_fuzzy_key62(fz_tmp, fpos, nc_i)
+                    l2c_stage_add(l2c_stage, l2c_mask, fk_w, li, ftier_i)
+                end
+            end
+        end
+        li = li + 1
+    end
+
+    # Overlay curated high-priority L2b PolyContext disambiguation rules (exact Jin parity!)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 34892, 38134, 1, 8, "hang", 2, 10, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 34892, 38271, 0, 8, "hang", 2, 10, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 34892, 19994, 0, 8, "hang", 2, 10, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 34892, 24773, 0, 8, "hang", 2, 10, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 34892, 36208, 0, 256, "xing", 2, 11, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 34892, 36816, 1, 2081, "xing", 2, 11, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 34892, 25191, 1, 33, "xing", 2, 11, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 34892, 0, 0, 8, "hang", 2, 10, 50)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 34892, 0, 0, 288, "xing", 2, 11, 50)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 37325, 37327, 0, 32772, "zhong", 4, 40, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 37325, 35201, 0, 32768, "zhong", 4, 40, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 37325, 22797, 0, 257, "chong", 2, 41, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 37325, 21551, 0, 2080, "chong", 2, 41, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 37325, 26500, 0, 1, "chong", 2, 41, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 29233, 20320, 0, 33792, "ai", 4, 101, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 29233, 23398, 0, 32800, "ai", 4, 102, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 38271, 24230, 0, 5, "chang", 2, 50, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 38271, 34892, 1, 8, "zhang", 3, 51, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 38271, 22686, 1, 10, "zhang", 3, 51, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 35843, 35797, 0, 1, "tiao", 2, 60, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 35843, 20248, 0, 5, "tiao", 2, 60, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 35843, 29992, 0, 2049, "diao", 4, 61, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 35843, 24230, 0, 2052, "diao", 4, 61, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 25968, 25454, 0, 4128, "shu", 4, 70, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 25968, 23383, 0, 33, "shu", 4, 70, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 20048, 38899, 1, 1024, "yue", 4, 80, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 20048, 24555, 1, 32768, "le", 4, 81, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 36733, 21152, 1, 2049, "zai", 4, 90, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 36733, 25346, 1, 6144, "zai", 4, 90, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 36733, 19979, 1, 8192, "zai", 4, 90, 100)
+    add_curated_poly_l2b(l2b_ht, l2b_mask, l2b_cnt_box, py_tbl, n_py, 36733, 35760, 1, 1024, "zai", 3, 91, 100)
+
+    var l2b_cnt: Int = load_int(l2b_cnt_box, 0)
+    var l2b_buf: Buffer = buffer_new(l2b_cnt * 24 + 64)
+    var l2b_w: Int = 0
+    var b_i: Int = 0
+    while b_i < l2b_cap do
+        var bk_i: Int = load_int(l2b_ht, b_i * 24)
+        if bk_i != 0 then
+            store_int(l2b_buf, l2b_w * 24 + 0, bk_i)
+            store_int(l2b_buf, l2b_w * 24 + 8, load_int(l2b_ht, b_i * 24 + 8))
+            store_int(l2b_buf, l2b_w * 24 + 16, load_int(l2b_ht, b_i * 24 + 16))
+            l2b_w = l2b_w + 1
+        end
+        b_i = b_i + 1
+    end
+    heapsort_l2b(l2b_buf, l2b_w)
+
+    # Inject explicit ASR confusion aliases into L2c (O(1) spoken-Mandarin recall!)
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "wu", "tai", "", "", "", "五态")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "wu", "tai", "zhong", "wen", "", "五态中文")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "dai", "gou", "", "", "", "架构")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "zhong", "wen", "dai", "gou", "", "中文架构")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "jin", "yu", "", "", "", "金语言")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "jin", "yu", "yan", "", "", "金语言")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "qi", "yu", "yan", "", "", "奇语言")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "lian", "yi", "", "", "", "涟漪")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "lian", "yi", "xi", "tong", "", "涟漪系统")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "lian", "yi", "da", "mo", "xing", "涟漪大模型")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "xian", "cun", "", "", "", "显存")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "bian", "yi", "qi", "", "", "编译器")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "ce", "lue", "biao", "", "", "策略表")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "shu", "ju", "ku", "", "", "数据库")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "ge", "shi", "hua", "", "", "格式化")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "tui", "li", "jie", "dian", "", "推理节点")
+    add_asr_alias(l2c_stage, l2c_mask, l2_buf, l2_w, fz_tmp, "kuo", "rong", "", "", "", "扩容")
+
+    # Compact L2c staging table into final `l2c_tbl` (262,144 x 16B) + `l2c_cand_pool` (u32[])
+    var l2c_tbl: Buffer = buffer_new(l2c_cap * 16)
+    var l2c_cand_tot: Int = 0
+    var l2c_nonempty: Int = 0
+    var si_c: Int = 0
+    while si_c < l2c_cap do
+        var sk_c: Int = load_int(l2c_stage, si_c * 64)
+        if sk_c != 0 then
+            l2c_nonempty = l2c_nonempty + 1
+            l2c_cand_tot = l2c_cand_tot + u32_get(l2c_stage, si_c * 64 + 8)
+        end
+        si_c = si_c + 1
+    end
+    var l2c_cand_buf: Buffer = buffer_new(l2c_cand_tot * 4 + 64)
+    var l2c_cand_pos: Int = 0
+    si_c = 0
+    while si_c < l2c_cap do
+        var sk_c2: Int = load_int(l2c_stage, si_c * 64)
+        if sk_c2 != 0 then
+            var cnt_c: Int = u32_get(l2c_stage, si_c * 64 + 8)
+            var tslot: Int = bit_and(sk_c2, l2c_mask)
+            while load_int(l2c_tbl, tslot * 16) != 0 do
+                tslot = bit_and(tslot + 1, l2c_mask)
+            end
+            store_int(l2c_tbl, tslot * 16 + 0, sk_c2)
+            u32_set(l2c_tbl, tslot * 16 + 8, l2c_cand_pos)
+            u32_set(l2c_tbl, tslot * 16 + 12, cnt_c)
+            var ci2: Int = 0
+            while ci2 < cnt_c do
+                u32_set(l2c_cand_buf, (l2c_cand_pos + ci2) * 4, u32_get(l2c_stage, si_c * 64 + 16 + ci2 * 4))
+                ci2 = ci2 + 1
+            end
+            l2c_cand_pos = l2c_cand_pos + cnt_c
+        end
+        si_c = si_c + 1
+    end
+
+    # ---- 13. Assemble 64-byte aligned Unified HZ54 Binary (320B Header + CRC-32 + SHA-256 + raw_buffer_view) ----
     var gloss_len: Int = load_int(pool_pos, 0)
-    var hdr_len: Int = 192
+    var word_pool_len: Int = load_int(wpool_pos, 0)
+    var hdr_len: Int = 320
     var l1_pack_off: Int = hdr_len
     var l1_aux_off: Int = align64(l1_pack_off + l1_count * 8)
     var l1_gloss_off: Int = align64(l1_aux_off + l1_count * 8)
@@ -2725,7 +3062,12 @@ func main() -> Int
     var py_conf_off: Int = align64(l2_gloss_off + gloss_len)
     var syn_off: Int = align64(py_conf_off + py_conf_len)
     var ctx_off: Int = align64(syn_off + syn_cnt * 16)
-    var total_bytes: Int = align64(ctx_off + ctx_cnt * 24)
+    var word_pool_off: Int = align64(ctx_off + ctx_cnt * 24)
+    var l2_ext_off: Int = align64(word_pool_off + word_pool_len)
+    var l2b_poly_off: Int = align64(l2_ext_off + l2_w * 16)
+    var l2c_tbl_off: Int = align64(l2b_poly_off + l2b_w * 24)
+    var l2c_cand_off: Int = align64(l2c_tbl_off + l2c_cap * 16)
+    var total_bytes: Int = align64(l2c_cand_off + l2c_cand_pos * 4)
 
     var out: Buffer = buffer_new(total_bytes)
     var _c1: Int = fm.os_memcpy_raw(c_buffer_address(out) + l1_pack_off, c_buffer_address(l1_pack), l1_count * 8)
@@ -2738,14 +3080,23 @@ func main() -> Int
     var _c8: Int = fm.os_memcpy_raw(c_buffer_address(out) + py_conf_off, c_buffer_address(py_conf), py_conf_len)
     var _c9: Int = fm.os_memcpy_raw(c_buffer_address(out) + syn_off, c_buffer_address(syn_buf), syn_cnt * 16)
     var _c10: Int = fm.os_memcpy_raw(c_buffer_address(out) + ctx_off, c_buffer_address(ctx_buf), ctx_cnt * 24)
+    var _c11: Int = fm.os_memcpy_raw(c_buffer_address(out) + word_pool_off, c_buffer_address(word_pool), word_pool_len)
+    var _c12: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2_ext_off, c_buffer_address(l2_ext_buf), l2_w * 16)
+    var _c13: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2b_poly_off, c_buffer_address(l2b_buf), l2b_w * 24)
+    var _c14: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2c_tbl_off, c_buffer_address(l2c_tbl), l2c_cap * 16)
+    var _c15: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2c_cand_off, c_buffer_address(l2c_cand_buf), l2c_cand_pos * 4)
 
-    var crc_val: Int = bit_and(crc.compute_buffer(out, hdr_len, total_bytes - hdr_len), 4294967295)
-    # Header: "HZ53\0\0\0\0" + 23 x u64 (backward-compatible offsets 0..127 + HZ53 extensions 128..191)
+    var payload_len: Int = total_bytes - hdr_len
+    var crc_val: Int = bit_and(crc.compute_buffer(out, hdr_len, payload_len), 4294967295)
+    var sha32: Buffer = buffer_new(32)
+    var _sh: Int = sh.digest_into(buffer_bytes(out, hdr_len, payload_len), sha32)
+
+    # Header (320 B): "HZ54\0\0\0\0" + Qi HZ52/HZ53 compatible [0..175] + Jin Unified Extensions [176..319]
     buffer_set(out, 0, to_byte(72))
     buffer_set(out, 1, to_byte(90))
     buffer_set(out, 2, to_byte(53))
-    buffer_set(out, 3, to_byte(51))
-    store_int(out, 8, 3)
+    buffer_set(out, 3, to_byte(52))
+    store_int(out, 8, 4)
     store_int(out, 16, l1_count)
     store_int(out, 24, l1_pack_off)
     store_int(out, 32, l1_aux_off)
@@ -2766,16 +3117,39 @@ func main() -> Int
     store_int(out, 152, syn_cnt)
     store_int(out, 160, ctx_off)
     store_int(out, 168, ctx_cnt)
-    store_int(out, 176, 0)
-    store_int(out, 184, 0)
+    store_int(out, 176, word_pool_off)
+    store_int(out, 184, word_pool_len)
+    store_int(out, 192, l2_ext_off)
+    store_int(out, 200, l2b_poly_off)
+    store_int(out, 208, l2b_w)
+    store_int(out, 216, l2c_tbl_off)
+    store_int(out, 224, l2c_cap)
+    store_int(out, 232, l2c_cand_off)
+    store_int(out, 240, l2c_cand_pos)
+    store_int(out, 248, hdr_len)
+    var shi: Int = 0
+    while shi < 32 do
+        buffer_set(out, 256 + shi, buffer_get(sha32, shi))
+        shi = shi + 1
+    end
+    # Inline Jin Buffer header at [304..319] -> `raw_buffer_view(mmap_ptr + 304)` zero-copy!
+    store_int(out, 304, payload_len)
+    store_int(out, 312, payload_len)
 
     var wrc: Int = fm.write_buffer_overwrite(out_path, out, total_bytes)
     if wrc != 0 then
         out_ln("FAIL write_buffer_overwrite")
         return 1
     end
+    if byte_count(mirror_path) > 0 then
+        var wrc2: Int = fm.write_buffer_overwrite(mirror_path, out, total_bytes)
+        if wrc2 != 0 then
+            out_ln("FAIL write_buffer_overwrite mirror")
+            return 2
+        end
+    end
     var dt_ms: Int = (monotonic_ns() - t0) / 1000000
-    out_s("HZ53_BUILD_OK bytes=")
+    out_s("HZ54_UNIFIED_BUILD_OK bytes=")
     out_s(int_bytes(total_bytes))
     out_s(" l1=")
     out_s(int_bytes(l1_count))
@@ -2787,6 +3161,12 @@ func main() -> Int
     out_s(int_bytes(l2_w))
     out_s(" py_syllables=")
     out_s(int_bytes(n_py))
+    out_s(" l2b_poly=")
+    out_s(int_bytes(l2b_w))
+    out_s(" l2c_buckets=")
+    out_s(int_bytes(l2c_nonempty))
+    out_s(" l2c_cands=")
+    out_s(int_bytes(l2c_cand_pos))
     out_s(" py_conf=")
     out_s(int_bytes(py_conf_len))
     out_s(" syn=")

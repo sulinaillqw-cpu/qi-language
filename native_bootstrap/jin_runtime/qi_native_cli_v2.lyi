@@ -18,6 +18,7 @@ import nsr from "std/jin_ns_ring.lyi"
 import kv from "qi_vm_kernel_fast.lyi"
 import jit from "qi_v17_jit_x64.lyi"
 import hz from "qi_hanzi5_soa.lyi"
+import hzdoc from "std/hzdoc_codec.lyi"
 
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
@@ -273,6 +274,36 @@ func read_file_bytes(path: Bytes) -> Bytes
     return buffer_bytes(b, 0, n)
 end
 
+# Transparent source reader: supports UTF-8 `.qi` AND native fixed-width `.hzdoc` (`HZDC1\0\0\0`)!
+# Verifies CRC-32 and decodes `.hzdoc` losslessly into UTF-8 -> bit-for-bit identical `.lybc v17` SHA-256!
+func read_source_bytes(path: Bytes) -> Bytes
+    var lb: Buffer = buffer_new(8)
+    var b: Buffer = read_file_buf(path, lb)
+    var n: Int = load_int(lb, 0)
+    if n <= 0 then
+        return ""
+    end
+    if hzdoc.hzdoc_is_magic(b, n) then
+        if hzdoc.hzdoc_verify(b, n, false) != 0 then
+            err_ln(concat2("ERR: .hzdoc CRC-32 verification failed: ", path))
+            return ""
+        end
+        var ulen: Int = hzdoc.hzdoc_utf8_len(b)
+        if ulen < 0 or ulen > 33554432 then
+            err_ln(concat2("ERR: invalid .hzdoc length: ", path))
+            return ""
+        end
+        var out_u: Buffer = buffer_new(ulen + 16)
+        var got: Int = hzdoc.hzdoc_decode_to_utf8(b, n, out_u, 0, ulen + 8)
+        if got < 0 then
+            err_ln(concat2("ERR: .hzdoc decode failed: ", path))
+            return ""
+        end
+        return buffer_bytes(out_u, 0, got)
+    end
+    return buffer_bytes(b, 0, n)
+end
+
 func parent_dir(path: Bytes) -> Bytes
     var n: Int = byte_count(path)
     var i: Int = n - 1
@@ -474,6 +505,14 @@ func resolve_module_file(mod_path: Bytes, entry_dir: Bytes, repo_root: Bytes) ->
     if fs.fs_exists(p_same) then
         return p_same
     end
+    var p_same_hz: Bytes = concat3(entry_dir, "/", concat2(mod_path, ".hzdoc"))
+    if fs.fs_exists(p_same_hz) then
+        return p_same_hz
+    end
+    var p_sib_hz: Bytes = concat3(entry_dir, "/../src/", concat2(mod_path, ".hzdoc"))
+    if fs.fs_exists(p_sib_hz) then
+        return p_sib_hz
+    end
     return ""
 end
 
@@ -575,7 +614,7 @@ func collect_imports_rec(
                     var fpath: Bytes = resolve_module_file(mpath, entry_dir, repo_root)
                     if byte_count(fpath) > 0 then
                         seen_add(seen_buf, seen_len_box, mpath)
-                        var msrc: Bytes = read_file_bytes(fpath)
+                        var msrc: Bytes = read_source_bytes(fpath)
                         collect_imports_rec(msrc, entry_dir, repo_root, seen_buf, seen_len_box, out_buf, out_pos_box, dep_cnt_box, depth + 1)
                         var op: Int = load_int(out_pos_box, 0)
                         op = buf_append_bytes(out_buf, op, "//@@MODULE:")
@@ -622,7 +661,7 @@ func src_has_import_stmt(src: Bytes) -> Bool
 end
 
 func build_bundled_source(entry_path: Bytes, opt_prefix: Bytes, out_len_box: Buffer) -> Buffer
-    var src: Bytes = read_file_bytes(entry_path)
+    var src: Bytes = read_source_bytes(entry_path)
     var slen: Int = byte_count(src)
     if slen <= 0 then
         store_int(out_len_box, 0, -1)
@@ -1825,6 +1864,21 @@ func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: I
     var bin: Buffer = compile_buf_to_lybc_cached(sbuf, slen, no_cache, blb)
     var blen: Int = load_int(blb, 0)
     if blen <= 0 then
+        var chk_lr: Buffer = buffer_new(8)
+        var chk_rr: Buffer = check_buf_json_cached(sbuf, slen, true, chk_lr)
+        var chk_nr: Int = load_int(chk_lr, 0)
+        if chk_nr > 0 then
+            var chk_sr: Bytes = buffer_bytes(chk_rr, 0, chk_nr)
+            if not starts_with(chk_sr, "{\"ok\":true") then
+                var zh_hr: Buffer = buffer_new(2048)
+                store_int(zh_hr, 0, 0)
+                var _augr: Bytes = hz5_augment_check_error(sbuf, slen, chk_sr, zh_hr)
+                var zhlr: Int = load_int(zh_hr, 0)
+                if zhlr > 0 and hz5_has_non_ascii(buffer_bytes(sbuf, 0, slen)) then
+                    err_ln(buffer_bytes(zh_hr, 8, zhlr))
+                end
+            end
+        end
         return 3
     end
     var prog: Buffer = kv.lybc_load_bytes(bin, blen)
@@ -2371,13 +2425,21 @@ func cmd_hanzi5_bench() -> Int
     var l1_cnt: Int = 0
     var l2_cnt: Int = 0
     var l3_cnt: Int = 0
+    var ver_hz: Int = 0
+    var l2b_cnt: Int = 0
+    var sha_ok: Int = 0
     if use_real then
         if hz.hz5_verify_crc(hz_buf) then
             crc_ok = 1
         end
+        ver_hz = hz.hz5_version(hz_buf)
         l1_cnt = hz.hz5_l1_count(hz_buf)
         l2_cnt = hz.hz5_l2_word_count(hz_buf)
         l3_cnt = hz.hz5_l3_count(hz_buf)
+        l2b_cnt = hz.hz5_l2b_count(hz_buf)
+        if ver_hz >= 4 and hz.hz5_verify_sha256(hz_buf) then
+            sha_ok = 1
+        end
     end
     var n_chars: Int = 65536
     var utf8: Buffer = buffer_new(n_chars * 3 + 16)
@@ -2473,6 +2535,12 @@ func cmd_hanzi5_bench() -> Int
     out_i(l3_cnt)
     out_s(" crc_ok=")
     out_i(crc_ok)
+    out_s(" ver=")
+    out_i(ver_hz)
+    out_s(" l2b=")
+    out_i(l2b_cnt)
+    out_s(" sha256_ok=")
+    out_i(sha_ok)
     out_ln("")
     return 0
 end
@@ -2888,10 +2956,10 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
         err_ln("ERR: failed to load intent policy")
         return 2
     end
-    # Build declarative Chinese Intent Schema from `.qi` policy directives + optional `--schema` + optional `--pack`!
+    # Build declarative Chinese Intent Schema from `.qi`/`.hzdoc` policy directives + optional `--schema` + optional `--pack`!
     var sch: Buffer = hz.hz5_schema_new()
-    if byte_count(policy_opt) > 3 and ends_with(policy_opt, ".qi") then
-        var psrc: Bytes = read_file_bytes(policy_opt)
+    if byte_count(policy_opt) > 3 and (ends_with(policy_opt, ".qi") or ends_with(policy_opt, ".hzdoc")) then
+        var psrc: Bytes = read_source_bytes(policy_opt)
         var pslen: Int = byte_count(psrc)
         if pslen > 0 then
             var psbuf: Buffer = buffer_new(pslen + 8)
@@ -3199,7 +3267,176 @@ func cmd_hanzi5_entry(ac: Int) -> Int
     if str_eq(sub, "normalize") and ac >= 3 then
         return cmd_hanzi5_normalize(get_arg(2))
     end
-    err_ln("Usage: qi-native hanzi5 [bench | lookup <char/word> [--pack <file.hz5p>] | disambig <sentence> | normalize <text>]")
+    if str_eq(sub, "fuzzy") and ac >= 3 then
+        var hz_f: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+        if not hz.hz5_ok(hz_f) then
+            err_ln("ERR: hanzi5_full.hz5 not found")
+            return 2
+        end
+        var phr: Bytes = get_arg(2)
+        var dom_m: Int = 35
+        if ac >= 4 then
+            dom_m = parse_int_arg(get_arg(3), 35)
+        end
+        var plen: Int = byte_count(phr)
+        var pbuf: Buffer = buffer_new(plen + 8)
+        var _pc: Int = hz5_buf_set_str(pbuf, 0, phr)
+        var obuf: Buffer = buffer_new(128)
+        var m32: Buffer = buffer_new(32)
+        var olen: Int = hz.hz5_l2c_fuzzy_correct(hz_f, pbuf, 0, plen, dom_m, obuf, 120, m32)
+        out_s("HZ54_FUZZY input=")
+        out_s(phr)
+        out_s(" resolved=")
+        if olen > 0 then
+            out_s(buffer_bytes(obuf, 0, olen))
+        else
+            out_s(phr)
+        end
+        out_s(" corrected=")
+        out_i(load_int(m32, 0))
+        out_s(" score=")
+        out_i(load_int(m32, 16))
+        out_s(" dom=")
+        out_i(load_int(m32, 24))
+        out_ln("")
+        return 0
+    end
+    err_ln("Usage: qi-native hanzi5 [bench | lookup <char/word> [--pack <file.hz5p>] | disambig <sentence> | normalize <text> | fuzzy <phrase> [dom_mask]]")
+    return 1
+end
+
+# ---- Native `.hzdoc` Fixed-Width Chinese Document & Source CLI (`encode` / `decode` / `info`) ----
+func cmd_hzdoc_entry(ac: Int) -> Int
+    if ac < 3 then
+        err_ln("Usage: qi-native hzdoc [encode <in.qi> <out.hzdoc> [--soa] | decode <in.hzdoc> <out.qi> | info <file.hzdoc>]")
+        return 1
+    end
+    var sub: Bytes = get_arg(1)
+    if str_eq(sub, "encode") and ac >= 4 then
+        var in_p: Bytes = get_arg(2)
+        var out_p: Bytes = get_arg(3)
+        var with_soa: Bool = false
+        if ac >= 5 and str_eq(get_arg(4), "--soa") then
+            with_soa = true
+        end
+        var lb: Buffer = buffer_new(8)
+        var sbuf: Buffer = read_file_buf(in_p, lb)
+        var slen: Int = load_int(lb, 0)
+        if slen < 0 then
+            err_ln(concat2("ERR: cannot read input: ", in_p))
+            return 2
+        end
+        var l1_buf: Buffer = buffer_new(8)
+        var l1_off: Int = 0
+        if with_soa then
+            var hz_e: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+            if hz.hz5_ok(hz_e) then
+                l1_buf = hz_e
+                l1_off = load_int(hz_e, 24)
+            end
+        end
+        var info3: Buffer = buffer_new(24)
+        var need: Int = hzdoc.hzdoc_measure_utf8(sbuf, 0, slen, with_soa, info3)
+        if need < 128 then
+            err_ln("ERR: hzdoc_measure_utf8 failed")
+            return 3
+        end
+        var dst: Buffer = buffer_new(need + 64)
+        var wlen: Int = hzdoc.hzdoc_encode_from_utf8(sbuf, 0, slen, with_soa, true, l1_buf, l1_off, dst)
+        if wlen < 128 then
+            err_ln("ERR: hzdoc_encode_from_utf8 failed")
+            return 4
+        end
+        if fm.write_buffer_overwrite(out_p, dst, wlen) != 0 then
+            err_ln(concat2("ERR: write failed: ", out_p))
+            return 5
+        end
+        var pct: Int = 100
+        if slen > 0 then
+            pct = (wlen * 100) / slen
+        end
+        out_s("HZDOC_ENCODE_OK chars=")
+        out_i(hzdoc.hzdoc_char_count(dst))
+        out_s(" utf8_bytes=")
+        out_i(slen)
+        out_s(" hzdoc_bytes=")
+        out_i(wlen)
+        out_s(" size_pct=")
+        out_i(pct)
+        out_s(" out=")
+        out_ln(out_p)
+        return 0
+    end
+    if str_eq(sub, "decode") and ac >= 4 then
+        var in_d: Bytes = get_arg(2)
+        var out_d: Bytes = get_arg(3)
+        var lb_d: Buffer = buffer_new(8)
+        var dbuf: Buffer = read_file_buf(in_d, lb_d)
+        var dlen: Int = load_int(lb_d, 0)
+        if dlen < 128 or not hzdoc.hzdoc_is_magic(dbuf, dlen) then
+            err_ln(concat2("ERR: not a valid .hzdoc file: ", in_d))
+            return 2
+        end
+        if hzdoc.hzdoc_verify(dbuf, dlen, true) != 0 then
+            err_ln("ERR: .hzdoc CRC-32 / SHA-256 verification failed")
+            return 3
+        end
+        var ulen_d: Int = hzdoc.hzdoc_utf8_len(dbuf)
+        var ubuf: Buffer = buffer_new(ulen_d + 16)
+        var got_d: Int = hzdoc.hzdoc_decode_to_utf8(dbuf, dlen, ubuf, 0, ulen_d + 8)
+        if got_d < 0 then
+            err_ln("ERR: .hzdoc decode failed")
+            return 4
+        end
+        if fm.write_buffer_overwrite(out_d, ubuf, got_d) != 0 then
+            err_ln(concat2("ERR: write failed: ", out_d))
+            return 5
+        end
+        out_s("HZDOC_DECODE_OK chars=")
+        out_i(hzdoc.hzdoc_char_count(dbuf))
+        out_s(" utf8_bytes=")
+        out_i(got_d)
+        out_s(" out=")
+        out_ln(out_d)
+        return 0
+    end
+    if str_eq(sub, "info") and ac >= 3 then
+        var in_i: Bytes = get_arg(2)
+        var lb_i: Buffer = buffer_new(8)
+        var ibuf: Buffer = read_file_buf(in_i, lb_i)
+        var ilen: Int = load_int(lb_i, 0)
+        if ilen < 128 or not hzdoc.hzdoc_is_magic(ibuf, ilen) then
+            err_ln(concat2("ERR: not a valid .hzdoc file: ", in_i))
+            return 2
+        end
+        var v_crc: Int = 0
+        if hzdoc.hzdoc_verify(ibuf, ilen, false) == 0 then
+            v_crc = 1
+        end
+        var v_sha: Int = 0
+        if hzdoc.hzdoc_verify(ibuf, ilen, true) == 0 then
+            v_sha = 1
+        end
+        var has_s: Int = 0
+        if hzdoc.hzdoc_has_soa(ibuf) then
+            has_s = 1
+        end
+        out_s("HZDOC_INFO chars=")
+        out_i(hzdoc.hzdoc_char_count(ibuf))
+        out_s(" utf8_bytes=")
+        out_i(hzdoc.hzdoc_utf8_len(ibuf))
+        out_s(" hzdoc_bytes=")
+        out_i(hzdoc.hzdoc_total_bytes(ibuf))
+        out_s(" crc_ok=")
+        out_i(v_crc)
+        out_s(" sha256_ok=")
+        out_i(v_sha)
+        out_s(" has_soa=")
+        out_i(has_s)
+        out_ln("")
+        return 0
+    end
+    err_ln("Usage: qi-native hzdoc [encode <in.qi> <out.hzdoc> [--soa] | decode <in.hzdoc> <out.qi> | info <file.hzdoc>]")
     return 1
 end
 
@@ -4928,7 +5165,7 @@ func main() -> Int
     end
     var cmd: Bytes = get_arg(0)
     if str_eq(cmd, "version") or str_eq(cmd, "--version") or str_eq(cmd, "-V") then
-        out_ln("qi 2.5.0-native (0% Rust, 0% CRT, AVX-512 IFMA + SHA-NI + BMI2/ADX + AOT qic_v2 + Pure Jin v17 VM + ShmNsRing + HZ53 103K Five-State Intent DSL & Bilingual Stdlib, latest artifact v17)")
+        out_ln("qi 2.5.0-native (0% Rust, 0% CRT, AVX-512 IFMA + SHA-NI + BMI2/ADX + AOT qic_v2 + Pure Jin v17 VM + ShmNsRing + Unified HZ54 103K Five-State + Native .hzdoc + Intent DSL & Bilingual Stdlib, latest artifact v17)")
         return 0
     end
     if str_eq(cmd, "help") or str_eq(cmd, "--help") or str_eq(cmd, "-h") then
@@ -4957,6 +5194,9 @@ func main() -> Int
     end
     if str_eq(cmd, "hanzi5") then
         return cmd_hanzi5_entry(ac)
+    end
+    if str_eq(cmd, "hzdoc") then
+        return cmd_hzdoc_entry(ac)
     end
     if str_eq(cmd, "daemon") then
         return cmd_daemon_entry(ac)
@@ -5007,8 +5247,13 @@ func main() -> Int
                         lang_c = get_arg(ci + 1)
                         ci = ci + 2
                     else
-                        fpath_c = a
-                        ci = ci + 1
+                        if str_eq(a, "--diag=zh") or str_eq(a, "--diag=pretty-zh") then
+                            lang_c = "zh"
+                            ci = ci + 1
+                        else
+                            fpath_c = a
+                            ci = ci + 1
+                        end
                     end
                 end
             end
@@ -5135,6 +5380,21 @@ func main() -> Int
         end
         var blen_b: Int = load_int(blb_b, 0)
         if blen_b <= 0 then
+            var chk_lb: Buffer = buffer_new(8)
+            var chk_rb: Buffer = check_buf_json_cached(sbuf_b, load_int(slb_b, 0), true, chk_lb)
+            var chk_ln: Int = load_int(chk_lb, 0)
+            if chk_ln > 0 then
+                var chk_s: Bytes = buffer_bytes(chk_rb, 0, chk_ln)
+                if not starts_with(chk_s, "{\"ok\":true") then
+                    var zh_hb: Buffer = buffer_new(2048)
+                    store_int(zh_hb, 0, 0)
+                    var _aug: Bytes = hz5_augment_check_error(sbuf_b, load_int(slb_b, 0), chk_s, zh_hb)
+                    var zhl: Int = load_int(zh_hb, 0)
+                    if zhl > 0 and hz5_has_non_ascii(buffer_bytes(sbuf_b, 0, load_int(slb_b, 0))) then
+                        err_ln(buffer_bytes(zh_hb, 8, zhl))
+                    end
+                end
+            end
             return 3
         end
         var wr_b: Int = fm.write_file_overwrite(out_b, buffer_bytes(bin_b, 0, blen_b))
