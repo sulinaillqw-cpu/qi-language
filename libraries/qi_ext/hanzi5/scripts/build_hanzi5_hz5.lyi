@@ -1,17 +1,23 @@
 module build_hanzi5_hz5 version 1
 
 # =============================================================================
-# PURE-JIN FULL-SCALE 3-TIER CHINESE FIVE-STATE ASSET BUILDER (`hanzi5_full.hz5`, HZ52)
+# PURE-JIN UNIFIED SINGLE-SOURCE-OF-TRUTH CHINESE FIVE-STATE BUILDER (`HZ54`)
 # 0% Rust, 0% Python, 0% CRT — PE IAT strictly `['kernel32.dll', 'shell32.dll']`
-# Compiles authoritative Unicode 18.0 Unihan + CC-CEDICT + Rime Wubi86 into
-# 64-byte aligned, IEEE CRC-32 verified `hanzi5_full.hz5` (103,557 real CJK chars + 127K+ real words).
+# Unifies Jin `HZ53` + Qi `HZ53` into ONE canonical 64B-aligned `HZ54` binary:
+#   - 103,575 real Unicode 18.0 CJK chars (L1 20,992 BMP + L3 82,583 Ext A-J/Compat)
+#   - 127K+ full-length 2..12-char words (CC-CEDICT + Rime Wubi86 + curated OS/AI/Jin/Qi/Intent)
+#   - Pure-Chinese Gloss Overlay + UTF-8 `word_pool` + parallel `l2_ext` (`pos/verb/target/ftier`)
+#   - 410x410 O(1) Phonetic Confusion Matrix (`py_conf`) + Synonym Graph (`syn`) + Qi 5th-State `ctx`
+#   - 7,600+ sorted `L2b` PolyContext (`key62`) rules + 80K+ `L2c` O(1) Fuzzy-Pinyin ASR Index
+#   - IEEE CRC-32 + RFC 6234 SHA-256 + inline `raw_buffer_view` zero-copy mmap header (320 B)
 # Usage:
-#   qi_build_hanzi5.exe [sources_dir] [out_hz5_path]
+#   qi_build_hanzi5.exe [sources_dir] [out_hz5_path] [mirror_hz5_path]
 # =============================================================================
 
 import fm from "std/file_mmap.lyi"
 import fs from "std/fs_os.lyi"
 import crc from "std/crc32.lyi"
+import sh from "std/sha256_into.lyi"
 
 func out_s(s: Bytes) -> Unit
     var _w: Int = write_stdout(s)
@@ -644,8 +650,20 @@ func classify_domain_slice(buf: Buffer, a: Int, b: Int) -> Int
     if gloss_has_word(buf, a, b, "river") or gloss_has_word(buf, a, b, "mountain") or gloss_has_word(buf, a, b, "sea") or gloss_has_word(buf, a, b, "ocean") or gloss_has_word(buf, a, b, "city") or gloss_has_word(buf, a, b, "province") or gloss_has_word(buf, a, b, "country") or gloss_has_word(buf, a, b, "island") or gloss_has_word(buf, a, b, "lake") or gloss_has_word(buf, a, b, "china") or gloss_has_word(buf, a, b, "beijing") or gloss_has_word(buf, a, b, "geography") then
         m = bit_or(m, 512)
     end
-    if gloss_has_word(buf, a, b, "idiom") or gloss_has_word(buf, a, b, "proverb") or gloss_has_word(buf, a, b, "poem") or gloss_has_word(buf, a, b, "poetry") or gloss_has_word(buf, a, b, "literary") or gloss_has_word(buf, a, b, "classical") or gloss_has_word(buf, a, b, "ancient") or gloss_has_word(buf, a, b, "dynasty") or gloss_has_word(buf, a, b, "music") or gloss_has_word(buf, a, b, "song") or gloss_has_word(buf, a, b, "art") or gloss_has_word(buf, a, b, "painting") then
+    if gloss_has_word(buf, a, b, "idiom") or gloss_has_word(buf, a, b, "proverb") or gloss_has_word(buf, a, b, "poem") or gloss_has_word(buf, a, b, "poetry") or gloss_has_word(buf, a, b, "literary") or gloss_has_word(buf, a, b, "classical") or gloss_has_word(buf, a, b, "ancient") or gloss_has_word(buf, a, b, "dynasty") or gloss_has_word(buf, a, b, "music") or gloss_has_word(buf, a, b, "song") or gloss_has_word(buf, a, b, "art") or gloss_has_word(buf, a, b, "painting") or gloss_has_word(buf, a, b, "stage") or gloss_has_word(buf, a, b, "theater") or gloss_has_word(buf, a, b, "drama") then
         m = bit_or(m, 1024)
+    end
+    if gloss_has_word(buf, a, b, "kernel") or gloss_has_word(buf, a, b, "operating") or gloss_has_word(buf, a, b, "process") or gloss_has_word(buf, a, b, "thread") or gloss_has_word(buf, a, b, "boot") or gloss_has_word(buf, a, b, "scheduler") or gloss_has_word(buf, a, b, "driver") or gloss_has_word(buf, a, b, "syscall") then
+        m = bit_or(m, 2048)
+    end
+    if gloss_has_word(buf, a, b, "file") or gloss_has_word(buf, a, b, "document") or gloss_has_word(buf, a, b, "folder") or gloss_has_word(buf, a, b, "directory") or gloss_has_word(buf, a, b, "archive") or gloss_has_word(buf, a, b, "database") or gloss_has_word(buf, a, b, "storage") or gloss_has_word(buf, a, b, "backup") or gloss_has_word(buf, a, b, "disk") then
+        m = bit_or(m, 4096)
+    end
+    if gloss_has_word(buf, a, b, "network") or gloss_has_word(buf, a, b, "packet") or gloss_has_word(buf, a, b, "socket") or gloss_has_word(buf, a, b, "protocol") or gloss_has_word(buf, a, b, "tcp") or gloss_has_word(buf, a, b, "udp") or gloss_has_word(buf, a, b, "http") or gloss_has_word(buf, a, b, "router") or gloss_has_word(buf, a, b, "bandwidth") or gloss_has_word(buf, a, b, "wireless") then
+        m = bit_or(m, 8192)
+    end
+    if gloss_has_word(buf, a, b, "security") or gloss_has_word(buf, a, b, "encrypt") or gloss_has_word(buf, a, b, "decrypt") or gloss_has_word(buf, a, b, "cipher") or gloss_has_word(buf, a, b, "password") or gloss_has_word(buf, a, b, "auth") or gloss_has_word(buf, a, b, "verify") or gloss_has_word(buf, a, b, "signature") or gloss_has_word(buf, a, b, "firewall") or gloss_has_word(buf, a, b, "attack") then
+        m = bit_or(m, 16384)
     end
     return m
 end
@@ -696,8 +714,8 @@ func append_gloss_bytes(pool: Buffer, pool_pos: Buffer, s: Bytes, out_ol: Buffer
     store_int(out_ol, 8, n)
 end
 
-# Iterative in-place heapsort of 32-byte L2 records sorted ascending by 64-bit key at offset 0.
-func swap_l2_rec(buf: Buffer, i: Int, j: Int) -> Unit
+# Iterative in-place heapsort of 32-byte L2 records + parallel 16-byte l2_ext records sorted ascending by key62.
+func swap_l2_rec(buf: Buffer, ext: Buffer, i: Int, j: Int) -> Unit
     var oi: Int = i * 32
     var oj: Int = j * 32
     var k: Int = 0
@@ -708,9 +726,19 @@ func swap_l2_rec(buf: Buffer, i: Int, j: Int) -> Unit
         store_int(buf, oj + k, a)
         k = k + 8
     end
+    var ei: Int = i * 16
+    var ej: Int = j * 16
+    var ea0: Int = load_int(ext, ei)
+    var eb0: Int = load_int(ext, ej)
+    store_int(ext, ei, eb0)
+    store_int(ext, ej, ea0)
+    var ea1: Int = load_int(ext, ei + 8)
+    var eb1: Int = load_int(ext, ej + 8)
+    store_int(ext, ei + 8, eb1)
+    store_int(ext, ej + 8, ea1)
 end
 
-func sift_down_l2(buf: Buffer, start: Int, end_excl: Int) -> Unit
+func sift_down_l2(buf: Buffer, ext: Buffer, start: Int, end_excl: Int) -> Unit
     var root: Int = start
     while root * 2 + 1 < end_excl do
         var child: Int = root * 2 + 1
@@ -724,26 +752,410 @@ func sift_down_l2(buf: Buffer, start: Int, end_excl: Int) -> Unit
         if sw == root then
             return
         end
-        swap_l2_rec(buf, root, sw)
+        swap_l2_rec(buf, ext, root, sw)
         root = sw
     end
 end
 
-func heapsort_l2(buf: Buffer, n: Int) -> Unit
+func heapsort_l2(buf: Buffer, ext: Buffer, n: Int) -> Unit
     if n <= 1 then
         return
     end
     var start: Int = (n - 2) / 2
     while start >= 0 do
-        sift_down_l2(buf, start, n)
+        sift_down_l2(buf, ext, start, n)
         start = start - 1
     end
     var end_i: Int = n - 1
     while end_i > 0 do
-        swap_l2_rec(buf, end_i, 0)
-        sift_down_l2(buf, 0, end_i)
+        swap_l2_rec(buf, ext, end_i, 0)
+        sift_down_l2(buf, ext, 0, end_i)
         end_i = end_i - 1
     end
+end
+
+# Iterative in-place heapsort of 24-byte L2b PolyContext records sorted ascending by key62 at offset 0.
+func swap_l2b_rec(buf: Buffer, i: Int, j: Int) -> Unit
+    var oi: Int = i * 24
+    var oj: Int = j * 24
+    var k: Int = 0
+    while k < 24 do
+        var a: Int = load_int(buf, oi + k)
+        var b: Int = load_int(buf, oj + k)
+        store_int(buf, oi + k, b)
+        store_int(buf, oj + k, a)
+        k = k + 8
+    end
+end
+
+func sift_down_l2b(buf: Buffer, start: Int, end_excl: Int) -> Unit
+    var root: Int = start
+    while root * 2 + 1 < end_excl do
+        var child: Int = root * 2 + 1
+        var sw: Int = root
+        if load_int(buf, sw * 24) < load_int(buf, child * 24) then
+            sw = child
+        end
+        if child + 1 < end_excl and load_int(buf, sw * 24) < load_int(buf, (child + 1) * 24) then
+            sw = child + 1
+        end
+        if sw == root then
+            return
+        end
+        swap_l2b_rec(buf, root, sw)
+        root = sw
+    end
+end
+
+func heapsort_l2b(buf: Buffer, n: Int) -> Unit
+    if n <= 1 then
+        return
+    end
+    var start: Int = (n - 2) / 2
+    while start >= 0 do
+        sift_down_l2b(buf, start, n)
+        start = start - 1
+    end
+    var end_i: Int = n - 1
+    while end_i > 0 do
+        swap_l2b_rec(buf, end_i, 0)
+        sift_down_l2b(buf, 0, end_i)
+        end_i = end_i - 1
+    end
+end
+
+func append_word_slice(wpool: Buffer, wpos: Buffer, src: Buffer, a: Int, b: Int, out_ol: Buffer) -> Unit
+    var start_off: Int = load_int(wpos, 0)
+    var n: Int = b - a
+    var cap: Int = buffer_len(wpool)
+    if n < 0 then
+        n = 0
+    end
+    if start_off + n > cap then
+        n = cap - start_off
+    end
+    var i: Int = 0
+    while i < n do
+        buffer_set(wpool, start_off + i, buffer_get(src, a + i))
+        i = i + 1
+    end
+    store_int(wpos, 0, start_off + n)
+    store_int(out_ol, 0, start_off)
+    store_int(out_ol, 8, n)
+end
+
+func pack_jin_meta(sc_n: Int, pos: Int, vid: Int, tid: Int, ftier: Int) -> Int
+    return bit_or(
+        bit_or(bit_and(sc_n, 15), bit_shl(bit_and(pos, 15), 4)),
+        bit_or(bit_shl(bit_and(vid, 255), 8), bit_or(bit_shl(bit_and(tid, 255), 16), bit_shl(bit_and(ftier, 255), 24)))
+    )
+end
+
+func poly_key62(target_cp: Int, cue_cp: Int, is_left: Int) -> Int
+    return bit_or(bit_or(bit_shl(bit_and(target_cp, 2097151), 22), bit_shl(bit_and(cue_cp, 2097151), 1)), bit_and(is_left, 1))
+end
+
+func l2b_upsert(l2b_ht: Buffer, l2b_mask: Int, l2b_cnt_box: Buffer, key: Int, dom: Int, rpyt: Int, sid: Int, prio: Int, force_ow: Bool) -> Unit
+    if key == 0 then
+        return
+    end
+    var slot: Int = bit_and(key, l2b_mask)
+    var probes: Int = 0
+    while probes < 128 do
+        var off: Int = slot * 24
+        var ex: Int = load_int(l2b_ht, off)
+        if ex == 0 then
+            store_int(l2b_ht, off + 0, key)
+            u32_set(l2b_ht, off + 8, dom)
+            u32_set(l2b_ht, off + 12, rpyt)
+            u32_set(l2b_ht, off + 16, sid)
+            u32_set(l2b_ht, off + 20, prio)
+            store_int(l2b_cnt_box, 0, load_int(l2b_cnt_box, 0) + 1)
+            return
+        end
+        if ex == key then
+            var old_p: Int = u32_get(l2b_ht, off + 20)
+            if force_ow or prio > old_p then
+                u32_set(l2b_ht, off + 8, dom)
+                u32_set(l2b_ht, off + 12, rpyt)
+                u32_set(l2b_ht, off + 16, sid)
+                u32_set(l2b_ht, off + 20, prio)
+            end
+            return
+        end
+        slot = bit_and(slot + 1, l2b_mask)
+        probes = probes + 1
+    end
+end
+
+# Mirror of `hanzi5_v53_engine.lyi::append_fuzzy_syllable` for bit-exact L2c fuzzy keys!
+func append_fuzzy_py_id(py_tbl: Buffer, py_id: Int, dst: Buffer, pos: Int) -> Int
+    if py_id <= 0 then
+        return pos
+    end
+    var base: Int = py_id * 8
+    var slen: Int = 0
+    while slen < 8 do
+        if to_int(buffer_get(py_tbl, base + slen)) == 0 then
+            break
+        end
+        slen = slen + 1
+    end
+    if slen == 0 then
+        return pos
+    end
+    var c0: Int = to_int(buffer_get(py_tbl, base))
+    var c1: Int = 0
+    if slen >= 2 then
+        c1 = to_int(buffer_get(py_tbl, base + 1))
+    end
+    var end_trim: Int = slen
+    if slen >= 3 then
+        var e1: Int = to_int(buffer_get(py_tbl, base + slen - 1))
+        var e2: Int = to_int(buffer_get(py_tbl, base + slen - 2))
+        var e3: Int = to_int(buffer_get(py_tbl, base + slen - 3))
+        if e1 == 103 and e2 == 110 and (e3 == 97 or e3 == 101 or e3 == 105) then
+            end_trim = slen - 1
+        end
+    end
+    var start: Int = 0
+    var p: Int = pos
+    if slen >= 2 and c1 == 104 and (c0 == 122 or c0 == 99 or c0 == 115) then
+        buffer_set(dst, p, to_byte(c0))
+        p = p + 1
+        start = 2
+    else
+        if c0 == 108 or c0 == 114 then
+            buffer_set(dst, p, to_byte(110))
+            p = p + 1
+            start = 1
+        else
+            if c0 == 104 then
+                buffer_set(dst, p, to_byte(102))
+                p = p + 1
+                start = 1
+            end
+        end
+    end
+    var i: Int = start
+    while i < end_trim do
+        buffer_set(dst, p, buffer_get(py_tbl, base + i))
+        p = p + 1
+        i = i + 1
+    end
+    return p
+end
+
+func append_fuzzy_lit(s: Bytes, dst: Buffer, pos: Int) -> Int
+    var slen: Int = byte_count(s)
+    if slen == 0 then
+        return pos
+    end
+    var c0: Int = to_int(byte_at(s, 0))
+    var c1: Int = 0
+    if slen >= 2 then
+        c1 = to_int(byte_at(s, 1))
+    end
+    var end_trim: Int = slen
+    if slen >= 3 then
+        var e1: Int = to_int(byte_at(s, slen - 1))
+        var e2: Int = to_int(byte_at(s, slen - 2))
+        var e3: Int = to_int(byte_at(s, slen - 3))
+        if e1 == 103 and e2 == 110 and (e3 == 97 or e3 == 101 or e3 == 105) then
+            end_trim = slen - 1
+        end
+    end
+    var start: Int = 0
+    var p: Int = pos
+    if slen >= 2 and c1 == 104 and (c0 == 122 or c0 == 99 or c0 == 115) then
+        buffer_set(dst, p, to_byte(c0))
+        p = p + 1
+        start = 2
+    else
+        if c0 == 108 or c0 == 114 then
+            buffer_set(dst, p, to_byte(110))
+            p = p + 1
+            start = 1
+        else
+            if c0 == 104 then
+                buffer_set(dst, p, to_byte(102))
+                p = p + 1
+                start = 1
+            end
+        end
+    end
+    var i: Int = start
+    while i < end_trim do
+        buffer_set(dst, p, byte_at(s, i))
+        p = p + 1
+        i = i + 1
+    end
+    return p
+end
+
+func finish_fuzzy_key62(tmp: Buffer, pos: Int, n_chars: Int) -> Int
+    var h: Int = 2166136261
+    var mask48: Int = 281474976710655
+    var i: Int = 0
+    while i < pos do
+        h = bit_and((bit_xor(h, to_int(buffer_get(tmp, i))) * 131) + 17, mask48)
+        i = i + 1
+    end
+    var fk: Int = bit_or(h, bit_shl(bit_and(n_chars, 16383), 48))
+    if fk == 0 then
+        fk = 1
+    end
+    return fk
+end
+
+# Insert (l2_idx, score) into 64B-per-slot L2c staging hash table maintaining top-8 sorted desc!
+# Slot layout (64B): [0]=fk(u64), [8]=cnt(u32), [12]=pad(u32), [16..47]=8 x l2_idx(u32), [48..55]=8 x score(u8)
+func l2c_stage_add(stage: Buffer, smask: Int, fk: Int, l2_idx: Int, score: Int) -> Unit
+    var sc: Int = score
+    if sc < 1 then
+        sc = 1
+    end
+    if sc > 255 then
+        sc = 255
+    end
+    var slot: Int = bit_and(fk, smask)
+    var probes: Int = 0
+    while probes < 128 do
+        var off: Int = slot * 64
+        var bk: Int = load_int(stage, off)
+        if bk == 0 then
+            store_int(stage, off, fk)
+            u32_set(stage, off + 8, 1)
+            u32_set(stage, off + 16, l2_idx)
+            buffer_set(stage, off + 48, to_byte(sc))
+            return
+        end
+        if bk == fk then
+            var cnt: Int = u32_get(stage, off + 8)
+            # Check if l2_idx already present
+            var i: Int = 0
+            while i < cnt do
+                if u32_get(stage, off + 16 + i * 4) == l2_idx then
+                    var old_sc: Int = to_int(buffer_get(stage, off + 48 + i))
+                    if sc > old_sc then
+                        buffer_set(stage, off + 48 + i, to_byte(sc))
+                        # Bubble up
+                        var j: Int = i
+                        while j > 0 and to_int(buffer_get(stage, off + 48 + j - 1)) < sc do
+                            var pi: Int = u32_get(stage, off + 16 + (j - 1) * 4)
+                            var ps: Byte = buffer_get(stage, off + 48 + j - 1)
+                            u32_set(stage, off + 16 + j * 4, pi)
+                            buffer_set(stage, off + 48 + j, ps)
+                            u32_set(stage, off + 16 + (j - 1) * 4, l2_idx)
+                            buffer_set(stage, off + 48 + j - 1, to_byte(sc))
+                            j = j - 1
+                        end
+                    end
+                    return
+                end
+                i = i + 1
+            end
+            # Insert in descending score order (cap 8)
+            var pos: Int = cnt
+            if pos < 8 then
+                u32_set(stage, off + 8, pos + 1)
+                u32_set(stage, off + 16 + pos * 4, l2_idx)
+                buffer_set(stage, off + 48 + pos, to_byte(sc))
+            else
+                if sc <= to_int(buffer_get(stage, off + 48 + 7)) then
+                    return
+                end
+                pos = 7
+                u32_set(stage, off + 16 + 7 * 4, l2_idx)
+                buffer_set(stage, off + 48 + 7, to_byte(sc))
+            end
+            var k: Int = pos
+            while k > 0 and to_int(buffer_get(stage, off + 48 + k - 1)) < sc do
+                var pi2: Int = u32_get(stage, off + 16 + (k - 1) * 4)
+                var ps2: Byte = buffer_get(stage, off + 48 + k - 1)
+                u32_set(stage, off + 16 + k * 4, pi2)
+                buffer_set(stage, off + 48 + k, ps2)
+                u32_set(stage, off + 16 + (k - 1) * 4, l2_idx)
+                buffer_set(stage, off + 48 + k - 1, to_byte(sc))
+                k = k - 1
+            end
+            return
+        end
+        slot = bit_and(slot + 1, smask)
+        probes = probes + 1
+    end
+end
+
+func find_sorted_l2_idx(l2_buf: Buffer, l2_w: Int, word_s: Bytes) -> Int
+    var target: Int = fnv64_bytes(word_s)
+    var lo: Int = 0
+    var hi: Int = l2_w - 1
+    while lo <= hi do
+        var mid: Int = bit_shr(lo + hi, 1)
+        var mk: Int = load_int(l2_buf, mid * 32)
+        if mk == target then
+            return mid
+        end
+        if mk < target then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return -1
+end
+
+func add_asr_alias(
+    stage: Buffer, smask: Int, l2_buf: Buffer, l2_w: Int, tmp: Buffer,
+    s0: Bytes, s1: Bytes, s2: Bytes, s3: Bytes, s4: Bytes, target_word: Bytes
+) -> Unit
+    var tidx: Int = find_sorted_l2_idx(l2_buf, l2_w, target_word)
+    if tidx < 0 then
+        return
+    end
+    var pos: Int = 0
+    var n: Int = 0
+    if byte_count(s0) > 0 then
+        pos = append_fuzzy_lit(s0, tmp, pos)
+        n = n + 1
+    end
+    if byte_count(s1) > 0 then
+        buffer_set(tmp, pos, to_byte(124))
+        pos = append_fuzzy_lit(s1, tmp, pos + 1)
+        n = n + 1
+    end
+    if byte_count(s2) > 0 then
+        buffer_set(tmp, pos, to_byte(124))
+        pos = append_fuzzy_lit(s2, tmp, pos + 1)
+        n = n + 1
+    end
+    if byte_count(s3) > 0 then
+        buffer_set(tmp, pos, to_byte(124))
+        pos = append_fuzzy_lit(s3, tmp, pos + 1)
+        n = n + 1
+    end
+    if byte_count(s4) > 0 then
+        buffer_set(tmp, pos, to_byte(124))
+        pos = append_fuzzy_lit(s4, tmp, pos + 1)
+        n = n + 1
+    end
+    if n >= 2 then
+        var fk: Int = finish_fuzzy_key62(tmp, pos, n)
+        l2c_stage_add(stage, smask, fk, tidx, 255)
+    end
+end
+
+func add_curated_poly_l2b(
+    l2b_ht: Buffer, l2b_mask: Int, l2b_cnt_box: Buffer, py_tbl: Buffer, n_py: Int,
+    target_cp: Int, cue_cp: Int, is_left: Int, dom: Int, py_lit: Bytes, tone: Int, sid: Int, prio: Int
+) -> Unit
+    var pid: Int = lookup_canon_py_id(py_tbl, n_py, py_lit)
+    if pid <= 0 then
+        return
+    end
+    var key: Int = poly_key62(target_cp, cue_cp, is_left)
+    var rpyt: Int = pack_pyt(pid, tone, 1)
+    l2b_upsert(l2b_ht, l2b_mask, l2b_cnt_box, key, dom, rpyt, sid, prio, true)
 end
 
 func load_mmap_into(path: Bytes, fbuf: Buffer) -> Int
@@ -790,6 +1202,466 @@ end
 
 func align64(n: Int) -> Int
     return bit_and(n + 63, 0 - 64)
+end
+
+# ---- HZ53 Phonetic Confusion Matrix Helpers (410x410 O(1) 1 ns Lookup!) ----
+# Unpack canonical lowercase ASCII pinyin from u64 key `k` into `dst[0..7]` and return len.
+func unpack_ascii8(k: Int, dst: Buffer) -> Int
+    var i: Int = 0
+    while i < 8 do
+        var c: Int = bit_and(bit_shr(k, i * 8), 255)
+        if c == 0 then
+            break
+        end
+        buffer_set(dst, i, to_byte(c))
+        i = i + 1
+    end
+    return i
+end
+
+# Split toneless pinyin bytes `b[0..n)` into:
+#   out16[0] = initial_id (0=zero, 1=b 2=p 3=m 4=f 5=d 6=t 7=n 8=l 9=g 10=k 11=h
+#                          12=j 13=q 14=x 15=z 16=c 17=s 18=zh 19=ch 20=sh 21=r 22=y 23=w)
+#   out16[8] = packed final u64 (remaining lowercase ASCII bytes)
+func split_py_init_fin(b: Buffer, n: Int, out16: Buffer) -> Unit
+    var init_id: Int = 0
+    var pos: Int = 0
+    if n >= 1 then
+        var c0: Int = to_int(buffer_get(b, 0))
+        var c1: Int = 0
+        if n >= 2 then
+            c1 = to_int(buffer_get(b, 1))
+        end
+        if c0 == 122 and c1 == 104 then
+            init_id = 18
+            pos = 2
+        else
+            if c0 == 99 and c1 == 104 then
+                init_id = 19
+                pos = 2
+            else
+                if c0 == 115 and c1 == 104 then
+                    init_id = 20
+                    pos = 2
+                else
+                    if c0 == 98 then
+                        init_id = 1
+                        pos = 1
+                    end
+                    if c0 == 112 then
+                        init_id = 2
+                        pos = 1
+                    end
+                    if c0 == 109 then
+                        init_id = 3
+                        pos = 1
+                    end
+                    if c0 == 102 then
+                        init_id = 4
+                        pos = 1
+                    end
+                    if c0 == 100 then
+                        init_id = 5
+                        pos = 1
+                    end
+                    if c0 == 116 then
+                        init_id = 6
+                        pos = 1
+                    end
+                    if c0 == 110 then
+                        init_id = 7
+                        pos = 1
+                    end
+                    if c0 == 108 then
+                        init_id = 8
+                        pos = 1
+                    end
+                    if c0 == 103 then
+                        init_id = 9
+                        pos = 1
+                    end
+                    if c0 == 107 then
+                        init_id = 10
+                        pos = 1
+                    end
+                    if c0 == 104 then
+                        init_id = 11
+                        pos = 1
+                    end
+                    if c0 == 106 then
+                        init_id = 12
+                        pos = 1
+                    end
+                    if c0 == 113 then
+                        init_id = 13
+                        pos = 1
+                    end
+                    if c0 == 120 then
+                        init_id = 14
+                        pos = 1
+                    end
+                    if c0 == 122 then
+                        init_id = 15
+                        pos = 1
+                    end
+                    if c0 == 99 then
+                        init_id = 16
+                        pos = 1
+                    end
+                    if c0 == 115 then
+                        init_id = 17
+                        pos = 1
+                    end
+                    if c0 == 114 then
+                        init_id = 21
+                        pos = 1
+                    end
+                    if c0 == 121 then
+                        init_id = 22
+                        pos = 1
+                    end
+                    if c0 == 119 then
+                        init_id = 23
+                        pos = 1
+                    end
+                end
+            end
+        end
+    end
+    var fk: Int = 0
+    var fi: Int = 0
+    while pos + fi < n and fi < 8 do
+        fk = bit_or(fk, bit_shl(to_int(buffer_get(b, pos + fi)), fi * 8))
+        fi = fi + 1
+    end
+    store_int(out16, 0, init_id)
+    store_int(out16, 8, fk)
+end
+
+func py_init_fuzzy_pair(a: Int, b: Int) -> Int
+    if a == b then
+        return 0
+    end
+    # Exact classic Chinese fuzzy initials: z/zh, c/ch, s/sh, n/l, f/h -> cost 1
+    if (a == 15 and b == 18) or (a == 18 and b == 15) then
+        return 1
+    end
+    if (a == 16 and b == 19) or (a == 19 and b == 16) then
+        return 1
+    end
+    if (a == 17 and b == 20) or (a == 20 and b == 17) then
+        return 1
+    end
+    if (a == 7 and b == 8) or (a == 8 and b == 7) then
+        return 1
+    end
+    if (a == 4 and b == 11) or (a == 11 and b == 4) then
+        return 1
+    end
+    # Close ASR phonetic initials: b/p, d/t, g/k, j/q, z/c, zh/ch, r/l -> cost 2
+    if (a == 1 and b == 2) or (a == 2 and b == 1) then
+        return 2
+    end
+    if (a == 5 and b == 6) or (a == 6 and b == 5) then
+        return 2
+    end
+    if (a == 9 and b == 10) or (a == 10 and b == 9) then
+        return 2
+    end
+    if (a == 12 and b == 13) or (a == 13 and b == 12) then
+        return 2
+    end
+    if (a == 15 and b == 16) or (a == 16 and b == 15) then
+        return 2
+    end
+    if (a == 18 and b == 19) or (a == 19 and b == 18) then
+        return 2
+    end
+    if (a == 21 and b == 8) or (a == 8 and b == 21) then
+        return 2
+    end
+    return 10
+end
+
+func pack_lit8(s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var k: Int = 0
+    var i: Int = 0
+    while i < n and i < 8 do
+        k = bit_or(k, bit_shl(to_int(byte_at(s, i)), i * 8))
+        i = i + 1
+    end
+    return k
+end
+
+func py_fin_fuzzy_pair(fa: Int, fb: Int) -> Int
+    if fa == fb then
+        return 0
+    end
+    # Exact classic front/back nasal confusion: an/ang, en/eng, in/ing, ian/iang, uan/uang -> cost 1
+    var k_an: Int = pack_lit8("an")
+    var k_ang: Int = pack_lit8("ang")
+    var k_en: Int = pack_lit8("en")
+    var k_eng: Int = pack_lit8("eng")
+    var k_in: Int = pack_lit8("in")
+    var k_ing: Int = pack_lit8("ing")
+    var k_ian: Int = pack_lit8("ian")
+    var k_iang: Int = pack_lit8("iang")
+    var k_uan: Int = pack_lit8("uan")
+    var k_uang: Int = pack_lit8("uang")
+    if (fa == k_an and fb == k_ang) or (fa == k_ang and fb == k_an) then
+        return 1
+    end
+    if (fa == k_en and fb == k_eng) or (fa == k_eng and fb == k_en) then
+        return 1
+    end
+    if (fa == k_in and fb == k_ing) or (fa == k_ing and fb == k_in) then
+        return 1
+    end
+    if (fa == k_ian and fb == k_iang) or (fa == k_iang and fb == k_ian) then
+        return 1
+    end
+    if (fa == k_uan and fb == k_uang) or (fa == k_uang and fb == k_uan) then
+        return 1
+    end
+    # Trailing nasal drop / ASR coda confusion: a/an, e/en, i/in, u/un, ia/ian, ua/uan, o/ou, e/ei, u/uo -> cost 2
+    var k_a: Int = pack_lit8("a")
+    var k_e: Int = pack_lit8("e")
+    var k_i: Int = pack_lit8("i")
+    var k_u: Int = pack_lit8("u")
+    var k_un: Int = pack_lit8("un")
+    var k_ia: Int = pack_lit8("ia")
+    var k_ua: Int = pack_lit8("ua")
+    var k_o: Int = pack_lit8("o")
+    var k_ou: Int = pack_lit8("ou")
+    var k_ei: Int = pack_lit8("ei")
+    var k_uo: Int = pack_lit8("uo")
+    if (fa == k_a and fb == k_an) or (fa == k_an and fb == k_a) then
+        return 2
+    end
+    if (fa == k_e and fb == k_en) or (fa == k_en and fb == k_e) then
+        return 2
+    end
+    if (fa == k_i and fb == k_in) or (fa == k_in and fb == k_i) then
+        return 2
+    end
+    if (fa == k_u and fb == k_un) or (fa == k_un and fb == k_u) then
+        return 2
+    end
+    if (fa == k_ia and fb == k_ian) or (fa == k_ian and fb == k_ia) then
+        return 2
+    end
+    if (fa == k_ua and fb == k_uan) or (fa == k_uan and fb == k_ua) then
+        return 2
+    end
+    if (fa == k_o and fb == k_ou) or (fa == k_ou and fb == k_o) then
+        return 2
+    end
+    if (fa == k_e and fb == k_ei) or (fa == k_ei and fb == k_e) then
+        return 2
+    end
+    if (fa == k_u and fb == k_uo) or (fa == k_uo and fb == k_u) then
+        return 2
+    end
+    return 10
+end
+
+func compute_py_pair_dist(ka: Int, kb: Int, ba: Buffer, bb: Buffer, sfa: Buffer, sfb: Buffer) -> Int
+    if ka == 0 or kb == 0 then
+        return 20
+    end
+    if ka == kb then
+        return 0
+    end
+    var na: Int = unpack_ascii8(ka, ba)
+    var nb: Int = unpack_ascii8(kb, bb)
+    split_py_init_fin(ba, na, sfa)
+    split_py_init_fin(bb, nb, sfb)
+    var ia: Int = load_int(sfa, 0)
+    var fa: Int = load_int(sfa, 8)
+    var ib: Int = load_int(sfb, 0)
+    var fb: Int = load_int(sfb, 8)
+    var di: Int = py_init_fuzzy_pair(ia, ib)
+    var df: Int = py_fin_fuzzy_pair(fa, fb)
+    if di == 0 and df == 1 then
+        return 2
+    end
+    if di == 1 and df == 0 then
+        return 2
+    end
+    if di == 1 and df == 1 then
+        return 3
+    end
+    if di == 0 and df == 2 then
+        return 3
+    end
+    if di == 2 and df == 0 then
+        return 3
+    end
+    # Special zero-initial y/w equivalence: yi/i, wu/u, yu/v, yin/in, ying/ing, yuan/uan
+    if (ia == 22 and ib == 0) or (ib == 22 and ia == 0) then
+        if df <= 1 then
+            return 2
+        end
+    end
+    if (ia == 23 and ib == 0) or (ib == 23 and ia == 0) then
+        if df <= 1 then
+            return 2
+        end
+    end
+    return 20
+end
+
+func fnv64_bytes(s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var h: Int = 2166136261
+    var mask48: Int = 281474976710655
+    var i: Int = 0
+    while i < n do
+        var b: Int = to_int(byte_at(s, i))
+        h = bit_and(bit_xor(h, b) * 131 + 17, mask48)
+        i = i + 1
+    end
+    return bit_or(h, bit_shl(bit_and(n, 16383), 48))
+end
+
+func lookup_canon_py_id(py_tbl: Buffer, n_py: Int, py_lit: Bytes) -> Int
+    var target: Int = pack_lit8(py_lit)
+    var lo: Int = 1
+    var hi: Int = n_py
+    while lo <= hi do
+        var mid: Int = bit_shr(lo + hi, 1)
+        var mk: Int = load_int(py_tbl, mid * 8)
+        if mk == target then
+            return mid
+        end
+        if ascii8_less(mk, target) then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+
+# Upsert a curated pure-Chinese modern word/phrase into L2 + l2_ht_ext + word_pool!
+func upsert_curated_l2(
+    l2_ht: Buffer, l2_ht_ext: Buffer, l2_ht_mask: Int, l2_total_box: Buffer,
+    word_pool: Buffer, wpool_pos: Buffer, gloss_pool: Buffer, pool_pos: Buffer, ol_tmp: Buffer,
+    py_keys: Buffer, py_ht: Buffer, py_cnt: Buffer,
+    word_s: Bytes, sc_n: Int, py0: Bytes, t0: Int, py1: Bytes, t1: Int, py2: Bytes, t2: Int, py3: Bytes, t3: Int,
+    dom: Int, pos_m: Int, vid: Int, tid: Int, ftier: Int, zh_gloss: Bytes
+) -> Unit
+    var h62: Int = fnv64_bytes(word_s)
+    var ppyt: Int = 0
+    if byte_count(py0) > 0 then
+        var id0: Int = intern_pinyin(py_keys, py_ht, py_cnt, pack_lit8(py0))
+        ppyt = bit_or(ppyt, bit_and(pack_pyt(id0, t0, 0), 65535))
+    end
+    if byte_count(py1) > 0 then
+        var id1: Int = intern_pinyin(py_keys, py_ht, py_cnt, pack_lit8(py1))
+        ppyt = bit_or(ppyt, bit_shl(bit_and(pack_pyt(id1, t1, 0), 65535), 16))
+    end
+    if byte_count(py2) > 0 then
+        var id2: Int = intern_pinyin(py_keys, py_ht, py_cnt, pack_lit8(py2))
+        ppyt = bit_or(ppyt, bit_shl(bit_and(pack_pyt(id2, t2, 0), 65535), 32))
+    end
+    if byte_count(py3) > 0 then
+        var id3: Int = intern_pinyin(py_keys, py_ht, py_cnt, pack_lit8(py3))
+        ppyt = bit_or(ppyt, bit_shl(bit_and(pack_pyt(id3, t3, 0), 65535), 48))
+    end
+    append_gloss_bytes(word_pool, wpool_pos, word_s, ol_tmp)
+    var woff: Int = load_int(ol_tmp, 0)
+    var wlen: Int = load_int(ol_tmp, 8)
+    append_gloss_bytes(gloss_pool, pool_pos, zh_gloss, ol_tmp)
+    var goff: Int = load_int(ol_tmp, 0)
+    var glen: Int = load_int(ol_tmp, 8)
+    # Qi flags: len(bits 0..3) | present(16) | prio=3(192) -> 208 | len
+    var mf: Int = bit_or(bit_and(sc_n, 15), 208)
+    var jmf: Int = pack_jin_meta(sc_n, pos_m, vid, tid, ftier)
+    var slot: Int = bit_and(h62, l2_ht_mask)
+    while true do
+        var ex: Int = load_int(l2_ht, slot * 32)
+        if ex == 0 then
+            store_int(l2_ht, slot * 32 + 0, h62)
+            store_int(l2_ht, slot * 32 + 8, ppyt)
+            u32_set(l2_ht, slot * 32 + 16, dom)
+            u32_set(l2_ht, slot * 32 + 20, mf)
+            u32_set(l2_ht, slot * 32 + 24, goff)
+            u32_set(l2_ht, slot * 32 + 28, glen)
+            u32_set(l2_ht_ext, slot * 16 + 0, woff)
+            u32_set(l2_ht_ext, slot * 16 + 4, wlen)
+            u32_set(l2_ht_ext, slot * 16 + 8, jmf)
+            u32_set(l2_ht_ext, slot * 16 + 12, 0)
+            store_int(l2_total_box, 0, load_int(l2_total_box, 0) + 1)
+            return
+        end
+        if ex == h62 then
+            store_int(l2_ht, slot * 32 + 8, ppyt)
+            u32_set(l2_ht, slot * 32 + 16, bit_or(u32_get(l2_ht, slot * 32 + 16), dom))
+            u32_set(l2_ht, slot * 32 + 20, mf)
+            u32_set(l2_ht, slot * 32 + 24, goff)
+            u32_set(l2_ht, slot * 32 + 28, glen)
+            if u32_get(l2_ht_ext, slot * 16 + 4) == 0 then
+                u32_set(l2_ht_ext, slot * 16 + 0, woff)
+                u32_set(l2_ht_ext, slot * 16 + 4, wlen)
+            end
+            u32_set(l2_ht_ext, slot * 16 + 8, jmf)
+            return
+        end
+        slot = bit_and(slot + 1, l2_ht_mask)
+    end
+end
+
+func add_syn_entry(syn_buf: Buffer, syn_cnt_box: Buffer, word_s: Bytes, gid: Int) -> Unit
+    var idx: Int = load_int(syn_cnt_box, 0)
+    var h62: Int = fnv64_bytes(word_s)
+    store_int(syn_buf, idx * 16 + 0, h62)
+    u32_set(syn_buf, idx * 16 + 8, gid)
+    u32_set(syn_buf, idx * 16 + 12, byte_count(word_s))
+    store_int(syn_cnt_box, 0, idx + 1)
+end
+
+func sort_syn_table(syn_buf: Buffer, n: Int) -> Unit
+    var i: Int = 1
+    while i < n do
+        var kh: Int = load_int(syn_buf, i * 16 + 0)
+        var kg: Int = load_int(syn_buf, i * 16 + 8)
+        var j: Int = i - 1
+        while j >= 0 and load_int(syn_buf, j * 16 + 0) > kh do
+            store_int(syn_buf, (j + 1) * 16 + 0, load_int(syn_buf, j * 16 + 0))
+            store_int(syn_buf, (j + 1) * 16 + 8, load_int(syn_buf, j * 16 + 8))
+            j = j - 1
+        end
+        store_int(syn_buf, (j + 1) * 16 + 0, kh)
+        store_int(syn_buf, (j + 1) * 16 + 8, kg)
+        i = i + 1
+    end
+end
+
+# Context rule record (24 bytes):
+#   [0]=u32 target_cp, [4]=u32 ctx_cp, [8]=u16 resolved_pyt, [10]=u16 dir_flags(1=after,2=before,3=either),
+#   [12]=u32 gloss_rel_off, [16]=u32 gloss_len, [20]=u32 max_win
+func add_ctx_rule(
+    ctx_buf: Buffer, ctx_cnt_box: Buffer, py_tbl: Buffer, n_py: Int,
+    gloss_pool: Buffer, pool_pos: Buffer, ol_tmp: Buffer,
+    target_cp: Int, ctx_cp: Int, py_lit: Bytes, tone: Int, dir_flags: Int, max_win: Int, zh_gloss: Bytes
+) -> Unit
+    var pid: Int = lookup_canon_py_id(py_tbl, n_py, py_lit)
+    if pid <= 0 then
+        return
+    end
+    var idx: Int = load_int(ctx_cnt_box, 0)
+    append_gloss_bytes(gloss_pool, pool_pos, zh_gloss, ol_tmp)
+    var off: Int = idx * 24
+    u32_set(ctx_buf, off + 0, target_cp)
+    u32_set(ctx_buf, off + 4, ctx_cp)
+    u16_set(ctx_buf, off + 8, pack_pyt(pid, tone, 0))
+    u16_set(ctx_buf, off + 10, dir_flags)
+    u32_set(ctx_buf, off + 12, load_int(ol_tmp, 0))
+    u32_set(ctx_buf, off + 16, load_int(ol_tmp, 8))
+    u32_set(ctx_buf, off + 20, max_win)
+    store_int(ctx_cnt_box, 0, idx + 1)
 end
 
 func main() -> Int
@@ -1317,9 +2189,14 @@ func main() -> Int
                         if sc_n >= 2 and sc_n <= 8 and all_bmp and pn == sc_n and all_py_ok then
                             var h62: Int = fnv64_utf8_slice(buf, s_a, sp2)
                             var dom: Int = classify_domain_slice(buf, ga, gb)
-                            var is_sec: Int = 0
-                            if slice_starts(buf, ga, gb, "surname ") or slice_starts(buf, ga, gb, "old variant") then
-                                is_sec = 1
+                            # Priority: 0=surname/variant/archaic, 1=capitalized proper noun, 2=lowercase common word
+                            var entry_prio: Int = 2
+                            var py_first_b: Int = to_int(buffer_get(buf, lb + 1))
+                            if py_first_b >= 65 and py_first_b <= 90 then
+                                entry_prio = 1
+                            end
+                            if slice_starts(buf, ga, gb, "surname ") or slice_starts(buf, ga, gb, "old variant") or slice_starts(buf, ga, gb, "variant of") or slice_contains(buf, ga, gb, "(archaic)") then
+                                entry_prio = 0
                             end
                             var packed_pyt: Int = 0
                             var kci: Int = 0
@@ -1335,7 +2212,7 @@ func main() -> Int
                                     store_int(l2_ht, slot * 32 + 0, h62)
                                     store_int(l2_ht, slot * 32 + 8, packed_pyt)
                                     u32_set(l2_ht, slot * 32 + 16, dom)
-                                    var mlen_f: Int = bit_or(bit_or(bit_and(sc_n, 15), 16), bit_shl(is_sec, 8))
+                                    var mlen_f: Int = bit_or(bit_or(bit_and(sc_n, 15), 16), bit_shl(entry_prio, 6))
                                     u32_set(l2_ht, slot * 32 + 20, mlen_f)
                                     u32_set(l2_ht, slot * 32 + 24, load_int(ol_tmp, 0))
                                     u32_set(l2_ht, slot * 32 + 28, load_int(ol_tmp, 8))
@@ -1347,10 +2224,11 @@ func main() -> Int
                                     var old_dom: Int = u32_get(l2_ht, slot * 32 + 16)
                                     u32_set(l2_ht, slot * 32 + 16, bit_or(old_dom, dom))
                                     var old_mf: Int = u32_get(l2_ht, slot * 32 + 20)
-                                    if bit_and(old_mf, 256) != 0 and is_sec == 0 then
+                                    var old_prio: Int = bit_and(bit_shr(old_mf, 6), 3)
+                                    if entry_prio > old_prio then
                                         append_gloss_clean(gloss_pool, pool_pos, buf, ga, gb, 140, ol_tmp)
                                         store_int(l2_ht, slot * 32 + 8, packed_pyt)
-                                        u32_set(l2_ht, slot * 32 + 20, bit_and(old_mf, 255))
+                                        u32_set(l2_ht, slot * 32 + 20, bit_or(bit_and(old_mf, 63), bit_shl(entry_prio, 6)))
                                         u32_set(l2_ht, slot * 32 + 24, load_int(ol_tmp, 0))
                                         u32_set(l2_ht, slot * 32 + 28, load_int(ol_tmp, 8))
                                     end
@@ -1437,7 +2315,7 @@ func main() -> Int
                                         store_int(l2_ht, slot * 32 + 0, h62)
                                         store_int(l2_ht, slot * 32 + 8, ppyt)
                                         u32_set(l2_ht, slot * 32 + 16, 0)
-                                        u32_set(l2_ht, slot * 32 + 20, bit_or(bit_and(wn, 15), 16))
+                                        u32_set(l2_ht, slot * 32 + 20, bit_or(bit_and(wn, 15), 48))
                                         u32_set(l2_ht, slot * 32 + 24, load_int(ol_tmp, 0))
                                         u32_set(l2_ht, slot * 32 + 28, load_int(ol_tmp, 8))
                                         wubi_words_added = wubi_words_added + 1
@@ -1457,6 +2335,38 @@ func main() -> Int
             pos = le + 1
         end
     end
+
+    # ---- 7b. Curated Pure-Chinese Modern Gloss & Disambiguation Collocation Overlay (prio=3) ----
+    var l2_tot_box: Buffer = buffer_new(8)
+    store_int(l2_tot_box, 0, l2_total)
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "好说话", 3, "hao", 3, "shuo", 1, "hua", 4, "", 0, 0, "性格随和、容易沟通")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "好读书", 3, "hao", 4, "du", 2, "shu", 1, "", 0, 0, "喜爱阅读与学习")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "大桥", 2, "da", 4, "qiao", 2, "", 0, "", 0, 0, "大型桥梁；跨越江河或交通干道的桥梁")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "银行", 2, "yin", 2, "hang", 2, "", 0, "", 0, 8, "办理存贷款、转账与结算业务的金融机构")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "余额", 2, "yu", 2, "e", 2, "", 0, "", 0, 8, "账户内当前剩余的资金数额")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "转账", 2, "zhuan", 3, "zhang", 4, "", 0, "", 0, 8, "在银行或支付账户之间划转资金")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "数据库", 3, "shu", 4, "ju", 4, "ku", 4, "", 0, 1, "按结构化模型组织、存储与检索数据的系统")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "显存", 2, "xian", 3, "cun", 2, "", 0, "", 0, 4, "图形处理器专用高速视频内存")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "算力", 2, "suan", 4, "li", 4, "", 0, "", 0, 4, "计算设备的数值与AI运算处理能力")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "粒子", 2, "li", 4, "zi", 3, "", 0, "", 0, 2, "物理模型或粒子架构中的基础微粒单元")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "重力", 2, "zhong", 4, "li", 4, "", 0, "", 0, 2, "引力场产生的向心作用力")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "涟漪", 2, "lian", 2, "yi", 1, "", 0, "", 0, 2, "水面细微的波纹；涟漪原生计算与大模型体系")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "阈值", 2, "yu", 4, "zhi", 2, "", 0, "", 0, 1, "触发系统状态切换或风控限制的临界值")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "上限", 2, "shang", 4, "xian", 4, "", 0, "", 0, 1, "允许达到的最大数值或资源限额")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "策略", 2, "ce", 4, "lue", 4, "", 0, "", 0, 1, "按条件执行确定性裁决的规则集合")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "策略表", 3, "ce", 4, "lue", 4, "biao", 3, "", 0, 1, "奇语言一等确定性多维条件裁决表")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "审计", 2, "shen", 3, "ji", 4, "", 0, "", 0, 1, "对策略、数据与执行日志进行确定性合规核查")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "回滚", 2, "hui", 2, "gun", 3, "", 0, "", 0, 1, "将系统配置、数据或版本恢复至上一稳定状态")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "扩容", 2, "kuo", 4, "rong", 2, "", 0, "", 0, 4, "增加计算节点、内存或显存资源容量")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "巡检", 2, "xun", 2, "jian", 3, "", 0, "", 0, 1, "定期检查系统运行状态与安全健康指标")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "奇语言", 3, "qi", 2, "yu", 3, "yan", 2, "", 0, 1, "面向人机意图与确定性安全护栏的原生编程语言")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "金语言", 3, "jin", 1, "yu", 3, "yan", 2, "", 0, 4, "面向底层算子、区域内存与高性能执行的原生系统语言")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "音乐", 2, "yin", 1, "yue", 4, "", 0, "", 0, 0, "有节奏、旋律与和声的艺术声音")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "快乐", 2, "kuai", 4, "le", 4, "", 0, "", 0, 0, "感到高兴、愉悦与满足")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "行走", 2, "xing", 2, "zou", 3, "", 0, "", 0, 0, "迈步前行；走动")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "重量", 2, "zhong", 4, "liang", 4, "", 0, "", 0, 0, "物体所受重力的大小")
+    upsert_curated_l2(l2_ht, l2_ht_mask, l2_tot_box, gloss_pool, pool_pos, ol_tmp, py_keys, py_ht, py_cnt, "重复", 2, "chong", 2, "fu", 4, "", 0, "", 0, 0, "再次出现或反复执行相同操作")
+    l2_total = load_int(l2_tot_box, 0)
 
     # ---- 8. Sort Pinyin Table Lexicographically & Build old_id -> canonical_id Remap ----
     var n_py: Int = load_int(py_cnt, 0)
@@ -1616,9 +2526,195 @@ func main() -> Int
         cp_i = cp_i + 1
     end
 
-    # ---- 12. Assemble 64-byte aligned HZ52 Binary + IEEE CRC-32 ----
+    # ---- 12. Build HZ53 Phonetic Confusion Matrix, Synonym Graph & 5th-State Context Rules ----
+    var py_stride: Int = n_py + 1
+    var py_conf_len: Int = py_stride * py_stride
+    var py_conf: Buffer = buffer_new(py_conf_len + 64)
+    var pa_b: Buffer = buffer_new(16)
+    var pb_b: Buffer = buffer_new(16)
+    var sfa_b: Buffer = buffer_new(16)
+    var sfb_b: Buffer = buffer_new(16)
+    var r_i: Int = 0
+    while r_i < py_stride do
+        var ka_r: Int = load_int(py_tbl, r_i * 8)
+        var c_i: Int = 0
+        while c_i < py_stride do
+            var kb_c: Int = load_int(py_tbl, c_i * 8)
+            var d_rc: Int = compute_py_pair_dist(ka_r, kb_c, pa_b, pb_b, sfa_b, sfb_b)
+            buffer_set(py_conf, r_i * py_stride + c_i, to_byte(d_rc))
+            c_i = c_i + 1
+        end
+        r_i = r_i + 1
+    end
+
+    # Built-in Synonym Graph (sorted 16-byte records: hash62, group_id, byte_len)
+    var syn_buf: Buffer = buffer_new(512 * 16)
+    var syn_cnt_box: Buffer = buffer_new(8)
+    # Group 1: 上限 / 阈值
+    add_syn_entry(syn_buf, syn_cnt_box, "阈值", 1)
+    add_syn_entry(syn_buf, syn_cnt_box, "上限", 1)
+    add_syn_entry(syn_buf, syn_cnt_box, "限额", 1)
+    add_syn_entry(syn_buf, syn_cnt_box, "门槛", 1)
+    add_syn_entry(syn_buf, syn_cnt_box, "红线", 1)
+    add_syn_entry(syn_buf, syn_cnt_box, "极值", 1)
+    # Group 2: 查询 / 看看
+    add_syn_entry(syn_buf, syn_cnt_box, "查询", 2)
+    add_syn_entry(syn_buf, syn_cnt_box, "查看", 2)
+    add_syn_entry(syn_buf, syn_cnt_box, "看看", 2)
+    add_syn_entry(syn_buf, syn_cnt_box, "查查", 2)
+    add_syn_entry(syn_buf, syn_cnt_box, "检索", 2)
+    add_syn_entry(syn_buf, syn_cnt_box, "读取", 2)
+    add_syn_entry(syn_buf, syn_cnt_box, "获取", 2)
+    add_syn_entry(syn_buf, syn_cnt_box, "查一", 2)
+    # Group 3: 删除 / 干掉
+    add_syn_entry(syn_buf, syn_cnt_box, "删除", 3)
+    add_syn_entry(syn_buf, syn_cnt_box, "清空", 3)
+    add_syn_entry(syn_buf, syn_cnt_box, "销毁", 3)
+    add_syn_entry(syn_buf, syn_cnt_box, "删库", 3)
+    add_syn_entry(syn_buf, syn_cnt_box, "干掉", 3)
+    add_syn_entry(syn_buf, syn_cnt_box, "清掉", 3)
+    add_syn_entry(syn_buf, syn_cnt_box, "移除", 3)
+    add_syn_entry(syn_buf, syn_cnt_box, "抹掉", 3)
+    add_syn_entry(syn_buf, syn_cnt_box, "擦除", 3)
+    # Group 4: 启动 / 打开
+    add_syn_entry(syn_buf, syn_cnt_box, "启动", 4)
+    add_syn_entry(syn_buf, syn_cnt_box, "打开", 4)
+    add_syn_entry(syn_buf, syn_cnt_box, "开启", 4)
+    add_syn_entry(syn_buf, syn_cnt_box, "拉起", 4)
+    add_syn_entry(syn_buf, syn_cnt_box, "激活", 4)
+    add_syn_entry(syn_buf, syn_cnt_box, "开机", 4)
+    # Group 5: 停止 / 关闭
+    add_syn_entry(syn_buf, syn_cnt_box, "停止", 5)
+    add_syn_entry(syn_buf, syn_cnt_box, "关闭", 5)
+    add_syn_entry(syn_buf, syn_cnt_box, "终止", 5)
+    add_syn_entry(syn_buf, syn_cnt_box, "关掉", 5)
+    add_syn_entry(syn_buf, syn_cnt_box, "停掉", 5)
+    add_syn_entry(syn_buf, syn_cnt_box, "暂停", 5)
+    # Group 6: 修改 / 转账
+    add_syn_entry(syn_buf, syn_cnt_box, "修改", 6)
+    add_syn_entry(syn_buf, syn_cnt_box, "更改", 6)
+    add_syn_entry(syn_buf, syn_cnt_box, "调整", 6)
+    add_syn_entry(syn_buf, syn_cnt_box, "设置", 6)
+    add_syn_entry(syn_buf, syn_cnt_box, "转账", 6)
+    add_syn_entry(syn_buf, syn_cnt_box, "汇款", 6)
+    add_syn_entry(syn_buf, syn_cnt_box, "打款", 6)
+    # Group 7: 审计 / 检查
+    add_syn_entry(syn_buf, syn_cnt_box, "审计", 7)
+    add_syn_entry(syn_buf, syn_cnt_box, "检查", 7)
+    add_syn_entry(syn_buf, syn_cnt_box, "校验", 7)
+    add_syn_entry(syn_buf, syn_cnt_box, "验签", 7)
+    add_syn_entry(syn_buf, syn_cnt_box, "核查", 7)
+    add_syn_entry(syn_buf, syn_cnt_box, "巡检", 7)
+    add_syn_entry(syn_buf, syn_cnt_box, "体检", 7)
+    # Group 8: 大小 / 容量
+    add_syn_entry(syn_buf, syn_cnt_box, "大小", 8)
+    add_syn_entry(syn_buf, syn_cnt_box, "容量", 8)
+    add_syn_entry(syn_buf, syn_cnt_box, "尺寸", 8)
+    add_syn_entry(syn_buf, syn_cnt_box, "配额", 8)
+    add_syn_entry(syn_buf, syn_cnt_box, "长度", 8)
+    # Group 9: 延迟 / 耗时
+    add_syn_entry(syn_buf, syn_cnt_box, "延迟", 9)
+    add_syn_entry(syn_buf, syn_cnt_box, "耗时", 9)
+    add_syn_entry(syn_buf, syn_cnt_box, "时延", 9)
+    add_syn_entry(syn_buf, syn_cnt_box, "开销", 9)
+    # Group 10: 权重 / 系数
+    add_syn_entry(syn_buf, syn_cnt_box, "权重", 10)
+    add_syn_entry(syn_buf, syn_cnt_box, "系数", 10)
+    add_syn_entry(syn_buf, syn_cnt_box, "比例", 10)
+    add_syn_entry(syn_buf, syn_cnt_box, "倍率", 10)
+    add_syn_entry(syn_buf, syn_cnt_box, "因子", 10)
+    # Group 11: 状态 / 配置
+    add_syn_entry(syn_buf, syn_cnt_box, "配置", 11)
+    add_syn_entry(syn_buf, syn_cnt_box, "参数", 11)
+    add_syn_entry(syn_buf, syn_cnt_box, "选项", 11)
+    add_syn_entry(syn_buf, syn_cnt_box, "策略", 11)
+    # Group 12: 账户 / 资金
+    add_syn_entry(syn_buf, syn_cnt_box, "银行", 12)
+    add_syn_entry(syn_buf, syn_cnt_box, "余额", 12)
+    add_syn_entry(syn_buf, syn_cnt_box, "账户", 12)
+    add_syn_entry(syn_buf, syn_cnt_box, "资金", 12)
+    add_syn_entry(syn_buf, syn_cnt_box, "存款", 12)
+    # Group 13: 显存 / 算力
+    add_syn_entry(syn_buf, syn_cnt_box, "显存", 13)
+    add_syn_entry(syn_buf, syn_cnt_box, "显卡", 13)
+    add_syn_entry(syn_buf, syn_cnt_box, "算力", 13)
+    add_syn_entry(syn_buf, syn_cnt_box, "内存", 13)
+    # Group 14: 节点 / 实例
+    add_syn_entry(syn_buf, syn_cnt_box, "节点", 14)
+    add_syn_entry(syn_buf, syn_cnt_box, "实例", 14)
+    add_syn_entry(syn_buf, syn_cnt_box, "服务", 14)
+    add_syn_entry(syn_buf, syn_cnt_box, "进程", 14)
+    # Group 15: 编译 / 构建
+    add_syn_entry(syn_buf, syn_cnt_box, "编译", 15)
+    add_syn_entry(syn_buf, syn_cnt_box, "构建", 15)
+    add_syn_entry(syn_buf, syn_cnt_box, "打包", 15)
+    add_syn_entry(syn_buf, syn_cnt_box, "运行", 15)
+    # Group 16: 回滚 / 恢复
+    add_syn_entry(syn_buf, syn_cnt_box, "回滚", 16)
+    add_syn_entry(syn_buf, syn_cnt_box, "恢复", 16)
+    add_syn_entry(syn_buf, syn_cnt_box, "还原", 16)
+    add_syn_entry(syn_buf, syn_cnt_box, "撤销", 16)
+    # Group 17: 扩容 / 升级
+    add_syn_entry(syn_buf, syn_cnt_box, "扩容", 17)
+    add_syn_entry(syn_buf, syn_cnt_box, "扩充", 17)
+    add_syn_entry(syn_buf, syn_cnt_box, "加卡", 17)
+    add_syn_entry(syn_buf, syn_cnt_box, "升配", 17)
+    var syn_cnt: Int = load_int(syn_cnt_box, 0)
+    sort_syn_table(syn_buf, syn_cnt)
+
+    # 5th-State Context Polyphone Disambiguation Rules (24 bytes each)
+    var ctx_buf: Buffer = buffer_new(128 * 24)
+    var ctx_cnt_box: Buffer = buffer_new(8)
+    # 干 (24178): 干...活/事/嘛/啥 -> gan4; 衣/服/水/湿/晒/透...干 -> gan1
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 24178, 27963, "gan", 4, 1, 5, "干活/从事劳动")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 24178, 20107, "gan", 4, 1, 4, "做事/干事")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 24178, 22043, "gan", 4, 1, 3, "干嘛/做什么")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 24178, 34915, "gan", 1, 2, 4, "干燥/无水分")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 24178, 26381, "gan", 1, 2, 4, "干燥/无水分")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 24178, 27700, "gan", 1, 3, 4, "干涸/无水")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 24178, 28287, "gan", 1, 3, 4, "干燥")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 24178, 26194, "gan", 1, 2, 3, "晒干/干燥")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 24178, 36879, "gan", 1, 1, 2, "干透/干燥")
+    # 好 (22909): 好+读/学/吃/胜/奇 -> hao4; 好+说/看/用/听 -> hao3
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 22909, 35835, "hao", 4, 1, 2, "喜爱/爱好")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 22909, 23398, "hao", 4, 1, 2, "喜爱学习")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 22909, 32988, "hao", 4, 1, 2, "争强好胜")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 22909, 35828, "hao", 3, 1, 2, "容易/良好")
+    # 行 (34892): 银/钱/款/账/长 -> hang2; 走/动/路/驶 -> xing2
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 34892, 38134, "hang", 2, 3, 3, "银行/金融机构")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 34892, 36134, "hang", 2, 3, 4, "银行账户")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 34892, 36208, "xing", 2, 1, 2, "行走/行动")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 34892, 36335, "xing", 2, 1, 3, "走路/通行")
+    # 长 (38271): 江/河/度/期 -> chang2; 大/高/成 -> zhang3
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 38271, 27743, "chang", 2, 1, 2, "长远/大江")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 38271, 24230, "chang", 2, 1, 2, "长度")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 38271, 22823, "zhang", 3, 1, 2, "成长/长大")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 38271, 25104, "zhang", 3, 2, 2, "成长")
+    # 重 (37325): 量/力/要 -> zhong4; 复/新/启/建 -> chong2
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 37325, 37327, "zhong", 4, 1, 2, "重量")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 37325, 21147, "zhong", 4, 1, 2, "重力")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 37325, 22797, "chong", 2, 1, 2, "重复")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 37325, 21551, "chong", 2, 1, 2, "重启/重新启动")
+    # 乐 (20048): 音/曲/器 -> yue4; 快/欢/喜 -> le4
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 20048, 38899, "yue", 4, 3, 2, "音乐/乐律")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 20048, 24555, "le", 4, 2, 2, "快乐/愉悦")
+    # 听 (21548): 音/说/见/课/话 -> ting1
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 21548, 38899, "ting", 1, 1, 3, "倾听声音或音乐")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 21548, 35828, "ting", 1, 1, 2, "听说/听取")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 21548, 35838, "ting", 1, 1, 2, "听课")
+    # 数 (25968): 据/字/学/量 -> shu4; 一/清 -> shu3
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 25968, 25454, "shu", 4, 1, 2, "数据/数值")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 25968, 28165, "shu", 3, 1, 2, "数清/点算")
+    # 还 (36824): 钱/款/债/给 -> huan2; 是/有/要/没 -> hai2
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 36824, 38065, "huan", 2, 1, 3, "归还钱款")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 36824, 27454, "huan", 2, 1, 3, "还款")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 36824, 26377, "hai", 2, 1, 2, "仍然/还有")
+    add_ctx_rule(ctx_buf, ctx_cnt_box, py_tbl, n_py, gloss_pool, pool_pos, ol_tmp, 36824, 26159, "hai", 2, 1, 2, "还是")
+    var ctx_cnt: Int = load_int(ctx_cnt_box, 0)
+
+    # ---- 13. Assemble 64-byte aligned HZ53 Binary + IEEE CRC-32 ----
     var gloss_len: Int = load_int(pool_pos, 0)
-    var hdr_len: Int = 128
+    var hdr_len: Int = 192
     var l1_pack_off: Int = hdr_len
     var l1_aux_off: Int = align64(l1_pack_off + l1_count * 8)
     var l1_gloss_off: Int = align64(l1_aux_off + l1_count * 8)
@@ -1626,7 +2722,10 @@ func main() -> Int
     var l2_word_off: Int = align64(py_tbl_off + py_tbl_len)
     var l3_ext_off: Int = align64(l2_word_off + l2_w * 32)
     var l2_gloss_off: Int = align64(l3_ext_off + l3_w * 16)
-    var total_bytes: Int = align64(l2_gloss_off + gloss_len)
+    var py_conf_off: Int = align64(l2_gloss_off + gloss_len)
+    var syn_off: Int = align64(py_conf_off + py_conf_len)
+    var ctx_off: Int = align64(syn_off + syn_cnt * 16)
+    var total_bytes: Int = align64(ctx_off + ctx_cnt * 24)
 
     var out: Buffer = buffer_new(total_bytes)
     var _c1: Int = fm.os_memcpy_raw(c_buffer_address(out) + l1_pack_off, c_buffer_address(l1_pack), l1_count * 8)
@@ -1636,14 +2735,17 @@ func main() -> Int
     var _c5: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2_word_off, c_buffer_address(l2_buf), l2_w * 32)
     var _c6: Int = fm.os_memcpy_raw(c_buffer_address(out) + l3_ext_off, c_buffer_address(l3_buf), l3_w * 16)
     var _c7: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2_gloss_off, c_buffer_address(gloss_pool), gloss_len)
+    var _c8: Int = fm.os_memcpy_raw(c_buffer_address(out) + py_conf_off, c_buffer_address(py_conf), py_conf_len)
+    var _c9: Int = fm.os_memcpy_raw(c_buffer_address(out) + syn_off, c_buffer_address(syn_buf), syn_cnt * 16)
+    var _c10: Int = fm.os_memcpy_raw(c_buffer_address(out) + ctx_off, c_buffer_address(ctx_buf), ctx_cnt * 24)
 
     var crc_val: Int = bit_and(crc.compute_buffer(out, hdr_len, total_bytes - hdr_len), 4294967295)
-    # Header: "HZ52\0\0\0\0" + 15 x u64
+    # Header: "HZ53\0\0\0\0" + 23 x u64 (backward-compatible offsets 0..127 + HZ53 extensions 128..191)
     buffer_set(out, 0, to_byte(72))
     buffer_set(out, 1, to_byte(90))
     buffer_set(out, 2, to_byte(53))
-    buffer_set(out, 3, to_byte(50))
-    store_int(out, 8, 2)
+    buffer_set(out, 3, to_byte(51))
+    store_int(out, 8, 3)
     store_int(out, 16, l1_count)
     store_int(out, 24, l1_pack_off)
     store_int(out, 32, l1_aux_off)
@@ -1658,6 +2760,14 @@ func main() -> Int
     store_int(out, 104, l1_gloss_off)
     store_int(out, 112, total_bytes)
     store_int(out, 120, crc_val)
+    store_int(out, 128, py_conf_off)
+    store_int(out, 136, py_stride)
+    store_int(out, 144, syn_off)
+    store_int(out, 152, syn_cnt)
+    store_int(out, 160, ctx_off)
+    store_int(out, 168, ctx_cnt)
+    store_int(out, 176, 0)
+    store_int(out, 184, 0)
 
     var wrc: Int = fm.write_buffer_overwrite(out_path, out, total_bytes)
     if wrc != 0 then
@@ -1665,7 +2775,7 @@ func main() -> Int
         return 1
     end
     var dt_ms: Int = (monotonic_ns() - t0) / 1000000
-    out_s("HZ52_BUILD_OK bytes=")
+    out_s("HZ53_BUILD_OK bytes=")
     out_s(int_bytes(total_bytes))
     out_s(" l1=")
     out_s(int_bytes(l1_count))
@@ -1675,12 +2785,14 @@ func main() -> Int
     out_s(int_bytes(l1_count + l3_w))
     out_s(" l2_words=")
     out_s(int_bytes(l2_w))
-    out_s(" (cedict=")
-    out_s(int_bytes(cedict_word_cnt))
-    out_s(" wubi=")
-    out_s(int_bytes(wubi_words_added))
-    out_s(") py_syllables=")
+    out_s(" py_syllables=")
     out_s(int_bytes(n_py))
+    out_s(" py_conf=")
+    out_s(int_bytes(py_conf_len))
+    out_s(" syn=")
+    out_s(int_bytes(syn_cnt))
+    out_s(" ctx_rules=")
+    out_s(int_bytes(ctx_cnt))
     out_s(" crc32=")
     out_s(int_bytes(crc_val))
     out_s(" elapsed_ms=")

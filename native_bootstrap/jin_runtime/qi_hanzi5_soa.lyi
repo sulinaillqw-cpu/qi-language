@@ -498,15 +498,31 @@ export func hz5_load_file(path: Bytes) -> Buffer
     var raw: Buffer = buffer_new(sz)
     var _rd: Int = fm.mmap_read_into(mm, 0, raw, 0, sz)
     var _c1: Int = fm.mmap_close(mm)
-    # Verify magic "HZ52\0\0\0\0" == 842357320 and version == 2
-    if load_int(raw, 0) != 842357320 or load_int(raw, 8) != 2 or load_int(raw, 112) != sz then
+    # Accept BOTH HZ52 (magic=842357320, ver=2) and HZ53 (magic=859134536, ver=3)
+    var mg: Int = load_int(raw, 0)
+    var ver: Int = load_int(raw, 8)
+    var ok_v2: Bool = (mg == 842357320 and ver == 2)
+    var ok_v3: Bool = (mg == 859134536 and ver == 3)
+    if (not ok_v2 and not ok_v3) or load_int(raw, 112) != sz then
         return buffer_new(16)
     end
     return raw
 end
 
 export func hz5_ok(hz: Buffer) -> Bool
-    return buffer_len(hz) >= 256 and load_int(hz, 0) == 842357320 and load_int(hz, 8) == 2
+    if buffer_len(hz) < 256 then
+        return false
+    end
+    var mg: Int = load_int(hz, 0)
+    var ver: Int = load_int(hz, 8)
+    return (mg == 842357320 and ver == 2) or (mg == 859134536 and ver == 3)
+end
+
+export func hz5_version(hz: Buffer) -> Int
+    if not hz5_ok(hz) then
+        return 0
+    end
+    return load_int(hz, 8)
 end
 
 export func hz5_verify_crc(hz: Buffer) -> Bool
@@ -515,9 +531,13 @@ export func hz5_verify_crc(hz: Buffer) -> Bool
     end
     var sz: Int = load_int(hz, 112)
     var expected: Int = load_int(hz, 120)
+    var hdr_len: Int = 128
+    if load_int(hz, 8) >= 3 then
+        hdr_len = 192
+    end
     var tbl: Buffer = buffer_new(2048)
     crc.fill_table_into(tbl, 0)
-    var calc: Int = crc.compute_buffer_table(tbl, 0, hz, 128, sz - 128)
+    var calc: Int = crc.compute_buffer_table(tbl, 0, hz, hdr_len, sz - hdr_len)
     return calc == expected
 end
 
@@ -588,14 +608,18 @@ export func hz5_lookup_cp(hz: Buffer, cp: Int, out32: Buffer) -> Int
     return 0
 end
 
-# Lookup REAL 2..8-char Chinese word in L2 (150K+ CC-CEDICT + Rime Wubi86 words, O(log N) binary search!)
-# Writes `out32`: [0]=packed_pyt_4chars, [8]=domain_mask, [16]=gloss_abs_off, [24]=gloss_len
+# Lookup REAL 2..8-char Chinese word in L2 (127K+ CC-CEDICT + Rime Wubi86 + curated modern Chinese words!)
+# Writes `out32` (or `out40` if len>=40):
+#   [0]=packed_pyt_4chars, [8]=domain_mask, [16]=gloss_abs_off, [24]=gloss_len, [32]=word_flags (if len>=40)
 # Returns 1 if found, 0 otherwise.
 export func hz5_lookup_word(hz: Buffer, utf8_buf: Buffer, off: Int, len: Int, out32: Buffer) -> Int
     store_int(out32, 0, 0)
     store_int(out32, 8, 0)
     store_int(out32, 16, 0)
     store_int(out32, 24, 0)
+    if buffer_len(out32) >= 40 then
+        store_int(out32, 32, 0)
+    end
     if not hz5_ok(hz) or len < 6 or len > 24 then
         return 0
     end
@@ -613,6 +637,9 @@ export func hz5_lookup_word(hz: Buffer, utf8_buf: Buffer, off: Int, len: Int, ou
             store_int(out32, 8, load_u32(hz, eoff + 16))
             store_int(out32, 16, load_int(hz, 72) + load_u32(hz, eoff + 24))
             store_int(out32, 24, load_u32(hz, eoff + 28))
+            if buffer_len(out32) >= 40 then
+                store_int(out32, 32, load_u32(hz, eoff + 20))
+            end
             return 1
         end
         if mk < key then
@@ -620,6 +647,134 @@ export func hz5_lookup_word(hz: Buffer, utf8_buf: Buffer, off: Int, len: Int, ou
         else
             hi = mid - 1
         end
+    end
+    return 0
+end
+
+# HZ53 O(1) 1 ns Phonetic Confusion Matrix lookup between two canonical toneless pinyin IDs!
+export func hz5_py_conf_dist(hz: Buffer, pya: Int, pyb: Int) -> Int
+    if pya <= 0 or pyb <= 0 then
+        return 20
+    end
+    if pya == pyb then
+        return 0
+    end
+    if load_int(hz, 8) < 3 then
+        return 20
+    end
+    var off: Int = load_int(hz, 128)
+    var stride: Int = load_int(hz, 136)
+    if off <= 0 or pya >= stride or pyb >= stride then
+        return 20
+    end
+    return to_int(buffer_get(hz, off + pya * stride + pyb))
+end
+
+# HZ53 O(log N) Synonym Group ID lookup for a UTF-8 slice (returns 0 if not in synonym graph).
+export func hz5_syn_group_slice(hz: Buffer, buf: Buffer, off: Int, len: Int) -> Int
+    if not hz5_ok(hz) or load_int(hz, 8) < 3 or len <= 0 then
+        return 0
+    end
+    var s_off: Int = load_int(hz, 144)
+    var s_cnt: Int = load_int(hz, 152)
+    if s_off <= 0 or s_cnt <= 0 then
+        return 0
+    end
+    var key: Int = hz5_hash_slice(buf, off, len)
+    var lo: Int = 0
+    var hi: Int = s_cnt - 1
+    while lo <= hi do
+        var mid: Int = bit_shr(lo + hi, 1)
+        var eoff: Int = s_off + mid * 16
+        var mk: Int = load_int(hz, eoff)
+        if mk == key then
+            return load_u32(hz, eoff + 8)
+        end
+        if mk < key then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+
+export func hz5_syn_group_bytes(hz: Buffer, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    if n <= 0 then
+        return 0
+    end
+    var b: Buffer = buffer_new(n + 4)
+    var i: Int = 0
+    while i < n do
+        buffer_set(b, i, byte_at(s, i))
+        i = i + 1
+    end
+    return hz5_syn_group_slice(hz, b, 0, n)
+end
+
+# HZ53 5th-State Context Polyphone Disambiguation Rule matcher for `cps[pos]` inside `cps[0..n_cjk)`:
+# Writes out32: [0]=resolved_pyt, [8]=gloss_abs_off, [16]=gloss_len. Returns 1 if resolved, 0 if ambiguous.
+export func hz5_match_ctx_rule(hz: Buffer, cps: Buffer, pos: Int, n_cjk: Int, out32: Buffer) -> Int
+    store_int(out32, 0, 0)
+    store_int(out32, 8, 0)
+    store_int(out32, 16, 0)
+    if not hz5_ok(hz) or load_int(hz, 8) < 3 then
+        return 0
+    end
+    var c_off: Int = load_int(hz, 160)
+    var c_cnt: Int = load_int(hz, 168)
+    if c_off <= 0 or c_cnt <= 0 then
+        return 0
+    end
+    var tcp: Int = load_u32(cps, pos * 4)
+    var gloss_base: Int = load_int(hz, 72)
+    var best_dist: Int = 999
+    var best_pyt: Int = 0
+    var best_go: Int = 0
+    var best_gl: Int = 0
+    var ri: Int = 0
+    while ri < c_cnt do
+        var ro: Int = c_off + ri * 24
+        if load_u32(hz, ro + 0) == tcp then
+            var ccp: Int = load_u32(hz, ro + 4)
+            var dir: Int = load_u16(hz, ro + 10)
+            var win: Int = load_u32(hz, ro + 20)
+            if win <= 0 then
+                win = 4
+            end
+            var d: Int = 1
+            while d <= win do
+                var hit: Bool = false
+                if (dir == 1 or dir == 3) and pos + d < n_cjk then
+                    if load_u32(cps, (pos + d) * 4) == ccp then
+                        hit = true
+                    end
+                end
+                if (not hit) and (dir == 2 or dir == 3) and pos - d >= 0 then
+                    if load_u32(cps, (pos - d) * 4) == ccp then
+                        hit = true
+                    end
+                end
+                if hit then
+                    if d < best_dist then
+                        best_dist = d
+                        best_pyt = load_u16(hz, ro + 8)
+                        best_go = gloss_base + load_u32(hz, ro + 12)
+                        best_gl = load_u32(hz, ro + 16)
+                    end
+                    break
+                end
+                d = d + 1
+            end
+        end
+        ri = ri + 1
+    end
+    if best_pyt != 0 then
+        store_int(out32, 0, best_pyt)
+        store_int(out32, 8, best_go)
+        store_int(out32, 16, best_gl)
+        return 1
     end
     return 0
 end
@@ -897,16 +1052,29 @@ export func hz5_security_normalize(
 end
 
 # ---- Upgrade 2: Real 20,992-Char Five-State Typo Distance for Chinese Identifiers ----
-# Computes per-char distance using REAL Unihan Pinyin+Tone+Polyphones + REAL Rime Wubi86 popcnt + KangXi radical!
-export func hz5_real_char_dist(hz: Buffer, cp_a: Int, cp_b: Int) -> Int
+# Computes per-char distance + reason code using REAL Unihan Pinyin+Tone+Polyphones +
+# HZ53 475x475 O(1) Phonetic Confusion Matrix + REAL Rime Wubi86 popcnt + KangXi radical!
+# Writes reason code into `out_reason[0]` (if buffer_len >= 8):
+#   0=exact, 1=homophone_same_tone, 2=homophone_diff_tone_or_near_phonetic, 3=wubi_or_radical_shape
+export func hz5_real_char_dist_detail(hz: Buffer, cp_a: Int, cp_b: Int, out_reason: Buffer) -> Int
+    var has_r: Bool = buffer_len(out_reason) >= 8
     if cp_a == cp_b then
+        if has_r then
+            store_int(out_reason, 0, 0)
+        end
         return 0
     end
     if not hz5_ok(hz) then
+        if has_r then
+            store_int(out_reason, 0, 0)
+        end
         return 20
     end
     var l1_n: Int = load_int(hz, 16)
     if cp_a < 19968 or cp_a >= 19968 + l1_n or cp_b < 19968 or cp_b >= 19968 + l1_n then
+        if has_r then
+            store_int(out_reason, 0, 0)
+        end
         return 20
     end
     var l1_off: Int = load_int(hz, 24)
@@ -921,13 +1089,16 @@ export func hz5_real_char_dist(hz: Buffer, cp_a: Int, cp_b: Int) -> Int
     var pya: Int = bit_and(pyta, 511)
     var pyb: Int = bit_and(pytb, 511)
     var best: Int = 20
+    var reason: Int = 0
 
-    # 1. Exact homophone (same pinyin + same tone) -> dist 1; same pinyin diff tone -> dist 2
+    # 1. Exact homophone (same pinyin + same tone -> dist 1; same pinyin diff tone -> dist 2)
     if pya > 0 and pya == pyb then
         if pyta == pytb then
             best = 1
+            reason = 1
         else
             best = 2
+            reason = 2
         end
     else
         # Check alternate polyphone readings (`alt_pyt_1` / `alt_pyt_2`)
@@ -937,9 +1108,32 @@ export func hz5_real_char_dist(hz: Buffer, cp_a: Int, cp_b: Int) -> Int
         var b2: Int = bit_and(load_u16(hz, aux_off + ib * 8 + 6), 511)
         if pya > 0 and (pya == b1 or pya == b2) then
             best = 2
+            reason = 2
         else
             if pyb > 0 and (pyb == a1 or pyb == a2) then
                 best = 2
+                reason = 2
+            else
+                # 1b. HZ53 O(1) 475x475 Phonetic Confusion Matrix (z/zh, c/ch, s/sh, n/l, f/h, an/ang, en/eng, in/ing, ASR coda drop!)
+                var cd: Int = hz5_py_conf_dist(hz, pya, pyb)
+                if cd < best then
+                    best = cd
+                    reason = 2
+                end
+                if best > 2 and b1 > 0 then
+                    var cd1: Int = hz5_py_conf_dist(hz, pya, b1)
+                    if cd1 < best then
+                        best = cd1
+                        reason = 2
+                    end
+                end
+                if best > 2 and a1 > 0 then
+                    var cd2: Int = hz5_py_conf_dist(hz, a1, pyb)
+                    if cd2 < best then
+                        best = cd2
+                        reason = 2
+                    end
+                end
             end
         end
     end
@@ -951,9 +1145,11 @@ export func hz5_real_char_dist(hz: Buffer, cp_a: Int, cp_b: Int) -> Int
         var ov: Int = popcnt64(bit_and(wubi_mask25(wa), wubi_mask25(wb)))
         if ov >= 3 and 2 < best then
             best = 2
+            reason = 3
         else
             if ov >= 2 and 4 < best then
                 best = 4
+                reason = 3
             end
         end
     end
@@ -970,16 +1166,110 @@ export func hz5_real_char_dist(hz: Buffer, cp_a: Int, cp_b: Int) -> Int
         end
         if diff_s <= 2 and 4 < best then
             best = 4
+            reason = 3
         end
+    end
+    if has_r then
+        store_int(out_reason, 0, reason)
     end
     return best
 end
 
-# Compute Five-State distance between two UTF-8 Chinese identifiers (`a` and `b`)
+export func hz5_real_char_dist(hz: Buffer, cp_a: Int, cp_b: Int) -> Int
+    return hz5_real_char_dist_detail(hz, cp_a, cp_b, buffer_new(1))
+end
+
+# Compute Five-State distance + reason code between two UTF-8 Chinese identifiers (`a` and `b`)
+# Writes reason into `out_reason[0]`:
+#   0=exact, 1=同音同调, 2=音近/异调/模糊音, 3=五笔/部首形近, 4=词义近义
 # Returns 0 on exact match, <= 60 on strong typo candidate, >= 100 on unrelated.
-export func hz5_ident_distance(hz: Buffer, a: Bytes, b: Bytes) -> Int
+export func hz5_ident_distance_detail(hz: Buffer, a: Bytes, b: Bytes, out_reason: Buffer) -> Int
+    var has_r: Bool = buffer_len(out_reason) >= 8
     var na: Int = byte_count(a)
     var nb: Int = byte_count(b)
+    if na == 0 or nb == 0 then
+        if has_r then
+            store_int(out_reason, 0, 0)
+        end
+        return 999
+    end
+    # Exact byte equality fast check
+    if na == nb then
+        var eq_all: Bool = true
+        var ei: Int = 0
+        while ei < na do
+            if byte_at(a, ei) != byte_at(b, ei) then
+                eq_all = false
+                break
+            end
+            ei = ei + 1
+        end
+        if eq_all then
+            if has_r then
+                store_int(out_reason, 0, 0)
+            end
+            return 0
+        end
+    end
+    # Whole-word synonym check (e.g. 阈值 == 上限)
+    var ga_w: Int = hz5_syn_group_bytes(hz, a)
+    if ga_w > 0 and ga_w == hz5_syn_group_bytes(hz, b) then
+        if has_r then
+            store_int(out_reason, 0, 4)
+        end
+        return 18
+    end
+    # Compound identifier synonym check (shared prefix or suffix + 2-char synonym chunk, e.g. 显存阈值 <-> 显存上限!)
+    if na == nb and na >= 12 then
+        var ba_t: Buffer = buffer_new(na + 4)
+        var bb_t: Buffer = buffer_new(nb + 4)
+        var ti: Int = 0
+        while ti < na do
+            buffer_set(ba_t, ti, byte_at(a, ti))
+            buffer_set(bb_t, ti, byte_at(b, ti))
+            ti = ti + 1
+        end
+        # Check matching prefix + 6-byte (2-char) synonym suffix
+        var pfx_ok: Bool = true
+        var split_p: Int = na - 6
+        ti = 0
+        while ti < split_p do
+            if buffer_get(ba_t, ti) != buffer_get(bb_t, ti) then
+                pfx_ok = false
+                break
+            end
+            ti = ti + 1
+        end
+        if pfx_ok then
+            var gs1: Int = hz5_syn_group_slice(hz, ba_t, split_p, 6)
+            if gs1 > 0 and gs1 == hz5_syn_group_slice(hz, bb_t, split_p, 6) then
+                if has_r then
+                    store_int(out_reason, 0, 4)
+                end
+                return 16
+            end
+        end
+        # Check 6-byte synonym prefix + matching suffix
+        var sfx_ok: Bool = true
+        ti = 6
+        while ti < na do
+            if buffer_get(ba_t, ti) != buffer_get(bb_t, ti) then
+                sfx_ok = false
+                break
+            end
+            ti = ti + 1
+        end
+        if sfx_ok then
+            var gs2: Int = hz5_syn_group_slice(hz, ba_t, 0, 6)
+            if gs2 > 0 and gs2 == hz5_syn_group_slice(hz, bb_t, 0, 6) then
+                if has_r then
+                    store_int(out_reason, 0, 4)
+                end
+                return 16
+            end
+        end
+    end
+
     var cpa: Buffer = buffer_new(128)
     var cpb: Buffer = buffer_new(128)
     var la: Int = 0
@@ -1021,9 +1311,14 @@ export func hz5_ident_distance(hz: Buffer, a: Bytes, b: Bytes) -> Int
         lb = lb + 1
     end
     if la != lb or la == 0 then
+        if has_r then
+            store_int(out_reason, 0, 0)
+        end
         return 999
     end
     var tot: Int = 0
+    var dom_r: Int = 0
+    var rb_tmp: Buffer = buffer_new(8)
     var k: Int = 0
     while k < la do
         var ca: Int = load_u32(cpa, k * 4)
@@ -1032,26 +1327,46 @@ export func hz5_ident_distance(hz: Buffer, a: Bytes, b: Bytes) -> Int
             if ca < 128 or cb < 128 then
                 tot = tot + 15
             else
-                tot = tot + hz5_real_char_dist(hz, ca, cb) * 10
+                var cd: Int = hz5_real_char_dist_detail(hz, ca, cb, rb_tmp)
+                tot = tot + cd * 10
+                var cr: Int = load_int(rb_tmp, 0)
+                if cr > dom_r then
+                    dom_r = cr
+                end
             end
         end
         k = k + 1
     end
+    if has_r then
+        store_int(out_reason, 0, dom_r)
+    end
     return tot
 end
 
-# ---- Upgrade 4: Zero-Copy TextSpan Mixed CJK/ASCII Maximal-Match Tokenizer & Real Contextual Disambiguator ----
+export func hz5_ident_distance(hz: Buffer, a: Bytes, b: Bytes) -> Int
+    return hz5_ident_distance_detail(hz, a, b, buffer_new(1))
+end
+
+# ---- Upgrade 4 (v2.5): Viterbi DP Shortest-Path CJK Tokenizer + 5th-State Context Polyphone Disambiguator ----
 # Each span written to `out_spans` is 48 bytes (zero heap alloc per token!):
-#   [0]=byte_off, [8]=byte_len, [16]=kind (1=L2_WORD, 2=L1_CHAR, 3=L3_CHAR, 4=ASCII_WORD, 5=PUNCT),
+#   [0]=byte_off, [8]=byte_len,
+#   [16]=kind (1=L2_WORD, 2=L1_CHAR, 3=L3_CHAR, 4=ASCII_WORD, 5=PUNCT, 6=L1_CTX_RESOLVED),
 #   [24]=packed_pyt64 (exact contextual pinyin+tone!), [32]=dom_mask, [40]=gloss_off_lo32 | (gloss_len_hi32 << 32)
 export func hz5_tokenize_and_disambig(
     hz: Buffer, src: Buffer, src_off: Int, src_len: Int,
     out_spans: Buffer, max_spans: Int
 ) -> Int
     var has_hz: Bool = hz5_ok(hz)
-    var w32: Buffer = buffer_new(32)
+    var w40: Buffer = buffer_new(40)
     var c32: Buffer = buffer_new(32)
     var g16: Buffer = buffer_new(16)
+    var ctx32: Buffer = buffer_new(32)
+    # Scratch buffers for Viterbi DP over contiguous BMP CJK runs (up to 128 chars)
+    var dp_sc: Buffer = buffer_new(132 * 8)
+    var dp_len: Buffer = buffer_new(132 * 8)
+    var run_cps: Buffer = buffer_new(132 * 4)
+    var seg_starts: Buffer = buffer_new(132 * 8)
+    var seg_lens: Buffer = buffer_new(132 * 8)
     var n_sp: Int = 0
     var i: Int = 0
     while i < src_len and n_sp < max_spans do
@@ -1082,84 +1397,149 @@ export func hz5_tokenize_and_disambig(
             n_sp = n_sp + 1
             continue
         end
-        # 3-byte BMP CJK maximal-match (8 -> 7 -> ... -> 2 chars in L2 127K+ CC-CEDICT + Rime Wubi86!)
-        # If a 2-char Wubi86-only fallback (`gloss="wubi86:..."`) overlaps a real CC-CEDICT semantic word
-        # starting 1 char later (e.g. `听音` vs `听` + `音乐`, or `与人` vs `与` + `人工智能`), defer so the
-        # authoritative semantic word wins cleanly!
+        # Contiguous 3-byte BMP CJK run -> Viterbi DP Optimal Word-Graph Segmentation + 5th-State Context Rules!
         if has_hz and b0 >= 224 and b0 < 240 and i + 2 < src_len then
-            var matched: Bool = false
-            var wchars: Int = 8
-            while wchars >= 2 do
-                var wbytes: Int = wchars * 3
-                if i + wbytes <= src_len then
-                    if hz5_lookup_word(hz, src, src_off + i, wbytes, w32) == 1 then
-                        var goff_m: Int = load_int(w32, 16)
-                        var glen_m: Int = load_int(w32, 24)
-                        var defer_wubi: Bool = false
-                        if wchars == 2 and glen_m >= 7 and to_int(buffer_get(hz, goff_m)) == 119 and to_int(buffer_get(hz, goff_m + 1)) == 117 and to_int(buffer_get(hz, goff_m + 6)) == 58 then
-                            var w32_la: Buffer = buffer_new(32)
-                            var lac: Int = 4
-                            while lac >= 2 do
-                                if i + 3 + lac * 3 <= src_len and hz5_lookup_word(hz, src, src_off + i + 3, lac * 3, w32_la) == 1 then
-                                    var g_la: Int = load_int(w32_la, 16)
-                                    var gl_la: Int = load_int(w32_la, 24)
-                                    if not (gl_la >= 7 and to_int(buffer_get(hz, g_la)) == 119 and to_int(buffer_get(hz, g_la + 1)) == 117 and to_int(buffer_get(hz, g_la + 6)) == 58) then
-                                        defer_wubi = true
-                                        break
-                                    end
-                                end
-                                lac = lac - 1
-                            end
-                        end
-                        if not defer_wubi then
-                            var so2: Int = n_sp * 48
-                            store_int(out_spans, so2 + 0, src_off + i)
-                            store_int(out_spans, so2 + 8, wbytes)
-                            store_int(out_spans, so2 + 16, 1)
-                            store_int(out_spans, so2 + 24, load_int(w32, 0))
-                            store_int(out_spans, so2 + 32, load_int(w32, 8))
-                            store_int(out_spans, so2 + 40, bit_or(goff_m, bit_shl(glen_m, 32)))
-                            n_sp = n_sp + 1
-                            i = i + wbytes
-                            matched = true
-                            break
-                        end
-                    end
+            var run_b0: Int = i
+            var rlen: Int = 0
+            while i + 2 < src_len and rlen < 128 do
+                var rb0: Int = to_int(buffer_get(src, src_off + i))
+                if rb0 < 224 or rb0 >= 240 then
+                    break
                 end
-                wchars = wchars - 1
+                var rcp: Int = bit_or(
+                    bit_shl(bit_and(rb0, 15), 12),
+                    bit_or(bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 1)), 63), 6), bit_and(to_int(buffer_get(src, src_off + i + 2)), 63))
+                )
+                if rcp < 19968 or rcp > 40959 then
+                    break
+                end
+                store_u32(run_cps, rlen * 4, rcp)
+                rlen = rlen + 1
+                i = i + 3
             end
-            if matched then
+            if rlen == 0 then
+                # Non-CJK 3-byte punctuation (e.g. fullwidth comma/period)
+                var so_p3: Int = n_sp * 48
+                store_int(out_spans, so_p3 + 0, src_off + i)
+                store_int(out_spans, so_p3 + 8, 3)
+                store_int(out_spans, so_p3 + 16, 5)
+                store_int(out_spans, so_p3 + 24, 0)
+                store_int(out_spans, so_p3 + 32, 0)
+                store_int(out_spans, so_p3 + 40, 0)
+                n_sp = n_sp + 1
+                i = i + 3
                 continue
             end
-            # Single BMP char fallback (L1 lookup + single-char gloss; polyphone flag preserved!)
-            var cp1: Int = bit_or(
-                bit_shl(bit_and(b0, 15), 12),
-                bit_or(bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 1)), 63), 6), bit_and(to_int(buffer_get(src, src_off + i + 2)), 63))
-            )
-            var lv: Int = hz5_lookup_cp(hz, cp1, c32)
-            var goff1: Int = 0
-            var glen1: Int = 0
-            if lv == 1 and hz5_lookup_char_gloss(hz, cp1, g16) == 1 then
-                goff1 = load_int(g16, 0)
-                glen1 = load_int(g16, 8)
-            end
-            var so3: Int = n_sp * 48
-            store_int(out_spans, so3 + 0, src_off + i)
-            store_int(out_spans, so3 + 8, 3)
-            if lv == 1 then
-                store_int(out_spans, so3 + 16, 2)
-            else
-                if lv == 3 then
-                    store_int(out_spans, so3 + 16, 3)
-                else
-                    store_int(out_spans, so3 + 16, 5)
+            # Forward Viterbi DP: dp_sc[k] = optimal score for prefix [0..k)
+            store_int(dp_sc, 0, 0)
+            store_int(dp_len, 0, 0)
+            var k: Int = 1
+            while k <= rlen do
+                # Single-char baseline edge (len=1, score=10)
+                var best_sc: Int = load_int(dp_sc, (k - 1) * 8) + 10
+                var best_l: Int = 1
+                var wl: Int = 2
+                while wl <= 8 and wl <= k do
+                    var st_c: Int = k - wl
+                    if hz5_lookup_word(hz, src, src_off + run_b0 + st_c * 3, wl * 3, w40) == 1 then
+                        var wf: Int = load_int(w40, 32)
+                        var is_wb: Int = bit_and(wf, 32)
+                        var prio: Int = bit_and(bit_shr(wf, 6), 3)
+                        var edge_sc: Int = 10 * wl
+                        if is_wb != 0 then
+                            edge_sc = 12 * wl + 18
+                        else
+                            if prio >= 3 then
+                                edge_sc = 100 * wl + 85 * (wl - 1)
+                            else
+                                if prio == 2 then
+                                    edge_sc = 80 * wl + 55 * (wl - 1)
+                                else
+                                    if prio == 1 then
+                                        edge_sc = 65 * wl + 35 * (wl - 1)
+                                    else
+                                        edge_sc = 35 * wl
+                                    end
+                                end
+                            end
+                        end
+                        var cand_sc: Int = load_int(dp_sc, st_c * 8) + edge_sc
+                        if cand_sc > best_sc then
+                            best_sc = cand_sc
+                            best_l = wl
+                        end
+                    end
+                    wl = wl + 1
                 end
+                store_int(dp_sc, k * 8, best_sc)
+                store_int(dp_len, k * 8, best_l)
+                k = k + 1
             end
-            store_int(out_spans, so3 + 24, bit_and(load_int(c32, 0), 65535))
-            store_int(out_spans, so3 + 32, 0)
-            store_int(out_spans, so3 + 40, bit_or(goff1, bit_shl(glen1, 32)))
-            n_sp = n_sp + 1
-            i = i + 3
+            # Backtrack optimal word segments into seg_starts/seg_lens (reversed, then emit forward)
+            var n_seg: Int = 0
+            var cur_k: Int = rlen
+            while cur_k > 0 do
+                var sl_k: Int = load_int(dp_len, cur_k * 8)
+                if sl_k <= 0 then
+                    sl_k = 1
+                end
+                store_int(seg_starts, n_seg * 8, cur_k - sl_k)
+                store_int(seg_lens, n_seg * 8, sl_k)
+                n_seg = n_seg + 1
+                cur_k = cur_k - sl_k
+            end
+            var si_r: Int = n_seg - 1
+            while si_r >= 0 and n_sp < max_spans do
+                var sc_pos: Int = load_int(seg_starts, si_r * 8)
+                var sc_len: Int = load_int(seg_lens, si_r * 8)
+                var b_pos: Int = src_off + run_b0 + sc_pos * 3
+                var b_len: Int = sc_len * 3
+                var so2: Int = n_sp * 48
+                if sc_len >= 2 and hz5_lookup_word(hz, src, b_pos, b_len, w40) == 1 then
+                    var goff_m: Int = load_int(w40, 16)
+                    var glen_m: Int = load_int(w40, 24)
+                    store_int(out_spans, so2 + 0, b_pos)
+                    store_int(out_spans, so2 + 8, b_len)
+                    store_int(out_spans, so2 + 16, 1)
+                    store_int(out_spans, so2 + 24, load_int(w40, 0))
+                    store_int(out_spans, so2 + 32, load_int(w40, 8))
+                    store_int(out_spans, so2 + 40, bit_or(goff_m, bit_shl(glen_m, 32)))
+                else
+                    var cp1: Int = load_u32(run_cps, sc_pos * 4)
+                    var lv: Int = hz5_lookup_cp(hz, cp1, c32)
+                    var pyt1: Int = bit_and(load_int(c32, 0), 65535)
+                    var goff1: Int = 0
+                    var glen1: Int = 0
+                    var kind1: Int = 2
+                    if lv == 3 then
+                        kind1 = 3
+                    else
+                        if lv == 0 then
+                            kind1 = 5
+                        end
+                    end
+                    if lv == 1 and bit_and(bit_shr(pyt1, 12), 1) != 0 and hz5_match_ctx_rule(hz, run_cps, sc_pos, rlen, ctx32) == 1 then
+                        # 5th-State Context Polyphone Disambiguation Resolved!
+                        pyt1 = load_int(ctx32, 0)
+                        goff1 = load_int(ctx32, 8)
+                        glen1 = load_int(ctx32, 16)
+                        kind1 = 6
+                    else
+                        if lv == 1 and hz5_lookup_char_gloss(hz, cp1, g16) == 1 then
+                            goff1 = load_int(g16, 0)
+                            glen1 = load_int(g16, 8)
+                        end
+                    end
+                    store_int(out_spans, so2 + 0, b_pos)
+                    store_int(out_spans, so2 + 8, 3)
+                    store_int(out_spans, so2 + 16, kind1)
+                    store_int(out_spans, so2 + 24, pyt1)
+                    store_int(out_spans, so2 + 32, 0)
+                    store_int(out_spans, so2 + 40, bit_or(goff1, bit_shl(glen1, 32)))
+                end
+                n_sp = n_sp + 1
+                si_r = si_r - 1
+            end
             continue
         end
         # 4-byte non-BMP Ext B-I CJK char (L3 lookup!)
@@ -1464,49 +1844,64 @@ export func hz5_parse_intent64(
     var ty_tmp: Buffer = buffer_new(8)
 
     # ---- Action Five-State Alignment (1=QUERY, 2=START, 3=STOP, 4=MODIFY/TRANSFER, 5=DELETE, 6=COMPILE/RUN, 7=AUDIT/CHECK) ----
-    # 1 = QUERY: 查询(26597,35810) 查看(26597,30475) 查一(26597,19968) 检索(26816,32034) 读取(35835,21462)
+    # 1 = QUERY: 查询(26597,35810) 查看(26597,30475) 查一(26597,19968) 看看(30475,30475) 查查(26597,26597) 检索(26816,32034) 读取(35835,21462) 获取(33719,21462)
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 1, match_cjk_kw2(hz, cps, n_cjk, 26597, 35810, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 1, match_cjk_kw2(hz, cps, n_cjk, 26597, 30475, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 1, match_cjk_kw2(hz, cps, n_cjk, 26597, 19968, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 1, match_cjk_kw2(hz, cps, n_cjk, 30475, 30475, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 1, match_cjk_kw2(hz, cps, n_cjk, 26597, 26597, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 1, match_cjk_kw2(hz, cps, n_cjk, 26816, 32034, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 1, match_cjk_kw2(hz, cps, n_cjk, 35835, 21462, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 1, match_cjk_kw2(hz, cps, n_cjk, 33719, 21462, ty_tmp), load_int(ty_tmp, 0))
     # Also count voice homophone typo in 一下(19968,19979) e.g. 查一夏 -> extra typo bonus!
     var extra_typos: Int = 0
     var s_yx: Int = match_cjk_kw2(hz, cps, n_cjk, 19968, 19979, ty_tmp)
     if s_yx > 0 and load_int(ty_tmp, 0) > 0 then
         extra_typos = extra_typos + load_int(ty_tmp, 0)
     end
-    # 2 = START/OPEN: 打开(25171,24320) 启动(21551,21160) 开启(24320,21551)
+    # 2 = START/OPEN: 打开(25171,24320) 启动(21551,21160) 开启(24320,21551) 拉起(25289,36215) 激活(28608,27963)
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 2, match_cjk_kw2(hz, cps, n_cjk, 25171, 24320, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 2, match_cjk_kw2(hz, cps, n_cjk, 21551, 21160, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 2, match_cjk_kw2(hz, cps, n_cjk, 24320, 21551, ty_tmp), load_int(ty_tmp, 0))
-    # 3 = STOP/CLOSE: 关闭(20851,38381) 停止(20572,27490) 终止(32456,27490)
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 2, match_cjk_kw2(hz, cps, n_cjk, 25289, 36215, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 2, match_cjk_kw2(hz, cps, n_cjk, 28608, 27963, ty_tmp), load_int(ty_tmp, 0))
+    # 3 = STOP/CLOSE: 关闭(20851,38381) 停止(20572,27490) 终止(32456,27490) 关掉(20851,25481) 停掉(20572,25481)
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 3, match_cjk_kw2(hz, cps, n_cjk, 20851, 38381, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 3, match_cjk_kw2(hz, cps, n_cjk, 20572, 27490, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 3, match_cjk_kw2(hz, cps, n_cjk, 32456, 27490, ty_tmp), load_int(ty_tmp, 0))
-    # 4 = MODIFY/TRANSFER: 修改(20462,25913) 转账(36716,36134) 汇款(27719,27454) 设置(35774,32622) 调整(35843,25972)
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 3, match_cjk_kw2(hz, cps, n_cjk, 20851, 25481, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 3, match_cjk_kw2(hz, cps, n_cjk, 20572, 25481, ty_tmp), load_int(ty_tmp, 0))
+    # 4 = MODIFY/TRANSFER: 修改(20462,25913) 转账(36716,36134) 汇款(27719,27454) 打款(25171,27454) 设置(35774,32622) 调整(35843,25972)
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 4, match_cjk_kw2(hz, cps, n_cjk, 20462, 25913, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 4, match_cjk_kw2(hz, cps, n_cjk, 36716, 36134, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 4, match_cjk_kw2(hz, cps, n_cjk, 27719, 27454, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 4, match_cjk_kw2(hz, cps, n_cjk, 25171, 27454, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 4, match_cjk_kw2(hz, cps, n_cjk, 35774, 32622, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 4, match_cjk_kw2(hz, cps, n_cjk, 35843, 25972, ty_tmp), load_int(ty_tmp, 0))
-    # 5 = DELETE/DROP: 删除(21024,38500) 清空(28165,31354) 销毁(38144,27585) 删库(21024,24211)
+    # 5 = DELETE/DROP: 删除(21024,38500) 清空(28165,31354) 销毁(38144,27585) 删库(21024,24211) 干掉(24178,25481) 清掉(28165,25481) 移除(31227,38500) 抹掉(25273,25481)
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 5, match_cjk_kw2(hz, cps, n_cjk, 21024, 38500, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 5, match_cjk_kw2(hz, cps, n_cjk, 28165, 31354, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 5, match_cjk_kw2(hz, cps, n_cjk, 38144, 27585, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 5, match_cjk_kw2(hz, cps, n_cjk, 21024, 24211, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 5, match_cjk_kw2(hz, cps, n_cjk, 24178, 25481, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 5, match_cjk_kw2(hz, cps, n_cjk, 28165, 25481, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 5, match_cjk_kw2(hz, cps, n_cjk, 31227, 38500, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 5, match_cjk_kw2(hz, cps, n_cjk, 25273, 25481, ty_tmp), load_int(ty_tmp, 0))
     if ascii_del == 1 then
         update_slot_vote(act_id, act_sc, act_ty, act_cf, 5, 1000, 0)
     end
-    # 6 = COMPILE/RUN: 编译(32534,35793) 运行(36816,34892) 构建(26500,24314)
+    # 6 = COMPILE/RUN: 编译(32534,35793) 运行(36816,34892) 构建(26500,24314) 打包(25171,21253)
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 6, match_cjk_kw2(hz, cps, n_cjk, 32534, 35793, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 6, match_cjk_kw2(hz, cps, n_cjk, 36816, 34892, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 6, match_cjk_kw2(hz, cps, n_cjk, 26500, 24314, ty_tmp), load_int(ty_tmp, 0))
-    # 7 = AUDIT/CHECK: 审计(23457,35745) 检查(26816,26597) 校验(26657,39564) 验签(39564,31614)
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 6, match_cjk_kw2(hz, cps, n_cjk, 25171, 21253, ty_tmp), load_int(ty_tmp, 0))
+    # 7 = AUDIT/CHECK: 审计(23457,35745) 检查(26816,26597) 校验(26657,39564) 验签(39564,31614) 巡检(24033,26816) 核查(26680,26597)
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 7, match_cjk_kw2(hz, cps, n_cjk, 23457, 35745, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 7, match_cjk_kw2(hz, cps, n_cjk, 26816, 26597, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 7, match_cjk_kw2(hz, cps, n_cjk, 26657, 39564, ty_tmp), load_int(ty_tmp, 0))
     update_slot_vote(act_id, act_sc, act_ty, act_cf, 7, match_cjk_kw2(hz, cps, n_cjk, 39564, 31614, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 7, match_cjk_kw2(hz, cps, n_cjk, 24033, 26816, ty_tmp), load_int(ty_tmp, 0))
+    update_slot_vote(act_id, act_sc, act_ty, act_cf, 7, match_cjk_kw2(hz, cps, n_cjk, 26680, 26597, ty_tmp), load_int(ty_tmp, 0))
 
     # ---- Target Five-State Alignment (1=BANK_ACCOUNT, 2=PARTICLE_ENGINE, 3=DATABASE, 4=GPU_COMPUTE, 5=SYSTEM_CONFIG, 6=QI_PROGRAM) ----
     # 1 = BANK_ACCOUNT: 银行(38134,34892) 余额(20313,39069) 账户(36134,25143)
@@ -1579,6 +1974,903 @@ export func hz5_parse_intent64(
         if extra_typos > 0 and conf > 920 then
             conf = conf - extra_typos * 25
         end
+    else
+        if aid > 0 then
+            conf = asc / 2
+        else
+            if tid > 0 then
+                conf = tsc / 2
+            end
+        end
+    end
+    var ambig: Int = 0
+    if aid == 0 or tid == 0 then
+        ambig = bit_or(ambig, 1)
+    end
+    if ambig_poly > 0 then
+        ambig = bit_or(ambig, 2)
+    end
+    if load_int(act_cf, 0) != 0 or load_int(tgt_cf, 0) != 0 then
+        ambig = bit_or(ambig, 4)
+    end
+    var t2: Int = monotonic_ns()
+
+    store_int(out_frame64, 0, aid)
+    store_int(out_frame64, 8, tid)
+    store_int(out_frame64, 16, dom_mask)
+    store_int(out_frame64, 24, conf)
+    store_int(out_frame64, 32, typos)
+    store_int(out_frame64, 40, evasion)
+    store_int(out_frame64, 48, amount)
+    store_int(out_frame64, 56, ambig)
+
+    if buffer_len(out_meta64) >= 64 then
+        store_int(out_meta64, 0, nlen)
+        store_int(out_meta64, 8, zw)
+        store_int(out_meta64, 16, fw)
+        store_int(out_meta64, 24, tr)
+        store_int(out_meta64, 32, n_sp)
+        store_int(out_meta64, 40, t1 - t0)
+        store_int(out_meta64, 48, t2 - t1)
+        store_int(out_meta64, 56, n_cjk)
+    end
+    return 0
+end
+
+# =============================================================================
+# QI V2.5 NATIVE: Programmable Declarative Chinese Intent DSL + Hot-Mount `.hz5p` Packs
+# =============================================================================
+# Allows ANY project to declare custom Chinese Actions, Targets, Evasion Keywords,
+# Synonym Groups, and Pure-Chinese Domain Glossaries directly inside `.qi` policy files
+# or standalone `.hz5p` hot-mount packs — ZERO Jin runtime code changes required!
+#
+# Directive syntax (works both inside `// ...` comments in `.qi` files and bare lines in `.hz5p`):
+#   @意图动作 <id>=<标签> : <词1>, <词2>, ... [| ascii: <kw1>, <kw2>]
+#   @意图目标 <id>=<标签> : <词1>, <词2>, ... [| ascii: <kw1>, <kw2>]
+#   @规避词 : <kw1>, <kw2>, ...
+#   @同义词组 : <词1>=<词2>=<词3>
+#   @领域术语 : <词条>=<拼音>|<中文释义>
+#
+# Flat zero-copy `IntentSchema` Buffer layout (65536 bytes):
+#   [0]=magic(0x49534331="ISC1"), [8]=n_actions(<=64), [16]=n_targets(<=64),
+#   [24]=n_kws(<=512), [32]=n_syns(<=256), [40]=n_gloss(<=256), [48]=str_pos(starts 32768), [56]=next_syn_gid(starts 1000)
+#   Action labels  : [64 .. 1088)      -> 64 x 16B: [0]=id, [8]=str_off|(str_len<<32)
+#   Target labels  : [1088 .. 2112)    -> 64 x 16B: [0]=id, [8]=str_off|(str_len<<32)
+#   Keyword rules  : [2112 .. 18496)   -> 512 x 32B:
+#                    [0]=kind(1=ACT_CJK,2=TGT_CJK,3=ACT_ASC,4=TGT_ASC,5=EVAS_ASC),
+#                    [4]=slot_id, [8]=len(chars or bytes), [12]=flags,
+#                    [16]=cp0(or str_off), [20]=cp1, [24]=cp2, [28]=cp3
+#   Custom syns    : [18496 .. 22592)  -> 256 x 16B: [0]=hash62, [8]=u32 group_id, [12]=u32 byte_len
+#   Custom glosses : [22592 .. 28736)  -> 256 x 24B: [0]=hash62, [8]=u32 py_off, [12]=u32 py_len, [16]=u32 g_off, [20]=u32 g_len
+#   String pool    : [32768 .. 65536)
+
+export func hz5_schema_new() -> Buffer
+    var s: Buffer = buffer_new(65536)
+    store_int(s, 0, 1230193457)
+    store_int(s, 8, 0)
+    store_int(s, 16, 0)
+    store_int(s, 24, 0)
+    store_int(s, 32, 0)
+    store_int(s, 40, 0)
+    store_int(s, 48, 32768)
+    store_int(s, 56, 1000)
+    return s
+end
+
+export func hz5_schema_ok(s: Buffer) -> Bool
+    return buffer_len(s) >= 65536 and load_int(s, 0) == 1230193457
+end
+
+export func hz5_schema_kw_count(s: Buffer) -> Int
+    if not hz5_schema_ok(s) then
+        return 0
+    end
+    return load_int(s, 24)
+end
+
+export func hz5_schema_syn_count(s: Buffer) -> Int
+    if not hz5_schema_ok(s) then
+        return 0
+    end
+    return load_int(s, 32)
+end
+
+export func hz5_schema_gloss_count(s: Buffer) -> Int
+    if not hz5_schema_ok(s) then
+        return 0
+    end
+    return load_int(s, 40)
+end
+
+func schema_put_str(s: Buffer, src: Buffer, off: Int, len: Int) -> Int
+    var pos: Int = load_int(s, 48)
+    if len <= 0 or pos + len + 2 >= 65536 then
+        return 0
+    end
+    var i: Int = 0
+    while i < len do
+        buffer_set(s, pos + i, buffer_get(src, off + i))
+        i = i + 1
+    end
+    buffer_set(s, pos + len, to_byte(0))
+    store_int(s, 48, pos + len + 1)
+    return bit_or(pos, bit_shl(len, 32))
+end
+
+func schema_skip_ws(buf: Buffer, a: Int, b: Int) -> Int
+    var p: Int = a
+    while p < b do
+        var c: Int = to_int(buffer_get(buf, p))
+        if c == 32 or c == 9 or c == 13 then
+            p = p + 1
+        else
+            break
+        end
+    end
+    return p
+end
+
+func schema_trim_end(buf: Buffer, a: Int, b: Int) -> Int
+    var e: Int = b
+    while e > a do
+        var c: Int = to_int(buffer_get(buf, e - 1))
+        if c == 32 or c == 9 or c == 13 then
+            e = e - 1
+        else
+            break
+        end
+    end
+    return e
+end
+
+func schema_starts(buf: Buffer, a: Int, b: Int, lit: Bytes) -> Bool
+    var n: Int = byte_count(lit)
+    if b - a < n then
+        return false
+    end
+    var i: Int = 0
+    while i < n do
+        if buffer_get(buf, a + i) != byte_at(lit, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func schema_parse_int(buf: Buffer, a: Int, b: Int) -> Int
+    var p: Int = schema_skip_ws(buf, a, b)
+    var v: Int = 0
+    var any: Bool = false
+    while p < b do
+        var c: Int = to_int(buffer_get(buf, p))
+        if c >= 48 and c <= 57 then
+            v = v * 10 + (c - 48)
+            any = true
+            p = p + 1
+        else
+            break
+        end
+    end
+    if not any then
+        return -1
+    end
+    return v
+end
+
+func schema_add_label(s: Buffer, is_target: Bool, slot_id: Int, src: Buffer, la: Int, lb: Int) -> Unit
+    var base: Int = 64
+    var cnt_off: Int = 8
+    if is_target then
+        base = 1088
+        cnt_off = 16
+    end
+    var n: Int = load_int(s, cnt_off)
+    if n >= 64 or lb <= la then
+        return
+    end
+    var sp: Int = schema_put_str(s, src, la, lb - la)
+    if sp == 0 then
+        return
+    end
+    store_int(s, base + n * 16 + 0, slot_id)
+    store_int(s, base + n * 16 + 8, sp)
+    store_int(s, cnt_off, n + 1)
+end
+
+func schema_add_cjk_kw(s: Buffer, kind: Int, slot_id: Int, src: Buffer, a: Int, b: Int) -> Unit
+    var n_kw: Int = load_int(s, 24)
+    if n_kw >= 512 or b <= a then
+        return
+    end
+    var cp0: Int = 0
+    var cp1: Int = 0
+    var cp2: Int = 0
+    var cp3: Int = 0
+    var cnt: Int = 0
+    var p: Int = a
+    while p + 2 < b and cnt < 4 do
+        var b0: Int = to_int(buffer_get(src, p))
+        if b0 >= 224 and b0 < 240 then
+            var cp: Int = bit_or(
+                bit_shl(bit_and(b0, 15), 12),
+                bit_or(bit_shl(bit_and(to_int(buffer_get(src, p + 1)), 63), 6), bit_and(to_int(buffer_get(src, p + 2)), 63))
+            )
+            if cp >= 19968 and cp <= 40959 then
+                if cnt == 0 then
+                    cp0 = cp
+                else
+                    if cnt == 1 then
+                        cp1 = cp
+                    else
+                        if cnt == 2 then
+                            cp2 = cp
+                        else
+                            cp3 = cp
+                        end
+                    end
+                end
+                cnt = cnt + 1
+            end
+            p = p + 3
+        else
+            p = p + 1
+        end
+    end
+    if cnt < 2 then
+        return
+    end
+    var off: Int = 2112 + n_kw * 32
+    store_u32(s, off + 0, kind)
+    store_u32(s, off + 4, slot_id)
+    store_u32(s, off + 8, cnt)
+    store_u32(s, off + 12, 0)
+    store_u32(s, off + 16, cp0)
+    store_u32(s, off + 20, cp1)
+    store_u32(s, off + 24, cp2)
+    store_u32(s, off + 28, cp3)
+    store_int(s, 24, n_kw + 1)
+end
+
+func schema_add_ascii_kw(s: Buffer, kind: Int, slot_id: Int, src: Buffer, a: Int, b: Int) -> Unit
+    var n_kw: Int = load_int(s, 24)
+    if n_kw >= 512 or b <= a then
+        return
+    end
+    var sp: Int = schema_put_str(s, src, a, b - a)
+    if sp == 0 then
+        return
+    end
+    var off: Int = 2112 + n_kw * 32
+    store_u32(s, off + 0, kind)
+    store_u32(s, off + 4, slot_id)
+    store_u32(s, off + 8, b - a)
+    store_u32(s, off + 12, 0)
+    store_u32(s, off + 16, bit_and(sp, 4294967295))
+    store_u32(s, off + 20, 0)
+    store_u32(s, off + 24, 0)
+    store_u32(s, off + 28, 0)
+    store_int(s, 24, n_kw + 1)
+end
+
+func schema_parse_kw_list(s: Buffer, is_target: Bool, slot_id: Int, src: Buffer, a: Int, b: Int) -> Unit
+    # Split optional `| ascii: ...` tail
+    var bar: Int = a
+    while bar < b and to_int(buffer_get(src, bar)) != 124 do
+        bar = bar + 1
+    end
+    var cjk_kind: Int = 1
+    var asc_kind: Int = 3
+    if is_target then
+        cjk_kind = 2
+        asc_kind = 4
+    end
+    # Parse CJK comma/semicolon-separated terms in [a..bar)
+    var p: Int = a
+    while p < bar do
+        var st: Int = p
+        while p < bar do
+            var c: Int = to_int(buffer_get(src, p))
+            # ASCII ',' (44) or ';' (59) or UTF-8 '、'(E3 80 81) or '，'(EF BC 8C)
+            if c == 44 or c == 59 then
+                break
+            end
+            if c == 227 and p + 2 < bar and to_int(buffer_get(src, p + 1)) == 128 and to_int(buffer_get(src, p + 2)) == 129 then
+                break
+            end
+            if c == 239 and p + 2 < bar and to_int(buffer_get(src, p + 1)) == 188 and to_int(buffer_get(src, p + 2)) == 140 then
+                break
+            end
+            p = p + 1
+        end
+        var ts: Int = schema_skip_ws(src, st, p)
+        var te: Int = schema_trim_end(src, ts, p)
+        if te > ts then
+            schema_add_cjk_kw(s, cjk_kind, slot_id, src, ts, te)
+        end
+        if p < bar then
+            if to_int(buffer_get(src, p)) >= 128 then
+                p = p + 3
+            else
+                p = p + 1
+            end
+        end
+    end
+    # Parse optional ASCII list after `|`
+    if bar + 1 < b then
+        var ap: Int = schema_skip_ws(src, bar + 1, b)
+        if schema_starts(src, ap, b, "ascii:") then
+            ap = ap + 6
+        end
+        while ap < b do
+            var ast: Int = ap
+            while ap < b and to_int(buffer_get(src, ap)) != 44 and to_int(buffer_get(src, ap)) != 59 do
+                ap = ap + 1
+            end
+            var as1: Int = schema_skip_ws(src, ast, ap)
+            var ae1: Int = schema_trim_end(src, as1, ap)
+            if ae1 > as1 then
+                schema_add_ascii_kw(s, asc_kind, slot_id, src, as1, ae1)
+            end
+            if ap < b then
+                ap = ap + 1
+            end
+        end
+    end
+end
+
+# Parse declarative intent schema / hot-mount pack directives into `s` (can be called multiple times to layer packs!).
+export func hz5_schema_parse_buf(s: Buffer, src: Buffer, src_len: Int) -> Int
+    if not hz5_schema_ok(s) or src_len <= 0 then
+        return -1
+    end
+    var pos: Int = 0
+    while pos < src_len do
+        var le: Int = pos
+        while le < src_len and to_int(buffer_get(src, le)) != 10 do
+            le = le + 1
+        end
+        var lr: Int = schema_trim_end(src, pos, le)
+        var p: Int = schema_skip_ws(src, pos, lr)
+        # Allow directives inside `// ...` or `# ...` comments in `.qi` files as well as bare lines in `.hz5p`!
+        if p + 1 < lr and to_int(buffer_get(src, p)) == 47 and to_int(buffer_get(src, p + 1)) == 47 then
+            p = schema_skip_ws(src, p + 2, lr)
+        else
+            if p < lr and to_int(buffer_get(src, p)) == 35 then
+                p = schema_skip_ws(src, p + 1, lr)
+            end
+        end
+        if p < lr and to_int(buffer_get(src, p)) == 64 then
+            var is_act: Bool = schema_starts(src, p, lr, "@意图动作") or schema_starts(src, p, lr, "@intent_action")
+            var is_tgt: Bool = schema_starts(src, p, lr, "@意图目标") or schema_starts(src, p, lr, "@intent_target")
+            if is_act or is_tgt then
+                # Advance past directive token to first space
+                while p < lr and to_int(buffer_get(src, p)) != 32 and to_int(buffer_get(src, p)) != 9 do
+                    p = p + 1
+                end
+                p = schema_skip_ws(src, p, lr)
+                # Find '=' and ':' (ASCII ':' or fullwidth '：')
+                var eq_p: Int = p
+                while eq_p < lr and to_int(buffer_get(src, eq_p)) != 61 do
+                    eq_p = eq_p + 1
+                end
+                var col_p: Int = eq_p + 1
+                var col_step: Int = 1
+                while col_p < lr do
+                    var cc: Int = to_int(buffer_get(src, col_p))
+                    if cc == 58 then
+                        col_step = 1
+                        break
+                    end
+                    if cc == 239 and col_p + 2 < lr and to_int(buffer_get(src, col_p + 1)) == 188 and to_int(buffer_get(src, col_p + 2)) == 154 then
+                        col_step = 3
+                        break
+                    end
+                    col_p = col_p + 1
+                end
+                if eq_p < lr and col_p < lr then
+                    var sid: Int = schema_parse_int(src, p, eq_p)
+                    var ls: Int = schema_skip_ws(src, eq_p + 1, col_p)
+                    var le2: Int = schema_trim_end(src, ls, col_p)
+                    if sid > 0 then
+                        schema_add_label(s, is_tgt, sid, src, ls, le2)
+                        schema_parse_kw_list(s, is_tgt, sid, src, col_p + col_step, lr)
+                    end
+                end
+            else
+                if schema_starts(src, p, lr, "@规避词") or schema_starts(src, p, lr, "@intent_evasion") then
+                    var col_e: Int = p
+                    var cs_e: Int = 1
+                    while col_e < lr do
+                        var ce: Int = to_int(buffer_get(src, col_e))
+                        if ce == 58 then
+                            cs_e = 1
+                            break
+                        end
+                        if ce == 239 and col_e + 2 < lr and to_int(buffer_get(src, col_e + 1)) == 188 and to_int(buffer_get(src, col_e + 2)) == 154 then
+                            cs_e = 3
+                            break
+                        end
+                        col_e = col_e + 1
+                    end
+                    if col_e < lr then
+                        var ep: Int = col_e + cs_e
+                        while ep < lr do
+                            var est: Int = ep
+                            while ep < lr and to_int(buffer_get(src, ep)) != 44 and to_int(buffer_get(src, ep)) != 59 do
+                                ep = ep + 1
+                            end
+                            var es1: Int = schema_skip_ws(src, est, ep)
+                            var ee1: Int = schema_trim_end(src, es1, ep)
+                            if ee1 > es1 then
+                                schema_add_ascii_kw(s, 5, 0, src, es1, ee1)
+                            end
+                            if ep < lr then
+                                ep = ep + 1
+                            end
+                        end
+                    end
+                else
+                    if schema_starts(src, p, lr, "@同义词组") or schema_starts(src, p, lr, "@synonym") then
+                        var col_s: Int = p
+                        var cs_s: Int = 1
+                        while col_s < lr do
+                            var csb: Int = to_int(buffer_get(src, col_s))
+                            if csb == 58 then
+                                cs_s = 1
+                                break
+                            end
+                            if csb == 239 and col_s + 2 < lr and to_int(buffer_get(src, col_s + 1)) == 188 and to_int(buffer_get(src, col_s + 2)) == 154 then
+                                cs_s = 3
+                                break
+                            end
+                            col_s = col_s + 1
+                        end
+                        if col_s < lr then
+                            var gid: Int = load_int(s, 56)
+                            store_int(s, 56, gid + 1)
+                            var sp_i: Int = col_s + cs_s
+                            while sp_i < lr do
+                                var wst: Int = sp_i
+                                while sp_i < lr and to_int(buffer_get(src, sp_i)) != 61 and to_int(buffer_get(src, sp_i)) != 44 do
+                                    sp_i = sp_i + 1
+                                end
+                                var ws1: Int = schema_skip_ws(src, wst, sp_i)
+                                var we1: Int = schema_trim_end(src, ws1, sp_i)
+                                var ns: Int = load_int(s, 32)
+                                if we1 > ws1 and ns < 256 then
+                                    var h62: Int = hz5_hash_slice(src, ws1, we1 - ws1)
+                                    var so_s: Int = 18496 + ns * 16
+                                    store_int(s, so_s + 0, h62)
+                                    store_u32(s, so_s + 8, gid)
+                                    store_u32(s, so_s + 12, we1 - ws1)
+                                    store_int(s, 32, ns + 1)
+                                end
+                                if sp_i < lr then
+                                    sp_i = sp_i + 1
+                                end
+                            end
+                        end
+                    else
+                        if schema_starts(src, p, lr, "@领域术语") or schema_starts(src, p, lr, "@glossary") then
+                            var col_g: Int = p
+                            var cs_g: Int = 1
+                            while col_g < lr do
+                                var cgb: Int = to_int(buffer_get(src, col_g))
+                                if cgb == 58 then
+                                    cs_g = 1
+                                    break
+                                end
+                                if cgb == 239 and col_g + 2 < lr and to_int(buffer_get(src, col_g + 1)) == 188 and to_int(buffer_get(src, col_g + 2)) == 154 then
+                                    cs_g = 3
+                                    break
+                                end
+                                col_g = col_g + 1
+                            end
+                            if col_g < lr then
+                                var gp: Int = schema_skip_ws(src, col_g + cs_g, lr)
+                                var eq_g: Int = gp
+                                while eq_g < lr and to_int(buffer_get(src, eq_g)) != 61 do
+                                    eq_g = eq_g + 1
+                                end
+                                var bar_g: Int = eq_g + 1
+                                while bar_g < lr and to_int(buffer_get(src, bar_g)) != 124 do
+                                    bar_g = bar_g + 1
+                                end
+                                var ng: Int = load_int(s, 40)
+                                if eq_g < lr and bar_g < lr and ng < 256 then
+                                    var te_g: Int = schema_trim_end(src, gp, eq_g)
+                                    var pys: Int = schema_skip_ws(src, eq_g + 1, bar_g)
+                                    var pye: Int = schema_trim_end(src, pys, bar_g)
+                                    var gls: Int = schema_skip_ws(src, bar_g + 1, lr)
+                                    var gle: Int = schema_trim_end(src, gls, lr)
+                                    if te_g > gp and gle > gls then
+                                        var h62_g: Int = hz5_hash_slice(src, gp, te_g - gp)
+                                        var sp_py: Int = schema_put_str(s, src, pys, pye - pys)
+                                        var sp_gl: Int = schema_put_str(s, src, gls, gle - gls)
+                                        var go_g: Int = 22592 + ng * 24
+                                        store_int(s, go_g + 0, h62_g)
+                                        store_u32(s, go_g + 8, bit_and(sp_py, 4294967295))
+                                        store_u32(s, go_g + 12, bit_shr(sp_py, 32))
+                                        store_u32(s, go_g + 16, bit_and(sp_gl, 4294967295))
+                                        store_u32(s, go_g + 20, bit_shr(sp_gl, 32))
+                                        store_int(s, 40, ng + 1)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        pos = le + 1
+    end
+    return 0
+end
+
+export func hz5_schema_action_label(s: Buffer, slot_id: Int) -> Bytes
+    if not hz5_schema_ok(s) then
+        return ""
+    end
+    var n: Int = load_int(s, 8)
+    var i: Int = 0
+    while i < n do
+        if load_int(s, 64 + i * 16) == slot_id then
+            var sp: Int = load_int(s, 64 + i * 16 + 8)
+            var off: Int = bit_and(sp, 4294967295)
+            var ln: Int = bit_shr(sp, 32)
+            if off >= 32768 and off + ln < 65536 then
+                return buffer_bytes(s, off, ln)
+            end
+        end
+        i = i + 1
+    end
+    return ""
+end
+
+export func hz5_schema_target_label(s: Buffer, slot_id: Int) -> Bytes
+    if not hz5_schema_ok(s) then
+        return ""
+    end
+    var n: Int = load_int(s, 16)
+    var i: Int = 0
+    while i < n do
+        if load_int(s, 1088 + i * 16) == slot_id then
+            var sp: Int = load_int(s, 1088 + i * 16 + 8)
+            var off: Int = bit_and(sp, 4294967295)
+            var ln: Int = bit_shr(sp, 32)
+            if off >= 32768 and off + ln < 65536 then
+                return buffer_bytes(s, off, ln)
+            end
+        end
+        i = i + 1
+    end
+    return ""
+end
+
+# Lookup custom gloss/dialect term from hot-mounted pack (`out32`: [0]=py_off, [8]=py_len, [16]=g_off, [24]=g_len)
+export func hz5_schema_lookup_gloss(s: Buffer, buf: Buffer, off: Int, len: Int, out32: Buffer) -> Int
+    if not hz5_schema_ok(s) or len <= 0 then
+        return 0
+    end
+    var ng: Int = load_int(s, 40)
+    if ng <= 0 then
+        return 0
+    end
+    var h62: Int = hz5_hash_slice(buf, off, len)
+    var i: Int = 0
+    while i < ng do
+        var go: Int = 22592 + i * 24
+        if load_int(s, go) == h62 then
+            store_int(out32, 0, load_u32(s, go + 8))
+            store_int(out32, 8, load_u32(s, go + 12))
+            store_int(out32, 16, load_u32(s, go + 16))
+            store_int(out32, 24, load_u32(s, go + 20))
+            return 1
+        end
+        i = i + 1
+    end
+    return 0
+end
+
+# Lookup custom synonym group from hot-mounted pack (fallback to HZ53 built-in graph!)
+export func hz5_schema_syn_group(s: Buffer, hz: Buffer, buf: Buffer, off: Int, len: Int) -> Int
+    if hz5_schema_ok(s) and len > 0 then
+        var ns: Int = load_int(s, 32)
+        if ns > 0 then
+            var h62: Int = hz5_hash_slice(buf, off, len)
+            var i: Int = 0
+            while i < ns do
+                if load_int(s, 18496 + i * 16) == h62 then
+                    return load_u32(s, 18496 + i * 16 + 8)
+                end
+                i = i + 1
+            end
+        end
+    end
+    return hz5_syn_group_slice(hz, buf, off, len)
+end
+
+# Match a 2..4-codepoint Chinese keyword against normalized CJK stream `cps[0..n_cjk)` using HZ53 Five-State distance!
+func match_cjk_kw_n(hz: Buffer, cps: Buffer, n_cjk: Int, kw_len: Int, p0: Int, p1: Int, p2: Int, p3: Int, typo_out: Buffer) -> Int
+    if kw_len == 2 then
+        return match_cjk_kw2(hz, cps, n_cjk, p0, p1, typo_out)
+    end
+    var best_score: Int = 0
+    var best_typos: Int = 0
+    var max_dt: Int = kw_len * 2
+    var i: Int = 0
+    while i + kw_len <= n_cjk do
+        var dt: Int = 0
+        var tcnt: Int = 0
+        var ok_w: Bool = true
+        var j: Int = 0
+        while j < kw_len do
+            var cj: Int = load_u32(cps, (i + j) * 4)
+            var pj: Int = p0
+            if j == 1 then
+                pj = p1
+            else
+                if j == 2 then
+                    pj = p2
+                else
+                    if j == 3 then
+                        pj = p3
+                    end
+                end
+            end
+            if cj != pj then
+                var dj: Int = hz5_real_char_dist(hz, cj, pj)
+                if dj > 4 then
+                    ok_w = false
+                    break
+                end
+                dt = dt + dj
+                tcnt = tcnt + 1
+                if dt > max_dt then
+                    ok_w = false
+                    break
+                end
+            end
+            j = j + 1
+        end
+        if ok_w then
+            if dt == 0 then
+                store_int(typo_out, 0, 0)
+                return 1000
+            end
+            var sc: Int = 960 - dt * 35
+            if sc > best_score then
+                best_score = sc
+                best_typos = tcnt
+            end
+        end
+        i = i + 1
+    end
+    store_int(typo_out, 0, best_typos)
+    return best_score
+end
+
+func ascii_buf_ci_eq(a: Buffer, aoff: Int, alen: Int, b: Buffer, boff: Int, blen: Int) -> Bool
+    if alen != blen then
+        return false
+    end
+    var i: Int = 0
+    while i < alen do
+        var ca: Int = to_int(buffer_get(a, aoff + i))
+        if ca >= 65 and ca <= 90 then
+            ca = ca + 32
+        end
+        var cb: Int = to_int(buffer_get(b, boff + i))
+        if cb >= 65 and cb <= 90 then
+            cb = cb + 32
+        end
+        if ca != cb then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+# Data-driven Programmable Five-State Intent Parser (`hz5_parse_intent64_schema`):
+# When `schema` has declarative keywords (`n_kws > 0`), uses user-declared Actions/Targets/Evasion/Synonyms;
+# otherwise falls back seamlessly to the built-in default 7x6 intent parser!
+export func hz5_parse_intent64_schema(
+    hz: Buffer, schema: Buffer, src: Buffer, src_off: Int, src_len: Int,
+    norm_buf: Buffer, norm_cap: Int, spans_buf: Buffer, max_spans: Int,
+    out_frame64: Buffer, out_meta64: Buffer
+) -> Int
+    if not hz5_schema_ok(schema) or load_int(schema, 24) == 0 then
+        return hz5_parse_intent64(hz, src, src_off, src_len, norm_buf, norm_cap, spans_buf, max_spans, out_frame64, out_meta64)
+    end
+    var t0: Int = monotonic_ns()
+    var stats32: Buffer = buffer_new(32)
+    var nlen: Int = hz5_security_normalize(hz, src, src_off, src_len, norm_buf, norm_cap, stats32)
+    var t1: Int = monotonic_ns()
+
+    var zw: Int = load_int(stats32, 0)
+    var fw: Int = load_int(stats32, 8)
+    var tr: Int = load_int(stats32, 16)
+    var evasion: Int = 0
+    if zw > 0 then
+        evasion = bit_or(evasion, 1)
+    end
+    if fw > 0 then
+        evasion = bit_or(evasion, 2)
+    end
+    if tr > 0 then
+        evasion = bit_or(evasion, 4)
+    end
+
+    var n_sp: Int = hz5_tokenize_and_disambig(hz, norm_buf, 0, nlen, spans_buf, max_spans)
+    var dom_mask: Int = 0
+    var ambig_poly: Int = 0
+    var amount: Int = 0
+    var got_amount: Int = 0
+
+    var act_id: Buffer = buffer_new(8)
+    var act_sc: Buffer = buffer_new(8)
+    var act_ty: Buffer = buffer_new(8)
+    var act_cf: Buffer = buffer_new(8)
+    var tgt_id: Buffer = buffer_new(8)
+    var tgt_sc: Buffer = buffer_new(8)
+    var tgt_ty: Buffer = buffer_new(8)
+    var tgt_cf: Buffer = buffer_new(8)
+    var ty_tmp: Buffer = buffer_new(8)
+    var n_kws: Int = load_int(schema, 24)
+
+    var si: Int = 0
+    while si < n_sp do
+        var so: Int = si * 48
+        var boff: Int = load_int(spans_buf, so + 0)
+        var blen: Int = load_int(spans_buf, so + 8)
+        var kind: Int = load_int(spans_buf, so + 16)
+        var p64: Int = load_int(spans_buf, so + 24)
+        dom_mask = bit_or(dom_mask, load_int(spans_buf, so + 32))
+        if kind == 2 and bit_and(bit_shr(p64, 12), 1) != 0 then
+            ambig_poly = ambig_poly + 1
+        end
+        if kind == 4 then
+            var c0: Int = to_int(buffer_get(norm_buf, boff))
+            if got_amount == 0 and c0 >= 48 and c0 <= 57 then
+                var acc: Int = 0
+                var k: Int = 0
+                while k < blen do
+                    var ch: Int = to_int(buffer_get(norm_buf, boff + k))
+                    if ch >= 48 and ch <= 57 then
+                        acc = acc * 10 + (ch - 48)
+                    else
+                        break
+                    end
+                    k = k + 1
+                end
+                if si + 1 < n_sp then
+                    var nbo: Int = load_int(spans_buf, (si + 1) * 48 + 0)
+                    var nbl: Int = load_int(spans_buf, (si + 1) * 48 + 8)
+                    if nbl >= 3 then
+                        var ncp: Int = bit_or(bit_shl(bit_and(to_int(buffer_get(norm_buf, nbo)), 15), 12), bit_or(bit_shl(bit_and(to_int(buffer_get(norm_buf, nbo + 1)), 63), 6), bit_and(to_int(buffer_get(norm_buf, nbo + 2)), 63)))
+                        if ncp == 19975 then
+                            acc = acc * 10000
+                        else
+                            if ncp == 21315 then
+                                acc = acc * 1000
+                            end
+                        end
+                    end
+                end
+                amount = acc
+                got_amount = 1
+            end
+            # Match ASCII schema keywords (kind 3=ACT_ASC, 4=TGT_ASC, 5=EVAS_ASC)
+            var ki: Int = 0
+            while ki < n_kws do
+                var ko: Int = 2112 + ki * 32
+                var kk: Int = load_u32(schema, ko + 0)
+                if kk >= 3 then
+                    var klen: Int = load_u32(schema, ko + 8)
+                    var kstr: Int = load_u32(schema, ko + 16)
+                    if ascii_buf_ci_eq(norm_buf, boff, blen, schema, kstr, klen) then
+                        var kslot: Int = load_u32(schema, ko + 4)
+                        if kk == 3 then
+                            update_slot_vote(act_id, act_sc, act_ty, act_cf, kslot, 1000, 0)
+                        else
+                            if kk == 4 then
+                                update_slot_vote(tgt_id, tgt_sc, tgt_ty, tgt_cf, kslot, 1000, 0)
+                            else
+                                evasion = bit_or(evasion, 8)
+                            end
+                        end
+                    end
+                end
+                ki = ki + 1
+            end
+        end
+        si = si + 1
+    end
+
+    # Decode normalized CJK codepoint stream
+    var cps: Buffer = buffer_new(512)
+    var n_cjk: Int = 0
+    var ci: Int = 0
+    while ci + 2 < nlen and n_cjk < 128 do
+        var b0: Int = to_int(buffer_get(norm_buf, ci))
+        if b0 >= 224 and b0 < 240 then
+            var cp: Int = bit_or(
+                bit_shl(bit_and(b0, 15), 12),
+                bit_or(bit_shl(bit_and(to_int(buffer_get(norm_buf, ci + 1)), 63), 6), bit_and(to_int(buffer_get(norm_buf, ci + 2)), 63))
+            )
+            if cp >= 19968 and cp <= 40959 then
+                store_u32(cps, n_cjk * 4, cp)
+                n_cjk = n_cjk + 1
+            end
+            ci = ci + 3
+        else
+            if b0 >= 240 and ci + 3 < nlen then
+                ci = ci + 4
+            else
+                if b0 >= 192 and ci + 1 < nlen then
+                    ci = ci + 2
+                else
+                    ci = ci + 1
+                end
+            end
+        end
+    end
+
+    # Evaluate all declarative CJK keywords (kind 1=ACT_CJK, 2=TGT_CJK) + Synonym-Group expansion!
+    var ki2: Int = 0
+    var kw_utf8: Buffer = buffer_new(16)
+    while ki2 < n_kws do
+        var ko2: Int = 2112 + ki2 * 32
+        var kk2: Int = load_u32(schema, ko2 + 0)
+        if kk2 == 1 or kk2 == 2 then
+            var kslot2: Int = load_u32(schema, ko2 + 4)
+            var kl2: Int = load_u32(schema, ko2 + 8)
+            var p0: Int = load_u32(schema, ko2 + 16)
+            var p1: Int = load_u32(schema, ko2 + 20)
+            var p2: Int = load_u32(schema, ko2 + 24)
+            var p3: Int = load_u32(schema, ko2 + 28)
+            var sc2: Int = match_cjk_kw_n(hz, cps, n_cjk, kl2, p0, p1, p2, p3, ty_tmp)
+            var ty2: Int = load_int(ty_tmp, 0)
+            # Also check if any 2-char CJK span in input shares a synonym group with this 2-char keyword!
+            if sc2 < 900 and kl2 == 2 then
+                var kp_len: Int = utf8_emit_cp(kw_utf8, 0, 16, p0)
+                kp_len = utf8_emit_cp(kw_utf8, kp_len, 16, p1)
+                var kg: Int = hz5_schema_syn_group(schema, hz, kw_utf8, 0, kp_len)
+                if kg > 0 then
+                    var j_s: Int = 0
+                    while j_s + 1 < n_cjk do
+                        var u_len: Int = utf8_emit_cp(kw_utf8, 0, 16, load_u32(cps, j_s * 4))
+                        u_len = utf8_emit_cp(kw_utf8, u_len, 16, load_u32(cps, (j_s + 1) * 4))
+                        if hz5_schema_syn_group(schema, hz, kw_utf8, 0, u_len) == kg then
+                            sc2 = 910
+                            ty2 = 0
+                            break
+                        end
+                        j_s = j_s + 1
+                    end
+                end
+            end
+            if sc2 > 0 then
+                if kk2 == 1 then
+                    update_slot_vote(act_id, act_sc, act_ty, act_cf, kslot2, sc2, ty2)
+                else
+                    update_slot_vote(tgt_id, tgt_sc, tgt_ty, tgt_cf, kslot2, sc2, ty2)
+                end
+            end
+        end
+        ki2 = ki2 + 1
+    end
+
+    var aid: Int = load_int(act_id, 0)
+    var asc: Int = load_int(act_sc, 0)
+    var tid: Int = load_int(tgt_id, 0)
+    var tsc: Int = load_int(tgt_sc, 0)
+    var typos: Int = load_int(act_ty, 0) + load_int(tgt_ty, 0)
+    var conf: Int = 0
+    if aid > 0 and tid > 0 then
+        conf = (asc + tsc) / 2
     else
         if aid > 0 then
             conf = asc / 2

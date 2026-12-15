@@ -2108,6 +2108,47 @@ export func qi_runtime_hanzi5_intent(
     return 0
 end
 
+export func qi_runtime_hanzi5_intent_schema(
+    schema_ptr: Int, schema_len: Int,
+    text_ptr: Int, text_len: Int,
+    out_frame64_ptr: Int, out_meta64_ptr: Int
+) -> Int
+    if text_ptr == 0 or text_len <= 0 or text_len > 65536 or out_frame64_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var hz_raw: Int = ensure_hanzi5_full(sa)
+    if hz_raw == 0 then
+        return -2
+    end
+    var hz_b: Buffer = raw_buffer_view(hz_raw)
+    var sch: Buffer = hz.hz5_schema_new()
+    if schema_ptr != 0 and schema_len > 0 and schema_len <= 262144 then
+        var sb: Buffer = buffer_new(schema_len + 8)
+        var _csch: Int = fm.os_copy_raw_to_buf(sb, 0, schema_ptr, schema_len)
+        var _pr: Int = hz.hz5_schema_parse_buf(sch, sb, schema_len)
+    end
+    var src_b: Buffer = buffer_new(text_len + 16)
+    var _cs: Int = fm.os_copy_raw_to_buf(src_b, 0, text_ptr, text_len)
+    var norm_cap: Int = text_len * 2 + 64
+    var norm_b: Buffer = buffer_new(norm_cap)
+    var spans_b: Buffer = buffer_new(128 * 48)
+    var frame_b: Buffer = buffer_new(64)
+    var meta_b: Buffer = buffer_new(64)
+    var rc: Int = hz.hz5_parse_intent64_schema(hz_b, sch, src_b, 0, text_len, norm_b, norm_cap, spans_b, 128, frame_b, meta_b)
+    if rc != 0 then
+        return rc
+    end
+    var _cf: Int = fm.os_copy_buf_to_raw(out_frame64_ptr, frame_b, 0, 64)
+    if out_meta64_ptr != 0 then
+        var _cm: Int = fm.os_copy_buf_to_raw(out_meta64_ptr, meta_b, 0, 64)
+    end
+    return 0
+end
+
 export func qi_runtime_hanzi5_normalize(
     in_ptr: Int, in_len: Int,
     out_ptr: Int, out_cap: Int,

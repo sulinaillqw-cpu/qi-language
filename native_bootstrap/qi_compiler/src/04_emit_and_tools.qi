@@ -71,7 +71,7 @@ fun encode_instruction_hex_tbl(h2: List<String>, op: Int, a0: Int, a1: Int, s0: 
     }
     if op == 10 || op == 14 || op == 15 || op == 16 || op == 17 || op == 52 ||
         op == 57 || op == 58 || op == 59 || op == 60 || op == 78 || op == 79 ||
-        op == 103 || op == 105 {
+        op == 103 || op == 105 || op == 106 {
         return (h2[op & 255] + hex_u32_tbl(h2, a0)) + z12
     }
     return h2[op & 255] + z12

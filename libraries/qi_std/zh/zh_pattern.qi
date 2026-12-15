@@ -1,0 +1,42 @@
+模块 zh_pattern
+import pattern
+
+// 中文标准库 · 防 ReDoS 线性正则与多模式自动机（直接映射 qi_std.pattern）
+
+公开 函数 正则匹配(正则: 文本, 输入: 文本) -> pattern.MatchBoolResult {
+    返回 pattern.matches(正则, 输入)
+}
+
+公开 函数 命中(正则: 文本, 输入: 文本) -> 布尔 {
+    匹配 pattern.matches(正则, 输入) {
+        pattern.MatchBoolResult::Ok(结果) => { 返回 结果 }
+        pattern.MatchBoolResult::Err(_) => { 返回 假 }
+    }
+}
+
+公开 函数 多词命中(词表: 列表<文本>, 忽略大小写: 布尔, 输入: 文本) -> 布尔 {
+    匹配 pattern.compile_multi(词表, 忽略大小写) {
+        pattern.MultiCompileResult::Ok(自动机) => { 返回 pattern.ac_any(自动机, 输入) }
+        pattern.MultiCompileResult::Err(_) => { 返回 假 }
+    }
+}
+
+公开 函数 全匹配(正则: 文本, 输入: 文本) -> pattern.MatchBoolResult {
+    返回 pattern.full_matches(正则, 输入)
+}
+
+公开 函数 忽略大小写匹配(正则: 文本, 输入: 文本) -> pattern.MatchBoolResult {
+    返回 pattern.matches_icase(正则, 输入)
+}
+
+公开 函数 编译多模式(词表: 列表<文本>, 忽略大小写: 布尔) -> pattern.MultiCompileResult {
+    返回 pattern.compile_multi(词表, 忽略大小写)
+}
+
+公开 函数 多模式命中(自动机: pattern.MultiPattern, 输入: 文本) -> 布尔 {
+    返回 pattern.ac_any(自动机, 输入)
+}
+
+公开 函数 多模式计数(自动机: pattern.MultiPattern, 输入: 文本) -> 整数 {
+    返回 pattern.ac_count(自动机, 输入)
+}

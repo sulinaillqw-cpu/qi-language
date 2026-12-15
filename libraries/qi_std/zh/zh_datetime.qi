@@ -1,0 +1,32 @@
+模块 zh_datetime
+import datetime
+
+// 中文标准库 · 确定性日期时间计算（直接映射 qi_std.datetime）
+
+公开 函数 是闰年(年: 整数) -> 布尔 {
+    返回 datetime.is_leap_year(年)
+}
+
+公开 函数 月份天数(年: 整数, 月: 整数) -> 整数 {
+    返回 datetime.days_in_month(年, 月)
+}
+
+公开 函数 合法日期(年: 整数, 月: 整数, 日: 整数) -> 布尔 {
+    返回 datetime.is_valid_date(年, 月, 日)
+}
+
+公开 函数 解析日期(源: 文本) -> datetime.DateResult {
+    返回 datetime.parse_date(源)
+}
+
+公开 函数 格式化日期(日期: datetime.Date) -> 文本 {
+    返回 datetime.format_date(日期)
+}
+
+公开 函数 日期转天数(年: 整数, 月: 整数, 日: 整数) -> 整数 {
+    返回 datetime.days_from_civil(年, 月, 日)
+}
+
+公开 函数 星期几(年: 整数, 月: 整数, 日: 整数) -> 整数 {
+    返回 datetime.weekday_number(年, 月, 日)
+}

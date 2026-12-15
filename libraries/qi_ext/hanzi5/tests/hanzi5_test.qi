@@ -34,5 +34,13 @@ fun main() {
     let m2 = qi_ext.hanzi5.wubi_mask25(qi_ext.hanzi5.pack_wubi_4key(21, 23, 1, 20))
     assert(qi_ext.hanzi5.popcnt64(m1 & m2) == 2)
 
+    // v2.5 Native Opcode 106 (103K HZ53) accelerators via English wrappers
+    assert(qi_ext.hanzi5.native_normalize("ＡＢＣ銀行") == "ABC银行")
+    assert(qi_ext.hanzi5.native_char_dist("产", "查") <= 5)
+    assert(qi_ext.hanzi5.native_syn_eq("阈值", "上限"))
+    assert(qi_ext.hanzi5.native_ident_dist("显存阈值", "显存上限") <= 20)
+    assert(string_contains(qi_ext.hanzi5.native_disambig("他干了一天活衣服干了"), "干[gan4]"))
+    assert(string_contains(qi_ext.hanzi5.native_lookup("大桥"), "大型桥梁"))
+
     println("HANZI5_QI_EXT_OK")
 }

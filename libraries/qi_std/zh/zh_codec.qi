@@ -1,0 +1,40 @@
+模块 zh_codec
+import codec
+
+// 中文标准库 · 确定性编码与解码（直接映射 qi_std.codec）
+
+公开 函数 转十六进制(源: 文本) -> 文本 {
+    返回 codec.hex_encode(源)
+}
+
+公开 函数 从十六进制(编码: 文本) -> codec.CodecResult {
+    返回 codec.hex_decode(编码)
+}
+
+公开 函数 是合法十六进制(编码: 文本) -> 布尔 {
+    返回 codec.is_valid_hex(编码)
+}
+
+公开 函数 编码Base64(源: 文本) -> 文本 {
+    返回 codec.base64_encode(源)
+}
+
+公开 函数 解码Base64(编码: 文本) -> codec.CodecResult {
+    返回 codec.base64_decode(编码)
+}
+
+公开 函数 编码安全Base64(源: 文本) -> 文本 {
+    返回 codec.base64url_encode(源)
+}
+
+公开 函数 解码安全Base64(编码: 文本) -> codec.CodecResult {
+    返回 codec.base64url_decode(编码)
+}
+
+公开 函数 网址编码(源: 文本) -> 文本 {
+    返回 codec.url_encode(源)
+}
+
+公开 函数 网址解码(编码: 文本) -> codec.CodecResult {
+    返回 codec.url_decode(编码)
+}

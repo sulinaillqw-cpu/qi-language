@@ -1613,6 +1613,48 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = emit(st, 92, 0, 0, "")
         return set_last_ty(st, 3)
     }
+    if name == "__hanzi5_normalize" {
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 1, 0, "")
+        return set_last_ty(st, 1)
+    }
+    if name == "__hanzi5_char_dist" {
+        st = compile_expr(st)
+        st = expect_k(st, 26, ",")
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 2, 0, "")
+        return set_last_ty(st, 3)
+    }
+    if name == "__hanzi5_ident_dist" {
+        st = compile_expr(st)
+        st = expect_k(st, 26, ",")
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 3, 0, "")
+        return set_last_ty(st, 3)
+    }
+    if name == "__hanzi5_disambig" {
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 4, 0, "")
+        return set_last_ty(st, 1)
+    }
+    if name == "__hanzi5_lookup" {
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 5, 0, "")
+        return set_last_ty(st, 1)
+    }
+    if name == "__hanzi5_syn_eq" {
+        st = compile_expr(st)
+        st = expect_k(st, 26, ",")
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 6, 0, "")
+        return set_last_ty(st, 2)
+    }
     if name == "list_length" {
         st = compile_expr(st)
         let lty = st.last_ty
@@ -2638,7 +2680,9 @@ fun is_builtin_name(name: String) -> Bool {
         name == "result_unwrap_or_int" || name == "result_is_ok_int" || name == "result_error_or_int" ||
         name == "map_new" || name == "map_length" || name == "map_contains" || name == "map_get" ||
         name == "map_put" || name == "map_remove" || name == "map_keys" || name == "map_values" ||
-        name == "map_merge" || name == "map_filter" || name == "map_map_values"
+        name == "map_merge" || name == "map_filter" || name == "map_map_values" ||
+        name == "__hanzi5_normalize" || name == "__hanzi5_char_dist" || name == "__hanzi5_ident_dist" ||
+        name == "__hanzi5_disambig" || name == "__hanzi5_lookup" || name == "__hanzi5_syn_eq"
 }
 
 // On-demand monomorphization of a generic struct/enum template with concrete type arguments `t_vals`!

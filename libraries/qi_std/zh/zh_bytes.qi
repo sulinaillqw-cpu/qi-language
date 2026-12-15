@@ -1,0 +1,32 @@
+模块 zh_bytes
+import bytes
+
+// 中文标准库 · 字节缓冲与零拷贝视图（直接映射 qi_std.bytes）
+
+公开 函数 新建空() -> bytes.Bytes {
+    返回 bytes.empty()
+}
+
+公开 函数 从文本(源: 文本) -> bytes.Bytes {
+    返回 bytes.from_utf8(源)
+}
+
+公开 函数 长度(缓冲: bytes.Bytes) -> 整数 {
+    返回 bytes.length(缓冲)
+}
+
+公开 函数 转十六进制(缓冲: bytes.Bytes) -> 文本 {
+    返回 bytes.to_hex(缓冲)
+}
+
+公开 函数 拼接(甲: bytes.Bytes, 乙: bytes.Bytes) -> bytes.Bytes {
+    返回 bytes.concat(甲, 乙)
+}
+
+公开 函数 切片(缓冲: bytes.Bytes, 起点: 整数, 终点: 整数) -> bytes.Bytes {
+    返回 bytes.slice(缓冲, 起点, 终点)
+}
+
+公开 函数 相等(甲: bytes.Bytes, 乙: bytes.Bytes) -> 布尔 {
+    返回 bytes.equals(甲, 乙)
+}

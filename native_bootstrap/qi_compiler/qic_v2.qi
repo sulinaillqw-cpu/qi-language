@@ -915,6 +915,7 @@ fun lex_source(src: String) -> LexOut {
     toks = list_append(toks, Tok(k: 99, s: "", v: 0, ln: line))
     return LexOut(ok: ok, err: err, toks: toks)
 }
+
 // =============================================================================
 // 02a_ac_and_utf8.qi — RFC 3629 Full UTF-8 Encoding + Pure-Qi Compile-Time
 // Byte-Class Aho-Corasick DFA (`AcDfaV1`) Builder for `.lybc v17` Section 5!
@@ -1365,6 +1366,7 @@ fun build_ac_dfa_v1(patterns: List<String>) -> AcBuildOut {
     let out_hex = join_str_chunks(chunks)
     return AcBuildOut(ok: true, hex: out_hex, byte_len: 784 + total_entries * 2)
 }
+
 // =============================================================================
 // 02b_desugar_modules.qi — Pure-Qi Multi-Module Linker, Option/Result/Map
 // Prelude, `policy table` (`策略表`), `interface`/`impl`, `[T; N]`, Generic
@@ -2935,6 +2937,7 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
     }
     return LexOut(ok: true, err: "", toks: cur)
 }
+
 // =============================================================================
 // 2. COMPILER STATE HELPERS & SYMBOL / TYPE TABLES
 // =============================================================================
@@ -4550,6 +4553,48 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = emit(st, 92, 0, 0, "")
         return set_last_ty(st, 3)
     }
+    if name == "__hanzi5_normalize" {
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 1, 0, "")
+        return set_last_ty(st, 1)
+    }
+    if name == "__hanzi5_char_dist" {
+        st = compile_expr(st)
+        st = expect_k(st, 26, ",")
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 2, 0, "")
+        return set_last_ty(st, 3)
+    }
+    if name == "__hanzi5_ident_dist" {
+        st = compile_expr(st)
+        st = expect_k(st, 26, ",")
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 3, 0, "")
+        return set_last_ty(st, 3)
+    }
+    if name == "__hanzi5_disambig" {
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 4, 0, "")
+        return set_last_ty(st, 1)
+    }
+    if name == "__hanzi5_lookup" {
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 5, 0, "")
+        return set_last_ty(st, 1)
+    }
+    if name == "__hanzi5_syn_eq" {
+        st = compile_expr(st)
+        st = expect_k(st, 26, ",")
+        st = compile_expr(st)
+        st = expect_k(st, 21, ")")
+        st = emit(st, 106, 6, 0, "")
+        return set_last_ty(st, 2)
+    }
     if name == "list_length" {
         st = compile_expr(st)
         let lty = st.last_ty
@@ -5575,7 +5620,9 @@ fun is_builtin_name(name: String) -> Bool {
         name == "result_unwrap_or_int" || name == "result_is_ok_int" || name == "result_error_or_int" ||
         name == "map_new" || name == "map_length" || name == "map_contains" || name == "map_get" ||
         name == "map_put" || name == "map_remove" || name == "map_keys" || name == "map_values" ||
-        name == "map_merge" || name == "map_filter" || name == "map_map_values"
+        name == "map_merge" || name == "map_filter" || name == "map_map_values" ||
+        name == "__hanzi5_normalize" || name == "__hanzi5_char_dist" || name == "__hanzi5_ident_dist" ||
+        name == "__hanzi5_disambig" || name == "__hanzi5_lookup" || name == "__hanzi5_syn_eq"
 }
 
 // On-demand monomorphization of a generic struct/enum template with concrete type arguments `t_vals`!
@@ -8846,6 +8893,7 @@ fun compile_all_functions(st_in: Comp) -> Comp {
     return st
 }
 
+
 // =============================================================================
 // 04_emit_and_tools.qi — Reachable-Function DCE, `.lybc v17/v16` Binary Codec,
 // Pure-Qi Bilingual Formatter (`--lang preserve|zh|en`), RFC-QI-02 Zero-Drift
@@ -8919,7 +8967,7 @@ fun encode_instruction_hex_tbl(h2: List<String>, op: Int, a0: Int, a1: Int, s0: 
     }
     if op == 10 || op == 14 || op == 15 || op == 16 || op == 17 || op == 52 ||
         op == 57 || op == 58 || op == 59 || op == 60 || op == 78 || op == 79 ||
-        op == 103 || op == 105 {
+        op == 103 || op == 105 || op == 106 {
         return (h2[op & 255] + hex_u32_tbl(h2, a0)) + z12
     }
     return h2[op & 255] + z12
@@ -9847,3 +9895,4 @@ pub fun check_qi_json(raw_src: String) -> String {
 }
 
 fun main() {}
+

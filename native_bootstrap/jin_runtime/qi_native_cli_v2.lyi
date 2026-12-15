@@ -357,7 +357,84 @@ end
 # Resolves `import <mod>` across `libraries/qi_std/src/`, `libraries/qi_ext/*/src/`,
 # and sibling `../src/<mod>.qi`, producing a `//@@MODULE:<name>` bundle for `qic_v2.lybc`.
 
+func map_zh_stdlib_file(sub: Bytes) -> Bytes
+    if str_eq(sub, "十进制") or str_eq(sub, "decimal") then
+        return "zh_decimal.qi"
+    end
+    if str_eq(sub, "文本") or str_eq(sub, "字串") or str_eq(sub, "text") then
+        return "zh_text.qi"
+    end
+    if str_eq(sub, "数学") or str_eq(sub, "math") then
+        return "zh_math.qi"
+    end
+    if str_eq(sub, "集合") or str_eq(sub, "set") then
+        return "zh_set.qi"
+    end
+    if str_eq(sub, "密码") or str_eq(sub, "哈希") or str_eq(sub, "hash") then
+        return "zh_hash.qi"
+    end
+    if str_eq(sub, "网络") or str_eq(sub, "net") then
+        return "zh_net.qi"
+    end
+    if str_eq(sub, "模式") or str_eq(sub, "正则") or str_eq(sub, "pattern") then
+        return "zh_pattern.qi"
+    end
+    if str_eq(sub, "字节") or str_eq(sub, "bytes") then
+        return "zh_bytes.qi"
+    end
+    if str_eq(sub, "编码") or str_eq(sub, "codec") then
+        return "zh_codec.qi"
+    end
+    if str_eq(sub, "列表") or str_eq(sub, "序列") or str_eq(sub, "list") then
+        return "zh_list.qi"
+    end
+    if str_eq(sub, "时间") or str_eq(sub, "datetime") then
+        return "zh_datetime.qi"
+    end
+    if str_eq(sub, "五态") or str_eq(sub, "hanzi5") then
+        return "zh_hanzi5.qi"
+    end
+    return ""
+end
+
 func resolve_module_file(mod_path: Bytes, entry_dir: Bytes, repo_root: Bytes) -> Bytes
+    # 0. Bilingual Chinese standard library (`标准库.<模块>`, `中文标准库.<模块>`, `qi_std_zh.<模块>`, or bare `五态`)
+    if starts_with(mod_path, "标准库.") then
+        var zsub: Bytes = slice_bytes(mod_path, 10, byte_count(mod_path))
+        var zf: Bytes = map_zh_stdlib_file(zsub)
+        if byte_count(zf) > 0 then
+            var pz: Bytes = concat3(repo_root, "/libraries/qi_std/zh/", zf)
+            if fs.fs_exists(pz) then
+                return pz
+            end
+        end
+    end
+    if starts_with(mod_path, "中文标准库.") then
+        var zsub2: Bytes = slice_bytes(mod_path, 16, byte_count(mod_path))
+        var zf2: Bytes = map_zh_stdlib_file(zsub2)
+        if byte_count(zf2) > 0 then
+            var pz2: Bytes = concat3(repo_root, "/libraries/qi_std/zh/", zf2)
+            if fs.fs_exists(pz2) then
+                return pz2
+            end
+        end
+    end
+    if starts_with(mod_path, "qi_std_zh.") then
+        var zsub3: Bytes = slice_bytes(mod_path, 10, byte_count(mod_path))
+        var zf3: Bytes = map_zh_stdlib_file(zsub3)
+        if byte_count(zf3) > 0 then
+            var pz3: Bytes = concat3(repo_root, "/libraries/qi_std/zh/", zf3)
+            if fs.fs_exists(pz3) then
+                return pz3
+            end
+        end
+    end
+    if str_eq(mod_path, "五态") then
+        var pz5: Bytes = concat2(repo_root, "/libraries/qi_std/zh/zh_hanzi5.qi")
+        if fs.fs_exists(pz5) then
+            return pz5
+        end
+    end
     # 1. `qi_std.<name>` -> `<root>/libraries/qi_std/src/<name>.qi`
     if starts_with(mod_path, "qi_std.") then
         var sub: Bytes = slice_bytes(mod_path, 7, byte_count(mod_path))
@@ -469,16 +546,24 @@ func collect_imports_rec(
         while i < n and (to_int(byte_at(src, i)) == 32 or to_int(byte_at(src, i)) == 9) do
             i = i + 1
         end
-        # Check `import ` (7 bytes)
+        # Check `import ` (7 bytes) OR UTF-8 `导入 ` (6 bytes E5 AF BC E5 85 A5 + space/tab)
+        var imp_skip: Int = 0
         if i + 7 < n and to_int(byte_at(src, i)) == 105 and to_int(byte_at(src, i + 1)) == 109 and to_int(byte_at(src, i + 2)) == 112 and to_int(byte_at(src, i + 3)) == 111 and to_int(byte_at(src, i + 4)) == 114 and to_int(byte_at(src, i + 5)) == 116 and (to_int(byte_at(src, i + 6)) == 32 or to_int(byte_at(src, i + 6)) == 9) then
-            var p: Int = i + 7
+            imp_skip = 7
+        else
+            if i + 7 < n and to_int(byte_at(src, i)) == 229 and to_int(byte_at(src, i + 1)) == 175 and to_int(byte_at(src, i + 2)) == 188 and to_int(byte_at(src, i + 3)) == 229 and to_int(byte_at(src, i + 4)) == 133 and to_int(byte_at(src, i + 5)) == 165 and (to_int(byte_at(src, i + 6)) == 32 or to_int(byte_at(src, i + 6)) == 9) then
+                imp_skip = 7
+            end
+        end
+        if imp_skip > 0 then
+            var p: Int = i + imp_skip
             while p < n and (to_int(byte_at(src, p)) == 32 or to_int(byte_at(src, p)) == 9) do
                 p = p + 1
             end
             var ms: Int = p
             while p < n do
                 var c: Int = to_int(byte_at(src, p))
-                if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 46 then
+                if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 46 or c >= 128 then
                     p = p + 1
                 else
                     break
@@ -521,6 +606,9 @@ func src_has_import_stmt(src: Bytes) -> Bool
             i = i + 1
         end
         if i + 7 < n and to_int(byte_at(src, i)) == 105 and to_int(byte_at(src, i + 1)) == 109 and to_int(byte_at(src, i + 2)) == 112 and to_int(byte_at(src, i + 3)) == 111 and to_int(byte_at(src, i + 4)) == 114 and to_int(byte_at(src, i + 5)) == 116 and (to_int(byte_at(src, i + 6)) == 32 or to_int(byte_at(src, i + 6)) == 9) then
+            return true
+        end
+        if i + 7 < n and to_int(byte_at(src, i)) == 229 and to_int(byte_at(src, i + 1)) == 175 and to_int(byte_at(src, i + 2)) == 188 and to_int(byte_at(src, i + 3)) == 229 and to_int(byte_at(src, i + 4)) == 133 and to_int(byte_at(src, i + 5)) == 165 and (to_int(byte_at(src, i + 6)) == 32 or to_int(byte_at(src, i + 6)) == 9) then
             return true
         end
         while i < n and to_int(byte_at(src, i)) != 10 do
@@ -2389,7 +2477,7 @@ func cmd_hanzi5_bench() -> Int
     return 0
 end
 
-func cmd_hanzi5_lookup(term: Bytes) -> Int
+func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
     var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
     if not hz.hz5_ok(hz_buf) then
         err_ln("ERR: hanzi5_full.hz5 not found")
@@ -2398,6 +2486,28 @@ func cmd_hanzi5_lookup(term: Bytes) -> Int
     var tlen: Int = byte_count(term)
     var tbuf: Buffer = buffer_new(tlen + 16)
     var _tc: Int = hz5_buf_set_str(tbuf, 0, term)
+    # Check hot-mounted custom gloss/dialect pack FIRST when `--pack <file.hz5p>` is provided!
+    if byte_count(pack_opt) > 0 then
+        var pbytes: Bytes = read_file_bytes(pack_opt)
+        var plen: Int = byte_count(pbytes)
+        if plen > 0 then
+            var pbuf: Buffer = buffer_new(plen + 8)
+            var _pc: Int = hz5_buf_set_str(pbuf, 0, pbytes)
+            var sch: Buffer = hz.hz5_schema_new()
+            var _pr: Int = hz.hz5_schema_parse_buf(sch, pbuf, plen)
+            var g32: Buffer = buffer_new(32)
+            if hz.hz5_schema_lookup_gloss(sch, tbuf, 0, tlen, g32) == 1 then
+                out_s("HANZI5_PACK_TERM term=")
+                out_s(term)
+                out_s(" pinyin=")
+                out_s(buffer_bytes(sch, load_int(g32, 0), load_int(g32, 8)))
+                out_s(" gloss=\"")
+                out_s(buffer_bytes(sch, load_int(g32, 16), load_int(g32, 24)))
+                out_ln("\"")
+                return 0
+            end
+        end
+    end
     var fmt: Buffer = buffer_new(256)
 
     # Try L2 multi-char word first (2..8 CJK chars in 127K+ CC-CEDICT + Rime Wubi86 words)
@@ -2576,15 +2686,21 @@ func cmd_hanzi5_disambig(text: Bytes) -> Int
                 var fp1: Int = hz.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
                 out_s(buffer_bytes(fmt, 0, fp1))
             else
-                if kind == 3 then
-                    out_s(" (L3_EXT_CHAR) pinyin=")
-                    var fp3: Int = hz.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
-                    out_s(buffer_bytes(fmt, 0, fp3))
+                if kind == 6 then
+                    out_s(" (L1_CTX_RESOLVED) pinyin=")
+                    var fp6: Int = hz.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
+                    out_s(buffer_bytes(fmt, 0, fp6))
                 else
-                    if kind == 4 then
-                        out_s(" (ASCII)")
+                    if kind == 3 then
+                        out_s(" (L3_EXT_CHAR) pinyin=")
+                        var fp3: Int = hz.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
+                        out_s(buffer_bytes(fmt, 0, fp3))
                     else
-                        out_s(" (PUNCT)")
+                        if kind == 4 then
+                            out_s(" (ASCII)")
+                        else
+                            out_s(" (PUNCT)")
+                        end
                     end
                 end
             end
@@ -2761,7 +2877,7 @@ func intent_target_label(tid: Int) -> Bytes
     return "UNKNOWN"
 end
 
-func cmd_intent(text: Bytes, policy_opt: Bytes) -> Int
+func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Bytes) -> Int
     var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
     if not hz.hz5_ok(hz_buf) then
         err_ln("ERR: hanzi5_full.hz5 not found")
@@ -2772,6 +2888,37 @@ func cmd_intent(text: Bytes, policy_opt: Bytes) -> Int
         err_ln("ERR: failed to load intent policy")
         return 2
     end
+    # Build declarative Chinese Intent Schema from `.qi` policy directives + optional `--schema` + optional `--pack`!
+    var sch: Buffer = hz.hz5_schema_new()
+    if byte_count(policy_opt) > 3 and ends_with(policy_opt, ".qi") then
+        var psrc: Bytes = read_file_bytes(policy_opt)
+        var pslen: Int = byte_count(psrc)
+        if pslen > 0 then
+            var psbuf: Buffer = buffer_new(pslen + 8)
+            var _ps: Int = hz5_buf_set_str(psbuf, 0, psrc)
+            var _pr1: Int = hz.hz5_schema_parse_buf(sch, psbuf, pslen)
+        end
+    end
+    if byte_count(schema_opt) > 0 then
+        var ssrc: Bytes = read_file_bytes(schema_opt)
+        var sslen: Int = byte_count(ssrc)
+        if sslen > 0 then
+            var ssbuf: Buffer = buffer_new(sslen + 8)
+            var _ss: Int = hz5_buf_set_str(ssbuf, 0, ssrc)
+            var _pr2: Int = hz.hz5_schema_parse_buf(sch, ssbuf, sslen)
+        end
+    end
+    if byte_count(pack_opt) > 0 then
+        var ksrc: Bytes = read_file_bytes(pack_opt)
+        var kslen: Int = byte_count(ksrc)
+        if kslen > 0 then
+            var ksbuf: Buffer = buffer_new(kslen + 8)
+            var _ks: Int = hz5_buf_set_str(ksbuf, 0, ksrc)
+            var _pr3: Int = hz.hz5_schema_parse_buf(sch, ksbuf, kslen)
+        end
+    end
+    var has_custom_schema: Bool = hz.hz5_schema_kw_count(sch) > 0
+
     var fid: Int = kv.lybc_find_function(prog, "裁决中文意图")
     if fid < 0 then
         fid = 0
@@ -2789,7 +2936,7 @@ func cmd_intent(text: Bytes, policy_opt: Bytes) -> Int
     var meta: Buffer = buffer_new(64)
     var dec: Buffer = buffer_new(32)
 
-    var rc_p: Int = hz.hz5_parse_intent64(hz_buf, tbuf, 0, tlen, nbuf, ncap, spans, 128, frame, meta)
+    var rc_p: Int = hz.hz5_parse_intent64_schema(hz_buf, sch, tbuf, 0, tlen, nbuf, ncap, spans, 128, frame, meta)
     if rc_p != 0 then
         err_ln("ERR: intent parse failed")
         return 1
@@ -2811,6 +2958,24 @@ func cmd_intent(text: Bytes, policy_opt: Bytes) -> Int
         var _vr: Int = kv.lybc_exec_pod(prog, ws, fid, frame, 0, 64, dec, 0, 32, wb, 100000, 0, cb)
     end
 
+    var aid_v: Int = load_int(frame, 0)
+    var tid_v: Int = load_int(frame, 8)
+    var act_lbl: Bytes = ""
+    var tgt_lbl: Bytes = ""
+    if has_custom_schema then
+        act_lbl = hz.hz5_schema_action_label(sch, aid_v)
+        tgt_lbl = hz.hz5_schema_target_label(sch, tid_v)
+        if byte_count(act_lbl) == 0 then
+            act_lbl = "UNKNOWN"
+        end
+        if byte_count(tgt_lbl) == 0 then
+            tgt_lbl = "UNKNOWN"
+        end
+    else
+        act_lbl = intent_action_label(aid_v)
+        tgt_lbl = intent_target_label(tid_v)
+    end
+
     var nlen: Int = load_int(meta, 0)
     var lvl: Int = load_int(dec, 0)
     out_s("INTENT_OK decision=")
@@ -2824,9 +2989,9 @@ func cmd_intent(text: Bytes, policy_opt: Bytes) -> Int
     out_s(" budget=")
     out_i(load_int(dec, 24))
     out_s(" action=")
-    out_s(intent_action_label(load_int(frame, 0)))
+    out_s(act_lbl)
     out_s(" target=")
-    out_s(intent_target_label(load_int(frame, 8)))
+    out_s(tgt_lbl)
     out_s(" conf=")
     out_i(load_int(frame, 24))
     out_s(" typo_fixed=")
@@ -2837,6 +3002,9 @@ func cmd_intent(text: Bytes, policy_opt: Bytes) -> Int
     out_i(load_int(frame, 48))
     out_s(" ambig=")
     out_i(load_int(frame, 56))
+    if has_custom_schema then
+        out_s(" schema=CUSTOM")
+    end
     out_s(" norm=\"")
     out_s(buffer_bytes(nbuf, 0, nlen))
     out_s("\" norm_ns=")
@@ -3010,7 +3178,20 @@ func cmd_hanzi5_entry(ac: Int) -> Int
         return cmd_hanzi5_bench()
     end
     if str_eq(sub, "lookup") and ac >= 3 then
-        return cmd_hanzi5_lookup(get_arg(2))
+        var term_l: Bytes = ""
+        var pack_l: Bytes = ""
+        var li_h: Int = 2
+        while li_h < ac do
+            var a: Bytes = get_arg(li_h)
+            if str_eq(a, "--pack") and li_h + 1 < ac then
+                pack_l = get_arg(li_h + 1)
+                li_h = li_h + 2
+            else
+                term_l = a
+                li_h = li_h + 1
+            end
+        end
+        return cmd_hanzi5_lookup(term_l, pack_l)
     end
     if str_eq(sub, "disambig") and ac >= 3 then
         return cmd_hanzi5_disambig(get_arg(2))
@@ -3018,7 +3199,7 @@ func cmd_hanzi5_entry(ac: Int) -> Int
     if str_eq(sub, "normalize") and ac >= 3 then
         return cmd_hanzi5_normalize(get_arg(2))
     end
-    err_ln("Usage: qi-native hanzi5 [bench | lookup <char/word> | disambig <sentence> | normalize <text>]")
+    err_ln("Usage: qi-native hanzi5 [bench | lookup <char/word> [--pack <file.hz5p>] | disambig <sentence> | normalize <text>]")
     return 1
 end
 
@@ -3092,29 +3273,58 @@ func hz5_extract_unknown_ident(err_json: Bytes) -> Bytes
     return slice_bytes(err_json, st, i)
 end
 
-func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes) -> Bytes
-    var typo: Bytes = hz5_extract_unknown_ident(err_json)
-    if byte_count(typo) == 0 or not hz5_has_non_ascii(typo) then
-        return err_json
+func hz5_reason_en(r: Int) -> Bytes
+    if r == 1 then
+        return "exact_homophone"
     end
-    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-    if not hz.hz5_ok(hz_buf) then
-        return err_json
+    if r == 2 then
+        return "near_homophone"
     end
-    # Scan all Chinese identifiers from source (skipping // comments and "..." strings)
+    if r == 3 then
+        return "wubi_shape"
+    end
+    if r == 4 then
+        return "synonym"
+    end
+    return "five_state"
+end
+
+func hz5_reason_zh(r: Int) -> Bytes
+    if r == 1 then
+        return "同音同调"
+    end
+    if r == 2 then
+        return "音近/异调/模糊音"
+    end
+    if r == 3 then
+        return "五笔/部首形近"
+    end
+    if r == 4 then
+        return "词义近义"
+    end
+    return "五态综合"
+end
+
+# Scan source for best & second-best Five-State candidate matching `typo`.
+# Writes out_meta24: [0]=best_dist, [8]=second_dist, [16]=best_reason. Returns best_cand Bytes (or "").
+func hz5_find_best_ident_cand(hz_buf: Buffer, src_buf: Buffer, src_len: Int, typo: Bytes, out_meta24: Buffer) -> Bytes
+    store_int(out_meta24, 0, 999)
+    store_int(out_meta24, 8, 999)
+    store_int(out_meta24, 16, 0)
     var best_cand: Bytes = ""
     var best_dist: Int = 999
+    var second_dist: Int = 999
+    var best_reason: Int = 0
+    var rb: Buffer = buffer_new(8)
     var i: Int = 0
     while i < src_len do
         var b0: Int = to_int(buffer_get(src_buf, i))
-        # Skip line comments //
         if b0 == 47 and i + 1 < src_len and to_int(buffer_get(src_buf, i + 1)) == 47 then
             while i < src_len and to_int(buffer_get(src_buf, i)) != 10 do
                 i = i + 1
             end
             continue
         end
-        # Skip string literals "..."
         if b0 == 34 then
             i = i + 1
             while i < src_len do
@@ -3131,7 +3341,6 @@ func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes) -> 
             end
             continue
         end
-        # Start of identifier containing BMP CJK (0xE4..0xE9) or ASCII ident char
         var is_cjk0: Bool = (b0 >= 228 and b0 <= 233 and i + 2 < src_len)
         var is_asc0: Bool = ((b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or b0 == 95)
         if is_cjk0 or is_asc0 then
@@ -3152,11 +3361,17 @@ func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes) -> 
             end
             if has_cjk then
                 var cand: Bytes = buffer_bytes(src_buf, id_st, i - id_st)
-                if not str_eq(cand, typo) then
-                    var d: Int = hz.hz5_ident_distance(hz_buf, typo, cand)
+                if not str_eq(cand, typo) and not str_eq(cand, best_cand) then
+                    var d: Int = hz.hz5_ident_distance_detail(hz_buf, typo, cand, rb)
                     if d > 0 and d < best_dist then
+                        second_dist = best_dist
                         best_dist = d
                         best_cand = cand
+                        best_reason = load_int(rb, 0)
+                    else
+                        if d > 0 and d < second_dist then
+                            second_dist = d
+                        end
                     end
                 end
             end
@@ -3164,16 +3379,264 @@ func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes) -> 
         end
         i = i + 1
     end
-    if best_dist > 60 or byte_count(best_cand) == 0 then
+    store_int(out_meta24, 0, best_dist)
+    store_int(out_meta24, 8, second_dist)
+    store_int(out_meta24, 16, best_reason)
+    return best_cand
+end
+
+func hz5_translate_err_zh(err_json: Bytes, typo: Bytes) -> Bytes
+    if hz5_find_sub(err_json, "unknown function ") >= 0 then
+        return concat3("未定义的函数「", typo, "」")
+    end
+    if hz5_find_sub(err_json, "unknown field ") >= 0 or hz5_find_sub(err_json, "unknown struct field ") >= 0 then
+        return concat3("未定义的结构体字段「", typo, "」")
+    end
+    if hz5_find_sub(err_json, "unknown type ") >= 0 then
+        return concat3("未定义的类型「", typo, "」")
+    end
+    if byte_count(typo) > 0 then
+        return concat3("未定义的标识符「", typo, "」")
+    end
+    if hz5_find_sub(err_json, "type mismatch") >= 0 then
+        return "类型不匹配（请检查变量或返回值类型声明）"
+    end
+    if hz5_find_sub(err_json, "expected ") >= 0 then
+        return "语法错误：缺少预期符号或关键字"
+    end
+    return "编译检查未通过"
+end
+
+func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes, out_human_zh_box: Buffer) -> Bytes
+    var typo: Bytes = hz5_extract_unknown_ident(err_json)
+    var msg_zh: Bytes = hz5_translate_err_zh(err_json, typo)
+    var human: Bytes = concat2("[错误] ", msg_zh)
+    if byte_count(typo) == 0 or not hz5_has_non_ascii(typo) then
+        var hlen0: Int = byte_count(human)
+        if buffer_len(out_human_zh_box) >= hlen0 + 8 then
+            store_int(out_human_zh_box, 0, hlen0)
+            var _hc0: Int = hz5_buf_set_str(out_human_zh_box, 8, human)
+        end
         return err_json
+    end
+    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+    if not hz.hz5_ok(hz_buf) then
+        return err_json
+    end
+    var m24: Buffer = buffer_new(24)
+    var best_cand: Bytes = hz5_find_best_ident_cand(hz_buf, src_buf, src_len, typo, m24)
+    var best_dist: Int = load_int(m24, 0)
+    var second_dist: Int = load_int(m24, 8)
+    var best_reason: Int = load_int(m24, 16)
+    if best_dist > 60 or byte_count(best_cand) == 0 then
+        var hlen1: Int = byte_count(human)
+        if buffer_len(out_human_zh_box) >= hlen1 + 8 then
+            store_int(out_human_zh_box, 0, hlen1)
+            var _hc1: Int = hz5_buf_set_str(out_human_zh_box, 8, human)
+        end
+        return err_json
+    end
+    var margin_ok: Bool = (second_dist >= 900 or second_dist - best_dist >= 15)
+    var r_en: Bytes = hz5_reason_en(best_reason)
+    var r_zh: Bytes = hz5_reason_zh(best_reason)
+    human = concat3(human, "\n[中文五态提示] 你是不是想写「", concat3(best_cand, "」？（原因：", concat3(r_zh, "，五态距离=", concat3(int_bytes(best_dist), "；运行 `qi-native fix <文件>` 可一键安全修复）", ""))))
+    var hlen2: Int = byte_count(human)
+    if buffer_len(out_human_zh_box) >= hlen2 + 8 then
+        store_int(out_human_zh_box, 0, hlen2)
+        var _hc2: Int = hz5_buf_set_str(out_human_zh_box, 8, human)
     end
     var en: Int = byte_count(err_json)
     if en >= 2 and to_int(byte_at(err_json, en - 1)) == 125 then
         var pfx: Bytes = slice_bytes(err_json, 0, en - 1)
-        var extra: Bytes = concat3(",\"hanzi5_suggestion\":\"", best_cand, concat3("\",\"hanzi5_distance\":", int_bytes(best_dist), "}"))
-        return concat2(pfx, extra)
+        var mflag: Bytes = "false"
+        if margin_ok then
+            mflag = "true"
+        end
+        var e1: Bytes = concat3(",\"message_zh\":\"", msg_zh, concat3("\",\"hanzi5_suggestion\":\"", best_cand, "\""))
+        var e2: Bytes = concat3(",\"hanzi5_distance\":", int_bytes(best_dist), concat3(",\"hanzi5_reason\":\"", r_en, "\""))
+        var e3: Bytes = concat3(",\"hanzi5_reason_zh\":\"", r_zh, concat3("\",\"hanzi5_auto_fixable\":", mflag, "}"))
+        return concat3(pfx, e1, concat2(e2, e3))
     end
     return err_json
+end
+
+# Safely replace exact identifier token `old_id` with `new_id` outside // comments and "..." string literals!
+func replace_ident_safe(src: Bytes, old_id: Bytes, new_id: Bytes, out_count_box: Buffer) -> Bytes
+    var n: Int = byte_count(src)
+    var olen: Int = byte_count(old_id)
+    var nlen: Int = byte_count(new_id)
+    var out: Buffer = buffer_new(n + nlen * 16 + 256)
+    var op: Int = 0
+    var reps: Int = 0
+    var i: Int = 0
+    while i < n do
+        var b0: Int = to_int(byte_at(src, i))
+        # Preserve // line comments verbatim
+        if b0 == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                buffer_set(out, op, byte_at(src, i))
+                op = op + 1
+                i = i + 1
+            end
+            continue
+        end
+        # Preserve "..." string literals verbatim
+        if b0 == 34 then
+            buffer_set(out, op, byte_at(src, i))
+            op = op + 1
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                buffer_set(out, op, byte_at(src, i))
+                op = op + 1
+                i = i + 1
+                if sc == 92 and i < n then
+                    buffer_set(out, op, byte_at(src, i))
+                    op = op + 1
+                    i = i + 1
+                    continue
+                end
+                if sc == 34 then
+                    break
+                end
+            end
+            continue
+        end
+        var is_cjk0: Bool = (b0 >= 228 and b0 <= 233 and i + 2 < n)
+        var is_asc0: Bool = ((b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or b0 == 95)
+        if is_cjk0 or is_asc0 then
+            var id_st: Int = i
+            while i < n do
+                var bc: Int = to_int(byte_at(src, i))
+                if bc >= 228 and bc <= 233 and i + 2 < n then
+                    i = i + 3
+                else
+                    if (bc >= 65 and bc <= 90) or (bc >= 97 and bc <= 122) or (bc >= 48 and bc <= 57) or bc == 95 then
+                        i = i + 1
+                    else
+                        break
+                    end
+                end
+            end
+            var tok: Bytes = slice_bytes(src, id_st, i)
+            if str_eq(tok, old_id) then
+                op = buf_append_bytes(out, op, new_id)
+                reps = reps + 1
+            else
+                op = buf_append_bytes(out, op, tok)
+            end
+            continue
+        end
+        buffer_set(out, op, byte_at(src, i))
+        op = op + 1
+        i = i + 1
+    end
+    store_int(out_count_box, 0, reps)
+    return buffer_bytes(out, 0, op)
+end
+
+func cmd_fix(fpath: Bytes, dry_run: Bool, lang_zh: Bool) -> Int
+    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+    if not hz.hz5_ok(hz_buf) then
+        err_ln("ERR: hanzi5_full.hz5 not found")
+        return 2
+    end
+    var cur_src: Bytes = read_file_bytes(fpath)
+    if byte_count(cur_src) <= 0 then
+        err_ln("ERR: cannot read source file")
+        return 2
+    end
+    var total_fixes: Int = 0
+    var pass: Int = 0
+    var m24: Buffer = buffer_new(24)
+    var rcnt_box: Buffer = buffer_new(8)
+    while pass < 16 do
+        var slen: Int = byte_count(cur_src)
+        var sbuf: Buffer = buffer_new(slen + 16)
+        var _sc: Int = hz5_buf_set_str(sbuf, 0, cur_src)
+        var rlb: Buffer = buffer_new(8)
+        var rbuf: Buffer = check_buf_json_cached(sbuf, slen, true, rlb)
+        var rlen: Int = load_int(rlb, 0)
+        if rlen <= 0 then
+            err_ln("ERR: check failed during fix")
+            return 3
+        end
+        var res_s: Bytes = buffer_bytes(rbuf, 0, rlen)
+        if starts_with(res_s, "{\"ok\":true") then
+            break
+        end
+        var typo: Bytes = hz5_extract_unknown_ident(res_s)
+        if byte_count(typo) == 0 or not hz5_has_non_ascii(typo) then
+            if lang_zh then
+                err_ln(concat2("[无法自动修复] 非中文五态拼写错误：", res_s))
+            else
+                err_ln(concat2("FIX_STOP non-hanzi5 error: ", res_s))
+            end
+            return 1
+        end
+        var cand: Bytes = hz5_find_best_ident_cand(hz_buf, sbuf, slen, typo, m24)
+        var best_d: Int = load_int(m24, 0)
+        var second_d: Int = load_int(m24, 8)
+        var best_r: Int = load_int(m24, 16)
+        # Strict deterministic margin gate: NEVER blindly replace on low confidence or tied candidates!
+        if byte_count(cand) == 0 or best_d > 55 or (second_d < 900 and second_d - best_d < 15) then
+            if lang_zh then
+                err_ln(concat3("[诚实拒猜] 「", typo, "」存在歧义或无高置信候选，拒绝自动替换"))
+            else
+                err_ln(concat3("FIX_AMBIGUOUS refused auto-replace for: ", typo, ""))
+            end
+            return 1
+        end
+        var next_src: Bytes = replace_ident_safe(cur_src, typo, cand, rcnt_box)
+        var nreps: Int = load_int(rcnt_box, 0)
+        if nreps <= 0 then
+            break
+        end
+        if lang_zh then
+            out_s("  [五态修复] 「")
+            out_s(typo)
+            out_s("」 -> 「")
+            out_s(cand)
+            out_s("」（原因：")
+            out_s(hz5_reason_zh(best_r))
+            out_s("，距离=")
+            out_i(best_d)
+            out_s("，替换 ")
+            out_i(nreps)
+            out_ln(" 处）")
+        else
+            out_s("  FIX ")
+            out_s(typo)
+            out_s(" -> ")
+            out_s(cand)
+            out_s(" reason=")
+            out_s(hz5_reason_en(best_r))
+            out_s(" dist=")
+            out_i(best_d)
+            out_s(" count=")
+            out_i(nreps)
+            out_ln("")
+        end
+        cur_src = next_src
+        total_fixes = total_fixes + 1
+        pass = pass + 1
+    end
+    if not dry_run and total_fixes > 0 then
+        var wrc: Int = fm.write_file_overwrite(fpath, cur_src)
+        if wrc != 0 then
+            err_ln("ERR: failed to write fixed file")
+            return 4
+        end
+    end
+    if dry_run then
+        out_s("FIX_DRY_RUN fixes=")
+    else
+        out_s("FIX_OK fixes=")
+    end
+    out_i(total_fixes)
+    out_s(" file=")
+    out_ln(fpath)
+    return 0
 end
 
 # =============================================================================
@@ -4465,7 +4928,7 @@ func main() -> Int
     end
     var cmd: Bytes = get_arg(0)
     if str_eq(cmd, "version") or str_eq(cmd, "--version") or str_eq(cmd, "-V") then
-        out_ln("qi 2.4.0-native (0% Rust, 0% CRT, AVX-512 IFMA + SHA-NI + BMI2/ADX + AOT qic_v2 + Pure Jin v17 VM + ShmNsRing + HZ52 103K Intent, latest artifact v17)")
+        out_ln("qi 2.5.0-native (0% Rust, 0% CRT, AVX-512 IFMA + SHA-NI + BMI2/ADX + AOT qic_v2 + Pure Jin v17 VM + ShmNsRing + HZ53 103K Five-State Intent DSL & Bilingual Stdlib, latest artifact v17)")
         return 0
     end
     if str_eq(cmd, "help") or str_eq(cmd, "--help") or str_eq(cmd, "-h") then
@@ -4527,20 +4990,28 @@ func main() -> Int
     if str_eq(cmd, "check") and ac >= 2 then
         var json_m: Bool = false
         var no_cache_c: Bool = false
+        var lang_c: Bytes = "auto"
         var fpath_c: Bytes = ""
         var ci: Int = 1
         while ci < ac do
             var a: Bytes = get_arg(ci)
             if str_eq(a, "--json") then
                 json_m = true
+                ci = ci + 1
             else
                 if str_eq(a, "--no-cache") then
                     no_cache_c = true
+                    ci = ci + 1
                 else
-                    fpath_c = a
+                    if str_eq(a, "--lang") and ci + 1 < ac then
+                        lang_c = get_arg(ci + 1)
+                        ci = ci + 2
+                    else
+                        fpath_c = a
+                        ci = ci + 1
+                    end
                 end
             end
-            ci = ci + 1
         end
         var slb_c: Buffer = buffer_new(8)
         var sbuf_c: Buffer = build_bundled_source(fpath_c, "", slb_c)
@@ -4556,16 +5027,28 @@ func main() -> Int
             return 3
         end
         var res_s: Bytes = buffer_bytes(rbuf_c, 0, rlen_c)
+        var human_zh_box: Buffer = buffer_new(2048)
+        store_int(human_zh_box, 0, 0)
         if not starts_with(res_s, "{\"ok\":true") then
-            res_s = hz5_augment_check_error(sbuf_c, load_int(slb_c, 0), res_s)
+            res_s = hz5_augment_check_error(sbuf_c, load_int(slb_c, 0), res_s, human_zh_box)
         end
         if json_m then
             out_ln(res_s)
         else
             if starts_with(res_s, "{\"ok\":true") then
-                out_ln(concat2("CHECK_OK ", fpath_c))
+                if str_eq(lang_c, "zh") then
+                    out_ln(concat2("检查通过 ", fpath_c))
+                else
+                    out_ln(concat2("CHECK_OK ", fpath_c))
+                end
             else
-                err_ln(res_s)
+                var hlen_z: Int = load_int(human_zh_box, 0)
+                var show_zh: Bool = str_eq(lang_c, "zh") or (str_eq(lang_c, "auto") and hz5_has_non_ascii(res_s))
+                if show_zh and hlen_z > 0 then
+                    err_ln(buffer_bytes(human_zh_box, 8, hlen_z))
+                else
+                    err_ln(res_s)
+                end
                 return 1
             end
         end
@@ -4573,6 +5056,28 @@ func main() -> Int
             return 0
         end
         return 1
+    end
+    if str_eq(cmd, "fix") and ac >= 2 then
+        var fpath_fx: Bytes = ""
+        var dry_fx: Bool = false
+        var lang_zh_fx: Bool = true
+        var fxi: Int = 1
+        while fxi < ac do
+            var a: Bytes = get_arg(fxi)
+            if str_eq(a, "--dry-run") then
+                dry_fx = true
+                fxi = fxi + 1
+            else
+                if str_eq(a, "--lang") and fxi + 1 < ac then
+                    lang_zh_fx = not str_eq(get_arg(fxi + 1), "en")
+                    fxi = fxi + 2
+                else
+                    fpath_fx = a
+                    fxi = fxi + 1
+                end
+            end
+        end
+        return cmd_fix(fpath_fx, dry_fx, lang_zh_fx)
     end
     if str_eq(cmd, "build") and ac >= 2 then
         var fpath_b: Bytes = ""
@@ -4864,6 +5369,8 @@ func main() -> Int
     if str_eq(cmd, "intent") and ac >= 2 then
         var itext: Bytes = ""
         var ipol: Bytes = ""
+        var isch: Bytes = ""
+        var ipack: Bytes = ""
         var ii2: Int = 1
         while ii2 < ac do
             var a: Bytes = get_arg(ii2)
@@ -4871,11 +5378,21 @@ func main() -> Int
                 ipol = get_arg(ii2 + 1)
                 ii2 = ii2 + 2
             else
-                itext = a
-                ii2 = ii2 + 1
+                if str_eq(a, "--schema") and ii2 + 1 < ac then
+                    isch = get_arg(ii2 + 1)
+                    ii2 = ii2 + 2
+                else
+                    if str_eq(a, "--pack") and ii2 + 1 < ac then
+                        ipack = get_arg(ii2 + 1)
+                        ii2 = ii2 + 2
+                    else
+                        itext = a
+                        ii2 = ii2 + 1
+                    end
+                end
             end
         end
-        return cmd_intent(itext, ipol)
+        return cmd_intent(itext, ipol, isch, ipack)
     end
     if str_eq(cmd, "intent-bench") then
         return cmd_intent_bench()

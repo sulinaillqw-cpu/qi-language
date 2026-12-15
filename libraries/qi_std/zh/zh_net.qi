@@ -1,0 +1,24 @@
+模块 zh_net
+import net
+
+// 中文标准库 · 防 SSRF 网络与网址校验（直接映射 qi_std.net）
+
+公开 函数 是拦截主机(主机: 文本) -> 布尔 {
+    返回 net.is_blocked_egress_host(主机)
+}
+
+公开 函数 是拦截IPv6(主机: 文本) -> 布尔 {
+    返回 net.is_blocked_ipv6_literal(主机)
+}
+
+公开 函数 解析网址(原始: 文本) -> net.UrlResult {
+    返回 net.parse_url(原始)
+}
+
+公开 函数 解析IPv4(主机: 文本) -> net.Ipv4Result {
+    返回 net.parse_ipv4(主机)
+}
+
+公开 函数 是内网IPv4(地址: net.Ipv4) -> 布尔 {
+    返回 net.is_private_or_loopback_ipv4(地址)
+}

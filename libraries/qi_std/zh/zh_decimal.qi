@@ -1,0 +1,60 @@
+模块 zh_decimal
+import decimal
+
+// 中文标准库 · 银行级零漂移十进制算术（直接映射 qi_std.decimal，编译产物零额外开销）
+
+公开 函数 构造(尾数: 整数, 小数位: 整数) -> decimal.Decimal {
+    返回 decimal.Decimal(mantissa: 尾数, scale: 小数位)
+}
+
+公开 函数 解析(源: 文本) -> decimal.DecimalResult {
+    返回 decimal.parse(源)
+}
+
+公开 函数 从整数(值: 整数, 小数位: 整数) -> decimal.DecimalResult {
+    返回 decimal.from_int(值, 小数位)
+}
+
+公开 函数 从分(分: 整数) -> decimal.DecimalResult {
+    返回 decimal.from_cents(分)
+}
+
+公开 函数 零(小数位: 整数) -> decimal.DecimalResult {
+    返回 decimal.zero(小数位)
+}
+
+公开 函数 格式化(值: decimal.Decimal) -> 文本 {
+    返回 decimal.to_string(值)
+}
+
+公开 函数 加(甲: decimal.Decimal, 乙: decimal.Decimal) -> decimal.DecimalResult {
+    返回 decimal.add(甲, 乙)
+}
+
+公开 函数 减(甲: decimal.Decimal, 乙: decimal.Decimal) -> decimal.DecimalResult {
+    返回 decimal.sub(甲, 乙)
+}
+
+公开 函数 乘(甲: decimal.Decimal, 乙: decimal.Decimal, 目标小数位: 整数) -> decimal.DecimalResult {
+    返回 decimal.mul(甲, 乙, 目标小数位, decimal.RoundingMode::HalfEven)
+}
+
+公开 函数 除(甲: decimal.Decimal, 乙: decimal.Decimal, 目标小数位: 整数) -> decimal.DecimalResult {
+    返回 decimal.div(甲, 乙, 目标小数位, decimal.RoundingMode::HalfEven)
+}
+
+公开 函数 比较(甲: decimal.Decimal, 乙: decimal.Decimal) -> 整数 {
+    返回 decimal.cmp(甲, 乙)
+}
+
+公开 函数 相等(甲: decimal.Decimal, 乙: decimal.Decimal) -> 布尔 {
+    返回 decimal.eq(甲, 乙)
+}
+
+公开 函数 成功(结果: decimal.DecimalResult) -> 布尔 {
+    返回 decimal.is_ok(结果)
+}
+
+公开 函数 解包或(结果: decimal.DecimalResult, 兜底: decimal.Decimal) -> decimal.Decimal {
+    返回 decimal.unwrap_or(结果, 兜底)
+}

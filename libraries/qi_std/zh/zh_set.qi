@@ -1,0 +1,44 @@
+模块 zh_set
+import set
+
+// 中文标准库 · 确定性无重复集合（直接映射 qi_std.set）
+
+公开 函数 新建整数集() -> set.Set<整数> {
+    返回 set.new<整数>()
+}
+
+公开 函数 新建文本集() -> set.Set<文本> {
+    返回 set.new<文本>()
+}
+
+公开 函数 整数集添加(集: set.Set<整数>, 值: 整数) -> set.Set<整数> {
+    返回 set.insert<整数>(集, 值)
+}
+
+公开 函数 整数集包含(集: set.Set<整数>, 值: 整数) -> 布尔 {
+    返回 set.contains<整数>(集, 值)
+}
+
+公开 函数 整数集长度(集: set.Set<整数>) -> 整数 {
+    返回 set.length<整数>(集)
+}
+
+公开 函数 文本集添加(集: set.Set<文本>, 值: 文本) -> set.Set<文本> {
+    返回 set.insert<文本>(集, 值)
+}
+
+公开 函数 文本集包含(集: set.Set<文本>, 值: 文本) -> 布尔 {
+    返回 set.contains<文本>(集, 值)
+}
+
+公开 函数 文本集长度(集: set.Set<文本>) -> 整数 {
+    返回 set.length<文本>(集)
+}
+
+公开 函数 文本集并集(甲: set.Set<文本>, 乙: set.Set<文本>) -> set.Set<文本> {
+    返回 set.union<文本>(甲, 乙)
+}
+
+公开 函数 文本集交集(甲: set.Set<文本>, 乙: set.Set<文本>) -> set.Set<文本> {
+    返回 set.intersection<文本>(甲, 乙)
+}

@@ -118,3 +118,57 @@ pub policy table five_state_accept_gate(score: Int, word_len: Int) -> Int {
     when score <= 65, word_len >= 3 => 1
     default => 0
 }
+
+// =============================================================================
+// QI V2.5 NATIVE: Direct In-Language 103K HZ53 Native Accelerators (Opcode 106)
+// Zero-unsafe, deterministic, 0 B Arena drift, backed by `hanzi5_full.hz5` (HZ53)!
+// =============================================================================
+
+pub fun native_normalize(s: String) -> String {
+    return __hanzi5_normalize(s)
+}
+
+pub fun native_char_dist(a: String, b: String) -> Int {
+    return __hanzi5_char_dist(a, b)
+}
+
+pub fun native_ident_dist(a: String, b: String) -> Int {
+    return __hanzi5_ident_dist(a, b)
+}
+
+pub fun native_disambig(s: String) -> String {
+    return __hanzi5_disambig(s)
+}
+
+pub fun native_lookup(term: String) -> String {
+    return __hanzi5_lookup(term)
+}
+
+pub fun native_syn_eq(a: String, b: String) -> Bool {
+    return __hanzi5_syn_eq(a, b)
+}
+
+// Bilingual Chinese aliases (zero-overhead!)
+pub fun 五态归一化(源: 文本) -> 文本 {
+    返回 __hanzi5_normalize(源)
+}
+
+pub fun 五态字距(甲: 文本, 乙: 文本) -> 整数 {
+    返回 __hanzi5_char_dist(甲, 乙)
+}
+
+pub fun 五态词距(甲: 文本, 乙: 文本) -> 整数 {
+    返回 __hanzi5_ident_dist(甲, 乙)
+}
+
+pub fun 五态消歧(句子: 文本) -> 文本 {
+    返回 __hanzi5_disambig(句子)
+}
+
+pub fun 五态查字词(词条: 文本) -> 文本 {
+    返回 __hanzi5_lookup(词条)
+}
+
+pub fun 五态同义(甲: 文本, 乙: 文本) -> 布尔 {
+    返回 __hanzi5_syn_eq(甲, 乙)
+}

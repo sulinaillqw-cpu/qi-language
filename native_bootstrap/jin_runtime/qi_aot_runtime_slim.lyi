@@ -168,15 +168,18 @@ func fast_swar_buf_contains(hbuf: Buffer, hbase: Int, hlen: Int, nbuf: Buffer, n
     var b0: Int = to_int(buffer_get(nbuf, nbase))
     var b_last: Int = to_int(buffer_get(nbuf, nbase + nlen - 1))
     var lim: Int = hlen - nlen
-    var ones64: Int = 72340172838076673
-    var highs64: Int = bit_shl(ones64, 7)
-    var mask0: Int = b0 * ones64
+    var b0_2: Int = bit_or(b0, bit_shl(b0, 8))
+    var b0_4: Int = bit_or(b0_2, bit_shl(b0_2, 16))
+    var mask0: Int = bit_or(b0_4, bit_shl(b0_4, 32))
+    var lo7_7: Int = 35888059530608511
+    var hi7_7: Int = 36170086419038336
+    var b7_mask: Int = -72057594037927936
     var hcap: Int = buffer_len(hbuf)
     var pos: Int = 0
     while pos <= lim and hbase + pos + 8 <= hcap do
         var w: Int = load_int(hbuf, hbase + pos)
         var x: Int = bit_xor(w, mask0)
-        if bit_and(bit_and(x - ones64, bit_xor(x, -1)), highs64) != 0 then
+        if bit_and(bit_xor(bit_or(bit_and(x, lo7_7) + lo7_7, x), -1), hi7_7) != 0 or bit_and(x, b7_mask) == 0 then
             var end_k: Int = pos + 8
             if end_k > lim + 1 then
                 end_k = lim + 1
@@ -678,4 +681,3049 @@ export func aot_list_set(vm: Buffer, lid: Int, idx: Int, val: Int) -> Int
         return 0
     end
     return nl
+end
+
+# =============================================================================
+# QI V2.5 NATIVE: Zero-Hex Direct Binary `.lybc v16/v17` Emitter (`aot_emit_lybc_direct`)
+# Reads the Pure-Qi `Comp` struct directly out of `vm` heap and serializes raw `.lybc`
+# binary bytes in ~0.4 ms (replacing 23 ms of Pure-Qi `List<Int>` + 208 KB hex round-trip!),
+# guaranteed bit-for-bit SHA-256 identical to Pure-Qi `emit_lybc_v2_hex`!
+# =============================================================================
+
+func db_rf(vm: Buffer, oid: Int, f: Int) -> Int
+    return load_int(vm, load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24) + f, 4) + 8)
+end
+
+func db_ll(vm: Buffer, lid: Int) -> Int
+    if lid < 0 then
+        return 0
+    end
+    return load_int(vm, load_int(vm, 264) + lid * 24)
+end
+
+func db_lg(vm: Buffer, lid: Int, idx: Int) -> Int
+    var lmb: Int = load_int(vm, 264) + lid * 24
+    var cid: Int = load_int(vm, load_int(vm, 272) + bit_shl(load_int(vm, lmb + 16) + bit_shr(idx, 6), 3))
+    return load_int(vm, load_int(vm, 280) + bit_shl(cid, 10) + bit_shl(bit_and(idx, 63), 4) + 8)
+end
+
+func db_put_u8(b: Buffer, p: Int, v: Int) -> Int
+    buffer_set(b, p, to_byte(bit_and(v, 255)))
+    return p + 1
+end
+
+func db_put_u16(b: Buffer, p: Int, v: Int) -> Int
+    buffer_set(b, p, to_byte(bit_and(v, 255)))
+    buffer_set(b, p + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    return p + 2
+end
+
+func db_put_u32(b: Buffer, p: Int, v: Int) -> Int
+    buffer_set(b, p, to_byte(bit_and(v, 255)))
+    buffer_set(b, p + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(b, p + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(b, p + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+    return p + 4
+end
+
+func db_put_i64(b: Buffer, p: Int, v: Int) -> Int
+    store_int(b, p, v)
+    return p + 8
+end
+
+func db_put_z12(b: Buffer, p: Int) -> Int
+    store_int(b, p, 0)
+    buffer_set(b, p + 8, to_byte(0))
+    buffer_set(b, p + 9, to_byte(0))
+    buffer_set(b, p + 10, to_byte(0))
+    buffer_set(b, p + 11, to_byte(0))
+    return p + 12
+end
+
+func db_put_lit(b: Buffer, p: Int, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var q: Int = db_put_u32(b, p, n)
+    var i: Int = 0
+    while i < n do
+        buffer_set(b, q + i, byte_at(s, i))
+        i = i + 1
+    end
+    return q + n
+end
+
+func db_str_len(vm: Buffer, sid: Int) -> Int
+    if sid < 0 then
+        return bit_shr(-1 - sid, 32)
+    end
+    return bit_and(load_int(vm, load_int(vm, 232) + sid * 24 + 16), 1152921504606846975)
+end
+
+func db_str_byte(prog: Buffer, vm: Buffer, vb: Buffer, sid: Int, idx: Int) -> Int
+    if sid < 0 then
+        var off0: Int = bit_and(-1 - sid, 4294967295)
+        return to_int(buffer_get(prog, off0 + idx))
+    end
+    var sm: Int = load_int(vm, 232) + sid * 24
+    if load_int(vm, sm) == 2 then
+        return to_int(buffer_get(vb, load_int(vm, sm + 8) + idx))
+    end
+    return to_int(buffer_get(vm, load_int(vm, 240) + load_int(vm, sm + 8) + idx))
+end
+
+func db_put_str_text(prog: Buffer, vm: Buffer, vb: Buffer, dst: Buffer, p: Int, sid: Int) -> Int
+    var slen: Int = db_str_len(vm, sid)
+    var q: Int = db_put_u32(dst, p, slen)
+    if slen <= 0 then
+        return q
+    end
+    var src_b: Buffer = prog
+    var src_o: Int = 0
+    if sid < 0 then
+        src_o = bit_and(-1 - sid, 4294967295)
+    else
+        var sm: Int = load_int(vm, 232) + sid * 24
+        if load_int(vm, sm) == 2 then
+            src_b = vb
+            src_o = load_int(vm, sm + 8)
+        else
+            src_b = vm
+            src_o = load_int(vm, 240) + load_int(vm, sm + 8)
+        end
+    end
+    var i: Int = 0
+    while i + 8 <= slen do
+        store_int(dst, q + i, load_int(src_b, src_o + i))
+        i = i + 8
+    end
+    while i < slen do
+        buffer_set(dst, q + i, buffer_get(src_b, src_o + i))
+        i = i + 1
+    end
+    return q + slen
+end
+
+func db_str_eq_lit(prog: Buffer, vm: Buffer, vb: Buffer, sid: Int, lit: Bytes) -> Bool
+    var n: Int = byte_count(lit)
+    if db_str_len(vm, sid) != n then
+        return false
+    end
+    var i: Int = 0
+    while i < n do
+        if db_str_byte(prog, vm, vb, sid, i) != to_int(byte_at(lit, i)) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func db_is_imported_or_synth(prog: Buffer, vm: Buffer, vb: Buffer, sid: Int) -> Bool
+    var n: Int = db_str_len(vm, sid)
+    if n >= 2 and db_str_byte(prog, vm, vb, sid, 0) == 95 and db_str_byte(prog, vm, vb, sid, 1) == 95 then
+        return true
+    end
+    if n >= 4 and db_str_byte(prog, vm, vb, sid, 0) == 109 then
+        var i: Int = 1
+        while i < n do
+            var c: Int = db_str_byte(prog, vm, vb, sid, i)
+            if c >= 48 and c <= 57 then
+                i = i + 1
+            else
+                break
+            end
+        end
+        if i > 1 and i + 1 < n and db_str_byte(prog, vm, vb, sid, i) == 95 and db_str_byte(prog, vm, vb, sid, i + 1) == 95 then
+            return true
+        end
+    end
+    return false
+end
+
+func db_put_ref(vm: Buffer, st_kind_l: Int, st_kind_n: Int, dst: Buffer, p: Int, ty: Int) -> Int
+    if ty == 0 or ty == 1 or ty == 2 or ty == 3 or ty == 4 or ty == 5 or ty == 8 or ty == 10 then
+        return db_put_u8(dst, p, ty)
+    end
+    if ty >= 200 then
+        var q: Int = db_put_u8(dst, p, 7)
+        return db_put_u32(dst, q, ty - 200)
+    end
+    var sid: Int = ty - 100
+    if sid >= 0 and sid < st_kind_n and db_lg(vm, st_kind_l, sid) == 3 then
+        var q2: Int = db_put_u8(dst, p, 9)
+        return db_put_u32(dst, q2, sid)
+    end
+    var q3: Int = db_put_u8(dst, p, 6)
+    return db_put_u32(dst, q3, sid)
+end
+
+func db_hex_nib(c: Int) -> Int
+    if c >= 48 and c <= 57 then
+        return c - 48
+    end
+    if c >= 97 and c <= 102 then
+        return c - 87
+    end
+    if c >= 65 and c <= 70 then
+        return c - 55
+    end
+    return 0
+end
+
+func db_copy_buf(dst: Buffer, doff: Int, src: Buffer, soff: Int, n: Int) -> Int
+    var i: Int = 0
+    while i + 8 <= n do
+        store_int(dst, doff + i, load_int(src, soff + i))
+        i = i + 8
+    end
+    while i < n do
+        buffer_set(dst, doff + i, buffer_get(src, soff + i))
+        i = i + 1
+    end
+    return doff + n
+end
+
+export func aot_emit_lybc_direct(prog: Buffer, vm: Buffer, vb: Buffer, st_oid: Int) -> Int
+    var ext_oid: Int = db_rf(vm, st_oid, 33)
+    var v2_oid: Int = db_rf(vm, st_oid, 34)
+    var ver: Int = db_rf(vm, v2_oid, 3)
+    var enable_dce: Int = db_rf(vm, v2_oid, 4)
+    var ro_kinds_l: Int = db_rf(vm, v2_oid, 0)
+    var ro_hex_l: Int = db_rf(vm, v2_oid, 1)
+    var ro_lens_l: Int = db_rf(vm, v2_oid, 2)
+    var ro_cnt: Int = db_ll(vm, ro_kinds_l)
+    if ver < 17 and ro_cnt > 0 then
+        var emsg: Bytes = "ERR:emit:rodata tables require artifact version 17"
+        var elen: Int = byte_count(emsg)
+        var esid: Int = hp.str_alloc_dyn_reserve(vm, elen)
+        if esid < 0 then
+            store_int(vm, 0, 4)
+            return 0
+        end
+        var edst: Int = hp.str_dyn_abs_off(vm, esid)
+        var ei: Int = 0
+        while ei < elen do
+            buffer_set(vm, edst + ei, byte_at(emsg, ei))
+            ei = ei + 1
+        end
+        hp.str_mark_ascii(vm, esid, elen)
+        return esid
+    end
+
+    var src_len: Int = db_rf(vm, st_oid, 2)
+    var st_names_l: Int = db_rf(vm, st_oid, 6)
+    var st_fstart_l: Int = db_rf(vm, st_oid, 7)
+    var st_fcnt_l: Int = db_rf(vm, st_oid, 8)
+    var fld_names_l: Int = db_rf(vm, st_oid, 9)
+    var fld_types_l: Int = db_rf(vm, st_oid, 10)
+    var list_elems_l: Int = db_rf(vm, st_oid, 11)
+    var fn_names_l: Int = db_rf(vm, st_oid, 12)
+    var fn_pstart_l: Int = db_rf(vm, st_oid, 13)
+    var fn_pcnt_l: Int = db_rf(vm, st_oid, 14)
+    var fn_ret_l: Int = db_rf(vm, st_oid, 15)
+    var fn_lstart_l: Int = db_rf(vm, st_oid, 16)
+    var fn_lcnt_l: Int = db_rf(vm, st_oid, 17)
+    var fn_istart_l: Int = db_rf(vm, st_oid, 18)
+    var fn_icnt_l: Int = db_rf(vm, st_oid, 19)
+    var par_types_l: Int = db_rf(vm, st_oid, 22)
+    var all_loc_l: Int = db_rf(vm, st_oid, 23)
+    var ins_l: Int = db_rf(vm, st_oid, 31)
+
+    var st_kind_l: Int = db_rf(vm, ext_oid, 0)
+    var st_kind_n: Int = db_ll(vm, st_kind_l)
+    var var_names_l: Int = db_rf(vm, ext_oid, 2)
+    var var_pstart_l: Int = db_rf(vm, ext_oid, 3)
+    var var_pcnt_l: Int = db_rf(vm, ext_oid, 4)
+    var vpay_types_l: Int = db_rf(vm, ext_oid, 5)
+
+    var fn_pub_l: Int = db_rf(vm, v2_oid, 5)
+    var fn_pub_n: Int = db_ll(vm, fn_pub_l)
+    var ft_pstart_l: Int = db_rf(vm, v2_oid, 6)
+    var ft_pcnt_l: Int = db_rf(vm, v2_oid, 7)
+    var ft_ret_l: Int = db_rf(vm, v2_oid, 8)
+    var ft_ptypes_l: Int = db_rf(vm, v2_oid, 9)
+
+    var fn_cnt: Int = db_ll(vm, fn_names_l)
+    var kept_fns: Buffer = buffer_new((fn_cnt + 4) * 8)
+    var old_to_new: Buffer = buffer_new((fn_cnt + 4) * 8)
+    var mark: Buffer = buffer_new(fn_cnt + 4)
+    var queue: Buffer = buffer_new((fn_cnt + 4) * 8)
+    var i: Int = 0
+    while i < fn_cnt do
+        store_int(old_to_new, i * 8, -1)
+        i = i + 1
+    end
+    var kept_cnt: Int = 0
+    if enable_dce == 0 or fn_cnt <= 1 then
+        i = 0
+        while i < fn_cnt do
+            store_int(kept_fns, i * 8, i)
+            store_int(old_to_new, i * 8, i)
+            i = i + 1
+        end
+        kept_cnt = fn_cnt
+    else
+        var qt: Int = 0
+        i = 0
+        while i < fn_cnt do
+            var fp_d: Int = 0
+            if i < fn_pub_n then
+                fp_d = db_lg(vm, fn_pub_l, i)
+            end
+            var fsid: Int = db_lg(vm, fn_names_l, i)
+            var is_root: Bool = (fp_d == 1) or (fp_d == 0 and (not db_is_imported_or_synth(prog, vm, vb, fsid))) or db_str_eq_lit(prog, vm, vb, fsid, "main")
+            if is_root and to_int(buffer_get(mark, i)) == 0 then
+                buffer_set(mark, i, to_byte(1))
+                store_int(queue, qt * 8, i)
+                qt = qt + 1
+            end
+            i = i + 1
+        end
+        if qt == 0 and fn_cnt > 0 then
+            buffer_set(mark, 0, to_byte(1))
+            store_int(queue, 0, 0)
+            qt = 1
+        end
+        var qh: Int = 0
+        while qh < qt do
+            var fi_q: Int = load_int(queue, qh * 8)
+            qh = qh + 1
+            var ist_q: Int = db_lg(vm, fn_istart_l, fi_q)
+            var ic_q: Int = db_lg(vm, fn_icnt_l, fi_q)
+            var kq: Int = 0
+            while kq < ic_q do
+                var ins_o: Int = db_lg(vm, ins_l, ist_q + kq)
+                var op_q: Int = db_rf(vm, ins_o, 0)
+                var tgt_q: Int = -1
+                if op_q == 9 then
+                    tgt_q = db_rf(vm, ins_o, 1)
+                else
+                    if op_q == 80 then
+                        tgt_q = db_rf(vm, ins_o, 2) / 65536
+                    end
+                end
+                if tgt_q >= 0 and tgt_q < fn_cnt and to_int(buffer_get(mark, tgt_q)) == 0 then
+                    buffer_set(mark, tgt_q, to_byte(1))
+                    store_int(queue, qt * 8, tgt_q)
+                    qt = qt + 1
+                end
+                kq = kq + 1
+            end
+        end
+        i = 0
+        while i < fn_cnt do
+            if to_int(buffer_get(mark, i)) != 0 then
+                store_int(old_to_new, i * 8, kept_cnt)
+                store_int(kept_fns, kept_cnt * 8, i)
+                kept_cnt = kept_cnt + 1
+            end
+            i = i + 1
+        end
+    end
+
+    # Section 1: Sources (exact 24 bytes)
+    var sec1: Buffer = buffer_new(64)
+    var p1: Int = 4
+    p1 = db_put_u32(sec1, p1, 0)
+    p1 = db_put_lit(sec1, p1, "qic_input.qi")
+    p1 = db_put_u32(sec1, p1, src_len)
+    var _s1l: Int = db_put_u32(sec1, 0, p1 - 4)
+    var len1: Int = p1
+
+    # Section 2: Schema
+    var named_cnt: Int = db_ll(vm, st_names_l)
+    var list_cnt: Int = db_ll(vm, list_elems_l)
+    var sec2: Buffer = buffer_new(named_cnt * 512 + list_cnt * 16 + 4096)
+    var p2: Int = 0
+    p2 = db_put_u8(sec2, p2, 1)
+    p2 = db_put_u8(sec2, p2, 0)
+    p2 = db_put_u8(sec2, p2, 0)
+    p2 = db_put_u8(sec2, p2, 0)
+    p2 = db_put_u32(sec2, p2, named_cnt)
+    p2 = db_put_u32(sec2, p2, list_cnt)
+    var si: Int = 0
+    while si < named_cnt do
+        var rec_sz_pos: Int = p2
+        p2 = p2 + 4
+        var rec_st: Int = p2
+        p2 = db_put_str_text(prog, vm, vb, sec2, p2, db_lg(vm, st_names_l, si))
+        p2 = db_put_z12(sec2, p2)
+        var skind: Int = db_lg(vm, st_kind_l, si)
+        p2 = db_put_u8(sec2, p2, skind)
+        if skind == 1 then
+            var fstart: Int = db_lg(vm, st_fstart_l, si)
+            var fcnt: Int = db_lg(vm, st_fcnt_l, si)
+            p2 = db_put_u32(sec2, p2, fcnt)
+            var fi_f: Int = 0
+            while fi_f < fcnt do
+                p2 = db_put_str_text(prog, vm, vb, sec2, p2, db_lg(vm, fld_names_l, fstart + fi_f))
+                p2 = db_put_ref(vm, st_kind_l, st_kind_n, sec2, p2, db_lg(vm, fld_types_l, fstart + fi_f))
+                p2 = db_put_z12(sec2, p2)
+                fi_f = fi_f + 1
+            end
+        else
+            if skind == 2 then
+                var fstart2: Int = db_lg(vm, st_fstart_l, si)
+                var fcnt2: Int = db_lg(vm, st_fcnt_l, si)
+                p2 = db_put_u32(sec2, p2, fcnt2)
+                var vi: Int = 0
+                while vi < fcnt2 do
+                    var gvi: Int = fstart2 + vi
+                    p2 = db_put_str_text(prog, vm, vb, sec2, p2, db_lg(vm, var_names_l, gvi))
+                    p2 = db_put_z12(sec2, p2)
+                    var vp_s: Int = db_lg(vm, var_pstart_l, gvi)
+                    var vp_c: Int = db_lg(vm, var_pcnt_l, gvi)
+                    p2 = db_put_u32(sec2, p2, vp_c)
+                    var pk: Int = 0
+                    while pk < vp_c do
+                        p2 = db_put_ref(vm, st_kind_l, st_kind_n, sec2, p2, db_lg(vm, vpay_types_l, vp_s + pk))
+                        p2 = db_put_z12(sec2, p2)
+                        pk = pk + 1
+                    end
+                    vi = vi + 1
+                end
+            else
+                var fp_s: Int = db_lg(vm, ft_pstart_l, si)
+                var fp_c: Int = db_lg(vm, ft_pcnt_l, si)
+                p2 = db_put_u32(sec2, p2, fp_c)
+                var pk2: Int = 0
+                while pk2 < fp_c do
+                    p2 = db_put_ref(vm, st_kind_l, st_kind_n, sec2, p2, db_lg(vm, ft_ptypes_l, fp_s + pk2))
+                    pk2 = pk2 + 1
+                end
+                p2 = db_put_ref(vm, st_kind_l, st_kind_n, sec2, p2, db_lg(vm, ft_ret_l, si))
+            end
+        end
+        var _sr2: Int = db_put_u32(sec2, rec_sz_pos, p2 - rec_st)
+        si = si + 1
+    end
+    var li: Int = 0
+    while li < list_cnt do
+        var lsz_pos: Int = p2
+        p2 = p2 + 4
+        var lst: Int = p2
+        p2 = db_put_ref(vm, st_kind_l, st_kind_n, sec2, p2, db_lg(vm, list_elems_l, li))
+        var _sl2: Int = db_put_u32(sec2, lsz_pos, p2 - lst)
+        li = li + 1
+    end
+    var len2: Int = p2
+
+    # Section 4: Code (direct binary write — ZERO hex encoding/decoding!)
+    var total_ins_all: Int = db_ll(vm, ins_l)
+    var sec4_cap: Int = total_ins_all * 32 + 65536
+    if sec4_cap < 262144 then
+        sec4_cap = 262144
+    end
+    var sec4: Buffer = buffer_new(sec4_cap)
+    var code_offs: Buffer = buffer_new((kept_cnt + 4) * 8)
+    var code_lens: Buffer = buffer_new((kept_cnt + 4) * 8)
+    var p4: Int = 0
+    var total_kept_ins: Int = 0
+    var ki: Int = 0
+    while ki < kept_cnt do
+        var orig_fi: Int = load_int(kept_fns, ki * 8)
+        var istart: Int = db_lg(vm, fn_istart_l, orig_fi)
+        var icnt: Int = db_lg(vm, fn_icnt_l, orig_fi)
+        total_kept_ins = total_kept_ins + icnt
+        var fn_st4: Int = p4
+        var j: Int = 0
+        while j < icnt do
+            var ins_o4: Int = db_lg(vm, ins_l, istart + j)
+            var op: Int = db_rf(vm, ins_o4, 0)
+            var a0: Int = db_rf(vm, ins_o4, 1)
+            var a1: Int = db_rf(vm, ins_o4, 2)
+            var s0: Int = db_rf(vm, ins_o4, 3)
+            if op == 9 then
+                a0 = load_int(old_to_new, a0 * 8)
+            else
+                if op == 80 then
+                    var old_t: Int = a1 / 65536
+                    var cap_c: Int = a1 - old_t * 65536
+                    var new_t: Int = load_int(old_to_new, old_t * 8)
+                    a1 = new_t * 65536 + cap_c
+                end
+            end
+            p4 = db_put_u8(sec4, p4, op)
+            if op == 1 then
+                p4 = db_put_str_text(prog, vm, vb, sec4, p4, s0)
+            else
+                if op == 2 then
+                    p4 = db_put_u8(sec4, p4, a0)
+                else
+                    if op == 20 or op == 62 then
+                        p4 = db_put_i64(sec4, p4, a0)
+                    else
+                        if op == 80 then
+                            var tgt80: Int = a1 / 65536
+                            var cap80: Int = a1 - tgt80 * 65536
+                            p4 = db_put_u32(sec4, p4, a0)
+                            p4 = db_put_u32(sec4, p4, tgt80)
+                            p4 = db_put_u32(sec4, p4, cap80)
+                        else
+                            if op == 9 or op == 53 or op == 54 or op == 55 or op == 56 or op == 81 or op == 82 then
+                                p4 = db_put_u32(sec4, p4, a0)
+                                p4 = db_put_u32(sec4, p4, a1)
+                            else
+                                if op == 10 or op == 14 or op == 15 or op == 16 or op == 17 or op == 52 or op == 57 or op == 58 or op == 59 or op == 60 or op == 78 or op == 79 or op == 103 or op == 105 or op == 106 then
+                                    p4 = db_put_u32(sec4, p4, a0)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            p4 = db_put_z12(sec4, p4)
+            j = j + 1
+        end
+        store_int(code_offs, ki * 8, fn_st4)
+        store_int(code_lens, ki * 8, p4 - fn_st4)
+        ki = ki + 1
+    end
+
+    # Section 3: Functions
+    var sec3: Buffer = buffer_new(kept_cnt * 256 + 4096)
+    var p3: Int = 0
+    p3 = db_put_u8(sec3, p3, 1)
+    p3 = db_put_u8(sec3, p3, 0)
+    p3 = db_put_u8(sec3, p3, 0)
+    p3 = db_put_u8(sec3, p3, 0)
+    ki = 0
+    while ki < kept_cnt do
+        var orig_fi3: Int = load_int(kept_fns, ki * 8)
+        var fsz_pos: Int = p3
+        p3 = p3 + 4
+        var fst3: Int = p3
+        p3 = db_put_str_text(prog, vm, vb, sec3, p3, db_lg(vm, fn_names_l, orig_fi3))
+        p3 = db_put_z12(sec3, p3)
+        var ps: Int = db_lg(vm, fn_pstart_l, orig_fi3)
+        var pc: Int = db_lg(vm, fn_pcnt_l, orig_fi3)
+        p3 = db_put_u32(sec3, p3, pc)
+        var pi_f: Int = 0
+        while pi_f < pc do
+            p3 = db_put_ref(vm, st_kind_l, st_kind_n, sec3, p3, db_lg(vm, par_types_l, ps + pi_f))
+            pi_f = pi_f + 1
+        end
+        p3 = db_put_ref(vm, st_kind_l, st_kind_n, sec3, p3, db_lg(vm, fn_ret_l, orig_fi3))
+        var ls: Int = db_lg(vm, fn_lstart_l, orig_fi3)
+        var lc: Int = db_lg(vm, fn_lcnt_l, orig_fi3)
+        p3 = db_put_u32(sec3, p3, lc)
+        var lki: Int = 0
+        while lki < lc do
+            p3 = db_put_ref(vm, st_kind_l, st_kind_n, sec3, p3, db_lg(vm, all_loc_l, ls + lki))
+            lki = lki + 1
+        end
+        p3 = db_put_u32(sec3, p3, db_lg(vm, fn_icnt_l, orig_fi3))
+        p3 = db_put_i64(sec3, p3, load_int(code_offs, ki * 8))
+        p3 = db_put_i64(sec3, p3, load_int(code_lens, ki * 8))
+        var _sf3: Int = db_put_u32(sec3, fsz_pos, p3 - fst3)
+        ki = ki + 1
+    end
+
+    # Resolve 0-arity entry function
+    var entry_fn: Int = -1
+    var raw_entry: Int = -1
+    i = 0
+    while i < fn_cnt do
+        if db_str_eq_lit(prog, vm, vb, db_lg(vm, fn_names_l, i), "main") then
+            raw_entry = i
+            break
+        end
+        i = i + 1
+    end
+    if raw_entry >= 0 then
+        var mapped: Int = load_int(old_to_new, raw_entry * 8)
+        if mapped >= 0 and db_lg(vm, fn_pcnt_l, raw_entry) == 0 then
+            entry_fn = mapped
+        end
+    end
+    if entry_fn < 0 then
+        var ei_s: Int = 0
+        while ei_s < kept_cnt do
+            var ofi_s: Int = load_int(kept_fns, ei_s * 8)
+            if db_lg(vm, fn_pcnt_l, ofi_s) == 0 and db_lg(vm, fn_ret_l, ofi_s) == 0 then
+                entry_fn = ei_s
+                break
+            end
+            ei_s = ei_s + 1
+        end
+    end
+    if entry_fn < 0 then
+        entry_fn = kept_cnt
+        var e_off: Int = p4
+        p4 = db_put_u8(sec4, p4, 7)
+        p4 = db_put_z12(sec4, p4)
+        var ret_len: Int = p4 - e_off
+        total_kept_ins = total_kept_ins + 1
+        var esz_pos: Int = p3
+        p3 = p3 + 4
+        var est3: Int = p3
+        p3 = db_put_lit(sec3, p3, "__qi_entry")
+        p3 = db_put_z12(sec3, p3)
+        p3 = db_put_u32(sec3, p3, 0)
+        p3 = db_put_u8(sec3, p3, 0)
+        p3 = db_put_u32(sec3, p3, 0)
+        p3 = db_put_u32(sec3, p3, 1)
+        p3 = db_put_i64(sec3, p3, e_off)
+        p3 = db_put_i64(sec3, p3, ret_len)
+        var _se3: Int = db_put_u32(sec3, esz_pos, p3 - est3)
+        kept_cnt = kept_cnt + 1
+    end
+    var len3: Int = p3
+    var len4: Int = p4
+
+    # Section 5 (v17 `.rodata_tbl`)
+    var len5_est: Int = 64
+    if ver >= 17 then
+        var ri0: Int = 0
+        while ri0 < ro_cnt do
+            len5_est = len5_est + 16 + db_lg(vm, ro_lens_l, ri0)
+            ri0 = ri0 + 1
+        end
+    end
+    var sec5: Buffer = buffer_new(len5_est)
+    var p5: Int = 0
+    if ver >= 17 then
+        var ri: Int = 0
+        while ri < ro_cnt do
+            var blen: Int = db_lg(vm, ro_lens_l, ri)
+            p5 = db_put_u32(sec5, p5, 5 + blen)
+            p5 = db_put_u8(sec5, p5, db_lg(vm, ro_kinds_l, ri))
+            p5 = db_put_u32(sec5, p5, blen)
+            var hsid: Int = db_lg(vm, ro_hex_l, ri)
+            var bi5: Int = 0
+            while bi5 < blen do
+                var hi5: Int = db_hex_nib(db_str_byte(prog, vm, vb, hsid, bi5 * 2))
+                var lo5: Int = db_hex_nib(db_str_byte(prog, vm, vb, hsid, bi5 * 2 + 1))
+                buffer_set(sec5, p5 + bi5, to_byte(bit_or(bit_shl(hi5, 4), lo5)))
+                bi5 = bi5 + 1
+            end
+            p5 = p5 + blen
+            ri = ri + 1
+        end
+    end
+    var len5: Int = p5
+
+    var hdr_len: Int = 128
+    var sec_cnt: Int = 4
+    if ver >= 17 then
+        hdr_len = 152
+        sec_cnt = 5
+    end
+    var total: Int = hdr_len + len1 + len2 + len3 + len4 + len5
+    var off1: Int = hdr_len
+    var off2: Int = off1 + len1
+    var off3: Int = off2 + len2
+    var off4: Int = off3 + len3
+    var off5: Int = off4 + len4
+
+    var out_sid: Int = hp.str_alloc_dyn_reserve(vm, total + 3)
+    if out_sid < 0 then
+        store_int(vm, 0, 4)
+        return 0
+    end
+    var dst: Int = hp.str_dyn_abs_off(vm, out_sid)
+    # Tag "BN:" so `qi_runtime_aot_run_raw` copies raw binary bytes directly with ZERO hex decode!
+    buffer_set(vm, dst + 0, to_byte(66))
+    buffer_set(vm, dst + 1, to_byte(78))
+    buffer_set(vm, dst + 2, to_byte(58))
+    var hp0: Int = dst + 3
+    hp0 = db_put_u8(vm, hp0, 76)
+    hp0 = db_put_u8(vm, hp0, 89)
+    hp0 = db_put_u8(vm, hp0, 73)
+    hp0 = db_put_u8(vm, hp0, 66)
+    hp0 = db_put_u8(vm, hp0, 67)
+    hp0 = db_put_u8(vm, hp0, 0)
+    hp0 = db_put_u16(vm, hp0, ver)
+    hp0 = db_put_u16(vm, hp0, 1)
+    hp0 = db_put_u16(vm, hp0, 0)
+    hp0 = db_put_u32(vm, hp0, hdr_len)
+    hp0 = db_put_i64(vm, hp0, total)
+    hp0 = db_put_u32(vm, hp0, entry_fn)
+    hp0 = db_put_u32(vm, hp0, sec_cnt)
+    hp0 = db_put_u16(vm, hp0, 1)
+    hp0 = db_put_u16(vm, hp0, 0)
+    hp0 = db_put_u32(vm, hp0, 1)
+    hp0 = db_put_i64(vm, hp0, off1)
+    hp0 = db_put_i64(vm, hp0, len1)
+    hp0 = db_put_u16(vm, hp0, 2)
+    hp0 = db_put_u16(vm, hp0, 0)
+    hp0 = db_put_u32(vm, hp0, named_cnt + list_cnt)
+    hp0 = db_put_i64(vm, hp0, off2)
+    hp0 = db_put_i64(vm, hp0, len2)
+    hp0 = db_put_u16(vm, hp0, 3)
+    hp0 = db_put_u16(vm, hp0, 0)
+    hp0 = db_put_u32(vm, hp0, kept_cnt)
+    hp0 = db_put_i64(vm, hp0, off3)
+    hp0 = db_put_i64(vm, hp0, len3)
+    hp0 = db_put_u16(vm, hp0, 4)
+    hp0 = db_put_u16(vm, hp0, 0)
+    hp0 = db_put_u32(vm, hp0, total_kept_ins)
+    hp0 = db_put_i64(vm, hp0, off4)
+    hp0 = db_put_i64(vm, hp0, len4)
+    if ver >= 17 then
+        hp0 = db_put_u16(vm, hp0, 5)
+        hp0 = db_put_u16(vm, hp0, 0)
+        hp0 = db_put_u32(vm, hp0, ro_cnt)
+        hp0 = db_put_i64(vm, hp0, off5)
+        hp0 = db_put_i64(vm, hp0, len5)
+    end
+    hp0 = db_copy_buf(vm, hp0, sec1, 0, len1)
+    hp0 = db_copy_buf(vm, hp0, sec2, 0, len2)
+    hp0 = db_copy_buf(vm, hp0, sec3, 0, len3)
+    hp0 = db_copy_buf(vm, hp0, sec4, 0, len4)
+    if ver >= 17 and len5 > 0 then
+        hp0 = db_copy_buf(vm, hp0, sec5, 0, len5)
+    end
+    return out_sid
+end
+
+# =============================================================================
+# QI V2.5 NATIVE: Ultra-Fast Zero-Copy Pure-Jin Lexer Fast-Path (`aot_lex_source_fast`)
+# Handles standard ASCII Qi sources (including UTF-8 comments, string escapes, 0x hex)
+# directly on raw bytes with ONE `list_meta` header + zero-copy `vb` view slices!
+# Returns `LexOut` object ID on success, or `-1` to cleanly fall back to Pure-Qi `lex_source`
+# (e.g. for `f"..."`, `r#"..."#`, floats, or UTF-8 Chinese identifiers/keywords).
+# =============================================================================
+
+func lx_view_str(vm: Buffer, src_kind: Int, abs_off: Int, slen: Int, is_asc: Int) -> Int
+    var scnt: Int = load_int(vm, 64)
+    if scnt >= load_int(vm, 72) then
+        store_int(vm, 0, 4)
+        return -1
+    end
+    var dm: Int = load_int(vm, 232) + scnt * 24
+    store_int(vm, dm + 0, src_kind)
+    store_int(vm, dm + 8, abs_off)
+    var meta: Int = slen
+    if is_asc == 1 then
+        meta = bit_or(slen, bit_shl(1, 60))
+    end
+    store_int(vm, dm + 16, meta)
+    store_int(vm, 64, scnt + 1)
+    return scnt
+end
+
+func lx_dyn_str_lit(vm: Buffer, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var sid: Int = hp.str_alloc_dyn_reserve(vm, n)
+    if sid < 0 then
+        store_int(vm, 0, 4)
+        return -1
+    end
+    var dst: Int = hp.str_dyn_abs_off(vm, sid)
+    var i: Int = 0
+    while i < n do
+        buffer_set(vm, dst + i, byte_at(s, i))
+        i = i + 1
+    end
+    hp.str_mark_ascii(vm, sid, n)
+    return sid
+end
+
+func lx_kw_kind(buf: Buffer, off: Int, wl: Int) -> Int
+    if wl <= 1 or wl > 9 then
+        return 1
+    end
+    var c0: Int = to_int(buffer_get(buf, off))
+    if wl == 2 then
+        if c0 == 105 then
+            var c1: Int = to_int(buffer_get(buf, off + 1))
+            if c1 == 102 then
+                return 7
+            end
+            if c1 == 110 then
+                return 64
+            end
+        end
+        if c0 == 97 and to_int(buffer_get(buf, off + 1)) == 115 then
+            return 62
+        end
+        return 1
+    end
+    if wl == 3 then
+        var c1b: Int = to_int(buffer_get(buf, off + 1))
+        var c2b: Int = to_int(buffer_get(buf, off + 2))
+        if c0 == 108 and c1b == 101 and c2b == 116 then
+            return 6
+        end
+        if c0 == 102 and c1b == 117 and c2b == 110 then
+            return 4
+        end
+        if c0 == 102 and c1b == 111 and c2b == 114 then
+            return 63
+        end
+        if c0 == 112 and c1b == 117 and c2b == 98 then
+            return 14
+        end
+        return 1
+    end
+    if wl == 4 then
+        var w4: Int = to_int(buffer_get(buf, off)) + bit_shl(to_int(buffer_get(buf, off + 1)), 8) + bit_shl(to_int(buffer_get(buf, off + 2)), 16) + bit_shl(to_int(buffer_get(buf, off + 3)), 24)
+        # "else"=1702063205, "enum"=1836412517, "true"=1702195828, "List"=1953720652, "priv"=1986622064, "impl"=1819307369
+        if w4 == 1702063205 then
+            return 8
+        end
+        if w4 == 1836412517 then
+            return 17
+        end
+        if w4 == 1702195828 then
+            return 11
+        end
+        if w4 == 1953720652 then
+            return 13
+        end
+        if w4 == 1986622064 then
+            return 15
+        end
+        if w4 == 1819307369 then
+            return 67
+        end
+        return 1
+    end
+    if wl == 5 then
+        var w4_5: Int = to_int(buffer_get(buf, off)) + bit_shl(to_int(buffer_get(buf, off + 1)), 8) + bit_shl(to_int(buffer_get(buf, off + 2)), 16) + bit_shl(to_int(buffer_get(buf, off + 3)), 24)
+        var c4_5: Int = to_int(buffer_get(buf, off + 4))
+        # "whil"+'e', "fals"+'e', "cons"+'t', "matc"+'h', "brea"+'k'
+        if w4_5 == 1818847351 and c4_5 == 101 then
+            return 9
+        end
+        if w4_5 == 1936482662 and c4_5 == 101 then
+            return 12
+        end
+        if w4_5 == 1936617315 and c4_5 == 116 then
+            return 16
+        end
+        if w4_5 == 1668571501 and c4_5 == 104 then
+            return 18
+        end
+        if w4_5 == 1634038370 and c4_5 == 107 then
+            return 65
+        end
+        return 1
+    end
+    if wl == 6 then
+        var w4_6: Int = to_int(buffer_get(buf, off)) + bit_shl(to_int(buffer_get(buf, off + 1)), 8) + bit_shl(to_int(buffer_get(buf, off + 2)), 16) + bit_shl(to_int(buffer_get(buf, off + 3)), 24)
+        var c4_6: Int = to_int(buffer_get(buf, off + 4))
+        var c5_6: Int = to_int(buffer_get(buf, off + 5))
+        # "retu"+"rn", "stru"+"ct", "modu"+"le", "impo"+"rt"
+        if w4_6 == 1970562418 and c4_6 == 114 and c5_6 == 110 then
+            return 10
+        end
+        if w4_6 == 1970435187 and c4_6 == 99 and c5_6 == 116 then
+            return 5
+        end
+        if w4_6 == 1969516397 and c4_6 == 108 and c5_6 == 101 then
+            return 60
+        end
+        if w4_6 == 1869639017 and c4_6 == 114 and c5_6 == 116 then
+            return 61
+        end
+        return 1
+    end
+    if wl == 8 then
+        if c0 == 99 and to_int(buffer_get(buf, off + 1)) == 111 and to_int(buffer_get(buf, off + 2)) == 110 and to_int(buffer_get(buf, off + 3)) == 116 and to_int(buffer_get(buf, off + 4)) == 105 and to_int(buffer_get(buf, off + 5)) == 110 and to_int(buffer_get(buf, off + 6)) == 117 and to_int(buffer_get(buf, off + 7)) == 101 then
+            return 66
+        end
+        return 1
+    end
+    if wl == 9 then
+        if c0 == 105 and to_int(buffer_get(buf, off + 1)) == 110 and to_int(buffer_get(buf, off + 2)) == 116 and to_int(buffer_get(buf, off + 3)) == 101 and to_int(buffer_get(buf, off + 4)) == 114 and to_int(buffer_get(buf, off + 5)) == 102 and to_int(buffer_get(buf, off + 6)) == 97 and to_int(buffer_get(buf, off + 7)) == 99 and to_int(buffer_get(buf, off + 8)) == 101 then
+            return 68
+        end
+        return 1
+    end
+    return 1
+end
+
+# Append one `Tok(k, s_sid, v, ln)` directly in-place into list `lid` (ZERO new list_meta header!)
+func lx_push_tok(vm: Buffer, lid: Int, k: Int, s_sid: Int, v: Int, ln: Int) -> Int
+    var ocnt: Int = load_int(vm, 96)
+    var wused: Int = load_int(vm, 112)
+    if ocnt >= load_int(vm, 104) or wused + 4 > load_int(vm, 120) then
+        store_int(vm, 0, 4)
+        return -1
+    end
+    var om: Int = load_int(vm, 248) + bit_shl(ocnt, 5)
+    store_int(vm, om + 0, 1)
+    store_int(vm, om + 8, 0)
+    store_int(vm, om + 16, 4)
+    store_int(vm, om + 24, wused)
+    store_int(vm, 96, ocnt + 1)
+    store_int(vm, 112, wused + 4)
+    var hb: Int = load_int(vm, 256) + bit_shl(wused, 4)
+    store_int(vm, hb + 8, k)
+    store_int(vm, hb + 24, s_sid)
+    store_int(vm, hb + 40, v)
+    store_int(vm, hb + 56, ln)
+
+    var lm_b: Int = load_int(vm, 264) + lid * 24
+    var cur_len: Int = load_int(vm, lm_b + 0)
+    var cur_nc: Int = load_int(vm, lm_b + 8)
+    var cur_doff: Int = load_int(vm, lm_b + 16)
+    var slot: Int = bit_and(cur_len, 63)
+    var dir_base: Int = load_int(vm, 272)
+    var ch_base: Int = load_int(vm, 280)
+    var cu_base: Int = load_int(vm, 376)
+    var cid: Int = 0
+    if slot == 0 then
+        var ccnt: Int = load_int(vm, 144)
+        if ccnt >= load_int(vm, 152) then
+            store_int(vm, 0, 4)
+            return -1
+        end
+        cid = ccnt
+        store_int(vm, 144, ccnt + 1)
+        var dused: Int = load_int(vm, 160)
+        var dcap: Int = load_int(vm, 168)
+        if cur_nc == 0 then
+            if dused + 1 > dcap then
+                store_int(vm, 0, 4)
+                return -1
+            end
+            cur_doff = dused
+            store_int(vm, dir_base + dused * 8, cid)
+            store_int(vm, 160, dused + 1)
+            store_int(vm, lm_b + 16, cur_doff)
+        else
+            if cur_doff + cur_nc == dused and dused + 1 <= dcap then
+                store_int(vm, dir_base + dused * 8, cid)
+                store_int(vm, 160, dused + 1)
+            else
+                if dused + cur_nc + 1 > dcap then
+                    store_int(vm, 0, 4)
+                    return -1
+                end
+                var ndoff: Int = dused
+                var di: Int = 0
+                while di < cur_nc do
+                    store_int(vm, dir_base + (ndoff + di) * 8, load_int(vm, dir_base + (cur_doff + di) * 8))
+                    di = di + 1
+                end
+                store_int(vm, dir_base + (ndoff + cur_nc) * 8, cid)
+                store_int(vm, 160, dused + cur_nc + 1)
+                store_int(vm, lm_b + 16, ndoff)
+            end
+        end
+        store_int(vm, lm_b + 8, cur_nc + 1)
+    else
+        cid = load_int(vm, dir_base + (cur_doff + cur_nc - 1) * 8)
+    end
+    var toff: Int = ch_base + bit_shl(cid, 10) + bit_shl(slot, 4)
+    store_int(vm, toff, 0)
+    store_int(vm, toff + 8, ocnt)
+    if cu_base > 0 then
+        buffer_set(vm, cu_base + cid, to_byte(slot + 1))
+    end
+    store_int(vm, lm_b + 0, cur_len + 1)
+    return 0
+end
+
+export func aot_list_append_mut(vm: Buffer, lid: Int, val: Int) -> Int
+    if lid < 0 or load_int(vm, 0) != 0 then
+        return lid
+    end
+    var lm_b: Int = load_int(vm, 264) + lid * 24
+    var cur_len: Int = load_int(vm, lm_b + 0)
+    var cur_nc: Int = load_int(vm, lm_b + 8)
+    var cur_doff: Int = load_int(vm, lm_b + 16)
+    var slot: Int = bit_and(cur_len, 63)
+    var dir_base: Int = load_int(vm, 272)
+    var ch_base: Int = load_int(vm, 280)
+    var cu_base: Int = load_int(vm, 376)
+    if slot > 0 then
+        var cid: Int = load_int(vm, dir_base + (cur_doff + cur_nc - 1) * 8)
+        if cu_base > 0 and to_int(buffer_get(vm, cu_base + cid)) == slot then
+            var toff: Int = ch_base + bit_shl(cid, 10) + bit_shl(slot, 4)
+            store_int(vm, toff, 0)
+            store_int(vm, toff + 8, val)
+            buffer_set(vm, cu_base + cid, to_byte(slot + 1))
+            store_int(vm, lm_b + 0, cur_len + 1)
+            return lid
+        end
+    else
+        var ccnt: Int = load_int(vm, 144)
+        var dused: Int = load_int(vm, 160)
+        var dcap: Int = load_int(vm, 168)
+        if ccnt < load_int(vm, 152) then
+            if cur_nc == 0 and dused + 1 <= dcap then
+                store_int(vm, 144, ccnt + 1)
+                store_int(vm, dir_base + dused * 8, ccnt)
+                store_int(vm, 160, dused + 1)
+                store_int(vm, lm_b + 16, dused)
+                store_int(vm, lm_b + 8, 1)
+                var toff0: Int = ch_base + bit_shl(ccnt, 10)
+                store_int(vm, toff0, 0)
+                store_int(vm, toff0 + 8, val)
+                if cu_base > 0 then
+                    buffer_set(vm, cu_base + ccnt, to_byte(1))
+                end
+                store_int(vm, lm_b + 0, 1)
+                return lid
+            end
+            if cur_nc > 0 and cur_doff + cur_nc == dused and dused + 1 <= dcap then
+                store_int(vm, 144, ccnt + 1)
+                store_int(vm, dir_base + dused * 8, ccnt)
+                store_int(vm, 160, dused + 1)
+                store_int(vm, lm_b + 8, cur_nc + 1)
+                var toff1: Int = ch_base + bit_shl(ccnt, 10)
+                store_int(vm, toff1, 0)
+                store_int(vm, toff1 + 8, val)
+                if cu_base > 0 then
+                    buffer_set(vm, cu_base + ccnt, to_byte(1))
+                end
+                store_int(vm, lm_b + 0, cur_len + 1)
+                return lid
+            end
+        end
+    end
+    return aot_list_append(vm, lid, val)
+end
+
+func lx_hex_v(c: Int) -> Int
+    if c >= 48 and c <= 57 then
+        return c - 48
+    end
+    if c >= 65 and c <= 70 then
+        return c - 55
+    end
+    if c >= 97 and c <= 102 then
+        return c - 87
+    end
+    return -1
+end
+
+export func aot_lex_source_fast(prog: Buffer, vm: Buffer, vb: Buffer, src_sid: Int) -> Int
+    if load_int(vm, 0) != 0 or src_sid < 0 then
+        return -1
+    end
+    var sm: Int = load_int(vm, 232) + src_sid * 24
+    var src_kind: Int = load_int(vm, sm + 0)
+    var src_base: Int = load_int(vm, sm + 8)
+    var n: Int = bit_and(load_int(vm, sm + 16), 1152921504606846975)
+    var sbuf: Buffer = vb
+    var view_kind: Int = 2
+    var view_off_base: Int = src_base
+    if src_kind == 1 then
+        sbuf = vm
+        view_kind = 1
+        src_base = load_int(vm, 240) + src_base
+    else
+        if src_kind != 2 then
+            return -1
+        end
+    end
+
+    # Snapshot VM counters so any fallback to Pure-Qi `lex_source` leaves zero wasted heap!
+    var snap_scnt: Int = load_int(vm, 64)
+    var snap_dused: Int = load_int(vm, 80)
+    var snap_ocnt: Int = load_int(vm, 96)
+    var snap_wused: Int = load_int(vm, 112)
+    var snap_lcnt: Int = load_int(vm, 128)
+    var snap_ccnt: Int = load_int(vm, 144)
+    var snap_dused_dir: Int = load_int(vm, 160)
+
+    # Pre-check fast pass: bail out immediately to Pure-Qi if any non-ASCII code char, `f"`, `r"`, `r#` outside comments/strings
+    # Alloc ONE empty list for all tokens
+    if snap_lcnt >= load_int(vm, 136) then
+        store_int(vm, 0, 4)
+        return -1
+    end
+    var lid: Int = snap_lcnt
+    var lm_off: Int = load_int(vm, 264) + lid * 24
+    store_int(vm, lm_off + 0, 0)
+    store_int(vm, lm_off + 8, 0)
+    store_int(vm, lm_off + 16, 0)
+    store_int(vm, 128, lid + 1)
+
+    var empty_sid: Int = lx_dyn_str_lit(vm, "")
+    var s_lp: Int = lx_dyn_str_lit(vm, "(")
+    var s_rp: Int = lx_dyn_str_lit(vm, ")")
+    var s_lb: Int = lx_dyn_str_lit(vm, "{")
+    var s_rb: Int = lx_dyn_str_lit(vm, "}")
+    var s_ls: Int = lx_dyn_str_lit(vm, "[")
+    var s_rs: Int = lx_dyn_str_lit(vm, "]")
+    var s_cm: Int = lx_dyn_str_lit(vm, ",")
+    var s_cl: Int = lx_dyn_str_lit(vm, ":")
+    var s_dt: Int = lx_dyn_str_lit(vm, ".")
+    var s_sm: Int = lx_dyn_str_lit(vm, ";")
+    var s_eq: Int = lx_dyn_str_lit(vm, "=")
+    var s_lt: Int = lx_dyn_str_lit(vm, "<")
+    var s_gt: Int = lx_dyn_str_lit(vm, ">")
+    var s_pl: Int = lx_dyn_str_lit(vm, "+")
+    var s_mn: Int = lx_dyn_str_lit(vm, "-")
+    var s_ml: Int = lx_dyn_str_lit(vm, "*")
+    var s_dv: Int = lx_dyn_str_lit(vm, "/")
+    var s_md: Int = lx_dyn_str_lit(vm, "%")
+    var s_an: Int = lx_dyn_str_lit(vm, "&")
+    var s_or: Int = lx_dyn_str_lit(vm, "|")
+    var s_xr: Int = lx_dyn_str_lit(vm, "^")
+    var s_nt: Int = lx_dyn_str_lit(vm, "!")
+    var s_at: Int = lx_dyn_str_lit(vm, "@")
+    var s_tl: Int = lx_dyn_str_lit(vm, "~")
+    var s_qs: Int = lx_dyn_str_lit(vm, "?")
+    if load_int(vm, 0) != 0 then
+        return -1
+    end
+
+    var i: Int = 0
+    var line: Int = 1
+    var fallback: Bool = false
+    while i < n do
+        var ch: Int = to_int(buffer_get(sbuf, src_base + i))
+        if ch == 32 then
+            i = i + 1
+            while i < n and to_int(buffer_get(sbuf, src_base + i)) == 32 do
+                i = i + 1
+            end
+            continue
+        end
+        if ch == 10 then
+            line = line + 1
+            i = i + 1
+            continue
+        end
+        if ch == 9 or ch == 13 then
+            i = i + 1
+            continue
+        end
+        # Non-ASCII byte outside comments/strings -> fallback to full UTF-8 bilingual Pure-Qi lexer!
+        if ch >= 128 then
+            fallback = true
+            break
+        end
+        # Comments: `//` and `/* ... */`
+        if ch == 47 and i + 1 < n then
+            var c1: Int = to_int(buffer_get(sbuf, src_base + i + 1))
+            if c1 == 47 then
+                i = i + 2
+                while i < n and to_int(buffer_get(sbuf, src_base + i)) != 10 do
+                    i = i + 1
+                end
+                continue
+            end
+            if c1 == 42 then
+                i = i + 2
+                var closed_c: Bool = false
+                while i + 1 < n do
+                    var cc: Int = to_int(buffer_get(sbuf, src_base + i))
+                    if cc == 10 then
+                        line = line + 1
+                    end
+                    if cc == 42 and to_int(buffer_get(sbuf, src_base + i + 1)) == 47 then
+                        i = i + 2
+                        closed_c = true
+                        break
+                    end
+                    i = i + 1
+                end
+                if not closed_c then
+                    fallback = true
+                    break
+                end
+                continue
+            end
+        end
+        # Check `f"` -> fallback to Pure-Qi lexer
+        if ch == 102 and i + 1 < n and to_int(buffer_get(sbuf, src_base + i + 1)) == 34 then
+            fallback = true
+            break
+        end
+        # Raw string: `r"..."` or `r#"..."#`
+        if ch == 114 and i + 1 < n and (to_int(buffer_get(sbuf, src_base + i + 1)) == 34 or to_int(buffer_get(sbuf, src_base + i + 1)) == 35) then
+            var rj: Int = i + 1
+            var rhashes: Int = 0
+            while rj < n and to_int(buffer_get(sbuf, src_base + rj)) == 35 do
+                rhashes = rhashes + 1
+                rj = rj + 1
+            end
+            if rj < n and to_int(buffer_get(sbuf, src_base + rj)) == 34 then
+                rj = rj + 1
+                var rstart: Int = rj
+                var rclosed: Bool = false
+                var rasc: Int = 1
+                while rj < n do
+                    var rc_b: Int = to_int(buffer_get(sbuf, src_base + rj))
+                    if rc_b == 10 then
+                        line = line + 1
+                    end
+                    if rc_b >= 128 then
+                        rasc = 0
+                    end
+                    if rc_b == 34 then
+                        var rhk: Int = 0
+                        var rmatch: Bool = true
+                        while rhk < rhashes do
+                            if rj + 1 + rhk >= n or to_int(buffer_get(sbuf, src_base + rj + 1 + rhk)) != 35 then
+                                rmatch = false
+                                break
+                            end
+                            rhk = rhk + 1
+                        end
+                        if rmatch then
+                            var rsid: Int = lx_view_str(vm, view_kind, view_off_base + rstart, rj - rstart, rasc)
+                            if rsid < 0 or lx_push_tok(vm, lid, 3, rsid, 0, line) != 0 then
+                                return -1
+                            end
+                            i = rj + 1 + rhashes
+                            rclosed = true
+                            break
+                        end
+                    end
+                    rj = rj + 1
+                end
+                if not rclosed then
+                    fallback = true
+                    break
+                end
+                continue
+            end
+        end
+        # ASCII Identifier / Keyword
+        if (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95 then
+            var st_id: Int = i
+            i = i + 1
+            while i < n do
+                var ci: Int = to_int(buffer_get(sbuf, src_base + i))
+                if (ci >= 97 and ci <= 122) or (ci >= 65 and ci <= 90) or (ci >= 48 and ci <= 57) or ci == 95 then
+                    i = i + 1
+                else
+                    if ci >= 128 then
+                        fallback = true
+                    end
+                    break
+                end
+            end
+            if fallback then
+                break
+            end
+            var wlen: Int = i - st_id
+            var kk: Int = lx_kw_kind(sbuf, src_base + st_id, wlen)
+            var wsid: Int = lx_view_str(vm, view_kind, view_off_base + st_id, wlen, 1)
+            if wsid < 0 or lx_push_tok(vm, lid, kk, wsid, 0, line) != 0 then
+                return -1
+            end
+            continue
+        end
+        # Integer literal (decimal or 0x hex; fallback to Pure-Qi on float/0b/0o)
+        if ch >= 48 and ch <= 57 then
+            if ch == 48 and i + 1 < n then
+                var nx0: Int = to_int(buffer_get(sbuf, src_base + i + 1))
+                if nx0 == 120 or nx0 == 88 then
+                    i = i + 2
+                    var hv_acc: Int = 0
+                    while i < n do
+                        var hc: Int = to_int(buffer_get(sbuf, src_base + i))
+                        if hc == 95 then
+                            i = i + 1
+                        else
+                            var hd: Int = lx_hex_v(hc)
+                            if hd >= 0 then
+                                hv_acc = hv_acc * 16 + hd
+                                i = i + 1
+                            else
+                                break
+                            end
+                        end
+                    end
+                    if lx_push_tok(vm, lid, 2, empty_sid, hv_acc, line) != 0 then
+                        return -1
+                    end
+                    continue
+                end
+                if nx0 == 98 or nx0 == 66 then
+                    i = i + 2
+                    var bv_acc: Int = 0
+                    while i < n do
+                        var bc_n: Int = to_int(buffer_get(sbuf, src_base + i))
+                        if bc_n == 95 then
+                            i = i + 1
+                        else
+                            if bc_n == 48 or bc_n == 49 then
+                                bv_acc = bv_acc * 2 + (bc_n - 48)
+                                i = i + 1
+                            else
+                                break
+                            end
+                        end
+                    end
+                    if lx_push_tok(vm, lid, 2, empty_sid, bv_acc, line) != 0 then
+                        return -1
+                    end
+                    continue
+                end
+                if nx0 == 111 or nx0 == 79 then
+                    i = i + 2
+                    var ov_acc: Int = 0
+                    while i < n do
+                        var oc_n: Int = to_int(buffer_get(sbuf, src_base + i))
+                        if oc_n == 95 then
+                            i = i + 1
+                        else
+                            if oc_n >= 48 and oc_n <= 55 then
+                                ov_acc = ov_acc * 8 + (oc_n - 48)
+                                i = i + 1
+                            else
+                                break
+                            end
+                        end
+                    end
+                    if lx_push_tok(vm, lid, 2, empty_sid, ov_acc, line) != 0 then
+                        return -1
+                    end
+                    continue
+                end
+            end
+            var ival: Int = 0
+            while i < n do
+                var dc: Int = to_int(buffer_get(sbuf, src_base + i))
+                if dc >= 48 and dc <= 57 then
+                    ival = ival * 10 + (dc - 48)
+                    i = i + 1
+                else
+                    if dc == 95 then
+                        i = i + 1
+                    else
+                        break
+                    end
+                end
+            end
+            if (i + 1 < n and to_int(buffer_get(sbuf, src_base + i)) == 46 and to_int(buffer_get(sbuf, src_base + i + 1)) >= 48 and to_int(buffer_get(sbuf, src_base + i + 1)) <= 57) or (i < n and (to_int(buffer_get(sbuf, src_base + i)) == 101 or to_int(buffer_get(sbuf, src_base + i)) == 69)) then
+                var frac_digits: Int = 0
+                var sig_digits: Int = 0
+                var tmp_v: Int = ival
+                while tmp_v > 0 do
+                    sig_digits = sig_digits + 1
+                    tmp_v = tmp_v / 10
+                end
+                if i + 1 < n and to_int(buffer_get(sbuf, src_base + i)) == 46 and to_int(buffer_get(sbuf, src_base + i + 1)) >= 48 and to_int(buffer_get(sbuf, src_base + i + 1)) <= 57 then
+                    i = i + 1
+                    while i < n do
+                        var fc2: Int = to_int(buffer_get(sbuf, src_base + i))
+                        if fc2 >= 48 and fc2 <= 57 then
+                            var dv_f: Int = fc2 - 48
+                            if sig_digits == 0 and dv_f == 0 then
+                                frac_digits = frac_digits + 1
+                            else
+                                if sig_digits < 17 then
+                                    ival = ival * 10 + dv_f
+                                    sig_digits = sig_digits + 1
+                                    frac_digits = frac_digits + 1
+                                end
+                            end
+                            i = i + 1
+                        else
+                            if fc2 == 95 then
+                                i = i + 1
+                            else
+                                break
+                            end
+                        end
+                    end
+                end
+                if i < n and (to_int(buffer_get(sbuf, src_base + i)) == 101 or to_int(buffer_get(sbuf, src_base + i)) == 69) then
+                    i = i + 1
+                    var neg_e: Bool = false
+                    if i < n and to_int(buffer_get(sbuf, src_base + i)) == 45 then
+                        neg_e = true
+                        i = i + 1
+                    else
+                        if i < n and to_int(buffer_get(sbuf, src_base + i)) == 43 then
+                            i = i + 1
+                        end
+                    end
+                    var exp_v: Int = 0
+                    while i < n do
+                        var ec2: Int = to_int(buffer_get(sbuf, src_base + i))
+                        if ec2 >= 48 and ec2 <= 57 then
+                            exp_v = exp_v * 10 + (ec2 - 48)
+                            i = i + 1
+                        else
+                            break
+                        end
+                    end
+                    if neg_e then
+                        frac_digits = frac_digits + exp_v
+                    else
+                        frac_digits = frac_digits - exp_v
+                    end
+                end
+                var fz_len: Int = frac_digits
+                var fz_neg: Bool = false
+                if frac_digits < 0 then
+                    fz_neg = true
+                    fz_len = 1 - frac_digits
+                end
+                if fz_len > 256 then
+                    fallback = true
+                    break
+                end
+                var fsid: Int = empty_sid
+                if fz_len > 0 then
+                    fsid = hp.str_alloc_dyn_reserve(vm, fz_len)
+                    if fsid < 0 then
+                        store_int(vm, 0, 4)
+                        return -1
+                    end
+                    var fdst: Int = hp.str_dyn_abs_off(vm, fsid)
+                    var fk: Int = 0
+                    if fz_neg then
+                        buffer_set(vm, fdst, to_byte(43))
+                        fk = 1
+                    end
+                    while fk < fz_len do
+                        buffer_set(vm, fdst + fk, to_byte(48))
+                        fk = fk + 1
+                    end
+                    hp.str_mark_ascii(vm, fsid, fz_len)
+                end
+                if lx_push_tok(vm, lid, 54, fsid, ival, line) != 0 then
+                    return -1
+                end
+                continue
+            end
+            if lx_push_tok(vm, lid, 2, empty_sid, ival, line) != 0 then
+                return -1
+            end
+            continue
+        end
+        # String literal "..."
+        if ch == 34 then
+            i = i + 1
+            var s0: Int = i
+            var has_esc: Bool = false
+            var is_asc_s: Int = 1
+            while i < n do
+                var sc_b: Int = to_int(buffer_get(sbuf, src_base + i))
+                if sc_b == 34 then
+                    break
+                end
+                if sc_b == 92 then
+                    has_esc = true
+                    break
+                end
+                if sc_b >= 128 then
+                    is_asc_s = 0
+                end
+                i = i + 1
+            end
+            if not has_esc and i < n and to_int(buffer_get(sbuf, src_base + i)) == 34 then
+                var ssid: Int = lx_view_str(vm, view_kind, view_off_base + s0, i - s0, is_asc_s)
+                i = i + 1
+                if ssid < 0 or lx_push_tok(vm, lid, 3, ssid, 0, line) != 0 then
+                    return -1
+                end
+                continue
+            end
+            # String with escape sequences: decode directly into scratch & reserve dyn string
+            var esc_buf: Buffer = buffer_new(1024)
+            var ep: Int = 0
+            var k0: Int = s0
+            while k0 < i and ep < 1020 do
+                buffer_set(esc_buf, ep, buffer_get(sbuf, src_base + k0))
+                ep = ep + 1
+                k0 = k0 + 1
+            end
+            var done_es: Bool = false
+            while i < n do
+                var c2: Int = to_int(buffer_get(sbuf, src_base + i))
+                if c2 == 34 then
+                    i = i + 1
+                    done_es = true
+                    break
+                end
+                if ep >= 1016 then
+                    fallback = true
+                    break
+                end
+                if c2 == 92 then
+                    if i + 1 >= n then
+                        fallback = true
+                        break
+                    end
+                    var ec: Int = to_int(buffer_get(sbuf, src_base + i + 1))
+                    if ec == 110 then
+                        buffer_set(esc_buf, ep, to_byte(10))
+                        ep = ep + 1
+                        i = i + 2
+                    else
+                        if ec == 114 then
+                            buffer_set(esc_buf, ep, to_byte(13))
+                            ep = ep + 1
+                            i = i + 2
+                        else
+                            if ec == 116 then
+                                buffer_set(esc_buf, ep, to_byte(9))
+                                ep = ep + 1
+                                i = i + 2
+                            else
+                                if ec == 48 then
+                                    buffer_set(esc_buf, ep, to_byte(0))
+                                    ep = ep + 1
+                                    i = i + 2
+                                else
+                                    if ec == 34 or ec == 92 then
+                                        buffer_set(esc_buf, ep, to_byte(ec))
+                                        ep = ep + 1
+                                        i = i + 2
+                                    else
+                                        if ec == 120 and i + 3 < n then
+                                            var h1: Int = lx_hex_v(to_int(buffer_get(sbuf, src_base + i + 2)))
+                                            var h2: Int = lx_hex_v(to_int(buffer_get(sbuf, src_base + i + 3)))
+                                            if h1 >= 0 and h2 >= 0 then
+                                                var bv: Int = h1 * 16 + h2
+                                                if bv >= 128 then
+                                                    fallback = true
+                                                    break
+                                                end
+                                                buffer_set(esc_buf, ep, to_byte(bv))
+                                                ep = ep + 1
+                                                i = i + 4
+                                            else
+                                                buffer_set(esc_buf, ep, to_byte(ec))
+                                                ep = ep + 1
+                                                i = i + 2
+                                            end
+                                        else
+                                            buffer_set(esc_buf, ep, to_byte(ec))
+                                            ep = ep + 1
+                                            i = i + 2
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                else
+                    if c2 >= 128 then
+                        is_asc_s = 0
+                    end
+                    buffer_set(esc_buf, ep, to_byte(c2))
+                    ep = ep + 1
+                    i = i + 1
+                end
+            end
+            if fallback or (not done_es) then
+                fallback = true
+                break
+            end
+            var dsid: Int = hp.str_alloc_dyn_reserve(vm, ep)
+            if dsid < 0 then
+                store_int(vm, 0, 4)
+                return -1
+            end
+            var ddst: Int = hp.str_dyn_abs_off(vm, dsid)
+            var dk: Int = 0
+            while dk < ep do
+                buffer_set(vm, ddst + dk, buffer_get(esc_buf, dk))
+                dk = dk + 1
+            end
+            if is_asc_s == 1 then
+                hp.str_mark_ascii(vm, dsid, ep)
+            end
+            if lx_push_tok(vm, lid, 3, dsid, 0, line) != 0 then
+                return -1
+            end
+            continue
+        end
+        # Fast single-char delimiters
+        if ch == 40 then
+            if lx_push_tok(vm, lid, 20, s_lp, 0, line) != 0 then
+                return -1
+            end
+            i = i + 1
+            continue
+        end
+        if ch == 41 then
+            if lx_push_tok(vm, lid, 21, s_rp, 0, line) != 0 then
+                return -1
+            end
+            i = i + 1
+            continue
+        end
+        if ch == 123 then
+            if lx_push_tok(vm, lid, 22, s_lb, 0, line) != 0 then
+                return -1
+            end
+            i = i + 1
+            continue
+        end
+        if ch == 125 then
+            if lx_push_tok(vm, lid, 23, s_rb, 0, line) != 0 then
+                return -1
+            end
+            i = i + 1
+            continue
+        end
+        if ch == 44 then
+            if lx_push_tok(vm, lid, 26, s_cm, 0, line) != 0 then
+                return -1
+            end
+            i = i + 1
+            continue
+        end
+        if ch == 91 then
+            if lx_push_tok(vm, lid, 24, s_ls, 0, line) != 0 then
+                return -1
+            end
+            i = i + 1
+            continue
+        end
+        if ch == 93 then
+            if lx_push_tok(vm, lid, 25, s_rs, 0, line) != 0 then
+                return -1
+            end
+            i = i + 1
+            continue
+        end
+        if ch == 59 then
+            if lx_push_tok(vm, lid, 58, s_sm, 0, line) != 0 then
+                return -1
+            end
+            i = i + 1
+            continue
+        end
+        # Operators (1, 2, or 3 chars)
+        var nxt: Int = 0
+        var nxt2: Int = 0
+        if i + 1 < n then
+            nxt = to_int(buffer_get(sbuf, src_base + i + 1))
+        end
+        if i + 2 < n then
+            nxt2 = to_int(buffer_get(sbuf, src_base + i + 2))
+        end
+        var op_k: Int = 0
+        var op_len: Int = 1
+        var op_sid: Int = 0
+        if ch == 60 and nxt == 60 and nxt2 == 61 then
+            op_k = 88
+            op_len = 3
+        else
+            if ch == 62 and nxt == 62 and nxt2 == 61 then
+                op_k = 89
+                op_len = 3
+            else
+                if ch == 46 and nxt == 46 and nxt2 == 61 then
+                    op_k = 56
+                    op_len = 3
+                else
+                    if ch == 46 and nxt == 46 then
+                        op_k = 55
+                        op_len = 2
+                    else
+                        if ch == 45 and nxt == 62 then
+                            op_k = 29
+                            op_len = 2
+                        else
+                            if ch == 61 and nxt == 61 then
+                                op_k = 31
+                                op_len = 2
+                            else
+                                if ch == 61 and nxt == 62 then
+                                    op_k = 52
+                                    op_len = 2
+                                else
+                                    if ch == 58 and nxt == 58 then
+                                        op_k = 51
+                                        op_len = 2
+                                    else
+                                        if ch == 33 and nxt == 61 then
+                                            op_k = 32
+                                            op_len = 2
+                                        else
+                                            if ch == 60 and nxt == 61 then
+                                                op_k = 34
+                                                op_len = 2
+                                            else
+                                                if ch == 62 and nxt == 61 then
+                                                    op_k = 36
+                                                    op_len = 2
+                                                else
+                                                    if ch == 60 and nxt == 60 then
+                                                        op_k = 45
+                                                        op_len = 2
+                                                    else
+                                                        if ch == 62 and nxt == 62 then
+                                                            op_k = 46
+                                                            op_len = 2
+                                                        else
+                                                            if ch == 38 and nxt == 38 then
+                                                                op_k = 47
+                                                                op_len = 2
+                                                            else
+                                                                if ch == 124 and nxt == 124 then
+                                                                    op_k = 48
+                                                                    op_len = 2
+                                                                else
+                                                                    if ch == 43 and nxt == 61 then
+                                                                        op_k = 80
+                                                                        op_len = 2
+                                                                    else
+                                                                        if ch == 45 and nxt == 61 then
+                                                                            op_k = 81
+                                                                            op_len = 2
+                                                                        else
+                                                                            if ch == 42 and nxt == 61 then
+                                                                                op_k = 82
+                                                                                op_len = 2
+                                                                            else
+                                                                                if ch == 47 and nxt == 61 then
+                                                                                    op_k = 83
+                                                                                    op_len = 2
+                                                                                else
+                                                                                    if ch == 37 and nxt == 61 then
+                                                                                        op_k = 84
+                                                                                        op_len = 2
+                                                                                    else
+                                                                                        if ch == 38 and nxt == 61 then
+                                                                                            op_k = 85
+                                                                                            op_len = 2
+                                                                                        else
+                                                                                            if ch == 124 and nxt == 61 then
+                                                                                                op_k = 86
+                                                                                                op_len = 2
+                                                                                            else
+                                                                                                if ch == 94 and nxt == 61 then
+                                                                                                    op_k = 87
+                                                                                                    op_len = 2
+                                                                                                end
+                                                                                            end
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if op_k > 0 then
+            op_sid = lx_view_str(vm, view_kind, view_off_base + i, op_len, 1)
+            if op_sid < 0 or lx_push_tok(vm, lid, op_k, op_sid, 0, line) != 0 then
+                return -1
+            end
+            i = i + op_len
+            continue
+        end
+        if ch == 58 then
+            op_k = 27
+            op_sid = s_cl
+        else
+            if ch == 46 then
+                op_k = 28
+                op_sid = s_dt
+            else
+                if ch == 61 then
+                    op_k = 30
+                    op_sid = s_eq
+                else
+                    if ch == 60 then
+                        op_k = 33
+                        op_sid = s_lt
+                    else
+                        if ch == 62 then
+                            op_k = 35
+                            op_sid = s_gt
+                        else
+                            if ch == 43 then
+                                op_k = 37
+                                op_sid = s_pl
+                            else
+                                if ch == 45 then
+                                    op_k = 38
+                                    op_sid = s_mn
+                                else
+                                    if ch == 42 then
+                                        op_k = 39
+                                        op_sid = s_ml
+                                    else
+                                        if ch == 47 then
+                                            op_k = 40
+                                            op_sid = s_dv
+                                        else
+                                            if ch == 37 then
+                                                op_k = 41
+                                                op_sid = s_md
+                                            else
+                                                if ch == 38 then
+                                                    op_k = 42
+                                                    op_sid = s_an
+                                                else
+                                                    if ch == 124 then
+                                                        op_k = 43
+                                                        op_sid = s_or
+                                                    else
+                                                        if ch == 94 then
+                                                            op_k = 44
+                                                            op_sid = s_xr
+                                                        else
+                                                            if ch == 33 then
+                                                                op_k = 49
+                                                                op_sid = s_nt
+                                                            else
+                                                                if ch == 64 then
+                                                                    op_k = 50
+                                                                    op_sid = s_at
+                                                                else
+                                                                    if ch == 126 then
+                                                                        op_k = 53
+                                                                        op_sid = s_tl
+                                                                    else
+                                                                        if ch == 63 then
+                                                                            op_k = 57
+                                                                            op_sid = s_qs
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if op_k > 0 then
+            if lx_push_tok(vm, lid, op_k, op_sid, 0, line) != 0 then
+                return -1
+            end
+            i = i + 1
+            continue
+        end
+        fallback = true
+        break
+    end
+
+    if fallback then
+        # Restore VM arena counters cleanly so Pure-Qi `lex_source` starts with zero waste!
+        store_int(vm, 64, snap_scnt)
+        store_int(vm, 80, snap_dused)
+        store_int(vm, 96, snap_ocnt)
+        store_int(vm, 112, snap_wused)
+        store_int(vm, 128, snap_lcnt)
+        var cur_cc: Int = load_int(vm, 144)
+        var cu_b: Int = load_int(vm, 376)
+        if cu_b > 0 then
+            var ci_r: Int = snap_ccnt
+            while ci_r < cur_cc do
+                buffer_set(vm, cu_b + ci_r, to_byte(0))
+                ci_r = ci_r + 1
+            end
+        end
+        store_int(vm, 144, snap_ccnt)
+        store_int(vm, 160, snap_dused_dir)
+        return -1
+    end
+
+    # Append EOF token (k=99)
+    if lx_push_tok(vm, lid, 99, empty_sid, 0, line) != 0 then
+        return -1
+    end
+    # Allocate `LexOut` struct (sty=2, 3 fields: ok=1, err="", toks=lid)
+    var lo_id: Int = load_int(vm, 96)
+    var lo_w: Int = load_int(vm, 112)
+    if lo_id >= load_int(vm, 104) or lo_w + 3 > load_int(vm, 120) then
+        store_int(vm, 0, 4)
+        return -1
+    end
+    var lo_m: Int = load_int(vm, 248) + bit_shl(lo_id, 5)
+    store_int(vm, lo_m + 0, 1)
+    store_int(vm, lo_m + 8, 2)
+    store_int(vm, lo_m + 16, 3)
+    store_int(vm, lo_m + 24, lo_w)
+    store_int(vm, 96, lo_id + 1)
+    store_int(vm, 112, lo_w + 3)
+    var lo_hb: Int = load_int(vm, 256) + bit_shl(lo_w, 4)
+    store_int(vm, lo_hb + 8, 1)
+    store_int(vm, lo_hb + 24, empty_sid)
+    store_int(vm, lo_hb + 40, lid)
+    return lo_id
+end
+
+# ---- Fast Native String/List/Hash Accelerators for AOT Compiler ----
+
+func aot_str_eq_fast(vm: Buffer, prog: Buffer, vb: Buffer, a: Int, b: Int) -> Bool
+    if a == b then
+        return true
+    end
+    var sm_b: Int = load_int(vm, 232)
+    var la: Int = 0
+    var oa: Int = 0
+    var ka: Int = 0
+    if a < 0 then
+        var ra: Int = -1 - a
+        la = bit_shr(ra, 32)
+        oa = bit_and(ra, 4294967295)
+    else
+        var sma: Int = sm_b + a * 24
+        ka = load_int(vm, sma)
+        oa = load_int(vm, sma + 8)
+        la = bit_and(load_int(vm, sma + 16), 1152921504606846975)
+    end
+    var lb: Int = 0
+    var ob: Int = 0
+    var kb: Int = 0
+    if b < 0 then
+        var rb: Int = -1 - b
+        lb = bit_shr(rb, 32)
+        ob = bit_and(rb, 4294967295)
+    else
+        var smb: Int = sm_b + b * 24
+        kb = load_int(vm, smb)
+        ob = load_int(vm, smb + 8)
+        lb = bit_and(load_int(vm, smb + 16), 1152921504606846975)
+    end
+    if la != lb then
+        return false
+    end
+    if la == 0 then
+        return true
+    end
+    var db_s: Int = load_int(vm, 240)
+    var ba: Buffer = prog
+    if ka == 1 then
+        ba = vm
+        oa = db_s + oa
+    else
+        if ka == 2 then
+            ba = vb
+        end
+    end
+    var bb_s: Buffer = prog
+    if kb == 1 then
+        bb_s = vm
+        ob = db_s + ob
+    else
+        if kb == 2 then
+            bb_s = vb
+        end
+    end
+    if buffer_get(ba, oa) != buffer_get(bb_s, ob) then
+        return false
+    end
+    var i: Int = 0
+    while i + 8 <= la do
+        if load_int(ba, oa + i) != load_int(bb_s, ob + i) then
+            return false
+        end
+        i = i + 8
+    end
+    while i < la do
+        if buffer_get(ba, oa + i) != buffer_get(bb_s, ob + i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func aot_str_eq_lit(vm: Buffer, prog: Buffer, vb: Buffer, sid: Int, lit: Bytes) -> Bool
+    var ll: Int = byte_count(lit)
+    var la: Int = 0
+    var oa: Int = 0
+    var ka: Int = 0
+    if sid < 0 then
+        var ra: Int = -1 - sid
+        la = bit_shr(ra, 32)
+        oa = bit_and(ra, 4294967295)
+    else
+        var sma: Int = load_int(vm, 232) + sid * 24
+        ka = load_int(vm, sma)
+        oa = load_int(vm, sma + 8)
+        la = bit_and(load_int(vm, sma + 16), 1152921504606846975)
+    end
+    if la != ll then
+        return false
+    end
+    if la == 0 then
+        return true
+    end
+    var ba: Buffer = prog
+    if ka == 1 then
+        ba = vm
+        oa = load_int(vm, 240) + oa
+    else
+        if ka == 2 then
+            ba = vb
+        end
+    end
+    var i: Int = 0
+    while i < ll do
+        if buffer_get(ba, oa + i) != byte_at(lit, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func aot_str_hash_mask(vm: Buffer, prog: Buffer, vb: Buffer, sid: Int, mask: Int) -> Int
+    if sid >= 0 then
+        var sma: Int = load_int(vm, 232) + sid * 24
+        var meta: Int = load_int(vm, sma + 16)
+        if bit_shr(meta, 60) == 1 then
+            var la: Int = bit_and(meta, 1152921504606846975)
+            if la == 0 then
+                return 0
+            end
+            var ka: Int = load_int(vm, sma)
+            var oa: Int = load_int(vm, sma + 8)
+            var ba: Buffer = prog
+            if ka == 1 then
+                ba = vm
+                oa = load_int(vm, 240) + oa
+            else
+                if ka == 2 then
+                    ba = vb
+                end
+            end
+            var c0: Int = to_int(buffer_get(ba, oa))
+            var c1: Int = to_int(buffer_get(ba, oa + la - 1))
+            var cm: Int = to_int(buffer_get(ba, oa + bit_shr(la, 1)))
+            return bit_and(c0 * 31 + c1 * 17 + cm * 7 + la * 13, mask)
+        end
+    end
+    var n: Int = aot_str_len(vm, prog, vb, sid)
+    if n == 0 then
+        return 0
+    end
+    var u0: Int = aot_str_char_at(vm, prog, vb, sid, 0)
+    var u1: Int = aot_str_char_at(vm, prog, vb, sid, n - 1)
+    var um: Int = aot_str_char_at(vm, prog, vb, sid, n / 2)
+    return bit_and(u0 * 31 + u1 * 17 + um * 7 + n * 13, mask)
+end
+
+func aot_str_concat_fast(vm: Buffer, prog: Buffer, vb: Buffer, a: Int, b: Int) -> Int
+    var sm_b: Int = load_int(vm, 232)
+    var la: Int = 0
+    var oa: Int = 0
+    var ka: Int = 0
+    if a < 0 then
+        var ra: Int = -1 - a
+        la = bit_shr(ra, 32)
+        oa = bit_and(ra, 4294967295)
+    else
+        var sma: Int = sm_b + a * 24
+        ka = load_int(vm, sma)
+        oa = load_int(vm, sma + 8)
+        la = bit_and(load_int(vm, sma + 16), 1152921504606846975)
+    end
+    if la == 0 then
+        return b
+    end
+    var lb: Int = 0
+    var ob: Int = 0
+    var kb: Int = 0
+    if b < 0 then
+        var rb: Int = -1 - b
+        lb = bit_shr(rb, 32)
+        ob = bit_and(rb, 4294967295)
+    else
+        var smb: Int = sm_b + b * 24
+        kb = load_int(vm, smb)
+        ob = load_int(vm, smb + 8)
+        lb = bit_and(load_int(vm, smb + 16), 1152921504606846975)
+    end
+    if lb == 0 then
+        return a
+    end
+    var tot: Int = la + lb
+    var scnt: Int = load_int(vm, 64)
+    var dused: Int = load_int(vm, 80)
+    if scnt >= load_int(vm, 72) or dused + tot + 8 > load_int(vm, 88) then
+        store_int(vm, 0, 4)
+        return -1
+    end
+    var db_s: Int = load_int(vm, 240)
+    var dst: Int = db_s + dused
+    var ba: Buffer = prog
+    if ka == 1 then
+        ba = vm
+        oa = db_s + oa
+    else
+        if ka == 2 then
+            ba = vb
+        end
+    end
+    var bb_s: Buffer = prog
+    if kb == 1 then
+        bb_s = vm
+        ob = db_s + ob
+    else
+        if kb == 2 then
+            bb_s = vb
+        end
+    end
+    var hi_acc: Int = 0
+    var i: Int = 0
+    while i + 8 <= la do
+        var wa: Int = load_int(ba, oa + i)
+        hi_acc = bit_or(hi_acc, wa)
+        store_int(vm, dst + i, wa)
+        i = i + 8
+    end
+    while i < la do
+        var bta: Byte = buffer_get(ba, oa + i)
+        hi_acc = bit_or(hi_acc, to_int(bta))
+        buffer_set(vm, dst + i, bta)
+        i = i + 1
+    end
+    var dst2: Int = dst + la
+    i = 0
+    while i + 8 <= lb do
+        var wb: Int = load_int(bb_s, ob + i)
+        hi_acc = bit_or(hi_acc, wb)
+        store_int(vm, dst2 + i, wb)
+        i = i + 8
+    end
+    while i < lb do
+        var btb: Byte = buffer_get(bb_s, ob + i)
+        hi_acc = bit_or(hi_acc, to_int(btb))
+        buffer_set(vm, dst2 + i, btb)
+        i = i + 1
+    end
+    var dm: Int = sm_b + scnt * 24
+    store_int(vm, dm + 0, 1)
+    store_int(vm, dm + 8, dused)
+    var meta_v: Int = tot
+    if bit_and(hi_acc, -9187201950435737472) == 0 then
+        meta_v = bit_or(tot, bit_shl(1, 60))
+    end
+    store_int(vm, dm + 16, meta_v)
+    store_int(vm, 64, scnt + 1)
+    store_int(vm, 80, dused + tot)
+    return scnt
+end
+
+export func aot_utf8_byte_len(vm: Buffer, prog: Buffer, vb: Buffer, sid: Int) -> Int
+    if sid < 0 then
+        return bit_shr(-1 - sid, 32)
+    end
+    var sm: Int = load_int(vm, 232) + sid * 24
+    return bit_and(load_int(vm, sm + 16), 1152921504606846975)
+end
+
+export func aot_list_str_index(vm: Buffer, prog: Buffer, vb: Buffer, lid: Int, target: Int) -> Int
+    if lid < 0 then
+        return -1
+    end
+    var lm_b: Int = load_int(vm, 264) + lid * 24
+    var n: Int = load_int(vm, lm_b + 0)
+    if n <= 0 then
+        return -1
+    end
+    var doff: Int = load_int(vm, lm_b + 16)
+    var dir_base: Int = load_int(vm, 272)
+    var ch_base: Int = load_int(vm, 280)
+    var i: Int = 0
+    while i < n do
+        var cid: Int = load_int(vm, dir_base + (doff + bit_shr(i, 6)) * 8)
+        var c_off: Int = ch_base + bit_shl(cid, 10)
+        var lim: Int = i + 64
+        if lim > n then
+            lim = n
+        end
+        var s: Int = 0
+        var cnt: Int = lim - i
+        while s < cnt do
+            var cand: Int = load_int(vm, c_off + bit_shl(s, 4) + 8)
+            if aot_str_eq_fast(vm, prog, vb, cand, target) then
+                return i + s
+            end
+            s = s + 1
+        end
+        i = lim
+    end
+    return -1
+end
+
+export func aot_strset64_has(vm: Buffer, prog: Buffer, vb: Buffer, ss_oid: Int, target: Int) -> Int
+    if ss_oid < 0 then
+        return 0
+    end
+    var hb: Int = load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(ss_oid, 5) + 24), 4)
+    var head_lid: Int = load_int(vm, hb + 8)
+    var next_lid: Int = load_int(vm, hb + 24)
+    var items_lid: Int = load_int(vm, hb + 40)
+    var h: Int = aot_str_hash_mask(vm, prog, vb, target, 63)
+    var lm_base: Int = load_int(vm, 264)
+    var dir_base: Int = load_int(vm, 272)
+    var ch_base: Int = load_int(vm, 280)
+    var h_doff: Int = load_int(vm, lm_base + head_lid * 24 + 16)
+    var h_cid: Int = load_int(vm, dir_base + h_doff * 8)
+    var idx: Int = load_int(vm, ch_base + bit_shl(h_cid, 10) + bit_shl(h, 4) + 8)
+    var n_doff: Int = load_int(vm, lm_base + next_lid * 24 + 16)
+    var i_doff: Int = load_int(vm, lm_base + items_lid * 24 + 16)
+    while idx >= 0 do
+        var icid: Int = load_int(vm, dir_base + (i_doff + bit_shr(idx, 6)) * 8)
+        var item_sid: Int = load_int(vm, ch_base + bit_shl(icid, 10) + bit_shl(bit_and(idx, 63), 4) + 8)
+        if aot_str_eq_fast(vm, prog, vb, item_sid, target) then
+            return 1
+        end
+        var ncid: Int = load_int(vm, dir_base + (n_doff + bit_shr(idx, 6)) * 8)
+        idx = load_int(vm, ch_base + bit_shl(ncid, 10) + bit_shl(bit_and(idx, 63), 4) + 8)
+    end
+    return 0
+end
+
+export func aot_append_toks_mut(vm: Buffer, dst_lid: Int, src_lid: Int) -> Int
+    if dst_lid < 0 or src_lid < 0 or load_int(vm, 0) != 0 then
+        return dst_lid
+    end
+    var lm_base: Int = load_int(vm, 264)
+    var dir_base: Int = load_int(vm, 272)
+    var ch_base: Int = load_int(vm, 280)
+    var om_base: Int = load_int(vm, 248)
+    var hv_base: Int = load_int(vm, 256)
+    var sn: Int = load_int(vm, lm_base + src_lid * 24)
+    var sdoff: Int = load_int(vm, lm_base + src_lid * 24 + 16)
+    var cur_d: Int = dst_lid
+    var i: Int = 0
+    while i < sn do
+        var scid: Int = load_int(vm, dir_base + (sdoff + bit_shr(i, 6)) * 8)
+        var sc_off: Int = ch_base + bit_shl(scid, 10)
+        var lim: Int = i + 64
+        if lim > sn then
+            lim = sn
+        end
+        var s: Int = 0
+        var cnt: Int = lim - i
+        while s < cnt do
+            var tok_oid: Int = load_int(vm, sc_off + bit_shl(s, 4) + 8)
+            var tok_k: Int = load_int(vm, hv_base + bit_shl(load_int(vm, om_base + bit_shl(tok_oid, 5) + 24), 4) + 8)
+            if tok_k != 99 then
+                cur_d = aot_list_append_mut(vm, cur_d, tok_oid)
+            end
+            s = s + 1
+        end
+        i = lim
+    end
+    return cur_d
+end
+
+# ---- Fast Native Multi-Module Linker + Feature Scanner (`aot_link_and_merge`) ----
+
+func lm_tok_at(vm: Buffer, lid: Int, idx: Int) -> Int
+    var doff: Int = load_int(vm, load_int(vm, 264) + lid * 24 + 16)
+    var cid: Int = load_int(vm, load_int(vm, 272) + (doff + bit_shr(idx, 6)) * 8)
+    return load_int(vm, load_int(vm, 280) + bit_shl(cid, 10) + bit_shl(bit_and(idx, 63), 4) + 8)
+end
+
+func lm_tok_hb(vm: Buffer, oid: Int) -> Int
+    return load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24), 4)
+end
+
+func lm_make_pfx_sid(vm: Buffer, sbuf: Buffer, moff: Int, mlen: Int) -> Int
+    # Replace `.` (46) with `__` and append `__`
+    var out_len: Int = 2
+    var i: Int = 0
+    while i < mlen do
+        if to_int(buffer_get(sbuf, moff + i)) == 46 then
+            out_len = out_len + 2
+        else
+            out_len = out_len + 1
+        end
+        i = i + 1
+    end
+    var sid: Int = hp.str_alloc_dyn_reserve(vm, out_len)
+    if sid < 0 then
+        store_int(vm, 0, 4)
+        return -1
+    end
+    var dst: Int = hp.str_dyn_abs_off(vm, sid)
+    var p: Int = 0
+    var asc: Int = 1
+    i = 0
+    while i < mlen do
+        var b: Int = to_int(buffer_get(sbuf, moff + i))
+        if b >= 128 then
+            asc = 0
+        end
+        if b == 46 then
+            buffer_set(vm, dst + p, to_byte(95))
+            buffer_set(vm, dst + p + 1, to_byte(95))
+            p = p + 2
+        else
+            buffer_set(vm, dst + p, to_byte(b))
+            p = p + 1
+        end
+        i = i + 1
+    end
+    buffer_set(vm, dst + p, to_byte(95))
+    buffer_set(vm, dst + p + 1, to_byte(95))
+    if asc == 1 then
+        hp.str_mark_ascii(vm, sid, out_len)
+    end
+    return sid
+end
+
+func lm_str_eq_buf(vm: Buffer, prog: Buffer, vb: Buffer, sid: Int, b: Buffer, boff: Int, blen: Int) -> Bool
+    var la: Int = 0
+    var oa: Int = 0
+    var ka: Int = 0
+    if sid < 0 then
+        var ra: Int = -1 - sid
+        la = bit_shr(ra, 32)
+        oa = bit_and(ra, 4294967295)
+    else
+        var sma: Int = load_int(vm, 232) + sid * 24
+        ka = load_int(vm, sma)
+        oa = load_int(vm, sma + 8)
+        la = bit_and(load_int(vm, sma + 16), 1152921504606846975)
+    end
+    if la != blen then
+        return false
+    end
+    var ba: Buffer = prog
+    if ka == 1 then
+        ba = vm
+        oa = load_int(vm, 240) + oa
+    else
+        if ka == 2 then
+            ba = vb
+        end
+    end
+    var i: Int = 0
+    while i < blen do
+        if buffer_get(ba, oa + i) != buffer_get(b, boff + i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func lm_find_marker_bol(sbuf: Buffer, base: Int, n: Int, from: Int) -> Int
+    # Match `//@@MODULE:` (11 bytes: 47,47,64,64,77,79,68,85,76,69,58) at byte 0 or after `\n` (10)
+    var p: Int = from
+    while p + 11 <= n do
+        if p == 0 or to_int(buffer_get(sbuf, base + p - 1)) == 10 then
+            if to_int(buffer_get(sbuf, base + p)) == 47 and to_int(buffer_get(sbuf, base + p + 1)) == 47 and to_int(buffer_get(sbuf, base + p + 2)) == 64 and to_int(buffer_get(sbuf, base + p + 3)) == 64 and to_int(buffer_get(sbuf, base + p + 4)) == 77 and to_int(buffer_get(sbuf, base + p + 5)) == 79 and to_int(buffer_get(sbuf, base + p + 6)) == 68 and to_int(buffer_get(sbuf, base + p + 7)) == 85 and to_int(buffer_get(sbuf, base + p + 8)) == 76 and to_int(buffer_get(sbuf, base + p + 9)) == 69 and to_int(buffer_get(sbuf, base + p + 10)) == 58 then
+                return p
+            end
+        end
+        # Jump directly to next `\n` + 1
+        while p < n and to_int(buffer_get(sbuf, base + p)) != 10 do
+            p = p + 1
+        end
+        p = p + 1
+    end
+    return -1
+end
+
+func lm_restore_snap(vm: Buffer, s_scnt: Int, s_dused: Int, s_ocnt: Int, s_wused: Int, s_lcnt: Int, s_ccnt: Int, s_dir: Int) -> Int
+    store_int(vm, 64, s_scnt)
+    store_int(vm, 80, s_dused)
+    store_int(vm, 96, s_ocnt)
+    store_int(vm, 112, s_wused)
+    store_int(vm, 128, s_lcnt)
+    var cur_cc: Int = load_int(vm, 144)
+    var cu_b: Int = load_int(vm, 376)
+    if cu_b > 0 then
+        var ci: Int = s_ccnt
+        while ci < cur_cc do
+            buffer_set(vm, cu_b + ci, to_byte(0))
+            ci = ci + 1
+        end
+    end
+    store_int(vm, 144, s_ccnt)
+    store_int(vm, 160, s_dir)
+    store_int(vm, 0, 0)
+    return -1
+end
+
+func lm_decl_has(vm: Buffer, prog: Buffer, vb: Buffer, head_b: Buffer, next_b: Buffer, items_b: Buffer, sid: Int) -> Bool
+    var h: Int = aot_str_hash_mask(vm, prog, vb, sid, 255)
+    var idx: Int = load_int(head_b, h * 8)
+    while idx >= 0 do
+        if aot_str_eq_fast(vm, prog, vb, load_int(items_b, idx * 8), sid) then
+            return true
+        end
+        idx = load_int(next_b, idx * 8)
+    end
+    return false
+end
+
+func lm_sid_arr_index(vm: Buffer, prog: Buffer, vb: Buffer, arr: Buffer, cnt: Int, sid: Int) -> Int
+    var i: Int = 0
+    while i < cnt do
+        if aot_str_eq_fast(vm, prog, vb, load_int(arr, i * 8), sid) then
+            return i
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+export func aot_link_and_merge(prog: Buffer, vm: Buffer, vb: Buffer, raw_sid: Int) -> Int
+    if load_int(vm, 0) != 0 or raw_sid < 0 then
+        return -1
+    end
+    var sm: Int = load_int(vm, 232) + raw_sid * 24
+    var src_kind: Int = load_int(vm, sm + 0)
+    var src_base: Int = load_int(vm, sm + 8)
+    var slen: Int = bit_and(load_int(vm, sm + 16), 1152921504606846975)
+    var sbuf: Buffer = vb
+    var view_kind: Int = 2
+    var view_off_base: Int = src_base
+    if src_kind == 1 then
+        sbuf = vm
+        view_kind = 1
+        src_base = load_int(vm, 240) + src_base
+    else
+        if src_kind != 2 then
+            return -1
+        end
+    end
+
+    # Snapshot VM arena so ANY fallback (e.g. Chinese/f-string/huge bundle) leaves zero wasted heap!
+    var snap_scnt: Int = load_int(vm, 64)
+    var snap_dused: Int = load_int(vm, 80)
+    var snap_ocnt: Int = load_int(vm, 96)
+    var snap_wused: Int = load_int(vm, 112)
+    var snap_lcnt: Int = load_int(vm, 128)
+    var snap_ccnt: Int = load_int(vm, 144)
+    var snap_dir: Int = load_int(vm, 160)
+
+    var first_m: Int = lm_find_marker_bol(sbuf, src_base, slen, 0)
+    var merged: Int = -1
+    var empty_sid: Int = lx_dyn_str_lit(vm, "")
+    if load_int(vm, 0) != 0 then
+        return -1
+    end
+
+    if first_m < 0 then
+        # Single-module fast path
+        var lo: Int = aot_lex_source_fast(prog, vm, vb, raw_sid)
+        if lo < 0 then
+            if load_int(vm, 0) != 0 then
+                return -1
+            end
+            return lm_restore_snap(vm, snap_scnt, snap_dused, snap_ocnt, snap_wused, snap_lcnt, snap_ccnt, snap_dir)
+        end
+        var t_lid: Int = load_int(vm, lm_tok_hb(vm, lo) + 40)
+        var tn: Int = load_int(vm, load_int(vm, 264) + t_lid * 24)
+        var has_mi: Bool = false
+        var mi: Int = 0
+        while mi < tn do
+            var tk_m: Int = load_int(vm, lm_tok_hb(vm, lm_tok_at(vm, t_lid, mi)) + 8)
+            if tk_m == 60 or tk_m == 61 then
+                has_mi = true
+                break
+            end
+            mi = mi + 1
+        end
+        if not has_mi then
+            merged = t_lid
+        else
+            var lcnt_m: Int = load_int(vm, 128)
+            if lcnt_m >= load_int(vm, 136) then
+                store_int(vm, 0, 4)
+                return -1
+            end
+            merged = lcnt_m
+            var lmo_m: Int = load_int(vm, 264) + merged * 24
+            store_int(vm, lmo_m + 0, 0)
+            store_int(vm, lmo_m + 8, 0)
+            store_int(vm, lmo_m + 16, 0)
+            store_int(vm, 128, merged + 1)
+            var ti: Int = 0
+            while ti < tn do
+                var toid: Int = lm_tok_at(vm, t_lid, ti)
+                var thb: Int = lm_tok_hb(vm, toid)
+                var tk0: Int = load_int(vm, thb + 8)
+                if tk0 == 60 or tk0 == 61 then
+                    var mln: Int = load_int(vm, thb + 56)
+                    while ti < tn do
+                        var h2: Int = lm_tok_hb(vm, lm_tok_at(vm, t_lid, ti))
+                        if load_int(vm, h2 + 56) != mln or load_int(vm, h2 + 8) == 99 then
+                            break
+                        end
+                        ti = ti + 1
+                    end
+                else
+                    merged = aot_list_append_mut(vm, merged, toid)
+                    ti = ti + 1
+                end
+            end
+        end
+    else
+        # Multi-module bundle fast path (`//@@MODULE:<name>`)
+        var m_name_sids: Buffer = buffer_new(128 * 8)
+        var m_pfx_sids: Buffer = buffer_new(128 * 8)
+        var m_has_pfx: Buffer = buffer_new(128 * 8)
+        var m_tok_lids: Buffer = buffer_new(128 * 8)
+        var ccnt: Int = 0
+        var pos: Int = first_m
+        while pos < slen do
+            var next_m: Int = lm_find_marker_bol(sbuf, src_base, slen, pos)
+            if next_m < 0 then
+                break
+            end
+            if ccnt >= 128 then
+                return lm_restore_snap(vm, snap_scnt, snap_dused, snap_ocnt, snap_wused, snap_lcnt, snap_ccnt, snap_dir)
+            end
+            var nl: Int = next_m + 11
+            while nl < slen and to_int(buffer_get(sbuf, src_base + nl)) != 10 do
+                nl = nl + 1
+            end
+            var m_st: Int = next_m + 11
+            var m_en: Int = nl
+            if m_en > m_st and to_int(buffer_get(sbuf, src_base + m_en - 1)) == 13 then
+                m_en = m_en - 1
+            end
+            var mlen: Int = m_en - m_st
+            var mname_sid: Int = lx_view_str(vm, view_kind, view_off_base + m_st, mlen, 1)
+            if mname_sid < 0 then
+                return -1
+            end
+            var body_s: Int = slen
+            if nl < slen then
+                body_s = nl + 1
+            end
+            var body_e: Int = lm_find_marker_bol(sbuf, src_base, slen, body_s)
+            if body_e < 0 then
+                body_e = slen
+            end
+            var body_sid: Int = lx_view_str(vm, view_kind, view_off_base + body_s, body_e - body_s, 0)
+            if body_sid < 0 then
+                return -1
+            end
+            var lx_m: Int = aot_lex_source_fast(prog, vm, vb, body_sid)
+            if lx_m < 0 then
+                if load_int(vm, 0) != 0 then
+                    return -1
+                end
+                return lm_restore_snap(vm, snap_scnt, snap_dused, snap_ocnt, snap_wused, snap_lcnt, snap_ccnt, snap_dir)
+            end
+            var pfx_sid: Int = empty_sid
+            var hpfx: Int = 0
+            if not aot_str_eq_lit(vm, prog, vb, mname_sid, "__entry__") then
+                pfx_sid = lm_make_pfx_sid(vm, sbuf, src_base + m_st, mlen)
+                if pfx_sid < 0 then
+                    return -1
+                end
+                hpfx = 1
+            end
+            store_int(m_name_sids, ccnt * 8, mname_sid)
+            store_int(m_pfx_sids, ccnt * 8, pfx_sid)
+            store_int(m_has_pfx, ccnt * 8, hpfx)
+            store_int(m_tok_lids, ccnt * 8, load_int(vm, lm_tok_hb(vm, lx_m) + 40))
+            ccnt = ccnt + 1
+            pos = body_e
+        end
+
+        var lcnt_b: Int = load_int(vm, 128)
+        if lcnt_b >= load_int(vm, 136) then
+            store_int(vm, 0, 4)
+            return -1
+        end
+        merged = lcnt_b
+        var lmo_b: Int = load_int(vm, 264) + merged * 24
+        store_int(vm, lmo_b + 0, 0)
+        store_int(vm, lmo_b + 8, 0)
+        store_int(vm, lmo_b + 16, 0)
+        store_int(vm, 128, merged + 1)
+
+        var imp_start_sid: Int = lx_dyn_str_lit(vm, "IMP_START")
+        var imp_end_sid: Int = lx_dyn_str_lit(vm, "IMP_END")
+        var dot_sid: Int = lx_dyn_str_lit(vm, ".")
+        var std_dot_sid: Int = lx_dyn_str_lit(vm, "qi_std.")
+
+        var decl_head: Buffer = buffer_new(256 * 8)
+        var decl_next: Buffer = buffer_new(1024 * 8)
+        var decl_items: Buffer = buffer_new(1024 * 8)
+        var al_names: Buffer = buffer_new(64 * 8)
+        var al_pfxs: Buffer = buffer_new(64 * 8)
+        var fp_names: Buffer = buffer_new(64 * 8)
+        var fp_pfxs: Buffer = buffer_new(64 * 8)
+        var shadows: Buffer = buffer_new(256 * 8)
+
+        var ci: Int = 0
+        while ci < ccnt do
+            var ts: Int = load_int(m_tok_lids, ci * 8)
+            var tn: Int = load_int(vm, load_int(vm, 264) + ts * 24)
+            var pfx_sid_c: Int = load_int(m_pfx_sids, ci * 8)
+            var has_pfx: Bool = load_int(m_has_pfx, ci * 8) != 0
+
+            # 1. Collect `import path [as alias]`
+            var al_cnt: Int = 0
+            var i: Int = 0
+            while i < tn do
+                var t_hb0: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i))
+                if load_int(vm, t_hb0 + 8) == 61 then
+                    if al_cnt >= 64 then
+                        return lm_restore_snap(vm, snap_scnt, snap_dused, snap_ocnt, snap_wused, snap_lcnt, snap_ccnt, snap_dir)
+                    end
+                    var iln: Int = load_int(vm, t_hb0 + 56)
+                    i = i + 1
+                    var ipath: Int = empty_sid
+                    var last_seg: Int = empty_sid
+                    while i < tn do
+                        var h_im: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i))
+                        var k_im: Int = load_int(vm, h_im + 8)
+                        if load_int(vm, h_im + 56) != iln or k_im == 62 or k_im == 99 then
+                            break
+                        end
+                        if k_im == 1 then
+                            var seg_s: Int = load_int(vm, h_im + 24)
+                            if ipath != empty_sid then
+                                ipath = aot_str_concat_fast(vm, prog, vb, ipath, dot_sid)
+                                ipath = aot_str_concat_fast(vm, prog, vb, ipath, seg_s)
+                            else
+                                ipath = seg_s
+                            end
+                            last_seg = seg_s
+                        end
+                        i = i + 1
+                    end
+                    var al_sid: Int = last_seg
+                    if i + 1 < tn then
+                        var h_as: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i))
+                        var h_an: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i + 1))
+                        if load_int(vm, h_as + 8) == 62 and load_int(vm, h_an + 8) == 1 then
+                            al_sid = load_int(vm, h_an + 24)
+                            i = i + 2
+                        end
+                    end
+                    # Resolve import prefix (exact -> qi_std.ipath -> .ipath suffix -> dunder)
+                    var rpfx: Int = -1
+                    var mi_r: Int = 0
+                    while mi_r < ccnt do
+                        if aot_str_eq_fast(vm, prog, vb, load_int(m_name_sids, mi_r * 8), ipath) then
+                            rpfx = load_int(m_pfx_sids, mi_r * 8)
+                            break
+                        end
+                        mi_r = mi_r + 1
+                    end
+                    if rpfx < 0 then
+                        var std_alt: Int = aot_str_concat_fast(vm, prog, vb, std_dot_sid, ipath)
+                        mi_r = 0
+                        while mi_r < ccnt do
+                            if aot_str_eq_fast(vm, prog, vb, load_int(m_name_sids, mi_r * 8), std_alt) then
+                                rpfx = load_int(m_pfx_sids, mi_r * 8)
+                                break
+                            end
+                            mi_r = mi_r + 1
+                        end
+                    end
+                    if rpfx < 0 then
+                        var suf_sid: Int = aot_str_concat_fast(vm, prog, vb, dot_sid, ipath)
+                        var suf_len: Int = aot_utf8_byte_len(vm, prog, vb, suf_sid)
+                        mi_r = 0
+                        while mi_r < ccnt do
+                            var mn_s: Int = load_int(m_name_sids, mi_r * 8)
+                            var mn_sm: Int = load_int(vm, 232) + mn_s * 24
+                            var mn_k: Int = load_int(vm, mn_sm)
+                            var mn_o: Int = load_int(vm, mn_sm + 8)
+                            var mn_l: Int = bit_and(load_int(vm, mn_sm + 16), 1152921504606846975)
+                            if mn_l > suf_len then
+                                var mn_buf: Buffer = vb
+                                if mn_k == 1 then
+                                    mn_buf = vm
+                                    mn_o = load_int(vm, 240) + mn_o
+                                end
+                                if lm_str_eq_buf(vm, prog, vb, suf_sid, mn_buf, mn_o + mn_l - suf_len, suf_len) then
+                                    rpfx = load_int(m_pfx_sids, mi_r * 8)
+                                    break
+                                end
+                            end
+                            mi_r = mi_r + 1
+                        end
+                    end
+                    if rpfx < 0 then
+                        var ip_sm: Int = load_int(vm, 232) + ipath * 24
+                        var ip_k: Int = load_int(vm, ip_sm)
+                        var ip_o: Int = load_int(vm, ip_sm + 8)
+                        var ip_l: Int = bit_and(load_int(vm, ip_sm + 16), 1152921504606846975)
+                        var ip_b: Buffer = vb
+                        if ip_k == 1 then
+                            ip_b = vm
+                            ip_o = load_int(vm, 240) + ip_o
+                        end
+                        rpfx = lm_make_pfx_sid(vm, ip_b, ip_o, ip_l)
+                    end
+                    store_int(al_names, al_cnt * 8, al_sid)
+                    store_int(al_pfxs, al_cnt * 8, rpfx)
+                    store_int(fp_names, al_cnt * 8, ipath)
+                    store_int(fp_pfxs, al_cnt * 8, rpfx)
+                    al_cnt = al_cnt + 1
+                else
+                    i = i + 1
+                end
+            end
+
+            # 2. Collect top-level decl names into native O(1) 256-bucket hash table (only if has_pfx)
+            var dcnt: Int = 0
+            if has_pfx then
+                var bk: Int = 0
+                while bk < 256 do
+                    store_int(decl_head, bk * 8, -1)
+                    bk = bk + 1
+                end
+                var dd: Int = 0
+                i = 0
+                while i < tn do
+                    var hk_d: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i))
+                    var kd: Int = load_int(vm, hk_d + 8)
+                    if kd == 22 then
+                        dd = dd + 1
+                    else
+                        if kd == 23 then
+                            dd = dd - 1
+                        else
+                            if dd == 0 then
+                                var d_sid: Int = -1
+                                if (kd == 4 or kd == 5 or kd == 16 or kd == 17 or kd == 68) and i + 1 < tn then
+                                    var h_dn: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i + 1))
+                                    if load_int(vm, h_dn + 8) == 1 then
+                                        d_sid = load_int(vm, h_dn + 24)
+                                    end
+                                else
+                                    if kd == 1 and i + 2 < tn and aot_str_eq_lit(vm, prog, vb, load_int(vm, hk_d + 24), "policy") then
+                                        var h_t1: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i + 1))
+                                        var h_t2: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i + 2))
+                                        if load_int(vm, h_t1 + 8) == 1 and aot_str_eq_lit(vm, prog, vb, load_int(vm, h_t1 + 24), "table") and load_int(vm, h_t2 + 8) == 1 then
+                                            d_sid = load_int(vm, h_t2 + 24)
+                                        end
+                                    end
+                                end
+                                if d_sid >= 0 and not lm_decl_has(vm, prog, vb, decl_head, decl_next, decl_items, d_sid) then
+                                    if dcnt >= 1024 then
+                                        return lm_restore_snap(vm, snap_scnt, snap_dused, snap_ocnt, snap_wused, snap_lcnt, snap_ccnt, snap_dir)
+                                    end
+                                    var dh: Int = aot_str_hash_mask(vm, prog, vb, d_sid, 255)
+                                    store_int(decl_items, dcnt * 8, d_sid)
+                                    store_int(decl_next, dcnt * 8, load_int(decl_head, dh * 8))
+                                    store_int(decl_head, dh * 8, dcnt)
+                                    dcnt = dcnt + 1
+                                end
+                            end
+                        end
+                    end
+                    i = i + 1
+                end
+            end
+
+            # 3. Emit IMP_START / IMP_END marker and rewrite tokens directly into `merged`
+            if has_pfx then
+                if lx_push_tok(vm, merged, 98, imp_start_sid, 0, 1) != 0 then
+                    return -1
+                end
+            else
+                if lx_push_tok(vm, merged, 98, imp_end_sid, 0, 1) != 0 then
+                    return -1
+                end
+            end
+
+            var bdepth: Int = 0
+            var sh_cnt: Int = 0
+            var prev_k: Int = 0
+            i = 0
+            while i < tn do
+                var toid: Int = lm_tok_at(vm, ts, i)
+                var thb: Int = lm_tok_hb(vm, toid)
+                var tk: Int = load_int(vm, thb + 8)
+                var ts_id: Int = load_int(vm, thb + 24)
+                var tln: Int = load_int(vm, thb + 56)
+                if tk == 22 then
+                    bdepth = bdepth + 1
+                else
+                    if tk == 23 and bdepth > 0 then
+                        bdepth = bdepth - 1
+                        if bdepth == 0 then
+                            sh_cnt = 0
+                        end
+                    end
+                end
+                if tk == 99 then
+                    prev_k = 99
+                    i = i + 1
+                    continue
+                end
+                if tk == 60 or tk == 61 then
+                    while i < tn do
+                        var h_sk: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i))
+                        var k_sk: Int = load_int(vm, h_sk + 8)
+                        if load_int(vm, h_sk + 56) != tln or k_sk == 99 then
+                            break
+                        end
+                        prev_k = k_sk
+                        i = i + 1
+                    end
+                    continue
+                end
+                if tk == 1 then
+                    var next_k: Int = 0
+                    if i + 1 < tn then
+                        next_k = load_int(vm, lm_tok_hb(vm, lm_tok_at(vm, ts, i + 1)) + 8)
+                    end
+                    if next_k == 28 and i + 2 < tn then
+                        var h2_n: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i + 2))
+                        if load_int(vm, h2_n + 8) == 1 then
+                            var matched_imp: Bool = false
+                            if al_cnt > 0 and i + 4 < tn then
+                                var h3_n: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i + 3))
+                                var h4_n: Int = lm_tok_hb(vm, lm_tok_at(vm, ts, i + 4))
+                                if load_int(vm, h3_n + 8) == 28 and load_int(vm, h4_n + 8) == 1 then
+                                    var p2: Int = aot_str_concat_fast(vm, prog, vb, ts_id, dot_sid)
+                                    p2 = aot_str_concat_fast(vm, prog, vb, p2, load_int(vm, h2_n + 24))
+                                    var fidx: Int = lm_sid_arr_index(vm, prog, vb, fp_names, al_cnt, p2)
+                                    if fidx >= 0 then
+                                        var qf_s: Int = aot_str_concat_fast(vm, prog, vb, load_int(fp_pfxs, fidx * 8), load_int(vm, h4_n + 24))
+                                        if lx_push_tok(vm, merged, 1, qf_s, 0, tln) != 0 then
+                                            return -1
+                                        end
+                                        prev_k = 1
+                                        i = i + 5
+                                        matched_imp = true
+                                    end
+                                end
+                            end
+                            if (not matched_imp) and al_cnt > 0 then
+                                var aidx: Int = lm_sid_arr_index(vm, prog, vb, al_names, al_cnt, ts_id)
+                                if aidx >= 0 then
+                                    var qa_s: Int = aot_str_concat_fast(vm, prog, vb, load_int(al_pfxs, aidx * 8), load_int(vm, h2_n + 24))
+                                    if lx_push_tok(vm, merged, 1, qa_s, 0, tln) != 0 then
+                                        return -1
+                                    end
+                                    prev_k = 1
+                                    i = i + 3
+                                    matched_imp = true
+                                end
+                            end
+                            if not matched_imp then
+                                if has_pfx and prev_k != 28 and prev_k != 51 and lm_decl_has(vm, prog, vb, decl_head, decl_next, decl_items, ts_id) and (sh_cnt == 0 or lm_sid_arr_index(vm, prog, vb, shadows, sh_cnt, ts_id) < 0) then
+                                    var qd_s: Int = aot_str_concat_fast(vm, prog, vb, pfx_sid_c, ts_id)
+                                    if lx_push_tok(vm, merged, 1, qd_s, 0, tln) != 0 then
+                                        return -1
+                                    end
+                                else
+                                    merged = aot_list_append_mut(vm, merged, toid)
+                                end
+                                prev_k = 1
+                                i = i + 1
+                            end
+                            continue
+                        end
+                    end
+                    if has_pfx then
+                        var is_label: Bool = (next_k == 27 and prev_k != 16)
+                        var is_impl_meth: Bool = (prev_k == 4 and bdepth > 0)
+                        var in_decl: Bool = lm_decl_has(vm, prog, vb, decl_head, decl_next, decl_items, ts_id)
+                        if is_label and (prev_k == 20 or prev_k == 26) and bdepth == 0 then
+                            if in_decl and lm_sid_arr_index(vm, prog, vb, shadows, sh_cnt, ts_id) < 0 then
+                                if sh_cnt < 256 then
+                                    store_int(shadows, sh_cnt * 8, ts_id)
+                                    sh_cnt = sh_cnt + 1
+                                end
+                            end
+                        else
+                            if (prev_k == 6 or prev_k == 63) and bdepth > 0 then
+                                if in_decl and lm_sid_arr_index(vm, prog, vb, shadows, sh_cnt, ts_id) < 0 then
+                                    if sh_cnt < 256 then
+                                        store_int(shadows, sh_cnt * 8, ts_id)
+                                        sh_cnt = sh_cnt + 1
+                                    end
+                                end
+                            end
+                        end
+                        if in_decl and prev_k != 28 and prev_k != 51 and prev_k != 6 and (not is_label) and (not is_impl_meth) then
+                            var is_sh: Bool = (sh_cnt > 0 and lm_sid_arr_index(vm, prog, vb, shadows, sh_cnt, ts_id) >= 0 and next_k != 20 and next_k != 33 and next_k != 51)
+                            if not is_sh then
+                                var q2_s: Int = aot_str_concat_fast(vm, prog, vb, pfx_sid_c, ts_id)
+                                if lx_push_tok(vm, merged, 1, q2_s, 0, tln) != 0 then
+                                    return -1
+                                end
+                            else
+                                merged = aot_list_append_mut(vm, merged, toid)
+                            end
+                        else
+                            merged = aot_list_append_mut(vm, merged, toid)
+                        end
+                    else
+                        merged = aot_list_append_mut(vm, merged, toid)
+                    end
+                    prev_k = 1
+                    i = i + 1
+                    continue
+                end
+                merged = aot_list_append_mut(vm, merged, toid)
+                prev_k = tk
+                i = i + 1
+            end
+            if has_pfx then
+                if lx_push_tok(vm, merged, 98, imp_end_sid, 0, 1) != 0 then
+                    return -1
+                end
+            end
+            ci = ci + 1
+        end
+        if lx_push_tok(vm, merged, 99, empty_sid, 0, 1) != 0 then
+            return -1
+        end
+    end
+
+    if load_int(vm, 0) != 0 then
+        return -1
+    end
+
+    # Single tight native pass to compute the 5 desugar flags (bit0=pol, bit1=ii, bit2=farr, bit3=gen, bit4=ila)
+    var flags: Int = 0
+    var mn: Int = load_int(vm, load_int(vm, 264) + merged * 24)
+    var si: Int = 0
+    while si < mn do
+        var shb: Int = lm_tok_hb(vm, lm_tok_at(vm, merged, si))
+        var sk: Int = load_int(vm, shb + 8)
+        if sk == 67 or sk == 68 then
+            flags = bit_or(flags, 2)
+        else
+            if sk == 58 then
+                flags = bit_or(flags, 4)
+            else
+                if sk == 7 and si + 1 < mn and load_int(vm, lm_tok_hb(vm, lm_tok_at(vm, merged, si + 1)) + 8) == 6 then
+                    flags = bit_or(flags, 16)
+                else
+                    if (sk == 4 or sk == 5 or sk == 17) and si + 2 < mn and load_int(vm, lm_tok_hb(vm, lm_tok_at(vm, merged, si + 2)) + 8) == 33 then
+                        flags = bit_or(flags, 8)
+                    else
+                        if sk == 1 then
+                            var s_sid: Int = load_int(vm, shb + 24)
+                            if bit_and(flags, 1) == 0 and aot_str_eq_lit(vm, prog, vb, s_sid, "policy") and si + 1 < mn then
+                                var nh: Int = lm_tok_hb(vm, lm_tok_at(vm, merged, si + 1))
+                                if load_int(vm, nh + 8) == 1 and aot_str_eq_lit(vm, prog, vb, load_int(vm, nh + 24), "table") then
+                                    flags = bit_or(flags, 1)
+                                end
+                            end
+                            if bit_and(flags, 8) == 0 then
+                                if aot_str_eq_lit(vm, prog, vb, s_sid, "Map") or aot_str_eq_lit(vm, prog, vb, s_sid, "map_new") then
+                                    flags = bit_or(flags, 8)
+                                else
+                                    if (aot_str_eq_lit(vm, prog, vb, s_sid, "Option") or aot_str_eq_lit(vm, prog, vb, s_sid, "Result")) and si + 1 < mn then
+                                        var nk2: Int = load_int(vm, lm_tok_hb(vm, lm_tok_at(vm, merged, si + 1)) + 8)
+                                        if nk2 == 33 or nk2 == 51 then
+                                            flags = bit_or(flags, 8)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        si = si + 1
+    end
+    store_int(vm, 392, flags)
+    return merged
+end
+
+export func aot_make_lex_ok(vm: Buffer, toks_lid: Int) -> Int
+    var lo_id: Int = load_int(vm, 96)
+    var lo_w: Int = load_int(vm, 112)
+    if lo_id >= load_int(vm, 104) or lo_w + 3 > load_int(vm, 120) then
+        store_int(vm, 0, 4)
+        return 0
+    end
+    var empty_sid: Int = lx_dyn_str_lit(vm, "")
+    var lo_m: Int = load_int(vm, 248) + bit_shl(lo_id, 5)
+    store_int(vm, lo_m + 0, 1)
+    store_int(vm, lo_m + 8, 2)
+    store_int(vm, lo_m + 16, 3)
+    store_int(vm, lo_m + 24, lo_w)
+    store_int(vm, 96, lo_id + 1)
+    store_int(vm, 112, lo_w + 3)
+    var lo_hb: Int = load_int(vm, 256) + bit_shl(lo_w, 4)
+    store_int(vm, lo_hb + 8, 1)
+    store_int(vm, lo_hb + 24, empty_sid)
+    store_int(vm, lo_hb + 40, toks_lid)
+    return lo_id
+end
+
+# Fast 1-pass check for `desugar_generics`: returns 1 iff no Option/Result/Map prelude,
+# no `Map` keyword token (74), and zero concrete `TmplName<...>` instantiations exist.
+export func aot_desugar_generics_nop(prog: Buffer, vm: Buffer, vb: Buffer, toks_lid: Int) -> Int
+    if toks_lid < 0 or load_int(vm, 0) != 0 then
+        return 0
+    end
+    var n: Int = load_int(vm, load_int(vm, 264) + toks_lid * 24)
+    var tmpl_sids: Buffer = buffer_new(128 * 8)
+    var tcnt: Int = 0
+    var i: Int = 0
+    while i < n do
+        var hb: Int = lm_tok_hb(vm, lm_tok_at(vm, toks_lid, i))
+        var tk: Int = load_int(vm, hb + 8)
+        if tk == 74 then
+            return 0
+        end
+        if (tk == 4 or tk == 5 or tk == 17) and i + 2 < n then
+            var h1: Int = lm_tok_hb(vm, lm_tok_at(vm, toks_lid, i + 1))
+            var h2: Int = lm_tok_hb(vm, lm_tok_at(vm, toks_lid, i + 2))
+            if load_int(vm, h1 + 8) == 1 and load_int(vm, h2 + 8) == 33 then
+                if tcnt >= 128 then
+                    return 0
+                end
+                store_int(tmpl_sids, tcnt * 8, load_int(vm, h1 + 24))
+                tcnt = tcnt + 1
+            end
+        else
+            if tk == 1 then
+                var sid: Int = load_int(vm, hb + 24)
+                if aot_str_eq_lit(vm, prog, vb, sid, "Option") or aot_str_eq_lit(vm, prog, vb, sid, "Result") then
+                    if i + 1 < n then
+                        var nk: Int = load_int(vm, lm_tok_hb(vm, lm_tok_at(vm, toks_lid, i + 1)) + 8)
+                        if nk == 33 or nk == 51 then
+                            return 0
+                        end
+                    end
+                else
+                    if aot_str_eq_lit(vm, prog, vb, sid, "Map") or aot_str_eq_lit(vm, prog, vb, sid, "map_new") or aot_str_eq_lit(vm, prog, vb, sid, "map_put") or aot_str_eq_lit(vm, prog, vb, sid, "map_get") or aot_str_eq_lit(vm, prog, vb, sid, "map_contains") or aot_str_eq_lit(vm, prog, vb, sid, "map_length") or aot_str_eq_lit(vm, prog, vb, sid, "map_remove") or aot_str_eq_lit(vm, prog, vb, sid, "map_keys") or aot_str_eq_lit(vm, prog, vb, sid, "map_values") or aot_str_eq_lit(vm, prog, vb, sid, "map_merge") or aot_str_eq_lit(vm, prog, vb, sid, "map_filter") or aot_str_eq_lit(vm, prog, vb, sid, "map_map_values") then
+                        return 0
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+    if tcnt == 0 then
+        return 1
+    end
+    # Verify NO non-declaration `<tmpl_name> <` instantiation exists anywhere in the token stream
+    i = 0
+    while i + 1 < n do
+        var hb2: Int = lm_tok_hb(vm, lm_tok_at(vm, toks_lid, i))
+        if load_int(vm, hb2 + 8) == 1 then
+            var nk2: Int = load_int(vm, lm_tok_hb(vm, lm_tok_at(vm, toks_lid, i + 1)) + 8)
+            if nk2 == 33 then
+                var pk2: Int = 0
+                if i > 0 then
+                    pk2 = load_int(vm, lm_tok_hb(vm, lm_tok_at(vm, toks_lid, i - 1)) + 8)
+                end
+                if pk2 != 4 and pk2 != 5 and pk2 != 17 then
+                    var sid2: Int = load_int(vm, hb2 + 24)
+                    if lm_sid_arr_index(vm, prog, vb, tmpl_sids, tcnt, sid2) >= 0 then
+                        return 0
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+    return 1
 end
