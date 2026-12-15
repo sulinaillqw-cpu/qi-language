@@ -26,6 +26,12 @@ extern "C.borrow" func k32_create_file_w(lib: Int, path_w: CPtr, access: CUInt32
 extern "C.borrow" func k32_file_size(lib: Int, h: CInt64, out_sz: CMutPtr) -> CInt32 "GetFileSizeEx"
 extern "C.borrow" func k32_read_file(lib: Int, h: CInt64, buf: CMutPtr, n: CUInt32, out_n: CMutPtr, ov: CInt64) -> CInt32 "ReadFile"
 extern "C.borrow" func k32_close_h(lib: Int, h: CInt64) -> CInt32 "CloseHandle"
+extern "C.borrow" func k32_tls_alloc(lib: Int) -> CUInt32 "TlsAlloc"
+extern "C.borrow" func k32_tls_get(lib: Int, idx: CUInt32) -> CInt64 "TlsGetValue"
+extern "C.borrow" func k32_tls_set(lib: Int, idx: CUInt32, val: CInt64) -> CInt32 "TlsSetValue"
+extern "C.borrow" func k32_get_tid(lib: Int) -> CUInt32 "GetCurrentThreadId"
+extern "C.borrow" func k32_open_thread(lib: Int, access: CUInt32, inherit: CInt32, tid: CUInt32) -> CInt64 "OpenThread"
+extern "C.borrow" func k32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
 
 # ---- Persistent OS State Layout (262,144 B = 64 pages in raw_global(8)) ----
 # [0..63]     OS Lock (Win64 SRWLOCK at [0], Linux pthread_mutex_t at [0..47])
@@ -138,6 +144,32 @@ func ensure_state() -> Int
     store_int(st, 224, 0)
     store_int(st, 232, 0)
     store_int(st, 240, 0)
+    store_int(st, 248, 0)
+    var tidx_saved: Int = -1
+    var fn_tls_get: Int = 0
+    if llib != 0 and host_target() == 1 then
+        var tidx: Int = k32_tls_alloc(llib)
+        if tidx >= 0 and tidx < 4294967295 then
+            store_int(st, 248, tidx + 1)
+            tidx_saved = tidx
+            fn_tls_get = c_symbol(llib, "TlsGetValue")
+        end
+    end
+    # Allocate 256-slot cache-line-aligned per-thread TLS table (256 x 64B = 16 KiB)
+    # + trailing 128B metadata ([16384]=fn_tls_get, [16392..16415]=immutable [8, 8, tidx] c_call args)!
+    var raw_tlst: Int = fm.os_alloc_pages(256 * 64 + 256)
+    if raw_tlst != 0 then
+        var thdr: Buffer = buffer_new(16)
+        store_int(thdr, 0, 256 * 64 + 128)
+        store_int(thdr, 8, 256 * 64 + 128)
+        var _ct: Int = fm.os_copy_buf_to_raw(raw_tlst, thdr, 0, 16)
+        var tv: Buffer = raw_buffer_view(raw_tlst)
+        store_int(tv, 16384, fn_tls_get)
+        store_int(tv, 16392, 8)
+        store_int(tv, 16400, 8)
+        store_int(tv, 16408, tidx_saved)
+        store_int(st, 192, raw_tlst)
+    end
     var stub_rx: Int = jit.jit_alloc_store_stubs()
     if stub_rx != 0 then
         store_int(st, 208, stub_rx)
@@ -147,87 +179,156 @@ func ensure_state() -> Int
     return raw
 end
 
-# ---- Lock-Free 64-Slot Per-Thread Hot Pools (0 B Memset, 0 Kernel VAD Locks!) ----
-# Uses the unique 128 MiB Jin DLL TLS Arena address of the calling thread (`c_buffer_address(probe) >> 20`)
-# to map each concurrent OS thread to an exclusive cache-line-aligned slot [0..63] with 0 locks on hot calls!
+# ---- Lock-Free 256-Slot Per-Thread Hot Pools (Win32 TlsGetValue O(1), ZERO alloc on hot path!) ----
+# Fixes P0 32T collapse & +348 MiB leak:
+#   - Uses real Win32 `TlsGetValue` (0 heap alloc, 0 hash scan, 0 1-MiB address drift!)
+#   - Supports 256 simultaneous active OS threads + automatic reclamation of exited threads' slots!
+#   - Per-slot layout (64B cache-line aligned inside `st[192]`):
+#     [ 0] owner_tid   [ 8] vm_bin_raw   [16] bin_out_raw   [24] qibuf_cur   [32] bin_req_raw   [40] jit_tls_raw
+
+func get_tls_tbl(st: Buffer) -> Buffer
+    var p: Int = load_int(st, 192)
+    if p != 0 then
+        return raw_buffer_view(p)
+    end
+    return st
+end
 
 func get_tls_slot(sa: Int, st: Buffer) -> Int
+    var tbl_p: Int = load_int(st, 192)
+    if tbl_p == 0 then
+        return -1
+    end
+    var tls_p1: Int = load_int(st, 248)
+    if host_target() == 1 and tls_p1 > 0 then
+        var tbl: Buffer = raw_buffer_view(tbl_p)
+        var fn_tg: Int = load_int(tbl, 16384)
+        var slot_p1: Int = 0
+        if fn_tg != 0 then
+            # Zero-alloc, zero-GetProcAddress direct call to cached kernel32!TlsGetValue(tidx)!
+            slot_p1 = c_call(fn_tg, "qq", raw_buffer_view(tbl_p + 16 + 16392))
+        else
+            slot_p1 = k32_tls_get(load_int(st, 72), tls_p1 - 1)
+        end
+        if slot_p1 > 0 and slot_p1 <= 256 then
+            return slot_p1 - 1
+        end
+        # Cold registration: runs ONCE per OS thread lifetime!
+        var k32: Int = load_int(st, 72)
+        var cur_tid: Int = k32_get_tid(k32)
+        if cur_tid == 0 then
+            cur_tid = 1
+        end
+        state_lock(sa)
+        var chosen: Int = -1
+        # Pass 1: look for unused slot (owner_tid == 0)
+        var i: Int = 0
+        while i < 256 do
+            if load_int(tbl, i * 64) == 0 then
+                chosen = i
+                break
+            end
+            i = i + 1
+        end
+        # Pass 2: if all 256 slots were ever used, reclaim any exited OS thread's slot (0 handle leak!)
+        if chosen < 0 then
+            i = 0
+            while i < 256 do
+                var old_tid: Int = load_int(tbl, i * 64)
+                if old_tid != 0 and old_tid != cur_tid then
+                    var h_th: Int = k32_open_thread(k32, 1048576, 0, old_tid)
+                    if h_th == 0 then
+                        chosen = i
+                        break
+                    else
+                        var wr_t: Int = k32_wait_single(k32, h_th, 0)
+                        var _cl_t: Int = k32_close_h(k32, h_th)
+                        if wr_t == 0 then
+                            chosen = i
+                            break
+                        end
+                    end
+                end
+                i = i + 1
+            end
+        end
+        if chosen >= 0 then
+            store_int(tbl, chosen * 64, cur_tid)
+            var _ts: Int = k32_tls_set(k32, tls_p1 - 1, chosen + 1)
+        end
+        state_unlock(sa)
+        return chosen
+    end
+    # Non-Windows fallback (Linux): hash thread-local arena tag across 256 slots
     var probe: Buffer = buffer_new(8)
-    var tag: Int = bit_shr(c_buffer_address(probe), 20)
-    var base_off: Int = OFF_TLS_POOLS()
-    var h: Int = bit_and(bit_shr(tag * 2654435761, 26), 63)
-    var i: Int = 0
-    while i < 64 do
-        var idx: Int = bit_and(h + i, 63)
-        var t_cur: Int = load_int(st, base_off + idx * 64)
+    var tag: Int = bit_shr(c_buffer_address(probe), 24)
+    if tag == 0 then
+        tag = 1
+    end
+    var tbl2: Buffer = raw_buffer_view(tbl_p)
+    var h: Int = bit_and(bit_shr(tag * 2654435761, 24), 255)
+    var i2: Int = 0
+    while i2 < 256 do
+        var idx: Int = bit_and(h + i2, 255)
+        var t_cur: Int = load_int(tbl2, idx * 64)
         if t_cur == tag then
             return idx
         end
         if t_cur == 0 then
             break
         end
-        i = i + 1
+        i2 = i2 + 1
     end
-    # Cold registration (runs ONCE per OS thread lifetime!)
     state_lock(sa)
-    i = 0
-    var chosen: Int = -1
-    while i < 64 do
-        var idx2: Int = bit_and(h + i, 63)
-        var t2: Int = load_int(st, base_off + idx2 * 64)
+    i2 = 0
+    var chosen2: Int = -1
+    while i2 < 256 do
+        var idx2: Int = bit_and(h + i2, 255)
+        var t2: Int = load_int(tbl2, idx2 * 64)
         if t2 == tag then
-            chosen = idx2
+            chosen2 = idx2
             break
         end
         if t2 == 0 then
-            store_int(st, base_off + idx2 * 64, tag)
-            chosen = idx2
+            store_int(tbl2, idx2 * 64, tag)
+            chosen2 = idx2
             break
         end
-        i = i + 1
+        i2 = i2 + 1
     end
     state_unlock(sa)
-    return chosen
+    return chosen2
 end
 
 func get_jit_tls_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
-    if slot < 0 then
+    if slot < 0 or slot >= 256 then
         return buffer_new(86272)
     end
-    var slab: Int = load_int(st, 192)
-    if slab == 0 then
-        state_lock(sa)
-        slab = load_int(st, 192)
-        if slab == 0 then
-            # 64 slots x 90,112 B (16B Buffer header + 86,272 B JIT header+scratch, 4096-aligned)
-            var raw_s: Int = fm.os_alloc_pages(64 * 90112)
-            if raw_s != 0 then
-                var shdr: Buffer = buffer_new(16)
-                store_int(shdr, 0, 86272)
-                store_int(shdr, 8, 86272)
-                var si: Int = 0
-                while si < 64 do
-                    var _ch: Int = fm.os_copy_buf_to_raw(raw_s + si * 90112, shdr, 0, 16)
-                    si = si + 1
-                end
-                store_int(st, 192, raw_s)
-                slab = raw_s
-            end
+    var tbl: Buffer = get_tls_tbl(st)
+    var soff: Int = slot * 64
+    var jp: Int = load_int(tbl, soff + 40)
+    if jp == 0 then
+        var raw_j: Int = fm.os_alloc_pages(90112)
+        if raw_j == 0 then
+            return buffer_new(86272)
         end
-        state_unlock(sa)
+        var jhdr: Buffer = buffer_new(16)
+        store_int(jhdr, 0, 86272)
+        store_int(jhdr, 8, 86272)
+        var _cj: Int = fm.os_copy_buf_to_raw(raw_j, jhdr, 0, 16)
+        store_int(tbl, soff + 40, raw_j)
+        jp = raw_j
     end
-    if slab == 0 then
-        return buffer_new(86272)
-    end
-    return raw_buffer_view(slab + slot * 90112)
+    return raw_buffer_view(jp)
 end
 
 func get_vm_bin_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
-    if slot < 0 then
+    if slot < 0 or slot >= 256 then
         return kv.vm_full_new_scaled(524288, 1)
     end
-    var soff: Int = OFF_TLS_POOLS() + slot * 64
-    var vp: Int = load_int(st, soff + 8)
+    var tbl: Buffer = get_tls_tbl(st)
+    var soff: Int = slot * 64
+    var vp: Int = load_int(tbl, soff + 8)
     if vp == 0 then
         var vbytes: Int = kv.vm_full_calc_bytes(524288, 1)
         var raw_v: Int = fm.os_alloc_pages(vbytes + 32)
@@ -239,18 +340,19 @@ func get_vm_bin_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
         store_int(vhdr, 8, vbytes)
         var _cv: Int = fm.os_copy_buf_to_raw(raw_v, vhdr, 0, 16)
         kv.vm_full_init_in_buf(raw_buffer_view(raw_v), 524288, 1)
-        store_int(st, soff + 8, raw_v)
+        store_int(tbl, soff + 8, raw_v)
         vp = raw_v
     end
     return raw_buffer_view(vp)
 end
 
 func get_bin_out_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
-    if slot < 0 then
+    if slot < 0 or slot >= 256 then
         return buffer_new(131072)
     end
-    var soff: Int = OFF_TLS_POOLS() + slot * 64
-    var op: Int = load_int(st, soff + 16)
+    var tbl: Buffer = get_tls_tbl(st)
+    var soff: Int = slot * 64
+    var op: Int = load_int(tbl, soff + 16)
     if op == 0 then
         var raw_o: Int = fm.os_alloc_pages(131072 + 32)
         if raw_o == 0 then
@@ -260,18 +362,19 @@ func get_bin_out_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
         store_int(ohdr, 0, 131072)
         store_int(ohdr, 8, 131072)
         var _co: Int = fm.os_copy_buf_to_raw(raw_o, ohdr, 0, 16)
-        store_int(st, soff + 16, raw_o)
+        store_int(tbl, soff + 16, raw_o)
         op = raw_o
     end
     return raw_buffer_view(op)
 end
 
 func get_bin_req_buf(sa: Int, st: Buffer, slot: Int, need: Int) -> Buffer
-    if slot < 0 or need > 65500 then
+    if slot < 0 or slot >= 256 or need > 65500 then
         return buffer_new(need + 1)
     end
-    var soff: Int = OFF_TLS_POOLS() + slot * 64
-    var rp: Int = load_int(st, soff + 32)
+    var tbl: Buffer = get_tls_tbl(st)
+    var soff: Int = slot * 64
+    var rp: Int = load_int(tbl, soff + 32)
     if rp == 0 then
         var raw_r: Int = fm.os_alloc_pages(65536 + 32)
         if raw_r == 0 then
@@ -281,7 +384,7 @@ func get_bin_req_buf(sa: Int, st: Buffer, slot: Int, need: Int) -> Buffer
         store_int(rhdr, 0, 65536)
         store_int(rhdr, 8, 65536)
         var _cr: Int = fm.os_copy_buf_to_raw(raw_r, rhdr, 0, 16)
-        store_int(st, soff + 32, raw_r)
+        store_int(tbl, soff + 32, raw_r)
         rp = raw_r
     end
     return raw_buffer_view(rp)
@@ -329,12 +432,13 @@ func write_sret3_fast(st: Buffer, sret_ptr: Int, p: Int, n: Int, cap: Int) -> Un
 end
 
 func write_qibuf_buf_fast(sa: Int, st: Buffer, slot: Int, sret_ptr: Int, src: Buffer, n: Int) -> Int
-    if slot >= 0 and n <= 4064 then
+    if slot >= 0 and slot < 64 and n <= 4064 then
         var sb: Int = ensure_qibuf_slab(sa, st)
         if sb != 0 then
             var sv: Buffer = raw_buffer_view(sb)
-            var soff: Int = OFF_TLS_POOLS() + slot * 64
-            var cur: Int = load_int(st, soff + 24)
+            var tbl: Buffer = get_tls_tbl(st)
+            var soff: Int = slot * 64
+            var cur: Int = load_int(tbl, soff + 24)
             var k: Int = 0
             while k < 4 do
                 var sub: Int = bit_and(cur + k, 3)
@@ -357,7 +461,7 @@ func write_qibuf_buf_fast(sa: Int, st: Buffer, slot: Int, sret_ptr: Int, src: Bu
                             copy_buf_to_raw_fast(st, sb + 16 + base_off + 16, src, n)
                         end
                     end
-                    store_int(st, soff + 24, bit_and(sub + 1, 3))
+                    store_int(tbl, soff + 24, bit_and(sub + 1, 3))
                     write_sret3_fast(st, sret_ptr, sb + 16 + base_off + 16, n, 4080)
                     return sret_ptr
                 end

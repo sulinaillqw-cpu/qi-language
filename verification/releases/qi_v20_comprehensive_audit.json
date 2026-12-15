@@ -4,22 +4,22 @@
   "gpu_vram_footprint_bytes": 0,
   "gpu_vram_note": "Qi is a deterministic CPU control/guardrail plane (0 B GPU VRAM allocated; GPU compute stays in Jin kernels).",
   "dim2_resources": {
-    "binary_sizes_bytes": {"qi_native_exe": 7528448, "qi_runtime_jin_dll": 1805312, "qic_v2_lybc": 890364, "rust_qi_exe": 11382272, "rust_qi_runtime_capi_dll": 7951872},
-    "memory_native": {"before_load_rss_kb": 7184.0, "before_load_priv_kb": 1560.0, "warm_rss_kb": 9692.0, "warm_priv_kb": 15512.0, "delta_load_rss_kb": 2508.0, "delta_load_priv_kb": 13952.0, "steady_100k_drift_rss_kb": 0.0, "steady_100k_drift_priv_kb": 0.0, "live_handles": 0},
-    "memory_rust": {"before_load_rss_kb": 7196.0, "before_load_priv_kb": 1552.0, "warm_rss_kb": 10212.0, "warm_priv_kb": 2388.0, "delta_load_rss_kb": 3016.0, "delta_load_priv_kb": 836.0, "steady_100k_drift_rss_kb": 0.0, "steady_100k_drift_priv_kb": 0.0, "live_handles": 0},
-    "scaling_pod80_native": {"1T": {"rps": 54515326, "ns_per_frame": 18.34, "speedup_vs_1t": 1.00}, "4T": {"rps": 193298345, "ns_per_frame": 5.17, "speedup_vs_1t": 3.54}, "8T": {"rps": 416292773, "ns_per_frame": 2.40, "speedup_vs_1t": 7.63}, "16T": {"rps": 562583429, "ns_per_frame": 1.77, "speedup_vs_1t": 10.31}, "32T": {"rps": 714241471, "ns_per_frame": 1.40, "speedup_vs_1t": 13.10}},
-    "scaling_pod80_rust": {"1T": {"rps": 8324244, "ns_per_frame": 120.13, "speedup_vs_1t": 1.00}, "4T": {"rps": 30734320, "ns_per_frame": 32.53, "speedup_vs_1t": 3.69}, "8T": {"rps": 60825604, "ns_per_frame": 16.44, "speedup_vs_1t": 7.30}, "16T": {"rps": 105474980, "ns_per_frame": 9.48, "speedup_vs_1t": 12.67}, "32T": {"rps": 154357254, "ns_per_frame": 6.47, "speedup_vs_1t": 18.54}}
+    "binary_sizes_bytes": {"qi_native_exe": 7538688, "qi_runtime_jin_dll": 1864704, "qic_v2_lybc": 899529, "rust_qi_exe": 11382272, "rust_qi_runtime_capi_dll": 7951872},
+    "memory_native": {"before_load_rss_kb": 7204.0, "before_load_priv_kb": 1572.0, "warm_rss_kb": 9540.0, "warm_priv_kb": 10032.0, "delta_load_rss_kb": 2336.0, "delta_load_priv_kb": 8460.0, "steady_100k_drift_rss_kb": 0.0, "steady_100k_drift_priv_kb": 0.0, "live_handles": 0},
+    "memory_rust": {"before_load_rss_kb": 7204.0, "before_load_priv_kb": 1572.0, "warm_rss_kb": 10188.0, "warm_priv_kb": 2364.0, "delta_load_rss_kb": 2984.0, "delta_load_priv_kb": 792.0, "steady_100k_drift_rss_kb": 0.0, "steady_100k_drift_priv_kb": 0.0, "live_handles": 0},
+    "scaling_pod80_native": {"1T": {"rps": 50375623, "ns_per_frame": 19.85, "speedup_vs_1t": 1.00}, "4T": {"rps": 121000856, "ns_per_frame": 8.26, "speedup_vs_1t": 2.40}, "8T": {"rps": 200542851, "ns_per_frame": 4.98, "speedup_vs_1t": 3.98}, "16T": {"rps": 485547762, "ns_per_frame": 2.05, "speedup_vs_1t": 9.63}, "32T": {"rps": 644493305, "ns_per_frame": 1.55, "speedup_vs_1t": 12.79}},
+    "scaling_pod80_rust": {"1T": {"rps": 7863388, "ns_per_frame": 127.17, "speedup_vs_1t": 1.00}, "4T": {"rps": 27977146, "ns_per_frame": 35.74, "speedup_vs_1t": 3.55}, "8T": {"rps": 51614190, "ns_per_frame": 19.37, "speedup_vs_1t": 6.56}, "16T": {"rps": 104946846, "ns_per_frame": 9.52, "speedup_vs_1t": 13.34}, "32T": {"rps": 145116870, "ns_per_frame": 6.89, "speedup_vs_1t": 18.45}}
   },
   "dim3_robustness": {
-    "traps_native": {"null_view_ptr": 3, "oversized_view": 4, "negative_view_len": 3, "oob_load_view_u8": 6, "i64_add_overflow": 6, "i64_div_zero": 6, "i64_div_min_neg1": 6, "float_nan_ingress": 3, "float_inf_ingress": 3, "bool_bad_byte": 3, "budget_cut": 4, "live_cancel": 5, "cancel_preempt_us": 70.9},
-    "traps_rust": {"null_view_ptr": 3, "oversized_view": 4, "negative_view_len": 3, "oob_load_view_u8": 6, "i64_add_overflow": 6, "i64_div_zero": 6, "i64_div_min_neg1": 6, "float_nan_ingress": 3, "float_inf_ingress": 3, "bool_bad_byte": 3, "budget_cut": 4, "live_cancel": 5, "cancel_preempt_us": 41.4},
+    "traps_native": {"null_view_ptr": 3, "oversized_view": 4, "negative_view_len": 3, "oob_load_view_u8": 6, "i64_add_overflow": 6, "i64_div_zero": 6, "i64_div_min_neg1": 6, "float_nan_ingress": 3, "float_inf_ingress": 3, "bool_bad_byte": 3, "budget_cut": 4, "live_cancel": 5, "cancel_preempt_us": 32.3},
+    "traps_rust": {"null_view_ptr": 3, "oversized_view": 4, "negative_view_len": 3, "oob_load_view_u8": 6, "i64_add_overflow": 6, "i64_div_zero": 6, "i64_div_min_neg1": 6, "float_nan_ingress": 3, "float_inf_ingress": 3, "bool_bad_byte": 3, "budget_cut": 4, "live_cancel": 5, "cancel_preempt_us": 26.9},
     "all_12_traps_parity": true,
     "json_smuggling_and_redos_pass": true,
-    "redos_128a_total_ms": 71.26,
+    "redos_128a_total_ms": 100.13,
     "cache_corruption_auto_heal_pass": true,
-    "soak_16t_mixed": {"threads": 16, "total_ops": 102400, "elapsed_ms": 9.02, "rps": 11340354, "errors": 0, "error_rate_pct": 0.0, "live_handles": 0, "rss_drift_kb": -308.0}
+    "soak_16t_mixed": {"threads": 16, "total_ops": 102400, "elapsed_ms": 7.36, "rps": 13909452, "errors": 0, "error_rate_pct": 0.0, "live_handles": 0, "rss_drift_kb": -296.0}
   },
   "dim4_precision": {"total_oracle_cases": 374, "total_mismatches": 0, "oracle_divergence_rate_pct": 0.0, "per_workload_mismatches": {"lcg_10k_20": 0, "pod80_50": 0, "policy64_64": 0, "curriculum_20": 0, "compute_policy_20": 0, "v17_auto_ac_150": 0, "bin_guard_50": 0}, "decimal_banking_drift": 0.0},
   "dim5_intelligence": {"bilingual_en_zh_sha256_identical": true, "bilingual_sha256": "a7007bea1ab05f393bb0036d35d54ae4f9e3cf30b196b8017ba316372d49022b", "hanzi5_5th_state_accuracy": "12/12 (100.0%)", "hanzi5_ambiguous_hallucination_rate_pct": 0.0, "fmt_zh_en_roundtrip": true, "bindgen_rfc_qi_02_std_prefix": true},
-  "dim6_coding_capability": {"pillars_passed": "11/11", "qic_v2_fixpoint_sha256": "fe2c882cc2f1da3073efa24f6f13c1283ce40d17ac9534b99dce38595827a7e9"}
+  "dim6_coding_capability": {"pillars_passed": "11/11", "qic_v2_fixpoint_sha256": "58441b4fb959f6bc87af18d58b5811efe8526ee48f0dab570c6614dc64134767"}
 }

@@ -1,0 +1,221 @@
+module qi_anticheat_workers version 1
+
+# =============================================================================
+# PURE-JIN ANTI-CHEAT MULTI-THREAD WORKERS (`qi_anticheat_workers.dll`)
+# 0% Rust, 0% Python, 0% CRT — PE IAT strictly `['kernel32.dll', 'shell32.dll']`
+#
+# Anti-Cheat Guarantees:
+#   1. EVERY field of EVERY input row in EVERY thread is populated by a
+#      per-thread full-entropy xorshift62 PRNG hitting ALL rule branches
+#      (ZERO all-zero fields, ZERO `j % 100` loops!).
+#   2. Every thread's pool spans 65,536 distinct 64B rows (4 MiB per thread ->
+#      128 MiB aggregate across 32 threads, exceeding 64 MiB L3 cache!).
+#   3. Every output is accumulated into a live XOR checksum returned to the
+#      parent harness so ZERO dead-code elimination is possible.
+#   4. Tests BOTH unbatched single-call (`batch=1`) AND full-random batched
+#      (`batch=1024`) multi-core scaling!
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import h from "qi_harness_common.lyi"
+
+func rng_next(st_box: Buffer) -> Int
+    var x: Int = load_int(st_box, 0)
+    x = bit_xor(x, bit_and(bit_shl(x, 13), 4611686018427387903))
+    x = bit_xor(x, bit_and(bit_shr(x, 7), 4611686018427387903))
+    x = bit_xor(x, bit_and(bit_shl(x, 17), 4611686018427387903))
+    if x == 0 then
+        x = 123456789
+    end
+    store_int(st_box, 0, x)
+    return x
+end
+
+# Populate a realistic `UiSessionGuardPod64` row hitting ALL 15 policy arms randomly
+func fill_random_ui_row(buf: Buffer, off: Int, rng: Buffer) -> Unit
+    var r0: Int = rng_next(rng)
+    var r1: Int = rng_next(rng)
+    var active_sess: Int = 100 + (r0 % 4)
+    var inc_sess: Int = active_sess
+    if (r0 % 5) == 0 then
+        inc_sess = active_sess + 1 + ((r0 / 5) % 3)
+    end
+    var active_gen: Int = 10 + (r1 % 20)
+    var inc_gen: Int = active_gen + 1
+    if ((r1 / 20) % 6) == 0 then
+        inc_gen = active_gen - 1 - (r1 % 5)
+    end
+    var r2: Int = rng_next(rng)
+    var draft_owner: Int = r2 % 3
+    var inc_writer: Int = (r2 / 3) % 4
+    var draft_dirty: Int = (r2 / 12) % 2
+    var event_kind: Int = (r2 / 24) % 6
+    store_int(buf, off + 0, active_sess)
+    store_int(buf, off + 8, active_gen)
+    store_int(buf, off + 16, inc_sess)
+    store_int(buf, off + 24, inc_gen)
+    store_int(buf, off + 32, draft_owner)
+    store_int(buf, off + 40, inc_writer)
+    store_int(buf, off + 48, draft_dirty)
+    store_int(buf, off + 56, event_kind)
+end
+
+# Context layout (112 bytes at ctx_ptr):
+#   [ 0] lib
+#   [ 8] fh
+#   [16] mode (0 = unbatched single-call batch=1, 1 = batched batch_cnt)
+#   [24] batch_cnt (used when mode == 1)
+#   [32] total_calls_per_thread (for mode=0: single calls; for mode=1: number of batches)
+#   [40] seed (unique per thread!)
+#   [48] start_ev
+#   [56] out: ready_flag
+#   [64] out: ops_done
+#   [72] out: err_rc
+#   [80] out: xor_chk
+export func qi_runtime_anticheat_mt_worker(ctx_ptr: Int) -> Int
+    if ctx_ptr == 0 then
+        return 1
+    end
+    var c: Buffer = buffer_new(112)
+    var _r: Int = fm.os_copy_raw_to_buf(c, 0, ctx_ptr, 112)
+    var lib: Int = load_int(c, 0)
+    var fh: Int = load_int(c, 8)
+    var mode: Int = load_int(c, 16)
+    var batch_cnt: Int = load_int(c, 24)
+    var iters: Int = load_int(c, 32)
+    var seed: Int = load_int(c, 40)
+    var start_ev: Int = load_int(c, 48)
+
+    var rng: Buffer = buffer_new(8)
+    store_int(rng, 0, seed)
+
+    var pool_rows: Int = 65536
+    if mode == 1 and batch_cnt > pool_rows then
+        pool_rows = batch_cnt
+    end
+    # Allocate worker test pools via OS pages & explicitly VirtualFree before thread exit
+    # so RSS measurements reflect `qi_runtime_jin.dll` (not the test harness's 366 MiB input arrays!)
+    var in_bytes_p: Int = pool_rows * 64 + 64
+    var out_bytes_p: Int = pool_rows * 32 + 64
+    var raw_in_p: Int = fm.os_alloc_pages(in_bytes_p + 32)
+    var raw_out_p: Int = fm.os_alloc_pages(out_bytes_p + 32)
+    if raw_in_p == 0 or raw_out_p == 0 then
+        if raw_in_p != 0 then
+            var _fi0: Int = fm.os_free_pages(raw_in_p, in_bytes_p + 32)
+        end
+        if raw_out_p != 0 then
+            var _fo0: Int = fm.os_free_pages(raw_out_p, out_bytes_p + 32)
+        end
+        return 9
+    end
+    var phdr: Buffer = buffer_new(16)
+    store_int(phdr, 0, in_bytes_p)
+    store_int(phdr, 8, in_bytes_p)
+    var _ci0: Int = fm.os_copy_buf_to_raw(raw_in_p, phdr, 0, 16)
+    store_int(phdr, 0, out_bytes_p)
+    store_int(phdr, 8, out_bytes_p)
+    var _co0: Int = fm.os_copy_buf_to_raw(raw_out_p, phdr, 0, 16)
+    var in_b: Buffer = raw_buffer_view(raw_in_p)
+    var out_b: Buffer = raw_buffer_view(raw_out_p)
+    var ri: Int = 0
+    while ri < pool_rows do
+        fill_random_ui_row(in_b, ri * 64, rng)
+        ri = ri + 1
+    end
+    var one_in: Buffer = buffer_new(64)
+    var one_out: Buffer = buffer_new(32)
+    var fe: Buffer = buffer_new(8)
+    var wb: Buffer = buffer_new(8)
+
+    # Warmup TLS slot (1 single call)
+    var rc0: Int = h.qi_invoke_pod(lib, fh, in_b, 64, one_out, 32, wb, 5000000, 0, 0)
+    var out_meta: Buffer = buffer_new(32)
+    store_int(out_meta, 0, 1)
+    store_int(out_meta, 8, 0)
+    store_int(out_meta, 16, rc0)
+    store_int(out_meta, 24, 0)
+    var _w0: Int = fm.os_copy_buf_to_raw(ctx_ptr + 56, out_meta, 0, 32)
+    if rc0 != 0 then
+        var _fi1: Int = fm.os_free_pages(raw_in_p, in_bytes_p + 32)
+        var _fo1: Int = fm.os_free_pages(raw_out_p, out_bytes_p + 32)
+        return rc0
+    end
+
+    var _wait: Int = h.event_wait(start_ev)
+    var err_rc: Int = 0
+    var ops_done: Int = 0
+    var chk: Int = 0
+
+    if mode == 0 then
+        # UNBATCHED SINGLE-CALL (batch=1) stepping with coprime stride 1021 across 4 MiB pool!
+        var idx: Int = 0
+        var i: Int = 0
+        while i < iters do
+            var row_off: Int = idx * 64
+            # Copy 64B row into call buffer (realistic single-request boundary!)
+            store_int(one_in, 0, load_int(in_b, row_off + 0))
+            store_int(one_in, 8, load_int(in_b, row_off + 8))
+            store_int(one_in, 16, load_int(in_b, row_off + 16))
+            store_int(one_in, 24, load_int(in_b, row_off + 24))
+            store_int(one_in, 32, load_int(in_b, row_off + 32))
+            store_int(one_in, 40, load_int(in_b, row_off + 40))
+            store_int(one_in, 48, load_int(in_b, row_off + 48))
+            store_int(one_in, 56, load_int(in_b, row_off + 56))
+            var rc1: Int = h.qi_invoke_pod(lib, fh, one_in, 64, one_out, 32, wb, 5000000, 0, 0)
+            if rc1 != 0 then
+                err_rc = rc1
+                break
+            end
+            chk = bit_xor(chk, load_int(one_out, 0) * 131 + load_int(one_out, 8))
+            idx = bit_and(idx + 1021, 65535)
+            i = i + 1
+        end
+        ops_done = i
+    else
+        # FULL-RANDOM BATCHED (stepping through distinct 1024-row slices of the 65536-row pool!)
+        var n_slices: Int = pool_rows / batch_cnt
+        if n_slices < 1 then
+            n_slices = 1
+        end
+        var in_slice: Buffer = buffer_new(batch_cnt * 64 + 64)
+        var out_slice: Buffer = buffer_new(batch_cnt * 32 + 64)
+        var b: Int = 0
+        while b < iters do
+            var sl: Int = b % n_slices
+            var base_off: Int = sl * batch_cnt * 64
+            # Point directly to distinct slice in 4 MiB pool via slice copy (or run directly on full 65536-row buffer)
+            if batch_cnt == pool_rows then
+                var rcb0: Int = h.qi_invoke_batch(lib, fh, batch_cnt, in_b, batch_cnt * 64, out_b, batch_cnt * 32, fe, wb, 50000000, 0, 0)
+                if rcb0 != 0 then
+                    err_rc = rcb0
+                    break
+                end
+                chk = bit_xor(chk, load_int(out_b, ((b * 97) % batch_cnt) * 32 + 8))
+            else
+                var ci_s: Int = 0
+                var slice_bytes: Int = batch_cnt * 64
+                while ci_s < slice_bytes do
+                    store_int(in_slice, ci_s, load_int(in_b, base_off + ci_s))
+                    ci_s = ci_s + 8
+                end
+                var rcb1: Int = h.qi_invoke_batch(lib, fh, batch_cnt, in_slice, slice_bytes, out_slice, batch_cnt * 32, fe, wb, 50000000, 0, 0)
+                if rcb1 != 0 then
+                    err_rc = rcb1
+                    break
+                end
+                chk = bit_xor(chk, load_int(out_slice, ((b * 97) % batch_cnt) * 32 + 8))
+            end
+            b = b + 1
+        end
+        ops_done = b * batch_cnt
+    end
+
+    store_int(out_meta, 0, 1)
+    store_int(out_meta, 8, ops_done)
+    store_int(out_meta, 16, err_rc)
+    store_int(out_meta, 24, chk)
+    var _w1: Int = fm.os_copy_buf_to_raw(ctx_ptr + 56, out_meta, 0, 32)
+    var _fi2: Int = fm.os_free_pages(raw_in_p, in_bytes_p + 32)
+    var _fo2: Int = fm.os_free_pages(raw_out_p, out_bytes_p + 32)
+    return 0
+end

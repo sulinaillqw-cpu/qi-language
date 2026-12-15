@@ -692,6 +692,38 @@ func build_bundled_source(entry_path: Bytes, opt_prefix: Bytes, out_len_box: Buf
         store_int(out_len_box, 0, -1)
         return buffer_new(1)
     end
+    # Multi-file `src/main.qi` project support: merge sibling `src/*.qi` helpers when compiling `.../src/main.qi`!
+    var entry_dir_chk: Bytes = parent_dir(entry_path)
+    if (ends_with(entry_path, "\\main.qi") or ends_with(entry_path, "/main.qi")) and (ends_with(entry_dir_chk, "\\src") or ends_with(entry_dir_chk, "/src")) then
+        var sb_w: Buffer = buffer_new(65536)
+        var sm_w: Buffer = buffer_new(64 * 32)
+        var n_sib: Int = fs.fs_walk_dir(entry_dir_chk, sb_w, sm_w, 64)
+        if n_sib > 1 then
+            var m_buf: Buffer = buffer_new(slen + 262144)
+            var m_pos: Int = 0
+            var si: Int = 0
+            var merged_any: Bool = false
+            while si < n_sib do
+                if load_int(sm_w, si * 32 + 16) == 0 then
+                    var sp_p: Bytes = buffer_bytes(sb_w, load_int(sm_w, si * 32 + 0), load_int(sm_w, si * 32 + 8))
+                    if ends_with(sp_p, ".qi") and (not ends_with(sp_p, "\\main.qi")) and (not ends_with(sp_p, "/main.qi")) then
+                        var sib_src: Bytes = read_source_bytes(sp_p)
+                        if byte_count(sib_src) > 0 then
+                            m_pos = buf_append_bytes(m_buf, m_pos, sib_src)
+                            m_pos = buf_append_bytes(m_buf, m_pos, "\n")
+                            merged_any = true
+                        end
+                    end
+                end
+                si = si + 1
+            end
+            if merged_any then
+                m_pos = buf_append_bytes(m_buf, m_pos, src)
+                src = buffer_bytes(m_buf, 0, m_pos)
+                slen = m_pos
+            end
+        end
+    end
     var plen_o: Int = byte_count(opt_prefix)
     if not src_has_import_stmt(src) then
         var fast_buf: Buffer = buffer_new(slen + plen_o + 16)
@@ -4901,7 +4933,7 @@ func cmd_via_daemon(ac: Int) -> Int
 end
 
 func print_help() -> Unit
-    out_ln("qi-native 2.4.0-native (0% Rust, 0% CRT — AVX-512 IFMA + SHA-NI + BMI2/ADX + AOT qic_v2 + Pure Jin v17 VM + HZ52 103K Intent)")
+    out_ln("qi-native 2.7.1-native (0% Rust, 0% CRT — Jin V46.0 Single-Kernel + AVX-512F DLUT1 + .jinpcc + AOT qic_v2 + HZ54-Turbo v5)")
     out_ln("Usage:")
     out_ln("  qi-native --version | version")
     out_ln("  qi-native eval <expr_or_code>")
