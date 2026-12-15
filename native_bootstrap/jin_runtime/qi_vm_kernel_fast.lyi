@@ -4357,22 +4357,13 @@ func vm_ensure_hz5() -> Buffer
     if byte_count(hp_path) == 0 then
         return buffer_new(16)
     end
-    var raw: Buffer = hz.hz5_load_file(hp_path)
-    if not hz.hz5_ok(raw) then
+    # Zero-copy HZ54-Turbo (ver=5) detached mmap: 0 B copy, 0 B Arena, 0 open OS handles!
+    var vp_hdr: Int = hz.hz5_load_file_raw_ptr(hp_path)
+    if vp_hdr == 0 then
         return buffer_new(16)
     end
-    var sz: Int = buffer_len(raw)
-    var os_p: Int = fm.os_alloc_pages(sz + 32)
-    if os_p == 0 then
-        return raw
-    end
-    var hdr: Buffer = buffer_new(16)
-    store_int(hdr, 0, sz)
-    store_int(hdr, 8, sz)
-    var _c1: Int = fm.os_copy_buf_to_raw(os_p, hdr, 0, 16)
-    var _c2: Int = fm.os_copy_buf_to_raw(os_p + 16, raw, 0, sz)
-    var _o: Int = raw_global(15, os_p, 1)
-    return raw_buffer_view(os_p)
+    var _o: Int = raw_global(15, vp_hdr, 1)
+    return raw_buffer_view(vp_hdr)
 end
 
 func vm_str_to_buf(vm: Buffer, prog: Buffer, view_buf: Buffer, sid: Int, out_len_box: Buffer) -> Buffer

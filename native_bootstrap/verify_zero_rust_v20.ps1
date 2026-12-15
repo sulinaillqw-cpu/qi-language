@@ -80,14 +80,14 @@ Write-Host "=== [8/10] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA 
 & $QiNative crypto-bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [9/10] Unified Chinese Full-Stack Gate (HZ54 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
+Write-Host "=== [9/10] Unified Chinese Full-Stack Gate (HZ54-Turbo ver=5 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
 $QiHz54  = Join-Path $Root "libraries\qi_ext\hanzi5\data\hanzi5_full.hz5"
-$JinHz54 = "F:\lianyi编程语言\assets\hanzi5_v54.hz5"
+$JinHz54 = "F:\lianyi编程语言\assets\hanzi5_v55.hz5"
 $hQi  = (& $QiNative sha256 $QiHz54).Trim()
 if (Test-Path $JinHz54) {
     $hJin = (& $QiNative sha256 $JinHz54).Trim()
-    if ($hQi -ne $hJin) { throw "Unified HZ54 SHA-256 mismatch between Qi ($hQi) and Jin ($hJin)!" }
-    Write-Host "  HZ54_SINGLE_SOURCE_PARITY_OK sha256=$hQi"
+    if ($hQi -ne $hJin) { throw "Unified HZ54-Turbo (ver=5) SHA-256 mismatch between Qi ($hQi) and Jin ($hJin)!" }
+    Write-Host "  HZ54_TURBO_V5_SINGLE_SOURCE_PARITY_OK sha256=$hQi"
 }
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v25_hzdoc_gate"
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null

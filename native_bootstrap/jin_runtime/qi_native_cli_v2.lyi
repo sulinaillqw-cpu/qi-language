@@ -2496,11 +2496,11 @@ func cmd_hanzi5_bench() -> Int
         var te0f: Int = monotonic_ns()
         var r_if: Int = 0
         while r_if < 10000 do
-            var _e16f: Int = hz.encode_soa_4way_all3(utf8, 16, dict_pack, dict_n, c_py, c_wb, c_id)
+            var _e16f: Int = hz.encode_soa_4way_all3(utf8, 16, dict_pack, dict_n, c_id, c_py, c_wb)
             r_if = r_if + 1
         end
         enc16_ns = (monotonic_ns() - te0f) / 10000
-        enc_cnt = hz.encode_soa_4way_all3(utf8, n_chars, dict_pack, dict_n, c_py, c_wb, c_id)
+        enc_cnt = hz.encode_soa_4way_all3(utf8, n_chars, dict_pack, dict_n, c_id, c_py, c_wb)
     end
 
     var target_py: Int = to_int(buffer_get(c_py, 0)) + to_int(buffer_get(c_py, 1)) * 256

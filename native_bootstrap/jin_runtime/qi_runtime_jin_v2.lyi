@@ -654,164 +654,227 @@ func concat3(a: Bytes, b: Bytes, c: Bytes) -> Bytes
     return concat2(concat2(a, b), c)
 end
 
-# Extract simple JSON string value for key `"<key>"` inside `json` (flat JSON helper for deploy/policy/replay)
-func json_get_str(json: Bytes, key: Bytes) -> Bytes
-    var n: Int = byte_count(json)
+# 8-byte SWAR zero-copy JSON key locator: finds `"<key>"` followed by `:` inside `buf[0..n)` and returns value start offset (or -1).
+func json_find_key_val_buf(buf: Buffer, n: Int, key: Bytes) -> Int
     var kl: Int = byte_count(key)
+    if kl <= 0 or n < kl + 4 then
+        return -1
+    end
+    var ones8: Int = 72340172838076673
+    var high8: Int = -9187201950435737472
+    var qmask8: Int = 2459565876494606882
+    var lim: Int = n - kl - 3
     var i: Int = 0
-    while i + kl + 3 < n do
-        if to_int(byte_at(json, i)) == 34 then
-            var matched: Bool = true
-            var k: Int = 0
-            while k < kl do
-                if to_int(byte_at(json, i + 1 + k)) != to_int(byte_at(key, k)) then
-                    matched = false
-                    break
-                end
-                k = k + 1
-            end
-            if matched and to_int(byte_at(json, i + 1 + kl)) == 34 then
-                var p: Int = i + 2 + kl
-                while p < n and (to_int(byte_at(json, p)) == 32 or to_int(byte_at(json, p)) == 9 or to_int(byte_at(json, p)) == 10 or to_int(byte_at(json, p)) == 13) do
-                    p = p + 1
-                end
-                if p < n and to_int(byte_at(json, p)) == 58 then
-                    p = p + 1
-                    while p < n and (to_int(byte_at(json, p)) == 32 or to_int(byte_at(json, p)) == 9 or to_int(byte_at(json, p)) == 10 or to_int(byte_at(json, p)) == 13) do
-                        p = p + 1
-                    end
-                    if p < n and to_int(byte_at(json, p)) == 34 then
-                        p = p + 1
-                        var vs: Int = p
-                        while p < n and to_int(byte_at(json, p)) != 34 do
-                            if to_int(byte_at(json, p)) == 92 and p + 1 < n then
-                                p = p + 2
-                            else
-                                p = p + 1
-                            end
-                        end
-                        var out: Buffer = buffer_new((p - vs) * 3 + 4)
-                        var w: Int = 0
-                        var q: Int = vs
-                        while q < p do
-                            var ch: Int = to_int(byte_at(json, q))
-                            if ch == 92 and q + 1 < p then
-                                var nx: Int = to_int(byte_at(json, q + 1))
-                                if nx == 117 and q + 5 < p then
-                                    var h0: Int = hex_nib_r(to_int(byte_at(json, q + 2)))
-                                    var h1: Int = hex_nib_r(to_int(byte_at(json, q + 3)))
-                                    var h2: Int = hex_nib_r(to_int(byte_at(json, q + 4)))
-                                    var h3: Int = hex_nib_r(to_int(byte_at(json, q + 5)))
-                                    if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0 then
-                                        var cp: Int = h0 * 4096 + h1 * 256 + h2 * 16 + h3
-                                        if cp < 128 then
-                                            buffer_set(out, w, to_byte(cp))
-                                            w = w + 1
-                                        else
-                                            if cp < 2048 then
-                                                buffer_set(out, w, to_byte(192 + (cp / 64)))
-                                                buffer_set(out, w + 1, to_byte(128 + (cp % 64)))
-                                                w = w + 2
-                                            else
-                                                buffer_set(out, w, to_byte(224 + (cp / 4096)))
-                                                buffer_set(out, w + 1, to_byte(128 + ((cp / 64) % 64)))
-                                                buffer_set(out, w + 2, to_byte(128 + (cp % 64)))
-                                                w = w + 3
-                                            end
-                                        end
-                                        q = q + 6
-                                    else
-                                        buffer_set(out, w, to_byte(nx))
-                                        w = w + 1
-                                        q = q + 2
-                                    end
-                                else
-                                    if nx == 110 then
-                                        buffer_set(out, w, to_byte(10))
-                                    else
-                                        if nx == 114 then
-                                            buffer_set(out, w, to_byte(13))
-                                        else
-                                            if nx == 116 then
-                                                buffer_set(out, w, to_byte(9))
-                                            else
-                                                buffer_set(out, w, to_byte(nx))
-                                            end
-                                        end
-                                    end
-                                    w = w + 1
-                                    q = q + 2
-                                end
-                            else
-                                buffer_set(out, w, to_byte(ch))
-                                w = w + 1
-                                q = q + 1
-                            end
-                        end
-                        return buffer_bytes(out, 0, w)
-                    end
-                end
+    while i < lim do
+        # 8-byte SWAR fast skip over non-quote chunks (`0x22` = '"')
+        while i + 8 <= lim do
+            var w: Int = load_int(buf, i)
+            var x: Int = bit_xor(w, qmask8)
+            var has_q: Int = bit_and(bit_and(x - ones8, bit_xor(x, -1)), high8)
+            if has_q == 0 then
+                i = i + 8
+            else
+                break
             end
         end
-        i = i + 1
-    end
-    return ""
-end
-
-func json_get_int(json: Bytes, key: Bytes, default_val: Int) -> Int
-    var n: Int = byte_count(json)
-    var kl: Int = byte_count(key)
-    var i: Int = 0
-    while i + kl + 3 < n do
-        if to_int(byte_at(json, i)) == 34 then
+        if i >= lim then
+            break
+        end
+        if to_int(buffer_get(buf, i)) == 34 and to_int(buffer_get(buf, i + 1 + kl)) == 34 then
             var matched: Bool = true
             var k: Int = 0
             while k < kl do
-                if to_int(byte_at(json, i + 1 + k)) != to_int(byte_at(key, k)) then
+                if to_int(buffer_get(buf, i + 1 + k)) != to_int(byte_at(key, k)) then
                     matched = false
                     break
                 end
                 k = k + 1
             end
-            if matched and to_int(byte_at(json, i + 1 + kl)) == 34 then
+            if matched then
                 var p: Int = i + 2 + kl
-                while p < n and (to_int(byte_at(json, p)) == 32 or to_int(byte_at(json, p)) == 9 or to_int(byte_at(json, p)) == 10 or to_int(byte_at(json, p)) == 13) do
-                    p = p + 1
+                while p < n do
+                    var ws: Int = to_int(buffer_get(buf, p))
+                    if ws == 32 or ws == 9 or ws == 10 or ws == 13 then
+                        p = p + 1
+                    else
+                        break
+                    end
                 end
-                if p < n and to_int(byte_at(json, p)) == 58 then
+                if p < n and to_int(buffer_get(buf, p)) == 58 then
                     p = p + 1
-                    while p < n and (to_int(byte_at(json, p)) == 32 or to_int(byte_at(json, p)) == 9) do
-                        p = p + 1
-                    end
-                    var neg: Bool = false
-                    if p < n and to_int(byte_at(json, p)) == 45 then
-                        neg = true
-                        p = p + 1
-                    end
-                    var any_d: Bool = false
-                    var acc: Int = 0
                     while p < n do
-                        var d: Int = to_int(byte_at(json, p))
-                        if d >= 48 and d <= 57 then
-                            acc = acc * 10 + (d - 48)
-                            any_d = true
+                        var ws2: Int = to_int(buffer_get(buf, p))
+                        if ws2 == 32 or ws2 == 9 or ws2 == 10 or ws2 == 13 then
                             p = p + 1
                         else
                             break
                         end
                     end
-                    if any_d then
-                        if neg then
-                            return 0 - acc
-                        end
-                        return acc
-                    end
+                    return p
                 end
             end
         end
         i = i + 1
     end
+    return -1
+end
+
+# 8-byte SWAR JSON string extractor on `Buffer`:
+#   - Uses 8B SWAR (`0x22` quote + `0x5C` backslash) to jump across string body 8 bytes per step;
+#   - Zero-unescape fast path returns `buffer_bytes(buf, vs, p - vs)` directly when no `\` was seen!
+func json_get_str_buf(buf: Buffer, n: Int, key: Bytes) -> Bytes
+    var p: Int = json_find_key_val_buf(buf, n, key)
+    if p < 0 or p >= n or to_int(buffer_get(buf, p)) != 34 then
+        return ""
+    end
+    p = p + 1
+    var vs: Int = p
+    var has_esc: Bool = false
+    var ones8: Int = 72340172838076673
+    var high8: Int = -9187201950435737472
+    var qmask8: Int = 2459565876494606882
+    var bmask8: Int = 6655295901103053916
+    while p < n do
+        while p + 8 <= n do
+            var w: Int = load_int(buf, p)
+            var xq: Int = bit_xor(w, qmask8)
+            var xb: Int = bit_xor(w, bmask8)
+            var mq: Int = bit_and(bit_and(xq - ones8, bit_xor(xq, -1)), high8)
+            var mb: Int = bit_and(bit_and(xb - ones8, bit_xor(xb, -1)), high8)
+            if bit_or(mq, mb) == 0 then
+                p = p + 8
+            else
+                break
+            end
+        end
+        if p >= n then
+            break
+        end
+        var c: Int = to_int(buffer_get(buf, p))
+        if c == 34 then
+            break
+        end
+        if c == 92 and p + 1 < n then
+            has_esc = true
+            p = p + 2
+        else
+            p = p + 1
+        end
+    end
+    if not has_esc then
+        return buffer_bytes(buf, vs, p - vs)
+    end
+    var out: Buffer = buffer_new((p - vs) * 3 + 4)
+    var w_pos: Int = 0
+    var q: Int = vs
+    while q < p do
+        var ch: Int = to_int(buffer_get(buf, q))
+        if ch == 92 and q + 1 < p then
+            var nx: Int = to_int(buffer_get(buf, q + 1))
+            if nx == 117 and q + 5 < p then
+                var h0: Int = hex_nib_r(to_int(buffer_get(buf, q + 2)))
+                var h1: Int = hex_nib_r(to_int(buffer_get(buf, q + 3)))
+                var h2: Int = hex_nib_r(to_int(buffer_get(buf, q + 4)))
+                var h3: Int = hex_nib_r(to_int(buffer_get(buf, q + 5)))
+                if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0 then
+                    var cp: Int = h0 * 4096 + h1 * 256 + h2 * 16 + h3
+                    if cp < 128 then
+                        buffer_set(out, w_pos, to_byte(cp))
+                        w_pos = w_pos + 1
+                    else
+                        if cp < 2048 then
+                            buffer_set(out, w_pos, to_byte(192 + (cp / 64)))
+                            buffer_set(out, w_pos + 1, to_byte(128 + (cp % 64)))
+                            w_pos = w_pos + 2
+                        else
+                            buffer_set(out, w_pos, to_byte(224 + (cp / 4096)))
+                            buffer_set(out, w_pos + 1, to_byte(128 + ((cp / 64) % 64)))
+                            buffer_set(out, w_pos + 2, to_byte(128 + (cp % 64)))
+                            w_pos = w_pos + 3
+                        end
+                    end
+                    q = q + 6
+                else
+                    buffer_set(out, w_pos, to_byte(nx))
+                    w_pos = w_pos + 1
+                    q = q + 2
+                end
+            else
+                if nx == 110 then
+                    buffer_set(out, w_pos, to_byte(10))
+                else
+                    if nx == 114 then
+                        buffer_set(out, w_pos, to_byte(13))
+                    else
+                        if nx == 116 then
+                            buffer_set(out, w_pos, to_byte(9))
+                        else
+                            buffer_set(out, w_pos, to_byte(nx))
+                        end
+                    end
+                end
+                w_pos = w_pos + 1
+                q = q + 2
+            end
+        else
+            buffer_set(out, w_pos, to_byte(ch))
+            w_pos = w_pos + 1
+            q = q + 1
+        end
+    end
+    return buffer_bytes(out, 0, w_pos)
+end
+
+func json_get_int_buf(buf: Buffer, n: Int, key: Bytes, default_val: Int) -> Int
+    var p: Int = json_find_key_val_buf(buf, n, key)
+    if p < 0 or p >= n then
+        return default_val
+    end
+    var neg: Bool = false
+    if to_int(buffer_get(buf, p)) == 45 then
+        neg = true
+        p = p + 1
+    end
+    var any_d: Bool = false
+    var acc: Int = 0
+    while p < n do
+        var d: Int = to_int(buffer_get(buf, p))
+        if d >= 48 and d <= 57 then
+            acc = acc * 10 + (d - 48)
+            any_d = true
+            p = p + 1
+        else
+            break
+        end
+    end
+    if any_d then
+        if neg then
+            return 0 - acc
+        end
+        return acc
+    end
     return default_val
+end
+
+# Extract simple JSON string value for key `"<key>"` inside `json` (8B SWAR accelerated!)
+func json_get_str(json: Bytes, key: Bytes) -> Bytes
+    var n: Int = byte_count(json)
+    if n <= 0 then
+        return ""
+    end
+    var b: Buffer = buffer_new(n + 8)
+    var _cp: Int = fm.os_copy_bytes_to_raw(c_buffer_address(b), json, 0, n)
+    return json_get_str_buf(b, n, key)
+end
+
+func json_get_int(json: Bytes, key: Bytes, default_val: Int) -> Int
+    var n: Int = byte_count(json)
+    if n <= 0 then
+        return default_val
+    end
+    var b: Buffer = buffer_new(n + 8)
+    var _cp: Int = fm.os_copy_bytes_to_raw(c_buffer_address(b), json, 0, n)
+    return json_get_int_buf(b, n, key, default_val)
 end
 
 # ---- Persist a compiled `.lybc` program into OS pages (survives TLS Arena reset!) ----
@@ -1284,9 +1347,9 @@ export func qi_runtime_compile(sret: Int, req_ptr: Int, req_len: Int, handle_out
     if req_ptr == 0 or req_len <= 0 or req_len > 8388608 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"stage\":\"compile\",\"code\":\"BadRequest\",\"message\":\"invalid request\"}")
     end
-    var rb: Buffer = buffer_new(req_len)
+    var rb: Buffer = buffer_new(req_len + 8)
     var _cr: Int = fm.os_copy_raw_to_buf(rb, 0, req_ptr, req_len)
-    var src_b: Bytes = json_get_str(buffer_bytes(rb, 0, req_len), "source")
+    var src_b: Bytes = json_get_str_buf(rb, req_len, "source")
     var slen: Int = byte_count(src_b)
     if slen <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"stage\":\"compile\",\"code\":\"MissingSource\",\"message\":\"missing source field\"}")
@@ -1309,9 +1372,9 @@ export func qi_runtime_compile_to_artifact(sret: Int, req_ptr: Int, req_len: Int
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"oom\"}")
     end
-    var rb: Buffer = buffer_new(req_len)
+    var rb: Buffer = buffer_new(req_len + 8)
     var _cr: Int = fm.os_copy_raw_to_buf(rb, 0, req_ptr, req_len)
-    var src_b: Bytes = json_get_str(buffer_bytes(rb, 0, req_len), "source")
+    var src_b: Bytes = json_get_str_buf(rb, req_len, "source")
     var slen: Int = byte_count(src_b)
     if slen <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"missing source\"}")
@@ -2047,28 +2110,17 @@ func ensure_hanzi5_full(sa: Int) -> Int
     state_lock(sa)
     hp_raw = load_int(st, 232)
     if hp_raw == 0 then
-        var lb: Buffer = buffer_new(8)
-        var raw: Buffer = read_file_to_buf("libraries/qi_ext/hanzi5/data/hanzi5_full.hz5", lb)
-        var n: Int = load_int(lb, 0)
-        if n <= 0 then
-            raw = read_file_to_buf("hanzi5_full.hz5", lb)
-            n = load_int(lb, 0)
+        # Zero-copy HZ54-Turbo (ver=5) detached mmap: 0 B copy, 0 B Arena, 0 open OS handles!
+        var p: Int = hz.hz5_load_file_raw_ptr("libraries/qi_ext/hanzi5/data/hanzi5_full.hz5")
+        if p == 0 then
+            p = hz.hz5_load_file_raw_ptr("hanzi5_full.hz5")
         end
-        if n <= 0 then
-            raw = read_file_to_buf("F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\hanzi5_full.hz5", lb)
-            n = load_int(lb, 0)
+        if p == 0 then
+            p = hz.hz5_load_file_raw_ptr("F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\hanzi5_full.hz5")
         end
-        if n >= 256 and hz.hz5_ok(raw) then
-            var os_p: Int = fm.os_alloc_pages(n + 64)
-            if os_p != 0 then
-                var hdr: Buffer = buffer_new(16)
-                store_int(hdr, 0, n)
-                store_int(hdr, 8, n)
-                var _ch: Int = fm.os_copy_buf_to_raw(os_p, hdr, 0, 16)
-                var _cd: Int = fm.os_copy_buf_to_raw(os_p + 16, raw, 0, n)
-                store_int(st, 232, os_p)
-                hp_raw = os_p
-            end
+        if p != 0 then
+            store_int(st, 232, p)
+            hp_raw = p
         end
     end
     state_unlock(sa)
@@ -2538,13 +2590,14 @@ export func qi_runtime_registry_deploy(sret: Int, reg_h: Int, req_ptr: Int, req_
     if sa == 0 or req_ptr == 0 or req_len <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid arguments\"}")
     end
-    var json: Bytes = read_bytes_from_raw(req_ptr, req_len)
-    var tenant: Bytes = json_get_str(json, "tenant_id")
-    var mode: Bytes = json_get_str(json, "mode")
-    var slot_name: Bytes = json_get_str(json, "slot")
-    var art_hex: Bytes = json_get_str(json, "artifact_hex")
-    var qicart_path: Bytes = json_get_str(json, "qicart_v2_path")
-    var pub_hex: Bytes = json_get_str(json, "public_key_hex")
+    var rb: Buffer = buffer_new(req_len + 8)
+    var _cr: Int = fm.os_copy_raw_to_buf(rb, 0, req_ptr, req_len)
+    var tenant: Bytes = json_get_str_buf(rb, req_len, "tenant_id")
+    var mode: Bytes = json_get_str_buf(rb, req_len, "mode")
+    var slot_name: Bytes = json_get_str_buf(rb, req_len, "slot")
+    var art_hex: Bytes = json_get_str_buf(rb, req_len, "artifact_hex")
+    var qicart_path: Bytes = json_get_str_buf(rb, req_len, "qicart_v2_path")
+    var pub_hex: Bytes = json_get_str_buf(rb, req_len, "public_key_hex")
     if byte_count(tenant) == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"missing tenant_id\"}")
     end
@@ -2641,11 +2694,12 @@ export func qi_runtime_registry_set_policy(sret: Int, reg_h: Int, req_ptr: Int, 
     if sa == 0 or req_ptr == 0 or req_len <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid arguments\"}")
     end
-    var json: Bytes = read_bytes_from_raw(req_ptr, req_len)
-    var tenant: Bytes = json_get_str(json, "tenant_id")
-    var max_i: Int = json_get_int(json, "max_instructions", 0)
-    var t_ms: Int = json_get_int(json, "timeout_ms", 0)
-    var spct: Int = json_get_int(json, "sample_percent", -1)
+    var rb: Buffer = buffer_new(req_len + 8)
+    var _cr: Int = fm.os_copy_raw_to_buf(rb, 0, req_ptr, req_len)
+    var tenant: Bytes = json_get_str_buf(rb, req_len, "tenant_id")
+    var max_i: Int = json_get_int_buf(rb, req_len, "max_instructions", 0)
+    var t_ms: Int = json_get_int_buf(rb, req_len, "timeout_ms", 0)
+    var spct: Int = json_get_int_buf(rb, req_len, "sample_percent", -1)
     state_lock(sa)
     var st: Buffer = raw_buffer_view(sa)
     var ridx: Int = lookup_reg_idx(st, reg_h)

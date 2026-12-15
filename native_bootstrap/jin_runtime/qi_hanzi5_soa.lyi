@@ -486,38 +486,48 @@ end
 #   - Zero-Copy TextSpan Mixed CJK/ASCII Tokenizer + Real Sentence Polyphone/Sense Disambiguator!
 # =============================================================================
 
-export func hz5_load_file(path: Bytes) -> Buffer
-    var mm: Buffer = fm.mmap_open_ro(path)
+# Zero-copy detached read-only mmap loader for `HZ54-Turbo (ver=5)` (`64B HZ54MMAP` envelope):
+#   - Closes OS file & mapping handles IMMEDIATELY (`live_handles == 0`!)
+#   - Returns raw pointer to inline Jin Buffer header (`vp + 48`) -> `0 B` copy, `0 B` Arena!
+export func hz5_load_file_raw_ptr(path: Bytes) -> Int
+    var mm: Buffer = fm.mmap_open_ro_detached(path)
     if not fm.mmap_ok(mm) then
+        return 0
+    end
+    var vp: Int = fm.mmap_ptr(mm)
+    var fsz: Int = fm.mmap_size(mm)
+    if vp == 0 or fsz < 384 or fsz > 67108864 then
+        var _u0: Int = fm.mmap_unmap_view(vp, fsz)
+        return 0
+    end
+    var eh: Buffer = buffer_new(64)
+    var _cp: Int = fm.os_copy_raw_to_buf(eh, 0, vp, 64)
+    var payload_sz: Int = fsz - 64
+    if load_int(eh, 0) != 5782988390504159816 or load_int(eh, 8) != fsz or load_int(eh, 16) != 5 or load_int(eh, 48) != payload_sz or load_int(eh, 56) != payload_sz then
+        var _u1: Int = fm.mmap_unmap_view(vp, fsz)
+        return 0
+    end
+    var hz: Buffer = raw_buffer_view(vp + 48)
+    if load_int(hz, 0) != 875911752 or load_int(hz, 8) != 5 or load_int(hz, 112) != payload_sz then
+        var _u2: Int = fm.mmap_unmap_view(vp, fsz)
+        return 0
+    end
+    return vp + 48
+end
+
+export func hz5_load_file(path: Bytes) -> Buffer
+    var p: Int = hz5_load_file_raw_ptr(path)
+    if p == 0 then
         return buffer_new(16)
     end
-    var sz: Int = fm.mmap_size(mm)
-    if sz < 256 or sz > 67108864 then
-        var _c0: Int = fm.mmap_close(mm)
-        return buffer_new(16)
-    end
-    var raw: Buffer = buffer_new(sz)
-    var _rd: Int = fm.mmap_read_into(mm, 0, raw, 0, sz)
-    var _c1: Int = fm.mmap_close(mm)
-    # Accept HZ52 (magic=842357320, ver=2), HZ53 (magic=859134536, ver=3), AND Unified HZ54 (magic=875911752, ver=4)!
-    var mg: Int = load_int(raw, 0)
-    var ver: Int = load_int(raw, 8)
-    var ok_v2: Bool = (mg == 842357320 and ver == 2)
-    var ok_v3: Bool = (mg == 859134536 and ver == 3)
-    var ok_v4: Bool = (mg == 875911752 and ver == 4 and sz >= 320)
-    if (not ok_v2 and not ok_v3 and not ok_v4) or load_int(raw, 112) != sz then
-        return buffer_new(16)
-    end
-    return raw
+    return raw_buffer_view(p)
 end
 
 export func hz5_ok(hz: Buffer) -> Bool
-    if buffer_len(hz) < 256 then
+    if buffer_len(hz) < 320 then
         return false
     end
-    var mg: Int = load_int(hz, 0)
-    var ver: Int = load_int(hz, 8)
-    return (mg == 842357320 and ver == 2) or (mg == 859134536 and ver == 3) or (mg == 875911752 and ver == 4 and buffer_len(hz) >= 320)
+    return load_int(hz, 0) == 875911752 and load_int(hz, 8) == 5
 end
 
 export func hz5_version(hz: Buffer) -> Int
@@ -533,15 +543,7 @@ export func hz5_verify_crc(hz: Buffer) -> Bool
     end
     var sz: Int = load_int(hz, 112)
     var expected: Int = load_int(hz, 120)
-    var ver: Int = load_int(hz, 8)
-    var hdr_len: Int = 128
-    if ver == 3 then
-        hdr_len = 192
-    else
-        if ver >= 4 then
-            hdr_len = 320
-        end
-    end
+    var hdr_len: Int = 320
     var tbl: Buffer = buffer_new(2048)
     crc.fill_table_into(tbl, 0)
     var calc: Int = crc.compute_buffer_table(tbl, 0, hz, hdr_len, sz - hdr_len)
@@ -549,7 +551,7 @@ export func hz5_verify_crc(hz: Buffer) -> Bool
 end
 
 export func hz5_verify_sha256(hz: Buffer) -> Bool
-    if not hz5_ok(hz) or load_int(hz, 8) < 4 then
+    if not hz5_ok(hz) then
         return false
     end
     var sz: Int = load_int(hz, 112)
@@ -650,28 +652,39 @@ export func hz5_lookup_word(hz: Buffer, utf8_buf: Buffer, off: Int, len: Int, ou
     end
     var key: Int = hz5_hash_slice(utf8_buf, off, len)
     var w_off: Int = load_int(hz, 56)
-    var w_cnt: Int = load_int(hz, 64)
-    var lo: Int = 0
-    var hi: Int = w_cnt - 1
-    while lo <= hi do
-        var mid: Int = bit_shr(lo + hi, 1)
-        var eoff: Int = w_off + mid * 32
-        var mk: Int = load_int(hz, eoff)
-        if mk == key then
-            store_int(out32, 0, load_int(hz, eoff + 8))
-            store_int(out32, 8, load_u32(hz, eoff + 16))
-            store_int(out32, 16, load_int(hz, 72) + load_u32(hz, eoff + 24))
-            store_int(out32, 24, load_u32(hz, eoff + 28))
-            if buffer_len(out32) >= 40 then
-                store_int(out32, 32, load_u32(hz, eoff + 20))
+    var h_off: Int = load_int(hz, 192)
+    var h_cap: Int = load_int(hz, 288)
+    if h_off <= 0 or h_cap <= 0 then
+        return 0
+    end
+    # O(1) 14-bit-tagged open-addressing hash probe (1 cache line on miss, 2 on hit — replaces 17-step binary search!)
+    var mask: Int = h_cap - 1
+    var tag14: Int = bit_and(bit_shr(key, 18), 16383)
+    var slot: Int = bit_and(key, mask)
+    var pr: Int = 0
+    while pr < 64 do
+        var ent: Int = load_u32(hz, h_off + bit_shl(slot, 2))
+        if ent == 0 then
+            return 0
+        end
+        if bit_shr(ent, 18) == tag14 then
+            var idx: Int = bit_and(ent, 262143) - 1
+            var eoff: Int = w_off + bit_shl(idx, 5)
+            if load_int(hz, eoff) == key then
+                var dom_qf: Int = load_u32(hz, eoff + 16)
+                var g_pk: Int = load_u32(hz, eoff + 24)
+                store_int(out32, 0, load_int(hz, eoff + 8))
+                store_int(out32, 8, bit_and(dom_qf, 65535))
+                store_int(out32, 16, load_int(hz, 72) + bit_and(g_pk, 16777215))
+                store_int(out32, 24, bit_shr(g_pk, 24))
+                if buffer_len(out32) >= 40 then
+                    store_int(out32, 32, bit_and(bit_shr(dom_qf, 16), 255))
+                end
+                return 1
             end
-            return 1
         end
-        if mk < key then
-            lo = mid + 1
-        else
-            hi = mid - 1
-        end
+        slot = bit_and(slot + 1, mask)
+        pr = pr + 1
     end
     return 0
 end
@@ -684,9 +697,6 @@ export func hz5_py_conf_dist(hz: Buffer, pya: Int, pyb: Int) -> Int
     if pya == pyb then
         return 0
     end
-    if load_int(hz, 8) < 3 then
-        return 20
-    end
     var off: Int = load_int(hz, 128)
     var stride: Int = load_int(hz, 136)
     if off <= 0 or pya >= stride or pyb >= stride then
@@ -697,7 +707,7 @@ end
 
 # HZ53 O(log N) Synonym Group ID lookup for a UTF-8 slice (returns 0 if not in synonym graph).
 export func hz5_syn_group_slice(hz: Buffer, buf: Buffer, off: Int, len: Int) -> Int
-    if not hz5_ok(hz) or load_int(hz, 8) < 3 or len <= 0 then
+    if not hz5_ok(hz) or len <= 0 then
         return 0
     end
     var s_off: Int = load_int(hz, 144)
@@ -744,7 +754,7 @@ export func hz5_match_ctx_rule(hz: Buffer, cps: Buffer, pos: Int, n_cjk: Int, ou
     store_int(out32, 0, 0)
     store_int(out32, 8, 0)
     store_int(out32, 16, 0)
-    if not hz5_ok(hz) or load_int(hz, 8) < 3 then
+    if not hz5_ok(hz) then
         return 0
     end
     var c_off: Int = load_int(hz, 160)
@@ -2944,21 +2954,21 @@ end
 # =============================================================================
 
 export func hz5_l2b_count(hz: Buffer) -> Int
-    if not hz5_ok(hz) or load_int(hz, 8) < 4 then
+    if not hz5_ok(hz) then
         return 0
     end
     return load_int(hz, 208)
 end
 
 export func hz5_l2c_bucket_cap(hz: Buffer) -> Int
-    if not hz5_ok(hz) or load_int(hz, 8) < 4 then
+    if not hz5_ok(hz) then
         return 0
     end
     return load_int(hz, 224)
 end
 
 export func hz5_l2b_poly_lookup(hz: Buffer, target_cp: Int, cue_cp: Int, is_left: Int, out24: Buffer) -> Int
-    if not hz5_ok(hz) or load_int(hz, 8) < 4 then
+    if not hz5_ok(hz) then
         return 0
     end
     var p_off: Int = load_int(hz, 200)
@@ -3052,7 +3062,7 @@ export func hz5_l2c_fuzzy_correct(
     store_int(out_meta32, 8, -1)
     store_int(out_meta32, 16, 0)
     store_int(out_meta32, 24, 0)
-    if not hz5_ok(hz) or load_int(hz, 8) < 4 then
+    if not hz5_ok(hz) then
         return 0
     end
     var l1_off: Int = load_int(hz, 24)
@@ -3106,7 +3116,6 @@ export func hz5_l2c_fuzzy_correct(
     var cand_off: Int = load_int(hz, 232)
     var wp_off: Int = load_int(hz, 176)
     var w_off: Int = load_int(hz, 56)
-    var ext_off: Int = load_int(hz, 192)
     if tbl_off <= 0 or cap <= 0 then
         return 0
     end
@@ -3142,11 +3151,11 @@ export func hz5_l2c_fuzzy_correct(
     while ci < f_cnt do
         var l2_idx: Int = load_u32(hz, cand_off + bit_shl(f_off + ci, 2))
         var ro: Int = w_off + bit_shl(l2_idx, 5)
-        var eo: Int = ext_off + bit_shl(l2_idx, 4)
-        var c_dom: Int = load_u32(hz, ro + 16)
-        var poff: Int = load_u32(hz, eo + 0)
-        var plen: Int = load_u32(hz, eo + 4)
-        var jmf: Int = load_u32(hz, eo + 8)
+        var c_dom: Int = bit_and(load_u32(hz, ro + 16), 65535)
+        var jmf: Int = load_u32(hz, ro + 20)
+        var wp_pk: Int = load_u32(hz, ro + 28)
+        var poff: Int = bit_and(wp_pk, 16777215)
+        var plen: Int = bit_shr(wp_pk, 24)
         var ftier: Int = bit_and(bit_shr(jmf, 24), 255)
         var is_ex: Bool = false
         if plen == slen then

@@ -714,8 +714,8 @@ func append_gloss_bytes(pool: Buffer, pool_pos: Buffer, s: Bytes, out_ol: Buffer
     store_int(out_ol, 8, n)
 end
 
-# Iterative in-place heapsort of 32-byte L2 records + parallel 16-byte l2_ext records sorted ascending by key62.
-func swap_l2_rec(buf: Buffer, ext: Buffer, i: Int, j: Int) -> Unit
+# Iterative in-place heapsort of 32-byte fused HZ54-Turbo L2 records sorted ascending by key62.
+func swap_l2_rec(buf: Buffer, i: Int, j: Int) -> Unit
     var oi: Int = i * 32
     var oj: Int = j * 32
     var k: Int = 0
@@ -726,19 +726,9 @@ func swap_l2_rec(buf: Buffer, ext: Buffer, i: Int, j: Int) -> Unit
         store_int(buf, oj + k, a)
         k = k + 8
     end
-    var ei: Int = i * 16
-    var ej: Int = j * 16
-    var ea0: Int = load_int(ext, ei)
-    var eb0: Int = load_int(ext, ej)
-    store_int(ext, ei, eb0)
-    store_int(ext, ej, ea0)
-    var ea1: Int = load_int(ext, ei + 8)
-    var eb1: Int = load_int(ext, ej + 8)
-    store_int(ext, ei + 8, eb1)
-    store_int(ext, ej + 8, ea1)
 end
 
-func sift_down_l2(buf: Buffer, ext: Buffer, start: Int, end_excl: Int) -> Unit
+func sift_down_l2(buf: Buffer, start: Int, end_excl: Int) -> Unit
     var root: Int = start
     while root * 2 + 1 < end_excl do
         var child: Int = root * 2 + 1
@@ -752,24 +742,24 @@ func sift_down_l2(buf: Buffer, ext: Buffer, start: Int, end_excl: Int) -> Unit
         if sw == root then
             return
         end
-        swap_l2_rec(buf, ext, root, sw)
+        swap_l2_rec(buf, root, sw)
         root = sw
     end
 end
 
-func heapsort_l2(buf: Buffer, ext: Buffer, n: Int) -> Unit
+func heapsort_l2(buf: Buffer, n: Int) -> Unit
     if n <= 1 then
         return
     end
     var start: Int = (n - 2) / 2
     while start >= 0 do
-        sift_down_l2(buf, ext, start, n)
+        sift_down_l2(buf, start, n)
         start = start - 1
     end
     var end_i: Int = n - 1
     while end_i > 0 do
-        swap_l2_rec(buf, ext, end_i, 0)
-        sift_down_l2(buf, ext, 0, end_i)
+        swap_l2_rec(buf, end_i, 0)
+        sift_down_l2(buf, 0, end_i)
         end_i = end_i - 1
     end
 end
@@ -2578,9 +2568,8 @@ func main() -> Int
         idx = idx + 1
     end
 
-    # ---- 10. Compact, Remap Pinyin IDs & Parallel Heapsort (L2 Word Table + l2_ext) ----
+    # ---- 10. Compact, Remap Pinyin IDs & Fuse into Single 32B Cache-Line L2 Records (Zero l2_ext!) ----
     var l2_buf: Buffer = buffer_new(l2_total * 32 + 64)
-    var l2_ext_buf: Buffer = buffer_new(l2_total * 16 + 64)
     var l2_w: Int = 0
     var s_i: Int = 0
     while s_i < l2_ht_cap do
@@ -2599,19 +2588,49 @@ func main() -> Int
                 end
                 ci = ci + 1
             end
+            var dom16: Int = bit_and(u32_get(l2_ht, s_i * 32 + 16), 65535)
+            var qflg8: Int = bit_and(u32_get(l2_ht, s_i * 32 + 20), 255)
+            var goff24: Int = u32_get(l2_ht, s_i * 32 + 24)
+            var glen8: Int = u32_get(l2_ht, s_i * 32 + 28)
+            var woff24: Int = u32_get(l2_ht_ext, s_i * 16 + 0)
+            var wlen8: Int = u32_get(l2_ht_ext, s_i * 16 + 4)
+            var jmf32: Int = u32_get(l2_ht_ext, s_i * 16 + 8)
+            if goff24 > 16777215 or glen8 > 255 or woff24 > 16777215 or wlen8 > 255 then
+                out_ln("FAIL_HZ54_TURBO_PACK_BOUNDS")
+                return 3
+            end
             store_int(l2_buf, l2_w * 32 + 0, hk)
             store_int(l2_buf, l2_w * 32 + 8, new_ppyt)
-            u32_set(l2_buf, l2_w * 32 + 16, u32_get(l2_ht, s_i * 32 + 16))
-            u32_set(l2_buf, l2_w * 32 + 20, bit_and(u32_get(l2_ht, s_i * 32 + 20), 255))
-            u32_set(l2_buf, l2_w * 32 + 24, u32_get(l2_ht, s_i * 32 + 24))
-            u32_set(l2_buf, l2_w * 32 + 28, u32_get(l2_ht, s_i * 32 + 28))
-            store_int(l2_ext_buf, l2_w * 16 + 0, load_int(l2_ht_ext, s_i * 16 + 0))
-            store_int(l2_ext_buf, l2_w * 16 + 8, load_int(l2_ht_ext, s_i * 16 + 8))
+            u32_set(l2_buf, l2_w * 32 + 16, bit_or(dom16, bit_shl(qflg8, 16)))
+            u32_set(l2_buf, l2_w * 32 + 20, jmf32)
+            u32_set(l2_buf, l2_w * 32 + 24, bit_or(bit_and(goff24, 16777215), bit_shl(bit_and(glen8, 255), 24)))
+            u32_set(l2_buf, l2_w * 32 + 28, bit_or(bit_and(woff24, 16777215), bit_shl(bit_and(wlen8, 255), 24)))
             l2_w = l2_w + 1
         end
         s_i = s_i + 1
     end
-    heapsort_l2(l2_buf, l2_ext_buf, l2_w)
+    heapsort_l2(l2_buf, l2_w)
+
+    # Build O(1) 14-bit-tagged open-addressing L2 hash index (`262,144 x u32 = 1.0 MiB`):
+    # Each slot = `(l2_idx + 1) | (tag14 << 18)` (0 = empty; miss touches 1 cache line only!)
+    var l2_hash_cap: Int = 262144
+    var l2_hash_mask: Int = l2_hash_cap - 1
+    if l2_w >= 262143 then
+        out_ln("FAIL_HZ54_TURBO_L2_HASH_CAP")
+        return 4
+    end
+    var l2_hash_buf: Buffer = buffer_new(l2_hash_cap * 4)
+    var hi_l2: Int = 0
+    while hi_l2 < l2_w do
+        var hk_l2: Int = load_int(l2_buf, hi_l2 * 32)
+        var tag14: Int = bit_and(bit_shr(hk_l2, 18), 16383)
+        var slot_h: Int = bit_and(hk_l2, l2_hash_mask)
+        while u32_get(l2_hash_buf, slot_h * 4) != 0 do
+            slot_h = bit_and(slot_h + 1, l2_hash_mask)
+        end
+        u32_set(l2_hash_buf, slot_h * 4, bit_or(hi_l2 + 1, bit_shl(tag14, 18)))
+        hi_l2 = hi_l2 + 1
+    end
 
     # ---- 11. Build L3 Extended CJK Table (sorted naturally by cp 0..212991!) ----
     var l3_cnt: Int = 0
@@ -2859,11 +2878,12 @@ func main() -> Int
 
     var li: Int = 0
     while li < l2_w do
-        var woff_i: Int = u32_get(l2_ext_buf, li * 16 + 0)
-        var wlen_i: Int = u32_get(l2_ext_buf, li * 16 + 4)
-        var jmf_i: Int = u32_get(l2_ext_buf, li * 16 + 8)
+        var wp_pk: Int = u32_get(l2_buf, li * 32 + 28)
+        var woff_i: Int = bit_and(wp_pk, 16777215)
+        var wlen_i: Int = bit_shr(wp_pk, 24)
+        var jmf_i: Int = u32_get(l2_buf, li * 32 + 20)
         var ftier_i: Int = bit_and(bit_shr(jmf_i, 24), 255)
-        var dom_i: Int = u32_get(l2_buf, li * 32 + 16)
+        var dom_i: Int = bit_and(u32_get(l2_buf, li * 32 + 16), 65535)
         var ppyt_i: Int = load_int(l2_buf, li * 32 + 8)
         if wlen_i >= 6 and wlen_i <= 18 then
             var nc_i: Int = 0
@@ -3048,9 +3068,13 @@ func main() -> Int
         si_c = si_c + 1
     end
 
-    # ---- 13. Assemble 64-byte aligned Unified HZ54 Binary (320B Header + CRC-32 + SHA-256 + raw_buffer_view) ----
+    # ---- 13. Assemble 64B-Aligned Zero-Legacy `HZ54-Turbo (ver=5)` Binary ----
+    # File layout:
+    #   file[0..63]  : 64B `HZ54MMAP` zero-copy envelope ([48..63] = inline Jin Buffer header [payload_bytes, payload_bytes])
+    #   file[64..]   : `hz = raw_buffer_view(mmap_ptr + 48)` -> ALL offsets inside `hz[0..319]` are relative to `hz[0]`!
     var gloss_len: Int = load_int(pool_pos, 0)
     var word_pool_len: Int = load_int(wpool_pos, 0)
+    var env_len: Int = 64
     var hdr_len: Int = 320
     var l1_pack_off: Int = hdr_len
     var l1_aux_off: Int = align64(l1_pack_off + l1_count * 8)
@@ -3063,78 +3087,92 @@ func main() -> Int
     var syn_off: Int = align64(py_conf_off + py_conf_len)
     var ctx_off: Int = align64(syn_off + syn_cnt * 16)
     var word_pool_off: Int = align64(ctx_off + ctx_cnt * 24)
-    var l2_ext_off: Int = align64(word_pool_off + word_pool_len)
-    var l2b_poly_off: Int = align64(l2_ext_off + l2_w * 16)
+    var l2_hash_off: Int = align64(word_pool_off + word_pool_len)
+    var l2b_poly_off: Int = align64(l2_hash_off + l2_hash_cap * 4)
     var l2c_tbl_off: Int = align64(l2b_poly_off + l2b_w * 24)
     var l2c_cand_off: Int = align64(l2c_tbl_off + l2c_cap * 16)
-    var total_bytes: Int = align64(l2c_cand_off + l2c_cand_pos * 4)
+    var payload_bytes: Int = align64(l2c_cand_off + l2c_cand_pos * 4)
+    var total_bytes: Int = env_len + payload_bytes
 
     var out: Buffer = buffer_new(total_bytes)
-    var _c1: Int = fm.os_memcpy_raw(c_buffer_address(out) + l1_pack_off, c_buffer_address(l1_pack), l1_count * 8)
-    var _c2: Int = fm.os_memcpy_raw(c_buffer_address(out) + l1_aux_off, c_buffer_address(l1_aux), l1_count * 8)
-    var _c3: Int = fm.os_memcpy_raw(c_buffer_address(out) + l1_gloss_off, c_buffer_address(l1_gloss_idx), l1_count * 8)
-    var _c4: Int = fm.os_memcpy_raw(c_buffer_address(out) + py_tbl_off, c_buffer_address(py_tbl), py_tbl_len)
-    var _c5: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2_word_off, c_buffer_address(l2_buf), l2_w * 32)
-    var _c6: Int = fm.os_memcpy_raw(c_buffer_address(out) + l3_ext_off, c_buffer_address(l3_buf), l3_w * 16)
-    var _c7: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2_gloss_off, c_buffer_address(gloss_pool), gloss_len)
-    var _c8: Int = fm.os_memcpy_raw(c_buffer_address(out) + py_conf_off, c_buffer_address(py_conf), py_conf_len)
-    var _c9: Int = fm.os_memcpy_raw(c_buffer_address(out) + syn_off, c_buffer_address(syn_buf), syn_cnt * 16)
-    var _c10: Int = fm.os_memcpy_raw(c_buffer_address(out) + ctx_off, c_buffer_address(ctx_buf), ctx_cnt * 24)
-    var _c11: Int = fm.os_memcpy_raw(c_buffer_address(out) + word_pool_off, c_buffer_address(word_pool), word_pool_len)
-    var _c12: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2_ext_off, c_buffer_address(l2_ext_buf), l2_w * 16)
-    var _c13: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2b_poly_off, c_buffer_address(l2b_buf), l2b_w * 24)
-    var _c14: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2c_tbl_off, c_buffer_address(l2c_tbl), l2c_cap * 16)
-    var _c15: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2c_cand_off, c_buffer_address(l2c_cand_buf), l2c_cand_pos * 4)
+    var hz_base: Int = c_buffer_address(out) + env_len
+    var _c1: Int = fm.os_memcpy_raw(hz_base + l1_pack_off, c_buffer_address(l1_pack), l1_count * 8)
+    var _c2: Int = fm.os_memcpy_raw(hz_base + l1_aux_off, c_buffer_address(l1_aux), l1_count * 8)
+    var _c3: Int = fm.os_memcpy_raw(hz_base + l1_gloss_off, c_buffer_address(l1_gloss_idx), l1_count * 8)
+    var _c4: Int = fm.os_memcpy_raw(hz_base + py_tbl_off, c_buffer_address(py_tbl), py_tbl_len)
+    var _c5: Int = fm.os_memcpy_raw(hz_base + l2_word_off, c_buffer_address(l2_buf), l2_w * 32)
+    var _c6: Int = fm.os_memcpy_raw(hz_base + l3_ext_off, c_buffer_address(l3_buf), l3_w * 16)
+    var _c7: Int = fm.os_memcpy_raw(hz_base + l2_gloss_off, c_buffer_address(gloss_pool), gloss_len)
+    var _c8: Int = fm.os_memcpy_raw(hz_base + py_conf_off, c_buffer_address(py_conf), py_conf_len)
+    var _c9: Int = fm.os_memcpy_raw(hz_base + syn_off, c_buffer_address(syn_buf), syn_cnt * 16)
+    var _c10: Int = fm.os_memcpy_raw(hz_base + ctx_off, c_buffer_address(ctx_buf), ctx_cnt * 24)
+    var _c11: Int = fm.os_memcpy_raw(hz_base + word_pool_off, c_buffer_address(word_pool), word_pool_len)
+    var _c12: Int = fm.os_memcpy_raw(hz_base + l2_hash_off, c_buffer_address(l2_hash_buf), l2_hash_cap * 4)
+    var _c13: Int = fm.os_memcpy_raw(hz_base + l2b_poly_off, c_buffer_address(l2b_buf), l2b_w * 24)
+    var _c14: Int = fm.os_memcpy_raw(hz_base + l2c_tbl_off, c_buffer_address(l2c_tbl), l2c_cap * 16)
+    var _c15: Int = fm.os_memcpy_raw(hz_base + l2c_cand_off, c_buffer_address(l2c_cand_buf), l2c_cand_pos * 4)
 
-    var payload_len: Int = total_bytes - hdr_len
-    var crc_val: Int = bit_and(crc.compute_buffer(out, hdr_len, payload_len), 4294967295)
+    var data_len: Int = payload_bytes - hdr_len
+    var crc_val: Int = bit_and(crc.compute_buffer(out, env_len + hdr_len, data_len), 4294967295)
     var sha32: Buffer = buffer_new(32)
-    var _sh: Int = sh.digest_into(buffer_bytes(out, hdr_len, payload_len), sha32)
+    var _sh: Int = sh.digest_into(buffer_bytes(out, env_len + hdr_len, data_len), sha32)
 
-    # Header (320 B): "HZ54\0\0\0\0" + Qi HZ52/HZ53 compatible [0..175] + Jin Unified Extensions [176..319]
+    # 64B Zero-Copy Mmap Envelope `out[0..63]`: "HZ54MMAP" + total_bytes + ver=5 + inline Jin Buffer header [48..63]
     buffer_set(out, 0, to_byte(72))
     buffer_set(out, 1, to_byte(90))
     buffer_set(out, 2, to_byte(53))
     buffer_set(out, 3, to_byte(52))
-    store_int(out, 8, 4)
-    store_int(out, 16, l1_count)
-    store_int(out, 24, l1_pack_off)
-    store_int(out, 32, l1_aux_off)
-    store_int(out, 40, py_tbl_off)
-    store_int(out, 48, n_py + 1)
-    store_int(out, 56, l2_word_off)
-    store_int(out, 64, l2_w)
-    store_int(out, 72, l2_gloss_off)
-    store_int(out, 80, gloss_len)
-    store_int(out, 88, l3_ext_off)
-    store_int(out, 96, l3_w)
-    store_int(out, 104, l1_gloss_off)
-    store_int(out, 112, total_bytes)
-    store_int(out, 120, crc_val)
-    store_int(out, 128, py_conf_off)
-    store_int(out, 136, py_stride)
-    store_int(out, 144, syn_off)
-    store_int(out, 152, syn_cnt)
-    store_int(out, 160, ctx_off)
-    store_int(out, 168, ctx_cnt)
-    store_int(out, 176, word_pool_off)
-    store_int(out, 184, word_pool_len)
-    store_int(out, 192, l2_ext_off)
-    store_int(out, 200, l2b_poly_off)
-    store_int(out, 208, l2b_w)
-    store_int(out, 216, l2c_tbl_off)
-    store_int(out, 224, l2c_cap)
-    store_int(out, 232, l2c_cand_off)
-    store_int(out, 240, l2c_cand_pos)
-    store_int(out, 248, hdr_len)
+    buffer_set(out, 4, to_byte(77))
+    buffer_set(out, 5, to_byte(77))
+    buffer_set(out, 6, to_byte(65))
+    buffer_set(out, 7, to_byte(80))
+    store_int(out, 8, total_bytes)
+    store_int(out, 16, 5)
+    store_int(out, 48, payload_bytes)
+    store_int(out, 56, payload_bytes)
+
+    # 320B Payload-Relative Header `out[64..383]` (`hz[0..319]`)
+    buffer_set(out, env_len + 0, to_byte(72))
+    buffer_set(out, env_len + 1, to_byte(90))
+    buffer_set(out, env_len + 2, to_byte(53))
+    buffer_set(out, env_len + 3, to_byte(52))
+    store_int(out, env_len + 8, 5)
+    store_int(out, env_len + 16, l1_count)
+    store_int(out, env_len + 24, l1_pack_off)
+    store_int(out, env_len + 32, l1_aux_off)
+    store_int(out, env_len + 40, py_tbl_off)
+    store_int(out, env_len + 48, n_py + 1)
+    store_int(out, env_len + 56, l2_word_off)
+    store_int(out, env_len + 64, l2_w)
+    store_int(out, env_len + 72, l2_gloss_off)
+    store_int(out, env_len + 80, gloss_len)
+    store_int(out, env_len + 88, l3_ext_off)
+    store_int(out, env_len + 96, l3_w)
+    store_int(out, env_len + 104, l1_gloss_off)
+    store_int(out, env_len + 112, payload_bytes)
+    store_int(out, env_len + 120, crc_val)
+    store_int(out, env_len + 128, py_conf_off)
+    store_int(out, env_len + 136, py_stride)
+    store_int(out, env_len + 144, syn_off)
+    store_int(out, env_len + 152, syn_cnt)
+    store_int(out, env_len + 160, ctx_off)
+    store_int(out, env_len + 168, ctx_cnt)
+    store_int(out, env_len + 176, word_pool_off)
+    store_int(out, env_len + 184, word_pool_len)
+    store_int(out, env_len + 192, l2_hash_off)
+    store_int(out, env_len + 200, l2b_poly_off)
+    store_int(out, env_len + 208, l2b_w)
+    store_int(out, env_len + 216, l2c_tbl_off)
+    store_int(out, env_len + 224, l2c_cap)
+    store_int(out, env_len + 232, l2c_cand_off)
+    store_int(out, env_len + 240, l2c_cand_pos)
+    store_int(out, env_len + 248, hdr_len)
     var shi: Int = 0
     while shi < 32 do
-        buffer_set(out, 256 + shi, buffer_get(sha32, shi))
+        buffer_set(out, env_len + 256 + shi, buffer_get(sha32, shi))
         shi = shi + 1
     end
-    # Inline Jin Buffer header at [304..319] -> `raw_buffer_view(mmap_ptr + 304)` zero-copy!
-    store_int(out, 304, payload_len)
-    store_int(out, 312, payload_len)
+    store_int(out, env_len + 288, l2_hash_cap)
 
     var wrc: Int = fm.write_buffer_overwrite(out_path, out, total_bytes)
     if wrc != 0 then
