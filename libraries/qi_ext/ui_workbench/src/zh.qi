@@ -1,0 +1,31 @@
+模块 ui_workbench_zh
+
+导入 qi_ext.ui_workbench 作为 ui
+导入 qi_std.bytes 作为 bytes
+
+// 奇语言官方桌面工作台纯中文双语接口（QIOS v6 · 雪白丹顶鹤桌面）
+
+公开 函数 新建工作台(会话号: 整数) -> ui.UiWorkbenchState {
+    返回 ui.default_workbench_state(会话号)
+}
+
+公开 函数 裁决界面变更(守卫帧: ui.UiSessionGuardPod64) -> ui.UiGuardDecision32 {
+    返回 ui.guard_ui_mutation(守卫帧)
+}
+
+公开 函数 计算虚拟视窗(总条数: 整数, 顶索引: 整数, 视窗行数: 整数, 预渲染缓冲: 整数) -> ui.UiViewportWindow32 {
+    返回 ui.compute_virtual_window(总条数, 顶索引, 视窗行数, 预渲染缓冲)
+}
+
+公开 函数 构建界面树(状态: ui.UiWorkbenchState) -> 列表<ui.UiNode> {
+    返回 ui.build_workbench_tree(状态)
+}
+
+公开 函数 生成增量补丁(旧树: 列表<ui.UiNode>, 新树: 列表<ui.UiNode>) -> 列表<ui.UiPatchOp64> {
+    返回 ui.diff_ui_trees(旧树, 新树)
+}
+
+公开 函数 编码二进制补丁帧(会话号: 整数, 代际号: 整数, 补丁列表: 列表<ui.UiPatchOp64>) -> 整数 {
+    变量 帧 = ui.encode_qios_v6_diff_frame(会话号, 代际号, 补丁列表)
+    返回 bytes.length(帧)
+}

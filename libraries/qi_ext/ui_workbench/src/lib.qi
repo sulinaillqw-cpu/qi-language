@@ -1,0 +1,467 @@
+module ui_workbench
+
+import qi_std.bytes as bytes
+import qi_std.hash as hash
+
+// =============================================================================
+// Official Qi External Library: `qi_ext/ui_workbench` (QIOS v6 — Qi v2.7.0-native)
+//
+// Deterministic Declarative Desktop UI State Tree & Binary Incremental Diff
+// Protocol designed for lianyi code ("Snow-White Red-Crowned Crane" workbench):
+//   - Zero `unsafe`, 100% pure functional, 0 B steady-state Arena drift;
+//   - Four primary workspaces (Chat / Code Diff / Task Graph / Console),
+//     collapsible dual sidebars, virtualized long message stream, auto-collapsed
+//     completed thinking chains, slash-command palette & unsaved draft composer;
+//   - Language-level `generation` monotonicity + `DraftOwner` isolation so
+//     background refreshes NEVER overwrite unsaved user input and late async
+//     callbacks NEVER pollute the active session!
+// =============================================================================
+
+// ---- Workspaces ----
+pub const WS_CHAT: Int = 0
+pub const WS_CODE_DIFF: Int = 1
+pub const WS_TASK_GRAPH: Int = 2
+pub const WS_CONSOLE: Int = 3
+
+// ---- Draft Owners (strict isolation) ----
+pub const DRAFT_OWNER_NONE: Int = 0
+pub const DRAFT_OWNER_USER_COMPOSER: Int = 1
+pub const DRAFT_OWNER_USER_DIFF_EDITOR: Int = 2
+pub const DRAFT_OWNER_SYSTEM_BG: Int = 3
+
+// ---- UI Mutation Event Kinds ----
+pub const EVT_PASSIVE_TELEMETRY: Int = 0   // Non-destructive status / progress / metrics
+pub const EVT_STREAM_APPEND: Int = 1       // Append assistant token/chunk to message stream
+pub const EVT_DRAFT_REPLACE: Int = 2       // Replace composer / editor text buffer
+pub const EVT_SESSION_SWITCH: Int = 3      // Explicit user switch to another session
+pub const EVT_LAYOUT_TOGGLE: Int = 4       // Collapse/expand sidebar, thinking chain, slash palette
+pub const EVT_DRAFT_COMMIT: Int = 5        // Explicit user submit/save clearing dirty flag
+
+// ---- UI Guard Actions ----
+pub const UI_DROP_STALE: Int = 0           // Discard late / stale async callback
+pub const UI_APPLY: Int = 1                // Safe to apply directly to active tree
+pub const UI_BUFFER_BACKGROUND: Int = 2    // Keep telemetry/stream in inactive session ring only
+pub const UI_REJECT_DRAFT_CONFLICT: Int = 3 // Hard block: background attempted to overwrite unsaved draft!
+
+// ---- QIOS v6 Binary Patch Opcodes ----
+pub const PATCH_NOOP: Int = 0
+pub const PATCH_MOUNT: Int = 1
+pub const PATCH_UPDATE_PROPS: Int = 2
+pub const PATCH_UPDATE_TEXT: Int = 3
+pub const PATCH_REORDER: Int = 4
+pub const PATCH_UNMOUNT: Int = 5
+pub const PATCH_SCROLL_WINDOW: Int = 6
+
+// ---- Declarative Node Kinds ----
+pub const NODE_WORKBENCH_ROOT: Int = 1
+pub const NODE_LEFT_SIDEBAR: Int = 2
+pub const NODE_RIGHT_SIDEBAR: Int = 3
+pub const NODE_MESSAGE_STREAM: Int = 4
+pub const NODE_THINK_CHAIN: Int = 5
+pub const NODE_CODE_DIFF: Int = 6
+pub const NODE_SLASH_PALETTE: Int = 7
+pub const NODE_COMPOSER: Int = 8
+pub const NODE_STATUS_BAR: Int = 9
+
+// ---- Node Flag Bits ----
+pub const FLAG_VISIBLE: Int = 1
+pub const FLAG_COLLAPSED: Int = 2
+pub const FLAG_DIRTY: Int = 4
+pub const FLAG_FOCUSED: Int = 8
+pub const FLAG_VIRTUALIZED: Int = 16
+
+/// 64-byte C99 POD for nanosecond W^X JIT / Universal AVX-512F DLUT1 UI mutation gating.
+@layout(c, size = 64)
+pub struct UiSessionGuardPod64 {
+    active_session_id: Int
+    active_generation: Int
+    incoming_session_id: Int
+    incoming_generation: Int
+    draft_owner: Int
+    incoming_writer: Int
+    draft_dirty: Int
+    event_kind: Int
+}
+
+/// 32-byte C99 POD decision returned to Jin native UI compositor.
+@layout(c, size = 32)
+pub struct UiGuardDecision32 {
+    action: Int           // 0=DROP_STALE, 1=APPLY, 2=BUFFER_BACKGROUND, 3=REJECT_DRAFT_CONFLICT
+    reason_code: Int      // 0=OK, 101=WRONG_SESSION_DROP, 102=STALE_GEN_DROP, 103=DRAFT_PROTECTED, 104=BG_BUFFERED
+    preserve_draft: Int   // 1 = renderer MUST keep local draft buffer untouched
+    next_generation: Int  // Monotonic generation counter to commit
+}
+
+/// 32-byte C99 POD virtual scrolling window descriptor.
+@layout(c, size = 32)
+pub struct UiViewportWindow32 {
+    first_idx: Int
+    last_idx: Int
+    rendered_count: Int
+    pinned_bottom: Int
+}
+
+/// 64-byte C99 POD incremental UI diff patch frame (direct QIOS v6 wire op for Jin renderer).
+@layout(c, size = 64)
+pub struct UiPatchOp64 {
+    op_kind: Int
+    node_id: Int
+    parent_id: Int
+    node_kind: Int
+    flags: Int
+    prop_a: Int
+    prop_b: Int
+    text_hash: Int
+}
+
+/// Pure functional declarative UI node.
+pub struct UiNode {
+    node_id: Int
+    parent_id: Int
+    node_kind: Int
+    flags: Int
+    prop_a: Int
+    prop_b: Int
+    text_hash: Int
+}
+
+/// Complete pure-functional snapshot of the desktop workbench.
+pub struct UiWorkbenchState {
+    session_id: Int
+    generation: Int
+    active_workspace: Int
+    left_sidebar_open: Bool
+    right_sidebar_open: Bool
+    slash_palette_open: Bool
+    total_messages: Int
+    scroll_top_idx: Int
+    viewport_rows: Int
+    thinking_active: Bool
+    thinking_steps: Int
+    diff_hunks: Int
+    draft_owner: Int
+    draft_dirty: Bool
+    draft_text: String
+}
+
+/// Static exhaustive `policy table` guarding EVERY UI mutation against:
+///   1. Late async callbacks from a previous session (`session_mismatch`),
+///   2. Out-of-order / stale generation callbacks (`incoming_generation < active_generation`),
+///   3. Background refresh overwriting unsaved user draft (`draft_dirty != 0 && writer != owner`).
+/// Compiles straight through W^X JIT & Universal AVX-512F `DLUT1` + `.jinpcc`!
+pub policy table guard_ui_mutation(g: UiSessionGuardPod64) -> UiGuardDecision32 {
+    // 1. Explicit user session switch always advances cleanly (unless unsaved draft replace conflict)
+    when g.event_kind == 3, g.incoming_writer == 1, g.draft_dirty == 0 => UiGuardDecision32(action: 1, reason_code: 10, preserve_draft: 0, next_generation: g.incoming_generation)
+    when g.event_kind == 3, g.incoming_writer == 1, g.draft_dirty != 0 => UiGuardDecision32(action: 1, reason_code: 11, preserve_draft: 1, next_generation: g.incoming_generation)
+
+    // 2. Cross-session isolation: late callbacks from inactive sessions NEVER pollute active UI!
+    when g.incoming_session_id != g.active_session_id, g.event_kind == 0 => UiGuardDecision32(action: 2, reason_code: 104, preserve_draft: 1, next_generation: g.active_generation)
+    when g.incoming_session_id != g.active_session_id, g.event_kind == 1 => UiGuardDecision32(action: 2, reason_code: 104, preserve_draft: 1, next_generation: g.active_generation)
+    when g.incoming_session_id != g.active_session_id => UiGuardDecision32(action: 0, reason_code: 101, preserve_draft: 1, next_generation: g.active_generation)
+
+    // 3. Generation monotonicity: late out-of-order async responses deterministically dropped!
+    when g.incoming_generation < g.active_generation => UiGuardDecision32(action: 0, reason_code: 102, preserve_draft: 1, next_generation: g.active_generation)
+
+    // 4. DraftOwner isolation: background/non-owner can NEVER overwrite dirty user composer/diff draft!
+    when g.event_kind == 2, g.draft_dirty != 0, g.draft_owner == 1, g.incoming_writer != 1 => UiGuardDecision32(action: 3, reason_code: 103, preserve_draft: 1, next_generation: g.active_generation)
+    when g.event_kind == 2, g.draft_dirty != 0, g.draft_owner == 2, g.incoming_writer != 2 => UiGuardDecision32(action: 3, reason_code: 103, preserve_draft: 1, next_generation: g.active_generation)
+    when g.event_kind == 2, g.incoming_writer == 3, g.draft_dirty != 0 => UiGuardDecision32(action: 3, reason_code: 103, preserve_draft: 1, next_generation: g.active_generation)
+
+    // 5. Explicit user draft commit by owner clears draft safely
+    when g.event_kind == 5, g.incoming_writer == 1, g.draft_owner == 1 => UiGuardDecision32(action: 1, reason_code: 20, preserve_draft: 0, next_generation: g.incoming_generation)
+    when g.event_kind == 5, g.incoming_writer == 2, g.draft_owner == 2 => UiGuardDecision32(action: 1, reason_code: 20, preserve_draft: 0, next_generation: g.incoming_generation)
+    when g.event_kind == 5 => UiGuardDecision32(action: 3, reason_code: 105, preserve_draft: 1, next_generation: g.active_generation)
+
+    // 6. Owner editing own draft -> apply cleanly
+    when g.event_kind == 2, g.incoming_writer == 1 => UiGuardDecision32(action: 1, reason_code: 21, preserve_draft: 0, next_generation: g.incoming_generation)
+    when g.event_kind == 2, g.incoming_writer == 2 => UiGuardDecision32(action: 1, reason_code: 21, preserve_draft: 0, next_generation: g.incoming_generation)
+
+    // 7. Safe layout toggle / stream append / telemetry with valid generation -> apply while preserving dirty draft!
+    when g.draft_dirty != 0 => UiGuardDecision32(action: 1, reason_code: 0, preserve_draft: 1, next_generation: g.incoming_generation)
+    default => UiGuardDecision32(action: 1, reason_code: 0, preserve_draft: 0, next_generation: g.incoming_generation)
+}
+
+/// Scalar packed evaluator for offline `qi-native replay` golden datasets:
+/// Returns `action * 10000 + preserve_draft * 1000 + reason_code`.
+pub fun eval_ui_guard_code(
+    active_session_id: Int,
+    active_generation: Int,
+    incoming_session_id: Int,
+    incoming_generation: Int,
+    draft_owner: Int,
+    incoming_writer: Int,
+    draft_dirty: Int,
+    event_kind: Int
+) -> Int {
+    let g = UiSessionGuardPod64(
+        active_session_id: active_session_id,
+        active_generation: active_generation,
+        incoming_session_id: incoming_session_id,
+        incoming_generation: incoming_generation,
+        draft_owner: draft_owner,
+        incoming_writer: incoming_writer,
+        draft_dirty: draft_dirty,
+        event_kind: event_kind
+    )
+    let d = guard_ui_mutation(g)
+    return d.action * 10000 + d.preserve_draft * 1000 + d.reason_code
+}
+
+/// Deterministic virtual-scrolling window calculator with overscan padding (for 10,000+ message streams).
+pub fun compute_virtual_window(total_items: Int, scroll_top: Int, viewport_rows: Int, overscan: Int) -> UiViewportWindow32 {
+    if total_items <= 0 || viewport_rows <= 0 {
+        return UiViewportWindow32(first_idx: 0, last_idx: 0, rendered_count: 0, pinned_bottom: 1)
+    }
+    let st = scroll_top
+    if st < 0 { st = 0 }
+    if st >= total_items { st = total_items - 1 }
+    let ov = if overscan < 0 { 0 } else { overscan }
+    let first = st - ov
+    if first < 0 { first = 0 }
+    let last = st + viewport_rows + ov
+    if last > total_items { last = total_items }
+    let pinned = if st + viewport_rows >= total_items { 1 } else { 0 }
+    return UiViewportWindow32(
+        first_idx: first,
+        last_idx: last,
+        rendered_count: last - first,
+        pinned_bottom: pinned
+    )
+}
+
+/// Deterministic overflow-free 62-bit positive text hash for O(1) UI text change detection.
+pub fun hash_ui_text62(text: String) -> Int {
+    let n = string_length(text)
+    let h = 2166136261
+    let i = 0
+    while i < n {
+        let cp = string_char_at(text, i)
+        let hi = (h >> 22) & 2147483647
+        let lo = h & 4194303
+        h = ((lo * 131071 + hi * 65521 + cp + 17) ^ (lo << 19)) & 4611686018427387903
+        i = i + 1
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+/// Create default "Snow-White Red-Crowned Crane" workbench snapshot.
+pub fun default_workbench_state(session_id: Int) -> UiWorkbenchState {
+    return UiWorkbenchState(
+        session_id: session_id,
+        generation: 1,
+        active_workspace: WS_CHAT,
+        left_sidebar_open: true,
+        right_sidebar_open: true,
+        slash_palette_open: false,
+        total_messages: 0,
+        scroll_top_idx: 0,
+        viewport_rows: 24,
+        thinking_active: false,
+        thinking_steps: 0,
+        diff_hunks: 0,
+        draft_owner: DRAFT_OWNER_NONE,
+        draft_dirty: false,
+        draft_text: ""
+    )
+}
+
+/// Pure functional declarative UI tree synthesis (zero DOM mutation, zero side effects).
+pub fun build_workbench_tree(st: UiWorkbenchState) -> List<UiNode> {
+    let nodes = List<UiNode>()
+    let win = compute_virtual_window(st.total_messages, st.scroll_top_idx, st.viewport_rows, 4)
+
+    // 1. Root workbench node
+    nodes = list_append(nodes, UiNode(
+        node_id: 1, parent_id: 0, node_kind: NODE_WORKBENCH_ROOT,
+        flags: FLAG_VISIBLE, prop_a: st.active_workspace, prop_b: st.generation, text_hash: st.session_id
+    ))
+    // 2. Left collapsible sidebar (sessions & file explorer)
+    let left_fl = if st.left_sidebar_open { FLAG_VISIBLE } else { FLAG_COLLAPSED }
+    nodes = list_append(nodes, UiNode(
+        node_id: 2, parent_id: 1, node_kind: NODE_LEFT_SIDEBAR,
+        flags: left_fl, prop_a: st.session_id, prop_b: 0, text_hash: 0
+    ))
+    // 3. Right collapsible sidebar (agent graph / verification inspector)
+    let right_fl = if st.right_sidebar_open { FLAG_VISIBLE } else { FLAG_COLLAPSED }
+    nodes = list_append(nodes, UiNode(
+        node_id: 3, parent_id: 1, node_kind: NODE_RIGHT_SIDEBAR,
+        flags: right_fl, prop_a: st.active_workspace, prop_b: 0, text_hash: 0
+    ))
+    // 4. Virtualized message stream (bounded window regardless of total_messages!)
+    nodes = list_append(nodes, UiNode(
+        node_id: 4, parent_id: 1, node_kind: NODE_MESSAGE_STREAM,
+        flags: FLAG_VISIBLE | FLAG_VIRTUALIZED,
+        prop_a: win.first_idx, prop_b: win.rendered_count, text_hash: st.total_messages
+    ))
+    // 5. Thinking chain panel: auto-collapses once thinking_active == false!
+    let think_fl = if st.thinking_steps <= 0 {
+        0
+    } else if st.thinking_active {
+        FLAG_VISIBLE
+    } else {
+        FLAG_VISIBLE | FLAG_COLLAPSED
+    }
+    nodes = list_append(nodes, UiNode(
+        node_id: 5, parent_id: 4, node_kind: NODE_THINK_CHAIN,
+        flags: think_fl, prop_a: st.thinking_steps, prop_b: if st.thinking_active { 1 } else { 0 }, text_hash: 0
+    ))
+    // 6. Code Diff panel (mounted/visible when WS_CODE_DIFF or diff_hunks > 0)
+    if st.active_workspace == WS_CODE_DIFF || st.diff_hunks > 0 {
+        let diff_fl = if st.active_workspace == WS_CODE_DIFF { FLAG_VISIBLE | FLAG_FOCUSED } else { FLAG_COLLAPSED }
+        nodes = list_append(nodes, UiNode(
+            node_id: 6, parent_id: 1, node_kind: NODE_CODE_DIFF,
+            flags: diff_fl, prop_a: st.diff_hunks, prop_b: 0, text_hash: 0
+        ))
+    }
+    // 7. Slash-command palette (mounted ONLY when open)
+    if st.slash_palette_open {
+        nodes = list_append(nodes, UiNode(
+            node_id: 7, parent_id: 1, node_kind: NODE_SLASH_PALETTE,
+            flags: FLAG_VISIBLE | FLAG_FOCUSED, prop_a: 1, prop_b: 0, text_hash: 0
+        ))
+    }
+    // 8. Protected user composer with DraftOwner & dirty state isolation
+    let comp_fl = FLAG_VISIBLE | (if st.draft_dirty { FLAG_DIRTY } else { 0 })
+    nodes = list_append(nodes, UiNode(
+        node_id: 8, parent_id: 1, node_kind: NODE_COMPOSER,
+        flags: comp_fl, prop_a: st.draft_owner, prop_b: string_length(st.draft_text),
+        text_hash: hash_ui_text62(st.draft_text)
+    ))
+    // 9. Status bar
+    nodes = list_append(nodes, UiNode(
+        node_id: 9, parent_id: 1, node_kind: NODE_STATUS_BAR,
+        flags: FLAG_VISIBLE, prop_a: st.generation, prop_b: win.pinned_bottom, text_hash: st.active_workspace
+    ))
+    return nodes
+}
+
+fun find_node_idx(nodes: List<UiNode>, nid: Int) -> Int {
+    let n = list_length(nodes)
+    let i = 0
+    while i < n {
+        if nodes[i].node_id == nid { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Deterministic incremental UI tree differ producing minimal `List<UiPatchOp64>` for Jin native renderer.
+pub fun diff_ui_trees(prev: List<UiNode>, next: List<UiNode>) -> List<UiPatchOp64> {
+    let patches = List<UiPatchOp64>()
+    let pn = list_length(prev)
+    let nn = list_length(next)
+
+    // 1. Detect unmounted nodes (present in prev, absent in next)
+    let i = 0
+    while i < pn {
+        let old = prev[i]
+        if find_node_idx(next, old.node_id) < 0 {
+            patches = list_append(patches, UiPatchOp64(
+                op_kind: PATCH_UNMOUNT, node_id: old.node_id, parent_id: old.parent_id,
+                node_kind: old.node_kind, flags: 0, prop_a: 0, prop_b: 0, text_hash: 0
+            ))
+        }
+        i = i + 1
+    }
+
+    // 2. Detect mounted / updated nodes
+    let j = 0
+    while j < nn {
+        let cur = next[j]
+        let oi = find_node_idx(prev, cur.node_id)
+        if oi < 0 {
+            patches = list_append(patches, UiPatchOp64(
+                op_kind: PATCH_MOUNT, node_id: cur.node_id, parent_id: cur.parent_id,
+                node_kind: cur.node_kind, flags: cur.flags, prop_a: cur.prop_a,
+                prop_b: cur.prop_b, text_hash: cur.text_hash
+            ))
+        } else {
+            let old = prev[oi]
+            let props_changed = old.parent_id != cur.parent_id || old.node_kind != cur.node_kind || old.flags != cur.flags || old.prop_a != cur.prop_a || old.prop_b != cur.prop_b
+            let text_changed = old.text_hash != cur.text_hash
+            if props_changed {
+                let opk = if cur.node_kind == NODE_MESSAGE_STREAM && old.flags == cur.flags && (old.prop_a != cur.prop_a || old.prop_b != cur.prop_b) {
+                    PATCH_SCROLL_WINDOW
+                } else {
+                    PATCH_UPDATE_PROPS
+                }
+                patches = list_append(patches, UiPatchOp64(
+                    op_kind: opk, node_id: cur.node_id, parent_id: cur.parent_id,
+                    node_kind: cur.node_kind, flags: cur.flags, prop_a: cur.prop_a,
+                    prop_b: cur.prop_b, text_hash: cur.text_hash
+                ))
+            } else if text_changed {
+                patches = list_append(patches, UiPatchOp64(
+                    op_kind: PATCH_UPDATE_TEXT, node_id: cur.node_id, parent_id: cur.parent_id,
+                    node_kind: cur.node_kind, flags: cur.flags, prop_a: cur.prop_a,
+                    prop_b: cur.prop_b, text_hash: cur.text_hash
+                ))
+            }
+        }
+        j = j + 1
+    }
+    return patches
+}
+
+fun push_u32_le(b: bytes.Bytes, v: Int) -> bytes.Bytes {
+    let out = b
+    out = bytes.push_u8(out, v & 255)
+    out = bytes.push_u8(out, (v >> 8) & 255)
+    out = bytes.push_u8(out, (v >> 16) & 255)
+    out = bytes.push_u8(out, (v >> 24) & 255)
+    return out
+}
+
+fun push_i64_le(b: bytes.Bytes, v: Int) -> bytes.Bytes {
+    let out = b
+    out = bytes.push_u8(out, v & 255)
+    out = bytes.push_u8(out, (v >> 8) & 255)
+    out = bytes.push_u8(out, (v >> 16) & 255)
+    out = bytes.push_u8(out, (v >> 24) & 255)
+    out = bytes.push_u8(out, (v >> 32) & 255)
+    out = bytes.push_u8(out, (v >> 40) & 255)
+    out = bytes.push_u8(out, (v >> 48) & 255)
+    out = bytes.push_u8(out, (v >> 56) & 255)
+    return out
+}
+
+/// Encode incremental UI diff batch into QIOS v6 zero-JSON binary wire frame for Jin native renderer:
+///   [0..3]   Magic "QIO6"
+///   [4..7]   u32 version = 6
+///   [8..15]  i64 session_id
+///   [16..23] i64 generation
+///   [24..31] i64 patch_count
+///   [32..]   patch_count * 64B `UiPatchOp64` records (exact C99 little-endian layout!)
+pub fun encode_qios_v6_diff_frame(session_id: Int, generation: Int, patches: List<UiPatchOp64>) -> bytes.Bytes {
+    let n = list_length(patches)
+    let buf = bytes.empty()
+    // "QIO6"
+    buf = bytes.push_u8(buf, 81)
+    buf = bytes.push_u8(buf, 73)
+    buf = bytes.push_u8(buf, 79)
+    buf = bytes.push_u8(buf, 54)
+    buf = push_u32_le(buf, 6)
+    buf = push_i64_le(buf, session_id)
+    buf = push_i64_le(buf, generation)
+    buf = push_i64_le(buf, n)
+    let i = 0
+    while i < n {
+        let p = patches[i]
+        buf = push_i64_le(buf, p.op_kind)
+        buf = push_i64_le(buf, p.node_id)
+        buf = push_i64_le(buf, p.parent_id)
+        buf = push_i64_le(buf, p.node_kind)
+        buf = push_i64_le(buf, p.flags)
+        buf = push_i64_le(buf, p.prop_a)
+        buf = push_i64_le(buf, p.prop_b)
+        buf = push_i64_le(buf, p.text_hash)
+        i = i + 1
+    }
+    return buf
+}
+
+/// Compute deterministic SHA-256 hex digest of a QIOS v6 diff batch for offline UI replay audit.
+pub fun qios_v6_frame_sha256(frame: bytes.Bytes) -> String {
+    return hash.sha256(bytes.to_hex(frame))
+}

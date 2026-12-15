@@ -1,0 +1,326 @@
+module wave_tool
+
+import bytes
+import hash
+import json
+
+// =============================================================================
+// Official Qi Standard Library: `qi_std.wave_tool` (Qi v2.7.0-native)
+//
+// Non-Token Wave-State Tool Invocation Protocol & PTX Grammar-Constrained
+// Logits Mask Bridge (100% aligned with Jin `stdlib/jin_llm_engine.lyi`):
+//   - Track A (Lianyi Native Model): Compact `JQN1-Binary` (`"JQN1"` + `"WTC1"`)
+//     zero-JSON binary action frame — zero escaping overhead;
+//   - Track B (External Cloud Model): Strict anti-smuggling JSON Function
+//     Calling validation (reuses `qi_std.json` duplicate-key rejection);
+//   - PTX Logits Mask Bridge: Deterministic grammar DFA `policy table` + exact
+//     `(vocab_size + 31) / 32` u32 bitmap words matching Jin Bare PTX 8.7
+//     `jin_v33_apply_logit_mask_f32` / `jin_v33_masked_argmax_f32`;
+//   - Both tracks produce bit-exact SHA-256 transcripts for 100% offline replay!
+// =============================================================================
+
+pub const WTC1_MAGIC: Int = 826496087        // "WTC1" little-endian (0x31435457)
+pub const WTC1_VERSION: Int = 1
+pub const JQN1_PKT_WAVE_TOOL: Int = 7
+
+// ---- Tool Execution Tracks ----
+pub const TRACK_JQN1_WAVE: Int = 0
+pub const TRACK_EXTERNAL_JSON: Int = 1
+
+// ---- Grammar DFA States (aligned with PTX Logits Mask profiles) ----
+pub const GSTATE_INIT: Int = 0
+pub const GSTATE_EXPECT_TOOL_ID: Int = 1
+pub const GSTATE_EXPECT_ARG_KEY: Int = 2
+pub const GSTATE_EXPECT_ARG_VAL: Int = 3
+pub const GSTATE_EXPECT_CLOSE: Int = 4
+pub const GSTATE_DONE: Int = 5
+pub const GSTATE_ERROR: Int = 9
+
+// ---- Token Class Masks for PTX Grammar Isolation ----
+pub const TOK_CLS_TOOL_ID: Int = 1
+pub const TOK_CLS_ARG_KEY: Int = 2
+pub const TOK_CLS_INT_LIT: Int = 4
+pub const TOK_CLS_STR_LIT: Int = 8
+pub const TOK_CLS_CLOSE_FRAME: Int = 16
+pub const TOK_CLS_SPECIAL_CTRL: Int = 32
+
+/// 64-byte C99 POD wave-state tool invocation frame (`JQN1-Binary` Track A payload header).
+@layout(c, size = 64)
+pub struct WaveToolCallPod64 {
+    magic_ver: Int      // low32 = WTC1_MAGIC, bits 32..47 = version(1)
+    tool_id: Int        // Deterministic numeric tool ID (0..65535)
+    call_seq: Int       // Monotonic per-session call sequence
+    arg_schema_id: Int  // Registered argument schema ID
+    arg0: Int           // Fast inline scalar arg0 (0 JSON parsing!)
+    arg1: Int           // Fast inline scalar arg1
+    arg_bytes_len: Int  // Length of trailing raw UTF-8/binary arg payload
+    flags: Int          // bit0=require_approval, bit1=idempotent, bit2=wave_native
+}
+
+/// 48-byte C99 POD input for Qi-driven PTX grammar-constrained logits masking step.
+@layout(c, size = 48)
+pub struct GrammarMaskStepPod48 {
+    dfa_state: Int           // Current grammar DFA state (0..5)
+    emitted_token_class: Int // Class of candidate/last token (1,2,4,8,16,32)
+    vocab_size: Int          // Model vocabulary size (e.g. 32768, 151936)
+    strict_mode: Int         // 1 = forbid special/control leakage tokens strictly
+    remaining_steps: Int     // Remaining grammar step budget
+    tool_whitelist_ok: Int   // 1 = candidate tool ID in authorized whitelist
+}
+
+/// 32-byte C99 POD decision driving Jin Bare PTX 8.7 `jin_v33_apply_logit_mask_f32`.
+@layout(c, size = 32)
+pub struct GrammarMaskDecision32 {
+    allow_emit: Int           // 1 = legal grammar transition, 0 = mask to -inf
+    next_dfa_state: Int       // Next grammar state (0..5 or 9=ERROR)
+    ptx_mask_profile_id: Int  // Allowed token-class bitmask for NEXT step's GPU u32 bitmap
+    reason_code: Int
+}
+
+/// Static exhaustive grammar-constrained logits mask `policy table` (scalar-parameter form,
+/// 100% compatible with both Pure-Qi v2.7 AVX-512F `DLUT1` + `.jinpcc` and frozen Rust oracle).
+pub policy table step_grammar_mask_rules(
+    dfa_state: Int,
+    emitted_token_class: Int,
+    vocab_size: Int,
+    strict_mode: Int,
+    remaining_steps: Int,
+    tool_whitelist_ok: Int
+) -> GrammarMaskDecision32 {
+    // 1. Hard step-budget / invalid vocab / special-token isolation guard
+    when remaining_steps <= 0 => GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 0, reason_code: 501)
+    when vocab_size <= 0 => GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 0, reason_code: 502)
+    when strict_mode >= 1, emitted_token_class >= 32 => GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 0, reason_code: 503)
+
+    // 2. State 0 (INIT) -> must open with authorized TOOL_ID (1)
+    when dfa_state == 0, emitted_token_class == 1, tool_whitelist_ok >= 1 => GrammarMaskDecision32(allow_emit: 1, next_dfa_state: 2, ptx_mask_profile_id: 18, reason_code: 0)
+    when dfa_state == 0, emitted_token_class == 1, tool_whitelist_ok == 0 => GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 0, reason_code: 504)
+    when dfa_state == 0 => GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 1, reason_code: 505)
+
+    // 3. State 2 (EXPECT_ARG_KEY or CLOSE_FRAME) -> ARG_KEY(2) moves to EXPECT_ARG_VAL(3); CLOSE(16) finishes!
+    when dfa_state == 2, emitted_token_class == 2 => GrammarMaskDecision32(allow_emit: 1, next_dfa_state: 3, ptx_mask_profile_id: 12, reason_code: 0)
+    when dfa_state == 2, emitted_token_class == 16 => GrammarMaskDecision32(allow_emit: 1, next_dfa_state: 5, ptx_mask_profile_id: 0, reason_code: 0)
+    when dfa_state == 2 => GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 18, reason_code: 506)
+
+    // 4. State 3 (EXPECT_ARG_VAL) -> accepts INT_LIT(4) or STR_LIT(8), returns to EXPECT_ARG_KEY/CLOSE(2)
+    when dfa_state == 3, emitted_token_class == 4 => GrammarMaskDecision32(allow_emit: 1, next_dfa_state: 2, ptx_mask_profile_id: 18, reason_code: 0)
+    when dfa_state == 3, emitted_token_class == 8 => GrammarMaskDecision32(allow_emit: 1, next_dfa_state: 2, ptx_mask_profile_id: 18, reason_code: 0)
+    when dfa_state == 3 => GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 12, reason_code: 507)
+
+    // 5. State 5 (DONE) -> no further tokens permitted in this tool frame
+    when dfa_state == 5 => GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 5, ptx_mask_profile_id: 0, reason_code: 508)
+    default => GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 0, reason_code: 509)
+}
+
+/// Zero-JSON 48B POD wrapper directly liftable to W^X JIT & Universal AVX-512F `DLUT1` + `.jinpcc`!
+pub fun step_grammar_mask(s: GrammarMaskStepPod48) -> GrammarMaskDecision32 {
+    if s.remaining_steps <= 0 { return GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 0, reason_code: 501) }
+    if s.vocab_size <= 0 { return GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 0, reason_code: 502) }
+    if s.strict_mode >= 1 && s.emitted_token_class >= 32 { return GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 0, reason_code: 503) }
+    if s.dfa_state == 0 {
+        if s.emitted_token_class == 1 {
+            if s.tool_whitelist_ok >= 1 { return GrammarMaskDecision32(allow_emit: 1, next_dfa_state: 2, ptx_mask_profile_id: 18, reason_code: 0) }
+            return GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 0, reason_code: 504)
+        }
+        return GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 1, reason_code: 505)
+    }
+    if s.dfa_state == 2 {
+        if s.emitted_token_class == 2 { return GrammarMaskDecision32(allow_emit: 1, next_dfa_state: 3, ptx_mask_profile_id: 12, reason_code: 0) }
+        if s.emitted_token_class == 16 { return GrammarMaskDecision32(allow_emit: 1, next_dfa_state: 5, ptx_mask_profile_id: 0, reason_code: 0) }
+        return GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 18, reason_code: 506)
+    }
+    if s.dfa_state == 3 {
+        if s.emitted_token_class == 4 || s.emitted_token_class == 8 { return GrammarMaskDecision32(allow_emit: 1, next_dfa_state: 2, ptx_mask_profile_id: 18, reason_code: 0) }
+        return GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 12, reason_code: 507)
+    }
+    if s.dfa_state == 5 { return GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 5, ptx_mask_profile_id: 0, reason_code: 508) }
+    return GrammarMaskDecision32(allow_emit: 0, next_dfa_state: 9, ptx_mask_profile_id: 0, reason_code: 509)
+}
+
+/// Exact match with Jin `jin_llm_engine.lyi::mask_words_for_vocab`.
+pub fun mask_words_for_vocab(vocab_size: Int) -> Int {
+    if vocab_size <= 0 { return 0 }
+    return (vocab_size + 31) / 32
+}
+
+/// Build exact little-endian `u32` bitmap words (`1 bit per token`) consumable directly by
+/// Jin Bare PTX 8.7 `jin_v33_apply_logit_mask_f32` & `jin_v33_masked_argmax_f32`.
+pub fun build_ptx_mask_words_u32(vocab_size: Int, allowed_tokens: List<Int>) -> List<Int> {
+    let nw = mask_words_for_vocab(vocab_size)
+    let words = List<Int>()
+    let i = 0
+    while i < nw {
+        words = list_append(words, 0)
+        i = i + 1
+    }
+    let m = list_length(allowed_tokens)
+    let k = 0
+    while k < m {
+        let tid = allowed_tokens[k]
+        if tid >= 0 && tid < vocab_size {
+            let w = tid / 32
+            let b = tid % 32
+            words = list_set(words, w, words[w] | (1 << b))
+        }
+        k = k + 1
+    }
+    return words
+}
+
+pub fun pack_wtc1_magic_ver(ver: Int) -> Int {
+    return WTC1_MAGIC | ((ver & 65535) << 32)
+}
+
+pub fun make_wave_tool_call(
+    tool_id: Int, call_seq: Int, arg_schema_id: Int,
+    arg0: Int, arg1: Int, payload_len: Int, flags: Int
+) -> WaveToolCallPod64 {
+    return WaveToolCallPod64(
+        magic_ver: pack_wtc1_magic_ver(WTC1_VERSION),
+        tool_id: tool_id,
+        call_seq: call_seq,
+        arg_schema_id: arg_schema_id,
+        arg0: arg0,
+        arg1: arg1,
+        arg_bytes_len: payload_len,
+        flags: flags | 4
+    )
+}
+
+fun wt_push_i64(b: bytes.Bytes, v: Int) -> bytes.Bytes {
+    let out = b
+    out = bytes.push_u8(out, v & 255)
+    out = bytes.push_u8(out, (v >> 8) & 255)
+    out = bytes.push_u8(out, (v >> 16) & 255)
+    out = bytes.push_u8(out, (v >> 24) & 255)
+    out = bytes.push_u8(out, (v >> 32) & 255)
+    out = bytes.push_u8(out, (v >> 40) & 255)
+    out = bytes.push_u8(out, (v >> 48) & 255)
+    out = bytes.push_u8(out, (v >> 56) & 255)
+    return out
+}
+
+fun wt_read_i64(b: bytes.Bytes, off: Int) -> Int {
+    return bytes.read_i64_le(b, off)
+}
+
+/// Track A (Lianyi Native Model): Encode compact zero-JSON `JQN1-Binary` wave tool call frame:
+///   [0..3]   Magic "JQN1"
+///   [4]      u8 version = 1
+///   [5]      u8 pkt_kind = 7 (JQN1_PKT_WAVE_TOOL)
+///   [6..7]   u16 reserved = 0
+///   [8..71]  64B `WaveToolCallPod64` (exact C99 layout)
+///   [72..]   raw UTF-8 payload bytes (0 JSON escaping!)
+pub fun encode_jqn1_wave_tool(call: WaveToolCallPod64, payload: String) -> bytes.Bytes {
+    let pb = bytes.from_utf8(payload)
+    let pblen = bytes.length(pb)
+    let out = bytes.empty()
+    // "JQN1"
+    out = bytes.push_u8(out, 74)
+    out = bytes.push_u8(out, 81)
+    out = bytes.push_u8(out, 78)
+    out = bytes.push_u8(out, 49)
+    out = bytes.push_u8(out, 1)
+    out = bytes.push_u8(out, JQN1_PKT_WAVE_TOOL)
+    out = bytes.push_u8(out, 0)
+    out = bytes.push_u8(out, 0)
+    out = wt_push_i64(out, call.magic_ver)
+    out = wt_push_i64(out, call.tool_id)
+    out = wt_push_i64(out, call.call_seq)
+    out = wt_push_i64(out, call.arg_schema_id)
+    out = wt_push_i64(out, call.arg0)
+    out = wt_push_i64(out, call.arg1)
+    out = wt_push_i64(out, pblen)
+    out = wt_push_i64(out, call.flags)
+    let i = 0
+    while i < pblen {
+        out = bytes.push_u8(out, bytes.get_u8(pb, i))
+        i = i + 1
+    }
+    return out
+}
+
+pub struct WaveToolDecodeResult {
+    ok: Bool
+    error_code: Int
+    call: WaveToolCallPod64
+    payload_len: Int
+    transcript_sha256: String
+}
+
+/// Decode & validate Track A `JQN1-Binary` wave tool frame + compute deterministic SHA-256 transcript.
+pub fun decode_jqn1_wave_tool(frame: bytes.Bytes) -> WaveToolDecodeResult {
+    let zero_call = make_wave_tool_call(0, 0, 0, 0, 0, 0, 0)
+    let flen = bytes.length(frame)
+    if flen < 72 {
+        return WaveToolDecodeResult(ok: false, error_code: 1, call: zero_call, payload_len: 0, transcript_sha256: "")
+    }
+    if bytes.get_u8(frame, 0) != 74 || bytes.get_u8(frame, 1) != 81 || bytes.get_u8(frame, 2) != 78 || bytes.get_u8(frame, 3) != 49 {
+        return WaveToolDecodeResult(ok: false, error_code: 2, call: zero_call, payload_len: 0, transcript_sha256: "")
+    }
+    if bytes.get_u8(frame, 4) != 1 || bytes.get_u8(frame, 5) != JQN1_PKT_WAVE_TOOL {
+        return WaveToolDecodeResult(ok: false, error_code: 3, call: zero_call, payload_len: 0, transcript_sha256: "")
+    }
+    let mv = wt_read_i64(frame, 8)
+    if (mv & 4294967295) != WTC1_MAGIC {
+        return WaveToolDecodeResult(ok: false, error_code: 4, call: zero_call, payload_len: 0, transcript_sha256: "")
+    }
+    let plen = wt_read_i64(frame, 56)
+    if plen < 0 || 72 + plen != flen {
+        return WaveToolDecodeResult(ok: false, error_code: 5, call: zero_call, payload_len: 0, transcript_sha256: "")
+    }
+    let c = WaveToolCallPod64(
+        magic_ver: mv,
+        tool_id: wt_read_i64(frame, 16),
+        call_seq: wt_read_i64(frame, 24),
+        arg_schema_id: wt_read_i64(frame, 32),
+        arg0: wt_read_i64(frame, 40),
+        arg1: wt_read_i64(frame, 48),
+        arg_bytes_len: plen,
+        flags: wt_read_i64(frame, 64)
+    )
+    let digest = hash.sha256(bytes.to_hex(frame))
+    return WaveToolDecodeResult(ok: true, error_code: 0, call: c, payload_len: plen, transcript_sha256: digest)
+}
+
+pub struct JsonToolCheckResult {
+    ok: Bool
+    error_code: Int
+    tool_name: String
+    call_id: String
+    transcript_sha256: String
+}
+
+/// Track B (External Cloud Model): Strict anti-smuggling JSON Function Calling validator.
+/// Rejects duplicate keys, malformed JSON, missing `"name"`, or unauthorized tools not in `allowed_tools`.
+pub fun validate_json_tool_call(raw_json: String, allowed_tools: List<String>) -> JsonToolCheckResult {
+    if !json.is_valid(raw_json) {
+        return JsonToolCheckResult(ok: false, error_code: 10, tool_name: "", call_id: "", transcript_sha256: "")
+    }
+    let tname = json.query_string_or(raw_json, "name", "")
+    if string_length(tname) == 0 {
+        return JsonToolCheckResult(ok: false, error_code: 11, tool_name: "", call_id: "", transcript_sha256: "")
+    }
+    let cid = json.query_string_or(raw_json, "id", "call_0")
+    let n = list_length(allowed_tools)
+    let allowed = false
+    let i = 0
+    while i < n {
+        if allowed_tools[i] == tname {
+            allowed = true
+            break
+        }
+        i = i + 1
+    }
+    if !allowed {
+        return JsonToolCheckResult(ok: false, error_code: 12, tool_name: tname, call_id: cid, transcript_sha256: "")
+    }
+    let digest = compute_tool_transcript_sha256(TRACK_EXTERNAL_JSON, tname, raw_json, 0)
+    return JsonToolCheckResult(ok: true, error_code: 0, tool_name: tname, call_id: cid, transcript_sha256: digest)
+}
+
+/// Unified deterministic SHA-256 replay digest across both Track A (Wave) & Track B (JSON).
+pub fun compute_tool_transcript_sha256(track: Int, tool_name: String, canonical_payload: String, call_seq: Int) -> String {
+    let key = int_to_string(track) + "|" + int_to_string(call_seq) + "|" + tool_name + "|" + canonical_payload
+    return hash.sha256(key)
+}

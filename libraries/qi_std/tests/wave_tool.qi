@@ -1,0 +1,57 @@
+module wave_tool_test
+
+import wave_tool as wt
+
+pub fun main() {
+    // 1. PTX grammar-constrained logits mask DFA transitions & strict special-token isolation
+    let s0 = wt.step_grammar_mask(wt.GrammarMaskStepPod48(
+        dfa_state: wt.GSTATE_INIT, emitted_token_class: wt.TOK_CLS_TOOL_ID,
+        vocab_size: 32768, strict_mode: 1, remaining_steps: 64, tool_whitelist_ok: 1
+    ))
+    assert(s0.allow_emit == 1 && s0.next_dfa_state == wt.GSTATE_EXPECT_ARG_KEY)
+
+    // Special control token leakage -> hard mask to -inf!
+    let s_leak = wt.step_grammar_mask(wt.GrammarMaskStepPod48(
+        dfa_state: wt.GSTATE_EXPECT_ARG_KEY, emitted_token_class: wt.TOK_CLS_SPECIAL_CTRL,
+        vocab_size: 32768, strict_mode: 1, remaining_steps: 64, tool_whitelist_ok: 1
+    ))
+    assert(s_leak.allow_emit == 0 && s_leak.reason_code == 503)
+
+    // Unwhitelisted tool ID -> hard block!
+    let s_unauth = wt.step_grammar_mask(wt.GrammarMaskStepPod48(
+        dfa_state: wt.GSTATE_INIT, emitted_token_class: wt.TOK_CLS_TOOL_ID,
+        vocab_size: 32768, strict_mode: 1, remaining_steps: 64, tool_whitelist_ok: 0
+    ))
+    assert(s_unauth.allow_emit == 0 && s_unauth.reason_code == 504)
+
+    // 2. PTX u32 bitmap exact alignment with Jin `jin_llm_engine.lyi`
+    assert(wt.mask_words_for_vocab(65) == 3)
+    let bm = wt.build_ptx_mask_words_u32(65, [0, 5, 32, 64])
+    assert(list_length(bm) == 3)
+    assert(bm[0] == 33)
+    assert(bm[1] == 1)
+    assert(bm[2] == 1)
+
+    // 3. Track A: JQN1-Binary wave tool call zero-JSON encode/decode round-trip + SHA-256 transcript
+    let call = wt.make_wave_tool_call(42, 7, 3, 1024, 99, 0, 2)
+    let frame = wt.encode_jqn1_wave_tool(call, "src/主入口.qi")
+    let dec = wt.decode_jqn1_wave_tool(frame)
+    assert(dec.ok && dec.error_code == 0)
+    assert(dec.call.tool_id == 42 && dec.call.call_seq == 7 && dec.call.arg0 == 1024 && dec.call.arg1 == 99)
+    assert(string_length(dec.transcript_sha256) == 64)
+
+    // 4. Track B: External cloud model JSON Function Calling (anti-smuggling duplicate-key rejection!)
+    let allowed = ["read_file", "apply_patch", "run_tests"]
+    let ok_j = wt.validate_json_tool_call("{\"id\":\"c1\",\"name\":\"read_file\",\"arguments\":{\"path\":\"a.qi\"}}", allowed)
+    assert(ok_j.ok && ok_j.tool_name == "read_file" && string_length(ok_j.transcript_sha256) == 64)
+
+    // Duplicate-key JSON smuggling attack MUST be rejected!
+    let smuggle = wt.validate_json_tool_call("{\"name\":\"read_file\",\"name\":\"rm_rf\"}", allowed)
+    assert(!smuggle.ok && smuggle.error_code == 10)
+
+    // Unauthorized tool MUST be rejected!
+    let bad_tool = wt.validate_json_tool_call("{\"id\":\"c2\",\"name\":\"exec_shell\"}", allowed)
+    assert(!bad_tool.ok && bad_tool.error_code == 12)
+
+    print("WAVE_TOOL_OK")
+}

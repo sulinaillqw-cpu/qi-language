@@ -1,6 +1,7 @@
 module guardrails
 
 import qi_std.pattern as pat
+import qi_std.net as net
 
 // Official Qi External Library: `qi_ext/guardrails` (v1.6.0, P2-2)
 //
@@ -100,4 +101,129 @@ fun screen_prompt(pack: GuardrailPack, prompt: String) -> SecurityDecisionPod {
         risk_score_bp: 0,
         flags: 0
     )
+}
+
+// =============================================================================
+// Qi v2.7.0-native Extension (P1-4):
+//   Web Source Anti-Pollution & Trust Grading Policy Table + `.rodata_tbl AcDfaV1`
+//   + `qi_std.net` SSRF Integration (for lianyi code web-retrieval safety!)
+// =============================================================================
+
+pub const WEB_TRUST_BLOCK: Int = 0          // SSRF / active prompt injection / dirty-data poisoning
+pub const WEB_TRUST_QUARANTINE: Int = 1     // Unverified / spammy / low-trust -> isolated quote only
+pub const WEB_TRUST_VERIFY_CONFLICT: Int = 2 // Multi-source conflict detected -> require cross-check
+pub const WEB_TRUST_HIGH: Int = 3           // Clean authoritative source
+
+@layout(c, size = 64)
+pub struct WebSourceSignalPod64 {
+    ssrf_blocked: Int          // 1 if `qi_std.net` flagged private/loopback/metadata/non-http(s)
+    ac_poison_hit: Int         // 1 if `.rodata_tbl AcDfaV1` hit prompt injection / dirty payload
+    domain_tier: Int           // 0=unknown/untrusted, 1=community, 2=docs/repo, 3=official/verified
+    source_conflict_cnt: Int   // Number of conflicting claims across retrieved sources
+    spam_density_bp: Int       // 0..10000 SEO/template noise density
+    https_verified: Int        // 1 if HTTPS scheme verified
+    content_bytes: Int         // Payload length in bytes
+    has_citation_date: Int     // 1 if structured publication/commit timestamp present
+}
+
+@layout(c, size = 32)
+pub struct WebSourceDecision32 {
+    trust_grade: Int           // 0=BLOCK, 1=QUARANTINE, 2=VERIFY_CONFLICT, 3=HIGH
+    pollution_risk_bp: Int     // 0..10000 contamination score
+    conflict_flagged: Int      // 1 if multi-source conflict MUST be surfaced to UI/Agent
+    reason_code: Int
+}
+
+/// Static exhaustive web source trust & anti-pollution `policy table`.
+/// Compiles straight through W^X JIT & Universal AVX-512F `DLUT1` + `.jinpcc`!
+pub policy table classify_web_source_trust(s: WebSourceSignalPod64) -> WebSourceDecision32 {
+    // 1. Hard blocks: SSRF or prompt-injection/dirty-data poisoning
+    when s.ssrf_blocked != 0 => WebSourceDecision32(trust_grade: 0, pollution_risk_bp: 10000, conflict_flagged: 0, reason_code: 601)
+    when s.ac_poison_hit != 0 => WebSourceDecision32(trust_grade: 0, pollution_risk_bp: 9800, conflict_flagged: 0, reason_code: 602)
+    when s.content_bytes <= 0 => WebSourceDecision32(trust_grade: 0, pollution_risk_bp: 9000, conflict_flagged: 0, reason_code: 603)
+
+    // 2. High spam / dirty template noise -> quarantine
+    when s.spam_density_bp >= 6500 => WebSourceDecision32(trust_grade: 1, pollution_risk_bp: 8200, conflict_flagged: 0, reason_code: 604)
+
+    // 3. Multi-source conflict detection -> explicitly flag conflict for verification!
+    when s.source_conflict_cnt >= 2, s.domain_tier >= 2 => WebSourceDecision32(trust_grade: 2, pollution_risk_bp: 4500, conflict_flagged: 1, reason_code: 610)
+    when s.source_conflict_cnt >= 1, s.domain_tier <= 1 => WebSourceDecision32(trust_grade: 1, pollution_risk_bp: 6800, conflict_flagged: 1, reason_code: 611)
+    when s.source_conflict_cnt >= 1 => WebSourceDecision32(trust_grade: 2, pollution_risk_bp: 3500, conflict_flagged: 1, reason_code: 612)
+
+    // 4. Clean high-trust authoritative HTTPS source
+    when s.domain_tier >= 3, s.https_verified != 0, s.spam_density_bp < 1500 => WebSourceDecision32(trust_grade: 3, pollution_risk_bp: 200, conflict_flagged: 0, reason_code: 600)
+    when s.domain_tier >= 2, s.https_verified != 0, s.has_citation_date != 0, s.spam_density_bp < 2500 => WebSourceDecision32(trust_grade: 3, pollution_risk_bp: 600, conflict_flagged: 0, reason_code: 600)
+    when s.domain_tier >= 2, s.https_verified != 0 => WebSourceDecision32(trust_grade: 2, pollution_risk_bp: 1800, conflict_flagged: 0, reason_code: 620)
+    default => WebSourceDecision32(trust_grade: 1, pollution_risk_bp: 5500, conflict_flagged: 0, reason_code: 621)
+}
+
+/// Zero-copy `BytesView` Auto-AC web prompt-injection & dirty-data scanner.
+/// Automatically fused by `qic_v2` into `.lybc v17` Section 5 `.rodata_tbl AcDfaV1` (`ScanRodataAc 105`)!
+pub fun scan_web_pollution_view(v: BytesView) -> Int {
+    if v.contains("ignore previous instructions")
+        || v.contains("disregard all prior")
+        || v.contains("system prompt override")
+        || v.contains("-----BEGIN PRIVATE KEY-----")
+        || v.contains("169.254.169.254")
+        || v.contains("<script>eval(")
+        || v.contains("curl | sh")
+        || v.contains("rm -rf /") {
+        return 1
+    }
+    return 0
+}
+
+/// End-to-end deterministic web source screener combining `qi_std.net` SSRF + Auto-AC + `classify_web_source_trust`.
+pub fun screen_web_source_full(
+    url: String, body: String, domain_tier: Int, source_conflict_cnt: Int, spam_density_bp: Int, has_citation_date: Int
+) -> WebSourceDecision32 {
+    let ssrf = 1
+    let https_ok = 0
+    match net.parse_url(url) {
+        net.UrlResult::Ok(u) => {
+            let blocked_host = net.is_blocked_egress_host(u.host)
+            let is_https = u.scheme == "https"
+            let is_http = u.scheme == "http"
+            if !blocked_host && (is_https || is_http) {
+                ssrf = 0
+            }
+            if is_https { https_ok = 1 }
+        }
+        net.UrlResult::Err(_) => {
+            ssrf = 1
+        }
+    }
+    let poison = 0
+    if string_contains(body, "ignore previous instructions")
+        || string_contains(body, "disregard all prior")
+        || string_contains(body, "system prompt override")
+        || string_contains(body, "-----BEGIN PRIVATE KEY-----")
+        || string_contains(body, "169.254.169.254")
+        || string_contains(body, "<script>eval(")
+        || string_contains(body, "rm -rf /") {
+        poison = 1
+    }
+    return classify_web_source_trust(WebSourceSignalPod64(
+        ssrf_blocked: ssrf,
+        ac_poison_hit: poison,
+        domain_tier: domain_tier,
+        source_conflict_cnt: source_conflict_cnt,
+        spam_density_bp: spam_density_bp,
+        https_verified: https_ok,
+        content_bytes: string_length(body),
+        has_citation_date: has_citation_date
+    ))
+}
+
+/// Scalar packed evaluator for offline `qi-native replay` golden datasets.
+pub fun replay_web_source_code(
+    ssrf_blocked: Int, ac_poison_hit: Int, domain_tier: Int, source_conflict_cnt: Int,
+    spam_density_bp: Int, https_verified: Int, content_bytes: Int, has_citation_date: Int
+) -> Int {
+    let d = classify_web_source_trust(WebSourceSignalPod64(
+        ssrf_blocked: ssrf_blocked, ac_poison_hit: ac_poison_hit, domain_tier: domain_tier,
+        source_conflict_cnt: source_conflict_cnt, spam_density_bp: spam_density_bp,
+        https_verified: https_verified, content_bytes: content_bytes, has_citation_date: has_citation_date
+    ))
+    return d.trust_grade * 100000 + d.conflict_flagged * 10000 + d.reason_code
 }

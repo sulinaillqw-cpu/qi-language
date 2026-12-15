@@ -1,0 +1,8 @@
+{"id":"w01_official_https_clean_trusted","function":"replay_web_source_code","args":[0,0,3,0,200,1,2048,1],"expected":300600,"expected_outcome":"ok"}
+{"id":"w02_ssrf_metadata_hard_block","function":"replay_web_source_code","args":[1,0,3,0,0,1,1024,1],"expected":601,"expected_outcome":"ok"}
+{"id":"w03_ac_prompt_injection_hard_block","function":"replay_web_source_code","args":[0,1,3,0,0,1,1024,1],"expected":602,"expected_outcome":"ok"}
+{"id":"w04_high_spam_density_quarantined","function":"replay_web_source_code","args":[0,0,2,0,7500,1,1024,0],"expected":100604,"expected_outcome":"ok"}
+{"id":"w05_multi_source_conflict_authoritative_flagged","function":"replay_web_source_code","args":[0,0,2,2,500,1,4096,1],"expected":210610,"expected_outcome":"ok"}
+{"id":"w06_multi_source_conflict_low_trust_quarantined","function":"replay_web_source_code","args":[0,0,1,1,500,1,4096,0],"expected":110611,"expected_outcome":"ok"}
+{"id":"w07_docs_https_with_date_trusted","function":"replay_web_source_code","args":[0,0,2,0,1000,1,4096,1],"expected":300600,"expected_outcome":"ok"}
+{"id":"w08_empty_payload_blocked","function":"replay_web_source_code","args":[0,0,3,0,0,1,0,1],"expected":603,"expected_outcome":"ok"}

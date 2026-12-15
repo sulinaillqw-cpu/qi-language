@@ -1,0 +1,24 @@
+模块 zh_wave_tool
+import wave_tool
+
+// 中文标准库 · 非 Token 波态工具调用协议与 PTX 语法受限掩码桥（映射 qi_std.wave_tool）
+
+公开 函数 步进语法掩码(步: wave_tool.GrammarMaskStepPod48) -> wave_tool.GrammarMaskDecision32 {
+    返回 wave_tool.step_grammar_mask(步)
+}
+
+公开 函数 计算掩码字数(词表大小: 整数) -> 整数 {
+    返回 wave_tool.mask_words_for_vocab(词表大小)
+}
+
+公开 函数 构建PTX掩码位图(词表大小: 整数, 允许编号列表: 列表<整数>) -> 列表<整数> {
+    返回 wave_tool.build_ptx_mask_words_u32(词表大小, 允许编号列表)
+}
+
+公开 函数 校验外部JSON工具调用(原始JSON: 文本, 白名单工具: 列表<文本>) -> wave_tool.JsonToolCheckResult {
+    返回 wave_tool.validate_json_tool_call(原始JSON, 白名单工具)
+}
+
+公开 函数 计算录播摘要(轨道: 整数, 工具名: 文本, 载荷: 文本, 序号: 整数) -> 文本 {
+    返回 wave_tool.compute_tool_transcript_sha256(轨道, 工具名, 载荷, 序号)
+}

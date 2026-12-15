@@ -1,0 +1,33 @@
+模块 agent_core_zh
+
+导入 qi_ext.agent_core 作为 核
+
+// 奇语言官方 AI Agent 核心治理纯中文双语接口（涟漪天工 lianyi code）
+
+公开 函数 裁决任务状态迁移(帧: 核.TaskTransitionPod32) -> 核.TaskTransitionResult32 {
+    返回 核.transition_task_state(帧)
+}
+
+公开 函数 检测任务图环(节点数: 整数, 起点列表: 列表<整数>, 终点列表: 列表<整数>) -> 布尔 {
+    返回 核.detect_dag_cycle(节点数, 起点列表, 终点列表)
+}
+
+公开 函数 检查写入所有权冲突(任务甲路径: 列表<文本>, 任务乙路径: 列表<文本>) -> 整数 {
+    返回 核.check_write_ownership_conflict(任务甲路径, 任务乙路径)
+}
+
+公开 函数 路由五档思考与模型(请求: 核.ModelRouteInput64) -> 核.ModelRouteDecision48 {
+    返回 核.route_thinking_tier(请求)
+}
+
+公开 函数 严格保留模型标识(用户指定模型: 文本, 决策: 核.ModelRouteDecision48, 本地默认模型: 文本) -> 文本 {
+    返回 核.resolve_model_id_strict(用户指定模型, 决策, 本地默认模型)
+}
+
+公开 函数 裁决动态上下文压缩(帧: 核.ContextCompressInput64) -> 核.ContextCompressDecision32 {
+    返回 核.decide_context_compression(帧)
+}
+
+公开 函数 裁决桌面操控安全(动作: 核.CuaActionPod64) -> 核.CuaDecision32 {
+    返回 核.guard_cua_action(动作)
+}

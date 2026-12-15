@@ -235,6 +235,10 @@ end
 
 func invert_pred_op(op_k: Int) -> Int
     # 0=EQ<->1=NE, 2=LT<->5=GE, 3=LE<->4=GT, 6=BIT_AND_NZ<->7=BIT_AND_Z
+    # 8..13 = COL-vs-COL versions of 0..5 (imm holds col2 index 0..15)
+    if op_k >= 8 and op_k <= 13 then
+        return 8 + invert_pred_op(op_k - 8)
+    end
     if op_k == 0 then
         return 1
     end
@@ -352,8 +356,8 @@ func path_pred_check(pp_cols: Buffer, pp_ops: Buffer, pp_imms: Buffer, pp_cnt: I
             if eo == invert_pred_op(op_k) and ei == imm then
                 return -1
             end
-            # Contradiction if existing `col == ei`
-            if eo == 0 then
+            # Contradiction if existing `col == ei` (only for COL-vs-IMM predicates `op_k < 8`)
+            if eo == 0 and op_k < 8 then
                 if op_k == 0 and ei != imm then
                     return -1
                 end
@@ -850,8 +854,25 @@ func dlut_extract_from_lybc_depth(prog: Buffer, fn_id: Int, depth: Int) -> Buffe
                                 end
                                 sym_set(cur_st, lo2, 2, load_int(cur_st, lo2 + 8), bk_op, load_int(cur_st, lo2 + 24))
                             else
-                                abort_lift = true
-                                break
+                                if lt2 == 1 and rt2 == 1 then
+                                    var cc1: Int = load_int(cur_st, lo2 + 8)
+                                    var cc2: Int = load_int(cur_st, ro2 + 8)
+                                    if cc1 == cc2 then
+                                        sym_set(cur_st, lo2, 0, 0, 0, eval_const_cmp(cmp_k, 0, 0))
+                                    else
+                                        var cop2: Int = cmp_k
+                                        if cc1 > cc2 then
+                                            var tmp_cc: Int = cc1
+                                            cc1 = cc2
+                                            cc2 = tmp_cc
+                                            cop2 = flip_cmp_op(cmp_k)
+                                        end
+                                        sym_set(cur_st, lo2, 2, cc1, 8 + cop2, cc2)
+                                    end
+                                else
+                                    abort_lift = true
+                                    break
+                                end
                             end
                         end
                     end
@@ -929,6 +950,69 @@ func dlut_extract_from_lybc_depth(prog: Buffer, fn_id: Int, depth: Int) -> Buffe
                         var scol: Int = to_int(buffer_get(sub_dlut, spo + 0))
                         var sop: Int = to_int(buffer_get(sub_dlut, spo + 1))
                         var simm: Int = load_int(sub_dlut, spo + 8)
+                        if sop >= 8 then
+                            var b_op: Int = sop - 8
+                            var t_a: Int = load_int(arg_tags, scol * 8)
+                            var v_a: Int = load_int(arg_vals, scol * 8)
+                            var t_b: Int = load_int(arg_tags, simm * 8)
+                            var v_b: Int = load_int(arg_vals, simm * 8)
+                            if t_a == 0 and t_b == 0 then
+                                if eval_const_cmp(b_op, v_a, v_b) == 0 then
+                                    dead_sr = true
+                                    break
+                                end
+                            else
+                                var mcol: Int = 0
+                                var mop: Int = 0
+                                var mimm: Int = 0
+                                if t_a == 1 and t_b == 0 then
+                                    mcol = v_a
+                                    mop = b_op
+                                    mimm = v_b
+                                else
+                                    if t_a == 0 and t_b == 1 then
+                                        mcol = v_b
+                                        mop = flip_cmp_op(b_op)
+                                        mimm = v_a
+                                    else
+                                        if v_a == v_b then
+                                            if eval_const_cmp(b_op, 0, 0) == 0 then
+                                                dead_sr = true
+                                                break
+                                            end
+                                            sk = sk + 1
+                                            continue
+                                        end
+                                        mcol = v_a
+                                        mimm = v_b
+                                        mop = 8 + b_op
+                                        if mcol > mimm then
+                                            var tmp_m: Int = mcol
+                                            mcol = mimm
+                                            mimm = tmp_m
+                                            mop = 8 + flip_cmp_op(b_op)
+                                        end
+                                    end
+                                end
+                                var ch_cc: Int = path_pred_check(pp_cols, pp_ops, pp_imms, pp_cnt, mcol, mop, mimm)
+                                if ch_cc == -1 then
+                                    dead_sr = true
+                                    break
+                                end
+                                if ch_cc == 0 then
+                                    if pp_cnt + add_cnt >= 24 then
+                                        abort_lift = true
+                                        break
+                                    end
+                                    store_int(add_cols, add_cnt * 8, mcol)
+                                    store_int(add_ops, add_cnt * 8, mop)
+                                    store_int(add_imms, add_cnt * 8, mimm)
+                                    add_cnt = add_cnt + 1
+                                end
+                            end
+                            sk = sk + 1
+                            continue
+                        end
                         if load_int(arg_tags, scol * 8) == 0 then
                             var av0: Int = load_int(arg_vals, scol * 8)
                             var ok_av: Bool = false
@@ -1270,28 +1354,33 @@ export func dlut_eval_scalar_one(dlut: Buffer, in_aos: Buffer, in_off: Int, out_
             var imm: Int = load_int(dlut, po + 8)
             var v: Int = load_int(in_aos, in_off + col * 8)
             var hit: Bool = false
-            if opk == 0 then
-                hit = (v == imm)
+            if opk >= 8 then
+                var v2: Int = load_int(in_aos, in_off + imm * 8)
+                hit = (eval_const_cmp(opk - 8, v, v2) != 0)
             else
-                if opk == 1 then
-                    hit = (v != imm)
+                if opk == 0 then
+                    hit = (v == imm)
                 else
-                    if opk == 2 then
-                        hit = (v < imm)
+                    if opk == 1 then
+                        hit = (v != imm)
                     else
-                        if opk == 3 then
-                            hit = (v <= imm)
+                        if opk == 2 then
+                            hit = (v < imm)
                         else
-                            if opk == 4 then
-                                hit = (v > imm)
+                            if opk == 3 then
+                                hit = (v <= imm)
                             else
-                                if opk == 5 then
-                                    hit = (v >= imm)
+                                if opk == 4 then
+                                    hit = (v > imm)
                                 else
-                                    if opk == 6 then
-                                        hit = (bit_and(v, imm) != 0)
+                                    if opk == 5 then
+                                        hit = (v >= imm)
                                     else
-                                        hit = (bit_and(v, imm) == 0)
+                                        if opk == 6 then
+                                            hit = (bit_and(v, imm) != 0)
+                                        else
+                                            hit = (bit_and(v, imm) == 0)
+                                        end
                                     end
                                 end
                             end
@@ -1422,6 +1511,40 @@ func evex_vpcmpq_r9_bcst(eb: Buffer, pb: Buffer, kd: Int, k_mask: Int, v: Int, d
     em2_d(eb, pb, 31, bit_or(bit_or(128, bit_shl(bit_and(kd, 7), 3)), 1))
     em_u32_d(eb, pb, disp32)
     em1_d(eb, pb, cc_imm)
+end
+
+# Emit `vpcmpq k(kd){k_mask}, zmm(s1), zmm(s2), cc_imm8` (EVEX.512.66.0F3A.W1 1F /r ib, mod=11, b=0)
+func evex_vpcmpq_reg(eb: Buffer, pb: Buffer, kd: Int, k_mask: Int, s1: Int, s2: Int, cc_imm: Int) -> Unit
+    var inv_s1: Int = 15 - bit_and(s1, 15)
+    var vp_s1: Int = 1 - bit_and(bit_shr(s1, 4), 1)
+    var b_s2: Int = 1 - bit_and(bit_shr(s2, 3), 1)
+    var x_s2: Int = 1 - bit_and(bit_shr(s2, 4), 1)
+    var rm3: Int = bit_and(s2, 7)
+    # R=1(128) | X<<6 | B<<5 | R'=1(16) | mm=3(0F3A) -> 147 | (X<<6) | (B<<5)
+    var p0: Int = bit_or(bit_or(147, bit_shl(x_s2, 6)), bit_shl(b_s2, 5))
+    var p1: Int = bit_or(bit_or(128, bit_shl(inv_s1, 3)), 5)
+    var p2: Int = bit_or(bit_or(64, bit_shl(vp_s1, 3)), bit_and(k_mask, 7))
+    em4_d(eb, pb, 98, p0, p1, p2)
+    em3_d(eb, pb, 31, bit_or(bit_or(192, bit_shl(bit_and(kd, 7), 3)), rm3), cc_imm)
+end
+
+func dlut_cmp_cc(base_op: Int) -> Int
+    if base_op == 1 then
+        return 4
+    end
+    if base_op == 2 then
+        return 1
+    end
+    if base_op == 3 then
+        return 2
+    end
+    if base_op == 4 then
+        return 6
+    end
+    if base_op == 5 then
+        return 5
+    end
+    return 0
 end
 
 # Emit `vptestmq` (pp=1,66) or `vptestnmq` (pp=2,F3) `k(kd){k_mask}, zmm(v), QWORD PTR [r9 + disp32]{1to8}`
@@ -1658,38 +1781,37 @@ export func dlut_jit_compile(dlut: Buffer) -> Buffer
             evex_vmovdqu64_load_r10_rax8(eb, pb, 0)
             cz_h = 0
         end
-        var c_ioff: Int = add_imm_pool(imm_buf, imm_cnt_box, cc_imm)
         if site_mask_off < 0 then
             site_mask_off = load_int(pb, 0)
         end
         var kd_h: Int = 2 + ci_k
-        if cc_opk == 6 then
-            evex_vptestq_r9_bcst(eb, pb, false, kd_h, 0, cz_h, c_ioff)
-        else
-            if cc_opk == 7 then
-                evex_vptestq_r9_bcst(eb, pb, true, kd_h, 0, cz_h, c_ioff)
-            else
-                var cc_m: Int = 0
-                if cc_opk == 1 then
-                    cc_m = 4
-                else
-                    if cc_opk == 2 then
-                        cc_m = 1
-                    else
-                        if cc_opk == 3 then
-                            cc_m = 2
-                        else
-                            if cc_opk == 4 then
-                                cc_m = 6
-                            else
-                                if cc_opk == 5 then
-                                    cc_m = 5
-                                end
-                            end
-                        end
-                    end
+        if cc_opk >= 8 then
+            var cz_h2: Int = load_int(col_to_zmm, cc_imm * 8)
+            if cz_h2 < 0 then
+                if cz_h == 0 then
+                    store_int(err_h, 0, 2)
+                    store_int(err_h, 40, n_in)
+                    store_int(err_h, 48, n_out)
+                    store_int(err_h, 56, n_rules)
+                    store_int(err_h, 64, load_int(dlut, 48))
+                    store_int(err_h, 72, load_int(dlut, 56))
+                    return err_h
                 end
-                evex_vpcmpq_r9_bcst(eb, pb, kd_h, 0, cz_h, c_ioff, cc_m)
+                em_mov_r10_from_arg(eb, pb, false, cc_imm * 8)
+                evex_vmovdqu64_load_r10_rax8(eb, pb, 0)
+                cz_h2 = 0
+            end
+            evex_vpcmpq_reg(eb, pb, kd_h, 0, cz_h, cz_h2, dlut_cmp_cc(cc_opk - 8))
+        else
+            var c_ioff: Int = add_imm_pool(imm_buf, imm_cnt_box, cc_imm)
+            if cc_opk == 6 then
+                evex_vptestq_r9_bcst(eb, pb, false, kd_h, 0, cz_h, c_ioff)
+            else
+                if cc_opk == 7 then
+                    evex_vptestq_r9_bcst(eb, pb, true, kd_h, 0, cz_h, c_ioff)
+                else
+                    evex_vpcmpq_r9_bcst(eb, pb, kd_h, 0, cz_h, c_ioff, dlut_cmp_cc(cc_opk))
+                end
             end
         end
         ci_k = ci_k + 1
@@ -1802,38 +1924,36 @@ export func dlut_jit_compile(dlut: Buffer) -> Buffer
                     evex_vmovdqu64_load_r10_rax8(eb, pb, 0)
                     z_col = 0
                 end
-                var imm_off: Int = add_imm_pool(imm_buf, imm_cnt_box, imm)
                 if site_mask_off < 0 then
                     site_mask_off = load_int(pb, 0)
                 end
-                if opk == 6 then
-                    evex_vptestq_r9_bcst(eb, pb, false, 1, active_k, z_col, imm_off)
-                else
-                    if opk == 7 then
-                        evex_vptestq_r9_bcst(eb, pb, true, 1, active_k, z_col, imm_off)
-                    else
-                        # Map opk (0=EQ,1=NE,2=LT,3=LE,4=GT,5=GE) -> AVX-512 vpcmpq imm8 (0,4,1,2,6,5)
-                        var cc_i: Int = 0
-                        if opk == 1 then
-                            cc_i = 4
-                        else
-                            if opk == 2 then
-                                cc_i = 1
-                            else
-                                if opk == 3 then
-                                    cc_i = 2
-                                else
-                                    if opk == 4 then
-                                        cc_i = 6
-                                    else
-                                        if opk == 5 then
-                                            cc_i = 5
-                                        end
-                                    end
-                                end
-                            end
+                if opk >= 8 then
+                    var z_col2: Int = load_int(col_to_zmm, imm * 8)
+                    if z_col2 < 0 then
+                        if z_col == 0 then
+                            store_int(err_h, 0, 2)
+                            store_int(err_h, 40, n_in)
+                            store_int(err_h, 48, n_out)
+                            store_int(err_h, 56, n_rules)
+                            store_int(err_h, 64, load_int(dlut, 48))
+                            store_int(err_h, 72, load_int(dlut, 56))
+                            return err_h
                         end
-                        evex_vpcmpq_r9_bcst(eb, pb, 1, active_k, z_col, imm_off, cc_i)
+                        em_mov_r10_from_arg(eb, pb, false, imm * 8)
+                        evex_vmovdqu64_load_r10_rax8(eb, pb, 0)
+                        z_col2 = 0
+                    end
+                    evex_vpcmpq_reg(eb, pb, 1, active_k, z_col, z_col2, dlut_cmp_cc(opk - 8))
+                else
+                    var imm_off: Int = add_imm_pool(imm_buf, imm_cnt_box, imm)
+                    if opk == 6 then
+                        evex_vptestq_r9_bcst(eb, pb, false, 1, active_k, z_col, imm_off)
+                    else
+                        if opk == 7 then
+                            evex_vptestq_r9_bcst(eb, pb, true, 1, active_k, z_col, imm_off)
+                        else
+                            evex_vpcmpq_r9_bcst(eb, pb, 1, active_k, z_col, imm_off, dlut_cmp_cc(opk))
+                        end
                     end
                 end
                 active_k = 1

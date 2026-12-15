@@ -426,6 +426,12 @@ func map_zh_stdlib_file(sub: Bytes) -> Bytes
     if str_eq(sub, "五态") or str_eq(sub, "hanzi5") then
         return "zh_hanzi5.qi"
     end
+    if str_eq(sub, "波态工具") or str_eq(sub, "wave_tool") then
+        return "zh_wave_tool.qi"
+    end
+    if str_eq(sub, "工程校验") or str_eq(sub, "路径") or str_eq(sub, "补丁") or str_eq(sub, "沙箱") or str_eq(sub, "sandbox") then
+        return "zh_sandbox.qi"
+    end
     return ""
 end
 
@@ -5591,7 +5597,7 @@ func main() -> Int
     end
     var cmd: Bytes = get_arg(0)
     if str_eq(cmd, "version") or str_eq(cmd, "--version") or str_eq(cmd, "-V") then
-        out_ln("qi 2.6.0-native (0% Rust, 0% CRT, Universal AVX-512F DLUT1 SIMD + Live .jinpcc + Context Micro-Reasoner + QPLN1 + Unified HZ54 103K + Native .hzdoc + AOT qic_v2, latest artifact v17)")
+        out_ln("qi 2.7.0-native (0% Rust, 0% CRT, QIOS v6 UI Workbench + Agent Core + WaveTool PTX Bridge + Web Anti-Pollution + Universal AVX-512F DLUT1 + Live .jinpcc + HZ54-Turbo v5, latest artifact v17)")
         return 0
     end
     if str_eq(cmd, "help") or str_eq(cmd, "--help") or str_eq(cmd, "-h") then

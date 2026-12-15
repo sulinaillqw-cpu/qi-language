@@ -1,0 +1,8 @@
+[package]
+name = "qi_ext_ui_workbench"
+version = "2.7.0"
+edition = "2026"
+description = "Deterministic declarative desktop UI state tree, QIOS v6 binary incremental diff frames, generation monotonicity & DraftOwner isolation for lianyi code (Snow-White Red-Crowned Crane workbench)"
+
+[library]
+entry = "src/lib.qi"

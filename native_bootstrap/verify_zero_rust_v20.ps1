@@ -1,18 +1,20 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-  Zero-Rust, Zero-Python Qi v2.5 Native End-to-End Verification Gate (0% Rust, 0% Python, 0% CRT).
+  Zero-Rust, Zero-Python Qi v2.7 Native End-to-End Verification Gate (0% Rust, 0% Python, 0% CRT).
   Strips cargo/rustc AND python from PATH and verifies:
     1. PE IAT purity on ALL 8 native binaries (strictly kernel32.dll + shell32.dll, checked by Pure-Jin qi_verify_native.exe)
     2. CLI core commands, Chinese bilingual identity, Unified HZ54 103K DB, JQN1 ping, qic_v2 SHA-256 fixpoint
-    3. All 30/30 libraries/qi_std tests (multi-core AOT Zero-Rust)
-    4. All 5/5 libraries/qi_ext/* official extension packages
+    3. All 31/31 libraries/qi_std tests (multi-core AOT Zero-Rust, including wave_tool & zh stdlib)
+    4. All 7/7 libraries/qi_ext/* official extension packages (incl. ui_workbench & agent_core)
     5. 6-domain AI Security Pack golden replay (26/26)
     6. Pure-Jin native C ABI DLL lifecycle + Hanzi5 Intent + Cancel gate (live_handles == 0, 0% Python)
     7. Full 103,575-char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT)
     8. Modern x86-64 hardware crypto gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519)
     9. Unified Chinese Full-Stack Gate: Jin==Qi HZ54 SHA-256 parity, Native .hzdoc direct compile (.lybc SHA-256 == UTF-8),
        Declarative Chinese Intent DSL on .hzdoc + .hz5p pack, O(1) HZ54 Fuzzy ASR, Chinese Stdlib on .hzdoc & --diag=zh typo hints
+   10. Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1)
+   11. Qi v2.7 lianyi code Workbench & Agent Governance Gate (42/42 golden replays + 7/7 COL-op-COL AVX-512F DLUT1 + .jinpcc)
 #>
 $ErrorActionPreference = "Stop"
 
@@ -30,11 +32,11 @@ $QiWorkers = Join-Path $Root "native_bootstrap\out\qi_harness_workers.dll"
 $QiHzBuild = Join-Path $Root "native_bootstrap\out\qi_build_hanzi5.exe"
 $QicLybc = Join-Path $Root "native_bootstrap\out\qic_v2.lybc"
 
-Write-Host "=== [1/10] PE IAT Purity & Footprint Check (0% Rust / 0% Python / 0% CRT) ==="
+Write-Host "=== [1/11] PE IAT Purity & Footprint Check (0% Rust / 0% Python / 0% CRT) ==="
 & $QiVerify pe-check $QiNative $QiDll $QicAotDll $QicAotGen $QiVerify $QiH2H $QiWorkers $QiHzBuild
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [2/10] CLI Core Commands & Chinese Bilingual Identity ==="
+Write-Host "=== [2/11] CLI Core Commands & Chinese Bilingual Identity ==="
 & $QiNative --version
 $ev = (& $QiNative eval "6 * 7").Trim()
 if ($ev -ne "42") { throw "eval failed: $ev" }
@@ -51,36 +53,36 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative sha256 $QicLybc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [3/10] All 30/30 libraries/qi_std Tests (Multi-Core Zero-Rust) ==="
+Write-Host "=== [3/11] All 31/31 libraries/qi_std Tests (Multi-Core Zero-Rust) ==="
 & $QiNative test (Join-Path $Root "libraries\qi_std")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [4/10] All 5/5 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails")) {
+Write-Host "=== [4/11] All 7/7 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core")) {
     Write-Host -NoNewline "  $pkg`: "
     & $QiNative test (Join-Path $Root "libraries\qi_ext\$pkg")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-Write-Host "=== [5/10] 6-Domain AI Security Pack Golden Replay (26/26) ==="
+Write-Host "=== [5/11] 6-Domain AI Security Pack Golden Replay (26/26) ==="
 & $QiNative replay --source (Join-Path $Root "policies\ai_agent_security_pack.qi") --dataset (Join-Path $Root "policies\golden_ai_agent_security_pack.jsonl") --jobs 1 --json
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [6/10] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
+Write-Host "=== [6/11] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
 & $QiVerify sdk-gate $QiDll
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [7/10] Full 103,575-Char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT) ==="
+Write-Host "=== [7/11] Full 103,575-Char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT) ==="
 & $QiNative hanzi5 bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative intent-bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [8/10] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ==="
+Write-Host "=== [8/11] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ==="
 & $QiNative crypto-bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [9/10] Unified Chinese Full-Stack Gate (HZ54-Turbo ver=5 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
+Write-Host "=== [9/11] Unified Chinese Full-Stack Gate (HZ54-Turbo ver=5 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
 $QiHz54  = Join-Path $Root "libraries\qi_ext\hanzi5\data\hanzi5_full.hz5"
 $JinHz54 = "F:\lianyi编程语言\assets\hanzi5_v55.hz5"
 $hQi  = (& $QiNative sha256 $QiHz54).Trim()
@@ -132,7 +134,7 @@ try {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [10/10] Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1) ==="
+Write-Host "=== [10/11] Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1) ==="
 $TmpV26 = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v26_fusion_gate"
 New-Item -ItemType Directory -Force -Path $TmpV26 | Out-Null
 try {
@@ -160,4 +162,28 @@ try {
     Remove-Item -Recurse -Force $TmpV26 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 10/10 ZERO-RUST ZERO-PYTHON QI V2.6 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [11/11] Qi v2.7 lianyi code Workbench, Agent Core, Wave Tool & Web Guard Gate (42/42 Replays + 7/7 AVX-512F DLUT1) ==="
+& $QiNative audit (Join-Path $Root "libraries\qi_ext\ui_workbench\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\ui_workbench\golden_ui_workbench.jsonl") --no-cache
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $QiNative audit (Join-Path $Root "libraries\qi_ext\agent_core\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\agent_core\golden_agent_core.jsonl") --no-cache
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $QiNative audit (Join-Path $Root "libraries\qi_ext\guardrails\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\guardrails\golden_web_source_guard.jsonl") --no-cache
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+foreach ($tbl in @(
+    @{ file = "libraries\qi_ext\ui_workbench\src\lib.qi"; fn = "guard_ui_mutation" },
+    @{ file = "libraries\qi_ext\agent_core\src\lib.qi";   fn = "transition_task_state" },
+    @{ file = "libraries\qi_ext\agent_core\src\lib.qi";   fn = "route_thinking_tier" },
+    @{ file = "libraries\qi_ext\agent_core\src\lib.qi";   fn = "decide_context_compression" },
+    @{ file = "libraries\qi_ext\agent_core\src\lib.qi";   fn = "guard_cua_action" },
+    @{ file = "libraries\qi_std\src\wave_tool.qi";        fn = "step_grammar_mask" },
+    @{ file = "libraries\qi_ext\guardrails\src\lib.qi";   fn = "classify_web_source_trust" }
+)) {
+    $po = (& $QiNative pcc-bench (Join-Path $Root $tbl.file) --fn $tbl.fn --iters 100000 2>&1 | Out-String)
+    $pSummary = (($po -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
+    Write-Host ("  [{0}] {1}" -f $tbl.fn, $pSummary)
+    if ($LASTEXITCODE -ne 0 -or ($po -notmatch "DLUT1_PCC_OK") -or ($po -notmatch "tamper_3of3=PASS") -or ($po -notmatch "parity_3way=73/73")) {
+        throw "v2.7 DLUT1 + .jinpcc gate failed on $($tbl.fn)!"
+    }
+}
+
+Write-Host "`nALL 11/11 ZERO-RUST ZERO-PYTHON QI V2.7 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

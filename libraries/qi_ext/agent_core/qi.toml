@@ -1,0 +1,8 @@
+[package]
+name = "qi_ext_agent_core"
+version = "2.7.0"
+edition = "2026"
+description = "Official AI Agent governance library for lianyi code: DAG + write-ownership arbiter, 5-tier thinking & hybrid model router, task-boundary context compressor, and CUA safety guardrails"
+
+[library]
+entry = "src/lib.qi"

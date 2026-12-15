@@ -1,0 +1,14 @@
+{"id":"u01_normal_stream_append","function":"eval_ui_guard_code","args":[100,5,100,6,0,3,0,1],"expected":10000,"expected_outcome":"ok"}
+{"id":"u02_stream_append_preserves_dirty_draft","function":"eval_ui_guard_code","args":[100,5,100,6,1,3,1,1],"expected":11000,"expected_outcome":"ok"}
+{"id":"u03_bg_refresh_blocked_from_overwriting_composer_draft","function":"eval_ui_guard_code","args":[100,5,100,6,1,3,1,2],"expected":31103,"expected_outcome":"ok"}
+{"id":"u04_bg_refresh_blocked_from_overwriting_diff_draft","function":"eval_ui_guard_code","args":[100,5,100,6,2,3,1,2],"expected":31103,"expected_outcome":"ok"}
+{"id":"u05_other_writer_blocked_on_user_composer_draft","function":"eval_ui_guard_code","args":[100,5,100,6,1,2,1,2],"expected":31103,"expected_outcome":"ok"}
+{"id":"u06_stale_generation_async_callback_dropped","function":"eval_ui_guard_code","args":[100,10,100,9,0,3,0,1],"expected":1102,"expected_outcome":"ok"}
+{"id":"u07_wrong_session_telemetry_buffered_background","function":"eval_ui_guard_code","args":[200,3,100,8,0,3,0,0],"expected":21104,"expected_outcome":"ok"}
+{"id":"u08_wrong_session_stream_buffered_background","function":"eval_ui_guard_code","args":[200,3,100,8,1,3,1,1],"expected":21104,"expected_outcome":"ok"}
+{"id":"u09_wrong_session_draft_replace_dropped","function":"eval_ui_guard_code","args":[200,3,100,8,1,3,1,2],"expected":1101,"expected_outcome":"ok"}
+{"id":"u10_owner_edits_own_composer_draft_allowed","function":"eval_ui_guard_code","args":[100,5,100,6,1,1,1,2],"expected":10021,"expected_outcome":"ok"}
+{"id":"u11_owner_commits_composer_draft_clears_dirty","function":"eval_ui_guard_code","args":[100,5,100,6,1,1,1,5],"expected":10020,"expected_outcome":"ok"}
+{"id":"u12_non_owner_cannot_commit_user_draft","function":"eval_ui_guard_code","args":[100,5,100,6,1,3,1,5],"expected":31105,"expected_outcome":"ok"}
+{"id":"u13_user_session_switch_with_dirty_draft_preserves","function":"eval_ui_guard_code","args":[100,5,200,1,1,1,1,3],"expected":11011,"expected_outcome":"ok"}
+{"id":"u14_user_session_switch_clean","function":"eval_ui_guard_code","args":[100,5,200,1,0,1,0,3],"expected":10010,"expected_outcome":"ok"}

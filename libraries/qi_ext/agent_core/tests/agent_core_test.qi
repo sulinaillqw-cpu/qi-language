@@ -1,0 +1,84 @@
+module agent_core_test
+
+import qi_ext.agent_core as ac
+import qi_ext.agent_core.zh as acz
+import qi_std.jin_abi as j
+
+pub fun main() {
+    // 1. DAG cycle detection & write-ownership conflict static interception
+    assert(!acz.检测任务图环(4, [0, 0, 1, 2], [1, 2, 3, 3]))
+    assert(acz.检测任务图环(3, [0, 1, 2], [1, 2, 0]))
+    assert(acz.检测任务图环(2, [0], [0]))
+
+    assert(acz.检查写入所有权冲突(["src/main.qi", "src/ui.qi"], ["tests/test_ui.qi"]) == 0)
+    assert(acz.检查写入所有权冲突(["src/MAIN.qi"], ["src\\main.qi"]) == 1)
+    assert(acz.检查写入所有权冲突(["src/ui"], ["src/ui/diff.qi"]) == 1)
+
+    // 2. Lifecycle state machine: process restart -> forced INTERRUPTED (no silent replay!)
+    let tr_restart = acz.裁决任务状态迁移(ac.TaskTransitionPod32(
+        cur_state: ac.ST_RUNNING, event: ac.TEVT_COMMIT_WRITES, approved: 1, process_restarted: 1
+    ))
+    assert(tr_restart.next_state == ac.ST_INTERRUPTED)
+    assert(tr_restart.reason_code == 901)
+
+    let tr_no_replay = acz.裁决任务状态迁移(ac.TaskTransitionPod32(
+        cur_state: ac.ST_INTERRUPTED, event: ac.TEVT_START_RUN, approved: 1, process_restarted: 0
+    ))
+    assert(tr_no_replay.allowed == 0)
+    assert(tr_no_replay.next_state == ac.ST_INTERRUPTED)
+
+    // 3. 5-tier physical thinking intensity x 128B MachineProfileFrame + strict model ID preservation
+    let prof = j.MachineProfileFrame(
+        magic_ver: j.pack_mp10_magic_ver(1),
+        logical_cores: 32, physical_cores: 16, l3_groups: 2, l3_size_bytes: 67108864,
+        ram_total_mb: 65536, ram_avail_mb: 48000,
+        cuda_devices: 1, cuda_vram_mb: 16384, has_vulkan: 1,
+        volume_count: 2, hot_vol_idx: 0, hot_vol_bus: j.BUS_NVME, hot_free_gb: 500,
+        cold_vol_idx: 1, cold_free_gb: 2000
+    )
+    let r_l0 = ac.route_thinking_tier(ac.make_model_route_from_machine(prof, 10, 100, 0, 1, 1))
+    assert(r_l0.think_tier == ac.THINK_L0_REFLEX && r_l0.backend_kind == ac.BACKEND_LOCAL_LIANYI)
+
+    let r_pin = acz.路由五档思考与模型(ac.make_model_route_from_machine(prof, 88, 10000, 1, 1, 1))
+    assert(r_pin.think_tier == ac.THINK_L4_COUNCIL)
+    assert(r_pin.preserve_model_id == 1)
+    assert(acz.严格保留模型标识("claude-opus-4-6", r_pin, "lianyi-v46") == "claude-opus-4-6")
+
+    // 4. Task-boundary context compression: 80% mid-step NEVER chops active task / error stack!
+    let c_defer = acz.裁决动态上下文压缩(ac.ContextCompressInput64(
+        usage_pct: 82, at_safe_step_boundary: 0,
+        has_active_task: 1, has_active_error_stack: 1, has_editing_file: 1, has_security_anchor: 1,
+        completed_turns: 12, min_keep_recent: 3
+    ))
+    assert(c_defer.action == ac.COMP_DEFER_TO_BOUNDARY)
+    assert(c_defer.protect_mask == ac.ANCHOR_ALL_PROTECTED)
+
+    let c_fold = acz.裁决动态上下文压缩(ac.ContextCompressInput64(
+        usage_pct: 82, at_safe_step_boundary: 1,
+        has_active_task: 1, has_active_error_stack: 0, has_editing_file: 1, has_security_anchor: 1,
+        completed_turns: 12, min_keep_recent: 3
+    ))
+    assert(c_fold.action == ac.COMP_COMPRESS_COMPLETED)
+    assert(c_fold.protect_mask == ac.ANCHOR_ALL_PROTECTED)
+
+    // 5. CUA safety guardrails: coordinate bounds, payment approval gate, restart no-replay
+    let cua_oob = acz.裁决桌面操控安全(ac.CuaActionPod64(
+        screen_w: 1920, screen_h: 1080, x: -5, y: 200,
+        action_kind: ac.CUA_CLICK_SAFE, approved: 1, was_in_flight_before_restart: 0, confidence_bp: 9900
+    ))
+    assert(cua_oob.verdict == ac.CUA_DENY && cua_oob.reason_code == 402)
+
+    let cua_pay = acz.裁决桌面操控安全(ac.CuaActionPod64(
+        screen_w: 1920, screen_h: 1080, x: 900, y: 500,
+        action_kind: ac.CUA_PAYMENT_TRANSFER, approved: 0, was_in_flight_before_restart: 0, confidence_bp: 9900
+    ))
+    assert(cua_pay.verdict == ac.CUA_REQUIRE_APPROVAL && cua_pay.allow_replay == 0)
+
+    let cua_rst = acz.裁决桌面操控安全(ac.CuaActionPod64(
+        screen_w: 1920, screen_h: 1080, x: 900, y: 500,
+        action_kind: ac.CUA_DELETE_DESTRUCTIVE, approved: 1, was_in_flight_before_restart: 1, confidence_bp: 9900
+    ))
+    assert(cua_rst.verdict == ac.CUA_FORCE_INTERRUPTED && cua_rst.allow_replay == 0)
+
+    print("AGENT_CORE_OK")
+}
