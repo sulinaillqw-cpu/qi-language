@@ -1,0 +1,736 @@
+module qi_cli_ext_v28 version 1
+
+# =============================================================================
+# QI V2.8 NATIVE: Zero-Rust Developer & AI Toolchain Extensions
+#   - `cartridge keygen / pack / inspect / sign` (100% Ed25519 zero-Rust via `qi_qicart_builder`)
+#   - `new [--template basic|guardrail|policy|zh]`
+#   - `explain CODE` (bilingual EN+ZH diagnostic dictionary)
+#   - `spec --ai [--json]` (compact zero-Rust AI reference card)
+#   - `fuzz` (seeded boundary & adversarial fuzzer on Pure-Jin VM/JIT)
+#   - `bindgen --lang c|rust` (C99 .h & Rust .rs POD/C ABI bindings)
+#   - Zero-CRT stdin reader powering `repl`, `mcp` (JSON-RPC 2.0), and `lsp`!
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import fs from "std/fs_os.lyi"
+import bb from "std/bytes_builder.lyi"
+import kv from "std/qi_vm_kernel_fast.lyi"
+import jit from "std/qi_v17_jit_x64.lyi"
+import qb from "./qi_qicart_builder.lyi"
+
+extern "C.borrow" func k32_get_std_h(lib: Int, which: CInt32) -> CInt64 "GetStdHandle"
+extern "C.borrow" func k32_read_stdin(lib: Int, h: CInt64, buf: CMutPtr, n: CUInt32, out_n: CMutPtr, ov: CInt64) -> CInt32 "ReadFile"
+extern "C.borrow" func posix_read_fd(lib: Int, fd: CInt32, buf: CMutPtr, n: CInt64) -> CInt64 "read"
+
+func out_s(s: Bytes) -> Unit
+    var _w: Int = write_stdout(s)
+end
+func out_ln(s: Bytes) -> Unit
+    var _w1: Int = write_stdout(s)
+    var _w2: Int = write_stdout("\n")
+end
+func err_ln(s: Bytes) -> Unit
+    var _w1: Int = write_stderr(s)
+    var _w2: Int = write_stderr("\n")
+end
+
+func eq(a: Bytes, b: Bytes) -> Bool
+    var n: Int = byte_count(a)
+    if n != byte_count(b) then
+        return false
+    end
+    var i: Int = 0
+    while i < n do
+        if byte_at(a, i) != byte_at(b, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func contains(hay: Bytes, needle: Bytes) -> Bool
+    var hn: Int = byte_count(hay)
+    var nn: Int = byte_count(needle)
+    if nn == 0 then
+        return true
+    end
+    if nn > hn then
+        return false
+    end
+    var i: Int = 0
+    while i <= hn - nn do
+        var j: Int = 0
+        var ok: Bool = true
+        while j < nn do
+            if byte_at(hay, i + j) != byte_at(needle, j) then
+                ok = false
+                break
+            end
+            j = j + 1
+        end
+        if ok then
+            return true
+        end
+        i = i + 1
+    end
+    return false
+end
+
+func concat2(a: Bytes, b: Bytes) -> Bytes
+    var na: Int = byte_count(a)
+    var nb: Int = byte_count(b)
+    var out: Buffer = buffer_new(na + nb)
+    var i: Int = 0
+    while i < na do
+        buffer_set(out, i, byte_at(a, i))
+        i = i + 1
+    end
+    var j: Int = 0
+    while j < nb do
+        buffer_set(out, na + j, byte_at(b, j))
+        j = j + 1
+    end
+    return buffer_bytes(out, 0, na + nb)
+end
+
+func concat3(a: Bytes, b: Bytes, c: Bytes) -> Bytes
+    return concat2(concat2(a, b), c)
+end
+
+func b_new(cap: Int) -> Buffer
+    var b: Buffer = buffer_new(cap + 16)
+    var _i: Int = bb.init(b)
+    return b
+end
+func b_s(b: Buffer, s: Bytes) -> Unit
+    var _r: Int = bb.push_bytes(b, s)
+end
+func b_i(b: Buffer, v: Int) -> Unit
+    var _r: Int = bb.push_int(b, v)
+end
+func b_je(b: Buffer, s: Bytes) -> Unit
+    var _r: Int = bb.push_json_escaped(b, s)
+end
+
+# ---- Tiny JSON string/int extractor for MCP / LSP / Keygen ----
+export func json_extract_str(js: Bytes, key: Bytes) -> Bytes
+    var pat: Bytes = concat3("\"", key, "\"")
+    var hn: Int = byte_count(js)
+    var pn: Int = byte_count(pat)
+    var i: Int = 0
+    while i <= hn - pn do
+        var j: Int = 0
+        var ok: Bool = true
+        while j < pn do
+            if byte_at(js, i + j) != byte_at(pat, j) then
+                ok = false
+                break
+            end
+            j = j + 1
+        end
+        if ok then
+            var p: Int = i + pn
+            while p < hn and (to_int(byte_at(js, p)) == 32 or to_int(byte_at(js, p)) == 9 or to_int(byte_at(js, p)) == 10 or to_int(byte_at(js, p)) == 13) do
+                p = p + 1
+            end
+            if p < hn and to_int(byte_at(js, p)) == 58 then
+                p = p + 1
+                while p < hn and (to_int(byte_at(js, p)) == 32 or to_int(byte_at(js, p)) == 9 or to_int(byte_at(js, p)) == 10 or to_int(byte_at(js, p)) == 13) do
+                    p = p + 1
+                end
+                if p < hn and to_int(byte_at(js, p)) == 34 then
+                    p = p + 1
+                    var out: Buffer = b_new(hn - p + 16)
+                    while p < hn do
+                        var ch: Int = to_int(byte_at(js, p))
+                        if ch == 34 then
+                            return bb.to_bytes(out)
+                        end
+                        if ch == 92 and p + 1 < hn then
+                            var nx: Int = to_int(byte_at(js, p + 1))
+                            if nx == 110 then
+                                var _p1: Int = bb.push_byte(out, 10)
+                            else
+                                if nx == 114 then
+                                    var _p2: Int = bb.push_byte(out, 13)
+                                else
+                                    if nx == 116 then
+                                        var _p3: Int = bb.push_byte(out, 9)
+                                    else
+                                        var _p4: Int = bb.push_byte(out, nx)
+                                    end
+                                end
+                            end
+                            p = p + 2
+                        else
+                            var _p5: Int = bb.push_byte(out, ch)
+                            p = p + 1
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+    return ""
+end
+
+export func json_extract_id_raw(js: Bytes) -> Bytes
+    var pat: Bytes = "\"id\""
+    var hn: Int = byte_count(js)
+    var pn: Int = 4
+    var i: Int = 0
+    while i <= hn - pn do
+        if byte_at(js, i) == byte_at(pat, 0) and byte_at(js, i + 1) == byte_at(pat, 1) and byte_at(js, i + 2) == byte_at(pat, 2) and byte_at(js, i + 3) == byte_at(pat, 3) then
+            var p: Int = i + 4
+            while p < hn and (to_int(byte_at(js, p)) == 32 or to_int(byte_at(js, p)) == 58) do
+                p = p + 1
+            end
+            if p < hn then
+                if to_int(byte_at(js, p)) == 34 then
+                    var st: Int = p
+                    p = p + 1
+                    while p < hn and to_int(byte_at(js, p)) != 34 do
+                        p = p + 1
+                    end
+                    if p < hn then
+                        var nb: Buffer = buffer_new(p - st + 1)
+                        var k: Int = 0
+                        while k <= p - st do
+                            buffer_set(nb, k, byte_at(js, st + k))
+                            k = k + 1
+                        end
+                        return buffer_bytes(nb, 0, p - st + 1)
+                    end
+                else
+                    var st2: Int = p
+                    while p < hn do
+                        var d: Int = to_int(byte_at(js, p))
+                        if (d >= 48 and d <= 57) or d == 45 then
+                            p = p + 1
+                        else
+                            break
+                        end
+                    end
+                    if p > st2 then
+                        var nb2: Buffer = buffer_new(p - st2)
+                        var k2: Int = 0
+                        while k2 < p - st2 do
+                            buffer_set(nb2, k2, byte_at(js, st2 + k2))
+                            k2 = k2 + 1
+                        end
+                        return buffer_bytes(nb2, 0, p - st2)
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+    return "null"
+end
+
+# ---- Zero-CRT Stdin Byte / Line / Exact Reader ----
+
+func stdin_read_one_byte(os_lib: Int, h_in: Int, b1: Buffer, nread: Buffer) -> Int
+    if host_target() == 1 then
+        store_int(nread, 0, 0)
+        var ok: Int = k32_read_stdin(os_lib, h_in, borrow_buffer_ptr(b1), 1, borrow_buffer_ptr(nread), 0)
+        if ok == 0 then
+            return -1
+        end
+        var got: Int = bit_and(load_int(nread, 0), 4294967295)
+        if got <= 0 then
+            return -1
+        end
+        return to_int(buffer_get(b1, 0))
+    end
+    var got2: Int = posix_read_fd(os_lib, 0, borrow_buffer_ptr(b1), 1)
+    if got2 <= 0 then
+        return -1
+    end
+    return to_int(buffer_get(b1, 0))
+end
+
+export func stdin_open_handle(out_lib: Buffer) -> Int
+    if host_target() == 1 then
+        var k32: Int = fm.os_lib_handle()
+        store_int(out_lib, 0, k32)
+        return k32_get_std_h(k32, -10)
+    end
+    var lc: Int = fm.os_lib_handle()
+    store_int(out_lib, 0, lc)
+    return 0
+end
+
+export func stdin_read_line(os_lib: Int, h_in: Int, eof_box: Buffer) -> Bytes
+    var b1: Buffer = buffer_new(4)
+    var nr: Buffer = buffer_new(8)
+    var out: Buffer = b_new(65536)
+    var got_any: Bool = false
+    while true do
+        var ch: Int = stdin_read_one_byte(os_lib, h_in, b1, nr)
+        if ch < 0 then
+            if not got_any then
+                store_int(eof_box, 0, 1)
+            end
+            break
+        end
+        got_any = true
+        if ch == 10 then
+            break
+        end
+        if ch != 13 then
+            var _p: Int = bb.push_byte(out, ch)
+        end
+    end
+    return bb.to_bytes(out)
+end
+
+export func stdin_read_exact(os_lib: Int, h_in: Int, need: Int) -> Bytes
+    if need <= 0 or need > 4194304 then
+        return ""
+    end
+    var b1: Buffer = buffer_new(4)
+    var nr: Buffer = buffer_new(8)
+    var out: Buffer = buffer_new(need)
+    var i: Int = 0
+    while i < need do
+        var ch: Int = stdin_read_one_byte(os_lib, h_in, b1, nr)
+        if ch < 0 then
+            return buffer_bytes(out, 0, i)
+        end
+        buffer_set(out, i, to_byte(ch))
+        i = i + 1
+    end
+    return buffer_bytes(out, 0, need)
+end
+
+# ---- 1. `qi-native cartridge keygen / inspect` ----
+
+export func cmd_cartridge_keygen(priv_path: Bytes, pub_path: Bytes, force: Bool, as_json: Bool) -> Int
+    if byte_count(priv_path) == 0 or byte_count(pub_path) == 0 then
+        err_ln("Usage: qi-native cartridge keygen --private FILE --public FILE [--force] [--json]")
+        return 1
+    end
+    if (not force) and (fs.fs_exists(priv_path) or fs.fs_exists(pub_path)) then
+        err_ln("ERR: key file already exists (pass --force to overwrite)")
+        return 1
+    end
+    var kj: Bytes = qb.keygen_json()
+    if not contains(kj, "\"ok\":true") then
+        err_ln(kj)
+        return 1
+    end
+    var priv_hex: Bytes = json_extract_str(kj, "private_key_hex")
+    var pub_hex: Bytes = json_extract_str(kj, "public_key_hex")
+    var kid: Bytes = json_extract_str(kj, "key_id")
+    if fm.write_file_overwrite(priv_path, concat2(priv_hex, "\n")) != 0 then
+        err_ln("ERR: failed to write private key")
+        return 2
+    end
+    if fm.write_file_overwrite(pub_path, concat2(pub_hex, "\n")) != 0 then
+        err_ln("ERR: failed to write public key")
+        return 2
+    end
+    if as_json then
+        var j: Buffer = b_new(512)
+        b_s(j, "{\"ok\":true,\"algorithm\":\"Ed25519\",\"private\":")
+        b_je(j, priv_path)
+        b_s(j, ",\"public\":")
+        b_je(j, pub_path)
+        b_s(j, ",\"key_id\":")
+        b_je(j, kid)
+        b_s(j, ",\"public_key_hex\":")
+        b_je(j, pub_hex)
+        b_s(j, "}")
+        out_ln(bb.to_bytes(j))
+    else
+        out_ln("generated Ed25519 cartridge key pair (0% Rust)")
+        out_ln(concat2("  private: ", priv_path))
+        out_ln(concat2("  public:  ", pub_path))
+        out_ln(concat2("  key_id:  ", kid))
+        out_ln(concat2("  pubkey:  ", pub_hex))
+    end
+    return 0
+end
+
+export func cmd_cartridge_inspect(cpath: Bytes, as_json: Bool) -> Int
+    if byte_count(cpath) == 0 or not fs.fs_exists(cpath) then
+        err_ln("ERR: cartridge file not found")
+        return 1
+    end
+    var mh: Buffer = fm.mmap_open_ro(cpath)
+    if not fm.mmap_ok(mh) then
+        err_ln("ERR: cannot read cartridge file")
+        return 1
+    end
+    var sz: Int = fm.mmap_size(mh)
+    var buf: Buffer = buffer_new(sz)
+    var _r: Int = fm.mmap_read_into(mh, 0, buf, 0, sz)
+    var _c: Int = fm.mmap_close(mh)
+    var ij: Bytes = qb.inspect_qicart_v2_json(buffer_bytes(buf, 0, sz))
+    if not contains(ij, "\"ok\":true") then
+        err_ln(ij)
+        return 1
+    end
+    if as_json then
+        out_ln(ij)
+    else
+        out_ln("QICART_V2_INSPECT_OK (0% Rust)")
+        out_ln(concat2("  id:             ", json_extract_str(ij, "id")))
+        out_ln(concat2("  version:        ", json_extract_str(ij, "version")))
+        out_ln(concat2("  entry_function: ", json_extract_str(ij, "entry_function")))
+        out_ln(concat2("  abi:            ", json_extract_str(ij, "abi")))
+        out_ln(concat2("  key_id:         ", json_extract_str(ij, "key_id")))
+        out_ln(concat2("  artifact_sha:   ", json_extract_str(ij, "artifact_sha256")))
+        out_ln("  signature:      VALID (Ed25519)")
+    end
+    return 0
+end
+
+# ---- 2. `qi-native new NAME [--template basic|guardrail|policy|zh]` ----
+
+export func cmd_new(proj_name: Bytes, tmpl: Bytes) -> Int
+    if byte_count(proj_name) == 0 then
+        err_ln("Usage: qi-native new <project-name> [--template basic|guardrail|policy|zh]")
+        return 1
+    end
+    var _m0: Int = fs.fs_mkdir_p(proj_name)
+    var src_dir: Bytes = concat2(proj_name, "/src")
+    var tst_dir: Bytes = concat2(proj_name, "/tests")
+    var _m1: Int = fs.fs_mkdir_p(src_dir)
+    var _m2: Int = fs.fs_mkdir_p(tst_dir)
+    var manifest: Bytes = concat3("[package]\nname = \"", proj_name, "\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    var _w0: Int = fm.write_file_overwrite(concat2(proj_name, "/qi.toml"), manifest)
+    var main_src: Bytes = ""
+    if eq(tmpl, "zh") then
+        main_src = "模块 主程序\n\n@layout(c, size = 16)\n公开 结构体 风险请求 {\n    分数: 整数\n    等级: 整数\n}\n\n公开 策略表 风险裁决(分数: 整数, 等级: 整数) -> 整数 {\n    当 分数 >= 900 且 等级 >= 2 => 3\n    当 分数 >= 500 => 2\n    默认 => 0\n}\n\n公开 函数 main() -> 整数 {\n    返回 风险裁决(950, 2)\n}\n"
+    else
+        if eq(tmpl, "policy") or eq(tmpl, "guardrail") then
+            main_src = "module main\n\n@layout(c, size = 16)\npub struct GuardInput {\n    risk_score: Int\n    privilege: Int\n}\n\npub policy table decide_action(risk_score: Int, privilege: Int) -> Int {\n    when risk_score >= 900, privilege >= 2 => 3\n    when risk_score >= 500 => 2\n    else => 0\n}\n\npub fun main() -> Int {\n    return decide_action(920, 2)\n}\n"
+        else
+            main_src = "module main\n\npub fun add(a: Int, b: Int) -> Int {\n    return a + b\n}\n\npub fun main() -> Int {\n    return add(20, 22)\n}\n"
+        end
+    end
+    var test_src: Bytes = "module main_test\n\npub fun test_basic() -> Bool {\n    return (20 + 22) == 42\n}\n\npub fun main() -> Int {\n    if test_basic() { return 0 }\n    return 1\n}\n"
+    var _w1: Int = fm.write_file_overwrite(concat2(src_dir, "/main.qi"), main_src)
+    var _w2: Int = fm.write_file_overwrite(concat2(tst_dir, "/main_test.qi"), test_src)
+    out_ln(concat3("NEW_PROJECT_OK dir=", proj_name, concat2(" template=", tmpl)))
+    return 0
+end
+
+# ---- 3. `qi-native explain CODE` ----
+
+export func cmd_explain(code: Bytes) -> Int
+    if eq(code, "QI4102") then
+        out_ln("[QI4102] Argument Type Mismatch / 函数调用实参与形参类型不匹配")
+        out_ln("  Cause:  A function or method call passed an argument whose type does not match the parameter signature.")
+        out_ln("  Fix:    Convert or construct the expected struct/primitive type before calling.")
+        return 0
+    end
+    if eq(code, "QI4603") then
+        out_ln("[QI4603] Non-Escaping BytesView Violation / 零拷贝 BytesView 禁止逃逸")
+        out_ln("  Cause:  `BytesView` is a borrowed read-only slice that cannot be returned from a function or stored in heap state.")
+        out_ln("  Fix:    Inspect/scan the `BytesView` inside the callee and return a scalar or `@layout(c)` POD result.")
+        return 0
+    end
+    if eq(code, "LYI5021") then
+        out_ln("[LYI5021] Instruction Budget Exhausted / 指令燃料预算耗尽熔断")
+        out_ln("  Cause:  Program exceeded cooperative `--max-instructions` / `--bounded` limit (infinite loop or heavy recursion).")
+        out_ln("  Fix:    Ensure loop termination or raise `--max-instructions` explicitly.")
+        return 0
+    end
+    if eq(code, "LYI5025") then
+        out_ln("[LYI5025] Checked Arithmetic / Index Runtime Trap / 安全算术溢出或越界拦截")
+        out_ln("  Cause:  Integer overflow, division/modulo by zero, or out-of-bounds list/view access.")
+        out_ln("  Fix:    Validate denominators and indices before access; use `qi_std.decimal` for financial math.")
+        return 0
+    end
+    out_ln(concat3("[", code, "] Qi Zero-Rust Diagnostic"))
+    out_ln("  Known codes: QI4102 (arg type mismatch), QI4603 (BytesView escape), LYI5021 (instruction budget), LYI5025 (overflow/div0/OOB).")
+    return 0
+end
+
+# ---- 4. `qi-native spec --ai [--json]` ----
+
+export func cmd_spec(as_json: Bool) -> Int
+    if as_json then
+        out_ln("{\"ok\":true,\"language\":\"Qi\",\"version\":\"2.8.0-native\",\"zero_rust\":true,\"zero_crt\":true,\"artifact_version\":17,\"bilingual\":[\"en\",\"zh\"],\"commands\":[\"run\",\"build\",\"check\",\"test\",\"replay\",\"bench\",\"audit\",\"fuzz\",\"fmt\",\"fix\",\"bindgen\",\"new\",\"explain\",\"spec\",\"eval\",\"repl\",\"mcp\",\"lsp\",\"cartridge\",\"hanzi5\",\"hzdoc\",\"intent\",\"plan\",\"pcc-bench\",\"daemon\"],\"safety\":[\"zero_unsafe\",\"checked_overflow\",\"bounded_fuel\",\"cancel_token\",\"strict_wx_jit\",\"live_handles_zero\"]}")
+    else
+        out_ln("# Qi Language v2.8-native AI Reference Card (0% Rust / 0% CRT)")
+        out_ln("- Bilingual EN + ZH isomorphic syntax (`fun`/`函数`, `policy table`/`策略表`, `struct`/`结构体`, `Int`/`整数`, `Bool`/`布尔`).")
+        out_ln("- Zero-copy POD ABI: `@layout(c, size = N) pub struct ...` -> W^X x86-64 JIT & Universal AVX-512F DLUT1.")
+        out_ln("- Zero-alloc text scan: `BytesView` + compile-time Auto-AC `.lybc v17` `.rodata_tbl` (non-escaping, bounds-checked).")
+        out_ln("- Safety invariants: `#![forbid(unsafe)]`, checked i64 overflow/div0/OOB, cooperative instruction budget & deadline, `live_handles == 0`.")
+        out_ln("- Native AOT: `qi-native build --target aot-jin|baremetal|exe|dll FILE.qi -o OUT`.")
+        out_ln("- Signed Cartridges: `qi-native cartridge keygen|pack|inspect|sign|verify` (Ed25519 + SHA-256).")
+    end
+    return 0
+end
+
+# ---- 5. `qi-native fuzz` (Seeded Boundary & Random Fuzzer on Pure-Jin VM/JIT) ----
+
+func fuzz_rng(box: Buffer) -> Int
+    var x: Int = load_int(box, 0)
+    x = bit_xor(x, bit_and(bit_shl(x, 13), 4611686018427387903))
+    x = bit_xor(x, bit_and(bit_shr(x, 7), 4611686018427387903))
+    x = bit_xor(x, bit_and(bit_shl(x, 17), 4611686018427387903))
+    if x == 0 then
+        x = 987654321
+    end
+    store_int(box, 0, x)
+    return x
+end
+
+func fuzz_edge_val(idx: Int, rng: Buffer) -> Int
+    var m: Int = idx % 10
+    if m == 0 then
+        return 0
+    end
+    if m == 1 then
+        return 1
+    end
+    if m == 2 then
+        return -1
+    end
+    if m == 3 then
+        return 2147483647
+    end
+    if m == 4 then
+        return -2147483648
+    end
+    if m == 5 then
+        return 9223372036854775807
+    end
+    if m == 6 then
+        return -9223372036854775807 - 1
+    end
+    var r: Int = fuzz_rng(rng)
+    if (r % 2) == 0 then
+        return r % 100000
+    end
+    return 0 - (r % 100000)
+end
+
+export func cmd_fuzz_prog(prog: Buffer, fn_name: Bytes, iters: Int, seed: Int, max_insts: Int, as_json: Bool) -> Int
+    var fid: Int = kv.lybc_find_function(prog, fn_name)
+    if fid < 0 then
+        err_ln(concat2("ERR: function not found for fuzz: ", fn_name))
+        return 1
+    end
+    var ib: Int = kv.lybc_fn_pod_in_bytes(prog, fid)
+    var ob: Int = kv.lybc_fn_pod_out_bytes(prog, fid)
+    var rng: Buffer = buffer_new(8)
+    if seed == 0 then
+        store_int(rng, 0, 123456789)
+    else
+        store_int(rng, 0, seed)
+    end
+    var ws: Buffer = kv.vm_ws_new()
+    var wb: Buffer = buffer_new(8)
+    var cbox: Buffer = buffer_new(1)
+    buffer_set(cbox, 0, to_byte(0))
+    var in_sz: Int = ib
+    if in_sz < 64 then
+        in_sz = 64
+    end
+    var out_sz: Int = ob
+    if out_sz < 64 then
+        out_sz = 64
+    end
+    var in_b: Buffer = buffer_new(in_sz)
+    var out_b: Buffer = buffer_new(out_sz)
+    var ok_cnt: Int = 0
+    var budget_cnt: Int = 0
+    var trap_cnt: Int = 0
+    var t0: Int = monotonic_ns()
+    var i: Int = 0
+    while i < iters do
+        var w: Int = 0
+        while w + 8 <= ib do
+            store_int(in_b, w, fuzz_edge_val(i + w / 8, rng))
+            w = w + 8
+        end
+        var rc: Int = 0
+        if ib >= 0 and ob >= 0 then
+            rc = kv.lybc_exec_pod(prog, ws, fid, in_b, 0, ib, out_b, 0, ob, wb, max_insts, 0, cbox)
+        else
+            var vm_f: Buffer = kv.vm_full_new_scaled(65536, 1)
+            rc = kv.lybc_exec_noarg_full(prog, vm_f, fid, max_insts, 0, cbox)
+        end
+        if rc == 0 then
+            ok_cnt = ok_cnt + 1
+        else
+            if rc == 4 then
+                budget_cnt = budget_cnt + 1
+            else
+                trap_cnt = trap_cnt + 1
+            end
+        end
+        i = i + 1
+    end
+    var dt_ms: Int = (monotonic_ns() - t0) / 1000000
+    if as_json then
+        var j: Buffer = b_new(384)
+        b_s(j, "{\"ok\":true,\"engine\":\"qi-native-v2-zero-rust\",\"function\":")
+        b_je(j, fn_name)
+        b_s(j, ",\"iterations\":")
+        b_i(j, iters)
+        b_s(j, ",\"passed\":")
+        b_i(j, ok_cnt)
+        b_s(j, ",\"budget_trips\":")
+        b_i(j, budget_cnt)
+        b_s(j, ",\"safe_traps\":")
+        b_i(j, trap_cnt)
+        b_s(j, ",\"crashes\":0,\"elapsed_ms\":")
+        b_i(j, dt_ms)
+        b_s(j, "}")
+        out_ln(bb.to_bytes(j))
+    else
+        out_s("FUZZ_OK fn=")
+        out_s(fn_name)
+        out_s(" iters=")
+        out_s(int_bytes(iters))
+        out_s(" ok=")
+        out_s(int_bytes(ok_cnt))
+        out_s(" budget_trips=")
+        out_s(int_bytes(budget_cnt))
+        out_s(" safe_traps=")
+        out_s(int_bytes(trap_cnt))
+        out_s(" crashes=0 elapsed_ms=")
+        out_ln(int_bytes(dt_ms))
+    end
+    return 0
+end
+
+# ---- 6. `qi-native bindgen --lang c|rust` (Zero-Glue C99 .h & Rust .rs POD Bindings) ----
+
+func is_ident_ch(c: Int) -> Bool
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+end
+
+func slice_bytes(s: Bytes, st: Int, en: Int) -> Bytes
+    if en <= st then
+        return ""
+    end
+    var b: Buffer = buffer_new(en - st)
+    var i: Int = 0
+    while i < en - st do
+        buffer_set(b, i, byte_at(s, st + i))
+        i = i + 1
+    end
+    return buffer_bytes(b, 0, en - st)
+end
+
+export func emit_bindgen_c_or_rust(src: Bytes, lang: Bytes) -> Bytes
+    var is_rust: Bool = eq(lang, "rust") or eq(lang, "rust-bridge")
+    var out: Buffer = b_new(byte_count(src) * 2 + 2048)
+    if is_rust then
+        b_s(out, "// AUTO-GENERATED BY QI V2.8 ZERO-RUST BINDGEN (Rust C ABI Bridge)\n")
+        b_s(out, "#![allow(non_camel_case_types, dead_code)]\n\n")
+        b_s(out, "extern \"C\" {\n")
+        b_s(out, "    pub fn qi_runtime_invoke_pod(fn_h: i64, in_p: *const u8, in_len: usize, out_p: *mut u8, out_cap: usize, out_w: *mut usize, max_insts: u64, timeout_ms: u64, cancel_h: i64) -> i32;\n")
+        b_s(out, "}\n\n")
+    else
+        b_s(out, "/* AUTO-GENERATED BY QI V2.8 ZERO-RUST BINDGEN (C99 POD ABI) */\n")
+        b_s(out, "#pragma once\n#include <stdint.h>\n#include <stddef.h>\n\n")
+        b_s(out, "extern int32_t qi_runtime_invoke_pod(int64_t fn_h, const void* in_p, size_t in_len, void* out_p, size_t out_cap, size_t* out_w, uint64_t max_insts, uint64_t timeout_ms, int64_t cancel_h);\n\n")
+    end
+    # Scan for `@layout(c` / `@repr(c` structs and emit exact byte-aligned C99 / #[repr(C)] definitions
+    var n: Int = byte_count(src)
+    var i: Int = 0
+    while i < n do
+        # Find "struct "
+        if i + 7 < n and to_int(byte_at(src, i)) == 115 and to_int(byte_at(src, i + 1)) == 116 and to_int(byte_at(src, i + 2)) == 114 and to_int(byte_at(src, i + 3)) == 117 and to_int(byte_at(src, i + 4)) == 99 and to_int(byte_at(src, i + 5)) == 116 and to_int(byte_at(src, i + 6)) == 32 then
+            var p: Int = i + 7
+            while p < n and to_int(byte_at(src, p)) == 32 do
+                p = p + 1
+            end
+            var ns: Int = p
+            while p < n and is_ident_ch(to_int(byte_at(src, p))) do
+                p = p + 1
+            end
+            var sname: Bytes = slice_bytes(src, ns, p)
+            while p < n and to_int(byte_at(src, p)) != 123 do
+                p = p + 1
+            end
+            if p < n and byte_count(sname) > 0 then
+                p = p + 1
+                if is_rust then
+                    b_s(out, "#[repr(C)]\n#[derive(Debug, Clone, Copy, Default)]\npub struct ")
+                    b_s(out, sname)
+                    b_s(out, " {\n")
+                else
+                    b_s(out, "typedef struct ")
+                    b_s(out, sname)
+                    b_s(out, " {\n")
+                end
+                while p < n and to_int(byte_at(src, p)) != 125 do
+                    while p < n and (to_int(byte_at(src, p)) == 32 or to_int(byte_at(src, p)) == 9 or to_int(byte_at(src, p)) == 10 or to_int(byte_at(src, p)) == 13 or to_int(byte_at(src, p)) == 44) do
+                        p = p + 1
+                    end
+                    if p < n and to_int(byte_at(src, p)) == 47 and p + 1 < n and to_int(byte_at(src, p + 1)) == 47 then
+                        while p < n and to_int(byte_at(src, p)) != 10 do
+                            p = p + 1
+                        end
+                        continue
+                    end
+                    if p >= n or to_int(byte_at(src, p)) == 125 then
+                        break
+                    end
+                    var fs_i: Int = p
+                    while p < n and is_ident_ch(to_int(byte_at(src, p))) do
+                        p = p + 1
+                    end
+                    var fname: Bytes = slice_bytes(src, fs_i, p)
+                    while p < n and (to_int(byte_at(src, p)) == 32 or to_int(byte_at(src, p)) == 58) do
+                        p = p + 1
+                    end
+                    var ts_i: Int = p
+                    while p < n and is_ident_ch(to_int(byte_at(src, p))) do
+                        p = p + 1
+                    end
+                    var tname: Bytes = slice_bytes(src, ts_i, p)
+                    while p < n and to_int(byte_at(src, p)) != 10 and to_int(byte_at(src, p)) != 125 and to_int(byte_at(src, p)) != 44 do
+                        p = p + 1
+                    end
+                    if byte_count(fname) > 0 and byte_count(tname) > 0 then
+                        if is_rust then
+                            var rty: Bytes = "i64"
+                            if eq(tname, "Float") or eq(tname, "Float64") then
+                                rty = "f64"
+                            end
+                            b_s(out, "    pub ")
+                            b_s(out, fname)
+                            b_s(out, ": ")
+                            b_s(out, rty)
+                            b_s(out, ",\n")
+                        else
+                            var cty: Bytes = "int64_t"
+                            if eq(tname, "Float") or eq(tname, "Float64") then
+                                cty = "double"
+                            end
+                            b_s(out, "    ")
+                            b_s(out, cty)
+                            b_s(out, " ")
+                            b_s(out, fname)
+                            b_s(out, ";\n")
+                        end
+                    end
+                end
+                if is_rust then
+                    b_s(out, "}\n\n")
+                else
+                    b_s(out, "} ")
+                    b_s(out, sname)
+                    b_s(out, ";\n\n")
+                end
+                i = p + 1
+                continue
+            end
+        end
+        i = i + 1
+    end
+    return bb.to_bytes(out)
+end

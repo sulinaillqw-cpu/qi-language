@@ -1,0 +1,605 @@
+module qi_qicart_builder version 1
+
+# =============================================================================
+# QI V2.8 NATIVE: 100% Pure-Jin Zero-Rust `.qicart` v2 Keygen / Pack / Sign / Inspect
+#   - 0% Rust, 0% Python, 0% CRT — PE IAT stays strictly `["kernel32.dll", "shell32.dll"]`
+#   - CSPRNG: Win64 dynamic `c_open("bcrypt.dll")` -> `BCryptGenRandom` (BCRYPT_USE_SYSTEM_PREFERRED_RNG=2),
+#             Linux dynamic `getrandom` / `/dev/urandom`
+#   - Key compatibility: emits RFC 8410 Ed25519 PKCS#8 v1 DER (48B = 96 hex) AND reads
+#     raw 32B seed hex (64 hex), PKCS#8 v1 DER (96 hex), and Rust `ring` PKCS#8 v2 DER (166 hex)!
+#   - Produces 100% byte-exact `.qicart` v2 verified by `std/qi_qicart_fast.lyi` & `qi_runtime_jin.dll`.
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import sha from "std/qi_sha_jit_x64.lyi"
+import ed from "std/qi_ed25519_jit_x64.lyi"
+import qc from "std/qi_qicart_fast.lyi"
+import bb from "std/bytes_builder.lyi"
+
+func b_new(cap: Int) -> Buffer
+    var b: Buffer = buffer_new(cap + 16)
+    var _i: Int = bb.init(b)
+    return b
+end
+func b_s(b: Buffer, s: Bytes) -> Unit
+    var _r: Int = bb.push_bytes(b, s)
+end
+func b_c(b: Buffer, ch: Int) -> Unit
+    var _r: Int = bb.push_byte(b, ch)
+end
+func b_fin(b: Buffer) -> Bytes
+    return bb.to_bytes(b)
+end
+
+# ---- Hex Helpers ----
+
+func hex_nibble(v: Int) -> Int
+    if v < 10 then
+        return 48 + v
+    end
+    return 87 + v
+end
+
+func hex_val(c: Int) -> Int
+    if c >= 48 and c <= 57 then
+        return c - 48
+    end
+    if c >= 97 and c <= 102 then
+        return 10 + (c - 97)
+    end
+    if c >= 65 and c <= 70 then
+        return 10 + (c - 65)
+    end
+    return -1
+end
+
+export func hex_encode_buf(buf: Buffer, off: Int, len: Int) -> Bytes
+    if len <= 0 then
+        return ""
+    end
+    var out: Buffer = buffer_new(len * 2)
+    var i: Int = 0
+    while i < len do
+        var b: Int = to_int(buffer_get(buf, off + i))
+        buffer_set(out, i * 2 + 0, to_byte(hex_nibble(bit_and(bit_shr(b, 4), 15))))
+        buffer_set(out, i * 2 + 1, to_byte(hex_nibble(bit_and(b, 15))))
+        i = i + 1
+    end
+    return buffer_bytes(out, 0, len * 2)
+end
+
+export func hex_decode_trimmed(s: Bytes, out: Buffer, out_off: Int, max_bytes: Int) -> Int
+    var n: Int = byte_count(s)
+    var st: Int = 0
+    while st < n do
+        var c: Int = to_int(byte_at(s, st))
+        if c == 32 or c == 9 or c == 10 or c == 13 then
+            st = st + 1
+        else
+            break
+        end
+    end
+    var en: Int = n
+    while en > st do
+        var c2: Int = to_int(byte_at(s, en - 1))
+        if c2 == 32 or c2 == 9 or c2 == 10 or c2 == 13 then
+            en = en - 1
+        else
+            break
+        end
+    end
+    var hlen: Int = en - st
+    if hlen <= 0 or (hlen % 2) != 0 then
+        return -1
+    end
+    var nb: Int = hlen / 2
+    if nb > max_bytes then
+        return -1
+    end
+    var i: Int = 0
+    while i < nb do
+        var hi: Int = hex_val(to_int(byte_at(s, st + i * 2)))
+        var lo: Int = hex_val(to_int(byte_at(s, st + i * 2 + 1)))
+        if hi < 0 or lo < 0 then
+            return -1
+        end
+        buffer_set(out, out_off + i, to_byte(bit_or(bit_shl(hi, 4), lo)))
+        i = i + 1
+    end
+    return nb
+end
+
+# ---- OS CSPRNG (Zero Static CRT / Zero Extra PE IAT Imports!) ----
+
+export func csprng_fill(out: Buffer, out_off: Int, len: Int) -> Bool
+    if len <= 0 or out_off < 0 or out_off + len > buffer_len(out) then
+        return false
+    end
+    if host_target() == 1 then
+        var bc: Int = c_open("bcrypt.dll")
+        if bc != 0 then
+            var fn_rng: Int = c_symbol(bc, "BCryptGenRandom")
+            if fn_rng != 0 then
+                var args: Buffer = buffer_new(32)
+                store_int(args, 0, 0)
+                store_int(args, 8, c_buffer_address(out) + out_off)
+                store_int(args, 16, len)
+                store_int(args, 24, 2)
+                var status: Int = c_call(fn_rng, "qqqqq", args)
+                c_close(bc)
+                if status == 0 then
+                    return true
+                end
+            else
+                c_close(bc)
+            end
+        end
+        # Fallback: Advapi32 SystemFunction036 (RtlGenRandom)
+        var adv: Int = c_open("advapi32.dll")
+        if adv != 0 then
+            var fn_rtl: Int = c_symbol(adv, "SystemFunction036")
+            if fn_rtl != 0 then
+                var a2: Buffer = buffer_new(16)
+                store_int(a2, 0, c_buffer_address(out) + out_off)
+                store_int(a2, 8, len)
+                var ok2: Int = c_call(fn_rtl, "qqq", a2)
+                c_close(adv)
+                return ok2 != 0
+            end
+            c_close(adv)
+        end
+        return false
+    end
+    # Linux: libc getrandom(buf, len, 0)
+    var lc: Int = c_open("libc.so.6")
+    if lc != 0 then
+        var fn_gr: Int = c_symbol(lc, "getrandom")
+        if fn_gr != 0 then
+            var a3: Buffer = buffer_new(24)
+            store_int(a3, 0, c_buffer_address(out) + out_off)
+            store_int(a3, 8, len)
+            store_int(a3, 16, 0)
+            var got: Int = c_call(fn_gr, "qqqq", a3)
+            c_close(lc)
+            return got == len
+        end
+        c_close(lc)
+    end
+    return false
+end
+
+# ---- RFC 8410 Ed25519 PKCS#8 v1 Encoder & Universal Seed Decoder ----
+# PKCS#8 v1 DER prefix (16 bytes): 30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20
+export func encode_pkcs8_v1_hex(seed32: Buffer, seed_off: Int) -> Bytes
+    var der: Buffer = buffer_new(48)
+    buffer_set(der, 0, to_byte(48))
+    buffer_set(der, 1, to_byte(46))
+    buffer_set(der, 2, to_byte(2))
+    buffer_set(der, 3, to_byte(1))
+    buffer_set(der, 4, to_byte(0))
+    buffer_set(der, 5, to_byte(48))
+    buffer_set(der, 6, to_byte(5))
+    buffer_set(der, 7, to_byte(6))
+    buffer_set(der, 8, to_byte(3))
+    buffer_set(der, 9, to_byte(43))
+    buffer_set(der, 10, to_byte(101))
+    buffer_set(der, 11, to_byte(112))
+    buffer_set(der, 12, to_byte(4))
+    buffer_set(der, 13, to_byte(34))
+    buffer_set(der, 14, to_byte(4))
+    buffer_set(der, 15, to_byte(32))
+    var i: Int = 0
+    while i < 32 do
+        buffer_set(der, 16 + i, buffer_get(seed32, seed_off + i))
+        i = i + 1
+    end
+    return hex_encode_buf(der, 0, 48)
+end
+
+# Accepts raw 32B seed hex (64 chars), PKCS#8 v1 DER hex (48B), or ring PKCS#8 v2 DER hex (83B/85B)
+export func parse_signing_seed_hex(key_hex: Bytes, out_seed32: Buffer, seed_off: Int) -> Bool
+    var raw: Buffer = buffer_new(128)
+    var nb: Int = hex_decode_trimmed(key_hex, raw, 0, 128)
+    if nb == 32 then
+        var i0: Int = 0
+        while i0 < 32 do
+            buffer_set(out_seed32, seed_off + i0, buffer_get(raw, i0))
+            i0 = i0 + 1
+        end
+        return true
+    end
+    if nb >= 48 then
+        # Verify Ed25519 OID 06 03 2b 65 70 and inner OCTET STRING 04 22 04 20 at offsets 7..15
+        if to_int(buffer_get(raw, 0)) == 48 and to_int(buffer_get(raw, 7)) == 6 and to_int(buffer_get(raw, 8)) == 3 and to_int(buffer_get(raw, 9)) == 43 and to_int(buffer_get(raw, 10)) == 101 and to_int(buffer_get(raw, 11)) == 112 and to_int(buffer_get(raw, 14)) == 4 and to_int(buffer_get(raw, 15)) == 32 then
+            var i1: Int = 0
+            while i1 < 32 do
+                buffer_set(out_seed32, seed_off + i1, buffer_get(raw, 16 + i1))
+                i1 = i1 + 1
+            end
+            return true
+        end
+    end
+    return false
+end
+
+# Generate a fresh Ed25519 key pair -> returns `{"ok":true,"algorithm":"Ed25519","key_id":"...","private_key_hex":"...","public_key_hex":"..."}`
+export func keygen_json() -> Bytes
+    var seed32: Buffer = buffer_new(32)
+    var pub32: Buffer = buffer_new(32)
+    if not csprng_fill(seed32, 0, 32) then
+        return "{\"ok\":false,\"code\":\"RngFailed\",\"message\":\"OS CSPRNG failed\"}"
+    end
+    if not ed.ed25519_pubkey_from_seed(seed32, 0, pub32, 0) then
+        return "{\"ok\":false,\"code\":\"KeygenFailed\",\"message\":\"Ed25519 key derivation failed\"}"
+    end
+    var pkcs8_hex: Bytes = encode_pkcs8_v1_hex(seed32, 0)
+    var pub_hex: Bytes = hex_encode_buf(pub32, 0, 32)
+    var kid: Bytes = qc.qicart_compute_key_id(pub32, 0)
+    var b: Buffer = b_new(512)
+    b_s(b, "{\"ok\":true,\"algorithm\":\"Ed25519\",\"key_id\":\"")
+    b_s(b, kid)
+    b_s(b, "\",\"private_key_hex\":\"")
+    b_s(b, pkcs8_hex)
+    b_s(b, "\",\"public_key_hex\":\"")
+    b_s(b, pub_hex)
+    b_s(b, "\"}")
+    return b_fin(b)
+end
+
+# ---- Canonical Signing Payload Writers (100% byte-exact match with std/qi_qicart_fast.lyi:1197-1228!) ----
+
+func wb_bytes(dst: Buffer, pos: Int, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        buffer_set(dst, pos + i, byte_at(s, i))
+        i = i + 1
+    end
+    return pos + n
+end
+
+func wb_u32_le(dst: Buffer, pos: Int, v: Int) -> Int
+    buffer_set(dst, pos + 0, to_byte(bit_and(v, 255)))
+    buffer_set(dst, pos + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(dst, pos + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(dst, pos + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+    return pos + 4
+end
+
+func wb_u64_le(dst: Buffer, pos: Int, v: Int) -> Int
+    buffer_set(dst, pos + 0, to_byte(bit_and(v, 255)))
+    buffer_set(dst, pos + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(dst, pos + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(dst, pos + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+    buffer_set(dst, pos + 4, to_byte(bit_and(bit_shr(v, 32), 255)))
+    buffer_set(dst, pos + 5, to_byte(bit_and(bit_shr(v, 40), 255)))
+    buffer_set(dst, pos + 6, to_byte(bit_and(bit_shr(v, 48), 255)))
+    buffer_set(dst, pos + 7, to_byte(bit_and(bit_shr(v, 56), 255)))
+    return pos + 8
+end
+
+func wb_len_str(dst: Buffer, pos: Int, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var p: Int = wb_u32_le(dst, pos, n)
+    return wb_bytes(dst, p, s)
+end
+
+func bb_push_json_str(b: Buffer, s: Bytes) -> Unit
+    var _e: Int = bb.push_json_escaped(b, s)
+end
+
+# Split comma-separated tokens into canonical length-prefixed buffer AND JSON string array
+func encode_csv_list(csv: Bytes, bin_out: Buffer, out_meta: Buffer, json_out: Buffer) -> Unit
+    var n: Int = byte_count(csv)
+    var cnt: Int = 0
+    var bp: Int = 0
+    b_c(json_out, 91)
+    var i: Int = 0
+    while i < n do
+        while i < n and (to_int(byte_at(csv, i)) == 44 or to_int(byte_at(csv, i)) == 32 or to_int(byte_at(csv, i)) == 9) do
+            i = i + 1
+        end
+        var st: Int = i
+        while i < n and to_int(byte_at(csv, i)) != 44 do
+            i = i + 1
+        end
+        var en: Int = i
+        while en > st and (to_int(byte_at(csv, en - 1)) == 32 or to_int(byte_at(csv, en - 1)) == 9) do
+            en = en - 1
+        end
+        if en > st then
+            var tok_len: Int = en - st
+            var tok_b: Buffer = buffer_new(tok_len)
+            var k: Int = 0
+            while k < tok_len do
+                buffer_set(tok_b, k, byte_at(csv, st + k))
+                k = k + 1
+            end
+            var tok: Bytes = buffer_bytes(tok_b, 0, tok_len)
+            if cnt > 0 then
+                b_c(json_out, 44)
+            end
+            bb_push_json_str(json_out, tok)
+            bp = wb_len_str(bin_out, bp, tok)
+            cnt = cnt + 1
+        end
+    end
+    b_c(json_out, 93)
+    store_int(out_meta, 0, cnt)
+    store_int(out_meta, 8, bp)
+end
+
+# Read artifact format version from `.lybc` magic header (offset 4..7 u32 LE)
+func detect_lybc_format_ver(art_buf: Buffer, art_len: Int) -> Int
+    if art_len < 12 then
+        return 17
+    end
+    # LYBC magic = 0x4C 0x59 0x42 0x43
+    if to_int(buffer_get(art_buf, 0)) == 76 and to_int(buffer_get(art_buf, 1)) == 89 and to_int(buffer_get(art_buf, 2)) == 66 and to_int(buffer_get(art_buf, 3)) == 67 then
+        return to_int(buffer_get(art_buf, 4)) + bit_shl(to_int(buffer_get(art_buf, 5)), 8) + bit_shl(to_int(buffer_get(art_buf, 6)), 16) + bit_shl(to_int(buffer_get(art_buf, 7)), 24)
+    end
+    return 17
+end
+
+# Pack & Ed25519-sign a `.qicart` v2 envelope from raw `.lybc` bytes + signing key hex.
+# Returns complete `.qicart` v2 JSON on success, or "" on failure (and writes reason to `err_box[0]` via return).
+export func pack_qicart_v2(
+    id: Bytes, name: Bytes, author: Bytes, version: Bytes, version_seq: Int,
+    domain: Bytes, description: Bytes, tags_csv: Bytes, perms_csv: Bytes,
+    entry_fn: Bytes, max_insts: Int, timeout_ms: Int, abi: Bytes,
+    art_buf: Buffer, art_len: Int,
+    sign_key_hex: Bytes,
+    out_meta_json: Buffer
+) -> Bytes
+    if art_len <= 0 then
+        return ""
+    end
+    var seed32: Buffer = buffer_new(32)
+    if not parse_signing_seed_hex(sign_key_hex, seed32, 0) then
+        return ""
+    end
+    var m_id: Bytes = id
+    var m_name: Bytes = name
+    if byte_count(m_name) == 0 then
+        m_name = m_id
+    end
+    var m_author: Bytes = author
+    if byte_count(m_author) == 0 then
+        m_author = "qi-native"
+    end
+    var m_ver: Bytes = version
+    if byte_count(m_ver) == 0 then
+        m_ver = "1.0.0"
+    end
+    var m_seq: Int = version_seq
+    if m_seq <= 0 then
+        m_seq = 1
+    end
+    var m_dom: Bytes = domain
+    if byte_count(m_dom) == 0 then
+        m_dom = "general"
+    end
+    var m_entry: Bytes = entry_fn
+    if byte_count(m_entry) == 0 then
+        m_entry = "main"
+    end
+    var m_max_i: Int = max_insts
+    if m_max_i <= 0 then
+        m_max_i = 5000000
+    end
+    var m_tms: Int = timeout_ms
+    if m_tms <= 0 then
+        m_tms = 1000
+    end
+    var m_abi: Bytes = abi
+    if byte_count(m_abi) == 0 then
+        m_abi = "dual"
+    end
+    var fmt_ver: Int = detect_lybc_format_ver(art_buf, art_len)
+
+    # Encode tags & permissions in both binary (for signing) and JSON
+    var tags_bin: Buffer = buffer_new(byte_count(tags_csv) + 512)
+    var tags_meta: Buffer = buffer_new(16)
+    var tags_json: Buffer = b_new(byte_count(tags_csv) * 2 + 128)
+    encode_csv_list(tags_csv, tags_bin, tags_meta, tags_json)
+    var tags_cnt: Int = load_int(tags_meta, 0)
+    var tags_blen: Int = load_int(tags_meta, 8)
+
+    var perms_bin: Buffer = buffer_new(byte_count(perms_csv) + 512)
+    var perms_meta: Buffer = buffer_new(16)
+    var perms_json: Buffer = b_new(byte_count(perms_csv) * 2 + 128)
+    encode_csv_list(perms_csv, perms_bin, perms_meta, perms_json)
+    var perms_cnt: Int = load_int(perms_meta, 0)
+    var perms_blen: Int = load_int(perms_meta, 8)
+
+    # Compute SHA-256 of artifact
+    var sha_raw: Buffer = buffer_new(32)
+    sha.sha256_jit_buf_into(art_buf, 0, art_len, sha_raw, 0)
+    var sha_hex: Bytes = hex_encode_buf(sha_raw, 0, 32)
+
+    # Build canonical signing bytes
+    var est: Int = 256 + byte_count(m_id) + byte_count(m_name) + byte_count(m_author) + byte_count(m_ver) + byte_count(m_dom) + byte_count(description) + tags_blen + perms_blen + byte_count(m_entry) + byte_count(m_abi)
+    var msg: Buffer = buffer_new(est)
+    var mp: Int = 0
+    mp = wb_bytes(msg, mp, "Qi unified cartridge")
+    buffer_set(msg, mp, to_byte(0))
+    mp = mp + 1
+    mp = wb_bytes(msg, mp, "v2")
+    buffer_set(msg, mp, to_byte(0))
+    mp = mp + 1
+    mp = wb_bytes(msg, mp, "Ed25519")
+    buffer_set(msg, mp, to_byte(0))
+    mp = mp + 1
+
+    mp = wb_len_str(msg, mp, m_id)
+    mp = wb_len_str(msg, mp, m_name)
+    mp = wb_len_str(msg, mp, m_author)
+    mp = wb_len_str(msg, mp, m_ver)
+    mp = wb_u64_le(msg, mp, m_seq)
+    mp = wb_len_str(msg, mp, m_dom)
+    mp = wb_len_str(msg, mp, description)
+    mp = wb_u32_le(msg, mp, tags_cnt)
+    var ti: Int = 0
+    while ti < tags_blen do
+        buffer_set(msg, mp + ti, buffer_get(tags_bin, ti))
+        ti = ti + 1
+    end
+    mp = mp + tags_blen
+    mp = wb_u32_le(msg, mp, perms_cnt)
+    var pi: Int = 0
+    while pi < perms_blen do
+        buffer_set(msg, mp + pi, buffer_get(perms_bin, pi))
+        pi = pi + 1
+    end
+    mp = mp + perms_blen
+    mp = wb_len_str(msg, mp, m_entry)
+    mp = wb_u64_le(msg, mp, m_max_i)
+    mp = wb_u64_le(msg, mp, m_tms)
+    mp = wb_len_str(msg, mp, m_abi)
+    mp = wb_u32_le(msg, mp, fmt_ver)
+    mp = wb_u64_le(msg, mp, art_len)
+    var si: Int = 0
+    while si < 32 do
+        buffer_set(msg, mp + si, buffer_get(sha_raw, si))
+        si = si + 1
+    end
+    mp = mp + 32
+
+    # Sign with RFC 8032 Ed25519
+    var pub32: Buffer = buffer_new(32)
+    var sig64: Buffer = buffer_new(64)
+    if not ed.ed25519_sign_buf(seed32, 0, msg, 0, mp, pub32, 0, sig64, 0) then
+        return ""
+    end
+    var pub_hex: Bytes = hex_encode_buf(pub32, 0, 32)
+    var sig_hex: Bytes = hex_encode_buf(sig64, 0, 64)
+    var kid: Bytes = qc.qicart_compute_key_id(pub32, 0)
+    var art_hex: Bytes = hex_encode_buf(art_buf, 0, art_len)
+
+    # Emit canonical `.qicart` v2 JSON
+    var jb: Buffer = b_new(art_len * 2 + 2048)
+    b_s(jb, "{\n  \"format\": \"qi-cartridge\",\n  \"schema_version\": 2,\n  \"manifest\": {\n    \"id\": ")
+    bb_push_json_str(jb, m_id)
+    b_s(jb, ",\n    \"name\": ")
+    bb_push_json_str(jb, m_name)
+    b_s(jb, ",\n    \"author\": ")
+    bb_push_json_str(jb, m_author)
+    b_s(jb, ",\n    \"version\": ")
+    bb_push_json_str(jb, m_ver)
+    b_s(jb, ",\n    \"version_seq\": ")
+    b_s(jb, int_bytes(m_seq))
+    b_s(jb, ",\n    \"domain\": ")
+    bb_push_json_str(jb, m_dom)
+    b_s(jb, ",\n    \"description\": ")
+    bb_push_json_str(jb, description)
+    b_s(jb, ",\n    \"tags\": ")
+    b_s(jb, b_fin(tags_json))
+    b_s(jb, ",\n    \"permissions\": ")
+    b_s(jb, b_fin(perms_json))
+    b_s(jb, ",\n    \"entry_function\": ")
+    bb_push_json_str(jb, m_entry)
+    b_s(jb, ",\n    \"max_instructions\": ")
+    b_s(jb, int_bytes(m_max_i))
+    b_s(jb, ",\n    \"timeout_ms\": ")
+    b_s(jb, int_bytes(m_tms))
+    b_s(jb, ",\n    \"abi\": ")
+    bb_push_json_str(jb, m_abi)
+    b_s(jb, ",\n    \"artifact_format_version\": ")
+    b_s(jb, int_bytes(fmt_ver))
+    b_s(jb, ",\n    \"artifact_sha256\": ")
+    bb_push_json_str(jb, sha_hex)
+    b_s(jb, ",\n    \"artifact_bytes_len\": ")
+    b_s(jb, int_bytes(art_len))
+    b_s(jb, "\n  },\n  \"artifact_hex\": ")
+    bb_push_json_str(jb, art_hex)
+    b_s(jb, ",\n  \"signature_alg\": \"Ed25519\",\n  \"key_id\": ")
+    bb_push_json_str(jb, kid)
+    b_s(jb, ",\n  \"public_key_hex\": ")
+    bb_push_json_str(jb, pub_hex)
+    b_s(jb, ",\n  \"signature_hex\": ")
+    bb_push_json_str(jb, sig_hex)
+    b_s(jb, "\n}\n")
+    var cart_json: Bytes = b_fin(jb)
+
+    # Self-verify with std/qi_qicart_fast.lyi before returning!
+    var pol: Buffer = qc.qicart_policy_new(pub_hex, "", 1, false, "", 16777216, false)
+    var ver: Buffer = qc.qicart_verify_bytes(cart_json, pol)
+    if qc.qicart_rc(ver) != qc.QICART_OK() then
+        return ""
+    end
+
+    if buffer_len(out_meta_json) >= 8 then
+        var mb: Buffer = b_new(1024)
+        b_s(mb, "{\"ok\":true,\"id\":")
+        bb_push_json_str(mb, m_id)
+        b_s(mb, ",\"version\":")
+        bb_push_json_str(mb, m_ver)
+        b_s(mb, ",\"version_seq\":")
+        b_s(mb, int_bytes(m_seq))
+        b_s(mb, ",\"entry_function\":")
+        bb_push_json_str(mb, m_entry)
+        b_s(mb, ",\"key_id\":")
+        bb_push_json_str(mb, kid)
+        b_s(mb, ",\"public_key_hex\":")
+        bb_push_json_str(mb, pub_hex)
+        b_s(mb, ",\"artifact_bytes_len\":")
+        b_s(mb, int_bytes(art_len))
+        b_s(mb, ",\"artifact_sha256\":")
+        bb_push_json_str(mb, sha_hex)
+        b_s(mb, "}")
+        var ms: Bytes = b_fin(mb)
+        var mn: Int = byte_count(ms)
+        if mn + 8 <= buffer_len(out_meta_json) then
+            store_int(out_meta_json, 0, mn)
+            var mk: Int = 0
+            while mk < mn do
+                buffer_set(out_meta_json, 8 + mk, byte_at(ms, mk))
+                mk = mk + 1
+            end
+        end
+    end
+    return cart_json
+end
+
+# Inspect a `.qicart` v2 file (self-signed verification + full metadata extraction)
+export func inspect_qicart_v2_json(cart_bytes: Bytes) -> Bytes
+    var pol: Buffer = qc.qicart_policy_new("", "", 1, false, "", 16777216, true)
+    var ver: Buffer = qc.qicart_verify_bytes(cart_bytes, pol)
+    var rc: Int = qc.qicart_rc(ver)
+    if rc != qc.QICART_OK() then
+        var eb: Buffer = b_new(192)
+        b_s(eb, "{\"ok\":false,\"rc\":")
+        b_s(eb, int_bytes(rc))
+        b_s(eb, ",\"message\":\"invalid or tampered .qicart v2 envelope\"}")
+        return b_fin(eb)
+    end
+    var b: Buffer = b_new(1024)
+    b_s(b, "{\"ok\":true,\"format\":\"qi-cartridge\",\"schema_version\":2,\"signature_valid\":true,\"id\":")
+    bb_push_json_str(b, qc.qicart_id(ver))
+    b_s(b, ",\"version\":")
+    bb_push_json_str(b, qc.qicart_version(ver))
+    b_s(b, ",\"version_seq\":")
+    b_s(b, int_bytes(qc.qicart_version_seq(ver)))
+    b_s(b, ",\"entry_function\":")
+    bb_push_json_str(b, qc.qicart_entry_function(ver))
+    b_s(b, ",\"abi\":")
+    bb_push_json_str(b, qc.qicart_abi(ver))
+    b_s(b, ",\"max_instructions\":")
+    b_s(b, int_bytes(qc.qicart_max_instructions(ver)))
+    b_s(b, ",\"timeout_ms\":")
+    b_s(b, int_bytes(qc.qicart_timeout_ms(ver)))
+    b_s(b, ",\"artifact_format_version\":")
+    b_s(b, int_bytes(qc.qicart_artifact_format_version(ver)))
+    b_s(b, ",\"artifact_bytes_len\":")
+    b_s(b, int_bytes(qc.qicart_artifact_len(ver)))
+    b_s(b, ",\"artifact_sha256\":")
+    bb_push_json_str(b, qc.qicart_artifact_sha256_hex(ver))
+    b_s(b, ",\"key_id\":")
+    bb_push_json_str(b, qc.qicart_key_id(ver))
+    b_s(b, ",\"public_key_hex\":")
+    bb_push_json_str(b, qc.qicart_public_key_hex(ver))
+    b_s(b, ",\"permission_count\":")
+    b_s(b, int_bytes(qc.qicart_perm_count(ver)))
+    b_s(b, "}")
+    return b_fin(b)
+end

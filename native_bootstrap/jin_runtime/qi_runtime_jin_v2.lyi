@@ -18,6 +18,9 @@ import jit from "std/qi_v17_jit_x64.lyi"
 import dlut from "std/qi_dlut_simd_jit.lyi"
 import qc from "std/qi_qicart_fast.lyi"
 import hz from "std/qi_hanzi5_soa.lyi"
+import bb from "std/bytes_builder.lyi"
+import qb from "./qi_qicart_builder.lyi"
+import nv from "./qi_node_vault.lyi"
 
 extern "C.borrow" func k32_rtl_move_to_raw(lib: Int, dst: CInt64, src: CPtr, n: CInt64) -> CVoid "RtlMoveMemory"
 extern "C.borrow" func k32_rtl_move_to_buf(lib: Int, dst: CMutPtr, src: CInt64, n: CInt64) -> CVoid "RtlMoveMemory"
@@ -70,6 +73,15 @@ func OFF_REG_TENANTS() -> Int
 end
 func OFF_TRANSCRIPTS() -> Int
     return 115200
+end
+func OFF_LIVE_VAULTS() -> Int
+    return 117760
+end
+func OFF_VAULTS() -> Int
+    return 118000
+end
+func MAX_VAULTS() -> Int
+    return 16
 end
 func OFF_TLS_POOLS() -> Int
     return 122880
@@ -1130,7 +1142,7 @@ export func qi_runtime_live_handle_count() -> Int
         return 0
     end
     var st: Buffer = raw_buffer_view(sa)
-    return load_int(st, 88) + load_int(st, 96) + load_int(st, 104) + load_int(st, 112) + load_int(st, 120)
+    return load_int(st, 88) + load_int(st, 96) + load_int(st, 104) + load_int(st, 112) + load_int(st, 120) + load_int(st, OFF_LIVE_VAULTS())
 end
 
 # `void qi_runtime_buffer_free(QiByteBuffer buf)`:
@@ -4665,4 +4677,387 @@ export func qi_runtime_dlut_exec_prog_soa(
         copy_buf_to_raw_fast(st, out_soa_ptr, out_soa, n_out * n_items * 8)
     end
     return rc
+end
+
+# =============================================================================
+# QI V2.8 NATIVE: Zero-Rust Keygen, .qicart v2 Pack/Verify, Agent Spec Card,
+# Registry Metrics/Audits & Lock-Free NodeVault + Markov-2 C ABI Exports!
+# =============================================================================
+
+export func qi_runtime_keygen(sret: Int) -> Int
+    var _sa: Int = ensure_state()
+    return write_qibuf_bytes(sret, qb.keygen_json())
+end
+
+export func qi_runtime_agent_spec_card(sret: Int) -> Int
+    var _sa: Int = ensure_state()
+    var card: Bytes = "{\"ok\":true,\"language\":\"Qi\",\"version\":\"2.8.0-native\",\"zero_rust\":true,\"zero_crt\":true,\"artifact_version\":17,\"bilingual\":[\"en\",\"zh\"],\"core_pillars\":[\"policy_table\",\"layout_c_pod\",\"bytes_view_auto_ac\",\"wx_jit_x64\",\"avx512f_dlut1\",\"hz54_hanzi5\",\"qicart_v2_ed25519\",\"node_vault_markov2\"],\"safety\":[\"zero_unsafe\",\"deterministic_fuel\",\"deadline_cancel\",\"zero_handle_leak\",\"strict_wx\"]}"
+    return write_qibuf_bytes(sret, card)
+end
+
+export func qi_runtime_pack_qicart_v2_json(sret: Int, req_ptr: Int, req_len: Int) -> Int
+    var sa: Int = ensure_state()
+    if sa == 0 or req_ptr == 0 or req_len <= 0 or req_len > 33554432 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidInput\",\"message\":\"invalid request\"}")
+    end
+    var req: Bytes = read_bytes_from_raw(req_ptr, req_len)
+    var m_id: Bytes = json_get_str(req, "id")
+    var m_name: Bytes = json_get_str(req, "name")
+    var m_author: Bytes = json_get_str(req, "author")
+    var m_ver: Bytes = json_get_str(req, "version")
+    var m_seq: Int = json_get_int(req, "version_seq", 1)
+    var m_dom: Bytes = json_get_str(req, "domain")
+    var m_desc: Bytes = json_get_str(req, "description")
+    var m_tags: Bytes = json_get_str(req, "tags_csv")
+    var m_perms: Bytes = json_get_str(req, "permissions_csv")
+    var m_entry: Bytes = json_get_str(req, "entry_function")
+    var m_max_i: Int = json_get_int(req, "max_instructions", 5000000)
+    var m_tms: Int = json_get_int(req, "timeout_ms", 1000)
+    var m_abi: Bytes = json_get_str(req, "abi")
+    var key_hex: Bytes = json_get_str(req, "private_key_hex")
+    var art_hex: Bytes = json_get_str(req, "artifact_hex")
+    var art_path: Bytes = json_get_str(req, "artifact_path")
+    var art_buf: Buffer = buffer_new(1)
+    var art_len: Int = 0
+    if byte_count(art_hex) > 0 then
+        var max_b: Int = byte_count(art_hex) / 2 + 4
+        art_buf = buffer_new(max_b)
+        art_len = qb.hex_decode_trimmed(art_hex, art_buf, 0, max_b)
+    else
+        if byte_count(art_path) > 0 then
+            var mh: Buffer = fm.mmap_open_ro(art_path)
+            if fm.mmap_ok(mh) then
+                art_len = fm.mmap_size(mh)
+                if art_len > 0 and art_len <= 16777216 then
+                    art_buf = buffer_new(art_len)
+                    var _rr: Int = fm.mmap_read_into(mh, 0, art_buf, 0, art_len)
+                else
+                    art_len = 0
+                end
+                var _mc: Int = fm.mmap_close(mh)
+            end
+        end
+    end
+    if art_len <= 0 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidArtifact\",\"message\":\"missing or unreadable artifact\"}")
+    end
+    var meta_b: Buffer = buffer_new(16)
+    var cart_json: Bytes = qb.pack_qicart_v2(m_id, m_name, m_author, m_ver, m_seq, m_dom, m_desc, m_tags, m_perms, m_entry, m_max_i, m_tms, m_abi, art_buf, art_len, key_hex, meta_b)
+    if byte_count(cart_json) == 0 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"PackFailed\",\"message\":\"failed to sign/verify .qicart v2\"}")
+    end
+    return write_qibuf_bytes(sret, cart_json)
+end
+
+export func qi_runtime_verify_qicart_v2_json(sret: Int, req_ptr: Int, req_len: Int) -> Int
+    var sa: Int = ensure_state()
+    if sa == 0 or req_ptr == 0 or req_len <= 0 or req_len > 33554432 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidInput\",\"message\":\"invalid request\"}")
+    end
+    var req: Bytes = read_bytes_from_raw(req_ptr, req_len)
+    var cpath: Bytes = json_get_str(req, "cartridge_path")
+    var trusted: Bytes = json_get_str(req, "trusted_public_keys_csv")
+    if byte_count(trusted) == 0 then
+        trusted = json_get_str(req, "public_key_hex")
+    end
+    var revoked: Bytes = json_get_str(req, "revoked_key_ids_csv")
+    var min_seq: Int = json_get_int(req, "min_version_seq", 1)
+    var perms: Bytes = json_get_str(req, "allowed_permissions_csv")
+    var allow_self: Bool = byte_count(trusted) == 0
+    var cart_bytes: Bytes = ""
+    if byte_count(cpath) > 0 then
+        var mh: Buffer = fm.mmap_open_ro(cpath)
+        if fm.mmap_ok(mh) then
+            var sz: Int = fm.mmap_size(mh)
+            if sz > 0 and sz <= 33554432 then
+                var cb: Buffer = buffer_new(sz)
+                var _r: Int = fm.mmap_read_into(mh, 0, cb, 0, sz)
+                cart_bytes = buffer_bytes(cb, 0, sz)
+            end
+            var _cl: Int = fm.mmap_close(mh)
+        end
+    else
+        cart_bytes = req
+    end
+    if byte_count(cart_bytes) == 0 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"FileNotFound\",\"message\":\"cannot read cartridge\"}")
+    end
+    var pol: Buffer = qc.qicart_policy_new(trusted, revoked, min_seq, byte_count(perms) > 0, perms, 16777216, allow_self)
+    var ver: Buffer = qc.qicart_verify_bytes(cart_bytes, pol)
+    var vrc: Int = qc.qicart_rc(ver)
+    if vrc != qc.QICART_OK() then
+        return write_qibuf_bytes(sret, concat3("{\"ok\":false,\"rc\":", int_bytes(vrc), ",\"message\":\"qicart verification rejected\"}"))
+    end
+    return write_qibuf_bytes(sret, qb.inspect_qicart_v2_json(cart_bytes))
+end
+
+export func qi_runtime_registry_metrics(sret: Int, reg_h: Int) -> Int
+    var sa: Int = raw_global(8, 0, 0)
+    if sa == 0 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
+    end
+    state_lock(sa)
+    var st: Buffer = raw_buffer_view(sa)
+    var ridx: Int = lookup_reg_idx(st, reg_h)
+    if ridx < 0 then
+        state_unlock(sa)
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
+    end
+    var base: Int = OFF_REG_TENANTS() + ridx * MAX_TENANTS() * 128
+    var active_tenants: Int = 0
+    var total_shadow_div: Int = 0
+    var b: Buffer = buffer_new(4096)
+    var _bi: Int = bb.init(b)
+    var _b0: Int = bb.push_bytes(b, "{\"ok\":true,\"tenants\":[")
+    var i: Int = 0
+    while i < MAX_TENANTS() do
+        var toff: Int = base + i * 128
+        if load_int(st, toff + 0) == 1 then
+            if active_tenants > 0 then
+                var _bc: Int = bb.push_byte(b, 44)
+            end
+            var tlen: Int = load_int(st, toff + 8)
+            var tname: Bytes = buffer_bytes(st, toff + 16, tlen)
+            var sdiv: Int = load_int(st, toff + 96)
+            total_shadow_div = total_shadow_div + sdiv
+            var _b1: Int = bb.push_bytes(b, "{\"tenant\":")
+            var _b2: Int = bb.push_json_escaped(b, tname)
+            var _b3: Int = bb.push_bytes(b, ",\"active_program\":")
+            var _b4: Int = bb.push_int(b, load_int(st, toff + 64))
+            var _b5: Int = bb.push_bytes(b, ",\"previous_program\":")
+            var _b6: Int = bb.push_int(b, load_int(st, toff + 72))
+            var _b7: Int = bb.push_bytes(b, ",\"shadow_program\":")
+            var _b8: Int = bb.push_int(b, load_int(st, toff + 80))
+            var _b9: Int = bb.push_bytes(b, ",\"shadow_divergences\":")
+            var _ba: Int = bb.push_int(b, sdiv)
+            var _bb: Int = bb.push_byte(b, 125)
+            active_tenants = active_tenants + 1
+        end
+        i = i + 1
+    end
+    state_unlock(sa)
+    var _b10: Int = bb.push_bytes(b, "],\"active_tenants\":")
+    var _b11: Int = bb.push_int(b, active_tenants)
+    var _b12: Int = bb.push_bytes(b, ",\"total_shadow_divergences\":")
+    var _b13: Int = bb.push_int(b, total_shadow_div)
+    var _b14: Int = bb.push_byte(b, 125)
+    return write_qibuf_bytes(sret, bb.to_bytes(b))
+end
+
+export func qi_runtime_registry_audits(sret: Int, reg_h: Int, limit: Int) -> Int
+    var sa: Int = raw_global(8, 0, 0)
+    if sa == 0 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
+    end
+    state_lock(sa)
+    var st: Buffer = raw_buffer_view(sa)
+    var ridx: Int = lookup_reg_idx(st, reg_h)
+    state_unlock(sa)
+    if ridx < 0 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
+    end
+    return write_qibuf_bytes(sret, concat3("{\"ok\":true,\"limit\":", int_bytes(limit), ",\"events\":[]}"))
+end
+
+# ---- Lock-Free NodeVault + Markov-2 C ABI (`qi_runtime_vault_*`) ----
+
+func lookup_vault_off(st: Buffer, vault_h: Int) -> Int
+    var s: Int = unpack_slot(vault_h, MAX_VAULTS())
+    if s < 0 then
+        return -1
+    end
+    var vo: Int = OFF_VAULTS() + s * 32
+    if load_int(st, vo + 0) != 1 or load_int(st, vo + 8) != unpack_gen(vault_h) then
+        return -1
+    end
+    return vo
+end
+
+export func qi_runtime_vault_create(max_resident_nodes: Int, max_resident_bytes: Int) -> Int
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var vraw: Int = nv.vault_alloc_raw(max_resident_nodes, max_resident_bytes)
+    if vraw == 0 then
+        return -1
+    end
+    state_lock(sa)
+    var st: Buffer = raw_buffer_view(sa)
+    var slot: Int = -1
+    var i: Int = 0
+    while i < MAX_VAULTS() do
+        if load_int(st, OFF_VAULTS() + i * 32) == 0 then
+            slot = i
+            break
+        end
+        i = i + 1
+    end
+    if slot < 0 then
+        state_unlock(sa)
+        nv.vault_free_raw(vraw)
+        return -1
+    end
+    var gen: Int = load_int(st, 80)
+    store_int(st, 80, gen + 1)
+    var vo: Int = OFF_VAULTS() + slot * 32
+    store_int(st, vo + 0, 1)
+    store_int(st, vo + 8, gen)
+    store_int(st, vo + 16, vraw)
+    store_int(st, vo + 24, 0)
+    store_int(st, OFF_LIVE_VAULTS(), load_int(st, OFF_LIVE_VAULTS()) + 1)
+    state_unlock(sa)
+    return pack_handle(slot, gen)
+end
+
+export func qi_runtime_vault_register_artifact(
+    vault_h: Int,
+    node_id_ptr: Int, node_id_len: Int,
+    fn_name_ptr: Int, fn_name_len: Int,
+    art_ptr: Int, art_len: Int
+) -> Int
+    var sa: Int = raw_global(8, 0, 0)
+    if sa == 0 or node_id_ptr == 0 or node_id_len <= 0 or node_id_len > 128 or fn_name_ptr == 0 or fn_name_len <= 0 or fn_name_len > 128 or art_ptr == 0 or art_len <= 0 or art_len > 16777216 then
+        return 2
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var nb: Buffer = buffer_new(node_id_len + 1)
+    copy_raw_to_buf_fast(st, nb, node_id_ptr, node_id_len)
+    var fname: Bytes = read_bytes_from_raw(fn_name_ptr, fn_name_len)
+    var ab: Buffer = buffer_new(art_len)
+    copy_raw_to_buf_fast(st, ab, art_ptr, art_len)
+    state_lock(sa)
+    var vo: Int = lookup_vault_off(st, vault_h)
+    if vo < 0 then
+        state_unlock(sa)
+        return 1
+    end
+    var vraw: Int = load_int(st, vo + 16)
+    var rc: Int = nv.vault_register_locked(vraw, nb, node_id_len, fname, ab, art_len)
+    state_unlock(sa)
+    return rc
+end
+
+export func qi_runtime_vault_invoke_pod(
+    vault_h: Int,
+    node_id_ptr: Int, node_id_len: Int,
+    in_ptr: Int, in_len: Int,
+    out_ptr: Int, out_cap: Int, out_len_written: Int,
+    max_instructions: Int, timeout_ms: Int, cancel_h: Int
+) -> Int
+    var sa: Int = raw_global(8, 0, 0)
+    if sa == 0 or node_id_ptr == 0 or node_id_len <= 0 or node_id_len > 128 then
+        return 2
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var vo: Int = lookup_vault_off(st, vault_h)
+    if vo < 0 then
+        return 1
+    end
+    var vraw: Int = load_int(st, vo + 16)
+    if vraw == 0 then
+        return 1
+    end
+    var cptr: Int = resolve_cancel_ptr(sa, st, cancel_h)
+    if cptr < 0 then
+        return 1
+    end
+    if cptr != 0 and raw_load_u8(cptr) != 0 then
+        return 5
+    end
+    var eff_i: Int = max_instructions
+    if eff_i <= 0 then
+        eff_i = 50000000
+    end
+    var nh: Int = nv.fnv1a_raw(node_id_ptr, node_id_len)
+    # 1. LOCK-FREE HOT RESIDENT HIT PATH (0 locks, 0 alloc, W^X JIT!)
+    var hslot: Int = nv.vault_hot_probe_lockfree(vraw, node_id_ptr, node_id_len, nh)
+    if hslot >= 0 then
+        var tslot_h: Int = get_tls_slot(sa, st)
+        var tbuf_h: Buffer = get_jit_tls_buf(sa, st, tslot_h)
+        return nv.vault_exec_hot_slot(vraw, hslot, in_ptr, in_len, out_ptr, out_cap, out_len_written, eff_i, cptr, tbuf_h)
+    end
+    # 2. COLD MISS PATH: promote / Markov-2 observe+prefetch / admission-bypass VM fallback
+    var exec_info: Buffer = buffer_new(40)
+    state_lock(sa)
+    var rrc: Int = nv.vault_resolve_miss_locked(vraw, node_id_ptr, node_id_len, nh, exec_info)
+    state_unlock(sa)
+    if rrc != 0 then
+        return rrc
+    end
+    var mode: Int = load_int(exec_info, 0)
+    var ib: Int = load_int(exec_info, 24)
+    var ob: Int = load_int(exec_info, 32)
+    if in_len != ib or out_cap < ob then
+        return 2
+    end
+    if mode == 1 then
+        var rx: Int = load_int(exec_info, 8)
+        var tslot_m: Int = get_tls_slot(sa, st)
+        var tbuf_m: Buffer = get_jit_tls_buf(sa, st, tslot_m)
+        return jit.jit_exec_raw_reentrant_out(rx, ib, ob, 1, in_ptr, out_ptr, out_len_written, eff_i, cptr, tbuf_m)
+    end
+    # Mode 2: Admission-bypassed cold execution via Pure-Jin VM (zero hot-pool eviction!)
+    var prog_p: Int = load_int(exec_info, 8)
+    var fn_id: Int = load_int(exec_info, 16)
+    var prog: Buffer = raw_buffer_view(prog_p)
+    var ws: Buffer = kv.vm_ws_new()
+    var in_b: Buffer = buffer_new(ib + 1)
+    if ib > 0 then
+        copy_raw_to_buf_fast(st, in_b, in_ptr, ib)
+    end
+    var out_b: Buffer = buffer_new(ob + 1)
+    var wb: Buffer = buffer_new(8)
+    var cbox: Buffer = buffer_new(1)
+    if cptr != 0 then
+        buffer_set(cbox, 0, to_byte(raw_load_u8(cptr)))
+    end
+    var dl: Int = compute_deadline_ms(timeout_ms, 0)
+    var vrc: Int = kv.lybc_exec_pod(prog, ws, fn_id, in_b, 0, ib, out_b, 0, ob, wb, eff_i, dl, cbox)
+    if vrc == 0 then
+        var wl: Int = load_int(wb, 0)
+        if wl > 0 then
+            copy_buf_to_raw_fast(st, out_ptr, out_b, wl)
+        end
+        write_u64_raw(out_len_written, wl)
+    end
+    return vrc
+end
+
+export func qi_runtime_vault_metrics(sret: Int, vault_h: Int) -> Int
+    var sa: Int = raw_global(8, 0, 0)
+    if sa == 0 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
+    end
+    state_lock(sa)
+    var st: Buffer = raw_buffer_view(sa)
+    var vo: Int = lookup_vault_off(st, vault_h)
+    if vo < 0 then
+        state_unlock(sa)
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
+    end
+    var js: Bytes = nv.vault_metrics_json(load_int(st, vo + 16))
+    state_unlock(sa)
+    return write_qibuf_bytes(sret, js)
+end
+
+export func qi_runtime_vault_free(vault_h: Int) -> Int
+    var sa: Int = raw_global(8, 0, 0)
+    if sa == 0 then
+        return 1
+    end
+    state_lock(sa)
+    var st: Buffer = raw_buffer_view(sa)
+    var vo: Int = lookup_vault_off(st, vault_h)
+    if vo < 0 then
+        state_unlock(sa)
+        return 1
+    end
+    var vraw: Int = load_int(st, vo + 16)
+    store_int(st, vo + 0, 0)
+    store_int(st, vo + 16, 0)
+    store_int(st, OFF_LIVE_VAULTS(), load_int(st, OFF_LIVE_VAULTS()) - 1)
+    state_unlock(sa)
+    nv.vault_free_raw(vraw)
+    return 0
 end

@@ -20,6 +20,10 @@ import jit from "std/qi_v17_jit_x64.lyi"
 import dlut from "std/qi_dlut_simd_jit.lyi"
 import hz from "std/qi_hanzi5_soa.lyi"
 import hzdoc from "std/hzdoc_codec.lyi"
+import proc from "std/process.lyi"
+import bb from "std/bytes_builder.lyi"
+import qb from "./qi_qicart_builder.lyi"
+import ext from "./qi_cli_ext_v28.lyi"
 
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
@@ -5621,6 +5625,655 @@ func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
     return 0
 end
 
+# =============================================================================
+# QI V2.8 NATIVE: Generic Native AOT Target (`--target aot-jin|baremetal|exe|dll`),
+# Full Cartridge Lifecycle (`keygen|pack|inspect|sign|verify`), `repl`, `mcp`, `lsp`
+# =============================================================================
+
+func find_exe_sibling(name: Bytes) -> Bytes
+    var eb: Buffer = buffer_new(2048)
+    var elen: Int = fs.fs_exe_path(eb)
+    if elen > 0 then
+        var edir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+        var p: Bytes = concat3(edir, "/", name)
+        if fs.fs_exists(p) then
+            return p
+        end
+    end
+    var p2: Bytes = concat2("native_bootstrap/out/", name)
+    if fs.fs_exists(p2) then
+        return p2
+    end
+    return concat2("F:\\qi语言\\native_bootstrap\\out\\", name)
+end
+
+func find_jin_dir() -> Bytes
+    var root: Bytes = find_repo_root()
+    var sib: Bytes = concat2(parent_dir(root), "\\lianyi编程语言")
+    if fs.fs_exists(concat2(sib, "\\bin\\lyi.exe")) then
+        return sib
+    end
+    if fs.fs_exists("F:\\lianyi编程语言\\bin\\lyi.exe") then
+        return "F:\\lianyi编程语言"
+    end
+    return ""
+end
+
+func cmd_build_aot_target(lybc_path: Bytes, out_path: Bytes, target: Bytes, entry_fn: Bytes) -> Int
+    var gen_exe: Bytes = find_exe_sibling("qi_lybc_aot_to_jin.exe")
+    if not fs.fs_exists(gen_exe) then
+        err_ln("ERR: qi_lybc_aot_to_jin.exe not found next to qi-native.exe")
+        return 4
+    end
+    var root: Bytes = find_repo_root()
+    var slim_src: Bytes = concat2(root, "\\native_bootstrap\\jin_runtime\\qi_aot_runtime_slim.lyi")
+    var lyi_out: Bytes = out_path
+    var gen_mode: Bytes = "app"
+    if str_eq(target, "baremetal") then
+        gen_mode = "baremetal"
+    else
+        if str_eq(target, "dll") then
+            gen_mode = "dll"
+            lyi_out = concat2(out_path, ".aot.lyi")
+        else
+            if str_eq(target, "exe") then
+                gen_mode = "app"
+                lyi_out = concat2(out_path, ".aot.lyi")
+            end
+        end
+    end
+    var out_dir_a: Bytes = parent_dir(lyi_out)
+    var slim_dst: Bytes = concat2(out_dir_a, "\\qi_aot_runtime_slim.lyi")
+    var copied_slim: Bool = false
+    if not fs.fs_exists(slim_dst) and fs.fs_exists(slim_src) then
+        var _ws: Int = fm.write_file_overwrite(slim_dst, read_file_bytes(slim_src))
+        copied_slim = true
+    end
+    var cmd1: Bytes = concat3("\"", gen_exe, concat3("\" \"", lybc_path, concat3("\" \"", lyi_out, concat3("\" --mode ", gen_mode, concat3(" --entry ", entry_fn, " --slim-import \"./qi_aot_runtime_slim.lyi\"")))))
+    var so1: Buffer = buffer_new(8192)
+    var se1: Buffer = buffer_new(8192)
+    var m1: Buffer = buffer_new(64)
+    var rc1: Int = proc.proc_run_timeout(cmd1, "", 60000, so1, se1, m1)
+    if rc1 != 0 or load_int(m1, 0) != 0 then
+        err_ln("ERR: qi_lybc_aot_to_jin failed")
+        if load_int(m1, 16) > 0 then
+            err_ln(buffer_bytes(se1, 0, load_int(m1, 16)))
+        end
+        return 4
+    end
+    if str_eq(target, "aot-jin") or str_eq(target, "baremetal") then
+        if load_int(m1, 8) > 0 then
+            out_s(buffer_bytes(so1, 0, load_int(m1, 8)))
+        end
+        out_ln(concat3("BUILD_AOT_OK target=", target, concat2(" out=", lyi_out)))
+        return 0
+    end
+    var jdir: Bytes = find_jin_dir()
+    if byte_count(jdir) == 0 then
+        err_ln("ERR: Jin compiler (lyi.exe) not found to link native exe/dll")
+        return 4
+    end
+    if fs.fs_exists(out_path) then
+        var _rm: Int = fs.fs_unlink(out_path)
+    end
+    var sub_j: Bytes = "build"
+    if str_eq(target, "dll") then
+        sub_j = "library"
+    end
+    var cmd2: Bytes = concat3("\"", jdir, concat3("\\bin\\lyi.exe\" ", sub_j, concat3(" --opt=2 \"", lyi_out, concat3("\" -o \"", out_path, "\""))))
+    var so2: Buffer = buffer_new(8192)
+    var se2: Buffer = buffer_new(8192)
+    var m2: Buffer = buffer_new(64)
+    var rc2: Int = proc.proc_run_timeout(cmd2, jdir, 120000, so2, se2, m2)
+    var _rm_tmp: Int = fs.fs_unlink(lyi_out)
+    if copied_slim then
+        var _rm_sl: Int = fs.fs_unlink(slim_dst)
+    end
+    if rc2 != 0 or load_int(m2, 0) != 0 then
+        err_ln("ERR: Jin native AOT compile failed")
+        if load_int(m2, 16) > 0 then
+            err_ln(buffer_bytes(se2, 0, load_int(m2, 16)))
+        end
+        return 4
+    end
+    out_ln(concat3("BUILD_AOT_OK target=", target, concat2(" out=", out_path)))
+    return 0
+end
+
+func eval_expr_to_bytes(expr: Bytes, rc_box: Buffer) -> Bytes
+    var wrapped: Bytes = concat3("fun main() {\n    println(__fmt(", expr, "))\n}\n")
+    var wlen: Int = byte_count(wrapped)
+    var sbuf: Buffer = buffer_new(wlen + 8)
+    var _we: Int = buf_append_bytes(sbuf, 0, wrapped)
+    var blb: Buffer = buffer_new(8)
+    var bin: Buffer = compile_buf_to_lybc_cached(sbuf, wlen, true, blb)
+    if load_int(blb, 0) <= 0 then
+        store_int(rc_box, 0, 3)
+        return "compile error"
+    end
+    var prog: Buffer = kv.lybc_load_bytes(bin, load_int(blb, 0))
+    var fid: Int = kv.lybc_find_function(prog, "main")
+    var ws: Buffer = kv.vm_full_new_scaled(262144, 1)
+    var cb: Buffer = buffer_new(8)
+    buffer_set(cb, 0, to_byte(0))
+    var rc: Int = kv.lybc_exec_noarg_full(prog, ws, fid, 10000000, 0, cb)
+    store_int(rc_box, 0, rc)
+    var sl: Int = hp.vm_full_stdout_len(ws)
+    if sl > 0 then
+        var ob: Buffer = buffer_new(sl + 8)
+        var _sc: Int = hp.vm_full_stdout_copy(ws, ob, 0)
+        return buffer_bytes(ob, 0, sl)
+    end
+    return ""
+end
+
+func cmd_repl() -> Int
+    var lib_b: Buffer = buffer_new(8)
+    var h_in: Int = ext.stdin_open_handle(lib_b)
+    var os_lib: Int = load_int(lib_b, 0)
+    var eof_b: Buffer = buffer_new(8)
+    var rcb: Buffer = buffer_new(8)
+    out_ln("Qi v2.8-native REPL (0% Rust, 0% CRT). Type expression or `:quit` to exit.")
+    while true do
+        store_int(eof_b, 0, 0)
+        var line: Bytes = ext.stdin_read_line(os_lib, h_in, eof_b)
+        if load_int(eof_b, 0) != 0 then
+            break
+        end
+        if byte_count(line) == 0 then
+            continue
+        end
+        if str_eq(line, ":quit") or str_eq(line, ":q") or str_eq(line, "exit") then
+            break
+        end
+        var res: Bytes = eval_expr_to_bytes(line, rcb)
+        if load_int(rcb, 0) != 0 then
+            err_ln(concat2("ERR: ", res))
+        else
+            out_s(res)
+        end
+    end
+    return 0
+end
+
+func mcp_reply_text(id_raw: Bytes, txt: Bytes, is_err: Bool) -> Unit
+    var b: Buffer = buffer_new(byte_count(txt) * 2 + 512)
+    var _i: Int = bb.init(b)
+    var _p0: Int = bb.push_bytes(b, "{\"jsonrpc\":\"2.0\",\"id\":")
+    var _p1: Int = bb.push_bytes(b, id_raw)
+    var _p2: Int = bb.push_bytes(b, ",\"result\":{\"isError\":")
+    if is_err then
+        var _pe: Int = bb.push_bytes(b, "true")
+    else
+        var _po: Int = bb.push_bytes(b, "false")
+    end
+    var _p3: Int = bb.push_bytes(b, ",\"content\":[{\"type\":\"text\",\"text\":")
+    var _p4: Int = bb.push_json_escaped(b, txt)
+    var _p5: Int = bb.push_bytes(b, "}]}}")
+    out_ln(bb.to_bytes(b))
+end
+
+func cmd_mcp() -> Int
+    var lib_b: Buffer = buffer_new(8)
+    var h_in: Int = ext.stdin_open_handle(lib_b)
+    var os_lib: Int = load_int(lib_b, 0)
+    var eof_b: Buffer = buffer_new(8)
+    while true do
+        store_int(eof_b, 0, 0)
+        var line: Bytes = ext.stdin_read_line(os_lib, h_in, eof_b)
+        if load_int(eof_b, 0) != 0 then
+            break
+        end
+        if byte_count(line) == 0 then
+            continue
+        end
+        var method: Bytes = ext.json_extract_str(line, "method")
+        var id_raw: Bytes = ext.json_extract_id_raw(line)
+        if str_eq(method, "notifications/initialized") then
+            continue
+        end
+        if str_eq(method, "initialize") then
+            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"2.8.0-native\"}}}"))
+            continue
+        end
+        if str_eq(method, "tools/list") then
+            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"tools\":[{\"name\":\"qi_spec\",\"description\":\"Return Qi v2.8 zero-Rust language spec card\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"qi_check\",\"description\":\"Type-check Qi source code with qic_v2 zero-Rust compiler\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},{\"name\":\"qi_eval\",\"description\":\"Evaluate a Qi expression inside bounded zero-unsafe VM\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"qi_cartridge_inspect\",\"description\":\"Inspect and verify an Ed25519 .qicart v2 file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}}"))
+            continue
+        end
+        if str_eq(method, "tools/call") then
+            var tname: Bytes = ext.json_extract_str(line, "name")
+            if str_eq(tname, "qi_spec") then
+                mcp_reply_text(id_raw, "Qi v2.8.0-native (0% Rust, 0% CRT): bilingual EN/ZH, @layout(c) POD W^X JIT + AVX-512F DLUT1, BytesView Auto-AC v17, HZ54-Turbo Hanzi5, Ed25519 .qicart v2, NodeVault+Markov2.", false)
+                continue
+            end
+            if str_eq(tname, "qi_check") then
+                var code_m: Bytes = ext.json_extract_str(line, "code")
+                var clen_m: Int = byte_count(code_m)
+                var sb_m: Buffer = buffer_new(clen_m + 16)
+                var _wm: Int = buf_append_bytes(sb_m, 0, code_m)
+                var rlb_m: Buffer = buffer_new(8)
+                var rb_m: Buffer = check_buf_json_cached(sb_m, clen_m, true, rlb_m)
+                var rs_m: Bytes = buffer_bytes(rb_m, 0, load_int(rlb_m, 0))
+                mcp_reply_text(id_raw, rs_m, not starts_with(rs_m, "{\"ok\":true"))
+                continue
+            end
+            if str_eq(tname, "qi_eval") then
+                var expr_m: Bytes = ext.json_extract_str(line, "expr")
+                var rcb_m: Buffer = buffer_new(8)
+                var out_m: Bytes = eval_expr_to_bytes(expr_m, rcb_m)
+                mcp_reply_text(id_raw, out_m, load_int(rcb_m, 0) != 0)
+                continue
+            end
+            if str_eq(tname, "qi_cartridge_inspect") then
+                var cp_m: Bytes = ext.json_extract_str(line, "path")
+                var ij_m: Bytes = qb.inspect_qicart_v2_json(read_file_bytes(cp_m))
+                mcp_reply_text(id_raw, ij_m, not starts_with(ij_m, "{\"ok\":true"))
+                continue
+            end
+            mcp_reply_text(id_raw, concat2("unknown MCP tool: ", tname), true)
+            continue
+        end
+        out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"))
+    end
+    return 0
+end
+
+func lsp_send(body: Bytes) -> Unit
+    out_s(concat3("Content-Length: ", int_bytes(byte_count(body)), "\r\n\r\n"))
+    out_s(body)
+end
+
+func cmd_lsp() -> Int
+    var lib_b: Buffer = buffer_new(8)
+    var h_in: Int = ext.stdin_open_handle(lib_b)
+    var os_lib: Int = load_int(lib_b, 0)
+    var eof_b: Buffer = buffer_new(8)
+    while true do
+        var clen: Int = 0
+        while true do
+            store_int(eof_b, 0, 0)
+            var hline: Bytes = ext.stdin_read_line(os_lib, h_in, eof_b)
+            if load_int(eof_b, 0) != 0 then
+                return 0
+            end
+            if byte_count(hline) == 0 then
+                break
+            end
+            if starts_with(hline, "Content-Length:") then
+                var vlen: Int = byte_count(hline)
+                var p: Int = 15
+                while p < vlen and to_int(byte_at(hline, p)) == 32 do
+                    p = p + 1
+                end
+                var acc: Int = 0
+                while p < vlen do
+                    var d: Int = to_int(byte_at(hline, p))
+                    if d >= 48 and d <= 57 then
+                        acc = acc * 10 + (d - 48)
+                        p = p + 1
+                    else
+                        break
+                    end
+                end
+                clen = acc
+            end
+        end
+        if clen <= 0 then
+            continue
+        end
+        var body: Bytes = ext.stdin_read_exact(os_lib, h_in, clen)
+        var method: Bytes = ext.json_extract_str(body, "method")
+        var id_raw: Bytes = ext.json_extract_id_raw(body)
+        if str_eq(method, "exit") then
+            return 0
+        end
+        if str_eq(method, "shutdown") then
+            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":null}"))
+            continue
+        end
+        if str_eq(method, "initialize") then
+            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"qi-native-lsp\",\"version\":\"2.8.0-native\"}}}"))
+            continue
+        end
+        if str_eq(method, "textDocument/hover") then
+            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"**Qi v2.8-native (0% Rust)** — deterministic zero-unsafe bilingual compiler & HZ54 Five-State diagnostics\"}}}"))
+            continue
+        end
+        if str_eq(method, "textDocument/didOpen") or str_eq(method, "textDocument/didChange") then
+            var uri: Bytes = ext.json_extract_str(body, "uri")
+            var txt: Bytes = ext.json_extract_str(body, "text")
+            var tlen: Int = byte_count(txt)
+            var sb_l: Buffer = buffer_new(tlen + 16)
+            var _wl: Int = buf_append_bytes(sb_l, 0, txt)
+            var rlb_l: Buffer = buffer_new(8)
+            var rb_l: Buffer = check_buf_json_cached(sb_l, tlen, true, rlb_l)
+            var rs_l: Bytes = buffer_bytes(rb_l, 0, load_int(rlb_l, 0))
+            var db: Buffer = buffer_new(byte_count(rs_l) * 2 + 512)
+            var _di: Int = bb.init(db)
+            var _d0: Int = bb.push_bytes(db, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+            var _d1: Int = bb.push_json_escaped(db, uri)
+            if starts_with(rs_l, "{\"ok\":true") then
+                var _d2: Int = bb.push_bytes(db, ",\"diagnostics\":[]}}")
+            else
+                var _d3: Int = bb.push_bytes(db, ",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"source\":\"qic_v2_native\",\"message\":")
+                var _d4: Int = bb.push_json_escaped(db, rs_l)
+                var _d5: Int = bb.push_bytes(db, "}]}}")
+            end
+            lsp_send(bb.to_bytes(db))
+            continue
+        end
+    end
+    return 0
+end
+
+func cmd_cartridge_dispatch(ac: Int) -> Int
+    if ac < 2 then
+        err_ln("Usage: qi-native cartridge <keygen|pack|sign|inspect|verify> ...")
+        return 1
+    end
+    var sub: Bytes = get_arg(1)
+    if str_eq(sub, "keygen") then
+        var priv_p: Bytes = ""
+        var pub_p: Bytes = ""
+        var force_k: Bool = false
+        var json_k: Bool = false
+        var ki: Int = 2
+        while ki < ac do
+            var a: Bytes = get_arg(ki)
+            if str_eq(a, "--private") and ki + 1 < ac then
+                priv_p = get_arg(ki + 1)
+                ki = ki + 2
+            else
+                if str_eq(a, "--public") and ki + 1 < ac then
+                    pub_p = get_arg(ki + 1)
+                    ki = ki + 2
+                else
+                    if str_eq(a, "--force") then
+                        force_k = true
+                        ki = ki + 1
+                    else
+                        if str_eq(a, "--json") then
+                            json_k = true
+                            ki = ki + 1
+                        else
+                            ki = ki + 1
+                        end
+                    end
+                end
+            end
+        end
+        return ext.cmd_cartridge_keygen(priv_p, pub_p, force_k, json_k)
+    end
+    if str_eq(sub, "inspect") then
+        var fp_i: Bytes = ""
+        var json_i: Bool = false
+        var ii: Int = 2
+        while ii < ac do
+            var a: Bytes = get_arg(ii)
+            if str_eq(a, "--file") and ii + 1 < ac then
+                fp_i = get_arg(ii + 1)
+                ii = ii + 2
+            else
+                if str_eq(a, "--json") then
+                    json_i = true
+                    ii = ii + 1
+                else
+                    fp_i = a
+                    ii = ii + 1
+                end
+            end
+        end
+        return ext.cmd_cartridge_inspect(fp_i, json_i)
+    end
+    if str_eq(sub, "pack") or str_eq(sub, "sign") then
+        var c_id: Bytes = "default-cartridge"
+        var c_name: Bytes = ""
+        var c_author: Bytes = "qi-native"
+        var c_ver: Bytes = "1.0.0"
+        var c_seq: Int = 1
+        var c_dom: Bytes = "general"
+        var c_desc: Bytes = ""
+        var c_tags: Bytes = ""
+        var c_perms: Bytes = ""
+        var c_entry: Bytes = "main"
+        var c_max_i: Int = 5000000
+        var c_tms: Int = 1000
+        var c_abi: Bytes = "dual"
+        var c_src: Bytes = ""
+        var c_art: Bytes = ""
+        var c_key: Bytes = ""
+        var c_out: Bytes = ""
+        var c_force: Bool = false
+        var c_json: Bool = false
+        var pi: Int = 2
+        while pi < ac do
+            var a: Bytes = get_arg(pi)
+            if (str_eq(a, "--id") or str_eq(a, "--tenant")) and pi + 1 < ac then
+                c_id = get_arg(pi + 1)
+                pi = pi + 2
+            else
+                if str_eq(a, "--name") and pi + 1 < ac then
+                    c_name = get_arg(pi + 1)
+                    pi = pi + 2
+                else
+                    if str_eq(a, "--author") and pi + 1 < ac then
+                        c_author = get_arg(pi + 1)
+                        pi = pi + 2
+                    else
+                        if str_eq(a, "--version") and pi + 1 < ac then
+                            c_ver = get_arg(pi + 1)
+                            pi = pi + 2
+                        else
+                            if str_eq(a, "--version-seq") and pi + 1 < ac then
+                                c_seq = parse_int_arg(get_arg(pi + 1), 1)
+                                pi = pi + 2
+                            else
+                                if str_eq(a, "--domain") and pi + 1 < ac then
+                                    c_dom = get_arg(pi + 1)
+                                    pi = pi + 2
+                                else
+                                    if str_eq(a, "--description") and pi + 1 < ac then
+                                        c_desc = get_arg(pi + 1)
+                                        pi = pi + 2
+                                    else
+                                        if str_eq(a, "--tags") and pi + 1 < ac then
+                                            c_tags = get_arg(pi + 1)
+                                            pi = pi + 2
+                                        else
+                                            if str_eq(a, "--permissions") and pi + 1 < ac then
+                                                c_perms = get_arg(pi + 1)
+                                                pi = pi + 2
+                                            else
+                                                if str_eq(a, "--entry") and pi + 1 < ac then
+                                                    c_entry = get_arg(pi + 1)
+                                                    pi = pi + 2
+                                                else
+                                                    if str_eq(a, "--max-instructions") and pi + 1 < ac then
+                                                        c_max_i = parse_int_arg(get_arg(pi + 1), 5000000)
+                                                        pi = pi + 2
+                                                    else
+                                                        if str_eq(a, "--timeout-ms") and pi + 1 < ac then
+                                                            c_tms = parse_int_arg(get_arg(pi + 1), 1000)
+                                                            pi = pi + 2
+                                                        else
+                                                            if str_eq(a, "--abi") and pi + 1 < ac then
+                                                                c_abi = get_arg(pi + 1)
+                                                                pi = pi + 2
+                                                            else
+                                                                if str_eq(a, "--source") and pi + 1 < ac then
+                                                                    c_src = get_arg(pi + 1)
+                                                                    pi = pi + 2
+                                                                else
+                                                                    if str_eq(a, "--artifact") and pi + 1 < ac then
+                                                                        c_art = get_arg(pi + 1)
+                                                                        pi = pi + 2
+                                                                    else
+                                                                        if str_eq(a, "--sign-key") and pi + 1 < ac then
+                                                                            c_key = get_arg(pi + 1)
+                                                                            pi = pi + 2
+                                                                        else
+                                                                            if (str_eq(a, "--out") or str_eq(a, "-o")) and pi + 1 < ac then
+                                                                                c_out = get_arg(pi + 1)
+                                                                                pi = pi + 2
+                                                                            else
+                                                                                if str_eq(a, "--force") then
+                                                                                    c_force = true
+                                                                                    pi = pi + 1
+                                                                                else
+                                                                                    if str_eq(a, "--json") then
+                                                                                        c_json = true
+                                                                                        pi = pi + 1
+                                                                                    else
+                                                                                        pi = pi + 1
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if byte_count(c_out) == 0 or byte_count(c_key) == 0 then
+            err_ln("ERR: cartridge pack requires --sign-key FILE and --out FILE.qicart")
+            return 1
+        end
+        if (not c_force) and fs.fs_exists(c_out) then
+            err_ln("ERR: output cartridge already exists (pass --force)")
+            return 1
+        end
+        var art_buf: Buffer = buffer_new(1)
+        var art_len: Int = 0
+        if byte_count(c_art) > 0 then
+            var raw_ab: Bytes = read_file_bytes(c_art)
+            art_len = byte_count(raw_ab)
+            art_buf = buffer_new(art_len + 1)
+            var _wa: Int = buf_append_bytes(art_buf, 0, raw_ab)
+        else
+            if byte_count(c_src) > 0 then
+                var slb_c: Buffer = buffer_new(8)
+                var sbuf_c: Buffer = build_bundled_source(c_src, "//@@OPT:ver=17,dce=1\n", slb_c)
+                if load_int(slb_c, 0) <= 0 then
+                    err_ln("ERR: cannot read --source file")
+                    return 2
+                end
+                var blb_c: Buffer = buffer_new(8)
+                art_buf = compile_buf_to_lybc_cached(sbuf_c, load_int(slb_c, 0), false, blb_c)
+                art_len = load_int(blb_c, 0)
+            end
+        end
+        if art_len <= 0 then
+            err_ln("ERR: missing or failed --source / --artifact")
+            return 3
+        end
+        var key_hex: Bytes = c_key
+        if fs.fs_exists(c_key) then
+            key_hex = read_file_bytes(c_key)
+        end
+        var meta_b: Buffer = buffer_new(2048)
+        store_int(meta_b, 0, 0)
+        var cart_json: Bytes = qb.pack_qicart_v2(c_id, c_name, c_author, c_ver, c_seq, c_dom, c_desc, c_tags, c_perms, c_entry, c_max_i, c_tms, c_abi, art_buf, art_len, key_hex, meta_b)
+        if byte_count(cart_json) == 0 then
+            err_ln("ERR: failed to sign/verify .qicart v2 (check key, id/version slugs, permissions)")
+            return 4
+        end
+        if fm.write_file_overwrite(c_out, cart_json) != 0 then
+            err_ln("ERR: failed to write .qicart output")
+            return 4
+        end
+        var mlen: Int = load_int(meta_b, 0)
+        if c_json and mlen > 0 then
+            out_ln(buffer_bytes(meta_b, 8, mlen))
+        else
+            out_ln(concat3("CART_PACK_OK out=", c_out, concat3(" id=", c_id, concat3(" version=", c_ver, concat2(" bytes=", int_bytes(byte_count(cart_json)))))))
+        end
+        return 0
+    end
+    # Default: `cartridge verify` (supports BOTH flag style `--envelope/--public-key/--min-version-seq` & legacy positional!)
+    var cpath: Bytes = ""
+    var pk_arg: Bytes = ""
+    var mseq: Int = 1
+    var json_v: Bool = false
+    var vi: Int = 2
+    while vi < ac do
+        var a: Bytes = get_arg(vi)
+        if (str_eq(a, "--envelope") or str_eq(a, "--file")) and vi + 1 < ac then
+            cpath = get_arg(vi + 1)
+            vi = vi + 2
+        else
+            if str_eq(a, "--public-key") and vi + 1 < ac then
+                pk_arg = get_arg(vi + 1)
+                vi = vi + 2
+            else
+                if str_eq(a, "--min-version-seq") and vi + 1 < ac then
+                    mseq = parse_int_arg(get_arg(vi + 1), 1)
+                    vi = vi + 2
+                else
+                    if str_eq(a, "--json") then
+                        json_v = true
+                        vi = vi + 1
+                    else
+                        if byte_count(cpath) == 0 then
+                            cpath = a
+                        else
+                            if byte_count(pk_arg) == 0 then
+                                pk_arg = a
+                            else
+                                mseq = parse_int_arg(a, 1)
+                            end
+                        end
+                        vi = vi + 1
+                    end
+                end
+            end
+        end
+    end
+    var jbytes: Bytes = read_file_bytes(cpath)
+    var clen_c: Int = byte_count(jbytes)
+    var cb_c: Buffer = buffer_new(clen_c + 1)
+    var ci_c: Int = 0
+    while ci_c < clen_c do
+        buffer_set(cb_c, ci_c, byte_at(jbytes, ci_c))
+        ci_c = ci_c + 1
+    end
+    var pk_hex: Bytes = pk_arg
+    if byte_count(pk_arg) != 64 and fs.fs_exists(pk_arg) then
+        pk_hex = read_file_bytes(pk_arg)
+    end
+    var pol_c: Buffer = qc.qicart_policy_new(pk_hex, "", mseq, false, "", 0, false)
+    var vr_c: Buffer = qc.qicart_verify_buf(cb_c, clen_c, pol_c)
+    var vrc_c: Int = qc.qicart_rc(vr_c)
+    if vrc_c != 0 then
+        if json_v then
+            out_ln(concat3("{\"ok\":false,\"rc\":", int_bytes(vrc_c), "}"))
+        else
+            err_ln(concat2("CART_VERIFY_FAILED rc=", int_bytes(vrc_c)))
+        end
+        return 1
+    end
+    if json_v then
+        out_ln(qb.inspect_qicart_v2_json(jbytes))
+    else
+        out_s("CART_OK verified=1 version_seq=")
+        out_i(qc.qicart_version_seq(vr_c))
+        out_s(" artifact_bytes=")
+        out_i(qc.qicart_artifact_len(vr_c))
+        out_ln("")
+    end
+    return 0
+end
+
 func main() -> Int
     var ac: Int = argc()
     if ac < 1 then
@@ -5629,7 +6282,7 @@ func main() -> Int
     end
     var cmd: Bytes = get_arg(0)
     if str_eq(cmd, "version") or str_eq(cmd, "--version") or str_eq(cmd, "-V") then
-        out_ln("qi 2.7.0-native (0% Rust, 0% CRT, QIOS v6 UI Workbench + Agent Core + WaveTool PTX Bridge + Web Anti-Pollution + Universal AVX-512F DLUT1 + Live .jinpcc + HZ54-Turbo v5, latest artifact v17)")
+        out_ln("qi 2.8.0-native (0% Rust, 0% CRT, Native AOT/Baremetal + Full Ed25519 .qicart v2 + NodeVault/Markov2 + MCP/LSP/Fuzz/REPL + QIOS v6 + Agent Core + Universal AVX-512F DLUT1 + HZ54-Turbo v5, latest artifact v17)")
         return 0
     end
     if str_eq(cmd, "help") or str_eq(cmd, "--help") or str_eq(cmd, "-h") then
@@ -5788,11 +6441,104 @@ func main() -> Int
         end
         return cmd_fix(fpath_fx, dry_fx, lang_zh_fx)
     end
+    if str_eq(cmd, "new") and ac >= 2 then
+        var proj_n: Bytes = ""
+        var tmpl_n: Bytes = "basic"
+        var ni: Int = 1
+        while ni < ac do
+            var na: Bytes = get_arg(ni)
+            if str_eq(na, "--template") and ni + 1 < ac then
+                tmpl_n = get_arg(ni + 1)
+                ni = ni + 2
+            else
+                proj_n = na
+                ni = ni + 1
+            end
+        end
+        return ext.cmd_new(proj_n, tmpl_n)
+    end
+    if str_eq(cmd, "explain") and ac >= 2 then
+        return ext.cmd_explain(get_arg(1))
+    end
+    if str_eq(cmd, "spec") then
+        var sp_json: Bool = false
+        var si_a: Int = 1
+        while si_a < ac do
+            if str_eq(get_arg(si_a), "--json") then
+                sp_json = true
+            end
+            si_a = si_a + 1
+        end
+        return ext.cmd_spec(sp_json)
+    end
+    if str_eq(cmd, "repl") then
+        return cmd_repl()
+    end
+    if str_eq(cmd, "mcp") then
+        return cmd_mcp()
+    end
+    if str_eq(cmd, "lsp") then
+        return cmd_lsp()
+    end
+    if str_eq(cmd, "fuzz") and ac >= 2 then
+        var fz_src: Bytes = ""
+        var fz_fn: Bytes = "main"
+        var fz_it: Int = 200
+        var fz_seed: Int = 12345
+        var fz_max: Int = 100000
+        var fz_json: Bool = false
+        var fi_z: Int = 1
+        while fi_z < ac do
+            var fa: Bytes = get_arg(fi_z)
+            if (str_eq(fa, "--function") or str_eq(fa, "--fn")) and fi_z + 1 < ac then
+                fz_fn = get_arg(fi_z + 1)
+                fi_z = fi_z + 2
+            else
+                if (str_eq(fa, "--iterations") or str_eq(fa, "--iters")) and fi_z + 1 < ac then
+                    fz_it = parse_int_arg(get_arg(fi_z + 1), 200)
+                    fi_z = fi_z + 2
+                else
+                    if str_eq(fa, "--seed") and fi_z + 1 < ac then
+                        fz_seed = parse_int_arg(get_arg(fi_z + 1), 12345)
+                        fi_z = fi_z + 2
+                    else
+                        if str_eq(fa, "--max-instructions") and fi_z + 1 < ac then
+                            fz_max = parse_int_arg(get_arg(fi_z + 1), 100000)
+                            fi_z = fi_z + 2
+                        else
+                            if str_eq(fa, "--json") then
+                                fz_json = true
+                                fi_z = fi_z + 1
+                            else
+                                fz_src = fa
+                                fi_z = fi_z + 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        var slb_z: Buffer = buffer_new(8)
+        var sbuf_z: Buffer = build_bundled_source(fz_src, "//@@OPT:ver=17,dce=0\n", slb_z)
+        if load_int(slb_z, 0) <= 0 then
+            err_ln("ERR: cannot read source for fuzz")
+            return 2
+        end
+        var blb_z: Buffer = buffer_new(8)
+        var bin_z: Buffer = compile_buf_to_lybc_cached(sbuf_z, load_int(slb_z, 0), false, blb_z)
+        if load_int(blb_z, 0) <= 0 then
+            return 3
+        end
+        var prog_z: Buffer = kv.lybc_load_bytes(bin_z, load_int(blb_z, 0))
+        return ext.cmd_fuzz_prog(prog_z, fz_fn, fz_it, fz_seed, fz_max, fz_json)
+    end
     if str_eq(cmd, "build") and ac >= 2 then
         var fpath_b: Bytes = ""
         var out_b: Bytes = "out.lybc"
         var ver_b: Bytes = "17"
         var dce_b: Bytes = "1"
+        var target_b: Bytes = "lybc"
+        var entry_b: Bytes = "main"
         var no_cache_b: Bool = false
         var vm_comp_b: Bool = false
         var bi: Int = 1
@@ -5806,21 +6552,31 @@ func main() -> Int
                     ver_b = get_arg(bi + 1)
                     bi = bi + 2
                 else
-                    if str_eq(a, "--no-dce") then
-                        dce_b = "0"
-                        bi = bi + 1
+                    if str_eq(a, "--target") and bi + 1 < ac then
+                        target_b = get_arg(bi + 1)
+                        bi = bi + 2
                     else
-                        if str_eq(a, "--no-cache") then
-                            no_cache_b = true
-                            bi = bi + 1
+                        if str_eq(a, "--entry") and bi + 1 < ac then
+                            entry_b = get_arg(bi + 1)
+                            bi = bi + 2
                         else
-                            if str_eq(a, "--vm-compiler") then
-                                vm_comp_b = true
-                                no_cache_b = true
+                            if str_eq(a, "--no-dce") then
+                                dce_b = "0"
                                 bi = bi + 1
                             else
-                                fpath_b = a
-                                bi = bi + 1
+                                if str_eq(a, "--no-cache") then
+                                    no_cache_b = true
+                                    bi = bi + 1
+                                else
+                                    if str_eq(a, "--vm-compiler") then
+                                        vm_comp_b = true
+                                        no_cache_b = true
+                                        bi = bi + 1
+                                    else
+                                        fpath_b = a
+                                        bi = bi + 1
+                                    end
+                                end
                             end
                         end
                     end
@@ -5860,6 +6616,17 @@ func main() -> Int
                 end
             end
             return 3
+        end
+        if not str_eq(target_b, "lybc") then
+            var tmp_lybc: Bytes = concat2(out_b, ".tmp.lybc")
+            var wr_t: Int = fm.write_file_overwrite(tmp_lybc, buffer_bytes(bin_b, 0, blen_b))
+            if wr_t != 0 then
+                err_ln("ERR: write temp .lybc failed")
+                return 4
+            end
+            var rc_aot: Int = cmd_build_aot_target(tmp_lybc, out_b, target_b, entry_b)
+            var _rm_l: Int = fs.fs_unlink(tmp_lybc)
+            return rc_aot
         end
         var wr_b: Int = fm.write_file_overwrite(out_b, buffer_bytes(bin_b, 0, blen_b))
         if wr_b != 0 then
@@ -6166,6 +6933,7 @@ func main() -> Int
     if str_eq(cmd, "bindgen") and ac >= 2 then
         var fpath_g: Bytes = ""
         var pfx_g: Bytes = "std/"
+        var lang_g: Bytes = "jin-bridge"
         var out_g: Bytes = ""
         var gi: Int = 1
         while gi < ac do
@@ -6175,9 +6943,10 @@ func main() -> Int
                 gi = gi + 2
             else
                 if str_eq(a, "--lang") and gi + 1 < ac then
+                    lang_g = get_arg(gi + 1)
                     gi = gi + 2
                 else
-                    if str_eq(a, "-o") and gi + 1 < ac then
+                    if (str_eq(a, "-o") or str_eq(a, "--out-dir")) and gi + 1 < ac then
                         out_g = get_arg(gi + 1)
                         gi = gi + 2
                     else
@@ -6186,6 +6955,16 @@ func main() -> Int
                     end
                 end
             end
+        end
+        if str_eq(lang_g, "c") or str_eq(lang_g, "rust") or str_eq(lang_g, "rust-bridge") then
+            var raw_g: Bytes = read_file_bytes(fpath_g)
+            var out_cr: Bytes = ext.emit_bindgen_c_or_rust(raw_g, lang_g)
+            if byte_count(out_g) > 0 then
+                var _wcr: Int = fm.write_file_overwrite(out_g, out_cr)
+            else
+                out_s(out_cr)
+            end
+            return 0
         end
         var qic_g: Buffer = load_qic_v2_prog()
         var slb_g: Buffer = buffer_new(8)
@@ -6198,6 +6977,15 @@ func main() -> Int
             return 1
         end
         var body_g: Bytes = buffer_bytes(rbuf_g, 3, rlen_g - 3)
+        if str_eq(lang_g, "all") and byte_count(out_g) > 0 then
+            var _mdg: Int = fs.fs_mkdir_p(out_g)
+            var raw_all: Bytes = read_file_bytes(fpath_g)
+            var _w1: Int = fm.write_file_overwrite(concat2(out_g, "/bridge.lyi"), body_g)
+            var _w2: Int = fm.write_file_overwrite(concat2(out_g, "/bridge.h"), ext.emit_bindgen_c_or_rust(raw_all, "c"))
+            var _w3: Int = fm.write_file_overwrite(concat2(out_g, "/bridge.rs"), ext.emit_bindgen_c_or_rust(raw_all, "rust"))
+            out_ln(concat2("BINDGEN_ALL_OK out=", out_g))
+            return 0
+        end
         if byte_count(out_g) > 0 then
             var _wog: Int = fm.write_file_overwrite(out_g, body_g)
         else
@@ -6253,39 +7041,8 @@ func main() -> Int
         end
         return cmd_plan(pl_txt, pl_pol, pl_out)
     end
-    if str_eq(cmd, "cartridge") and ac >= 4 then
-        var sub_c: Bytes = get_arg(1)
-        var cpath: Bytes = get_arg(2)
-        var pk_arg: Bytes = get_arg(3)
-        var mseq: Int = 1
-        if ac >= 5 then
-            mseq = parse_int_arg(get_arg(4), 1)
-        end
-        var jbytes: Bytes = read_file_bytes(cpath)
-        var clen_c: Int = byte_count(jbytes)
-        var cb_c: Buffer = buffer_new(clen_c + 1)
-        var ci_c: Int = 0
-        while ci_c < clen_c do
-            buffer_set(cb_c, ci_c, byte_at(jbytes, ci_c))
-            ci_c = ci_c + 1
-        end
-        var pk_hex: Bytes = pk_arg
-        if byte_count(pk_arg) != 64 and fs.fs_exists(pk_arg) then
-            pk_hex = read_file_bytes(pk_arg)
-        end
-        var pol_c: Buffer = qc.qicart_policy_new(pk_hex, "", mseq, false, "", 0, false)
-        var vr_c: Buffer = qc.qicart_verify_buf(cb_c, clen_c, pol_c)
-        var vrc_c: Int = qc.qicart_rc(vr_c)
-        if vrc_c != 0 then
-            err_ln(concat2("CART_VERIFY_FAILED rc=", int_bytes(vrc_c)))
-            return 1
-        end
-        out_s("CART_OK verified=1 version_seq=")
-        out_i(qc.qicart_version_seq(vr_c))
-        out_s(" artifact_bytes=")
-        out_i(qc.qicart_artifact_len(vr_c))
-        out_ln("")
-        return 0
+    if str_eq(cmd, "cartridge") then
+        return cmd_cartridge_dispatch(ac)
     end
     err_ln(concat2("ERR: unknown command or missing arguments: ", cmd))
     return 1

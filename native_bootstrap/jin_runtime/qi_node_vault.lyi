@@ -1,0 +1,674 @@
+module qi_node_vault version 1
+
+# =============================================================================
+# QI V2.8 NATIVE: 100% Pure-Jin Lock-Free `NodeVault + Markov-2` Engine
+#   - Replaces Rust `crates/qi_host_sdk/src/vault.rs` & `qi_runtime_vault_*`
+#   - Architecture: Unified 64-Slot Cache-Line-Aligned Resident W^X JIT Pool
+#     (lock-free fast path on hot hit!) + 1,024-Node Cold Catalog +
+#     2nd-Order Markov-2 `(prev2, prev1) -> next` Predictive Pre-Warmer +
+#     Frequency-Gated Cold Bypass (prevents 1-shot cold scans from thrashing!)
+#   - 0% Rust, 0% CRT, strictly 0 leaked W^X pages & 0 leaked handles on free!
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import kv from "std/qi_vm_kernel_fast.lyi"
+import jit from "std/qi_v17_jit_x64.lyi"
+import bb from "std/bytes_builder.lyi"
+
+# ---- Vault OS Page Layout (total 163,840 B = 40 pages, 16B Buffer hdr at raw_p) ----
+# [0..255]        Header:
+#   [0]=valid(1), [8]=max_res_nodes(1..64), [16]=max_res_bytes, [24]=reg_cnt,
+#   [32]=res_cnt, [40]=peak_res_nodes, [48]=res_bytes, [56]=hits, [64]=misses,
+#   [72]=evictions, [80]=cold_bypasses, [88]=admit_k, [96]=clock,
+#   [104]=prev2_idx(-1), [112]=prev1_idx(-1), [120]=markov_prefetches,
+#   [128]=markov_hits, [136]=str_slab_ptr, [144]=str_slab_used, [152]=str_slab_cap,
+#   [160]=lock_srw(64B reserved for OS lock on cold miss/register/free)
+# [256..8447]     Hot Resident Slots[64] (stride 128B = 2 cache lines each!)
+#   [0]=state(0=empty,1=ready,2=busy), [8]=hash, [16]=id_len, [24]=reg_idx,
+#   [32]=rx_ptr, [40]=in_bytes, [48]=out_bytes, [56]=jit_psz,
+#   [64]=last_tick, [72]=freq, [80]=jit_oslib, [88]=jit_libc, [96]=jit_cctx,
+#   [104..127]=inline first 24 bytes of node_id (exact collision-free check!)
+# [8448..16639]   Markov-2 Transition Table[256] (stride 32B):
+#   [0]=prev2, [8]=prev1, [16]=pred_next, [24]=conf
+# [16640..114943] Cold Catalog[1024] (stride 96B):
+#   [0]=hash, [8]=id_off, [16]=id_len, [24]=fn_id, [32]=prog_os_ptr, [40]=prog_alloc_sz,
+#   [48]=in_bytes, [56]=out_bytes, [64]=hits_seen, [72]=res_slot(-1 or 0..63),
+#   [80]=predicted_flag, [88]=art_bytes_len
+
+func V_MAX_RES() -> Int
+    return 64
+end
+func V_MAX_REG() -> Int
+    return 1024
+end
+func V_OFF_HOT() -> Int
+    return 256
+end
+func V_OFF_MKV() -> Int
+    return 8448
+end
+func V_OFF_CAT() -> Int
+    return 16640
+end
+func V_TOTAL_BYTES() -> Int
+    return 131072
+end
+
+export func fnv1a_raw(ptr: Int, len: Int) -> Int
+    var h: Int = 2166136261
+    var i: Int = 0
+    while i < len do
+        h = bit_xor(bit_and(h, 4294967295), raw_load_u8(ptr + i))
+        h = bit_and(h * 16777619, 4294967295)
+        i = i + 1
+    end
+    if h == 0 then
+        h = 1
+    end
+    return h
+end
+
+func fnv1a_buf(b: Buffer, off: Int, len: Int) -> Int
+    var h: Int = 2166136261
+    var i: Int = 0
+    while i < len do
+        h = bit_xor(bit_and(h, 4294967295), to_int(buffer_get(b, off + i)))
+        h = bit_and(h * 16777619, 4294967295)
+        i = i + 1
+    end
+    if h == 0 then
+        h = 1
+    end
+    return h
+end
+
+func raw_eq_buf(ptr: Int, b: Buffer, off: Int, len: Int) -> Bool
+    var i: Int = 0
+    while i < len do
+        if raw_load_u8(ptr + i) != to_int(buffer_get(b, off + i)) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func inline_id_matches(v: Buffer, slot_off: Int, ptr: Int, len: Int) -> Bool
+    var cmp_n: Int = len
+    if cmp_n > 24 then
+        cmp_n = 24
+    end
+    var i: Int = 0
+    while i < cmp_n do
+        if to_int(buffer_get(v, slot_off + 104 + i)) != raw_load_u8(ptr + i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+export func vault_alloc_raw(max_res_nodes: Int, max_res_bytes: Int) -> Int
+    var cap_n: Int = max_res_nodes
+    if cap_n <= 0 then
+        cap_n = 64
+    end
+    if cap_n > V_MAX_RES() then
+        cap_n = V_MAX_RES()
+    end
+    var cap_b: Int = max_res_bytes
+    if cap_b <= 0 then
+        cap_b = 16777216
+    end
+    var raw: Int = fm.os_alloc_pages(V_TOTAL_BYTES() + 64)
+    if raw == 0 then
+        return 0
+    end
+    var hdr: Buffer = buffer_new(16)
+    store_int(hdr, 0, V_TOTAL_BYTES())
+    store_int(hdr, 8, V_TOTAL_BYTES())
+    var _ch: Int = fm.os_copy_buf_to_raw(raw, hdr, 0, 16)
+    var slab_cap: Int = 131072
+    var slab_raw: Int = fm.os_alloc_pages(slab_cap + 64)
+    if slab_raw == 0 then
+        var _fr0: Int = fm.os_free_pages(raw, V_TOTAL_BYTES() + 64)
+        return 0
+    end
+    store_int(hdr, 0, slab_cap)
+    store_int(hdr, 8, slab_cap)
+    var _cs: Int = fm.os_copy_buf_to_raw(slab_raw, hdr, 0, 16)
+
+    var v: Buffer = raw_buffer_view(raw)
+    store_int(v, 0, 1)
+    store_int(v, 8, cap_n)
+    store_int(v, 16, cap_b)
+    store_int(v, 24, 0)
+    store_int(v, 32, 0)
+    store_int(v, 40, 0)
+    store_int(v, 48, 0)
+    store_int(v, 56, 0)
+    store_int(v, 64, 0)
+    store_int(v, 72, 0)
+    store_int(v, 80, 0)
+    store_int(v, 88, 2)
+    store_int(v, 96, 1)
+    store_int(v, 104, -1)
+    store_int(v, 112, -1)
+    store_int(v, 120, 0)
+    store_int(v, 128, 0)
+    store_int(v, 136, slab_raw)
+    store_int(v, 144, 0)
+    store_int(v, 152, slab_cap)
+    # Initialize Markov-2 slots to empty (-1)
+    var mi: Int = 0
+    while mi < 256 do
+        var mo: Int = V_OFF_MKV() + mi * 32
+        store_int(v, mo + 0, -1)
+        store_int(v, mo + 8, -1)
+        store_int(v, mo + 16, -1)
+        store_int(v, mo + 24, 0)
+        mi = mi + 1
+    end
+    return raw
+end
+
+func free_hot_slot_jit(v: Buffer, slot: Int) -> Unit
+    var so: Int = V_OFF_HOT() + slot * 128
+    var rx: Int = load_int(v, so + 32)
+    if rx != 0 then
+        var jh: Buffer = buffer_new(88)
+        store_int(jh, 0, 0)
+        store_int(jh, 8, rx)
+        store_int(jh, 16, load_int(v, so + 56))
+        store_int(jh, 48, load_int(v, so + 80))
+        store_int(jh, 56, load_int(v, so + 88))
+        store_int(jh, 64, load_int(v, so + 96))
+        store_int(jh, 80, 0)
+        var psz: Int = load_int(v, so + 56)
+        jit.jit_free(jh)
+        var rb: Int = load_int(v, 48) - psz
+        if rb < 0 then
+            rb = 0
+        end
+        store_int(v, 48, rb)
+    end
+    var ridx: Int = load_int(v, so + 24)
+    if ridx >= 0 and ridx < load_int(v, 24) then
+        var co: Int = V_OFF_CAT() + ridx * 96
+        if load_int(v, co + 72) == slot then
+            store_int(v, co + 72, -1)
+        end
+    end
+    store_int(v, so + 0, 0)
+    store_int(v, so + 32, 0)
+end
+
+export func vault_free_raw(raw: Int) -> Unit
+    if raw == 0 then
+        return
+    end
+    var v: Buffer = raw_buffer_view(raw)
+    if load_int(v, 0) == 0 then
+        return
+    end
+    store_int(v, 0, 0)
+    var s: Int = 0
+    while s < V_MAX_RES() do
+        if load_int(v, V_OFF_HOT() + s * 128) != 0 then
+            free_hot_slot_jit(v, s)
+        end
+        s = s + 1
+    end
+    var rc: Int = load_int(v, 24)
+    var ci: Int = 0
+    while ci < rc do
+        var co: Int = V_OFF_CAT() + ci * 96
+        var pp: Int = load_int(v, co + 32)
+        var psz: Int = load_int(v, co + 40)
+        if pp != 0 and psz > 0 then
+            var _fp: Int = fm.os_free_pages(pp, psz)
+        end
+        ci = ci + 1
+    end
+    var slab_raw: Int = load_int(v, 136)
+    var slab_cap: Int = load_int(v, 152)
+    if slab_raw != 0 then
+        var _fs: Int = fm.os_free_pages(slab_raw, slab_cap + 64)
+    end
+    var _fv: Int = fm.os_free_pages(raw, V_TOTAL_BYTES() + 64)
+end
+
+# Register a compiled `.lybc` artifact + POD function under `node_id` (caller holds state_lock)
+export func vault_register_locked(
+    raw: Int,
+    node_id_buf: Buffer, node_id_len: Int,
+    fn_name: Bytes,
+    art_buf: Buffer, art_len: Int
+) -> Int
+    if raw == 0 or node_id_len <= 0 or node_id_len > 128 or art_len <= 0 then
+        return 2
+    end
+    var v: Buffer = raw_buffer_view(raw)
+    if load_int(v, 0) == 0 then
+        return 1
+    end
+    var prog: Buffer = kv.lybc_load_bytes(art_buf, art_len)
+    if not kv.lybc_ok(prog) then
+        return 2
+    end
+    var fn_id: Int = kv.lybc_find_function(prog, fn_name)
+    if fn_id < 0 then
+        return 2
+    end
+    var ib: Int = kv.lybc_fn_pod_in_bytes(prog, fn_id)
+    var ob: Int = kv.lybc_fn_pod_out_bytes(prog, fn_id)
+    if ib < 0 or ob < 0 then
+        return 2
+    end
+    var nh: Int = fnv1a_buf(node_id_buf, 0, node_id_len)
+    var slab: Buffer = raw_buffer_view(load_int(v, 136))
+    var rc: Int = load_int(v, 24)
+    # Check if node_id already exists (replace in-place!)
+    var target: Int = -1
+    var i: Int = 0
+    while i < rc do
+        var co: Int = V_OFF_CAT() + i * 96
+        if load_int(v, co + 0) == nh and load_int(v, co + 16) == node_id_len then
+            var ioff: Int = load_int(v, co + 8)
+            var eq: Bool = true
+            var k: Int = 0
+            while k < node_id_len do
+                if buffer_get(slab, ioff + k) != buffer_get(node_id_buf, k) then
+                    eq = false
+                    break
+                end
+                k = k + 1
+            end
+            if eq then
+                target = i
+                break
+            end
+        end
+        i = i + 1
+    end
+    if target < 0 then
+        if rc >= V_MAX_REG() then
+            return 3
+        end
+        var used: Int = load_int(v, 144)
+        var cap_s: Int = load_int(v, 152)
+        if used + node_id_len + 8 > cap_s then
+            return 3
+        end
+        var k2: Int = 0
+        while k2 < node_id_len do
+            buffer_set(slab, used + k2, buffer_get(node_id_buf, k2))
+            k2 = k2 + 1
+        end
+        target = rc
+        var co_new: Int = V_OFF_CAT() + target * 96
+        store_int(v, co_new + 0, nh)
+        store_int(v, co_new + 8, used)
+        store_int(v, co_new + 16, node_id_len)
+        store_int(v, co_new + 64, 0)
+        store_int(v, co_new + 72, -1)
+        store_int(v, co_new + 80, 0)
+        store_int(v, 144, used + node_id_len)
+        store_int(v, 24, rc + 1)
+    else
+        # Free previous program & resident JIT slot if replacing
+        var co_old: Int = V_OFF_CAT() + target * 96
+        var old_rs: Int = load_int(v, co_old + 72)
+        if old_rs >= 0 then
+            free_hot_slot_jit(v, old_rs)
+            store_int(v, 32, load_int(v, 32) - 1)
+        end
+        var old_pp: Int = load_int(v, co_old + 32)
+        var old_psz: Int = load_int(v, co_old + 40)
+        if old_pp != 0 and old_psz > 0 then
+            var _fo: Int = fm.os_free_pages(old_pp, old_psz)
+        end
+    end
+
+    # Persist loaded `.lybc` program into OS pages
+    var plen: Int = buffer_len(prog)
+    var alloc_sz: Int = plen + 32
+    var os_p: Int = fm.os_alloc_pages(alloc_sz)
+    if os_p == 0 then
+        return 3
+    end
+    var phdr: Buffer = buffer_new(16)
+    store_int(phdr, 0, plen)
+    store_int(phdr, 8, plen)
+    var _c1: Int = fm.os_copy_buf_to_raw(os_p, phdr, 0, 16)
+    var _c2: Int = fm.os_copy_buf_to_raw(os_p + 16, prog, 0, plen)
+
+    var co_t: Int = V_OFF_CAT() + target * 96
+    store_int(v, co_t + 24, fn_id)
+    store_int(v, co_t + 32, os_p)
+    store_int(v, co_t + 40, alloc_sz)
+    store_int(v, co_t + 48, ib)
+    store_int(v, co_t + 56, ob)
+    store_int(v, co_t + 88, art_len)
+    return 0
+end
+
+# Promote a cold catalog node into the 64-slot resident W^X JIT pool (caller holds state_lock)
+# Returns resident slot index [0..cap-1] or -1 if admission-bypassed / non-JIT
+func promote_node_locked(v: Buffer, reg_idx: Int, force_admit: Bool) -> Int
+    var co: Int = V_OFF_CAT() + reg_idx * 96
+    var existing: Int = load_int(v, co + 72)
+    if existing >= 0 then
+        return existing
+    end
+    var cap_n: Int = load_int(v, 8)
+    var cap_b: Int = load_int(v, 16)
+    var res_cnt: Int = load_int(v, 32)
+    var hits_seen: Int = load_int(v, co + 64)
+    var admit_k: Int = load_int(v, 88)
+    # Frequency-gated admission when full: block 1-shot cold scan pollution!
+    if (not force_admit) and res_cnt >= cap_n and hits_seen < admit_k then
+        store_int(v, 80, load_int(v, 80) + 1)
+        return -1
+    end
+    # Compile W^X x86-64 JIT for this catalog node
+    var prog: Buffer = raw_buffer_view(load_int(v, co + 32))
+    var fn_id: Int = load_int(v, co + 24)
+    var jh: Buffer = jit.jit_compile_lybc_fn(prog, fn_id)
+    if not jit.jit_ok(jh) then
+        return -1
+    end
+    var rx: Int = load_int(jh, 8)
+    var psz: Int = load_int(jh, 16)
+    var ib: Int = load_int(jh, 32)
+    var ob: Int = load_int(jh, 40)
+
+    # Pick empty slot or lowest-priority victim (Clock/LFU hybrid)
+    var chosen: Int = -1
+    var s: Int = 0
+    while s < cap_n do
+        if load_int(v, V_OFF_HOT() + s * 128) == 0 then
+            chosen = s
+            break
+        end
+        s = s + 1
+    end
+    if chosen < 0 then
+        # Evict victim with smallest (freq * 16 + recent_bonus)
+        var best_score: Int = 9223372036854775800
+        var clk: Int = load_int(v, 96)
+        s = 0
+        while s < cap_n do
+            var so: Int = V_OFF_HOT() + s * 128
+            var age: Int = clk - load_int(v, so + 64)
+            var fq: Int = load_int(v, so + 72)
+            var score: Int = fq * 64 - age
+            if score < best_score then
+                best_score = score
+                chosen = s
+            end
+            s = s + 1
+        end
+        if chosen >= 0 then
+            store_int(v, V_OFF_HOT() + chosen * 128, 2)
+            free_hot_slot_jit(v, chosen)
+            store_int(v, 32, load_int(v, 32) - 1)
+            store_int(v, 72, load_int(v, 72) + 1)
+        end
+    end
+    if chosen < 0 then
+        jit.jit_free(jh)
+        return -1
+    end
+    # Also enforce max_resident_bytes cap
+    while load_int(v, 48) + psz > cap_b and load_int(v, 32) > 0 do
+        var v_slot: Int = -1
+        var oldest: Int = 9223372036854775800
+        var s2: Int = 0
+        while s2 < cap_n do
+            var so2: Int = V_OFF_HOT() + s2 * 128
+            if s2 != chosen and load_int(v, so2) == 1 then
+                var tk: Int = load_int(v, so2 + 64)
+                if tk < oldest then
+                    oldest = tk
+                    v_slot = s2
+                end
+            end
+            s2 = s2 + 1
+        end
+        if v_slot < 0 then
+            break
+        end
+        store_int(v, V_OFF_HOT() + v_slot * 128, 2)
+        free_hot_slot_jit(v, v_slot)
+        store_int(v, 32, load_int(v, 32) - 1)
+        store_int(v, 72, load_int(v, 72) + 1)
+    end
+
+    var dst: Int = V_OFF_HOT() + chosen * 128
+    var nh: Int = load_int(v, co + 0)
+    var ioff: Int = load_int(v, co + 8)
+    var ilen: Int = load_int(v, co + 16)
+    var slab: Buffer = raw_buffer_view(load_int(v, 136))
+    var clk2: Int = load_int(v, 96) + 1
+    store_int(v, 96, clk2)
+
+    store_int(v, dst + 0, 2)
+    store_int(v, dst + 8, nh)
+    store_int(v, dst + 16, ilen)
+    store_int(v, dst + 24, reg_idx)
+    store_int(v, dst + 32, rx)
+    store_int(v, dst + 40, ib)
+    store_int(v, dst + 48, ob)
+    store_int(v, dst + 56, psz)
+    store_int(v, dst + 64, clk2)
+    store_int(v, dst + 72, hits_seen + 1)
+    store_int(v, dst + 80, load_int(jh, 48))
+    store_int(v, dst + 88, load_int(jh, 56))
+    store_int(v, dst + 96, load_int(jh, 64))
+    var cpy_n: Int = ilen
+    if cpy_n > 24 then
+        cpy_n = 24
+    end
+    var ci: Int = 0
+    while ci < cpy_n do
+        buffer_set(v, dst + 104 + ci, buffer_get(slab, ioff + ci))
+        ci = ci + 1
+    end
+    store_int(v, co + 72, chosen)
+    store_int(v, 32, load_int(v, 32) + 1)
+    if load_int(v, 32) > load_int(v, 40) then
+        store_int(v, 40, load_int(v, 32))
+    end
+    store_int(v, 48, load_int(v, 48) + psz)
+    store_int(v, dst + 0, 1)
+    return chosen
+end
+
+# Update Markov-2 `(prev2, prev1) -> cur` transition & optionally pre-warm predicted next node!
+func markov2_observe_and_prefetch_locked(v: Buffer, cur_idx: Int) -> Unit
+    var p2: Int = load_int(v, 104)
+    var p1: Int = load_int(v, 112)
+    if p2 >= 0 and p1 >= 0 then
+        var mk_h: Int = bit_and(bit_xor(p2 * 31 + p1 * 131, bit_shr(p1 * 17, 2)), 255)
+        var mo: Int = V_OFF_MKV() + mk_h * 32
+        var old_p2: Int = load_int(v, mo + 0)
+        var old_p1: Int = load_int(v, mo + 8)
+        var old_nx: Int = load_int(v, mo + 16)
+        var old_cf: Int = load_int(v, mo + 24)
+        if old_p2 == p2 and old_p1 == p1 and old_nx == cur_idx then
+            if old_cf < 15 then
+                store_int(v, mo + 24, old_cf + 1)
+            end
+        else
+            if old_p2 == p2 and old_p1 == p1 and old_cf > 1 then
+                store_int(v, mo + 24, old_cf - 1)
+            else
+                store_int(v, mo + 0, p2)
+                store_int(v, mo + 8, p1)
+                store_int(v, mo + 16, cur_idx)
+                store_int(v, mo + 24, 1)
+            end
+        end
+    end
+    store_int(v, 104, p1)
+    store_int(v, 112, cur_idx)
+    # Predict next node for `(p1, cur_idx)` and pre-warm if confident & cold!
+    if p1 >= 0 then
+        var nh_h: Int = bit_and(bit_xor(p1 * 31 + cur_idx * 131, bit_shr(cur_idx * 17, 2)), 255)
+        var mo2: Int = V_OFF_MKV() + nh_h * 32
+        if load_int(v, mo2 + 0) == p1 and load_int(v, mo2 + 8) == cur_idx and load_int(v, mo2 + 24) >= 2 then
+            var pred_idx: Int = load_int(v, mo2 + 16)
+            if pred_idx >= 0 and pred_idx < load_int(v, 24) then
+                var pco: Int = V_OFF_CAT() + pred_idx * 96
+                if load_int(v, pco + 72) < 0 and load_int(v, 32) < load_int(v, 8) then
+                    var ps: Int = promote_node_locked(v, pred_idx, true)
+                    if ps >= 0 then
+                        store_int(v, pco + 80, 1)
+                        store_int(v, 120, load_int(v, 120) + 1)
+                    end
+                end
+            end
+        end
+    end
+end
+
+# Lock-free hot lookup: returns resident slot index [0..cap-1] or -1 on miss!
+export func vault_hot_probe_lockfree(raw: Int, node_id_ptr: Int, node_id_len: Int, node_hash: Int) -> Int
+    var v: Buffer = raw_buffer_view(raw)
+    var cap_n: Int = load_int(v, 8)
+    var s: Int = 0
+    while s < cap_n do
+        var so: Int = V_OFF_HOT() + s * 128
+        if load_int(v, so + 0) == 1 and load_int(v, so + 8) == node_hash and load_int(v, so + 16) == node_id_len then
+            if inline_id_matches(v, so, node_id_ptr, node_id_len) then
+                return s
+            end
+        end
+        s = s + 1
+    end
+    return -1
+end
+
+# Execute a hot resident slot directly via W^X JIT (ZERO locks, ZERO heap alloc!)
+export func vault_exec_hot_slot(
+    raw: Int, slot: Int,
+    in_ptr: Int, in_len: Int, out_ptr: Int, out_cap: Int, out_written: Int,
+    eff_insts: Int, cptr: Int, tls_buf: Buffer
+) -> Int
+    var v: Buffer = raw_buffer_view(raw)
+    var so: Int = V_OFF_HOT() + slot * 128
+    var rx: Int = load_int(v, so + 32)
+    var ib: Int = load_int(v, so + 40)
+    var ob: Int = load_int(v, so + 48)
+    if rx == 0 or in_len != ib or out_cap < ob then
+        return 2
+    end
+    store_int(v, 56, load_int(v, 56) + 1)
+    store_int(v, so + 72, load_int(v, so + 72) + 1)
+    return jit.jit_exec_raw_reentrant_out(rx, ib, ob, 1, in_ptr, out_ptr, out_written, eff_insts, cptr, tls_buf)
+end
+
+# Cold-miss handler (caller holds state_lock): finds catalog node, promotes/bypasses, observes Markov-2,
+# and writes `[0]=mode(1=hot_jit, 2=vm_fallback, 0=not_found), [8]=rx_or_prog_ptr, [16]=fn_id, [24]=ib, [32]=ob` into `out_exec`!
+export func vault_resolve_miss_locked(
+    raw: Int, node_id_ptr: Int, node_id_len: Int, node_hash: Int, out_exec: Buffer
+) -> Int
+    var v: Buffer = raw_buffer_view(raw)
+    var rc: Int = load_int(v, 24)
+    var slab: Buffer = raw_buffer_view(load_int(v, 136))
+    var found: Int = -1
+    var i: Int = 0
+    while i < rc do
+        var co: Int = V_OFF_CAT() + i * 96
+        if load_int(v, co + 0) == node_hash and load_int(v, co + 16) == node_id_len then
+            if raw_eq_buf(node_id_ptr, slab, load_int(v, co + 8), node_id_len) then
+                found = i
+                break
+            end
+        end
+        i = i + 1
+    end
+    if found < 0 then
+        store_int(out_exec, 0, 0)
+        return 1
+    end
+    var co_f: Int = V_OFF_CAT() + found * 96
+    store_int(v, co_f + 64, load_int(v, co_f + 64) + 1)
+    # Check if already promoted by another thread or Markov-2 prefetch
+    var cur_slot: Int = load_int(v, co_f + 72)
+    if cur_slot >= 0 then
+        var so_e: Int = V_OFF_HOT() + cur_slot * 128
+        if load_int(v, co_f + 80) != 0 then
+            store_int(v, co_f + 80, 0)
+            store_int(v, 128, load_int(v, 128) + 1)
+        end
+        store_int(v, 56, load_int(v, 56) + 1)
+        store_int(out_exec, 0, 1)
+        store_int(out_exec, 8, load_int(v, so_e + 32))
+        store_int(out_exec, 16, cur_slot)
+        store_int(out_exec, 24, load_int(v, so_e + 40))
+        store_int(out_exec, 32, load_int(v, so_e + 48))
+        markov2_observe_and_prefetch_locked(v, found)
+        return 0
+    end
+    store_int(v, 64, load_int(v, 64) + 1)
+    var new_slot: Int = promote_node_locked(v, found, false)
+    markov2_observe_and_prefetch_locked(v, found)
+    if new_slot >= 0 then
+        var so_n: Int = V_OFF_HOT() + new_slot * 128
+        store_int(out_exec, 0, 1)
+        store_int(out_exec, 8, load_int(v, so_n + 32))
+        store_int(out_exec, 16, new_slot)
+        store_int(out_exec, 24, load_int(v, so_n + 40))
+        store_int(out_exec, 32, load_int(v, so_n + 48))
+        return 0
+    end
+    # Admission-bypassed cold node: execute via Pure-Jin VM without evicting hot resident slots!
+    store_int(out_exec, 0, 2)
+    store_int(out_exec, 8, load_int(v, co_f + 32))
+    store_int(out_exec, 16, load_int(v, co_f + 24))
+    store_int(out_exec, 24, load_int(v, co_f + 48))
+    store_int(out_exec, 32, load_int(v, co_f + 56))
+    return 0
+end
+
+export func vault_metrics_json(raw: Int) -> Bytes
+    if raw == 0 then
+        return "{\"ok\":false,\"code\":\"InvalidHandle\",\"message\":\"invalid vault handle\"}"
+    end
+    var v: Buffer = raw_buffer_view(raw)
+    if load_int(v, 0) == 0 then
+        return "{\"ok\":false,\"code\":\"InvalidHandle\",\"message\":\"invalid vault handle\"}"
+    end
+    var b: Buffer = buffer_new(768)
+    var _i: Int = bb.init(b)
+    var _p0: Int = bb.push_bytes(b, "{\"ok\":true,\"registered_nodes\":")
+    var _p1: Int = bb.push_int(b, load_int(v, 24))
+    var _p2: Int = bb.push_bytes(b, ",\"active_regime\":\"unified_pool_markov2\",\"num_regions\":1,\"resident_nodes\":")
+    var _p3: Int = bb.push_int(b, load_int(v, 32))
+    var _p4: Int = bb.push_bytes(b, ",\"peak_resident_nodes\":")
+    var _p5: Int = bb.push_int(b, load_int(v, 40))
+    var _p6: Int = bb.push_bytes(b, ",\"max_resident_nodes\":")
+    var _p7: Int = bb.push_int(b, load_int(v, 8))
+    var _p8: Int = bb.push_bytes(b, ",\"resident_bytes\":")
+    var _p9: Int = bb.push_int(b, load_int(v, 48))
+    var _pa: Int = bb.push_bytes(b, ",\"max_resident_bytes\":")
+    var _pb: Int = bb.push_int(b, load_int(v, 16))
+    var _pc: Int = bb.push_bytes(b, ",\"hits\":")
+    var _pd: Int = bb.push_int(b, load_int(v, 56))
+    var _pe: Int = bb.push_bytes(b, ",\"misses\":")
+    var _pf: Int = bb.push_int(b, load_int(v, 64))
+    var _pg: Int = bb.push_bytes(b, ",\"evictions\":")
+    var _ph: Int = bb.push_int(b, load_int(v, 72))
+    var _pi: Int = bb.push_bytes(b, ",\"cold_bypasses\":")
+    var _pj: Int = bb.push_int(b, load_int(v, 80))
+    var _pk: Int = bb.push_bytes(b, ",\"active_admission_k\":")
+    var _pl: Int = bb.push_int(b, load_int(v, 88))
+    var _pm: Int = bb.push_bytes(b, ",\"markov2_prefetches\":")
+    var _pn: Int = bb.push_int(b, load_int(v, 120))
+    var _po: Int = bb.push_bytes(b, ",\"markov2_hits\":")
+    var _pp: Int = bb.push_int(b, load_int(v, 128))
+    var _pq: Int = bb.push_bytes(b, "}")
+    return bb.to_bytes(b)
+end
