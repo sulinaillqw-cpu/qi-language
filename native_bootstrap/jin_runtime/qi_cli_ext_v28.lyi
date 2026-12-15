@@ -734,3 +734,168 @@ export func emit_bindgen_c_or_rust(src: Bytes, lang: Bytes) -> Bytes
     end
     return bb.to_bytes(out)
 end
+
+# ---- 7. Fast Zero-DLL Checked-i64 Constant Expression Evaluator for `qi-native eval` ----
+# Handles pure integer arithmetic (+, -, *, /, %, unary -, parentheses) with exact Qi
+# checked-i64 overflow & div-by-zero semantics without loading 2 MiB `qic_v2_aot.dll`.
+# Returns `ok_box[0] = 1` on success (`val_box[0]` = result), `0` to fall back to full `qic_v2`!
+
+func ce_skip_ws(s: Bytes, pos: Buffer) -> Unit
+    var n: Int = byte_count(s)
+    var p: Int = load_int(pos, 0)
+    while p < n and (to_int(byte_at(s, p)) == 32 or to_int(byte_at(s, p)) == 9 or to_int(byte_at(s, p)) == 10 or to_int(byte_at(s, p)) == 13) do
+        p = p + 1
+    end
+    store_int(pos, 0, p)
+end
+
+func ce_parse_atom(s: Bytes, pos: Buffer, ok: Buffer) -> Int
+    ce_skip_ws(s, pos)
+    var n: Int = byte_count(s)
+    var p: Int = load_int(pos, 0)
+    if p >= n then
+        store_int(ok, 0, 0)
+        return 0
+    end
+    var c: Int = to_int(byte_at(s, p))
+    if c == 45 then
+        store_int(pos, 0, p + 1)
+        var v: Int = ce_parse_atom(s, pos, ok)
+        if load_int(ok, 0) == 0 or v == (-9223372036854775807 - 1) then
+            store_int(ok, 0, 0)
+            return 0
+        end
+        return 0 - v
+    end
+    if c == 40 then
+        store_int(pos, 0, p + 1)
+        var inner: Int = ce_parse_add(s, pos, ok)
+        ce_skip_ws(s, pos)
+        var p2: Int = load_int(pos, 0)
+        if load_int(ok, 0) == 0 or p2 >= n or to_int(byte_at(s, p2)) != 41 then
+            store_int(ok, 0, 0)
+            return 0
+        end
+        store_int(pos, 0, p2 + 1)
+        return inner
+    end
+    if c < 48 or c > 57 then
+        store_int(ok, 0, 0)
+        return 0
+    end
+    var acc: Int = 0
+    var digs: Int = 0
+    while p < n do
+        var d: Int = to_int(byte_at(s, p))
+        if d >= 48 and d <= 57 then
+            if acc > 922337203685477580 then
+                store_int(ok, 0, 0)
+                return 0
+            end
+            acc = acc * 10 + (d - 48)
+            digs = digs + 1
+            p = p + 1
+        else
+            break
+        end
+    end
+    if digs == 0 then
+        store_int(ok, 0, 0)
+        return 0
+    end
+    store_int(pos, 0, p)
+    return acc
+end
+
+func ce_parse_mul(s: Bytes, pos: Buffer, ok: Buffer) -> Int
+    var lhs: Int = ce_parse_atom(s, pos, ok)
+    var n: Int = byte_count(s)
+    while load_int(ok, 0) != 0 do
+        ce_skip_ws(s, pos)
+        var p: Int = load_int(pos, 0)
+        if p >= n then
+            break
+        end
+        var c: Int = to_int(byte_at(s, p))
+        if c != 42 and c != 47 and c != 37 then
+            break
+        end
+        store_int(pos, 0, p + 1)
+        var rhs: Int = ce_parse_atom(s, pos, ok)
+        if load_int(ok, 0) == 0 then
+            return 0
+        end
+        if c == 42 then
+            # Conservative overflow guard: let full VM trap on extreme products
+            var al: Int = lhs
+            if al < 0 then
+                al = 0 - al
+            end
+            var ar: Int = rhs
+            if ar < 0 then
+                ar = 0 - ar
+            end
+            if al > 3037000499 or ar > 3037000499 then
+                store_int(ok, 0, 0)
+                return 0
+            end
+            lhs = lhs * rhs
+        else
+            if rhs == 0 then
+                store_int(ok, 0, 0)
+                return 0
+            end
+            if c == 47 then
+                lhs = lhs / rhs
+            else
+                lhs = lhs % rhs
+            end
+        end
+    end
+    return lhs
+end
+
+func ce_parse_add(s: Bytes, pos: Buffer, ok: Buffer) -> Int
+    var lhs: Int = ce_parse_mul(s, pos, ok)
+    var n: Int = byte_count(s)
+    while load_int(ok, 0) != 0 do
+        ce_skip_ws(s, pos)
+        var p: Int = load_int(pos, 0)
+        if p >= n then
+            break
+        end
+        var c: Int = to_int(byte_at(s, p))
+        if c != 43 and c != 45 then
+            break
+        end
+        store_int(pos, 0, p + 1)
+        var rhs: Int = ce_parse_mul(s, pos, ok)
+        if load_int(ok, 0) == 0 then
+            return 0
+        end
+        if lhs > 4611686018427387900 or lhs < -4611686018427387900 or rhs > 4611686018427387900 or rhs < -4611686018427387900 then
+            store_int(ok, 0, 0)
+            return 0
+        end
+        if c == 43 then
+            lhs = lhs + rhs
+        else
+            lhs = lhs - rhs
+        end
+    end
+    return lhs
+end
+
+export func try_eval_const_i64(expr: Bytes, out_val: Buffer) -> Bool
+    var pos: Buffer = buffer_new(8)
+    var ok: Buffer = buffer_new(8)
+    store_int(pos, 0, 0)
+    store_int(ok, 0, 1)
+    var v: Int = ce_parse_add(expr, pos, ok)
+    ce_skip_ws(expr, pos)
+    if load_int(ok, 0) == 1 and load_int(pos, 0) == byte_count(expr) then
+        store_int(out_val, 0, v)
+        return true
+    end
+    return false
+end
