@@ -1,184 +1,322 @@
 module bench_capi_head2head version 1
 
-# Neutral Zero-Overhead Native Host Benchmark:
+# Neutral Zero-Overhead Native Host Benchmark (0% Rust, 0% Python, 0% CRT):
 # Drives BOTH `qi_runtime_jin.dll` (0% Rust Pure Jin) AND `qi_runtime_capi.dll` (Frozen Rust v2.0-M2)
 # through the exact same C ABI symbols on the exact same `.lybc v17` binary artifacts!
-# Usage:
-#   bench_capi_head2head.exe <dll_path> <mode> <lybc_path> <fn_name> <iters> [in_bytes] [out_bytes] [batch_cnt] [payload_str]
+# Modes:
+#   pod        <dll> pod        <lybc> <fn> <iters> <in_sz> <out_sz>
+#   batch      <dll> batch      <lybc> <fn> <iters> <in_sz> <out_sz> <batch_cnt>
+#   batch_mt   <dll> batch_mt   <lybc> <fn> <batches_per_t> <in_sz> <out_sz> <batch_cnt> <threads>
+#   view       <dll> view       <lybc> <fn> <iters> <in_sz> <out_sz> <unused> <payload_str>
+#   bin_str    <dll> bin_str    <lybc> <fn> <iters> <in_sz> <out_sz> <unused> <payload_str>
+#   bin_int    <dll> bin_int    <lybc> <fn> <iters>
+#   bin_int_mt <dll> bin_int_mt <lybc> <fn> <iters_per_t> <arg_int> <threads>
+#   reg_pod    <dll> reg_pod    <lybc> <fn> <iters> <in_sz> <out_sz>
+#   qicart     <dll> qicart     <cart_path> <pub_hex> <iters> <is_rust_0_or_1>
+#   mem_soak   <dll> mem_soak   <arts_dir>
 
 import fm from "std/file_mmap.lyi"
 import bw from "std/jin_qi_bin_wire.lyi"
+import h from "qi_harness_common.lyi"
 
-extern "C.borrow" func dll_abi_ver(lib: Int) -> CInt32 "qi_runtime_abi_version"
-extern "C.borrow" func dll_live(lib: Int) -> CInt64 "qi_runtime_live_handle_count"
-extern "C.borrow" func dll_load_art(lib: Int, sret: CMutPtr, p: CPtr, n: CInt64, ph_out: CMutPtr) -> CInt64 "qi_runtime_load_artifact"
-extern "C.borrow" func dll_bind(lib: Int, sret: CMutPtr, ph: CInt64, f: CPtr, fl: CInt64, s: CPtr, sl: CInt64, fh_out: CMutPtr) -> CInt64 "qi_runtime_bind_function"
-extern "C.borrow" func dll_invoke_pod(lib: Int, fh: CInt64, ip: CPtr, il: CInt64, op: CMutPtr, oc: CInt64, ow: CMutPtr, mi: CInt64, tm: CInt64, ch: CInt64) -> CInt32 "qi_runtime_invoke_pod"
-extern "C.borrow" func dll_invoke_batch(lib: Int, fh: CInt64, cnt: CInt64, ip: CPtr, il: CInt64, op: CMutPtr, oc: CInt64, ofe: CMutPtr, obw: CMutPtr, mi: CInt64, tm: CInt64, ch: CInt64) -> CInt32 "qi_runtime_invoke_frame_batch"
-extern "C.borrow" func dll_invoke_view(lib: Int, fh: CInt64, pp: CPtr, pl: CInt64, vp: CPtr, vl: CInt64, op: CMutPtr, oc: CInt64, ow: CMutPtr, mi: CInt64, tm: CInt64, ch: CInt64, mv: CInt64) -> CInt32 "qi_runtime_invoke_view"
-extern "C.borrow" func dll_invoke_bin(lib: Int, sret: CMutPtr, fh: CInt64, rp: CPtr, rl: CInt64, mi: CInt64, tm: CInt64, ch: CInt64) -> CInt64 "qi_runtime_invoke_bin"
-extern "C.borrow" func dll_buf_free(lib: Int, b24: CPtr) -> CVoid "qi_runtime_buffer_free"
-extern "C.borrow" func dll_reg_create(lib: Int) -> CInt64 "qi_runtime_registry_create"
-extern "C.borrow" func dll_reg_deploy(lib: Int, sret: CMutPtr, rh: CInt64, jp: CPtr, jl: CInt64) -> CInt64 "qi_runtime_registry_deploy"
-extern "C.borrow" func dll_reg_pod(lib: Int, rh: CInt64, tp: CPtr, tl: CInt64, fp: CPtr, fl: CInt64, ip: CPtr, il: CInt64, op: CMutPtr, oc: CInt64, ow: CMutPtr, mi: CInt64, tm: CInt64, ch: CInt64) -> CInt32 "qi_runtime_registry_invoke_pod"
-extern "C.borrow" func dll_reg_free(lib: Int, rh: CInt64) -> CInt32 "qi_runtime_registry_free"
-extern "C.borrow" func dll_fn_free(lib: Int, fh: CInt64) -> CInt32 "qi_runtime_function_free"
-extern "C.borrow" func dll_prog_free(lib: Int, ph: CInt64) -> CInt32 "qi_runtime_program_free"
-
-func out_s(s: Bytes) -> Unit
-    var _w: Int = write_stdout(s)
-end
-
-func out_i(v: Int) -> Unit
-    var _w: Int = write_stdout(int_bytes(v))
-end
-
-func str_eq(a: Bytes, b: Bytes) -> Bool
-    var na: Int = byte_count(a)
-    if na != byte_count(b) then
-        return false
+func run_qicart_mode(dll_path: Bytes, cart_path: Bytes, pub_hex: Bytes, iters: Int, is_rust: Int) -> Int
+    var lib: Int = h.open_dll(dll_path)
+    if lib == 0 then
+        h.out_s("ERR c_open\n")
+        return 3
     end
+    var cp_b: Buffer = h.bytes_to_buf(cart_path)
+    var cp_l: Int = byte_count(cart_path)
+    var pk_b: Buffer = h.bytes_to_buf(pub_hex)
+    var pk_l: Int = byte_count(pub_hex)
+    var pol_s: Bytes = h.concat3("{\"trusted_public_keys_hex\":[\"", pub_hex, "\"],\"min_version_seq\":1}")
+    var pol_b: Buffer = h.bytes_to_buf(pol_s)
+    var pol_l: Int = byte_count(pol_s)
+    var sret: Buffer = buffer_new(32)
+    var ph_b: Buffer = buffer_new(8)
+
+    store_int(ph_b, 0, 0)
+    if is_rust != 0 then
+        var _w1: Int = h.qi_load_qicart_v2(lib, sret, cp_b, cp_l, pol_b, pol_l, ph_b)
+    else
+        var _w2: Int = h.qi_load_signed_cart(lib, sret, cp_b, cp_l, pk_b, pk_l, ph_b)
+    end
+    var msg0: Bytes = h.consume_qibuf(lib, sret)
+    var ph0: Int = load_int(ph_b, 0)
+    if ph0 <= 0 then
+        h.out_ln(h.concat2("ERR qicart warmup: ", msg0))
+        return 5
+    end
+    var _f0: Int = h.qi_prog_free(lib, ph0)
+
+    var t0: Int = monotonic_ns()
     var i: Int = 0
-    while i < na do
-        if to_int(byte_at(a, i)) != to_int(byte_at(b, i)) then
-            return false
+    while i < iters do
+        store_int(ph_b, 0, 0)
+        if is_rust != 0 then
+            var _r1: Int = h.qi_load_qicart_v2(lib, sret, cp_b, cp_l, pol_b, pol_l, ph_b)
+        else
+            var _r2: Int = h.qi_load_signed_cart(lib, sret, cp_b, cp_l, pk_b, pk_l, ph_b)
+        end
+        h.qi_buf_free(lib, sret)
+        var ph: Int = load_int(ph_b, 0)
+        if ph <= 0 then
+            h.out_s("ERR qicart loop\n")
+            return 6
+        end
+        var _fp: Int = h.qi_prog_free(lib, ph)
+        i = i + 1
+    end
+    var dt_ns: Int = monotonic_ns() - t0
+    if dt_ns <= 0 then
+        dt_ns = 1
+    end
+    var live: Int = h.qi_live_handles(lib)
+    var us_x10: Int = (dt_ns / iters) / 100
+    var rps: Int = (iters * 1000000000) / dt_ns
+    h.out_s("rc=0 iters=")
+    h.out_s(int_bytes(iters))
+    h.out_s(" dt_ns=")
+    h.out_s(int_bytes(dt_ns))
+    h.out_s(" us_x10=")
+    h.out_s(int_bytes(us_x10))
+    h.out_s(" rps=")
+    h.out_s(int_bytes(rps))
+    h.out_s(" live=")
+    h.out_ln(int_bytes(live))
+    return 0
+end
+
+func load_bind_pair(lib: Int, path: Bytes, fn_name: Bytes, out_pair: Buffer) -> Int
+    var lb: Buffer = buffer_new(8)
+    var art: Buffer = h.read_file_buf(path, lb)
+    var alen: Int = load_int(lb, 0)
+    if alen <= 0 then
+        return -1
+    end
+    var sret: Buffer = buffer_new(32)
+    var ph_b: Buffer = buffer_new(8)
+    var fh_b: Buffer = buffer_new(8)
+    var fn_b: Buffer = h.bytes_to_buf(fn_name)
+    var _lr: Int = h.qi_load_art(lib, sret, art, alen, ph_b)
+    h.qi_buf_free(lib, sret)
+    var ph: Int = load_int(ph_b, 0)
+    if ph <= 0 then
+        return -2
+    end
+    var _br: Int = h.qi_bind_fn(lib, sret, ph, fn_b, byte_count(fn_name), fh_b)
+    h.qi_buf_free(lib, sret)
+    var fh: Int = load_int(fh_b, 0)
+    if fh <= 0 then
+        return -3
+    end
+    store_int(out_pair, 0, ph)
+    store_int(out_pair, 8, fh)
+    return 0
+end
+
+func run_mem_soak_mode(dll_path: Bytes, arts_dir: Bytes) -> Int
+    var m0: Buffer = buffer_new(24)
+    var m_warm: Buffer = buffer_new(24)
+    var m_after: Buffer = buffer_new(24)
+    var _g0: Int = h.get_proc_mem_bytes(m0)
+
+    var lib: Int = h.open_dll(dll_path)
+    if lib == 0 then
+        h.out_s("ERR c_open\n")
+        return 3
+    end
+    var p0: Buffer = buffer_new(16)
+    var p1: Buffer = buffer_new(16)
+    var p2: Buffer = buffer_new(16)
+    var p3: Buffer = buffer_new(16)
+    if load_bind_pair(lib, h.concat2(arts_dir, "/pod80.lybc"), "step_pod80", p0) != 0 then
+        h.out_s("ERR load pod80\n")
+        return 4
+    end
+    if load_bind_pair(lib, h.concat2(arts_dir, "/ac50.lybc"), "scan50", p1) != 0 then
+        h.out_s("ERR load ac50\n")
+        return 4
+    end
+    if load_bind_pair(lib, h.concat2(arts_dir, "/curr.lybc"), "decide_curriculum", p2) != 0 then
+        h.out_s("ERR load curr\n")
+        return 4
+    end
+    if load_bind_pair(lib, h.concat2(arts_dir, "/bin_guard.lybc"), "check_prompt", p3) != 0 then
+        h.out_s("ERR load bin_guard\n")
+        return 4
+    end
+
+    var fh_pod: Int = load_int(p0, 8)
+    var fh_ac: Int = load_int(p1, 8)
+    var fh_bin: Int = load_int(p3, 8)
+
+    var in_pod: Buffer = buffer_new(128)
+    var out_pod: Buffer = buffer_new(96)
+    var wr: Buffer = buffer_new(8)
+    var pay128: Buffer = buffer_new(128)
+    var pi: Int = 0
+    while pi < 128 do
+        buffer_set(pay128, pi, to_byte(120))
+        pi = pi + 1
+    end
+    var vd: Buffer = buffer_new(16)
+    store_int(vd, 0, c_buffer_address(pay128))
+    store_int(vd, 8, 128)
+    var out8: Buffer = buffer_new(8)
+    var req_b: Buffer = buffer_new(160)
+    var wp: Int = bw.wire_begin_req(req_b, 1)
+    wp = bw.wire_put_str(req_b, wp, buffer_bytes(pay128, 0, 128))
+    var sret: Buffer = buffer_new(32)
+
+    var w: Int = 0
+    while w < 500 do
+        if h.qi_invoke_pod(lib, fh_pod, in_pod, 112, out_pod, 80, wr, 5000000, 0, 0) != 0 then
+            return 10
+        end
+        if h.qi_invoke_view(lib, fh_ac, 0, 0, vd, 1, out8, 8, wr, 5000000, 0, 0, 1048576) != 0 then
+            return 11
+        end
+        var _rbw: Int = h.qi_invoke_bin(lib, sret, fh_bin, req_b, wp, 5000000, 0, 0)
+        h.qi_buf_free(lib, sret)
+        w = w + 1
+    end
+    var _gw: Int = h.get_proc_mem_bytes(m_warm)
+
+    var i: Int = 0
+    while i < 50000 do
+        if h.qi_invoke_pod(lib, fh_pod, in_pod, 112, out_pod, 80, wr, 5000000, 0, 0) != 0 then
+            return 12
         end
         i = i + 1
     end
-    return true
-end
-
-func parse_int_s(s: Bytes, defv: Int) -> Int
-    var n: Int = byte_count(s)
-    if n <= 0 then
-        return defv
-    end
-    var v: Int = 0
-    var i: Int = 0
-    while i < n do
-        var c: Int = to_int(byte_at(s, i))
-        if c < 48 or c > 57 then
-            return defv
+    i = 0
+    while i < 30000 do
+        if h.qi_invoke_view(lib, fh_ac, 0, 0, vd, 1, out8, 8, wr, 5000000, 0, 0, 1048576) != 0 then
+            return 13
         end
-        v = v * 10 + (c - 48)
         i = i + 1
     end
-    return v
-end
-
-func bytes_to_buf(s: Bytes) -> Buffer
-    var n: Int = byte_count(s)
-    var b: Buffer = buffer_new(n + 8)
-    var i: Int = 0
-    while i < n do
-        buffer_set(b, i, byte_at(s, i))
+    i = 0
+    while i < 20000 do
+        var _rbs: Int = h.qi_invoke_bin(lib, sret, fh_bin, req_b, wp, 5000000, 0, 0)
+        h.qi_buf_free(lib, sret)
         i = i + 1
     end
-    return b
-end
+    var _ga: Int = h.get_proc_mem_bytes(m_after)
 
-func read_file_b(path: Bytes, len_box: Buffer) -> Buffer
-    var mh: Buffer = fm.mmap_open_ro(path)
-    if not fm.mmap_ok(mh) then
-        store_int(len_box, 0, -1)
-        return buffer_new(1)
-    end
-    var sz: Int = fm.mmap_size(mh)
-    var buf: Buffer = buffer_new(sz + 16)
-    if sz > 0 then
-        var _r: Int = fm.mmap_read_into(mh, 0, buf, 0, sz)
-    end
-    var _c: Int = fm.mmap_close(mh)
-    store_int(len_box, 0, sz)
-    return buf
-end
+    var _f0: Int = h.qi_fn_free(lib, load_int(p0, 8))
+    var _f1: Int = h.qi_fn_free(lib, load_int(p1, 8))
+    var _f2: Int = h.qi_fn_free(lib, load_int(p2, 8))
+    var _f3: Int = h.qi_fn_free(lib, load_int(p3, 8))
+    var _p0: Int = h.qi_prog_free(lib, load_int(p0, 0))
+    var _p1: Int = h.qi_prog_free(lib, load_int(p1, 0))
+    var _p2: Int = h.qi_prog_free(lib, load_int(p2, 0))
+    var _p3: Int = h.qi_prog_free(lib, load_int(p3, 0))
+    var live: Int = h.qi_live_handles(lib)
 
-func hex_char(v: Int) -> Byte
-    if v < 10 then
-        return to_byte(48 + v)
-    end
-    return to_byte(87 + v)
-end
+    var rss0: Int = (load_int(m0, 0) * 10) / 1024
+    var prv0: Int = (load_int(m0, 16) * 10) / 1024
+    var rssw: Int = (load_int(m_warm, 0) * 10) / 1024
+    var prvw: Int = (load_int(m_warm, 16) * 10) / 1024
+    var rssa: Int = (load_int(m_after, 0) * 10) / 1024
+    var prva: Int = (load_int(m_after, 16) * 10) / 1024
 
-func hex_encode_buf(src: Buffer, n: Int) -> Buffer
-    var out: Buffer = buffer_new(n * 2 + 8)
-    var i: Int = 0
-    while i < n do
-        var b: Int = to_int(buffer_get(src, i))
-        buffer_set(out, i * 2 + 0, hex_char(bit_and(bit_shr(b, 4), 15)))
-        buffer_set(out, i * 2 + 1, hex_char(bit_and(b, 15)))
-        i = i + 1
-    end
-    return out
-end
-
-func get_arg(idx: Int) -> Bytes
-    var buf: Buffer = buffer_new(4096)
-    var n: Int = arg(idx, buf)
-    if n < 0 then
-        return ""
-    end
-    return buffer_bytes(buf, 0, n)
+    h.out_s("rc=0 rss0_x10=")
+    h.out_s(int_bytes(rss0))
+    h.out_s(" priv0_x10=")
+    h.out_s(int_bytes(prv0))
+    h.out_s(" rssw_x10=")
+    h.out_s(int_bytes(rssw))
+    h.out_s(" privw_x10=")
+    h.out_s(int_bytes(prvw))
+    h.out_s(" dl_rss_x10=")
+    h.out_s(int_bytes(rssw - rss0))
+    h.out_s(" dl_priv_x10=")
+    h.out_s(int_bytes(prvw - prv0))
+    h.out_s(" drift_rss_x10=")
+    h.out_s(int_bytes(rssa - rssw))
+    h.out_s(" drift_priv_x10=")
+    h.out_s(int_bytes(prva - prvw))
+    h.out_s(" live=")
+    h.out_ln(int_bytes(live))
+    return 0
 end
 
 func main() -> Int
     var ac: Int = argc()
-    if ac < 5 then
-        out_s("ERR usage\n")
+    if ac < 3 then
+        h.out_s("ERR usage\n")
         return 2
     end
-    var dll_path: Bytes = get_arg(0)
-    var mode: Bytes = get_arg(1)
-    var lybc_path: Bytes = get_arg(2)
-    var fn_name: Bytes = get_arg(3)
-    var iters: Int = parse_int_s(get_arg(4), 10000)
+    var dll_path: Bytes = h.get_arg(0)
+    var mode: Bytes = h.get_arg(1)
+
+    if h.str_eq(mode, "mem_soak") then
+        return run_mem_soak_mode(dll_path, h.get_arg(2))
+    end
+    if h.str_eq(mode, "qicart") then
+        if ac < 6 then
+            h.out_s("ERR qicart usage\n")
+            return 2
+        end
+        return run_qicart_mode(dll_path, h.get_arg(2), h.get_arg(3), h.parse_int_s(h.get_arg(4), 200), h.parse_int_s(h.get_arg(5), 0))
+    end
+    if ac < 5 then
+        h.out_s("ERR usage\n")
+        return 2
+    end
+
+    var lybc_path: Bytes = h.get_arg(2)
+    var fn_name: Bytes = h.get_arg(3)
+    var iters: Int = h.parse_int_s(h.get_arg(4), 10000)
     var in_sz: Int = 8
     var out_sz: Int = 8
     var batch_cnt: Int = 1024
     var payload_s: Bytes = "SELECT id, status FROM invoices WHERE tenant = 42 AND status = 'open' ORDER BY id DESC LIMIT 10"
     if ac >= 6 then
-        in_sz = parse_int_s(get_arg(5), 8)
+        in_sz = h.parse_int_s(h.get_arg(5), 8)
     end
     if ac >= 7 then
-        out_sz = parse_int_s(get_arg(6), 8)
+        out_sz = h.parse_int_s(h.get_arg(6), 8)
     end
     if ac >= 8 then
-        batch_cnt = parse_int_s(get_arg(7), 1024)
+        batch_cnt = h.parse_int_s(h.get_arg(7), 1024)
     end
     if ac >= 9 then
-        payload_s = get_arg(8)
+        payload_s = h.get_arg(8)
     end
 
-    var lib: Int = c_open(dll_path)
+    var lib: Int = h.open_dll(dll_path)
     if lib == 0 then
-        out_s("ERR c_open failed\n")
+        h.out_s("ERR c_open failed\n")
         return 3
     end
     var alb: Buffer = buffer_new(8)
-    var art: Buffer = read_file_b(lybc_path, alb)
+    var art: Buffer = h.read_file_buf(lybc_path, alb)
     var alen: Int = load_int(alb, 0)
     if alen <= 0 then
-        out_s("ERR read lybc\n")
+        h.out_s("ERR read lybc\n")
         return 4
     end
 
     var sret: Buffer = buffer_new(32)
     var ph_b: Buffer = buffer_new(8)
     var fh_b: Buffer = buffer_new(8)
-    var fn_b: Buffer = bytes_to_buf(fn_name)
+    var fn_b: Buffer = h.bytes_to_buf(fn_name)
     var fn_len: Int = byte_count(fn_name)
-    var _lr: Int = dll_load_art(lib, borrow_buffer_ptr(sret), borrow_buffer_ptr(art), alen, borrow_buffer_ptr(ph_b))
-    dll_buf_free(lib, borrow_buffer_ptr(sret))
+    var _lr: Int = h.qi_load_art(lib, sret, art, alen, ph_b)
+    h.qi_buf_free(lib, sret)
     var ph: Int = load_int(ph_b, 0)
     if ph <= 0 then
-        out_s("ERR load_artifact\n")
+        h.out_s("ERR load_artifact\n")
         return 5
     end
-    var _br: Int = dll_bind(lib, borrow_buffer_ptr(sret), ph, borrow_buffer_ptr(fn_b), fn_len, 0, 0, borrow_buffer_ptr(fh_b))
-    dll_buf_free(lib, borrow_buffer_ptr(sret))
+    var _br: Int = h.qi_bind_fn(lib, sret, ph, fn_b, fn_len, fh_b)
+    h.qi_buf_free(lib, sret)
     var fh: Int = load_int(fh_b, 0)
     if fh <= 0 then
-        out_s("ERR bind_function\n")
+        h.out_s("ERR bind_function\n")
         return 6
     end
 
@@ -189,7 +327,7 @@ func main() -> Int
     var dt_ns: Int = 1
     var total_ops: Int = iters
 
-    if str_eq(mode, "pod") then
+    if h.str_eq(mode, "pod") then
         var in_b: Buffer = buffer_new(in_sz + 64)
         var out_b: Buffer = buffer_new(out_sz + 64)
         var k: Int = 0
@@ -197,16 +335,15 @@ func main() -> Int
             store_int(in_b, k * 8, 42 + k)
             k = k + 1
         end
-        # Warmup
         var w: Int = 0
         while w < 200 do
-            last_rc = dll_invoke_pod(lib, fh, borrow_buffer_ptr(in_b), in_sz, borrow_buffer_ptr(out_b), out_sz, borrow_buffer_ptr(wb), 50000000, 0, 0)
+            last_rc = h.qi_invoke_pod(lib, fh, in_b, in_sz, out_b, out_sz, wb, 50000000, 0, 0)
             w = w + 1
         end
         var t0: Int = monotonic_ns()
         var i: Int = 0
         while i < iters do
-            last_rc = dll_invoke_pod(lib, fh, borrow_buffer_ptr(in_b), in_sz, borrow_buffer_ptr(out_b), out_sz, borrow_buffer_ptr(wb), 50000000, 0, 0)
+            last_rc = h.qi_invoke_pod(lib, fh, in_b, in_sz, out_b, out_sz, wb, 50000000, 0, 0)
             if last_rc != 0 then
                 break
             end
@@ -216,7 +353,7 @@ func main() -> Int
         last_val = load_int(out_b, 0)
     end
 
-    if str_eq(mode, "batch") then
+    if h.str_eq(mode, "batch") then
         var in_b2: Buffer = buffer_new(in_sz * batch_cnt + 64)
         var out_b2: Buffer = buffer_new(out_sz * batch_cnt + 64)
         var b0: Int = 0
@@ -224,11 +361,11 @@ func main() -> Int
             store_int(in_b2, b0 * in_sz, 42 + (b0 % 100))
             b0 = b0 + 1
         end
-        last_rc = dll_invoke_batch(lib, fh, batch_cnt, borrow_buffer_ptr(in_b2), in_sz * batch_cnt, borrow_buffer_ptr(out_b2), out_sz * batch_cnt, borrow_buffer_ptr(fe), borrow_buffer_ptr(wb), 50000000, 0, 0)
+        last_rc = h.qi_invoke_batch(lib, fh, batch_cnt, in_b2, in_sz * batch_cnt, out_b2, out_sz * batch_cnt, fe, wb, 50000000, 0, 0)
         var t0b: Int = monotonic_ns()
         var ib: Int = 0
         while ib < iters do
-            last_rc = dll_invoke_batch(lib, fh, batch_cnt, borrow_buffer_ptr(in_b2), in_sz * batch_cnt, borrow_buffer_ptr(out_b2), out_sz * batch_cnt, borrow_buffer_ptr(fe), borrow_buffer_ptr(wb), 50000000, 0, 0)
+            last_rc = h.qi_invoke_batch(lib, fh, batch_cnt, in_b2, in_sz * batch_cnt, out_b2, out_sz * batch_cnt, fe, wb, 50000000, 0, 0)
             if last_rc != 0 then
                 break
             end
@@ -239,8 +376,153 @@ func main() -> Int
         last_val = load_int(out_b2, 0)
     end
 
-    if str_eq(mode, "view") then
-        var pay_b: Buffer = bytes_to_buf(payload_s)
+    if h.str_eq(mode, "batch_mt") then
+        var n_t: Int = h.parse_int_s(payload_s, 32)
+        if n_t < 1 then
+            n_t = 1
+        end
+        var wdll: Int = c_open(h.resolve_sibling_file("qi_harness_workers.dll"))
+        var wfn: Int = c_symbol(wdll, "qi_runtime_harness_batch_mt")
+        if wdll == 0 or wfn == 0 then
+            h.out_s("ERR workers dll\n")
+            return 7
+        end
+        var ev: Int = h.event_create_manual()
+        var ctx_sz: Int = n_t * 96 + 64
+        var ctx_os: Int = fm.os_alloc_pages(ctx_sz)
+        var tmp_c: Buffer = buffer_new(96)
+        var ths: Buffer = buffer_new(n_t * 8 + 16)
+        var ti: Int = 0
+        while ti < n_t do
+            store_int(tmp_c, 0, lib)
+            store_int(tmp_c, 8, fh)
+            store_int(tmp_c, 16, batch_cnt)
+            store_int(tmp_c, 24, in_sz)
+            store_int(tmp_c, 32, out_sz)
+            store_int(tmp_c, 40, iters)
+            store_int(tmp_c, 48, ev)
+            store_int(tmp_c, 56, 0)
+            store_int(tmp_c, 64, 0)
+            store_int(tmp_c, 72, 0)
+            var ca: Int = ctx_os + ti * 96
+            var _cp: Int = fm.os_copy_buf_to_raw(ca, tmp_c, 0, 96)
+            var th: Int = h.os_create_thread(wfn, ca)
+            store_int(ths, ti * 8, th)
+            ti = ti + 1
+        end
+        var ready_all: Bool = false
+        while not ready_all do
+            ready_all = true
+            var ri: Int = 0
+            while ri < n_t do
+                var _cr: Int = fm.os_copy_raw_to_buf(tmp_c, 0, ctx_os + ri * 96 + 56, 8)
+                if load_int(tmp_c, 0) == 0 then
+                    ready_all = false
+                    break
+                end
+                ri = ri + 1
+            end
+            if not ready_all then
+                h.os_sleep_ms(1)
+            end
+        end
+        var t0m: Int = monotonic_ns()
+        var _sig: Int = h.event_signal(ev)
+        total_ops = 0
+        ti = 0
+        while ti < n_t do
+            var th_h: Int = load_int(ths, ti * 8)
+            if th_h != 0 then
+                var _wt: Int = h.event_wait(th_h)
+                var _cl: Int = h.handle_close(th_h)
+            end
+            var _cr2: Int = fm.os_copy_raw_to_buf(tmp_c, 0, ctx_os + ti * 96, 96)
+            total_ops = total_ops + load_int(tmp_c, 64)
+            var er: Int = load_int(tmp_c, 72)
+            if er != 0 then
+                last_rc = er
+            end
+            ti = ti + 1
+        end
+        dt_ns = monotonic_ns() - t0m
+        var _cev: Int = h.handle_close(ev)
+        var _fctx: Int = fm.os_free_pages(ctx_os, ctx_sz)
+    end
+
+    if h.str_eq(mode, "bin_int_mt") then
+        var arg_int: Int = in_sz
+        var n_t2: Int = out_sz
+        if n_t2 < 1 then
+            n_t2 = 1
+        end
+        var wdll2: Int = c_open(h.resolve_sibling_file("qi_harness_workers.dll"))
+        var wfn2: Int = c_symbol(wdll2, "qi_runtime_harness_bin_int_mt")
+        if wdll2 == 0 or wfn2 == 0 then
+            h.out_s("ERR workers dll\n")
+            return 7
+        end
+        var ev2: Int = h.event_create_manual()
+        var ctx_sz2: Int = n_t2 * 80 + 64
+        var ctx_os2: Int = fm.os_alloc_pages(ctx_sz2)
+        var tmp_c2: Buffer = buffer_new(80)
+        var ths2: Buffer = buffer_new(n_t2 * 8 + 16)
+        var ti2: Int = 0
+        while ti2 < n_t2 do
+            store_int(tmp_c2, 0, lib)
+            store_int(tmp_c2, 8, fh)
+            store_int(tmp_c2, 16, iters)
+            store_int(tmp_c2, 24, arg_int)
+            store_int(tmp_c2, 32, ev2)
+            store_int(tmp_c2, 40, 0)
+            store_int(tmp_c2, 48, 0)
+            store_int(tmp_c2, 56, 0)
+            var ca2: Int = ctx_os2 + ti2 * 80
+            var _cp2: Int = fm.os_copy_buf_to_raw(ca2, tmp_c2, 0, 80)
+            var th2: Int = h.os_create_thread(wfn2, ca2)
+            store_int(ths2, ti2 * 8, th2)
+            ti2 = ti2 + 1
+        end
+        var ready2: Bool = false
+        while not ready2 do
+            ready2 = true
+            var ri2: Int = 0
+            while ri2 < n_t2 do
+                var _cr3: Int = fm.os_copy_raw_to_buf(tmp_c2, 0, ctx_os2 + ri2 * 80 + 40, 8)
+                if load_int(tmp_c2, 0) == 0 then
+                    ready2 = false
+                    break
+                end
+                ri2 = ri2 + 1
+            end
+            if not ready2 then
+                h.os_sleep_ms(1)
+            end
+        end
+        var t0m2: Int = monotonic_ns()
+        var _sig2: Int = h.event_signal(ev2)
+        total_ops = 0
+        ti2 = 0
+        while ti2 < n_t2 do
+            var th_h2: Int = load_int(ths2, ti2 * 8)
+            if th_h2 != 0 then
+                var _wt2: Int = h.event_wait(th_h2)
+                var _cl2: Int = h.handle_close(th_h2)
+            end
+            var _cr4: Int = fm.os_copy_raw_to_buf(tmp_c2, 0, ctx_os2 + ti2 * 80, 80)
+            total_ops = total_ops + load_int(tmp_c2, 48)
+            var er2: Int = load_int(tmp_c2, 56)
+            if er2 != 0 then
+                last_rc = er2
+            end
+            ti2 = ti2 + 1
+        end
+        dt_ns = monotonic_ns() - t0m2
+        var _cev2: Int = h.handle_close(ev2)
+        var _fctx2: Int = fm.os_free_pages(ctx_os2, ctx_sz2)
+    end
+
+    if h.str_eq(mode, "view") then
+        var pay_b: Buffer = h.bytes_to_buf(payload_s)
         var pay_len: Int = byte_count(payload_s)
         var vdesc: Buffer = buffer_new(32)
         store_int(vdesc, 0, c_buffer_address(pay_b))
@@ -248,13 +530,13 @@ func main() -> Int
         var out_v: Buffer = buffer_new(out_sz + 64)
         var wv: Int = 0
         while wv < 200 do
-            last_rc = dll_invoke_view(lib, fh, 0, 0, borrow_buffer_ptr(vdesc), 1, borrow_buffer_ptr(out_v), out_sz, borrow_buffer_ptr(wb), 50000000, 0, 0, 1048576)
+            last_rc = h.qi_invoke_view(lib, fh, 0, 0, vdesc, 1, out_v, out_sz, wb, 50000000, 0, 0, 1048576)
             wv = wv + 1
         end
         var t0v: Int = monotonic_ns()
         var iv: Int = 0
         while iv < iters do
-            last_rc = dll_invoke_view(lib, fh, 0, 0, borrow_buffer_ptr(vdesc), 1, borrow_buffer_ptr(out_v), out_sz, borrow_buffer_ptr(wb), 50000000, 0, 0, 1048576)
+            last_rc = h.qi_invoke_view(lib, fh, 0, 0, vdesc, 1, out_v, out_sz, wb, 50000000, 0, 0, 1048576)
             if last_rc != 0 then
                 break
             end
@@ -264,90 +546,69 @@ func main() -> Int
         last_val = load_int(out_v, 0)
     end
 
-    if str_eq(mode, "bin_str") then
+    if h.str_eq(mode, "bin_str") then
         var req_b: Buffer = buffer_new(byte_count(payload_s) + 64)
         var wp: Int = bw.wire_begin_req(req_b, 1)
         wp = bw.wire_put_str(req_b, wp, payload_s)
         var wbn: Int = 0
         while wbn < 50 do
-            var _rb0: Int = dll_invoke_bin(lib, borrow_buffer_ptr(sret), fh, borrow_buffer_ptr(req_b), wp, 50000000, 0, 0)
-            dll_buf_free(lib, borrow_buffer_ptr(sret))
+            var _rb0: Int = h.qi_invoke_bin(lib, sret, fh, req_b, wp, 50000000, 0, 0)
+            h.qi_buf_free(lib, sret)
             wbn = wbn + 1
         end
         var t0n: Int = monotonic_ns()
         var in_i: Int = 0
         while in_i < iters do
-            var _rb1: Int = dll_invoke_bin(lib, borrow_buffer_ptr(sret), fh, borrow_buffer_ptr(req_b), wp, 50000000, 0, 0)
+            var _rb1: Int = h.qi_invoke_bin(lib, sret, fh, req_b, wp, 50000000, 0, 0)
             last_val = load_int(sret, 8)
-            dll_buf_free(lib, borrow_buffer_ptr(sret))
+            h.qi_buf_free(lib, sret)
             in_i = in_i + 1
         end
         dt_ns = monotonic_ns() - t0n
     end
 
-    if str_eq(mode, "bin_int") then
+    if h.str_eq(mode, "bin_int") then
         var req_i: Buffer = buffer_new(64)
         var wpi: Int = bw.wire_begin_req(req_i, 1)
         wpi = bw.wire_put_int(req_i, wpi, 1000)
         var wbi: Int = 0
         while wbi < 5 do
-            var _rbi0: Int = dll_invoke_bin(lib, borrow_buffer_ptr(sret), fh, borrow_buffer_ptr(req_i), wpi, 50000000, 0, 0)
-            dll_buf_free(lib, borrow_buffer_ptr(sret))
+            var _rbi0: Int = h.qi_invoke_bin(lib, sret, fh, req_i, wpi, 50000000, 0, 0)
+            h.qi_buf_free(lib, sret)
             wbi = wbi + 1
         end
         var t0i: Int = monotonic_ns()
         var ii: Int = 0
         while ii < iters do
-            var _rbi1: Int = dll_invoke_bin(lib, borrow_buffer_ptr(sret), fh, borrow_buffer_ptr(req_i), wpi, 50000000, 0, 0)
+            var _rbi1: Int = h.qi_invoke_bin(lib, sret, fh, req_i, wpi, 50000000, 0, 0)
             last_val = load_int(sret, 8)
-            dll_buf_free(lib, borrow_buffer_ptr(sret))
+            h.qi_buf_free(lib, sret)
             ii = ii + 1
         end
         dt_ns = monotonic_ns() - t0i
     end
 
-    if str_eq(mode, "reg_pod") then
-        var rh: Int = dll_reg_create(lib)
-        var hex_b: Buffer = hex_encode_buf(art, alen)
-        var p1: Bytes = "{\"mode\":\"artifact_hex\",\"tenant_id\":\"t1\",\"rule_version\":\"v1\",\"artifact_hex\":\""
-        var p2: Bytes = "\"}"
-        var jlen: Int = byte_count(p1) + alen * 2 + byte_count(p2)
-        var jbuf: Buffer = buffer_new(jlen + 16)
-        var jp: Int = 0
-        var ji: Int = 0
-        while ji < byte_count(p1) do
-            buffer_set(jbuf, jp, byte_at(p1, ji))
-            jp = jp + 1
-            ji = ji + 1
-        end
-        ji = 0
-        while ji < alen * 2 do
-            buffer_set(jbuf, jp, buffer_get(hex_b, ji))
-            jp = jp + 1
-            ji = ji + 1
-        end
-        ji = 0
-        while ji < byte_count(p2) do
-            buffer_set(jbuf, jp, byte_at(p2, ji))
-            jp = jp + 1
-            ji = ji + 1
-        end
-        var _dr: Int = dll_reg_deploy(lib, borrow_buffer_ptr(sret), rh, borrow_buffer_ptr(jbuf), jp)
-        dll_buf_free(lib, borrow_buffer_ptr(sret))
+    if h.str_eq(mode, "reg_pod") then
+        var rh: Int = h.qi_reg_create(lib)
+        var hex_s: Bytes = h.hex_encode_buf(art, alen)
+        var json_s: Bytes = h.concat3("{\"mode\":\"artifact_hex\",\"tenant_id\":\"t1\",\"rule_version\":\"v1\",\"artifact_hex\":\"", hex_s, "\"}")
+        var jbuf: Buffer = h.bytes_to_buf(json_s)
+        var _dr: Int = h.qi_reg_deploy(lib, sret, rh, jbuf, byte_count(json_s))
+        h.qi_buf_free(lib, sret)
 
-        var tb: Buffer = bytes_to_buf("t1")
+        var tb: Buffer = h.bytes_to_buf("t1")
         var in_r: Buffer = buffer_new(in_sz + 64)
         var out_r: Buffer = buffer_new(out_sz + 64)
         store_int(in_r, 0, 42)
         var wr: Int = 0
         while wr < 200 do
-            last_rc = dll_reg_pod(lib, rh, borrow_buffer_ptr(tb), 2, borrow_buffer_ptr(fn_b), fn_len, borrow_buffer_ptr(in_r), in_sz, borrow_buffer_ptr(out_r), out_sz, borrow_buffer_ptr(wb), 50000000, 0, 0)
+            last_rc = h.qi_reg_pod(lib, rh, tb, 2, fn_b, fn_len, in_r, in_sz, out_r, out_sz, wb, 50000000, 0, 0)
             wr = wr + 1
         end
         var t0r: Int = monotonic_ns()
         var ir: Int = 0
         while ir < iters do
-            last_rc = dll_reg_pod(lib, rh, borrow_buffer_ptr(tb), 2, borrow_buffer_ptr(fn_b), fn_len, borrow_buffer_ptr(in_r), in_sz, borrow_buffer_ptr(out_r), out_sz, borrow_buffer_ptr(wb), 50000000, 0, 0)
+            last_rc = h.qi_reg_pod(lib, rh, tb, 2, fn_b, fn_len, in_r, in_sz, out_r, out_sz, wb, 50000000, 0, 0)
             if last_rc != 0 then
                 break
             end
@@ -355,32 +616,44 @@ func main() -> Int
         end
         dt_ns = monotonic_ns() - t0r
         last_val = load_int(out_r, 0)
-        var _fr: Int = dll_reg_free(lib, rh)
+        var _rf: Int = h.qi_reg_free(lib, rh)
     end
 
-    var _ff: Int = dll_fn_free(lib, fh)
-    var _fp: Int = dll_prog_free(lib, ph)
-    var live: Int = dll_live(lib)
-    c_close(lib)
+    var _ff: Int = h.qi_fn_free(lib, fh)
+    var _pf: Int = h.qi_prog_free(lib, ph)
+    var live: Int = h.qi_live_handles(lib)
+
     if dt_ns <= 0 then
         dt_ns = 1
     end
-    var ps_op: Int = (dt_ns * 1000) / total_ops
-    var rps: Int = (total_ops * 1000000000) / dt_ns
-    out_s("OK rc=")
-    out_i(last_rc)
-    out_s(" ops=")
-    out_i(total_ops)
-    out_s(" dt_ns=")
-    out_i(dt_ns)
-    out_s(" ps_per_op=")
-    out_i(ps_op)
-    out_s(" rps=")
-    out_i(rps)
-    out_s(" last_val=")
-    out_i(last_val)
-    out_s(" live=")
-    out_i(live)
-    out_s("\n")
-    return last_rc
+    var ps_per_op: Int = 0
+    if total_ops > 0 then
+        if dt_ns < 9000000000000000 then
+            ps_per_op = (dt_ns * 1000) / total_ops
+        else
+            ps_per_op = (dt_ns / total_ops) * 1000
+        end
+    end
+    var rps: Int = 0
+    if total_ops < 9000000000 then
+        rps = (total_ops * 1000000000) / dt_ns
+    else
+        rps = (total_ops * 1000000) / (dt_ns / 1000)
+    end
+
+    h.out_s("rc=")
+    h.out_s(int_bytes(last_rc))
+    h.out_s(" ops=")
+    h.out_s(int_bytes(total_ops))
+    h.out_s(" dt_ns=")
+    h.out_s(int_bytes(dt_ns))
+    h.out_s(" ps_per_op=")
+    h.out_s(int_bytes(ps_per_op))
+    h.out_s(" rps=")
+    h.out_s(int_bytes(rps))
+    h.out_s(" last_val=")
+    h.out_s(int_bytes(last_val))
+    h.out_s(" live=")
+    h.out_ln(int_bytes(live))
+    return 0
 end

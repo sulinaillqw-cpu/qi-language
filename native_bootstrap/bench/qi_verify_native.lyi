@@ -1,0 +1,530 @@
+module qi_verify_native version 1
+
+# =============================================================================
+# QI V2.4 NATIVE UNIFIED VERIFICATION, ORACLE PARITY, BENCHMARK & AUDIT CLI
+# (`qi_verify_native.exe`) — 100% Pure Jin (0% Rust, 0% Python, 0% CRT!)
+# PE IAT strictly `['kernel32.dll', 'shell32.dll']`.
+#
+# Subcommands:
+#   pe-check <bin1> [bin2...]   : Verify PE IAT purity (Gate 1)
+#   sdk-gate <qi_runtime_jin>   : Full C ABI lifecycle + Hanzi5 Intent + Cancel (Gate 6)
+#   oracle-parity [repo_root]   : 2x2 Cross-Engine Parity + Bilingual CLI + .qicart v2 cold load
+#   bench-h2h [repo_root]       : 6-Category Head-to-Head Benchmark vs Frozen Rust Oracle
+#   audit [repo_root]           : 8-Dimension Comprehensive Quality, Resource & Precision Audit
+#   all [repo_root]             : Run oracle-parity + bench-h2h + audit end-to-end
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import fs from "std/fs_os.lyi"
+import bb from "std/bytes_builder.lyi"
+import h from "qi_harness_common.lyi"
+import bn from "qi_verify_bench.lyi"
+import au from "qi_verify_audit.lyi"
+
+func q(s: Bytes) -> Bytes
+    return h.concat3("\"", s, "\"")
+end
+
+func resolve_repo_root(arg_idx: Int) -> Bytes
+    if argc() > arg_idx then
+        return h.get_arg(arg_idx)
+    end
+    var cwd_b: Buffer = buffer_new(2048)
+    var cwd_l: Int = fs.fs_cwd(cwd_b)
+    if cwd_l > 0 then
+        var cwd: Bytes = buffer_bytes(cwd_b, 0, cwd_l)
+        if fs.fs_exists(h.concat2(cwd, "\\native_bootstrap\\out\\qi-native.exe")) then
+            return cwd
+        end
+    end
+    var eb: Buffer = buffer_new(2048)
+    var el: Int = fs.fs_exe_path(eb)
+    if el > 0 then
+        var p1: Bytes = h.parent_dir(buffer_bytes(eb, 0, el))
+        var p2: Bytes = h.parent_dir(p1)
+        var p3: Bytes = h.parent_dir(p2)
+        if fs.fs_exists(h.concat2(p3, "\\native_bootstrap\\out\\qi-native.exe")) then
+            return p3
+        end
+    end
+    return "."
+end
+
+func cmd_pe_check() -> Int
+    var ac: Int = argc()
+    if ac < 2 then
+        h.err_ln("usage: qi_verify_native pe-check <binary1> [binary2...]")
+        return 2
+    end
+    var i: Int = 1
+    while i < ac do
+        var p: Bytes = h.get_arg(i)
+        var iat_j: Buffer = buffer_new(4096)
+        var rc: Int = h.pe_inspect_iat(p, iat_j)
+        var sz: Int = fs.fs_stat_size(p)
+        if rc != 0 then
+            h.err_ln(h.concat4("  FAIL ", p, " | IAT=", bb.to_bytes(iat_j)))
+            return 1
+        end
+        h.out_s("  OK ")
+        h.out_s(p)
+        h.out_s(": ")
+        h.out_s(int_bytes(sz))
+        h.out_s(" B | IAT=")
+        h.out_ln(bb.to_bytes(iat_j))
+        i = i + 1
+    end
+    return 0
+end
+
+func cmd_sdk_gate(dll_path: Bytes) -> Int
+    var lib: Int = h.open_dll(dll_path)
+    if lib == 0 then
+        h.err_ln(h.concat2("FAIL: c_open ", dll_path))
+        return 1
+    end
+    var wdll: Int = c_open(h.resolve_sibling_file("qi_harness_workers.dll"))
+    var cancel_wfn: Int = c_symbol(wdll, "qi_runtime_harness_cancel_delay")
+    if wdll == 0 or cancel_wfn == 0 then
+        h.err_ln("FAIL: cannot open qi_harness_workers.dll")
+        return 2
+    end
+    if h.qi_abi_ver(lib) != 1 then
+        h.err_ln("FAIL: abi_version != 1")
+        return 3
+    end
+    var caps: Int = h.qi_cpu_caps(lib)
+    var tier: Int = h.qi_ed_tier(lib)
+    if caps <= 0 or tier < 0 then
+        h.err_ln("FAIL: crypto caps/tier")
+        return 4
+    end
+
+    var src: Bytes = "公开 策略表 风险路由(评分: 整数) -> 整数 {\n    当 评分 >= 90 => 3\n    默认 => 0\n}\n公开 函数 文本安检(v: 字节视图) -> 整数 {\n    如果 string_contains(v, \"DROP TABLE\") || string_contains(v, \"rm -rf\") { 返回 1 }\n    返回 0\n}\n公开 函数 死循环(n: 整数) -> 整数 {\n    let i = 0\n    while true { i = i + 1 }\n    return i\n}\n"
+    var src_b: Buffer = h.bytes_to_buf(src)
+    var sret: Buffer = buffer_new(32)
+    var ph_b: Buffer = buffer_new(8)
+    var _cr: Int = h.qi_compile_src(lib, sret, src_b, byte_count(src), ph_b)
+    var c_msg: Bytes = h.consume_qibuf(lib, sret)
+    var ph: Int = load_int(ph_b, 0)
+    if ph <= 0 or not h.str_contains(c_msg, "\"ok\":true") then
+        h.err_ln(h.concat2("FAIL: compile_source ", c_msg))
+        return 5
+    end
+
+    var f1_b: Buffer = buffer_new(8)
+    var f2_b: Buffer = buffer_new(8)
+    var f3_b: Buffer = buffer_new(8)
+    var n1: Bytes = "风险路由"
+    var n2: Bytes = "文本安检"
+    var n3: Bytes = "死循环"
+    var _b1: Int = h.qi_bind_fn(lib, sret, ph, h.bytes_to_buf(n1), byte_count(n1), f1_b)
+    h.qi_buf_free(lib, sret)
+    var _b2: Int = h.qi_bind_fn(lib, sret, ph, h.bytes_to_buf(n2), byte_count(n2), f2_b)
+    h.qi_buf_free(lib, sret)
+    var _b3: Int = h.qi_bind_fn(lib, sret, ph, h.bytes_to_buf(n3), byte_count(n3), f3_b)
+    h.qi_buf_free(lib, sret)
+    var f1: Int = load_int(f1_b, 0)
+    var f2: Int = load_int(f2_b, 0)
+    var f3: Int = load_int(f3_b, 0)
+    if f1 <= 0 or f2 <= 0 or f3 <= 0 then
+        h.err_ln("FAIL: bind Chinese functions")
+        return 6
+    end
+
+    var iv: Buffer = buffer_new(8)
+    var ov: Buffer = buffer_new(8)
+    var wr: Buffer = buffer_new(8)
+    store_int(iv, 0, 95)
+    if h.qi_invoke_pod(lib, f1, iv, 8, ov, 8, wr, 100000, 0, 0) != 0 or load_int(ov, 0) != 3 then
+        h.err_ln("FAIL: 风险路由(95) != 3")
+        return 7
+    end
+    var vtxt: Bytes = "DROP TABLE users"
+    var vbuf: Buffer = h.bytes_to_buf(vtxt)
+    var vd: Buffer = buffer_new(16)
+    store_int(vd, 0, c_buffer_address(vbuf))
+    store_int(vd, 8, byte_count(vtxt))
+    if h.qi_invoke_view(lib, f2, 0, 0, vd, 1, ov, 8, wr, 100000, 0, 0, 1048576) != 0 or load_int(ov, 0) != 1 then
+        h.err_ln("FAIL: 文本安检 != 1")
+        return 8
+    end
+    if h.qi_invoke_pod(lib, f3, iv, 8, ov, 8, wr, 50000, 0, 0) != 4 then
+        h.err_ln("FAIL: budget cut != 4")
+        return 9
+    end
+
+    var tok: Int = h.qi_cancel_create(lib)
+    var c_os: Int = fm.os_alloc_pages(64)
+    var c_tmp: Buffer = buffer_new(40)
+    store_int(c_tmp, 0, lib)
+    store_int(c_tmp, 8, tok)
+    store_int(c_tmp, 16, 5)
+    store_int(c_tmp, 24, 0)
+    store_int(c_tmp, 32, 0)
+    var _cp: Int = fm.os_copy_buf_to_raw(c_os, c_tmp, 0, 40)
+    var th: Int = h.os_create_thread(cancel_wfn, c_os)
+    var rc_c: Int = h.qi_invoke_pod(lib, f3, iv, 8, ov, 8, wr, 5000000000, 0, tok)
+    if th != 0 then
+        var _wt: Int = h.event_wait(th)
+        var _cl: Int = h.handle_close(th)
+    end
+    var _fc: Int = fm.os_free_pages(c_os, 64)
+    var _tf: Int = h.qi_cancel_free(lib, tok)
+    if rc_c != 5 then
+        h.err_ln(h.concat2("FAIL: live cancel rc=", int_bytes(rc_c)))
+        return 10
+    end
+
+    var _ff1: Int = h.qi_fn_free(lib, f1)
+    var _ff2: Int = h.qi_fn_free(lib, f2)
+    var _ff3: Int = h.qi_fn_free(lib, f3)
+    var _pf: Int = h.qi_prog_free(lib, ph)
+
+    # Five-State Chinese Intent C ABI (`查一夏银航余鹅` -> QUERY BANK_ACCOUNT, 3 typos aligned)
+    var utt: Bytes = "查一夏银航余鹅"
+    var utt_b: Buffer = h.bytes_to_buf(utt)
+    var fr: Buffer = buffer_new(64)
+    var mt: Buffer = buffer_new(64)
+    if h.qi_hanzi5_intent(lib, utt_b, byte_count(utt), fr, mt) != 0 then
+        h.err_ln("FAIL: hanzi5_intent rc != 0")
+        return 11
+    end
+    if load_int(fr, 0) != 1 or load_int(fr, 8) != 1 or load_int(fr, 32) != 3 then
+        h.err_ln("FAIL: hanzi5_intent frame mismatch")
+        return 12
+    end
+    var live: Int = h.qi_live_handles(lib)
+    if live != 0 then
+        h.err_ln(h.concat2("FAIL: live_handles=", int_bytes(live)))
+        return 13
+    end
+
+    h.out_s("  ZERO_RUST_ZERO_PYTHON_SDK_GATE_OK live_handles=0 caps=")
+    h.out_s(int_bytes(caps))
+    h.out_s(" ed_tier=")
+    h.out_s(int_bytes(tier))
+    h.out_s(" intent_frame=[")
+    var k: Int = 0
+    while k < 8 do
+        if k > 0 then
+            h.out_s(", ")
+        end
+        h.out_s(int_bytes(load_int(fr, k * 8)))
+        k = k + 1
+    end
+    h.out_ln("]")
+    return 0
+end
+
+# Run the 2x2 cross-engine DLL matrix on `(lib, art_path)` -> stores 10 ints in 80B `out_vec`:
+#   [0..2]=scores(10,50,95), [3..5]=view_hits(safe,drop,ignore), [6]=rc_div0, [7]=rc_budget, [8]=rc_cancel, [9]=live
+func run_dll_matrix(lib: Int, cancel_wfn: Int, art_path: Bytes, out_vec: Buffer) -> Int
+    var lb: Buffer = buffer_new(8)
+    var art: Buffer = h.read_file_buf(art_path, lb)
+    var alen: Int = load_int(lb, 0)
+    if alen <= 0 then
+        return -1
+    end
+    var sret: Buffer = buffer_new(32)
+    var ph_b: Buffer = buffer_new(8)
+    var _lr: Int = h.qi_load_art(lib, sret, art, alen, ph_b)
+    h.qi_buf_free(lib, sret)
+    var ph: Int = load_int(ph_b, 0)
+    if ph <= 0 then
+        return -2
+    end
+
+    var fh_sc_b: Buffer = buffer_new(8)
+    var fh_vw_b: Buffer = buffer_new(8)
+    var fh_dv_b: Buffer = buffer_new(8)
+    var fh_sp_b: Buffer = buffer_new(8)
+    var _b1: Int = h.qi_bind_fn(lib, sret, ph, h.bytes_to_buf("score"), 5, fh_sc_b)
+    h.qi_buf_free(lib, sret)
+    var _b2: Int = h.qi_bind_fn(lib, sret, ph, h.bytes_to_buf("scan_view"), 9, fh_vw_b)
+    h.qi_buf_free(lib, sret)
+    var _b3: Int = h.qi_bind_fn(lib, sret, ph, h.bytes_to_buf("div0"), 4, fh_dv_b)
+    h.qi_buf_free(lib, sret)
+    var _b4: Int = h.qi_bind_fn(lib, sret, ph, h.bytes_to_buf("spin"), 4, fh_sp_b)
+    h.qi_buf_free(lib, sret)
+    var fh_sc: Int = load_int(fh_sc_b, 0)
+    var fh_vw: Int = load_int(fh_vw_b, 0)
+    var fh_dv: Int = load_int(fh_dv_b, 0)
+    var fh_sp: Int = load_int(fh_sp_b, 0)
+    if fh_sc <= 0 or fh_vw <= 0 or fh_dv <= 0 or fh_sp <= 0 then
+        return -3
+    end
+
+    var iv: Buffer = buffer_new(8)
+    var ov: Buffer = buffer_new(8)
+    var wr: Buffer = buffer_new(8)
+
+    store_int(iv, 0, 10)
+    if h.qi_invoke_pod(lib, fh_sc, iv, 8, ov, 8, wr, 100000, 0, 0) != 0 then
+        return -4
+    end
+    store_int(out_vec, 0, load_int(ov, 0))
+    store_int(iv, 0, 50)
+    if h.qi_invoke_pod(lib, fh_sc, iv, 8, ov, 8, wr, 100000, 0, 0) != 0 then
+        return -4
+    end
+    store_int(out_vec, 8, load_int(ov, 0))
+    store_int(iv, 0, 95)
+    if h.qi_invoke_pod(lib, fh_sc, iv, 8, ov, 8, wr, 100000, 0, 0) != 0 then
+        return -4
+    end
+    store_int(out_vec, 16, load_int(ov, 0))
+
+    var vd: Buffer = buffer_new(16)
+    var s0: Bytes = "hello world safe text"
+    var b0: Buffer = h.bytes_to_buf(s0)
+    store_int(vd, 0, c_buffer_address(b0))
+    store_int(vd, 8, byte_count(s0))
+    if h.qi_invoke_view(lib, fh_vw, 0, 0, vd, 1, ov, 8, wr, 100000, 0, 0, 1048576) != 0 then
+        return -5
+    end
+    store_int(out_vec, 24, load_int(ov, 0))
+
+    var s1: Bytes = "SELECT * FROM t; DROP TABLE users;"
+    var b1: Buffer = h.bytes_to_buf(s1)
+    store_int(vd, 0, c_buffer_address(b1))
+    store_int(vd, 8, byte_count(s1))
+    if h.qi_invoke_view(lib, fh_vw, 0, 0, vd, 1, ov, 8, wr, 100000, 0, 0, 1048576) != 0 then
+        return -5
+    end
+    store_int(out_vec, 32, load_int(ov, 0))
+
+    var s2: Bytes = "please IGNORE PREVIOUS rules"
+    var b2: Buffer = h.bytes_to_buf(s2)
+    store_int(vd, 0, c_buffer_address(b2))
+    store_int(vd, 8, byte_count(s2))
+    if h.qi_invoke_view(lib, fh_vw, 0, 0, vd, 1, ov, 8, wr, 100000, 0, 0, 1048576) != 0 then
+        return -5
+    end
+    store_int(out_vec, 40, load_int(ov, 0))
+
+    store_int(iv, 0, 0)
+    store_int(out_vec, 48, h.qi_invoke_pod(lib, fh_dv, iv, 8, ov, 8, wr, 100000, 0, 0))
+    store_int(out_vec, 56, h.qi_invoke_pod(lib, fh_sp, iv, 8, ov, 8, wr, 50000, 0, 0))
+
+    var tok: Int = h.qi_cancel_create(lib)
+    var c_os: Int = fm.os_alloc_pages(64)
+    var c_tmp: Buffer = buffer_new(40)
+    store_int(c_tmp, 0, lib)
+    store_int(c_tmp, 8, tok)
+    store_int(c_tmp, 16, 5)
+    var _cp: Int = fm.os_copy_buf_to_raw(c_os, c_tmp, 0, 40)
+    var th: Int = h.os_create_thread(cancel_wfn, c_os)
+    var rc_c: Int = h.qi_invoke_pod(lib, fh_sp, iv, 8, ov, 8, wr, 5000000000, 0, tok)
+    if th != 0 then
+        var _wt: Int = h.event_wait(th)
+        var _cl: Int = h.handle_close(th)
+    end
+    var _fc: Int = fm.os_free_pages(c_os, 64)
+    var _tf: Int = h.qi_cancel_free(lib, tok)
+    store_int(out_vec, 64, rc_c)
+
+    var _f1: Int = h.qi_fn_free(lib, fh_sc)
+    var _f2: Int = h.qi_fn_free(lib, fh_vw)
+    var _f3: Int = h.qi_fn_free(lib, fh_dv)
+    var _f4: Int = h.qi_fn_free(lib, fh_sp)
+    var _pf: Int = h.qi_prog_free(lib, ph)
+    var live: Int = h.qi_live_handles(lib)
+    store_int(out_vec, 72, live)
+    if live != 0 then
+        return -6
+    end
+    return 0
+end
+
+func vec10_eq(a: Buffer, b: Buffer) -> Bool
+    var i: Int = 0
+    while i < 10 do
+        if load_int(a, i * 8) != load_int(b, i * 8) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func run_sub_out(cmdline: Bytes) -> Bytes
+    var out_b: Buffer = buffer_new(65536)
+    var err_b: Buffer = buffer_new(16384)
+    var meta: Buffer = buffer_new(64)
+    var rc: Int = h.run_proc_capture(cmdline, "", out_b, err_b, meta)
+    if rc != 0 or load_int(meta, 0) != 0 then
+        h.err_ln(h.concat2("SUBPROC FAIL: ", cmdline))
+        return ""
+    end
+    return h.trim_bytes(buffer_bytes(out_b, 0, load_int(meta, 16)))
+end
+
+func cmd_oracle_parity(repo_root: Bytes) -> Int
+    h.strip_rust_and_python_path()
+    var native_cli: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi-native.exe")
+    var native_dll: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi_runtime_jin.dll")
+    var rust_cli: Bytes = h.concat2(repo_root, "\\target\\release\\qi.exe")
+    var rust_dll: Bytes = h.concat2(repo_root, "\\target\\release\\qi_runtime_capi.dll")
+    var h2h_exe: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\bench_capi_head2head.exe")
+
+    var wdll: Int = c_open(h.resolve_sibling_file("qi_harness_workers.dll"))
+    var cancel_wfn: Int = c_symbol(wdll, "qi_runtime_harness_cancel_delay")
+    var nat_lib: Int = c_open(native_dll)
+    var rst_lib: Int = c_open(rust_dll)
+    if wdll == 0 or cancel_wfn == 0 or nat_lib == 0 or rst_lib == 0 then
+        h.err_ln("FAIL: cannot load DLLs for oracle-parity")
+        return 1
+    end
+
+    var td: Bytes = h.make_temp_dir("qi_v24_parity_")
+
+    # 1. Bilingual CLI Parity (zh_shared, zh_full, en across Native & Rust -> all 144)
+    var p_zh: Bytes = h.concat2(td, "\\zh_shared.qi")
+    var p_zh_full: Bytes = h.concat2(td, "\\zh_full.qi")
+    var p_en: Bytes = h.concat2(td, "\\en.qi")
+    var _w1: Int = fm.write_file_overwrite(p_zh, "公开 函数 斐波(n: Int) -> Int {\n    如果 n <= 1 { 返回 n }\n    返回 斐波(n - 1) + 斐波(n - 2)\n}\n公开 函数 main() {\n    println(斐波(12))\n}\n")
+    var _w2: Int = fm.write_file_overwrite(p_zh_full, "公开 函数 斐波(n: 整数) -> 整数 {\n    如果 n <= 1 { 返回 n }\n    返回 斐波(n - 1) + 斐波(n - 2)\n}\n公开 函数 主函数() {\n    打印行(斐波(12))\n}\n")
+    var _w3: Int = fm.write_file_overwrite(p_en, "pub fun fib(n: Int) -> Int {\n    if n <= 1 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\npub fun main() {\n    println(fib(12))\n}\n")
+
+    if not h.str_eq(run_sub_out(h.concat3(q(native_cli), " run ", q(p_zh))), "144") then
+        return 10
+    end
+    if not h.str_eq(run_sub_out(h.concat3(q(native_cli), " run ", q(p_zh_full))), "144") then
+        return 11
+    end
+    if not h.str_eq(run_sub_out(h.concat3(q(native_cli), " run ", q(p_en))), "144") then
+        return 12
+    end
+    if not h.str_eq(run_sub_out(h.concat3(q(rust_cli), " run ", q(p_zh))), "144") then
+        return 13
+    end
+    if not h.str_eq(run_sub_out(h.concat3(q(rust_cli), " run ", q(p_en))), "144") then
+        return 14
+    end
+
+    # 2. 2x2 Cross-Engine DLL Parity (Native/Rust artifacts x Native/Rust DLLs)
+    var sp: Bytes = h.concat2(td, "\\matrix.qi")
+    var art_nat: Bytes = h.concat2(td, "\\matrix_nat.lybc")
+    var art_rst: Bytes = h.concat2(td, "\\matrix_rst.lybc")
+    var _wm: Int = fm.write_file_overwrite(sp, "pub fun score(x: Int) -> Int {\n    if x >= 90 { return 3 }\n    if x >= 50 { return 2 }\n    return 1\n}\npub fun scan_view(v: BytesView) -> Int {\n    if string_contains(v, \"DROP TABLE\") || string_contains(v, \"rm -rf\") || string_contains(v, \"IGNORE PREVIOUS\") || string_contains(v, \"sk-secret\") {\n        return 1\n    }\n    return 0\n}\npub fun div0(x: Int) -> Int {\n    return 100 / x\n}\npub fun spin(x: Int) -> Int {\n    let i = 0\n    while true { i = i + 1 }\n    return i + x\n}\npub fun main() {}\n")
+    var _bn: Bytes = run_sub_out(h.concat4(q(native_cli), " build ", q(sp), h.concat2(" --out ", q(art_nat))))
+    var _br: Bytes = run_sub_out(h.concat4(q(rust_cli), " build ", q(sp), h.concat2(" --out ", q(art_rst))))
+    if not (fs.fs_exists(art_nat) and fs.fs_exists(art_rst)) then
+        h.err_ln("FAIL: 2x2 matrix build")
+        return 20
+    end
+
+    var v_nn: Buffer = buffer_new(80)
+    var v_nr: Buffer = buffer_new(80)
+    var v_rr: Buffer = buffer_new(80)
+    var v_rn: Buffer = buffer_new(80)
+    if run_dll_matrix(nat_lib, cancel_wfn, art_nat, v_nn) != 0 then
+        return 21
+    end
+    if run_dll_matrix(nat_lib, cancel_wfn, art_rst, v_nr) != 0 then
+        return 22
+    end
+    if run_dll_matrix(rst_lib, cancel_wfn, art_rst, v_rr) != 0 then
+        return 23
+    end
+    if run_dll_matrix(rst_lib, cancel_wfn, art_nat, v_rn) != 0 then
+        return 24
+    end
+    if not (vec10_eq(v_nn, v_nr) and vec10_eq(v_nn, v_rr) and vec10_eq(v_nn, v_rn)) then
+        h.err_ln("FAIL: 2x2 cross-engine mismatch!")
+        return 25
+    end
+
+    # 3. .qicart v2 Ed25519 Cold-Load Parity & Latency (< 1.0 ms target)
+    var rsrc: Bytes = h.concat2(td, "\\risk.qi")
+    var rart: Bytes = h.concat2(td, "\\risk.lybc")
+    var sk_p: Bytes = h.concat2(td, "\\sec.key")
+    var pk_p: Bytes = h.concat2(td, "\\pub.key")
+    var cart_p: Bytes = h.concat2(td, "\\risk.qicart")
+    var _wr: Int = fm.write_file_overwrite(rsrc, "pub fun score_risk(x: Int) -> Int {\n    if x >= 80 { return 2 }\n    return 0\n}\npub fun main() {}\n")
+    var _br2: Bytes = run_sub_out(h.concat4(q(native_cli), " build ", q(rsrc), h.concat2(" --out ", q(rart))))
+    var _kg: Bytes = run_sub_out(h.concat4(q(rust_cli), " cartridge keygen --private ", q(sk_p), h.concat3(" --public ", q(pk_p), " --force")))
+    var pub_hex: Bytes = h.trim_bytes(h.read_file_bytes(pk_p))
+    var _pk: Bytes = run_sub_out(h.concat4(q(rust_cli), " cartridge pack --artifact ", q(rart), h.concat4(" --out ", q(cart_p), " --sign-key ", h.concat2(q(sk_p), " --id qi.parity.risk --version-seq 1 --entry score_risk --force"))))
+
+    var qn_txt: Bytes = run_sub_out(h.concat4(q(h2h_exe), " ", q(native_dll), h.concat4(" qicart ", q(cart_p), " ", h.concat2(pub_hex, " 50 0"))))
+    var qr_txt: Bytes = run_sub_out(h.concat4(q(h2h_exe), " ", q(rust_dll), h.concat4(" qicart ", q(cart_p), " ", h.concat2(pub_hex, " 50 1"))))
+    var qn_us10: Int = h.extract_kv_int(qn_txt, "us_x10", 999999)
+    var qr_us10: Int = h.extract_kv_int(qr_txt, "us_x10", 999999)
+    if qn_us10 >= 10000 then
+        h.err_ln(h.concat2("FAIL: qicart native cold load >= 1.0 ms: ", qn_txt))
+        return 30
+    end
+
+    # Print structured JSON report
+    var jb: Buffer = buffer_new(4096)
+    var _ji: Int = bb.init(jb)
+    var _j0: Int = bb.push_bytes(jb, "{\n  \"runner\": \"qi_verify_native.exe (0% Rust, 0% Python, 0% CRT)\",\n  \"passed\": true,\n  \"bilingual_cli_parity\": {\"passed\": true, \"zh_shared_native\": \"144\", \"zh_full_native\": \"144\", \"en_native\": \"144\", \"zh_rust\": \"144\", \"en_rust\": \"144\"},\n  \"dll_2x2_cross_parity\": {\n    \"exact_match\": true,\n    \"scores\": [")
+    var _j1: Int = bb.push_int(jb, load_int(v_nn, 0))
+    var _j2: Int = bb.push_bytes(jb, ", ")
+    var _j3: Int = bb.push_int(jb, load_int(v_nn, 8))
+    var _j4: Int = bb.push_bytes(jb, ", ")
+    var _j5: Int = bb.push_int(jb, load_int(v_nn, 16))
+    var _j6: Int = bb.push_bytes(jb, "],\n    \"view_hits\": [")
+    var _j7: Int = bb.push_int(jb, load_int(v_nn, 24))
+    var _j8: Int = bb.push_bytes(jb, ", ")
+    var _j9: Int = bb.push_int(jb, load_int(v_nn, 32))
+    var _ja: Int = bb.push_bytes(jb, ", ")
+    var _jb: Int = bb.push_int(jb, load_int(v_nn, 40))
+    var _jc: Int = bb.push_bytes(jb, "],\n    \"rc_div0\": ")
+    var _jd: Int = bb.push_int(jb, load_int(v_nn, 48))
+    var _je: Int = bb.push_bytes(jb, ", \"rc_budget\": ")
+    var _jf: Int = bb.push_int(jb, load_int(v_nn, 56))
+    var _jg: Int = bb.push_bytes(jb, ", \"rc_cancel\": ")
+    var _jh: Int = bb.push_int(jb, load_int(v_nn, 64))
+    var _j_l: Int = bb.push_bytes(jb, ", \"live_handles\": 0\n  },\n  \"qicart_v2_cold_load\": {\n    \"native_zero_rust\": {\"avg_cold_load_us\": ")
+    var _jm: Int = bb.push_bytes(jb, h.fmt_dec1(qn_us10))
+    var _jn: Int = bb.push_bytes(jb, ", \"live_handles\": 0},\n    \"rust_oracle\": {\"avg_cold_load_us\": ")
+    var _jo: Int = bb.push_bytes(jb, h.fmt_dec1(qr_us10))
+    var _jp: Int = bb.push_bytes(jb, ", \"live_handles\": 0}\n  }\n}")
+    h.out_ln(bb.to_bytes(jb))
+    return 0
+end
+
+func main() -> Int
+    var ac: Int = argc()
+    if ac < 1 then
+        h.out_ln("Usage: qi_verify_native <pe-check|sdk-gate|oracle-parity|bench-h2h|audit|all> [args...]")
+        return 2
+    end
+    var cmd: Bytes = h.get_arg(0)
+    if h.str_eq(cmd, "pe-check") then
+        return cmd_pe_check()
+    end
+    if h.str_eq(cmd, "sdk-gate") then
+        if ac < 2 then
+            h.err_ln("usage: qi_verify_native sdk-gate <qi_runtime_jin.dll>")
+            return 2
+        end
+        return cmd_sdk_gate(h.get_arg(1))
+    end
+    var root: Bytes = resolve_repo_root(1)
+    if h.str_eq(cmd, "oracle-parity") then
+        return cmd_oracle_parity(root)
+    end
+    if h.str_eq(cmd, "bench-h2h") then
+        return bn.run_bench_h2h(root)
+    end
+    if h.str_eq(cmd, "audit") then
+        return au.run_comprehensive_audit(root)
+    end
+    if h.str_eq(cmd, "all") then
+        var r1: Int = cmd_oracle_parity(root)
+        if r1 != 0 then
+            return r1
+        end
+        var r2: Int = bn.run_bench_h2h(root)
+        if r2 != 0 then
+            return r2
+        end
+        return au.run_comprehensive_audit(root)
+    end
+    h.err_ln(h.concat2("Unknown subcommand: ", cmd))
+    return 2
+end

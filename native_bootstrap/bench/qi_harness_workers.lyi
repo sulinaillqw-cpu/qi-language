@@ -1,0 +1,290 @@
+module qi_harness_workers version 1
+
+# =============================================================================
+# PURE-JIN MULTI-THREAD HARNESS WORKERS (`qi_harness_workers.dll`)
+# 0% Rust, 0% Python, 0% CRT — PE IAT strictly `['kernel32.dll', 'shell32.dll']`
+# Exported Win64 `LPTHREAD_START_ROUTINE` workers for `CreateThread`:
+#   1. worker_batch_mt      : 1T..32T synchronized `qi_runtime_invoke_frame_batch`
+#   2. worker_bin_int_mt    : 1T..32T synchronized `qi_runtime_invoke_bin` (Pure-VM)
+#   3. worker_cancel_delay  : Cross-thread sleep + timestamp + `qi_runtime_cancel_token_cancel`
+#   4. worker_soak16_mixed  : 16T 102,400-op mixed POD + View + Registry + Live Rollback + Bin soak
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import bw from "std/jin_qi_bin_wire.lyi"
+import h from "qi_harness_common.lyi"
+
+# Layout of batch_mt per-thread ctx (96 bytes at ctx_ptr):
+#   [0]  lib
+#   [8]  fh
+#   [16] batch_cnt
+#   [24] in_sz
+#   [32] out_sz
+#   [40] batches_per_t
+#   [48] start_ev
+#   [56] out: ready_flag (written = 1 after warmup)
+#   [64] out: ops_done
+#   [72] out: err_rc
+export func qi_runtime_harness_batch_mt(ctx_ptr: Int) -> Int
+    if ctx_ptr == 0 then
+        return 1
+    end
+    var c: Buffer = buffer_new(96)
+    var _r: Int = fm.os_copy_raw_to_buf(c, 0, ctx_ptr, 96)
+    var lib: Int = load_int(c, 0)
+    var fh: Int = load_int(c, 8)
+    var batch_cnt: Int = load_int(c, 16)
+    var in_sz: Int = load_int(c, 24)
+    var out_sz: Int = load_int(c, 32)
+    var batches_per_t: Int = load_int(c, 40)
+    var start_ev: Int = load_int(c, 48)
+
+    var in_bytes: Int = in_sz * batch_cnt
+    var out_bytes: Int = out_sz * batch_cnt
+    var in_b: Buffer = buffer_new(in_bytes + 64)
+    var out_b: Buffer = buffer_new(out_bytes + 64)
+    var j: Int = 0
+    while j < batch_cnt do
+        store_int(in_b, j * in_sz, 42 + (j % 100))
+        j = j + 1
+    end
+    var fe: Buffer = buffer_new(8)
+    var wb: Buffer = buffer_new(8)
+
+    # Warmup TLS slot before signaling ready
+    var rc0: Int = h.qi_invoke_batch(lib, fh, batch_cnt, in_b, in_bytes, out_b, out_bytes, fe, wb, 50000000, 0, 0)
+    var flag_b: Buffer = buffer_new(24)
+    store_int(flag_b, 0, 1)
+    store_int(flag_b, 8, 0)
+    store_int(flag_b, 16, rc0)
+    var _w0: Int = fm.os_copy_buf_to_raw(ctx_ptr + 56, flag_b, 0, 24)
+    if rc0 != 0 then
+        return rc0
+    end
+
+    var _wait: Int = h.event_wait(start_ev)
+    var b: Int = 0
+    var err_rc: Int = 0
+    while b < batches_per_t do
+        var rc: Int = h.qi_invoke_batch(lib, fh, batch_cnt, in_b, in_bytes, out_b, out_bytes, fe, wb, 50000000, 0, 0)
+        if rc != 0 then
+            err_rc = rc
+            break
+        end
+        b = b + 1
+    end
+    store_int(flag_b, 0, 1)
+    store_int(flag_b, 8, b * batch_cnt)
+    store_int(flag_b, 16, err_rc)
+    var _w1: Int = fm.os_copy_buf_to_raw(ctx_ptr + 56, flag_b, 0, 24)
+    return 0
+end
+
+# Layout of bin_int_mt per-thread ctx (80 bytes at ctx_ptr):
+#   [0]  lib
+#   [8]  fh
+#   [16] iters_per_t
+#   [24] arg_int
+#   [32] start_ev
+#   [40] out: ready_flag
+#   [48] out: ops_done
+#   [56] out: err_rc
+export func qi_runtime_harness_bin_int_mt(ctx_ptr: Int) -> Int
+    if ctx_ptr == 0 then
+        return 1
+    end
+    var c: Buffer = buffer_new(80)
+    var _r: Int = fm.os_copy_raw_to_buf(c, 0, ctx_ptr, 80)
+    var lib: Int = load_int(c, 0)
+    var fh: Int = load_int(c, 8)
+    var iters_per_t: Int = load_int(c, 16)
+    var arg_int: Int = load_int(c, 24)
+    var start_ev: Int = load_int(c, 32)
+
+    var req: Buffer = buffer_new(64)
+    var wp: Int = bw.wire_begin_req(req, 1)
+    wp = bw.wire_put_int(req, wp, arg_int)
+    var sret: Buffer = buffer_new(32)
+    var chk: Buffer = buffer_new(8)
+
+    var _r0: Int = h.qi_invoke_bin(lib, sret, fh, req, wp, 50000000, 0, 0)
+    var p0: Int = load_int(sret, 0)
+    var l0: Int = load_int(sret, 8)
+    var err0: Int = 0
+    if p0 == 0 or l0 < 2 then
+        err0 = -1
+    else
+        var _c0: Int = fm.os_copy_raw_to_buf(chk, 0, p0, 2)
+        if to_int(buffer_get(chk, 0)) != 1 or to_int(buffer_get(chk, 1)) != 0 then
+            err0 = -2
+        end
+    end
+    h.qi_buf_free(lib, sret)
+
+    var out_b: Buffer = buffer_new(24)
+    store_int(out_b, 0, 1)
+    store_int(out_b, 8, 0)
+    store_int(out_b, 16, err0)
+    var _w0: Int = fm.os_copy_buf_to_raw(ctx_ptr + 40, out_b, 0, 24)
+    if err0 != 0 then
+        return err0
+    end
+
+    var _wait: Int = h.event_wait(start_ev)
+    var i: Int = 0
+    var err_rc: Int = 0
+    while i < iters_per_t do
+        var _r1: Int = h.qi_invoke_bin(lib, sret, fh, req, wp, 50000000, 0, 0)
+        var p1: Int = load_int(sret, 0)
+        var l1: Int = load_int(sret, 8)
+        if p1 == 0 or l1 < 2 then
+            h.qi_buf_free(lib, sret)
+            err_rc = -3
+            break
+        end
+        h.qi_buf_free(lib, sret)
+        i = i + 1
+    end
+    store_int(out_b, 0, 1)
+    store_int(out_b, 8, i)
+    store_int(out_b, 16, err_rc)
+    var _w1: Int = fm.os_copy_buf_to_raw(ctx_ptr + 40, out_b, 0, 24)
+    return 0
+end
+
+# Layout of cancel_delay ctx (40 bytes at ctx_ptr):
+#   [0]  lib
+#   [8]  cancel_tok
+#   [16] delay_ms
+#   [24] out: fire_ns (monotonic_ns right before cancel)
+#   [32] out: rc
+export func qi_runtime_harness_cancel_delay(ctx_ptr: Int) -> Int
+    if ctx_ptr == 0 then
+        return 1
+    end
+    var c: Buffer = buffer_new(40)
+    var _r: Int = fm.os_copy_raw_to_buf(c, 0, ctx_ptr, 40)
+    var lib: Int = load_int(c, 0)
+    var tok: Int = load_int(c, 8)
+    var delay_ms: Int = load_int(c, 16)
+    h.os_sleep_ms(delay_ms)
+    var t_fire: Int = monotonic_ns()
+    var rc: Int = h.qi_cancel_fire(lib, tok)
+    var out_b: Buffer = buffer_new(16)
+    store_int(out_b, 0, t_fire)
+    store_int(out_b, 8, rc)
+    var _w: Int = fm.os_copy_buf_to_raw(ctx_ptr + 24, out_b, 0, 16)
+    return 0
+end
+
+# Layout of soak16_mixed per-thread ctx (96 bytes at ctx_ptr):
+#   [0]  lib
+#   [8]  tid
+#   [16] fh_pod
+#   [24] fh_ac
+#   [32] fh_bin
+#   [40] reg_h
+#   [48] iters (default 1600 -> 6400 ops/thread -> 102,400 ops across 16T)
+#   [56] start_ev
+#   [64] out: ready_flag
+#   [72] out: ops_done
+#   [80] out: err_cnt
+export func qi_runtime_harness_soak16_mixed(ctx_ptr: Int) -> Int
+    if ctx_ptr == 0 then
+        return 1
+    end
+    var c: Buffer = buffer_new(96)
+    var _r: Int = fm.os_copy_raw_to_buf(c, 0, ctx_ptr, 96)
+    var lib: Int = load_int(c, 0)
+    var tid: Int = load_int(c, 8)
+    var fh_pod: Int = load_int(c, 16)
+    var fh_ac: Int = load_int(c, 24)
+    var fh_bin: Int = load_int(c, 32)
+    var reg_h: Int = load_int(c, 40)
+    var iters: Int = load_int(c, 48)
+    var start_ev: Int = load_int(c, 56)
+
+    var ib: Buffer = buffer_new(128)
+    store_int(ib, 0, tid)
+    store_int(ib, 8, 1)
+    store_int(ib, 16, 2)
+    store_int(ib, 24, 3)
+    store_int(ib, 32, 4)
+    store_int(ib, 40, 5)
+    store_int(ib, 48, 6)
+    store_int(ib, 56, 7)
+    store_int(ib, 64, 8)
+    store_int(ib, 72, 9)
+    store_int(ib, 80, 10)
+    store_int(ib, 88, 20)
+    store_int(ib, 96, 30)
+    store_int(ib, 104, 40)
+    var ob: Buffer = buffer_new(96)
+    var wr: Buffer = buffer_new(8)
+    var pay: Buffer = h.bytes_to_buf("clean user payload clean user payload clean user payload clean user payload clean user payload clean user payload ")
+    var pay_len: Int = 114
+    var vd: Buffer = buffer_new(16)
+    store_int(vd, 0, c_buffer_address(pay))
+    store_int(vd, 8, pay_len)
+    var ov: Buffer = buffer_new(8)
+    var req: Buffer = buffer_new(64)
+    var wp: Int = bw.wire_begin_req(req, 1)
+    wp = bw.wire_put_str(req, wp, "safe prompt text")
+    var sret: Buffer = buffer_new(32)
+    var chk: Buffer = buffer_new(8)
+    var t_buf: Buffer = h.bytes_to_buf("soak_t")
+    var fn_buf: Buffer = h.bytes_to_buf("step_pod80")
+
+    # Warmup TLS slot for this thread before signaling ready
+    var _w1: Int = h.qi_invoke_pod(lib, fh_pod, ib, 112, ob, 80, wr, 5000000, 0, 0)
+    var _w2: Int = h.qi_invoke_bin(lib, sret, fh_bin, req, wp, 5000000, 0, 0)
+    h.qi_buf_free(lib, sret)
+
+    var out_b: Buffer = buffer_new(24)
+    store_int(out_b, 0, 1)
+    store_int(out_b, 8, 0)
+    store_int(out_b, 16, 0)
+    var _ws: Int = fm.os_copy_buf_to_raw(ctx_ptr + 64, out_b, 0, 24)
+
+    var _wait: Int = h.event_wait(start_ev)
+    var errs: Int = 0
+    var ops: Int = 0
+    var it: Int = 0
+    while it < iters do
+        var rc1: Int = h.qi_invoke_pod(lib, fh_pod, ib, 112, ob, 80, wr, 5000000, 0, 0)
+        if rc1 != 0 or load_int(wr, 0) != 80 or load_int(ob, 0) != tid + 10 then
+            errs = errs + 1
+        end
+        var rc2: Int = h.qi_invoke_view(lib, fh_ac, 0, 0, vd, 1, ov, 8, wr, 5000000, 0, 0, 1048576)
+        if rc2 != 0 or load_int(ov, 0) != 0 then
+            errs = errs + 1
+        end
+        var rc3: Int = h.qi_reg_pod(lib, reg_h, t_buf, 6, fn_buf, 10, ib, 112, ob, 80, wr, 5000000, 0, 0)
+        if rc3 != 0 or load_int(wr, 0) != 80 then
+            errs = errs + 1
+        end
+        var _r4: Int = h.qi_invoke_bin(lib, sret, fh_bin, req, wp, 5000000, 0, 0)
+        var p4: Int = load_int(sret, 0)
+        var l4: Int = load_int(sret, 8)
+        if p4 == 0 or l4 < 2 then
+            errs = errs + 1
+        else
+            var _c4: Int = fm.os_copy_raw_to_buf(chk, 0, p4, 2)
+            if to_int(buffer_get(chk, 0)) != 1 or to_int(buffer_get(chk, 1)) != 0 then
+                errs = errs + 1
+            end
+        end
+        h.qi_buf_free(lib, sret)
+        if tid == 0 and it == 800 then
+            var _rb: Int = h.qi_reg_rollback(lib, sret, reg_h, t_buf, 6)
+            h.qi_buf_free(lib, sret)
+        end
+        ops = ops + 4
+        it = it + 1
+    end
+    store_int(out_b, 0, 1)
+    store_int(out_b, 8, ops)
+    store_int(out_b, 16, errs)
+    var _wf: Int = fm.os_copy_buf_to_raw(ctx_ptr + 64, out_b, 0, 24)
+    return 0
+end

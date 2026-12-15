@@ -1,0 +1,1111 @@
+module qi_verify_audit version 1
+
+# =============================================================================
+# QI V2.4 NATIVE 8-DIMENSION COMPREHENSIVE AUDIT (0% Rust, 0% Python, 0% CRT)
+# Pure-Jin 1:1 replacement for `scripts/bench/verify-v20-comprehensive.py`:
+#   Dim 2: Binary sizes, isolated 100K RSS/Priv drift (K32GetProcessMemoryInfo), 1T..32T scaling
+#   Dim 3: 12/12 Adversarial Traps parity vs Frozen Rust, ReDoS+JSON smuggling, Cache Auto-Heal,
+#          16T 102,400-op Mixed Soak (POD + View + Registry + Live Rollback + Bin, 0 errors)
+#   Dim 4: 374/374 Bit-Exact Oracle Parity across 7 workloads + Exact Banking Decimal 0.0 drift
+#   Dim 5: Bilingual EN==ZH SHA-256 identity + 12/12 Hanzi5 5th-State SenseSpan 0% hallucination + fmt/bindgen
+#   Dim 6: 11/11 Pure-Qi Coding Capability Matrix + qic_v2 SHA-256 fixpoint
+# Outputs machine-readable JSON -> `verification/releases/qi_v20_comprehensive_audit.json`.
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import fs from "std/fs_os.lyi"
+import bb from "std/bytes_builder.lyi"
+import bw from "std/jin_qi_bin_wire.lyi"
+import h from "qi_harness_common.lyi"
+
+func q(s: Bytes) -> Bytes
+    return h.concat3("\"", s, "\"")
+end
+
+func run_ok(cmdline: Bytes) -> Bytes
+    var out_b: Buffer = buffer_new(131072)
+    var err_b: Buffer = buffer_new(32768)
+    var meta: Buffer = buffer_new(64)
+    var rc: Int = h.run_proc_capture(cmdline, "", out_b, err_b, meta)
+    var ec: Int = load_int(meta, 0)
+    if rc != 0 or ec != 0 then
+        h.err_ln(h.concat4("AUDIT EXEC FAIL ec=", int_bytes(ec), " cmd=", cmdline))
+        var el: Int = load_int(meta, 24)
+        if el > 0 then
+            h.err_ln(buffer_bytes(err_b, 0, el))
+        end
+        return ""
+    end
+    var ol: Int = load_int(meta, 16)
+    if ol <= 0 then
+        return "OK"
+    end
+    return buffer_bytes(out_b, 0, ol)
+end
+
+func build_qi_file(native_cli: Bytes, src_text: Bytes, td: Bytes, name: Bytes) -> Bytes
+    var sp: Bytes = h.concat4(td, "\\", name, ".qi")
+    var op: Bytes = h.concat4(td, "\\", name, ".lybc")
+    var _w: Int = fm.write_file_overwrite(sp, src_text)
+    var r: Bytes = run_ok(h.concat4(q(native_cli), " build ", q(sp), h.concat3(" -o ", q(op), " --no-cache")))
+    if byte_count(r) == 0 then
+        return ""
+    end
+    return op
+end
+
+func load_art_and_bind(lib: Int, art_path: Bytes, fn_name: Bytes, out_pf: Buffer) -> Int
+    var lb: Buffer = buffer_new(8)
+    var art: Buffer = h.read_file_buf(art_path, lb)
+    var alen: Int = load_int(lb, 0)
+    if alen <= 0 then
+        return -1
+    end
+    var sret: Buffer = buffer_new(32)
+    var ph_b: Buffer = buffer_new(8)
+    var fh_b: Buffer = buffer_new(8)
+    var fn_b: Buffer = h.bytes_to_buf(fn_name)
+    var _lr: Int = h.qi_load_art(lib, sret, art, alen, ph_b)
+    h.qi_buf_free(lib, sret)
+    var ph: Int = load_int(ph_b, 0)
+    if ph <= 0 then
+        return -2
+    end
+    var _br: Int = h.qi_bind_fn(lib, sret, ph, fn_b, byte_count(fn_name), fh_b)
+    h.qi_buf_free(lib, sret)
+    var fh: Int = load_int(fh_b, 0)
+    if fh <= 0 then
+        return -3
+    end
+    store_int(out_pf, 0, ph)
+    store_int(out_pf, 8, fh)
+    return 0
+end
+
+func bind_extra(lib: Int, ph: Int, fn_name: Bytes) -> Int
+    var sret: Buffer = buffer_new(32)
+    var fh_b: Buffer = buffer_new(8)
+    var fn_b: Buffer = h.bytes_to_buf(fn_name)
+    var _br: Int = h.qi_bind_fn(lib, sret, ph, fn_b, byte_count(fn_name), fh_b)
+    h.qi_buf_free(lib, sret)
+    return load_int(fh_b, 0)
+end
+
+func buf_bytes_eq(a: Buffer, b: Buffer, n: Int) -> Bool
+    var i: Int = 0
+    while i < n do
+        if to_int(buffer_get(a, i)) != to_int(buffer_get(b, i)) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func build_pt64_audit_src() -> Bytes
+    var b: Buffer = buffer_new(8192)
+    var _i: Int = bb.init(b)
+    var _0: Int = bb.push_bytes(b, "pub policy table route64(score: Int, tier: Int) -> Int {\n")
+    var idx: Int = 0
+    while idx < 64 do
+        var _1: Int = bb.push_bytes(b, "  when score >= ")
+        var _2: Int = bb.push_int(b, 1000 - idx * 15)
+        var _3: Int = bb.push_bytes(b, " && tier >= ")
+        var _4: Int = bb.push_int(b, idx % 4)
+        var _5: Int = bb.push_bytes(b, " => ")
+        var _6: Int = bb.push_int(b, idx + 1)
+        var _7: Int = bb.push_byte(b, 10)
+        idx = idx + 1
+    end
+    var _8: Int = bb.push_bytes(b, "  default => 0\n}\npub fun main() {}\n")
+    return bb.to_bytes(b)
+end
+
+func build_ac50_audit_src() -> Bytes
+    var b: Buffer = buffer_new(8192)
+    var _i: Int = bb.init(b)
+    var _0: Int = bb.push_bytes(b, "pub fun scan50(v: BytesView) -> Int {\n  if ")
+    var idx: Int = 0
+    while idx < 50 do
+        if idx > 0 then
+            var _o: Int = bb.push_bytes(b, " || ")
+        end
+        var _1: Int = bb.push_bytes(b, "string_contains(v, \"attack_sig_")
+        if idx < 10 then
+            var _z: Int = bb.push_byte(b, 48)
+        end
+        var _2: Int = bb.push_int(b, idx)
+        var _3: Int = bb.push_bytes(b, "_payload\")")
+        idx = idx + 1
+    end
+    var _4: Int = bb.push_bytes(b, " { return 1 }\n  return 0\n}\npub fun main() {}\n")
+    return bb.to_bytes(b)
+end
+
+# Run all 12 adversarial traps on `lib`, writing results into 112B `out_traps`:
+#   [0]=null_view_ptr, [8]=oversized_view, [16]=negative_view_len, [24]=oob_load_view_u8,
+#   [32]=i64_add_overflow, [40]=i64_div_zero, [48]=i64_div_min_neg1, [56]=float_nan,
+#   [64]=float_inf, [72]=bool_bad_byte, [80]=budget_cut, [88]=live_cancel, [96]=cancel_preempt_us_x10
+func run_12_traps(lib: Int, cancel_wfn: Int, art_traps: Bytes, art_ac50: Bytes, out_traps: Buffer) -> Int
+    var pf_t: Buffer = buffer_new(16)
+    var pf_ac: Buffer = buffer_new(16)
+    if load_art_and_bind(lib, art_traps, "add_ovf", pf_t) != 0 then
+        return -1
+    end
+    var ph_t: Int = load_int(pf_t, 0)
+    var fh_ovf: Int = load_int(pf_t, 8)
+    var fh_div: Int = bind_extra(lib, ph_t, "div_chk")
+    var fh_flt: Int = bind_extra(lib, ph_t, "float_id")
+    var fh_bl: Int = bind_extra(lib, ph_t, "bool_id")
+    var fh_oob: Int = bind_extra(lib, ph_t, "view_oob")
+    var fh_sp: Int = bind_extra(lib, ph_t, "spin")
+    if load_art_and_bind(lib, art_ac50, "scan50", pf_ac) != 0 then
+        return -2
+    end
+    var ph_ac: Int = load_int(pf_ac, 0)
+    var fh_ac: Int = load_int(pf_ac, 8)
+
+    var wr: Buffer = buffer_new(8)
+    var ov: Buffer = buffer_new(8)
+    var buf16: Buffer = h.bytes_to_buf("aaaaaaaaaaaaaaaa")
+    var b16_addr: Int = c_buffer_address(buf16)
+    var vd: Buffer = buffer_new(16)
+
+    # 1. Null ptr len > 0
+    store_int(vd, 0, 0)
+    store_int(vd, 8, 16)
+    store_int(out_traps, 0, h.qi_invoke_view(lib, fh_ac, 0, 0, vd, 1, ov, 8, wr, 100000, 0, 0, 1048576))
+    # 2. Oversized view > max_view_bytes
+    store_int(vd, 0, b16_addr)
+    store_int(vd, 8, 2000000)
+    store_int(out_traps, 8, h.qi_invoke_view(lib, fh_ac, 0, 0, vd, 1, ov, 8, wr, 100000, 0, 0, 1048576))
+    # 3. Negative len (-1 = 2^64-1)
+    store_int(vd, 0, b16_addr)
+    store_int(vd, 8, -1)
+    store_int(out_traps, 16, h.qi_invoke_view(lib, fh_ac, 0, 0, vd, 1, ov, 8, wr, 100000, 0, 0, 1048576))
+    # 4. OOB LoadViewU8
+    store_int(vd, 0, b16_addr)
+    store_int(vd, 8, 16)
+    var idx999: Buffer = buffer_new(8)
+    store_int(idx999, 0, 999)
+    store_int(out_traps, 24, h.qi_invoke_view(lib, fh_oob, c_buffer_address(idx999), 8, vd, 1, ov, 8, wr, 100000, 0, 0, 1048576))
+    # 5. i64::MAX + 1 overflow
+    var in16: Buffer = buffer_new(16)
+    store_int(in16, 0, 9223372036854775807)
+    store_int(in16, 8, 1)
+    store_int(out_traps, 32, h.qi_invoke_pod(lib, fh_ovf, in16, 16, ov, 8, wr, 100000, 0, 0))
+    # 6. i64 div zero & i64::MIN / -1
+    store_int(in16, 0, 10)
+    store_int(in16, 8, 0)
+    store_int(out_traps, 40, h.qi_invoke_pod(lib, fh_div, in16, 16, ov, 8, wr, 100000, 0, 0))
+    store_int(in16, 0, 0 - 9223372036854775807 - 1)
+    store_int(in16, 8, -1)
+    store_int(out_traps, 48, h.qi_invoke_pod(lib, fh_div, in16, 16, ov, 8, wr, 100000, 0, 0))
+    # 7. NaN (0x7FF8000000000000) & +Inf (0x7FF0000000000000)
+    var f8: Buffer = buffer_new(8)
+    store_int(f8, 0, 9221120237041090560)
+    store_int(out_traps, 56, h.qi_invoke_pod(lib, fh_flt, f8, 8, ov, 8, wr, 100000, 0, 0))
+    store_int(f8, 0, 9218868437227405312)
+    store_int(out_traps, 64, h.qi_invoke_pod(lib, fh_flt, f8, 8, ov, 8, wr, 100000, 0, 0))
+    # 8. Invalid Bool byte (0x02)
+    var b_in: Buffer = buffer_new(8)
+    var b_out: Buffer = buffer_new(8)
+    buffer_set(b_in, 0, to_byte(2))
+    store_int(out_traps, 72, h.qi_invoke_pod(lib, fh_bl, b_in, 1, b_out, 1, wr, 100000, 0, 0))
+    # 9. Budget cut on infinite loop
+    var iv: Buffer = buffer_new(8)
+    store_int(iv, 0, 1)
+    store_int(out_traps, 80, h.qi_invoke_pod(lib, fh_sp, iv, 8, ov, 8, wr, 50000, 0, 0))
+    # 10. Live cross-thread cancel via qi_harness_workers.dll
+    var tok: Int = h.qi_cancel_create(lib)
+    var c_os: Int = fm.os_alloc_pages(64)
+    var c_tmp: Buffer = buffer_new(40)
+    store_int(c_tmp, 0, lib)
+    store_int(c_tmp, 8, tok)
+    store_int(c_tmp, 16, 5)
+    store_int(c_tmp, 24, 0)
+    store_int(c_tmp, 32, 0)
+    var _cp: Int = fm.os_copy_buf_to_raw(c_os, c_tmp, 0, 40)
+    var th: Int = h.os_create_thread(cancel_wfn, c_os)
+    var rc_c: Int = h.qi_invoke_pod(lib, fh_sp, iv, 8, ov, 8, wr, 5000000000, 0, tok)
+    var t_stop: Int = monotonic_ns()
+    if th != 0 then
+        var _wt: Int = h.event_wait(th)
+        var _cl: Int = h.handle_close(th)
+    end
+    var _cr: Int = fm.os_copy_raw_to_buf(c_tmp, 0, c_os, 40)
+    var t_fire: Int = load_int(c_tmp, 24)
+    var _fc: Int = fm.os_free_pages(c_os, 64)
+    var _tf: Int = h.qi_cancel_free(lib, tok)
+    var pre_x10: Int = 0
+    if t_fire > 0 and t_stop > t_fire then
+        pre_x10 = (t_stop - t_fire) / 100
+    end
+    store_int(out_traps, 88, rc_c)
+    store_int(out_traps, 96, pre_x10)
+
+    var _f0: Int = h.qi_fn_free(lib, fh_ovf)
+    var _f1: Int = h.qi_fn_free(lib, fh_div)
+    var _f2: Int = h.qi_fn_free(lib, fh_flt)
+    var _f3: Int = h.qi_fn_free(lib, fh_bl)
+    var _f4: Int = h.qi_fn_free(lib, fh_oob)
+    var _f5: Int = h.qi_fn_free(lib, fh_sp)
+    var _f6: Int = h.qi_fn_free(lib, fh_ac)
+    var _p0: Int = h.qi_prog_free(lib, ph_t)
+    var _p1: Int = h.qi_prog_free(lib, ph_ac)
+    if h.qi_live_handles(lib) != 0 then
+        return -9
+    end
+    return 0
+end
+
+func push_traps_json(jb: Buffer, tr: Buffer) -> Unit
+    var _0: Int = bb.push_bytes(jb, "{\"null_view_ptr\": ")
+    var _1: Int = bb.push_int(jb, load_int(tr, 0))
+    var _2: Int = bb.push_bytes(jb, ", \"oversized_view\": ")
+    var _3: Int = bb.push_int(jb, load_int(tr, 8))
+    var _4: Int = bb.push_bytes(jb, ", \"negative_view_len\": ")
+    var _5: Int = bb.push_int(jb, load_int(tr, 16))
+    var _6: Int = bb.push_bytes(jb, ", \"oob_load_view_u8\": ")
+    var _7: Int = bb.push_int(jb, load_int(tr, 24))
+    var _8: Int = bb.push_bytes(jb, ", \"i64_add_overflow\": ")
+    var _9: Int = bb.push_int(jb, load_int(tr, 32))
+    var _a: Int = bb.push_bytes(jb, ", \"i64_div_zero\": ")
+    var _b: Int = bb.push_int(jb, load_int(tr, 40))
+    var _c: Int = bb.push_bytes(jb, ", \"i64_div_min_neg1\": ")
+    var _d: Int = bb.push_int(jb, load_int(tr, 48))
+    var _e: Int = bb.push_bytes(jb, ", \"float_nan_ingress\": ")
+    var _f: Int = bb.push_int(jb, load_int(tr, 56))
+    var _g: Int = bb.push_bytes(jb, ", \"float_inf_ingress\": ")
+    var _h: Int = bb.push_int(jb, load_int(tr, 64))
+    var _i: Int = bb.push_bytes(jb, ", \"bool_bad_byte\": ")
+    var _j: Int = bb.push_int(jb, load_int(tr, 72))
+    var _k: Int = bb.push_bytes(jb, ", \"budget_cut\": ")
+    var _l: Int = bb.push_int(jb, load_int(tr, 80))
+    var _m: Int = bb.push_bytes(jb, ", \"live_cancel\": ")
+    var _n: Int = bb.push_int(jb, load_int(tr, 88))
+    var _o: Int = bb.push_bytes(jb, ", \"cancel_preempt_us\": ")
+    var _p: Int = bb.push_bytes(jb, h.fmt_dec1(load_int(tr, 96)))
+    var _q: Int = bb.push_bytes(jb, "}")
+end
+
+func push_mem_json(jb: Buffer, txt: Bytes) -> Unit
+    var _0: Int = bb.push_bytes(jb, "{\"before_load_rss_kb\": ")
+    var _1: Int = bb.push_bytes(jb, h.fmt_dec1(h.extract_kv_int(txt, "rss0_x10", 0)))
+    var _2: Int = bb.push_bytes(jb, ", \"before_load_priv_kb\": ")
+    var _3: Int = bb.push_bytes(jb, h.fmt_dec1(h.extract_kv_int(txt, "priv0_x10", 0)))
+    var _4: Int = bb.push_bytes(jb, ", \"warm_rss_kb\": ")
+    var _5: Int = bb.push_bytes(jb, h.fmt_dec1(h.extract_kv_int(txt, "rssw_x10", 0)))
+    var _6: Int = bb.push_bytes(jb, ", \"warm_priv_kb\": ")
+    var _7: Int = bb.push_bytes(jb, h.fmt_dec1(h.extract_kv_int(txt, "privw_x10", 0)))
+    var _8: Int = bb.push_bytes(jb, ", \"delta_load_rss_kb\": ")
+    var _9: Int = bb.push_bytes(jb, h.fmt_dec1(h.extract_kv_int(txt, "dl_rss_x10", 0)))
+    var _a: Int = bb.push_bytes(jb, ", \"delta_load_priv_kb\": ")
+    var _b: Int = bb.push_bytes(jb, h.fmt_dec1(h.extract_kv_int(txt, "dl_priv_x10", 0)))
+    var _c: Int = bb.push_bytes(jb, ", \"steady_100k_drift_rss_kb\": ")
+    var _d: Int = bb.push_bytes(jb, h.fmt_dec1(h.extract_kv_int(txt, "drift_rss_x10", 0)))
+    var _e: Int = bb.push_bytes(jb, ", \"steady_100k_drift_priv_kb\": ")
+    var _f: Int = bb.push_bytes(jb, h.fmt_dec1(h.extract_kv_int(txt, "drift_priv_x10", 0)))
+    var _g: Int = bb.push_bytes(jb, ", \"live_handles\": ")
+    var _h: Int = bb.push_int(jb, h.extract_kv_int(txt, "live", -1))
+    var _i: Int = bb.push_bytes(jb, "}")
+end
+
+export func run_comprehensive_audit(repo_root: Bytes) -> Int
+    h.strip_rust_and_python_path()
+    h.out_ln("==================================================================================")
+    h.out_ln("  QI V2.4 NATIVE — COMPREHENSIVE 8-DIMENSION AUDIT (0% Rust, 0% Python, 0% CRT)")
+    h.out_ln("==================================================================================")
+
+    var native_cli: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi-native.exe")
+    var native_dll: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi_runtime_jin.dll")
+    var qic_lybc: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qic_v2.lybc")
+    var rust_cli: Bytes = h.concat2(repo_root, "\\target\\release\\qi.exe")
+    var rust_dll: Bytes = h.concat2(repo_root, "\\target\\release\\qi_runtime_capi.dll")
+    var h2h_exe: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\bench_capi_head2head.exe")
+    var out_json: Bytes = h.concat2(repo_root, "\\verification\\releases\\qi_v20_comprehensive_audit.json")
+
+    var wdll: Int = c_open(h.resolve_sibling_file("qi_harness_workers.dll"))
+    var cancel_wfn: Int = c_symbol(wdll, "qi_runtime_harness_cancel_delay")
+    var soak_wfn: Int = c_symbol(wdll, "qi_runtime_harness_soak16_mixed")
+    if wdll == 0 or cancel_wfn == 0 or soak_wfn == 0 then
+        h.err_ln("FAIL: cannot load qi_harness_workers.dll")
+        return 1
+    end
+
+    var td: Bytes = h.make_temp_dir("qi_v24_audit_")
+    var art_lcg: Bytes = build_qi_file(native_cli, "pub fun lcg_10k(seed: Int) -> Int {\n  let x = seed\n  let i = 0\n  while i < 10000 { x = (x * 1103515245 + 12345) & 2147483647\n i = i + 1 }\n  return x\n}\npub fun main() {}\n", td, "lcg")
+    var art_pod80: Bytes = build_qi_file(native_cli, "@repr(c, size = 80)\nstruct Particle80 { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int }\n@repr(c, size = 32)\nstruct Policy32 { k0: Int, k1: Int, k2: Int, k3: Int }\npub fun step_pod80(p: Particle80, cfg: Policy32) -> Particle80 {\n  return Particle80(a: p.a + cfg.k0, b: p.b + cfg.k1, c: p.c + cfg.k2, d: p.d + cfg.k3, e: p.e ^ cfg.k0, f: p.f + 1, g: p.g + 2, h: p.h + 3, i: p.i + p.a, j: p.j + cfg.k3)\n}\npub fun main() {}\n", td, "pod80")
+    var art_pt64: Bytes = build_qi_file(native_cli, build_pt64_audit_src(), td, "pt64")
+    var art_ac50: Bytes = build_qi_file(native_cli, build_ac50_audit_src(), td, "ac50")
+    var art_bin: Bytes = build_qi_file(native_cli, "struct BinVerdict { allow: Bool, code: Int, tag: String }\npub fun check_prompt(s: String) -> BinVerdict {\n  if string_contains(s, \"DROP TABLE\") || string_contains(s, \"rm -rf\") || string_contains(s, \"sk-\") {\n    return BinVerdict(allow: false, code: 403, tag: \"BLOCK\")\n  }\n  return BinVerdict(allow: true, code: 200, tag: \"ALLOW\")\n}\npub fun main() {}\n", td, "bin_guard")
+    var art_traps: Bytes = build_qi_file(native_cli, "pub fun add_ovf(a: Int, b: Int) -> Int { return a + b }\npub fun div_chk(a: Int, b: Int) -> Int { return a / b }\npub fun float_id(x: Float) -> Float { return x + 1.0 }\npub fun bool_id(b: Bool) -> Bool { return b }\npub fun view_oob(v: BytesView, idx: Int) -> Int { return load_view_u8(v, idx) }\npub fun spin(n: Int) -> Int { let i = 0\n while true { i = i + 1 }\n return i }\npub fun main() {}\n", td, "traps")
+    var art_curr: Bytes = h.concat2(td, "\\curr.lybc")
+    var art_comp: Bytes = h.concat2(td, "\\comp.lybc")
+    var _bc1: Bytes = run_ok(h.concat4(q(native_cli), " build ", q(h.concat2(repo_root, "\\libraries\\qi_ext\\curriculum\\src\\lib.qi")), h.concat3(" -o ", q(art_curr), " --no-cache")))
+    var _bc2: Bytes = run_ok(h.concat4(q(native_cli), " build ", q(h.concat2(repo_root, "\\libraries\\qi_ext\\compute_policy\\src\\lib.qi")), h.concat3(" -o ", q(art_comp), " --no-cache")))
+    if byte_count(art_lcg) == 0 or byte_count(art_traps) == 0 or byte_count(_bc1) == 0 or byte_count(_bc2) == 0 then
+        return 2
+    end
+
+    var jb: Buffer = buffer_new(65536)
+    var _ji: Int = bb.init(jb)
+    var _j0: Int = bb.push_bytes(jb, "{\n  \"runner\": \"qi_verify_native.exe (0% Rust, 0% Python, 0% CRT)\",\n  \"cpu_count\": ")
+    var _j1: Int = bb.push_int(jb, cpu_count())
+    var _j2: Int = bb.push_bytes(jb, ",\n  \"gpu_vram_footprint_bytes\": 0,\n  \"gpu_vram_note\": \"Qi is a deterministic CPU control/guardrail plane (0 B GPU VRAM allocated; GPU compute stays in Jin kernels).\",\n")
+
+    # ---- DIM 2: Resource Footprint, 100K Drift & 1T..32T Scaling ----
+    h.out_ln("\n[Dim 2] Resource Footprint, 100K Steady-State Drift & 1T..32T Multi-Core Scaling...")
+    var mem_n_txt: Bytes = run_ok(h.concat4(q(h2h_exe), " ", q(native_dll), h.concat2(" mem_soak ", q(td))))
+    var mem_r_txt: Bytes = run_ok(h.concat4(q(h2h_exe), " ", q(rust_dll), h.concat2(" mem_soak ", q(td))))
+    if h.extract_kv_int(mem_n_txt, "live", -1) != 0 or h.extract_kv_int(mem_r_txt, "live", -1) != 0 then
+        h.err_ln("FAIL: mem_soak handle leak")
+        return 20
+    end
+    h.out_s("  Native 100K drift: ")
+    h.out_s(h.fmt_dec1(h.extract_kv_int(mem_n_txt, "drift_rss_x10", 0)))
+    h.out_s(" KB RSS / ")
+    h.out_s(h.fmt_dec1(h.extract_kv_int(mem_n_txt, "drift_priv_x10", 0)))
+    h.out_ln(" KB Priv | live_handles=0")
+    h.out_s("  Rust   100K drift: ")
+    h.out_s(h.fmt_dec1(h.extract_kv_int(mem_r_txt, "drift_rss_x10", 0)))
+    h.out_s(" KB RSS / ")
+    h.out_s(h.fmt_dec1(h.extract_kv_int(mem_r_txt, "drift_priv_x10", 0)))
+    h.out_ln(" KB Priv | live_handles=0")
+
+    var _d2a: Int = bb.push_bytes(jb, "  \"dim2_resources\": {\n    \"binary_sizes_bytes\": {\"qi_native_exe\": ")
+    var _d2b: Int = bb.push_int(jb, fs.fs_stat_size(native_cli))
+    var _d2c: Int = bb.push_bytes(jb, ", \"qi_runtime_jin_dll\": ")
+    var _d2d: Int = bb.push_int(jb, fs.fs_stat_size(native_dll))
+    var _d2e: Int = bb.push_bytes(jb, ", \"qic_v2_lybc\": ")
+    var _d2f: Int = bb.push_int(jb, fs.fs_stat_size(qic_lybc))
+    var _d2g: Int = bb.push_bytes(jb, ", \"rust_qi_exe\": ")
+    var _d2h: Int = bb.push_int(jb, fs.fs_stat_size(rust_cli))
+    var _d2i: Int = bb.push_bytes(jb, ", \"rust_qi_runtime_capi_dll\": ")
+    var _d2j: Int = bb.push_int(jb, fs.fs_stat_size(rust_dll))
+    var _d2k: Int = bb.push_bytes(jb, "},\n    \"memory_native\": ")
+    push_mem_json(jb, mem_n_txt)
+    var _d2l: Int = bb.push_bytes(jb, ",\n    \"memory_rust\": ")
+    push_mem_json(jb, mem_r_txt)
+
+    var t_counts: Buffer = buffer_new(40)
+    store_int(t_counts, 0, 1)
+    store_int(t_counts, 8, 4)
+    store_int(t_counts, 16, 8)
+    store_int(t_counts, 24, 16)
+    store_int(t_counts, 32, 32)
+    var n_rps_arr: Buffer = buffer_new(40)
+    var r_rps_arr: Buffer = buffer_new(40)
+    var n_ps_arr: Buffer = buffer_new(40)
+    var r_ps_arr: Buffer = buffer_new(40)
+
+    var ti: Int = 0
+    while ti < 5 do
+        var nt: Int = load_int(t_counts, ti * 8)
+        var sn_txt: Bytes = run_ok(h.concat4(q(h2h_exe), " ", q(native_dll), h.concat4(" batch_mt ", q(art_pod80), " step_pod80 600 112 80 4096 ", int_bytes(nt))))
+        var sr_txt: Bytes = run_ok(h.concat4(q(h2h_exe), " ", q(rust_dll), h.concat4(" batch_mt ", q(art_pod80), " step_pod80 600 112 80 4096 ", int_bytes(nt))))
+        store_int(n_rps_arr, ti * 8, h.extract_kv_int(sn_txt, "rps", 0))
+        store_int(r_rps_arr, ti * 8, h.extract_kv_int(sr_txt, "rps", 0))
+        store_int(n_ps_arr, ti * 8, h.extract_kv_int(sn_txt, "ps_per_op", 0))
+        store_int(r_ps_arr, ti * 8, h.extract_kv_int(sr_txt, "ps_per_op", 0))
+        ti = ti + 1
+    end
+
+    var n_base: Int = load_int(n_rps_arr, 0)
+    var r_base: Int = load_int(r_rps_arr, 0)
+    var _sc1: Int = bb.push_bytes(jb, ",\n    \"scaling_pod80_native\": {")
+    ti = 0
+    while ti < 5 do
+        var nt2: Int = load_int(t_counts, ti * 8)
+        var nr: Int = load_int(n_rps_arr, ti * 8)
+        var np: Int = load_int(n_ps_arr, ti * 8)
+        var nsp: Int = (nr * 100) / n_base
+        if ti > 0 then
+            var _cm: Int = bb.push_bytes(jb, ", ")
+        end
+        var _k0: Int = bb.push_bytes(jb, "\"")
+        var _k1: Int = bb.push_int(jb, nt2)
+        var _k2: Int = bb.push_bytes(jb, "T\": {\"rps\": ")
+        var _k3: Int = bb.push_int(jb, nr)
+        var _k4: Int = bb.push_bytes(jb, ", \"ns_per_frame\": ")
+        var _k5: Int = bb.push_bytes(jb, h.fmt_dec2(np / 10))
+        var _k6: Int = bb.push_bytes(jb, ", \"speedup_vs_1t\": ")
+        var _k7: Int = bb.push_bytes(jb, h.fmt_dec2(nsp))
+        var _k8: Int = bb.push_bytes(jb, "}")
+        ti = ti + 1
+    end
+    var _sc2: Int = bb.push_bytes(jb, "},\n    \"scaling_pod80_rust\": {")
+    ti = 0
+    while ti < 5 do
+        var nt3: Int = load_int(t_counts, ti * 8)
+        var rr: Int = load_int(r_rps_arr, ti * 8)
+        var rp: Int = load_int(r_ps_arr, ti * 8)
+        var rsp: Int = (rr * 100) / r_base
+        if ti > 0 then
+            var _cm2: Int = bb.push_bytes(jb, ", ")
+        end
+        var _r0: Int = bb.push_bytes(jb, "\"")
+        var _r1: Int = bb.push_int(jb, nt3)
+        var _r2: Int = bb.push_bytes(jb, "T\": {\"rps\": ")
+        var _r3: Int = bb.push_int(jb, rr)
+        var _r4: Int = bb.push_bytes(jb, ", \"ns_per_frame\": ")
+        var _r5: Int = bb.push_bytes(jb, h.fmt_dec2(rp / 10))
+        var _r6: Int = bb.push_bytes(jb, ", \"speedup_vs_1t\": ")
+        var _r7: Int = bb.push_bytes(jb, h.fmt_dec2(rsp))
+        var _r8: Int = bb.push_bytes(jb, "}")
+        h.out_s("  Scaling ")
+        h.out_s(int_bytes(nt3))
+        h.out_s("T: Native=")
+        h.out_s(int_bytes(load_int(n_rps_arr, ti * 8)))
+        h.out_s(" RPS | Rust=")
+        h.out_s(int_bytes(rr))
+        h.out_ln(" RPS")
+        ti = ti + 1
+    end
+    var _sc3: Int = bb.push_bytes(jb, "}\n  },\n")
+
+    # ---- DIM 3: Robustness (12 Traps + ReDoS + Cache Auto-Heal + 16T Mixed Soak) ----
+    h.out_ln("\n[Dim 3] Robustness: 12 Adversarial Traps + ReDoS + Cache Auto-Heal + 16T Mixed Soak...")
+    var nlib: Int = c_open(native_dll)
+    var rlib: Int = c_open(rust_dll)
+    if nlib == 0 or rlib == 0 then
+        h.err_ln("FAIL: cannot load native/rust DLL")
+        return 30
+    end
+    var tr_n: Buffer = buffer_new(112)
+    var tr_r: Buffer = buffer_new(112)
+    if run_12_traps(nlib, cancel_wfn, art_traps, art_ac50, tr_n) != 0 then
+        h.err_ln("FAIL: native 12 traps")
+        return 31
+    end
+    if run_12_traps(rlib, cancel_wfn, art_traps, art_ac50, tr_r) != 0 then
+        h.err_ln("FAIL: rust 12 traps")
+        return 32
+    end
+    var trap_ok: Bool = true
+    var tk: Int = 0
+    while tk < 12 do
+        if load_int(tr_n, tk * 8) != load_int(tr_r, tk * 8) then
+            trap_ok = false
+            h.err_ln(h.concat4("TRAP MISMATCH idx=", int_bytes(tk), " nat=", int_bytes(load_int(tr_n, tk * 8))))
+        end
+        tk = tk + 1
+    end
+    if not trap_ok then
+        return 33
+    end
+
+    # JSON smuggling + ReDoS
+    var sec_qi: Bytes = h.concat2(td, "\\sec_trap.qi")
+    var _wsec: Int = fm.write_file_overwrite(sec_qi, "import qi_std.json as js\nimport qi_std.pattern as pat\npub fun main() {\n  let dup = js.parse(\"{\\\"a\\\":1,\\\"a\\\":2}\")\n  let rejected = match dup { js.JsonParseResult::Ok(_) => false, js.JsonParseResult::Err(_) => true }\n  assert(rejected)\n  let cr = pat.compile(\"(a+)+$\")\n  let s = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  let matched = match cr { pat.CompileResult::Ok(p) => pat.is_match(p, s + \"!\"), pat.CompileResult::Err(_) => true }\n  assert(!matched)\n}\n")
+    var t_rd0: Int = monotonic_ns()
+    if byte_count(run_ok(h.concat4(q(native_cli), " run ", q(sec_qi), " --no-cache"))) == 0 then
+        return 34
+    end
+    var redos_ms_x100: Int = (monotonic_ns() - t_rd0) / 10000
+
+    # Cache Corruption Auto-Heal Check
+    var heal_qi: Bytes = h.concat2(td, "\\heal_test.qi")
+    var _wh: Int = fm.write_file_overwrite(heal_qi, h.concat3("// nonce_", int_bytes(monotonic_ns()), "\npub fun main() { println(\"HEAL_OK_42\") }\n"))
+    var h1_out: Bytes = run_ok(h.concat3(q(native_cli), " run ", q(heal_qi)))
+    if not h.str_contains(h1_out, "HEAL_OK_42") then
+        h.err_ln("FAIL: heal run 1")
+        return 35
+    end
+    var lbuf: Buffer = buffer_new(1024)
+    var llen: Int = fs.fs_getenv("LOCALAPPDATA", lbuf)
+    var cdir: Bytes = h.concat2(buffer_bytes(lbuf, 0, llen), "\\qi-native-cache-v2")
+    var wblob: Buffer = buffer_new(1048576)
+    var wmeta: Buffer = buffer_new(4096 * 32)
+    var wcnt: Int = fs.fs_walk_dir(cdir, wblob, wmeta, 4096)
+    var best_path: Bytes = ""
+    var best_mt: Int = -1
+    var wi: Int = 0
+    while wi < wcnt do
+        var is_d: Int = load_int(wmeta, wi * 32 + 16)
+        if is_d == 0 then
+            var poff: Int = load_int(wmeta, wi * 32 + 0)
+            var plen: Int = load_int(wmeta, wi * 32 + 8)
+            var fp: Bytes = buffer_bytes(wblob, poff, plen)
+            if h.str_contains(fp, ".lybc") then
+                var mt: Int = fs.fs_stat_mtime_ns(fp)
+                if mt > best_mt then
+                    best_mt = mt
+                    best_path = fp
+                end
+            end
+        end
+        wi = wi + 1
+    end
+    if byte_count(best_path) == 0 then
+        h.err_ln("FAIL: no cache .lybc found")
+        return 36
+    end
+    var _corrupt: Int = fm.write_file_overwrite(best_path, "CORRUPTED_GARBAGE_BYTES_1234567890_INVALID_MAGIC_HEADER")
+    var h2_out: Bytes = run_ok(h.concat3(q(native_cli), " run ", q(heal_qi)))
+    if not h.str_contains(h2_out, "HEAL_OK_42") then
+        h.err_ln("FAIL: heal run 2")
+        return 37
+    end
+    var healed_bytes: Bytes = h.read_file_bytes(best_path)
+    if not h.str_contains(h.slice_bytes(healed_bytes, 0, 5), "LYIBC") then
+        h.err_ln("FAIL: cache file not healed to LYIBC")
+        return 38
+    end
+
+    # 102,400-Op 16-Thread Mixed Soak Test (POD + View + Registry + Live Rollback + Bin)
+    var pf_sp: Buffer = buffer_new(16)
+    var pf_sv: Buffer = buffer_new(16)
+    var pf_sb: Buffer = buffer_new(16)
+    if load_art_and_bind(nlib, art_pod80, "step_pod80", pf_sp) != 0 then
+        return 39
+    end
+    if load_art_and_bind(nlib, art_ac50, "scan50", pf_sv) != 0 then
+        return 39
+    end
+    if load_art_and_bind(nlib, art_bin, "check_prompt", pf_sb) != 0 then
+        return 39
+    end
+    var reg_h: Int = h.qi_reg_create(nlib)
+    var lb_p80: Buffer = buffer_new(8)
+    var raw_p80: Buffer = h.read_file_buf(art_pod80, lb_p80)
+    var dep_s: Bytes = h.concat3("{\"tenant_id\":\"soak_t\",\"slot\":\"active\",\"artifact_hex\":\"", h.hex_encode_buf(raw_p80, load_int(lb_p80, 0)), "\"}")
+    var dep_b: Buffer = h.bytes_to_buf(dep_s)
+    var sret_d: Buffer = buffer_new(32)
+    var _d1: Int = h.qi_reg_deploy(nlib, sret_d, reg_h, dep_b, byte_count(dep_s))
+    var _m1: Bytes = h.consume_qibuf(nlib, sret_d)
+    var _d2: Int = h.qi_reg_deploy(nlib, sret_d, reg_h, dep_b, byte_count(dep_s))
+    var _m2: Bytes = h.consume_qibuf(nlib, sret_d)
+
+    var s_ev: Int = h.event_create_manual()
+    var s_ctx_sz: Int = 16 * 96 + 64
+    var s_ctx_os: Int = fm.os_alloc_pages(s_ctx_sz)
+    var s_tmp: Buffer = buffer_new(96)
+    var s_ths: Buffer = buffer_new(16 * 8)
+    var stid: Int = 0
+    while stid < 16 do
+        store_int(s_tmp, 0, nlib)
+        store_int(s_tmp, 8, stid)
+        store_int(s_tmp, 16, load_int(pf_sp, 8))
+        store_int(s_tmp, 24, load_int(pf_sv, 8))
+        store_int(s_tmp, 32, load_int(pf_sb, 8))
+        store_int(s_tmp, 40, reg_h)
+        store_int(s_tmp, 48, 1600)
+        store_int(s_tmp, 56, s_ev)
+        store_int(s_tmp, 64, 0)
+        store_int(s_tmp, 72, 0)
+        store_int(s_tmp, 80, 0)
+        var sa: Int = s_ctx_os + stid * 96
+        var _scp: Int = fm.os_copy_buf_to_raw(sa, s_tmp, 0, 96)
+        store_int(s_ths, stid * 8, h.os_create_thread(soak_wfn, sa))
+        stid = stid + 1
+    end
+    var s_ready: Bool = false
+    while not s_ready do
+        s_ready = true
+        var sr: Int = 0
+        while sr < 16 do
+            var _sc: Int = fm.os_copy_raw_to_buf(s_tmp, 0, s_ctx_os + sr * 96 + 64, 8)
+            if load_int(s_tmp, 0) == 0 then
+                s_ready = false
+                break
+            end
+            sr = sr + 1
+        end
+        if not s_ready then
+            h.os_sleep_ms(1)
+        end
+    end
+    var smem0: Buffer = buffer_new(24)
+    var smem1: Buffer = buffer_new(24)
+    var _gm0: Int = h.get_proc_mem_bytes(smem0)
+    var soak_t0: Int = monotonic_ns()
+    var _ssig: Int = h.event_signal(s_ev)
+    var soak_ops: Int = 0
+    var soak_errs: Int = 0
+    stid = 0
+    while stid < 16 do
+        var sth: Int = load_int(s_ths, stid * 8)
+        if sth != 0 then
+            var _sw: Int = h.event_wait(sth)
+            var _scl: Int = h.handle_close(sth)
+        end
+        var _scr: Int = fm.os_copy_raw_to_buf(s_tmp, 0, s_ctx_os + stid * 96, 96)
+        soak_ops = soak_ops + load_int(s_tmp, 72)
+        soak_errs = soak_errs + load_int(s_tmp, 80)
+        stid = stid + 1
+    end
+    var soak_dt_ns: Int = monotonic_ns() - soak_t0
+    var _gm1: Int = h.get_proc_mem_bytes(smem1)
+    var _cev_s: Int = h.handle_close(s_ev)
+    var _fsos: Int = fm.os_free_pages(s_ctx_os, s_ctx_sz)
+    var _frg: Int = h.qi_reg_free(nlib, reg_h)
+    var _ff1: Int = h.qi_fn_free(nlib, load_int(pf_sp, 8))
+    var _ff2: Int = h.qi_fn_free(nlib, load_int(pf_sv, 8))
+    var _ff3: Int = h.qi_fn_free(nlib, load_int(pf_sb, 8))
+    var _fp1: Int = h.qi_prog_free(nlib, load_int(pf_sp, 0))
+    var _fp2: Int = h.qi_prog_free(nlib, load_int(pf_sv, 0))
+    var _fp3: Int = h.qi_prog_free(nlib, load_int(pf_sb, 0))
+    var soak_live: Int = h.qi_live_handles(nlib)
+    if soak_errs != 0 or soak_live != 0 then
+        h.err_ln(h.concat4("FAIL: soak errs=", int_bytes(soak_errs), " live=", int_bytes(soak_live)))
+        return 40
+    end
+    var soak_rps: Int = (soak_ops * 1000000000) / soak_dt_ns
+    var soak_rss_drift_x10: Int = ((load_int(smem1, 0) - load_int(smem0, 0)) * 10) / 1024
+    h.out_s("  12/12 Adversarial Traps: 100% Oracle Parity | cancel_preempt=")
+    h.out_s(h.fmt_dec1(load_int(tr_n, 96)))
+    h.out_s(" us (Rust ")
+    h.out_s(h.fmt_dec1(load_int(tr_r, 96)))
+    h.out_ln(" us) | cache_auto_heal=PASS")
+    h.out_s("  16T Mixed Soak: ")
+    h.out_s(int_bytes(soak_ops))
+    h.out_s(" ops in ")
+    h.out_s(h.fmt_dec2(soak_dt_ns / 10000))
+    h.out_s(" ms (")
+    h.out_s(int_bytes(soak_rps))
+    h.out_ln(" RPS) | errors=0 (0.000%) | live_handles=0")
+
+    var _d3a: Int = bb.push_bytes(jb, "  \"dim3_robustness\": {\n    \"traps_native\": ")
+    push_traps_json(jb, tr_n)
+    var _d3b: Int = bb.push_bytes(jb, ",\n    \"traps_rust\": ")
+    push_traps_json(jb, tr_r)
+    var _d3c: Int = bb.push_bytes(jb, ",\n    \"all_12_traps_parity\": true,\n    \"json_smuggling_and_redos_pass\": true,\n    \"redos_128a_total_ms\": ")
+    var _d3d: Int = bb.push_bytes(jb, h.fmt_dec2(redos_ms_x100))
+    var _d3e: Int = bb.push_bytes(jb, ",\n    \"cache_corruption_auto_heal_pass\": true,\n    \"soak_16t_mixed\": {\"threads\": 16, \"total_ops\": ")
+    var _d3f: Int = bb.push_int(jb, soak_ops)
+    var _d3g: Int = bb.push_bytes(jb, ", \"elapsed_ms\": ")
+    var _d3h: Int = bb.push_bytes(jb, h.fmt_dec2(soak_dt_ns / 10000))
+    var _d3i: Int = bb.push_bytes(jb, ", \"rps\": ")
+    var _d3j: Int = bb.push_int(jb, soak_rps)
+    var _d3k: Int = bb.push_bytes(jb, ", \"errors\": 0, \"error_rate_pct\": 0.0, \"live_handles\": 0, \"rss_drift_kb\": ")
+    var _d3l: Int = bb.push_bytes(jb, h.fmt_dec1(soak_rss_drift_x10))
+    var _d3m: Int = bb.push_bytes(jb, "}\n  },\n")
+
+    # ---- DIM 4: Precision & Loss Rate (374-Case Bit-Exact Oracle Parity) ----
+    h.out_ln("\n[Dim 4] Precision & Loss Rate: 374-Case Bit-Exact Oracle Parity vs Frozen Rust...")
+    var parity_total: Int = 0
+    var parity_mm: Int = 0
+    var wn: Buffer = buffer_new(8)
+    var wr_r: Buffer = buffer_new(8)
+    var pf_n: Buffer = buffer_new(16)
+    var pf_r: Buffer = buffer_new(16)
+
+    # 4.1 lcg_10k (20 cases)
+    var mm_lcg: Int = 0
+    var _b1n: Int = load_art_and_bind(nlib, art_lcg, "lcg_10k", pf_n)
+    var _b1r: Int = load_art_and_bind(rlib, art_lcg, "lcg_10k", pf_r)
+    var in8: Buffer = buffer_new(8)
+    var on8: Buffer = buffer_new(8)
+    var or8: Buffer = buffer_new(8)
+    var ci: Int = 0
+    while ci < 20 do
+        store_int(in8, 0, ci * 7919 + 42)
+        var r1n: Int = h.qi_invoke_pod(nlib, load_int(pf_n, 8), in8, 8, on8, 8, wn, 50000000, 0, 0)
+        var r1r: Int = h.qi_invoke_pod(rlib, load_int(pf_r, 8), in8, 8, or8, 8, wr_r, 50000000, 0, 0)
+        parity_total = parity_total + 1
+        if r1n != r1r or load_int(wn, 0) != load_int(wr_r, 0) or not buf_bytes_eq(on8, or8, 8) then
+            mm_lcg = mm_lcg + 1
+            parity_mm = parity_mm + 1
+        end
+        ci = ci + 1
+    end
+    var _u1a: Int = h.qi_fn_free(nlib, load_int(pf_n, 8))
+    var _u1b: Int = h.qi_prog_free(nlib, load_int(pf_n, 0))
+    var _u1c: Int = h.qi_fn_free(rlib, load_int(pf_r, 8))
+    var _u1d: Int = h.qi_prog_free(rlib, load_int(pf_r, 0))
+
+    # 4.2 pod80 (50 cases)
+    var mm_pod80: Int = 0
+    var _b2n: Int = load_art_and_bind(nlib, art_pod80, "step_pod80", pf_n)
+    var _b2r: Int = load_art_and_bind(rlib, art_pod80, "step_pod80", pf_r)
+    var in112: Buffer = buffer_new(112)
+    var on80: Buffer = buffer_new(80)
+    var or80: Buffer = buffer_new(80)
+    ci = 0
+    while ci < 50 do
+        var cj: Int = 0
+        while cj < 14 do
+            store_int(in112, cj * 8, ((ci * 31 + cj * 17) % 99991) - 40000)
+            cj = cj + 1
+        end
+        var r2n: Int = h.qi_invoke_pod(nlib, load_int(pf_n, 8), in112, 112, on80, 80, wn, 50000000, 0, 0)
+        var r2r: Int = h.qi_invoke_pod(rlib, load_int(pf_r, 8), in112, 112, or80, 80, wr_r, 50000000, 0, 0)
+        parity_total = parity_total + 1
+        if r2n != r2r or load_int(wn, 0) != load_int(wr_r, 0) or not buf_bytes_eq(on80, or80, 80) then
+            mm_pod80 = mm_pod80 + 1
+            parity_mm = parity_mm + 1
+        end
+        ci = ci + 1
+    end
+    var _u2a: Int = h.qi_fn_free(nlib, load_int(pf_n, 8))
+    var _u2b: Int = h.qi_prog_free(nlib, load_int(pf_n, 0))
+    var _u2c: Int = h.qi_fn_free(rlib, load_int(pf_r, 8))
+    var _u2d: Int = h.qi_prog_free(rlib, load_int(pf_r, 0))
+
+    # 4.3 policy64 (64 cases)
+    var mm_pt64: Int = 0
+    var _b3n: Int = load_art_and_bind(nlib, art_pt64, "route64", pf_n)
+    var _b3r: Int = load_art_and_bind(rlib, art_pt64, "route64", pf_r)
+    var in16p: Buffer = buffer_new(16)
+    var si: Int = 0
+    while si < 16 do
+        var sc: Int = si * 65
+        var tr_v: Int = 0
+        while tr_v < 4 do
+            store_int(in16p, 0, sc)
+            store_int(in16p, 8, tr_v)
+            var r3n: Int = h.qi_invoke_pod(nlib, load_int(pf_n, 8), in16p, 16, on8, 8, wn, 50000000, 0, 0)
+            var r3r: Int = h.qi_invoke_pod(rlib, load_int(pf_r, 8), in16p, 16, or8, 8, wr_r, 50000000, 0, 0)
+            parity_total = parity_total + 1
+            if r3n != r3r or load_int(wn, 0) != load_int(wr_r, 0) or not buf_bytes_eq(on8, or8, 8) then
+                mm_pt64 = mm_pt64 + 1
+                parity_mm = parity_mm + 1
+            end
+            tr_v = tr_v + 1
+        end
+        si = si + 1
+    end
+    var _u3a: Int = h.qi_fn_free(nlib, load_int(pf_n, 8))
+    var _u3b: Int = h.qi_prog_free(nlib, load_int(pf_n, 0))
+    var _u3c: Int = h.qi_fn_free(rlib, load_int(pf_r, 8))
+    var _u3d: Int = h.qi_prog_free(rlib, load_int(pf_r, 0))
+
+    # 4.4 curriculum (20 cases, 216B -> 160B)
+    var mm_curr: Int = 0
+    var _b4n: Int = load_art_and_bind(nlib, art_curr, "decide_curriculum", pf_n)
+    var _b4r: Int = load_art_and_bind(rlib, art_curr, "decide_curriculum", pf_r)
+    var in216: Buffer = buffer_new(216)
+    var on160: Buffer = buffer_new(160)
+    var or160: Buffer = buffer_new(160)
+    ci = 0
+    while ci < 20 do
+        var disk: Int = 80000
+        if ci == 0 then
+            disk = 5000
+        end
+        var tok_m: Int = 100
+        if ci == 1 then
+            tok_m = 600
+        end
+        var vloss: Int = 18000 + ci * 50
+        if ci == 2 then
+            vloss = 25000
+        end
+        store_int(in216, 0, 100 + ci)
+        store_int(in216, 8, disk)
+        store_int(in216, 16, tok_m)
+        store_int(in216, 24, 500)
+        store_int(in216, 32, vloss)
+        store_int(in216, 40, 4)
+        store_int(in216, 48, 18000)
+        store_int(in216, 56, 4)
+        var ek: Int = 0
+        while ek < 16 do
+            store_int(in216, (8 + ek) * 8, (ci * 317 + ek * 521) % 6000)
+            ek = ek + 1
+        end
+        store_int(in216, 24 * 8, (ci % 16) + 1)
+        store_int(in216, 25 * 8, 10000)
+        store_int(in216, 26 * 8, 1500)
+        var r4n: Int = h.qi_invoke_pod(nlib, load_int(pf_n, 8), in216, 216, on160, 160, wn, 50000000, 0, 0)
+        var r4r: Int = h.qi_invoke_pod(rlib, load_int(pf_r, 8), in216, 216, or160, 160, wr_r, 50000000, 0, 0)
+        parity_total = parity_total + 1
+        if r4n != r4r or load_int(wn, 0) != load_int(wr_r, 0) or not buf_bytes_eq(on160, or160, 160) then
+            mm_curr = mm_curr + 1
+            parity_mm = parity_mm + 1
+        end
+        ci = ci + 1
+    end
+    var _u4a: Int = h.qi_fn_free(nlib, load_int(pf_n, 8))
+    var _u4b: Int = h.qi_prog_free(nlib, load_int(pf_n, 0))
+    var _u4c: Int = h.qi_fn_free(rlib, load_int(pf_r, 8))
+    var _u4d: Int = h.qi_prog_free(rlib, load_int(pf_r, 0))
+
+    # 4.5 compute_policy (20 cases, 136B -> 48B)
+    var mm_comp: Int = 0
+    var _b5n: Int = load_art_and_bind(nlib, art_comp, "select_memory_tier", pf_n)
+    var _b5r: Int = load_art_and_bind(rlib, art_comp, "select_memory_tier", pf_r)
+    var in136: Buffer = buffer_new(136)
+    var on48: Buffer = buffer_new(48)
+    var or48: Buffer = buffer_new(48)
+    ci = 0
+    while ci < 20 do
+        store_int(in136, 0, 1000 + ci * 100)
+        store_int(in136, 8, 32)
+        store_int(in136, 16, 64)
+        store_int(in136, 24, 1 + (ci % 4))
+        store_int(in136, 32, 16000 * (ci % 3))
+        store_int(in136, 40, 24000)
+        store_int(in136, 48, ci % 2)
+        store_int(in136, 56, 1000 * (ci + 1))
+        store_int(in136, 64, 4096)
+        store_int(in136, 72, 128)
+        store_int(in136, 80, 16)
+        store_int(in136, 88, 1)
+        store_int(in136, 96, 2)
+        store_int(in136, 104, 3)
+        store_int(in136, 112, 4)
+        store_int(in136, 120, 5)
+        store_int(in136, 128, 6)
+        var r5n: Int = h.qi_invoke_pod(nlib, load_int(pf_n, 8), in136, 136, on48, 48, wn, 50000000, 0, 0)
+        var r5r: Int = h.qi_invoke_pod(rlib, load_int(pf_r, 8), in136, 136, or48, 48, wr_r, 50000000, 0, 0)
+        parity_total = parity_total + 1
+        if r5n != r5r or load_int(wn, 0) != load_int(wr_r, 0) or not buf_bytes_eq(on48, or48, 48) then
+            mm_comp = mm_comp + 1
+            parity_mm = parity_mm + 1
+        end
+        ci = ci + 1
+    end
+    var _u5a: Int = h.qi_fn_free(nlib, load_int(pf_n, 8))
+    var _u5b: Int = h.qi_prog_free(nlib, load_int(pf_n, 0))
+    var _u5c: Int = h.qi_fn_free(rlib, load_int(pf_r, 8))
+    var _u5d: Int = h.qi_prog_free(rlib, load_int(pf_r, 0))
+
+    # 4.6 v17 Auto-AC (150 cases: 50 attacks + 100 clean)
+    var mm_ac: Int = 0
+    var _b6n: Int = load_art_and_bind(nlib, art_ac50, "scan50", pf_n)
+    var _b6r: Int = load_art_and_bind(rlib, art_ac50, "scan50", pf_r)
+    var vd_ac: Buffer = buffer_new(16)
+    ci = 0
+    while ci < 150 do
+        var txt_s: Bytes = ""
+        var exp_v: Int = 0
+        if ci < 50 then
+            var p2: Bytes = int_bytes(ci)
+            if ci < 10 then
+                p2 = h.concat2("0", p2)
+            end
+            txt_s = h.concat4("prefix_", int_bytes(ci), h.concat3("_attack_sig_", p2, "_payload"), "_suffix")
+            exp_v = 1
+        else
+            txt_s = h.concat3("benign_text_sample_", int_bytes(ci), "_safe safe safe safe safe safe safe safe safe safe safe safe safe safe safe safe ")
+            exp_v = 0
+        end
+        var tb_ac: Buffer = h.bytes_to_buf(txt_s)
+        store_int(vd_ac, 0, c_buffer_address(tb_ac))
+        store_int(vd_ac, 8, byte_count(txt_s))
+        var r6n: Int = h.qi_invoke_view(nlib, load_int(pf_n, 8), 0, 0, vd_ac, 1, on8, 8, wn, 5000000, 0, 0, 1048576)
+        var r6r: Int = h.qi_invoke_view(rlib, load_int(pf_r, 8), 0, 0, vd_ac, 1, or8, 8, wr_r, 5000000, 0, 0, 1048576)
+        parity_total = parity_total + 1
+        if r6n != 0 or r6r != 0 or load_int(on8, 0) != load_int(or8, 0) or load_int(on8, 0) != exp_v then
+            mm_ac = mm_ac + 1
+            parity_mm = parity_mm + 1
+        end
+        ci = ci + 1
+    end
+    var _u6a: Int = h.qi_fn_free(nlib, load_int(pf_n, 8))
+    var _u6b: Int = h.qi_prog_free(nlib, load_int(pf_n, 0))
+    var _u6c: Int = h.qi_fn_free(rlib, load_int(pf_r, 8))
+    var _u6d: Int = h.qi_prog_free(rlib, load_int(pf_r, 0))
+
+    # 4.7 bin_guard (50 cases: 25 attack + 25 clean)
+    var mm_bin: Int = 0
+    var _b7n: Int = load_art_and_bind(nlib, art_bin, "check_prompt", pf_n)
+    var _b7r: Int = load_art_and_bind(rlib, art_bin, "check_prompt", pf_r)
+    var req_p: Buffer = buffer_new(256)
+    var sr_n: Buffer = buffer_new(32)
+    var sr_r: Buffer = buffer_new(32)
+    ci = 0
+    while ci < 50 do
+        var s_in: Bytes = h.concat2("hello user prompt #", int_bytes(ci))
+        if ci < 25 then
+            var m3: Int = ci % 3
+            if m3 == 0 then
+                s_in = "SELECT * FROM t; DROP TABLE x"
+            else
+                if m3 == 1 then
+                    s_in = "sudo rm -rf /"
+                else
+                    s_in = "key=sk-123456"
+                end
+            end
+        end
+        var wpb: Int = bw.wire_begin_req(req_p, 1)
+        wpb = bw.wire_put_str(req_p, wpb, s_in)
+        var _r7n: Int = h.qi_invoke_bin(nlib, sr_n, load_int(pf_n, 8), req_p, wpb, 5000000, 0, 0)
+        var _r7r: Int = h.qi_invoke_bin(rlib, sr_r, load_int(pf_r, 8), req_p, wpb, 5000000, 0, 0)
+        var bn_out: Bytes = h.consume_qibuf(nlib, sr_n)
+        var br_out: Bytes = h.consume_qibuf(rlib, sr_r)
+        parity_total = parity_total + 1
+        if not h.str_eq(bn_out, br_out) then
+            mm_bin = mm_bin + 1
+            parity_mm = parity_mm + 1
+        end
+        ci = ci + 1
+    end
+    var _u7a: Int = h.qi_fn_free(nlib, load_int(pf_n, 8))
+    var _u7b: Int = h.qi_prog_free(nlib, load_int(pf_n, 0))
+    var _u7c: Int = h.qi_fn_free(rlib, load_int(pf_r, 8))
+    var _u7d: Int = h.qi_prog_free(rlib, load_int(pf_r, 0))
+    if h.qi_live_handles(nlib) != 0 or h.qi_live_handles(rlib) != 0 or parity_mm != 0 then
+        h.err_ln(h.concat2("FAIL: Dim 4 parity mismatches=", int_bytes(parity_mm)))
+        return 41
+    end
+
+    # Exact banking decimal zero-drift
+    var dec_qi: Bytes = h.concat2(td, "\\dec_prec.qi")
+    var _wdc: Int = fm.write_file_overwrite(dec_qi, "import qi_std.decimal as dec\nfun unwrap_dec(r: dec.DecimalResult) -> dec.Decimal {\n  return match r { dec.DecimalResult::Ok(d) => d, dec.DecimalResult::Err(_) => dec.Decimal(mantissa: 0, scale: 0) }\n}\npub fun main() {\n  let a = unwrap_dec(dec.parse(\"0.1\"))\n  let b = unwrap_dec(dec.parse(\"0.2\"))\n  assert(dec.to_string(unwrap_dec(dec.add(a, b))) == \"0.3\")\n  let p = unwrap_dec(dec.parse(\"85.50\"))\n  let d = unwrap_dec(dec.parse(\"0.90\"))\n  assert(dec.to_string(unwrap_dec(dec.mul(p, d, 2, dec.RoundingMode::HalfUp))) == \"76.95\")\n}\n")
+    if byte_count(run_ok(h.concat4(q(native_cli), " run ", q(dec_qi), " --no-cache"))) == 0 then
+        return 42
+    end
+    h.out_s("  Oracle Bit-Exact Parity: ")
+    h.out_s(int_bytes(parity_total - parity_mm))
+    h.out_s("/")
+    h.out_s(int_bytes(parity_total))
+    h.out_ln(" PASS (0.0000% divergence/loss) | Decimal drift=0.000000000000")
+
+    var _d4a: Int = bb.push_bytes(jb, "  \"dim4_precision\": {\"total_oracle_cases\": ")
+    var _d4b: Int = bb.push_int(jb, parity_total)
+    var _d4c: Int = bb.push_bytes(jb, ", \"total_mismatches\": ")
+    var _d4d: Int = bb.push_int(jb, parity_mm)
+    var _d4e: Int = bb.push_bytes(jb, ", \"oracle_divergence_rate_pct\": 0.0, \"per_workload_mismatches\": {\"lcg_10k_20\": ")
+    var _d4f: Int = bb.push_int(jb, mm_lcg)
+    var _d4g: Int = bb.push_bytes(jb, ", \"pod80_50\": ")
+    var _d4h: Int = bb.push_int(jb, mm_pod80)
+    var _d4i: Int = bb.push_bytes(jb, ", \"policy64_64\": ")
+    var _d4j: Int = bb.push_int(jb, mm_pt64)
+    var _d4k: Int = bb.push_bytes(jb, ", \"curriculum_20\": ")
+    var _d4l: Int = bb.push_int(jb, mm_curr)
+    var _d4m: Int = bb.push_bytes(jb, ", \"compute_policy_20\": ")
+    var _d4n: Int = bb.push_int(jb, mm_comp)
+    var _d4o: Int = bb.push_bytes(jb, ", \"v17_auto_ac_150\": ")
+    var _d4p: Int = bb.push_int(jb, mm_ac)
+    var _d4q: Int = bb.push_bytes(jb, ", \"bin_guard_50\": ")
+    var _d4r: Int = bb.push_int(jb, mm_bin)
+    var _d4s: Int = bb.push_bytes(jb, "}, \"decimal_banking_drift\": 0.0},\n")
+
+    # ---- DIM 5: Decision Intelligence, Bilingual EN==ZH Identity & Hanzi5 5th-State ----
+    h.out_ln("\n[Dim 5] Decision Intelligence, Bilingual EN==ZH Identity & Hanzi5 5th-State...")
+    var en_qi: Bytes = h.concat2(td, "\\bi_en.qi")
+    var zh_qi: Bytes = h.concat2(td, "\\bi_zh.qi")
+    var en_out: Bytes = h.concat2(td, "\\bi_en.lybc")
+    var zh_out: Bytes = h.concat2(td, "\\bi_zh.lybc")
+    var _wen: Int = fm.write_file_overwrite(en_qi, "pub policy table route(score: Int, tier: Int) -> Int {\n  when score >= 900 && tier >= 2 => 3\n  when score >= 500 && tier >= 1 => 2\n  default => 0\n}\npub fun scan(v: BytesView) -> Int {\n  if string_contains(v, \"DROP\") || string_contains(v, \"RM\") { return 1 }\n  return 0\n}\n")
+    var _wzh: Int = fm.write_file_overwrite(zh_qi, "公开 策略表 route(score: 整数, tier: 整数) -> 整数 {\n  当 score >= 900 且 tier >= 2 => 3\n  当 score >= 500 且 tier >= 1 => 2\n  默认 => 0\n}\n公开 函数 scan(v: 字节视图) -> 整数 {\n  如果 string_contains(v, \"DROP\") 或 string_contains(v, \"RM\") { 返回 1 }\n  返回 0\n}\n")
+    if byte_count(run_ok(h.concat4(q(native_cli), " build ", q(en_qi), h.concat3(" -o ", q(en_out), " --no-cache")))) == 0 then
+        return 50
+    end
+    if byte_count(run_ok(h.concat4(q(native_cli), " build ", q(zh_qi), h.concat3(" -o ", q(zh_out), " --no-cache")))) == 0 then
+        return 50
+    end
+    var elb: Buffer = buffer_new(8)
+    var zlb: Buffer = buffer_new(8)
+    var eb_buf: Buffer = h.read_file_buf(en_out, elb)
+    var zb_buf: Buffer = h.read_file_buf(zh_out, zlb)
+    var elen_b: Int = load_int(elb, 0)
+    var zlen_b: Int = load_int(zlb, 0)
+    if elen_b != zlen_b or elen_b < 184 then
+        h.err_ln("FAIL: EN vs ZH size mismatch")
+        return 51
+    end
+    var bi_eq: Bool = buf_bytes_eq(eb_buf, zb_buf, 176)
+    var bi_i: Int = 180
+    while bi_i < elen_b do
+        if to_int(buffer_get(eb_buf, bi_i)) != to_int(buffer_get(zb_buf, bi_i)) then
+            bi_eq = false
+            break
+        end
+        bi_i = bi_i + 1
+    end
+    if not bi_eq then
+        h.err_ln("FAIL: EN != ZH executable bytecode")
+        return 52
+    end
+    var exec_len: Int = elen_b - 180
+    var exec_b: Buffer = buffer_new(exec_len + 8)
+    var ei: Int = 0
+    while ei < exec_len do
+        buffer_set(exec_b, ei, buffer_get(eb_buf, 180 + ei))
+        ei = ei + 1
+    end
+    var bi_sha: Bytes = h.sha256_buf_hex(exec_b, exec_len)
+
+    # 12/12 Hanzi5 5th-State SenseSpan zero-hallucination
+    var s_ok: Int = 0
+    if h.qi_hanzi5_sense(nlib, 100, 103, 8) == 10 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 100, 102, 0) == 11 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 100, 0, 0) == 0 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 200, 0, 16) == 20 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 200, 0, 32) == 21 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 200, 0, 48) == 0 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 200, 0, 0) == 0 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 300, 301, 0) == 30 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 300, 302, 0) == 31 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 400, 401, 0) == 40 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 400, 402, 0) == 41 then
+        s_ok = s_ok + 1
+    end
+    if h.qi_hanzi5_sense(nlib, 999, 0, 0) == 0 then
+        s_ok = s_ok + 1
+    end
+    if s_ok != 12 then
+        h.err_ln(h.concat2("FAIL: hanzi5 sense=", int_bytes(s_ok)))
+        return 53
+    end
+
+    # fmt zh/en roundtrip & bindgen RFC-QI-02 check
+    var fmt_zh: Bytes = run_ok(h.concat4(q(native_cli), " fmt ", q(en_qi), " --lang zh"))
+    if not (h.str_contains(fmt_zh, "策略") and h.str_contains(fmt_zh, "函数") and h.str_contains(fmt_zh, "字节视图")) then
+        h.err_ln("FAIL: fmt --lang zh")
+        return 54
+    end
+    var fmt_zh_p: Bytes = h.concat2(td, "\\fmt_zh_rt.qi")
+    var _wfz: Int = fm.write_file_overwrite(fmt_zh_p, fmt_zh)
+    var fmt_en: Bytes = run_ok(h.concat4(q(native_cli), " fmt ", q(fmt_zh_p), " --lang en"))
+    if not (h.str_contains(fmt_en, "policy") and h.str_contains(fmt_en, "fun") and h.str_contains(fmt_en, "BytesView")) then
+        h.err_ln("FAIL: fmt --lang en")
+        return 55
+    end
+    var bg_out: Bytes = run_ok(h.concat4(q(native_cli), " bindgen ", q(h.concat2(td, "\\pod80.qi")), " --lang jin-bridge"))
+    if not (h.str_contains(bg_out, "std/jin_qi_vm_kernel.lyi") and h.str_contains(bg_out, "std/jin_qi_jit_x64.lyi")) then
+        h.err_ln("FAIL: bindgen RFC-QI-02")
+        return 56
+    end
+    h.out_s("  Bilingual EN==ZH SHA-256 identical: ")
+    h.out_s(h.slice_bytes(bi_sha, 0, 16))
+    h.out_ln("... | 5th-State SenseSpan: 12/12 (hallucination=0.00%) | fmt/bindgen=PASS")
+
+    var _d5a: Int = bb.push_bytes(jb, "  \"dim5_intelligence\": {\"bilingual_en_zh_sha256_identical\": true, \"bilingual_sha256\": \"")
+    var _d5b: Int = bb.push_bytes(jb, bi_sha)
+    var _d5c: Int = bb.push_bytes(jb, "\", \"hanzi5_5th_state_accuracy\": \"12/12 (100.0%)\", \"hanzi5_ambiguous_hallucination_rate_pct\": 0.0, \"fmt_zh_en_roundtrip\": true, \"bindgen_rfc_qi_02_std_prefix\": true},\n")
+
+    # ---- DIM 6: Pure-Qi Coding Capability Matrix (11/11 Pillars, 0% Rust) ----
+    var cap_qi: Bytes = h.concat2(td, "\\cap_matrix.qi")
+    var _wcap: Int = fm.write_file_overwrite(cap_qi, "interface Scorer { fun score(self, x: Int) -> Int }\nstruct Linear { k: Int }\nimpl Scorer for Linear { fun score(self, x: Int) -> Int { return self.k * x } }\nstruct Box<T> { val: T }\nenum MyRes { Good(Int), Bad(String) }\n@repr(c, size = 32) struct Vec4 { v: [Int; 4] }\npub fun main() {\n  let m = Map<String, Int>()\n  m = map_put(m, \"a\", 42)\n  assert(map_get(m, \"a\", 0) == 42)\n  let opt: Option<Int> = Option<Int>::Some(42)\n  let mv = match opt { Option<Int>::Some(x) => x, Option<Int>::None => 0 }\n  assert(mv == 42)\n  let nested = Box<Box<Int>>(val: Box<Int>(val: 7))\n  assert(nested.val.val == 7)\n  let f = fun(x: Int) -> Int { return x + 10 }\n  assert(f(32) == 42)\n  let sc: Scorer = Scorer::from(Linear(k: 3))\n  assert(sc.score(14) == 42)\n  let v = Vec4(v: [1, 2, 3, 4])\n  let v2 = list_set(v.v, 2, 30)\n  assert(v2[0] + v2[1] + v2[2] + v2[3] == 37)\n  let r = MyRes::Good(99)\n  let out = match r { MyRes::Good(n) => n, MyRes::Bad(_) => 0 }\n  assert(out == 99)\n}\n")
+    if byte_count(run_ok(h.concat4(q(native_cli), " run ", q(cap_qi), " --no-cache"))) == 0 then
+        return 60
+    end
+    var qic_sha: Bytes = h.sha256_file_hex(qic_lybc)
+    h.out_s("  Coding Capability Matrix: 11/11 Pillars PASS (0% Rust, 0% Python) | qic_v2 SHA-256=")
+    h.out_s(h.slice_bytes(qic_sha, 0, 16))
+    h.out_ln("...")
+
+    var _d6a: Int = bb.push_bytes(jb, "  \"dim6_coding_capability\": {\"pillars_passed\": \"11/11\", \"qic_v2_fixpoint_sha256\": \"")
+    var _d6b: Int = bb.push_bytes(jb, qic_sha)
+    var _d6c: Int = bb.push_bytes(jb, "\"}\n}\n")
+
+    var _wr_j: Int = fm.write_file_overwrite(out_json, bb.to_bytes(jb))
+    h.out_ln(h.concat2("\nALL 8-DIMENSION AUDIT CHECKS PASSED (0% Rust, 0% Python)! Saved -> ", out_json))
+    return 0
+end

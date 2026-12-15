@@ -29,11 +29,11 @@
 
 ## Standard Commands (Windows PowerShell)
 ```powershell
-# Primary Zero-Rust Native Qi v2.0 end-to-end verification (strips cargo/rustc from PATH!)
+# Primary Zero-Rust Zero-Python Native Qi v2.4 end-to-end verification (strips cargo/rustc & python from PATH!)
 pwsh -NoProfile -File native_bootstrap/verify_zero_rust_v20.ps1
 
-# Reproducible 6-category Head-to-Head Benchmark (Pure Qi+Jin vs Frozen Rust v2.0-M2 oracle)
-python scripts/bench/verify-pure-qi-vs-rust.py
+# Reproducible 0%-Rust 0%-Python Oracle Parity, 6-Category H2H Benchmark & 8-Dimension Audit
+native_bootstrap/out/qi_verify_native.exe all
 
 # --- Frozen Rust Oracle (Option A Archive, tag v1.9-rust-final — reference / cross-check only) ---
 $env:PATH = 'C:\Users\Xiao Lin\.cargo\bin;' + $env:PATH

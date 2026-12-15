@@ -1,0 +1,1689 @@
+module build_hanzi5_hz5 version 1
+
+# =============================================================================
+# PURE-JIN FULL-SCALE 3-TIER CHINESE FIVE-STATE ASSET BUILDER (`hanzi5_full.hz5`, HZ52)
+# 0% Rust, 0% Python, 0% CRT — PE IAT strictly `['kernel32.dll', 'shell32.dll']`
+# Compiles authoritative Unicode 18.0 Unihan + CC-CEDICT + Rime Wubi86 into
+# 64-byte aligned, IEEE CRC-32 verified `hanzi5_full.hz5` (103,557 real CJK chars + 127K+ real words).
+# Usage:
+#   qi_build_hanzi5.exe [sources_dir] [out_hz5_path]
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import fs from "std/fs_os.lyi"
+import crc from "std/crc32.lyi"
+
+func out_s(s: Bytes) -> Unit
+    var _w: Int = write_stdout(s)
+end
+
+func out_ln(s: Bytes) -> Unit
+    var _w1: Int = write_stdout(s)
+    var _w2: Int = write_stdout("\n")
+end
+
+func get_arg(idx: Int) -> Bytes
+    var b: Buffer = buffer_new(4096)
+    var n: Int = arg(idx, b)
+    if n < 0 then
+        return ""
+    end
+    return buffer_bytes(b, 0, n)
+end
+
+func concat2(a: Bytes, b: Bytes) -> Bytes
+    var na: Int = byte_count(a)
+    var nb: Int = byte_count(b)
+    var buf: Buffer = buffer_new(na + nb + 1)
+    var i: Int = 0
+    while i < na do
+        buffer_set(buf, i, byte_at(a, i))
+        i = i + 1
+    end
+    i = 0
+    while i < nb do
+        buffer_set(buf, na + i, byte_at(b, i))
+        i = i + 1
+    end
+    return buffer_bytes(buf, 0, na + nb)
+end
+
+func u16_get(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + bit_shl(to_int(buffer_get(b, off + 1)), 8)
+end
+
+func u16_set(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off, to_byte(bit_and(v, 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+end
+
+func u32_get(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + bit_shl(to_int(buffer_get(b, off + 1)), 8) + bit_shl(to_int(buffer_get(b, off + 2)), 16) + bit_shl(to_int(buffer_get(b, off + 3)), 24)
+end
+
+func u32_set(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off, to_byte(bit_and(v, 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(b, off + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(b, off + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+end
+
+func to_lower(c: Int) -> Int
+    if c >= 65 and c <= 90 then
+        return c + 32
+    end
+    return c
+end
+
+func decode_utf8(buf: Buffer, pos: Int, endp: Int, out_cp_len: Buffer) -> Unit
+    if pos >= endp then
+        store_int(out_cp_len, 0, 0)
+        store_int(out_cp_len, 8, 0)
+        return
+    end
+    var b0: Int = to_int(buffer_get(buf, pos))
+    if b0 < 128 then
+        store_int(out_cp_len, 0, b0)
+        store_int(out_cp_len, 8, 1)
+        return
+    end
+    if b0 < 224 and pos + 1 < endp then
+        var b1: Int = to_int(buffer_get(buf, pos + 1))
+        store_int(out_cp_len, 0, bit_or(bit_shl(bit_and(b0, 31), 6), bit_and(b1, 63)))
+        store_int(out_cp_len, 8, 2)
+        return
+    end
+    if b0 < 240 and pos + 2 < endp then
+        var b1: Int = to_int(buffer_get(buf, pos + 1))
+        var b2: Int = to_int(buffer_get(buf, pos + 2))
+        store_int(out_cp_len, 0, bit_or(bit_or(bit_shl(bit_and(b0, 15), 12), bit_shl(bit_and(b1, 63), 6)), bit_and(b2, 63)))
+        store_int(out_cp_len, 8, 3)
+        return
+    end
+    if pos + 3 < endp then
+        var b1: Int = to_int(buffer_get(buf, pos + 1))
+        var b2: Int = to_int(buffer_get(buf, pos + 2))
+        var b3: Int = to_int(buffer_get(buf, pos + 3))
+        store_int(out_cp_len, 0, bit_or(bit_or(bit_shl(bit_and(b0, 7), 18), bit_shl(bit_and(b1, 63), 12)), bit_or(bit_shl(bit_and(b2, 63), 6), bit_and(b3, 63))))
+        store_int(out_cp_len, 8, 4)
+        return
+    end
+    store_int(out_cp_len, 0, 0)
+    store_int(out_cp_len, 8, 1)
+end
+
+func parse_dec_slice(buf: Buffer, a: Int, b: Int) -> Int
+    var p: Int = a
+    var neg: Bool = false
+    if p < b and to_int(buffer_get(buf, p)) == 45 then
+        neg = true
+        p = p + 1
+    end
+    if p >= b then
+        return -1
+    end
+    var v: Int = 0
+    while p < b do
+        var c: Int = to_int(buffer_get(buf, p))
+        if c < 48 or c > 57 then
+            return -1
+        end
+        v = v * 10 + (c - 48)
+        p = p + 1
+    end
+    if neg then
+        return 0 - v
+    end
+    return v
+end
+
+func parse_hex_slice(buf: Buffer, a: Int, b: Int) -> Int
+    if a >= b then
+        return -1
+    end
+    var v: Int = 0
+    var p: Int = a
+    while p < b do
+        var c: Int = to_int(buffer_get(buf, p))
+        var d: Int = -1
+        if c >= 48 and c <= 57 then
+            d = c - 48
+        else
+            if c >= 65 and c <= 70 then
+                d = c - 55
+            else
+                if c >= 97 and c <= 102 then
+                    d = c - 87
+                end
+            end
+        end
+        if d < 0 then
+            return -1
+        end
+        v = bit_shl(v, 4) + d
+        p = p + 1
+    end
+    return v
+end
+
+func slice_eq(buf: Buffer, a: Int, b: Int, lit: Bytes) -> Bool
+    var n: Int = byte_count(lit)
+    if b - a != n then
+        return false
+    end
+    var i: Int = 0
+    while i < n do
+        if to_int(buffer_get(buf, a + i)) != to_int(byte_at(lit, i)) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func slice_starts(buf: Buffer, a: Int, b: Int, lit: Bytes) -> Bool
+    var n: Int = byte_count(lit)
+    if b - a < n then
+        return false
+    end
+    var i: Int = 0
+    while i < n do
+        if to_int(buffer_get(buf, a + i)) != to_int(byte_at(lit, i)) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func slice_contains(buf: Buffer, a: Int, b: Int, lit: Bytes) -> Bool
+    var n: Int = byte_count(lit)
+    if n == 0 or b - a < n then
+        return false
+    end
+    var i: Int = a
+    while i <= b - n do
+        var j: Int = 0
+        var ok: Bool = true
+        while j < n do
+            if to_int(buffer_get(buf, i + j)) != to_int(byte_at(lit, j)) then
+                ok = false
+                break
+            end
+            j = j + 1
+        end
+        if ok then
+            return true
+        end
+        i = i + 1
+    end
+    return false
+end
+
+func pack_wubi_slice(buf: Buffer, a: Int, b: Int) -> Int
+    var v: Int = 0
+    var idx: Int = 0
+    var p: Int = a
+    while p < b and idx < 4 do
+        var c: Int = to_lower(to_int(buffer_get(buf, p)))
+        if c >= 97 and c <= 121 then
+            v = bit_or(v, bit_shl(bit_and(c - 96, 31), idx * 5))
+            idx = idx + 1
+        end
+        p = p + 1
+    end
+    return v
+end
+
+func pack_pyt(py_id: Int, tone: Int, poly: Int) -> Int
+    return bit_or(bit_or(bit_and(py_id, 511), bit_shl(bit_and(tone, 7), 9)), bit_shl(bit_and(poly, 1), 12))
+end
+
+func fnv64_utf8_slice(buf: Buffer, a: Int, b: Int) -> Int
+    var h: Int = 2166136261
+    var mask48: Int = 281474976710655
+    var p: Int = a
+    while p < b do
+        var byte_v: Int = to_int(buffer_get(buf, p))
+        h = bit_and(bit_xor(h, byte_v) * 131 + 17, mask48)
+        p = p + 1
+    end
+    return bit_or(h, bit_shl(bit_and(b - a, 16383), 48))
+end
+
+# ---- Pinyin Syllable Intern Table (max 511 syllables, each packed into 8B Int = up to 8 ASCII chars) ----
+# py_keys: Buffer(512 * 8) storing packed ASCII Int64 (byte 0 in LSB); py_cnt: Buffer(8)
+func pack_ascii8(buf: Buffer, n: Int) -> Int
+    var lim: Int = n
+    if lim > 8 then
+        lim = 8
+    end
+    var v: Int = 0
+    var i: Int = 0
+    while i < lim do
+        v = bit_or(v, bit_shl(to_int(buffer_get(buf, i)), i * 8))
+        i = i + 1
+    end
+    return v
+end
+
+func intern_pinyin(py_keys: Buffer, py_ht: Buffer, py_cnt: Buffer, key64: Int) -> Int
+    if key64 == 0 then
+        return 0
+    end
+    var mask: Int = 2047
+    var slot: Int = bit_and(bit_xor(key64, bit_shr(key64, 17)), mask)
+    while true do
+        var pid: Int = u16_get(py_ht, slot * 2)
+        if pid == 0 then
+            var cnt: Int = load_int(py_cnt, 0) + 1
+            if cnt >= 511 then
+                return 0
+            end
+            store_int(py_cnt, 0, cnt)
+            store_int(py_keys, cnt * 8, key64)
+            u16_set(py_ht, slot * 2, cnt)
+            return cnt
+        end
+        if load_int(py_keys, pid * 8) == key64 then
+            return pid
+        end
+        slot = bit_and(slot + 1, mask)
+    end
+    return 0
+end
+
+# Compare two packed 8B ASCII keys lexicographically
+func ascii8_less(a: Int, b: Int) -> Bool
+    var i: Int = 0
+    while i < 8 do
+        var ca: Int = bit_and(bit_shr(a, i * 8), 255)
+        var cb: Int = bit_and(bit_shr(b, i * 8), 255)
+        if ca != cb then
+            return ca < cb
+        end
+        i = i + 1
+    end
+    return false
+end
+
+# Map tone-marked Unicode codepoint -> (base_ascii_byte, tone 1..5). Returns 0 if not tone-marked.
+func map_tone_cp(cp: Int, out_bt: Buffer) -> Int
+    var base: Int = 0
+    var tone: Int = 5
+    if cp == 257 or cp == 256 then
+        base = 97
+        tone = 1
+    else
+        if cp == 225 or cp == 193 then
+            base = 97
+            tone = 2
+        else
+            if cp == 462 or cp == 461 then
+                base = 97
+                tone = 3
+            else
+                if cp == 224 or cp == 192 then
+                    base = 97
+                    tone = 4
+                else
+                    if cp == 275 or cp == 274 then
+                        base = 101
+                        tone = 1
+                    else
+                        if cp == 233 or cp == 201 then
+                            base = 101
+                            tone = 2
+                        else
+                            if cp == 283 or cp == 282 then
+                                base = 101
+                                tone = 3
+                            else
+                                if cp == 232 or cp == 200 then
+                                    base = 101
+                                    tone = 4
+                                else
+                                    if cp == 299 or cp == 298 then
+                                        base = 105
+                                        tone = 1
+                                    else
+                                        if cp == 237 or cp == 205 then
+                                            base = 105
+                                            tone = 2
+                                        else
+                                            if cp == 464 or cp == 463 then
+                                                base = 105
+                                                tone = 3
+                                            else
+                                                if cp == 236 or cp == 204 then
+                                                    base = 105
+                                                    tone = 4
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if base == 0 then
+        if cp == 333 or cp == 332 then
+            base = 111
+            tone = 1
+        else
+            if cp == 243 or cp == 211 then
+                base = 111
+                tone = 2
+            else
+                if cp == 466 or cp == 465 then
+                    base = 111
+                    tone = 3
+                else
+                    if cp == 242 or cp == 210 then
+                        base = 111
+                        tone = 4
+                    else
+                        if cp == 363 or cp == 362 then
+                            base = 117
+                            tone = 1
+                        else
+                            if cp == 250 or cp == 218 then
+                                base = 117
+                                tone = 2
+                            else
+                                if cp == 468 or cp == 467 then
+                                    base = 117
+                                    tone = 3
+                                else
+                                    if cp == 249 or cp == 217 then
+                                        base = 117
+                                        tone = 4
+                                    else
+                                        if cp == 470 or cp == 469 then
+                                            base = 118
+                                            tone = 1
+                                        else
+                                            if cp == 472 or cp == 471 then
+                                                base = 118
+                                                tone = 2
+                                            else
+                                                if cp == 474 or cp == 473 then
+                                                    base = 118
+                                                    tone = 3
+                                                else
+                                                    if cp == 476 or cp == 475 then
+                                                        base = 118
+                                                        tone = 4
+                                                    else
+                                                        if cp == 252 or cp == 220 then
+                                                            base = 118
+                                                            tone = 5
+                                                        else
+                                                            if cp == 324 or cp == 323 then
+                                                                base = 110
+                                                                tone = 2
+                                                            else
+                                                                if cp == 328 or cp == 327 then
+                                                                    base = 110
+                                                                    tone = 3
+                                                                else
+                                                                    if cp == 505 or cp == 504 then
+                                                                        base = 110
+                                                                        tone = 4
+                                                                    else
+                                                                        if cp == 7743 or cp == 7742 then
+                                                                            base = 109
+                                                                            tone = 2
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if base == 0 then
+        return 0
+    end
+    store_int(out_bt, 0, base)
+    store_int(out_bt, 8, tone)
+    return 1
+end
+
+# Parse tone-marked or numbered pinyin token in `buf[a..b)` -> writes [0]=key64, [8]=tone into `out_kt`.
+func parse_pinyin_tok(buf: Buffer, a: Int, b: Int, out_kt: Buffer, scratch: Buffer, bt_tmp: Buffer, cp_tmp: Buffer) -> Unit
+    var tone: Int = 5
+    var olen: Int = 0
+    var p: Int = a
+    while p < b do
+        decode_utf8(buf, p, b, cp_tmp)
+        var cp: Int = load_int(cp_tmp, 0)
+        var cl: Int = load_int(cp_tmp, 8)
+        if cl <= 0 then
+            break
+        end
+        p = p + cl
+        if cp >= 65 and cp <= 90 then
+            cp = cp + 32
+        end
+        if cp >= 97 and cp <= 122 then
+            if olen < 8 then
+                buffer_set(scratch, olen, to_byte(cp))
+                olen = olen + 1
+            end
+        else
+            if cp == 58 then
+                if olen > 0 and to_int(buffer_get(scratch, olen - 1)) == 117 then
+                    buffer_set(scratch, olen - 1, to_byte(118))
+                end
+            else
+                if cp >= 49 and cp <= 53 then
+                    tone = cp - 48
+                else
+                    if map_tone_cp(cp, bt_tmp) != 0 then
+                        var bc: Int = load_int(bt_tmp, 0)
+                        var tt: Int = load_int(bt_tmp, 8)
+                        if olen < 8 then
+                            buffer_set(scratch, olen, to_byte(bc))
+                            olen = olen + 1
+                        end
+                        if tt != 5 then
+                            tone = tt
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if olen == 0 then
+        store_int(out_kt, 0, 0)
+        store_int(out_kt, 8, 0)
+        return
+    end
+    store_int(out_kt, 0, pack_ascii8(scratch, olen))
+    store_int(out_kt, 8, tone)
+end
+
+# Record a reading `(raw_pid, tone)` for codepoint `cp` (0..212991).
+# `front=true` inserts at slot 0 (kMandarin priority), else appends if unique (up to 4 slots).
+func add_cp_reading(cp_rds: Buffer, cp_rcnt: Buffer, cp: Int, raw_pid: Int, tone: Int, front: Bool) -> Unit
+    if cp < 0 or cp >= 212992 or raw_pid <= 0 then
+        return
+    end
+    var pt: Int = pack_pyt(raw_pid, tone, 0)
+    var cnt: Int = to_int(buffer_get(cp_rcnt, cp))
+    var base_off: Int = cp * 8
+    var found: Int = -1
+    var i: Int = 0
+    while i < cnt do
+        if u16_get(cp_rds, base_off + i * 2) == pt then
+            found = i
+            break
+        end
+        i = i + 1
+    end
+    if front then
+        if found == 0 then
+            return
+        end
+        if found > 0 then
+            var k: Int = found
+            while k > 0 do
+                u16_set(cp_rds, base_off + k * 2, u16_get(cp_rds, base_off + (k - 1) * 2))
+                k = k - 1
+            end
+            u16_set(cp_rds, base_off, pt)
+            return
+        end
+        var new_c: Int = cnt
+        if new_c < 4 then
+            new_c = new_c + 1
+        end
+        var s: Int = new_c - 1
+        while s > 0 do
+            u16_set(cp_rds, base_off + s * 2, u16_get(cp_rds, base_off + (s - 1) * 2))
+            s = s - 1
+        end
+        u16_set(cp_rds, base_off, pt)
+        buffer_set(cp_rcnt, cp, to_byte(new_c))
+        return
+    end
+    if found >= 0 or cnt >= 4 then
+        return
+    end
+    u16_set(cp_rds, base_off + cnt * 2, pt)
+    buffer_set(cp_rcnt, cp, to_byte(cnt + 1))
+end
+
+# Check if whole ASCII word `kw` appears in lowercase gloss slice `buf[a..b)`.
+func gloss_has_word(buf: Buffer, a: Int, b: Int, kw: Bytes) -> Bool
+    var n: Int = byte_count(kw)
+    if n == 0 or b - a < n then
+        return false
+    end
+    var i: Int = a
+    while i <= b - n do
+        var prev_ok: Bool = (i == a)
+        if not prev_ok then
+            var pc: Int = to_lower(to_int(buffer_get(buf, i - 1)))
+            if pc < 97 or pc > 122 then
+                prev_ok = true
+            end
+        end
+        if prev_ok then
+            var next_ok: Bool = (i + n == b)
+            if not next_ok then
+                var nc: Int = to_lower(to_int(buffer_get(buf, i + n)))
+                if nc < 97 or nc > 122 then
+                    next_ok = true
+                end
+            end
+            if next_ok then
+                var j: Int = 0
+                var eq: Bool = true
+                while j < n do
+                    if to_lower(to_int(buffer_get(buf, i + j))) != to_int(byte_at(kw, j)) then
+                        eq = false
+                        break
+                    end
+                    j = j + 1
+                end
+                if eq then
+                    return true
+                end
+            end
+        end
+        i = i + 1
+    end
+    return false
+end
+
+func classify_domain_slice(buf: Buffer, a: Int, b: Int) -> Int
+    var m: Int = 0
+    if gloss_has_word(buf, a, b, "program") or gloss_has_word(buf, a, b, "compiler") or gloss_has_word(buf, a, b, "software") or gloss_has_word(buf, a, b, "code") or gloss_has_word(buf, a, b, "database") or gloss_has_word(buf, a, b, "sql") or gloss_has_word(buf, a, b, "query") or gloss_has_word(buf, a, b, "delete") or gloss_has_word(buf, a, b, "security") or gloss_has_word(buf, a, b, "encrypt") or gloss_has_word(buf, a, b, "audit") or gloss_has_word(buf, a, b, "kernel") or gloss_has_word(buf, a, b, "policy") or gloss_has_word(buf, a, b, "rule") or gloss_has_word(buf, a, b, "backup") or gloss_has_word(buf, a, b, "permission") then
+        m = bit_or(m, 1)
+    end
+    if gloss_has_word(buf, a, b, "artificial") or gloss_has_word(buf, a, b, "intelligence") or gloss_has_word(buf, a, b, "neural") or gloss_has_word(buf, a, b, "model") or gloss_has_word(buf, a, b, "learning") or gloss_has_word(buf, a, b, "vector") or gloss_has_word(buf, a, b, "matrix") or gloss_has_word(buf, a, b, "tensor") or gloss_has_word(buf, a, b, "gravity") or gloss_has_word(buf, a, b, "particle") or gloss_has_word(buf, a, b, "semantic") or gloss_has_word(buf, a, b, "math") or gloss_has_word(buf, a, b, "compute") then
+        m = bit_or(m, 2)
+    end
+    if gloss_has_word(buf, a, b, "hardware") or gloss_has_word(buf, a, b, "cpu") or gloss_has_word(buf, a, b, "gpu") or gloss_has_word(buf, a, b, "memory") or gloss_has_word(buf, a, b, "chip") or gloss_has_word(buf, a, b, "processor") or gloss_has_word(buf, a, b, "device") or gloss_has_word(buf, a, b, "machine") or gloss_has_word(buf, a, b, "engine") or gloss_has_word(buf, a, b, "motor") or gloss_has_word(buf, a, b, "disk") then
+        m = bit_or(m, 4)
+    end
+    if gloss_has_word(buf, a, b, "bank") or gloss_has_word(buf, a, b, "finance") or gloss_has_word(buf, a, b, "financial") or gloss_has_word(buf, a, b, "money") or gloss_has_word(buf, a, b, "currency") or gloss_has_word(buf, a, b, "stock") or gloss_has_word(buf, a, b, "account") or gloss_has_word(buf, a, b, "balance") or gloss_has_word(buf, a, b, "transfer") or gloss_has_word(buf, a, b, "tax") or gloss_has_word(buf, a, b, "loan") or gloss_has_word(buf, a, b, "credit") or gloss_has_word(buf, a, b, "payment") or gloss_has_word(buf, a, b, "price") or gloss_has_word(buf, a, b, "market") or gloss_has_word(buf, a, b, "trade") or gloss_has_word(buf, a, b, "economy") then
+        m = bit_or(m, 8)
+    end
+    if gloss_has_word(buf, a, b, "food") or gloss_has_word(buf, a, b, "eat") or gloss_has_word(buf, a, b, "fruit") or gloss_has_word(buf, a, b, "apple") or gloss_has_word(buf, a, b, "vegetable") or gloss_has_word(buf, a, b, "meat") or gloss_has_word(buf, a, b, "dish") or gloss_has_word(buf, a, b, "cook") or gloss_has_word(buf, a, b, "drink") or gloss_has_word(buf, a, b, "tea") or gloss_has_word(buf, a, b, "wine") or gloss_has_word(buf, a, b, "rice") or gloss_has_word(buf, a, b, "noodle") or gloss_has_word(buf, a, b, "sweet") or gloss_has_word(buf, a, b, "meal") then
+        m = bit_or(m, 16)
+    end
+    if gloss_has_word(buf, a, b, "computer") or gloss_has_word(buf, a, b, "software") or gloss_has_word(buf, a, b, "internet") or gloss_has_word(buf, a, b, "network") or gloss_has_word(buf, a, b, "data") or gloss_has_word(buf, a, b, "digital") or gloss_has_word(buf, a, b, "electronic") or gloss_has_word(buf, a, b, "system") or gloss_has_word(buf, a, b, "algorithm") or gloss_has_word(buf, a, b, "server") or gloss_has_word(buf, a, b, "protocol") or gloss_has_word(buf, a, b, "technology") or gloss_has_word(buf, a, b, "cloud") then
+        m = bit_or(m, 32)
+    end
+    if gloss_has_word(buf, a, b, "medical") or gloss_has_word(buf, a, b, "medicine") or gloss_has_word(buf, a, b, "disease") or gloss_has_word(buf, a, b, "doctor") or gloss_has_word(buf, a, b, "hospital") or gloss_has_word(buf, a, b, "health") or gloss_has_word(buf, a, b, "drug") or gloss_has_word(buf, a, b, "surgery") or gloss_has_word(buf, a, b, "blood") or gloss_has_word(buf, a, b, "heart") or gloss_has_word(buf, a, b, "brain") then
+        m = bit_or(m, 64)
+    end
+    if gloss_has_word(buf, a, b, "law") or gloss_has_word(buf, a, b, "legal") or gloss_has_word(buf, a, b, "court") or gloss_has_word(buf, a, b, "judge") or gloss_has_word(buf, a, b, "crime") or gloss_has_word(buf, a, b, "contract") or gloss_has_word(buf, a, b, "regulation") or gloss_has_word(buf, a, b, "police") or gloss_has_word(buf, a, b, "government") or gloss_has_word(buf, a, b, "verdict") or gloss_has_word(buf, a, b, "compliance") then
+        m = bit_or(m, 128)
+    end
+    if gloss_has_word(buf, a, b, "walk") or gloss_has_word(buf, a, b, "go") or gloss_has_word(buf, a, b, "run") or gloss_has_word(buf, a, b, "move") or gloss_has_word(buf, a, b, "travel") or gloss_has_word(buf, a, b, "action") or gloss_has_word(buf, a, b, "perform") or gloss_has_word(buf, a, b, "execute") or gloss_has_word(buf, a, b, "open") or gloss_has_word(buf, a, b, "close") or gloss_has_word(buf, a, b, "start") or gloss_has_word(buf, a, b, "stop") or gloss_has_word(buf, a, b, "check") or gloss_has_word(buf, a, b, "search") or gloss_has_word(buf, a, b, "send") or gloss_has_word(buf, a, b, "drive") or gloss_has_word(buf, a, b, "fly") then
+        m = bit_or(m, 256)
+    end
+    if gloss_has_word(buf, a, b, "river") or gloss_has_word(buf, a, b, "mountain") or gloss_has_word(buf, a, b, "sea") or gloss_has_word(buf, a, b, "ocean") or gloss_has_word(buf, a, b, "city") or gloss_has_word(buf, a, b, "province") or gloss_has_word(buf, a, b, "country") or gloss_has_word(buf, a, b, "island") or gloss_has_word(buf, a, b, "lake") or gloss_has_word(buf, a, b, "china") or gloss_has_word(buf, a, b, "beijing") or gloss_has_word(buf, a, b, "geography") then
+        m = bit_or(m, 512)
+    end
+    if gloss_has_word(buf, a, b, "idiom") or gloss_has_word(buf, a, b, "proverb") or gloss_has_word(buf, a, b, "poem") or gloss_has_word(buf, a, b, "poetry") or gloss_has_word(buf, a, b, "literary") or gloss_has_word(buf, a, b, "classical") or gloss_has_word(buf, a, b, "ancient") or gloss_has_word(buf, a, b, "dynasty") or gloss_has_word(buf, a, b, "music") or gloss_has_word(buf, a, b, "song") or gloss_has_word(buf, a, b, "art") or gloss_has_word(buf, a, b, "painting") then
+        m = bit_or(m, 1024)
+    end
+    return m
+end
+
+# Append cleaned gloss slice (replacing '/' with "; ", capped at max_len) into gloss_pool.
+# Returns (off, len) via `out_ol` (16B).
+func append_gloss_clean(pool: Buffer, pool_pos: Buffer, src: Buffer, a: Int, b: Int, max_len: Int, out_ol: Buffer) -> Unit
+    var start_off: Int = load_int(pool_pos, 0)
+    var cap: Int = buffer_len(pool)
+    var o: Int = start_off
+    var p: Int = a
+    var written: Int = 0
+    while p < b and written < max_len and o + 2 < cap do
+        var c: Int = to_int(buffer_get(src, p))
+        if c == 47 then
+            if written + 2 <= max_len then
+                buffer_set(pool, o, to_byte(59))
+                buffer_set(pool, o + 1, to_byte(32))
+                o = o + 2
+                written = written + 2
+            end
+        else
+            buffer_set(pool, o, to_byte(c))
+            o = o + 1
+            written = written + 1
+        end
+        p = p + 1
+    end
+    store_int(pool_pos, 0, o)
+    store_int(out_ol, 0, start_off)
+    store_int(out_ol, 8, o - start_off)
+end
+
+func append_gloss_bytes(pool: Buffer, pool_pos: Buffer, s: Bytes, out_ol: Buffer) -> Unit
+    var start_off: Int = load_int(pool_pos, 0)
+    var n: Int = byte_count(s)
+    var cap: Int = buffer_len(pool)
+    if start_off + n > cap then
+        n = cap - start_off
+    end
+    var i: Int = 0
+    while i < n do
+        buffer_set(pool, start_off + i, byte_at(s, i))
+        i = i + 1
+    end
+    store_int(pool_pos, 0, start_off + n)
+    store_int(out_ol, 0, start_off)
+    store_int(out_ol, 8, n)
+end
+
+# Iterative in-place heapsort of 32-byte L2 records sorted ascending by 64-bit key at offset 0.
+func swap_l2_rec(buf: Buffer, i: Int, j: Int) -> Unit
+    var oi: Int = i * 32
+    var oj: Int = j * 32
+    var k: Int = 0
+    while k < 32 do
+        var a: Int = load_int(buf, oi + k)
+        var b: Int = load_int(buf, oj + k)
+        store_int(buf, oi + k, b)
+        store_int(buf, oj + k, a)
+        k = k + 8
+    end
+end
+
+func sift_down_l2(buf: Buffer, start: Int, end_excl: Int) -> Unit
+    var root: Int = start
+    while root * 2 + 1 < end_excl do
+        var child: Int = root * 2 + 1
+        var sw: Int = root
+        if load_int(buf, sw * 32) < load_int(buf, child * 32) then
+            sw = child
+        end
+        if child + 1 < end_excl and load_int(buf, sw * 32) < load_int(buf, (child + 1) * 32) then
+            sw = child + 1
+        end
+        if sw == root then
+            return
+        end
+        swap_l2_rec(buf, root, sw)
+        root = sw
+    end
+end
+
+func heapsort_l2(buf: Buffer, n: Int) -> Unit
+    if n <= 1 then
+        return
+    end
+    var start: Int = (n - 2) / 2
+    while start >= 0 do
+        sift_down_l2(buf, start, n)
+        start = start - 1
+    end
+    var end_i: Int = n - 1
+    while end_i > 0 do
+        swap_l2_rec(buf, end_i, 0)
+        sift_down_l2(buf, 0, end_i)
+        end_i = end_i - 1
+    end
+end
+
+func load_mmap_into(path: Bytes, fbuf: Buffer) -> Int
+    var mh: Buffer = fm.mmap_open_ro(path)
+    if not fm.mmap_ok(mh) then
+        return -1
+    end
+    var sz: Int = fm.mmap_size(mh)
+    if sz < 0 or sz > buffer_len(fbuf) then
+        var _c0: Int = fm.mmap_close(mh)
+        return -2
+    end
+    if sz > 0 then
+        var _r: Int = fm.mmap_read_into(mh, 0, fbuf, 0, sz)
+    end
+    var _c1: Int = fm.mmap_close(mh)
+    return sz
+end
+
+func harvest_unihan_cps(path: Bytes, fbuf: Buffer, cp_present: Buffer) -> Unit
+    var sz: Int = load_mmap_into(path, fbuf)
+    if sz <= 0 then
+        return
+    end
+    var pos: Int = 0
+    while pos < sz do
+        var le: Int = pos
+        while le < sz and to_int(buffer_get(fbuf, le)) != 10 do
+            le = le + 1
+        end
+        if le - pos > 3 and to_int(buffer_get(fbuf, pos)) == 85 and to_int(buffer_get(fbuf, pos + 1)) == 43 then
+            var tab: Int = pos + 2
+            while tab < le and to_int(buffer_get(fbuf, tab)) != 9 do
+                tab = tab + 1
+            end
+            var cp: Int = parse_hex_slice(fbuf, pos + 2, tab)
+            if cp >= 0 and cp < 212992 then
+                buffer_set(cp_present, cp, to_byte(1))
+            end
+        end
+        pos = le + 1
+    end
+end
+
+func align64(n: Int) -> Int
+    return bit_and(n + 63, 0 - 64)
+end
+
+func main() -> Int
+    var t0: Int = monotonic_ns()
+    var src_dir: Bytes = "D:\\涟漪大模型运行数据\\ly-hanzi-core-v1-20261028\\sources"
+    var out_path: Bytes = "F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\hanzi5_full.hz5"
+    if argc() >= 1 then
+        src_dir = get_arg(0)
+    end
+    if argc() >= 2 then
+        out_path = get_arg(1)
+    end
+    out_ln(concat2("Pure-Jin HZ52 Builder (0% Python, 0% Rust): sources=", src_dir))
+
+    # Flat codepoint tables covering U+0000..U+33FFF (212,992 slots)
+    var max_cp: Int = 212992
+    var cp_present: Buffer = buffer_new(max_cp)
+    var cp_wubi: Buffer = buffer_new(max_cp * 4)
+    var cp_simp: Buffer = buffer_new(max_cp * 4)
+    var cp_compat: Buffer = buffer_new(max_cp * 4)
+    var cp_trad: Buffer = buffer_new(max_cp)
+    var cp_rs: Buffer = buffer_new(max_cp * 2)
+    var cp_rds: Buffer = buffer_new(max_cp * 8)
+    var cp_rcnt: Buffer = buffer_new(max_cp)
+
+    # Pinyin interning table (max 511 syllables)
+    var py_keys: Buffer = buffer_new(512 * 8)
+    var py_ht: Buffer = buffer_new(2048 * 2)
+    var py_cnt: Buffer = buffer_new(8)
+
+    # L1 gloss staging (20,992 BMP chars U+4E00..U+9FFF)
+    var l1_start: Int = 19968
+    var l1_count: Int = 20992
+    var l1_goff: Buffer = buffer_new(l1_count * 4)
+    var l1_glen: Buffer = buffer_new(l1_count * 4)
+    var l1_gprio: Buffer = buffer_new(l1_count)
+
+    # Flat UTF-8 gloss pool (12 MiB)
+    var gloss_pool: Buffer = buffer_new(12582912)
+    var pool_pos: Buffer = buffer_new(8)
+    var ol_tmp: Buffer = buffer_new(16)
+    var kt_tmp: Buffer = buffer_new(16)
+    var bt_tmp: Buffer = buffer_new(16)
+    var cp_tmp: Buffer = buffer_new(16)
+    var py_scr: Buffer = buffer_new(16)
+
+    # L2 Open-Addressed Hash Table (262,144 slots x 32B = 8 MiB)
+    # Slot layout (32B): [0]=h62 (0=empty), [8]=packed_pyt, [16]=dom(u32), [20]=meta_flags(u32: low8=meta_len, bit8=is_sec), [24]=goff(u32), [28]=glen(u32)
+    var l2_ht_cap: Int = 262144
+    var l2_ht_mask: Int = 262143
+    var l2_ht: Buffer = buffer_new(l2_ht_cap * 32)
+    var l2_total: Int = 0
+    # Single reusable 16 MiB file buffer for all source files (0 extra per-file allocation)
+    var fbuf: Buffer = buffer_new(16777216)
+
+    # ---- 1. Load Rime Wubi86 (wubi86.tsv) ----
+    var wubi_cnt: Int = 0
+    var sz_wb: Int = load_mmap_into(concat2(src_dir, "\\wubi86.tsv"), fbuf)
+    if sz_wb > 0 then
+        var sz: Int = sz_wb
+        var buf: Buffer = fbuf
+        var pos: Int = 0
+        while pos < sz do
+            var le: Int = pos
+            while le < sz and to_int(buffer_get(buf, le)) != 10 do
+                le = le + 1
+            end
+            var lr: Int = le
+            if lr > pos and to_int(buffer_get(buf, lr - 1)) == 13 then
+                lr = lr - 1
+            end
+            if lr > pos then
+                var c0: Int = to_int(buffer_get(buf, pos))
+                if c0 >= 48 and c0 <= 57 then
+                    var tab: Int = pos
+                    while tab < lr and to_int(buffer_get(buf, tab)) != 9 do
+                        tab = tab + 1
+                    end
+                    var cp: Int = parse_dec_slice(buf, pos, tab)
+                    if cp >= 0 and cp < max_cp and tab + 1 < lr then
+                        var tab2: Int = tab + 1
+                        while tab2 < lr and to_int(buffer_get(buf, tab2)) != 9 do
+                            tab2 = tab2 + 1
+                        end
+                        var pk: Int = pack_wubi_slice(buf, tab + 1, tab2)
+                        if pk > 0 and u32_get(cp_wubi, cp * 4) == 0 then
+                            u32_set(cp_wubi, cp * 4, pk)
+                            buffer_set(cp_present, cp, to_byte(1))
+                            wubi_cnt = wubi_cnt + 1
+                        end
+                    end
+                end
+            end
+            pos = le + 1
+        end
+    end
+
+    # ---- 2. Harvest ALL 102,999 Unicode 18.0 Unihan Codepoints across all 8 files ----
+    harvest_unihan_cps(concat2(src_dir, "\\unihan\\Unihan_DictionaryIndices.txt"), fbuf, cp_present)
+    harvest_unihan_cps(concat2(src_dir, "\\unihan\\Unihan_DictionaryLikeData.txt"), fbuf, cp_present)
+    harvest_unihan_cps(concat2(src_dir, "\\unihan\\Unihan_IRGSources.txt"), fbuf, cp_present)
+    harvest_unihan_cps(concat2(src_dir, "\\unihan\\Unihan_NumericValues.txt"), fbuf, cp_present)
+    harvest_unihan_cps(concat2(src_dir, "\\unihan\\Unihan_OtherMappings.txt"), fbuf, cp_present)
+    harvest_unihan_cps(concat2(src_dir, "\\unihan\\Unihan_RadicalStrokeCounts.txt"), fbuf, cp_present)
+    harvest_unihan_cps(concat2(src_dir, "\\unihan\\Unihan_Readings.txt"), fbuf, cp_present)
+    harvest_unihan_cps(concat2(src_dir, "\\unihan\\Unihan_Variants.txt"), fbuf, cp_present)
+
+    # ---- 3. Parse Unihan_Readings.txt (kMandarin, kHanyuPinyin, kXHC1983, kHanyuPinlu, kDefinition) ----
+    var sz_rd: Int = load_mmap_into(concat2(src_dir, "\\unihan\\Unihan_Readings.txt"), fbuf)
+    if sz_rd > 0 then
+        var sz: Int = sz_rd
+        var buf: Buffer = fbuf
+        var pos: Int = 0
+        while pos < sz do
+            var le: Int = pos
+            while le < sz and to_int(buffer_get(buf, le)) != 10 do
+                le = le + 1
+            end
+            var lr: Int = le
+            if lr > pos and to_int(buffer_get(buf, lr - 1)) == 13 then
+                lr = lr - 1
+            end
+            if lr - pos > 5 and to_int(buffer_get(buf, pos)) == 85 and to_int(buffer_get(buf, pos + 1)) == 43 then
+                var t1: Int = pos + 2
+                while t1 < lr and to_int(buffer_get(buf, t1)) != 9 do
+                    t1 = t1 + 1
+                end
+                var t2: Int = t1 + 1
+                while t2 < lr and to_int(buffer_get(buf, t2)) != 9 do
+                    t2 = t2 + 1
+                end
+                var cp: Int = parse_hex_slice(buf, pos + 2, t1)
+                if cp >= 0 and cp < max_cp and t2 + 1 < lr then
+                    var va: Int = t2 + 1
+                    if slice_eq(buf, t1 + 1, t2, "kMandarin") then
+                        # Parse tokens right-to-left or collect up to 4 and insert reversed so first token is slot 0
+                        var m_pids: Buffer = buffer_new(32)
+                        var m_tones: Buffer = buffer_new(32)
+                        var mc: Int = 0
+                        var p: Int = va
+                        while p < lr and mc < 4 do
+                            while p < lr and to_int(buffer_get(buf, p)) == 32 do
+                                p = p + 1
+                            end
+                            var s: Int = p
+                            while p < lr and to_int(buffer_get(buf, p)) != 32 do
+                                p = p + 1
+                            end
+                            if p > s then
+                                parse_pinyin_tok(buf, s, p, kt_tmp, py_scr, bt_tmp, cp_tmp)
+                                var k64: Int = load_int(kt_tmp, 0)
+                                if k64 != 0 then
+                                    var rpid: Int = intern_pinyin(py_keys, py_ht, py_cnt, k64)
+                                    store_int(m_pids, mc * 8, rpid)
+                                    store_int(m_tones, mc * 8, load_int(kt_tmp, 8))
+                                    mc = mc + 1
+                                end
+                            end
+                        end
+                        var mi: Int = mc - 1
+                        while mi >= 0 do
+                            add_cp_reading(cp_rds, cp_rcnt, cp, load_int(m_pids, mi * 8), load_int(m_tones, mi * 8), true)
+                            mi = mi - 1
+                        end
+                    else
+                        if slice_eq(buf, t1 + 1, t2, "kHanyuPinyin") or slice_eq(buf, t1 + 1, t2, "kXHC1983") then
+                            var p: Int = va
+                            while p < lr do
+                                while p < lr and to_int(buffer_get(buf, p)) == 32 do
+                                    p = p + 1
+                                end
+                                var s: Int = p
+                                while p < lr and to_int(buffer_get(buf, p)) != 32 do
+                                    p = p + 1
+                                end
+                                var col: Int = s
+                                while col < p and to_int(buffer_get(buf, col)) != 58 do
+                                    col = col + 1
+                                end
+                                if col < p then
+                                    var q: Int = col + 1
+                                    while q < p do
+                                        var qs: Int = q
+                                        while q < p and to_int(buffer_get(buf, q)) != 44 do
+                                            q = q + 1
+                                        end
+                                        if q > qs then
+                                            parse_pinyin_tok(buf, qs, q, kt_tmp, py_scr, bt_tmp, cp_tmp)
+                                            var k64: Int = load_int(kt_tmp, 0)
+                                            if k64 != 0 then
+                                                var rpid: Int = intern_pinyin(py_keys, py_ht, py_cnt, k64)
+                                                add_cp_reading(cp_rds, cp_rcnt, cp, rpid, load_int(kt_tmp, 8), false)
+                                            end
+                                        end
+                                        q = q + 1
+                                    end
+                                end
+                            end
+                        else
+                            if slice_eq(buf, t1 + 1, t2, "kHanyuPinlu") then
+                                var p: Int = va
+                                while p < lr do
+                                    while p < lr and to_int(buffer_get(buf, p)) == 32 do
+                                        p = p + 1
+                                    end
+                                    var s: Int = p
+                                    while p < lr and to_int(buffer_get(buf, p)) != 32 do
+                                        p = p + 1
+                                    end
+                                    var lp: Int = s
+                                    while lp < p and to_int(buffer_get(buf, lp)) != 40 do
+                                        lp = lp + 1
+                                    end
+                                    if lp > s then
+                                        parse_pinyin_tok(buf, s, lp, kt_tmp, py_scr, bt_tmp, cp_tmp)
+                                        var k64: Int = load_int(kt_tmp, 0)
+                                        if k64 != 0 then
+                                            var rpid: Int = intern_pinyin(py_keys, py_ht, py_cnt, k64)
+                                            add_cp_reading(cp_rds, cp_rcnt, cp, rpid, load_int(kt_tmp, 8), false)
+                                        end
+                                    end
+                                end
+                            else
+                                if slice_eq(buf, t1 + 1, t2, "kDefinition") then
+                                    if cp >= l1_start and cp < l1_start + l1_count then
+                                        var idx: Int = cp - l1_start
+                                        if to_int(buffer_get(l1_gprio, idx)) == 0 then
+                                            append_gloss_clean(gloss_pool, pool_pos, buf, va, lr, 160, ol_tmp)
+                                            u32_set(l1_goff, idx * 4, load_int(ol_tmp, 0))
+                                            u32_set(l1_glen, idx * 4, load_int(ol_tmp, 8))
+                                            buffer_set(l1_gprio, idx, to_byte(1))
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            pos = le + 1
+        end
+    end
+
+    # ---- 4. Parse Unihan Radical & Stroke counts (kRSUnicode) ----
+    var rs_idx: Int = 0
+    while rs_idx < 2 do
+        var rs_p: Bytes = concat2(src_dir, "\\unihan\\Unihan_IRGSources.txt")
+        if rs_idx == 1 then
+            rs_p = concat2(src_dir, "\\unihan\\Unihan_RadicalStrokeCounts.txt")
+        end
+        var sz_rs: Int = load_mmap_into(rs_p, fbuf)
+        if sz_rs > 0 then
+            var sz: Int = sz_rs
+            var buf: Buffer = fbuf
+            var pos: Int = 0
+            while pos < sz do
+                var le: Int = pos
+                while le < sz and to_int(buffer_get(buf, le)) != 10 do
+                    le = le + 1
+                end
+                var lr: Int = le
+                if lr > pos and to_int(buffer_get(buf, lr - 1)) == 13 then
+                    lr = lr - 1
+                end
+                if lr - pos > 5 and to_int(buffer_get(buf, pos)) == 85 and to_int(buffer_get(buf, pos + 1)) == 43 then
+                    var t1: Int = pos + 2
+                    while t1 < lr and to_int(buffer_get(buf, t1)) != 9 do
+                        t1 = t1 + 1
+                    end
+                    var t2: Int = t1 + 1
+                    while t2 < lr and to_int(buffer_get(buf, t2)) != 9 do
+                        t2 = t2 + 1
+                    end
+                    if slice_eq(buf, t1 + 1, t2, "kRSUnicode") then
+                        var cp: Int = parse_hex_slice(buf, pos + 2, t1)
+                        if cp >= 0 and cp < max_cp and u16_get(cp_rs, cp * 2) == 0 then
+                            var va: Int = t2 + 1
+                            var sp: Int = va
+                            while sp < lr and to_int(buffer_get(buf, sp)) != 32 do
+                                sp = sp + 1
+                            end
+                            var dot: Int = va
+                            while dot < sp and to_int(buffer_get(buf, dot)) != 46 do
+                                dot = dot + 1
+                            end
+                            if dot < sp then
+                                var rad_e: Int = dot
+                                if rad_e > va and to_int(buffer_get(buf, rad_e - 1)) == 39 then
+                                    rad_e = rad_e - 1
+                                end
+                                var rad: Int = parse_dec_slice(buf, va, rad_e)
+                                var stk: Int = parse_dec_slice(buf, dot + 1, sp)
+                                if rad >= 0 then
+                                    if rad > 255 then
+                                        rad = 255
+                                    end
+                                    if stk < 0 then
+                                        stk = 0
+                                    end
+                                    if stk > 63 then
+                                        stk = 63
+                                    end
+                                    u16_set(cp_rs, cp * 2, bit_or(rad, bit_shl(stk, 8)))
+                                end
+                            end
+                        end
+                    end
+                end
+                pos = le + 1
+            end
+        end
+        rs_idx = rs_idx + 1
+    end
+
+    # ---- 5. Parse Unihan_Variants.txt (kSimplifiedVariant & kCompatibilityVariant) ----
+    var sz_vr: Int = load_mmap_into(concat2(src_dir, "\\unihan\\Unihan_Variants.txt"), fbuf)
+    if sz_vr > 0 then
+        var sz: Int = sz_vr
+        var buf: Buffer = fbuf
+        var pos: Int = 0
+        while pos < sz do
+            var le: Int = pos
+            while le < sz and to_int(buffer_get(buf, le)) != 10 do
+                le = le + 1
+            end
+            var lr: Int = le
+            if lr > pos and to_int(buffer_get(buf, lr - 1)) == 13 then
+                lr = lr - 1
+            end
+            if lr - pos > 5 and to_int(buffer_get(buf, pos)) == 85 and to_int(buffer_get(buf, pos + 1)) == 43 then
+                var t1: Int = pos + 2
+                while t1 < lr and to_int(buffer_get(buf, t1)) != 9 do
+                    t1 = t1 + 1
+                end
+                var t2: Int = t1 + 1
+                while t2 < lr and to_int(buffer_get(buf, t2)) != 9 do
+                    t2 = t2 + 1
+                end
+                var cp: Int = parse_hex_slice(buf, pos + 2, t1)
+                if cp >= 0 and cp < max_cp and t2 + 3 < lr and to_int(buffer_get(buf, t2 + 1)) == 85 and to_int(buffer_get(buf, t2 + 2)) == 43 then
+                    var ve: Int = t2 + 3
+                    while ve < lr and to_int(buffer_get(buf, ve)) != 32 and to_int(buffer_get(buf, ve)) != 60 do
+                        ve = ve + 1
+                    end
+                    var vcp: Int = parse_hex_slice(buf, t2 + 3, ve)
+                    if vcp > 0 and vcp < max_cp and vcp != cp then
+                        if slice_eq(buf, t1 + 1, t2, "kSimplifiedVariant") then
+                            u32_set(cp_simp, cp * 4, vcp)
+                            buffer_set(cp_trad, cp, to_byte(1))
+                        else
+                            if slice_eq(buf, t1 + 1, t2, "kCompatibilityVariant") then
+                                u32_set(cp_compat, cp * 4, vcp)
+                            end
+                        end
+                    end
+                end
+            end
+            pos = le + 1
+        end
+    end
+
+    # Propagate canonical readings/wubi/rs/simp to CJK Compatibility Ideographs
+    var ci_p: Int = 0
+    while ci_p < max_cp do
+        var ccp: Int = u32_get(cp_compat, ci_p * 4)
+        if ccp > 0 and ccp < max_cp then
+            if to_int(buffer_get(cp_rcnt, ci_p)) == 0 and to_int(buffer_get(cp_rcnt, ccp)) > 0 then
+                store_int(cp_rds, ci_p * 8, load_int(cp_rds, ccp * 8))
+                buffer_set(cp_rcnt, ci_p, buffer_get(cp_rcnt, ccp))
+            end
+            if u32_get(cp_wubi, ci_p * 4) == 0 and u32_get(cp_wubi, ccp * 4) != 0 then
+                u32_set(cp_wubi, ci_p * 4, u32_get(cp_wubi, ccp * 4))
+            end
+            if u16_get(cp_rs, ci_p * 2) == 0 and u16_get(cp_rs, ccp * 2) != 0 then
+                u16_set(cp_rs, ci_p * 2, u16_get(cp_rs, ccp * 2))
+            end
+            if u32_get(cp_simp, ci_p * 4) == 0 then
+                var csimp: Int = u32_get(cp_simp, ccp * 4)
+                if csimp > 0 then
+                    u32_set(cp_simp, ci_p * 4, csimp)
+                else
+                    u32_set(cp_simp, ci_p * 4, ccp)
+                end
+            end
+        end
+        ci_p = ci_p + 1
+    end
+
+    # ---- 6. Parse CC-CEDICT (cedict/cedict_ts.u8) ----
+    var cedict_word_cnt: Int = 0
+    var sz_ce: Int = load_mmap_into(concat2(src_dir, "\\cedict\\cedict_ts.u8"), fbuf)
+    if sz_ce > 0 then
+        var sz: Int = sz_ce
+        var buf: Buffer = fbuf
+        var pos: Int = 0
+        var w_cps: Buffer = buffer_new(64 * 8)
+        var t_cps: Buffer = buffer_new(64 * 8)
+        var p_pids: Buffer = buffer_new(64 * 8)
+        var p_tones: Buffer = buffer_new(64 * 8)
+        while pos < sz do
+            var le: Int = pos
+            while le < sz and to_int(buffer_get(buf, le)) != 10 do
+                le = le + 1
+            end
+            var lr: Int = le
+            if lr > pos and to_int(buffer_get(buf, lr - 1)) == 13 then
+                lr = lr - 1
+            end
+            if lr > pos and to_int(buffer_get(buf, pos)) != 35 then
+                # Format: TRAD SIMP [py1 py2 ...] /gloss.../
+                var sp1: Int = pos
+                while sp1 < lr and to_int(buffer_get(buf, sp1)) != 32 do
+                    sp1 = sp1 + 1
+                end
+                var s_a: Int = sp1 + 1
+                var sp2: Int = s_a
+                while sp2 < lr and to_int(buffer_get(buf, sp2)) != 32 do
+                    sp2 = sp2 + 1
+                end
+                var lb: Int = sp2
+                while lb < lr and to_int(buffer_get(buf, lb)) != 91 do
+                    lb = lb + 1
+                end
+                var rb: Int = lb + 1
+                while rb < lr and to_int(buffer_get(buf, rb)) != 93 do
+                    rb = rb + 1
+                end
+                var sl1: Int = rb + 1
+                while sl1 < lr and to_int(buffer_get(buf, sl1)) != 47 do
+                    sl1 = sl1 + 1
+                end
+                var sl2: Int = lr - 1
+                while sl2 > sl1 and to_int(buffer_get(buf, sl2)) != 47 do
+                    sl2 = sl2 - 1
+                end
+                if sp1 > pos and sp2 > s_a and rb > lb + 1 and sl2 > sl1 + 1 then
+                    # Decode trad & simp chars
+                    var tc_n: Int = 0
+                    var p: Int = pos
+                    while p < sp1 and tc_n < 16 do
+                        decode_utf8(buf, p, sp1, cp_tmp)
+                        store_int(t_cps, tc_n * 8, load_int(cp_tmp, 0))
+                        p = p + load_int(cp_tmp, 8)
+                        tc_n = tc_n + 1
+                    end
+                    var sc_n: Int = 0
+                    var all_bmp: Bool = true
+                    p = s_a
+                    while p < sp2 and sc_n < 16 do
+                        decode_utf8(buf, p, sp2, cp_tmp)
+                        var cpv: Int = load_int(cp_tmp, 0)
+                        if cpv < l1_start or cpv >= l1_start + l1_count then
+                            all_bmp = false
+                        end
+                        store_int(w_cps, sc_n * 8, cpv)
+                        p = p + load_int(cp_tmp, 8)
+                        sc_n = sc_n + 1
+                    end
+                    if tc_n == sc_n then
+                        var zi: Int = 0
+                        while zi < sc_n do
+                            var tc: Int = load_int(t_cps, zi * 8)
+                            var sc: Int = load_int(w_cps, zi * 8)
+                            if tc != sc and tc >= 13312 and tc < max_cp and u32_get(cp_simp, tc * 4) == 0 then
+                                u32_set(cp_simp, tc * 4, sc)
+                                buffer_set(cp_trad, tc, to_byte(1))
+                            end
+                            zi = zi + 1
+                        end
+                    end
+                    # Parse pinyin tokens inside [...]
+                    var pn: Int = 0
+                    var all_py_ok: Bool = true
+                    p = lb + 1
+                    while p < rb and pn < 16 do
+                        while p < rb and to_int(buffer_get(buf, p)) == 32 do
+                            p = p + 1
+                        end
+                        var ts: Int = p
+                        while p < rb and to_int(buffer_get(buf, p)) != 32 do
+                            p = p + 1
+                        end
+                        if p > ts then
+                            parse_pinyin_tok(buf, ts, p, kt_tmp, py_scr, bt_tmp, cp_tmp)
+                            var k64: Int = load_int(kt_tmp, 0)
+                            if k64 == 0 then
+                                all_py_ok = false
+                            else
+                                var rpid: Int = intern_pinyin(py_keys, py_ht, py_cnt, k64)
+                                store_int(p_pids, pn * 8, rpid)
+                                store_int(p_tones, pn * 8, load_int(kt_tmp, 8))
+                            end
+                            pn = pn + 1
+                        end
+                    end
+                    var ga: Int = sl1 + 1
+                    var gb: Int = sl2
+                    if sc_n == 1 then
+                        var cp1: Int = load_int(w_cps, 0)
+                        if pn >= 1 and all_py_ok then
+                            add_cp_reading(cp_rds, cp_rcnt, cp1, load_int(p_pids, 0), load_int(p_tones, 0), false)
+                        end
+                        if cp1 >= l1_start and cp1 < l1_start + l1_count then
+                            var idx1: Int = cp1 - l1_start
+                            var is_bad: Bool = slice_starts(buf, ga, gb, "variant of") or slice_starts(buf, ga, gb, "old variant") or slice_starts(buf, ga, gb, "surname ") or slice_contains(buf, ga, gb, "(archaic)") or slice_contains(buf, ga, gb, "used in place names")
+                            if not is_bad then
+                                var prim_pt: Int = u16_get(cp_rds, cp1 * 8)
+                                var this_pt: Int = 0
+                                if pn >= 1 and all_py_ok then
+                                    this_pt = pack_pyt(load_int(p_pids, 0), load_int(p_tones, 0), 0)
+                                end
+                                var prio: Int = 2
+                                if prim_pt != 0 and this_pt == prim_pt then
+                                    prio = 3
+                                end
+                                if prio > to_int(buffer_get(l1_gprio, idx1)) then
+                                    append_gloss_clean(gloss_pool, pool_pos, buf, ga, gb, 160, ol_tmp)
+                                    u32_set(l1_goff, idx1 * 4, load_int(ol_tmp, 0))
+                                    u32_set(l1_glen, idx1 * 4, load_int(ol_tmp, 8))
+                                    buffer_set(l1_gprio, idx1, to_byte(prio))
+                                end
+                            end
+                        end
+                    else
+                        if sc_n >= 2 and sc_n <= 8 and all_bmp and pn == sc_n and all_py_ok then
+                            var h62: Int = fnv64_utf8_slice(buf, s_a, sp2)
+                            var dom: Int = classify_domain_slice(buf, ga, gb)
+                            var is_sec: Int = 0
+                            if slice_starts(buf, ga, gb, "surname ") or slice_starts(buf, ga, gb, "old variant") then
+                                is_sec = 1
+                            end
+                            var packed_pyt: Int = 0
+                            var kci: Int = 0
+                            while kci < sc_n and kci < 4 do
+                                packed_pyt = bit_or(packed_pyt, bit_shl(bit_and(pack_pyt(load_int(p_pids, kci * 8), load_int(p_tones, kci * 8), 0), 65535), kci * 16))
+                                kci = kci + 1
+                            end
+                            var slot: Int = bit_and(h62, l2_ht_mask)
+                            while true do
+                                var existing: Int = load_int(l2_ht, slot * 32)
+                                if existing == 0 then
+                                    append_gloss_clean(gloss_pool, pool_pos, buf, ga, gb, 140, ol_tmp)
+                                    store_int(l2_ht, slot * 32 + 0, h62)
+                                    store_int(l2_ht, slot * 32 + 8, packed_pyt)
+                                    u32_set(l2_ht, slot * 32 + 16, dom)
+                                    var mlen_f: Int = bit_or(bit_or(bit_and(sc_n, 15), 16), bit_shl(is_sec, 8))
+                                    u32_set(l2_ht, slot * 32 + 20, mlen_f)
+                                    u32_set(l2_ht, slot * 32 + 24, load_int(ol_tmp, 0))
+                                    u32_set(l2_ht, slot * 32 + 28, load_int(ol_tmp, 8))
+                                    cedict_word_cnt = cedict_word_cnt + 1
+                                    l2_total = l2_total + 1
+                                    break
+                                end
+                                if existing == h62 then
+                                    var old_dom: Int = u32_get(l2_ht, slot * 32 + 16)
+                                    u32_set(l2_ht, slot * 32 + 16, bit_or(old_dom, dom))
+                                    var old_mf: Int = u32_get(l2_ht, slot * 32 + 20)
+                                    if bit_and(old_mf, 256) != 0 and is_sec == 0 then
+                                        append_gloss_clean(gloss_pool, pool_pos, buf, ga, gb, 140, ol_tmp)
+                                        store_int(l2_ht, slot * 32 + 8, packed_pyt)
+                                        u32_set(l2_ht, slot * 32 + 20, bit_and(old_mf, 255))
+                                        u32_set(l2_ht, slot * 32 + 24, load_int(ol_tmp, 0))
+                                        u32_set(l2_ht, slot * 32 + 28, load_int(ol_tmp, 8))
+                                    end
+                                    break
+                                end
+                                slot = bit_and(slot + 1, l2_ht_mask)
+                            end
+                        end
+                    end
+                end
+            end
+            pos = le + 1
+        end
+    end
+
+    # ---- 7. Load Rime Wubi86 original dict (single chars + unique 2..8-char words) ----
+    var wubi_words_added: Int = 0
+    var sz_wo: Int = load_mmap_into(concat2(src_dir, "\\wubi86.original.dict.yaml"), fbuf)
+    if sz_wo > 0 then
+        var sz: Int = sz_wo
+        var buf: Buffer = fbuf
+        var pos: Int = 0
+        var wcps: Buffer = buffer_new(16 * 8)
+        while pos < sz do
+            var le: Int = pos
+            while le < sz and to_int(buffer_get(buf, le)) != 10 do
+                le = le + 1
+            end
+            var lr: Int = le
+            if lr > pos and to_int(buffer_get(buf, lr - 1)) == 13 then
+                lr = lr - 1
+            end
+            if lr > pos then
+                var c0: Int = to_int(buffer_get(buf, pos))
+                if c0 != 35 and c0 != 45 and c0 != 46 and c0 != 32 and c0 != 9 then
+                    var tab: Int = pos
+                    while tab < lr and to_int(buffer_get(buf, tab)) != 9 do
+                        tab = tab + 1
+                    end
+                    if tab > pos and tab + 1 < lr then
+                        var tab2: Int = tab + 1
+                        while tab2 < lr and to_int(buffer_get(buf, tab2)) != 9 do
+                            tab2 = tab2 + 1
+                        end
+                        var wn: Int = 0
+                        var all_b: Bool = true
+                        var p: Int = pos
+                        while p < tab and wn < 10 do
+                            decode_utf8(buf, p, tab, cp_tmp)
+                            var cpv: Int = load_int(cp_tmp, 0)
+                            if cpv < l1_start or cpv >= l1_start + l1_count then
+                                all_b = false
+                            end
+                            store_int(wcps, wn * 8, cpv)
+                            p = p + load_int(cp_tmp, 8)
+                            wn = wn + 1
+                        end
+                        if wn == 1 then
+                            var cp1: Int = load_int(wcps, 0)
+                            if cp1 >= 0 and cp1 < max_cp and u32_get(cp_wubi, cp1 * 4) == 0 then
+                                var pk1: Int = pack_wubi_slice(buf, tab + 1, tab2)
+                                if pk1 > 0 then
+                                    u32_set(cp_wubi, cp1 * 4, pk1)
+                                    buffer_set(cp_present, cp1, to_byte(1))
+                                end
+                            end
+                        else
+                            if wn >= 2 and wn <= 8 and all_b then
+                                var h62: Int = fnv64_utf8_slice(buf, pos, tab)
+                                var slot: Int = bit_and(h62, l2_ht_mask)
+                                while true do
+                                    var ex: Int = load_int(l2_ht, slot * 32)
+                                    if ex == 0 then
+                                        var ppyt: Int = 0
+                                        var wi: Int = 0
+                                        while wi < wn and wi < 4 do
+                                            var cpi: Int = load_int(wcps, wi * 8)
+                                            var pt0: Int = u16_get(cp_rds, cpi * 8)
+                                            ppyt = bit_or(ppyt, bit_shl(bit_and(pt0, 4095), wi * 16))
+                                            wi = wi + 1
+                                        end
+                                        var code_s: Bytes = concat2("wubi86:", buffer_bytes(buf, tab + 1, tab2 - tab - 1))
+                                        append_gloss_bytes(gloss_pool, pool_pos, code_s, ol_tmp)
+                                        store_int(l2_ht, slot * 32 + 0, h62)
+                                        store_int(l2_ht, slot * 32 + 8, ppyt)
+                                        u32_set(l2_ht, slot * 32 + 16, 0)
+                                        u32_set(l2_ht, slot * 32 + 20, bit_or(bit_and(wn, 15), 16))
+                                        u32_set(l2_ht, slot * 32 + 24, load_int(ol_tmp, 0))
+                                        u32_set(l2_ht, slot * 32 + 28, load_int(ol_tmp, 8))
+                                        wubi_words_added = wubi_words_added + 1
+                                        l2_total = l2_total + 1
+                                        break
+                                    end
+                                    if ex == h62 then
+                                        break
+                                    end
+                                    slot = bit_and(slot + 1, l2_ht_mask)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            pos = le + 1
+        end
+    end
+
+    # ---- 8. Sort Pinyin Table Lexicographically & Build old_id -> canonical_id Remap ----
+    var n_py: Int = load_int(py_cnt, 0)
+    var order: Buffer = buffer_new((n_py + 2) * 8)
+    var pi: Int = 1
+    while pi <= n_py do
+        store_int(order, pi * 8, pi)
+        pi = pi + 1
+    end
+    pi = 2
+    while pi <= n_py do
+        var cur_id: Int = load_int(order, pi * 8)
+        var cur_k: Int = load_int(py_keys, cur_id * 8)
+        var pj: Int = pi - 1
+        while pj >= 1 and ascii8_less(cur_k, load_int(py_keys, load_int(order, pj * 8) * 8)) do
+            store_int(order, (pj + 1) * 8, load_int(order, pj * 8))
+            pj = pj - 1
+        end
+        store_int(order, (pj + 1) * 8, cur_id)
+        pi = pi + 1
+    end
+    var remap: Buffer = buffer_new(512 * 2)
+    var py_tbl_len: Int = (n_py + 1) * 8
+    var py_tbl: Buffer = buffer_new(py_tbl_len)
+    pi = 1
+    while pi <= n_py do
+        var old_id: Int = load_int(order, pi * 8)
+        u16_set(remap, old_id * 2, pi)
+        store_int(py_tbl, pi * 8, load_int(py_keys, old_id * 8))
+        pi = pi + 1
+    end
+
+    # ---- 9. Build L1 Hot Tables (20,992 BMP chars) ----
+    var l1_pack: Buffer = buffer_new(l1_count * 8)
+    var l1_aux: Buffer = buffer_new(l1_count * 8)
+    var l1_gloss_idx: Buffer = buffer_new(l1_count * 8)
+    var idx: Int = 0
+    while idx < l1_count do
+        var cp: Int = l1_start + idx
+        var rc: Int = to_int(buffer_get(cp_rcnt, cp))
+        var poly: Int = 0
+        if rc > 1 then
+            poly = 1
+        end
+        var py_id: Int = 0
+        var tone: Int = 0
+        if rc >= 1 then
+            var raw0: Int = u16_get(cp_rds, cp * 8)
+            py_id = u16_get(remap, bit_and(raw0, 511) * 2)
+            tone = bit_and(bit_shr(raw0, 9), 7)
+        end
+        var pyt0: Int = pack_pyt(py_id, tone, poly)
+        var wb: Int = u32_get(cp_wubi, cp * 4)
+        var rs_v: Int = u16_get(cp_rs, cp * 2)
+        var rad: Int = bit_and(rs_v, 255)
+        var stk: Int = bit_and(bit_shr(rs_v, 8), 63)
+        var is_t: Int = to_int(buffer_get(cp_trad, cp))
+        var stk_flg: Int = bit_or(bit_or(stk, bit_shl(is_t, 6)), bit_shl(poly, 7))
+        var val64: Int = bit_or(bit_or(pyt0, bit_shl(wb, 16)), bit_or(bit_shl(rad, 48), bit_shl(stk_flg, 56)))
+        store_int(l1_pack, idx * 8, val64)
+
+        var scp: Int = u32_get(cp_simp, cp * 4)
+        var alt1: Int = 0
+        if rc >= 2 then
+            var raw1: Int = u16_get(cp_rds, cp * 8 + 2)
+            alt1 = pack_pyt(u16_get(remap, bit_and(raw1, 511) * 2), bit_and(bit_shr(raw1, 9), 7), 1)
+        end
+        var alt2: Int = 0
+        if rc >= 3 then
+            var raw2: Int = u16_get(cp_rds, cp * 8 + 4)
+            alt2 = pack_pyt(u16_get(remap, bit_and(raw2, 511) * 2), bit_and(bit_shr(raw2, 9), 7), 1)
+        end
+        u32_set(l1_aux, idx * 8 + 0, scp)
+        u16_set(l1_aux, idx * 8 + 4, alt1)
+        u16_set(l1_aux, idx * 8 + 6, alt2)
+
+        u32_set(l1_gloss_idx, idx * 8 + 0, u32_get(l1_goff, idx * 4))
+        u32_set(l1_gloss_idx, idx * 8 + 4, u32_get(l1_glen, idx * 4))
+        idx = idx + 1
+    end
+
+    # ---- 10. Compact, Remap Pinyin IDs & Heapsort L2 Word Table ----
+    var l2_buf: Buffer = buffer_new(l2_total * 32 + 64)
+    var l2_w: Int = 0
+    var s_i: Int = 0
+    while s_i < l2_ht_cap do
+        var hk: Int = load_int(l2_ht, s_i * 32)
+        if hk != 0 then
+            var old_ppyt: Int = load_int(l2_ht, s_i * 32 + 8)
+            var new_ppyt: Int = 0
+            var ci: Int = 0
+            while ci < 4 do
+                var cell: Int = bit_and(bit_shr(old_ppyt, ci * 16), 65535)
+                if cell != 0 then
+                    var opid: Int = bit_and(cell, 511)
+                    var ot: Int = bit_and(bit_shr(cell, 9), 7)
+                    var npid: Int = u16_get(remap, opid * 2)
+                    new_ppyt = bit_or(new_ppyt, bit_shl(pack_pyt(npid, ot, 0), ci * 16))
+                end
+                ci = ci + 1
+            end
+            store_int(l2_buf, l2_w * 32 + 0, hk)
+            store_int(l2_buf, l2_w * 32 + 8, new_ppyt)
+            u32_set(l2_buf, l2_w * 32 + 16, u32_get(l2_ht, s_i * 32 + 16))
+            u32_set(l2_buf, l2_w * 32 + 20, bit_and(u32_get(l2_ht, s_i * 32 + 20), 255))
+            u32_set(l2_buf, l2_w * 32 + 24, u32_get(l2_ht, s_i * 32 + 24))
+            u32_set(l2_buf, l2_w * 32 + 28, u32_get(l2_ht, s_i * 32 + 28))
+            l2_w = l2_w + 1
+        end
+        s_i = s_i + 1
+    end
+    heapsort_l2(l2_buf, l2_w)
+
+    # ---- 11. Build L3 Extended CJK Table (sorted naturally by cp 0..212991!) ----
+    var l3_cnt: Int = 0
+    var cp_i: Int = 0
+    while cp_i < max_cp do
+        if cp_i < l1_start or cp_i >= l1_start + l1_count then
+            if to_int(buffer_get(cp_present, cp_i)) != 0 or to_int(buffer_get(cp_rcnt, cp_i)) > 0 or u32_get(cp_wubi, cp_i * 4) != 0 or u32_get(cp_simp, cp_i * 4) != 0 then
+                l3_cnt = l3_cnt + 1
+            end
+        end
+        cp_i = cp_i + 1
+    end
+    var l3_buf: Buffer = buffer_new(l3_cnt * 16 + 32)
+    var l3_w: Int = 0
+    cp_i = 0
+    while cp_i < max_cp do
+        if cp_i < l1_start or cp_i >= l1_start + l1_count then
+            if to_int(buffer_get(cp_present, cp_i)) != 0 or to_int(buffer_get(cp_rcnt, cp_i)) > 0 or u32_get(cp_wubi, cp_i * 4) != 0 or u32_get(cp_simp, cp_i * 4) != 0 then
+                var rc3: Int = to_int(buffer_get(cp_rcnt, cp_i))
+                var poly3: Int = 0
+                if rc3 > 1 then
+                    poly3 = 1
+                end
+                var py3: Int = 0
+                var t3: Int = 0
+                if rc3 >= 1 then
+                    var r03: Int = u16_get(cp_rds, cp_i * 8)
+                    py3 = u16_get(remap, bit_and(r03, 511) * 2)
+                    t3 = bit_and(bit_shr(r03, 9), 7)
+                end
+                var pyt3: Int = pack_pyt(py3, t3, poly3)
+                var wb3: Int = u32_get(cp_wubi, cp_i * 4)
+                var rs3: Int = u16_get(cp_rs, cp_i * 2)
+                var rad3: Int = bit_and(rs3, 255)
+                var stk3: Int = bit_and(bit_shr(rs3, 8), 63)
+                var is_t3: Int = to_int(buffer_get(cp_trad, cp_i))
+                var sf3: Int = bit_or(bit_or(stk3, bit_shl(is_t3, 6)), bit_shl(poly3, 7))
+                var v64_3: Int = bit_or(bit_or(pyt3, bit_shl(wb3, 16)), bit_or(bit_shl(rad3, 48), bit_shl(sf3, 56)))
+                u32_set(l3_buf, l3_w * 16 + 0, cp_i)
+                u32_set(l3_buf, l3_w * 16 + 4, u32_get(cp_simp, cp_i * 4))
+                store_int(l3_buf, l3_w * 16 + 8, v64_3)
+                l3_w = l3_w + 1
+            end
+        end
+        cp_i = cp_i + 1
+    end
+
+    # ---- 12. Assemble 64-byte aligned HZ52 Binary + IEEE CRC-32 ----
+    var gloss_len: Int = load_int(pool_pos, 0)
+    var hdr_len: Int = 128
+    var l1_pack_off: Int = hdr_len
+    var l1_aux_off: Int = align64(l1_pack_off + l1_count * 8)
+    var l1_gloss_off: Int = align64(l1_aux_off + l1_count * 8)
+    var py_tbl_off: Int = align64(l1_gloss_off + l1_count * 8)
+    var l2_word_off: Int = align64(py_tbl_off + py_tbl_len)
+    var l3_ext_off: Int = align64(l2_word_off + l2_w * 32)
+    var l2_gloss_off: Int = align64(l3_ext_off + l3_w * 16)
+    var total_bytes: Int = align64(l2_gloss_off + gloss_len)
+
+    var out: Buffer = buffer_new(total_bytes)
+    var _c1: Int = fm.os_memcpy_raw(c_buffer_address(out) + l1_pack_off, c_buffer_address(l1_pack), l1_count * 8)
+    var _c2: Int = fm.os_memcpy_raw(c_buffer_address(out) + l1_aux_off, c_buffer_address(l1_aux), l1_count * 8)
+    var _c3: Int = fm.os_memcpy_raw(c_buffer_address(out) + l1_gloss_off, c_buffer_address(l1_gloss_idx), l1_count * 8)
+    var _c4: Int = fm.os_memcpy_raw(c_buffer_address(out) + py_tbl_off, c_buffer_address(py_tbl), py_tbl_len)
+    var _c5: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2_word_off, c_buffer_address(l2_buf), l2_w * 32)
+    var _c6: Int = fm.os_memcpy_raw(c_buffer_address(out) + l3_ext_off, c_buffer_address(l3_buf), l3_w * 16)
+    var _c7: Int = fm.os_memcpy_raw(c_buffer_address(out) + l2_gloss_off, c_buffer_address(gloss_pool), gloss_len)
+
+    var crc_val: Int = bit_and(crc.compute_buffer(out, hdr_len, total_bytes - hdr_len), 4294967295)
+    # Header: "HZ52\0\0\0\0" + 15 x u64
+    buffer_set(out, 0, to_byte(72))
+    buffer_set(out, 1, to_byte(90))
+    buffer_set(out, 2, to_byte(53))
+    buffer_set(out, 3, to_byte(50))
+    store_int(out, 8, 2)
+    store_int(out, 16, l1_count)
+    store_int(out, 24, l1_pack_off)
+    store_int(out, 32, l1_aux_off)
+    store_int(out, 40, py_tbl_off)
+    store_int(out, 48, n_py + 1)
+    store_int(out, 56, l2_word_off)
+    store_int(out, 64, l2_w)
+    store_int(out, 72, l2_gloss_off)
+    store_int(out, 80, gloss_len)
+    store_int(out, 88, l3_ext_off)
+    store_int(out, 96, l3_w)
+    store_int(out, 104, l1_gloss_off)
+    store_int(out, 112, total_bytes)
+    store_int(out, 120, crc_val)
+
+    var wrc: Int = fm.write_buffer_overwrite(out_path, out, total_bytes)
+    if wrc != 0 then
+        out_ln("FAIL write_buffer_overwrite")
+        return 1
+    end
+    var dt_ms: Int = (monotonic_ns() - t0) / 1000000
+    out_s("HZ52_BUILD_OK bytes=")
+    out_s(int_bytes(total_bytes))
+    out_s(" l1=")
+    out_s(int_bytes(l1_count))
+    out_s(" l3=")
+    out_s(int_bytes(l3_w))
+    out_s(" total_cjk=")
+    out_s(int_bytes(l1_count + l3_w))
+    out_s(" l2_words=")
+    out_s(int_bytes(l2_w))
+    out_s(" (cedict=")
+    out_s(int_bytes(cedict_word_cnt))
+    out_s(" wubi=")
+    out_s(int_bytes(wubi_words_added))
+    out_s(") py_syllables=")
+    out_s(int_bytes(n_py))
+    out_s(" crc32=")
+    out_s(int_bytes(crc_val))
+    out_s(" elapsed_ms=")
+    out_ln(int_bytes(dt_ms))
+    return 0
+end

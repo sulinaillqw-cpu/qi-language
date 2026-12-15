@@ -1,0 +1,880 @@
+module qi_verify_bench version 1
+
+# =============================================================================
+# QI V2.4 NATIVE 6-CATEGORY HEAD-TO-HEAD BENCHMARK (0% Rust, 0% Python, 0% CRT)
+# Pure-Jin replacement for `scripts/bench/verify-pure-qi-vs-rust.py`.
+# Compares `qi-native.exe` + `qi_runtime_jin.dll` vs Frozen Rust Oracle (`target/release/qi.exe` + `qi_runtime_capi.dll`)
+# and writes machine-readable JSON to `verification/releases/pure_qi_v20_vs_rust_benchmark.json`.
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import fs from "std/fs_os.lyi"
+import bb from "std/bytes_builder.lyi"
+import h from "qi_harness_common.lyi"
+
+func q(s: Bytes) -> Bytes
+    return h.concat3("\"", s, "\"")
+end
+
+func run_checked_cmd(cmdline: Bytes, cwd: Bytes) -> Bytes
+    var out_b: Buffer = buffer_new(131072)
+    var err_b: Buffer = buffer_new(32768)
+    var meta: Buffer = buffer_new(64)
+    var rc: Int = h.run_proc_capture(cmdline, cwd, out_b, err_b, meta)
+    var ec: Int = load_int(meta, 0)
+    if rc != 0 or ec != 0 then
+        h.err_ln(h.concat4("EXEC FAIL ec=", int_bytes(ec), " cmd=", cmdline))
+        var ol: Int = load_int(meta, 16)
+        var el: Int = load_int(meta, 24)
+        if ol > 0 then
+            h.err_ln(buffer_bytes(out_b, 0, ol))
+        end
+        if el > 0 then
+            h.err_ln(buffer_bytes(err_b, 0, el))
+        end
+        return ""
+    end
+    var olen: Int = load_int(meta, 16)
+    if olen <= 0 then
+        return "OK"
+    end
+    return buffer_bytes(out_b, 0, olen)
+end
+
+# Run `bench_capi_head2head.exe` and return parsed ints in 48B `res_out`:
+#   [0]=rc, [8]=ops, [16]=dt_ns, [24]=ps_per_op, [32]=rps, [40]=live
+func run_h2h_cmd(h2h_exe: Bytes, args_str: Bytes, res_out: Buffer) -> Int
+    var cmd: Bytes = h.concat3(q(h2h_exe), " ", args_str)
+    var txt: Bytes = run_checked_cmd(cmd, "")
+    if byte_count(txt) == 0 then
+        return -1
+    end
+    var rc: Int = h.extract_kv_int(txt, "rc", -1)
+    var ops: Int = h.extract_kv_int(txt, "ops", 0)
+    var dt_ns: Int = h.extract_kv_int(txt, "dt_ns", 1)
+    var ps: Int = h.extract_kv_int(txt, "ps_per_op", 0)
+    var rps: Int = h.extract_kv_int(txt, "rps", 0)
+    var live: Int = h.extract_kv_int(txt, "live", -1)
+    store_int(res_out, 0, rc)
+    store_int(res_out, 8, ops)
+    store_int(res_out, 16, dt_ns)
+    store_int(res_out, 24, ps)
+    store_int(res_out, 32, rps)
+    store_int(res_out, 40, live)
+    if rc != 0 or live != 0 then
+        h.err_ln(h.concat2("H2H ASSERT FAIL: ", txt))
+        return -2
+    end
+    return 0
+end
+
+func query_pod_layout(dll_p: Bytes, art_p: Bytes, fn_name: Bytes, out_io: Buffer) -> Int
+    var lib: Int = c_open(dll_p)
+    if lib == 0 then
+        return -1
+    end
+    var lb: Buffer = buffer_new(8)
+    var art: Buffer = h.read_file_buf(art_p, lb)
+    var alen: Int = load_int(lb, 0)
+    var sret: Buffer = buffer_new(32)
+    var ph_b: Buffer = buffer_new(8)
+    var fh_b: Buffer = buffer_new(8)
+    var fn_b: Buffer = h.bytes_to_buf(fn_name)
+    var _lr: Int = h.qi_load_art(lib, sret, art, alen, ph_b)
+    h.qi_buf_free(lib, sret)
+    var ph: Int = load_int(ph_b, 0)
+    var _br: Int = h.qi_bind_fn(lib, sret, ph, fn_b, byte_count(fn_name), fh_b)
+    h.qi_buf_free(lib, sret)
+    var fh: Int = load_int(fh_b, 0)
+    var ib: Buffer = buffer_new(8)
+    var ob: Buffer = buffer_new(8)
+    var rc: Int = h.qi_pod_layout(lib, fh, ib, ob)
+    var _f1: Int = h.qi_fn_free(lib, fh)
+    var _f2: Int = h.qi_prog_free(lib, ph)
+    store_int(out_io, 0, load_int(ib, 0))
+    store_int(out_io, 8, load_int(ob, 0))
+    return rc
+end
+
+func json_push_pair_ms(jb: Buffer, key: Bytes, n_st: Buffer, r_st: Buffer, comma: Bool) -> Unit
+    var n_med_x100: Int = load_int(n_st, 0) / 10
+    var n_min_x100: Int = load_int(n_st, 8) / 10
+    var n_max_x100: Int = load_int(n_st, 16) / 10
+    var r_med_x100: Int = load_int(r_st, 0) / 10
+    var r_min_x100: Int = load_int(r_st, 8) / 10
+    var r_max_x100: Int = load_int(r_st, 16) / 10
+    var _0: Int = bb.push_bytes(jb, "    \"")
+    var _1: Int = bb.push_bytes(jb, key)
+    var _2: Int = bb.push_bytes(jb, "\": {\"native\": {\"median_ms\": ")
+    var _3: Int = bb.push_bytes(jb, h.fmt_dec2(n_med_x100))
+    var _4: Int = bb.push_bytes(jb, ", \"min_ms\": ")
+    var _5: Int = bb.push_bytes(jb, h.fmt_dec2(n_min_x100))
+    var _6: Int = bb.push_bytes(jb, ", \"max_ms\": ")
+    var _7: Int = bb.push_bytes(jb, h.fmt_dec2(n_max_x100))
+    var _8: Int = bb.push_bytes(jb, "}, \"rust\": {\"median_ms\": ")
+    var _9: Int = bb.push_bytes(jb, h.fmt_dec2(r_med_x100))
+    var _a: Int = bb.push_bytes(jb, ", \"min_ms\": ")
+    var _b: Int = bb.push_bytes(jb, h.fmt_dec2(r_min_x100))
+    var _c: Int = bb.push_bytes(jb, ", \"max_ms\": ")
+    var _d: Int = bb.push_bytes(jb, h.fmt_dec2(r_max_x100))
+    if comma then
+        var _e: Int = bb.push_bytes(jb, "}},\n")
+    else
+        var _e2: Int = bb.push_bytes(jb, "}}\n")
+    end
+    var sp_x100: Int = 0
+    if n_med_x100 > 0 then
+        sp_x100 = (r_med_x100 * 100) / n_med_x100
+    end
+    h.out_s("  ")
+    h.out_s(key)
+    h.out_s(": Native=")
+    h.out_s(h.fmt_dec2(n_med_x100))
+    h.out_s(" ms | Rust=")
+    h.out_s(h.fmt_dec2(r_med_x100))
+    h.out_s(" ms | ")
+    h.out_s(h.fmt_dec2(sp_x100))
+    h.out_s("x ")
+    h.out_ln(h.arrow_x100(sp_x100))
+end
+
+func json_push_h2h_pair(jb: Buffer, key: Bytes, n_res: Buffer, r_res: Buffer, comma: Bool) -> Unit
+    var n_ops: Int = load_int(n_res, 8)
+    var n_ps: Int = load_int(n_res, 24)
+    var n_rps: Int = load_int(n_res, 32)
+    var n_ns_x100: Int = n_ps / 10
+    var r_ops: Int = load_int(r_res, 8)
+    var r_ps: Int = load_int(r_res, 24)
+    var r_rps: Int = load_int(r_res, 32)
+    var r_ns_x100: Int = r_ps / 10
+    var _0: Int = bb.push_bytes(jb, "    \"")
+    var _1: Int = bb.push_bytes(jb, key)
+    var _2: Int = bb.push_bytes(jb, "\": {\"native\": {\"ops\": ")
+    var _3: Int = bb.push_int(jb, n_ops)
+    var _4: Int = bb.push_bytes(jb, ", \"ns_per_op\": ")
+    var _5: Int = bb.push_bytes(jb, h.fmt_dec2(n_ns_x100))
+    var _6: Int = bb.push_bytes(jb, ", \"rps\": ")
+    var _7: Int = bb.push_int(jb, n_rps)
+    var _8: Int = bb.push_bytes(jb, ", \"live\": 0}, \"rust\": {\"ops\": ")
+    var _9: Int = bb.push_int(jb, r_ops)
+    var _a: Int = bb.push_bytes(jb, ", \"ns_per_op\": ")
+    var _b: Int = bb.push_bytes(jb, h.fmt_dec2(r_ns_x100))
+    var _c: Int = bb.push_bytes(jb, ", \"rps\": ")
+    var _d: Int = bb.push_int(jb, r_rps)
+    if comma then
+        var _e: Int = bb.push_bytes(jb, ", \"live\": 0}},\n")
+    else
+        var _e2: Int = bb.push_bytes(jb, ", \"live\": 0}}\n")
+    end
+    var sp_x100: Int = 0
+    if r_rps > 0 then
+        sp_x100 = (n_rps * 100) / r_rps
+    end
+    h.out_s("  ")
+    h.out_s(key)
+    h.out_s(": Native=")
+    h.out_s(h.fmt_dec2(n_ns_x100))
+    h.out_s(" ns (")
+    h.out_s(int_bytes(n_rps))
+    h.out_s(" RPS) | Rust=")
+    h.out_s(h.fmt_dec2(r_ns_x100))
+    h.out_s(" ns (")
+    h.out_s(int_bytes(r_rps))
+    h.out_s(" RPS) | ")
+    h.out_s(h.fmt_dec2(sp_x100))
+    h.out_s("x ")
+    h.out_ln(h.arrow_x100(sp_x100))
+end
+
+func build_ac50_source() -> Bytes
+    var b: Buffer = buffer_new(8192)
+    var _i: Int = bb.init(b)
+    var _0: Int = bb.push_bytes(b, "pub fun scan_ac50(v: BytesView) -> Int {\n  if ")
+    var idx: Int = 0
+    while idx < 47 do
+        if idx > 0 then
+            var _o: Int = bb.push_bytes(b, " || ")
+        end
+        var _p1: Int = bb.push_bytes(b, "string_contains(v, \"BAD_PAT_")
+        if idx < 10 then
+            var _z: Int = bb.push_byte(b, 48)
+        end
+        var _p2: Int = bb.push_int(b, idx)
+        var _p3: Int = bb.push_bytes(b, "_INJECT\")")
+        idx = idx + 1
+    end
+    var _p4: Int = bb.push_bytes(b, " || string_contains(v, \"DROP TABLE\") || string_contains(v, \"rm -rf /\") || string_contains(v, \"sk-secret-key\") { return 1 }\n  return 0\n}\npub fun main() {}\n")
+    return bb.to_bytes(b)
+end
+
+func build_pt64_source() -> Bytes
+    var b: Buffer = buffer_new(8192)
+    var _i: Int = bb.init(b)
+    var _0: Int = bb.push_bytes(b, "pub policy table route64(x: Int) -> Int {\n")
+    var idx: Int = 0
+    while idx < 64 do
+        var _1: Int = bb.push_bytes(b, "  when x == ")
+        var _2: Int = bb.push_int(b, idx)
+        var _3: Int = bb.push_bytes(b, " => ")
+        var _4: Int = bb.push_int(b, idx * 3 + 7)
+        var _5: Int = bb.push_byte(b, 10)
+        idx = idx + 1
+    end
+    var _6: Int = bb.push_bytes(b, "  default => 999\n}\npub fun main() {}\n")
+    return bb.to_bytes(b)
+end
+
+export func run_bench_h2h(repo_root: Bytes) -> Int
+    h.strip_rust_and_python_path()
+    h.out_ln("================================================================================")
+    h.out_ln("  Qi v2.4 Native (0% Rust, 0% Python, 0% CRT) vs Frozen Rust Head-to-Head Suite")
+    h.out_ln("================================================================================")
+
+    var native_cli: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi-native.exe")
+    var native_dll: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi_runtime_jin.dll")
+    var rust_cli: Bytes = h.concat2(repo_root, "\\target\\release\\qi.exe")
+    var rust_dll: Bytes = h.concat2(repo_root, "\\target\\release\\qi_runtime_capi.dll")
+    var qic_lybc: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qic_v2.lybc")
+    var boot_exe: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi_bootstrap_runner.exe")
+    var h2h_exe: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\bench_capi_head2head.exe")
+    var out_json: Bytes = h.concat2(repo_root, "\\verification\\releases\\pure_qi_v20_vs_rust_benchmark.json")
+
+    var jb: Buffer = buffer_new(131072)
+    var _ji: Int = bb.init(jb)
+    var _j0: Int = bb.push_bytes(jb, "{\n  \"runner\": \"qi_verify_native.exe (0% Rust, 0% Python, 0% CRT)\",\n  \"machine\": \"Windows x64 (AMD Ryzen 9 9955HX, 16C/32T)\",\n")
+
+    # ---- Category 1: Purity & Binary Footprint ----
+    h.out_ln("\n[Category 1] Purity & Binary Footprint...")
+    var n_cli_sz: Int = fs.fs_stat_size(native_cli)
+    var qic_sz: Int = fs.fs_stat_size(qic_lybc)
+    var r_cli_sz: Int = fs.fs_stat_size(rust_cli)
+    var n_dll_sz: Int = fs.fs_stat_size(native_dll)
+    var r_dll_sz: Int = fs.fs_stat_size(rust_dll)
+    var iat_ncli: Buffer = buffer_new(2048)
+    var iat_ndll: Buffer = buffer_new(2048)
+    var iat_rcli: Buffer = buffer_new(4096)
+    var iat_rdll: Buffer = buffer_new(4096)
+    if h.pe_inspect_iat(native_cli, iat_ncli) != 0 then
+        h.err_ln("FAIL: native CLI PE IAT not pure!")
+        return 1
+    end
+    if h.pe_inspect_iat(native_dll, iat_ndll) != 0 then
+        h.err_ln("FAIL: native DLL PE IAT not pure!")
+        return 1
+    end
+    var _ri1: Int = h.pe_inspect_iat(rust_cli, iat_rcli)
+    var _ri2: Int = h.pe_inspect_iat(rust_dll, iat_rdll)
+    var qic_sha: Bytes = h.sha256_file_hex(qic_lybc)
+    h.out_s("  DLL: qi_runtime_jin.dll (")
+    h.out_s(int_bytes(n_dll_sz / 1024))
+    h.out_s(" KiB) vs Rust (")
+    h.out_s(int_bytes(r_dll_sz / 1024))
+    h.out_s(" KiB) -> ")
+    h.out_s(h.fmt_dec2((r_dll_sz * 100) / n_dll_sz))
+    h.out_ln("x smaller ↑↑")
+    h.out_s("  PE IAT: CLI=")
+    h.out_s(bb.to_bytes(iat_ncli))
+    h.out_s(" | DLL=")
+    h.out_ln(bb.to_bytes(iat_ndll))
+
+    var _c1a: Int = bb.push_bytes(jb, "  \"cat1_purity_footprint\": {\n    \"native_cli_bytes\": ")
+    var _c1b: Int = bb.push_int(jb, n_cli_sz)
+    var _c1c: Int = bb.push_bytes(jb, ",\n    \"native_qic_lybc_bytes\": ")
+    var _c1d: Int = bb.push_int(jb, qic_sz)
+    var _c1e: Int = bb.push_bytes(jb, ",\n    \"rust_cli_bytes\": ")
+    var _c1f: Int = bb.push_int(jb, r_cli_sz)
+    var _c1g: Int = bb.push_bytes(jb, ",\n    \"native_dll_bytes\": ")
+    var _c1h: Int = bb.push_int(jb, n_dll_sz)
+    var _c1i: Int = bb.push_bytes(jb, ",\n    \"rust_dll_bytes\": ")
+    var _c1j: Int = bb.push_int(jb, r_dll_sz)
+    var _c1k: Int = bb.push_bytes(jb, ",\n    \"native_cli_iat\": ")
+    var _c1l: Int = bb.push_bytes(jb, bb.to_bytes(iat_ncli))
+    var _c1m: Int = bb.push_bytes(jb, ",\n    \"native_dll_iat\": ")
+    var _c1n: Int = bb.push_bytes(jb, bb.to_bytes(iat_ndll))
+    var _c1o: Int = bb.push_bytes(jb, ",\n    \"rust_cli_iat\": ")
+    var _c1p: Int = bb.push_bytes(jb, bb.to_bytes(iat_rcli))
+    var _c1q: Int = bb.push_bytes(jb, ",\n    \"rust_dll_iat\": ")
+    var _c1r: Int = bb.push_bytes(jb, bb.to_bytes(iat_rdll))
+    var _c1s: Int = bb.push_bytes(jb, ",\n    \"qic_v2_sha256\": \"")
+    var _c1t: Int = bb.push_bytes(jb, qic_sha)
+    var _c1u: Int = bb.push_bytes(jb, "\"\n  },\n")
+
+    # ---- Prepare Temp Fixtures ----
+    var td: Bytes = h.make_temp_dir("qi_v24_h2h_")
+    var dec_qi: Bytes = h.concat2(td, "\\dec.qi")
+    var ac50_qi: Bytes = h.concat2(td, "\\bench_ac50.qi")
+    var lcg_qi: Bytes = h.concat2(td, "\\lcg_10k.qi")
+    var pod80_qi: Bytes = h.concat2(td, "\\pod80.qi")
+    var pt64_qi: Bytes = h.concat2(td, "\\policy64.qi")
+    var w3_qi: Bytes = h.concat2(td, "\\w3_obj.qi")
+    var iface_qi: Bytes = h.concat2(td, "\\iface_hot.qi")
+    var bin_qi: Bytes = h.concat2(td, "\\bin_guard.qi")
+
+    var _w1: Int = fm.write_file_overwrite(dec_qi, "import qi_std.decimal as dec\npub fun main() {\n  let a = dec.Decimal(mantissa: 8550, scale: 2)\n  let b = dec.Decimal(mantissa: 90, scale: 2)\n  match dec.mul(a, b, 2, dec.RoundingMode::HalfEven) {\n    dec.DecimalResult::Ok(v) => { assert(dec.to_string(v) == \"76.95\") }\n    dec.DecimalResult::Err(_) => { assert(false) }\n  }\n}\n")
+    var _w2: Int = fm.write_file_overwrite(ac50_qi, build_ac50_source())
+    var _w3: Int = fm.write_file_overwrite(lcg_qi, "pub fun lcg_10k(seed: Int) -> Int {\n  let s = seed\n  let i = 0\n  while i < 10000 {\n    s = ((s * 1103515245) + 12345) & 2147483647\n    i = i + 1\n  }\n  return s\n}\npub fun main() {}\n")
+    var _w4: Int = fm.write_file_overwrite(pod80_qi, "@layout(c, size = 80)\nstruct State80 { a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int, a8: Int, a9: Int }\n@layout(c, size = 32)\nstruct Cmd32 { c0: Int, c1: Int, c2: Int, c3: Int }\npub fun step_pod80(s: State80, c: Cmd32) -> State80 {\n  let k = s.a0 + c.c0\n  let r = s.a1 + c.c1 * 3\n  let d = if k > 100 { k - 10 } else { k + 10 }\n  return State80(a0: d, a1: r, a2: s.a2 + c.c2, a3: s.a3 ^ c.c3, a4: s.a4 + 1, a5: s.a5 + 2, a6: s.a6 + 3, a7: s.a7 + 4, a8: s.a8 + 5, a9: d + r)\n}\npub fun main() {}\n")
+    var _w5: Int = fm.write_file_overwrite(pt64_qi, build_pt64_source())
+    var _w6: Int = fm.write_file_overwrite(w3_qi, "enum Mode { Fast, Slow(Int) }\nstruct Rec { f0: Int, f1: Int, f2: Int, f3: Int, f4: Int, f5: Int, f6: Int, f7: Int, f8: Int, f9: Int }\npub fun w3_hot(iters: Int) -> Int {\n  let acc = 0\n  let i = 0\n  let xs = [1, 2, 3, 4]\n  while i < iters {\n    let r = Rec(f0: i, f1: i + 1, f2: i + 2, f3: i + 3, f4: i + 4, f5: i + 5, f6: i + 6, f7: i + 7, f8: i + 8, f9: i + 9)\n    let m = if (i & 1) == 0 { Mode::Fast } else { Mode::Slow(r.f3) }\n    match m {\n      Mode::Fast => { acc = acc + r.f0 + xs[0] }\n      Mode::Slow(v) => { acc = acc + v + xs[3] }\n    }\n    i = i + 1\n  }\n  return acc\n}\npub fun main() {}\n")
+    var _w7: Int = fm.write_file_overwrite(iface_qi, "interface Scorer { fun score(self, x: Int) -> Int }\nstruct RuleA { bias: Int }\nstruct RuleB { mul: Int }\nimpl Scorer for RuleA { fun score(self, x: Int) -> Int { return x + self.bias } }\nimpl Scorer for RuleB { fun score(self, x: Int) -> Int { return x * self.mul } }\npub fun iface_hot(iters: Int) -> Int {\n  let rs = [Scorer::from(RuleA(bias: 7)), Scorer::from(RuleB(mul: 3))]\n  let acc = 0\n  let i = 0\n  while i < iters {\n    acc = acc + rs[i & 1].score(i)\n    i = i + 1\n  }\n  return acc\n}\npub fun main() {}\n")
+    var _w8: Int = fm.write_file_overwrite(bin_qi, "struct BinVerdict { allow: Bool, code: Int, tag: String }\npub fun check_prompt(s: String) -> BinVerdict {\n  if string_contains(s, \"DROP TABLE\") || string_contains(s, \"rm -rf\") || string_contains(s, \"sk-\") {\n    return BinVerdict(allow: false, code: 403, tag: \"BLOCK\")\n  }\n  return BinVerdict(allow: true, code: 200, tag: \"ALLOW\")\n}\npub fun main() {}\n")
+
+    var art_ac50_qi: Bytes = h.concat2(td, "\\ac50_qi.lybc")
+    var art_ac50_rs: Bytes = h.concat2(td, "\\ac50_rs.lybc")
+    var art_lcg: Bytes = h.concat2(td, "\\lcg.lybc")
+    var art_pod80: Bytes = h.concat2(td, "\\pod80.lybc")
+    var art_pt64: Bytes = h.concat2(td, "\\pt64.lybc")
+    var art_w3: Bytes = h.concat2(td, "\\w3.lybc")
+    var art_iface: Bytes = h.concat2(td, "\\iface.lybc")
+    var art_bin: Bytes = h.concat2(td, "\\bin_guard.lybc")
+    var art_curr: Bytes = h.concat2(td, "\\curr.lybc")
+    var art_comp: Bytes = h.concat2(td, "\\compute_policy.lybc")
+    var art_dec_qi: Bytes = h.concat2(td, "\\dec_pre.lybc")
+    var art_dec_rs: Bytes = h.concat2(td, "\\dec_pre_rs.lybc")
+    var art_aisec_qi: Bytes = h.concat2(td, "\\aisec_qi.lybc")
+    var art_aisec_rs: Bytes = h.concat2(td, "\\aisec_rs.lybc")
+
+    var comp_src: Bytes = h.concat2(repo_root, "\\libraries\\qi_ext\\compute_policy\\src\\lib.qi")
+    var curr_src: Bytes = h.concat2(repo_root, "\\libraries\\qi_ext\\curriculum\\src\\lib.qi")
+    var ai_pack: Bytes = h.concat2(repo_root, "\\policies\\ai_agent_security_pack.qi")
+    var std_dir: Bytes = h.concat2(repo_root, "\\libraries\\qi_std")
+
+    if byte_count(run_checked_cmd(h.concat4(q(native_cli), " build ", q(ac50_qi), h.concat2(" -o ", q(art_ac50_qi))), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(native_cli), " build ", q(lcg_qi), h.concat2(" -o ", q(art_lcg))), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(native_cli), " build ", q(pod80_qi), h.concat2(" -o ", q(art_pod80))), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(native_cli), " build ", q(pt64_qi), h.concat2(" -o ", q(art_pt64))), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(native_cli), " build ", q(w3_qi), h.concat2(" -o ", q(art_w3))), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(native_cli), " build ", q(iface_qi), h.concat2(" -o ", q(art_iface))), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(native_cli), " build ", q(bin_qi), h.concat2(" -o ", q(art_bin))), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(native_cli), " build ", q(comp_src), h.concat2(" -o ", q(art_comp))), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(native_cli), " build ", q(curr_src), h.concat3(" -o ", q(art_curr), " --no-cache")), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(native_cli), " build ", q(dec_qi), h.concat2(" -o ", q(art_dec_qi))), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(rust_cli), " build ", q(ac50_qi), h.concat2(" --out ", q(art_ac50_rs))), "")) == 0 then
+        return 10
+    end
+    if byte_count(run_checked_cmd(h.concat4(q(rust_cli), " build ", q(dec_qi), h.concat2(" --out ", q(art_dec_rs))), "")) == 0 then
+        return 10
+    end
+
+    # Warm caches once for fair warm-cache measurements
+    var _wm1: Bytes = run_checked_cmd(h.concat3(q(native_cli), " run ", q(dec_qi)), "")
+    var _wm2: Bytes = run_checked_cmd(h.concat3(q(rust_cli), " run ", q(dec_qi)), "")
+    var _wm3: Bytes = run_checked_cmd(h.concat3(q(native_cli), " check --json ", q(dec_qi)), "")
+    var _wm4: Bytes = run_checked_cmd(h.concat3(q(native_cli), " run ", q(ai_pack)), "")
+    var _wm5: Bytes = run_checked_cmd(h.concat3(q(rust_cli), " run ", q(ai_pack)), "")
+    var _wm6: Bytes = run_checked_cmd(h.concat3(q(native_cli), " test ", q(std_dir)), "")
+    var _wm7: Bytes = run_checked_cmd(h.concat2(q(rust_cli), " test"), std_dir)
+
+    # ---- Category 2: Cold-Start CLI Latency ----
+    h.out_ln("\n[Category 2] Cold-Start CLI Latency (5-run median)...")
+    var _c2s: Int = bb.push_bytes(jb, "  \"cat2_cold_start_cli\": {\n")
+    var st_n: Buffer = buffer_new(24)
+    var st_r: Buffer = buffer_new(24)
+    var lo_b: Buffer = buffer_new(65536)
+    var lo_l: Buffer = buffer_new(8)
+
+    if h.bench_cmd_timed(h.concat2(q(native_cli), " --version"), "", 5, "", "", st_n, lo_b, lo_l) != 0 then
+        return 20
+    end
+    if h.bench_cmd_timed(h.concat2(q(rust_cli), " --version"), "", 5, "", "", st_r, lo_b, lo_l) != 0 then
+        return 20
+    end
+    json_push_pair_ms(jb, "version", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat3(q(native_cli), " run-artifact ", q(art_dec_qi)), "", 5, "", "", st_n, lo_b, lo_l) != 0 then
+        return 20
+    end
+    if h.bench_cmd_timed(h.concat3(q(rust_cli), " run-artifact ", q(art_dec_rs)), "", 5, "", "", st_r, lo_b, lo_l) != 0 then
+        return 20
+    end
+    json_push_pair_ms(jb, "run_artifact_dec", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat4(q(native_cli), " run ", q(dec_qi), " --no-cache"), "", 5, "", "", st_n, lo_b, lo_l) != 0 then
+        return 20
+    end
+    if h.bench_cmd_timed(h.concat4(q(rust_cli), " run ", q(dec_qi), " --no-cache"), "", 5, "", "", st_r, lo_b, lo_l) != 0 then
+        return 20
+    end
+    json_push_pair_ms(jb, "run_dec_cold", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat3(q(native_cli), " run ", q(dec_qi)), "", 5, "", "", st_n, lo_b, lo_l) != 0 then
+        return 20
+    end
+    if h.bench_cmd_timed(h.concat3(q(rust_cli), " run ", q(dec_qi)), "", 5, "", "", st_r, lo_b, lo_l) != 0 then
+        return 20
+    end
+    json_push_pair_ms(jb, "run_dec_warm", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat4(q(native_cli), " check --json ", q(dec_qi), " --no-cache"), "", 5, "", "", st_n, lo_b, lo_l) != 0 then
+        return 20
+    end
+    if h.bench_cmd_timed(h.concat3(q(rust_cli), " check --json ", q(dec_qi)), "", 5, "", "", st_r, lo_b, lo_l) != 0 then
+        return 20
+    end
+    json_push_pair_ms(jb, "check_dec_cold", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat3(q(native_cli), " check --json ", q(dec_qi)), "", 5, "", "", st_n, lo_b, lo_l) != 0 then
+        return 20
+    end
+    if h.bench_cmd_timed(h.concat3(q(rust_cli), " check --json ", q(dec_qi)), "", 5, "", "", st_r, lo_b, lo_l) != 0 then
+        return 20
+    end
+    json_push_pair_ms(jb, "check_dec_warm", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat4(q(native_cli), " run ", q(ai_pack), " --no-cache"), "", 3, "", "", st_n, lo_b, lo_l) != 0 then
+        return 20
+    end
+    if h.bench_cmd_timed(h.concat4(q(rust_cli), " run ", q(ai_pack), " --no-cache"), "", 3, "", "", st_r, lo_b, lo_l) != 0 then
+        return 20
+    end
+    json_push_pair_ms(jb, "run_ai_pack_cold", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat3(q(native_cli), " run ", q(ai_pack)), "", 5, "", "", st_n, lo_b, lo_l) != 0 then
+        return 20
+    end
+    if h.bench_cmd_timed(h.concat3(q(rust_cli), " run ", q(ai_pack)), "", 5, "", "", st_r, lo_b, lo_l) != 0 then
+        return 20
+    end
+    json_push_pair_ms(jb, "run_ai_pack_warm", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat4(q(native_cli), " test ", q(std_dir), " --no-cache"), "", 3, "", "", st_n, lo_b, lo_l) != 0 then
+        return 20
+    end
+    if h.bench_cmd_timed(h.concat2(q(rust_cli), " test --no-cache"), std_dir, 3, "", "", st_r, lo_b, lo_l) != 0 then
+        return 20
+    end
+    json_push_pair_ms(jb, "test_qi_std_29_cold", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat3(q(native_cli), " test ", q(std_dir)), "", 5, "", "", st_n, lo_b, lo_l) != 0 then
+        return 20
+    end
+    if h.bench_cmd_timed(h.concat2(q(rust_cli), " test"), std_dir, 5, "", "", st_r, lo_b, lo_l) != 0 then
+        return 20
+    end
+    json_push_pair_ms(jb, "test_qi_std_29_warm", st_n, st_r, false)
+    var _c2e: Int = bb.push_bytes(jb, "  },\n")
+
+    # ---- Category 3: Compiler Speed (True Cold --no-cache) ----
+    h.out_ln("\n[Category 3] Compiler Speed (Pure-Qi qic_v2 --no-cache vs Rust qi_frontend)...")
+    var _c3s: Int = bb.push_bytes(jb, "  \"cat3_compiler_speed\": {\n")
+    var dec_n: Bytes = h.concat2(td, "\\dec_n.lybc")
+    var dec_r: Bytes = h.concat2(td, "\\dec_r.lybc")
+    var ac50_n: Bytes = h.concat2(td, "\\ac50_n.lybc")
+    var ac50_r: Bytes = h.concat2(td, "\\ac50_r.lybc")
+    var qic_self: Bytes = h.concat2(td, "\\qic_self.lybc")
+    var qic_src: Bytes = h.concat2(repo_root, "\\native_bootstrap\\qi_compiler\\qic_v2.qi")
+
+    if h.bench_cmd_timed(h.concat4(q(native_cli), " build ", q(dec_qi), h.concat3(" -o ", q(dec_n), " --no-cache")), "", 3, dec_n, "", st_n, lo_b, lo_l) != 0 then
+        return 30
+    end
+    if h.bench_cmd_timed(h.concat4(q(rust_cli), " build ", q(dec_qi), h.concat2(" --out ", q(dec_r))), "", 3, dec_r, h.concat2(td, "\\dec_r.qi.json"), st_r, lo_b, lo_l) != 0 then
+        return 30
+    end
+    json_push_pair_ms(jb, "build_dec", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat4(q(native_cli), " build ", q(ac50_qi), h.concat3(" -o ", q(ac50_n), " --no-cache")), "", 3, ac50_n, "", st_n, lo_b, lo_l) != 0 then
+        return 30
+    end
+    if h.bench_cmd_timed(h.concat4(q(rust_cli), " build ", q(ac50_qi), h.concat2(" --out ", q(ac50_r))), "", 3, ac50_r, h.concat2(td, "\\ac50_r.qi.json"), st_r, lo_b, lo_l) != 0 then
+        return 30
+    end
+    json_push_pair_ms(jb, "build_ac50_v17", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat4(q(native_cli), " build ", q(ai_pack), h.concat3(" -o ", q(art_aisec_qi), " --no-cache")), "", 3, art_aisec_qi, "", st_n, lo_b, lo_l) != 0 then
+        return 30
+    end
+    if h.bench_cmd_timed(h.concat4(q(rust_cli), " build ", q(ai_pack), h.concat2(" --out ", q(art_aisec_rs))), "", 3, art_aisec_rs, h.concat2(td, "\\aisec_rs.qi.json"), st_r, lo_b, lo_l) != 0 then
+        return 30
+    end
+    json_push_pair_ms(jb, "build_ai_pack", st_n, st_r, true)
+
+    if h.bench_cmd_timed(h.concat4(q(boot_exe), " compile ", q(qic_lybc), h.concat4(" ", q(qic_src), " ", q(qic_self))), "", 3, qic_self, "", st_n, lo_b, lo_l) != 0 then
+        return 30
+    end
+    var self_med_x100: Int = load_int(st_n, 0) / 10
+    var _c3self1: Int = bb.push_bytes(jb, "    \"qic_v2_self_compile\": {\"median_ms\": ")
+    var _c3self2: Int = bb.push_bytes(jb, h.fmt_dec2(self_med_x100))
+    var _c3self3: Int = bb.push_bytes(jb, "}\n  },\n")
+    h.out_s("  qic_v2_self_compile: ")
+    h.out_s(h.fmt_dec2(self_med_x100))
+    h.out_ln(" ms (0% Rust)")
+
+    # ---- Category 4: Pure-VM (0% JIT, 1T & 32T) ----
+    h.out_ln("\n[Category 4] Pure-VM (0% JIT, 1T & 32T)...")
+    var _c4s: Int = bb.push_bytes(jb, "  \"cat4_pure_vm\": {\n")
+    var vm_txt: Bytes = run_checked_cmd(h.concat4(q(native_cli), " bench ", q(art_lcg), " --fn lcg_10k --iters 500 --arg0 42 --vm"), "")
+    var vm_avg_ns: Int = h.extract_kv_int(vm_txt, "avg_ns", 0)
+    var vm_mips: Int = h.extract_kv_int(vm_txt, "mips", 0)
+    var vm_rps: Int = h.extract_kv_int(vm_txt, "rps", 0)
+    var _c4a: Int = bb.push_bytes(jb, "    \"pure_vm_lcg_10k_native\": {\"avg_us\": ")
+    var _c4b: Int = bb.push_bytes(jb, h.fmt_dec2(vm_avg_ns / 10))
+    var _c4c: Int = bb.push_bytes(jb, ", \"mips\": ")
+    var _c4d: Int = bb.push_int(jb, vm_mips)
+    var _c4e: Int = bb.push_bytes(jb, ", \"rps\": ")
+    var _c4f: Int = bb.push_int(jb, vm_rps)
+    var _c4g: Int = bb.push_bytes(jb, ", \"rust_v18_baseline_mips\": 409.0},\n")
+    h.out_s("  pure_vm_lcg_10k: Native=")
+    h.out_s(h.fmt_dec2(vm_avg_ns / 10))
+    h.out_s(" us (")
+    h.out_s(int_bytes(vm_mips))
+    h.out_ln(" MIPS) vs Rust baseline 415.6 us (409 MIPS)")
+
+    var rn: Buffer = buffer_new(48)
+    var rr: Buffer = buffer_new(48)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " bin_int ", q(art_w3), " w3_hot 500"), rn) != 0 then
+        return 40
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " bin_int ", q(art_w3), " w3_hot 500"), rr) != 0 then
+        return 40
+    end
+    json_push_h2h_pair(jb, "w3_obj_1t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " bin_int_mt ", q(art_w3), " w3_hot 64 1000 32"), rn) != 0 then
+        return 40
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " bin_int_mt ", q(art_w3), " w3_hot 64 1000 32"), rr) != 0 then
+        return 40
+    end
+    json_push_h2h_pair(jb, "w3_obj_32t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " bin_int ", q(art_iface), " iface_hot 500"), rn) != 0 then
+        return 40
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " bin_int ", q(art_iface), " iface_hot 500"), rr) != 0 then
+        return 40
+    end
+    json_push_h2h_pair(jb, "iface_dispatch_1t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " bin_int_mt ", q(art_iface), " iface_hot 64 1000 32"), rn) != 0 then
+        return 40
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " bin_int_mt ", q(art_iface), " iface_hot 64 1000 32"), rr) != 0 then
+        return 40
+    end
+    json_push_h2h_pair(jb, "iface_dispatch_32t", rn, rr, false)
+    var _c4e2: Int = bb.push_bytes(jb, "  },\n")
+
+    # ---- Category 5: W^X Native JIT (1T & 32T Zero-Python Native C ABI) ----
+    h.out_ln("\n[Category 5] W^X Native JIT (1T & 32T Zero-Python Native C ABI)...")
+    var _c5s: Int = bb.push_bytes(jb, "  \"cat5_wx_jit\": {\n")
+    var comp_io: Buffer = buffer_new(16)
+    var curr_io: Buffer = buffer_new(16)
+    if query_pod_layout(native_dll, art_comp, "select_memory_tier", comp_io) != 0 then
+        return 50
+    end
+    if query_pod_layout(native_dll, art_curr, "decide_curriculum", curr_io) != 0 then
+        return 50
+    end
+    var comp_ib: Bytes = int_bytes(load_int(comp_io, 0))
+    var comp_ob: Bytes = int_bytes(load_int(comp_io, 8))
+    var curr_ib: Bytes = int_bytes(load_int(curr_io, 0))
+    var curr_ob: Bytes = int_bytes(load_int(curr_io, 8))
+    var pay128: Bytes = "SELECT id, status, amount FROM invoices WHERE tenant = 42 AND status = 'open' ORDER BY id DESC LIMIT 10                         "
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " pod ", q(art_lcg), " lcg_10k 20000 8 8"), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " pod ", q(art_lcg), " lcg_10k 20000 8 8"), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "lcg_10k_jit_1t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " batch_mt ", q(art_lcg), " lcg_10k 32 8 8 128 32"), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " batch_mt ", q(art_lcg), " lcg_10k 32 8 8 128 32"), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "lcg_10k_jit_32t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " pod ", q(art_pod80), " step_pod80 200000 112 80"), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " pod ", q(art_pod80), " step_pod80 200000 112 80"), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "pod80_single_1t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " batch ", q(art_pod80), " step_pod80 500 112 80 1024"), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " batch ", q(art_pod80), " step_pod80 500 112 80 1024"), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "pod80_batch_1t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " batch_mt ", q(art_pod80), " step_pod80 40 112 80 2048 32"), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " batch_mt ", q(art_pod80), " step_pod80 40 112 80 2048 32"), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "pod80_batch_32t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " pod ", q(art_pt64), " route64 200000 8 8"), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " pod ", q(art_pt64), " route64 200000 8 8"), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "policy64_single_1t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " batch_mt ", q(art_pt64), " route64 40 8 8 4096 32"), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " batch_mt ", q(art_pt64), " route64 40 8 8 4096 32"), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "policy64_batch_32t", rn, rr, true)
+
+    var comp_args1: Bytes = h.concat4(" select_memory_tier 100000 ", comp_ib, " ", comp_ob)
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " pod ", q(art_comp), comp_args1), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " pod ", q(art_comp), comp_args1), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "compute_policy_1t", rn, rr, true)
+
+    var comp_args32: Bytes = h.concat4(" select_memory_tier 32 ", comp_ib, h.concat2(" ", comp_ob), " 1024 32")
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " batch_mt ", q(art_comp), comp_args32), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " batch_mt ", q(art_comp), comp_args32), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "compute_policy_32t", rn, rr, true)
+
+    var curr_args1: Bytes = h.concat4(" decide_curriculum 100000 ", curr_ib, " ", curr_ob)
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " pod ", q(art_curr), curr_args1), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " pod ", q(art_curr), curr_args1), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "curriculum_216b_1t", rn, rr, true)
+
+    var curr_args32: Bytes = h.concat4(" decide_curriculum 32 ", curr_ib, h.concat2(" ", curr_ob), " 1024 32")
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " batch_mt ", q(art_curr), curr_args32), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " batch_mt ", q(art_curr), curr_args32), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "curriculum_216b_32t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " view ", q(art_ac50_qi), h.concat2(" scan_ac50 200000 0 8 1 ", q(pay128))), rn) != 0 then
+        return 51
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " view ", q(art_ac50_rs), h.concat2(" scan_ac50 200000 0 8 1 ", q(pay128))), rr) != 0 then
+        return 51
+    end
+    json_push_h2h_pair(jb, "v17_auto_ac50_128b_1t", rn, rr, false)
+    var _c5e: Int = bb.push_bytes(jb, "  },\n")
+
+    # ---- Category 6: C ABI DLL & End-to-End ----
+    h.out_ln("\n[Category 6] C ABI DLL & End-to-End (Registry, Bin Guard, .qicart v2, 10K Replay, Hanzi5, Crypto)...")
+    var _c6s: Int = bb.push_bytes(jb, "  \"cat6_cabi_e2e\": {\n")
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " reg_pod ", q(art_pod80), " step_pod80 100000 112 80"), rn) != 0 then
+        return 60
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " reg_pod ", q(art_pod80), " step_pod80 100000 112 80"), rr) != 0 then
+        return 60
+    end
+    json_push_h2h_pair(jb, "registry_invoke_pod_1t", rn, rr, true)
+
+    if run_h2h_cmd(h2h_exe, h.concat4(q(native_dll), " bin_str ", q(art_bin), h.concat2(" check_prompt 50000 0 0 1 ", q(pay128))), rn) != 0 then
+        return 60
+    end
+    if run_h2h_cmd(h2h_exe, h.concat4(q(rust_dll), " bin_str ", q(art_bin), h.concat2(" check_prompt 50000 0 0 1 ", q(pay128))), rr) != 0 then
+        return 60
+    end
+    json_push_h2h_pair(jb, "invoke_bin_guard_1t", rn, rr, true)
+
+    # .qicart v2 Ed25519 verify+load
+    var sk_p: Bytes = h.concat2(td, "\\sk.hex")
+    var pk_p: Bytes = h.concat2(td, "\\pk.hex")
+    var cart_p: Bytes = h.concat2(td, "\\lcg.qicart")
+    var _kg: Bytes = run_checked_cmd(h.concat4(q(rust_cli), " cartridge keygen --private ", q(sk_p), h.concat3(" --public ", q(pk_p), " --force")), "")
+    var pub_hex: Bytes = h.trim_bytes(h.read_file_bytes(pk_p))
+    var _pk: Bytes = run_checked_cmd(h.concat4(q(rust_cli), " cartridge pack --id h2h-lcg --entry lcg_10k --sign-key ", q(sk_p), h.concat4(" --artifact ", q(art_lcg), " --version-seq 1 --out ", h.concat2(q(cart_p), " --force"))), "")
+
+    var qn_txt: Bytes = run_checked_cmd(h.concat4(q(h2h_exe), " ", q(native_dll), h.concat4(" qicart ", q(cart_p), " ", h.concat2(pub_hex, " 200 0"))), "")
+    var qr_txt: Bytes = run_checked_cmd(h.concat4(q(h2h_exe), " ", q(rust_dll), h.concat4(" qicart ", q(cart_p), " ", h.concat2(pub_hex, " 200 1"))), "")
+    var qn_us10: Int = h.extract_kv_int(qn_txt, "us_x10", 0)
+    var qn_rps: Int = h.extract_kv_int(qn_txt, "rps", 0)
+    var qr_us10: Int = h.extract_kv_int(qr_txt, "us_x10", 0)
+    var qr_rps: Int = h.extract_kv_int(qr_txt, "rps", 0)
+    var q_sp: Int = 0
+    if qn_us10 > 0 then
+        q_sp = (qr_us10 * 100) / qn_us10
+    end
+    var _q1: Int = bb.push_bytes(jb, "    \"qicart_v2_verify_load\": {\"native\": {\"iters\": 200, \"us_per_verify_load\": ")
+    var _q2: Int = bb.push_bytes(jb, h.fmt_dec1(qn_us10))
+    var _q3: Int = bb.push_bytes(jb, ", \"rps\": ")
+    var _q4: Int = bb.push_int(jb, qn_rps)
+    var _q5: Int = bb.push_bytes(jb, ", \"live\": 0}, \"rust\": {\"iters\": 200, \"us_per_verify_load\": ")
+    var _q6: Int = bb.push_bytes(jb, h.fmt_dec1(qr_us10))
+    var _q7: Int = bb.push_bytes(jb, ", \"rps\": ")
+    var _q8: Int = bb.push_int(jb, qr_rps)
+    var _q9: Int = bb.push_bytes(jb, ", \"live\": 0}},\n")
+    h.out_s("  qicart_v2_verify_load: Native=")
+    h.out_s(h.fmt_dec1(qn_us10))
+    h.out_s(" us (")
+    h.out_s(int_bytes(qn_rps))
+    h.out_s(" RPS) | Rust=")
+    h.out_s(h.fmt_dec1(qr_us10))
+    h.out_s(" us (")
+    h.out_s(int_bytes(qr_rps))
+    h.out_s(" RPS) | ")
+    h.out_s(h.fmt_dec2(q_sp))
+    h.out_s("x ")
+    h.out_ln(h.arrow_x100(q_sp))
+
+    # Build 10,010-row 6-domain AI security pack dataset (26 * 385 = 10,010)
+    var golden_p: Bytes = h.concat2(repo_root, "\\policies\\golden_ai_agent_security_pack.jsonl")
+    var g_lb: Buffer = buffer_new(8)
+    var g_buf: Buffer = h.read_file_buf(golden_p, g_lb)
+    var g_len: Int = load_int(g_lb, 0)
+    var ds_buf: Buffer = buffer_new(g_len * 385 + 64)
+    var rep: Int = 0
+    while rep < 385 do
+        var gi: Int = 0
+        while gi < g_len do
+            buffer_set(ds_buf, rep * g_len + gi, buffer_get(g_buf, gi))
+            gi = gi + 1
+        end
+        rep = rep + 1
+    end
+    var ds10k: Bytes = h.concat2(td, "\\golden_10010.jsonl")
+    var _wds: Int = fm.write_buffer_overwrite(ds10k, ds_buf, g_len * 385)
+
+    # Replay 10,010 rows (1T & auto)
+    var t_r0: Int = monotonic_ns()
+    var _rp1n: Bytes = run_checked_cmd(h.concat4(q(native_cli), " replay --artifact ", q(art_aisec_qi), h.concat3(" --dataset ", q(ds10k), " --jobs 1 --json")), "")
+    var rp1_n_us: Int = (monotonic_ns() - t_r0) / 1000
+    t_r0 = monotonic_ns()
+    var _rp1r: Bytes = run_checked_cmd(h.concat4(q(rust_cli), " replay --artifact ", q(art_aisec_rs), h.concat3(" --dataset ", q(ds10k), " --jobs 1 --json")), "")
+    var rp1_r_us: Int = (monotonic_ns() - t_r0) / 1000
+    var rp1_n_rps: Int = (10010 * 1000000) / rp1_n_us
+    var rp1_r_rps: Int = (10010 * 1000000) / rp1_r_us
+    var rp1_sp: Int = (rp1_r_us * 100) / rp1_n_us
+
+    t_r0 = monotonic_ns()
+    var _rpan: Bytes = run_checked_cmd(h.concat4(q(native_cli), " replay --artifact ", q(art_aisec_qi), h.concat3(" --dataset ", q(ds10k), " --jobs auto --json")), "")
+    var rpa_n_us: Int = (monotonic_ns() - t_r0) / 1000
+    t_r0 = monotonic_ns()
+    var _rpar: Bytes = run_checked_cmd(h.concat4(q(rust_cli), " replay --artifact ", q(art_aisec_rs), h.concat3(" --dataset ", q(ds10k), " --jobs auto --json")), "")
+    var rpa_r_us: Int = (monotonic_ns() - t_r0) / 1000
+    var rpa_n_rps: Int = (10010 * 1000000) / rpa_n_us
+    var rpa_r_rps: Int = (10010 * 1000000) / rpa_r_us
+    var rpa_sp: Int = (rpa_r_us * 100) / rpa_n_us
+
+    var _r1a: Int = bb.push_bytes(jb, "    \"replay_10010_1t\": {\"native\": {\"wall_ms\": ")
+    var _r1b: Int = bb.push_bytes(jb, h.fmt_dec2(rp1_n_us / 10))
+    var _r1c: Int = bb.push_bytes(jb, ", \"rps_wall\": ")
+    var _r1d: Int = bb.push_int(jb, rp1_n_rps)
+    var _r1e: Int = bb.push_bytes(jb, "}, \"rust\": {\"wall_ms\": ")
+    var _r1f: Int = bb.push_bytes(jb, h.fmt_dec2(rp1_r_us / 10))
+    var _r1g: Int = bb.push_bytes(jb, ", \"rps_wall\": ")
+    var _r1h: Int = bb.push_int(jb, rp1_r_rps)
+    var _r1i: Int = bb.push_bytes(jb, "}},\n    \"replay_10010_auto\": {\"native\": {\"wall_ms\": ")
+    var _r2b: Int = bb.push_bytes(jb, h.fmt_dec2(rpa_n_us / 10))
+    var _r2c: Int = bb.push_bytes(jb, ", \"rps_wall\": ")
+    var _r2d: Int = bb.push_int(jb, rpa_n_rps)
+    var _r2e: Int = bb.push_bytes(jb, "}, \"rust\": {\"wall_ms\": ")
+    var _r2f: Int = bb.push_bytes(jb, h.fmt_dec2(rpa_r_us / 10))
+    var _r2g: Int = bb.push_bytes(jb, ", \"rps_wall\": ")
+    var _r2h: Int = bb.push_int(jb, rpa_r_rps)
+    var _r2i: Int = bb.push_bytes(jb, "}},\n")
+    h.out_s("  replay_10010_1t: Native=")
+    h.out_s(h.fmt_dec2(rp1_n_us / 10))
+    h.out_s(" ms (")
+    h.out_s(int_bytes(rp1_n_rps))
+    h.out_s(" RPS) | Rust=")
+    h.out_s(h.fmt_dec2(rp1_r_us / 10))
+    h.out_s(" ms | ")
+    h.out_s(h.fmt_dec2(rp1_sp))
+    h.out_s("x ")
+    h.out_ln(h.arrow_x100(rp1_sp))
+    h.out_s("  replay_10010_auto: Native=")
+    h.out_s(h.fmt_dec2(rpa_n_us / 10))
+    h.out_s(" ms (")
+    h.out_s(int_bytes(rpa_n_rps))
+    h.out_s(" RPS) | Rust=")
+    h.out_s(h.fmt_dec2(rpa_r_us / 10))
+    h.out_s(" ms | ")
+    h.out_s(h.fmt_dec2(rpa_sp))
+    h.out_s("x ")
+    h.out_ln(h.arrow_x100(rpa_sp))
+
+    # Hanzi5 + Crypto-Bench native checks
+    var hz_txt: Bytes = run_checked_cmd(h.concat2(q(native_cli), " hanzi5 bench"), "")
+    var enc16: Int = h.extract_kv_int(hz_txt, "enc16_ns", 0)
+    var q1_ps: Int = h.extract_kv_int(hz_txt, "q1_ps_per_char", 0)
+    var q2_ps: Int = h.extract_kv_int(hz_txt, "q2_ps_per_char", 0)
+    var cr_txt: Bytes = run_checked_cmd(h.concat2(q(native_cli), " crypto-bench"), "")
+    var shani_ns: Int = h.extract_kv_int(cr_txt, "shani", 0)
+    var sha512_ns: Int = h.extract_kv_int(cr_txt, "jit_bmi2", 0)
+    var ed_t2_ns: Int = h.extract_kv_int(cr_txt, "t2", 0)
+    var ed_b64_ns: Int = h.extract_kv_int(cr_txt, "n64", 0)
+
+    var _hz1: Int = bb.push_bytes(jb, "    \"hanzi5_native\": {\"enc16_ns\": ")
+    var _hz2: Int = bb.push_int(jb, enc16)
+    var _hz3: Int = bb.push_bytes(jb, ", \"q1_ps_per_char\": ")
+    var _hz4: Int = bb.push_int(jb, q1_ps)
+    var _hz5: Int = bb.push_bytes(jb, ", \"q2_ps_per_char\": ")
+    var _hz6: Int = bb.push_int(jb, q2_ps)
+    var _hz7: Int = bb.push_bytes(jb, "},\n    \"hardware_crypto_native\": {\"sha256_20kb_shani_ns\": ")
+    var _hz8: Int = bb.push_int(jb, shani_ns)
+    var _hz9: Int = bb.push_bytes(jb, ", \"sha512_256b_bmi2_ns\": ")
+    var _hza: Int = bb.push_int(jb, sha512_ns)
+    var _hzb: Int = bb.push_bytes(jb, ", \"ed25519_t2_ifma_ns\": ")
+    var _hzc: Int = bb.push_int(jb, ed_t2_ns)
+    var _hzd: Int = bb.push_bytes(jb, ", \"ed25519_batch64_ns\": ")
+    var _hze: Int = bb.push_int(jb, ed_b64_ns)
+    var _hzf: Int = bb.push_bytes(jb, "}\n  }\n}\n")
+
+    h.out_s("  hanzi5_native: enc16=")
+    h.out_s(int_bytes(enc16))
+    h.out_s(" ns | Q1=")
+    h.out_s(int_bytes(q1_ps))
+    h.out_s(" ps/char | Q2=")
+    h.out_s(int_bytes(q2_ps))
+    h.out_ln(" ps/char")
+    h.out_s("  hardware_crypto: SHA-NI 20KB=")
+    h.out_s(int_bytes(shani_ns))
+    h.out_s(" ns | SHA-512 256B=")
+    h.out_s(int_bytes(sha512_ns))
+    h.out_s(" ns | Ed25519 IFMA=")
+    h.out_s(int_bytes(ed_t2_ns))
+    h.out_s(" ns | Batch64=")
+    h.out_s(int_bytes(ed_b64_ns))
+    h.out_ln(" ns/sig")
+
+    var _wr_j: Int = fm.write_file_overwrite(out_json, bb.to_bytes(jb))
+    h.out_ln(h.concat2("\nSaved full JSON evidence (0% Python) -> ", out_json))
+    return 0
+end

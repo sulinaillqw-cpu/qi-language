@@ -1,0 +1,994 @@
+module qi_harness_common version 1
+
+# =============================================================================
+# QI V2.4 NATIVE VERIFICATION & BENCHMARK COMMON LIBRARY (0% Rust, 0% Python, 0% CRT)
+# Shared Pure-Jin utilities for:
+#   - Stripping cargo/rust/python from PATH (OS cleanroom enforcement)
+#   - PE32/PE32+ Import Address Table (IAT) parser & purity verifier
+#   - Win32 K32GetProcessMemoryInfo (RSS / Private Commit, zero psapi.dll dep)
+#   - Hardware SHA-NI SHA-256 file hashing
+#   - Subprocess execution, temp dir lifecycle, formatting & Qi C ABI bindings
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import fs from "std/fs_os.lyi"
+import proc from "std/process.lyi"
+import bb from "std/bytes_builder.lyi"
+import sha from "../jin_runtime/qi_sha_jit_x64.lyi"
+
+extern "C.borrow" func k32_get_cur_proc(lib: Int) -> CInt64 "GetCurrentProcess"
+extern "C.borrow" func k32_get_proc_mem(lib: Int, hproc: CInt64, pmc: CMutPtr, cb: CUInt32) -> CInt32 "K32GetProcessMemoryInfo"
+extern "C.borrow" func k32_get_pid(lib: Int) -> CUInt32 "GetCurrentProcessId"
+extern "C.borrow" func k32_set_env_w(lib: Int, name_w: CPtr, val_w: CPtr) -> CInt32 "SetEnvironmentVariableW"
+extern "C.borrow" func k32_sleep(lib: Int, ms: CUInt32) -> CVoid "Sleep"
+extern "C.borrow" func k32_create_event_a(lib: Int, sa: CInt64, manual_reset: CInt32, init_state: CInt32, name: CInt64) -> CInt64 "CreateEventA"
+extern "C.borrow" func k32_set_event(lib: Int, h: CInt64) -> CInt32 "SetEvent"
+extern "C.borrow" func k32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
+extern "C.borrow" func k32_create_thread(lib: Int, sa: CInt64, stack_sz: CInt64, start_fn: CInt64, param: CInt64, flags: CUInt32, tid_out: CInt64) -> CInt64 "CreateThread"
+extern "C.borrow" func k32_create_pipe(lib: Int, hr: CMutPtr, hw: CMutPtr, sa: CPtr, sz: CUInt32) -> CInt32 "CreatePipe"
+extern "C.borrow" func k32_set_handle_info(lib: Int, h: CInt64, mask: CUInt32, flags: CUInt32) -> CInt32 "SetHandleInformation"
+extern "C.borrow" func k32_create_proc_w(lib: Int, app: CInt64, cmd: CMutPtr, pa: CInt64, ta: CInt64, inherit: CInt32, flags: CUInt32, env: CInt64, cwd: CInt64, si: CPtr, pi: CMutPtr) -> CInt32 "CreateProcessW"
+extern "C.borrow" func k32_create_proc_w_cwd(lib: Int, app: CInt64, cmd: CMutPtr, pa: CInt64, ta: CInt64, inherit: CInt32, flags: CUInt32, env: CInt64, cwd: CPtr, si: CPtr, pi: CMutPtr) -> CInt32 "CreateProcessW"
+extern "C.borrow" func k32_get_exit_code(lib: Int, h: CInt64, out_c: CMutPtr) -> CInt32 "GetExitCodeProcess"
+extern "C.borrow" func k32_peek_pipe(lib: Int, h: CInt64, buf: CInt64, bsz: CUInt32, br: CInt64, avail: CMutPtr, left: CInt64) -> CInt32 "PeekNamedPipe"
+extern "C.borrow" func k32_read_file(lib: Int, h: CInt64, buf: CMutPtr, n: CUInt32, out_n: CMutPtr, ov: CInt64) -> CInt32 "ReadFile"
+extern "C.borrow" func k32_close_handle(lib: Int, h: CInt64) -> CInt32 "CloseHandle"
+
+# ---- Qi Runtime C ABI (identical across qi_runtime_jin.dll & Frozen Rust qi_runtime_capi.dll) ----
+extern "C.borrow" func raw_qi_abi_ver(lib: Int) -> CInt32 "qi_runtime_abi_version"
+extern "C.borrow" func raw_qi_live_handles(lib: Int) -> CInt64 "qi_runtime_live_handle_count"
+extern "C.borrow" func raw_qi_buf_free(lib: Int, b24: CPtr) -> CVoid "qi_runtime_buffer_free"
+extern "C.borrow" func raw_qi_compile_src(lib: Int, sret: CMutPtr, src: CPtr, slen: CInt64, ph_out: CMutPtr) -> CInt64 "qi_runtime_compile_source"
+extern "C.borrow" func raw_qi_load_art(lib: Int, sret: CMutPtr, p: CPtr, n: CInt64, ph_out: CMutPtr) -> CInt64 "qi_runtime_load_artifact"
+extern "C.borrow" func raw_qi_load_signed_cart(lib: Int, sret: CMutPtr, cp: CPtr, cl: CInt64, kp: CPtr, kl: CInt64, ph_out: CMutPtr) -> CInt64 "qi_runtime_load_signed_cartridge_file"
+extern "C.borrow" func raw_qi_load_qicart_v2(lib: Int, sret: CMutPtr, cp: CPtr, cl: CInt64, pp: CPtr, pl: CInt64, ph_out: CMutPtr) -> CInt64 "qi_runtime_load_qicart_v2_file"
+extern "C.borrow" func raw_qi_bind_fn(lib: Int, sret: CMutPtr, ph: CInt64, f: CPtr, fl: CInt64, s: CPtr, sl: CInt64, fh_out: CMutPtr) -> CInt64 "qi_runtime_bind_function"
+extern "C.borrow" func raw_qi_pod_layout(lib: Int, fh: CInt64, ib: CMutPtr, ob: CMutPtr) -> CInt32 "qi_runtime_function_pod_layout"
+extern "C.borrow" func raw_qi_invoke_pod(lib: Int, fh: CInt64, ip: CPtr, il: CInt64, op: CMutPtr, oc: CInt64, ow: CMutPtr, mi: CInt64, tm: CInt64, ch: CInt64) -> CInt32 "qi_runtime_invoke_pod"
+extern "C.borrow" func raw_qi_invoke_batch(lib: Int, fh: CInt64, cnt: CInt64, ip: CPtr, il: CInt64, op: CMutPtr, oc: CInt64, ofe: CMutPtr, obw: CMutPtr, mi: CInt64, tm: CInt64, ch: CInt64) -> CInt32 "qi_runtime_invoke_frame_batch"
+extern "C.borrow" func raw_qi_invoke_view(lib: Int, fh: CInt64, pp: CInt64, pl: CInt64, vp: CPtr, vl: CInt64, op: CMutPtr, oc: CInt64, ow: CMutPtr, mi: CInt64, tm: CInt64, ch: CInt64, mv: CInt64) -> CInt32 "qi_runtime_invoke_view"
+extern "C.borrow" func raw_qi_invoke_bin(lib: Int, sret: CMutPtr, fh: CInt64, rp: CPtr, rl: CInt64, mi: CInt64, tm: CInt64, ch: CInt64) -> CInt64 "qi_runtime_invoke_bin"
+extern "C.borrow" func raw_qi_cancel_create(lib: Int) -> CInt64 "qi_runtime_cancel_token_create"
+extern "C.borrow" func raw_qi_cancel_fire(lib: Int, tok: CInt64) -> CInt32 "qi_runtime_cancel_token_cancel"
+extern "C.borrow" func raw_qi_cancel_free(lib: Int, tok: CInt64) -> CInt32 "qi_runtime_cancel_token_free"
+extern "C.borrow" func raw_qi_reg_create(lib: Int) -> CInt64 "qi_runtime_registry_create"
+extern "C.borrow" func raw_qi_reg_deploy(lib: Int, sret: CMutPtr, rh: CInt64, jp: CPtr, jl: CInt64) -> CInt64 "qi_runtime_registry_deploy"
+extern "C.borrow" func raw_qi_reg_rollback(lib: Int, sret: CMutPtr, rh: CInt64, tp: CPtr, tl: CInt64) -> CInt64 "qi_runtime_registry_rollback"
+extern "C.borrow" func raw_qi_reg_pod(lib: Int, rh: CInt64, tp: CPtr, tl: CInt64, fp: CPtr, fl: CInt64, ip: CPtr, il: CInt64, op: CMutPtr, oc: CInt64, ow: CMutPtr, mi: CInt64, tm: CInt64, ch: CInt64) -> CInt32 "qi_runtime_registry_invoke_pod"
+extern "C.borrow" func raw_qi_reg_free(lib: Int, rh: CInt64) -> CInt32 "qi_runtime_registry_free"
+extern "C.borrow" func raw_qi_fn_free(lib: Int, fh: CInt64) -> CInt32 "qi_runtime_function_free"
+extern "C.borrow" func raw_qi_prog_free(lib: Int, ph: CInt64) -> CInt32 "qi_runtime_program_free"
+extern "C.borrow" func raw_qi_hanzi5_intent(lib: Int, up: CPtr, ul: CInt64, fr: CMutPtr, mt: CMutPtr) -> CInt64 "qi_runtime_hanzi5_intent"
+extern "C.borrow" func raw_qi_hanzi5_sense(lib: Int, w: CInt64, nw: CInt64, dom: CInt64) -> CInt64 "qi_runtime_hanzi5_resolve_sense"
+extern "C.borrow" func raw_qi_cpu_caps(lib: Int) -> CInt64 "qi_runtime_cpu_caps"
+extern "C.borrow" func raw_qi_ed_tier(lib: Int) -> CInt64 "qi_runtime_ed25519_tier"
+extern "C.borrow" func raw_qi_verify_ed_batch(lib: Int, pks: CPtr, sigs: CPtr, msgs: CPtr, moffs: CPtr, mlens: CPtr, cnt: CInt64) -> CInt64 "qi_runtime_verify_ed25519_batch"
+
+export func qi_abi_ver(lib: Int) -> Int
+    return raw_qi_abi_ver(lib)
+end
+export func qi_live_handles(lib: Int) -> Int
+    return raw_qi_live_handles(lib)
+end
+export func qi_buf_free(lib: Int, sret: Buffer) -> Unit
+    raw_qi_buf_free(lib, borrow_buffer_ptr(sret))
+end
+export func qi_compile_src(lib: Int, sret: Buffer, src: Buffer, slen: Int, ph_out: Buffer) -> Int
+    return raw_qi_compile_src(lib, borrow_buffer_ptr(sret), borrow_buffer_ptr(src), slen, borrow_buffer_ptr(ph_out))
+end
+export func qi_load_art(lib: Int, sret: Buffer, p: Buffer, n: Int, ph_out: Buffer) -> Int
+    return raw_qi_load_art(lib, borrow_buffer_ptr(sret), borrow_buffer_ptr(p), n, borrow_buffer_ptr(ph_out))
+end
+export func qi_load_signed_cart(lib: Int, sret: Buffer, cp: Buffer, cl: Int, kp: Buffer, kl: Int, ph_out: Buffer) -> Int
+    return raw_qi_load_signed_cart(lib, borrow_buffer_ptr(sret), borrow_buffer_ptr(cp), cl, borrow_buffer_ptr(kp), kl, borrow_buffer_ptr(ph_out))
+end
+export func qi_load_qicart_v2(lib: Int, sret: Buffer, cp: Buffer, cl: Int, pp: Buffer, pl: Int, ph_out: Buffer) -> Int
+    return raw_qi_load_qicart_v2(lib, borrow_buffer_ptr(sret), borrow_buffer_ptr(cp), cl, borrow_buffer_ptr(pp), pl, borrow_buffer_ptr(ph_out))
+end
+export func qi_bind_fn(lib: Int, sret: Buffer, ph: Int, f: Buffer, fl: Int, fh_out: Buffer) -> Int
+    return raw_qi_bind_fn(lib, borrow_buffer_ptr(sret), ph, borrow_buffer_ptr(f), fl, 0, 0, borrow_buffer_ptr(fh_out))
+end
+export func qi_pod_layout(lib: Int, fh: Int, ib: Buffer, ob: Buffer) -> Int
+    return raw_qi_pod_layout(lib, fh, borrow_buffer_ptr(ib), borrow_buffer_ptr(ob))
+end
+export func qi_invoke_pod(lib: Int, fh: Int, ip: Buffer, il: Int, op: Buffer, oc: Int, ow: Buffer, mi: Int, tm: Int, ch: Int) -> Int
+    return raw_qi_invoke_pod(lib, fh, borrow_buffer_ptr(ip), il, borrow_buffer_ptr(op), oc, borrow_buffer_ptr(ow), mi, tm, ch)
+end
+export func qi_invoke_batch(lib: Int, fh: Int, cnt: Int, ip: Buffer, il: Int, op: Buffer, oc: Int, ofe: Buffer, obw: Buffer, mi: Int, tm: Int, ch: Int) -> Int
+    return raw_qi_invoke_batch(lib, fh, cnt, borrow_buffer_ptr(ip), il, borrow_buffer_ptr(op), oc, borrow_buffer_ptr(ofe), borrow_buffer_ptr(obw), mi, tm, ch)
+end
+export func qi_invoke_view(lib: Int, fh: Int, pp_addr: Int, pl: Int, vp: Buffer, vl: Int, op: Buffer, oc: Int, ow: Buffer, mi: Int, tm: Int, ch: Int, mv: Int) -> Int
+    return raw_qi_invoke_view(lib, fh, pp_addr, pl, borrow_buffer_ptr(vp), vl, borrow_buffer_ptr(op), oc, borrow_buffer_ptr(ow), mi, tm, ch, mv)
+end
+export func qi_invoke_bin(lib: Int, sret: Buffer, fh: Int, rp: Buffer, rl: Int, mi: Int, tm: Int, ch: Int) -> Int
+    return raw_qi_invoke_bin(lib, borrow_buffer_ptr(sret), fh, borrow_buffer_ptr(rp), rl, mi, tm, ch)
+end
+export func qi_cancel_create(lib: Int) -> Int
+    return raw_qi_cancel_create(lib)
+end
+export func qi_cancel_fire(lib: Int, tok: Int) -> Int
+    return raw_qi_cancel_fire(lib, tok)
+end
+export func qi_cancel_free(lib: Int, tok: Int) -> Int
+    return raw_qi_cancel_free(lib, tok)
+end
+export func qi_reg_create(lib: Int) -> Int
+    return raw_qi_reg_create(lib)
+end
+export func qi_reg_deploy(lib: Int, sret: Buffer, rh: Int, jp: Buffer, jl: Int) -> Int
+    return raw_qi_reg_deploy(lib, borrow_buffer_ptr(sret), rh, borrow_buffer_ptr(jp), jl)
+end
+export func qi_reg_rollback(lib: Int, sret: Buffer, rh: Int, tp: Buffer, tl: Int) -> Int
+    return raw_qi_reg_rollback(lib, borrow_buffer_ptr(sret), rh, borrow_buffer_ptr(tp), tl)
+end
+export func qi_reg_pod(lib: Int, rh: Int, tp: Buffer, tl: Int, fp: Buffer, fl: Int, ip: Buffer, il: Int, op: Buffer, oc: Int, ow: Buffer, mi: Int, tm: Int, ch: Int) -> Int
+    return raw_qi_reg_pod(lib, rh, borrow_buffer_ptr(tp), tl, borrow_buffer_ptr(fp), fl, borrow_buffer_ptr(ip), il, borrow_buffer_ptr(op), oc, borrow_buffer_ptr(ow), mi, tm, ch)
+end
+export func qi_reg_free(lib: Int, rh: Int) -> Int
+    return raw_qi_reg_free(lib, rh)
+end
+export func qi_fn_free(lib: Int, fh: Int) -> Int
+    return raw_qi_fn_free(lib, fh)
+end
+export func qi_prog_free(lib: Int, ph: Int) -> Int
+    return raw_qi_prog_free(lib, ph)
+end
+export func qi_hanzi5_intent(lib: Int, up: Buffer, ul: Int, fr: Buffer, mt: Buffer) -> Int
+    return raw_qi_hanzi5_intent(lib, borrow_buffer_ptr(up), ul, borrow_buffer_ptr(fr), borrow_buffer_ptr(mt))
+end
+export func qi_hanzi5_sense(lib: Int, w: Int, nw: Int, dom: Int) -> Int
+    return raw_qi_hanzi5_sense(lib, w, nw, dom)
+end
+export func qi_cpu_caps(lib: Int) -> Int
+    return raw_qi_cpu_caps(lib)
+end
+export func qi_ed_tier(lib: Int) -> Int
+    return raw_qi_ed_tier(lib)
+end
+export func qi_verify_ed_batch(lib: Int, pks: Buffer, sigs: Buffer, msgs: Buffer, moffs: Buffer, mlens: Buffer, cnt: Int) -> Int
+    return raw_qi_verify_ed_batch(lib, borrow_buffer_ptr(pks), borrow_buffer_ptr(sigs), borrow_buffer_ptr(msgs), borrow_buffer_ptr(moffs), borrow_buffer_ptr(mlens), cnt)
+end
+
+# ---- Stdout / Bytes Helpers ----
+
+export func out_s(s: Bytes) -> Unit
+    var _w: Int = write_stdout(s)
+end
+
+export func out_ln(s: Bytes) -> Unit
+    var _w1: Int = write_stdout(s)
+    var _w2: Int = write_stdout("\n")
+end
+
+export func err_ln(s: Bytes) -> Unit
+    var _w1: Int = write_stderr(s)
+    var _w2: Int = write_stderr("\n")
+end
+
+export func get_arg(idx: Int) -> Bytes
+    var buf: Buffer = buffer_new(4096)
+    var n: Int = arg(idx, buf)
+    if n < 0 then
+        return ""
+    end
+    return buffer_bytes(buf, 0, n)
+end
+
+export func str_eq(a: Bytes, b: Bytes) -> Bool
+    var n: Int = byte_count(a)
+    if n != byte_count(b) then
+        return false
+    end
+    var i: Int = 0
+    while i < n do
+        if to_int(byte_at(a, i)) != to_int(byte_at(b, i)) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+export func to_lower_ascii(c: Int) -> Int
+    if c >= 65 and c <= 90 then
+        return c + 32
+    end
+    return c
+end
+
+export func str_contains(hay: Bytes, needle: Bytes) -> Bool
+    var hn: Int = byte_count(hay)
+    var nn: Int = byte_count(needle)
+    if nn == 0 then
+        return true
+    end
+    if nn > hn then
+        return false
+    end
+    var i: Int = 0
+    while i <= hn - nn do
+        var j: Int = 0
+        var ok: Bool = true
+        while j < nn do
+            if to_int(byte_at(hay, i + j)) != to_int(byte_at(needle, j)) then
+                ok = false
+                break
+            end
+            j = j + 1
+        end
+        if ok then
+            return true
+        end
+        i = i + 1
+    end
+    return false
+end
+
+export func str_contains_ci(hay: Bytes, needle: Bytes) -> Bool
+    var hn: Int = byte_count(hay)
+    var nn: Int = byte_count(needle)
+    if nn == 0 then
+        return true
+    end
+    if nn > hn then
+        return false
+    end
+    var i: Int = 0
+    while i <= hn - nn do
+        var j: Int = 0
+        var ok: Bool = true
+        while j < nn do
+            if to_lower_ascii(to_int(byte_at(hay, i + j))) != to_lower_ascii(to_int(byte_at(needle, j))) then
+                ok = false
+                break
+            end
+            j = j + 1
+        end
+        if ok then
+            return true
+        end
+        i = i + 1
+    end
+    return false
+end
+
+export func trim_bytes(s: Bytes) -> Bytes
+    var n: Int = byte_count(s)
+    var a: Int = 0
+    while a < n do
+        var c: Int = to_int(byte_at(s, a))
+        if c == 32 or c == 9 or c == 10 or c == 13 then
+            a = a + 1
+        else
+            break
+        end
+    end
+    var b: Int = n
+    while b > a do
+        var c2: Int = to_int(byte_at(s, b - 1))
+        if c2 == 32 or c2 == 9 or c2 == 10 or c2 == 13 then
+            b = b - 1
+        else
+            break
+        end
+    end
+    var len: Int = b - a
+    if len <= 0 then
+        return ""
+    end
+    var out: Buffer = buffer_new(len + 1)
+    var i: Int = 0
+    while i < len do
+        buffer_set(out, i, byte_at(s, a + i))
+        i = i + 1
+    end
+    return buffer_bytes(out, 0, len)
+end
+
+export func slice_bytes(s: Bytes, start: Int, end_excl: Int) -> Bytes
+    var n: Int = byte_count(s)
+    var a: Int = start
+    var b: Int = end_excl
+    if a < 0 then
+        a = 0
+    end
+    if b > n then
+        b = n
+    end
+    if b <= a then
+        return ""
+    end
+    var len: Int = b - a
+    var out: Buffer = buffer_new(len + 1)
+    var i: Int = 0
+    while i < len do
+        buffer_set(out, i, byte_at(s, a + i))
+        i = i + 1
+    end
+    return buffer_bytes(out, 0, len)
+end
+
+export func concat2(a: Bytes, b: Bytes) -> Bytes
+    var na: Int = byte_count(a)
+    var nb: Int = byte_count(b)
+    var buf: Buffer = buffer_new(na + nb + 1)
+    var i: Int = 0
+    while i < na do
+        buffer_set(buf, i, byte_at(a, i))
+        i = i + 1
+    end
+    i = 0
+    while i < nb do
+        buffer_set(buf, na + i, byte_at(b, i))
+        i = i + 1
+    end
+    return buffer_bytes(buf, 0, na + nb)
+end
+
+export func concat3(a: Bytes, b: Bytes, c: Bytes) -> Bytes
+    return concat2(concat2(a, b), c)
+end
+
+export func concat4(a: Bytes, b: Bytes, c: Bytes, d: Bytes) -> Bytes
+    return concat2(concat2(a, b), concat2(c, d))
+end
+
+export func bytes_to_buf(s: Bytes) -> Buffer
+    var n: Int = byte_count(s)
+    var b: Buffer = buffer_new(n + 16)
+    var i: Int = 0
+    while i < n do
+        buffer_set(b, i, byte_at(s, i))
+        i = i + 1
+    end
+    return b
+end
+
+export func parse_int_s(s: Bytes, defv: Int) -> Int
+    var n: Int = byte_count(s)
+    if n <= 0 then
+        return defv
+    end
+    var i: Int = 0
+    var neg: Bool = false
+    if to_int(byte_at(s, 0)) == 45 then
+        neg = true
+        i = 1
+    end
+    if i >= n then
+        return defv
+    end
+    var v: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(s, i))
+        if c < 48 or c > 57 then
+            return defv
+        end
+        v = v * 10 + (c - 48)
+        i = i + 1
+    end
+    if neg then
+        return 0 - v
+    end
+    return v
+end
+
+# Extract integer value after `key=` (e.g. `rps=12345`) from text `s`.
+export func extract_kv_int(s: Bytes, key: Bytes, defv: Int) -> Int
+    var needle: Bytes = concat2(key, "=")
+    var hn: Int = byte_count(s)
+    var nn: Int = byte_count(needle)
+    var i: Int = 0
+    while i <= hn - nn do
+        var boundary: Bool = (i == 0)
+        if not boundary then
+            var prev: Int = to_int(byte_at(s, i - 1))
+            if prev == 32 or prev == 9 or prev == 10 or prev == 13 or prev == 124 or prev == 44 then
+                boundary = true
+            end
+        end
+        if boundary then
+            var j: Int = 0
+            var ok: Bool = true
+            while j < nn do
+                if to_int(byte_at(s, i + j)) != to_int(byte_at(needle, j)) then
+                    ok = false
+                    break
+                end
+                j = j + 1
+            end
+            if ok then
+                var p: Int = i + nn
+                var neg: Bool = false
+                if p < hn and to_int(byte_at(s, p)) == 45 then
+                    neg = true
+                    p = p + 1
+                end
+                var v: Int = 0
+                var digits: Int = 0
+                while p < hn do
+                    var c: Int = to_int(byte_at(s, p))
+                    if c < 48 or c > 57 then
+                        break
+                    end
+                    v = v * 10 + (c - 48)
+                    digits = digits + 1
+                    p = p + 1
+                end
+                if digits > 0 then
+                    if neg then
+                        return 0 - v
+                    end
+                    return v
+                end
+            end
+        end
+        i = i + 1
+    end
+    return defv
+end
+
+# Format fixed-point integer `v_x100` as `xx.xx` (e.g. 1234 -> "12.34", -50 -> "-0.50")
+export func fmt_dec2(v_x100: Int) -> Bytes
+    var neg: Bool = v_x100 < 0
+    var a: Int = v_x100
+    if neg then
+        a = 0 - a
+    end
+    var whole: Int = a / 100
+    var frac: Int = a % 100
+    var fs_str: Bytes = int_bytes(frac)
+    if frac < 10 then
+        fs_str = concat2("0", fs_str)
+    end
+    var res: Bytes = concat3(int_bytes(whole), ".", fs_str)
+    if neg then
+        return concat2("-", res)
+    end
+    return res
+end
+
+export func fmt_dec1(v_x10: Int) -> Bytes
+    var neg: Bool = v_x10 < 0
+    var a: Int = v_x10
+    if neg then
+        a = 0 - a
+    end
+    var whole: Int = a / 10
+    var frac: Int = a % 10
+    var res: Bytes = concat3(int_bytes(whole), ".", int_bytes(frac))
+    if neg then
+        return concat2("-", res)
+    end
+    return res
+end
+
+export func arrow_x100(ratio_x100: Int) -> Bytes
+    if ratio_x100 >= 150 then
+        return "↑↑"
+    end
+    if ratio_x100 >= 105 then
+        return "↑"
+    end
+    if ratio_x100 <= 67 then
+        return "↓↓"
+    end
+    if ratio_x100 <= 95 then
+        return "↓"
+    end
+    return "→"
+end
+
+export func hex_char(v: Int) -> Byte
+    if v < 10 then
+        return to_byte(48 + v)
+    end
+    return to_byte(87 + v)
+end
+
+export func hex_encode_buf(src: Buffer, n: Int) -> Bytes
+    var out: Buffer = buffer_new(n * 2 + 8)
+    var i: Int = 0
+    while i < n do
+        var b: Int = to_int(buffer_get(src, i))
+        buffer_set(out, i * 2 + 0, hex_char(bit_and(bit_shr(b, 4), 15)))
+        buffer_set(out, i * 2 + 1, hex_char(bit_and(b, 15)))
+        i = i + 1
+    end
+    return buffer_bytes(out, 0, n * 2)
+end
+
+# ---- File I/O, Hardware SHA-NI SHA-256, Cleanroom Env & Process Memory ----
+
+export func read_file_buf(path: Bytes, out_len_box: Buffer) -> Buffer
+    var mh: Buffer = fm.mmap_open_ro(path)
+    if not fm.mmap_ok(mh) then
+        store_int(out_len_box, 0, -1)
+        return buffer_new(1)
+    end
+    var sz: Int = fm.mmap_size(mh)
+    var buf: Buffer = buffer_new(sz + 16)
+    if sz > 0 then
+        var _r: Int = fm.mmap_read_into(mh, 0, buf, 0, sz)
+    end
+    var _c: Int = fm.mmap_close(mh)
+    store_int(out_len_box, 0, sz)
+    return buf
+end
+
+export func read_file_bytes(path: Bytes) -> Bytes
+    var lb: Buffer = buffer_new(8)
+    var b: Buffer = read_file_buf(path, lb)
+    var n: Int = load_int(lb, 0)
+    if n <= 0 then
+        return ""
+    end
+    return buffer_bytes(b, 0, n)
+end
+
+export func sha256_buf_hex(buf: Buffer, n: Int) -> Bytes
+    var dig: Buffer = buffer_new(32)
+    sha.sha256_jit_buf_into(buf, 0, n, dig, 0)
+    return hex_encode_buf(dig, 32)
+end
+
+export func sha256_file_hex(path: Bytes) -> Bytes
+    var lb: Buffer = buffer_new(8)
+    var b: Buffer = read_file_buf(path, lb)
+    var n: Int = load_int(lb, 0)
+    if n < 0 then
+        return ""
+    end
+    return sha256_buf_hex(b, n)
+end
+
+# Strip cargo / rust / python directories from process PATH so ALL child processes
+# execute in a provably 0%-Rust + 0%-Python OS cleanroom!
+export func strip_rust_and_python_path() -> Unit
+    var k32: Int = fm.os_lib_handle()
+    if k32 == 0 then
+        return
+    end
+    var pbuf: Buffer = buffer_new(65536)
+    var plen: Int = fs.fs_getenv("PATH", pbuf)
+    if plen <= 0 then
+        return
+    end
+    var cur: Bytes = buffer_bytes(pbuf, 0, plen)
+    var out: Buffer = buffer_new(plen + 64)
+    var _i: Int = bb.init(out)
+    var first: Bool = true
+    var start: Int = 0
+    var pos: Int = 0
+    while pos <= plen do
+        var is_sep: Bool = (pos == plen)
+        if not is_sep then
+            if to_int(byte_at(cur, pos)) == 59 then
+                is_sep = true
+            end
+        end
+        if is_sep then
+            var seg: Bytes = slice_bytes(cur, start, pos)
+            if byte_count(seg) > 0 then
+                var drop: Bool = str_contains_ci(seg, "cargo") or str_contains_ci(seg, "rust") or str_contains_ci(seg, "python")
+                if not drop then
+                    if not first then
+                        var _s: Int = bb.push_byte(out, 59)
+                    end
+                    var _p: Int = bb.push_bytes(out, seg)
+                    first = false
+                end
+            end
+            start = pos + 1
+        end
+        pos = pos + 1
+    end
+    var clean_path: Bytes = bb.to_bytes(out)
+    var wname: Buffer = fm.os_utf16le("PATH")
+    var wval: Buffer = fm.os_utf16le(clean_path)
+    var _ok: Int = k32_set_env_w(k32, borrow_buffer_ptr(wname), borrow_buffer_ptr(wval))
+end
+
+# Query current process memory (WorkingSetSize = RSS, PrivateUsage = Private Commit)
+# via kernel32!K32GetProcessMemoryInfo (ZERO psapi.dll dependency!).
+# Stores [0]=rss_bytes, [8]=peak_rss_bytes, [16]=priv_bytes into 24B `out_bytes`.
+export func get_proc_mem_bytes(out_bytes: Buffer) -> Int
+    var k32: Int = fm.os_lib_handle()
+    if k32 == 0 then
+        return -1
+    end
+    var hproc: Int = k32_get_cur_proc(k32)
+    var pmc: Buffer = buffer_new(96)
+    store_u32(pmc, 0, 80)
+    var ok: Int = k32_get_proc_mem(k32, hproc, borrow_buffer_ptr(pmc), 80)
+    if ok == 0 then
+        return -2
+    end
+    store_int(out_bytes, 0, load_int(pmc, 16))
+    store_int(out_bytes, 8, load_int(pmc, 8))
+    store_int(out_bytes, 16, load_int(pmc, 72))
+    return 0
+end
+
+export func os_sleep_ms(ms: Int) -> Unit
+    var k32: Int = fm.os_lib_handle()
+    if k32 != 0 then
+        k32_sleep(k32, ms)
+    end
+end
+
+export func event_create_manual() -> Int
+    var k32: Int = fm.os_lib_handle()
+    return k32_create_event_a(k32, 0, 1, 0, 0)
+end
+
+export func event_signal(h: Int) -> Int
+    var k32: Int = fm.os_lib_handle()
+    return k32_set_event(k32, h)
+end
+
+export func event_wait(h: Int) -> Int
+    var k32: Int = fm.os_lib_handle()
+    return k32_wait_single(k32, h, 4294967295)
+end
+
+export func handle_close(h: Int) -> Int
+    var k32: Int = fm.os_lib_handle()
+    return k32_close_handle(k32, h)
+end
+
+export func os_create_thread(start_fn: Int, param: Int) -> Int
+    var k32: Int = fm.os_lib_handle()
+    return k32_create_thread(k32, 0, 0, start_fn, param, 0, 0)
+end
+
+export func parent_dir(path: Bytes) -> Bytes
+    var n: Int = byte_count(path)
+    var i: Int = n - 1
+    while i >= 0 do
+        var c: Int = to_int(byte_at(path, i))
+        if c == 47 or c == 92 then
+            return slice_bytes(path, 0, i)
+        end
+        i = i - 1
+    end
+    return "."
+end
+
+export func to_abs_path(path: Bytes) -> Bytes
+    var n: Int = byte_count(path)
+    if n >= 2 and to_int(byte_at(path, 1)) == 58 then
+        return path
+    end
+    if n >= 2 and to_int(byte_at(path, 0)) == 92 and to_int(byte_at(path, 1)) == 92 then
+        return path
+    end
+    var cb: Buffer = buffer_new(2048)
+    var cl: Int = fs.fs_cwd(cb)
+    if cl <= 0 then
+        return path
+    end
+    return concat3(buffer_bytes(cb, 0, cl), "\\", path)
+end
+
+export func open_dll(path: Bytes) -> Int
+    return c_open(to_abs_path(path))
+end
+
+export func resolve_sibling_file(name: Bytes) -> Bytes
+    var eb: Buffer = buffer_new(2048)
+    var elen: Int = fs.fs_exe_path(eb)
+    if elen > 0 then
+        var edir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+        var sib: Bytes = concat3(edir, "\\", name)
+        if fs.fs_exists(sib) then
+            return sib
+        end
+    end
+    return concat2("native_bootstrap\\out\\", name)
+end
+
+export func make_temp_dir(prefix: Bytes) -> Bytes
+    var tbuf: Buffer = buffer_new(1024)
+    var tlen: Int = fs.fs_getenv("TEMP", tbuf)
+    var base: Bytes = "C:\\Windows\\TEMP"
+    if tlen > 0 then
+        base = buffer_bytes(tbuf, 0, tlen)
+    end
+    var k32: Int = fm.os_lib_handle()
+    var pid: Int = k32_get_pid(k32)
+    var ns: Int = bit_and(monotonic_ns(), 1073741823)
+    var dir: Bytes = concat4(base, "\\", concat3(prefix, int_bytes(pid), "_"), int_bytes(ns))
+    var _mk: Int = fs.fs_mkdir_p(dir)
+    return dir
+end
+
+# ---- PE32/PE32+ Import Table Purity Checker (0% Python!) ----
+
+func u16_le(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + bit_shl(to_int(buffer_get(b, off + 1)), 8)
+end
+
+func u32_le(b: Buffer, off: Int) -> Int
+    var b0: Int = to_int(buffer_get(b, off))
+    var b1: Int = to_int(buffer_get(b, off + 1))
+    var b2: Int = to_int(buffer_get(b, off + 2))
+    var b3: Int = to_int(buffer_get(b, off + 3))
+    return b0 + bit_shl(b1, 8) + bit_shl(b2, 16) + bit_shl(b3, 24)
+end
+
+func pe_rva2off(rva: Int, secs: Buffer, nsec: Int) -> Int
+    var i: Int = 0
+    while i < nsec do
+        var va: Int = load_int(secs, i * 24 + 0)
+        var sz: Int = load_int(secs, i * 24 + 8)
+        var raw: Int = load_int(secs, i * 24 + 16)
+        if rva >= va and rva < va + sz then
+            return raw + (rva - va)
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+# Inspect PE IAT of `path`. Writes JSON array string (e.g. `["kernel32.dll","shell32.dll"]`)
+# into `out_json` (BytesBuilder Buffer). Returns:
+#   0  = pure (strictly subset of kernel32.dll, shell32.dll, ws2_32.dll)
+#   1  = valid PE but imports non-pure DLLs (e.g. Rust bcrypt/CRT)
+#  <0  = read/parse error
+export func pe_inspect_iat(path: Bytes, out_json: Buffer) -> Int
+    var lb: Buffer = buffer_new(8)
+    var d: Buffer = read_file_buf(path, lb)
+    var sz: Int = load_int(lb, 0)
+    if sz < 256 then
+        return -1
+    end
+    var pe: Int = u32_le(d, 60)
+    if pe < 0 or pe + 140 > sz then
+        return -2
+    end
+    var nsec: Int = u16_le(d, pe + 6)
+    var opt: Int = u16_le(d, pe + 20)
+    var magic: Int = u16_le(d, pe + 24)
+    var dd_off: Int = 96
+    if magic == 523 then
+        dd_off = 112
+    end
+    var imp_rva: Int = u32_le(d, pe + 24 + dd_off + 8)
+    var secs: Buffer = buffer_new(nsec * 24 + 24)
+    var off: Int = pe + 24 + opt
+    var si: Int = 0
+    while si < nsec do
+        var vs: Int = u32_le(d, off + 8)
+        var va: Int = u32_le(d, off + 12)
+        var rsz: Int = u32_le(d, off + 16)
+        var raw: Int = u32_le(d, off + 20)
+        var span: Int = vs
+        if rsz > span then
+            span = rsz
+        end
+        store_int(secs, si * 24 + 0, va)
+        store_int(secs, si * 24 + 8, span)
+        store_int(secs, si * 24 + 16, raw)
+        off = off + 40
+        si = si + 1
+    end
+    var _bi: Int = bb.init(out_json)
+    var _b0: Int = bb.push_byte(out_json, 91)
+    var ioff: Int = pe_rva2off(imp_rva, secs, nsec)
+    var pure: Bool = true
+    var first: Bool = true
+    while ioff >= 0 and ioff + 20 <= sz do
+        var nr: Int = u32_le(d, ioff + 12)
+        if nr == 0 then
+            break
+        end
+        var no: Int = pe_rva2off(nr, secs, nsec)
+        if no < 0 or no >= sz then
+            break
+        end
+        var nb: Buffer = buffer_new(256)
+        var nl: Int = 0
+        while no + nl < sz and nl < 250 do
+            var ch: Int = to_int(buffer_get(d, no + nl))
+            if ch == 0 then
+                break
+            end
+            buffer_set(nb, nl, to_byte(to_lower_ascii(ch)))
+            nl = nl + 1
+        end
+        var nm: Bytes = buffer_bytes(nb, 0, nl)
+        if not first then
+            var _cm: Int = bb.push_bytes(out_json, ", ")
+        end
+        var _q1: Int = bb.push_byte(out_json, 34)
+        var _pn: Int = bb.push_bytes(out_json, nm)
+        var _q2: Int = bb.push_byte(out_json, 34)
+        first = false
+        if not (str_eq(nm, "kernel32.dll") or str_eq(nm, "shell32.dll") or str_eq(nm, "ws2_32.dll")) then
+            pure = false
+        end
+        ioff = ioff + 20
+    end
+    var _b1: Int = bb.push_byte(out_json, 93)
+    if pure then
+        return 0
+    end
+    return 1
+end
+
+# ---- Consume QiBuf (24B sret) -> Bytes and free via DLL ----
+
+export func consume_qibuf(lib: Int, sret: Buffer) -> Bytes
+    var ptr: Int = load_int(sret, 0)
+    var blen: Int = load_int(sret, 8)
+    var res: Bytes = ""
+    if ptr != 0 and blen > 0 then
+        var tmp: Buffer = buffer_new(blen + 8)
+        var _cp: Int = fm.os_copy_raw_to_buf(tmp, 0, ptr, blen)
+        res = buffer_bytes(tmp, 0, blen)
+    end
+    qi_buf_free(lib, sret)
+    return res
+end
+
+# ---- Subprocess Timing Helpers ----
+
+export func run_proc_capture(cmdline: Bytes, cwd: Bytes, out_stdout: Buffer, out_stderr: Buffer, out_meta: Buffer) -> Int
+    return proc.proc_run_timeout(cmdline, cwd, 120000, out_stdout, out_stderr, out_meta)
+end
+
+export func sort_ints(arr: Buffer, n: Int) -> Unit
+    var i: Int = 1
+    while i < n do
+        var key: Int = load_int(arr, i * 8)
+        var j: Int = i - 1
+        while j >= 0 and load_int(arr, j * 8) > key do
+            store_int(arr, (j + 1) * 8, load_int(arr, j * 8))
+            j = j - 1
+        end
+        store_int(arr, (j + 1) * 8, key)
+        i = i + 1
+    end
+end
+
+# Exact-wakeup subprocess runner (WaitForSingleObject INFINITE, zero 5ms/15.6ms poll tick jitter!)
+# Safe for timed CLI benchmarks whose stdout/stderr fits in 256 KiB pipe buffer.
+func run_proc_exact_timed(cmdline: Bytes, cwd: Bytes, out_stdout: Buffer, out_stderr: Buffer, out_meta: Buffer) -> Int
+    var k32: Int = fm.os_lib_handle()
+    if k32 == 0 then
+        return proc.proc_run_timeout(cmdline, cwd, 120000, out_stdout, out_stderr, out_meta)
+    end
+    var sa: Buffer = buffer_new(24)
+    store_u32(sa, 0, 24)
+    store_int(sa, 8, 0)
+    store_u32(sa, 16, 1)
+    var hr_o: Buffer = buffer_new(8)
+    var hw_o: Buffer = buffer_new(8)
+    var hr_e: Buffer = buffer_new(8)
+    var hw_e: Buffer = buffer_new(8)
+    if k32_create_pipe(k32, borrow_buffer_ptr(hr_o), borrow_buffer_ptr(hw_o), borrow_buffer_ptr(sa), 262144) == 0 then
+        return -1
+    end
+    if k32_create_pipe(k32, borrow_buffer_ptr(hr_e), borrow_buffer_ptr(hw_e), borrow_buffer_ptr(sa), 65536) == 0 then
+        var _c0: Int = k32_close_handle(k32, load_int(hr_o, 0))
+        var _c1: Int = k32_close_handle(k32, load_int(hw_o, 0))
+        return -2
+    end
+    var out_r: Int = load_int(hr_o, 0)
+    var out_w: Int = load_int(hw_o, 0)
+    var err_r: Int = load_int(hr_e, 0)
+    var err_w: Int = load_int(hw_e, 0)
+    var _s1: Int = k32_set_handle_info(k32, out_r, 1, 0)
+    var _s2: Int = k32_set_handle_info(k32, err_r, 1, 0)
+
+    var si: Buffer = buffer_new(112)
+    store_u32(si, 0, 104)
+    store_u32(si, 60, 256)
+    store_int(si, 80, 0)
+    store_int(si, 88, out_w)
+    store_int(si, 96, err_w)
+    var pi: Buffer = buffer_new(32)
+    var wcmd: Buffer = fm.os_utf16le(cmdline)
+
+    var t0: Int = monotonic_ns()
+    var ok: Int = 0
+    if byte_count(cwd) > 0 then
+        var wcwd: Buffer = fm.os_utf16le(cwd)
+        ok = k32_create_proc_w_cwd(k32, 0, borrow_buffer_ptr(wcmd), 0, 0, 1, 134217728, 0, borrow_buffer_ptr(wcwd), borrow_buffer_ptr(si), borrow_buffer_ptr(pi))
+    else
+        ok = k32_create_proc_w(k32, 0, borrow_buffer_ptr(wcmd), 0, 0, 1, 134217728, 0, 0, borrow_buffer_ptr(si), borrow_buffer_ptr(pi))
+    end
+    var _cw0: Int = k32_close_handle(k32, out_w)
+    var _cw1: Int = k32_close_handle(k32, err_w)
+    if ok == 0 then
+        var _cr0: Int = k32_close_handle(k32, out_r)
+        var _cr1: Int = k32_close_handle(k32, err_r)
+        return -3
+    end
+    var h_proc: Int = load_int(pi, 0)
+    var h_thr: Int = load_int(pi, 8)
+    var _wt: Int = k32_wait_single(k32, h_proc, 4294967295)
+    var dt_us: Int = (monotonic_ns() - t0) / 1000
+
+    var ec_b: Buffer = buffer_new(8)
+    store_u32(ec_b, 0, 1)
+    var _ge: Int = k32_get_exit_code(k32, h_proc, borrow_buffer_ptr(ec_b))
+    var ec: Int = u32_le(ec_b, 0)
+
+    var av_b: Buffer = buffer_new(8)
+    var rd_b: Buffer = buffer_new(8)
+    var ocap: Int = buffer_len(out_stdout)
+    var olen: Int = 0
+    if k32_peek_pipe(k32, out_r, 0, 0, 0, borrow_buffer_ptr(av_b), 0) != 0 then
+        var av: Int = u32_le(av_b, 0)
+        if av > ocap then
+            av = ocap
+        end
+        if av > 0 then
+            if k32_read_file(k32, out_r, borrow_buffer_ptr(out_stdout), av, borrow_buffer_ptr(rd_b), 0) != 0 then
+                olen = u32_le(rd_b, 0)
+            end
+        end
+    end
+    var ecap: Int = buffer_len(out_stderr)
+    var elen: Int = 0
+    if k32_peek_pipe(k32, err_r, 0, 0, 0, borrow_buffer_ptr(av_b), 0) != 0 then
+        var ave: Int = u32_le(av_b, 0)
+        if ave > ecap then
+            ave = ecap
+        end
+        if ave > 0 then
+            if k32_read_file(k32, err_r, borrow_buffer_ptr(out_stderr), ave, borrow_buffer_ptr(rd_b), 0) != 0 then
+                elen = u32_le(rd_b, 0)
+            end
+        end
+    end
+    var _ch0: Int = k32_close_handle(k32, h_thr)
+    var _ch1: Int = k32_close_handle(k32, h_proc)
+    var _ch2: Int = k32_close_handle(k32, out_r)
+    var _ch3: Int = k32_close_handle(k32, err_r)
+    store_int(out_meta, 0, ec)
+    store_int(out_meta, 8, 0)
+    store_int(out_meta, 16, olen)
+    store_int(out_meta, 24, elen)
+    store_int(out_meta, 32, dt_us)
+    return 0
+end
+
+# Run `cmdline` `runs` times, optionally unlinking `clean1`/`clean2` before each run.
+# Writes [0]=median_us, [8]=min_us, [16]=max_us into `stats_out` (24B Buffer).
+# Returns 0 on success, non-zero on failure.
+export func bench_cmd_timed(cmdline: Bytes, cwd: Bytes, runs: Int, clean1: Bytes, clean2: Bytes, stats_out: Buffer, last_stdout: Buffer, last_out_len: Buffer) -> Int
+    var times: Buffer = buffer_new(runs * 8 + 16)
+    var err_b: Buffer = buffer_new(16384)
+    var meta: Buffer = buffer_new(64)
+    var r: Int = 0
+    while r < runs do
+        if byte_count(clean1) > 0 then
+            var _u1: Int = fs.fs_unlink(clean1)
+        end
+        if byte_count(clean2) > 0 then
+            var _u2: Int = fs.fs_unlink(clean2)
+        end
+        var rc: Int = run_proc_exact_timed(cmdline, cwd, last_stdout, err_b, meta)
+        var dt_us: Int = load_int(meta, 32)
+        var ec: Int = load_int(meta, 0)
+        if rc != 0 or ec != 0 then
+            err_ln(concat4("CMD FAILED rc=", int_bytes(ec), " cmd=", cmdline))
+            var el: Int = load_int(meta, 24)
+            if el > 0 then
+                err_ln(buffer_bytes(err_b, 0, el))
+            end
+            return 1
+        end
+        store_int(times, r * 8, dt_us)
+        store_int(last_out_len, 0, load_int(meta, 16))
+        r = r + 1
+    end
+    sort_ints(times, runs)
+    store_int(stats_out, 0, load_int(times, (runs / 2) * 8))
+    store_int(stats_out, 8, load_int(times, 0))
+    store_int(stats_out, 16, load_int(times, (runs - 1) * 8))
+    return 0
+end
