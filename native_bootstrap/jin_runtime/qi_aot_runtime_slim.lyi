@@ -1,0 +1,681 @@
+module qi_aot_runtime_slim version 1
+
+# =============================================================================
+# QI V2.4+ NATIVE: Ultra-Slim Standalone AOT Runtime for `qic_v2_native_aot.lyi`
+# Decouples `qic_v2_aot.dll` from `qi_vm_kernel_fast.lyi` & `std/file_mmap.lyi`
+# (~370 KB / ~110k+ Jin tokens stripped!), cutting compile time & DLL footprint.
+# =============================================================================
+
+import hp from "std/jin_qi_vm_heap.lyi"
+
+extern "C.borrow" func w32_valloc(lib: Int, addr: CInt64, sz: CInt64, atype: CUInt32, prot: CUInt32) -> CInt64 "VirtualAlloc"
+extern "C.borrow" func w32_vfree(lib: Int, addr: CInt64, sz: CInt64, ftype: CUInt32) -> CInt32 "VirtualFree"
+extern "C.borrow" func w32_rtl_move_to_buf(lib: Int, dst: CMutPtr, src: CInt64, n: CInt64) -> CVoid "RtlMoveMemory"
+extern "C.borrow" func w32_rtl_move_from_buf(lib: Int, dst: CInt64, src: CPtr, n: CInt64) -> CVoid "RtlMoveMemory"
+extern "C.borrow" func lin_mmap(lib: Int, addr: CInt64, sz: CInt64, prot: CInt32, flags: CInt32, fd: CInt32, off: CInt64) -> CInt64 "mmap"
+extern "C.borrow" func lin_munmap(lib: Int, addr: CInt64, sz: CInt64) -> CInt32 "munmap"
+extern "C.borrow" func lin_memcpy_to_buf(lib: Int, dst: CMutPtr, src: CInt64, n: CInt64) -> CInt64 "memcpy"
+extern "C.borrow" func lin_memcpy_from_buf(lib: Int, dst: CInt64, src: CPtr, n: CInt64) -> CInt64 "memcpy"
+
+export func os_lib_handle() -> Int
+    var cached: Int = raw_global(30, 0, 0)
+    if cached != 0 then
+        return cached
+    end
+    var lib: Int = 0
+    if host_target() == 1 then
+        lib = c_open("kernel32.dll")
+    else
+        if host_target() == 4 then
+            lib = c_open("/usr/lib/libSystem.B.dylib")
+        else
+            lib = c_open("libc.so.6")
+            if lib == 0 then
+                lib = c_open("libc.so")
+            end
+        end
+    end
+    if lib != 0 then
+        var _old: Int = raw_global(30, lib, 1)
+    end
+    return lib
+end
+
+export func os_alloc_pages(size_bytes: Int) -> Int
+    if size_bytes <= 0 then
+        return 0
+    end
+    var lib: Int = os_lib_handle()
+    if lib == 0 then
+        return 0
+    end
+    if host_target() == 1 then
+        return w32_valloc(lib, 0, size_bytes, 12288, 4)
+    end
+    var p: Int = lin_mmap(lib, 0, size_bytes, 3, 34, -1, 0)
+    if p == -1 then
+        return 0
+    end
+    return p
+end
+
+export func os_free_pages(ptr: Int, size_bytes: Int) -> Int
+    if ptr == 0 then
+        return 0
+    end
+    var lib: Int = os_lib_handle()
+    if lib == 0 then
+        return -1
+    end
+    if host_target() == 1 then
+        if w32_vfree(lib, ptr, 0, 32768) != 0 then
+            return 0
+        end
+        return -1
+    end
+    return lin_munmap(lib, ptr, size_bytes)
+end
+
+export func os_copy_raw_to_buf(dst: Buffer, dst_off: Int, src_addr: Int, n: Int) -> Int
+    if n < 0 or dst_off < 0 or dst_off + n > buffer_len(dst) then
+        return -1
+    end
+    if n == 0 then
+        return 0
+    end
+    var lib: Int = os_lib_handle()
+    if lib == 0 then
+        return -1
+    end
+    if dst_off == 0 then
+        if host_target() == 1 then
+            w32_rtl_move_to_buf(lib, borrow_buffer_ptr(dst), src_addr, n)
+        else
+            var _r0: Int = lin_memcpy_to_buf(lib, borrow_buffer_ptr(dst), src_addr, n)
+        end
+        return 0
+    end
+    var tmp: Buffer = buffer_new(n)
+    if host_target() == 1 then
+        w32_rtl_move_to_buf(lib, borrow_buffer_ptr(tmp), src_addr, n)
+    else
+        var _r1: Int = lin_memcpy_to_buf(lib, borrow_buffer_ptr(tmp), src_addr, n)
+    end
+    var k: Int = 0
+    while k < n do
+        buffer_set(dst, dst_off + k, buffer_get(tmp, k))
+        k = k + 1
+    end
+    return 0
+end
+
+export func os_copy_buf_to_raw(dst_addr: Int, src: Buffer, src_off: Int, n: Int) -> Int
+    if n < 0 or src_off < 0 or src_off + n > buffer_len(src) then
+        return -1
+    end
+    if n == 0 then
+        return 0
+    end
+    var lib: Int = os_lib_handle()
+    if lib == 0 then
+        return -1
+    end
+    if src_off == 0 then
+        if host_target() == 1 then
+            w32_rtl_move_from_buf(lib, dst_addr, borrow_buffer_ptr(src), n)
+        else
+            var _r0: Int = lin_memcpy_from_buf(lib, dst_addr, borrow_buffer_ptr(src), n)
+        end
+        return 0
+    end
+    var csz: Int = n
+    if csz > 65536 then
+        csz = 65536
+    end
+    var tmp: Buffer = buffer_new(csz)
+    var done: Int = 0
+    while done < n do
+        var step: Int = n - done
+        if step > csz then
+            step = csz
+        end
+        var k: Int = 0
+        while k + 8 <= step do
+            store_int(tmp, k, load_int(src, src_off + done + k))
+            k = k + 8
+        end
+        while k < step do
+            buffer_set(tmp, k, buffer_get(src, src_off + done + k))
+            k = k + 1
+        end
+        if host_target() == 1 then
+            w32_rtl_move_from_buf(lib, dst_addr + done, borrow_buffer_ptr(tmp), step)
+        else
+            var _r1: Int = lin_memcpy_from_buf(lib, dst_addr + done, borrow_buffer_ptr(tmp), step)
+        end
+        done = done + step
+    end
+    return 0
+end
+
+func fast_swar_buf_contains(hbuf: Buffer, hbase: Int, hlen: Int, nbuf: Buffer, nbase: Int, nlen: Int) -> Int
+    if nlen <= 0 then
+        return 1
+    end
+    if nlen > hlen then
+        return 0
+    end
+    var b0: Int = to_int(buffer_get(nbuf, nbase))
+    var b_last: Int = to_int(buffer_get(nbuf, nbase + nlen - 1))
+    var lim: Int = hlen - nlen
+    var ones64: Int = 72340172838076673
+    var highs64: Int = bit_shl(ones64, 7)
+    var mask0: Int = b0 * ones64
+    var hcap: Int = buffer_len(hbuf)
+    var pos: Int = 0
+    while pos <= lim and hbase + pos + 8 <= hcap do
+        var w: Int = load_int(hbuf, hbase + pos)
+        var x: Int = bit_xor(w, mask0)
+        if bit_and(bit_and(x - ones64, bit_xor(x, -1)), highs64) != 0 then
+            var end_k: Int = pos + 8
+            if end_k > lim + 1 then
+                end_k = lim + 1
+            end
+            var k: Int = pos
+            while k < end_k do
+                if to_int(buffer_get(hbuf, hbase + k)) == b0 and to_int(buffer_get(hbuf, hbase + k + nlen - 1)) == b_last then
+                    var m: Int = 1
+                    var ok_m: Bool = true
+                    while m < nlen - 1 do
+                        if buffer_get(hbuf, hbase + k + m) != buffer_get(nbuf, nbase + m) then
+                            ok_m = false
+                            break
+                        end
+                        m = m + 1
+                    end
+                    if ok_m then
+                        return 1
+                    end
+                end
+                k = k + 1
+            end
+        end
+        pos = pos + 8
+    end
+    while pos <= lim do
+        if to_int(buffer_get(hbuf, hbase + pos)) == b0 and to_int(buffer_get(hbuf, hbase + pos + nlen - 1)) == b_last then
+            var m2: Int = 1
+            var ok_m2: Bool = true
+            while m2 < nlen - 1 do
+                if buffer_get(hbuf, hbase + pos + m2) != buffer_get(nbuf, nbase + m2) then
+                    ok_m2 = false
+                    break
+                end
+                m2 = m2 + 1
+            end
+            if ok_m2 then
+                return 1
+            end
+        end
+        pos = pos + 1
+    end
+    return 0
+end
+
+export func aot_vm_calc_bytes(dyn_cap_in: Int, scale: Int) -> Int
+    var dyn_cap: Int = dyn_cap_in
+    if dyn_cap < 65536 then
+        dyn_cap = 65536
+    end
+    var sc: Int = scale
+    if sc < 1 then
+        sc = 1
+    end
+    return 512 + 2560 + 1024 + (8192 * sc) * 24 + dyn_cap + (16384 * sc) * 32 + (65536 * sc) * 16 + (8192 * sc) * 24 + (32768 * sc) * 8 + (1024 * sc) * 1024 + 128 + (1024 * sc) + 64
+end
+
+export func aot_vm_init_in_buf(vm: Buffer, dyn_cap_in: Int, scale: Int) -> Unit
+    var dyn_cap: Int = dyn_cap_in
+    if dyn_cap < 65536 then
+        dyn_cap = 65536
+    end
+    var sc: Int = scale
+    if sc < 1 then
+        sc = 1
+    end
+    var str_max: Int = 8192 * sc
+    var obj_max: Int = 16384 * sc
+    var heap_cap: Int = 65536 * sc
+    var list_max: Int = 8192 * sc
+    var dir_cap: Int = 32768 * sc
+    var chunk_max: Int = 1024 * sc
+    var str_meta_off: Int = 512 + 2560 + 1024
+    var dyn_data_off: Int = str_meta_off + str_max * 24
+    var obj_meta_off: Int = dyn_data_off + dyn_cap
+    var heap_vals_off: Int = obj_meta_off + obj_max * 32
+    var list_meta_off: Int = heap_vals_off + heap_cap * 16
+    var dir_buf_off: Int = list_meta_off + list_max * 24
+    var chunk_buf_off: Int = dir_buf_off + dir_cap * 8
+    var stdout_off: Int = chunk_buf_off + chunk_max * 1024
+    var scratch_off: Int = stdout_off + 64
+    var chunk_used_off: Int = scratch_off + 64
+    store_int(vm, 24, 16)
+    store_int(vm, 72, str_max)
+    store_int(vm, 88, dyn_cap)
+    store_int(vm, 104, obj_max)
+    store_int(vm, 120, heap_cap)
+    store_int(vm, 136, list_max)
+    store_int(vm, 152, chunk_max)
+    store_int(vm, 168, dir_cap)
+    store_int(vm, 184, 64)
+    store_int(vm, 192, 512)
+    store_int(vm, 200, 1024)
+    store_int(vm, 208, 1536)
+    store_int(vm, 216, 2048)
+    store_int(vm, 224, 2560)
+    store_int(vm, 232, str_meta_off)
+    store_int(vm, 240, dyn_data_off)
+    store_int(vm, 248, obj_meta_off)
+    store_int(vm, 256, heap_vals_off)
+    store_int(vm, 264, list_meta_off)
+    store_int(vm, 272, dir_buf_off)
+    store_int(vm, 280, chunk_buf_off)
+    store_int(vm, 288, stdout_off)
+    store_int(vm, 296, scratch_off)
+    store_int(vm, 304, 64)
+    store_int(vm, 312, 64)
+    store_int(vm, 320, 64)
+    store_int(vm, 344, -1)
+    store_int(vm, 376, chunk_used_off)
+    store_int(vm, 384, -1)
+end
+
+export func aot_prep_str_view(vm: Buffer, view_buf: Buffer, voff: Int, vlen: Int) -> Int
+    var prev_ch: Int = load_int(vm, 144)
+    var cu_base: Int = load_int(vm, 376)
+    if prev_ch > 0 and cu_base > 0 then
+        var cmax: Int = load_int(vm, 152)
+        if prev_ch > cmax then
+            prev_ch = cmax
+        end
+        var ci: Int = 0
+        while ci + 8 <= prev_ch do
+            store_int(vm, cu_base + ci, 0)
+            ci = ci + 8
+        end
+        while ci < prev_ch do
+            buffer_set(vm, cu_base + ci, to_byte(0))
+            ci = ci + 1
+        end
+    end
+    hp.vm_full_reset(vm, 2000000000, 0)
+    store_int(vm, 384, -1)
+    store_int(vm, 96, 1)
+    store_int(vm, 112, 64)
+    store_int(vm, 128, 1)
+    store_int(vm, load_int(vm, 248) + 24, 0)
+    store_int(vm, load_int(vm, 264) + 0, 0)
+    var sid: Int = hp.str_alloc_bytes_view(vm, view_buf, voff, vlen)
+    if sid < 0 then
+        store_int(vm, 0, 4)
+        return -1
+    end
+    var is_asc: Int = 1
+    var ai: Int = 0
+    while ai + 8 <= vlen do
+        if bit_and(load_int(view_buf, voff + ai), -9187201950435737472) != 0 then
+            is_asc = 0
+            break
+        end
+        ai = ai + 8
+    end
+    if is_asc == 1 then
+        while ai < vlen do
+            if to_int(buffer_get(view_buf, voff + ai)) >= 128 then
+                is_asc = 0
+                break
+            end
+            ai = ai + 1
+        end
+    end
+    if is_asc == 1 then
+        hp.str_mark_ascii(vm, sid, vlen)
+    end
+    return sid
+end
+
+export func aot_finish_str_ret(vm: Buffer, ret_sid: Int) -> Int
+    var st: Int = load_int(vm, 0)
+    if st != 0 then
+        return st
+    end
+    store_int(vm, 40, 4)
+    store_int(vm, 48, ret_sid)
+    return 0
+end
+
+export func aot_ashr(bl: Int, br: Int) -> Int
+    var res: Int = bit_shr(bl, br)
+    if bl < 0 and br > 0 then
+        res = bit_or(res, bit_shl(-1, 64 - br))
+    end
+    return res
+end
+
+export func aot_str_contains(vm: Buffer, prog: Buffer, vb: Buffer, hay: Int, ned: Int) -> Int
+    var hbuf: Buffer = vm
+    var hbase: Int = 0
+    var hlen: Int = 0
+    if hay < 0 then
+        var hraw: Int = -1 - hay
+        hbuf = prog
+        hbase = bit_and(hraw, 4294967295)
+        hlen = bit_shr(hraw, 32)
+    else
+        var hsm: Int = load_int(vm, 232) + hay * 24
+        hlen = bit_and(load_int(vm, hsm + 16), 1152921504606846975)
+        if load_int(vm, hsm) == 2 then
+            hbuf = vb
+            hbase = load_int(vm, hsm + 8)
+        else
+            hbase = load_int(vm, 240) + load_int(vm, hsm + 8)
+        end
+    end
+    var nbuf: Buffer = vm
+    var nbase: Int = 0
+    var nlen: Int = 0
+    if ned < 0 then
+        var nraw: Int = -1 - ned
+        nbuf = prog
+        nbase = bit_and(nraw, 4294967295)
+        nlen = bit_shr(nraw, 32)
+    else
+        var nsm: Int = load_int(vm, 232) + ned * 24
+        nlen = bit_and(load_int(vm, nsm + 16), 1152921504606846975)
+        if load_int(vm, nsm) == 2 then
+            nbuf = vb
+            nbase = load_int(vm, nsm + 8)
+        else
+            nbase = load_int(vm, 240) + load_int(vm, nsm + 8)
+        end
+    end
+    return fast_swar_buf_contains(hbuf, hbase, hlen, nbuf, nbase, nlen)
+end
+
+export func aot_str_len(vm: Buffer, prog: Buffer, vb: Buffer, sid: Int) -> Int
+    if load_int(vm, 0) != 0 then
+        return 0
+    end
+    if sid >= 0 then
+        var meta: Int = load_int(vm, load_int(vm, 232) + sid * 24 + 16)
+        if bit_shr(meta, 60) == 1 then
+            return bit_and(meta, 1152921504606846975)
+        end
+    end
+    return hp.str_char_len(vm, prog, vb, sid)
+end
+
+export func aot_str_char_at(vm: Buffer, prog: Buffer, vb: Buffer, sid: Int, target: Int) -> Int
+    if load_int(vm, 0) != 0 then
+        return 0
+    end
+    if target < 0 then
+        store_int(vm, 0, 6)
+        return 0
+    end
+    var n: Int = hp.str_len_bytes(vm, sid)
+    if hp.str_is_known_ascii(vm, sid) then
+        if target >= n then
+            store_int(vm, 0, 6)
+            return 0
+        end
+        return hp.str_byte_at(vm, prog, vb, sid, target)
+    end
+    var idx: Int = 0
+    var i: Int = 0
+    if load_int(vm, 344) == sid then
+        var cur_idx: Int = load_int(vm, 352)
+        var cur_i: Int = load_int(vm, 360)
+        if target >= cur_idx then
+            idx = cur_idx
+            i = cur_i
+        else
+            if cur_idx - target < target then
+                idx = cur_idx
+                i = cur_i
+                while idx > target and i > 0 do
+                    i = i - 1
+                    while i > 0 and bit_and(hp.str_byte_at(vm, prog, vb, sid, i), 192) == 128 do
+                        i = i - 1
+                    end
+                    idx = idx - 1
+                end
+            end
+        end
+    end
+    while i < n do
+        var b0: Int = hp.str_byte_at(vm, prog, vb, sid, i)
+        var step: Int = 1
+        var cp: Int = b0
+        if b0 >= 128 then
+            if b0 < 224 and i + 1 < n then
+                cp = bit_or(bit_shl(bit_and(b0, 31), 6), bit_and(hp.str_byte_at(vm, prog, vb, sid, i + 1), 63))
+                step = 2
+            else
+                if b0 < 240 and i + 2 < n then
+                    cp = bit_or(bit_or(bit_shl(bit_and(b0, 15), 12), bit_shl(bit_and(hp.str_byte_at(vm, prog, vb, sid, i + 1), 63), 6)), bit_and(hp.str_byte_at(vm, prog, vb, sid, i + 2), 63))
+                    step = 3
+                else
+                    if i + 3 < n then
+                        cp = bit_or(bit_or(bit_shl(bit_and(b0, 7), 18), bit_shl(bit_and(hp.str_byte_at(vm, prog, vb, sid, i + 1), 63), 12)), bit_or(bit_shl(bit_and(hp.str_byte_at(vm, prog, vb, sid, i + 2), 63), 6), bit_and(hp.str_byte_at(vm, prog, vb, sid, i + 3), 63)))
+                        step = 4
+                    else
+                        store_int(vm, 0, 6)
+                        return 0
+                    end
+                end
+            end
+        end
+        i = i + step
+        if idx == target then
+            store_int(vm, 344, sid)
+            store_int(vm, 352, idx + 1)
+            store_int(vm, 360, i)
+            return cp
+        end
+        idx = idx + 1
+    end
+    store_int(vm, 0, 6)
+    return 0
+end
+
+export func aot_str_from_char(vm: Buffer, cp: Int) -> Int
+    var s: Int = hp.str_from_char(vm, cp)
+    if s < 0 then
+        if load_int(vm, 0) == 0 then
+            store_int(vm, 0, 4)
+        end
+        return 0
+    end
+    return s
+end
+
+export func aot_int_to_str(vm: Buffer, v: Int) -> Int
+    var s: Int = hp.str_from_i64_zero_alloc(vm, v)
+    if s < 0 then
+        store_int(vm, 0, 4)
+        return 0
+    end
+    return s
+end
+
+export func aot_str_slice(vm: Buffer, prog: Buffer, vb: Buffer, sid: Int, sc_in: Int, ec: Int) -> Int
+    if load_int(vm, 0) != 0 then
+        return 0
+    end
+    var sc: Int = sc_in
+    var out_sid: Int = -1
+    if hp.str_is_known_ascii(vm, sid) then
+        out_sid = hp.str_slice_chars(vm, prog, vb, sid, sc, ec)
+    else
+        if sc < 0 then
+            sc = 0
+        end
+        if ec <= sc then
+            out_sid = hp.str_alloc_dyn_reserve(vm, 0)
+        else
+            var n: Int = hp.str_len_bytes(vm, sid)
+            var b_start: Int = n
+            var b_end: Int = n
+            var ci: Int = 0
+            var i: Int = 0
+            if load_int(vm, 384) == sid and sc >= load_int(vm, 392) then
+                ci = load_int(vm, 392)
+                i = load_int(vm, 400)
+            end
+            while i < n do
+                if ci == sc then
+                    b_start = i
+                    store_int(vm, 384, sid)
+                    store_int(vm, 392, ci)
+                    store_int(vm, 400, i)
+                end
+                if ci == ec then
+                    b_end = i
+                    break
+                end
+                var b0: Int = hp.str_byte_at(vm, prog, vb, sid, i)
+                if b0 < 128 then
+                    i = i + 1
+                else
+                    if b0 < 224 then
+                        i = i + 2
+                    else
+                        if b0 < 240 then
+                            i = i + 3
+                        else
+                            i = i + 4
+                        end
+                    end
+                end
+                ci = ci + 1
+            end
+            if b_start >= b_end then
+                out_sid = hp.str_alloc_dyn_reserve(vm, 0)
+            else
+                var slen: Int = b_end - b_start
+                out_sid = hp.str_alloc_dyn_reserve(vm, slen)
+                if out_sid >= 0 then
+                    var dst: Int = hp.str_dyn_abs_off(vm, out_sid)
+                    var ascii: Int = 1
+                    var k: Int = 0
+                    while k < slen do
+                        var bb: Int = hp.str_byte_at(vm, prog, vb, sid, b_start + k)
+                        if bb >= 128 then
+                            ascii = 0
+                        end
+                        buffer_set(vm, dst + k, to_byte(bb))
+                        k = k + 1
+                    end
+                    if ascii == 1 then
+                        hp.str_mark_ascii(vm, out_sid, slen)
+                    end
+                end
+            end
+        end
+    end
+    if out_sid < 0 then
+        store_int(vm, 0, 4)
+        return 0
+    end
+    return out_sid
+end
+
+export func aot_str_index_of(vm: Buffer, prog: Buffer, vb: Buffer, hay: Int, ned: Int, from_i: Int) -> Int
+    return hp.str_index_of(vm, prog, vb, hay, ned, from_i)
+end
+
+export func aot_list_append(vm: Buffer, lid: Int, val: Int) -> Int
+    if lid < 0 or load_int(vm, 0) != 0 then
+        return 0
+    end
+    var lcnt: Int = load_int(vm, 128)
+    if lcnt >= load_int(vm, 136) then
+        store_int(vm, 0, 4)
+        return 0
+    end
+    var lm_base: Int = load_int(vm, 264)
+    var dir_base: Int = load_int(vm, 272)
+    var ch_base: Int = load_int(vm, 280)
+    var cu_base: Int = load_int(vm, 376)
+    var old_len: Int = load_int(vm, lm_base + lid * 24)
+    var old_nc: Int = load_int(vm, lm_base + lid * 24 + 8)
+    var old_doff: Int = load_int(vm, lm_base + lid * 24 + 16)
+    var slot: Int = bit_and(old_len, 63)
+    var ccnt: Int = load_int(vm, 144)
+    if ccnt >= load_int(vm, 152) then
+        store_int(vm, 0, 4)
+        return 0
+    end
+    var new_nc: Int = old_nc
+    if slot == 0 then
+        new_nc = old_nc + 1
+    end
+    store_int(vm, 144, ccnt + 1)
+    var new_cbase: Int = ch_base + bit_shl(ccnt, 10)
+    if slot > 0 then
+        var old_cbase: Int = ch_base + bit_shl(load_int(vm, dir_base + (old_doff + old_nc - 1) * 8), 10)
+        var k: Int = 0
+        while k < slot do
+            var offk: Int = bit_shl(k, 4)
+            store_int(vm, new_cbase + offk, load_int(vm, old_cbase + offk))
+            store_int(vm, new_cbase + offk + 8, load_int(vm, old_cbase + offk + 8))
+            k = k + 1
+        end
+    end
+    var tail_off: Int = new_cbase + bit_shl(slot, 4)
+    store_int(vm, tail_off, 0)
+    store_int(vm, tail_off + 8, val)
+    if cu_base > 0 then
+        buffer_set(vm, cu_base + ccnt, to_byte(slot + 1))
+    end
+    var dused: Int = load_int(vm, 160)
+    var dcap: Int = load_int(vm, 168)
+    var new_doff: Int = dused
+    if slot == 0 and old_nc > 0 and old_doff + old_nc == dused and dused + 1 <= dcap then
+        new_doff = old_doff
+        store_int(vm, dir_base + dused * 8, ccnt)
+        store_int(vm, 160, dused + 1)
+    else
+        if dused + new_nc > dcap then
+            store_int(vm, 0, 4)
+            return 0
+        end
+        store_int(vm, 160, dused + new_nc)
+        var i: Int = 0
+        while i < new_nc - 1 do
+            store_int(vm, dir_base + (new_doff + i) * 8, load_int(vm, dir_base + (old_doff + i) * 8))
+            i = i + 1
+        end
+        store_int(vm, dir_base + (new_doff + new_nc - 1) * 8, ccnt)
+    end
+    store_int(vm, 128, lcnt + 1)
+    store_int(vm, lm_base + lcnt * 24, old_len + 1)
+    store_int(vm, lm_base + lcnt * 24 + 8, new_nc)
+    store_int(vm, lm_base + lcnt * 24 + 16, new_doff)
+    return lcnt
+end
+
+export func aot_list_set(vm: Buffer, lid: Int, idx: Int, val: Int) -> Int
+    if lid < 0 or load_int(vm, 0) != 0 then
+        return 0
+    end
+    var nl: Int = hp.list_set(vm, lid, idx, 0, val)
+    if nl < 0 then
+        if load_int(vm, 0) == 0 then
+            store_int(vm, 0, 4)
+        end
+        return 0
+    end
+    return nl
+end

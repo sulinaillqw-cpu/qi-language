@@ -1,0 +1,211 @@
+import set
+
+// Permanent v2.4.2 parity test covering all 4 Wuma feedback syntax/runtime items:
+//   1. Generic `Result::Ok`/`Err` & `Option::Some`/`None` shorthand (expressions, match, if let, ?)
+//   2. Built-in `String.upper()` / `.lower()` / `.equals()` and chained String/List methods
+//   3. Generic `qi_std.set.Set<T>` unannotated & explicit lowering (Int, String, custom struct)
+//   4. `interface` dynamic dispatch (explicit `Iface::from` + implicit boxing, multi-arg, Unit return, for-in)
+
+pub interface Rule {
+    fun check(self, x: Int, tag: String) -> Bool
+    fun name(self) -> String
+    fun touch(self, x: Int)
+}
+
+pub interface Named {
+    fun name(self) -> String
+}
+
+pub struct MinRule {
+    min_val: Int
+    label: String
+}
+
+pub struct MaxRule {
+    max_val: Int
+    label: String
+}
+
+impl MinRule {
+    fun threshold(self) -> Int {
+        return self.min_val
+    }
+}
+
+impl Rule for MinRule {
+    fun check(self, x: Int, tag: String) -> Bool {
+        return x >= self.min_val && tag.len() > 0
+    }
+    fun name(self) -> String {
+        return "rule:" + self.label
+    }
+    fun touch(self, x: Int) {
+        assert(x >= 0)
+    }
+}
+
+impl Named for MinRule {
+    fun name(self) -> String {
+        return "named:" + self.label
+    }
+}
+
+impl Rule for MaxRule {
+    fun check(self, x: Int, tag: String) -> Bool {
+        return x <= self.max_val && tag.len() > 0
+    }
+    fun name(self) -> String {
+        return "rule:" + self.label
+    }
+    fun touch(self, x: Int) {
+        assert(x >= 0)
+    }
+}
+
+struct RuleHolder {
+    rule: Rule
+}
+
+struct TagKey {
+    id: Int
+    name: String
+}
+
+fun div_safe(a: Int, b: Int) -> Result<Int, String> {
+    if b == 0 {
+        return Result::Err("div0")
+    }
+    return Result::Ok(a / b)
+}
+
+fun chain_div(a: Int, b: Int, c: Int) -> Result<Int, String> {
+    let x = div_safe(a, b)?
+    let y = div_safe(x, c)?
+    return Result::Ok(y + 1)
+}
+
+fun find_pos(x: Int) -> Option<Int> {
+    if x > 0 {
+        return Option::Some(x)
+    }
+    return Option::None
+}
+
+fun unwrap_res(r: Result<Int, String>) -> Int {
+    match r {
+        Result::Ok(v) => { return v }
+        Result::Err(_) => { return -1 }
+    }
+}
+
+fun eval_rules(rules: List<Rule>, x: Int) -> Int {
+    let ok = 0
+    for r in rules {
+        r.touch(x)
+        if r.check(x, "ok") {
+            ok = ok + 1
+        }
+    }
+    return ok
+}
+
+fun check_one_rule(r: Rule, x: Int) -> Bool {
+    return r.check(x, "one")
+}
+
+fun make_rule(is_max: Bool) -> Rule {
+    if is_max {
+        return MaxRule(max_val: 100, label: "hi")
+    }
+    return MinRule(min_val: 10, label: "lo")
+}
+
+fun main() {
+    // 1. Generic Result::Ok/Err & Option::Some/None shorthand + match + if let + ?
+    let r1: Result<Int, String> = Result::Ok(42)
+    assert(unwrap_res(r1) == 42)
+    assert(unwrap_res(Result::Err("bad")) == -1)
+    assert(unwrap_res(div_safe(10, 2)) == 5)
+    assert(unwrap_res(div_safe(10, 0)) == -1)
+    assert(unwrap_res(chain_div(20, 2, 5)) == 3)
+    assert(unwrap_res(chain_div(20, 0, 5)) == -1)
+    let rs_res: List<Result<Int, String>> = [Result::Ok(1), Result::Err("e"), Result::Ok(3)]
+    assert(unwrap_res(rs_res[0]) + unwrap_res(rs_res[1]) + unwrap_res(rs_res[2]) == 3)
+    let got_r = 0
+    if let Result::Ok(v) = div_safe(18, 3) {
+        got_r = v
+    }
+    assert(got_r == 6)
+
+    let o1 = find_pos(7)
+    let o2 = find_pos(-2)
+    let ov = match o1 {
+        Option::Some(n) => n
+        Option::None => 0
+    }
+    let ov2 = match o2 {
+        Option::Some(n) => n
+        Option::None => -1
+    }
+    assert(ov == 7 && ov2 == -1)
+
+    // 2. String.upper() / .lower() / .equals() + chained String & List methods
+    let s = "  Hello, Qi!  "
+    assert(s.trim().upper() == "HELLO, QI!")
+    assert(s.trim().lower() == "hello, qi!")
+    assert(s.trim().upper().lower().equals("hello, qi!"))
+    assert(!s.trim().equals("other"))
+    assert(s.trim().starts_with("Hello"))
+    assert(s.trim().ends_with("Qi!"))
+    assert(s.trim().slice(0, 5).equals("Hello"))
+    let nums = [10, 20].push(30).set(0, 99).remove(1)
+    assert(nums.len() == 2 && nums.get(0) == 99 && nums.get(1) == 30)
+
+    // 3. Generic qi_std.set.Set<T> unannotated & explicit + custom struct keys
+    let a = set.from_list([1, 2, 3, 2])
+    a = set.insert(a, 4)
+    a = set.remove(a, 2)
+    assert(set.length(a) == 3 && !set.is_empty(a))
+    assert(set.contains(a, 1) && !set.contains(a, 2) && set.contains(a, 4))
+    let b = set.from_list([3, 4, 5])
+    let u = set.union(a, b)
+    let inter = set.intersection(a, b)
+    let diff = set.difference(a, b)
+    assert(set.length(u) == 4 && set.length(inter) == 2 && set.length(diff) == 1)
+    assert(set.is_subset(inter, u) && !set.is_subset(u, inter))
+    let diff_list = set.to_list(diff)
+    assert(diff_list.len() == 1 && diff_list[0] == 1)
+
+    let ss = set.new<String>()
+    ss = set.insert(ss, "alpha")
+    ss = set.insert(ss, "beta")
+    assert(set.length(ss) == 2 && set.contains(ss, "alpha"))
+
+    let ts = set.from_list([TagKey(id: 1, name: "k1"), TagKey(id: 2, name: "k2")])
+    assert(set.length(ts) == 2)
+    assert(set.contains(ts, TagKey(id: 1, name: "k1")))
+    assert(!set.contains(ts, TagKey(id: 1, name: "k9")))
+    ts = set.insert(ts, TagKey(id: 1, name: "k1"))
+    assert(set.length(ts) == 2)
+
+    // 4. Interface dynamic dispatch (explicit + implicit boxing + multi-interface + Unit ret)
+    let mr = MinRule(min_val: 5, label: "min")
+    assert(mr.threshold() == 5)
+    assert(mr.check(6, "ok"))
+    let as_rule: Rule = Rule::from(mr)
+    let as_named: Named = mr
+    assert(as_rule.name() == "rule:min")
+    assert(as_named.name() == "named:min")
+
+    let r2: Rule = MaxRule(max_val: 20, label: "max")
+    let rules: List<Rule> = [as_rule, r2]
+    rules = rules.push(MinRule(min_val: 15, label: "m15"))
+    rules = rules.set(0, MinRule(min_val: 8, label: "m8"))
+    assert(eval_rules(rules, 10) == 2)
+    assert(eval_rules(rules, 18) == 3)
+    assert(check_one_rule(MinRule(min_val: 5, label: "c"), 6))
+    assert(make_rule(false).check(12, "t"))
+    assert(!make_rule(true).check(150, "t"))
+    let holder = RuleHolder(rule: MaxRule(max_val: 30, label: "h"))
+    assert(holder.rule.check(25, "ok"))
+}

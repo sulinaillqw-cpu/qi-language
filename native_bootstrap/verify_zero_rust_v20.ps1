@@ -5,7 +5,7 @@
   Strips cargo/rustc AND python from PATH and verifies:
     1. PE IAT purity on ALL 8 native binaries (strictly kernel32.dll + shell32.dll, checked by Pure-Jin qi_verify_native.exe)
     2. CLI core commands, Chinese bilingual identity, Hanzi5 103K DB, JQN1 ping, qic_v2 SHA-256 fixpoint
-    3. All 29/29 libraries/qi_std tests (multi-core AOT Zero-Rust)
+    3. All 30/30 libraries/qi_std tests (multi-core AOT Zero-Rust)
     4. All 5/5 libraries/qi_ext/* official extension packages
     5. 6-domain AI Security Pack golden replay (26/26)
     6. Pure-Jin native C ABI DLL lifecycle + Hanzi5 Intent + Cancel gate (live_handles == 0, 0% Python)
@@ -49,7 +49,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative sha256 $QicLybc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [3/8] All 29/29 libraries/qi_std Tests (Multi-Core Zero-Rust) ==="
+Write-Host "=== [3/8] All 30/30 libraries/qi_std Tests (Multi-Core Zero-Rust) ==="
 & $QiNative test (Join-Path $Root "libraries\qi_std")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

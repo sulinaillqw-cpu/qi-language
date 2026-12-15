@@ -639,45 +639,43 @@ func emit_block(
                 var fl26: Int = peek_next_store_local(prog, code_tbl, code_start, pc, b_en)
                 if fl26 >= 0 then
                     flush_local_alias(ob, pos_box, sym_k, sym_v, sp - 2, fl26)
+                    emit_str(ob, pos_box, "l")
+                    emit_int(ob, pos_box, fl26)
+                    emit_str(ob, pos_box, " = ")
+                else
+                    emit_str(ob, pos_box, "s")
+                    emit_int(ob, pos_box, sp - 2)
+                    emit_str(ob, pos_box, " = ")
                 end
-                emit_str(ob, pos_box, "if ")
-                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
                 if op == 26 then
-                    emit_str(ob, pos_box, " < ")
+                    emit_str(ob, pos_box, "clt(")
                 else
                     if op == 27 then
-                        emit_str(ob, pos_box, " <= ")
+                        emit_str(ob, pos_box, "cle(")
                     else
                         if op == 28 then
-                            emit_str(ob, pos_box, " > ")
+                            emit_str(ob, pos_box, "cgt(")
                         else
                             if op == 29 then
-                                emit_str(ob, pos_box, " >= ")
+                                emit_str(ob, pos_box, "cge(")
                             else
                                 if op == 30 then
-                                    emit_str(ob, pos_box, " == ")
+                                    emit_str(ob, pos_box, "ceq(")
                                 else
-                                    emit_str(ob, pos_box, " != ")
+                                    emit_str(ob, pos_box, "cne(")
                                 end
                             end
                         end
                     end
                 end
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 2)
+                emit_str(ob, pos_box, ", ")
                 emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                emit_str(ob, pos_box, ")\n")
                 if fl26 >= 0 then
-                    emit_str(ob, pos_box, " then\nl")
-                    emit_int(ob, pos_box, fl26)
-                    emit_str(ob, pos_box, " = 1\nelse\nl")
-                    emit_int(ob, pos_box, fl26)
-                    emit_str(ob, pos_box, " = 0\nend\n")
                     cur_out_sp = sp - 2
                     pc = pc + 2
                 else
-                    emit_str(ob, pos_box, " then\ns")
-                    emit_int(ob, pos_box, sp - 2)
-                    emit_str(ob, pos_box, " = 1\nelse\ns")
-                    emit_int(ob, pos_box, sp - 2)
-                    emit_str(ob, pos_box, " = 0\nend\n")
                     store_int(sym_k, (sp - 2) * 8, 0)
                     cur_out_sp = sp - 1
                     pc = pc + 1
@@ -846,8 +844,32 @@ func emit_block(
                 emit_int(ob, pos_box, b)
                 emit_str(ob, pos_box, ")\n")
                 if b > 0 then
-                    emit_str(ob, pos_box, "if load_int(vm, 0) == 0 then\n_hb = _hv + bit_shl(load_int(vm, _om + bit_shl(_oid, 5) + 24), 4)\n")
+                    emit_str(ob, pos_box, "_hb = oh(vm, _oid)\nif _hb >= 0 then\n")
                     var fi52: Int = 0
+                    while fi52 + 8 <= b do
+                        emit_str(ob, pos_box, "s8(vm, _hb, ")
+                        emit_int(ob, pos_box, fi52 * 16 + 8)
+                        var k8: Int = 0
+                        while k8 < 8 do
+                            emit_str(ob, pos_box, ", ")
+                            emit_opnd(ob, pos_box, sym_k, sym_v, sbase52 + fi52 + k8)
+                            k8 = k8 + 1
+                        end
+                        emit_str(ob, pos_box, ")\n")
+                        fi52 = fi52 + 8
+                    end
+                    while fi52 + 4 <= b do
+                        emit_str(ob, pos_box, "s4(vm, _hb, ")
+                        emit_int(ob, pos_box, fi52 * 16 + 8)
+                        var k4: Int = 0
+                        while k4 < 4 do
+                            emit_str(ob, pos_box, ", ")
+                            emit_opnd(ob, pos_box, sym_k, sym_v, sbase52 + fi52 + k4)
+                            k4 = k4 + 1
+                        end
+                        emit_str(ob, pos_box, ")\n")
+                        fi52 = fi52 + 4
+                    end
                     while fi52 < b do
                         emit_str(ob, pos_box, "store_int(vm, _hb + ")
                         emit_int(ob, pos_box, fi52 * 16 + 8)
@@ -884,15 +906,11 @@ func emit_block(
                     emit_str(ob, pos_box, "s")
                     emit_int(ob, pos_box, sp - 1)
                 end
-                emit_str(ob, pos_box, " = load_int(vm, _hv + bit_shl(load_int(vm, _om + bit_shl(")
+                emit_str(ob, pos_box, " = rf(vm, ")
                 emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
-                if b == 0 then
-                    emit_str(ob, pos_box, ", 5) + 24), 4) + 8)\n")
-                else
-                    emit_str(ob, pos_box, ", 5) + 24) + ")
-                    emit_int(ob, pos_box, b)
-                    emit_str(ob, pos_box, ", 4) + 8)\n")
-                end
+                emit_str(ob, pos_box, ", ")
+                emit_int(ob, pos_box, b)
+                emit_str(ob, pos_box, ")\n")
                 if fl54 >= 0 then
                     cur_out_sp = sp - 1
                     pc = pc + 2
@@ -1232,7 +1250,7 @@ func emit_function(ob: Buffer, pos_box: Buffer, prog: Buffer, const_sid_map: Buf
         emit_str(ob, pos_box, "var _oid: Int = 0\nvar _hb: Int = 0\n")
     end
     if uses_struct_new or uses_rf then
-        emit_str(ob, pos_box, "var _om: Int = load_int(vm, 248)\nvar _hv: Int = load_int(vm, 256)\n")
+        # Compact helper calls (`rf`, `oh`) keep Jin token count ~90k lower with L1-hot leaf routines!
     end
     if uses_ll then
         emit_str(ob, pos_box, "var _lm: Int = load_int(vm, 264)\n")
@@ -1246,13 +1264,6 @@ func emit_function(ob: Buffer, pos_box: Buffer, prog: Buffer, const_sid_map: Buf
         emit_int(ob, pos_box, li)
         emit_str(ob, pos_box, ": Int = 0\n")
         li = li + 1
-    end
-    var si: Int = 0
-    while si < max_sp do
-        emit_str(ob, pos_box, "var s")
-        emit_int(ob, pos_box, si)
-        emit_str(ob, pos_box, ": Int = 0\n")
-        si = si + 1
     end
 
     # Count exact CFG predecessors per reachable BB so ALL single-predecessor forward blocks
@@ -1349,13 +1360,82 @@ func emit_function(ob: Buffer, pos_box: Buffer, prog: Buffer, const_sid_map: Buf
         bi_c = bi_c + 1
     end
 
+    var fbody: Buffer = buffer_new(524288)
+    var fpos: Buffer = buffer_new(8)
+    store_int(fpos, 0, 0)
     if active_cnt <= 1 then
-        emit_block(ob, pos_box, prog, const_sid_map, code_start, f_icnt, 0, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, bb_inlined)
+        emit_block(fbody, fpos, prog, const_sid_map, code_start, f_icnt, 0, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, bb_inlined)
     else
-        emit_str(ob, pos_box, "var bb: Int = 0\nwhile true do\n")
-        emit_bb_tree(ob, pos_box, prog, const_sid_map, code_start, f_icnt, 0, active_cnt - 1, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, active_bbs, bb_inlined)
-        emit_str(ob, pos_box, "end\nreturn 0\n")
+        emit_str(fbody, fpos, "var bb: Int = 0\nwhile true do\n")
+        emit_bb_tree(fbody, fpos, prog, const_sid_map, code_start, f_icnt, 0, active_cnt - 1, bb_cnt, bb_starts, bb_ends, pc_to_bb, sp_at, fn_ret_unit, sym_k, sym_v, active_bbs, bb_inlined)
+        emit_str(fbody, fpos, "end\nreturn 0\n")
     end
+    var blen: Int = load_int(fpos, 0)
+    var used_s: Buffer = buffer_new(max_sp + 16)
+    var bi_s: Int = 0
+    while bi_s + 1 < blen do
+        if to_int(buffer_get(fbody, bi_s)) == 115 then
+            var prev_ok: Bool = true
+            if bi_s > 0 then
+                var pc_ch: Int = to_int(buffer_get(fbody, bi_s - 1))
+                if (pc_ch >= 97 and pc_ch <= 122) or (pc_ch >= 65 and pc_ch <= 90) or (pc_ch >= 48 and pc_ch <= 57) or pc_ch == 95 then
+                    prev_ok = false
+                end
+            end
+            var d0: Int = to_int(buffer_get(fbody, bi_s + 1))
+            if prev_ok and d0 >= 48 and d0 <= 57 then
+                var sidx: Int = d0 - 48
+                var nj: Int = bi_s + 2
+                while nj < blen do
+                    var dc: Int = to_int(buffer_get(fbody, nj))
+                    if dc >= 48 and dc <= 57 then
+                        sidx = sidx * 10 + (dc - 48)
+                        nj = nj + 1
+                    else
+                        break
+                    end
+                end
+                var nxt_ok: Bool = true
+                if nj < blen then
+                    var nc: Int = to_int(buffer_get(fbody, nj))
+                    if (nc >= 97 and nc <= 122) or (nc >= 65 and nc <= 90) or nc == 95 then
+                        nxt_ok = false
+                    end
+                end
+                if nxt_ok and sidx >= 0 and sidx < max_sp then
+                    buffer_set(used_s, sidx, to_byte(1))
+                end
+            end
+        end
+        bi_s = bi_s + 1
+    end
+    var si: Int = 0
+    while si < max_sp do
+        if to_int(buffer_get(used_s, si)) != 0 then
+            emit_str(ob, pos_box, "var s")
+            emit_int(ob, pos_box, si)
+            emit_str(ob, pos_box, ": Int = 0\n")
+        end
+        si = si + 1
+    end
+    var dst_p: Int = load_int(pos_box, 0)
+    var cp_i: Int = 0
+    var at_bol: Bool = true
+    while cp_i < blen do
+        if at_bol then
+            store_int(ob, dst_p, 2314885530818453536)
+            dst_p = dst_p + 8
+            at_bol = false
+        end
+        var ch_b: Byte = buffer_get(fbody, cp_i)
+        buffer_set(ob, dst_p, ch_b)
+        dst_p = dst_p + 1
+        if to_int(ch_b) == 10 then
+            at_bol = true
+        end
+        cp_i = cp_i + 1
+    end
+    store_int(pos_box, 0, dst_p)
     emit_str(ob, pos_box, "end\n")
     return 0
 end
@@ -1432,12 +1512,16 @@ func main() -> Int
 
     emit_str(ob, pos_box, "module qic_v2_native_aot version 1\n")
     emit_str(ob, pos_box, "# AUTO-GENERATED BY 0%-RUST PURE-JIN `qi_lybc_aot_to_jin.lyi` -> `qic_v2_aot.dll`\n")
-    emit_str(ob, pos_box, "import fm from \"std/file_mmap.lyi\"\n")
     emit_str(ob, pos_box, "import hp from \"std/jin_qi_vm_heap.lyi\"\n")
-    emit_str(ob, pos_box, "import kv from \"qi_vm_kernel_fast.lyi\"\n\n")
+    emit_str(ob, pos_box, "import kv from \"qi_aot_runtime_slim.lyi\"\n\n")
 
     # Single-hop direct fast helpers (0 double/triple trampoline call bounce + O(1) zero-copy ASCII slice!)
     emit_str(ob, pos_box, "func rf(vm: Buffer, oid: Int, f: Int) -> Int\n    if oid < 0 then\n        return 0\n    end\n    return load_int(vm, load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24) + f, 4) + 8)\nend\n")
+    emit_str(ob, pos_box, "func oh(vm: Buffer, oid: Int) -> Int\n    if load_int(vm, 0) != 0 then\n        return -1\n    end\n    return load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24), 4)\nend\n")
+    emit_str(ob, pos_box, "func s4(vm: Buffer, hb: Int, o: Int, v0: Int, v1: Int, v2: Int, v3: Int) -> Unit\n    store_int(vm, hb + o, v0)\n    store_int(vm, hb + o + 16, v1)\n    store_int(vm, hb + o + 32, v2)\n    store_int(vm, hb + o + 48, v3)\nend\n")
+    emit_str(ob, pos_box, "func s8(vm: Buffer, hb: Int, o: Int, v0: Int, v1: Int, v2: Int, v3: Int, v4: Int, v5: Int, v6: Int, v7: Int) -> Unit\n    store_int(vm, hb + o, v0)\n    store_int(vm, hb + o + 16, v1)\n    store_int(vm, hb + o + 32, v2)\n    store_int(vm, hb + o + 48, v3)\n    store_int(vm, hb + o + 64, v4)\n    store_int(vm, hb + o + 80, v5)\n    store_int(vm, hb + o + 96, v6)\n    store_int(vm, hb + o + 112, v7)\nend\n")
+    emit_str(ob, pos_box, "func p8(b: Buffer, o: Int, v0: Int, v1: Int, v2: Int, v3: Int, v4: Int, v5: Int, v6: Int, v7: Int) -> Unit\n    store_int(b, o, v0)\n    store_int(b, o + 8, v1)\n    store_int(b, o + 16, v2)\n    store_int(b, o + 24, v3)\n    store_int(b, o + 32, v4)\n    store_int(b, o + 40, v5)\n    store_int(b, o + 48, v6)\n    store_int(b, o + 56, v7)\nend\n")
+    emit_str(ob, pos_box, "func clt(a: Int, b: Int) -> Int\n    if a < b then\n        return 1\n    end\n    return 0\nend\nfunc cle(a: Int, b: Int) -> Int\n    if a <= b then\n        return 1\n    end\n    return 0\nend\nfunc cgt(a: Int, b: Int) -> Int\n    if a > b then\n        return 1\n    end\n    return 0\nend\nfunc cge(a: Int, b: Int) -> Int\n    if a >= b then\n        return 1\n    end\n    return 0\nend\nfunc ceq(a: Int, b: Int) -> Int\n    if a == b then\n        return 1\n    end\n    return 0\nend\nfunc cne(a: Int, b: Int) -> Int\n    if a != b then\n        return 1\n    end\n    return 0\nend\n")
     emit_str(ob, pos_box, "func ll(vm: Buffer, lid: Int) -> Int\n    if lid < 0 then\n        return 0\n    end\n    return load_int(vm, load_int(vm, 264) + lid * 24)\nend\n")
     emit_str(ob, pos_box, "func ln(vm: Buffer) -> Int\n    if load_int(vm, 0) != 0 then\n        return 0\n    end\n    var lcnt: Int = load_int(vm, 128)\n    if lcnt >= load_int(vm, 136) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var l_off: Int = load_int(vm, 264) + lcnt * 24\n    store_int(vm, l_off + 0, 0)\n    store_int(vm, l_off + 8, 0)\n    store_int(vm, l_off + 16, 0)\n    store_int(vm, 128, lcnt + 1)\n    return lcnt\nend\n")
     emit_str(ob, pos_box, "func lg(vm: Buffer, lid: Int, idx: Int) -> Int\n    if lid < 0 or idx < 0 or load_int(vm, 0) != 0 then\n        return 0\n    end\n    var lmb: Int = load_int(vm, 264) + lid * 24\n    if idx >= load_int(vm, lmb) then\n        store_int(vm, 0, 6)\n        return 0\n    end\n    var cid: Int = load_int(vm, load_int(vm, 272) + bit_shl(load_int(vm, lmb + 16) + bit_shr(idx, 6), 3))\n    return load_int(vm, load_int(vm, 280) + bit_shl(cid, 10) + bit_shl(bit_and(idx, 63), 4) + 8)\nend\n")
@@ -1462,6 +1546,18 @@ func main() -> Int
     emit_int(ob, pos_box, sp_aligned + 16)
     emit_str(ob, pos_box, ")\n")
     var wo: Int = 0
+    while wo + 64 <= sp_aligned do
+        emit_str(ob, pos_box, "p8(b, ")
+        emit_int(ob, pos_box, wo)
+        var pk8: Int = 0
+        while pk8 < 8 do
+            emit_str(ob, pos_box, ", ")
+            emit_int(ob, pos_box, load_int(sp_buf, wo + pk8 * 8))
+            pk8 = pk8 + 1
+        end
+        emit_str(ob, pos_box, ")\n")
+        wo = wo + 64
+    end
     while wo < sp_aligned do
         var wv: Int = load_int(sp_buf, wo)
         if wv != 0 then
@@ -1475,30 +1571,79 @@ func main() -> Int
     end
     emit_str(ob, pos_box, "return b\nend\n")
 
+    # BFS reachability from the 4 exported AOT entrypoints so dead helpers consume 0 Jin tokens!
+    var reach: Buffer = buffer_new(fn_cnt + 4)
+    var q_fn: Buffer = buffer_new((fn_cnt + 8) * 8)
+    var qh: Int = 0
+    var qt: Int = 0
+    if id_compile >= 0 then
+        buffer_set(reach, id_compile, to_byte(1))
+        store_int(q_fn, qt * 8, id_compile)
+        qt = qt + 1
+    end
+    if id_check >= 0 and to_int(buffer_get(reach, id_check)) == 0 then
+        buffer_set(reach, id_check, to_byte(1))
+        store_int(q_fn, qt * 8, id_check)
+        qt = qt + 1
+    end
+    if id_fmt >= 0 and to_int(buffer_get(reach, id_fmt)) == 0 then
+        buffer_set(reach, id_fmt, to_byte(1))
+        store_int(q_fn, qt * 8, id_fmt)
+        qt = qt + 1
+    end
+    if id_bindgen >= 0 and to_int(buffer_get(reach, id_bindgen)) == 0 then
+        buffer_set(reach, id_bindgen, to_byte(1))
+        store_int(q_fn, qt * 8, id_bindgen)
+        qt = qt + 1
+    end
+    var code_tbl_r: Int = load_int(prog, 48)
+    var fn_tbl_r: Int = load_int(prog, 40)
+    while qh < qt do
+        var cur_f: Int = load_int(q_fn, qh * 8)
+        qh = qh + 1
+        var c_st: Int = load_int(prog, fn_tbl_r + cur_f * 64 + 32)
+        var c_ic: Int = load_int(prog, fn_tbl_r + cur_f * 64 + 40)
+        var ci_r: Int = 0
+        while ci_r < c_ic do
+            var pkr: Int = load_int(prog, code_tbl_r + (c_st + ci_r) * 16)
+            if bit_and(pkr, 255) == 9 then
+                var tgt_f: Int = bit_and(bit_shr(pkr, 8), 16777215)
+                if tgt_f >= 0 and tgt_f < fn_cnt and to_int(buffer_get(reach, tgt_f)) == 0 then
+                    buffer_set(reach, tgt_f, to_byte(1))
+                    store_int(q_fn, qt * 8, tgt_f)
+                    qt = qt + 1
+                end
+            end
+            ci_r = ci_r + 1
+        end
+    end
+
     var sym_k: Buffer = buffer_new(128 * 8)
     var sym_v: Buffer = buffer_new(128 * 8)
     fi = 0
     while fi < fn_cnt do
-        var rc_f: Int = emit_function(ob, pos_box, prog, const_sid_map, fn_ret_unit, fi, sym_k, sym_v)
-        if rc_f != 0 then
-            return 4
+        if to_int(buffer_get(reach, fi)) != 0 then
+            var rc_f: Int = emit_function(ob, pos_box, prog, const_sid_map, fn_ret_unit, fi, sym_k, sym_v)
+            if rc_f != 0 then
+                return 4
+            end
         end
         fi = fi + 1
     end
 
     emit_str(ob, pos_box, "func hex_nib_aot(c: Int) -> Int\n    if c >= 48 and c <= 57 then\n        return c - 48\n    end\n    if c >= 97 and c <= 102 then\n        return c - 87\n    end\n    if c >= 65 and c <= 70 then\n        return c - 55\n    end\n    return -1\nend\n\n")
 
-    emit_str(ob, pos_box, "func write_i64_raw(ptr: Int, v: Int) -> Unit\n    if ptr == 0 then\n        return\n    end\n    var b: Buffer = buffer_new(8)\n    store_int(b, 0, v)\n    var _c: Int = fm.os_copy_buf_to_raw(ptr, b, 0, 8)\nend\n\n")
+    emit_str(ob, pos_box, "func write_i64_raw(ptr: Int, v: Int) -> Unit\n    if ptr == 0 then\n        return\n    end\n    var b: Buffer = buffer_new(8)\n    store_int(b, 0, v)\n    var _c: Int = kv.os_copy_buf_to_raw(ptr, b, 0, 8)\nend\n\n")
 
     emit_str(ob, pos_box, "export func qi_runtime_aot_abi_version() -> Int\n    return 1\nend\n\n")
 
-    emit_str(ob, pos_box, "export func qi_runtime_aot_init() -> Int\n    var sp_p: Int = raw_global(9, 0, 0)\n    if sp_p == 0 then\n        var pool: Buffer = aot_make_str_pool()\n        var plen: Int = buffer_len(pool)\n        var os_p: Int = fm.os_alloc_pages(plen + 32)\n        if os_p == 0 then\n            return -1\n        end\n        var hdr: Buffer = buffer_new(16)\n        store_int(hdr, 0, plen)\n        store_int(hdr, 8, plen)\n        var _c1: Int = fm.os_copy_buf_to_raw(os_p, hdr, 0, 16)\n        var _c2: Int = fm.os_copy_buf_to_raw(os_p + 16, pool, 0, plen)\n        var _o1: Int = raw_global(9, os_p, 1)\n    end\n    var tls_p: Int = raw_global(10, 0, 0)\n    if tls_p == 0 then\n        var t_os: Int = fm.os_alloc_pages(8192)\n        if t_os == 0 then\n            return -2\n        end\n        var thdr: Buffer = buffer_new(16)\n        store_int(thdr, 0, 8176)\n        store_int(thdr, 8, 8176)\n        var _ct: Int = fm.os_copy_buf_to_raw(t_os, thdr, 0, 16)\n        var tv: Buffer = raw_buffer_view(t_os)\n        var llib: Int = fm.os_lib_handle()\n        if llib != 0 and host_target() == 1 then\n            store_int(tv, 4096, c_symbol(llib, \"AcquireSRWLockExclusive\"))\n            store_int(tv, 4104, c_symbol(llib, \"ReleaseSRWLockExclusive\"))\n        end\n        var _o2: Int = raw_global(10, t_os, 1)\n    end\n    return 0\nend\n\n")
+    emit_str(ob, pos_box, "export func qi_runtime_aot_init() -> Int\n    var sp_p: Int = raw_global(9, 0, 0)\n    if sp_p == 0 then\n        var pool: Buffer = aot_make_str_pool()\n        var plen: Int = buffer_len(pool)\n        var os_p: Int = kv.os_alloc_pages(plen + 32)\n        if os_p == 0 then\n            return -1\n        end\n        var hdr: Buffer = buffer_new(16)\n        store_int(hdr, 0, plen)\n        store_int(hdr, 8, plen)\n        var _c1: Int = kv.os_copy_buf_to_raw(os_p, hdr, 0, 16)\n        var _c2: Int = kv.os_copy_buf_to_raw(os_p + 16, pool, 0, plen)\n        var _o1: Int = raw_global(9, os_p, 1)\n    end\n    var tls_p: Int = raw_global(10, 0, 0)\n    if tls_p == 0 then\n        var t_os: Int = kv.os_alloc_pages(8192)\n        if t_os == 0 then\n            return -2\n        end\n        var thdr: Buffer = buffer_new(16)\n        store_int(thdr, 0, 8176)\n        store_int(thdr, 8, 8176)\n        var _ct: Int = kv.os_copy_buf_to_raw(t_os, thdr, 0, 16)\n        var tv: Buffer = raw_buffer_view(t_os)\n        var llib: Int = kv.os_lib_handle()\n        if llib != 0 and host_target() == 1 then\n            store_int(tv, 4096, c_symbol(llib, \"AcquireSRWLockExclusive\"))\n            store_int(tv, 4104, c_symbol(llib, \"ReleaseSRWLockExclusive\"))\n        end\n        var _o2: Int = raw_global(10, t_os, 1)\n    end\n    return 0\nend\n\n")
 
     emit_str(ob, pos_box, "func aot_lock(tls_p: Int, tv: Buffer) -> Unit\n    var fn_a: Int = load_int(tv, 4096)\n    if fn_a != 0 then\n        var ab: Buffer = buffer_new(8)\n        store_int(ab, 0, tls_p + 16 + 4128)\n        var _r: Int = c_call(fn_a, \"qq\", ab)\n    end\nend\n\nfunc aot_unlock(tls_p: Int, tv: Buffer) -> Unit\n    var fn_r: Int = load_int(tv, 4104)\n    if fn_r != 0 then\n        var ab: Buffer = buffer_new(8)\n        store_int(ab, 0, tls_p + 16 + 4128)\n        var _r: Int = c_call(fn_r, \"qq\", ab)\n    end\nend\n\n")
 
-    emit_str(ob, pos_box, "func alloc_os_ws(dyn_cap: Int, scale: Int, out_alloc_box: Buffer) -> Int\n    var wb: Int = kv.aot_vm_calc_bytes(dyn_cap, scale)\n    var asz: Int = wb + 32\n    var os_p: Int = fm.os_alloc_pages(asz)\n    if os_p == 0 then\n        return 0\n    end\n    var hdr: Buffer = buffer_new(16)\n    store_int(hdr, 0, wb)\n    store_int(hdr, 8, wb)\n    var _c1: Int = fm.os_copy_buf_to_raw(os_p, hdr, 0, 16)\n    kv.aot_vm_init_in_buf(raw_buffer_view(os_p), dyn_cap, scale)\n    store_int(out_alloc_box, 0, asz)\n    return os_p\nend\n\n")
+    emit_str(ob, pos_box, "func alloc_os_ws(dyn_cap: Int, scale: Int, out_alloc_box: Buffer) -> Int\n    var wb: Int = kv.aot_vm_calc_bytes(dyn_cap, scale)\n    var asz: Int = wb + 32\n    var os_p: Int = kv.os_alloc_pages(asz)\n    if os_p == 0 then\n        return 0\n    end\n    var hdr: Buffer = buffer_new(16)\n    store_int(hdr, 0, wb)\n    store_int(hdr, 8, wb)\n    var _c1: Int = kv.os_copy_buf_to_raw(os_p, hdr, 0, 16)\n    kv.aot_vm_init_in_buf(raw_buffer_view(os_p), dyn_cap, scale)\n    store_int(out_alloc_box, 0, asz)\n    return os_p\nend\n\n")
 
-    emit_str(ob, pos_box, "func get_tls_ws(need_tier: Int) -> Int\n    var tls_p: Int = raw_global(10, 0, 0)\n    if tls_p == 0 then\n        return 0\n    end\n    var tbl: Buffer = raw_buffer_view(tls_p)\n    var probe: Buffer = buffer_new(8)\n    var tag: Int = bit_shr(c_buffer_address(probe), 20)\n    var h: Int = bit_and(bit_shr(tag * 2654435761, 26), 63)\n    var slot: Int = -1\n    var i: Int = 0\n    while i < 64 do\n        var idx: Int = bit_and(h + i, 63)\n        var cur_t: Int = load_int(tbl, idx * 32 + 0)\n        if cur_t == tag then\n            slot = idx\n            break\n        end\n        if cur_t == 0 then\n            break\n        end\n        i = i + 1\n    end\n    if slot < 0 then\n        aot_lock(tls_p, tbl)\n        i = 0\n        while i < 64 do\n            var idx2: Int = bit_and(h + i, 63)\n            var ct2: Int = load_int(tbl, idx2 * 32 + 0)\n            if ct2 == tag then\n                slot = idx2\n                break\n            end\n            if ct2 == 0 then\n                store_int(tbl, idx2 * 32 + 0, tag)\n                slot = idx2\n                break\n            end\n            i = i + 1\n        end\n        aot_unlock(tls_p, tbl)\n    end\n    if slot < 0 then\n        return 0\n    end\n    var cur_p: Int = load_int(tbl, slot * 32 + 8)\n    var cur_tier: Int = load_int(tbl, slot * 32 + 16)\n    var cur_asz: Int = load_int(tbl, slot * 32 + 24)\n    if cur_p != 0 and cur_tier >= need_tier then\n        return cur_p\n    end\n    var dyn_cap: Int = 2097152\n    var scale: Int = 5\n    if need_tier == 2 then\n        dyn_cap = 4194304\n        scale = 12\n    else\n        if need_tier == 3 then\n            dyn_cap = 16777216\n            scale = 28\n        else\n            if need_tier >= 4 then\n                dyn_cap = 134217728\n                scale = 128\n            end\n        end\n    end\n    var ab: Buffer = buffer_new(8)\n    var new_p: Int = alloc_os_ws(dyn_cap, scale, ab)\n    if new_p == 0 then\n        return 0\n    end\n    if cur_p != 0 and cur_asz > 0 then\n        var _fr: Int = fm.os_free_pages(cur_p, cur_asz)\n    end\n    store_int(tbl, slot * 32 + 8, new_p)\n    store_int(tbl, slot * 32 + 16, need_tier)\n    store_int(tbl, slot * 32 + 24, load_int(ab, 0))\n    return new_p\nend\n\n")
+    emit_str(ob, pos_box, "func get_tls_ws(need_tier: Int) -> Int\n    var tls_p: Int = raw_global(10, 0, 0)\n    if tls_p == 0 then\n        return 0\n    end\n    var tbl: Buffer = raw_buffer_view(tls_p)\n    var probe: Buffer = buffer_new(8)\n    var tag: Int = bit_shr(c_buffer_address(probe), 20)\n    var h: Int = bit_and(bit_shr(tag * 2654435761, 26), 63)\n    var slot: Int = -1\n    var i: Int = 0\n    while i < 64 do\n        var idx: Int = bit_and(h + i, 63)\n        var cur_t: Int = load_int(tbl, idx * 32 + 0)\n        if cur_t == tag then\n            slot = idx\n            break\n        end\n        if cur_t == 0 then\n            break\n        end\n        i = i + 1\n    end\n    if slot < 0 then\n        aot_lock(tls_p, tbl)\n        i = 0\n        while i < 64 do\n            var idx2: Int = bit_and(h + i, 63)\n            var ct2: Int = load_int(tbl, idx2 * 32 + 0)\n            if ct2 == tag then\n                slot = idx2\n                break\n            end\n            if ct2 == 0 then\n                store_int(tbl, idx2 * 32 + 0, tag)\n                slot = idx2\n                break\n            end\n            i = i + 1\n        end\n        aot_unlock(tls_p, tbl)\n    end\n    if slot < 0 then\n        return 0\n    end\n    var cur_p: Int = load_int(tbl, slot * 32 + 8)\n    var cur_tier: Int = load_int(tbl, slot * 32 + 16)\n    var cur_asz: Int = load_int(tbl, slot * 32 + 24)\n    if cur_p != 0 and cur_tier >= need_tier then\n        return cur_p\n    end\n    var dyn_cap: Int = 2097152\n    var scale: Int = 5\n    if need_tier == 2 then\n        dyn_cap = 4194304\n        scale = 12\n    else\n        if need_tier == 3 then\n            dyn_cap = 16777216\n            scale = 28\n        else\n            if need_tier >= 4 then\n                dyn_cap = 134217728\n                scale = 192\n            end\n        end\n    end\n    var ab: Buffer = buffer_new(8)\n    var new_p: Int = alloc_os_ws(dyn_cap, scale, ab)\n    if new_p == 0 then\n        return 0\n    end\n    if cur_p != 0 and cur_asz > 0 then\n        var _fr: Int = kv.os_free_pages(cur_p, cur_asz)\n    end\n    store_int(tbl, slot * 32 + 8, new_p)\n    store_int(tbl, slot * 32 + 16, need_tier)\n    store_int(tbl, slot * 32 + 24, load_int(ab, 0))\n    return new_p\nend\n\n")
 
     emit_str(ob, pos_box, "func aot_exec_mode(mode: Int, str_pool: Buffer, vm: Buffer, vb: Buffer, vlen: Int) -> Int\n    var sid: Int = kv.aot_prep_str_view(vm, vb, 0, vlen)\n    if sid < 0 then\n        return 4\n    end\n    var r: Int = 0\n    if mode == 0 or mode == 4 then\n        r = qf_")
     emit_int(ob, pos_box, id_compile)
@@ -1510,7 +1655,7 @@ func main() -> Int
     emit_int(ob, pos_box, id_bindgen)
     emit_str(ob, pos_box, "(str_pool, vm, vb, sid)\n            end\n        end\n    end\n    return kv.aot_finish_str_ret(vm, r)\nend\n\n")
 
-    emit_str(ob, pos_box, "export func qi_runtime_aot_run_raw(mode: Int, src_ptr: Int, src_len: Int, out_ptr: Int, out_cap: Int, out_len_ptr: Int) -> Int\n    if src_ptr == 0 or src_len <= 0 or out_ptr == 0 or out_cap <= 0 then\n        write_i64_raw(out_len_ptr, -1)\n        return -1\n    end\n    if raw_global(9, 0, 0) == 0 then\n        if qi_runtime_aot_init() != 0 then\n            write_i64_raw(out_len_ptr, -1)\n            return -1\n        end\n    end\n    var str_pool: Buffer = raw_buffer_view(raw_global(9, 0, 0))\n    var vb: Buffer = buffer_new(src_len + 16)\n    var _cs: Int = fm.os_copy_raw_to_buf(vb, 0, src_ptr, src_len)\n    var tier: Int = 1\n    if src_len > 200000 then\n        tier = 4\n    else\n        if src_len > 48000 then\n            tier = 3\n        else\n            if src_len > 8000 then\n                tier = 2\n            end\n        end\n    end\n    var ws_p: Int = get_tls_ws(tier)\n    if ws_p == 0 then\n        write_i64_raw(out_len_ptr, -4)\n        return -4\n    end\n    var ws: Buffer = raw_buffer_view(ws_p)\n    var rc: Int = aot_exec_mode(mode, str_pool, ws, vb, src_len)\n    while rc == 4 and tier < 4 do\n        tier = tier + 1\n        ws_p = get_tls_ws(tier)\n        if ws_p == 0 then\n            break\n        end\n        ws = raw_buffer_view(ws_p)\n        rc = aot_exec_mode(mode, str_pool, ws, vb, src_len)\n    end\n    if rc != 0 then\n        write_i64_raw(out_len_ptr, 0 - rc)\n        return 0 - rc\n    end\n    var ret_sid: Int = hp.vm_full_ret_val(ws)\n    var rlen: Int = hp.str_len_bytes(ws, ret_sid)\n    var rbuf: Buffer = ws\n    var roff: Int = 0\n    if ret_sid >= 0 and load_int(ws, load_int(ws, 232) + ret_sid * 24) == 1 then\n        roff = load_int(ws, 240) + load_int(ws, load_int(ws, 232) + ret_sid * 24 + 8)\n    else\n        rbuf = buffer_new(rlen + 16)\n        var _cp: Int = hp.str_copy_to_buf(ws, str_pool, vb, ret_sid, rbuf, 0)\n    end\n    if mode == 0 then\n        if rlen < 3 or to_int(buffer_get(rbuf, roff + 0)) != 79 or to_int(buffer_get(rbuf, roff + 1)) != 75 or to_int(buffer_get(rbuf, roff + 2)) != 58 then\n            var el: Int = rlen\n            if el > out_cap then\n                el = out_cap\n            end\n            if el > 0 then\n                var _ce: Int = fm.os_copy_buf_to_raw(out_ptr, rbuf, roff, el)\n            end\n            write_i64_raw(out_len_ptr, el)\n            return -2\n        end\n        var bin_len: Int = (rlen - 3) / 2\n        if bin_len > out_cap then\n            write_i64_raw(out_len_ptr, bin_len)\n            return -3\n        end\n        var bin_b: Buffer = buffer_new(bin_len + 8)\n        var bi: Int = 0\n        var hp_o: Int = roff + 3\n        while bi < bin_len do\n            var hi: Int = hex_nib_aot(to_int(buffer_get(rbuf, hp_o)))\n            var lo: Int = hex_nib_aot(to_int(buffer_get(rbuf, hp_o + 1)))\n            buffer_set(bin_b, bi, to_byte(bit_or(bit_shl(hi, 4), lo)))\n            bi = bi + 1\n            hp_o = hp_o + 2\n        end\n        var _cb: Int = fm.os_copy_buf_to_raw(out_ptr, bin_b, 0, bin_len)\n        write_i64_raw(out_len_ptr, bin_len)\n        return 0\n    end\n    if rlen > out_cap then\n        write_i64_raw(out_len_ptr, rlen)\n        return -3\n    end\n    if rlen > 0 then\n        var _co: Int = fm.os_copy_buf_to_raw(out_ptr, rbuf, roff, rlen)\n    end\n    write_i64_raw(out_len_ptr, rlen)\n    return 0\nend\n")
+    emit_str(ob, pos_box, "export func qi_runtime_aot_run_raw(mode: Int, src_ptr: Int, src_len: Int, out_ptr: Int, out_cap: Int, out_len_ptr: Int) -> Int\n    if src_ptr == 0 or src_len <= 0 or out_ptr == 0 or out_cap <= 0 then\n        write_i64_raw(out_len_ptr, -1)\n        return -1\n    end\n    if raw_global(9, 0, 0) == 0 then\n        if qi_runtime_aot_init() != 0 then\n            write_i64_raw(out_len_ptr, -1)\n            return -1\n        end\n    end\n    var str_pool: Buffer = raw_buffer_view(raw_global(9, 0, 0))\n    var vb: Buffer = buffer_new(src_len + 16)\n    var _cs: Int = kv.os_copy_raw_to_buf(vb, 0, src_ptr, src_len)\n    var tier: Int = 1\n    if src_len > 200000 then\n        tier = 4\n    else\n        if src_len > 48000 then\n            tier = 3\n        else\n            if src_len > 8000 then\n                tier = 2\n            end\n        end\n    end\n    var ws_p: Int = get_tls_ws(tier)\n    if ws_p == 0 then\n        write_i64_raw(out_len_ptr, -4)\n        return -4\n    end\n    var ws: Buffer = raw_buffer_view(ws_p)\n    var rc: Int = aot_exec_mode(mode, str_pool, ws, vb, src_len)\n    while rc == 4 and tier < 4 do\n        tier = tier + 1\n        ws_p = get_tls_ws(tier)\n        if ws_p == 0 then\n            break\n        end\n        ws = raw_buffer_view(ws_p)\n        rc = aot_exec_mode(mode, str_pool, ws, vb, src_len)\n    end\n    if rc != 0 then\n        write_i64_raw(out_len_ptr, 0 - rc)\n        return 0 - rc\n    end\n    var ret_sid: Int = hp.vm_full_ret_val(ws)\n    var rlen: Int = hp.str_len_bytes(ws, ret_sid)\n    var rbuf: Buffer = ws\n    var roff: Int = 0\n    if ret_sid >= 0 and load_int(ws, load_int(ws, 232) + ret_sid * 24) == 1 then\n        roff = load_int(ws, 240) + load_int(ws, load_int(ws, 232) + ret_sid * 24 + 8)\n    else\n        rbuf = buffer_new(rlen + 16)\n        var _cp: Int = hp.str_copy_to_buf(ws, str_pool, vb, ret_sid, rbuf, 0)\n    end\n    if mode == 0 then\n        if rlen < 3 or to_int(buffer_get(rbuf, roff + 0)) != 79 or to_int(buffer_get(rbuf, roff + 1)) != 75 or to_int(buffer_get(rbuf, roff + 2)) != 58 then\n            var el: Int = rlen\n            if el > out_cap then\n                el = out_cap\n            end\n            if el > 0 then\n                var _ce: Int = kv.os_copy_buf_to_raw(out_ptr, rbuf, roff, el)\n            end\n            write_i64_raw(out_len_ptr, el)\n            return -2\n        end\n        var bin_len: Int = (rlen - 3) / 2\n        if bin_len > out_cap then\n            write_i64_raw(out_len_ptr, bin_len)\n            return -3\n        end\n        var bin_b: Buffer = buffer_new(bin_len + 8)\n        var bi: Int = 0\n        var hp_o: Int = roff + 3\n        while bi < bin_len do\n            var hi: Int = hex_nib_aot(to_int(buffer_get(rbuf, hp_o)))\n            var lo: Int = hex_nib_aot(to_int(buffer_get(rbuf, hp_o + 1)))\n            buffer_set(bin_b, bi, to_byte(bit_or(bit_shl(hi, 4), lo)))\n            bi = bi + 1\n            hp_o = hp_o + 2\n        end\n        var _cb: Int = kv.os_copy_buf_to_raw(out_ptr, bin_b, 0, bin_len)\n        write_i64_raw(out_len_ptr, bin_len)\n        return 0\n    end\n    if rlen > out_cap then\n        write_i64_raw(out_len_ptr, rlen)\n        return -3\n    end\n    if rlen > 0 then\n        var _co: Int = kv.os_copy_buf_to_raw(out_ptr, rbuf, roff, rlen)\n    end\n    write_i64_raw(out_len_ptr, rlen)\n    return 0\nend\n")
 
     var out_len: Int = load_int(pos_box, 0)
     var wrc: Int = fm.write_file_overwrite(out_path, buffer_bytes(ob, 0, out_len))

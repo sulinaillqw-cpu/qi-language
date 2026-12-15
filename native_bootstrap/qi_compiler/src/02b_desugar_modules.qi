@@ -491,6 +491,20 @@ struct IfaceMethod {
     has_ret: Bool
 }
 
+fun is_impl_for_tok(t: Tok) -> Bool {
+    return t.k == 63 || (t.k == 1 && t.s == string_from_char(20026))
+}
+
+fun has_impl_pair(ifaces: List<String>, types: List<String>, iname: String, ct: String) -> Bool {
+    let n = list_length(ifaces)
+    let i = 0
+    while i < n {
+        if ifaces[i] == iname && types[i] == ct { return true }
+        i = i + 1
+    }
+    return false
+}
+
 fun desugar_impl_and_interface(toks: List<Tok>) -> LexOut {
     let n = list_length(toks)
     // 1. Scan all `interface` declarations and `impl Iface for Type` pairs
@@ -526,7 +540,6 @@ fun desugar_impl_and_interface(toks: List<Tok>) -> LexOut {
                         }
                         if q < rp && toks[q].k == 26 { q = q + 1 }
                     }
-                    let q0 = q
                     while q < rp {
                         if toks[q].k == 1 && q + 1 < rp && toks[q + 1].k == 27 {
                             pnames = list_append(pnames, toks[q].s)
@@ -538,15 +551,25 @@ fun desugar_impl_and_interface(toks: List<Tok>) -> LexOut {
                     let has_r = false
                     let r = rp + 1
                     if r < bend && toks[r].k == 29 {
-                        has_r = true
-                        sig_t = list_append(sig_t, toks[r])
+                        let arrow_t = toks[r]
                         r = r + 1
-                        let rln = toks[r].ln
-                        while r < bend && toks[r].ln == rln && toks[r].k != 4 && toks[r].k != 14 {
-                            sig_t = list_append(sig_t, toks[r])
+                        let r_start = r
+                        let rln = if r < bend { toks[r].ln } else { -1 }
+                        while r < bend && toks[r].ln == rln && toks[r].k != 4 && toks[r].k != 14 && toks[r].k != 58 {
                             r = r + 1
                         }
+                        let is_unit_ret = (r == r_start + 1 && toks[r_start].k == 1 && toks[r_start].s == "Unit")
+                        if !is_unit_ret && r > r_start {
+                            has_r = true
+                            sig_t = list_append(sig_t, arrow_t)
+                            let rt_i = r_start
+                            while rt_i < r {
+                                sig_t = list_append(sig_t, toks[rt_i])
+                                rt_i = rt_i + 1
+                            }
+                        }
                     }
+                    if r < bend && toks[r].k == 58 { r = r + 1 }
                     if_meths = list_append(if_meths, IfaceMethod(iface: iname, mname: mname, sig_toks: sig_t, param_names: pnames, has_ret: has_r))
                     p = r
                 } else {
@@ -554,10 +577,12 @@ fun desugar_impl_and_interface(toks: List<Tok>) -> LexOut {
                 }
             }
             i = bend + 1
-        } else if toks[i].k == 67 && i + 4 < n && toks[i + 1].k == 1 && toks[i + 2].k == 63 && toks[i + 3].k == 1 && toks[i + 4].k == 22 {
-            // `impl Iface for ConcreteType { ... }`
-            impl_ifaces = list_append(impl_ifaces, toks[i + 1].s)
-            impl_types = list_append(impl_types, toks[i + 3].s)
+        } else if toks[i].k == 67 && i + 4 < n && toks[i + 1].k == 1 && is_impl_for_tok(toks[i + 2]) && toks[i + 3].k == 1 && toks[i + 4].k == 22 {
+            // `impl Iface for ConcreteType { ... }` (or Chinese `实现 接口 为 类型 { ... }`)
+            if !has_impl_pair(impl_ifaces, impl_types, toks[i + 1].s, toks[i + 3].s) {
+                impl_ifaces = list_append(impl_ifaces, toks[i + 1].s)
+                impl_types = list_append(impl_types, toks[i + 3].s)
+            }
             let bend2 = find_matching_tok(toks, i + 4, 22, 23)
             if bend2 < 0 { return LexOut(ok: false, err: "unterminated impl for block", toks: toks) }
             i = bend2 + 1
@@ -659,7 +684,7 @@ fun desugar_impl_and_interface(toks: List<Tok>) -> LexOut {
                             out = list_append(out, mk_tok(52, "=>", 0, ln))
                             out = list_append(out, mk_tok(22, "{", 0, ln))
                             if im.has_ret { out = list_append(out, mk_tok(10, "return", 0, ln)) }
-                            out = list_append(out, mk_tok(1, ct + "__" + im.mname, 0, ln))
+                            out = list_append(out, mk_tok(1, iname + "__impl__" + ct + "__" + im.mname, 0, ln))
                             out = list_append(out, mk_tok(20, "(", 0, ln))
                             out = list_append(out, mk_tok(1, "__v", 0, ln))
                             let pk = 0
@@ -673,18 +698,32 @@ fun desugar_impl_and_interface(toks: List<Tok>) -> LexOut {
                         }
                         k = k + 1
                     }
+                    if vcnt == 0 {
+                        out = list_append(out, mk_tok(1, "_", 0, ln))
+                        out = list_append(out, mk_tok(52, "=>", 0, ln))
+                        out = list_append(out, mk_tok(22, "{", 0, ln))
+                        out = list_append(out, mk_tok(1, "assert", 0, ln))
+                        out = list_append(out, mk_tok(20, "(", 0, ln))
+                        out = list_append(out, mk_tok(12, "false", 0, ln))
+                        out = list_append(out, mk_tok(21, ")", 0, ln))
+                        out = list_append(out, mk_tok(23, "}", 0, ln))
+                    }
                     out = list_append(out, mk_tok(23, "}", 0, ln))
                     out = list_append(out, mk_tok(23, "}", 0, ln))
                 }
                 mi = mi + 1
             }
             i = bend + 1
-        } else if toks[i].k == 67 && i + 2 < n && toks[i + 1].k == 1 {
-            // `impl Type { ... }` OR `impl Iface for Type { ... }`
-            let target_ty = toks[i + 1].s
-            let brace_p = i + 2
-            if brace_p < n && toks[brace_p].k == 63 && brace_p + 2 < n && toks[brace_p + 1].k == 1 {
+        } else if (toks[i].k == 67 && i + 2 < n && toks[i + 1].k == 1) || (toks[i].k == 14 && i + 3 < n && toks[i + 1].k == 67 && toks[i + 2].k == 1) {
+            // `impl Type { ... }` OR `impl Iface for Type { ... }` (and optional `pub impl`)
+            let imp_start = if toks[i].k == 14 { i + 1 } else { i }
+            let target_ty = toks[imp_start + 1].s
+            let impl_fn_pfx = target_ty + "__"
+            let brace_p = imp_start + 2
+            if brace_p < n && is_impl_for_tok(toks[brace_p]) && brace_p + 2 < n && toks[brace_p + 1].k == 1 {
+                let impl_iface_nm = target_ty
                 target_ty = toks[brace_p + 1].s
+                impl_fn_pfx = impl_iface_nm + "__impl__" + target_ty + "__"
                 brace_p = brace_p + 2
             }
             if brace_p >= n || toks[brace_p].k != 22 {
@@ -704,7 +743,7 @@ fun desugar_impl_and_interface(toks: List<Tok>) -> LexOut {
                     let mname = toks[p + 1].s
                     if is_pub_m { out = list_append(out, mk_tok(14, "pub", 0, mln)) }
                     out = list_append(out, mk_tok(4, "fun", 0, mln))
-                    out = list_append(out, mk_tok(1, target_ty + "__" + mname, 0, mln))
+                    out = list_append(out, mk_tok(1, impl_fn_pfx + mname, 0, mln))
                     out = list_append(out, toks[p + 2])
                     let q = p + 3
                     // Rewrite bare `self` param -> `self: TargetType`
@@ -716,10 +755,14 @@ fun desugar_impl_and_interface(toks: List<Tok>) -> LexOut {
                             out = list_append(out, mk_tok(1, target_ty, 0, mln))
                         }
                     }
-                    // Copy rest of signature up to `{`, then full method body!
+                    // Copy rest of signature up to `{`, rewriting `Self` -> `target_ty`!
                     let mb_s = q
                     while mb_s < bend && toks[mb_s].k != 22 {
-                        out = list_append(out, toks[mb_s])
+                        if toks[mb_s].k == 1 && toks[mb_s].s == "Self" {
+                            out = list_append(out, mk_tok(1, target_ty, 0, toks[mb_s].ln))
+                        } else {
+                            out = list_append(out, toks[mb_s])
+                        }
                         mb_s = mb_s + 1
                     }
                     let mb_e = find_matching_tok(toks, mb_s, 22, 23)
@@ -859,8 +902,12 @@ fun desugar_fixed_arrays(toks: List<Tok>) -> LexOut {
 // =============================================================================
 // PASS 5: Generic Monomorphizer + Pure-Qi Option<T> / Result<T,E> / Map<K,V>
 // =============================================================================
-fun opt_res_prelude_src() -> String {
-    return "enum Option<T> {\n    Some(T)\n    None\n}\nenum Result<T, E> {\n    Ok(T)\n    Err(E)\n}\n"
+fun opt_prelude_src() -> String {
+    return "enum Option<T> {\n    Some(T)\n    None\n}\n"
+}
+
+fun res_prelude_src() -> String {
+    return "enum Result<T, E> {\n    Ok(T)\n    Err(E)\n}\n"
 }
 
 fun map_prelude_src() -> String {
@@ -971,7 +1018,8 @@ fun desugar_generics(toks_in: List<Tok>) -> LexOut {
     // 1. Auto-inject Option/Result/Map preludes if referenced (and not already defined by user)
     let toks = toks_in
     let n0 = list_length(toks)
-    let need_opt_res = false
+    let need_opt = false
+    let need_res = false
     let need_map = false
     let has_opt_decl = false
     let has_res_decl = false
@@ -980,8 +1028,11 @@ fun desugar_generics(toks_in: List<Tok>) -> LexOut {
         let tk = toks[k0]
         if tk.k == 17 && k0 + 1 < n0 && toks[k0 + 1].s == "Option" { has_opt_decl = true }
         if tk.k == 17 && k0 + 1 < n0 && toks[k0 + 1].s == "Result" { has_res_decl = true }
-        if tk.k == 1 && (tk.s == "Option" || tk.s == "Result") && k0 + 1 < n0 && toks[k0 + 1].k == 33 {
-            need_opt_res = true
+        if tk.k == 1 && tk.s == "Option" && k0 + 1 < n0 && (toks[k0 + 1].k == 33 || toks[k0 + 1].k == 51) {
+            need_opt = true
+        }
+        if tk.k == 1 && tk.s == "Result" && k0 + 1 < n0 && (toks[k0 + 1].k == 33 || toks[k0 + 1].k == 51) {
+            need_res = true
         }
         if tk.k == 1 && (tk.s == "Map" || tk.s == "map_new" || tk.s == "map_put" || tk.s == "map_get" || tk.s == "map_contains" || tk.s == "map_length" || tk.s == "map_remove" || tk.s == "map_keys" || tk.s == "map_values" || tk.s == "map_merge" || tk.s == "map_filter" || tk.s == "map_map_values") {
             need_map = true
@@ -990,9 +1041,13 @@ fun desugar_generics(toks_in: List<Tok>) -> LexOut {
     }
     // Canonicalize `Map` token (74) -> IDENT `"Map"` so generic monomorphizer handles it uniformly!
     let norm = List<Tok>()
-    if need_opt_res && !has_opt_decl && !has_res_decl {
-        let lp = lex_source(opt_res_prelude_src())
-        norm = append_toks(norm, lp.toks)
+    if need_opt && !has_opt_decl {
+        let lp_o = lex_source(opt_prelude_src())
+        norm = append_toks(norm, lp_o.toks)
+    }
+    if need_res && !has_res_decl {
+        let lp_r = lex_source(res_prelude_src())
+        norm = append_toks(norm, lp_r.toks)
     }
     if need_map {
         let mp = lex_source(map_prelude_src())
@@ -1048,7 +1103,7 @@ fun desugar_generics(toks_in: List<Tok>) -> LexOut {
             }
             tmpls = list_append(tmpls, GenTmpl(kind: dk, name: gname, tparams: tps, body_toks: btoks, is_pub: is_pub))
             tmpl_names = list_append(tmpl_names, gname)
-            if dk == 4 {
+            if dk == 4 || (dk == 5 && gname != "Map" && gname != "MapEntry") || dk == 17 {
                 let gq = i
                 while gq <= be {
                     kept_gen_funs = list_append(kept_gen_funs, toks[gq])
@@ -1481,7 +1536,7 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
         else if sk == 58 { has_farr = true }
         else if sk == 7 && si + 1 < mn && merged[si + 1].k == 6 { has_ila = true }
         else if (sk == 4 || sk == 5 || sk == 17) && si + 2 < mn && merged[si + 2].k == 33 { has_gen = true }
-        else if sk == 1 && (merged[si].s == "Map" || merged[si].s == "map_new" || ((merged[si].s == "Option" || merged[si].s == "Result") && si + 1 < mn && merged[si + 1].k == 33)) { has_gen = true }
+        else if sk == 1 && (merged[si].s == "Map" || merged[si].s == "map_new" || ((merged[si].s == "Option" || merged[si].s == "Result") && si + 1 < mn && (merged[si + 1].k == 33 || merged[si + 1].k == 51))) { has_gen = true }
         si = si + 1
     }
 

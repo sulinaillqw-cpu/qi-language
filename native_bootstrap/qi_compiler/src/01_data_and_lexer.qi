@@ -298,6 +298,7 @@ fun canon_zh_ident(w: String) -> String {
     if w == (string_from_char(25171) + string_from_char(21360)) { return "print" }
     if w == (string_from_char(24067) + string_from_char(23616)) { return "layout" }
     if w == (string_from_char(22823) + string_from_char(23567)) { return "size" }
+    if w == (string_from_char(33258) + string_from_char(36523)) { return "self" }
     return w
 }
 
