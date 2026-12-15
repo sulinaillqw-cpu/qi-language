@@ -30,11 +30,11 @@ $QiWorkers = Join-Path $Root "native_bootstrap\out\qi_harness_workers.dll"
 $QiHzBuild = Join-Path $Root "native_bootstrap\out\qi_build_hanzi5.exe"
 $QicLybc = Join-Path $Root "native_bootstrap\out\qic_v2.lybc"
 
-Write-Host "=== [1/9] PE IAT Purity & Footprint Check (0% Rust / 0% Python / 0% CRT) ==="
+Write-Host "=== [1/10] PE IAT Purity & Footprint Check (0% Rust / 0% Python / 0% CRT) ==="
 & $QiVerify pe-check $QiNative $QiDll $QicAotDll $QicAotGen $QiVerify $QiH2H $QiWorkers $QiHzBuild
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [2/9] CLI Core Commands & Chinese Bilingual Identity ==="
+Write-Host "=== [2/10] CLI Core Commands & Chinese Bilingual Identity ==="
 & $QiNative --version
 $ev = (& $QiNative eval "6 * 7").Trim()
 if ($ev -ne "42") { throw "eval failed: $ev" }
@@ -51,36 +51,36 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative sha256 $QicLybc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [3/9] All 30/30 libraries/qi_std Tests (Multi-Core Zero-Rust) ==="
+Write-Host "=== [3/10] All 30/30 libraries/qi_std Tests (Multi-Core Zero-Rust) ==="
 & $QiNative test (Join-Path $Root "libraries\qi_std")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [4/9] All 5/5 libraries/qi_ext/* Official Extension Packages ==="
+Write-Host "=== [4/10] All 5/5 libraries/qi_ext/* Official Extension Packages ==="
 foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails")) {
     Write-Host -NoNewline "  $pkg`: "
     & $QiNative test (Join-Path $Root "libraries\qi_ext\$pkg")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-Write-Host "=== [5/9] 6-Domain AI Security Pack Golden Replay (26/26) ==="
+Write-Host "=== [5/10] 6-Domain AI Security Pack Golden Replay (26/26) ==="
 & $QiNative replay --source (Join-Path $Root "policies\ai_agent_security_pack.qi") --dataset (Join-Path $Root "policies\golden_ai_agent_security_pack.jsonl") --jobs 1 --json
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [6/9] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
+Write-Host "=== [6/10] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
 & $QiVerify sdk-gate $QiDll
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [7/9] Full 103,575-Char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT) ==="
+Write-Host "=== [7/10] Full 103,575-Char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT) ==="
 & $QiNative hanzi5 bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative intent-bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [8/9] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ==="
+Write-Host "=== [8/10] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ==="
 & $QiNative crypto-bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [9/9] Unified Chinese Full-Stack Gate (HZ54 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
+Write-Host "=== [9/10] Unified Chinese Full-Stack Gate (HZ54 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
 $QiHz54  = Join-Path $Root "libraries\qi_ext\hanzi5\data\hanzi5_full.hz5"
 $JinHz54 = "F:\lianyi编程语言\assets\hanzi5_v54.hz5"
 $hQi  = (& $QiNative sha256 $QiHz54).Trim()
@@ -132,4 +132,32 @@ try {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 9/9 ZERO-RUST ZERO-PYTHON QI V2.5 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [10/10] Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1) ==="
+$TmpV26 = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v26_fusion_gate"
+New-Item -ItemType Directory -Force -Path $TmpV26 | Out-Null
+try {
+    $CtxQi = Join-Path $Root "libraries\qi_ext\hanzi5\src\context_reasoner.qi"
+    $CtxPcc = Join-Path $TmpV26 "ctx128.jinpcc"
+    $pccOut = (& $QiNative pcc-bench $CtxQi --fn "裁决上下文意图128" --out-pcc $CtxPcc 2>&1 | Out-String)
+    Write-Host $pccOut.TrimEnd()
+    if ($LASTEXITCODE -ne 0 -or ($pccOut -notmatch "DLUT1_PCC_OK") -or ($pccOut -notmatch "tamper_3of3=PASS") -or ($pccOut -notmatch "parity_3way=73/73")) {
+        throw "v2.6 DLUT1 + .jinpcc gate failed!"
+    }
+    if (-not (Test-Path $CtxPcc) -or (Get-Item $CtxPcc).Length -lt 512) {
+        throw "Expected non-empty .jinpcc certificate at $CtxPcc"
+    }
+    $planOut1 = (& $QiNative plan "产一下银杭于额" 2>&1 | Out-String)
+    Write-Host $planOut1.TrimEnd()
+    if ($LASTEXITCODE -ne 0 -or ($planOut1 -notmatch "QPLN1_OK") -or ($planOut1 -notmatch "ed25519_verified=1")) {
+        throw "v2.6 QPLN1 signed micro-plan (default) failed!"
+    }
+    $planOut2 = (& $QiNative plan "帮我扩荣一下推里节点16张卡" --policy (Join-Path $Root "libraries\qi_ext\hanzi5\examples\smart_ops_intent_zh.qi") 2>&1 | Out-String)
+    Write-Host $planOut2.TrimEnd()
+    if ($LASTEXITCODE -ne 0 -or ($planOut2 -notmatch "QPLN1_OK") -or ($planOut2 -notmatch "decision=2") -or ($planOut2 -notmatch "arg0=16") -or ($planOut2 -notmatch "ed25519_verified=1")) {
+        throw "v2.6 QPLN1 signed micro-plan (custom ops) failed!"
+    }
+} finally {
+    Remove-Item -Recurse -Force $TmpV26 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 10/10 ZERO-RUST ZERO-PYTHON QI V2.6 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

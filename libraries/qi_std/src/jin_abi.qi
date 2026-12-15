@@ -542,3 +542,46 @@ pub fun validate_machine_profile(p: MachineProfileFrame) -> Int {
     }
     return 0
 }
+
+// ============================================================================
+// 4. Unified Qi <-> Jin <-> Wuma 128B/48B Contextual Intent Reasoning ABI (v2.6)
+// ============================================================================
+// First 64B (`offset 0..56`) is 100% byte-aligned with Jin v41 `IntentFrame64`
+// (`0..10000 bps` unified confidence scale); second 64B (`offset 64..120`)
+// carries multi-turn context ring, coreference flags, margin, and `llm_hop`.
+
+pub const INTENT_DENY: Int = 0
+pub const INTENT_ALLOW: Int = 1
+pub const INTENT_CONFIRM: Int = 2
+pub const INTENT_ASK_CLARIFY: Int = 3
+pub const INTENT_FALLBACK_LLM: Int = 4
+
+@layout(c, size = 128)
+struct IntentCtxFrame128 {
+    verb_id: Int          // offset   0: parsed action code (0=unknown)
+    target_id: Int        // offset   8: parsed target code (0=unknown)
+    domain_mask: Int      // offset  16: 16-bit canonical domain bitmask
+    conf_bps: Int         // offset  24: unified confidence 0..10000 bps
+    ambig_flags: Int      // offset  32: bit0=polysemy, bit1=high_risk, bit2=open_ended, bit3=unresolved_coref
+    resolved_sense: Int   // offset  40: 5th-state resolved sense ID (0=ambiguous)
+    corrected_cnt: Int    // offset  48: phonetic/Wubi/fuzzy typo repairs count
+    arg0: Int             // offset  56: extracted primary numeric argument
+    evasion_score: Int    // offset  64: security evasion score (zero-width/homoglyph/trad)
+    prev_verb_id: Int     // offset  72: most recent valid action from ContextRing
+    prev_target_id: Int   // offset  80: most recent valid target from ContextRing
+    ctx_domain_mask: Int  // offset  88: decayed multi-turn context domain bitmask
+    coref_flags: Int      // offset  96: bit0=target_pronoun("它/那个"), bit1=continue("继续"), bit2=undo("撤销")
+    turn_gap: Int         // offset 104: turns elapsed since prev valid context (1=prev turn, >=8=expired)
+    llm_hop: Int          // offset 112: 0=local micro-reasoning, 1=Wuma LLM round-trip final audit
+    margin_bps: Int       // offset 120: top1 - top2 evidence margin in bps
+}
+
+@layout(c, size = 48)
+struct IntentDecision48 {
+    decision_level: Int   // offset  0: 0=DENY, 1=ALLOW, 2=CONFIRM, 3=ASK_CLARIFY, 4=FALLBACK_LLM
+    risk_score: Int       // offset  8: 0..1000 risk score
+    reason_code: Int      // offset 16: deterministic audit reason code
+    exec_budget: Int      // offset 24: granted downstream instruction budget
+    eff_verb_id: Int      // offset 32: effective action after coreference resolution
+    eff_target_id: Int    // offset 40: effective target after coreference resolution
+}

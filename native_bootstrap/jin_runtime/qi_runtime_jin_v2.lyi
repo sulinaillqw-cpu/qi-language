@@ -15,6 +15,7 @@ import kv from "qi_vm_kernel_fast.lyi"
 import hp from "std/jin_qi_vm_heap.lyi"
 import bw from "std/jin_qi_bin_wire.lyi"
 import jit from "qi_v17_jit_x64.lyi"
+import dlut from "qi_dlut_simd_jit.lyi"
 import qc from "qi_qicart_fast.lyi"
 import hz from "qi_hanzi5_soa.lyi"
 
@@ -4409,4 +4410,101 @@ export func qi_runtime_verify_ed25519_batch(
     var vc: Int = ed.ed25519_verify_batch_each(count, pubs, 0, msgs, moffs, mlens, sigs, 0, flags, 0)
     copy_buf_to_raw_fast(st, out_flags_ptr, flags, count)
     return vc
+end
+
+# ---- QI V2.6.0 NATIVE: Universal DLUT1 AVX-512F SIMD, Live .jinpcc, Ed25519 Sign & QPLN1 C ABI ----
+
+export func qi_runtime_ed25519_sign(
+    seed32_ptr: Int, msg_ptr: Int, msg_len: Int, out_pub32_ptr: Int, out_sig64_ptr: Int
+) -> Int
+    if seed32_ptr == 0 or out_pub32_ptr == 0 or out_sig64_ptr == 0 or msg_len < 0 or msg_len > 16777216 then
+        return -1
+    end
+    if msg_len > 0 and msg_ptr == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(ensure_state())
+    var seed32: Buffer = buffer_new(32)
+    copy_raw_to_buf_fast(st, seed32, seed32_ptr, 32)
+    var msg: Buffer = buffer_new(msg_len + 1)
+    if msg_len > 0 then
+        copy_raw_to_buf_fast(st, msg, msg_ptr, msg_len)
+    end
+    var pub32: Buffer = buffer_new(32)
+    var sig64: Buffer = buffer_new(64)
+    if not ed.ed25519_sign_buf(seed32, 0, msg, 0, msg_len, pub32, 0, sig64, 0) then
+        return -2
+    end
+    copy_buf_to_raw_fast(st, out_pub32_ptr, pub32, 32)
+    copy_buf_to_raw_fast(st, out_sig64_ptr, sig64, 64)
+    return 0
+end
+
+export func qi_runtime_dlut_pcc_verify(pkt_ptr: Int, pkt_len: Int, pub32_ptr: Int) -> Int
+    if pkt_ptr == 0 or pub32_ptr == 0 or pkt_len < 148 or pkt_len > 16777216 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(ensure_state())
+    var pkt: Buffer = buffer_new(pkt_len)
+    var pub32: Buffer = buffer_new(32)
+    copy_raw_to_buf_fast(st, pkt, pkt_ptr, pkt_len)
+    copy_raw_to_buf_fast(st, pub32, pub32_ptr, 32)
+    return dlut.dlut_pcc_verify(pkt, pkt_len, pub32)
+end
+
+export func qi_runtime_microplan_verify(pkt_ptr: Int, pkt_len: Int, pub32_ptr: Int) -> Int
+    if pkt_ptr == 0 or pub32_ptr == 0 or pkt_len < 208 or pkt_len > 1048576 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(ensure_state())
+    var pkt: Buffer = buffer_new(pkt_len)
+    var pub32: Buffer = buffer_new(32)
+    copy_raw_to_buf_fast(st, pkt, pkt_ptr, pkt_len)
+    copy_raw_to_buf_fast(st, pub32, pub32_ptr, 32)
+    return dlut.microplan_verify(pkt, pkt_len, pub32)
+end
+
+# Lift any loaded `.lybc` program function -> Universal AVX-512F `DLUT1` SIMD -> Execute SoA batch -> Free RX page (0 leaks!)
+export func qi_runtime_dlut_exec_prog_soa(
+    prog_h: Int, fn_name_ptr: Int, fn_name_len: Int,
+    in_soa_ptr: Int, out_soa_ptr: Int, n_items: Int
+) -> Int
+    if prog_h <= 0 or fn_name_ptr == 0 or fn_name_len <= 0 or in_soa_ptr == 0 or out_soa_ptr == 0 or n_items <= 0 or n_items > 1048576 then
+        return -1
+    end
+    var state_addr: Int = ensure_state()
+    var st: Buffer = raw_buffer_view(state_addr)
+    var po: Int = lookup_prog_off(st, prog_h)
+    if po < 0 then
+        return -2
+    end
+    var prog: Buffer = raw_buffer_view(load_int(st, po + 16))
+    var fn_b: Buffer = buffer_new(fn_name_len + 1)
+    copy_raw_to_buf_fast(st, fn_b, fn_name_ptr, fn_name_len)
+    var fid: Int = kv.lybc_find_function(prog, buffer_bytes(fn_b, 0, fn_name_len))
+    if fid < 0 then
+        return -3
+    end
+    var d: Buffer = dlut.dlut_extract_from_lybc(prog, fid)
+    if not dlut.dlut_ok(d) then
+        return -4
+    end
+    var jh: Buffer = dlut.dlut_jit_compile(d)
+    if not dlut.dlut_jit_ok(jh) then
+        return -5
+    end
+    var n_in: Int = dlut.dlut_n_inputs(d)
+    var n_out: Int = dlut.dlut_n_outputs(d)
+    var in_soa: Buffer = buffer_new(n_in * n_items * 8 + 64)
+    var out_soa: Buffer = buffer_new(n_out * n_items * 8 + 64)
+    copy_raw_to_buf_fast(st, in_soa, in_soa_ptr, n_in * n_items * 8)
+    var pi_ws: Buffer = buffer_new(16 * 8)
+    var po_ws: Buffer = buffer_new(8 * 8)
+    var a_ws: Buffer = buffer_new(32)
+    var rc: Int = dlut.dlut_jit_exec_soa(jh, d, in_soa, out_soa, n_items, pi_ws, po_ws, a_ws)
+    dlut.dlut_jit_free(jh)
+    if rc == 0 then
+        copy_buf_to_raw_fast(st, out_soa_ptr, out_soa, n_out * n_items * 8)
+    end
+    return rc
 end

@@ -4554,3 +4554,160 @@ export func ed25519_verify_batch_each(
     end
     return valid_cnt
 end
+
+# ---- RFC 8032 Hardware-Accelerated Ed25519 Signing (W^X JIT `[s]B` + BMI2 SHA-512, 0% Rust!) ----
+
+func ed25519_scalarmult_base_jit(scalar32: Buffer, out32: Buffer, out_off: Int) -> Bool
+    var tbl_os: Int = ed25519_jit_init()
+    if tbl_os == 0 then
+        return false
+    end
+    var tv: Buffer = raw_buffer_view(tbl_os)
+    # Prefer ADX scalar page (`[1224]`) or baseline scalar page (`[1216]`) so affine (rx, ry) is always materialized at ctx[640, 680]!
+    var rx_fn: Int = load_int(tv, 1224)
+    if rx_fn == 0 then
+        rx_fn = load_int(tv, 1216)
+    end
+    if rx_fn == 0 then
+        return false
+    end
+    # Reduce scalar32 mod L first (guaranteeing < 2^253 for encode_wnaf even on clamped 255-bit secret keys!)
+    var s64: Buffer = buffer_new(64)
+    var s_red: Buffer = buffer_new(32)
+    var i: Int = 0
+    while i < 32 do
+        buffer_set(s64, i, buffer_get(scalar32, i))
+        i = i + 1
+    end
+    scalar_reduce_64_mod_l_fast(s64, s_red)
+
+    var ctx: Buffer = buffer_new(2560)
+    # Identity point A = (0, 1) so [s]B + [0](-A) = [s]B cleanly
+    store_int(ctx, 840, 1)
+    store_int(ctx, 576, tbl_os + 16 + 128)
+    store_int(ctx, 584, tbl_os + 16)
+    store_int(ctx, 600, 0)
+    store_int(ctx, 624, 0)
+    encode_wnaf(s_red, 0, ctx, 64, 5)
+    var args: Buffer = buffer_new(8)
+    store_int(args, 0, c_buffer_address(ctx))
+    var rc: Int = c_call(rx_fn, "qq", args)
+    if rc != 1 then
+        return false
+    end
+    var tmp32: Buffer = buffer_new(32)
+    pack_fe51_to_r32(ctx, 640, 680, tmp32)
+    i = 0
+    while i < 32 do
+        buffer_set(out32, out_off + i, buffer_get(tmp32, i))
+        i = i + 1
+    end
+    return true
+end
+
+func scalar_muladd_mod_l(r32: Buffer, k32: Buffer, a32: Buffer, out32: Buffer) -> Unit
+    var acc: Buffer = buffer_new(34 * 8)
+    var i: Int = 0
+    while i < 16 do
+        var rw: Int = to_int(buffer_get(r32, i * 2)) + bit_shl(to_int(buffer_get(r32, i * 2 + 1)), 8)
+        store_int(acc, i * 8, rw)
+        i = i + 1
+    end
+    i = 0
+    while i < 16 do
+        var kw: Int = to_int(buffer_get(k32, i * 2)) + bit_shl(to_int(buffer_get(k32, i * 2 + 1)), 8)
+        var j: Int = 0
+        while j < 16 do
+            var aw: Int = to_int(buffer_get(a32, j * 2)) + bit_shl(to_int(buffer_get(a32, j * 2 + 1)), 8)
+            var idx: Int = (i + j) * 8
+            store_int(acc, idx, load_int(acc, idx) + kw * aw)
+            j = j + 1
+        end
+        i = i + 1
+    end
+    var prod64: Buffer = buffer_new(64)
+    var carry: Int = 0
+    i = 0
+    while i < 32 do
+        var v: Int = load_int(acc, i * 8) + carry
+        buffer_set(prod64, i * 2, to_byte(bit_and(v, 255)))
+        buffer_set(prod64, i * 2 + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+        carry = bit_shr(v, 16)
+        i = i + 1
+    end
+    scalar_reduce_64_mod_l_fast(prod64, out32)
+end
+
+export func ed25519_pubkey_from_seed(seed32: Buffer, seed_off: Int, out_pub32: Buffer, pub_off: Int) -> Bool
+    var h64: Buffer = buffer_new(64)
+    sha.sha512_jit_buf_into(seed32, seed_off, 32, h64, 0)
+    buffer_set(h64, 0, to_byte(bit_and(to_int(buffer_get(h64, 0)), 248)))
+    buffer_set(h64, 31, to_byte(bit_or(bit_and(to_int(buffer_get(h64, 31)), 127), 64)))
+    return ed25519_scalarmult_base_jit(h64, out_pub32, pub_off)
+end
+
+export func ed25519_sign_buf(
+    seed32: Buffer, seed_off: Int,
+    msg: Buffer, msg_off: Int, msg_len: Int,
+    out_pub32: Buffer, pub_off: Int,
+    out_sig64: Buffer, sig_off: Int
+) -> Bool
+    var h64: Buffer = buffer_new(64)
+    sha.sha512_jit_buf_into(seed32, seed_off, 32, h64, 0)
+    var a32: Buffer = buffer_new(32)
+    var i: Int = 0
+    while i < 32 do
+        buffer_set(a32, i, buffer_get(h64, i))
+        i = i + 1
+    end
+    buffer_set(a32, 0, to_byte(bit_and(to_int(buffer_get(a32, 0)), 248)))
+    buffer_set(a32, 31, to_byte(bit_or(bit_and(to_int(buffer_get(a32, 31)), 127), 64)))
+    if not ed25519_scalarmult_base_jit(a32, out_pub32, pub_off) then
+        return false
+    end
+    # r = H(prefix || msg) mod L
+    var r_in: Buffer = buffer_new(32 + msg_len + 8)
+    i = 0
+    while i < 32 do
+        buffer_set(r_in, i, buffer_get(h64, 32 + i))
+        i = i + 1
+    end
+    i = 0
+    while i < msg_len do
+        buffer_set(r_in, 32 + i, buffer_get(msg, msg_off + i))
+        i = i + 1
+    end
+    var r_hash: Buffer = buffer_new(64)
+    sha.sha512_jit_buf_into(r_in, 0, 32 + msg_len, r_hash, 0)
+    var r32: Buffer = buffer_new(32)
+    scalar_reduce_64_mod_l_fast(r_hash, r32)
+
+    # R = [r]B -> out_sig64[sig_off..+32]
+    if not ed25519_scalarmult_base_jit(r32, out_sig64, sig_off) then
+        return false
+    end
+
+    # k = H(R || A || msg) mod L
+    var k_hash: Buffer = buffer_new(64)
+    sha.sha512_ed25519_ram_into(out_sig64, sig_off, out_pub32, pub_off, msg, msg_off, msg_len, k_hash, 0)
+    var k32: Buffer = buffer_new(32)
+    scalar_reduce_64_mod_l_fast(k_hash, k32)
+
+    # Reduce a32 mod L before muladd so (k*a + r) fits 64 bytes cleanly
+    var a64: Buffer = buffer_new(64)
+    var a_red: Buffer = buffer_new(32)
+    i = 0
+    while i < 32 do
+        buffer_set(a64, i, buffer_get(a32, i))
+        i = i + 1
+    end
+    scalar_reduce_64_mod_l_fast(a64, a_red)
+    var s32: Buffer = buffer_new(32)
+    scalar_muladd_mod_l(r32, k32, a_red, s32)
+    i = 0
+    while i < 32 do
+        buffer_set(out_sig64, sig_off + 32 + i, buffer_get(s32, i))
+        i = i + 1
+    end
+    return true
+end
