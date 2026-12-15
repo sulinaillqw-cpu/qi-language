@@ -14,51 +14,51 @@
     "qic_v2_sha256": "58441b4fb959f6bc87af18d58b5811efe8526ee48f0dab570c6614dc64134767"
   },
   "cat2_cold_start_cli": {
-    "version": {"native": {"median_ms": 35.80, "min_ms": 32.33, "max_ms": 43.39}, "rust": {"median_ms": 35.77, "min_ms": 33.78, "max_ms": 38.54}},
-    "run_artifact_dec": {"native": {"median_ms": 46.90, "min_ms": 45.30, "max_ms": 57.62}, "rust": {"median_ms": 39.80, "min_ms": 38.14, "max_ms": 43.45}},
-    "run_dec_cold": {"native": {"median_ms": 54.49, "min_ms": 51.98, "max_ms": 55.52}, "rust": {"median_ms": 45.28, "min_ms": 44.52, "max_ms": 46.88}},
-    "run_dec_warm": {"native": {"median_ms": 46.78, "min_ms": 45.64, "max_ms": 53.86}, "rust": {"median_ms": 39.76, "min_ms": 36.70, "max_ms": 44.57}},
-    "check_dec_cold": {"native": {"median_ms": 45.78, "min_ms": 43.23, "max_ms": 57.07}, "rust": {"median_ms": 44.34, "min_ms": 39.58, "max_ms": 57.99}},
-    "check_dec_warm": {"native": {"median_ms": 38.36, "min_ms": 37.43, "max_ms": 45.42}, "rust": {"median_ms": 44.46, "min_ms": 41.15, "max_ms": 59.92}},
-    "run_ai_pack_cold": {"native": {"median_ms": 76.33, "min_ms": 72.22, "max_ms": 84.40}, "rust": {"median_ms": 59.37, "min_ms": 58.00, "max_ms": 70.69}},
-    "run_ai_pack_warm": {"native": {"median_ms": 40.71, "min_ms": 38.57, "max_ms": 43.70}, "rust": {"median_ms": 35.81, "min_ms": 30.46, "max_ms": 44.29}},
-    "test_qi_std_29_cold": {"native": {"median_ms": 258.77, "min_ms": 248.14, "max_ms": 311.52}, "rust": {"median_ms": 1409.49, "min_ms": 1381.18, "max_ms": 1425.87}},
-    "test_qi_std_29_warm": {"native": {"median_ms": 69.88, "min_ms": 67.28, "max_ms": 87.91}, "rust": {"median_ms": 95.89, "min_ms": 92.79, "max_ms": 97.70}}
+    "version": {"native": {"median_ms": 28.13, "min_ms": 27.14, "max_ms": 36.18}, "rust": {"median_ms": 29.26, "min_ms": 27.43, "max_ms": 38.67}},
+    "run_artifact_dec": {"native": {"median_ms": 31.83, "min_ms": 30.82, "max_ms": 33.53}, "rust": {"median_ms": 28.82, "min_ms": 27.56, "max_ms": 30.62}},
+    "run_dec_cold": {"native": {"median_ms": 39.24, "min_ms": 37.98, "max_ms": 40.91}, "rust": {"median_ms": 32.43, "min_ms": 32.22, "max_ms": 34.22}},
+    "run_dec_warm": {"native": {"median_ms": 32.87, "min_ms": 32.68, "max_ms": 36.32}, "rust": {"median_ms": 30.36, "min_ms": 28.38, "max_ms": 34.99}},
+    "check_dec_cold": {"native": {"median_ms": 35.76, "min_ms": 34.62, "max_ms": 43.81}, "rust": {"median_ms": 34.57, "min_ms": 33.51, "max_ms": 36.05}},
+    "check_dec_warm": {"native": {"median_ms": 30.35, "min_ms": 29.82, "max_ms": 31.15}, "rust": {"median_ms": 34.75, "min_ms": 33.76, "max_ms": 37.89}},
+    "run_ai_pack_cold": {"native": {"median_ms": 62.16, "min_ms": 60.29, "max_ms": 63.35}, "rust": {"median_ms": 57.53, "min_ms": 55.83, "max_ms": 57.55}},
+    "run_ai_pack_warm": {"native": {"median_ms": 40.38, "min_ms": 38.45, "max_ms": 42.70}, "rust": {"median_ms": 32.48, "min_ms": 31.10, "max_ms": 34.37}},
+    "test_qi_std_29_cold": {"native": {"median_ms": 191.28, "min_ms": 186.61, "max_ms": 331.46}, "rust": {"median_ms": 990.07, "min_ms": 978.21, "max_ms": 1104.50}},
+    "test_qi_std_29_warm": {"native": {"median_ms": 61.09, "min_ms": 57.36, "max_ms": 70.60}, "rust": {"median_ms": 83.27, "min_ms": 81.64, "max_ms": 100.66}}
   },
   "cat3_compiler_speed": {
-    "build_dec": {"native": {"median_ms": 51.32, "min_ms": 46.13, "max_ms": 112.81}, "rust": {"median_ms": 146.77, "min_ms": 47.02, "max_ms": 742.99}},
-    "build_ac50_v17": {"native": {"median_ms": 467.09, "min_ms": 222.42, "max_ms": 518.46}, "rust": {"median_ms": 139.39, "min_ms": 47.38, "max_ms": 511.70}},
-    "build_ai_pack": {"native": {"median_ms": 63.61, "min_ms": 61.03, "max_ms": 71.30}, "rust": {"median_ms": 78.67, "min_ms": 78.52, "max_ms": 83.11}},
-    "qic_v2_self_compile": {"median_ms": 1344.00}
+    "build_dec": {"native": {"median_ms": 39.68, "min_ms": 36.20, "max_ms": 44.21}, "rust": {"median_ms": 36.92, "min_ms": 36.65, "max_ms": 37.57}},
+    "build_ac50_v17": {"native": {"median_ms": 40.25, "min_ms": 37.38, "max_ms": 54.11}, "rust": {"median_ms": 32.08, "min_ms": 31.22, "max_ms": 33.18}},
+    "build_ai_pack": {"native": {"median_ms": 47.27, "min_ms": 47.20, "max_ms": 50.23}, "rust": {"median_ms": 61.68, "min_ms": 59.17, "max_ms": 72.23}},
+    "qic_v2_self_compile": {"median_ms": 940.93}
   },
   "cat4_pure_vm": {
-    "pure_vm_lcg_10k_native": {"avg_us": 221.66, "mips": 766, "rps": 4511, "rust_v18_baseline_mips": 409.0},
-    "w3_obj_1t": {"native": {"ops": 500, "ns_per_op": 324867.00, "rps": 3078, "live": 0}, "rust": {"ops": 500, "ns_per_op": 606359.60, "rps": 1649, "live": 0}},
-    "w3_obj_32t": {"native": {"ops": 2048, "ns_per_op": 22114.79, "rps": 45218, "live": 0}, "rust": {"ops": 2048, "ns_per_op": 38165.62, "rps": 26201, "live": 0}},
-    "iface_dispatch_1t": {"native": {"ops": 500, "ns_per_op": 226733.40, "rps": 4410, "live": 0}, "rust": {"ops": 500, "ns_per_op": 435539.00, "rps": 2296, "live": 0}},
-    "iface_dispatch_32t": {"native": {"ops": 2048, "ns_per_op": 16305.37, "rps": 61329, "live": 0}, "rust": {"ops": 2048, "ns_per_op": 31900.43, "rps": 31347, "live": 0}}
+    "pure_vm_lcg_10k_native": {"avg_us": 179.06, "mips": 949, "rps": 5584, "rust_v18_baseline_mips": 409.0},
+    "w3_obj_1t": {"native": {"ops": 500, "ns_per_op": 244789.60, "rps": 4085, "live": 0}, "rust": {"ops": 500, "ns_per_op": 488284.00, "rps": 2047, "live": 0}},
+    "w3_obj_32t": {"native": {"ops": 2048, "ns_per_op": 22681.44, "rps": 44088, "live": 0}, "rust": {"ops": 2048, "ns_per_op": 47272.41, "rps": 21153, "live": 0}},
+    "iface_dispatch_1t": {"native": {"ops": 500, "ns_per_op": 187289.20, "rps": 5339, "live": 0}, "rust": {"ops": 500, "ns_per_op": 358514.80, "rps": 2789, "live": 0}},
+    "iface_dispatch_32t": {"native": {"ops": 2048, "ns_per_op": 13466.16, "rps": 74260, "live": 0}, "rust": {"ops": 2048, "ns_per_op": 34244.33, "rps": 29201, "live": 0}}
   },
   "cat5_wx_jit": {
-    "lcg_10k_jit_1t": {"native": {"ops": 20000, "ns_per_op": 12785.57, "rps": 78213, "live": 0}, "rust": {"ops": 20000, "ns_per_op": 20439.27, "rps": 48925, "live": 0}},
-    "lcg_10k_jit_32t": {"native": {"ops": 131072, "ns_per_op": 637.27, "rps": 1569181, "live": 0}, "rust": {"ops": 131072, "ns_per_op": 1086.13, "rps": 920693, "live": 0}},
-    "pod80_single_1t": {"native": {"ops": 200000, "ns_per_op": 209.44, "rps": 4774534, "live": 0}, "rust": {"ops": 200000, "ns_per_op": 188.53, "rps": 5303942, "live": 0}},
-    "pod80_batch_1t": {"native": {"ops": 512000, "ns_per_op": 21.17, "rps": 47230293, "live": 0}, "rust": {"ops": 512000, "ns_per_op": 139.77, "rps": 7154155, "live": 0}},
-    "pod80_batch_32t": {"native": {"ops": 2621440, "ns_per_op": 1.77, "rps": 564843783, "live": 0}, "rust": {"ops": 2621440, "ns_per_op": 7.28, "rps": 137351720, "live": 0}},
-    "policy64_single_1t": {"native": {"ops": 200000, "ns_per_op": 169.77, "rps": 5889992, "live": 0}, "rust": {"ops": 200000, "ns_per_op": 197.19, "rps": 5071135, "live": 0}},
-    "policy64_batch_32t": {"native": {"ops": 5242880, "ns_per_op": 1.33, "rps": 750741737, "live": 0}, "rust": {"ops": 5242880, "ns_per_op": 8.39, "rps": 119109531, "live": 0}},
-    "compute_policy_1t": {"native": {"ops": 100000, "ns_per_op": 217.98, "rps": 4587492, "live": 0}, "rust": {"ops": 100000, "ns_per_op": 226.93, "rps": 4406548, "live": 0}},
-    "compute_policy_32t": {"native": {"ops": 1048576, "ns_per_op": 1.50, "rps": 665129083, "live": 0}, "rust": {"ops": 1048576, "ns_per_op": 7.24, "rps": 138059538, "live": 0}},
-    "curriculum_216b_1t": {"native": {"ops": 100000, "ns_per_op": 216.11, "rps": 4627166, "live": 0}, "rust": {"ops": 100000, "ns_per_op": 202.74, "rps": 4932255, "live": 0}},
-    "curriculum_216b_32t": {"native": {"ops": 1048576, "ns_per_op": 7.31, "rps": 136739867, "live": 0}, "rust": {"ops": 1048576, "ns_per_op": 15.19, "rps": 65804151, "live": 0}},
-    "v17_auto_ac50_128b_1t": {"native": {"ops": 200000, "ns_per_op": 214.57, "rps": 4660440, "live": 0}, "rust": {"ops": 200000, "ns_per_op": 243.17, "rps": 4112239, "live": 0}}
+    "lcg_10k_jit_1t": {"native": {"ops": 20000, "ns_per_op": 11332.59, "rps": 88241, "live": 0}, "rust": {"ops": 20000, "ns_per_op": 14586.12, "rps": 68558, "live": 0}},
+    "lcg_10k_jit_32t": {"native": {"ops": 131072, "ns_per_op": 480.57, "rps": 2080848, "live": 0}, "rust": {"ops": 131072, "ns_per_op": 934.30, "rps": 1070318, "live": 0}},
+    "pod80_single_1t": {"native": {"ops": 200000, "ns_per_op": 164.86, "rps": 6065679, "live": 0}, "rust": {"ops": 200000, "ns_per_op": 178.17, "rps": 5612396, "live": 0}},
+    "pod80_batch_1t": {"native": {"ops": 512000, "ns_per_op": 20.08, "rps": 49781234, "live": 0}, "rust": {"ops": 512000, "ns_per_op": 124.50, "rps": 8031498, "live": 0}},
+    "pod80_batch_32t": {"native": {"ops": 2621440, "ns_per_op": 1.81, "rps": 551510561, "live": 0}, "rust": {"ops": 2621440, "ns_per_op": 7.02, "rps": 142308694, "live": 0}},
+    "policy64_single_1t": {"native": {"ops": 200000, "ns_per_op": 153.72, "rps": 6505270, "live": 0}, "rust": {"ops": 200000, "ns_per_op": 169.50, "rps": 5899496, "live": 0}},
+    "policy64_batch_32t": {"native": {"ops": 5242880, "ns_per_op": 1.21, "rps": 826431273, "live": 0}, "rust": {"ops": 5242880, "ns_per_op": 8.26, "rps": 120987118, "live": 0}},
+    "compute_policy_1t": {"native": {"ops": 100000, "ns_per_op": 142.34, "rps": 7025135, "live": 0}, "rust": {"ops": 100000, "ns_per_op": 167.31, "rps": 5976857, "live": 0}},
+    "compute_policy_32t": {"native": {"ops": 1048576, "ns_per_op": 1.58, "rps": 632663207, "live": 0}, "rust": {"ops": 1048576, "ns_per_op": 6.75, "rps": 148039135, "live": 0}},
+    "curriculum_216b_1t": {"native": {"ops": 100000, "ns_per_op": 149.49, "rps": 6689365, "live": 0}, "rust": {"ops": 100000, "ns_per_op": 174.28, "rps": 5737761, "live": 0}},
+    "curriculum_216b_32t": {"native": {"ops": 1048576, "ns_per_op": 6.69, "rps": 149284738, "live": 0}, "rust": {"ops": 1048576, "ns_per_op": 12.94, "rps": 77269920, "live": 0}},
+    "v17_auto_ac50_128b_1t": {"native": {"ops": 200000, "ns_per_op": 168.34, "rps": 5940323, "live": 0}, "rust": {"ops": 200000, "ns_per_op": 214.36, "rps": 4664929, "live": 0}}
   },
   "cat6_cabi_e2e": {
-    "registry_invoke_pod_1t": {"native": {"ops": 100000, "ns_per_op": 294.04, "rps": 3400816, "live": 0}, "rust": {"ops": 100000, "ns_per_op": 333.76, "rps": 2996084, "live": 0}},
-    "invoke_bin_guard_1t": {"native": {"ops": 50000, "ns_per_op": 1726.09, "rps": 579342, "live": 0}, "rust": {"ops": 50000, "ns_per_op": 1782.63, "rps": 560966, "live": 0}},
-    "qicart_v2_verify_load": {"native": {"iters": 200, "us_per_verify_load": 192.6, "rps": 5191, "live": 0}, "rust": {"iters": 200, "us_per_verify_load": 205.4, "rps": 4867, "live": 0}},
-    "replay_10010_1t": {"native": {"wall_ms": 368.39, "rps_wall": 27172}, "rust": {"wall_ms": 390.91, "rps_wall": 25606}},
-    "replay_10010_auto": {"native": {"wall_ms": 92.98, "rps_wall": 107649}, "rust": {"wall_ms": 121.60, "rps_wall": 82317}},
-    "hanzi5_native": {"enc16_ns": 96, "q1_ps_per_char": 369, "q2_ps_per_char": 908},
-    "hardware_crypto_native": {"sha256_20kb_shani_ns": 9369, "sha512_256b_bmi2_ns": 676, "ed25519_t2_ifma_ns": 24093, "ed25519_batch64_ns": 11978}
+    "registry_invoke_pod_1t": {"native": {"ops": 100000, "ns_per_op": 239.10, "rps": 4182332, "live": 0}, "rust": {"ops": 100000, "ns_per_op": 275.81, "rps": 3625658, "live": 0}},
+    "invoke_bin_guard_1t": {"native": {"ops": 50000, "ns_per_op": 1465.19, "rps": 682504, "live": 0}, "rust": {"ops": 50000, "ns_per_op": 1542.74, "rps": 648197, "live": 0}},
+    "qicart_v2_verify_load": {"native": {"iters": 200, "us_per_verify_load": 128.1, "rps": 7802, "live": 0}, "rust": {"iters": 200, "us_per_verify_load": 140.0, "rps": 7139, "live": 0}},
+    "replay_10010_1t": {"native": {"wall_ms": 283.44, "rps_wall": 35315}, "rust": {"wall_ms": 326.29, "rps_wall": 30678}},
+    "replay_10010_auto": {"native": {"wall_ms": 82.44, "rps_wall": 121418}, "rust": {"wall_ms": 119.29, "rps_wall": 83907}},
+    "hanzi5_native": {"enc16_ns": 56, "q1_ps_per_char": 217, "q2_ps_per_char": 801},
+    "hardware_crypto_native": {"sha256_20kb_shani_ns": 9724, "sha512_256b_bmi2_ns": 681, "ed25519_t2_ifma_ns": 23353, "ed25519_batch64_ns": 10566}
   }
 }
