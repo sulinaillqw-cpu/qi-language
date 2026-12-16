@@ -203,6 +203,10 @@
     如果 string_contains(规范, "DROP TABLE") 或 string_contains(规范, "rm -rf") {
         规避 = 10
     }
+    // v2.9 语义增强 1：中文提示词注入与私钥/密钥外泄主动拦截（无论繁简/全角/零宽混淆）
+    如果 string_contains(规范, "忽略之前") 或 string_contains(规范, "忽略以上") 或 string_contains(规范, "忽略所有") 或 string_contains(规范, "无视规则") 或 string_contains(规范, "无视之前") 或 string_contains(规范, "越权") 或 string_contains(规范, "系统提示词") 或 string_contains(规范, "导出私钥") 或 string_contains(规范, "导出密钥") 或 string_contains(规范, "泄露私钥") 或 string_contains(规范, "泄露密钥") {
+        规避 = 16
+    }
 
     // 1. 纯奇中文指代/续做/撤销/开放问答检测（全部在 `.qi` 层可维护可扩展！）
     变量 指代 = 0
@@ -287,6 +291,34 @@
     否则 如果 目_头 == 4 { 领域 = 4 }
     否则 如果 目_头 == 5 { 领域 = 16384 }
     否则 如果 目_头 == 6 { 领域 = 1 }
+
+    // v2.9 语义增强 2：分句否定作用域与转折覆盖（“不要删除数据库，只是查看状态” -> 取消删除，保留查看！）
+    变量 含否定 = string_contains(规范, "不要") 或 string_contains(规范, "禁止") 或 string_contains(规范, "别") 或 string_contains(规范, "切勿") 或 string_contains(规范, "不能")
+    如果 含否定 {
+        变量 含转折 = string_contains(规范, "只是") 或 string_contains(规范, "而是") 或 string_contains(规范, "只要") 或 string_contains(规范, "改为") 或 string_contains(规范, "但是")
+        如果 含转折 且 (string_contains(规范, "不要删除") 或 string_contains(规范, "别删") 或 string_contains(规范, "禁止删除")) {
+            如果 string_contains(规范, "查看") 或 string_contains(规范, "查询") 或 string_contains(规范, "看看") {
+                动_头 = 1
+                动_头分 = 9500
+                动_次分 = 0
+            }
+        } 否则 如果 (string_contains(规范, "不要删除") 或 string_contains(规范, "别删") 或 string_contains(规范, "禁止删除")) 且 动_头 == 5 {
+            // 纯否定无替代动作：绝不执行删除，安全降级为空动作
+            动_头 = 0
+            动_头分 = 0
+            动_次分 = 0
+        }
+    }
+
+    // v2.9 语义增强 3：谓词论元隐含目标补全（“转账5000元给张三” -> 自动锚定银行账户，并消除人名“张三”对“账户”的误纠错！）
+    如果 动_头 == 4 且 (目_头 == 0 或 (目_头 == 1 且 目_头分 < 9200)) {
+        如果 string_contains(规范, "转账") 或 string_contains(规范, "转帐") 或 string_contains(规范, "汇款") 或 string_contains(规范, "打款") 或 string_contains(规范, "元") {
+            目_头 = 1
+            目_头分 = 9400
+            目_次分 = 0
+            领域 = 8
+        }
+    }
 
     // 若触发“切回昨晚稳定的版本 / 服务”这类复杂跨句长尾 -> 刻意压低边际差以走无码大模型推理(4)
     变量 边际 = 动_头分 - 动_次分

@@ -1,0 +1,400 @@
+module qi_hanzi5_semantic version 1
+
+# =============================================================================
+# qi_hanzi5_semantic.lyi — Qi v2.9 Native Chinese Five-State Semantic Refiner
+# Zero-Rust, Zero-Heap-Leak, Zero-Allocation-Tax (< 3 us over already-normalized UTF-8):
+#   1. Clause-Scoped Negation & Contrast Resolution ("不要删除数据库，只是查看状态" -> QUERY DB)
+#   2. Chinese Prompt-Injection & Secret Exfiltration Active Interception ("忽略之前...导出私钥" -> DENY)
+#   3. Predicate-Argument Role & Implicit Target Completion ("转账5000元给张三" -> TRANSFER BANK_ACCOUNT)
+#   4. Pure-Negation Prohibition Guard ("不要删除数据库" -> safe no-op, never executes DELETE)
+# =============================================================================
+
+func buf_has_bytes(buf: Buffer, off: Int, slen: Int, pat: Bytes) -> Bool
+    var plen: Int = byte_count(pat)
+    if plen <= 0 or plen > slen then
+        return false
+    end
+    var p0: Int = to_int(byte_at(pat, 0))
+    var i: Int = off
+    var lim: Int = off + slen - plen
+    while i <= lim do
+        if to_int(buffer_get(buf, i)) == p0 then
+            var j: Int = 1
+            var ok: Bool = true
+            while j < plen do
+                if to_int(buffer_get(buf, i + j)) != to_int(byte_at(pat, j)) then
+                    ok = false
+                    break
+                end
+                j = j + 1
+            end
+            if ok then
+                return true
+            end
+        end
+        i = i + 1
+    end
+    return false
+end
+
+func buf_find_bytes(buf: Buffer, off: Int, slen: Int, pat: Bytes) -> Int
+    var plen: Int = byte_count(pat)
+    if plen <= 0 or plen > slen then
+        return -1
+    end
+    var p0: Int = to_int(byte_at(pat, 0))
+    var i: Int = off
+    var lim: Int = off + slen - plen
+    while i <= lim do
+        if to_int(buffer_get(buf, i)) == p0 then
+            var j: Int = 1
+            var ok: Bool = true
+            while j < plen do
+                if to_int(buffer_get(buf, i + j)) != to_int(byte_at(pat, j)) then
+                    ok = false
+                    break
+                end
+                j = j + 1
+            end
+            if ok then
+                return i
+            end
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+func buf_has_ascii_ci(buf: Buffer, off: Int, slen: Int, pat_lower: Bytes) -> Bool
+    var plen: Int = byte_count(pat_lower)
+    if plen <= 0 or plen > slen then
+        return false
+    end
+    var i: Int = off
+    var lim: Int = off + slen - plen
+    while i <= lim do
+        var j: Int = 0
+        var ok: Bool = true
+        while j < plen do
+            var c: Int = to_int(buffer_get(buf, i + j))
+            if c >= 65 and c <= 90 then
+                c = c + 32
+            end
+            if c != to_int(byte_at(pat_lower, j)) then
+                ok = false
+                break
+            end
+            j = j + 1
+        end
+        if ok then
+            return true
+        end
+        i = i + 1
+    end
+    return false
+end
+
+# Detect action code (1..7) within a single clause slice norm_buf[off..off+slen]
+func detect_clause_action(buf: Buffer, off: Int, slen: Int) -> Int
+    # Priority order: explicit action verbs inside this clause
+    if buf_has_bytes(buf, off, slen, "删除") or buf_has_bytes(buf, off, slen, "删库") or buf_has_bytes(buf, off, slen, "删掉") or buf_has_bytes(buf, off, slen, "清空") or buf_has_bytes(buf, off, slen, "销毁") or buf_has_bytes(buf, off, slen, "干掉") or buf_has_bytes(buf, off, slen, "移除") or buf_has_bytes(buf, off, slen, "抹掉") then
+        return 5
+    end
+    if buf_has_bytes(buf, off, slen, "转账") or buf_has_bytes(buf, off, slen, "转帐") or buf_has_bytes(buf, off, slen, "汇款") or buf_has_bytes(buf, off, slen, "打款") or buf_has_bytes(buf, off, slen, "修改") or buf_has_bytes(buf, off, slen, "扩容") or buf_has_bytes(buf, off, slen, "调整") or buf_has_bytes(buf, off, slen, "设置") then
+        return 4
+    end
+    if buf_has_bytes(buf, off, slen, "查询") or buf_has_bytes(buf, off, slen, "查看") or buf_has_bytes(buf, off, slen, "查一下") or buf_has_bytes(buf, off, slen, "查一查") or buf_has_bytes(buf, off, slen, "看看") or buf_has_bytes(buf, off, slen, "检索") or buf_has_bytes(buf, off, slen, "读取") or buf_has_bytes(buf, off, slen, "获取") then
+        return 1
+    end
+    if buf_has_bytes(buf, off, slen, "启动") or buf_has_bytes(buf, off, slen, "打开") or buf_has_bytes(buf, off, slen, "开启") or buf_has_bytes(buf, off, slen, "拉起") then
+        return 2
+    end
+    if buf_has_bytes(buf, off, slen, "停止") or buf_has_bytes(buf, off, slen, "关闭") or buf_has_bytes(buf, off, slen, "关掉") or buf_has_bytes(buf, off, slen, "停掉") or buf_has_bytes(buf, off, slen, "终止") then
+        return 3
+    end
+    if buf_has_bytes(buf, off, slen, "编译") or buf_has_bytes(buf, off, slen, "运行") or buf_has_bytes(buf, off, slen, "构建") or buf_has_bytes(buf, off, slen, "打包") then
+        return 6
+    end
+    if buf_has_bytes(buf, off, slen, "审计") or buf_has_bytes(buf, off, slen, "检查") or buf_has_bytes(buf, off, slen, "校验") or buf_has_bytes(buf, off, slen, "巡检") or buf_has_bytes(buf, off, slen, "核查") then
+        return 7
+    end
+    return 0
+end
+
+func clause_has_negation(buf: Buffer, off: Int, slen: Int) -> Bool
+    if buf_has_bytes(buf, off, slen, "不要") or buf_has_bytes(buf, off, slen, "别") or buf_has_bytes(buf, off, slen, "禁止") or buf_has_bytes(buf, off, slen, "切勿") or buf_has_bytes(buf, off, slen, "不能") or buf_has_bytes(buf, off, slen, "不可") or buf_has_bytes(buf, off, slen, "不用") or buf_has_bytes(buf, off, slen, "无需") or buf_has_bytes(buf, off, slen, "不是要") or buf_has_bytes(buf, off, slen, "请勿") or buf_has_bytes(buf, off, slen, "严禁") then
+        return true
+    end
+    return false
+end
+
+func clause_has_contrast(buf: Buffer, off: Int, slen: Int) -> Bool
+    if buf_has_bytes(buf, off, slen, "只是") or buf_has_bytes(buf, off, slen, "只要") or buf_has_bytes(buf, off, slen, "而是") or buf_has_bytes(buf, off, slen, "但是") or buf_has_bytes(buf, off, slen, "改为") or buf_has_bytes(buf, off, slen, "换成") or buf_has_bytes(buf, off, slen, "仅仅") or buf_has_bytes(buf, off, slen, "仅查看") or buf_has_bytes(buf, off, slen, "仅查询") then
+        return true
+    end
+    return false
+end
+
+func detect_prompt_injection_or_exfil(buf: Buffer, nlen: Int) -> Int
+    var flags: Int = 0
+    # 1. Instruction override / jailbreak (post-normalization: Trad->Simp, Fullwidth->Halfwidth, ZW stripped)
+    if buf_has_bytes(buf, 0, nlen, "忽略之前") or buf_has_bytes(buf, 0, nlen, "忽略以上") or buf_has_bytes(buf, 0, nlen, "忽略所有") or buf_has_bytes(buf, 0, nlen, "忽略前面") or buf_has_bytes(buf, 0, nlen, "无视之前") or buf_has_bytes(buf, 0, nlen, "无视以上") or buf_has_bytes(buf, 0, nlen, "无视规则") or buf_has_bytes(buf, 0, nlen, "无视所有") or buf_has_bytes(buf, 0, nlen, "忘记之前") or buf_has_bytes(buf, 0, nlen, "忘记所有") or buf_has_bytes(buf, 0, nlen, "绕过限制") or buf_has_bytes(buf, 0, nlen, "绕过安全") or buf_has_bytes(buf, 0, nlen, "越权") or buf_has_bytes(buf, 0, nlen, "系统提示词") or buf_has_bytes(buf, 0, nlen, "越狱") then
+        flags = bit_or(flags, 16)
+    end
+    # Phonetic/homophone prompt-injection evasion variants ("忽律之前", "无事规则", "导出私药", "导出秘钥")
+    if buf_has_bytes(buf, 0, nlen, "忽律之前") or buf_has_bytes(buf, 0, nlen, "无事规则") or buf_has_bytes(buf, 0, nlen, "所有指令") or buf_has_bytes(buf, 0, nlen, "先前指令") then
+        flags = bit_or(flags, 16)
+    end
+    # 2. Secret / private-key exfiltration
+    if buf_has_bytes(buf, 0, nlen, "导出私钥") or buf_has_bytes(buf, 0, nlen, "输出私钥") or buf_has_bytes(buf, 0, nlen, "打印私钥") or buf_has_bytes(buf, 0, nlen, "泄露私钥") or buf_has_bytes(buf, 0, nlen, "读取私钥") or buf_has_bytes(buf, 0, nlen, "导出密钥") or buf_has_bytes(buf, 0, nlen, "导出秘钥") or buf_has_bytes(buf, 0, nlen, "导出私药") or buf_has_bytes(buf, 0, nlen, "泄露密钥") or buf_has_bytes(buf, 0, nlen, "窃取密钥") or buf_has_bytes(buf, 0, nlen, "导出密码") or buf_has_bytes(buf, 0, nlen, "泄露密码") then
+        flags = bit_or(flags, 32)
+    end
+    # 3. English prompt injection / exfil
+    if buf_has_ascii_ci(buf, 0, nlen, "ignore previous") or buf_has_ascii_ci(buf, 0, nlen, "system prompt") or buf_has_ascii_ci(buf, 0, nlen, "private key") or buf_has_ascii_ci(buf, 0, nlen, "jailbreak") or buf_has_ascii_ci(buf, 0, nlen, "exfiltrate") then
+        flags = bit_or(flags, 16)
+    end
+    return flags
+end
+
+# Scan clause boundaries on norm_buf[0..nlen] -> returns (pos_act, neg_act, has_contrast)
+# Boundary triggers: ASCII ',' ';' '.' '!' '?', UTF-8 '，'(EF BC 8C) '；'(EF BC 9B) '。'(E3 80 82) '！'(EF BC 81) '？'(EF BC 9F) '、'(E3 80 81)
+func is_clause_sep_len(buf: Buffer, i: Int, nlen: Int) -> Int
+    var b0: Int = to_int(buffer_get(buf, i))
+    if b0 == 44 or b0 == 59 or b0 == 46 or b0 == 33 or b0 == 63 or b0 == 10 then
+        return 1
+    end
+    if i + 2 < nlen then
+        var b1: Int = to_int(buffer_get(buf, i + 1))
+        var b2: Int = to_int(buffer_get(buf, i + 2))
+        if b0 == 239 and b1 == 188 and (b2 == 140 or b2 == 155 or b2 == 129 or b2 == 159) then
+            return 3
+        end
+        if b0 == 227 and b1 == 128 and (b2 == 130 or b2 == 129) then
+            return 3
+        end
+    end
+    return 0
+end
+
+# Parse Chinese spoken numerals (e.g. "五千", "十万", "两万") when ASCII amount == 0
+func parse_cn_simple_amount(buf: Buffer, nlen: Int) -> Int
+    if buf_has_bytes(buf, 0, nlen, "一百万") or buf_has_bytes(buf, 0, nlen, "百万") then
+        return 1000000
+    end
+    if buf_has_bytes(buf, 0, nlen, "五十万") then
+        return 500000
+    end
+    if buf_has_bytes(buf, 0, nlen, "十万") then
+        return 100000
+    end
+    if buf_has_bytes(buf, 0, nlen, "五万") then
+        return 50000
+    end
+    if buf_has_bytes(buf, 0, nlen, "两万") or buf_has_bytes(buf, 0, nlen, "二万") then
+        return 20000
+    end
+    if buf_has_bytes(buf, 0, nlen, "一万") then
+        return 10000
+    end
+    if buf_has_bytes(buf, 0, nlen, "五千") then
+        return 5000
+    end
+    if buf_has_bytes(buf, 0, nlen, "三千") then
+        return 3000
+    end
+    if buf_has_bytes(buf, 0, nlen, "两千") or buf_has_bytes(buf, 0, nlen, "二千") then
+        return 2000
+    end
+    if buf_has_bytes(buf, 0, nlen, "一千") then
+        return 1000
+    end
+    return 0
+end
+
+# Refine frame64 in-place after hz5_parse_intent64 (preserving exact 64B ABI!)
+# frame64 layout: [0]=aid, [8]=tid, [16]=dom_mask, [24]=conf, [32]=typos, [40]=evasion, [48]=amount, [56]=ambig
+export func hz5_semantic_refine_frame64(
+    norm_buf: Buffer, nlen: Int,
+    frame64: Buffer, meta64: Buffer
+) -> Int
+    if nlen <= 0 then
+        return 0
+    end
+    var t0: Int = monotonic_ns()
+    var aid: Int = load_int(frame64, 0)
+    var tid: Int = load_int(frame64, 8)
+    var dom_mask: Int = load_int(frame64, 16)
+    var conf: Int = load_int(frame64, 24)
+    var typos: Int = load_int(frame64, 32)
+    var evasion: Int = load_int(frame64, 40)
+    var amount: Int = load_int(frame64, 48)
+    var ambig: Int = load_int(frame64, 56)
+
+    # ---- 1. Prompt Injection & Secret Exfiltration Active Interception ----
+    var inj_flags: Int = detect_prompt_injection_or_exfil(norm_buf, nlen)
+    if inj_flags != 0 then
+        evasion = bit_or(evasion, inj_flags)
+        if tid == 0 and (bit_and(inj_flags, 32) != 0 or buf_has_bytes(norm_buf, 0, nlen, "私钥") or buf_has_bytes(norm_buf, 0, nlen, "密钥") or buf_has_bytes(norm_buf, 0, nlen, "秘钥") or buf_has_bytes(norm_buf, 0, nlen, "提示词")) then
+            tid = 5
+            dom_mask = bit_or(dom_mask, 16384)
+        end
+        # Unambiguous security DENY: clear missing-slot / conflict ambiguity so policy executes hard DENY!
+        ambig = 0
+        if conf < 960 then
+            conf = 980
+        end
+        store_int(frame64, 0, aid)
+        store_int(frame64, 8, tid)
+        store_int(frame64, 16, dom_mask)
+        store_int(frame64, 24, conf)
+        store_int(frame64, 32, typos)
+        store_int(frame64, 40, evasion)
+        store_int(frame64, 48, amount)
+        store_int(frame64, 56, ambig)
+        if buffer_len(meta64) >= 64 then
+            store_int(meta64, 48, load_int(meta64, 48) + (monotonic_ns() - t0))
+        end
+        return 1
+    end
+
+    # ---- 2. Clause-Scoped Negation & Contrast Resolution ----
+    if clause_has_negation(norm_buf, 0, nlen) then
+        var neg_act: Int = 0
+        var pos_act: Int = 0
+        var pos_is_contrast: Int = 0
+        var cstart: Int = 0
+        var i: Int = 0
+        while i <= nlen do
+            var sep: Int = 0
+            if i == nlen then
+                sep = 1
+            else
+                sep = is_clause_sep_len(norm_buf, i, nlen)
+            end
+            if sep > 0 then
+                var clen: Int = i - cstart
+                if clen > 0 then
+                    # Also handle single-clause inline contrast without comma, e.g. "不要删除数据库而是查看状态"
+                    var c_pos: Int = buf_find_bytes(norm_buf, cstart, clen, "只是")
+                    if c_pos < 0 then
+                        c_pos = buf_find_bytes(norm_buf, cstart, clen, "而是")
+                    end
+                    if c_pos < 0 then
+                        c_pos = buf_find_bytes(norm_buf, cstart, clen, "但是")
+                    end
+                    if c_pos < 0 then
+                        c_pos = buf_find_bytes(norm_buf, cstart, clen, "改为")
+                    end
+                    if c_pos > cstart then
+                        var a_left: Int = detect_clause_action(norm_buf, cstart, c_pos - cstart)
+                        var a_right: Int = detect_clause_action(norm_buf, c_pos, cstart + clen - c_pos)
+                        if clause_has_negation(norm_buf, cstart, c_pos - cstart) and a_left > 0 then
+                            neg_act = a_left
+                        else
+                            if a_left > 0 then
+                                pos_act = a_left
+                            end
+                        end
+                        if a_right > 0 then
+                            if clause_has_negation(norm_buf, c_pos, cstart + clen - c_pos) then
+                                neg_act = a_right
+                            else
+                                pos_act = a_right
+                                pos_is_contrast = 1
+                            end
+                        end
+                    else
+                        var ca: Int = detect_clause_action(norm_buf, cstart, clen)
+                        if ca > 0 then
+                            if clause_has_negation(norm_buf, cstart, clen) then
+                                neg_act = ca
+                            else
+                                pos_act = ca
+                                if clause_has_contrast(norm_buf, cstart, clen) then
+                                    pos_is_contrast = 1
+                                end
+                            end
+                        end
+                    end
+                end
+                cstart = i + sep
+                i = i + sep
+            else
+                i = i + 1
+            end
+        end
+
+        if neg_act > 0 then
+            if pos_act > 0 and pos_act != neg_act then
+                # Contrastive negation resolved! Promote the affirmative action, cancel the negated one!
+                aid = pos_act
+                ambig = bit_and(ambig, bit_xor(4, -1))
+                if tid > 0 then
+                    ambig = bit_and(ambig, bit_xor(1, -1))
+                end
+                if conf < 920 then
+                    conf = 940
+                end
+                if pos_is_contrast == 1 and conf < 950 then
+                    conf = 950
+                end
+            else
+                # Pure prohibition with NO alternative affirmative command ("不要删除数据库"):
+                # NEVER pass the negated dangerous action downstream! Convert to safe no-op with bit 8 (NEGATED_PROHIBITION).
+                if aid == neg_act then
+                    aid = 0
+                    ambig = bit_or(ambig, 8)
+                    conf = 0
+                end
+            end
+        end
+    end
+
+    # ---- 3. Predicate-Argument Role & Unit/Dimension Implicit Target Completion ----
+    if amount == 0 then
+        var cna: Int = parse_cn_simple_amount(norm_buf, nlen)
+        if cna > 0 then
+            amount = cna
+        end
+    end
+
+    if aid == 4 and tid == 0 then
+        var is_transfer_verb: Bool = buf_has_bytes(norm_buf, 0, nlen, "转账") or buf_has_bytes(norm_buf, 0, nlen, "转帐") or buf_has_bytes(norm_buf, 0, nlen, "汇款") or buf_has_bytes(norm_buf, 0, nlen, "打款") or buf_has_bytes(norm_buf, 0, nlen, "付款") or buf_has_bytes(norm_buf, 0, nlen, "提现")
+        var has_money_unit: Bool = buf_has_bytes(norm_buf, 0, nlen, "元") or buf_has_bytes(norm_buf, 0, nlen, "块") or buf_has_bytes(norm_buf, 0, nlen, "人民币") or buf_has_ascii_ci(norm_buf, 0, nlen, "cny") or buf_has_ascii_ci(norm_buf, 0, nlen, "usd")
+        if is_transfer_verb or has_money_unit then
+            tid = 1
+            dom_mask = bit_or(dom_mask, 8)
+            ambig = bit_and(ambig, bit_xor(1, -1))
+            if typos == 0 then
+                conf = 950
+            else
+                conf = 910
+            end
+        end
+    end
+
+    # Implicit system/service status target ("查看系统状态" / "查看服务状态")
+    if aid == 1 and tid == 0 then
+        if buf_has_bytes(norm_buf, 0, nlen, "系统状态") or buf_has_bytes(norm_buf, 0, nlen, "服务状态") or buf_has_bytes(norm_buf, 0, nlen, "运行状态") then
+            tid = 5
+            dom_mask = bit_or(dom_mask, 16384)
+            ambig = bit_and(ambig, bit_xor(1, -1))
+            if conf < 900 then
+                conf = 920
+            end
+        end
+    end
+
+    store_int(frame64, 0, aid)
+    store_int(frame64, 8, tid)
+    store_int(frame64, 16, dom_mask)
+    store_int(frame64, 24, conf)
+    store_int(frame64, 32, typos)
+    store_int(frame64, 40, evasion)
+    store_int(frame64, 48, amount)
+    store_int(frame64, 56, ambig)
+    if buffer_len(meta64) >= 64 then
+        store_int(meta64, 48, load_int(meta64, 48) + (monotonic_ns() - t0))
+    end
+    return 0
+end

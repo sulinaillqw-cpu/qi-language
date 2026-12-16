@@ -24,6 +24,7 @@ import proc from "std/process.lyi"
 import bb from "std/bytes_builder.lyi"
 import qb from "./qi_qicart_builder.lyi"
 import ext from "./qi_cli_ext_v28.lyi"
+import hsem from "./qi_hanzi5_semantic.lyi"
 
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
@@ -3086,6 +3087,9 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
         err_ln("ERR: intent parse failed")
         return 1
     end
+    if not has_custom_schema then
+        var _sr_cli: Int = hsem.hz5_semantic_refine_frame64(nbuf, load_int(meta, 0), frame, meta)
+    end
     var jit_ns: Int = 0
     if use_jit then
         var tj0: Int = monotonic_ns()
@@ -3165,6 +3169,98 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
         out_i(0)
     end
     out_ln("")
+    return 0
+end
+
+func find_physics_grounding_qi() -> Bytes
+    if fs.fs_exists("libraries/qi_ext/hanzi5/src/physics_grounding.qi") then
+        return "libraries/qi_ext/hanzi5/src/physics_grounding.qi"
+    end
+    var root: Bytes = find_repo_root()
+    var p1: Bytes = concat2(root, "/libraries/qi_ext/hanzi5/src/physics_grounding.qi")
+    if fs.fs_exists(p1) then
+        return p1
+    end
+    if fs.fs_exists("F:\\qi语言\\libraries\\qi_ext\\hanzi5\\src\\physics_grounding.qi") then
+        return "F:\\qi语言\\libraries\\qi_ext\\hanzi5\\src\\physics_grounding.qi"
+    end
+    return ""
+end
+
+func cmd_physics(scene: Bytes, svg_out: Bytes, as_json: Bool) -> Int
+    var ppath: Bytes = find_physics_grounding_qi()
+    if byte_count(ppath) == 0 then
+        err_ln("ERR: physics_grounding.qi not found")
+        return 2
+    end
+    var slb: Buffer = buffer_new(8)
+    var sbuf: Buffer = build_bundled_source(ppath, "", slb)
+    var slen: Int = load_int(slb, 0)
+    if slen <= 0 then
+        err_ln("ERR: failed to bundle physics_grounding.qi")
+        return 2
+    end
+    var blb: Buffer = buffer_new(8)
+    var bbuf: Buffer = compile_buf_to_lybc_cached(sbuf, slen, false, blb)
+    var blen: Int = load_int(blb, 0)
+    if blen <= 0 then
+        err_ln("ERR: failed to compile physics_grounding.qi")
+        return 1
+    end
+    var prog: Buffer = kv.lybc_load_bytes(bbuf, blen)
+    if not kv.lybc_ok(prog) then
+        err_ln("ERR: failed to load physics_grounding.lybc")
+        return 1
+    end
+    var fn_name: Bytes = "分析场景报告文本"
+    if as_json then
+        fn_name = "分析场景JSON"
+    end
+    var fid: Int = kv.lybc_find_function(prog, fn_name)
+    if fid < 0 then
+        err_ln(concat2("ERR: function not found: ", fn_name))
+        return 1
+    end
+    var slen_in: Int = byte_count(scene)
+    var in_buf: Buffer = buffer_new(slen_in + 16)
+    var _ci: Int = buf_append_bytes(in_buf, 0, scene)
+    var vm: Buffer = kv.vm_full_new_scaled(262144, 1)
+    var cbox: Buffer = buffer_new(1)
+    var rc: Int = kv.lybc_exec_str_view(prog, vm, fid, in_buf, 0, slen_in, 20000000, 0, cbox)
+    if rc != 0 then
+        err_ln(concat2("ERR: physics execution failed rc=", int_bytes(rc)))
+        return 1
+    end
+    if hp.vm_full_ret_tag(vm) == 4 then
+        var sid: Int = hp.vm_full_ret_val(vm)
+        var rlen_p: Int = hp.str_len_bytes(vm, sid)
+        var obuf_p: Buffer = buffer_new(rlen_p + 16)
+        var _cp_p: Int = hp.str_copy_to_buf(vm, prog, in_buf, sid, obuf_p, 0)
+        out_s(buffer_bytes(obuf_p, 0, rlen_p))
+        if as_json then
+            out_ln("")
+        end
+    end
+    if byte_count(svg_out) > 0 then
+        var fid_svg: Int = kv.lybc_find_function(prog, "分析场景SVG文本")
+        if fid_svg >= 0 then
+            var vm2: Buffer = kv.vm_full_new_scaled(262144, 1)
+            var rc2: Int = kv.lybc_exec_str_view(prog, vm2, fid_svg, in_buf, 0, slen_in, 20000000, 0, cbox)
+            if rc2 == 0 and hp.vm_full_ret_tag(vm2) == 4 then
+                var sid2: Int = hp.vm_full_ret_val(vm2)
+                var rlen2: Int = hp.str_len_bytes(vm2, sid2)
+                var obuf2: Buffer = buffer_new(rlen2 + 16)
+                var _cp2: Int = hp.str_copy_to_buf(vm2, prog, in_buf, sid2, obuf2, 0)
+                var svg_b: Bytes = buffer_bytes(obuf2, 0, rlen2)
+                var _ws: Int = fm.write_file_overwrite(svg_out, svg_b)
+                out_s("PHYSICS_SVG_WRITTEN path=")
+                out_s(svg_out)
+                out_s(" bytes=")
+                out_i(byte_count(svg_b))
+                out_ln("")
+            end
+        end
+    end
     return 0
 end
 
@@ -6912,6 +7008,28 @@ func main() -> Int
     end
     if str_eq(cmd, "intent-bench") then
         return cmd_intent_bench()
+    end
+    if str_eq(cmd, "physics") and ac >= 2 then
+        var pscene: Bytes = ""
+        var psvg: Bytes = ""
+        var pjson: Bool = false
+        var pi2: Int = 1
+        while pi2 < ac do
+            var a: Bytes = get_arg(pi2)
+            if str_eq(a, "--svg") and pi2 + 1 < ac then
+                psvg = get_arg(pi2 + 1)
+                pi2 = pi2 + 2
+            else
+                if str_eq(a, "--json") then
+                    pjson = true
+                    pi2 = pi2 + 1
+                else
+                    pscene = a
+                    pi2 = pi2 + 1
+                end
+            end
+        end
+        return cmd_physics(pscene, psvg, pjson)
     end
     if str_eq(cmd, "fmt") and ac >= 2 then
         var fpath_f: Bytes = ""

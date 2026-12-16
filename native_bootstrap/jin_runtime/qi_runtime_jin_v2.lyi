@@ -21,6 +21,7 @@ import hz from "std/qi_hanzi5_soa.lyi"
 import bb from "std/bytes_builder.lyi"
 import qb from "./qi_qicart_builder.lyi"
 import nv from "./qi_node_vault.lyi"
+import hsem from "./qi_hanzi5_semantic.lyi"
 
 extern "C.borrow" func k32_rtl_move_to_raw(lib: Int, dst: CInt64, src: CPtr, n: CInt64) -> CVoid "RtlMoveMemory"
 extern "C.borrow" func k32_rtl_move_to_buf(lib: Int, dst: CMutPtr, src: CInt64, n: CInt64) -> CVoid "RtlMoveMemory"
@@ -2270,6 +2271,8 @@ export func qi_runtime_hanzi5_intent(
     if rc != 0 then
         return rc
     end
+    var nlen_sem: Int = load_int(meta_b, 0)
+    var _sr: Int = hsem.hz5_semantic_refine_frame64(norm_b, nlen_sem, frame_b, meta_b)
     var _cf: Int = fm.os_copy_buf_to_raw(out_frame64_ptr, frame_b, 0, 64)
     if out_meta64_ptr != 0 then
         var _cm: Int = fm.os_copy_buf_to_raw(out_meta64_ptr, meta_b, 0, 64)
@@ -2310,6 +2313,10 @@ export func qi_runtime_hanzi5_intent_schema(
     var rc: Int = hz.hz5_parse_intent64_schema(hz_b, sch, src_b, 0, text_len, norm_b, norm_cap, spans_b, 128, frame_b, meta_b)
     if rc != 0 then
         return rc
+    end
+    if hz.hz5_schema_kw_count(sch) == 0 then
+        var nlen_sem2: Int = load_int(meta_b, 0)
+        var _sr2: Int = hsem.hz5_semantic_refine_frame64(norm_b, nlen_sem2, frame_b, meta_b)
     end
     var _cf: Int = fm.os_copy_buf_to_raw(out_frame64_ptr, frame_b, 0, 64)
     if out_meta64_ptr != 0 then
