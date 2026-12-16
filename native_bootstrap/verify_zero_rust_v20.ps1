@@ -210,5 +210,23 @@ foreach ($tbl30 in @(
         throw "v3.0 DLUT1 + .jinpcc gate failed on $($tbl30.fn)!"
     }
 }
+$TmpBm = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v30_bm_contract_gate"
+New-Item -ItemType Directory -Force -Path $TmpBm | Out-Null
+try {
+    $bmOut = Join-Path $TmpBm "qios7_bm.lyi"
+    & $QiNative build (Join-Path $Root "libraries\qi_ext\ui_workbench\src\qios_v7.qi") --target baremetal --entry encode_diff_to_qios7_bin -o $bmOut
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $bmTxt = [System.IO.File]::ReadAllText($bmOut, [System.Text.UTF8Encoding]::new($false))
+    $nImp = ([regex]::Matches($bmTxt, '(?m)^\s*import\s+')).Count
+    $nBuf = ([regex]::Matches($bmTxt, '\bbuffer_new\s*\(')).Count
+    $nExt = ([regex]::Matches($bmTxt, '\bextern\s+')).Count
+    $nSys = ([regex]::Matches($bmTxt, '\b(write_stdout|c_open|c_call|raw_global)\s*\(')).Count
+    Write-Host "  [BAREMETAL_CONTRACT] bytes=$($bmTxt.Length) imports=$nImp buffer_new=$nBuf externs=$nExt os_syscalls=$nSys"
+    if ($nImp -ne 0 -or $nBuf -ne 0 -or $nExt -ne 0 -or $nSys -ne 0) {
+        throw "QI_BAREMETAL_AOT_ABI_V1 contract violation!"
+    }
+} finally {
+    Remove-Item -Recurse -Force $TmpBm -ErrorAction SilentlyContinue
+}
 
 Write-Host "`nALL 12/12 ZERO-RUST ZERO-PYTHON QI V3.0 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

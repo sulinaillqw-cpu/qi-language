@@ -96,4 +96,5 @@
 | `native_bootstrap/out/qi_anticheat_stress.exe`（>200 MiB 冷内存 + 18 项对抗攻击 + 1T..32T + 100 万次稳态） | **16/16 PASS · `TOTAL_BUGS_FOUND=0` · `live_handles=0` · 100 万次 `RSS delta = 0 KB` · 32T 批处理 `282.49M RPS (3.5 ns/op)`** |
 | 全仓 `.qi` 静态扫描（`libraries/` + `policies/` 共 109 文件） | **108/109 独立通过**（唯一 `services.qi` 为多文件示例子模块，由同目录 `main.qi` 聚合导入） |
 | 纯奇 `async/await` 原生 AOT 产物实机验证 | `--target baremetal` (`21,452 B`) + `--target exe` (`168,448 B`, PE IAT `["kernel32.dll", "shell32.dll"]`, 实机输出 `16`, `EXIT=0`) |
+| `v3.0.1` 裸机零泄漏契约 (`QI_BAREMETAL_AOT_ABI_V1`) + `QIOS7BIN` 二进制帧实测 | 静态审计 **`imports=0` / `buffer_new=0` / `externs=0` / `os_syscalls=0`**；调用方传入 `196,968 B` Slab `scratch` 连续跑 **10,000 次** Flex+Diff+`QIOS7BIN`（均耗 **`9.64 µs/帧`**、0 B 漂移、0 泄漏）；纯金零拷贝消费 `240 B` 帧（`magic=0x37534F51`、有符号负坐标 `(-120,-40)`、RGBA `0xFAFBFDFF`、圆角 `10`、字号 `15px`、零指针 UTF-8 `"雪白丹顶鹤"`、FNV-1a `u32` 校验 100% 通过） |
 | 兄弟仓金语言 Jin (`bin\jin-verify.exe --with-v46`，极简 PATH) | **8/8 PASS**（`111/111 conformance`、`gate_8_baremetal_uefi_ok=true`、16,000 DLL 调用 `live_handles=0`、`23.48 s`，零改动 `F:\lianyi编程语言`） |

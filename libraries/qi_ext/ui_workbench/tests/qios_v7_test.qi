@@ -62,5 +62,19 @@ pub fun main() {
     ))
     assert(ev_oob.allow == 0 && ev_oob.reason_code == 7004)
 
+    // 6. QIOS7BIN Fixed-Width i32/u32 Pure-Integer Zero-Pointer Binary Incremental Frame
+    let bin = q7.encode_diff_to_qios7_bin(42, 1280, 720, boxes, patches, light)
+    assert(q7.bin_frame_verify(bin))
+    // 3 boxes + 1 update_text + (1 style + 1 text for create) + 1 bind_event + 1 remove = 8 fixed 32B ops!
+    let total_bytes = list_length(bin)
+    assert(total_bytes >= 32 + 8 * 32)
+    assert((total_bytes % 4) == 0)
+    // Verify signed negative i32 coordinate round-trip (e.g. off-screen scroll offset x=-120)
+    let b_neg = q7.bin_frame_new(43, 1280, 720, q7.QIOS7_FLAG_INCREMENTAL)
+    b_neg = q7.bin_emit_box(b_neg, 99, 5, -120, -40, 640, 480, 2, 1)
+    b_neg = q7.bin_emit_text(b_neg, 99, 6, "雪白丹顶鹤", 0, 24, light.fg_rgba, light.font_px_weight)
+    let bin_neg = q7.bin_frame_encode(b_neg)
+    assert(q7.bin_frame_verify(bin_neg))
+
     println("QIOS_V7_ABI_OK")
 }

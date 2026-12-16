@@ -1,0 +1,162 @@
+module qi_aot_baremetal_emit version 1
+
+# =============================================================================
+# qi_aot_baremetal_emit.lyi — QI_BAREMETAL_AOT_ABI_V1 Zero-Import Code Emitter
+# Produces 100% freestanding, zero-import, zero-heap-alloc, zero-OS-syscall `.lyi`
+# operating strictly inside a caller-provided `scratch: Buffer` (e.g. kernel Slab),
+# ready to link directly into `lianyi_kernel.lkm` (x86-64) & `lianyi_kernel_arm64.o` (ARM64)!
+# =============================================================================
+
+func es(ob: Buffer, pos_box: Buffer, s: Bytes) -> Unit
+    var pos: Int = load_int(pos_box, 0)
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        buffer_set(ob, pos + i, byte_at(s, i))
+        i = i + 1
+    end
+    store_int(pos_box, 0, pos + n)
+end
+
+func ei(ob: Buffer, pos_box: Buffer, v: Int) -> Unit
+    es(ob, pos_box, int_bytes(v))
+end
+
+export func emit_baremetal_runtime_helpers(ob: Buffer, pos_box: Buffer) -> Unit
+    es(ob, pos_box, "# =============================================================================\n")
+    es(ob, pos_box, "# QI_BAREMETAL_AOT_ABI_V1: Zero-Import, Zero-Alloc, Caller-Scratch Freestanding\n")
+    es(ob, pos_box, "# Compiles directly into lianyi_kernel.lkm (x86-64) & lianyi_kernel_arm64.o (ARM64)\n")
+    es(ob, pos_box, "# Invariants: 0 imports | 0 buffer_new | 0 extern/OS syscalls | 0 B leak across calls\n")
+    es(ob, pos_box, "# =============================================================================\n\n")
+
+    # Core object/field/cmp helpers (pure integer + Buffer)
+    es(ob, pos_box, "func rf(vm: Buffer, oid: Int, f: Int) -> Int\n    if oid < 0 then\n        return 0\n    end\n    return load_int(vm, load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24) + f, 4) + 8)\nend\n")
+    es(ob, pos_box, "func oh(vm: Buffer, oid: Int) -> Int\n    if load_int(vm, 0) != 0 then\n        return -1\n    end\n    return load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24), 4)\nend\n")
+    es(ob, pos_box, "func wf(vm: Buffer, oid: Int, f: Int, v: Int) -> Unit\n    if oid >= 0 and load_int(vm, 0) == 0 then\n        store_int(vm, load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24) + f, 4) + 8, v)\n    end\nend\n")
+    es(ob, pos_box, "func s4(vm: Buffer, hb: Int, o: Int, v0: Int, v1: Int, v2: Int, v3: Int) -> Unit\n    store_int(vm, hb + o, v0)\n    store_int(vm, hb + o + 16, v1)\n    store_int(vm, hb + o + 32, v2)\n    store_int(vm, hb + o + 48, v3)\nend\n")
+    es(ob, pos_box, "func s8(vm: Buffer, hb: Int, o: Int, v0: Int, v1: Int, v2: Int, v3: Int, v4: Int, v5: Int, v6: Int, v7: Int) -> Unit\n    store_int(vm, hb + o, v0)\n    store_int(vm, hb + o + 16, v1)\n    store_int(vm, hb + o + 32, v2)\n    store_int(vm, hb + o + 48, v3)\n    store_int(vm, hb + o + 64, v4)\n    store_int(vm, hb + o + 80, v5)\n    store_int(vm, hb + o + 96, v6)\n    store_int(vm, hb + o + 112, v7)\nend\n")
+    es(ob, pos_box, "func p8(b: Buffer, o: Int, v0: Int, v1: Int, v2: Int, v3: Int, v4: Int, v5: Int, v6: Int, v7: Int) -> Unit\n    store_int(b, o, v0)\n    store_int(b, o + 8, v1)\n    store_int(b, o + 16, v2)\n    store_int(b, o + 24, v3)\n    store_int(b, o + 32, v4)\n    store_int(b, o + 40, v5)\n    store_int(b, o + 48, v6)\n    store_int(b, o + 56, v7)\nend\n")
+    es(ob, pos_box, "func clt(a: Int, b: Int) -> Int\n    if a < b then\n        return 1\n    end\n    return 0\nend\nfunc cle(a: Int, b: Int) -> Int\n    if a <= b then\n        return 1\n    end\n    return 0\nend\nfunc cgt(a: Int, b: Int) -> Int\n    if a > b then\n        return 1\n    end\n    return 0\nend\nfunc cge(a: Int, b: Int) -> Int\n    if a >= b then\n        return 1\n    end\n    return 0\nend\nfunc ceq(a: Int, b: Int) -> Int\n    if a == b then\n        return 1\n    end\n    return 0\nend\nfunc cne(a: Int, b: Int) -> Int\n    if a != b then\n        return 1\n    end\n    return 0\nend\n")
+    es(ob, pos_box, "func ashr(bl: Int, br: Int) -> Int\n    var res: Int = bit_shr(bl, br)\n    if bl < 0 and br > 0 then\n        res = bit_or(res, bit_shl(-1, 64 - br))\n    end\n    return res\nend\n")
+    es(ob, pos_box, "func idiv(vm: Buffer, a: Int, b: Int) -> Int\n    if b == 0 then\n        if load_int(vm, 0) == 0 then\n            store_int(vm, 0, 6)\n        end\n        return 0\n    end\n    return a / b\nend\n")
+
+    # Persistent chunked List ops (100% pure Buffer on caller scratch)
+    es(ob, pos_box, "func ll(vm: Buffer, lid: Int) -> Int\n    if lid < 0 then\n        return 0\n    end\n    return load_int(vm, load_int(vm, 264) + lid * 24)\nend\n")
+    es(ob, pos_box, "func ln(vm: Buffer) -> Int\n    if load_int(vm, 0) != 0 then\n        return 0\n    end\n    var lcnt: Int = load_int(vm, 128)\n    if lcnt >= load_int(vm, 136) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var l_off: Int = load_int(vm, 264) + lcnt * 24\n    store_int(vm, l_off + 0, 0)\n    store_int(vm, l_off + 8, 0)\n    store_int(vm, l_off + 16, 0)\n    store_int(vm, 128, lcnt + 1)\n    return lcnt\nend\n")
+    es(ob, pos_box, "func lg(vm: Buffer, lid: Int, idx: Int) -> Int\n    if lid < 0 or idx < 0 or load_int(vm, 0) != 0 then\n        return 0\n    end\n    var lmb: Int = load_int(vm, 264) + lid * 24\n    if idx >= load_int(vm, lmb) then\n        store_int(vm, 0, 6)\n        return 0\n    end\n    var cid: Int = load_int(vm, load_int(vm, 272) + bit_shl(load_int(vm, lmb + 16) + bit_shr(idx, 6), 3))\n    return load_int(vm, load_int(vm, 280) + bit_shl(cid, 10) + bit_shl(bit_and(idx, 63), 4) + 8)\nend\n")
+    es(ob, pos_box, "func la(vm: Buffer, lid: Int, v: Int) -> Int\n    if lid < 0 or load_int(vm, 0) != 0 then\n        return 0\n    end\n    var lcnt: Int = load_int(vm, 128)\n    if lcnt >= load_int(vm, 136) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var lm_b: Int = load_int(vm, 264)\n    var old_len: Int = load_int(vm, lm_b + lid * 24)\n    var old_nc: Int = load_int(vm, lm_b + lid * 24 + 8)\n    var old_doff: Int = load_int(vm, lm_b + lid * 24 + 16)\n    var slot: Int = bit_and(old_len, 63)\n    var cu_b: Int = load_int(vm, 376)\n    var dir_b: Int = load_int(vm, 272)\n    var chk_b: Int = load_int(vm, 280)\n    if slot > 0 then\n        var last_cid: Int = load_int(vm, dir_b + (old_doff + old_nc - 1) * 8)\n        if to_int(buffer_get(vm, cu_b + last_cid)) == slot then\n            var toff: Int = chk_b + bit_shl(last_cid, 10) + bit_shl(slot, 4)\n            store_int(vm, toff + 8, v)\n            buffer_set(vm, cu_b + last_cid, to_byte(slot + 1))\n            store_int(vm, 128, lcnt + 1)\n            store_int(vm, lm_b + lcnt * 24, old_len + 1)\n            store_int(vm, lm_b + lcnt * 24 + 8, old_nc)\n            store_int(vm, lm_b + lcnt * 24 + 16, old_doff)\n            return lcnt\n        end\n    end\n    var ccnt: Int = load_int(vm, 144)\n    var dused: Int = load_int(vm, 160)\n    var new_nc: Int = old_nc\n    if slot == 0 then\n        new_nc = old_nc + 1\n    end\n    if ccnt >= load_int(vm, 152) or dused + new_nc > load_int(vm, 168) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var ncid: Int = ccnt\n    store_int(vm, 144, ccnt + 1)\n    var copy_nc: Int = old_nc\n    if slot > 0 then\n        copy_nc = old_nc - 1\n        var src_cid: Int = load_int(vm, dir_b + (old_doff + old_nc - 1) * 8)\n        var ci: Int = 0\n        while ci < slot do\n            store_int(vm, chk_b + bit_shl(ncid, 10) + bit_shl(ci, 4) + 8, load_int(vm, chk_b + bit_shl(src_cid, 10) + bit_shl(ci, 4) + 8))\n            ci = ci + 1\n        end\n    end\n    store_int(vm, chk_b + bit_shl(ncid, 10) + bit_shl(slot, 4) + 8, v)\n    buffer_set(vm, cu_b + ncid, to_byte(slot + 1))\n    var di: Int = 0\n    while di < copy_nc do\n        store_int(vm, dir_b + (dused + di) * 8, load_int(vm, dir_b + (old_doff + di) * 8))\n        di = di + 1\n    end\n    store_int(vm, dir_b + (dused + copy_nc) * 8, ncid)\n    store_int(vm, 160, dused + new_nc)\n    store_int(vm, 128, lcnt + 1)\n    store_int(vm, lm_b + lcnt * 24, old_len + 1)\n    store_int(vm, lm_b + lcnt * 24 + 8, new_nc)\n    store_int(vm, lm_b + lcnt * 24 + 16, dused)\n    return lcnt\nend\n")
+    es(ob, pos_box, "func ls(vm: Buffer, lid: Int, idx: Int, v: Int) -> Int\n    if lid < 0 or idx < 0 or load_int(vm, 0) != 0 then\n        return 0\n    end\n    var lm_b: Int = load_int(vm, 264)\n    var old_len: Int = load_int(vm, lm_b + lid * 24)\n    if idx >= old_len then\n        store_int(vm, 0, 6)\n        return 0\n    end\n    var lcnt: Int = load_int(vm, 128)\n    var ccnt: Int = load_int(vm, 144)\n    var dused: Int = load_int(vm, 160)\n    var old_nc: Int = load_int(vm, lm_b + lid * 24 + 8)\n    var old_doff: Int = load_int(vm, lm_b + lid * 24 + 16)\n    if lcnt >= load_int(vm, 136) or ccnt >= load_int(vm, 152) or dused + old_nc > load_int(vm, 168) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var dir_b: Int = load_int(vm, 272)\n    var chk_b: Int = load_int(vm, 280)\n    var tgt_ci: Int = bit_shr(idx, 6)\n    var tgt_sl: Int = bit_and(idx, 63)\n    var src_cid: Int = load_int(vm, dir_b + (old_doff + tgt_ci) * 8)\n    var ncid: Int = ccnt\n    store_int(vm, 144, ccnt + 1)\n    var k: Int = 0\n    while k < 64 do\n        store_int(vm, chk_b + bit_shl(ncid, 10) + bit_shl(k, 4) + 8, load_int(vm, chk_b + bit_shl(src_cid, 10) + bit_shl(k, 4) + 8))\n        k = k + 1\n    end\n    store_int(vm, chk_b + bit_shl(ncid, 10) + bit_shl(tgt_sl, 4) + 8, v)\n    buffer_set(vm, load_int(vm, 376) + ncid, to_byte(64))\n    var di: Int = 0\n    while di < old_nc do\n        if di == tgt_ci then\n            store_int(vm, dir_b + (dused + di) * 8, ncid)\n        else\n            store_int(vm, dir_b + (dused + di) * 8, load_int(vm, dir_b + (old_doff + di) * 8))\n        end\n        di = di + 1\n    end\n    store_int(vm, 160, dused + old_nc)\n    store_int(vm, 128, lcnt + 1)\n    store_int(vm, lm_b + lcnt * 24, old_len)\n    store_int(vm, lm_b + lcnt * 24 + 8, old_nc)\n    store_int(vm, lm_b + lcnt * 24 + 16, dused)\n    return lcnt\nend\n")
+    es(ob, pos_box, "func mk(vm: Buffer, sty: Int, fc: Int) -> Int\n    if load_int(vm, 0) != 0 then\n        return 0\n    end\n    var ocnt: Int = load_int(vm, 96)\n    var wused: Int = load_int(vm, 112)\n    if ocnt >= load_int(vm, 104) or wused + fc > load_int(vm, 120) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var om: Int = load_int(vm, 248) + bit_shl(ocnt, 5)\n    store_int(vm, om + 0, 1)\n    store_int(vm, om + 8, sty)\n    store_int(vm, om + 16, fc)\n    store_int(vm, om + 24, wused)\n    store_int(vm, 96, ocnt + 1)\n    store_int(vm, 112, wused + fc)\n    return ocnt\nend\n")
+
+    # Freestanding UTF-8 String helpers (all embedded string pool offsets use vm[392] = sp_off inside scratch!)
+    es(ob, pos_box, "func bm_s_off(vm: Buffer, s: Int) -> Int\n    if s < 0 then\n        return load_int(vm, 392) + bit_and(-1 - s, 4294967295)\n    end\n    var sm: Int = load_int(vm, 232) + s * 24\n    if load_int(vm, sm) == 1 then\n        return load_int(vm, 240) + load_int(vm, sm + 8)\n    end\n    return load_int(vm, sm + 8)\nend\n")
+    es(ob, pos_box, "func bm_s_len(vm: Buffer, s: Int) -> Int\n    if s < 0 then\n        return bit_shr(-1 - s, 32)\n    end\n    return bit_and(load_int(vm, load_int(vm, 232) + s * 24 + 16), 1152921504606846975)\nend\n")
+    es(ob, pos_box, "func bm_s_buf(vm: Buffer, p: Buffer, vb: Buffer, s: Int) -> Buffer\n    if s < 0 then\n        return p\n    end\n    if load_int(vm, load_int(vm, 232) + s * 24) == 2 then\n        return vb\n    end\n    return vm\nend\n")
+    es(ob, pos_box, "func sc(vm: Buffer, p: Buffer, vb: Buffer, a: Int, b: Int) -> Int\n    if load_int(vm, 0) != 0 then\n        return 0\n    end\n    var la: Int = bm_s_len(vm, a)\n    if la == 0 then\n        return b\n    end\n    var lb: Int = bm_s_len(vm, b)\n    if lb == 0 then\n        return a\n    end\n    var tot: Int = la + lb\n    var scnt: Int = load_int(vm, 64)\n    var dused: Int = load_int(vm, 80)\n    if scnt >= load_int(vm, 72) or dused + tot + 8 > load_int(vm, 88) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var ba: Buffer = bm_s_buf(vm, p, vb, a)\n    var oa: Int = bm_s_off(vm, a)\n    var bb: Buffer = bm_s_buf(vm, p, vb, b)\n    var ob_s: Int = bm_s_off(vm, b)\n    var dst: Int = load_int(vm, 240) + dused\n    var hi: Int = 0\n    var i: Int = 0\n    while i < la do\n        var bta: Byte = buffer_get(ba, oa + i)\n        hi = bit_or(hi, to_int(bta))\n        buffer_set(vm, dst + i, bta)\n        i = i + 1\n    end\n    i = 0\n    while i < lb do\n        var btb: Byte = buffer_get(bb, ob_s + i)\n        hi = bit_or(hi, to_int(btb))\n        buffer_set(vm, dst + la + i, btb)\n        i = i + 1\n    end\n    var dm: Int = load_int(vm, 232) + scnt * 24\n    store_int(vm, dm + 0, 1)\n    store_int(vm, dm + 8, dused)\n    var mv: Int = tot\n    if bit_and(hi, 128) == 0 then\n        mv = bit_or(tot, bit_shl(1, 60))\n    end\n    store_int(vm, dm + 16, mv)\n    store_int(vm, 64, scnt + 1)\n    store_int(vm, 80, dused + tot)\n    return scnt\nend\n")
+    es(ob, pos_box, "func se(vm: Buffer, p: Buffer, vb: Buffer, a: Int, b: Int) -> Int\n    if a == b then\n        return 1\n    end\n    var la: Int = bm_s_len(vm, a)\n    if la != bm_s_len(vm, b) then\n        return 0\n    end\n    var ba: Buffer = bm_s_buf(vm, p, vb, a)\n    var oa: Int = bm_s_off(vm, a)\n    var bb: Buffer = bm_s_buf(vm, p, vb, b)\n    var ob_s: Int = bm_s_off(vm, b)\n    var i: Int = 0\n    while i < la do\n        if buffer_get(ba, oa + i) != buffer_get(bb, ob_s + i) then\n            return 0\n        end\n        i = i + 1\n    end\n    return 1\nend\n")
+    es(ob, pos_box, "func sh(vm: Buffer, p: Buffer, vb: Buffer, a: Int, b: Int) -> Int\n    var hl: Int = bm_s_len(vm, a)\n    var nl: Int = bm_s_len(vm, b)\n    if nl == 0 then\n        return 1\n    end\n    if nl > hl then\n        return 0\n    end\n    var hb: Buffer = bm_s_buf(vm, p, vb, a)\n    var ho: Int = bm_s_off(vm, a)\n    var nb: Buffer = bm_s_buf(vm, p, vb, b)\n    var no: Int = bm_s_off(vm, b)\n    var lim: Int = hl - nl\n    var i: Int = 0\n    while i <= lim do\n        var j: Int = 0\n        var ok: Bool = true\n        while j < nl do\n            if buffer_get(hb, ho + i + j) != buffer_get(nb, no + j) then\n                ok = false\n                break\n            end\n            j = j + 1\n        end\n        if ok then\n            return 1\n        end\n        i = i + 1\n    end\n    return 0\nend\n")
+    es(ob, pos_box, "func sl(vm: Buffer, p: Buffer, vb: Buffer, s: Int) -> Int\n    if s >= 0 then\n        var m: Int = load_int(vm, load_int(vm, 232) + s * 24 + 16)\n        if bit_shr(m, 60) == 1 then\n            return bit_and(m, 1152921504606846975)\n        end\n    end\n    var bl: Int = bm_s_len(vm, s)\n    var b: Buffer = bm_s_buf(vm, p, vb, s)\n    var o: Int = bm_s_off(vm, s)\n    var cnt: Int = 0\n    var i: Int = 0\n    while i < bl do\n        var c: Int = to_int(buffer_get(b, o + i))\n        if bit_and(c, 192) != 128 then\n            cnt = cnt + 1\n        end\n        i = i + 1\n    end\n    return cnt\nend\n")
+    es(ob, pos_box, "func ca(vm: Buffer, p: Buffer, vb: Buffer, s: Int, target: Int) -> Int\n    if target < 0 or load_int(vm, 0) != 0 then\n        return 0\n    end\n    var bl: Int = bm_s_len(vm, s)\n    var b: Buffer = bm_s_buf(vm, p, vb, s)\n    var o: Int = bm_s_off(vm, s)\n    var idx: Int = 0\n    var i: Int = 0\n    while i < bl do\n        var b0: Int = to_int(buffer_get(b, o + i))\n        var step: Int = 1\n        var cp: Int = b0\n        if b0 >= 128 then\n            if b0 < 224 and i + 1 < bl then\n                cp = bit_or(bit_shl(bit_and(b0, 31), 6), bit_and(to_int(buffer_get(b, o + i + 1)), 63))\n                step = 2\n            else\n                if b0 < 240 and i + 2 < bl then\n                    cp = bit_or(bit_or(bit_shl(bit_and(b0, 15), 12), bit_shl(bit_and(to_int(buffer_get(b, o + i + 1)), 63), 6)), bit_and(to_int(buffer_get(b, o + i + 2)), 63))\n                    step = 3\n                else\n                    if i + 3 < bl then\n                        cp = bit_or(bit_or(bit_shl(bit_and(b0, 7), 18), bit_shl(bit_and(to_int(buffer_get(b, o + i + 1)), 63), 12)), bit_or(bit_shl(bit_and(to_int(buffer_get(b, o + i + 2)), 63), 6), bit_and(to_int(buffer_get(b, o + i + 3)), 63)))\n                        step = 4\n                    end\n                end\n            end\n        end\n        if idx == target then\n            return cp\n        end\n        i = i + step\n        idx = idx + 1\n    end\n    store_int(vm, 0, 6)\n    return 0\nend\n")
+    es(ob, pos_box, "func fc(vm: Buffer, cp: Int) -> Int\n    if load_int(vm, 0) != 0 then\n        return 0\n    end\n    var scnt: Int = load_int(vm, 64)\n    var dused: Int = load_int(vm, 80)\n    if scnt >= load_int(vm, 72) or dused + 8 > load_int(vm, 88) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var dst: Int = load_int(vm, 240) + dused\n    var bl: Int = 1\n    var is_asc: Int = 0\n    if cp < 128 then\n        buffer_set(vm, dst, to_byte(cp))\n        is_asc = 1\n    else\n        if cp < 2048 then\n            buffer_set(vm, dst, to_byte(192 + bit_shr(cp, 6)))\n            buffer_set(vm, dst + 1, to_byte(128 + bit_and(cp, 63)))\n            bl = 2\n        else\n            if cp < 65536 then\n                buffer_set(vm, dst, to_byte(224 + bit_shr(cp, 12)))\n                buffer_set(vm, dst + 1, to_byte(128 + bit_and(bit_shr(cp, 6), 63)))\n                buffer_set(vm, dst + 2, to_byte(128 + bit_and(cp, 63)))\n                bl = 3\n            else\n                buffer_set(vm, dst, to_byte(240 + bit_shr(cp, 18)))\n                buffer_set(vm, dst + 1, to_byte(128 + bit_and(bit_shr(cp, 12), 63)))\n                buffer_set(vm, dst + 2, to_byte(128 + bit_and(bit_shr(cp, 6), 63)))\n                buffer_set(vm, dst + 3, to_byte(128 + bit_and(cp, 63)))\n                bl = 4\n            end\n        end\n    end\n    var dm: Int = load_int(vm, 232) + scnt * 24\n    store_int(vm, dm + 0, 1)\n    store_int(vm, dm + 8, dused)\n    var mv: Int = bl\n    if is_asc == 1 then\n        mv = bit_or(bl, bit_shl(1, 60))\n    end\n    store_int(vm, dm + 16, mv)\n    store_int(vm, 64, scnt + 1)\n    store_int(vm, 80, dused + bl)\n    return scnt\nend\n")
+    es(ob, pos_box, "func its(vm: Buffer, v_in: Int) -> Int\n    if load_int(vm, 0) != 0 then\n        return 0\n    end\n    var scnt: Int = load_int(vm, 64)\n    var dused: Int = load_int(vm, 80)\n    if scnt >= load_int(vm, 72) or dused + 32 > load_int(vm, 88) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var tmp: Int = load_int(vm, 296)\n    var dst: Int = load_int(vm, 240) + dused\n    var v: Int = v_in\n    var neg: Int = 0\n    var n: Int = 0\n    if v == 0 then\n        buffer_set(vm, dst, to_byte(48))\n        n = 1\n    else\n        if v < 0 then\n            neg = 1\n            v = 0 - v\n        end\n        var dn: Int = 0\n        while v > 0 do\n            var q: Int = v / 10\n            var r: Int = v - q * 10\n            buffer_set(vm, tmp + dn, to_byte(48 + r))\n            dn = dn + 1\n            v = q\n        end\n        var pos: Int = 0\n        if neg == 1 then\n            buffer_set(vm, dst, to_byte(45))\n            pos = 1\n        end\n        var k: Int = dn - 1\n        while k >= 0 do\n            buffer_set(vm, dst + pos, buffer_get(vm, tmp + k))\n            pos = pos + 1\n            k = k - 1\n        end\n        n = pos\n    end\n    var dm: Int = load_int(vm, 232) + scnt * 24\n    store_int(vm, dm + 0, 1)\n    store_int(vm, dm + 8, dused)\n    store_int(vm, dm + 16, bit_or(n, bit_shl(1, 60)))\n    store_int(vm, 64, scnt + 1)\n    store_int(vm, 80, dused + n)\n    return scnt\nend\n")
+    es(ob, pos_box, "func ss(vm: Buffer, p: Buffer, vb: Buffer, s: Int, a: Int, b: Int) -> Int\n    if load_int(vm, 0) != 0 then\n        return 0\n    end\n    var bl: Int = bm_s_len(vm, s)\n    var buf: Buffer = bm_s_buf(vm, p, vb, s)\n    var base: Int = bm_s_off(vm, s)\n    var sa: Int = a\n    if sa < 0 then\n        sa = 0\n    end\n    var sb: Int = b\n    if sb < sa then\n        sb = sa\n    end\n    var bo0: Int = 0\n    var bo1: Int = bl\n    var cidx: Int = 0\n    var i: Int = 0\n    while i < bl do\n        if cidx == sa then\n            bo0 = i\n        end\n        if cidx == sb then\n            bo1 = i\n            break\n        end\n        var b0: Int = to_int(buffer_get(buf, base + i))\n        if b0 < 128 then\n            i = i + 1\n        else\n            if b0 < 224 then\n                i = i + 2\n            else\n                if b0 < 240 then\n                    i = i + 3\n                else\n                    i = i + 4\n                end\n            end\n        end\n        cidx = cidx + 1\n    end\n    if sa >= cidx then\n        bo0 = bl\n        bo1 = bl\n    end\n    var nl: Int = bo1 - bo0\n    if nl < 0 then\n        nl = 0\n    end\n    var scnt: Int = load_int(vm, 64)\n    var dused: Int = load_int(vm, 80)\n    if scnt >= load_int(vm, 72) or dused + nl + 8 > load_int(vm, 88) then\n        store_int(vm, 0, 4)\n        return 0\n    end\n    var dst: Int = load_int(vm, 240) + dused\n    var k: Int = 0\n    while k < nl do\n        buffer_set(vm, dst + k, buffer_get(buf, base + bo0 + k))\n        k = k + 1\n    end\n    var dm: Int = load_int(vm, 232) + scnt * 24\n    store_int(vm, dm + 0, 1)\n    store_int(vm, dm + 8, dused)\n    store_int(vm, dm + 16, nl)\n    store_int(vm, 64, scnt + 1)\n    store_int(vm, 80, dused + nl)\n    return scnt\nend\n")
+    es(ob, pos_box, "func si(vm: Buffer, p: Buffer, vb: Buffer, h: Int, n: Int, f: Int) -> Int\n    var hl: Int = bm_s_len(vm, h)\n    var nl: Int = bm_s_len(vm, n)\n    if nl == 0 then\n        return f\n    end\n    if f < 0 or f + nl > hl then\n        return -1\n    end\n    var hb: Buffer = bm_s_buf(vm, p, vb, h)\n    var ho: Int = bm_s_off(vm, h)\n    var nb: Buffer = bm_s_buf(vm, p, vb, n)\n    var no: Int = bm_s_off(vm, n)\n    var i: Int = f\n    var lim: Int = hl - nl\n    while i <= lim do\n        var j: Int = 0\n        var ok: Bool = true\n        while j < nl do\n            if buffer_get(hb, ho + i + j) != buffer_get(nb, no + j) then\n                ok = false\n                break\n            end\n            j = j + 1\n        end\n        if ok then\n            return i\n        end\n        i = i + 1\n    end\n    return -1\nend\n")
+    # Freestanding print/println capture into caller scratch log ring (0 OS syscalls!)
+    es(ob, pos_box, "func pr(vm: Buffer, p: Buffer, vb: Buffer, s: Int, nl: Int) -> Unit\n    var loff: Int = load_int(vm, 400)\n    var llen: Int = load_int(vm, 408)\n    var lcap: Int = load_int(vm, 416)\n    if loff <= 0 or lcap <= 0 then\n        return\n    end\n    var slen: Int = bm_s_len(vm, s)\n    var sb: Buffer = bm_s_buf(vm, p, vb, s)\n    var so: Int = bm_s_off(vm, s)\n    var i: Int = 0\n    while i < slen and llen < lcap do\n        buffer_set(vm, loff + llen, buffer_get(sb, so + i))\n        llen = llen + 1\n        i = i + 1\n    end\n    if nl != 0 and llen < lcap then\n        buffer_set(vm, loff + llen, to_byte(10))\n        llen = llen + 1\n    end\n    store_int(vm, 408, llen)\nend\n\n")
+end
+
+export func emit_baremetal_str_pool_init(ob: Buffer, pos_box: Buffer, sp_buf: Buffer, sp_aligned: Int) -> Unit
+    es(ob, pos_box, "func aot_init_str_pool_in(b: Buffer, base: Int) -> Unit\n")
+    var wo: Int = 0
+    while wo + 64 <= sp_aligned do
+        es(ob, pos_box, "p8(b, base + ")
+        ei(ob, pos_box, wo)
+        var pk8: Int = 0
+        while pk8 < 8 do
+            es(ob, pos_box, ", ")
+            ei(ob, pos_box, load_int(sp_buf, wo + pk8 * 8))
+            pk8 = pk8 + 1
+        end
+        es(ob, pos_box, ")\n")
+        wo = wo + 64
+    end
+    while wo < sp_aligned do
+        var wv: Int = load_int(sp_buf, wo)
+        if wv != 0 then
+            es(ob, pos_box, "store_int(b, base + ")
+            ei(ob, pos_box, wo)
+            es(ob, pos_box, ", ")
+            ei(ob, pos_box, wv)
+            es(ob, pos_box, ")\n")
+        end
+        wo = wo + 8
+    end
+    es(ob, pos_box, "end\n\n")
+end
+
+export func emit_baremetal_entrypoints(
+    ob: Buffer, pos_box: Buffer,
+    sp_aligned: Int, id_entry: Int, entry_fn: Bytes, entry_pcnt: Int, entry_rtag: Int
+) -> Unit
+    es(ob, pos_box, "# =============================================================================\n")
+    es(ob, pos_box, "# QI_BAREMETAL_AOT_ABI_V1 Exported Caller-Scratch Entrypoints (entry=")
+    es(ob, pos_box, entry_fn)
+    es(ob, pos_box, ", params=")
+    ei(ob, pos_box, entry_pcnt)
+    es(ob, pos_box, ")\n# =============================================================================\n")
+
+    es(ob, pos_box, "export func qi_bm_abi_version() -> Int\n    return 1\nend\n\n")
+
+    # scale == 0: compact kernel footprint (~196 KiB + sp_aligned); scale >= 1: full scale
+    es(ob, pos_box, "export func qi_bm_scratch_bytes(scale: Int) -> Int\n    var str_max: Int = 512\n    var dyn_cap: Int = 8192\n    var obj_max: Int = 512\n    var heap_cap: Int = 4096\n    var list_max: Int = 512\n    var dir_cap: Int = 1024\n    var chunk_max: Int = 64\n    if scale >= 1 then\n        str_max = 8192 * scale\n        dyn_cap = 65536 * scale\n        obj_max = 16384 * scale\n        heap_cap = 65536 * scale\n        list_max = 8192 * scale\n        dir_cap = 32768 * scale\n        chunk_max = 1024 * scale\n    end\n    var vm_bytes: Int = 512 + 2560 + 1024 + str_max * 24 + dyn_cap + obj_max * 32 + heap_cap * 16 + list_max * 24 + dir_cap * 8 + chunk_max * 1024 + 128 + chunk_max + 64\n    var aligned_vm: Int = ((vm_bytes + 63) / 64) * 64\n    return aligned_vm + 4096 + ")
+    ei(ob, pos_box, sp_aligned + 64)
+    es(ob, pos_box, "\nend\n\n")
+
+    es(ob, pos_box, "export func qi_bm_init(scratch: Buffer, scratch_cap: Int, scale: Int) -> Int\n    var need: Int = qi_bm_scratch_bytes(scale)\n    if scratch_cap < need or buffer_len(scratch) < need then\n        return -1\n    end\n    var str_max: Int = 512\n    var dyn_cap: Int = 8192\n    var obj_max: Int = 512\n    var heap_cap: Int = 4096\n    var list_max: Int = 512\n    var dir_cap: Int = 1024\n    var chunk_max: Int = 64\n    if scale >= 1 then\n        str_max = 8192 * scale\n        dyn_cap = 65536 * scale\n        obj_max = 16384 * scale\n        heap_cap = 65536 * scale\n        list_max = 8192 * scale\n        dir_cap = 32768 * scale\n        chunk_max = 1024 * scale\n    end\n    var str_meta_off: Int = 512 + 2560 + 1024\n    var dyn_data_off: Int = str_meta_off + str_max * 24\n    var obj_meta_off: Int = dyn_data_off + dyn_cap\n    var heap_vals_off: Int = obj_meta_off + obj_max * 32\n    var list_meta_off: Int = heap_vals_off + heap_cap * 16\n    var dir_buf_off: Int = list_meta_off + list_max * 24\n    var chunk_buf_off: Int = dir_buf_off + dir_cap * 8\n    var stdout_off: Int = chunk_buf_off + chunk_max * 1024\n    var scratch_off: Int = stdout_off + 64\n    var chunk_used_off: Int = scratch_off + 64\n    var vm_bytes: Int = chunk_used_off + chunk_max + 64\n    var aligned_vm: Int = ((vm_bytes + 63) / 64) * 64\n    var log_off: Int = aligned_vm\n    var sp_off: Int = aligned_vm + 4096\n    var zi: Int = 0\n    while zi < 512 do\n        store_int(scratch, zi, 0)\n        zi = zi + 8\n    end\n    store_int(scratch, 24, 16)\n    store_int(scratch, 72, str_max)\n    store_int(scratch, 88, dyn_cap)\n    store_int(scratch, 104, obj_max)\n    store_int(scratch, 120, heap_cap)\n    store_int(scratch, 136, list_max)\n    store_int(scratch, 152, chunk_max)\n    store_int(scratch, 168, dir_cap)\n    store_int(scratch, 184, 64)\n    store_int(scratch, 192, 512)\n    store_int(scratch, 200, 1024)\n    store_int(scratch, 208, 1536)\n    store_int(scratch, 216, 2048)\n    store_int(scratch, 224, 2560)\n    store_int(scratch, 232, str_meta_off)\n    store_int(scratch, 240, dyn_data_off)\n    store_int(scratch, 248, obj_meta_off)\n    store_int(scratch, 256, heap_vals_off)\n    store_int(scratch, 264, list_meta_off)\n    store_int(scratch, 272, dir_buf_off)\n    store_int(scratch, 280, chunk_buf_off)\n    store_int(scratch, 288, stdout_off)\n    store_int(scratch, 296, scratch_off)\n    store_int(scratch, 344, -1)\n    store_int(scratch, 376, chunk_used_off)\n    store_int(scratch, 384, -1)\n    store_int(scratch, 392, sp_off)\n    store_int(scratch, 400, log_off)\n    store_int(scratch, 408, 0)\n    store_int(scratch, 416, 4096)\n    store_int(scratch, 424, need)\n    var ci: Int = 0\n    while ci < chunk_max do\n        buffer_set(scratch, chunk_used_off + ci, to_byte(0))\n        ci = ci + 1\n    end\n    var zsp: Int = 0\n    while zsp < ")
+    ei(ob, pos_box, sp_aligned)
+    es(ob, pos_box, " do\n        store_int(scratch, sp_off + zsp, 0)\n        zsp = zsp + 8\n    end\n    aot_init_str_pool_in(scratch, sp_off)\n    return 0\nend\n\n")
+
+    es(ob, pos_box, "export func qi_bm_reset(scratch: Buffer) -> Unit\n    var prev_ch: Int = load_int(scratch, 144)\n    var cu_b: Int = load_int(scratch, 376)\n    var cmax: Int = load_int(scratch, 152)\n    if prev_ch > cmax then\n        prev_ch = cmax\n    end\n    var ci: Int = 0\n    while ci < prev_ch do\n        buffer_set(scratch, cu_b + ci, to_byte(0))\n        ci = ci + 1\n    end\n    store_int(scratch, 0, 0)\n    store_int(scratch, 64, 0)\n    store_int(scratch, 80, 0)\n    store_int(scratch, 96, 1)\n    store_int(scratch, 112, 64)\n    store_int(scratch, 128, 1)\n    store_int(scratch, 144, 0)\n    store_int(scratch, 160, 0)\n    store_int(scratch, 344, -1)\n    store_int(scratch, 408, 0)\n    store_int(scratch, load_int(scratch, 248) + 24, 0)\n    store_int(scratch, load_int(scratch, 264) + 0, 0)\nend\n\n")
+
+    es(ob, pos_box, "export func qi_bm_last_status(scratch: Buffer) -> Int\n    return load_int(scratch, 0)\nend\n\n")
+    es(ob, pos_box, "export func qi_bm_log_off(scratch: Buffer) -> Int\n    return load_int(scratch, 400)\nend\n\n")
+    es(ob, pos_box, "export func qi_bm_log_len(scratch: Buffer) -> Int\n    return load_int(scratch, 408)\nend\n\n")
+
+    es(ob, pos_box, "export func qi_bm_copy_list_u8(scratch: Buffer, lid: Int, out_buf: Buffer, out_off: Int, out_cap: Int) -> Int\n    var n: Int = ll(scratch, lid)\n    if n < 0 or n > out_cap or out_off + n > buffer_len(out_buf) then\n        return -1\n    end\n    var i: Int = 0\n    while i < n do\n        buffer_set(out_buf, out_off + i, to_byte(bit_and(lg(scratch, lid, i), 255)))\n        i = i + 1\n    end\n    return n\nend\n\n")
+
+    es(ob, pos_box, "export func qi_bm_invoke_i64(scratch: Buffer, a0: Int, a1: Int) -> Int\n    qi_bm_reset(scratch)\n")
+    if entry_pcnt == 0 then
+        if entry_rtag == 0 then
+            es(ob, pos_box, "    qf_")
+            ei(ob, pos_box, id_entry)
+            es(ob, pos_box, "(scratch, scratch, scratch)\n    return load_int(scratch, 0)\n")
+        else
+            es(ob, pos_box, "    return qf_")
+            ei(ob, pos_box, id_entry)
+            es(ob, pos_box, "(scratch, scratch, scratch)\n")
+        end
+    else
+        if entry_pcnt == 1 then
+            if entry_rtag == 0 then
+                es(ob, pos_box, "    qf_")
+                ei(ob, pos_box, id_entry)
+                es(ob, pos_box, "(scratch, scratch, scratch, a0)\n    return load_int(scratch, 0)\n")
+            else
+                es(ob, pos_box, "    return qf_")
+                ei(ob, pos_box, id_entry)
+                es(ob, pos_box, "(scratch, scratch, scratch, a0)\n")
+            end
+        else
+            if entry_rtag == 0 then
+                es(ob, pos_box, "    qf_")
+                ei(ob, pos_box, id_entry)
+                es(ob, pos_box, "(scratch, scratch, scratch, a0, a1)\n    return load_int(scratch, 0)\n")
+            else
+                es(ob, pos_box, "    return qf_")
+                ei(ob, pos_box, id_entry)
+                es(ob, pos_box, "(scratch, scratch, scratch, a0, a1)\n")
+            end
+        end
+    end
+    es(ob, pos_box, "end\n")
+end

@@ -291,3 +291,297 @@ pub fun diff_qios_v7_trees(old_nodes: List<QiosNode7>, new_nodes: List<QiosNode7
     }
     return patches
 }
+
+// =============================================================================
+// QIOS7BIN — Locked Fixed-Width i32/u32 Pure-Integer Binary Incremental Frame
+// Contract for lianyiOS Native Jin Rasterizer (x86-64 / ARM64 / GPU / Baremetal):
+//   • 0 floating-point values, 0 pointers, 100% little-endian 4-byte aligned!
+//   • Header (32 B = 8 × u32):
+//       [0..3]   magic           = 0x37534F51 ("QOS7" LE)
+//       [4..7]   version_flags   = 7 | (flags << 16)  [1=FULL, 2=DIFF, 4=TEXT]
+//       [8..11]  generation      (u32)
+//       [12..15] viewport_w      (u32 px)
+//       [16..19] viewport_h      (u32 px)
+//       [20..23] op_count        (u32)
+//       [24..27] text_pool_bytes (u32, 4B aligned)
+//       [28..31] fnv1a_32        (u32 checksum over bytes [32..end])
+//   • Ops Array at offset 32 (op_count × 32 B = 8 × i32/u32 each):
+//       [0..3]   op_and_kind = op_code | (node_kind << 8) | (op_flags << 16)
+//       [4..7]   node_id (u32)
+//       [8..31]  p0..p5 (6 × fixed i32/u32: box xywh / RGBA / radius / font_px / text span / cb_ids)
+//   • Contiguous UTF-8 Text Pool at offset 32 + op_count * 32 (zero-pointer offsets!)
+// =============================================================================
+
+pub const QIOS7_MAGIC: Int = 0x37534F51
+pub const QIOS7_VERSION: Int = 7
+pub const QIOS7_FLAG_FULL_SYNC: Int = 1
+pub const QIOS7_FLAG_INCREMENTAL: Int = 2
+pub const QIOS7_FLAG_HAS_TEXT: Int = 4
+
+pub const BIN_OP_SET_BOX: Int = 1
+pub const BIN_OP_SET_STYLE: Int = 2
+pub const BIN_OP_SET_TEXT_SPAN: Int = 3
+pub const BIN_OP_BIND_EVENT: Int = 4
+pub const BIN_OP_REMOVE: Int = 5
+pub const BIN_OP_CLIP_PUSH: Int = 6
+pub const BIN_OP_CLIP_POP: Int = 7
+
+pub struct QiosBinOp32 {
+    op_code: Int
+    node_kind: Int
+    op_flags: Int
+    node_id: Int
+    p0: Int
+    p1: Int
+    p2: Int
+    p3: Int
+    p4: Int
+    p5: Int
+}
+
+pub struct QiosBinFrameBuilder {
+    generation: Int
+    viewport_w: Int
+    viewport_h: Int
+    flags: Int
+    ops: List<QiosBinOp32>
+    text_pool: List<Int>
+}
+
+pub fun bin_frame_new(generation: Int, viewport_w: Int, viewport_h: Int, flags: Int) -> QiosBinFrameBuilder {
+    return QiosBinFrameBuilder(
+        generation: generation,
+        viewport_w: viewport_w,
+        viewport_h: viewport_h,
+        flags: flags,
+        ops: [],
+        text_pool: []
+    )
+}
+
+fun push_u32_le(dst_in: List<Int>, v: Int) -> List<Int> {
+    let d = list_append(dst_in, v & 255)
+    d = list_append(d, (v >> 8) & 255)
+    d = list_append(d, (v >> 16) & 255)
+    d = list_append(d, (v >> 24) & 255)
+    return d
+}
+
+fun read_u32_le(buf: List<Int>, off: Int) -> Int {
+    return (buf[off] & 255) |
+        ((buf[off + 1] & 255) << 8) |
+        ((buf[off + 2] & 255) << 16) |
+        ((buf[off + 3] & 255) << 24)
+}
+
+fun read_i32_le(buf: List<Int>, off: Int) -> Int {
+    let u = read_u32_le(buf, off)
+    if (u & 0x80000000) != 0 {
+        return u - 0x100000000
+    }
+    return u
+}
+
+fun append_utf8_bytes(dst_in: List<Int>, s: String) -> List<Int> {
+    let d = dst_in
+    let n = string_length(s)
+    let i = 0
+    while i < n {
+        let cp = string_char_at(s, i)
+        if cp < 128 {
+            d = list_append(d, cp)
+        } else if cp < 2048 {
+            d = list_append(d, 192 | (cp >> 6))
+            d = list_append(d, 128 | (cp & 63))
+        } else if cp < 65536 {
+            d = list_append(d, 224 | (cp >> 12))
+            d = list_append(d, 128 | ((cp >> 6) & 63))
+            d = list_append(d, 128 | (cp & 63))
+        } else {
+            d = list_append(d, 240 | (cp >> 18))
+            d = list_append(d, 128 | ((cp >> 12) & 63))
+            d = list_append(d, 128 | ((cp >> 6) & 63))
+            d = list_append(d, 128 | (cp & 63))
+        }
+        i = i + 1
+    }
+    return d
+}
+
+pub fun bin_emit_box(b: QiosBinFrameBuilder, node_id: Int, kind: Int, x: Int, y: Int, w: Int, h: Int, z_layer: Int, parent_id: Int) -> QiosBinFrameBuilder {
+    let op = QiosBinOp32(
+        op_code: BIN_OP_SET_BOX, node_kind: kind, op_flags: 0, node_id: node_id,
+        p0: x, p1: y, p2: w, p3: h, p4: z_layer, p5: parent_id
+    )
+    return QiosBinFrameBuilder(
+        generation: b.generation, viewport_w: b.viewport_w, viewport_h: b.viewport_h,
+        flags: b.flags, ops: list_append(b.ops, op), text_pool: b.text_pool
+    )
+}
+
+pub fun bin_emit_style(b: QiosBinFrameBuilder, node_id: Int, kind: Int, st: StyleToken64, border_px: Int) -> QiosBinFrameBuilder {
+    let rad_brd = (st.radius_px & 65535) | ((border_px & 65535) << 16)
+    let pad_xy = (st.pad_x & 65535) | ((st.pad_y & 65535) << 16)
+    let op = QiosBinOp32(
+        op_code: BIN_OP_SET_STYLE, node_kind: kind, op_flags: 0, node_id: node_id,
+        p0: st.bg_rgba, p1: st.fg_rgba, p2: st.border_rgba, p3: rad_brd, p4: pad_xy, p5: st.font_px_weight
+    )
+    return QiosBinFrameBuilder(
+        generation: b.generation, viewport_w: b.viewport_w, viewport_h: b.viewport_h,
+        flags: b.flags, ops: list_append(b.ops, op), text_pool: b.text_pool
+    )
+}
+
+pub fun bin_emit_text(b: QiosBinFrameBuilder, node_id: Int, kind: Int, text: String, align_wrap: Int, line_h: Int, fg_rgba: Int, font_px_weight: Int) -> QiosBinFrameBuilder {
+    let off = list_length(b.text_pool)
+    let next_pool = append_utf8_bytes(b.text_pool, text)
+    let blen = list_length(next_pool) - off
+    let op = QiosBinOp32(
+        op_code: BIN_OP_SET_TEXT_SPAN, node_kind: kind, op_flags: 0, node_id: node_id,
+        p0: off, p1: blen, p2: align_wrap, p3: line_h, p4: fg_rgba, p5: font_px_weight
+    )
+    return QiosBinFrameBuilder(
+        generation: b.generation, viewport_w: b.viewport_w, viewport_h: b.viewport_h,
+        flags: b.flags | QIOS7_FLAG_HAS_TEXT, ops: list_append(b.ops, op), text_pool: next_pool
+    )
+}
+
+pub fun bin_emit_event_bind(b: QiosBinFrameBuilder, node_id: Int, kind: Int, on_click: Int, on_input: Int, on_scroll: Int, on_key: Int, draft_owner: Int) -> QiosBinFrameBuilder {
+    let op = QiosBinOp32(
+        op_code: BIN_OP_BIND_EVENT, node_kind: kind, op_flags: 0, node_id: node_id,
+        p0: on_click, p1: on_input, p2: on_scroll, p3: on_key, p4: 1, p5: draft_owner
+    )
+    return QiosBinFrameBuilder(
+        generation: b.generation, viewport_w: b.viewport_w, viewport_h: b.viewport_h,
+        flags: b.flags, ops: list_append(b.ops, op), text_pool: b.text_pool
+    )
+}
+
+pub fun bin_emit_remove(b: QiosBinFrameBuilder, node_id: Int) -> QiosBinFrameBuilder {
+    let op = QiosBinOp32(
+        op_code: BIN_OP_REMOVE, node_kind: 0, op_flags: 0, node_id: node_id,
+        p0: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0
+    )
+    return QiosBinFrameBuilder(
+        generation: b.generation, viewport_w: b.viewport_w, viewport_h: b.viewport_h,
+        flags: b.flags, ops: list_append(b.ops, op), text_pool: b.text_pool
+    )
+}
+
+pub fun fnv1a_32_slice(data: List<Int>, start_off: Int) -> Int {
+    let h = 2166136261
+    let n = list_length(data)
+    let i = start_off
+    while i < n {
+        h = (h ^ (data[i] & 255)) & 0xFFFFFFFF
+        h = (h * 16777619) & 0xFFFFFFFF
+        i = i + 1
+    }
+    return h
+}
+
+// Finalize into flat, 4B-aligned, zero-pointer, zero-float `QIOS7BIN` byte sequence!
+pub fun bin_frame_encode(b: QiosBinFrameBuilder) -> List<Int> {
+    let op_cnt = list_length(b.ops)
+    let raw_tlen = list_length(b.text_pool)
+    let pad_tlen = ((raw_tlen + 3) / 4) * 4
+
+    // Build payload first ([ops...] + [padded text_pool...]) to compute exact FNV-1a u32 checksum
+    let payload: List<Int> = []
+    let i = 0
+    while i < op_cnt {
+        let op = b.ops[i]
+        let head = (op.op_code & 255) | ((op.node_kind & 255) << 8) | ((op.op_flags & 65535) << 16)
+        payload = push_u32_le(payload, head)
+        payload = push_u32_le(payload, op.node_id)
+        payload = push_u32_le(payload, op.p0)
+        payload = push_u32_le(payload, op.p1)
+        payload = push_u32_le(payload, op.p2)
+        payload = push_u32_le(payload, op.p3)
+        payload = push_u32_le(payload, op.p4)
+        payload = push_u32_le(payload, op.p5)
+        i = i + 1
+    }
+    let ti = 0
+    while ti < raw_tlen {
+        payload = list_append(payload, b.text_pool[ti] & 255)
+        ti = ti + 1
+    }
+    while ti < pad_tlen {
+        payload = list_append(payload, 0)
+        ti = ti + 1
+    }
+
+    let csum = fnv1a_32_slice(payload, 0)
+    let out: List<Int> = []
+    out = push_u32_le(out, QIOS7_MAGIC)
+    out = push_u32_le(out, QIOS7_VERSION | ((b.flags & 65535) << 16))
+    out = push_u32_le(out, b.generation)
+    out = push_u32_le(out, b.viewport_w)
+    out = push_u32_le(out, b.viewport_h)
+    out = push_u32_le(out, op_cnt)
+    out = push_u32_le(out, pad_tlen)
+    out = push_u32_le(out, csum)
+
+    let plen = list_length(payload)
+    let pi = 0
+    while pi < plen {
+        out = list_append(out, payload[pi])
+        pi = pi + 1
+    }
+    return out
+}
+
+// Verify integrity & exact 4B-aligned geometry of a `QIOS7BIN` frame (matches Jin rasterizer verifier!)
+pub fun bin_frame_verify(frame: List<Int>) -> Bool {
+    let n = list_length(frame)
+    if n < 32 { return false }
+    if read_u32_le(frame, 0) != QIOS7_MAGIC { return false }
+    let vf = read_u32_le(frame, 4)
+    if (vf & 65535) != QIOS7_VERSION { return false }
+    let op_cnt = read_u32_le(frame, 20)
+    let tlen = read_u32_le(frame, 24)
+    if 32 + op_cnt * 32 + tlen != n { return false }
+    let expect_cs = read_u32_le(frame, 28)
+    let actual_cs = fnv1a_32_slice(frame, 32)
+    return expect_cs == actual_cs
+}
+
+// Convenience: compile incremental `List<QiosPatch7>` + resolved `List<LayoutBox>` straight into `QIOS7BIN`!
+pub fun encode_diff_to_qios7_bin(
+    generation: Int, vw: Int, vh: Int,
+    boxes: List<LayoutBox>,
+    patches: List<QiosPatch7>,
+    default_style: StyleToken64
+) -> List<Int> {
+    let b = bin_frame_new(generation, vw, vh, QIOS7_FLAG_INCREMENTAL)
+    let nb = list_length(boxes)
+    let bi = 0
+    while bi < nb {
+        let bx = boxes[bi]
+        b = bin_emit_box(b, bx.node_id, 1, bx.x, bx.y, bx.w, bx.h, default_style.z_layer, 0)
+        bi = bi + 1
+    }
+    let np = list_length(patches)
+    let pi = 0
+    while pi < np {
+        let pt = patches[pi]
+        if pt.op == OP_CREATE {
+            b = bin_emit_style(b, pt.node_id, pt.arg0, default_style, 1)
+            if pt.text != "" {
+                b = bin_emit_text(b, pt.node_id, pt.arg0, pt.text, 0, 22, default_style.fg_rgba, default_style.font_px_weight)
+            }
+        } else if pt.op == OP_UPDATE_TEXT {
+            b = bin_emit_text(b, pt.node_id, 6, pt.text, 0, 22, default_style.fg_rgba, default_style.font_px_weight)
+        } else if pt.op == OP_UPDATE_STYLE {
+            b = bin_emit_style(b, pt.node_id, 1, default_style, 1)
+        } else if pt.op == OP_BIND_EVENT {
+            b = bin_emit_event_bind(b, pt.node_id, 1, pt.arg0, pt.arg1, 0, 0, 0)
+        } else if pt.op == OP_REMOVE {
+            b = bin_emit_remove(b, pt.node_id)
+        }
+        pi = pi + 1
+    }
+    return bin_frame_encode(b)
+}
+
