@@ -1,0 +1,164 @@
+import qi_ext.zh_tn as tn
+
+fun check_case(idx: Int, inp: String, expect_ok: Bool, expect_out: String) {
+    let r = tn.normalize_zh_tts(inp)
+    if r.ok != expect_ok {
+        println("FAIL_OK #" + int_to_string(idx) + " inp=" + inp + " got_status=" + int_to_string(r.status))
+    }
+    assert(r.ok == expect_ok)
+    if expect_ok {
+        if r.text != expect_out {
+            println("FAIL_TXT #" + int_to_string(idx) + " got=[" + r.text + "] exp=[" + expect_out + "]")
+        }
+        assert(r.text == expect_out)
+    }
+}
+
+fun check_py(idx: Int, inp: String, expect_out: String) {
+    let r = tn.normalize_zh_tts_with_py(inp)
+    assert(r.ok)
+    if r.text != expect_out {
+        println("FAIL_PY #" + int_to_string(idx) + " got=[" + r.text + "] exp=[" + expect_out + "]")
+    }
+    assert(r.text == expect_out)
+}
+
+pub fun run_all_100() -> Int {
+    // ===== 1..10: 年份与日期（绝不把 2026年 念成 两千零二十六年！） =====
+    check_case(1, "2026年发布了新版本", true, "二零二六年发布了新版本")
+    check_case(2, "1999年的冬天很冷", true, "一九九九年的冬天很冷")
+    check_case(3, "2008年北京奥运会", true, "二零零八年北京奥运会")
+    check_case(4, "2000年千禧之夜", true, "二零零零年千禧之夜")
+    check_case(5, "今天是2026-05-01", true, "今天是二零二六年五月一日")
+    check_case(6, "发布日期2026/12/16", true, "发布日期二零二六年十二月十六日")
+    check_case(7, "从2020年到2026年", true, "从二零二零年到二零二六年")
+    check_case(8, "全角２０２６年更新", true, "全角二零二六年更新")
+    check_case(9, "1949-10-01成立", true, "一九四九年十月一日成立")
+    check_case(10, "预计2035年实现目标", true, "预计二零三五年实现目标")
+
+    // ===== 11..20: 时间、百分比、分数、货币、温度、电话 =====
+    check_case(11, "现在是14:30", true, "现在是十四点三十分")
+    check_case(12, "闹钟定在08:05", true, "闹钟定在八点零五分")
+    check_case(13, "会议09:00开始", true, "会议九点整开始")
+    check_case(14, "凌晨00:15:08记录", true, "凌晨零点十五分零八秒记录")
+    check_case(15, "准确率高达98.6%", true, "准确率高达百分之九十八点六")
+    check_case(16, "同比下降-5%", true, "同比下降负百分之五")
+    check_case(17, "占总量的1/3", true, "占总量的三分之一")
+    check_case(18, "售价￥128.5", true, "售价一百二十八点五元")
+    check_case(19, "室外零下降温到-12.5°C", true, "室外零下降温到零下十二点五摄氏度")
+    check_case(20, "客服电话010-88886666", true, "客服电话零一零八八八八六六六六")
+
+    // ===== 21..35: 硬件型号与英文缩写（绝不把 RTX 5070 Ti 念成 R克斯五千零七十Ti！） =====
+    check_case(21, "搭载RTX 5070 Ti显卡", true, "搭载R T X 五零七零 T i显卡")
+    check_case(22, "升级RTX 4090工作站", true, "升级R T X 四零九零工作站")
+    check_case(23, "接入GPT-4o模型", true, "接入G P T 四 o模型")
+    check_case(24, "使用H100集群训练", true, "使用H 一零零集群训练")
+    check_case(25, "部署B200推理节点", true, "部署B 二零零推理节点")
+    check_case(26, "基于CUDA 12.8内核", true, "基于C U D A 十二点八内核")
+    check_case(27, "新款iPhone 16 Pro上市", true, "新款iPhone 十六 Pro上市")
+    check_case(28, "支持DDR5内存", true, "支持D D R 五内存")
+    check_case(29, "开启AVX512加速", true, "开启A V X 五一二加速")
+    check_case(30, "接口为USB4标准", true, "接口为U S B 四标准")
+    check_case(31, "运行Qwen3大模型", true, "运行Qwen 三大模型")
+    check_case(32, "释放CPU和GPU算力", true, "释放C P U和G P U算力")
+    check_case(33, "零延迟LLM与TTS管线", true, "零延迟L L M与T T S管线")
+    check_case(34, "调用API完成SDK初始化", true, "调用A P I完成S D K初始化")
+    check_case(35, "版本V47原生编译", true, "版本V 四十七原生编译")
+
+    // ===== 36..55: 完整科技与物理单位（3.5GB 绝不漏 B 念成 三点五级！） =====
+    check_case(36, "显存占用3.5GB", true, "显存占用三点五吉字节")
+    check_case(37, "模型体积500MB", true, "模型体积五百兆字节")
+    check_case(38, "硬盘容量2TB", true, "硬盘容量二太字节")
+    check_case(39, "缓存块大小64KB", true, "缓存块大小六十四千字节")
+    check_case(40, "采样率48kHz立体声", true, "采样率四十八千赫兹立体声")
+    check_case(41, "主频高达2.4GHz", true, "主频高达二点四吉赫兹")
+    check_case(42, "音频噪声120dB", true, "音频噪声一百二十分贝")
+    check_case(43, "单帧耗时16.6ms", true, "单帧耗时十六点六毫秒")
+    check_case(44, "策略判定仅需99ns", true, "策略判定仅需九十九纳秒")
+    check_case(45, "车速80km/h急刹", true, "车速八十千米每小时急刹")
+    check_case(46, "重力加速度9.8m/s", true, "重力加速度九点八米每秒")
+    check_case(47, "画面稳定120FPS", true, "画面稳定一百二十帧每秒")
+    check_case(48, "电池容量5000mAh", true, "电池容量五千毫安时")
+    check_case(49, "快充功率100W", true, "快充功率一百瓦")
+    check_case(50, "供电电压12V直流", true, "供电电压十二伏直流")
+    check_case(51, "设备重量1.5kg", true, "设备重量一点五千克")
+    check_case(52, "饮用水500ml", true, "饮用水五百毫升")
+    check_case(53, "体温正常36.8℃", true, "体温正常三十六点八摄氏度")
+    check_case(54, "带宽达到10Gbps", true, "带宽达到十吉比特每秒")
+    check_case(55, "算力峰值400TOPS", true, "算力峰值四百万亿次每秒")
+
+    // ===== 56..70: 中文儿化音合音表 7/7 全修通 + 严保非儿化 er2 词！ =====
+    check_case(56, "过一会儿再出发", true, "过一会[er]再出发")
+    check_case(57, "周末去哪儿玩儿", true, "周末去哪[er]玩[er]")
+    check_case(58, "那个小孩儿很聪明", true, "那个小孩[er]很聪明")
+    check_case(59, "公园在东边儿", true, "公园在东边[er]")
+    check_case(60, "稍微等一点儿时间", true, "稍微等一点[er]时间")
+    check_case(61, "咱们在这儿聊天儿", true, "咱们在这[er]聊天[er]")
+    check_case(62, "一块儿画画儿吧", true, "一块[er]画画[er]吧")
+    check_case(63, "有空儿来帮忙儿", true, "有空[er]来帮忙[er]")
+    check_case(64, "这件事儿没门儿", true, "这件事[er]没门[er]")
+    check_case(65, "院子里的花儿与鸟儿", true, "院子里的花[er]与鸟[er]")
+    check_case(66, "胡同儿里吃串儿", true, "胡同[er]里吃串[er]")
+    // 严格保护非儿化 er2 词（绝不能误变成 [er]！）
+    check_case(67, "儿童医院儿科门诊", true, "儿童医院儿科门诊")
+    check_case(68, "我的儿子和女儿", true, "我的儿子和女儿")
+    check_case(69, "给婴儿唱首儿歌", true, "给婴儿唱首儿歌")
+    check_case(70, "少儿与幼儿育儿指南", true, "少儿与幼儿育儿指南")
+
+    // ===== 71..85: 高频多音字语境消歧（15 对经典 TTS 陷阱） =====
+    check_py(71, "我在银行行走", "我在银[yin2]行[hang2]行[xing2]走")
+    check_py(72, "听音乐很快乐", "听音[yin1]乐[yue4]很快[kuai4]乐[le4]")
+    check_py(73, "重复测量重量", "重[chong2]复测量重[zhong4]量")
+    check_py(74, "长大后量长度", "长[zhang3]大后量长[chang2]度")
+    check_py(75, "会计正在开会", "会[kuai4]计正在开会[hui4]")
+    check_py(76, "朝阳照着朝向", "朝[zhao1]阳照着朝[chao2]向")
+    check_py(77, "处理到处垃圾", "处[chu3]理到处[chu4]垃圾")
+    check_py(78, "调度空调调整", "调[diao4]度空调[tiao2]调[tiao2]整")
+    check_py(79, "东西便宜方便", "东西便[pian2]宜方便[bian4]")
+    check_py(80, "出差看到参差", "出差[chai1]看到参差[ci1]")
+    check_py(81, "下载历史记载", "下载[zai4]历史记载[zai3]")
+    check_py(82, "背着背包背诵", "背着背[bei1]包背[bei4]诵")
+    check_py(83, "学校校对试卷", "学校[xiao4]校[jiao4]对试卷")
+    check_py(84, "着力看着着迷", "着[zhuo2]力看着[zhe5]着[zhao2]迷")
+    check_py(85, "清晨露水露面", "清晨露[lu4]水露[lou4]面")
+
+    // ===== 86..95: 入口硬安全拦截（纯标点、控制字符、BiDi 木马、零宽隐身、全角混淆、标点洪泛） =====
+    check_case(86, "！？……", false, "")
+    check_case(87, "", false, "")
+    check_case(88, "   　\t\n  ", false, "")
+    check_case(89, "，，。？！；：——", false, "")
+    check_case(90, "...---///", false, "")
+    check_case(91, "你好" + string_from_char(7) + "世界", false, "")
+    check_case(92, "正常" + string_from_char(0x202E) + "反转攻击", false, "")
+    check_case(93, "2026" + string_from_char(0x200B) + "年测试", true, "二零二六年测试")
+    check_case(94, "占用３．５ＧＢ显存", true, "占用三点五吉字节显存")
+    check_case(95, "哇!!!!!!!!!!!!!!!!!!!!", false, "")
+
+    // ===== 96..100: 综合地狱长句（年份+型号+单位+时间+百分比+儿化音+全角/零宽混合！） =====
+    check_case(96, "2026年RTX 5070 Ti显存占用3.5GB仅需16.6ms", true, "二零二六年R T X 五零七零 T i显存占用三点五吉字节仅需十六点六毫秒")
+    check_case(97, "过一会儿去东边儿买￥99.5的500ml饮料", true, "过一会[er]去东边[er]买九十九点五元的五百毫升饮料")
+    check_case(98, "2026-12-16 14:30气温-12.5°C降雪概率98.6%", true, "二零二六年十二月十六日 十四点三十分气温零下十二点五摄氏度降雪概率百分之九十八点六")
+    check_case(99, "小孩儿和儿童在08:05听48kHz儿歌", true, "小孩[er]和儿童在八点零五分听四十八千赫兹儿歌")
+    check_case(100, "特工007用$99买了1/4份2.4GHz设备", true, "特工零零七用九十九美元买了四分之一份二点四吉赫兹设备")
+
+    return 100
+}
+
+pub fun main() {
+    let n = run_all_100()
+    assert(n == 100)
+    // Verify input gate policy directly
+    let g_punct = tn.裁决规范化入口(tn.ZhTnGateFrame64(
+        total_chars: 4, cjk_chars: 0, ascii_alnum_chars: 0, punct_ws_chars: 4,
+        ctrl_bad_chars: 0, zw_chars: 0, max_punct_run: 4, flags: 1
+    ))
+    assert(g_punct.allow == 0 && g_punct.status_code == tn.TN_ERR_EMPTY_OR_PUNCT_ONLY)
+
+    let g_ctrl = tn.裁决规范化入口(tn.ZhTnGateFrame64(
+        total_chars: 10, cjk_chars: 9, ascii_alnum_chars: 0, punct_ws_chars: 0,
+        ctrl_bad_chars: 1, zw_chars: 0, max_punct_run: 0, flags: 1
+    ))
+    assert(g_ctrl.allow == 0 && g_ctrl.status_code == tn.TN_ERR_MALICIOUS_CONTROL)
+
+    println("ZH_TN_100_HELL_SENTENCES_OK")
+}

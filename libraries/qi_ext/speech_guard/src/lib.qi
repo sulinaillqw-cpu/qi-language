@@ -1,0 +1,219 @@
+module qi_ext.speech_guard
+
+import qi_std.wave_tool as wt
+
+// =============================================================================
+// qi_ext.speech_guard — Qi v3.1 无声大模型（LLM-TTS）语音自回归采样确定性护栏
+//
+// 严格对齐 `qi_std.wave_tool` 与金语言 Bare PTX 8.7 `jin_v33_apply_logit_mask_f32`：
+//   1) 防提前吞尾（Min-Duration EOS Lock）：步数 < 目标字数下界时强制掩蔽 EOS 为 -inf
+//   2) 防卡带鬼畜（Repeat-Window Mask）：滑动窗口检测连发与周期循环（A-A-A-A / A-B-A-B-A-B），
+//      实时屏蔽复读 Token 并下发分级熵/重复惩罚系数（entropy_penalty_bps）
+//   3) 防尾部幻觉拖尾（Max-Duration / Silence Force EOS）：超上限或尾段连续静音时强制锁定 EOS
+//   4) 公开策略表 `语音采样护栏裁决` 可自动升维至 8 路无分支 AVX-512F DLUT1 + Ed25519 .jinpcc（~1-2 ns/步！）
+// =============================================================================
+
+pub const SG_ABORT_HARD: Int = 0
+pub const SG_ALLOW_NORMAL: Int = 1
+pub const SG_MASK_EOS_NEG_INF: Int = 2
+pub const SG_MASK_REPEAT_PENALIZE: Int = 3
+pub const SG_MASK_BOTH_EOS_AND_REPEAT: Int = 4
+pub const SG_FORCE_EOS_ONLY: Int = 5
+
+pub const EOS_MASKED_NEG_INF: Int = 0
+pub const EOS_ALLOWED: Int = 1
+pub const EOS_FORCED_EXCLUSIVE: Int = 2
+
+// 64B 零填充 C99 POD：与 `GrammarMaskStepPod48` 同脉的语音采样步进帧
+@布局(c, 大小 = 64)
+公开 结构体 语音采样步帧64 {
+    当前帧数: 整数              // 已生成语音 Token 帧数 (0..N)
+    最小帧下界: 整数            // 根据目标汉字数算出的最短安全帧数（防吞尾）
+    最大帧上限: 整数            // 最长允许帧数硬上限（防无限拖尾）
+    连续重复长: 整数            // 尾部连续相同语音 Token 长度 (A A A A)
+    窗口循环次: 整数            // 滑动窗口周期 2..4 复读命中次数 (A B A B A B)
+    尾部静音帧: 整数            // 尾部连续静音/低能量帧数
+    结束概率万分比: 整数        // 模型原始 EOS 概率 (0..10000 bps)
+    状态标志: 整数              // bit0=已取消, bit1=NaN/Inf脏Logits, bit2=空文本, bit3=极速低延迟档
+}
+
+// 32B 零填充 C99 POD：直驱金侧 Bare PTX 8.7 `jin_v33_apply_logit_mask_f32`
+@布局(c, 大小 = 32)
+公开 结构体 语音采样裁决32 {
+    掩码动作: 整数              // 0=硬熔断 1=正常放行 2=屏蔽EOS防吞尾 3=屏蔽复读+惩罚 4=同时屏蔽EOS与复读 5=强制锁定EOS
+    熵惩罚万分比: 整数          // 重复惩罚/温度抬升系数 (0 / 1500 / 3000 / 5000 bps)
+    原因码: 整数                // 8000..8099 可审计原因码
+    结束允许位: 整数            // 0=EOS掩为-inf, 1=允许EOS, 2=仅放行EOS
+}
+
+// 静态穷尽纯中文公开策略表 -> 自动升维无分支 AVX-512F DLUT1 + Ed25519 .jinpcc（~1-2 ns/步！）
+公开 策略表 语音采样护栏裁决(帧: 语音采样步帧64) -> 语音采样裁决32 {
+    // 0. 绝对安全红线：取消信号 / NaN Logits / 空文本 / 无效上限 -> 立即硬熔断
+    当 (帧.状态标志 & 1) != 0 => 语音采样裁决32(掩码动作: 0, 熵惩罚万分比: 0, 原因码: 8001, 结束允许位: 0)
+    当 (帧.状态标志 & 2) != 0 => 语音采样裁决32(掩码动作: 0, 熵惩罚万分比: 0, 原因码: 8002, 结束允许位: 0)
+    当 (帧.状态标志 & 4) != 0 => 语音采样裁决32(掩码动作: 0, 熵惩罚万分比: 0, 原因码: 8003, 结束允许位: 0)
+    当 帧.最大帧上限 <= 0 => 语音采样裁决32(掩码动作: 0, 熵惩罚万分比: 0, 原因码: 8004, 结束允许位: 0)
+
+    // 1. 防尾部幻觉拖尾（Max-Duration & Trailing-Silence Force EOS）
+    //    (a) 已触及或超过最大帧硬上限 -> 强制仅放行 EOS！
+    当 帧.当前帧数 >= 帧.最大帧上限 => 语音采样裁决32(掩码动作: 5, 熵惩罚万分比: 0, 原因码: 8050, 结束允许位: 2)
+    //    (b) 已达到最短时长，且尾部持续静音 >= 12 帧 -> 防止拖尾幻觉呼吸/杂音，强制 EOS！
+    当 帧.当前帧数 >= 帧.最小帧下界, 帧.尾部静音帧 >= 12 => 语音采样裁决32(掩码动作: 5, 熵惩罚万分比: 0, 原因码: 8051, 结束允许位: 2)
+    //    (c) 已达到最短时长，尾部静音 >= 8 帧且模型已给出较强 EOS 倾向 (>= 40%) -> 提前干净收尾！
+    当 帧.当前帧数 >= 帧.最小帧下界, 帧.尾部静音帧 >= 8, 帧.结束概率万分比 >= 4000 => 语音采样裁决32(掩码动作: 5, 熵惩罚万分比: 0, 原因码: 8052, 结束允许位: 2)
+    //    (d) 极严重不可恢复卡带（连续重复 >= 12 或窗口循环 >= 8）且已过最短时长 -> 强制 EOS 止损！
+    当 帧.当前帧数 >= 帧.最小帧下界, 帧.连续重复长 >= 12 => 语音采样裁决32(掩码动作: 5, 熵惩罚万分比: 5000, 原因码: 8053, 结束允许位: 2)
+    当 帧.当前帧数 >= 帧.最小帧下界, 帧.窗口循环次 >= 8 => 语音采样裁决32(掩码动作: 5, 熵惩罚万分比: 5000, 原因码: 8054, 结束允许位: 2)
+
+    // 2. 复合冲突：尚未到最短字数时长（防吞尾）且同时发生卡带复读 -> 双重掩蔽（EOS 与复读 Token 同掩 -inf！）
+    当 帧.当前帧数 < 帧.最小帧下界, 帧.连续重复长 >= 4 => 语音采样裁决32(掩码动作: 4, 熵惩罚万分比: 3000, 原因码: 8040, 结束允许位: 0)
+    当 帧.当前帧数 < 帧.最小帧下界, 帧.窗口循环次 >= 3 => 语音采样裁决32(掩码动作: 4, 熵惩罚万分比: 3000, 原因码: 8041, 结束允许位: 0)
+
+    // 3. 防提前吞尾（Min-Duration EOS Lock）：未达目标汉字最短帧数，硬锁 EOS 为 -inf！
+    当 帧.当前帧数 < 帧.最小帧下界 => 语音采样裁决32(掩码动作: 2, 熵惩罚万分比: 0, 原因码: 8020, 结束允许位: 0)
+
+    // 4. 防卡带鬼畜（Repeat-Window Mask）：已过最短时长但触发连发或周期循环复读 -> 屏蔽复读 Token + 分级熵惩罚！
+    当 帧.连续重复长 >= 6 => 语音采样裁决32(掩码动作: 3, 熵惩罚万分比: 4000, 原因码: 8030, 结束允许位: 1)
+    当 帧.连续重复长 >= 4 => 语音采样裁决32(掩码动作: 3, 熵惩罚万分比: 2000, 原因码: 8031, 结束允许位: 1)
+    当 帧.窗口循环次 >= 4 => 语音采样裁决32(掩码动作: 3, 熵惩罚万分比: 3500, 原因码: 8032, 结束允许位: 1)
+    当 帧.窗口循环次 >= 3 => 语音采样裁决32(掩码动作: 3, 熵惩罚万分比: 1500, 原因码: 8033, 结束允许位: 1)
+
+    // 5. 健康区间：正常放行采样（含模型自主 EOS）
+    默认 => 语音采样裁决32(掩码动作: 1, 熵惩罚万分比: 0, 原因码: 8000, 结束允许位: 1)
+}
+
+// 英文标准别名（与 `qi_std.wave_tool.step_grammar_mask` 风格一致）
+pub fun step_speech_guard(f: 语音采样步帧64) -> 语音采样裁决32 {
+    return 语音采样护栏裁决(f)
+}
+
+// =============================================================================
+// 确定性辅助原语：目标汉字数帧边界计算 + 滑动窗口复读/鬼畜检测 + PTX 8.7 u32 位图生成
+// =============================================================================
+
+pub struct SpeechFrameBounds {
+    min_frames: Int
+    max_frames: Int
+}
+
+// 根据规范化后目标字数、codec 帧率（如 CosyVoice 25Hz/50Hz）与语速百分比（100=常速）算精确上下界
+pub fun compute_speech_frame_bounds(target_chars: Int, fps: Int, speed_pct: Int) -> SpeechFrameBounds {
+    let chars = if target_chars < 1 { 1 } else { target_chars }
+    let eff_fps = if fps < 10 { 25 } else { fps }
+    let eff_spd = if speed_pct < 50 { 50 } else if speed_pct > 200 { 200 } else { speed_pct }
+    // 中文常速约 4.0 字/秒 (250 ms/字)：下界取 140 ms/字防吞尾，上界取 520 ms/字 + 1.2s 缓冲防拖尾
+    let min_f = (chars * eff_fps * 14) / eff_spd
+    if min_f < 4 { min_f = 4 }
+    let max_f = (chars * eff_fps * 52) / eff_spd + eff_fps + 5
+    if max_f <= min_f + 8 { max_f = min_f + 8 }
+    return SpeechFrameBounds(min_frames: min_f, max_frames: max_f)
+}
+
+pub struct RepeatWindowStats {
+    run_len: Int           // 尾部连续相同 token 长度
+    cycle_hits: Int        // 周期 2..4 鬼畜循环命中次数
+    offending_token: Int   // 需在 PTX 掩码中立即置 -inf 的复读 token ID（-1 表示无）
+}
+
+// 确定性 O(W) 滑动窗口检测：同时抓「单音卡死 A-A-A-A」和「多音鬼畜循环 A-B-A-B-A-B / A-B-C-A-B-C」！
+pub fun analyze_repeat_window(tokens: List<Int>, win_size: Int) -> RepeatWindowStats {
+    let n = list_length(tokens)
+    if n == 0 {
+        return RepeatWindowStats(run_len: 0, cycle_hits: 0, offending_token: -1)
+    }
+    let last_tok = tokens[n - 1]
+    // 1. 尾部连发长度
+    let run = 1
+    let k = n - 2
+    let min_idx = if n > win_size { n - win_size } else { 0 }
+    while k >= min_idx && tokens[k] == last_tok {
+        run = run + 1
+        k = k - 1
+    }
+    // 2. 周期 p = 2, 3, 4 的尾部连续周期复读检测
+    let best_cycles = 0
+    let offender = if run >= 4 { last_tok } else { -1 }
+    let p = 2
+    while p <= 4 {
+        if n >= p * 2 {
+            let cyc = 1
+            let base = n - p
+            while base - p >= min_idx {
+                let eq = true
+                let j = 0
+                while j < p {
+                    if tokens[base + j] != tokens[base - p + j] {
+                        eq = false
+                        break
+                    }
+                    j = j + 1
+                }
+                if eq {
+                    cyc = cyc + 1
+                    base = base - p
+                } else {
+                    break
+                }
+            }
+            if cyc > best_cycles {
+                best_cycles = cyc
+                if cyc >= 3 {
+                    // 下一步原本会复读周期起点 tokens[n - p]！精准封杀它！
+                    offender = tokens[n - p]
+                }
+            }
+        }
+        p = p + 1
+    }
+    return RepeatWindowStats(run_len: run, cycle_hits: best_cycles, offending_token: offender)
+}
+
+// 直接构建与金 Bare PTX 8.7 `jin_v33_apply_logit_mask_f32` 对齐的 u32 允许位图！
+//   - bit = 1 允许采样，bit = 0 置 -inf
+pub fun build_speech_ptx_mask_u32(
+    vocab_size: Int,
+    eos_token_id: Int,
+    offending_token_id: Int,
+    dec: 语音采样裁决32
+) -> List<Int> {
+    let nw = wt.mask_words_for_vocab(vocab_size)
+    // FORCE_EOS_ONLY (5): 仅 eos_token_id 置 1，其余全 0 (-inf)！
+    if dec.掩码动作 == SG_FORCE_EOS_ONLY {
+        return wt.build_ptx_mask_words_u32(vocab_size, [eos_token_id])
+    }
+    // ABORT_HARD (0): 全 0 掩码
+    if dec.掩码动作 == SG_ABORT_HARD {
+        return wt.build_ptx_mask_words_u32(vocab_size, [])
+    }
+    // 其余放行类动作：先全 1（所有有效词表位 = 1），再按裁决精准清 0 对应屏蔽位！
+    let words: List<Int> = []
+    let i = 0
+    while i < nw {
+        let rem = vocab_size - i * 32
+        let wval = if rem >= 32 { 0xFFFFFFFF } else { (1 << rem) - 1 }
+        words = list_append(words, wval)
+        i = i + 1
+    }
+    if (dec.结束允许位 == EOS_MASKED_NEG_INF) && eos_token_id >= 0 && eos_token_id < vocab_size {
+        let ew = eos_token_id / 32
+        let eb = eos_token_id % 32
+        words = list_set(words, ew, words[ew] & (0xFFFFFFFF ^ (1 << eb)))
+    }
+    if (dec.掩码动作 == SG_MASK_REPEAT_PENALIZE || dec.掩码动作 == SG_MASK_BOTH_EOS_AND_REPEAT) && offending_token_id >= 0 && offending_token_id < vocab_size {
+        let rw = offending_token_id / 32
+        let rb = offending_token_id % 32
+        words = list_set(words, rw, words[rw] & (0xFFFFFFFF ^ (1 << rb)))
+    }
+    return words
+}
+
+// 确定性离线回放编码入口（供 `qi-native replay` 20/20 黄金校验！）
+pub fun replay_speech_guard_code(
+    step: Int, min_f: Int, max_f: Int, run_len: Int, cyc: Int, sil: Int, eos_bps: Int, flags: Int
+) -> Int {
+    let d = 语音采样护栏裁决(语音采样步帧64(
+        当前帧数: step, 最小帧下界: min_f, 最大帧上限: max_f, 连续重复长: run_len,
+        窗口循环次: cyc, 尾部静音帧: sil, 结束概率万分比: eos_bps, 状态标志: flags
+    ))
+    return d.掩码动作 * 1000000 + d.结束允许位 * 100000 + d.原因码
+}

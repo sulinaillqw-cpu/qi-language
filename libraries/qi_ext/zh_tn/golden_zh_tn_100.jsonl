@@ -1,0 +1,100 @@
+{"id":"tn_001","function":"replay_zh_tn_text","args":["2026年发布了新版本"],"expected":"二零二六年发布了新版本","expected_outcome":"ok"}
+{"id":"tn_002","function":"replay_zh_tn_text","args":["1999年的冬天很冷"],"expected":"一九九九年的冬天很冷","expected_outcome":"ok"}
+{"id":"tn_003","function":"replay_zh_tn_text","args":["2008年北京奥运会"],"expected":"二零零八年北京奥运会","expected_outcome":"ok"}
+{"id":"tn_004","function":"replay_zh_tn_text","args":["2000年千禧之夜"],"expected":"二零零零年千禧之夜","expected_outcome":"ok"}
+{"id":"tn_005","function":"replay_zh_tn_text","args":["今天是2026-05-01"],"expected":"今天是二零二六年五月一日","expected_outcome":"ok"}
+{"id":"tn_006","function":"replay_zh_tn_text","args":["发布日期2026/12/16"],"expected":"发布日期二零二六年十二月十六日","expected_outcome":"ok"}
+{"id":"tn_007","function":"replay_zh_tn_text","args":["从2020年到2026年"],"expected":"从二零二零年到二零二六年","expected_outcome":"ok"}
+{"id":"tn_008","function":"replay_zh_tn_text","args":["全角２０２６年更新"],"expected":"全角二零二六年更新","expected_outcome":"ok"}
+{"id":"tn_009","function":"replay_zh_tn_text","args":["1949-10-01成立"],"expected":"一九四九年十月一日成立","expected_outcome":"ok"}
+{"id":"tn_010","function":"replay_zh_tn_text","args":["预计2035年实现目标"],"expected":"预计二零三五年实现目标","expected_outcome":"ok"}
+{"id":"tn_011","function":"replay_zh_tn_text","args":["现在是14:30"],"expected":"现在是十四点三十分","expected_outcome":"ok"}
+{"id":"tn_012","function":"replay_zh_tn_text","args":["闹钟定在08:05"],"expected":"闹钟定在八点零五分","expected_outcome":"ok"}
+{"id":"tn_013","function":"replay_zh_tn_text","args":["会议09:00开始"],"expected":"会议九点整开始","expected_outcome":"ok"}
+{"id":"tn_014","function":"replay_zh_tn_text","args":["凌晨00:15:08记录"],"expected":"凌晨零点十五分零八秒记录","expected_outcome":"ok"}
+{"id":"tn_015","function":"replay_zh_tn_text","args":["准确率高达98.6%"],"expected":"准确率高达百分之九十八点六","expected_outcome":"ok"}
+{"id":"tn_016","function":"replay_zh_tn_text","args":["同比下降-5%"],"expected":"同比下降负百分之五","expected_outcome":"ok"}
+{"id":"tn_017","function":"replay_zh_tn_text","args":["占总量的1/3"],"expected":"占总量的三分之一","expected_outcome":"ok"}
+{"id":"tn_018","function":"replay_zh_tn_text","args":["售价￥128.5"],"expected":"售价一百二十八点五元","expected_outcome":"ok"}
+{"id":"tn_019","function":"replay_zh_tn_text","args":["室外零下降温到-12.5°C"],"expected":"室外零下降温到零下十二点五摄氏度","expected_outcome":"ok"}
+{"id":"tn_020","function":"replay_zh_tn_text","args":["客服电话010-88886666"],"expected":"客服电话零一零八八八八六六六六","expected_outcome":"ok"}
+{"id":"tn_021","function":"replay_zh_tn_text","args":["搭载RTX 5070 Ti显卡"],"expected":"搭载R T X 五零七零 T i显卡","expected_outcome":"ok"}
+{"id":"tn_022","function":"replay_zh_tn_text","args":["升级RTX 4090工作站"],"expected":"升级R T X 四零九零工作站","expected_outcome":"ok"}
+{"id":"tn_023","function":"replay_zh_tn_text","args":["接入GPT-4o模型"],"expected":"接入G P T 四 o模型","expected_outcome":"ok"}
+{"id":"tn_024","function":"replay_zh_tn_text","args":["使用H100集群训练"],"expected":"使用H 一零零集群训练","expected_outcome":"ok"}
+{"id":"tn_025","function":"replay_zh_tn_text","args":["部署B200推理节点"],"expected":"部署B 二零零推理节点","expected_outcome":"ok"}
+{"id":"tn_026","function":"replay_zh_tn_text","args":["基于CUDA 12.8内核"],"expected":"基于C U D A 十二点八内核","expected_outcome":"ok"}
+{"id":"tn_027","function":"replay_zh_tn_text","args":["新款iPhone 16 Pro上市"],"expected":"新款iPhone 十六 Pro上市","expected_outcome":"ok"}
+{"id":"tn_028","function":"replay_zh_tn_text","args":["支持DDR5内存"],"expected":"支持D D R 五内存","expected_outcome":"ok"}
+{"id":"tn_029","function":"replay_zh_tn_text","args":["开启AVX512加速"],"expected":"开启A V X 五一二加速","expected_outcome":"ok"}
+{"id":"tn_030","function":"replay_zh_tn_text","args":["接口为USB4标准"],"expected":"接口为U S B 四标准","expected_outcome":"ok"}
+{"id":"tn_031","function":"replay_zh_tn_text","args":["运行Qwen3大模型"],"expected":"运行Qwen 三大模型","expected_outcome":"ok"}
+{"id":"tn_032","function":"replay_zh_tn_text","args":["释放CPU和GPU算力"],"expected":"释放C P U和G P U算力","expected_outcome":"ok"}
+{"id":"tn_033","function":"replay_zh_tn_text","args":["零延迟LLM与TTS管线"],"expected":"零延迟L L M与T T S管线","expected_outcome":"ok"}
+{"id":"tn_034","function":"replay_zh_tn_text","args":["调用API完成SDK初始化"],"expected":"调用A P I完成S D K初始化","expected_outcome":"ok"}
+{"id":"tn_035","function":"replay_zh_tn_text","args":["版本V47原生编译"],"expected":"版本V 四十七原生编译","expected_outcome":"ok"}
+{"id":"tn_036","function":"replay_zh_tn_text","args":["显存占用3.5GB"],"expected":"显存占用三点五吉字节","expected_outcome":"ok"}
+{"id":"tn_037","function":"replay_zh_tn_text","args":["模型体积500MB"],"expected":"模型体积五百兆字节","expected_outcome":"ok"}
+{"id":"tn_038","function":"replay_zh_tn_text","args":["硬盘容量2TB"],"expected":"硬盘容量二太字节","expected_outcome":"ok"}
+{"id":"tn_039","function":"replay_zh_tn_text","args":["缓存块大小64KB"],"expected":"缓存块大小六十四千字节","expected_outcome":"ok"}
+{"id":"tn_040","function":"replay_zh_tn_text","args":["采样率48kHz立体声"],"expected":"采样率四十八千赫兹立体声","expected_outcome":"ok"}
+{"id":"tn_041","function":"replay_zh_tn_text","args":["主频高达2.4GHz"],"expected":"主频高达二点四吉赫兹","expected_outcome":"ok"}
+{"id":"tn_042","function":"replay_zh_tn_text","args":["音频噪声120dB"],"expected":"音频噪声一百二十分贝","expected_outcome":"ok"}
+{"id":"tn_043","function":"replay_zh_tn_text","args":["单帧耗时16.6ms"],"expected":"单帧耗时十六点六毫秒","expected_outcome":"ok"}
+{"id":"tn_044","function":"replay_zh_tn_text","args":["策略判定仅需99ns"],"expected":"策略判定仅需九十九纳秒","expected_outcome":"ok"}
+{"id":"tn_045","function":"replay_zh_tn_text","args":["车速80km/h急刹"],"expected":"车速八十千米每小时急刹","expected_outcome":"ok"}
+{"id":"tn_046","function":"replay_zh_tn_text","args":["重力加速度9.8m/s"],"expected":"重力加速度九点八米每秒","expected_outcome":"ok"}
+{"id":"tn_047","function":"replay_zh_tn_text","args":["画面稳定120FPS"],"expected":"画面稳定一百二十帧每秒","expected_outcome":"ok"}
+{"id":"tn_048","function":"replay_zh_tn_text","args":["电池容量5000mAh"],"expected":"电池容量五千毫安时","expected_outcome":"ok"}
+{"id":"tn_049","function":"replay_zh_tn_text","args":["快充功率100W"],"expected":"快充功率一百瓦","expected_outcome":"ok"}
+{"id":"tn_050","function":"replay_zh_tn_text","args":["供电电压12V直流"],"expected":"供电电压十二伏直流","expected_outcome":"ok"}
+{"id":"tn_051","function":"replay_zh_tn_text","args":["设备重量1.5kg"],"expected":"设备重量一点五千克","expected_outcome":"ok"}
+{"id":"tn_052","function":"replay_zh_tn_text","args":["饮用水500ml"],"expected":"饮用水五百毫升","expected_outcome":"ok"}
+{"id":"tn_053","function":"replay_zh_tn_text","args":["体温正常36.8℃"],"expected":"体温正常三十六点八摄氏度","expected_outcome":"ok"}
+{"id":"tn_054","function":"replay_zh_tn_text","args":["带宽达到10Gbps"],"expected":"带宽达到十吉比特每秒","expected_outcome":"ok"}
+{"id":"tn_055","function":"replay_zh_tn_text","args":["算力峰值400TOPS"],"expected":"算力峰值四百万亿次每秒","expected_outcome":"ok"}
+{"id":"tn_056","function":"replay_zh_tn_text","args":["过一会儿再出发"],"expected":"过一会[er]再出发","expected_outcome":"ok"}
+{"id":"tn_057","function":"replay_zh_tn_text","args":["周末去哪儿玩儿"],"expected":"周末去哪[er]玩[er]","expected_outcome":"ok"}
+{"id":"tn_058","function":"replay_zh_tn_text","args":["那个小孩儿很聪明"],"expected":"那个小孩[er]很聪明","expected_outcome":"ok"}
+{"id":"tn_059","function":"replay_zh_tn_text","args":["公园在东边儿"],"expected":"公园在东边[er]","expected_outcome":"ok"}
+{"id":"tn_060","function":"replay_zh_tn_text","args":["稍微等一点儿时间"],"expected":"稍微等一点[er]时间","expected_outcome":"ok"}
+{"id":"tn_061","function":"replay_zh_tn_text","args":["咱们在这儿聊天儿"],"expected":"咱们在这[er]聊天[er]","expected_outcome":"ok"}
+{"id":"tn_062","function":"replay_zh_tn_text","args":["一块儿画画儿吧"],"expected":"一块[er]画画[er]吧","expected_outcome":"ok"}
+{"id":"tn_063","function":"replay_zh_tn_text","args":["有空儿来帮忙儿"],"expected":"有空[er]来帮忙[er]","expected_outcome":"ok"}
+{"id":"tn_064","function":"replay_zh_tn_text","args":["这件事儿没门儿"],"expected":"这件事[er]没门[er]","expected_outcome":"ok"}
+{"id":"tn_065","function":"replay_zh_tn_text","args":["院子里的花儿与鸟儿"],"expected":"院子里的花[er]与鸟[er]","expected_outcome":"ok"}
+{"id":"tn_066","function":"replay_zh_tn_text","args":["胡同儿里吃串儿"],"expected":"胡同[er]里吃串[er]","expected_outcome":"ok"}
+{"id":"tn_067","function":"replay_zh_tn_text","args":["儿童医院儿科门诊"],"expected":"儿童医院儿科门诊","expected_outcome":"ok"}
+{"id":"tn_068","function":"replay_zh_tn_text","args":["我的儿子和女儿"],"expected":"我的儿子和女儿","expected_outcome":"ok"}
+{"id":"tn_069","function":"replay_zh_tn_text","args":["给婴儿唱首儿歌"],"expected":"给婴儿唱首儿歌","expected_outcome":"ok"}
+{"id":"tn_070","function":"replay_zh_tn_text","args":["少儿与幼儿育儿指南"],"expected":"少儿与幼儿育儿指南","expected_outcome":"ok"}
+{"id":"tn_071","function":"replay_zh_tn_py","args":["我在银行行走"],"expected":"我在银[yin2]行[hang2]行[xing2]走","expected_outcome":"ok"}
+{"id":"tn_072","function":"replay_zh_tn_py","args":["听音乐很快乐"],"expected":"听音[yin1]乐[yue4]很快[kuai4]乐[le4]","expected_outcome":"ok"}
+{"id":"tn_073","function":"replay_zh_tn_py","args":["重复测量重量"],"expected":"重[chong2]复测量重[zhong4]量","expected_outcome":"ok"}
+{"id":"tn_074","function":"replay_zh_tn_py","args":["长大后量长度"],"expected":"长[zhang3]大后量长[chang2]度","expected_outcome":"ok"}
+{"id":"tn_075","function":"replay_zh_tn_py","args":["会计正在开会"],"expected":"会[kuai4]计正在开会[hui4]","expected_outcome":"ok"}
+{"id":"tn_076","function":"replay_zh_tn_py","args":["朝阳照着朝向"],"expected":"朝[zhao1]阳照着朝[chao2]向","expected_outcome":"ok"}
+{"id":"tn_077","function":"replay_zh_tn_py","args":["处理到处垃圾"],"expected":"处[chu3]理到处[chu4]垃圾","expected_outcome":"ok"}
+{"id":"tn_078","function":"replay_zh_tn_py","args":["调度空调调整"],"expected":"调[diao4]度空调[tiao2]调[tiao2]整","expected_outcome":"ok"}
+{"id":"tn_079","function":"replay_zh_tn_py","args":["东西便宜方便"],"expected":"东西便[pian2]宜方便[bian4]","expected_outcome":"ok"}
+{"id":"tn_080","function":"replay_zh_tn_py","args":["出差看到参差"],"expected":"出差[chai1]看到参差[ci1]","expected_outcome":"ok"}
+{"id":"tn_081","function":"replay_zh_tn_py","args":["下载历史记载"],"expected":"下载[zai4]历史记载[zai3]","expected_outcome":"ok"}
+{"id":"tn_082","function":"replay_zh_tn_py","args":["背着背包背诵"],"expected":"背着背[bei1]包背[bei4]诵","expected_outcome":"ok"}
+{"id":"tn_083","function":"replay_zh_tn_py","args":["学校校对试卷"],"expected":"学校[xiao4]校[jiao4]对试卷","expected_outcome":"ok"}
+{"id":"tn_084","function":"replay_zh_tn_py","args":["着力看着着迷"],"expected":"着[zhuo2]力看着[zhe5]着[zhao2]迷","expected_outcome":"ok"}
+{"id":"tn_085","function":"replay_zh_tn_py","args":["清晨露水露面"],"expected":"清晨露[lu4]水露[lou4]面","expected_outcome":"ok"}
+{"id":"tn_086","function":"replay_zh_tn_text","args":["！？……"],"expected":"ERR:1","expected_outcome":"ok"}
+{"id":"tn_087","function":"replay_zh_tn_text","args":[""],"expected":"ERR:1","expected_outcome":"ok"}
+{"id":"tn_088","function":"replay_zh_tn_text","args":["   　\t\n  "],"expected":"ERR:1","expected_outcome":"ok"}
+{"id":"tn_089","function":"replay_zh_tn_text","args":["，，。？！；：——"],"expected":"ERR:1","expected_outcome":"ok"}
+{"id":"tn_090","function":"replay_zh_tn_text","args":["...---///"],"expected":"ERR:1","expected_outcome":"ok"}
+{"id":"tn_091","function":"replay_zh_tn_text","args":["你好\u0007世界"],"expected":"ERR:2","expected_outcome":"ok"}
+{"id":"tn_092","function":"replay_zh_tn_text","args":["正常‮反转攻击"],"expected":"ERR:2","expected_outcome":"ok"}
+{"id":"tn_093","function":"replay_zh_tn_text","args":["2026​年测试"],"expected":"二零二六年测试","expected_outcome":"ok"}
+{"id":"tn_094","function":"replay_zh_tn_text","args":["占用３．５ＧＢ显存"],"expected":"占用三点五吉字节显存","expected_outcome":"ok"}
+{"id":"tn_095","function":"replay_zh_tn_text","args":["哇!!!!!!!!!!!!!!!!!!!!"],"expected":"ERR:4","expected_outcome":"ok"}
+{"id":"tn_096","function":"replay_zh_tn_text","args":["2026年RTX 5070 Ti显存占用3.5GB仅需16.6ms"],"expected":"二零二六年R T X 五零七零 T i显存占用三点五吉字节仅需十六点六毫秒","expected_outcome":"ok"}
+{"id":"tn_097","function":"replay_zh_tn_text","args":["过一会儿去东边儿买￥99.5的500ml饮料"],"expected":"过一会[er]去东边[er]买九十九点五元的五百毫升饮料","expected_outcome":"ok"}
+{"id":"tn_098","function":"replay_zh_tn_text","args":["2026-12-16 14:30气温-12.5°C降雪概率98.6%"],"expected":"二零二六年十二月十六日 十四点三十分气温零下十二点五摄氏度降雪概率百分之九十八点六","expected_outcome":"ok"}
+{"id":"tn_099","function":"replay_zh_tn_text","args":["小孩儿和儿童在08:05听48kHz儿歌"],"expected":"小孩[er]和儿童在八点零五分听四十八千赫兹儿歌","expected_outcome":"ok"}
+{"id":"tn_100","function":"replay_zh_tn_text","args":["特工007用$99买了1/4份2.4GHz设备"],"expected":"特工零零七用九十九美元买了四分之一份二点四吉赫兹设备","expected_outcome":"ok"}

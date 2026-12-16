@@ -1159,6 +1159,19 @@ func skip_ws(buf: Buffer, p: Int, end_p: Int) -> Int
     return i
 end
 
+func json_hex_nib(c: Int) -> Int
+    if c >= 48 and c <= 57 then
+        return c - 48
+    end
+    if c >= 65 and c <= 70 then
+        return c - 55
+    end
+    if c >= 97 and c <= 102 then
+        return c - 87
+    end
+    return -1
+end
+
 func parse_json_str_buf(buf: Buffer, p_in: Int, end_p: Int, dst: Buffer, out_next_box: Buffer) -> Int
     var p: Int = p_in + 1
     var w: Int = 0
@@ -1170,6 +1183,32 @@ func parse_json_str_buf(buf: Buffer, p_in: Int, end_p: Int, dst: Buffer, out_nex
         end
         if c == 92 and p + 1 < end_p then
             var nx: Int = to_int(buffer_get(buf, p + 1))
+            if nx == 117 and p + 5 < end_p then
+                var h0: Int = json_hex_nib(to_int(buffer_get(buf, p + 2)))
+                var h1: Int = json_hex_nib(to_int(buffer_get(buf, p + 3)))
+                var h2: Int = json_hex_nib(to_int(buffer_get(buf, p + 4)))
+                var h3: Int = json_hex_nib(to_int(buffer_get(buf, p + 5)))
+                if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0 then
+                    var cp: Int = h0 * 4096 + h1 * 256 + h2 * 16 + h3
+                    if cp < 128 then
+                        buffer_set(dst, w, to_byte(cp))
+                        w = w + 1
+                    else
+                        if cp < 2048 then
+                            buffer_set(dst, w, to_byte(192 + bit_shr(cp, 6)))
+                            buffer_set(dst, w + 1, to_byte(128 + bit_and(cp, 63)))
+                            w = w + 2
+                        else
+                            buffer_set(dst, w, to_byte(224 + bit_shr(cp, 12)))
+                            buffer_set(dst, w + 1, to_byte(128 + bit_and(bit_shr(cp, 6), 63)))
+                            buffer_set(dst, w + 2, to_byte(128 + bit_and(cp, 63)))
+                            w = w + 3
+                        end
+                    end
+                    p = p + 6
+                    continue
+                end
+            end
             if nx == 110 then
                 buffer_set(dst, w, to_byte(10))
             else
@@ -1179,7 +1218,15 @@ func parse_json_str_buf(buf: Buffer, p_in: Int, end_p: Int, dst: Buffer, out_nex
                     if nx == 116 then
                         buffer_set(dst, w, to_byte(9))
                     else
-                        buffer_set(dst, w, to_byte(nx))
+                        if nx == 98 then
+                            buffer_set(dst, w, to_byte(8))
+                        else
+                            if nx == 102 then
+                                buffer_set(dst, w, to_byte(12))
+                            else
+                                buffer_set(dst, w, to_byte(nx))
+                            end
+                        end
                     end
                 end
             end
@@ -1666,6 +1713,7 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
     var wb1: Buffer = buffer_new(8)
     var wire1: Buffer = buffer_new(32768)
     var tmp_str: Buffer = buffer_new(65536)
+    var exp_str_buf: Buffer = buffer_new(65536)
     var next_box: Buffer = buffer_new(8)
     var last_fn1: Bytes = ""
     var last_fid1: Int = kv.lybc_find_function(prog, default_fn)
@@ -1702,27 +1750,64 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
                 err_ln("ERR: function not found in replay")
                 return 6
             end
+            var exp_kind: Int = 0
             var exp1: Int = -1
+            var exp_int1: Int = 0
+            var exp_slen1: Int = 0
             var epos: Int = find_json_key_val_pos(dbuf, s_ws, le, "expected")
-            if epos >= 0 and to_int(buffer_get(dbuf, epos)) == 123 then
-                var eend: Int = skip_json_value(dbuf, epos, le)
-                var apos_e: Int = find_json_key_val_pos(dbuf, epos, eend, "allow")
-                if apos_e >= 0 then
-                    if to_int(buffer_get(dbuf, apos_e)) == 116 then
-                        exp1 = 1
-                    else
-                        if to_int(buffer_get(dbuf, apos_e)) == 102 then
-                            exp1 = 0
+            if epos >= 0 then
+                var ech: Int = to_int(buffer_get(dbuf, epos))
+                if ech == 123 then
+                    var eend: Int = skip_json_value(dbuf, epos, le)
+                    var apos_e: Int = find_json_key_val_pos(dbuf, epos, eend, "allow")
+                    if apos_e >= 0 then
+                        if to_int(buffer_get(dbuf, apos_e)) == 116 then
+                            exp_kind = 1
+                            exp1 = 1
+                        else
+                            if to_int(buffer_get(dbuf, apos_e)) == 102 then
+                                exp_kind = 1
+                                exp1 = 0
+                            end
                         end
                     end
-                end
-            else
-                if epos >= 0 then
-                    if to_int(buffer_get(dbuf, epos)) == 116 then
+                else
+                    if ech == 116 then
+                        exp_kind = 1
                         exp1 = 1
                     else
-                        if to_int(buffer_get(dbuf, epos)) == 102 then
+                        if ech == 102 then
+                            exp_kind = 1
                             exp1 = 0
+                        else
+                            if ech == 34 then
+                                exp_kind = 3
+                                exp_slen1 = parse_json_str_buf(dbuf, epos, le, exp_str_buf, next_box)
+                            else
+                                if ech == 45 or (ech >= 48 and ech <= 57) then
+                                    var eneg: Bool = false
+                                    var ep_i: Int = epos
+                                    if ech == 45 then
+                                        eneg = true
+                                        ep_i = ep_i + 1
+                                    end
+                                    var eacc: Int = 0
+                                    while ep_i < le do
+                                        var edig: Int = to_int(buffer_get(dbuf, ep_i))
+                                        if edig >= 48 and edig <= 57 then
+                                            eacc = eacc * 10 + (edig - 48)
+                                            ep_i = ep_i + 1
+                                        else
+                                            break
+                                        end
+                                    end
+                                    if eneg then
+                                        eacc = 0 - eacc
+                                    end
+                                    exp_kind = 2
+                                    exp_int1 = eacc
+                                end
+                            end
                         end
                     end
                 end
@@ -1760,32 +1845,62 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
             if rc1 != 0 then
                 total_failed = total_failed + 1
             else
-                if exp1 >= 0 then
+                if exp_kind > 0 then
                     var ol1: Int = load_int(wb1, 0)
                     var ok1: Bool = true
                     if ol1 < 3 or to_int(buffer_get(out1, 0)) != 1 or to_int(buffer_get(out1, 1)) != 0 then
                         ok1 = false
                     else
                         var t1: Int = to_int(buffer_get(out1, 2))
-                        if t1 == 8 and ol1 >= 12 then
-                            var f0n: Int = to_int(buffer_get(out1, 7)) + to_int(buffer_get(out1, 8)) * 256 + to_int(buffer_get(out1, 9)) * 65536
-                            if 11 + f0n < ol1 then
-                                var ga: Int = 0
-                                if to_int(buffer_get(out1, 11 + f0n)) == 2 then
-                                    ga = 1
+                        if exp_kind == 1 then
+                            if t1 == 8 and ol1 >= 12 then
+                                var f0n: Int = to_int(buffer_get(out1, 7)) + to_int(buffer_get(out1, 8)) * 256 + to_int(buffer_get(out1, 9)) * 65536
+                                if 11 + f0n < ol1 then
+                                    var ga: Int = 0
+                                    if to_int(buffer_get(out1, 11 + f0n)) == 2 then
+                                        ga = 1
+                                    end
+                                    if ga != exp1 then
+                                        ok1 = false
+                                    end
+                                else
+                                    ok1 = false
                                 end
-                                if ga != exp1 then
+                            else
+                                if t1 == 1 or t1 == 2 then
+                                    var gb: Int = 0
+                                    if t1 == 2 then
+                                        gb = 1
+                                    end
+                                    if gb != exp1 then
+                                        ok1 = false
+                                    end
+                                else
                                     ok1 = false
                                 end
                             end
                         else
-                            if t1 == 1 or t1 == 2 then
-                                var gb: Int = 0
-                                if t1 == 2 then
-                                    gb = 1
-                                end
-                                if gb != exp1 then
+                            if exp_kind == 2 then
+                                if t1 != 3 or ol1 < 11 or load_int(out1, 3) != exp_int1 then
                                     ok1 = false
+                                end
+                            else
+                                if t1 != 5 or ol1 < 7 then
+                                    ok1 = false
+                                else
+                                    var got_sl: Int = to_int(buffer_get(out1, 3)) + to_int(buffer_get(out1, 4)) * 256 + to_int(buffer_get(out1, 5)) * 65536 + to_int(buffer_get(out1, 6)) * 16777216
+                                    if got_sl != exp_slen1 or ol1 < 7 + got_sl then
+                                        ok1 = false
+                                    else
+                                        var si1: Int = 0
+                                        while si1 < got_sl do
+                                            if buffer_get(out1, 7 + si1) != buffer_get(exp_str_buf, si1) then
+                                                ok1 = false
+                                                break
+                                            end
+                                            si1 = si1 + 1
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -5945,7 +6060,7 @@ func cmd_mcp() -> Int
             continue
         end
         if str_eq(method, "initialize") then
-            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"3.0.0-native\"}}}"))
+            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"3.1.0-native\"}}}"))
             continue
         end
         if str_eq(method, "tools/list") then
@@ -5955,7 +6070,7 @@ func cmd_mcp() -> Int
         if str_eq(method, "tools/call") then
             var tname: Bytes = ext.json_extract_str(line, "name")
             if str_eq(tname, "qi_spec") then
-                mcp_reply_text(id_raw, "Qi v3.0.0-native (0% Rust, 0% CRT): bilingual EN/ZH, cooperative async/await, @layout(c) W^X JIT + AVX-512F DLUT1, BytesView Auto-AC v17, HZ55 Embodied Physics, QIOS v7, net_policy, Ed25519 .qicart v2, NodeVault+Markov2.", false)
+                mcp_reply_text(id_raw, "Qi v3.1.0-native (0% Rust, 0% CRT): bilingual EN/ZH, cooperative async/await, @layout(c) W^X JIT + AVX-512F DLUT1, BytesView Auto-AC v17, HZ55 Embodied Physics, QIOS v7, net_policy, zh_tn, speech_guard, CN jin-bridge, Ed25519 .qicart v2, NodeVault+Markov2.", false)
                 continue
             end
             if str_eq(tname, "qi_check") then
@@ -6044,7 +6159,7 @@ func cmd_lsp() -> Int
             continue
         end
         if str_eq(method, "initialize") then
-            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"qi-native-lsp\",\"version\":\"3.0.0-native\"}}}"))
+            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"qi-native-lsp\",\"version\":\"3.1.0-native\"}}}"))
             continue
         end
         if str_eq(method, "textDocument/hover") then
@@ -6394,7 +6509,7 @@ func main() -> Int
     end
     var cmd: Bytes = get_arg(0)
     if str_eq(cmd, "version") or str_eq(cmd, "--version") or str_eq(cmd, "-V") then
-        out_ln("qi 3.0.0-native (0% Rust, 0% CRT, Cooperative async/await + Native AOT/Baremetal + HZ55 Embodied Physics + QIOS v7 + net_policy + Ed25519 .qicart v2 + NodeVault/Markov2 + MCP/LSP + Universal AVX-512F DLUT1, latest artifact v17)")
+        out_ln("qi 3.1.0-native (0% Rust, 0% CRT, zh_tn + speech_guard + CN jin-bridge + Cooperative async/await + Native AOT/Baremetal + HZ55 Embodied Physics + QIOS v7 + net_policy + Ed25519 .qicart v2 + NodeVault/Markov2 + MCP/LSP + Universal AVX-512F DLUT1, latest artifact v17)")
         return 0
     end
     if str_eq(cmd, "help") or str_eq(cmd, "--help") or str_eq(cmd, "-h") then

@@ -1,0 +1,5 @@
+[package]
+name = "qi_ext.speech_guard"
+version = "3.1.0"
+edition = "2026"
+description = "Deterministic LLM-TTS Autoregressive Speech Token Sampling Guardrail (Min-Duration EOS Lock, Repeat-Window Anti-Stutter, Max-Duration Force-EOS, PTX 8.7 Logit Mask Bitmap)"

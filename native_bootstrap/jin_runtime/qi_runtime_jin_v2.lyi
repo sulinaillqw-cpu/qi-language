@@ -3845,6 +3845,19 @@ func rj_skip_ws(buf: Buffer, p: Int, end_p: Int) -> Int
     return i
 end
 
+func rj_hex_nib(c: Int) -> Int
+    if c >= 48 and c <= 57 then
+        return c - 48
+    end
+    if c >= 65 and c <= 70 then
+        return c - 55
+    end
+    if c >= 97 and c <= 102 then
+        return c - 87
+    end
+    return -1
+end
+
 func rj_parse_str(buf: Buffer, p_in: Int, end_p: Int, dst: Buffer, out_next: Buffer) -> Int
     var p: Int = p_in + 1
     var w: Int = 0
@@ -3856,6 +3869,32 @@ func rj_parse_str(buf: Buffer, p_in: Int, end_p: Int, dst: Buffer, out_next: Buf
         end
         if c == 92 and p + 1 < end_p then
             var nx: Int = to_int(buffer_get(buf, p + 1))
+            if nx == 117 and p + 5 < end_p then
+                var h0: Int = rj_hex_nib(to_int(buffer_get(buf, p + 2)))
+                var h1: Int = rj_hex_nib(to_int(buffer_get(buf, p + 3)))
+                var h2: Int = rj_hex_nib(to_int(buffer_get(buf, p + 4)))
+                var h3: Int = rj_hex_nib(to_int(buffer_get(buf, p + 5)))
+                if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0 then
+                    var cp: Int = h0 * 4096 + h1 * 256 + h2 * 16 + h3
+                    if cp < 128 then
+                        buffer_set(dst, w, to_byte(cp))
+                        w = w + 1
+                    else
+                        if cp < 2048 then
+                            buffer_set(dst, w, to_byte(192 + bit_shr(cp, 6)))
+                            buffer_set(dst, w + 1, to_byte(128 + bit_and(cp, 63)))
+                            w = w + 2
+                        else
+                            buffer_set(dst, w, to_byte(224 + bit_shr(cp, 12)))
+                            buffer_set(dst, w + 1, to_byte(128 + bit_and(bit_shr(cp, 6), 63)))
+                            buffer_set(dst, w + 2, to_byte(128 + bit_and(cp, 63)))
+                            w = w + 3
+                        end
+                    end
+                    p = p + 6
+                    continue
+                end
+            end
             if nx == 110 then
                 buffer_set(dst, w, to_byte(10))
             else
@@ -3865,7 +3904,15 @@ func rj_parse_str(buf: Buffer, p_in: Int, end_p: Int, dst: Buffer, out_next: Buf
                     if nx == 116 then
                         buffer_set(dst, w, to_byte(9))
                     else
-                        buffer_set(dst, w, to_byte(nx))
+                        if nx == 98 then
+                            buffer_set(dst, w, to_byte(8))
+                        else
+                            if nx == 102 then
+                                buffer_set(dst, w, to_byte(12))
+                            else
+                                buffer_set(dst, w, to_byte(nx))
+                            end
+                        end
                     end
                 end
             end
@@ -4139,6 +4186,7 @@ export func qi_runtime_replay_jsonl_worker(ctx_ptr: Int) -> Int
     var wire: Buffer = buffer_new(32768)
     var out_buf: Buffer = buffer_new(16384)
     var tmp_str: Buffer = buffer_new(16384)
+    var exp_str_buf: Buffer = buffer_new(16384)
     var wb: Buffer = buffer_new(8)
     var next_box: Buffer = buffer_new(8)
     var cbox: Buffer = buffer_new(8)
@@ -4182,27 +4230,64 @@ export func qi_runtime_replay_jsonl_worker(ctx_ptr: Int) -> Int
                 end
                 continue
             end
+            var exp_kind: Int = 0
             var exp_allow: Int = -1
+            var exp_int: Int = 0
+            var exp_slen: Int = 0
             var epos: Int = rj_find_key(dbuf, s_ws, le, "expected")
-            if epos >= 0 and to_int(buffer_get(dbuf, epos)) == 123 then
-                var eend: Int = rj_skip_val(dbuf, epos, le)
-                var apos_e: Int = rj_find_key(dbuf, epos, eend, "allow")
-                if apos_e >= 0 then
-                    if to_int(buffer_get(dbuf, apos_e)) == 116 then
-                        exp_allow = 1
-                    else
-                        if to_int(buffer_get(dbuf, apos_e)) == 102 then
-                            exp_allow = 0
+            if epos >= 0 then
+                var ech: Int = to_int(buffer_get(dbuf, epos))
+                if ech == 123 then
+                    var eend: Int = rj_skip_val(dbuf, epos, le)
+                    var apos_e: Int = rj_find_key(dbuf, epos, eend, "allow")
+                    if apos_e >= 0 then
+                        if to_int(buffer_get(dbuf, apos_e)) == 116 then
+                            exp_kind = 1
+                            exp_allow = 1
+                        else
+                            if to_int(buffer_get(dbuf, apos_e)) == 102 then
+                                exp_kind = 1
+                                exp_allow = 0
+                            end
                         end
                     end
-                end
-            else
-                if epos >= 0 then
-                    if to_int(buffer_get(dbuf, epos)) == 116 then
+                else
+                    if ech == 116 then
+                        exp_kind = 1
                         exp_allow = 1
                     else
-                        if to_int(buffer_get(dbuf, epos)) == 102 then
+                        if ech == 102 then
+                            exp_kind = 1
                             exp_allow = 0
+                        else
+                            if ech == 34 then
+                                exp_kind = 3
+                                exp_slen = rj_parse_str(dbuf, epos, le, exp_str_buf, next_box)
+                            else
+                                if ech == 45 or (ech >= 48 and ech <= 57) then
+                                    var eneg: Bool = false
+                                    var ep_i: Int = epos
+                                    if ech == 45 then
+                                        eneg = true
+                                        ep_i = ep_i + 1
+                                    end
+                                    var eacc: Int = 0
+                                    while ep_i < le do
+                                        var edig: Int = to_int(buffer_get(dbuf, ep_i))
+                                        if edig >= 48 and edig <= 57 then
+                                            eacc = eacc * 10 + (edig - 48)
+                                            ep_i = ep_i + 1
+                                        else
+                                            break
+                                        end
+                                    end
+                                    if eneg then
+                                        eacc = 0 - eacc
+                                    end
+                                    exp_kind = 2
+                                    exp_int = eacc
+                                end
+                            end
                         end
                     end
                 end
@@ -4244,41 +4329,71 @@ export func qi_runtime_replay_jsonl_worker(ctx_ptr: Int) -> Int
                 end
             else
                 var olen: Int = load_int(wb, 0)
-                if exp_allow >= 0 and olen >= 3 then
+                if exp_kind > 0 then
                     var ok_match: Bool = true
-                    if to_int(buffer_get(out_buf, 0)) != 1 or to_int(buffer_get(out_buf, 1)) != 0 then
+                    if olen < 3 or to_int(buffer_get(out_buf, 0)) != 1 or to_int(buffer_get(out_buf, 1)) != 0 then
                         ok_match = false
                     else
                         var tag0: Int = to_int(buffer_get(out_buf, 2))
-                        if tag0 == 8 and olen >= 12 then
-                            var f0_nlen: Int = to_int(buffer_get(out_buf, 7)) + to_int(buffer_get(out_buf, 8)) * 256 + to_int(buffer_get(out_buf, 9)) * 65536
-                            var bpos: Int = 11 + f0_nlen
-                            if bpos < olen then
-                                var got_a: Int = 0
-                                if to_int(buffer_get(out_buf, bpos)) == 2 then
-                                    got_a = 1
-                                end
-                                if got_a != exp_allow then
-                                    ok_match = false
-                                end
-                            end
-                        else
-                            if tag0 == 7 and olen >= 8 then
-                                var got_a7: Int = 0
-                                if to_int(buffer_get(out_buf, 7)) == 2 then
-                                    got_a7 = 1
-                                end
-                                if got_a7 != exp_allow then
+                        if exp_kind == 1 then
+                            if tag0 == 8 and olen >= 12 then
+                                var f0_nlen: Int = to_int(buffer_get(out_buf, 7)) + to_int(buffer_get(out_buf, 8)) * 256 + to_int(buffer_get(out_buf, 9)) * 65536
+                                var bpos: Int = 11 + f0_nlen
+                                if bpos < olen then
+                                    var got_a: Int = 0
+                                    if to_int(buffer_get(out_buf, bpos)) == 2 then
+                                        got_a = 1
+                                    end
+                                    if got_a != exp_allow then
+                                        ok_match = false
+                                    end
+                                else
                                     ok_match = false
                                 end
                             else
-                                if tag0 == 1 or tag0 == 2 then
-                                    var got_b: Int = 0
-                                    if tag0 == 2 then
-                                        got_b = 1
+                                if tag0 == 7 and olen >= 8 then
+                                    var got_a7: Int = 0
+                                    if to_int(buffer_get(out_buf, 7)) == 2 then
+                                        got_a7 = 1
                                     end
-                                    if got_b != exp_allow then
+                                    if got_a7 != exp_allow then
                                         ok_match = false
+                                    end
+                                else
+                                    if tag0 == 1 or tag0 == 2 then
+                                        var got_b: Int = 0
+                                        if tag0 == 2 then
+                                            got_b = 1
+                                        end
+                                        if got_b != exp_allow then
+                                            ok_match = false
+                                        end
+                                    else
+                                        ok_match = false
+                                    end
+                                end
+                            end
+                        else
+                            if exp_kind == 2 then
+                                if tag0 != 3 or olen < 11 or load_int(out_buf, 3) != exp_int then
+                                    ok_match = false
+                                end
+                            else
+                                if tag0 != 5 or olen < 7 then
+                                    ok_match = false
+                                else
+                                    var got_sl: Int = to_int(buffer_get(out_buf, 3)) + to_int(buffer_get(out_buf, 4)) * 256 + to_int(buffer_get(out_buf, 5)) * 65536 + to_int(buffer_get(out_buf, 6)) * 16777216
+                                    if got_sl != exp_slen or olen < 7 + got_sl then
+                                        ok_match = false
+                                    else
+                                        var si_w: Int = 0
+                                        while si_w < got_sl do
+                                            if buffer_get(out_buf, 7 + si_w) != buffer_get(exp_str_buf, si_w) then
+                                                ok_match = false
+                                                break
+                                            end
+                                            si_w = si_w + 1
+                                        end
                                     end
                                 end
                             end

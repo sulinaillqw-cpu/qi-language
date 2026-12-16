@@ -1,0 +1,72 @@
+import qi_ext.speech_guard as sg
+
+pub fun main() {
+    // 1. Frame bounds for 10 Chinese chars @ 25Hz CosyVoice normal speed (100%)
+    let b = sg.compute_speech_frame_bounds(10, 25, 100)
+    assert(b.min_frames == 35)
+    assert(b.max_frames == 160)
+
+    // 2. Min-Duration EOS Lock (step=12 < min=35 -> MASK_EOS_NEG_INF=2, eos_allow=0!)
+    let d_min = sg.语音采样护栏裁决(sg.语音采样步帧64(
+        当前帧数: 12, 最小帧下界: 35, 最大帧上限: 160, 连续重复长: 1,
+        窗口循环次: 0, 尾部静音帧: 0, 结束概率万分比: 8500, 状态标志: 0
+    ))
+    assert(d_min.掩码动作 == sg.SG_MASK_EOS_NEG_INF && d_min.结束允许位 == 0 && d_min.原因码 == 8020)
+
+    // Verify PTX u32 bitmap clears ONLY EOS bit (e.g. eos=63 in vocab=64 -> word1 = 0x7FFFFFFF!)
+    let m_min = sg.build_speech_ptx_mask_u32(64, 63, -1, d_min)
+    assert(list_length(m_min) == 2)
+    assert(m_min[0] == 0xFFFFFFFF)
+    assert(m_min[1] == 0x7FFFFFFF)
+
+    // 3. Repeat-Window Anti-Stutter: detect A-A-A-A run AND A-B-A-B-A-B cycle!
+    let r_run = sg.analyze_repeat_window([10, 11, 42, 42, 42, 42], 32)
+    assert(r_run.run_len == 4 && r_run.offending_token == 42)
+    let r_cyc = sg.analyze_repeat_window([5, 7, 12, 19, 12, 19, 12, 19], 32)
+    assert(r_cyc.cycle_hits == 3 && r_cyc.offending_token == 12)
+
+    let d_rep = sg.step_speech_guard(sg.语音采样步帧64(
+        当前帧数: 50, 最小帧下界: 35, 最大帧上限: 160, 连续重复长: r_run.run_len,
+        窗口循环次: 0, 尾部静音帧: 0, 结束概率万分比: 500, 状态标志: 0
+    ))
+    assert(d_rep.掩码动作 == sg.SG_MASK_REPEAT_PENALIZE && d_rep.熵惩罚万分比 == 2000 && d_rep.结束允许位 == 1)
+
+    // PTX u32 bitmap clears offending token 42 (word1 bit 10) while keeping EOS=63 allowed!
+    let m_rep = sg.build_speech_ptx_mask_u32(64, 63, 42, d_rep)
+    assert((m_rep[1] & (1 << 10)) == 0)
+    assert((m_rep[1] & (1 << 31)) != 0)
+
+    // 4. Simultaneous under-min-duration + cyclic stutter -> MASK_BOTH_EOS_AND_REPEAT (4)!
+    let d_both = sg.step_speech_guard(sg.语音采样步帧64(
+        当前帧数: 18, 最小帧下界: 35, 最大帧上限: 160, 连续重复长: 1,
+        窗口循环次: 3, 尾部静音帧: 0, 结束概率万分比: 1000, 状态标志: 0
+    ))
+    assert(d_both.掩码动作 == sg.SG_MASK_BOTH_EOS_AND_REPEAT && d_both.结束允许位 == 0 && d_both.熵惩罚万分比 == 3000)
+    let m_both = sg.build_speech_ptx_mask_u32(64, 63, 12, d_both)
+    assert((m_both[0] & (1 << 12)) == 0)
+    assert((m_both[1] & (1 << 31)) == 0)
+
+    // 5. Max-Duration & Trailing-Silence Force EOS -> FORCE_EOS_ONLY (5), PTX bitmap has ONLY EOS bit set!
+    let d_max = sg.step_speech_guard(sg.语音采样步帧64(
+        当前帧数: 160, 最小帧下界: 35, 最大帧上限: 160, 连续重复长: 1,
+        窗口循环次: 0, 尾部静音帧: 2, 结束概率万分比: 100, 状态标志: 0
+    ))
+    assert(d_max.掩码动作 == sg.SG_FORCE_EOS_ONLY && d_max.结束允许位 == 2 && d_max.原因码 == 8050)
+    let m_eos = sg.build_speech_ptx_mask_u32(64, 63, -1, d_max)
+    assert(m_eos[0] == 0 && m_eos[1] == 0x80000000)
+
+    let d_sil = sg.step_speech_guard(sg.语音采样步帧64(
+        当前帧数: 60, 最小帧下界: 35, 最大帧上限: 160, 连续重复长: 1,
+        窗口循环次: 0, 尾部静音帧: 12, 结束概率万分比: 200, 状态标志: 0
+    ))
+    assert(d_sil.掩码动作 == sg.SG_FORCE_EOS_ONLY && d_sil.原因码 == 8051)
+
+    // 6. Safety redlines: cancelled & NaN logits -> ABORT_HARD (0)
+    let d_nan = sg.step_speech_guard(sg.语音采样步帧64(
+        当前帧数: 40, 最小帧下界: 35, 最大帧上限: 160, 连续重复长: 0,
+        窗口循环次: 0, 尾部静音帧: 0, 结束概率万分比: 0, 状态标志: 2
+    ))
+    assert(d_nan.掩码动作 == sg.SG_ABORT_HARD && d_nan.原因码 == 8002)
+
+    println("SPEECH_GUARD_V31_OK")
+}

@@ -1,12 +1,12 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-  Zero-Rust, Zero-Python Qi v3.0 Native End-to-End Verification Gate (0% Rust, 0% Python, 0% CRT).
+  Zero-Rust, Zero-Python Qi v3.1 Native End-to-End Verification Gate (0% Rust, 0% Python, 0% CRT).
   Strips cargo/rustc AND python from PATH and verifies:
     1. PE IAT purity on ALL 8 native binaries (strictly kernel32.dll + shell32.dll, checked by Pure-Jin qi_verify_native.exe)
     2. CLI core commands, Chinese bilingual identity, Unified HZ54 103K DB, JQN1 ping, qic_v2 SHA-256 fixpoint
-    3. All 31/31 libraries/qi_std tests (multi-core AOT Zero-Rust, including wave_tool & zh stdlib)
-    4. All 7/7 libraries/qi_ext/* official extension packages (incl. ui_workbench & agent_core)
+    3. All 32/32 libraries/qi_std tests (multi-core AOT Zero-Rust, including wave_tool, async_rt & zh stdlib)
+    4. All 10/10 libraries/qi_ext/* official extension packages (incl. ui_workbench, agent_core, net_policy, zh_tn & speech_guard)
     5. 6-domain AI Security Pack golden replay (26/26)
     6. Pure-Jin native C ABI DLL lifecycle + Hanzi5 Intent + Cancel gate (live_handles == 0, 0% Python)
     7. Full 103,575-char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT)
@@ -15,6 +15,8 @@
        Declarative Chinese Intent DSL on .hzdoc + .hz5p pack, O(1) HZ54 Fuzzy ASR, Chinese Stdlib on .hzdoc & --diag=zh typo hints
    10. Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1)
    11. Qi v2.7 lianyi code Workbench & Agent Governance Gate (42/42 golden replays + 7/7 COL-op-COL AVX-512F DLUT1 + .jinpcc)
+   12. Qi v3.0 HZ55 Embodied Physics + Cooperative async/await + QIOS v7 + net_policy + Baremetal Contract Gate
+   13. Qi v3.1 Wusheng TTS & Speech LLM Gate (zh_tn 100/100 + speech_guard 20/20 + 2/2 CN DLUT1 + Zero-Edit CN bindgen)
 #>
 $ErrorActionPreference = "Stop"
 
@@ -32,11 +34,11 @@ $QiWorkers = Join-Path $Root "native_bootstrap\out\qi_harness_workers.dll"
 $QiHzBuild = Join-Path $Root "native_bootstrap\out\qi_build_hanzi5.exe"
 $QicLybc = Join-Path $Root "native_bootstrap\out\qic_v2.lybc"
 
-Write-Host "=== [1/12] PE IAT Purity & Footprint Check (0% Rust / 0% Python / 0% CRT) ==="
+Write-Host "=== [1/13] PE IAT Purity & Footprint Check (0% Rust / 0% Python / 0% CRT) ==="
 & $QiVerify pe-check $QiNative $QiDll $QicAotDll $QicAotGen $QiVerify $QiH2H $QiWorkers $QiHzBuild
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [2/12] CLI Core Commands & Chinese Bilingual Identity ==="
+Write-Host "=== [2/13] CLI Core Commands & Chinese Bilingual Identity ==="
 & $QiNative --version
 $ev = (& $QiNative eval "6 * 7").Trim()
 if ($ev -ne "42") { throw "eval failed: $ev" }
@@ -53,36 +55,36 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative sha256 $QicLybc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [3/12] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
+Write-Host "=== [3/13] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 & $QiNative test (Join-Path $Root "libraries\qi_std")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [4/12] All 8/8 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy")) {
+Write-Host "=== [4/13] All 10/10 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard")) {
     Write-Host -NoNewline "  $pkg`: "
     & $QiNative test (Join-Path $Root "libraries\qi_ext\$pkg")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-Write-Host "=== [5/12] 6-Domain AI Security Pack Golden Replay (26/26) ==="
+Write-Host "=== [5/13] 6-Domain AI Security Pack Golden Replay (26/26) ==="
 & $QiNative replay --source (Join-Path $Root "policies\ai_agent_security_pack.qi") --dataset (Join-Path $Root "policies\golden_ai_agent_security_pack.jsonl") --jobs 1 --json
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [6/12] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
+Write-Host "=== [6/13] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
 & $QiVerify sdk-gate $QiDll
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [7/12] Full 103,575-Char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT) ==="
+Write-Host "=== [7/13] Full 103,575-Char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT) ==="
 & $QiNative hanzi5 bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative intent-bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [8/12] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ==="
+Write-Host "=== [8/13] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ==="
 & $QiNative crypto-bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [9/12] Unified Chinese Full-Stack Gate (HZ54-Turbo ver=5 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
+Write-Host "=== [9/13] Unified Chinese Full-Stack Gate (HZ54-Turbo ver=5 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
 $QiHz54  = Join-Path $Root "libraries\qi_ext\hanzi5\data\hanzi5_full.hz5"
 $JinHz54 = "F:\lianyi编程语言\assets\hanzi5_v55.hz5"
 $hQi  = (& $QiNative sha256 $QiHz54).Trim()
@@ -134,7 +136,7 @@ try {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [10/12] Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1) ==="
+Write-Host "=== [10/13] Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1) ==="
 $TmpV26 = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v26_fusion_gate"
 New-Item -ItemType Directory -Force -Path $TmpV26 | Out-Null
 try {
@@ -162,7 +164,7 @@ try {
     Remove-Item -Recurse -Force $TmpV26 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [11/12] Qi v2.7 lianyi code Workbench, Agent Core, Wave Tool & Web Guard Gate (42/42 Replays + 7/7 AVX-512F DLUT1) ==="
+Write-Host "=== [11/13] Qi v2.7 lianyi code Workbench, Agent Core, Wave Tool & Web Guard Gate (42/42 Replays + 7/7 AVX-512F DLUT1) ==="
 & $QiNative audit (Join-Path $Root "libraries\qi_ext\ui_workbench\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\ui_workbench\golden_ui_workbench.jsonl") --no-cache
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative audit (Join-Path $Root "libraries\qi_ext\agent_core\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\agent_core\golden_agent_core.jsonl") --no-cache
@@ -186,7 +188,7 @@ foreach ($tbl in @(
     }
 }
 
-Write-Host "=== [12/12] Qi v3.0 HZ55 Embodied Physics + Cooperative async/await + QIOS v7 + net_policy Gate (16/16 Replay + 7/7 AVX-512F DLUT1) ==="
+Write-Host "=== [12/13] Qi v3.0 HZ55 Embodied Physics + Cooperative async/await + QIOS v7 + net_policy Gate (16/16 Replay + 7/7 AVX-512F DLUT1) ==="
 $pPhys = (& $QiNative physics "一辆1.5吨的车在雨天以80公里每小时急刹，前面30米有行人" --json 2>&1 | Out-String)
 Write-Host ("  [HZ55 Physics] " + $pPhys.Trim())
 if ($LASTEXITCODE -ne 0 -or ($pPhys -notmatch '"safety_level":3') -or ($pPhys -notmatch '"risk_score":995')) {
@@ -229,4 +231,42 @@ try {
     Remove-Item -Recurse -Force $TmpBm -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 12/12 ZERO-RUST ZERO-PYTHON QI V3.0 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [13/13] Qi v3.1 Wusheng TTS & Speech LLM Gate (zh_tn 100/100 + speech_guard 20/20 + 2/2 CN DLUT1 + Zero-Edit CN bindgen) ==="
+& $QiNative replay --source (Join-Path $Root "libraries\qi_ext\zh_tn\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\zh_tn\golden_zh_tn_100.jsonl") --jobs auto
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $QiNative replay --source (Join-Path $Root "libraries\qi_ext\speech_guard\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\speech_guard\golden_speech_guard.jsonl") --jobs 1
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+foreach ($tbl31 in @(
+    @{ file = "libraries\qi_ext\zh_tn\src\lib.qi";        fn = "裁决规范化入口" },
+    @{ file = "libraries\qi_ext\speech_guard\src\lib.qi"; fn = "语音采样护栏裁决" }
+)) {
+    $po31 = (& $QiNative pcc-bench (Join-Path $Root $tbl31.file) --fn $tbl31.fn --iters 100000 2>&1 | Out-String)
+    $pSum31 = (($po31 -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
+    Write-Host ("  [{0}] {1}" -f $tbl31.fn, $pSum31)
+    if ($LASTEXITCODE -ne 0 -or ($po31 -notmatch "DLUT1_PCC_OK") -or ($po31 -notmatch "tamper_3of3=PASS") -or ($po31 -notmatch "parity_3way=73/73")) {
+        throw "v3.1 DLUT1 + .jinpcc gate failed on $($tbl31.fn)!"
+    }
+}
+$TmpV31 = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v31_wusheng_gate"
+New-Item -ItemType Directory -Force -Path $TmpV31 | Out-Null
+try {
+    $sgBr = Join-Path $TmpV31 "speech_guard_bridge.lyi"
+    & $QiNative bindgen (Join-Path $Root "libraries\qi_ext\speech_guard\src\lib.qi") --lang jin-bridge -o $sgBr
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $sgTxt = [System.IO.File]::ReadAllText($sgBr, [System.Text.UTF8Encoding]::new($false))
+    if (($sgTxt -notmatch "load_lybc_file_sha256") -or ($sgTxt -notmatch "load_qicart_v2_verified") -or ($sgTxt -notmatch "bridge_init_slots") -or ($sgTxt -notmatch "语音采样护栏裁决")) {
+        throw "v3.1 Chinese bindgen (speech_guard) contract mismatch!"
+    }
+    $tnBr = Join-Path $TmpV31 "zh_tn_bridge.lyi"
+    & $QiNative bindgen (Join-Path $Root "libraries\qi_ext\zh_tn\src\lib.qi") --lang jin-bridge -o $tnBr
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $tnTxt = [System.IO.File]::ReadAllText($tnBr, [System.Text.UTF8Encoding]::new($false))
+    if (($tnTxt -notmatch "裁决规范化入口") -or ($tnTxt -notmatch "normalize_zh_tts") -or ($tnTxt -notmatch "bridge_init_slots")) {
+        throw "v3.1 Dual-Track Chinese bindgen (zh_tn) contract mismatch!"
+    }
+    Write-Host "  [CN_JIN_BRIDGE_V31_OK] speech_guard_bytes=$($sgTxt.Length) zh_tn_bytes=$($tnTxt.Length)"
+} finally {
+    Remove-Item -Recurse -Force $TmpV31 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 13/13 ZERO-RUST ZERO-PYTHON QI V3.1 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
