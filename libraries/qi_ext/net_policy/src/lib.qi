@@ -1,0 +1,51 @@
+module qi_ext.net_policy
+
+import qi_ext.net_policy.cookie_rfc6265 as ck
+import qi_ext.net_policy.http_pool_retry as hp
+import qi_ext.net_policy.wbi_sign_template as wb
+import qi_ext.net_policy.ghlink_v3_route as gh
+
+pub fun net_policy_version() -> Int {
+    return 300
+}
+
+// Replay wrappers for 100% deterministic `qi-native replay` verification across all 4 policies
+pub fun replay_cookie_code(
+    is_https: Int, is_js: Int, sec: Int, ho: Int, ss: Int, xsite: Int, safe_nav: Int, flags: Int
+) -> Int {
+    let d = ck.guard_cookie_rfc6265(ck.CookieGuardFrame64(
+        is_https: is_https, is_js_access: is_js, cookie_secure: sec, cookie_http_only: ho,
+        same_site_mode: ss, is_cross_site: xsite, is_safe_nav: safe_nav, flags_and_age: flags
+    ))
+    return d.allow * 100000 + d.reason_code
+}
+
+pub fun replay_http_code(
+    proto: Int, idemp: Int, z_rtt: Int, status: Int, att: Int, act_s: Int, max_s: Int, qfail: Int
+) -> Int {
+    let d = hp.decide_http_pool_retry(hp.HttpPoolRetryFrame64(
+        proto_ver: proto, is_idempotent: idemp, is_zero_rtt: z_rtt, http_status: status,
+        attempt: att, active_streams: act_s, max_streams: max_s, quic_fail_streak: qfail
+    ))
+    return d.action * 100000 + d.next_proto * 10000 + d.reason_code
+}
+
+pub fun replay_wbi_code(
+    klen: Int, kage: Int, skew: Int, pcnt: Int, bad: Int, https: Int
+) -> Int {
+    let d = wb.guard_wbi_sign_req(wb.WbiSignFrame64(
+        key_len: klen, key_age_sec: kage, wts_skew_sec: skew, param_count: pcnt,
+        has_bad_chars: bad, is_https: https, reserved0: 0, reserved1: 0
+    ))
+    return d.allow * 100000 + d.reason_code
+}
+
+pub fun replay_ghlink_code(
+    drtt: Int, dloss: Int, rrtt: Int, rloss: Int, jit: Int, cls: Int, cur: Int, nat: Int
+) -> Int {
+    let d = gh.route_ghlink_v3(gh.GhlinkNetFrame64(
+        direct_rtt_ms: drtt, direct_loss_bps: dloss, relay_rtt_ms: rrtt, relay_loss_bps: rloss,
+        jitter_ms: jit, traffic_class: cls, cur_track: cur, nat_symmetric: nat
+    ))
+    return d.track * 1000000 + d.fec_parity_pct * 10000 + d.reason_code
+}

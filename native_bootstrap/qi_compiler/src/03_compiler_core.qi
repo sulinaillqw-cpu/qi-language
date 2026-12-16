@@ -1101,8 +1101,8 @@ fun prescan_struct_names(st_in: Comp) -> Comp {
             }
         } else if k == 16 {
             st = skip_const_decl(st)
-        } else if k == 4 {
-            // Skip fun header until `{`, then skip block (zero per-token Comp allocation!)
+        } else if k == 4 || (k == 1 && st.toks[st.pos].s == "async" && peek_k_at(st, 1) == 4) {
+            // Skip [async] fun header until `{`, then skip block (zero per-token Comp allocation!)
             let fp = st.pos + 1
             while fp < st.tok_cnt && st.toks[fp].k != 22 && st.toks[fp].k != 99 {
                 fp = fp + 1
@@ -1342,8 +1342,11 @@ fun prescan_decls(st_in: Comp) -> Comp {
                 pending_req_size: ec.pending_req_size,
                 fn_h_head: ec.fn_h_head, fn_h_next: ec.fn_h_next, st_h_head: ec.st_h_head, st_h_next: ec.st_h_next
             ))
-        } else if k == 4 {
-            // Parse fun signature & save body position (or register generic fun template `fun name<T>(...)`!)
+        } else if k == 4 || (k == 1 && st.toks[st.pos].s == "async" && peek_k_at(st, 1) == 4) {
+            // Parse [async] fun signature & save body position (or register generic fun template `fun name<T>(...)`!)
+            if k == 1 {
+                st = set_pos(st, st.pos + 1)
+            }
             st = set_pos(st, st.pos + 1)
             if peek_k(st) != 1 { return fail_comp(st, "expected function name") }
             let fn_name = st.toks[st.pos].s
@@ -4369,6 +4372,82 @@ fun compile_unary(st_in: Comp) -> Comp {
         st = emit(st, 20, -1, 0, "")
         st = emit(st, 85, 0, 0, "")
         return set_last_ty(st, 3)
+    }
+    if k == 1 && st.toks[st.pos].s == "await" {
+        let nk_aw = peek_k_at(st, 1)
+        if nk_aw == 1 || nk_aw == 2 || nk_aw == 3 || nk_aw == 11 || nk_aw == 12 || nk_aw == 20 || nk_aw == 24 || nk_aw == 38 || nk_aw == 49 || nk_aw == 53 || nk_aw == 54 {
+            // Qi v3.0 Deterministic Cooperative Stackless `await` / `等待` lowering:
+            //   - On any `Poll*` struct `{ status: Int, value: T, wait_id: Int }`:
+            //       if status != 1 (PENDING / CANCELLED / CLOSED) -> early-return Poll (supports cross-Poll* propagation!)
+            //       else -> unwrap `.value` cleanly!
+            //   - Zero hidden OS threads, 100% deterministic fuel & offline replay, 0 .lybc v17 breakage!
+            st = set_pos(st, st.pos + 1)
+            st = compile_unary(st)
+            if !st.ok { return st }
+            let ety_aw = st.last_ty
+            if ety_aw >= 100 && ety_aw < 200 && st.ext.st_kind[ety_aw - 100] == 1 {
+                let psid = ety_aw - 100
+                let f_st = find_field(st, psid, "status")
+                let f_vl = find_field(st, psid, "value")
+                let f_wi = find_field(st, psid, "wait_id")
+                if f_st >= 0 && f_vl >= 0 && f_wi >= 0 && st.fld_types[st.st_fstart[psid] + f_st] == 3 {
+                    let val_ty = st.fld_types[st.st_fstart[psid] + f_vl]
+                    let pslot = list_length(st.cur_loc_names)
+                    st = add_local(st, "", ety_aw)
+                    st = emit(st, 14, pslot, 0, "")
+                    st = emit(st, 15, pslot, 0, "")
+                    st = emit(st, 54, psid, f_st, "")
+                    st = emit(st, 20, 1, 0, "")
+                    st = emit(st, 30, 0, 0, "")
+                    let j_not_ready = list_length(st.ins)
+                    st = emit(st, 16, 0, 0, "")
+                    // Ready path: jump over early yield
+                    let j_to_ready = list_length(st.ins)
+                    st = emit(st, 17, 0, 0, "")
+                    // Yield path (status != 1): propagate PENDING / CANCELLED / CLOSED
+                    st = patch_jump(st, j_not_ready, cur_local_pc(st))
+                    if st.cur_ret == ety_aw {
+                        st = emit(st, 15, pslot, 0, "")
+                        st = emit(st, 11, 0, 0, "")
+                    } else if st.cur_ret >= 100 && st.cur_ret < 200 && st.ext.st_kind[st.cur_ret - 100] == 1 {
+                        let rsid = st.cur_ret - 100
+                        let rf_st = find_field(st, rsid, "status")
+                        let rf_vl = find_field(st, rsid, "value")
+                        let rf_wi = find_field(st, rsid, "wait_id")
+                        if rf_st == 0 && rf_vl == 1 && rf_wi == 2 && st.st_fcnt[rsid] == 3 {
+                            let r_vty = st.fld_types[st.st_fstart[rsid] + 1]
+                            st = emit(st, 15, pslot, 0, "")
+                            st = emit(st, 54, psid, f_st, "")
+                            if r_vty == 1 {
+                                st = emit(st, 1, 0, 0, "")
+                            } else if r_vty == 2 {
+                                st = emit(st, 2, 0, 0, "")
+                            } else if r_vty == 3 {
+                                st = emit(st, 20, 0, 0, "")
+                            } else if r_vty == 8 {
+                                st = emit(st, 60, 0, 0, "")
+                            } else {
+                                return fail_comp(st, "QI4702: cross-type await requires primitive Poll return value type")
+                            }
+                            st = emit(st, 15, pslot, 0, "")
+                            st = emit(st, 54, psid, f_wi, "")
+                            st = emit(st, 52, rsid, 0, "")
+                            st = emit(st, 11, 0, 0, "")
+                        } else {
+                            return fail_comp(st, "QI4701: await on Poll type requires enclosing Poll return type {status, value, wait_id}")
+                        }
+                    } else {
+                        return fail_comp(st, "QI4701: await on Poll type requires enclosing Poll return type")
+                    }
+                    // Ready path: unwrap `.value`
+                    st = patch_jump(st, j_to_ready, cur_local_pc(st))
+                    st = emit(st, 15, pslot, 0, "")
+                    st = emit(st, 54, psid, f_vl, "")
+                    return set_last_ty(st, val_ty)
+                }
+            }
+            return st
+        }
     }
     return compile_postfix(st)
 }

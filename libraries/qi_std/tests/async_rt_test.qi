@@ -1,0 +1,95 @@
+import qi_std.async_rt as ar
+
+// English `async fun` + cross-type `await` (awaits PollStr inside async fun -> PollInt!)
+pub async fun download_chunk_len(ch: ar.ChannelStr, tok: ar.CancelToken, now_tick: Int) -> ar.PollInt {
+    let r = ar.chan_str_try_recv(ch, tok, now_tick)
+    let chunk = await r.poll
+    return ar.poll_int_ready(string_length(chunk))
+}
+
+// Chinese bilingual `异步 函数` + `等待` — compiles to identical bytecode!
+公开 异步 函数 统计双分片总长(流: ar.TextStream, 令牌: ar.CancelToken, 当前刻: 整数) -> ar.PollInt {
+    变量 步1 = ar.stream_next(流, 令牌, 当前刻)
+    变量 片1 = 等待 步1.poll
+    变量 步2 = ar.stream_next(步1.stream, 令牌, 当前刻)
+    变量 片2 = 等待 步2.poll
+    返回 ar.poll_int_ready(string_length(片1) + string_length(片2))
+}
+
+pub fun main() {
+    let tok = ar.cancel_token_new(1, 1, 100)
+
+    // 1. Bounded ChannelInt backpressure & FIFO ordering
+    let ci = ar.chan_int_new(10, 2)
+    let s1 = ar.chan_int_try_send(ci, 101, tok, 1)
+    assert(s1.poll.status == ar.POLL_READY)
+    let s2 = ar.chan_int_try_send(s1.chan, 202, tok, 2)
+    assert(s2.poll.status == ar.POLL_READY)
+    // 3rd push into cap=2 channel -> deterministic PENDING(wait_id=10) backpressure!
+    let s3 = ar.chan_int_try_send(s2.chan, 303, tok, 3)
+    assert(s3.poll.status == ar.POLL_PENDING)
+    assert(s3.poll.wait_id == 10)
+    let r1 = ar.chan_int_try_recv(s2.chan, tok, 4)
+    assert(r1.poll.status == ar.POLL_READY && r1.poll.value == 101)
+    let r2 = ar.chan_int_try_recv(r1.chan, tok, 5)
+    assert(r2.poll.status == ar.POLL_READY && r2.poll.value == 202)
+    // Empty open channel -> PENDING; after close -> CLOSED
+    let r3 = ar.chan_int_try_recv(r2.chan, tok, 6)
+    assert(r3.poll.status == ar.POLL_PENDING)
+    let ci_closed = ar.chan_int_close(r2.chan)
+    let r4 = ar.chan_int_try_recv(ci_closed, tok, 7)
+    assert(r4.poll.status == ar.POLL_CLOSED)
+
+    // 2. Real cross-type `async fun` + `await`: PENDING -> READY -> CANCELLED
+    let cs0 = ar.chan_str_new(20, 4)
+    let p_pend = download_chunk_len(cs0, tok, 10)
+    assert(p_pend.status == ar.POLL_PENDING)
+    assert(p_pend.wait_id == 20)
+
+    let cs1 = ar.chan_str_try_send(cs0, "lianyiOS-RippleSurf", tok, 11).chan
+    let p_ok = download_chunk_len(cs1, tok, 12)
+    assert(p_ok.status == ar.POLL_READY)
+    assert(p_ok.value == 19)
+
+    // Explicit cancellation + deadline tick cancellation
+    let tok_dead = ar.cancel_token_cancel(tok, 777)
+    let p_can = download_chunk_len(cs1, tok_dead, 13)
+    assert(p_can.status == ar.POLL_CANCELLED)
+    assert(p_can.wait_id == 777)
+
+    let p_exp = download_chunk_len(cs1, tok, 100)
+    assert(p_exp.status == ar.POLL_CANCELLED)
+    assert(p_exp.wait_id == 1002)
+
+    // 3. Chinese `异步 函数` + `等待` over TextStream (partial stream yields PENDING, full stream yields READY!)
+    let st_partial = ar.stream_new(30, ["chunk1"], false)
+    let sp1 = 统计双分片总长(st_partial, tok, 20)
+    assert(sp1.status == ar.POLL_PENDING)
+    assert(sp1.wait_id == 30)
+
+    let st_full = ar.stream_new(31, ["hello-", "world!"], true)
+    let sp2 = 统计双分片总长(st_full, tok, 21)
+    assert(sp2.status == ar.POLL_READY)
+    assert(sp2.value == 12)
+
+    // 4. Cooperative scheduler admission policy table (UI preemption vs BG defer vs cancel abort)
+    let d_ui = ar.schedule_async_poll(ar.AsyncTaskFrame64(
+        task_priority: 3, cancelled: 0, deadline_expired: 0, fuel_remaining: 50000,
+        pending_polls: 1, wait_ready: 1, frame_budget_us: 1500, queue_depth: 8
+    ))
+    assert(d_ui.action == 1 && d_ui.grant_fuel == 200000)
+
+    let d_bg = ar.schedule_async_poll(ar.AsyncTaskFrame64(
+        task_priority: 0, cancelled: 0, deadline_expired: 0, fuel_remaining: 50000,
+        pending_polls: 1, wait_ready: 1, frame_budget_us: 1500, queue_depth: 8
+    ))
+    assert(d_bg.action == 2 && d_bg.reason_code == 1005)
+
+    let d_can = ar.schedule_async_poll(ar.AsyncTaskFrame64(
+        task_priority: 3, cancelled: 1, deadline_expired: 0, fuel_remaining: 50000,
+        pending_polls: 0, wait_ready: 1, frame_budget_us: 12000, queue_depth: 1
+    ))
+    assert(d_can.action == 0 && d_can.reason_code == 1001)
+
+    println("ASYNC_RT_COOPERATIVE_AWAIT_OK")
+}

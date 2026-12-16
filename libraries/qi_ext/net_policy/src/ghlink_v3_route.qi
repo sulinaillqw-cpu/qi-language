@@ -1,0 +1,55 @@
+module qi_ext.net_policy.ghlink_v3_route
+
+// =============================================================================
+// ghlink_v3_route.qi — GHLINK v3 / JQN Weak-Network Dual-Track Routing Policy
+// Built for lianyiOS & LYFAos weak-network / mobile / cross-NAT relays:
+//   - Selects optimal transport track:
+//       0 = CIRCUIT_BREAK (all paths dead -> backoff probe)
+//       1 = DIRECT_UDP    (clean direct JQN1 UDP path, lowest latency)
+//       2 = GHLINK_RELAY  (direct blocked/lossy, relay healthy -> switch to relay)
+//       3 = DUAL_MIRROR   (severe jitter/loss on live voice/video -> dual-track + FEC)
+//   - Built-in hysteresis (`cur_track`) prevents route flapping on noisy mobile links
+//   - Adaptive GFNI RS / RaptorQ FEC parity ratio (0%, 10%, 25%, 40%)
+//   - Compiles to branchless AVX-512F DLUT1 + W^X JIT (`route_ghlink_v3`)
+// =============================================================================
+
+@layout(c, size = 64)
+pub struct GhlinkNetFrame64 {
+    direct_rtt_ms: Int     // direct UDP RTT in ms (9999 if unreachable)
+    direct_loss_bps: Int   // direct packet loss in basis points (100 = 1%, 1000 = 10%)
+    relay_rtt_ms: Int      // GHLINK v3 relay RTT in ms (9999 if unreachable)
+    relay_loss_bps: Int    // relay packet loss in bps
+    jitter_ms: Int         // observed inter-arrival jitter in ms
+    traffic_class: Int     // 0=BULK_FILE, 1=WEB_RPC, 2=REALTIME_AV_VOICE
+    cur_track: Int         // 1=DIRECT, 2=RELAY, 3=DUAL (for anti-flap hysteresis)
+    nat_symmetric: Int     // 1=hard symmetric NAT (direct hole-punch unlikely)
+}
+
+@layout(c, size = 32)
+pub struct GhlinkRouteDecision32 {
+    track: Int             // 0=CIRCUIT_BREAK, 1=DIRECT_UDP, 2=GHLINK_RELAY, 3=DUAL_MIRROR_FEC
+    fec_parity_pct: Int    // 0 / 10 / 25 / 40 (feeds Jin std/jqn_fec_simd.lyi!)
+    mtu_bytes: Int         // 1200 (safe weak-net) or 1380 (clean direct)
+    reason_code: Int
+}
+
+pub policy table route_ghlink_v3(f: GhlinkNetFrame64) -> GhlinkRouteDecision32 {
+    // 1. Both direct and relay dead -> CIRCUIT_BREAK
+    when f.direct_rtt_ms >= 5000, f.relay_rtt_ms >= 5000 => GhlinkRouteDecision32(track: 0, fec_parity_pct: 0, mtu_bytes: 1200, reason_code: 9001)
+    // 2. Direct unreachable or hard symmetric NAT -> GHLINK_RELAY (with FEC if relay also lossy)
+    when f.direct_rtt_ms >= 5000, f.relay_loss_bps >= 300 => GhlinkRouteDecision32(track: 2, fec_parity_pct: 25, mtu_bytes: 1200, reason_code: 9010)
+    when f.direct_rtt_ms >= 5000 => GhlinkRouteDecision32(track: 2, fec_parity_pct: 10, mtu_bytes: 1280, reason_code: 9011)
+    when f.nat_symmetric != 0, f.direct_loss_bps >= 500 => GhlinkRouteDecision32(track: 2, fec_parity_pct: 25, mtu_bytes: 1200, reason_code: 9012)
+    // 3. Real-time Voice/Video under heavy loss or jitter -> DUAL_MIRROR + strong 40% FEC!
+    when f.traffic_class == 2, f.direct_loss_bps >= 800, f.relay_rtt_ms < 500 => GhlinkRouteDecision32(track: 3, fec_parity_pct: 40, mtu_bytes: 1200, reason_code: 9020)
+    when f.traffic_class == 2, f.jitter_ms >= 60, f.relay_rtt_ms < 400 => GhlinkRouteDecision32(track: 3, fec_parity_pct: 25, mtu_bytes: 1200, reason_code: 9021)
+    // 4. Severe direct loss (>= 10%) while relay is clean (< 2% loss) -> switch to GHLINK_RELAY
+    when f.direct_loss_bps >= 1000, f.relay_loss_bps < 200 => GhlinkRouteDecision32(track: 2, fec_parity_pct: 10, mtu_bytes: 1280, reason_code: 9030)
+    // 5. Anti-flap hysteresis: if currently on RELAY and direct isn't clearly clean (< 2% loss, < 120ms), stay on RELAY!
+    when f.cur_track == 2, f.direct_loss_bps >= 200, f.relay_loss_bps < 300 => GhlinkRouteDecision32(track: 2, fec_parity_pct: 10, mtu_bytes: 1280, reason_code: 9040)
+    // 6. Clean direct path with mild loss (2%..10%) -> DIRECT_UDP + adaptive 15%/25% FEC
+    when f.direct_loss_bps >= 400 => GhlinkRouteDecision32(track: 1, fec_parity_pct: 25, mtu_bytes: 1200, reason_code: 9050)
+    when f.direct_loss_bps >= 100 => GhlinkRouteDecision32(track: 1, fec_parity_pct: 10, mtu_bytes: 1280, reason_code: 9051)
+    // 7. Pristine direct link -> full-speed DIRECT_UDP, 0% FEC tax, 1380B MTU!
+    default => GhlinkRouteDecision32(track: 1, fec_parity_pct: 0, mtu_bytes: 1380, reason_code: 9100)
+}

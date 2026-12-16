@@ -1,0 +1,5 @@
+[package]
+name = "qi_ext.net_policy"
+version = "3.0.0"
+edition = "2026"
+description = "Official Qi v3.0 browser & weak-network policy pack for lianyiOS (RFC 6265 Cookies, HTTP/2-3 Pool & Retry, WBI Signing, GHLINK v3 / JQN Dual-Track Routing)"

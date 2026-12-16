@@ -1,0 +1,293 @@
+module qi_ext.ui_workbench.qios_v7
+
+// =============================================================================
+// qi_ext.ui_workbench.qios_v7 — QIOS UI ABI v7 Declarative Layout & Event Contract
+// Built for lianyiOS (bare-metal #45, desktop RippleSurf/Player/Files, mobile):
+//   - Declarative UI node tree (`FlexRow` / `FlexCol` / `Grid` / `Scroll` / `Overlay`)
+//   - Integer Style Tokens (`StyleToken64`, 0 floating-point drift across platforms)
+//   - Deterministic integer Flex & Grid pixel box solver (Jin rasterizer consumes boxes directly!)
+//   - Event callback binding + AVX-512F DLUT1 generation-safe event gate (`guard_qios_v7_event`)
+//   - Minimal incremental Diff patch stream (`QiosPatch7`) for zero-overdraw rendering
+// =============================================================================
+
+pub const LAYOUT_FLEX_ROW: Int = 1
+pub const LAYOUT_FLEX_COL: Int = 2
+pub const LAYOUT_GRID: Int = 3
+pub const LAYOUT_OVERLAY: Int = 4
+pub const LAYOUT_SCROLL: Int = 5
+
+pub const JUSTIFY_START: Int = 0
+pub const JUSTIFY_CENTER: Int = 1
+pub const JUSTIFY_END: Int = 2
+pub const JUSTIFY_SPACE_BETWEEN: Int = 3
+
+pub const EVT_CLICK: Int = 1
+pub const EVT_INPUT: Int = 2
+pub const EVT_SCROLL: Int = 3
+pub const EVT_KEY: Int = 4
+pub const EVT_RESIZE: Int = 5
+pub const EVT_SUBMIT: Int = 6
+
+pub const OP_CREATE: Int = 1
+pub const OP_UPDATE_TEXT: Int = 2
+pub const OP_UPDATE_STYLE: Int = 3
+pub const OP_UPDATE_LAYOUT: Int = 4
+pub const OP_BIND_EVENT: Int = 5
+pub const OP_REMOVE: Int = 6
+
+@layout(c, size = 64)
+pub struct StyleToken64 {
+    bg_rgba: Int
+    fg_rgba: Int
+    border_rgba: Int
+    radius_px: Int
+    pad_x: Int
+    pad_y: Int
+    font_px_weight: Int    // low16=font_px, bits16..31=weight(400..700)
+    z_layer: Int
+}
+
+@layout(c, size = 64)
+pub struct FlexGridSpec64 {
+    layout_mode: Int       // 1=FLEX_ROW, 2=FLEX_COL, 3=GRID, 4=OVERLAY, 5=SCROLL
+    justify: Int
+    align: Int
+    gap_px: Int
+    grid_cols: Int
+    min_w: Int
+    max_w: Int
+    flex_grow: Int
+}
+
+@layout(c, size = 64)
+pub struct UiEventFrame64 {
+    event_kind: Int        // 1..6 (CLICK/INPUT/SCROLL/KEY/RESIZE/SUBMIT)
+    node_id: Int
+    callback_id: Int
+    x: Int
+    y: Int
+    bounds_ok: Int         // 1 if hit-test inside viewport/node clip box
+    stale_gen: Int         // 1 if event_gen < current_generation (late async/stale frame!)
+    draft_protected: Int   // 1 if target input holds active user draft
+}
+
+@layout(c, size = 32)
+pub struct UiEventDecision32 {
+    allow: Int             // 0=DROP, 1=DISPATCH
+    dispatch_cb: Int       // callback_id to invoke in Qi/Jin handler table
+    dirty_flags: Int       // bit0=REPAINT(1), bit1=RELAYOUT(2), bit2=SCROLL(4), bit3=COMMIT(8)
+    reason_code: Int
+}
+
+// AVX-512F DLUT1 / W^X JIT verifiable UI event gate (0 B drift, nanosecond dispatch!)
+pub policy table guard_qios_v7_event(ev: UiEventFrame64) -> UiEventDecision32 {
+    when ev.stale_gen != 0 => UiEventDecision32(allow: 0, dispatch_cb: 0, dirty_flags: 0, reason_code: 7001)
+    when ev.node_id <= 0 => UiEventDecision32(allow: 0, dispatch_cb: 0, dirty_flags: 0, reason_code: 7002)
+    when ev.callback_id <= 0, ev.event_kind != 5 => UiEventDecision32(allow: 0, dispatch_cb: 0, dirty_flags: 0, reason_code: 7003)
+    when ev.event_kind == 1, ev.bounds_ok == 0 => UiEventDecision32(allow: 0, dispatch_cb: 0, dirty_flags: 0, reason_code: 7004)
+    when ev.event_kind == 5 => UiEventDecision32(allow: 1, dispatch_cb: ev.callback_id, dirty_flags: 3, reason_code: 7105)
+    when ev.event_kind == 3 => UiEventDecision32(allow: 1, dispatch_cb: ev.callback_id, dirty_flags: 5, reason_code: 7103)
+    when ev.event_kind == 2, ev.draft_protected != 0 => UiEventDecision32(allow: 1, dispatch_cb: ev.callback_id, dirty_flags: 1, reason_code: 7102)
+    when ev.event_kind == 6 => UiEventDecision32(allow: 1, dispatch_cb: ev.callback_id, dirty_flags: 9, reason_code: 7106)
+    when ev.event_kind == 1 => UiEventDecision32(allow: 1, dispatch_cb: ev.callback_id, dirty_flags: 1, reason_code: 7101)
+    when ev.event_kind == 4 => UiEventDecision32(allow: 1, dispatch_cb: ev.callback_id, dirty_flags: 1, reason_code: 7104)
+    default => UiEventDecision32(allow: 0, dispatch_cb: 0, dirty_flags: 0, reason_code: 7099)
+}
+
+// Built-in theme presets ("雪白丹顶鹤" Snow Crane + "深空裸机" Bare-Metal Dark)
+pub fun token_snow_crane_surface() -> StyleToken64 {
+    return StyleToken64(
+        bg_rgba: 0xFAFBFDFF,
+        fg_rgba: 0x161922FF,
+        border_rgba: 0xE2E8F0FF,
+        radius_px: 10,
+        pad_x: 16,
+        pad_y: 12,
+        font_px_weight: (500 << 16) | 15,
+        z_layer: 0
+    )
+}
+
+pub fun token_snow_crane_accent() -> StyleToken64 {
+    return StyleToken64(
+        bg_rgba: 0xD93829FF,
+        fg_rgba: 0xFFFFFFFF,
+        border_rgba: 0xB91C1CFF,
+        radius_px: 8,
+        pad_x: 14,
+        pad_y: 8,
+        font_px_weight: (600 << 16) | 14,
+        z_layer: 1
+    )
+}
+
+pub fun token_baremetal_dark() -> StyleToken64 {
+    return StyleToken64(
+        bg_rgba: 0x0F172AFF,
+        fg_rgba: 0xF8FAFCFF,
+        border_rgba: 0x334155FF,
+        radius_px: 6,
+        pad_x: 12,
+        pad_y: 10,
+        font_px_weight: (500 << 16) | 14,
+        z_layer: 0
+    )
+}
+
+pub struct QiosNode7 {
+    node_id: Int
+    kind: Int
+    text: String
+    style_id: Int
+    layout_mode: Int
+    base_w: Int
+    base_h: Int
+    flex_grow: Int
+    on_click_cb: Int
+    on_input_cb: Int
+}
+
+pub struct LayoutBox {
+    node_id: Int
+    x: Int
+    y: Int
+    w: Int
+    h: Int
+}
+
+pub struct QiosPatch7 {
+    op: Int
+    node_id: Int
+    arg0: Int
+    arg1: Int
+    text: String
+}
+
+// Deterministic Integer Flex-Row Solver (exact pixel distribution, zero float drift!)
+pub fun solve_flex_row(
+    vx: Int, vy: Int, vw: Int, vh: Int,
+    pad_x: Int, pad_y: Int, gap: Int,
+    children: List<QiosNode7>
+) -> List<LayoutBox> {
+    let n = list_length(children)
+    let out: List<LayoutBox> = []
+    if n == 0 { return out }
+    let inner_w = vw - pad_x * 2
+    let inner_h = vh - pad_y * 2
+    if inner_w < 0 { inner_w = 0 }
+    if inner_h < 0 { inner_h = 0 }
+
+    let total_base = 0
+    let total_grow = 0
+    let i = 0
+    while i < n {
+        total_base = total_base + children[i].base_w
+        total_grow = total_grow + children[i].flex_grow
+        i = i + 1
+    }
+    let total_gaps = if n > 1 { gap * (n - 1) } else { 0 }
+    let free_w = inner_w - total_base - total_gaps
+    if free_w < 0 { free_w = 0 }
+
+    let cur_x = vx + pad_x
+    let j = 0
+    while j < n {
+        let ch = children[j]
+        let extra = if total_grow > 0 && ch.flex_grow > 0 { (free_w * ch.flex_grow) / total_grow } else { 0 }
+        let cw = ch.base_w + extra
+        let ch_h = if ch.base_h > 0 && ch.base_h <= inner_h { ch.base_h } else { inner_h }
+        out = list_append(out, LayoutBox(node_id: ch.node_id, x: cur_x, y: vy + pad_y, w: cw, h: ch_h))
+        cur_x = cur_x + cw + gap
+        j = j + 1
+    }
+    return out
+}
+
+// Deterministic Integer N-Column Grid Solver (ideal for file managers, app launchers, media grids!)
+pub fun solve_grid(
+    vx: Int, vy: Int, vw: Int,
+    pad_x: Int, pad_y: Int, gap: Int,
+    cols: Int, row_h: Int,
+    children: List<QiosNode7>
+) -> List<LayoutBox> {
+    let eff_cols = if cols < 1 { 1 } else { cols }
+    let n = list_length(children)
+    let out: List<LayoutBox> = []
+    if n == 0 { return out }
+    let inner_w = vw - pad_x * 2 - gap * (eff_cols - 1)
+    if inner_w < eff_cols { inner_w = eff_cols }
+    let cell_w = inner_w / eff_cols
+    let i = 0
+    while i < n {
+        let r = i / eff_cols
+        let c = i % eff_cols
+        let bx = vx + pad_x + c * (cell_w + gap)
+        let by = vy + pad_y + r * (row_h + gap)
+        out = list_append(out, LayoutBox(node_id: children[i].node_id, x: bx, y: by, w: cell_w, h: row_h))
+        i = i + 1
+    }
+    return out
+}
+
+// Incremental Tree Diff (emits ONLY changed properties/nodes -> Jin GPU/framebuffer zero-overdraw!)
+pub fun diff_qios_v7_trees(old_nodes: List<QiosNode7>, new_nodes: List<QiosNode7>) -> List<QiosPatch7> {
+    let patches: List<QiosPatch7> = []
+    let n_old = list_length(old_nodes)
+    let n_new = list_length(new_nodes)
+
+    // 1. Create or update nodes present in new_nodes
+    let i = 0
+    while i < n_new {
+        let nn = new_nodes[i]
+        let found = -1
+        let j = 0
+        while j < n_old {
+            if old_nodes[j].node_id == nn.node_id {
+                found = j
+                break
+            }
+            j = j + 1
+        }
+        if found < 0 {
+            patches = list_append(patches, QiosPatch7(op: OP_CREATE, node_id: nn.node_id, arg0: nn.kind, arg1: nn.style_id, text: nn.text))
+            if nn.on_click_cb > 0 || nn.on_input_cb > 0 {
+                patches = list_append(patches, QiosPatch7(op: OP_BIND_EVENT, node_id: nn.node_id, arg0: nn.on_click_cb, arg1: nn.on_input_cb, text: ""))
+            }
+        } else {
+            let on = old_nodes[found]
+            if on.text != nn.text {
+                patches = list_append(patches, QiosPatch7(op: OP_UPDATE_TEXT, node_id: nn.node_id, arg0: 0, arg1: 0, text: nn.text))
+            }
+            if on.style_id != nn.style_id {
+                patches = list_append(patches, QiosPatch7(op: OP_UPDATE_STYLE, node_id: nn.node_id, arg0: nn.style_id, arg1: 0, text: ""))
+            }
+            if on.base_w != nn.base_w || on.base_h != nn.base_h || on.flex_grow != nn.flex_grow {
+                patches = list_append(patches, QiosPatch7(op: OP_UPDATE_LAYOUT, node_id: nn.node_id, arg0: nn.base_w, arg1: nn.base_h, text: ""))
+            }
+            if on.on_click_cb != nn.on_click_cb || on.on_input_cb != nn.on_input_cb {
+                patches = list_append(patches, QiosPatch7(op: OP_BIND_EVENT, node_id: nn.node_id, arg0: nn.on_click_cb, arg1: nn.on_input_cb, text: ""))
+            }
+        }
+        i = i + 1
+    }
+
+    // 2. Remove nodes deleted from new_nodes
+    let k = 0
+    while k < n_old {
+        let oid = old_nodes[k].node_id
+        let still_there = false
+        let m = 0
+        while m < n_new {
+            if new_nodes[m].node_id == oid {
+                still_there = true
+                break
+            }
+            m = m + 1
+        }
+        if !still_there {
+            patches = list_append(patches, QiosPatch7(op: OP_REMOVE, node_id: oid, arg0: 0, arg1: 0, text: ""))
+        }
+        k = k + 1
+    }
+    return patches
+}

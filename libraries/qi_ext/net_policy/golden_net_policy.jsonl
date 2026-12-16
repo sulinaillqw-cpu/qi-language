@@ -1,0 +1,16 @@
+{"id":"ck01_valid_https_cookie","function":"replay_cookie_code","args":[1,0,1,1,1,0,1,0],"expected":100000,"expected_outcome":"ok"}
+{"id":"ck02_block_httponly_js","function":"replay_cookie_code","args":[1,1,1,1,1,0,1,0],"expected":62656,"expected_outcome":"ok"}
+{"id":"ck03_block_secure_over_http","function":"replay_cookie_code","args":[0,0,1,0,1,0,1,0],"expected":62657,"expected_outcome":"ok"}
+{"id":"ck04_block_public_suffix","function":"replay_cookie_code","args":[1,0,1,0,1,0,1,4],"expected":62653,"expected_outcome":"ok"}
+{"id":"ck05_evict_expired","function":"replay_cookie_code","args":[1,0,1,0,1,0,1,1],"expected":262655,"expected_outcome":"ok"}
+{"id":"hp01_block_post_0rtt","function":"replay_http_code","args":[3,0,1,0,0,1,100,0],"expected":33001,"expected_outcome":"ok"}
+{"id":"hp02_h3_fallback_h2","function":"replay_http_code","args":[3,1,0,-1,1,0,100,2],"expected":423002,"expected_outcome":"ok"}
+{"id":"hp03_retry_503_idemp","function":"replay_http_code","args":[2,1,0,503,0,4,100,0],"expected":323030,"expected_outcome":"ok"}
+{"id":"hp04_pool_new_conn","function":"replay_http_code","args":[2,1,0,0,0,100,100,0],"expected":223102,"expected_outcome":"ok"}
+{"id":"wb01_valid_wbi_sign","function":"replay_wbi_code","args":[64,120,5,4,0,1],"expected":100000,"expected_outcome":"ok"}
+{"id":"wb02_refresh_stale_key","function":"replay_wbi_code","args":[64,4000,5,4,0,1],"expected":204011,"expected_outcome":"ok"}
+{"id":"wb03_block_replay_skew","function":"replay_wbi_code","args":[64,120,600,4,0,1],"expected":4012,"expected_outcome":"ok"}
+{"id":"gh01_clean_direct_udp","function":"replay_ghlink_code","args":[18,10,45,5,3,1,1,0],"expected":1009100,"expected_outcome":"ok"}
+{"id":"gh02_realtime_dual_mirror_fec40","function":"replay_ghlink_code","args":[85,1000,90,150,45,2,1,0],"expected":3409020,"expected_outcome":"ok"}
+{"id":"gh03_direct_dead_relay","function":"replay_ghlink_code","args":[9999,10000,60,50,10,1,1,1],"expected":2109011,"expected_outcome":"ok"}
+{"id":"gh04_both_dead_circuit_break","function":"replay_ghlink_code","args":[9999,10000,9999,10000,500,1,2,1],"expected":9001,"expected_outcome":"ok"}

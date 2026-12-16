@@ -1,0 +1,116 @@
+module qi_ext.net_policy.wbi_sign_template
+
+// =============================================================================
+// wbi_sign_template.qi — Deterministic WBI / API Request Signing Template & Guard
+// Built for lianyiOS RippleSurf browser media/video API integration:
+//   - Canonical 64-entry WBI mixin key permutation (`wbi_mixin_key`)
+//   - Deterministic lexicographical query parameter sorting + special char filter (`!'()*`)
+//   - Anti-replay timestamp drift & key-freshness AVX-512F DLUT1 guard (`guard_wbi_sign_req`)
+// =============================================================================
+
+@layout(c, size = 64)
+pub struct WbiSignFrame64 {
+    key_len: Int           // length of raw img_key + sub_key (must be >= 64)
+    key_age_sec: Int       // seconds since WBI key pair fetched (TTL = 3600s)
+    wts_skew_sec: Int      // abs(req_wts - now_sec), anti-replay window <= 300s
+    param_count: Int       // number of query parameters (1..64)
+    has_bad_chars: Int     // 1 if raw value contains CRLF/null injection
+    is_https: Int          // 1=HTTPS
+    reserved0: Int
+    reserved1: Int
+}
+
+@layout(c, size = 32)
+pub struct WbiSignDecision32 {
+    allow: Int             // 0=REJECT, 1=SIGN_OK, 2=REFRESH_KEYS_FIRST
+    reason_code: Int
+    max_ttl_sec: Int
+    risk_score: Int
+}
+
+pub policy table guard_wbi_sign_req(f: WbiSignFrame64) -> WbiSignDecision32 {
+    when f.is_https == 0 => WbiSignDecision32(allow: 0, reason_code: 4001, max_ttl_sec: 0, risk_score: 900)
+    when f.has_bad_chars != 0 => WbiSignDecision32(allow: 0, reason_code: 4002, max_ttl_sec: 0, risk_score: 950)
+    when f.param_count <= 0 => WbiSignDecision32(allow: 0, reason_code: 4003, max_ttl_sec: 0, risk_score: 400)
+    when f.param_count > 64 => WbiSignDecision32(allow: 0, reason_code: 4004, max_ttl_sec: 0, risk_score: 700)
+    when f.key_len < 64 => WbiSignDecision32(allow: 2, reason_code: 4010, max_ttl_sec: 0, risk_score: 500)
+    when f.key_age_sec >= 3600 => WbiSignDecision32(allow: 2, reason_code: 4011, max_ttl_sec: 0, risk_score: 300)
+    when f.wts_skew_sec > 300 => WbiSignDecision32(allow: 0, reason_code: 4012, max_ttl_sec: 0, risk_score: 850)
+    default => WbiSignDecision32(allow: 1, reason_code: 0, max_ttl_sec: 3600, risk_score: 0)
+}
+
+// Standard WBI 32-byte Mixin Key derivation from 64-byte (img_key + sub_key)
+pub fun wbi_mixin_key(orig64: String) -> String {
+    if string_length(orig64) < 64 {
+        return ""
+    }
+    let tab = [
+        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+        27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13
+    ]
+    let out = ""
+    let i = 0
+    while i < 32 {
+        let idx = tab[i]
+        out = out + string_slice_chars(orig64, idx, idx + 1)
+        i = i + 1
+    }
+    return out
+}
+
+// Filter disallowed WBI query characters `!'()*` deterministically
+pub fun wbi_filter_value(v: String) -> String {
+    let n = string_length(v)
+    let out = ""
+    let i = 0
+    while i < n {
+        let ch = string_char_at(v, i)
+        if ch != 33 && ch != 39 && ch != 40 && ch != 41 && ch != 42 {
+            out = out + string_from_char(ch)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fun str_lt(a: String, b: String) -> Bool {
+    let na = string_length(a)
+    let nb = string_length(b)
+    let m = if na < nb { na } else { nb }
+    let i = 0
+    while i < m {
+        let ca = string_char_at(a, i)
+        let cb = string_char_at(b, i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+        i = i + 1
+    }
+    return na < nb
+}
+
+// Sort key=value query segments in ascending ASCII order and join with `&`
+pub fun wbi_canonical_query(pairs_in: List<String>) -> String {
+    let arr = pairs_in
+    let n = list_length(arr)
+    let i = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            if str_lt(arr[j], arr[i]) {
+                let tmp = arr[i]
+                arr = list_set(arr, i, arr[j])
+                arr = list_set(arr, j, tmp)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let out = ""
+    let k = 0
+    while k < n {
+        if k > 0 { out = out + "&" }
+        out = out + arr[k]
+        k = k + 1
+    }
+    return out
+}

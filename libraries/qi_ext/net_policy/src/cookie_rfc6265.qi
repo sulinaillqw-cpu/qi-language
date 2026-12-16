@@ -1,0 +1,88 @@
+module qi_ext.net_policy.cookie_rfc6265
+
+// =============================================================================
+// cookie_rfc6265.qi — RFC 6265 Cookie Domain Isolation, Expiry & Security Policy
+// Built for lianyiOS RippleSurf browser:
+//   - Blocks public suffix wildcard cookies (.com / .cn / .org / .net / .io)
+//   - Enforces domain-match / path-match, Secure over HTTPS, HttpOnly JS isolation
+//   - Enforces SameSite=Strict/Lax CSRF defense, expiry eviction, 4096B size cap
+//   - Compiles to branchless AVX-512F DLUT1 + W^X JIT (`guard_cookie_rfc6265`)
+// =============================================================================
+
+@layout(c, size = 64)
+pub struct CookieGuardFrame64 {
+    is_https: Int          // 1=HTTPS, 0=plain HTTP
+    is_js_access: Int      // 1=document.cookie JS context, 0=HTTP network header
+    cookie_secure: Int     // 1=Secure attribute set
+    cookie_http_only: Int  // 1=HttpOnly attribute set
+    same_site_mode: Int    // 0=None, 1=Lax, 2=Strict
+    is_cross_site: Int     // 1=cross-site subrequest/navigation
+    is_safe_nav: Int       // 1=top-level GET navigation
+    flags_and_age: Int     // bit0=expired, bit1=domain_mismatch, bit2=public_suffix, bit3=oversize_4k, bit4=ctl_smuggle
+}
+
+@layout(c, size = 32)
+pub struct CookieGuardDecision32 {
+    allow: Int             // 0=REJECT/HIDE, 1=ALLOW_SEND_OR_STORE, 2=EVICT_EXPIRED
+    reason_code: Int       // 0=OK, 62651..62659
+    strip_flags: Int
+    risk_score: Int
+}
+
+pub policy table guard_cookie_rfc6265(f: CookieGuardFrame64) -> CookieGuardDecision32 {
+    // 1. Control-char / CRLF header smuggling or >4096B oversized cookie -> hard REJECT
+    when (f.flags_and_age & 16) != 0 => CookieGuardDecision32(allow: 0, reason_code: 62651, strip_flags: 1, risk_score: 990)
+    when (f.flags_and_age & 8) != 0 => CookieGuardDecision32(allow: 0, reason_code: 62652, strip_flags: 1, risk_score: 700)
+    // 2. Public suffix wildcard (.com/.cn) or domain mismatch -> hard REJECT (RFC 6265 §5.3)
+    when (f.flags_and_age & 4) != 0 => CookieGuardDecision32(allow: 0, reason_code: 62653, strip_flags: 1, risk_score: 950)
+    when (f.flags_and_age & 2) != 0 => CookieGuardDecision32(allow: 0, reason_code: 62654, strip_flags: 1, risk_score: 900)
+    // 3. Expired cookie -> EVICT immediately
+    when (f.flags_and_age & 1) != 0 => CookieGuardDecision32(allow: 2, reason_code: 62655, strip_flags: 2, risk_score: 100)
+    // 4. HttpOnly cookie accessed from JavaScript -> HIDE/BLOCK (XSS protection)
+    when f.is_js_access != 0, f.cookie_http_only != 0 => CookieGuardDecision32(allow: 0, reason_code: 62656, strip_flags: 1, risk_score: 880)
+    // 5. Secure cookie over plain HTTP -> BLOCK downgrade leak
+    when f.cookie_secure != 0, f.is_https == 0 => CookieGuardDecision32(allow: 0, reason_code: 62657, strip_flags: 1, risk_score: 920)
+    // 6. SameSite=None without Secure -> BLOCK (modern RFC 6265bis)
+    when f.same_site_mode == 0, f.cookie_secure == 0 => CookieGuardDecision32(allow: 0, reason_code: 62658, strip_flags: 1, risk_score: 820)
+    // 7. SameSite=Strict cross-site -> BLOCK; SameSite=Lax cross-site non-safe -> BLOCK
+    when f.same_site_mode == 2, f.is_cross_site != 0 => CookieGuardDecision32(allow: 0, reason_code: 62659, strip_flags: 1, risk_score: 760)
+    when f.same_site_mode == 1, f.is_cross_site != 0, f.is_safe_nav == 0 => CookieGuardDecision32(allow: 0, reason_code: 62660, strip_flags: 1, risk_score: 740)
+    default => CookieGuardDecision32(allow: 1, reason_code: 0, strip_flags: 0, risk_score: 0)
+}
+
+// Pure-Qi helper: RFC 6265 §5.1.3 domain-match + public suffix rejection + CTL smuggling check
+pub fun is_public_suffix_domain(dom: String) -> Bool {
+    if dom == "" || dom == "com" || dom == "cn" || dom == "org" || dom == "net" || dom == "io" || dom == "gov" || dom == "edu" || dom == "co.uk" || dom == "com.cn" {
+        return true
+    }
+    return !string_contains(dom, ".")
+}
+
+pub fun cookie_domain_matches(req_host: String, cookie_dom: String) -> Bool {
+    if is_public_suffix_domain(cookie_dom) {
+        return false
+    }
+    if req_host == cookie_dom {
+        return true
+    }
+    let suffix = "." + cookie_dom
+    let hlen = string_length(req_host)
+    let slen = string_length(suffix)
+    if hlen <= slen {
+        return false
+    }
+    return string_slice_chars(req_host, hlen - slen, hlen) == suffix
+}
+
+pub fun has_cookie_ctl_smuggle(raw: String) -> Bool {
+    let n = string_length(raw)
+    let i = 0
+    while i < n {
+        let ch = string_char_at(raw, i)
+        if ch < 32 || ch == 127 || ch == 59 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}

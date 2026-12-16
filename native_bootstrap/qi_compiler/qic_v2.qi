@@ -299,6 +299,8 @@ fun canon_zh_ident(w: String) -> String {
     if w == (string_from_char(24067) + string_from_char(23616)) { return "layout" }
     if w == (string_from_char(22823) + string_from_char(23567)) { return "size" }
     if w == (string_from_char(33258) + string_from_char(36523)) { return "self" }
+    if w == (string_from_char(24322) + string_from_char(27493)) { return "async" }
+    if w == (string_from_char(31561) + string_from_char(24453)) { return "await" }
     return w
 }
 
@@ -3560,6 +3562,13 @@ fun coerce_to_expected(st_in: Comp, actual_ty: Int, expected_ty: Int) -> Comp {
     return st_in
 }
 
+fun check_arg_type(st_in: Comp, actual_ty: Int, exp_ty: Int, ctx_name: String, arg_idx: Int) -> Comp {
+    if !st_in.ok || exp_ty < 0 || actual_ty < 0 || actual_ty == exp_ty {
+        return st_in
+    }
+    return fail_comp(st_in, "QI4102: argument " + int_to_string(arg_idx + 1) + " of " + ctx_name + " type mismatch")
+}
+
 fun resolve_mangled_type(st_in: Comp, s: String) -> Comp {
     if s == "Unit" { return set_last_ty(st_in, 0) }
     if s == "String" { return set_last_ty(st_in, 1) }
@@ -3743,7 +3752,11 @@ fun parse_type(st_in: Comp) -> Comp {
     if tname == "OptionInt" { return set_last_ty(st, 4) }
     if tname == "ResultInt" { return set_last_ty(st, 5) }
     if tname == "Float" { return set_last_ty(st, 8) }
-    if tname == "BytesView" { return set_last_ty(st, 10) }
+    if tname == "BytesView" {
+        let bv_sid = find_struct(st, "BytesView")
+        if bv_sid >= 0 { return set_last_ty(st, 100 + bv_sid) }
+        return set_last_ty(st, 10)
+    }
     if peek_k(st) == 33 {
         // On-demand generic type instantiation: `Map<K, V>`, `Set<T>`, `Option<T>`, `Result<T, E>`, ...
         st = set_pos(st, st.pos + 1)
@@ -4030,8 +4043,8 @@ fun prescan_struct_names(st_in: Comp) -> Comp {
             }
         } else if k == 16 {
             st = skip_const_decl(st)
-        } else if k == 4 {
-            // Skip fun header until `{`, then skip block (zero per-token Comp allocation!)
+        } else if k == 4 || (k == 1 && st.toks[st.pos].s == "async" && peek_k_at(st, 1) == 4) {
+            // Skip [async] fun header until `{`, then skip block (zero per-token Comp allocation!)
             let fp = st.pos + 1
             while fp < st.tok_cnt && st.toks[fp].k != 22 && st.toks[fp].k != 99 {
                 fp = fp + 1
@@ -4271,8 +4284,11 @@ fun prescan_decls(st_in: Comp) -> Comp {
                 pending_req_size: ec.pending_req_size,
                 fn_h_head: ec.fn_h_head, fn_h_next: ec.fn_h_next, st_h_head: ec.st_h_head, st_h_next: ec.st_h_next
             ))
-        } else if k == 4 {
-            // Parse fun signature & save body position (or register generic fun template `fun name<T>(...)`!)
+        } else if k == 4 || (k == 1 && st.toks[st.pos].s == "async" && peek_k_at(st, 1) == 4) {
+            // Parse [async] fun signature & save body position (or register generic fun template `fun name<T>(...)`!)
+            if k == 1 {
+                st = set_pos(st, st.pos + 1)
+            }
             st = set_pos(st, st.pos + 1)
             if peek_k(st) != 1 { return fail_comp(st, "expected function name") }
             let fn_name = st.toks[st.pos].s
@@ -6742,7 +6758,10 @@ fun compile_primary(st_in: Comp) -> Comp {
                 }
                 st = compile_expr(st)
                 st = set_hint_ty(st, prev_ha)
-                if exp_a >= 0 { st = coerce_to_expected(st, st.last_ty, exp_a) }
+                if exp_a >= 0 {
+                    st = coerce_to_expected(st, st.last_ty, exp_a)
+                    st = check_arg_type(st, st.last_ty, exp_a, name, argc)
+                }
                 argc = argc + 1
                 if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
             }
@@ -7033,9 +7052,86 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         return fail_comp(st, "unknown List method " + mname)
                     }
                 } else if base_ty >= 100 && base_ty < 200 {
-                    // Inherent `impl Type`, polymorphic `interface` method, unique `impl Iface for Type` method, or closure field!
+                    // Inherent `impl Type`, built-in `Map<K, V>` chainable methods, polymorphic `interface` method, or closure field!
                     let rsid = base_ty - 100
                     let rname = st.st_names[rsid]
+                    if string_length(rname) > 5 && string_slice_chars(rname, 0, 5) == "Map__" {
+                        let elty_mp = st.fld_types[st.st_fstart[rsid]]
+                        let elid_mp = elty_mp - 200
+                        let esid_mp = st.list_elems[elid_mp] - 100
+                        let kty_mp = st.fld_types[st.st_fstart[esid_mp]]
+                        let vty_mp = st.fld_types[st.st_fstart[esid_mp] + 1]
+                        if mname == "len" || mname == "length" {
+                            st = expect_k(st, 21, ")")
+                            st = emit(st, 54, rsid, 0, "")
+                            st = emit_ty(st, 58, elid_mp, 0, "", 3)
+                            continue
+                        }
+                        if mname == "is_empty" {
+                            st = expect_k(st, 21, ")")
+                            st = emit(st, 54, rsid, 0, "")
+                            st = emit(st, 58, elid_mp, 0, "")
+                            st = emit(st, 20, 0, 0, "")
+                            st = emit_ty(st, 30, 0, 0, "", 2)
+                            continue
+                        }
+                        if mname == "contains" || mname == "contains_key" {
+                            let eslot_mc = list_length(st.cur_loc_names)
+                            st = add_local(st, "", elty_mp)
+                            st = emit(st, 54, rsid, 0, "")
+                            st = emit(st, 14, eslot_mc, 0, "")
+                            st = compile_expr(st)
+                            st = expect_k(st, 21, ")")
+                            let kslot_mc = list_length(st.cur_loc_names)
+                            st = add_local(st, "", kty_mp)
+                            st = emit(st, 14, kslot_mc, 0, "")
+                            st = emit_map_find_key(st, eslot_mc, kslot_mc, elid_mp, esid_mp, kty_mp)
+                            st = emit(st, 20, 0, 0, "")
+                            st = emit_ty(st, 29, 0, 0, "", 2)
+                            continue
+                        }
+                        if mname == "get" {
+                            let eslot_mg = list_length(st.cur_loc_names)
+                            st = add_local(st, "", elty_mp)
+                            st = emit(st, 54, rsid, 0, "")
+                            st = emit(st, 14, eslot_mg, 0, "")
+                            st = compile_expr(st)
+                            let kslot_mg = list_length(st.cur_loc_names)
+                            st = add_local(st, "", kty_mp)
+                            st = emit(st, 14, kslot_mg, 0, "")
+                            st = expect_k(st, 26, ",")
+                            let sh_mmg = st.v2.hint_ty
+                            st = set_hint_ty(st, vty_mp)
+                            st = compile_expr(st)
+                            st = set_hint_ty(st, sh_mmg)
+                            st = expect_k(st, 21, ")")
+                            let fslot_mg = list_length(st.cur_loc_names)
+                            st = add_local(st, "", vty_mp)
+                            st = emit(st, 14, fslot_mg, 0, "")
+                            let islot_mg = list_length(st.cur_loc_names)
+                            st = add_local(st, "", 3)
+                            st = emit_map_find_key(st, eslot_mg, kslot_mg, elid_mp, esid_mp, kty_mp)
+                            st = emit(st, 14, islot_mg, 0, "")
+                            st = emit(st, 15, islot_mg, 0, "")
+                            st = emit(st, 20, 0, 0, "")
+                            st = emit(st, 29, 0, 0, "")
+                            let j_miss_m = list_length(st.ins)
+                            st = emit(st, 16, 0, 0, "")
+                            st = emit(st, 15, eslot_mg, 0, "")
+                            st = emit(st, 15, islot_mg, 0, "")
+                            st = emit(st, 59, elid_mp, 0, "")
+                            st = emit(st, 54, esid_mp, 1, "")
+                            let j_end_m = list_length(st.ins)
+                            st = emit(st, 17, 0, 0, "")
+                            let l_miss_m = cur_local_pc(st)
+                            st = emit(st, 15, fslot_mg, 0, "")
+                            let l_end_m = cur_local_pc(st)
+                            st = patch_jump(st, j_miss_m, l_miss_m)
+                            st = patch_jump(st, j_end_m, l_end_m)
+                            st = set_last_ty(st, vty_mp)
+                            continue
+                        }
+                    }
                     let mfid = find_fn(st, rname + "__" + mname)
                     if mfid < 0 {
                         // Look for uniquely-matching interface impl `Iface__impl__Type__mname`
@@ -7074,7 +7170,10 @@ fun compile_postfix(st_in: Comp) -> Comp {
                                     if exp_cf >= 0 { st = set_hint_ty(st, exp_cf) }
                                     st = compile_expr(st)
                                     st = set_hint_ty(st, ph_cf)
-                                    if exp_cf >= 0 { st = coerce_to_expected(st, st.last_ty, exp_cf) }
+                                    if exp_cf >= 0 {
+                                        st = coerce_to_expected(st, st.last_ty, exp_cf)
+                                        st = check_arg_type(st, st.last_ty, exp_cf, rname + "." + mname, argc_cf)
+                                    }
                                     argc_cf = argc_cf + 1
                                     if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                                 }
@@ -7096,7 +7195,10 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         if exp_m >= 0 { st = set_hint_ty(st, exp_m) }
                         st = compile_expr(st)
                         st = set_hint_ty(st, ph_m)
-                        if exp_m >= 0 { st = coerce_to_expected(st, st.last_ty, exp_m) }
+                        if exp_m >= 0 {
+                            st = coerce_to_expected(st, st.last_ty, exp_m)
+                            st = check_arg_type(st, st.last_ty, exp_m, rname + "." + mname, argc_m)
+                        }
                         argc_m = argc_m + 1
                         if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                     }
@@ -7212,6 +7314,82 @@ fun compile_unary(st_in: Comp) -> Comp {
         st = emit(st, 20, -1, 0, "")
         st = emit(st, 85, 0, 0, "")
         return set_last_ty(st, 3)
+    }
+    if k == 1 && st.toks[st.pos].s == "await" {
+        let nk_aw = peek_k_at(st, 1)
+        if nk_aw == 1 || nk_aw == 2 || nk_aw == 3 || nk_aw == 11 || nk_aw == 12 || nk_aw == 20 || nk_aw == 24 || nk_aw == 38 || nk_aw == 49 || nk_aw == 53 || nk_aw == 54 {
+            // Qi v3.0 Deterministic Cooperative Stackless `await` / `等待` lowering:
+            //   - On any `Poll*` struct `{ status: Int, value: T, wait_id: Int }`:
+            //       if status != 1 (PENDING / CANCELLED / CLOSED) -> early-return Poll (supports cross-Poll* propagation!)
+            //       else -> unwrap `.value` cleanly!
+            //   - Zero hidden OS threads, 100% deterministic fuel & offline replay, 0 .lybc v17 breakage!
+            st = set_pos(st, st.pos + 1)
+            st = compile_unary(st)
+            if !st.ok { return st }
+            let ety_aw = st.last_ty
+            if ety_aw >= 100 && ety_aw < 200 && st.ext.st_kind[ety_aw - 100] == 1 {
+                let psid = ety_aw - 100
+                let f_st = find_field(st, psid, "status")
+                let f_vl = find_field(st, psid, "value")
+                let f_wi = find_field(st, psid, "wait_id")
+                if f_st >= 0 && f_vl >= 0 && f_wi >= 0 && st.fld_types[st.st_fstart[psid] + f_st] == 3 {
+                    let val_ty = st.fld_types[st.st_fstart[psid] + f_vl]
+                    let pslot = list_length(st.cur_loc_names)
+                    st = add_local(st, "", ety_aw)
+                    st = emit(st, 14, pslot, 0, "")
+                    st = emit(st, 15, pslot, 0, "")
+                    st = emit(st, 54, psid, f_st, "")
+                    st = emit(st, 20, 1, 0, "")
+                    st = emit(st, 30, 0, 0, "")
+                    let j_not_ready = list_length(st.ins)
+                    st = emit(st, 16, 0, 0, "")
+                    // Ready path: jump over early yield
+                    let j_to_ready = list_length(st.ins)
+                    st = emit(st, 17, 0, 0, "")
+                    // Yield path (status != 1): propagate PENDING / CANCELLED / CLOSED
+                    st = patch_jump(st, j_not_ready, cur_local_pc(st))
+                    if st.cur_ret == ety_aw {
+                        st = emit(st, 15, pslot, 0, "")
+                        st = emit(st, 11, 0, 0, "")
+                    } else if st.cur_ret >= 100 && st.cur_ret < 200 && st.ext.st_kind[st.cur_ret - 100] == 1 {
+                        let rsid = st.cur_ret - 100
+                        let rf_st = find_field(st, rsid, "status")
+                        let rf_vl = find_field(st, rsid, "value")
+                        let rf_wi = find_field(st, rsid, "wait_id")
+                        if rf_st == 0 && rf_vl == 1 && rf_wi == 2 && st.st_fcnt[rsid] == 3 {
+                            let r_vty = st.fld_types[st.st_fstart[rsid] + 1]
+                            st = emit(st, 15, pslot, 0, "")
+                            st = emit(st, 54, psid, f_st, "")
+                            if r_vty == 1 {
+                                st = emit(st, 1, 0, 0, "")
+                            } else if r_vty == 2 {
+                                st = emit(st, 2, 0, 0, "")
+                            } else if r_vty == 3 {
+                                st = emit(st, 20, 0, 0, "")
+                            } else if r_vty == 8 {
+                                st = emit(st, 60, 0, 0, "")
+                            } else {
+                                return fail_comp(st, "QI4702: cross-type await requires primitive Poll return value type")
+                            }
+                            st = emit(st, 15, pslot, 0, "")
+                            st = emit(st, 54, psid, f_wi, "")
+                            st = emit(st, 52, rsid, 0, "")
+                            st = emit(st, 11, 0, 0, "")
+                        } else {
+                            return fail_comp(st, "QI4701: await on Poll type requires enclosing Poll return type {status, value, wait_id}")
+                        }
+                    } else {
+                        return fail_comp(st, "QI4701: await on Poll type requires enclosing Poll return type")
+                    }
+                    // Ready path: unwrap `.value`
+                    st = patch_jump(st, j_to_ready, cur_local_pc(st))
+                    st = emit(st, 15, pslot, 0, "")
+                    st = emit(st, 54, psid, f_vl, "")
+                    return set_last_ty(st, val_ty)
+                }
+            }
+            return st
+        }
     }
     return compile_postfix(st)
 }

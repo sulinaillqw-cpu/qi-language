@@ -5945,7 +5945,7 @@ func cmd_mcp() -> Int
             continue
         end
         if str_eq(method, "initialize") then
-            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"2.8.0-native\"}}}"))
+            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"3.0.0-native\"}}}"))
             continue
         end
         if str_eq(method, "tools/list") then
@@ -5955,7 +5955,7 @@ func cmd_mcp() -> Int
         if str_eq(method, "tools/call") then
             var tname: Bytes = ext.json_extract_str(line, "name")
             if str_eq(tname, "qi_spec") then
-                mcp_reply_text(id_raw, "Qi v2.8.0-native (0% Rust, 0% CRT): bilingual EN/ZH, @layout(c) POD W^X JIT + AVX-512F DLUT1, BytesView Auto-AC v17, HZ54-Turbo Hanzi5, Ed25519 .qicart v2, NodeVault+Markov2.", false)
+                mcp_reply_text(id_raw, "Qi v3.0.0-native (0% Rust, 0% CRT): bilingual EN/ZH, cooperative async/await, @layout(c) W^X JIT + AVX-512F DLUT1, BytesView Auto-AC v17, HZ55 Embodied Physics, QIOS v7, net_policy, Ed25519 .qicart v2, NodeVault+Markov2.", false)
                 continue
             end
             if str_eq(tname, "qi_check") then
@@ -6044,7 +6044,7 @@ func cmd_lsp() -> Int
             continue
         end
         if str_eq(method, "initialize") then
-            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"qi-native-lsp\",\"version\":\"2.8.0-native\"}}}"))
+            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"qi-native-lsp\",\"version\":\"3.0.0-native\"}}}"))
             continue
         end
         if str_eq(method, "textDocument/hover") then
@@ -6394,7 +6394,7 @@ func main() -> Int
     end
     var cmd: Bytes = get_arg(0)
     if str_eq(cmd, "version") or str_eq(cmd, "--version") or str_eq(cmd, "-V") then
-        out_ln("qi 2.8.0-native (0% Rust, 0% CRT, Native AOT/Baremetal + Full Ed25519 .qicart v2 + NodeVault/Markov2 + MCP/LSP/Fuzz/REPL + QIOS v6 + Agent Core + Universal AVX-512F DLUT1 + HZ54-Turbo v5, latest artifact v17)")
+        out_ln("qi 3.0.0-native (0% Rust, 0% CRT, Cooperative async/await + Native AOT/Baremetal + HZ55 Embodied Physics + QIOS v7 + net_policy + Ed25519 .qicart v2 + NodeVault/Markov2 + MCP/LSP + Universal AVX-512F DLUT1, latest artifact v17)")
         return 0
     end
     if str_eq(cmd, "help") or str_eq(cmd, "--help") or str_eq(cmd, "-h") then

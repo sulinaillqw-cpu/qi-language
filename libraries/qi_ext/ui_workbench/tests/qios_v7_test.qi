@@ -1,0 +1,66 @@
+import qi_ext.ui_workbench.qios_v7 as q7
+
+pub fun main() {
+    // 1. Style Tokens
+    let light = q7.token_snow_crane_surface()
+    let accent = q7.token_snow_crane_accent()
+    let dark = q7.token_baremetal_dark()
+    assert(light.radius_px == 10 && accent.z_layer == 1 && dark.pad_x == 12)
+
+    // 2. Flex-Row Solver (1280px viewport: 240px sidebar + flex-grow=1 main canvas + 300px inspector, pad=10, gap=10)
+    // Free width = (1280 - 20) - (240 + 0 + 300) - 20 = 700px -> main gets 700px!
+    let row_children = [
+        q7.QiosNode7(node_id: 1, kind: 2, text: "Sidebar", style_id: 1, layout_mode: 2, base_w: 240, base_h: 0, flex_grow: 0, on_click_cb: 0, on_input_cb: 0),
+        q7.QiosNode7(node_id: 2, kind: 5, text: "RippleSurf Viewport", style_id: 1, layout_mode: 5, base_w: 0, base_h: 0, flex_grow: 1, on_click_cb: 101, on_input_cb: 0),
+        q7.QiosNode7(node_id: 3, kind: 2, text: "Inspector", style_id: 1, layout_mode: 2, base_w: 300, base_h: 0, flex_grow: 0, on_click_cb: 102, on_input_cb: 0)
+    ]
+    let boxes = q7.solve_flex_row(0, 0, 1280, 720, 10, 10, 10, row_children)
+    assert(list_length(boxes) == 3)
+    assert(boxes[0].x == 10 && boxes[0].w == 240 && boxes[0].h == 700)
+    assert(boxes[1].x == 260 && boxes[1].w == 700)
+    assert(boxes[2].x == 970 && boxes[2].w == 300)
+
+    // 3. Grid Solver (3 columns over 940px width, pad=10, gap=10 -> inner=900 -> 300px per cell!)
+    let grid_items = [
+        q7.QiosNode7(node_id: 10, kind: 7, text: "Browser", style_id: 2, layout_mode: 1, base_w: 0, base_h: 0, flex_grow: 0, on_click_cb: 201, on_input_cb: 0),
+        q7.QiosNode7(node_id: 11, kind: 7, text: "Player", style_id: 2, layout_mode: 1, base_w: 0, base_h: 0, flex_grow: 0, on_click_cb: 202, on_input_cb: 0),
+        q7.QiosNode7(node_id: 12, kind: 7, text: "Files", style_id: 2, layout_mode: 1, base_w: 0, base_h: 0, flex_grow: 0, on_click_cb: 203, on_input_cb: 0),
+        q7.QiosNode7(node_id: 13, kind: 7, text: "Terminal", style_id: 2, layout_mode: 1, base_w: 0, base_h: 0, flex_grow: 0, on_click_cb: 204, on_input_cb: 0)
+    ]
+    let gboxes = q7.solve_grid(0, 0, 940, 10, 10, 10, 3, 120, grid_items)
+    assert(list_length(gboxes) == 4)
+    assert(gboxes[0].x == 10 && gboxes[0].y == 10 && gboxes[0].w == 300 && gboxes[0].h == 120)
+    assert(gboxes[2].x == 630 && gboxes[2].y == 10)
+    assert(gboxes[3].x == 10 && gboxes[3].y == 140)
+
+    // 4. Minimal Incremental Diff (1 text change, 1 deletion, 1 creation -> exact 4 minimal patches!)
+    let next_children = [
+        q7.QiosNode7(node_id: 1, kind: 2, text: "Sidebar (2 tabs)", style_id: 1, layout_mode: 2, base_w: 240, base_h: 0, flex_grow: 0, on_click_cb: 0, on_input_cb: 0),
+        q7.QiosNode7(node_id: 2, kind: 5, text: "RippleSurf Viewport", style_id: 1, layout_mode: 5, base_w: 0, base_h: 0, flex_grow: 1, on_click_cb: 101, on_input_cb: 0),
+        q7.QiosNode7(node_id: 4, kind: 8, text: "URL Bar", style_id: 2, layout_mode: 1, base_w: 500, base_h: 36, flex_grow: 0, on_click_cb: 0, on_input_cb: 301)
+    ]
+    let patches = q7.diff_qios_v7_trees(row_children, next_children)
+    assert(list_length(patches) == 4)
+    assert(patches[0].op == q7.OP_UPDATE_TEXT && patches[0].node_id == 1)
+    assert(patches[1].op == q7.OP_CREATE && patches[1].node_id == 4)
+    assert(patches[2].op == q7.OP_BIND_EVENT && patches[2].node_id == 4 && patches[2].arg1 == 301)
+    assert(patches[3].op == q7.OP_REMOVE && patches[3].node_id == 3)
+
+    // 5. Event Guard Policy Table (valid click vs stale generation vs OOB click)
+    let ev_ok = q7.guard_qios_v7_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_CLICK, node_id: 10, callback_id: 201, x: 50, y: 50, bounds_ok: 1, stale_gen: 0, draft_protected: 0
+    ))
+    assert(ev_ok.allow == 1 && ev_ok.dispatch_cb == 201 && ev_ok.dirty_flags == 1)
+
+    let ev_stale = q7.guard_qios_v7_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_CLICK, node_id: 10, callback_id: 201, x: 50, y: 50, bounds_ok: 1, stale_gen: 1, draft_protected: 0
+    ))
+    assert(ev_stale.allow == 0 && ev_stale.reason_code == 7001)
+
+    let ev_oob = q7.guard_qios_v7_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_CLICK, node_id: 10, callback_id: 201, x: -5, y: 50, bounds_ok: 0, stale_gen: 0, draft_protected: 0
+    ))
+    assert(ev_oob.allow == 0 && ev_oob.reason_code == 7004)
+
+    println("QIOS_V7_ABI_OK")
+}

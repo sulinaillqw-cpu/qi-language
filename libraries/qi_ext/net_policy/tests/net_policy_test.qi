@@ -1,0 +1,125 @@
+import qi_ext.net_policy.cookie_rfc6265 as ck
+import qi_ext.net_policy.http_pool_retry as hp
+import qi_ext.net_policy.wbi_sign_template as wb
+import qi_ext.net_policy.ghlink_v3_route as gh
+
+pub fun main() {
+    // ---- 1. RFC 6265 Cookie Isolation ----
+    assert(ck.is_public_suffix_domain("com"))
+    assert(ck.is_public_suffix_domain("com.cn"))
+    assert(!ck.is_public_suffix_domain("example.com"))
+    assert(ck.cookie_domain_matches("api.example.com", "example.com"))
+    assert(!ck.cookie_domain_matches("evil-example.com", "example.com"))
+    assert(!ck.cookie_domain_matches("a.com", "com"))
+    assert(ck.has_cookie_ctl_smuggle("sid=123;injected"))
+    assert(!ck.has_cookie_ctl_smuggle("sid=abc_123"))
+
+    let c_ok = ck.guard_cookie_rfc6265(ck.CookieGuardFrame64(
+        is_https: 1, is_js_access: 0, cookie_secure: 1, cookie_http_only: 1,
+        same_site_mode: 1, is_cross_site: 0, is_safe_nav: 1, flags_and_age: 0
+    ))
+    assert(c_ok.allow == 1 && c_ok.reason_code == 0)
+
+    // HttpOnly accessed by JS -> BLOCK (62656)
+    let c_ho = ck.guard_cookie_rfc6265(ck.CookieGuardFrame64(
+        is_https: 1, is_js_access: 1, cookie_secure: 1, cookie_http_only: 1,
+        same_site_mode: 1, is_cross_site: 0, is_safe_nav: 1, flags_and_age: 0
+    ))
+    assert(c_ho.allow == 0 && c_ho.reason_code == 62656)
+
+    // Secure over HTTP -> BLOCK (62657)
+    let c_sec = ck.guard_cookie_rfc6265(ck.CookieGuardFrame64(
+        is_https: 0, is_js_access: 0, cookie_secure: 1, cookie_http_only: 0,
+        same_site_mode: 1, is_cross_site: 0, is_safe_nav: 1, flags_and_age: 0
+    ))
+    assert(c_sec.allow == 0 && c_sec.reason_code == 62657)
+
+    // Public suffix (.com) -> BLOCK (62653)
+    let c_ps = ck.guard_cookie_rfc6265(ck.CookieGuardFrame64(
+        is_https: 1, is_js_access: 0, cookie_secure: 1, cookie_http_only: 0,
+        same_site_mode: 1, is_cross_site: 0, is_safe_nav: 1, flags_and_age: 4
+    ))
+    assert(c_ps.allow == 0 && c_ps.reason_code == 62653)
+
+    // ---- 2. HTTP/2 & HTTP/3 Pool, Retry & 0-RTT Guard ----
+    // Non-idempotent POST on 0-RTT -> hard BLOCK (3001)
+    let h_0rtt = hp.decide_http_pool_retry(hp.HttpPoolRetryFrame64(
+        proto_ver: 3, is_idempotent: 0, is_zero_rtt: 1, http_status: 0,
+        attempt: 0, active_streams: 1, max_streams: 100, quic_fail_streak: 0
+    ))
+    assert(h_0rtt.action == 0 && h_0rtt.reason_code == 3001)
+
+    // QUIC UDP blocked (streak=2) -> fallback to HTTP/2 (action=4, next_proto=2)
+    let h_fb = hp.decide_http_pool_retry(hp.HttpPoolRetryFrame64(
+        proto_ver: 3, is_idempotent: 1, is_zero_rtt: 0, http_status: -1,
+        attempt: 1, active_streams: 0, max_streams: 100, quic_fail_streak: 2
+    ))
+    assert(h_fb.action == 4 && h_fb.next_proto == 2 && h_fb.reason_code == 3002)
+
+    // Idempotent 503 retry -> exponential backoff 200ms
+    let h_ret = hp.decide_http_pool_retry(hp.HttpPoolRetryFrame64(
+        proto_ver: 2, is_idempotent: 1, is_zero_rtt: 0, http_status: 503,
+        attempt: 0, active_streams: 4, max_streams: 100, quic_fail_streak: 0
+    ))
+    assert(h_ret.action == 3 && h_ret.backoff_ms == 200)
+
+    // Pool stream cap reached (active_streams=100) -> open new conn (action=2)
+    let h_pool = hp.decide_http_pool_retry(hp.HttpPoolRetryFrame64(
+        proto_ver: 2, is_idempotent: 1, is_zero_rtt: 0, http_status: 0,
+        attempt: 0, active_streams: 100, max_streams: 100, quic_fail_streak: 0
+    ))
+    assert(h_pool.action == 2 && h_pool.reason_code == 3102)
+
+    // ---- 3. WBI Request Signing Template & Guard ----
+    let orig64 = "7cd084941338484aae1ad9425b84077c4932caff0ff746eab6f01bf08b70ac45"
+    let mk = wb.wbi_mixin_key(orig64)
+    assert(string_length(mk) == 32)
+    assert(mk == "ea1db124af3c7062474693fa704f4ff8")
+    assert(wb.wbi_filter_value("a!b'c(d)e*f") == "abcdef")
+    let cq = wb.wbi_canonical_query(["wts=1700000000", "foo=114", "bar=514"])
+    assert(cq == "bar=514&foo=114&wts=1700000000")
+
+    let w_ok = wb.guard_wbi_sign_req(wb.WbiSignFrame64(
+        key_len: 64, key_age_sec: 120, wts_skew_sec: 5, param_count: 4, has_bad_chars: 0, is_https: 1, reserved0: 0, reserved1: 0
+    ))
+    assert(w_ok.allow == 1)
+    let w_stale = wb.guard_wbi_sign_req(wb.WbiSignFrame64(
+        key_len: 64, key_age_sec: 4000, wts_skew_sec: 5, param_count: 4, has_bad_chars: 0, is_https: 1, reserved0: 0, reserved1: 0
+    ))
+    assert(w_stale.allow == 2 && w_stale.reason_code == 4011)
+    let w_rep = wb.guard_wbi_sign_req(wb.WbiSignFrame64(
+        key_len: 64, key_age_sec: 120, wts_skew_sec: 600, param_count: 4, has_bad_chars: 0, is_https: 1, reserved0: 0, reserved1: 0
+    ))
+    assert(w_rep.allow == 0 && w_rep.reason_code == 4012)
+
+    // ---- 4. GHLINK v3 / JQN Weak-Network Dual-Track Routing ----
+    // Pristine direct link -> track=1 DIRECT_UDP, 0% FEC, 1380B MTU
+    let g_dir = gh.route_ghlink_v3(gh.GhlinkNetFrame64(
+        direct_rtt_ms: 18, direct_loss_bps: 10, relay_rtt_ms: 45, relay_loss_bps: 5,
+        jitter_ms: 3, traffic_class: 1, cur_track: 1, nat_symmetric: 0
+    ))
+    assert(g_dir.track == 1 && g_dir.fec_parity_pct == 0 && g_dir.mtu_bytes == 1380)
+
+    // Real-time A/V with 10% direct loss -> track=3 DUAL_MIRROR_FEC + 40% FEC!
+    let g_dual = gh.route_ghlink_v3(gh.GhlinkNetFrame64(
+        direct_rtt_ms: 85, direct_loss_bps: 1000, relay_rtt_ms: 90, relay_loss_bps: 150,
+        jitter_ms: 45, traffic_class: 2, cur_track: 1, nat_symmetric: 0
+    ))
+    assert(g_dual.track == 3 && g_dual.fec_parity_pct == 40 && g_dual.mtu_bytes == 1200)
+
+    // Direct unreachable -> track=2 GHLINK_RELAY
+    let g_rel = gh.route_ghlink_v3(gh.GhlinkNetFrame64(
+        direct_rtt_ms: 9999, direct_loss_bps: 10000, relay_rtt_ms: 60, relay_loss_bps: 50,
+        jitter_ms: 10, traffic_class: 1, cur_track: 1, nat_symmetric: 1
+    ))
+    assert(g_rel.track == 2 && g_rel.fec_parity_pct == 10)
+
+    // Both dead -> track=0 CIRCUIT_BREAK
+    let g_dead = gh.route_ghlink_v3(gh.GhlinkNetFrame64(
+        direct_rtt_ms: 9999, direct_loss_bps: 10000, relay_rtt_ms: 9999, relay_loss_bps: 10000,
+        jitter_ms: 500, traffic_class: 1, cur_track: 2, nat_symmetric: 1
+    ))
+    assert(g_dead.track == 0 && g_dead.reason_code == 9001)
+
+    println("NET_POLICY_V30_ALL_4_OK")
+}

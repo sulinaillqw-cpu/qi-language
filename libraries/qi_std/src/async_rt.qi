@@ -1,0 +1,324 @@
+module qi_std.async_rt
+
+// =============================================================================
+// qi_std.async_rt — Qi v3.0 Deterministic Cooperative Stackless Async Runtime
+// Built for lianyiOS (desktop, RippleSurf browser, A/V streaming, bare-metal #45):
+//   - Zero hidden OS threads, zero race conditions, 100% deterministic offline replay
+//   - First-class compiler-lowered `async fun` / `await` (and Chinese `异步 函数` / `等待`)
+//   - Bounded Channel<Int/String>, chunked Stream cursor, and generation-scoped CancelToken
+//   - AVX-512F DLUT1 / W^X JIT verifiable scheduler admission policy (`schedule_async_poll`)
+// =============================================================================
+
+pub const POLL_READY: Int = 1
+pub const POLL_PENDING: Int = 2
+pub const POLL_CANCELLED: Int = 3
+pub const POLL_CLOSED: Int = 4
+
+pub struct PollInt {
+    status: Int
+    value: Int
+    wait_id: Int
+}
+
+pub struct PollStr {
+    status: Int
+    value: String
+    wait_id: Int
+}
+
+pub struct PollBool {
+    status: Int
+    value: Bool
+    wait_id: Int
+}
+
+pub fun poll_int_ready(v: Int) -> PollInt {
+    return PollInt(status: POLL_READY, value: v, wait_id: 0)
+}
+
+pub fun poll_int_pending(wait_id: Int) -> PollInt {
+    return PollInt(status: POLL_PENDING, value: 0, wait_id: wait_id)
+}
+
+pub fun poll_int_cancelled(reason_code: Int) -> PollInt {
+    return PollInt(status: POLL_CANCELLED, value: 0, wait_id: reason_code)
+}
+
+pub fun poll_int_closed(chan_id: Int) -> PollInt {
+    return PollInt(status: POLL_CLOSED, value: 0, wait_id: chan_id)
+}
+
+pub fun poll_str_ready(v: String) -> PollStr {
+    return PollStr(status: POLL_READY, value: v, wait_id: 0)
+}
+
+pub fun poll_str_pending(wait_id: Int) -> PollStr {
+    return PollStr(status: POLL_PENDING, value: "", wait_id: wait_id)
+}
+
+pub fun poll_str_cancelled(reason_code: Int) -> PollStr {
+    return PollStr(status: POLL_CANCELLED, value: "", wait_id: reason_code)
+}
+
+pub fun poll_str_closed(chan_id: Int) -> PollStr {
+    return PollStr(status: POLL_CLOSED, value: "", wait_id: chan_id)
+}
+
+pub fun poll_bool_ready(v: Bool) -> PollBool {
+    return PollBool(status: POLL_READY, value: v, wait_id: 0)
+}
+
+// ---- First-Class Cooperative Cancellation Token (generation + logical deadline tick) ----
+pub struct CancelToken {
+    token_id: Int
+    generation: Int
+    cancelled: Bool
+    deadline_tick: Int
+    reason_code: Int
+}
+
+pub fun cancel_token_new(token_id: Int, generation: Int, deadline_tick: Int) -> CancelToken {
+    return CancelToken(
+        token_id: token_id,
+        generation: generation,
+        cancelled: false,
+        deadline_tick: deadline_tick,
+        reason_code: 0
+    )
+}
+
+pub fun cancel_token_cancel(tok: CancelToken, reason_code: Int) -> CancelToken {
+    return CancelToken(
+        token_id: tok.token_id,
+        generation: tok.generation,
+        cancelled: true,
+        deadline_tick: tok.deadline_tick,
+        reason_code: reason_code
+    )
+}
+
+pub fun cancel_token_is_cancelled(tok: CancelToken, now_tick: Int) -> Bool {
+    if tok.cancelled {
+        return true
+    }
+    if tok.deadline_tick > 0 && now_tick >= tok.deadline_tick {
+        return true
+    }
+    return false
+}
+
+pub fun cancel_token_reason(tok: CancelToken, now_tick: Int) -> Int {
+    if tok.cancelled {
+        return if tok.reason_code != 0 { tok.reason_code } else { 1001 }
+    }
+    if tok.deadline_tick > 0 && now_tick >= tok.deadline_tick {
+        return 1002
+    }
+    return 0
+}
+
+// ---- Deterministic Bounded Channel<Int> (FIFO with backpressure, zero unbounded growth) ----
+pub struct ChannelInt {
+    id: Int
+    cap: Int
+    items: List<Int>
+    head: Int
+    closed: Bool
+}
+
+pub struct ChannelIntSendOut {
+    chan: ChannelInt
+    poll: PollInt
+}
+
+pub struct ChannelIntRecvOut {
+    chan: ChannelInt
+    poll: PollInt
+}
+
+pub fun chan_int_new(id: Int, cap: Int) -> ChannelInt {
+    let eff_cap = if cap < 1 { 1 } else { cap }
+    return ChannelInt(id: id, cap: eff_cap, items: [], head: 0, closed: false)
+}
+
+pub fun chan_int_len(ch: ChannelInt) -> Int {
+    let n = list_length(ch.items)
+    if ch.head >= n { return 0 }
+    return n - ch.head
+}
+
+pub fun chan_int_close(ch: ChannelInt) -> ChannelInt {
+    return ChannelInt(id: ch.id, cap: ch.cap, items: ch.items, head: ch.head, closed: true)
+}
+
+pub fun chan_int_try_send(ch: ChannelInt, val: Int, tok: CancelToken, now_tick: Int) -> ChannelIntSendOut {
+    if cancel_token_is_cancelled(tok, now_tick) {
+        return ChannelIntSendOut(chan: ch, poll: poll_int_cancelled(cancel_token_reason(tok, now_tick)))
+    }
+    if ch.closed {
+        return ChannelIntSendOut(chan: ch, poll: poll_int_closed(ch.id))
+    }
+    if chan_int_len(ch) >= ch.cap {
+        return ChannelIntSendOut(chan: ch, poll: poll_int_pending(ch.id))
+    }
+    let next_items = list_append(ch.items, val)
+    let next_ch = ChannelInt(id: ch.id, cap: ch.cap, items: next_items, head: ch.head, closed: ch.closed)
+    return ChannelIntSendOut(chan: next_ch, poll: poll_int_ready(1))
+}
+
+pub fun chan_int_try_recv(ch: ChannelInt, tok: CancelToken, now_tick: Int) -> ChannelIntRecvOut {
+    if cancel_token_is_cancelled(tok, now_tick) {
+        return ChannelIntRecvOut(chan: ch, poll: poll_int_cancelled(cancel_token_reason(tok, now_tick)))
+    }
+    if chan_int_len(ch) == 0 {
+        if ch.closed {
+            return ChannelIntRecvOut(chan: ch, poll: poll_int_closed(ch.id))
+        }
+        return ChannelIntRecvOut(chan: ch, poll: poll_int_pending(ch.id))
+    }
+    let v = ch.items[ch.head]
+    let next_head = ch.head + 1
+    // Compact backing list once fully drained so long-running streaming channels stay O(cap) memory!
+    if next_head >= list_length(ch.items) {
+        let next_ch = ChannelInt(id: ch.id, cap: ch.cap, items: [], head: 0, closed: ch.closed)
+        return ChannelIntRecvOut(chan: next_ch, poll: poll_int_ready(v))
+    }
+    let next_ch = ChannelInt(id: ch.id, cap: ch.cap, items: ch.items, head: next_head, closed: ch.closed)
+    return ChannelIntRecvOut(chan: next_ch, poll: poll_int_ready(v))
+}
+
+// ---- Deterministic Bounded Channel<String> (for RippleSurf HTTP chunks, RPC frames, UI events) ----
+pub struct ChannelStr {
+    id: Int
+    cap: Int
+    items: List<String>
+    head: Int
+    closed: Bool
+}
+
+pub struct ChannelStrSendOut {
+    chan: ChannelStr
+    poll: PollInt
+}
+
+pub struct ChannelStrRecvOut {
+    chan: ChannelStr
+    poll: PollStr
+}
+
+pub fun chan_str_new(id: Int, cap: Int) -> ChannelStr {
+    let eff_cap = if cap < 1 { 1 } else { cap }
+    return ChannelStr(id: id, cap: eff_cap, items: [], head: 0, closed: false)
+}
+
+pub fun chan_str_len(ch: ChannelStr) -> Int {
+    let n = list_length(ch.items)
+    if ch.head >= n { return 0 }
+    return n - ch.head
+}
+
+pub fun chan_str_close(ch: ChannelStr) -> ChannelStr {
+    return ChannelStr(id: ch.id, cap: ch.cap, items: ch.items, head: ch.head, closed: true)
+}
+
+pub fun chan_str_try_send(ch: ChannelStr, val: String, tok: CancelToken, now_tick: Int) -> ChannelStrSendOut {
+    if cancel_token_is_cancelled(tok, now_tick) {
+        return ChannelStrSendOut(chan: ch, poll: poll_int_cancelled(cancel_token_reason(tok, now_tick)))
+    }
+    if ch.closed {
+        return ChannelStrSendOut(chan: ch, poll: poll_int_closed(ch.id))
+    }
+    if chan_str_len(ch) >= ch.cap {
+        return ChannelStrSendOut(chan: ch, poll: poll_int_pending(ch.id))
+    }
+    let next_ch = ChannelStr(id: ch.id, cap: ch.cap, items: list_append(ch.items, val), head: ch.head, closed: ch.closed)
+    return ChannelStrSendOut(chan: next_ch, poll: poll_int_ready(1))
+}
+
+pub fun chan_str_try_recv(ch: ChannelStr, tok: CancelToken, now_tick: Int) -> ChannelStrRecvOut {
+    if cancel_token_is_cancelled(tok, now_tick) {
+        return ChannelStrRecvOut(chan: ch, poll: poll_str_cancelled(cancel_token_reason(tok, now_tick)))
+    }
+    if chan_str_len(ch) == 0 {
+        if ch.closed {
+            return ChannelStrRecvOut(chan: ch, poll: poll_str_closed(ch.id))
+        }
+        return ChannelStrRecvOut(chan: ch, poll: poll_str_pending(ch.id))
+    }
+    let v = ch.items[ch.head]
+    let next_head = ch.head + 1
+    if next_head >= list_length(ch.items) {
+        let next_ch = ChannelStr(id: ch.id, cap: ch.cap, items: [], head: 0, closed: ch.closed)
+        return ChannelStrRecvOut(chan: next_ch, poll: poll_str_ready(v))
+    }
+    let next_ch = ChannelStr(id: ch.id, cap: ch.cap, items: ch.items, head: next_head, closed: ch.closed)
+    return ChannelStrRecvOut(chan: next_ch, poll: poll_str_ready(v))
+}
+
+// ---- Deterministic Chunked Stream (for browser downloads & A/V frame pulling) ----
+pub struct TextStream {
+    stream_id: Int
+    chunks: List<String>
+    cursor: Int
+    eof: Bool
+}
+
+pub struct TextStreamStep {
+    stream: TextStream
+    poll: PollStr
+}
+
+pub fun stream_new(stream_id: Int, chunks: List<String>, eof: Bool) -> TextStream {
+    return TextStream(stream_id: stream_id, chunks: chunks, cursor: 0, eof: eof)
+}
+
+pub fun stream_next(st: TextStream, tok: CancelToken, now_tick: Int) -> TextStreamStep {
+    if cancel_token_is_cancelled(tok, now_tick) {
+        return TextStreamStep(stream: st, poll: poll_str_cancelled(cancel_token_reason(tok, now_tick)))
+    }
+    if st.cursor >= list_length(st.chunks) {
+        if st.eof {
+            return TextStreamStep(stream: st, poll: poll_str_closed(st.stream_id))
+        }
+        return TextStreamStep(stream: st, poll: poll_str_pending(st.stream_id))
+    }
+    let chunk = st.chunks[st.cursor]
+    let next_st = TextStream(stream_id: st.stream_id, chunks: st.chunks, cursor: st.cursor + 1, eof: st.eof)
+    return TextStreamStep(stream: next_st, poll: poll_str_ready(chunk))
+}
+
+// ---- Cooperative Scheduler Admission & Fuel-Cap Policy (AVX-512F DLUT1 / W^X JIT verifiable!) ----
+@layout(c, size = 64)
+pub struct AsyncTaskFrame64 {
+    task_priority: Int     // 0=BG, 1=NET, 2=AV_MEDIA, 3=UI_FRAME
+    cancelled: Int         // 0/1
+    deadline_expired: Int  // 0/1
+    fuel_remaining: Int
+    pending_polls: Int
+    wait_ready: Int        // 0=still waiting on I/O, 1=woken & ready
+    frame_budget_us: Int   // remaining UI 16ms frame budget (us)
+    queue_depth: Int
+}
+
+@layout(c, size = 32)
+pub struct AsyncScheduleDecision32 {
+    action: Int            // 0=ABORT_CANCEL, 1=POLL_NOW, 2=DEFER_NEXT_FRAME, 3=YIELD_PARK
+    grant_fuel: Int
+    reason_code: Int
+    priority_boost: Int
+}
+
+pub policy table schedule_async_poll(f: AsyncTaskFrame64) -> AsyncScheduleDecision32 {
+    when f.cancelled != 0 => AsyncScheduleDecision32(action: 0, grant_fuel: 0, reason_code: 1001, priority_boost: 0)
+    when f.deadline_expired != 0 => AsyncScheduleDecision32(action: 0, grant_fuel: 0, reason_code: 1002, priority_boost: 0)
+    when f.fuel_remaining <= 0 => AsyncScheduleDecision32(action: 2, grant_fuel: 0, reason_code: 1003, priority_boost: 0)
+    when f.wait_ready == 0 => AsyncScheduleDecision32(action: 3, grant_fuel: 0, reason_code: 1004, priority_boost: 0)
+    // UI 60fps animation/input tasks always preempt background work!
+    when f.task_priority >= 3 => AsyncScheduleDecision32(action: 1, grant_fuel: 200000, reason_code: 2001, priority_boost: 3)
+    // A/V media decoding gets steady bounded fuel unless frame budget is nearly zero
+    when f.task_priority == 2, f.frame_budget_us >= 2000 => AsyncScheduleDecision32(action: 1, grant_fuel: 150000, reason_code: 2002, priority_boost: 2)
+    // Background tasks defer when UI frame budget is tight (< 4000 us left in 16.6ms frame)
+    when f.task_priority == 0, f.frame_budget_us < 4000 => AsyncScheduleDecision32(action: 2, grant_fuel: 0, reason_code: 1005, priority_boost: 0)
+    when f.pending_polls >= 64 => AsyncScheduleDecision32(action: 2, grant_fuel: 0, reason_code: 1006, priority_boost: 0)
+    default => AsyncScheduleDecision32(action: 1, grant_fuel: 100000, reason_code: 2000, priority_boost: f.task_priority)
+}

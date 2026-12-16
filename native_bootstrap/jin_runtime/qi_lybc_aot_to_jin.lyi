@@ -1027,6 +1027,19 @@ func emit_block(
                 continue
             end
 
+            if op == 4 or op == 5 then
+                emit_str(ob, pos_box, "pr(vm, prog, vb, ")
+                emit_opnd(ob, pos_box, sym_k, sym_v, sp - 1)
+                if op == 5 then
+                    emit_str(ob, pos_box, ", 1)\n")
+                else
+                    emit_str(ob, pos_box, ", 0)\n")
+                end
+                cur_out_sp = sp - 1
+                pc = pc + 1
+                continue
+            end
+
             err_ln("ERR: unsupported opcode in AOT compiler")
             emit_str(ob, pos_box, "store_int(vm, 0, 6)\nreturn 0\n")
             terminated = true
@@ -1756,6 +1769,7 @@ func main() -> Int
     emit_str(ob, pos_box, "func ca(vm: Buffer, p: Buffer, vb: Buffer, s: Int, i: Int) -> Int\n    if s >= 0 and i >= 0 then\n        var sm: Int = load_int(vm, 232) + s * 24\n        var m: Int = load_int(vm, sm + 16)\n        if bit_shr(m, 60) == 1 then\n            var ln_c: Int = bit_and(m, 1152921504606846975)\n            if i < ln_c then\n                if load_int(vm, sm) == 2 then\n                    return to_int(buffer_get(vb, load_int(vm, sm + 8) + i))\n                end\n                return to_int(buffer_get(vm, load_int(vm, 240) + load_int(vm, sm + 8) + i))\n            end\n        end\n    end\n    return kv.aot_str_char_at(vm, p, vb, s, i)\nend\n")
     emit_str(ob, pos_box, "func fc(vm: Buffer, c: Int) -> Int\n    return kv.aot_str_from_char(vm, c)\nend\n")
     emit_str(ob, pos_box, "func its(vm: Buffer, v: Int) -> Int\n    return kv.aot_int_to_str(vm, v)\nend\n")
+    emit_str(ob, pos_box, "func pr(vm: Buffer, p: Buffer, vb: Buffer, s: Int, nl: Int) -> Unit\n    if s < 0 then\n        var ra: Int = -1 - s\n        var ln_p: Int = bit_shr(ra, 32)\n        var of_p: Int = bit_and(ra, 4294967295)\n        if ln_p > 0 then\n            var _wp: Int = write_stdout(buffer_bytes(p, of_p, ln_p))\n        end\n    else\n        var n: Int = hp.str_len_bytes(vm, s)\n        if n > 0 then\n            var ob: Buffer = buffer_new(n + 8)\n            var _c: Int = hp.str_copy_to_buf(vm, p, vb, s, ob, 0)\n            var _w: Int = write_stdout(buffer_bytes(ob, 0, n))\n        end\n    end\n    if nl != 0 then\n        var _wn: Int = write_stdout(\"\\n\")\n    end\nend\n")
     emit_str(ob, pos_box, "func ss(vm: Buffer, p: Buffer, vb: Buffer, s: Int, a: Int, b: Int) -> Int\n    if s >= 0 and load_int(vm, 0) == 0 then\n        var sm_b: Int = load_int(vm, 232)\n        var sm: Int = sm_b + s * 24\n        var m: Int = load_int(vm, sm + 16)\n        if bit_shr(m, 60) == 1 then\n            var ln_s: Int = bit_and(m, 1152921504606846975)\n            var sa: Int = a\n            if sa < 0 then\n                sa = 0\n            end\n            var sb: Int = b\n            if sb > ln_s then\n                sb = ln_s\n            end\n            if sa == 0 and sb == ln_s then\n                return s\n            end\n            var nl: Int = sb - sa\n            if nl < 0 then\n                nl = 0\n                sa = 0\n            end\n            var scnt: Int = load_int(vm, 64)\n            if scnt < load_int(vm, 72) then\n                var dm: Int = sm_b + scnt * 24\n                store_int(vm, dm + 0, load_int(vm, sm + 0))\n                store_int(vm, dm + 8, load_int(vm, sm + 8) + sa)\n                store_int(vm, dm + 16, bit_or(nl, bit_shl(1, 60)))\n                store_int(vm, 64, scnt + 1)\n                return scnt\n            end\n            store_int(vm, 0, 4)\n            return 0\n        end\n    end\n    return kv.aot_str_slice(vm, p, vb, s, a, b)\nend\n")
     emit_str(ob, pos_box, "func si(vm: Buffer, p: Buffer, vb: Buffer, h: Int, n: Int, f: Int) -> Int\n    return kv.aot_str_index_of(vm, p, vb, h, n, f)\nend\n")
     emit_str(ob, pos_box, "func ashr(a: Int, b: Int) -> Int\n    return kv.aot_ashr(a, b)\nend\n")

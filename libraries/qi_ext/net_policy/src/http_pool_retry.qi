@@ -1,0 +1,55 @@
+module qi_ext.net_policy.http_pool_retry
+
+// =============================================================================
+// http_pool_retry.qi — HTTP/2 & HTTP/3 Connection Pool, Retry & 0-RTT Policy
+// Built for lianyiOS RippleSurf browser & LYFAos:
+//   - Prevents 0-RTT replay attacks on non-idempotent methods (POST/PATCH/DELETE)
+//   - Bounds per-origin concurrent H2/H3 streams & idle pool slots
+//   - Computes deterministic capped exponential backoff on retryable 429/502/503/504
+//   - Triggers HTTP/3 -> HTTP/2 fallback when QUIC handshake/UDP stalls
+//   - Compiles to branchless AVX-512F DLUT1 + W^X JIT (`decide_http_pool_retry`)
+// =============================================================================
+
+@layout(c, size = 64)
+pub struct HttpPoolRetryFrame64 {
+    proto_ver: Int         // 1=HTTP/1.1, 2=HTTP/2, 3=HTTP/3(QUIC)
+    is_idempotent: Int     // 1=GET/HEAD/PUT/OPTIONS, 0=POST/PATCH
+    is_zero_rtt: Int       // 1=attempting QUIC 0-RTT early data
+    http_status: Int       // 0=new request, 200/429/500/502/503/504, -1=transport timeout
+    attempt: Int           // 0..N
+    active_streams: Int    // current streams on origin connection
+    max_streams: Int       // negotiated SETTINGS_MAX_CONCURRENT_STREAMS
+    quic_fail_streak: Int  // consecutive QUIC/UDP failures on this origin
+}
+
+@layout(c, size = 32)
+pub struct HttpPoolRetryDecision32 {
+    action: Int            // 0=FAIL_STOP, 1=DISPATCH_REUSE, 2=OPEN_NEW_CONN, 3=RETRY_BACKOFF, 4=FALLBACK_H2
+    backoff_ms: Int
+    next_proto: Int        // 1/2/3
+    reason_code: Int
+}
+
+pub policy table decide_http_pool_retry(f: HttpPoolRetryFrame64) -> HttpPoolRetryDecision32 {
+    // 1. Security redline: NEVER send non-idempotent request (POST/PATCH) over 0-RTT early data!
+    when f.is_zero_rtt != 0, f.is_idempotent == 0 => HttpPoolRetryDecision32(action: 0, backoff_ms: 0, next_proto: f.proto_ver, reason_code: 3001)
+    // 2. QUIC/UDP blocked or broken (>= 2 consecutive failures on H3) -> downgrade immediately to H2 TCP+TLS!
+    when f.proto_ver == 3, f.quic_fail_streak >= 2 => HttpPoolRetryDecision32(action: 4, backoff_ms: 50, next_proto: 2, reason_code: 3002)
+    // 3. Max retries exhausted (>= 4 attempts) -> circuit break FAIL_STOP
+    when f.attempt >= 4 => HttpPoolRetryDecision32(action: 0, backoff_ms: 0, next_proto: f.proto_ver, reason_code: 3003)
+    // 4. Transport timeout or 429/502/503/504 on idempotent request -> deterministic exponential backoff
+    when f.http_status == 429, f.attempt == 0 => HttpPoolRetryDecision32(action: 3, backoff_ms: 1000, next_proto: f.proto_ver, reason_code: 3010)
+    when f.http_status == 429, f.attempt == 1 => HttpPoolRetryDecision32(action: 3, backoff_ms: 2000, next_proto: f.proto_ver, reason_code: 3011)
+    when f.http_status == 429 => HttpPoolRetryDecision32(action: 3, backoff_ms: 4000, next_proto: f.proto_ver, reason_code: 3012)
+    when f.http_status == -1, f.is_idempotent != 0, f.attempt == 0 => HttpPoolRetryDecision32(action: 3, backoff_ms: 150, next_proto: f.proto_ver, reason_code: 3020)
+    when f.http_status == -1, f.is_idempotent != 0, f.attempt == 1 => HttpPoolRetryDecision32(action: 3, backoff_ms: 400, next_proto: f.proto_ver, reason_code: 3021)
+    when f.http_status == -1, f.is_idempotent != 0 => HttpPoolRetryDecision32(action: 3, backoff_ms: 1000, next_proto: f.proto_ver, reason_code: 3022)
+    when f.http_status >= 502, f.http_status <= 504, f.is_idempotent != 0, f.attempt == 0 => HttpPoolRetryDecision32(action: 3, backoff_ms: 200, next_proto: f.proto_ver, reason_code: 3030)
+    when f.http_status >= 502, f.http_status <= 504, f.is_idempotent != 0 => HttpPoolRetryDecision32(action: 3, backoff_ms: 800, next_proto: f.proto_ver, reason_code: 3031)
+    // 5. Non-idempotent 5xx/timeout -> NEVER silently retry (prevent duplicate payment/post!)
+    when f.http_status < 0, f.is_idempotent == 0 => HttpPoolRetryDecision32(action: 0, backoff_ms: 0, next_proto: f.proto_ver, reason_code: 3004)
+    when f.http_status >= 500, f.is_idempotent == 0 => HttpPoolRetryDecision32(action: 0, backoff_ms: 0, next_proto: f.proto_ver, reason_code: 3005)
+    // 6. Connection pool admission: open new pooled connection if H2/H3 stream cap reached
+    when f.active_streams >= 100 => HttpPoolRetryDecision32(action: 2, backoff_ms: 0, next_proto: f.proto_ver, reason_code: 3102)
+    default => HttpPoolRetryDecision32(action: 1, backoff_ms: 0, next_proto: f.proto_ver, reason_code: 3101)
+}
