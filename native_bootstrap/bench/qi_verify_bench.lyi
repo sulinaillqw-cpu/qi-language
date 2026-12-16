@@ -232,8 +232,8 @@ export func run_bench_h2h(repo_root: Bytes) -> Int
 
     var native_cli: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi-native.exe")
     var native_dll: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi_runtime_jin.dll")
-    var rust_cli: Bytes = h.concat2(repo_root, "\\target\\release\\qi.exe")
-    var rust_dll: Bytes = h.concat2(repo_root, "\\target\\release\\qi_runtime_capi.dll")
+    var rust_cli: Bytes = h.concat2(repo_root, "\\archive\\rust-oracle-v1.9-readonly\\qi.exe")
+    var rust_dll: Bytes = h.concat2(repo_root, "\\archive\\rust-oracle-v1.9-readonly\\qi_runtime_capi.dll")
     var qic_lybc: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qic_v2.lybc")
     var boot_exe: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi_bootstrap_runner.exe")
     var h2h_exe: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\bench_capi_head2head.exe")

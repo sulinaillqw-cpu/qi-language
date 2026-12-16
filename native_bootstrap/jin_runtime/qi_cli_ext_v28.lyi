@@ -17,6 +17,7 @@ import bb from "std/bytes_builder.lyi"
 import kv from "std/qi_vm_kernel_fast.lyi"
 import jit from "std/qi_v17_jit_x64.lyi"
 import qb from "./qi_qicart_builder.lyi"
+import q3 from "./qi_qicart_v3.lyi"
 
 extern "C.borrow" func k32_get_std_h(lib: Int, which: CInt32) -> CInt64 "GetStdHandle"
 extern "C.borrow" func k32_read_stdin(lib: Int, h: CInt64, buf: CMutPtr, n: CUInt32, out_n: CMutPtr, ov: CInt64) -> CInt32 "ReadFile"
@@ -369,7 +370,13 @@ export func cmd_cartridge_inspect(cpath: Bytes, as_json: Bool) -> Int
     var buf: Buffer = buffer_new(sz)
     var _r: Int = fm.mmap_read_into(mh, 0, buf, 0, sz)
     var _c: Int = fm.mmap_close(mh)
-    var ij: Bytes = qb.inspect_qicart_v2_json(buffer_bytes(buf, 0, sz))
+    var ij: Bytes = ""
+    var is_v3: Bool = q3.qicart_is_v3_buf(buf, sz)
+    if is_v3 then
+        ij = q3.qicart_v3_inspect_json(buf, sz, "", 1)
+    else
+        ij = qb.inspect_qicart_v2_json(buffer_bytes(buf, 0, sz))
+    end
     if not contains(ij, "\"ok\":true") then
         err_ln(ij)
         return 1
@@ -377,11 +384,17 @@ export func cmd_cartridge_inspect(cpath: Bytes, as_json: Bool) -> Int
     if as_json then
         out_ln(ij)
     else
-        out_ln("QICART_V2_INSPECT_OK (0% Rust)")
+        if is_v3 then
+            out_ln("QICART_V3_BINARY_INSPECT_OK (0% Rust, 0% JSON, Zero-Copy)")
+        else
+            out_ln("QICART_V2_INSPECT_OK (0% Rust)")
+        end
         out_ln(concat2("  id:             ", json_extract_str(ij, "id")))
         out_ln(concat2("  version:        ", json_extract_str(ij, "version")))
         out_ln(concat2("  entry_function: ", json_extract_str(ij, "entry_function")))
-        out_ln(concat2("  abi:            ", json_extract_str(ij, "abi")))
+        if not is_v3 then
+            out_ln(concat2("  abi:            ", json_extract_str(ij, "abi")))
+        end
         out_ln(concat2("  key_id:         ", json_extract_str(ij, "key_id")))
         out_ln(concat2("  artifact_sha:   ", json_extract_str(ij, "artifact_sha256")))
         out_ln("  signature:      VALID (Ed25519)")
@@ -408,7 +421,7 @@ export func cmd_new(proj_name: Bytes, tmpl: Bytes) -> Int
         main_src = "模块 主程序\n\n@layout(c, size = 16)\n公开 结构体 风险请求 {\n    分数: 整数\n    等级: 整数\n}\n\n公开 策略表 风险裁决(分数: 整数, 等级: 整数) -> 整数 {\n    当 分数 >= 900 且 等级 >= 2 => 3\n    当 分数 >= 500 => 2\n    默认 => 0\n}\n\n公开 函数 main() -> 整数 {\n    返回 风险裁决(950, 2)\n}\n"
     else
         if eq(tmpl, "policy") or eq(tmpl, "guardrail") then
-            main_src = "module main\n\n@layout(c, size = 16)\npub struct GuardInput {\n    risk_score: Int\n    privilege: Int\n}\n\npub policy table decide_action(risk_score: Int, privilege: Int) -> Int {\n    when risk_score >= 900, privilege >= 2 => 3\n    when risk_score >= 500 => 2\n    else => 0\n}\n\npub fun main() -> Int {\n    return decide_action(920, 2)\n}\n"
+            main_src = "module main\n\n@layout(c, size = 16)\npub struct GuardInput {\n    risk_score: Int\n    privilege: Int\n}\n\npub policy table decide_action(risk_score: Int, privilege: Int) -> Int {\n    when risk_score >= 900, privilege >= 2 => 3\n    when risk_score >= 500 => 2\n    default => 0\n}\n\npub fun main() -> Int {\n    return decide_action(920, 2)\n}\n"
         else
             main_src = "module main\n\npub fun add(a: Int, b: Int) -> Int {\n    return a + b\n}\n\npub fun main() -> Int {\n    return add(20, 22)\n}\n"
         end
@@ -423,10 +436,43 @@ end
 # ---- 3. `qi-native explain CODE` ----
 
 export func cmd_explain(code: Bytes) -> Int
-    if eq(code, "QI4102") then
-        out_ln("[QI4102] Argument Type Mismatch / 函数调用实参与形参类型不匹配")
-        out_ln("  Cause:  A function or method call passed an argument whose type does not match the parameter signature.")
-        out_ln("  Fix:    Convert or construct the expected struct/primitive type before calling.")
+    if eq(code, "QI4801") or eq(code, "QI4802") then
+        out_ln("[QI4801/QI4802] Policy Table Exhaustiveness / Syntax / 策略表穷尽兜底分支语法错误")
+        out_ln("  Cause:  A `policy table` / `策略表` omitted its mandatory fallback arm or mistakenly used `else =>` / `否则 =>`.")
+        out_ln("  Fix:    Add `default => <expr>` (中文纯源码请写 `默认 => <表达式>`，不要写 `否则 =>`).")
+        return 0
+    end
+    if eq(code, "QI4102") or eq(code, "-900002") or eq(code, "VM_ERR_LAYOUT_MISMATCH") or eq(code, "2") then
+        out_ln("[QI4102 / -900002 / VM_ERR_LAYOUT_MISMATCH (rc=2)] Argument Type or POD Layout Mismatch / 跨语言调用参数类型或内存布局不匹配")
+        out_ln("  Cause:  Host passed wrong argument count, wrong type (e.g. String passed to Int param), or wrong `@layout(c)` POD byte size.")
+        out_ln("  Fix:    Call `qi_runtime_diagnose_bin_call(fn_h, req_ptr, req_len)` or `qi-native bindgen --lang jin-bridge` for type-safe wrappers.")
+        return 0
+    end
+    if eq(code, "-900001") or eq(code, "VM_ERR_INVALID_HANDLE") then
+        out_ln("[-900001 / VM_ERR_INVALID_HANDLE (rc=1)] Invalid Program/Function/Cancel Handle / 无效句柄或未找到函数槽位")
+        out_ln("  Fix:    Check `bridge_prog_ok(prog)` & `bridge_all_resolved(slots)` before invoking.")
+        return 0
+    end
+    if eq(code, "-900003") or eq(code, "VM_ERR_INVALID_VALUE") then
+        out_ln("[-900003 / VM_ERR_INVALID_VALUE (rc=3)] Invalid Host Input Value / 非法输入值（NaN/Inf/非法Bool/空指针或负长度BytesView）")
+        out_ln("  Fix:    Reject NaN/Inf floats and ensure BytesView `ptr != 0` when `len > 0`.")
+        return 0
+    end
+    if eq(code, "-900004") or eq(code, "VM_ERR_LIMIT_EXCEEDED") or eq(code, "LYI5021") then
+        out_ln("[LYI5021 / -900004 / VM_ERR_LIMIT_EXCEEDED (rc=4)] Instruction Budget / Limit Exhausted / 指令燃料或视图上限熔断")
+        out_ln("  Cause:  Program exceeded cooperative `--max-instructions` / `--bounded` fuel budget or `max_view_bytes` cap.")
+        out_ln("  Fix:    Ensure loop termination or pass an explicit higher budget.")
+        return 0
+    end
+    if eq(code, "-900005") or eq(code, "VM_ERR_CANCELLED") then
+        out_ln("[-900005 / VM_ERR_CANCELLED (rc=5)] Cooperative Cancellation or Deadline Expired / 协作式取消令牌或绝对截止时间触发")
+        out_ln("  Fix:    Reset cancel box or increase timeout_ms for long workloads.")
+        return 0
+    end
+    if eq(code, "-900006") or eq(code, "VM_ERR_RUNTIME") or eq(code, "LYI5025") then
+        out_ln("[LYI5025 / -900006 / VM_ERR_RUNTIME (rc=6)] Checked Arithmetic / Index / Assert Trap / 安全算术溢出、除零、越界或断言拦截")
+        out_ln("  Cause:  Integer overflow, division/modulo by zero, out-of-bounds list/view access, or failed `assert`.")
+        out_ln("  Fix:    Validate denominators and indices before access; use `qi_std.decimal` for financial math.")
         return 0
     end
     if eq(code, "QI4603") then
@@ -435,20 +481,9 @@ export func cmd_explain(code: Bytes) -> Int
         out_ln("  Fix:    Inspect/scan the `BytesView` inside the callee and return a scalar or `@layout(c)` POD result.")
         return 0
     end
-    if eq(code, "LYI5021") then
-        out_ln("[LYI5021] Instruction Budget Exhausted / 指令燃料预算耗尽熔断")
-        out_ln("  Cause:  Program exceeded cooperative `--max-instructions` / `--bounded` limit (infinite loop or heavy recursion).")
-        out_ln("  Fix:    Ensure loop termination or raise `--max-instructions` explicitly.")
-        return 0
-    end
-    if eq(code, "LYI5025") then
-        out_ln("[LYI5025] Checked Arithmetic / Index Runtime Trap / 安全算术溢出或越界拦截")
-        out_ln("  Cause:  Integer overflow, division/modulo by zero, or out-of-bounds list/view access.")
-        out_ln("  Fix:    Validate denominators and indices before access; use `qi_std.decimal` for financial math.")
-        return 0
-    end
     out_ln(concat3("[", code, "] Qi Zero-Rust Diagnostic"))
-    out_ln("  Known codes: QI4102 (arg type mismatch), QI4603 (BytesView escape), LYI5021 (instruction budget), LYI5025 (overflow/div0/OOB).")
+    out_ln("  Compiler codes: QI4102 (arg type mismatch), QI4603 (BytesView escape), QI4801/QI4802 (policy table `default =>`/`默认 =>`), LYI5021 (budget), LYI5025 (overflow/div0/OOB).")
+    out_ln("  Host VM codes:  -900001/rc=1 (INVALID_HANDLE), -900002/rc=2 (LAYOUT/ARG_MISMATCH), -900003/rc=3 (INVALID_VALUE), -900004/rc=4 (LIMIT_EXCEEDED), -900005/rc=5 (CANCELLED), -900006/rc=6 (RUNTIME_TRAP).")
     return 0
 end
 

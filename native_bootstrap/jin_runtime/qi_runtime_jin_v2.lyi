@@ -20,6 +20,7 @@ import qc from "std/qi_qicart_fast.lyi"
 import hz from "std/qi_hanzi5_soa.lyi"
 import bb from "std/bytes_builder.lyi"
 import qb from "./qi_qicart_builder.lyi"
+import q3 from "./qi_qicart_v3.lyi"
 import nv from "./qi_node_vault.lyi"
 import hsem from "./qi_hanzi5_semantic.lyi"
 
@@ -1623,6 +1624,26 @@ export func qi_runtime_load_qicart_v2_file(
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"cannot read qicart file\"}")
     end
     var pub_csv: Bytes = resolve_pubkey_csv(pub_raw)
+    if q3.qicart_is_v3_buf(cb, clen) then
+        var vrc3: Int = q3.qicart_v3_verify_buf_hex(cb, clen, pub_csv, min_ver_seq, 33554432)
+        if vrc3 != 0 then
+            return write_qibuf_bytes(sret, concat3("{\"ok\":false,\"schema_version\":3,\"error\":\"qicart_v3_verify_failed\",\"code\":", int_bytes(vrc3), "}"))
+        end
+        var sa3: Int = ensure_state()
+        var plen3: Int = load_int(cb, 24)
+        var ab3: Buffer = raw_buffer_view(c_buffer_address(cb) + 304)
+        var sha_hex3: Bytes = qb.hex_encode_buf(cb, 56, 32)
+        state_lock(sa3)
+        var ph3: Int = persist_program_locked_core(sa3, ab3, plen3, load_int(cb, 32), load_int(cb, 40), load_int(cb, 16), true, sha_hex3)
+        state_unlock(sa3)
+        if ph3 <= 0 then
+            return write_qibuf_bytes(sret, "{\"ok\":false,\"schema_version\":3,\"error\":\"failed to load verified v3 .lybc\"}")
+        end
+        if handle_out != 0 then
+            write_u64_raw(handle_out, ph3)
+        end
+        return write_qibuf_bytes(sret, concat3("{\"ok\":true,\"schema_version\":3,\"zero_copy\":true,\"program_handle\":", int_bytes(ph3), concat3(",\"version_seq\":", int_bytes(load_int(cb, 16)), "}")))
+    end
     var enf_p: Bool = byte_count(perms_csv) > 0
     var pol: Buffer = qc.qicart_policy_new(pub_csv, "", min_ver_seq, enf_p, perms_csv, 0, false)
     var vr: Buffer = qc.qicart_verify_buf(cb, clen, pol)
@@ -2477,6 +2498,10 @@ func exec_bin_on_prog(
         end
     end
     var _rc: Int = kv.lybc_exec_bin(prog, vm_h, fn_id, req_b, 0, req_len, out_b, 0, 131072, wb, eff_insts, dl, cbox)
+    if _rc == 2 then
+        var dmsg: Bytes = diagnose_bin_mismatch(prog, fn_id, req_b, req_len)
+        var _ed: Int = bw.encode_bin_error_response(2, "QI4102_ARG_TYPE_MISMATCH", dmsg, out_b, 0, 131072, wb)
+    end
     return write_qibuf_buf_fast(state_addr, st, tslot, sret, out_b, load_int(wb, 0))
 end
 
@@ -4904,6 +4929,16 @@ export func qi_runtime_verify_qicart_v2_json(sret: Int, req_ptr: Int, req_len: I
     if byte_count(cart_bytes) == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"FileNotFound\",\"message\":\"cannot read cartridge\"}")
     end
+    var cblen: Int = byte_count(cart_bytes)
+    if cblen >= 320 and to_int(byte_at(cart_bytes, 0)) == 81 and to_int(byte_at(cart_bytes, 1)) == 73 and to_int(byte_at(cart_bytes, 2)) == 67 and to_int(byte_at(cart_bytes, 3)) == 65 and to_int(byte_at(cart_bytes, 4)) == 82 and to_int(byte_at(cart_bytes, 5)) == 84 and to_int(byte_at(cart_bytes, 6)) == 51 and to_int(byte_at(cart_bytes, 7)) == 0 then
+        var cb3: Buffer = buffer_new(cblen + 16)
+        var i3: Int = 0
+        while i3 < cblen do
+            buffer_set(cb3, i3, byte_at(cart_bytes, i3))
+            i3 = i3 + 1
+        end
+        return write_qibuf_bytes(sret, q3.qicart_v3_inspect_json(cb3, cblen, trusted, min_seq))
+    end
     var pol: Buffer = qc.qicart_policy_new(trusted, revoked, min_seq, byte_count(perms) > 0, perms, 16777216, allow_self)
     var ver: Buffer = qc.qicart_verify_bytes(cart_bytes, pol)
     var vrc: Int = qc.qicart_rc(ver)
@@ -5182,4 +5217,203 @@ export func qi_runtime_vault_free(vault_h: Int) -> Int
     state_unlock(sa)
     nv.vault_free_raw(vraw)
     return 0
+end
+
+# ---- QI V3.2 NATIVE: Cross-Language Host Error Code Table & Structured Arg-Mismatch Diagnostics ----
+
+func sig_tag_name(t: Int) -> Bytes
+    if t == 0 then return "Unit" end
+    if t == 1 then return "String" end
+    if t == 2 then return "Bool" end
+    if t == 3 then return "Int" end
+    if t == 4 then return "Option" end
+    if t == 5 then return "Result" end
+    if t == 6 then return "Struct/Enum" end
+    if t == 7 then return "List" end
+    if t == 8 then return "Float" end
+    if t == 10 then return "BytesView" end
+    return "Unknown"
+end
+
+func wire_tag_name(t: Int) -> Bytes
+    if t == 0 then return "Unit" end
+    if t == 1 or t == 2 then return "Bool" end
+    if t == 3 then return "Int" end
+    if t == 4 then return "Float" end
+    if t == 5 then return "String" end
+    if t == 6 then return "List" end
+    if t == 7 or t == 8 then return "Struct" end
+    if t == 9 then return "Enum" end
+    if t == 10 then return "Map" end
+    if t == 11 or t == 12 then return "Option" end
+    return "InvalidTag"
+end
+
+func wire_tag_matches_sig(sig_t: Int, wire_t: Int) -> Bool
+    if sig_t == 0 then return wire_t == 0 end
+    if sig_t == 1 or sig_t == 10 then return wire_t == 5 end
+    if sig_t == 2 then return wire_t == 1 or wire_t == 2 end
+    if sig_t == 3 then return wire_t == 3 end
+    if sig_t == 4 then return wire_t == 11 or wire_t == 12 end
+    if sig_t == 5 then return wire_t == 9 end
+    if sig_t == 6 then return wire_t == 7 or wire_t == 8 or wire_t == 9 or wire_t == 10 end
+    if sig_t == 7 then return wire_t == 6 end
+    if sig_t == 8 then return wire_t == 4 end
+    return false
+end
+
+func skip_wire_val_diag(buf: Buffer, pos_in: Int, end_p: Int, depth: Int) -> Int
+    var pos: Int = pos_in
+    if depth > 16 or pos >= end_p then
+        return -1
+    end
+    var tg: Int = to_int(buffer_get(buf, pos))
+    pos = pos + 1
+    if tg == 0 or tg == 1 or tg == 2 or tg == 11 then
+        return pos
+    end
+    if tg == 3 or tg == 4 then
+        if pos + 8 > end_p then return -1 end
+        return pos + 8
+    end
+    if tg == 5 then
+        if pos + 4 > end_p then return -1 end
+        var sl: Int = to_int(buffer_get(buf, pos)) + bit_shl(to_int(buffer_get(buf, pos + 1)), 8) + bit_shl(to_int(buffer_get(buf, pos + 2)), 16) + bit_shl(to_int(buffer_get(buf, pos + 3)), 24)
+        if sl < 0 or pos + 4 + sl > end_p then return -1 end
+        return pos + 4 + sl
+    end
+    if tg == 12 then
+        return skip_wire_val_diag(buf, pos, end_p, depth + 1)
+    end
+    if tg == 6 or tg == 7 then
+        if pos + 4 > end_p then return -1 end
+        var cnt: Int = to_int(buffer_get(buf, pos)) + bit_shl(to_int(buffer_get(buf, pos + 1)), 8) + bit_shl(to_int(buffer_get(buf, pos + 2)), 16) + bit_shl(to_int(buffer_get(buf, pos + 3)), 24)
+        pos = pos + 4
+        var i: Int = 0
+        while i < cnt do
+            pos = skip_wire_val_diag(buf, pos, end_p, depth + 1)
+            if pos < 0 then return -1 end
+            i = i + 1
+        end
+        return pos
+    end
+    return -1
+end
+
+func diagnose_bin_mismatch(prog: Buffer, fn_id: Int, req_b: Buffer, req_len: Int) -> Bytes
+    var fn_name: Bytes = "<unknown>"
+    if kv.lybc_ok(prog) and fn_id >= 0 and fn_id < load_int(prog, 16) then
+        var foff: Int = load_int(prog, 40) + fn_id * 64
+        var noff: Int = load_int(prog, foff + 0)
+        var nlen: Int = load_int(prog, foff + 8)
+        if nlen > 0 and nlen < 256 then
+            fn_name = buffer_bytes(prog, noff, nlen)
+        end
+    end
+    var sig6: Buffer = buffer_new(48)
+    if kv.lybc_fn_sig_info(prog, fn_id, sig6) != 0 then
+        return concat3("fn '", fn_name, "': invalid signature metadata (code -900002 / VM_ERR_LAYOUT_MISMATCH)")
+    end
+    var p_start: Int = load_int(sig6, 0)
+    var arity: Int = load_int(sig6, 8)
+    if req_len < 5 or to_int(buffer_get(req_b, 0)) != 1 then
+        return concat3("fn '", fn_name, "': malformed QI_BIN_ABI_V1 wire header (code -900002 / VM_ERR_LAYOUT_MISMATCH)")
+    end
+    var got_argc: Int = to_int(buffer_get(req_b, 1)) + bit_shl(to_int(buffer_get(req_b, 2)), 8) + bit_shl(to_int(buffer_get(req_b, 3)), 16) + bit_shl(to_int(buffer_get(req_b, 4)), 24)
+    if got_argc != arity then
+        var b0: Buffer = buffer_new(384)
+        var _i0: Int = bb.init(b0)
+        var _a0: Int = bb.push_bytes(b0, "fn '")
+        var _a1: Int = bb.push_bytes(b0, fn_name)
+        var _a2: Int = bb.push_bytes(b0, "' arity mismatch: expected ")
+        var _a3: Int = bb.push_bytes(b0, int_bytes(arity))
+        var _a4: Int = bb.push_bytes(b0, " arg(s), got ")
+        var _a5: Int = bb.push_bytes(b0, int_bytes(got_argc))
+        var _a6: Int = bb.push_bytes(b0, " (code -900002 / VM_ERR_LAYOUT_MISMATCH)")
+        return bb.to_bytes(b0)
+    end
+    var pinfo: Buffer = buffer_new(24)
+    var cur: Int = 5
+    var k: Int = 0
+    while k < arity do
+        kv.lybc_sig_type_at(prog, p_start + k, pinfo)
+        var exp_t: Int = load_int(pinfo, 0)
+        if cur >= req_len then
+            return concat3("fn '", fn_name, concat3("' truncated at arg[", int_bytes(k), "] (code -900002 / VM_ERR_LAYOUT_MISMATCH)"))
+        end
+        var got_t: Int = to_int(buffer_get(req_b, cur))
+        if not wire_tag_matches_sig(exp_t, got_t) then
+            var b1: Buffer = buffer_new(512)
+            var _i1: Int = bb.init(b1)
+            var _b0: Int = bb.push_bytes(b1, "fn '")
+            var _b1: Int = bb.push_bytes(b1, fn_name)
+            var _b2: Int = bb.push_bytes(b1, "' arg[")
+            var _b3: Int = bb.push_bytes(b1, int_bytes(k))
+            var _b4: Int = bb.push_bytes(b1, "] type mismatch: expected ")
+            var _b5: Int = bb.push_bytes(b1, sig_tag_name(exp_t))
+            var _b6: Int = bb.push_bytes(b1, ", got ")
+            var _b7: Int = bb.push_bytes(b1, wire_tag_name(got_t))
+            var _b8: Int = bb.push_bytes(b1, " (code -900002 / QI4102 / VM_ERR_LAYOUT_MISMATCH)")
+            return bb.to_bytes(b1)
+        end
+        cur = skip_wire_val_diag(req_b, cur, req_len, 0)
+        if cur < 0 then
+            break
+        end
+        k = k + 1
+    end
+    return concat3("fn '", fn_name, "': wire/struct layout mismatch inside compound argument (code -900002 / VM_ERR_LAYOUT_MISMATCH)")
+end
+
+export func qi_runtime_describe_error(sret: Int, err_code: Int) -> Int
+    if err_code == 0 then
+        return write_qibuf_bytes(sret, "{\"code\":0,\"name\":\"VM_OK\",\"message\":\"ok\"}")
+    end
+    if err_code == 1 or err_code == -900001 then
+        return write_qibuf_bytes(sret, "{\"code\":-900001,\"vm_rc\":1,\"name\":\"VM_ERR_INVALID_HANDLE\",\"message\":\"invalid program/function/cancel handle or unknown function id\"}")
+    end
+    if err_code == 2 or err_code == -900002 then
+        return write_qibuf_bytes(sret, "{\"code\":-900002,\"vm_rc\":2,\"name\":\"VM_ERR_LAYOUT_MISMATCH\",\"qi_code\":\"QI4102\",\"message\":\"argument count, type, or @layout(c) POD size mismatch; call qi_runtime_diagnose_bin_call for exact arg index\"}")
+    end
+    if err_code == 3 or err_code == -900003 then
+        return write_qibuf_bytes(sret, "{\"code\":-900003,\"vm_rc\":3,\"name\":\"VM_ERR_INVALID_VALUE\",\"message\":\"NaN/Inf Float, invalid Bool, or null/negative BytesView\"}")
+    end
+    if err_code == 4 or err_code == -900004 then
+        return write_qibuf_bytes(sret, "{\"code\":-900004,\"vm_rc\":4,\"name\":\"VM_ERR_LIMIT_EXCEEDED\",\"qi_code\":\"LYI5021\",\"message\":\"instruction fuel budget or view/arena limit exceeded\"}")
+    end
+    if err_code == 5 or err_code == -900005 then
+        return write_qibuf_bytes(sret, "{\"code\":-900005,\"vm_rc\":5,\"name\":\"VM_ERR_CANCELLED\",\"message\":\"cooperative cancellation token triggered or deadline expired\"}")
+    end
+    if err_code == 6 or err_code == -900006 then
+        return write_qibuf_bytes(sret, "{\"code\":-900006,\"vm_rc\":6,\"name\":\"VM_ERR_RUNTIME\",\"qi_code\":\"LYI5025\",\"message\":\"checked arithmetic overflow, division by zero, out-of-bounds index, or assert trap\"}")
+    end
+    return write_qibuf_bytes(sret, concat3("{\"code\":", int_bytes(err_code), ",\"name\":\"VM_ERR_UNKNOWN\",\"message\":\"unrecognized error code\"}"))
+end
+
+export func qi_runtime_diagnose_bin_call(sret: Int, fn_h: Int, req_ptr: Int, req_len: Int) -> Int
+    var sa: Int = raw_global(8, 0, 0)
+    if sa == 0 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":-900001,\"message\":\"runtime uninitialized\"}")
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var fo: Int = lookup_fn_off(st, fn_h)
+    if fo < 0 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":-900001,\"message\":\"invalid function handle\"}")
+    end
+    var po: Int = lookup_prog_off(st, load_int(st, fo + 16))
+    if po < 0 then
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":-900001,\"message\":\"program freed\"}")
+    end
+    var prog: Buffer = raw_buffer_view(load_int(st, po + 16))
+    var req_b: Buffer = buffer_new(req_len + 16)
+    if req_len > 0 and req_ptr != 0 then
+        var _cp: Int = fm.os_copy_raw_to_buf(req_b, 0, req_ptr, req_len)
+    end
+    var msg: Bytes = diagnose_bin_mismatch(prog, load_int(st, fo + 24), req_b, req_len)
+    var jb: Buffer = buffer_new(768)
+    var _ji: Int = bb.init(jb)
+    var _j0: Int = bb.push_bytes(jb, "{\"ok\":true,\"code\":-900002,\"diagnostic\":")
+    var _j1: Int = bb.push_json_escaped(jb, msg)
+    var _j2: Int = bb.push_bytes(jb, "}")
+    return write_qibuf_bytes(sret, bb.to_bytes(jb))
 end

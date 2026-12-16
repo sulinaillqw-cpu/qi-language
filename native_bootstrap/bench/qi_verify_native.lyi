@@ -364,8 +364,8 @@ func cmd_oracle_parity(repo_root: Bytes) -> Int
     h.strip_rust_and_python_path()
     var native_cli: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi-native.exe")
     var native_dll: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi_runtime_jin.dll")
-    var rust_cli: Bytes = h.concat2(repo_root, "\\target\\release\\qi.exe")
-    var rust_dll: Bytes = h.concat2(repo_root, "\\target\\release\\qi_runtime_capi.dll")
+    var rust_cli: Bytes = h.concat2(repo_root, "\\archive\\rust-oracle-v1.9-readonly\\qi.exe")
+    var rust_dll: Bytes = h.concat2(repo_root, "\\archive\\rust-oracle-v1.9-readonly\\qi_runtime_capi.dll")
     var h2h_exe: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\bench_capi_head2head.exe")
 
     var wdll: Int = c_open(h.resolve_sibling_file("qi_harness_workers.dll"))

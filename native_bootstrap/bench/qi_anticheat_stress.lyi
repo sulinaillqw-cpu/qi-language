@@ -1144,7 +1144,7 @@ func main() -> Int
     var exe_dir: Bytes = h.parent_dir(buffer_bytes(eb, 0, el))
     var repo_root: Bytes = h.parent_dir(h.parent_dir(exe_dir))
     var qi_exe: Bytes = h.concat2(exe_dir, "\\qi-native.exe")
-    var rust_exe: Bytes = h.concat2(repo_root, "\\target\\release\\qi.exe")
+    var rust_exe: Bytes = h.concat2(repo_root, "\\archive\\rust-oracle-v1.9-readonly\\qi.exe")
     var dll_path: Bytes = h.resolve_sibling_file("qi_runtime_jin.dll")
     var wdll_path: Bytes = h.resolve_sibling_file("qi_anticheat_workers.dll")
 

@@ -1,0 +1,872 @@
+module qi_ac_simd_jit version 1
+
+# =============================================================================
+# QI V3.2 NATIVE: Adaptive 1..4-Byte AVX2 Teddy SIMD-Prefiltered AcDfa W^X JIT
+#   - Zero `.lybc v17` format break: reads any existing Section 5 `AcDfaV1` table!
+#   - Exact BFS trie-depth analysis at JIT compile time automatically computes
+#     `min_pat_len` and selects the sharpest mathematically lossless prefilter:
+#       * Mode 4 (4-Byte AVX2 Teddy, 32B/iter + 16B XMM): `min_pat_len >= 4` (50+ rules -> GB/s!)
+#       * Mode 3 (3-Byte AVX2 Teddy, 32B/iter + 16B XMM): `min_pat_len == 3`
+#       * Mode 2 (2-Byte AVX2 Teddy, 32B/iter + 16B XMM): `min_pat_len == 2`
+#       * Mode 1 (1-Byte Exact AVX2 Root-Skip):           `min_pat_len == 1`
+#       * Mode 0 (Scalar AcDfaFast16 / L1 fallback):      no AVX2 or saturated alphabet
+#   - Strict W^X (`VirtualAlloc(RW) -> memcpy -> VirtualProtect(RX)`, NEVER RWX!).
+#   - Zero out-of-bounds reads: `pos + 32 + (K-1) <= len` (YMM), `pos + 16 + (K-1) <= len` (XMM).
+#   - Uses ONLY volatile registers (`rax,rcx,rdx,r8..r11,ymm0..ymm5`) + `vzeroupper` before `ret`
+#     -> ZERO callee-saved spills on `n=1` unbatched cold/hot calls!
+#   - 100% mathematically lossless (0 false negatives, 0 false positives):
+#     AC DFA failure links guarantee `state == 0` iff no non-empty suffix is a prefix of any pattern.
+# =============================================================================
+
+import vm from "std/qi_vm_kernel_fast.lyi"
+import sha from "std/qi_sha_jit_x64.lyi"
+
+extern "C.borrow" func w32_valloc(lib: Int, addr: CInt64, sz: CInt64, typ: CUInt32, prot: CUInt32) -> CInt64 "VirtualAlloc"
+extern "C.borrow" func w32_vprot(lib: Int, addr: CInt64, sz: CInt64, prot: CUInt32, oldp: CMutPtr) -> CInt32 "VirtualProtect"
+extern "C.borrow" func w32_vfree(lib: Int, addr: CInt64, sz: CInt64, typ: CUInt32) -> CInt32 "VirtualFree"
+extern "C.borrow" func posix_mmap(lib: Int, addr: CInt64, sz: CInt64, prot: CInt32, flags: CInt32, fd: CInt32, off: CInt64) -> CInt64 "mmap"
+extern "C.borrow" func posix_mprot(lib: Int, addr: CInt64, sz: CInt64, prot: CInt32) -> CInt32 "mprotect"
+extern "C.borrow" func posix_munmap(lib: Int, addr: CInt64, sz: CInt64) -> CInt32 "munmap"
+extern "C.borrow" func c_memcpy_ac(lib: Int, dst: CInt64, src: CPtr, n: CInt64) -> CInt64 "memcpy"
+
+func open_mem_lib() -> Int
+    if host_target() == 1 then
+        return c_open("kernel32.dll")
+    end
+    return c_open("libc.so.6")
+end
+
+func open_libc_ac() -> Int
+    if host_target() == 1 then
+        var h: Int = c_open("ucrtbase.dll")
+        if h != 0 then
+            return h
+        end
+        return c_open("msvcrt.dll")
+    end
+    return c_open("libc.so.6")
+end
+
+func rd_u16_le(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + bit_shl(to_int(buffer_get(b, off + 1)), 8)
+end
+
+func rd_u32_le(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + bit_shl(to_int(buffer_get(b, off + 1)), 8) + bit_shl(to_int(buffer_get(b, off + 2)), 16) + bit_shl(to_int(buffer_get(b, off + 3)), 24)
+end
+
+func em1(eb: Buffer, pb: Buffer, b0: Int) -> Unit
+    var p: Int = load_int(pb, 0)
+    buffer_set(eb, p, to_byte(bit_and(b0, 255)))
+    store_int(pb, 0, p + 1)
+end
+
+func em2(eb: Buffer, pb: Buffer, b0: Int, b1: Int) -> Unit
+    em1(eb, pb, b0)
+    em1(eb, pb, b1)
+end
+
+func em3(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int) -> Unit
+    em1(eb, pb, b0)
+    em1(eb, pb, b1)
+    em1(eb, pb, b2)
+end
+
+func em4(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int, b3: Int) -> Unit
+    em2(eb, pb, b0, b1)
+    em2(eb, pb, b2, b3)
+end
+
+func em5(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int, b3: Int, b4: Int) -> Unit
+    em3(eb, pb, b0, b1, b2)
+    em2(eb, pb, b3, b4)
+end
+
+func em6(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int, b3: Int, b4: Int, b5: Int) -> Unit
+    em3(eb, pb, b0, b1, b2)
+    em3(eb, pb, b3, b4, b5)
+end
+
+func em7(eb: Buffer, pb: Buffer, b0: Int, b1: Int, b2: Int, b3: Int, b4: Int, b5: Int, b6: Int) -> Unit
+    em4(eb, pb, b0, b1, b2, b3)
+    em3(eb, pb, b4, b5, b6)
+end
+
+func em_u16(eb: Buffer, pb: Buffer, v: Int) -> Unit
+    em1(eb, pb, bit_and(v, 255))
+    em1(eb, pb, bit_and(bit_shr(v, 8), 255))
+end
+
+func em_u32(eb: Buffer, pb: Buffer, v: Int) -> Unit
+    em1(eb, pb, bit_and(v, 255))
+    em1(eb, pb, bit_and(bit_shr(v, 8), 255))
+    em1(eb, pb, bit_and(bit_shr(v, 16), 255))
+    em1(eb, pb, bit_and(bit_shr(v, 24), 255))
+end
+
+func patch_u32(eb: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(eb, off + 0, to_byte(bit_and(v, 255)))
+    buffer_set(eb, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(eb, off + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(eb, off + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+end
+
+# ---- AVX2/AVX VEX Emitter Helpers (`is_ymm=1` => 256-bit YMM, `is_ymm=0` => 128-bit XMM) ----
+
+func em_vmovdqu_r9(eb: Buffer, pb: Buffer, d: Int, disp32: Int, is_ymm: Int) -> Unit
+    var b2: Int = 122
+    if is_ymm != 0 then
+        b2 = 126
+    end
+    em5(eb, pb, 196, 193, b2, 111, 129 + d * 8)
+    em_u32(eb, pb, disp32)
+end
+
+func em_vmovdqu_r8_rdx_disp(eb: Buffer, pb: Buffer, disp: Int, is_ymm: Int) -> Unit
+    var b2: Int = 122
+    if is_ymm != 0 then
+        b2 = 126
+    end
+    if disp == 0 then
+        em6(eb, pb, 196, 193, b2, 111, 4, 16)
+    else
+        em7(eb, pb, 196, 193, b2, 111, 68, 16, disp)
+    end
+end
+
+func em_vpand(eb: Buffer, pb: Buffer, d: Int, s1: Int, s2: Int, is_ymm: Int) -> Unit
+    var b1: Int = 128 + bit_shl(bit_and(15 - s1, 15), 3) + is_ymm * 4 + 1
+    em4(eb, pb, 197, b1, 219, 192 + d * 8 + s2)
+end
+
+func em_vpsrlw_imm(eb: Buffer, pb: Buffer, d: Int, s: Int, imm: Int, is_ymm: Int) -> Unit
+    var b1: Int = 128 + bit_shl(bit_and(15 - d, 15), 3) + is_ymm * 4 + 1
+    em5(eb, pb, 197, b1, 113, 208 + s, imm)
+end
+
+func em_vpshufb(eb: Buffer, pb: Buffer, d: Int, s1: Int, s2: Int, is_ymm: Int) -> Unit
+    var b2: Int = bit_shl(bit_and(15 - s1, 15), 3) + is_ymm * 4 + 1
+    em5(eb, pb, 196, 226, b2, 0, 192 + d * 8 + s2)
+end
+
+func em_vpxor(eb: Buffer, pb: Buffer, d: Int, s1: Int, s2: Int, is_ymm: Int) -> Unit
+    var b1: Int = 128 + bit_shl(bit_and(15 - s1, 15), 3) + is_ymm * 4 + 1
+    em4(eb, pb, 197, b1, 239, 192 + d * 8 + s2)
+end
+
+func em_vpcmpeqb(eb: Buffer, pb: Buffer, d: Int, s1: Int, s2: Int, is_ymm: Int) -> Unit
+    var b1: Int = 128 + bit_shl(bit_and(15 - s1, 15), 3) + is_ymm * 4 + 1
+    em4(eb, pb, 197, b1, 116, 192 + d * 8 + s2)
+end
+
+func em_vpmovmskb_eax(eb: Buffer, pb: Buffer, s: Int, is_ymm: Int) -> Unit
+    var b1: Int = 249
+    if is_ymm != 0 then
+        b1 = 253
+    end
+    em4(eb, pb, 197, b1, 215, 192 + s)
+end
+
+# Emit K-byte Teddy check (`K` in 2..4) on 32B (is_ymm=1) or 16B (is_ymm=0):
+# LUT layout at `[r9 + ...]`:
+#   [j*64 + 0 .. j*64 + 31]   M_j_LO (16B duplicated into both 128b lanes)
+#   [j*64 + 32 .. j*64 + 63]  M_j_HI
+#   [256 .. 287]              broadcast 0x0F (held in ymm5!)
+# Result bitmask in `eax` (bit p = 1 iff position rdx + p is a K-byte Teddy candidate!).
+func em_teddy_k_step(eb: Buffer, pb: Buffer, k_bytes: Int, is_ymm: Int) -> Unit
+    # Stage 0 -> ymm1 = M0_LO[b0 & F] & M0_HI[b0 >> 4]
+    em_vmovdqu_r8_rdx_disp(eb, pb, 0, is_ymm)
+    em_vpand(eb, pb, 1, 0, 5, is_ymm)
+    em_vpsrlw_imm(eb, pb, 2, 0, 4, is_ymm)
+    em_vpand(eb, pb, 2, 2, 5, is_ymm)
+    em_vmovdqu_r9(eb, pb, 3, 0, is_ymm)
+    em_vpshufb(eb, pb, 1, 3, 1, is_ymm)
+    em_vmovdqu_r9(eb, pb, 3, 32, is_ymm)
+    em_vpshufb(eb, pb, 2, 3, 2, is_ymm)
+    em_vpand(eb, pb, 1, 1, 2, is_ymm)
+
+    # Stages 1 .. K-1 -> accumulate `ymm1 &= M_j_LO[b_j & F] & M_j_HI[b_j >> 4]`
+    var j: Int = 1
+    while j < k_bytes do
+        em_vmovdqu_r8_rdx_disp(eb, pb, j, is_ymm)
+        em_vpand(eb, pb, 2, 0, 5, is_ymm)
+        em_vpsrlw_imm(eb, pb, 3, 0, 4, is_ymm)
+        em_vpand(eb, pb, 3, 3, 5, is_ymm)
+        em_vmovdqu_r9(eb, pb, 4, j * 64 + 0, is_ymm)
+        em_vpshufb(eb, pb, 2, 4, 2, is_ymm)
+        em_vmovdqu_r9(eb, pb, 4, j * 64 + 32, is_ymm)
+        em_vpshufb(eb, pb, 3, 4, 3, is_ymm)
+        em_vpand(eb, pb, 2, 2, 3, is_ymm)
+        em_vpand(eb, pb, 1, 1, 2, is_ymm)
+        j = j + 1
+    end
+
+    # Convert non-zero lanes in ymm1 to candidate bitmask in eax
+    em_vpxor(eb, pb, 0, 0, 0, is_ymm)
+    em_vpcmpeqb(eb, pb, 1, 1, 0, is_ymm)
+    em_vpmovmskb_eax(eb, pb, 1, is_ymm)
+    if is_ymm != 0 then
+        em2(eb, pb, 247, 208)
+    else
+        em5(eb, pb, 53, 255, 255, 0, 0)
+    end
+end
+
+func em_root1_step(eb: Buffer, pb: Buffer, is_ymm: Int, has_non_ascii: Int) -> Unit
+    em_vmovdqu_r8_rdx_disp(eb, pb, 0, is_ymm)
+    em_vpand(eb, pb, 1, 0, 5, is_ymm)
+    em_vpsrlw_imm(eb, pb, 2, 0, 4, is_ymm)
+    em_vpand(eb, pb, 2, 2, 5, is_ymm)
+    em_vmovdqu_r9(eb, pb, 3, 0, is_ymm)
+    em_vpshufb(eb, pb, 1, 3, 1, is_ymm)
+    em_vmovdqu_r9(eb, pb, 3, 32, is_ymm)
+    em_vpshufb(eb, pb, 2, 3, 2, is_ymm)
+    em_vpand(eb, pb, 1, 1, 2, is_ymm)
+    em_vpxor(eb, pb, 3, 3, 3, is_ymm)
+    em_vpcmpeqb(eb, pb, 1, 1, 3, is_ymm)
+    em_vpmovmskb_eax(eb, pb, 1, is_ymm)
+    if is_ymm != 0 then
+        em2(eb, pb, 247, 208)
+    else
+        em5(eb, pb, 53, 255, 255, 0, 0)
+    end
+    if has_non_ascii != 0 then
+        em3(eb, pb, 65, 137, 194)
+        em_vpmovmskb_eax(eb, pb, 0, is_ymm)
+        em3(eb, pb, 68, 9, 208)
+    end
+end
+
+# ---- Handle layout (64 bytes):
+#   [0]  status (0=OK, <0=err)
+#   [8]  rx_ptr
+#   [16] page_sz
+#   [24] code_len
+#   [32] mode (4=Teddy4, 3=Teddy3, 2=Teddy2, 1=Root1, 0=Scalar)
+#   [40] os_lib
+#   [48] libc
+#   [56] num_states
+
+export func ac_simd_ok(h: Buffer) -> Bool
+    return buffer_len(h) >= 64 and load_int(h, 0) == 0 and load_int(h, 8) != 0
+end
+
+export func ac_simd_mode(h: Buffer) -> Int
+    if not ac_simd_ok(h) then
+        return -1
+    end
+    return load_int(h, 32)
+end
+
+export func ac_simd_free(h: Buffer) -> Unit
+    if not ac_simd_ok(h) then
+        return
+    end
+    var rx: Int = load_int(h, 8)
+    var psz: Int = load_int(h, 16)
+    var os_lib: Int = load_int(h, 40)
+    var libc: Int = load_int(h, 48)
+    if rx != 0 and os_lib != 0 then
+        if host_target() == 1 then
+            var _vf: Int = w32_vfree(os_lib, rx, 0, 32768)
+        else
+            var _um: Int = posix_munmap(os_lib, rx, psz)
+        end
+    end
+    if os_lib != 0 then
+        c_close(os_lib)
+    end
+    if libc != 0 then
+        c_close(libc)
+    end
+    store_int(h, 0, -1)
+    store_int(h, 8, 0)
+end
+
+func make_ac_err(code: Int) -> Buffer
+    var h: Buffer = buffer_new(64)
+    store_int(h, 0, code)
+    return h
+end
+
+func dfa_trans(prog: Buffer, boff: Int, ss: Int, s: Int, ch: Int) -> Int
+    if s == 0 then
+        return rd_u16_le(prog, boff + 272 + ch * 2)
+    end
+    var cls: Int = to_int(buffer_get(prog, boff + 16 + ch))
+    return rd_u16_le(prog, boff + 784 + (bit_shl(s, ss) + cls) * 2)
+end
+
+func lut_or_byte(luts: Buffer, stage: Int, is_hi: Int, nib: Int, bit_m: Int) -> Unit
+    var idx: Int = stage * 32 + is_hi * 16 + nib
+    buffer_set(luts, idx, to_byte(bit_or(to_int(buffer_get(luts, idx)), bit_m)))
+end
+
+func add_byte_to_stage(luts: Buffer, stage: Int, ch: Int, bit_m: Int) -> Unit
+    lut_or_byte(luts, stage, 0, bit_and(ch, 15), bit_m)
+    lut_or_byte(luts, stage, 1, bit_and(bit_shr(ch, 4), 15), bit_m)
+end
+
+export func ac_simd_compile(prog: Buffer, table_id: Int) -> Buffer
+    if not vm.lybc_ok(prog) then
+        return make_ac_err(-1)
+    end
+    var ro_cnt: Int = load_int(prog, 160)
+    if table_id < 0 or table_id >= ro_cnt then
+        return make_ac_err(-2)
+    end
+    var rte: Int = load_int(prog, 152) + table_id * 24
+    var boff: Int = load_int(prog, rte + 8)
+    var dlen: Int = load_int(prog, rte + 16)
+    if dlen < 784 then
+        return make_ac_err(-3)
+    end
+    var num_states: Int = rd_u32_le(prog, boff + 0)
+    var ss: Int = rd_u32_le(prog, boff + 4)
+    var flags: Int = rd_u32_le(prog, boff + 8)
+    if num_states <= 0 or num_states > 32767 then
+        return make_ac_err(-4)
+    end
+
+    var caps: Int = sha.cpu_caps()
+    var has_avx2: Bool = bit_and(caps, 8) != 0
+
+    # ---- Step 1: Exact BFS from state 0 to compute trie depth `dist[s]` & exact `min_pat_len` ----
+    var dist: Buffer = buffer_new(num_states * 8)
+    var q: Buffer = buffer_new((num_states + 4) * 8)
+    var init_i: Int = 0
+    while init_i < num_states do
+        store_int(dist, init_i * 8, -1)
+        init_i = init_i + 1
+    end
+    store_int(dist, 0, 0)
+    store_int(q, 0, 0)
+    var qh: Int = 0
+    var qt: Int = 1
+    var min_pat_len: Int = 999
+    while qh < qt do
+        var u: Int = load_int(q, qh * 8)
+        qh = qh + 1
+        var du: Int = load_int(dist, u * 8)
+        if du >= 4 then
+            continue
+        end
+        var ch: Int = 0
+        while ch < 256 do
+            var nxt_raw: Int = dfa_trans(prog, boff, ss, u, ch)
+            if bit_and(nxt_raw, 32768) != 0 then
+                if du + 1 < min_pat_len then
+                    min_pat_len = du + 1
+                end
+            end
+            var v: Int = bit_and(nxt_raw, 32767)
+            if v > 0 and v < num_states and load_int(dist, v * 8) < 0 then
+                store_int(dist, v * 8, du + 1)
+                store_int(q, qt * 8, v)
+                qt = qt + 1
+            end
+            ch = ch + 1
+        end
+    end
+
+    # ---- Step 2: Build Root1 LUT + Exact K-Byte Teddy LUTs (`K = min(min_pat_len, 4)`) ----
+    # `teddy_luts` holds 4 stages * 32B (stage*32 + 0..15 = LO, +16..31 = HI) = 128 bytes
+    var teddy_luts: Buffer = buffer_new(128)
+    var r1_lo: Buffer = buffer_new(16)
+    var r1_hi: Buffer = buffer_new(16)
+    var iz: Int = 0
+    while iz < 128 do
+        buffer_set(teddy_luts, iz, to_byte(0))
+        iz = iz + 1
+    end
+    iz = 0
+    while iz < 16 do
+        buffer_set(r1_lo, iz, to_byte(0))
+        buffer_set(r1_hi, iz, to_byte(0))
+        iz = iz + 1
+    end
+    var hk: Int = 0
+    while hk < 8 do
+        buffer_set(r1_hi, hk, to_byte(bit_shl(1, hk)))
+        hk = hk + 1
+    end
+
+    var has_non_ascii_trig: Int = 0
+    var root_trig_cnt: Int = 0
+    var c0_chk: Int = 0
+    while c0_chk < 256 do
+        var s1_r: Int = dfa_trans(prog, boff, ss, 0, c0_chk)
+        if s1_r != 0 then
+            root_trig_cnt = root_trig_cnt + 1
+            if c0_chk < 128 then
+                var lo0: Int = bit_and(c0_chk, 15)
+                var hi0: Int = bit_shr(c0_chk, 4)
+                buffer_set(r1_lo, lo0, to_byte(bit_or(to_int(buffer_get(r1_lo, lo0)), bit_shl(1, hi0))))
+            else
+                has_non_ascii_trig = 1
+            end
+        end
+        c0_chk = c0_chk + 1
+    end
+
+    var k_target: Int = min_pat_len
+    if k_target > 4 then
+        k_target = 4
+    end
+    if k_target < 2 then
+        k_target = 0
+    end
+
+    # Enumerate ALL forward trie prefixes of exact length `k_target` (0 false negatives mathematically guaranteed!)
+    var next_bkt: Int = 0
+    var prefix_cnt: Int = 0
+    if k_target >= 2 and bit_and(flags, 1) == 0 then
+        var b0: Int = 0
+        while b0 < 256 do
+            var r0: Int = dfa_trans(prog, boff, ss, 0, b0)
+            var s1: Int = bit_and(r0, 32767)
+            if s1 > 0 and load_int(dist, s1 * 8) == 1 then
+                var b1: Int = 0
+                while b1 < 256 do
+                    var r1: Int = dfa_trans(prog, boff, ss, s1, b1)
+                    var s2: Int = bit_and(r1, 32767)
+                    var is_acc2: Bool = bit_and(r1, 32768) != 0
+                    if is_acc2 or (s2 > 0 and load_int(dist, s2 * 8) == 2) then
+                        if k_target == 2 then
+                            var bm2: Int = bit_shl(1, bit_and(next_bkt, 7))
+                            next_bkt = next_bkt + 1
+                            prefix_cnt = prefix_cnt + 1
+                            add_byte_to_stage(teddy_luts, 0, b0, bm2)
+                            add_byte_to_stage(teddy_luts, 1, b1, bm2)
+                        else
+                            if s2 > 0 and load_int(dist, s2 * 8) == 2 then
+                                var b2: Int = 0
+                                while b2 < 256 do
+                                    var r2: Int = dfa_trans(prog, boff, ss, s2, b2)
+                                    var s3: Int = bit_and(r2, 32767)
+                                    var is_acc3: Bool = bit_and(r2, 32768) != 0
+                                    if is_acc3 or (s3 > 0 and load_int(dist, s3 * 8) == 3) then
+                                        if k_target == 3 then
+                                            var bm3: Int = bit_shl(1, bit_and(next_bkt, 7))
+                                            next_bkt = next_bkt + 1
+                                            prefix_cnt = prefix_cnt + 1
+                                            add_byte_to_stage(teddy_luts, 0, b0, bm3)
+                                            add_byte_to_stage(teddy_luts, 1, b1, bm3)
+                                            add_byte_to_stage(teddy_luts, 2, b2, bm3)
+                                        else
+                                            if s3 > 0 and load_int(dist, s3 * 8) == 3 then
+                                                var b3: Int = 0
+                                                while b3 < 256 do
+                                                    var r3: Int = dfa_trans(prog, boff, ss, s3, b3)
+                                                    var s4: Int = bit_and(r3, 32767)
+                                                    var is_acc4: Bool = bit_and(r3, 32768) != 0
+                                                    if is_acc4 or (s4 > 0 and load_int(dist, s4 * 8) == 4) then
+                                                        var bm4: Int = bit_shl(1, bit_and(next_bkt, 7))
+                                                        next_bkt = next_bkt + 1
+                                                        prefix_cnt = prefix_cnt + 1
+                                                        add_byte_to_stage(teddy_luts, 0, b0, bm4)
+                                                        add_byte_to_stage(teddy_luts, 1, b1, bm4)
+                                                        add_byte_to_stage(teddy_luts, 2, b2, bm4)
+                                                        add_byte_to_stage(teddy_luts, 3, b3, bm4)
+                                                    end
+                                                    b3 = b3 + 1
+                                                end
+                                            end
+                                        end
+                                    end
+                                    b2 = b2 + 1
+                                end
+                            end
+                        end
+                    end
+                    b1 = b1 + 1
+                end
+            end
+            b0 = b0 + 1
+        end
+    end
+
+    # Select optimal mode (`4/3/2 = Teddy`, `1 = Root1`, `0 = Scalar`)
+    var mode: Int = 0
+    if has_avx2 and bit_and(flags, 1) == 0 then
+        if k_target >= 2 and prefix_cnt > 0 and prefix_cnt <= 256 then
+            mode = k_target
+        else
+            if root_trig_cnt < 96 then
+                mode = 1
+            end
+        end
+    end
+
+    var use_flat16: Bool = num_states <= 127
+    var dfa_tbl_bytes: Int = dlen
+    if use_flat16 then
+        dfa_tbl_bytes = num_states * 512
+    end
+    var est_cap: Int = 4096 + 384 + dfa_tbl_bytes
+    var eb: Buffer = buffer_new(est_cap)
+    var pb: Buffer = buffer_new(8)
+    store_int(pb, 0, 0)
+
+    # ---- Prologue (Win64: rcx=ptr, rdx=len; SysV: rdi=ptr, rsi=len) ----
+    if bit_and(flags, 1) != 0 then
+        em1(eb, pb, 184)
+        em_u32(eb, pb, 1)
+        em1(eb, pb, 195)
+    else
+        if host_target() == 1 then
+            em3(eb, pb, 73, 137, 200)
+            em3(eb, pb, 72, 137, 209)
+        else
+            em3(eb, pb, 73, 137, 248)
+            em3(eb, pb, 72, 137, 241)
+        end
+        em2(eb, pb, 49, 210)
+        em3(eb, pb, 72, 133, 201)
+        em2(eb, pb, 15, 142)
+        var jle_empty: Int = load_int(pb, 0)
+        em_u32(eb, pb, 0)
+
+        # lea r9, [rip + lut_base_rel32]
+        em3(eb, pb, 76, 141, 13)
+        var patch_lut: Int = load_int(pb, 0)
+        em_u32(eb, pb, 0)
+
+        # lea r11, [r9 + 320] -> r11 = DFA table base (LUTs occupy [0..255], 0x0F at [256..287], pad [288..319])
+        em3(eb, pb, 77, 141, 153)
+        em_u32(eb, pb, 320)
+
+        if mode >= 1 then
+            # Load broadcast 0x0F into ymm5 once: vmovdqu ymm5, [r9 + 256]
+            em_vmovdqu_r9(eb, pb, 5, 256, 1)
+        end
+
+        var off_dispatch: Int = load_int(pb, 0)
+        var min_ymm: Int = 32
+        var min_xmm: Int = 16
+        if mode >= 2 then
+            min_ymm = 32 + (mode - 1)
+            min_xmm = 16 + (mode - 1)
+        end
+
+        var j_after_simd_1: Int = -1
+        var j_after_simd_2: Int = -1
+        var j_cand_32: Int = -1
+        var j_cand_16: Int = -1
+        var j_scalar_end: Int = -1
+        var j_dfa_match1: Int = -1
+        var j_dfa_match2: Int = -1
+        var j_dfa_nomatch: Int = -1
+
+        if mode >= 1 then
+            # ---- 32-Byte AVX2 Loop ----
+            em4(eb, pb, 76, 141, 82, min_ymm)
+            em3(eb, pb, 73, 57, 202)
+            em2(eb, pb, 15, 135)
+            var ja_xmm16: Int = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+
+            var off_loop32: Int = load_int(pb, 0)
+            if mode >= 2 then
+                em_teddy_k_step(eb, pb, mode, 1)
+            else
+                em_root1_step(eb, pb, 1, has_non_ascii_trig)
+            end
+            em2(eb, pb, 133, 192)
+            em2(eb, pb, 15, 133)
+            j_cand_32 = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+            em4(eb, pb, 72, 131, 194, 32)
+            em4(eb, pb, 76, 141, 82, min_ymm)
+            em3(eb, pb, 73, 57, 202)
+            em2(eb, pb, 15, 134)
+            var jbe_l32: Int = load_int(pb, 0)
+            em_u32(eb, pb, off_loop32 - (jbe_l32 + 4))
+
+            # ---- 16-Byte XMM Pass ----
+            var off_xmm16: Int = load_int(pb, 0)
+            patch_u32(eb, ja_xmm16, off_xmm16 - (ja_xmm16 + 4))
+            em4(eb, pb, 76, 141, 82, min_xmm)
+            em3(eb, pb, 73, 57, 202)
+            em2(eb, pb, 15, 135)
+            j_after_simd_1 = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+
+            if mode >= 2 then
+                em_teddy_k_step(eb, pb, mode, 0)
+            else
+                em_root1_step(eb, pb, 0, has_non_ascii_trig)
+            end
+            em2(eb, pb, 133, 192)
+            em2(eb, pb, 15, 133)
+            j_cand_16 = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+            em4(eb, pb, 72, 131, 194, 16)
+            em1(eb, pb, 233)
+            j_after_simd_2 = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+
+            # ---- L_cand_hit ----
+            var off_cand: Int = load_int(pb, 0)
+            patch_u32(eb, j_cand_32, off_cand - (j_cand_32 + 4))
+            patch_u32(eb, j_cand_16, off_cand - (j_cand_16 + 4))
+            em4(eb, pb, 68, 15, 188, 208)
+            em3(eb, pb, 76, 1, 210)
+            em2(eb, pb, 49, 192)
+
+            # ---- L_dfa_confirm ----
+            var off_dfa_c: Int = load_int(pb, 0)
+            if use_flat16 then
+                em5(eb, pb, 69, 15, 182, 20, 16)
+                em3(eb, pb, 76, 1, 208)
+                em5(eb, pb, 65, 15, 183, 4, 67)
+            else
+                em5(eb, pb, 69, 15, 182, 20, 16)
+                em6(eb, pb, 71, 15, 182, 84, 19, 16)
+                if ss > 0 then
+                    em3(eb, pb, 193, 224, ss)
+                end
+                em3(eb, pb, 76, 1, 208)
+                em5(eb, pb, 65, 15, 183, 132, 67)
+                em_u32(eb, pb, 784)
+            end
+            em5(eb, pb, 169, 0, 128, 0, 0)
+            em2(eb, pb, 15, 133)
+            j_dfa_match1 = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+            em4(eb, pb, 72, 131, 194, 1)
+            em3(eb, pb, 72, 57, 202)
+            em2(eb, pb, 15, 131)
+            j_dfa_nomatch = load_int(pb, 0)
+            em_u32(eb, pb, 0)
+            em2(eb, pb, 133, 192)
+            em2(eb, pb, 15, 133)
+            var jnz_dc: Int = load_int(pb, 0)
+            em_u32(eb, pb, off_dfa_c - (jnz_dc + 4))
+            em1(eb, pb, 233)
+            var jmp_disp: Int = load_int(pb, 0)
+            em_u32(eb, pb, off_dispatch - (jmp_disp + 4))
+        end
+
+        # ---- L_scalar_tail ----
+        var off_tail: Int = load_int(pb, 0)
+        if j_after_simd_1 >= 0 then
+            patch_u32(eb, j_after_simd_1, off_tail - (j_after_simd_1 + 4))
+        end
+        if j_after_simd_2 >= 0 then
+            patch_u32(eb, j_after_simd_2, off_tail - (j_after_simd_2 + 4))
+        end
+        em3(eb, pb, 72, 57, 202)
+        em2(eb, pb, 15, 131)
+        j_scalar_end = load_int(pb, 0)
+        em_u32(eb, pb, 0)
+        em2(eb, pb, 49, 192)
+
+        var off_tloop: Int = load_int(pb, 0)
+        if use_flat16 then
+            em5(eb, pb, 69, 15, 182, 20, 16)
+            em3(eb, pb, 76, 1, 208)
+            em5(eb, pb, 65, 15, 183, 4, 67)
+        else
+            em5(eb, pb, 69, 15, 182, 20, 16)
+            em6(eb, pb, 71, 15, 182, 84, 19, 16)
+            if ss > 0 then
+                em3(eb, pb, 193, 224, ss)
+            end
+            em3(eb, pb, 76, 1, 208)
+            em5(eb, pb, 65, 15, 183, 132, 67)
+            em_u32(eb, pb, 784)
+        end
+        em5(eb, pb, 169, 0, 128, 0, 0)
+        em2(eb, pb, 15, 133)
+        j_dfa_match2 = load_int(pb, 0)
+        em_u32(eb, pb, 0)
+        em4(eb, pb, 72, 131, 194, 1)
+        em3(eb, pb, 72, 57, 202)
+        em2(eb, pb, 15, 130)
+        var jb_tl: Int = load_int(pb, 0)
+        em_u32(eb, pb, off_tloop - (jb_tl + 4))
+
+        # ---- L_nomatch ----
+        var off_nomatch: Int = load_int(pb, 0)
+        patch_u32(eb, j_scalar_end, off_nomatch - (j_scalar_end + 4))
+        if j_dfa_nomatch >= 0 then
+            patch_u32(eb, j_dfa_nomatch, off_nomatch - (j_dfa_nomatch + 4))
+        end
+        if mode >= 1 then
+            em3(eb, pb, 197, 248, 119)
+        end
+        var off_nomatch_fast: Int = load_int(pb, 0)
+        patch_u32(eb, jle_empty, off_nomatch_fast - (jle_empty + 4))
+        em2(eb, pb, 49, 192)
+        em1(eb, pb, 195)
+
+        # ---- L_match ----
+        var off_match: Int = load_int(pb, 0)
+        if j_dfa_match1 >= 0 then
+            patch_u32(eb, j_dfa_match1, off_match - (j_dfa_match1 + 4))
+        end
+        patch_u32(eb, j_dfa_match2, off_match - (j_dfa_match2 + 4))
+        if mode >= 1 then
+            em3(eb, pb, 197, 248, 119)
+        end
+        em1(eb, pb, 184)
+        em_u32(eb, pb, 1)
+        em1(eb, pb, 195)
+
+        # ---- Append 64B-aligned SIMD LUTs (320 bytes) + DFA table directly in RX page ----
+        var cur_p: Int = load_int(pb, 0)
+        var rem64: Int = cur_p % 64
+        if rem64 != 0 then
+            var pad_i: Int = 0
+            while pad_i < 64 - rem64 do
+                em1(eb, pb, 0)
+                pad_i = pad_i + 1
+            end
+        end
+        var off_lut: Int = load_int(pb, 0)
+        patch_u32(eb, patch_lut, off_lut - (patch_lut + 4))
+
+        # [0..255]: 4 stages * (32B LO_dup + 32B HI_dup)
+        var stg: Int = 0
+        while stg < 4 do
+            var lh: Int = 0
+            while lh < 2 do
+                var lane: Int = 0
+                while lane < 2 do
+                    var ni: Int = 0
+                    while ni < 16 do
+                        var bv: Int = 0
+                        if mode >= 2 then
+                            bv = to_int(buffer_get(teddy_luts, stg * 32 + lh * 16 + ni))
+                        else
+                            if stg == 0 then
+                                if lh == 0 then
+                                    bv = to_int(buffer_get(r1_lo, ni))
+                                else
+                                    bv = to_int(buffer_get(r1_hi, ni))
+                                end
+                            end
+                        end
+                        em1(eb, pb, bv)
+                        ni = ni + 1
+                    end
+                    lane = lane + 1
+                end
+                lh = lh + 1
+            end
+            stg = stg + 1
+        end
+        # [256..287]: broadcast 0x0F
+        var f_i: Int = 0
+        while f_i < 32 do
+            em1(eb, pb, 15)
+            f_i = f_i + 1
+        end
+        # [288..319]: 32B zero pad (so DFA starts at exact +320 = 5*64B cache line!)
+        var z_i: Int = 0
+        while z_i < 32 do
+            em1(eb, pb, 0)
+            z_i = z_i + 1
+        end
+
+        # [320 ..] DFA transition table
+        if use_flat16 then
+            var si: Int = 0
+            while si < num_states do
+                var ci: Int = 0
+                while ci < 256 do
+                    var nv: Int = dfa_trans(prog, boff, ss, si, ci)
+                    var ev: Int = nv
+                    if bit_and(nv, 32768) != 0 then
+                        ev = 32768
+                    else
+                        ev = bit_shl(nv, 8)
+                    end
+                    em_u16(eb, pb, ev)
+                    ci = ci + 1
+                end
+                si = si + 1
+            end
+        else
+            var di: Int = 0
+            while di < dlen do
+                em1(eb, pb, to_int(buffer_get(prog, boff + di)))
+                di = di + 1
+            end
+        end
+    end
+
+    # ---- Strict W^X Promotion: RW -> memcpy -> RX ----
+    var code_len: Int = load_int(pb, 0)
+    var page_sz: Int = ((code_len + 4095) / 4096) * 4096
+    var os_lib: Int = open_mem_lib()
+    var libc: Int = open_libc_ac()
+    if os_lib == 0 or libc == 0 then
+        return make_ac_err(-6)
+    end
+    var rx_ptr: Int = 0
+    if host_target() == 1 then
+        rx_ptr = w32_valloc(os_lib, 0, page_sz, 12288, 4)
+        if rx_ptr == 0 then
+            c_close(os_lib)
+            c_close(libc)
+            return make_ac_err(-7)
+        end
+        var _cp: Int = c_memcpy_ac(libc, rx_ptr, borrow_buffer_ptr(eb), code_len)
+        var oldp: Buffer = buffer_new(8)
+        if w32_vprot(os_lib, rx_ptr, page_sz, 32, borrow_buffer_ptr(oldp)) == 0 then
+            var _vf: Int = w32_vfree(os_lib, rx_ptr, 0, 32768)
+            c_close(os_lib)
+            c_close(libc)
+            return make_ac_err(-8)
+        end
+    else
+        rx_ptr = posix_mmap(os_lib, 0, page_sz, 3, 34, -1, 0)
+        if rx_ptr == 0 or rx_ptr == -1 then
+            c_close(os_lib)
+            c_close(libc)
+            return make_ac_err(-7)
+        end
+        var _cp2: Int = c_memcpy_ac(libc, rx_ptr, borrow_buffer_ptr(eb), code_len)
+        if posix_mprot(os_lib, rx_ptr, page_sz, 5) != 0 then
+            var _um: Int = posix_munmap(os_lib, rx_ptr, page_sz)
+            c_close(os_lib)
+            c_close(libc)
+            return make_ac_err(-8)
+        end
+    end
+
+    var h: Buffer = buffer_new(64)
+    store_int(h, 0, 0)
+    store_int(h, 8, rx_ptr)
+    store_int(h, 16, page_sz)
+    store_int(h, 24, code_len)
+    store_int(h, 32, mode)
+    store_int(h, 40, os_lib)
+    store_int(h, 48, libc)
+    store_int(h, 56, num_states)
+    return h
+end
+
+export func ac_simd_scan_raw(h: Buffer, ptr: Int, len: Int, args_buf: Buffer) -> Int
+    if not ac_simd_ok(h) or len < 0 then
+        return -1
+    end
+    if len == 0 then
+        return 0
+    end
+    if ptr == 0 then
+        return -1
+    end
+    store_int(args_buf, 0, ptr)
+    store_int(args_buf, 8, len)
+    return c_call(load_int(h, 8), "qqq", args_buf)
+end
+
+export func ac_simd_scan_buf(h: Buffer, buf: Buffer, off: Int, len: Int, args_buf: Buffer) -> Int
+    if off < 0 or len < 0 or off + len > buffer_len(buf) then
+        return -1
+    end
+    return ac_simd_scan_raw(h, c_buffer_address(buf) + off, len, args_buf)
+end

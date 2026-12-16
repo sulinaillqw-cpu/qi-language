@@ -320,8 +320,8 @@ export func run_comprehensive_audit(repo_root: Bytes) -> Int
     var native_cli: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi-native.exe")
     var native_dll: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qi_runtime_jin.dll")
     var qic_lybc: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\qic_v2.lybc")
-    var rust_cli: Bytes = h.concat2(repo_root, "\\target\\release\\qi.exe")
-    var rust_dll: Bytes = h.concat2(repo_root, "\\target\\release\\qi_runtime_capi.dll")
+    var rust_cli: Bytes = h.concat2(repo_root, "\\archive\\rust-oracle-v1.9-readonly\\qi.exe")
+    var rust_dll: Bytes = h.concat2(repo_root, "\\archive\\rust-oracle-v1.9-readonly\\qi_runtime_capi.dll")
     var h2h_exe: Bytes = h.concat2(repo_root, "\\native_bootstrap\\out\\bench_capi_head2head.exe")
     var out_json: Bytes = h.concat2(repo_root, "\\verification\\releases\\qi_v20_comprehensive_audit.json")
 

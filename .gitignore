@@ -1,5 +1,6 @@
 # Rust & build outputs
 /target
+/archive/rust-oracle-v1.9-readonly/
 *.exe
 
 # Packaged release archives & local binary artifacts (retained on disk, excluded from git)
