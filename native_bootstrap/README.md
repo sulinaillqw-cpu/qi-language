@@ -17,7 +17,9 @@
 - 旧 Rust 相关流程保存在 `_ci/legacy-rust/workflows`，不参与当前分支的原生验收。
 - `.qicart v3` 验签与加载已改为严格 fail-closed：空信任公钥返回 `rc=8`，支持逗号分隔多钥轮换，匹配 `--revoked-key-ids` 返回 `rc=9`，请求 `--allow-permission` 权限白名单时返回 `rc=10`（v3 320B 头不含权限清单）；诊断命令 `cartridge inspect` 会明确输出 `trusted_key_checked` 与 `self_signed`。
 - `native_bootstrap/jin_runtime/qi_ac_simd_jit.lyi` 历史独立副本已移除（当前锁定 Jin `0.53.0-self-dev` 的 `std/qi_v17_jit_x64.lyi` 已内置自适应 1..4B AVX2 Teddy）。
-- `native_bootstrap/out/qi-native-linux`（若存在）为历史快照，并非当前 Windows 构建脚本产物。
+- `native_bootstrap/out/qi-native-linux` 由 `lyi build --target linux-x64 --opt=2` 在 Windows 上交叉编译生成（仅完成编译校验，未在 Linux 实机运行验证）。
+- `qi_compiler/src/03_compiler_core.qi` 已按原有节标题字节无损拆分为 `03a_state_and_types.qi`、`03b_prescan_signatures.qi`、`03c_expr_stmt_compile.qi`、`03d_auto_ac_fusion.qi`（拼接后 `qic_v2.qi` 与 `qic_v2.lybc` SHA-256 逐字节不变）。
+- `native_bootstrap/jin_runtime/qi_qicart_v3.lyi` 已瘦身为纯 fail-closed 策略薄壳，全部 `.qicart v3` 封包、魔数校验、零拷贝加载及 Ed25519/SHA-NI 验签均委托给 `std/qi_qicart_fast.lyi`；待金端合入 `qicart_v3_verify_buf_policy`（`rc=8/9/10` + 多钥轮换 CSV + `trusted_key_checked`）后即可彻底删除该薄壳。
 
 <details>
 <summary>Historical v2.7 implementation notes and measurements</summary>

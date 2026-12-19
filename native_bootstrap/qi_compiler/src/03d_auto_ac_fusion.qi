@@ -1,0 +1,1223 @@
+// =============================================================================
+// Compile-Time Auto-AC Fusion (RFC-QI-01):
+// Detects `v.contains("lit0") || v.contains("lit1") || ...` (2+ literals on the
+// same `BytesView` variable) and fuses the entire chain into ONE `.rodata_tbl`
+// `AcDfaV1` table + `ScanRodataAc (105)` instruction -> 64 ns Pure-Jin W^X JIT!
+// =============================================================================
+
+fun auto_ac_needle_str(st: Comp, idx: Int) -> String {
+    if idx >= st.tok_cnt { return "" }
+    if st.toks[idx].k == 3 { return st.toks[idx].s }
+    if st.toks[idx].k == 1 {
+        let ci = find_const(st, st.toks[idx].s)
+        if ci >= 0 && st.ext.const_types[ci] == 1 {
+            return st.ext.const_strs[ci]
+        }
+    }
+    return ""
+}
+
+fun auto_ac_is_needle(st: Comp, idx: Int) -> Bool {
+    if idx >= st.tok_cnt { return false }
+    if st.toks[idx].k == 3 { return true }
+    if st.toks[idx].k == 1 {
+        let ci = find_const(st, st.toks[idx].s)
+        if ci >= 0 && st.ext.const_types[ci] == 1 {
+            return true
+        }
+    }
+    return false
+}
+
+fun auto_ac_is_higher_prec_after(k: Int) -> Bool {
+    // Must not bind tighter than `||` (48)
+    return k == 47 || k == 31 || k == 32 || k == 33 || k == 34 || k == 35 || k == 36 ||
+        k == 28 || k == 24 || k == 57 || k == 37 || k == 38 || k == 39 || k == 40 || k == 41 ||
+        k == 42 || k == 43 || k == 44 || k == 45 || k == 46
+}
+
+fun try_compile_auto_ac(st_in: Comp) -> Comp {
+    if st_in.v2.target_ver < 17 {
+        return set_last_ty(st_in, -1)
+    }
+    let p = st_in.pos
+    let target_var = ""
+    let needles = List<String>()
+    let end_pos = p
+    let scanning = true
+    while scanning && p + 5 < st_in.tok_cnt {
+        let matched = false
+        let vn = ""
+        let ns = ""
+        let nxt_p = p
+        if st_in.toks[p].k == 1 && st_in.toks[p + 1].k == 28 &&
+            st_in.toks[p + 2].k == 1 && st_in.toks[p + 2].s == "contains" &&
+            st_in.toks[p + 3].k == 20 && auto_ac_is_needle(st_in, p + 4) &&
+            st_in.toks[p + 5].k == 21 {
+            vn = st_in.toks[p].s
+            ns = auto_ac_needle_str(st_in, p + 4)
+            nxt_p = p + 6
+            matched = true
+        } else if st_in.toks[p].k == 1 && st_in.toks[p].s == "string_contains" &&
+            st_in.toks[p + 1].k == 20 && st_in.toks[p + 2].k == 1 &&
+            st_in.toks[p + 3].k == 26 && auto_ac_is_needle(st_in, p + 4) &&
+            st_in.toks[p + 5].k == 21 {
+            vn = st_in.toks[p + 2].s
+            ns = auto_ac_needle_str(st_in, p + 4)
+            nxt_p = p + 6
+            matched = true
+        }
+        if !matched {
+            scanning = false
+        } else {
+            let after_k = if nxt_p < st_in.tok_cnt { st_in.toks[nxt_p].k } else { 99 }
+            if auto_ac_is_higher_prec_after(after_k) {
+                scanning = false
+            } else if string_length(target_var) == 0 || target_var == vn {
+                target_var = vn
+                needles = list_append(needles, ns)
+                end_pos = nxt_p
+                if after_k == 48 {
+                    p = nxt_p + 1
+                } else {
+                    scanning = false
+                }
+            } else {
+                scanning = false
+            }
+        }
+    }
+    if list_length(needles) < 2 {
+        return set_last_ty(st_in, -1)
+    }
+    // Check that `target_var` is a local or param of type `BytesView` (10) OR `String` (1) (both valid for ScanRodataAc!)
+    let is_param = false
+    let slot = find_local(st_in, target_var)
+    let vty = -1
+    if slot >= 0 {
+        vty = st_in.cur_loc_types[slot]
+    } else {
+        slot = find_param(st_in, target_var)
+        if slot >= 0 {
+            is_param = true
+            vty = st_in.par_types[st_in.cur_pstart + slot]
+        }
+    }
+    if vty != 10 && vty != 1 {
+        return set_last_ty(st_in, -1)
+    }
+    let ac = build_ac_dfa_v1(needles)
+    if !ac.ok {
+        return set_last_ty(st_in, -1)
+    }
+    let st = add_rodata_entry(st_in, 2, ac.hex, ac.byte_len)
+    let tid = st.last_ty
+    if is_param {
+        st = emit(st, 10, slot, 0, "")
+    } else {
+        st = emit(st, 15, slot, 0, "")
+    }
+    st = emit(st, 105, tid, 0, "")
+    st = set_pos(st, end_pos)
+    return set_last_ty(st, 2)
+}
+
+fun compile_expr(st_in: Comp) -> Comp {
+    let st = st_in
+    let ac_try = try_compile_auto_ac(st)
+    if ac_try.last_ty == 2 {
+        st = ac_try
+    } else {
+        st = compile_and(st)
+    }
+    while st.ok && peek_k(st) == 48 {
+        st = checked_value(st, 2, "逻辑运算")
+        st = set_pos(st, st.pos + 1)
+        let j_eval_rhs = list_length(st.ins)
+        st = emit(st, 16, 0, 0, "")
+        st = emit(st, 2, 1, 0, "")
+        let j_end = list_length(st.ins)
+        st = emit(st, 17, 0, 0, "")
+        let l_rhs = cur_local_pc(st)
+        let ac_try2 = try_compile_auto_ac(st)
+        if ac_try2.last_ty == 2 {
+            st = ac_try2
+        } else {
+            st = compile_and(st)
+        }
+        st = checked_value(st, 2, "逻辑运算")
+        let l_end = cur_local_pc(st)
+        st = patch_jump(st, j_eval_rhs, l_rhs)
+        st = patch_jump(st, j_end, l_end)
+        st = set_last_ty(st, 2)
+    }
+    return st
+}
+
+fun compile_block(st_in: Comp) -> Comp {
+    let st = expect_k(st_in, 22, "{")
+    let saved_loc_cnt = list_length(st.cur_loc_names)
+    let terminated = 0
+    while st.ok && peek_k(st) != 23 && peek_k(st) != 99 {
+        st = compile_stmt(st)
+        if st.last_ty == 1 {
+            terminated = 1
+        }
+    }
+    st = expect_k(st, 23, "}")
+    let i = saved_loc_cnt
+    let n = list_length(st.cur_loc_names)
+    let masked = st.cur_loc_names
+    while i < n {
+        masked = list_set(masked, i, "")
+        i = i + 1
+    }
+    return Comp(
+        ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+        pos: st.pos, tok_cnt: st.tok_cnt,
+        st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
+        fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+        fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+        fn_ret: st.fn_ret, fn_lstart: st.fn_lstart, fn_lcnt: st.fn_lcnt,
+        fn_istart: st.fn_istart, fn_icnt: st.fn_icnt, fn_body_pos: st.fn_body_pos,
+        par_names: st.par_names, par_types: st.par_types, all_loc_types: st.all_loc_types,
+        cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
+        cur_ret: st.cur_ret, cur_loc_names: masked, cur_loc_types: st.cur_loc_types,
+        cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: terminated, ext: st.ext, v2: st.v2
+    )
+}
+
+fun mask_locals_from(st_in: Comp, saved_cnt: Int) -> Comp {
+    let i = saved_cnt
+    let n = list_length(st_in.cur_loc_names)
+    let masked = st_in.cur_loc_names
+    while i < n {
+        masked = list_set(masked, i, "")
+        i = i + 1
+    }
+    return Comp(
+        ok: st_in.ok, err: st_in.err, src_len: st_in.src_len, toks: st_in.toks,
+        pos: st_in.pos, tok_cnt: st_in.tok_cnt,
+        st_names: st_in.st_names, st_fstart: st_in.st_fstart, st_fcnt: st_in.st_fcnt,
+        fld_names: st_in.fld_names, fld_types: st_in.fld_types, list_elems: st_in.list_elems,
+        fn_names: st_in.fn_names, fn_pstart: st_in.fn_pstart, fn_pcnt: st_in.fn_pcnt,
+        fn_ret: st_in.fn_ret, fn_lstart: st_in.fn_lstart, fn_lcnt: st_in.fn_lcnt,
+        fn_istart: st_in.fn_istart, fn_icnt: st_in.fn_icnt, fn_body_pos: st_in.fn_body_pos,
+        par_names: st_in.par_names, par_types: st_in.par_types, all_loc_types: st_in.all_loc_types,
+        cur_fn: st_in.cur_fn, cur_pstart: st_in.cur_pstart, cur_pcnt: st_in.cur_pcnt,
+        cur_ret: st_in.cur_ret, cur_loc_names: masked, cur_loc_types: st_in.cur_loc_types,
+        cur_ins_start: st_in.cur_ins_start, ins: st_in.ins, last_ty: st_in.last_ty, ext: st_in.ext, v2: st_in.v2
+    )
+}
+
+// Value-producing block `{ stmt*; tail_expr }` (used in value `match` arms)
+fun compile_value_block(st_in: Comp) -> Comp {
+    let st = expect_k(st_in, 22, "{")
+    let saved_loc_cnt = list_length(st.cur_loc_names)
+    let val_ty = 0
+    while st.ok && peek_k(st) != 23 && peek_k(st) != 99 {
+        let k = peek_k(st)
+        if k == 58 {
+            st = set_pos(st, st.pos + 1)
+        } else if k == 6 || k == 9 || k == 10 || k == 63 || k == 65 || k == 66 || (k == 1 && peek_k_at(st, 1) == 30) {
+            st = compile_stmt(st)
+            if st.last_ty == 1 {
+                val_ty = -2
+            }
+        } else {
+            st = compile_expr(st)
+            let ety = st.last_ty
+            if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
+            if peek_k(st) == 23 {
+                val_ty = ety
+            } else if ety != 0 {
+                st = emit(st, 6, 0, 0, "")
+            }
+        }
+    }
+    st = expect_k(st, 23, "}")
+    st = mask_locals_from(st, saved_loc_cnt)
+    return set_last_ty(st, val_ty)
+}
+
+// Parse one literal/range/unit-enum atomic match test pushing Bool onto stack.
+// Sets `last_ty = 1` on success, `0` if not a simple atomic pattern.
+fun compile_simple_pattern_atom(st_in: Comp, scrut_slot: Int, scrut_ty: Int, is_enum: Bool, eid: Int) -> Comp {
+    let st = st_in
+    let k = peek_k(st)
+    // Int literal or range `lo..hi` / `lo..=hi`
+    if scrut_ty == 3 && (k == 2 || k == 38) {
+        let neg1 = false
+        if k == 38 {
+            neg1 = true
+            st = set_pos(st, st.pos + 1)
+        }
+        if peek_k(st) != 2 { return fail_comp(st, "expected integer in match pattern") }
+        let lo = st.toks[st.pos].v
+        if neg1 { lo = -lo }
+        st = set_pos(st, st.pos + 1)
+        if peek_k(st) == 55 || peek_k(st) == 56 {
+            let incl = peek_k(st) == 56
+            st = set_pos(st, st.pos + 1)
+            let neg2 = false
+            if peek_k(st) == 38 {
+                neg2 = true
+                st = set_pos(st, st.pos + 1)
+            }
+            if peek_k(st) != 2 { return fail_comp(st, "expected range end integer in match") }
+            let hi = st.toks[st.pos].v
+            if neg2 { hi = -hi }
+            st = set_pos(st, st.pos + 1)
+            // scrut >= lo && scrut <=(or <) hi
+            st = emit(st, 15, scrut_slot, 0, "")
+            st = emit(st, 20, lo, 0, "")
+            st = emit(st, 29, 0, 0, "")
+            let j_f = list_length(st.ins)
+            st = emit(st, 16, 0, 0, "")
+            st = emit(st, 15, scrut_slot, 0, "")
+            st = emit(st, 20, hi, 0, "")
+            if incl { st = emit(st, 27, 0, 0, "") } else { st = emit(st, 26, 0, 0, "") }
+            let j_e = list_length(st.ins)
+            st = emit(st, 17, 0, 0, "")
+            let l_f = cur_local_pc(st)
+            st = emit(st, 2, 0, 0, "")
+            let l_e = cur_local_pc(st)
+            st = patch_jump(st, j_f, l_f)
+            st = patch_jump(st, j_e, l_e)
+            return set_last_ty(st, 1)
+        }
+        st = emit(st, 15, scrut_slot, 0, "")
+        st = emit(st, 20, lo, 0, "")
+        st = emit(st, 30, 0, 0, "")
+        return set_last_ty(st, 1)
+    }
+    // String literal
+    if scrut_ty == 1 && k == 3 {
+        let sv = st.toks[st.pos].s
+        st = set_pos(st, st.pos + 1)
+        st = emit(st, 15, scrut_slot, 0, "")
+        st = emit(st, 1, 0, 0, sv)
+        st = emit(st, 50, 0, 0, "")
+        return set_last_ty(st, 1)
+    }
+    // Bool literal
+    if scrut_ty == 2 && (k == 11 || k == 12) {
+        st = set_pos(st, st.pos + 1)
+        st = emit(st, 15, scrut_slot, 0, "")
+        if k == 12 { st = emit_bool_not(st) }
+        return set_last_ty(st, 1)
+    }
+    // Unit enum variant `Enum::UnitVar` (used in `|` or-patterns!)
+    if is_enum && k == 1 && peek_k_at(st, 1) == 51 && peek_k_at(st, 3) != 20 {
+        let ename = st.toks[st.pos].s
+        let fe = find_struct(st, ename)
+        if fe != eid && !is_prefix_dunder(st.st_names[eid], ename) {
+            return fail_comp(st, "match arm enum type mismatch")
+        }
+        let vname = st.toks[st.pos + 2].s
+        let vidx = find_variant(st, eid, vname)
+        if vidx < 0 { return fail_comp(st, "unknown variant " + vname) }
+        st = set_pos(st, st.pos + 3)
+        st = emit(st, 15, scrut_slot, 0, "")
+        st = emit(st, 55, eid, vidx, "")
+        return set_last_ty(st, 1)
+    }
+    // Constant identifier
+    if k == 1 {
+        let ci = find_const(st, st.toks[st.pos].s)
+        if ci >= 0 {
+            let cty = st.ext.const_types[ci]
+            st = set_pos(st, st.pos + 1)
+            if cty == 3 && (peek_k(st) == 55 || peek_k(st) == 56) {
+                let incl_c = peek_k(st) == 56
+                let lo_c = st.ext.const_ints[ci]
+                st = set_pos(st, st.pos + 1)
+                let hi_c = 0
+                if peek_k(st) == 2 {
+                    hi_c = st.toks[st.pos].v
+                    st = set_pos(st, st.pos + 1)
+                } else if peek_k(st) == 1 {
+                    let ci2 = find_const(st, st.toks[st.pos].s)
+                    if ci2 < 0 { return fail_comp(st, "expected constant in range match") }
+                    hi_c = st.ext.const_ints[ci2]
+                    st = set_pos(st, st.pos + 1)
+                } else {
+                    return fail_comp(st, "expected range upper bound")
+                }
+                st = emit(st, 15, scrut_slot, 0, "")
+                st = emit(st, 20, lo_c, 0, "")
+                st = emit(st, 29, 0, 0, "")
+                let jf2 = list_length(st.ins)
+                st = emit(st, 16, 0, 0, "")
+                st = emit(st, 15, scrut_slot, 0, "")
+                st = emit(st, 20, hi_c, 0, "")
+                if incl_c { st = emit(st, 27, 0, 0, "") } else { st = emit(st, 26, 0, 0, "") }
+                let je2 = list_length(st.ins)
+                st = emit(st, 17, 0, 0, "")
+                let lf2 = cur_local_pc(st)
+                st = emit(st, 2, 0, 0, "")
+                let le2 = cur_local_pc(st)
+                st = patch_jump(st, jf2, lf2)
+                st = patch_jump(st, je2, le2)
+                return set_last_ty(st, 1)
+            }
+            st = emit(st, 15, scrut_slot, 0, "")
+            if cty == 1 {
+                st = emit(st, 1, 0, 0, st.ext.const_strs[ci])
+                st = emit(st, 50, 0, 0, "")
+            } else if cty == 2 {
+                if st.ext.const_ints[ci] == 0 { st = emit_bool_not(st) }
+            } else {
+                st = emit(st, 20, st.ext.const_ints[ci], 0, "")
+                st = emit(st, 30, 0, 0, "")
+            }
+            return set_last_ty(st, 1)
+        }
+    }
+    return set_last_ty(st, 0)
+}
+
+// Unified statement & value `match` compiler supporting:
+// - value-returning `match` AND statement `match`
+// - enum patterns (`Enum::Var(a, b)`), shorthand (`Some(x)`, `None`, `Ok(x)`, `Err(e)`)
+// - `OptionInt` (4) and `ResultInt` (5) native patterns
+// - int, negative int, range (`a..b`, `a..=b`), string, bool, const patterns
+// - or-patterns (`p1 | p2 | p3`), `if` guards, `_` wildcard, catch-all identifier binding
+// - block arms `{ ... }` and expression arms `=> expr`
+fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
+    let st = set_pos(st_in, st_in.pos + 1)
+    let saved_hint = st.v2.hint_ty
+    st = set_hint_ty(st, -1)
+    st = compile_expr(st)
+    st = set_hint_ty(st, saved_hint)
+    if !st.ok { return st }
+    let scrut_ty = st.last_ty
+    let scrut_slot = list_length(st.cur_loc_names)
+    st = add_local(st, "", scrut_ty)
+    st = emit(st, 14, scrut_slot, 0, "")
+    st = expect_k(st, 22, "{")
+
+    let end_jumps = List<Int>()
+    let matched_variants = 0
+    let has_wildcard = false
+    let all_term = 1
+    let res_ty = -1
+    let is_enum = scrut_ty >= 100 && scrut_ty < 200 && st.ext.st_kind[scrut_ty - 100] == 2
+    let eid = if is_enum { scrut_ty - 100 } else { -1 }
+    let total_variants = if is_enum { st.st_fcnt[eid] } else { 0 }
+
+    while st.ok && peek_k(st) != 23 && peek_k(st) != 99 {
+        let arm_saved = list_length(st.cur_loc_names)
+        let j_next = -1
+        let j_guard = -1
+        let is_wild_pat = false
+        let is_enum_arm = false
+
+        // 1. Wildcard `_`
+        if peek_k(st) == 1 && st.toks[st.pos].s == "_" {
+            st = set_pos(st, st.pos + 1)
+            is_wild_pat = true
+        // 2. Native OptionInt (4): `Some(x)` / `None` / `Option::Some(x)` / `Option::None`
+        } else if scrut_ty == 4 && peek_k(st) == 1 && (
+            st.toks[st.pos].s == "Some" || st.toks[st.pos].s == "None" ||
+            (st.toks[st.pos].s == "Option" && peek_k_at(st, 1) == 51 && peek_k_at(st, 2) == 1)
+        ) {
+            if st.toks[st.pos].s == "Option" && peek_k_at(st, 1) == 51 {
+                st = set_pos(st, st.pos + 2)
+            }
+            let pn = st.toks[st.pos].s
+            st = set_pos(st, st.pos + 1)
+            st = emit(st, 15, scrut_slot, 0, "")
+            st = emit(st, 35, 0, 0, "")
+            if pn == "None" {
+                st = emit_bool_not(st)
+            }
+            j_next = list_length(st.ins)
+            st = emit(st, 16, 0, 0, "")
+            if pn == "Some" && peek_k(st) == 20 {
+                st = set_pos(st, st.pos + 1)
+                let bn = st.toks[st.pos].s
+                st = set_pos(st, st.pos + 1)
+                st = expect_k(st, 21, ")")
+                if bn != "_" {
+                    let bs = list_length(st.cur_loc_names)
+                    st = add_local(st, bn, 3)
+                    st = emit(st, 15, scrut_slot, 0, "")
+                    st = emit(st, 20, 0, 0, "")
+                    st = emit(st, 34, 0, 0, "")
+                    st = emit(st, 14, bs, 0, "")
+                }
+            }
+        // 3. Native ResultInt (5): `Ok(x)` / `Err(e)` / `Result::Ok(x)` / `Result::Err(e)`
+        } else if scrut_ty == 5 && peek_k(st) == 1 && (
+            st.toks[st.pos].s == "Ok" || st.toks[st.pos].s == "Err" ||
+            (st.toks[st.pos].s == "Result" && peek_k_at(st, 1) == 51 && peek_k_at(st, 2) == 1)
+        ) {
+            if st.toks[st.pos].s == "Result" && peek_k_at(st, 1) == 51 {
+                st = set_pos(st, st.pos + 2)
+            }
+            let pn2 = st.toks[st.pos].s
+            st = set_pos(st, st.pos + 1)
+            st = emit(st, 15, scrut_slot, 0, "")
+            st = emit(st, 39, 0, 0, "")
+            if pn2 == "Err" {
+                st = emit_bool_not(st)
+            }
+            j_next = list_length(st.ins)
+            st = emit(st, 16, 0, 0, "")
+        if peek_k(st) == 20 {
+                st = set_pos(st, st.pos + 1)
+                let bn2 = st.toks[st.pos].s
+                st = set_pos(st, st.pos + 1)
+                st = expect_k(st, 21, ")")
+                if bn2 != "_" {
+                    if pn2 == "Ok" {
+                        let bs2 = list_length(st.cur_loc_names)
+                        st = add_local(st, bn2, 3)
+                        st = emit(st, 15, scrut_slot, 0, "")
+                        st = emit(st, 20, 0, 0, "")
+                        st = emit(st, 38, 0, 0, "")
+                        st = emit(st, 14, bs2, 0, "")
+                    } else {
+                        let bs3 = list_length(st.cur_loc_names)
+                        st = add_local(st, bn2, 1)
+                        st = emit(st, 15, scrut_slot, 0, "")
+                        st = emit(st, 1, 0, 0, "")
+                        st = emit(st, 40, 0, 0, "")
+                        st = emit(st, 14, bs3, 0, "")
+                    }
+                }
+            }
+        // 4. Enum pattern with optional payload (`Enum::Var(...)`, `Result::Ok(...)`, `Option::Some(...)`, or shorthand)
+        } else if is_enum && peek_k(st) == 1 && (
+            peek_k_at(st, 1) == 51 ||
+            find_variant(st, eid, st.toks[st.pos].s) >= 0
+        ) {
+            let vidx = -1
+            if peek_k_at(st, 1) == 51 {
+                let ename = st.toks[st.pos].s
+                let found_e = find_struct(st, ename)
+                if found_e != eid && !is_prefix_dunder(st.st_names[eid], ename) {
+                    return fail_comp(st, "match arm enum type mismatch")
+                }
+                st = set_pos(st, st.pos + 2)
+                if peek_k(st) != 1 { return fail_comp(st, "expected variant name in match") }
+                let vname = st.toks[st.pos].s
+                st = set_pos(st, st.pos + 1)
+                vidx = find_variant(st, eid, vname)
+                if vidx < 0 { return fail_comp(st, "unknown variant " + vname) }
+            } else {
+                let vname_s = st.toks[st.pos].s
+                vidx = find_variant(st, eid, vname_s)
+                st = set_pos(st, st.pos + 1)
+            }
+            let gvi = st.st_fstart[eid] + vidx
+            let pstart_v = st.ext.var_pstart[gvi]
+            let pcnt_v = st.ext.var_pcnt[gvi]
+            let binds = List<String>()
+        if peek_k(st) == 20 {
+                st = set_pos(st, st.pos + 1)
+                while st.ok && peek_k(st) != 21 && peek_k(st) != 99 {
+                    if peek_k(st) != 1 { return fail_comp(st, "expected binding name in pattern") }
+                    binds = list_append(binds, st.toks[st.pos].s)
+                    st = set_pos(st, st.pos + 1)
+                    if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
+                }
+                st = expect_k(st, 21, ")")
+            }
+            if list_length(binds) != pcnt_v {
+                return fail_comp(st, "match arm binding count mismatch")
+            }
+            // Check for `|` or-pattern on unit variants!
+            if pcnt_v == 0 && peek_k(st) == 43 {
+                st = emit(st, 15, scrut_slot, 0, "")
+                st = emit(st, 55, eid, vidx, "")
+                while st.ok && peek_k(st) == 43 {
+                    st = set_pos(st, st.pos + 1)
+                    let j_or_rhs = list_length(st.ins)
+                    st = emit(st, 16, 0, 0, "")
+                    st = emit(st, 2, 1, 0, "")
+                    let j_or_end = list_length(st.ins)
+                    st = emit(st, 17, 0, 0, "")
+                    let l_or_rhs = cur_local_pc(st)
+                    let vidx2 = -1
+                    if peek_k(st) == 1 && peek_k_at(st, 1) == 51 {
+                        st = set_pos(st, st.pos + 2)
+                        vidx2 = find_variant(st, eid, st.toks[st.pos].s)
+                        st = set_pos(st, st.pos + 1)
+                    } else if peek_k(st) == 1 {
+                        vidx2 = find_variant(st, eid, st.toks[st.pos].s)
+                        st = set_pos(st, st.pos + 1)
+                    }
+                    if vidx2 < 0 { return fail_comp(st, "unknown variant in or-pattern") }
+                    st = emit(st, 15, scrut_slot, 0, "")
+                    st = emit(st, 55, eid, vidx2, "")
+                    let l_or_end = cur_local_pc(st)
+                    st = patch_jump(st, j_or_rhs, l_or_rhs)
+                    st = patch_jump(st, j_or_end, l_or_end)
+                    matched_variants = matched_variants + 1
+                }
+                matched_variants = matched_variants + 1
+                j_next = list_length(st.ins)
+                st = emit(st, 16, 0, 0, "")
+            } else {
+                let has_guard_ahead = peek_k(st) == 7
+                let is_last_exhaustive = !has_guard_ahead && (matched_variants + 1 == total_variants)
+                if !has_guard_ahead {
+                    is_enum_arm = true
+                    matched_variants = matched_variants + 1
+                }
+                if !is_last_exhaustive {
+                    st = emit(st, 15, scrut_slot, 0, "")
+                    st = emit(st, 55, eid, vidx, "")
+                    j_next = list_length(st.ins)
+                    st = emit(st, 16, 0, 0, "")
+                }
+                if pcnt_v > 0 {
+                    st = emit(st, 15, scrut_slot, 0, "")
+                    st = emit(st, 56, eid, vidx, "")
+                    let bi = pcnt_v - 1
+                    while bi >= 0 {
+                        let bname = binds[bi]
+                        if bname == "_" {
+                            st = emit(st, 6, 0, 0, "")
+                        } else {
+                            let bty = st.ext.vpay_types[pstart_v + bi]
+                            let bslot = list_length(st.cur_loc_names)
+                            st = add_local(st, bname, bty)
+                            st = emit(st, 14, bslot, 0, "")
+                        }
+                        bi = bi - 1
+                    }
+                }
+            }
+        } else {
+            // 5. Try literal / range / const / or-pattern chain
+            let try_pat = compile_simple_pattern_atom(st, scrut_slot, scrut_ty, is_enum, eid)
+            if !try_pat.ok { return try_pat }
+            if try_pat.last_ty == 1 {
+                st = try_pat
+                while st.ok && peek_k(st) == 43 {
+                    st = set_pos(st, st.pos + 1)
+                    let j_o1 = list_length(st.ins)
+                    st = emit(st, 16, 0, 0, "")
+                    st = emit(st, 2, 1, 0, "")
+                    let j_o2 = list_length(st.ins)
+                    st = emit(st, 17, 0, 0, "")
+                    let l_o1 = cur_local_pc(st)
+                    st = compile_simple_pattern_atom(st, scrut_slot, scrut_ty, is_enum, eid)
+                    if !st.ok || st.last_ty != 1 { return fail_comp(st, "invalid pattern after '|'") }
+                    let l_o2 = cur_local_pc(st)
+                    st = patch_jump(st, j_o1, l_o1)
+                    st = patch_jump(st, j_o2, l_o2)
+                }
+                j_next = list_length(st.ins)
+                st = emit(st, 16, 0, 0, "")
+            } else if peek_k(st) == 1 && (peek_k_at(st, 1) == 52 || peek_k_at(st, 1) == 7) {
+                // 6. Catch-all variable binding `other => ...` or `other if cond => ...`
+                let bvar = st.toks[st.pos].s
+                st = set_pos(st, st.pos + 1)
+                let bsl = list_length(st.cur_loc_names)
+                st = add_local(st, bvar, scrut_ty)
+                st = emit(st, 15, scrut_slot, 0, "")
+                st = emit(st, 14, bsl, 0, "")
+                is_wild_pat = true
+            } else {
+                return fail_comp(st, "unsupported match pattern")
+            }
+        }
+
+        // Optional `if guard`
+        if peek_k(st) == 7 {
+            st = set_pos(st, st.pos + 1)
+            st = compile_expr(st)
+            j_guard = list_length(st.ins)
+            st = emit(st, 16, 0, 0, "")
+        } else if is_wild_pat {
+            has_wildcard = true
+        }
+
+        st = expect_k(st, 52, "=>")
+        let arm_term = 0
+        if is_value {
+            let arm_exp = if saved_hint >= 100 && saved_hint < 200 { saved_hint } else { res_ty }
+            if peek_k(st) == 22 {
+                st = compile_value_block(st)
+                if st.last_ty == -2 {
+                    arm_term = 1
+                } else {
+                    if arm_exp >= 100 && arm_exp < 200 { st = coerce_to_expected(st, st.last_ty, arm_exp) }
+                    if res_ty < 0 { res_ty = st.last_ty } else { st = checked_value(st, res_ty, "匹配分支") }
+                }
+            } else if peek_k(st) == 10 {
+                st = compile_stmt(st)
+                arm_term = 1
+            } else {
+                st = compile_expr(st)
+                if arm_exp >= 100 && arm_exp < 200 { st = coerce_to_expected(st, st.last_ty, arm_exp) }
+                if res_ty < 0 { res_ty = st.last_ty } else { st = checked_value(st, res_ty, "匹配分支") }
+            }
+        } else {
+            if peek_k(st) == 22 {
+                st = compile_block(st)
+                arm_term = st.last_ty
+            } else if peek_k(st) == 10 || peek_k(st) == 65 || peek_k(st) == 66 {
+                st = compile_stmt(st)
+                arm_term = 1
+            } else {
+                st = compile_expr(st)
+                if st.ok && st.last_ty != 0 {
+                    st = emit(st, 6, 0, 0, "")
+                }
+                arm_term = 0
+            }
+        }
+        if arm_term == 0 {
+            all_term = 0
+            end_jumps = list_append(end_jumps, list_length(st.ins))
+            st = emit(st, 17, 0, 0, "")
+        }
+        st = mask_locals_from(st, arm_saved)
+        let l_fail_arm = cur_local_pc(st)
+        if j_next >= 0 {
+            st = patch_jump(st, j_next, l_fail_arm)
+        }
+        if j_guard >= 0 {
+            st = patch_jump(st, j_guard, l_fail_arm)
+        }
+        if peek_k(st) == 26 || peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
+    }
+    st = expect_k(st, 23, "}")
+    let l_end = cur_local_pc(st)
+    let ji = 0
+    let jn = list_length(end_jumps)
+    while ji < jn {
+        st = patch_jump(st, end_jumps[ji], l_end)
+        ji = ji + 1
+    }
+    if is_value {
+        if res_ty < 0 { res_ty = 0 }
+        return set_last_ty(st, res_ty)
+    }
+    let exhaustive = has_wildcard || (is_enum && matched_variants >= total_variants)
+    let final_term = if exhaustive && all_term == 1 { 1 } else { 0 }
+    return set_last_ty(st, final_term)
+}
+
+fun compile_match_stmt(st_in: Comp) -> Comp {
+    return compile_match_any(st_in, false)
+}
+
+fun push_loop(st_in: Comp) -> Comp {
+    let v = st_in.v2
+    return set_v2(st_in, V2Tables(
+        ro_kinds: v.ro_kinds, ro_hex: v.ro_hex, ro_byte_lens: v.ro_byte_lens,
+        target_ver: v.target_ver, enable_dce: v.enable_dce, fn_pub: v.fn_pub,
+        ft_pstart: v.ft_pstart, ft_pcnt: v.ft_pcnt, ft_ret: v.ft_ret, ft_ptypes: v.ft_ptypes,
+        loop_depth: v.loop_depth + 1, brk_pcs: v.brk_pcs, brk_depths: v.brk_depths,
+        cnt_pcs: v.cnt_pcs, cnt_depths: v.cnt_depths, lam_cnt: v.lam_cnt,
+        meth_recv: v.meth_recv, meth_names: v.meth_names, meth_fns: v.meth_fns,
+        eq_tys: v.eq_tys, eq_fns: v.eq_fns,
+        arr_sids: v.arr_sids, arr_elem_tys: v.arr_elem_tys, arr_lens: v.arr_lens,
+        hint_ty: v.hint_ty
+    ))
+}
+
+fun record_loop_jump(st_in: Comp, is_break: Bool) -> Comp {
+    let v = st_in.v2
+    if v.loop_depth <= 0 {
+        return fail_comp(st_in, "break/continue outside loop")
+    }
+    let pc_idx = list_length(st_in.ins)
+    let st = emit(st_in, 17, 0, 0, "")
+    let bp = v.brk_pcs
+    let bd = v.brk_depths
+    let cp = v.cnt_pcs
+    let cd = v.cnt_depths
+    if is_break {
+        bp = list_append(bp, pc_idx)
+        bd = list_append(bd, v.loop_depth)
+    } else {
+        cp = list_append(cp, pc_idx)
+        cd = list_append(cd, v.loop_depth)
+    }
+    return set_v2(st, V2Tables(
+        ro_kinds: v.ro_kinds, ro_hex: v.ro_hex, ro_byte_lens: v.ro_byte_lens,
+        target_ver: v.target_ver, enable_dce: v.enable_dce, fn_pub: v.fn_pub,
+        ft_pstart: v.ft_pstart, ft_pcnt: v.ft_pcnt, ft_ret: v.ft_ret, ft_ptypes: v.ft_ptypes,
+        loop_depth: v.loop_depth, brk_pcs: bp, brk_depths: bd,
+        cnt_pcs: cp, cnt_depths: cd, lam_cnt: v.lam_cnt,
+        meth_recv: v.meth_recv, meth_names: v.meth_names, meth_fns: v.meth_fns,
+        eq_tys: v.eq_tys, eq_fns: v.eq_fns,
+        arr_sids: v.arr_sids, arr_elem_tys: v.arr_elem_tys, arr_lens: v.arr_lens,
+        hint_ty: v.hint_ty
+    ))
+}
+
+fun pop_and_patch_loop(st_in: Comp, l_continue: Int, l_break: Int) -> Comp {
+    let st = st_in
+    let cur_d = st.v2.loop_depth
+    let nb_p = List<Int>()
+    let nb_d = List<Int>()
+    let i = 0
+    let nb = list_length(st.v2.brk_pcs)
+    while i < nb {
+        if st.v2.brk_depths[i] == cur_d {
+            st = patch_jump(st, st.v2.brk_pcs[i], l_break)
+        } else {
+            nb_p = list_append(nb_p, st.v2.brk_pcs[i])
+            nb_d = list_append(nb_d, st.v2.brk_depths[i])
+        }
+        i = i + 1
+    }
+    let nc_p = List<Int>()
+    let nc_d = List<Int>()
+    i = 0
+    let nc = list_length(st.v2.cnt_pcs)
+    while i < nc {
+        if st.v2.cnt_depths[i] == cur_d {
+            st = patch_jump(st, st.v2.cnt_pcs[i], l_continue)
+        } else {
+            nc_p = list_append(nc_p, st.v2.cnt_pcs[i])
+            nc_d = list_append(nc_d, st.v2.cnt_depths[i])
+        }
+        i = i + 1
+    }
+    let v = st.v2
+    return set_v2(st, V2Tables(
+        ro_kinds: v.ro_kinds, ro_hex: v.ro_hex, ro_byte_lens: v.ro_byte_lens,
+        target_ver: v.target_ver, enable_dce: v.enable_dce, fn_pub: v.fn_pub,
+        ft_pstart: v.ft_pstart, ft_pcnt: v.ft_pcnt, ft_ret: v.ft_ret, ft_ptypes: v.ft_ptypes,
+        loop_depth: cur_d - 1, brk_pcs: nb_p, brk_depths: nb_d,
+        cnt_pcs: nc_p, cnt_depths: nc_d, lam_cnt: v.lam_cnt,
+        meth_recv: v.meth_recv, meth_names: v.meth_names, meth_fns: v.meth_fns,
+        eq_tys: v.eq_tys, eq_fns: v.eq_fns,
+        arr_sids: v.arr_sids, arr_elem_tys: v.arr_elem_tys, arr_lens: v.arr_lens,
+        hint_ty: v.hint_ty
+    ))
+}
+
+fun compile_if_stmt(st_in: Comp) -> Comp {
+    let st = set_pos(st_in, st_in.pos + 1)
+    st = compile_expr(st)
+    st = checked_value(st, 2, "条件")
+    let j_false = list_length(st.ins)
+    st = emit(st, 16, 0, 0, "")
+    st = compile_block(st)
+    let then_term = st.last_ty
+    if st.ok && peek_k(st) == 8 {
+        let j_end = -1
+        if then_term == 0 {
+            j_end = list_length(st.ins)
+            st = emit(st, 17, 0, 0, "")
+        }
+        let l_else = cur_local_pc(st)
+        st = patch_jump(st, j_false, l_else)
+        st = set_pos(st, st.pos + 1)
+        if peek_k(st) == 7 {
+            st = compile_if_stmt(st)
+        } else {
+            st = compile_block(st)
+        }
+        let else_term = st.last_ty
+        let l_end = cur_local_pc(st)
+        if j_end >= 0 {
+            st = patch_jump(st, j_end, l_end)
+        }
+        let both_term = if then_term == 1 && else_term == 1 { 1 } else { 0 }
+        return set_last_ty(st, both_term)
+    }
+    let l_after = cur_local_pc(st)
+    st = patch_jump(st, j_false, l_after)
+    return set_last_ty(st, 0)
+}
+
+fun compile_stmt(st_in: Comp) -> Comp {
+    let st = st_in
+    if !st.ok { return st }
+    let k = peek_k(st)
+    if k == 58 {
+        return set_last_ty(set_pos(st, st.pos + 1), 0)
+    }
+    if k == 6 {
+        // let name [: Type] = expr
+        st = set_pos(st, st.pos + 1)
+        if peek_k(st) != 1 { return fail_comp(st, "expected variable name after let") }
+        let vname = st.toks[st.pos].s
+        st = set_pos(st, st.pos + 1)
+        let ann_ty = -1
+        if peek_k(st) == 27 {
+            st = set_pos(st, st.pos + 1)
+            st = parse_type(st)
+            ann_ty = st.last_ty
+        }
+        st = expect_k(st, 30, "=")
+        let saved_h = st.v2.hint_ty
+        if ann_ty >= 0 { st = set_hint_ty(st, ann_ty) }
+        st = compile_expr(st)
+        st = set_hint_ty(st, saved_h)
+        if !st.ok { return st }
+        if ann_ty >= 0 { st = checked_value(st, ann_ty, "变量初始化") }
+        let vty = if ann_ty >= 0 { ann_ty } else { st.last_ty }
+        if vname == "_" {
+            if vty != 0 { st = emit(st, 6, 0, 0, "") }
+        } else {
+            let slot = list_length(st.cur_loc_names)
+            st = add_local(st, vname, vty)
+            st = emit(st, 14, slot, 0, "")
+        }
+        if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
+        return set_last_ty(st, 0)
+    }
+    if k == 7 {
+        return compile_if_stmt(st)
+    }
+    if k == 18 {
+        return compile_match_any(st, false)
+    }
+    if k == 9 {
+        // while cond { body }
+        st = set_pos(st, st.pos + 1)
+        let l_head = cur_local_pc(st)
+        st = compile_expr(st)
+        st = checked_value(st, 2, "条件")
+        let j_exit = list_length(st.ins)
+        st = emit(st, 16, 0, 0, "")
+        st = push_loop(st)
+        st = compile_block(st)
+        st = emit(st, 17, l_head, 0, "")
+        let l_exit = cur_local_pc(st)
+        st = patch_jump(st, j_exit, l_exit)
+        st = pop_and_patch_loop(st, l_head, l_exit)
+        return set_last_ty(st, 0)
+    }
+    if k == 63 {
+        // for vname in lo..hi / lo..=hi / list { body }
+        let saved_f = list_length(st.cur_loc_names)
+        st = set_pos(st, st.pos + 1)
+        if peek_k(st) != 1 { return fail_comp(st, "expected loop variable after for") }
+        let vname_f = st.toks[st.pos].s
+        st = set_pos(st, st.pos + 1)
+        st = expect_k(st, 64, "in")
+        st = compile_expr(st)
+        if !st.ok { return st }
+        let first_ty = st.last_ty
+        if peek_k(st) == 55 || peek_k(st) == 56 {
+            let is_incl = peek_k(st) == 56
+            st = set_pos(st, st.pos + 1)
+            let var_slot = list_length(st.cur_loc_names)
+            let b_name = if vname_f == "_" { "" } else { vname_f }
+            st = add_local(st, b_name, 3)
+            st = emit(st, 14, var_slot, 0, "")
+            st = compile_expr(st)
+            if !st.ok { return st }
+            let end_slot = list_length(st.cur_loc_names)
+            st = add_local(st, "", 3)
+            st = emit(st, 14, end_slot, 0, "")
+            let l_head_r = cur_local_pc(st)
+            st = emit(st, 15, var_slot, 0, "")
+            st = emit(st, 15, end_slot, 0, "")
+            if is_incl { st = emit(st, 27, 0, 0, "") } else { st = emit(st, 26, 0, 0, "") }
+            let j_exit_r = list_length(st.ins)
+            st = emit(st, 16, 0, 0, "")
+            st = push_loop(st)
+            st = compile_block(st)
+            let l_cont_r = cur_local_pc(st)
+            st = emit(st, 15, var_slot, 0, "")
+            st = emit(st, 20, 1, 0, "")
+            st = emit(st, 24, 0, 0, "")
+            st = emit(st, 14, var_slot, 0, "")
+            st = emit(st, 17, l_head_r, 0, "")
+            let l_exit_r = cur_local_pc(st)
+            st = patch_jump(st, j_exit_r, l_exit_r)
+            st = pop_and_patch_loop(st, l_cont_r, l_exit_r)
+            st = mask_locals_from(st, saved_f)
+            return set_last_ty(st, 0)
+        }
+        if first_ty < 200 {
+            return fail_comp(st, "for-in requires range or List")
+        }
+        let lid_f = first_ty - 200
+        let ety_f = st.list_elems[lid_f]
+        let list_slot = list_length(st.cur_loc_names)
+        st = add_local(st, "", first_ty)
+        st = emit(st, 14, list_slot, 0, "")
+        let len_slot = list_length(st.cur_loc_names)
+        st = add_local(st, "", 3)
+        st = emit(st, 15, list_slot, 0, "")
+        st = emit(st, 58, lid_f, 0, "")
+        st = emit(st, 14, len_slot, 0, "")
+        let idx_slot = list_length(st.cur_loc_names)
+        st = add_local(st, "", 3)
+        st = emit(st, 20, 0, 0, "")
+        st = emit(st, 14, idx_slot, 0, "")
+        let elem_slot = list_length(st.cur_loc_names)
+        let b_name2 = if vname_f == "_" { "" } else { vname_f }
+        st = add_local(st, b_name2, ety_f)
+        let l_head_l = cur_local_pc(st)
+        st = emit(st, 15, idx_slot, 0, "")
+        st = emit(st, 15, len_slot, 0, "")
+        st = emit(st, 26, 0, 0, "")
+        let j_exit_l = list_length(st.ins)
+        st = emit(st, 16, 0, 0, "")
+        st = emit(st, 15, list_slot, 0, "")
+        st = emit(st, 15, idx_slot, 0, "")
+        st = emit(st, 59, lid_f, 0, "")
+        st = emit(st, 14, elem_slot, 0, "")
+        st = push_loop(st)
+        st = compile_block(st)
+        let l_cont_l = cur_local_pc(st)
+        st = emit(st, 15, idx_slot, 0, "")
+        st = emit(st, 20, 1, 0, "")
+        st = emit(st, 24, 0, 0, "")
+        st = emit(st, 14, idx_slot, 0, "")
+        st = emit(st, 17, l_head_l, 0, "")
+        let l_exit_l = cur_local_pc(st)
+        st = patch_jump(st, j_exit_l, l_exit_l)
+        st = pop_and_patch_loop(st, l_cont_l, l_exit_l)
+        st = mask_locals_from(st, saved_f)
+        return set_last_ty(st, 0)
+    }
+    if k == 65 {
+        st = set_pos(st, st.pos + 1)
+        st = record_loop_jump(st, true)
+        if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
+        return set_last_ty(st, 1)
+    }
+    if k == 66 {
+        st = set_pos(st, st.pos + 1)
+        st = record_loop_jump(st, false)
+        if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
+        return set_last_ty(st, 1)
+    }
+    if k == 10 {
+        // return [expr]
+        st = set_pos(st, st.pos + 1)
+        if st.cur_ret == 0 {
+            st = emit(st, 7, 0, 0, "")
+            if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
+            return set_last_ty(st, 1)
+        }
+        let saved_rh = st.v2.hint_ty
+        st = set_hint_ty(st, st.cur_ret)
+        st = compile_expr(st)
+        st = set_hint_ty(st, saved_rh)
+        st = checked_value(st, st.cur_ret, "返回值")
+        st = emit(st, 11, 0, 0, "")
+        if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
+        return set_last_ty(st, 1)
+    }
+    if k == 1 && peek_k_at(st, 1) >= 80 && peek_k_at(st, 1) <= 89 {
+        // Native compound assignment: `name (+= | -= | *= | /= | %= | &= | |= | ^= | <<= | >>=) expr`
+        let vname_c = st.toks[st.pos].s
+        let slot_c = find_local(st, vname_c)
+        if slot_c < 0 { return fail_comp(st, "cannot compound-assign to unknown local " + vname_c) }
+        let lty_c = st.cur_loc_types[slot_c]
+        let ck = peek_k_at(st, 1)
+        st = set_pos(st, st.pos + 2)
+        if ck == 84 {
+            // Checked `x %= rhs` -> `x = x - (x / rhs) * rhs`
+            st = compile_expr(st)
+            if lty_c != 3 { return fail_comp(st, "QI4102: %= requires Int") }
+            st = checked_value(st, 3, "取余")
+            let rslot_m = list_length(st.cur_loc_names)
+            st = add_local(st, "", 3)
+            st = emit(st, 14, rslot_m, 0, "")
+            st = emit(st, 15, slot_c, 0, "")
+            st = emit(st, 15, slot_c, 0, "")
+            st = emit(st, 15, rslot_m, 0, "")
+            st = emit(st, 23, 0, 0, "")
+            st = emit(st, 15, rslot_m, 0, "")
+            st = emit(st, 22, 0, 0, "")
+            st = emit(st, 25, 0, 0, "")
+            st = emit(st, 14, slot_c, 0, "")
+        } else {
+            st = emit(st, 15, slot_c, 0, "")
+            st = compile_expr(st)
+            if lty_c != 3 && !(ck == 80 && lty_c == 1) && !(ck <= 83 && lty_c == 8) { return fail_comp(st, "QI4102: invalid compound assignment") }
+            st = checked_value(st, lty_c, "复合赋值")
+            if ck == 80 {
+                if lty_c == 1 { st = emit(st, 18, 0, 0, "") }
+                else if lty_c == 8 { st = emit(st, 66, 0, 0, "") }
+                else { st = emit(st, 24, 0, 0, "") }
+            } else if ck == 81 {
+                if lty_c == 8 { st = emit(st, 67, 0, 0, "") } else { st = emit(st, 25, 0, 0, "") }
+            } else if ck == 82 {
+                if lty_c == 8 { st = emit(st, 64, 0, 0, "") } else { st = emit(st, 22, 0, 0, "") }
+            } else if ck == 83 {
+                if lty_c == 8 { st = emit(st, 65, 0, 0, "") } else { st = emit(st, 23, 0, 0, "") }
+            } else if ck == 85 { st = emit(st, 83, 0, 0, "") }
+            else if ck == 86 { st = emit(st, 84, 0, 0, "") }
+            else if ck == 87 { st = emit(st, 85, 0, 0, "") }
+            else if ck == 88 { st = emit(st, 86, 0, 0, "") }
+            else { st = emit(st, 87, 0, 0, "") }
+            st = emit(st, 14, slot_c, 0, "")
+        }
+        if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
+        return set_last_ty(st, 0)
+    }
+    if k == 1 && peek_k_at(st, 1) == 30 {
+        // Assignment: name = expr
+        let vname = st.toks[st.pos].s
+        let slot = find_local(st, vname)
+        if slot < 0 { return fail_comp(st, "cannot assign to unknown local " + vname) }
+        let saved_ah = st.v2.hint_ty
+        let slot_ty = st.cur_loc_types[slot]
+        st = set_hint_ty(st, slot_ty)
+        st = set_pos(st, st.pos + 2)
+        st = compile_expr(st)
+        st = set_hint_ty(st, saved_ah)
+        st = checked_value(st, slot_ty, "赋值")
+        st = emit(st, 14, slot, 0, "")
+        if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
+        return set_last_ty(st, 0)
+    }
+    // Expression statement
+    st = compile_expr(st)
+    if st.ok && st.last_ty != 0 {
+        st = emit(st, 6, 0, 0, "")
+    }
+    if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
+    return set_last_ty(st, 0)
+}
+
+fun compile_one_function(st_in: Comp, fi: Int) -> Comp {
+    let st = st_in
+    let istart = list_length(st.ins)
+    let lstart = list_length(st.all_loc_types)
+    st = Comp(
+        ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+        pos: st.fn_body_pos[fi], tok_cnt: st.tok_cnt,
+        st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
+        fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+        fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+        fn_ret: st.fn_ret, fn_lstart: st.fn_lstart, fn_lcnt: st.fn_lcnt,
+        fn_istart: st.fn_istart, fn_icnt: st.fn_icnt, fn_body_pos: st.fn_body_pos,
+        par_names: st.par_names, par_types: st.par_types, all_loc_types: st.all_loc_types,
+        cur_fn: fi, cur_pstart: st.fn_pstart[fi], cur_pcnt: st.fn_pcnt[fi],
+        cur_ret: st.fn_ret[fi],
+        cur_loc_names: List<String>(), cur_loc_types: List<Int>(),
+        cur_ins_start: istart, ins: st.ins, last_ty: 0, ext: st.ext, v2: st.v2
+    )
+    if st.fn_body_pos[fi] < 0 {
+        st = compile_synth_eq_fn(st, fi)
+    } else {
+        st = compile_block(st)
+    }
+    if !st.ok { return st }
+    let icnt = list_length(st.ins) - istart
+    if st.cur_ret == 0 {
+        if icnt == 0 || st.ins[list_length(st.ins) - 1].op != 7 {
+            st = emit(st, 7, 0, 0, "")
+            icnt = icnt + 1
+        }
+    } else {
+        // Ensure no jump target points to `== icnt` (e.g. guarded non-exhaustive match at tail of fn)
+        let max_jt = -1
+        let ji_chk = 0
+        while ji_chk < icnt {
+            let ins_c = st.ins[istart + ji_chk]
+            if (ins_c.op == 16 || ins_c.op == 17) && ins_c.a0 > max_jt {
+                max_jt = ins_c.a0
+            }
+            ji_chk = ji_chk + 1
+        }
+        if max_jt >= icnt {
+            st = emit(st, 2, 0, 0, "")
+            st = emit(st, 8, 0, 0, "")
+            st = emit(st, 7, 0, 0, "")
+            icnt = icnt + 3
+        }
+    }
+    let lcnt = list_length(st.cur_loc_types)
+    let locs = st.all_loc_types
+    let li = 0
+    while li < lcnt {
+        locs = list_append(locs, st.cur_loc_types[li])
+        li = li + 1
+    }
+    return Comp(
+        ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+        pos: st.pos, tok_cnt: st.tok_cnt,
+        st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
+        fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+        fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+        fn_ret: st.fn_ret,
+        fn_lstart: list_set(st.fn_lstart, fi, lstart),
+        fn_lcnt: list_set(st.fn_lcnt, fi, lcnt),
+        fn_istart: list_set(st.fn_istart, fi, istart),
+        fn_icnt: list_set(st.fn_icnt, fi, icnt),
+        fn_body_pos: st.fn_body_pos,
+        par_names: st.par_names, par_types: st.par_types, all_loc_types: locs,
+        cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
+        cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
+        cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: st.last_ty, ext: st.ext, v2: st.v2
+    )
+}
+
+fun compile_all_functions(st_in: Comp) -> Comp {
+    let st = build_lookup_hashes(st_in)
+    if st.v2.enable_dce == 0 {
+        let fi = 0
+        while st.ok && fi < list_length(st.fn_names) {
+            st = compile_one_function(st, fi)
+            fi = fi + 1
+        }
+        return st
+    }
+    // Demand-driven reachable compilation (skips unreferenced imported `qi_std` functions!)
+    let init_n = list_length(st.fn_names)
+    let seen = make_zero_int_list(init_n)
+    let work = List<Int>()
+    let ri = 0
+    while ri < init_n {
+        let fp_r = if ri < list_length(st.v2.fn_pub) { st.v2.fn_pub[ri] } else { 0 }
+        let fn_r = st.fn_names[ri]
+        let is_root_r = fp_r == 1 || (fp_r == 0 && !is_imported_or_synth_fn(fn_r)) || fn_r == "main"
+        if is_root_r {
+            seen = list_set(seen, ri, 1)
+            work = list_append(work, ri)
+        }
+        ri = ri + 1
+    }
+    if list_length(work) == 0 && init_n > 0 {
+        seen = list_set(seen, 0, 1)
+        work = list_append(work, 0)
+    }
+    let wi = 0
+    while st.ok && wi < list_length(work) {
+        let fi = work[wi]
+        wi = wi + 1
+        let prev_fn_cnt = list_length(st.fn_names)
+        st = compile_one_function(st, fi)
+        if !st.ok { return st }
+        let new_fn_cnt = list_length(st.fn_names)
+        while list_length(seen) < new_fn_cnt {
+            seen = list_append(seen, 0)
+        }
+        let s_new = prev_fn_cnt
+        while s_new < new_fn_cnt {
+            if seen[s_new] == 0 {
+                seen = list_set(seen, s_new, 1)
+                work = list_append(work, s_new)
+            }
+            s_new = s_new + 1
+        }
+        let ist = st.fn_istart[fi]
+        let ic = st.fn_icnt[fi]
+        let ck = 0
+        while ck < ic {
+            let ins_e = st.ins[ist + ck]
+            let tgt_e = -1
+            if ins_e.op == 9 { tgt_e = ins_e.a0 }
+            else if ins_e.op == 80 { tgt_e = ins_e.a1 / 65536 }
+            if tgt_e >= 0 && tgt_e < list_length(seen) && seen[tgt_e] == 0 {
+                seen = list_set(seen, tgt_e, 1)
+                work = list_append(work, tgt_e)
+            }
+            ck = ck + 1
+        }
+    }
+    return st
+}
+

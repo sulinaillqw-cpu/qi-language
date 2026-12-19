@@ -1,5 +1,7 @@
 # 奇语言 Qi 3.2.1-native 修复与实测
 
+> **版本说明（历史快照）**：本文件保留 `3.2.1-native`（2026-12-17）原始实测记录（当时 `qic_v2.lybc` 为 `961,512 B`、`C3D7EBEBF897AA59...`）。截至当前 `3.2.3-native`（`11d8edd`），`qic_v2.lybc` 为 **`975,134 B`**（`C2 == C3` SHA-256 `88923939063C9A08ED1AE4824190A6BF22F3DF0A6A377675D224C9423E329EBC`），锁定工具链摘要见 [toolchain.lock.json](native_bootstrap/toolchain.lock.json)。
+
 2026-12-17 · 基于本地 3.2.0-native（49eca91）· Windows x64 · AMD Ryzen 9 9955HX
 
 **Qi 有独立的语言语义、字节码和用 Qi 写成的自举编译器。** 这次把 Rust、Cargo、Python 从 PATH 移除，从无旧输出的源码副本完成原生构建。启动种子来自仓库的 AOT 源码。重建本机程序依赖 PowerShell 7、Jin 0.53.0-self-dev 编译器及其标准库。CLI、VM、JIT 和部分中文处理仍由 Jin 实现。[工具链锁文件](native_bootstrap/toolchain.lock.json) 覆盖编译器、标准库包和 30 个源码模块。打好的 Windows 包在 PATH 里也没有 Jin 的环境中可以编译和运行 Qi。Python SDK 和独立计时程序只用于宿主接入或验证。当前机器的同级 Jin 在测试期间曾多次原地更新，版本号不变。本地保留了本次核验通过的构建缓存 `target/jin-0.53.0-self-dev-88D99CD4F16C`，未把 Jin 编译器放入 Git 或交付包。

@@ -6044,11 +6044,28 @@ end
 
 func find_jin_dir() -> Bytes
     var cfg: Buffer = buffer_new(4096)
-    var clen: Int = fs.fs_getenv("JIN_ROOT",cfg)
+    var clen: Int = fs.fs_getenv("JIN_ROOT", cfg)
     if clen > 0 and clen <= 4096 then
-        return buffer_bytes(cfg,0,clen)
+        return buffer_bytes(cfg, 0, clen)
+    end
+    var eb: Buffer = buffer_new(4096)
+    var elen: Int = fs.fs_exe_path(eb)
+    if elen > 0 then
+        var edir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+        var bundled_rel: Bytes = concat2(edir, "\\jin")
+        if fs.fs_exists(concat2(bundled_rel, "\\bin\\lyi.exe")) then
+            return bundled_rel
+        end
+        var bundled_up: Bytes = concat2(parent_dir(edir), "\\jin")
+        if fs.fs_exists(concat2(bundled_up, "\\bin\\lyi.exe")) then
+            return bundled_up
+        end
     end
     var root: Bytes = find_repo_root()
+    var local_tc: Bytes = concat2(root, "\\toolchain\\jin")
+    if fs.fs_exists(concat2(local_tc, "\\bin\\lyi.exe")) then
+        return local_tc
+    end
     var sib: Bytes = concat2(parent_dir(root), "\\lianyi编程语言")
     if fs.fs_exists(concat2(sib, "\\bin\\lyi.exe")) then
         return sib

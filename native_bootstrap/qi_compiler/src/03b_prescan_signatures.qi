@@ -1,0 +1,430 @@
+// =============================================================================
+// 3. PASS 1: PRESCAN STRUCT NAMES, FIELDS & FUNCTION SIGNATURES
+// =============================================================================
+
+fun prescan_struct_names(st_in: Comp) -> Comp {
+    let st = set_pos(st_in, 0)
+    while st.ok && peek_k(st) != 99 {
+        if peek_k(st) == 98 {
+            st = set_pos(st, st.pos + 1)
+            continue
+        }
+        st = skip_attrs(st)
+        st = skip_vis(st)
+        let k = peek_k(st)
+        if k == 5 || k == 17 {
+            let kind_code = if k == 5 { 1 } else { 2 }
+            let req_sz = if k == 5 { st.ext.pending_req_size } else { -1 }
+            st = set_pos(st, st.pos + 1)
+            if peek_k(st) != 1 { return fail_comp(st, "expected type name") }
+            let sname = st.toks[st.pos].s
+            st = set_pos(st, st.pos + 1)
+            if peek_k(st) == 33 {
+                // Skip generic struct/enum template in Pass 1a (registered in prescan_decls!)
+                let gt_skip = find_matching_angle(st.toks, st.pos)
+                if gt_skip < 0 { return fail_comp(st, "unterminated generic type params on " + sname) }
+                st = skip_braced_block(set_pos(st, gt_skip + 1))
+            } else {
+            let e = st.ext
+            let next_ext = ExtTables(
+                st_kind: list_append(e.st_kind, kind_code),
+                st_req_size: list_append(e.st_req_size, req_sz),
+                var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
+                const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
+                pending_req_size: -1,
+                fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
+            )
+            st = Comp(
+                ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+                pos: st.pos, tok_cnt: st.tok_cnt,
+                st_names: list_append(st.st_names, sname),
+                st_fstart: list_append(st.st_fstart, 0),
+                st_fcnt: list_append(st.st_fcnt, 0),
+                fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+                fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+                fn_ret: st.fn_ret, fn_lstart: st.fn_lstart, fn_lcnt: st.fn_lcnt,
+                fn_istart: st.fn_istart, fn_icnt: st.fn_icnt, fn_body_pos: st.fn_body_pos,
+                par_names: st.par_names, par_types: st.par_types, all_loc_types: st.all_loc_types,
+                cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
+                cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
+                cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: st.last_ty, ext: next_ext, v2: st.v2
+            )
+            st = skip_braced_block(st)
+            }
+        } else if k == 16 {
+            st = skip_const_decl(st)
+        } else if k == 4 || (k == 1 && st.toks[st.pos].s == "async" && peek_k_at(st, 1) == 4) {
+            // Skip [async] fun header until `{`, then skip block (zero per-token Comp allocation!)
+            let fp = st.pos + 1
+            while fp < st.tok_cnt && st.toks[fp].k != 22 && st.toks[fp].k != 99 {
+                fp = fp + 1
+            }
+            st = skip_braced_block(set_pos(st, fp))
+        } else if k == 99 {
+            return st
+        } else {
+            return fail_comp(st, "expected top-level struct, enum, const, or fun")
+        }
+    }
+    return st
+}
+
+fun prescan_decls(st_in: Comp) -> Comp {
+    let st = prescan_struct_names(st_in)
+    if !st.ok { return st }
+    st = set_pos(st, 0)
+    let cur_sid = 0
+    let in_imported = 0
+    while st.ok && peek_k(st) != 99 {
+        if peek_k(st) == 98 {
+            in_imported = if st.toks[st.pos].s == "IMP_START" { 1 } else { 0 }
+            st = set_pos(st, st.pos + 1)
+            continue
+        }
+        st = skip_attrs(st)
+        let is_pub_decl = peek_k(st) == 14
+        st = skip_vis(st)
+        let k = peek_k(st)
+        if k == 5 {
+            // Check for generic struct template `struct Name<T> { ... }` kept for on-demand instantiation!
+            let sname_p = st.toks[st.pos + 1].s
+            if peek_k_at(st, 2) == 33 {
+                let lt_st = st.pos + 2
+                let gt_st = find_matching_angle(st.toks, lt_st)
+                if gt_st < 0 { return fail_comp(st, "unterminated generic struct params on " + sname_p) }
+                let bs_st = gt_st + 1
+                while bs_st < st.tok_cnt && st.toks[bs_st].k != 22 && st.toks[bs_st].k != 99 { bs_st = bs_st + 1 }
+                let be_st = find_matching_tok(st.toks, bs_st, 22, 23)
+                if be_st < 0 { return fail_comp(st, "unterminated generic struct body on " + sname_p) }
+                let vg_s = st.v2
+                st = set_v2(st, V2Tables(
+                    ro_kinds: vg_s.ro_kinds, ro_hex: vg_s.ro_hex, ro_byte_lens: vg_s.ro_byte_lens,
+                    target_ver: vg_s.target_ver, enable_dce: vg_s.enable_dce, fn_pub: vg_s.fn_pub,
+                    ft_pstart: vg_s.ft_pstart, ft_pcnt: vg_s.ft_pcnt, ft_ret: vg_s.ft_ret, ft_ptypes: vg_s.ft_ptypes,
+                    loop_depth: vg_s.loop_depth, brk_pcs: vg_s.brk_pcs, brk_depths: vg_s.brk_depths,
+                    cnt_pcs: vg_s.cnt_pcs, cnt_depths: vg_s.cnt_depths, lam_cnt: vg_s.lam_cnt,
+                    meth_recv: vg_s.meth_recv,
+                    meth_names: list_append(vg_s.meth_names, sname_p),
+                    meth_fns: vg_s.meth_fns,
+                    eq_tys: vg_s.eq_tys, eq_fns: vg_s.eq_fns,
+                    arr_sids: list_append(vg_s.arr_sids, lt_st),
+                    arr_elem_tys: list_append(vg_s.arr_elem_tys, be_st),
+                    arr_lens: list_append(vg_s.arr_lens, gt_st),
+                    hint_ty: vg_s.hint_ty
+                ))
+                st = set_pos(st, be_st + 1)
+            } else {
+            // Parse struct fields (collect into temp lists first so nested generic instantiation cannot interleave!)
+            st = set_pos(st, st.pos + 2)
+            st = expect_k(st, 22, "{")
+            let tf_names = List<String>()
+            let tf_types = List<Int>()
+            while st.ok && peek_k(st) != 23 && peek_k(st) != 99 {
+                if peek_k(st) != 1 { return fail_comp(st, "expected field name") }
+                let fname = st.toks[st.pos].s
+                st = set_pos(st, st.pos + 1)
+                st = expect_k(st, 27, ":")
+                st = parse_type(st)
+                if !st.ok { return st }
+                let fty = st.last_ty
+                if fty == 10 { return fail_comp(st, "QI4603: BytesView cannot escape into struct field " + fname) }
+                tf_names = list_append(tf_names, fname)
+                tf_types = list_append(tf_types, fty)
+                if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
+            }
+            st = expect_k(st, 23, "}")
+            let fstart = list_length(st.fld_names)
+            let fcnt = list_length(tf_names)
+            let fn_all = st.fld_names
+            let ft_all = st.fld_types
+            let fi_a = 0
+            while fi_a < fcnt {
+                fn_all = list_append(fn_all, tf_names[fi_a])
+                ft_all = list_append(ft_all, tf_types[fi_a])
+                fi_a = fi_a + 1
+            }
+            st = Comp(
+                ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+                pos: st.pos, tok_cnt: st.tok_cnt,
+                st_names: st.st_names,
+                st_fstart: list_set(st.st_fstart, cur_sid, fstart),
+                st_fcnt: list_set(st.st_fcnt, cur_sid, fcnt),
+                fld_names: fn_all, fld_types: ft_all, list_elems: st.list_elems,
+                fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+                fn_ret: st.fn_ret, fn_lstart: st.fn_lstart, fn_lcnt: st.fn_lcnt,
+                fn_istart: st.fn_istart, fn_icnt: st.fn_icnt, fn_body_pos: st.fn_body_pos,
+                par_names: st.par_names, par_types: st.par_types, all_loc_types: st.all_loc_types,
+                cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
+                cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
+                cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: st.last_ty, ext: st.ext, v2: st.v2
+            )
+            cur_sid = cur_sid + 1
+            }
+        } else if k == 17 {
+            // Check for generic enum template `enum Name<T> { ... }` kept for on-demand instantiation!
+            let ename_p = st.toks[st.pos + 1].s
+            if peek_k_at(st, 2) == 33 {
+                let lt_en = st.pos + 2
+                let gt_en = find_matching_angle(st.toks, lt_en)
+                if gt_en < 0 { return fail_comp(st, "unterminated generic enum params on " + ename_p) }
+                let bs_en = gt_en + 1
+                while bs_en < st.tok_cnt && st.toks[bs_en].k != 22 && st.toks[bs_en].k != 99 { bs_en = bs_en + 1 }
+                let be_en = find_matching_tok(st.toks, bs_en, 22, 23)
+                if be_en < 0 { return fail_comp(st, "unterminated generic enum body on " + ename_p) }
+                let vg_e = st.v2
+                st = set_v2(st, V2Tables(
+                    ro_kinds: vg_e.ro_kinds, ro_hex: vg_e.ro_hex, ro_byte_lens: vg_e.ro_byte_lens,
+                    target_ver: vg_e.target_ver, enable_dce: vg_e.enable_dce, fn_pub: vg_e.fn_pub,
+                    ft_pstart: vg_e.ft_pstart, ft_pcnt: vg_e.ft_pcnt, ft_ret: vg_e.ft_ret, ft_ptypes: vg_e.ft_ptypes,
+                    loop_depth: vg_e.loop_depth, brk_pcs: vg_e.brk_pcs, brk_depths: vg_e.brk_depths,
+                    cnt_pcs: vg_e.cnt_pcs, cnt_depths: vg_e.cnt_depths, lam_cnt: vg_e.lam_cnt,
+                    meth_recv: vg_e.meth_recv,
+                    meth_names: list_append(vg_e.meth_names, ename_p),
+                    meth_fns: vg_e.meth_fns,
+                    eq_tys: vg_e.eq_tys, eq_fns: vg_e.eq_fns,
+                    arr_sids: list_append(vg_e.arr_sids, lt_en),
+                    arr_elem_tys: list_append(vg_e.arr_elem_tys, be_en),
+                    arr_lens: list_append(vg_e.arr_lens, gt_en),
+                    hint_ty: vg_e.hint_ty
+                ))
+                st = set_pos(st, be_en + 1)
+            } else {
+            // Parse enum variants: `enum Name { A, B(Int, String) }` (collect contiguously!)
+            st = set_pos(st, st.pos + 2)
+            st = expect_k(st, 22, "{")
+            let tv_names = List<String>()
+            let tv_pcnts = List<Int>()
+            let tv_pays = List<Int>()
+            while st.ok && peek_k(st) != 23 && peek_k(st) != 99 {
+                if peek_k(st) != 1 { return fail_comp(st, "expected enum variant name") }
+                let vname = st.toks[st.pos].s
+                st = set_pos(st, st.pos + 1)
+                let pcnt_v = 0
+                if peek_k(st) == 20 {
+                    st = set_pos(st, st.pos + 1)
+                    while st.ok && peek_k(st) != 21 && peek_k(st) != 99 {
+                        st = parse_type(st)
+                        if !st.ok { return st }
+                        tv_pays = list_append(tv_pays, st.last_ty)
+                        pcnt_v = pcnt_v + 1
+                        if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
+                    }
+                    st = expect_k(st, 21, ")")
+                }
+                tv_names = list_append(tv_names, vname)
+                tv_pcnts = list_append(tv_pcnts, pcnt_v)
+                if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
+            }
+            st = expect_k(st, 23, "}")
+            let e1 = st.ext
+            let vstart = list_length(e1.var_names)
+            let vcnt = list_length(tv_names)
+            let vnames_a = e1.var_names
+            let vpst_a = e1.var_pstart
+            let vpcn_a = e1.var_pcnt
+            let vpay_a = e1.vpay_types
+            let pay_off = list_length(vpay_a)
+            let pi_all = 0
+            while pi_all < list_length(tv_pays) {
+                vpay_a = list_append(vpay_a, tv_pays[pi_all])
+                pi_all = pi_all + 1
+            }
+            let vi_a = 0
+            let cur_po = pay_off
+            while vi_a < vcnt {
+                vnames_a = list_append(vnames_a, tv_names[vi_a])
+                vpst_a = list_append(vpst_a, cur_po)
+                vpcn_a = list_append(vpcn_a, tv_pcnts[vi_a])
+                cur_po = cur_po + tv_pcnts[vi_a]
+                vi_a = vi_a + 1
+            }
+            st = set_ext(st, ExtTables(
+                st_kind: e1.st_kind, st_req_size: e1.st_req_size,
+                var_names: vnames_a, var_pstart: vpst_a, var_pcnt: vpcn_a, vpay_types: vpay_a,
+                const_names: e1.const_names, const_types: e1.const_types, const_ints: e1.const_ints, const_strs: e1.const_strs,
+                pending_req_size: e1.pending_req_size,
+                fn_h_head: e1.fn_h_head, fn_h_next: e1.fn_h_next, st_h_head: e1.st_h_head, st_h_next: e1.st_h_next
+            ))
+            st = Comp(
+                ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+                pos: st.pos, tok_cnt: st.tok_cnt,
+                st_names: st.st_names,
+                st_fstart: list_set(st.st_fstart, cur_sid, vstart),
+                st_fcnt: list_set(st.st_fcnt, cur_sid, vcnt),
+                fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+                fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+                fn_ret: st.fn_ret, fn_lstart: st.fn_lstart, fn_lcnt: st.fn_lcnt,
+                fn_istart: st.fn_istart, fn_icnt: st.fn_icnt, fn_body_pos: st.fn_body_pos,
+                par_names: st.par_names, par_types: st.par_types, all_loc_types: st.all_loc_types,
+                cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
+                cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
+                cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: st.last_ty, ext: st.ext, v2: st.v2
+            )
+            cur_sid = cur_sid + 1
+            }
+        } else if k == 16 {
+            // Parse & fold module-level `const NAME [: Type] = EXPR`
+            st = set_pos(st, st.pos + 1)
+            if peek_k(st) != 1 { return fail_comp(st, "expected const name") }
+            let cname = st.toks[st.pos].s
+            st = set_pos(st, st.pos + 1)
+            let ann_ty = -1
+            if peek_k(st) == 27 {
+                st = set_pos(st, st.pos + 1)
+                st = parse_type(st)
+                if !st.ok { return st }
+                ann_ty = st.last_ty
+            }
+            st = expect_k(st, 30, "=")
+            if !st.ok { return st }
+            let cv = eval_const_expr(st, st.pos)
+            if !cv.ok { return fail_comp(st, cv.err) }
+            if ann_ty >= 0 && ann_ty != cv.ty {
+                return fail_comp(st, "const type mismatch for " + cname)
+            }
+            st = set_pos(st, cv.pos)
+            let ec = st.ext
+            st = set_ext(st, ExtTables(
+                st_kind: ec.st_kind, st_req_size: ec.st_req_size,
+                var_names: ec.var_names, var_pstart: ec.var_pstart, var_pcnt: ec.var_pcnt, vpay_types: ec.vpay_types,
+                const_names: list_append(ec.const_names, cname),
+                const_types: list_append(ec.const_types, cv.ty),
+                const_ints: list_append(ec.const_ints, cv.iv),
+                const_strs: list_append(ec.const_strs, cv.sv),
+                pending_req_size: ec.pending_req_size,
+                fn_h_head: ec.fn_h_head, fn_h_next: ec.fn_h_next, st_h_head: ec.st_h_head, st_h_next: ec.st_h_next
+            ))
+        } else if k == 4 || (k == 1 && st.toks[st.pos].s == "async" && peek_k_at(st, 1) == 4) {
+            // Parse [async] fun signature & save body position (or register generic fun template `fun name<T>(...)`!)
+            if k == 1 {
+                st = set_pos(st, st.pos + 1)
+            }
+            st = set_pos(st, st.pos + 1)
+            if peek_k(st) != 1 { return fail_comp(st, "expected function name") }
+            let fn_name = st.toks[st.pos].s
+            st = set_pos(st, st.pos + 1)
+            if peek_k(st) == 33 {
+                // Generic function template kept for on-demand type-inferred monomorphization!
+                let lt_p = st.pos
+                let gt_p = find_matching_angle(st.toks, lt_p)
+                if gt_p < 0 { return fail_comp(st, "unterminated generic fun params on " + fn_name) }
+                let bs_g = gt_p + 1
+                while bs_g < st.tok_cnt && st.toks[bs_g].k != 22 && st.toks[bs_g].k != 99 { bs_g = bs_g + 1 }
+                let be_g = find_matching_tok(st.toks, bs_g, 22, 23)
+                if be_g < 0 { return fail_comp(st, "unterminated generic fun body on " + fn_name) }
+                let vg = st.v2
+                st = set_v2(st, V2Tables(
+                    ro_kinds: vg.ro_kinds, ro_hex: vg.ro_hex, ro_byte_lens: vg.ro_byte_lens,
+                    target_ver: vg.target_ver, enable_dce: vg.enable_dce, fn_pub: vg.fn_pub,
+                    ft_pstart: vg.ft_pstart, ft_pcnt: vg.ft_pcnt, ft_ret: vg.ft_ret, ft_ptypes: vg.ft_ptypes,
+                    loop_depth: vg.loop_depth, brk_pcs: vg.brk_pcs, brk_depths: vg.brk_depths,
+                    cnt_pcs: vg.cnt_pcs, cnt_depths: vg.cnt_depths, lam_cnt: vg.lam_cnt,
+                    meth_recv: vg.meth_recv,
+                    meth_names: list_append(vg.meth_names, fn_name),
+                    meth_fns: vg.meth_fns,
+                    eq_tys: vg.eq_tys, eq_fns: vg.eq_fns,
+                    arr_sids: list_append(vg.arr_sids, lt_p),
+                    arr_elem_tys: list_append(vg.arr_elem_tys, be_g),
+                    arr_lens: list_append(vg.arr_lens, gt_p),
+                    hint_ty: vg.hint_ty
+                ))
+                st = set_pos(st, be_g + 1)
+            } else {
+            st = expect_k(st, 20, "(")
+            let pstart = list_length(st.par_names)
+            let pcnt = 0
+            while st.ok && peek_k(st) != 21 && peek_k(st) != 99 {
+                if peek_k(st) != 1 { return fail_comp(st, "expected param name") }
+                let pname = st.toks[st.pos].s
+                st = set_pos(st, st.pos + 1)
+                st = expect_k(st, 27, ":")
+                st = parse_type(st)
+                if !st.ok { return st }
+                let pty = st.last_ty
+                st = Comp(
+                    ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+                    pos: st.pos, tok_cnt: st.tok_cnt,
+                    st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
+                    fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+                    fn_names: st.fn_names, fn_pstart: st.fn_pstart, fn_pcnt: st.fn_pcnt,
+                    fn_ret: st.fn_ret, fn_lstart: st.fn_lstart, fn_lcnt: st.fn_lcnt,
+                    fn_istart: st.fn_istart, fn_icnt: st.fn_icnt, fn_body_pos: st.fn_body_pos,
+                    par_names: list_append(st.par_names, pname),
+                    par_types: list_append(st.par_types, pty),
+                    all_loc_types: st.all_loc_types,
+                    cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
+                    cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
+                    cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: st.last_ty, ext: st.ext, v2: st.v2
+                )
+                pcnt = pcnt + 1
+                if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
+            }
+            st = expect_k(st, 21, ")")
+            let rty = 0
+            if peek_k(st) == 29 {
+                st = set_pos(st, st.pos + 1)
+                st = parse_type(st)
+                if !st.ok { return st }
+                rty = st.last_ty
+                if rty == 10 { return fail_comp(st, "QI4603: BytesView cannot escape as function return type") }
+            }
+            let bpos = st.pos
+            let v_p = st.v2
+            let pub_flag = if in_imported == 1 { 2 } else if is_pub_decl || fn_name == "main" { 1 } else { 0 }
+            let next_v2_fn = V2Tables(
+                ro_kinds: v_p.ro_kinds, ro_hex: v_p.ro_hex, ro_byte_lens: v_p.ro_byte_lens,
+                target_ver: v_p.target_ver, enable_dce: v_p.enable_dce,
+                fn_pub: list_append(v_p.fn_pub, pub_flag),
+                ft_pstart: v_p.ft_pstart, ft_pcnt: v_p.ft_pcnt, ft_ret: v_p.ft_ret, ft_ptypes: v_p.ft_ptypes,
+                loop_depth: v_p.loop_depth, brk_pcs: v_p.brk_pcs, brk_depths: v_p.brk_depths,
+                cnt_pcs: v_p.cnt_pcs, cnt_depths: v_p.cnt_depths, lam_cnt: v_p.lam_cnt,
+                meth_recv: v_p.meth_recv, meth_names: v_p.meth_names, meth_fns: v_p.meth_fns,
+                eq_tys: v_p.eq_tys, eq_fns: v_p.eq_fns,
+                arr_sids: v_p.arr_sids, arr_elem_tys: v_p.arr_elem_tys, arr_lens: v_p.arr_lens,
+                hint_ty: v_p.hint_ty
+            )
+            st = Comp(
+                ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
+                pos: st.pos, tok_cnt: st.tok_cnt,
+                st_names: st.st_names, st_fstart: st.st_fstart, st_fcnt: st.st_fcnt,
+                fld_names: st.fld_names, fld_types: st.fld_types, list_elems: st.list_elems,
+                fn_names: list_append(st.fn_names, fn_name),
+                fn_pstart: list_append(st.fn_pstart, pstart),
+                fn_pcnt: list_append(st.fn_pcnt, pcnt),
+                fn_ret: list_append(st.fn_ret, rty),
+                fn_lstart: list_append(st.fn_lstart, 0),
+                fn_lcnt: list_append(st.fn_lcnt, 0),
+                fn_istart: list_append(st.fn_istart, 0),
+                fn_icnt: list_append(st.fn_icnt, 0),
+                fn_body_pos: list_append(st.fn_body_pos, bpos),
+                par_names: st.par_names, par_types: st.par_types, all_loc_types: st.all_loc_types,
+                cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
+                cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
+                cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: st.last_ty, ext: st.ext, v2: next_v2_fn
+            )
+            st = skip_braced_block(st)
+            }
+        } else if k == 99 {
+            return st
+        } else {
+            return fail_comp(st, "unexpected token at top level")
+        }
+    }
+    // Verify compile-time `@layout(c, size = N)` / `@repr(c, size = N)` sizes
+    let vi = 0
+    let vcnt_all = list_length(st.st_names)
+    while st.ok && vi < vcnt_all {
+        if st.ext.st_kind[vi] == 1 && st.ext.st_req_size[vi] >= 0 {
+            let sa = compute_c99_size_align(st, 100 + vi, 0)
+            if sa == -1 {
+                return fail_comp(st, "QI4601: non-POD field in @layout(c)/@repr(c) struct " + st.st_names[vi])
+            }
+            if sa >= 0 && sa / 16 != st.ext.st_req_size[vi] {
+                return fail_comp(st, "QI4602: @layout(c)/@repr(c) size mismatch for " + st.st_names[vi])
+            }
+        }
+        vi = vi + 1
+    }
+    return st
+}
+

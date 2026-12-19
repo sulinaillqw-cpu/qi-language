@@ -1,100 +1,54 @@
 module qi_qicart_v3 version 1
 
 # =============================================================================
-# QI V3.2 NATIVE: `.qicart v3` Pure-Binary Zero-Copy Container (`QICART3\0`)
-#   - Solves Wuma cold-L3 benchmark finding: `.qicart v2` JSON + `artifact_hex`
-#     inflated disk size 2x and spent ~97% of cold verify time (~1,956 us) on
-#     JSON parsing + hex decoding + copying, while Ed25519 itself is ~43 us.
-#   - Zero JSON, Zero HEX inflation, Zero payload copy, 64B cache-line aligned!
+# Thin fail-closed policy wrapper over Jin's canonical `std/qi_qicart_fast.lyi`
+# `.qicart v3` (`QICART3\0`) binary implementation.
 #
-# Exact 320-byte fixed header (`5 * 64B` cache lines):
-#   [0..8]     u8[8]   magic = "QICART3\0" (51 49 43 41 52 54 33 00)
-#   [8..12]    u32 LE  format_version = 3
-#   [12..16]   u32 LE  header_bytes = 320
-#   [16..24]   u64 LE  version_seq (monotonic anti-rollback >= 1)
-#   [24..32]   u64 LE  payload_len (raw `.lybc` binary byte length)
-#   [32..40]   u64 LE  max_instructions
-#   [40..48]   u64 LE  timeout_ms
-#   [48..52]   u32 LE  artifact_format_version (e.g. 16 or 17)
-#   [52..56]   u32 LE  flags (bit0 = Ed25519 signed, bit1 = deterministic)
-#   [56..88]   u8[32]  payload_sha256 = SHA-256(file[320 .. 320 + payload_len])
-#   [88..120]  u8[32]  signer_pubkey (raw 32-byte Ed25519 public key)
-#   [120..168] u8[48]  cartridge_id (UTF-8, NUL-padded)
-#   [168..192] u8[24]  cartridge_version (UTF-8, NUL-padded)
-#   [192..240] u8[48]  entry_function (UTF-8, NUL-padded)
-#   [240..304] u8[64]  ed25519_sig = Ed25519_Sign(seed, file[0 .. 240])
-#   [304..312] u64 LE  payload_view_len (== payload_len; inline Jin Buffer.len)
-#   [312..320] u64 LE  payload_view_cap (== payload_len; inline Jin Buffer.cap)
-#   [320..320+N]       RAW `.lybc` binary bytes (64B aligned, zero-copy via raw_buffer_view(ptr+304)!)
+# Why this thin wrapper still exists (ZERO duplicated packer/crypto/magic code!):
+#   Jin v49.1 `std/qi_qicart_fast.lyi` still permits empty `trusted_pubkey_hex`
+#   (self-signed bypass), rejects comma-separated rotated key CSV, and lacks
+#   revoked_key_ids / fail-closed permissions gating / `trusted_key_checked` JSON.
+#   Once Jin absorbs `qicart_v3_verify_buf_policy` into `std/qi_qicart_fast.lyi`,
+#   this file can be deleted completely.
+#
+# Policy error codes (preserving std/qi_qicart_fast.lyi 1..7):
+#   0 = OK, 1 = BAD_MAGIC_OR_SIZE, 2 = BAD_HEADER_FIELDS, 3 = ANTI_ROLLBACK_FAILED,
+#   4 = UNTRUSTED_SIGNER_KEY, 5 = BAD_ED25519_SIGNATURE, 6 = BAD_PAYLOAD_SHA256,
+#   7 = PAYLOAD_TOO_LARGE, 8 = MISSING_TRUSTED_KEY, 9 = KEY_REVOKED,
+#  10 = PERMISSIONS_UNSUPPORTED_IN_V3
 # =============================================================================
 
-import sha from "std/qi_sha_jit_x64.lyi"
-import ed from "std/qi_ed25519_jit_x64.lyi"
-import vm from "std/qi_vm_kernel_fast.lyi"
 import qc from "std/qi_qicart_fast.lyi"
 import bb from "std/bytes_builder.lyi"
 
 export func QICART_V3_HDR_BYTES() -> Int
-    return 320
+    return qc.QICART_V3_HDR_BYTES()
 end
 
-# Verification error codes (aligned with std/qi_qicart_fast.lyi):
-#   0 = OK
-#   1 = BAD_MAGIC_OR_SIZE
-#   2 = BAD_HEADER_FIELDS
-#   3 = ANTI_ROLLBACK_FAILED
-#   4 = UNTRUSTED_SIGNER_KEY
-#   5 = BAD_ED25519_SIGNATURE
-#   6 = BAD_PAYLOAD_SHA256
-#   7 = PAYLOAD_TOO_LARGE
-#   8 = MISSING_TRUSTED_KEY
-#   9 = KEY_REVOKED
-#  10 = PERMISSIONS_UNSUPPORTED_IN_V3
-
-func rd_u32_le(buf: Buffer, off: Int) -> Int
-    return to_int(buffer_get(buf, off)) + bit_shl(to_int(buffer_get(buf, off + 1)), 8) + bit_shl(to_int(buffer_get(buf, off + 2)), 16) + bit_shl(to_int(buffer_get(buf, off + 3)), 24)
+export func qicart_is_v3_buf(buf: Buffer, len: Int) -> Bool
+    return qc.qicart_is_v3_buf(buf, len)
 end
 
-func wr_u32_le(buf: Buffer, off: Int, v: Int) -> Unit
-    buffer_set(buf, off + 0, to_byte(bit_and(v, 255)))
-    buffer_set(buf, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
-    buffer_set(buf, off + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
-    buffer_set(buf, off + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+export func qicart_v3_pack_into(
+    id: Bytes, version: Bytes, version_seq: Int, entry_fn: Bytes,
+    max_insts: Int, timeout_ms: Int,
+    art_buf: Buffer, art_len: Int,
+    seed32: Buffer, seed_off: Int,
+    out_buf: Buffer
+) -> Int
+    return qc.qicart_v3_pack_into(id, version, version_seq, entry_fn, max_insts, timeout_ms, art_buf, art_len, seed32, seed_off, out_buf)
 end
 
-func hex_nib_v3(c: Int) -> Int
-    if c >= 48 and c <= 57 then
-        return c - 48
-    end
-    if c >= 97 and c <= 102 then
-        return 10 + (c - 97)
-    end
-    if c >= 65 and c <= 70 then
-        return 10 + (c - 65)
-    end
-    return -1
+export func qicart_v3_verify_buf(
+    buf: Buffer, len: Int,
+    trusted_pub32: Buffer, trusted_pub_off: Int, check_trusted_pub: Bool,
+    min_version_seq: Int, max_artifact_bytes: Int
+) -> Int
+    return qc.qicart_v3_verify_buf(buf, len, trusted_pub32, trusted_pub_off, check_trusted_pub, min_version_seq, max_artifact_bytes)
 end
 
-func hex_enc_v3(buf: Buffer, off: Int, len: Int) -> Bytes
-    var out: Buffer = buffer_new(len * 2)
-    var i: Int = 0
-    while i < len do
-        var b: Int = to_int(buffer_get(buf, off + i))
-        var hi: Int = bit_and(bit_shr(b, 4), 15)
-        var lo: Int = bit_and(b, 15)
-        var hc: Int = 48 + hi
-        if hi >= 10 then
-            hc = 87 + hi
-        end
-        var lc: Int = 48 + lo
-        if lo >= 10 then
-            lc = 87 + lo
-        end
-        buffer_set(out, i * 2 + 0, to_byte(hc))
-        buffer_set(out, i * 2 + 1, to_byte(lc))
-        i = i + 1
-    end
-    return buffer_bytes(out, 0, len * 2)
+export func qicart_v3_load_program_zerocopy(buf: Buffer, len: Int) -> Buffer
+    return qc.qicart_v3_load_program_zerocopy(buf, len)
 end
 
 func is_ws_v3(c: Int) -> Bool
@@ -120,6 +74,13 @@ func to_lower_ascii_v3(c: Int) -> Int
     return c
 end
 
+func hex_nib_v3(c: Int) -> Int
+    if c >= 48 and c <= 57 then return c - 48 end
+    if c >= 97 and c <= 102 then return 10 + (c - 97) end
+    if c >= 65 and c <= 70 then return 10 + (c - 65) end
+    return -1
+end
+
 func decode_pub32_hex_slice(s: Bytes, start: Int, end_pos: Int, out32: Buffer) -> Bool
     if end_pos - start != 64 then
         return false
@@ -137,8 +98,6 @@ func decode_pub32_hex_slice(s: Bytes, start: Int, end_pos: Int, out32: Buffer) -
     return true
 end
 
-# Constant-time check against comma-separated 64-hex Ed25519 public keys.
-# Returns -1 if CSV has no non-empty tokens, 1 if any valid key matches, 0 otherwise.
 func csv_match_pub32_ct(csv: Bytes, pub_buf: Buffer, pub_off: Int) -> Int
     var n: Int = byte_count(csv)
     var pos: Int = 0
@@ -219,224 +178,10 @@ func csv_contains_token_ci(csv: Bytes, target: Bytes) -> Bool
     return false
 end
 
-func decode_pub32_hex(hex64: Bytes, out32: Buffer) -> Bool
-    return decode_pub32_hex_slice(hex64, 0, byte_count(hex64), out32)
+func rd_u32_le(buf: Buffer, off: Int) -> Int
+    return to_int(buffer_get(buf, off)) + bit_shl(to_int(buffer_get(buf, off + 1)), 8) + bit_shl(to_int(buffer_get(buf, off + 2)), 16) + bit_shl(to_int(buffer_get(buf, off + 3)), 24)
 end
 
-func copy_cstr_padded(dst: Buffer, off: Int, cap: Int, src: Bytes) -> Unit
-    var n: Int = byte_count(src)
-    if n > cap then
-        n = cap
-    end
-    var i: Int = 0
-    while i < n do
-        buffer_set(dst, off + i, byte_at(src, i))
-        i = i + 1
-    end
-    while i < cap do
-        buffer_set(dst, off + i, to_byte(0))
-        i = i + 1
-    end
-end
-
-func read_cstr_padded(buf: Buffer, off: Int, cap: Int) -> Bytes
-    var n: Int = 0
-    while n < cap and to_int(buffer_get(buf, off + n)) != 0 do
-        n = n + 1
-    end
-    return buffer_bytes(buf, off, n)
-end
-
-func detect_lybc_ver_v3(art_buf: Buffer, art_len: Int) -> Int
-    if art_len >= 12 and to_int(buffer_get(art_buf, 0)) == 76 and to_int(buffer_get(art_buf, 1)) == 89 and to_int(buffer_get(art_buf, 2)) == 66 and to_int(buffer_get(art_buf, 3)) == 67 then
-        return rd_u32_le(art_buf, 4)
-    end
-    return 17
-end
-
-# O(1) magic detector: returns true iff `buf[0..8] == "QICART3\0"`
-export func qicart_is_v3_buf(buf: Buffer, len: Int) -> Bool
-    if len < 320 then
-        return false
-    end
-    if to_int(buffer_get(buf, 0)) != 81 or to_int(buffer_get(buf, 1)) != 73 or to_int(buffer_get(buf, 2)) != 67 or to_int(buffer_get(buf, 3)) != 65 then
-        return false
-    end
-    if to_int(buffer_get(buf, 4)) != 82 or to_int(buffer_get(buf, 5)) != 84 or to_int(buffer_get(buf, 6)) != 51 or to_int(buffer_get(buf, 7)) != 0 then
-        return false
-    end
-    return true
-end
-
-# Pack & Ed25519-sign a `.qicart v3` binary container directly into a Buffer (`320 + art_len` bytes).
-# Returns total byte length written into `out_buf` (or <= 0 on failure).
-export func qicart_v3_pack_into(
-    id: Bytes, version: Bytes, version_seq: Int, entry_fn: Bytes,
-    max_insts: Int, timeout_ms: Int,
-    art_buf: Buffer, art_len: Int,
-    seed32: Buffer, seed_off: Int,
-    out_buf: Buffer
-) -> Int
-    if art_len <= 0 or buffer_len(out_buf) < 320 + art_len then
-        return -1
-    end
-    var m_seq: Int = version_seq
-    if m_seq <= 0 then
-        m_seq = 1
-    end
-    var m_max_i: Int = max_insts
-    if m_max_i <= 0 then
-        m_max_i = 5000000
-    end
-    var m_tms: Int = timeout_ms
-    if m_tms <= 0 then
-        m_tms = 1000
-    end
-    var m_id: Bytes = id
-    if byte_count(m_id) == 0 then
-        m_id = "qi-cartridge"
-    end
-    var m_ver: Bytes = version
-    if byte_count(m_ver) == 0 then
-        m_ver = "1.0.0"
-    end
-    var m_entry: Bytes = entry_fn
-    if byte_count(m_entry) == 0 then
-        m_entry = "main"
-    end
-    var fmt_ver: Int = detect_lybc_ver_v3(art_buf, art_len)
-
-    # Zero header
-    var z: Int = 0
-    while z < 320 do
-        store_int(out_buf, z, 0)
-        z = z + 8
-    end
-
-    # Magic "QICART3\0"
-    buffer_set(out_buf, 0, to_byte(81))
-    buffer_set(out_buf, 1, to_byte(73))
-    buffer_set(out_buf, 2, to_byte(67))
-    buffer_set(out_buf, 3, to_byte(65))
-    buffer_set(out_buf, 4, to_byte(82))
-    buffer_set(out_buf, 5, to_byte(84))
-    buffer_set(out_buf, 6, to_byte(51))
-    buffer_set(out_buf, 7, to_byte(0))
-
-    wr_u32_le(out_buf, 8, 3)
-    wr_u32_le(out_buf, 12, 320)
-    store_int(out_buf, 16, m_seq)
-    store_int(out_buf, 24, art_len)
-    store_int(out_buf, 32, m_max_i)
-    store_int(out_buf, 40, m_tms)
-    wr_u32_le(out_buf, 48, fmt_ver)
-    wr_u32_le(out_buf, 52, 3)
-
-    # Copy raw `.lybc` binary payload directly into [320 .. 320 + art_len] (word-copy fast path)
-    var cp: Int = 0
-    while cp + 8 <= art_len do
-        store_int(out_buf, 320 + cp, load_int(art_buf, cp))
-        cp = cp + 8
-    end
-    while cp < art_len do
-        buffer_set(out_buf, 320 + cp, buffer_get(art_buf, cp))
-        cp = cp + 1
-    end
-
-    # Inline Jin Buffer header at [304..320] for zero-copy `raw_buffer_view(base + 304)`
-    store_int(out_buf, 304, art_len)
-    store_int(out_buf, 312, art_len)
-
-    # Hardware SHA-NI over raw payload -> directly into header[56..88]
-    sha.sha256_jit_buf_into(out_buf, 320, art_len, out_buf, 56)
-
-    # Derive Ed25519 pubkey directly into header[88..120]
-    if not ed.ed25519_pubkey_from_seed(seed32, seed_off, out_buf, 88) then
-        return -2
-    end
-
-    # Fixed UTF-8 NUL-padded metadata fields
-    copy_cstr_padded(out_buf, 120, 48, m_id)
-    copy_cstr_padded(out_buf, 168, 24, m_ver)
-    copy_cstr_padded(out_buf, 192, 48, m_entry)
-
-    # Ed25519 sign contiguous [0..240] -> directly into header[240..304]!
-    var pub_chk: Buffer = buffer_new(32)
-    if not ed.ed25519_sign_buf(seed32, seed_off, out_buf, 0, 240, pub_chk, 0, out_buf, 240) then
-        return -3
-    end
-
-    # Self-verify immediately
-    if qicart_v3_verify_buf(out_buf, 320 + art_len, out_buf, 88, true, m_seq, 33554432) != 0 then
-        return -4
-    end
-    return 320 + art_len
-end
-
-# Zero-copy, zero-JSON, zero-hex verifier on raw `.qicart v3` Buffer!
-# Returns 0 on cryptographic pass (Ed25519 + SHA-NI + anti-rollback + header bounds), or 1..7 on reject.
-export func qicart_v3_verify_buf(
-    buf: Buffer, len: Int,
-    trusted_pub32: Buffer, trusted_pub_off: Int, check_trusted_pub: Bool,
-    min_version_seq: Int, max_artifact_bytes: Int
-) -> Int
-    if not qicart_is_v3_buf(buf, len) then
-        return 1
-    end
-    var fmt_v: Int = rd_u32_le(buf, 8)
-    var hdr_b: Int = rd_u32_le(buf, 12)
-    if fmt_v != 3 or hdr_b != 320 then
-        return 2
-    end
-    var ver_seq: Int = load_int(buf, 16)
-    var plen: Int = load_int(buf, 24)
-    if plen <= 0 or 320 + plen != len then
-        return 2
-    end
-    if max_artifact_bytes > 0 and plen > max_artifact_bytes then
-        return 7
-    end
-    if load_int(buf, 304) != plen or load_int(buf, 312) != plen then
-        return 2
-    end
-    if min_version_seq > 0 and ver_seq < min_version_seq then
-        return 3
-    end
-    # Optional trusted pubkey check (constant-time 32B XOR)
-    if check_trusted_pub then
-        var kdiff: Int = 0
-        var ki: Int = 0
-        while ki < 32 do
-            kdiff = bit_or(kdiff, bit_xor(to_int(buffer_get(buf, 88 + ki)), to_int(buffer_get(trusted_pub32, trusted_pub_off + ki))))
-            ki = ki + 1
-        end
-        if kdiff != 0 then
-            return 4
-        end
-    end
-    # 1. Hardware Ed25519 verify directly on contiguous buf[0..240] with pub=buf[88..120], sig=buf[240..304] (0 B copy!)
-    if not ed.ed25519_verify_buf_fast(buf, 88, buf, 0, 240, buf, 240) then
-        return 5
-    end
-    # 2. Hardware SHA-NI directly on raw `.lybc` payload buf[320 .. 320+plen] (0 B copy!)
-    var dig32: Buffer = buffer_new(32)
-    sha.sha256_jit_buf_into(buf, 320, plen, dig32, 0)
-    var sdiff: Int = 0
-    var si: Int = 0
-    while si < 32 do
-        sdiff = bit_or(sdiff, bit_xor(to_int(buffer_get(dig32, si)), to_int(buffer_get(buf, 56 + si))))
-        si = si + 1
-    end
-    if sdiff != 0 then
-        return 6
-    end
-    return 0
-end
-
-# Fail-closed policy-enforcing verifier for `.qicart v3` binary containers.
-# Supports comma-separated key rotation CSV, key_id revocation, fail-closed permission gating
-# (v3's 320B header carries no permissions manifest, so enforce_perms fails closed with rc=10),
-# anti-rollback, hardware Ed25519, and hardware SHA-NI.
 export func qicart_v3_verify_buf_policy(
     buf: Buffer, len: Int,
     trusted_keys_csv: Bytes,
@@ -447,7 +192,7 @@ export func qicart_v3_verify_buf_policy(
     max_artifact_bytes: Int,
     allow_self: Bool
 ) -> Int
-    if not qicart_is_v3_buf(buf, len) then
+    if not qc.qicart_is_v3_buf(buf, len) then
         return 1
     end
     var fmt_v: Int = rd_u32_le(buf, 8)
@@ -488,25 +233,10 @@ export func qicart_v3_verify_buf_policy(
             return 4
         end
     end
-    if not ed.ed25519_verify_buf_fast(buf, 88, buf, 0, 240, buf, 240) then
-        return 5
-    end
-    var dig32: Buffer = buffer_new(32)
-    sha.sha256_jit_buf_into(buf, 320, plen, dig32, 0)
-    var sdiff: Int = 0
-    var si: Int = 0
-    while si < 32 do
-        sdiff = bit_or(sdiff, bit_xor(to_int(buffer_get(dig32, si)), to_int(buffer_get(buf, 56 + si))))
-        si = si + 1
-    end
-    if sdiff != 0 then
-        return 6
-    end
-    return 0
+    # Delegate Ed25519 + SHA-NI + structural verification directly to Jin's canonical std/qi_qicart_fast.lyi
+    return qc.qicart_v3_verify_buf(buf, len, buf, 88, false, min_version_seq, max_artifact_bytes)
 end
 
-# Fail-closed convenience wrapper accepting comma-separated hex trusted public keys.
-# Empty trusted_pubkey_hex is REJECTED (rc=8). Use qicart_v3_verify_buf_policy(..., allow_self=true) only for diagnostic inspect.
 export func qicart_v3_verify_buf_hex(
     buf: Buffer, len: Int,
     trusted_pubkey_hex: Bytes,
@@ -515,46 +245,34 @@ export func qicart_v3_verify_buf_hex(
     return qicart_v3_verify_buf_policy(buf, len, trusted_pubkey_hex, "", min_version_seq, false, "", max_artifact_bytes, false)
 end
 
-# TRUE ZERO-COPY `.lybc` program loader from an already-verified `.qicart v3` Buffer!
-# Uses the inline Jin Buffer header at offset 304 (`raw_buffer_view(base + 304)`) -> 0 bytes copied!
-export func qicart_v3_load_program_zerocopy(buf: Buffer, len: Int) -> Buffer
-    if not qicart_is_v3_buf(buf, len) then
-        return buffer_new(16)
-    end
-    var plen: Int = load_int(buf, 24)
-    if plen <= 0 or 320 + plen != len then
-        return buffer_new(16)
-    end
-    var payload_view: Buffer = raw_buffer_view(c_buffer_address(buf) + 304)
-    return vm.lybc_load_bytes(payload_view, plen)
-end
-
-# Verify + zero-copy load in 1 call (auto-falls back to v2 JSON if not `QICART3\0`!)
 export func qicart_auto_verify_and_load(
     buf: Buffer, len: Int,
     trusted_pubkey_hex: Bytes,
     min_version_seq: Int, max_artifact_bytes: Int,
     out_rc_box: Buffer
 ) -> Buffer
-    if qicart_is_v3_buf(buf, len) then
+    if qc.qicart_is_v3_buf(buf, len) then
         var rc3: Int = qicart_v3_verify_buf_hex(buf, len, trusted_pubkey_hex, min_version_seq, max_artifact_bytes)
-        store_int(out_rc_box, 0, rc3)
+        if buffer_len(out_rc_box) >= 8 then
+            store_int(out_rc_box, 0, rc3)
+        end
         if rc3 != 0 then
             return buffer_new(16)
         end
-        return qicart_v3_load_program_zerocopy(buf, len)
+        return qc.qicart_v3_load_program_zerocopy(buf, len)
     end
     var pol: Buffer = qc.qicart_policy_new(trusted_pubkey_hex, "", min_version_seq, false, "", max_artifact_bytes, false)
     var vr: Buffer = qc.qicart_verify_buf(buf, len, pol)
     var rc2: Int = qc.qicart_rc(vr)
-    store_int(out_rc_box, 0, rc2)
+    if buffer_len(out_rc_box) >= 8 then
+        store_int(out_rc_box, 0, rc2)
+    end
     if rc2 != 0 then
         return buffer_new(16)
     end
     return qc.qicart_load_program(vr)
 end
 
-# Inspect a `.qicart v3` binary Buffer with full policy enforcement -> structured JSON metadata
 export func qicart_v3_inspect_json_policy(
     buf: Buffer, len: Int,
     trusted_keys_csv: Bytes,
@@ -573,54 +291,21 @@ export func qicart_v3_inspect_json_policy(
         var _e3: Int = bb.push_bytes(b, ",\"message\":\"invalid, untrusted, revoked, or tampered .qicart v3 binary container\"}")
         return bb.to_bytes(b)
     end
-    var id_s: Bytes = read_cstr_padded(buf, 120, 48)
-    var ver_s: Bytes = read_cstr_padded(buf, 168, 24)
-    var ent_s: Bytes = read_cstr_padded(buf, 192, 48)
-    var seq: Int = load_int(buf, 16)
-    var plen: Int = load_int(buf, 24)
-    var max_i: Int = load_int(buf, 32)
-    var tms: Int = load_int(buf, 40)
-    var fmt_v: Int = rd_u32_le(buf, 48)
-    var sha_hex: Bytes = hex_enc_v3(buf, 56, 32)
-    var pub_hex: Bytes = hex_enc_v3(buf, 88, 32)
-    var kid: Bytes = qc.qicart_compute_key_id(buf, 88)
-    var trusted_checked: Bool = has_non_ws_v3(trusted_keys_csv)
-
-    var _a0: Int = bb.push_bytes(b, "{\"ok\":true,\"format\":\"qi-cartridge-bin\",\"schema_version\":3,\"signature_valid\":true,\"trusted_key_checked\":")
-    if trusted_checked then
-        var _t1: Int = bb.push_bytes(b, "true,\"self_signed\":false")
-    else
-        var _t2: Int = bb.push_bytes(b, "false,\"self_signed\":true")
+    # Reuse Jin's canonical JSON formatter (pass empty trusted_key since policy above already verified!)
+    var base_json: Bytes = qc.qicart_v3_inspect_json(buf, len, "", min_version_seq)
+    var bn: Int = byte_count(base_json)
+    if bn < 2 or to_int(byte_at(base_json, bn - 1)) != 125 then
+        return base_json
     end
-    var _a0b: Int = bb.push_bytes(b, ",\"zero_copy\":true,\"header_bytes\":320,\"id\":")
-    var _a1: Int = bb.push_json_escaped(b, id_s)
-    var _a2: Int = bb.push_bytes(b, ",\"version\":")
-    var _a3: Int = bb.push_json_escaped(b, ver_s)
-    var _a4: Int = bb.push_bytes(b, ",\"version_seq\":")
-    var _a5: Int = bb.push_bytes(b, int_bytes(seq))
-    var _a6: Int = bb.push_bytes(b, ",\"entry_function\":")
-    var _a7: Int = bb.push_json_escaped(b, ent_s)
-    var _a8: Int = bb.push_bytes(b, ",\"max_instructions\":")
-    var _a9: Int = bb.push_bytes(b, int_bytes(max_i))
-    var _b0: Int = bb.push_bytes(b, ",\"timeout_ms\":")
-    var _b1: Int = bb.push_bytes(b, int_bytes(tms))
-    var _b2: Int = bb.push_bytes(b, ",\"artifact_format_version\":")
-    var _b3: Int = bb.push_bytes(b, int_bytes(fmt_v))
-    var _b4: Int = bb.push_bytes(b, ",\"artifact_bytes_len\":")
-    var _b5: Int = bb.push_bytes(b, int_bytes(plen))
-    var _b6: Int = bb.push_bytes(b, ",\"cartridge_bytes_len\":")
-    var _b7: Int = bb.push_bytes(b, int_bytes(len))
-    var _b8: Int = bb.push_bytes(b, ",\"artifact_sha256\":")
-    var _b9: Int = bb.push_json_escaped(b, sha_hex)
-    var _c0: Int = bb.push_bytes(b, ",\"key_id\":")
-    var _c1: Int = bb.push_json_escaped(b, kid)
-    var _c2: Int = bb.push_bytes(b, ",\"public_key_hex\":")
-    var _c3: Int = bb.push_json_escaped(b, pub_hex)
-    var _c4: Int = bb.push_bytes(b, "}")
+    var _p1: Int = bb.push_bytes(b, slice(base_json, 0, bn - 1))
+    if has_non_ws_v3(trusted_keys_csv) then
+        var _p2: Int = bb.push_bytes(b, ",\"trusted_key_checked\":true,\"self_signed\":false}")
+    else
+        var _p3: Int = bb.push_bytes(b, ",\"trusted_key_checked\":false,\"self_signed\":true}")
+    end
     return bb.to_bytes(b)
 end
 
-# Fail-closed inspect wrapper (requires non-empty trusted_pubkey_hex).
 export func qicart_v3_inspect_json(buf: Buffer, len: Int, trusted_pubkey_hex: Bytes, min_version_seq: Int) -> Bytes
     return qicart_v3_inspect_json_policy(buf, len, trusted_pubkey_hex, "", min_version_seq, false, "", false)
 end

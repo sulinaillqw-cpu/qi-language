@@ -164,6 +164,13 @@ func ensure_state() -> Int
     store_int(st, 248, 0)
     var tidx_saved: Int = -1
     var fn_tls_get: Int = 0
+    var fn_tls_set: Int = 0
+    var fn_get_last_err: Int = 0
+    var fn_gettid: Int = 0
+    var fn_syscall: Int = 0
+    var fn_kill: Int = 0
+    var fn_errno_loc: Int = 0
+    var linux_tls_ready: Int = 0
     if llib != 0 and host_target() == 1 then
         var tidx: Int = k32_tls_alloc(llib)
         if tidx >= 0 and tidx < 4294967295 then
@@ -171,9 +178,52 @@ func ensure_state() -> Int
             tidx_saved = tidx
             fn_tls_get = c_symbol(llib, "TlsGetValue")
         end
+        fn_get_last_err = c_symbol(llib, "GetLastError")
+    else
+        if host_target() != 1 then
+            var plib: Int = llib
+            var fn_kc: Int = 0
+            if plib != 0 then
+                fn_kc = c_symbol(plib, "pthread_key_create")
+            end
+            if fn_kc == 0 then
+                var lp: Int = c_open("libpthread.so.0")
+                if lp != 0 then
+                    plib = lp
+                    fn_kc = c_symbol(plib, "pthread_key_create")
+                end
+            end
+            if fn_kc != 0 then
+                var key_box: Buffer = buffer_new(8)
+                store_int(key_box, 0, 0)
+                var ka: Buffer = buffer_new(16)
+                store_int(ka, 0, c_buffer_address(key_box))
+                store_int(ka, 8, 0)
+                var krc: Int = c_call(fn_kc, "qqq", ka)
+                if krc == 0 then
+                    var lkey: Int = bit_and(load_int(key_box, 0), 4294967295)
+                    store_int(st, 248, lkey + 1)
+                    tidx_saved = lkey
+                    fn_tls_get = c_symbol(plib, "pthread_getspecific")
+                    fn_tls_set = c_symbol(plib, "pthread_setspecific")
+                    if fn_tls_get != 0 and fn_tls_set != 0 then
+                        linux_tls_ready = 1
+                    end
+                end
+            end
+            if llib != 0 then
+                fn_gettid = c_symbol(llib, "gettid")
+                fn_syscall = c_symbol(llib, "syscall")
+                fn_kill = c_symbol(llib, "kill")
+                fn_errno_loc = c_symbol(llib, "__errno_location")
+            end
+        end
     end
     # Allocate 256-slot cache-line-aligned per-thread TLS table (256 x 64B = 16 KiB)
-    # + trailing 128B metadata ([16384]=fn_tls_get, [16392..16415]=immutable [8, 8, tidx] c_call args)!
+    # + trailing 128B metadata:
+    #   [16384]=fn_tls_get  [16392..16415]=immutable [8, 8, tidx_or_key] c_call args
+    #   [16416]=fn_get_last_err (Win)  [16424]=fn_tls_set (Linux)
+    #   [16432]=fn_gettid   [16440]=fn_syscall   [16448]=fn_kill   [16456]=fn_errno_loc   [16464]=linux_tls_ready
     var raw_tlst: Int = fm.os_alloc_pages(256 * 64 + 256)
     if raw_tlst != 0 then
         var thdr: Buffer = buffer_new(16)
@@ -185,6 +235,13 @@ func ensure_state() -> Int
         store_int(tv, 16392, 8)
         store_int(tv, 16400, 8)
         store_int(tv, 16408, tidx_saved)
+        store_int(tv, 16416, fn_get_last_err)
+        store_int(tv, 16424, fn_tls_set)
+        store_int(tv, 16432, fn_gettid)
+        store_int(tv, 16440, fn_syscall)
+        store_int(tv, 16448, fn_kill)
+        store_int(tv, 16456, fn_errno_loc)
+        store_int(tv, 16464, linux_tls_ready)
         store_int(st, 192, raw_tlst)
     end
     var stub_rx: Int = jit.jit_alloc_store_stubs()
@@ -248,15 +305,24 @@ func get_tls_slot(sa: Int, st: Buffer) -> Int
             i = i + 1
         end
         # Pass 2: if all 256 slots were ever used, reclaim any exited OS thread's slot (0 handle leak!)
+        # Only reclaim when WaitForSingleObject == WAIT_OBJECT_0 (0) or OpenThread failed with ERROR_INVALID_PARAMETER (87).
+        # Never steal a live thread's slot on ERROR_ACCESS_DENIED (5) or unknown errors!
         if chosen < 0 then
+            var fn_gle: Int = load_int(tbl, 16416)
+            var z_args: Buffer = buffer_new(8)
             i = 0
             while i < 256 do
                 var old_tid: Int = load_int(tbl, i * 64)
                 if old_tid != 0 and old_tid != cur_tid then
                     var h_th: Int = k32_open_thread(k32, 1048576, 0, old_tid)
                     if h_th == 0 then
-                        chosen = i
-                        break
+                        if fn_gle != 0 then
+                            var err_ot: Int = bit_and(c_call(fn_gle, "q", z_args), 4294967295)
+                            if err_ot == 87 then
+                                chosen = i
+                                break
+                            end
+                        end
                     else
                         var wr_t: Int = k32_wait_single(k32, h_th, 0)
                         var _cl_t: Int = k32_close_h(k32, h_th)
@@ -276,45 +342,81 @@ func get_tls_slot(sa: Int, st: Buffer) -> Int
         state_unlock(sa)
         return chosen
     end
-    # Non-Windows fallback (Linux): hash thread-local arena tag across 256 slots
-    var probe: Buffer = buffer_new(8)
-    var tag: Int = bit_shr(c_buffer_address(probe), 24)
-    if tag == 0 then
-        tag = 1
-    end
+    # Non-Windows (Linux): exact OS TLS via pthread_key_create/getspecific/setspecific + real kernel TID (no address hashing!)
     var tbl2: Buffer = raw_buffer_view(tbl_p)
-    var h: Int = bit_and(bit_shr(tag * 2654435761, 24), 255)
-    var i2: Int = 0
-    while i2 < 256 do
-        var idx: Int = bit_and(h + i2, 255)
-        var t_cur: Int = load_int(tbl2, idx * 64)
-        if t_cur == tag then
-            return idx
+    var linux_ok: Int = load_int(tbl2, 16464)
+    var fn_ltg: Int = load_int(tbl2, 16384)
+    var fn_lts: Int = load_int(tbl2, 16424)
+    if host_target() != 1 and linux_ok == 1 and tls_p1 > 0 and fn_ltg != 0 and fn_lts != 0 then
+        var lslot_p1: Int = c_call(fn_ltg, "qq", raw_buffer_view(tbl_p + 16 + 16392))
+        if lslot_p1 > 0 and lslot_p1 <= 256 then
+            return lslot_p1 - 1
         end
-        if t_cur == 0 then
-            break
+        var z_l: Buffer = buffer_new(8)
+        var fn_gtid: Int = load_int(tbl2, 16432)
+        var fn_sys: Int = load_int(tbl2, 16440)
+        var fn_kl: Int = load_int(tbl2, 16448)
+        var fn_err: Int = load_int(tbl2, 16456)
+        var ltid: Int = 0
+        if fn_gtid != 0 then
+            ltid = bit_and(c_call(fn_gtid, "q", z_l), 4294967295)
+        else
+            if fn_sys != 0 then
+                var sa_gt: Buffer = buffer_new(8)
+                store_int(sa_gt, 0, 186)
+                ltid = bit_and(c_call(fn_sys, "qq", sa_gt), 4294967295)
+            end
         end
-        i2 = i2 + 1
+        state_lock(sa)
+        var chosen2: Int = -1
+        var i2: Int = 0
+        while i2 < 256 do
+            if load_int(tbl2, i2 * 64) == 0 then
+                chosen2 = i2
+                break
+            end
+            i2 = i2 + 1
+        end
+        # Dead-thread reclaim: ONLY when kill(old_tid, 0) fails with errno == ESRCH (3); never reclaim on EPERM (1)!
+        if chosen2 < 0 and ltid > 0 and fn_kl != 0 and fn_err != 0 then
+            var ka_l: Buffer = buffer_new(16)
+            i2 = 0
+            while i2 < 256 do
+                var otid2: Int = load_int(tbl2, i2 * 64)
+                if otid2 > 0 and otid2 != ltid then
+                    store_int(ka_l, 0, otid2)
+                    store_int(ka_l, 8, 0)
+                    var krc2: Int = c_call(fn_kl, "qqq", ka_l)
+                    if krc2 == -1 or bit_and(krc2, 4294967295) == 4294967295 then
+                        var ep: Int = c_call(fn_err, "q", z_l)
+                        if ep != 0 then
+                            var eno: Int = bit_or(bit_or(raw_load_u8(ep), bit_shl(raw_load_u8(ep + 1), 8)), bit_or(bit_shl(raw_load_u8(ep + 2), 16), bit_shl(raw_load_u8(ep + 3), 24)))
+                            if eno == 3 then
+                                chosen2 = i2
+                                break
+                            end
+                        end
+                    end
+                end
+                i2 = i2 + 1
+            end
+        end
+        if chosen2 >= 0 then
+            if ltid > 0 then
+                store_int(tbl2, chosen2 * 64, ltid)
+            else
+                store_int(tbl2, chosen2 * 64, -1)
+            end
+            var sa_set: Buffer = buffer_new(16)
+            store_int(sa_set, 0, tls_p1 - 1)
+            store_int(sa_set, 8, chosen2 + 1)
+            var _ls: Int = c_call(fn_lts, "qqq", sa_set)
+        end
+        state_unlock(sa)
+        return chosen2
     end
-    state_lock(sa)
-    i2 = 0
-    var chosen2: Int = -1
-    while i2 < 256 do
-        var idx2: Int = bit_and(h + i2, 255)
-        var t2: Int = load_int(tbl2, idx2 * 64)
-        if t2 == tag then
-            chosen2 = idx2
-            break
-        end
-        if t2 == 0 then
-            store_int(tbl2, idx2 * 64, tag)
-            chosen2 = idx2
-            break
-        end
-        i2 = i2 + 1
-    end
-    state_unlock(sa)
-    return chosen2
+    # Safe non-colliding fallback if OS TLS is unavailable (caller allocates unpooled buffer)
+    return -1
 end
 
 func get_jit_tls_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
