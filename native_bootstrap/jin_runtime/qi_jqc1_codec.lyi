@@ -85,7 +85,7 @@ export func jqc1_pack_record(
     prompt_buf: Buffer, p_off: Int, p_len: Int,
     body_buf: Buffer, b_off: Int, b_len: Int
 ) -> Int
-    if modality < 0 or modality > 10 or domain_id < 0 or domain_id > 10 or quality_bp < 0 or quality_bp > 10000 then
+    if modality < 0 or modality > 10 or domain_id < 0 or domain_id > 10 or quality_bp < 0 or quality_bp > 10000 or flags_in < 0 or bit_and(flags_in, 65472) != 0 or doc_hash64 < 0 then
         return -2
     end
     if p_len < 0 or b_len < 0 then
@@ -151,11 +151,12 @@ export func jqc1_verify_record(buf: Buffer, off: Int, avail_len: Int) -> Int
     end
     var modality: Int = jqc1_get_u16_le(buf, off + 6)
     var quality_bp: Int = jqc1_get_u16_le(buf, off + 8)
+    var flags: Int = jqc1_get_u16_le(buf, off + 10)
     var plen: Int = jqc1_get_u32_le(buf, off + 32)
     var blen: Int = jqc1_get_u32_le(buf, off + 36)
     var domain_id: Int = jqc1_get_u16_le(buf, off + 48)
     var resv_u32: Int = jqc1_get_u32_le(buf, off + 52)
-    if modality > 10 or domain_id > 10 or quality_bp > 10000 or resv_u32 != 0 then
+    if modality > 10 or domain_id > 10 or quality_bp > 10000 or bit_and(flags, 65472) != 0 or to_int(buffer_get(buf, off + 23)) >= 128 or resv_u32 != 0 then
         return -2
     end
     var total: Int = 64 + plen + blen

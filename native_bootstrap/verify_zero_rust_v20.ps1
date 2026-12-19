@@ -454,8 +454,8 @@ try {
     Remove-Item -Recurse -Force $TmpV60 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [16/16] Frozen JQC1 v1 Contract Gate (corpus_contract 16/16 + 前四项和=100 + JQC1 Castagnoli CRC-32C rc=-3) ==="
-Assert-QiReplay 'libraries\qi_ext\corpus_contract\src\lib.qi' 'libraries\qi_ext\corpus_contract\golden_corpus_contract.jsonl' 16 1
+Write-Host "=== [16/16] Frozen JQC1 v1 Contract Gate (corpus_contract 20/20 + Native C99 POD + flags/hash guards + JQC1 CRC-32C rc=-3) ==="
+Assert-QiReplay 'libraries\qi_ext\corpus_contract\src\lib.qi' 'libraries\qi_ext\corpus_contract\golden_corpus_contract.jsonl' 20 1
 $poCc = (& $QiNative pcc-bench (Join-Path $Root "libraries\qi_ext\corpus_contract\src\lib.qi") --fn "裁决机制权重八项" --items 8192 2>&1 | Out-String)
 $pSumCc = (($poCc -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
 Write-Host "  [裁决机制权重八项] $pSumCc"
@@ -508,7 +508,23 @@ try {
     $blOut = (& $QiNative jqc1 verify $badLenP 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 3 -or ($blOut -notmatch "rc=-3")) { throw "jqc1 header len tamper MUST return rc=-3 (exit 3), got exit=$LASTEXITCODE out=$blOut" }
 
-    Write-Host "  [JQC1_V1_CONTRACT_GATE_OK] corpus_contract=16/16 first4_sum100=QI4803 jqc1_stream=2/2 hdr_crc_rc=-3 payload_crc_rc=-3 len_crc_rc=-3"
+    # Native C99 CorpusAdmissionOut manifest check (zero packed magic ints!)
+    $ccQi = Join-Path $Root "libraries\qi_ext\corpus_contract\src\lib.qi"
+    $ccLy = Join-Path $TmpJqc "cc.lybc"
+    & $QiNative build --no-cache $ccQi -o $ccLy | Out-Null
+    $ccMan = (& $QiNative bindgen $ccQi --lang manifest-json --artifact $ccLy --policy-version "jqc1-v1" | ConvertFrom-Json)
+    $caSt = $ccMan.structs | Where-Object { $_.name -eq "CorpusAdmissionOut" }
+    $caMod = $caSt.fields | Where-Object { $_.name -eq "modality" }
+    $caVb = $caSt.fields | Where-Object { $_.name -eq "val_bucket_bp" }
+    if (-not $caSt -or $caSt.bytes -ne 32 -or $caMod.type -ne "u16" -or $caMod.offset -ne 8 -or $caVb.type -ne "u32" -or $caVb.offset -ne 24) {
+        throw "corpus_contract native C99 CorpusAdmissionOut manifest mismatch: $($caSt | ConvertTo-Json -Compress)"
+    }
+    # Reserved flag bit6 (64) MUST be rejected by jqc1 pack (non-zero exit)!
+    $rBadFl = Join-Path $TmpJqc "bad_fl.jqcr"
+    & $QiNative jqc1 pack --prompt "x" --body "y" --modality 2 --domain 1 --quality 9000 --flags 64 --src "qi" --ts 1766170000 -o $rBadFl 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw "jqc1 pack MUST reject reserved flags bit6 (64)!" }
+
+    Write-Host "  [JQC1_V1_CONTRACT_GATE_OK] corpus_contract=20/20 native_c99_pod=PASS flags_bit6_15_reject=PASS neg_hash_reject=PASS first4_sum100=QI4803 jqc1_stream=2/2 hdr_crc_rc=-3 payload_crc_rc=-3 len_crc_rc=-3"
 } finally {
     Remove-Item -Recurse -Force $TmpJqc -ErrorAction SilentlyContinue
 }

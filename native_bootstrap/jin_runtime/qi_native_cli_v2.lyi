@@ -7164,7 +7164,7 @@ func cmd_jqc1_dispatch(ac: Int) -> Int
             var blen_r: Int = jqc1.jqc1_get_u32_le(chunk_b, pos + 36)
             var dom_r: Int = jqc1.jqc1_get_u16_le(chunk_b, pos + 48)
             var resv_r: Int = jqc1.jqc1_get_u32_le(chunk_b, pos + 52)
-            if mod_r > 10 or dom_r > 10 or q_r > 10000 or resv_r != 0 then
+            if mod_r > 10 or dom_r > 10 or q_r > 10000 or bit_and(fl_r, 65472) != 0 or to_int(buffer_get(chunk_b, pos + 23)) >= 128 or resv_r != 0 then
                 var _cm: Int = fm.mmap_close(mm)
                 err_ln("ERR: jqc1 invalid record rc=-2")
                 return 2
