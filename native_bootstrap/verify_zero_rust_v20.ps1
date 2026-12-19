@@ -567,7 +567,20 @@ try {
     [System.IO.File]::WriteAllText($fwBad33, "@布局(c, 大小 = 36)`n公开 结构体 Bad { a: i32, b: u16, c: u16, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32 }`n", [System.Text.UTF8Encoding]::new($false))
     $b33 = (& $QiNative check $fwBad33 2>&1 | Out-String)
     if ($LASTEXITCODE -eq 0 -or ($b33 -notmatch "QI4602")) { throw "v3.3 QI4602 fixed-width size check failed: $b33" }
-    Write-Host "  [V33_PHASE1_GATE_OK] dotted_exact_arms=$($tblCs.exact_arms) manifest_policy_ver=PASS fw_pod_i8_u8_i16_u16_i32_u32=PASS fw_spread=PASS qi4602=REJECT"
+
+    # Jin V52+ `unsafe do` guard & ac_simd_* wrappers + bindgen --help / .lybc reject
+    $bhOut = (& $QiNative bindgen --help 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($bhOut -notmatch "Usage: qi-native bindgen")) { throw "bindgen --help failed: $bhOut" }
+    $blOut = (& $QiNative bindgen $agLy33 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or ($blOut -notmatch "not \.lybc")) { throw "bindgen .lybc reject failed: $blOut" }
+    $v52Br = Join-Path $TmpV33 "v52_bridge.lyi"
+    & $QiNative bindgen $agQi33 --lang jin-bridge -o $v52Br
+    if ($LASTEXITCODE -ne 0) { throw "v52 jin-bridge emit failed" }
+    $v52Txt = [System.IO.File]::ReadAllText($v52Br, [System.Text.UTF8Encoding]::new($false))
+    if (($v52Txt -notmatch "unsafe do\s+return vm\.lybc_load_bytes\(raw_buffer_view") -or ($v52Txt -notmatch "bridge_ac_simd_compile")) {
+        throw "v52 bridge missing unsafe do wrapper or ac_simd wrappers!"
+    }
+    Write-Host "  [V33_PHASE1_GATE_OK] dotted_exact_arms=$($tblCs.exact_arms) manifest_policy_ver=PASS fw_pod_i8_u8_i16_u16_i32_u32=PASS fw_spread=PASS qi4602=REJECT v52_unsafe_bridge=PASS bindgen_help=PASS"
 } finally {
     Remove-Item -Recurse -Force $TmpV33 -ErrorAction SilentlyContinue
 }

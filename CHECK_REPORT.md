@@ -1,6 +1,6 @@
 # 奇语言 Qi 3.2.1-native 修复与实测
 
-> **版本说明（历史快照）**：本文件保留 `3.2.1-native`（2026-12-17）原始实测记录（当时 `qic_v2.lybc` 为 `961,512 B`、`C3D7EBEBF897AA59...`）。截至当前 **Qi v3.3 Phase 1**（`3.2.3-native` 引擎 + 锁定 Jin `0.55.2-self-dev / v51.2`，含点号路径 `policy-report`、`qi.manifest/1` `policy_version`、`qi_runtime_load_qicart_v3_policy` 吊销 C ABI、`qi_lybc_aot_to_jin` opcode 诊断、原生 `i8`/`u8`/`i16`/`u16`/`i32`/`u32` `@布局(c)` 定宽字段自动位域降级、`17/17` 门禁与 `corpus_contract` 主契约归拢），`qic_v2.lybc` 为 **`1,099,741 B`**（`C2 == C3` SHA-256 `987C2308A67F0A043F3C78539E8D29D42922109F138F4DC23F5BF1BA3BCA3220`），锁定工具链摘要见 [toolchain.lock.json](native_bootstrap/toolchain.lock.json)。
+> **版本说明（历史快照）**：本文件保留 `3.2.1-native`（2026-12-17）原始实测记录（当时 `qic_v2.lybc` 为 `961,512 B`、`C3D7EBEBF897AA59...`）。截至当前 **Qi v3.3 Phase 1+**（`3.2.3-native` 引擎 + 锁定 Jin `0.55.2-self-dev / v51.2`，实测兼容 Jin V52.2 `0.56.2-self-dev` 零 `--allow-legacy-unsafe`；含 `bindgen` `unsafe do` + `bridge_ac_simd_*` + `--help`/`.lybc` 守卫、点号路径 `policy-report`、`qi.manifest/1` `policy_version`、`qi_runtime_load_qicart_v3_policy` 吊销 C ABI、原生 `i8`/`u8`/`i16`/`u16`/`i32`/`u32` `@布局(c)` 定宽字段与 `17/17` 门禁），`qic_v2.lybc` 为 **`1,100,655 B`**（`C2 == C3` SHA-256 `519B4A9BB652D9C851954419871700CB471BB129D063F7A7BB0D7E162333648E`），锁定工具链摘要见 [toolchain.lock.json](native_bootstrap/toolchain.lock.json)。
 
 2026-12-17 · 基于本地 3.2.0-native（49eca91）· Windows x64 · AMD Ryzen 9 9955HX
 

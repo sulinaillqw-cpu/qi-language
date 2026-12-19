@@ -8006,7 +8006,12 @@ func main() -> Int
         end
         return 0
     end
-    if str_eq(cmd, "bindgen") and ac >= 2 then
+    if str_eq(cmd, "bindgen") then
+        if ac < 2 or str_eq(get_arg(1), "--help") or str_eq(get_arg(1), "-h") then
+            out_ln("Usage: qi-native bindgen <source.qi> [--lang jin-bridge|manifest-json|c|rust|all] [-o|--out-dir <path>] [--stdlib-prefix <pfx>] [--artifact <file.lybc>] [--policy-version <ver>]")
+            if ac < 2 then return 2 end
+            return 0
+        end
         var fpath_g: Bytes = ""
         var pfx_g: Bytes = "std/"
         var lang_g: Bytes = "jin-bridge"
@@ -8016,6 +8021,10 @@ func main() -> Int
         var gi: Int = 1
         while gi < ac do
             var a: Bytes = get_arg(gi)
+            if str_eq(a, "--help") or str_eq(a, "-h") then
+                out_ln("Usage: qi-native bindgen <source.qi> [--lang jin-bridge|manifest-json|c|rust|all] [-o|--out-dir <path>] [--stdlib-prefix <pfx>] [--artifact <file.lybc>] [--policy-version <ver>]")
+                return 0
+            end
             if str_eq(a, "--stdlib-prefix") and gi + 1 < ac then
                 pfx_g = get_arg(gi + 1)
                 gi = gi + 2
@@ -8025,24 +8034,38 @@ func main() -> Int
                     gi = gi + 2
                 else
                     if str_eq(a, "--artifact") and gi + 1 < ac then
-                    art_g = get_arg(gi + 1)
-                    gi = gi + 2
-                else
-                    if str_eq(a, "--lang") and gi + 1 < ac then
-                        lang_g = get_arg(gi + 1)
+                        art_g = get_arg(gi + 1)
                         gi = gi + 2
                     else
-                        if (str_eq(a, "-o") or str_eq(a, "--out-dir")) and gi + 1 < ac then
-                            out_g = get_arg(gi + 1)
+                        if str_eq(a, "--lang") and gi + 1 < ac then
+                            lang_g = get_arg(gi + 1)
                             gi = gi + 2
                         else
-                            fpath_g = a
-                            gi = gi + 1
+                            if (str_eq(a, "-o") or str_eq(a, "--out-dir")) and gi + 1 < ac then
+                                out_g = get_arg(gi + 1)
+                                gi = gi + 2
+                            else
+                                if starts_with(a, "-") then
+                                    err_ln(concat2("ERR: unknown bindgen flag: ", a))
+                                    err_ln("Usage: qi-native bindgen <source.qi> [--lang jin-bridge|manifest-json|c|rust|all] [-o|--out-dir <path>] [--stdlib-prefix <pfx>] [--artifact <file.lybc>] [--policy-version <ver>]")
+                                    return 2
+                                end
+                                fpath_g = a
+                                gi = gi + 1
+                            end
                         end
                     end
                 end
             end
         end
+        if byte_count(fpath_g) == 0 then
+            err_ln("ERR: bindgen requires a <source.qi> file")
+            err_ln("Usage: qi-native bindgen <source.qi> [--lang jin-bridge|manifest-json|c|rust|all] [-o|--out-dir <path>] [--stdlib-prefix <pfx>] [--artifact <file.lybc>] [--policy-version <ver>]")
+            return 2
+        end
+        if ends_with(fpath_g, ".lybc") then
+            err_ln("ERR: bindgen expects a .qi source file, not .lybc (pass .lybc via --artifact <file.lybc>)")
+            return 2
         end
         if str_eq(lang_g, "c") or str_eq(lang_g, "rust") or str_eq(lang_g, "rust-bridge") then
             var raw_g: Bytes = read_file_bytes(fpath_g)
