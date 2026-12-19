@@ -1,0 +1,351 @@
+{
+  "dll": "17E59B8DB08141DBDB1EEAFDB7D3F0C4DEA893BD805D45C2C4B8AF6056920D78",
+  "cli": "9448F977C2609A6650F37AC783D541274BEC3586262D14F306E6CF64299F881B",
+  "clock_hz": 10000000,
+  "native": {
+    "single_ns": [
+      171.7252,
+      172.1838,
+      178.7646,
+      174.5462,
+      174.8096,
+      171.9626,
+      173.3046,
+      172.4068,
+      171.1694
+    ],
+    "batch1024_ns": [
+      1967.9931640625,
+      2002.783203125,
+      1949.3408203125,
+      1929.6142578125,
+      1942.8466796875,
+      1920.556640625,
+      1884.0087890625,
+      1982.1533203125,
+      2032.470703125
+    ],
+    "scan65536_ns": [
+      15969.921875,
+      15138.28125,
+      14785.546875,
+      15000.390625,
+      15420.703125,
+      14582.03125,
+      17146.09375,
+      14772.265625,
+      14714.84375
+    ],
+    "dual65536_ns": [
+      39379.296875,
+      40159.375,
+      39347.65625,
+      39880.078125,
+      43301.953125,
+      38289.0625,
+      39594.921875,
+      40394.53125,
+      42232.03125
+    ],
+    "intent_ns": [
+      32463.6,
+      33158.2,
+      31705.6,
+      32793.8,
+      32586.2,
+      31845.4,
+      32175.4,
+      32665.2,
+      31849.4
+    ]
+  },
+  "commands": [
+    {
+      "name": "artifact",
+      "samples": [
+        {
+          "wall_ms": 23.3911,
+          "output": "50"
+        },
+        {
+          "wall_ms": 18.468,
+          "output": "50"
+        },
+        {
+          "wall_ms": 14.3877,
+          "output": "50"
+        },
+        {
+          "wall_ms": 13.7347,
+          "output": "50"
+        },
+        {
+          "wall_ms": 16.0801,
+          "output": "50"
+        },
+        {
+          "wall_ms": 17.281,
+          "output": "50"
+        },
+        {
+          "wall_ms": 19.5631,
+          "output": "50"
+        },
+        {
+          "wall_ms": 14.8021,
+          "output": "50"
+        },
+        {
+          "wall_ms": 13.4509,
+          "output": "50"
+        }
+      ]
+    },
+    {
+      "name": "source",
+      "samples": [
+        {
+          "wall_ms": 12.137,
+          "output": "50"
+        },
+        {
+          "wall_ms": 13.1062,
+          "output": "50"
+        },
+        {
+          "wall_ms": 13.1928,
+          "output": "50"
+        },
+        {
+          "wall_ms": 16.2226,
+          "output": "50"
+        },
+        {
+          "wall_ms": 13.831,
+          "output": "50"
+        },
+        {
+          "wall_ms": 12.4067,
+          "output": "50"
+        },
+        {
+          "wall_ms": 12.172,
+          "output": "50"
+        },
+        {
+          "wall_ms": 12.1501,
+          "output": "50"
+        },
+        {
+          "wall_ms": 12.0807,
+          "output": "50"
+        }
+      ]
+    },
+    {
+      "name": "jit",
+      "samples": [
+        {
+          "wall_ms": 62.3992,
+          "output": "BENCH_OK mode=WX_JIT iters=2000000 total_ns=50798500 avg_ns=25 rps=39371241 last_val=50"
+        },
+        {
+          "wall_ms": 59.6608,
+          "output": "BENCH_OK mode=WX_JIT iters=2000000 total_ns=47490900 avg_ns=23 rps=42113331 last_val=50"
+        },
+        {
+          "wall_ms": 58.9644,
+          "output": "BENCH_OK mode=WX_JIT iters=2000000 total_ns=46811300 avg_ns=23 rps=42724726 last_val=50"
+        },
+        {
+          "wall_ms": 58.9118,
+          "output": "BENCH_OK mode=WX_JIT iters=2000000 total_ns=46487800 avg_ns=23 rps=43022040 last_val=50"
+        },
+        {
+          "wall_ms": 60.0387,
+          "output": "BENCH_OK mode=WX_JIT iters=2000000 total_ns=47792800 avg_ns=23 rps=41847307 last_val=50"
+        },
+        {
+          "wall_ms": 59.8682,
+          "output": "BENCH_OK mode=WX_JIT iters=2000000 total_ns=48350500 avg_ns=24 rps=41364618 last_val=50"
+        },
+        {
+          "wall_ms": 60.1965,
+          "output": "BENCH_OK mode=WX_JIT iters=2000000 total_ns=48119300 avg_ns=24 rps=41563364 last_val=50"
+        },
+        {
+          "wall_ms": 62.0814,
+          "output": "BENCH_OK mode=WX_JIT iters=2000000 total_ns=46862900 avg_ns=23 rps=42677683 last_val=50"
+        },
+        {
+          "wall_ms": 59.6829,
+          "output": "BENCH_OK mode=WX_JIT iters=2000000 total_ns=47297800 avg_ns=23 rps=42285264 last_val=50"
+        }
+      ]
+    },
+    {
+      "name": "vm",
+      "samples": [
+        {
+          "wall_ms": 24.7295,
+          "output": "BENCH_OK mode=PURE_VM iters=200000 total_ns=13486100 avg_ns=67 rps=14830084 mips=118 last_val=50"
+        },
+        {
+          "wall_ms": 26.4956,
+          "output": "BENCH_OK mode=PURE_VM iters=200000 total_ns=13218900 avg_ns=66 rps=15129851 mips=121 last_val=50"
+        },
+        {
+          "wall_ms": 25.6613,
+          "output": "BENCH_OK mode=PURE_VM iters=200000 total_ns=13743900 avg_ns=68 rps=14551910 mips=116 last_val=50"
+        },
+        {
+          "wall_ms": 24.5723,
+          "output": "BENCH_OK mode=PURE_VM iters=200000 total_ns=14005600 avg_ns=70 rps=14280002 mips=114 last_val=50"
+        },
+        {
+          "wall_ms": 23.894,
+          "output": "BENCH_OK mode=PURE_VM iters=200000 total_ns=12982100 avg_ns=64 rps=15405828 mips=123 last_val=50"
+        },
+        {
+          "wall_ms": 22.1852,
+          "output": "BENCH_OK mode=PURE_VM iters=200000 total_ns=13254300 avg_ns=66 rps=15089442 mips=120 last_val=50"
+        },
+        {
+          "wall_ms": 23.638,
+          "output": "BENCH_OK mode=PURE_VM iters=200000 total_ns=13509000 avg_ns=67 rps=14804944 mips=118 last_val=50"
+        },
+        {
+          "wall_ms": 22.3455,
+          "output": "BENCH_OK mode=PURE_VM iters=200000 total_ns=13078200 avg_ns=65 rps=15292624 mips=122 last_val=50"
+        },
+        {
+          "wall_ms": 24.0932,
+          "output": "BENCH_OK mode=PURE_VM iters=200000 total_ns=13295900 avg_ns=66 rps=15042231 mips=120 last_val=50"
+        }
+      ]
+    },
+    {
+      "name": "hanzi",
+      "samples": [
+        {
+          "wall_ms": 129.2921,
+          "output": "HANZI5_OK encoded=65536 enc16_ns=56 q1_hits=8192 q1_ps_per_char=190 q2_hits=8192 q2_ps_per_char=510 scans=200 q1_total_ns=2500900 q2_total_ns=6689000 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1"
+        },
+        {
+          "wall_ms": 127.155,
+          "output": "HANZI5_OK encoded=65536 enc16_ns=56 q1_hits=8192 q1_ps_per_char=192 q2_hits=8192 q2_ps_per_char=556 scans=200 q1_total_ns=2518000 q2_total_ns=7300600 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1"
+        },
+        {
+          "wall_ms": 143.6775,
+          "output": "HANZI5_OK encoded=65536 enc16_ns=56 q1_hits=8192 q1_ps_per_char=194 q2_hits=8192 q2_ps_per_char=502 scans=200 q1_total_ns=2552600 q2_total_ns=6590200 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1"
+        },
+        {
+          "wall_ms": 128.9016,
+          "output": "HANZI5_OK encoded=65536 enc16_ns=79 q1_hits=8192 q1_ps_per_char=191 q2_hits=8192 q2_ps_per_char=541 scans=200 q1_total_ns=2505200 q2_total_ns=7101000 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1"
+        },
+        {
+          "wall_ms": 130.2636,
+          "output": "HANZI5_OK encoded=65536 enc16_ns=58 q1_hits=8192 q1_ps_per_char=185 q2_hits=8192 q2_ps_per_char=518 scans=200 q1_total_ns=2435800 q2_total_ns=6790300 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1"
+        },
+        {
+          "wall_ms": 125.1801,
+          "output": "HANZI5_OK encoded=65536 enc16_ns=57 q1_hits=8192 q1_ps_per_char=193 q2_hits=8192 q2_ps_per_char=501 scans=200 q1_total_ns=2533100 q2_total_ns=6576500 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1"
+        },
+        {
+          "wall_ms": 125.6501,
+          "output": "HANZI5_OK encoded=65536 enc16_ns=57 q1_hits=8192 q1_ps_per_char=216 q2_hits=8192 q2_ps_per_char=488 scans=200 q1_total_ns=2833600 q2_total_ns=6408900 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1"
+        },
+        {
+          "wall_ms": 128.558,
+          "output": "HANZI5_OK encoded=65536 enc16_ns=53 q1_hits=8192 q1_ps_per_char=184 q2_hits=8192 q2_ps_per_char=499 scans=200 q1_total_ns=2422300 q2_total_ns=6546600 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1"
+        },
+        {
+          "wall_ms": 135.7622,
+          "output": "HANZI5_OK encoded=65536 enc16_ns=57 q1_hits=8192 q1_ps_per_char=193 q2_hits=8192 q2_ps_per_char=498 scans=200 q1_total_ns=2538700 q2_total_ns=6536100 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1"
+        }
+      ]
+    },
+    {
+      "name": "intent",
+      "samples": [
+        {
+          "wall_ms": 200.7688,
+          "output": "INTENT_BENCH_OK cases=6/6 db_chars=103575 db_words=127904 jit_batch_size=6 jit_batches=100000 wx_jit_ns=19 e2e_ns=27672"
+        },
+        {
+          "wall_ms": 200.6991,
+          "output": "INTENT_BENCH_OK cases=6/6 db_chars=103575 db_words=127904 jit_batch_size=6 jit_batches=100000 wx_jit_ns=18 e2e_ns=27803"
+        },
+        {
+          "wall_ms": 203.5635,
+          "output": "INTENT_BENCH_OK cases=6/6 db_chars=103575 db_words=127904 jit_batch_size=6 jit_batches=100000 wx_jit_ns=18 e2e_ns=28343"
+        },
+        {
+          "wall_ms": 203.1198,
+          "output": "INTENT_BENCH_OK cases=6/6 db_chars=103575 db_words=127904 jit_batch_size=6 jit_batches=100000 wx_jit_ns=19 e2e_ns=28009"
+        },
+        {
+          "wall_ms": 210.1554,
+          "output": "INTENT_BENCH_OK cases=6/6 db_chars=103575 db_words=127904 jit_batch_size=6 jit_batches=100000 wx_jit_ns=19 e2e_ns=28998"
+        },
+        {
+          "wall_ms": 205.521,
+          "output": "INTENT_BENCH_OK cases=6/6 db_chars=103575 db_words=127904 jit_batch_size=6 jit_batches=100000 wx_jit_ns=20 e2e_ns=28721"
+        },
+        {
+          "wall_ms": 204.704,
+          "output": "INTENT_BENCH_OK cases=6/6 db_chars=103575 db_words=127904 jit_batch_size=6 jit_batches=100000 wx_jit_ns=19 e2e_ns=28899"
+        },
+        {
+          "wall_ms": 201.8351,
+          "output": "INTENT_BENCH_OK cases=6/6 db_chars=103575 db_words=127904 jit_batch_size=6 jit_batches=100000 wx_jit_ns=19 e2e_ns=28384"
+        },
+        {
+          "wall_ms": 207.8596,
+          "output": "INTENT_BENCH_OK cases=6/6 db_chars=103575 db_words=127904 jit_batch_size=6 jit_batches=100000 wx_jit_ns=19 e2e_ns=29377"
+        }
+      ]
+    },
+    {
+      "name": "policy",
+      "samples": [
+        {
+          "wall_ms": 72.893,
+          "output": "DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=4 outputs=4 rules=16 preds=34 out0_bounds=[-9223372036854775808..9223372036854775807] avx512=1 code_bytes=1098 lift_us=95 jit_us=87   PCC_CERT bytes=1342 sign_us=460 verify_us=44 tamper_3of3=PASS parity_3way=73/73   SIMD_BATCH items_total=16384000 total_ns=24361100 ns_per_batch=12180   THROUGHPUT_1T avx512_simd=672M_RPS (1486 ps/op) vs scalar_wx_jit=48M_RPS (20471 ps/op) speedup=1377x/100"
+        },
+        {
+          "wall_ms": 72.6063,
+          "output": "DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=4 outputs=4 rules=16 preds=34 out0_bounds=[-9223372036854775808..9223372036854775807] avx512=1 code_bytes=1098 lift_us=128 jit_us=103   PCC_CERT bytes=1342 sign_us=440 verify_us=42 tamper_3of3=PASS parity_3way=73/73   SIMD_BATCH items_total=16384000 total_ns=24055600 ns_per_batch=12027   THROUGHPUT_1T avx512_simd=681M_RPS (1468 ps/op) vs scalar_wx_jit=48M_RPS (20715 ps/op) speedup=1411x/100"
+        },
+        {
+          "wall_ms": 72.562,
+          "output": "DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=4 outputs=4 rules=16 preds=34 out0_bounds=[-9223372036854775808..9223372036854775807] avx512=1 code_bytes=1098 lift_us=97 jit_us=82   PCC_CERT bytes=1342 sign_us=437 verify_us=43 tamper_3of3=PASS parity_3way=73/73   SIMD_BATCH items_total=16384000 total_ns=25045800 ns_per_batch=12522   THROUGHPUT_1T avx512_simd=654M_RPS (1528 ps/op) vs scalar_wx_jit=48M_RPS (20675 ps/op) speedup=1353x/100"
+        },
+        {
+          "wall_ms": 71.8425,
+          "output": "DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=4 outputs=4 rules=16 preds=34 out0_bounds=[-9223372036854775808..9223372036854775807] avx512=1 code_bytes=1098 lift_us=79 jit_us=71   PCC_CERT bytes=1342 sign_us=405 verify_us=40 tamper_3of3=PASS parity_3way=73/73   SIMD_BATCH items_total=16384000 total_ns=23397100 ns_per_batch=11698   THROUGHPUT_1T avx512_simd=700M_RPS (1428 ps/op) vs scalar_wx_jit=47M_RPS (20987 ps/op) speedup=1469x/100"
+        },
+        {
+          "wall_ms": 74.5721,
+          "output": "DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=4 outputs=4 rules=16 preds=34 out0_bounds=[-9223372036854775808..9223372036854775807] avx512=1 code_bytes=1098 lift_us=126 jit_us=103   PCC_CERT bytes=1342 sign_us=468 verify_us=44 tamper_3of3=PASS parity_3way=73/73   SIMD_BATCH items_total=16384000 total_ns=25230200 ns_per_batch=12615   THROUGHPUT_1T avx512_simd=649M_RPS (1539 ps/op) vs scalar_wx_jit=48M_RPS (20436 ps/op) speedup=1327x/100"
+        },
+        {
+          "wall_ms": 84.9097,
+          "output": "DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=4 outputs=4 rules=16 preds=34 out0_bounds=[-9223372036854775808..9223372036854775807] avx512=1 code_bytes=1098 lift_us=104 jit_us=82   PCC_CERT bytes=1342 sign_us=431 verify_us=43 tamper_3of3=PASS parity_3way=73/73   SIMD_BATCH items_total=16384000 total_ns=24461500 ns_per_batch=12230   THROUGHPUT_1T avx512_simd=669M_RPS (1493 ps/op) vs scalar_wx_jit=47M_RPS (21274 ps/op) speedup=1424x/100"
+        },
+        {
+          "wall_ms": 73.5725,
+          "output": "DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=4 outputs=4 rules=16 preds=34 out0_bounds=[-9223372036854775808..9223372036854775807] avx512=1 code_bytes=1098 lift_us=113 jit_us=91   PCC_CERT bytes=1342 sign_us=450 verify_us=43 tamper_3of3=PASS parity_3way=73/73   SIMD_BATCH items_total=16384000 total_ns=24596300 ns_per_batch=12298   THROUGHPUT_1T avx512_simd=666M_RPS (1501 ps/op) vs scalar_wx_jit=47M_RPS (20941 ps/op) speedup=1395x/100"
+        },
+        {
+          "wall_ms": 70.6108,
+          "output": "DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=4 outputs=4 rules=16 preds=34 out0_bounds=[-9223372036854775808..9223372036854775807] avx512=1 code_bytes=1098 lift_us=92 jit_us=82   PCC_CERT bytes=1342 sign_us=433 verify_us=42 tamper_3of3=PASS parity_3way=73/73   SIMD_BATCH items_total=16384000 total_ns=23523200 ns_per_batch=11761   THROUGHPUT_1T avx512_simd=696M_RPS (1435 ps/op) vs scalar_wx_jit=49M_RPS (20155 ps/op) speedup=1404x/100"
+        },
+        {
+          "wall_ms": 72.6374,
+          "output": "DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=4 outputs=4 rules=16 preds=34 out0_bounds=[-9223372036854775808..9223372036854775807] avx512=1 code_bytes=1098 lift_us=94 jit_us=86   PCC_CERT bytes=1342 sign_us=694 verify_us=79 tamper_3of3=PASS parity_3way=73/73   SIMD_BATCH items_total=16384000 total_ns=24218000 ns_per_batch=12109   THROUGHPUT_1T avx512_simd=676M_RPS (1478 ps/op) vs scalar_wx_jit=50M_RPS (19893 ps/op) speedup=1345x/100"
+        }
+      ]
+    }
+  ]
+}

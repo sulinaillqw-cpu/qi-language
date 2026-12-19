@@ -620,6 +620,15 @@ fun coerce_to_expected(st_in: Comp, actual_ty: Int, expected_ty: Int) -> Comp {
     return st_in
 }
 
+// Boxing and validation are separate: a contextual hint is not proof of compatibility.
+fun checked_value(st_in: Comp, expected: Int, context: String) -> Comp {
+    if !st_in.ok || expected < 0 || st_in.last_ty == -2 || expected == st_in.last_ty { return st_in }
+    let st = coerce_to_expected(st_in, st_in.last_ty, expected)
+    if st.last_ty == expected { return st }
+    let at = if st.pos > 0 { st.pos - 1 } else { 0 }
+    return fail_comp(set_pos(st, at), "QI4102: " + context + " type mismatch / 类型不匹配，期望 " + type_mangle_name(st, expected) + "，实际 " + type_mangle_name(st, st.last_ty))
+}
+
 fun check_arg_type(st_in: Comp, actual_ty: Int, exp_ty: Int, ctx_name: String, arg_idx: Int) -> Comp {
     if !st_in.ok || exp_ty < 0 || actual_ty < 0 || actual_ty == exp_ty {
         return st_in
@@ -1690,7 +1699,7 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         if lty >= 200 { st = set_hint_ty(st, st.list_elems[lty - 200]) }
         st = compile_expr(st)
         st = set_hint_ty(st, ph_la)
-        if lty >= 200 { st = coerce_to_expected(st, st.last_ty, st.list_elems[lty - 200]) }
+        if lty >= 200 { st = checked_value(st, st.list_elems[lty - 200], "列表元素") }
         st = expect_k(st, 21, ")")
         if lty < 200 { return fail_comp(st, "list_append expects List") }
         st = emit(st, 60, lty - 200, 0, "")
@@ -1773,7 +1782,7 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         if lty >= 200 { st = set_hint_ty(st, st.list_elems[lty - 200]) }
         st = compile_expr(st)
         st = set_hint_ty(st, ph_ls)
-        if lty >= 200 { st = coerce_to_expected(st, st.last_ty, st.list_elems[lty - 200]) }
+        if lty >= 200 { st = checked_value(st, st.list_elems[lty - 200], "列表元素") }
         st = expect_k(st, 21, ")")
         if lty < 200 { return fail_comp(st, "list_set expects List") }
         st = emit(st, 78, lty - 200, 0, "")
@@ -1803,18 +1812,21 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
     }
     if name == "assert" {
         st = compile_expr(st)
+        st = checked_value(st, 2, "断言")
         st = expect_k(st, 21, ")")
         st = emit(st, 8, 0, 0, "")
         return set_last_ty(st, 0)
     }
     if name == "print" {
         st = compile_expr(st)
+        if st.last_ty == 8 { st = emit(st, 75, 0, 0, "") }
         st = expect_k(st, 21, ")")
         st = emit(st, 4, 0, 0, "")
         return set_last_ty(st, 0)
     }
     if name == "println" {
         st = compile_expr(st)
+        if st.last_ty == 8 { st = emit(st, 75, 0, 0, "") }
         st = expect_k(st, 21, ")")
         st = emit(st, 5, 0, 0, "")
         return set_last_ty(st, 0)
@@ -3028,6 +3040,7 @@ fun compile_primary(st_in: Comp) -> Comp {
         st = set_hint_ty(st, -1)
         st = compile_expr(st)
         st = set_hint_ty(st, if_hint)
+        st = checked_value(st, 2, "条件")
         let j_else = list_length(st.ins)
         st = emit(st, 16, 0, 0, "")
         st = compile_value_block(st)
@@ -3043,11 +3056,12 @@ fun compile_primary(st_in: Comp) -> Comp {
             st = compile_value_block(st)
         }
         let target_if_ty = if if_hint >= 100 && if_hint < 200 { if_hint } else { t_then }
-        if target_if_ty >= 100 && target_if_ty < 200 { st = coerce_to_expected(st, st.last_ty, target_if_ty) }
+        st = checked_value(st, target_if_ty, "条件分支")
+        let result_ty = if t_then == -2 { st.last_ty } else { t_then }
         let l_end = cur_local_pc(st)
         st = patch_jump(st, j_else, l_else)
         st = patch_jump(st, j_end, l_end)
-        return set_last_ty(st, t_then)
+        return set_last_ty(st, result_ty)
     }
     if k == 18 {
         // Value-returning `match expr { ... }`!
@@ -3073,7 +3087,7 @@ fun compile_primary(st_in: Comp) -> Comp {
         let elem_hint = if arr_hint >= 200 { st.list_elems[arr_hint - 200] } else { -1 }
         st = set_hint_ty(st, elem_hint)
         st = compile_expr(st)
-        if elem_hint >= 0 { st = coerce_to_expected(st, st.last_ty, elem_hint) }
+        if elem_hint >= 0 { st = checked_value(st, elem_hint, "列表元素") }
         st = set_hint_ty(st, arr_hint)
         if !st.ok { return st }
         let ety = st.last_ty
@@ -3145,7 +3159,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                 let saved_lh = st.v2.hint_ty
                 st = set_hint_ty(st, ety)
                 st = compile_expr(st)
-                st = coerce_to_expected(st, st.last_ty, ety)
+                st = checked_value(st, ety, "列表元素")
                 st = set_hint_ty(st, saved_lh)
                 st = emit(st, 60, lid, 0, "")
             }
@@ -3366,7 +3380,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if exp_s >= 0 { st = set_hint_ty(st, exp_s) }
                     st = compile_expr(st)
                     st = set_hint_ty(st, ph_s)
-                    if exp_s >= 0 { st = coerce_to_expected(st, st.last_ty, exp_s) }
+                    if exp_s >= 0 { st = checked_value(st, exp_s, "方法参数") }
                     argc_s = argc_s + 1
                     if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                 }
@@ -3432,7 +3446,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if exp_vp >= 0 { st = set_hint_ty(st, exp_vp) }
                     st = compile_expr(st)
                     st = set_hint_ty(st, ph_v)
-                    if exp_vp >= 0 { st = coerce_to_expected(st, st.last_ty, exp_vp) }
+                    if exp_vp >= 0 { st = checked_value(st, exp_vp, "枚举参数") }
                     pi = pi + 1
                     if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                 }
@@ -3550,7 +3564,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if exp_ex >= 0 { st = set_hint_ty(st, exp_ex) }
                     st = compile_expr(st)
                     st = set_hint_ty(st, ph_ex)
-                    if exp_ex >= 0 { st = coerce_to_expected(st, st.last_ty, exp_ex) }
+                    if exp_ex >= 0 { st = checked_value(st, exp_ex, "函数参数") }
                     argc_ex = argc_ex + 1
                     if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                 }
@@ -3610,7 +3624,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                         st = set_hint_ty(st, exp_ft)
                         st = compile_expr(st)
                         st = set_hint_ty(st, prev_h)
-                        st = coerce_to_expected(st, st.last_ty, exp_ft)
+                        st = checked_value(st, exp_ft, fname)
                         fi = fi + 1
                         if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                     }
@@ -3624,6 +3638,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if peek_k(st) == 55 {
                         st = set_pos(st, st.pos + 1)
                         st = compile_expr(st)
+                        st = checked_value(st, 100 + sid, "结构体展开")
                         base_slot = list_length(st.cur_loc_names)
                         st = add_local(st, "", 100 + sid)
                         st = emit(st, 14, base_slot, 0, "")
@@ -3634,12 +3649,13 @@ fun compile_primary(st_in: Comp) -> Comp {
                         if fidx < 0 { return fail_comp(st, "unknown struct field " + fname) }
                         st = set_pos(st, st.pos + 1)
                         st = expect_k(st, 27, ":")
+                        if supplied_slots[fidx] >= 0 { return fail_comp(st, "duplicate field " + fname) }
                         let fty = st.fld_types[fstart + fidx]
                         let prev_h2 = st.v2.hint_ty
                         st = set_hint_ty(st, fty)
                         st = compile_expr(st)
                         st = set_hint_ty(st, prev_h2)
-                        st = coerce_to_expected(st, st.last_ty, fty)
+                        st = checked_value(st, fty, "字段")
                         let tslot = list_length(st.cur_loc_names)
                         st = add_local(st, "", fty)
                         st = emit(st, 14, tslot, 0, "")
@@ -3695,7 +3711,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                         if exp_bp >= 0 { st = set_hint_ty(st, exp_bp) }
                         st = compile_expr(st)
                         st = set_hint_ty(st, ph_b)
-                        if exp_bp >= 0 { st = coerce_to_expected(st, st.last_ty, exp_bp) }
+                        if exp_bp >= 0 { st = checked_value(st, exp_bp, "参数") }
                         st = expect_k(st, 21, ")")
                         st = emit(st, 53, teid, tvidx, "")
                         return set_last_ty(st, target_ety)
@@ -3720,7 +3736,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if exp_c >= 0 { st = set_hint_ty(st, exp_c) }
                     st = compile_expr(st)
                     st = set_hint_ty(st, ph_c)
-                    if exp_c >= 0 { st = coerce_to_expected(st, st.last_ty, exp_c) }
+                    if exp_c >= 0 { st = checked_value(st, exp_c, "参数") }
                     argc_c = argc_c + 1
                     if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                 }
@@ -4089,7 +4105,7 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         st = set_hint_ty(st, ety_m)
                         st = compile_expr(st)
                         st = set_hint_ty(st, ph_lp)
-                        st = coerce_to_expected(st, st.last_ty, ety_m)
+                        st = checked_value(st, ety_m, "列表元素")
                         st = expect_k(st, 21, ")")
                         st = emit_ty(st, 60, lid_m, 0, "", base_ty)
                     } else if mname == "set" {
@@ -4099,7 +4115,7 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         st = set_hint_ty(st, ety_m)
                         st = compile_expr(st)
                         st = set_hint_ty(st, ph_ls2)
-                        st = coerce_to_expected(st, st.last_ty, ety_m)
+                        st = checked_value(st, ety_m, "列表元素")
                         st = expect_k(st, 21, ")")
                         st = emit_ty(st, 78, lid_m, 0, "", base_ty)
                     } else if mname == "remove" {
@@ -4353,6 +4369,7 @@ fun compile_unary(st_in: Comp) -> Comp {
     if k == 38 {
         st = set_pos(st, st.pos + 1)
         st = compile_unary(st)
+        if st.last_ty != 8 { st = checked_value(st, 3, "取负") }
         if st.last_ty == 8 {
             st = emit(st, 63, 0, 0, "")
             return set_last_ty(st, 8)
@@ -4363,12 +4380,14 @@ fun compile_unary(st_in: Comp) -> Comp {
     if k == 49 {
         st = set_pos(st, st.pos + 1)
         st = compile_unary(st)
+        st = checked_value(st, 2, "逻辑非")
         return emit_bool_not(st)
     }
     if k == 53 {
         // Bitwise NOT `~x` -> `x ^ -1`
         st = set_pos(st, st.pos + 1)
         st = compile_unary(st)
+        st = checked_value(st, 3, "按位取反")
         st = emit(st, 20, -1, 0, "")
         st = emit(st, 85, 0, 0, "")
         return set_last_ty(st, 3)
@@ -4458,12 +4477,14 @@ fun compile_mul(st_in: Comp) -> Comp {
         let k = peek_k(st)
         let lty = st.last_ty
         st = set_pos(st, st.pos + 1)
+        if lty != 3 && (lty != 8 || k == 41) { return fail_comp(st, "QI4102: invalid numeric operand") }
         if k == 41 {
             // Checked integer modulo `a % b` -> `a - (a / b) * b` (traps on div0 & INT_MIN % -1!)
             let aslot = list_length(st.cur_loc_names)
             st = add_local(st, "", 3)
             st = emit(st, 14, aslot, 0, "")
             st = compile_unary(st)
+            st = checked_value(st, 3, "取余")
             let bslot = list_length(st.cur_loc_names)
             st = add_local(st, "", 3)
             st = emit(st, 14, bslot, 0, "")
@@ -4477,6 +4498,7 @@ fun compile_mul(st_in: Comp) -> Comp {
             st = set_last_ty(st, 3)
         } else {
             st = compile_unary(st)
+            st = checked_value(st, lty, "乘除")
             if lty == 8 {
                 if k == 39 { st = emit(st, 64, 0, 0, "") } else { st = emit(st, 65, 0, 0, "") }
                 st = set_last_ty(st, 8)
@@ -4496,6 +4518,8 @@ fun compile_add(st_in: Comp) -> Comp {
         let lty = st.last_ty
         st = set_pos(st, st.pos + 1)
         st = compile_mul(st)
+        if lty != 3 && lty != 8 && !(lty == 1 && k == 37) { return fail_comp(st, "QI4102: invalid arithmetic operand") }
+        st = checked_value(st, lty, "加减")
         if k == 37 {
             if lty == 1 {
                 st = emit(st, 18, 0, 0, "")
@@ -4523,9 +4547,11 @@ fun compile_add(st_in: Comp) -> Comp {
 fun compile_shift(st_in: Comp) -> Comp {
     let st = compile_add(st_in)
     while st.ok && (peek_k(st) == 45 || peek_k(st) == 46) {
+        st = checked_value(st, 3, "位运算")
         let k = peek_k(st)
         st = set_pos(st, st.pos + 1)
         st = compile_add(st)
+        st = checked_value(st, 3, "位运算")
         if k == 45 { st = emit(st, 86, 0, 0, "") } else { st = emit(st, 87, 0, 0, "") }
         st = set_last_ty(st, 3)
     }
@@ -4535,8 +4561,10 @@ fun compile_shift(st_in: Comp) -> Comp {
 fun compile_bitand(st_in: Comp) -> Comp {
     let st = compile_shift(st_in)
     while st.ok && peek_k(st) == 42 {
+        st = checked_value(st, 3, "位运算")
         st = set_pos(st, st.pos + 1)
         st = compile_shift(st)
+        st = checked_value(st, 3, "位运算")
         st = emit(st, 83, 0, 0, "")
         st = set_last_ty(st, 3)
     }
@@ -4546,8 +4574,10 @@ fun compile_bitand(st_in: Comp) -> Comp {
 fun compile_bitxor(st_in: Comp) -> Comp {
     let st = compile_bitand(st_in)
     while st.ok && peek_k(st) == 44 {
+        st = checked_value(st, 3, "位运算")
         st = set_pos(st, st.pos + 1)
         st = compile_bitand(st)
+        st = checked_value(st, 3, "位运算")
         st = emit(st, 85, 0, 0, "")
         st = set_last_ty(st, 3)
     }
@@ -4557,8 +4587,10 @@ fun compile_bitxor(st_in: Comp) -> Comp {
 fun compile_bit(st_in: Comp) -> Comp {
     let st = compile_bitxor(st_in)
     while st.ok && peek_k(st) == 43 {
+        st = checked_value(st, 3, "位运算")
         st = set_pos(st, st.pos + 1)
         st = compile_bitxor(st)
+        st = checked_value(st, 3, "位运算")
         st = emit(st, 84, 0, 0, "")
         st = set_last_ty(st, 3)
     }
@@ -4872,7 +4904,7 @@ fun compile_cmp(st_in: Comp) -> Comp {
         st = set_hint_ty(st, saved_hint)
         if !st.ok { return st }
         if k == 31 || k == 32 {
-            st = coerce_to_expected(st, st.last_ty, lty)
+            st = checked_value(st, lty, "比较")
             if lty == 3 {
                 if k == 31 { st = emit(st, 30, 0, 0, "") } else { st = emit(st, 31, 0, 0, "") }
             } else if lty == 8 {
@@ -4885,6 +4917,8 @@ fun compile_cmp(st_in: Comp) -> Comp {
             }
             return set_last_ty(st, 2)
         }
+        if lty != 3 && lty != 8 { return fail_comp(st, "QI4102: comparison requires numeric operands") }
+        st = checked_value(st, lty, "比较")
         if lty == 8 {
             if k == 33 { st = emit(st, 68, 0, 0, "") } else if k == 34 { st = emit(st, 69, 0, 0, "") } else if k == 35 { st = emit(st, 70, 0, 0, "") } else { st = emit(st, 71, 0, 0, "") }
         } else {
@@ -4898,6 +4932,7 @@ fun compile_cmp(st_in: Comp) -> Comp {
 fun compile_and(st_in: Comp) -> Comp {
     let st = compile_cmp(st_in)
     while st.ok && peek_k(st) == 47 {
+        st = checked_value(st, 2, "逻辑运算")
         st = set_pos(st, st.pos + 1)
         let j_false = list_length(st.ins)
         st = emit(st, 16, 0, 0, "")
@@ -4906,6 +4941,7 @@ fun compile_and(st_in: Comp) -> Comp {
         st = emit(st, 17, 0, 0, "")
         let l_false = cur_local_pc(st)
         st = emit(st, 2, 0, 0, "")
+        st = checked_value(st, 2, "逻辑运算")
         let l_end = cur_local_pc(st)
         st = patch_jump(st, j_false, l_false)
         st = patch_jump(st, j_end, l_end)
@@ -5047,6 +5083,7 @@ fun compile_expr(st_in: Comp) -> Comp {
         st = compile_and(st)
     }
     while st.ok && peek_k(st) == 48 {
+        st = checked_value(st, 2, "逻辑运算")
         st = set_pos(st, st.pos + 1)
         let j_eval_rhs = list_length(st.ins)
         st = emit(st, 16, 0, 0, "")
@@ -5060,6 +5097,7 @@ fun compile_expr(st_in: Comp) -> Comp {
         } else {
             st = compile_and(st)
         }
+        st = checked_value(st, 2, "逻辑运算")
         let l_end = cur_local_pc(st)
         st = patch_jump(st, j_eval_rhs, l_rhs)
         st = patch_jump(st, j_end, l_end)
@@ -5561,7 +5599,7 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
                     arm_term = 1
                 } else {
                     if arm_exp >= 100 && arm_exp < 200 { st = coerce_to_expected(st, st.last_ty, arm_exp) }
-                    if res_ty < 0 { res_ty = st.last_ty }
+                    if res_ty < 0 { res_ty = st.last_ty } else { st = checked_value(st, res_ty, "匹配分支") }
                 }
             } else if peek_k(st) == 10 {
                 st = compile_stmt(st)
@@ -5569,7 +5607,7 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
             } else {
                 st = compile_expr(st)
                 if arm_exp >= 100 && arm_exp < 200 { st = coerce_to_expected(st, st.last_ty, arm_exp) }
-                if res_ty < 0 { res_ty = st.last_ty }
+                if res_ty < 0 { res_ty = st.last_ty } else { st = checked_value(st, res_ty, "匹配分支") }
             }
         } else {
             if peek_k(st) == 22 {
@@ -5714,6 +5752,7 @@ fun pop_and_patch_loop(st_in: Comp, l_continue: Int, l_break: Int) -> Comp {
 fun compile_if_stmt(st_in: Comp) -> Comp {
     let st = set_pos(st_in, st_in.pos + 1)
     st = compile_expr(st)
+    st = checked_value(st, 2, "条件")
     let j_false = list_length(st.ins)
     st = emit(st, 16, 0, 0, "")
     st = compile_block(st)
@@ -5770,7 +5809,7 @@ fun compile_stmt(st_in: Comp) -> Comp {
         st = compile_expr(st)
         st = set_hint_ty(st, saved_h)
         if !st.ok { return st }
-        if ann_ty >= 0 { st = coerce_to_expected(st, st.last_ty, ann_ty) }
+        if ann_ty >= 0 { st = checked_value(st, ann_ty, "变量初始化") }
         let vty = if ann_ty >= 0 { ann_ty } else { st.last_ty }
         if vname == "_" {
             if vty != 0 { st = emit(st, 6, 0, 0, "") }
@@ -5793,6 +5832,7 @@ fun compile_stmt(st_in: Comp) -> Comp {
         st = set_pos(st, st.pos + 1)
         let l_head = cur_local_pc(st)
         st = compile_expr(st)
+        st = checked_value(st, 2, "条件")
         let j_exit = list_length(st.ins)
         st = emit(st, 16, 0, 0, "")
         st = push_loop(st)
@@ -5914,7 +5954,7 @@ fun compile_stmt(st_in: Comp) -> Comp {
         st = set_hint_ty(st, st.cur_ret)
         st = compile_expr(st)
         st = set_hint_ty(st, saved_rh)
-        st = coerce_to_expected(st, st.last_ty, st.cur_ret)
+        st = checked_value(st, st.cur_ret, "返回值")
         st = emit(st, 11, 0, 0, "")
         if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
         return set_last_ty(st, 1)
@@ -5930,6 +5970,8 @@ fun compile_stmt(st_in: Comp) -> Comp {
         if ck == 84 {
             // Checked `x %= rhs` -> `x = x - (x / rhs) * rhs`
             st = compile_expr(st)
+            if lty_c != 3 { return fail_comp(st, "QI4102: %= requires Int") }
+            st = checked_value(st, 3, "取余")
             let rslot_m = list_length(st.cur_loc_names)
             st = add_local(st, "", 3)
             st = emit(st, 14, rslot_m, 0, "")
@@ -5944,6 +5986,8 @@ fun compile_stmt(st_in: Comp) -> Comp {
         } else {
             st = emit(st, 15, slot_c, 0, "")
             st = compile_expr(st)
+            if lty_c != 3 && !(ck == 80 && lty_c == 1) && !(ck <= 83 && lty_c == 8) { return fail_comp(st, "QI4102: invalid compound assignment") }
+            st = checked_value(st, lty_c, "复合赋值")
             if ck == 80 {
                 if lty_c == 1 { st = emit(st, 18, 0, 0, "") }
                 else if lty_c == 8 { st = emit(st, 66, 0, 0, "") }
@@ -5975,7 +6019,7 @@ fun compile_stmt(st_in: Comp) -> Comp {
         st = set_pos(st, st.pos + 2)
         st = compile_expr(st)
         st = set_hint_ty(st, saved_ah)
-        st = coerce_to_expected(st, st.last_ty, slot_ty)
+        st = checked_value(st, slot_ty, "赋值")
         st = emit(st, 14, slot, 0, "")
         if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
         return set_last_ty(st, 0)

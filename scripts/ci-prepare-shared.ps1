@@ -82,6 +82,14 @@ function Get-SharedSnapshot($Files) {
 }
 
 try {
+    if (Test-Path -LiteralPath "$project/native_bootstrap/toolchain.lock.json") {
+        $result.mode = 'native'
+        $result.shared_path = & "$PSScriptRoot/resolve-jin.ps1" -ProjectRoot $project
+        $result.status = 'passed'
+        $result.action = 'verified-jin-toolchain'
+        Write-Host "Verified Jin installation $($result.shared_path)"
+        return
+    }
     if ([bool]$SharedRepository -ne [bool]$SharedRevision) { throw 'Supply both SharedRepository and the full SharedRevision, or leave both empty for the bundled source' }
     if ($SharedRepository) {
         $result.mode = 'external'
@@ -152,6 +160,7 @@ try {
     $result.status = 'passed'
 } catch {
     $result.error = $_.Exception.Message
+    [Console]::Error.WriteLine($result.error)
     $exitCode = if ($_.Exception.Data.Contains('NativeExitCode')) {[int]$_.Exception.Data['NativeExitCode']} else {1}
 } finally {
     $result.exit_code = $exitCode

@@ -2700,7 +2700,7 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
     let merged = List<Tok>()
 
     if !has_bundle {
-        let lx = lex_source(raw_src)
+        let lx = lex_entry(raw_src)
         if !lx.ok { return lx }
         let tn = list_length(lx.toks)
         let has_mi = false
@@ -2940,6 +2940,352 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
         cur = r5.toks
     }
     return LexOut(ok: true, err: "", toks: cur)
+}
+
+// Natural Chinese statements are an opt-in, whole-file surface grammar.
+// Resolve declared names before operators. Never rewrite words inside a string.
+fun zh_trim(s: String) -> String {
+    let left = 0
+    let right = string_length(s)
+    while left < right && string_char_at(s,left) <= 32 { left = left + 1 }
+    while left < right && string_char_at(s,right-1) <= 32 { right = right-1 }
+    return string_slice_chars(s,left,right)
+}
+
+fun zh_at(s: String, pos: Int, word: String) -> Bool {
+    let end = pos + string_length(word)
+    return pos >= 0 && end <= string_length(s) && string_char_at(s, pos) == string_char_at(word, 0) && string_slice_chars(s, pos, end) == word
+}
+
+fun zh_error(line: Int, detail: String) -> LexOut {
+    return LexOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，" + detail, toks: List<Tok>())
+}
+
+fun zh_name_index(names: List<String>, item: String) -> Int {
+    let i = 0
+    while i < list_length(names) {
+        if names[i] == item { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+
+// Emit tokens directly. Source line numbers and the original Chinese names
+// survive type checking. No translated program is generated or parsed.
+fun zh_tok(kind: Int, text: String, line: Int) -> Tok {
+    return Tok(k: kind,s: text,v: 0,ln: line)
+}
+
+fun zh_operator(word: String) -> Int {
+    if word == "大于等于" || word == "不少于" || word == "不低于" || word == "至少" || word == "达到" { return 36 }
+    if word == "小于等于" || word == "不超过" || word == "不高于" || word == "至多" { return 34 }
+    if word == "大于" || word == "超过" || word == "高于" { return 35 }
+    if word == "小于" || word == "少于" || word == "低于" { return 33 }
+    if word == "为" || word == "等于" || word == "是" { return 31 }
+    if word == "不等于" || word == "不是" { return 32 }
+    if word == "并且" || word == "而且" || word == "且" { return 47 }
+    if word == "或者" || word == "或" { return 48 }
+    if word == "加上" || word == "加" { return 37 }
+    if word == "减去" || word == "减" { return 38 }
+    if word == "乘上" || word == "乘以" || word == "乘" { return 39 }
+    if word == "除以" { return 40 }
+    return 0
+}
+
+// Only literals and previously declared names can be operands. An incomplete
+// or unrecognised phrase is an error, not an implicit variable or a default.
+fun zh_expr(s: String, names: List<String>, line: Int) -> List<Tok> {
+    let n = string_length(s)
+    let i = 0
+    let out = List<Tok>()
+    let operand = true
+    while i < n {
+        let c = string_char_at(s,i)
+        if c == 32 || c == 9 || c == 12288 { i = i + 1; continue }
+        if !operand {
+            let size = 4
+            let op = 0
+            while size > 0 {
+                if i + size <= n {
+                    op = zh_operator(string_slice_chars(s,i,i+size))
+                    if op != 0 { break }
+                }
+                size = size - 1
+            }
+            if op == 0 { return List<Tok>() }
+            out = list_append(out,zh_tok(op,string_slice_chars(s,i,i+size),line))
+            i = i + size
+        } else if c == 34 {
+            let end = i+1
+            while end < n && string_char_at(s,end) != 34 { end = end + 1 }
+            if end >= n { return List<Tok>() }
+            out = list_append(out,zh_tok(3,string_slice_chars(s,i+1,end),line))
+            i = end+1
+        } else if is_digit(c) || c == 45 {
+            let start = i
+            if c == 45 { i = i+1 }
+            if i >= n || !is_digit(string_char_at(s,i)) { return List<Tok>() }
+            while i < n && is_digit(string_char_at(s,i)) { i = i+1 }
+            if i+1 < n && string_char_at(s,i) == 46 && is_digit(string_char_at(s,i+1)) {
+                i = i+1
+                while i < n && is_digit(string_char_at(s,i)) { i = i+1 }
+            }
+            // Share the numeric lexer for decimals and signed literals only.
+            let number = lex_source(string_slice_chars(s,start,i))
+            if !number.ok { return List<Tok>() }
+            let j = 0
+            while j < list_length(number.toks) {
+                let t = number.toks[j]
+                if t.k != 99 { out = list_append(out,Tok(k: t.k,s: t.s,v: t.v,ln: line)) }
+                j = j+1
+            }
+        } else {
+            let best = -1
+            let size = 0
+            let j = 0
+            while j < list_length(names) {
+                if string_length(names[j]) > size && zh_at(s,i,names[j]) {
+                    best = j
+                    size = string_length(names[j])
+                }
+                j = j+1
+            }
+            if best >= 0 {
+                out = list_append(out,zh_tok(1,names[best],line))
+                i = i + size
+            } else if zh_at(s,i,"真") || zh_at(s,i,"假") {
+                out = list_append(out,zh_tok(if zh_at(s,i,"真") { 11 } else { 12 },string_slice_chars(s,i,i+1),line))
+                i = i+1
+            } else {
+                return List<Tok>()
+            }
+        }
+        operand = !operand
+    }
+    if operand { return List<Tok>() }
+    return out
+}
+
+fun zh_separator(s: String, sep: String, start: Int) -> Int {
+    let i = start
+    let quoted = false
+    while i < string_length(s) {
+        if string_char_at(s,i) == 34 { quoted = !quoted }
+        if !quoted && zh_at(s,i,sep) { return i }
+        i = i+1
+    }
+    return -1
+}
+
+
+// A short declaration may omit the copula at an unambiguous value boundary.
+struct ZhBinding {
+    at: Int
+    width: Int
+    update: Bool
+}
+
+fun zh_binding(s: String, start: Int, names: List<String>) -> ZhBinding {
+    let m = string_length(s)
+    let i = start+1
+    let implicit = -1
+    while i < m {
+        let c = string_char_at(s,i)
+        if zh_at(s,i,"改为") || zh_at(s,i,"改成") {
+            return ZhBinding(at:i,width:2,update:true)
+        }
+        if zh_at(s,i,"设为") || zh_at(s,i,"设成") || zh_at(s,i,"等于") || zh_at(s,i,"就是") {
+            return ZhBinding(at:i,width:2,update:false)
+        }
+        if zh_at(s,i,"为") || zh_at(s,i,"是") {
+            return ZhBinding(at:i,width:1,update:false)
+        }
+        if c == 34 || c == 45 || zh_at(s,i,"真") || zh_at(s,i,"假") {
+            if implicit < 0 { implicit = i }
+            break
+        }
+        if implicit < 0 && (is_digit(c) || c == 32 || c == 9) { implicit = i }
+        if implicit < 0 {
+            let j = 0
+            while j < list_length(names) {
+                // A bare suffix can be part of the new name. Without a
+                // space, require a following operator to mark the boundary.
+                if i+string_length(names[j]) < m && zh_at(s,i,names[j]) { implicit = i; break }
+                j = j+1
+            }
+        }
+        i = i+1
+    }
+    return ZhBinding(at:implicit,width:0,update:false)
+}
+
+fun zh_action(s: String, names: List<String>, line: Int, branch: Bool) -> LexOut {
+    let m = string_length(s)
+    let a = List<Tok>()
+    if zh_at(s,0,"输出") || zh_at(s,0,"显示") || zh_at(s,0,"打印") || zh_at(s,0,"确认") {
+        let expr = zh_expr(string_slice_chars(s,2,m),names,line)
+        if list_length(expr) == 0 { return zh_error(line,"请检查要输出或确认的内容，文字需要加引号") }
+        let fn = if zh_at(s,0,"确认") { "断言" } else { "打印" }
+        a = list_append(a,zh_tok(1,canon_zh_ident(fn),line))
+        a = list_append(a,zh_tok(20,"(",line))
+        a = append_toks(a,expr)
+        a = list_append(a,zh_tok(21,")",line))
+        return LexOut(ok:true,err:"",toks:a)
+    }
+    let start = if zh_at(s,0,"把") || zh_at(s,0,"让") { 1 } else { 0 }
+    let b = zh_binding(s,start,names)
+    if b.at <= start { return zh_error(line,"请说明名称和值，例如“温度为25”或“温度25”") }
+    let name = zh_trim(string_slice_chars(s,start,b.at))
+    if string_length(name) == 0 || !is_alpha(string_char_at(name,0)) || name == "真" || name == "假" {
+        return zh_error(line,"请给这个值取一个清楚的名字")
+    }
+    let j = 0
+    while j < string_length(name) {
+        if !is_alnum(string_char_at(name,j)) { return zh_error(line,"名称中不能有空格或标点") }
+        j = j+1
+    }
+    let known = zh_name_index(names,name) >= 0
+    if b.update || branch {
+        if !known { return zh_error(line,"修改前请先定义“" + name + "”") }
+    } else {
+        if known { return zh_error(line,"“" + name + "”已经定义过，请用“改为”修改它") }
+        a = list_append(a,zh_tok(6,"令",line))
+    }
+    let value = zh_expr(string_slice_chars(s,b.at+b.width,m),names,line)
+    if list_length(value) == 0 { return zh_error(line,"无法理解这个值，请先定义用到的名称，并给文字加引号") }
+    a = list_append(a,zh_tok(1,name,line))
+    a = list_append(a,zh_tok(30,"=",line))
+    a = append_toks(a,value)
+    return LexOut(ok:true,err:"",toks:a)
+}
+
+fun zh_branch(s: String, names: List<String>, line: Int) -> LexOut {
+    let m = string_length(s)
+    let sep = zh_separator(s,",",2)
+    let then = zh_separator(s,"就",2)
+    if sep < 0 || (then > 0 && then < sep) { sep = then }
+    if sep <= 2 { return zh_error(line,"请写成“如果条件，就输出结果，否则输出其他结果”") }
+    let cond = zh_expr(string_slice_chars(s,2,sep),names,line)
+    if list_length(cond) == 0 { return zh_error(line,"条件不明确，请检查名称和比较方式") }
+    let pos = sep+1
+    while pos < m && string_char_at(s,pos) <= 32 { pos = pos+1 }
+    if zh_at(s,pos,"就") { pos = pos+1 }
+    let other = zh_separator(s,"否则",pos)
+    let end = if other < 0 { m } else { other }
+    while end > pos && string_char_at(s,end-1) <= 32 { end = end-1 }
+    if end > pos && string_char_at(s,end-1) == 44 { end = end-1 }
+    let yes = zh_action(zh_trim(string_slice_chars(s,pos,end)),names,line,true)
+    if !yes.ok { return yes }
+    let a = List<Tok>()
+    a = list_append(a,zh_tok(7,"如果",line))
+    a = append_toks(a,cond)
+    a = list_append(a,zh_tok(22,"{",line))
+    a = append_toks(a,yes.toks)
+    a = list_append(a,zh_tok(23,"}",line))
+    if other >= 0 {
+        let no = zh_action(zh_trim(string_slice_chars(s,other+2,m)),names,line,true)
+        if !no.ok { return no }
+        a = list_append(a,zh_tok(8,"否则",line))
+        a = list_append(a,zh_tok(22,"{",line))
+        a = append_toks(a,no.toks)
+        a = list_append(a,zh_tok(23,"}",line))
+    }
+    return LexOut(ok:true,err:"",toks:a)
+}
+
+fun zh_sentences(src: String) -> LexOut {
+    let names = List<String>()
+    let code = List<Tok>()
+    code = list_append(code,zh_tok(14,"公开",1))
+    code = list_append(code,zh_tok(4,"函数",1))
+    code = list_append(code,zh_tok(1,canon_zh_ident("主函数"),1))
+    code = list_append(code,zh_tok(20,"(",1))
+    code = list_append(code,zh_tok(21,")",1))
+    code = list_append(code,zh_tok(22,"{",1))
+    let i = 0
+    let line = 1
+    let n = string_length(src)
+    while i < n {
+        let part = ""
+        let close = 0
+        let newline = false
+        let comma = false
+        while i < n {
+            let c = string_char_at(src,i)
+            i = i+1
+            if c == 10 { newline = true; break }
+            if close != 0 {
+                if c == close {
+                    close = 0
+                    part = part + "\""
+                } else {
+                    if c == 34 || c == 92 { return zh_error(line,"请避免在引号内嵌入双引号或反斜线") }
+                    part = part + string_from_char(c)
+                }
+            } else if c == 34 || c == 8220 || c == 8216 {
+                close = if c == 34 { 34 } else { c+1 }
+                part = part + "\""
+            } else if c == 12290 || c == 65307 || c == 59 {
+                break
+            } else if c == 65292 || c == 44 {
+                let next = i
+                while next < n && (string_char_at(src,next) == 32 || string_char_at(src,next) == 12288) { next = next+1 }
+                if !zh_at(zh_trim(part),0,"如果") || (comma && !zh_at(src,next,"否则")) { break }
+                comma = true
+                part = part + ","
+            } else if c == 47 && i < n && string_char_at(src,i) == 47 {
+                while i < n && string_char_at(src,i) != 10 { i = i+1 }
+            } else if c != 65279 && c != 12288 {
+                part = part + string_from_char(c)
+            }
+        }
+        if close != 0 { return zh_error(line,"这段文字缺少结束引号") }
+        part = zh_trim(part)
+        if zh_at(part,0,"然后") { part = zh_trim(string_slice_chars(part,2,string_length(part))) }
+        let m = string_length(part)
+
+        if m > 0 {
+            let result = if zh_at(part,0,"如果") { zh_branch(part,names,line) } else { zh_action(part,names,line,false) }
+            if !result.ok { return result }
+            if result.toks[0].k == 6 { names = list_append(names,result.toks[1].s) }
+            code = append_toks(code,result.toks)
+            code = list_append(code,zh_tok(58,";",line))
+        }
+        if newline { line = line+1 }
+    }
+    code = list_append(code,zh_tok(23,"}",line))
+    code = list_append(code,zh_tok(99,"",line))
+    return LexOut(ok:true,err:"",toks:code)
+}
+
+fun lex_entry(src: String) -> LexOut {
+    let i = 0
+    let n = string_length(src)
+    while i < n {
+        let c = string_char_at(src,i)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12288 || c == 65279 {
+            i = i+1
+        } else if c == 47 && i+1 < n && string_char_at(src,i+1) == 47 {
+            while i < n && string_char_at(src,i) != 10 { i = i+1 }
+        } else { break }
+    }
+    if i < n && string_char_at(src,i) >= 128 {
+        if zh_at(src,i,"把") || zh_at(src,i,"让") || zh_at(src,i,"如果") || zh_at(src,i,"输出") || zh_at(src,i,"显示") || zh_at(src,i,"确认") || zh_at(src,i,"打印") {
+            return zh_sentences(src)
+        }
+        // Leave functions, modules and other structured Qi syntax alone.
+        let j = i
+        while j < n && is_alnum(string_char_at(src,j)) { j = j+1 }
+        if keyword_kind(string_slice_chars(src,i,j)) != 1 { return lex_source(src) }
+        while j < n && (string_char_at(src,j) == 32 || string_char_at(src,j) == 9) { j = j+1 }
+        if j >= n || string_char_at(src,j) == 10 || string_char_at(src,j) == 13 || string_char_at(src,j) == 44 ||
+            string_char_at(src,j) == 59 || string_char_at(src,j) == 45 || string_char_at(src,j) == 46 || string_char_at(src,j) == 34 ||
+            string_char_at(src,j) >= 128 || is_digit(string_char_at(src,j)) {
+            return zh_sentences(src)
+        }
+    }
+    return lex_source(src)
 }
 
 // =============================================================================
@@ -3562,6 +3908,15 @@ fun coerce_to_expected(st_in: Comp, actual_ty: Int, expected_ty: Int) -> Comp {
         }
     }
     return st_in
+}
+
+// Boxing and validation are separate: a contextual hint is not proof of compatibility.
+fun checked_value(st_in: Comp, expected: Int, context: String) -> Comp {
+    if !st_in.ok || expected < 0 || st_in.last_ty == -2 || expected == st_in.last_ty { return st_in }
+    let st = coerce_to_expected(st_in, st_in.last_ty, expected)
+    if st.last_ty == expected { return st }
+    let at = if st.pos > 0 { st.pos - 1 } else { 0 }
+    return fail_comp(set_pos(st, at), "QI4102: " + context + " type mismatch / 类型不匹配，期望 " + type_mangle_name(st, expected) + "，实际 " + type_mangle_name(st, st.last_ty))
 }
 
 fun check_arg_type(st_in: Comp, actual_ty: Int, exp_ty: Int, ctx_name: String, arg_idx: Int) -> Comp {
@@ -4634,7 +4989,7 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         if lty >= 200 { st = set_hint_ty(st, st.list_elems[lty - 200]) }
         st = compile_expr(st)
         st = set_hint_ty(st, ph_la)
-        if lty >= 200 { st = coerce_to_expected(st, st.last_ty, st.list_elems[lty - 200]) }
+        if lty >= 200 { st = checked_value(st, st.list_elems[lty - 200], "列表元素") }
         st = expect_k(st, 21, ")")
         if lty < 200 { return fail_comp(st, "list_append expects List") }
         st = emit(st, 60, lty - 200, 0, "")
@@ -4717,7 +5072,7 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         if lty >= 200 { st = set_hint_ty(st, st.list_elems[lty - 200]) }
         st = compile_expr(st)
         st = set_hint_ty(st, ph_ls)
-        if lty >= 200 { st = coerce_to_expected(st, st.last_ty, st.list_elems[lty - 200]) }
+        if lty >= 200 { st = checked_value(st, st.list_elems[lty - 200], "列表元素") }
         st = expect_k(st, 21, ")")
         if lty < 200 { return fail_comp(st, "list_set expects List") }
         st = emit(st, 78, lty - 200, 0, "")
@@ -4747,18 +5102,21 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
     }
     if name == "assert" {
         st = compile_expr(st)
+        st = checked_value(st, 2, "断言")
         st = expect_k(st, 21, ")")
         st = emit(st, 8, 0, 0, "")
         return set_last_ty(st, 0)
     }
     if name == "print" {
         st = compile_expr(st)
+        if st.last_ty == 8 { st = emit(st, 75, 0, 0, "") }
         st = expect_k(st, 21, ")")
         st = emit(st, 4, 0, 0, "")
         return set_last_ty(st, 0)
     }
     if name == "println" {
         st = compile_expr(st)
+        if st.last_ty == 8 { st = emit(st, 75, 0, 0, "") }
         st = expect_k(st, 21, ")")
         st = emit(st, 5, 0, 0, "")
         return set_last_ty(st, 0)
@@ -5972,6 +6330,7 @@ fun compile_primary(st_in: Comp) -> Comp {
         st = set_hint_ty(st, -1)
         st = compile_expr(st)
         st = set_hint_ty(st, if_hint)
+        st = checked_value(st, 2, "条件")
         let j_else = list_length(st.ins)
         st = emit(st, 16, 0, 0, "")
         st = compile_value_block(st)
@@ -5987,11 +6346,12 @@ fun compile_primary(st_in: Comp) -> Comp {
             st = compile_value_block(st)
         }
         let target_if_ty = if if_hint >= 100 && if_hint < 200 { if_hint } else { t_then }
-        if target_if_ty >= 100 && target_if_ty < 200 { st = coerce_to_expected(st, st.last_ty, target_if_ty) }
+        st = checked_value(st, target_if_ty, "条件分支")
+        let result_ty = if t_then == -2 { st.last_ty } else { t_then }
         let l_end = cur_local_pc(st)
         st = patch_jump(st, j_else, l_else)
         st = patch_jump(st, j_end, l_end)
-        return set_last_ty(st, t_then)
+        return set_last_ty(st, result_ty)
     }
     if k == 18 {
         // Value-returning `match expr { ... }`!
@@ -6017,7 +6377,7 @@ fun compile_primary(st_in: Comp) -> Comp {
         let elem_hint = if arr_hint >= 200 { st.list_elems[arr_hint - 200] } else { -1 }
         st = set_hint_ty(st, elem_hint)
         st = compile_expr(st)
-        if elem_hint >= 0 { st = coerce_to_expected(st, st.last_ty, elem_hint) }
+        if elem_hint >= 0 { st = checked_value(st, elem_hint, "列表元素") }
         st = set_hint_ty(st, arr_hint)
         if !st.ok { return st }
         let ety = st.last_ty
@@ -6089,7 +6449,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                 let saved_lh = st.v2.hint_ty
                 st = set_hint_ty(st, ety)
                 st = compile_expr(st)
-                st = coerce_to_expected(st, st.last_ty, ety)
+                st = checked_value(st, ety, "列表元素")
                 st = set_hint_ty(st, saved_lh)
                 st = emit(st, 60, lid, 0, "")
             }
@@ -6310,7 +6670,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if exp_s >= 0 { st = set_hint_ty(st, exp_s) }
                     st = compile_expr(st)
                     st = set_hint_ty(st, ph_s)
-                    if exp_s >= 0 { st = coerce_to_expected(st, st.last_ty, exp_s) }
+                    if exp_s >= 0 { st = checked_value(st, exp_s, "方法参数") }
                     argc_s = argc_s + 1
                     if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                 }
@@ -6376,7 +6736,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if exp_vp >= 0 { st = set_hint_ty(st, exp_vp) }
                     st = compile_expr(st)
                     st = set_hint_ty(st, ph_v)
-                    if exp_vp >= 0 { st = coerce_to_expected(st, st.last_ty, exp_vp) }
+                    if exp_vp >= 0 { st = checked_value(st, exp_vp, "枚举参数") }
                     pi = pi + 1
                     if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                 }
@@ -6494,7 +6854,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if exp_ex >= 0 { st = set_hint_ty(st, exp_ex) }
                     st = compile_expr(st)
                     st = set_hint_ty(st, ph_ex)
-                    if exp_ex >= 0 { st = coerce_to_expected(st, st.last_ty, exp_ex) }
+                    if exp_ex >= 0 { st = checked_value(st, exp_ex, "函数参数") }
                     argc_ex = argc_ex + 1
                     if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                 }
@@ -6554,7 +6914,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                         st = set_hint_ty(st, exp_ft)
                         st = compile_expr(st)
                         st = set_hint_ty(st, prev_h)
-                        st = coerce_to_expected(st, st.last_ty, exp_ft)
+                        st = checked_value(st, exp_ft, fname)
                         fi = fi + 1
                         if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                     }
@@ -6568,6 +6928,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if peek_k(st) == 55 {
                         st = set_pos(st, st.pos + 1)
                         st = compile_expr(st)
+                        st = checked_value(st, 100 + sid, "结构体展开")
                         base_slot = list_length(st.cur_loc_names)
                         st = add_local(st, "", 100 + sid)
                         st = emit(st, 14, base_slot, 0, "")
@@ -6578,12 +6939,13 @@ fun compile_primary(st_in: Comp) -> Comp {
                         if fidx < 0 { return fail_comp(st, "unknown struct field " + fname) }
                         st = set_pos(st, st.pos + 1)
                         st = expect_k(st, 27, ":")
+                        if supplied_slots[fidx] >= 0 { return fail_comp(st, "duplicate field " + fname) }
                         let fty = st.fld_types[fstart + fidx]
                         let prev_h2 = st.v2.hint_ty
                         st = set_hint_ty(st, fty)
                         st = compile_expr(st)
                         st = set_hint_ty(st, prev_h2)
-                        st = coerce_to_expected(st, st.last_ty, fty)
+                        st = checked_value(st, fty, "字段")
                         let tslot = list_length(st.cur_loc_names)
                         st = add_local(st, "", fty)
                         st = emit(st, 14, tslot, 0, "")
@@ -6639,7 +7001,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                         if exp_bp >= 0 { st = set_hint_ty(st, exp_bp) }
                         st = compile_expr(st)
                         st = set_hint_ty(st, ph_b)
-                        if exp_bp >= 0 { st = coerce_to_expected(st, st.last_ty, exp_bp) }
+                        if exp_bp >= 0 { st = checked_value(st, exp_bp, "参数") }
                         st = expect_k(st, 21, ")")
                         st = emit(st, 53, teid, tvidx, "")
                         return set_last_ty(st, target_ety)
@@ -6664,7 +7026,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if exp_c >= 0 { st = set_hint_ty(st, exp_c) }
                     st = compile_expr(st)
                     st = set_hint_ty(st, ph_c)
-                    if exp_c >= 0 { st = coerce_to_expected(st, st.last_ty, exp_c) }
+                    if exp_c >= 0 { st = checked_value(st, exp_c, "参数") }
                     argc_c = argc_c + 1
                     if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
                 }
@@ -7033,7 +7395,7 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         st = set_hint_ty(st, ety_m)
                         st = compile_expr(st)
                         st = set_hint_ty(st, ph_lp)
-                        st = coerce_to_expected(st, st.last_ty, ety_m)
+                        st = checked_value(st, ety_m, "列表元素")
                         st = expect_k(st, 21, ")")
                         st = emit_ty(st, 60, lid_m, 0, "", base_ty)
                     } else if mname == "set" {
@@ -7043,7 +7405,7 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         st = set_hint_ty(st, ety_m)
                         st = compile_expr(st)
                         st = set_hint_ty(st, ph_ls2)
-                        st = coerce_to_expected(st, st.last_ty, ety_m)
+                        st = checked_value(st, ety_m, "列表元素")
                         st = expect_k(st, 21, ")")
                         st = emit_ty(st, 78, lid_m, 0, "", base_ty)
                     } else if mname == "remove" {
@@ -7297,6 +7659,7 @@ fun compile_unary(st_in: Comp) -> Comp {
     if k == 38 {
         st = set_pos(st, st.pos + 1)
         st = compile_unary(st)
+        if st.last_ty != 8 { st = checked_value(st, 3, "取负") }
         if st.last_ty == 8 {
             st = emit(st, 63, 0, 0, "")
             return set_last_ty(st, 8)
@@ -7307,12 +7670,14 @@ fun compile_unary(st_in: Comp) -> Comp {
     if k == 49 {
         st = set_pos(st, st.pos + 1)
         st = compile_unary(st)
+        st = checked_value(st, 2, "逻辑非")
         return emit_bool_not(st)
     }
     if k == 53 {
         // Bitwise NOT `~x` -> `x ^ -1`
         st = set_pos(st, st.pos + 1)
         st = compile_unary(st)
+        st = checked_value(st, 3, "按位取反")
         st = emit(st, 20, -1, 0, "")
         st = emit(st, 85, 0, 0, "")
         return set_last_ty(st, 3)
@@ -7402,12 +7767,14 @@ fun compile_mul(st_in: Comp) -> Comp {
         let k = peek_k(st)
         let lty = st.last_ty
         st = set_pos(st, st.pos + 1)
+        if lty != 3 && (lty != 8 || k == 41) { return fail_comp(st, "QI4102: invalid numeric operand") }
         if k == 41 {
             // Checked integer modulo `a % b` -> `a - (a / b) * b` (traps on div0 & INT_MIN % -1!)
             let aslot = list_length(st.cur_loc_names)
             st = add_local(st, "", 3)
             st = emit(st, 14, aslot, 0, "")
             st = compile_unary(st)
+            st = checked_value(st, 3, "取余")
             let bslot = list_length(st.cur_loc_names)
             st = add_local(st, "", 3)
             st = emit(st, 14, bslot, 0, "")
@@ -7421,6 +7788,7 @@ fun compile_mul(st_in: Comp) -> Comp {
             st = set_last_ty(st, 3)
         } else {
             st = compile_unary(st)
+            st = checked_value(st, lty, "乘除")
             if lty == 8 {
                 if k == 39 { st = emit(st, 64, 0, 0, "") } else { st = emit(st, 65, 0, 0, "") }
                 st = set_last_ty(st, 8)
@@ -7440,6 +7808,8 @@ fun compile_add(st_in: Comp) -> Comp {
         let lty = st.last_ty
         st = set_pos(st, st.pos + 1)
         st = compile_mul(st)
+        if lty != 3 && lty != 8 && !(lty == 1 && k == 37) { return fail_comp(st, "QI4102: invalid arithmetic operand") }
+        st = checked_value(st, lty, "加减")
         if k == 37 {
             if lty == 1 {
                 st = emit(st, 18, 0, 0, "")
@@ -7467,9 +7837,11 @@ fun compile_add(st_in: Comp) -> Comp {
 fun compile_shift(st_in: Comp) -> Comp {
     let st = compile_add(st_in)
     while st.ok && (peek_k(st) == 45 || peek_k(st) == 46) {
+        st = checked_value(st, 3, "位运算")
         let k = peek_k(st)
         st = set_pos(st, st.pos + 1)
         st = compile_add(st)
+        st = checked_value(st, 3, "位运算")
         if k == 45 { st = emit(st, 86, 0, 0, "") } else { st = emit(st, 87, 0, 0, "") }
         st = set_last_ty(st, 3)
     }
@@ -7479,8 +7851,10 @@ fun compile_shift(st_in: Comp) -> Comp {
 fun compile_bitand(st_in: Comp) -> Comp {
     let st = compile_shift(st_in)
     while st.ok && peek_k(st) == 42 {
+        st = checked_value(st, 3, "位运算")
         st = set_pos(st, st.pos + 1)
         st = compile_shift(st)
+        st = checked_value(st, 3, "位运算")
         st = emit(st, 83, 0, 0, "")
         st = set_last_ty(st, 3)
     }
@@ -7490,8 +7864,10 @@ fun compile_bitand(st_in: Comp) -> Comp {
 fun compile_bitxor(st_in: Comp) -> Comp {
     let st = compile_bitand(st_in)
     while st.ok && peek_k(st) == 44 {
+        st = checked_value(st, 3, "位运算")
         st = set_pos(st, st.pos + 1)
         st = compile_bitand(st)
+        st = checked_value(st, 3, "位运算")
         st = emit(st, 85, 0, 0, "")
         st = set_last_ty(st, 3)
     }
@@ -7501,8 +7877,10 @@ fun compile_bitxor(st_in: Comp) -> Comp {
 fun compile_bit(st_in: Comp) -> Comp {
     let st = compile_bitxor(st_in)
     while st.ok && peek_k(st) == 43 {
+        st = checked_value(st, 3, "位运算")
         st = set_pos(st, st.pos + 1)
         st = compile_bitxor(st)
+        st = checked_value(st, 3, "位运算")
         st = emit(st, 84, 0, 0, "")
         st = set_last_ty(st, 3)
     }
@@ -7816,7 +8194,7 @@ fun compile_cmp(st_in: Comp) -> Comp {
         st = set_hint_ty(st, saved_hint)
         if !st.ok { return st }
         if k == 31 || k == 32 {
-            st = coerce_to_expected(st, st.last_ty, lty)
+            st = checked_value(st, lty, "比较")
             if lty == 3 {
                 if k == 31 { st = emit(st, 30, 0, 0, "") } else { st = emit(st, 31, 0, 0, "") }
             } else if lty == 8 {
@@ -7829,6 +8207,8 @@ fun compile_cmp(st_in: Comp) -> Comp {
             }
             return set_last_ty(st, 2)
         }
+        if lty != 3 && lty != 8 { return fail_comp(st, "QI4102: comparison requires numeric operands") }
+        st = checked_value(st, lty, "比较")
         if lty == 8 {
             if k == 33 { st = emit(st, 68, 0, 0, "") } else if k == 34 { st = emit(st, 69, 0, 0, "") } else if k == 35 { st = emit(st, 70, 0, 0, "") } else { st = emit(st, 71, 0, 0, "") }
         } else {
@@ -7842,6 +8222,7 @@ fun compile_cmp(st_in: Comp) -> Comp {
 fun compile_and(st_in: Comp) -> Comp {
     let st = compile_cmp(st_in)
     while st.ok && peek_k(st) == 47 {
+        st = checked_value(st, 2, "逻辑运算")
         st = set_pos(st, st.pos + 1)
         let j_false = list_length(st.ins)
         st = emit(st, 16, 0, 0, "")
@@ -7850,6 +8231,7 @@ fun compile_and(st_in: Comp) -> Comp {
         st = emit(st, 17, 0, 0, "")
         let l_false = cur_local_pc(st)
         st = emit(st, 2, 0, 0, "")
+        st = checked_value(st, 2, "逻辑运算")
         let l_end = cur_local_pc(st)
         st = patch_jump(st, j_false, l_false)
         st = patch_jump(st, j_end, l_end)
@@ -7991,6 +8373,7 @@ fun compile_expr(st_in: Comp) -> Comp {
         st = compile_and(st)
     }
     while st.ok && peek_k(st) == 48 {
+        st = checked_value(st, 2, "逻辑运算")
         st = set_pos(st, st.pos + 1)
         let j_eval_rhs = list_length(st.ins)
         st = emit(st, 16, 0, 0, "")
@@ -8004,6 +8387,7 @@ fun compile_expr(st_in: Comp) -> Comp {
         } else {
             st = compile_and(st)
         }
+        st = checked_value(st, 2, "逻辑运算")
         let l_end = cur_local_pc(st)
         st = patch_jump(st, j_eval_rhs, l_rhs)
         st = patch_jump(st, j_end, l_end)
@@ -8505,7 +8889,7 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
                     arm_term = 1
                 } else {
                     if arm_exp >= 100 && arm_exp < 200 { st = coerce_to_expected(st, st.last_ty, arm_exp) }
-                    if res_ty < 0 { res_ty = st.last_ty }
+                    if res_ty < 0 { res_ty = st.last_ty } else { st = checked_value(st, res_ty, "匹配分支") }
                 }
             } else if peek_k(st) == 10 {
                 st = compile_stmt(st)
@@ -8513,7 +8897,7 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
             } else {
                 st = compile_expr(st)
                 if arm_exp >= 100 && arm_exp < 200 { st = coerce_to_expected(st, st.last_ty, arm_exp) }
-                if res_ty < 0 { res_ty = st.last_ty }
+                if res_ty < 0 { res_ty = st.last_ty } else { st = checked_value(st, res_ty, "匹配分支") }
             }
         } else {
             if peek_k(st) == 22 {
@@ -8658,6 +9042,7 @@ fun pop_and_patch_loop(st_in: Comp, l_continue: Int, l_break: Int) -> Comp {
 fun compile_if_stmt(st_in: Comp) -> Comp {
     let st = set_pos(st_in, st_in.pos + 1)
     st = compile_expr(st)
+    st = checked_value(st, 2, "条件")
     let j_false = list_length(st.ins)
     st = emit(st, 16, 0, 0, "")
     st = compile_block(st)
@@ -8714,7 +9099,7 @@ fun compile_stmt(st_in: Comp) -> Comp {
         st = compile_expr(st)
         st = set_hint_ty(st, saved_h)
         if !st.ok { return st }
-        if ann_ty >= 0 { st = coerce_to_expected(st, st.last_ty, ann_ty) }
+        if ann_ty >= 0 { st = checked_value(st, ann_ty, "变量初始化") }
         let vty = if ann_ty >= 0 { ann_ty } else { st.last_ty }
         if vname == "_" {
             if vty != 0 { st = emit(st, 6, 0, 0, "") }
@@ -8737,6 +9122,7 @@ fun compile_stmt(st_in: Comp) -> Comp {
         st = set_pos(st, st.pos + 1)
         let l_head = cur_local_pc(st)
         st = compile_expr(st)
+        st = checked_value(st, 2, "条件")
         let j_exit = list_length(st.ins)
         st = emit(st, 16, 0, 0, "")
         st = push_loop(st)
@@ -8858,7 +9244,7 @@ fun compile_stmt(st_in: Comp) -> Comp {
         st = set_hint_ty(st, st.cur_ret)
         st = compile_expr(st)
         st = set_hint_ty(st, saved_rh)
-        st = coerce_to_expected(st, st.last_ty, st.cur_ret)
+        st = checked_value(st, st.cur_ret, "返回值")
         st = emit(st, 11, 0, 0, "")
         if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
         return set_last_ty(st, 1)
@@ -8874,6 +9260,8 @@ fun compile_stmt(st_in: Comp) -> Comp {
         if ck == 84 {
             // Checked `x %= rhs` -> `x = x - (x / rhs) * rhs`
             st = compile_expr(st)
+            if lty_c != 3 { return fail_comp(st, "QI4102: %= requires Int") }
+            st = checked_value(st, 3, "取余")
             let rslot_m = list_length(st.cur_loc_names)
             st = add_local(st, "", 3)
             st = emit(st, 14, rslot_m, 0, "")
@@ -8888,6 +9276,8 @@ fun compile_stmt(st_in: Comp) -> Comp {
         } else {
             st = emit(st, 15, slot_c, 0, "")
             st = compile_expr(st)
+            if lty_c != 3 && !(ck == 80 && lty_c == 1) && !(ck <= 83 && lty_c == 8) { return fail_comp(st, "QI4102: invalid compound assignment") }
+            st = checked_value(st, lty_c, "复合赋值")
             if ck == 80 {
                 if lty_c == 1 { st = emit(st, 18, 0, 0, "") }
                 else if lty_c == 8 { st = emit(st, 66, 0, 0, "") }
@@ -8919,7 +9309,7 @@ fun compile_stmt(st_in: Comp) -> Comp {
         st = set_pos(st, st.pos + 2)
         st = compile_expr(st)
         st = set_hint_ty(st, saved_ah)
-        st = coerce_to_expected(st, st.last_ty, slot_ty)
+        st = checked_value(st, slot_ty, "赋值")
         st = emit(st, 14, slot, 0, "")
         if peek_k(st) == 58 { st = set_pos(st, st.pos + 1) }
         return set_last_ty(st, 0)
@@ -10002,7 +10392,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     out = list_append(out, "    if sz >= 320 and to_int(buffer_get(raw, 0)) == 81 and to_int(buffer_get(raw, 1)) == 73 and to_int(buffer_get(raw, 2)) == 67 and to_int(buffer_get(raw, 3)) == 65 and to_int(buffer_get(raw, 4)) == 82 and to_int(buffer_get(raw, 5)) == 84 and to_int(buffer_get(raw, 6)) == 51 and to_int(buffer_get(raw, 7)) == 0 then\n")
     out = list_append(out, "        var vseq3: Int = load_int(raw, 16)\n        var plen3: Int = load_int(raw, 24)\n")
     out = list_append(out, "        if plen3 <= 0 or 320 + plen3 != sz or load_int(raw, 304) != plen3 or load_int(raw, 312) != plen3 or (min_version_seq > 0 and vseq3 < min_version_seq) then\n            return buffer_new(16)\n        end\n")
-    out = list_append(out, "        if byte_count(trusted_pubkey_hex) > 0 then\n            var pk3: Buffer = buffer_new(32)\n            var pki: Int = 0\n            while pki < 32 do\n                buffer_set(pk3, pki, buffer_get(raw, 88 + pki))\n                pki = pki + 1\n            end\n            if not bridge_digest32_eq_hex(pk3, trusted_pubkey_hex) then\n                return buffer_new(16)\n            end\n        end\n")
+    out = list_append(out, "        var tk_len: Int = byte_count(trusted_pubkey_hex)\n        var tk_pos: Int = 0\n        var tk_any: Bool = false\n        var tk_match: Bool = false\n        var pk3: Buffer = buffer_new(32)\n        var pki: Int = 0\n        while pki < 32 do\n            buffer_set(pk3, pki, buffer_get(raw, 88 + pki))\n            pki = pki + 1\n        end\n        while tk_pos <= tk_len do\n            var tk_sep: Int = tk_pos\n            while tk_sep < tk_len and to_int(byte_at(trusted_pubkey_hex, tk_sep)) != 44 do\n                tk_sep = tk_sep + 1\n            end\n            var tk_a: Int = tk_pos\n            var tk_b: Int = tk_sep\n            while tk_a < tk_b and (to_int(byte_at(trusted_pubkey_hex, tk_a)) == 32 or to_int(byte_at(trusted_pubkey_hex, tk_a)) == 9 or to_int(byte_at(trusted_pubkey_hex, tk_a)) == 10 or to_int(byte_at(trusted_pubkey_hex, tk_a)) == 13) do\n                tk_a = tk_a + 1\n            end\n            while tk_b > tk_a and (to_int(byte_at(trusted_pubkey_hex, tk_b - 1)) == 32 or to_int(byte_at(trusted_pubkey_hex, tk_b - 1)) == 9 or to_int(byte_at(trusted_pubkey_hex, tk_b - 1)) == 10 or to_int(byte_at(trusted_pubkey_hex, tk_b - 1)) == 13) do\n                tk_b = tk_b - 1\n            end\n            if tk_b > tk_a then\n                tk_any = true\n                if tk_b - tk_a == 64 then\n                    var tk_buf: Buffer = buffer_new(64)\n                    var ti: Int = 0\n                    while ti < 64 do\n                        buffer_set(tk_buf, ti, byte_at(trusted_pubkey_hex, tk_a + ti))\n                        ti = ti + 1\n                    end\n                    if bridge_digest32_eq_hex(pk3, buffer_bytes(tk_buf, 0, 64)) then\n                        tk_match = true\n                    end\n                end\n            end\n            tk_pos = tk_sep + 1\n        end\n        if not tk_any or not tk_match then\n            return buffer_new(16)\n        end\n")
     out = list_append(out, "        if not ed.ed25519_verify_buf_fast(raw, 88, raw, 0, 240, raw, 240) then\n            return buffer_new(16)\n        end\n")
     out = list_append(out, "        var d3: Buffer = buffer_new(32)\n        sha.sha256_jit_buf_into(raw, 320, plen3, d3, 0)\n        var sdiff3: Int = 0\n        var si3: Int = 0\n        while si3 < 32 do\n            sdiff3 = bit_or(sdiff3, bit_xor(to_int(buffer_get(d3, si3)), to_int(buffer_get(raw, 56 + si3))))\n            si3 = si3 + 1\n        end\n        if sdiff3 != 0 then\n            return buffer_new(16)\n        end\n")
     out = list_append(out, "        return vm.lybc_load_bytes(raw_buffer_view(c_buffer_address(raw) + 304), plen3)\n    end\n")

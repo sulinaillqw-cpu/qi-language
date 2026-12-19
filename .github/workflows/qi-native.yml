@@ -1,0 +1,55 @@
+name: Qi native Windows x64
+on:
+  push:
+    branches: ['**']
+    tags: ['v*-native']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      JIN_TOOLCHAIN_URL: ${{ vars.JIN_TOOLCHAIN_URL }}
+      QI_NO_CACHE: '1'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check pinned Jin compiler and standard library
+        run: ./scripts/ci-prepare-shared.ps1 -VerifyOnly
+      - name: Self-host, run native gates and test the Python host
+        run: ./scripts/ci.ps1
+      - name: Package and run from an extracted directory
+        run: ./scripts/package-native.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qi-native-windows-x64
+          path: target/release-native/*
+          if-no-files-found: error
+
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v') && endsWith(github.ref, '-native')
+    needs: native
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: qi-native-windows-x64
+          path: bundle
+      - name: Stage verified Windows assets in a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $assets = (Get-ChildItem bundle -File).FullName
+          gh release create $env:GITHUB_REF_NAME @assets --draft --verify-tag --generate-notes --repo $env:GITHUB_REPOSITORY

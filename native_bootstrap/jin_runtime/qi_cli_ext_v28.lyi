@@ -373,7 +373,7 @@ export func cmd_cartridge_inspect(cpath: Bytes, as_json: Bool) -> Int
     var ij: Bytes = ""
     var is_v3: Bool = q3.qicart_is_v3_buf(buf, sz)
     if is_v3 then
-        ij = q3.qicart_v3_inspect_json(buf, sz, "", 1)
+        ij = q3.qicart_v3_inspect_json_policy(buf, sz, "", "", 1, false, "", true)
     else
         ij = qb.inspect_qicart_v2_json(buffer_bytes(buf, 0, sz))
     end
@@ -491,15 +491,16 @@ end
 
 export func cmd_spec(as_json: Bool) -> Int
     if as_json then
-        out_ln("{\"ok\":true,\"language\":\"Qi\",\"version\":\"2.8.0-native\",\"zero_rust\":true,\"zero_crt\":true,\"artifact_version\":17,\"bilingual\":[\"en\",\"zh\"],\"commands\":[\"run\",\"build\",\"check\",\"test\",\"replay\",\"bench\",\"audit\",\"fuzz\",\"fmt\",\"fix\",\"bindgen\",\"new\",\"explain\",\"spec\",\"eval\",\"repl\",\"mcp\",\"lsp\",\"cartridge\",\"hanzi5\",\"hzdoc\",\"intent\",\"plan\",\"pcc-bench\",\"daemon\"],\"safety\":[\"zero_unsafe\",\"checked_overflow\",\"bounded_fuel\",\"cancel_token\",\"strict_wx_jit\",\"live_handles_zero\"]}")
+        out_ln("{\"ok\":true,\"language\":\"Qi\",\"version\":\"3.2.3-native\",\"zero_rust\":true,\"zero_crt\":true,\"artifact_version\":17,\"cartridge_formats\":[\"v2-json\",\"v3-binary-zerocopy\"],\"bilingual\":[\"en\",\"zh\"],\"commands\":[\"run\",\"build\",\"check\",\"test\",\"replay\",\"bench\",\"audit\",\"fuzz\",\"fmt\",\"fix\",\"bindgen\",\"new\",\"explain\",\"spec\",\"eval\",\"repl\",\"mcp\",\"lsp\",\"cartridge\",\"hanzi5\",\"hzdoc\",\"cpu-info\",\"intent\",\"plan\",\"pcc-bench\",\"daemon\"],\"extensions\":[\"hanzi5\",\"zh_tn\",\"speech_guard\",\"ui_workbench\",\"agent_core\",\"compute_policy\",\"curriculum\"],\"safety\":[\"zero_unsafe\",\"checked_overflow\",\"bounded_fuel\",\"cancel_token\",\"strict_wx_jit\",\"live_handles_zero\"]}")
     else
-        out_ln("# Qi Language v2.8-native AI Reference Card (0% Rust / 0% CRT)")
+        out_ln("# Qi Language v3.2.3-native AI Reference Card (0% Rust / 0% CRT)")
         out_ln("- Bilingual EN + ZH isomorphic syntax (`fun`/`函数`, `policy table`/`策略表`, `struct`/`结构体`, `Int`/`整数`, `Bool`/`布尔`).")
         out_ln("- Zero-copy POD ABI: `@layout(c, size = N) pub struct ...` -> W^X x86-64 JIT & Universal AVX-512F DLUT1.")
-        out_ln("- Zero-alloc text scan: `BytesView` + compile-time Auto-AC `.lybc v17` `.rodata_tbl` (non-escaping, bounds-checked).")
+        out_ln("- Zero-alloc text scan: `BytesView` + compile-time Auto-AC `.lybc v17` `.rodata_tbl` (non-escaping, bounds-checked, AVX2 Teddy).")
         out_ln("- Safety invariants: `#![forbid(unsafe)]`, checked i64 overflow/div0/OOB, cooperative instruction budget & deadline, `live_handles == 0`.")
-        out_ln("- Native AOT: `qi-native build --target aot-jin|baremetal|exe|dll FILE.qi -o OUT`.")
-        out_ln("- Signed Cartridges: `qi-native cartridge keygen|pack|inspect|sign|verify` (Ed25519 + SHA-256).")
+        out_ln("- Native AOT & CPU probe: `qi-native build --target aot-jin|baremetal|exe|dll FILE.qi -o OUT`, `qi-native cpu-info`.")
+        out_ln("- Signed Cartridges: `qi-native cartridge keygen|pack|inspect|sign|verify` (Ed25519 + SHA-NI, `.qicart v2` & zero-copy `.qicart v3` binary; fail-closed trusted key + revocation).")
+        out_ln("- Chinese & World interop: `qi-native hanzi5|hzdoc verify|series|ime|intent`, `qi_ext/zh_tn`, `qi_ext/speech_guard`.")
     end
     return 0
 end

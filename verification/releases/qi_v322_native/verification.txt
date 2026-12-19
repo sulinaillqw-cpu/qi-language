@@ -1,0 +1,21 @@
+lyi 0.53.0-self-dev language=v49.0 target=windows-x64
+Jin SHA256 328EDC68F5B7528F1765AFB71B4CC4853872372C95C25BC84BDE24A85BAB8A2B stdlib 1402B560F27DA59B6A88002399C507195C28EAC6A65395035CCE8692E20C593C
+BOOTSTRAP_OK C2=C3 SHA256=FE67B37E66A4D4B4A9688373CD84D069CC3696B8B643C291376DB47B858B764A
+AOT_GEN_OK fns=197 insts=53132 uniq_strs=694 sp_bytes=17935 out_bytes=1088532 elapsed_ms=54
+=== [1/14] PE IAT Purity & Footprint Check (0% Rust / 0% Python / 0% CRT) ===
+=== [2/14] CLI Core Commands & Chinese Bilingual Identity ===
+=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ===
+=== [4/14] All 10/10 libraries/qi_ext/* Official Extension Packages ===
+=== [5/14] 6-Domain AI Security Pack Golden Replay (26/26) ===
+=== [6/14] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ===
+=== [7/14] Full 103,575-Char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT) ===
+=== [8/14] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ===
+=== [9/14] Unified Chinese Full-Stack Gate (HZ54-Turbo ver=5 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ===
+=== [10/14] Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1) ===
+=== [11/14] Qi v2.7 lianyi code Workbench, Agent Core, Wave Tool & Web Guard Gate (42/42 Replays + 7/7 AVX-512F DLUT1) ===
+=== [12/14] Qi v3.0 HZ55 Embodied Physics + Cooperative async/await + QIOS v7 + net_policy Gate (16/16 Replay + 7/7 AVX-512F DLUT1) ===
+=== [13/14] Qi v3.1 Wusheng TTS & Speech LLM Gate (zh_tn 100/100 + speech_guard 20/20 + 2/2 CN DLUT1 + Zero-Edit CN bindgen) ===
+=== [14/14] Qi v3.2 Wuma Cold-Cache Gate (.qicart v3 Zero-Copy Binary + CN 策略表 Diag + -900002 Explain + Repo Hygiene) ===
+ALL 14/14 ZERO-RUST ZERO-PYTHON QI V3.2 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!
+QI_CORRECTNESS_OK checks=163
+NATIVE_PYTHON_OK ABI=1 live_handles=0

@@ -1,0 +1,14 @@
+module qi_columns version 1
+
+# The pinned Jin Buffer ABI has two i64 header words before the data.
+# Reserve the header and at most 63 bytes of slack in the caller's arena.
+# The result is an arena view, never freed separately. Align the first
+# column to a full AVX-512 cache line, retaining the natural column stride.
+export func aligned(size: Int) -> Buffer
+    var owner: Buffer = buffer_new(size + 80)
+    var base: Int = c_buffer_address(owner)
+    var offset: Int = bit_and(64 - bit_and(base + 16,63),63)
+    store_int(owner,offset,size)
+    store_int(owner,offset + 8,size)
+    return raw_buffer_view(base + offset)
+end

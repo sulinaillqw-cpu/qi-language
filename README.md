@@ -1,3 +1,38 @@
+# Qi 奇语言 · 3.2.3-native
+
+Qi 用于编写规则、受控应用逻辑与 AI 工具调用策略。可以用中文整句起步，也可以用中英文函数、结构体、策略表和泛型编写模块。
+
+```qi
+单价35，数量3。
+总价是单价乘上数量。
+如果总价不低于100，就输出“免运费”，否则输出“需付运费”。
+```
+
+这个例子输出“免运费”。中文句子直接生成 Qi 词元，保留中文变量名。中文整句按确定的语法编译，不调用模型，也不会猜测未定义的业务规则。支持的句式、边界和完整示例见 [快速入门](docs/QUICKSTART.md) 和 [中文购物.qi](examples/中文购物.qi)。
+
+读写 UTF-8 和 HZDC1、按拼音或五笔查词、校验图片与回放并发设置见[文档和回放指南](docs/HZDOC.md)。另见[金和奇怎样一起工作](docs/JIN_QI_TWINS.md)。
+
+## 运行和构建
+
+Windows x64 的解压包可直接使用 `bin/qi.exe`。在源码仓库中，构建前请安装匹配的 Jin 工具链，默认先找已锁定的本地构建缓存，再查找同级的 `lianyi编程语言` 目录。可用 `JIN_ROOT` 指定其他安装位置。以下命令在 PowerShell 7 中执行。
+
+```powershell
+./native_bootstrap/build-native.ps1 -Verify
+./native_bootstrap/out/qi-native.exe run examples/中文购物.qi
+./native_bootstrap/out/qi-native.exe replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl --jobs auto --json
+```
+
+- Qi 编译器由 Qi 编写，可以用上一代编译器编译自身。Jin 提供原生 CLI、运行时、JIT 和生成机器码所需的工具链。
+- 本版本原生构建、编译、自举和规则执行不需要 Rust 或 Python。源码构建依赖 Jin 和 PowerShell。Python 仅在选择 Python SDK 或相应的宿主测试时需要。
+- [原生构建说明](native_bootstrap/README.md) 包含工具链锁定方式、生成文件、门禁与交付包。当前支持并验证的构建目标是 Windows x64。
+- [Python SDK](sdk/python/README.md) 已适配当前 DLL 的单文件编译、绑定、调用、取消和释放。其他宿主目录（`sdk/dotnet`、`sdk/go`、`sdk/java`、`sdk/node`）仍面向归档的 v1.9 Rust C ABI，使用前需单独迁移与验证。
+- 严格回放要求每行含 `args` 数组和 `expected`，按名称核对所有对象字段并保留列表顺序。仅测执行时可显式加 `--execute-only`。退出码非零表示命令失败。
+- `.qicart v3` 二进制零拷贝卡带验签与加载默认 **fail-closed**：空信任公钥拒收（`rc=8`）、支持逗号分隔多钥轮换与 `--revoked-key-ids` 吊销（`rc=9`）、请求 `--allow-permission` 权限白名单时因 v3 320B 头无权限清单而拒收（`rc=10`）。
+- [English](README_EN.md) · [语言参考](docs/language-reference/REFERENCE.md) · [3.2.2 联调与实测](verification/releases/qi_v322_native/REPORT.md) · [3.2.1 修复记录](CHECK_REPORT.md)
+
+<details>
+<summary>历史版本资料（v2.7 及更早，原有构建命令、平台和基准不适用于当前分支）</summary>
+
 # Qi（奇语言 / 鳍） v2.7 Native（0% Rust · 0% Python · 0% CRT · QIOS v6 声明式桌面工作台 + AI Agent 核心治理 + 波态工具 PTX 掩码桥 + 联网防污染 + 通用 AVX-512F `DLUT1` SIMD / `.jinpcc` + `HZ54-Turbo v5`）
 
 > [English README](README_EN.md) · [零 Rust 原生自举指南 (`native_bootstrap/README.md`)](native_bootstrap/README.md) · [v2.7 涟漪天工原生验收报告](verification/releases/qi_v27_lianyi_code_acceptance.md) · [语言参考 (`REFERENCE.md`)](docs/language-reference/REFERENCE.md) · [仓库与文档索引 (`REPO_INDEX.md`)](docs/REPO_INDEX.md) · [交付包索引 (`dist/README.md`)](dist/README.md) · [可复现压测套件 (`scripts/bench/`)](scripts/bench/README.md) · [AI 速查卡 (`llms.txt`)](llms.txt) · [3 分钟上手](docs/QUICKSTART.md) · [在线 WASM Playground](https://sulinaillqw-cpu.github.io/qi-language/)
@@ -408,3 +443,5 @@ python scripts\verify-no-regression.py --qi-bin target\release\qi.exe --with-rel
 ### 工作区目录与关键文档
 - **核心 Crate**：`crates/qi_frontend`（前端）· `crates/qi_jit`（x86-64 & AArch64 原生 CPU JIT + 宿主跳板 + 16 MiB 有界 LRU 缓存）· `crates/qi_cli`（CLI/LSP/DAP/Hub/Playground/MCP）· `crates/qi_host_sdk`（嵌入式治理 SDK）· `crates/qi_wasm`（浏览器 WASM 沙箱）· `crates/qi_runtime_{capi,jni,napi}`（多语言原生桥接）· `crates/qi_app_runner`（受限本地 I/O）· `crates/qi_inspection_{core,desktop,android,apple}`（跨端巡检业务与 SQLite 安全存储）
 - **使用文档**：[3 分钟上手指南](docs/QUICKSTART.md) · [语言参考](docs/language-reference/REFERENCE.md) · [仓库与文档索引](docs/REPO_INDEX.md) · [交付包索引](dist/README.md) · [可复现压测套件](scripts/bench/README.md) · [标准库 `qi_std`](libraries/qi_std/README.md) · [工具链指南](docs/language-toolchain/README.md) · [宿主 SDK 文档](docs/host-sdk/README.md) · [官方策略包](policies/README.md) · [AI 框架集成](examples/integrations/README.md) · [开源协议 MIT](LICENSE)
+
+</details>

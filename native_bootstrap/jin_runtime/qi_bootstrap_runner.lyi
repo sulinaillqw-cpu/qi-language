@@ -125,7 +125,7 @@ func main() -> Int
         var rc: Int = vm.lybc_exec_noarg_full(prog, ws, fid, 200000000, 0, cbox)
         var dt_us: Int = (monotonic_ns() - t0) / 1000
         var slen: Int = hp.vm_full_stdout_len(ws)
-        if slen > 0 then
+        if rc == 0 and slen > 0 then
             var sbuf: Buffer = buffer_new(slen + 16)
             var _sc: Int = hp.vm_full_stdout_copy(ws, sbuf, 0)
             out_s(buffer_bytes(sbuf, 0, slen))
@@ -170,6 +170,39 @@ func main() -> Int
         if ns <= 0 then
             out_ln("ERR: cannot read source .qi")
             return 3
+        end
+        var version: Int = 17
+        if str_eq(cmd,"compile") and ac > 4 then
+            version = parse_int_arg(get_arg(4),0)
+            var dce: Int = 1
+            if ac > 5 then
+                dce = parse_int_arg(get_arg(5),-1)
+            end
+            if ac > 6 or (version != 16 and version != 17) or (dce != 0 and dce != 1) then
+                out_ln("ERR: expected artifact version 16|17 and DCE 0|1")
+                return 2
+            end
+            var prefix: Bytes = "//@@OPT:ver=17,dce=1\n"
+            if version == 16 then
+                prefix = "//@@OPT:ver=16,dce=1\n"
+            end
+            var head: Int = byte_count(prefix)
+            var src_new: Buffer = buffer_new(head + ns)
+            var ii: Int = 0
+            while ii < head do
+                buffer_set(src_new,ii,byte_at(prefix,ii))
+                ii = ii + 1
+            end
+            if dce == 0 then
+                buffer_set(src_new,head - 2,to_byte(48))
+            end
+            ii = 0
+            while ii < ns do
+                buffer_set(src_new,head + ii,buffer_get(src_buf,ii))
+                ii = ii + 1
+            end
+            src_buf = src_new
+            ns = ns + head
         end
         var entry_name: Bytes = "compile_qi_to_lybc_hex"
         if str_eq(cmd, "fmt") then
@@ -243,6 +276,10 @@ func main() -> Int
             end
             buffer_set(bin_buf, bi, to_byte(bit_or(bit_shl(hi, 4), lo)))
             bi = bi + 1
+        end
+        if bin_len < 8 or to_int(buffer_get(bin_buf,6)) != version or to_int(buffer_get(bin_buf,7)) != 0 then
+            out_ln("ERR: unexpected artifact version")
+            return 6
         end
         var wr: Int = fm.write_file_overwrite(out_path, buffer_bytes(bin_buf, 0, bin_len))
         if wr != 0 then

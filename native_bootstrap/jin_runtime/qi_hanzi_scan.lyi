@@ -1,0 +1,60 @@
+module qi_hanzi_scan version 1
+
+# Four independent 16-bit lanes. For x in [0,4095], (4096-x)&4096 is
+# nonzero only at x=0. No cross-lane borrow. Flush after at most 4096
+# words so neither the counters nor the signed high lane can overflow.
+export func count(py: Buffer, wb: Buffer, n: Int, tone: Int, wubi: Int, dual: Bool) -> Int
+    if n < 0 or n > buffer_len(py) / 2 or (dual and n > buffer_len(wb) / 4) then
+        return -1
+    end
+    var ones: Int = 281479271743489
+    var bias: Int = 4096 * ones
+    var mask: Int = 4095 * ones
+    var target: Int = bit_and(tone,4095) * ones
+    var target_w: Int = bit_and(wubi,1023) * ones
+    var pair_mask: Int = 4294967297 * 1023
+    var total: Int = 0
+    var i: Int = 0
+    var bulk: Int = n - n % 4
+    while i < bulk do
+        var stop: Int = i + 16384
+        if stop > bulk then
+            stop = bulk
+        end
+        var sums: Int = 0
+        if dual then
+            while i < stop do
+                var p: Int = bit_and(bit_xor(load_int(py,i * 2),target),mask)
+                var lo: Int = bit_and(load_int(wb,i * 4),pair_mask)
+                var hi: Int = bit_and(load_int(wb,i * 4 + 8),pair_mask)
+                # Compact low 10 bits of each 32-bit input into the same lanes as py.
+                var pair0: Int = bit_or(bit_and(lo,1023),bit_shr(lo,16))
+                var pair1: Int = bit_or(bit_and(hi,1023),bit_shr(hi,16))
+                var w: Int = bit_xor(bit_or(pair0,bit_shl(pair1,32)),target_w)
+                sums = sums + bit_shr(bit_and(bit_or(bias - p,bias - w),bias),12)
+                i = i + 4
+            end
+        else
+            while i < stop do
+                var x: Int = bit_and(bit_xor(load_int(py,i * 2),target),mask)
+                sums = sums + bit_shr(bit_and(bias - x,bias),12)
+                i = i + 4
+            end
+        end
+        var pairs: Int = bit_and(sums,4294967295) + bit_shr(sums,32)
+        total = total + bit_and(pairs,65535) + bit_shr(pairs,16)
+    end
+    while i < n do
+        var py16: Int = to_int(buffer_get(py,i * 2)) + to_int(buffer_get(py,i * 2 + 1)) * 256
+        var match_py: Bool = bit_and(bit_xor(py16,tone),4095) == 0
+        if dual and not match_py then
+            var w16: Int = to_int(buffer_get(wb,i * 4)) + to_int(buffer_get(wb,i * 4 + 1)) * 256
+            match_py = bit_and(bit_xor(w16,wubi),1023) == 0
+        end
+        if match_py then
+            total = total + 1
+        end
+        i = i + 1
+    end
+    return total
+end

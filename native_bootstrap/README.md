@@ -1,3 +1,27 @@
+# Qi 3.2.3-native 原生工具链
+
+## 从干净源码构建
+
+本分支使用 Windows x64、PowerShell 7、Jin 0.53.0-self-dev。运行时和 CLI 使用 Jin 标准库中的 VM 和机器码生成模块，Jin 工具链需独立取得。依赖摘要在 [toolchain.lock.json](toolchain.lock.json)。
+
+1. 将已授权的 Jin 安装目录放到同级 `lianyi编程语言`，或指定环境变量 `JIN_ROOT`。目录内应含 `bin/lyi.exe`、`bin/stdlib.jlib` 和锁文件列出的 35 个 `stdlib/*.lyi` 模块。打包还需 `LICENSE` 和 `NOTICE`。CI 可设置仓库变量 `JIN_TOOLCHAIN_URL`，指向包含上述相对路径的已授权 HTTPS ZIP。脚本在执行编译器前核对上述工具与模块的 SHA-256。若未显式设置路径，优先使用本地 `target/jin-版本号-编译器哈希前12位-标准库哈希前12位` 中锁定的副本，再查找同级目录。
+2. 在 Qi 根目录运行 `./native_bootstrap/build-native.ps1 -Verify`。构建不需要 Cargo、Python、旧输出目录或外部 Rust 仓库。构建阶段在独立临时目录完成。
+3. 若还需验证 Python 宿主，用 `./scripts/ci.ps1` 执行完整构建、原生验收和 Python 冒烟测试。生成 Windows 解压包用 `./scripts/package-native.ps1`，产物在 `target/release-native`，含 SHA-256 清单。工作流只为匹配版本的标签创建草稿。
+
+## 自举与源文件
+
+- `qi_compiler/src/*.qi` 按文件名以单个 LF 连接，生成 `qi_compiler/qic_v2.qi`。源码变更后执行 `./native_bootstrap/build-native.ps1 -RefreshCompiler -Verify` 同步合并源码与生成的 AOT 源码，提交时包含两者。
+- 从仓库中跟踪的 `jin_runtime/qic_v2_native_aot.lyi` 构建种子编译器。CLI 生成 C1，runner 用相同的原始合并源码分别自编译出 C2 和 C3，强制核对 C2 与 C3 的 SHA-256，再生成并构建新的 AOT。CLI 打包源码会在结尾补换行，因此比较字节码时必须固定源字节。
+- 常规构建还会检查生成源码是否与仓库一致。单独编译可用 `-CompilerOnly` 或 `-RuntimeOnly`。完整验收使用 `verify_zero_rust_v20.ps1` 和 `verify_correctness.ps1`。后者覆盖负例、中文句式、回放、错误退出和命令参数。
+- `pcc-bench --items 8192 --iters 200` 分别设置每批元素和重复轮数。不传轮数时，SIMD 默认 2000 轮，标量默认 200 轮。微基准不能直接折算为业务服务吞吐。
+- 旧 Rust 相关流程保存在 `_ci/legacy-rust/workflows`，不参与当前分支的原生验收。
+- `.qicart v3` 验签与加载已改为严格 fail-closed：空信任公钥返回 `rc=8`，支持逗号分隔多钥轮换，匹配 `--revoked-key-ids` 返回 `rc=9`，请求 `--allow-permission` 权限白名单时返回 `rc=10`（v3 320B 头不含权限清单）；诊断命令 `cartridge inspect` 会明确输出 `trusted_key_checked` 与 `self_signed`。
+- `native_bootstrap/jin_runtime/qi_ac_simd_jit.lyi` 历史独立副本已移除（当前锁定 Jin `0.53.0-self-dev` 的 `std/qi_v17_jit_x64.lyi` 已内置自适应 1..4B AVX2 Teddy）。
+- `native_bootstrap/out/qi-native-linux`（若存在）为历史快照，并非当前 Windows 构建脚本产物。
+
+<details>
+<summary>Historical v2.7 implementation notes and measurements</summary>
+
 # Pure-Qi + Pure-Jin Zero-Rust Native Qi v2.7 (`native_bootstrap/`)
 
 100% Rust-free, Python-free, zero-CRT production toolchain & verification suite — **Single-Kernel Merged with Jin V46.0 (`lyi 0.50.0-self-dev`, `bin/stdlib.jlib`)**: all 7 shared hardware engines (`std/qi_sha_jit_x64.lyi`, `std/qi_ed25519_jit_x64.lyi`, `std/qi_hanzi5_soa.lyi`, `std/qi_vm_kernel_fast.lyi`, `std/qi_v17_jit_x64.lyi`, `std/qi_dlut_simd_jit.lyi`, `std/qi_qicart_fast.lyi`) live canonically in `F:\lianyi编程语言\stdlib\` with **0 duplicated copies** in Qi, powering **Modern x86-64 Hardware-Accelerated W^X Cryptography**, **Universal AVX-512F `DLUT1` SIMD (incl. `COL op COL`) + Live `.jinpcc`**, **Pure-Qi Self-Hosted Bilingual Compiler (`qic_v2.lybc` + Native x86-64 AOT `qic_v2_aot.dll`)**, **Pure-Jin Native Runtime (`qi-native.exe` + `qi_runtime_jin.dll`)**, **Pure-Jin Zero-Python Verification, Parity, Benchmark & Audit Suite (`qi_verify_native.exe` + `bench_capi_head2head.exe` + `qi_harness_workers.dll`)**, and the **Zero-Copy `HZ54-Turbo v5` 103,575-Char Chinese Five-State Engine & User Intent Runtime (`qi_build_hanzi5.exe` → `hanzi5_full.hz5`)** — verified end-to-end with `cargo`/`rustc` AND `python` stripped from `PATH`, with all 8 native binaries' PE Import Address Tables strictly limited to `['kernel32.dll', 'shell32.dll']`.
@@ -78,3 +102,5 @@ Full machine-readable JSON evidence (generated directly by `qi_verify_native.exe
 - **Robustness & Precision**: **12/12 adversarial traps** 100% parity with Rust (`cancel_preempt` **`31.2 µs`** vs Rust `47.4 µs` ↑); **16T 102,400-op mixed soak (with live rollback)** **`7.05 ms` (`14.51M RPS`)**, `0` errors (`0.000%`), `live_handles == 0`; **374/374 bit-exact oracle parity** (`0.0000%` loss rate, banking Decimal drift `0.0`); **EN == ZH executable `.lybc v17` SHA-256 identical**.
 - **Known Honest Trade-Offs (`↓`)**:
   - Single-file cold `--no-cache` CLI for large 134.5 KB multi-module bundles (`build_ai_pack` `74.11 ms` vs Rust LLVM `-O3` `54.25 ms`, `0.73× ↓`) still trails Rust because Pure-Qi `qic_v2` runs immutable-list token passes without LLVM optimization passes; meanwhile `build_ac50_v17` (`32.57 ms` vs `74.58 ms`, `2.28×` ↑↑) and multi-file cold `qi_std` (`256.4 ms` vs `704.0 ms`, `2.74×` ↑↑) beat Rust, warm `check_dec` (`23.79 ms` vs `26.65 ms`, `1.12×` ↑) beats Rust, and in-process AOT compiles small policies in `54–68 µs`.
+
+</details>

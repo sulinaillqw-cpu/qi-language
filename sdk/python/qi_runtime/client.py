@@ -1,8 +1,9 @@
-"""Lightweight Python ctypes SDK for the Qi universal C ABI (`qi_runtime_capi`)."""
+"""Qi ctypes SDK for native Jin and explicitly selected legacy C ABI libraries."""
 
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 import json
 import os
 import struct
@@ -46,7 +47,7 @@ class QiInvocationError(QiRuntimeError):
 
 def _default_lib_name() -> str:
     if sys.platform == "win32":
-        return "qi_runtime_capi.dll"
+        return "qi_runtime_jin.dll"
     if sys.platform == "darwin":
         return "libqi_runtime_capi.dylib"
     return "libqi_runtime_capi.so"
@@ -56,7 +57,7 @@ def _find_library(explicit_path: Optional[str] = None) -> str:
     if explicit_path:
         return explicit_path
     env_path = os.environ.get("QI_RUNTIME_CAPI_LIB")
-    if env_path and os.path.exists(env_path):
+    if env_path:
         return env_path
     name = _default_lib_name()
     pkg_native = Path(__file__).resolve().parent / "_native" / name
@@ -65,18 +66,37 @@ def _find_library(explicit_path: Optional[str] = None) -> str:
     resolved = Path(__file__).resolve()
     if len(resolved.parents) > 3:
         repo_root = resolved.parents[3]
-        for profile in ("release", "debug"):
-            candidate = repo_root / "target" / profile / name
-            if candidate.exists():
+        for directory in (repo_root / "bin", repo_root / "native_bootstrap" / "out"):
+            candidate = directory / name
+            if candidate.is_file():
                 return str(candidate)
     return name
 
 
 def _load_capi(lib_path: Optional[str] = None) -> ctypes.CDLL:
-    lib = ctypes.CDLL(_find_library(lib_path))
+    return _load_path(_find_library(lib_path))
+
+
+@lru_cache(maxsize=16)
+def _load_path(path: str) -> ctypes.CDLL:
+    lib = ctypes.CDLL(path)
 
     lib.qi_runtime_abi_version.argtypes = []
     lib.qi_runtime_abi_version.restype = ctypes.c_uint32
+    if lib.qi_runtime_abi_version() != 1:
+        raise QiRuntimeError({"code": "UnsupportedABI", "stage": "init", "message": str(lib._name)})
+    lib._native_jin = hasattr(lib, "qi_runtime_compile_source")
+    if lib._native_jin:
+        lib.qi_runtime_compile_source.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int64)]
+        lib.qi_runtime_compile_source.restype = QiByteBuffer
+        lib.qi_runtime_set_compiler_path.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        lib.qi_runtime_set_compiler_path.restype = ctypes.c_int64
+        compiler = Path(lib._name).resolve().with_name("qic_v2.lybc")
+        if compiler.is_file():
+            path = str(compiler).encode("utf-8")
+            if lib.qi_runtime_set_compiler_path(path, len(path)):
+                raise QiRuntimeError({"code": "CompilerPath", "stage": "init", "message": str(compiler)})
+
 
     lib.qi_runtime_compile.argtypes = [
         ctypes.c_char_p,
@@ -120,16 +140,17 @@ def _load_capi(lib_path: Optional[str] = None) -> ctypes.CDLL:
     lib.qi_runtime_cancel_token_free.argtypes = [ctypes.c_int64]
     lib.qi_runtime_cancel_token_free.restype = ctypes.c_int32
 
-    lib.qi_runtime_invoke.argtypes = [
-        ctypes.c_int64,
-        ctypes.c_int64,
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-        ctypes.c_int64,
-    ]
-    lib.qi_runtime_invoke.restype = QiByteBuffer
+    if not lib._native_jin:
+        lib.qi_runtime_invoke.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_int64,
+        ]
+        lib.qi_runtime_invoke.restype = QiByteBuffer
 
     lib.qi_runtime_program_free.argtypes = [ctypes.c_int64]
     lib.qi_runtime_program_free.restype = ctypes.c_int32
@@ -161,13 +182,14 @@ def _load_capi(lib_path: Optional[str] = None) -> ctypes.CDLL:
     ]
     lib.qi_runtime_registry_rollback.restype = QiByteBuffer
 
-    lib.qi_runtime_registry_invoke.argtypes = [
-        ctypes.c_int64,
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-        ctypes.c_int64,
-    ]
-    lib.qi_runtime_registry_invoke.restype = QiByteBuffer
+    if not lib._native_jin:
+        lib.qi_runtime_registry_invoke.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_int64,
+        ]
+        lib.qi_runtime_registry_invoke.restype = QiByteBuffer
 
     lib.qi_runtime_registry_metrics.argtypes = [ctypes.c_int64]
     lib.qi_runtime_registry_metrics.restype = QiByteBuffer
@@ -181,8 +203,9 @@ def _load_capi(lib_path: Optional[str] = None) -> ctypes.CDLL:
     lib.qi_runtime_keygen.argtypes = []
     lib.qi_runtime_keygen.restype = QiByteBuffer
 
-    lib.qi_runtime_sign_rule.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
-    lib.qi_runtime_sign_rule.restype = QiByteBuffer
+    if not lib._native_jin:
+        lib.qi_runtime_sign_rule.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        lib.qi_runtime_sign_rule.restype = QiByteBuffer
 
     lib.qi_runtime_live_handle_count.argtypes = []
     lib.qi_runtime_live_handle_count.restype = ctypes.c_uint64
@@ -266,40 +289,41 @@ def _load_capi(lib_path: Optional[str] = None) -> ctypes.CDLL:
     ]
     lib.qi_runtime_registry_invoke_bin.restype = QiByteBuffer
 
-    lib.qi_runtime_math_route_frame.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    lib.qi_runtime_math_route_frame.restype = ctypes.c_int32
+    if not lib._native_jin:
+        lib.qi_runtime_math_route_frame.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.qi_runtime_math_route_frame.restype = ctypes.c_int32
 
-    lib.qi_runtime_jin_load_library.argtypes = [
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-    ]
-    lib.qi_runtime_jin_load_library.restype = ctypes.c_int64
+        lib.qi_runtime_jin_load_library.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.qi_runtime_jin_load_library.restype = ctypes.c_int64
 
-    lib.qi_runtime_jin_contract_sha256.argtypes = [ctypes.c_int64, ctypes.c_void_p]
-    lib.qi_runtime_jin_contract_sha256.restype = ctypes.c_int32
+        lib.qi_runtime_jin_contract_sha256.argtypes = [ctypes.c_int64, ctypes.c_void_p]
+        lib.qi_runtime_jin_contract_sha256.restype = ctypes.c_int32
 
-    lib.qi_runtime_jin_free_library.argtypes = [ctypes.c_int64]
-    lib.qi_runtime_jin_free_library.restype = ctypes.c_int32
+        lib.qi_runtime_jin_free_library.argtypes = [ctypes.c_int64]
+        lib.qi_runtime_jin_free_library.restype = ctypes.c_int32
 
-    lib.qi_runtime_jin_bind_pod_v1.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_size_t]
-    lib.qi_runtime_jin_bind_pod_v1.restype = ctypes.c_int64
+        lib.qi_runtime_jin_bind_pod_v1.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_size_t]
+        lib.qi_runtime_jin_bind_pod_v1.restype = ctypes.c_int64
 
-    lib.qi_runtime_jin_invoke_bound_pod_v1.argtypes = [
-        ctypes.c_int64,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_size_t),
-        ctypes.c_int64,
-        ctypes.c_uint64,
-    ]
-    lib.qi_runtime_jin_invoke_bound_pod_v1.restype = ctypes.c_int32
+        lib.qi_runtime_jin_invoke_bound_pod_v1.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_int64,
+            ctypes.c_uint64,
+        ]
+        lib.qi_runtime_jin_invoke_bound_pod_v1.restype = ctypes.c_int32
 
-    lib.qi_runtime_jin_free_symbol.argtypes = [ctypes.c_int64]
-    lib.qi_runtime_jin_free_symbol.restype = ctypes.c_int32
+        lib.qi_runtime_jin_free_symbol.argtypes = [ctypes.c_int64]
+        lib.qi_runtime_jin_free_symbol.restype = ctypes.c_int32
 
     return lib
 
@@ -360,6 +384,12 @@ class CancelToken:
         self.close()
 
 
+def _check_native_limits(limits: Dict[str, Any]) -> None:
+    for key, value in limits.items():
+        if key not in ("timeout_ms", "max_instructions") or type(value) is not int or not 0 <= value < 2**63:
+            raise QiInvocationError({"code": "UnsupportedLimit", "stage": "invoke", "message": key})
+
+
 class BoundFunction:
     def __init__(self, lib: ctypes.CDLL, program_handle: int, fn_handle: int, signature: Dict[str, Any]):
         self._lib = lib
@@ -390,6 +420,10 @@ class BoundFunction:
             lim["max_execution_work"] = max_execution_work
         if max_value_work is not None:
             lim["max_value_work"] = max_value_work
+        if self._lib._native_jin:
+            _check_native_limits(lim)
+            value = self.invoke_bin(args, cancel_token=cancel_token, **lim)
+            return {"ok": True, "value": value, "outcome": "ok"}
         limits_bytes = json.dumps(lim).encode("utf-8") if lim else b""
         cancel_h = cancel_token.handle if cancel_token else 0
         payload = _take_json(
@@ -817,6 +851,10 @@ class RuleRegistry:
             lim["timeout_ms"] = timeout_ms
         if max_instructions is not None:
             lim["max_instructions"] = max_instructions
+        if self._lib._native_jin:
+            _check_native_limits(lim)
+            value = self.invoke_bin(tenant_id, function, args, cancel_token=cancel_token, **lim)
+            return {"ok": True, "value": value, "outcome": "ok"}
         req = json.dumps({
             "tenant_id": tenant_id,
             "function": function,
@@ -950,9 +988,13 @@ class QiRuntime:
         name: str = "src/main.qi",
         include_std: str = "auto",
     ) -> Program:
-        req = json.dumps({"name": name, "source": source, "include_std": include_std}).encode("utf-8")
         handle = ctypes.c_int64(0)
-        res = _take_json(self._lib, self._lib.qi_runtime_compile(req, len(req), ctypes.byref(handle)))
+        if self._lib._native_jin:
+            raw = source.encode("utf-8")
+            res = _take_json(self._lib, self._lib.qi_runtime_compile_source(raw, len(raw), ctypes.byref(handle)))
+        else:
+            req = json.dumps({"name": name, "source": source, "include_std": include_std}).encode("utf-8")
+            res = _take_json(self._lib, self._lib.qi_runtime_compile(req, len(req), ctypes.byref(handle)))
         if not res.get("ok") or handle.value <= 0:
             raise QiRuntimeError(res)
         return Program(self._lib, int(handle.value), res)
@@ -963,6 +1005,8 @@ class QiRuntime:
         *,
         include_std: str = "auto",
     ) -> Program:
+        if self._lib._native_jin:
+            raise QiRuntimeError({"code": "LegacyOnly", "stage": "compile_files", "message": "Requires the legacy C ABI"})
         req = json.dumps({"files": files, "include_std": include_std}).encode("utf-8")
         handle = ctypes.c_int64(0)
         res = _take_json(self._lib, self._lib.qi_runtime_compile(req, len(req), ctypes.byref(handle)))
@@ -978,6 +1022,12 @@ class QiRuntime:
         include_std: str = "auto",
     ) -> bytes:
         req = json.dumps({"name": name, "source": source, "include_std": include_std}).encode("utf-8")
+        if self._lib._native_jin:
+            req = json.dumps({"source": source}, ensure_ascii=False).encode("utf-8")
+            raw = _take_bytes(self._lib, self._lib.qi_runtime_compile_to_artifact(req, len(req)))
+            if raw.startswith(b"LYIBC\0"):
+                return raw
+            raise QiRuntimeError(json.loads(raw))
         res = _take_json(self._lib, self._lib.qi_runtime_compile_to_artifact(req, len(req)))
         if not res.get("ok"):
             raise QiRuntimeError(res)
@@ -1029,6 +1079,8 @@ class QiRuntime:
         *,
         payload_kind: str = "sources",
     ) -> Dict[str, Any]:
+        if self._lib._native_jin:
+            raise QiRuntimeError({"code": "LegacyOnly", "stage": "sign_rule", "message": "Requires the legacy C ABI"})
         req = json.dumps({
             "private_pkcs8_hex": private_pkcs8_hex,
             "tenant_id": tenant_id,
@@ -1045,6 +1097,8 @@ class QiRuntime:
         return int(self._lib.qi_runtime_live_handle_count())
 
     def math_route_frame(self, in_64: bytes) -> bytes:
+        if self._lib._native_jin:
+            raise QiRuntimeError({"code": "LegacyOnly", "stage": "math_route_frame", "message": "Requires the legacy C ABI"})
         """Evaluates Qi's unified 64B -> 32B `qi_std.math` router zero-JSON."""
         if len(in_64) != 64:
             raise ValueError("math_route_frame requires exactly 64 input bytes")
@@ -1067,6 +1121,8 @@ class QiRuntime:
         precision: int = 0,
         flags: int = 0,
     ) -> Dict[str, int]:
+        if self._lib._native_jin:
+            raise QiRuntimeError({"code": "LegacyOnly", "stage": "route_math_op", "message": "Requires the legacy C ABI"})
         """Packs a 64B `MathWorkloadFrame` and unpacks the 32B `MathRouteFrame`."""
         in_64 = struct.pack("<8q", workload_kind, payload_bytes, dim, rank, density_permille, device, precision, flags)
         backend, engine_id, status, reason_code = struct.unpack("<4q", self.math_route_frame(in_64))
@@ -1078,6 +1134,8 @@ class QiRuntime:
         }
 
     def load_jin_library(self, path: str, *, expected_sha256_hex: Optional[str] = None) -> "JinLibrary":
+        if self._lib._native_jin:
+            raise QiRuntimeError({"code": "LegacyOnly", "stage": "load_jin_library", "message": "Requires the legacy C ABI"})
         """Loads a native Jin v30.1 `lyi-cabi/1.0` shared library with mandatory contract handshake."""
         return JinLibrary(self._lib, path, expected_sha256_hex=expected_sha256_hex)
 

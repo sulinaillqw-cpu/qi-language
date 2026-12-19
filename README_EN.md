@@ -1,3 +1,16 @@
+# Qi 3.2.3-native
+
+Chinese sentences now emit compiler tokens directly. [HZDC1 input, pinyin and Wubi lookup](docs/HZDOC.md) work alongside UTF-8. Replay chooses the worker count automatically. Check `qi cpu-info` for the detected limits.
+
+Qi is a self-hosted bilingual programming language for deterministic policy evaluation and controlled application logic. The compiler is written in Qi. The native CLI, JIT and runtime use Jin. Building this Windows x64 toolchain requires PowerShell 7 plus the pinned Jin toolchain. Rust and Python are unnecessary for native builds and execution. The Python host integration (`sdk/python`) targets the current `qi_runtime_jin.dll`; other SDK directories (`dotnet`/`go`/`java`/`node`) still target the archived v1.9 Rust C ABI.
+
+`.qicart v3` binary zero-copy cartridge verification/loading is **fail-closed**: empty trusted keys are rejected (`rc=8`), comma-separated key rotation and `--revoked-key-ids` (`rc=9`) are enforced, and permission-allowlist requests (`--allow-permission`) fail closed (`rc=10`) because the 320B v3 header has no permissions manifest.
+
+Set `JIN_ROOT` to your authorized Jin installation and run `./native_bootstrap/build-native.ps1 -Verify`. Then run `./native_bootstrap/out/qi-native.exe run examples/中文购物.qi`. The prebuilt Windows package uses `bin/qi.exe`. See [build instructions](native_bootstrap/README.md) and [Chinese sentence grammar](docs/QUICKSTART.md).
+
+<details>
+<summary>Archived releases and historical benchmarks. These instructions predate the current native toolchain.</summary>
+
 # Qi (奇语言 / 鳍) v1.9.0
 
 **Qi** is a **deterministic, zero-`unsafe`, bounded-resource policy, rule, and controlled-application programming language** designed for bridging **human intent / business rules / AI guardrails ↔ computing systems** — paired with **Jin** (low-level computing ↔ hardware / native OS I/O & kernels) over a shared Typed IR, checked bytecode (`v10–v17`), and high-performance VM.
@@ -208,3 +221,5 @@ cargo test --workspace
 ```
 
 License: [MIT](LICENSE)
+
+</details>

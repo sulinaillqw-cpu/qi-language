@@ -8,6 +8,9 @@ module qi_runtime_jin version 1
 #   - `qi_runtime_invoke_view` (100% C ABI parity with Rust `qi_runtime_capi.dll`), `QI_BIN_ABI_V1`, `.qicart` v2 Ed25519
 #   - Official Projected-SoA + 4-way 64-bit SWAR Chinese Five-State Engine (`qi_runtime_hanzi5_*`)
 
+import replay from "./qi_replay.lyi"
+import scan from "./qi_hanzi_scan.lyi"
+import columns from "./qi_columns.lyi"
 import fm from "std/file_mmap.lyi"
 import sha from "std/qi_sha_jit_x64.lyi"
 import ed from "std/qi_ed25519_jit_x64.lyi"
@@ -1262,10 +1265,6 @@ func ensure_qic_compiler(sa: Int) -> Int
         n = load_int(lb, 0)
     end
     if n <= 0 then
-        raw = try_load_qic_file("F:\\qi语言\\native_bootstrap\\out\\qic_v2.lybc", lb)
-        n = load_int(lb, 0)
-    end
-    if n <= 0 then
         state_unlock(sa)
         return 0
     end
@@ -1307,12 +1306,22 @@ func ensure_qic_aot_run_fn(sa: Int) -> Int
     state_lock(sa)
     cached = load_int(st, 240)
     if cached == 0 then
-        var dh: Int = c_open("native_bootstrap/out/qic_v2_aot.dll")
-        if dh == 0 then
-            dh = c_open("qic_v2_aot.dll")
-        end
-        if dh == 0 then
-            dh = c_open("F:\\qi语言\\native_bootstrap\\out\\qic_v2_aot.dll")
+        var dh: Int = 0
+        var path_len: Int = load_int(st,184)
+        if path_len > 0 then
+            var path: Bytes = read_bytes_from_raw(load_int(st,176),path_len)
+            var i: Int = path_len
+            while i > 0 and to_int(byte_at(path,i - 1)) != 47 and to_int(byte_at(path,i - 1)) != 92 do
+                i = i - 1
+            end
+            if i > 0 then
+                dh = c_open(concat2(slice(path,0,i),"qic_v2_aot.dll"))
+            end
+        else
+            dh = c_open("native_bootstrap/out/qic_v2_aot.dll")
+            if dh == 0 then
+                dh = c_open("qic_v2_aot.dll")
+            end
         end
         if dh != 0 then
             var init_fn: Int = c_symbol(dh, "qi_runtime_aot_init")
@@ -1625,7 +1634,8 @@ export func qi_runtime_load_qicart_v2_file(
     end
     var pub_csv: Bytes = resolve_pubkey_csv(pub_raw)
     if q3.qicart_is_v3_buf(cb, clen) then
-        var vrc3: Int = q3.qicart_v3_verify_buf_hex(cb, clen, pub_csv, min_ver_seq, 33554432)
+        var enf_p3: Bool = byte_count(perms_csv) > 0
+        var vrc3: Int = q3.qicart_v3_verify_buf_policy(cb, clen, pub_csv, "", min_ver_seq, enf_p3, perms_csv, 33554432, false)
         if vrc3 != 0 then
             return write_qibuf_bytes(sret, concat3("{\"ok\":false,\"schema_version\":3,\"error\":\"qicart_v3_verify_failed\",\"code\":", int_bytes(vrc3), "}"))
         end
@@ -2253,9 +2263,6 @@ func ensure_hanzi5_full(sa: Int) -> Int
         if p == 0 then
             p = hz.hz5_load_file_raw_ptr("hanzi5_full.hz5")
         end
-        if p == 0 then
-            p = hz.hz5_load_file_raw_ptr("F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\hanzi5_full.hz5")
-        end
         if p != 0 then
             store_int(st, 232, p)
             hp_raw = p
@@ -2436,14 +2443,14 @@ export func qi_runtime_hanzi5_scan_swar(
     var pyt_b: Buffer = buffer_new(n_chars * 2 + 16)
     var _cp: Int = fm.os_copy_raw_to_buf(pyt_b, 0, col_pyt_ptr, n_chars * 2)
     if dual_mode == 0 then
-        return hz.scan_swar_q1_pytone(pyt_b, n_chars, target_pyt)
+        return scan.count(pyt_b,pyt_b,n_chars,target_pyt,0,false)
     end
     if col_wb_ptr == 0 then
         return -1
     end
     var wb_b: Buffer = buffer_new(n_chars * 4 + 16)
     var _cw: Int = fm.os_copy_raw_to_buf(wb_b, 0, col_wb_ptr, n_chars * 4)
-    return hz.scan_swar_q2_dual(pyt_b, wb_b, n_chars, target_pyt, target_wb2)
+    return scan.count(pyt_b,wb_b,n_chars,target_pyt,target_wb2,true)
 end
 
 export func qi_runtime_hanzi5_resolve_sense(word_id: Int, next_word_id: Int, env_dom: Int) -> Int
@@ -3856,332 +3863,7 @@ export func qi_runtime_replay_slice_worker(ctx_ptr: Int) -> Int
 end
 
 
-# ---- Parallel Raw-JSONL Replay Worker (parses JSONL + encodes wire + runs VM across 16 OS threads!) ----
-func rj_skip_ws(buf: Buffer, p: Int, end_p: Int) -> Int
-    var i: Int = p
-    while i < end_p do
-        var c: Int = to_int(buffer_get(buf, i))
-        if c == 32 or c == 9 or c == 10 or c == 13 then
-            i = i + 1
-        else
-            break
-        end
-    end
-    return i
-end
-
-func rj_hex_nib(c: Int) -> Int
-    if c >= 48 and c <= 57 then
-        return c - 48
-    end
-    if c >= 65 and c <= 70 then
-        return c - 55
-    end
-    if c >= 97 and c <= 102 then
-        return c - 87
-    end
-    return -1
-end
-
-func rj_parse_str(buf: Buffer, p_in: Int, end_p: Int, dst: Buffer, out_next: Buffer) -> Int
-    var p: Int = p_in + 1
-    var w: Int = 0
-    while p < end_p do
-        var c: Int = to_int(buffer_get(buf, p))
-        if c == 34 then
-            store_int(out_next, 0, p + 1)
-            return w
-        end
-        if c == 92 and p + 1 < end_p then
-            var nx: Int = to_int(buffer_get(buf, p + 1))
-            if nx == 117 and p + 5 < end_p then
-                var h0: Int = rj_hex_nib(to_int(buffer_get(buf, p + 2)))
-                var h1: Int = rj_hex_nib(to_int(buffer_get(buf, p + 3)))
-                var h2: Int = rj_hex_nib(to_int(buffer_get(buf, p + 4)))
-                var h3: Int = rj_hex_nib(to_int(buffer_get(buf, p + 5)))
-                if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0 then
-                    var cp: Int = h0 * 4096 + h1 * 256 + h2 * 16 + h3
-                    if cp < 128 then
-                        buffer_set(dst, w, to_byte(cp))
-                        w = w + 1
-                    else
-                        if cp < 2048 then
-                            buffer_set(dst, w, to_byte(192 + bit_shr(cp, 6)))
-                            buffer_set(dst, w + 1, to_byte(128 + bit_and(cp, 63)))
-                            w = w + 2
-                        else
-                            buffer_set(dst, w, to_byte(224 + bit_shr(cp, 12)))
-                            buffer_set(dst, w + 1, to_byte(128 + bit_and(bit_shr(cp, 6), 63)))
-                            buffer_set(dst, w + 2, to_byte(128 + bit_and(cp, 63)))
-                            w = w + 3
-                        end
-                    end
-                    p = p + 6
-                    continue
-                end
-            end
-            if nx == 110 then
-                buffer_set(dst, w, to_byte(10))
-            else
-                if nx == 114 then
-                    buffer_set(dst, w, to_byte(13))
-                else
-                    if nx == 116 then
-                        buffer_set(dst, w, to_byte(9))
-                    else
-                        if nx == 98 then
-                            buffer_set(dst, w, to_byte(8))
-                        else
-                            if nx == 102 then
-                                buffer_set(dst, w, to_byte(12))
-                            else
-                                buffer_set(dst, w, to_byte(nx))
-                            end
-                        end
-                    end
-                end
-            end
-            w = w + 1
-            p = p + 2
-        else
-            buffer_set(dst, w, to_byte(c))
-            w = w + 1
-            p = p + 1
-        end
-    end
-    store_int(out_next, 0, p)
-    return w
-end
-
-func rj_skip_val(buf: Buffer, p_in: Int, end_p: Int) -> Int
-    var p: Int = rj_skip_ws(buf, p_in, end_p)
-    if p >= end_p then
-        return p
-    end
-    var c: Int = to_int(buffer_get(buf, p))
-    if c == 34 then
-        p = p + 1
-        while p < end_p do
-            var ch: Int = to_int(buffer_get(buf, p))
-            if ch == 92 then
-                p = p + 2
-            else
-                if ch == 34 then
-                    return p + 1
-                end
-                p = p + 1
-            end
-        end
-        return p
-    end
-    if c == 123 or c == 91 then
-        var depth: Int = 0
-        var in_s: Bool = false
-        while p < end_p do
-            var ch2: Int = to_int(buffer_get(buf, p))
-            if in_s then
-                if ch2 == 92 then
-                    p = p + 2
-                else
-                    if ch2 == 34 then
-                        in_s = false
-                    end
-                    p = p + 1
-                end
-            else
-                if ch2 == 34 then
-                    in_s = true
-                else
-                    if ch2 == 123 or ch2 == 91 then
-                        depth = depth + 1
-                    else
-                        if ch2 == 125 or ch2 == 93 then
-                            depth = depth - 1
-                            if depth == 0 then
-                                return p + 1
-                            end
-                        end
-                    end
-                end
-                p = p + 1
-            end
-        end
-        return p
-    end
-    while p < end_p do
-        var ch3: Int = to_int(buffer_get(buf, p))
-        if ch3 == 44 or ch3 == 125 or ch3 == 93 or ch3 == 32 or ch3 == 9 or ch3 == 10 or ch3 == 13 then
-            return p
-        end
-        p = p + 1
-    end
-    return p
-end
-
-func rj_count_items(buf: Buffer, open_p: Int, end_p: Int) -> Int
-    var p: Int = rj_skip_ws(buf, open_p + 1, end_p)
-    if p >= end_p then
-        return 0
-    end
-    var ch: Int = to_int(buffer_get(buf, p))
-    if ch == 125 or ch == 93 then
-        return 0
-    end
-    var cnt: Int = 0
-    var is_obj: Bool = to_int(buffer_get(buf, open_p)) == 123
-    while p < end_p do
-        if is_obj then
-            p = rj_skip_val(buf, p, end_p)
-            p = rj_skip_ws(buf, p, end_p)
-            if p < end_p and to_int(buffer_get(buf, p)) == 58 then
-                p = p + 1
-            end
-        end
-        p = rj_skip_val(buf, p, end_p)
-        cnt = cnt + 1
-        p = rj_skip_ws(buf, p, end_p)
-        if p < end_p and to_int(buffer_get(buf, p)) == 44 then
-            p = rj_skip_ws(buf, p + 1, end_p)
-        else
-            break
-        end
-    end
-    return cnt
-end
-
-func rj_encode_val(buf: Buffer, p_in: Int, end_p: Int, wire: Buffer, wpos: Int, next_box: Buffer, tmp: Buffer) -> Int
-    var p: Int = rj_skip_ws(buf, p_in, end_p)
-    if p >= end_p then
-        store_int(next_box, 0, p)
-        return wpos
-    end
-    var c: Int = to_int(buffer_get(buf, p))
-    if c == 34 then
-        var slen: Int = rj_parse_str(buf, p, end_p, tmp, next_box)
-        return bw.wire_put_str_buf(wire, wpos, tmp, 0, slen)
-    end
-    if c == 116 then
-        store_int(next_box, 0, p + 4)
-        return bw.wire_put_bool(wire, wpos, true)
-    end
-    if c == 102 then
-        store_int(next_box, 0, p + 5)
-        return bw.wire_put_bool(wire, wpos, false)
-    end
-    if c == 110 then
-        store_int(next_box, 0, p + 4)
-        return bw.wire_put_none(wire, wpos)
-    end
-    if c == 123 then
-        var fcnt: Int = rj_count_items(buf, p, end_p)
-        var wp: Int = bw.wire_put_struct_named(wire, wpos, fcnt)
-        p = rj_skip_ws(buf, p + 1, end_p)
-        var k: Int = 0
-        while k < fcnt and p < end_p do
-            var klen: Int = rj_parse_str(buf, p, end_p, tmp, next_box)
-            p = rj_skip_ws(buf, load_int(next_box, 0), end_p)
-            if p < end_p and to_int(buffer_get(buf, p)) == 58 then
-                p = p + 1
-            end
-            wp = bw.wire_put_raw_str(wire, wp, buffer_bytes(tmp, 0, klen))
-            wp = rj_encode_val(buf, p, end_p, wire, wp, next_box, tmp)
-            p = rj_skip_ws(buf, load_int(next_box, 0), end_p)
-            if p < end_p and to_int(buffer_get(buf, p)) == 44 then
-                p = rj_skip_ws(buf, p + 1, end_p)
-            end
-            k = k + 1
-        end
-        if p < end_p and to_int(buffer_get(buf, p)) == 125 then
-            p = p + 1
-        end
-        store_int(next_box, 0, p)
-        return wp
-    end
-    if c == 91 then
-        var lcnt: Int = rj_count_items(buf, p, end_p)
-        var wp2: Int = bw.wire_put_list(wire, wpos, lcnt)
-        p = rj_skip_ws(buf, p + 1, end_p)
-        var j: Int = 0
-        while j < lcnt and p < end_p do
-            wp2 = rj_encode_val(buf, p, end_p, wire, wp2, next_box, tmp)
-            p = rj_skip_ws(buf, load_int(next_box, 0), end_p)
-            if p < end_p and to_int(buffer_get(buf, p)) == 44 then
-                p = rj_skip_ws(buf, p + 1, end_p)
-            end
-            j = j + 1
-        end
-        if p < end_p and to_int(buffer_get(buf, p)) == 93 then
-            p = p + 1
-        end
-        store_int(next_box, 0, p)
-        return wp2
-    end
-    var neg: Bool = false
-    if c == 45 then
-        neg = true
-        p = p + 1
-    end
-    var acc: Int = 0
-    while p < end_p do
-        var d: Int = to_int(buffer_get(buf, p))
-        if d >= 48 and d <= 57 then
-            acc = acc * 10 + (d - 48)
-            p = p + 1
-        else
-            break
-        end
-    end
-    if neg then
-        acc = 0 - acc
-    end
-    store_int(next_box, 0, p)
-    return bw.wire_put_int(wire, wpos, acc)
-end
-
-func rj_find_key(buf: Buffer, line_s: Int, line_e: Int, key: Bytes) -> Int
-    var kl: Int = byte_count(key)
-    var p: Int = line_s
-    var depth: Int = 0
-    while p + kl + 3 < line_e do
-        var c: Int = to_int(buffer_get(buf, p))
-        if c == 123 or c == 91 then
-            depth = depth + 1
-            p = p + 1
-        else
-            if c == 125 or c == 93 then
-                depth = depth - 1
-                p = p + 1
-            else
-                if c == 34 and depth == 1 then
-                    var ok: Bool = true
-                    var k: Int = 0
-                    while k < kl do
-                        if buffer_get(buf, p + 1 + k) != byte_at(key, k) then
-                            ok = false
-                            break
-                        end
-                        k = k + 1
-                    end
-                    if ok and to_int(buffer_get(buf, p + 1 + kl)) == 34 then
-                        var q: Int = rj_skip_ws(buf, p + 2 + kl, line_e)
-                        if q < line_e and to_int(buffer_get(buf, q)) == 58 then
-                            return rj_skip_ws(buf, q + 1, line_e)
-                        end
-                    end
-                    p = rj_skip_val(buf, p, line_e)
-                else
-                    if c == 34 then
-                        p = rj_skip_val(buf, p, line_e)
-                    else
-                        p = p + 1
-                    end
-                end
-            end
-        end
-    end
-    return -1
-end
-
+# ---- Parallel Raw-JSONL Replay Worker (parses JSONL + encodes wire + runs VM across available OS threads) ----
 # ctx_ptr layout (64B = 8 x i64):
 #   [0]=prog_os, [8]=jsonl_os, [16]=byte_start, [24]=byte_end,
 #   [32]=in:default_fid / out:row_cnt, [40]=in:max_insts / out:first_err,
@@ -4205,246 +3887,19 @@ export func qi_runtime_replay_jsonl_worker(ctx_ptr: Int) -> Int
         write_u64_raw(ctx_ptr + 56, 0)
         return 0
     end
-    var prog: Buffer = raw_buffer_view(prog_p)
-    var dbuf: Buffer = raw_buffer_view(jsonl_p)
-    var ws: Buffer = kv.vm_full_new_scaled(2097152, 2)
-    var wire: Buffer = buffer_new(32768)
-    var out_buf: Buffer = buffer_new(16384)
-    var tmp_str: Buffer = buffer_new(16384)
-    var exp_str_buf: Buffer = buffer_new(16384)
-    var wb: Buffer = buffer_new(8)
-    var next_box: Buffer = buffer_new(8)
-    var cbox: Buffer = buffer_new(8)
-    buffer_set(cbox, 0, to_byte(0))
-    var last_fn: Bytes = ""
-    var last_fid: Int = def_fid
-    var rows: Int = 0
-    var passed: Int = 0
-    var failed: Int = 0
-    var first_err: Int = 0
-    var lp: Int = b_start
-    while lp < b_end do
-        var ls: Int = lp
-        while lp < b_end and to_int(buffer_get(dbuf, lp)) != 10 do
-            lp = lp + 1
-        end
-        var le: Int = lp
-        if lp < b_end then
-            lp = lp + 1
-        end
-        var s_ws: Int = rj_skip_ws(dbuf, ls, le)
-        if s_ws < le and to_int(buffer_get(dbuf, s_ws)) == 123 then
-            var fid: Int = def_fid
-            var fpos: Int = rj_find_key(dbuf, s_ws, le, "function")
-            if fpos >= 0 and to_int(buffer_get(dbuf, fpos)) == 34 then
-                var flen: Int = rj_parse_str(dbuf, fpos, le, tmp_str, next_box)
-                var fname: Bytes = buffer_bytes(tmp_str, 0, flen)
-                if byte_count(last_fn) == flen and bytes_eq_b(last_fn, fname) then
-                    fid = last_fid
-                else
-                    fid = kv.lybc_find_function(prog, fname)
-                    last_fn = fname
-                    last_fid = fid
-                end
-            end
-            if fid < 0 then
-                failed = failed + 1
-                rows = rows + 1
-                if first_err == 0 then
-                    first_err = 9001
-                end
-                continue
-            end
-            var exp_kind: Int = 0
-            var exp_allow: Int = -1
-            var exp_int: Int = 0
-            var exp_slen: Int = 0
-            var epos: Int = rj_find_key(dbuf, s_ws, le, "expected")
-            if epos >= 0 then
-                var ech: Int = to_int(buffer_get(dbuf, epos))
-                if ech == 123 then
-                    var eend: Int = rj_skip_val(dbuf, epos, le)
-                    var apos_e: Int = rj_find_key(dbuf, epos, eend, "allow")
-                    if apos_e >= 0 then
-                        if to_int(buffer_get(dbuf, apos_e)) == 116 then
-                            exp_kind = 1
-                            exp_allow = 1
-                        else
-                            if to_int(buffer_get(dbuf, apos_e)) == 102 then
-                                exp_kind = 1
-                                exp_allow = 0
-                            end
-                        end
-                    end
-                else
-                    if ech == 116 then
-                        exp_kind = 1
-                        exp_allow = 1
-                    else
-                        if ech == 102 then
-                            exp_kind = 1
-                            exp_allow = 0
-                        else
-                            if ech == 34 then
-                                exp_kind = 3
-                                exp_slen = rj_parse_str(dbuf, epos, le, exp_str_buf, next_box)
-                            else
-                                if ech == 45 or (ech >= 48 and ech <= 57) then
-                                    var eneg: Bool = false
-                                    var ep_i: Int = epos
-                                    if ech == 45 then
-                                        eneg = true
-                                        ep_i = ep_i + 1
-                                    end
-                                    var eacc: Int = 0
-                                    while ep_i < le do
-                                        var edig: Int = to_int(buffer_get(dbuf, ep_i))
-                                        if edig >= 48 and edig <= 57 then
-                                            eacc = eacc * 10 + (edig - 48)
-                                            ep_i = ep_i + 1
-                                        else
-                                            break
-                                        end
-                                    end
-                                    if eneg then
-                                        eacc = 0 - eacc
-                                    end
-                                    exp_kind = 2
-                                    exp_int = eacc
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-            var arg_p: Int = rj_find_key(dbuf, s_ws, le, "args")
-            var wpos: Int = 0
-            if arg_p >= 0 and to_int(buffer_get(dbuf, arg_p)) == 91 then
-                var acnt: Int = rj_count_items(dbuf, arg_p, le)
-                buffer_set(wire, 0, to_byte(1))
-                buffer_set(wire, 1, to_byte(bit_and(acnt, 255)))
-                buffer_set(wire, 2, to_byte(bit_and(bit_shr(acnt, 8), 255)))
-                buffer_set(wire, 3, to_byte(bit_and(bit_shr(acnt, 16), 255)))
-                buffer_set(wire, 4, to_byte(bit_and(bit_shr(acnt, 24), 255)))
-                wpos = 5
-                var ap: Int = rj_skip_ws(dbuf, arg_p + 1, le)
-                var ai: Int = 0
-                while ai < acnt and ap < le do
-                    wpos = rj_encode_val(dbuf, ap, le, wire, wpos, next_box, tmp_str)
-                    ap = rj_skip_ws(dbuf, load_int(next_box, 0), le)
-                    if ap < le and to_int(buffer_get(dbuf, ap)) == 44 then
-                        ap = rj_skip_ws(dbuf, ap + 1, le)
-                    end
-                    ai = ai + 1
-                end
-            else
-                buffer_set(wire, 0, to_byte(1))
-                buffer_set(wire, 1, to_byte(0))
-                buffer_set(wire, 2, to_byte(0))
-                buffer_set(wire, 3, to_byte(0))
-                buffer_set(wire, 4, to_byte(0))
-                wpos = 5
-            end
-            rows = rows + 1
-            var rc: Int = kv.lybc_exec_bin(prog, ws, fid, wire, 0, wpos, out_buf, 0, 16384, wb, max_ins, 0, cbox)
-            if rc != 0 then
-                failed = failed + 1
-                if first_err == 0 then
-                    first_err = 1000 + rc
-                end
-            else
-                var olen: Int = load_int(wb, 0)
-                if exp_kind > 0 then
-                    var ok_match: Bool = true
-                    if olen < 3 or to_int(buffer_get(out_buf, 0)) != 1 or to_int(buffer_get(out_buf, 1)) != 0 then
-                        ok_match = false
-                    else
-                        var tag0: Int = to_int(buffer_get(out_buf, 2))
-                        if exp_kind == 1 then
-                            if tag0 == 8 and olen >= 12 then
-                                var f0_nlen: Int = to_int(buffer_get(out_buf, 7)) + to_int(buffer_get(out_buf, 8)) * 256 + to_int(buffer_get(out_buf, 9)) * 65536
-                                var bpos: Int = 11 + f0_nlen
-                                if bpos < olen then
-                                    var got_a: Int = 0
-                                    if to_int(buffer_get(out_buf, bpos)) == 2 then
-                                        got_a = 1
-                                    end
-                                    if got_a != exp_allow then
-                                        ok_match = false
-                                    end
-                                else
-                                    ok_match = false
-                                end
-                            else
-                                if tag0 == 7 and olen >= 8 then
-                                    var got_a7: Int = 0
-                                    if to_int(buffer_get(out_buf, 7)) == 2 then
-                                        got_a7 = 1
-                                    end
-                                    if got_a7 != exp_allow then
-                                        ok_match = false
-                                    end
-                                else
-                                    if tag0 == 1 or tag0 == 2 then
-                                        var got_b: Int = 0
-                                        if tag0 == 2 then
-                                            got_b = 1
-                                        end
-                                        if got_b != exp_allow then
-                                            ok_match = false
-                                        end
-                                    else
-                                        ok_match = false
-                                    end
-                                end
-                            end
-                        else
-                            if exp_kind == 2 then
-                                if tag0 != 3 or olen < 11 or load_int(out_buf, 3) != exp_int then
-                                    ok_match = false
-                                end
-                            else
-                                if tag0 != 5 or olen < 7 then
-                                    ok_match = false
-                                else
-                                    var got_sl: Int = to_int(buffer_get(out_buf, 3)) + to_int(buffer_get(out_buf, 4)) * 256 + to_int(buffer_get(out_buf, 5)) * 65536 + to_int(buffer_get(out_buf, 6)) * 16777216
-                                    if got_sl != exp_slen or olen < 7 + got_sl then
-                                        ok_match = false
-                                    else
-                                        var si_w: Int = 0
-                                        while si_w < got_sl do
-                                            if buffer_get(out_buf, 7 + si_w) != buffer_get(exp_str_buf, si_w) then
-                                                ok_match = false
-                                                break
-                                            end
-                                            si_w = si_w + 1
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                    if ok_match then
-                        passed = passed + 1
-                    else
-                        failed = failed + 1
-                    end
-                else
-                    passed = passed + 1
-                end
-            end
-        end
-    end
-    write_u64_raw(ctx_ptr + 32, rows)
-    write_u64_raw(ctx_ptr + 40, first_err)
-    write_u64_raw(ctx_ptr + 48, passed)
-    write_u64_raw(ctx_ptr + 56, failed)
+    var stats: Buffer = buffer_new(32)
+    var rc: Int = replay.run_rows(raw_buffer_view(prog_p), raw_buffer_view(jsonl_p), b_start, b_end, def_fid, max_ins, load_int(cmeta,48) == 0, stats)
+    var copied: Int = fm.os_copy_buf_to_raw(ctx_ptr+32,stats,0,32)
     return 0
 end
 
+# A versioned symbol prevents an older DLL from silently using allow-only checks.
+export func qi_runtime_replay_strict_worker(ctx_ptr: Int) -> Int
+    return qi_runtime_replay_jsonl_worker(ctx_ptr)
+end
 
 # ---- Multi-Core Zero-Rust Test Suite Worker (`LPTHREAD_START_ROUTINE` C ABI) ----
-# Compiles and executes bundled `.qi` test files across up to 16 concurrent OS threads (0% Rust!).
+# Compiles and executes bundled `.qi` test files across available OS threads (0% Rust!).
 # ctx_ptr layout (64 bytes, 8 x i64):
 #   [0]  qic_prog_hdr_ptr   (persisted Buffer header of loaded `qic_v2.lybc`)
 #   [8]  src_blob_hdr_ptr   (persisted Buffer header of concatenated bundled `.qi` sources)
@@ -4647,7 +4102,10 @@ export func qi_runtime_test_slice_worker(ctx_ptr: Int) -> Int
                     end
                 end
             else
-                passed = passed + 1
+                failed = failed + 1
+                if first_err == 0 then
+                    first_err = 600000 + fi
+                end
             end
         end
         fi = fi + 1
@@ -4812,8 +4270,8 @@ export func qi_runtime_dlut_exec_prog_soa(
     end
     var n_in: Int = dlut.dlut_n_inputs(d)
     var n_out: Int = dlut.dlut_n_outputs(d)
-    var in_soa: Buffer = buffer_new(n_in * n_items * 8 + 64)
-    var out_soa: Buffer = buffer_new(n_out * n_items * 8 + 64)
+    var in_soa: Buffer = columns.aligned(n_in * n_items * 8 + 64)
+    var out_soa: Buffer = columns.aligned(n_out * n_items * 8 + 64)
     copy_raw_to_buf_fast(st, in_soa, in_soa_ptr, n_in * n_items * 8)
     var pi_ws: Buffer = buffer_new(16 * 8)
     var po_ws: Buffer = buffer_new(8 * 8)
@@ -4838,7 +4296,7 @@ end
 
 export func qi_runtime_agent_spec_card(sret: Int) -> Int
     var _sa: Int = ensure_state()
-    var card: Bytes = "{\"ok\":true,\"language\":\"Qi\",\"version\":\"2.8.0-native\",\"zero_rust\":true,\"zero_crt\":true,\"artifact_version\":17,\"bilingual\":[\"en\",\"zh\"],\"core_pillars\":[\"policy_table\",\"layout_c_pod\",\"bytes_view_auto_ac\",\"wx_jit_x64\",\"avx512f_dlut1\",\"hz54_hanzi5\",\"qicart_v2_ed25519\",\"node_vault_markov2\"],\"safety\":[\"zero_unsafe\",\"deterministic_fuel\",\"deadline_cancel\",\"zero_handle_leak\",\"strict_wx\"]}"
+    var card: Bytes = "{\"ok\":true,\"language\":\"Qi\",\"version\":\"3.2.3-native\",\"zero_rust\":true,\"zero_crt\":true,\"artifact_version\":17,\"cartridge_formats\":[\"v2-json\",\"v3-binary-zerocopy\"],\"bilingual\":[\"en\",\"zh\"],\"core_pillars\":[\"policy_table\",\"layout_c_pod\",\"bytes_view_auto_ac\",\"wx_jit_x64\",\"avx512f_dlut1\",\"hz54_hanzi5\",\"hzdoc_world\",\"qicart_v3_binary_zerocopy\",\"node_vault_markov2\",\"zh_tn\",\"speech_guard\"],\"safety\":[\"zero_unsafe\",\"deterministic_fuel\",\"deadline_cancel\",\"zero_handle_leak\",\"strict_wx\",\"fail_closed_cartridge_trust\"]}"
     return write_qibuf_bytes(sret, card)
 end
 
@@ -4910,7 +4368,7 @@ export func qi_runtime_verify_qicart_v2_json(sret: Int, req_ptr: Int, req_len: I
     var revoked: Bytes = json_get_str(req, "revoked_key_ids_csv")
     var min_seq: Int = json_get_int(req, "min_version_seq", 1)
     var perms: Bytes = json_get_str(req, "allowed_permissions_csv")
-    var allow_self: Bool = byte_count(trusted) == 0
+    var allow_self: Bool = false
     var cart_bytes: Bytes = ""
     if byte_count(cpath) > 0 then
         var mh: Buffer = fm.mmap_open_ro(cpath)
@@ -4937,7 +4395,7 @@ export func qi_runtime_verify_qicart_v2_json(sret: Int, req_ptr: Int, req_len: I
             buffer_set(cb3, i3, byte_at(cart_bytes, i3))
             i3 = i3 + 1
         end
-        return write_qibuf_bytes(sret, q3.qicart_v3_inspect_json(cb3, cblen, trusted, min_seq))
+        return write_qibuf_bytes(sret, q3.qicart_v3_inspect_json_policy(cb3, cblen, trusted, revoked, min_seq, byte_count(perms) > 0, perms, allow_self))
     end
     var pol: Buffer = qc.qicart_policy_new(trusted, revoked, min_seq, byte_count(perms) > 0, perms, 16777216, allow_self)
     var ver: Buffer = qc.qicart_verify_bytes(cart_bytes, pol)

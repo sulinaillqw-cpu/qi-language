@@ -1,0 +1,118 @@
+lyi 0.53.0-self-dev language=v49.0 target=windows-x64
+Jin SHA256 88D99CD4F16CC0FE4A5FF26371D20798D000838DA1DCA13BB3634F1956D7FB37 stdlib 5E0968593E174E9047B3D62B25F6C87B93F44A572CD396E798682DB360B16923
+BUILD_OK ver=17 bytes=961512 out=<source>\target\native-build-1f0ea62c-eb27-4d5f-a2e3-34377ad16822/c1.lybc
+OK_COMPILE bytes=961512 insts=141332415 ms=1125
+OK_COMPILE bytes=961512 insts=141332415 ms=1212
+BOOTSTRAP_OK C2=C3 SHA256=C3D7EBEBF897AA59EF449912B2020C6A926AFE65D7BB3E2CBAC3B487FEC04ACE
+AOT_GEN_OK fns=194 insts=52460 uniq_strs=693 sp_bytes=17996 out_bytes=1070888 elapsed_ms=52
+=== [1/14] PE IAT Purity & Footprint Check (0% Rust / 0% Python / 0% CRT) ===
+  OK <source>\native_bootstrap\out\qi-native.exe: 8732672 B | IAT=["kernel32.dll", "shell32.dll"]
+  OK <source>\native_bootstrap\out\qi_runtime_jin.dll: 2116608 B | IAT=["kernel32.dll", "shell32.dll"]
+  OK <source>\native_bootstrap\out\qic_v2_aot.dll: 2176000 B | IAT=["kernel32.dll", "shell32.dll"]
+  OK <source>\native_bootstrap\out\qi_lybc_aot_to_jin.exe: 775680 B | IAT=["kernel32.dll", "shell32.dll"]
+  OK <source>\native_bootstrap\out\qi_verify_native.exe: 1504768 B | IAT=["kernel32.dll", "shell32.dll"]
+  OK <source>\native_bootstrap\out\bench_capi_head2head.exe: 332288 B | IAT=["kernel32.dll", "shell32.dll"]
+  OK <source>\native_bootstrap\out\qi_harness_workers.dll: 112640 B | IAT=["kernel32.dll", "shell32.dll"]
+  OK <source>\native_bootstrap\out\qi_build_hanzi5.exe: 1111040 B | IAT=["kernel32.dll", "shell32.dll"]
+=== [2/14] CLI Core Commands & Chinese Bilingual Identity ===
+qi 3.2.1-native (0% Rust, 0% CRT, .qicart v3 Zero-Copy + 4B AVX2 Teddy AcDfa + zh_tn + speech_guard + CN jin-bridge + Cooperative async/await + Native AOT/Baremetal + HZ55 Physics + QIOS v7 + net_policy + Universal AVX-512F DLUT1, latest artifact v17)
+HANZI5_OK encoded=65536 enc16_ns=56 q1_hits=8192 q1_ps_per_char=190 q2_hits=8192 q2_ps_per_char=480 scans=200 q1_total_ns=2493900 q2_total_ns=6299600 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1
+HANZI5_WORD term=银行 tier=L2 pinyin=yin2 hang2 domain=finance gloss="办理存贷款、转账与结算业务的金融机构"
+HANZI5_DISAMBIG spans=11 latency_ns=150700
+  [0] 我 (L1_CHAR) pinyin=wo3 gloss="I; me; my"
+  [1] 在 (L1_CHAR) pinyin=zai4 gloss="to exist; to be alive; (of sb or sth) to be (located) at; (used before a verb to indicate an act"
+  [2] 银行 (L2_WORD) pinyin=yin2 hang2 domain=finance gloss="办理存贷款、转账与结算业务的金融机构"
+  [3] 行走 (L2_WORD) pinyin=xing2 zou3 domain=action gloss="迈步前行；走动"
+  [4] 听 (L1_CTX_RESOLVED) pinyin=ting1 gloss="倾听声音或音乐"
+  [5] 音乐 (L2_WORD) pinyin=yin1 yue4 domain=general gloss="有节奏、旋律与和声的艺术声音"
+  [6] 感到 (L2_WORD) pinyin=gan3 dao4 domain=general gloss="to feel; to sense; to perceive"
+  [7] 快乐 (L2_WORD) pinyin=kuai4 le4 domain=general gloss="感到高兴、愉悦与满足"
+  [8] 重复 (L2_WORD) pinyin=chong2 fu4 domain=code|action gloss="再次出现或反复执行相同操作"
+  [9] 测量 (L2_WORD) pinyin=ce4 liang2 domain=general gloss="survey; to measure; to gauge; to determine"
+  [10] 重量 (L2_WORD) pinyin=zhong4 liang4 domain=hw gloss="物体所受重力的大小"
+HANZI5_NORM text="DROP TABLE 删除资料库" zw_stripped=0 fw_folded=10 trad_simplified=3 cjk_chars=5 latency_ns=174
+DAEMON_JQN1_OK pkt_bytes=28 verify_rc=0 cpus=32
+c3d7ebebf897aa59ef449912b2020c6a926afe65d7bb3e2cbac3b487fec04ace
+=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ===
+TEST_SUMMARY passed=32 failed=0 discovered=32 elapsed_ms=593
+=== [4/14] All 10/10 libraries/qi_ext/* Official Extension Packages ===
+  hanzi5: TEST_SUMMARY passed=4 failed=0 discovered=4 elapsed_ms=942
+  compute_policy: TEST_SUMMARY passed=1 failed=0 discovered=1 elapsed_ms=41
+  curriculum: TEST_SUMMARY passed=1 failed=0 discovered=1 elapsed_ms=36
+  code_lint: TEST_SUMMARY passed=1 failed=0 discovered=1 elapsed_ms=22
+  guardrails: TEST_SUMMARY passed=2 failed=0 discovered=2 elapsed_ms=291
+  ui_workbench: TEST_SUMMARY passed=2 failed=0 discovered=2 elapsed_ms=82
+  agent_core: TEST_SUMMARY passed=1 failed=0 discovered=1 elapsed_ms=42
+  net_policy: TEST_SUMMARY passed=1 failed=0 discovered=1 elapsed_ms=27
+  zh_tn: TEST_SUMMARY passed=1 failed=0 discovered=1 elapsed_ms=62
+  speech_guard: TEST_SUMMARY passed=1 failed=0 discovered=1 elapsed_ms=99
+=== [5/14] 6-Domain AI Security Pack Golden Replay (26/26) ===
+policies\golden_ai_agent_security_pack.jsonl {"ok":true,"engine":"qi-native-v2-zero-rust","rows":26,"passed":26,"failed":0,"jobs":1,"exec_us":2353,"total_us":161093,"rps":11049}
+=== [6/14] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ===
+  ZERO_RUST_ZERO_PYTHON_SDK_GATE_OK live_handles=0 caps=511 ed_tier=2 intent_frame=[1, 1, 0, 902, 3, 0, 0, 2]
+=== [7/14] Full 103,575-Char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT) ===
+HANZI5_OK encoded=65536 enc16_ns=63 q1_hits=8192 q1_ps_per_char=253 q2_hits=8192 q2_ps_per_char=555 scans=200 q1_total_ns=3328500 q2_total_ns=7275000 sense_fin=10 sense_riv=11 sense_ambig=0 hz5_l1=20992 hz5_l2=127904 hz5_l3=82583 crc_ok=1 ver=5 l2b=7801 sha256_ok=1
+INTENT_BENCH_OK cases=6/6 db_chars=103575 db_words=127904 jit_batch_size=6 jit_batches=100000 wx_jit_ns=21 e2e_ns=31313
+=== [8/14] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ===
+CRYPTO_CAPS=511 FLAGS=[BMI1 BMI2 ADX AVX2 AVX512F AVX512_IFMA_VL SHA_NI SSSE3_SSE41] ED25519_TIER=2
+SHA256_20KB_NS shani=10276 wx_scalar=39140 | SHA512_256B_NS jit_bmi2=686
+ED25519_SINGLE_NS t0=38293 t1=36479 t2=25476
+ED25519_BATCH_AMORTIZED_NS n16=12835 n32=12290 n64=11964
+CRYPTO_BENCH_OK
+=== [9/14] Unified Chinese Full-Stack Gate (HZ54-Turbo ver=5 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ===
+HZDOC_ENCODE_OK chars=2270 utf8_bytes=3534 hzdoc_bytes=4672 size_pct=132 out=<temp>\qi_v25_hzdoc_gate-e84f5f79-7361-47bd-a2b3-43b04c04c64b\smart_ops_intent_zh.hzdoc
+HZDOC_INFO chars=2270 utf8_bytes=3534 hzdoc_bytes=4672 crc_ok=1 sha256_ok=1 has_soa=0
+BUILD_OK ver=17 bytes=3627 out=<temp>\qi_v25_hzdoc_gate-e84f5f79-7361-47bd-a2b3-43b04c04c64b\ops_utf8.lybc
+BUILD_OK ver=17 bytes=3627 out=<temp>\qi_v25_hzdoc_gate-e84f5f79-7361-47bd-a2b3-43b04c04c64b\ops_hzdoc.lybc
+  HZDOC_BITEXACT_LYBC_PARITY_OK sha256=455b419566792c12c3d9b151c59688664f248e73cb59fae57703447650d135fc
+INTENT_OK decision=CONFIRM level=2 risk=780 reason=205 budget=50000 action=扩容 target=推理节点 conf=952 typo_fixed=1 evasion=0 amount=16 ambig=2 schema=CUSTOM norm="帮我扩荣一下推里节点16张卡" norm_ns=21800 align_ns=345500 jit_ns=43 wx_jit=1
+HZ54_FUZZY input=舞台中文 resolved=五态中文 corrected=1 score=537 dom=35
+HZ54_FUZZY input=中文代购 resolved=中文架构 corrected=1 score=438 dom=2081
+HZDOC_ENCODE_OK chars=87 utf8_bytes=153 hzdoc_bytes=320 size_pct=209 out=<temp>\qi_v25_hzdoc_gate-e84f5f79-7361-47bd-a2b3-43b04c04c64b\zh_std_test.hzdoc
+  ZH_STDLIB_HZDOC_RUN_OK rc=0
+  ZH_DIAG_FIVE_STATE_TYPO_HINT_OK
+=== [10/14] Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1) ===
+DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=16 outputs=6 rules=27 preds=68 out0_bounds=[0..4] avx512=1 code_bytes=2219 lift_us=125 jit_us=352
+  PCC_CERT bytes=2463 sign_us=462 verify_us=47 tamper_3of3=PASS parity_3way=73/73
+  SIMD_BATCH items_total=16384000 total_ns=53531700 ns_per_batch=26765
+  THROUGHPUT_1T avx512_simd=306M_RPS (3267 ps/op) vs scalar_wx_jit=30M_RPS (33297 ps/op) speedup=1019x/100
+QPLN1_OK bytes=208 decision=1 risk=120 budget=200000 eff_action=1 eff_target=1 arg0=0 cap_mask=2 c8_wire=36936769208577 sign_us=426 verify_us=39 ed25519_verified=1
+QPLN1_OK bytes=208 decision=2 risk=780 budget=50000 eff_action=2 eff_target=1 arg0=16 cap_mask=0 c8_wire=40888105566466 sign_us=448 verify_us=37 ed25519_verified=1
+=== [11/14] Qi v2.7 lianyi code Workbench, Agent Core, Wave Tool & Web Guard Gate (42/42 Replays + 7/7 AVX-512F DLUT1) ===
+libraries\qi_ext\ui_workbench\golden_ui_workbench.jsonl {"ok":true,"engine":"qi-native-v2-zero-rust","rows":14,"passed":14,"failed":0,"jobs":1,"exec_us":1294,"total_us":26286,"rps":10819}
+libraries\qi_ext\agent_core\golden_agent_core.jsonl {"ok":true,"engine":"qi-native-v2-zero-rust","rows":20,"passed":20,"failed":0,"jobs":1,"exec_us":1288,"total_us":14628,"rps":15527}
+libraries\qi_ext\guardrails\golden_web_source_guard.jsonl {"ok":true,"engine":"qi-native-v2-zero-rust","rows":8,"passed":8,"failed":0,"jobs":1,"exec_us":1528,"total_us":17387,"rps":5235}
+  [guard_ui_mutation] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=15 preds=35 out0_bounds=[0..3] avx512=1 code_bytes=929 lift_us=71 jit_us=305 | PCC_CERT bytes=1173 sign_us=436 verify_us=47 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=18709300 ns_per_batch=9354
+  [transition_task_state] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=4 outputs=4 rules=16 preds=34 out0_bounds=[-9223372036854775808..9223372036854775807] avx512=1 code_bytes=1098 lift_us=73 jit_us=291 | PCC_CERT bytes=1342 sign_us=410 verify_us=40 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=24183300 ns_per_batch=12091
+  [route_thinking_tier] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=6 rules=17 preds=39 out0_bounds=[0..4] avx512=1 code_bytes=1397 lift_us=71 jit_us=305 | PCC_CERT bytes=1641 sign_us=424 verify_us=45 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=31867400 ns_per_batch=15933
+  [decide_context_compression] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=9 preds=21 out0_bounds=[0..3] avx512=1 code_bytes=637 lift_us=70 jit_us=329 | PCC_CERT bytes=881 sign_us=431 verify_us=42 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=14524900 ns_per_batch=7262
+  [guard_cua_action] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=12 preds=16 out0_bounds=[0..3] avx512=1 code_bytes=733 lift_us=66 jit_us=325 | PCC_CERT bytes=977 sign_us=569 verify_us=52 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=18103900 ns_per_batch=9051
+  [step_grammar_mask] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=6 outputs=4 rules=13 preds=21 out0_bounds=[0..1] avx512=1 code_bytes=840 lift_us=64 jit_us=520 | PCC_CERT bytes=1084 sign_us=450 verify_us=44 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=21396000 ns_per_batch=10698
+  [classify_web_source_trust] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=10 preds=18 out0_bounds=[0..3] avx512=1 code_bytes=747 lift_us=63 jit_us=320 | PCC_CERT bytes=991 sign_us=445 verify_us=43 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=18954900 ns_per_batch=9477
+=== [12/14] Qi v3.0 HZ55 Embodied Physics + Cooperative async/await + QIOS v7 + net_policy Gate (16/16 Replay + 7/7 AVX-512F DLUT1) ===
+  [HZ55 Physics] {"schema":"qi.hz55.physics.v1","concept_id":1,"mass_kg":1500,"speed_kmh":80,"speed_cms":2222,"mu_x1000":250,"ke_j":370296,"momentum_kgms":33330,"react_dist_cm":1666,"dry_stop_cm":5024,"cur_stop_cm":11742,"obstacle_cm":3000,"impact_cms":2069,"corner_vmax_cms":0,"trajectory_points":28,"hazard_mask":49,"safety_level":3,"risk_score":995,"reason_code":510,"action_code":3,"visual_grounding":{"offline_svg":true,"online_bridge":"wave_tool.VisualGroundingFrame"}}
+libraries\qi_ext\net_policy\golden_net_policy.jsonl {"ok":true,"engine":"qi-native-v2-zero-rust","rows":16,"passed":16,"failed":0,"jobs":1,"exec_us":1563,"total_us":26921,"rps":10236}
+  [物理安全裁决] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=6 rules=17 preds=28 out0_bounds=[0..3] avx512=1 code_bytes=1329 lift_us=74 jit_us=332 | PCC_CERT bytes=1573 sign_us=495 verify_us=48 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=32348800 ns_per_batch=16174
+  [schedule_async_poll] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=8 preds=10 out0_bounds=[0..3] avx512=1 code_bytes=622 lift_us=65 jit_us=307 | PCC_CERT bytes=866 sign_us=699 verify_us=73 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=15463300 ns_per_batch=7731
+  [guard_qios_v7_event] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=10 preds=13 out0_bounds=[0..1] avx512=1 code_bytes=704 lift_us=67 jit_us=319 | PCC_CERT bytes=948 sign_us=452 verify_us=49 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=16257200 ns_per_batch=8128
+  [guard_cookie_rfc6265] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=10 preds=16 out0_bounds=[0..2] avx512=1 code_bytes=778 lift_us=61 jit_us=293 | PCC_CERT bytes=1022 sign_us=431 verify_us=43 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=18768500 ns_per_batch=9384
+  [decide_http_pool_retry] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=14 preds=30 out0_bounds=[0..4] avx512=1 code_bytes=840 lift_us=81 jit_us=326 | PCC_CERT bytes=1084 sign_us=443 verify_us=43 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=18963400 ns_per_batch=9481
+  [guard_wbi_sign_req] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=7 preds=7 out0_bounds=[0..2] avx512=1 code_bytes=542 lift_us=55 jit_us=281 | PCC_CERT bytes=786 sign_us=411 verify_us=41 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=12355700 ns_per_batch=6177
+  [route_ghlink_v3] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=10 preds=20 out0_bounds=[0..3] avx512=1 code_bytes=785 lift_us=63 jit_us=284 | PCC_CERT bytes=1029 sign_us=428 verify_us=41 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=18950100 ns_per_batch=9475
+BUILD_AOT_OK target=baremetal out=<temp>\qi_v30_bm_contract_gate-bb4d8969-0953-4962-a06e-6ce21670e7b5\qios7_bm.lyi
+  [BAREMETAL_CONTRACT] bytes=41880 imports=0 buffer_new=0 externs=0 os_syscalls=0
+=== [13/14] Qi v3.1 Wusheng TTS & Speech LLM Gate (zh_tn 100/100 + speech_guard 20/20 + 2/2 CN DLUT1 + Zero-Edit CN bindgen) ===
+libraries\qi_ext\zh_tn\golden_zh_tn_100.jsonl {"ok":true,"engine":"qi-native-v2-zero-rust","rows":100,"passed":100,"failed":0,"jobs":1,"exec_us":3741,"total_us":35641,"rps":26730}
+libraries\qi_ext\speech_guard\golden_speech_guard.jsonl {"ok":true,"engine":"qi-native-v2-zero-rust","rows":20,"passed":20,"failed":0,"jobs":1,"exec_us":1372,"total_us":72767,"rps":14577}
+  [裁决规范化入口] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=6 preds=7 out0_bounds=[0..1] avx512=1 code_bytes=482 lift_us=70 jit_us=340 | PCC_CERT bytes=726 sign_us=502 verify_us=42 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=11247100 ns_per_batch=5623
+  [语音采样护栏裁决] DLUT1_PCC_OK items=8192 simd_rounds=2000 scalar_rounds=200 inputs=8 outputs=4 rules=16 preds=23 out0_bounds=[0..5] avx512=1 code_bytes=990 lift_us=80 jit_us=311 | PCC_CERT bytes=1234 sign_us=486 verify_us=42 tamper_3of3=PASS parity_3way=73/73 | SIMD_BATCH items_total=16384000 total_ns=21255800 ns_per_batch=10627
+  [CN_JIN_BRIDGE_V31_OK] speech_guard_bytes=21560 zh_tn_bytes=24084
+=== [14/14] Qi v3.2 Wuma Cold-Cache Gate (.qicart v3 Zero-Copy Binary + CN 策略表 Diag + -900002 Explain + Repo Hygiene) ===
+CART_V3_PACK_OK out=<temp>\qi_v32_wuma_gate-6169a871-a6f5-4728-8e39-01eda1d226c7\sg.qicart id=gate-v3 version=3.2.0 bytes=17787 format=v3-binary-zerocopy
+CART_V3_OK verified=1 zero_copy=1 version_seq=2 artifact_bytes=17467
+  [V32_WUMA_GATE_OK] qicart_v3=PASS tamper=REJECT cn_policy_hint=PASS explain_900002=PASS repo_hygiene=CLEAN
+
+ALL 14/14 ZERO-RUST ZERO-PYTHON QI V3.2 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!
+OK_COMPILE bytes=287 insts=28211 ms=0
+OK_COMPILE bytes=311 insts=29195 ms=0
+QI_CORRECTNESS_OK checks=119

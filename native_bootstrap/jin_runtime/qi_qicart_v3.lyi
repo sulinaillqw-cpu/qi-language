@@ -47,6 +47,9 @@ end
 #   5 = BAD_ED25519_SIGNATURE
 #   6 = BAD_PAYLOAD_SHA256
 #   7 = PAYLOAD_TOO_LARGE
+#   8 = MISSING_TRUSTED_KEY
+#   9 = KEY_REVOKED
+#  10 = PERMISSIONS_UNSUPPORTED_IN_V3
 
 func rd_u32_le(buf: Buffer, off: Int) -> Int
     return to_int(buffer_get(buf, off)) + bit_shl(to_int(buffer_get(buf, off + 1)), 8) + bit_shl(to_int(buffer_get(buf, off + 2)), 16) + bit_shl(to_int(buffer_get(buf, off + 3)), 24)
@@ -94,14 +97,37 @@ func hex_enc_v3(buf: Buffer, off: Int, len: Int) -> Bytes
     return buffer_bytes(out, 0, len * 2)
 end
 
-func decode_pub32_hex(hex64: Bytes, out32: Buffer) -> Bool
-    if byte_count(hex64) != 64 then
+func is_ws_v3(c: Int) -> Bool
+    return c == 32 or c == 9 or c == 10 or c == 13
+end
+
+func has_non_ws_v3(s: Bytes) -> Bool
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        if not is_ws_v3(to_int(byte_at(s, i))) then
+            return true
+        end
+        i = i + 1
+    end
+    return false
+end
+
+func to_lower_ascii_v3(c: Int) -> Int
+    if c >= 65 and c <= 90 then
+        return c + 32
+    end
+    return c
+end
+
+func decode_pub32_hex_slice(s: Bytes, start: Int, end_pos: Int, out32: Buffer) -> Bool
+    if end_pos - start != 64 then
         return false
     end
     var i: Int = 0
     while i < 32 do
-        var hi: Int = hex_nib_v3(to_int(byte_at(hex64, i * 2)))
-        var lo: Int = hex_nib_v3(to_int(byte_at(hex64, i * 2 + 1)))
+        var hi: Int = hex_nib_v3(to_int(byte_at(s, start + i * 2)))
+        var lo: Int = hex_nib_v3(to_int(byte_at(s, start + i * 2 + 1)))
         if hi < 0 or lo < 0 then
             return false
         end
@@ -109,6 +135,92 @@ func decode_pub32_hex(hex64: Bytes, out32: Buffer) -> Bool
         i = i + 1
     end
     return true
+end
+
+# Constant-time check against comma-separated 64-hex Ed25519 public keys.
+# Returns -1 if CSV has no non-empty tokens, 1 if any valid key matches, 0 otherwise.
+func csv_match_pub32_ct(csv: Bytes, pub_buf: Buffer, pub_off: Int) -> Int
+    var n: Int = byte_count(csv)
+    var pos: Int = 0
+    var saw_any: Bool = false
+    var matched: Int = 0
+    var cand32: Buffer = buffer_new(32)
+    while pos <= n do
+        var sep: Int = pos
+        while sep < n and to_int(byte_at(csv, sep)) != 44 do
+            sep = sep + 1
+        end
+        var a: Int = pos
+        var b: Int = sep
+        while a < b and is_ws_v3(to_int(byte_at(csv, a))) do
+            a = a + 1
+        end
+        while b > a and is_ws_v3(to_int(byte_at(csv, b - 1))) do
+            b = b - 1
+        end
+        if b > a then
+            saw_any = true
+            if decode_pub32_hex_slice(csv, a, b, cand32) then
+                var diff: Int = 0
+                var ki: Int = 0
+                while ki < 32 do
+                    diff = bit_or(diff, bit_xor(to_int(buffer_get(pub_buf, pub_off + ki)), to_int(buffer_get(cand32, ki))))
+                    ki = ki + 1
+                end
+                if diff == 0 then
+                    matched = 1
+                end
+            end
+        end
+        pos = sep + 1
+    end
+    if not saw_any then
+        return -1
+    end
+    return matched
+end
+
+func csv_contains_token_ci(csv: Bytes, target: Bytes) -> Bool
+    var n: Int = byte_count(csv)
+    var tn: Int = byte_count(target)
+    if tn <= 0 or n <= 0 then
+        return false
+    end
+    var pos: Int = 0
+    while pos <= n do
+        var sep: Int = pos
+        while sep < n and to_int(byte_at(csv, sep)) != 44 do
+            sep = sep + 1
+        end
+        var a: Int = pos
+        var b: Int = sep
+        while a < b and is_ws_v3(to_int(byte_at(csv, a))) do
+            a = a + 1
+        end
+        while b > a and is_ws_v3(to_int(byte_at(csv, b - 1))) do
+            b = b - 1
+        end
+        if b - a == tn then
+            var same: Bool = true
+            var i: Int = 0
+            while i < tn do
+                if to_lower_ascii_v3(to_int(byte_at(csv, a + i))) != to_lower_ascii_v3(to_int(byte_at(target, i))) then
+                    same = false
+                    break
+                end
+                i = i + 1
+            end
+            if same then
+                return true
+            end
+        end
+        pos = sep + 1
+    end
+    return false
+end
+
+func decode_pub32_hex(hex64: Bytes, out32: Buffer) -> Bool
+    return decode_pub32_hex_slice(hex64, 0, byte_count(hex64), out32)
 end
 
 func copy_cstr_padded(dst: Buffer, off: Int, cap: Int, src: Bytes) -> Unit
@@ -321,20 +433,86 @@ export func qicart_v3_verify_buf(
     return 0
 end
 
-# Convenience wrapper accepting hex trusted public key (empty = self-signed verify only)
+# Fail-closed policy-enforcing verifier for `.qicart v3` binary containers.
+# Supports comma-separated key rotation CSV, key_id revocation, fail-closed permission gating
+# (v3's 320B header carries no permissions manifest, so enforce_perms fails closed with rc=10),
+# anti-rollback, hardware Ed25519, and hardware SHA-NI.
+export func qicart_v3_verify_buf_policy(
+    buf: Buffer, len: Int,
+    trusted_keys_csv: Bytes,
+    revoked_key_ids_csv: Bytes,
+    min_version_seq: Int,
+    enforce_perms: Bool,
+    allowed_perms_csv: Bytes,
+    max_artifact_bytes: Int,
+    allow_self: Bool
+) -> Int
+    if not qicart_is_v3_buf(buf, len) then
+        return 1
+    end
+    var fmt_v: Int = rd_u32_le(buf, 8)
+    var hdr_b: Int = rd_u32_le(buf, 12)
+    if fmt_v != 3 or hdr_b != 320 then
+        return 2
+    end
+    var ver_seq: Int = load_int(buf, 16)
+    var plen: Int = load_int(buf, 24)
+    if plen <= 0 or 320 + plen != len then
+        return 2
+    end
+    if max_artifact_bytes > 0 and plen > max_artifact_bytes then
+        return 7
+    end
+    if load_int(buf, 304) != plen or load_int(buf, 312) != plen then
+        return 2
+    end
+    if min_version_seq > 0 and ver_seq < min_version_seq then
+        return 3
+    end
+    if enforce_perms or has_non_ws_v3(allowed_perms_csv) then
+        return 10
+    end
+    if has_non_ws_v3(revoked_key_ids_csv) then
+        var kid: Bytes = qc.qicart_compute_key_id(buf, 88)
+        if csv_contains_token_ci(revoked_key_ids_csv, kid) then
+            return 9
+        end
+    end
+    var trust_rc: Int = csv_match_pub32_ct(trusted_keys_csv, buf, 88)
+    if trust_rc == -1 then
+        if not allow_self then
+            return 8
+        end
+    else
+        if trust_rc == 0 then
+            return 4
+        end
+    end
+    if not ed.ed25519_verify_buf_fast(buf, 88, buf, 0, 240, buf, 240) then
+        return 5
+    end
+    var dig32: Buffer = buffer_new(32)
+    sha.sha256_jit_buf_into(buf, 320, plen, dig32, 0)
+    var sdiff: Int = 0
+    var si: Int = 0
+    while si < 32 do
+        sdiff = bit_or(sdiff, bit_xor(to_int(buffer_get(dig32, si)), to_int(buffer_get(buf, 56 + si))))
+        si = si + 1
+    end
+    if sdiff != 0 then
+        return 6
+    end
+    return 0
+end
+
+# Fail-closed convenience wrapper accepting comma-separated hex trusted public keys.
+# Empty trusted_pubkey_hex is REJECTED (rc=8). Use qicart_v3_verify_buf_policy(..., allow_self=true) only for diagnostic inspect.
 export func qicart_v3_verify_buf_hex(
     buf: Buffer, len: Int,
     trusted_pubkey_hex: Bytes,
     min_version_seq: Int, max_artifact_bytes: Int
 ) -> Int
-    var check_pub: Bool = byte_count(trusted_pubkey_hex) > 0
-    var pub32: Buffer = buffer_new(32)
-    if check_pub then
-        if not decode_pub32_hex(trusted_pubkey_hex, pub32) then
-            return 4
-        end
-    end
-    return qicart_v3_verify_buf(buf, len, pub32, 0, check_pub, min_version_seq, max_artifact_bytes)
+    return qicart_v3_verify_buf_policy(buf, len, trusted_pubkey_hex, "", min_version_seq, false, "", max_artifact_bytes, false)
 end
 
 # TRUE ZERO-COPY `.lybc` program loader from an already-verified `.qicart v3` Buffer!
@@ -366,8 +544,7 @@ export func qicart_auto_verify_and_load(
         end
         return qicart_v3_load_program_zerocopy(buf, len)
     end
-    var allow_self: Bool = byte_count(trusted_pubkey_hex) == 0
-    var pol: Buffer = qc.qicart_policy_new(trusted_pubkey_hex, "", min_version_seq, false, "", max_artifact_bytes, allow_self)
+    var pol: Buffer = qc.qicart_policy_new(trusted_pubkey_hex, "", min_version_seq, false, "", max_artifact_bytes, false)
     var vr: Buffer = qc.qicart_verify_buf(buf, len, pol)
     var rc2: Int = qc.qicart_rc(vr)
     store_int(out_rc_box, 0, rc2)
@@ -377,15 +554,23 @@ export func qicart_auto_verify_and_load(
     return qc.qicart_load_program(vr)
 end
 
-# Inspect a `.qicart v3` binary Buffer -> structured JSON metadata
-export func qicart_v3_inspect_json(buf: Buffer, len: Int, trusted_pubkey_hex: Bytes, min_version_seq: Int) -> Bytes
-    var rc: Int = qicart_v3_verify_buf_hex(buf, len, trusted_pubkey_hex, min_version_seq, 33554432)
-    var b: Buffer = buffer_new(1536)
+# Inspect a `.qicart v3` binary Buffer with full policy enforcement -> structured JSON metadata
+export func qicart_v3_inspect_json_policy(
+    buf: Buffer, len: Int,
+    trusted_keys_csv: Bytes,
+    revoked_key_ids_csv: Bytes,
+    min_version_seq: Int,
+    enforce_perms: Bool,
+    allowed_perms_csv: Bytes,
+    allow_self: Bool
+) -> Bytes
+    var rc: Int = qicart_v3_verify_buf_policy(buf, len, trusted_keys_csv, revoked_key_ids_csv, min_version_seq, enforce_perms, allowed_perms_csv, 33554432, allow_self)
+    var b: Buffer = buffer_new(1664)
     var _i: Int = bb.init(b)
     if rc != 0 then
         var _e1: Int = bb.push_bytes(b, "{\"ok\":false,\"schema_version\":3,\"rc\":")
         var _e2: Int = bb.push_bytes(b, int_bytes(rc))
-        var _e3: Int = bb.push_bytes(b, ",\"message\":\"invalid or tampered .qicart v3 binary container\"}")
+        var _e3: Int = bb.push_bytes(b, ",\"message\":\"invalid, untrusted, revoked, or tampered .qicart v3 binary container\"}")
         return bb.to_bytes(b)
     end
     var id_s: Bytes = read_cstr_padded(buf, 120, 48)
@@ -399,8 +584,15 @@ export func qicart_v3_inspect_json(buf: Buffer, len: Int, trusted_pubkey_hex: By
     var sha_hex: Bytes = hex_enc_v3(buf, 56, 32)
     var pub_hex: Bytes = hex_enc_v3(buf, 88, 32)
     var kid: Bytes = qc.qicart_compute_key_id(buf, 88)
+    var trusted_checked: Bool = has_non_ws_v3(trusted_keys_csv)
 
-    var _a0: Int = bb.push_bytes(b, "{\"ok\":true,\"format\":\"qi-cartridge-bin\",\"schema_version\":3,\"signature_valid\":true,\"zero_copy\":true,\"header_bytes\":320,\"id\":")
+    var _a0: Int = bb.push_bytes(b, "{\"ok\":true,\"format\":\"qi-cartridge-bin\",\"schema_version\":3,\"signature_valid\":true,\"trusted_key_checked\":")
+    if trusted_checked then
+        var _t1: Int = bb.push_bytes(b, "true,\"self_signed\":false")
+    else
+        var _t2: Int = bb.push_bytes(b, "false,\"self_signed\":true")
+    end
+    var _a0b: Int = bb.push_bytes(b, ",\"zero_copy\":true,\"header_bytes\":320,\"id\":")
     var _a1: Int = bb.push_json_escaped(b, id_s)
     var _a2: Int = bb.push_bytes(b, ",\"version\":")
     var _a3: Int = bb.push_json_escaped(b, ver_s)
@@ -426,4 +618,9 @@ export func qicart_v3_inspect_json(buf: Buffer, len: Int, trusted_pubkey_hex: By
     var _c3: Int = bb.push_json_escaped(b, pub_hex)
     var _c4: Int = bb.push_bytes(b, "}")
     return bb.to_bytes(b)
+end
+
+# Fail-closed inspect wrapper (requires non-empty trusted_pubkey_hex).
+export func qicart_v3_inspect_json(buf: Buffer, len: Int, trusted_pubkey_hex: Bytes, min_version_seq: Int) -> Bytes
+    return qicart_v3_inspect_json_policy(buf, len, trusted_pubkey_hex, "", min_version_seq, false, "", false)
 end

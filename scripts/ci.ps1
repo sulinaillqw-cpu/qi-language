@@ -11,7 +11,16 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+if (Test-Path -LiteralPath "$PSScriptRoot/../native_bootstrap/toolchain.lock.json") {
+    $env:QI_NO_CACHE = '1'
+    & "$PSScriptRoot/../native_bootstrap/build-native.ps1" -Verify
+    if (!$PythonPath) { $PythonPath = 'python' }
+    & $PythonPath -B "$PSScriptRoot/../sdk/python/test_native.py"
+    if ($LASTEXITCODE) {throw 'Python native integration failed'}
+    return
+}
 $env:CARGO_TERM_COLOR = 'never'
+
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Console]::OutputEncoding
 $project = Split-Path -Parent $PSScriptRoot

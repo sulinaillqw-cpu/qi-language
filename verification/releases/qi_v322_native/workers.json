@@ -1,0 +1,28 @@
+{
+  "host": {
+    "logical": 32,
+    "available": 32,
+    "groups": 1,
+    "free_bytes": 8685215744,
+    "replay_limit": 32
+  },
+  "restricted": {
+    "logical": 32,
+    "available": 2,
+    "groups": 1,
+    "free_bytes": 8687587328,
+    "replay_limit": 2
+  },
+  "restricted_replay": {
+    "ok": true,
+    "engine": "qi-native-v2-zero-rust",
+    "rows": 26000,
+    "passed": 26000,
+    "failed": 0,
+    "jobs": 2,
+    "exec_us": 749704,
+    "total_us": 1850114,
+    "rps": 34680
+  },
+  "simulation": "PASS synthetic CPU budgets 192,384, explicit limit, tiny input, file count and memory budget"
+}

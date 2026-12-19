@@ -1,0 +1,93 @@
+module qi_hzdoc_world version 1
+
+# The series wire format and decimal formatting follow Jin's
+# HZDOC_WORLD_QI tools/hzdoc.lyi (language v49.0). Keep the original
+# observation verbatim, even when the display unit changes.
+import ctx from "std/hzdoc_context.lyi"
+import world from "std/hzdoc_world.lyi"
+import jt from "std/json_tree.lyi"
+
+# Avoid rounding a small, nonzero measurement to zero. Emit up to
+# 15 significant digits in scientific notation beyond the fixed range.
+func number(x: Float64) -> Bytes
+    if x != x then return "NaN" end
+    if x == 0.0f64 then return "0" end
+    var sign: Bytes = ""
+    var mag: Float64 = x
+    if mag < 0.0f64 then
+        mag = 0.0f64 - mag
+        sign = "-"
+    end
+    if mag > 1.7976931348623157e308f64 or mag - mag != 0.0f64 then
+        return fmt("{}Infinity", sign)
+    end
+    if mag < 9007199254740992.0f64 and Float64(Int(mag)) == mag then return int_bytes(Int(x)) end
+    if mag < 1000000.0f64 and Float64(Int(mag * 1000000000.0f64 + 0.5f64)) / 1000000000.0f64 == mag then
+        return fmt("{:.9}", x)
+    end
+    var power: Int = 0
+    var steps: Int = 0
+    while mag < 100000000000000.0f64 and steps < 400 do
+        mag = mag * 10.0f64
+        power = power - 1
+        steps = steps + 1
+    end
+    while mag >= 1000000000000000.0f64 and steps < 400 do
+        mag = mag / 10.0f64
+        power = power + 1
+        steps = steps + 1
+    end
+    return fmt("{}{}e{}", sign, Int(mag + 0.5f64), power)
+end
+
+region func print_sample(src: Bytes, tree: Buffer, item: Int, q: Bytes, unit: Bytes, target: Bytes, range_out: Buffer, first: Bool) -> Int
+    var u: Bytes = world.sample_unit(src, tree, item, unit)
+    var node: Int = jt.object_get(src, tree, item, "value")
+    var x: Float64 = world.convert(jt.node_float(tree, node), q, u, target, false)
+    if first or x < float64_from_bits(load_int(range_out, 0)) then store_int(range_out, 0, float_bits(x)) end
+    if first or x > float64_from_bits(load_int(range_out, 8)) then store_int(range_out, 8, float_bits(x)) end
+    if not first then write_stdout(",") end
+    write_stdout(fmt("{{\"value\":{},", number(x)))
+    var err: Int = jt.object_get(src, tree, item, "uncertainty")
+    if err >= 0 then
+        var uncertainty: Float64 = world.convert(jt.node_float(tree, err), q, u, target, true)
+        write_stdout(fmt("\"uncertainty\":{},", number(uncertainty)))
+    end
+    if jt.object_get(src, tree, item, "unit") < 0 then
+        write_stdout(fmt("\"reading_unit\":\"{}\",", u))
+    end
+    write_stdout("\"reading\":")
+    write_stdout(jt.object_bytes(src, tree, item))
+    write_stdout("}")
+    return 0
+end
+
+export func series(src: Bytes, tree: Buffer, id: Bytes, key: Bytes, requested: Bytes) -> Int
+    var obj: Int = world.by_id(src, tree, jt.object_get(src, tree, 0, "objects"), id)
+    if obj < 0 then return 65 end
+    var prop: Int = world.get_property(src, tree, obj, key)
+    if prop < 0 then return 65 end
+    var q: Bytes = ctx.field(src, tree, prop, "quantity")
+    var u: Bytes = ctx.field(src, tree, prop, "unit")
+    var target: Bytes = u
+    if byte_count(requested) > 0 then target = requested end
+    if world.scale(q, target) <= 0.0f64 then return 65 end
+    var readings: Int = jt.object_get(src, tree, prop, "observations")
+    if readings >= 0 then
+        write_stdout(fmt("{{\"object_id\":\"{}\",\"property_id\":\"{}\",\"quantity\":\"{}\",\"unit\":\"{}\",\"samples\":[", id, key, q, target))
+        var item: Int = jt.arr_first(tree, readings)
+        var range_out: Buffer = buffer_new(16)
+        var first: Bool = true
+        while item >= 0 do
+            var _r: Int = print_sample(src, tree, item, q, u, target, range_out, first)
+            first = false
+            item = jt.next_sibling(tree, item)
+        end
+        write_stdout(fmt("],\"min\":{},\"max\":{}}}\n", number(float64_from_bits(load_int(range_out, 0))), number(float64_from_bits(load_int(range_out, 8)))))
+        return 0
+    end
+    var node: Int = jt.object_get(src, tree, prop, "value")
+    var value: Float64 = world.convert(jt.node_float(tree, node), q, u, target, false)
+    write_stdout(fmt("{{\"object_id\":\"{}\",\"property_id\":\"{}\",\"quantity\":\"{}\",\"unit\":\"{}\",\"value\":{}}}\n", id, key, q, target, number(value)))
+    return 0
+end

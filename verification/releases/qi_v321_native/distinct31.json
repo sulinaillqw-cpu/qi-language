@@ -1,0 +1,436 @@
+[
+  {
+    "round": 1,
+    "version": 1,
+    "rps": 92263.0,
+    "wall_ms": 281.8031,
+    "exec_us": 265400
+  },
+  {
+    "round": 1,
+    "version": 0,
+    "rps": 88132.0,
+    "wall_ms": 295.0113,
+    "exec_us": 277636
+  },
+  {
+    "round": 2,
+    "version": 0,
+    "rps": 71361.0,
+    "wall_ms": 364.3425,
+    "exec_us": 346098
+  },
+  {
+    "round": 2,
+    "version": 1,
+    "rps": 77496.0,
+    "wall_ms": 335.5013,
+    "exec_us": 316645
+  },
+  {
+    "round": 3,
+    "version": 1,
+    "rps": 68501.0,
+    "wall_ms": 379.5592,
+    "exec_us": 359162
+  },
+  {
+    "round": 3,
+    "version": 0,
+    "rps": 80070.0,
+    "wall_ms": 324.7163,
+    "exec_us": 305158
+  },
+  {
+    "round": 4,
+    "version": 0,
+    "rps": 77596.0,
+    "wall_ms": 335.0686,
+    "exec_us": 314972
+  },
+  {
+    "round": 4,
+    "version": 1,
+    "rps": 75910.0,
+    "wall_ms": 342.5091,
+    "exec_us": 323183
+  },
+  {
+    "round": 5,
+    "version": 1,
+    "rps": 69362.0,
+    "wall_ms": 374.8451,
+    "exec_us": 355635
+  },
+  {
+    "round": 5,
+    "version": 0,
+    "rps": 83107.0,
+    "wall_ms": 312.8514,
+    "exec_us": 292010
+  },
+  {
+    "round": 6,
+    "version": 0,
+    "rps": 71367.0,
+    "wall_ms": 364.3145,
+    "exec_us": 342878
+  },
+  {
+    "round": 6,
+    "version": 1,
+    "rps": 79675.0,
+    "wall_ms": 326.324,
+    "exec_us": 306512
+  },
+  {
+    "round": 7,
+    "version": 1,
+    "rps": 82996.0,
+    "wall_ms": 313.2664,
+    "exec_us": 291673
+  },
+  {
+    "round": 7,
+    "version": 0,
+    "rps": 63804.0,
+    "wall_ms": 407.4974,
+    "exec_us": 390002
+  },
+  {
+    "round": 8,
+    "version": 0,
+    "rps": 87007.0,
+    "wall_ms": 298.8275,
+    "exec_us": 279578
+  },
+  {
+    "round": 8,
+    "version": 1,
+    "rps": 86206.0,
+    "wall_ms": 301.603,
+    "exec_us": 283507
+  },
+  {
+    "round": 9,
+    "version": 1,
+    "rps": 89752.0,
+    "wall_ms": 289.6874,
+    "exec_us": 272451
+  },
+  {
+    "round": 9,
+    "version": 0,
+    "rps": 91148.0,
+    "wall_ms": 285.2502,
+    "exec_us": 266894
+  },
+  {
+    "round": 10,
+    "version": 0,
+    "rps": 82862.0,
+    "wall_ms": 313.774,
+    "exec_us": 295829
+  },
+  {
+    "round": 10,
+    "version": 1,
+    "rps": 92344.0,
+    "wall_ms": 281.5545,
+    "exec_us": 265647
+  },
+  {
+    "round": 11,
+    "version": 1,
+    "rps": 89513.0,
+    "wall_ms": 290.4598,
+    "exec_us": 273170
+  },
+  {
+    "round": 11,
+    "version": 0,
+    "rps": 93629.0,
+    "wall_ms": 277.6909,
+    "exec_us": 254328
+  },
+  {
+    "round": 12,
+    "version": 0,
+    "rps": 95967.0,
+    "wall_ms": 270.9258,
+    "exec_us": 254259
+  },
+  {
+    "round": 12,
+    "version": 1,
+    "rps": 93540.0,
+    "wall_ms": 277.9557,
+    "exec_us": 262010
+  },
+  {
+    "round": 13,
+    "version": 1,
+    "rps": 92535.0,
+    "wall_ms": 280.9742,
+    "exec_us": 265314
+  },
+  {
+    "round": 13,
+    "version": 0,
+    "rps": 92830.0,
+    "wall_ms": 280.0813,
+    "exec_us": 256831
+  },
+  {
+    "round": 14,
+    "version": 0,
+    "rps": 94716.0,
+    "wall_ms": 274.5044,
+    "exec_us": 256367
+  },
+  {
+    "round": 14,
+    "version": 1,
+    "rps": 90779.0,
+    "wall_ms": 286.4093,
+    "exec_us": 270833
+  },
+  {
+    "round": 15,
+    "version": 1,
+    "rps": 65566.0,
+    "wall_ms": 396.5468,
+    "exec_us": 379998
+  },
+  {
+    "round": 15,
+    "version": 0,
+    "rps": 87750.0,
+    "wall_ms": 296.2958,
+    "exec_us": 278130
+  },
+  {
+    "round": 16,
+    "version": 0,
+    "rps": 89502.0,
+    "wall_ms": 290.4952,
+    "exec_us": 274329
+  },
+  {
+    "round": 16,
+    "version": 1,
+    "rps": 61207.0,
+    "wall_ms": 424.7895,
+    "exec_us": 409021
+  },
+  {
+    "round": 17,
+    "version": 1,
+    "rps": 87574.0,
+    "wall_ms": 296.8907,
+    "exec_us": 271585
+  },
+  {
+    "round": 17,
+    "version": 0,
+    "rps": 92823.0,
+    "wall_ms": 280.1036,
+    "exec_us": 261833
+  },
+  {
+    "round": 18,
+    "version": 0,
+    "rps": 91405.0,
+    "wall_ms": 284.4498,
+    "exec_us": 267515
+  },
+  {
+    "round": 18,
+    "version": 1,
+    "rps": 88864.0,
+    "wall_ms": 292.5803,
+    "exec_us": 275909
+  },
+  {
+    "round": 19,
+    "version": 1,
+    "rps": 87103.0,
+    "wall_ms": 298.4964,
+    "exec_us": 282239
+  },
+  {
+    "round": 19,
+    "version": 0,
+    "rps": 89819.0,
+    "wall_ms": 289.4717,
+    "exec_us": 272157
+  },
+  {
+    "round": 20,
+    "version": 0,
+    "rps": 89871.0,
+    "wall_ms": 289.3024,
+    "exec_us": 272297
+  },
+  {
+    "round": 20,
+    "version": 1,
+    "rps": 87635.0,
+    "wall_ms": 296.6845,
+    "exec_us": 280294
+  },
+  {
+    "round": 21,
+    "version": 1,
+    "rps": 90563.0,
+    "wall_ms": 287.0927,
+    "exec_us": 270427
+  },
+  {
+    "round": 21,
+    "version": 0,
+    "rps": 87934.0,
+    "wall_ms": 295.6748,
+    "exec_us": 278915
+  },
+  {
+    "round": 22,
+    "version": 0,
+    "rps": 86322.0,
+    "wall_ms": 301.1965,
+    "exec_us": 283462
+  },
+  {
+    "round": 22,
+    "version": 1,
+    "rps": 88422.0,
+    "wall_ms": 294.0446,
+    "exec_us": 277185
+  },
+  {
+    "round": 23,
+    "version": 1,
+    "rps": 88404.0,
+    "wall_ms": 294.1056,
+    "exec_us": 275855
+  },
+  {
+    "round": 23,
+    "version": 0,
+    "rps": 91897.0,
+    "wall_ms": 282.9265,
+    "exec_us": 265455
+  },
+  {
+    "round": 24,
+    "version": 0,
+    "rps": 93442.0,
+    "wall_ms": 278.2473,
+    "exec_us": 259892
+  },
+  {
+    "round": 24,
+    "version": 1,
+    "rps": 93255.0,
+    "wall_ms": 278.8049,
+    "exec_us": 263870
+  },
+  {
+    "round": 25,
+    "version": 1,
+    "rps": 91551.0,
+    "wall_ms": 283.9959,
+    "exec_us": 259605
+  },
+  {
+    "round": 25,
+    "version": 0,
+    "rps": 96332.0,
+    "wall_ms": 269.9012,
+    "exec_us": 251077
+  },
+  {
+    "round": 26,
+    "version": 0,
+    "rps": 94081.0,
+    "wall_ms": 276.3573,
+    "exec_us": 256864
+  },
+  {
+    "round": 26,
+    "version": 1,
+    "rps": 92456.0,
+    "wall_ms": 281.2141,
+    "exec_us": 264652
+  },
+  {
+    "round": 27,
+    "version": 1,
+    "rps": 87386.0,
+    "wall_ms": 297.5319,
+    "exec_us": 268950
+  },
+  {
+    "round": 27,
+    "version": 0,
+    "rps": 85744.0,
+    "wall_ms": 303.229,
+    "exec_us": 270414
+  },
+  {
+    "round": 28,
+    "version": 0,
+    "rps": 88306.0,
+    "wall_ms": 294.4302,
+    "exec_us": 276735
+  },
+  {
+    "round": 28,
+    "version": 1,
+    "rps": 88581.0,
+    "wall_ms": 293.516,
+    "exec_us": 276397
+  },
+  {
+    "round": 29,
+    "version": 1,
+    "rps": 87137.0,
+    "wall_ms": 298.3803,
+    "exec_us": 282516
+  },
+  {
+    "round": 29,
+    "version": 0,
+    "rps": 87946.0,
+    "wall_ms": 295.6366,
+    "exec_us": 277856
+  },
+  {
+    "round": 30,
+    "version": 0,
+    "rps": 64509.0,
+    "wall_ms": 403.0446,
+    "exec_us": 378586
+  },
+  {
+    "round": 30,
+    "version": 1,
+    "rps": 87738.0,
+    "wall_ms": 296.3379,
+    "exec_us": 280682
+  },
+  {
+    "round": 31,
+    "version": 1,
+    "rps": 89136.0,
+    "wall_ms": 291.6907,
+    "exec_us": 274391
+  },
+  {
+    "round": 31,
+    "version": 0,
+    "rps": 70457.0,
+    "wall_ms": 369.0199,
+    "exec_us": 351913
+  }
+]

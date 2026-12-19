@@ -1,3 +1,19 @@
+# Qi Python SDK 3.2.1 · Windows x64
+
+Run `python -B sdk/python/test_native.py` after a native build. To select a library explicitly, pass an absolute path to `QiRuntime` or set `QI_RUNTIME_CAPI_LIB`. The default resolves the packaged or source-built `qi_runtime_jin.dll` and never searches Rust debug output. Keep `qic_v2.lybc` and `qic_v2_aot.dll` beside the runtime.
+
+```python
+from qi_runtime import QiRuntime
+
+with QiRuntime().compile("公开 函数 加一(数: 整数) -> 整数 { 返回 数 + 1 }") as program:
+    print(program.bind("加一").invoke_bin([41]))
+```
+
+Verified paths include single-file compile, compile to artifact, artifact load, binding, binary invocation, cancellation, failures and cleanup. Native `invoke` uses the binary path and returns `ok`, `outcome` and `value`. Only timeout and instruction limits are accepted on that path. For imports build with the CLI first and use `load_artifact`. Legacy-only signing, multi-file JSON compilation, math routing and loading Jin libraries require an explicit legacy library. Other SDKs and registry-based middleware have separate compatibility requirements.
+
+<details>
+<summary>Legacy 1.9 SDK</summary>
+
 # Qi Runtime Python SDK (`qi-runtime` v1.9.0)
 
 Zero-dependency Python `ctypes` SDK backed by `crates/qi_runtime_capi`, including:
@@ -15,3 +31,5 @@ cargo build --release -j 2 -p qi_runtime_capi --offline
 python sdk/python/test_qi_runtime.py
 python examples/python_ai_agent_guardrail/demo_middleware_replay.py
 ```
+
+</details>

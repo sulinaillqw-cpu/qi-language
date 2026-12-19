@@ -1295,11 +1295,11 @@ func main() -> Int
             cl1 = h.concat2(tmp_dir, "\\r_ai.lybc")
             cl2 = h.concat2(tmp_dir, "\\r_ai.qi.json")
         end
+        var skip_rust: Bool = false
         if ci_cli == 4 then
-            cname = "test --no-cache qi_std(31)"
+            cname = "test --no-cache qi_std(32)"
             ncmd = h.concat4("\"", qi_exe, "\" test --no-cache \"", h.concat2(std_dir, "\""))
-            rcmd = h.concat3("\"", rust_exe, "\" test --no-cache")
-            rcwd = std_dir
+            skip_rust = true
         end
         var _bn: Int = h.bench_cmd_timed(ncmd, ncwd, 5, "", "", st_n, lo, ll)
         var n_med: Int = load_int(st_n, 0)
@@ -1314,25 +1314,29 @@ func main() -> Int
         h.out_s("..")
         h.out_s(h.fmt_dec2(n_max / 10))
         h.out_s("]")
-        if has_rust then
-            var _br2: Int = h.bench_cmd_timed(rcmd, rcwd, 5, cl1, cl2, st_r, lo, ll)
-            var r_med: Int = load_int(st_r, 0)
-            var r_min: Int = load_int(st_r, 8)
-            var r_max: Int = load_int(st_r, 16)
-            var ratio: Int = 100
-            if n_med > 0 then
-                ratio = (r_med * 100) / n_med
+        if skip_rust then
+            h.out_s(" | Rust: N/A (archived v1.9 Rust fails QI3002 on v3.0 syntax)")
+        else
+            if has_rust then
+                var _br2: Int = h.bench_cmd_timed(rcmd, rcwd, 5, cl1, cl2, st_r, lo, ll)
+                var r_med: Int = load_int(st_r, 0)
+                var r_min: Int = load_int(st_r, 8)
+                var r_max: Int = load_int(st_r, 16)
+                var ratio: Int = 100
+                if n_med > 0 then
+                    ratio = (r_med * 100) / n_med
+                end
+                h.out_s(" | Rust med=")
+                h.out_s(h.fmt_dec2(r_med / 10))
+                h.out_s("ms [")
+                h.out_s(h.fmt_dec2(r_min / 10))
+                h.out_s("..")
+                h.out_s(h.fmt_dec2(r_max / 10))
+                h.out_s("] | ")
+                h.out_s(h.fmt_dec2(ratio))
+                h.out_s("x ")
+                h.out_s(h.arrow_x100(ratio))
             end
-            h.out_s(" | Rust med=")
-            h.out_s(h.fmt_dec2(r_med / 10))
-            h.out_s("ms [")
-            h.out_s(h.fmt_dec2(r_min / 10))
-            h.out_s("..")
-            h.out_s(h.fmt_dec2(r_max / 10))
-            h.out_s("] | ")
-            h.out_s(h.fmt_dec2(ratio))
-            h.out_s("x ")
-            h.out_s(h.arrow_x100(ratio))
         end
         h.out_ln("")
         ci_cli = ci_cli + 1

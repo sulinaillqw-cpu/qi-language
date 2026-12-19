@@ -1,0 +1,11 @@
+qi 3.2.2-native  lyi 0.53.0-self-dev language=v49.0 target=windows-x64
+Verified 15 bundle hashes; reference.exe sha256=01c760fef733a22b42cb5217241281f3448091c1019765ca24f297589bcfd336
+PASS ordered batch, isolated CRC 65 and missing file 66
+PASS 6 sources x plain/SoA, binary identity, both cross-decoders
+DATA_DIFFERENCE 6 语 YGKG not at this position in Jin L1
+DATA_DIFFERENCE 10 水 IIII not at this position in Jin L1
+DATA_DIFFERENCE 13 行 TFHH not at this position in Jin L1
+DATA_DIFFERENCE 18 行 TFHH not at this position in Jin L1
+PASS dictionary, tone, ambiguity, app/sense, scalar anchors, image digest, non-executable evidence
+PASS identical compiler output, 14 corruptions, mixed-case extension, invalid UTF-8
+PASS 247 commands plus 14 source rejections

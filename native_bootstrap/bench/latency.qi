@@ -1,0 +1,11 @@
+// One checked integer input, one integer output. Keep the caller's independent oracle in sync.
+pub fun shipping(total: Int) -> Int {
+    if total >= 100 { return total }
+    return total + 8
+}
+
+pub fun main() {
+    assert(shipping(99) == 107)
+    assert(shipping(100) == 100)
+    print(shipping(42))
+}

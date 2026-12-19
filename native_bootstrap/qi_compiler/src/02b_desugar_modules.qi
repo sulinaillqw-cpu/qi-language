@@ -1329,7 +1329,7 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
     let merged = List<Tok>()
 
     if !has_bundle {
-        let lx = lex_source(raw_src)
+        let lx = lex_entry(raw_src)
         if !lx.ok { return lx }
         let tn = list_length(lx.toks)
         let has_mi = false

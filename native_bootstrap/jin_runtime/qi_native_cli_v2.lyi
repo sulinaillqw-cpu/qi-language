@@ -6,6 +6,9 @@ module qi_native_cli_v2 version 1
 # + 100% Pure Qi Self-Hosted Bilingual Compiler (`qic_v2.lybc`, SHA-256 C2==C3 Fixpoint)
 # =============================================================================
 
+import replay from "./qi_replay.lyi"
+import scan from "./qi_hanzi_scan.lyi"
+import columns from "./qi_columns.lyi"
 import fm from "std/file_mmap.lyi"
 import fs from "std/fs_os.lyi"
 import sha from "std/qi_sha_jit_x64.lyi"
@@ -20,6 +23,13 @@ import jit from "std/qi_v17_jit_x64.lyi"
 import dlut from "std/qi_dlut_simd_jit.lyi"
 import hz from "std/qi_hanzi5_soa.lyi"
 import hzdoc from "std/hzdoc_codec.lyi"
+import ctx from "std/hzdoc_context.lyi"
+import ime from "std/hzdoc_ime.lyi"
+import hlib from "std/hanzi5_v53_engine.lyi"
+import world from "std/hzdoc_world.lyi"
+import jt from "std/json_tree.lyi"
+import hw from "./qi_hzdoc_world.lyi"
+import utf from "std/utf8.lyi"
 import proc from "std/process.lyi"
 import bb from "std/bytes_builder.lyi"
 import qb from "./qi_qicart_builder.lyi"
@@ -32,9 +42,14 @@ extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUIn
 extern "C.borrow" func w32_close_handle(lib: Int, h: CInt64) -> CInt32 "CloseHandle"
 extern "C.borrow" func w32_create_proc_w(lib: Int, app: CInt64, cmdline: CMutPtr, psa: CInt64, tsa: CInt64, inherit: CInt32, flags: CUInt32, env: CInt64, cwd: CInt64, si: CMutPtr, pi: CMutPtr) -> CInt32 "CreateProcessW"
 extern "C.borrow" func w32_sleep(lib: Int, ms: CUInt32) -> CVoid "Sleep"
+extern "C.borrow" func w32_active_cpus(lib: Int, group: CUInt32) -> CUInt32 "GetActiveProcessorCount"
+extern "C.borrow" func w32_cpu_groups(lib: Int) -> CUInt32 "GetActiveProcessorGroupCount"
+extern "C.borrow" func w32_affinity(lib: Int, process: CInt64, pm: CMutPtr, sm: CMutPtr) -> CInt32 "GetProcessAffinityMask"
+extern "C.borrow" func w32_memory_status(lib: Int, state: CMutPtr) -> CInt32 "GlobalMemoryStatusEx"
 extern "C.borrow" func w32_get_pid(lib: Int) -> CUInt32 "GetCurrentProcessId"
 extern "C.borrow" func w32_create_file_a(lib: Int, name: CPtr, access: CUInt32, share: CUInt32, sa: CInt64, disp: CUInt32, flags: CUInt32, tmpl: CInt64) -> CInt64 "CreateFileA"
 extern "C.borrow" func w32_create_file_w(lib: Int, name: CPtr, access: CUInt32, share: CUInt32, sa: CInt64, disp: CUInt32, flags: CUInt32, tmpl: CInt64) -> CInt64 "CreateFileW"
+extern "C.borrow" func w32_file_info(lib: Int, h: CInt64, info: CMutPtr) -> CInt32 "GetFileInformationByHandle"
 extern "C.borrow" func w32_get_file_size_ex(lib: Int, h: CInt64, out_sz: CMutPtr) -> CInt32 "GetFileSizeEx"
 extern "C.borrow" func w32_read_file(lib: Int, h: CInt64, buf: CMutPtr, to_read: CUInt32, out_read: CMutPtr, ov: CInt64) -> CInt32 "ReadFile"
 extern "C.borrow" func w32_mb_to_wc(lib: Int, cp: CUInt32, flags: CUInt32, src: CPtr, slen: CInt32, dst: CMutPtr, dlen: CInt32) -> CInt32 "MultiByteToWideChar"
@@ -186,6 +201,12 @@ func hex_char(n: Int) -> Byte
 end
 
 func read_file_buf(path: Bytes, out_len_box: Buffer) -> Buffer
+    return read_file_mode(path,out_len_box,false)
+end
+
+# A shared read requires a 16-byte result box. The second word owns the
+# OS pages until the replay workers join. Never pass a CLI arena to a DLL.
+func read_file_mode(path: Bytes, out_len_box: Buffer, shared: Bool) -> Buffer
     if host_target() == 1 then
         var plen: Int = byte_count(path)
         if plen > 0 and plen < 4096 then
@@ -220,7 +241,19 @@ func read_file_buf(path: Bytes, out_len_box: Buffer) -> Buffer
                     var ok_s: Int = w32_get_file_size_ex(k32, h, c_buffer_address(sz_box))
                     var sz_w: Int = load_int(sz_box, 0)
                     if ok_s != 0 and sz_w >= 0 and sz_w <= 33554432 then
-                        var buf_w: Buffer = buffer_new(sz_w + 8)
+                        var buf_w: Buffer = buffer_new(16)
+                        var pages: Int = 0
+                        if shared and sz_w > 0 then
+                            pages = fm.os_alloc_pages(sz_w + 32)
+                        end
+                        if pages != 0 then
+                            store_int(buf_w,0,sz_w + 8)
+                            store_int(buf_w,8,sz_w + 8)
+                            var copied: Int = fm.os_copy_buf_to_raw(pages,buf_w,0,16)
+                            buf_w = raw_buffer_view(pages)
+                        else
+                            buf_w = buffer_new(sz_w + 8)
+                        end
                         var rd_tot: Int = 0
                         var nr_box: Buffer = buffer_new(8)
                         var rd_ok: Int = 1
@@ -237,7 +270,13 @@ func read_file_buf(path: Bytes, out_len_box: Buffer) -> Buffer
                         var _ch: Int = w32_close_handle(k32, h)
                         if rd_ok == 1 then
                             store_int(out_len_box, 0, sz_w)
+                            if pages != 0 then
+                                store_int(out_len_box,8,pages)
+                            end
                             return buf_w
+                        end
+                        if pages != 0 then
+                            var released: Int = fm.os_free_pages(pages,sz_w + 32)
                         end
                         store_int(out_len_box, 0, -1)
                         return buffer_new(1)
@@ -281,34 +320,50 @@ func read_file_bytes(path: Bytes) -> Bytes
     return buffer_bytes(b, 0, n)
 end
 
-# Transparent source reader: supports UTF-8 `.qi` AND native fixed-width `.hzdoc` (`HZDC1\0\0\0`)!
-# Verifies CRC-32 and decodes `.hzdoc` losslessly into UTF-8 -> bit-for-bit identical `.lybc v17` SHA-256!
-func read_source_bytes(path: Bytes) -> Bytes
+
+# All paths use the same validation boundary. Status is separate from the
+# decoded length, since an empty text document is a valid batch item.
+func hz_read(path: Bytes, status: Buffer) -> Bytes
     var lb: Buffer = buffer_new(8)
-    var b: Buffer = read_file_buf(path, lb)
-    var n: Int = load_int(lb, 0)
-    if n <= 0 then
-        return ""
+    var raw: Buffer = read_file_buf(path, lb)
+    return hz_checked(path, raw, load_int(lb, 0), status)
+end
+
+func hz_suffix(path: Bytes) -> Bool
+    var n: Int = byte_count(path)
+    if n < 6 then return false end
+    var i: Int = 0
+    while i < 6 do
+        if bit_or(to_int(byte_at(path, n - 6 + i)), 32) != to_int(byte_at(".hzdoc", i)) then return false end
+        i = i + 1
     end
-    if hzdoc.hzdoc_is_magic(b, n) then
-        if hzdoc.hzdoc_verify(b, n, false) != 0 then
-            err_ln(concat2("ERR: .hzdoc CRC-32 verification failed: ", path))
-            return ""
-        end
-        var ulen: Int = hzdoc.hzdoc_utf8_len(b)
-        if ulen < 0 or ulen > 33554432 then
-            err_ln(concat2("ERR: invalid .hzdoc length: ", path))
-            return ""
-        end
-        var out_u: Buffer = buffer_new(ulen + 16)
-        var got: Int = hzdoc.hzdoc_decode_to_utf8(b, n, out_u, 0, ulen + 8)
-        if got < 0 then
-            err_ln(concat2("ERR: .hzdoc decode failed: ", path))
-            return ""
-        end
-        return buffer_bytes(out_u, 0, got)
+    return true
+end
+
+func hz_checked(path: Bytes, raw: Buffer, n: Int, status: Buffer) -> Bytes
+    store_int(status, 0, 66)
+    if n < 0 then return "" end
+    store_int(status, 0, 65)
+    if hz_suffix(path) or hzdoc.hzdoc_is_magic(raw, n) then
+        if not hzdoc.hzdoc_is_magic(raw, n) then return "" end
+        var size: Int = hzdoc.hzdoc_utf8_len(raw)
+        if size < 0 or size > 33554432 or size > 2 * n then return "" end
+        var decoded: Buffer = buffer_new(size + 8)
+        if ctx.read_checked(raw, n, decoded) != size then return "" end
+        store_int(status, 0, 0)
+        return buffer_bytes(decoded, 0, size)
     end
-    return buffer_bytes(b, 0, n)
+    var text: Bytes = buffer_bytes(raw, 0, n)
+    if not utf.is_valid(text) then return "" end
+    store_int(status, 0, 0)
+    return text
+end
+
+func read_source_bytes(path: Bytes) -> Bytes
+    var status: Buffer = buffer_new(8)
+    var text: Bytes = hz_read(path, status)
+    if load_int(status, 0) != 0 then err_ln(concat2("ERR: invalid or unreadable UTF-8/HZDC1 source: ", path)) end
+    return text
 end
 
 func parent_dir(path: Bytes) -> Bytes
@@ -365,9 +420,6 @@ func find_qic_v2_path() -> Bytes
     if fs.fs_exists("qic_v2.lybc") then
         return "qic_v2.lybc"
     end
-    if fs.fs_exists("F:\\qi语言\\native_bootstrap\\out\\qic_v2.lybc") then
-        return "F:\\qi语言\\native_bootstrap\\out\\qic_v2.lybc"
-    end
     return ""
 end
 
@@ -381,12 +433,12 @@ func find_repo_root() -> Bytes
         var d1: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
         var d2: Bytes = parent_dir(d1)
         var d3: Bytes = parent_dir(d2)
+        if fs.fs_is_dir(concat2(d2, "/libraries/qi_std/src")) then
+            return d2
+        end
         if fs.fs_is_dir(concat2(d3, "/libraries/qi_std/src")) then
             return d3
         end
-    end
-    if fs.fs_is_dir("F:\\qi语言\\libraries\\qi_std\\src") then
-        return "F:\\qi语言"
     end
     return "."
 end
@@ -789,9 +841,6 @@ func find_qic_aot_dll_path() -> Bytes
     if fs.fs_exists("qic_v2_aot.dll") then
         return "qic_v2_aot.dll"
     end
-    if fs.fs_exists("F:\\qi语言\\native_bootstrap\\out\\qic_v2_aot.dll") then
-        return "F:\\qi语言\\native_bootstrap\\out\\qic_v2_aot.dll"
-    end
     return ""
 end
 
@@ -1145,334 +1194,6 @@ func check_buf_json_cached(src_buf: Buffer, src_len: Int, no_cache: Bool, out_le
     return rbuf
 end
 
-# ---- JSON -> QI_BIN_ABI_V1 Wire Encoder (for `qi-native replay`) ----
-
-func skip_ws(buf: Buffer, p: Int, end_p: Int) -> Int
-    var i: Int = p
-    while i < end_p do
-        var c: Int = to_int(buffer_get(buf, i))
-        if c == 32 or c == 9 or c == 10 or c == 13 then
-            i = i + 1
-        else
-            break
-        end
-    end
-    return i
-end
-
-func json_hex_nib(c: Int) -> Int
-    if c >= 48 and c <= 57 then
-        return c - 48
-    end
-    if c >= 65 and c <= 70 then
-        return c - 55
-    end
-    if c >= 97 and c <= 102 then
-        return c - 87
-    end
-    return -1
-end
-
-func parse_json_str_buf(buf: Buffer, p_in: Int, end_p: Int, dst: Buffer, out_next_box: Buffer) -> Int
-    var p: Int = p_in + 1
-    var w: Int = 0
-    while p < end_p do
-        var c: Int = to_int(buffer_get(buf, p))
-        if c == 34 then
-            store_int(out_next_box, 0, p + 1)
-            return w
-        end
-        if c == 92 and p + 1 < end_p then
-            var nx: Int = to_int(buffer_get(buf, p + 1))
-            if nx == 117 and p + 5 < end_p then
-                var h0: Int = json_hex_nib(to_int(buffer_get(buf, p + 2)))
-                var h1: Int = json_hex_nib(to_int(buffer_get(buf, p + 3)))
-                var h2: Int = json_hex_nib(to_int(buffer_get(buf, p + 4)))
-                var h3: Int = json_hex_nib(to_int(buffer_get(buf, p + 5)))
-                if h0 >= 0 and h1 >= 0 and h2 >= 0 and h3 >= 0 then
-                    var cp: Int = h0 * 4096 + h1 * 256 + h2 * 16 + h3
-                    if cp < 128 then
-                        buffer_set(dst, w, to_byte(cp))
-                        w = w + 1
-                    else
-                        if cp < 2048 then
-                            buffer_set(dst, w, to_byte(192 + bit_shr(cp, 6)))
-                            buffer_set(dst, w + 1, to_byte(128 + bit_and(cp, 63)))
-                            w = w + 2
-                        else
-                            buffer_set(dst, w, to_byte(224 + bit_shr(cp, 12)))
-                            buffer_set(dst, w + 1, to_byte(128 + bit_and(bit_shr(cp, 6), 63)))
-                            buffer_set(dst, w + 2, to_byte(128 + bit_and(cp, 63)))
-                            w = w + 3
-                        end
-                    end
-                    p = p + 6
-                    continue
-                end
-            end
-            if nx == 110 then
-                buffer_set(dst, w, to_byte(10))
-            else
-                if nx == 114 then
-                    buffer_set(dst, w, to_byte(13))
-                else
-                    if nx == 116 then
-                        buffer_set(dst, w, to_byte(9))
-                    else
-                        if nx == 98 then
-                            buffer_set(dst, w, to_byte(8))
-                        else
-                            if nx == 102 then
-                                buffer_set(dst, w, to_byte(12))
-                            else
-                                buffer_set(dst, w, to_byte(nx))
-                            end
-                        end
-                    end
-                end
-            end
-            w = w + 1
-            p = p + 2
-        else
-            buffer_set(dst, w, to_byte(c))
-            w = w + 1
-            p = p + 1
-        end
-    end
-    store_int(out_next_box, 0, p)
-    return w
-end
-
-func skip_json_value(buf: Buffer, p_in: Int, end_p: Int) -> Int
-    var p: Int = skip_ws(buf, p_in, end_p)
-    if p >= end_p then
-        return p
-    end
-    var c: Int = to_int(buffer_get(buf, p))
-    if c == 34 then
-        p = p + 1
-        while p < end_p do
-            var ch: Int = to_int(buffer_get(buf, p))
-            if ch == 92 then
-                p = p + 2
-            else
-                if ch == 34 then
-                    return p + 1
-                end
-                p = p + 1
-            end
-        end
-        return p
-    end
-    if c == 123 or c == 91 then
-        var depth: Int = 0
-        var in_s: Bool = false
-        while p < end_p do
-            var ch2: Int = to_int(buffer_get(buf, p))
-            if in_s then
-                if ch2 == 92 then
-                    p = p + 2
-                else
-                    if ch2 == 34 then
-                        in_s = false
-                    end
-                    p = p + 1
-                end
-            else
-                if ch2 == 34 then
-                    in_s = true
-                else
-                    if ch2 == 123 or ch2 == 91 then
-                        depth = depth + 1
-                    else
-                        if ch2 == 125 or ch2 == 93 then
-                            depth = depth - 1
-                            if depth == 0 then
-                                return p + 1
-                            end
-                        end
-                    end
-                end
-                p = p + 1
-            end
-        end
-        return p
-    end
-    while p < end_p do
-        var ch3: Int = to_int(buffer_get(buf, p))
-        if ch3 == 44 or ch3 == 125 or ch3 == 93 or ch3 == 32 or ch3 == 9 or ch3 == 10 or ch3 == 13 then
-            return p
-        end
-        p = p + 1
-    end
-    return p
-end
-
-func count_json_items(buf: Buffer, open_p: Int, end_p: Int) -> Int
-    var p: Int = skip_ws(buf, open_p + 1, end_p)
-    if p >= end_p then
-        return 0
-    end
-    var ch: Int = to_int(buffer_get(buf, p))
-    if ch == 125 or ch == 93 then
-        return 0
-    end
-    var cnt: Int = 0
-    var is_obj: Bool = to_int(buffer_get(buf, open_p)) == 123
-    while p < end_p do
-        if is_obj then
-            p = skip_json_value(buf, p, end_p)
-            p = skip_ws(buf, p, end_p)
-            if p < end_p and to_int(buffer_get(buf, p)) == 58 then
-                p = p + 1
-            end
-        end
-        p = skip_json_value(buf, p, end_p)
-        cnt = cnt + 1
-        p = skip_ws(buf, p, end_p)
-        if p < end_p and to_int(buffer_get(buf, p)) == 44 then
-            p = skip_ws(buf, p + 1, end_p)
-        else
-            break
-        end
-    end
-    return cnt
-end
-
-func encode_json_val_to_wire(buf: Buffer, p_in: Int, end_p: Int, wire: Buffer, wpos: Int, next_box: Buffer, tmp: Buffer) -> Int
-    var p: Int = skip_ws(buf, p_in, end_p)
-    if p >= end_p then
-        store_int(next_box, 0, p)
-        return wpos
-    end
-    var c: Int = to_int(buffer_get(buf, p))
-    if c == 34 then
-        var slen: Int = parse_json_str_buf(buf, p, end_p, tmp, next_box)
-        return bw.wire_put_str_buf(wire, wpos, tmp, 0, slen)
-    end
-    if c == 116 then
-        store_int(next_box, 0, p + 4)
-        return bw.wire_put_bool(wire, wpos, true)
-    end
-    if c == 102 then
-        store_int(next_box, 0, p + 5)
-        return bw.wire_put_bool(wire, wpos, false)
-    end
-    if c == 110 then
-        store_int(next_box, 0, p + 4)
-        return bw.wire_put_none(wire, wpos)
-    end
-    if c == 123 then
-        var fcnt: Int = count_json_items(buf, p, end_p)
-        var wp: Int = bw.wire_put_struct_named(wire, wpos, fcnt)
-        p = skip_ws(buf, p + 1, end_p)
-        var k: Int = 0
-        while k < fcnt and p < end_p do
-            var klen: Int = parse_json_str_buf(buf, p, end_p, tmp, next_box)
-            p = skip_ws(buf, load_int(next_box, 0), end_p)
-            if p < end_p and to_int(buffer_get(buf, p)) == 58 then
-                p = p + 1
-            end
-            wp = bw.wire_put_raw_str(wire, wp, buffer_bytes(tmp, 0, klen))
-            wp = encode_json_val_to_wire(buf, p, end_p, wire, wp, next_box, tmp)
-            p = skip_ws(buf, load_int(next_box, 0), end_p)
-            if p < end_p and to_int(buffer_get(buf, p)) == 44 then
-                p = skip_ws(buf, p + 1, end_p)
-            end
-            k = k + 1
-        end
-        if p < end_p and to_int(buffer_get(buf, p)) == 125 then
-            p = p + 1
-        end
-        store_int(next_box, 0, p)
-        return wp
-    end
-    if c == 91 then
-        var lcnt: Int = count_json_items(buf, p, end_p)
-        var wp2: Int = bw.wire_put_list(wire, wpos, lcnt)
-        p = skip_ws(buf, p + 1, end_p)
-        var j: Int = 0
-        while j < lcnt and p < end_p do
-            wp2 = encode_json_val_to_wire(buf, p, end_p, wire, wp2, next_box, tmp)
-            p = skip_ws(buf, load_int(next_box, 0), end_p)
-            if p < end_p and to_int(buffer_get(buf, p)) == 44 then
-                p = skip_ws(buf, p + 1, end_p)
-            end
-            j = j + 1
-        end
-        if p < end_p and to_int(buffer_get(buf, p)) == 93 then
-            p = p + 1
-        end
-        store_int(next_box, 0, p)
-        return wp2
-    end
-    # Integer literal
-    var neg: Bool = false
-    if c == 45 then
-        neg = true
-        p = p + 1
-    end
-    var acc: Int = 0
-    while p < end_p do
-        var d: Int = to_int(buffer_get(buf, p))
-        if d >= 48 and d <= 57 then
-            acc = acc * 10 + (d - 48)
-            p = p + 1
-        else
-            break
-        end
-    end
-    if neg then
-        acc = 0 - acc
-    end
-    store_int(next_box, 0, p)
-    return bw.wire_put_int(wire, wpos, acc)
-end
-
-func find_json_key_val_pos(buf: Buffer, line_s: Int, line_e: Int, key: Bytes) -> Int
-    var kl: Int = byte_count(key)
-    var p: Int = line_s
-    var depth: Int = 0
-    while p + kl + 3 < line_e do
-        var c: Int = to_int(buffer_get(buf, p))
-        if c == 123 or c == 91 then
-            depth = depth + 1
-            p = p + 1
-        else
-            if c == 125 or c == 93 then
-                depth = depth - 1
-                p = p + 1
-            else
-                if c == 34 and depth == 1 then
-                    var ok: Bool = true
-                    var k: Int = 0
-                    while k < kl do
-                        if buffer_get(buf, p + 1 + k) != byte_at(key, k) then
-                            ok = false
-                            break
-                        end
-                        k = k + 1
-                    end
-                    if ok and to_int(buffer_get(buf, p + 1 + kl)) == 34 then
-                        var q: Int = skip_ws(buf, p + 2 + kl, line_e)
-                        if q < line_e and to_int(buffer_get(buf, q)) == 58 then
-                            return skip_ws(buf, q + 1, line_e)
-                        end
-                    end
-                    p = skip_json_value(buf, p, line_e)
-                else
-                    if c == 34 then
-                        p = skip_json_value(buf, p, line_e)
-                    else
-                        p = p + 1
-                    end
-                end
-            end
-        end
-    end
-    return -1
-end
-
 # ---- Multi-Core OS-Thread Replay Helper (dispatches into `qi_runtime_jin.dll` lock-free 64-slot TLS Warm Arena!) ----
 
 func resolve_jin_dll_path() -> Bytes
@@ -1508,7 +1229,90 @@ func persist_buf_os(b: Buffer, out_sz_box: Buffer) -> Int
     return p
 end
 
-func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_fn: Bytes, jobs_req: Int, json_out: Bool, no_cache: Bool) -> Int
+# Use the system-wide logical count and honour a narrower process mask.
+# Let Windows place threads. Do not pin them to the caller's primary group.
+func worker_limits() -> Buffer
+    var limits: Buffer = buffer_new(32)
+    var total: Int = cpu_count()
+    var available: Int = total
+    var free: Int = 0
+    var groups: Int = 1
+    if host_target() == 1 then
+        var lib: Int = fm.os_lib_handle()
+        if lib != 0 then
+            var active: Int = w32_active_cpus(lib, 65535)
+            if active > 0 then
+                total = active
+                available = total
+            end
+            groups = w32_cpu_groups(lib)
+            var process_mask: Buffer = buffer_new(8)
+            var system_mask: Buffer = buffer_new(8)
+            if w32_affinity(lib, -1, c_buffer_address(process_mask), c_buffer_address(system_mask)) != 0 then
+                var mask: Int = load_int(process_mask, 0)
+                if mask != 0 and (groups == 1 or mask != load_int(system_mask, 0)) then
+                    var bits: Int = 0
+                    var i: Int = 0
+                    while i < 64 do
+                        bits = bits + bit_and(bit_shr(mask, i), 1)
+                        i = i + 1
+                    end
+                    if bits > 0 and bits < available then available = bits end
+                end
+            end
+            var memory: Buffer = buffer_new(64)
+            store_int(memory, 0, 64)
+            if w32_memory_status(lib, c_buffer_address(memory)) != 0 then
+                free = load_int(memory, 16)
+                if load_int(memory, 32) < free then free = load_int(memory, 32) end
+            end
+        end
+    end
+    if available < 1 then available = 1 end
+    store_int(limits, 0, total)
+    store_int(limits, 8, available)
+    store_int(limits, 16, free)
+    store_int(limits, 24, groups)
+    return limits
+end
+
+# Leave half the available memory for input, code, the OS and other processes.
+func plan_workers(limits: Buffer, requested: Int, units: Int, bytes_each: Int) -> Int
+    var jobs: Int = load_int(limits, 8)
+    var free: Int = load_int(limits, 16)
+    if free > 0 then
+        var fit: Int = (free / 2) / bytes_each
+        if fit < jobs then jobs = fit end
+    end
+    if requested > 0 and requested < jobs then jobs = requested end
+    if units < jobs then jobs = units end
+    if jobs < 1 then return 1 end
+    return jobs
+end
+
+func replay_workers(limits: Buffer, requested: Int, size: Int) -> Int
+    var units: Int = size
+    if requested == 0 then units = size / 32768 end
+    return plan_workers(limits, requested, units, kv.vm_full_calc_bytes(2097152, 2) + 8388608)
+end
+
+func cpu_info() -> Int
+    var limits: Buffer = worker_limits()
+    out_s("{\"logical\":")
+    out_i(load_int(limits, 0))
+    out_s(",\"available\":")
+    out_i(load_int(limits, 8))
+    out_s(",\"groups\":")
+    out_i(load_int(limits, 24))
+    out_s(",\"free_bytes\":")
+    out_i(load_int(limits, 16))
+    out_s(",\"replay_limit\":")
+    out_i(replay_workers(limits, 0, 33554432))
+    out_ln("}")
+    return 0
+end
+
+func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_fn: Bytes, jobs_req: Int, json_out: Bool, no_cache: Bool, strict: Bool) -> Int
     var t_start: Int = monotonic_ns()
     var prog: Buffer = buffer_new(8)
     if byte_count(art_path) > 0 then
@@ -1542,44 +1346,26 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
     end
 
     # Read raw dataset JSONL once
-    var dlb: Buffer = buffer_new(8)
-    var dbuf: Buffer = read_file_buf(dataset_path, dlb)
+    var dlb: Buffer = buffer_new(16)
+    store_int(dlb,8,0)
+    var dbuf: Buffer = read_file_mode(dataset_path,dlb,jobs_req != 1)
+    var shared_pages: Int = load_int(dlb,8)
     var dlen: Int = load_int(dlb, 0)
     if dlen <= 0 then
-        err_ln("ERR: cannot read dataset")
+        if json_out then
+            out_ln("{\"ok\":false,\"rows\":0,\"passed\":0,\"failed\":1}")
+        end
+        err_ln("ERR: empty or unreadable dataset")
         return 5
     end
 
-    # Choose worker count (`jobs_req == 0` -> auto CPU count!)
-    var ncpu: Int = cpu_count()
-    if ncpu < 1 then
-        ncpu = 1
-    end
-    var n_workers: Int = jobs_req
-    if n_workers <= 0 then
-        if dlen < 32768 then
-            n_workers = 1
-        else
-            n_workers = ncpu
-            if dlen < 16777216 and n_workers > 16 then
-                n_workers = 16
-            end
-        end
-    end
-    if n_workers < 1 then
-        n_workers = 1
-    end
-    if n_workers > 32 then
-        n_workers = 32
-    end
-
-    # ---- ULTRA-FAST PARALLEL RAW-JSONL REPLAY PATH (parses JSONL + encodes wire + runs VM across 16 OS threads!) ----
+    var n_workers: Int = replay_workers(worker_limits(), jobs_req, dlen)
     if n_workers > 1 and host_target() == 1 then
         var dll_path_j: Bytes = resolve_jin_dll_path()
         var dll_hj: Int = c_open(dll_path_j)
         var jworker_fn: Int = 0
         if dll_hj != 0 then
-            jworker_fn = c_symbol(dll_hj, "qi_runtime_replay_jsonl_worker")
+            jworker_fn = c_symbol(dll_hj, "qi_runtime_replay_strict_worker")
         end
         var k32_hj: Int = 0
         if jworker_fn != 0 then
@@ -1588,12 +1374,33 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
         if k32_hj != 0 and jworker_fn != 0 then
             var t_exec_p: Int = monotonic_ns()
             var prog_sz_j: Buffer = buffer_new(8)
-            var dbuf_sz_j: Buffer = buffer_new(8)
-            var prog_os_j: Int = persist_buf_os(prog, prog_sz_j)
-            var dbuf_os_j: Int = persist_buf_os(dbuf, dbuf_sz_j)
+            var prog_os_j: Int = persist_buf_os(prog,prog_sz_j)
+            var dbuf_os_j: Int = shared_pages
+            if dbuf_os_j == 0 then
+                err_ln("ERR: shared replay buffer unavailable")
+                c_close(k32_hj)
+                c_close(dll_hj)
+                if prog_os_j != 0 then
+                    var freed_prog: Int = fm.os_free_pages(prog_os_j,load_int(prog_sz_j,0))
+                end
+                return 5
+            end
             var def_fid_j: Int = kv.lybc_find_function(prog, default_fn)
             var wctx_sz_j: Int = n_workers * 64 + 64
             var wctx_os_j: Int = fm.os_alloc_pages(wctx_sz_j)
+            if prog_os_j == 0 or wctx_os_j == 0 then
+                if prog_os_j != 0 then
+                    var fp: Int = fm.os_free_pages(prog_os_j,load_int(prog_sz_j,0))
+                end
+                if wctx_os_j != 0 then
+                    var fw: Int = fm.os_free_pages(wctx_os_j,wctx_sz_j)
+                end
+                var fd: Int = fm.os_free_pages(shared_pages,dlen + 32)
+                c_close(k32_hj)
+                c_close(dll_hj)
+                err_ln("ERR: replay workspace unavailable")
+                return 5
+            end
             var wctx_tmp_j: Buffer = buffer_new(64)
             var th_j: Buffer = buffer_new(n_workers * 8)
             # Split raw JSONL by `\n` boundaries into `n_workers` balanced byte slices!
@@ -1624,6 +1431,9 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
                 store_int(wctx_tmp_j, 32, def_fid_j)
                 store_int(wctx_tmp_j, 40, 5000000)
                 store_int(wctx_tmp_j, 48, 0)
+                if not strict then
+                    store_int(wctx_tmp_j,48,1)
+                end
                 store_int(wctx_tmp_j, 56, 0)
                 var wa_j: Int = wctx_os_j + wi_j * 64
                 var _cwj: Int = fm.os_copy_buf_to_raw(wa_j, wctx_tmp_j, 0, 64)
@@ -1642,20 +1452,30 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
                     var _clj: Int = w32_close_handle(k32_hj, th2)
                 end
                 var _crj: Int = fm.os_copy_raw_to_buf(wctx_tmp_j, 0, wctx_os_j + wi_j * 64, 64)
+                if th2 == 0 or load_int(wctx_tmp_j,40) == 5000000 then
+                    err_ln("ERR: replay worker failed to run")
+                    fail_p = fail_p+1
+                    wi_j = wi_j+1
+                    continue
+                end
                 rows_p = rows_p + load_int(wctx_tmp_j, 32)
                 pass_p = pass_p + load_int(wctx_tmp_j, 48)
                 fail_p = fail_p + load_int(wctx_tmp_j, 56)
                 wi_j = wi_j + 1
             end
             var _fj1: Int = fm.os_free_pages(wctx_os_j, wctx_sz_j)
-            var _fj2: Int = fm.os_free_pages(dbuf_os_j, load_int(dbuf_sz_j, 0))
-            var _fj3: Int = fm.os_free_pages(prog_os_j, load_int(prog_sz_j, 0))
+            var _fj2: Int = fm.os_free_pages(shared_pages,dlen + 32)
+            var _fj3: Int = fm.os_free_pages(prog_os_j,load_int(prog_sz_j,0))
             c_close(k32_hj)
             c_close(dll_hj)
             var exec_us_p: Int = (monotonic_ns() - t_exec_p) / 1000
             var total_us_p: Int = (monotonic_ns() - t_start) / 1000
             if exec_us_p <= 0 then
                 exec_us_p = 1
+            end
+            if rows_p == 0 then
+                err_ln("ERR: no replay rows")
+                fail_p = 1
             end
             var rps_p: Int = (rows_p * 1000000) / exec_us_p
             if json_out then
@@ -1681,7 +1501,7 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
                 out_i(rps_p)
                 out_ln("}")
             else
-                out_s("REPLAY_OK rows=")
+                if fail_p == 0 then out_s("REPLAY_OK rows=") else out_s("REPLAY_FAILED rows=") end
                 out_i(rows_p)
                 out_s(" passed=")
                 out_i(pass_p)
@@ -1705,219 +1525,19 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
         end
     end
 
-    # Single-thread (or non-Windows) path: stream-parse and execute without giant wire_blob!
     var t_exec0: Int = monotonic_ns()
-    var ws1: Buffer = kv.vm_full_new_scaled(2097152, 2)
-    var cbox1: Buffer = buffer_new(8)
-    buffer_set(cbox1, 0, to_byte(0))
-    var out1: Buffer = buffer_new(16384)
-    var wb1: Buffer = buffer_new(8)
-    var wire1: Buffer = buffer_new(32768)
-    var tmp_str: Buffer = buffer_new(65536)
-    var exp_str_buf: Buffer = buffer_new(65536)
-    var next_box: Buffer = buffer_new(8)
-    var last_fn1: Bytes = ""
-    var last_fid1: Int = kv.lybc_find_function(prog, default_fn)
-    var def_fid1: Int = last_fid1
-    var row_cnt: Int = 0
-    var total_passed: Int = 0
-    var total_failed: Int = 0
-    var lp: Int = 0
-    while lp < dlen do
-        var ls: Int = lp
-        while lp < dlen and to_int(buffer_get(dbuf, lp)) != 10 do
-            lp = lp + 1
-        end
-        var le: Int = lp
-        if lp < dlen then
-            lp = lp + 1
-        end
-        var s_ws: Int = skip_ws(dbuf, ls, le)
-        if s_ws < le and to_int(buffer_get(dbuf, s_ws)) == 123 then
-            var fid1: Int = def_fid1
-            var fpos: Int = find_json_key_val_pos(dbuf, s_ws, le, "function")
-            if fpos >= 0 and to_int(buffer_get(dbuf, fpos)) == 34 then
-                var flen: Int = parse_json_str_buf(dbuf, fpos, le, tmp_str, next_box)
-                var fname: Bytes = buffer_bytes(tmp_str, 0, flen)
-                if byte_count(last_fn1) == flen and str_eq(last_fn1, fname) then
-                    fid1 = last_fid1
-                else
-                    fid1 = kv.lybc_find_function(prog, fname)
-                    last_fn1 = fname
-                    last_fid1 = fid1
-                end
-            end
-            if fid1 < 0 then
-                err_ln("ERR: function not found in replay")
-                return 6
-            end
-            var exp_kind: Int = 0
-            var exp1: Int = -1
-            var exp_int1: Int = 0
-            var exp_slen1: Int = 0
-            var epos: Int = find_json_key_val_pos(dbuf, s_ws, le, "expected")
-            if epos >= 0 then
-                var ech: Int = to_int(buffer_get(dbuf, epos))
-                if ech == 123 then
-                    var eend: Int = skip_json_value(dbuf, epos, le)
-                    var apos_e: Int = find_json_key_val_pos(dbuf, epos, eend, "allow")
-                    if apos_e >= 0 then
-                        if to_int(buffer_get(dbuf, apos_e)) == 116 then
-                            exp_kind = 1
-                            exp1 = 1
-                        else
-                            if to_int(buffer_get(dbuf, apos_e)) == 102 then
-                                exp_kind = 1
-                                exp1 = 0
-                            end
-                        end
-                    end
-                else
-                    if ech == 116 then
-                        exp_kind = 1
-                        exp1 = 1
-                    else
-                        if ech == 102 then
-                            exp_kind = 1
-                            exp1 = 0
-                        else
-                            if ech == 34 then
-                                exp_kind = 3
-                                exp_slen1 = parse_json_str_buf(dbuf, epos, le, exp_str_buf, next_box)
-                            else
-                                if ech == 45 or (ech >= 48 and ech <= 57) then
-                                    var eneg: Bool = false
-                                    var ep_i: Int = epos
-                                    if ech == 45 then
-                                        eneg = true
-                                        ep_i = ep_i + 1
-                                    end
-                                    var eacc: Int = 0
-                                    while ep_i < le do
-                                        var edig: Int = to_int(buffer_get(dbuf, ep_i))
-                                        if edig >= 48 and edig <= 57 then
-                                            eacc = eacc * 10 + (edig - 48)
-                                            ep_i = ep_i + 1
-                                        else
-                                            break
-                                        end
-                                    end
-                                    if eneg then
-                                        eacc = 0 - eacc
-                                    end
-                                    exp_kind = 2
-                                    exp_int1 = eacc
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-            var arg_p: Int = find_json_key_val_pos(dbuf, s_ws, le, "args")
-            var wlen1: Int = 5
-            if arg_p >= 0 and to_int(buffer_get(dbuf, arg_p)) == 91 then
-                var acnt: Int = count_json_items(dbuf, arg_p, le)
-                buffer_set(wire1, 0, to_byte(1))
-                buffer_set(wire1, 1, to_byte(bit_and(acnt, 255)))
-                buffer_set(wire1, 2, to_byte(bit_and(bit_shr(acnt, 8), 255)))
-                buffer_set(wire1, 3, to_byte(bit_and(bit_shr(acnt, 16), 255)))
-                buffer_set(wire1, 4, to_byte(bit_and(bit_shr(acnt, 24), 255)))
-                var wp1: Int = 5
-                var ap: Int = skip_ws(dbuf, arg_p + 1, le)
-                var ai: Int = 0
-                while ai < acnt and ap < le do
-                    wp1 = encode_json_val_to_wire(dbuf, ap, le, wire1, wp1, next_box, tmp_str)
-                    ap = skip_ws(dbuf, load_int(next_box, 0), le)
-                    if ap < le and to_int(buffer_get(dbuf, ap)) == 44 then
-                        ap = skip_ws(dbuf, ap + 1, le)
-                    end
-                    ai = ai + 1
-                end
-                wlen1 = wp1
-            else
-                buffer_set(wire1, 0, to_byte(1))
-                buffer_set(wire1, 1, to_byte(0))
-                buffer_set(wire1, 2, to_byte(0))
-                buffer_set(wire1, 3, to_byte(0))
-                buffer_set(wire1, 4, to_byte(0))
-            end
-            row_cnt = row_cnt + 1
-            var rc1: Int = kv.lybc_exec_bin(prog, ws1, fid1, wire1, 0, wlen1, out1, 0, 16384, wb1, 5000000, 0, cbox1)
-            if rc1 != 0 then
-                total_failed = total_failed + 1
-            else
-                if exp_kind > 0 then
-                    var ol1: Int = load_int(wb1, 0)
-                    var ok1: Bool = true
-                    if ol1 < 3 or to_int(buffer_get(out1, 0)) != 1 or to_int(buffer_get(out1, 1)) != 0 then
-                        ok1 = false
-                    else
-                        var t1: Int = to_int(buffer_get(out1, 2))
-                        if exp_kind == 1 then
-                            if t1 == 8 and ol1 >= 12 then
-                                var f0n: Int = to_int(buffer_get(out1, 7)) + to_int(buffer_get(out1, 8)) * 256 + to_int(buffer_get(out1, 9)) * 65536
-                                if 11 + f0n < ol1 then
-                                    var ga: Int = 0
-                                    if to_int(buffer_get(out1, 11 + f0n)) == 2 then
-                                        ga = 1
-                                    end
-                                    if ga != exp1 then
-                                        ok1 = false
-                                    end
-                                else
-                                    ok1 = false
-                                end
-                            else
-                                if t1 == 1 or t1 == 2 then
-                                    var gb: Int = 0
-                                    if t1 == 2 then
-                                        gb = 1
-                                    end
-                                    if gb != exp1 then
-                                        ok1 = false
-                                    end
-                                else
-                                    ok1 = false
-                                end
-                            end
-                        else
-                            if exp_kind == 2 then
-                                if t1 != 3 or ol1 < 11 or load_int(out1, 3) != exp_int1 then
-                                    ok1 = false
-                                end
-                            else
-                                if t1 != 5 or ol1 < 7 then
-                                    ok1 = false
-                                else
-                                    var got_sl: Int = to_int(buffer_get(out1, 3)) + to_int(buffer_get(out1, 4)) * 256 + to_int(buffer_get(out1, 5)) * 65536 + to_int(buffer_get(out1, 6)) * 16777216
-                                    if got_sl != exp_slen1 or ol1 < 7 + got_sl then
-                                        ok1 = false
-                                    else
-                                        var si1: Int = 0
-                                        while si1 < got_sl do
-                                            if buffer_get(out1, 7 + si1) != buffer_get(exp_str_buf, si1) then
-                                                ok1 = false
-                                                break
-                                            end
-                                            si1 = si1 + 1
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                    if ok1 then
-                        total_passed = total_passed + 1
-                    else
-                        total_failed = total_failed + 1
-                    end
-                else
-                    total_passed = total_passed + 1
-                end
-            end
-        end
+    var stats: Buffer = buffer_new(32)
+    var rc_rows: Int = replay.run_rows(prog, dbuf, 0, dlen, kv.lybc_find_function(prog, default_fn), 5000000, strict, stats)
+    if shared_pages != 0 then
+        var released_data: Int = fm.os_free_pages(shared_pages,dlen + 32)
     end
-
+    var row_cnt: Int = load_int(stats,0)
+    var total_passed: Int = load_int(stats,16)
+    var total_failed: Int = load_int(stats,24)
+    if row_cnt == 0 then
+        err_ln("ERR: no replay rows")
+        total_failed = 1
+    end
     var exec_us: Int = (monotonic_ns() - t_exec0) / 1000
     var total_us: Int = (monotonic_ns() - t_start) / 1000
     if exec_us <= 0 then
@@ -1947,7 +1567,7 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
         out_i(rps)
         out_ln("}")
     else
-        out_s("REPLAY_OK rows=")
+        if total_failed == 0 then out_s("REPLAY_OK rows=") else out_s("REPLAY_FAILED rows=") end
         out_i(row_cnt)
         out_s(" passed=")
         out_i(total_passed)
@@ -2018,7 +1638,7 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, na
     var ws0: Buffer = kv.vm_full_new_scaled(4194304, 4)
     var rc: Int = kv.lybc_exec_noarg_full(prog, ws0, fid, max_ins, deadline_ms, cbox)
     var slen: Int = hp.vm_full_stdout_len(ws0)
-    if slen > 0 then
+    if rc == 0 and slen > 0 then
         var sbuf: Buffer = buffer_new(slen + 16)
         var _sc: Int = hp.vm_full_stdout_copy(ws0, sbuf, 0)
         out_s(buffer_bytes(sbuf, 0, slen))
@@ -2084,13 +1704,13 @@ func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: I
     buffer_set(cbox, 0, to_byte(0))
     var t_p4: Int = monotonic_ns()
     var rc: Int = kv.lybc_exec_noarg_full(prog, ws, fid, max_ins, deadline_ms, cbox)
-    if rc == 4 then
+    if rc == 4 and load_int(ws, 8) < max_ins then
         ws = kv.vm_full_new_scaled(4194304, 4)
         rc = kv.lybc_exec_noarg_full(prog, ws, fid, max_ins, deadline_ms, cbox)
     end
     var t_p5: Int = monotonic_ns()
     var slen_o: Int = hp.vm_full_stdout_len(ws)
-    if slen_o > 0 then
+    if rc == 0 and slen_o > 0 then
         var sbuf_o: Buffer = buffer_new(slen_o + 16)
         var _sc: Int = hp.vm_full_stdout_copy(ws, sbuf_o, 0)
         out_s(buffer_bytes(sbuf_o, 0, slen_o))
@@ -2170,8 +1790,12 @@ func cmd_bench(target_path: Bytes, fn_name: Bytes, iters: Int, arg0: Int, force_
     if dt_ns <= 0 then
         dt_ns = 1
     end
-    var avg_ns: Int = dt_ns / iters
-    var rps: Int = (iters * 1000000000) / dt_ns
+    if last_rc != 0 or i == 0 then
+        err_ln(concat2("ERR: incomplete bench iterations=",int_bytes(i)))
+        return 5
+    end
+    var avg_ns: Int = dt_ns / i
+    var rps: Int = (i * 1000000000) / dt_ns
     out_s("BENCH_OK mode=")
     if used_jit == 1 then
         out_s("WX_JIT")
@@ -2179,7 +1803,9 @@ func cmd_bench(target_path: Bytes, fn_name: Bytes, iters: Int, arg0: Int, force_
         out_s("PURE_VM")
     end
     out_s(" iters=")
-    out_i(iters)
+    out_i(i)
+    out_s(" total_ns=")
+    out_i(dt_ns)
     out_s(" avg_ns=")
     out_i(avg_ns)
     out_s(" rps=")
@@ -2237,13 +1863,19 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
     var spos: Int = 0
     var file_cnt: Int = 0
     var i: Int = 0
-    while i < n_ent and file_cnt < 512 do
+    var discovered: Int = 0
+    if n_ent >= 1024 then
+        err_ln("ERR: too many test directory entries")
+        return 2
+    end
+    while i < n_ent do
         var is_d: Int = load_int(meta, i * 32 + 16)
         if is_d == 0 then
             var poff: Int = load_int(meta, i * 32 + 0)
             var plen: Int = load_int(meta, i * 32 + 8)
             var fpath: Bytes = buffer_bytes(blob, poff, plen)
             if ends_with(fpath, ".qi") then
+                discovered = discovered + 1
                 var slb: Buffer = buffer_new(8)
                 var sbuf: Buffer = build_bundled_source(fpath, "", slb)
                 var slen: Int = load_int(slb, 0)
@@ -2269,13 +1901,17 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
                                             failed = failed + 1
                                         end
                                     else
-                                        passed = passed + 1
+                                        failed = failed + 1
                                     end
                                 end
                             end
                         end
                     end
-                    if not hit_done and spos + slen + 8 < buffer_len(src_blob) then
+                    if not hit_done and (file_cnt >= 512 or spos + slen + 8 > buffer_len(src_blob)) then
+                        err_ln("ERR: test suite exceeds source capacity")
+                        return 2
+                    end
+                    if not hit_done then
                         var bi: Int = 0
                         while bi < slen do
                             buffer_set(src_blob, spos + bi, buffer_get(sbuf, bi))
@@ -2298,13 +1934,7 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
         return 2
     end
     # If cache is enabled and misses exist, populate `.qi-cache` on single-file or run parallel workers
-    var n_workers: Int = cpu_count()
-    if n_workers > 16 then
-        n_workers = 16
-    end
-    if n_workers > file_cnt then
-        n_workers = file_cnt
-    end
+    var n_workers: Int = plan_workers(worker_limits(), 0, file_cnt, 268435456)
     var dll_h: Int = 0
     var worker_fn: Int = 0
     var k32_h: Int = 0
@@ -2352,14 +1982,10 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
         var wctx_os: Int = fm.os_alloc_pages(wctx_sz)
         var wctx_tmp: Buffer = buffer_new(64)
         var th_handles: Buffer = buffer_new(n_workers * 8)
-        var chunk: Int = (file_cnt + n_workers - 1) / n_workers
         var wi: Int = 0
         while wi < n_workers do
-            var f0: Int = wi * chunk
-            var f1: Int = f0 + chunk
-            if f1 > file_cnt then
-                f1 = file_cnt
-            end
+            var f0: Int = wi * file_cnt / n_workers
+            var f1: Int = (wi + 1) * file_cnt / n_workers
             store_int(wctx_tmp, 0, qic_os)
             store_int(wctx_tmp, 8, blob_os)
             store_int(wctx_tmp, 16, fmeta_os)
@@ -2382,6 +2008,10 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
                 var _cl: Int = w32_close_handle(k32_h, th2)
             end
             var _cr: Int = fm.os_copy_raw_to_buf(wctx_tmp, 0, wctx_os + wi * 64, 64)
+            if th2 == 0 or load_int(wctx_tmp, 48) + load_int(wctx_tmp, 56) != load_int(wctx_tmp, 32) - load_int(wctx_tmp, 24) then
+                err_ln("ERR: test worker did not complete its file range")
+                failed = failed + 1
+            end
             passed = passed + load_int(wctx_tmp, 48)
             failed = failed + load_int(wctx_tmp, 56)
             if load_int(wctx_tmp, 56) > 0 then
@@ -2441,7 +2071,7 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
                         failed = failed + 1
                     end
                 else
-                    passed = passed + 1
+                    failed = failed + 1
                 end
             end
             fi3 = fi3 + 1
@@ -2449,10 +2079,16 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
     end
     end
     var dt_ms: Int = (monotonic_ns() - t0) / 1000000
+    if discovered == 0 or passed + failed != discovered then
+        err_ln("ERR: no tests or incomplete test execution")
+        return 1
+    end
     out_s("TEST_SUMMARY passed=")
     out_i(passed)
     out_s(" failed=")
     out_i(failed)
+    out_s(" discovered=")
+    out_i(discovered)
     out_s(" elapsed_ms=")
     out_i(dt_ms)
     out_ln("")
@@ -2473,6 +2109,10 @@ func find_hanzi5_hz5_path() -> Bytes
         end
         var up1: Bytes = parent_dir(edir)
         var up2: Bytes = parent_dir(up1)
+        var installed: Bytes = concat2(up1, "/libraries/qi_ext/hanzi5/data/hanzi5_full.hz5")
+        if fs.fs_exists(installed) then
+            return installed
+        end
         var repo_p: Bytes = concat2(up2, "/libraries/qi_ext/hanzi5/data/hanzi5_full.hz5")
         if fs.fs_exists(repo_p) then
             return repo_p
@@ -2483,9 +2123,6 @@ func find_hanzi5_hz5_path() -> Bytes
     end
     if fs.fs_exists("hanzi5_full.hz5") then
         return "hanzi5_full.hz5"
-    end
-    if fs.fs_exists("F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\hanzi5_full.hz5") then
-        return "F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\hanzi5_full.hz5"
     end
     return ""
 end
@@ -2685,20 +2322,26 @@ func cmd_hanzi5_bench() -> Int
     var hits_q1: Int = 0
     var rq1: Int = 0
     while rq1 < 200 do
-        hits_q1 = hz.scan_swar_q1_pytone(c_py, enc_cnt, target_py)
+        hits_q1 = scan.count(c_py,c_wb,enc_cnt,target_py,0,false)
         rq1 = rq1 + 1
     end
-    var q1_ps_per_char: Int = ((monotonic_ns() - tq1) * 1000) / (200 * enc_cnt)
+    var q1_total: Int = monotonic_ns() - tq1
+    var q1_ps_per_char: Int = q1_total * 1000 / (200 * enc_cnt)
 
     var tq2: Int = monotonic_ns()
     var hits_q2: Int = 0
     var rq2: Int = 0
     while rq2 < 200 do
-        hits_q2 = hz.scan_swar_q2_dual(c_py, c_wb, enc_cnt, target_py, target_wb)
+        hits_q2 = scan.count(c_py,c_wb,enc_cnt,target_py,target_wb,true)
         rq2 = rq2 + 1
     end
-    var q2_ps_per_char: Int = ((monotonic_ns() - tq2) * 1000) / (200 * enc_cnt)
+    var q2_total: Int = monotonic_ns() - tq2
+    var q2_ps_per_char: Int = q2_total * 1000 / (200 * enc_cnt)
 
+    if hits_q1 != hz.scan_swar_q1_pytone(c_py,enc_cnt,target_py) or hits_q2 != hz.scan_swar_q2_dual(c_py,c_wb,enc_cnt,target_py,target_wb) then
+        err_ln("ERR: scan disagrees with Jin reference")
+        return 5
+    end
     # 3. 5th-State SenseSpan dynamic resolution
     var s_fin: Int = hz.resolve_5th_state(100, 103, hz.HANZI_DOM_FIN())
     var s_riv: Int = hz.resolve_5th_state(100, 102, 0)
@@ -2715,6 +2358,10 @@ func cmd_hanzi5_bench() -> Int
     out_i(hits_q2)
     out_s(" q2_ps_per_char=")
     out_i(q2_ps_per_char)
+    out_s(" scans=200 q1_total_ns=")
+    out_i(q1_total)
+    out_s(" q2_total_ns=")
+    out_i(q2_total)
     out_s(" sense_fin=")
     out_i(s_fin)
     out_s(" sense_riv=")
@@ -3027,9 +2674,6 @@ func find_intent_policy_lybc() -> Bytes
     if fs.fs_exists(p1) then
         return p1
     end
-    if fs.fs_exists("F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\intent_policy_zh.lybc") then
-        return "F:\\qi语言\\libraries\\qi_ext\\hanzi5\\data\\intent_policy_zh.lybc"
-    end
     return ""
 end
 
@@ -3297,9 +2941,6 @@ func find_physics_grounding_qi() -> Bytes
     if fs.fs_exists(p1) then
         return p1
     end
-    if fs.fs_exists("F:\\qi语言\\libraries\\qi_ext\\hanzi5\\src\\physics_grounding.qi") then
-        return "F:\\qi语言\\libraries\\qi_ext\\hanzi5\\src\\physics_grounding.qi"
-    end
     return ""
 end
 
@@ -3515,7 +3156,7 @@ func cmd_intent_bench() -> Int
     out_i(hz.hz5_l1_count(hz_buf) + hz.hz5_l3_count(hz_buf))
     out_s(" db_words=")
     out_i(hz.hz5_l2_word_count(hz_buf))
-    out_s(" wx_jit_ns=")
+    out_s(" jit_batch_size=6 jit_batches=100000 wx_jit_ns=")
     out_i(jit_avg_ns)
     out_s(" e2e_ns=")
     out_i(e2e_avg_ns)
@@ -3594,14 +3235,514 @@ func cmd_hanzi5_entry(ac: Int) -> Int
     return 1
 end
 
-# ---- Native `.hzdoc` Fixed-Width Chinese Document & Source CLI (`encode` / `decode` / `info`) ----
+
+func hz_json(s: Bytes) -> Unit
+    var buf: Buffer = buffer_new(6 * byte_count(s) + 32)
+    var init: Int = bb.init(buf)
+    var wrote: Int = bb.push_json_escaped(buf, s)
+    write_stdout(bb.to_bytes(buf))
+end
+
+region func hz_batch_item(index: Int, path: Bytes) -> Int
+    var status: Buffer = buffer_new(8)
+    var raw: Buffer = buffer_new(33554433)
+    var n: Int = read_file(path, raw)
+    if n > 33554432 then n = -1 end
+    var text: Bytes = hz_checked(path, raw, n, status)
+    var rc: Int = load_int(status, 0)
+    out_s("{\"index\":")
+    out_i(index)
+    if rc != 0 then
+        out_s(",\"ok\":false,\"error\":")
+        out_i(rc)
+    else
+        out_s(",\"ok\":true,\"text\":")
+        hz_json(text)
+    end
+    out_ln("}")
+    return rc
+end
+
+# Only provenance labels. Even a declared observation has no control authority.
+func hz_evidence(source: Bytes, kind: Bytes) -> Bytes
+    if hz5_find_sub(source, "渲染") >= 0 or str_eq(kind, "render") then return "render" end
+    if hz5_find_sub(source, "教学") >= 0 or str_eq(kind, "teaching") then return "teaching" end
+    if byte_count(source) > 0 and str_eq(kind, "observation") then return "observation" end
+    return "unverified"
+end
+
+func hz_field(src: Bytes, tree: Buffer, row: Int, key: Bytes) -> Unit
+    var s: Bytes = ctx.field(src, tree, row, key)
+    if byte_count(s) > 0 then
+        out_s(",")
+        hz_json(key)
+        out_s(":")
+        hz_json(s)
+    end
+end
+
+region func hz_candidate(src: Bytes, tree: Buffer, row: Int, verified: Bool, compact: Bool) -> Unit
+    out_s("{\"start\":")
+    out_i(ctx.start_at(src, tree, row))
+    hz_field(src, tree, row, "text")
+    hz_field(src, tree, row, "pinyin")
+    hz_field(src, tree, row, "wubi")
+    hz_field(src, tree, row, "app")
+    hz_field(src, tree, row, "sense")
+    hz_field(src, tree, row, "phenomenon")
+    hz_field(src, tree, row, "source")
+    if jt.object_get(src, tree, 0, "objects") >= 0 then
+        hz_field(src, tree, row, "object_id")
+        hz_field(src, tree, row, "property_id")
+        if compact then
+            out_s(",\"can_execute\":false}")
+        else
+            var obj: Int = world.object_for(src, tree, row)
+            out_s(",\"object\":")
+            out_s(jt.object_bytes(src, tree, obj))
+            out_s("}")
+        end
+        return
+    end
+    hz_field(src, tree, row, "image")
+    hz_field(src, tree, row, "image_sha256")
+    out_s(",\"kind\":")
+    hz_json(hz_evidence(ctx.field(src, tree, row, "source"), ctx.field(src, tree, row, "kind")))
+    if verified then out_s(",\"image_verified\":true") else out_s(",\"image_verified\":false") end
+    out_s(",\"can_execute\":false}")
+end
+
+# world.validate already enforces flat ASCII filenames. Open the leaf
+# itself, reject directories and reparse points, then hash bytes from the
+# same handle. No path from the document is ever passed to a renderer.
+region func hz_match_picture(src: Bytes, tree: Buffer, node: Int, raw: Buffer, size: Int) -> Bool
+    return world.image_matches(src, tree, node, buffer_bytes(raw, 0, size))
+end
+
+func hz_assets(src: Bytes, tree: Buffer, objects: Int, path: Bytes) -> Int
+    if host_target() != 1 then return world.verify_assets(src, tree, path) end
+    var root: Bytes = parent_dir(path)
+    var lib: Int = fm.os_lib_handle()
+    var bytes: Buffer = buffer_new(4352)
+    var name: Buffer = buffer_new(8704)
+    var info: Buffer = buffer_new(64)
+    var nr: Buffer = buffer_new(8)
+    var data: Buffer = buffer_new(0)
+    var total: Int = 0
+    var obj: Int = jt.arr_first(tree, objects)
+    while obj >= 0 do
+        var photo: Int = jt.arr_first(tree, jt.object_get(src, tree, obj, "images"))
+        while photo >= 0 do
+            var file: Bytes = concat3(root, "/", ctx.field(src, tree, photo, "file"))
+            if byte_count(file) > 4351 then return -24 end
+            var written: Int = hz5_buf_set_str(bytes, 0, file)
+            var name_len: Int = w32_mb_to_wc(lib, 65001, 0, c_buffer_address(bytes), byte_count(file), c_buffer_address(name), 4351)
+            if name_len < 1 then return -24 end
+            buffer_set(name, name_len * 2, to_byte(0))
+            buffer_set(name, name_len * 2 + 1, to_byte(0))
+            var h: Int = w32_create_file_w(lib, c_buffer_address(name), 2147483648, 1, 0, 3, 2097152, 0)
+            if h == -1 or h == 0 then return -24 end
+            var size: Int = 0
+            var got: Int = 0
+            if w32_file_info(lib, h, c_buffer_address(info)) != 0 and bit_and(load_u32(info, 0), 1040) == 0 and load_u32(info, 32) == 0 then
+                size = load_u32(info, 36)
+                if size >= 12 and size <= 16777216 then
+                    if total == 0 then data = buffer_new(16777216) end
+                    if w32_read_file(lib, h, c_buffer_address(data), size, c_buffer_address(nr), 0) != 0 then got = load_u32(nr, 0) end
+                end
+            end
+            var closed: Int = w32_close_handle(lib, h)
+            if got <= 0 or got != size or not hz_match_picture(src, tree, photo, data, got) then return -24 end
+            total = total + 1
+            photo = jt.next_sibling(tree, photo)
+        end
+        obj = jt.next_sibling(tree, obj)
+    end
+    return total
+end
+
+func hz_indexed(text: Bytes, ac: Int, sub: Bytes) -> Int
+    if ac < 4 then return 64 end
+    var lb: Buffer = buffer_new(8)
+    var meta: Buffer = read_file_buf(get_arg(3), lb)
+    var n: Int = load_int(lb, 0)
+    if n < 0 then return 66 end
+    if n == 0 or n > 1048576 then return 65 end
+    var src: Bytes = buffer_bytes(meta, 0, n)
+    var tree: Buffer = buffer_new(8388608)
+    var arr: Int = ctx.open_index(text, src, tree)
+    if arr < 0 then
+        err_ln(fmt("Invalid hzdoc.context index ({})", arr))
+        return 65
+    end
+    var objects: Int = jt.object_get(src, tree, 0, "objects")
+    var physical: Bool = objects >= 0
+    if physical then
+        var images: Int = hz_assets(src, tree, objects, get_arg(3))
+        if images < 0 then
+            err_ln("Missing, unsafe or mismatched local image (-24)")
+            return 65
+        end
+        if str_eq(sub, "verify") then
+            if ac != 4 then return 64 end
+            out_ln(fmt("{{\"verified\":true,\"objects\":{},\"images\":{},\"bindings\":{}}}", jt.arr_len(tree, objects), images, jt.arr_len(tree, arr)))
+            return 0
+        end
+        if str_eq(sub, "series") then
+            if ac != 6 and ac != 7 then return 64 end
+            var unit: Bytes = ""
+            if ac == 7 then
+                unit = get_arg(6)
+                if byte_count(unit) == 0 then return 64 end
+            end
+            var status: Int = hw.series(src, tree, get_arg(4), get_arg(5), unit)
+            if status != 0 then err_ln("Unknown object, property or incompatible unit") end
+            return status
+        end
+    elif not str_eq(sub, "query") then
+        err_ln("verify and series require hzdoc.context/2")
+        return 65
+    end
+    if ac < 5 then return 64 end
+    var mode: Bytes = "pinyin"
+    if physical then mode = "suggest" end
+    var first: Bytes = get_arg(4)
+    var pos: Int = 4
+    if str_eq(first, "pinyin") or str_eq(first, "wubi") or str_eq(first, "text") or str_eq(first, "suggest") then
+        mode = first
+        pos = 5
+    end
+    if pos >= ac then return 64 end
+    var key: Bytes = get_arg(pos)
+    var streaming: Bool = str_eq(key, "--stdio")
+    var app: Bytes = ""
+    var sense: Bytes = ""
+    var image: Bytes = ""
+    var i: Int = pos + 1
+    if i < ac and not starts_with(get_arg(i), "--") then
+        app = get_arg(i)
+        i = i + 1
+    end
+    while i < ac do
+        if i + 1 >= ac or byte_count(get_arg(i + 1)) == 0 then return 64 end
+        if str_eq(get_arg(i), "--sense") then
+            sense = get_arg(i + 1)
+        elif str_eq(get_arg(i), "--image") and not physical and not streaming then
+            image = get_arg(i + 1)
+        else
+            return 64
+        end
+        i = i + 2
+    end
+    var hits: Buffer = buffer_new(jt.arr_len(tree, arr) * 8 + 8)
+    if streaming then return hz_stream(mode, src, tree, arr, app, sense, hits) end
+    var count: Int = hz_matches(src, tree, arr, mode, key, app, sense, hits)
+    if count < 0 then return 64 end
+    if byte_count(image) > 0 then
+        if count != 1 then return 65 end
+        var img: Buffer = read_file_buf(image, lb)
+        var size: Int = load_int(lb, 0)
+        if size < 0 then return 66 end
+        if not ctx.image_matches(src, tree, load_int(hits, 0), buffer_bytes(img, 0, size)) then
+            err_ln("Invalid or missing image_sha256")
+            return 65
+        end
+    end
+    hz_choices(src, tree, hits, count, byte_count(image) > 0, false)
+    return 0
+end
+
+region func hz_matches(src: Bytes, tree: Buffer, arr: Int, mode: Bytes, key: Bytes, app: Bytes, sense: Bytes, hits: Buffer) -> Int
+    var count: Int = ctx.lookup(src, tree, arr, mode, key, app, hits)
+    if count <= 0 or byte_count(sense) == 0 then return count end
+    var found: Int = 0
+    var i: Int = 0
+    while i < count do
+        var row: Int = load_int(hits, i * 8)
+        if str_eq(ctx.field(src, tree, row, "sense"), sense) then
+            store_int(hits, found * 8, row)
+            found = found + 1
+        end
+        i = i + 1
+    end
+    return found
+end
+
+func hz_choices(src: Bytes, tree: Buffer, hits: Buffer, count: Int, verified: Bool, compact: Bool) -> Unit
+    out_s("{\"count\":")
+    out_i(count)
+    out_s(",\"candidates\":[")
+    var i: Int = 0
+    while i < count do
+        if i > 0 then out_s(",") end
+        hz_candidate(src, tree, load_int(hits, i * 8), verified, compact)
+        i = i + 1
+    end
+    out_ln("]}")
+end
+
+func hz_find(raw: Buffer, n: Int, mode: Bytes, key: Bytes) -> Int
+    var db: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
+    if not hz.hz5_ok(db) then return 66 end
+    # The caller validated the whole input. Preserve the document's original
+    # projection and escape table. Only plain UTF-8 needs a positional view.
+    var doc: Buffer = raw
+    if not hzdoc.hzdoc_is_magic(raw, n) then
+        var info: Buffer = buffer_new(24)
+        var size: Int = hzdoc.hzdoc_measure_utf8(raw, 0, n, false, info)
+        if size < 128 then return 65 end
+        doc = buffer_new(size)
+        if hzdoc.hzdoc_encode_from_utf8(raw, 0, n, false, false, db, 0, doc) != size then return 65 end
+    end
+    var hits: Buffer = buffer_new(hzdoc.hzdoc_char_count(doc) * 16 + 16)
+    var count: Int = ctx.find_keys(doc, db, mode, key, hits)
+    if count < 0 then return 64 end
+    out_s("{\"count\":")
+    out_i(count)
+    out_s(",\"candidates\":[")
+    var chars: Buffer = buffer_new(512)
+    var i: Int = 0
+    while i < count do
+        var start: Int = load_int(hits, i * 16)
+        var length: Int = load_int(hits, i * 16 + 8)
+        var j: Int = 0
+        var pos: Int = 0
+        while j < length do
+            pos = pos + utf.encode_into(hzdoc.hzdoc_char_at(doc, start + j), chars, pos)
+            j = j + 1
+        end
+        if i > 0 then out_s(",") end
+        out_s("{\"start\":")
+        out_i(start)
+        out_s(",\"text\":")
+        hz_json(buffer_bytes(chars, 0, pos))
+        out_s("}")
+        i = i + 1
+    end
+    out_ln("]}")
+    return 0
+end
+
+# Standalone keyboard lookup. Wubi is an exact single-character L1 code.
+# Return all matching characters (up to limit), never an automatic selection.
+func hz_wubi(db: Buffer, key: Bytes, limit: Int) -> Int
+    var n: Int = byte_count(key)
+    if n == 0 or n > 4 then return 64 end
+    var code: Int = 0
+    var i: Int = 0
+    while i < n do
+        var letter: Int = bit_or(to_int(byte_at(key, i)), 32)
+        if letter < 97 or letter > 121 then return 64 end
+        code = bit_or(code, bit_shl(letter - 96, i * 5))
+        i = i + 1
+    end
+    var l1: Int = load_int(db, 24)
+    if load_int(db, 16) != 20992 or l1 < 320 or l1 > buffer_len(db) - 167936 then return 65 end
+    var hits: Buffer = buffer_new(limit * 8)
+    var count: Int = 0
+    i = 0
+    while i < 20992 and count < limit do
+        if bit_and(bit_shr(load_int(db, l1 + i * 8), 16), 1048575) == code then
+            store_int(hits, count * 8, 19968 + i)
+            count = count + 1
+        end
+        i = i + 1
+    end
+    out_s("{\"count\":")
+    out_i(count)
+    out_s(",\"candidates\":[")
+    var chars: Buffer = buffer_new(4)
+    i = 0
+    while i < count do
+        if i > 0 then out_s(",") end
+        var size: Int = utf.encode_into(load_int(hits, i * 8), chars, 0)
+        out_s("{\"text\":")
+        hz_json(buffer_bytes(chars, 0, size))
+        out_s(",\"wubi\":")
+        hz_json(key)
+        out_s("}")
+        i = i + 1
+    end
+    out_ln("]}")
+    return 0
+end
+
+# A bounded UTF-8 line reader for the resident input session. Never split
+# overlong requests into multiple keys. Preserve bytes split across reads.
+func hz_next_key(lib: Int, handle: Int, input: Buffer, line: Buffer) -> Int
+    var size: Int = 0
+    while true do
+        var pos: Int = load_int(input, 0)
+        if pos >= load_int(input, 8) then
+            store_int(input, 8, 0)
+            var rc: Int = w32_read_file(lib, handle, c_buffer_address(input) + 16, 4096, c_buffer_address(input) + 8, 0)
+            if rc == 0 or load_int(input, 8) == 0 then
+                if size == 0 then return -1 end
+                break
+            end
+            pos = 0
+        end
+        var c: Byte = buffer_get(input, 16 + pos)
+        store_int(input, 0, pos + 1)
+        if to_int(c) == 10 then break end
+        if size < 514 then
+            buffer_set(line, size, c)
+            size = size + 1
+        end
+    end
+    if size > 0 and to_int(buffer_get(line, size - 1)) == 13 then return size - 1 end
+    return size
+end
+
+region func hz_resident_query(mode: Bytes, src: Bytes, tree: Buffer, arr: Int, app: Bytes, sense: Bytes, hits: Buffer, line: Buffer, size: Int) -> Int
+    var key: Bytes = buffer_bytes(line, 0, size)
+    if not utf.is_valid(key) then return 64 end
+    var count: Int = hz_matches(src, tree, arr, mode, key, app, sense, hits)
+    if count < 0 then return 64 end
+    hz_choices(src, tree, hits, count, false, true)
+    return 0
+end
+
+func hz_stream(mode: Bytes, src: Bytes, tree: Buffer, arr: Int, app: Bytes, sense: Bytes, hits: Buffer) -> Int
+    var lib: Buffer = buffer_new(8)
+    var handle: Int = ext.stdin_open_handle(lib)
+    var input: Buffer = buffer_new(4112)
+    var line: Buffer = buffer_new(514)
+    while true do
+        var size: Int = hz_next_key(load_int(lib, 0), handle, input, line)
+        if size < 0 then break end
+        if size == 0 then
+            out_ln("{\"count\":0,\"candidates\":[]}")
+        elif size > 512 or hz_resident_query(mode, src, tree, arr, app, sense, hits, line, size) != 0 then
+            out_ln("{\"count\":0,\"candidates\":[],\"error\":64}")
+        end
+    end
+    return 0
+end
+
+func hz_keyboard_key(db: Buffer, index: Buffer, buf: Buffer, wubi: Bool, key: Bytes, limit: Int) -> Int
+    if wubi then return hz_wubi(db, key, limit) end
+    var found: Int = ime.candidates(db, index, key, limit, buf)
+    if found == -15 then return 64 end
+    if found < 0 then return 65 end
+    out_s(bb.to_bytes(buf))
+    return 0
+end
+
+region func hz_resident_key(db: Buffer, index: Buffer, buf: Buffer, wubi: Bool, line: Buffer, size: Int, limit: Int) -> Int
+    if size == 0 then
+        out_ln("{\"count\":0,\"candidates\":[]}")
+        return 0
+    end
+    if size > 512 then return 64 end
+    var key: Bytes = buffer_bytes(line, 0, size)
+    if not utf.is_valid(key) then return 64 end
+    return hz_keyboard_key(db, index, buf, wubi, key, limit)
+end
+
+func hz_keyboard(db: Buffer, key: Bytes, limit: Int, wubi: Bool) -> Int
+    var index: Buffer = buffer_new(0)
+    if not wubi then
+        index = ime.prepare(db)
+        if buffer_len(index) == 0 then return 65 end
+    end
+    var buf: Buffer = buffer_new(65536)
+    if not str_eq(key, "--stdio") then return hz_keyboard_key(db, index, buf, wubi, key, limit) end
+    var lib: Buffer = buffer_new(8)
+    var handle: Int = ext.stdin_open_handle(lib)
+    var input: Buffer = buffer_new(4112)
+    var line: Buffer = buffer_new(514)
+    while true do
+        var size: Int = hz_next_key(load_int(lib, 0), handle, input, line)
+        if size < 0 then break end
+        var rc: Int = hz_resident_key(db, index, buf, wubi, line, size, limit)
+        if rc == 64 then
+            out_ln("{\"count\":0,\"candidates\":[],\"error\":64}")
+        elif rc != 0 then
+            out_ln("{\"count\":0,\"candidates\":[],\"error\":65}")
+            return rc
+        end
+    end
+    return 0
+end
+
+func hz_ime(ac: Int) -> Int
+    var pos: Int = 2
+    var wubi: Bool = str_eq(get_arg(pos), "wubi")
+    if wubi or str_eq(get_arg(pos), "pinyin") then pos = pos + 1 end
+    if pos >= ac or ac > pos + 2 then return 64 end
+    var limit: Int = 16
+    if ac == pos + 2 then
+        var opt: Bytes = get_arg(pos + 1)
+        if byte_count(opt) > 2 then return 64 end
+        limit = parse_int_arg(opt, 0)
+        if limit < 1 or limit > 64 then return 64 end
+    end
+    var lib: Buffer = hlib.hz53_open_mmap(find_hanzi5_hz5_path(), true, true)
+    if not hlib.hz53_valid(lib) then
+        err_ln("Cannot open or verify v55 dictionary")
+        return 66
+    end
+    var rc: Int = hz_keyboard(hlib.hz53_raw_view(lib), get_arg(pos), limit, wubi)
+    hlib.hz53_close(lib)
+    return rc
+end
+
 func cmd_hzdoc_entry(ac: Int) -> Int
     if ac < 3 then
-        err_ln("Usage: qi-native hzdoc [encode <in.qi> <out.hzdoc> [--soa] | decode <in.hzdoc> <out.qi> | info <file.hzdoc>]")
-        return 1
+        err_ln("Usage: qi hzdoc encode|decode|info|batch|ime|find|query|verify|series ...")
+        return 64
     end
     var sub: Bytes = get_arg(1)
-    if str_eq(sub, "encode") and ac >= 4 then
+    if str_eq(sub, "ime") then return hz_ime(ac) end
+    if str_eq(sub, "batch") then
+        var rc: Int = 0
+        var idx: Int = 2
+        while idx < ac do
+            if hz_batch_item(idx - 2, get_arg(idx)) != 0 then rc = 1 end
+            idx = idx + 1
+        end
+        return rc
+    end
+    var indexed: Bool = str_eq(sub, "query") or str_eq(sub, "verify") or str_eq(sub, "series")
+    if indexed or str_eq(sub, "find") or str_eq(sub, "decode") then
+        var status: Buffer = buffer_new(8)
+        var length: Buffer = buffer_new(8)
+        var raw: Buffer = read_file_buf(get_arg(2), length)
+        var text: Bytes = hz_checked(get_arg(2), raw, load_int(length, 0), status)
+        if load_int(status, 0) != 0 then
+            err_ln(concat2("Cannot decode UTF-8/HZDC1: ", get_arg(2)))
+            return load_int(status, 0)
+        end
+        if str_eq(sub, "decode") then
+            if ac == 3 then
+                write_stdout(text)
+            elif ac == 4 then
+                var decoded: Buffer = buffer_new(byte_count(text) + 8)
+                var got: Int = hz5_buf_set_str(decoded, 0, text)
+                if fm.write_buffer_overwrite(get_arg(3), decoded, byte_count(text)) != 0 then return 73 end
+                var chars: Int = utf.char_count(text)
+                out_ln(fmt("HZDOC_DECODE_OK chars={} utf8_bytes={} out={}", chars, byte_count(text), get_arg(3)))
+            else
+                return 64
+            end
+            return 0
+        end
+        if indexed then return hz_indexed(text, ac, sub) end
+        var pos: Int = 3
+        if pos >= ac then return 64 end
+        var mode: Bytes = "pinyin"
+        var first: Bytes = get_arg(pos)
+        if str_eq(first, "pinyin") or str_eq(first, "wubi") or str_eq(first, "text") then
+            mode = first
+            pos = pos + 1
+        end
+        if pos >= ac then return 64 end
+        if pos + 1 != ac then return 64 end
+        return hz_find(raw, load_int(length, 0), mode, get_arg(pos))
+    end
+    if (str_eq(sub, "encode") or str_eq(sub, "pack")) and (ac == 4 or ac == 5) then
+        if ac == 5 and not str_eq(get_arg(4), "--soa") then return 64 end
         var in_p: Bytes = get_arg(2)
         var out_p: Bytes = get_arg(3)
         var with_soa: Bool = false
@@ -3613,8 +3754,9 @@ func cmd_hzdoc_entry(ac: Int) -> Int
         var slen: Int = load_int(lb, 0)
         if slen < 0 then
             err_ln(concat2("ERR: cannot read input: ", in_p))
-            return 2
+            return 66
         end
+        if not utf.is_valid(buffer_bytes(sbuf, 0, slen)) then return 65 end
         var l1_buf: Buffer = buffer_new(8)
         var l1_off: Int = 0
         if with_soa then
@@ -3622,6 +3764,9 @@ func cmd_hzdoc_entry(ac: Int) -> Int
             if hz.hz5_ok(hz_e) then
                 l1_buf = hz_e
                 l1_off = load_int(hz_e, 24)
+                if l1_off < 320 or l1_off > buffer_len(hz_e) - 167936 then return 65 end
+            else
+                return 66
             end
         end
         var info3: Buffer = buffer_new(24)
@@ -3632,7 +3777,7 @@ func cmd_hzdoc_entry(ac: Int) -> Int
         end
         var dst: Buffer = buffer_new(need + 64)
         var wlen: Int = hzdoc.hzdoc_encode_from_utf8(sbuf, 0, slen, with_soa, true, l1_buf, l1_off, dst)
-        if wlen < 128 then
+        if wlen != need or hzdoc.hzdoc_verify(dst, wlen, true) != 0 then
             err_ln("ERR: hzdoc_encode_from_utf8 failed")
             return 4
         end
@@ -3656,54 +3801,22 @@ func cmd_hzdoc_entry(ac: Int) -> Int
         out_ln(out_p)
         return 0
     end
-    if str_eq(sub, "decode") and ac >= 4 then
-        var in_d: Bytes = get_arg(2)
-        var out_d: Bytes = get_arg(3)
-        var lb_d: Buffer = buffer_new(8)
-        var dbuf: Buffer = read_file_buf(in_d, lb_d)
-        var dlen: Int = load_int(lb_d, 0)
-        if dlen < 128 or not hzdoc.hzdoc_is_magic(dbuf, dlen) then
-            err_ln(concat2("ERR: not a valid .hzdoc file: ", in_d))
-            return 2
-        end
-        if hzdoc.hzdoc_verify(dbuf, dlen, true) != 0 then
-            err_ln("ERR: .hzdoc CRC-32 / SHA-256 verification failed")
-            return 3
-        end
-        var ulen_d: Int = hzdoc.hzdoc_utf8_len(dbuf)
-        var ubuf: Buffer = buffer_new(ulen_d + 16)
-        var got_d: Int = hzdoc.hzdoc_decode_to_utf8(dbuf, dlen, ubuf, 0, ulen_d + 8)
-        if got_d < 0 then
-            err_ln("ERR: .hzdoc decode failed")
-            return 4
-        end
-        if fm.write_buffer_overwrite(out_d, ubuf, got_d) != 0 then
-            err_ln(concat2("ERR: write failed: ", out_d))
-            return 5
-        end
-        out_s("HZDOC_DECODE_OK chars=")
-        out_i(hzdoc.hzdoc_char_count(dbuf))
-        out_s(" utf8_bytes=")
-        out_i(got_d)
-        out_s(" out=")
-        out_ln(out_d)
-        return 0
-    end
     if str_eq(sub, "info") and ac >= 3 then
         var in_i: Bytes = get_arg(2)
         var lb_i: Buffer = buffer_new(8)
         var ibuf: Buffer = read_file_buf(in_i, lb_i)
         var ilen: Int = load_int(lb_i, 0)
+        if ilen < 0 then return 66 end
         if ilen < 128 or not hzdoc.hzdoc_is_magic(ibuf, ilen) then
             err_ln(concat2("ERR: not a valid .hzdoc file: ", in_i))
-            return 2
+            return 65
         end
         var v_crc: Int = 0
         if hzdoc.hzdoc_verify(ibuf, ilen, false) == 0 then
             v_crc = 1
         end
         var v_sha: Int = 0
-        if hzdoc.hzdoc_verify(ibuf, ilen, true) == 0 then
+        if hzdoc.hzdoc_verify(ibuf, ilen, true) == 0 and ilen == hzdoc.hzdoc_total_bytes(ibuf) then
             v_sha = 1
         end
         var has_s: Int = 0
@@ -3719,17 +3832,20 @@ func cmd_hzdoc_entry(ac: Int) -> Int
         out_s(" crc_ok=")
         out_i(v_crc)
         out_s(" sha256_ok=")
-        out_i(v_sha)
+        if bit_and(load_int(ibuf, 8), hzdoc.HZDOC_FLAG_HAS_SHA256()) == 0 then
+            out_s("absent")
+        else
+            out_i(v_sha)
+        end
         out_s(" has_soa=")
         out_i(has_s)
         out_ln("")
+        if v_sha == 0 then return 65 end
         return 0
     end
-    err_ln("Usage: qi-native hzdoc [encode <in.qi> <out.hzdoc> [--soa] | decode <in.hzdoc> <out.qi> | info <file.hzdoc>]")
-    return 1
+    return 64
 end
 
-# ---- Upgrade 2: Real Five-State Chinese Typo Diagnostics in `qi-native check` ----
 func hz5_find_sub(s: Bytes, pat: Bytes) -> Int
     var sn: Int = byte_count(s)
     var pn: Int = byte_count(pat)
@@ -4391,6 +4507,9 @@ func daemon_exec_lybc_hot(ws_hot: Buffer, bin_buf: Buffer, blen: Int, fn_name: B
     buffer_set(cb_r, 0, to_byte(0))
     var rc_r: Int = kv.lybc_exec_noarg_full(prog_r, ws_hot, fid_r, max_ins, 0, cb_r)
     var sl_r: Int = hp.vm_full_stdout_len(ws_hot)
+    if rc_r != 0 then
+        sl_r = 0
+    end
     if sl_r > 65000 then
         sl_r = 65000
     end
@@ -5182,8 +5301,12 @@ func cmd_via_daemon(ac: Int) -> Int
     return status_rc
 end
 
+func qi_version_banner() -> Bytes
+    return "qi 3.2.3-native (0% Rust, 0% CRT, .qicart v3 Zero-Copy + 4B AVX2 Teddy AcDfa + zh_tn + speech_guard + CN jin-bridge + Cooperative async/await + Native AOT/Baremetal + HZ55 Physics + QIOS v7 + net_policy + Universal AVX-512F DLUT1, latest artifact v17)"
+end
+
 func print_help() -> Unit
-    out_ln("qi-native 2.7.1-native (0% Rust, 0% CRT — Jin V46.0 Single-Kernel + AVX-512F DLUT1 + .jinpcc + AOT qic_v2 + HZ54-Turbo v5)")
+    out_ln(qi_version_banner())
     out_ln("Usage:")
     out_ln("  qi-native --version | version")
     out_ln("  qi-native eval <expr_or_code>")
@@ -5192,7 +5315,12 @@ func print_help() -> Unit
     out_ln("  qi-native run <file.qi> [--bounded] [--max-instructions N] [--timeout-ms N] [--fn name] [--no-cache]")
     out_ln("  qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--arg0 N] [--arg1 N]")
     out_ln("  qi-native test [--no-cache] <dir_or_file>")
-    out_ln("  qi-native replay [--source <file.qi> | --artifact <file.lybc>] --dataset <file.jsonl> [--fn name] [--jobs auto|N] [--json]")
+    out_ln("  qi-native hzdoc encode <text> <out.hzdoc> [--soa] | decode <file> [output] | info <doc> | batch <files...>")
+    out_ln("  qi-native hzdoc ime [pinyin|wubi] <key|--stdio> [limit]")
+    out_ln("  qi-native hzdoc find <file> [pinyin|wubi] <key> | query <file> <index.json> [suggest|pinyin|wubi|text] <key|--stdio> [app] [--sense word] [--image local-file]")
+    out_ln("  qi-native hzdoc verify <file> <index.json> | series <file> <index.json> <object> <property> [unit]")
+    out_ln("  qi-native cpu-info")
+    out_ln("  qi-native replay [--source <file.qi> | --artifact <file.lybc>] --dataset <file.jsonl> [--fn name] [--jobs auto|N] [--json] [--execute-only]")
     out_ln("  qi-native bench <file.qi|file.lybc> [--fn name] [--iters N] [--arg0 N] [--vm]")
     out_ln("  qi-native audit <file.qi> [--dataset <file.jsonl>]")
     out_ln("  qi-native fmt <file.qi> [--lang preserve|zh|en] [-o out.qi]")
@@ -5202,7 +5330,7 @@ func print_help() -> Unit
     out_ln("  qi-native hanzi5 bench")
     out_ln("  qi-native intent <chinese_text> [--policy <file.qi>]")
     out_ln("  qi-native intent-bench")
-    out_ln("  qi-native pcc-bench <policy.qi|file.lybc> [--fn <name>] [--items N] [--out-pcc <file.jinpcc>]")
+    out_ln("  qi-native pcc-bench <policy.qi|file.lybc> [--fn <name>] [--items N] [--iters N] [--out-pcc <file.jinpcc>]")
     out_ln("  qi-native plan <chinese_text> [--policy <file.qi>] [--out <file.qpln>]")
     out_ln("  qi-native daemon start|stop|status|ping|bench|serve [--idle-secs 300] [--channel NAME]")
     out_ln("  qi-native --daemon [--channel NAME] eval|check|run|build ...")
@@ -5467,7 +5595,7 @@ func cmd_crypto_bench() -> Int
 end
 
 # ---- QI V2.6.0 NATIVE: Universal DLUT1 AVX-512F SIMD JIT + Live .jinpcc Proof Benchmark ----
-func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes) -> Int
+func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, simd_iters: Int, scalar_iters: Int) -> Int
     var prog: Buffer = buffer_new(16)
     if ends_with(path, ".lybc") then
         var lb: Buffer = buffer_new(8)
@@ -5650,8 +5778,8 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes) -> 
     if bn < 1024 then
         bn = 8192
     end
-    var in_soa_b: Buffer = buffer_new(n_in * bn * 8 + 64)
-    var out_soa_b: Buffer = buffer_new(n_out * bn * 8 + 64)
+    var in_soa_b: Buffer = columns.aligned(n_in * bn * 8 + 64)
+    var out_soa_b: Buffer = columns.aligned(n_out * bn * 8 + 64)
     var in_aos_b: Buffer = buffer_new(n_in * bn * 8 + 64)
     var out_aos_b: Buffer = buffer_new(n_out * bn * 8 + 64)
     var bi: Int = 0
@@ -5667,12 +5795,16 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes) -> 
         bi = bi + 1
     end
 
-    var rounds_simd: Int = 2000
+    var rounds_simd: Int = simd_iters
     var _w_s: Int = dlut.dlut_jit_exec_soa(djh, d, in_soa_b, out_soa_b, bn, p_in_ws, p_out_ws, a_ws)
     var ts0: Int = monotonic_ns()
     var rs: Int = 0
     while rs < rounds_simd do
         var _e_s: Int = dlut.dlut_jit_exec_soa(djh, d, in_soa_b, out_soa_b, bn, p_in_ws, p_out_ws, a_ws)
+        if _e_s != 0 then
+            err_ln("ERR: SIMD batch failed")
+            return 5
+        end
         rs = rs + 1
     end
     var dt_simd_ns: Int = monotonic_ns() - ts0
@@ -5683,12 +5815,16 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes) -> 
     var sj_ps: Int = 0
     var sj_mrps: Int = 0
     if jit.jit_ok(s_jh) then
-        var rounds_sj: Int = 200
+        var rounds_sj: Int = scalar_iters
         var _w_j: Int = jit.jit_exec_pod_batch(s_jh, bn, in_aos_b, bn * n_in * 8, out_aos_b, bn * n_out * 8, 100000000, 0)
         var tj0: Int = monotonic_ns()
         var rj: Int = 0
         while rj < rounds_sj do
             var _e_j: Int = jit.jit_exec_pod_batch(s_jh, bn, in_aos_b, bn * n_in * 8, out_aos_b, bn * n_out * 8, 100000000, 0)
+            if _e_j != 0 then
+                err_ln("ERR: scalar batch failed")
+                return 5
+            end
             rj = rj + 1
         end
         var dt_sj_ns: Int = monotonic_ns() - tj0
@@ -5697,7 +5833,13 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes) -> 
         sj_mrps = (tot_sj * 1000) / dt_sj_ns
     end
 
-    out_s("DLUT1_PCC_OK inputs=")
+    out_s("DLUT1_PCC_OK items=")
+    out_i(bn)
+    out_s(" simd_rounds=")
+    out_i(simd_iters)
+    out_s(" scalar_rounds=")
+    out_i(scalar_iters)
+    out_s(" inputs=")
     out_i(n_in)
     out_s(" outputs=")
     out_i(n_out)
@@ -5732,6 +5874,13 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes) -> 
     out_i(parity_ok)
     out_s("/")
     out_i(n_test)
+    out_ln("")
+    out_s("  SIMD_BATCH items_total=")
+    out_i(tot_simd)
+    out_s(" total_ns=")
+    out_i(dt_simd_ns)
+    out_s(" ns_per_batch=")
+    out_i(dt_simd_ns / rounds_simd)
     out_ln("")
     out_s("  THROUGHPUT_1T avx512_simd=")
     out_i(simd_mrps)
@@ -5890,17 +6039,19 @@ func find_exe_sibling(name: Bytes) -> Bytes
     if fs.fs_exists(p2) then
         return p2
     end
-    return concat2("F:\\qi语言\\native_bootstrap\\out\\", name)
+    return p2
 end
 
 func find_jin_dir() -> Bytes
+    var cfg: Buffer = buffer_new(4096)
+    var clen: Int = fs.fs_getenv("JIN_ROOT",cfg)
+    if clen > 0 and clen <= 4096 then
+        return buffer_bytes(cfg,0,clen)
+    end
     var root: Bytes = find_repo_root()
     var sib: Bytes = concat2(parent_dir(root), "\\lianyi编程语言")
     if fs.fs_exists(concat2(sib, "\\bin\\lyi.exe")) then
         return sib
-    end
-    if fs.fs_exists("F:\\lianyi编程语言\\bin\\lyi.exe") then
-        return "F:\\lianyi编程语言"
     end
     return ""
 end
@@ -6079,7 +6230,7 @@ func cmd_mcp() -> Int
             continue
         end
         if str_eq(method, "initialize") then
-            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"3.2.0-native\"}}}"))
+            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"3.2.3-native\"}}}"))
             continue
         end
         if str_eq(method, "tools/list") then
@@ -6089,7 +6240,7 @@ func cmd_mcp() -> Int
         if str_eq(method, "tools/call") then
             var tname: Bytes = ext.json_extract_str(line, "name")
             if str_eq(tname, "qi_spec") then
-                mcp_reply_text(id_raw, "Qi v3.2.0-native (0% Rust, 0% CRT): .qicart v3 binary zero-copy, 4B AVX2 Teddy AcDfa, zh_tn, speech_guard, CN jin-bridge, Cooperative async/await, W^X JIT + AVX-512F DLUT1, HZ55 Physics, QIOS v7, net_policy.", false)
+                mcp_reply_text(id_raw, "Qi v3.2.3-native (0% Rust, 0% CRT): .qicart v3 binary zero-copy, 4B AVX2 Teddy AcDfa, zh_tn, speech_guard, CN jin-bridge, Cooperative async/await, W^X JIT + AVX-512F DLUT1, HZ55 Physics, QIOS v7, net_policy.", false)
                 continue
             end
             if str_eq(tname, "qi_check") then
@@ -6178,7 +6329,7 @@ func cmd_lsp() -> Int
             continue
         end
         if str_eq(method, "initialize") then
-            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"qi-native-lsp\",\"version\":\"3.2.0-native\"}}}"))
+            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"qi-native-lsp\",\"version\":\"3.2.3-native\"}}}"))
             continue
         end
         if str_eq(method, "textDocument/hover") then
@@ -6450,7 +6601,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                 return 4
             end
             if c_json then
-                out_ln(q3.qicart_v3_inspect_json(v3_buf, v3_len, "", c_seq))
+                out_ln(q3.qicart_v3_inspect_json_policy(v3_buf, v3_len, "", "", c_seq, false, "", true))
             else
                 out_ln(concat3("CART_V3_PACK_OK out=", c_out, concat3(" id=", c_id, concat3(" version=", c_ver, concat3(" bytes=", int_bytes(v3_len), " format=v3-binary-zerocopy")))))
             end
@@ -6478,6 +6629,8 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
     # Default: `cartridge verify` (supports BOTH flag style `--envelope/--public-key/--min-version-seq` & legacy positional!)
     var cpath: Bytes = ""
     var pk_arg: Bytes = ""
+    var revoked_arg: Bytes = ""
+    var perms_arg: Bytes = ""
     var mseq: Int = 1
     var json_v: Bool = false
     var vi: Int = 2
@@ -6491,24 +6644,38 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                 pk_arg = get_arg(vi + 1)
                 vi = vi + 2
             else
-                if str_eq(a, "--min-version-seq") and vi + 1 < ac then
-                    mseq = parse_int_arg(get_arg(vi + 1), 1)
+                if str_eq(a, "--revoked-key-ids") and vi + 1 < ac then
+                    revoked_arg = get_arg(vi + 1)
                     vi = vi + 2
                 else
-                    if str_eq(a, "--json") then
-                        json_v = true
-                        vi = vi + 1
-                    else
-                        if byte_count(cpath) == 0 then
-                            cpath = a
+                    if str_eq(a, "--allow-permission") and vi + 1 < ac then
+                        if byte_count(perms_arg) > 0 then
+                            perms_arg = concat3(perms_arg, ",", get_arg(vi + 1))
                         else
-                            if byte_count(pk_arg) == 0 then
-                                pk_arg = a
+                            perms_arg = get_arg(vi + 1)
+                        end
+                        vi = vi + 2
+                    else
+                        if str_eq(a, "--min-version-seq") and vi + 1 < ac then
+                            mseq = parse_int_arg(get_arg(vi + 1), 1)
+                            vi = vi + 2
+                        else
+                            if str_eq(a, "--json") then
+                                json_v = true
+                                vi = vi + 1
                             else
-                                mseq = parse_int_arg(a, 1)
+                                if byte_count(cpath) == 0 then
+                                    cpath = a
+                                else
+                                    if byte_count(pk_arg) == 0 then
+                                        pk_arg = a
+                                    else
+                                        mseq = parse_int_arg(a, 1)
+                                    end
+                                end
+                                vi = vi + 1
                             end
                         end
-                        vi = vi + 1
                     end
                 end
             end
@@ -6526,6 +6693,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
     if byte_count(pk_arg) != 64 and fs.fs_exists(pk_arg) then
         pk_hex = read_file_bytes(pk_arg)
     end
+    var enf_p_c: Bool = byte_count(perms_arg) > 0
     if q3.qicart_is_v3_buf(cb_c, clen_c) then
         # Trim whitespace/newlines on pk_hex if loaded from file
         var pk_len_t: Int = byte_count(pk_hex)
@@ -6542,7 +6710,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
             end
             pk_clean = buffer_bytes(pb_c, 0, pk_len_t)
         end
-        var vrc3: Int = q3.qicart_v3_verify_buf_hex(cb_c, clen_c, pk_clean, mseq, 33554432)
+        var vrc3: Int = q3.qicart_v3_verify_buf_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, 33554432, false)
         if vrc3 != 0 then
             if json_v then
                 out_ln(concat3("{\"ok\":false,\"schema_version\":3,\"rc\":", int_bytes(vrc3), "}"))
@@ -6552,7 +6720,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
             return 1
         end
         if json_v then
-            out_ln(q3.qicart_v3_inspect_json(cb_c, clen_c, pk_clean, mseq))
+            out_ln(q3.qicart_v3_inspect_json_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, false))
         else
             out_s("CART_V3_OK verified=1 zero_copy=1 version_seq=")
             out_i(load_int(cb_c, 16))
@@ -6562,7 +6730,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         end
         return 0
     end
-    var pol_c: Buffer = qc.qicart_policy_new(pk_hex, "", mseq, false, "", 0, false)
+    var pol_c: Buffer = qc.qicart_policy_new(pk_hex, revoked_arg, mseq, enf_p_c, perms_arg, 0, false)
     var vr_c: Buffer = qc.qicart_verify_buf(cb_c, clen_c, pol_c)
     var vrc_c: Int = qc.qicart_rc(vr_c)
     if vrc_c != 0 then
@@ -6593,7 +6761,7 @@ func main() -> Int
     end
     var cmd: Bytes = get_arg(0)
     if str_eq(cmd, "version") or str_eq(cmd, "--version") or str_eq(cmd, "-V") then
-        out_ln("qi 3.2.0-native (0% Rust, 0% CRT, .qicart v3 Zero-Copy + 4B AVX2 Teddy AcDfa + zh_tn + speech_guard + CN jin-bridge + Cooperative async/await + Native AOT/Baremetal + HZ55 Physics + QIOS v7 + net_policy + Universal AVX-512F DLUT1, latest artifact v17)")
+        out_ln(qi_version_banner())
         return 0
     end
     if str_eq(cmd, "help") or str_eq(cmd, "--help") or str_eq(cmd, "-h") then
@@ -6623,6 +6791,7 @@ func main() -> Int
     if str_eq(cmd, "hanzi5") then
         return cmd_hanzi5_entry(ac)
     end
+    if str_eq(cmd, "cpu-info") then return cpu_info() end
     if str_eq(cmd, "hzdoc") then
         return cmd_hzdoc_entry(ac)
     end
@@ -6868,7 +7037,11 @@ func main() -> Int
                 out_b = get_arg(bi + 1)
                 bi = bi + 2
             else
-                if str_eq(a, "--artifact-version") and bi + 1 < ac then
+                if str_eq(a, "--artifact-version") then
+                    if bi + 1 >= ac then
+                        err_ln("ERR: missing artifact version")
+                        return 2
+                    end
                     ver_b = get_arg(bi + 1)
                     bi = bi + 2
                 else
@@ -6903,6 +7076,10 @@ func main() -> Int
                 end
             end
         end
+        if not str_eq(ver_b,"16") and not str_eq(ver_b,"17") then
+            err_ln("ERR: --artifact-version must be 16 or 17")
+            return 2
+        end
         var opt_line: Bytes = concat3("//@@OPT:ver=", ver_b, concat3(",dce=", dce_b, "\n"))
         var slb_b: Buffer = buffer_new(8)
         var sbuf_b: Buffer = build_bundled_source(fpath_b, opt_line, slb_b)
@@ -6935,6 +7112,10 @@ func main() -> Int
                     end
                 end
             end
+            return 3
+        end
+        if blen_b < 8 or to_int(buffer_get(bin_b,6)) != parse_int_arg(ver_b,0) or to_int(buffer_get(bin_b,7)) != 0 then
+            err_ln("ERR: artifact version does not match header")
             return 3
         end
         if not str_eq(target_b, "lybc") then
@@ -7069,9 +7250,15 @@ func main() -> Int
         var jobs_p: Int = 0
         var json_p: Bool = false
         var no_cache_p: Bool = false
+        var strict_p: Bool = true
         var pi: Int = 1
         while pi < ac do
             var a: Bytes = get_arg(pi)
+            if str_eq(a, "--execute-only") then
+                strict_p = false
+                pi = pi+1
+                continue
+            end
             if str_eq(a, "--source") and pi + 1 < ac then
                 src_p = get_arg(pi + 1)
                 pi = pi + 2
@@ -7088,12 +7275,18 @@ func main() -> Int
                             fn_p = get_arg(pi + 1)
                             pi = pi + 2
                         else
-                            if str_eq(a, "--jobs") and pi + 1 < ac then
+                            if str_eq(a, "--jobs") then
+                                if pi + 1 >= ac then return 64 end
                                 var jv: Bytes = get_arg(pi + 1)
                                 if str_eq(jv, "auto") then
                                     jobs_p = 0
                                 else
-                                    jobs_p = parse_int_arg(jv, 1)
+                                    if byte_count(jv) > 9 then return 64 end
+                                    jobs_p = parse_int_arg(jv, 0)
+                                    if jobs_p < 1 then
+                                        err_ln("ERR: --jobs expects auto or a positive integer")
+                                        return 64
+                                    end
                                 end
                                 pi = pi + 2
                             else
@@ -7105,7 +7298,8 @@ func main() -> Int
                                         no_cache_p = true
                                         pi = pi + 1
                                     else
-                                        pi = pi + 1
+                                        err_ln(concat2("ERR: invalid replay argument: ",a))
+                                        return 2
                                     end
                                 end
                             end
@@ -7114,7 +7308,7 @@ func main() -> Int
                 end
             end
         end
-        return cmd_replay(src_p, art_p, ds_p, fn_p, jobs_p, json_p, no_cache_p)
+        return cmd_replay(src_p, art_p, ds_p, fn_p, jobs_p, json_p, no_cache_p, strict_p)
     end
     if str_eq(cmd, "bench") and ac >= 2 then
         var target_bn: Bytes = ""
@@ -7130,7 +7324,7 @@ func main() -> Int
                 bi2 = bi2 + 2
             else
                 if str_eq(a, "--iters") and bi2 + 1 < ac then
-                    iters_bn = parse_int_arg(get_arg(bi2 + 1), 1000)
+                    iters_bn = parse_int_arg(get_arg(bi2 + 1), 0)
                     bi2 = bi2 + 2
                 else
                     if str_eq(a, "--arg0") and bi2 + 1 < ac then
@@ -7148,13 +7342,21 @@ func main() -> Int
                 end
             end
         end
+        if iters_bn <= 0 or iters_bn > 1000000000 then
+            err_ln("ERR: --iters must be 1..1000000000")
+            return 2
+        end
         return cmd_bench(target_bn, fn_bn, iters_bn, arg0_bn, force_vm)
     end
     if str_eq(cmd, "audit") and ac >= 2 then
         var src_au: Bytes = get_arg(1)
         var ds_au: Bytes = ""
+        var no_cache_au: Bool = false
         var ai2: Int = 2
         while ai2 < ac do
+            if str_eq(get_arg(ai2), "--no-cache") then
+                no_cache_au = true
+            end
             if str_eq(get_arg(ai2), "--dataset") and ai2 + 1 < ac then
                 ds_au = get_arg(ai2 + 1)
                 ai2 = ai2 + 2
@@ -7163,7 +7365,7 @@ func main() -> Int
             end
         end
         if byte_count(ds_au) > 0 then
-            return cmd_replay(src_au, "", ds_au, "check_tool_call", 0, false, false)
+            return cmd_replay(src_au, "", ds_au, "check_tool_call", 0, false, no_cache_au, true)
         end
         var slb_au: Buffer = buffer_new(8)
         var sbuf_au: Buffer = build_bundled_source(src_au, "", slb_au)
@@ -7339,28 +7541,41 @@ func main() -> Int
         var pb_path: Bytes = get_arg(1)
         var pb_fn: Bytes = ""
         var pb_items: Int = 8192
+        var pb_si: Int = 2000
+        var pb_sc: Int = 200
         var pb_out: Bytes = ""
         var pbi: Int = 2
         while pbi < ac do
             var pba: Bytes = get_arg(pbi)
+            if str_eq(pba, "--iters") and pbi + 1 < ac then
+                pb_si = parse_int_arg(get_arg(pbi + 1),0)
+                pb_sc = pb_si
+                pbi = pbi + 2
+                continue
+            end
             if str_eq(pba, "--fn") and pbi + 1 < ac then
                 pb_fn = get_arg(pbi + 1)
                 pbi = pbi + 2
             else
                 if str_eq(pba, "--items") and pbi + 1 < ac then
-                    pb_items = parse_int_arg(get_arg(pbi + 1), 8192)
+                    pb_items = parse_int_arg(get_arg(pbi + 1), 0)
                     pbi = pbi + 2
                 else
                     if str_eq(pba, "--out-pcc") and pbi + 1 < ac then
                         pb_out = get_arg(pbi + 1)
                         pbi = pbi + 2
                     else
-                        pbi = pbi + 1
+                        err_ln(concat2("ERR: invalid pcc-bench argument: ",pba))
+                        return 2
                     end
                 end
             end
         end
-        return cmd_pcc_bench(pb_path, pb_fn, pb_items, pb_out)
+        if pb_items < 1024 or pb_items > 1048576 or pb_si < 1 or pb_si > 1000000 then
+            err_ln("ERR: --items must be 1024..1048576 and --iters 1..1000000")
+            return 2
+        end
+        return cmd_pcc_bench(pb_path, pb_fn, pb_items, pb_out, pb_si, pb_sc)
     end
     if str_eq(cmd, "plan") and ac >= 2 then
         var pl_txt: Bytes = get_arg(1)

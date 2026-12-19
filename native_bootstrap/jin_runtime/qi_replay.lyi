@@ -1,0 +1,508 @@
+module qi_replay version 1
+
+# Shared by the CLI and DLL workers. Parse each row strictly. Only cache the
+# decoded request and expectation, never a VM result or a pass / fail decision.
+import jt from "std/json_tree.lyi"
+import bw from "std/jin_qi_bin_wire.lyi"
+import kv from "std/qi_vm_kernel_fast.lyi"
+import bb from "std/bytes_builder.lyi"
+
+func same(a: Buffer, x: Int, b: Buffer, y: Int, n: Int) -> Bool
+    var i: Int = 0
+    while i + 8 <= n do
+        if load_int(a, x + i) != load_int(b, y + i) then
+            return false
+        end
+        i = i + 8
+    end
+    while i < n do
+        if buffer_get(a, x + i) != buffer_get(b, y + i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func u32(b: Buffer, p: Int) -> Int
+    return to_int(buffer_get(b,p)) + to_int(buffer_get(b,p + 1)) * 256 + to_int(buffer_get(b,p + 2)) * 65536 + to_int(buffer_get(b,p + 3)) * 16777216
+end
+
+# json_tree v49 uses a 40 - byte node with child and sibling links.
+func child(t: Buffer, id: Int) -> Int
+    return load_int(t, id * 40 + 24)
+end
+func sibling(t: Buffer, id: Int) -> Int
+    return load_int(t, id * 40 + 32)
+end
+
+# Reuse a decoded body across different trace IDs. The only prefix we skip
+# is a complete, unescaped, printable ASCII id. The comma and ALL remaining
+# bytes must still match a row previously accepted by the strict parser.
+func body_start(data: Buffer, lo: Int, hi: Int) -> Int
+    if hi - lo < 10 or to_int(buffer_get(data,lo)) != 123 then
+        return lo
+    end
+    var i: Int = 1
+    var prefix: Bytes = "{\"id\":\""
+    while i < 7 do
+        if buffer_get(data,lo + i) != byte_at(prefix,i) then
+            return lo
+        end
+        i = i + 1
+    end
+    while lo + i < hi do
+        var c: Int = to_int(buffer_get(data,lo + i))
+        if c == 34 then
+            if lo + i + 1 < hi and to_int(buffer_get(data,lo + i + 1)) == 44 then
+                return lo + i + 1
+            end
+            return lo
+        end
+        if c == 92 or c < 32 or c > 126 then
+            return lo
+        end
+        i = i + 1
+    end
+    return lo
+end
+
+# The parser already validated these spans. Copy unescaped keys and values
+# straight into the wire buffer. Escaped strings still use the RFC decoder.
+func put_text(src: Bytes, data: Buffer, base: Int, t: Buffer, id: Int, tmp: Buffer, dst: Buffer, start: Int, limit: Int) -> Int
+    var p: Int = base + load_int(t,id * 40 + 8)
+    var size: Int = load_int(t,id * 40 + 16)
+    var i: Int = 0
+    if start + 4 + size <= limit then
+        while i + 8 <= size do
+            var word: Int = load_int(data,p + i)
+            var x: Int = bit_xor(word,6655295901103053916)
+            var sub: Int = bit_and(x,9223372036854775807) - 72340172838076673
+            if bit_and(bit_and(sub,bit_xor(x,-1)),-9187201950435737472) != 0 then
+                break
+            end
+            store_int(dst,start + 4 + i,word)
+            i = i + 8
+        end
+        while i < size and to_int(buffer_get(data,p + i)) != 92 do
+            buffer_set(dst,start + 4 + i,buffer_get(data,p + i))
+            i = i + 1
+        end
+    end
+    if i < size then
+        size = jt.node_str_unescape_into(src,t,id,tmp)
+        if size < 0 or start + 4 + size > limit then
+            return -1
+        end
+        i = 0
+        while i < size do
+            buffer_set(dst,start + 4 + i,buffer_get(tmp,i))
+            i = i + 1
+        end
+    end
+    if start + 4 + size > limit then
+        return -1
+    end
+    buffer_set(dst,start,to_byte(bit_and(size,255)))
+    buffer_set(dst,start + 1,to_byte(bit_shr(size,8)))
+    buffer_set(dst,start + 2,to_byte(0))
+    buffer_set(dst,start + 3,to_byte(0))
+    return start + 4 + size
+end
+
+func encode(src: Bytes, data: Buffer, base: Int, t: Buffer, id: Int, tmp: Buffer, dst: Buffer, start: Int, limit: Int) -> Int
+    if start < 0 or start + 9 > limit then
+        return -1
+    end
+    var k: Int = jt.node_kind(t,id)
+    if k == 0 then
+        return bw.wire_put_none(dst,start)
+    end
+    if k == 1 then
+        return bw.wire_put_bool(dst,start,jt.node_bool(t,id))
+    end
+    if k == 2 then
+        return bw.wire_put_int(dst,start,jt.node_int(t,id))
+    end
+    if k == 6 then
+        return bw.wire_put_float(dst,start,jt.node_float(t,id))
+    end
+    if k == 3 then
+        buffer_set(dst,start,to_byte(5))
+        return put_text(src,data,base,t,id,tmp,dst,start + 1,limit)
+    end
+    var pos: Int = start
+    if k == 4 then
+        pos = bw.wire_put_list(dst,pos,jt.arr_len(t,id))
+    else
+        pos = bw.wire_put_struct_named(dst,pos,jt.arr_len(t,id))
+    end
+    var cur: Int = child(t,id)
+    while cur >= 0 do
+        var val: Int = cur
+        if k == 5 then
+            pos = put_text(src,data,base,t,cur,tmp,dst,pos,limit)
+            if pos < 0 then
+                return -1
+            end
+            val = child(t,cur)
+        end
+        pos = encode(src,data,base,t,val,tmp,dst,pos,limit)
+        if pos < 0 then
+            return -1
+        end
+        cur = sibling(t,cur)
+    end
+    return pos
+end
+
+# This traversal runs only on bytes produced by encode above.
+func after(b: Buffer, off: Int) -> Int
+    var tag: Int = to_int(buffer_get(b,off))
+    if tag == 3 or tag == 4 then
+        return off + 9
+    end
+    if tag == 5 then
+        return off + 5 + u32(b,off + 1)
+    end
+    if tag != 6 and tag != 8 then
+        return off + 1
+    end
+    var p: Int = off + 5
+    var left: Int = u32(b,off + 1)
+    while left > 0 do
+        if tag == 8 then
+            p = p + 4 + u32(b,p)
+        end
+        p = after(b,p)
+        left = left - 1
+    end
+    return p
+end
+
+# Equal wire bytes are the common path. For reordered records match by name,
+# require identical cardinality, and preserve list order and primitive types.
+func compare(want: Buffer, off: Int, got: Buffer, start: Int, stop: Int, path: Buffer, used: Buffer) -> Int
+    if start >= stop then
+        return -1
+    end
+    var tag: Int = to_int(buffer_get(want,off))
+    if tag != to_int(buffer_get(got,start)) then
+        return -1
+    end
+    if tag != 6 and tag != 8 then
+        var n: Int = after(want,off) - off
+        if start + n > stop or not same(want,off,got,start,n) then
+            return -1
+        end
+        return start + n
+    end
+    var count: Int = u32(want,off + 1)
+    if start + 5 > stop then
+        return -1
+    end
+    var actual: Int = u32(got,start + 1)
+    var p: Int = start + 5
+    var e: Int = off + 5
+    var i: Int = 0
+    while i < actual do
+        var mark: Int = bb.len(path)
+        var part: Int = bb.push_byte(path,91)
+        var value: Int = e
+        var sz: Int = 0
+        if tag == 8 then
+            if p + 4 > stop then
+                return -1
+            end
+            sz = u32(got,p)
+            p = p + 4
+            if p + sz > stop then
+                return -1
+            end
+            part = bb.push_json_escaped(path,buffer_bytes(got,p,sz))
+            part = bb.push_byte(path,93)
+            var j: Int = 0
+            var key: Int = off + 5
+            while j < count do
+                var len: Int = u32(want,key)
+                if len == sz and same(want,key + 4,got,p,len) then
+                    break
+                end
+                key = after(want,key + 4 + len)
+                j = j + 1
+            end
+            if j == count or to_int(buffer_get(used,key)) != 0 then
+                return -1
+            end
+            buffer_set(used,key,to_byte(1))
+            value = key + 4 + sz
+            p = p + sz
+        else
+            part = bb.push_int(path,i)
+            part = bb.push_byte(path,93)
+            if i >= count then
+                return -1
+            end
+        end
+        var next: Int = compare(want,value,got,p,stop,path,used)
+        if next < 0 then
+            return -1
+        end
+        # Remove the current path component only when its entire subtree matched.
+        store_int(path,0,mark)
+        if tag == 6 then
+            e = after(want,e)
+        end
+        p = next
+        i = i + 1
+    end
+    if count != actual then
+        var missing: Int = bb.push_byte(path,91)
+        if tag == 6 then
+            missing = bb.push_int(path,i)
+        else
+            while to_int(buffer_get(used,e)) != 0 do
+                e = after(want,e + 4 + u32(want,e))
+            end
+            missing = bb.push_json_escaped(path,buffer_bytes(want,e + 4,u32(want,e)))
+        end
+        missing = bb.push_byte(path,93)
+        return -1
+    end
+    return p
+end
+
+region func reordered(w: Buffer, ep: Int, result: Buffer, olen: Int, path: Buffer) -> Bool
+    return compare(w,ep,result,2,olen,path,buffer_new(buffer_len(w))) == olen
+end
+
+region func prepare(prog: Buffer, data: Buffer, lo: Int, hi: Int, def: Int, check: Bool, tree: Buffer, tmp: Buffer, buf: Buffer, name_cache: Buffer) -> Int
+    var src: Bytes = buffer_bytes(data,lo,hi - lo)
+    if jt.parse_strict(src,tree) < 1 or jt.node_kind(tree,0) != 5 then
+        return 1
+    end
+    var fid: Int = def
+    var fun_id: Int = jt.object_get(src,tree,0,"function")
+    if fun_id >= 0 then
+        var len: Int = jt.node_str_unescape_into(src,tree,fun_id,tmp)
+        if len <= 0 then
+            return 2
+        end
+        if len <= 512 and load_int(name_cache,0) == len and same(tmp,0,name_cache,16,len) then
+            fid = load_int(name_cache,8)
+        else
+            fid = kv.lybc_find_function(prog,buffer_bytes(tmp,0,len))
+            if len <= 512 then
+                store_int(name_cache,0,len)
+                store_int(name_cache,8,fid)
+                var i: Int = 0
+                while i < len do
+                    buffer_set(name_cache,16 + i,buffer_get(tmp,i))
+                    i = i + 1
+                end
+            end
+        end
+    end
+    if fid < 0 then
+        return 2
+    end
+    var args: Int = jt.object_get(src,tree,0,"args")
+    if args < 0 or jt.node_kind(tree,args) != 4 then
+        return 3
+    end
+    var pos: Int = encode(src,data,lo,tree,args,tmp,buf,24,32792)
+    if pos < 0 then
+        return 4
+    end
+    buffer_set(buf,24,to_byte(1))
+    store_int(buf,0,fid)
+    store_int(buf,8,pos - 24)
+    store_int(buf,16,0)
+    if check then
+        var exp: Int = jt.object_get(src,tree,0,"expected")
+        if exp < 0 then
+            return 5
+        end
+        var end_pos: Int = encode(src,data,lo,tree,exp,tmp,buf,pos,pos + 16384)
+        if end_pos < 0 then
+            return 4
+        end
+        store_int(buf,16,end_pos - pos)
+    end
+    return 0
+end
+
+region func diagnostic(data: Buffer, lo: Int, hi: Int, tree: Buffer, path: Buffer, code: Int) -> Int
+    var msg: Buffer = buffer_new(1024)
+    var s: Int = bb.init(msg)
+    var line: Int = 1
+    var p: Int = 0
+    while p < lo do
+        if to_int(buffer_get(data,p)) == 10 then
+            line = line + 1
+        end
+        p = p + 1
+    end
+    s = bb.push_bytes(msg,"REPLAY_ERROR line=")
+    s = bb.push_int(msg,line)
+    if hi - lo < 65536 then
+        var src: Bytes = buffer_bytes(data,lo,hi - lo)
+        if jt.parse_strict(src,tree) > 0 then
+            var id: Int = jt.object_get(src,tree,0,"id")
+            if id >= 0 and jt.node_kind(tree,id) == 3 then
+                s = bb.push_bytes(msg," id=")
+                s = bb.push_json_escaped(msg,jt.node_str(src,tree,id))
+            end
+        end
+    end
+    if code == 1 then
+        s = bb.push_bytes(msg," invalid JSON object or duplicate key")
+    end
+    if code == 2 then
+        s = bb.push_bytes(msg," unknown function")
+    end
+    if code == 3 then
+        s = bb.push_bytes(msg," expected args array")
+    end
+    if code == 4 then
+        s = bb.push_bytes(msg," row exceeds replay limits")
+    end
+    if code == 5 then
+        s = bb.push_bytes(msg," missing expected")
+    end
+    if code == 6 then
+        s = bb.push_bytes(msg," mismatch expected")
+        if bb.len(path) > 0 then
+            s = bb.push_bytes(msg," field=expected")
+            s = bb.push_bytes(msg,bb.to_bytes(path))
+        end
+    end
+    if code >= 100 then
+        s = bb.push_bytes(msg," VM status=")
+        s = bb.push_int(msg,code - 100)
+    end
+    s = bb.push_byte(msg,10)
+    return write_stderr(bb.to_bytes(msg))
+end
+
+export func run_rows(prog: Buffer, data: Buffer, begin_pos: Int, finish: Int, def: Int, budget: Int, strict: Bool, stats: Buffer) -> Int
+    var ws: Buffer = kv.vm_full_new_scaled(2097152,2)
+    var tree: Buffer = buffer_new(40 * 16384)
+    var tmp: Buffer = buffer_new(65536)
+    var buf: Buffer = buffer_new(49176)
+    var out: Buffer = buffer_new(16384)
+    var written: Buffer = buffer_new(8)
+    var cancel: Buffer = buffer_new(8)
+    var path: Buffer = buffer_new(512)
+    var cache: Buffer = buffer_new(256 * 2048)
+    var rows: Int = 0
+    var failed: Int = 0
+    var first: Int = 0
+    var name_cache: Buffer = buffer_new(528)
+    var lp: Int = begin_pos
+    while lp < finish do
+        var lo: Int = lp
+        # Eight-byte newline scan, with a bytewise tail at slice boundaries.
+        while lp + 8 <= finish do
+            var word: Int = bit_xor(load_int(data,lp),723401728380766730)
+            # Jin checks signed subtraction. Masking the high bit avoids
+            # underflow. Check the original high bits to exclude UTF-8 bytes.
+            var sub: Int = bit_and(word,9223372036854775807) - 72340172838076673
+            if bit_and(bit_and(sub,bit_xor(word,-1)),-9187201950435737472) != 0 then
+                break
+            end
+            lp = lp + 8
+        end
+        while lp < finish and to_int(buffer_get(data,lp)) != 10 do
+            lp = lp + 1
+        end
+        var hi: Int = lp
+        if lp < finish then
+            lp = lp + 1
+        end
+        while lo < hi do
+            var ch: Int = to_int(buffer_get(data,lo))
+            if ch != 32 and ch != 9 and ch != 13 then
+                break
+            end
+            lo = lo + 1
+        end
+        if lo == hi then
+            continue
+        end
+        rows = rows + 1
+        var body: Int = body_start(data,lo,hi)
+        var n: Int = hi - body
+        var stamp: Int = n
+        if body != lo then
+            stamp = 0 - n
+        end
+        var code: Int = 0
+        var hash: Int = n
+        if n >= 16 then
+            var sample: Int = bit_xor(load_int(data,body + 6),load_int(data,hi - 8))
+            hash = bit_xor(hash,bit_xor(sample,bit_shr(sample,24)))
+        end
+        var slot: Int = bit_and(hash,255) * 2048
+        var packed_row: Buffer = buf
+        var off: Int = 0
+        if hi - lo > 65535 then
+            code = 4
+        else
+            if load_int(cache,slot) == stamp and same(data,body,data,load_int(cache,slot + 8),n) then
+                packed_row = cache
+                off = slot + 16
+            else
+                code = prepare(prog,data,lo,hi,def,strict,tree,tmp,buf,name_cache)
+                if code == 0 then
+                    var total: Int = 24 + load_int(buf,8) + load_int(buf,16)
+                    if total <= 2032 then
+                        store_int(cache,slot,stamp)
+                        store_int(cache,slot + 8,body)
+                        var cp: Int = 0
+                        while cp < total do
+                            store_int(cache,slot + 16 + cp,load_int(buf,cp))
+                            cp = cp + 8
+                        end
+                    end
+                end
+            end
+        end
+        if code == 0 then
+            var len: Int = load_int(packed_row,off + 8)
+            var elen: Int = load_int(packed_row,off + 16)
+            var rc: Int = kv.lybc_exec_bin(prog,ws,load_int(packed_row,off),packed_row,off + 24,len,out,0,16384,written,budget,0,cancel)
+            if rc != 0 then
+                code = 100 + rc
+            else
+                if strict then
+                    var olen: Int = load_int(written,0)
+                    var ep: Int = off + 24 + len
+                    if olen < 3 or to_int(buffer_get(out,0)) != 1 or to_int(buffer_get(out,1)) != 0 then
+                        code = 6
+                    else
+                        if olen != elen + 2 or not same(packed_row,ep,out,2,elen) then
+                            var reset: Int = bb.init(path)
+                            if not reordered(packed_row,ep,out,olen,path) then
+                                code = 6
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if code != 0 then
+            if failed == 0 then
+                first = code
+                var _d: Int = diagnostic(data,lo,hi,tree,path,code)
+            end
+            failed = failed + 1
+        end
+    end
+    store_int(stats,0,rows)
+    store_int(stats,8,first)
+    store_int(stats,16,rows - failed)
+    store_int(stats,24,failed)
+    return first
+end
+

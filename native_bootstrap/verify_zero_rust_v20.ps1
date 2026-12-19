@@ -1,7 +1,7 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-  Zero-Rust, Zero-Python Qi v3.2 Native End-to-End Verification Gate (0% Rust, 0% Python, 0% CRT).
+  Zero-Rust, Zero-Python Qi v3.2.3 Native End-to-End Verification Gate (0% Rust, 0% Python, 0% CRT).
   Strips cargo/rustc AND python from PATH and verifies:
     1. PE IAT purity on ALL 8 native binaries (strictly kernel32.dll + shell32.dll, checked by Pure-Jin qi_verify_native.exe)
     2. CLI core commands, Chinese bilingual identity, Unified HZ54 103K DB, JQN1 ping, qic_v2 SHA-256 fixpoint
@@ -20,6 +20,20 @@
    14. Qi v3.2 Wuma Cold-Cache Gate (.qicart v3 Zero-Copy Binary + CN 策略表 `默认 =>` Diag + `-900002` Explain + Repo Hygiene)
 #>
 $ErrorActionPreference = "Stop"
+function Assert-QiSuite([string]$Path,[int]$Count) {
+    $summary = & $QiNative test $Path
+    Write-Host "$summary"
+    if ($LASTEXITCODE -or "$summary" -notmatch "TEST_SUMMARY passed=$Count failed=0 discovered=$Count\b") {throw "Incomplete tests in $Path"}
+}
+function Assert-QiReplay([string]$Source,[string]$Dataset,[int]$Count,[string]$Jobs) {
+    $json = & $QiNative replay --source (Join-Path $Root $Source) --dataset (Join-Path $Root $Dataset) --jobs $Jobs --json --no-cache
+    if ($LASTEXITCODE) {throw "Replay failed $Dataset $json"}
+    $result = $json | ConvertFrom-Json
+    if (!$result.ok -or $result.rows -ne $Count -or $result.passed -ne $Count -or $result.failed -ne 0) {
+        throw "Incomplete replay $Dataset $json"
+    }
+    Write-Host "$Dataset $json"
+}
 
 # Strip Rust/Cargo AND Python completely from PATH to prove 0% Rust & 0% Python dependency!
 $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'cargo|rust|python' }) -join ';'
@@ -57,19 +71,17 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
-& $QiNative test (Join-Path $Root "libraries\qi_std")
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
 Write-Host "=== [4/14] All 10/10 libraries/qi_ext/* Official Extension Packages ==="
 foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard")) {
     Write-Host -NoNewline "  $pkg`: "
-    & $QiNative test (Join-Path $Root "libraries\qi_ext\$pkg")
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $count = switch ($pkg) { 'hanzi5' {4} 'ui_workbench' {2} 'guardrails' {2} default {1} }
+    Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
 }
 
 Write-Host "=== [5/14] 6-Domain AI Security Pack Golden Replay (26/26) ==="
-& $QiNative replay --source (Join-Path $Root "policies\ai_agent_security_pack.qi") --dataset (Join-Path $Root "policies\golden_ai_agent_security_pack.jsonl") --jobs 1 --json
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Assert-QiReplay 'policies\ai_agent_security_pack.qi' 'policies\golden_ai_agent_security_pack.jsonl' 26 1
 
 Write-Host "=== [6/14] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
 & $QiVerify sdk-gate $QiDll
@@ -87,14 +99,15 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "=== [9/14] Unified Chinese Full-Stack Gate (HZ54-Turbo ver=5 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
 $QiHz54  = Join-Path $Root "libraries\qi_ext\hanzi5\data\hanzi5_full.hz5"
-$JinHz54 = "F:\lianyi编程语言\assets\hanzi5_v55.hz5"
+$jinDir = if ($env:JIN_ROOT) { $env:JIN_ROOT } else { Join-Path (Split-Path $Root -Parent) 'lianyi编程语言' }
+$JinHz54 = Join-Path $jinDir 'assets/hanzi5_v55.hz5'
 $hQi  = (& $QiNative sha256 $QiHz54).Trim()
 if (Test-Path $JinHz54) {
     $hJin = (& $QiNative sha256 $JinHz54).Trim()
     if ($hQi -ne $hJin) { throw "Unified HZ54-Turbo (ver=5) SHA-256 mismatch between Qi ($hQi) and Jin ($hJin)!" }
     Write-Host "  HZ54_TURBO_V5_SINGLE_SOURCE_PARITY_OK sha256=$hQi"
 }
-$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v25_hzdoc_gate"
+$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v25_hzdoc_gate-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {
     $OpsQi    = Join-Path $Root "libraries\qi_ext\hanzi5\examples\smart_ops_intent_zh.qi"
@@ -122,7 +135,7 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $ZhSrc = Join-Path $TmpDir "zh_std_test.qi"
     $ZhHz  = Join-Path $TmpDir "zh_std_test.hzdoc"
-    [System.IO.File]::WriteAllText($ZhSrc, "导入 标准库.数学 作为 数学`n`n公开 函数 主函数() -> 整数 {`n    变量 甲 = 数学.绝对值(-42)`n    如果 甲 != 42 { 返回 1 }`n    返回 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($ZhSrc, "导入 标准库.数学 作为 数学`n`n公开 函数 主函数() -> 整数 {`n    变量 甲 = 数学.绝对值(-42)`n    断言(甲 == 42)`n    返回 0`n}`n", [System.Text.UTF8Encoding]::new($false))
     & $QiNative hzdoc encode $ZhSrc $ZhHz
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $QiNative run --no-cache $ZhHz
@@ -138,7 +151,7 @@ try {
 }
 
 Write-Host "=== [10/14] Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1) ==="
-$TmpV26 = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v26_fusion_gate"
+$TmpV26 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v26_fusion_gate-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpV26 | Out-Null
 try {
     $CtxQi = Join-Path $Root "libraries\qi_ext\hanzi5\src\context_reasoner.qi"
@@ -166,12 +179,9 @@ try {
 }
 
 Write-Host "=== [11/14] Qi v2.7 lianyi code Workbench, Agent Core, Wave Tool & Web Guard Gate (42/42 Replays + 7/7 AVX-512F DLUT1) ==="
-& $QiNative audit (Join-Path $Root "libraries\qi_ext\ui_workbench\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\ui_workbench\golden_ui_workbench.jsonl") --no-cache
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $QiNative audit (Join-Path $Root "libraries\qi_ext\agent_core\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\agent_core\golden_agent_core.jsonl") --no-cache
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $QiNative audit (Join-Path $Root "libraries\qi_ext\guardrails\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\guardrails\golden_web_source_guard.jsonl") --no-cache
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Assert-QiReplay 'libraries\qi_ext\ui_workbench\src\lib.qi' 'libraries\qi_ext\ui_workbench\golden_ui_workbench.jsonl' 14 1
+Assert-QiReplay 'libraries\qi_ext\agent_core\src\lib.qi' 'libraries\qi_ext\agent_core\golden_agent_core.jsonl' 20 1
+Assert-QiReplay 'libraries\qi_ext\guardrails\src\lib.qi' 'libraries\qi_ext\guardrails\golden_web_source_guard.jsonl' 8 1
 foreach ($tbl in @(
     @{ file = "libraries\qi_ext\ui_workbench\src\lib.qi"; fn = "guard_ui_mutation" },
     @{ file = "libraries\qi_ext\agent_core\src\lib.qi";   fn = "transition_task_state" },
@@ -181,7 +191,7 @@ foreach ($tbl in @(
     @{ file = "libraries\qi_std\src\wave_tool.qi";        fn = "step_grammar_mask" },
     @{ file = "libraries\qi_ext\guardrails\src\lib.qi";   fn = "classify_web_source_trust" }
 )) {
-    $po = (& $QiNative pcc-bench (Join-Path $Root $tbl.file) --fn $tbl.fn --iters 100000 2>&1 | Out-String)
+    $po = (& $QiNative pcc-bench (Join-Path $Root $tbl.file) --fn $tbl.fn --items 8192 2>&1 | Out-String)
     $pSummary = (($po -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
     Write-Host ("  [{0}] {1}" -f $tbl.fn, $pSummary)
     if ($LASTEXITCODE -ne 0 -or ($po -notmatch "DLUT1_PCC_OK") -or ($po -notmatch "tamper_3of3=PASS") -or ($po -notmatch "parity_3way=73/73")) {
@@ -195,8 +205,7 @@ Write-Host ("  [HZ55 Physics] " + $pPhys.Trim())
 if ($LASTEXITCODE -ne 0 -or ($pPhys -notmatch '"safety_level":3') -or ($pPhys -notmatch '"risk_score":995')) {
     throw "v3.0 HZ55 Embodied Physics gate failed!"
 }
-& $QiNative replay --source (Join-Path $Root "libraries\qi_ext\net_policy\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\net_policy\golden_net_policy.jsonl") --jobs 1
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Assert-QiReplay 'libraries\qi_ext\net_policy\src\lib.qi' 'libraries\qi_ext\net_policy\golden_net_policy.jsonl' 16 1
 foreach ($tbl30 in @(
     @{ file = "libraries\qi_ext\hanzi5\src\physics_grounding.qi";        fn = "物理安全裁决" },
     @{ file = "libraries\qi_std\src\async_rt.qi";                        fn = "schedule_async_poll" },
@@ -206,14 +215,14 @@ foreach ($tbl30 in @(
     @{ file = "libraries\qi_ext\net_policy\src\wbi_sign_template.qi";    fn = "guard_wbi_sign_req" },
     @{ file = "libraries\qi_ext\net_policy\src\ghlink_v3_route.qi";      fn = "route_ghlink_v3" }
 )) {
-    $po30 = (& $QiNative pcc-bench (Join-Path $Root $tbl30.file) --fn $tbl30.fn --iters 100000 2>&1 | Out-String)
+    $po30 = (& $QiNative pcc-bench (Join-Path $Root $tbl30.file) --fn $tbl30.fn --items 8192 2>&1 | Out-String)
     $pSum30 = (($po30 -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
     Write-Host ("  [{0}] {1}" -f $tbl30.fn, $pSum30)
     if ($LASTEXITCODE -ne 0 -or ($po30 -notmatch "DLUT1_PCC_OK") -or ($po30 -notmatch "tamper_3of3=PASS") -or ($po30 -notmatch "parity_3way=73/73")) {
         throw "v3.0 DLUT1 + .jinpcc gate failed on $($tbl30.fn)!"
     }
 }
-$TmpBm = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v30_bm_contract_gate"
+$TmpBm = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v30_bm_contract_gate-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpBm | Out-Null
 try {
     $bmOut = Join-Path $TmpBm "qios7_bm.lyi"
@@ -233,22 +242,20 @@ try {
 }
 
 Write-Host "=== [13/14] Qi v3.1 Wusheng TTS & Speech LLM Gate (zh_tn 100/100 + speech_guard 20/20 + 2/2 CN DLUT1 + Zero-Edit CN bindgen) ==="
-& $QiNative replay --source (Join-Path $Root "libraries\qi_ext\zh_tn\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\zh_tn\golden_zh_tn_100.jsonl") --jobs auto
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $QiNative replay --source (Join-Path $Root "libraries\qi_ext\speech_guard\src\lib.qi") --dataset (Join-Path $Root "libraries\qi_ext\speech_guard\golden_speech_guard.jsonl") --jobs 1
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Assert-QiReplay 'libraries\qi_ext\zh_tn\src\lib.qi' 'libraries\qi_ext\zh_tn\golden_zh_tn_100.jsonl' 100 auto
+Assert-QiReplay 'libraries\qi_ext\speech_guard\src\lib.qi' 'libraries\qi_ext\speech_guard\golden_speech_guard.jsonl' 20 1
 foreach ($tbl31 in @(
     @{ file = "libraries\qi_ext\zh_tn\src\lib.qi";        fn = "裁决规范化入口" },
     @{ file = "libraries\qi_ext\speech_guard\src\lib.qi"; fn = "语音采样护栏裁决" }
 )) {
-    $po31 = (& $QiNative pcc-bench (Join-Path $Root $tbl31.file) --fn $tbl31.fn --iters 100000 2>&1 | Out-String)
+    $po31 = (& $QiNative pcc-bench (Join-Path $Root $tbl31.file) --fn $tbl31.fn --items 8192 2>&1 | Out-String)
     $pSum31 = (($po31 -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
     Write-Host ("  [{0}] {1}" -f $tbl31.fn, $pSum31)
     if ($LASTEXITCODE -ne 0 -or ($po31 -notmatch "DLUT1_PCC_OK") -or ($po31 -notmatch "tamper_3of3=PASS") -or ($po31 -notmatch "parity_3way=73/73")) {
         throw "v3.1 DLUT1 + .jinpcc gate failed on $($tbl31.fn)!"
     }
 }
-$TmpV31 = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v31_wusheng_gate"
+$TmpV31 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v31_wusheng_gate-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpV31 | Out-Null
 try {
     $sgBr = Join-Path $TmpV31 "speech_guard_bridge.lyi"
@@ -270,25 +277,70 @@ try {
     Remove-Item -Recurse -Force $TmpV31 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [14/14] Qi v3.2 Wuma Cold-Cache Gate (.qicart v3 Zero-Copy Binary + CN 策略表 Diag + -900002 Explain + Repo Hygiene) ==="
-$TmpV32 = Join-Path ([System.IO.Path]::GetTempPath()) "qi_v32_wuma_gate"
+Write-Host "=== [14/14] Qi v3.2.3 Wuma Cold-Cache & Security Gate (.qicart v3 Fail-Closed Policy + CN Diag + -900002 + Spec + Hygiene) ==="
+$TmpV32 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v32_wuma_gate-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpV32 | Out-Null
 try {
     $kPriv = Join-Path $TmpV32 "k.priv"
     $kPub  = Join-Path $TmpV32 "k.pub"
+    $kPriv2 = Join-Path $TmpV32 "k2.priv"
+    $kPub2  = Join-Path $TmpV32 "k2.pub"
     $cV3   = Join-Path $TmpV32 "sg.qicart"
     $cV3b  = Join-Path $TmpV32 "sg_bad.qicart"
     & $QiNative cartridge keygen --private $kPriv --public $kPub --force | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "v3.2 keygen failed" }
-    & $QiNative cartridge pack --source (Join-Path $Root "libraries\qi_ext\speech_guard\src\lib.qi") --sign-key $kPriv --id gate-v3 --version 3.2.0 --version-seq 2 --format v3 --force --out $cV3
+    & $QiNative cartridge keygen --private $kPriv2 --public $kPub2 --force | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v3.2 keygen2 failed" }
+    $pubHex1 = ([System.IO.File]::ReadAllText($kPub)).Trim()
+    $pubHex2 = ([System.IO.File]::ReadAllText($kPub2)).Trim()
+    $fakeHex = ("0" * 64)
+    & $QiNative cartridge pack --source (Join-Path $Root "libraries\qi_ext\speech_guard\src\lib.qi") --sign-key $kPriv --id gate-v3 --version 3.2.3 --version-seq 2 --format v3 --force --out $cV3
     if ($LASTEXITCODE -ne 0) { throw "v3.2 pack --format v3 failed" }
-    & $QiNative cartridge verify --envelope $cV3 --public-key $kPub --min-version-seq 2
-    if ($LASTEXITCODE -ne 0) { throw "v3.2 verify failed" }
+
+    # Positive verify + JSON trust markers
+    $vOkJson = (& $QiNative cartridge verify --envelope $cV3 --public-key $kPub --min-version-seq 2 --json 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($vOkJson -notmatch '"trusted_key_checked":true') -or ($vOkJson -notmatch '"self_signed":false')) {
+        throw "v3.2.3 verify positive failed: $vOkJson"
+    }
+    $kid = ($vOkJson | ConvertFrom-Json).key_id
+
+    # Diagnostic inspect MUST succeed explicitly marking self_signed=true & trusted_key_checked=false
+    $inspJson = (& $QiNative cartridge inspect $cV3 --json 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($inspJson -notmatch '"trusted_key_checked":false') -or ($inspJson -notmatch '"self_signed":true')) {
+        throw "v3.2.3 inspect diagnostic metadata mismatch: $inspJson"
+    }
+
+    # Negative 1: empty trusted key MUST fail closed (rc=8)
+    $noKeyOut = (& $QiNative cartridge verify --envelope $cV3 --min-version-seq 2 --json 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or ($noKeyOut -notmatch '"rc":8')) { throw "v3.2.3 empty trusted key MUST fail rc=8: $noKeyOut" }
+
+    # Negative 2: revoked key_id (case-insensitive) MUST fail closed (rc=9)
+    $revOut = (& $QiNative cartridge verify --envelope $cV3 --public-key $kPub --revoked-key-ids ($kid.ToUpperInvariant()) --min-version-seq 2 --json 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or ($revOut -notmatch '"rc":9')) { throw "v3.2.3 revoked key_id MUST fail rc=9: $revOut" }
+
+    # Negative 3: permission allowlist on v3 MUST fail closed (rc=10)
+    $permOut = (& $QiNative cartridge verify --envelope $cV3 --public-key $kPub --allow-permission net --min-version-seq 2 --json 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or ($permOut -notmatch '"rc":10')) { throw "v3.2.3 perms_csv on v3 MUST fail rc=10: $permOut" }
+
+    # Rotation CSV: accept when real key is included; reject (rc=4) when absent
+    $rotOk = (& $QiNative cartridge verify --envelope $cV3 --public-key "$pubHex2, $pubHex1" --min-version-seq 2 --json 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($rotOk -notmatch '"ok":true')) { throw "v3.2.3 multi-key rotation CSV accept failed: $rotOk" }
+    $rotBad = (& $QiNative cartridge verify --envelope $cV3 --public-key "$pubHex2, $fakeHex" --min-version-seq 2 --json 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or ($rotBad -notmatch '"rc":4')) { throw "v3.2.3 multi-key rotation CSV reject MUST fail rc=4: $rotBad" }
+
+    # Anti-rollback & tamper
+    $rbOut = (& $QiNative cartridge verify --envelope $cV3 --public-key $kPub --min-version-seq 3 --json 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or ($rbOut -notmatch '"rc":3')) { throw "v3.2.3 rollback MUST fail rc=3: $rbOut" }
     $rawV3 = [System.IO.File]::ReadAllBytes($cV3)
     $rawV3[$rawV3.Length - 1] = $rawV3[$rawV3.Length - 1] -bxor 1
     [System.IO.File]::WriteAllBytes($cV3b, $rawV3)
     $tOut = (& $QiNative cartridge verify --envelope $cV3b --public-key $kPub --min-version-seq 2 2>&1 | Out-String)
-    if ($LASTEXITCODE -eq 0) { throw "v3.2 tampered .qicart v3 MUST be rejected!" }
+    if ($LASTEXITCODE -eq 0) { throw "v3.2.3 tampered .qicart v3 MUST be rejected!" }
+
+    # Spec card version alignment check
+    $specObj = (& $QiNative spec --ai --json | ConvertFrom-Json)
+    $verStr = (& $QiNative --version).Trim()
+    if (-not $verStr.Contains($specObj.version)) { throw "Version drift: --version='$verStr' vs spec='$($specObj.version)'" }
 
     $badElse = Join-Path $TmpV32 "bad_else.qi"
     [System.IO.File]::WriteAllText($badElse, "公开 策略表 风险(分: 整数) -> 整数 {`n    当 分 >= 900 => 3`n    否则 => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
@@ -301,9 +353,9 @@ try {
     if ((Test-Path (Join-Path $Root "crates")) -or (Test-Path (Join-Path $Root "target\release\qi.exe"))) {
         throw "v3.2 repo hygiene failed: legacy crates/ or target\release\qi.exe still present!"
     }
-    Write-Host "  [V32_WUMA_GATE_OK] qicart_v3=PASS tamper=REJECT cn_policy_hint=PASS explain_900002=PASS repo_hygiene=CLEAN"
+    Write-Host "  [V323_WUMA_SECURITY_GATE_OK] qicart_v3_fail_closed=PASS revoked=REJECT perms=REJECT csv_rot=PASS tamper=REJECT spec_ver=$($specObj.version) cn_policy_hint=PASS explain_900002=PASS repo_hygiene=CLEAN"
 } finally {
     Remove-Item -Recurse -Force $TmpV32 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 14/14 ZERO-RUST ZERO-PYTHON QI V3.2 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "`nALL 14/14 ZERO-RUST ZERO-PYTHON QI V3.2.3 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

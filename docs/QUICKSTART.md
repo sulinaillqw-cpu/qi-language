@@ -1,3 +1,62 @@
+# 用中文写第一个 Qi 程序
+
+将以下内容保存为 UTF-8 文件 `购物.qi`。不需要写函数头、括号和花括号。
+
+```qi
+单价35，数量3。
+商品总价是单价乘上数量，运费8。
+如果商品总价达到100，运费改为0。
+应付金额为商品总价加上运费。
+输出应付金额。
+```
+
+从 Windows x64 解压包运行 `./bin/qi.exe run 购物.qi`。输出为 `105`。把数量改成 2，输出变成 `78`，其中包括 8 元运费。源码版使用 `./native_bootstrap/out/qi-native.exe`。仓库示例 `examples/中文购物.qi` 还会解释是否免运费。
+
+## 如何表达意思
+
+| 想做的事 | 可直接写的句子 |
+|---|---|
+| 取一个名字 | 数量3。数量为3。数量是3。把数量设成3。让数量等于3。任选一种。 |
+| 改变已有值 | 数量改为数量加上1。 |
+| 用文字表达结果 | 输出“今天，免运费。” |
+| 多个条件 | 如果数量至少2并且数量不超过5，就显示“符合条件”，否则显示“不符合条件”。 |
+| 确认计算结果 | 确认数量大于0。 |
+| 分清边界 | “超过100”不含100，“达到100”“不少于100”“不低于100”都含100。 |
+
+可以用句号、分号、换行或逗号分隔语句。条件与动作之间可以用逗号或“就”。例如“如果温度超过30，显示‘需要降温’，否则显示‘正常’。”变量名要先声明，多个名字有共同前缀时优先匹配更长的名字。文字用中文弯引号或英文双引号包围，里面的“否则”、逗号和句号仍是文字。数值用阿拉伯数字，单位写在变量名或输出文字里。乘除先于加减。布尔值可用“真”“假”，逻辑运算可用“并且”“或者”。
+
+给数字、加引号的文字或布尔值取名时可以省去“为”。如名称本身含数字，使用“传感器2为25”明确边界。引用已有名称时可以写“班级人数40，缺勤人数2，出勤人数是班级人数减去缺勤人数，显示出勤人数。”同一作用域重复声明会报错，条件内只能更改已声明的值。
+
+中文整句适合顺序计算、条件选择和断言。遇到“价格差不多”“尽量快”等缺少标准的描述会报错。当前不接受任意自由对话，也不在整句中混入函数声明、嵌套引号或反斜线。复杂模块继续使用完整 Qi 语法。
+
+```qi
+公开 函数 计算运费(总价: 整数) -> 整数 {
+    如果 总价 >= 100 { 返回 0 }
+    返回 8
+}
+
+公开 函数 主函数() {
+    断言(计算运费(99) == 8)
+    断言(计算运费(100) == 0)
+}
+```
+
+中文整句直接生成编译器词元，和函数语法共用类型检查与字节码生成。也能把源码保存为 `.hzdoc`。文件读写、按场景消歧、图片核验和自动并发参见[文档和回放指南](HZDOC.md)。
+
+## 编译和验证
+
+```powershell
+./bin/qi.exe check --json 购物.qi
+./bin/qi.exe build 购物.qi -o 购物.lybc
+./bin/qi.exe run-artifact 购物.lybc
+./bin/qi.exe replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl --jobs auto --json
+```
+
+`QI4102` 表示类型不匹配，`QI4802` 表示一句中文未能确定含义。测试使用 `断言` 标记失败，`主函数` 的普通整数返回值不作为进程退出码。自动化调用请检查退出码。
+
+<details>
+<summary>v1.9 历史指令，仅适用于旧版 Rust 工程</summary>
+
 # Qi（鳍）3 分钟零环境上手指南（v1.9.0，无需安装 Rust）
 
 **Qi（鳍 / 奇语言）** 是一门面向软件开发者与 AI Agent 的**强确定性、零 `unsafe`、资源有界规则与受控应用编程语言**（`.qi` → Ed25519 签名 `.lybc` / 原生 `.qiaot`）：默认 `.qi-cache` 毫秒级冷启、纳秒级无箱 Frame JIT、指令/超时硬熔断、Shadow 影子双跑对比与零句柄泄漏。
@@ -144,3 +203,5 @@ npm install -g ./qi-lang-runtime-1.9.0-windows-x64.tgz   # 或 linux-x64 / macos
 - AI 框架集成（Cursor / Claude Desktop / OpenAI / Anthropic / LangGraph）：[`examples/integrations/README.md`](../examples/integrations/README.md)
 - Streamable HTTP / SSE MCP 网关：[`examples/mcp_guardrail_proxy/mcp_http_gateway.mjs`](../examples/mcp_guardrail_proxy/mcp_http_gateway.mjs)
 - Go 多租户高并发 HTTP 网关：[`examples/go_crm_cmdb_gateway/main.go`](../examples/go_crm_cmdb_gateway/main.go)
+
+</details>
