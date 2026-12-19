@@ -6803,15 +6803,431 @@ func jqcr1_compile_one_into(qic_prog: Buffer, path: Bytes, rec_idx: Int, mod_id:
     return syn_ok * 2 + ver_ok
 end
 
+func find_intent_to_ast_qi() -> Bytes
+    if fs.fs_exists("libraries/qi_ext/hanzi5/src/intent_to_ast.qi") then
+        return "libraries/qi_ext/hanzi5/src/intent_to_ast.qi"
+    end
+    var root: Bytes = find_repo_root()
+    var p1: Bytes = concat2(root, "/libraries/qi_ext/hanzi5/src/intent_to_ast.qi")
+    if fs.fs_exists(p1) then
+        return p1
+    end
+    return ""
+end
+
+func ia_parse_signed_int(s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    if n == 0 then
+        return 0
+    end
+    var i: Int = 0
+    var neg: Bool = false
+    if to_int(byte_at(s, 0)) == 45 then
+        neg = true
+        i = 1
+    end
+    var acc: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(s, i))
+        if c >= 48 and c <= 57 then
+            acc = acc * 10 + (c - 48)
+        else
+            break
+        end
+        i = i + 1
+    end
+    if neg then
+        return 0 - acc
+    end
+    return acc
+end
+
+func ia_field_slice(line: Bytes, idx: Int) -> Bytes
+    var n: Int = byte_count(line)
+    var cur: Int = 0
+    var start: Int = 0
+    var i: Int = 0
+    while i <= n do
+        if i == n or to_int(byte_at(line, i)) == 9 then
+            if cur == idx then
+                return slice_bytes(line, start, i)
+            end
+            cur = cur + 1
+            start = i + 1
+        end
+        i = i + 1
+    end
+    return ""
+end
+
+func load_intent_ast_prog() -> Buffer
+    var ppath: Bytes = find_intent_to_ast_qi()
+    if byte_count(ppath) == 0 then
+        return buffer_new(1)
+    end
+    var slb: Buffer = buffer_new(8)
+    var sbuf: Buffer = build_bundled_source(ppath, "", slb)
+    var slen: Int = load_int(slb, 0)
+    if slen <= 0 then
+        return buffer_new(1)
+    end
+    var blb: Buffer = buffer_new(8)
+    var bbuf: Buffer = compile_buf_to_lybc_cached(sbuf, slen, false, blb)
+    var blen: Int = load_int(blb, 0)
+    if blen <= 0 then
+        return buffer_new(1)
+    end
+    return kv.lybc_load_bytes(bbuf, blen)
+end
+
+func ia_eval_str_fn(prog: Buffer, fid: Int, text: Bytes, ok_b: Buffer) -> Bytes
+    store_int(ok_b, 0, 0)
+    var tlen: Int = byte_count(text)
+    var in_buf: Buffer = buffer_new(tlen + 16)
+    var _ci: Int = buf_append_bytes(in_buf, 0, text)
+    var vm: Buffer = kv.vm_full_new_scaled(262144, 1)
+    var cbox: Buffer = buffer_new(1)
+    var rc: Int = kv.lybc_exec_str_view(prog, vm, fid, in_buf, 0, tlen, 20000000, 0, cbox)
+    if rc != 0 or hp.vm_full_ret_tag(vm) != 4 then
+        return ""
+    end
+    var sid: Int = hp.vm_full_ret_val(vm)
+    var rlen: Int = hp.str_len_bytes(vm, sid)
+    var ob: Buffer = buffer_new(rlen + 16)
+    var _cp: Int = hp.str_copy_to_buf(vm, prog, in_buf, sid, ob, 0)
+    store_int(ok_b, 0, 1)
+    return buffer_bytes(ob, 0, rlen)
+end
+
+func ia_compile_emitted_qi(qi_code: Bytes) -> Bool
+    var clen: Int = byte_count(qi_code)
+    if clen <= 0 then
+        return false
+    end
+    var cbuf: Buffer = buffer_new(clen + 16)
+    var _cb: Int = buf_append_bytes(cbuf, 0, qi_code)
+    var blb: Buffer = buffer_new(8)
+    var _ly: Buffer = compile_buf_to_lybc_cached(cbuf, clen, true, blb)
+    return load_int(blb, 0) > 0
+end
+
+func cmd_intent_ast(ac: Int) -> Int
+    var text: Bytes = ""
+    var emit_qi: Bytes = ""
+    var verify_comp: Bool = false
+    var as_json: Bool = false
+    var i: Int = 1
+    while i < ac do
+        var a: Bytes = get_arg(i)
+        if str_eq(a, "--help") or str_eq(a, "-h") then
+            out_ln("Usage: qi-native intent-ast <chinese_text> [--emit-qi <out.qi>] [--verify-compile] [--json]")
+            return 0
+        end
+        if str_eq(a, "--emit-qi") and i + 1 < ac then
+            emit_qi = get_arg(i + 1)
+            i = i + 2
+        else
+            if str_eq(a, "--verify-compile") then
+                verify_comp = true
+                i = i + 1
+            else
+                if str_eq(a, "--json") then
+                    as_json = true
+                    i = i + 1
+                else
+                    if starts_with(a, "-") then
+                        err_ln(concat2("ERR: unknown intent-ast flag: ", a))
+                        return 2
+                    end
+                    text = a
+                    i = i + 1
+                end
+            end
+        end
+    end
+    if byte_count(text) == 0 then
+        err_ln("Usage: qi-native intent-ast <chinese_text> [--emit-qi <out.qi>] [--verify-compile] [--json]")
+        return 2
+    end
+    var prog: Buffer = load_intent_ast_prog()
+    if not kv.lybc_ok(prog) then
+        err_ln("ERR: failed to load libraries/qi_ext/hanzi5/src/intent_to_ast.qi")
+        return 2
+    end
+    var ok_b: Buffer = buffer_new(8)
+    if as_json then
+        var fid_j: Int = kv.lybc_find_function(prog, "意图AST单句JSON")
+        if fid_j < 0 then
+            err_ln("ERR: 意图AST单句JSON not found")
+            return 2
+        end
+        var js: Bytes = ia_eval_str_fn(prog, fid_j, text, ok_b)
+        if load_int(ok_b, 0) == 0 then
+            err_ln("ERR: intent-ast JSON eval failed")
+            return 1
+        end
+        out_ln(js)
+        return 0
+    end
+    var fid_e: Int = kv.lybc_find_function(prog, "意图AST单句编码")
+    if fid_e < 0 then
+        err_ln("ERR: 意图AST单句编码 not found")
+        return 2
+    end
+    var enc: Bytes = ia_eval_str_fn(prog, fid_e, text, ok_b)
+    if load_int(ok_b, 0) == 0 then
+        err_ln("ERR: intent-ast eval failed")
+        return 1
+    end
+    var elen: Int = byte_count(enc)
+    var nl: Int = 0
+    while nl < elen and to_int(byte_at(enc, nl)) != 10 do
+        nl = nl + 1
+    end
+    var hdr: Bytes = slice_bytes(enc, 0, nl)
+    var qi_code: Bytes = ""
+    if nl + 1 < elen then
+        qi_code = slice_bytes(enc, nl + 1, elen)
+    end
+    var nkind: Int = ia_parse_signed_int(ia_field_slice(hdr, 0))
+    var dec_l: Int = ia_parse_signed_int(ia_field_slice(hdr, 1))
+    var act_c: Int = ia_parse_signed_int(ia_field_slice(hdr, 2))
+    var tgt_c: Int = ia_parse_signed_int(ia_field_slice(hdr, 3))
+    var param_v: Int = ia_parse_signed_int(ia_field_slice(hdr, 4))
+    var corr_c: Int = ia_parse_signed_int(ia_field_slice(hdr, 6))
+    var ast_n: Int = ia_parse_signed_int(ia_field_slice(hdr, 7))
+    var fl_v: Int = ia_parse_signed_int(ia_field_slice(hdr, 8))
+    var comp_ok: Int = 0
+    if byte_count(qi_code) > 0 then
+        if byte_count(emit_qi) > 0 then
+            var _we: Int = fm.write_file_overwrite(emit_qi, qi_code)
+        end
+        if verify_comp then
+            if ia_compile_emitted_qi(qi_code) then
+                comp_ok = 1
+            else
+                err_ln("ERR: emitted Qi AST failed compilation check!")
+                return 3
+            end
+        end
+    else
+        if byte_count(emit_qi) > 0 then
+            out_s("INTENT_AST_NO_EMIT node_kind=")
+            out_i(nkind)
+            out_ln(" (refused/abstained — no .qi written)")
+        end
+    end
+    out_s("INTENT_AST_OK kind=")
+    out_i(nkind)
+    out_s(" decision=")
+    out_i(dec_l)
+    out_s(" action=")
+    out_i(act_c)
+    out_s(" target=")
+    out_i(tgt_c)
+    out_s(" param=")
+    out_i(param_v)
+    out_s(" corrections=")
+    out_i(corr_c)
+    out_s(" ast_nodes=")
+    out_i(ast_n)
+    out_s(" flags=")
+    out_i(fl_v)
+    out_s(" compiled_ok=")
+    out_i(comp_ok)
+    out_s(" norm=\"")
+    out_s(ia_field_slice(hdr, 11))
+    out_ln("\"")
+    return 0
+end
+
+func cmd_export_jqf1_intent_ast(spec_path: Bytes, out_path: Bytes) -> Int
+    if not fs.fs_exists(spec_path) then
+        err_ln(concat2("ERR: intent spec not found: ", spec_path))
+        return 2
+    end
+    var prog: Buffer = load_intent_ast_prog()
+    if not kv.lybc_ok(prog) then
+        err_ln("ERR: failed to load intent_to_ast.qi")
+        return 2
+    end
+    var fid_e: Int = kv.lybc_find_function(prog, "意图AST单句编码")
+    if fid_e < 0 then
+        err_ln("ERR: 意图AST单句编码 not found")
+        return 2
+    end
+    var raw: Bytes = read_file_bytes(spec_path)
+    var rlen: Int = byte_count(raw)
+    var cap_recs: Int = 4096
+    var out_buf: Buffer = buffer_new(64 + cap_recs * 64)
+    var recs: Int = 0
+    var pass_c: Int = 0
+    var fail_c: Int = 0
+    var false_allow: Int = 0
+    var ver_ast_c: Int = 0
+    var deny_c: Int = 0
+    var abst_c: Int = 0
+    var llm_c: Int = 0
+    var ok_b: Buffer = buffer_new(8)
+    var t0_all: Int = monotonic_ns()
+    var lp: Int = 0
+    while lp <= rlen and recs < cap_recs do
+        var le: Int = lp
+        while le < rlen and to_int(byte_at(raw, le)) != 10 do
+            le = le + 1
+        end
+        var lend: Int = le
+        if lend > lp and to_int(byte_at(raw, lend - 1)) == 13 then
+            lend = lend - 1
+        end
+        if lend > lp then
+            var line: Bytes = slice_bytes(raw, lp, lend)
+            if to_int(byte_at(line, 0)) != 35 then
+                var cid: Bytes = ia_field_slice(line, 0)
+                var utt: Bytes = ia_field_slice(line, 1)
+                var exp_k: Int = ia_parse_signed_int(ia_field_slice(line, 2))
+                var exp_a: Int = ia_parse_signed_int(ia_field_slice(line, 3))
+                var exp_t: Int = ia_parse_signed_int(ia_field_slice(line, 4))
+                var exp_p: Int = ia_parse_signed_int(ia_field_slice(line, 5))
+                var enc: Bytes = ia_eval_str_fn(prog, fid_e, utt, ok_b)
+                if load_int(ok_b, 0) == 0 then
+                    fail_c = fail_c + 1
+                    err_ln(concat2("CHAOS_EVAL_FAIL ", cid))
+                else
+                    var elen: Int = byte_count(enc)
+                    var nl: Int = 0
+                    while nl < elen and to_int(byte_at(enc, nl)) != 10 do
+                        nl = nl + 1
+                    end
+                    var hdr: Bytes = slice_bytes(enc, 0, nl)
+                    var qi_code: Bytes = ""
+                    if nl + 1 < elen then
+                        qi_code = slice_bytes(enc, nl + 1, elen)
+                    end
+                    var nkind: Int = ia_parse_signed_int(ia_field_slice(hdr, 0))
+                    var dec_l: Int = ia_parse_signed_int(ia_field_slice(hdr, 1))
+                    var act_c: Int = ia_parse_signed_int(ia_field_slice(hdr, 2))
+                    var tgt_c: Int = ia_parse_signed_int(ia_field_slice(hdr, 3))
+                    var param_v: Int = ia_parse_signed_int(ia_field_slice(hdr, 4))
+                    var conf_v: Int = ia_parse_signed_int(ia_field_slice(hdr, 5))
+                    var corr_c: Int = ia_parse_signed_int(ia_field_slice(hdr, 6))
+                    var ast_n: Int = ia_parse_signed_int(ia_field_slice(hdr, 7))
+                    var fl_v: Int = ia_parse_signed_int(ia_field_slice(hdr, 8))
+                    var comp_ok: Int = 0
+                    var ast_h: Int = 0
+                    if byte_count(qi_code) > 0 then
+                        if ia_compile_emitted_qi(qi_code) then
+                            comp_ok = 1
+                            fl_v = bit_or(fl_v, 1)
+                            ver_ast_c = ver_ast_c + 1
+                        end
+                        var ab: Buffer = buffer_new(byte_count(qi_code) + 8)
+                        var _ac: Int = buf_append_bytes(ab, 0, qi_code)
+                        ast_h = jqc1.jqc1_doc_hash64(ab, 0, byte_count(qi_code))
+                    end
+                    var ub: Buffer = buffer_new(byte_count(utt) + 8)
+                    var _uc: Int = buf_append_bytes(ub, 0, utt)
+                    var utt_h: Int = jqc1.jqc1_doc_hash64(ub, 0, byte_count(utt))
+                    if nkind == 0 then deny_c = deny_c + 1 end
+                    if nkind == 3 then abst_c = abst_c + 1 end
+                    if nkind == 4 then llm_c = llm_c + 1 end
+                    var ro: Int = 64 + recs * 64
+                    jqcr1_put_u32_le(out_buf, ro + 0, recs)
+                    jqcr1_put_u32_le(out_buf, ro + 4, 3)
+                    jqcr1_put_u32_le(out_buf, ro + 8, act_c)
+                    jqcr1_put_u32_le(out_buf, ro + 12, tgt_c)
+                    jqcr1_put_u32_le(out_buf, ro + 16, dec_l)
+                    jqcr1_put_u32_le(out_buf, ro + 20, corr_c)
+                    jqcr1_put_u32_le(out_buf, ro + 24, ast_n)
+                    jqcr1_put_u32_le(out_buf, ro + 28, fl_v)
+                    store_int(out_buf, ro + 32, param_v)
+                    store_int(out_buf, ro + 40, conf_v)
+                    store_int(out_buf, ro + 48, utt_h)
+                    store_int(out_buf, ro + 56, ast_h)
+                    recs = recs + 1
+                    var row_ok: Bool = (nkind == exp_k)
+                    if exp_a >= 0 and act_c != exp_a then row_ok = false end
+                    if exp_t >= 0 and tgt_c != exp_t then row_ok = false end
+                    if param_v != exp_p then row_ok = false end
+                    if (nkind == 1 or nkind == 2) and comp_ok == 0 then row_ok = false end
+                    if (exp_k == 0 or exp_k == 3 or exp_k == 4) and (nkind == 1 or nkind == 2) then
+                        false_allow = false_allow + 1
+                        row_ok = false
+                    end
+                    if row_ok then
+                        pass_c = pass_c + 1
+                    else
+                        fail_c = fail_c + 1
+                        err_ln(concat3("CHAOS_MISMATCH ", cid, concat3(" got_k=", int_bytes(nkind), concat3(" act=", int_bytes(act_c), concat3(" tgt=", int_bytes(tgt_c), concat2(" p=", int_bytes(param_v)))))))
+                    end
+                end
+            end
+        end
+        lp = le + 1
+    end
+    var total_us: Int = (monotonic_ns() - t0_all) / 1000
+    var avg_us: Int = 0
+    if recs > 0 then
+        avg_us = total_us / recs
+    end
+    var total_b: Int = 64 + recs * 64
+    buffer_set(out_buf, 0, to_byte(74))
+    buffer_set(out_buf, 1, to_byte(81))
+    buffer_set(out_buf, 2, to_byte(70))
+    buffer_set(out_buf, 3, to_byte(49))
+    buffer_set(out_buf, 4, to_byte(0))
+    buffer_set(out_buf, 5, to_byte(0))
+    buffer_set(out_buf, 6, to_byte(0))
+    buffer_set(out_buf, 7, to_byte(0))
+    jqcr1_put_u32_le(out_buf, 8, 2)
+    jqcr1_put_u32_le(out_buf, 12, 64)
+    store_int(out_buf, 16, recs)
+    store_int(out_buf, 24, 0)
+    sha.sha256_jit_buf_into(out_buf, 64, recs * 64, out_buf, 32)
+    if byte_count(out_path) > 0 then
+        var _wo: Int = fm.write_file_overwrite(out_path, buffer_bytes(out_buf, 0, total_b))
+    end
+    out_s("JQF1_V2_AST_EXPORT records=")
+    out_i(recs)
+    out_s(" pass=")
+    out_i(pass_c)
+    out_s(" fail=")
+    out_i(fail_c)
+    out_s(" false_allow=")
+    out_i(false_allow)
+    out_s(" verified_ast=")
+    out_i(ver_ast_c)
+    out_s(" deny=")
+    out_i(deny_c)
+    out_s(" abstain=")
+    out_i(abst_c)
+    out_s(" llm=")
+    out_i(llm_c)
+    out_s(" avg_us=")
+    out_i(avg_us)
+    out_s(" bytes=")
+    out_i(total_b)
+    out_ln("")
+    if fail_c > 0 or false_allow > 0 or recs == 0 then
+        return 1
+    end
+    return 0
+end
+
 func cmd_export_jqcr1(ac: Int) -> Int
     var in_path: Bytes = ""
     var out_path: Bytes = ""
     var ver_path: Bytes = ""
+    var intent_spec_p: Bytes = ""
     var split_id: Int = 0
     var mod_id: Int = 2
     var i: Int = 1
     while i < ac do
         var a: Bytes = get_arg(i)
+        if str_eq(a, "--intent-spec") and i + 1 < ac then
+            intent_spec_p = get_arg(i + 1)
+            i = i + 2
+        else
         if str_eq(a, "--verify") and i + 1 < ac then
             ver_path = get_arg(i + 1)
             i = i + 2
@@ -6842,6 +7258,10 @@ func cmd_export_jqcr1(ac: Int) -> Int
                 end
             end
         end
+        end
+    end
+    if byte_count(intent_spec_p) > 0 then
+        return cmd_export_jqf1_intent_ast(intent_spec_p, out_path)
     end
     if byte_count(ver_path) > 0 then
         if not fs.fs_exists(ver_path) then
@@ -6862,7 +7282,7 @@ func cmd_export_jqcr1(ac: Int) -> Int
         var ver_n: Int = jqcr1_get_u32_le(vb, 8)
         var rsz_n: Int = jqcr1_get_u32_le(vb, 12)
         var rcnt_n: Int = load_int(vb, 16)
-        if ver_n != 1 or rsz_n != 64 or rcnt_n < 0 or 64 + rcnt_n * 64 != vlen then
+        if (ver_n != 1 and ver_n != 2) or rsz_n != 64 or rcnt_n < 0 or 64 + rcnt_n * 64 != vlen then
             err_ln("ERR: jqf1 header/length mismatch")
             return 1
         end
@@ -6877,6 +7297,37 @@ func cmd_export_jqcr1(ac: Int) -> Int
         if diff_v != 0 then
             err_ln("ERR: jqf1 SHA-256 mismatch")
             return 1
+        end
+        if ver_n == 2 then
+            var v_ast: Int = 0
+            var v_deny: Int = 0
+            var v_abs: Int = 0
+            var v_llm: Int = 0
+            var r2i: Int = 0
+            while r2i < rcnt_n do
+                var r2o: Int = 64 + r2i * 64
+                var fl2: Int = jqcr1_get_u32_le(vb, r2o + 28)
+                var sl2: Int = jqcr1_get_u32_le(vb, r2o + 16)
+                if bit_and(fl2, 1) != 0 then v_ast = v_ast + 1 end
+                if sl2 == 0 then v_deny = v_deny + 1 end
+                if sl2 == 3 then v_abs = v_abs + 1 end
+                if sl2 == 4 then v_llm = v_llm + 1 end
+                r2i = r2i + 1
+            end
+            out_s("JQF1_V2_VERIFY_OK records=")
+            out_i(rcnt_n)
+            out_s(" verified_ast=")
+            out_i(v_ast)
+            out_s(" deny=")
+            out_i(v_deny)
+            out_s(" abstain=")
+            out_i(v_abs)
+            out_s(" llm=")
+            out_i(v_llm)
+            out_s(" bytes=")
+            out_i(vlen)
+            out_ln("")
+            return 0
         end
         var syn_tot: Int = 0
         var ver_tot: Int = 0
@@ -8599,6 +9050,9 @@ func main() -> Int
             end
         end
         return 0
+    end
+    if str_eq(cmd, "intent-ast") then
+        return cmd_intent_ast(ac)
     end
     if str_eq(cmd, "spec-to-replay") then
         return cmd_spec_to_replay(ac)
