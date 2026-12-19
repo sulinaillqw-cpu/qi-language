@@ -369,13 +369,434 @@ fun pol_arm_subsumes(all_b: List<PolBound>, es: Int, ec: Int, ls: Int, lc: Int) 
     return true
 }
 
+struct PolInv {
+    ok: Bool
+    err: String
+    has_range: Bool
+    rng_lo: Int
+    rng_hi: Int
+    rng_inc: Bool
+    has_sum: Bool
+    sum_target: Int
+    end_pos: Int
+}
+
+struct PolInvCheck {
+    ok: Bool
+    err: String
+    checked: Int
+    dynamic_skipped: Int
+}
+
+fun pol_zh_invariant() -> String {
+    return string_from_char(19981) + string_from_char(21464) + string_from_char(37327)
+}
+
+fun pol_zh_out_range() -> String {
+    return string_from_char(36755) + string_from_char(20986) + string_from_char(33539) + string_from_char(22260)
+}
+
+fun pol_zh_weight_sum() -> String {
+    return string_from_char(26435) + string_from_char(37325) + string_from_char(21644)
+}
+
+fun pol_zh_field_sum() -> String {
+    return string_from_char(23383) + string_from_char(27573) + string_from_char(21644)
+}
+
+fun pol_empty_inv() -> PolInv {
+    return PolInv(ok: true, err: "", has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: -1)
+}
+
+fun pol_parse_invariant_attr(toks: List<Tok>, at_pos: Int) -> PolInv {
+    let n = list_length(toks)
+    if at_pos + 2 >= n || toks[at_pos].k != 50 { return pol_empty_inv() }
+    let nm = toks[at_pos + 1].s
+    if toks[at_pos + 1].k != 1 || (nm != "invariant" && nm != pol_zh_invariant()) { return pol_empty_inv() }
+    if toks[at_pos + 2].k != 20 {
+        return PolInv(ok: false, err: "QI4803: expected '(' after @invariant / @不变量 at line " + int_to_string(toks[at_pos].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: -1)
+    }
+    let pend = find_matching_tok(toks, at_pos + 2, 20, 21)
+    if pend < 0 {
+        return PolInv(ok: false, err: "QI4803: unterminated @invariant / @不变量 attribute at line " + int_to_string(toks[at_pos].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: -1)
+    }
+    let has_rng = false
+    let rlo = 0
+    let rhi = 0
+    let rinc = true
+    let has_sum = false
+    let stgt = 0
+    let p = at_pos + 3
+    let ps = p
+    while p <= pend {
+        let is_sep = (p == pend) || (toks[p].k == 26)
+        if is_sep {
+            if p > ps {
+                if p - ps >= 3 && toks[ps].k == 1 && toks[ps + 1].k == 30 {
+                    let key = toks[ps].s
+                    if key == "output_range" || key == pol_zh_out_range() {
+                        let rpos = -1
+                        let ri = ps + 2
+                        while ri < p && rpos < 0 {
+                            if toks[ri].k == 55 || toks[ri].k == 56 {
+                                rpos = ri
+                                rinc = toks[ri].k == 56
+                            }
+                            ri = ri + 1
+                        }
+                        if rpos <= ps + 2 || rpos + 1 >= p {
+                            return PolInv(ok: false, err: "QI4803: invalid output_range syntax at line " + int_to_string(toks[ps].ln) + " (应写作 输出范围 = lo..=hi)", has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: pend)
+                        }
+                        let lo_v = pol_parse_int_lit(toks, ps + 2, rpos)
+                        let hi_v = pol_parse_int_lit(toks, rpos + 1, p)
+                        if !lo_v.ok || !hi_v.ok {
+                            return PolInv(ok: false, err: "QI4803: output_range bounds must be integer literals at line " + int_to_string(toks[ps].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: pend)
+                        }
+                        has_rng = true
+                        rlo = lo_v.v
+                        rhi = hi_v.v
+                    } else if key == "field_sum" || key == pol_zh_weight_sum() || key == pol_zh_field_sum() {
+                        let sv = pol_parse_int_lit(toks, ps + 2, p)
+                        if !sv.ok {
+                            return PolInv(ok: false, err: "QI4803: field_sum/权重和 target must be an integer literal at line " + int_to_string(toks[ps].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: pend)
+                        }
+                        has_sum = true
+                        stgt = sv.v
+                    } else {
+                        return PolInv(ok: false, err: "QI4803: unknown @invariant clause '" + key + "' at line " + int_to_string(toks[ps].ln) + " (支持 output_range/输出范围、field_sum/权重和/字段和)", has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: pend)
+                    }
+                } else {
+                    return PolInv(ok: false, err: "QI4803: invalid @invariant clause syntax at line " + int_to_string(toks[ps].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: pend)
+                }
+            }
+            ps = p + 1
+        }
+        p = p + 1
+    }
+    return PolInv(ok: true, err: "", has_range: has_rng, rng_lo: rlo, rng_hi: rhi, rng_inc: rinc, has_sum: has_sum, sum_target: stgt, end_pos: pend)
+}
+
+fun pol_check_arm_invariants(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int, inv: PolInv) -> PolInvCheck {
+    let es = es_in
+    let ee = ee_in
+    while ee > es && toks[ee - 1].k == 26 { ee = ee - 1 }
+    let checked = 0
+    let skipped = 0
+    if inv.has_range {
+        let iv = pol_parse_int_lit(toks, es, ee)
+        if iv.ok {
+            checked = checked + 1
+            let hi_ok = if inv.rng_inc { iv.v <= inv.rng_hi } else { iv.v < inv.rng_hi }
+            if iv.v < inv.rng_lo || !hi_ok {
+                let op_s = if inv.rng_inc { "..=" } else { ".." }
+                return PolInvCheck(ok: false, err: "QI4803: policy table arm output " + int_to_string(iv.v) + " at line " + int_to_string(ln) + " violates @invariant output_range=" + int_to_string(inv.rng_lo) + op_s + int_to_string(inv.rng_hi) + " (策略表返回值越出不变量范围)", checked: checked, dynamic_skipped: skipped)
+            }
+        } else {
+            skipped = skipped + 1
+        }
+    }
+    if inv.has_sum {
+        if ee - es >= 4 && toks[es].k == 1 && toks[es + 1].k == 20 && toks[ee - 1].k == 21 {
+            let sum_v = 0
+            let all_lit = true
+            let fc = 0
+            let ap = es + 2
+            let aps = ap
+            let ad = 0
+            while ap <= ee - 1 {
+                let is_sep = (ap == ee - 1) || (ad == 0 && toks[ap].k == 26)
+                if ap < ee - 1 {
+                    let ak = toks[ap].k
+                    if ak == 20 || ak == 24 || ak == 22 { ad = ad + 1 }
+                    else if ak == 21 || ak == 25 || ak == 23 { ad = ad - 1 }
+                }
+                if is_sep && ap > aps {
+                    let vs = aps
+                    if ap - aps >= 2 && toks[aps].k == 1 && toks[aps + 1].k == 27 {
+                        vs = aps + 2
+                    }
+                    let fv = pol_parse_int_lit(toks, vs, ap)
+                    if fv.ok {
+                        sum_v = sum_v + fv.v
+                        fc = fc + 1
+                    } else {
+                        all_lit = false
+                    }
+                }
+                if is_sep { aps = ap + 1 }
+                ap = ap + 1
+            }
+            if all_lit && fc > 0 {
+                checked = checked + 1
+                if sum_v != inv.sum_target {
+                    return PolInvCheck(ok: false, err: "QI4803: policy table struct field sum " + int_to_string(sum_v) + " at line " + int_to_string(ln) + " violates @invariant field_sum=" + int_to_string(inv.sum_target) + " (策略表结构体权重和违反不变量: 实际=" + int_to_string(sum_v) + ", 期望=" + int_to_string(inv.sum_target) + ")", checked: checked, dynamic_skipped: skipped)
+                }
+            } else {
+                skipped = skipped + 1
+            }
+        } else {
+            skipped = skipped + 1
+        }
+    }
+    return PolInvCheck(ok: true, err: "", checked: checked, dynamic_skipped: skipped)
+}
+
+fun pol_arms_overlap(all_b: List<PolBound>, as1: Int, ac1: Int, as2: Int, ac2: Int) -> Bool {
+    if ac1 <= 0 || ac2 <= 0 { return false }
+    let shared = 0
+    let i = 0
+    while i < ac1 {
+        let b1 = all_b[as1 + i]
+        let j = 0
+        while j < ac2 {
+            let b2 = all_b[as2 + j]
+            if b1.v == b2.v {
+                shared = shared + 1
+                if b1.has_hi && b2.has_lo && b1.hi < b2.lo { return false }
+                if b2.has_hi && b1.has_lo && b2.hi < b1.lo { return false }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return shared > 0
+}
+
+fun pol_report_json_str(s: String) -> String {
+    let n = string_length(s)
+    let out = "\""
+    let i = 0
+    while i < n {
+        let c = string_char_at(s, i)
+        if c == 34 { out = out + "\\\"" }
+        else if c == 92 { out = out + "\\\\" }
+        else if c == 10 { out = out + "\\n" }
+        else if c == 13 { out = out + "\\r" }
+        else if c == 9 { out = out + "\\t" }
+        else { out = out + string_from_char(c) }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
+    let n = list_length(toks)
+    let tbl_chunks = List<String>()
+    let total_tables = 0
+    let total_dead = 0
+    let total_overlap = 0
+    let total_empty = 0
+    let total_inv_err = 0
+    let pending_inv = pol_empty_inv()
+    let i = 0
+    while i < n {
+        if toks[i].k == 50 && i + 1 < n && toks[i + 1].k == 1 && (toks[i + 1].s == "invariant" || toks[i + 1].s == pol_zh_invariant()) {
+            let pinv = pol_parse_invariant_attr(toks, i)
+            if !pinv.ok {
+                total_inv_err = total_inv_err + 1
+                if as_json {
+                    tbl_chunks = list_append(tbl_chunks, "{\"name\":\"<attr>\",\"error\":" + pol_report_json_str(pinv.err) + "}")
+                } else {
+                    tbl_chunks = list_append(tbl_chunks, "INV_ERR: " + pinv.err + "\n")
+                }
+                i = if pinv.end_pos >= i { pinv.end_pos + 1 } else { i + 1 }
+                continue
+            }
+            pending_inv = pinv
+            i = pinv.end_pos + 1
+            continue
+        }
+        if toks[i].k == 1 && toks[i].s == "policy" && i + 1 < n && toks[i + 1].k == 1 && toks[i + 1].s == "table" {
+            let tname = if i + 2 < n { toks[i + 2].s } else { "<anon>" }
+            let tln = toks[i].ln
+            let cur_inv = pending_inv
+            pending_inv = pol_empty_inv()
+            let j = i + 2
+            while j < n && toks[j].k != 22 && toks[j].k != 99 { j = j + 1 }
+            if j >= n || toks[j].k != 22 { break }
+            let body_end = find_matching_tok(toks, j, 22, 23)
+            if body_end < 0 { break }
+            total_tables = total_tables + 1
+            let p = j + 1
+            let has_default = false
+            let arms = 0
+            let exact_arms = 0
+            let inv_checked = 0
+            let inv_dyn = 0
+            let all_bounds = List<PolBound>()
+            let arm_bstart = List<Int>()
+            let arm_bcnt = List<Int>()
+            let arm_exact = List<Int>()
+            let arm_ln = List<Int>()
+            let dead_items = List<String>()
+            let ov_items = List<String>()
+            let empty_items = List<String>()
+            let inv_items = List<String>()
+            while p < body_end {
+                if toks[p].k == 1 && toks[p].s == "when" {
+                    let wln = toks[p].ln
+                    p = p + 1
+                    let arrow = p
+                    let d = 0
+                    while arrow < body_end && !(toks[arrow].k == 52 && d == 0) {
+                        if toks[arrow].k == 20 || toks[arrow].k == 24 || toks[arrow].k == 22 { d = d + 1 }
+                        else if toks[arrow].k == 21 || toks[arrow].k == 25 || toks[arrow].k == 23 { d = d - 1 }
+                        arrow = arrow + 1
+                    }
+                    if arrow >= body_end { break }
+                    let es = arrow + 1
+                    let ee = es
+                    let ed = 0
+                    while ee < body_end && !((ed == 0) && ((toks[ee].k == 1 && (toks[ee].s == "when" || toks[ee].s == "default")) || (toks[ee].k == 8 && ee + 1 < body_end && toks[ee + 1].k == 52))) {
+                        if toks[ee].k == 20 || toks[ee].k == 22 || toks[ee].k == 24 { ed = ed + 1 }
+                        else if toks[ee].k == 21 || toks[ee].k == 23 || toks[ee].k == 25 { ed = ed - 1 }
+                        ee = ee + 1
+                    }
+                    arms = arms + 1
+                    let bres = pol_extract_conj_bounds(toks, p, arrow, wln)
+                    if !bres.ok {
+                        total_empty = total_empty + 1
+                        empty_items = list_append(empty_items, if as_json { "{\"line\":" + int_to_string(wln) + ",\"message\":" + pol_report_json_str(bres.err) + "}" } else { "  [QI4801 EMPTY] line " + int_to_string(wln) + ": " + bres.err + "\n" })
+                    } else {
+                        if bres.exact { exact_arms = exact_arms + 1 }
+                        let cur_bs = list_length(all_bounds)
+                        let cur_bc = list_length(bres.bounds)
+                        let bki = 0
+                        while bki < cur_bc {
+                            all_bounds = list_append(all_bounds, bres.bounds[bki])
+                            bki = bki + 1
+                        }
+                        let ai = 0
+                        while ai < list_length(arm_bstart) {
+                            if arm_exact[ai] == 1 && pol_arm_subsumes(all_bounds, arm_bstart[ai], arm_bcnt[ai], cur_bs, cur_bc) {
+                                total_dead = total_dead + 1
+                                dead_items = list_append(dead_items, if as_json { "{\"line\":" + int_to_string(wln) + ",\"covered_by\":" + int_to_string(arm_ln[ai]) + "}" } else { "  [QI4802 DEAD] line " + int_to_string(wln) + " covered by line " + int_to_string(arm_ln[ai]) + "\n" })
+                            } else if pol_arms_overlap(all_bounds, arm_bstart[ai], arm_bcnt[ai], cur_bs, cur_bc) {
+                                total_overlap = total_overlap + 1
+                                ov_items = list_append(ov_items, if as_json { "{\"line_a\":" + int_to_string(arm_ln[ai]) + ",\"line_b\":" + int_to_string(wln) + "}" } else { "  [OVERLAP] line " + int_to_string(arm_ln[ai]) + " <-> line " + int_to_string(wln) + "\n" })
+                            }
+                            ai = ai + 1
+                        }
+                        arm_bstart = list_append(arm_bstart, cur_bs)
+                        arm_bcnt = list_append(arm_bcnt, cur_bc)
+                        arm_exact = list_append(arm_exact, if bres.exact { 1 } else { 0 })
+                        arm_ln = list_append(arm_ln, wln)
+                    }
+                    if cur_inv.has_range || cur_inv.has_sum {
+                        let ic = pol_check_arm_invariants(toks, es, ee, wln, cur_inv)
+                        inv_checked = inv_checked + ic.checked
+                        inv_dyn = inv_dyn + ic.dynamic_skipped
+                        if !ic.ok {
+                            total_inv_err = total_inv_err + 1
+                            inv_items = list_append(inv_items, if as_json { "{\"line\":" + int_to_string(wln) + ",\"message\":" + pol_report_json_str(ic.err) + "}" } else { "  [QI4803 INV] line " + int_to_string(wln) + ": " + ic.err + "\n" })
+                        }
+                    }
+                    p = ee
+                } else if toks[p].k == 1 && toks[p].s == "default" {
+                    let dln = toks[p].ln
+                    has_default = true
+                    p = p + 1
+                    if p < body_end && toks[p].k == 52 { p = p + 1 }
+                    if cur_inv.has_range || cur_inv.has_sum {
+                        let icd = pol_check_arm_invariants(toks, p, body_end, dln, cur_inv)
+                        inv_checked = inv_checked + icd.checked
+                        inv_dyn = inv_dyn + icd.dynamic_skipped
+                        if !icd.ok {
+                            total_inv_err = total_inv_err + 1
+                            inv_items = list_append(inv_items, if as_json { "{\"line\":" + int_to_string(dln) + ",\"message\":" + pol_report_json_str(icd.err) + "}" } else { "  [QI4803 INV] line " + int_to_string(dln) + ": " + icd.err + "\n" })
+                        }
+                    }
+                    p = body_end
+                } else {
+                    p = p + 1
+                }
+            }
+            if as_json {
+                let tc = "{\"name\":" + pol_report_json_str(tname) + ",\"line\":" + int_to_string(tln)
+                tc = tc + ",\"arms\":" + int_to_string(arms) + ",\"exact_arms\":" + int_to_string(exact_arms)
+                tc = tc + ",\"has_default\":" + (if has_default { "true" } else { "false" })
+                tc = tc + ",\"invariant_checked\":" + int_to_string(inv_checked) + ",\"invariant_dynamic_skipped\":" + int_to_string(inv_dyn)
+                tc = tc + ",\"empty_ranges\":["
+                let ki = 0
+                while ki < list_length(empty_items) { if ki > 0 { tc = tc + "," } tc = tc + empty_items[ki] ki = ki + 1 }
+                tc = tc + "],\"dead_arms\":["
+                ki = 0
+                while ki < list_length(dead_items) { if ki > 0 { tc = tc + "," } tc = tc + dead_items[ki] ki = ki + 1 }
+                tc = tc + "],\"overlaps\":["
+                ki = 0
+                while ki < list_length(ov_items) { if ki > 0 { tc = tc + "," } tc = tc + ov_items[ki] ki = ki + 1 }
+                tc = tc + "],\"invariant_violations\":["
+                ki = 0
+                while ki < list_length(inv_items) { if ki > 0 { tc = tc + "," } tc = tc + inv_items[ki] ki = ki + 1 }
+                tc = tc + "]}"
+                tbl_chunks = list_append(tbl_chunks, tc)
+            } else {
+                let tc = "TABLE " + tname + " (line " + int_to_string(tln) + "): arms=" + int_to_string(arms) + " exact=" + int_to_string(exact_arms) + " default=" + (if has_default { "yes" } else { "NO" }) + " inv_checked=" + int_to_string(inv_checked) + " inv_dyn_skipped=" + int_to_string(inv_dyn) + "\n"
+                let ki = 0
+                while ki < list_length(empty_items) { tc = tc + empty_items[ki] ki = ki + 1 }
+                ki = 0
+                while ki < list_length(dead_items) { tc = tc + dead_items[ki] ki = ki + 1 }
+                ki = 0
+                while ki < list_length(ov_items) { tc = tc + ov_items[ki] ki = ki + 1 }
+                ki = 0
+                while ki < list_length(inv_items) { tc = tc + inv_items[ki] ki = ki + 1 }
+                tbl_chunks = list_append(tbl_chunks, tc)
+            }
+            i = body_end + 1
+        } else {
+            if toks[i].k != 14 { pending_inv = pol_empty_inv() }
+            i = i + 1
+        }
+    }
+    if as_json {
+        let res = "OK:{\"schema\":\"qi.policy_report/1\",\"tables_count\":" + int_to_string(total_tables)
+        res = res + ",\"empty_ranges_count\":" + int_to_string(total_empty)
+        res = res + ",\"dead_arms_count\":" + int_to_string(total_dead)
+        res = res + ",\"overlaps_count\":" + int_to_string(total_overlap)
+        res = res + ",\"invariant_violations_count\":" + int_to_string(total_inv_err)
+        res = res + ",\"tables\":["
+        let ti = 0
+        while ti < list_length(tbl_chunks) {
+            if ti > 0 { res = res + "," }
+            res = res + tbl_chunks[ti]
+            ti = ti + 1
+        }
+        return res + "]}\n"
+    }
+    let out_t = "OK:POLICY_REPORT tables=" + int_to_string(total_tables) + " empty=" + int_to_string(total_empty) + " dead=" + int_to_string(total_dead) + " overlaps=" + int_to_string(total_overlap) + " inv_errors=" + int_to_string(total_inv_err) + "\n"
+    let ti = 0
+    while ti < list_length(tbl_chunks) {
+        out_t = out_t + tbl_chunks[ti]
+        ti = ti + 1
+    }
+    return out_t
+}
+
 fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
     let n = list_length(toks)
     let out = List<Tok>()
+    let pending_inv = pol_empty_inv()
     let i = 0
     while i < n {
+        if toks[i].k == 50 && i + 1 < n && toks[i + 1].k == 1 && (toks[i + 1].s == "invariant" || toks[i + 1].s == pol_zh_invariant()) {
+            let pinv = pol_parse_invariant_attr(toks, i)
+            if !pinv.ok {
+                return LexOut(ok: false, err: pinv.err, toks: out)
+            }
+            let after = pinv.end_pos + 1
+            let is_pol_next = (after + 1 < n && toks[after].k == 1 && toks[after].s == "policy" && toks[after + 1].k == 1 && toks[after + 1].s == "table")
+            let is_pub_pol = (after + 2 < n && toks[after].k == 14 && toks[after + 1].k == 1 && toks[after + 1].s == "policy" && toks[after + 2].k == 1 && toks[after + 2].s == "table")
+            if !is_pol_next && !is_pub_pol {
+                return LexOut(ok: false, err: "QI4803: @invariant / @不变量 must immediately precede a policy table / 策略表 at line " + int_to_string(toks[i].ln), toks: out)
+            }
+            pending_inv = pinv
+            i = after
+            continue
+        }
         if toks[i].k == 1 && toks[i].s == "policy" && i + 1 < n && toks[i + 1].k == 1 && toks[i + 1].s == "table" {
             let ln = toks[i].ln
+            let cur_inv = pending_inv
+            pending_inv = pol_empty_inv()
             // Emit `fun` instead of `policy table`
             out = list_append(out, mk_tok(4, "fun", 0, ln))
             i = i + 2
@@ -472,6 +893,12 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                         else if toks[ee].k == 21 || toks[ee].k == 23 || toks[ee].k == 25 { ed = ed - 1 }
                         ee = ee + 1
                     }
+                    if cur_inv.has_range || cur_inv.has_sum {
+                        let ic = pol_check_arm_invariants(toks, es, ee, wln, cur_inv)
+                        if !ic.ok {
+                            return LexOut(ok: false, err: ic.err, toks: out)
+                        }
+                    }
                     out = list_append(out, mk_tok(22, "{", 0, wln))
                     out = list_append(out, mk_tok(10, "return", 0, wln))
                     let ek = es
@@ -492,6 +919,12 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                         return LexOut(ok: false, err: "QI4802: expected '=>' after 'default' /「默认」in policy table", toks: out)
                     }
                     p = p + 1
+                    if cur_inv.has_range || cur_inv.has_sum {
+                        let icd = pol_check_arm_invariants(toks, p, body_end, dln, cur_inv)
+                        if !icd.ok {
+                            return LexOut(ok: false, err: icd.err, toks: out)
+                        }
+                    }
                     out = list_append(out, mk_tok(10, "return", 0, dln))
                     while p < body_end {
                         if !(p == body_end - 1 && toks[p].k == 26) {

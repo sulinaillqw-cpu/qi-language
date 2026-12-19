@@ -6385,6 +6385,320 @@ func cmd_lsp() -> Int
     return 0
 end
 
+func jqcr1_put_u32_le(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off + 0, to_byte(bit_and(v, 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(b, off + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(b, off + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+end
+
+func jqcr1_get_u32_le(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + to_int(buffer_get(b, off + 1)) * 256 + to_int(buffer_get(b, off + 2)) * 65536 + to_int(buffer_get(b, off + 3)) * 16777216
+end
+
+func jqcr1_parse_split(s: Bytes) -> Int
+    if str_eq(s, "train") or str_eq(s, "0") then return 0 end
+    if str_eq(s, "val") or str_eq(s, "1") then return 1 end
+    if str_eq(s, "test") or str_eq(s, "2") then return 2 end
+    return -1
+end
+
+func jqcr1_parse_modality(s: Bytes) -> Int
+    if str_eq(s, "text") or str_eq(s, "1") then return 1 end
+    if str_eq(s, "code") or str_eq(s, "2") then return 2 end
+    if str_eq(s, "audio") or str_eq(s, "3") then return 3 end
+    if str_eq(s, "image") or str_eq(s, "4") then return 4 end
+    if str_eq(s, "video") or str_eq(s, "5") then return 5 end
+    if str_eq(s, "physics") or str_eq(s, "6") then return 6 end
+    if str_eq(s, "action") or str_eq(s, "7") then return 7 end
+    return -1
+end
+
+func jqcr1_extract_qi_code(buf: Buffer, blen: Int) -> Int
+    var i: Int = 0
+    while i + 5 < blen do
+        if to_int(buffer_get(buf, i)) == 81 and to_int(buffer_get(buf, i + 1)) == 73 then
+            var d0: Int = to_int(buffer_get(buf, i + 2)) - 48
+            var d1: Int = to_int(buffer_get(buf, i + 3)) - 48
+            var d2: Int = to_int(buffer_get(buf, i + 4)) - 48
+            var d3: Int = to_int(buffer_get(buf, i + 5)) - 48
+            if d0 >= 0 and d0 <= 9 and d1 >= 0 and d1 <= 9 and d2 >= 0 and d2 <= 9 and d3 >= 0 and d3 <= 9 then
+                return d0 * 1000 + d1 * 100 + d2 * 10 + d3
+            end
+        end
+        i = i + 1
+    end
+    return 9999
+end
+
+func jqcr1_hex_nib(c: Int) -> Int
+    if c >= 48 and c <= 57 then return c - 48 end
+    if c >= 65 and c <= 70 then return c - 55 end
+    if c >= 97 and c <= 102 then return c - 87 end
+    return -1
+end
+
+func jqcr1_compile_one_into(qic_prog: Buffer, path: Bytes, rec_idx: Int, mod_id: Int, split_id: Int, rec_buf: Buffer, rec_off: Int) -> Int
+    var rlb_f: Buffer = buffer_new(8)
+    var rbuf_f: Buffer = read_file_buf(path, rlb_f)
+    var flen_f: Int = load_int(rlb_f, 0)
+    var sha_lo: Int = 0
+    if flen_f >= 0 then
+        var d32_f: Buffer = buffer_new(32)
+        sha.sha256_jit_buf_into(rbuf_f, 0, flen_f, d32_f, 0)
+        sha_lo = load_int(d32_f, 0)
+    end
+    var slb: Buffer = buffer_new(8)
+    var sbuf: Buffer = build_bundled_source(path, "", slb)
+    var slen: Int = load_int(slb, 0)
+    var syn_ok: Int = 0
+    var ver_ok: Int = 0
+    var dcode: Int = 0
+    var lybc_len: Int = 0
+    if slen <= 0 then
+        dcode = 9998
+    else
+        if buffer_len(qic_prog) == 16 and load_int(qic_prog, 0) == -9001 then
+            var run_fn: Int = load_int(qic_prog, 8)
+            var bcap: Int = 262144
+            if slen > 200000 then
+                bcap = 2097152
+            else
+                if slen > 65536 then
+                    bcap = 1048576
+                end
+            end
+            var bbuf: Buffer = buffer_new(bcap)
+            var blb: Buffer = buffer_new(8)
+            var rc_a: Int = call_qic_aot_raw(run_fn, 0, sbuf, 0, slen, bbuf, bcap, blb)
+            var out_l: Int = load_int(blb, 0)
+            if rc_a == 0 and out_l > 0 then
+                syn_ok = 1
+                lybc_len = out_l
+                var lp: Buffer = kv.lybc_load_bytes(bbuf, out_l)
+                if kv.lybc_ok(lp) then
+                    ver_ok = 1
+                end
+            else
+                dcode = jqcr1_extract_qi_code(bbuf, out_l)
+            end
+        else
+            var hlb: Buffer = buffer_new(8)
+            var hbuf: Buffer = invoke_qic_str_fn(qic_prog, "compile_qi_to_lybc_hex", sbuf, slen, hlb)
+            var hlen: Int = load_int(hlb, 0)
+            if hlen >= 3 and to_int(buffer_get(hbuf, 0)) == 79 and to_int(buffer_get(hbuf, 1)) == 75 and to_int(buffer_get(hbuf, 2)) == 58 then
+                syn_ok = 1
+                var blen_h: Int = (hlen - 3) / 2
+                lybc_len = blen_h
+                var bin_h: Buffer = buffer_new(blen_h + 8)
+                var hi: Int = 0
+                while hi < blen_h do
+                    var n1: Int = jqcr1_hex_nib(to_int(buffer_get(hbuf, 3 + hi * 2)))
+                    var n2: Int = jqcr1_hex_nib(to_int(buffer_get(hbuf, 4 + hi * 2)))
+                    buffer_set(bin_h, hi, to_byte(n1 * 16 + n2))
+                    hi = hi + 1
+                end
+                var lp2: Buffer = kv.lybc_load_bytes(bin_h, blen_h)
+                if kv.lybc_ok(lp2) then
+                    ver_ok = 1
+                end
+            else
+                if hlen > 0 then
+                    dcode = jqcr1_extract_qi_code(hbuf, hlen)
+                else
+                    dcode = 9999
+                end
+            end
+        end
+    end
+    store_int(rec_buf, rec_off + 0, rec_idx)
+    store_int(rec_buf, rec_off + 8, mod_id)
+    store_int(rec_buf, rec_off + 16, split_id)
+    store_int(rec_buf, rec_off + 24, syn_ok)
+    store_int(rec_buf, rec_off + 32, ver_ok)
+    store_int(rec_buf, rec_off + 40, dcode)
+    store_int(rec_buf, rec_off + 48, sha_lo)
+    store_int(rec_buf, rec_off + 56, lybc_len)
+    return syn_ok * 2 + ver_ok
+end
+
+func cmd_export_jqcr1(ac: Int) -> Int
+    var in_path: Bytes = ""
+    var out_path: Bytes = ""
+    var ver_path: Bytes = ""
+    var split_id: Int = 0
+    var mod_id: Int = 2
+    var i: Int = 1
+    while i < ac do
+        var a: Bytes = get_arg(i)
+        if str_eq(a, "--verify") and i + 1 < ac then
+            ver_path = get_arg(i + 1)
+            i = i + 2
+        else
+            if str_eq(a, "-o") and i + 1 < ac then
+                out_path = get_arg(i + 1)
+                i = i + 2
+            else
+                if str_eq(a, "--split") and i + 1 < ac then
+                    split_id = jqcr1_parse_split(get_arg(i + 1))
+                    if split_id < 0 then
+                        err_ln("ERR: invalid --split (use train|val|test)")
+                        return 2
+                    end
+                    i = i + 2
+                else
+                    if str_eq(a, "--modality") and i + 1 < ac then
+                        mod_id = jqcr1_parse_modality(get_arg(i + 1))
+                        if mod_id < 0 then
+                            err_ln("ERR: invalid --modality (use text|code|audio|image|video|physics|action)")
+                            return 2
+                        end
+                        i = i + 2
+                    else
+                        in_path = a
+                        i = i + 1
+                    end
+                end
+            end
+        end
+    end
+    if byte_count(ver_path) > 0 then
+        if not fs.fs_exists(ver_path) then
+            err_ln(concat2("ERR: jqcr1 file not found: ", ver_path))
+            return 1
+        end
+        var vlb: Buffer = buffer_new(8)
+        var vb: Buffer = read_file_buf(ver_path, vlb)
+        var vlen: Int = load_int(vlb, 0)
+        if vlen < 64 then
+            err_ln("ERR: jqcr1 truncated header")
+            return 1
+        end
+        if to_int(buffer_get(vb, 0)) != 74 or to_int(buffer_get(vb, 1)) != 81 or to_int(buffer_get(vb, 2)) != 67 or to_int(buffer_get(vb, 3)) != 82 or to_int(buffer_get(vb, 4)) != 49 or to_int(buffer_get(vb, 5)) != 0 or to_int(buffer_get(vb, 6)) != 0 or to_int(buffer_get(vb, 7)) != 0 then
+            err_ln("ERR: jqcr1 bad magic")
+            return 1
+        end
+        var ver_n: Int = jqcr1_get_u32_le(vb, 8)
+        var rsz_n: Int = jqcr1_get_u32_le(vb, 12)
+        var rcnt_n: Int = load_int(vb, 16)
+        if ver_n != 1 or rsz_n != 64 or rcnt_n < 0 or 64 + rcnt_n * 64 != vlen then
+            err_ln("ERR: jqcr1 header/length mismatch")
+            return 1
+        end
+        var dig_v: Buffer = buffer_new(32)
+        sha.sha256_jit_buf_into(vb, 64, rcnt_n * 64, dig_v, 0)
+        var diff_v: Int = 0
+        var di: Int = 0
+        while di < 32 do
+            diff_v = bit_or(diff_v, bit_xor(to_int(buffer_get(dig_v, di)), to_int(buffer_get(vb, 32 + di))))
+            di = di + 1
+        end
+        if diff_v != 0 then
+            err_ln("ERR: jqcr1 SHA-256 mismatch")
+            return 1
+        end
+        var syn_tot: Int = 0
+        var ver_tot: Int = 0
+        var ri: Int = 0
+        while ri < rcnt_n do
+            var ro: Int = 64 + ri * 64
+            syn_tot = syn_tot + load_int(vb, ro + 24)
+            ver_tot = ver_tot + load_int(vb, ro + 32)
+            ri = ri + 1
+        end
+        out_s("JQCR1_VERIFY_OK records=")
+        out_i(rcnt_n)
+        out_s(" syntax_ok=")
+        out_i(syn_tot)
+        out_s(" verify_ok=")
+        out_i(ver_tot)
+        out_s(" bytes=")
+        out_i(vlen)
+        out_ln("")
+        return 0
+    end
+    if byte_count(in_path) == 0 or byte_count(out_path) == 0 then
+        err_ln("Usage: qi-native export-jqcr1 <file-or-dir> -o <out.jqcr1> [--split train|val|test] [--modality code|text|...] | --verify <file.jqcr1>")
+        return 2
+    end
+    var qic_j: Buffer = load_qic_v2_prog()
+    var max_f: Int = 4096
+    var path_sb: Buffer = buffer_new(262144)
+    var meta_sb: Buffer = buffer_new(max_f * 32)
+    var fcount: Int = 0
+    var is_dir: Bool = fs.fs_is_dir(in_path)
+    var n_walk: Int = 0
+    if is_dir then
+        n_walk = fs.fs_walk_dir(in_path, path_sb, meta_sb, max_f)
+        var wi: Int = 0
+        while wi < n_walk do
+            if load_int(meta_sb, wi * 32 + 16) == 0 then
+                var wp: Bytes = buffer_bytes(path_sb, load_int(meta_sb, wi * 32 + 0), load_int(meta_sb, wi * 32 + 8))
+                if ends_with(wp, ".qi") then
+                    fcount = fcount + 1
+                end
+            end
+            wi = wi + 1
+        end
+    else
+        if not fs.fs_exists(in_path) then
+            err_ln(concat2("ERR: input not found: ", in_path))
+            return 1
+        end
+        fcount = 1
+    end
+    var total_b: Int = 64 + fcount * 64
+    var out_buf: Buffer = buffer_new(total_b + 16)
+    var syn_sum: Int = 0
+    var ver_sum: Int = 0
+    var ridx: Int = 0
+    if is_dir then
+        var wi2: Int = 0
+        while wi2 < n_walk do
+            if load_int(meta_sb, wi2 * 32 + 16) == 0 then
+                var wp2: Bytes = buffer_bytes(path_sb, load_int(meta_sb, wi2 * 32 + 0), load_int(meta_sb, wi2 * 32 + 8))
+                if ends_with(wp2, ".qi") then
+                    var st2: Int = jqcr1_compile_one_into(qic_j, wp2, ridx, mod_id, split_id, out_buf, 64 + ridx * 64)
+                    syn_sum = syn_sum + bit_shr(st2, 1)
+                    ver_sum = ver_sum + bit_and(st2, 1)
+                    ridx = ridx + 1
+                end
+            end
+            wi2 = wi2 + 1
+        end
+    else
+        var st1: Int = jqcr1_compile_one_into(qic_j, in_path, 0, mod_id, split_id, out_buf, 64)
+        syn_sum = bit_shr(st1, 1)
+        ver_sum = bit_and(st1, 1)
+        ridx = 1
+    end
+    buffer_set(out_buf, 0, to_byte(74))
+    buffer_set(out_buf, 1, to_byte(81))
+    buffer_set(out_buf, 2, to_byte(67))
+    buffer_set(out_buf, 3, to_byte(82))
+    buffer_set(out_buf, 4, to_byte(49))
+    buffer_set(out_buf, 5, to_byte(0))
+    buffer_set(out_buf, 6, to_byte(0))
+    buffer_set(out_buf, 7, to_byte(0))
+    jqcr1_put_u32_le(out_buf, 8, 1)
+    jqcr1_put_u32_le(out_buf, 12, 64)
+    store_int(out_buf, 16, ridx)
+    store_int(out_buf, 24, 0)
+    sha.sha256_jit_buf_into(out_buf, 64, ridx * 64, out_buf, 32)
+    var _wj: Int = fm.write_file_overwrite(out_path, buffer_bytes(out_buf, 0, total_b))
+    out_s("JQCR1_EXPORT_OK records=")
+    out_i(ridx)
+    out_s(" syntax_ok=")
+    out_i(syn_sum)
+    out_s(" verify_ok=")
+    out_i(ver_sum)
+    out_s(" bytes=")
+    out_i(total_b)
+    out_s(" out=")
+    out_ln(out_path)
+    return 0
+end
+
 func cmd_cartridge_dispatch(ac: Int) -> Int
     if ac < 2 then
         err_ln("Usage: qi-native cartridge <keygen|pack|sign|inspect|verify> ...")
@@ -7652,6 +7966,64 @@ func main() -> Int
             end
         end
         return cmd_plan(pl_txt, pl_pol, pl_out)
+    end
+    if str_eq(cmd, "policy-report") and ac >= 2 then
+        var pr_path: Bytes = ""
+        var pr_json: Bool = false
+        var pr_strict: Bool = false
+        var pri: Int = 1
+        while pri < ac do
+            var pra: Bytes = get_arg(pri)
+            if str_eq(pra, "--json") then
+                pr_json = true
+            else
+                if str_eq(pra, "--strict") then
+                    pr_strict = true
+                else
+                    pr_path = pra
+                end
+            end
+            pri = pri + 1
+        end
+        if byte_count(pr_path) == 0 or not fs.fs_exists(pr_path) then
+            err_ln(concat2("ERR: policy-report input not found: ", pr_path))
+            return 1
+        end
+        var qic_pr: Buffer = load_qic_v2_prog()
+        var slb_pr: Buffer = buffer_new(8)
+        var hdr_pr: Bytes = "//@@BINDGEN:report-text\n"
+        if pr_json then
+            hdr_pr = "//@@BINDGEN:report-json\n"
+        end
+        var sbuf_pr: Buffer = build_bundled_source(pr_path, hdr_pr, slb_pr)
+        var rlb_pr: Buffer = buffer_new(8)
+        var rbuf_pr: Buffer = invoke_qic_str_fn(qic_pr, "bindgen_jin_entry", sbuf_pr, load_int(slb_pr, 0), rlb_pr)
+        var rlen_pr: Int = load_int(rlb_pr, 0)
+        if rlen_pr < 3 or to_int(buffer_get(rbuf_pr, 0)) != 79 then
+            if rlen_pr > 0 then
+                err_ln(buffer_bytes(rbuf_pr, 0, rlen_pr))
+            else
+                err_ln(concat2("ERR: policy-report failed rc=", int_bytes(rlen_pr)))
+            end
+            return 1
+        end
+        var body_pr: Bytes = buffer_bytes(rbuf_pr, 3, rlen_pr - 3)
+        out_s(body_pr)
+        if pr_strict then
+            if hz5_find_sub(body_pr, "\"empty_ranges_count\":0") < 0 or hz5_find_sub(body_pr, "\"dead_arms_count\":0") < 0 or hz5_find_sub(body_pr, "\"invariant_violations_count\":0") < 0 then
+                if not pr_json then
+                    if hz5_find_sub(body_pr, "empty=0 ") < 0 or hz5_find_sub(body_pr, "dead=0 ") < 0 or hz5_find_sub(body_pr, "inv_errors=0") < 0 then
+                        return 1
+                    end
+                else
+                    return 1
+                end
+            end
+        end
+        return 0
+    end
+    if str_eq(cmd, "export-jqcr1") then
+        return cmd_export_jqcr1(ac)
     end
     if str_eq(cmd, "cartridge") then
         return cmd_cartridge_dispatch(ac)

@@ -1,0 +1,44 @@
+模块 corpus_schema_test
+
+导入 qi_ext.corpus_schema 作为 cs
+
+公开 函数 main() {
+    // 1. 验证 `@不变量(权重和 = 10)` 与纯中文 `令` + 32B 零拷贝结构体返回
+    令 w0 = cs.裁决机制动态权重(0, 0, 2)
+    断言(w0.权重A == 2 && w0.权重B == 4 && w0.权重C == 3 && w0.权重D == 1)
+    断言(w0.权重A + w0.权重B + w0.权重C + w0.权重D == 10)
+
+    令 w1 = cs.裁决机制动态权重(2, 0, 1)
+    断言(w1.权重A == 2 && w1.权重B == 4 && w1.权重C == 4 && w1.权重D == 0)
+    断言(w1.权重A + w1.权重B + w1.权重C + w1.权重D == 10)
+
+    令 w2 = cs.裁决机制动态权重(0, 4, 4)
+    断言(w2.权重A + w2.权重B + w2.权重C + w2.权重D == 10)
+
+    // 2. 验证唯一模态枚举穷举往返
+    断言(cs.语料模态编号(cs.解码语料模态(0)) == 0)
+    断言(cs.语料模态编号(cs.解码语料模态(2)) == 2)
+    断言(cs.语料模态编号(cs.解码语料模态(6)) == 6)
+    断言(cs.语料模态编号(cs.解码语料模态(7)) == 7)
+    断言(cs.语料模态编号(cs.解码语料模态(99)) == 0)
+
+    // 3. 验证硬不变量：严禁 val/test 混入 train
+    令 leak_val = cs.replay_corpus_schema(2, 0, 2, 9500, 1, 2, 1, 1)
+    断言(leak_val.放行 == 0 && leak_val.原因码 == 8101)
+    令 leak_test = cs.replay_corpus_schema(2, 0, 5, 9500, 1, 2, 1, 1)
+    断言(leak_test.放行 == 0 && leak_test.原因码 == 8101)
+
+    // 4. 验证质量门槛与域 max_repeat 上限
+    令 low_code = cs.replay_corpus_schema(2, 0, 1, 7999, 1, 2, 1, 1)
+    断言(low_code.放行 == 0 && low_code.原因码 == 8105)
+    令 ok_code = cs.replay_corpus_schema(2, 0, 1, 8000, 4, 2, 1, 1)
+    断言(ok_code.放行 == 1 && ok_code.原因码 == 8100 && ok_code.域重复上限 == 4)
+    令 rep_code = cs.replay_corpus_schema(2, 0, 1, 9000, 5, 2, 1, 1)
+    断言(rep_code.放行 == 0 && rep_code.原因码 == 8106 && rep_code.域重复上限 == 4)
+
+    // 5. 验证语法/策略双重校验门禁与合法 val 样本
+    令 bad_syn = cs.replay_corpus_schema(1, 0, 1, 9000, 1, 1, 0, 1)
+    断言(bad_syn.放行 == 0 && bad_syn.原因码 == 8104)
+    令 ok_val = cs.replay_corpus_schema(7, 1, 2, 9000, 2, 5, 1, 1)
+    断言(ok_val.放行 == 1 && ok_val.原因码 == 8100 && ok_val.域重复上限 == 3)
+}

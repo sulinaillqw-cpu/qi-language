@@ -1,0 +1,16 @@
+{"id":"cs01_mod_zero","function":"replay_corpus_schema","args":[0,0,1,9000,1,1,1,1],"expected":{"放行":0,"原因码":8102,"域重复上限":0,"契约版本":1}}
+{"id":"cs02_mod_eight","function":"replay_corpus_schema","args":[8,0,1,9000,1,1,1,1],"expected":{"放行":0,"原因码":8102,"域重复上限":0,"契约版本":1}}
+{"id":"cs03_bad_split_neg","function":"replay_corpus_schema","args":[1,-1,1,9000,1,1,1,1],"expected":{"放行":0,"原因码":8103,"域重复上限":0,"契约版本":1}}
+{"id":"cs04_bad_split_three","function":"replay_corpus_schema","args":[1,3,1,9000,1,1,1,1],"expected":{"放行":0,"原因码":8103,"域重复上限":0,"契约版本":1}}
+{"id":"cs05_val_in_train","function":"replay_corpus_schema","args":[2,0,2,9500,1,2,1,1],"expected":{"放行":0,"原因码":8101,"域重复上限":0,"契约版本":1}}
+{"id":"cs06_test_in_train","function":"replay_corpus_schema","args":[2,0,4,9500,1,2,1,1],"expected":{"放行":0,"原因码":8101,"域重复上限":0,"契约版本":1}}
+{"id":"cs07_mixed_train_val","function":"replay_corpus_schema","args":[1,0,3,9500,1,1,1,1],"expected":{"放行":0,"原因码":8101,"域重复上限":0,"契约版本":1}}
+{"id":"cs08_syntax_fail","function":"replay_corpus_schema","args":[2,0,1,9500,1,2,0,1],"expected":{"放行":0,"原因码":8104,"域重复上限":0,"契约版本":1}}
+{"id":"cs09_policy_fail","function":"replay_corpus_schema","args":[2,0,1,9500,1,2,1,0],"expected":{"放行":0,"原因码":8104,"域重复上限":0,"契约版本":1}}
+{"id":"cs10_bad_domain","function":"replay_corpus_schema","args":[1,0,1,9500,1,6,1,1],"expected":{"放行":0,"原因码":8107,"域重复上限":0,"契约版本":1}}
+{"id":"cs11_low_code_qual","function":"replay_corpus_schema","args":[2,0,1,7999,1,2,1,1],"expected":{"放行":0,"原因码":8105,"域重复上限":0,"契约版本":1}}
+{"id":"cs12_low_action_qual","function":"replay_corpus_schema","args":[7,0,1,8499,1,5,1,1],"expected":{"放行":0,"原因码":8105,"域重复上限":0,"契约版本":1}}
+{"id":"cs13_general_over_rep","function":"replay_corpus_schema","args":[1,0,1,8000,3,1,1,1],"expected":{"放行":0,"原因码":8106,"域重复上限":2,"契约版本":1}}
+{"id":"cs14_code_ok_at_cap","function":"replay_corpus_schema","args":[2,0,1,8000,4,2,1,1],"expected":{"放行":1,"原因码":8100,"域重复上限":4,"契约版本":1}}
+{"id":"cs15_math_ok_at_cap","function":"replay_corpus_schema","args":[1,0,1,7000,5,4,1,1],"expected":{"放行":1,"原因码":8100,"域重复上限":5,"契约版本":1}}
+{"id":"cs16_val_action_ok","function":"replay_corpus_schema","args":[7,1,2,9000,3,5,1,1],"expected":{"放行":1,"原因码":8100,"域重复上限":3,"契约版本":1}}

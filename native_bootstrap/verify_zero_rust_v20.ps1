@@ -73,8 +73,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/14] All 11/11 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard")) {
+Write-Host "=== [4/15] All 12/12 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema")) {
     Write-Host -NoNewline "  $pkg`: "
     $count = switch ($pkg) { 'hanzi5' {4} 'ui_workbench' {2} 'guardrails' {2} default {1} }
     Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
@@ -388,4 +388,68 @@ try {
     Remove-Item -Recurse -Force $TmpV32 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 14/14 ZERO-RUST ZERO-PYTHON QI V3.2.3 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [15/15] Qi v3.2.3 Wuma v60 Contract Gate (corpus_schema 16/16 + QI4803 + policy-report + WBT1 + JQCR1) ==="
+Assert-QiReplay 'libraries\qi_ext\corpus_schema\src\lib.qi' 'libraries\qi_ext\corpus_schema\golden_corpus_schema.jsonl' 16 1
+$poCs = (& $QiNative pcc-bench (Join-Path $Root "libraries\qi_ext\corpus_schema\src\lib.qi") --fn "裁决机制动态权重" --items 8192 2>&1 | Out-String)
+$pSumCs = (($poCs -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
+Write-Host "  [裁决机制动态权重] $pSumCs"
+if ($LASTEXITCODE -ne 0 -or ($poCs -notmatch "DLUT1_PCC_OK") -or ($poCs -notmatch "tamper_3of3=PASS") -or ($poCs -notmatch "parity_3way=73/73")) {
+    throw "corpus_schema DLUT1 + .jinpcc gate failed!"
+}
+$TmpV60 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v60_gate-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpV60 | Out-Null
+try {
+    $okLing = Join-Path $TmpV60 "ok_ling.qi"
+    $badSum = Join-Path $TmpV60 "bad_sum.qi"
+    $badRng = Join-Path $TmpV60 "bad_rng.qi"
+    $ovQi   = Join-Path $TmpV60 "ov.qi"
+    [System.IO.File]::WriteAllText($okLing, "公开 函数 试令(x: 整数) -> 整数 {`n    令 a: 整数 = x + 3`n    返回 a * 2`n}`n公开 函数 main() { 断言(试令(4) == 14) }`n", [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($badSum, "@布局(c, 大小 = 32)`n公开 结构体 W { a: 整数, b: 整数, c: 整数, d: 整数 }`n@不变量(权重和 = 10)`n公开 策略表 p(x: 整数) -> W {`n    当 x == 1 => W(a: 2, b: 3, c: 4, d: 0)`n    默认 => W(a: 2, b: 4, c: 4, d: 0)`n}`n", [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($badRng, "@不变量(输出范围 = 0..=3)`n公开 策略表 q(x: 整数) -> 整数 {`n    当 x >= 10 => 4`n    默认 => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($ovQi, "@不变量(输出范围 = 0..=3)`n公开 策略表 messy(x: 整数) -> 整数 {`n    当 x >= 10, x < 5 => 1`n    当 x 在 1..=5 => 2`n    当 x 在 3..=8 => 3`n    当 x 在 2..=4 => 4`n    默认 => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+
+    & $QiNative run $okLing
+    if ($LASTEXITCODE -ne 0) { throw "v60 令 typed binding failed!" }
+    $bsOut = (& $QiNative check $badSum 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or ($bsOut -notmatch "QI4803")) { throw "v60 QI4803 field_sum failed to reject: $bsOut" }
+    $brOut = (& $QiNative check $badRng 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or ($brOut -notmatch "QI4803")) { throw "v60 QI4803 output_range failed to reject: $brOut" }
+
+    & $QiNative policy-report (Join-Path $Root "libraries\qi_ext\corpus_schema\src\lib.qi") --json --strict | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v60 policy-report --strict failed on clean corpus_schema!" }
+    $prJson = (& $QiNative policy-report $ovQi --json | ConvertFrom-Json)
+    if ($prJson.empty_ranges_count -ne 1 -or $prJson.dead_arms_count -ne 1 -or $prJson.overlaps_count -ne 2 -or $prJson.invariant_violations_count -ne 1) {
+        throw "v60 policy-report counts mismatch: $($prJson | ConvertTo-Json -Compress)"
+    }
+    & $QiNative policy-report $ovQi --json --strict | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw "v60 policy-report --strict MUST fail on messy table!" }
+
+    $jDir = Join-Path $TmpV60 "jdir"
+    New-Item -ItemType Directory -Force -Path $jDir | Out-Null
+    Copy-Item $okLing (Join-Path $jDir "a.qi")
+    Copy-Item $badSum (Join-Path $jDir "b.qi")
+    $jqPath = Join-Path $TmpV60 "ds.jqcr1"
+    & $QiNative export-jqcr1 $jDir -o $jqPath --split train --modality code | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v60 export-jqcr1 failed!" }
+    $jqv = (& $QiNative export-jqcr1 --verify $jqPath 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($jqv -notmatch "records=2 syntax_ok=1 verify_ok=1 bytes=192")) { throw "v60 jqcr1 verify mismatch: $jqv" }
+    $jb = [System.IO.File]::ReadAllBytes($jqPath)
+    $jb[$jb.Length - 1] = $jb[$jb.Length - 1] -bxor 1
+    $jqBad = Join-Path $TmpV60 "ds_bad.jqcr1"
+    [System.IO.File]::WriteAllBytes($jqBad, $jb)
+    & $QiNative export-jqcr1 --verify $jqBad | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw "v60 jqcr1 tampered file MUST fail!" }
+
+    $csBr = Join-Path $TmpV60 "cs_bridge.lyi"
+    & $QiNative bindgen (Join-Path $Root "libraries\qi_ext\corpus_schema\src\lib.qi") --lang jin-bridge -o $csBr
+    if ($LASTEXITCODE -ne 0) { throw "v60 corpus_schema jin-bridge failed!" }
+    $csTxt = [System.IO.File]::ReadAllText($csBr, [System.Text.UTF8Encoding]::new($false))
+    if (($csTxt -notmatch "wbt1_pack_zh_st_0") -or ($csTxt -notmatch "wbt1_unpack_zh_st_0") -or ($csTxt -notmatch "wbt1_crc32")) {
+        throw "v60 WBT1 codec missing in generated jin-bridge!"
+    }
+    Write-Host "  [V323_WUMA_V60_GATE_OK] corpus_schema=16/16 ling=PASS qi4803_sum_rng=REJECT policy_report=PASS jqcr1=PASS/TAMPER_REJECT wbt1_bridge=PASS"
+} finally {
+    Remove-Item -Recurse -Force $TmpV60 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 15/15 ZERO-RUST ZERO-PYTHON QI V3.2.3 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

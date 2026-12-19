@@ -945,6 +945,11 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
         } else if string_length(hdr_l) >= 9 && string_slice_chars(hdr_l, 0, 9) == "manifest=" {
             emit_manifest = true
             art_sha = string_slice_chars(hdr_l, 9, string_length(hdr_l))
+        } else if hdr_l == "report-json" || hdr_l == "report-text" {
+            let body_r = if nl >= 0 { string_slice_chars(src, nl + 1, string_length(src)) } else { "" }
+            let lx_r = lex_source(body_r)
+            if !lx_r.ok { return "ERR:lex:" + lx_r.err }
+            return analyze_policy_tables_report(lx_r.toks, hdr_l == "report-json")
         }
         if nl >= 0 { src = string_slice_chars(src, nl + 1, string_length(src)) }
     }
@@ -1074,6 +1079,20 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     out = list_append(out, "export func load_qicart_verified(cart_path: Bytes, trusted_pubkey_hex: Bytes, min_version_seq: Int) -> Buffer\n")
     out = list_append(out, "    return load_qicart_v2_verified(cart_path, trusted_pubkey_hex, min_version_seq)\nend\n\n")
 
+    out = list_append(out, "# ---- WBT1 framed binary record codec (16B header: \"WBT1\" + ver u16 + flags u16 + payload_len u32 + crc32 u32) ----\n")
+    out = list_append(out, "export func wbt1_header_bytes() -> Int\n    return 16\nend\n")
+    out = list_append(out, "export func wbt1_crc32(buf: Buffer, base: Int, len: Int) -> Int\n")
+    out = list_append(out, "    var crc: Int = 4294967295\n    var i: Int = 0\n    while i < len do\n")
+    out = list_append(out, "        crc = bit_xor(crc, to_int(buffer_get(buf, base + i)))\n        var b: Int = 0\n        while b < 8 do\n")
+    out = list_append(out, "            if bit_and(crc, 1) != 0 then\n                crc = bit_xor(bit_shr(crc, 1), 3988292384)\n")
+    out = list_append(out, "            else\n                crc = bit_shr(crc, 1)\n            end\n            b = b + 1\n        end\n")
+    out = list_append(out, "        i = i + 1\n    end\n    return bit_and(bit_xor(crc, 4294967295), 4294967295)\nend\n")
+    out = list_append(out, "func wbt1_put_u32(dst: Buffer, off: Int, v: Int) -> Unit\n")
+    out = list_append(out, "    buffer_set(dst, off + 0, to_byte(bit_and(v, 255)))\n    buffer_set(dst, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))\n")
+    out = list_append(out, "    buffer_set(dst, off + 2, to_byte(bit_and(bit_shr(v, 16), 255)))\n    buffer_set(dst, off + 3, to_byte(bit_and(bit_shr(v, 24), 255)))\nend\n")
+    out = list_append(out, "func wbt1_get_u32(src: Buffer, off: Int) -> Int\n")
+    out = list_append(out, "    return to_int(buffer_get(src, off)) + to_int(buffer_get(src, off + 1)) * 256 + to_int(buffer_get(src, off + 2)) * 65536 + to_int(buffer_get(src, off + 3)) * 16777216\nend\n\n")
+
     // Emit byte-exact `@layout(c)` / `@布局(c)` POD struct accessors (auto-sanitizes Chinese names to valid Jin ASCII!)
     let emitted_lows = List<String>()
     let zh_st_idx = 0
@@ -1115,6 +1134,19 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
                     foff = foff + fsz
                     k = k + 1
                 }
+                let sz_s = int_to_string(sz)
+                out = list_append(out, "export func wbt1_frame_bytes_" + low + "() -> Int\n    return " + int_to_string(16 + sz) + "\nend\n")
+                out = list_append(out, "export func wbt1_pack_" + low + "(src: Buffer, src_base: Int, dst: Buffer, dst_base: Int) -> Int\n")
+                out = list_append(out, "    buffer_set(dst, dst_base + 0, to_byte(87))\n    buffer_set(dst, dst_base + 1, to_byte(66))\n    buffer_set(dst, dst_base + 2, to_byte(84))\n    buffer_set(dst, dst_base + 3, to_byte(49))\n")
+                out = list_append(out, "    buffer_set(dst, dst_base + 4, to_byte(1))\n    buffer_set(dst, dst_base + 5, to_byte(0))\n    buffer_set(dst, dst_base + 6, to_byte(0))\n    buffer_set(dst, dst_base + 7, to_byte(0))\n")
+                out = list_append(out, "    wbt1_put_u32(dst, dst_base + 8, " + sz_s + ")\n    wbt1_put_u32(dst, dst_base + 12, wbt1_crc32(src, src_base, " + sz_s + "))\n")
+                out = list_append(out, "    var pi: Int = 0\n    while pi < " + sz_s + " do\n        buffer_set(dst, dst_base + 16 + pi, buffer_get(src, src_base + pi))\n        pi = pi + 1\n    end\n    return " + int_to_string(16 + sz) + "\nend\n")
+                out = list_append(out, "export func wbt1_unpack_" + low + "(src: Buffer, src_base: Int, src_len: Int, dst: Buffer, dst_base: Int) -> Int\n")
+                out = list_append(out, "    if src_len < " + int_to_string(16 + sz) + " then\n        return -1\n    end\n")
+                out = list_append(out, "    if to_int(buffer_get(src, src_base + 0)) != 87 or to_int(buffer_get(src, src_base + 1)) != 66 or to_int(buffer_get(src, src_base + 2)) != 84 or to_int(buffer_get(src, src_base + 3)) != 49 then\n        return -2\n    end\n")
+                out = list_append(out, "    if to_int(buffer_get(src, src_base + 4)) != 1 or to_int(buffer_get(src, src_base + 5)) != 0 or wbt1_get_u32(src, src_base + 8) != " + sz_s + " then\n        return -3\n    end\n")
+                out = list_append(out, "    if wbt1_crc32(src, src_base + 16, " + sz_s + ") != wbt1_get_u32(src, src_base + 12) then\n        return -4\n    end\n")
+                out = list_append(out, "    var pi: Int = 0\n    while pi < " + sz_s + " do\n        buffer_set(dst, dst_base + pi, buffer_get(src, src_base + 16 + pi))\n        pi = pi + 1\n    end\n    return 0\nend\n")
                 out = list_append(out, "\n")
             }
         }
