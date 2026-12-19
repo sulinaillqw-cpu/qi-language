@@ -250,6 +250,7 @@ fun keyword_kind(w: String) -> Int {
     if w == (string_from_char(20989) + string_from_char(25968)) { return 4 }
     if w == (string_from_char(32467) + string_from_char(26500) + string_from_char(20307)) { return 5 }
     if w == (string_from_char(21464) + string_from_char(37327)) { return 6 }
+    if w == string_from_char(20196) { return 6 }
     if w == (string_from_char(22914) + string_from_char(26524)) { return 7 }
     if w == (string_from_char(21542) + string_from_char(21017)) { return 8 }
     if w == (string_from_char(24490) + string_from_char(29615)) { return 9 }
@@ -1564,6 +1565,182 @@ fun lower_policy_predicate(toks: List<Tok>, s: Int, e: Int) -> List<Tok> {
     return out
 }
 
+struct PolBound {
+    v: String
+    has_lo: Bool
+    lo: Int
+    has_hi: Bool
+    hi: Int
+}
+
+struct PolBoundRes {
+    ok: Bool
+    err: String
+    exact: Bool
+    bounds: List<PolBound>
+}
+
+struct PolInt {
+    ok: Bool
+    v: Int
+}
+
+fun pol_parse_int_lit(toks: List<Tok>, s: Int, e: Int) -> PolInt {
+    if e - s == 1 && toks[s].k == 2 {
+        return PolInt(ok: true, v: toks[s].v)
+    }
+    if e - s == 2 && toks[s].k == 38 && toks[s + 1].k == 2 {
+        return PolInt(ok: true, v: 0 - toks[s + 1].v)
+    }
+    return PolInt(ok: false, v: 0)
+}
+
+fun pol_merge_bound(bounds_in: List<PolBound>, name: String, add_lo: Bool, lo_v: Int, add_hi: Bool, hi_v: Int) -> List<PolBound> {
+    let bounds = bounds_in
+    let i = 0
+    while i < list_length(bounds) {
+        let b = bounds[i]
+        if b.v == name {
+            let n_hlo = b.has_lo || add_lo
+            let n_lo = if !b.has_lo { lo_v } else if !add_lo { b.lo } else if lo_v > b.lo { lo_v } else { b.lo }
+            let n_hhi = b.has_hi || add_hi
+            let n_hi = if !b.has_hi { hi_v } else if !add_hi { b.hi } else if hi_v < b.hi { hi_v } else { b.hi }
+            bounds = list_set(bounds, i, PolBound(v: name, has_lo: n_hlo, lo: n_lo, has_hi: n_hhi, hi: n_hi))
+            return bounds
+        }
+        i = i + 1
+    }
+    return list_append(bounds, PolBound(v: name, has_lo: add_lo, lo: lo_v, has_hi: add_hi, hi: hi_v))
+}
+
+fun pol_extract_conj_bounds(toks: List<Tok>, s: Int, e: Int, ln: Int) -> PolBoundRes {
+    let bounds = List<PolBound>()
+    let exact = true
+    let cur = s
+    let ps = s
+    let pd = 0
+    while cur <= e {
+        let at_sep = (cur == e) || (pd == 0 && (toks[cur].k == 26 || toks[cur].k == 47))
+        if cur < e {
+            let tk = toks[cur].k
+            if tk == 20 || tk == 24 { pd = pd + 1 }
+            else if tk == 21 || tk == 25 { pd = pd - 1 }
+        }
+        if at_sep {
+            let pe = cur
+            while ps < pe && toks[ps].k == 20 && toks[pe - 1].k == 21 {
+                let dchk = 0
+                let wraps = true
+                let ci = ps
+                while ci < pe - 1 {
+                    if toks[ci].k == 20 || toks[ci].k == 24 { dchk = dchk + 1 }
+                    else if toks[ci].k == 21 || toks[ci].k == 25 { dchk = dchk - 1 }
+                    if dchk == 0 { wraps = false }
+                    ci = ci + 1
+                }
+                if wraps {
+                    ps = ps + 1
+                    pe = pe - 1
+                } else {
+                    break
+                }
+            }
+            let matched = false
+            // Check `ident in lo..hi` / `ident in lo..=hi`
+            if pe - ps >= 5 && toks[ps].k == 1 && toks[ps + 1].k == 64 {
+                let rpos = -1
+                let rinc = false
+                let ri = ps + 2
+                while ri < pe && rpos < 0 {
+                    if toks[ri].k == 55 || toks[ri].k == 56 {
+                        rpos = ri
+                        rinc = toks[ri].k == 56
+                    }
+                    ri = ri + 1
+                }
+                if rpos > ps + 2 && rpos + 1 < pe {
+                    let lo_o = pol_parse_int_lit(toks, ps + 2, rpos)
+                    let hi_o = pol_parse_int_lit(toks, rpos + 1, pe)
+                    if lo_o.ok && hi_o.ok {
+                        let lv = lo_o.v
+                        let hv = hi_o.v
+                        let h_eff = if rinc { hv } else { if hv > -9223372036854775807 { hv - 1 } else { hv } }
+                        if !rinc && hv == -9223372036854775807 {
+                            bounds = pol_merge_bound(bounds, toks[ps].s, true, lv, true, h_eff - 1)
+                        } else {
+                            bounds = pol_merge_bound(bounds, toks[ps].s, true, lv, true, h_eff)
+                        }
+                        matched = true
+                    }
+                }
+            } else if pe - ps >= 3 && toks[ps].k == 1 {
+                let opk = toks[ps + 1].k
+                if opk == 31 || opk == 33 || opk == 34 || opk == 35 || opk == 36 {
+                    let vo = pol_parse_int_lit(toks, ps + 2, pe)
+                    if vo.ok {
+                        let cv = vo.v
+                        if opk == 31 {
+                            bounds = pol_merge_bound(bounds, toks[ps].s, true, cv, true, cv)
+                            matched = true
+                        } else if opk == 36 {
+                            bounds = pol_merge_bound(bounds, toks[ps].s, true, cv, false, 0)
+                            matched = true
+                        } else if opk == 35 && cv < 9223372036854775807 {
+                            bounds = pol_merge_bound(bounds, toks[ps].s, true, cv + 1, false, 0)
+                            matched = true
+                        } else if opk == 34 {
+                            bounds = pol_merge_bound(bounds, toks[ps].s, false, 0, true, cv)
+                            matched = true
+                        } else if opk == 33 && cv > -9223372036854775807 {
+                            bounds = pol_merge_bound(bounds, toks[ps].s, false, 0, true, cv - 1)
+                            matched = true
+                        }
+                    }
+                }
+            }
+            if !matched && pe > ps {
+                exact = false
+            }
+            ps = cur + 1
+        }
+        cur = cur + 1
+    }
+    let bi = 0
+    while bi < list_length(bounds) {
+        let bb = bounds[bi]
+        if bb.has_lo && bb.has_hi && bb.lo > bb.hi {
+            return PolBoundRes(ok: false, err: "QI4801: empty/contradictory range in policy table arm at line " + int_to_string(ln) + " for '" + bb.v + "' (策略表条件区间为空/自相矛盾: [" + int_to_string(bb.lo) + ".." + int_to_string(bb.hi) + "])", exact: false, bounds: bounds)
+        }
+        bi = bi + 1
+    }
+    return PolBoundRes(ok: true, err: "", exact: exact, bounds: bounds)
+}
+
+fun pol_arm_subsumes(all_b: List<PolBound>, es: Int, ec: Int, ls: Int, lc: Int) -> Bool {
+    if ec <= 0 { return false }
+    let i = 0
+    while i < ec {
+        let eb = all_b[es + i]
+        let found = false
+        let j = 0
+        while j < lc {
+            let lb = all_b[ls + j]
+            if lb.v == eb.v {
+                let lo_ok = !eb.has_lo || (lb.has_lo && lb.lo >= eb.lo)
+                let hi_ok = !eb.has_hi || (lb.has_hi && lb.hi <= eb.hi)
+                if lo_ok && hi_ok {
+                    found = true
+                }
+                break
+            }
+            j = j + 1
+        }
+        if !found { return false }
+        i = i + 1
+    }
+    return true
+}
+
 fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
     let n = list_length(toks)
     let out = List<Tok>()
@@ -1589,6 +1766,11 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
             out = list_append(out, mk_tok(22, "{", 0, toks[i].ln))
             let p = i + 1
             let has_default = false
+            let all_bounds = List<PolBound>()
+            let arm_bstart = List<Int>()
+            let arm_bcnt = List<Int>()
+            let arm_exact = List<Int>()
+            let arm_ln = List<Int>()
             while p < body_end {
                 if toks[p].k == 1 && toks[p].s == "when" {
                     // `when pred1, pred2 => expr`
@@ -1605,6 +1787,29 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                     if arrow >= body_end {
                         return LexOut(ok: false, err: "QI4802: expected '=>' in policy table when arm", toks: out)
                     }
+                    // Static interval & dead/shadowed-arm check (QI4801 / QI4802)
+                    let bres = pol_extract_conj_bounds(toks, p, arrow, wln)
+                    if !bres.ok {
+                        return LexOut(ok: false, err: bres.err, toks: out)
+                    }
+                    let cur_bs = list_length(all_bounds)
+                    let cur_bc = list_length(bres.bounds)
+                    let bki = 0
+                    while bki < cur_bc {
+                        all_bounds = list_append(all_bounds, bres.bounds[bki])
+                        bki = bki + 1
+                    }
+                    let ai = 0
+                    while ai < list_length(arm_bstart) {
+                        if arm_exact[ai] == 1 && pol_arm_subsumes(all_bounds, arm_bstart[ai], arm_bcnt[ai], cur_bs, cur_bc) {
+                            return LexOut(ok: false, err: "QI4802: dead/shadowed policy table arm at line " + int_to_string(wln) + " is covered by earlier arm at line " + int_to_string(arm_ln[ai]) + " (策略表死分支：第 " + int_to_string(wln) + " 行已被第 " + int_to_string(arm_ln[ai]) + " 行完全覆盖)", toks: out)
+                        }
+                        ai = ai + 1
+                    }
+                    arm_bstart = list_append(arm_bstart, cur_bs)
+                    arm_bcnt = list_append(arm_bcnt, cur_bc)
+                    arm_exact = list_append(arm_exact, if bres.exact { 1 } else { 0 })
+                    arm_ln = list_append(arm_ln, wln)
                     // Emit `if (pred0) && (pred1) ... { return expr }`
                     out = list_append(out, mk_tok(7, "if", 0, wln))
                     let ps = p

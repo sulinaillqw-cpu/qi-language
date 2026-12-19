@@ -1,6 +1,6 @@
 # 奇语言 Qi 3.2.1-native 修复与实测
 
-> **版本说明（历史快照）**：本文件保留 `3.2.1-native`（2026-12-17）原始实测记录（当时 `qic_v2.lybc` 为 `961,512 B`、`C3D7EBEBF897AA59...`）。截至当前 `3.2.3-native`（`11d8edd`），`qic_v2.lybc` 为 **`975,134 B`**（`C2 == C3` SHA-256 `88923939063C9A08ED1AE4824190A6BF22F3DF0A6A377675D224C9423E329EBC`），锁定工具链摘要见 [toolchain.lock.json](native_bootstrap/toolchain.lock.json)。
+> **版本说明（历史快照）**：本文件保留 `3.2.1-native`（2026-12-17）原始实测记录（当时 `qic_v2.lybc` 为 `961,512 B`、`C3D7EBEBF897AA59...`）。截至当前 `3.2.3-native`（含 Jin V50.1 收口、`令` 中文别名及策略表 `QI4801`/`QI4802` 静态校验），`qic_v2.lybc` 为 **`993,718 B`**（`C2 == C3` SHA-256 `7D4295ED4327216F66C356E2F85B109A16082D2BE04587E7D099F9B694C9DE1C`），锁定工具链摘要见 [toolchain.lock.json](native_bootstrap/toolchain.lock.json)。
 
 2026-12-17 · 基于本地 3.2.0-native（49eca91）· Windows x64 · AMD Ryzen 9 9955HX
 

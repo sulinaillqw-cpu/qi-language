@@ -250,6 +250,7 @@ fun keyword_kind(w: String) -> Int {
     if w == (string_from_char(20989) + string_from_char(25968)) { return 4 }
     if w == (string_from_char(32467) + string_from_char(26500) + string_from_char(20307)) { return 5 }
     if w == (string_from_char(21464) + string_from_char(37327)) { return 6 }
+    if w == string_from_char(20196) { return 6 }
     if w == (string_from_char(22914) + string_from_char(26524)) { return 7 }
     if w == (string_from_char(21542) + string_from_char(21017)) { return 8 }
     if w == (string_from_char(24490) + string_from_char(29615)) { return 9 }

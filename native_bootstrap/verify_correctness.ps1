@@ -201,6 +201,44 @@ try {
     $wobj | ConvertTo-Json -Depth 8 | Set-Content $widx -Encoding utf8NoBOM
     $null = Assert-QiCommand $true '"verified":true' @('hzdoc','verify',$doc,$widx)
     $null = Assert-QiCommand $true '"unit":"mm".*e' @('hzdoc','series',$doc,$widx,'probe','dist','mm')
+    # Wuma v60 fixes: Chinese keyword `令` alias for `let`, @布局(c) struct return ABI, and QI4801/QI4802 static interval/dead-arm audits
+    Set-Content $file '公开 函数 主函数() { 令 甲: 整数 = 20 令 乙 = 22 断言(甲 + 乙 == 42) 打印(甲 + 乙) }' -Encoding utf8NoBOM
+    $actual = Assert-QiCommand $true '^\s*42\s*$' @('run','--no-cache',$file)
+    $null = Assert-QiCommand $true 'BUILD_OK' @('build','--vm-compiler','--no-cache',$file,'-o',$bc)
+    $actual = Assert-QiCommand $true '^\s*42\s*$' @('run-artifact',$bc)
+    Set-Content $file @'
+@布局(c, 大小 = 32)
+公开 结构体 机制权重 {
+    基础: 整数
+    协同: 整数
+    记忆: 整数
+    探索: 整数
+}
+公开 策略表 裁决机制动态权重(分: 整数, 级: 整数) -> 机制权重 {
+    当 分 >= 90 且 级 >= 2 => 机制权重(基础: 2, 协同: 4, 记忆: 4, 探索: 0)
+    当 分 >= 90 => 机制权重(基础: 2, 协同: 2, 记忆: 3, 探索: 3)
+    默认 => 机制权重(基础: 4, 协同: 2, 记忆: 2, 探索: 2)
+}
+公开 函数 主函数() {
+    令 w = 裁决机制动态权重(95, 2)
+    断言(w.基础 + w.协同 + w.记忆 + w.探索 == 10)
+    打印(w.协同)
+}
+'@ -Encoding utf8NoBOM
+    $null = Assert-QiCommand $true '^\s*4\s*$' @('run','--no-cache',$file)
+    $null = Assert-QiCommand $true '.*' @('bindgen',$file,'--lang','jin-bridge','-o',$br)
+    $wBrTxt = [IO.File]::ReadAllText($br)
+    if ($wBrTxt -notmatch '32 bytes' -or $wBrTxt -notmatch '16B in -> 32B out') { throw "Unexpected struct-return bindgen output: $wBrTxt" }
+    $count++
+    foreach ($badPol in @(
+        '公开 策略表 f(分: 整数) -> 整数 { 当 分 >= 100 且 分 <= 50 => 1 默认 => 0 }',
+        '公开 策略表 f(分: 整数) -> 整数 { 当 分 在 80..20 => 1 默认 => 0 }',
+        '公开 策略表 f(分: 整数) -> 整数 { 当 分 >= 90 => 2 当 分 >= 90 => 1 默认 => 0 }',
+        '公开 策略表 f(分: 整数, 级: 整数) -> 整数 { 当 分 >= 50 且 分 <= 100 => 2 当 分 >= 60 且 分 <= 80, 级 == 1 => 1 默认 => 0 }'
+    )) {
+        Set-Content $file $badPol -Encoding utf8NoBOM
+        $null = Assert-QiCommand $false 'QI4801|QI4802' @('check','--no-cache','--json',$file)
+    }
     Write-Host "QI_CORRECTNESS_OK checks=$count"
 } finally {
     if ((Split-Path $dir -Leaf) -match '^qi-correctness-[a-f0-9-]{36}$') { Remove-Item -LiteralPath $dir -Recurse -Force }
