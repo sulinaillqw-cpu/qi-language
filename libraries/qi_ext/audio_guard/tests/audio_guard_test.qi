@@ -1,0 +1,64 @@
+模块 audio_guard_test
+
+导入 qi_ext.audio_guard 作为 ag
+
+公开 函数 主函数() {
+    // 1. 脏输入 / 未提供 / 未校准 / 低置信度一律诚实拒判 UNKNOWN
+    令 d_uncal = ag.replay_audio_guard(2, 9500, 100, 900, 0, 1, 2, 0)
+    断言(d_uncal.标签ID == 0)
+    断言(d_uncal.置信度万分比 == 0)
+    断言(d_uncal.拒判原因 == 9003)
+    断言((d_uncal.观测状态位 & 1) == 0)
+    断言((d_uncal.观测状态位 & 2) != 0)
+
+    令 d_missing = ag.replay_audio_guard(2, 9500, 100, 900, 1, 0, 2, 2)
+    断言(d_missing.标签ID == 0)
+    断言(d_missing.拒判原因 == 9002)
+    断言((d_missing.观测状态位 & 4) != 0)
+
+    // 2. V1 -> V2 版本桥：旧混合类(3)拒判 UNKNOWN，哭声(4)升为 11 且要求 >=8500 bps
+    令 d_v1_mix = ag.replay_audio_guard(3, 9500, 0, 500, 1, 0, 1, 0)
+    断言(d_v1_mix.标签ID == 0)
+    断言(d_v1_mix.拒判原因 == 9006)
+    断言((d_v1_mix.观测状态位 & 8) != 0)
+
+    令 d_v1_cry_low = ag.replay_audio_guard(4, 8000, 0, 500, 1, 0, 1, 0)
+    断言(d_v1_cry_low.标签ID == 0)
+    断言(d_v1_cry_low.拒判原因 == 9007)
+
+    令 d_v1_cry_ok = ag.replay_audio_guard(4, 9100, 0, 500, 1, 0, 1, 0)
+    断言(d_v1_cry_ok.标签ID == 11)
+    断言(d_v1_cry_ok.置信度万分比 == 9100)
+    断言(d_v1_cry_ok.观测状态位 == 9)
+
+    // 3. V2 独立拆分：言语噪声(10) vs 哭声(11)
+    令 d_sn = ag.replay_audio_guard(10, 7800, 120, 620, 1, 0, 2, 0)
+    断言(d_sn.标签ID == 10)
+    断言(d_sn.观测状态位 == 1)
+
+    令 d_cry = ag.replay_audio_guard(11, 8800, 200, 700, 1, 0, 2, 0)
+    断言(d_cry.标签ID == 11)
+    断言(d_cry.观测状态位 == 1)
+
+    // 4. 穷举枚举桥接与声调区分（未提供=0 != 轻声=5）
+    令 t0 = ag.声调标签编号(ag.解码声调标签(0))
+    令 t5 = ag.声调标签编号(ag.解码声调标签(5))
+    断言(t0 == 0)
+    断言(t5 == 5)
+    断言(t0 != t5)
+
+    令 tone_unprov = ag.声调与停顿裁决(0, 200, 1, 9200)
+    断言(tone_unprov.标签ID == 0)
+    断言(tone_unprov.拒判原因 == 9002)
+    断言((tone_unprov.观测状态位 & 4) != 0)
+
+    令 tone_neutral = ag.声调与停顿裁决(5, 300, 1, 9200)
+    断言(tone_neutral.标签ID == 5)
+    断言(tone_neutral.观测状态位 == 1)
+
+    令 mapped_mix = ag.映射音频事件V1到V2(ag.音频事件V1::旧合并噪声与哭声V1)
+    匹配 mapped_mix {
+        ag.音频事件V2::未知V2 => { 断言(真) }
+        _ => { 断言(假) }
+    }
+}

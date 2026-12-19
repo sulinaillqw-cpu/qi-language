@@ -2,7 +2,7 @@
 
 ## 从干净源码构建
 
-本分支使用 Windows x64、PowerShell 7、Jin 0.54.1-self-dev（v50.1）。运行时和 CLI 使用 Jin 标准库中的 VM 和机器码生成模块，Jin 工具链需独立取得。依赖摘要在 [toolchain.lock.json](toolchain.lock.json)。
+本分支使用 Windows x64、PowerShell 7、Jin 0.55.2-self-dev（v51.2）。运行时和 CLI 使用 Jin 标准库中的 VM 和机器码生成模块，Jin 工具链需独立取得。依赖摘要在 [toolchain.lock.json](toolchain.lock.json)。
 
 1. 将已授权的 Jin 安装目录放到同级 `lianyi编程语言`，或指定环境变量 `JIN_ROOT`。目录内应含 `bin/lyi.exe`、`bin/stdlib.jlib` 和锁文件列出的 35 个 `stdlib/*.lyi` 模块。打包还需 `LICENSE` 和 `NOTICE`。CI 可设置仓库变量 `JIN_TOOLCHAIN_URL`，指向包含上述相对路径的已授权 HTTPS ZIP。脚本在执行编译器前核对上述工具与模块的 SHA-256。若未显式设置路径，优先使用本地 `target/jin-版本号-编译器哈希前12位-标准库哈希前12位` 中锁定的副本，再查找同级目录。
 2. 在 Qi 根目录运行 `./native_bootstrap/build-native.ps1 -Verify`。构建不需要 Cargo、Python、旧输出目录或外部 Rust 仓库。构建阶段在独立临时目录完成。

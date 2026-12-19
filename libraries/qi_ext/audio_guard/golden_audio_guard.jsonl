@@ -1,0 +1,16 @@
+{"id":"ag01_abort_flag","function":"replay_audio_guard","args":[2,9000,0,500,1,1,2,1],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9001,"起始毫秒":0,"结束毫秒":0,"观测状态位":0}}
+{"id":"ag02_missing_flag","function":"replay_audio_guard","args":[2,9000,0,500,1,1,2,2],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9002,"起始毫秒":0,"结束毫秒":0,"观测状态位":4}}
+{"id":"ag03_neg_conf","function":"replay_audio_guard","args":[2,-1,10,500,1,1,2,0],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9002,"起始毫秒":10,"结束毫秒":500,"观测状态位":4}}
+{"id":"ag04_over_conf","function":"replay_audio_guard","args":[2,10001,10,500,1,1,2,0],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9001,"起始毫秒":10,"结束毫秒":500,"观测状态位":0}}
+{"id":"ag05_bad_start","function":"replay_audio_guard","args":[2,9000,-5,500,1,1,2,0],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9004,"起始毫秒":0,"结束毫秒":0,"观测状态位":0}}
+{"id":"ag06_bad_span","function":"replay_audio_guard","args":[2,9000,500,500,1,1,2,0],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9004,"起始毫秒":500,"结束毫秒":500,"观测状态位":0}}
+{"id":"ag07_uncalibrated","function":"replay_audio_guard","args":[2,9800,100,800,0,1,2,0],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9003,"起始毫秒":100,"结束毫秒":800,"观测状态位":2}}
+{"id":"ag08_v1_mixed_abstain","function":"replay_audio_guard","args":[3,9500,0,400,1,0,1,0],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9006,"起始毫秒":0,"结束毫秒":400,"观测状态位":8}}
+{"id":"ag09_v1_cry_low","function":"replay_audio_guard","args":[4,8499,0,400,1,0,1,0],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9007,"起始毫秒":0,"结束毫秒":400,"观测状态位":8}}
+{"id":"ag10_v1_cry_mapped","function":"replay_audio_guard","args":[4,8500,0,400,1,0,1,0],"expected":{"标签ID":11,"置信度万分比":8500,"拒判原因":9000,"起始毫秒":0,"结束毫秒":400,"观测状态位":9}}
+{"id":"ag11_v2_speech_noise","function":"replay_audio_guard","args":[10,7500,50,450,1,0,2,0],"expected":{"标签ID":10,"置信度万分比":7500,"拒判原因":9000,"起始毫秒":50,"结束毫秒":450,"观测状态位":1}}
+{"id":"ag12_v2_cry_low","function":"replay_audio_guard","args":[11,8000,50,450,1,0,2,0],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9007,"起始毫秒":50,"结束毫秒":450,"观测状态位":0}}
+{"id":"ag13_v2_cry_ok","function":"replay_audio_guard","args":[11,9200,50,450,1,0,2,0],"expected":{"标签ID":11,"置信度万分比":9200,"拒判原因":9000,"起始毫秒":50,"结束毫秒":450,"观测状态位":1}}
+{"id":"ag14_v2_speech_ok","function":"replay_audio_guard","args":[2,7100,100,900,1,1,2,0],"expected":{"标签ID":2,"置信度万分比":7100,"拒判原因":9000,"起始毫秒":100,"结束毫秒":900,"观测状态位":1}}
+{"id":"ag15_low_conf_abstain","function":"replay_audio_guard","args":[2,6999,100,900,1,1,2,0],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9005,"起始毫秒":100,"结束毫秒":900,"观测状态位":0}}
+{"id":"ag16_unknown_ver","function":"replay_audio_guard","args":[2,9500,100,900,1,1,9,0],"expected":{"标签ID":0,"置信度万分比":0,"拒判原因":9006,"起始毫秒":100,"结束毫秒":900,"观测状态位":0}}

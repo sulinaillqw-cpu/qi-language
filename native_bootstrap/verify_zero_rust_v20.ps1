@@ -73,8 +73,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/14] All 10/10 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard")) {
+Write-Host "=== [4/14] All 11/11 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard")) {
     Write-Host -NoNewline "  $pkg`: "
     $count = switch ($pkg) { 'hanzi5' {4} 'ui_workbench' {2} 'guardrails' {2} default {1} }
     Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
@@ -272,7 +272,37 @@ try {
     if (($tnTxt -notmatch "裁决规范化入口") -or ($tnTxt -notmatch "normalize_zh_tts") -or ($tnTxt -notmatch "bridge_init_slots")) {
         throw "v3.1 Dual-Track Chinese bindgen (zh_tn) contract mismatch!"
     }
-    Write-Host "  [CN_JIN_BRIDGE_V31_OK] speech_guard_bytes=$($sgTxt.Length) zh_tn_bytes=$($tnTxt.Length)"
+    # Audio Guard (Wusheng): 16/16 structured 48B POD replay + DLUT1 + qi.manifest/1 SHA-256 verification
+    Assert-QiReplay 'libraries\qi_ext\audio_guard\src\lib.qi' 'libraries\qi_ext\audio_guard\golden_audio_guard.jsonl' 16 1
+    $agQi = Join-Path $Root "libraries\qi_ext\audio_guard\src\lib.qi"
+    $agLybc = Join-Path $TmpV31 "audio_guard.lybc"
+    $agMan = Join-Path $TmpV31 "audio_guard.manifest.json"
+    & $QiNative build --no-cache $agQi -o $agLybc | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "audio_guard build failed" }
+    $agSha = (& $QiNative sha256 $agLybc).Trim()
+    & $QiNative bindgen $agQi --lang manifest-json --artifact $agLybc -o $agMan
+    if ($LASTEXITCODE -ne 0) { throw "audio_guard manifest-json failed" }
+    $agBr = Join-Path $TmpV31 "audio_guard_bridge.lyi"
+    & $QiNative bindgen $agQi --lang jin-bridge -o $agBr
+    if ($LASTEXITCODE -ne 0) { throw "audio_guard jin-bridge failed" }
+    $agBrTxt = [System.IO.File]::ReadAllText($agBr, [System.Text.UTF8Encoding]::new($false))
+    if (($agBrTxt -notmatch "bridge_init_slots") -or ($agBrTxt -notmatch "音频拒判裁决") -or ($agBrTxt -notmatch "映射音频事件V1到V2")) {
+        throw "audio_guard jin-bridge contract mismatch!"
+    }
+    $manObj = ([System.IO.File]::ReadAllText($agMan, [System.Text.UTF8Encoding]::new($false))) | ConvertFrom-Json
+    $decSt = $manObj.structs | Where-Object { $_.name -eq "音频裁决48" }
+    $ev2En = $manObj.enums | Where-Object { $_.name -eq "音频事件V2" }
+    $toneEn = $manObj.enums | Where-Object { $_.name -eq "声调标签" }
+    if ($manObj.schema -ne "qi.manifest/1" -or $manObj.artifact_sha256 -ne $agSha -or -not $decSt -or $decSt.bytes -ne 48 -or (($decSt.fields | ForEach-Object { $_.type } | Select-Object -Unique) -join ",") -ne "Int" -or (($decSt.fields | ForEach-Object { $_.offset }) -join ",") -ne "0,8,16,24,32,40" -or -not $ev2En -or ($ev2En.variants -notcontains "言语噪声V2") -or ($ev2En.variants -notcontains "哭声V2") -or -not $toneEn -or $toneEn.variants[0] -ne "未提供" -or $toneEn.variants[5] -ne "轻声" -or $manObj.functions.Count -lt 3) {
+        throw "audio_guard manifest-json contract mismatch: $($manObj | ConvertTo-Json -Compress)"
+    }
+    $poAg = (& $QiNative pcc-bench $agQi --fn "音频拒判裁决" --items 8192 2>&1 | Out-String)
+    $pSumAg = (($poAg -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
+    Write-Host ("  [音频拒判裁决] {0}" -f $pSumAg)
+    if ($LASTEXITCODE -ne 0 -or ($poAg -notmatch "DLUT1_PCC_OK") -or ($poAg -notmatch "tamper_3of3=PASS") -or ($poAg -notmatch "parity_3way=73/73")) {
+        throw "audio_guard DLUT1 + .jinpcc gate failed!"
+    }
+    Write-Host "  [CN_JIN_BRIDGE_V31_OK] speech_guard_bytes=$($sgTxt.Length) zh_tn_bytes=$($tnTxt.Length) audio_manifest_sha=$agSha"
 } finally {
     Remove-Item -Recurse -Force $TmpV31 -ErrorAction SilentlyContinue
 }

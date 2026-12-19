@@ -1,0 +1,5 @@
+[package]
+name = "qi_ext.audio_guard"
+version = "3.2.3"
+edition = "2026"
+description = "Deterministic Audio Understanding Guardrails: Honest UNKNOWN Abstention, Calibrated 48B POD Return, Versioned Event Bridge (SpeechNoise vs Cry), Tone Distinction (Unprovided vs Neutral), VAD Pause/Segment Policy"

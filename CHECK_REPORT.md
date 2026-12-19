@@ -1,6 +1,6 @@
 # 奇语言 Qi 3.2.1-native 修复与实测
 
-> **版本说明（历史快照）**：本文件保留 `3.2.1-native`（2026-12-17）原始实测记录（当时 `qic_v2.lybc` 为 `961,512 B`、`C3D7EBEBF897AA59...`）。截至当前 `3.2.3-native`（含 Jin V50.1 收口、`令` 中文别名及策略表 `QI4801`/`QI4802` 静态校验），`qic_v2.lybc` 为 **`993,718 B`**（`C2 == C3` SHA-256 `7D4295ED4327216F66C356E2F85B109A16082D2BE04587E7D099F9B694C9DE1C`），锁定工具链摘要见 [toolchain.lock.json](native_bootstrap/toolchain.lock.json)。
+> **版本说明（历史快照）**：本文件保留 `3.2.1-native`（2026-12-17）原始实测记录（当时 `qic_v2.lybc` 为 `961,512 B`、`C3D7EBEBF897AA59...`）。截至当前 `3.2.3-native`（锁定 Jin `0.55.2-self-dev / v51.2`，含 Jin V50.1 收口、`令` 中文别名、策略表 `QI4801`/`QI4802` 静态校验、`qi.manifest/1` 导出清单、枚举 `bindgen --lang jin-bridge` 修复与 `qi_ext.audio_guard`），`qic_v2.lybc` 为 **`1,007,614 B`**（`C2 == C3` SHA-256 `0873E1F6DD4D4F0B9D7689220AF37D91E541A159BB8216AF53CCA1AF04D645EF`），锁定工具链摘要见 [toolchain.lock.json](native_bootstrap/toolchain.lock.json)。
 
 2026-12-17 · 基于本地 3.2.0-native（49eca91）· Windows x64 · AMD Ryzen 9 9955HX
 

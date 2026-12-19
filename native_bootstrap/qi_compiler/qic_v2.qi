@@ -10431,12 +10431,14 @@ fun bindgen_mark_used_type(st: Comp, used_in: List<Int>, ty: Int, depth: Int) ->
         let sid = ty - 100
         if sid >= 0 && sid < list_length(used_in) && used_in[sid] == 0 {
             let used = list_set(used_in, sid, 1)
-            let fs = st.st_fstart[sid]
-            let fc = st.st_fcnt[sid]
-            let k = 0
-            while k < fc {
-                used = bindgen_mark_used_type(st, used, st.fld_types[fs + k], depth + 1)
-                k = k + 1
+            if st.ext.st_kind[sid] == 1 {
+                let fs = st.st_fstart[sid]
+                let fc = st.st_fcnt[sid]
+                let k = 0
+                while k < fc {
+                    used = bindgen_mark_used_type(st, used, st.fld_types[fs + k], depth + 1)
+                    k = k + 1
+                }
             }
             return used
         }
@@ -10470,8 +10472,137 @@ fun bindgen_jin_ident(s: String, fallback_pfx: String, idx: Int, to_lower: Bool)
     return fallback_pfx + int_to_string(idx)
 }
 
+fun bindgen_type_name(st: Comp, ty: Int) -> String {
+    if ty == 0 { return "Unit" }
+    if ty == 1 { return "String" }
+    if ty == 2 { return "Bool" }
+    if ty == 3 { return "Int" }
+    if ty == 4 { return "OptionInt" }
+    if ty == 5 { return "ResultInt" }
+    if ty == 8 { return "Float" }
+    if ty == 10 { return "BytesView" }
+    if ty >= 100 && ty < 200 {
+        let sid = ty - 100
+        if sid >= 0 && sid < list_length(st.st_names) {
+            return bindgen_short_name(st.st_names[sid])
+        }
+    }
+    if ty >= 200 && ty < 300 {
+        let li = ty - 200
+        if li >= 0 && li < list_length(st.list_elems) {
+            return "List<" + bindgen_type_name(st, st.list_elems[li]) + ">"
+        }
+        return "List"
+    }
+    return "Any"
+}
+
+fun bindgen_emit_manifest_json(st: Comp, art_sha: String) -> String {
+    let out = List<String>()
+    out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.2.3-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
+    out = list_append(out, escape_qi_str(art_sha))
+    out = list_append(out, ",\"structs\":[")
+    let sn = list_length(st.st_names)
+    let first_s = true
+    let si = 0
+    while si < sn {
+        let sname = st.st_names[si]
+        let is_synth_arr = string_length(sname) >= 8 && string_slice_chars(sname, 0, 8) == "_qi_arr_"
+        let is_imp_st = string_index_of(sname, "__", 0) >= 0
+        if st.ext.st_kind[si] == 1 && !is_synth_arr && !is_imp_st {
+            let sz = bindgen_pod_type_bytes(st, 100 + si, 0)
+            if sz > 0 {
+                if !first_s { out = list_append(out, ",") }
+                first_s = false
+                let short_nm = bindgen_short_name(sname)
+                out = list_append(out, "{\"name\":" + escape_qi_str(short_nm) + ",\"bytes\":" + int_to_string(sz) + ",\"align\":8,\"fields\":[")
+                let fs = st.st_fstart[si]
+                let fc = st.st_fcnt[si]
+                let foff = 0
+                let k = 0
+                while k < fc {
+                    if k > 0 { out = list_append(out, ",") }
+                    let fty = st.fld_types[fs + k]
+                    let fsz = bindgen_pod_type_bytes(st, fty, 0)
+                    out = list_append(out, "{\"name\":" + escape_qi_str(st.fld_names[fs + k]) + ",\"type\":" + escape_qi_str(bindgen_type_name(st, fty)) + ",\"offset\":" + int_to_string(foff) + ",\"bytes\":" + int_to_string(fsz) + "}")
+                    foff = foff + fsz
+                    k = k + 1
+                }
+                out = list_append(out, "]}")
+            }
+        }
+        si = si + 1
+    }
+    out = list_append(out, "],\"enums\":[")
+    let first_e = true
+    si = 0
+    while si < sn {
+        let ename = st.st_names[si]
+        let is_imp_en = string_index_of(ename, "__", 0) >= 0
+        if st.ext.st_kind[si] == 2 && !is_imp_en {
+            if !first_e { out = list_append(out, ",") }
+            first_e = false
+            let es = st.st_fstart[si]
+            let ec = st.st_fcnt[si]
+            out = list_append(out, "{\"name\":" + escape_qi_str(bindgen_short_name(ename)) + ",\"variant_count\":" + int_to_string(ec) + ",\"variants\":[")
+            let ek = 0
+            while ek < ec {
+                if ek > 0 { out = list_append(out, ",") }
+                out = list_append(out, escape_qi_str(st.ext.var_names[es + ek]))
+                ek = ek + 1
+            }
+            out = list_append(out, "]}")
+        }
+        si = si + 1
+    }
+    out = list_append(out, "],\"functions\":[")
+    let first_f = true
+    let slot_idx = 0
+    let fi = 0
+    let fn_n = list_length(st.fn_names)
+    while fi < fn_n {
+        let is_p = if fi < list_length(st.v2.fn_pub) { st.v2.fn_pub[fi] == 1 } else { false }
+        let fname = st.fn_names[fi]
+        if is_p && fname != "main" {
+            if !first_f { out = list_append(out, ",") }
+            first_f = false
+            let ps = st.fn_pstart[fi]
+            let pc = st.fn_pcnt[fi]
+            let rty = st.fn_ret[fi]
+            let in_bytes = 0
+            let all_pod_in = true
+            let pi = 0
+            while pi < pc {
+                let pb = bindgen_pod_type_bytes(st, st.par_types[ps + pi], 0)
+                if pb <= 0 { all_pod_in = false } else { in_bytes = in_bytes + pb }
+                pi = pi + 1
+            }
+            let out_bytes = if rty == 0 { 8 } else { bindgen_pod_type_bytes(st, rty, 0) }
+            let track = if all_pod_in && out_bytes > 0 { "pod" } else { "bin" }
+            out = list_append(out, "{\"name\":" + escape_qi_str(fname) + ",\"slot\":" + int_to_string(slot_idx) + ",\"track\":" + escape_qi_str(track) + ",\"in_bytes\":" + int_to_string(if all_pod_in { in_bytes } else { -1 }) + ",\"out_bytes\":" + int_to_string(if out_bytes > 0 { out_bytes } else { -1 }) + ",\"params\":[")
+            let poff = 0
+            pi = 0
+            while pi < pc {
+                if pi > 0 { out = list_append(out, ",") }
+                let pty = st.par_types[ps + pi]
+                let psz = bindgen_pod_type_bytes(st, pty, 0)
+                out = list_append(out, "{\"name\":" + escape_qi_str(st.par_names[ps + pi]) + ",\"type\":" + escape_qi_str(bindgen_type_name(st, pty)) + ",\"offset\":" + int_to_string(if psz > 0 { poff } else { -1 }) + ",\"bytes\":" + int_to_string(if psz > 0 { psz } else { -1 }) + "}")
+                if psz > 0 { poff = poff + psz }
+                pi = pi + 1
+            }
+            out = list_append(out, "],\"ret_type\":" + escape_qi_str(bindgen_type_name(st, rty)) + ",\"ret_bytes\":" + int_to_string(if out_bytes > 0 { out_bytes } else { -1 }) + "}")
+            slot_idx = slot_idx + 1
+        }
+        fi = fi + 1
+    }
+    out = list_append(out, "]}\n")
+    return join_str_chunks(out)
+}
+
 pub fun bindgen_jin_entry(raw_src: String) -> String {
     let prefix = "std/"
+    let emit_manifest = false
+    let art_sha = ""
     let src = raw_src
     if string_length(src) >= 12 && string_slice_chars(src, 0, 12) == "//@@BINDGEN:" {
         let nl = string_index_of(src, "\n", 0)
@@ -10482,6 +10613,9 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
         }
         if string_length(hdr_l) >= 7 && string_slice_chars(hdr_l, 0, 7) == "prefix=" {
             prefix = string_slice_chars(hdr_l, 7, string_length(hdr_l))
+        } else if string_length(hdr_l) >= 9 && string_slice_chars(hdr_l, 0, 9) == "manifest=" {
+            emit_manifest = true
+            art_sha = string_slice_chars(hdr_l, 9, string_length(hdr_l))
         }
         if nl >= 0 { src = string_slice_chars(src, nl + 1, string_length(src)) }
     }
@@ -10490,6 +10624,9 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     let st = init_comp_state(pp.toks, utf8_byte_len(src), 17, 0)
     st = prescan_decls(st)
     if !st.ok { return "ERR:bindgen:" + st.err }
+    if emit_manifest {
+        return bindgen_emit_manifest_json(st, art_sha)
+    }
 
     let sn = list_length(st.st_names)
     let used_st = make_zero_int_list(sn)

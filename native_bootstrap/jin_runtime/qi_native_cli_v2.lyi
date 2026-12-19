@@ -7501,6 +7501,7 @@ func main() -> Int
         var pfx_g: Bytes = "std/"
         var lang_g: Bytes = "jin-bridge"
         var out_g: Bytes = ""
+        var art_g: Bytes = ""
         var gi: Int = 1
         while gi < ac do
             var a: Bytes = get_arg(gi)
@@ -7508,16 +7509,21 @@ func main() -> Int
                 pfx_g = get_arg(gi + 1)
                 gi = gi + 2
             else
-                if str_eq(a, "--lang") and gi + 1 < ac then
-                    lang_g = get_arg(gi + 1)
+                if str_eq(a, "--artifact") and gi + 1 < ac then
+                    art_g = get_arg(gi + 1)
                     gi = gi + 2
                 else
-                    if (str_eq(a, "-o") or str_eq(a, "--out-dir")) and gi + 1 < ac then
-                        out_g = get_arg(gi + 1)
+                    if str_eq(a, "--lang") and gi + 1 < ac then
+                        lang_g = get_arg(gi + 1)
                         gi = gi + 2
                     else
-                        fpath_g = a
-                        gi = gi + 1
+                        if (str_eq(a, "-o") or str_eq(a, "--out-dir")) and gi + 1 < ac then
+                            out_g = get_arg(gi + 1)
+                            gi = gi + 2
+                        else
+                            fpath_g = a
+                            gi = gi + 1
+                        end
                     end
                 end
             end
@@ -7534,12 +7540,31 @@ func main() -> Int
         end
         var qic_g: Buffer = load_qic_v2_prog()
         var slb_g: Buffer = buffer_new(8)
-        var sbuf_g: Buffer = build_bundled_source(fpath_g, concat3("//@@BINDGEN:prefix=", pfx_g, "\n"), slb_g)
+        var hdr_g: Bytes = concat3("//@@BINDGEN:prefix=", pfx_g, "\n")
+        var art_sha_g: Bytes = ""
+        if byte_count(art_g) > 0 and fs.fs_exists(art_g) then
+            var alb_g: Buffer = buffer_new(8)
+            var ab_g: Buffer = read_file_buf(art_g, alb_g)
+            var alen_g: Int = load_int(alb_g, 0)
+            if alen_g > 0 then
+                var d32_g: Buffer = buffer_new(32)
+                sha.sha256_jit_buf_into(ab_g, 0, alen_g, d32_g, 0)
+                art_sha_g = qb.hex_encode_buf(d32_g, 0, 32)
+            end
+        end
+        if str_eq(lang_g, "manifest-json") or str_eq(lang_g, "manifest") then
+            hdr_g = concat3("//@@BINDGEN:manifest=", art_sha_g, "\n")
+        end
+        var sbuf_g: Buffer = build_bundled_source(fpath_g, hdr_g, slb_g)
         var rlb_g: Buffer = buffer_new(8)
         var rbuf_g: Buffer = invoke_qic_str_fn(qic_g, "bindgen_jin_entry", sbuf_g, load_int(slb_g, 0), rlb_g)
         var rlen_g: Int = load_int(rlb_g, 0)
         if rlen_g < 3 or to_int(buffer_get(rbuf_g, 0)) != 79 then
-            err_ln(buffer_bytes(rbuf_g, 0, rlen_g))
+            if rlen_g > 0 then
+                err_ln(buffer_bytes(rbuf_g, 0, rlen_g))
+            else
+                err_ln(concat2("ERR: bindgen failed rc=", int_bytes(rlen_g)))
+            end
             return 1
         end
         var body_g: Bytes = buffer_bytes(rbuf_g, 3, rlen_g - 3)
@@ -7549,6 +7574,14 @@ func main() -> Int
             var _w1: Int = fm.write_file_overwrite(concat2(out_g, "/bridge.lyi"), body_g)
             var _w2: Int = fm.write_file_overwrite(concat2(out_g, "/bridge.h"), ext.emit_bindgen_c_or_rust(raw_all, "c"))
             var _w3: Int = fm.write_file_overwrite(concat2(out_g, "/bridge.rs"), ext.emit_bindgen_c_or_rust(raw_all, "rust"))
+            var msb_g: Buffer = buffer_new(8)
+            var ms_in: Buffer = build_bundled_source(fpath_g, concat3("//@@BINDGEN:manifest=", art_sha_g, "\n"), msb_g)
+            var mrl_g: Buffer = buffer_new(8)
+            var mr_g: Buffer = invoke_qic_str_fn(qic_g, "bindgen_jin_entry", ms_in, load_int(msb_g, 0), mrl_g)
+            var mrlen_g: Int = load_int(mrl_g, 0)
+            if mrlen_g >= 3 and to_int(buffer_get(mr_g, 0)) == 79 then
+                var _w4: Int = fm.write_file_overwrite(concat2(out_g, "/manifest.json"), buffer_bytes(mr_g, 3, mrlen_g - 3))
+            end
             out_ln(concat2("BINDGEN_ALL_OK out=", out_g))
             return 0
         end
