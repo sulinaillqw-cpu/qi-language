@@ -1152,7 +1152,8 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
             var_names: ee.var_names, var_pstart: ee.var_pstart, var_pcnt: ee.var_pcnt, vpay_types: ee.vpay_types,
             const_names: ee.const_names, const_types: ee.const_types, const_ints: ee.const_ints, const_strs: ee.const_strs,
             pending_req_size: ee.pending_req_size,
-            fn_h_head: ee.fn_h_head, fn_h_next: ee.fn_h_next, st_h_head: ee.st_h_head, st_h_next: ee.st_h_next
+            fn_h_head: ee.fn_h_head, fn_h_next: ee.fn_h_next, st_h_head: ee.st_h_head, st_h_next: ee.st_h_next,
+            pk: ee.pk
         )
         st = Comp(
             ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks, pos: st.pos, tok_cnt: st.tok_cnt,
@@ -1180,7 +1181,8 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
         var_names: ee2.var_names, var_pstart: ee2.var_pstart, var_pcnt: ee2.var_pcnt, vpay_types: ee2.vpay_types,
         const_names: ee2.const_names, const_types: ee2.const_types, const_ints: ee2.const_ints, const_strs: ee2.const_strs,
         pending_req_size: ee2.pending_req_size,
-        fn_h_head: ee2.fn_h_head, fn_h_next: ee2.fn_h_next, st_h_head: ee2.st_h_head, st_h_next: ee2.st_h_next
+        fn_h_head: ee2.fn_h_head, fn_h_next: ee2.fn_h_next, st_h_head: ee2.st_h_head, st_h_next: ee2.st_h_next,
+        pk: ee2.pk
     )
     return Comp(
         ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks, pos: st.pos, tok_cnt: st.tok_cnt,
@@ -1253,7 +1255,8 @@ fun instantiate_gen_type(st_in: Comp, gidx: Int, t_names: List<String>, t_vals: 
         var_names: e0.var_names, var_pstart: e0.var_pstart, var_pcnt: e0.var_pcnt, vpay_types: e0.vpay_types,
         const_names: e0.const_names, const_types: e0.const_types, const_ints: e0.const_ints, const_strs: e0.const_strs,
         pending_req_size: e0.pending_req_size,
-        fn_h_head: e0.fn_h_head, fn_h_next: e0.fn_h_next, st_h_head: e0.st_h_head, st_h_next: e0.st_h_next
+        fn_h_head: e0.fn_h_head, fn_h_next: e0.fn_h_next, st_h_head: e0.st_h_head, st_h_next: e0.st_h_next,
+        pk: e0.pk
     )
     // Clone body tokens `{ ... }` substituting `t_names[k] -> type_to_tokens(t_vals[k])`!
     let new_toks = st.toks
@@ -1380,7 +1383,8 @@ fun instantiate_gen_type(st_in: Comp, gidx: Int, t_names: List<String>, t_vals: 
         var_names: vn_a, var_pstart: vp_a, var_pcnt: vc_a, vpay_types: vt_a,
         const_names: e1.const_names, const_types: e1.const_types, const_ints: e1.const_ints, const_strs: e1.const_strs,
         pending_req_size: e1.pending_req_size,
-        fn_h_head: e1.fn_h_head, fn_h_next: e1.fn_h_next, st_h_head: e1.st_h_head, st_h_next: e1.st_h_next
+        fn_h_head: e1.fn_h_head, fn_h_next: e1.fn_h_next, st_h_head: e1.st_h_head, st_h_next: e1.st_h_next,
+        pk: e1.pk
     )
     return Comp(
         ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
@@ -2099,6 +2103,82 @@ fun compile_primary(st_in: Comp) -> Comp {
                     st = emit(st, 52, sid, 0, "")
                     return set_last_ty(st, 100 + sid)
                 }
+                let pki_s = find_packed_pod(st, sid)
+                if pki_s >= 0 {
+                    let pk_fs = st.ext.pk.pk_fstart[pki_s]
+                    let pk_fc = st.ext.pk.pk_fcnt[pki_s]
+                    let pk_nw = st.ext.pk.pk_n_words[pki_s]
+                    let pk_slots = make_fill_int_list(pk_fc, -1)
+                    let pk_base = -1
+                    while st.ok && peek_k(st) != 21 && peek_k(st) != 99 {
+                        if peek_k(st) == 55 {
+                            st = set_pos(st, st.pos + 1)
+                            st = compile_expr(st)
+                            st = checked_value(st, 100 + sid, "结构体展开")
+                            pk_base = list_length(st.cur_loc_names)
+                            st = add_local(st, "", 100 + sid)
+                            st = emit(st, 14, pk_base, 0, "")
+                        } else {
+                            if peek_k(st) != 1 { return fail_comp(st, "expected struct field name") }
+                            let fname_p = st.toks[st.pos].s
+                            let pf_i = find_packed_field(st, pki_s, fname_p)
+                            if pf_i < 0 { return fail_comp(st, "unknown struct field " + fname_p) }
+                            st = set_pos(st, st.pos + 1)
+                            st = expect_k(st, 27, ":")
+                            if pk_slots[pf_i] >= 0 { return fail_comp(st, "duplicate field " + fname_p) }
+                            let pfty = st.ext.pk.pk_fty[pk_fs + pf_i]
+                            let prev_hp = st.v2.hint_ty
+                            st = set_hint_ty(st, pfty)
+                            st = compile_expr(st)
+                            st = set_hint_ty(st, prev_hp)
+                            st = checked_value(st, pfty, fname_p)
+                            let tslot_p = list_length(st.cur_loc_names)
+                            st = add_local(st, "", pfty)
+                            st = emit(st, 14, tslot_p, 0, "")
+                            pk_slots = list_set(pk_slots, pf_i, tslot_p)
+                        }
+                        if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
+                    }
+                    st = expect_k(st, 21, ")")
+                    let wi_c = 0
+                    while st.ok && wi_c < pk_nw {
+                        st = emit(st, 20, 0, 0, "")
+                        let f_i = 0
+                        while st.ok && f_i < pk_fc {
+                            let bo_c = st.ext.pk.pk_fbyte_off[pk_fs + f_i]
+                            if bo_c / 8 == wi_c {
+                                let fw_c = st.ext.pk.pk_fwidth[pk_fs + f_i]
+                                let bit_c = (bo_c % 8) * 8
+                                let sslot_p = pk_slots[f_i]
+                                if sslot_p >= 0 {
+                                    st = emit(st, 15, sslot_p, 0, "")
+                                } else if pk_base >= 0 {
+                                    st = emit(st, 15, pk_base, 0, "")
+                                    st = emit(st, 54, sid, wi_c, "")
+                                    if bit_c > 0 {
+                                        st = emit(st, 20, bit_c, 0, "")
+                                        st = emit(st, 87, 0, 0, "")
+                                    }
+                                } else {
+                                    return fail_comp(st, "missing struct field in " + name)
+                                }
+                                if fw_c < 8 {
+                                    st = emit(st, 20, pk_mask_for_width(fw_c), 0, "")
+                                    st = emit(st, 83, 0, 0, "")
+                                }
+                                if bit_c > 0 {
+                                    st = emit(st, 20, bit_c, 0, "")
+                                    st = emit(st, 86, 0, 0, "")
+                                }
+                                st = emit(st, 84, 0, 0, "")
+                            }
+                            f_i = f_i + 1
+                        }
+                        wi_c = wi_c + 1
+                    }
+                    st = emit(st, 52, sid, 0, "")
+                    return set_last_ty(st, 100 + sid)
+                }
                 let fcnt = st.st_fcnt[sid]
                 let fstart = st.st_fstart[sid]
                 // Fast path: fields supplied in exact declaration order with no `..base`!
@@ -2804,10 +2884,40 @@ fun compile_postfix(st_in: Comp) -> Comp {
                     return fail_comp(st, "field access on non-struct")
                 }
                 let sid = base_ty - 100
-                let fidx = find_field(st, sid, mname)
-                if fidx < 0 { return fail_comp(st, "unknown field " + mname) }
-                let fty = st.fld_types[st.st_fstart[sid] + fidx]
-                st = emit_ty(st, 54, sid, fidx, "", fty)
+                let pki_g = find_packed_pod(st, sid)
+                if pki_g >= 0 {
+                    let pf_g = find_packed_field(st, pki_g, mname)
+                    if pf_g < 0 { return fail_comp(st, "unknown field " + mname) }
+                    let pfs_g = st.ext.pk.pk_fstart[pki_g]
+                    let bo_g = st.ext.pk.pk_fbyte_off[pfs_g + pf_g]
+                    let fw_g = st.ext.pk.pk_fwidth[pfs_g + pf_g]
+                    let sig_g = st.ext.pk.pk_fsigned[pfs_g + pf_g]
+                    let fty_g = st.ext.pk.pk_fty[pfs_g + pf_g]
+                    let wi_g = bo_g / 8
+                    let bit_g = (bo_g % 8) * 8
+                    st = emit(st, 54, sid, wi_g, "")
+                    if fw_g < 8 {
+                        if bit_g > 0 {
+                            st = emit(st, 20, bit_g, 0, "")
+                            st = emit(st, 87, 0, 0, "")
+                        }
+                        st = emit(st, 20, pk_mask_for_width(fw_g), 0, "")
+                        st = emit(st, 83, 0, 0, "")
+                        if sig_g == 1 {
+                            let sb_g = pk_sign_bit_for_width(fw_g)
+                            st = emit(st, 20, sb_g, 0, "")
+                            st = emit(st, 85, 0, 0, "")
+                            st = emit(st, 20, sb_g, 0, "")
+                            st = emit(st, 25, 0, 0, "")
+                        }
+                    }
+                    st = set_last_ty(st, fty_g)
+                } else {
+                    let fidx = find_field(st, sid, mname)
+                    if fidx < 0 { return fail_comp(st, "unknown field " + mname) }
+                    let fty = st.fld_types[st.st_fstart[sid] + fidx]
+                    st = emit_ty(st, 54, sid, fidx, "", fty)
+                }
             }
         } else {
             // `[index]` on List<T> OR fixed-array struct `__Arr_T_N`!

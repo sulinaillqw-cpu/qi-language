@@ -1,6 +1,6 @@
 # 奇语言 Qi 3.2.1-native 修复与实测
 
-> **版本说明（历史快照）**：本文件保留 `3.2.1-native`（2026-12-17）原始实测记录（当时 `qic_v2.lybc` 为 `961,512 B`、`C3D7EBEBF897AA59...`）。截至当前 `3.2.3-native`（锁定 Jin `0.55.2-self-dev / v51.2`，含 Jin V50.1 收口、`令` 中文别名、`QI4801`/`QI4802`/`QI4803`（含 `前四项和`/`field_sum_N`）、`policy-report` 重叠/死分支报告、`WBT1` 帧编解码、`export-jqf1` 定长导出、生产冻结 `JQC1 v1` Castagnoli CRC-32C 流式编解码、`qi.manifest/1`、`qi_ext.audio_guard`、`qi_ext.corpus_schema` 与 `qi_ext.corpus_contract`），`qic_v2.lybc` 为 **`1,065,112 B`**（`C2 == C3` SHA-256 `476A8587044FC3AB87F5CD7A98129CF86B9D0CE5B2A112F713518B5301BD8239`），锁定工具链摘要见 [toolchain.lock.json](native_bootstrap/toolchain.lock.json)。
+> **版本说明（历史快照）**：本文件保留 `3.2.1-native`（2026-12-17）原始实测记录（当时 `qic_v2.lybc` 为 `961,512 B`、`C3D7EBEBF897AA59...`）。截至当前 **Qi v3.3 Phase 1**（`3.2.3-native` 引擎 + 锁定 Jin `0.55.2-self-dev / v51.2`，含点号路径 `policy-report`、`qi.manifest/1` `policy_version`、`qi_runtime_load_qicart_v3_policy` 吊销 C ABI、`qi_lybc_aot_to_jin` opcode 诊断、原生 `i8`/`u8`/`i16`/`u16`/`i32`/`u32` `@布局(c)` 定宽字段自动位域降级、`17/17` 门禁与 `corpus_contract` 主契约归拢），`qic_v2.lybc` 为 **`1,099,741 B`**（`C2 == C3` SHA-256 `987C2308A67F0A043F3C78539E8D29D42922109F138F4DC23F5BF1BA3BCA3220`），锁定工具链摘要见 [toolchain.lock.json](native_bootstrap/toolchain.lock.json)。
 
 2026-12-17 · 基于本地 3.2.0-native（49eca91）· Windows x64 · AMD Ryzen 9 9955HX
 

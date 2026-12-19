@@ -241,6 +241,25 @@ fun pol_merge_bound(bounds_in: List<PolBound>, name: String, add_lo: Bool, lo_v:
     return list_append(bounds, PolBound(v: name, has_lo: add_lo, lo: lo_v, has_hi: add_hi, hi: hi_v))
 }
 
+struct PolPath {
+    ok: Bool
+    name: String
+    next_pos: Int
+}
+
+fun pol_parse_lhs_path(toks: List<Tok>, ps: Int, pe: Int) -> PolPath {
+    if ps >= pe || toks[ps].k != 1 {
+        return PolPath(ok: false, name: "", next_pos: ps)
+    }
+    let name = toks[ps].s
+    let p = ps + 1
+    while p + 1 < pe && toks[p].k == 28 && toks[p + 1].k == 1 {
+        name = name + "." + toks[p + 1].s
+        p = p + 2
+    }
+    return PolPath(ok: true, name: name, next_pos: p)
+}
+
 fun pol_extract_conj_bounds(toks: List<Tok>, s: Int, e: Int, ln: Int) -> PolBoundRes {
     let bounds = List<PolBound>()
     let exact = true
@@ -274,11 +293,12 @@ fun pol_extract_conj_bounds(toks: List<Tok>, s: Int, e: Int, ln: Int) -> PolBoun
                 }
             }
             let matched = false
-            // Check `ident in lo..hi` / `ident in lo..=hi`
-            if pe - ps >= 5 && toks[ps].k == 1 && toks[ps + 1].k == 64 {
+            let lp = pol_parse_lhs_path(toks, ps, pe)
+            // Check `ident(.field)* in lo..hi` / `ident(.field)* in lo..=hi`
+            if lp.ok && pe - lp.next_pos >= 4 && toks[lp.next_pos].k == 64 {
                 let rpos = -1
                 let rinc = false
-                let ri = ps + 2
+                let ri = lp.next_pos + 1
                 while ri < pe && rpos < 0 {
                     if toks[ri].k == 55 || toks[ri].k == 56 {
                         rpos = ri
@@ -286,41 +306,41 @@ fun pol_extract_conj_bounds(toks: List<Tok>, s: Int, e: Int, ln: Int) -> PolBoun
                     }
                     ri = ri + 1
                 }
-                if rpos > ps + 2 && rpos + 1 < pe {
-                    let lo_o = pol_parse_int_lit(toks, ps + 2, rpos)
+                if rpos > lp.next_pos + 1 && rpos + 1 < pe {
+                    let lo_o = pol_parse_int_lit(toks, lp.next_pos + 1, rpos)
                     let hi_o = pol_parse_int_lit(toks, rpos + 1, pe)
                     if lo_o.ok && hi_o.ok {
                         let lv = lo_o.v
                         let hv = hi_o.v
                         let h_eff = if rinc { hv } else { if hv > -9223372036854775807 { hv - 1 } else { hv } }
                         if !rinc && hv == -9223372036854775807 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, true, lv, true, h_eff - 1)
+                            bounds = pol_merge_bound(bounds, lp.name, true, lv, true, h_eff - 1)
                         } else {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, true, lv, true, h_eff)
+                            bounds = pol_merge_bound(bounds, lp.name, true, lv, true, h_eff)
                         }
                         matched = true
                     }
                 }
-            } else if pe - ps >= 3 && toks[ps].k == 1 {
-                let opk = toks[ps + 1].k
+            } else if lp.ok && pe - lp.next_pos >= 2 {
+                let opk = toks[lp.next_pos].k
                 if opk == 31 || opk == 33 || opk == 34 || opk == 35 || opk == 36 {
-                    let vo = pol_parse_int_lit(toks, ps + 2, pe)
+                    let vo = pol_parse_int_lit(toks, lp.next_pos + 1, pe)
                     if vo.ok {
                         let cv = vo.v
                         if opk == 31 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, true, cv, true, cv)
+                            bounds = pol_merge_bound(bounds, lp.name, true, cv, true, cv)
                             matched = true
                         } else if opk == 36 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, true, cv, false, 0)
+                            bounds = pol_merge_bound(bounds, lp.name, true, cv, false, 0)
                             matched = true
                         } else if opk == 35 && cv < 9223372036854775807 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, true, cv + 1, false, 0)
+                            bounds = pol_merge_bound(bounds, lp.name, true, cv + 1, false, 0)
                             matched = true
                         } else if opk == 34 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, false, 0, true, cv)
+                            bounds = pol_merge_bound(bounds, lp.name, false, 0, true, cv)
                             matched = true
                         } else if opk == 33 && cv > -9223372036854775807 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, false, 0, true, cv - 1)
+                            bounds = pol_merge_bound(bounds, lp.name, false, 0, true, cv - 1)
                             matched = true
                         }
                     }

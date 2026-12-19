@@ -8012,6 +8012,7 @@ func main() -> Int
         var lang_g: Bytes = "jin-bridge"
         var out_g: Bytes = ""
         var art_g: Bytes = ""
+        var pver_g: Bytes = ""
         var gi: Int = 1
         while gi < ac do
             var a: Bytes = get_arg(gi)
@@ -8019,7 +8020,11 @@ func main() -> Int
                 pfx_g = get_arg(gi + 1)
                 gi = gi + 2
             else
-                if str_eq(a, "--artifact") and gi + 1 < ac then
+                if str_eq(a, "--policy-version") and gi + 1 < ac then
+                    pver_g = get_arg(gi + 1)
+                    gi = gi + 2
+                else
+                    if str_eq(a, "--artifact") and gi + 1 < ac then
                     art_g = get_arg(gi + 1)
                     gi = gi + 2
                 else
@@ -8037,6 +8042,7 @@ func main() -> Int
                     end
                 end
             end
+        end
         end
         if str_eq(lang_g, "c") or str_eq(lang_g, "rust") or str_eq(lang_g, "rust-bridge") then
             var raw_g: Bytes = read_file_bytes(fpath_g)
@@ -8063,7 +8069,11 @@ func main() -> Int
             end
         end
         if str_eq(lang_g, "manifest-json") or str_eq(lang_g, "manifest") then
-            hdr_g = concat3("//@@BINDGEN:manifest=", art_sha_g, "\n")
+            if byte_count(pver_g) > 0 then
+                hdr_g = concat3("//@@BINDGEN:manifest=", concat3(art_sha_g, "|", pver_g), "\n")
+            else
+                hdr_g = concat3("//@@BINDGEN:manifest=", art_sha_g, "\n")
+            end
         end
         var sbuf_g: Buffer = build_bundled_source(fpath_g, hdr_g, slb_g)
         var rlb_g: Buffer = buffer_new(8)
@@ -8085,7 +8095,11 @@ func main() -> Int
             var _w2: Int = fm.write_file_overwrite(concat2(out_g, "/bridge.h"), ext.emit_bindgen_c_or_rust(raw_all, "c"))
             var _w3: Int = fm.write_file_overwrite(concat2(out_g, "/bridge.rs"), ext.emit_bindgen_c_or_rust(raw_all, "rust"))
             var msb_g: Buffer = buffer_new(8)
-            var ms_in: Buffer = build_bundled_source(fpath_g, concat3("//@@BINDGEN:manifest=", art_sha_g, "\n"), msb_g)
+            var ms_hdr_g: Bytes = concat3("//@@BINDGEN:manifest=", art_sha_g, "\n")
+            if byte_count(pver_g) > 0 then
+                ms_hdr_g = concat3("//@@BINDGEN:manifest=", concat3(art_sha_g, "|", pver_g), "\n")
+            end
+            var ms_in: Buffer = build_bundled_source(fpath_g, ms_hdr_g, msb_g)
             var mrl_g: Buffer = buffer_new(8)
             var mr_g: Buffer = invoke_qic_str_fn(qic_g, "bindgen_jin_entry", ms_in, load_int(msb_g, 0), mrl_g)
             var mrlen_g: Int = load_int(mrl_g, 0)

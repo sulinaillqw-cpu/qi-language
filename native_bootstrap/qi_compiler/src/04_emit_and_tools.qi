@@ -682,7 +682,8 @@ fun init_comp_state(toks: List<Tok>, src_utf8_len: Int, ver: Int, dce: Int) -> C
             const_strs: List<String>(),
             pending_req_size: -1,
             fn_h_head: List<Int>(), fn_h_next: List<Int>(),
-            st_h_head: List<Int>(), st_h_next: List<Int>()
+            st_h_head: List<Int>(), st_h_next: List<Int>(),
+            pk: pk_empty()
         ),
         v2: V2Tables(
             ro_kinds: List<Int>(), ro_hex: List<String>(), ro_byte_lens: List<Int>(),
@@ -826,10 +827,13 @@ fun bindgen_type_name(st: Comp, ty: Int) -> String {
     return "Any"
 }
 
-fun bindgen_emit_manifest_json(st: Comp, art_sha: String) -> String {
+fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String) -> String {
     let out = List<String>()
     out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.2.3-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
     out = list_append(out, escape_qi_str(art_sha))
+    out = list_append(out, ",\"policy_version\":")
+    out = list_append(out, if string_length(policy_ver) > 0 { escape_qi_str(policy_ver) } else { "\"\"" })
+    out = list_append(out, ",\"missing_value_policy\":\"explicit_unknown_abstain\"")
     out = list_append(out, ",\"structs\":[")
     let sn = list_length(st.st_names)
     let first_s = true
@@ -844,20 +848,38 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String) -> String {
                 if !first_s { out = list_append(out, ",") }
                 first_s = false
                 let short_nm = bindgen_short_name(sname)
-                out = list_append(out, "{\"name\":" + escape_qi_str(short_nm) + ",\"bytes\":" + int_to_string(sz) + ",\"align\":8,\"fields\":[")
-                let fs = st.st_fstart[si]
-                let fc = st.st_fcnt[si]
-                let foff = 0
-                let k = 0
-                while k < fc {
-                    if k > 0 { out = list_append(out, ",") }
-                    let fty = st.fld_types[fs + k]
-                    let fsz = bindgen_pod_type_bytes(st, fty, 0)
-                    out = list_append(out, "{\"name\":" + escape_qi_str(st.fld_names[fs + k]) + ",\"type\":" + escape_qi_str(bindgen_type_name(st, fty)) + ",\"offset\":" + int_to_string(foff) + ",\"bytes\":" + int_to_string(fsz) + "}")
-                    foff = foff + fsz
-                    k = k + 1
+                let pki_m = find_packed_pod(st, si)
+                if pki_m >= 0 {
+                    let psz_m = st.ext.pk.pk_orig_bytes[pki_m]
+                    out = list_append(out, "{\"name\":" + escape_qi_str(short_nm) + ",\"bytes\":" + int_to_string(psz_m) + ",\"align\":8,\"fields\":[")
+                    let pfs_m = st.ext.pk.pk_fstart[pki_m]
+                    let pfc_m = st.ext.pk.pk_fcnt[pki_m]
+                    let km = 0
+                    while km < pfc_m {
+                        if km > 0 { out = list_append(out, ",") }
+                        let fw_m = st.ext.pk.pk_fwidth[pfs_m + km]
+                        let sg_m = st.ext.pk.pk_fsigned[pfs_m + km]
+                        let ft_m = st.ext.pk.pk_fty[pfs_m + km]
+                        out = list_append(out, "{\"name\":" + escape_qi_str(st.ext.pk.pk_fnames[pfs_m + km]) + ",\"type\":" + escape_qi_str(pk_type_name(fw_m, sg_m, ft_m)) + ",\"offset\":" + int_to_string(st.ext.pk.pk_fbyte_off[pfs_m + km]) + ",\"bytes\":" + int_to_string(fw_m) + "}")
+                        km = km + 1
+                    }
+                    out = list_append(out, "]}")
+                } else {
+                    out = list_append(out, "{\"name\":" + escape_qi_str(short_nm) + ",\"bytes\":" + int_to_string(sz) + ",\"align\":8,\"fields\":[")
+                    let fs = st.st_fstart[si]
+                    let fc = st.st_fcnt[si]
+                    let foff = 0
+                    let k = 0
+                    while k < fc {
+                        if k > 0 { out = list_append(out, ",") }
+                        let fty = st.fld_types[fs + k]
+                        let fsz = bindgen_pod_type_bytes(st, fty, 0)
+                        out = list_append(out, "{\"name\":" + escape_qi_str(st.fld_names[fs + k]) + ",\"type\":" + escape_qi_str(bindgen_type_name(st, fty)) + ",\"offset\":" + int_to_string(foff) + ",\"bytes\":" + int_to_string(fsz) + "}")
+                        foff = foff + fsz
+                        k = k + 1
+                    }
+                    out = list_append(out, "]}")
                 }
-                out = list_append(out, "]}")
             }
         }
         si = si + 1
@@ -932,6 +954,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     let prefix = "std/"
     let emit_manifest = false
     let art_sha = ""
+    let policy_ver = ""
     let src = raw_src
     if string_length(src) >= 12 && string_slice_chars(src, 0, 12) == "//@@BINDGEN:" {
         let nl = string_index_of(src, "\n", 0)
@@ -944,7 +967,14 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
             prefix = string_slice_chars(hdr_l, 7, string_length(hdr_l))
         } else if string_length(hdr_l) >= 9 && string_slice_chars(hdr_l, 0, 9) == "manifest=" {
             emit_manifest = true
-            art_sha = string_slice_chars(hdr_l, 9, string_length(hdr_l))
+            let mval = string_slice_chars(hdr_l, 9, string_length(hdr_l))
+            let bar = string_index_of(mval, "|", 0)
+            if bar >= 0 {
+                art_sha = string_slice_chars(mval, 0, bar)
+                policy_ver = string_slice_chars(mval, bar + 1, string_length(mval))
+            } else {
+                art_sha = mval
+            }
         } else if hdr_l == "report-json" || hdr_l == "report-text" {
             let body_r = if nl >= 0 { string_slice_chars(src, nl + 1, string_length(src)) } else { "" }
             let lx_r = lex_source(body_r)
@@ -959,7 +989,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     st = prescan_decls(st)
     if !st.ok { return "ERR:bindgen:" + st.err }
     if emit_manifest {
-        return bindgen_emit_manifest_json(st, art_sha)
+        return bindgen_emit_manifest_json(st, art_sha, policy_ver)
     }
 
     let sn = list_length(st.st_names)
@@ -1110,29 +1140,60 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
                 emitted_lows = list_append(emitted_lows, low)
                 out = list_append(out, "# @layout(c) struct `" + short_nm + "` -> Jin prefix `" + low + "` (" + int_to_string(sz) + " bytes, align 8)\n")
                 out = list_append(out, "export func " + low + "_bytes() -> Int\n    return " + int_to_string(sz) + "\nend\n")
-                let fs = st.st_fstart[si]
-                let fc = st.st_fcnt[si]
-                let foff = 0
-                let k = 0
-                while k < fc {
-                    let fty = st.fld_types[fs + k]
-                    let fsz = bindgen_pod_type_bytes(st, fty, 0)
-                    let fnm = st.fld_names[fs + k]
-                    let f_id = bindgen_jin_ident(fnm, "f", k, false)
-                    let off_s = int_to_string(foff)
-                    if f_id != fnm {
-                        out = list_append(out, "# field[" + int_to_string(k) + "] `" + fnm + "` @ offset " + off_s + "\n")
+                let pki_b = find_packed_pod(st, si)
+                if pki_b >= 0 {
+                    let pfs_b = st.ext.pk.pk_fstart[pki_b]
+                    let pfc_b = st.ext.pk.pk_fcnt[pki_b]
+                    let kb = 0
+                    while kb < pfc_b {
+                        let fnm_b = st.ext.pk.pk_fnames[pfs_b + kb]
+                        let bo_b = st.ext.pk.pk_fbyte_off[pfs_b + kb]
+                        let fw_b = st.ext.pk.pk_fwidth[pfs_b + kb]
+                        let sg_b = st.ext.pk.pk_fsigned[pfs_b + kb]
+                        let f_id_b = bindgen_jin_ident(fnm_b, "f", kb, false)
+                        let woff_s = int_to_string((bo_b / 8) * 8)
+                        let bit_b = (bo_b % 8) * 8
+                        let off_bs = int_to_string(bo_b)
+                        out = list_append(out, "export func " + low + "_off_" + f_id_b + "() -> Int\n    return " + off_bs + "\nend\n")
+                        if fw_b == 8 {
+                            out = list_append(out, "export func " + low + "_get_" + f_id_b + "(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + woff_s + ")\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id_b + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + woff_s + ", v)\nend\n")
+                        } else {
+                            let msk_s = int_to_string(pk_mask_for_width(fw_b))
+                            let sh_expr = if bit_b > 0 { "bit_and(bit_shr(load_int(buf, base + " + woff_s + "), " + int_to_string(bit_b) + "), " + msk_s + ")" } else { "bit_and(load_int(buf, base + " + woff_s + "), " + msk_s + ")" }
+                            let get_expr = if sg_b == 1 { "(bit_xor(" + sh_expr + ", " + int_to_string(pk_sign_bit_for_width(fw_b)) + ") - " + int_to_string(pk_sign_bit_for_width(fw_b)) + ")" } else { sh_expr }
+                            let ins_expr = if bit_b > 0 { "bit_shl(bit_and(v, " + msk_s + "), " + int_to_string(bit_b) + ")" } else { "bit_and(v, " + msk_s + ")" }
+                            let clr_expr = if bit_b > 0 { "bit_xor(-1, bit_shl(" + msk_s + ", " + int_to_string(bit_b) + "))" } else { "bit_xor(-1, " + msk_s + ")" }
+                            out = list_append(out, "export func " + low + "_get_" + f_id_b + "(buf: Buffer, base: Int) -> Int\n    return " + get_expr + "\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id_b + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + woff_s + ", bit_or(bit_and(load_int(buf, base + " + woff_s + "), " + clr_expr + "), " + ins_expr + "))\nend\n")
+                        }
+                        kb = kb + 1
                     }
-                    out = list_append(out, "export func " + low + "_off_" + f_id + "() -> Int\n    return " + off_s + "\nend\n")
-                    if fty == 2 || fty == 3 {
-                        out = list_append(out, "export func " + low + "_get_" + f_id + "(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_s + ")\nend\n")
-                        out = list_append(out, "export func " + low + "_set_" + f_id + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_s + ", v)\nend\n")
-                    } else if fty == 8 {
-                        out = list_append(out, "export func " + low + "_get_" + f_id + "_bits(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_s + ")\nend\n")
-                        out = list_append(out, "export func " + low + "_set_" + f_id + "_bits(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_s + ", v)\nend\n")
+                } else {
+                    let fs = st.st_fstart[si]
+                    let fc = st.st_fcnt[si]
+                    let foff = 0
+                    let k = 0
+                    while k < fc {
+                        let fty = st.fld_types[fs + k]
+                        let fsz = bindgen_pod_type_bytes(st, fty, 0)
+                        let fnm = st.fld_names[fs + k]
+                        let f_id = bindgen_jin_ident(fnm, "f", k, false)
+                        let off_s = int_to_string(foff)
+                        if f_id != fnm {
+                            out = list_append(out, "# field[" + int_to_string(k) + "] `" + fnm + "` @ offset " + off_s + "\n")
+                        }
+                        out = list_append(out, "export func " + low + "_off_" + f_id + "() -> Int\n    return " + off_s + "\nend\n")
+                        if fty == 2 || fty == 3 {
+                            out = list_append(out, "export func " + low + "_get_" + f_id + "(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_s + ")\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_s + ", v)\nend\n")
+                        } else if fty == 8 {
+                            out = list_append(out, "export func " + low + "_get_" + f_id + "_bits(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_s + ")\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id + "_bits(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_s + ", v)\nend\n")
+                        }
+                        foff = foff + fsz
+                        k = k + 1
                     }
-                    foff = foff + fsz
-                    k = k + 1
                 }
                 let sz_s = int_to_string(sz)
                 out = list_append(out, "export func wbt1_frame_bytes_" + low + "() -> Int\n    return " + int_to_string(16 + sz) + "\nend\n")

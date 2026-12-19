@@ -1049,7 +1049,8 @@ func emit_block(
                 continue
             end
 
-            err_ln("ERR: unsupported opcode in AOT compiler")
+            err_ln("ERR: unsupported opcode in AOT compiler:")
+            err_ln(int_bytes(op))
             emit_str(ob, pos_box, "store_int(vm, 0, 6)\nreturn 0\n")
             terminated = true
             pc = pc + 1

@@ -1755,17 +1755,19 @@ func resolve_pubkey_csv(pub_raw: Bytes) -> Bytes
     return buffer_bytes(fb, 0, fn_l)
 end
 
-# `QiByteBuffer qi_runtime_load_qicart_v2_file(path, path_len, pub, pub_len, min_ver_seq, perms, perms_len, handle_out)`
-export func qi_runtime_load_qicart_v2_file(
+# `QiByteBuffer qi_runtime_load_qicart_v2_file_policy(path, path_len, pub, pub_len, revoked, revoked_len, min_ver_seq, perms, perms_len, handle_out)`
+export func qi_runtime_load_qicart_v3_policy(
     sret: Int,
     path_ptr: Int, path_len: Int,
     pub_ptr: Int, pub_len: Int,
+    revoked_ptr: Int, revoked_len: Int,
     min_ver_seq: Int,
     perms_ptr: Int, perms_len: Int,
     handle_out: Int
 ) -> Int
     var path: Bytes = read_bytes_from_raw(path_ptr, path_len)
     var pub_raw: Bytes = read_bytes_from_raw(pub_ptr, pub_len)
+    var revoked_csv: Bytes = read_bytes_from_raw(revoked_ptr, revoked_len)
     var perms_csv: Bytes = read_bytes_from_raw(perms_ptr, perms_len)
     var lb: Buffer = buffer_new(8)
     var cb: Buffer = read_file_to_buf(path, lb)
@@ -1776,7 +1778,7 @@ export func qi_runtime_load_qicart_v2_file(
     var pub_csv: Bytes = resolve_pubkey_csv(pub_raw)
     if qc.qicart_is_v3_buf(cb, clen) then
         var enf_p3: Bool = byte_count(perms_csv) > 0
-        var vrc3: Int = qc.qicart_v3_verify_buf_policy(cb, clen, pub_csv, "", min_ver_seq, enf_p3, perms_csv, 33554432, false)
+        var vrc3: Int = qc.qicart_v3_verify_buf_policy(cb, clen, pub_csv, revoked_csv, min_ver_seq, enf_p3, perms_csv, 33554432, false)
         if vrc3 != 0 then
             return write_qibuf_bytes(sret, concat3("{\"ok\":false,\"schema_version\":3,\"error\":\"qicart_v3_verify_failed\",\"code\":", int_bytes(vrc3), "}"))
         end
@@ -1796,7 +1798,7 @@ export func qi_runtime_load_qicart_v2_file(
         return write_qibuf_bytes(sret, concat3("{\"ok\":true,\"schema_version\":3,\"zero_copy\":true,\"program_handle\":", int_bytes(ph3), concat3(",\"version_seq\":", int_bytes(load_int(cb, 16)), "}")))
     end
     var enf_p: Bool = byte_count(perms_csv) > 0
-    var pol: Buffer = qc.qicart_policy_new(pub_csv, "", min_ver_seq, enf_p, perms_csv, 0, false)
+    var pol: Buffer = qc.qicart_policy_new(pub_csv, revoked_csv, min_ver_seq, enf_p, perms_csv, 0, false)
     var vr: Buffer = qc.qicart_verify_buf(cb, clen, pol)
     var vrc: Int = qc.qicart_rc(vr)
     if vrc != 0 then
@@ -1815,6 +1817,18 @@ export func qi_runtime_load_qicart_v2_file(
         write_u64_raw(handle_out, ph)
     end
     return write_qibuf_bytes(sret, concat3("{\"ok\":true,\"program_handle\":", int_bytes(ph), concat3(",\"version_seq\":", int_bytes(qc.qicart_version_seq(vr)), "}")))
+end
+
+# `QiByteBuffer qi_runtime_load_qicart_v2_file(path, path_len, pub, pub_len, min_ver_seq, perms, perms_len, handle_out)`
+export func qi_runtime_load_qicart_v2_file(
+    sret: Int,
+    path_ptr: Int, path_len: Int,
+    pub_ptr: Int, pub_len: Int,
+    min_ver_seq: Int,
+    perms_ptr: Int, perms_len: Int,
+    handle_out: Int
+) -> Int
+    return qi_runtime_load_qicart_v3_policy(sret, path_ptr, path_len, pub_ptr, pub_len, 0, 0, min_ver_seq, perms_ptr, perms_len, handle_out)
 end
 
 # `QiByteBuffer qi_runtime_load_signed_cartridge_file(path, path_len, pub, pub_len, handle_out)`

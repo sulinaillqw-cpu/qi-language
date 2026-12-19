@@ -73,7 +73,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/16] All 13/13 libraries/qi_ext/* Official Extension Packages ==="
+Write-Host "=== [4/17] All 13/13 libraries/qi_ext/* Official Extension Packages ==="
 foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract")) {
     Write-Host -NoNewline "  $pkg`: "
     $count = switch ($pkg) { 'hanzi5' {4} 'ui_workbench' {2} 'guardrails' {2} default {1} }
@@ -512,4 +512,64 @@ try {
     Remove-Item -Recurse -Force $TmpJqc -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 16/16 ZERO-RUST ZERO-PYTHON QI V3.2.3 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [17/17] Qi v3.3 Phase 1 Gate (Dotted policy-report + manifest policy_version + Native i8/u8/i16/u16/i32/u32 POD) ==="
+$TmpV33 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v33_p1_gate-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpV33 | Out-Null
+try {
+    $prCs = (& $QiNative policy-report (Join-Path $Root "libraries\qi_ext\corpus_schema\src\lib.qi") --json | ConvertFrom-Json)
+    $tblCs = $prCs.tables | Where-Object { $_.name -eq "校验语料准入" }
+    if (-not $tblCs -or $tblCs.exact_arms -lt 18) { throw "v3.3 dotted policy-report failed: $($prCs | ConvertTo-Json -Compress)" }
+
+    $agQi33 = Join-Path $Root "libraries\qi_ext\audio_guard\src\lib.qi"
+    $agLy33 = Join-Path $TmpV33 "ag.lybc"
+    & $QiNative build --no-cache $agQi33 -o $agLy33 | Out-Null
+    $man33 = (& $QiNative bindgen $agQi33 --lang manifest-json --artifact $agLy33 --policy-version "3.2.3-audio-v1" | ConvertFrom-Json)
+    if ($man33.policy_version -ne "3.2.3-audio-v1" -or $man33.missing_value_policy -ne "explicit_unknown_abstain") {
+        throw "v3.3 manifest-json policy_version mismatch"
+    }
+
+    $fwQi33 = Join-Path $TmpV33 "fw.qi"
+    $fwBad33 = Join-Path $TmpV33 "fw_bad.qi"
+    $fwLy33 = Join-Path $TmpV33 "fw.lybc"
+    @"
+@布局(c, 大小 = 32)
+公开 结构体 Adm32 {
+    split_action: i32
+    max_repeat: i32
+    modality: u16
+    domain_id: u16
+    flags_enforce: u16
+    reserved0: u16
+    schema_ver: u32
+    min_quality_bp: u32
+    val_bucket_bp: u32
+    reserved1: u32
+}
+@布局(c, 大小 = 16)
+公开 结构体 Mix16 { a: i8, b: u8, c: i16, d: i32, e: Int }
+公开 函数 main() {
+    令 x = Adm32(split_action: -1, max_repeat: 4, modality: 65535, domain_id: 3, flags_enforce: 33, reserved0: 0, schema_ver: 1, min_quality_bp: 2500, val_bucket_bp: 250, reserved1: 0)
+    令 y = Adm32(..x, split_action: 2, modality: 10)
+    断言(x.split_action == -1 && x.modality == 65535 && y.split_action == 2 && y.max_repeat == 4 && y.min_quality_bp == 2500)
+    令 m = Mix16(a: -128, b: 255, c: -32768, d: -2147483648, e: 1234567890123)
+    断言(m.a == -128 && m.b == 255 && m.c == -32768 && m.d == -2147483648 && m.e == 1234567890123)
+}
+"@ | Set-Content -Path $fwQi33 -Encoding UTF8
+    & $QiNative run $fwQi33
+    if ($LASTEXITCODE -ne 0) { throw "v3.3 fixed-width POD run/spread failed!" }
+    & $QiNative build --no-cache $fwQi33 -o $fwLy33 | Out-Null
+    $fwMan = (& $QiNative bindgen $fwQi33 --lang manifest-json --artifact $fwLy33 --policy-version "v3.3" | ConvertFrom-Json)
+    $admSt = $fwMan.structs | Where-Object { $_.name -eq "Adm32" }
+    $modF = $admSt.fields | Where-Object { $_.name -eq "modality" }
+    if (-not $admSt -or $admSt.bytes -ne 32 -or $modF.type -ne "u16" -or $modF.offset -ne 8 -or $modF.bytes -ne 2) {
+        throw "v3.3 fixed-width manifest mismatch: $($admSt | ConvertTo-Json -Compress)"
+    }
+    [System.IO.File]::WriteAllText($fwBad33, "@布局(c, 大小 = 36)`n公开 结构体 Bad { a: i32, b: u16, c: u16, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32 }`n", [System.Text.UTF8Encoding]::new($false))
+    $b33 = (& $QiNative check $fwBad33 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or ($b33 -notmatch "QI4602")) { throw "v3.3 QI4602 fixed-width size check failed: $b33" }
+    Write-Host "  [V33_PHASE1_GATE_OK] dotted_exact_arms=$($tblCs.exact_arms) manifest_policy_ver=PASS fw_pod_i8_u8_i16_u16_i32_u32=PASS fw_spread=PASS qi4602=REJECT"
+} finally {
+    Remove-Item -Recurse -Force $TmpV33 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 17/17 ZERO-RUST ZERO-PYTHON QI V3.3 PHASE-1 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

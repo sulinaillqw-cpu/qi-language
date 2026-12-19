@@ -174,7 +174,8 @@ fun intern_fn_type(st_in: Comp, ptypes: List<Int>, rty: Int) -> Comp {
         var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
         const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
         pending_req_size: e.pending_req_size,
-        fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
+        fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next,
+        pk: e.pk
     )
     return Comp(
         ok: st_in.ok, err: st_in.err, src_len: st_in.src_len, toks: st_in.toks,
@@ -322,7 +323,8 @@ fun build_lookup_hashes(st_in: Comp) -> Comp {
         var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
         const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
         pending_req_size: e.pending_req_size,
-        fn_h_head: fhead, fn_h_next: fnext, st_h_head: shead, st_h_next: snext
+        fn_h_head: fhead, fn_h_next: fnext, st_h_head: shead, st_h_next: snext,
+        pk: e.pk
     ))
 }
 
@@ -636,14 +638,81 @@ fun check_arg_type(st_in: Comp, actual_ty: Int, exp_ty: Int, ctx_name: String, a
     return fail_comp(st_in, "QI4102: argument " + int_to_string(arg_idx + 1) + " of " + ctx_name + " type mismatch")
 }
 
+fun pk_empty() -> PackedPodTables {
+    return PackedPodTables(
+        pk_sids: List<Int>(), pk_orig_bytes: List<Int>(), pk_n_words: List<Int>(),
+        pk_fstart: List<Int>(), pk_fcnt: List<Int>(),
+        pk_fnames: List<String>(), pk_fbyte_off: List<Int>(), pk_fwidth: List<Int>(),
+        pk_fsigned: List<Int>(), pk_fty: List<Int>()
+    )
+}
+
+fun pk_type_width(s: String) -> Int {
+    if s == "i8" || s == "u8" { return 1 }
+    if s == "i16" || s == "u16" { return 2 }
+    if s == "i32" || s == "u32" { return 4 }
+    if s == "i64" || s == "u64" || s == "Int" || s == "Bool" { return 8 }
+    return 0
+}
+
+fun pk_type_signed(s: String) -> Int {
+    if s == "i8" || s == "i16" || s == "i32" || s == "i64" || s == "Int" { return 1 }
+    return 0
+}
+
+fun pk_type_name(w: Int, is_sig: Int, fty: Int) -> String {
+    if fty == 2 { return "Bool" }
+    if fty == 8 { return "Float" }
+    if w == 1 { return if is_sig == 1 { "i8" } else { "u8" } }
+    if w == 2 { return if is_sig == 1 { "i16" } else { "u16" } }
+    if w == 4 { return if is_sig == 1 { "i32" } else { "u32" } }
+    if w == 8 { return if is_sig == 1 { "Int" } else { "u64" } }
+    return "Int"
+}
+
+fun pk_mask_for_width(w: Int) -> Int {
+    if w == 1 { return 255 }
+    if w == 2 { return 65535 }
+    if w == 4 { return 4294967295 }
+    return -1
+}
+
+fun pk_sign_bit_for_width(w: Int) -> Int {
+    if w == 1 { return 128 }
+    if w == 2 { return 32768 }
+    if w == 4 { return 2147483648 }
+    return 0
+}
+
+fun find_packed_pod(st: Comp, sid: Int) -> Int {
+    let i = 0
+    let n = list_length(st.ext.pk.pk_sids)
+    while i < n {
+        if st.ext.pk.pk_sids[i] == sid { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fun find_packed_field(st: Comp, pki: Int, fname: String) -> Int {
+    let fs = st.ext.pk.pk_fstart[pki]
+    let fc = st.ext.pk.pk_fcnt[pki]
+    let i = 0
+    while i < fc {
+        if st.ext.pk.pk_fnames[fs + i] == fname { return i }
+        i = i + 1
+    }
+    return -1
+}
+
 fun resolve_mangled_type(st_in: Comp, s: String) -> Comp {
     if s == "Unit" { return set_last_ty(st_in, 0) }
     if s == "String" { return set_last_ty(st_in, 1) }
     if s == "Bool" { return set_last_ty(st_in, 2) }
-    if s == "Int" { return set_last_ty(st_in, 3) }
+    if s == "Int" || s == "i8" || s == "u8" || s == "i16" || s == "u16" || s == "i32" || s == "u32" || s == "i64" || s == "u64" { return set_last_ty(st_in, 3) }
     if s == "OptionInt" { return set_last_ty(st_in, 4) }
     if s == "ResultInt" { return set_last_ty(st_in, 5) }
-    if s == "Float" { return set_last_ty(st_in, 8) }
+    if s == "Float" || s == "f64" { return set_last_ty(st_in, 8) }
     if s == "BytesView" { return set_last_ty(st_in, 10) }
     if string_length(s) > 5 && string_slice_chars(s, 0, 5) == "List_" {
         let sub = resolve_mangled_type(st_in, string_slice_chars(s, 5, string_length(s)))
@@ -815,10 +884,10 @@ fun parse_type(st_in: Comp) -> Comp {
     if tname == "Unit" { return set_last_ty(st, 0) }
     if tname == "String" { return set_last_ty(st, 1) }
     if tname == "Bool" { return set_last_ty(st, 2) }
-    if tname == "Int" { return set_last_ty(st, 3) }
+    if tname == "Int" || tname == "i8" || tname == "u8" || tname == "i16" || tname == "u16" || tname == "i32" || tname == "u32" || tname == "i64" || tname == "u64" { return set_last_ty(st, 3) }
     if tname == "OptionInt" { return set_last_ty(st, 4) }
     if tname == "ResultInt" { return set_last_ty(st, 5) }
-    if tname == "Float" { return set_last_ty(st, 8) }
+    if tname == "Float" || tname == "f64" { return set_last_ty(st, 8) }
     if tname == "BytesView" {
         let bv_sid = find_struct(st, "BytesView")
         if bv_sid >= 0 { return set_last_ty(st, 100 + bv_sid) }
@@ -902,7 +971,8 @@ fun skip_attrs(st_in: Comp) -> Comp {
             var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
             const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
             pending_req_size: req_sz,
-            fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
+            fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next,
+            pk: e.pk
         )
     }
     return set_pos(set_ext(st_in, next_ext), p)

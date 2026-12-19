@@ -2,4 +2,4 @@
 name = "corpus_schema"
 version = "0.1.0"
 entry = "src/lib.qi"
-description = "Unified Chinese/bilingual corpus schema contract (anti-leakage val->train invariant, modality enum, domain max_repeat caps) and zero-magic-int 32B dynamic mechanism weight struct return."
+description = "General-purpose customizable Chinese/bilingual corpus schema template (8100..8107). For frozen Lianyi v60 JQC1 v1 production contract use qi_ext.corpus_contract."

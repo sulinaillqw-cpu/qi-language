@@ -25,6 +25,19 @@ struct LexOut {
     toks: List<Tok>
 }
 
+struct PackedPodTables {
+    pk_sids: List<Int>
+    pk_orig_bytes: List<Int>
+    pk_n_words: List<Int>
+    pk_fstart: List<Int>
+    pk_fcnt: List<Int>
+    pk_fnames: List<String>
+    pk_fbyte_off: List<Int>
+    pk_fwidth: List<Int>
+    pk_fsigned: List<Int>
+    pk_fty: List<Int>
+}
+
 struct ExtTables {
     st_kind: List<Int>
     st_req_size: List<Int>
@@ -41,6 +54,7 @@ struct ExtTables {
     fn_h_next: List<Int>
     st_h_head: List<Int>
     st_h_next: List<Int>
+    pk: PackedPodTables
 }
 
 struct V2Tables {

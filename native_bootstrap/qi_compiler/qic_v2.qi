@@ -25,6 +25,19 @@ struct LexOut {
     toks: List<Tok>
 }
 
+struct PackedPodTables {
+    pk_sids: List<Int>
+    pk_orig_bytes: List<Int>
+    pk_n_words: List<Int>
+    pk_fstart: List<Int>
+    pk_fcnt: List<Int>
+    pk_fnames: List<String>
+    pk_fbyte_off: List<Int>
+    pk_fwidth: List<Int>
+    pk_fsigned: List<Int>
+    pk_fty: List<Int>
+}
+
 struct ExtTables {
     st_kind: List<Int>
     st_req_size: List<Int>
@@ -41,6 +54,7 @@ struct ExtTables {
     fn_h_next: List<Int>
     st_h_head: List<Int>
     st_h_next: List<Int>
+    pk: PackedPodTables
 }
 
 struct V2Tables {
@@ -1613,6 +1627,25 @@ fun pol_merge_bound(bounds_in: List<PolBound>, name: String, add_lo: Bool, lo_v:
     return list_append(bounds, PolBound(v: name, has_lo: add_lo, lo: lo_v, has_hi: add_hi, hi: hi_v))
 }
 
+struct PolPath {
+    ok: Bool
+    name: String
+    next_pos: Int
+}
+
+fun pol_parse_lhs_path(toks: List<Tok>, ps: Int, pe: Int) -> PolPath {
+    if ps >= pe || toks[ps].k != 1 {
+        return PolPath(ok: false, name: "", next_pos: ps)
+    }
+    let name = toks[ps].s
+    let p = ps + 1
+    while p + 1 < pe && toks[p].k == 28 && toks[p + 1].k == 1 {
+        name = name + "." + toks[p + 1].s
+        p = p + 2
+    }
+    return PolPath(ok: true, name: name, next_pos: p)
+}
+
 fun pol_extract_conj_bounds(toks: List<Tok>, s: Int, e: Int, ln: Int) -> PolBoundRes {
     let bounds = List<PolBound>()
     let exact = true
@@ -1646,11 +1679,12 @@ fun pol_extract_conj_bounds(toks: List<Tok>, s: Int, e: Int, ln: Int) -> PolBoun
                 }
             }
             let matched = false
-            // Check `ident in lo..hi` / `ident in lo..=hi`
-            if pe - ps >= 5 && toks[ps].k == 1 && toks[ps + 1].k == 64 {
+            let lp = pol_parse_lhs_path(toks, ps, pe)
+            // Check `ident(.field)* in lo..hi` / `ident(.field)* in lo..=hi`
+            if lp.ok && pe - lp.next_pos >= 4 && toks[lp.next_pos].k == 64 {
                 let rpos = -1
                 let rinc = false
-                let ri = ps + 2
+                let ri = lp.next_pos + 1
                 while ri < pe && rpos < 0 {
                     if toks[ri].k == 55 || toks[ri].k == 56 {
                         rpos = ri
@@ -1658,41 +1692,41 @@ fun pol_extract_conj_bounds(toks: List<Tok>, s: Int, e: Int, ln: Int) -> PolBoun
                     }
                     ri = ri + 1
                 }
-                if rpos > ps + 2 && rpos + 1 < pe {
-                    let lo_o = pol_parse_int_lit(toks, ps + 2, rpos)
+                if rpos > lp.next_pos + 1 && rpos + 1 < pe {
+                    let lo_o = pol_parse_int_lit(toks, lp.next_pos + 1, rpos)
                     let hi_o = pol_parse_int_lit(toks, rpos + 1, pe)
                     if lo_o.ok && hi_o.ok {
                         let lv = lo_o.v
                         let hv = hi_o.v
                         let h_eff = if rinc { hv } else { if hv > -9223372036854775807 { hv - 1 } else { hv } }
                         if !rinc && hv == -9223372036854775807 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, true, lv, true, h_eff - 1)
+                            bounds = pol_merge_bound(bounds, lp.name, true, lv, true, h_eff - 1)
                         } else {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, true, lv, true, h_eff)
+                            bounds = pol_merge_bound(bounds, lp.name, true, lv, true, h_eff)
                         }
                         matched = true
                     }
                 }
-            } else if pe - ps >= 3 && toks[ps].k == 1 {
-                let opk = toks[ps + 1].k
+            } else if lp.ok && pe - lp.next_pos >= 2 {
+                let opk = toks[lp.next_pos].k
                 if opk == 31 || opk == 33 || opk == 34 || opk == 35 || opk == 36 {
-                    let vo = pol_parse_int_lit(toks, ps + 2, pe)
+                    let vo = pol_parse_int_lit(toks, lp.next_pos + 1, pe)
                     if vo.ok {
                         let cv = vo.v
                         if opk == 31 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, true, cv, true, cv)
+                            bounds = pol_merge_bound(bounds, lp.name, true, cv, true, cv)
                             matched = true
                         } else if opk == 36 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, true, cv, false, 0)
+                            bounds = pol_merge_bound(bounds, lp.name, true, cv, false, 0)
                             matched = true
                         } else if opk == 35 && cv < 9223372036854775807 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, true, cv + 1, false, 0)
+                            bounds = pol_merge_bound(bounds, lp.name, true, cv + 1, false, 0)
                             matched = true
                         } else if opk == 34 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, false, 0, true, cv)
+                            bounds = pol_merge_bound(bounds, lp.name, false, 0, true, cv)
                             matched = true
                         } else if opk == 33 && cv > -9223372036854775807 {
-                            bounds = pol_merge_bound(bounds, toks[ps].s, false, 0, true, cv - 1)
+                            bounds = pol_merge_bound(bounds, lp.name, false, 0, true, cv - 1)
                             matched = true
                         }
                     }
@@ -4130,7 +4164,8 @@ fun intern_fn_type(st_in: Comp, ptypes: List<Int>, rty: Int) -> Comp {
         var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
         const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
         pending_req_size: e.pending_req_size,
-        fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
+        fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next,
+        pk: e.pk
     )
     return Comp(
         ok: st_in.ok, err: st_in.err, src_len: st_in.src_len, toks: st_in.toks,
@@ -4278,7 +4313,8 @@ fun build_lookup_hashes(st_in: Comp) -> Comp {
         var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
         const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
         pending_req_size: e.pending_req_size,
-        fn_h_head: fhead, fn_h_next: fnext, st_h_head: shead, st_h_next: snext
+        fn_h_head: fhead, fn_h_next: fnext, st_h_head: shead, st_h_next: snext,
+        pk: e.pk
     ))
 }
 
@@ -4592,14 +4628,81 @@ fun check_arg_type(st_in: Comp, actual_ty: Int, exp_ty: Int, ctx_name: String, a
     return fail_comp(st_in, "QI4102: argument " + int_to_string(arg_idx + 1) + " of " + ctx_name + " type mismatch")
 }
 
+fun pk_empty() -> PackedPodTables {
+    return PackedPodTables(
+        pk_sids: List<Int>(), pk_orig_bytes: List<Int>(), pk_n_words: List<Int>(),
+        pk_fstart: List<Int>(), pk_fcnt: List<Int>(),
+        pk_fnames: List<String>(), pk_fbyte_off: List<Int>(), pk_fwidth: List<Int>(),
+        pk_fsigned: List<Int>(), pk_fty: List<Int>()
+    )
+}
+
+fun pk_type_width(s: String) -> Int {
+    if s == "i8" || s == "u8" { return 1 }
+    if s == "i16" || s == "u16" { return 2 }
+    if s == "i32" || s == "u32" { return 4 }
+    if s == "i64" || s == "u64" || s == "Int" || s == "Bool" { return 8 }
+    return 0
+}
+
+fun pk_type_signed(s: String) -> Int {
+    if s == "i8" || s == "i16" || s == "i32" || s == "i64" || s == "Int" { return 1 }
+    return 0
+}
+
+fun pk_type_name(w: Int, is_sig: Int, fty: Int) -> String {
+    if fty == 2 { return "Bool" }
+    if fty == 8 { return "Float" }
+    if w == 1 { return if is_sig == 1 { "i8" } else { "u8" } }
+    if w == 2 { return if is_sig == 1 { "i16" } else { "u16" } }
+    if w == 4 { return if is_sig == 1 { "i32" } else { "u32" } }
+    if w == 8 { return if is_sig == 1 { "Int" } else { "u64" } }
+    return "Int"
+}
+
+fun pk_mask_for_width(w: Int) -> Int {
+    if w == 1 { return 255 }
+    if w == 2 { return 65535 }
+    if w == 4 { return 4294967295 }
+    return -1
+}
+
+fun pk_sign_bit_for_width(w: Int) -> Int {
+    if w == 1 { return 128 }
+    if w == 2 { return 32768 }
+    if w == 4 { return 2147483648 }
+    return 0
+}
+
+fun find_packed_pod(st: Comp, sid: Int) -> Int {
+    let i = 0
+    let n = list_length(st.ext.pk.pk_sids)
+    while i < n {
+        if st.ext.pk.pk_sids[i] == sid { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fun find_packed_field(st: Comp, pki: Int, fname: String) -> Int {
+    let fs = st.ext.pk.pk_fstart[pki]
+    let fc = st.ext.pk.pk_fcnt[pki]
+    let i = 0
+    while i < fc {
+        if st.ext.pk.pk_fnames[fs + i] == fname { return i }
+        i = i + 1
+    }
+    return -1
+}
+
 fun resolve_mangled_type(st_in: Comp, s: String) -> Comp {
     if s == "Unit" { return set_last_ty(st_in, 0) }
     if s == "String" { return set_last_ty(st_in, 1) }
     if s == "Bool" { return set_last_ty(st_in, 2) }
-    if s == "Int" { return set_last_ty(st_in, 3) }
+    if s == "Int" || s == "i8" || s == "u8" || s == "i16" || s == "u16" || s == "i32" || s == "u32" || s == "i64" || s == "u64" { return set_last_ty(st_in, 3) }
     if s == "OptionInt" { return set_last_ty(st_in, 4) }
     if s == "ResultInt" { return set_last_ty(st_in, 5) }
-    if s == "Float" { return set_last_ty(st_in, 8) }
+    if s == "Float" || s == "f64" { return set_last_ty(st_in, 8) }
     if s == "BytesView" { return set_last_ty(st_in, 10) }
     if string_length(s) > 5 && string_slice_chars(s, 0, 5) == "List_" {
         let sub = resolve_mangled_type(st_in, string_slice_chars(s, 5, string_length(s)))
@@ -4771,10 +4874,10 @@ fun parse_type(st_in: Comp) -> Comp {
     if tname == "Unit" { return set_last_ty(st, 0) }
     if tname == "String" { return set_last_ty(st, 1) }
     if tname == "Bool" { return set_last_ty(st, 2) }
-    if tname == "Int" { return set_last_ty(st, 3) }
+    if tname == "Int" || tname == "i8" || tname == "u8" || tname == "i16" || tname == "u16" || tname == "i32" || tname == "u32" || tname == "i64" || tname == "u64" { return set_last_ty(st, 3) }
     if tname == "OptionInt" { return set_last_ty(st, 4) }
     if tname == "ResultInt" { return set_last_ty(st, 5) }
-    if tname == "Float" { return set_last_ty(st, 8) }
+    if tname == "Float" || tname == "f64" { return set_last_ty(st, 8) }
     if tname == "BytesView" {
         let bv_sid = find_struct(st, "BytesView")
         if bv_sid >= 0 { return set_last_ty(st, 100 + bv_sid) }
@@ -4858,7 +4961,8 @@ fun skip_attrs(st_in: Comp) -> Comp {
             var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
             const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
             pending_req_size: req_sz,
-            fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
+            fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next,
+            pk: e.pk
         )
     }
     return set_pos(set_ext(st_in, next_ext), p)
@@ -5045,7 +5149,8 @@ fun prescan_struct_names(st_in: Comp) -> Comp {
                 var_names: e.var_names, var_pstart: e.var_pstart, var_pcnt: e.var_pcnt, vpay_types: e.vpay_types,
                 const_names: e.const_names, const_types: e.const_types, const_ints: e.const_ints, const_strs: e.const_strs,
                 pending_req_size: -1,
-                fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next
+                fn_h_head: e.fn_h_head, fn_h_next: e.fn_h_next, st_h_head: e.st_h_head, st_h_next: e.st_h_next,
+                pk: e.pk
             )
             st = Comp(
                 ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
@@ -5132,17 +5237,26 @@ fun prescan_decls(st_in: Comp) -> Comp {
             st = expect_k(st, 22, "{")
             let tf_names = List<String>()
             let tf_types = List<Int>()
+            let tf_widths = List<Int>()
+            let tf_signed = List<Int>()
+            let has_sub8 = false
             while st.ok && peek_k(st) != 23 && peek_k(st) != 99 {
                 if peek_k(st) != 1 { return fail_comp(st, "expected field name") }
                 let fname = st.toks[st.pos].s
                 st = set_pos(st, st.pos + 1)
                 st = expect_k(st, 27, ":")
+                let ftn = if peek_k(st) == 1 { st.toks[st.pos].s } else { "" }
+                let fw = pk_type_width(ftn)
+                let fsig = pk_type_signed(ftn)
+                if fw == 1 || fw == 2 || fw == 4 { has_sub8 = true }
                 st = parse_type(st)
                 if !st.ok { return st }
                 let fty = st.last_ty
                 if fty == 10 { return fail_comp(st, "QI4603: BytesView cannot escape into struct field " + fname) }
                 tf_names = list_append(tf_names, fname)
                 tf_types = list_append(tf_types, fty)
+                tf_widths = list_append(tf_widths, fw)
+                tf_signed = list_append(tf_signed, fsig)
                 if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
             }
             st = expect_k(st, 23, "}")
@@ -5150,11 +5264,78 @@ fun prescan_decls(st_in: Comp) -> Comp {
             let fcnt = list_length(tf_names)
             let fn_all = st.fld_names
             let ft_all = st.fld_types
-            let fi_a = 0
-            while fi_a < fcnt {
-                fn_all = list_append(fn_all, tf_names[fi_a])
-                ft_all = list_append(ft_all, tf_types[fi_a])
-                fi_a = fi_a + 1
+            if has_sub8 {
+                let p_offs = List<Int>()
+                let cur_off = 0
+                let max_al = 1
+                let fi_p = 0
+                while fi_p < fcnt {
+                    let wp = tf_widths[fi_p]
+                    if wp <= 0 {
+                        return fail_comp(st, "QI4601: non-scalar field '" + tf_names[fi_p] + "' mixed with fixed-width fields in " + st.st_names[cur_sid])
+                    }
+                    if wp > max_al { max_al = wp }
+                    let rem_p = cur_off % wp
+                    if rem_p != 0 { cur_off = cur_off + (wp - rem_p) }
+                    p_offs = list_append(p_offs, cur_off)
+                    cur_off = cur_off + wp
+                    fi_p = fi_p + 1
+                }
+                let rem_t = cur_off % max_al
+                if rem_t != 0 { cur_off = cur_off + (max_al - rem_t) }
+                let req_p = st.ext.st_req_size[cur_sid]
+                if req_p >= 0 && req_p != cur_off {
+                    return fail_comp(st, "QI4602: @layout(c)/@repr(c) size mismatch for " + st.st_names[cur_sid] + " (computed=" + int_to_string(cur_off) + ", declared=" + int_to_string(req_p) + ")")
+                }
+                let n_words = (cur_off + 7) / 8
+                let wi_p = 0
+                while wi_p < n_words {
+                    fn_all = list_append(fn_all, "_w" + int_to_string(wi_p))
+                    ft_all = list_append(ft_all, 3)
+                    wi_p = wi_p + 1
+                }
+                let pk0 = st.ext.pk
+                let pk_fs0 = list_length(pk0.pk_fnames)
+                let pk_fn = pk0.pk_fnames
+                let pk_bo = pk0.pk_fbyte_off
+                let pk_fw = pk0.pk_fwidth
+                let pk_sg = pk0.pk_fsigned
+                let pk_ft = pk0.pk_fty
+                fi_p = 0
+                while fi_p < fcnt {
+                    pk_fn = list_append(pk_fn, tf_names[fi_p])
+                    pk_bo = list_append(pk_bo, p_offs[fi_p])
+                    pk_fw = list_append(pk_fw, tf_widths[fi_p])
+                    pk_sg = list_append(pk_sg, tf_signed[fi_p])
+                    pk_ft = list_append(pk_ft, tf_types[fi_p])
+                    fi_p = fi_p + 1
+                }
+                let epk = st.ext
+                let new_pk = PackedPodTables(
+                    pk_sids: list_append(pk0.pk_sids, cur_sid),
+                    pk_orig_bytes: list_append(pk0.pk_orig_bytes, cur_off),
+                    pk_n_words: list_append(pk0.pk_n_words, n_words),
+                    pk_fstart: list_append(pk0.pk_fstart, pk_fs0),
+                    pk_fcnt: list_append(pk0.pk_fcnt, fcnt),
+                    pk_fnames: pk_fn, pk_fbyte_off: pk_bo, pk_fwidth: pk_fw,
+                    pk_fsigned: pk_sg, pk_fty: pk_ft
+                )
+                st = set_ext(st, ExtTables(
+                    st_kind: epk.st_kind, st_req_size: epk.st_req_size,
+                    var_names: epk.var_names, var_pstart: epk.var_pstart, var_pcnt: epk.var_pcnt, vpay_types: epk.vpay_types,
+                    const_names: epk.const_names, const_types: epk.const_types, const_ints: epk.const_ints, const_strs: epk.const_strs,
+                    pending_req_size: epk.pending_req_size,
+                    fn_h_head: epk.fn_h_head, fn_h_next: epk.fn_h_next, st_h_head: epk.st_h_head, st_h_next: epk.st_h_next,
+                    pk: new_pk
+                ))
+                fcnt = n_words
+            } else {
+                let fi_a = 0
+                while fi_a < fcnt {
+                    fn_all = list_append(fn_all, tf_names[fi_a])
+                    ft_all = list_append(ft_all, tf_types[fi_a])
+                    fi_a = fi_a + 1
+                }
             }
             st = Comp(
                 ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
@@ -5256,7 +5437,8 @@ fun prescan_decls(st_in: Comp) -> Comp {
                 var_names: vnames_a, var_pstart: vpst_a, var_pcnt: vpcn_a, vpay_types: vpay_a,
                 const_names: e1.const_names, const_types: e1.const_types, const_ints: e1.const_ints, const_strs: e1.const_strs,
                 pending_req_size: e1.pending_req_size,
-                fn_h_head: e1.fn_h_head, fn_h_next: e1.fn_h_next, st_h_head: e1.st_h_head, st_h_next: e1.st_h_next
+                fn_h_head: e1.fn_h_head, fn_h_next: e1.fn_h_next, st_h_head: e1.st_h_head, st_h_next: e1.st_h_next,
+                pk: e1.pk
             ))
             st = Comp(
                 ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
@@ -5305,7 +5487,8 @@ fun prescan_decls(st_in: Comp) -> Comp {
                 const_ints: list_append(ec.const_ints, cv.iv),
                 const_strs: list_append(ec.const_strs, cv.sv),
                 pending_req_size: ec.pending_req_size,
-                fn_h_head: ec.fn_h_head, fn_h_next: ec.fn_h_next, st_h_head: ec.st_h_head, st_h_next: ec.st_h_next
+                fn_h_head: ec.fn_h_head, fn_h_next: ec.fn_h_next, st_h_head: ec.st_h_head, st_h_next: ec.st_h_next,
+                pk: ec.pk
             ))
         } else if k == 4 || (k == 1 && st.toks[st.pos].s == "async" && peek_k_at(st, 1) == 4) {
             // Parse [async] fun signature & save body position (or register generic fun template `fun name<T>(...)`!)
@@ -5427,7 +5610,7 @@ fun prescan_decls(st_in: Comp) -> Comp {
     let vi = 0
     let vcnt_all = list_length(st.st_names)
     while st.ok && vi < vcnt_all {
-        if st.ext.st_kind[vi] == 1 && st.ext.st_req_size[vi] >= 0 {
+        if st.ext.st_kind[vi] == 1 && st.ext.st_req_size[vi] >= 0 && find_packed_pod(st, vi) < 0 {
             let sa = compute_c99_size_align(st, 100 + vi, 0)
             if sa == -1 {
                 return fail_comp(st, "QI4601: non-POD field in @layout(c)/@repr(c) struct " + st.st_names[vi])
@@ -6595,7 +6778,8 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
             var_names: ee.var_names, var_pstart: ee.var_pstart, var_pcnt: ee.var_pcnt, vpay_types: ee.vpay_types,
             const_names: ee.const_names, const_types: ee.const_types, const_ints: ee.const_ints, const_strs: ee.const_strs,
             pending_req_size: ee.pending_req_size,
-            fn_h_head: ee.fn_h_head, fn_h_next: ee.fn_h_next, st_h_head: ee.st_h_head, st_h_next: ee.st_h_next
+            fn_h_head: ee.fn_h_head, fn_h_next: ee.fn_h_next, st_h_head: ee.st_h_head, st_h_next: ee.st_h_next,
+            pk: ee.pk
         )
         st = Comp(
             ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks, pos: st.pos, tok_cnt: st.tok_cnt,
@@ -6623,7 +6807,8 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
         var_names: ee2.var_names, var_pstart: ee2.var_pstart, var_pcnt: ee2.var_pcnt, vpay_types: ee2.vpay_types,
         const_names: ee2.const_names, const_types: ee2.const_types, const_ints: ee2.const_ints, const_strs: ee2.const_strs,
         pending_req_size: ee2.pending_req_size,
-        fn_h_head: ee2.fn_h_head, fn_h_next: ee2.fn_h_next, st_h_head: ee2.st_h_head, st_h_next: ee2.st_h_next
+        fn_h_head: ee2.fn_h_head, fn_h_next: ee2.fn_h_next, st_h_head: ee2.st_h_head, st_h_next: ee2.st_h_next,
+        pk: ee2.pk
     )
     return Comp(
         ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks, pos: st.pos, tok_cnt: st.tok_cnt,
@@ -6696,7 +6881,8 @@ fun instantiate_gen_type(st_in: Comp, gidx: Int, t_names: List<String>, t_vals: 
         var_names: e0.var_names, var_pstart: e0.var_pstart, var_pcnt: e0.var_pcnt, vpay_types: e0.vpay_types,
         const_names: e0.const_names, const_types: e0.const_types, const_ints: e0.const_ints, const_strs: e0.const_strs,
         pending_req_size: e0.pending_req_size,
-        fn_h_head: e0.fn_h_head, fn_h_next: e0.fn_h_next, st_h_head: e0.st_h_head, st_h_next: e0.st_h_next
+        fn_h_head: e0.fn_h_head, fn_h_next: e0.fn_h_next, st_h_head: e0.st_h_head, st_h_next: e0.st_h_next,
+        pk: e0.pk
     )
     // Clone body tokens `{ ... }` substituting `t_names[k] -> type_to_tokens(t_vals[k])`!
     let new_toks = st.toks
@@ -6823,7 +7009,8 @@ fun instantiate_gen_type(st_in: Comp, gidx: Int, t_names: List<String>, t_vals: 
         var_names: vn_a, var_pstart: vp_a, var_pcnt: vc_a, vpay_types: vt_a,
         const_names: e1.const_names, const_types: e1.const_types, const_ints: e1.const_ints, const_strs: e1.const_strs,
         pending_req_size: e1.pending_req_size,
-        fn_h_head: e1.fn_h_head, fn_h_next: e1.fn_h_next, st_h_head: e1.st_h_head, st_h_next: e1.st_h_next
+        fn_h_head: e1.fn_h_head, fn_h_next: e1.fn_h_next, st_h_head: e1.st_h_head, st_h_next: e1.st_h_next,
+        pk: e1.pk
     )
     return Comp(
         ok: st.ok, err: st.err, src_len: st.src_len, toks: st.toks,
@@ -7542,6 +7729,82 @@ fun compile_primary(st_in: Comp) -> Comp {
                     st = emit(st, 52, sid, 0, "")
                     return set_last_ty(st, 100 + sid)
                 }
+                let pki_s = find_packed_pod(st, sid)
+                if pki_s >= 0 {
+                    let pk_fs = st.ext.pk.pk_fstart[pki_s]
+                    let pk_fc = st.ext.pk.pk_fcnt[pki_s]
+                    let pk_nw = st.ext.pk.pk_n_words[pki_s]
+                    let pk_slots = make_fill_int_list(pk_fc, -1)
+                    let pk_base = -1
+                    while st.ok && peek_k(st) != 21 && peek_k(st) != 99 {
+                        if peek_k(st) == 55 {
+                            st = set_pos(st, st.pos + 1)
+                            st = compile_expr(st)
+                            st = checked_value(st, 100 + sid, "结构体展开")
+                            pk_base = list_length(st.cur_loc_names)
+                            st = add_local(st, "", 100 + sid)
+                            st = emit(st, 14, pk_base, 0, "")
+                        } else {
+                            if peek_k(st) != 1 { return fail_comp(st, "expected struct field name") }
+                            let fname_p = st.toks[st.pos].s
+                            let pf_i = find_packed_field(st, pki_s, fname_p)
+                            if pf_i < 0 { return fail_comp(st, "unknown struct field " + fname_p) }
+                            st = set_pos(st, st.pos + 1)
+                            st = expect_k(st, 27, ":")
+                            if pk_slots[pf_i] >= 0 { return fail_comp(st, "duplicate field " + fname_p) }
+                            let pfty = st.ext.pk.pk_fty[pk_fs + pf_i]
+                            let prev_hp = st.v2.hint_ty
+                            st = set_hint_ty(st, pfty)
+                            st = compile_expr(st)
+                            st = set_hint_ty(st, prev_hp)
+                            st = checked_value(st, pfty, fname_p)
+                            let tslot_p = list_length(st.cur_loc_names)
+                            st = add_local(st, "", pfty)
+                            st = emit(st, 14, tslot_p, 0, "")
+                            pk_slots = list_set(pk_slots, pf_i, tslot_p)
+                        }
+                        if peek_k(st) == 26 { st = set_pos(st, st.pos + 1) }
+                    }
+                    st = expect_k(st, 21, ")")
+                    let wi_c = 0
+                    while st.ok && wi_c < pk_nw {
+                        st = emit(st, 20, 0, 0, "")
+                        let f_i = 0
+                        while st.ok && f_i < pk_fc {
+                            let bo_c = st.ext.pk.pk_fbyte_off[pk_fs + f_i]
+                            if bo_c / 8 == wi_c {
+                                let fw_c = st.ext.pk.pk_fwidth[pk_fs + f_i]
+                                let bit_c = (bo_c % 8) * 8
+                                let sslot_p = pk_slots[f_i]
+                                if sslot_p >= 0 {
+                                    st = emit(st, 15, sslot_p, 0, "")
+                                } else if pk_base >= 0 {
+                                    st = emit(st, 15, pk_base, 0, "")
+                                    st = emit(st, 54, sid, wi_c, "")
+                                    if bit_c > 0 {
+                                        st = emit(st, 20, bit_c, 0, "")
+                                        st = emit(st, 87, 0, 0, "")
+                                    }
+                                } else {
+                                    return fail_comp(st, "missing struct field in " + name)
+                                }
+                                if fw_c < 8 {
+                                    st = emit(st, 20, pk_mask_for_width(fw_c), 0, "")
+                                    st = emit(st, 83, 0, 0, "")
+                                }
+                                if bit_c > 0 {
+                                    st = emit(st, 20, bit_c, 0, "")
+                                    st = emit(st, 86, 0, 0, "")
+                                }
+                                st = emit(st, 84, 0, 0, "")
+                            }
+                            f_i = f_i + 1
+                        }
+                        wi_c = wi_c + 1
+                    }
+                    st = emit(st, 52, sid, 0, "")
+                    return set_last_ty(st, 100 + sid)
+                }
                 let fcnt = st.st_fcnt[sid]
                 let fstart = st.st_fstart[sid]
                 // Fast path: fields supplied in exact declaration order with no `..base`!
@@ -8247,10 +8510,40 @@ fun compile_postfix(st_in: Comp) -> Comp {
                     return fail_comp(st, "field access on non-struct")
                 }
                 let sid = base_ty - 100
-                let fidx = find_field(st, sid, mname)
-                if fidx < 0 { return fail_comp(st, "unknown field " + mname) }
-                let fty = st.fld_types[st.st_fstart[sid] + fidx]
-                st = emit_ty(st, 54, sid, fidx, "", fty)
+                let pki_g = find_packed_pod(st, sid)
+                if pki_g >= 0 {
+                    let pf_g = find_packed_field(st, pki_g, mname)
+                    if pf_g < 0 { return fail_comp(st, "unknown field " + mname) }
+                    let pfs_g = st.ext.pk.pk_fstart[pki_g]
+                    let bo_g = st.ext.pk.pk_fbyte_off[pfs_g + pf_g]
+                    let fw_g = st.ext.pk.pk_fwidth[pfs_g + pf_g]
+                    let sig_g = st.ext.pk.pk_fsigned[pfs_g + pf_g]
+                    let fty_g = st.ext.pk.pk_fty[pfs_g + pf_g]
+                    let wi_g = bo_g / 8
+                    let bit_g = (bo_g % 8) * 8
+                    st = emit(st, 54, sid, wi_g, "")
+                    if fw_g < 8 {
+                        if bit_g > 0 {
+                            st = emit(st, 20, bit_g, 0, "")
+                            st = emit(st, 87, 0, 0, "")
+                        }
+                        st = emit(st, 20, pk_mask_for_width(fw_g), 0, "")
+                        st = emit(st, 83, 0, 0, "")
+                        if sig_g == 1 {
+                            let sb_g = pk_sign_bit_for_width(fw_g)
+                            st = emit(st, 20, sb_g, 0, "")
+                            st = emit(st, 85, 0, 0, "")
+                            st = emit(st, 20, sb_g, 0, "")
+                            st = emit(st, 25, 0, 0, "")
+                        }
+                    }
+                    st = set_last_ty(st, fty_g)
+                } else {
+                    let fidx = find_field(st, sid, mname)
+                    if fidx < 0 { return fail_comp(st, "unknown field " + mname) }
+                    let fty = st.fld_types[st.st_fstart[sid] + fidx]
+                    st = emit_ty(st, 54, sid, fidx, "", fty)
+                }
             }
         } else {
             // `[index]` on List<T> OR fixed-array struct `__Arr_T_N`!
@@ -10814,7 +11107,8 @@ fun init_comp_state(toks: List<Tok>, src_utf8_len: Int, ver: Int, dce: Int) -> C
             const_strs: List<String>(),
             pending_req_size: -1,
             fn_h_head: List<Int>(), fn_h_next: List<Int>(),
-            st_h_head: List<Int>(), st_h_next: List<Int>()
+            st_h_head: List<Int>(), st_h_next: List<Int>(),
+            pk: pk_empty()
         ),
         v2: V2Tables(
             ro_kinds: List<Int>(), ro_hex: List<String>(), ro_byte_lens: List<Int>(),
@@ -10958,10 +11252,13 @@ fun bindgen_type_name(st: Comp, ty: Int) -> String {
     return "Any"
 }
 
-fun bindgen_emit_manifest_json(st: Comp, art_sha: String) -> String {
+fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String) -> String {
     let out = List<String>()
     out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.2.3-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
     out = list_append(out, escape_qi_str(art_sha))
+    out = list_append(out, ",\"policy_version\":")
+    out = list_append(out, if string_length(policy_ver) > 0 { escape_qi_str(policy_ver) } else { "\"\"" })
+    out = list_append(out, ",\"missing_value_policy\":\"explicit_unknown_abstain\"")
     out = list_append(out, ",\"structs\":[")
     let sn = list_length(st.st_names)
     let first_s = true
@@ -10976,20 +11273,38 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String) -> String {
                 if !first_s { out = list_append(out, ",") }
                 first_s = false
                 let short_nm = bindgen_short_name(sname)
-                out = list_append(out, "{\"name\":" + escape_qi_str(short_nm) + ",\"bytes\":" + int_to_string(sz) + ",\"align\":8,\"fields\":[")
-                let fs = st.st_fstart[si]
-                let fc = st.st_fcnt[si]
-                let foff = 0
-                let k = 0
-                while k < fc {
-                    if k > 0 { out = list_append(out, ",") }
-                    let fty = st.fld_types[fs + k]
-                    let fsz = bindgen_pod_type_bytes(st, fty, 0)
-                    out = list_append(out, "{\"name\":" + escape_qi_str(st.fld_names[fs + k]) + ",\"type\":" + escape_qi_str(bindgen_type_name(st, fty)) + ",\"offset\":" + int_to_string(foff) + ",\"bytes\":" + int_to_string(fsz) + "}")
-                    foff = foff + fsz
-                    k = k + 1
+                let pki_m = find_packed_pod(st, si)
+                if pki_m >= 0 {
+                    let psz_m = st.ext.pk.pk_orig_bytes[pki_m]
+                    out = list_append(out, "{\"name\":" + escape_qi_str(short_nm) + ",\"bytes\":" + int_to_string(psz_m) + ",\"align\":8,\"fields\":[")
+                    let pfs_m = st.ext.pk.pk_fstart[pki_m]
+                    let pfc_m = st.ext.pk.pk_fcnt[pki_m]
+                    let km = 0
+                    while km < pfc_m {
+                        if km > 0 { out = list_append(out, ",") }
+                        let fw_m = st.ext.pk.pk_fwidth[pfs_m + km]
+                        let sg_m = st.ext.pk.pk_fsigned[pfs_m + km]
+                        let ft_m = st.ext.pk.pk_fty[pfs_m + km]
+                        out = list_append(out, "{\"name\":" + escape_qi_str(st.ext.pk.pk_fnames[pfs_m + km]) + ",\"type\":" + escape_qi_str(pk_type_name(fw_m, sg_m, ft_m)) + ",\"offset\":" + int_to_string(st.ext.pk.pk_fbyte_off[pfs_m + km]) + ",\"bytes\":" + int_to_string(fw_m) + "}")
+                        km = km + 1
+                    }
+                    out = list_append(out, "]}")
+                } else {
+                    out = list_append(out, "{\"name\":" + escape_qi_str(short_nm) + ",\"bytes\":" + int_to_string(sz) + ",\"align\":8,\"fields\":[")
+                    let fs = st.st_fstart[si]
+                    let fc = st.st_fcnt[si]
+                    let foff = 0
+                    let k = 0
+                    while k < fc {
+                        if k > 0 { out = list_append(out, ",") }
+                        let fty = st.fld_types[fs + k]
+                        let fsz = bindgen_pod_type_bytes(st, fty, 0)
+                        out = list_append(out, "{\"name\":" + escape_qi_str(st.fld_names[fs + k]) + ",\"type\":" + escape_qi_str(bindgen_type_name(st, fty)) + ",\"offset\":" + int_to_string(foff) + ",\"bytes\":" + int_to_string(fsz) + "}")
+                        foff = foff + fsz
+                        k = k + 1
+                    }
+                    out = list_append(out, "]}")
                 }
-                out = list_append(out, "]}")
             }
         }
         si = si + 1
@@ -11064,6 +11379,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     let prefix = "std/"
     let emit_manifest = false
     let art_sha = ""
+    let policy_ver = ""
     let src = raw_src
     if string_length(src) >= 12 && string_slice_chars(src, 0, 12) == "//@@BINDGEN:" {
         let nl = string_index_of(src, "\n", 0)
@@ -11076,7 +11392,14 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
             prefix = string_slice_chars(hdr_l, 7, string_length(hdr_l))
         } else if string_length(hdr_l) >= 9 && string_slice_chars(hdr_l, 0, 9) == "manifest=" {
             emit_manifest = true
-            art_sha = string_slice_chars(hdr_l, 9, string_length(hdr_l))
+            let mval = string_slice_chars(hdr_l, 9, string_length(hdr_l))
+            let bar = string_index_of(mval, "|", 0)
+            if bar >= 0 {
+                art_sha = string_slice_chars(mval, 0, bar)
+                policy_ver = string_slice_chars(mval, bar + 1, string_length(mval))
+            } else {
+                art_sha = mval
+            }
         } else if hdr_l == "report-json" || hdr_l == "report-text" {
             let body_r = if nl >= 0 { string_slice_chars(src, nl + 1, string_length(src)) } else { "" }
             let lx_r = lex_source(body_r)
@@ -11091,7 +11414,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     st = prescan_decls(st)
     if !st.ok { return "ERR:bindgen:" + st.err }
     if emit_manifest {
-        return bindgen_emit_manifest_json(st, art_sha)
+        return bindgen_emit_manifest_json(st, art_sha, policy_ver)
     }
 
     let sn = list_length(st.st_names)
@@ -11242,29 +11565,60 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
                 emitted_lows = list_append(emitted_lows, low)
                 out = list_append(out, "# @layout(c) struct `" + short_nm + "` -> Jin prefix `" + low + "` (" + int_to_string(sz) + " bytes, align 8)\n")
                 out = list_append(out, "export func " + low + "_bytes() -> Int\n    return " + int_to_string(sz) + "\nend\n")
-                let fs = st.st_fstart[si]
-                let fc = st.st_fcnt[si]
-                let foff = 0
-                let k = 0
-                while k < fc {
-                    let fty = st.fld_types[fs + k]
-                    let fsz = bindgen_pod_type_bytes(st, fty, 0)
-                    let fnm = st.fld_names[fs + k]
-                    let f_id = bindgen_jin_ident(fnm, "f", k, false)
-                    let off_s = int_to_string(foff)
-                    if f_id != fnm {
-                        out = list_append(out, "# field[" + int_to_string(k) + "] `" + fnm + "` @ offset " + off_s + "\n")
+                let pki_b = find_packed_pod(st, si)
+                if pki_b >= 0 {
+                    let pfs_b = st.ext.pk.pk_fstart[pki_b]
+                    let pfc_b = st.ext.pk.pk_fcnt[pki_b]
+                    let kb = 0
+                    while kb < pfc_b {
+                        let fnm_b = st.ext.pk.pk_fnames[pfs_b + kb]
+                        let bo_b = st.ext.pk.pk_fbyte_off[pfs_b + kb]
+                        let fw_b = st.ext.pk.pk_fwidth[pfs_b + kb]
+                        let sg_b = st.ext.pk.pk_fsigned[pfs_b + kb]
+                        let f_id_b = bindgen_jin_ident(fnm_b, "f", kb, false)
+                        let woff_s = int_to_string((bo_b / 8) * 8)
+                        let bit_b = (bo_b % 8) * 8
+                        let off_bs = int_to_string(bo_b)
+                        out = list_append(out, "export func " + low + "_off_" + f_id_b + "() -> Int\n    return " + off_bs + "\nend\n")
+                        if fw_b == 8 {
+                            out = list_append(out, "export func " + low + "_get_" + f_id_b + "(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + woff_s + ")\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id_b + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + woff_s + ", v)\nend\n")
+                        } else {
+                            let msk_s = int_to_string(pk_mask_for_width(fw_b))
+                            let sh_expr = if bit_b > 0 { "bit_and(bit_shr(load_int(buf, base + " + woff_s + "), " + int_to_string(bit_b) + "), " + msk_s + ")" } else { "bit_and(load_int(buf, base + " + woff_s + "), " + msk_s + ")" }
+                            let get_expr = if sg_b == 1 { "(bit_xor(" + sh_expr + ", " + int_to_string(pk_sign_bit_for_width(fw_b)) + ") - " + int_to_string(pk_sign_bit_for_width(fw_b)) + ")" } else { sh_expr }
+                            let ins_expr = if bit_b > 0 { "bit_shl(bit_and(v, " + msk_s + "), " + int_to_string(bit_b) + ")" } else { "bit_and(v, " + msk_s + ")" }
+                            let clr_expr = if bit_b > 0 { "bit_xor(-1, bit_shl(" + msk_s + ", " + int_to_string(bit_b) + "))" } else { "bit_xor(-1, " + msk_s + ")" }
+                            out = list_append(out, "export func " + low + "_get_" + f_id_b + "(buf: Buffer, base: Int) -> Int\n    return " + get_expr + "\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id_b + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + woff_s + ", bit_or(bit_and(load_int(buf, base + " + woff_s + "), " + clr_expr + "), " + ins_expr + "))\nend\n")
+                        }
+                        kb = kb + 1
                     }
-                    out = list_append(out, "export func " + low + "_off_" + f_id + "() -> Int\n    return " + off_s + "\nend\n")
-                    if fty == 2 || fty == 3 {
-                        out = list_append(out, "export func " + low + "_get_" + f_id + "(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_s + ")\nend\n")
-                        out = list_append(out, "export func " + low + "_set_" + f_id + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_s + ", v)\nend\n")
-                    } else if fty == 8 {
-                        out = list_append(out, "export func " + low + "_get_" + f_id + "_bits(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_s + ")\nend\n")
-                        out = list_append(out, "export func " + low + "_set_" + f_id + "_bits(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_s + ", v)\nend\n")
+                } else {
+                    let fs = st.st_fstart[si]
+                    let fc = st.st_fcnt[si]
+                    let foff = 0
+                    let k = 0
+                    while k < fc {
+                        let fty = st.fld_types[fs + k]
+                        let fsz = bindgen_pod_type_bytes(st, fty, 0)
+                        let fnm = st.fld_names[fs + k]
+                        let f_id = bindgen_jin_ident(fnm, "f", k, false)
+                        let off_s = int_to_string(foff)
+                        if f_id != fnm {
+                            out = list_append(out, "# field[" + int_to_string(k) + "] `" + fnm + "` @ offset " + off_s + "\n")
+                        }
+                        out = list_append(out, "export func " + low + "_off_" + f_id + "() -> Int\n    return " + off_s + "\nend\n")
+                        if fty == 2 || fty == 3 {
+                            out = list_append(out, "export func " + low + "_get_" + f_id + "(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_s + ")\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_s + ", v)\nend\n")
+                        } else if fty == 8 {
+                            out = list_append(out, "export func " + low + "_get_" + f_id + "_bits(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_s + ")\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id + "_bits(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_s + ", v)\nend\n")
+                        }
+                        foff = foff + fsz
+                        k = k + 1
                     }
-                    foff = foff + fsz
-                    k = k + 1
                 }
                 let sz_s = int_to_string(sz)
                 out = list_append(out, "export func wbt1_frame_bytes_" + low + "() -> Int\n    return " + int_to_string(16 + sz) + "\nend\n")
