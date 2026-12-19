@@ -7098,7 +7098,16 @@ func cmd_jqc1_dispatch(ac: Int) -> Int
             return 1
         end
         var fsz: Int = fm.mmap_size(mm)
-        var rec_b: Buffer = buffer_new(262144)
+        var chunk_cap: Int = 16777216
+        if fsz < chunk_cap then
+            chunk_cap = fsz + 64
+        end
+        if chunk_cap < 262144 then
+            chunk_cap = 262144
+        end
+        var chunk_b: Buffer = buffer_new(chunk_cap)
+        var chunk_base: Int = 0
+        var chunk_len: Int = 0
         var off: Int = 0
         var recs: Int = 0
         var val_cnt: Int = 0
@@ -7111,41 +7120,77 @@ func cmd_jqc1_dispatch(ac: Int) -> Int
                 err_ln("ERR: jqc1 truncated header rc=-1")
                 return 1
             end
-            var _rh: Int = fm.mmap_read_into(mm, off, rec_b, 0, 64)
-            if to_int(buffer_get(rec_b, 0)) != 74 or to_int(buffer_get(rec_b, 1)) != 81 or to_int(buffer_get(rec_b, 2)) != 67 or to_int(buffer_get(rec_b, 3)) != 49 then
+            var pos: Int = off - chunk_base
+            if pos < 0 or pos + 64 > chunk_len then
+                var load_n: Int = rem
+                if load_n > chunk_cap then
+                    load_n = chunk_cap
+                end
+                var got_n: Int = fm.mmap_read_into(mm, off, chunk_b, 0, load_n)
+                if got_n != 0 then
+                    var _cr1: Int = fm.mmap_close(mm)
+                    err_ln("ERR: jqc1 truncated header read rc=-1")
+                    return 1
+                end
+                chunk_base = off
+                chunk_len = load_n
+                pos = 0
+            end
+            if to_int(buffer_get(chunk_b, pos + 0)) != 74 or to_int(buffer_get(chunk_b, pos + 1)) != 81 or to_int(buffer_get(chunk_b, pos + 2)) != 67 or to_int(buffer_get(chunk_b, pos + 3)) != 49 then
                 var _c2: Int = fm.mmap_close(mm)
                 err_ln("ERR: jqc1 bad magic rc=-2")
                 return 2
             end
-            var exp_hc: Int = jqc1.jqc1_get_u32_le(rec_b, 56)
-            if simd_crc32c_hw(0, rec_b, 0, 56) != exp_hc then
+            if jqc1.jqc1_get_u16_le(chunk_b, pos + 4) != 1 then
+                var _cv: Int = fm.mmap_close(mm)
+                err_ln("ERR: jqc1 invalid record rc=-2")
+                return 2
+            end
+            var exp_hc: Int = jqc1.jqc1_get_u32_le(chunk_b, pos + 56)
+            if simd_crc32c_hw(0, chunk_b, pos, 56) != exp_hc then
                 var _ch: Int = fm.mmap_close(mm)
                 err_ln("ERR: jqc1 header CRC-32C mismatch rc=-3")
                 return 3
             end
-            var plen_r: Int = jqc1.jqc1_get_u32_le(rec_b, 32)
-            var blen_r: Int = jqc1.jqc1_get_u32_le(rec_b, 36)
+            var mod_r: Int = jqc1.jqc1_get_u16_le(chunk_b, pos + 6)
+            var q_r: Int = jqc1.jqc1_get_u16_le(chunk_b, pos + 8)
+            var fl_r: Int = jqc1.jqc1_get_u16_le(chunk_b, pos + 10)
+            var plen_r: Int = jqc1.jqc1_get_u32_le(chunk_b, pos + 32)
+            var blen_r: Int = jqc1.jqc1_get_u32_le(chunk_b, pos + 36)
+            var dom_r: Int = jqc1.jqc1_get_u16_le(chunk_b, pos + 48)
+            var resv_r: Int = jqc1.jqc1_get_u32_le(chunk_b, pos + 52)
+            if mod_r > 10 or dom_r > 10 or q_r > 10000 or resv_r != 0 then
+                var _cm: Int = fm.mmap_close(mm)
+                err_ln("ERR: jqc1 invalid record rc=-2")
+                return 2
+            end
             var total_r: Int = 64 + plen_r + blen_r
             if plen_r < 0 or blen_r < 0 or total_r > 262144 or total_r > rem then
                 var _c3: Int = fm.mmap_close(mm)
                 err_ln("ERR: jqc1 record length out of range rc=-1")
                 return 1
             end
-            if plen_r + blen_r > 0 then
-                var _rp: Int = fm.mmap_read_into(mm, off + 64, rec_b, 64, plen_r + blen_r)
-            end
-            var vrc: Int = jqc1.jqc1_verify_record(rec_b, 0, total_r)
-            if vrc != 0 then
-                var _c4: Int = fm.mmap_close(mm)
-                if vrc == -3 then
-                    err_ln("ERR: jqc1 CRC-32C mismatch rc=-3")
-                    return 3
+            if pos + total_r > chunk_len then
+                var load_p: Int = rem
+                if load_p > chunk_cap then
+                    load_p = chunk_cap
                 end
-                err_ln(concat2("ERR: jqc1 invalid record rc=", int_bytes(vrc)))
-                return 2
+                var got_p: Int = fm.mmap_read_into(mm, off, chunk_b, 0, load_p)
+                if got_p != 0 then
+                    var _cr2: Int = fm.mmap_close(mm)
+                    err_ln("ERR: jqc1 truncated payload read rc=-1")
+                    return 1
+                end
+                chunk_base = off
+                chunk_len = load_p
+                pos = 0
             end
-            var fl_r: Int = jqc1.jqc1_get_u16_le(rec_b, 10)
-            var q_r: Int = jqc1.jqc1_get_u16_le(rec_b, 8)
+            var exp_pc: Int = jqc1.jqc1_get_u32_le(chunk_b, pos + 60)
+            if simd_crc32c_hw(0, chunk_b, pos + 64, plen_r + blen_r) != exp_pc then
+                var _cp: Int = fm.mmap_close(mm)
+                err_ln("ERR: jqc1 CRC-32C mismatch rc=-3")
+                return 3
+            end
             if bit_and(fl_r, 1) != 0 then val_cnt = val_cnt + 1 end
             if bit_and(fl_r, 32) != 0 then neg_cnt = neg_cnt + 1 end
             if q_r < 2500 then low_q = low_q + 1 end

@@ -388,7 +388,7 @@ try {
     Remove-Item -Recurse -Force $TmpV32 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [15/15] Qi v3.2.3 Wuma v60 Contract Gate (corpus_schema 16/16 + QI4803 + policy-report + WBT1 + JQCR1) ==="
+Write-Host "=== [15/15] Qi v3.2.3 Wuma v60 Contract Gate (corpus_schema 16/16 + QI4803 + policy-report + QBP1 + JQF1) ==="
 Assert-QiReplay 'libraries\qi_ext\corpus_schema\src\lib.qi' 'libraries\qi_ext\corpus_schema\golden_corpus_schema.jsonl' 16 1
 $poCs = (& $QiNative pcc-bench (Join-Path $Root "libraries\qi_ext\corpus_schema\src\lib.qi") --fn "裁决机制动态权重" --items 8192 2>&1 | Out-String)
 $pSumCs = (($poCs -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
@@ -445,10 +445,10 @@ try {
     & $QiNative bindgen (Join-Path $Root "libraries\qi_ext\corpus_schema\src\lib.qi") --lang jin-bridge -o $csBr
     if ($LASTEXITCODE -ne 0) { throw "v60 corpus_schema jin-bridge failed!" }
     $csTxt = [System.IO.File]::ReadAllText($csBr, [System.Text.UTF8Encoding]::new($false))
-    if (($csTxt -notmatch "wbt1_pack_zh_st_0") -or ($csTxt -notmatch "wbt1_unpack_zh_st_0") -or ($csTxt -notmatch "wbt1_crc32")) {
-        throw "v60 WBT1 codec missing in generated jin-bridge!"
+    if (($csTxt -notmatch "qbp1_pack_zh_st_0") -or ($csTxt -notmatch "qbp1_unpack_zh_st_0") -or ($csTxt -notmatch "qbp1_crc32") -or ($csTxt -match "WBT1|wbt1_")) {
+        throw "v60 QBP1 codec missing or legacy WBT1 collision remains in generated jin-bridge!"
     }
-    Write-Host "  [V323_WUMA_V60_GATE_OK] corpus_schema=16/16 ling=PASS qi4803_sum_rng=REJECT policy_report=PASS jqf1=PASS/TAMPER_REJECT wbt1_bridge=PASS"
+    Write-Host "  [V323_WUMA_V60_GATE_OK] corpus_schema=16/16 ling=PASS qi4803_sum_rng=REJECT policy_report=PASS jqf1=PASS/TAMPER_REJECT qbp1_bridge=PASS"
 } finally {
     Remove-Item -Recurse -Force $TmpV60 -ErrorAction SilentlyContinue
 }
