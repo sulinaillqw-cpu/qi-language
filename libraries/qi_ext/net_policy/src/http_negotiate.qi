@@ -1,0 +1,98 @@
+module qi_ext.net_policy.http_negotiate
+
+// =============================================================================
+// http_negotiate.qi — HTTP/1.1 vs HTTP/2 ALPN, Accept-Encoding & WAF 412/Referer
+// Built for lianyiOS RippleSurf browser:
+//   - ALPN fallback: HTTP/2 -> HTTP/1.1 on H2 failure or missing H2 offer
+//   - Encoding negotiation: Brotli (2) > Gzip (1) > Identity (0)
+//   - Host-scoped Referer control: proactively omits Referer on `api.bilibili.com`
+//     (实测发 Referer 触发 WAF 412), and retries once stripping Referer on 412!
+// =============================================================================
+
+pub const ENC_IDENTITY: Int = 0
+pub const ENC_GZIP: Int = 1
+pub const ENC_BROTLI: Int = 2
+
+pub const HOST_GENERIC: Int = 0
+pub const HOST_BILIBILI_API: Int = 1
+pub const HOST_SAME_ORIGIN: Int = 2
+pub const HOST_AUTH_ENDPOINT: Int = 3
+
+pub const REF_OMIT: Int = 0
+pub const REF_ORIGIN_ONLY: Int = 1
+pub const REF_FULL: Int = 2
+
+pub const NEG_PROCEED: Int = 0
+pub const NEG_STRIP_REF_RETRY: Int = 1
+pub const NEG_FALLBACK_H1: Int = 2
+pub const NEG_BLOCK_WAF_412: Int = 3
+
+@layout(c, size = 64)
+pub struct HttpNegotiateFrame64 {
+    alpn_offer_mask: Int     // bit0=http/1.1(1), bit1=h2(2)
+    h2_fail_streak: Int      // consecutive H2 ALPN / framing failures
+    encoding_offer_mask: Int // bit0=gzip(1), bit1=br(2)
+    http_status: Int         // 0=initial request, 200, 412, 415, etc.
+    host_class: Int          // 0=GENERIC, 1=BILIBILI_API, 2=SAME_ORIGIN, 3=AUTH_ENDPOINT
+    has_referer: Int         // 1 if outgoing request currently carries Referer header
+    attempt: Int             // 0..N
+    is_https: Int            // 1=HTTPS
+}
+
+@layout(c, size = 32)
+pub struct HttpNegotiateDecision32 {
+    selected_proto: Int      // 1=HTTP/1.1, 2=HTTP/2
+    selected_encoding: Int   // 0=identity, 1=gzip, 2=br
+    send_referer: Int        // 0=OMIT, 1=ORIGIN_ONLY, 2=FULL
+    action_code: Int         // 0=PROCEED, 1=STRIP_REF_RETRY, 2=FALLBACK_H1, 3=BLOCK_WAF_412
+}
+
+pub policy table decide_http_negotiation(f: HttpNegotiateFrame64) -> HttpNegotiateDecision32 {
+    // 1. WAF 412 recovery: strip Referer & retry once; fail closed if already stripped/retried
+    when f.http_status == 412, f.has_referer != 0, f.attempt == 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 1)
+    when f.http_status == 412 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 0, send_referer: 0, action_code: 3)
+    // 2. ALPN fallback: downgrade H2 -> HTTP/1.1 when H2 failed or absent
+    when f.h2_fail_streak >= 1, f.host_class == 1 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 2)
+    when f.h2_fail_streak >= 1 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 1, action_code: 2)
+    // 3. Proactive host-scoped Referer suppression for `api.bilibili.com` (prevents 412!)
+    when f.host_class == 1, f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 2) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 2, send_referer: 0, action_code: 0)
+    when f.host_class == 1, f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 1, send_referer: 0, action_code: 0)
+    when f.host_class == 1, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 0)
+    when f.host_class == 1 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 0, send_referer: 0, action_code: 0)
+    // 4. Auth endpoints always omit Referer to avoid token/route leaks
+    when f.host_class == 3, f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 2) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 2, send_referer: 0, action_code: 0)
+    when f.host_class == 3 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 0)
+    // 5. Same-origin assets allow full Referer + H2 + Brotli > Gzip > Identity
+    when f.host_class == 2, f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 2) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 2, send_referer: 2, action_code: 0)
+    when f.host_class == 2, f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 1, send_referer: 2, action_code: 0)
+    when f.host_class == 2, (f.encoding_offer_mask & 2) != 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 2, send_referer: 2, action_code: 0)
+    when f.host_class == 2, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 2, action_code: 0)
+    // 6. Generic cross-origin sites: origin-only Referer + H2 (HTTPS only) + Brotli > Gzip > Identity
+    when f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 2) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 2, send_referer: 1, action_code: 0)
+    when f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 1, send_referer: 1, action_code: 0)
+    when (f.encoding_offer_mask & 2) != 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 2, send_referer: 1, action_code: 0)
+    when (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 1, action_code: 0)
+    default => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 0, send_referer: 1, action_code: 0)
+}
+
+pub fun classify_referer_host_class(host: String) -> Int {
+    if host == "api.bilibili.com" || host == "api.live.bilibili.com" {
+        return HOST_BILIBILI_API
+    }
+    let hlen = string_length(host)
+    let suf = ".api.bilibili.com"
+    let slen = string_length(suf)
+    if hlen > slen && string_slice_chars(host, hlen - slen, hlen) == suf {
+        return HOST_BILIBILI_API
+    }
+    if string_contains(host, "auth.") || string_contains(host, "passport.") {
+        return HOST_AUTH_ENDPOINT
+    }
+    return HOST_GENERIC
+}
+
+pub fun accept_encoding_header(enc_code: Int) -> String {
+    if enc_code == ENC_BROTLI { return "br, gzip, identity" }
+    if enc_code == ENC_GZIP { return "gzip, identity" }
+    return "identity"
+}

@@ -827,13 +827,31 @@ fun bindgen_type_name(st: Comp, ty: Int) -> String {
     return "Any"
 }
 
-fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String) -> String {
+fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, caps_csv: String, caps_mask: Int, sig_status: String, key_id: String) -> String {
     let out = List<String>()
     out = list_append(out, "OK:{\"schema\":\"qi.manifest/1\",\"compiler_version\":\"3.2.3-native\",\"artifact_format_version\":17,\"artifact_sha256\":")
     out = list_append(out, escape_qi_str(art_sha))
     out = list_append(out, ",\"policy_version\":")
     out = list_append(out, if string_length(policy_ver) > 0 { escape_qi_str(policy_ver) } else { "\"\"" })
     out = list_append(out, ",\"missing_value_policy\":\"explicit_unknown_abstain\"")
+    out = list_append(out, ",\"capabilities\":{\"declared\":[")
+    let cn = string_length(caps_csv)
+    let c_pos = 0
+    let c_first = true
+    while c_pos < cn {
+        let comma = string_index_of(caps_csv, ",", c_pos)
+        let c_end = if comma >= 0 { comma } else { cn }
+        let tok_c = if c_end > c_pos { string_slice_chars(caps_csv, c_pos, c_end) } else { "" }
+        if string_length(tok_c) > 0 && tok_c != "none" {
+            if !c_first { out = list_append(out, ",") }
+            c_first = false
+            out = list_append(out, escape_qi_str(tok_c))
+        }
+        c_pos = if comma >= 0 { comma + 1 } else { cn }
+    }
+    out = list_append(out, "],\"bitmask\":" + int_to_string(caps_mask) + "}")
+    let eff_sig = if string_length(sig_status) > 0 { sig_status } else { "unchecked" }
+    out = list_append(out, ",\"signature\":{\"status\":" + escape_qi_str(eff_sig) + ",\"key_id\":" + escape_qi_str(key_id) + ",\"verified\":" + (if eff_sig == "verified" { "true" } else { "false" }) + "}")
     out = list_append(out, ",\"structs\":[")
     let sn = list_length(st.st_names)
     let first_s = true
@@ -955,6 +973,10 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     let emit_manifest = false
     let art_sha = ""
     let policy_ver = ""
+    let caps_csv = ""
+    let caps_mask = 0
+    let sig_status = "unchecked"
+    let key_id = ""
     let src = raw_src
     if string_length(src) >= 12 && string_slice_chars(src, 0, 12) == "//@@BINDGEN:" {
         let nl = string_index_of(src, "\n", 0)
@@ -968,13 +990,37 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
         } else if string_length(hdr_l) >= 9 && string_slice_chars(hdr_l, 0, 9) == "manifest=" {
             emit_manifest = true
             let mval = string_slice_chars(hdr_l, 9, string_length(hdr_l))
-            let bar = string_index_of(mval, "|", 0)
-            if bar >= 0 {
-                art_sha = string_slice_chars(mval, 0, bar)
-                policy_ver = string_slice_chars(mval, bar + 1, string_length(mval))
-            } else {
-                art_sha = mval
+            let parts_m = List<String>()
+            let mp = 0
+            let mln = string_length(mval)
+            while mp <= mln {
+                let bar = string_index_of(mval, "|", mp)
+                if bar >= 0 {
+                    parts_m = list_append(parts_m, string_slice_chars(mval, mp, bar))
+                    mp = bar + 1
+                } else {
+                    parts_m = list_append(parts_m, string_slice_chars(mval, mp, mln))
+                    break
+                }
             }
+            let pmc = list_length(parts_m)
+            if pmc > 0 { art_sha = parts_m[0] }
+            if pmc > 1 { policy_ver = parts_m[1] }
+            if pmc > 2 { caps_csv = parts_m[2] }
+            if pmc > 3 && string_length(parts_m[3]) > 0 {
+                let ms_s = parts_m[3]
+                let msi = 0
+                let msn = string_length(ms_s)
+                let acc_m = 0
+                while msi < msn {
+                    let ch_m = string_char_at(ms_s, msi)
+                    if ch_m >= 48 && ch_m <= 57 { acc_m = acc_m * 10 + (ch_m - 48) }
+                    msi = msi + 1
+                }
+                caps_mask = acc_m
+            }
+            if pmc > 4 && string_length(parts_m[4]) > 0 { sig_status = parts_m[4] }
+            if pmc > 5 { key_id = parts_m[5] }
         } else if hdr_l == "report-json" || hdr_l == "report-text" {
             let body_r = if nl >= 0 { string_slice_chars(src, nl + 1, string_length(src)) } else { "" }
             let lx_r = lex_source(body_r)
@@ -989,7 +1035,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
     st = prescan_decls(st)
     if !st.ok { return "ERR:bindgen:" + st.err }
     if emit_manifest {
-        return bindgen_emit_manifest_json(st, art_sha, policy_ver)
+        return bindgen_emit_manifest_json(st, art_sha, policy_ver, caps_csv, caps_mask, sig_status, key_id)
     }
 
     let sn = list_length(st.st_names)

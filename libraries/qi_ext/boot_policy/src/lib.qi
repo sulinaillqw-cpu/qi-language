@@ -1,0 +1,99 @@
+module qi_ext.boot_policy
+
+// =============================================================================
+// qi_ext.boot_policy — lianyiOS V55.0 BOOT_POLICY Standard Decision Contract
+// Shared with JIN_BOOTX64.EFI, QI_BAREMETAL_AOT_ABI_V1 & qi.manifest/1:
+//   - Fail-closed Ed25519 signature, revocation & anti-rollback verification
+//   - Capability bitmask enforcement (net_outbound / storage_write / device_mmio /
+//     ui_surface / ai_bridge) — zero silent privilege escalation!
+//   - Standard target OS IDs: DESKTOP(1) / CONSOLE(2) / AI_HEADLESS(3) / RECOVERY(4)
+//   - Compiles cleanly to AVX-512F DLUT1, W^X x86-64 JIT, and zero-import baremetal
+// =============================================================================
+
+pub const BOOT_DENY: Int = 0
+pub const BOOT_ALLOW: Int = 1
+pub const BOOT_SAFE_MODE: Int = 2
+
+pub const OS_NONE_HALT: Int = 0
+pub const OS_DESKTOP: Int = 1
+pub const OS_CONSOLE: Int = 2
+pub const OS_AI_HEADLESS: Int = 3
+pub const OS_RECOVERY: Int = 4
+
+pub const CAP_NET_OUTBOUND: Int = 1
+pub const CAP_STORAGE_WRITE: Int = 2
+pub const CAP_DEVICE_MMIO: Int = 4
+pub const CAP_UI_SURFACE: Int = 8
+pub const CAP_AI_BRIDGE: Int = 16
+pub const CAP_ALL_KNOWN: Int = 31
+
+pub const HW_FAULT_GPU: Int = 1
+pub const HW_FAULT_STORAGE: Int = 2
+pub const HW_FAULT_NET: Int = 4
+
+@layout(c, size = 64)
+pub struct BootPolicyFrame64 {
+    sig_verified: Int      // 1=Ed25519 trusted key verified, 0=unsigned/untrusted
+    key_revoked: Int       // 1=signing key is in revocation list
+    version_rollback: Int  // 1=version_seq < anti-rollback floor
+    requested_mode: Int    // 1=DESKTOP, 2=CONSOLE, 3=AI_HEADLESS, 4=RECOVERY
+    req_cap_mask: Int      // requested baremetal capability bitmask (bits 0..4)
+    allowed_cap_mask: Int  // bootloader-permitted capability bitmask (bits 0..4)
+    memory_mb: Int         // detected physical RAM in MiB
+    hw_fault_flags: Int    // bit0=GPU_FAULT, bit1=STORAGE_FAULT, bit2=NET_FAULT
+}
+
+@layout(c, size = 32)
+pub struct BootPolicyDecision32 {
+    action: Int            // 0=DENY, 1=ALLOW, 2=SAFE_MODE
+    target_os_id: Int      // 0=NONE_HALT, 1=DESKTOP, 2=CONSOLE, 3=AI_HEADLESS, 4=RECOVERY
+    granted_cap_mask: Int  // exact intersection granted to booted image (0 on DENY)
+    reason_code: Int       // 8500..8512
+}
+
+pub policy table decide_boot_policy(f: BootPolicyFrame64) -> BootPolicyDecision32 {
+    // 1. Explicit Recovery mode: safe-mode boot with zero privileged write/MMIO/net caps
+    when f.requested_mode == 4, f.sig_verified == 1, f.key_revoked == 0 => BootPolicyDecision32(action: 2, target_os_id: 4, granted_cap_mask: 0, reason_code: 8507)
+    // 2. Fail-closed signature, revocation & anti-rollback gates (never boot untrusted images!)
+    when f.key_revoked != 0 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8502)
+    when f.sig_verified == 0 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8501)
+    when f.version_rollback != 0 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8503)
+    // 3. Reject unknown capability bits (> 31) or privilege escalation beyond allowed mask
+    when f.req_cap_mask < 0 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8504)
+    when f.req_cap_mask > 31 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8504)
+    when (f.req_cap_mask & (~f.allowed_cap_mask)) != 0 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8504)
+    // 4. Hardware fault or severe low memory (< 256 MiB) -> SAFE_MODE RECOVERY / CONSOLE fallback
+    when (f.hw_fault_flags & 2) != 0 => BootPolicyDecision32(action: 2, target_os_id: 4, granted_cap_mask: 0, reason_code: 8511)
+    when f.memory_mb < 256 => BootPolicyDecision32(action: 2, target_os_id: 4, granted_cap_mask: 0, reason_code: 8512)
+    when f.requested_mode == 1, (f.hw_fault_flags & 1) != 0 => BootPolicyDecision32(action: 2, target_os_id: 2, granted_cap_mask: 2, reason_code: 8505)
+    when f.requested_mode == 1, f.memory_mb < 1024 => BootPolicyDecision32(action: 2, target_os_id: 2, granted_cap_mask: 2, reason_code: 8506)
+    // 5. Normal authorized target OS boot
+    when f.requested_mode == 1 => BootPolicyDecision32(action: 1, target_os_id: 1, granted_cap_mask: f.req_cap_mask, reason_code: 8509)
+    when f.requested_mode == 2 => BootPolicyDecision32(action: 1, target_os_id: 2, granted_cap_mask: f.req_cap_mask, reason_code: 8510)
+    when f.requested_mode == 3 => BootPolicyDecision32(action: 1, target_os_id: 3, granted_cap_mask: f.req_cap_mask, reason_code: 8508)
+    when f.requested_mode == 4 => BootPolicyDecision32(action: 2, target_os_id: 4, granted_cap_mask: 0, reason_code: 8507)
+    default => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8599)
+}
+
+// Deterministic packed code for `qi replay` & `JIN_BOOTX64.EFI` single-int status bridge
+// format: action * 10000000 + target_os_id * 1000000 + granted_cap_mask * 10000 + reason_code
+pub fun replay_boot_code(
+    sig_ok: Int, revoked: Int, rollback: Int, req_mode: Int,
+    req_caps: Int, allow_caps: Int, mem_mb: Int, hw_fault: Int
+) -> Int {
+    let d = decide_boot_policy(BootPolicyFrame64(
+        sig_verified: sig_ok, key_revoked: revoked, version_rollback: rollback,
+        requested_mode: req_mode, req_cap_mask: req_caps, allowed_cap_mask: allow_caps,
+        memory_mb: mem_mb, hw_fault_flags: hw_fault
+    ))
+    return d.action * 10000000 + d.target_os_id * 1000000 + d.granted_cap_mask * 10000 + d.reason_code
+}
+
+pub fun boot_policy_cap_mask_name(bit: Int) -> String {
+    if bit == CAP_NET_OUTBOUND { return "net_outbound" }
+    if bit == CAP_STORAGE_WRITE { return "storage_write" }
+    if bit == CAP_DEVICE_MMIO { return "device_mmio" }
+    if bit == CAP_UI_SURFACE { return "ui_surface" }
+    if bit == CAP_AI_BRIDGE { return "ai_bridge" }
+    return "unknown"
+}

@@ -25,9 +25,13 @@ end
 export func emit_baremetal_runtime_helpers(ob: Buffer, pos_box: Buffer) -> Unit
     es(ob, pos_box, "# =============================================================================\n")
     es(ob, pos_box, "# QI_BAREMETAL_AOT_ABI_V1: Zero-Import, Zero-Alloc, Caller-Scratch Freestanding\n")
+    es(ob, pos_box, "# Target-neutral pure Int+Buffer (bit-exact across baremetal-x64 & baremetal-arm64)\n")
     es(ob, pos_box, "# Compiles directly into lianyi_kernel.lkm (x86-64) & lianyi_kernel_arm64.o (ARM64)\n")
     es(ob, pos_box, "# Invariants: 0 imports | 0 buffer_new | 0 extern/OS syscalls | 0 B leak across calls\n")
+    es(ob, pos_box, "# Sandbox header: [432]=app_id [440]=max_scratch [448]=fuel_limit [456]=fuel_used [464]=cap_mask [472]=err\n")
+    es(ob, pos_box, "# Error codes: 0=OK 4=OOM 6=TRAP 10=SCRATCH_CAP 11=FUEL_EXHAUSTED 12=CAP_DENIED 13=BAD_APP_ID\n")
     es(ob, pos_box, "# =============================================================================\n\n")
+    es(ob, pos_box, "func bm_tick(vm: Buffer) -> Int\n    if load_int(vm, 0) != 0 then\n        return 1\n    end\n    var flim: Int = load_int(vm, 448)\n    if flim > 0 then\n        var fu: Int = load_int(vm, 456) + 1\n        store_int(vm, 456, fu)\n        if fu > flim then\n            store_int(vm, 0, 11)\n            store_int(vm, 472, 11)\n            return 1\n        end\n    end\n    return 0\nend\n\n")
 
     # Core object/field/cmp helpers (pure integer + Buffer)
     es(ob, pos_box, "func rf(vm: Buffer, oid: Int, f: Int) -> Int\n    if oid < 0 then\n        return 0\n    end\n    return load_int(vm, load_int(vm, 256) + bit_shl(load_int(vm, load_int(vm, 248) + bit_shl(oid, 5) + 24) + f, 4) + 8)\nend\n")
@@ -116,7 +120,14 @@ export func emit_baremetal_entrypoints(
     ei(ob, pos_box, sp_aligned)
     es(ob, pos_box, " do\n        store_int(scratch, sp_off + zsp, 0)\n        zsp = zsp + 8\n    end\n    aot_init_str_pool_in(scratch, sp_off)\n    return 0\nend\n\n")
 
-    es(ob, pos_box, "export func qi_bm_reset(scratch: Buffer) -> Unit\n    var prev_ch: Int = load_int(scratch, 144)\n    var cu_b: Int = load_int(scratch, 376)\n    var cmax: Int = load_int(scratch, 152)\n    if prev_ch > cmax then\n        prev_ch = cmax\n    end\n    var ci: Int = 0\n    while ci < prev_ch do\n        buffer_set(scratch, cu_b + ci, to_byte(0))\n        ci = ci + 1\n    end\n    store_int(scratch, 0, 0)\n    store_int(scratch, 64, 0)\n    store_int(scratch, 80, 0)\n    store_int(scratch, 96, 1)\n    store_int(scratch, 112, 64)\n    store_int(scratch, 128, 1)\n    store_int(scratch, 144, 0)\n    store_int(scratch, 160, 0)\n    store_int(scratch, 344, -1)\n    store_int(scratch, 408, 0)\n    store_int(scratch, load_int(scratch, 248) + 24, 0)\n    store_int(scratch, load_int(scratch, 264) + 0, 0)\nend\n\n")
+    es(ob, pos_box, "export func qi_bm_reset(scratch: Buffer) -> Unit\n    var prev_ch: Int = load_int(scratch, 144)\n    var cu_b: Int = load_int(scratch, 376)\n    var cmax: Int = load_int(scratch, 152)\n    if prev_ch > cmax then\n        prev_ch = cmax\n    end\n    var ci: Int = 0\n    while ci < prev_ch do\n        buffer_set(scratch, cu_b + ci, to_byte(0))\n        ci = ci + 1\n    end\n    store_int(scratch, 0, 0)\n    store_int(scratch, 64, 0)\n    store_int(scratch, 80, 0)\n    store_int(scratch, 96, 1)\n    store_int(scratch, 112, 64)\n    store_int(scratch, 128, 1)\n    store_int(scratch, 144, 0)\n    store_int(scratch, 160, 0)\n    store_int(scratch, 344, -1)\n    store_int(scratch, 408, 0)\n    store_int(scratch, 456, 0)\n    store_int(scratch, 472, 0)\n    store_int(scratch, load_int(scratch, 248) + 24, 0)\n    store_int(scratch, load_int(scratch, 264) + 0, 0)\nend\n\n")
+
+    es(ob, pos_box, "export func qi_bm_sandbox_init(scratch: Buffer, scratch_cap: Int, scale: Int, app_id: Int, max_scratch_cap: Int, fuel_limit: Int, cap_mask: Int) -> Int\n    if app_id <= 0 then\n        return 13\n    end\n    if max_scratch_cap > 0 and scratch_cap > max_scratch_cap then\n        return 10\n    end\n    if qi_bm_init(scratch, scratch_cap, scale) != 0 then\n        return 10\n    end\n    store_int(scratch, 432, app_id)\n    store_int(scratch, 440, max_scratch_cap)\n    store_int(scratch, 448, fuel_limit)\n    store_int(scratch, 456, 0)\n    store_int(scratch, 464, cap_mask)\n    store_int(scratch, 472, 0)\n    return 0\nend\n\n")
+    es(ob, pos_box, "export func qi_bm_app_id(scratch: Buffer) -> Int\n    return load_int(scratch, 432)\nend\n\n")
+    es(ob, pos_box, "export func qi_bm_fuel_used(scratch: Buffer) -> Int\n    return load_int(scratch, 456)\nend\n\n")
+    es(ob, pos_box, "export func qi_bm_fuel_remaining(scratch: Buffer) -> Int\n    var flim: Int = load_int(scratch, 448)\n    if flim <= 0 then\n        return -1\n    end\n    var rem: Int = flim - load_int(scratch, 456)\n    if rem < 0 then\n        return 0\n    end\n    return rem\nend\n\n")
+    es(ob, pos_box, "export func qi_bm_cap_check(scratch: Buffer, req_mask: Int) -> Int\n    if bit_and(load_int(scratch, 464), req_mask) == req_mask then\n        return 1\n    end\n    store_int(scratch, 0, 12)\n    store_int(scratch, 472, 12)\n    return 0\nend\n\n")
+    es(ob, pos_box, "export func qi_bm_error_code(scratch: Buffer) -> Int\n    var se: Int = load_int(scratch, 472)\n    if se != 0 then\n        return se\n    end\n    return load_int(scratch, 0)\nend\n\n")
 
     es(ob, pos_box, "export func qi_bm_last_status(scratch: Buffer) -> Int\n    return load_int(scratch, 0)\nend\n\n")
     es(ob, pos_box, "export func qi_bm_log_off(scratch: Buffer) -> Int\n    return load_int(scratch, 400)\nend\n\n")

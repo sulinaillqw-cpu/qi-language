@@ -1,0 +1,162 @@
+module qi_ext.net_policy.cookie_store
+
+import qi_ext.net_policy.cookie_rfc6265 as ck
+
+// =============================================================================
+// cookie_store.qi — Deterministic Cookie Persistence & Privacy-Lock Isolation
+// Format (canonical UTF-8 TSV, 0 escaping ambiguities, CTL/tab/LF rejected):
+//   domain\tpath\texpires_unix\tflags\tsame_site\tname\tvalue\n
+//   flags: bit0=secure, bit1=http_only
+//   Privacy guarantee: serialize_persistent_jar ALWAYS strips private_mode=true!
+// =============================================================================
+
+pub struct CookieEntry {
+    domain: String
+    path: String
+    expires_unix: Int
+    secure: Bool
+    http_only: Bool
+    same_site: Int         // 0=None, 1=Lax, 2=Strict
+    name: String
+    value: String
+    private_mode: Bool
+}
+
+fun has_bad_tsv_field(s: String) -> Bool {
+    let n = string_length(s)
+    let i = 0
+    while i < n {
+        let ch = string_char_at(s, i)
+        if ch < 32 || ch == 127 || ch == 59 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fun split_char(s: String, sep: Int) -> List<String> {
+    let out: List<String> = []
+    let n = string_length(s)
+    let start = 0
+    let i = 0
+    while i < n {
+        if string_char_at(s, i) == sep {
+            out = list_append(out, string_slice_chars(s, start, i))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out = list_append(out, string_slice_chars(s, start, n))
+    return out
+}
+
+fun parse_int_decimal(s: String) -> Int {
+    let n = string_length(s)
+    if n == 0 { return 0 }
+    let i = 0
+    let neg = false
+    if string_char_at(s, 0) == 45 {
+        neg = true
+        i = 1
+    }
+    let acc = 0
+    while i < n {
+        let ch = string_char_at(s, i)
+        if ch >= 48 && ch <= 57 {
+            acc = acc * 10 + (ch - 48)
+        } else {
+            return 0
+        }
+        i = i + 1
+    }
+    return if neg { 0 - acc } else { acc }
+}
+
+pub fun cookie_path_matches(req_path: String, cookie_path: String) -> Bool {
+    if cookie_path == "" || cookie_path == "/" { return true }
+    let rlen = string_length(req_path)
+    let clen = string_length(cookie_path)
+    if rlen < clen { return false }
+    if string_slice_chars(req_path, 0, clen) != cookie_path { return false }
+    if rlen == clen { return true }
+    if string_char_at(cookie_path, clen - 1) == 47 { return true }
+    return string_char_at(req_path, clen) == 47
+}
+
+// Always omits private_mode cookies and invalid/smuggled/public-suffix entries!
+pub fun serialize_persistent_jar(entries: List<CookieEntry>, now_unix: Int) -> String {
+    let n = list_length(entries)
+    let out = ""
+    let i = 0
+    while i < n {
+        let e = entries[i]
+        let expired = e.expires_unix > 0 && e.expires_unix <= now_unix
+        let bad = has_bad_tsv_field(e.domain) || has_bad_tsv_field(e.path) || has_bad_tsv_field(e.name) || has_bad_tsv_field(e.value)
+        if !e.private_mode && !expired && !bad && !ck.is_public_suffix_domain(e.domain) && string_length(e.name) > 0 {
+            let flags = (if e.secure { 1 } else { 0 }) | (if e.http_only { 2 } else { 0 })
+            let row = e.domain + "\t" + e.path + "\t" + int_to_string(e.expires_unix) + "\t" + int_to_string(flags) + "\t" + int_to_string(e.same_site) + "\t" + e.name + "\t" + e.value + "\n"
+            out = out + row
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fun deserialize_persistent_jar(raw: String, now_unix: Int) -> List<CookieEntry> {
+    let out: List<CookieEntry> = []
+    let lines = split_char(raw, 10)
+    let n = list_length(lines)
+    let i = 0
+    while i < n {
+        let ln = lines[i]
+        let llen = string_length(ln)
+        if llen > 0 && string_char_at(ln, llen - 1) == 13 {
+            ln = string_slice_chars(ln, 0, llen - 1)
+        }
+        if string_length(ln) > 0 {
+            let cols = split_char(ln, 9)
+            if list_length(cols) == 7 {
+                let dom = cols[0]
+                let path = cols[1]
+                let exp = parse_int_decimal(cols[2])
+                let flags = parse_int_decimal(cols[3])
+                let ss = parse_int_decimal(cols[4])
+                let nm = cols[5]
+                let val = cols[6]
+                let expired = exp > 0 && exp <= now_unix
+                if !expired && !ck.is_public_suffix_domain(dom) && string_length(nm) > 0 && !has_bad_tsv_field(nm) && !has_bad_tsv_field(val) {
+                    out = list_append(out, CookieEntry(
+                        domain: dom, path: path, expires_unix: exp,
+                        secure: (flags & 1) != 0, http_only: (flags & 2) != 0,
+                        same_site: ss, name: nm, value: val, private_mode: false
+                    ))
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Strict privacy-lock isolation: normal context NEVER reads private cookies,
+// and private context NEVER leaks normal persisted cookies!
+pub fun cookie_header_for_request(
+    jar: List<CookieEntry>, req_host: String, req_path: String, is_https: Bool, is_private_ctx: Bool, now_unix: Int
+) -> String {
+    let out = ""
+    let n = list_length(jar)
+    let i = 0
+    while i < n {
+        let e = jar[i]
+        let expired = e.expires_unix > 0 && e.expires_unix <= now_unix
+        let privacy_ok = if is_private_ctx { e.private_mode } else { !e.private_mode }
+        let sec_ok = !e.secure || is_https
+        if privacy_ok && !expired && sec_ok && ck.cookie_domain_matches(req_host, e.domain) && cookie_path_matches(req_path, e.path) {
+            if out != "" { out = out + "; " }
+            out = out + e.name + "=" + e.value
+        }
+        i = i + 1
+    }
+    return out
+}

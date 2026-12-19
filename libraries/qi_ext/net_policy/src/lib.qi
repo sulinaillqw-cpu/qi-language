@@ -4,6 +4,9 @@ import qi_ext.net_policy.cookie_rfc6265 as ck
 import qi_ext.net_policy.http_pool_retry as hp
 import qi_ext.net_policy.wbi_sign_template as wb
 import qi_ext.net_policy.ghlink_v3_route as gh
+import qi_ext.net_policy.cookie_store as cs
+import qi_ext.net_policy.http_negotiate as hn
+import qi_ext.net_policy.tls13_error_map as tm
 
 pub fun net_policy_version() -> Int {
     return 300
@@ -48,4 +51,21 @@ pub fun replay_ghlink_code(
         jitter_ms: jit, traffic_class: cls, cur_track: cur, nat_symmetric: nat
     ))
     return d.track * 1000000 + d.fec_parity_pct * 10000 + d.reason_code
+}
+
+pub fun replay_http_negotiate_code(
+    alpn_mask: Int, h2_fail: Int, enc_mask: Int, status: Int, host_cls: Int, has_ref: Int, att: Int, is_https: Int
+) -> Int {
+    let d = hn.decide_http_negotiation(hn.HttpNegotiateFrame64(
+        alpn_offer_mask: alpn_mask, h2_fail_streak: h2_fail, encoding_offer_mask: enc_mask,
+        http_status: status, host_class: host_cls, has_referer: has_ref, attempt: att, is_https: is_https
+    ))
+    return d.action_code * 1000 + d.selected_proto * 100 + d.selected_encoding * 10 + d.send_referer
+}
+
+pub fun replay_tls13_err_code(code: Int) -> Int {
+    let d = tm.map_tls13_error(tm.Tls13ErrorFrame32(
+        jin_err_code: code, reserved0: 0, reserved1: 0, reserved2: 0
+    ))
+    return d.fatal_close * 100000 + d.retryable * 10000 + d.ui_code
 }

@@ -1,0 +1,78 @@
+import qi_ext.boot_policy as bp
+
+pub fun main() {
+    // 1. Authorized DESKTOP boot
+    let d1 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 0, version_rollback: 0, requested_mode: bp.OS_DESKTOP,
+        req_cap_mask: 27, allowed_cap_mask: 31, memory_mb: 8192, hw_fault_flags: 0
+    ))
+    assert(d1.action == bp.BOOT_ALLOW && d1.target_os_id == bp.OS_DESKTOP && d1.granted_cap_mask == 27 && d1.reason_code == 8509)
+
+    // 2. Unsigned image -> DENY (8501), target=NONE_HALT, caps=0
+    let d2 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 0, key_revoked: 0, version_rollback: 0, requested_mode: bp.OS_DESKTOP,
+        req_cap_mask: 8, allowed_cap_mask: 31, memory_mb: 8192, hw_fault_flags: 0
+    ))
+    assert(d2.action == bp.BOOT_DENY && d2.target_os_id == 0 && d2.granted_cap_mask == 0 && d2.reason_code == 8501)
+
+    // 3. Revoked key -> DENY (8502)
+    let d3 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 1, version_rollback: 0, requested_mode: bp.OS_DESKTOP,
+        req_cap_mask: 8, allowed_cap_mask: 31, memory_mb: 8192, hw_fault_flags: 0
+    ))
+    assert(d3.action == bp.BOOT_DENY && d3.reason_code == 8502)
+
+    // 4. Anti-rollback -> DENY (8503)
+    let d4 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 0, version_rollback: 1, requested_mode: bp.OS_CONSOLE,
+        req_cap_mask: 2, allowed_cap_mask: 31, memory_mb: 4096, hw_fault_flags: 0
+    ))
+    assert(d4.action == bp.BOOT_DENY && d4.reason_code == 8503)
+
+    // 5. Capability escalation (MMIO requested when disallowed) -> DENY (8504)
+    let d5 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 0, version_rollback: 0, requested_mode: bp.OS_DESKTOP,
+        req_cap_mask: 12, allowed_cap_mask: 11, memory_mb: 8192, hw_fault_flags: 0
+    ))
+    assert(d5.action == bp.BOOT_DENY && d5.reason_code == 8504)
+
+    // 6. GPU fault on DESKTOP -> SAFE_MODE CONSOLE (8505)
+    let d6 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 0, version_rollback: 0, requested_mode: bp.OS_DESKTOP,
+        req_cap_mask: 8, allowed_cap_mask: 31, memory_mb: 8192, hw_fault_flags: bp.HW_FAULT_GPU
+    ))
+    assert(d6.action == bp.BOOT_SAFE_MODE && d6.target_os_id == bp.OS_CONSOLE && d6.reason_code == 8505)
+
+    // 7. Low memory (<1024 MiB) on DESKTOP -> SAFE_MODE CONSOLE (8506)
+    let d7 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 0, version_rollback: 0, requested_mode: bp.OS_DESKTOP,
+        req_cap_mask: 8, allowed_cap_mask: 31, memory_mb: 512, hw_fault_flags: 0
+    ))
+    assert(d7.action == bp.BOOT_SAFE_MODE && d7.target_os_id == bp.OS_CONSOLE && d7.reason_code == 8506)
+
+    // 8. AI_HEADLESS authorized boot (8508)
+    let d8 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 0, version_rollback: 0, requested_mode: bp.OS_AI_HEADLESS,
+        req_cap_mask: 17, allowed_cap_mask: 31, memory_mb: 16384, hw_fault_flags: 0
+    ))
+    assert(d8.action == bp.BOOT_ALLOW && d8.target_os_id == bp.OS_AI_HEADLESS && d8.granted_cap_mask == 17 && d8.reason_code == 8508)
+
+    // 9. Recovery mode -> SAFE_MODE RECOVERY with 0 caps (8507)
+    let d9 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 0, version_rollback: 0, requested_mode: bp.OS_RECOVERY,
+        req_cap_mask: 31, allowed_cap_mask: 31, memory_mb: 2048, hw_fault_flags: 0
+    ))
+    assert(d9.action == bp.BOOT_SAFE_MODE && d9.target_os_id == bp.OS_RECOVERY && d9.granted_cap_mask == 0 && d9.reason_code == 8507)
+
+    // 10. Storage fault -> SAFE_MODE RECOVERY (8511)
+    let d10 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 0, version_rollback: 0, requested_mode: bp.OS_DESKTOP,
+        req_cap_mask: 8, allowed_cap_mask: 31, memory_mb: 8192, hw_fault_flags: bp.HW_FAULT_STORAGE
+    ))
+    assert(d10.action == bp.BOOT_SAFE_MODE && d10.target_os_id == bp.OS_RECOVERY && d10.reason_code == 8511)
+
+    assert(bp.boot_policy_cap_mask_name(bp.CAP_AI_BRIDGE) == "ai_bridge")
+    assert(bp.replay_boot_code(1, 0, 0, 1, 27, 31, 8192, 0) == 11278509)
+
+    println("BOOT_POLICY_V55_ALL_OK")
+}

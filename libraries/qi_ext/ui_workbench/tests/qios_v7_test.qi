@@ -76,5 +76,75 @@ pub fun main() {
     let bin_neg = q7.bin_frame_encode(b_neg)
     assert(q7.bin_frame_verify(bin_neg))
 
+    // 7. V55.0 Flagship Desktop Extensions: 4 themes, material/motion, reduced-motion, IME & mouse, A11y, text measure
+    let s_cv = q7.style_chuxue_vermilion()
+    let s_cs = q7.style_chuxue_pure_snow()
+    let s_pw = q7.style_pure_white_minimal()
+    let s_ob = q7.style_obsidian_dark()
+    assert(s_cv.radius_px == 12 && s_cs.pad_x == 18 && s_pw.bg_rgba == 0xFFFFFFFF && s_ob.bg_rgba == 0x0B0F17FF)
+
+    let m_cv = q7.material_for_theme(q7.THEME_CHUXUE_VERMILION, 0)
+    let m_cv_rm = q7.material_for_theme(q7.THEME_CHUXUE_VERMILION, 1)
+    let m_cs = q7.material_for_theme(q7.THEME_CHUXUE_PURE_SNOW, 0)
+    let m_pw = q7.material_for_theme(q7.THEME_PURE_WHITE_MINIMAL, 0)
+    let m_ob = q7.material_for_theme(q7.THEME_OBSIDIAN_DARK, 0)
+    assert(m_cv.shadow_layers == 2 && m_cv.blur_level == 2 && m_cv.motion_ms_max == 260)
+    assert(m_cv_rm.reduced_motion == 1 && m_cv_rm.motion_ms_max == 0 && m_cv_rm.spring_stiffness == 0 && m_cv_rm.blur_level == 1)
+    assert(m_cs.theme_id == 2 && m_pw.shadow_layers == 1 && m_pw.blur_level == 0 && m_ob.blur_level == 3)
+
+    // Desktop & IME events (preedit must NOT set COMMIT bit 8; commit MUST set COMMIT bit 8!)
+    let ev_pre = q7.guard_qios_v7_desktop_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_IME_PREEDIT, node_id: 20, callback_id: 401, x: 0, y: 0, bounds_ok: 1, stale_gen: 0, draft_protected: 1
+    ))
+    assert(ev_pre.allow == 1 && ev_pre.dirty_flags == 1 && ev_pre.reason_code == 7111)
+    let ev_com = q7.guard_qios_v7_desktop_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_IME_COMMIT, node_id: 20, callback_id: 402, x: 0, y: 0, bounds_ok: 1, stale_gen: 0, draft_protected: 1
+    ))
+    assert(ev_com.allow == 1 && ev_com.dirty_flags == 9 && ev_com.reason_code == 7112)
+    let ev_hov_oob = q7.guard_qios_v7_desktop_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_HOVER, node_id: 20, callback_id: 403, x: -1, y: 0, bounds_ok: 0, stale_gen: 0, draft_protected: 0
+    ))
+    assert(ev_hov_oob.allow == 0 && ev_hov_oob.reason_code == 7007)
+    let ev_ctx = q7.guard_qios_v7_desktop_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_CONTEXT, node_id: 20, callback_id: 404, x: 50, y: 60, bounds_ok: 1, stale_gen: 0, draft_protected: 0
+    ))
+    assert(ev_ctx.allow == 1 && ev_ctx.reason_code == 7108)
+    let ev_whl = q7.guard_qios_v7_desktop_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_WHEEL, node_id: 20, callback_id: 405, x: 50, y: 60, bounds_ok: 1, stale_gen: 0, draft_protected: 0
+    ))
+    assert(ev_whl.allow == 1 && ev_whl.dirty_flags == 5 && ev_whl.reason_code == 7109)
+    let ev_drg = q7.guard_qios_v7_desktop_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_DRAG, node_id: 20, callback_id: 406, x: 80, y: 90, bounds_ok: 1, stale_gen: 0, draft_protected: 0
+    ))
+    assert(ev_drg.allow == 1 && ev_drg.dirty_flags == 3 && ev_drg.reason_code == 7110)
+
+    // Text measure callback + A11y focus ring + Material binary ops (8, 9, 10)
+    let mreq = q7.TextMeasureReq32(
+        node_id: 99, text_off: 0, text_len: 15, max_width_px: 320, font_px: 15, font_weight: 500,
+        line_h_px: 22, wrap_mode: 2, req_flags: 1, seq_id: 7, reserved0: 0
+    )
+    let mresp = q7.TextMeasureResp32(
+        node_id: 99, seq_id: 7, measured_w_px: 140, measured_h_px: 44, baseline_px: 18,
+        line_count: 2, overflow_flags: 0, status: 0, caret_x_px: 64, reserved0: 0
+    )
+    let base_bx = q7.LayoutBox(node_id: 99, x: 10, y: 20, w: 100, h: 24)
+    let adj_bx = q7.apply_text_measure_to_box(base_bx, mresp, 28)
+    assert(adj_bx.w == 140 && adj_bx.h == 44)
+    let a11y = q7.A11yFocusNode32(
+        node_id: 99, aria_role: q7.ARIA_ROLE_TEXTBOX, tab_index: 0, focus_order: 3,
+        focus_ring_rgba: 0xD93829FF, focus_ring_px: 2, a11y_flags: 8, reserved0: 0,
+        label_span_off: 0, label_span_len: 15, reserved1: 0
+    )
+    let b_ext = q7.bin_frame_new(44, 1920, 1080, q7.QIOS7_FLAG_INCREMENTAL)
+    b_ext = q7.bin_emit_material(b_ext, 99, 1, m_cv)
+    b_ext = q7.bin_emit_a11y(b_ext, a11y)
+    b_ext = q7.bin_emit_text_measure_req(b_ext, mreq)
+    let bin_ext = q7.bin_frame_encode(b_ext)
+    assert(q7.bin_frame_verify(bin_ext))
+    assert(list_length(bin_ext) == 32 + 3 * 32)
+    assert((bin_ext[32] & 255) == q7.BIN_OP_SET_MATERIAL)
+    assert((bin_ext[64] & 255) == q7.BIN_OP_SET_A11Y)
+    assert((bin_ext[96] & 255) == q7.BIN_OP_TEXT_MEASURE_REQ)
+
     println("QIOS_V7_ABI_OK")
 }

@@ -6079,6 +6079,280 @@ func find_jin_dir() -> Bytes
     return ""
 end
 
+func parse_baremetal_caps_csv(csv: Bytes) -> Int
+    var n: Int = byte_count(csv)
+    if n == 0 then
+        return 0
+    end
+    var mask: Int = 0
+    var pos: Int = 0
+    while pos < n do
+        var end_p: Int = pos
+        while end_p < n and to_int(byte_at(csv, end_p)) != 44 do
+            end_p = end_p + 1
+        end
+        if end_p > pos then
+            var tok: Bytes = slice_bytes(csv, pos, end_p)
+            if str_eq(tok, "net_outbound") then
+                mask = bit_or(mask, 1)
+            else
+                if str_eq(tok, "storage_write") then
+                    mask = bit_or(mask, 2)
+                else
+                    if str_eq(tok, "device_mmio") then
+                        mask = bit_or(mask, 4)
+                    else
+                        if str_eq(tok, "ui_surface") then
+                            mask = bit_or(mask, 8)
+                        else
+                            if str_eq(tok, "ai_bridge") then
+                                mask = bit_or(mask, 16)
+                            else
+                                if not str_eq(tok, "none") then
+                                    return -1
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        pos = end_p + 1
+    end
+    return mask
+end
+
+func build_manifest_hdr(art_sha: Bytes, pver: Bytes, caps_csv: Bytes, caps_mask: Int, sig_st: Bytes, key_id: Bytes) -> Bytes
+    var h: Bytes = concat2("//@@BINDGEN:manifest=", art_sha)
+    h = concat3(h, "|", pver)
+    h = concat3(h, "|", caps_csv)
+    h = concat3(h, "|", int_bytes(caps_mask))
+    h = concat3(h, "|", sig_st)
+    h = concat3(h, "|", key_id)
+    return concat2(h, "\n")
+end
+
+func json_append_escaped(out: Buffer, pos_b: Buffer, s: Bytes) -> Unit
+    var p: Int = load_int(pos_b, 0)
+    buffer_set(out, p, to_byte(34))
+    p = p + 1
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        var b: Int = to_int(byte_at(s, i))
+        if b == 34 or b == 92 then
+            buffer_set(out, p, to_byte(92))
+            buffer_set(out, p + 1, to_byte(b))
+            p = p + 2
+        else
+            if b == 10 then
+                buffer_set(out, p, to_byte(92))
+                buffer_set(out, p + 1, to_byte(110))
+                p = p + 2
+            else
+                if b == 13 then
+                    buffer_set(out, p, to_byte(92))
+                    buffer_set(out, p + 1, to_byte(114))
+                    p = p + 2
+                else
+                    if b == 9 then
+                        buffer_set(out, p, to_byte(92))
+                        buffer_set(out, p + 1, to_byte(116))
+                        p = p + 2
+                    else
+                        buffer_set(out, p, to_byte(b))
+                        p = p + 1
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+    buffer_set(out, p, to_byte(34))
+    store_int(pos_b, 0, p + 1)
+end
+
+func spec_buf_append_bytes(out: Buffer, pos_b: Buffer, s: Bytes) -> Unit
+    var p: Int = load_int(pos_b, 0)
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        buffer_set(out, p + i, byte_at(s, i))
+        i = i + 1
+    end
+    store_int(pos_b, 0, p + n)
+end
+
+func cmd_spec_to_replay(ac: Int) -> Int
+    var spec_p: Bytes = ""
+    var fn_p: Bytes = ""
+    var out_p: Bytes = ""
+    var src_p: Bytes = ""
+    var do_verify: Bool = false
+    var i: Int = 1
+    while i < ac do
+        var a: Bytes = get_arg(i)
+        if str_eq(a, "--help") or str_eq(a, "-h") then
+            out_ln("Usage: qi-native spec-to-replay <spec.tsv> --fn <name> [-o <out.jsonl>] [--source <policy.qi>] [--verify]")
+            out_ln("  Row format: <id><TAB><args_csv><TAB><expected>[<TAB><expected_outcome>]")
+            return 0
+        end
+        if str_eq(a, "--fn") and i + 1 < ac then
+            fn_p = get_arg(i + 1)
+            i = i + 2
+        else
+            if (str_eq(a, "-o") or str_eq(a, "--out")) and i + 1 < ac then
+                out_p = get_arg(i + 1)
+                i = i + 2
+            else
+                if str_eq(a, "--source") and i + 1 < ac then
+                    src_p = get_arg(i + 1)
+                    i = i + 2
+                else
+                    if str_eq(a, "--verify") then
+                        do_verify = true
+                        i = i + 1
+                    else
+                        if starts_with(a, "-") then
+                            err_ln(concat2("ERR: unknown spec-to-replay flag: ", a))
+                            return 2
+                        end
+                        spec_p = a
+                        i = i + 1
+                    end
+                end
+            end
+        end
+    end
+    if byte_count(spec_p) == 0 or byte_count(fn_p) == 0 then
+        err_ln("Usage: qi-native spec-to-replay <spec.tsv> --fn <name> [-o <out.jsonl>] [--source <policy.qi>] [--verify]")
+        return 2
+    end
+    if not fs.fs_exists(spec_p) then
+        err_ln(concat2("ERR: spec-to-replay input not found: ", spec_p))
+        return 2
+    end
+    if do_verify and byte_count(src_p) == 0 then
+        err_ln("ERR: spec-to-replay --verify requires --source <policy.qi>")
+        return 2
+    end
+    var raw: Bytes = read_file_bytes(spec_p)
+    var rlen: Int = byte_count(raw)
+    var out_cap: Int = rlen * 4 + 4096
+    if out_cap < 65536 then
+        out_cap = 65536
+    end
+    var out_b: Buffer = buffer_new(out_cap)
+    var pos_b: Buffer = buffer_new(8)
+    store_int(pos_b, 0, 0)
+    var line_no: Int = 0
+    var row_cnt: Int = 0
+    var lp: Int = 0
+    while lp <= rlen do
+        var le: Int = lp
+        while le < rlen and to_int(byte_at(raw, le)) != 10 do
+            le = le + 1
+        end
+        line_no = line_no + 1
+        var line_end: Int = le
+        if line_end > lp and to_int(byte_at(raw, line_end - 1)) == 13 then
+            line_end = line_end - 1
+        end
+        if line_end > lp then
+            var ln_s: Bytes = slice_bytes(raw, lp, line_end)
+            if to_int(byte_at(ln_s, 0)) != 35 then
+                var lsz: Int = byte_count(ln_s)
+                var t1: Int = -1
+                var t2: Int = -1
+                var t3: Int = -1
+                var k: Int = 0
+                while k < lsz do
+                    if to_int(byte_at(ln_s, k)) == 9 then
+                        if t1 < 0 then
+                            t1 = k
+                        else
+                            if t2 < 0 then
+                                t2 = k
+                            else
+                                if t3 < 0 then
+                                    t3 = k
+                                end
+                            end
+                        end
+                    end
+                    k = k + 1
+                end
+                if t1 <= 0 or t2 < t1 + 1 then
+                    err_ln(concat3("ERR: spec-to-replay line ", int_bytes(line_no), ": expected <id><TAB><args_csv><TAB><expected>[<TAB><outcome>]"))
+                    return 2
+                end
+                var cid: Bytes = slice_bytes(ln_s, 0, t1)
+                var args_s: Bytes = slice_bytes(ln_s, t1 + 1, t2)
+                var exp_s: Bytes = ""
+                var outc_s: Bytes = "ok"
+                if t3 >= 0 then
+                    exp_s = slice_bytes(ln_s, t2 + 1, t3)
+                    if t3 + 1 < lsz then
+                        outc_s = slice_bytes(ln_s, t3 + 1, lsz)
+                    end
+                else
+                    exp_s = slice_bytes(ln_s, t2 + 1, lsz)
+                end
+                if byte_count(exp_s) == 0 then
+                    err_ln(concat3("ERR: spec-to-replay line ", int_bytes(line_no), ": empty expected value"))
+                    return 2
+                end
+                spec_buf_append_bytes(out_b, pos_b, "{\"id\":")
+                json_append_escaped(out_b, pos_b, cid)
+                spec_buf_append_bytes(out_b, pos_b, ",\"function\":")
+                json_append_escaped(out_b, pos_b, fn_p)
+                spec_buf_append_bytes(out_b, pos_b, ",\"args\":[")
+                spec_buf_append_bytes(out_b, pos_b, args_s)
+                spec_buf_append_bytes(out_b, pos_b, "],\"expected\":")
+                spec_buf_append_bytes(out_b, pos_b, exp_s)
+                spec_buf_append_bytes(out_b, pos_b, ",\"expected_outcome\":")
+                json_append_escaped(out_b, pos_b, outc_s)
+                spec_buf_append_bytes(out_b, pos_b, "}\n")
+                row_cnt = row_cnt + 1
+            end
+        end
+        lp = le + 1
+    end
+    if row_cnt == 0 then
+        err_ln("ERR: spec-to-replay produced 0 rows")
+        return 2
+    end
+    var out_bytes: Bytes = buffer_bytes(out_b, 0, load_int(pos_b, 0))
+    var target_jsonl: Bytes = out_p
+    var rm_tmp: Bool = false
+    if do_verify and byte_count(target_jsonl) == 0 then
+        target_jsonl = concat2(spec_p, ".verify_tmp.jsonl")
+        rm_tmp = true
+    end
+    if byte_count(target_jsonl) > 0 then
+        var wr: Int = fm.write_file_overwrite(target_jsonl, out_bytes)
+        if wr != 0 then
+            err_ln(concat2("ERR: spec-to-replay failed writing ", target_jsonl))
+            return 4
+        end
+        if not do_verify then
+            out_ln(concat3("SPEC_TO_REPLAY_OK rows=", int_bytes(row_cnt), concat2(" out=", target_jsonl)))
+            return 0
+        end
+        var rc_v: Int = cmd_replay(src_p, "", target_jsonl, fn_p, 1, true, true, true)
+        if rm_tmp then
+            var _rm: Int = fs.fs_unlink(target_jsonl)
+        end
+        return rc_v
+    end
+    out_s(out_bytes)
+    return 0
+end
+
+func cmd_bindgen_usage() -> Bytes
+    return "Usage: qi-native bindgen <source.qi> [--lang jin-bridge|manifest-json|c|rust|all] [-o|--out-dir <path>] [--stdlib-prefix <pfx>] [--artifact <file.lybc>] [--policy-version <ver>] [--caps <csv>] [--sig-status <verified|unsigned|revoked|untrusted|unchecked>] [--key-id <hex>]"
+end
+
 func cmd_build_aot_target(lybc_path: Bytes, out_path: Bytes, target: Bytes, entry_fn: Bytes) -> Int
     var gen_exe: Bytes = find_exe_sibling("qi_lybc_aot_to_jin.exe")
     if not fs.fs_exists(gen_exe) then
@@ -6089,8 +6363,9 @@ func cmd_build_aot_target(lybc_path: Bytes, out_path: Bytes, target: Bytes, entr
     var slim_src: Bytes = concat2(root, "\\native_bootstrap\\jin_runtime\\qi_aot_runtime_slim.lyi")
     var lyi_out: Bytes = out_path
     var gen_mode: Bytes = "app"
-    if str_eq(target, "baremetal") then
-        gen_mode = "baremetal"
+    var is_bm_t: Bool = str_eq(target, "baremetal") or str_eq(target, "baremetal-x64") or str_eq(target, "baremetal-arm64")
+    if is_bm_t then
+        gen_mode = target
     else
         if str_eq(target, "dll") then
             gen_mode = "dll"
@@ -6121,7 +6396,7 @@ func cmd_build_aot_target(lybc_path: Bytes, out_path: Bytes, target: Bytes, entr
         end
         return 4
     end
-    if str_eq(target, "aot-jin") or str_eq(target, "baremetal") then
+    if str_eq(target, "aot-jin") or is_bm_t then
         if load_int(m1, 8) > 0 then
             out_s(buffer_bytes(so1, 0, load_int(m1, 8)))
         end
@@ -8008,7 +8283,7 @@ func main() -> Int
     end
     if str_eq(cmd, "bindgen") then
         if ac < 2 or str_eq(get_arg(1), "--help") or str_eq(get_arg(1), "-h") then
-            out_ln("Usage: qi-native bindgen <source.qi> [--lang jin-bridge|manifest-json|c|rust|all] [-o|--out-dir <path>] [--stdlib-prefix <pfx>] [--artifact <file.lybc>] [--policy-version <ver>]")
+            out_ln(cmd_bindgen_usage())
             if ac < 2 then return 2 end
             return 0
         end
@@ -8018,11 +8293,14 @@ func main() -> Int
         var out_g: Bytes = ""
         var art_g: Bytes = ""
         var pver_g: Bytes = ""
+        var caps_g: Bytes = ""
+        var sig_st_g: Bytes = "unchecked"
+        var key_id_g: Bytes = ""
         var gi: Int = 1
         while gi < ac do
             var a: Bytes = get_arg(gi)
             if str_eq(a, "--help") or str_eq(a, "-h") then
-                out_ln("Usage: qi-native bindgen <source.qi> [--lang jin-bridge|manifest-json|c|rust|all] [-o|--out-dir <path>] [--stdlib-prefix <pfx>] [--artifact <file.lybc>] [--policy-version <ver>]")
+                out_ln(cmd_bindgen_usage())
                 return 0
             end
             if str_eq(a, "--stdlib-prefix") and gi + 1 < ac then
@@ -8033,25 +8311,40 @@ func main() -> Int
                     pver_g = get_arg(gi + 1)
                     gi = gi + 2
                 else
-                    if str_eq(a, "--artifact") and gi + 1 < ac then
-                        art_g = get_arg(gi + 1)
+                    if str_eq(a, "--caps") and gi + 1 < ac then
+                        caps_g = get_arg(gi + 1)
                         gi = gi + 2
                     else
-                        if str_eq(a, "--lang") and gi + 1 < ac then
-                            lang_g = get_arg(gi + 1)
+                        if str_eq(a, "--sig-status") and gi + 1 < ac then
+                            sig_st_g = get_arg(gi + 1)
                             gi = gi + 2
                         else
-                            if (str_eq(a, "-o") or str_eq(a, "--out-dir")) and gi + 1 < ac then
-                                out_g = get_arg(gi + 1)
+                            if str_eq(a, "--key-id") and gi + 1 < ac then
+                                key_id_g = get_arg(gi + 1)
                                 gi = gi + 2
                             else
-                                if starts_with(a, "-") then
-                                    err_ln(concat2("ERR: unknown bindgen flag: ", a))
-                                    err_ln("Usage: qi-native bindgen <source.qi> [--lang jin-bridge|manifest-json|c|rust|all] [-o|--out-dir <path>] [--stdlib-prefix <pfx>] [--artifact <file.lybc>] [--policy-version <ver>]")
-                                    return 2
+                                if str_eq(a, "--artifact") and gi + 1 < ac then
+                                    art_g = get_arg(gi + 1)
+                                    gi = gi + 2
+                                else
+                                    if str_eq(a, "--lang") and gi + 1 < ac then
+                                        lang_g = get_arg(gi + 1)
+                                        gi = gi + 2
+                                    else
+                                        if (str_eq(a, "-o") or str_eq(a, "--out-dir")) and gi + 1 < ac then
+                                            out_g = get_arg(gi + 1)
+                                            gi = gi + 2
+                                        else
+                                            if starts_with(a, "-") then
+                                                err_ln(concat2("ERR: unknown bindgen flag: ", a))
+                                                err_ln(cmd_bindgen_usage())
+                                                return 2
+                                            end
+                                            fpath_g = a
+                                            gi = gi + 1
+                                        end
+                                    end
                                 end
-                                fpath_g = a
-                                gi = gi + 1
                             end
                         end
                     end
@@ -8060,11 +8353,20 @@ func main() -> Int
         end
         if byte_count(fpath_g) == 0 then
             err_ln("ERR: bindgen requires a <source.qi> file")
-            err_ln("Usage: qi-native bindgen <source.qi> [--lang jin-bridge|manifest-json|c|rust|all] [-o|--out-dir <path>] [--stdlib-prefix <pfx>] [--artifact <file.lybc>] [--policy-version <ver>]")
+            err_ln(cmd_bindgen_usage())
             return 2
         end
         if ends_with(fpath_g, ".lybc") then
             err_ln("ERR: bindgen expects a .qi source file, not .lybc (pass .lybc via --artifact <file.lybc>)")
+            return 2
+        end
+        var caps_mask_g: Int = parse_baremetal_caps_csv(caps_g)
+        if caps_mask_g < 0 then
+            err_ln(concat2("ERR: unknown baremetal capability in --caps: ", caps_g))
+            return 2
+        end
+        if not str_eq(sig_st_g, "unchecked") and not str_eq(sig_st_g, "verified") and not str_eq(sig_st_g, "unsigned") and not str_eq(sig_st_g, "revoked") and not str_eq(sig_st_g, "untrusted") then
+            err_ln(concat2("ERR: invalid --sig-status: ", sig_st_g))
             return 2
         end
         if str_eq(lang_g, "c") or str_eq(lang_g, "rust") or str_eq(lang_g, "rust-bridge") then
@@ -8092,11 +8394,7 @@ func main() -> Int
             end
         end
         if str_eq(lang_g, "manifest-json") or str_eq(lang_g, "manifest") then
-            if byte_count(pver_g) > 0 then
-                hdr_g = concat3("//@@BINDGEN:manifest=", concat3(art_sha_g, "|", pver_g), "\n")
-            else
-                hdr_g = concat3("//@@BINDGEN:manifest=", art_sha_g, "\n")
-            end
+            hdr_g = build_manifest_hdr(art_sha_g, pver_g, caps_g, caps_mask_g, sig_st_g, key_id_g)
         end
         var sbuf_g: Buffer = build_bundled_source(fpath_g, hdr_g, slb_g)
         var rlb_g: Buffer = buffer_new(8)
@@ -8118,10 +8416,7 @@ func main() -> Int
             var _w2: Int = fm.write_file_overwrite(concat2(out_g, "/bridge.h"), ext.emit_bindgen_c_or_rust(raw_all, "c"))
             var _w3: Int = fm.write_file_overwrite(concat2(out_g, "/bridge.rs"), ext.emit_bindgen_c_or_rust(raw_all, "rust"))
             var msb_g: Buffer = buffer_new(8)
-            var ms_hdr_g: Bytes = concat3("//@@BINDGEN:manifest=", art_sha_g, "\n")
-            if byte_count(pver_g) > 0 then
-                ms_hdr_g = concat3("//@@BINDGEN:manifest=", concat3(art_sha_g, "|", pver_g), "\n")
-            end
+            var ms_hdr_g: Bytes = build_manifest_hdr(art_sha_g, pver_g, caps_g, caps_mask_g, sig_st_g, key_id_g)
             var ms_in: Buffer = build_bundled_source(fpath_g, ms_hdr_g, msb_g)
             var mrl_g: Buffer = buffer_new(8)
             var mr_g: Buffer = invoke_qic_str_fn(qic_g, "bindgen_jin_entry", ms_in, load_int(msb_g, 0), mrl_g)
@@ -8254,6 +8549,9 @@ func main() -> Int
             end
         end
         return 0
+    end
+    if str_eq(cmd, "spec-to-replay") then
+        return cmd_spec_to_replay(ac)
     end
     if str_eq(cmd, "export-jqf1") then
         return cmd_export_jqcr1(ac)

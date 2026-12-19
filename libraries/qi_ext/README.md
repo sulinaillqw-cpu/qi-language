@@ -8,7 +8,7 @@ Qi separates its library ecosystem into **three strict layers** so the language 
 | **Layer 2 · Official External Libraries (`qi_ext`)** | `libraries/qi_ext/*` | **No (0 bytes embedded)** | Official reusable domain libraries & node packs compiled/loaded on demand or signed as Ed25519 `.qicart v3` cartridges |
 | **Layer 3 · Community / Project Node Packs** | External repos / `qi hub` | **No** | Application-specific business rules, AI guardrails, and signed policy cartridges |
 
-## Included Official Packages (v3.2.3-native, 13/13 Zero-Rust Native)
+## Included Official Packages (v3.2.3-native + lianyiOS V55.0, 14/14 Zero-Rust Native)
 
 1. **`code_lint/`** — Deterministic 14-language corpus quality gate.
 2. **`curriculum/`** — Deterministic training data-ratio, anomaly halt/rollback, and disk-space policy brain.
@@ -23,11 +23,12 @@ Qi separates its library ecosystem into **three strict layers** so the language 
 11. **`audio_guard/`** — Audio recognition `音频裁决48` 48B zero-copy `UNKNOWN` abstention + V1→V2 enum bridge + tone distinction.
 12. **`corpus_contract/` (authoritative production contract)** — Frozen Lianyi v60 `JQC1 v1` admission contract (`modality`/`domain_id` 0..10, `CorpusAdmissionOut` 32B, `MechWeightOut` 32B, `@不变量(前四项和 = 100)`, hard `VAL_SPLIT`/`NEG_IMMUNE`/`quality<2500` invariants).
 13. **`corpus_schema/` (customizable general template)** — General-purpose Chinese corpus template (`8100..8107`) with `机制配额权重32` (`@不变量(权重和 = 10)`). Use **`corpus_contract/`** when interoperating with frozen Lianyi v60 `JQC1 v1`.
+14. **`boot_policy/` (lianyiOS V55.0 `BOOT_POLICY` contract)** — Standard `BootPolicyFrame64` → `BootPolicyDecision32` fail-closed Ed25519 signature/revocation/rollback + capability bitmask (`net_outbound`/`storage_write`/`device_mmio`/`ui_surface`/`ai_bridge`) + target OS ID (`DESKTOP=1`/`CONSOLE=2`/`AI_HEADLESS=3`/`RECOVERY=4`) + `spec_boot_policy.tsv` (`spec-to-replay` 14/14).
 
 ## Testing Every External Library (0% Rust / 0% Python)
 
 ```powershell
-foreach ($pkg in @("hanzi5","compute_policy","curriculum","code_lint","guardrails","ui_workbench","agent_core","net_policy","zh_tn","speech_guard","audio_guard","corpus_schema","corpus_contract")) {
+foreach ($pkg in @("hanzi5","compute_policy","curriculum","code_lint","guardrails","ui_workbench","agent_core","net_policy","zh_tn","speech_guard","audio_guard","corpus_schema","corpus_contract","boot_policy")) {
     native_bootstrap\out\qi-native.exe test "libraries\qi_ext\$pkg" --no-cache
 }
 ```

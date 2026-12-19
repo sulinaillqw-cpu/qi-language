@@ -1,0 +1,16 @@
+# Sample state x event specification table for `qi-native spec-to-replay`
+# Format: case_id<TAB>arg0,arg1,...<TAB>expected_int[<TAB>expected_outcome]
+bp01_desktop_ok	1,0,0,1,27,31,8192,0	11278509
+bp02_unsigned_deny	0,0,0,1,8,31,8192,0	8501
+bp03_revoked_deny	1,1,0,1,8,31,8192,0	8502
+bp04_rollback_deny	1,0,1,2,2,31,4096,0	8503
+bp05_cap_escalation_deny	1,0,0,1,12,11,8192,0	8504
+bp06_unknown_cap_deny	1,0,0,1,64,64,8192,0	8504
+bp07_gpu_fault_safe_console	1,0,0,1,8,31,8192,1	22028505
+bp08_low_mem_safe_console	1,0,0,1,8,31,512,0	22028506
+bp09_recovery_ok	1,0,0,4,31,31,2048,0	24008507
+bp10_ai_headless_ok	1,0,0,3,17,31,16384,0	13178508
+bp11_console_ok	1,0,0,2,3,31,2048,0	12038510
+bp12_storage_fault_recovery	1,0,0,1,8,31,8192,2	24008511
+bp13_tiny_ram_recovery	1,0,0,3,16,31,128,0	24008512
+bp14_invalid_mode_deny	1,0,0,9,0,31,8192,0	8599

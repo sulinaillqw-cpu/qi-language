@@ -1,0 +1,5 @@
+[package]
+name = "qi_ext_boot_policy"
+version = "1.0.0"
+edition = "2026"
+description = "lianyiOS V55.0 BOOT_POLICY standard decision contract, target OS IDs, capability bitmask & fail-closed signature verification policy"

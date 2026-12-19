@@ -2,6 +2,9 @@ import qi_ext.net_policy.cookie_rfc6265 as ck
 import qi_ext.net_policy.http_pool_retry as hp
 import qi_ext.net_policy.wbi_sign_template as wb
 import qi_ext.net_policy.ghlink_v3_route as gh
+import qi_ext.net_policy.cookie_store as cs
+import qi_ext.net_policy.http_negotiate as hn
+import qi_ext.net_policy.tls13_error_map as tm
 
 pub fun main() {
     // ---- 1. RFC 6265 Cookie Isolation ----
@@ -121,5 +124,66 @@ pub fun main() {
     ))
     assert(g_dead.track == 0 && g_dead.reason_code == 9001)
 
-    println("NET_POLICY_V30_ALL_4_OK")
+    // ---- 5. V55.0 Cookie Persistence & Privacy-Lock Isolation ----
+    let jar = [
+        cs.CookieEntry(domain: "example.com", path: "/app", expires_unix: 2000, secure: true, http_only: true, same_site: 1, name: "sid", value: "abc", private_mode: false),
+        cs.CookieEntry(domain: "example.com", path: "/app", expires_unix: 2000, secure: true, http_only: true, same_site: 2, name: "priv", value: "secret", private_mode: true),
+        cs.CookieEntry(domain: "example.com", path: "/", expires_unix: 900, secure: false, http_only: false, same_site: 1, name: "old", value: "dead", private_mode: false),
+        cs.CookieEntry(domain: "com", path: "/", expires_unix: 5000, secure: true, http_only: false, same_site: 1, name: "bad", value: "ps", private_mode: false)
+    ]
+    let ser = cs.serialize_persistent_jar(jar, 1000)
+    assert(string_contains(ser, "sid\tabc"))
+    assert(!string_contains(ser, "secret"))
+    assert(!string_contains(ser, "dead"))
+    assert(!string_contains(ser, "bad"))
+    let loaded = cs.deserialize_persistent_jar(ser, 1000)
+    assert(list_length(loaded) == 1 && loaded[0].name == "sid" && loaded[0].secure && loaded[0].http_only && !loaded[0].private_mode)
+    assert(cs.cookie_header_for_request(jar, "api.example.com", "/app/home", true, false, 1000) == "sid=abc")
+    assert(cs.cookie_header_for_request(jar, "api.example.com", "/app/home", true, true, 1000) == "priv=secret")
+    assert(cs.cookie_header_for_request(jar, "api.example.com", "/app/home", false, false, 1000) == "")
+
+    // ---- 6. V55.0 ALPN H2->H1, Brotli/Gzip, Referer & WAF 412 (`api.bilibili.com`) ----
+    assert(hn.classify_referer_host_class("api.bilibili.com") == hn.HOST_BILIBILI_API)
+    assert(hn.classify_referer_host_class("sub.api.bilibili.com") == hn.HOST_BILIBILI_API)
+    let n_bili = hn.decide_http_negotiation(hn.HttpNegotiateFrame64(
+        alpn_offer_mask: 3, h2_fail_streak: 0, encoding_offer_mask: 3, http_status: 0,
+        host_class: hn.HOST_BILIBILI_API, has_referer: 1, attempt: 0, is_https: 1
+    ))
+    assert(n_bili.selected_proto == 2 && n_bili.selected_encoding == hn.ENC_BROTLI && n_bili.send_referer == hn.REF_OMIT && n_bili.action_code == hn.NEG_PROCEED)
+    let n_412 = hn.decide_http_negotiation(hn.HttpNegotiateFrame64(
+        alpn_offer_mask: 3, h2_fail_streak: 0, encoding_offer_mask: 3, http_status: 412,
+        host_class: hn.HOST_BILIBILI_API, has_referer: 1, attempt: 0, is_https: 1
+    ))
+    assert(n_412.action_code == hn.NEG_STRIP_REF_RETRY && n_412.send_referer == hn.REF_OMIT)
+    let n_412b = hn.decide_http_negotiation(hn.HttpNegotiateFrame64(
+        alpn_offer_mask: 3, h2_fail_streak: 0, encoding_offer_mask: 3, http_status: 412,
+        host_class: hn.HOST_BILIBILI_API, has_referer: 0, attempt: 1, is_https: 1
+    ))
+    assert(n_412b.action_code == hn.NEG_BLOCK_WAF_412)
+    let n_fb = hn.decide_http_negotiation(hn.HttpNegotiateFrame64(
+        alpn_offer_mask: 3, h2_fail_streak: 1, encoding_offer_mask: 1, http_status: 0,
+        host_class: hn.HOST_GENERIC, has_referer: 1, attempt: 0, is_https: 1
+    ))
+    assert(n_fb.selected_proto == 1 && n_fb.selected_encoding == hn.ENC_GZIP && n_fb.action_code == hn.NEG_FALLBACK_H1)
+    assert(hn.accept_encoding_header(hn.ENC_BROTLI) == "br, gzip, identity")
+
+    // ---- 7. V55.0 Jin `tls13_freestanding.lyi` Exact Error Code Mapping (fail-closed) ----
+    let t_ok = tm.map_tls13_error(tm.Tls13ErrorFrame32(jin_err_code: 0, reserved0: 0, reserved1: 0, reserved2: 0))
+    assert(t_ok.category == 0 && t_ok.fatal_close == 0 && t_ok.ui_code == 0)
+    let t_chain = tm.map_tls13_error(tm.Tls13ErrorFrame32(jin_err_code: tm.TLS13_ERR_CERT_CHAIN, reserved0: 0, reserved1: 0, reserved2: 0))
+    assert(t_chain.category == 31 && t_chain.fatal_close == 1 && t_chain.ui_code == 5004)
+    let t_host = tm.map_tls13_error(tm.Tls13ErrorFrame32(jin_err_code: tm.TLS13_ERR_HOSTNAME, reserved0: 0, reserved1: 0, reserved2: 0))
+    assert(t_host.category == 33 && t_host.fatal_close == 1 && t_host.ui_code == 5006)
+    let t_exp = tm.map_tls13_error(tm.Tls13ErrorFrame32(jin_err_code: tm.TLS13_ERR_CERT_EXPIRED, reserved0: 0, reserved1: 0, reserved2: 0))
+    assert(t_exp.category == 32 && t_exp.fatal_close == 1 && t_exp.ui_code == 5005)
+    let t_to = tm.map_tls13_error(tm.Tls13ErrorFrame32(jin_err_code: tm.NET_ERR_TIMEOUT, reserved0: 0, reserved1: 0, reserved2: 0))
+    assert(t_to.category == 50 && t_to.retryable == 1 && t_to.fatal_close == 0)
+    let t_enc = tm.map_tls13_error(tm.Tls13ErrorFrame32(jin_err_code: tm.NET_ERR_UNSUPPORTED_ENCODING, reserved0: 0, reserved1: 0, reserved2: 0))
+    assert(t_enc.category == 51 && t_enc.fatal_close == 1)
+    let t_unk = tm.map_tls13_error(tm.Tls13ErrorFrame32(jin_err_code: -999, reserved0: 0, reserved1: 0, reserved2: 0))
+    assert(t_unk.category == 99 && t_unk.fatal_close == 1 && t_unk.ui_code == 5099)
+    assert(tm.tls13_error_name(-4) == "TLS13_ERR_CERT_CHAIN")
+    assert(tm.tls13_error_name(-6) == "TLS13_ERR_HOSTNAME")
+
+    println("NET_POLICY_V55_ALL_7_OK")
 }

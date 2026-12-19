@@ -1,0 +1,89 @@
+module qi_ext.net_policy.tls13_error_map
+
+// =============================================================================
+// tls13_error_map.qi — Exact 1:1 Mapping to Jin `stdlib/tls13_freestanding.lyi`
+// Verified read-only against F:\lianyi编程语言\stdlib\tls13_freestanding.lyi:
+//    0 = TLS13_OK
+//   -1 = TLS13_ERR_ARGS
+//   -2 = TLS13_ERR_AEAD
+//   -3 = TLS13_ERR_CERT_PARSE
+//   -4 = TLS13_ERR_CERT_CHAIN           (untrusted cert)
+//   -5 = TLS13_ERR_CERT_EXPIRED
+//   -6 = TLS13_ERR_HOSTNAME             (hostname mismatch)
+//   -7 = TLS13_ERR_CERT_VERIFY_MISSING
+//   -8 = TLS13_ERR_CERT_VERIFY_ALG
+//   -9 = TLS13_ERR_CERT_VERIFY_BAD_SIG
+//  -10 = TLS13_ERR_RECORD_FMT
+//  -11 = TLS13_ERR_FINISHED
+// Extended transport/HTTP negotiation codes (fail-closed, zero silent swallow!):
+// -100 = NET_ERR_TIMEOUT                (retryable=1)
+// -101 = NET_ERR_UNSUPPORTED_ENCODING   (fatal=1)
+//  *   = NET_ERR_UNKNOWN                (fatal=1, NEVER mapped to OK!)
+// =============================================================================
+
+pub const TLS13_OK: Int = 0
+pub const TLS13_ERR_ARGS: Int = -1
+pub const TLS13_ERR_AEAD: Int = -2
+pub const TLS13_ERR_CERT_PARSE: Int = -3
+pub const TLS13_ERR_CERT_CHAIN: Int = -4
+pub const TLS13_ERR_CERT_EXPIRED: Int = -5
+pub const TLS13_ERR_HOSTNAME: Int = -6
+pub const TLS13_ERR_CERT_VERIFY_MISSING: Int = -7
+pub const TLS13_ERR_CERT_VERIFY_ALG: Int = -8
+pub const TLS13_ERR_CERT_VERIFY_BAD_SIG: Int = -9
+pub const TLS13_ERR_RECORD_FMT: Int = -10
+pub const TLS13_ERR_FINISHED: Int = -11
+pub const NET_ERR_TIMEOUT: Int = -100
+pub const NET_ERR_UNSUPPORTED_ENCODING: Int = -101
+
+@layout(c, size = 32)
+pub struct Tls13ErrorFrame32 {
+    jin_err_code: Int
+    reserved0: Int
+    reserved1: Int
+    reserved2: Int
+}
+
+@layout(c, size = 32)
+pub struct Tls13ErrorDecision32 {
+    category: Int          // 0=OK, 10=ARGS, 20=AEAD, 30..36=CERT, 40..41=RECORD/HS, 50=TIMEOUT, 51=ENCODING, 99=UNKNOWN
+    retryable: Int         // 1 only for transient NET_ERR_TIMEOUT
+    fatal_close: Int       // 1 = must close connection & fail visibly (zero silent swallow!)
+    ui_code: Int           // stable diagnostic code 0 / 5001..5099
+}
+
+pub policy table map_tls13_error(f: Tls13ErrorFrame32) -> Tls13ErrorDecision32 {
+    when f.jin_err_code == 0 => Tls13ErrorDecision32(category: 0, retryable: 0, fatal_close: 0, ui_code: 0)
+    when f.jin_err_code == -1 => Tls13ErrorDecision32(category: 10, retryable: 0, fatal_close: 1, ui_code: 5001)
+    when f.jin_err_code == -2 => Tls13ErrorDecision32(category: 20, retryable: 0, fatal_close: 1, ui_code: 5002)
+    when f.jin_err_code == -3 => Tls13ErrorDecision32(category: 30, retryable: 0, fatal_close: 1, ui_code: 5003)
+    when f.jin_err_code == -4 => Tls13ErrorDecision32(category: 31, retryable: 0, fatal_close: 1, ui_code: 5004)
+    when f.jin_err_code == -5 => Tls13ErrorDecision32(category: 32, retryable: 0, fatal_close: 1, ui_code: 5005)
+    when f.jin_err_code == -6 => Tls13ErrorDecision32(category: 33, retryable: 0, fatal_close: 1, ui_code: 5006)
+    when f.jin_err_code == -7 => Tls13ErrorDecision32(category: 34, retryable: 0, fatal_close: 1, ui_code: 5007)
+    when f.jin_err_code == -8 => Tls13ErrorDecision32(category: 35, retryable: 0, fatal_close: 1, ui_code: 5008)
+    when f.jin_err_code == -9 => Tls13ErrorDecision32(category: 36, retryable: 0, fatal_close: 1, ui_code: 5009)
+    when f.jin_err_code == -10 => Tls13ErrorDecision32(category: 40, retryable: 0, fatal_close: 1, ui_code: 5010)
+    when f.jin_err_code == -11 => Tls13ErrorDecision32(category: 41, retryable: 0, fatal_close: 1, ui_code: 5011)
+    when f.jin_err_code == -100 => Tls13ErrorDecision32(category: 50, retryable: 1, fatal_close: 0, ui_code: 5050)
+    when f.jin_err_code == -101 => Tls13ErrorDecision32(category: 51, retryable: 0, fatal_close: 1, ui_code: 5051)
+    default => Tls13ErrorDecision32(category: 99, retryable: 0, fatal_close: 1, ui_code: 5099)
+}
+
+pub fun tls13_error_name(code: Int) -> String {
+    if code == 0 { return "TLS13_OK" }
+    if code == -1 { return "TLS13_ERR_ARGS" }
+    if code == -2 { return "TLS13_ERR_AEAD" }
+    if code == -3 { return "TLS13_ERR_CERT_PARSE" }
+    if code == -4 { return "TLS13_ERR_CERT_CHAIN" }
+    if code == -5 { return "TLS13_ERR_CERT_EXPIRED" }
+    if code == -6 { return "TLS13_ERR_HOSTNAME" }
+    if code == -7 { return "TLS13_ERR_CERT_VERIFY_MISSING" }
+    if code == -8 { return "TLS13_ERR_CERT_VERIFY_ALG" }
+    if code == -9 { return "TLS13_ERR_CERT_VERIFY_BAD_SIG" }
+    if code == -10 { return "TLS13_ERR_RECORD_FMT" }
+    if code == -11 { return "TLS13_ERR_FINISHED" }
+    if code == -100 { return "NET_ERR_TIMEOUT" }
+    if code == -101 { return "NET_ERR_UNSUPPORTED_ENCODING" }
+    return "NET_ERR_UNKNOWN"
+}

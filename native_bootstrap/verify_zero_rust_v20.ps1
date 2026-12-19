@@ -73,8 +73,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/17] All 13/13 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract")) {
+Write-Host "=== [4/18] All 14/14 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy")) {
     Write-Host -NoNewline "  $pkg`: "
     $count = switch ($pkg) { 'hanzi5' {4} 'ui_workbench' {2} 'guardrails' {2} default {1} }
     Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
@@ -585,4 +585,133 @@ try {
     Remove-Item -Recurse -Force $TmpV33 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 17/17 ZERO-RUST ZERO-PYTHON QI V3.3 PHASE-1 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [18/18] lianyiOS V55.0 Gate (QIOS v7 Desktop/IME + Baremetal x64==arm64/Async/Sandbox + BOOT_POLICY/Manifest Caps + net_policy V55 + spec-to-replay) ==="
+$TmpV55 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v55_lianyios_gate-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpV55 | Out-Null
+try {
+    # 18.1 QIOS v7 extended manifest + desktop/IME DLUT1
+    $q7Qi = Join-Path $Root "libraries\qi_ext\ui_workbench\src\qios_v7.qi"
+    $q7Ly = Join-Path $TmpV55 "q7.lybc"
+    & $QiNative build --no-cache $q7Qi -o $q7Ly | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v55 qios_v7 build failed" }
+    $q7Man = (& $QiNative bindgen $q7Qi --lang manifest-json --artifact $q7Ly --policy-version "v55.0" | ConvertFrom-Json)
+    $matSt = $q7Man.structs | Where-Object { $_.name -eq "MaterialMotionToken48" }
+    $reqSt = $q7Man.structs | Where-Object { $_.name -eq "TextMeasureReq32" }
+    $respSt = $q7Man.structs | Where-Object { $_.name -eq "TextMeasureResp32" }
+    $a11ySt = $q7Man.structs | Where-Object { $_.name -eq "A11yFocusNode32" }
+    if (-not $matSt -or $matSt.bytes -ne 48 -or -not $reqSt -or $reqSt.bytes -ne 32 -or -not $respSt -or $respSt.bytes -ne 32 -or -not $a11ySt -or $a11ySt.bytes -ne 32) {
+        throw "v55 qios_v7 manifest struct sizes mismatch"
+    }
+    $poQ7 = (& $QiNative pcc-bench $q7Qi --fn guard_qios_v7_desktop_event --items 8192 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($poQ7 -notmatch "DLUT1_PCC_OK") -or ($poQ7 -notmatch "parity_3way=73/73")) {
+        throw "v55 guard_qios_v7_desktop_event DLUT1 failed: $poQ7"
+    }
+
+    # 18.2 Baremetal x64 == arm64 bit-exact target-neutral emit + async/await + sandbox runtime test
+    $q7x64 = Join-Path $TmpV55 "q7_x64.lyi"
+    $q7a64 = Join-Path $TmpV55 "q7_a64.lyi"
+    & $QiNative build $q7Qi --target baremetal-x64 --entry encode_diff_to_qios7_bin -o $q7x64 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v55 qios_v7 baremetal-x64 failed" }
+    & $QiNative build $q7Qi --target baremetal-arm64 --entry encode_diff_to_qios7_bin -o $q7a64 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v55 qios_v7 baremetal-arm64 failed" }
+    $q7h1 = (& $QiNative sha256 $q7x64).Trim()
+    $q7h2 = (& $QiNative sha256 $q7a64).Trim()
+    if ($q7h1 -ne $q7h2) { throw "v55 qios_v7 baremetal x64 != arm64 emit ($q7h1 vs $q7h2)" }
+
+    $asQi = Join-Path $Root "libraries\qi_std\tests\async_rt_test.qi"
+    $asx64 = Join-Path $TmpV55 "async_x64.lyi"
+    $asa64 = Join-Path $TmpV55 "async_a64.lyi"
+    & $QiNative build $asQi --target baremetal-x64 --entry main -o $asx64 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v55 async baremetal-x64 failed" }
+    & $QiNative build $asQi --target baremetal-arm64 --entry main -o $asa64 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v55 async baremetal-arm64 failed" }
+    $ash1 = (& $QiNative sha256 $asx64).Trim()
+    $ash2 = (& $QiNative sha256 $asa64).Trim()
+    if ($ash1 -ne $ash2) { throw "v55 async baremetal x64 != arm64 emit ($ash1 vs $ash2)" }
+    $asTxt = [System.IO.File]::ReadAllText($asx64, [System.Text.UTF8Encoding]::new($false))
+    if (([regex]::Matches($asTxt, '(?m)^\s*import\s+')).Count -ne 0 -or ([regex]::Matches($asTxt, '\bbuffer_new\s*\(')).Count -ne 0 -or ([regex]::Matches($asTxt, '\bextern\s+')).Count -ne 0) {
+        throw "v55 async baremetal contract violation!"
+    }
+    $bmJinRoot = & (Join-Path $Root "scripts\resolve-jin.ps1") -ProjectRoot $Root -JinRoot $env:JIN_ROOT
+    $bmLyiExe = Join-Path $bmJinRoot "bin\lyi.exe"
+    $bmRunner = Join-Path $TmpV55 "bm_runner.lyi"
+    $bmExe = Join-Path $TmpV55 "bm_runner.exe"
+    [System.IO.File]::WriteAllText($bmRunner, @"
+module bm_sandbox_test version 1
+import app from "./async_x64.lyi"
+func main() -> Int
+    var need: Int = app.qi_bm_scratch_bytes(0)
+    var sc: Buffer = buffer_new(need)
+    if app.qi_bm_sandbox_init(sc, need, 0, 0, need, 500000, 9) != 13 then return 1 end
+    if app.qi_bm_sandbox_init(sc, need, 0, 7, need - 1, 500000, 9) != 10 then return 2 end
+    if app.qi_bm_sandbox_init(sc, need, 0, 7, need, 500000, 9) != 0 then return 3 end
+    if app.qi_bm_cap_check(sc, 8) != 1 then return 4 end
+    if app.qi_bm_cap_check(sc, 2) != 0 then return 5 end
+    if app.qi_bm_error_code(sc) != 12 then return 6 end
+    if app.qi_bm_sandbox_init(sc, need, 0, 8, need, 2, 9) != 0 then return 7 end
+    var _r0: Int = app.qi_bm_invoke_i64(sc, 0, 0)
+    if app.qi_bm_error_code(sc) != 11 then return 8 end
+    if app.qi_bm_sandbox_init(sc, need, 0, 9, need, 500000, 9) != 0 then return 9 end
+    var _r1: Int = app.qi_bm_invoke_i64(sc, 0, 0)
+    if app.qi_bm_error_code(sc) != 0 then return 10 end
+    if app.qi_bm_fuel_used(sc) <= 0 then return 11 end
+    var lo: Int = app.qi_bm_log_off(sc)
+    var ll: Int = app.qi_bm_log_len(sc)
+    if ll < 20 then return 12 end
+    var log_s: Bytes = buffer_bytes(sc, lo, ll)
+    var _w: Int = write_stdout(log_s)
+    return 0
+end
+"@, [System.Text.UTF8Encoding]::new($false))
+    Push-Location $bmJinRoot
+    try {
+        & $bmLyiExe build --opt=2 $bmRunner -o $bmExe | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "v55 baremetal async runner compile failed" }
+    } finally {
+        Pop-Location
+    }
+    $bmRunOut = (& $bmExe 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($bmRunOut -notmatch "ASYNC_RT_COOPERATIVE_AWAIT_OK")) {
+        throw "v55 baremetal async/sandbox live execution failed rc=$LASTEXITCODE out=$bmRunOut"
+    }
+
+    # 18.3 BOOT_POLICY + qi.manifest/1 baremetal caps & signature metadata
+    $bpQi = Join-Path $Root "libraries\qi_ext\boot_policy\src\lib.qi"
+    $bpLy = Join-Path $TmpV55 "bp.lybc"
+    & $QiNative build --no-cache $bpQi -o $bpLy | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v55 boot_policy build failed" }
+    $bpMan = (& $QiNative bindgen $bpQi --lang manifest-json --artifact $bpLy --policy-version "v55.0-boot" --caps "net_outbound,ui_surface,ai_bridge" --sig-status verified --key-id "ab12cd34" | ConvertFrom-Json)
+    if ($bpMan.capabilities.bitmask -ne 25 -or $bpMan.capabilities.declared.Count -ne 3 -or $bpMan.signature.status -ne "verified" -or $bpMan.signature.verified -ne $true -or $bpMan.signature.key_id -ne "ab12cd34") {
+        throw "v55 boot_policy manifest caps/sig mismatch: $($bpMan | ConvertTo-Json -Compress)"
+    }
+    $badCapOut = (& $QiNative bindgen $bpQi --lang manifest-json --caps "bogus_cap" 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 2) { throw "v55 unknown --caps must exit 2, got $LASTEXITCODE ($badCapOut)" }
+
+    # 18.4 net_policy V55 DLUT1 checks (http_negotiate + tls13_error_map)
+    foreach ($tbl55 in @(
+        @{ file = "libraries\qi_ext\net_policy\src\http_negotiate.qi"; fn = "decide_http_negotiation" },
+        @{ file = "libraries\qi_ext\net_policy\src\tls13_error_map.qi"; fn = "map_tls13_error" }
+    )) {
+        $po55 = (& $QiNative pcc-bench (Join-Path $Root $tbl55.file) --fn $tbl55.fn --items 8192 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or ($po55 -notmatch "DLUT1_PCC_OK") -or ($po55 -notmatch "parity_3way=73/73")) {
+            throw "v55 DLUT1 failed on $($tbl55.fn): $po55"
+        }
+    }
+
+    # 18.5 spec-to-replay round-trip (state x event spec -> golden JSONL -> live strict replay!)
+    $bpSpec = Join-Path $Root "libraries\qi_ext\boot_policy\spec_boot_policy.tsv"
+    $bpJsonl = Join-Path $TmpV55 "golden_bp.jsonl"
+    & $QiNative spec-to-replay $bpSpec --fn replay_boot_code -o $bpJsonl | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v55 spec-to-replay emit failed" }
+    $srJson = (& $QiNative spec-to-replay $bpSpec --fn replay_boot_code --source $bpQi --verify 2>&1 | Out-String)
+    $srObj = $srJson | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $srObj.ok -or $srObj.rows -ne 14 -or $srObj.passed -ne 14 -or $srObj.failed -ne 0) {
+        throw "v55 spec-to-replay --verify failed: $srJson"
+    }
+
+    Write-Host "  [V55_LIANYIOS_GATE_OK] qios_v7_ext=4/4_structs+DLUT1 baremetal_x64==arm64=BITEXACT async_sandbox_live=PASS(err10/11/12/13) manifest_caps=25+verified net_v55_dlut1=2/2 spec_to_replay=14/14"
+} finally {
+    Remove-Item -Recurse -Force $TmpV55 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 18/18 ZERO-RUST ZERO-PYTHON QI V3.3 + V55.0 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
