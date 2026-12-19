@@ -1,0 +1,181 @@
+模块 qi_ext.corpus_contract
+
+// =============================================================================
+// qi_ext.corpus_contract — 涟漪 v60 冻结生产 JQCR1 (`"JQC1"`, version=1) 契约外库
+//
+// 精确对齐 `parquet_v45_30day.jqcr` 规范：
+//   - modality (u16, 0..10): 0=UNKNOWN, 1=JIN, 2=QI, 3=ZH, 4=EN, 5=CODE,
+//                            6=MATH, 7=AUDIO, 8=VISION, 9=PHYSICS, 10=ACTION
+//   - domain_id (u16, 0..10): 0=UNSPECIFIED, 1=LANG_CORE, 2=SYS_CODE, 3=MATH_LOGIC,
+//                             4=PHYSICS_SIM, 5=CHAT_SOCIAL, 6=KNOWLEDGE_ENC,
+//                             7=SPEECH_AUDIO, 8=VISION_VIDEO, 9=EMBODIED_ACT, 10=GEOM_3D
+//   - flags (u16): bit0=VAL_SPLIT, bit1=QA_MASK, bit2=HZDC1_FIVESTATE,
+//                  bit3=HAS_NEXT_REF, bit4=VERIFIED_PASS, bit5=NEG_IMMUNE
+//
+// 诚实说明：当前纯奇 `@布局(c)` 标量字段固定为 8B `i64`/`f64`/`Bool`（尚无原生 `i32`/`u16` 字段），
+// 故 `CorpusAdmissionOut` 与 `MechWeightOut` 以 4×`i64` = 精确 32B 的紧凑小端位包布局对齐 C99 字节序！
+// 同时提供 8 字段 `机制权重八项64` + `@不变量(前四项和 = 100)`，编译期静态校验前 4 项之和 == 100（QI4803）！
+// =============================================================================
+
+公开 常量 契约版本: 整数 = 1
+公开 常量 最低质量万分比: 整数 = 2500
+公开 常量 验证桶万分比: 整数 = 250   // 25/1000 = 2.5%
+
+公开 常量 位验证集: 整数 = 1          // bit0 VAL_SPLIT
+公开 常量 位问答掩码: 整数 = 2        // bit1 QA_MASK
+公开 常量 位五态编码: 整数 = 4        // bit2 HZDC1_FIVESTATE
+公开 常量 位因果后继: 整数 = 8        // bit3 HAS_NEXT_REF
+公开 常量 位校验通过: 整数 = 16       // bit4 VERIFIED_PASS
+公开 常量 位负样本免疫: 整数 = 32     // bit5 NEG_IMMUNE
+
+公开 常量 动作拒收: 整数 = 0          // REJECT
+公开 常量 动作训练: 整数 = 1          // TRAIN
+公开 常量 动作验证: 整数 = 2          // VAL
+
+公开 枚举 冻结模态 {
+    UNKNOWN
+    JIN
+    QI
+    ZH
+    EN
+    CODE
+    MATH
+    AUDIO
+    VISION
+    PHYSICS
+    ACTION
+}
+
+公开 枚举 冻结域 {
+    UNSPECIFIED
+    LANG_CORE
+    SYS_CODE
+    MATH_LOGIC
+    PHYSICS_SIM
+    CHAT_SOCIAL
+    KNOWLEDGE_ENC
+    SPEECH_AUDIO
+    VISION_VIDEO
+    EMBODIED_ACT
+    GEOM_3D
+}
+
+// 精确 32B 小端序线协议镜像（对应 C99 `CorpusAdmissionOut`）：
+//   w0: [0..3]=split_action(i32), [4..7]=max_repeat(i32)
+//   w1: [8..9]=modality(u16), [10..11]=domain_id(u16), [12..13]=flags_enforce(u16), [14..15]=reserved0(0)
+//   w2: [16..19]=schema_ver(u32), [20..23]=min_quality_bp(u32)
+//   w3: [24..27]=val_bucket_bp(u32), [28..31]=reserved1(0)
+@布局(c, 大小 = 32)
+公开 结构体 CorpusAdmissionOut {
+    w0: 整数
+    w1: 整数
+    w2: 整数
+    w3: 整数
+}
+
+// 精确 32B 小端序线协议镜像（对应 C99 `MechWeightOut`）：
+//   w0: [0..3]=wave_state_pct(i32), [4..7]=bisect_leap_pct(i32)
+//   w1: [8..11]=exact_vault_pct(i32), [12..15]=qi_phys_verify_pct(i32)
+//   w2: [16..19]=max_loop_iters(i32), [20..23]=escalation_mode(i32)
+//   w3: [24..27]=reserved0(0), [28..31]=reserved1(0)
+@布局(c, 大小 = 32)
+公开 结构体 MechWeightOut {
+    w0: 整数
+    w1: 整数
+    w2: 整数
+    w3: 整数
+}
+
+// 64B 全展开版（供策略表直写并由 `@不变量(前四项和 = 100)` 在编译期静态断言前 4 项之和 == 100！）
+@布局(c, 大小 = 64)
+公开 结构体 机制权重八项64 {
+    wave_state_pct: 整数
+    bisect_leap_pct: 整数
+    exact_vault_pct: 整数
+    qi_phys_verify_pct: 整数
+    max_loop_iters: 整数
+    escalation_mode: 整数
+    reserved0: 整数
+    reserved1: 整数
+}
+
+公开 函数 打包准入32(action: 整数, max_rep: 整数, modality: 整数, domain_id: 整数, flags_enf: 整数) -> CorpusAdmissionOut {
+    令 ww0 = (action & 4294967295) | ((max_rep & 4294967295) << 32)
+    令 ww1 = (modality & 65535) | ((domain_id & 65535) << 16) | ((flags_enf & 65535) << 32)
+    令 ww2 = 1 | (2500 << 32)
+    令 ww3 = 250
+    返回 CorpusAdmissionOut(w0: ww0, w1: ww1, w2: ww2, w3: ww3)
+}
+
+公开 函数 打包机制权重32(m: 机制权重八项64) -> MechWeightOut {
+    令 ww0 = (m.wave_state_pct & 4294967295) | ((m.bisect_leap_pct & 4294967295) << 32)
+    令 ww1 = (m.exact_vault_pct & 4294967295) | ((m.qi_phys_verify_pct & 4294967295) << 32)
+    令 ww2 = (m.max_loop_iters & 4294967295) | ((m.escalation_mode & 4294967295) << 32)
+    返回 MechWeightOut(w0: ww0, w1: ww1, w2: ww2, w3: 0)
+}
+
+// 供黄金回放检查 `CorpusAdmissionOut` 各子字段的纯函数解包视图
+@布局(c, 大小 = 48)
+公开 结构体 准入解包视图48 {
+    split_action: 整数
+    max_repeat: 整数
+    modality: 整数
+    domain_id: 整数
+    flags_enforce: 整数
+    val_bucket_bp: 整数
+}
+
+公开 函数 解包准入32(o: CorpusAdmissionOut) -> 准入解包视图48 {
+    返回 准入解包视图48(
+        split_action: o.w0 & 4294967295,
+        max_repeat: (o.w0 >> 32) & 4294967295,
+        modality: o.w1 & 65535,
+        domain_id: (o.w1 >> 16) & 65535,
+        flags_enforce: (o.w1 >> 32) & 65535,
+        val_bucket_bp: o.w3 & 4294967295
+    )
+}
+
+// 编译期静态强制校验：前 4 项百分比权重之和恒等于 100（违者 QI4803）！
+@不变量(前四项和 = 100)
+公开 策略表 裁决机制权重八项(stage: 整数, stall_epochs: 整数, domain_id: 整数) -> 机制权重八项64 {
+    当 stage == 0, domain_id == 2 => 机制权重八项64(wave_state_pct: 20, bisect_leap_pct: 40, exact_vault_pct: 30, qi_phys_verify_pct: 10, max_loop_iters: 6, escalation_mode: 1, reserved0: 0, reserved1: 0)
+    当 stage == 0 => 机制权重八项64(wave_state_pct: 30, bisect_leap_pct: 30, exact_vault_pct: 30, qi_phys_verify_pct: 10, max_loop_iters: 4, escalation_mode: 0, reserved0: 0, reserved1: 0)
+    当 stall_epochs >= 3, domain_id == 4 => 机制权重八项64(wave_state_pct: 10, bisect_leap_pct: 20, exact_vault_pct: 50, qi_phys_verify_pct: 20, max_loop_iters: 12, escalation_mode: 3, reserved0: 0, reserved1: 0)
+    当 stall_epochs >= 3 => 机制权重八项64(wave_state_pct: 20, bisect_leap_pct: 20, exact_vault_pct: 30, qi_phys_verify_pct: 30, max_loop_iters: 8, escalation_mode: 2, reserved0: 0, reserved1: 0)
+    默认 => 机制权重八项64(wave_state_pct: 25, bisect_leap_pct: 35, exact_vault_pct: 25, qi_phys_verify_pct: 15, max_loop_iters: 6, escalation_mode: 1, reserved0: 0, reserved1: 0)
+}
+
+// 冻结 JQC1 v1 语料准入裁决（100% 遵守 4 条硬不变量 + max_repeat ∈ {1,2,4} + DLUT1 兼容）
+// 返回码打包：split_action ∈ {0=REJECT,1=TRAIN,2=VAL}，max_repeat ∈ {1,2,4}
+公开 策略表 裁决语料契约(modality: 整数, domain_id: 整数, quality_bp: 整数, flags: 整数, doc_hash64: 整数) -> CorpusAdmissionOut {
+    // 0. 枚举越界 / 质量越界 / 低质量 (<2500 bps) 一律 REJECT(0)
+    当 modality < 0 => CorpusAdmissionOut(w0: 4294967296, w1: 0, w2: 10737418240001, w3: 250)
+    当 modality > 10 => CorpusAdmissionOut(w0: 4294967296, w1: 0, w2: 10737418240001, w3: 250)
+    当 domain_id < 0 => CorpusAdmissionOut(w0: 4294967296, w1: 0, w2: 10737418240001, w3: 250)
+    当 domain_id > 10 => CorpusAdmissionOut(w0: 4294967296, w1: 0, w2: 10737418240001, w3: 250)
+    当 quality_bp < 2500 => CorpusAdmissionOut(w0: 4294967296, w1: 0, w2: 10737418240001, w3: 250)
+    当 quality_bp > 10000 => CorpusAdmissionOut(w0: 4294967296, w1: 0, w2: 10737418240001, w3: 250)
+    // 硬不变量 2: flags.bit5 (NEG_IMMUNE=32) 严禁进入正向 SFT 训练集 -> REJECT(0)
+    当 (flags & 32) != 0 => CorpusAdmissionOut(w0: 4294967296, w1: 137438953472, w2: 10737418240001, w3: 250)
+    // 硬不变量 1: flags.bit0 (VAL_SPLIT=1) 或 doc_hash64 % 1000 < 25 永久分流至 VAL(2), max_repeat=1, flags_enforce|=1
+    当 (flags & 1) != 0 => CorpusAdmissionOut(w0: 4294967298, w1: 4294967296, w2: 10737418240001, w3: 250)
+    当 (doc_hash64 % 1000) < 25 => CorpusAdmissionOut(w0: 4294967298, w1: 4294967296, w2: 10737418240001, w3: 250)
+    // 合法训练集：核心语言/系统代码/数学物理域 max_repeat=4，语音/视觉/具身/3D max_repeat=2，聊天/百科/未指定 max_repeat=1
+    当 domain_id 在 1..=4 => CorpusAdmissionOut(w0: 17179869185, w1: 0, w2: 10737418240001, w3: 250)
+    当 domain_id 在 7..=10 => CorpusAdmissionOut(w0: 8589934593, w1: 0, w2: 10737418240001, w3: 250)
+    默认 => CorpusAdmissionOut(w0: 4294967297, w1: 0, w2: 10737418240001, w3: 250)
+}
+
+// 完整带回填 modality/domain_id/flags_enforce 的 32B C99 线协议入口
+公开 函数 裁决语料契约完整(modality: 整数, domain_id: 整数, quality_bp: 整数, flags: 整数, doc_hash64: 整数) -> CorpusAdmissionOut {
+    令 base = 裁决语料契约(modality, domain_id, quality_bp, flags, doc_hash64)
+    令 act = base.w0 & 4294967295
+    令 rep = (base.w0 >> 32) & 4294967295
+    令 enf = (base.w1 >> 32) & 65535
+    返回 打包准入32(act, rep, if modality >= 0 && modality <= 10 { modality } else { 0 }, if domain_id >= 0 && domain_id <= 10 { domain_id } else { 0 }, enf)
+}
+
+公开 函数 replay_corpus_contract(modality: 整数, domain_id: 整数, quality_bp: 整数, flags: 整数, doc_hash64: 整数) -> 准入解包视图48 {
+    返回 解包准入32(裁决语料契约完整(modality, domain_id, quality_bp, flags, doc_hash64))
+}

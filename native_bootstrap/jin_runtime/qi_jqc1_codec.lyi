@@ -1,0 +1,211 @@
+module qi_jqc1_codec version 1
+
+# =============================================================================
+# qi_jqc1_codec.lyi — Frozen Production JQCR1 ("JQC1", version=1) Binary Codec
+#
+# Byte-exact match to Lianyi v60 `parquet_v45_30day.jqcr` (64B header, LE, 0 pad):
+#   [0..3]   magic          "JQC1" (0x4A 0x51 0x43 0x31)
+#   [4..5]   version        u16 = 1
+#   [6..7]   modality       u16 (0..10)
+#   [8..9]   quality_bp     u16 (0..10000; <2500 rejected by corpus_contract)
+#   [10..11] flags          u16 bit0=VAL_SPLIT, bit1=QA_MASK, bit2=HZDC1_FIVESTATE,
+#                               bit3=HAS_NEXT_REF, bit4=VERIFIED_PASS, bit5=NEG_IMMUNE
+#   [12..15] src_id         u32 signed-safe 31-bit rolling hash
+#   [16..23] doc_hash64     i64 signed-safe 62-bit rolling hash
+#   [24..31] timestamp_s    i64 UTC seconds
+#   [32..35] prompt_len     u32
+#   [36..39] body_len       u32
+#   [40..47] next_ref_hash64 i64
+#   [48..49] domain_id      u16 (0..10, 0 compatible with legacy v1)
+#   [50..51] sub_tag        u16 (default 0)
+#   [52..55] reserved_u32   u32 (must be 0)
+#   [56..59] hdr_crc32c     u32 hardware Castagnoli CRC-32C over [0..55]
+#   [60..63] payload_crc32c u32 hardware Castagnoli CRC-32C over [64..64+plen+blen)
+#
+# Hard invariants:
+#   - `hdr_crc32c` or `payload_crc32c` mismatch returns `-3`!
+#   - Single-record cap: `64 + prompt_len + body_len <= 262144` (256 KiB).
+#   - Fixed-stride training records use separate magic "JQF1" (`export-jqf1`).
+# =============================================================================
+
+export func jqc1_put_u16_le(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off + 0, to_byte(bit_and(v, 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+end
+
+export func jqc1_get_u16_le(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + to_int(buffer_get(b, off + 1)) * 256
+end
+
+export func jqc1_put_u32_le(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off + 0, to_byte(bit_and(v, 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(b, off + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(b, off + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+end
+
+export func jqc1_get_u32_le(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + to_int(buffer_get(b, off + 1)) * 256 + to_int(buffer_get(b, off + 2)) * 65536 + to_int(buffer_get(b, off + 3)) * 16777216
+end
+
+# Signed-safe 31-bit rolling hash (exact match to frozen JQC1 v1 spec)
+export func jqc1_src_id_hash(s: Bytes) -> Int
+    var h: Int = 216613626
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(s, i))
+        h = bit_and(h, 1073741823)
+        h = bit_and(h * 131 + c + 7, 2147483647)
+        i = i + 1
+    end
+    return h
+end
+
+# Signed-safe positive 62-bit rolling hash (exact match to frozen JQC1 v1 spec)
+export func jqc1_doc_hash64(buf: Buffer, off: Int, len: Int) -> Int
+    var h: Int = 53811234567891
+    var i: Int = 0
+    while i < len do
+        var c: Int = to_int(buffer_get(buf, off + i))
+        h = bit_and(h, 1125899906842623)
+        h = h * 131 + c + 17
+        h = bit_and(bit_xor(h, bit_shr(h, 19)), 4611686018427387903)
+        i = i + 1
+    end
+    return h
+end
+
+# Pack a single JQC1 v1 record into `dst[dst_off..]`.
+# Returns total bytes (`64 + plen + blen`) or negative error (`-1` cap exceeded, `-2` bad meta).
+export func jqc1_pack_record(
+    dst: Buffer, dst_off: Int, dst_cap: Int,
+    modality: Int, domain_id: Int, quality_bp: Int, flags_in: Int,
+    src_id: Int, doc_hash64: Int, timestamp_s: Int, next_ref_hash64: Int, sub_tag: Int,
+    prompt_buf: Buffer, p_off: Int, p_len: Int,
+    body_buf: Buffer, b_off: Int, b_len: Int
+) -> Int
+    if modality < 0 or modality > 10 or domain_id < 0 or domain_id > 10 or quality_bp < 0 or quality_bp > 10000 then
+        return -2
+    end
+    if p_len < 0 or b_len < 0 then
+        return -1
+    end
+    var total: Int = 64 + p_len + b_len
+    if total > 262144 or total > dst_cap then
+        return -1
+    end
+    var flags: Int = bit_and(flags_in, 63)
+    # Hard Invariant 1: permanent deterministic 2.5% val split (`doc_hash64 % 1000 < 25`)
+    if (doc_hash64 % 1000) < 25 then
+        flags = bit_or(flags, 1)
+    end
+    if next_ref_hash64 != 0 then
+        flags = bit_or(flags, 8)
+    end
+    var pi: Int = 0
+    while pi < p_len do
+        buffer_set(dst, dst_off + 64 + pi, buffer_get(prompt_buf, p_off + pi))
+        pi = pi + 1
+    end
+    var bi: Int = 0
+    while bi < b_len do
+        buffer_set(dst, dst_off + 64 + p_len + bi, buffer_get(body_buf, b_off + bi))
+        bi = bi + 1
+    end
+    buffer_set(dst, dst_off + 0, to_byte(74))
+    buffer_set(dst, dst_off + 1, to_byte(81))
+    buffer_set(dst, dst_off + 2, to_byte(67))
+    buffer_set(dst, dst_off + 3, to_byte(49))
+    jqc1_put_u16_le(dst, dst_off + 4, 1)
+    jqc1_put_u16_le(dst, dst_off + 6, modality)
+    jqc1_put_u16_le(dst, dst_off + 8, quality_bp)
+    jqc1_put_u16_le(dst, dst_off + 10, flags)
+    jqc1_put_u32_le(dst, dst_off + 12, bit_and(src_id, 2147483647))
+    store_int(dst, dst_off + 16, doc_hash64)
+    store_int(dst, dst_off + 24, timestamp_s)
+    jqc1_put_u32_le(dst, dst_off + 32, p_len)
+    jqc1_put_u32_le(dst, dst_off + 36, b_len)
+    store_int(dst, dst_off + 40, next_ref_hash64)
+    jqc1_put_u16_le(dst, dst_off + 48, domain_id)
+    jqc1_put_u16_le(dst, dst_off + 50, bit_and(sub_tag, 65535))
+    jqc1_put_u32_le(dst, dst_off + 52, 0)
+    var hcrc: Int = simd_crc32c_hw(0, dst, dst_off, 56)
+    var pcrc: Int = simd_crc32c_hw(0, dst, dst_off + 64, p_len + b_len)
+    jqc1_put_u32_le(dst, dst_off + 56, hcrc)
+    jqc1_put_u32_le(dst, dst_off + 60, pcrc)
+    return total
+end
+
+# Verify one JQC1 record at `buf[off..]` with `avail_len` remaining bytes.
+# Returns: 0=OK, -1=truncated/cap-exceeded, -2=bad magic/version/meta/reserved, -3=CRC-32C mismatch.
+export func jqc1_verify_record(buf: Buffer, off: Int, avail_len: Int) -> Int
+    if avail_len < 64 then
+        return -1
+    end
+    if to_int(buffer_get(buf, off + 0)) != 74 or to_int(buffer_get(buf, off + 1)) != 81 or to_int(buffer_get(buf, off + 2)) != 67 or to_int(buffer_get(buf, off + 3)) != 49 then
+        return -2
+    end
+    if jqc1_get_u16_le(buf, off + 4) != 1 then
+        return -2
+    end
+    var modality: Int = jqc1_get_u16_le(buf, off + 6)
+    var quality_bp: Int = jqc1_get_u16_le(buf, off + 8)
+    var plen: Int = jqc1_get_u32_le(buf, off + 32)
+    var blen: Int = jqc1_get_u32_le(buf, off + 36)
+    var domain_id: Int = jqc1_get_u16_le(buf, off + 48)
+    var resv_u32: Int = jqc1_get_u32_le(buf, off + 52)
+    if modality > 10 or domain_id > 10 or quality_bp > 10000 or resv_u32 != 0 then
+        return -2
+    end
+    var total: Int = 64 + plen + blen
+    if plen < 0 or blen < 0 or total > 262144 or total > avail_len then
+        return -1
+    end
+    var exp_hcrc: Int = jqc1_get_u32_le(buf, off + 56)
+    var act_hcrc: Int = simd_crc32c_hw(0, buf, off, 56)
+    if act_hcrc != exp_hcrc then
+        return -3
+    end
+    var exp_pcrc: Int = jqc1_get_u32_le(buf, off + 60)
+    var act_pcrc: Int = simd_crc32c_hw(0, buf, off + 64, plen + blen)
+    if act_pcrc != exp_pcrc then
+        return -3
+    end
+    return 0
+end
+
+# Byte-exact pack/unpack for Lianyi v60 `CorpusAdmissionOut` (32B) <-> Qi 4x64b words
+export func jqc1_pack_admission32(
+    dst: Buffer, off: Int,
+    split_action: Int, max_repeat: Int,
+    modality: Int, domain_id: Int, flags_enforce: Int,
+    schema_ver: Int, min_quality_bp: Int, val_bucket_bp: Int
+) -> Unit
+    jqc1_put_u32_le(dst, off + 0, split_action)
+    jqc1_put_u32_le(dst, off + 4, max_repeat)
+    jqc1_put_u16_le(dst, off + 8, modality)
+    jqc1_put_u16_le(dst, off + 10, domain_id)
+    jqc1_put_u16_le(dst, off + 12, flags_enforce)
+    jqc1_put_u16_le(dst, off + 14, 0)
+    jqc1_put_u32_le(dst, off + 16, schema_ver)
+    jqc1_put_u32_le(dst, off + 20, min_quality_bp)
+    jqc1_put_u32_le(dst, off + 24, val_bucket_bp)
+    jqc1_put_u32_le(dst, off + 28, 0)
+end
+
+# Byte-exact pack/unpack for Lianyi v60 `MechWeightOut` (32B) <-> Qi 4x64b words
+export func jqc1_pack_mech_weight32(
+    dst: Buffer, off: Int,
+    wave_pct: Int, bisect_pct: Int, exact_pct: Int, phys_pct: Int,
+    max_loop_iters: Int, escalation_mode: Int
+) -> Unit
+    jqc1_put_u32_le(dst, off + 0, wave_pct)
+    jqc1_put_u32_le(dst, off + 4, bisect_pct)
+    jqc1_put_u32_le(dst, off + 8, exact_pct)
+    jqc1_put_u32_le(dst, off + 12, phys_pct)
+    jqc1_put_u32_le(dst, off + 16, max_loop_iters)
+    jqc1_put_u32_le(dst, off + 20, escalation_mode)
+    jqc1_put_u32_le(dst, off + 24, 0)
+    jqc1_put_u32_le(dst, off + 28, 0)
+end

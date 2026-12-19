@@ -1750,6 +1750,7 @@ struct PolInv {
     rng_inc: Bool
     has_sum: Bool
     sum_target: Int
+    sum_count: Int
     end_pos: Int
 }
 
@@ -1776,8 +1777,29 @@ fun pol_zh_field_sum() -> String {
     return string_from_char(23383) + string_from_char(27573) + string_from_char(21644)
 }
 
+fun pol_zh_first4_sum() -> String {
+    return string_from_char(21069) + string_from_char(22235) + string_from_char(39033) + string_from_char(21644)
+}
+
+fun pol_parse_field_sum_prefix(key: String) -> Int {
+    if key == pol_zh_first4_sum() { return 4 }
+    let kn = string_length(key)
+    if kn > 10 && string_slice_chars(key, 0, 10) == "field_sum_" {
+        let val = 0
+        let i = 10
+        while i < kn {
+            let ch = string_char_at(key, i)
+            if ch < 48 || ch > 57 { return -1 }
+            val = val * 10 + (ch - 48)
+            i = i + 1
+        }
+        if val > 0 && val <= 64 { return val }
+    }
+    return -1
+}
+
 fun pol_empty_inv() -> PolInv {
-    return PolInv(ok: true, err: "", has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: -1)
+    return PolInv(ok: true, err: "", has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, sum_count: 0, end_pos: -1)
 }
 
 fun pol_parse_invariant_attr(toks: List<Tok>, at_pos: Int) -> PolInv {
@@ -1786,11 +1808,11 @@ fun pol_parse_invariant_attr(toks: List<Tok>, at_pos: Int) -> PolInv {
     let nm = toks[at_pos + 1].s
     if toks[at_pos + 1].k != 1 || (nm != "invariant" && nm != pol_zh_invariant()) { return pol_empty_inv() }
     if toks[at_pos + 2].k != 20 {
-        return PolInv(ok: false, err: "QI4803: expected '(' after @invariant / @不变量 at line " + int_to_string(toks[at_pos].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: -1)
+        return PolInv(ok: false, err: "QI4803: expected '(' after @invariant / @不变量 at line " + int_to_string(toks[at_pos].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, sum_count: 0, end_pos: -1)
     }
     let pend = find_matching_tok(toks, at_pos + 2, 20, 21)
     if pend < 0 {
-        return PolInv(ok: false, err: "QI4803: unterminated @invariant / @不变量 attribute at line " + int_to_string(toks[at_pos].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: -1)
+        return PolInv(ok: false, err: "QI4803: unterminated @invariant / @不变量 attribute at line " + int_to_string(toks[at_pos].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, sum_count: 0, end_pos: -1)
     }
     let has_rng = false
     let rlo = 0
@@ -1798,6 +1820,7 @@ fun pol_parse_invariant_attr(toks: List<Tok>, at_pos: Int) -> PolInv {
     let rinc = true
     let has_sum = false
     let stgt = 0
+    let scnt = 0
     let p = at_pos + 3
     let ps = p
     while p <= pend {
@@ -1806,6 +1829,7 @@ fun pol_parse_invariant_attr(toks: List<Tok>, at_pos: Int) -> PolInv {
             if p > ps {
                 if p - ps >= 3 && toks[ps].k == 1 && toks[ps + 1].k == 30 {
                     let key = toks[ps].s
+                    let pfx_k = pol_parse_field_sum_prefix(key)
                     if key == "output_range" || key == pol_zh_out_range() {
                         let rpos = -1
                         let ri = ps + 2
@@ -1817,35 +1841,36 @@ fun pol_parse_invariant_attr(toks: List<Tok>, at_pos: Int) -> PolInv {
                             ri = ri + 1
                         }
                         if rpos <= ps + 2 || rpos + 1 >= p {
-                            return PolInv(ok: false, err: "QI4803: invalid output_range syntax at line " + int_to_string(toks[ps].ln) + " (应写作 输出范围 = lo..=hi)", has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: pend)
+                            return PolInv(ok: false, err: "QI4803: invalid output_range syntax at line " + int_to_string(toks[ps].ln) + " (应写作 输出范围 = lo..=hi)", has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, sum_count: 0, end_pos: pend)
                         }
                         let lo_v = pol_parse_int_lit(toks, ps + 2, rpos)
                         let hi_v = pol_parse_int_lit(toks, rpos + 1, p)
                         if !lo_v.ok || !hi_v.ok {
-                            return PolInv(ok: false, err: "QI4803: output_range bounds must be integer literals at line " + int_to_string(toks[ps].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: pend)
+                            return PolInv(ok: false, err: "QI4803: output_range bounds must be integer literals at line " + int_to_string(toks[ps].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, sum_count: 0, end_pos: pend)
                         }
                         has_rng = true
                         rlo = lo_v.v
                         rhi = hi_v.v
-                    } else if key == "field_sum" || key == pol_zh_weight_sum() || key == pol_zh_field_sum() {
+                    } else if key == "field_sum" || key == pol_zh_weight_sum() || key == pol_zh_field_sum() || pfx_k > 0 {
                         let sv = pol_parse_int_lit(toks, ps + 2, p)
                         if !sv.ok {
-                            return PolInv(ok: false, err: "QI4803: field_sum/权重和 target must be an integer literal at line " + int_to_string(toks[ps].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: pend)
+                            return PolInv(ok: false, err: "QI4803: field_sum/权重和/前四项和 target must be an integer literal at line " + int_to_string(toks[ps].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, sum_count: 0, end_pos: pend)
                         }
                         has_sum = true
                         stgt = sv.v
+                        scnt = if pfx_k > 0 { pfx_k } else { 0 }
                     } else {
-                        return PolInv(ok: false, err: "QI4803: unknown @invariant clause '" + key + "' at line " + int_to_string(toks[ps].ln) + " (支持 output_range/输出范围、field_sum/权重和/字段和)", has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: pend)
+                        return PolInv(ok: false, err: "QI4803: unknown @invariant clause '" + key + "' at line " + int_to_string(toks[ps].ln) + " (支持 output_range/输出范围、field_sum/权重和/字段和、field_sum_N/前四项和)", has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, sum_count: 0, end_pos: pend)
                     }
                 } else {
-                    return PolInv(ok: false, err: "QI4803: invalid @invariant clause syntax at line " + int_to_string(toks[ps].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, end_pos: pend)
+                    return PolInv(ok: false, err: "QI4803: invalid @invariant clause syntax at line " + int_to_string(toks[ps].ln), has_range: false, rng_lo: 0, rng_hi: 0, rng_inc: true, has_sum: false, sum_target: 0, sum_count: 0, end_pos: pend)
                 }
             }
             ps = p + 1
         }
         p = p + 1
     }
-    return PolInv(ok: true, err: "", has_range: has_rng, rng_lo: rlo, rng_hi: rhi, rng_inc: rinc, has_sum: has_sum, sum_target: stgt, end_pos: pend)
+    return PolInv(ok: true, err: "", has_range: has_rng, rng_lo: rlo, rng_hi: rhi, rng_inc: rinc, has_sum: has_sum, sum_target: stgt, sum_count: scnt, end_pos: pend)
 }
 
 fun pol_check_arm_invariants(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int, inv: PolInv) -> PolInvCheck {
@@ -1888,20 +1913,23 @@ fun pol_check_arm_invariants(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int, i
                         vs = aps + 2
                     }
                     let fv = pol_parse_int_lit(toks, vs, ap)
-                    if fv.ok {
-                        sum_v = sum_v + fv.v
-                        fc = fc + 1
-                    } else {
-                        all_lit = false
+                    if inv.sum_count == 0 || fc < inv.sum_count {
+                        if fv.ok {
+                            sum_v = sum_v + fv.v
+                        } else {
+                            all_lit = false
+                        }
                     }
+                    fc = fc + 1
                 }
                 if is_sep { aps = ap + 1 }
                 ap = ap + 1
             }
-            if all_lit && fc > 0 {
+            if all_lit && fc > 0 && (inv.sum_count == 0 || fc >= inv.sum_count) {
                 checked = checked + 1
                 if sum_v != inv.sum_target {
-                    return PolInvCheck(ok: false, err: "QI4803: policy table struct field sum " + int_to_string(sum_v) + " at line " + int_to_string(ln) + " violates @invariant field_sum=" + int_to_string(inv.sum_target) + " (策略表结构体权重和违反不变量: 实际=" + int_to_string(sum_v) + ", 期望=" + int_to_string(inv.sum_target) + ")", checked: checked, dynamic_skipped: skipped)
+                    let lbl = if inv.sum_count > 0 { "first " + int_to_string(inv.sum_count) + " fields sum" } else { "struct field sum" }
+                    return PolInvCheck(ok: false, err: "QI4803: policy table " + lbl + " " + int_to_string(sum_v) + " at line " + int_to_string(ln) + " violates @invariant field_sum=" + int_to_string(inv.sum_target) + " (策略表结构体权重和违反不变量: 实际=" + int_to_string(sum_v) + ", 期望=" + int_to_string(inv.sum_target) + ")", checked: checked, dynamic_skipped: skipped)
                 }
             } else {
                 skipped = skipped + 1

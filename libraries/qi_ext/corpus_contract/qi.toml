@@ -1,0 +1,5 @@
+[package]
+name = "corpus_contract"
+version = "0.1.0"
+entry = "src/lib.qi"
+description = "Frozen Lianyi v60 JQCR1 (JQC1 v1) corpus admission contract: modality/domain enums (0..10), 32B packed wire CorpusAdmissionOut & MechWeightOut, hard VAL_SPLIT/NEG_IMMUNE/quality<2500 invariants, and @不变量(前四项和 = 100)."

@@ -34,6 +34,7 @@ import bb from "std/bytes_builder.lyi"
 import qb from "./qi_qicart_builder.lyi"
 import ext from "./qi_cli_ext_v28.lyi"
 import hsem from "./qi_hanzi5_semantic.lyi"
+import jqc1 from "./qi_jqc1_codec.lyi"
 
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
@@ -6574,15 +6575,15 @@ func cmd_export_jqcr1(ac: Int) -> Int
             err_ln("ERR: jqcr1 truncated header")
             return 1
         end
-        if to_int(buffer_get(vb, 0)) != 74 or to_int(buffer_get(vb, 1)) != 81 or to_int(buffer_get(vb, 2)) != 67 or to_int(buffer_get(vb, 3)) != 82 or to_int(buffer_get(vb, 4)) != 49 or to_int(buffer_get(vb, 5)) != 0 or to_int(buffer_get(vb, 6)) != 0 or to_int(buffer_get(vb, 7)) != 0 then
-            err_ln("ERR: jqcr1 bad magic")
+        if to_int(buffer_get(vb, 0)) != 74 or to_int(buffer_get(vb, 1)) != 81 or to_int(buffer_get(vb, 2)) != 70 or to_int(buffer_get(vb, 3)) != 49 or to_int(buffer_get(vb, 4)) != 0 or to_int(buffer_get(vb, 5)) != 0 or to_int(buffer_get(vb, 6)) != 0 or to_int(buffer_get(vb, 7)) != 0 then
+            err_ln("ERR: jqf1 bad magic")
             return 1
         end
         var ver_n: Int = jqcr1_get_u32_le(vb, 8)
         var rsz_n: Int = jqcr1_get_u32_le(vb, 12)
         var rcnt_n: Int = load_int(vb, 16)
         if ver_n != 1 or rsz_n != 64 or rcnt_n < 0 or 64 + rcnt_n * 64 != vlen then
-            err_ln("ERR: jqcr1 header/length mismatch")
+            err_ln("ERR: jqf1 header/length mismatch")
             return 1
         end
         var dig_v: Buffer = buffer_new(32)
@@ -6594,7 +6595,7 @@ func cmd_export_jqcr1(ac: Int) -> Int
             di = di + 1
         end
         if diff_v != 0 then
-            err_ln("ERR: jqcr1 SHA-256 mismatch")
+            err_ln("ERR: jqf1 SHA-256 mismatch")
             return 1
         end
         var syn_tot: Int = 0
@@ -6606,7 +6607,7 @@ func cmd_export_jqcr1(ac: Int) -> Int
             ver_tot = ver_tot + load_int(vb, ro + 32)
             ri = ri + 1
         end
-        out_s("JQCR1_VERIFY_OK records=")
+        out_s("JQF1_VERIFY_OK records=")
         out_i(rcnt_n)
         out_s(" syntax_ok=")
         out_i(syn_tot)
@@ -6618,7 +6619,7 @@ func cmd_export_jqcr1(ac: Int) -> Int
         return 0
     end
     if byte_count(in_path) == 0 or byte_count(out_path) == 0 then
-        err_ln("Usage: qi-native export-jqcr1 <file-or-dir> -o <out.jqcr1> [--split train|val|test] [--modality code|text|...] | --verify <file.jqcr1>")
+        err_ln("Usage: qi-native export-jqf1 <file-or-dir> -o <out.jqf1> [--split train|val|test] [--modality code|text|...] | --verify <file.jqf1>")
         return 2
     end
     var qic_j: Buffer = load_qic_v2_prog()
@@ -6674,9 +6675,9 @@ func cmd_export_jqcr1(ac: Int) -> Int
     end
     buffer_set(out_buf, 0, to_byte(74))
     buffer_set(out_buf, 1, to_byte(81))
-    buffer_set(out_buf, 2, to_byte(67))
-    buffer_set(out_buf, 3, to_byte(82))
-    buffer_set(out_buf, 4, to_byte(49))
+    buffer_set(out_buf, 2, to_byte(70))
+    buffer_set(out_buf, 3, to_byte(49))
+    buffer_set(out_buf, 4, to_byte(0))
     buffer_set(out_buf, 5, to_byte(0))
     buffer_set(out_buf, 6, to_byte(0))
     buffer_set(out_buf, 7, to_byte(0))
@@ -6686,7 +6687,7 @@ func cmd_export_jqcr1(ac: Int) -> Int
     store_int(out_buf, 24, 0)
     sha.sha256_jit_buf_into(out_buf, 64, ridx * 64, out_buf, 32)
     var _wj: Int = fm.write_file_overwrite(out_path, buffer_bytes(out_buf, 0, total_b))
-    out_s("JQCR1_EXPORT_OK records=")
+    out_s("JQF1_EXPORT_OK records=")
     out_i(ridx)
     out_s(" syntax_ok=")
     out_i(syn_sum)
@@ -6697,6 +6698,201 @@ func cmd_export_jqcr1(ac: Int) -> Int
     out_s(" out=")
     out_ln(out_path)
     return 0
+end
+
+func cmd_jqc1_dispatch(ac: Int) -> Int
+    if ac < 2 then
+        err_ln("Usage: qi-native jqc1 <pack|verify> ...")
+        return 2
+    end
+    var sub: Bytes = get_arg(1)
+    if str_eq(sub, "pack") then
+        var prompt_s: Bytes = ""
+        var body_s: Bytes = ""
+        var src_s: Bytes = "qi-native"
+        var out_p: Bytes = ""
+        var mod_v: Int = 2
+        var dom_v: Int = 1
+        var qual_v: Int = 9000
+        var flags_v: Int = 16
+        var ts_v: Int = 0
+        var nref_v: Int = 0
+        var stag_v: Int = 0
+        var i: Int = 2
+        while i < ac do
+            var a: Bytes = get_arg(i)
+            if str_eq(a, "--prompt") and i + 1 < ac then
+                prompt_s = get_arg(i + 1)
+                i = i + 2
+            else
+                if str_eq(a, "--body") and i + 1 < ac then
+                    body_s = get_arg(i + 1)
+                    i = i + 2
+                else
+                    if str_eq(a, "--src") and i + 1 < ac then
+                        src_s = get_arg(i + 1)
+                        i = i + 2
+                    else
+                        if str_eq(a, "-o") and i + 1 < ac then
+                            out_p = get_arg(i + 1)
+                            i = i + 2
+                        else
+                            if str_eq(a, "--modality") and i + 1 < ac then
+                                mod_v = parse_int_arg(get_arg(i + 1), -1)
+                                i = i + 2
+                            else
+                                if str_eq(a, "--domain") and i + 1 < ac then
+                                    dom_v = parse_int_arg(get_arg(i + 1), -1)
+                                    i = i + 2
+                                else
+                                    if str_eq(a, "--quality") and i + 1 < ac then
+                                        qual_v = parse_int_arg(get_arg(i + 1), -1)
+                                        i = i + 2
+                                    else
+                                        if str_eq(a, "--flags") and i + 1 < ac then
+                                            flags_v = parse_int_arg(get_arg(i + 1), 0)
+                                            i = i + 2
+                                        else
+                                            if str_eq(a, "--ts") and i + 1 < ac then
+                                                ts_v = parse_int_arg(get_arg(i + 1), 0)
+                                                i = i + 2
+                                            else
+                                                if str_eq(a, "--next-ref") and i + 1 < ac then
+                                                    nref_v = parse_int_arg(get_arg(i + 1), 0)
+                                                    i = i + 2
+                                                else
+                                                    if str_eq(a, "--sub-tag") and i + 1 < ac then
+                                                        stag_v = parse_int_arg(get_arg(i + 1), 0)
+                                                        i = i + 2
+                                                    else
+                                                        err_ln(concat2("ERR: invalid jqc1 pack arg: ", a))
+                                                        return 2
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if byte_count(out_p) == 0 then
+            err_ln("ERR: jqc1 pack requires -o <out.jqcr>")
+            return 2
+        end
+        var pl: Int = byte_count(prompt_s)
+        var bl: Int = byte_count(body_s)
+        var pb: Buffer = buffer_new(pl + 8)
+        var bb2: Buffer = buffer_new(bl + 8)
+        var _wp: Int = buf_append_bytes(pb, 0, prompt_s)
+        var _wb: Int = buf_append_bytes(bb2, 0, body_s)
+        var dh: Int = jqc1.jqc1_doc_hash64(bb2, 0, bl)
+        var sid: Int = jqc1.jqc1_src_id_hash(src_s)
+        var outb: Buffer = buffer_new(64 + pl + bl + 16)
+        var rsz: Int = jqc1.jqc1_pack_record(outb, 0, 64 + pl + bl, mod_v, dom_v, qual_v, flags_v, sid, dh, ts_v, nref_v, stag_v, pb, 0, pl, bb2, 0, bl)
+        if rsz < 0 then
+            err_ln(concat2("ERR: jqc1 pack failed rc=", int_bytes(rsz)))
+            return 1
+        end
+        var _wo: Int = fm.write_file_overwrite(out_p, buffer_bytes(outb, 0, rsz))
+        var out_flags: Int = jqc1.jqc1_get_u16_le(outb, 10)
+        out_s("JQC1_PACK_OK bytes=")
+        out_i(rsz)
+        out_s(" src_id=")
+        out_i(sid)
+        out_s(" doc_hash64=")
+        out_i(dh)
+        out_s(" val_split=")
+        out_i(bit_and(out_flags, 1))
+        out_s(" hdr_crc32c=")
+        out_i(jqc1.jqc1_get_u32_le(outb, 56))
+        out_s(" payload_crc32c=")
+        out_i(jqc1.jqc1_get_u32_le(outb, 60))
+        out_s(" out=")
+        out_ln(out_p)
+        return 0
+    end
+    if str_eq(sub, "verify") and ac >= 3 then
+        var vf: Bytes = get_arg(2)
+        var mm: Buffer = fm.mmap_open_ro(vf)
+        if not fm.mmap_ok(mm) then
+            err_ln(concat2("ERR: jqc1 cannot open: ", vf))
+            return 1
+        end
+        var fsz: Int = fm.mmap_size(mm)
+        var rec_b: Buffer = buffer_new(262144)
+        var off: Int = 0
+        var recs: Int = 0
+        var val_cnt: Int = 0
+        var neg_cnt: Int = 0
+        var low_q: Int = 0
+        while off < fsz do
+            var rem: Int = fsz - off
+            if rem < 64 then
+                var _c1: Int = fm.mmap_close(mm)
+                err_ln("ERR: jqc1 truncated header rc=-1")
+                return 1
+            end
+            var _rh: Int = fm.mmap_read_into(mm, off, rec_b, 0, 64)
+            if to_int(buffer_get(rec_b, 0)) != 74 or to_int(buffer_get(rec_b, 1)) != 81 or to_int(buffer_get(rec_b, 2)) != 67 or to_int(buffer_get(rec_b, 3)) != 49 then
+                var _c2: Int = fm.mmap_close(mm)
+                err_ln("ERR: jqc1 bad magic rc=-2")
+                return 2
+            end
+            var exp_hc: Int = jqc1.jqc1_get_u32_le(rec_b, 56)
+            if simd_crc32c_hw(0, rec_b, 0, 56) != exp_hc then
+                var _ch: Int = fm.mmap_close(mm)
+                err_ln("ERR: jqc1 header CRC-32C mismatch rc=-3")
+                return 3
+            end
+            var plen_r: Int = jqc1.jqc1_get_u32_le(rec_b, 32)
+            var blen_r: Int = jqc1.jqc1_get_u32_le(rec_b, 36)
+            var total_r: Int = 64 + plen_r + blen_r
+            if plen_r < 0 or blen_r < 0 or total_r > 262144 or total_r > rem then
+                var _c3: Int = fm.mmap_close(mm)
+                err_ln("ERR: jqc1 record length out of range rc=-1")
+                return 1
+            end
+            if plen_r + blen_r > 0 then
+                var _rp: Int = fm.mmap_read_into(mm, off + 64, rec_b, 64, plen_r + blen_r)
+            end
+            var vrc: Int = jqc1.jqc1_verify_record(rec_b, 0, total_r)
+            if vrc != 0 then
+                var _c4: Int = fm.mmap_close(mm)
+                if vrc == -3 then
+                    err_ln("ERR: jqc1 CRC-32C mismatch rc=-3")
+                    return 3
+                end
+                err_ln(concat2("ERR: jqc1 invalid record rc=", int_bytes(vrc)))
+                return 2
+            end
+            var fl_r: Int = jqc1.jqc1_get_u16_le(rec_b, 10)
+            var q_r: Int = jqc1.jqc1_get_u16_le(rec_b, 8)
+            if bit_and(fl_r, 1) != 0 then val_cnt = val_cnt + 1 end
+            if bit_and(fl_r, 32) != 0 then neg_cnt = neg_cnt + 1 end
+            if q_r < 2500 then low_q = low_q + 1 end
+            recs = recs + 1
+            off = off + total_r
+        end
+        var _c0: Int = fm.mmap_close(mm)
+        out_s("JQC1_VERIFY_OK records=")
+        out_i(recs)
+        out_s(" bytes=")
+        out_i(fsz)
+        out_s(" val_split=")
+        out_i(val_cnt)
+        out_s(" neg_immune=")
+        out_i(neg_cnt)
+        out_s(" low_quality=")
+        out_i(low_q)
+        out_ln("")
+        return 0
+    end
+    err_ln("Usage: qi-native jqc1 <pack|verify> ...")
+    return 2
 end
 
 func cmd_cartridge_dispatch(ac: Int) -> Int
@@ -8022,8 +8218,11 @@ func main() -> Int
         end
         return 0
     end
-    if str_eq(cmd, "export-jqcr1") then
+    if str_eq(cmd, "export-jqf1") then
         return cmd_export_jqcr1(ac)
+    end
+    if str_eq(cmd, "jqc1") then
+        return cmd_jqc1_dispatch(ac)
     end
     if str_eq(cmd, "cartridge") then
         return cmd_cartridge_dispatch(ac)

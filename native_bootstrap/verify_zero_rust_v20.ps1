@@ -73,8 +73,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/15] All 12/12 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema")) {
+Write-Host "=== [4/16] All 13/13 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract")) {
     Write-Host -NoNewline "  $pkg`: "
     $count = switch ($pkg) { 'hanzi5' {4} 'ui_workbench' {2} 'guardrails' {2} default {1} }
     Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
@@ -428,17 +428,18 @@ try {
     New-Item -ItemType Directory -Force -Path $jDir | Out-Null
     Copy-Item $okLing (Join-Path $jDir "a.qi")
     Copy-Item $badSum (Join-Path $jDir "b.qi")
-    $jqPath = Join-Path $TmpV60 "ds.jqcr1"
-    & $QiNative export-jqcr1 $jDir -o $jqPath --split train --modality code | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "v60 export-jqcr1 failed!" }
-    $jqv = (& $QiNative export-jqcr1 --verify $jqPath 2>&1 | Out-String)
-    if ($LASTEXITCODE -ne 0 -or ($jqv -notmatch "records=2 syntax_ok=1 verify_ok=1 bytes=192")) { throw "v60 jqcr1 verify mismatch: $jqv" }
+    $jqPath = Join-Path $TmpV60 "ds.jqf1"
+    & $QiNative export-jqf1 $jDir -o $jqPath --split train --modality code | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "v60 export-jqf1 failed!" }
+    $jqv = (& $QiNative export-jqf1 --verify $jqPath 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($jqv -notmatch "JQF1_VERIFY_OK records=2 syntax_ok=1 verify_ok=1 bytes=192")) { throw "v60 jqf1 verify mismatch: $jqv" }
     $jb = [System.IO.File]::ReadAllBytes($jqPath)
+    if ([System.Text.Encoding]::ASCII.GetString($jb, 0, 4) -ne "JQF1") { throw "v60 jqf1 bad magic!" }
     $jb[$jb.Length - 1] = $jb[$jb.Length - 1] -bxor 1
-    $jqBad = Join-Path $TmpV60 "ds_bad.jqcr1"
+    $jqBad = Join-Path $TmpV60 "ds_bad.jqf1"
     [System.IO.File]::WriteAllBytes($jqBad, $jb)
-    & $QiNative export-jqcr1 --verify $jqBad | Out-Null
-    if ($LASTEXITCODE -eq 0) { throw "v60 jqcr1 tampered file MUST fail!" }
+    & $QiNative export-jqf1 --verify $jqBad | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw "v60 jqf1 tampered file MUST fail!" }
 
     $csBr = Join-Path $TmpV60 "cs_bridge.lyi"
     & $QiNative bindgen (Join-Path $Root "libraries\qi_ext\corpus_schema\src\lib.qi") --lang jin-bridge -o $csBr
@@ -447,9 +448,68 @@ try {
     if (($csTxt -notmatch "wbt1_pack_zh_st_0") -or ($csTxt -notmatch "wbt1_unpack_zh_st_0") -or ($csTxt -notmatch "wbt1_crc32")) {
         throw "v60 WBT1 codec missing in generated jin-bridge!"
     }
-    Write-Host "  [V323_WUMA_V60_GATE_OK] corpus_schema=16/16 ling=PASS qi4803_sum_rng=REJECT policy_report=PASS jqcr1=PASS/TAMPER_REJECT wbt1_bridge=PASS"
+    Write-Host "  [V323_WUMA_V60_GATE_OK] corpus_schema=16/16 ling=PASS qi4803_sum_rng=REJECT policy_report=PASS jqf1=PASS/TAMPER_REJECT wbt1_bridge=PASS"
 } finally {
     Remove-Item -Recurse -Force $TmpV60 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 15/15 ZERO-RUST ZERO-PYTHON QI V3.2.3 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [16/16] Frozen JQC1 v1 Contract Gate (corpus_contract 16/16 + 前四项和=100 + JQC1 Castagnoli CRC-32C rc=-3) ==="
+Assert-QiReplay 'libraries\qi_ext\corpus_contract\src\lib.qi' 'libraries\qi_ext\corpus_contract\golden_corpus_contract.jsonl' 16 1
+$poCc = (& $QiNative pcc-bench (Join-Path $Root "libraries\qi_ext\corpus_contract\src\lib.qi") --fn "裁决机制权重八项" --items 8192 2>&1 | Out-String)
+$pSumCc = (($poCc -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
+Write-Host "  [裁决机制权重八项] $pSumCc"
+if ($LASTEXITCODE -ne 0 -or ($poCc -notmatch "DLUT1_PCC_OK") -or ($poCc -notmatch "tamper_3of3=PASS") -or ($poCc -notmatch "parity_3way=73/73")) {
+    throw "corpus_contract DLUT1 + .jinpcc gate failed!"
+}
+$TmpJqc = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_jqc1_gate-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpJqc | Out-Null
+try {
+    $badF4 = Join-Path $TmpJqc "bad_f4.qi"
+    [System.IO.File]::WriteAllText($badF4, "@布局(c, 大小 = 64)`n公开 结构体 M { a: 整数, b: 整数, c: 整数, d: 整数, e: 整数, f: 整数, g: 整数, h: 整数 }`n@不变量(前四项和 = 100)`n公开 策略表 mp(x: 整数) -> M {`n    当 x == 1 => M(a: 20, b: 30, c: 40, d: 9, e: 6, f: 1, g: 0, h: 0)`n    默认 => M(a: 25, b: 25, c: 25, d: 25, e: 6, f: 1, g: 0, h: 0)`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $f4Out = (& $QiNative check $badF4 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or ($f4Out -notmatch "QI4803")) { throw "JQC1 @不变量(前四项和 = 100) failed to reject sum=99: $f4Out" }
+
+    $r1 = Join-Path $TmpJqc "r1.jqcr"
+    $r2 = Join-Path $TmpJqc "r2.jqcr"
+    $stream = Join-Path $TmpJqc "stream.jqcr"
+    & $QiNative jqc1 pack --prompt "hi" --body "hello world" --modality 2 --domain 1 --quality 9000 --src "qi" --ts 1766170000 -o $r1
+    if ($LASTEXITCODE -ne 0) { throw "jqc1 pack r1 failed" }
+    & $QiNative jqc1 pack --prompt "neg" --body "bad sample" --modality 5 --domain 2 --quality 8000 --flags 32 --src "qi" --ts 1766170001 -o $r2
+    if ($LASTEXITCODE -ne 0) { throw "jqc1 pack r2 failed" }
+    $b1 = [System.IO.File]::ReadAllBytes($r1)
+    $b2 = [System.IO.File]::ReadAllBytes($r2)
+    [byte[]]$both = $b1 + $b2
+    [System.IO.File]::WriteAllBytes($stream, $both)
+    $jv = (& $QiNative jqc1 verify $stream 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($jv -notmatch "JQC1_VERIFY_OK records=2") -or ($jv -notmatch "neg_immune=1")) { throw "jqc1 stream verify failed: $jv" }
+
+    # Header CRC-32C tamper MUST return exit 3 / rc=-3
+    [byte[]]$badHdr = $both.Clone()
+    $badHdr[8] = $badHdr[8] -bxor 1
+    $badHdrP = Join-Path $TmpJqc "bad_hdr.jqcr"
+    [System.IO.File]::WriteAllBytes($badHdrP, $badHdr)
+    $bhOut = (& $QiNative jqc1 verify $badHdrP 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 3 -or ($bhOut -notmatch "rc=-3")) { throw "jqc1 header CRC mismatch MUST return rc=-3 (exit 3), got exit=$LASTEXITCODE out=$bhOut" }
+
+    # Payload CRC-32C tamper MUST return exit 3 / rc=-3
+    [byte[]]$badPay = $both.Clone()
+    $badPay[64] = $badPay[64] -bxor 1
+    $badPayP = Join-Path $TmpJqc "bad_pay.jqcr"
+    [System.IO.File]::WriteAllBytes($badPayP, $badPay)
+    $bpOut = (& $QiNative jqc1 verify $badPayP 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 3 -or ($bpOut -notmatch "rc=-3")) { throw "jqc1 payload CRC mismatch MUST return rc=-3 (exit 3), got exit=$LASTEXITCODE out=$bpOut" }
+
+    # Corrupt prompt_len in header MUST also return exit 3 / rc=-3 (header CRC checked first!)
+    [byte[]]$badLen = $both.Clone()
+    $badLen[34] = $badLen[34] -bxor 16
+    $badLenP = Join-Path $TmpJqc "bad_len.jqcr"
+    [System.IO.File]::WriteAllBytes($badLenP, $badLen)
+    $blOut = (& $QiNative jqc1 verify $badLenP 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 3 -or ($blOut -notmatch "rc=-3")) { throw "jqc1 header len tamper MUST return rc=-3 (exit 3), got exit=$LASTEXITCODE out=$blOut" }
+
+    Write-Host "  [JQC1_V1_CONTRACT_GATE_OK] corpus_contract=16/16 first4_sum100=QI4803 jqc1_stream=2/2 hdr_crc_rc=-3 payload_crc_rc=-3 len_crc_rc=-3"
+} finally {
+    Remove-Item -Recurse -Force $TmpJqc -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 16/16 ZERO-RUST ZERO-PYTHON QI V3.2.3 NATIVE GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
