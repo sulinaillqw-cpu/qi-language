@@ -25,7 +25,6 @@ import hz from "std/qi_hanzi5_soa.lyi"
 import hzdoc from "std/hzdoc_codec.lyi"
 import ctx from "std/hzdoc_context.lyi"
 import ime from "std/hzdoc_ime.lyi"
-import hlib from "std/hanzi5_v53_engine.lyi"
 import world from "std/hzdoc_world.lyi"
 import jt from "std/json_tree.lyi"
 import hw from "./qi_hzdoc_world.lyi"
@@ -33,7 +32,6 @@ import utf from "std/utf8.lyi"
 import proc from "std/process.lyi"
 import bb from "std/bytes_builder.lyi"
 import qb from "./qi_qicart_builder.lyi"
-import q3 from "./qi_qicart_v3.lyi"
 import ext from "./qi_cli_ext_v28.lyi"
 import hsem from "./qi_hanzi5_semantic.lyi"
 
@@ -866,8 +864,15 @@ func ensure_qic_aot_run_fn() -> Int
     if init_fn != 0 then
         var _ir: Int = c_call(init_fn, "q", buffer_new(8))
     end
-    var _o1: Int = raw_global(11, dh, 1)
-    var _o2: Int = raw_global(12, run_fn, 1)
+    var prev_fn: Int = raw_global_cas(12, 0, run_fn)
+    if prev_fn != 0 then
+        c_close(dh)
+        return prev_fn
+    end
+    var prev_dh: Int = raw_global_cas(11, 0, dh)
+    if prev_dh != 0 then
+        c_close(dh)
+    end
     return run_fn
 end
 
@@ -3678,13 +3683,13 @@ func hz_ime(ac: Int) -> Int
         limit = parse_int_arg(opt, 0)
         if limit < 1 or limit > 64 then return 64 end
     end
-    var lib: Buffer = hlib.hz53_open_mmap(find_hanzi5_hz5_path(), true, true)
-    if not hlib.hz53_valid(lib) then
+    var lib: Buffer = hz.hz53_open_mmap(find_hanzi5_hz5_path(), true, true)
+    if not hz.hz53_valid(lib) then
         err_ln("Cannot open or verify v55 dictionary")
         return 66
     end
-    var rc: Int = hz_keyboard(hlib.hz53_raw_view(lib), get_arg(pos), limit, wubi)
-    hlib.hz53_close(lib)
+    var rc: Int = hz_keyboard(hz.hz53_raw_view(lib), get_arg(pos), limit, wubi)
+    hz.hz53_close(lib)
     return rc
 end
 
@@ -6608,7 +6613,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                 return 4
             end
             var v3_buf: Buffer = buffer_new(320 + art_len + 64)
-            var v3_len: Int = q3.qicart_v3_pack_into(c_id, c_ver, c_seq, c_entry, c_max_i, c_tms, art_buf, art_len, seed32_v3, 0, v3_buf)
+            var v3_len: Int = qc.qicart_v3_pack_into(c_id, c_ver, c_seq, c_entry, c_max_i, c_tms, art_buf, art_len, seed32_v3, 0, v3_buf)
             if v3_len <= 0 then
                 err_ln("ERR: failed to sign/verify .qicart v3 binary container")
                 return 4
@@ -6618,7 +6623,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                 return 4
             end
             if c_json then
-                out_ln(q3.qicart_v3_inspect_json_policy(v3_buf, v3_len, "", "", c_seq, false, "", true))
+                out_ln(qc.qicart_v3_inspect_json_policy(v3_buf, v3_len, "", "", c_seq, false, "", true))
             else
                 out_ln(concat3("CART_V3_PACK_OK out=", c_out, concat3(" id=", c_id, concat3(" version=", c_ver, concat3(" bytes=", int_bytes(v3_len), " format=v3-binary-zerocopy")))))
             end
@@ -6711,7 +6716,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         pk_hex = read_file_bytes(pk_arg)
     end
     var enf_p_c: Bool = byte_count(perms_arg) > 0
-    if q3.qicart_is_v3_buf(cb_c, clen_c) then
+    if qc.qicart_is_v3_buf(cb_c, clen_c) then
         # Trim whitespace/newlines on pk_hex if loaded from file
         var pk_len_t: Int = byte_count(pk_hex)
         while pk_len_t > 0 and (to_int(byte_at(pk_hex, pk_len_t - 1)) == 10 or to_int(byte_at(pk_hex, pk_len_t - 1)) == 13 or to_int(byte_at(pk_hex, pk_len_t - 1)) == 32) do
@@ -6727,7 +6732,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
             end
             pk_clean = buffer_bytes(pb_c, 0, pk_len_t)
         end
-        var vrc3: Int = q3.qicart_v3_verify_buf_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, 33554432, false)
+        var vrc3: Int = qc.qicart_v3_verify_buf_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, 33554432, false)
         if vrc3 != 0 then
             if json_v then
                 out_ln(concat3("{\"ok\":false,\"schema_version\":3,\"rc\":", int_bytes(vrc3), "}"))
@@ -6737,7 +6742,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
             return 1
         end
         if json_v then
-            out_ln(q3.qicart_v3_inspect_json_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, false))
+            out_ln(qc.qicart_v3_inspect_json_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, false))
         else
             out_s("CART_V3_OK verified=1 zero_copy=1 version_seq=")
             out_i(load_int(cb_c, 16))

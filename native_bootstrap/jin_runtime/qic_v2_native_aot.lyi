@@ -45732,7 +45732,10 @@ export func qi_runtime_aot_init() -> Int
         store_int(hdr, 8, plen)
         var _c1: Int = kv.os_copy_buf_to_raw(os_p, hdr, 0, 16)
         var _c2: Int = kv.os_copy_buf_to_raw(os_p + 16, pool, 0, plen)
-        var _o1: Int = raw_global(9, os_p, 1)
+        var prev9: Int = raw_global_cas(9, 0, os_p)
+        if prev9 != 0 then
+            var _f9: Int = kv.os_free_pages(os_p, plen + 32)
+        end
     end
     var tls_p: Int = raw_global(10, 0, 0)
     if tls_p == 0 then
@@ -45750,7 +45753,10 @@ export func qi_runtime_aot_init() -> Int
             store_int(tv, 4096, c_symbol(llib, "AcquireSRWLockExclusive"))
             store_int(tv, 4104, c_symbol(llib, "ReleaseSRWLockExclusive"))
         end
-        var _o2: Int = raw_global(10, t_os, 1)
+        var prev10: Int = raw_global_cas(10, 0, t_os)
+        if prev10 != 0 then
+            var _f10: Int = kv.os_free_pages(t_os, 8192)
+        end
     end
     return 0
 end

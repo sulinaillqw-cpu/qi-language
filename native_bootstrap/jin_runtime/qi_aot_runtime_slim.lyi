@@ -36,7 +36,11 @@ export func os_lib_handle() -> Int
         end
     end
     if lib != 0 then
-        var _old: Int = raw_global(30, lib, 1)
+        var prev: Int = raw_global_cas(30, 0, lib)
+        if prev != 0 then
+            var _cl: Int = c_close(lib)
+            return prev
+        end
     end
     return lib
 end

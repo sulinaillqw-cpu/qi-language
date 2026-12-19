@@ -23,7 +23,6 @@ import qc from "std/qi_qicart_fast.lyi"
 import hz from "std/qi_hanzi5_soa.lyi"
 import bb from "std/bytes_builder.lyi"
 import qb from "./qi_qicart_builder.lyi"
-import q3 from "./qi_qicart_v3.lyi"
 import nv from "./qi_node_vault.lyi"
 import hsem from "./qi_hanzi5_semantic.lyi"
 
@@ -136,18 +135,20 @@ func ensure_state() -> Int
     store_int(st, 80, 1)
     # Resolve OS lock functions lazily (zero CRT!)
     var llib: Int = fm.os_lib_handle()
+    var plib_saved: Int = llib
+    var fn_mutex_init: Int = 0
     if llib != 0 then
         store_int(st, 72, llib)
         if host_target() == 1 then
             store_int(st, 128, c_symbol(llib, "AcquireSRWLockExclusive"))
             store_int(st, 136, c_symbol(llib, "ReleaseSRWLockExclusive"))
         else
-            var fn_init: Int = c_symbol(llib, "pthread_mutex_init")
-            if fn_init != 0 then
+            fn_mutex_init = c_symbol(llib, "pthread_mutex_init")
+            if fn_mutex_init != 0 then
                 var ia: Buffer = buffer_new(16)
                 store_int(ia, 0, raw + 16)
                 store_int(ia, 8, 0)
-                var _ir: Int = c_call(fn_init, "qqq", ia)
+                var _ir: Int = c_call(fn_mutex_init, "qqq", ia)
             end
             store_int(st, 128, c_symbol(llib, "pthread_mutex_lock"))
             store_int(st, 136, c_symbol(llib, "pthread_mutex_unlock"))
@@ -193,6 +194,7 @@ func ensure_state() -> Int
                     fn_kc = c_symbol(plib, "pthread_key_create")
                 end
             end
+            plib_saved = plib
             if fn_kc != 0 then
                 var key_box: Buffer = buffer_new(8)
                 store_int(key_box, 0, 0)
@@ -249,7 +251,44 @@ func ensure_state() -> Int
         store_int(st, 208, stub_rx)
         store_int(st, 216, stub_rx + 16)
     end
-    var _old: Int = raw_global(8, raw, 1)
+    var prev_st: Int = raw_global_cas(8, 0, raw)
+    if prev_st != 0 then
+        if stub_rx != 0 then
+            var _fs: Int = fm.os_free_pages(stub_rx, 4096)
+        end
+        if raw_tlst != 0 then
+            var _ft: Int = fm.os_free_pages(raw_tlst, 256 * 64 + 256)
+        end
+        if host_target() == 1 then
+            if llib != 0 and tidx_saved >= 0 then
+                var fn_tf: Int = c_symbol(llib, "TlsFree")
+                if fn_tf != 0 then
+                    var tfa: Buffer = buffer_new(8)
+                    store_int(tfa, 0, tidx_saved)
+                    var _rt: Int = c_call(fn_tf, "qq", tfa)
+                end
+            end
+        else
+            if plib_saved != 0 and tidx_saved >= 0 then
+                var fn_kd: Int = c_symbol(plib_saved, "pthread_key_delete")
+                if fn_kd != 0 then
+                    var kda: Buffer = buffer_new(8)
+                    store_int(kda, 0, tidx_saved)
+                    var _rk: Int = c_call(fn_kd, "qq", kda)
+                end
+            end
+            if llib != 0 and fn_mutex_init != 0 then
+                var fn_md: Int = c_symbol(llib, "pthread_mutex_destroy")
+                if fn_md != 0 then
+                    var mda: Buffer = buffer_new(8)
+                    store_int(mda, 0, raw + 16)
+                    var _rm: Int = c_call(fn_md, "qq", mda)
+                end
+            end
+        end
+        var _fr: Int = fm.os_free_pages(raw, 262144)
+        return prev_st
+    end
     return raw
 end
 
@@ -1735,9 +1774,9 @@ export func qi_runtime_load_qicart_v2_file(
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"cannot read qicart file\"}")
     end
     var pub_csv: Bytes = resolve_pubkey_csv(pub_raw)
-    if q3.qicart_is_v3_buf(cb, clen) then
+    if qc.qicart_is_v3_buf(cb, clen) then
         var enf_p3: Bool = byte_count(perms_csv) > 0
-        var vrc3: Int = q3.qicart_v3_verify_buf_policy(cb, clen, pub_csv, "", min_ver_seq, enf_p3, perms_csv, 33554432, false)
+        var vrc3: Int = qc.qicart_v3_verify_buf_policy(cb, clen, pub_csv, "", min_ver_seq, enf_p3, perms_csv, 33554432, false)
         if vrc3 != 0 then
             return write_qibuf_bytes(sret, concat3("{\"ok\":false,\"schema_version\":3,\"error\":\"qicart_v3_verify_failed\",\"code\":", int_bytes(vrc3), "}"))
         end
@@ -4497,7 +4536,7 @@ export func qi_runtime_verify_qicart_v2_json(sret: Int, req_ptr: Int, req_len: I
             buffer_set(cb3, i3, byte_at(cart_bytes, i3))
             i3 = i3 + 1
         end
-        return write_qibuf_bytes(sret, q3.qicart_v3_inspect_json_policy(cb3, cblen, trusted, revoked, min_seq, byte_count(perms) > 0, perms, allow_self))
+        return write_qibuf_bytes(sret, qc.qicart_v3_inspect_json_policy(cb3, cblen, trusted, revoked, min_seq, byte_count(perms) > 0, perms, allow_self))
     end
     var pol: Buffer = qc.qicart_policy_new(trusted, revoked, min_seq, byte_count(perms) > 0, perms, 16777216, allow_self)
     var ver: Buffer = qc.qicart_verify_bytes(cart_bytes, pol)

@@ -2,7 +2,7 @@
 
 ## 从干净源码构建
 
-本分支使用 Windows x64、PowerShell 7、Jin 0.53.0-self-dev。运行时和 CLI 使用 Jin 标准库中的 VM 和机器码生成模块，Jin 工具链需独立取得。依赖摘要在 [toolchain.lock.json](toolchain.lock.json)。
+本分支使用 Windows x64、PowerShell 7、Jin 0.54.1-self-dev（v50.1）。运行时和 CLI 使用 Jin 标准库中的 VM 和机器码生成模块，Jin 工具链需独立取得。依赖摘要在 [toolchain.lock.json](toolchain.lock.json)。
 
 1. 将已授权的 Jin 安装目录放到同级 `lianyi编程语言`，或指定环境变量 `JIN_ROOT`。目录内应含 `bin/lyi.exe`、`bin/stdlib.jlib` 和锁文件列出的 35 个 `stdlib/*.lyi` 模块。打包还需 `LICENSE` 和 `NOTICE`。CI 可设置仓库变量 `JIN_TOOLCHAIN_URL`，指向包含上述相对路径的已授权 HTTPS ZIP。脚本在执行编译器前核对上述工具与模块的 SHA-256。若未显式设置路径，优先使用本地 `target/jin-版本号-编译器哈希前12位-标准库哈希前12位` 中锁定的副本，再查找同级目录。
 2. 在 Qi 根目录运行 `./native_bootstrap/build-native.ps1 -Verify`。构建不需要 Cargo、Python、旧输出目录或外部 Rust 仓库。构建阶段在独立临时目录完成。
@@ -19,7 +19,8 @@
 - `native_bootstrap/jin_runtime/qi_ac_simd_jit.lyi` 历史独立副本已移除（当前锁定 Jin `0.53.0-self-dev` 的 `std/qi_v17_jit_x64.lyi` 已内置自适应 1..4B AVX2 Teddy）。
 - `native_bootstrap/out/qi-native-linux` 由 `lyi build --target linux-x64 --opt=2` 在 Windows 上交叉编译生成（仅完成编译校验，未在 Linux 实机运行验证）。
 - `qi_compiler/src/03_compiler_core.qi` 已按原有节标题字节无损拆分为 `03a_state_and_types.qi`、`03b_prescan_signatures.qi`、`03c_expr_stmt_compile.qi`、`03d_auto_ac_fusion.qi`（拼接后 `qic_v2.qi` 与 `qic_v2.lybc` SHA-256 逐字节不变）。
-- `native_bootstrap/jin_runtime/qi_qicart_v3.lyi` 已瘦身为纯 fail-closed 策略薄壳，全部 `.qicart v3` 封包、魔数校验、零拷贝加载及 Ed25519/SHA-NI 验签均委托给 `std/qi_qicart_fast.lyi`；待金端合入 `qicart_v3_verify_buf_policy`（`rc=8/9/10` + 多钥轮换 CSV + `trusted_key_checked`）后即可彻底删除该薄壳。
+- `native_bootstrap/jin_runtime/qi_qicart_v3.lyi` 薄壳与 `std/hanzi5_v53_engine.lyi` 旧引用已彻底移除，全部直连 Jin V50.1 `std/qi_qicart_fast.lyi`（含 `qicart_v3_verify_buf_policy` / `qicart_v3_inspect_json_policy`、`rc=8/9/10`、多钥轮换 CSV 与默认 fail-closed）与 `std/qi_hanzi5_soa.lyi`（`hz53_open_mmap` 等）。
+- 槽位 `8/9/10/11/12/30` 懒初始化已全部切换为原子 `raw_global_cas`（对齐 Jin `docs/RAW_GLOBAL_REGISTRY.md`），竞争失败方立即释放临时页/句柄。
 
 <details>
 <summary>Historical v2.7 implementation notes and measurements</summary>

@@ -17,7 +17,7 @@ import bb from "std/bytes_builder.lyi"
 import kv from "std/qi_vm_kernel_fast.lyi"
 import jit from "std/qi_v17_jit_x64.lyi"
 import qb from "./qi_qicart_builder.lyi"
-import q3 from "./qi_qicart_v3.lyi"
+import qc from "std/qi_qicart_fast.lyi"
 
 extern "C.borrow" func k32_get_std_h(lib: Int, which: CInt32) -> CInt64 "GetStdHandle"
 extern "C.borrow" func k32_read_stdin(lib: Int, h: CInt64, buf: CMutPtr, n: CUInt32, out_n: CMutPtr, ov: CInt64) -> CInt32 "ReadFile"
@@ -371,9 +371,9 @@ export func cmd_cartridge_inspect(cpath: Bytes, as_json: Bool) -> Int
     var _r: Int = fm.mmap_read_into(mh, 0, buf, 0, sz)
     var _c: Int = fm.mmap_close(mh)
     var ij: Bytes = ""
-    var is_v3: Bool = q3.qicart_is_v3_buf(buf, sz)
+    var is_v3: Bool = qc.qicart_is_v3_buf(buf, sz)
     if is_v3 then
-        ij = q3.qicart_v3_inspect_json_policy(buf, sz, "", "", 1, false, "", true)
+        ij = qc.qicart_v3_inspect_json_policy(buf, sz, "", "", 1, false, "", true)
     else
         ij = qb.inspect_qicart_v2_json(buffer_bytes(buf, 0, sz))
     end
