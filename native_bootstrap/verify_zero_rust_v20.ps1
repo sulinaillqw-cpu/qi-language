@@ -435,6 +435,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or ($jqv -notmatch "JQF1_VERIFY_OK records=2 syntax_ok=1 verify_ok=1 bytes=192")) { throw "v60 jqf1 verify mismatch: $jqv" }
     $jb = [System.IO.File]::ReadAllBytes($jqPath)
     if ([System.Text.Encoding]::ASCII.GetString($jb, 0, 4) -ne "JQF1") { throw "v60 jqf1 bad magic!" }
+    if ([System.BitConverter]::ToInt64($jb, 72) -ne 5) { throw "v60 jqf1 modality code MUST map to frozen JQC1 enum 5!" }
     $jb[$jb.Length - 1] = $jb[$jb.Length - 1] -bxor 1
     $jqBad = Join-Path $TmpV60 "ds_bad.jqf1"
     [System.IO.File]::WriteAllBytes($jqBad, $jb)

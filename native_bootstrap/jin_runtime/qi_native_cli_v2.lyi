@@ -6680,13 +6680,18 @@ func jqcr1_parse_split(s: Bytes) -> Int
 end
 
 func jqcr1_parse_modality(s: Bytes) -> Int
-    if str_eq(s, "text") or str_eq(s, "1") then return 1 end
-    if str_eq(s, "code") or str_eq(s, "2") then return 2 end
-    if str_eq(s, "audio") or str_eq(s, "3") then return 3 end
-    if str_eq(s, "image") or str_eq(s, "4") then return 4 end
-    if str_eq(s, "video") or str_eq(s, "5") then return 5 end
-    if str_eq(s, "physics") or str_eq(s, "6") then return 6 end
-    if str_eq(s, "action") or str_eq(s, "7") then return 7 end
+    # Aligned to frozen JQC1 v1 modality enum (0..10)
+    if str_eq(s, "unknown") or str_eq(s, "0") then return 0 end
+    if str_eq(s, "jin") or str_eq(s, "1") then return 1 end
+    if str_eq(s, "qi") or str_eq(s, "2") then return 2 end
+    if str_eq(s, "zh") or str_eq(s, "3") then return 3 end
+    if str_eq(s, "en") or str_eq(s, "4") then return 4 end
+    if str_eq(s, "code") or str_eq(s, "5") then return 5 end
+    if str_eq(s, "math") or str_eq(s, "6") then return 6 end
+    if str_eq(s, "audio") or str_eq(s, "7") then return 7 end
+    if str_eq(s, "vision") or str_eq(s, "image") or str_eq(s, "video") or str_eq(s, "8") then return 8 end
+    if str_eq(s, "physics") or str_eq(s, "9") then return 9 end
+    if str_eq(s, "action") or str_eq(s, "10") then return 10 end
     return -1
 end
 
@@ -6826,7 +6831,7 @@ func cmd_export_jqcr1(ac: Int) -> Int
                     if str_eq(a, "--modality") and i + 1 < ac then
                         mod_id = jqcr1_parse_modality(get_arg(i + 1))
                         if mod_id < 0 then
-                            err_ln("ERR: invalid --modality (use text|code|audio|image|video|physics|action)")
+                            err_ln("ERR: invalid --modality (use unknown|jin|qi|zh|en|code|math|audio|vision|physics|action or 0..10)")
                             return 2
                         end
                         i = i + 2
@@ -6894,7 +6899,7 @@ func cmd_export_jqcr1(ac: Int) -> Int
         return 0
     end
     if byte_count(in_path) == 0 or byte_count(out_path) == 0 then
-        err_ln("Usage: qi-native export-jqf1 <file-or-dir> -o <out.jqf1> [--split train|val|test] [--modality code|text|...] | --verify <file.jqf1>")
+        err_ln("Usage: qi-native export-jqf1 <file-or-dir> -o <out.jqf1> [--split train|val|test] [--modality unknown|jin|qi|zh|en|code|math|audio|vision|physics|action|0..10] | --verify <file.jqf1>")
         return 2
     end
     var qic_j: Buffer = load_qic_v2_prog()
