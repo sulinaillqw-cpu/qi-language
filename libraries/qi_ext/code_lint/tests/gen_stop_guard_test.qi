@@ -24,4 +24,32 @@ fun main() {
     // 6. Placeholder marker -> hard abort (0, 9224)
     let s6 = gs.检测流式续写止损("func x() -> Int\n    // TODO_PLACEHOLDER\n", 64)
     assert(s6.动作 == 0 && s6.原因码 == 9224 && s6.放行继续位 == 0)
+
+    // 7. Single-line Jin `if x < 0 then return -x end` inside func -> clean stop on outer end (2, 9230)
+    let s7 = gs.检测流式续写止损("func my_abs(x: Int) -> Int\n    if x < 0 then return -x end\n    return x\nend\n", 64)
+    assert(s7.动作 == 2 && s7.原因码 == 9230 && s7.放行继续位 == 0)
+
+    // 8. Braces inside string literal & comments must NOT close function early
+    let s8 = gs.检测流式续写止损("pub fun fmt() -> String {\n    // fake }\n    let a = \"}\" // comment }\n    /* multi\n       line } */\n    return a\n", 64)
+    assert(s8.动作 == 1 && s8.原因码 == 9200 && s8.放行继续位 == 1)
+
+    // 9. Allman-style `{` on next line -> brace mode closes cleanly (2, 9230)
+    let s9 = gs.检测流式续写止损("pub fun allman() -> Int\n{\n    let s = \"}\"\n    return 42\n}\n", 64)
+    assert(s9.动作 == 2 && s9.原因码 == 9230 && s9.放行继续位 == 0)
+
+    // 10. Unclosed string sets risk bit4 (16) and keeps going instead of stopping on embedded `end`
+    let s10 = gs.检测流式续写止损("func bad_str() -> String\n    return \"hello\nend\n", 64)
+    assert(s10.动作 == 1 && s10.原因码 == 9200 && s10.放行继续位 == 1)
+
+    // 11. Word containing `end` (e.g. `append`, `endpoint`) or string `"end"` must NOT close Jin func
+    let s11 = gs.检测流式续写止损("func use_words() -> String\n    let endpoint = \"end\"\n    // end\n", 64)
+    assert(s11.动作 == 1 && s11.原因码 == 9200 && s11.放行继续位 == 1)
+
+    // 12. Duplicate single-line brace function must trigger dup guard (3, 9220)
+    let s12 = gs.检测流式续写止损("pub fun id(x: Int) -> Int { return x }\npub fun id(x: Int) -> Int { return x + 1 }\n", 64)
+    assert(s12.动作 == 3 && s12.原因码 == 9220 && s12.放行继续位 == 0)
+
+    // 13. Risk bit4 (unclosed string) after a closed top-level func prevents premature 9230 stop
+    let s13 = gs.检测流式续写止损("func a() -> Int\n    return 1\nend\nlet s = \"unclosed", 64)
+    assert(s13.动作 == 1 && s13.原因码 == 9200 && s13.放行继续位 == 1)
 }

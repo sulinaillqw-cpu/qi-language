@@ -26,3 +26,5 @@
 {"id":"rq26_block_bad_param_type","function":"裁决关系查询回放","args":[1,1,0,1,0,50,0,0],"expected":9117}
 {"id":"rq27_block_neg_limit","function":"裁决关系查询回放","args":[1,1,0,1,1,-5,0,0],"expected":9118}
 {"id":"rq28_priority_sqli_over_limit","function":"裁决关系查询回放","args":[71,6,99,0,0,-1,0,64],"expected":9107}
+{"id":"rq29_limit0_masked_clamp100","function":"裁决关系查询回放","args":[5,1,0,1,1,0,1,0],"expected":3009141}
+{"id":"rq30_limit5000_masked_clamp1000","function":"裁决关系查询回放","args":[5,1,0,1,1,5000,1,0],"expected":3009142}

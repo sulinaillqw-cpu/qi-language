@@ -98,14 +98,38 @@ priv fun gs_extract_decl_name(line: String) -> String {
     return string_slice_chars(rest, 0, e)
 }
 
-priv fun gs_is_block_opener(trimmed: String) -> Bool {
-    return gs_starts_at(trimmed, "if ") || gs_starts_at(trimmed, "while ") ||
-        gs_starts_at(trimmed, "for ") || gs_starts_at(trimmed, "match ") ||
-        gs_starts_at(trimmed, "unsafe do") || gs_starts_at(trimmed, "如果 ") ||
-        gs_starts_at(trimmed, "循环 ")
+priv fun gs_line_has_code_lbrace(s: String, quote_in: Int, blk_in: Bool) -> Bool {
+    let n = string_length(s)
+    let k = 0
+    let q = quote_in
+    let b = blk_in
+    let esc = false
+    while k < n {
+        let ch = string_char_at(s, k)
+        let nx = if k + 1 < n { string_char_at(s, k + 1) } else { 0 }
+        if b {
+            if ch == 42 && nx == 47 { b = false; k = k + 2 } else { k = k + 1 }
+        } else if q != 0 {
+            if esc { esc = false; k = k + 1 }
+            else if ch == 92 { esc = true; k = k + 1 }
+            else if ch == q { q = 0; k = k + 1 }
+            else { k = k + 1 }
+        } else {
+            if ch == 47 && nx == 47 { return false }
+            if ch == 35 { return false }
+            if ch == 47 && nx == 42 { b = true; k = k + 2 }
+            else if ch == 34 || ch == 39 { q = ch; k = k + 1 }
+            else if ch == 123 { return true }
+            else { k = k + 1 }
+        }
+    }
+    return false
 }
 
 // 实时流式扫描已生成代码片段，返回止损裁决（兼容 Jin `func..end` 与 Qi `fun..{..}`）
+// - 跳过字符串字面量（含转义）、行注释（//, #）与块注释（/* .. */）
+// - 支持单行 `if ... then ... end`、单行 `func/fun ...` 及 Allman 换行 `{` 风格
+// - 若扫描至末尾仍存在未闭合字符串，置位风险标志 bit4(16)
 公开 函数 检测流式续写止损(已生成代码: 文本, 最大行数: 整数) -> 生成止损裁决32 {
     变量 标志: 整数 = 0
     变量 已遇结束: 整数 = 0
@@ -124,6 +148,9 @@ priv fun gs_is_block_opener(trimmed: String) -> Bool {
     变量 已见声明: List<String> = List<String>()
     变量 在函数内: 布尔 = false
     变量 使用大括号: 布尔 = false
+    变量 待开大括号: 布尔 = false
+    变量 引号状态: 整数 = 0
+    变量 在块注释内: 布尔 = false
 
     let n = string_length(已生成代码)
     let i = 0
@@ -138,45 +165,96 @@ priv fun gs_is_block_opener(trimmed: String) -> Bool {
         let t = gs_trim_left(line)
         let tl = string_length(t)
         if tl > 0 {
-            if t == 上一行 {
-                连重行 = 连重行 + 1
-            } else {
-                上一行 = t
-                连重行 = 1
-            }
-            let dname = gs_extract_decl_name(t)
-            if string_length(dname) > 0 {
-                let di = 0
-                let dup = false
-                while di < list_length(已见声明) {
-                    if 已见声明[di] == dname { dup = true }
-                    di = di + 1
-                }
-                if dup {
-                    重复数 = 重复数 + 1
-                    标志 = 标志 | 1
+            if 引号状态 == 0 && !在块注释内 {
+                if t == 上一行 {
+                    连重行 = 连重行 + 1
                 } else {
-                    已见声明 = list_append(已见声明, dname)
+                    上一行 = t
+                    连重行 = 1
                 }
-                如果 !使用大括号 && string_contains(t, "{") {
-                    使用大括号 = true
-                }
-                如果 !在函数内 {
+            }
+            let scan_start = 0
+            if 引号状态 == 0 && !在块注释内 {
+                let dname = gs_extract_decl_name(t)
+                if string_length(dname) > 0 {
+                    let di = 0
+                    let dup = false
+                    while di < list_length(已见声明) {
+                        if 已见声明[di] == dname { dup = true }
+                        di = di + 1
+                    }
+                    if dup {
+                        重复数 = 重复数 + 1
+                        标志 = 标志 | 1
+                    } else {
+                        已见声明 = list_append(已见声明, dname)
+                    }
+                    let has_lb = gs_line_has_code_lbrace(t, 0, false)
+                    if !使用大括号 && has_lb {
+                        使用大括号 = true
+                    }
                     在函数内 = true
-                    如果 使用大括号 {
-                        深度 = 1
+                    if 使用大括号 {
+                        待开大括号 = false
+                        // Brace count will increment on the `{` token scanned below
                     } else {
                         深度 = 深度 + 1
+                        待开大括号 = true
                     }
-                } else {
-                    深度 = 深度 + 1
+                } else if !使用大括号 && 待开大括号 {
+                    let ch0 = string_char_at(t, 0)
+                    let nx0 = if tl > 1 { string_char_at(t, 1) } else { 0 }
+                    if ch0 == 123 {
+                        使用大括号 = true
+                        待开大括号 = false
+                        深度 = 0
+                    } else if !(ch0 == 47 && (nx0 == 47 || nx0 == 42)) && ch0 != 35 {
+                        待开大括号 = false
+                    }
                 }
-            } else if 使用大括号 {
-                let k = 0
-                while k < tl {
-                    let ch = string_char_at(t, k)
-                    if ch == 123 { 深度 = 深度 + 1 }
-                    else if ch == 125 && 深度 > 0 {
+            }
+
+            // 单行词法扫描：跳过注释与字符串；维护引号/块注释状态并更新 `{`/`}` 或 `end` 块深度
+            let k = scan_start
+            let esc = false
+            let prev_word = ""
+            while k < tl {
+                let ch = string_char_at(t, k)
+                let nx = if k + 1 < tl { string_char_at(t, k + 1) } else { 0 }
+                if 在块注释内 {
+                    if ch == 42 && nx == 47 {
+                        在块注释内 = false
+                        k = k + 2
+                    } else {
+                        k = k + 1
+                    }
+                } else if 引号状态 != 0 {
+                    if esc {
+                        esc = false
+                        k = k + 1
+                    } else if ch == 92 {
+                        esc = true
+                        k = k + 1
+                    } else if ch == 引号状态 {
+                        引号状态 = 0
+                        k = k + 1
+                    } else {
+                        k = k + 1
+                    }
+                } else if ch == 47 && nx == 47 {
+                    k = tl
+                } else if ch == 35 {
+                    k = tl
+                } else if ch == 47 && nx == 42 {
+                    在块注释内 = true
+                    k = k + 2
+                } else if ch == 34 || ch == 39 {
+                    引号状态 = ch
+                    k = k + 1
+                } else if 使用大括号 {
+                    if ch == 123 {
+                        深度 = 深度 + 1
+                    } else if ch == 125 && 深度 > 0 {
                         深度 = 深度 - 1
                         if 深度 == 0 && 在函数内 {
                             闭合数 = 闭合数 + 1
@@ -185,22 +263,36 @@ priv fun gs_is_block_opener(trimmed: String) -> Bool {
                         }
                     }
                     k = k + 1
-                }
-            } else if 在函数内 {
-                if gs_is_block_opener(t) {
-                    深度 = 深度 + 1
-                } else if t == "end" || gs_starts_at(t, "end ") {
-                    if 深度 > 0 {
-                        深度 = 深度 - 1
-                        if 深度 == 0 {
-                            闭合数 = 闭合数 + 1
-                            在函数内 = false
-                            if 闭合数 >= 2 { 标志 = 标志 | 2 }
+                } else if gs_is_ident(ch) {
+                    let ws = k
+                    while k < tl && gs_is_ident(string_char_at(t, k)) {
+                        k = k + 1
+                    }
+                    let word = string_slice_chars(t, ws, k)
+                    if 在函数内 {
+                        if word == "if" || word == "while" || word == "for" || word == "match" ||
+                            word == "如果" || word == "循环" || (prev_word == "unsafe" && word == "do") {
+                            深度 = 深度 + 1
+                        } else if word == "end" || word == "结束" {
+                            if 深度 > 0 {
+                                深度 = 深度 - 1
+                                if 深度 == 0 {
+                                    闭合数 = 闭合数 + 1
+                                    在函数内 = false
+                                    if 闭合数 >= 2 { 标志 = 标志 | 2 }
+                                }
+                            }
                         }
                     }
+                    prev_word = word
+                } else {
+                    k = k + 1
                 }
             }
         }
+    }
+    if 引号状态 != 0 {
+        标志 = 标志 | 16
     }
     返回 裁决生成止损(生成止损步帧64(
         块嵌套深度: 深度,

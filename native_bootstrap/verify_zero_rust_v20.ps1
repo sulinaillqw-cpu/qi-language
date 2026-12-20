@@ -911,8 +911,8 @@ try {
     Remove-Item -Recurse -Force $TmpG21 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [22/22] Lianyi v61 Gate (rel_query_guard 28/28 + .qicart v3 + gen_stop_guard 12/12 + 2/2 DLUT1 + QI4803 Const/If Proof) ==="
-Assert-QiReplay 'libraries\qi_ext\rel_query_guard\src\lib.qi' 'libraries\qi_ext\rel_query_guard\golden_rel_query_guard.jsonl' 28 1
+Write-Host "=== [22/22] Lianyi v61 Gate (rel_query_guard 30/30 + .qicart v3 + gen_stop_guard 12/12 + 2/2 DLUT1 + QI4803 Const/If Proof) ==="
+Assert-QiReplay 'libraries\qi_ext\rel_query_guard\src\lib.qi' 'libraries\qi_ext\rel_query_guard\golden_rel_query_guard.jsonl' 30 1
 Assert-QiReplay 'libraries\qi_ext\code_lint\src\gen_stop_guard.qi' 'libraries\qi_ext\code_lint\golden_gen_stop_guard.jsonl' 12 1
 foreach ($tbl22 in @(
     @{ file = "libraries\qi_ext\rel_query_guard\src\lib.qi"; fn = "裁决关系查询意图" },
@@ -955,7 +955,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or $ioRep.invariant_violations_count -ne 0 -or $ioRep.tables[0].invariant_checked -lt 3) {
         throw "Gate 22 QI4803 if/else valid proof mismatch: $($ioRep | ConvertTo-Json -Compress)"
     }
-    Write-Host "  [LIANYI_V61_GATE_OK] rel_query_guard=28/28+qicart_v3=VERIFIED gen_stop_guard=12/12 dlut1=2/2 qi4803_const_if=PASS"
+    Write-Host "  [LIANYI_V61_GATE_OK] rel_query_guard=30/30+qicart_v3=VERIFIED gen_stop_guard=12/12 dlut1=2/2 qi4803_const_if=PASS"
 } finally {
     Remove-Item -Recurse -Force $TmpG22 -ErrorAction SilentlyContinue
 }
