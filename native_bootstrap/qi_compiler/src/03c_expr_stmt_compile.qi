@@ -36,7 +36,7 @@ fun scalar_ty_arr_name(ety: Int, alen: Int) -> String {
 // composite keys (`Struct`/`Enum`/`List`) use structural equality (`emit_val_eq`)!
 fun emit_map_find_key(st_in: Comp, eslot: Int, kslot: Int, elid: Int, esid: Int, kty: Int) -> Comp {
     let st = st_in
-    if kty < 100 {
+    if kty < 10000 {
         st = emit(st, 15, eslot, 0, "")
         st = emit(st, 15, kslot, 0, "")
         st = emit(st, 82, elid, 0, "")
@@ -195,13 +195,13 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = compile_expr(st)
         let lty = st.last_ty
         st = expect_k(st, 21, ")")
-        if lty >= 100 && lty < 200 && is_fixed_arr_struct(st, lty - 100) {
+        if lty >= 10000 && lty < 1000000 && is_fixed_arr_struct(st, lty - 10000) {
             st = emit(st, 6, 0, 0, "")
-            st = emit(st, 20, st.st_fcnt[lty - 100], 0, "")
+            st = emit(st, 20, st.st_fcnt[lty - 10000], 0, "")
             return set_last_ty(st, 3)
         }
-        if lty < 200 { return fail_comp(st, "list_length expects List") }
-        st = emit(st, 58, lty - 200, 0, "")
+        if lty < 1000000 { return fail_comp(st, "list_length expects List") }
+        st = emit(st, 58, lty - 1000000, 0, "")
         return set_last_ty(st, 3)
     }
     if name == "list_append" {
@@ -209,21 +209,21 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         let lty = st.last_ty
         st = expect_k(st, 26, ",")
         let ph_la = st.v2.hint_ty
-        if lty >= 200 { st = set_hint_ty(st, st.list_elems[lty - 200]) }
+        if lty >= 1000000 { st = set_hint_ty(st, st.list_elems[lty - 1000000]) }
         st = compile_expr(st)
         st = set_hint_ty(st, ph_la)
-        if lty >= 200 { st = checked_value(st, st.list_elems[lty - 200], "列表元素") }
+        if lty >= 1000000 { st = checked_value(st, st.list_elems[lty - 1000000], "列表元素") }
         st = expect_k(st, 21, ")")
-        if lty < 200 { return fail_comp(st, "list_append expects List") }
-        st = emit(st, 60, lty - 200, 0, "")
+        if lty < 1000000 { return fail_comp(st, "list_append expects List") }
+        st = emit(st, 60, lty - 1000000, 0, "")
         return set_last_ty(st, lty)
     }
     if name == "list_set" {
         st = compile_expr(st)
         let lty = st.last_ty
         st = expect_k(st, 26, ",")
-        if lty >= 100 && lty < 200 && is_fixed_arr_struct(st, lty - 100) {
-            let asid = lty - 100
+        if lty >= 10000 && lty < 1000000 && is_fixed_arr_struct(st, lty - 10000) {
+            let asid = lty - 10000
             let fcnt_s = st.st_fcnt[asid]
             let arr_slot = list_length(st.cur_loc_names)
             st = add_local(st, "", lty)
@@ -292,13 +292,13 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = compile_expr(st)
         st = expect_k(st, 26, ",")
         let ph_ls = st.v2.hint_ty
-        if lty >= 200 { st = set_hint_ty(st, st.list_elems[lty - 200]) }
+        if lty >= 1000000 { st = set_hint_ty(st, st.list_elems[lty - 1000000]) }
         st = compile_expr(st)
         st = set_hint_ty(st, ph_ls)
-        if lty >= 200 { st = checked_value(st, st.list_elems[lty - 200], "列表元素") }
+        if lty >= 1000000 { st = checked_value(st, st.list_elems[lty - 1000000], "列表元素") }
         st = expect_k(st, 21, ")")
-        if lty < 200 { return fail_comp(st, "list_set expects List") }
-        st = emit(st, 78, lty - 200, 0, "")
+        if lty < 1000000 { return fail_comp(st, "list_set expects List") }
+        st = emit(st, 78, lty - 1000000, 0, "")
         return set_last_ty(st, lty)
     }
     if name == "crypto_sha256" {
@@ -360,8 +360,8 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = compile_expr(st)
         let lty = st.last_ty
         st = expect_k(st, 26, ",")
-        if lty >= 100 && lty < 200 && is_fixed_arr_struct(st, lty - 100) {
-            let asid_g = lty - 100
+        if lty >= 10000 && lty < 1000000 && is_fixed_arr_struct(st, lty - 10000) {
+            let asid_g = lty - 10000
             let fcnt_g = st.st_fcnt[asid_g]
             let ety_g = st.fld_types[st.st_fstart[asid_g]]
             if peek_k(st) == 2 && peek_k_at(st, 1) == 21 {
@@ -408,8 +408,8 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         }
         st = compile_expr(st)
         st = expect_k(st, 21, ")")
-        if lty < 200 { return fail_comp(st, "list_get expects List") }
-        let lid = lty - 200
+        if lty < 1000000 { return fail_comp(st, "list_get expects List") }
+        let lid = lty - 1000000
         st = emit(st, 59, lid, 0, "")
         return set_last_ty(st, st.list_elems[lid])
     }
@@ -419,8 +419,8 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = expect_k(st, 26, ",")
         st = compile_expr(st)
         st = expect_k(st, 21, ")")
-        if lty < 200 { return fail_comp(st, "list_remove expects List") }
-        st = emit(st, 79, lty - 200, 0, "")
+        if lty < 1000000 { return fail_comp(st, "list_remove expects List") }
+        st = emit(st, 79, lty - 1000000, 0, "")
         return set_last_ty(st, lty)
     }
     if name == "find_key" {
@@ -429,8 +429,8 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = expect_k(st, 26, ",")
         st = compile_expr(st)
         st = expect_k(st, 21, ")")
-        if lty < 200 { return fail_comp(st, "find_key expects List") }
-        st = emit(st, 82, lty - 200, 0, "")
+        if lty < 1000000 { return fail_comp(st, "find_key expects List") }
+        st = emit(st, 82, lty - 1000000, 0, "")
         return set_last_ty(st, 3)
     }
     if name == "int_from_string" {
@@ -630,21 +630,21 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = compile_expr(st)
         let mty = st.last_ty
         st = expect_k(st, 21, ")")
-        if mty < 100 || mty >= 200 { return fail_comp(st, "map_length expects Map") }
-        let msid = mty - 100
+        if mty < 10000 || mty >= 1000000 { return fail_comp(st, "map_length expects Map") }
+        let msid = mty - 10000
         let elty = st.fld_types[st.st_fstart[msid]]
         st = emit(st, 54, msid, 0, "")
-        st = emit(st, 58, elty - 200, 0, "")
+        st = emit(st, 58, elty - 1000000, 0, "")
         return set_last_ty(st, 3)
     }
     if name == "map_contains" {
         st = compile_expr(st)
         let mty = st.last_ty
-        if mty < 100 || mty >= 200 { return fail_comp(st, "map_contains expects Map") }
-        let msid = mty - 100
+        if mty < 10000 || mty >= 1000000 { return fail_comp(st, "map_contains expects Map") }
+        let msid = mty - 10000
         let elty = st.fld_types[st.st_fstart[msid]]
-        let elid = elty - 200
-        let esid = st.list_elems[elid] - 100
+        let elid = elty - 1000000
+        let esid = st.list_elems[elid] - 10000
         let kty = st.fld_types[st.st_fstart[esid]]
         let eslot = list_length(st.cur_loc_names)
         st = add_local(st, "", elty)
@@ -664,11 +664,11 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
     if name == "map_get" {
         st = compile_expr(st)
         let mty = st.last_ty
-        if mty < 100 || mty >= 200 { return fail_comp(st, "map_get expects Map") }
-        let msid = mty - 100
+        if mty < 10000 || mty >= 1000000 { return fail_comp(st, "map_get expects Map") }
+        let msid = mty - 10000
         let elty = st.fld_types[st.st_fstart[msid]]
-        let elid = elty - 200
-        let esid = st.list_elems[elid] - 100
+        let elid = elty - 1000000
+        let esid = st.list_elems[elid] - 10000
         let kty = st.fld_types[st.st_fstart[esid]]
         let vty = st.fld_types[st.st_fstart[esid] + 1]
         let eslot = list_length(st.cur_loc_names)
@@ -714,11 +714,11 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
     if name == "map_put" {
         st = compile_expr(st)
         let mty = st.last_ty
-        if mty < 100 || mty >= 200 { return fail_comp(st, "map_put expects Map") }
-        let msid = mty - 100
+        if mty < 10000 || mty >= 1000000 { return fail_comp(st, "map_put expects Map") }
+        let msid = mty - 10000
         let elty = st.fld_types[st.st_fstart[msid]]
-        let elid = elty - 200
-        let esid = st.list_elems[elid] - 100
+        let elid = elty - 1000000
+        let esid = st.list_elems[elid] - 10000
         let kty = st.fld_types[st.st_fstart[esid]]
         let vty = st.fld_types[st.st_fstart[esid] + 1]
         let eslot = list_length(st.cur_loc_names)
@@ -769,11 +769,11 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
     if name == "map_remove" {
         st = compile_expr(st)
         let mty = st.last_ty
-        if mty < 100 || mty >= 200 { return fail_comp(st, "map_remove expects Map") }
-        let msid = mty - 100
+        if mty < 10000 || mty >= 1000000 { return fail_comp(st, "map_remove expects Map") }
+        let msid = mty - 10000
         let elty = st.fld_types[st.st_fstart[msid]]
-        let elid = elty - 200
-        let esid = st.list_elems[elid] - 100
+        let elid = elty - 1000000
+        let esid = st.list_elems[elid] - 10000
         let kty = st.fld_types[st.st_fstart[esid]]
         let eslot = list_length(st.cur_loc_names)
         st = add_local(st, "", elty)
@@ -813,16 +813,16 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = compile_expr(st)
         let mty = st.last_ty
         st = expect_k(st, 21, ")")
-        if mty < 100 || mty >= 200 { return fail_comp(st, name + " expects Map") }
-        let msid = mty - 100
+        if mty < 10000 || mty >= 1000000 { return fail_comp(st, name + " expects Map") }
+        let msid = mty - 10000
         let elty = st.fld_types[st.st_fstart[msid]]
-        let elid = elty - 200
-        let esid = st.list_elems[elid] - 100
+        let elid = elty - 1000000
+        let esid = st.list_elems[elid] - 10000
         let f_idx = if is_keys { 0 } else { 1 }
         let r_ety = st.fld_types[st.st_fstart[esid] + f_idx]
         st = intern_list_type(st, r_ety)
         let rlty = st.last_ty
-        let rlid = rlty - 200
+        let rlid = rlty - 1000000
         let eslot = list_length(st.cur_loc_names)
         st = add_local(st, "", elty)
         st = emit(st, 54, msid, 0, "")
@@ -865,11 +865,11 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
     if name == "map_merge" {
         st = compile_expr(st)
         let mty = st.last_ty
-        if mty < 100 || mty >= 200 { return fail_comp(st, "map_merge expects Map") }
-        let msid = mty - 100
+        if mty < 10000 || mty >= 1000000 { return fail_comp(st, "map_merge expects Map") }
+        let msid = mty - 10000
         let elty = st.fld_types[st.st_fstart[msid]]
-        let elid = elty - 200
-        let esid = st.list_elems[elid] - 100
+        let elid = elty - 1000000
+        let esid = st.list_elems[elid] - 10000
         let kty = st.fld_types[st.st_fstart[esid]]
         let bslot = list_length(st.cur_loc_names)
         st = add_local(st, "", elty)
@@ -892,7 +892,7 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = emit(st, 20, 0, 0, "")
         st = emit(st, 14, islot, 0, "")
         let cur_e = list_length(st.cur_loc_names)
-        st = add_local(st, "", 100 + esid)
+        st = add_local(st, "", 10000 + esid)
         let cur_k = list_length(st.cur_loc_names)
         st = add_local(st, "", kty)
         let hit_i = list_length(st.cur_loc_names)
@@ -945,11 +945,11 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
     if name == "map_filter" {
         st = compile_expr(st)
         let mty = st.last_ty
-        if mty < 100 || mty >= 200 { return fail_comp(st, "map_filter expects Map") }
-        let msid = mty - 100
+        if mty < 10000 || mty >= 1000000 { return fail_comp(st, "map_filter expects Map") }
+        let msid = mty - 10000
         let elty = st.fld_types[st.st_fstart[msid]]
-        let elid = elty - 200
-        let esid = st.list_elems[elid] - 100
+        let elid = elty - 1000000
+        let esid = st.list_elems[elid] - 10000
         let eslot = list_length(st.cur_loc_names)
         st = add_local(st, "", elty)
         st = emit(st, 54, msid, 0, "")
@@ -958,7 +958,7 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = compile_expr(st)
         let fty = st.last_ty
         st = expect_k(st, 21, ")")
-        let fsid = fty - 100
+        let fsid = fty - 10000
         let pslot = list_length(st.cur_loc_names)
         st = add_local(st, "", fty)
         st = emit(st, 14, pslot, 0, "")
@@ -976,7 +976,7 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = emit(st, 20, 0, 0, "")
         st = emit(st, 14, islot, 0, "")
         let cur_e = list_length(st.cur_loc_names)
-        st = add_local(st, "", 100 + esid)
+        st = add_local(st, "", 10000 + esid)
         let l_hd = cur_local_pc(st)
         st = emit(st, 15, islot, 0, "")
         st = emit(st, 15, nslot, 0, "")
@@ -1013,11 +1013,11 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
     if name == "map_map_values" {
         st = compile_expr(st)
         let mty = st.last_ty
-        if mty < 100 || mty >= 200 { return fail_comp(st, "map_map_values expects Map") }
-        let msid = mty - 100
+        if mty < 10000 || mty >= 1000000 { return fail_comp(st, "map_map_values expects Map") }
+        let msid = mty - 10000
         let elty = st.fld_types[st.st_fstart[msid]]
-        let elid = elty - 200
-        let esid = st.list_elems[elid] - 100
+        let elid = elty - 1000000
+        let esid = st.list_elems[elid] - 10000
         let kty = st.fld_types[st.st_fstart[esid]]
         let eslot = list_length(st.cur_loc_names)
         st = add_local(st, "", elty)
@@ -1027,14 +1027,14 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = compile_expr(st)
         let fty = st.last_ty
         st = expect_k(st, 21, ")")
-        let fsid = fty - 100
+        let fsid = fty - 10000
         let uty = st.v2.ft_ret[fsid]
         st = ensure_map_struct(st, kty, uty)
         let nmty = st.last_ty
-        let nmsid = nmty - 100
+        let nmsid = nmty - 10000
         let nelty = st.fld_types[st.st_fstart[nmsid]]
-        let nelid = nelty - 200
-        let nesid = st.list_elems[nelid] - 100
+        let nelid = nelty - 1000000
+        let nesid = st.list_elems[nelid] - 10000
         let pslot = list_length(st.cur_loc_names)
         st = add_local(st, "", fty)
         st = emit(st, 14, pslot, 0, "")
@@ -1052,7 +1052,7 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
         st = emit(st, 20, 0, 0, "")
         st = emit(st, 14, islot, 0, "")
         let cur_e = list_length(st.cur_loc_names)
-        st = add_local(st, "", 100 + esid)
+        st = add_local(st, "", 10000 + esid)
         let l_hd = cur_local_pc(st)
         st = emit(st, 15, islot, 0, "")
         st = emit(st, 15, nslot, 0, "")
@@ -1086,13 +1086,13 @@ fun compile_builtin_call(st_in: Comp, name: String) -> Comp {
     if name == "map_new" {
         st = expect_k(st, 21, ")")
         let hty = st.v2.hint_ty
-        if hty < 100 || hty >= 200 {
+        if hty < 10000 || hty >= 1000000 {
             st = ensure_map_struct(st, 1, 3)
             hty = st.last_ty
         }
-        let msid = hty - 100
+        let msid = hty - 10000
         let elty = st.fld_types[st.st_fstart[msid]]
-        st = emit(st, 57, elty - 200, 0, "")
+        st = emit(st, 57, elty - 1000000, 0, "")
         st = emit(st, 52, msid, 0, "")
         return set_last_ty(st, hty)
     }
@@ -1108,8 +1108,8 @@ fun type_mangle_name(st: Comp, ty: Int) -> String {
     if ty == 5 { return "ResultInt" }
     if ty == 8 { return "Float" }
     if ty == 10 { return "BytesView" }
-    if ty >= 200 { return "List_" + type_mangle_name(st, st.list_elems[ty - 200]) }
-    return st.st_names[ty - 100]
+    if ty >= 1000000 { return "List_" + type_mangle_name(st, st.list_elems[ty - 1000000]) }
+    return st.st_names[ty - 10000]
 }
 
 fun type_to_tokens(st: Comp, ty: Int, ln: Int) -> List<Tok> {
@@ -1122,14 +1122,14 @@ fun type_to_tokens(st: Comp, ty: Int, ln: Int) -> List<Tok> {
     if ty == 5 { return list_append(out, mk_tok(1, "ResultInt", 0, ln)) }
     if ty == 8 { return list_append(out, mk_tok(1, "Float", 0, ln)) }
     if ty == 10 { return list_append(out, mk_tok(1, "BytesView", 0, ln)) }
-    if ty >= 200 {
+    if ty >= 1000000 {
         out = list_append(out, mk_tok(13, "List", 0, ln))
         out = list_append(out, mk_tok(33, "<", 0, ln))
-        out = append_toks(out, type_to_tokens(st, st.list_elems[ty - 200], ln))
+        out = append_toks(out, type_to_tokens(st, st.list_elems[ty - 1000000], ln))
         out = list_append(out, mk_tok(35, ">", 0, ln))
         return out
     }
-    return list_append(out, mk_tok(1, st.st_names[ty - 100], 0, ln))
+    return list_append(out, mk_tok(1, st.st_names[ty - 10000], 0, ln))
 }
 
 fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
@@ -1138,7 +1138,7 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
     let mname = "Map__" + kn + "__" + vn
     let existing = find_struct(st_in, mname)
     if existing >= 0 {
-        return set_last_ty(st_in, 100 + existing)
+        return set_last_ty(st_in, 10000 + existing)
     }
     let st = st_in
     let ename = "MapEntry__" + kn + "__" + vn
@@ -1168,10 +1168,10 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
             fn_body_pos: st.fn_body_pos, par_names: st.par_names, par_types: st.par_types,
             all_loc_types: st.all_loc_types, cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
             cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
-            cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 100 + esid, ext: ne1, v2: st.v2
+            cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 10000 + esid, ext: ne1, v2: st.v2
         )
     }
-    st = intern_list_type(st, 100 + esid)
+    st = intern_list_type(st, 10000 + esid)
     let elty = st.last_ty
     let msid = list_length(st.st_names)
     let mfs = list_length(st.fld_names)
@@ -1197,7 +1197,7 @@ fun ensure_map_struct(st_in: Comp, kty: Int, vty: Int) -> Comp {
         fn_body_pos: st.fn_body_pos, par_names: st.par_names, par_types: st.par_types,
         all_loc_types: st.all_loc_types, cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
         cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
-        cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 100 + msid, ext: ne2, v2: st.v2
+        cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 10000 + msid, ext: ne2, v2: st.v2
     )
 }
 
@@ -1239,7 +1239,7 @@ fun instantiate_gen_type(st_in: Comp, gidx: Int, t_names: List<String>, t_vals: 
     }
     let existing = find_struct(st_in, mangled)
     if existing >= 0 {
-        return set_last_ty(st_in, 100 + existing)
+        return set_last_ty(st_in, 10000 + existing)
     }
     let st = st_in
     let lt_p = st.v2.arr_sids[gidx]
@@ -1289,7 +1289,7 @@ fun instantiate_gen_type(st_in: Comp, gidx: Int, t_names: List<String>, t_vals: 
         fn_body_pos: st.fn_body_pos, par_names: st.par_names, par_types: st.par_types,
         all_loc_types: st.all_loc_types, cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
         cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
-        cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 100 + sid, ext: ne0, v2: st.v2
+        cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 10000 + sid, ext: ne0, v2: st.v2
     )
     st = expect_k(st, 22, "{")
     if kind_code == 1 {
@@ -1329,7 +1329,7 @@ fun instantiate_gen_type(st_in: Comp, gidx: Int, t_names: List<String>, t_vals: 
             fn_body_pos: st.fn_body_pos, par_names: st.par_names, par_types: st.par_types,
             all_loc_types: st.all_loc_types, cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
             cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
-            cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 100 + sid, ext: st.ext, v2: st.v2
+            cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 10000 + sid, ext: st.ext, v2: st.v2
         )
     }
     // Generic enum variants
@@ -1398,7 +1398,7 @@ fun instantiate_gen_type(st_in: Comp, gidx: Int, t_names: List<String>, t_vals: 
         fn_body_pos: st.fn_body_pos, par_names: st.par_names, par_types: st.par_types,
         all_loc_types: st.all_loc_types, cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
         cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
-        cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 100 + sid, ext: ne1, v2: st.v2
+        cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 10000 + sid, ext: ne1, v2: st.v2
     )
 }
 
@@ -1561,7 +1561,7 @@ fun compile_primary(st_in: Comp) -> Comp {
         let j_else = list_length(st.ins)
         st = emit(st, 16, 0, 0, "")
         st = compile_value_block(st)
-        if if_hint >= 100 && if_hint < 200 { st = coerce_to_expected(st, st.last_ty, if_hint) }
+        if if_hint >= 10000 && if_hint < 1000000 { st = coerce_to_expected(st, st.last_ty, if_hint) }
         let t_then = st.last_ty
         let j_end = list_length(st.ins)
         st = emit(st, 17, 0, 0, "")
@@ -1572,7 +1572,7 @@ fun compile_primary(st_in: Comp) -> Comp {
         } else {
             st = compile_value_block(st)
         }
-        let target_if_ty = if if_hint >= 100 && if_hint < 200 { if_hint } else { t_then }
+        let target_if_ty = if if_hint >= 10000 && if_hint < 1000000 { if_hint } else { t_then }
         st = checked_value(st, target_if_ty, "条件分支")
         let result_ty = if t_then == -2 { st.last_ty } else { t_then }
         let l_end = cur_local_pc(st)
@@ -1590,18 +1590,18 @@ fun compile_primary(st_in: Comp) -> Comp {
         if peek_k(st) == 25 {
             st = set_pos(st, st.pos + 1)
             let h = st.v2.hint_ty
-            if h >= 200 {
-                st = emit(st, 57, h - 200, 0, "")
+            if h >= 1000000 {
+                st = emit(st, 57, h - 1000000, 0, "")
                 return set_last_ty(st, h)
             }
             st = intern_list_type(st, 3)
             let lty0 = st.last_ty
-            st = emit(st, 57, lty0 - 200, 0, "")
+            st = emit(st, 57, lty0 - 1000000, 0, "")
             return set_last_ty(st, lty0)
         }
         // Parse first element into temp local so we know `elem_ty` before emitting `ListNew` (or POD fixed array!)
         let arr_hint = st.v2.hint_ty
-        let elem_hint = if arr_hint >= 200 { st.list_elems[arr_hint - 200] } else { -1 }
+        let elem_hint = if arr_hint >= 1000000 { st.list_elems[arr_hint - 1000000] } else { -1 }
         st = set_hint_ty(st, elem_hint)
         st = compile_expr(st)
         if elem_hint >= 0 { st = checked_value(st, elem_hint, "列表元素") }
@@ -1627,11 +1627,11 @@ fun compile_primary(st_in: Comp) -> Comp {
                     ak_p = ak_p + 1
                 }
                 st = emit(st, 52, asid_r, 0, "")
-                return set_last_ty(st, 100 + asid_r)
+                return set_last_ty(st, 10000 + asid_r)
             }
             st = intern_list_type(st, ety)
             let lty_r = st.last_ty
-            let lid_r = lty_r - 200
+            let lid_r = lty_r - 1000000
             st = emit(st, 57, lid_r, 0, "")
             let ak = 0
             while ak < alen {
@@ -1642,8 +1642,8 @@ fun compile_primary(st_in: Comp) -> Comp {
             return set_last_ty(st, lty_r)
         }
         // If contextual `hint_ty` expects a C99 POD fixed-array struct `_qi_arr_<T>_<N>`, construct it directly!
-        if arr_hint >= 100 && arr_hint < 200 && is_fixed_arr_struct(st, arr_hint - 100) {
-            let asid_l = arr_hint - 100
+        if arr_hint >= 10000 && arr_hint < 1000000 && is_fixed_arr_struct(st, arr_hint - 10000) {
+            let asid_l = arr_hint - 10000
             let fcnt_l = st.st_fcnt[asid_l]
             let ecnt_l = 1
             let saved_hl = st.v2.hint_ty
@@ -1666,7 +1666,7 @@ fun compile_primary(st_in: Comp) -> Comp {
         st = emit(st, 14, first_slot, 0, "")
         st = intern_list_type(st, ety)
         let lty = st.last_ty
-        let lid = lty - 200
+        let lid = lty - 1000000
         st = emit(st, 57, lid, 0, "")
         st = emit(st, 15, first_slot, 0, "")
         st = emit(st, 60, lid, 0, "")
@@ -1752,7 +1752,7 @@ fun compile_primary(st_in: Comp) -> Comp {
         }
         // Intern closure schema type `fun(lp_types...) -> lrty`
         st = intern_fn_type(st, lp_types, lrty)
-        let fn_ty_id = st.last_ty - 100
+        let fn_ty_id = st.last_ty - 10000
         // Register lifted function `__lam_<id>(captures..., params...) -> lrty`
         let new_fid = list_length(st.fn_names)
         let new_ps = list_length(st.par_names)
@@ -1802,10 +1802,10 @@ fun compile_primary(st_in: Comp) -> Comp {
             par_names: pnames_all, par_types: ptypes_all, all_loc_types: st.all_loc_types,
             cur_fn: st.cur_fn, cur_pstart: st.cur_pstart, cur_pcnt: st.cur_pcnt,
             cur_ret: st.cur_ret, cur_loc_names: st.cur_loc_names, cur_loc_types: st.cur_loc_types,
-            cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 100 + fn_ty_id, ext: st.ext, v2: nv_l2
+            cur_ins_start: st.cur_ins_start, ins: st.ins, last_ty: 10000 + fn_ty_id, ext: st.ext, v2: nv_l2
         )
         st = emit(st, 80, fn_ty_id, new_fid * 65536 + cap_cnt, "")
-        return set_last_ty(st, 100 + fn_ty_id)
+        return set_last_ty(st, 10000 + fn_ty_id)
     }
     if k == 13 {
         // List<T>()
@@ -1819,7 +1819,7 @@ fun compile_primary(st_in: Comp) -> Comp {
         if !st.ok { return st }
         st = intern_list_type(st, ety)
         let lty = st.last_ty
-        st = emit(st, 57, lty - 200, 0, "")
+        st = emit(st, 57, lty - 1000000, 0, "")
         return set_last_ty(st, lty)
     }
     if k == 1 {
@@ -1844,12 +1844,12 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if !st.ok { return st }
                     if name == "Map" && list_length(c_tys_e) == 2 {
                         st = ensure_map_struct(st, c_tys_e[0], c_tys_e[1])
-                        name = st.st_names[st.last_ty - 100]
+                        name = st.st_names[st.last_ty - 10000]
                     } else if gidx_ty >= 0 {
                         let tnames_t = collect_gen_tparams(st, gidx_ty)
                         st = instantiate_gen_type(st, gidx_ty, tnames_t, c_tys_e)
                         if !st.ok { return st }
-                        name = st.st_names[st.last_ty - 100]
+                        name = st.st_names[st.last_ty - 10000]
                     }
                 }
             }
@@ -1871,11 +1871,11 @@ fun compile_primary(st_in: Comp) -> Comp {
                 let vty = st.last_ty
                 st = expect_k(st, 21, ")")
                 if !st.ok { return st }
-                if vty == 100 + eid {
+                if vty == 10000 + eid {
                     return set_last_ty(st, vty)
                 }
-                if vty >= 100 && vty < 200 {
-                    let ctn = st.st_names[vty - 100]
+                if vty >= 10000 && vty < 1000000 {
+                    let ctn = st.st_names[vty - 10000]
                     let box_fid = find_fn(st, name + "__from__" + ctn)
                     if box_fid >= 0 {
                         st = emit(st, 9, box_fid, 1, "")
@@ -1939,10 +1939,10 @@ fun compile_primary(st_in: Comp) -> Comp {
                         return set_last_ty(st, 5)
                     }
                 }
-                if ht_e >= 100 && ht_e < 200 && st.ext.st_kind[ht_e - 100] == 2 && is_prefix_dunder(st.st_names[ht_e - 100], name) {
-                    eid = ht_e - 100
-                } else if cr_e >= 100 && cr_e < 200 && st.ext.st_kind[cr_e - 100] == 2 && is_prefix_dunder(st.st_names[cr_e - 100], name) {
-                    eid = cr_e - 100
+                if ht_e >= 10000 && ht_e < 1000000 && st.ext.st_kind[ht_e - 10000] == 2 && is_prefix_dunder(st.st_names[ht_e - 10000], name) {
+                    eid = ht_e - 10000
+                } else if cr_e >= 10000 && cr_e < 1000000 && st.ext.st_kind[cr_e - 10000] == 2 && is_prefix_dunder(st.st_names[cr_e - 10000], name) {
+                    eid = cr_e - 10000
                 }
             }
             // 4. Standard Enum::Variant
@@ -1971,7 +1971,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                 if pi != pcnt_v { return fail_comp(st, "enum variant payload count mismatch") }
             }
             st = emit(st, 53, eid, vidx, "")
-            return set_last_ty(st, 100 + eid)
+            return set_last_ty(st, 10000 + eid)
         }
         // Map literal: `Map { k0: v0, k1: v1, ... }`!
         if name == "Map" && peek_k(st) == 22 {
@@ -1979,13 +1979,13 @@ fun compile_primary(st_in: Comp) -> Comp {
             if peek_k(st) == 23 {
                 st = set_pos(st, st.pos + 1)
                 let hm = st.v2.hint_ty
-                if hm < 100 || hm >= 200 {
+                if hm < 10000 || hm >= 1000000 {
                     st = ensure_map_struct(st, 1, 3)
                     hm = st.last_ty
                 }
-                let msid0 = hm - 100
+                let msid0 = hm - 10000
                 let elty0 = st.fld_types[st.st_fstart[msid0]]
-                st = emit(st, 57, elty0 - 200, 0, "")
+                st = emit(st, 57, elty0 - 1000000, 0, "")
                 st = emit(st, 52, msid0, 0, "")
                 return set_last_ty(st, hm)
             }
@@ -2005,10 +2005,10 @@ fun compile_primary(st_in: Comp) -> Comp {
             st = emit(st, 14, fv_slot, 0, "")
             st = ensure_map_struct(st, kty, vty)
             let mty = st.last_ty
-            let msid = mty - 100
+            let msid = mty - 10000
             let elty = st.fld_types[st.st_fstart[msid]]
-            let elid = elty - 200
-            let esid = st.list_elems[elid] - 100
+            let elid = elty - 1000000
+            let esid = st.list_elems[elid] - 10000
             st = emit(st, 57, elid, 0, "")
             st = emit(st, 15, fk_slot, 0, "")
             st = emit(st, 15, fv_slot, 0, "")
@@ -2041,9 +2041,9 @@ fun compile_primary(st_in: Comp) -> Comp {
             st = expect_k(st, 21, ")")
             st = ensure_map_struct(st, kty_mn, vty_mn)
             let mty_mn = st.last_ty
-            let msid_mn = mty_mn - 100
+            let msid_mn = mty_mn - 10000
             let elty_mn = st.fld_types[st.st_fstart[msid_mn]]
-            st = emit(st, 57, elty_mn - 200, 0, "")
+            st = emit(st, 57, elty_mn - 1000000, 0, "")
             st = emit(st, 52, msid_mn, 0, "")
             return set_last_ty(st, mty_mn)
         }
@@ -2099,9 +2099,9 @@ fun compile_primary(st_in: Comp) -> Comp {
                 if peek_k(st) == 21 && string_length(name) > 5 && string_slice_chars(name, 0, 5) == "Map__" {
                     st = set_pos(st, st.pos + 1)
                     let elty_em = st.fld_types[st.st_fstart[sid]]
-                    st = emit(st, 57, elty_em - 200, 0, "")
+                    st = emit(st, 57, elty_em - 1000000, 0, "")
                     st = emit(st, 52, sid, 0, "")
-                    return set_last_ty(st, 100 + sid)
+                    return set_last_ty(st, 10000 + sid)
                 }
                 let pki_s = find_packed_pod(st, sid)
                 if pki_s >= 0 {
@@ -2114,9 +2114,9 @@ fun compile_primary(st_in: Comp) -> Comp {
                         if peek_k(st) == 55 {
                             st = set_pos(st, st.pos + 1)
                             st = compile_expr(st)
-                            st = checked_value(st, 100 + sid, "结构体展开")
+                            st = checked_value(st, 10000 + sid, "结构体展开")
                             pk_base = list_length(st.cur_loc_names)
-                            st = add_local(st, "", 100 + sid)
+                            st = add_local(st, "", 10000 + sid)
                             st = emit(st, 14, pk_base, 0, "")
                         } else {
                             if peek_k(st) != 1 { return fail_comp(st, "expected struct field name") }
@@ -2177,7 +2177,7 @@ fun compile_primary(st_in: Comp) -> Comp {
                         wi_c = wi_c + 1
                     }
                     st = emit(st, 52, sid, 0, "")
-                    return set_last_ty(st, 100 + sid)
+                    return set_last_ty(st, 10000 + sid)
                 }
                 let fcnt = st.st_fcnt[sid]
                 let fstart = st.st_fstart[sid]
@@ -2224,16 +2224,16 @@ fun compile_primary(st_in: Comp) -> Comp {
                     st = expect_k(st, 21, ")")
                     if fi != fcnt { return fail_comp(st, "missing struct fields for " + name) }
                     st = emit(st, 52, sid, 0, "")
-                    return set_last_ty(st, 100 + sid)
+                    return set_last_ty(st, 10000 + sid)
                 }
                 // General path: any field order + `..base` spread!
                 while st.ok && peek_k(st) != 21 && peek_k(st) != 99 {
                     if peek_k(st) == 55 {
                         st = set_pos(st, st.pos + 1)
                         st = compile_expr(st)
-                        st = checked_value(st, 100 + sid, "结构体展开")
+                        st = checked_value(st, 10000 + sid, "结构体展开")
                         base_slot = list_length(st.cur_loc_names)
-                        st = add_local(st, "", 100 + sid)
+                        st = add_local(st, "", 10000 + sid)
                         st = emit(st, 14, base_slot, 0, "")
                     } else {
                         if peek_k(st) != 1 { return fail_comp(st, "expected struct field name") }
@@ -2271,14 +2271,14 @@ fun compile_primary(st_in: Comp) -> Comp {
                     emit_fi = emit_fi + 1
                 }
                 st = emit(st, 52, sid, 0, "")
-                return set_last_ty(st, 100 + sid)
+                return set_last_ty(st, 10000 + sid)
             }
             if is_builtin_name(name) {
                 return compile_builtin_call(st, name)
             }
             // Bare `Some(v)` / `Ok(v)` / `Err(e)` shorthand via hint_ty or cur_ret!
             if name == "Some" || name == "Ok" || name == "Err" {
-                let target_ety = if st.v2.hint_ty >= 100 && st.v2.hint_ty < 200 { st.v2.hint_ty } else if st.v2.hint_ty == 4 || st.v2.hint_ty == 5 { st.v2.hint_ty } else { st.cur_ret }
+                let target_ety = if st.v2.hint_ty >= 10000 && st.v2.hint_ty < 1000000 { st.v2.hint_ty } else if st.v2.hint_ty == 4 || st.v2.hint_ty == 5 { st.v2.hint_ty } else { st.cur_ret }
                 if name == "Some" && target_ety == 4 {
                     st = set_pos(st, st.pos + 1)
                     st = compile_expr(st)
@@ -2293,8 +2293,8 @@ fun compile_primary(st_in: Comp) -> Comp {
                     if name == "Ok" { st = emit(st, 36, 0, 0, "") } else { st = emit(st, 37, 0, 0, "") }
                     return set_last_ty(st, 5)
                 }
-                if target_ety >= 100 && target_ety < 200 && st.ext.st_kind[target_ety - 100] == 2 {
-                    let teid = target_ety - 100
+                if target_ety >= 10000 && target_ety < 1000000 && st.ext.st_kind[target_ety - 10000] == 2 {
+                    let teid = target_ety - 10000
                     let tvidx = find_variant(st, teid, name)
                     if tvidx >= 0 {
                         let tgvi = st.st_fstart[teid] + tvidx
@@ -2315,8 +2315,8 @@ fun compile_primary(st_in: Comp) -> Comp {
             let cl_loc = find_local(st, name)
             let cl_par = if cl_loc < 0 { find_param(st, name) } else { -1 }
             let cl_ty = if cl_loc >= 0 { st.cur_loc_types[cl_loc] } else if cl_par >= 0 { st.par_types[st.cur_pstart + cl_par] } else { -1 }
-            if cl_ty >= 100 && cl_ty < 200 && st.ext.st_kind[cl_ty - 100] == 3 {
-                let fsid = cl_ty - 100
+            if cl_ty >= 10000 && cl_ty < 1000000 && st.ext.st_kind[cl_ty - 10000] == 3 {
+                let fsid = cl_ty - 10000
                 if cl_loc >= 0 { st = emit(st, 15, cl_loc, 0, "") }
                 else { st = emit(st, 10, cl_par, 0, "") }
                 st = set_pos(st, st.pos + 1)
@@ -2441,13 +2441,13 @@ fun compile_primary(st_in: Comp) -> Comp {
         }
         // Bare `None` shorthand via hint_ty or cur_ret!
         if name == "None" {
-            let target_nty = if st.v2.hint_ty >= 100 && st.v2.hint_ty < 200 { st.v2.hint_ty } else if st.v2.hint_ty == 4 { 4 } else { st.cur_ret }
+            let target_nty = if st.v2.hint_ty >= 10000 && st.v2.hint_ty < 1000000 { st.v2.hint_ty } else if st.v2.hint_ty == 4 { 4 } else { st.cur_ret }
             if target_nty == 4 {
                 st = emit(st, 33, 0, 0, "")
                 return set_last_ty(st, 4)
             }
-            if target_nty >= 100 && target_nty < 200 && st.ext.st_kind[target_nty - 100] == 2 {
-                let neid = target_nty - 100
+            if target_nty >= 10000 && target_nty < 1000000 && st.ext.st_kind[target_nty - 10000] == 2 {
+                let neid = target_nty - 10000
                 let nvidx = find_variant(st, neid, "None")
                 if nvidx >= 0 {
                     st = emit(st, 53, neid, nvidx, "")
@@ -2498,8 +2498,8 @@ fun compile_postfix(st_in: Comp) -> Comp {
             } else if q_ty == 5 {
                 st = emit(st, 43, 0, 0, "")
                 st = set_last_ty(st, 3)
-            } else if q_ty >= 100 && q_ty < 200 && st.ext.st_kind[q_ty - 100] == 2 {
-                let qeid = q_ty - 100
+            } else if q_ty >= 10000 && q_ty < 1000000 && st.ext.st_kind[q_ty - 10000] == 2 {
+                let qeid = q_ty - 10000
                 let ok_v = find_variant(st, qeid, "Ok")
                 if ok_v < 0 { ok_v = find_variant(st, qeid, "Some") }
                 let err_v = find_variant(st, qeid, "Err")
@@ -2522,8 +2522,8 @@ fun compile_postfix(st_in: Comp) -> Comp {
                 if st.cur_ret == q_ty {
                     st = emit(st, 15, qslot, 0, "")
                     st = emit(st, 11, 0, 0, "")
-                } else if st.cur_ret >= 100 && st.cur_ret < 200 && st.ext.st_kind[st.cur_ret - 100] == 2 {
-                    let reid = st.cur_ret - 100
+                } else if st.cur_ret >= 10000 && st.cur_ret < 1000000 && st.ext.st_kind[st.cur_ret - 10000] == 2 {
+                    let reid = st.cur_ret - 10000
                     let rerr_v = find_variant(st, reid, "Err")
                     if rerr_v < 0 { rerr_v = find_variant(st, reid, "None") }
                     let egvi = st.st_fstart[qeid] + err_v
@@ -2677,9 +2677,9 @@ fun compile_postfix(st_in: Comp) -> Comp {
                     } else {
                         return fail_comp(st, "unknown String method " + mname)
                     }
-                } else if base_ty >= 200 {
+                } else if base_ty >= 1000000 {
                     // `List<T>` chainable methods
-                    let lid_m = base_ty - 200
+                    let lid_m = base_ty - 1000000
                     let ety_m = st.list_elems[lid_m]
                     if mname == "len" || mname == "length" {
                         st = expect_k(st, 21, ")")
@@ -2718,14 +2718,14 @@ fun compile_postfix(st_in: Comp) -> Comp {
                     } else {
                         return fail_comp(st, "unknown List method " + mname)
                     }
-                } else if base_ty >= 100 && base_ty < 200 {
+                } else if base_ty >= 10000 && base_ty < 1000000 {
                     // Inherent `impl Type`, built-in `Map<K, V>` chainable methods, polymorphic `interface` method, or closure field!
-                    let rsid = base_ty - 100
+                    let rsid = base_ty - 10000
                     let rname = st.st_names[rsid]
                     if string_length(rname) > 5 && string_slice_chars(rname, 0, 5) == "Map__" {
                         let elty_mp = st.fld_types[st.st_fstart[rsid]]
-                        let elid_mp = elty_mp - 200
-                        let esid_mp = st.list_elems[elid_mp] - 100
+                        let elid_mp = elty_mp - 1000000
+                        let esid_mp = st.list_elems[elid_mp] - 10000
                         let kty_mp = st.fld_types[st.st_fstart[esid_mp]]
                         let vty_mp = st.fld_types[st.st_fstart[esid_mp] + 1]
                         if mname == "len" || mname == "length" {
@@ -2825,8 +2825,8 @@ fun compile_postfix(st_in: Comp) -> Comp {
                         let cfidx = find_field(st, rsid, mname)
                         if cfidx >= 0 {
                             let cfty = st.fld_types[st.st_fstart[rsid] + cfidx]
-                            if cfty >= 100 && cfty < 200 && st.ext.st_kind[cfty - 100] == 3 {
-                                let cfsid = cfty - 100
+                            if cfty >= 10000 && cfty < 1000000 && st.ext.st_kind[cfty - 10000] == 3 {
+                                let cfsid = cfty - 10000
                                 st = emit(st, 54, rsid, cfidx, "")
                                 let argc_cf = 0
                                 let fps_cf = st.v2.ft_pstart[cfsid]
@@ -2880,10 +2880,10 @@ fun compile_postfix(st_in: Comp) -> Comp {
                 }
             } else {
                 // `.field` access on Struct
-                if base_ty < 100 || base_ty >= 200 {
+                if base_ty < 10000 || base_ty >= 1000000 {
                     return fail_comp(st, "field access on non-struct")
                 }
-                let sid = base_ty - 100
+                let sid = base_ty - 10000
                 let pki_g = find_packed_pod(st, sid)
                 if pki_g >= 0 {
                     let pf_g = find_packed_field(st, pki_g, mname)
@@ -2922,16 +2922,16 @@ fun compile_postfix(st_in: Comp) -> Comp {
         } else {
             // `[index]` on List<T> OR fixed-array struct `__Arr_T_N`!
             let list_ty = st.last_ty
-            if list_ty >= 200 {
-                let lid = list_ty - 200
+            if list_ty >= 1000000 {
+                let lid = list_ty - 1000000
                 let elem_ty = st.list_elems[lid]
                 st = set_pos(st, st.pos + 1)
                 st = compile_expr(st)
                 st = expect_k(st, 25, "]")
                 st = emit_ty(st, 59, lid, 0, "", elem_ty)
-            } else if list_ty >= 100 && list_ty < 200 && st.ext.st_kind[list_ty - 100] == 1 {
+            } else if list_ty >= 10000 && list_ty < 1000000 && st.ext.st_kind[list_ty - 10000] == 1 {
                 // Fixed-array `__Arr_T_N[idx]` (constant index fast path or dynamic dispatch chain!)
-                let asid = list_ty - 100
+                let asid = list_ty - 10000
                 let fcnt_a = st.st_fcnt[asid]
                 let ety_a = st.fld_types[st.st_fstart[asid]]
                 st = set_pos(st, st.pos + 1)
@@ -3027,8 +3027,8 @@ fun compile_unary(st_in: Comp) -> Comp {
             st = compile_unary(st)
             if !st.ok { return st }
             let ety_aw = st.last_ty
-            if ety_aw >= 100 && ety_aw < 200 && st.ext.st_kind[ety_aw - 100] == 1 {
-                let psid = ety_aw - 100
+            if ety_aw >= 10000 && ety_aw < 1000000 && st.ext.st_kind[ety_aw - 10000] == 1 {
+                let psid = ety_aw - 10000
                 let f_st = find_field(st, psid, "status")
                 let f_vl = find_field(st, psid, "value")
                 let f_wi = find_field(st, psid, "wait_id")
@@ -3051,8 +3051,8 @@ fun compile_unary(st_in: Comp) -> Comp {
                     if st.cur_ret == ety_aw {
                         st = emit(st, 15, pslot, 0, "")
                         st = emit(st, 11, 0, 0, "")
-                    } else if st.cur_ret >= 100 && st.cur_ret < 200 && st.ext.st_kind[st.cur_ret - 100] == 1 {
-                        let rsid = st.cur_ret - 100
+                    } else if st.cur_ret >= 10000 && st.cur_ret < 1000000 && st.ext.st_kind[st.cur_ret - 10000] == 1 {
+                        let rsid = st.cur_ret - 10000
                         let rf_st = find_field(st, rsid, "status")
                         let rf_vl = find_field(st, rsid, "value")
                         let rf_wi = find_field(st, rsid, "wait_id")
@@ -3307,7 +3307,7 @@ fun emit_val_eq(st_in: Comp, ty: Int) -> Comp {
         st = patch_jump(st, j_end, l_end)
         return set_last_ty(st, 2)
     }
-    if ty >= 100 {
+    if ty >= 10000 {
         st = ensure_eq_fn(st, ty)
         let fid = st.last_ty
         st = emit(st, 9, fid, 2, "")
@@ -3328,9 +3328,9 @@ fun compile_synth_eq_fn(st_in: Comp, fi: Int) -> Comp {
     let st = st_in
     let ty = st.par_types[st.fn_pstart[fi]]
     let false_jumps = List<Int>()
-    if ty >= 200 {
+    if ty >= 1000000 {
         // List<E> element-wise equality
-        let lid = ty - 200
+        let lid = ty - 1000000
         let ety = st.list_elems[lid]
         st = emit(st, 10, 0, 0, "")
         st = emit(st, 58, lid, 0, "")
@@ -3372,9 +3372,9 @@ fun compile_synth_eq_fn(st_in: Comp, fi: Int) -> Comp {
         st = patch_jump(st, j_done, l_true)
         st = emit(st, 2, 1, 0, "")
         st = emit(st, 11, 0, 0, "")
-    } else if ty >= 100 && ty < 200 && st.ext.st_kind[ty - 100] == 1 {
+    } else if ty >= 10000 && ty < 1000000 && st.ext.st_kind[ty - 10000] == 1 {
         // Struct field-wise equality
-        let sid = ty - 100
+        let sid = ty - 10000
         let fs = st.st_fstart[sid]
         let fc = st.st_fcnt[sid]
         let k = 0
@@ -3390,9 +3390,9 @@ fun compile_synth_eq_fn(st_in: Comp, fi: Int) -> Comp {
         }
         st = emit(st, 2, 1, 0, "")
         st = emit(st, 11, 0, 0, "")
-    } else if ty >= 100 && ty < 200 && st.ext.st_kind[ty - 100] == 2 {
+    } else if ty >= 10000 && ty < 1000000 && st.ext.st_kind[ty - 10000] == 2 {
         // Enum variant + payload equality
-        let eid = ty - 100
+        let eid = ty - 10000
         let vs = st.st_fstart[eid]
         let vc = st.st_fcnt[eid]
         let vi = 0
@@ -3520,7 +3520,7 @@ fun compile_cmp(st_in: Comp) -> Comp {
         let lty = st.last_ty
         st = set_pos(st, st.pos + 1)
         let saved_hint = st.v2.hint_ty
-        if lty >= 100 || lty == 4 || lty == 5 {
+        if lty >= 10000 || lty == 4 || lty == 5 {
             st = set_hint_ty(st, lty)
         }
         st = compile_bit(st)
@@ -3572,4 +3572,4 @@ fun compile_and(st_in: Comp) -> Comp {
     }
     return st
 }
-
+

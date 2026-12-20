@@ -847,11 +847,11 @@ func db_put_ref(vm: Buffer, st_kind_l: Int, st_kind_n: Int, dst: Buffer, p: Int,
     if ty == 0 or ty == 1 or ty == 2 or ty == 3 or ty == 4 or ty == 5 or ty == 8 or ty == 10 then
         return db_put_u8(dst, p, ty)
     end
-    if ty >= 200 then
+    if ty >= 1000000 then
         var q: Int = db_put_u8(dst, p, 7)
-        return db_put_u32(dst, q, ty - 200)
+        return db_put_u32(dst, q, ty - 1000000)
     end
-    var sid: Int = ty - 100
+    var sid: Int = ty - 10000
     if sid >= 0 and sid < st_kind_n and db_lg(vm, st_kind_l, sid) == 3 then
         var q2: Int = db_put_u8(dst, p, 9)
         return db_put_u32(dst, q2, sid)

@@ -896,7 +896,16 @@ try {
     $genQi = Join-Path $Root "libraries\qi_std\tests\list_higher_order.qi"
     $genOut = (& $QiNative run --no-cache $genQi 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0 -or $genOut -match "QLIB_REJECT|QLIB_LINK_FALLBACK") { throw "Gate 21 generic template fallback failed: $genOut" }
-    Write-Host "  [QLIB1_GATE_OK] mods=14 bytes=$($QlibBytes.Length) qlib_lybc=$lenQ noqlib_lybc=$lenN qi_std_dual=32/32 tamper_4of4=REJECT_FALLBACK generic_list=PASS"
+    # 6) policy-report `&` / `%` bitmask & modulo overlap, disjointness, and contradictory bitmask QI4801
+    $bmQi = Join-Path $TmpG21 "bitmask_pol.qi"
+    [System.IO.File]::WriteAllText($bmQi, "公开 策略表 掩码测试(flags: 整数, h: 整数) -> 整数 {`n    当 (flags & 3) == 1 => 1`n    当 (flags & 3) == 2 => 2`n    当 (flags & 1) == 1 => 3`n    当 (h % 10) == 1 => 4`n    当 (h % 10) == 2 => 5`n    当 (h % 10) < 3 => 6`n    当 (flags & 3) == 5 => 7`n    默认 => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $bmRep = (& $QiNative policy-report $bmQi --json | ConvertFrom-Json)
+    if ($LASTEXITCODE -ne 0 -or $bmRep.empty_ranges_count -ne 1 -or $bmRep.overlaps_count -ne 3) {
+        throw "Gate 21 bitmask/modulo policy-report mismatch (expected empty=1, overlaps=3): $($bmRep | ConvertTo-Json -Compress)"
+    }
+    & $QiNative policy-report (Join-Path $Root "libraries\qi_ext\corpus_contract\src\lib.qi") --json --strict | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 21 corpus_contract policy-report --strict failed!" }
+    Write-Host "  [QLIB1_GATE_OK] mods=14 bytes=$($QlibBytes.Length) qlib_lybc=$lenQ noqlib_lybc=$lenN qi_std_dual=32/32 tamper_4of4=REJECT_FALLBACK generic_list=PASS bitmask_pol=PASS"
 } finally {
     if ($null -eq $prevQDbg) { Remove-Item Env:QI_QLIB_DEBUG -ErrorAction SilentlyContinue } else { $env:QI_QLIB_DEBUG = $prevQDbg }
     Remove-Item -Recurse -Force $TmpG21 -ErrorAction SilentlyContinue

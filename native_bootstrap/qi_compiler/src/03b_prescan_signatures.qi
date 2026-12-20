@@ -494,7 +494,7 @@ fun prescan_decls(st_in: Comp) -> Comp {
     let vcnt_all = list_length(st.st_names)
     while st.ok && vi < vcnt_all {
         if st.ext.st_kind[vi] == 1 && st.ext.st_req_size[vi] >= 0 && find_packed_pod(st, vi) < 0 {
-            let sa = compute_c99_size_align(st, 100 + vi, 0)
+            let sa = compute_c99_size_align(st, 10000 + vi, 0)
             if sa == -1 {
                 return fail_comp(st, "QI4601: non-POD field in @layout(c)/@repr(c) struct " + st.st_names[vi])
             }
@@ -506,4 +506,4 @@ fun prescan_decls(st_in: Comp) -> Comp {
     }
     return st
 }
-
+

@@ -1157,8 +1157,61 @@ func build_bundled_source_qlib_with_src(
     return out_buf
 end
 
+func src_benefits_from_qlib(src: Bytes) -> Bool
+    var n: Int = byte_count(src)
+    var i: Int = 0
+    var imp_cnt: Int = 0
+    var has_heavy: Bool = false
+    while i < n do
+        while i < n and (to_int(byte_at(src, i)) == 32 or to_int(byte_at(src, i)) == 9) do
+            i = i + 1
+        end
+        var imp_skip: Int = 0
+        if i + 7 < n and to_int(byte_at(src, i)) == 105 and to_int(byte_at(src, i + 1)) == 109 and to_int(byte_at(src, i + 2)) == 112 and to_int(byte_at(src, i + 3)) == 111 and to_int(byte_at(src, i + 4)) == 114 and to_int(byte_at(src, i + 5)) == 116 and (to_int(byte_at(src, i + 6)) == 32 or to_int(byte_at(src, i + 6)) == 9) then
+            imp_skip = 7
+        else
+            if i + 7 < n and to_int(byte_at(src, i)) == 229 and to_int(byte_at(src, i + 1)) == 175 and to_int(byte_at(src, i + 2)) == 188 and to_int(byte_at(src, i + 3)) == 229 and to_int(byte_at(src, i + 4)) == 133 and to_int(byte_at(src, i + 5)) == 165 and (to_int(byte_at(src, i + 6)) == 32 or to_int(byte_at(src, i + 6)) == 9) then
+                imp_skip = 7
+            end
+        end
+        if imp_skip > 0 then
+            imp_cnt = imp_cnt + 1
+            if imp_cnt >= 2 then
+                return true
+            end
+            var p: Int = i + imp_skip
+            while p < n and (to_int(byte_at(src, p)) == 32 or to_int(byte_at(src, p)) == 9) do
+                p = p + 1
+            end
+            var ms: Int = p
+            while p < n do
+                var c: Int = to_int(byte_at(src, p))
+                if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 46 or c >= 128 then
+                    p = p + 1
+                else
+                    break
+                end
+            end
+            if p > ms then
+                var mpath: Bytes = slice_bytes(src, ms, p)
+                if ends_with(mpath, "jwt") or ends_with(mpath, "wave_tool") or starts_with(mpath, "qi_ext.") or starts_with(mpath, "标准库.波态") or starts_with(mpath, "qi_std_zh.wave") then
+                    has_heavy = true
+                end
+            end
+        end
+        while i < n and to_int(byte_at(src, i)) != 10 do
+            i = i + 1
+        end
+        if i < n then
+            i = i + 1
+        end
+    end
+    return has_heavy
+end
+
 # Unified compile helper for `build` / `run` / `replay` / single-file `test`:
-# Skips reading `qi_std.qlib` and hashing `qic_v2.lybc` entirely when entry has no `import`!
+# Skips reading `qi_std.qlib` and hashing `qic_v2.lybc` entirely when entry has no `import`
+# or only a single lightweight leaf import (avoids +2.9 ms SHA-256 tax on 1-module builds)!
 # Returns `.lybc` bytes in Buffer (`out_len_box[0]` = byte len, <=0 on error).
 func compile_entry_to_lybc_smart(
     entry_path: Bytes, opt_prefix: Bytes, no_cache: Bool, no_qlib: Bool, out_len_box: Buffer
@@ -1168,7 +1221,7 @@ func compile_entry_to_lybc_smart(
         store_int(out_len_box, 0, -100)
         return buffer_new(1)
     end
-    if str_eq(opt_prefix, "//@@OPT:ver=17,dce=1\n") and src_has_import_stmt(src) and (not no_qlib) and (not qlib_env_disabled()) then
+    if str_eq(opt_prefix, "//@@OPT:ver=17,dce=1\n") and src_benefits_from_qlib(src) and (not no_qlib) and (not qlib_env_disabled()) then
         var ql_lb: Buffer = buffer_new(8)
         var qbuf: Buffer = load_verified_qlib(false, ql_lb)
         if load_int(ql_lb, 0) >= 64 then

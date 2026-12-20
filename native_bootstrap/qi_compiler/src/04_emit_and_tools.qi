@@ -34,11 +34,11 @@ fun put_ref_v2(st: Comp, out_in: List<Int>, ty: Int) -> List<Int> {
     if ty == 5 { return put_u8(out, 5) }
     if ty == 8 { return put_u8(out, 8) }
     if ty == 10 { return put_u8(out, 10) }
-    if ty >= 200 {
+    if ty >= 1000000 {
         out = put_u8(out, 7)
-        return put_u32(out, ty - 200)
+        return put_u32(out, ty - 1000000)
     }
-    let sid = ty - 100
+    let sid = ty - 10000
     if sid >= 0 && sid < list_length(st.ext.st_kind) && st.ext.st_kind[sid] == 3 {
         out = put_u8(out, 9)
         return put_u32(out, sid)
@@ -718,8 +718,8 @@ fun bindgen_ascii_lower(s: String) -> String {
 fun bindgen_pod_type_bytes(st: Comp, ty: Int, depth: Int) -> Int {
     if depth > 16 { return -1 }
     if ty == 2 || ty == 3 || ty == 8 { return 8 }
-    if ty >= 100 && ty < 200 {
-        let sid = ty - 100
+    if ty >= 10000 && ty < 1000000 {
+        let sid = ty - 10000
         if sid < 0 || sid >= list_length(st.st_names) { return -1 }
         if st.ext.st_kind[sid] != 1 { return -1 }
         let fs = st.st_fstart[sid]
@@ -757,8 +757,8 @@ fun bindgen_short_name(sname: String) -> String {
 
 fun bindgen_mark_used_type(st: Comp, used_in: List<Int>, ty: Int, depth: Int) -> List<Int> {
     if depth > 12 { return used_in }
-    if ty >= 100 && ty < 200 {
-        let sid = ty - 100
+    if ty >= 10000 && ty < 1000000 {
+        let sid = ty - 10000
         if sid >= 0 && sid < list_length(used_in) && used_in[sid] == 0 {
             let used = list_set(used_in, sid, 1)
             if st.ext.st_kind[sid] == 1 {
@@ -811,14 +811,14 @@ fun bindgen_type_name(st: Comp, ty: Int) -> String {
     if ty == 5 { return "ResultInt" }
     if ty == 8 { return "Float" }
     if ty == 10 { return "BytesView" }
-    if ty >= 100 && ty < 200 {
-        let sid = ty - 100
+    if ty >= 10000 && ty < 1000000 {
+        let sid = ty - 10000
         if sid >= 0 && sid < list_length(st.st_names) {
             return bindgen_short_name(st.st_names[sid])
         }
     }
-    if ty >= 200 && ty < 300 {
-        let li = ty - 200
+    if ty >= 1000000 {
+        let li = ty - 1000000
         if li >= 0 && li < list_length(st.list_elems) {
             return "List<" + bindgen_type_name(st, st.list_elems[li]) + ">"
         }
@@ -861,7 +861,7 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
         let is_synth_arr = string_length(sname) >= 8 && string_slice_chars(sname, 0, 8) == "_qi_arr_"
         let is_imp_st = string_index_of(sname, "__", 0) >= 0
         if st.ext.st_kind[si] == 1 && !is_synth_arr && !is_imp_st {
-            let sz = bindgen_pod_type_bytes(st, 100 + si, 0)
+            let sz = bindgen_pod_type_bytes(st, 10000 + si, 0)
             if sz > 0 {
                 if !first_s { out = list_append(out, ",") }
                 first_s = false
@@ -1183,7 +1183,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
         let is_synth_arr = string_length(sname) >= 8 && string_slice_chars(sname, 0, 8) == "_qi_arr_"
         let is_imp_st = string_index_of(sname, "__", 0) >= 0
         if st.ext.st_kind[si] == 1 && !is_synth_arr && (!is_imp_st || used_st[si] == 1) {
-            let sz = bindgen_pod_type_bytes(st, 100 + si, 0)
+            let sz = bindgen_pod_type_bytes(st, 10000 + si, 0)
             let short_nm = bindgen_short_name(sname)
             let low = bindgen_jin_ident(short_nm, "zh_st_", zh_st_idx, true)
             if !bindgen_is_ascii_ident(short_nm) { zh_st_idx = zh_st_idx + 1 }

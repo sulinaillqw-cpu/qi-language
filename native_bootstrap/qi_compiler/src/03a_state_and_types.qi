@@ -133,7 +133,7 @@ fun intern_fn_type(st_in: Comp, ptypes: List<Int>, rty: Int) -> Comp {
     cname = cname + "_r" + int_to_string(rty)
     let existing = find_struct(st_in, cname)
     if existing >= 0 {
-        return set_last_ty(st_in, 100 + existing)
+        return set_last_ty(st_in, 10000 + existing)
     }
     let sid = list_length(st_in.st_names)
     let e = st_in.ext
@@ -190,7 +190,7 @@ fun intern_fn_type(st_in: Comp, ptypes: List<Int>, rty: Int) -> Comp {
         par_names: st_in.par_names, par_types: st_in.par_types, all_loc_types: st_in.all_loc_types,
         cur_fn: st_in.cur_fn, cur_pstart: st_in.cur_pstart, cur_pcnt: st_in.cur_pcnt,
         cur_ret: st_in.cur_ret, cur_loc_names: st_in.cur_loc_names, cur_loc_types: st_in.cur_loc_types,
-        cur_ins_start: st_in.cur_ins_start, ins: st_in.ins, last_ty: 100 + sid, ext: ne, v2: nv
+        cur_ins_start: st_in.cur_ins_start, ins: st_in.ins, last_ty: 10000 + sid, ext: ne, v2: nv
     )
 }
 
@@ -410,7 +410,7 @@ fun intern_list_type(st_in: Comp, elem_ty: Int) -> Comp {
     let n = list_length(st_in.list_elems)
     while i < n {
         if st_in.list_elems[i] == elem_ty {
-            return set_last_ty(st_in, 200 + i)
+            return set_last_ty(st_in, 1000000 + i)
         }
         i = i + 1
     }
@@ -426,7 +426,7 @@ fun intern_list_type(st_in: Comp, elem_ty: Int) -> Comp {
         par_names: st_in.par_names, par_types: st_in.par_types, all_loc_types: st_in.all_loc_types,
         cur_fn: st_in.cur_fn, cur_pstart: st_in.cur_pstart, cur_pcnt: st_in.cur_pcnt,
         cur_ret: st_in.cur_ret, cur_loc_names: st_in.cur_loc_names, cur_loc_types: st_in.cur_loc_types,
-        cur_ins_start: st_in.cur_ins_start, ins: st_in.ins, last_ty: 200 + n, ext: st_in.ext, v2: st_in.v2
+        cur_ins_start: st_in.cur_ins_start, ins: st_in.ins, last_ty: 1000000 + n, ext: st_in.ext, v2: st_in.v2
     )
 }
 
@@ -515,9 +515,9 @@ fun compute_c99_size_align(st: Comp, ty: Int, depth: Int) -> Int {
     if depth > 16 { return -1 }
     if ty == 2 { return 1 * 16 + 1 }
     if ty == 3 || ty == 8 { return 8 * 16 + 8 }
-    if ty >= 200 { return -2 }
-    if ty >= 100 && ty < 200 {
-        let sid = ty - 100
+    if ty >= 1000000 { return -2 }
+    if ty >= 10000 && ty < 1000000 {
+        let sid = ty - 10000
         if st.ext.st_kind[sid] != 1 { return -1 }
         let fstart = st.st_fstart[sid]
         let fcnt = st.st_fcnt[sid]
@@ -607,12 +607,12 @@ fun expect_type_gt(st_in: Comp) -> Comp {
 
 // Implicitly box a concrete implementor struct/enum into an interface enum when expected!
 fun coerce_to_expected(st_in: Comp, actual_ty: Int, expected_ty: Int) -> Comp {
-    if !st_in.ok || expected_ty < 100 || expected_ty >= 200 || actual_ty == expected_ty {
+    if !st_in.ok || expected_ty < 10000 || expected_ty >= 1000000 || actual_ty == expected_ty {
         return st_in
     }
-    if st_in.ext.st_kind[expected_ty - 100] == 2 && actual_ty >= 100 && actual_ty < 200 {
-        let iname = st_in.st_names[expected_ty - 100]
-        let cname = st_in.st_names[actual_ty - 100]
+    if st_in.ext.st_kind[expected_ty - 10000] == 2 && actual_ty >= 10000 && actual_ty < 1000000 {
+        let iname = st_in.st_names[expected_ty - 10000]
+        let cname = st_in.st_names[actual_ty - 10000]
         let box_fid = find_fn(st_in, iname + "__from__" + cname)
         if box_fid >= 0 {
             let st = emit(st_in, 9, box_fid, 1, "")
@@ -722,7 +722,7 @@ fun resolve_mangled_type(st_in: Comp, s: String) -> Comp {
         return set_last_ty(st_in, -1)
     }
     let sid = find_struct(st_in, s)
-    if sid >= 0 { return set_last_ty(st_in, 100 + sid) }
+    if sid >= 0 { return set_last_ty(st_in, 10000 + sid) }
     return set_last_ty(st_in, -1)
 }
 
@@ -739,16 +739,16 @@ fun match_type_pattern(st_in: Comp, pat_s: Int, pat_e: Int, aty: Int, tnames: Li
         }
         return PatMatchOut(st: st, tvals: tvals)
     }
-    if st.toks[pat_s].k == 13 && pat_s + 2 < pat_e && st.toks[pat_s + 1].k == 33 && aty >= 200 {
+    if st.toks[pat_s].k == 13 && pat_s + 2 < pat_e && st.toks[pat_s + 1].k == 33 && aty >= 1000000 {
         let inner_e = pat_e
         if inner_e > pat_s + 2 && (st.toks[inner_e - 1].k == 35 || st.toks[inner_e - 1].k == 46) {
             inner_e = inner_e - 1
         }
-        return match_type_pattern(st, pat_s + 2, inner_e, st.list_elems[aty - 200], tnames, tvals)
+        return match_type_pattern(st, pat_s + 2, inner_e, st.list_elems[aty - 1000000], tnames, tvals)
     }
-    if st.toks[pat_s].k == 1 && pat_s + 2 < pat_e && st.toks[pat_s + 1].k == 33 && aty >= 100 && aty < 200 {
+    if st.toks[pat_s].k == 1 && pat_s + 2 < pat_e && st.toks[pat_s + 1].k == 33 && aty >= 10000 && aty < 1000000 {
         let base = st.toks[pat_s].s
-        let sid = aty - 100
+        let sid = aty - 10000
         let aname = st.st_names[sid]
         let inner_s = pat_s + 2
         let inner_e = pat_e
@@ -779,8 +779,8 @@ fun match_type_pattern(st_in: Comp, pat_s: Int, pat_e: Int, aty: Int, tnames: Li
         let nsub = list_length(sub_s)
         if base == "Map" && nsub == 2 && st.ext.st_kind[sid] == 1 && is_prefix_dunder(aname, "Map") {
             let elty = st.fld_types[st.st_fstart[sid]]
-            if elty >= 200 {
-                let esid = st.list_elems[elty - 200] - 100
+            if elty >= 1000000 {
+                let esid = st.list_elems[elty - 1000000] - 10000
                 let kty = st.fld_types[st.st_fstart[esid]]
                 let vty = st.fld_types[st.st_fstart[esid] + 1]
                 let r1 = match_type_pattern(st, sub_s[0], sub_e[0], kty, tnames, tvals)
@@ -890,7 +890,7 @@ fun parse_type(st_in: Comp) -> Comp {
     if tname == "Float" || tname == "f64" { return set_last_ty(st, 8) }
     if tname == "BytesView" {
         let bv_sid = find_struct(st, "BytesView")
-        if bv_sid >= 0 { return set_last_ty(st, 100 + bv_sid) }
+        if bv_sid >= 0 { return set_last_ty(st, 10000 + bv_sid) }
         return set_last_ty(st, 10)
     }
     if peek_k(st) == 33 {
@@ -920,12 +920,12 @@ fun parse_type(st_in: Comp) -> Comp {
             mi_t = mi_t + 1
         }
         let sid_g = find_struct(st, m_t)
-        if sid_g >= 0 { return set_last_ty(st, 100 + sid_g) }
+        if sid_g >= 0 { return set_last_ty(st, 10000 + sid_g) }
         return fail_comp(st, "unknown generic type " + tname)
     }
     let sid = find_struct(st, tname)
     if sid >= 0 {
-        return set_last_ty(st, 100 + sid)
+        return set_last_ty(st, 10000 + sid)
     }
     return fail_comp(st, "unknown type " + tname)
 }
@@ -1124,4 +1124,4 @@ fun skip_braced_block(st_in: Comp) -> Comp {
     }
     return set_pos(st_in, p)
 }
-
+

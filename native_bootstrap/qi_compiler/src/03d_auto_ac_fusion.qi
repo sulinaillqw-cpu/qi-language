@@ -402,8 +402,8 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
     let has_wildcard = false
     let all_term = 1
     let res_ty = -1
-    let is_enum = scrut_ty >= 100 && scrut_ty < 200 && st.ext.st_kind[scrut_ty - 100] == 2
-    let eid = if is_enum { scrut_ty - 100 } else { -1 }
+    let is_enum = scrut_ty >= 10000 && scrut_ty < 1000000 && st.ext.st_kind[scrut_ty - 10000] == 2
+    let eid = if is_enum { scrut_ty - 10000 } else { -1 }
     let total_variants = if is_enum { st.st_fcnt[eid] } else { 0 }
 
     while st.ok && peek_k(st) != 23 && peek_k(st) != 99 {
@@ -640,13 +640,13 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
         st = expect_k(st, 52, "=>")
         let arm_term = 0
         if is_value {
-            let arm_exp = if saved_hint >= 100 && saved_hint < 200 { saved_hint } else { res_ty }
+            let arm_exp = if saved_hint >= 10000 && saved_hint < 1000000 { saved_hint } else { res_ty }
             if peek_k(st) == 22 {
                 st = compile_value_block(st)
                 if st.last_ty == -2 {
                     arm_term = 1
                 } else {
-                    if arm_exp >= 100 && arm_exp < 200 { st = coerce_to_expected(st, st.last_ty, arm_exp) }
+                    if arm_exp >= 10000 && arm_exp < 1000000 { st = coerce_to_expected(st, st.last_ty, arm_exp) }
                     if res_ty < 0 { res_ty = st.last_ty } else { st = checked_value(st, res_ty, "匹配分支") }
                 }
             } else if peek_k(st) == 10 {
@@ -654,7 +654,7 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
                 arm_term = 1
             } else {
                 st = compile_expr(st)
-                if arm_exp >= 100 && arm_exp < 200 { st = coerce_to_expected(st, st.last_ty, arm_exp) }
+                if arm_exp >= 10000 && arm_exp < 1000000 { st = coerce_to_expected(st, st.last_ty, arm_exp) }
                 if res_ty < 0 { res_ty = st.last_ty } else { st = checked_value(st, res_ty, "匹配分支") }
             }
         } else {
@@ -934,10 +934,10 @@ fun compile_stmt(st_in: Comp) -> Comp {
             st = mask_locals_from(st, saved_f)
             return set_last_ty(st, 0)
         }
-        if first_ty < 200 {
+        if first_ty < 1000000 {
             return fail_comp(st, "for-in requires range or List")
         }
-        let lid_f = first_ty - 200
+        let lid_f = first_ty - 1000000
         let ety_f = st.list_elems[lid_f]
         let list_slot = list_length(st.cur_loc_names)
         st = add_local(st, "", first_ty)
