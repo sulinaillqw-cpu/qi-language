@@ -1,0 +1,5 @@
+[package]
+name = "qi_ext_crypto_safety"
+version = "1.0.0"
+edition = "2026"
+description = "Unified graded DLP redaction (8 categories), crypto compliance audit, decode safety gate (anti-bomb / UTF-8 smuggling) & authoritative KAT replay vectors."

@@ -73,10 +73,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/18] All 14/14 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy")) {
+Write-Host "=== [4/20] All 15/15 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety")) {
     Write-Host -NoNewline "  $pkg`: "
-    $count = switch ($pkg) { 'hanzi5' {5} 'ui_workbench' {2} 'guardrails' {2} default {1} }
+    $count = switch ($pkg) { 'hanzi5' {6} 'ui_workbench' {2} 'guardrails' {2} default {1} }
     Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
 }
 
@@ -767,4 +767,46 @@ try {
     Remove-Item -Recurse -Force $TmpP2 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 19/19 ZERO-RUST ZERO-PYTHON QI V3.3 PHASE-2 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [20/20] Lianyi Reasoning Model Contract Gate (HZ55 Physics Laws 35/35 + .qicart v3 + Tool Action Enum + crypto_safety 28/28 + KAT 24/24 + 5/5 DLUT1) ==="
+Assert-QiReplay 'libraries\qi_ext\hanzi5\src\physics_laws_ext.qi' 'libraries\qi_ext\hanzi5\golden_physics_laws.jsonl' 35 1
+Assert-QiReplay 'libraries\qi_ext\crypto_safety\src\lib.qi' 'libraries\qi_ext\crypto_safety\golden_crypto_safety.jsonl' 28 1
+Assert-QiReplay 'libraries\qi_ext\crypto_safety\src\lib.qi' 'libraries\qi_ext\crypto_safety\golden_crypto_kat.jsonl' 24 1
+Assert-QiReplay 'policies\packs\dlp_secret.qi' 'policies\packs\golden_dlp_secret.jsonl' 3 1
+foreach ($tbl20 in @(
+    @{ file = "libraries\qi_ext\hanzi5\src\physics_laws_ext.qi"; fn = "classify_physics_law_verdict" },
+    @{ file = "libraries\qi_ext\crypto_safety\src\dlp_redact.qi"; fn = "classify_dlp_redaction" },
+    @{ file = "libraries\qi_ext\crypto_safety\src\crypto_audit.qi"; fn = "audit_crypto_compliance" },
+    @{ file = "libraries\qi_ext\crypto_safety\src\decode_guard.qi"; fn = "guard_decode_safety" },
+    @{ file = "policies\packs\dlp_secret.qi"; fn = "classify_dlp_redaction" }
+)) {
+    $po20 = (& $QiNative pcc-bench (Join-Path $Root $tbl20.file) --fn $tbl20.fn --items 8192 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($po20 -notmatch "DLUT1_PCC_OK") -or ($po20 -notmatch "tamper_3of3=PASS") -or ($po20 -notmatch "parity_3way=73/73")) {
+        throw "Gate 20 DLUT1 failed on $($tbl20.file)::$($tbl20.fn): $po20"
+    }
+}
+$TmpG20 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g20-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG20 | Out-Null
+try {
+    $phSrc = Join-Path $Root "libraries\qi_ext\hanzi5\src\physics_laws_ext.qi"
+    $phLy = Join-Path $TmpG20 "physics_laws_ext.lybc"
+    & $QiNative build --no-cache $phSrc -o $phLy | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $phLy)) { throw "Gate 20 physics_laws_ext.lybc build failed" }
+    $kPriv20 = Join-Path $TmpG20 "ph.priv"
+    $kPub20 = Join-Path $TmpG20 "ph.pub"
+    $cPh = Join-Path $TmpG20 "physics_laws_ext.qicart"
+    & $QiNative cartridge keygen --private $kPriv20 --public $kPub20 --force | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 20 keygen failed" }
+    & $QiNative cartridge pack --source $phSrc --sign-key $kPriv20 --id hz55-physics-laws --version 3.3.0 --version-seq 1 --format v3 --force --out $cPh | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 20 physics_laws_ext .qicart v3 pack failed" }
+    $vp20 = (& $QiNative cartridge verify --envelope $cPh --public-key $kPub20 --min-version-seq 1 --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $vp20.ok) { throw "Gate 20 physics_laws_ext .qicart v3 verify failed: $vp20" }
+    $ccMan20 = (& $QiNative bindgen (Join-Path $Root "libraries\qi_ext\corpus_contract\src\lib.qi") --lang manifest-json --policy-version "jqc1-v1" 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not ($ccMan20.functions | Where-Object { $_.name -eq "校验工具动作编码" })) {
+        throw "Gate 20 corpus_contract tool action helper missing from manifest-json"
+    }
+    Write-Host "  [LIANYI_MODEL_CONTRACT_GATE_OK] physics_laws=35/35+qicart_v3=VERIFIED corpus_tool_enum=PASS crypto_safety=28/28 kat=24/24 dlp_secret=3/3 dlut1=5/5"
+} finally {
+    Remove-Item -Recurse -Force $TmpG20 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 20/20 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

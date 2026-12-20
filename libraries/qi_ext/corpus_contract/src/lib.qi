@@ -61,6 +61,35 @@
     GEOM_3D
 }
 
+// 标准化工具动作枚举（0..14）：1..10 与 hanzi5/context_reasoner.qi 1:1 对齐，
+// 11..14 扩展安全脱敏 / 密码学验证 / 安全解码 / 物理定律校验动作。
+公开 常量 工具动作最大编号: 整数 = 14
+
+公开 枚举 工具动作枚举 {
+    UNKNOWN
+    QUERY
+    START
+    STOP
+    MODIFY
+    DELETE
+    BUILD_RUN
+    AUDIT_CHECK
+    ROLLBACK
+    UNDO
+    OPEN_ANALYZE
+    REDACT
+    CRYPTO_VERIFY
+    DECODE_SAFE
+    PHYSICS_CHECK
+}
+
+公开 函数 校验工具动作编码(action_id: 整数) -> 整数 {
+    如果 action_id < 0 或 action_id > 工具动作最大编号 {
+        返回 0
+    }
+    返回 action_id
+}
+
 // 原生 C99 32B 输出结构体（自然对齐：offsets 0,4,8,10,12,14,16,20,24,28）
 @布局(c, 大小 = 32)
 公开 结构体 CorpusAdmissionOut {

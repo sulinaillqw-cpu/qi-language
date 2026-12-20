@@ -1,0 +1,79 @@
+// =============================================================================
+// decode_guard.qi — 解码安全门禁静态穷尽策略表（DLUT1 AVX-512F 兼容）
+//
+// 防御目标：
+//   201 = INVALID_UTF8_SMUGGLING  非法/超长/代理对 UTF-8 走私
+//   202 = ZERO_INPUT_BOMB         空/负输入却产生非空输出
+//   203 = EXCESSIVE_NESTING       解码嵌套深度 > 3
+//   204 = NON_COMPRESSION_BLOAT   Base64/Hex/UTF8/URL 异常膨胀（> 1.2x）
+//   205 = COMPRESSION_BOMB        Zstd/Gzip 膨胀比超限（> 20x，严格模式 > 10x）
+//   206 = OUTPUT_SIZE_CAP         解码输出超过 64 MiB (67108864 B)
+//   207 = CUSTOM_RATIO_EXCEEDED   超出调用方自定义 max_ratio_x10
+//
+// codec_id: 1=BASE64, 2=HEX, 3=ZSTD, 4=GZIP, 5=URL, 6=UTF8
+// action_code: 0=ALLOW, 1=REJECT_DROP, 2=QUARANTINE_ALERT
+// =============================================================================
+
+@布局(c, 大小 = 64)
+公开 结构体 DecodeGuardFrame64 {
+    codec_id: 整数
+    encoded_bytes: 整数
+    decoded_bytes: 整数
+    max_ratio_x10: 整数
+    nesting_depth: 整数
+    invalid_utf8_count: 整数
+    ratio_x10: 整数
+    strict_mode: 整数
+}
+
+@布局(c, 大小 = 32)
+公开 结构体 DecodeGuardDecision32 {
+    allow: 整数
+    rule_code: 整数
+    risk_level: 整数
+    action_code: 整数
+}
+
+公开 策略表 guard_decode_safety(f: DecodeGuardFrame64) -> DecodeGuardDecision32 {
+    当 f.invalid_utf8_count > 0 => DecodeGuardDecision32(allow: 0, rule_code: 201, risk_level: 4, action_code: 1)
+    当 f.encoded_bytes <= 0, f.decoded_bytes > 0 => DecodeGuardDecision32(allow: 0, rule_code: 202, risk_level: 4, action_code: 1)
+    当 f.nesting_depth > 3 => DecodeGuardDecision32(allow: 0, rule_code: 203, risk_level: 3, action_code: 1)
+    当 f.decoded_bytes > 67108864 => DecodeGuardDecision32(allow: 0, rule_code: 206, risk_level: 4, action_code: 1)
+    当 f.max_ratio_x10 > 0, f.ratio_x10 > f.max_ratio_x10 => DecodeGuardDecision32(allow: 0, rule_code: 207, risk_level: 3, action_code: 1)
+    当 f.codec_id == 1, f.ratio_x10 > 10 => DecodeGuardDecision32(allow: 0, rule_code: 204, risk_level: 3, action_code: 1)
+    当 f.codec_id == 2, f.ratio_x10 > 6 => DecodeGuardDecision32(allow: 0, rule_code: 204, risk_level: 3, action_code: 1)
+    当 f.codec_id == 5, f.ratio_x10 > 12 => DecodeGuardDecision32(allow: 0, rule_code: 204, risk_level: 3, action_code: 1)
+    当 f.codec_id == 6, f.ratio_x10 > 10 => DecodeGuardDecision32(allow: 0, rule_code: 204, risk_level: 3, action_code: 1)
+    当 f.codec_id == 3, f.strict_mode != 0, f.ratio_x10 > 100 => DecodeGuardDecision32(allow: 0, rule_code: 205, risk_level: 4, action_code: 2)
+    当 f.codec_id == 3, f.ratio_x10 > 200 => DecodeGuardDecision32(allow: 0, rule_code: 205, risk_level: 4, action_code: 2)
+    当 f.codec_id == 4, f.strict_mode != 0, f.ratio_x10 > 100 => DecodeGuardDecision32(allow: 0, rule_code: 205, risk_level: 4, action_code: 2)
+    当 f.codec_id == 4, f.ratio_x10 > 200 => DecodeGuardDecision32(allow: 0, rule_code: 205, risk_level: 4, action_code: 2)
+    默认 => DecodeGuardDecision32(allow: 1, rule_code: 0, risk_level: 0, action_code: 0)
+}
+
+公开 函数 eval_decode_safety(
+    codec_id: 整数,
+    encoded_bytes: 整数,
+    decoded_bytes: 整数,
+    max_ratio_x10: 整数,
+    nesting_depth: 整数,
+    invalid_utf8_count: 整数,
+    strict_mode: 整数
+) -> DecodeGuardDecision32 {
+    let ratio = if encoded_bytes <= 0 {
+        if decoded_bytes > 0 { 999999 } else { 0 }
+    } else {
+        (decoded_bytes * 10) / encoded_bytes
+    }
+    let fr = DecodeGuardFrame64(
+        codec_id: codec_id,
+        encoded_bytes: encoded_bytes,
+        decoded_bytes: decoded_bytes,
+        max_ratio_x10: max_ratio_x10,
+        nesting_depth: nesting_depth,
+        invalid_utf8_count: invalid_utf8_count,
+        ratio_x10: ratio,
+        strict_mode: strict_mode
+    )
+    return guard_decode_safety(fr)
+}

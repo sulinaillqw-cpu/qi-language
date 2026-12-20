@@ -1,0 +1,144 @@
+module qi_ext.crypto_safety
+
+import qi_std.codec as codec
+import qi_std.hash as hash
+import qi_std.jwt as jwt
+import qi_ext.crypto_safety.dlp_redact as dlp
+import qi_ext.crypto_safety.crypto_audit as ca
+import qi_ext.crypto_safety.decode_guard as dg
+
+// Unified entrypoints for `qi-native replay` (both policy gates and authoritative KAT vectors)
+
+pub fun replay_dlp_signal(
+    pem: Int,
+    api: Int,
+    jwt_hit: Int,
+    id18: Int,
+    card: Int,
+    ip: Int,
+    mob: Int,
+    mail: Int
+) -> dlp.DlpRedactionDecision32 {
+    let fr = dlp.DlpSignalFrame64(
+        has_pem_privkey: pem,
+        has_api_key: api,
+        has_jwt: jwt_hit,
+        has_cn_id18: id18,
+        has_bank_card: card,
+        has_internal_ip: ip,
+        has_cn_mobile: mob,
+        has_email: mail
+    )
+    return dlp.classify_dlp_redaction(fr)
+}
+
+@layout(c, size = 32)
+pub struct DlpTextView32 {
+    category: Int
+    mask_rule: Int
+    risk_level: Int
+    allow: Int
+}
+
+pub fun replay_dlp_text(input: String) -> DlpTextView32 {
+    let r = dlp.scan_and_redact(input)
+    return DlpTextView32(
+        category: r.decision.category,
+        mask_rule: r.decision.mask_rule,
+        risk_level: r.decision.risk_level,
+        allow: r.decision.allow
+    )
+}
+
+pub fun replay_crypto_audit(
+    hash_alg: Int,
+    cipher_mode: Int,
+    nonce_static: Int,
+    key_bits: Int,
+    jwt_alg: Int,
+    hardcoded_key: Int,
+    const_time: Int,
+    req_sig: Int
+) -> ca.CryptoAuditDecision32 {
+    let fr = ca.CryptoAuditFrame64(
+        hash_alg: hash_alg,
+        cipher_mode: cipher_mode,
+        nonce_is_static: nonce_static,
+        key_bits: key_bits,
+        jwt_alg_code: jwt_alg,
+        has_hardcoded_privkey: hardcoded_key,
+        const_time_compare: const_time,
+        requires_sig_verify: req_sig
+    )
+    return ca.audit_crypto_compliance(fr)
+}
+
+pub fun replay_decode_guard(
+    codec_id: Int,
+    encoded_bytes: Int,
+    decoded_bytes: Int,
+    max_ratio_x10: Int,
+    nesting_depth: Int,
+    invalid_utf8_count: Int,
+    strict_mode: Int
+) -> dg.DecodeGuardDecision32 {
+    return dg.eval_decode_safety(
+        codec_id,
+        encoded_bytes,
+        decoded_bytes,
+        max_ratio_x10,
+        nesting_depth,
+        invalid_utf8_count,
+        strict_mode
+    )
+}
+
+// =============================================================================
+// Authoritative Crypto & Codec KAT Replay Wrappers (FIPS 180-4 / RFC 4231 / RFC 4648 / RFC 3629 / RFC 7519)
+// =============================================================================
+
+pub fun kat_sha256(input: String) -> String {
+    return hash.sha256(input)
+}
+
+pub fun kat_hmac_sha256(key: String, msg: String) -> String {
+    return hash.hmac_sha256(key, msg)
+}
+
+pub fun kat_b64_encode(input: String) -> String {
+    return codec.base64_encode(input)
+}
+
+pub fun kat_b64_decode(encoded: String) -> String {
+    match codec.base64_decode(encoded) {
+        codec.CodecResult::Ok(s) => { return "OK:" + s }
+        codec.CodecResult::Err(_) => { return "ERR" }
+    }
+}
+
+pub fun kat_hex_encode(input: String) -> String {
+    return codec.hex_encode(input)
+}
+
+pub fun kat_hex_decode(encoded: String) -> String {
+    match codec.hex_decode(encoded) {
+        codec.CodecResult::Ok(s) => { return "OK:" + s }
+        codec.CodecResult::Err(_) => { return "ERR" }
+    }
+}
+
+pub fun kat_const_eq(a: String, b: String) -> Bool {
+    return hash.constant_time_eq(a, b)
+}
+
+pub fun kat_jwt_verify_ok(token: String, secret: String, now_sec: Int) -> Bool {
+    match jwt.verify_hs256(token, secret, now_sec, 0) {
+        jwt.JwtResult::Ok(_) => { return true }
+        jwt.JwtResult::Err(_) => { return false }
+    }
+}
+
+pub fun kat_jwt_roundtrip(payload_json: String, secret: String, now_sec: Int) -> Bool {
+    let tok = jwt.sign_hs256(payload_json, secret)
+    return kat_jwt_verify_ok(tok, secret, now_sec)
+}

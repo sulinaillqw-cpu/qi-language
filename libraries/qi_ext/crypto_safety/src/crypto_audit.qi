@@ -1,0 +1,52 @@
+// =============================================================================
+// crypto_audit.qi — 密码学合规审计静态穷尽策略表（DLUT1 AVX-512F 兼容）
+//
+// 拦截项：
+//   101 = HARDCODED_PRIVKEY      硬编码私钥
+//   102 = JWT_ALG_NONE           JWT `alg:none` 算法降级攻击
+//   103 = WEAK_HASH_MD5          弱哈希 MD5
+//   104 = WEAK_HASH_SHA1         弱哈希 SHA-1
+//   105 = CIPHER_ECB             不安全分组模式 ECB
+//   106 = STATIC_NONCE_IV        静态 Nonce / IV 重用
+//   107 = SHORT_KEY_LT128        短密钥 (< 128 bit)
+//   108 = NON_CONST_TIME_VERIFY  非恒定时间验签比较（时序侧信道）
+//   109 = UNAUTHENTICATED_CBC    未认证 CBC（缺少 AEAD/MAC）
+//
+// hash_alg:    0=NONE, 1=MD5, 2=SHA1, 3=SHA256, 4=SHA384, 5=SHA512, 6=SHA3_256, 7=BLAKE3
+// cipher_mode: 0=NONE, 1=ECB, 2=CBC_NO_MAC, 3=GCM, 4=CHACHA20_POLY1305
+// jwt_alg:     0=NONE, 1=ALG_NONE, 2=HS256, 3=RS256, 4=ES256, 5=EDDSA
+// risk_level:  0=LOW, 2=MEDIUM, 3=HIGH, 4=CRITICAL
+// =============================================================================
+
+@布局(c, 大小 = 64)
+公开 结构体 CryptoAuditFrame64 {
+    hash_alg: 整数
+    cipher_mode: 整数
+    nonce_is_static: 整数
+    key_bits: 整数
+    jwt_alg_code: 整数
+    has_hardcoded_privkey: 整数
+    const_time_compare: 整数
+    requires_sig_verify: 整数
+}
+
+@布局(c, 大小 = 32)
+公开 结构体 CryptoAuditDecision32 {
+    allow: 整数
+    rule_code: 整数
+    risk_level: 整数
+    remediation_code: 整数
+}
+
+公开 策略表 audit_crypto_compliance(f: CryptoAuditFrame64) -> CryptoAuditDecision32 {
+    当 f.has_hardcoded_privkey != 0 => CryptoAuditDecision32(allow: 0, rule_code: 101, risk_level: 4, remediation_code: 1)
+    当 f.jwt_alg_code == 1 => CryptoAuditDecision32(allow: 0, rule_code: 102, risk_level: 4, remediation_code: 2)
+    当 f.hash_alg == 1 => CryptoAuditDecision32(allow: 0, rule_code: 103, risk_level: 4, remediation_code: 3)
+    当 f.hash_alg == 2 => CryptoAuditDecision32(allow: 0, rule_code: 104, risk_level: 3, remediation_code: 3)
+    当 f.cipher_mode == 1 => CryptoAuditDecision32(allow: 0, rule_code: 105, risk_level: 4, remediation_code: 4)
+    当 f.nonce_is_static != 0 => CryptoAuditDecision32(allow: 0, rule_code: 106, risk_level: 4, remediation_code: 5)
+    当 f.key_bits > 0, f.key_bits < 128 => CryptoAuditDecision32(allow: 0, rule_code: 107, risk_level: 3, remediation_code: 6)
+    当 f.requires_sig_verify != 0, f.const_time_compare == 0 => CryptoAuditDecision32(allow: 0, rule_code: 108, risk_level: 3, remediation_code: 7)
+    当 f.cipher_mode == 2 => CryptoAuditDecision32(allow: 0, rule_code: 109, risk_level: 2, remediation_code: 4)
+    默认 => CryptoAuditDecision32(allow: 1, rule_code: 0, risk_level: 0, remediation_code: 0)
+}

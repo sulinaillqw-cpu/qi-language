@@ -1,0 +1,378 @@
+// =============================================================================
+// physics_laws_ext.qi — HZ55 Physics 扩展物理定律校验核（批量 .lybc / .qicart v3 入口）
+//
+// 覆盖 7 大基础物理定律域（全整数确定性算术，零浮点漂移）：
+//   1. 力学 (MECHANICS, domain=1):
+//        101 = 牛顿第二定律 F = m * a (kg, mm/s² -> mN)
+//        102 = 动量 p = m * v (kg, cm/s -> kg·cm/s)
+//        103 = 功 W = F * s (N, cm -> cJ / 0.01 J)
+//        104 = 自由落体 v² = 2 * g * h (g=981 cm/s², h cm, claimed v cm/s)
+//   2. 摩擦 (FRICTION, domain=2):
+//        201 = 最大静/滑动摩擦力 f = μ * N (N mN, μ*1000 -> f mN)
+//        202 = 斜面滑移临界判据 tanθ > μ (tanθ*1000, μ*1000, claimed_slips 0/1)
+//   3. 物态 (PHASE, domain=3):
+//        301 = 水的物态判定 (T 0.1°C, P 0.01atm, claimed 0=SOLID/1=LIQUID/2=GAS)
+//        302 = 相变潜热 Q = m * L (m g, kind 0=熔化334/1=汽化2260 J/g, Q J)
+//   4. 波速 (WAVE, domain=4):
+//        401 = 波速方程 v = f * λ (Hz, mm -> mm/s; 超光速 >299792458000 判 IMPOSSIBLE)
+//        402 = 介质波速物理边界 (1=20°C空气声速~343, 2=水声~1482, 3=真空光速299792458 m/s)
+//   5. 碰撞 (COLLISION, domain=5):
+//        501 = 一维碰撞动量守恒 + 动能不增校验 (m1,v1,m2,v2,v1',v2')
+//   6. 能量守恒 (ENERGY, domain=6):
+//        601 = 机械能+耗散热守恒 (KE_in, PE_in, KE_out, PE_out, Heat_loss; 拦永动机/负耗散)
+//        602 = 热机/做功效率 (W_out, Q_in, claimed_eff_bp; 拦效率>100%与第一定律违背)
+//   7. 单位换算 (UNIT_CONV, domain=7):
+//        701 = km/h(x10) -> m/s(x100)
+//        702 = m/s(x10)  -> km/h(x100)
+//        703 = t(x100)   -> kg
+//        704 = km(x100)  -> m
+//        705 = kJ(x100)  -> J
+//        706 = °C(x10)   -> K(x10) (拦低于绝对零度 <-273.2°C)
+//        707 = atm(x100) -> kPa(x10) (1.00 atm = 101.3 kPa)
+//
+// 双层可验证架构：
+//   • `check_physics_law(...)` / `replay_physics_law(...)`: 精确方程计算（可由 Jin 经 .lybc/.qicart v3 批量调用）
+//   • `classify_physics_law_verdict(...)`: 无分支 64B->32B 公开策略表（DLUT1 AVX-512F 兼容！）
+// =============================================================================
+
+@布局(c, 大小 = 64)
+公开 结构体 PhysicsLawSignalFrame64 {
+    domain_id: 整数
+    law_id: 整数
+    residual_abs: 整数
+    tol: 整数
+    violates_conservation: 整数
+    superluminal: 整数
+    invalid_input: 整数
+    unit_mismatch: 整数
+}
+
+@布局(c, 大小 = 32)
+公开 结构体 PhysicsLawVerdict32 {
+    verdict: 整数
+    domain_id: 整数
+    violation_code: 整数
+    risk_score: 整数
+}
+
+// verdict:
+//   0 = PASS (符合定律正例)
+//   1 = REJECT_LAW_VIOLATION (违背物理定律数值/守恒反例)
+//   2 = REJECT_IMPOSSIBLE (物理不可能：超光速/低于绝对零度/永动机/负耗散)
+//   3 = REJECT_INVALID_UNIT (输入非法/未知定律编号/除零/单位错误)
+//
+// 静态穷尽 DLUT1 兼容公开策略表（无 % / ~ / 动态算术）
+公开 策略表 classify_physics_law_verdict(f: PhysicsLawSignalFrame64) -> PhysicsLawVerdict32 {
+    当 f.invalid_input != 0 => PhysicsLawVerdict32(verdict: 3, domain_id: f.domain_id, violation_code: 701, risk_score: 900)
+    当 f.unit_mismatch != 0 => PhysicsLawVerdict32(verdict: 3, domain_id: f.domain_id, violation_code: 702, risk_score: 850)
+    当 f.superluminal != 0 => PhysicsLawVerdict32(verdict: 2, domain_id: f.domain_id, violation_code: 601, risk_score: 995)
+    当 f.violates_conservation == 2 => PhysicsLawVerdict32(verdict: 2, domain_id: f.domain_id, violation_code: 602, risk_score: 990)
+    当 f.violates_conservation == 3 => PhysicsLawVerdict32(verdict: 2, domain_id: f.domain_id, violation_code: 603, risk_score: 985)
+    当 f.violates_conservation == 1 => PhysicsLawVerdict32(verdict: 1, domain_id: f.domain_id, violation_code: 501, risk_score: 920)
+    当 f.residual_abs > 0, f.residual_abs > f.tol => PhysicsLawVerdict32(verdict: 1, domain_id: f.domain_id, violation_code: 502, risk_score: 880)
+    默认 => PhysicsLawVerdict32(verdict: 0, domain_id: f.domain_id, violation_code: 0, risk_score: 0)
+}
+
+@布局(c, 大小 = 64)
+公开 结构体 PhysicsLawCheckView64 {
+    verdict: 整数
+    domain_id: 整数
+    law_id: 整数
+    expected: 整数
+    actual: 整数
+    residual_abs: 整数
+    violation_code: 整数
+    risk_score: 整数
+}
+
+priv fun abs_i64(x: Int) -> Int {
+    if x < 0 { return -x }
+    return x
+}
+
+priv fun boiling_point_deci_c(pressure_atm_x100: Int) -> Int {
+    // 简化物理近似：1.00 atm = 100.0°C (1000)
+    if pressure_atm_x100 <= 0 { return -1 }
+    if pressure_atm_x100 == 100 { return 1000 }
+    if pressure_atm_x100 < 100 {
+        let bp = 1000 - ((100 - pressure_atm_x100) * 3)
+        if bp < 400 { return 400 }
+        return bp
+    }
+    return 1000 + ((pressure_atm_x100 - 100) * 2)
+}
+
+priv fun make_view(
+    domain_id: Int,
+    law_id: Int,
+    expected: Int,
+    actual: Int,
+    residual_abs: Int,
+    tol: Int,
+    viol_cons: Int,
+    superlum: Int,
+    invalid_in: Int,
+    unit_bad: Int
+) -> PhysicsLawCheckView64 {
+    let eff_tol = if tol < 0 { 0 } else { tol }
+    let sig = PhysicsLawSignalFrame64(
+        domain_id: domain_id,
+        law_id: law_id,
+        residual_abs: residual_abs,
+        tol: eff_tol,
+        violates_conservation: viol_cons,
+        superluminal: superlum,
+        invalid_input: invalid_in,
+        unit_mismatch: unit_bad
+    )
+    let v = classify_physics_law_verdict(sig)
+    return PhysicsLawCheckView64(
+        verdict: v.verdict,
+        domain_id: v.domain_id,
+        law_id: law_id,
+        expected: expected,
+        actual: actual,
+        residual_abs: residual_abs,
+        violation_code: v.violation_code,
+        risk_score: v.risk_score
+    )
+}
+
+// 主批量入口（可直接编译至 .lybc / .qicart v3 供 Jin 批量验算正/反例）
+// 参数: (law_id, a, b, c, d, e, f, tol)
+公开 函数 check_physics_law(
+    law_id: 整数,
+    a: 整数,
+    b: 整数,
+    c: 整数,
+    d: 整数,
+    e: 整数,
+    f: 整数,
+    tol: 整数
+) -> PhysicsLawCheckView64 {
+    // 1. 力学 (MECHANICS)
+    if law_id == 101 {
+        // F = m * a (m kg, a mm/s², claimed F mN)
+        if a <= 0 { return make_view(1, 101, 0, c, 0, tol, 0, 0, 1, 0) }
+        let exp_f = a * b
+        return make_view(1, 101, exp_f, c, abs_i64(c - exp_f), tol, 0, 0, 0, 0)
+    }
+    if law_id == 102 {
+        // p = m * v (m kg, v cm/s, claimed p kg·cm/s)
+        if a <= 0 { return make_view(1, 102, 0, c, 0, tol, 0, 0, 1, 0) }
+        let exp_p = a * b
+        return make_view(1, 102, exp_p, c, abs_i64(c - exp_p), tol, 0, 0, 0, 0)
+    }
+    if law_id == 103 {
+        // W = F * s (F N, s cm, claimed W cJ)
+        let exp_w = a * b
+        return make_view(1, 103, exp_w, c, abs_i64(c - exp_w), tol, 0, 0, 0, 0)
+    }
+    if law_id == 104 {
+        // Free-fall: v² = 2 * g * h (g=981 cm/s², h cm, claimed v cm/s)
+        if a < 0 || b < 0 { return make_view(1, 104, 0, b, 0, tol, 0, 0, 1, 0) }
+        let exp_v2 = 2 * 981 * a
+        let act_v2 = b * b
+        return make_view(1, 104, exp_v2, act_v2, abs_i64(act_v2 - exp_v2), tol, 0, 0, 0, 0)
+    }
+
+    // 2. 摩擦 (FRICTION)
+    if law_id == 201 {
+        // f = μ * N (N mN, μ*1000, claimed f mN)
+        if a < 0 || b < 0 || c < 0 { return make_view(2, 201, 0, c, 0, tol, 0, 0, 1, 0) }
+        let exp_fr = (a * b) / 1000
+        return make_view(2, 201, exp_fr, c, abs_i64(c - exp_fr), tol, 0, 0, 0, 0)
+    }
+    if law_id == 202 {
+        // Slope slip: tanθ > μ => slips (1) else holds (0)
+        if a < 0 || b < 0 || (c != 0 && c != 1) { return make_view(2, 202, 0, c, 0, tol, 0, 0, 1, 0) }
+        let exp_s = if a > b { 1 } else { 0 }
+        return make_view(2, 202, exp_s, c, abs_i64(c - exp_s), 0, 0, 0, 0, 0)
+    }
+
+    // 3. 物态 (PHASE)
+    if law_id == 301 {
+        // Water phase: a=temp_deci_c, b=pressure_atm_x100, c=claimed_phase(0=SOLID,1=LIQUID,2=GAS)
+        if a < -2732 || b <= 0 || c < 0 || c > 2 {
+            let viol_z = if a < -2732 { 3 } else { 0 }
+            let inv_z = if a < -2732 { 0 } else { 1 }
+            return make_view(3, 301, 0, c, 0, 0, viol_z, 0, inv_z, 0)
+        }
+        let boil = boiling_point_deci_c(b)
+        let ok = false
+        let exp_ph = 1
+        if a < 0 {
+            exp_ph = 0
+            ok = (c == 0)
+        } else if a == 0 {
+            exp_ph = 0
+            ok = (c == 0 || c == 1)
+        } else if a < boil {
+            exp_ph = 1
+            ok = (c == 1)
+        } else if a == boil {
+            exp_ph = 1
+            ok = (c == 1 || c == 2)
+        } else {
+            exp_ph = 2
+            ok = (c == 2)
+        }
+        let res_p = if ok { 0 } else { abs_i64(c - exp_ph) }
+        return make_view(3, 301, exp_ph, c, res_p, 0, 0, 0, 0, 0)
+    }
+    if law_id == 302 {
+        // Latent heat: Q = m * L (a=mass_g, b=0 melt(334)/1 boil(2260), c=claimed_Q_J)
+        if a < 0 || (b != 0 && b != 1) || c < 0 {
+            return make_view(3, 302, 0, c, 0, tol, 0, 0, 1, 0)
+        }
+        let lat = if b == 0 { 334 } else { 2260 }
+        let exp_q = a * lat
+        return make_view(3, 302, exp_q, c, abs_i64(c - exp_q), tol, 0, 0, 0, 0)
+    }
+
+    // 4. 波速 (WAVE)
+    if law_id == 401 {
+        // v = f * λ (a=freq_hz, b=wavelength_mm, c=claimed_v_mmps)
+        if a <= 0 || b <= 0 || c < 0 { return make_view(4, 401, 0, c, 0, tol, 0, 0, 1, 0) }
+        let c_limit_mmps = 299792458000
+        let exp_v = a * b
+        if c > c_limit_mmps || exp_v > c_limit_mmps {
+            return make_view(4, 401, c_limit_mmps, c, abs_i64(c - c_limit_mmps), 0, 0, 1, 0, 0)
+        }
+        return make_view(4, 401, exp_v, c, abs_i64(c - exp_v), tol, 0, 0, 0, 0)
+    }
+    if law_id == 402 {
+        // Medium wave speed (a: 1=air_sound 343, 2=water_sound 1482, 3=vacuum_light 299792458; b=claimed m/s)
+        if b < 0 { return make_view(4, 402, 0, b, 0, tol, 0, 0, 1, 0) }
+        if b > 299792458 { return make_view(4, 402, 299792458, b, abs_i64(b - 299792458), 0, 0, 1, 0, 0) }
+        if a == 1 { return make_view(4, 402, 343, b, abs_i64(b - 343), tol, 0, 0, 0, 0) }
+        if a == 2 { return make_view(4, 402, 1482, b, abs_i64(b - 1482), tol, 0, 0, 0, 0) }
+        if a == 3 { return make_view(4, 402, 299792458, b, abs_i64(b - 299792458), tol, 0, 0, 0, 0) }
+        return make_view(4, 402, 0, b, 0, tol, 0, 0, 1, 0)
+    }
+
+    // 5. 碰撞 (COLLISION, 1D)
+    if law_id == 501 {
+        // m1=a, v1=b, m2=c, v2=d, v1'=e, v2'=f
+        if a <= 0 || c <= 0 { return make_view(5, 501, 0, 0, 0, tol, 0, 0, 1, 0) }
+        let p_in = a * b + c * d
+        let p_out = a * e + c * f
+        let dp = abs_i64(p_out - p_in)
+        let eff_tol = if tol < 0 { 0 } else { tol }
+        if dp > eff_tol {
+            return make_view(5, 501, p_in, p_out, dp, eff_tol, 1, 0, 0, 0)
+        }
+        // Check 2*KE_after <= 2*KE_before (+ tol * 100 scale guard -> compare exact m*v²!)
+        let ke2_in = a * b * b + c * d * d
+        let ke2_out = a * e * e + c * f * f
+        if ke2_out > ke2_in + eff_tol {
+            return make_view(5, 501, ke2_in, ke2_out, ke2_out - ke2_in, eff_tol, 2, 0, 0, 0)
+        }
+        return make_view(5, 501, p_in, p_out, dp, eff_tol, 0, 0, 0, 0)
+    }
+
+    // 6. 能量守恒 (ENERGY)
+    if law_id == 601 {
+        // KE_in=a, PE_in=b, KE_out=c, PE_out=d, heat_loss=e
+        if a < 0 || b < 0 || c < 0 || d < 0 {
+            return make_view(6, 601, 0, 0, 0, tol, 0, 0, 1, 0)
+        }
+        if e < 0 {
+            // 负耗散等价违背热力学第二定律
+            return make_view(6, 601, 0, e, abs_i64(e), 0, 2, 0, 0, 0)
+        }
+        let e_in = a + b
+        let e_out_mech = c + d
+        let e_out_tot = e_out_mech + e
+        let eff_tol = if tol < 0 { 0 } else { tol }
+        if e_out_mech > e_in + eff_tol {
+            // 永动机反例：机械能无中生有
+            return make_view(6, 601, e_in, e_out_mech, e_out_mech - e_in, eff_tol, 2, 0, 0, 0)
+        }
+        let diff = abs_i64(e_out_tot - e_in)
+        if diff > eff_tol {
+            return make_view(6, 601, e_in, e_out_tot, diff, eff_tol, 1, 0, 0, 0)
+        }
+        return make_view(6, 601, e_in, e_out_tot, diff, eff_tol, 0, 0, 0, 0)
+    }
+    if law_id == 602 {
+        // Efficiency: W_out=a, Q_in=b, claimed_eff_bp=c (0..10000)
+        if b <= 0 || a < 0 || c < 0 { return make_view(6, 602, 0, c, 0, tol, 0, 0, 1, 0) }
+        if a > b || c > 10000 {
+            return make_view(6, 602, b, a, abs_i64(a - b), 0, 2, 0, 0, 0)
+        }
+        let exp_bp = (a * 10000) / b
+        return make_view(6, 602, exp_bp, c, abs_i64(c - exp_bp), tol, 0, 0, 0, 0)
+    }
+
+    // 7. 单位换算 (UNIT_CONV)
+    if law_id == 701 {
+        // km/h(x10) -> m/s(x100)
+        let exp_v = (a * 100) / 36
+        let diff = abs_i64(b - exp_v)
+        let eff_tol = if tol < 0 { 0 } else { tol }
+        return make_view(7, 701, exp_v, b, diff, eff_tol, 0, 0, 0, if diff > eff_tol { 1 } else { 0 })
+    }
+    if law_id == 702 {
+        // m/s(x10) -> km/h(x100)
+        let exp_v = a * 36
+        let diff = abs_i64(b - exp_v)
+        let eff_tol = if tol < 0 { 0 } else { tol }
+        return make_view(7, 702, exp_v, b, diff, eff_tol, 0, 0, 0, if diff > eff_tol { 1 } else { 0 })
+    }
+    if law_id == 703 {
+        // t(x100) -> kg
+        let exp_v = a * 10
+        let diff = abs_i64(b - exp_v)
+        let eff_tol = if tol < 0 { 0 } else { tol }
+        return make_view(7, 703, exp_v, b, diff, eff_tol, 0, 0, 0, if diff > eff_tol { 1 } else { 0 })
+    }
+    if law_id == 704 {
+        // km(x100) -> m
+        let exp_v = a * 10
+        let diff = abs_i64(b - exp_v)
+        let eff_tol = if tol < 0 { 0 } else { tol }
+        return make_view(7, 704, exp_v, b, diff, eff_tol, 0, 0, 0, if diff > eff_tol { 1 } else { 0 })
+    }
+    if law_id == 705 {
+        // kJ(x100) -> J
+        let exp_v = a * 10
+        let diff = abs_i64(b - exp_v)
+        let eff_tol = if tol < 0 { 0 } else { tol }
+        return make_view(7, 705, exp_v, b, diff, eff_tol, 0, 0, 0, if diff > eff_tol { 1 } else { 0 })
+    }
+    if law_id == 706 {
+        // °C(x10) -> K(x10) (abs zero = -273.2°C = -2732)
+        if a < -2732 || b < 0 {
+            return make_view(7, 706, 0, b, abs_i64(a + 2732), 0, 3, 0, 0, 0)
+        }
+        let exp_k = a + 2732
+        let diff = abs_i64(b - exp_k)
+        let eff_tol = if tol < 0 { 0 } else { tol }
+        return make_view(7, 706, exp_k, b, diff, eff_tol, 0, 0, 0, if diff > eff_tol { 1 } else { 0 })
+    }
+    if law_id == 707 {
+        // atm(x100) -> kPa(x10) (1.00 atm = 101.3 kPa)
+        if a < 0 { return make_view(7, 707, 0, b, 0, tol, 0, 0, 1, 0) }
+        let exp_kpa = (a * 1013) / 100
+        let diff = abs_i64(b - exp_kpa)
+        let eff_tol = if tol < 0 { 0 } else { tol }
+        return make_view(7, 707, exp_kpa, b, diff, eff_tol, 0, 0, 0, if diff > eff_tol { 1 } else { 0 })
+    }
+
+    // 未知定律编号
+    return make_view(0, law_id, 0, 0, 0, tol, 0, 0, 1, 0)
+}
+
+公开 函数 replay_physics_law(
+    law_id: 整数,
+    a: 整数,
+    b: 整数,
+    c: 整数,
+    d: 整数,
+    e: 整数,
+    f: 整数,
+    tol: 整数
+) -> PhysicsLawCheckView64 {
+    返回 check_physics_law(law_id, a, b, c, d, e, f, tol)
+}

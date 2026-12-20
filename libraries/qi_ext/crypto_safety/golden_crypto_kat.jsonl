@@ -1,0 +1,24 @@
+{"id":"kat01_sha256_empty","function":"kat_sha256","args":[""],"expected":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+{"id":"kat02_sha256_abc","function":"kat_sha256","args":["abc"],"expected":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+{"id":"kat03_sha256_nist_448b","function":"kat_sha256","args":["abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"],"expected":"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"}
+{"id":"kat04_hmac_rfc4231_tc2","function":"kat_hmac_sha256","args":["Jefe","what do ya want for nothing?"],"expected":"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"}
+{"id":"kat05_hmac_fox","function":"kat_hmac_sha256","args":["key","The quick brown fox jumps over the lazy dog"],"expected":"f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"}
+{"id":"kat06_b64_empty","function":"kat_b64_encode","args":[""],"expected":""}
+{"id":"kat07_b64_f","function":"kat_b64_encode","args":["f"],"expected":"Zg=="}
+{"id":"kat08_b64_fo","function":"kat_b64_encode","args":["fo"],"expected":"Zm8="}
+{"id":"kat09_b64_foo","function":"kat_b64_encode","args":["foo"],"expected":"Zm9v"}
+{"id":"kat10_b64_foob","function":"kat_b64_encode","args":["foob"],"expected":"Zm9vYg=="}
+{"id":"kat11_b64_fooba","function":"kat_b64_encode","args":["fooba"],"expected":"Zm9vYmE="}
+{"id":"kat12_b64_foobar","function":"kat_b64_encode","args":["foobar"],"expected":"Zm9vYmFy"}
+{"id":"kat13_b64_dec_ok","function":"kat_b64_decode","args":["Zm9vYmFy"],"expected":"OK:foobar"}
+{"id":"kat14_b64_dec_noncanon","function":"kat_b64_decode","args":["Zh=="],"expected":"ERR"}
+{"id":"kat15_hex_enc_utf8","function":"kat_hex_encode","args":["Qi"],"expected":"5169"}
+{"id":"kat16_hex_dec_overlong","function":"kat_hex_decode","args":["c080"],"expected":"ERR"}
+{"id":"kat17_hex_dec_surrogate","function":"kat_hex_decode","args":["eda080"],"expected":"ERR"}
+{"id":"kat18_ct_eq_same","function":"kat_const_eq","args":["deadbeef","deadbeef"],"expected":true}
+{"id":"kat19_ct_eq_diff","function":"kat_const_eq","args":["deadbeef","deadbeee"],"expected":false}
+{"id":"kat20_ct_eq_len","function":"kat_const_eq","args":["abc","abcd"],"expected":false}
+{"id":"kat21_jwt_alg_none","function":"kat_jwt_verify_ok","args":["eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiJ9.","secret",100],"expected":false}
+{"id":"kat22_jwt_bad_sig","function":"kat_jwt_verify_ok","args":["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIiwiZXhwIjoyMDAwfQ.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","secret",100],"expected":false}
+{"id":"kat23_jwt_roundtrip","function":"kat_jwt_roundtrip","args":["{\"sub\":\"qi\",\"exp\":2000}","secret",100],"expected":true}
+{"id":"kat24_jwt_expired","function":"kat_jwt_roundtrip","args":["{\"sub\":\"qi\",\"exp\":50}","secret",100],"expected":false}

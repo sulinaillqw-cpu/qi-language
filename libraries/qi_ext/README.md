@@ -8,7 +8,7 @@ Qi separates its library ecosystem into **three strict layers** so the language 
 | **Layer 2 · Official External Libraries (`qi_ext`)** | `libraries/qi_ext/*` | **No (0 bytes embedded)** | Official reusable domain libraries & node packs compiled/loaded on demand or signed as Ed25519 `.qicart v3` cartridges |
 | **Layer 3 · Community / Project Node Packs** | External repos / `qi hub` | **No** | Application-specific business rules, AI guardrails, and signed policy cartridges |
 
-## Included Official Packages (v3.2.3-native + lianyiOS V55.0, 14/14 Zero-Rust Native)
+## Included Official Packages (v3.2.3-native + lianyiOS V55.0 + Reasoning Model Contract, 15/15 Zero-Rust Native)
 
 1. **`code_lint/`** — Deterministic 14-language corpus quality gate.
 2. **`curriculum/`** — Deterministic training data-ratio, anomaly halt/rollback, and disk-space policy brain.
@@ -24,11 +24,12 @@ Qi separates its library ecosystem into **three strict layers** so the language 
 12. **`corpus_contract/` (authoritative production contract)** — Frozen Lianyi v60 `JQC1 v1` admission contract (`modality`/`domain_id` 0..10, `CorpusAdmissionOut` 32B, `MechWeightOut` 32B, `@不变量(前四项和 = 100)`, hard `VAL_SPLIT`/`NEG_IMMUNE`/`quality<2500` invariants).
 13. **`corpus_schema/` (customizable general template)** — General-purpose Chinese corpus template (`8100..8107`) with `机制配额权重32` (`@不变量(权重和 = 10)`). Use **`corpus_contract/`** when interoperating with frozen Lianyi v60 `JQC1 v1`.
 14. **`boot_policy/` (lianyiOS V55.0 `BOOT_POLICY` contract)** — Standard `BootPolicyFrame64` → `BootPolicyDecision32` fail-closed Ed25519 signature/revocation/rollback + capability bitmask (`net_outbound`/`storage_write`/`device_mmio`/`ui_surface`/`ai_bridge`) + target OS ID (`DESKTOP=1`/`CONSOLE=2`/`AI_HEADLESS=3`/`RECOVERY=4`) + `spec_boot_policy.tsv` (`spec-to-replay` 14/14).
+15. **`crypto_safety/` (Graded DLP + Crypto Audit + Decode Safety + KAT Vectors)** — Unified 8-category graded redaction (`CN_MOBILE`, `CN_ID_18` GB 11643-1999, `BANK_CARD` Luhn, `EMAIL`, `API_KEY`, `JWT`, `PEM_PRIVATE_KEY`, `INTERNAL_IP`), 9-rule crypto compliance audit (`MD5`/`SHA-1`/`ECB`/static nonce/`<128 bit`/JWT `alg:none`/hardcoded privkey/non-constant-time verify/unauthenticated CBC), decode safety gate (Base64/Hex/Zstd/Gzip ratio, nesting > 3, invalid UTF-8 smuggling, 64 MiB cap), 3/3 AVX-512F DLUT1 tables, `golden_crypto_safety.jsonl` (28/28), and `golden_crypto_kat.jsonl` (24/24 FIPS 180-4 / RFC 4231 / RFC 4648 / RFC 3629 / RFC 7519).
 
 ## Testing Every External Library (0% Rust / 0% Python)
 
 ```powershell
-foreach ($pkg in @("hanzi5","compute_policy","curriculum","code_lint","guardrails","ui_workbench","agent_core","net_policy","zh_tn","speech_guard","audio_guard","corpus_schema","corpus_contract","boot_policy")) {
+foreach ($pkg in @("hanzi5","compute_policy","curriculum","code_lint","guardrails","ui_workbench","agent_core","net_policy","zh_tn","speech_guard","audio_guard","corpus_schema","corpus_contract","boot_policy","crypto_safety")) {
     native_bootstrap\out\qi-native.exe test "libraries\qi_ext\$pkg" --no-cache
 }
 ```

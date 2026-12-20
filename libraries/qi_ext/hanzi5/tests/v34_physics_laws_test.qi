@@ -1,0 +1,87 @@
+// HZ55 Physics 扩展 7 大物理定律域单元测试（正例 + 违背定律反例）
+导入 qi_ext.hanzi5.physics_laws_ext 作为 定律
+
+公开 函数 main() {
+    // 1. 力学：F=ma / p=mv / W=Fs / 自由落体
+    令 r_fma_ok = 定律.check_physics_law(101, 10, 9810, 98100, 0, 0, 0, 0)
+    断言(r_fma_ok.verdict == 0 && r_fma_ok.expected == 98100)
+    令 r_fma_bad = 定律.check_physics_law(101, 10, 9810, 50000, 0, 0, 0, 100)
+    断言(r_fma_bad.verdict == 1 && r_fma_bad.violation_code == 502)
+
+    令 r_p_ok = 定律.check_physics_law(102, 1500, 1000, 1500000, 0, 0, 0, 0)
+    断言(r_p_ok.verdict == 0)
+    令 r_w_ok = 定律.check_physics_law(103, 50, 200, 10000, 0, 0, 0, 0)
+    断言(r_w_ok.verdict == 0)
+    令 r_ff_ok = 定律.check_physics_law(104, 2000, 1981, 0, 0, 0, 0, 5000)
+    断言(r_ff_ok.verdict == 0)
+    令 r_ff_bad = 定律.check_physics_law(104, 2000, 500, 0, 0, 0, 0, 5000)
+    断言(r_ff_bad.verdict == 1)
+
+    // 2. 摩擦：f=μN / 斜面滑移
+    令 r_fr_ok = 定律.check_physics_law(201, 10000, 250, 2500, 0, 0, 0, 10)
+    断言(r_fr_ok.verdict == 0)
+    令 r_fr_bad = 定律.check_physics_law(201, 10000, 250, 8000, 0, 0, 0, 10)
+    断言(r_fr_bad.verdict == 1)
+    令 r_sl_ok = 定律.check_physics_law(202, 400, 250, 1, 0, 0, 0, 0)
+    断言(r_sl_ok.verdict == 0)
+    令 r_sl_bad = 定律.check_physics_law(202, 400, 250, 0, 0, 0, 0, 0)
+    断言(r_sl_bad.verdict == 1)
+
+    // 3. 物态：水相态 / 潜热
+    令 r_ph_ice = 定律.check_physics_law(301, -100, 100, 0, 0, 0, 0, 0)
+    断言(r_ph_ice.verdict == 0)
+    令 r_ph_bad = 定律.check_physics_law(301, -100, 100, 1, 0, 0, 0, 0)
+    断言(r_ph_bad.verdict == 1)
+    令 r_ph_gas = 定律.check_physics_law(301, 1200, 100, 2, 0, 0, 0, 0)
+    断言(r_ph_gas.verdict == 0)
+    令 r_ph_z = 定律.check_physics_law(301, -3000, 100, 0, 0, 0, 0, 0)
+    断言(r_ph_z.verdict == 2 && r_ph_z.violation_code == 603)
+    令 r_lat_ok = 定律.check_physics_law(302, 100, 0, 33400, 0, 0, 0, 0)
+    断言(r_lat_ok.verdict == 0)
+
+    // 4. 波速：v=fλ / 介质波速 / 超光速拦截
+    令 r_wv_ok = 定律.check_physics_law(401, 1000, 343, 343000, 0, 0, 0, 1000)
+    断言(r_wv_ok.verdict == 0)
+    令 r_wv_ftl = 定律.check_physics_law(401, 1000000000, 500, 500000000000, 0, 0, 0, 0)
+    断言(r_wv_ftl.verdict == 2 && r_wv_ftl.violation_code == 601)
+    令 r_md_ok = 定律.check_physics_law(402, 1, 340, 0, 0, 0, 0, 5)
+    断言(r_md_ok.verdict == 0)
+    令 r_md_ftl = 定律.check_physics_law(402, 3, 350000000, 0, 0, 0, 0, 0)
+    断言(r_md_ftl.verdict == 2)
+
+    // 5. 碰撞：弹性正例 / 动量不守恒 / 动能凭空增大
+    令 r_col_ok = 定律.check_physics_law(501, 1000, 200, 1000, 0, 0, 200, 0)
+    断言(r_col_ok.verdict == 0)
+    令 r_col_in = 定律.check_physics_law(501, 1000, 200, 1000, 0, 100, 100, 0)
+    断言(r_col_in.verdict == 0)
+    令 r_col_dp = 定律.check_physics_law(501, 1000, 200, 1000, 0, 200, 200, 0)
+    断言(r_col_dp.verdict == 1 && r_col_dp.violation_code == 501)
+    令 r_col_ke = 定律.check_physics_law(501, 1000, 200, 1000, 0, -200, 400, 0)
+    断言(r_col_ke.verdict == 2 && r_col_ke.violation_code == 602)
+
+    // 6. 能量守恒：守恒正例 / 永动机 / 负耗散 / 效率>100%
+    令 r_en_ok = 定律.check_physics_law(601, 500, 500, 600, 300, 100, 0, 0)
+    断言(r_en_ok.verdict == 0)
+    令 r_en_pm = 定律.check_physics_law(601, 500, 500, 700, 500, 0, 0, 0)
+    断言(r_en_pm.verdict == 2 && r_en_pm.violation_code == 602)
+    令 r_en_neg = 定律.check_physics_law(601, 500, 500, 600, 500, -100, 0, 0)
+    断言(r_en_neg.verdict == 2)
+    令 r_ef_bad = 定律.check_physics_law(602, 1200, 1000, 12000, 0, 0, 0, 0)
+    断言(r_ef_bad.verdict == 2)
+
+    // 7. 单位换算：km/h↔m/s / t→kg / °C→K / atm→kPa / 绝对零度
+    令 r_u1 = 定律.check_physics_law(701, 360, 1000, 0, 0, 0, 0, 0)
+    断言(r_u1.verdict == 0)
+    令 r_u1_bad = 定律.check_physics_law(701, 360, 3600, 0, 0, 0, 0, 5)
+    断言(r_u1_bad.verdict == 3 && r_u1_bad.violation_code == 702)
+    令 r_u6_ok = 定律.check_physics_law(706, 250, 2982, 0, 0, 0, 0, 1)
+    断言(r_u6_ok.verdict == 0)
+    令 r_u6_bad = 定律.check_physics_law(706, -3000, -268, 0, 0, 0, 0, 0)
+    断言(r_u6_bad.verdict == 2)
+    令 r_u7_ok = 定律.check_physics_law(707, 100, 1013, 0, 0, 0, 0, 1)
+    断言(r_u7_ok.verdict == 0)
+
+    // 8. 未知定律编号
+    令 r_unk = 定律.check_physics_law(999, 0, 0, 0, 0, 0, 0, 0)
+    断言(r_unk.verdict == 3 && r_unk.violation_code == 701)
+}

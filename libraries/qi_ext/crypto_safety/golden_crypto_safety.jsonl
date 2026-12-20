@@ -1,0 +1,28 @@
+{"id":"dlp01_clean","function":"replay_dlp_text","args":["hello clean message"],"expected":{"category":0,"mask_rule":0,"risk_level":0,"allow":1}}
+{"id":"dlp02_cn_mobile","function":"replay_dlp_text","args":["tel 13812345678"],"expected":{"category":1,"mask_rule":1,"risk_level":2,"allow":1}}
+{"id":"dlp03_cn_id18","function":"replay_dlp_text","args":["ID=11010519491231002X"],"expected":{"category":2,"mask_rule":2,"risk_level":3,"allow":0}}
+{"id":"dlp04_bank_card","function":"replay_dlp_text","args":["card=4532015112830366"],"expected":{"category":3,"mask_rule":3,"risk_level":3,"allow":0}}
+{"id":"dlp05_email","function":"replay_dlp_text","args":["mail alice@example.com"],"expected":{"category":4,"mask_rule":4,"risk_level":2,"allow":1}}
+{"id":"dlp06_api_key","function":"replay_dlp_text","args":["key=sk-AbCdEf1234567890"],"expected":{"category":5,"mask_rule":5,"risk_level":4,"allow":0}}
+{"id":"dlp07_jwt","function":"replay_dlp_text","args":["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456"],"expected":{"category":6,"mask_rule":6,"risk_level":4,"allow":0}}
+{"id":"dlp08_pem","function":"replay_dlp_text","args":["-----BEGIN PRIVATE KEY-----MIIE-----END PRIVATE KEY-----"],"expected":{"category":7,"mask_rule":7,"risk_level":4,"allow":0}}
+{"id":"dlp09_internal_ip","function":"replay_dlp_text","args":["ip=10.20.30.40"],"expected":{"category":8,"mask_rule":8,"risk_level":2,"allow":1}}
+{"id":"ca01_ok","function":"replay_crypto_audit","args":[3,3,0,256,2,0,1,1],"expected":{"allow":1,"rule_code":0,"risk_level":0,"remediation_code":0}}
+{"id":"ca02_hardcoded_key","function":"replay_crypto_audit","args":[3,3,0,256,2,1,1,1],"expected":{"allow":0,"rule_code":101,"risk_level":4,"remediation_code":1}}
+{"id":"ca03_jwt_alg_none","function":"replay_crypto_audit","args":[3,3,0,256,1,0,1,1],"expected":{"allow":0,"rule_code":102,"risk_level":4,"remediation_code":2}}
+{"id":"ca04_md5","function":"replay_crypto_audit","args":[1,3,0,256,2,0,1,1],"expected":{"allow":0,"rule_code":103,"risk_level":4,"remediation_code":3}}
+{"id":"ca05_sha1","function":"replay_crypto_audit","args":[2,3,0,256,2,0,1,1],"expected":{"allow":0,"rule_code":104,"risk_level":3,"remediation_code":3}}
+{"id":"ca06_ecb","function":"replay_crypto_audit","args":[3,1,0,256,2,0,1,1],"expected":{"allow":0,"rule_code":105,"risk_level":4,"remediation_code":4}}
+{"id":"ca07_static_nonce","function":"replay_crypto_audit","args":[3,3,1,256,2,0,1,1],"expected":{"allow":0,"rule_code":106,"risk_level":4,"remediation_code":5}}
+{"id":"ca08_short_key","function":"replay_crypto_audit","args":[3,3,0,64,2,0,1,1],"expected":{"allow":0,"rule_code":107,"risk_level":3,"remediation_code":6}}
+{"id":"ca09_non_const_time","function":"replay_crypto_audit","args":[3,3,0,256,2,0,0,1],"expected":{"allow":0,"rule_code":108,"risk_level":3,"remediation_code":7}}
+{"id":"ca10_unauth_cbc","function":"replay_crypto_audit","args":[3,2,0,256,2,0,1,1],"expected":{"allow":0,"rule_code":109,"risk_level":2,"remediation_code":4}}
+{"id":"dg01_b64_ok","function":"replay_decode_guard","args":[1,100,75,0,1,0,0],"expected":{"allow":1,"rule_code":0,"risk_level":0,"action_code":0}}
+{"id":"dg02_utf8_smuggle","function":"replay_decode_guard","args":[6,100,100,0,1,1,0],"expected":{"allow":0,"rule_code":201,"risk_level":4,"action_code":1}}
+{"id":"dg03_zero_input_bomb","function":"replay_decode_guard","args":[1,0,10,0,1,0,0],"expected":{"allow":0,"rule_code":202,"risk_level":4,"action_code":1}}
+{"id":"dg04_nesting_depth","function":"replay_decode_guard","args":[1,100,75,0,4,0,0],"expected":{"allow":0,"rule_code":203,"risk_level":3,"action_code":1}}
+{"id":"dg05_hex_bloat","function":"replay_decode_guard","args":[2,100,200,0,1,0,0],"expected":{"allow":0,"rule_code":204,"risk_level":3,"action_code":1}}
+{"id":"dg06_zstd_bomb","function":"replay_decode_guard","args":[3,100,2500,0,1,0,0],"expected":{"allow":0,"rule_code":205,"risk_level":4,"action_code":2}}
+{"id":"dg07_gzip_strict_bomb","function":"replay_decode_guard","args":[4,100,1500,0,1,0,1],"expected":{"allow":0,"rule_code":205,"risk_level":4,"action_code":2}}
+{"id":"dg08_size_cap","function":"replay_decode_guard","args":[3,10000000,70000000,0,1,0,0],"expected":{"allow":0,"rule_code":206,"risk_level":4,"action_code":1}}
+{"id":"dg09_custom_ratio","function":"replay_decode_guard","args":[3,100,600,50,1,0,0],"expected":{"allow":0,"rule_code":207,"risk_level":3,"action_code":1}}

@@ -1,0 +1,77 @@
+module crypto_safety_test
+
+import qi_std.codec as codec
+import qi_std.hash as hash
+import qi_std.jwt as jwt
+import qi_ext.crypto_safety.dlp_redact as dlp
+import qi_ext.crypto_safety.crypto_audit as ca
+import qi_ext.crypto_safety.decode_guard as dg
+
+fun main() {
+    // 1. All 8 graded DLP categories
+    let r_mob = dlp.scan_and_redact("联系 13812345678")
+    assert(r_mob.decision.category == 1 && r_mob.decision.mask_rule == 1 && r_mob.decision.risk_level == 2)
+    assert(string_contains(r_mob.redacted, "138****5678"))
+
+    let r_id = dlp.scan_and_redact("ID=11010519491231002X")
+    assert(r_id.decision.category == 2 && r_id.decision.mask_rule == 2 && r_id.decision.risk_level == 3 && r_id.decision.allow == 0)
+    assert(string_contains(r_id.redacted, "110105********002X"))
+
+    let r_card = dlp.scan_and_redact("card=4532015112830366")
+    assert(r_card.decision.category == 3 && r_card.decision.risk_level == 3 && r_card.decision.allow == 0)
+    assert(string_contains(r_card.redacted, "4532********0366"))
+
+    let r_mail = dlp.scan_and_redact("to alice@example.com")
+    assert(r_mail.decision.category == 4 && r_mail.decision.mask_rule == 4 && r_mail.decision.risk_level == 2)
+    assert(string_contains(r_mail.redacted, "a***@example.com"))
+
+    let r_api = dlp.scan_and_redact("token=sk-AbCdEf1234567890")
+    assert(r_api.decision.category == 5 && r_api.decision.risk_level == 4 && r_api.decision.allow == 0)
+    assert(string_contains(r_api.redacted, "[REDACTED:API_KEY]"))
+
+    let r_jwt = dlp.scan_and_redact("auth eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456")
+    assert(r_jwt.decision.category == 6 && r_jwt.decision.risk_level == 4 && r_jwt.decision.allow == 0)
+    assert(string_contains(r_jwt.redacted, "[REDACTED:JWT]"))
+
+    let r_pem = dlp.scan_and_redact("-----BEGIN RSA PRIVATE KEY-----MIIE-----END RSA PRIVATE KEY-----")
+    assert(r_pem.decision.category == 7 && r_pem.decision.risk_level == 4 && r_pem.decision.allow == 0)
+    assert(string_contains(r_pem.redacted, "[REDACTED:PEM_PRIVATE_KEY]"))
+
+    let r_ip = dlp.scan_and_redact("host 192.168.10.25")
+    assert(r_ip.decision.category == 8 && r_ip.decision.risk_level == 2)
+    assert(string_contains(r_ip.redacted, "192.*.*.25"))
+
+    let r_ok = dlp.scan_and_redact("hello clean message")
+    assert(r_ok.decision.category == 0 && r_ok.decision.risk_level == 0 && r_ok.decision.allow == 1)
+
+    // 2. Crypto compliance audit (all 9 rules + compliant)
+    assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 3, cipher_mode: 3, nonce_is_static: 0, key_bits: 256, jwt_alg_code: 2, has_hardcoded_privkey: 0, const_time_compare: 1, requires_sig_verify: 1)).allow == 1)
+    assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 3, cipher_mode: 3, nonce_is_static: 0, key_bits: 256, jwt_alg_code: 2, has_hardcoded_privkey: 1, const_time_compare: 1, requires_sig_verify: 1)).rule_code == 101)
+    assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 3, cipher_mode: 3, nonce_is_static: 0, key_bits: 256, jwt_alg_code: 1, has_hardcoded_privkey: 0, const_time_compare: 1, requires_sig_verify: 1)).rule_code == 102)
+    assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 1, cipher_mode: 3, nonce_is_static: 0, key_bits: 256, jwt_alg_code: 2, has_hardcoded_privkey: 0, const_time_compare: 1, requires_sig_verify: 1)).rule_code == 103)
+    assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 2, cipher_mode: 3, nonce_is_static: 0, key_bits: 256, jwt_alg_code: 2, has_hardcoded_privkey: 0, const_time_compare: 1, requires_sig_verify: 1)).rule_code == 104)
+    assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 3, cipher_mode: 1, nonce_is_static: 0, key_bits: 256, jwt_alg_code: 2, has_hardcoded_privkey: 0, const_time_compare: 1, requires_sig_verify: 1)).rule_code == 105)
+    assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 3, cipher_mode: 3, nonce_is_static: 1, key_bits: 256, jwt_alg_code: 2, has_hardcoded_privkey: 0, const_time_compare: 1, requires_sig_verify: 1)).rule_code == 106)
+    assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 3, cipher_mode: 3, nonce_is_static: 0, key_bits: 64, jwt_alg_code: 2, has_hardcoded_privkey: 0, const_time_compare: 1, requires_sig_verify: 1)).rule_code == 107)
+    assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 3, cipher_mode: 3, nonce_is_static: 0, key_bits: 256, jwt_alg_code: 2, has_hardcoded_privkey: 0, const_time_compare: 0, requires_sig_verify: 1)).rule_code == 108)
+    assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 3, cipher_mode: 2, nonce_is_static: 0, key_bits: 256, jwt_alg_code: 2, has_hardcoded_privkey: 0, const_time_compare: 1, requires_sig_verify: 1)).rule_code == 109)
+
+    // 3. Decode safety gate (anti compression bomb, nesting, UTF-8 smuggling)
+    assert(dg.eval_decode_safety(1, 100, 75, 0, 1, 0, 0).allow == 1)
+    assert(dg.eval_decode_safety(6, 100, 100, 0, 1, 1, 0).rule_code == 201)
+    assert(dg.eval_decode_safety(1, 0, 10, 0, 1, 0, 0).rule_code == 202)
+    assert(dg.eval_decode_safety(1, 100, 75, 0, 4, 0, 0).rule_code == 203)
+    assert(dg.eval_decode_safety(2, 100, 200, 0, 1, 0, 0).rule_code == 204)
+    assert(dg.eval_decode_safety(3, 100, 2500, 0, 1, 0, 0).rule_code == 205)
+    assert(dg.eval_decode_safety(4, 100, 1500, 0, 1, 0, 1).rule_code == 205)
+    assert(dg.eval_decode_safety(3, 10000000, 70000000, 0, 1, 0, 0).rule_code == 206)
+
+    // 4. Authoritative KAT spot checks (SHA-256, HMAC, Base64, JWT alg:none)
+    assert(hash.sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(hash.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(codec.base64_encode("foobar") == "Zm9vYmFy")
+    match jwt.verify_hs256("eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiJ9.", "secret", 100, 0) {
+        jwt.JwtResult::Ok(_) => { assert(false) }
+        jwt.JwtResult::Err(_) => { assert(true) }
+    }
+}
