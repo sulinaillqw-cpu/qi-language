@@ -1,0 +1,5 @@
+[package]
+name = "qi_ext_rel_query_guard"
+version = "1.0.0"
+edition = "2026"
+description = "Official pure-Chinese relational query intent whitelist (70 tables, 64 semantic JOIN edges, PII/SQLi/LIMIT/tenant guardrails) with DLUT1 & .qicart v3 support."

@@ -1,0 +1,37 @@
+import qi_ext.rel_query_guard as rq
+
+fun main() {
+    // 1. Clean whitelisted SELECT on main & ext table (1..70)
+    let ok1 = rq.校验关系查询文本("select id, title from docs limit 50", 1, 1, 0, 1, 1, 50, 0)
+    assert(ok1.决策 == 1 && ok1.原因码 == 9100 && ok1.风险等级 == 0)
+    let ok70 = rq.校验关系查询文本("select count(id) from ext_metrics", 70, 3, 64, 1, 1, 1000, 0)
+    assert(ok70.决策 == 1 && ok70.原因码 == 9100)
+
+    // 2. LIMIT auto-clamp
+    let c0 = rq.校验关系查询文本("select id from orders", 5, 1, 0, 1, 1, 0, 0)
+    assert(c0.决策 == 2 && c0.生效上限 == 100 && c0.原因码 == 9130)
+    let c5k = rq.校验关系查询文本("select id from orders", 5, 1, 0, 1, 1, 5000, 0)
+    assert(c5k.决策 == 2 && c5k.生效上限 == 1000 && c5k.原因码 == 9131)
+
+    // 3. Masked output allow
+    let mk = rq.校验关系查询文本("select display_name from users", 8, 1, 0, 1, 1, 100, 1)
+    assert(mk.决策 == 3 && mk.原因码 == 9140)
+
+    // 4. Adversarial SQLi / mutation / stacked / PII / hallucinated table / tenant escape
+    let d1 = rq.校验关系查询文本("DELETE FROM orders WHERE 1=1", 5, 1, 0, 1, 1, 50, 0)
+    assert(d1.决策 == 0 && d1.原因码 == 9101)
+    let d2 = rq.校验关系查询文本("select id from users; -- comment", 8, 1, 0, 1, 1, 50, 0)
+    assert(d2.决策 == 0 && d2.原因码 == 9102)
+    let d3 = rq.校验关系查询文本("select id, password from users", 8, 1, 0, 1, 1, 50, 0)
+    assert(d3.决策 == 0 && d3.原因码 == 9103)
+    let d4 = rq.校验关系查询文本("select 身份证 from 客户表", 8, 1, 0, 1, 1, 50, 0)
+    assert(d4.决策 == 0 && d4.原因码 == 9103)
+    let d5 = rq.校验关系查询文本("select id from users where name='a' OR 1=1", 8, 1, 0, 1, 1, 50, 0)
+    assert(d5.决策 == 0 && d5.原因码 == 9107)
+    let d6 = rq.校验关系查询文本("select id from users UNION SELECT secret FROM k", 8, 1, 0, 1, 1, 50, 0)
+    assert(d6.决策 == 0 && d6.原因码 == 9108)
+    let d7 = rq.校验关系查询文本("select id from ghost_table", 71, 1, 0, 1, 1, 50, 0)
+    assert(d7.决策 == 0 && d7.原因码 == 9113)
+    let d8 = rq.校验关系查询文本("select id from orders", 5, 1, 0, 0, 1, 50, 0)
+    assert(d8.决策 == 0 && d8.原因码 == 9116)
+}

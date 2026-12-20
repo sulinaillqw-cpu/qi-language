@@ -571,6 +571,66 @@ fun pol_parse_invariant_attr(toks: List<Tok>, at_pos: Int) -> PolInv {
     return PolInv(ok: true, err: "", has_range: has_rng, rng_lo: rlo, rng_hi: rhi, rng_inc: rinc, has_sum: has_sum, sum_target: stgt, sum_count: scnt, end_pos: pend)
 }
 
+fun pol_eval_const_atom(toks: List<Tok>, s: Int, e: Int) -> PolInt {
+    if s >= e { return PolInt(ok: false, v: 0) }
+    let ps = s
+    let pe = e
+    while ps < pe && toks[ps].k == 20 && toks[pe - 1].k == 21 {
+        let cp = find_matching_tok(toks, ps, 20, 21)
+        if cp == pe - 1 {
+            ps = ps + 1
+            pe = pe - 1
+        } else {
+            break
+        }
+    }
+    let lit = pol_parse_int_lit(toks, ps, pe)
+    if lit.ok { return lit }
+    if pe - ps >= 2 && toks[ps].k == 38 {
+        let neg = pol_eval_const_atom(toks, ps + 1, pe)
+        if neg.ok { return PolInt(ok: true, v: 0 - neg.v) }
+    }
+    // Split on lowest-precedence `+`/`-` (k=37/38) at paren depth 0 from right to left
+    let d = 0
+    let split_add = -1
+    let split_mul = -1
+    let i = pe - 1
+    while i >= ps {
+        let tk = toks[i].k
+        if tk == 21 { d = d + 1 }
+        else if tk == 20 { d = d - 1 }
+        else if d == 0 && i > ps {
+            if split_add < 0 && (tk == 37 || tk == 38) {
+                split_add = i
+            } else if split_mul < 0 && tk == 39 {
+                split_mul = i
+            }
+        }
+        i = i - 1
+    }
+    let sp = if split_add >= 0 { split_add } else { split_mul }
+    if sp > ps && sp + 1 < pe {
+        let lv = pol_eval_const_atom(toks, ps, sp)
+        let rv = pol_eval_const_atom(toks, sp + 1, pe)
+        if lv.ok && rv.ok {
+            let op = toks[sp].k
+            if op == 37 { return PolInt(ok: true, v: lv.v + rv.v) }
+            if op == 38 { return PolInt(ok: true, v: lv.v - rv.v) }
+            if op == 39 { return PolInt(ok: true, v: lv.v * rv.v) }
+        }
+    }
+    return PolInt(ok: false, v: 0)
+}
+
+fun pol_check_range_val(v: Int, ln: Int, inv: PolInv) -> PolInvCheck {
+    let hi_ok = if inv.rng_inc { v <= inv.rng_hi } else { v < inv.rng_hi }
+    if v < inv.rng_lo || !hi_ok {
+        let op_s = if inv.rng_inc { "..=" } else { ".." }
+        return PolInvCheck(ok: false, err: "QI4803: policy table arm output " + int_to_string(v) + " at line " + int_to_string(ln) + " violates @invariant output_range=" + int_to_string(inv.rng_lo) + op_s + int_to_string(inv.rng_hi) + " (策略表返回值越出不变量范围)", checked: 1, dynamic_skipped: 0)
+    }
+    return PolInvCheck(ok: true, err: "", checked: 1, dynamic_skipped: 0)
+}
+
 fun pol_check_arm_invariants(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int, inv: PolInv) -> PolInvCheck {
     let es = es_in
     let ee = ee_in
@@ -578,13 +638,37 @@ fun pol_check_arm_invariants(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int, i
     let checked = 0
     let skipped = 0
     if inv.has_range {
-        let iv = pol_parse_int_lit(toks, es, ee)
+        let iv = pol_eval_const_atom(toks, es, ee)
         if iv.ok {
-            checked = checked + 1
-            let hi_ok = if inv.rng_inc { iv.v <= inv.rng_hi } else { iv.v < inv.rng_hi }
-            if iv.v < inv.rng_lo || !hi_ok {
-                let op_s = if inv.rng_inc { "..=" } else { ".." }
-                return PolInvCheck(ok: false, err: "QI4803: policy table arm output " + int_to_string(iv.v) + " at line " + int_to_string(ln) + " violates @invariant output_range=" + int_to_string(inv.rng_lo) + op_s + int_to_string(inv.rng_hi) + " (策略表返回值越出不变量范围)", checked: checked, dynamic_skipped: skipped)
+            let rc = pol_check_range_val(iv.v, ln, inv)
+            checked = checked + rc.checked
+            if !rc.ok { return rc }
+        } else if es < ee && toks[es].k == 7 {
+            // Prove `if cond { constA } else { constB }` statically when both branches are const!
+            let b1 = es + 1
+            while b1 < ee && toks[b1].k != 22 { b1 = b1 + 1 }
+            let e1 = if b1 < ee { find_matching_tok(toks, b1, 22, 23) } else { -1 }
+            if e1 > b1 && e1 + 1 < ee && toks[e1 + 1].k == 8 && e1 + 2 < ee && toks[e1 + 2].k == 22 {
+                let b2 = e1 + 2
+                let e2 = find_matching_tok(toks, b2, 22, 23)
+                if e2 > b2 {
+                    let va = pol_eval_const_atom(toks, b1 + 1, e1)
+                    let vb = pol_eval_const_atom(toks, b2 + 1, e2)
+                    if va.ok && vb.ok {
+                        let rca = pol_check_range_val(va.v, ln, inv)
+                        checked = checked + rca.checked
+                        if !rca.ok { return rca }
+                        let rcb = pol_check_range_val(vb.v, ln, inv)
+                        checked = checked + rcb.checked
+                        if !rcb.ok { return rcb }
+                    } else {
+                        skipped = skipped + 1
+                    }
+                } else {
+                    skipped = skipped + 1
+                }
+            } else {
+                skipped = skipped + 1
             }
         } else {
             skipped = skipped + 1
@@ -610,7 +694,7 @@ fun pol_check_arm_invariants(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int, i
                     if ap - aps >= 2 && toks[aps].k == 1 && toks[aps + 1].k == 27 {
                         vs = aps + 2
                     }
-                    let fv = pol_parse_int_lit(toks, vs, ap)
+                    let fv = pol_eval_const_atom(toks, vs, ap)
                     if inv.sum_count == 0 || fc < inv.sum_count {
                         if fv.ok {
                             sum_v = sum_v + fv.v

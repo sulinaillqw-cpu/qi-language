@@ -1,0 +1,12 @@
+{"id":"gs01_continue_inside","function":"裁决生成止损回放","args":[1,0,0,1,5,64,0,0],"expected":1009200}
+{"id":"gs02_eos_clean_stop","function":"裁决生成止损回放","args":[1,0,0,1,5,64,1,0],"expected":2009210}
+{"id":"gs03_first_top_end_stop","function":"裁决生成止损回放","args":[0,1,0,1,12,64,0,0],"expected":2009230}
+{"id":"gs04_dup_flag_stop","function":"裁决生成止损回放","args":[1,0,0,1,15,64,0,1],"expected":3009220}
+{"id":"gs05_dup_count_stop","function":"裁决生成止损回放","args":[1,0,1,1,15,64,0,0],"expected":3009221}
+{"id":"gs06_second_top_end","function":"裁决生成止损回放","args":[0,2,0,1,20,64,0,2],"expected":3009222}
+{"id":"gs07_repeat_lines_3","function":"裁决生成止损回放","args":[1,0,0,3,10,64,0,0],"expected":3009223}
+{"id":"gs08_placeholder_abort","function":"裁决生成止损回放","args":[1,0,0,1,4,64,0,4],"expected":9224}
+{"id":"gs09_cancel_abort","function":"裁决生成止损回放","args":[1,0,0,1,4,64,0,8],"expected":9201}
+{"id":"gs10_bad_budget_abort","function":"裁决生成止损回放","args":[1,0,0,1,4,0,0,0],"expected":9202}
+{"id":"gs11_budget_exhausted","function":"裁决生成止损回放","args":[1,0,0,1,64,64,0,0],"expected":4009240}
+{"id":"gs12_unclosed_str_keeps_going","function":"裁决生成止损回放","args":[0,1,0,1,8,64,0,16],"expected":1009200}

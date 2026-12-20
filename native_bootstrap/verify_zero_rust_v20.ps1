@@ -77,10 +77,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/20] All 15/15 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety")) {
+Write-Host "=== [4/22] All 16/16 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety", "rel_query_guard")) {
     Write-Host -NoNewline "  $pkg`: "
-    $count = switch ($pkg) { 'hanzi5' {6} 'ui_workbench' {2} 'guardrails' {2} default {1} }
+    $count = switch ($pkg) { 'hanzi5' {6} 'ui_workbench' {2} 'guardrails' {2} 'code_lint' {2} default {1} }
     Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
 }
 
@@ -911,4 +911,53 @@ try {
     Remove-Item -Recurse -Force $TmpG21 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 21/21 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [22/22] Lianyi v61 Gate (rel_query_guard 28/28 + .qicart v3 + gen_stop_guard 12/12 + 2/2 DLUT1 + QI4803 Const/If Proof) ==="
+Assert-QiReplay 'libraries\qi_ext\rel_query_guard\src\lib.qi' 'libraries\qi_ext\rel_query_guard\golden_rel_query_guard.jsonl' 28 1
+Assert-QiReplay 'libraries\qi_ext\code_lint\src\gen_stop_guard.qi' 'libraries\qi_ext\code_lint\golden_gen_stop_guard.jsonl' 12 1
+foreach ($tbl22 in @(
+    @{ file = "libraries\qi_ext\rel_query_guard\src\lib.qi"; fn = "裁决关系查询意图" },
+    @{ file = "libraries\qi_ext\code_lint\src\gen_stop_guard.qi"; fn = "裁决生成止损" }
+)) {
+    $po22 = (& $QiNative pcc-bench (Join-Path $Root $tbl22.file) --fn $tbl22.fn --items 8192 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or ($po22 -notmatch "DLUT1_PCC_OK") -or ($po22 -notmatch "tamper_3of3=PASS") -or ($po22 -notmatch "parity_3way=73/73")) {
+        throw "Gate 22 DLUT1 failed on $($tbl22.file)::$($tbl22.fn): $po22"
+    }
+}
+$TmpG22 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g22-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG22 | Out-Null
+try {
+    $rqSrc = Join-Path $Root "libraries\qi_ext\rel_query_guard\src\lib.qi"
+    $kPriv22 = Join-Path $TmpG22 "rq.priv"
+    $kPub22 = Join-Path $TmpG22 "rq.pub"
+    $cRq = Join-Path $TmpG22 "rel_query_guard.qicart"
+    & $QiNative cartridge keygen --private $kPriv22 --public $kPub22 --force | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 22 keygen failed" }
+    & $QiNative cartridge pack --source $rqSrc --sign-key $kPriv22 --id rel-query-guard --version 1.0.0 --version-seq 1 --format v3 --force --out $cRq | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 22 rel_query_guard .qicart v3 pack failed" }
+    $vp22 = (& $QiNative cartridge verify --envelope $cRq --public-key $kPub22 --min-version-seq 1 --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $vp22.ok) { throw "Gate 22 rel_query_guard .qicart v3 verify failed: $vp22" }
+    $rqMan = (& $QiNative bindgen $rqSrc --lang manifest-json --policy-version "v61-rq-v1" 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not ($rqMan.structs | Where-Object { $_.name -eq "关系查询意图帧64" -and $_.bytes -eq 64 })) {
+        throw "Gate 22 rel_query_guard manifest mismatch"
+    }
+    # QI4803 constant arithmetic + if/else branch static proof
+    $invExprBad = Join-Path $TmpG22 "inv_expr_bad.qi"
+    [System.IO.File]::WriteAllText($invExprBad, "@不变量(输出范围 = 0..=3)`n公开 策略表 p(x: 整数) -> 整数 {`n    当 x == 1 => 2 + 2`n    默认 => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $ieOut = (& $QiNative check $invExprBad 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $ieOut -notmatch "QI4803") { throw "Gate 22 QI4803 const-expr failed to reject 2+2: $ieOut" }
+    $invIfBad = Join-Path $TmpG22 "inv_if_bad.qi"
+    [System.IO.File]::WriteAllText($invIfBad, "@不变量(输出范围 = 0..=3)`n公开 策略表 p(x: 整数, y: 整数) -> 整数 {`n    当 x == 1 => 如果 y > 0 { 1 } 否则 { 5 }`n    默认 => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $iiOut = (& $QiNative check $invIfBad 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $iiOut -notmatch "QI4803") { throw "Gate 22 QI4803 if/else branch failed to reject 5: $iiOut" }
+    $invIfOk = Join-Path $TmpG22 "inv_if_ok.qi"
+    [System.IO.File]::WriteAllText($invIfOk, "@不变量(输出范围 = 0..=3)`n公开 策略表 p(x: 整数, y: 整数) -> 整数 {`n    当 x == 1 => 如果 y > 0 { 1 + 1 } 否则 { 3 }`n    默认 => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $ioRep = (& $QiNative policy-report $invIfOk --json | ConvertFrom-Json)
+    if ($LASTEXITCODE -ne 0 -or $ioRep.invariant_violations_count -ne 0 -or $ioRep.tables[0].invariant_checked -lt 3) {
+        throw "Gate 22 QI4803 if/else valid proof mismatch: $($ioRep | ConvertTo-Json -Compress)"
+    }
+    Write-Host "  [LIANYI_V61_GATE_OK] rel_query_guard=28/28+qicart_v3=VERIFIED gen_stop_guard=12/12 dlut1=2/2 qi4803_const_if=PASS"
+} finally {
+    Remove-Item -Recurse -Force $TmpG22 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 22/22 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

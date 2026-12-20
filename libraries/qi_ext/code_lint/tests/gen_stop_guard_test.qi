@@ -1,0 +1,27 @@
+import qi_ext.code_lint.gen_stop_guard as gs
+
+fun main() {
+    // 1. Still inside Jin func -> continue (1, 9200)
+    let s1 = gs.检测流式续写止损("func add(a: Int, b: Int) -> Int\n    return a + b\n", 64)
+    assert(s1.动作 == 1 && s1.原因码 == 9200 && s1.放行继续位 == 1)
+
+    // 2. First top-level Jin `func..end` closed -> clean EOS stop (2, 9230)
+    let s2 = gs.检测流式续写止损("func add(a: Int, b: Int) -> Int\n    if a > 0 then\n        return a\n    end\n    return b\nend\n", 64)
+    assert(s2.动作 == 2 && s2.原因码 == 9230 && s2.放行继续位 == 0)
+
+    // 3. Duplicate top-level declaration -> dup guard stop (3, 9220)
+    let s3 = gs.检测流式续写止损("func add(a: Int) -> Int\n    return a\nend\nfunc add(a: Int) -> Int\n    return a + 1\n", 64)
+    assert(s3.动作 == 3 && s3.原因码 == 9220 && s3.放行继续位 == 0)
+
+    // 4. First top-level Qi `fun..{..}` closed -> clean EOS stop (2, 9230)
+    let s4 = gs.检测流式续写止损("pub fun f(x: Int) -> Int {\n    if x > 0 {\n        return x\n    }\n    return 0\n}\n", 64)
+    assert(s4.动作 == 2 && s4.原因码 == 9230 && s4.放行继续位 == 0)
+
+    // 5. Explicit EOS marker -> clean stop (2, 9210)
+    let s5 = gs.检测流式续写止损("func x() -> Int\n    return 1<|im_end|>", 64)
+    assert(s5.动作 == 2 && s5.原因码 == 9210 && s5.放行继续位 == 0)
+
+    // 6. Placeholder marker -> hard abort (0, 9224)
+    let s6 = gs.检测流式续写止损("func x() -> Int\n    // TODO_PLACEHOLDER\n", 64)
+    assert(s6.动作 == 0 && s6.原因码 == 9224 && s6.放行继续位 == 0)
+}

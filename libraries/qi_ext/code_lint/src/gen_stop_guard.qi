@@ -1,0 +1,225 @@
+模块 qi_ext.code_lint.gen_stop_guard
+
+// =============================================================================
+// gen_stop_guard.qi — 代码生成实时流式止损护栏（涟漪 v61 P2）
+//
+// 针对贪心代码续写常见翻车模式（如 517M 续写越过首个顶层 end/}` 后重复声明同名函数）：
+//   1) 追踪块嵌套深度与首个顶层函数闭合（STOP_EOS_CLEAN）
+//   2) 实时拦截重复顶层声明（STOP_EOS_DUP_GUARD）与异常占位/多空行失控
+//   3) 静态穷尽策略表 `裁决生成止损` 可直接升维 AVX-512F DLUT1 + .jinpcc！
+// =============================================================================
+
+@布局(c, 大小 = 64)
+公开 结构体 生成止损步帧64 {
+    块嵌套深度: 整数       // 0=回到顶层
+    顶层闭合次数: 整数     // >=1 表示首个顶层函数已闭合
+    重复声明次数: 整数     // 同名顶层函数/声明重复出现次数
+    连续重复行: 整数       // 尾部连续完全相同非空行数
+    已生成行数: 整数       // 当前流式累计行数
+    最大行上限: 整数       // 允许的最大续写行数
+    已遇结束符: 整数       // 1=已遇到 EOS / <|im_end|> / <|endoftext|>
+    风险标志: 整数         // bit0=重复声明 bit1=二次顶层闭合 bit2=失控/占位符 bit3=已取消 bit4=未闭合字符串
+}
+
+@布局(c, 大小 = 32)
+公开 结构体 生成止损裁决32 {
+    动作: 整数             // 0=硬熔断 1=继续生成 2=干净EOS止损 3=防重复声明止损 4=超行数预算止损
+    原因码: 整数           // 9200..9299
+    放行继续位: 整数       // 1=允许继续采样 0=立即截断停止
+    风险等级: 整数         // 0..4
+}
+
+公开 策略表 裁决生成止损(帧: 生成止损步帧64) -> 生成止损裁决32 {
+    // 0. 取消与无效预算硬熔断
+    当 (帧.风险标志 & 8) != 0 => 生成止损裁决32(动作: 0, 原因码: 9201, 放行继续位: 0, 风险等级: 4)
+    当 帧.最大行上限 <= 0 => 生成止损裁决32(动作: 0, 原因码: 9202, 放行继续位: 0, 风险等级: 3)
+
+    // 1. 显式 EOS 标记已到达 -> 立即干净停止
+    当 帧.已遇结束符 != 0 => 生成止损裁决32(动作: 2, 原因码: 9210, 放行继续位: 0, 风险等级: 0)
+
+    // 2. 重复顶层声明 / 二次顶层闭合 / 失控循环 -> 防幻觉续写止损
+    当 (帧.风险标志 & 1) != 0 => 生成止损裁决32(动作: 3, 原因码: 9220, 放行继续位: 0, 风险等级: 3)
+    当 帧.重复声明次数 >= 1 => 生成止损裁决32(动作: 3, 原因码: 9221, 放行继续位: 0, 风险等级: 3)
+    当 (帧.风险标志 & 2) != 0 => 生成止损裁决32(动作: 3, 原因码: 9222, 放行继续位: 0, 风险等级: 3)
+    当 帧.连续重复行 >= 3 => 生成止损裁决32(动作: 3, 原因码: 9223, 放行继续位: 0, 风险等级: 3)
+    当 (帧.风险标志 & 4) != 0 => 生成止损裁决32(动作: 0, 原因码: 9224, 放行继续位: 0, 风险等级: 4)
+
+    // 3. 首个顶层函数已完整闭合且回到顶层且无未闭合字符串 -> 干净停止（杜绝 0/6 贪心续写翻车）
+    当 帧.顶层闭合次数 >= 1, 帧.块嵌套深度 == 0, (帧.风险标志 & 16) == 0 => 生成止损裁决32(动作: 2, 原因码: 9230, 放行继续位: 0, 风险等级: 0)
+
+    // 4. 行数预算耗尽 -> 预算止损
+    当 帧.已生成行数 >= 帧.最大行上限 => 生成止损裁决32(动作: 4, 原因码: 9240, 放行继续位: 0, 风险等级: 2)
+
+    // 5. 仍在首个函数体内正常生成
+    默认 => 生成止损裁决32(动作: 1, 原因码: 9200, 放行继续位: 1, 风险等级: 0)
+}
+
+priv fun gs_is_ws(ch: Int) -> Bool {
+    return ch == 32 || ch == 9 || ch == 13
+}
+
+priv fun gs_is_ident(ch: Int) -> Bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch >= 128
+}
+
+priv fun gs_starts_at(s: String, pfx: String) -> Bool {
+    let sn = string_length(s)
+    let pn = string_length(pfx)
+    if sn < pn { return false }
+    return string_slice_chars(s, 0, pn) == pfx
+}
+
+priv fun gs_trim_left(s: String) -> String {
+    let n = string_length(s)
+    let i = 0
+    while i < n && gs_is_ws(string_char_at(s, i)) {
+        i = i + 1
+    }
+    return string_slice_chars(s, i, n)
+}
+
+priv fun gs_extract_decl_name(line: String) -> String {
+    let t = gs_trim_left(line)
+    let rest = ""
+    if gs_starts_at(t, "pub fun ") { rest = string_slice_chars(t, 8, string_length(t)) }
+    else if gs_starts_at(t, "export func ") { rest = string_slice_chars(t, 12, string_length(t)) }
+    else if gs_starts_at(t, "func ") { rest = string_slice_chars(t, 5, string_length(t)) }
+    else if gs_starts_at(t, "fun ") { rest = string_slice_chars(t, 4, string_length(t)) }
+    else if gs_starts_at(t, "def ") { rest = string_slice_chars(t, 4, string_length(t)) }
+    else if gs_starts_at(t, "公开 函数 ") { rest = string_slice_chars(t, 6, string_length(t)) }
+    else if gs_starts_at(t, "函数 ") { rest = string_slice_chars(t, 3, string_length(t)) }
+    else { return "" }
+    let n = string_length(rest)
+    let e = 0
+    while e < n && gs_is_ident(string_char_at(rest, e)) {
+        e = e + 1
+    }
+    if e <= 0 { return "" }
+    return string_slice_chars(rest, 0, e)
+}
+
+priv fun gs_is_block_opener(trimmed: String) -> Bool {
+    return gs_starts_at(trimmed, "if ") || gs_starts_at(trimmed, "while ") ||
+        gs_starts_at(trimmed, "for ") || gs_starts_at(trimmed, "match ") ||
+        gs_starts_at(trimmed, "unsafe do") || gs_starts_at(trimmed, "如果 ") ||
+        gs_starts_at(trimmed, "循环 ")
+}
+
+// 实时流式扫描已生成代码片段，返回止损裁决（兼容 Jin `func..end` 与 Qi `fun..{..}`）
+公开 函数 检测流式续写止损(已生成代码: 文本, 最大行数: 整数) -> 生成止损裁决32 {
+    变量 标志: 整数 = 0
+    变量 已遇结束: 整数 = 0
+    如果 string_contains(已生成代码, "<|endoftext|>") 或 string_contains(已生成代码, "<|im_end|>") {
+        已遇结束 = 1
+    }
+    如果 string_contains(已生成代码, "TODO_PLACEHOLDER") 或 string_contains(已生成代码, "FIXME_STUB") {
+        标志 = 标志 | 4
+    }
+    变量 深度: 整数 = 0
+    变量 闭合数: 整数 = 0
+    变量 重复数: 整数 = 0
+    变量 连重行: 整数 = 1
+    变量 上一行: 文本 = ""
+    变量 总行数: 整数 = 0
+    变量 已见声明: List<String> = List<String>()
+    变量 在函数内: 布尔 = false
+    变量 使用大括号: 布尔 = false
+
+    let n = string_length(已生成代码)
+    let i = 0
+    while i < n {
+        let ls = i
+        while i < n && string_char_at(已生成代码, i) != 10 {
+            i = i + 1
+        }
+        let line = string_slice_chars(已生成代码, ls, i)
+        if i < n { i = i + 1 }
+        总行数 = 总行数 + 1
+        let t = gs_trim_left(line)
+        let tl = string_length(t)
+        if tl > 0 {
+            if t == 上一行 {
+                连重行 = 连重行 + 1
+            } else {
+                上一行 = t
+                连重行 = 1
+            }
+            let dname = gs_extract_decl_name(t)
+            if string_length(dname) > 0 {
+                let di = 0
+                let dup = false
+                while di < list_length(已见声明) {
+                    if 已见声明[di] == dname { dup = true }
+                    di = di + 1
+                }
+                if dup {
+                    重复数 = 重复数 + 1
+                    标志 = 标志 | 1
+                } else {
+                    已见声明 = list_append(已见声明, dname)
+                }
+                如果 !使用大括号 && string_contains(t, "{") {
+                    使用大括号 = true
+                }
+                如果 !在函数内 {
+                    在函数内 = true
+                    如果 使用大括号 {
+                        深度 = 1
+                    } else {
+                        深度 = 深度 + 1
+                    }
+                } else {
+                    深度 = 深度 + 1
+                }
+            } else if 使用大括号 {
+                let k = 0
+                while k < tl {
+                    let ch = string_char_at(t, k)
+                    if ch == 123 { 深度 = 深度 + 1 }
+                    else if ch == 125 && 深度 > 0 {
+                        深度 = 深度 - 1
+                        if 深度 == 0 && 在函数内 {
+                            闭合数 = 闭合数 + 1
+                            在函数内 = false
+                            if 闭合数 >= 2 { 标志 = 标志 | 2 }
+                        }
+                    }
+                    k = k + 1
+                }
+            } else if 在函数内 {
+                if gs_is_block_opener(t) {
+                    深度 = 深度 + 1
+                } else if t == "end" || gs_starts_at(t, "end ") {
+                    if 深度 > 0 {
+                        深度 = 深度 - 1
+                        if 深度 == 0 {
+                            闭合数 = 闭合数 + 1
+                            在函数内 = false
+                            if 闭合数 >= 2 { 标志 = 标志 | 2 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    返回 裁决生成止损(生成止损步帧64(
+        块嵌套深度: 深度,
+        顶层闭合次数: 闭合数,
+        重复声明次数: 重复数,
+        连续重复行: 连重行,
+        已生成行数: 总行数,
+        最大行上限: 最大行数,
+        已遇结束符: 已遇结束,
+        风险标志: 标志
+    ))
+}
+
+公开 函数 裁决生成止损回放(
+    深度: 整数, 闭合: 整数, 重复: 整数, 连重: 整数, 行数: 整数, 上限: 整数, 结束符: 整数, 标志: 整数
+) -> 整数 {
+    令 裁: 生成止损裁决32 = 裁决生成止损(生成止损步帧64(
+        块嵌套深度: 深度, 顶层闭合次数: 闭合, 重复声明次数: 重复, 连续重复行: 连重,
+        已生成行数: 行数, 最大行上限: 上限, 已遇结束符: 结束符, 风险标志: 标志
+    ))
+    返回 裁.动作 * 1000000 + 裁.原因码
+}
