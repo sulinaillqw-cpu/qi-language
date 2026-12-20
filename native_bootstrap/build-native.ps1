@@ -43,7 +43,7 @@ try {
         Build-JinFile "$jr/qi_lybc_aot_to_jin.lyi" "$dest/qi_lybc_aot_to_jin.exe"
         Build-JinFile "$jr/qi_native_cli_v2.lyi" "$stage/qi-native.exe"
         Build-JinFile "$jr/qic_v2_native_aot.lyi" "$stage/qic_v2_aot.dll"
-        Invoke-NativeTool "$stage/qi-native.exe" @('build','--no-cache',$merged,'-o',"$stage/c1.lybc")
+        Invoke-NativeTool "$stage/qi-native.exe" @('build','--no-cache','--no-qlib',$merged,'-o',"$stage/c1.lybc")
         $runner = "$dest/qi_bootstrap_runner.exe"
         Invoke-NativeTool $runner @('compile',"$stage/c1.lybc",$merged,"$stage/c2.lybc")
         Invoke-NativeTool $runner @('compile',"$stage/c2.lybc",$merged,"$dest/qic_v2.lybc")
@@ -74,6 +74,12 @@ try {
     }
     [IO.Directory]::CreateDirectory($Out) | Out-Null
     Get-ChildItem $dest -File | Copy-Item -Destination $Out -Force
+    if (!$CompilerOnly) {
+        Push-Location $root
+        try {
+            Invoke-NativeTool "$Out/qi-native.exe" @('build-qlib','-o',"$Out/qi_std.qlib")
+        } finally { Pop-Location }
+    }
 } finally {
     Pop-Location
     if ((Split-Path -Leaf $stage) -match '^native-build-[a-f0-9-]{36}$') {Remove-Item -LiteralPath $stage -Recurse -Force}

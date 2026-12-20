@@ -35,6 +35,7 @@ import qb from "./qi_qicart_builder.lyi"
 import ext from "./qi_cli_ext_v28.lyi"
 import hsem from "./qi_hanzi5_semantic.lyi"
 import jqc1 from "./qi_jqc1_codec.lyi"
+import qlib from "./qi_qlib_linker.lyi"
 
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
@@ -822,6 +823,599 @@ func build_bundled_source(entry_path: Bytes, opt_prefix: Bytes, out_len_box: Buf
     return out_buf
 end
 
+# ---- QLIB1 ("QLB1") Precompiled `qi_std.qlib` Support (Fail-Closed + Seamless Source Fallback) ----
+
+func find_qlib_path() -> Bytes
+    var eb: Buffer = buffer_new(2048)
+    var elen: Int = fs.fs_exe_path(eb)
+    if elen > 0 then
+        var edir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+        var sib: Bytes = concat2(edir, "/qi_std.qlib")
+        if fs.fs_exists(sib) then
+            return sib
+        end
+    end
+    if fs.fs_exists("native_bootstrap/out/qi_std.qlib") then
+        return "native_bootstrap/out/qi_std.qlib"
+    end
+    if fs.fs_exists("qi_std.qlib") then
+        return "qi_std.qlib"
+    end
+    return ""
+end
+
+func qlib_env_disabled() -> Bool
+    var ev: Buffer = buffer_new(64)
+    var elen: Int = fs.fs_getenv("QI_NO_QLIB", ev)
+    return elen > 0 and to_int(buffer_get(ev, 0)) == 49
+end
+
+func qlib_debug_enabled() -> Bool
+    var ev: Buffer = buffer_new(64)
+    var elen: Int = fs.fs_getenv("QI_QLIB_DEBUG", ev)
+    return elen > 0 and to_int(buffer_get(ev, 0)) == 49
+end
+
+func compute_qic_sha32() -> Bytes
+    var qp: Bytes = find_qic_v2_path()
+    if byte_count(qp) == 0 then
+        return ""
+    end
+    var lb: Buffer = buffer_new(8)
+    var raw: Buffer = read_file_buf(qp, lb)
+    var n: Int = load_int(lb, 0)
+    if n <= 0 then
+        return ""
+    end
+    return sha.sha256_digest_buf_bytes(raw, 0, n)
+end
+
+func load_verified_qlib(no_qlib: Bool, out_len_box: Buffer) -> Buffer
+    store_int(out_len_box, 0, -1)
+    if no_qlib or qlib_env_disabled() then
+        return buffer_new(1)
+    end
+    var qlp: Bytes = find_qlib_path()
+    if byte_count(qlp) == 0 then
+        return buffer_new(1)
+    end
+    var qic_sha32: Bytes = compute_qic_sha32()
+    if byte_count(qic_sha32) != 32 then
+        return buffer_new(1)
+    end
+    var lb: Buffer = buffer_new(8)
+    var qbuf: Buffer = read_file_buf(qlp, lb)
+    var qlen: Int = load_int(lb, 0)
+    if qlen < 64 then
+        return buffer_new(1)
+    end
+    var vrc: Int = qlib.qlib_verify_buf(qbuf, qlen, qic_sha32)
+    if vrc != 0 then
+        if qlib_debug_enabled() then
+            err_ln(concat2("QLIB_REJECT rc=", int_bytes(vrc)))
+        end
+        store_int(out_len_box, 0, vrc)
+        return buffer_new(1)
+    end
+    store_int(out_len_box, 0, qlen)
+    return qbuf
+end
+
+func qlib_std_stem_from_path(fpath: Bytes, repo_root: Bytes) -> Bytes
+    var pfx: Bytes = concat2(repo_root, "/libraries/qi_std/src/")
+    if not starts_with(fpath, pfx) or not ends_with(fpath, ".qi") then
+        return ""
+    end
+    var s: Int = byte_count(pfx)
+    var e: Int = byte_count(fpath) - 3
+    if e <= s then
+        return ""
+    end
+    var stem: Bytes = slice_bytes(fpath, s, e)
+    var i: Int = 0
+    var n: Int = byte_count(stem)
+    while i < n do
+        var c: Int = to_int(byte_at(stem, i))
+        if c == 47 or c == 92 then
+            return ""
+        end
+        i = i + 1
+    end
+    return stem
+end
+
+func qlib_emit_stem_rec(
+    qbuf: Buffer, stem: Bytes,
+    seen_stems: Buffer, seen_stems_len: Buffer,
+    used_csv_buf: Buffer, used_csv_len: Buffer,
+    out_buf: Buffer, out_pos_box: Buffer, dep_cnt_box: Buffer, depth: Int
+) -> Bool
+    if depth > 16 then
+        return false
+    end
+    if seen_contains(seen_stems, load_int(seen_stems_len, 0), stem) then
+        return true
+    end
+    var midx: Int = qlib.qlib_find_mod(qbuf, stem)
+    if midx < 0 then
+        return false
+    end
+    seen_add(seen_stems, seen_stems_len, stem)
+    var deps: Bytes = qlib.qlib_mod_deps(qbuf, midx)
+    var dn: Int = byte_count(deps)
+    var di: Int = 0
+    while di < dn do
+        var ds: Int = di
+        while di < dn and to_int(byte_at(deps, di)) != 44 do
+            di = di + 1
+        end
+        if di > ds then
+            var dstem: Bytes = slice_bytes(deps, ds, di)
+            if not qlib_emit_stem_rec(qbuf, dstem, seen_stems, seen_stems_len, used_csv_buf, used_csv_len, out_buf, out_pos_box, dep_cnt_box, depth + 1) then
+                return false
+            end
+        end
+        di = di + 1
+    end
+    var iface: Bytes = qlib.qlib_mod_iface(qbuf, midx)
+    var op: Int = load_int(out_pos_box, 0)
+    if op + byte_count(iface) + byte_count(stem) + 64 >= buffer_len(out_buf) then
+        return false
+    end
+    op = buf_append_bytes(out_buf, op, "//@@MODULE:qi_std.")
+    op = buf_append_bytes(out_buf, op, stem)
+    op = buf_append_bytes(out_buf, op, "\n")
+    op = buf_append_bytes(out_buf, op, iface)
+    op = buf_append_bytes(out_buf, op, "\n")
+    store_int(out_pos_box, 0, op)
+    store_int(dep_cnt_box, 0, load_int(dep_cnt_box, 0) + 1)
+    var up: Int = load_int(used_csv_len, 0)
+    if up + byte_count(stem) + 2 >= buffer_len(used_csv_buf) then
+        return false
+    end
+    if up > 0 then
+        buffer_set(used_csv_buf, up, to_byte(44))
+        up = up + 1
+    end
+    up = buf_append_bytes(used_csv_buf, up, stem)
+    store_int(used_csv_len, 0, up)
+    return true
+end
+
+func collect_imports_qlib_rec(
+    src: Bytes, entry_dir: Bytes, repo_root: Bytes, qbuf: Buffer,
+    seen_buf: Buffer, seen_len_box: Buffer,
+    seen_stems: Buffer, seen_stems_len: Buffer,
+    used_csv_buf: Buffer, used_csv_len: Buffer,
+    out_buf: Buffer, out_pos_box: Buffer, dep_cnt_box: Buffer, depth: Int
+) -> Bool
+    if depth > 16 then
+        return false
+    end
+    var n: Int = byte_count(src)
+    var i: Int = 0
+    while i < n do
+        while i < n and (to_int(byte_at(src, i)) == 32 or to_int(byte_at(src, i)) == 9) do
+            i = i + 1
+        end
+        var imp_skip: Int = 0
+        if i + 7 < n and to_int(byte_at(src, i)) == 105 and to_int(byte_at(src, i + 1)) == 109 and to_int(byte_at(src, i + 2)) == 112 and to_int(byte_at(src, i + 3)) == 111 and to_int(byte_at(src, i + 4)) == 114 and to_int(byte_at(src, i + 5)) == 116 and (to_int(byte_at(src, i + 6)) == 32 or to_int(byte_at(src, i + 6)) == 9) then
+            imp_skip = 7
+        else
+            if i + 7 < n and to_int(byte_at(src, i)) == 229 and to_int(byte_at(src, i + 1)) == 175 and to_int(byte_at(src, i + 2)) == 188 and to_int(byte_at(src, i + 3)) == 229 and to_int(byte_at(src, i + 4)) == 133 and to_int(byte_at(src, i + 5)) == 165 and (to_int(byte_at(src, i + 6)) == 32 or to_int(byte_at(src, i + 6)) == 9) then
+                imp_skip = 7
+            end
+        end
+        if imp_skip > 0 then
+            var p: Int = i + imp_skip
+            while p < n and (to_int(byte_at(src, p)) == 32 or to_int(byte_at(src, p)) == 9) do
+                p = p + 1
+            end
+            var ms: Int = p
+            while p < n do
+                var c: Int = to_int(byte_at(src, p))
+                if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 46 or c >= 128 then
+                    p = p + 1
+                else
+                    break
+                end
+            end
+            if p > ms then
+                var mpath: Bytes = slice_bytes(src, ms, p)
+                if not seen_contains(seen_buf, load_int(seen_len_box, 0), mpath) then
+                    var fpath: Bytes = resolve_module_file(mpath, entry_dir, repo_root)
+                    if byte_count(fpath) > 0 then
+                        var stem: Bytes = qlib_std_stem_from_path(fpath, repo_root)
+                        if byte_count(stem) > 0 then
+                            seen_add(seen_buf, seen_len_box, mpath)
+                            if not qlib_emit_stem_rec(qbuf, stem, seen_stems, seen_stems_len, used_csv_buf, used_csv_len, out_buf, out_pos_box, dep_cnt_box, depth + 1) then
+                                return false
+                            end
+                        else
+                            seen_add(seen_buf, seen_len_box, mpath)
+                            var msrc: Bytes = read_source_bytes(fpath)
+                            if not collect_imports_qlib_rec(msrc, entry_dir, repo_root, qbuf, seen_buf, seen_len_box, seen_stems, seen_stems_len, used_csv_buf, used_csv_len, out_buf, out_pos_box, dep_cnt_box, depth + 1) then
+                                return false
+                            end
+                            var op: Int = load_int(out_pos_box, 0)
+                            if op + byte_count(msrc) + byte_count(mpath) + 64 >= buffer_len(out_buf) then
+                                return false
+                            end
+                            op = buf_append_bytes(out_buf, op, "//@@MODULE:")
+                            op = buf_append_bytes(out_buf, op, mpath)
+                            op = buf_append_bytes(out_buf, op, "\n")
+                            op = buf_append_bytes(out_buf, op, msrc)
+                            op = buf_append_bytes(out_buf, op, "\n")
+                            store_int(out_pos_box, 0, op)
+                            store_int(dep_cnt_box, 0, load_int(dep_cnt_box, 0) + 1)
+                        end
+                    end
+                end
+            end
+        end
+        while i < n and to_int(byte_at(src, i)) != 10 do
+            i = i + 1
+        end
+        if i < n then
+            i = i + 1
+        end
+    end
+    return true
+end
+
+func read_entry_merged_src(entry_path: Bytes) -> Bytes
+    var src: Bytes = read_source_bytes(entry_path)
+    var slen: Int = byte_count(src)
+    if slen <= 0 then
+        return ""
+    end
+    var entry_dir_chk: Bytes = parent_dir(entry_path)
+    if (ends_with(entry_path, "\\main.qi") or ends_with(entry_path, "/main.qi")) and (ends_with(entry_dir_chk, "\\src") or ends_with(entry_dir_chk, "/src")) then
+        var sb_w: Buffer = buffer_new(65536)
+        var sm_w: Buffer = buffer_new(64 * 32)
+        var n_sib: Int = fs.fs_walk_dir(entry_dir_chk, sb_w, sm_w, 64)
+        if n_sib > 1 then
+            var m_buf: Buffer = buffer_new(slen + 262144)
+            var m_pos: Int = 0
+            var si: Int = 0
+            var merged_any: Bool = false
+            while si < n_sib do
+                if load_int(sm_w, si * 32 + 16) == 0 then
+                    var sp_p: Bytes = buffer_bytes(sb_w, load_int(sm_w, si * 32 + 0), load_int(sm_w, si * 32 + 8))
+                    if ends_with(sp_p, ".qi") and (not ends_with(sp_p, "\\main.qi")) and (not ends_with(sp_p, "/main.qi")) then
+                        var sib_src: Bytes = read_source_bytes(sp_p)
+                        if byte_count(sib_src) > 0 then
+                            m_pos = buf_append_bytes(m_buf, m_pos, sib_src)
+                            m_pos = buf_append_bytes(m_buf, m_pos, "\n")
+                            merged_any = true
+                        end
+                    end
+                end
+                si = si + 1
+            end
+            if merged_any then
+                m_pos = buf_append_bytes(m_buf, m_pos, src)
+                src = buffer_bytes(m_buf, 0, m_pos)
+            end
+        end
+    end
+    return src
+end
+
+# Attempts to bundle `entry_path` using verified `qbuf` (`QLB1`).
+# Returns `used_cnt > 0` in `out_status_box[0]` on success (with CSV written to `used_csv_buf`/`used_csv_len`),
+# `0` if no `qi_std` modules were referenced, or `-1` if caller must fall back to full source bundling.
+func build_bundled_source_qlib_with_src(
+    src: Bytes, entry_path: Bytes, opt_prefix: Bytes, qbuf: Buffer,
+    used_csv_buf: Buffer, used_csv_len: Buffer, out_status_box: Buffer, out_len_box: Buffer
+) -> Buffer
+    store_int(out_status_box, 0, -1)
+    store_int(used_csv_len, 0, 0)
+    var slen: Int = byte_count(src)
+    if slen <= 0 or not src_has_import_stmt(src) then
+        store_int(out_status_box, 0, 0)
+        return buffer_new(1)
+    end
+    var entry_dir: Bytes = parent_dir(entry_path)
+    var repo_root: Bytes = find_repo_root()
+    var b_cap: Int = 524288
+    if slen > 131072 then
+        b_cap = 4194304
+    end
+    var out_buf: Buffer = buffer_new(b_cap)
+    var out_pos_box: Buffer = buffer_new(8)
+    store_int(out_pos_box, 0, 0)
+    if byte_count(opt_prefix) > 0 then
+        var p0: Int = buf_append_bytes(out_buf, 0, opt_prefix)
+        store_int(out_pos_box, 0, p0)
+    end
+    var seen_buf: Buffer = buffer_new(8192)
+    var seen_len_box: Buffer = buffer_new(8)
+    store_int(seen_len_box, 0, 0)
+    var seen_stems: Buffer = buffer_new(4096)
+    var seen_stems_len: Buffer = buffer_new(8)
+    store_int(seen_stems_len, 0, 0)
+    var dep_cnt_box: Buffer = buffer_new(8)
+    store_int(dep_cnt_box, 0, 0)
+    if not collect_imports_qlib_rec(src, entry_dir, repo_root, qbuf, seen_buf, seen_len_box, seen_stems, seen_stems_len, used_csv_buf, used_csv_len, out_buf, out_pos_box, dep_cnt_box, 0) then
+        return buffer_new(1)
+    end
+    var used_n: Int = load_int(used_csv_len, 0)
+    if used_n <= 0 then
+        store_int(out_status_box, 0, 0)
+        return buffer_new(1)
+    end
+    var op: Int = load_int(out_pos_box, 0)
+    if op + slen + 64 >= buffer_len(out_buf) then
+        return buffer_new(1)
+    end
+    op = buf_append_bytes(out_buf, op, "//@@MODULE:__entry__\n")
+    op = buf_append_bytes(out_buf, op, src)
+    op = buf_append_bytes(out_buf, op, "\n")
+    store_int(out_len_box, 0, op)
+    store_int(out_status_box, 0, used_n)
+    return out_buf
+end
+
+# Unified compile helper for `build` / `run` / `replay` / single-file `test`:
+# Skips reading `qi_std.qlib` and hashing `qic_v2.lybc` entirely when entry has no `import`!
+# Returns `.lybc` bytes in Buffer (`out_len_box[0]` = byte len, <=0 on error).
+func compile_entry_to_lybc_smart(
+    entry_path: Bytes, opt_prefix: Bytes, no_cache: Bool, no_qlib: Bool, out_len_box: Buffer
+) -> Buffer
+    var src: Bytes = read_entry_merged_src(entry_path)
+    if byte_count(src) <= 0 then
+        store_int(out_len_box, 0, -100)
+        return buffer_new(1)
+    end
+    if str_eq(opt_prefix, "//@@OPT:ver=17,dce=1\n") and src_has_import_stmt(src) and (not no_qlib) and (not qlib_env_disabled()) then
+        var ql_lb: Buffer = buffer_new(8)
+        var qbuf: Buffer = load_verified_qlib(false, ql_lb)
+        if load_int(ql_lb, 0) >= 64 then
+            var used_csv_buf: Buffer = buffer_new(2048)
+            var used_csv_len: Buffer = buffer_new(8)
+            var st_box: Buffer = buffer_new(8)
+            var qslb: Buffer = buffer_new(8)
+            var qsbuf: Buffer = build_bundled_source_qlib_with_src(src, entry_path, opt_prefix, qbuf, used_csv_buf, used_csv_len, st_box, qslb)
+            if load_int(st_box, 0) > 0 then
+                var qslen: Int = load_int(qslb, 0)
+                var use_c: Bool = qi_cache_enabled(no_cache)
+                var cpath: Bytes = ""
+                if use_c then
+                    var cdir: Bytes = qi_cache_dir()
+                    var ckey: Bytes = qi_cache_key_for_buf("qlib", qsbuf, qslen)
+                    cpath = concat3(cdir, "/", concat2(ckey, ".lybc"))
+                    if fs.fs_exists(cpath) then
+                        var clb: Buffer = buffer_new(8)
+                        var cbuf: Buffer = read_file_buf(cpath, clb)
+                        var clen: Int = load_int(clb, 0)
+                        if clen > 32 then
+                            var chk_p: Buffer = kv.lybc_load_bytes(cbuf, clen)
+                            if kv.lybc_ok(chk_p) then
+                                store_int(out_len_box, 0, clen)
+                                return cbuf
+                            end
+                        end
+                    end
+                end
+                var qic_q: Buffer = load_qic_v2_prog()
+                var stub_lb: Buffer = buffer_new(8)
+                var stub_bin: Buffer = compile_buf_to_lybc(qic_q, qsbuf, qslen, stub_lb)
+                var stub_len: Int = load_int(stub_lb, 0)
+                if stub_len > 0 then
+                    var used_csv: Bytes = buffer_bytes(used_csv_buf, 0, load_int(used_csv_len, 0))
+                    var link_lb: Buffer = buffer_new(8)
+                    var linked_bin: Buffer = qlib.qlib_link_user_lybc(qbuf, used_csv, stub_bin, stub_len, link_lb)
+                    var linked_len: Int = load_int(link_lb, 0)
+                    if linked_len > 32 then
+                        var chk_l: Buffer = kv.lybc_load_bytes(linked_bin, linked_len)
+                        if kv.lybc_ok(chk_l) then
+                            if use_c and byte_count(cpath) > 0 then
+                                var tmp_p: Bytes = concat2(cpath, ".tmp")
+                                if fm.write_file_overwrite(tmp_p, buffer_bytes(linked_bin, 0, linked_len)) == 0 then
+                                    var _rn: Int = fs.fs_atomic_rename(tmp_p, cpath)
+                                end
+                            end
+                            store_int(out_len_box, 0, linked_len)
+                            return linked_bin
+                        end
+                    end
+                    if qlib_debug_enabled() then
+                        err_ln(concat2("QLIB_LINK_FALLBACK rc=", int_bytes(linked_len)))
+                    end
+                end
+            end
+        end
+    end
+    var slb_f: Buffer = buffer_new(8)
+    var sbuf_f: Buffer = build_bundled_source(entry_path, opt_prefix, slb_f)
+    if load_int(slb_f, 0) <= 0 then
+        store_int(out_len_box, 0, -100)
+        return buffer_new(1)
+    end
+    return compile_buf_to_lybc_cached(sbuf_f, load_int(slb_f, 0), no_cache, out_len_box)
+end
+
+func qlib_std_stem_at(idx: Int) -> Bytes
+    if idx == 0 then return "codec" end
+    if idx == 1 then return "text" end
+    if idx == 2 then return "datetime" end
+    if idx == 3 then return "decimal" end
+    if idx == 4 then return "jin_abi" end
+    if idx == 5 then return "pattern" end
+    if idx == 6 then return "async_rt" end
+    if idx == 7 then return "bytes" end
+    if idx == 8 then return "hash" end
+    if idx == 9 then return "json" end
+    if idx == 10 then return "net" end
+    if idx == 11 then return "math" end
+    if idx == 12 then return "jwt" end
+    if idx == 13 then return "wave_tool" end
+    return ""
+end
+
+func qlib_std_deps_at(idx: Int) -> Bytes
+    if idx == 7 then return "codec" end
+    if idx == 8 then return "codec" end
+    if idx == 9 then return "text" end
+    if idx == 10 then return "text" end
+    if idx == 11 then return "jin_abi" end
+    if idx == 12 then return "codec,hash,text,json" end
+    if idx == 13 then return "codec,bytes,hash,text,json" end
+    return ""
+end
+
+func cmd_build_qlib(out_path: Bytes) -> Int
+    var repo_root: Bytes = find_repo_root()
+    var qic_sha32: Bytes = compute_qic_sha32()
+    if byte_count(qic_sha32) != 32 then
+        err_ln("ERR: qic_v2.lybc not found for QLIB1 binding")
+        return 2
+    end
+    var qic: Buffer = load_qic_v2_prog()
+    if not qic_prog_ok(qic) then
+        err_ln("ERR: cannot load qic_v2 compiler")
+        return 2
+    end
+    var mod_cnt: Int = 14
+    var dir_rel: Buffer = buffer_new(mod_cnt * 32)
+    var payload: Buffer = buffer_new(8388608)
+    var ppos: Int = 0
+    var stub_names: Buffer = buffer_new(65536)
+    var stub_len_box: Buffer = buffer_new(8)
+    var i: Int = 0
+    while i < mod_cnt do
+        var stem: Bytes = qlib_std_stem_at(i)
+        var deps: Bytes = qlib_std_deps_at(i)
+        var mpath: Bytes = concat3(repo_root, "/libraries/qi_std/src/", concat2(stem, ".qi"))
+        var msrc: Bytes = read_source_bytes(mpath)
+        if byte_count(msrc) <= 0 then
+            err_ln(concat2("ERR: cannot read qi_std module: ", mpath))
+            return 2
+        end
+        store_int(stub_len_box, 0, 0)
+        var iface: Bytes = qlib.qlib_extract_iface(msrc, stub_names, stub_len_box)
+        if byte_count(iface) <= 0 then
+            err_ln(concat2("ERR: iface extract failed for ", stem))
+            return 3
+        end
+        # Wrap deps + target module as `//@@MODULE:<stem>` so every symbol gets `<stem>__` prefix!
+        var wrap_buf: Buffer = buffer_new(524288)
+        var wp: Int = buf_append_bytes(wrap_buf, 0, "//@@OPT:ver=17,dce=0\n")
+        var dn: Int = byte_count(deps)
+        var di: Int = 0
+        while di < dn do
+            var ds: Int = di
+            while di < dn and to_int(byte_at(deps, di)) != 44 do
+                di = di + 1
+            end
+            if di > ds then
+                var dstem: Bytes = slice_bytes(deps, ds, di)
+                var dpath: Bytes = concat3(repo_root, "/libraries/qi_std/src/", concat2(dstem, ".qi"))
+                var dsrc: Bytes = read_source_bytes(dpath)
+                if byte_count(dsrc) <= 0 then
+                    err_ln(concat2("ERR: cannot read dep module: ", dpath))
+                    return 2
+                end
+                wp = buf_append_bytes(wrap_buf, wp, "//@@MODULE:")
+                wp = buf_append_bytes(wrap_buf, wp, dstem)
+                wp = buf_append_bytes(wrap_buf, wp, "\n")
+                wp = buf_append_bytes(wrap_buf, wp, dsrc)
+                wp = buf_append_bytes(wrap_buf, wp, "\n")
+            end
+            di = di + 1
+        end
+        wp = buf_append_bytes(wrap_buf, wp, "//@@MODULE:")
+        wp = buf_append_bytes(wrap_buf, wp, stem)
+        wp = buf_append_bytes(wrap_buf, wp, "\n")
+        wp = buf_append_bytes(wrap_buf, wp, msrc)
+        wp = buf_append_bytes(wrap_buf, wp, "\n//@@MODULE:__entry__\nfun __qlib_root__() -> Int { return 0 }\n")
+        var blb: Buffer = buffer_new(8)
+        var lbin: Buffer = compile_buf_to_lybc(qic, wrap_buf, wp, blb)
+        var llen: Int = load_int(blb, 0)
+        if llen <= 32 then
+            err_ln(concat2("ERR: qlib compile failed for ", stem))
+            return 3
+        end
+        var noff: Int = ppos
+        ppos = buf_append_bytes(payload, ppos, stem)
+        var nlen: Int = byte_count(stem)
+        var ioff: Int = ppos
+        ppos = buf_append_bytes(payload, ppos, iface)
+        var ilen: Int = byte_count(iface)
+        var loff: Int = ppos
+        var lk: Int = 0
+        while lk + 8 <= llen do
+            store_int(payload, ppos + lk, load_int(lbin, lk))
+            lk = lk + 8
+        end
+        while lk < llen do
+            buffer_set(payload, ppos + lk, buffer_get(lbin, lk))
+            lk = lk + 1
+        end
+        ppos = ppos + llen
+        var doff_p: Int = ppos
+        ppos = buf_append_bytes(payload, ppos, deps)
+        var dlen_p: Int = byte_count(deps)
+        var dd: Int = i * 32
+        buffer_set(dir_rel, dd + 0, to_byte(bit_and(noff, 255)))
+        buffer_set(dir_rel, dd + 1, to_byte(bit_and(bit_shr(noff, 8), 255)))
+        buffer_set(dir_rel, dd + 2, to_byte(bit_and(bit_shr(noff, 16), 255)))
+        buffer_set(dir_rel, dd + 3, to_byte(bit_and(bit_shr(noff, 24), 255)))
+        buffer_set(dir_rel, dd + 4, to_byte(bit_and(nlen, 255)))
+        buffer_set(dir_rel, dd + 5, to_byte(bit_and(bit_shr(nlen, 8), 255)))
+        buffer_set(dir_rel, dd + 6, to_byte(bit_and(bit_shr(nlen, 16), 255)))
+        buffer_set(dir_rel, dd + 7, to_byte(bit_and(bit_shr(nlen, 24), 255)))
+        buffer_set(dir_rel, dd + 8, to_byte(bit_and(ioff, 255)))
+        buffer_set(dir_rel, dd + 9, to_byte(bit_and(bit_shr(ioff, 8), 255)))
+        buffer_set(dir_rel, dd + 10, to_byte(bit_and(bit_shr(ioff, 16), 255)))
+        buffer_set(dir_rel, dd + 11, to_byte(bit_and(bit_shr(ioff, 24), 255)))
+        buffer_set(dir_rel, dd + 12, to_byte(bit_and(ilen, 255)))
+        buffer_set(dir_rel, dd + 13, to_byte(bit_and(bit_shr(ilen, 8), 255)))
+        buffer_set(dir_rel, dd + 14, to_byte(bit_and(bit_shr(ilen, 16), 255)))
+        buffer_set(dir_rel, dd + 15, to_byte(bit_and(bit_shr(ilen, 24), 255)))
+        buffer_set(dir_rel, dd + 16, to_byte(bit_and(loff, 255)))
+        buffer_set(dir_rel, dd + 17, to_byte(bit_and(bit_shr(loff, 8), 255)))
+        buffer_set(dir_rel, dd + 18, to_byte(bit_and(bit_shr(loff, 16), 255)))
+        buffer_set(dir_rel, dd + 19, to_byte(bit_and(bit_shr(loff, 24), 255)))
+        buffer_set(dir_rel, dd + 20, to_byte(bit_and(llen, 255)))
+        buffer_set(dir_rel, dd + 21, to_byte(bit_and(bit_shr(llen, 8), 255)))
+        buffer_set(dir_rel, dd + 22, to_byte(bit_and(bit_shr(llen, 16), 255)))
+        buffer_set(dir_rel, dd + 23, to_byte(bit_and(bit_shr(llen, 24), 255)))
+        buffer_set(dir_rel, dd + 24, to_byte(bit_and(doff_p, 255)))
+        buffer_set(dir_rel, dd + 25, to_byte(bit_and(bit_shr(doff_p, 8), 255)))
+        buffer_set(dir_rel, dd + 26, to_byte(bit_and(bit_shr(doff_p, 16), 255)))
+        buffer_set(dir_rel, dd + 27, to_byte(bit_and(bit_shr(doff_p, 24), 255)))
+        buffer_set(dir_rel, dd + 28, to_byte(bit_and(dlen_p, 255)))
+        buffer_set(dir_rel, dd + 29, to_byte(bit_and(bit_shr(dlen_p, 8), 255)))
+        buffer_set(dir_rel, dd + 30, to_byte(bit_and(bit_shr(dlen_p, 16), 255)))
+        buffer_set(dir_rel, dd + 31, to_byte(bit_and(bit_shr(dlen_p, 24), 255)))
+        i = i + 1
+    end
+    var ql_len_box: Buffer = buffer_new(8)
+    var qbuf_out: Buffer = qlib.qlib_pack_buffer(mod_cnt, qic_sha32, dir_rel, payload, ppos, ql_len_box)
+    var qlen_out: Int = load_int(ql_len_box, 0)
+    if qlen_out <= 64 then
+        err_ln("ERR: QLIB1 pack failed")
+        return 4
+    end
+    var tmp_out: Bytes = concat2(out_path, ".tmp")
+    if fm.write_file_overwrite(tmp_out, buffer_bytes(qbuf_out, 0, qlen_out)) != 0 then
+        err_ln("ERR: write qi_std.qlib failed")
+        return 4
+    end
+    var _rnq: Int = fs.fs_atomic_rename(tmp_out, out_path)
+    out_s("QLIB_BUILD_OK mods=")
+    out_i(mod_cnt)
+    out_s(" bytes=")
+    out_i(qlen_out)
+    out_s(" qic_sha256=")
+    out_s(hex_enc32(qic_sha32))
+    out_s(" out=")
+    out_ln(out_path)
+    return 0
+end
+
 # ---- Run Pure-Qi `qic_v2` Compiler / Formatter / Bindgen (Native x86-64 AOT DLL Default + VM Oracle Fallback) ----
 
 func find_qic_aot_dll_path() -> Bytes
@@ -1362,7 +1956,7 @@ func cpu_info() -> Int
     return 0
 end
 
-func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_fn: Bytes, jobs_req: Int, json_out: Bool, no_cache: Bool, strict: Bool) -> Int
+func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_fn: Bytes, jobs_req: Int, json_out: Bool, no_cache: Bool, strict: Bool, no_qlib: Bool) -> Int
     var t_start: Int = monotonic_ns()
     var prog: Buffer = buffer_new(8)
     if byte_count(art_path) > 0 then
@@ -1375,18 +1969,17 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
         end
         prog = kv.lybc_load_bytes(abuf, alen)
     else
-        var slb: Buffer = buffer_new(8)
-        var sbuf: Buffer = build_bundled_source(src_path, default_opt_prefix(), slb)
-        var slen: Int = load_int(slb, 0)
-        if slen <= 0 then
+        var blb: Buffer = buffer_new(8)
+        var bin: Buffer = compile_entry_to_lybc_smart(src_path, default_opt_prefix(), no_cache, no_qlib, blb)
+        var blen: Int = load_int(blb, 0)
+        if blen == -100 then
             err_ln("ERR: cannot read source")
             return 2
         end
-        var blb: Buffer = buffer_new(8)
-        prog = compile_buf_to_prog_cached(sbuf, slen, no_cache, blb)
-        if load_int(blb, 0) <= 0 then
+        if blen <= 0 then
             return 3
         end
+        prog = kv.lybc_load_bytes(bin, blen)
     end
     if not kv.lybc_ok(prog) then
         err_ln("ERR: invalid .lybc program")
@@ -1698,33 +2291,35 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, na
     return 0
 end
 
-func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, no_cache: Bool) -> Int
+func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, no_cache: Bool, no_qlib: Bool) -> Int
     var t_p0: Int = monotonic_ns()
-    var slb: Buffer = buffer_new(8)
-    var sbuf: Buffer = build_bundled_source(src_path, default_opt_prefix(), slb)
-    var slen: Int = load_int(slb, 0)
-    if slen <= 0 then
+    var t_p1: Int = t_p0
+    var blb: Buffer = buffer_new(8)
+    var bin: Buffer = compile_entry_to_lybc_smart(src_path, default_opt_prefix(), no_cache, no_qlib, blb)
+    var blen: Int = load_int(blb, 0)
+    var t_p2: Int = monotonic_ns()
+    if blen == -100 then
         err_ln(concat2("ERR: cannot read source: ", src_path))
         return 2
     end
-    var t_p1: Int = monotonic_ns()
-    var blb: Buffer = buffer_new(8)
-    var bin: Buffer = compile_buf_to_lybc_cached(sbuf, slen, no_cache, blb)
-    var blen: Int = load_int(blb, 0)
-    var t_p2: Int = monotonic_ns()
     if blen <= 0 then
-        var chk_lr: Buffer = buffer_new(8)
-        var chk_rr: Buffer = check_buf_json_cached(sbuf, slen, true, chk_lr)
-        var chk_nr: Int = load_int(chk_lr, 0)
-        if chk_nr > 0 then
-            var chk_sr: Bytes = buffer_bytes(chk_rr, 0, chk_nr)
-            if not starts_with(chk_sr, "{\"ok\":true") then
-                var zh_hr: Buffer = buffer_new(2048)
-                store_int(zh_hr, 0, 0)
-                var _augr: Bytes = hz5_augment_check_error(sbuf, slen, chk_sr, zh_hr)
-                var zhlr: Int = load_int(zh_hr, 0)
-                if zhlr > 0 and hz5_has_non_ascii(buffer_bytes(sbuf, 0, slen)) then
-                    err_ln(buffer_bytes(zh_hr, 8, zhlr))
+        var slb: Buffer = buffer_new(8)
+        var sbuf: Buffer = build_bundled_source(src_path, default_opt_prefix(), slb)
+        var slen: Int = load_int(slb, 0)
+        if slen > 0 then
+            var chk_lr: Buffer = buffer_new(8)
+            var chk_rr: Buffer = check_buf_json_cached(sbuf, slen, true, chk_lr)
+            var chk_nr: Int = load_int(chk_lr, 0)
+            if chk_nr > 0 then
+                var chk_sr: Bytes = buffer_bytes(chk_rr, 0, chk_nr)
+                if not starts_with(chk_sr, "{\"ok\":true") then
+                    var zh_hr: Buffer = buffer_new(2048)
+                    store_int(zh_hr, 0, 0)
+                    var _augr: Bytes = hz5_augment_check_error(sbuf, slen, chk_sr, zh_hr)
+                    var zhlr: Int = load_int(zh_hr, 0)
+                    if zhlr > 0 and hz5_has_non_ascii(buffer_bytes(sbuf, 0, slen)) then
+                        err_ln(buffer_bytes(zh_hr, 8, zhlr))
+                    end
                 end
             end
         end
@@ -1868,10 +2463,10 @@ func cmd_bench(target_path: Bytes, fn_name: Bytes, iters: Int, arg0: Int, force_
     return last_rc
 end
 
-func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
+func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
     var t0: Int = monotonic_ns()
     if not fs.fs_is_dir(target) then
-        var rc1: Int = cmd_run_source(target, "main", 200000000, 0, no_cache)
+        var rc1: Int = cmd_run_source(target, "main", 200000000, 0, no_cache, no_qlib)
         var dt1: Int = (monotonic_ns() - t0) / 1000000
         if rc1 == 0 then
             out_s("TEST_OK 1/1 passed ms=")
@@ -1897,13 +2492,41 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
     if use_c then
         cdir_t = qi_cache_dir()
     end
+    var ql_t_lb: Buffer = buffer_new(8)
+    var qbuf_t: Buffer = buffer_new(1)
+    var have_qlib_t: Bool = false
+    var force_qlib_t_ev: Buffer = buffer_new(64)
+    var fq_len_t: Int = fs.fs_getenv("QI_TEST_QLIB", force_qlib_t_ev)
+    var force_qlib_t: Bool = fq_len_t > 0 and to_int(buffer_get(force_qlib_t_ev, 0)) == 49
+    var qi_file_cnt: Int = 0
+    var cnt_i: Int = 0
+    while cnt_i < n_ent do
+        if load_int(meta, cnt_i * 32 + 16) == 0 then
+            var cpoff: Int = load_int(meta, cnt_i * 32 + 0)
+            var cplen: Int = load_int(meta, cnt_i * 32 + 8)
+            if ends_with(buffer_bytes(blob, cpoff, cplen), ".qi") then
+                qi_file_cnt = qi_file_cnt + 1
+            end
+        end
+        cnt_i = cnt_i + 1
+    end
+    if (not no_qlib) and (qi_file_cnt == 1 or force_qlib_t) then
+        qbuf_t = load_verified_qlib(false, ql_t_lb)
+        have_qlib_t = load_int(ql_t_lb, 0) >= 64
+    end
+    var qic_t_lazy: Buffer = buffer_new(8)
+    var have_qic_t: Bool = false
+    var used_csv_t: Buffer = buffer_new(2048)
+    var used_len_t: Buffer = buffer_new(8)
+    var st_t: Buffer = buffer_new(8)
+    var qslb_t: Buffer = buffer_new(8)
     var ws_cached: Buffer = kv.vm_full_new_scaled(4194304, 4)
     var cbox_cached: Buffer = buffer_new(8)
     buffer_set(cbox_cached, 0, to_byte(0))
     var passed: Int = 0
     var failed: Int = 0
 
-    # Collect uncached `.qi` files for parallel compilation, and run warm `.qi-cache` hits immediately (~1 ms each)!
+    # Collect uncached `.qi` files for parallel compilation, and run warm `.qi-cache` / `qi_std.qlib` hits immediately!
     var f_offs: Buffer = buffer_new(512 * 8)
     var f_lens: Buffer = buffer_new(512 * 8)
     var src_blob: Buffer = buffer_new(8388608)
@@ -1923,6 +2546,78 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
             var fpath: Bytes = buffer_bytes(blob, poff, plen)
             if ends_with(fpath, ".qi") then
                 discovered = discovered + 1
+                var qlib_done: Bool = false
+                if have_qlib_t then
+                    var esrc_t: Bytes = read_entry_merged_src(fpath)
+                    if byte_count(esrc_t) > 0 and src_has_import_stmt(esrc_t) then
+                        var qsbuf_t: Buffer = build_bundled_source_qlib_with_src(esrc_t, fpath, default_opt_prefix(), qbuf_t, used_csv_t, used_len_t, st_t, qslb_t)
+                        if load_int(st_t, 0) > 0 then
+                            var qslen_t: Int = load_int(qslb_t, 0)
+                            var cpath_qt: Bytes = ""
+                            var p_qt: Buffer = buffer_new(8)
+                            var ok_qt: Bool = false
+                            if use_c then
+                                var ckey_qt: Bytes = qi_cache_key_for_buf("qlib", qsbuf_t, qslen_t)
+                                cpath_qt = concat3(cdir_t, "/", concat2(ckey_qt, ".lybc"))
+                                if fs.fs_exists(cpath_qt) then
+                                    var clb_qt: Buffer = buffer_new(8)
+                                    var cbuf_qt: Buffer = read_file_buf(cpath_qt, clb_qt)
+                                    var clen_qt: Int = load_int(clb_qt, 0)
+                                    if clen_qt > 32 then
+                                        p_qt = kv.lybc_load_bytes(cbuf_qt, clen_qt)
+                                        ok_qt = kv.lybc_ok(p_qt)
+                                    end
+                                end
+                            end
+                            if not ok_qt then
+                                if not have_qic_t then
+                                    qic_t_lazy = load_qic_v2_prog()
+                                    have_qic_t = qic_prog_ok(qic_t_lazy)
+                                end
+                                if have_qic_t then
+                                    var slb_qt: Buffer = buffer_new(8)
+                                    var sbin_qt: Buffer = compile_buf_to_lybc(qic_t_lazy, qsbuf_t, qslen_t, slb_qt)
+                                    var slen_qt: Int = load_int(slb_qt, 0)
+                                    if slen_qt > 0 then
+                                        var llb_qt: Buffer = buffer_new(8)
+                                        var lbin_qt: Buffer = qlib.qlib_link_user_lybc(qbuf_t, buffer_bytes(used_csv_t, 0, load_int(used_len_t, 0)), sbin_qt, slen_qt, llb_qt)
+                                        var llen_qt: Int = load_int(llb_qt, 0)
+                                        if llen_qt > 32 then
+                                            p_qt = kv.lybc_load_bytes(lbin_qt, llen_qt)
+                                            if kv.lybc_ok(p_qt) then
+                                                ok_qt = true
+                                                if use_c and byte_count(cpath_qt) > 0 then
+                                                    var tmp_qt: Bytes = concat2(cpath_qt, ".tmp")
+                                                    if fm.write_file_overwrite(tmp_qt, buffer_bytes(lbin_qt, 0, llen_qt)) == 0 then
+                                                        var _rnqt: Int = fs.fs_atomic_rename(tmp_qt, cpath_qt)
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            if ok_qt then
+                                qlib_done = true
+                                var fid_qt: Int = kv.lybc_find_function(p_qt, "main")
+                                if fid_qt >= 0 then
+                                    var rc_qt: Int = kv.lybc_exec_noarg_full(p_qt, ws_cached, fid_qt, 200000000, 0, cbox_cached)
+                                    if rc_qt == 0 then
+                                        passed = passed + 1
+                                    else
+                                        failed = failed + 1
+                                    end
+                                else
+                                    failed = failed + 1
+                                end
+                            end
+                        end
+                    end
+                end
+                if qlib_done then
+                    i = i + 1
+                    continue
+                end
                 var slb: Buffer = buffer_new(8)
                 var sbuf: Buffer = build_bundled_source(fpath, default_opt_prefix(), slb)
                 var slen: Int = load_int(slb, 0)
@@ -5358,12 +6053,13 @@ func print_help() -> Unit
     out_ln("  qi-native check [--json] [--diag=zh] [--no-cache] <file.qi>")
     out_ln("  qi-native fix <file.qi>")
     out_ln("  qi-native new <dir> | explain <code> | spec | repl | mcp | lsp | fuzz <file.qi>")
-    out_ln("  qi-native build <file.qi> [-o out] [--target lybc|baremetal-x64|baremetal-arm64] [--entry name] [--artifact-version 16|17] [--no-dce] [--no-cache] [--vm-compiler]")
-    out_ln("  qi-native run <file.qi> [--bounded] [--max-instructions N] [--timeout-ms N] [--fn name] [--no-cache]")
+    out_ln("  qi-native build <file.qi> [-o out] [--target lybc|baremetal-x64|baremetal-arm64] [--entry name] [--artifact-version 16|17] [--no-dce] [--no-cache] [--no-qlib] [--vm-compiler]")
+    out_ln("  qi-native build-qlib [-o out.qlib]")
+    out_ln("  qi-native run <file.qi> [--bounded] [--max-instructions N] [--timeout-ms N] [--fn name] [--no-cache] [--no-qlib]")
     out_ln("  qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--arg0 N] [--arg1 N]")
-    out_ln("  qi-native test [--no-cache] <dir_or_file>")
+    out_ln("  qi-native test [--no-cache] [--no-qlib] <dir_or_file>")
     out_ln("  qi-native policy-report <file.qi> [--json] [--strict]")
-    out_ln("  qi-native replay [--source <file.qi> | --artifact <file.lybc>] --dataset <file.jsonl> [--fn name] [--jobs auto|N] [--json] [--no-cache] [--execute-only]")
+    out_ln("  qi-native replay [--source <file.qi> | --artifact <file.lybc>] --dataset <file.jsonl> [--fn name] [--jobs auto|N] [--json] [--no-cache] [--no-qlib] [--execute-only]")
     out_ln("  qi-native spec-to-replay <spec.tsv> --fn <name> [-o <out.jsonl>] [--source <policy.qi>] [--verify]")
     out_ln("  qi-native export-jqf1 <dir|file.qi|--intent-spec spec.tsv> -o <out.jqf1> [--split ...] [--modality ...] | --verify <file.jqf1>")
     out_ln("  qi-native jqc1 pack --prompt <p> --body <b> --modality <0..10> --domain <0..10> --quality <bps> [--flags N] [--src S] [--ts T] -o <out.jqcr> | verify <file.jqcr>")
@@ -6383,7 +7079,7 @@ func cmd_spec_to_replay(ac: Int) -> Int
             out_ln(concat3("SPEC_TO_REPLAY_OK rows=", int_bytes(row_cnt), concat2(" out=", target_jsonl)))
             return 0
         end
-        var rc_v: Int = cmd_replay(src_p, "", target_jsonl, fn_p, 1, true, true, true)
+        var rc_v: Int = cmd_replay(src_p, "", target_jsonl, fn_p, 1, true, true, true, false)
         if rm_tmp then
             var _rm: Int = fs.fs_unlink(target_jsonl)
         end
@@ -8372,6 +9068,21 @@ func main() -> Int
         var prog_z: Buffer = kv.lybc_load_bytes(bin_z, load_int(blb_z, 0))
         return ext.cmd_fuzz_prog(prog_z, fz_fn, fz_it, fz_seed, fz_max, fz_json)
     end
+    if str_eq(cmd, "build-qlib") then
+        var qout_p: Bytes = "native_bootstrap/out/qi_std.qlib"
+        var qai: Int = 1
+        while qai < ac do
+            var qa: Bytes = get_arg(qai)
+            if (str_eq(qa, "-o") or str_eq(qa, "--out")) and qai + 1 < ac then
+                qout_p = get_arg(qai + 1)
+                qai = qai + 2
+            else
+                qout_p = qa
+                qai = qai + 1
+            end
+        end
+        return cmd_build_qlib(qout_p)
+    end
     if str_eq(cmd, "build") and ac >= 2 then
         var fpath_b: Bytes = ""
         var out_b: Bytes = "out.lybc"
@@ -8380,6 +9091,7 @@ func main() -> Int
         var target_b: Bytes = "lybc"
         var entry_b: Bytes = "main"
         var no_cache_b: Bool = false
+        var no_qlib_b: Bool = false
         var vm_comp_b: Bool = false
         var bi: Int = 1
         while bi < ac do
@@ -8412,13 +9124,19 @@ func main() -> Int
                                     no_cache_b = true
                                     bi = bi + 1
                                 else
-                                    if str_eq(a, "--vm-compiler") then
-                                        vm_comp_b = true
-                                        no_cache_b = true
+                                    if str_eq(a, "--no-qlib") then
+                                        no_qlib_b = true
                                         bi = bi + 1
                                     else
-                                        fpath_b = a
-                                        bi = bi + 1
+                                        if str_eq(a, "--vm-compiler") then
+                                            vm_comp_b = true
+                                            no_cache_b = true
+                                            no_qlib_b = true
+                                            bi = bi + 1
+                                        else
+                                            fpath_b = a
+                                            bi = bi + 1
+                                        end
                                     end
                                 end
                             end
@@ -8432,34 +9150,42 @@ func main() -> Int
             return 2
         end
         var opt_line: Bytes = concat3("//@@OPT:ver=", ver_b, concat3(",dce=", dce_b, "\n"))
-        var slb_b: Buffer = buffer_new(8)
-        var sbuf_b: Buffer = build_bundled_source(fpath_b, opt_line, slb_b)
-        if load_int(slb_b, 0) <= 0 then
-            err_ln("ERR: cannot read source")
-            return 2
-        end
         var blb_b: Buffer = buffer_new(8)
         var bin_b: Buffer = buffer_new(1)
         if vm_comp_b then
+            var slb_b: Buffer = buffer_new(8)
+            var sbuf_b: Buffer = build_bundled_source(fpath_b, opt_line, slb_b)
+            if load_int(slb_b, 0) <= 0 then
+                err_ln("ERR: cannot read source")
+                return 2
+            end
             var qic_vm_b: Buffer = load_qic_v2_prog_vm()
             bin_b = compile_buf_to_lybc(qic_vm_b, sbuf_b, load_int(slb_b, 0), blb_b)
         else
-            bin_b = compile_buf_to_lybc_cached(sbuf_b, load_int(slb_b, 0), no_cache_b, blb_b)
+            bin_b = compile_entry_to_lybc_smart(fpath_b, opt_line, no_cache_b, no_qlib_b, blb_b)
         end
         var blen_b: Int = load_int(blb_b, 0)
+        if blen_b == -100 then
+            err_ln("ERR: cannot read source")
+            return 2
+        end
         if blen_b <= 0 then
-            var chk_lb: Buffer = buffer_new(8)
-            var chk_rb: Buffer = check_buf_json_cached(sbuf_b, load_int(slb_b, 0), true, chk_lb)
-            var chk_ln: Int = load_int(chk_lb, 0)
-            if chk_ln > 0 then
-                var chk_s: Bytes = buffer_bytes(chk_rb, 0, chk_ln)
-                if not starts_with(chk_s, "{\"ok\":true") then
-                    var zh_hb: Buffer = buffer_new(2048)
-                    store_int(zh_hb, 0, 0)
-                    var _aug: Bytes = hz5_augment_check_error(sbuf_b, load_int(slb_b, 0), chk_s, zh_hb)
-                    var zhl: Int = load_int(zh_hb, 0)
-                    if zhl > 0 and hz5_has_non_ascii(buffer_bytes(sbuf_b, 0, load_int(slb_b, 0))) then
-                        err_ln(buffer_bytes(zh_hb, 8, zhl))
+            var slb_be: Buffer = buffer_new(8)
+            var sbuf_be: Buffer = build_bundled_source(fpath_b, opt_line, slb_be)
+            if load_int(slb_be, 0) > 0 then
+                var chk_lb: Buffer = buffer_new(8)
+                var chk_rb: Buffer = check_buf_json_cached(sbuf_be, load_int(slb_be, 0), true, chk_lb)
+                var chk_ln: Int = load_int(chk_lb, 0)
+                if chk_ln > 0 then
+                    var chk_s: Bytes = buffer_bytes(chk_rb, 0, chk_ln)
+                    if not starts_with(chk_s, "{\"ok\":true") then
+                        var zh_hb: Buffer = buffer_new(2048)
+                        store_int(zh_hb, 0, 0)
+                        var _aug: Bytes = hz5_augment_check_error(sbuf_be, load_int(slb_be, 0), chk_s, zh_hb)
+                        var zhl: Int = load_int(zh_hb, 0)
+                        if zhl > 0 and hz5_has_non_ascii(buffer_bytes(sbuf_be, 0, load_int(slb_be, 0))) then
+                            err_ln(buffer_bytes(zh_hb, 8, zhl))
+                        end
                     end
                 end
             end
@@ -8499,6 +9225,7 @@ func main() -> Int
         var max_ins_r: Int = 200000000
         var timeout_r: Int = 0
         var no_cache_r: Bool = false
+        var no_qlib_r: Bool = false
         var ri: Int = 1
         while ri < ac do
             var a: Bytes = get_arg(ri)
@@ -8511,27 +9238,32 @@ func main() -> Int
                     no_cache_r = true
                     ri = ri + 1
                 else
-                    if str_eq(a, "--max-instructions") and ri + 1 < ac then
-                        max_ins_r = parse_int_arg(get_arg(ri + 1), max_ins_r)
-                        ri = ri + 2
+                    if str_eq(a, "--no-qlib") then
+                        no_qlib_r = true
+                        ri = ri + 1
                     else
-                        if str_eq(a, "--timeout-ms") and ri + 1 < ac then
-                            timeout_r = parse_int_arg(get_arg(ri + 1), 0)
+                        if str_eq(a, "--max-instructions") and ri + 1 < ac then
+                            max_ins_r = parse_int_arg(get_arg(ri + 1), max_ins_r)
                             ri = ri + 2
                         else
-                            if str_eq(a, "--fn") and ri + 1 < ac then
-                                fn_r = get_arg(ri + 1)
+                            if str_eq(a, "--timeout-ms") and ri + 1 < ac then
+                                timeout_r = parse_int_arg(get_arg(ri + 1), 0)
                                 ri = ri + 2
                             else
-                                fpath_r = a
-                                ri = ri + 1
+                                if str_eq(a, "--fn") and ri + 1 < ac then
+                                    fn_r = get_arg(ri + 1)
+                                    ri = ri + 2
+                                else
+                                    fpath_r = a
+                                    ri = ri + 1
+                                end
                             end
                         end
                     end
                 end
             end
         end
-        return cmd_run_source(fpath_r, fn_r, max_ins_r, timeout_r, no_cache_r)
+        return cmd_run_source(fpath_r, fn_r, max_ins_r, timeout_r, no_cache_r, no_qlib_r)
     end
     if str_eq(cmd, "run-artifact") and ac >= 2 then
         var fpath_a: Bytes = ""
@@ -8581,17 +9313,22 @@ func main() -> Int
     if str_eq(cmd, "test") and ac >= 2 then
         var t_target: Bytes = ""
         var no_cache_t: Bool = false
+        var no_qlib_t: Bool = false
         var ti_a: Int = 1
         while ti_a < ac do
             var ta: Bytes = get_arg(ti_a)
             if str_eq(ta, "--no-cache") then
                 no_cache_t = true
             else
-                t_target = ta
+                if str_eq(ta, "--no-qlib") then
+                    no_qlib_t = true
+                else
+                    t_target = ta
+                end
             end
             ti_a = ti_a + 1
         end
-        return cmd_test_dir(t_target, no_cache_t)
+        return cmd_test_dir(t_target, no_cache_t, no_qlib_t)
     end
     if str_eq(cmd, "replay") and ac >= 3 then
         var src_p: Bytes = ""
@@ -8601,6 +9338,7 @@ func main() -> Int
         var jobs_p: Int = 0
         var json_p: Bool = false
         var no_cache_p: Bool = false
+        var no_qlib_p: Bool = false
         var strict_p: Bool = true
         var pi: Int = 1
         while pi < ac do
@@ -8649,8 +9387,13 @@ func main() -> Int
                                         no_cache_p = true
                                         pi = pi + 1
                                     else
-                                        err_ln(concat2("ERR: invalid replay argument: ",a))
-                                        return 2
+                                        if str_eq(a, "--no-qlib") then
+                                            no_qlib_p = true
+                                            pi = pi + 1
+                                        else
+                                            err_ln(concat2("ERR: invalid replay argument: ",a))
+                                            return 2
+                                        end
                                     end
                                 end
                             end
@@ -8659,7 +9402,7 @@ func main() -> Int
                 end
             end
         end
-        return cmd_replay(src_p, art_p, ds_p, fn_p, jobs_p, json_p, no_cache_p, strict_p)
+        return cmd_replay(src_p, art_p, ds_p, fn_p, jobs_p, json_p, no_cache_p, strict_p, no_qlib_p)
     end
     if str_eq(cmd, "bench") and ac >= 2 then
         var target_bn: Bytes = ""
@@ -8716,7 +9459,7 @@ func main() -> Int
             end
         end
         if byte_count(ds_au) > 0 then
-            return cmd_replay(src_au, "", ds_au, "check_tool_call", 0, false, no_cache_au, true)
+            return cmd_replay(src_au, "", ds_au, "check_tool_call", 0, false, no_cache_au, true, false)
         end
         var slb_au: Buffer = buffer_new(8)
         var sbuf_au: Buffer = build_bundled_source(src_au, default_opt_prefix(), slb_au)

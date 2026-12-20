@@ -1101,6 +1101,9 @@ fun compile_one_function(st_in: Comp, fi: Int) -> Comp {
     )
     if st.fn_body_pos[fi] < 0 {
         st = compile_synth_eq_fn(st, fi)
+    } else if st.fn_body_pos[fi] + 1 < st.tok_cnt && st.toks[st.fn_body_pos[fi] + 1].k == 1 && st.toks[st.fn_body_pos[fi] + 1].s == "__qlib_stub__" {
+        // Precompiled `QLIB1` external stub — body is replaced by binary linker!
+        st = emit(st, 7, 0, 0, "")
     } else {
         st = compile_block(st)
     }

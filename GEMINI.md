@@ -19,10 +19,11 @@
 
 ## Zero-Rust Native Qi v3.3 Primary Toolchain & Archived Rust Oracle Policy
 - **Primary daily stack (0% Rust, 0% Python, 0% CRT)**:
-  - Pure-Qi self-hosted bilingual compiler: `native_bootstrap/qi_compiler/src/*.qi` → `native_bootstrap/out/qic_v2.lybc` (`C2 == C3` SHA-256 fixpoint, native Chinese + English `.lybc v16/v17`).
+  - Pure-Qi self-hosted bilingual compiler: `native_bootstrap/qi_compiler/src/*.qi` → `native_bootstrap/out/qic_v2.lybc` (`1,106,038 B`, `C2 == C3` SHA-256 `88BE5E1DE7CBF7092FA009C879F48984489DB2BDAF707CE4AC20E9EA70938BC4`, native Chinese + English `.lybc v16/v17`).
+  - Precompiled `QLB1` stdlib package: `native_bootstrap/out/qi_std.qlib` (`14` concrete EN `qi_std/src` modules, `954,465 B`, bound to `qic_v2.lybc` SHA-256 + double CRC-32C + fail-closed fallback + `--no-qlib`; `list`/`set`/`lib` generic templates & `zh/` stay on source fallback; `build-qlib` subcommand, `native_bootstrap/jin_runtime/qi_qlib_linker.lyi`).
   - Pure-Jin zero-Rust native runtime & CLI (pinned `jin-0.55.2-self-dev / v51.2` in `native_bootstrap/toolchain.lock.json`; `QBP1` bridge also live-verified on `lyi 0.58.0 / v54.0` without `--allow-legacy-unsafe`):
     - Windows x64: `native_bootstrap/out/qi-native.exe` & `native_bootstrap/out/qi_runtime_jin.dll` (PE IAT strictly `['kernel32.dll', 'shell32.dll']`, lock-free 256-slot TLS pools, strict W^X x86-64 JIT, AVX-512F `DLUT1` + `.jinpcc`).
-    - Linux x64 (`--target linux-x64 --opt=2`): `native_bootstrap/out/libqi_runtime_jin.so` (`72/72` exports, `ldd` only `libc.so.6`) & `native_bootstrap/out/qi-native-linux` (live-verified on WSL2 Ubuntu 6.6 x86_64 via `native_bootstrap/bench/qi_linux_so_probe.lyi`; non-WSL bare-metal Linux & ARM64 Linux not yet verified).
+    - Linux x64 (`--target linux-x64 --opt=2`): `native_bootstrap/out/libqi_runtime_jin.so` (`72/72` exports, `ldd` only `libc.so.6`) & `native_bootstrap/out/qi-native-linux` (`9,728,712 B`, live-verified on WSL2 Ubuntu 6.6 x86_64 via `native_bootstrap/bench/qi_linux_so_probe.lyi`; non-WSL bare-metal Linux & ARM64 Linux not yet verified).
   - Official libraries: `libraries/qi_std/` (`32/32` tests, 17 EN + 15 ZH modules) and `libraries/qi_ext/` (`15/15` packages, incl. `hanzi5/`, `corpus_contract/`, `crypto_safety/`).
 - **Frozen Rust Oracle Archive (`v1.9-rust-final` tag on `b857bb0`)**:
   - `crates/*.rs` has been removed from the active working tree; only frozen verification binaries (`qi.exe`, `qi_runtime_capi.dll`) remain under `archive/rust-oracle-v1.9-readonly/` for historical reference / cross-checks.
@@ -31,7 +32,7 @@
 
 ## Standard Commands (Windows PowerShell)
 ```powershell
-# Primary Zero-Rust Zero-Python Native Qi v3.3 build & 20-gate end-to-end verification
+# Primary Zero-Rust Zero-Python Native Qi v3.3 build & 21-gate end-to-end verification
 pwsh -NoProfile -File native_bootstrap/build-native.ps1 -Verify
 pwsh -NoProfile -File native_bootstrap/verify_zero_rust_v20.ps1
 pwsh -NoProfile -File native_bootstrap/verify_correctness.ps1

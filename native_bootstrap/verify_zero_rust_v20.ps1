@@ -56,7 +56,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [2/14] CLI Core Commands & Chinese Bilingual Identity ==="
 & $QiNative --version
 $helpTxt = (& $QiNative --help 2>&1 | Out-String)
-foreach ($reqCmd in @("policy-report", "export-jqf1", "jqc1", "spec-to-replay", "intent-ast", "baremetal-arm64", "cartridge", "physics")) {
+foreach ($reqCmd in @("policy-report", "export-jqf1", "jqc1", "spec-to-replay", "intent-ast", "baremetal-arm64", "cartridge", "physics", "build-qlib", "--no-qlib")) {
     if ($helpTxt -notmatch [regex]::Escape($reqCmd)) { throw "--help missing active subcommand/option: $reqCmd" }
 }
 $ev = (& $QiNative eval "6 * 7").Trim()
@@ -813,4 +813,93 @@ try {
     Remove-Item -Recurse -Force $TmpG20 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 20/20 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [21/21] QLIB1 Precompiled qi_std.qlib Gate (Magic/SHA Binding + Dual-Track 32/32 + Generic Fallback + 4x Tamper Fail-Closed) ==="
+$QlibPath = Join-Path $Root "native_bootstrap\out\qi_std.qlib"
+if (-not (Test-Path $QlibPath)) { throw "Gate 21 missing qi_std.qlib at $QlibPath" }
+$QlibBytes = [System.IO.File]::ReadAllBytes($QlibPath)
+$QlibMagic = [System.Text.Encoding]::ASCII.GetString($QlibBytes, 0, 4)
+$QlibVer = [System.BitConverter]::ToUInt32($QlibBytes, 4)
+$QlibMods = [System.BitConverter]::ToUInt32($QlibBytes, 8)
+$QlibTotal = [System.BitConverter]::ToInt64($QlibBytes, 48)
+$QlibShaHex = ([System.BitConverter]::ToString($QlibBytes, 16, 32)).Replace("-", "").ToLowerInvariant()
+$RealQicSha = ((Get-FileHash -Algorithm SHA256 $QicLybc).Hash).ToLowerInvariant()
+if ($QlibMagic -ne "QLB1" -or $QlibVer -ne 1 -or $QlibMods -ne 14 -or $QlibTotal -ne $QlibBytes.Length -or $QlibShaHex -ne $RealQicSha) {
+    throw "Gate 21 QLIB1 header/binding mismatch: magic=$QlibMagic ver=$QlibVer mods=$QlibMods total=$QlibTotal len=$($QlibBytes.Length) sha=$QlibShaHex vs qic=$RealQicSha"
+}
+# Dual-track parity: qi_std 32/32 with QI_TEST_QLIB=1 AND --no-qlib
+$prevTestQlib = $env:QI_TEST_QLIB
+try {
+    $env:QI_TEST_QLIB = "1"
+    $qstdOut = (& $QiNative test --no-cache (Join-Path $Root "libraries\qi_std") 2>&1 | Out-String).Trim()
+    Write-Host "  [QLIB qi_std] $qstdOut"
+    if ($LASTEXITCODE -ne 0 -or $qstdOut -notmatch "TEST_SUMMARY passed=32 failed=0 discovered=32\b") { throw "Gate 21 qi_std QLIB parity failed: $qstdOut" }
+} finally {
+    if ($null -eq $prevTestQlib) { Remove-Item Env:QI_TEST_QLIB -ErrorAction SilentlyContinue } else { $env:QI_TEST_QLIB = $prevTestQlib }
+}
+$nstdOut = (& $QiNative test --no-cache --no-qlib (Join-Path $Root "libraries\qi_std") 2>&1 | Out-String).Trim()
+Write-Host "  [NOQLIB qi_std] $nstdOut"
+if ($LASTEXITCODE -ne 0 -or $nstdOut -notmatch "TEST_SUMMARY passed=32 failed=0 discovered=32\b") { throw "Gate 21 qi_std --no-qlib parity failed: $nstdOut" }
+# Dual-track parity: crypto_safety replays (28/28 & 24/24) with --no-qlib (default qlib checked in Gate 20)
+foreach ($rp in @(
+    @{ ds = "libraries\qi_ext\crypto_safety\golden_crypto_safety.jsonl"; n = 28 },
+    @{ ds = "libraries\qi_ext\crypto_safety\golden_crypto_kat.jsonl"; n = 24 }
+)) {
+    $rj = (& $QiNative replay --no-cache --no-qlib --source (Join-Path $Root "libraries\qi_ext\crypto_safety\src\lib.qi") --dataset (Join-Path $Root $rp.ds) --jobs 1 --json | ConvertFrom-Json)
+    if ($LASTEXITCODE -ne 0 -or -not $rj.ok -or $rj.passed -ne $rp.n -or $rj.failed -ne 0) {
+        throw "Gate 21 --no-qlib replay mismatch on $($rp.ds)"
+    }
+}
+# Single-file crypto_safety test uses qlib automatically + verify zero reject/fallback + 4x fail-closed tamper tests
+$TmpG21 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g21-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG21 | Out-Null
+$prevQDbg = $env:QI_QLIB_DEBUG
+try {
+    $env:QI_QLIB_DEBUG = "1"
+    $csSrc = Join-Path $Root "libraries\qi_ext\crypto_safety\src\lib.qi"
+    $outQ = Join-Path $TmpG21 "cs_qlib.lybc"
+    $outN = Join-Path $TmpG21 "cs_noqlib.lybc"
+    $bqOut = (& $QiNative build --no-cache $csSrc -o $outQ 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $bqOut -match "QLIB_REJECT|QLIB_LINK_FALLBACK") { throw "Gate 21 qlib build fell back: $bqOut" }
+    & $QiNative build --no-cache --no-qlib $csSrc -o $outN | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 21 --no-qlib build failed" }
+    $lenQ = (Get-Item $outQ).Length
+    $lenN = (Get-Item $outN).Length
+    if ($lenQ -le 32 -or $lenQ -gt $lenN) { throw "Gate 21 unexpected qlib output size: qlib=$lenQ noqlib=$lenN" }
+    # Isolated bin copy for 4x fail-closed tamper tests
+    $bin21 = Join-Path $TmpG21 "bin"
+    New-Item -ItemType Directory -Force -Path $bin21 | Out-Null
+    Copy-Item $QiNative, $QiDll, $QicAotDll, $QicLybc $bin21
+    $binQi = Join-Path $bin21 "qi-native.exe"
+    $binQlib = Join-Path $bin21 "qi_std.qlib"
+    # 1) bad magic (rc=-2)
+    $tMag = $QlibBytes.Clone(); $tMag[0] = 0x58
+    [System.IO.File]::WriteAllBytes($binQlib, $tMag)
+    $o1 = (& $binQi build --no-cache $csSrc -o (Join-Path $TmpG21 "t1.lybc") 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o1 -notmatch "QLIB_REJECT rc=-2" -or $o1 -notmatch "bytes=$lenN") { throw "Gate 21 bad magic failed: $o1" }
+    # 2) header CRC tamper (rc=-3)
+    $tHdr = $QlibBytes.Clone(); $tHdr[12] = $tHdr[12] -bxor 1
+    [System.IO.File]::WriteAllBytes($binQlib, $tHdr)
+    $o2 = (& $binQi build --no-cache $csSrc -o (Join-Path $TmpG21 "t2.lybc") 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o2 -notmatch "QLIB_REJECT rc=-3" -or $o2 -notmatch "bytes=$lenN") { throw "Gate 21 hdr tamper failed: $o2" }
+    # 3) payload CRC tamper (rc=-3)
+    $tPay = $QlibBytes.Clone(); $tPay[100] = $tPay[100] -bxor 1
+    [System.IO.File]::WriteAllBytes($binQlib, $tPay)
+    $o3 = (& $binQi build --no-cache $csSrc -o (Join-Path $TmpG21 "t3.lybc") 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o3 -notmatch "QLIB_REJECT rc=-3" -or $o3 -notmatch "bytes=$lenN") { throw "Gate 21 pay tamper failed: $o3" }
+    # 4) qic_v2.lybc SHA-256 mismatch (rc=-4) with valid QLIB1 CRCs
+    [System.IO.File]::WriteAllBytes($binQlib, $QlibBytes)
+    $qicTamper = [System.IO.File]::ReadAllBytes($QicLybc) + [byte]0
+    [System.IO.File]::WriteAllBytes((Join-Path $bin21 "qic_v2.lybc"), $qicTamper)
+    $o4 = (& $binQi build --no-cache $csSrc -o (Join-Path $TmpG21 "t4.lybc") 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $o4 -notmatch "QLIB_REJECT rc=-4" -or $o4 -notmatch "bytes=$lenN") { throw "Gate 21 qic_sha mismatch failed: $o4" }
+    # 5) Generic template fallback (`qi_std.list`) compiles & runs cleanly
+    $genQi = Join-Path $Root "libraries\qi_std\tests\list_higher_order.qi"
+    $genOut = (& $QiNative run --no-cache $genQi 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0 -or $genOut -match "QLIB_REJECT|QLIB_LINK_FALLBACK") { throw "Gate 21 generic template fallback failed: $genOut" }
+    Write-Host "  [QLIB1_GATE_OK] mods=14 bytes=$($QlibBytes.Length) qlib_lybc=$lenQ noqlib_lybc=$lenN qi_std_dual=32/32 tamper_4of4=REJECT_FALLBACK generic_list=PASS"
+} finally {
+    if ($null -eq $prevQDbg) { Remove-Item Env:QI_QLIB_DEBUG -ErrorAction SilentlyContinue } else { $env:QI_QLIB_DEBUG = $prevQDbg }
+    Remove-Item -Recurse -Force $TmpG21 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 21/21 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

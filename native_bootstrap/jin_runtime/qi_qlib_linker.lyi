@@ -1,0 +1,1988 @@
+module qi_qlib_linker version 1
+
+# =============================================================================
+# qi_qlib_linker.lyi — QLIB1 ("QLB1") Precompiled Binary Module Package &
+# Function-Level DCE `.lybc v17` Binary Linker (0% Rust, 0% Python, 0% unsafe)
+#
+# Header (64 bytes, LE):
+#   [0..3]    magic           "QLB1" (0x51 0x4C 0x42 0x31)
+#   [4..7]    format_ver      u32 = 1
+#   [8..11]   mod_count       u32
+#   [12..15]  flags           u32 (bit0 = ver17)
+#   [16..47]  qic_sha256      [u8;32] (SHA-256 of bound `qic_v2.lybc`)
+#   [48..55]  total_bytes     i64
+#   [56..59]  hdr_crc32c      u32 Castagnoli CRC-32C over [0..55]
+#   [60..63]  payload_crc32c  u32 Castagnoli CRC-32C over [64..total_bytes)
+#
+# Module Directory (`mod_count` x 32 bytes @ offset 64):
+#   [0..3]    name_off        [4..7]    name_len
+#   [8..11]   iface_off       [12..15]  iface_len
+#   [16..19]  lybc_off        [20..23]  lybc_len
+#   [24..27]  deps_off        [28..31]  deps_len
+# =============================================================================
+
+import sha from "std/qi_sha_jit_x64.lyi"
+import bb from "std/bytes_builder.lyi"
+
+func put_u16_le(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off, to_byte(bit_and(v, 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+end
+
+func get_u16_le(b: Buffer, off: Int) -> Int
+    return to_int(buffer_get(b, off)) + bit_shl(to_int(buffer_get(b, off + 1)), 8)
+end
+
+func put_u32_le(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off, to_byte(bit_and(v, 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+    buffer_set(b, off + 2, to_byte(bit_and(bit_shr(v, 16), 255)))
+    buffer_set(b, off + 3, to_byte(bit_and(bit_shr(v, 24), 255)))
+end
+
+func get_u32_le(b: Buffer, off: Int) -> Int
+    var b0: Int = to_int(buffer_get(b, off))
+    var b1: Int = to_int(buffer_get(b, off + 1))
+    var b2: Int = to_int(buffer_get(b, off + 2))
+    var b3: Int = to_int(buffer_get(b, off + 3))
+    return b0 + bit_shl(b1, 8) + bit_shl(b2, 16) + bit_shl(b3, 24)
+end
+
+func put_i64_le(b: Buffer, off: Int, v: Int) -> Unit
+    store_int(b, off, v)
+end
+
+func get_i64_le(b: Buffer, off: Int) -> Int
+    return load_int(b, off)
+end
+
+func copy_buf(dst: Buffer, doff: Int, src: Buffer, soff: Int, n: Int) -> Unit
+    var i: Int = 0
+    while i + 8 <= n do
+        store_int(dst, doff + i, load_int(src, soff + i))
+        i = i + 8
+    end
+    while i < n do
+        buffer_set(dst, doff + i, buffer_get(src, soff + i))
+        i = i + 1
+    end
+end
+
+func eq_slice_bytes(b: Buffer, off: Int, n: Int, s: Bytes) -> Bool
+    if n != byte_count(s) then
+        return false
+    end
+    var i: Int = 0
+    while i < n do
+        if buffer_get(b, off + i) != byte_at(s, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func eq_buf_slices(b1: Buffer, o1: Int, l1: Int, b2: Buffer, o2: Int, l2: Int) -> Bool
+    if l1 != l2 then
+        return false
+    end
+    var i: Int = 0
+    while i + 8 <= l1 do
+        if load_int(b1, o1 + i) != load_int(b2, o2 + i) then
+            return false
+        end
+        i = i + 8
+    end
+    while i < l1 do
+        if buffer_get(b1, o1 + i) != buffer_get(b2, o2 + i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func bytes_slice(s: Bytes, off: Int, n: Int) -> Bytes
+    if n <= 0 then
+        return ""
+    end
+    var b: Buffer = buffer_new(n)
+    var i: Int = 0
+    while i < n do
+        buffer_set(b, i, byte_at(s, off + i))
+        i = i + 1
+    end
+    return buffer_bytes(b, 0, n)
+end
+
+func starts_with_qi_std_dunder(s: Bytes) -> Bool
+    var n: Int = byte_count(s)
+    if n < 9 then
+        return false
+    end
+    return to_int(byte_at(s, 0)) == 113 and to_int(byte_at(s, 1)) == 105 and to_int(byte_at(s, 2)) == 95 and to_int(byte_at(s, 3)) == 115 and to_int(byte_at(s, 4)) == 116 and to_int(byte_at(s, 5)) == 100 and to_int(byte_at(s, 6)) == 95 and to_int(byte_at(s, 7)) == 95
+end
+
+# Canonical lookup key: strip leading `qi_std__` so `qi_std__codec__X` matches `codec__X`.
+func canon_sym(s: Bytes) -> Bytes
+    if starts_with_qi_std_dunder(s) then
+        return bytes_slice(s, 8, byte_count(s) - 8)
+    end
+    return s
+end
+
+func bytes_eq(a: Bytes, b: Bytes) -> Bool
+    var na: Int = byte_count(a)
+    if na != byte_count(b) then
+        return false
+    end
+    var i: Int = 0
+    while i < na do
+        if byte_at(a, i) != byte_at(b, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func bytes_starts_with(s: Bytes, pfx: Bytes) -> Bool
+    var np: Int = byte_count(pfx)
+    if byte_count(s) < np then
+        return false
+    end
+    var i: Int = 0
+    while i < np do
+        if byte_at(s, i) != byte_at(pfx, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func is_ident_ch(c: Int) -> Bool
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+end
+
+func append_bytes_to_buf(dst: Buffer, pos: Int, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        buffer_set(dst, pos + i, byte_at(s, i))
+        i = i + 1
+    end
+    return pos + n
+end
+
+# =============================================================================
+# 1. Compact IFACE Stub Extractor (drops function bodies -> `{ __qlib_stub__ }`)
+# =============================================================================
+
+# Walks `src` bytes skipping comments/strings to find matching `}` for `{` at `open_pos`.
+func find_matching_brace(src: Bytes, open_pos: Int) -> Int
+    var n: Int = byte_count(src)
+    var depth: Int = 0
+    var i: Int = open_pos
+    while i < n do
+        var c: Int = to_int(byte_at(src, i))
+        if c == 34 then
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                if sc == 92 then
+                    i = i + 2
+                else
+                    if sc == 34 then
+                        i = i + 1
+                        break
+                    end
+                    i = i + 1
+                end
+            end
+        else
+            if c == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+                i = i + 2
+                while i < n and to_int(byte_at(src, i)) != 10 do
+                    i = i + 1
+                end
+            else
+                if c == 123 then
+                    depth = depth + 1
+                    i = i + 1
+                else
+                    if c == 125 then
+                        depth = depth - 1
+                        if depth == 0 then
+                            return i
+                        end
+                        i = i + 1
+                    else
+                        i = i + 1
+                    end
+                end
+            end
+        end
+    end
+    return -1
+end
+
+# Extracts compact interface stub source for one concrete EN `qi_std` module.
+# Also appends exported (non-`priv`) function names (NUL-separated) into `stub_names_buf`.
+export func qlib_extract_iface(src: Bytes, stub_names_buf: Buffer, stub_len_box: Buffer) -> Bytes
+    var n: Int = byte_count(src)
+    var out: Buffer = buffer_new(n + 1024)
+    var op: Int = 0
+    var snp: Int = load_int(stub_len_box, 0)
+    var i: Int = 0
+    while i < n do
+        # Find end of current logical line
+        var ls: Int = i
+        while ls < n and (to_int(byte_at(src, ls)) == 32 or to_int(byte_at(src, ls)) == 9 or to_int(byte_at(src, ls)) == 13) do
+            ls = ls + 1
+        end
+        if ls >= n then
+            break
+        end
+        var c0: Int = to_int(byte_at(src, ls))
+        # Skip empty lines & comments
+        if c0 == 10 or (c0 == 47 and ls + 1 < n and to_int(byte_at(src, ls + 1)) == 47) then
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                i = i + 1
+            end
+            if i < n then
+                i = i + 1
+            end
+        else
+            var line_end: Int = ls
+            while line_end < n and to_int(byte_at(src, line_end)) != 10 do
+                line_end = line_end + 1
+            end
+            var line: Bytes = bytes_slice(src, ls, line_end - ls)
+            var is_priv_fn: Bool = bytes_starts_with(line, "priv fun ")
+            var is_pub_fun: Bool = bytes_starts_with(line, "pub fun ")
+            var is_bare_fun: Bool = bytes_starts_with(line, "fun ")
+            if is_priv_fn then
+                # Skip entire `priv fun ... { ... }` block
+                var bp: Int = ls
+                while bp < n and to_int(byte_at(src, bp)) != 123 do
+                    bp = bp + 1
+                end
+                if bp < n then
+                    var close_p: Int = find_matching_brace(src, bp)
+                    if close_p < 0 then
+                        return ""
+                    end
+                    i = close_p + 1
+                else
+                    i = line_end + 1
+                end
+            else
+                if is_pub_fun or is_bare_fun then
+                    # Extract function name and replace body `{ ... }` with `{ __qlib_stub__ }`
+                    var nm_s: Int = ls + 4
+                    if is_pub_fun then
+                        nm_s = ls + 8
+                    end
+                    while nm_s < n and (to_int(byte_at(src, nm_s)) == 32 or to_int(byte_at(src, nm_s)) == 9) do
+                        nm_s = nm_s + 1
+                    end
+                    var nm_e: Int = nm_s
+                    while nm_e < n and is_ident_ch(to_int(byte_at(src, nm_e))) do
+                        nm_e = nm_e + 1
+                    end
+                    if nm_e > nm_s then
+                        snp = append_bytes_to_buf(stub_names_buf, snp, bytes_slice(src, nm_s, nm_e - nm_s))
+                        buffer_set(stub_names_buf, snp, to_byte(0))
+                        snp = snp + 1
+                    end
+                    # Find opening `{` (may span multiple lines!)
+                    var bp2: Int = ls
+                    while bp2 < n and to_int(byte_at(src, bp2)) != 123 do
+                        bp2 = bp2 + 1
+                    end
+                    if bp2 >= n then
+                        return ""
+                    end
+                    var close2: Int = find_matching_brace(src, bp2)
+                    if close2 < 0 then
+                        return ""
+                    end
+                    # Copy signature up to `{`, emit `{ __qlib_stub__ }\n`
+                    var sig_len: Int = bp2 - ls
+                    var si: Int = 0
+                    while si < sig_len do
+                        buffer_set(out, op + si, byte_at(src, ls + si))
+                        si = si + 1
+                    end
+                    op = op + sig_len
+                    op = append_bytes_to_buf(out, op, "{ __qlib_stub__ }\n")
+                    i = close2 + 1
+                else
+                    # Keep struct/enum/const/import/module/policy table verbatim (including multi-line `{ ... }`)
+                    var has_brace: Int = -1
+                    var scan_k: Int = ls
+                    var in_str_l: Bool = false
+                    while scan_k < line_end do
+                        var ck: Int = to_int(byte_at(src, scan_k))
+                        if ck == 34 then
+                            in_str_l = not in_str_l
+                        else
+                            if not in_str_l then
+                                if ck == 47 and scan_k + 1 < line_end and to_int(byte_at(src, scan_k + 1)) == 47 then
+                                    break
+                                end
+                                if ck == 123 then
+                                    has_brace = scan_k
+                                    break
+                                end
+                            end
+                        end
+                        scan_k = scan_k + 1
+                    end
+                    if has_brace >= 0 then
+                        var close3: Int = find_matching_brace(src, has_brace)
+                        if close3 < 0 then
+                            return ""
+                        end
+                        var blk_len: Int = close3 + 1 - ls
+                        var bi: Int = 0
+                        while bi < blk_len do
+                            buffer_set(out, op + bi, byte_at(src, ls + bi))
+                            bi = bi + 1
+                        end
+                        op = op + blk_len
+                        buffer_set(out, op, to_byte(10))
+                        op = op + 1
+                        i = close3 + 1
+                    else
+                        var l_len: Int = line_end - ls
+                        var li: Int = 0
+                        while li < l_len do
+                            buffer_set(out, op + li, byte_at(src, ls + li))
+                            li = li + 1
+                        end
+                        op = op + l_len
+                        buffer_set(out, op, to_byte(10))
+                        op = op + 1
+                        i = line_end + 1
+                    end
+                end
+            end
+        end
+    end
+    store_int(stub_len_box, 0, snp)
+    return buffer_bytes(out, 0, op)
+end
+
+# =============================================================================
+# 2. QLB1 Container Pack & Fail-Closed Verify
+# =============================================================================
+
+# Packs `mod_count` entries described by parallel arrays into a `QLB1` buffer.
+# Entry metadata buffers: `dir_buf` (mod_count * 32B) with offsets relative to `payload_buf` (length `payload_len`).
+export func qlib_pack_buffer(mod_count: Int, qic_sha32: Bytes, dir_rel: Buffer, payload: Buffer, payload_len: Int, out_len_box: Buffer) -> Buffer
+    if mod_count <= 0 or byte_count(qic_sha32) != 32 then
+        store_int(out_len_box, 0, -1)
+        return buffer_new(1)
+    end
+    var dir_sz: Int = mod_count * 32
+    var data_base: Int = 64 + dir_sz
+    var total: Int = data_base + payload_len
+    var buf: Buffer = buffer_new(total + 16)
+    buffer_set(buf, 0, to_byte(81))
+    buffer_set(buf, 1, to_byte(76))
+    buffer_set(buf, 2, to_byte(66))
+    buffer_set(buf, 3, to_byte(49))
+    put_u32_le(buf, 4, 1)
+    put_u32_le(buf, 8, mod_count)
+    put_u32_le(buf, 12, 1)
+    var ki: Int = 0
+    while ki < 32 do
+        buffer_set(buf, 16 + ki, byte_at(qic_sha32, ki))
+        ki = ki + 1
+    end
+    put_i64_le(buf, 48, total)
+    var mi: Int = 0
+    while mi < mod_count do
+        var doff: Int = mi * 32
+        var dst_d: Int = 64 + doff
+        put_u32_le(buf, dst_d + 0, data_base + get_u32_le(dir_rel, doff + 0))
+        put_u32_le(buf, dst_d + 4, get_u32_le(dir_rel, doff + 4))
+        put_u32_le(buf, dst_d + 8, data_base + get_u32_le(dir_rel, doff + 8))
+        put_u32_le(buf, dst_d + 12, get_u32_le(dir_rel, doff + 12))
+        put_u32_le(buf, dst_d + 16, data_base + get_u32_le(dir_rel, doff + 16))
+        put_u32_le(buf, dst_d + 20, get_u32_le(dir_rel, doff + 20))
+        put_u32_le(buf, dst_d + 24, data_base + get_u32_le(dir_rel, doff + 24))
+        put_u32_le(buf, dst_d + 28, get_u32_le(dir_rel, doff + 28))
+        mi = mi + 1
+    end
+    copy_buf(buf, data_base, payload, 0, payload_len)
+    var pcrc: Int = simd_crc32c_hw(0, buf, 64, total - 64)
+    put_u32_le(buf, 60, pcrc)
+    var hcrc: Int = simd_crc32c_hw(0, buf, 0, 56)
+    put_u32_le(buf, 56, hcrc)
+    store_int(out_len_box, 0, total)
+    return buf
+end
+
+# Fail-closed verifier: 0=OK, -1=truncated/size, -2=bad magic/ver, -3=CRC-32C mismatch, -4=qic_sha256 mismatch.
+export func qlib_verify_buf(qbuf: Buffer, qlen: Int, expected_qic_sha32: Bytes) -> Int
+    if qlen < 64 then
+        return -1
+    end
+    if to_int(buffer_get(qbuf, 0)) != 81 or to_int(buffer_get(qbuf, 1)) != 76 or to_int(buffer_get(qbuf, 2)) != 66 or to_int(buffer_get(qbuf, 3)) != 49 then
+        return -2
+    end
+    if get_u32_le(qbuf, 4) != 1 then
+        return -2
+    end
+    var exp_hcrc: Int = get_u32_le(qbuf, 56)
+    if simd_crc32c_hw(0, qbuf, 0, 56) != exp_hcrc then
+        return -3
+    end
+    var total: Int = get_i64_le(qbuf, 48)
+    var mod_cnt: Int = get_u32_le(qbuf, 8)
+    if total != qlen or mod_cnt <= 0 or mod_cnt > 256 or 64 + mod_cnt * 32 > qlen then
+        return -1
+    end
+    var exp_pcrc: Int = get_u32_le(qbuf, 60)
+    if simd_crc32c_hw(0, qbuf, 64, total - 64) != exp_pcrc then
+        return -3
+    end
+    if byte_count(expected_qic_sha32) == 32 then
+        var ki: Int = 0
+        while ki < 32 do
+            if buffer_get(qbuf, 16 + ki) != byte_at(expected_qic_sha32, ki) then
+                return -4
+            end
+            ki = ki + 1
+        end
+    end
+    return 0
+end
+
+export func qlib_mod_count(qbuf: Buffer) -> Int
+    return get_u32_le(qbuf, 8)
+end
+
+export func qlib_find_mod(qbuf: Buffer, stem: Bytes) -> Int
+    var n: Int = get_u32_le(qbuf, 8)
+    var i: Int = 0
+    while i < n do
+        var doff: Int = 64 + i * 32
+        var noff: Int = get_u32_le(qbuf, doff + 0)
+        var nlen: Int = get_u32_le(qbuf, doff + 4)
+        if eq_slice_bytes(qbuf, noff, nlen, stem) then
+            return i
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+export func qlib_mod_iface(qbuf: Buffer, idx: Int) -> Bytes
+    var doff: Int = 64 + idx * 32
+    return buffer_bytes(qbuf, get_u32_le(qbuf, doff + 8), get_u32_le(qbuf, doff + 12))
+end
+
+export func qlib_mod_deps(qbuf: Buffer, idx: Int) -> Bytes
+    var doff: Int = 64 + idx * 32
+    return buffer_bytes(qbuf, get_u32_le(qbuf, doff + 24), get_u32_le(qbuf, doff + 28))
+end
+
+export func qlib_mod_lybc_off(qbuf: Buffer, idx: Int) -> Int
+    return get_u32_le(qbuf, 64 + idx * 32 + 16)
+end
+
+export func qlib_mod_lybc_len(qbuf: Buffer, idx: Int) -> Int
+    return get_u32_le(qbuf, 64 + idx * 32 + 20)
+end
+
+# =============================================================================
+# 3. `.lybc v17` Binary Parser & Function-Level DCE Relocating Linker
+# =============================================================================
+
+func skip_type_ref_off(raw: Buffer, pos: Int, lim: Int) -> Int
+    if pos >= lim then
+        return -1
+    end
+    var tag: Int = to_int(buffer_get(raw, pos))
+    if tag == 6 or tag == 7 or tag == 9 then
+        if pos + 5 > lim then
+            return -1
+        end
+        return pos + 5
+    end
+    return pos + 1
+end
+
+func remap_type_ref_buf(dst: Buffer, dpos: Int, src: Buffer, spos: Int, sid_map: Buffer, lid_map: Buffer) -> Int
+    var tag: Int = to_int(buffer_get(src, spos))
+    buffer_set(dst, dpos, to_byte(tag))
+    if tag == 6 or tag == 9 then
+        var old_sid: Int = get_u32_le(src, spos + 1)
+        var new_sid: Int = load_int(sid_map, old_sid * 8)
+        put_u32_le(dst, dpos + 1, new_sid)
+        return 5
+    end
+    if tag == 7 then
+        var old_lid: Int = get_u32_le(src, spos + 1)
+        var new_lid: Int = load_int(lid_map, old_lid * 8)
+        put_u32_le(dst, dpos + 1, new_lid)
+        return 5
+    end
+    return 1
+end
+
+func type_ref_len(src: Buffer, spos: Int) -> Int
+    var tag: Int = to_int(buffer_get(src, spos))
+    if tag == 6 or tag == 7 or tag == 9 then
+        return 5
+    end
+    return 1
+end
+
+# Parses `.lybc v17` section layout into `meta` (16 * 8 = 128B):
+#   [0]  ver      [8]  hdr_len  [16] entry_fn  [24] sec_cnt
+#   [32] off1     [40] len1     [48] off2      [56] len2
+#   [64] off3     [72] len3     [80] off4      [88] len4
+#   [96] off5     [104] len5    [112] ro_cnt   [120] total_bytes
+func lybc_parse_hdr(raw: Buffer, rlen: Int, meta: Buffer) -> Bool
+    if rlen < 128 then
+        return false
+    end
+    if to_int(buffer_get(raw, 0)) != 76 or to_int(buffer_get(raw, 1)) != 89 or to_int(buffer_get(raw, 2)) != 73 or to_int(buffer_get(raw, 3)) != 66 or to_int(buffer_get(raw, 4)) != 67 or to_int(buffer_get(raw, 5)) != 0 then
+        return false
+    end
+    var ver: Int = get_u16_le(raw, 6)
+    var hdr_len: Int = get_u32_le(raw, 12)
+    var total: Int = get_i64_le(raw, 16)
+    var entry_fn: Int = get_u32_le(raw, 24)
+    var sec_cnt: Int = get_u32_le(raw, 28)
+    if (ver != 16 and ver != 17) or total != rlen or hdr_len > rlen then
+        return false
+    end
+    store_int(meta, 0, ver)
+    store_int(meta, 8, hdr_len)
+    store_int(meta, 16, entry_fn)
+    store_int(meta, 24, sec_cnt)
+    store_int(meta, 32, get_i64_le(raw, 32 + 8))
+    store_int(meta, 40, get_i64_le(raw, 32 + 16))
+    store_int(meta, 48, get_i64_le(raw, 56 + 8))
+    store_int(meta, 56, get_i64_le(raw, 56 + 16))
+    store_int(meta, 64, get_i64_le(raw, 80 + 8))
+    store_int(meta, 72, get_i64_le(raw, 80 + 16))
+    store_int(meta, 80, get_i64_le(raw, 104 + 8))
+    store_int(meta, 88, get_i64_le(raw, 104 + 16))
+    if ver >= 17 and sec_cnt >= 5 and hdr_len >= 152 then
+        store_int(meta, 96, get_i64_le(raw, 128 + 8))
+        store_int(meta, 104, get_i64_le(raw, 128 + 16))
+        store_int(meta, 112, get_u32_le(raw, 128 + 4))
+    else
+        store_int(meta, 96, rlen)
+        store_int(meta, 104, 0)
+        store_int(meta, 112, 0)
+    end
+    store_int(meta, 120, total)
+    return true
+end
+
+# Indexes Sec 2 named records: stores `(rec_off, rec_len, name_off, name_len)` in `tbl` (max_n * 32B).
+func parse_sec2_named(raw: Buffer, off2: Int, len2: Int, tbl: Buffer, max_n: Int, list_tbl: Buffer, max_l: Int, counts: Buffer) -> Bool
+    if len2 < 12 then
+        return false
+    end
+    var named_cnt: Int = get_u32_le(raw, off2 + 4)
+    var list_cnt: Int = get_u32_le(raw, off2 + 8)
+    if named_cnt > max_n or list_cnt > max_l then
+        return false
+    end
+    var p: Int = off2 + 12
+    var lim: Int = off2 + len2
+    var i: Int = 0
+    while i < named_cnt do
+        if p + 4 > lim then
+            return false
+        end
+        var rlen: Int = get_u32_le(raw, p)
+        var rs: Int = p + 4
+        if rs + rlen > lim or rlen < 4 then
+            return false
+        end
+        var nl: Int = get_u32_le(raw, rs)
+        store_int(tbl, i * 32 + 0, rs)
+        store_int(tbl, i * 32 + 8, rlen)
+        store_int(tbl, i * 32 + 16, rs + 4)
+        store_int(tbl, i * 32 + 24, nl)
+        p = rs + rlen
+        i = i + 1
+    end
+    var li: Int = 0
+    while li < list_cnt do
+        if p + 4 > lim then
+            return false
+        end
+        var llen: Int = get_u32_le(raw, p)
+        var ls: Int = p + 4
+        if ls + llen > lim then
+            return false
+        end
+        store_int(list_tbl, li * 16 + 0, ls)
+        store_int(list_tbl, li * 16 + 8, llen)
+        p = ls + llen
+        li = li + 1
+    end
+    store_int(counts, 0, named_cnt)
+    store_int(counts, 8, list_cnt)
+    return true
+end
+
+# Indexes Sec 3 function records: `(rec_off, rec_len, name_off, name_len, code_off, code_len, icnt)` -> 56B/fn.
+func parse_sec3_fns(raw: Buffer, off3: Int, len3: Int, fn_cnt: Int, tbl: Buffer, max_f: Int) -> Bool
+    if fn_cnt > max_f or len3 < 4 then
+        return false
+    end
+    var p: Int = off3 + 4
+    var lim: Int = off3 + len3
+    var i: Int = 0
+    while i < fn_cnt do
+        if p + 4 > lim then
+            return false
+        end
+        var rlen: Int = get_u32_le(raw, p)
+        var rs: Int = p + 4
+        if rs + rlen > lim or rlen < 24 then
+            return false
+        end
+        var nl: Int = get_u32_le(raw, rs)
+        var icnt: Int = get_u32_le(raw, rs + rlen - 20)
+        var coff: Int = get_i64_le(raw, rs + rlen - 16)
+        var clen: Int = get_i64_le(raw, rs + rlen - 8)
+        store_int(tbl, i * 56 + 0, rs)
+        store_int(tbl, i * 56 + 8, rlen)
+        store_int(tbl, i * 56 + 16, rs + 4)
+        store_int(tbl, i * 56 + 24, nl)
+        store_int(tbl, i * 56 + 32, coff)
+        store_int(tbl, i * 56 + 40, clen)
+        store_int(tbl, i * 56 + 48, icnt)
+        p = rs + rlen
+        i = i + 1
+    end
+    return true
+end
+
+# Remaps a Sec 2 named record (`Struct=1`, `Enum=2`, `FnType=3`) into `dst[dpos..]` using `sid_map`/`lid_map`.
+func copy_remap_named_rec(dst: Buffer, dpos: Int, src: Buffer, rs: Int, rlen: Int, sid_map: Buffer, lid_map: Buffer) -> Int
+    var p: Int = rs
+    var lim: Int = rs + rlen
+    var nl: Int = get_u32_le(src, p)
+    var header_copy: Int = 4 + nl + 12 + 1 + 4
+    var kind: Int = to_int(buffer_get(src, p + 4 + nl + 12))
+    var mcnt: Int = get_u32_le(src, p + 4 + nl + 13)
+    var dp: Int = dpos + 4
+    copy_buf(dst, dp, src, p, header_copy)
+    dp = dp + header_copy
+    p = p + header_copy
+    if kind == 1 then
+        var fi: Int = 0
+        while fi < mcnt do
+            var fnl: Int = get_u32_le(src, p)
+            copy_buf(dst, dp, src, p, 4 + fnl)
+            dp = dp + 4 + fnl
+            p = p + 4 + fnl
+            var tl: Int = remap_type_ref_buf(dst, dp, src, p, sid_map, lid_map)
+            dp = dp + tl
+            p = p + type_ref_len(src, p)
+            copy_buf(dst, dp, src, p, 12)
+            dp = dp + 12
+            p = p + 12
+            fi = fi + 1
+        end
+    else
+        if kind == 2 then
+            var vi: Int = 0
+            while vi < mcnt do
+                var vnl: Int = get_u32_le(src, p)
+                copy_buf(dst, dp, src, p, 4 + vnl + 12)
+                dp = dp + 4 + vnl + 12
+                p = p + 4 + vnl + 12
+                var pc: Int = get_u32_le(src, p)
+                put_u32_le(dst, dp, pc)
+                dp = dp + 4
+                p = p + 4
+                var pk: Int = 0
+                while pk < pc do
+                    var tl2: Int = remap_type_ref_buf(dst, dp, src, p, sid_map, lid_map)
+                    dp = dp + tl2
+                    p = p + type_ref_len(src, p)
+                    copy_buf(dst, dp, src, p, 12)
+                    dp = dp + 12
+                    p = p + 12
+                    pk = pk + 1
+                end
+                vi = vi + 1
+            end
+        else
+            # kind == 3: Function schema decl (mcnt params + ret)
+            var pk2: Int = 0
+            while pk2 < mcnt do
+                var tl3: Int = remap_type_ref_buf(dst, dp, src, p, sid_map, lid_map)
+                dp = dp + tl3
+                p = p + type_ref_len(src, p)
+                pk2 = pk2 + 1
+            end
+            var rlt: Int = remap_type_ref_buf(dst, dp, src, p, sid_map, lid_map)
+            dp = dp + rlt
+            p = p + type_ref_len(src, p)
+        end
+    end
+    var out_rlen: Int = dp - (dpos + 4)
+    put_u32_le(dst, dpos, out_rlen)
+    return dp
+end
+
+# Remaps a Sec 3 function record (`name` optionally overwritten by `override_name` if non-empty).
+func copy_remap_fn_rec(dst: Buffer, dpos: Int, src: Buffer, rs: Int, rlen: Int, sid_map: Buffer, lid_map: Buffer, new_coff: Int, new_clen: Int, new_icnt: Int, override_name: Bytes) -> Int
+    var p: Int = rs
+    var nl: Int = get_u32_le(src, p)
+    var dp: Int = dpos + 4
+    if byte_count(override_name) > 0 then
+        var onl: Int = byte_count(override_name)
+        put_u32_le(dst, dp, onl)
+        dp = dp + 4
+        dp = append_bytes_to_buf(dst, dp, override_name)
+    else
+        copy_buf(dst, dp, src, p, 4 + nl)
+        dp = dp + 4 + nl
+    end
+    p = p + 4 + nl
+    copy_buf(dst, dp, src, p, 12)
+    dp = dp + 12
+    p = p + 12
+    var pc: Int = get_u32_le(src, p)
+    put_u32_le(dst, dp, pc)
+    dp = dp + 4
+    p = p + 4
+    var pi: Int = 0
+    while pi < pc do
+        var tl: Int = remap_type_ref_buf(dst, dp, src, p, sid_map, lid_map)
+        dp = dp + tl
+        p = p + type_ref_len(src, p)
+        pi = pi + 1
+    end
+    var rl: Int = remap_type_ref_buf(dst, dp, src, p, sid_map, lid_map)
+    dp = dp + rl
+    p = p + type_ref_len(src, p)
+    var lc: Int = get_u32_le(src, p)
+    put_u32_le(dst, dp, lc)
+    dp = dp + 4
+    p = p + 4
+    var li: Int = 0
+    while li < lc do
+        var tll: Int = remap_type_ref_buf(dst, dp, src, p, sid_map, lid_map)
+        dp = dp + tll
+        p = p + type_ref_len(src, p)
+        li = li + 1
+    end
+    put_u32_le(dst, dp, new_icnt)
+    put_i64_le(dst, dp + 4, new_coff)
+    put_i64_le(dst, dp + 12, new_clen)
+    dp = dp + 20
+    put_u32_le(dst, dpos, dp - (dpos + 4))
+    return dp
+end
+
+# Relocates one function's Sec 4 code bytes in-place inside `dst[doff..doff+clen]`,
+# and pushes any newly-discovered `lib` callee function indices onto `q_buf`.
+func copy_remap_code(
+    dst: Buffer, doff: Int, src: Buffer, soff: Int, clen: Int, icnt: Int,
+    fn_map: Buffer, sid_map: Buffer, lid_map: Buffer, ro_map: Buffer,
+    lib_id: Int, discover_cb_q: Buffer, discover_cnt_box: Buffer, max_q: Int
+) -> Bool
+    copy_buf(dst, doff, src, soff, clen)
+    var p: Int = doff
+    var lim: Int = doff + clen
+    var k: Int = 0
+    while k < icnt do
+        if p >= lim then
+            return false
+        end
+        var op: Int = to_int(buffer_get(dst, p))
+        p = p + 1
+        if op == 1 then
+            if p + 4 > lim then
+                return false
+            end
+            var sl: Int = get_u32_le(dst, p)
+            p = p + 4 + sl
+        else
+            if op == 2 then
+                p = p + 1
+            else
+                if op == 20 or op == 62 then
+                    p = p + 8
+                else
+                    if op == 9 then
+                        var old_fn: Int = get_u32_le(dst, p)
+                        var nf: Int = load_int(fn_map, old_fn * 8)
+                        if nf < 0 and lib_id >= 0 then
+                            var qc: Int = load_int(discover_cnt_box, 0)
+                            if qc >= max_q then
+                                return false
+                            end
+                            store_int(discover_cb_q, qc * 16 + 0, lib_id)
+                            store_int(discover_cb_q, qc * 16 + 8, old_fn)
+                            store_int(discover_cnt_box, 0, qc + 1)
+                        end
+                        put_u32_le(dst, p, nf)
+                        p = p + 8
+                    else
+                        if op == 80 then
+                            var old_fn2: Int = get_u32_le(dst, p + 4)
+                            var nf2: Int = load_int(fn_map, old_fn2 * 8)
+                            if nf2 < 0 and lib_id >= 0 then
+                                var qc2: Int = load_int(discover_cnt_box, 0)
+                                if qc2 >= max_q then
+                                    return false
+                                end
+                                store_int(discover_cb_q, qc2 * 16 + 0, lib_id)
+                                store_int(discover_cb_q, qc2 * 16 + 8, old_fn2)
+                                store_int(discover_cnt_box, 0, qc2 + 1)
+                            end
+                            put_u32_le(dst, p + 4, nf2)
+                            p = p + 12
+                        else
+                            if op == 53 or op == 54 or op == 55 or op == 56 or op == 81 then
+                                var osid: Int = get_u32_le(dst, p)
+                                put_u32_le(dst, p, load_int(sid_map, osid * 8))
+                                p = p + 8
+                            else
+                                if op == 82 then
+                                    var olid: Int = get_u32_le(dst, p)
+                                    put_u32_le(dst, p, load_int(lid_map, olid * 8))
+                                    p = p + 8
+                                else
+                                    if op == 52 then
+                                        var osid2: Int = get_u32_le(dst, p)
+                                        put_u32_le(dst, p, load_int(sid_map, osid2 * 8))
+                                        p = p + 4
+                                    else
+                                        if op == 57 or op == 58 or op == 59 or op == 60 or op == 78 or op == 79 then
+                                            var olid2: Int = get_u32_le(dst, p)
+                                            put_u32_le(dst, p, load_int(lid_map, olid2 * 8))
+                                            p = p + 4
+                                        else
+                                            if op == 103 or op == 105 then
+                                                var oro: Int = get_u32_le(dst, p)
+                                                put_u32_le(dst, p, load_int(ro_map, oro * 8))
+                                                p = p + 4
+                                            else
+                                                if op == 10 or op == 14 or op == 15 or op == 16 or op == 17 or op == 106 then
+                                                    p = p + 4
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if p + 12 > lim then
+            return false
+        end
+        p = p + 12
+        k = k + 1
+    end
+    return p == lim
+end
+
+func find_canon_in_tbl(buf: Buffer, base: Int, tbl: Buffer, cnt: Int, stride: Int, target_canon: Bytes) -> Int
+    var i: Int = 0
+    while i < cnt do
+        var noff: Int = base + load_int(tbl, i * stride + 16)
+        var nlen: Int = load_int(tbl, i * stride + 24)
+        var nm: Bytes = canon_sym(buffer_bytes(buf, noff, nlen))
+        if bytes_eq(nm, target_canon) then
+            return i
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+func find_canon_in_names(names_buf: Buffer, meta_buf: Buffer, cnt: Int, target_canon: Bytes) -> Int
+    var tn: Int = byte_count(target_canon)
+    var i: Int = 0
+    while i < cnt do
+        var noff: Int = load_int(meta_buf, i * 16 + 0)
+        var nlen: Int = load_int(meta_buf, i * 16 + 8)
+        if nlen == tn and eq_slice_bytes(names_buf, noff, nlen, target_canon) then
+            return i
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+func find_exact_in_tbl(buf: Buffer, tbl: Buffer, cnt: Int, stride: Int, target: Bytes) -> Int
+    var i: Int = 0
+    while i < cnt do
+        var noff: Int = load_int(tbl, i * stride + 16)
+        var nlen: Int = load_int(tbl, i * stride + 24)
+        if eq_slice_bytes(buf, noff, nlen, target) then
+            return i
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+func copy_remap_code_flat(
+    dst: Buffer, doff: Int, src: Buffer, soff: Int, clen: Int, icnt: Int,
+    fn_map: Buffer, fnm_base: Int, sid_map: Buffer, sidm_base: Int,
+    lid_map: Buffer, lidm_base: Int, ro_map: Buffer, rom_base: Int,
+    lib_id: Int, discover_cb_q: Buffer, discover_cnt_box: Buffer, max_q: Int
+) -> Bool
+    copy_buf(dst, doff, src, soff, clen)
+    var p: Int = doff
+    var lim: Int = doff + clen
+    var k: Int = 0
+    while k < icnt do
+        if p >= lim then
+            return false
+        end
+        var op: Int = to_int(buffer_get(dst, p))
+        p = p + 1
+        if op == 1 then
+            if p + 4 > lim then
+                return false
+            end
+            var sl: Int = get_u32_le(dst, p)
+            p = p + 4 + sl
+        else
+            if op == 2 then
+                p = p + 1
+            else
+                if op == 20 or op == 62 then
+                    p = p + 8
+                else
+                    if op == 9 then
+                        var old_fn: Int = get_u32_le(dst, p)
+                        var nf: Int = load_int(fn_map, fnm_base + old_fn * 8)
+                        if nf < 0 and lib_id >= 0 then
+                            var qc: Int = load_int(discover_cnt_box, 0)
+                            if qc >= max_q then
+                                return false
+                            end
+                            store_int(discover_cb_q, qc * 16 + 0, lib_id)
+                            store_int(discover_cb_q, qc * 16 + 8, old_fn)
+                            store_int(discover_cnt_box, 0, qc + 1)
+                        end
+                        put_u32_le(dst, p, nf)
+                        p = p + 8
+                    else
+                        if op == 80 then
+                            var old_fn2: Int = get_u32_le(dst, p + 4)
+                            var nf2: Int = load_int(fn_map, fnm_base + old_fn2 * 8)
+                            if nf2 < 0 and lib_id >= 0 then
+                                var qc2: Int = load_int(discover_cnt_box, 0)
+                                if qc2 >= max_q then
+                                    return false
+                                end
+                                store_int(discover_cb_q, qc2 * 16 + 0, lib_id)
+                                store_int(discover_cb_q, qc2 * 16 + 8, old_fn2)
+                                store_int(discover_cnt_box, 0, qc2 + 1)
+                            end
+                            put_u32_le(dst, p + 4, nf2)
+                            p = p + 12
+                        else
+                            if op == 53 or op == 54 or op == 55 or op == 56 or op == 81 then
+                                var osid: Int = get_u32_le(dst, p)
+                                put_u32_le(dst, p, load_int(sid_map, sidm_base + osid * 8))
+                                p = p + 8
+                            else
+                                if op == 82 then
+                                    var olid: Int = get_u32_le(dst, p)
+                                    put_u32_le(dst, p, load_int(lid_map, lidm_base + olid * 8))
+                                    p = p + 8
+                                else
+                                    if op == 52 then
+                                        var osid2: Int = get_u32_le(dst, p)
+                                        put_u32_le(dst, p, load_int(sid_map, sidm_base + osid2 * 8))
+                                        p = p + 4
+                                    else
+                                        if op == 57 or op == 58 or op == 59 or op == 60 or op == 78 or op == 79 then
+                                            var olid2: Int = get_u32_le(dst, p)
+                                            put_u32_le(dst, p, load_int(lid_map, lidm_base + olid2 * 8))
+                                            p = p + 4
+                                        else
+                                            if op == 103 or op == 105 then
+                                                var oro: Int = get_u32_le(dst, p)
+                                                put_u32_le(dst, p, load_int(ro_map, rom_base + oro * 8))
+                                                p = p + 4
+                                            else
+                                                if op == 61 then
+                                                    if p + 2 > lim then
+                                                        return false
+                                                    end
+                                                    var ttag: Int = to_int(buffer_get(dst, p + 1))
+                                                    if ttag == 6 or ttag == 9 then
+                                                        if p + 6 > lim then
+                                                            return false
+                                                        end
+                                                        var osid3: Int = get_u32_le(dst, p + 2)
+                                                        put_u32_le(dst, p + 2, load_int(sid_map, sidm_base + osid3 * 8))
+                                                        p = p + 6
+                                                    else
+                                                        if ttag == 7 then
+                                                            if p + 6 > lim then
+                                                                return false
+                                                            end
+                                                            var olid3: Int = get_u32_le(dst, p + 2)
+                                                            put_u32_le(dst, p + 2, load_int(lid_map, lidm_base + olid3 * 8))
+                                                            p = p + 6
+                                                        else
+                                                            p = p + 2
+                                                        end
+                                                    end
+                                                else
+                                                    if op == 10 or op == 14 or op == 15 or op == 16 or op == 17 or op == 106 then
+                                                        p = p + 4
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if p + 12 > lim then
+            return false
+        end
+        p = p + 12
+        k = k + 1
+    end
+    return p == lim
+end
+
+func remap_type_ref_flat(dst: Buffer, dpos: Int, src: Buffer, spos: Int, sid_map: Buffer, sidm_base: Int, lid_map: Buffer, lidm_base: Int) -> Int
+    var tag: Int = to_int(buffer_get(src, spos))
+    buffer_set(dst, dpos, to_byte(tag))
+    if tag == 6 or tag == 9 then
+        var old_sid: Int = get_u32_le(src, spos + 1)
+        put_u32_le(dst, dpos + 1, load_int(sid_map, sidm_base + old_sid * 8))
+        return 5
+    end
+    if tag == 7 then
+        var old_lid: Int = get_u32_le(src, spos + 1)
+        put_u32_le(dst, dpos + 1, load_int(lid_map, lidm_base + old_lid * 8))
+        return 5
+    end
+    return 1
+end
+
+func copy_remap_named_rec_flat(dst: Buffer, dpos: Int, src: Buffer, rs: Int, rlen: Int, sid_map: Buffer, sidm_base: Int, lid_map: Buffer, lidm_base: Int) -> Int
+    var p: Int = rs
+    var nl: Int = get_u32_le(src, p)
+    var header_copy: Int = 4 + nl + 12 + 1 + 4
+    var kind: Int = to_int(buffer_get(src, p + 4 + nl + 12))
+    var mcnt: Int = get_u32_le(src, p + 4 + nl + 13)
+    var dp: Int = dpos + 4
+    copy_buf(dst, dp, src, p, header_copy)
+    dp = dp + header_copy
+    p = p + header_copy
+    if kind == 1 then
+        var fi: Int = 0
+        while fi < mcnt do
+            var fnl: Int = get_u32_le(src, p)
+            copy_buf(dst, dp, src, p, 4 + fnl)
+            dp = dp + 4 + fnl
+            p = p + 4 + fnl
+            var tl: Int = remap_type_ref_flat(dst, dp, src, p, sid_map, sidm_base, lid_map, lidm_base)
+            dp = dp + tl
+            p = p + type_ref_len(src, p)
+            copy_buf(dst, dp, src, p, 12)
+            dp = dp + 12
+            p = p + 12
+            fi = fi + 1
+        end
+    else
+        if kind == 2 then
+            var vi: Int = 0
+            while vi < mcnt do
+                var vnl: Int = get_u32_le(src, p)
+                copy_buf(dst, dp, src, p, 4 + vnl + 12)
+                dp = dp + 4 + vnl + 12
+                p = p + 4 + vnl + 12
+                var pc: Int = get_u32_le(src, p)
+                put_u32_le(dst, dp, pc)
+                dp = dp + 4
+                p = p + 4
+                var pk: Int = 0
+                while pk < pc do
+                    var tl2: Int = remap_type_ref_flat(dst, dp, src, p, sid_map, sidm_base, lid_map, lidm_base)
+                    dp = dp + tl2
+                    p = p + type_ref_len(src, p)
+                    copy_buf(dst, dp, src, p, 12)
+                    dp = dp + 12
+                    p = p + 12
+                    pk = pk + 1
+                end
+                vi = vi + 1
+            end
+        else
+            var pk2: Int = 0
+            while pk2 < mcnt do
+                var tl3: Int = remap_type_ref_flat(dst, dp, src, p, sid_map, sidm_base, lid_map, lidm_base)
+                dp = dp + tl3
+                p = p + type_ref_len(src, p)
+                pk2 = pk2 + 1
+            end
+            var rlt: Int = remap_type_ref_flat(dst, dp, src, p, sid_map, sidm_base, lid_map, lidm_base)
+            dp = dp + rlt
+            p = p + type_ref_len(src, p)
+        end
+    end
+    put_u32_le(dst, dpos, dp - (dpos + 4))
+    return dp
+end
+
+func copy_remap_fn_rec_flat(dst: Buffer, dpos: Int, src: Buffer, rs: Int, rlen: Int, sid_map: Buffer, sidm_base: Int, lid_map: Buffer, lidm_base: Int, new_coff: Int, new_clen: Int, new_icnt: Int, override_name: Bytes) -> Int
+    var p: Int = rs
+    var nl: Int = get_u32_le(src, p)
+    var dp: Int = dpos + 4
+    if byte_count(override_name) > 0 then
+        var onl: Int = byte_count(override_name)
+        put_u32_le(dst, dp, onl)
+        dp = dp + 4
+        dp = append_bytes_to_buf(dst, dp, override_name)
+    else
+        copy_buf(dst, dp, src, p, 4 + nl)
+        dp = dp + 4 + nl
+    end
+    p = p + 4 + nl
+    copy_buf(dst, dp, src, p, 12)
+    dp = dp + 12
+    p = p + 12
+    var pc: Int = get_u32_le(src, p)
+    put_u32_le(dst, dp, pc)
+    dp = dp + 4
+    p = p + 4
+    var pi: Int = 0
+    while pi < pc do
+        var tl: Int = remap_type_ref_flat(dst, dp, src, p, sid_map, sidm_base, lid_map, lidm_base)
+        dp = dp + tl
+        p = p + type_ref_len(src, p)
+        pi = pi + 1
+    end
+    var rl: Int = remap_type_ref_flat(dst, dp, src, p, sid_map, sidm_base, lid_map, lidm_base)
+    dp = dp + rl
+    p = p + type_ref_len(src, p)
+    var lc: Int = get_u32_le(src, p)
+    put_u32_le(dst, dp, lc)
+    dp = dp + 4
+    p = p + 4
+    var li: Int = 0
+    while li < lc do
+        var tll: Int = remap_type_ref_flat(dst, dp, src, p, sid_map, sidm_base, lid_map, lidm_base)
+        dp = dp + tll
+        p = p + type_ref_len(src, p)
+        li = li + 1
+    end
+    put_u32_le(dst, dp, new_icnt)
+    put_i64_le(dst, dp + 4, new_coff)
+    put_i64_le(dst, dp + 12, new_clen)
+    dp = dp + 20
+    put_u32_le(dst, dpos, dp - (dpos + 4))
+    return dp
+end
+
+func lybc_parse_hdr_at(raw: Buffer, base: Int, rlen: Int, meta: Buffer) -> Bool
+    if rlen < 128 then
+        return false
+    end
+    if to_int(buffer_get(raw, base + 0)) != 76 or to_int(buffer_get(raw, base + 1)) != 89 or to_int(buffer_get(raw, base + 2)) != 73 or to_int(buffer_get(raw, base + 3)) != 66 or to_int(buffer_get(raw, base + 4)) != 67 or to_int(buffer_get(raw, base + 5)) != 0 then
+        return false
+    end
+    var ver: Int = get_u16_le(raw, base + 6)
+    var hdr_len: Int = get_u32_le(raw, base + 12)
+    var total: Int = get_i64_le(raw, base + 16)
+    var entry_fn: Int = get_u32_le(raw, base + 24)
+    var sec_cnt: Int = get_u32_le(raw, base + 28)
+    if (ver != 16 and ver != 17) or total != rlen or hdr_len > rlen then
+        return false
+    end
+    store_int(meta, 0, ver)
+    store_int(meta, 8, hdr_len)
+    store_int(meta, 16, entry_fn)
+    store_int(meta, 24, sec_cnt)
+    store_int(meta, 32, base + get_i64_le(raw, base + 32 + 8))
+    store_int(meta, 40, get_i64_le(raw, base + 32 + 16))
+    store_int(meta, 48, base + get_i64_le(raw, base + 56 + 8))
+    store_int(meta, 56, get_i64_le(raw, base + 56 + 16))
+    store_int(meta, 64, base + get_i64_le(raw, base + 80 + 8))
+    store_int(meta, 72, get_i64_le(raw, base + 80 + 16))
+    store_int(meta, 80, base + get_i64_le(raw, base + 104 + 8))
+    store_int(meta, 88, get_i64_le(raw, base + 104 + 16))
+    if ver >= 17 and sec_cnt >= 5 and hdr_len >= 152 then
+        store_int(meta, 96, base + get_i64_le(raw, base + 128 + 8))
+        store_int(meta, 104, get_i64_le(raw, base + 128 + 16))
+        store_int(meta, 112, get_u32_le(raw, base + 128 + 4))
+    else
+        store_int(meta, 96, base + rlen)
+        store_int(meta, 104, 0)
+        store_int(meta, 112, 0)
+    end
+    store_int(meta, 120, total)
+    return true
+end
+
+func cname_matches_stem(cname: Bytes, qbuf: Buffer, midx: Int) -> Bool
+    var doff: Int = 64 + midx * 32
+    var noff: Int = get_u32_le(qbuf, doff + 0)
+    var nlen: Int = get_u32_le(qbuf, doff + 4)
+    if byte_count(cname) < nlen + 2 then
+        return false
+    end
+    var i: Int = 0
+    while i < nlen do
+        if byte_at(cname, i) != buffer_get(qbuf, noff + i) then
+            return false
+        end
+        i = i + 1
+    end
+    return to_int(byte_at(cname, nlen)) == 95 and to_int(byte_at(cname, nlen + 1)) == 95
+end
+
+# Links `user_lybc` (containing stub functions whose bodies are `{ __qlib_stub__ }`)
+# against the `used_mod_idxs` modules inside verified `qbuf` (`QLB1`).
+# Produces a standard `.lybc v17` in returned Buffer (`out_len_box[0]` = byte length, or <= 0 on error).
+export func qlib_link_user_lybc(
+    qbuf: Buffer,
+    used_mod_csv: Bytes,
+    user_buf: Buffer,
+    user_len: Int,
+    out_len_box: Buffer
+) -> Buffer
+    var umeta: Buffer = buffer_new(128)
+    if not lybc_parse_hdr(user_buf, user_len, umeta) then
+        store_int(out_len_box, 0, -1)
+        return buffer_new(1)
+    end
+    var u_off1: Int = load_int(umeta, 32)
+    var u_len1: Int = load_int(umeta, 40)
+    var u_off2: Int = load_int(umeta, 48)
+    var u_len2: Int = load_int(umeta, 56)
+    var u_off3: Int = load_int(umeta, 64)
+    var u_len3: Int = load_int(umeta, 72)
+    var u_off4: Int = load_int(umeta, 80)
+    var u_len4: Int = load_int(umeta, 88)
+    var u_off5: Int = load_int(umeta, 96)
+    var u_len5: Int = load_int(umeta, 104)
+    var u_ro_cnt: Int = load_int(umeta, 112)
+    var u_entry: Int = load_int(umeta, 16)
+    var u_fn_cnt: Int = get_u32_le(user_buf, 80 + 4)
+
+    var MAX_N: Int = 512
+    var MAX_L: Int = 512
+    var MAX_F: Int = 1024
+    var MAX_RO: Int = 256
+    var MAX_S_BYTES: Int = 262144
+    var MAX_L_BYTES: Int = 65536
+    var MAX_F_BYTES: Int = 524288
+    var MAX_C_BYTES: Int = 1572864
+    var MAX_RO_BYTES: Int = 524288
+    var MAX_NAMES_BYTES: Int = 262144
+    var MAX_OV_BYTES: Int = 65536
+    var u_stbl: Buffer = buffer_new(MAX_N * 32)
+    var u_ltbl: Buffer = buffer_new(MAX_L * 16)
+    var u_cnts: Buffer = buffer_new(16)
+    if not parse_sec2_named(user_buf, u_off2, u_len2, u_stbl, MAX_N, u_ltbl, MAX_L, u_cnts) then
+        store_int(out_len_box, 0, -2)
+        return buffer_new(1)
+    end
+    var u_ncnt: Int = load_int(u_cnts, 0)
+    var u_lcnt: Int = load_int(u_cnts, 8)
+    var u_ftbl: Buffer = buffer_new(MAX_F * 56)
+    if not parse_sec3_fns(user_buf, u_off3, u_len3, u_fn_cnt, u_ftbl, MAX_F) then
+        store_int(out_len_box, 0, -3)
+        return buffer_new(1)
+    end
+
+    # Collect unique module indices from `used_mod_csv` (comma-separated module stems)
+    var MAX_M: Int = 16
+    var m_idxs: Buffer = buffer_new(MAX_M * 8)
+    var m_cnt: Int = 0
+    var cn: Int = byte_count(used_mod_csv)
+    var ci: Int = 0
+    while ci < cn do
+        var cs: Int = ci
+        while ci < cn and to_int(byte_at(used_mod_csv, ci)) != 44 do
+            ci = ci + 1
+        end
+        if ci > cs then
+            var stem: Bytes = bytes_slice(used_mod_csv, cs, ci - cs)
+            var midx: Int = qlib_find_mod(qbuf, stem)
+            if midx < 0 then
+                store_int(out_len_box, 0, -4)
+                return buffer_new(1)
+            end
+            var dup_m: Bool = false
+            var dm: Int = 0
+            while dm < m_cnt do
+                if load_int(m_idxs, dm * 8) == midx then
+                    dup_m = true
+                    break
+                end
+                dm = dm + 1
+            end
+            if not dup_m and m_cnt < MAX_M then
+                store_int(m_idxs, m_cnt * 8, midx)
+                m_cnt = m_cnt + 1
+            end
+        end
+        ci = ci + 1
+    end
+    if m_cnt == 0 then
+        store_int(out_len_box, 0, user_len)
+        return user_buf
+    end
+
+    # Unified output schema tables (start with all user named types, lists, and rodata!)
+    var out_s_buf: Buffer = buffer_new(MAX_S_BYTES)
+    var out_s_pos: Int = 0
+    var out_s_names_buf: Buffer = buffer_new(MAX_NAMES_BYTES)
+    var out_s_names_pos: Int = 0
+    var out_s_cname_meta: Buffer = buffer_new(MAX_N * 16)
+    var out_ncnt: Int = u_ncnt
+    var ui: Int = 0
+    while ui < u_ncnt do
+        var rs: Int = load_int(u_stbl, ui * 32 + 0)
+        var rl: Int = load_int(u_stbl, ui * 32 + 8)
+        if out_s_pos + 4 + rl > MAX_S_BYTES then
+            store_int(out_len_box, 0, -20)
+            return buffer_new(1)
+        end
+        put_u32_le(out_s_buf, out_s_pos, rl)
+        copy_buf(out_s_buf, out_s_pos + 4, user_buf, rs, rl)
+        var u_sname: Bytes = canon_sym(buffer_bytes(user_buf, load_int(u_stbl, ui * 32 + 16), load_int(u_stbl, ui * 32 + 24)))
+        var u_snlen: Int = byte_count(u_sname)
+        if out_s_names_pos + u_snlen > MAX_NAMES_BYTES then
+            store_int(out_len_box, 0, -21)
+            return buffer_new(1)
+        end
+        store_int(out_s_cname_meta, ui * 16 + 0, out_s_names_pos)
+        store_int(out_s_cname_meta, ui * 16 + 8, u_snlen)
+        out_s_names_pos = append_bytes_to_buf(out_s_names_buf, out_s_names_pos, u_sname)
+        out_s_pos = out_s_pos + 4 + rl
+        ui = ui + 1
+    end
+
+    var out_l_buf: Buffer = buffer_new(MAX_L_BYTES)
+    var out_l_pos: Int = 0
+    var out_l_meta: Buffer = buffer_new(MAX_L * 16)
+    var out_lcnt: Int = u_lcnt
+    var uli: Int = 0
+    while uli < u_lcnt do
+        var lrs: Int = load_int(u_ltbl, uli * 16 + 0)
+        var lrl: Int = load_int(u_ltbl, uli * 16 + 8)
+        if out_l_pos + 4 + lrl > MAX_L_BYTES then
+            store_int(out_len_box, 0, -22)
+            return buffer_new(1)
+        end
+        put_u32_le(out_l_buf, out_l_pos, lrl)
+        copy_buf(out_l_buf, out_l_pos + 4, user_buf, lrs, lrl)
+        store_int(out_l_meta, uli * 16 + 0, out_l_pos + 4)
+        store_int(out_l_meta, uli * 16 + 8, lrl)
+        out_l_pos = out_l_pos + 4 + lrl
+        uli = uli + 1
+    end
+
+    var out_ro_buf: Buffer = buffer_new(MAX_RO_BYTES)
+    var out_ro_pos: Int = u_len5
+    var out_ro_cnt: Int = u_ro_cnt
+    if u_len5 > MAX_RO_BYTES or u_ro_cnt > MAX_RO then
+        store_int(out_len_box, 0, -23)
+        return buffer_new(1)
+    end
+    if u_len5 > 0 then
+        copy_buf(out_ro_buf, 0, user_buf, u_off5, u_len5)
+    end
+
+    # Reserve and zero-copy parse each used library module directly inside `qbuf`!
+    var l_meta_all: Buffer = buffer_new(MAX_M * 128)
+    var l_stbl_all: Buffer = buffer_new(MAX_M * MAX_N * 32)
+    var l_ltbl_all: Buffer = buffer_new(MAX_M * MAX_L * 16)
+    var l_ftbl_all: Buffer = buffer_new(MAX_M * MAX_F * 56)
+    var l_ncnt_all: Buffer = buffer_new(MAX_M * 8)
+    var l_lcnt_all: Buffer = buffer_new(MAX_M * 8)
+    var l_fcnt_all: Buffer = buffer_new(MAX_M * 8)
+    var l_sidmap_all: Buffer = buffer_new(MAX_M * MAX_N * 8)
+    var l_lidmap_all: Buffer = buffer_new(MAX_M * MAX_L * 8)
+    var l_romap_all: Buffer = buffer_new(MAX_M * MAX_RO * 8)
+    var l_fnmap_all: Buffer = buffer_new(MAX_M * MAX_F * 8)
+
+    var tmp_st: Buffer = buffer_new(MAX_N * 32)
+    var tmp_lt: Buffer = buffer_new(MAX_L * 16)
+    var tmp_ft: Buffer = buffer_new(MAX_F * 56)
+    var tmp_ct: Buffer = buffer_new(16)
+    var tmp_lm: Buffer = buffer_new(128)
+    var is_new_sid: Buffer = buffer_new(MAX_N * 8)
+    var tmp_lrec: Buffer = buffer_new(64)
+
+    var mi: Int = 0
+    while mi < m_cnt do
+        var midx2: Int = load_int(m_idxs, mi * 8)
+        var loff: Int = qlib_mod_lybc_off(qbuf, midx2)
+        var llen: Int = qlib_mod_lybc_len(qbuf, midx2)
+        if not lybc_parse_hdr_at(qbuf, loff, llen, tmp_lm) then
+            store_int(out_len_box, 0, -5)
+            return buffer_new(1)
+        end
+        copy_buf(l_meta_all, mi * 128, tmp_lm, 0, 128)
+        if not parse_sec2_named(qbuf, load_int(tmp_lm, 48), load_int(tmp_lm, 56), tmp_st, MAX_N, tmp_lt, MAX_L, tmp_ct) then
+            store_int(out_len_box, 0, -6)
+            return buffer_new(1)
+        end
+        var lnc: Int = load_int(tmp_ct, 0)
+        var llc: Int = load_int(tmp_ct, 8)
+        var lfc: Int = get_u32_le(qbuf, loff + 80 + 4)
+        if not parse_sec3_fns(qbuf, load_int(tmp_lm, 64), load_int(tmp_lm, 72), lfc, tmp_ft, MAX_F) then
+            store_int(out_len_box, 0, -7)
+            return buffer_new(1)
+        end
+        store_int(l_ncnt_all, mi * 8, lnc)
+        store_int(l_lcnt_all, mi * 8, llc)
+        store_int(l_fcnt_all, mi * 8, lfc)
+        copy_buf(l_stbl_all, mi * MAX_N * 32, tmp_st, 0, lnc * 32)
+        copy_buf(l_ltbl_all, mi * MAX_L * 16, tmp_lt, 0, llc * 16)
+        copy_buf(l_ftbl_all, mi * MAX_F * 56, tmp_ft, 0, lfc * 56)
+
+        var fnm_base: Int = mi * MAX_F * 8
+        var sidm_base: Int = mi * MAX_N * 8
+        var lidm_base: Int = mi * MAX_L * 8
+        var rom_base: Int = mi * MAX_RO * 8
+
+        var fmi: Int = 0
+        while fmi < lfc do
+            store_int(l_fnmap_all, fnm_base + fmi * 8, -1)
+            fmi = fmi + 1
+        end
+
+        # Pass 1 for named types: assign `out_sid` deduped via real canonical bytes in `out_s_names_buf`!
+        var si: Int = 0
+        while si < lnc do
+            var lno: Int = load_int(tmp_st, si * 32 + 16)
+            var lnl: Int = load_int(tmp_st, si * 32 + 24)
+            var cname: Bytes = canon_sym(buffer_bytes(qbuf, lno, lnl))
+            var found_s: Int = find_canon_in_names(out_s_names_buf, out_s_cname_meta, out_ncnt, cname)
+            if found_s >= 0 then
+                store_int(l_sidmap_all, sidm_base + si * 8, found_s)
+                store_int(is_new_sid, si * 8, 0)
+            else
+                if out_ncnt >= MAX_N then
+                    store_int(out_len_box, 0, -8)
+                    return buffer_new(1)
+                end
+                var clen_nm: Int = byte_count(cname)
+                if out_s_names_pos + clen_nm > MAX_NAMES_BYTES then
+                    store_int(out_len_box, 0, -24)
+                    return buffer_new(1)
+                end
+                store_int(l_sidmap_all, sidm_base + si * 8, out_ncnt)
+                store_int(is_new_sid, si * 8, 1)
+                store_int(out_s_cname_meta, out_ncnt * 16 + 0, out_s_names_pos)
+                store_int(out_s_cname_meta, out_ncnt * 16 + 8, clen_nm)
+                out_s_names_pos = append_bytes_to_buf(out_s_names_buf, out_s_names_pos, cname)
+                out_ncnt = out_ncnt + 1
+            end
+            si = si + 1
+        end
+
+        # Resolve list types (up to 4 nesting levels) before Pass 2 emits named records
+        var lpass: Int = 0
+        while lpass < 4 do
+            var lii: Int = 0
+            while lii < llc do
+                if lpass > 0 and load_int(l_lidmap_all, lidm_base + lii * 8) >= 0 then
+                    lii = lii + 1
+                    continue
+                end
+                if lpass == 0 then
+                    store_int(l_lidmap_all, lidm_base + lii * 8, -1)
+                end
+                var lrs2: Int = load_int(tmp_lt, lii * 16 + 0)
+                var ltag: Int = to_int(buffer_get(qbuf, lrs2))
+                if ltag == 7 then
+                    var inner: Int = get_u32_le(qbuf, lrs2 + 1)
+                    if load_int(l_lidmap_all, lidm_base + inner * 8) < 0 then
+                        lii = lii + 1
+                        continue
+                    end
+                end
+                var out_lt: Int = remap_type_ref_flat(tmp_lrec, 0, qbuf, lrs2, l_sidmap_all, sidm_base, l_lidmap_all, lidm_base)
+                var found_l: Int = -1
+                var flk: Int = 0
+                while flk < out_lcnt do
+                    var o_ls: Int = load_int(out_l_meta, flk * 16 + 0)
+                    var o_ll: Int = load_int(out_l_meta, flk * 16 + 8)
+                    if eq_buf_slices(out_l_buf, o_ls, o_ll, tmp_lrec, 0, out_lt) then
+                        found_l = flk
+                        break
+                    end
+                    flk = flk + 1
+                end
+                if found_l >= 0 then
+                    store_int(l_lidmap_all, lidm_base + lii * 8, found_l)
+                else
+                    if out_lcnt >= MAX_L or out_l_pos + 4 + out_lt > MAX_L_BYTES then
+                        store_int(out_len_box, 0, -9)
+                        return buffer_new(1)
+                    end
+                    put_u32_le(out_l_buf, out_l_pos, out_lt)
+                    copy_buf(out_l_buf, out_l_pos + 4, tmp_lrec, 0, out_lt)
+                    store_int(out_l_meta, out_lcnt * 16 + 0, out_l_pos + 4)
+                    store_int(out_l_meta, out_lcnt * 16 + 8, out_lt)
+                    store_int(l_lidmap_all, lidm_base + lii * 8, out_lcnt)
+                    out_l_pos = out_l_pos + 4 + out_lt
+                    out_lcnt = out_lcnt + 1
+                end
+                lii = lii + 1
+            end
+            lpass = lpass + 1
+        end
+
+        # Verify all list slots resolved
+        var lchk: Int = 0
+        while lchk < llc do
+            if load_int(l_lidmap_all, lidm_base + lchk * 8) < 0 then
+                store_int(out_len_box, 0, -25)
+                return buffer_new(1)
+            end
+            lchk = lchk + 1
+        end
+
+        # Pass 2 for new named types: emit relocated records into `out_s_buf`
+        var si2: Int = 0
+        while si2 < lnc do
+            if load_int(is_new_sid, si2 * 8) == 1 then
+                var s_rs: Int = load_int(tmp_st, si2 * 32 + 0)
+                var s_rl: Int = load_int(tmp_st, si2 * 32 + 8)
+                if out_s_pos + 4 + s_rl + 64 > MAX_S_BYTES then
+                    store_int(out_len_box, 0, -26)
+                    return buffer_new(1)
+                end
+                out_s_pos = copy_remap_named_rec_flat(out_s_buf, out_s_pos, qbuf, s_rs, s_rl, l_sidmap_all, sidm_base, l_lidmap_all, lidm_base)
+            end
+            si2 = si2 + 1
+        end
+
+        # Append lib rodata section verbatim (remapped by offset `ro_base`)
+        var l_ro_cnt: Int = load_int(tmp_lm, 112)
+        var l_len5: Int = load_int(tmp_lm, 104)
+        var ro_base: Int = out_ro_cnt
+        if l_ro_cnt > MAX_RO or out_ro_pos + l_len5 > MAX_RO_BYTES then
+            store_int(out_len_box, 0, -27)
+            return buffer_new(1)
+        end
+        if l_len5 > 0 then
+            copy_buf(out_ro_buf, out_ro_pos, qbuf, load_int(tmp_lm, 96), l_len5)
+            out_ro_pos = out_ro_pos + l_len5
+        end
+        var ri: Int = 0
+        while ri < l_ro_cnt do
+            store_int(l_romap_all, rom_base + ri * 8, ro_base + ri)
+            ri = ri + 1
+        end
+        out_ro_cnt = out_ro_cnt + l_ro_cnt
+        mi = mi + 1
+    end
+
+    # ---- Functions & Code linking (zero-copy BFS function-level DCE!) ----
+    var out_f_buf: Buffer = buffer_new(MAX_F_BYTES)
+    var out_f_pos: Int = 0
+    var out_c_buf: Buffer = buffer_new(MAX_C_BYTES)
+    var out_c_pos: Int = 0
+    var out_ins_cnt: Int = 0
+    var out_fn_cnt: Int = u_fn_cnt
+
+    var u_is_stub: Buffer = buffer_new(MAX_F * 8)
+    var u_stub_mi: Buffer = buffer_new(MAX_F * 8)
+    var u_stub_lfi: Buffer = buffer_new(MAX_F * 8)
+    var ufi: Int = 0
+    while ufi < u_fn_cnt do
+        store_int(u_is_stub, ufi * 8, 0)
+        var u_ic: Int = load_int(u_ftbl, ufi * 56 + 48)
+        var u_coff: Int = load_int(u_ftbl, ufi * 56 + 32)
+        if u_ic == 1 and to_int(buffer_get(user_buf, u_off4 + u_coff)) == 7 then
+            var uno: Int = load_int(u_ftbl, ufi * 56 + 16)
+            var unl: Int = load_int(u_ftbl, ufi * 56 + 24)
+            var ucname: Bytes = canon_sym(buffer_bytes(user_buf, uno, unl))
+            var matched_fi: Int = -1
+            var matched_mi: Int = -1
+            # Pass A: prefer the owning module whose stem matches `<stem>__`
+            var smi: Int = 0
+            while smi < m_cnt do
+                if cname_matches_stem(ucname, qbuf, load_int(m_idxs, smi * 8)) then
+                    var fbase0: Int = smi * MAX_F * 56
+                    var fc0: Int = load_int(l_fcnt_all, smi * 8)
+                    var fi0: Int = 0
+                    while fi0 < fc0 do
+                        var fno0: Int = load_int(l_ftbl_all, fbase0 + fi0 * 56 + 16)
+                        var fnl0: Int = load_int(l_ftbl_all, fbase0 + fi0 * 56 + 24)
+                        if bytes_eq(canon_sym(buffer_bytes(qbuf, fno0, fnl0)), ucname) then
+                            matched_mi = smi
+                            matched_fi = fi0
+                            break
+                        end
+                        fi0 = fi0 + 1
+                    end
+                    if matched_fi >= 0 then
+                        break
+                    end
+                end
+                smi = smi + 1
+            end
+            # Pass B: fallback search across all loaded modules
+            if matched_fi < 0 then
+                smi = 0
+                while smi < m_cnt do
+                    var fbase1: Int = smi * MAX_F * 56
+                    var fc1: Int = load_int(l_fcnt_all, smi * 8)
+                    var fi1: Int = 0
+                    while fi1 < fc1 do
+                        var fno1: Int = load_int(l_ftbl_all, fbase1 + fi1 * 56 + 16)
+                        var fnl1: Int = load_int(l_ftbl_all, fbase1 + fi1 * 56 + 24)
+                        if bytes_eq(canon_sym(buffer_bytes(qbuf, fno1, fnl1)), ucname) then
+                            matched_mi = smi
+                            matched_fi = fi1
+                            break
+                        end
+                        fi1 = fi1 + 1
+                    end
+                    if matched_fi >= 0 then
+                        break
+                    end
+                    smi = smi + 1
+                end
+            end
+            if matched_fi >= 0 then
+                store_int(u_is_stub, ufi * 8, 1)
+                store_int(u_stub_mi, ufi * 8, matched_mi)
+                store_int(u_stub_lfi, ufi * 8, matched_fi)
+                store_int(l_fnmap_all, (matched_mi * MAX_F + matched_fi) * 8, ufi)
+            end
+        end
+        ufi = ufi + 1
+    end
+
+    var seen_fn_names: Buffer = buffer_new(131072)
+    var seen_fn_meta: Buffer = buffer_new(MAX_F * 24)
+    var seen_fn_pos: Int = 0
+    var seen_fn_cnt: Int = 0
+
+    var MAX_Q: Int = 2048
+    var bfs_q: Buffer = buffer_new(MAX_Q * 24)
+    var bfs_cnt_box: Buffer = buffer_new(8)
+    var bfs_head: Int = 0
+    store_int(bfs_cnt_box, 0, 0)
+
+    var out_f_meta_rec_src: Buffer = buffer_new(MAX_F * 8)
+    var out_f_meta_src_fi: Buffer = buffer_new(MAX_F * 8)
+    var out_f_meta_coff: Buffer = buffer_new(MAX_F * 8)
+    var out_f_meta_clen: Buffer = buffer_new(MAX_F * 8)
+    var out_f_meta_icnt: Buffer = buffer_new(MAX_F * 8)
+    var out_f_override_off: Buffer = buffer_new(MAX_F * 8)
+    var out_f_override_len: Buffer = buffer_new(MAX_F * 8)
+    var ov_buf: Buffer = buffer_new(MAX_OV_BYTES)
+    var ov_pos: Int = 0
+
+    var dummy_cnt: Buffer = buffer_new(8)
+    var disc_q: Buffer = buffer_new(1024 * 16)
+    var scan_buf: Buffer = buffer_new(262144)
+    var identity_sid: Buffer = buffer_new(MAX_N * 8)
+    var identity_lid: Buffer = buffer_new(MAX_L * 8)
+    var ii0: Int = 0
+    while ii0 < MAX_N do
+        store_int(identity_sid, ii0 * 8, ii0)
+        ii0 = ii0 + 1
+    end
+    ii0 = 0
+    while ii0 < MAX_L do
+        store_int(identity_lid, ii0 * 8, ii0)
+        ii0 = ii0 + 1
+    end
+
+    ufi = 0
+    while ufi < u_fn_cnt do
+        if load_int(u_is_stub, ufi * 8) == 1 then
+            var smi2: Int = load_int(u_stub_mi, ufi * 8)
+            var slfi2: Int = load_int(u_stub_lfi, ufi * 8)
+            var uno2: Int = load_int(u_ftbl, ufi * 56 + 16)
+            var unl2: Int = load_int(u_ftbl, ufi * 56 + 24)
+            var cname2: Bytes = canon_sym(buffer_bytes(user_buf, uno2, unl2))
+            var cnlen: Int = byte_count(cname2)
+            if seen_fn_pos + cnlen > 131072 or ov_pos + unl2 > MAX_OV_BYTES then
+                store_int(out_len_box, 0, -28)
+                return buffer_new(1)
+            end
+            seen_fn_pos = append_bytes_to_buf(seen_fn_names, seen_fn_pos, cname2)
+            store_int(seen_fn_meta, seen_fn_cnt * 24 + 0, seen_fn_pos - cnlen)
+            store_int(seen_fn_meta, seen_fn_cnt * 24 + 8, cnlen)
+            store_int(seen_fn_meta, seen_fn_cnt * 24 + 16, ufi)
+            seen_fn_cnt = seen_fn_cnt + 1
+            store_int(out_f_override_off, ufi * 8, ov_pos)
+            store_int(out_f_override_len, ufi * 8, unl2)
+            copy_buf(ov_buf, ov_pos, user_buf, uno2, unl2)
+            ov_pos = ov_pos + unl2
+            var bq: Int = load_int(bfs_cnt_box, 0)
+            if bq >= MAX_Q then
+                store_int(out_len_box, 0, -29)
+                return buffer_new(1)
+            end
+            store_int(bfs_q, bq * 24 + 0, smi2)
+            store_int(bfs_q, bq * 24 + 8, slfi2)
+            store_int(bfs_q, bq * 24 + 16, ufi)
+            store_int(bfs_cnt_box, 0, bq + 1)
+            store_int(out_f_meta_rec_src, ufi * 8, smi2)
+            store_int(out_f_meta_src_fi, ufi * 8, slfi2)
+        else
+            var uco: Int = load_int(u_ftbl, ufi * 56 + 32)
+            var ucl: Int = load_int(u_ftbl, ufi * 56 + 40)
+            var uic: Int = load_int(u_ftbl, ufi * 56 + 48)
+            if out_c_pos + ucl > MAX_C_BYTES then
+                store_int(out_len_box, 0, -30)
+                return buffer_new(1)
+            end
+            copy_buf(out_c_buf, out_c_pos, user_buf, u_off4 + uco, ucl)
+            store_int(out_f_meta_rec_src, ufi * 8, -1)
+            store_int(out_f_meta_src_fi, ufi * 8, ufi)
+            store_int(out_f_meta_coff, ufi * 8, out_c_pos)
+            store_int(out_f_meta_clen, ufi * 8, ucl)
+            store_int(out_f_meta_icnt, ufi * 8, uic)
+            out_c_pos = out_c_pos + ucl
+            out_ins_cnt = out_ins_cnt + uic
+        end
+        ufi = ufi + 1
+    end
+
+    # Phase 1: zero-copy BFS discovery of transitive lib callees
+    while bfs_head < load_int(bfs_cnt_box, 0) do
+        var qmi: Int = load_int(bfs_q, bfs_head * 24 + 0)
+        var qlfi: Int = load_int(bfs_q, bfs_head * 24 + 8)
+        bfs_head = bfs_head + 1
+        var ql_off4: Int = load_int(l_meta_all, qmi * 128 + 80)
+        var ft_off_q: Int = (qmi * MAX_F + qlfi) * 56
+        var ql_co: Int = load_int(l_ftbl_all, ft_off_q + 32)
+        var ql_cl: Int = load_int(l_ftbl_all, ft_off_q + 40)
+        var ql_ic: Int = load_int(l_ftbl_all, ft_off_q + 48)
+        var cur_scan: Buffer = scan_buf
+        if ql_cl + 8 > 262144 then
+            cur_scan = buffer_new(ql_cl + 8)
+        end
+        store_int(dummy_cnt, 0, 0)
+        if not copy_remap_code_flat(
+            cur_scan, 0, qbuf, ql_off4 + ql_co, ql_cl, ql_ic,
+            l_fnmap_all, qmi * MAX_F * 8, l_sidmap_all, qmi * MAX_N * 8,
+            l_lidmap_all, qmi * MAX_L * 8, l_romap_all, qmi * MAX_RO * 8,
+            qmi, disc_q, dummy_cnt, 1024
+        ) then
+            store_int(out_len_box, 0, -11)
+            return buffer_new(1)
+        end
+        var dcnt: Int = load_int(dummy_cnt, 0)
+        var di: Int = 0
+        while di < dcnt do
+            var cal_lfi: Int = load_int(disc_q, di * 16 + 8)
+            var existing_nf: Int = load_int(l_fnmap_all, (qmi * MAX_F + cal_lfi) * 8)
+            if existing_nf < 0 then
+                var cno: Int = load_int(l_ftbl_all, (qmi * MAX_F + cal_lfi) * 56 + 16)
+                var cnl: Int = load_int(l_ftbl_all, (qmi * MAX_F + cal_lfi) * 56 + 24)
+                var ccname: Bytes = canon_sym(buffer_bytes(qbuf, cno, cnl))
+                var dedup_fi: Int = -1
+                var sfi: Int = 0
+                while sfi < seen_fn_cnt do
+                    var so2: Int = load_int(seen_fn_meta, sfi * 24 + 0)
+                    var sl2: Int = load_int(seen_fn_meta, sfi * 24 + 8)
+                    if eq_slice_bytes(seen_fn_names, so2, sl2, ccname) then
+                        dedup_fi = load_int(seen_fn_meta, sfi * 24 + 16)
+                        break
+                    end
+                    sfi = sfi + 1
+                end
+                if dedup_fi >= 0 then
+                    store_int(l_fnmap_all, (qmi * MAX_F + cal_lfi) * 8, dedup_fi)
+                else
+                    if out_fn_cnt >= MAX_F then
+                        store_int(out_len_box, 0, -12)
+                        return buffer_new(1)
+                    end
+                    var new_ofi: Int = out_fn_cnt
+                    out_fn_cnt = out_fn_cnt + 1
+                    store_int(l_fnmap_all, (qmi * MAX_F + cal_lfi) * 8, new_ofi)
+                    var cclen: Int = byte_count(ccname)
+                    if seen_fn_pos + cclen > 131072 then
+                        store_int(out_len_box, 0, -31)
+                        return buffer_new(1)
+                    end
+                    seen_fn_pos = append_bytes_to_buf(seen_fn_names, seen_fn_pos, ccname)
+                    store_int(seen_fn_meta, seen_fn_cnt * 24 + 0, seen_fn_pos - cclen)
+                    store_int(seen_fn_meta, seen_fn_cnt * 24 + 8, cclen)
+                    store_int(seen_fn_meta, seen_fn_cnt * 24 + 16, new_ofi)
+                    seen_fn_cnt = seen_fn_cnt + 1
+                    store_int(out_f_meta_rec_src, new_ofi * 8, qmi)
+                    store_int(out_f_meta_src_fi, new_ofi * 8, cal_lfi)
+                    store_int(out_f_override_len, new_ofi * 8, 0)
+                    var bq2: Int = load_int(bfs_cnt_box, 0)
+                    if bq2 >= MAX_Q then
+                        store_int(out_len_box, 0, -32)
+                        return buffer_new(1)
+                    end
+                    store_int(bfs_q, bq2 * 24 + 0, qmi)
+                    store_int(bfs_q, bq2 * 24 + 8, cal_lfi)
+                    store_int(bfs_q, bq2 * 24 + 16, new_ofi)
+                    store_int(bfs_cnt_box, 0, bq2 + 1)
+                end
+            end
+            di = di + 1
+        end
+    end
+
+    # Phase 2: zero-copy relocate code & write Sec 3 records in exact slot order `0..out_fn_cnt-1`
+    var fidx: Int = 0
+    while fidx < out_fn_cnt do
+        var rsrc: Int = load_int(out_f_meta_rec_src, fidx * 8)
+        var sfi2: Int = load_int(out_f_meta_src_fi, fidx * 8)
+        if rsrc < 0 then
+            var urs: Int = load_int(u_ftbl, sfi2 * 56 + 0)
+            var url: Int = load_int(u_ftbl, sfi2 * 56 + 8)
+            var uc_o: Int = load_int(out_f_meta_coff, fidx * 8)
+            var uc_l: Int = load_int(out_f_meta_clen, fidx * 8)
+            var uc_i: Int = load_int(out_f_meta_icnt, fidx * 8)
+            if out_f_pos + 4 + url + 32 > MAX_F_BYTES then
+                store_int(out_len_box, 0, -33)
+                return buffer_new(1)
+            end
+            out_f_pos = copy_remap_fn_rec_flat(out_f_buf, out_f_pos, user_buf, urs, url, identity_sid, 0, identity_lid, 0, uc_o, uc_l, uc_i, "")
+        else
+            var l_off4_2: Int = load_int(l_meta_all, rsrc * 128 + 80)
+            var ft_off_r: Int = (rsrc * MAX_F + sfi2) * 56
+            var lrs3: Int = load_int(l_ftbl_all, ft_off_r + 0)
+            var lrl3: Int = load_int(l_ftbl_all, ft_off_r + 8)
+            var lco3: Int = load_int(l_ftbl_all, ft_off_r + 32)
+            var lcl3: Int = load_int(l_ftbl_all, ft_off_r + 40)
+            var lic3: Int = load_int(l_ftbl_all, ft_off_r + 48)
+            if out_c_pos + lcl3 > MAX_C_BYTES or out_f_pos + 4 + lrl3 + 64 > MAX_F_BYTES then
+                store_int(out_len_box, 0, -34)
+                return buffer_new(1)
+            end
+            store_int(dummy_cnt, 0, 0)
+            if not copy_remap_code_flat(
+                out_c_buf, out_c_pos, qbuf, l_off4_2 + lco3, lcl3, lic3,
+                l_fnmap_all, rsrc * MAX_F * 8, l_sidmap_all, rsrc * MAX_N * 8,
+                l_lidmap_all, rsrc * MAX_L * 8, l_romap_all, rsrc * MAX_RO * 8,
+                -1, disc_q, dummy_cnt, 1
+            ) then
+                store_int(out_len_box, 0, -13)
+                return buffer_new(1)
+            end
+            var ov_len: Int = load_int(out_f_override_len, fidx * 8)
+            var ov_s: Bytes = ""
+            if ov_len > 0 then
+                ov_s = buffer_bytes(ov_buf, load_int(out_f_override_off, fidx * 8), ov_len)
+            end
+            out_f_pos = copy_remap_fn_rec_flat(out_f_buf, out_f_pos, qbuf, lrs3, lrl3, l_sidmap_all, rsrc * MAX_N * 8, l_lidmap_all, rsrc * MAX_L * 8, out_c_pos, lcl3, lic3, ov_s)
+            out_c_pos = out_c_pos + lcl3
+            out_ins_cnt = out_ins_cnt + lic3
+        end
+        fidx = fidx + 1
+    end
+
+    # Assemble final `.lybc v17`
+    var len1: Int = u_len1
+    var len2: Int = 12 + out_s_pos + out_l_pos
+    var len3: Int = 4 + out_f_pos
+    var len4: Int = out_c_pos
+    var len5: Int = out_ro_pos
+    var hdr_len: Int = 152
+    var total_out: Int = hdr_len + len1 + len2 + len3 + len4 + len5
+    var final_buf: Buffer = buffer_new(total_out + 16)
+    buffer_set(final_buf, 0, to_byte(76))
+    buffer_set(final_buf, 1, to_byte(89))
+    buffer_set(final_buf, 2, to_byte(73))
+    buffer_set(final_buf, 3, to_byte(66))
+    buffer_set(final_buf, 4, to_byte(67))
+    buffer_set(final_buf, 5, to_byte(0))
+    put_u16_le(final_buf, 6, 17)
+    put_u16_le(final_buf, 8, 1)
+    put_u16_le(final_buf, 10, 0)
+    put_u32_le(final_buf, 12, hdr_len)
+    put_i64_le(final_buf, 16, total_out)
+    put_u32_le(final_buf, 24, u_entry)
+    put_u32_le(final_buf, 28, 5)
+
+    var off1: Int = hdr_len
+    var off2: Int = off1 + len1
+    var off3: Int = off2 + len2
+    var off4: Int = off3 + len3
+    var off5: Int = off4 + len4
+
+    put_u16_le(final_buf, 32, 1)
+    put_u16_le(final_buf, 34, 0)
+    put_u32_le(final_buf, 36, 1)
+    put_i64_le(final_buf, 40, off1)
+    put_i64_le(final_buf, 48, len1)
+
+    put_u16_le(final_buf, 56, 2)
+    put_u16_le(final_buf, 58, 0)
+    put_u32_le(final_buf, 60, out_ncnt + out_lcnt)
+    put_i64_le(final_buf, 64, off2)
+    put_i64_le(final_buf, 72, len2)
+
+    put_u16_le(final_buf, 80, 3)
+    put_u16_le(final_buf, 82, 0)
+    put_u32_le(final_buf, 84, out_fn_cnt)
+    put_i64_le(final_buf, 88, off3)
+    put_i64_le(final_buf, 96, len3)
+
+    put_u16_le(final_buf, 104, 4)
+    put_u16_le(final_buf, 106, 0)
+    put_u32_le(final_buf, 108, out_ins_cnt)
+    put_i64_le(final_buf, 112, off4)
+    put_i64_le(final_buf, 120, len4)
+
+    put_u16_le(final_buf, 128, 5)
+    put_u16_le(final_buf, 130, 0)
+    put_u32_le(final_buf, 132, out_ro_cnt)
+    put_i64_le(final_buf, 136, off5)
+    put_i64_le(final_buf, 144, len5)
+
+    copy_buf(final_buf, off1, user_buf, u_off1, u_len1)
+    buffer_set(final_buf, off2, to_byte(1))
+    buffer_set(final_buf, off2 + 1, to_byte(0))
+    buffer_set(final_buf, off2 + 2, to_byte(0))
+    buffer_set(final_buf, off2 + 3, to_byte(0))
+    put_u32_le(final_buf, off2 + 4, out_ncnt)
+    put_u32_le(final_buf, off2 + 8, out_lcnt)
+    copy_buf(final_buf, off2 + 12, out_s_buf, 0, out_s_pos)
+    copy_buf(final_buf, off2 + 12 + out_s_pos, out_l_buf, 0, out_l_pos)
+    buffer_set(final_buf, off3, to_byte(1))
+    buffer_set(final_buf, off3 + 1, to_byte(0))
+    buffer_set(final_buf, off3 + 2, to_byte(0))
+    buffer_set(final_buf, off3 + 3, to_byte(0))
+    copy_buf(final_buf, off3 + 4, out_f_buf, 0, out_f_pos)
+    copy_buf(final_buf, off4, out_c_buf, 0, out_c_pos)
+    if len5 > 0 then
+        copy_buf(final_buf, off5, out_ro_buf, 0, len5)
+    end
+    store_int(out_len_box, 0, total_out)
+    return final_buf
+end
