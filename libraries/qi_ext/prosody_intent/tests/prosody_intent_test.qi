@@ -1,0 +1,30 @@
+import qi_ext.prosody_intent as pi
+
+fun main() {
+    // 1. Exclamation with north vs south accent
+    let e1 = pi.分析分句语韵意图("太棒了！", 2, 2, 0, 1, 8800)
+    assert(e1.情绪类ID == 3 && e1.目标半音下限_x100 == 380 && e1.禁instruct2标志 == 0 && e1.推荐参考槽位 == 3)
+    let e2 = pi.分析分句语韵意图("太棒了！", 2, 2, 1, 1, 8800)
+    assert(e2.情绪类ID == 3 && e2.禁instruct2标志 == 1)
+
+    // 2. Irony / Anger / Question / Sad / Calm / Narrative
+    assert(pi.分析分句语韵意图("呵呵，真不错", 3, 1, 0, 1, 8000).情绪类ID == 7)
+    assert(pi.分析分句语韵意图("你凭什么这么做", 4, 1, 0, 1, 8600).情绪类ID == 4)
+    assert(pi.分析分句语韵意图("为什么还没有完成？", 5, 3, 0, 1, 8200).情绪类ID == 6)
+    assert(pi.分析分句语韵意图("哎，算了吧……", 3, 4, 0, 1, 8000).情绪类ID == 5)
+    assert(pi.分析分句语韵意图("你好，请查看说明", 4, 1, 0, 1, 8000).情绪类ID == 2)
+    assert(pi.分析分句语韵意图("今天天气不错。", 4, 1, 0, 1, 7800).情绪类ID == 1)
+
+    // 3. Honest UNKNOWN abstain on conflict / low conf / empty
+    assert(pi.分析分句语韵意图("太好了！唉，算了", 4, 2, 0, 1, 8500).情绪类ID == 0)
+    assert(pi.分析分句语韵意图("今天天气不错。", 4, 1, 0, 1, 4000).情绪类ID == 0)
+    assert(pi.分析分句语韵意图("", 0, 0, 0, 1, 9000).情绪类ID == 0)
+
+    // 4. Real Wusheng CV3 compatibility accidents
+    // Flat gov ref (st_std=184) + exclamation -> REJECT + fallback slot 3
+    let a1 = pi.裁决参考音兼容(pi.参考音兼容帧64(文本情绪ID: 3, 目标半音下限_x100: 380, 要求口音: 1, 请求instruct2: 0, 参考半音标准差_x100: 184, 参考能量动态_x100: 900, 参考口音: 1, 参考信噪比_x10: 260))
+    assert(a1.兼容决策 == 0 && a1.原因码 == 9321 && a1.建议回退槽位 == 3 && a1.禁instruct2标志 == 1)
+    // South ref + instruct2 -> REJECT + lock instruct2 off
+    let a2 = pi.裁决参考音兼容(pi.参考音兼容帧64(文本情绪ID: 3, 目标半音下限_x100: 380, 要求口音: 0, 请求instruct2: 1, 参考半音标准差_x100: 420, 参考能量动态_x100: 1200, 参考口音: 2, 参考信噪比_x10: 250))
+    assert(a2.兼容决策 == 0 && a2.原因码 == 9311 && a2.禁instruct2标志 == 1)
+}

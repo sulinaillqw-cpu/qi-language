@@ -1,0 +1,5 @@
+[package]
+name = "qi_ext_prosody_intent"
+version = "1.0.0"
+edition = "2026"
+description = "Wusheng CV3 Chinese prosody/emotion/anchor contract (48B zero-copy pods, honest UNKNOWN abstain, text-emotion vs ref-audio DNA compatibility, DLUT1 & .qicart v3)."

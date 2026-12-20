@@ -11505,7 +11505,7 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
     out = list_append(out, escape_qi_str(art_sha))
     out = list_append(out, ",\"policy_version\":")
     out = list_append(out, if string_length(policy_ver) > 0 { escape_qi_str(policy_ver) } else { "\"\"" })
-    out = list_append(out, ",\"missing_value_policy\":\"explicit_unknown_abstain\"")
+    out = list_append(out, ",\"missing_value_policy\":\"explicit_unknown_abstain\",\"missing_value\":0")
     out = list_append(out, ",\"capabilities\":{\"declared\":[")
     let cn = string_length(caps_csv)
     let c_pos = 0
@@ -11550,7 +11550,17 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
                         let fw_m = st.ext.pk.pk_fwidth[pfs_m + km]
                         let sg_m = st.ext.pk.pk_fsigned[pfs_m + km]
                         let ft_m = st.ext.pk.pk_fty[pfs_m + km]
-                        out = list_append(out, "{\"name\":" + escape_qi_str(st.ext.pk.pk_fnames[pfs_m + km]) + ",\"type\":" + escape_qi_str(pk_type_name(fw_m, sg_m, ft_m)) + ",\"offset\":" + int_to_string(st.ext.pk.pk_fbyte_off[pfs_m + km]) + ",\"bytes\":" + int_to_string(fw_m) + "}")
+                        let mm_json = ""
+                        if ft_m != 2 && ft_m != 8 {
+                            if fw_m == 1 {
+                                mm_json = if sg_m == 1 { ",\"min\":-128,\"max\":127" } else { ",\"min\":0,\"max\":255" }
+                            } else if fw_m == 2 {
+                                mm_json = if sg_m == 1 { ",\"min\":-32768,\"max\":32767" } else { ",\"min\":0,\"max\":65535" }
+                            } else if fw_m == 4 {
+                                mm_json = if sg_m == 1 { ",\"min\":-2147483648,\"max\":2147483647" } else { ",\"min\":0,\"max\":4294967295" }
+                            }
+                        }
+                        out = list_append(out, "{\"name\":" + escape_qi_str(st.ext.pk.pk_fnames[pfs_m + km]) + ",\"type\":" + escape_qi_str(pk_type_name(fw_m, sg_m, ft_m)) + ",\"offset\":" + int_to_string(st.ext.pk.pk_fbyte_off[pfs_m + km]) + ",\"bytes\":" + int_to_string(fw_m) + mm_json + "}")
                         km = km + 1
                     }
                     out = list_append(out, "]}")

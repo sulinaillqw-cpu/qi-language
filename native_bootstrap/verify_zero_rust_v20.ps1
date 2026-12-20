@@ -56,7 +56,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [2/14] CLI Core Commands & Chinese Bilingual Identity ==="
 & $QiNative --version
 $helpTxt = (& $QiNative --help 2>&1 | Out-String)
-foreach ($reqCmd in @("policy-report", "export-jqf1", "jqc1", "spec-to-replay", "intent-ast", "baremetal-arm64", "cartridge", "physics", "build-qlib", "--no-qlib")) {
+foreach ($reqCmd in @("policy-report", "export-jqf1", "jqc1", "spec-to-replay", "intent-ast", "baremetal-arm64", "cartridge", "physics", "build-qlib", "--no-qlib", "--export-table")) {
     if ($helpTxt -notmatch [regex]::Escape($reqCmd)) { throw "--help missing active subcommand/option: $reqCmd" }
 }
 $ev = (& $QiNative eval "6 * 7").Trim()
@@ -77,8 +77,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/22] All 16/16 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety", "rel_query_guard")) {
+Write-Host "=== [4/23] All 17/17 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety", "rel_query_guard", "prosody_intent")) {
     Write-Host -NoNewline "  $pkg`: "
     $count = switch ($pkg) { 'hanzi5' {6} 'ui_workbench' {2} 'guardrails' {2} 'code_lint' {2} default {1} }
     Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
@@ -960,4 +960,70 @@ try {
     Remove-Item -Recurse -Force $TmpG22 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 22/22 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [23/23] Wusheng CV3 Prosody & Anchor Gate (prosody_intent 26/26 + .qicart v3 + 2/2 DLUT1 --export-table + manifest missing_value/min/max + overlap check) ==="
+Assert-QiReplay 'libraries\qi_ext\prosody_intent\src\lib.qi' 'libraries\qi_ext\prosody_intent\golden_prosody_intent.jsonl' 26 1
+$TmpG23 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g23-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG23 | Out-Null
+try {
+    $piSrc = Join-Path $Root "libraries\qi_ext\prosody_intent\src\lib.qi"
+    foreach ($tbl23 in @(
+        @{ fn = "裁决语韵意图"; tsv = "prosody.tsv" },
+        @{ fn = "裁决参考音兼容"; tsv = "ref_compat.tsv" }
+    )) {
+        $tsvPath = Join-Path $TmpG23 $tbl23.tsv
+        $po23 = (& $QiNative pcc-bench $piSrc --fn $tbl23.fn --items 8192 --export-table $tsvPath 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or ($po23 -notmatch "DLUT1_PCC_OK") -or ($po23 -notmatch "tamper_3of3=PASS") -or ($po23 -notmatch "parity_3way=73/73")) {
+            throw "Gate 23 DLUT1 failed on $($tbl23.fn): $po23"
+        }
+        if (-not (Test-Path $tsvPath)) { throw "Gate 23 missing exported TSV: $tsvPath" }
+        $tsvLines = [System.IO.File]::ReadAllLines($tsvPath, [System.Text.UTF8Encoding]::new($false))
+        if ($tsvLines.Count -lt 74 -or $tsvLines[0] -notmatch "^in0\t.*\tjit_eq\tsimd_eq$") {
+            throw "Gate 23 bad TSV format/count ($($tsvLines.Count)): $($tsvLines[0])"
+        }
+    }
+    $kPriv23 = Join-Path $TmpG23 "pi.priv"
+    $kPub23 = Join-Path $TmpG23 "pi.pub"
+    $cPi = Join-Path $TmpG23 "prosody_intent.qicart"
+    & $QiNative cartridge keygen --private $kPriv23 --public $kPub23 --force | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 23 keygen failed" }
+    & $QiNative cartridge pack --source $piSrc --sign-key $kPriv23 --id prosody-intent --version 1.0.0 --version-seq 1 --format v3 --force --out $cPi | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Gate 23 prosody_intent .qicart v3 pack failed" }
+    $vp23 = (& $QiNative cartridge verify --envelope $cPi --public-key $kPub23 --min-version-seq 1 --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $vp23.ok) { throw "Gate 23 prosody_intent .qicart v3 verify failed: $vp23" }
+
+    $piMan = (& $QiNative bindgen $piSrc --lang manifest-json --policy-version "cv3-prosody-v1" 2>&1 | Out-String) | ConvertFrom-Json
+    $piOutSt = $piMan.structs | Where-Object { $_.name -eq "语韵意图裁决48" -and $_.bytes -eq 48 }
+    $rcOutSt = $piMan.structs | Where-Object { $_.name -eq "参考音兼容裁决48" -and $_.bytes -eq 48 }
+    if ($LASTEXITCODE -ne 0 -or $piMan.missing_value -ne 0 -or $piMan.policy_version -ne "cv3-prosody-v1" -or -not $piOutSt -or -not $rcOutSt) {
+        throw "Gate 23 prosody_intent manifest mismatch: $($piMan | ConvertTo-Json -Compress)"
+    }
+    $ccMan23 = (& $QiNative bindgen (Join-Path $Root "libraries\qi_ext\corpus_contract\src\lib.qi") --lang manifest-json --policy-version "jqc1-v1" 2>&1 | Out-String) | ConvertFrom-Json
+    $caSt23 = $ccMan23.structs | Where-Object { $_.name -eq "CorpusAdmissionOut" }
+    $caMod23 = $caSt23.fields | Where-Object { $_.name -eq "modality" }
+    $caVb23 = $caSt23.fields | Where-Object { $_.name -eq "val_bucket_bp" }
+    if ($LASTEXITCODE -ne 0 -or $ccMan23.missing_value -ne 0 -or $caMod23.min -ne 0 -or $caMod23.max -ne 65535 -or $caVb23.min -ne 0 -or $caVb23.max -ne 4294967295) {
+        throw "Gate 23 corpus_contract min/max manifest mismatch: $($caSt23 | ConvertTo-Json -Compress)"
+    }
+
+    $piRep = (& $QiNative policy-report $piSrc --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $piRep.empty_ranges_count -ne 0 -or $piRep.dead_arms_count -ne 0 -or $piRep.invariant_violations_count -ne 0) {
+        throw "Gate 23 prosody_intent policy-report --strict failed: $($piRep | ConvertTo-Json -Compress)"
+    }
+    $deadPro = Join-Path $TmpG23 "prosody_dead.qi"
+    $ovPro = Join-Path $TmpG23 "prosody_overlap.qi"
+    [System.IO.File]::WriteAllText($deadPro, "公开 策略表 语韵吞没演示(词数: 整数, 标点: 整数) -> 整数 {`n    当 词数 >= 1 => 1`n    当 词数 >= 1, 标点 == 2 => 3`n    默认 => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText($ovPro, "公开 策略表 语韵重叠演示(词数: 整数, 标点: 整数) -> 整数 {`n    当 词数 >= 4 => 1`n    当 词数 >= 2, 标点 == 2 => 3`n    默认 => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $deadRep = (& $QiNative policy-report $deadPro --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $deadRep.dead_arms_count -ne 1) {
+        throw "Gate 23 dead-arm check failed to detect fully swallowed exclaim rule: $($deadRep | ConvertTo-Json -Compress)"
+    }
+    $ovRep = (& $QiNative policy-report $ovPro --json 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $ovRep.overlaps_count -ne 1) {
+        throw "Gate 23 overlap check failed to detect partially overlapping exclaim rule: $($ovRep | ConvertTo-Json -Compress)"
+    }
+    Write-Host "  [WUSHENG_CV3_PROSODY_GATE_OK] prosody_intent=26/26+qicart_v3=VERIFIED dlut1_tsv=2/2(74_rows) manifest_missing_value_minmax=PASS policy_report_strict=PASS dead_arm=$($deadRep.dead_arms_count) overlap=$($ovRep.overlaps_count)"
+} finally {
+    Remove-Item -Recurse -Force $TmpG23 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 23/23 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

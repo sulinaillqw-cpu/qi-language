@@ -6129,7 +6129,7 @@ func print_help() -> Unit
     out_ln("  qi-native intent <chinese_text> [--policy <file.qi>] [--pack <file.hz5p>] | intent-bench")
     out_ln("  qi-native intent-ast <chinese_text> [--emit-qi <out.qi>] [--verify-compile] [--json]")
     out_ln("  qi-native physics <chinese_scene> [--svg out.svg] [--json]")
-    out_ln("  qi-native pcc-bench <policy.qi|file.lybc> [--fn <name>] [--items N] [--iters N] [--out-pcc <file.jinpcc>]")
+    out_ln("  qi-native pcc-bench <policy.qi|file.lybc> [--fn <name>] [--items N] [--iters N] [--out-pcc <file.jinpcc>] [--export-table <out.tsv>]")
     out_ln("  qi-native plan <chinese_text> [--policy <file.qi>] [--out <file.qpln>]")
     out_ln("  qi-native daemon start|stop|status|ping|bench|serve [--idle-secs 300] [--channel NAME]")
     out_ln("  qi-native --daemon [--channel NAME] eval|check|run|build ...")
@@ -6394,7 +6394,7 @@ func cmd_crypto_bench() -> Int
 end
 
 # ---- QI V2.6.0 NATIVE: Universal DLUT1 AVX-512F SIMD JIT + Live .jinpcc Proof Benchmark ----
-func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, simd_iters: Int, scalar_iters: Int) -> Int
+func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, export_tbl: Bytes, simd_iters: Int, scalar_iters: Int) -> Int
     var prog: Buffer = buffer_new(16)
     if ends_with(path, ".lybc") then
         var lb: Buffer = buffer_new(8)
@@ -6530,6 +6530,29 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, sim
     var a_ws: Buffer = buffer_new(32)
     var _ex_t: Int = dlut.dlut_jit_exec_soa(djh, d, in_soa_t, out_soa_t, n_test, p_in_ws, p_out_ws, a_ws)
 
+    var want_tsv: Bool = byte_count(export_tbl) > 0
+    var tsv_buf: Buffer = buffer_new(16)
+    var tsv_pos: Int = 0
+    if want_tsv then
+        tsv_buf = buffer_new((n_in + n_out + 4) * 32 * (n_test + 2) + 1024)
+        var hi: Int = 0
+        while hi < n_in do
+            if hi > 0 then
+                tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t")
+            end
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "in")
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(hi))
+            hi = hi + 1
+        end
+        var ho: Int = 0
+        while ho < n_out do
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\tvm")
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(ho))
+            ho = ho + 1
+        end
+        tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\tjit_eq\tsimd_eq\n")
+    end
+
     var parity_ok: Int = 0
     r_t = 0
     while r_t < n_test do
@@ -6544,7 +6567,8 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, sim
             err_ln(concat2("ERR: VM parity exec failed rc=", int_bytes(rc_vm)))
             return 5
         end
-        if jit.jit_ok(s_jh) then
+        var has_sj: Bool = jit.jit_ok(s_jh)
+        if has_sj then
             var rc_sj: Int = jit.jit_exec_pod_batch(s_jh, 1, in_aos_t, n_in * 8, out_jit_t, n_out * 8, 100000, 0)
             if rc_sj != 0 then
                 dlut.dlut_jit_free(djh)
@@ -6553,23 +6577,98 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, sim
             end
         end
         var o_t: Int = 0
+        var row_jit_eq: Int = 1
+        var row_simd_eq: Int = 1
         while o_t < n_out do
             var v_vm: Int = load_int(out_vm_t, o_t * 8)
             var v_simd: Int = load_int(out_soa_t, o_t * n_test * 8 + r_t * 8)
             if v_vm != v_simd then
+                row_simd_eq = 0
+                var mbuf: Buffer = buffer_new(n_in * 24 + 256)
+                var mp: Int = 0
+                mp = buf_append_bytes(mbuf, mp, "ERR: 3-WAY PARITY MISMATCH (VM vs SIMD) row=")
+                mp = buf_append_bytes(mbuf, mp, int_bytes(r_t))
+                mp = buf_append_bytes(mbuf, mp, " col=")
+                mp = buf_append_bytes(mbuf, mp, int_bytes(o_t))
+                mp = buf_append_bytes(mbuf, mp, " vm=")
+                mp = buf_append_bytes(mbuf, mp, int_bytes(v_vm))
+                mp = buf_append_bytes(mbuf, mp, " simd=")
+                mp = buf_append_bytes(mbuf, mp, int_bytes(v_simd))
+                mp = buf_append_bytes(mbuf, mp, " inputs=[")
+                var mi: Int = 0
+                while mi < n_in do
+                    if mi > 0 then
+                        mp = buf_append_bytes(mbuf, mp, ",")
+                    end
+                    mp = buf_append_bytes(mbuf, mp, int_bytes(load_int(in_aos_t, mi * 8)))
+                    mi = mi + 1
+                end
+                mp = buf_append_bytes(mbuf, mp, "]")
+                err_ln(buffer_bytes(mbuf, 0, mp))
                 dlut.dlut_jit_free(djh)
-                err_ln(concat3("ERR: 3-WAY PARITY MISMATCH row=", int_bytes(r_t), concat2(" col=", int_bytes(o_t))))
                 return 5
             end
-            if jit.jit_ok(s_jh) and load_int(out_jit_t, o_t * 8) != v_simd then
-                dlut.dlut_jit_free(djh)
-                err_ln("ERR: scalar JIT vs SIMD mismatch")
-                return 5
+            if has_sj then
+                var v_jit: Int = load_int(out_jit_t, o_t * 8)
+                if v_jit != v_simd then
+                    row_jit_eq = 0
+                    var mbuf2: Buffer = buffer_new(n_in * 24 + 256)
+                    var mp2: Int = 0
+                    mp2 = buf_append_bytes(mbuf2, mp2, "ERR: 3-WAY PARITY MISMATCH (JIT vs SIMD) row=")
+                    mp2 = buf_append_bytes(mbuf2, mp2, int_bytes(r_t))
+                    mp2 = buf_append_bytes(mbuf2, mp2, " col=")
+                    mp2 = buf_append_bytes(mbuf2, mp2, int_bytes(o_t))
+                    mp2 = buf_append_bytes(mbuf2, mp2, " jit=")
+                    mp2 = buf_append_bytes(mbuf2, mp2, int_bytes(v_jit))
+                    mp2 = buf_append_bytes(mbuf2, mp2, " simd=")
+                    mp2 = buf_append_bytes(mbuf2, mp2, int_bytes(v_simd))
+                    mp2 = buf_append_bytes(mbuf2, mp2, " inputs=[")
+                    var mj: Int = 0
+                    while mj < n_in do
+                        if mj > 0 then
+                            mp2 = buf_append_bytes(mbuf2, mp2, ",")
+                        end
+                        mp2 = buf_append_bytes(mbuf2, mp2, int_bytes(load_int(in_aos_t, mj * 8)))
+                        mj = mj + 1
+                    end
+                    mp2 = buf_append_bytes(mbuf2, mp2, "]")
+                    err_ln(buffer_bytes(mbuf2, 0, mp2))
+                    dlut.dlut_jit_free(djh)
+                    return 5
+                end
             end
             o_t = o_t + 1
         end
+        if want_tsv then
+            var ti: Int = 0
+            while ti < n_in do
+                if ti > 0 then
+                    tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t")
+                end
+                tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(load_int(in_aos_t, ti * 8)))
+                ti = ti + 1
+            end
+            var to: Int = 0
+            while to < n_out do
+                tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t")
+                tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(load_int(out_vm_t, to * 8)))
+                to = to + 1
+            end
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t")
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(row_jit_eq))
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t")
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(row_simd_eq))
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\n")
+        end
         parity_ok = parity_ok + 1
         r_t = r_t + 1
+    end
+    if want_tsv then
+        if fm.write_file_overwrite(export_tbl, buffer_bytes(tsv_buf, 0, tsv_pos)) != 0 then
+            dlut.dlut_jit_free(djh)
+            err_ln(concat2("ERR: failed to write export table: ", export_tbl))
+            return 6
+        end
     end
 
     # 5. Head-to-Head Throughput Benchmark: Universal AVX-512F SIMD DLUT1 vs Scalar W^X JIT!
@@ -9781,6 +9880,7 @@ func main() -> Int
         var pb_si: Int = 2000
         var pb_sc: Int = 200
         var pb_out: Bytes = ""
+        var pb_tsv: Bytes = ""
         var pbi: Int = 2
         while pbi < ac do
             var pba: Bytes = get_arg(pbi)
@@ -9802,8 +9902,13 @@ func main() -> Int
                         pb_out = get_arg(pbi + 1)
                         pbi = pbi + 2
                     else
-                        err_ln(concat2("ERR: invalid pcc-bench argument: ",pba))
-                        return 2
+                        if str_eq(pba, "--export-table") and pbi + 1 < ac then
+                            pb_tsv = get_arg(pbi + 1)
+                            pbi = pbi + 2
+                        else
+                            err_ln(concat2("ERR: invalid pcc-bench argument: ",pba))
+                            return 2
+                        end
                     end
                 end
             end
@@ -9812,7 +9917,7 @@ func main() -> Int
             err_ln("ERR: --items must be 1024..1048576 and --iters 1..1000000")
             return 2
         end
-        return cmd_pcc_bench(pb_path, pb_fn, pb_items, pb_out, pb_si, pb_sc)
+        return cmd_pcc_bench(pb_path, pb_fn, pb_items, pb_out, pb_tsv, pb_si, pb_sc)
     end
     if str_eq(cmd, "plan") and ac >= 2 then
         var pl_txt: Bytes = get_arg(1)
