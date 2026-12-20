@@ -17,51 +17,32 @@
 - **Zero-unsafe core (`qi_cli`, `qi_frontend`, `qi_host_sdk`, `qi_inspection_core`, `lyi_vm`)**: Preserve `#![forbid(unsafe_code)]` across these crates; confine W^X executable-memory emission strictly to `crates/qi_jit`. Package distribution, HTTP Registry serving, and release verification use Ed25519 root-signed `keys.json` with anti-rollback and revocation lists.
 - **No fabricated verification**: Never report untested platforms (physical arm64 / 16 KiB Android devices, macOS/iOS Xcode runs, or external cloud hosts) as verified; separate compile checks from live runtime evidence clearly.
 
-## Zero-Rust Native Qi v2.0 Primary Toolchain & Option A Rust Archive Policy
-- **Primary daily stack (0% Rust, 0% CRT)**:
+## Zero-Rust Native Qi v3.3 Primary Toolchain & Archived Rust Oracle Policy
+- **Primary daily stack (0% Rust, 0% Python, 0% CRT)**:
   - Pure-Qi self-hosted bilingual compiler: `native_bootstrap/qi_compiler/src/*.qi` → `native_bootstrap/out/qic_v2.lybc` (`C2 == C3` SHA-256 fixpoint, native Chinese + English `.lybc v16/v17`).
-  - Pure-Jin zero-Rust native runtime & CLI: `native_bootstrap/jin_runtime/*.lyi` → `native_bootstrap/out/qi-native.exe` & `native_bootstrap/out/qi_runtime_jin.dll` (PE IAT strictly `['kernel32.dll', 'shell32.dll']`, lock-free 64-slot TLS pools, strict W^X x86-64 JIT, official `hanzi5` Projected-SoA/SWAR + 5th-State `SenseSpan`).
-  - Official Chinese Five-State package: `libraries/qi_ext/hanzi5/`.
-- **Option A Frozen Rust Oracle Archive (`v1.9-rust-final` tag on `b857bb0`)**:
-  - Do NOT delete `crates/*.rs` — keep them untouched on disk as the frozen verification oracle / historical reference.
-  - Do NOT add new features to Rust `crates/*.rs` in routine development; build new compiler/runtime features directly in Pure-Qi (`native_bootstrap/qi_compiler/src/`) and Pure-Jin (`native_bootstrap/jin_runtime/`).
-- **Jin `0.42.0+` build notes**: When invoking `F:\lianyi编程语言\bin\lyi.exe` (`build` or `library`), run from `F:\lianyi编程语言` and remove any existing output file first (`D_OUTPUT_EXISTS`). The legacy `0.41.0` `ctx[464]` `.reloc` collision workaround (`--arena-cap-mb 262144`) is fixed in Jin `0.42.0+` (`ctx[7944]`); only `qi_bootstrap_runner.exe` passes `--arena-cap-mb 4096` for its >1 GiB self-compile runtime heap.
+  - Pure-Jin zero-Rust native runtime & CLI (pinned `jin-0.55.2-self-dev / v51.2` in `native_bootstrap/toolchain.lock.json`; `QBP1` bridge also live-verified on `lyi 0.58.0 / v54.0` without `--allow-legacy-unsafe`):
+    - Windows x64: `native_bootstrap/out/qi-native.exe` & `native_bootstrap/out/qi_runtime_jin.dll` (PE IAT strictly `['kernel32.dll', 'shell32.dll']`, lock-free 256-slot TLS pools, strict W^X x86-64 JIT, AVX-512F `DLUT1` + `.jinpcc`).
+    - Linux x64 (`--target linux-x64 --opt=2`): `native_bootstrap/out/libqi_runtime_jin.so` (`72/72` exports, `ldd` only `libc.so.6`) & `native_bootstrap/out/qi-native-linux` (live-verified on WSL2 Ubuntu 6.6 x86_64 via `native_bootstrap/bench/qi_linux_so_probe.lyi`; non-WSL bare-metal Linux & ARM64 Linux not yet verified).
+  - Official libraries: `libraries/qi_std/` (`32/32` tests, 17 EN + 15 ZH modules) and `libraries/qi_ext/` (`15/15` packages, incl. `hanzi5/`, `corpus_contract/`, `crypto_safety/`).
+- **Frozen Rust Oracle Archive (`v1.9-rust-final` tag on `b857bb0`)**:
+  - `crates/*.rs` has been removed from the active working tree; only frozen verification binaries (`qi.exe`, `qi_runtime_capi.dll`) remain under `archive/rust-oracle-v1.9-readonly/` for historical reference / cross-checks.
+  - Build all new compiler/runtime features directly in Pure-Qi (`native_bootstrap/qi_compiler/src/`) and Pure-Jin (`native_bootstrap/jin_runtime/`).
+- **Jin build notes**: When invoking `lyi.exe` (`build` or `library`), run from `$JinRoot` and remove any existing output file first (`D_OUTPUT_EXISTS`). Only `qi_bootstrap_runner.exe` passes `--arena-cap-mb 4096` for its >1 GiB self-compile runtime heap. Upgrading `toolchain.lock.json` to Jin `0.58.0+` will require adding `unsafe` annotations for `--strict-unsafe` (e.g., `qi_runtime_jin_v2.lyi` `raw_global`).
 
 ## Standard Commands (Windows PowerShell)
 ```powershell
-# Primary Zero-Rust Zero-Python Native Qi v2.4 end-to-end verification (strips cargo/rustc & python from PATH!)
+# Primary Zero-Rust Zero-Python Native Qi v3.3 build & 20-gate end-to-end verification
+pwsh -NoProfile -File native_bootstrap/build-native.ps1 -Verify
 pwsh -NoProfile -File native_bootstrap/verify_zero_rust_v20.ps1
+pwsh -NoProfile -File native_bootstrap/verify_correctness.ps1
 
 # Reproducible 0%-Rust 0%-Python Oracle Parity, 6-Category H2H Benchmark & 8-Dimension Audit
 native_bootstrap/out/qi_verify_native.exe all
 
-# --- Frozen Rust Oracle (Option A Archive, tag v1.9-rust-final — reference / cross-check only) ---
-$env:PATH = 'C:\Users\Xiao Lin\.cargo\bin;' + $env:PATH
-
-# Shared VM tests
-cargo test --manifest-path ..\lianyi编程语言\Cargo.toml -p lyi_vm --offline
-
-# Qi workspace full tests
-cargo test --workspace --offline
-
-# 20-gate enterprise verification suite (static CRT)
-$env:RUSTFLAGS = '-C target-feature=+crt-static'
-pwsh -NoProfile -File scripts/verify-enterprise-suite.ps1 -Offline
-
-# Automated moat non-regression gate & reproducible benchmarks (cold-start + hot-path + Jin Tier-2 interop)
-python scripts/verify-no-regression.py --qi-bin target/release/qi.exe --with-release-perf
-pwsh -NoProfile -File scripts/bench/cold-start.ps1
-pwsh -NoProfile -File scripts/bench/run-all.ps1
-pwsh -NoProfile -File scripts/verify-jin-tier2-interop.ps1
-
-# Unix / macOS / Android cross-compile checks
-cargo check -p qi_app_runner --target x86_64-linux-android --offline
-cargo check -p qi_app_runner --target aarch64-linux-android --offline
-cargo check -p qi_jit --target aarch64-linux-android --offline
-cargo build -p qi_wasm --target wasm32-unknown-unknown --release --offline
-
-# Android APK 16 KiB ELF alignment offline check
-python verification/inspection-records/android-device-16kib-check.py --apk dist/qi-inspection-android-431-r2.apk --offline-only
+# --- Archived Rust Oracle (tag v1.9-rust-final — requires checking out historical tag) ---
+# cargo test --manifest-path ..\lianyi编程语言\Cargo.toml -p lyi_vm --offline
+# cargo test --workspace --offline
+# pwsh -NoProfile -File scripts/verify-enterprise-suite.ps1 -Offline
 ```
 
 ## Git Hygiene

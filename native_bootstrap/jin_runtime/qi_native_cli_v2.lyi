@@ -1122,19 +1122,63 @@ func qi_compiler_stamp() -> Bytes
     return concat3("v2:", int_bytes(sz), concat2(":", int_bytes(mt)))
 end
 
+func default_opt_prefix() -> Bytes
+    return "//@@OPT:ver=17,dce=1\n"
+end
+
 func qi_cache_key_for_buf(kind: Bytes, src_buf: Buffer, src_len: Int) -> Bytes
     var stamp: Bytes = qi_compiler_stamp()
     var pfx: Bytes = concat3(kind, "|", concat2(stamp, "|"))
     var plen: Int = byte_count(pfx)
-    var hbuf: Buffer = buffer_new(plen + src_len + 8)
+    var hbuf: Buffer = buffer_new(plen + src_len + 16)
     var pos: Int = buf_append_bytes(hbuf, 0, pfx)
     var i: Int = 0
+    while i + 8 <= src_len do
+        store_int(hbuf, pos + i, load_int(src_buf, i))
+        i = i + 8
+    end
     while i < src_len do
         buffer_set(hbuf, pos + i, buffer_get(src_buf, i))
         i = i + 1
     end
     var dig: Bytes = sha.sha256_digest_buf_bytes(hbuf, 0, plen + src_len)
     return hex_enc32(dig)
+end
+
+func compile_buf_to_prog_cached(src_buf: Buffer, src_len: Int, no_cache: Bool, out_len_box: Buffer) -> Buffer
+    var use_c: Bool = qi_cache_enabled(no_cache)
+    var cpath: Bytes = ""
+    if use_c then
+        var cdir: Bytes = qi_cache_dir()
+        var ckey: Bytes = qi_cache_key_for_buf("lybc", src_buf, src_len)
+        cpath = concat3(cdir, "/", concat2(ckey, ".lybc"))
+        if fs.fs_exists(cpath) then
+            var clb: Buffer = buffer_new(8)
+            var cbuf: Buffer = read_file_buf(cpath, clb)
+            var clen: Int = load_int(clb, 0)
+            if clen > 32 then
+                var chk_p: Buffer = kv.lybc_load_bytes(cbuf, clen)
+                if kv.lybc_ok(chk_p) then
+                    store_int(out_len_box, 0, clen)
+                    return chk_p
+                end
+            end
+        end
+    end
+    var qic: Buffer = load_qic_v2_prog()
+    var bin: Buffer = compile_buf_to_lybc(qic, src_buf, src_len, out_len_box)
+    var blen: Int = load_int(out_len_box, 0)
+    if blen <= 0 then
+        return buffer_new(8)
+    end
+    if use_c and blen > 32 and byte_count(cpath) > 0 then
+        var tmp_p: Bytes = concat2(cpath, ".tmp")
+        var wr: Int = fm.write_file_overwrite(tmp_p, buffer_bytes(bin, 0, blen))
+        if wr == 0 then
+            var _rn: Int = fs.fs_atomic_rename(tmp_p, cpath)
+        end
+    end
+    return kv.lybc_load_bytes(bin, blen)
 end
 
 func compile_buf_to_lybc_cached(src_buf: Buffer, src_len: Int, no_cache: Bool, out_len_box: Buffer) -> Buffer
@@ -1332,19 +1376,17 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
         prog = kv.lybc_load_bytes(abuf, alen)
     else
         var slb: Buffer = buffer_new(8)
-        var sbuf: Buffer = build_bundled_source(src_path, "", slb)
+        var sbuf: Buffer = build_bundled_source(src_path, default_opt_prefix(), slb)
         var slen: Int = load_int(slb, 0)
         if slen <= 0 then
             err_ln("ERR: cannot read source")
             return 2
         end
         var blb: Buffer = buffer_new(8)
-        var bin: Buffer = compile_buf_to_lybc_cached(sbuf, slen, no_cache, blb)
-        var blen: Int = load_int(blb, 0)
-        if blen <= 0 then
+        prog = compile_buf_to_prog_cached(sbuf, slen, no_cache, blb)
+        if load_int(blb, 0) <= 0 then
             return 3
         end
-        prog = kv.lybc_load_bytes(bin, blen)
     end
     if not kv.lybc_ok(prog) then
         err_ln("ERR: invalid .lybc program")
@@ -1659,7 +1701,7 @@ end
 func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, no_cache: Bool) -> Int
     var t_p0: Int = monotonic_ns()
     var slb: Buffer = buffer_new(8)
-    var sbuf: Buffer = build_bundled_source(src_path, "", slb)
+    var sbuf: Buffer = build_bundled_source(src_path, default_opt_prefix(), slb)
     var slen: Int = load_int(slb, 0)
     if slen <= 0 then
         err_ln(concat2("ERR: cannot read source: ", src_path))
@@ -1740,13 +1782,12 @@ func cmd_bench(target_path: Bytes, fn_name: Bytes, iters: Int, arg0: Int, force_
         prog = kv.lybc_load_bytes(raw, load_int(lb, 0))
     else
         var slb: Buffer = buffer_new(8)
-        var sbuf: Buffer = build_bundled_source(target_path, "", slb)
+        var sbuf: Buffer = build_bundled_source(target_path, default_opt_prefix(), slb)
         var blb: Buffer = buffer_new(8)
-        var bin: Buffer = compile_buf_to_lybc_cached(sbuf, load_int(slb, 0), false, blb)
+        prog = compile_buf_to_prog_cached(sbuf, load_int(slb, 0), false, blb)
         if load_int(blb, 0) <= 0 then
             return 3
         end
-        prog = kv.lybc_load_bytes(bin, load_int(blb, 0))
     end
     if not kv.lybc_ok(prog) then
         err_ln("ERR: invalid program")
@@ -1883,7 +1924,7 @@ func cmd_test_dir(target: Bytes, no_cache: Bool) -> Int
             if ends_with(fpath, ".qi") then
                 discovered = discovered + 1
                 var slb: Buffer = buffer_new(8)
-                var sbuf: Buffer = build_bundled_source(fpath, "", slb)
+                var sbuf: Buffer = build_bundled_source(fpath, default_opt_prefix(), slb)
                 var slen: Int = load_int(slb, 0)
                 if slen > 0 then
                     var hit_done: Bool = false
@@ -2715,18 +2756,17 @@ func load_intent_policy_prog(policy_opt: Bytes) -> Buffer
         return buffer_new(8)
     end
     var slb: Buffer = buffer_new(8)
-    var sbuf: Buffer = build_bundled_source(ppath, "", slb)
+    var sbuf: Buffer = build_bundled_source(ppath, default_opt_prefix(), slb)
     var slen: Int = load_int(slb, 0)
     if slen <= 0 then
         return buffer_new(8)
     end
     var blb: Buffer = buffer_new(8)
-    var bbuf: Buffer = compile_buf_to_lybc_cached(sbuf, slen, false, blb)
-    var blen: Int = load_int(blb, 0)
-    if blen <= 0 then
+    var prog_ip: Buffer = compile_buf_to_prog_cached(sbuf, slen, false, blb)
+    if load_int(blb, 0) <= 0 then
         return buffer_new(8)
     end
-    return kv.lybc_load_bytes(bbuf, blen)
+    return prog_ip
 end
 
 func intent_decision_label(lvl: Int) -> Bytes
@@ -2957,20 +2997,18 @@ func cmd_physics(scene: Bytes, svg_out: Bytes, as_json: Bool) -> Int
         return 2
     end
     var slb: Buffer = buffer_new(8)
-    var sbuf: Buffer = build_bundled_source(ppath, "", slb)
+    var sbuf: Buffer = build_bundled_source(ppath, default_opt_prefix(), slb)
     var slen: Int = load_int(slb, 0)
     if slen <= 0 then
         err_ln("ERR: failed to bundle physics_grounding.qi")
         return 2
     end
     var blb: Buffer = buffer_new(8)
-    var bbuf: Buffer = compile_buf_to_lybc_cached(sbuf, slen, false, blb)
-    var blen: Int = load_int(blb, 0)
-    if blen <= 0 then
+    var prog: Buffer = compile_buf_to_prog_cached(sbuf, slen, false, blb)
+    if load_int(blb, 0) <= 0 then
         err_ln("ERR: failed to compile physics_grounding.qi")
         return 1
     end
-    var prog: Buffer = kv.lybc_load_bytes(bbuf, blen)
     if not kv.lybc_ok(prog) then
         err_ln("ERR: failed to load physics_grounding.lybc")
         return 1
@@ -5314,28 +5352,34 @@ end
 func print_help() -> Unit
     out_ln(qi_version_banner())
     out_ln("Usage:")
-    out_ln("  qi-native --version | version")
+    out_ln("  qi-native --version | version | -V")
+    out_ln("  qi-native help | --help | -h")
     out_ln("  qi-native eval <expr_or_code>")
-    out_ln("  qi-native check [--json] [--no-cache] <file.qi>")
-    out_ln("  qi-native build <file.qi> [-o out.lybc] [--artifact-version 16|17] [--no-dce] [--no-cache]")
+    out_ln("  qi-native check [--json] [--diag=zh] [--no-cache] <file.qi>")
+    out_ln("  qi-native fix <file.qi>")
+    out_ln("  qi-native new <dir> | explain <code> | spec | repl | mcp | lsp | fuzz <file.qi>")
+    out_ln("  qi-native build <file.qi> [-o out] [--target lybc|baremetal-x64|baremetal-arm64] [--entry name] [--artifact-version 16|17] [--no-dce] [--no-cache] [--vm-compiler]")
     out_ln("  qi-native run <file.qi> [--bounded] [--max-instructions N] [--timeout-ms N] [--fn name] [--no-cache]")
     out_ln("  qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--arg0 N] [--arg1 N]")
     out_ln("  qi-native test [--no-cache] <dir_or_file>")
+    out_ln("  qi-native policy-report <file.qi> [--json] [--strict]")
+    out_ln("  qi-native replay [--source <file.qi> | --artifact <file.lybc>] --dataset <file.jsonl> [--fn name] [--jobs auto|N] [--json] [--no-cache] [--execute-only]")
+    out_ln("  qi-native spec-to-replay <spec.tsv> --fn <name> [-o <out.jsonl>] [--source <policy.qi>] [--verify]")
+    out_ln("  qi-native export-jqf1 <dir|file.qi|--intent-spec spec.tsv> -o <out.jqf1> [--split ...] [--modality ...] | --verify <file.jqf1>")
+    out_ln("  qi-native jqc1 pack --prompt <p> --body <b> --modality <0..10> --domain <0..10> --quality <bps> [--flags N] [--src S] [--ts T] -o <out.jqcr> | verify <file.jqcr>")
+    out_ln("  qi-native bench <file.qi|file.lybc> [--fn name] [--iters N] [--arg0 N] [--vm]")
+    out_ln("  qi-native audit <file.qi> [--dataset <file.jsonl>]")
+    out_ln("  qi-native fmt <file.qi> [--lang preserve|zh|en] [-o out.qi]")
+    out_ln("  qi-native bindgen <file.qi> [--lang jin-bridge|manifest-json|c|rust|all] [--stdlib-prefix std/] [--policy-version V] [--caps CSV] [--sig-status S] [--key-id ID] [-o out]")
+    out_ln("  qi-native cartridge keygen|pack|verify|inspect ...")
     out_ln("  qi-native hzdoc encode <text> <out.hzdoc> [--soa] | decode <file> [output] | info <doc> | batch <files...>")
     out_ln("  qi-native hzdoc ime [pinyin|wubi] <key|--stdio> [limit]")
     out_ln("  qi-native hzdoc find <file> [pinyin|wubi] <key> | query <file> <index.json> [suggest|pinyin|wubi|text] <key|--stdio> [app] [--sense word] [--image local-file]")
     out_ln("  qi-native hzdoc verify <file> <index.json> | series <file> <index.json> <object> <property> [unit]")
-    out_ln("  qi-native cpu-info")
-    out_ln("  qi-native replay [--source <file.qi> | --artifact <file.lybc>] --dataset <file.jsonl> [--fn name] [--jobs auto|N] [--json] [--execute-only]")
-    out_ln("  qi-native bench <file.qi|file.lybc> [--fn name] [--iters N] [--arg0 N] [--vm]")
-    out_ln("  qi-native audit <file.qi> [--dataset <file.jsonl>]")
-    out_ln("  qi-native fmt <file.qi> [--lang preserve|zh|en] [-o out.qi]")
-    out_ln("  qi-native bindgen <file.qi> [--lang jin-bridge] [--stdlib-prefix std/] [-o out.lyi]")
-    out_ln("  qi-native cartridge verify <file.qicart> <pubkey_hex_or_file> [min_seq]")
-    out_ln("  qi-native crypto-bench")
-    out_ln("  qi-native hanzi5 bench")
-    out_ln("  qi-native intent <chinese_text> [--policy <file.qi>]")
-    out_ln("  qi-native intent-bench")
+    out_ln("  qi-native cpu-info | crypto-bench | hanzi5 bench|lookup|disambig|normalize|fuzzy")
+    out_ln("  qi-native intent <chinese_text> [--policy <file.qi>] [--pack <file.hz5p>] | intent-bench")
+    out_ln("  qi-native intent-ast <chinese_text> [--emit-qi <out.qi>] [--verify-compile] [--json]")
+    out_ln("  qi-native physics <chinese_scene> [--svg out.svg] [--json]")
     out_ln("  qi-native pcc-bench <policy.qi|file.lybc> [--fn <name>] [--items N] [--iters N] [--out-pcc <file.jinpcc>]")
     out_ln("  qi-native plan <chinese_text> [--policy <file.qi>] [--out <file.qpln>]")
     out_ln("  qi-native daemon start|stop|status|ping|bench|serve [--idle-secs 300] [--channel NAME]")
@@ -6866,18 +6910,17 @@ func load_intent_ast_prog() -> Buffer
         return buffer_new(1)
     end
     var slb: Buffer = buffer_new(8)
-    var sbuf: Buffer = build_bundled_source(ppath, "", slb)
+    var sbuf: Buffer = build_bundled_source(ppath, default_opt_prefix(), slb)
     var slen: Int = load_int(slb, 0)
     if slen <= 0 then
         return buffer_new(1)
     end
     var blb: Buffer = buffer_new(8)
-    var bbuf: Buffer = compile_buf_to_lybc_cached(sbuf, slen, false, blb)
-    var blen: Int = load_int(blb, 0)
-    if blen <= 0 then
+    var prog_ia: Buffer = compile_buf_to_prog_cached(sbuf, slen, false, blb)
+    if load_int(blb, 0) <= 0 then
         return buffer_new(1)
     end
-    return kv.lybc_load_bytes(bbuf, blen)
+    return prog_ia
 end
 
 func ia_eval_str_fn(prog: Buffer, fid: Int, text: Bytes, ok_b: Buffer) -> Bytes
@@ -8676,7 +8719,7 @@ func main() -> Int
             return cmd_replay(src_au, "", ds_au, "check_tool_call", 0, false, no_cache_au, true)
         end
         var slb_au: Buffer = buffer_new(8)
-        var sbuf_au: Buffer = build_bundled_source(src_au, "", slb_au)
+        var sbuf_au: Buffer = build_bundled_source(src_au, default_opt_prefix(), slb_au)
         var blb_au: Buffer = buffer_new(8)
         var _bin_au: Buffer = compile_buf_to_lybc_cached(sbuf_au, load_int(slb_au, 0), false, blb_au)
         if load_int(blb_au, 0) <= 0 then

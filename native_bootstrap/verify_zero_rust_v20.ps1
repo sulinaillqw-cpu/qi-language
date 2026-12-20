@@ -55,6 +55,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "=== [2/14] CLI Core Commands & Chinese Bilingual Identity ==="
 & $QiNative --version
+$helpTxt = (& $QiNative --help 2>&1 | Out-String)
+foreach ($reqCmd in @("policy-report", "export-jqf1", "jqc1", "spec-to-replay", "intent-ast", "baremetal-arm64", "cartridge", "physics")) {
+    if ($helpTxt -notmatch [regex]::Escape($reqCmd)) { throw "--help missing active subcommand/option: $reqCmd" }
+}
 $ev = (& $QiNative eval "6 * 7").Trim()
 if ($ev -ne "42") { throw "eval failed: $ev" }
 & $QiNative hanzi5 bench
