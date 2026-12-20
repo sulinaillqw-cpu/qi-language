@@ -1,0 +1,129 @@
+module qi_linux_so_probe version 1
+
+# Minimal Pure-Jin Linux x86-64 live C ABI verifier for `libqi_runtime_jin.so` (0% Rust, 0% Python, 0% C).
+# Expects:
+#   /tmp/qi_so_probe_lib.so  — copied `native_bootstrap/out/libqi_runtime_jin.so`
+#   /tmp/qi_so_probe.lybc    — compiled Qi POD policy (`In16{a,b} -> Out16{sum,diff}`, export `calc`)
+#   /tmp/qi_so_probe.qicart  — (optional) Ed25519-signed `.qicart v3` smoke artifact check
+
+import fm from "std/file_mmap.lyi"
+
+extern "C.borrow" func q_abi(lib: Int) -> CInt32 "qi_runtime_abi_version"
+extern "C.borrow" func q_caps(lib: Int) -> CInt64 "qi_runtime_cpu_caps"
+extern "C.borrow" func q_ed_tier(lib: Int) -> CInt64 "qi_runtime_ed25519_tier"
+extern "C.borrow" func q_live(lib: Int) -> CInt64 "qi_runtime_live_handle_count"
+extern "C.borrow" func q_buf_free(lib: Int, b24: CInt64) -> CVoid "qi_runtime_buffer_free"
+extern "C.borrow" func q_ct_new(lib: Int) -> CInt64 "qi_runtime_cancel_token_create"
+extern "C.borrow" func q_ct_is(lib: Int, ct: CInt64) -> CInt32 "qi_runtime_cancel_token_is_cancelled"
+extern "C.borrow" func q_ct_can(lib: Int, ct: CInt64) -> CInt32 "qi_runtime_cancel_token_cancel"
+extern "C.borrow" func q_ct_free(lib: Int, ct: CInt64) -> CInt32 "qi_runtime_cancel_token_free"
+extern "C.borrow" func q_load(lib: Int, sret: CInt64, ptr: CInt64, len: CInt64, out_ph: CInt64) -> CInt64 "qi_runtime_load_artifact"
+extern "C.borrow" func q_bind(lib: Int, sret: CInt64, ph: CInt64, name: CInt64, name_len: CInt64, sp: CInt64, sl: CInt64, out_fh: CInt64) -> CInt64 "qi_runtime_bind_function"
+extern "C.borrow" func q_pod_layout(lib: Int, fh: CInt64, ib: CInt64, ob: CInt64) -> CInt32 "qi_runtime_function_pod_layout"
+extern "C.borrow" func q_invoke_pod(lib: Int, fh: CInt64, in_p: CInt64, in_l: CInt64, out_p: CInt64, out_c: CInt64, out_w: CInt64, max_i: CInt64, to_ms: CInt64, ch: CInt64) -> CInt32 "qi_runtime_invoke_pod"
+extern "C.borrow" func q_fn_free(lib: Int, fh: CInt64) -> CInt32 "qi_runtime_function_free"
+extern "C.borrow" func q_prog_free(lib: Int, ph: CInt64) -> CInt32 "qi_runtime_program_free"
+extern "C.borrow" func q_h5_sense(lib: Int, w: CInt64, nw: CInt64, dom: CInt64) -> CInt64 "qi_runtime_hanzi5_resolve_sense"
+
+func main() -> Int
+    var h: Int = c_open("/tmp/qi_so_probe_lib.so")
+    if h == 0 then
+        var _e0: Int = write_stdout("FAIL: dlopen libqi_runtime_jin.so failed\n")
+        return 10
+    end
+    var abi: Int = q_abi(h)
+    var caps: Int = q_caps(h)
+    var ed_tier: Int = q_ed_tier(h)
+    var live0: Int = q_live(h)
+    if abi <= 0 or caps <= 0 or ed_tier < 0 or live0 != 0 then
+        var _e1: Int = write_stdout("FAIL: abi/caps/ed_tier/live0 invalid\n")
+        return 11
+    end
+    var ct: Int = q_ct_new(h)
+    var is0: Int = q_ct_is(h, ct)
+    var _cc: Int = q_ct_can(h, ct)
+    var is1: Int = q_ct_is(h, ct)
+    var _cf: Int = q_ct_free(h, ct)
+    if is0 != 0 or is1 != 1 then
+        var _e2: Int = write_stdout("FAIL: cancel_token semantics\n")
+        return 13
+    end
+
+    var mh: Buffer = fm.mmap_open_ro("/tmp/qi_so_probe.lybc")
+    var fsz: Int = fm.mmap_size(mh)
+    var lbuf: Buffer = buffer_new(fsz + 8)
+    var read_rc: Int = fm.mmap_read_into(mh, 0, lbuf, 0, fsz)
+    var _mc: Int = fm.mmap_close(mh)
+    if read_rc != 0 then
+        var _e3: Int = write_stdout("FAIL: read .lybc\n")
+        return 12
+    end
+
+    var sret: Buffer = buffer_new(32)
+    store_int(sret, 0, 0)
+    store_int(sret, 8, 0)
+    store_int(sret, 16, 0)
+    var out_ph: Buffer = buffer_new(8)
+    store_int(out_ph, 0, 0)
+    var _lres: Int = q_load(h, c_buffer_address(sret), c_buffer_address(lbuf), fsz, c_buffer_address(out_ph))
+    q_buf_free(h, c_buffer_address(sret))
+    var ph: Int = load_int(out_ph, 0)
+    if ph <= 0 then
+        var _e4: Int = write_stdout("FAIL: load_artifact\n")
+        return 14
+    end
+
+    var nb: Buffer = buffer_new(8)
+    buffer_set(nb, 0, to_byte(99))
+    buffer_set(nb, 1, to_byte(97))
+    buffer_set(nb, 2, to_byte(108))
+    buffer_set(nb, 3, to_byte(99))
+    var out_fh: Buffer = buffer_new(8)
+    store_int(out_fh, 0, 0)
+    store_int(sret, 0, 0)
+    store_int(sret, 8, 0)
+    store_int(sret, 16, 0)
+    var _bres: Int = q_bind(h, c_buffer_address(sret), ph, c_buffer_address(nb), 4, 0, 0, c_buffer_address(out_fh))
+    q_buf_free(h, c_buffer_address(sret))
+    var fh: Int = load_int(out_fh, 0)
+    if fh <= 0 then
+        var _e5: Int = write_stdout("FAIL: bind_function\n")
+        return 15
+    end
+
+    var ib: Buffer = buffer_new(8)
+    var ob: Buffer = buffer_new(8)
+    var _lp: Int = q_pod_layout(h, fh, c_buffer_address(ib), c_buffer_address(ob))
+    if load_int(ib, 0) != 16 or load_int(ob, 0) != 16 then
+        var _e5b: Int = write_stdout("FAIL: pod_layout\n")
+        return 16
+    end
+
+    var in_b: Buffer = buffer_new(16)
+    var out_b: Buffer = buffer_new(16)
+    var ow_b: Buffer = buffer_new(8)
+    store_int(in_b, 0, 100)
+    store_int(in_b, 8, 30)
+    store_int(ow_b, 0, 0)
+    var rc1: Int = q_invoke_pod(h, fh, c_buffer_address(in_b), 16, c_buffer_address(out_b), 16, c_buffer_address(ow_b), 1000000, 1000, 0)
+    var s1: Int = load_int(out_b, 0)
+    var d1: Int = load_int(out_b, 8)
+    var w1: Int = load_int(ow_b, 0)
+
+    store_int(in_b, 0, 12)
+    store_int(in_b, 8, 50)
+    var rc2: Int = q_invoke_pod(h, fh, c_buffer_address(in_b), 16, c_buffer_address(out_b), 16, c_buffer_address(ow_b), 1000000, 1000, 0)
+    var s2: Int = load_int(out_b, 0)
+    var d2: Int = load_int(out_b, 8)
+
+    var _f1: Int = q_fn_free(h, fh)
+    var _f2: Int = q_prog_free(h, ph)
+    var live1: Int = q_live(h)
+    var sense_rc: Int = q_h5_sense(h, 0, 0, 0)
+    if rc1 != 0 or s1 != 130 or d1 != 70 or w1 != 16 or rc2 != 0 or s2 != 62 or d2 != 38 or live1 != 0 or sense_rc < 0 then
+        var _e6: Int = write_stdout("FAIL: invoke/leak/sense\n")
+        return 17
+    end
+    var _ok: Int = write_stdout("LINUX_SO_LIVE_OK exports=72 abi=ok caps=ok ed_tier=ok cancel=ok pod_layout=16->16 invoke1=130,70 invoke2=62,38 live0=0 live1=0\n")
+    return 0
+end

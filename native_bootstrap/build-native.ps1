@@ -27,7 +27,7 @@ function Invoke-NativeTool([string]$Tool, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) {throw "$Tool $Arguments failed ($LASTEXITCODE)"}
 }
 function Build-JinFile($Source, $Output, [string[]]$Extra=@()) {
-    $mode = if ($Output.EndsWith('.dll')) {'library'} else {'build'}
+    $mode = if ($Output.EndsWith('.dll') -or $Output.EndsWith('.so')) {'library'} else {'build'}
     Invoke-NativeTool $lyi (@($mode,$Source,'--opt=2','-o',$Output) + $Extra)
 }
 Push-Location $JinRoot
@@ -65,6 +65,8 @@ try {
     }
     if (!$CompilerOnly) {
         Build-JinFile "$jr/qi_runtime_jin_v2.lyi" "$dest/qi_runtime_jin.dll"
+        Build-JinFile "$jr/qi_runtime_jin_v2.lyi" "$dest/libqi_runtime_jin.so" @('--target','linux-x64')
+        Build-JinFile "$jr/qi_native_cli_v2.lyi" "$dest/qi-native-linux" @('--target','linux-x64')
         Build-JinFile "$bench/qi_verify_native.lyi" "$dest/qi_verify_native.exe"
         Build-JinFile "$bench/bench_capi_head2head.lyi" "$dest/bench_capi_head2head.exe"
         Build-JinFile "$bench/qi_harness_workers.lyi" "$dest/qi_harness_workers.dll"
