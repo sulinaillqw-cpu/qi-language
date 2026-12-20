@@ -149,6 +149,11 @@ export func jqc1_verify_record(buf: Buffer, off: Int, avail_len: Int) -> Int
     if jqc1_get_u16_le(buf, off + 4) != 1 then
         return -2
     end
+    var exp_hcrc: Int = jqc1_get_u32_le(buf, off + 56)
+    var act_hcrc: Int = simd_crc32c_hw(0, buf, off, 56)
+    if act_hcrc != exp_hcrc then
+        return -3
+    end
     var modality: Int = jqc1_get_u16_le(buf, off + 6)
     var quality_bp: Int = jqc1_get_u16_le(buf, off + 8)
     var flags: Int = jqc1_get_u16_le(buf, off + 10)
@@ -162,11 +167,6 @@ export func jqc1_verify_record(buf: Buffer, off: Int, avail_len: Int) -> Int
     var total: Int = 64 + plen + blen
     if plen < 0 or blen < 0 or total > 262144 or total > avail_len then
         return -1
-    end
-    var exp_hcrc: Int = jqc1_get_u32_le(buf, off + 56)
-    var act_hcrc: Int = simd_crc32c_hw(0, buf, off, 56)
-    if act_hcrc != exp_hcrc then
-        return -3
     end
     var exp_pcrc: Int = jqc1_get_u32_le(buf, off + 60)
     var act_pcrc: Int = simd_crc32c_hw(0, buf, off + 64, plen + blen)
