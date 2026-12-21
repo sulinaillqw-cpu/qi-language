@@ -1759,12 +1759,15 @@ fun pol_extract_conj_bounds(toks: List<Tok>, s: Int, e: Int, ln: Int) -> PolBoun
                 }
             } else if !matched && lp.ok && pe - lp.next_pos >= 2 {
                 let opk = toks[lp.next_pos].k
-                if opk == 31 || opk == 33 || opk == 34 || opk == 35 || opk == 36 {
+                if opk == 31 || opk == 32 || opk == 33 || opk == 34 || opk == 35 || opk == 36 {
                     let vo = pol_parse_int_lit(toks, lp.next_pos + 1, pe)
                     if vo.ok {
                         let cv = vo.v
                         if opk == 31 {
                             bounds = pol_merge_bound(bounds, lp.name, true, cv, true, cv)
+                            matched = true
+                        } else if opk == 32 {
+                            bounds = pol_merge_bound(bounds, "@ne:" + lp.name + ":" + int_to_string(cv), true, cv, true, cv)
                             matched = true
                         } else if opk == 36 {
                             bounds = pol_merge_bound(bounds, lp.name, true, cv, false, 0)
@@ -1795,9 +1798,91 @@ fun pol_extract_conj_bounds(toks: List<Tok>, s: Int, e: Int, ln: Int) -> PolBoun
         if bb.has_lo && bb.has_hi && bb.lo > bb.hi {
             return PolBoundRes(ok: false, err: "QI4801: empty/contradictory range in policy table arm at line " + int_to_string(ln) + " for '" + bb.v + "' (策略表条件区间为空/自相矛盾: [" + int_to_string(bb.lo) + ".." + int_to_string(bb.hi) + "])", exact: false, bounds: bounds)
         }
+        if pol_starts_with(bb.v, "@ne:") && bb.has_lo && bb.has_hi && bb.lo == bb.hi {
+            let base_ne = pol_ne_base_name(bb.v)
+            let ci = 0
+            while ci < list_length(bounds) {
+                let cb = bounds[ci]
+                if cb.v == base_ne && cb.has_lo && cb.has_hi && cb.lo == cb.hi && cb.lo == bb.lo {
+                    return PolBoundRes(ok: false, err: "QI4801: contradictory equality/inequality in policy table arm at line " + int_to_string(ln) + " for '" + base_ne + "' (策略表条件自相矛盾: 等于且不等于 " + int_to_string(bb.lo) + ")", exact: false, bounds: bounds)
+                }
+                ci = ci + 1
+            }
+        }
         bi = bi + 1
     }
     return PolBoundRes(ok: true, err: "", exact: exact, bounds: bounds)
+}
+
+fun pol_ne_base_name(s: String) -> String {
+    let n = string_length(s)
+    if n <= 4 || !pol_starts_with(s, "@ne:") { return "" }
+    let i = n - 1
+    while i > 4 {
+        if string_char_at(s, i) == 58 {
+            return string_slice_chars(s, 4, i)
+        }
+        i = i - 1
+    }
+    return ""
+}
+
+fun pol_bound_subsumes(eb: PolBound, lb: PolBound) -> Bool {
+    if lb.v == eb.v {
+        if pol_starts_with(eb.v, "@maskne:") || pol_starts_with(eb.v, "@modne:") {
+            return eb.has_lo && eb.has_hi && lb.has_lo && lb.has_hi && eb.lo == eb.hi && lb.lo == lb.hi && eb.lo == lb.lo
+        }
+        let lo_ok = !eb.has_lo || (lb.has_lo && lb.lo >= eb.lo)
+        let hi_ok = !eb.has_hi || (lb.has_hi && lb.hi <= eb.hi)
+        return lo_ok && hi_ok
+    }
+    if pol_starts_with(eb.v, "@ne:") && eb.has_lo && eb.has_hi && eb.lo == eb.hi {
+        let nb = pol_ne_base_name(eb.v)
+        if nb == lb.v {
+            if lb.has_lo && lb.lo > eb.lo { return true }
+            if lb.has_hi && lb.hi < eb.lo { return true }
+        }
+        return false
+    }
+    let e_mkeq = pol_starts_with(eb.v, "@mask:")
+    let e_mkne = pol_starts_with(eb.v, "@maskne:")
+    if (e_mkeq || e_mkne) && eb.has_lo && eb.has_hi && eb.lo == eb.hi {
+        let pe = pol_split_virt_var(eb.v, if e_mkeq { 6 } else { 8 })
+        if pe.ok && pe.next_pos >= 0 {
+            let l_mkeq = pol_starts_with(lb.v, "@mask:")
+            if l_mkeq && lb.has_lo && lb.has_hi && lb.lo == lb.hi {
+                let pl = pol_split_virt_var(lb.v, 6)
+                if pl.ok && pl.name == pe.name && pl.next_pos >= 0 && (pl.next_pos & pe.next_pos) == pe.next_pos {
+                    if e_mkeq && (lb.lo & pe.next_pos) == eb.lo { return true }
+                    if e_mkne && (lb.lo & pe.next_pos) != eb.lo { return true }
+                }
+            } else if !pol_starts_with(lb.v, "@") && lb.v == pe.name && lb.has_lo && lb.has_hi && lb.lo == lb.hi {
+                if e_mkeq && (lb.lo & pe.next_pos) == eb.lo { return true }
+                if e_mkne && (lb.lo & pe.next_pos) != eb.lo { return true }
+            }
+        }
+        return false
+    }
+    let e_mdeq = pol_starts_with(eb.v, "@mod:")
+    let e_mdne = pol_starts_with(eb.v, "@modne:")
+    if (e_mdeq || e_mdne) && eb.has_lo && eb.has_hi && eb.lo == eb.hi && eb.lo >= 0 {
+        let pm = pol_split_virt_var(eb.v, if e_mdeq { 5 } else { 7 })
+        if pm.ok && pm.next_pos > 0 {
+            let l_mdeq = pol_starts_with(lb.v, "@mod:")
+            if l_mdeq && lb.has_lo && lb.has_hi && lb.lo == lb.hi && lb.lo >= 0 {
+                let pml = pol_split_virt_var(lb.v, 5)
+                if pml.ok && pml.name == pm.name && pml.next_pos > 0 && (pml.next_pos % pm.next_pos) == 0 {
+                    if e_mdeq && (lb.lo % pm.next_pos) == eb.lo { return true }
+                    if e_mdne && (lb.lo % pm.next_pos) != eb.lo { return true }
+                }
+            } else if !pol_starts_with(lb.v, "@") && lb.v == pm.name && lb.has_lo && lb.has_hi && lb.lo == lb.hi && lb.lo >= 0 {
+                if e_mdeq && (lb.lo % pm.next_pos) == eb.lo { return true }
+                if e_mdne && (lb.lo % pm.next_pos) != eb.lo { return true }
+            }
+        }
+        return false
+    }
+    return false
 }
 
 fun pol_arm_subsumes(all_b: List<PolBound>, es: Int, ec: Int, ls: Int, lc: Int) -> Bool {
@@ -1808,13 +1893,8 @@ fun pol_arm_subsumes(all_b: List<PolBound>, es: Int, ec: Int, ls: Int, lc: Int) 
         let found = false
         let j = 0
         while j < lc {
-            let lb = all_b[ls + j]
-            if lb.v == eb.v {
-                let lo_ok = !eb.has_lo || (lb.has_lo && lb.lo >= eb.lo)
-                let hi_ok = !eb.has_hi || (lb.has_hi && lb.hi <= eb.hi)
-                if lo_ok && hi_ok {
-                    found = true
-                }
+            if pol_bound_subsumes(eb, all_b[ls + j]) {
+                found = true
                 break
             }
             j = j + 1
@@ -1972,12 +2052,11 @@ fun pol_eval_const_atom(toks: List<Tok>, s: Int, e: Int) -> PolInt {
     }
     let lit = pol_parse_int_lit(toks, ps, pe)
     if lit.ok { return lit }
-    if pe - ps >= 2 && toks[ps].k == 38 {
-        let neg = pol_eval_const_atom(toks, ps + 1, pe)
-        if neg.ok { return PolInt(ok: true, v: 0 - neg.v) }
-    }
-    // Split on lowest-precedence `+`/`-` (k=37/38) at paren depth 0 from right to left
+    // Split on lowest-precedence binary operator (`|` < `^` < `&` < `+`/`-` < `*`/`/`/`%`) at depth 0 right-to-left
     let d = 0
+    let split_or = -1
+    let split_xor = -1
+    let split_and = -1
     let split_add = -1
     let split_mul = -1
     let i = pe - 1
@@ -1986,26 +2065,136 @@ fun pol_eval_const_atom(toks: List<Tok>, s: Int, e: Int) -> PolInt {
         if tk == 21 { d = d + 1 }
         else if tk == 20 { d = d - 1 }
         else if d == 0 && i > ps {
-            if split_add < 0 && (tk == 37 || tk == 38) {
-                split_add = i
-            } else if split_mul < 0 && tk == 39 {
-                split_mul = i
-            }
+            if split_or < 0 && tk == 43 { split_or = i }
+            else if split_xor < 0 && tk == 44 { split_xor = i }
+            else if split_and < 0 && tk == 42 { split_and = i }
+            else if split_add < 0 && (tk == 37 || tk == 38) { split_add = i }
+            else if split_mul < 0 && (tk == 39 || tk == 40 || tk == 41) { split_mul = i }
         }
         i = i - 1
     }
-    let sp = if split_add >= 0 { split_add } else { split_mul }
+    let sp = if split_or >= 0 { split_or } else if split_xor >= 0 { split_xor } else if split_and >= 0 { split_and } else if split_add >= 0 { split_add } else { split_mul }
     if sp > ps && sp + 1 < pe {
         let lv = pol_eval_const_atom(toks, ps, sp)
         let rv = pol_eval_const_atom(toks, sp + 1, pe)
         if lv.ok && rv.ok {
             let op = toks[sp].k
+            if op == 43 { return PolInt(ok: true, v: lv.v | rv.v) }
+            if op == 44 { return PolInt(ok: true, v: lv.v ^ rv.v) }
+            if op == 42 { return PolInt(ok: true, v: lv.v & rv.v) }
             if op == 37 { return PolInt(ok: true, v: lv.v + rv.v) }
             if op == 38 { return PolInt(ok: true, v: lv.v - rv.v) }
             if op == 39 { return PolInt(ok: true, v: lv.v * rv.v) }
+            if op == 40 && rv.v != 0 { return PolInt(ok: true, v: lv.v / rv.v) }
+            if op == 41 && rv.v != 0 { return PolInt(ok: true, v: lv.v % rv.v) }
         }
     }
+    if pe - ps >= 2 && toks[ps].k == 38 {
+        let neg = pol_eval_const_atom(toks, ps + 1, pe)
+        if neg.ok { return PolInt(ok: true, v: 0 - neg.v) }
+    }
     return PolInt(ok: false, v: 0)
+}
+
+struct PolRange {
+    ok: Bool
+    lo: Int
+    hi: Int
+    leaves: Int
+}
+
+fun pol_safe_i64(v: Int) -> Bool {
+    return v >= -1000000000000 && v <= 1000000000000
+}
+
+fun pol_lookup_var_range(name: String, bounds: List<PolBound>) -> PolRange {
+    let i = 0
+    while i < list_length(bounds) {
+        let b = bounds[i]
+        if b.v == name && b.has_lo && b.has_hi {
+            return PolRange(ok: true, lo: b.lo, hi: b.hi, leaves: 1)
+        }
+        i = i + 1
+    }
+    return PolRange(ok: false, lo: 0, hi: 0, leaves: 0)
+}
+
+fun pol_eval_range_expr(toks: List<Tok>, s: Int, e: Int, bounds: List<PolBound>, depth: Int) -> PolRange {
+    if s >= e || depth > 8 { return PolRange(ok: false, lo: 0, hi: 0, leaves: 0) }
+    let ps = s
+    let pe = e
+    while ps < pe && toks[ps].k == 20 && toks[pe - 1].k == 21 {
+        let cp = find_matching_tok(toks, ps, 20, 21)
+        if cp == pe - 1 {
+            ps = ps + 1
+            pe = pe - 1
+        } else {
+            break
+        }
+    }
+    let cv = pol_eval_const_atom(toks, ps, pe)
+    if cv.ok { return PolRange(ok: true, lo: cv.v, hi: cv.v, leaves: 1) }
+    // Recursive `if cond { A } else { B }` and `else if cond2 { C } else { D }`
+    if ps < pe && toks[ps].k == 7 {
+        let b1 = ps + 1
+        while b1 < pe && toks[b1].k != 22 { b1 = b1 + 1 }
+        let e1 = if b1 < pe { find_matching_tok(toks, b1, 22, 23) } else { -1 }
+        if e1 > b1 && e1 + 2 < pe && toks[e1 + 1].k == 8 {
+            let ra = pol_eval_range_expr(toks, b1 + 1, e1, bounds, depth + 1)
+            if ra.ok {
+                let rb = PolRange(ok: false, lo: 0, hi: 0, leaves: 0)
+                if toks[e1 + 2].k == 22 {
+                    let e2 = find_matching_tok(toks, e1 + 2, 22, 23)
+                    if e2 > e1 + 2 {
+                        rb = pol_eval_range_expr(toks, e1 + 3, e2, bounds, depth + 1)
+                    }
+                } else if toks[e1 + 2].k == 7 {
+                    rb = pol_eval_range_expr(toks, e1 + 2, pe, bounds, depth + 1)
+                }
+                if rb.ok {
+                    let lo_m = if ra.lo < rb.lo { ra.lo } else { rb.lo }
+                    let hi_m = if ra.hi > rb.hi { ra.hi } else { rb.hi }
+                    return PolRange(ok: true, lo: lo_m, hi: hi_m, leaves: ra.leaves + rb.leaves)
+                }
+            }
+        }
+        return PolRange(ok: false, lo: 0, hi: 0, leaves: 0)
+    }
+    let lp = pol_parse_lhs_path(toks, ps, pe)
+    if lp.ok && lp.next_pos == pe {
+        return pol_lookup_var_range(lp.name, bounds)
+    }
+    // Bounded interval arithmetic for `+` / `-` on guarded variables (overflow-safe cap 1e12)
+    let d = 0
+    let split_add = -1
+    let i = pe - 1
+    while i >= ps {
+        let tk = toks[i].k
+        if tk == 21 { d = d + 1 }
+        else if tk == 20 { d = d - 1 }
+        else if d == 0 && i > ps && (tk == 37 || tk == 38) {
+            split_add = i
+            break
+        }
+        i = i - 1
+    }
+    if split_add > ps && split_add + 1 < pe {
+        let rl = pol_eval_range_expr(toks, ps, split_add, bounds, depth + 1)
+        let rr = pol_eval_range_expr(toks, split_add + 1, pe, bounds, depth + 1)
+        if rl.ok && rr.ok && pol_safe_i64(rl.lo) && pol_safe_i64(rl.hi) && pol_safe_i64(rr.lo) && pol_safe_i64(rr.hi) {
+            if toks[split_add].k == 37 {
+                return PolRange(ok: true, lo: rl.lo + rr.lo, hi: rl.hi + rr.hi, leaves: 1)
+            }
+            return PolRange(ok: true, lo: rl.lo - rr.hi, hi: rl.hi - rr.lo, leaves: 1)
+        }
+    }
+    if pe - ps >= 2 && toks[ps].k == 38 {
+        let rn = pol_eval_range_expr(toks, ps + 1, pe, bounds, depth + 1)
+        if rn.ok && pol_safe_i64(rn.lo) && pol_safe_i64(rn.hi) {
+            return PolRange(ok: true, lo: 0 - rn.hi, hi: 0 - rn.lo, leaves: 1)
+        }
+    }
+    return PolRange(ok: false, lo: 0, hi: 0, leaves: 0)
 }
 
 fun pol_check_range_val(v: Int, ln: Int, inv: PolInv) -> PolInvCheck {
@@ -2017,94 +2206,97 @@ fun pol_check_range_val(v: Int, ln: Int, inv: PolInv) -> PolInvCheck {
     return PolInvCheck(ok: true, err: "", checked: 1, dynamic_skipped: 0)
 }
 
-fun pol_check_arm_invariants(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int, inv: PolInv) -> PolInvCheck {
+fun pol_check_sum_expr(toks: List<Tok>, es: Int, ee: Int, ln: Int, inv: PolInv, depth: Int) -> PolInvCheck {
+    if es >= ee || depth > 8 { return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 1) }
+    if toks[es].k == 7 {
+        let b1 = es + 1
+        while b1 < ee && toks[b1].k != 22 { b1 = b1 + 1 }
+        let e1 = if b1 < ee { find_matching_tok(toks, b1, 22, 23) } else { -1 }
+        if e1 > b1 && e1 + 2 < ee && toks[e1 + 1].k == 8 {
+            let ca = pol_check_sum_expr(toks, b1 + 1, e1, ln, inv, depth + 1)
+            if !ca.ok { return ca }
+            let cb = PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 1)
+            if toks[e1 + 2].k == 22 {
+                let e2 = find_matching_tok(toks, e1 + 2, 22, 23)
+                if e2 > e1 + 2 {
+                    cb = pol_check_sum_expr(toks, e1 + 3, e2, ln, inv, depth + 1)
+                }
+            } else if toks[e1 + 2].k == 7 {
+                cb = pol_check_sum_expr(toks, e1 + 2, ee, ln, inv, depth + 1)
+            }
+            if !cb.ok { return cb }
+            return PolInvCheck(ok: true, err: "", checked: ca.checked + cb.checked, dynamic_skipped: ca.dynamic_skipped + cb.dynamic_skipped)
+        }
+        return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 1)
+    }
+    if ee - es >= 4 && toks[es].k == 1 && toks[es + 1].k == 20 && toks[ee - 1].k == 21 {
+        let sum_v = 0
+        let all_lit = true
+        let fc = 0
+        let ap = es + 2
+        let aps = ap
+        let ad = 0
+        while ap <= ee - 1 {
+            let is_sep = (ap == ee - 1) || (ad == 0 && toks[ap].k == 26)
+            if ap < ee - 1 {
+                let ak = toks[ap].k
+                if ak == 20 || ak == 24 || ak == 22 { ad = ad + 1 }
+                else if ak == 21 || ak == 25 || ak == 23 { ad = ad - 1 }
+            }
+            if is_sep && ap > aps {
+                let vs = aps
+                if ap - aps >= 2 && toks[aps].k == 1 && toks[aps + 1].k == 27 {
+                    vs = aps + 2
+                }
+                let fv = pol_eval_const_atom(toks, vs, ap)
+                if inv.sum_count == 0 || fc < inv.sum_count {
+                    if fv.ok {
+                        sum_v = sum_v + fv.v
+                    } else {
+                        all_lit = false
+                    }
+                }
+                fc = fc + 1
+            }
+            if is_sep { aps = ap + 1 }
+            ap = ap + 1
+        }
+        if all_lit && fc > 0 && (inv.sum_count == 0 || fc >= inv.sum_count) {
+            if sum_v != inv.sum_target {
+                let lbl = if inv.sum_count > 0 { "first " + int_to_string(inv.sum_count) + " fields sum" } else { "struct field sum" }
+                return PolInvCheck(ok: false, err: "QI4803: policy table " + lbl + " " + int_to_string(sum_v) + " at line " + int_to_string(ln) + " violates @invariant field_sum=" + int_to_string(inv.sum_target) + " (策略表结构体权重和违反不变量: 实际=" + int_to_string(sum_v) + ", 期望=" + int_to_string(inv.sum_target) + ")", checked: 1, dynamic_skipped: 0)
+            }
+            return PolInvCheck(ok: true, err: "", checked: 1, dynamic_skipped: 0)
+        }
+    }
+    return PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 1)
+}
+
+fun pol_check_arm_invariants(toks: List<Tok>, es_in: Int, ee_in: Int, ln: Int, inv: PolInv, arm_bounds: List<PolBound>) -> PolInvCheck {
     let es = es_in
     let ee = ee_in
     while ee > es && toks[ee - 1].k == 26 { ee = ee - 1 }
     let checked = 0
     let skipped = 0
     if inv.has_range {
-        let iv = pol_eval_const_atom(toks, es, ee)
-        if iv.ok {
-            let rc = pol_check_range_val(iv.v, ln, inv)
-            checked = checked + rc.checked
-            if !rc.ok { return rc }
-        } else if es < ee && toks[es].k == 7 {
-            // Prove `if cond { constA } else { constB }` statically when both branches are const!
-            let b1 = es + 1
-            while b1 < ee && toks[b1].k != 22 { b1 = b1 + 1 }
-            let e1 = if b1 < ee { find_matching_tok(toks, b1, 22, 23) } else { -1 }
-            if e1 > b1 && e1 + 1 < ee && toks[e1 + 1].k == 8 && e1 + 2 < ee && toks[e1 + 2].k == 22 {
-                let b2 = e1 + 2
-                let e2 = find_matching_tok(toks, b2, 22, 23)
-                if e2 > b2 {
-                    let va = pol_eval_const_atom(toks, b1 + 1, e1)
-                    let vb = pol_eval_const_atom(toks, b2 + 1, e2)
-                    if va.ok && vb.ok {
-                        let rca = pol_check_range_val(va.v, ln, inv)
-                        checked = checked + rca.checked
-                        if !rca.ok { return rca }
-                        let rcb = pol_check_range_val(vb.v, ln, inv)
-                        checked = checked + rcb.checked
-                        if !rcb.ok { return rcb }
-                    } else {
-                        skipped = skipped + 1
-                    }
-                } else {
-                    skipped = skipped + 1
-                }
-            } else {
-                skipped = skipped + 1
+        let rng = pol_eval_range_expr(toks, es, ee, arm_bounds, 0)
+        if rng.ok {
+            let rlo = pol_check_range_val(rng.lo, ln, inv)
+            if !rlo.ok { return rlo }
+            if rng.hi != rng.lo {
+                let rhi = pol_check_range_val(rng.hi, ln, inv)
+                if !rhi.ok { return rhi }
             }
+            checked = checked + (if rng.leaves > 0 { rng.leaves } else { 1 })
         } else {
             skipped = skipped + 1
         }
     }
     if inv.has_sum {
-        if ee - es >= 4 && toks[es].k == 1 && toks[es + 1].k == 20 && toks[ee - 1].k == 21 {
-            let sum_v = 0
-            let all_lit = true
-            let fc = 0
-            let ap = es + 2
-            let aps = ap
-            let ad = 0
-            while ap <= ee - 1 {
-                let is_sep = (ap == ee - 1) || (ad == 0 && toks[ap].k == 26)
-                if ap < ee - 1 {
-                    let ak = toks[ap].k
-                    if ak == 20 || ak == 24 || ak == 22 { ad = ad + 1 }
-                    else if ak == 21 || ak == 25 || ak == 23 { ad = ad - 1 }
-                }
-                if is_sep && ap > aps {
-                    let vs = aps
-                    if ap - aps >= 2 && toks[aps].k == 1 && toks[aps + 1].k == 27 {
-                        vs = aps + 2
-                    }
-                    let fv = pol_eval_const_atom(toks, vs, ap)
-                    if inv.sum_count == 0 || fc < inv.sum_count {
-                        if fv.ok {
-                            sum_v = sum_v + fv.v
-                        } else {
-                            all_lit = false
-                        }
-                    }
-                    fc = fc + 1
-                }
-                if is_sep { aps = ap + 1 }
-                ap = ap + 1
-            }
-            if all_lit && fc > 0 && (inv.sum_count == 0 || fc >= inv.sum_count) {
-                checked = checked + 1
-                if sum_v != inv.sum_target {
-                    let lbl = if inv.sum_count > 0 { "first " + int_to_string(inv.sum_count) + " fields sum" } else { "struct field sum" }
-                    return PolInvCheck(ok: false, err: "QI4803: policy table " + lbl + " " + int_to_string(sum_v) + " at line " + int_to_string(ln) + " violates @invariant field_sum=" + int_to_string(inv.sum_target) + " (策略表结构体权重和违反不变量: 实际=" + int_to_string(sum_v) + ", 期望=" + int_to_string(inv.sum_target) + ")", checked: checked, dynamic_skipped: skipped)
-                }
-            } else {
-                skipped = skipped + 1
-            }
-        } else {
-            skipped = skipped + 1
-        }
+        let sc = pol_check_sum_expr(toks, es, ee, ln, inv, 0)
+        checked = checked + sc.checked
+        skipped = skipped + sc.dynamic_skipped
+        if !sc.ok { return PolInvCheck(ok: false, err: sc.err, checked: checked, dynamic_skipped: skipped) }
     }
     return PolInvCheck(ok: true, err: "", checked: checked, dynamic_skipped: skipped)
 }
@@ -2224,6 +2416,23 @@ fun pol_arms_overlap_kind(all_b: List<PolBound>, as1: Int, ac1: Int, as2: Int, a
                     if b2.has_hi && b1.has_lo && b2.hi < b1.lo { return 0 }
                 }
             } else {
+                let ne1 = pol_starts_with(b1.v, "@ne:")
+                let ne2 = pol_starts_with(b2.v, "@ne:")
+                if ne1 && !pol_starts_with(b2.v, "@") && b1.has_lo && b1.has_hi && b1.lo == b1.hi {
+                    if pol_ne_base_name(b1.v) == b2.v {
+                        if b2.has_lo && b2.has_hi && b2.lo == b2.hi && b2.lo == b1.lo { return 0 }
+                        if shared_kind == 0 { shared_kind = 1 }
+                    }
+                } else if ne2 && !pol_starts_with(b1.v, "@") && b2.has_lo && b2.has_hi && b2.lo == b2.hi {
+                    if pol_ne_base_name(b2.v) == b1.v {
+                        if b1.has_lo && b1.has_hi && b1.lo == b1.hi && b1.lo == b2.lo { return 0 }
+                        if shared_kind == 0 { shared_kind = 1 }
+                    }
+                } else if ne1 && ne2 {
+                    if pol_ne_base_name(b1.v) == pol_ne_base_name(b2.v) && string_length(pol_ne_base_name(b1.v)) > 0 {
+                        if shared_kind == 0 { shared_kind = 1 }
+                    }
+                }
                 if pol_pair_disjoint_mask(b1, b2) { return 0 }
                 if pol_pair_disjoint_mod(b1, b2) { return 0 }
                 // Cross-match `@mask:` / `@maskne:` against same-var concrete bounds
@@ -2425,7 +2634,7 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
                         arm_ln = list_append(arm_ln, wln)
                     }
                     if cur_inv.has_range || cur_inv.has_sum {
-                        let ic = pol_check_arm_invariants(toks, es, ee, wln, cur_inv)
+                        let ic = pol_check_arm_invariants(toks, es, ee, wln, cur_inv, bres.bounds)
                         inv_checked = inv_checked + ic.checked
                         inv_dyn = inv_dyn + ic.dynamic_skipped
                         if !ic.ok {
@@ -2440,7 +2649,7 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
                     p = p + 1
                     if p < body_end && toks[p].k == 52 { p = p + 1 }
                     if cur_inv.has_range || cur_inv.has_sum {
-                        let icd = pol_check_arm_invariants(toks, p, body_end, dln, cur_inv)
+                        let icd = pol_check_arm_invariants(toks, p, body_end, dln, cur_inv, List<PolBound>())
                         inv_checked = inv_checked + icd.checked
                         inv_dyn = inv_dyn + icd.dynamic_skipped
                         if !icd.ok {
@@ -2636,7 +2845,7 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                         ee = ee + 1
                     }
                     if cur_inv.has_range || cur_inv.has_sum {
-                        let ic = pol_check_arm_invariants(toks, es, ee, wln, cur_inv)
+                        let ic = pol_check_arm_invariants(toks, es, ee, wln, cur_inv, bres.bounds)
                         if !ic.ok {
                             return LexOut(ok: false, err: ic.err, toks: out)
                         }
@@ -2662,7 +2871,7 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                     }
                     p = p + 1
                     if cur_inv.has_range || cur_inv.has_sum {
-                        let icd = pol_check_arm_invariants(toks, p, body_end, dln, cur_inv)
+                        let icd = pol_check_arm_invariants(toks, p, body_end, dln, cur_inv, List<PolBound>())
                         if !icd.ok {
                             return LexOut(ok: false, err: icd.err, toks: out)
                         }

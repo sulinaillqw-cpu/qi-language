@@ -967,7 +967,46 @@ try {
     if ($LASTEXITCODE -ne 0 -or $ioRep.invariant_violations_count -ne 0 -or $ioRep.tables[0].invariant_checked -lt 3) {
         throw "Gate 22 QI4803 if/else valid proof mismatch: $($ioRep | ConvertTo-Json -Compress)"
     }
-    Write-Host "  [LIANYI_V61_GATE_OK] rel_query_guard=30/30+qicart_v3=VERIFIED gen_stop_guard=12/12+suite2/2(19assert)+cursor_abi=PASS dlut1=2/2 qi4803_const_if=PASS"
+    # Phase 3d static proofs: != bounds/contradiction/subsumption, bitmask/mod subsumption, nested if/else-if, interval arithmetic, unary precedence, bitwise/div/mod const-eval
+    $p3dNeBad = Join-Path $TmpG22 "p3d_ne_bad.qi"
+    [System.IO.File]::WriteAllText($p3dNeBad, "pub policy table p(x: Int) -> Int {`n    when x == 5, x != 5 => 1`n    default => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $rNeBad = (& $QiNative check $p3dNeBad 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $rNeBad -notmatch "QI4801") { throw "Phase 3d QI4801 x==5,x!=5 failed: $rNeBad" }
+    $p3dNeDead = Join-Path $TmpG22 "p3d_ne_dead.qi"
+    [System.IO.File]::WriteAllText($p3dNeDead, "pub policy table p(x: Int) -> Int {`n    when x != 0 => 1`n    when x > 5 => 2`n    default => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $rNeDead = (& $QiNative check $p3dNeDead 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $rNeDead -notmatch "QI4802") { throw "Phase 3d QI4802 x!=0 covers x>5 failed: $rNeDead" }
+    $p3dMaskDead = Join-Path $TmpG22 "p3d_mask_dead.qi"
+    [System.IO.File]::WriteAllText($p3dMaskDead, "pub policy table p(f: Int) -> Int {`n    when (f & 1) != 0 => 1`n    when (f & 3) == 1 => 2`n    default => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $rMaskDead = (& $QiNative check $p3dMaskDead 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $rMaskDead -notmatch "QI4802") { throw "Phase 3d QI4802 mask subsumption failed: $rMaskDead" }
+    $p3dModDead = Join-Path $TmpG22 "p3d_mod_dead.qi"
+    [System.IO.File]::WriteAllText($p3dModDead, "pub policy table p(x: Int) -> Int {`n    when (x % 4) == 1 => 1`n    when (x % 8) == 5 => 2`n    default => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $rModDead = (& $QiNative check $p3dModDead 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $rModDead -notmatch "QI4802") { throw "Phase 3d QI4802 mod subsumption failed: $rModDead" }
+    $p3dIvOk = Join-Path $TmpG22 "p3d_iv_ok.qi"
+    [System.IO.File]::WriteAllText($p3dIvOk, "@invariant(output_range = 0..=100)`npub policy table p(x: Int, y: Int) -> Int {`n    when x in 10..=20 => x + 5`n    when x == 30 => if y > 0 { -1 + 5 } else if y < 0 { (12 | 3) / 3 } else { 0 }`n    default => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $rIvOk = (& $QiNative policy-report $p3dIvOk --json | ConvertFrom-Json)
+    if ($LASTEXITCODE -ne 0 -or $rIvOk.invariant_violations_count -ne 0 -or $rIvOk.tables[0].invariant_dynamic_skipped -ne 0 -or $rIvOk.tables[0].invariant_checked -lt 5) {
+        throw "Phase 3d interval/nested-if/precedence valid proof failed: $($rIvOk | ConvertTo-Json -Compress)"
+    }
+    $p3dIvBad = Join-Path $TmpG22 "p3d_iv_bad.qi"
+    [System.IO.File]::WriteAllText($p3dIvBad, "@invariant(output_range = 0..=100)`npub policy table p(x: Int) -> Int {`n    when x in 10..=20 => x + 90`n    default => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $rIvBad = (& $QiNative check $p3dIvBad 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $rIvBad -notmatch "QI4803") { throw "Phase 3d QI4803 interval overflow failed: $rIvBad" }
+    $p3dBitBad = Join-Path $TmpG22 "p3d_bit_bad.qi"
+    [System.IO.File]::WriteAllText($p3dBitBad, "@invariant(output_range = 0..=4)`npub policy table p(x: Int) -> Int {`n    when x == 1 => (12 | 3) / 3`n    default => 0`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $rBitBad = (& $QiNative check $p3dBitBad 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $rBitBad -notmatch "QI4803") { throw "Phase 3d QI4803 bitwise/div const-eval failed: $rBitBad" }
+    $p3dSumBad = Join-Path $TmpG22 "p3d_sum_bad.qi"
+    [System.IO.File]::WriteAllText($p3dSumBad, "struct W { a: Int, b: Int }`n@invariant(field_sum = 10)`npub policy table p(x: Int, y: Int) -> W {`n    when x == 1 => if y > 0 { W(a: 4, b: 6) } else { W(a: 5, b: 6) }`n    default => W(a: 5, b: 5)`n}`n", [System.Text.UTF8Encoding]::new($false))
+    $rSumBad = (& $QiNative check $p3dSumBad 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $rSumBad -notmatch "QI4803") { throw "Phase 3d QI4803 nested field_sum failed: $rSumBad" }
+    $p3dRqRep = (& $QiNative policy-report $rqSrc --json | ConvertFrom-Json)
+    if ($LASTEXITCODE -ne 0 -or $p3dRqRep.tables[0].exact_arms -ne 22) {
+        throw "Phase 3d rel_query_guard exact_arms expected 22, got: $($p3dRqRep.tables[0].exact_arms)"
+    }
+    Write-Host "  [LIANYI_V61_GATE_OK] rel_query_guard=30/30+qicart_v3=VERIFIED gen_stop_guard=12/12+suite2/2(19assert)+cursor_abi=PASS dlut1=2/2 qi4803_const_if=PASS phase3d_proofs=9/9(rq_exact=22/22)"
 } finally {
     Remove-Item -Recurse -Force $TmpG22 -ErrorAction SilentlyContinue
 }
