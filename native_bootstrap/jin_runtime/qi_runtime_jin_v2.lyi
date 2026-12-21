@@ -120,7 +120,7 @@ func MAX_TRANSCRIPTS() -> Int
 end
 
 unsafe func ensure_state() -> Int
-    var p: Int = raw_global(8, 0, 0)
+    var p: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if p != 0 then
         return p
     end
@@ -252,7 +252,7 @@ unsafe func ensure_state() -> Int
         store_int(st, 208, stub_rx)
         store_int(st, 216, stub_rx + 16)
     end
-    var prev_st: Int = raw_global_cas(8, 0, raw)
+    var prev_st: Int = raw_global_cas(qmeta.slot_os_state(), 0, raw)
     if prev_st != 0 then
         if stub_rx != 0 then
             var _fs: Int = fm.os_free_pages(stub_rx, 4096)
@@ -697,7 +697,7 @@ unsafe func write_u64_raw(addr: Int, val: Int) -> Unit
     if addr == 0 then
         return
     end
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa != 0 then
         var st: Buffer = raw_buffer_view(sa)
         var fn1: Int = load_int(st, 208)
@@ -756,7 +756,7 @@ unsafe func read_bytes_from_raw(ptr: Int, len: Int) -> Bytes
         return ""
     end
     var b: Buffer = buffer_new(len)
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa != 0 and host_target() == 1 then
         var k32: Int = load_int(raw_buffer_view(sa), 72)
         if k32 != 0 then
@@ -1284,7 +1284,7 @@ export func qi_runtime_abi_version() -> Int
 end
 
 export unsafe func qi_runtime_live_handle_count() -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 0
     end
@@ -1307,7 +1307,7 @@ export unsafe func qi_runtime_buffer_free(a0: Int, a1: Int, a2: Int, a3: Int, a4
         return 0
     end
     # Ultra-fast O(1) Slab Free via `raw_buffer_view(sb)` (0 RtlMoveMemory, ~1 ns!)
-    var sa_f: Int = raw_global(8, 0, 0)
+    var sa_f: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa_f != 0 then
         var st_f: Buffer = raw_buffer_view(sa_f)
         var sb_f: Int = load_int(st_f, 200)
@@ -1843,7 +1843,7 @@ export func qi_runtime_load_signed_cartridge_file(
 end
 
 export unsafe func qi_runtime_program_free(prog_h: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -1882,7 +1882,7 @@ export unsafe func qi_runtime_bind_function(
     sig_ptr: Int, sig_len: Int,
     fn_h_out: Int
 ) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 or fn_ptr == 0 or fn_len <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid arguments\"}")
     end
@@ -1983,7 +1983,7 @@ export unsafe func qi_runtime_bind_function(
 end
 
 export unsafe func qi_runtime_function_free(fn_h: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -2013,7 +2013,7 @@ export unsafe func qi_runtime_function_free(fn_h: Int) -> Int
 end
 
 export unsafe func qi_runtime_function_pod_layout(fn_h: Int, out_in_ptr: Int, out_out_ptr: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -2040,7 +2040,7 @@ export unsafe func qi_runtime_invoke_pod(
     out_ptr: Int, out_cap: Int, out_len_written: Int,
     max_instructions: Int, timeout_ms: Int, cancel_h: Int
 ) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -2114,7 +2114,7 @@ export unsafe func qi_runtime_invoke_frame_batch(
         write_u64_raw(out_bytes_ptr, 0)
         return 0
     end
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -2197,7 +2197,7 @@ export unsafe func qi_runtime_invoke_view(
     max_instructions: Int, timeout_ms: Int, cancel_h: Int,
     max_view_bytes: Int
 ) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         if out_len_written != 0 then
             write_u64_raw(out_len_written, 0)
@@ -2674,7 +2674,7 @@ export unsafe func qi_runtime_invoke_bin(
     req_ptr: Int, req_len: Int,
     max_instructions: Int, timeout_ms: Int, cancel_h: Int
 ) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         var eb: Buffer = buffer_new(128)
         var wb: Buffer = buffer_new(8)
@@ -2733,7 +2733,7 @@ export unsafe func qi_runtime_cancel_token_create() -> Int
 end
 
 export unsafe func qi_runtime_cancel_token_cancel(cancel_h: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -2751,7 +2751,7 @@ export unsafe func qi_runtime_cancel_token_cancel(cancel_h: Int) -> Int
 end
 
 export unsafe func qi_runtime_cancel_token_is_cancelled(cancel_h: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return -1
     end
@@ -2768,7 +2768,7 @@ export unsafe func qi_runtime_cancel_token_is_cancelled(cancel_h: Int) -> Int
 end
 
 export unsafe func qi_runtime_cancel_token_free(cancel_h: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -2897,7 +2897,7 @@ export unsafe func qi_runtime_registry_create() -> Int
 end
 
 export unsafe func qi_runtime_registry_deploy(sret: Int, reg_h: Int, req_ptr: Int, req_len: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 or req_ptr == 0 or req_len <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid arguments\"}")
     end
@@ -3001,7 +3001,7 @@ export unsafe func qi_runtime_registry_deploy(sret: Int, reg_h: Int, req_ptr: In
 end
 
 export unsafe func qi_runtime_registry_set_policy(sret: Int, reg_h: Int, req_ptr: Int, req_len: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 or req_ptr == 0 or req_len <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid arguments\"}")
     end
@@ -3041,7 +3041,7 @@ export unsafe func qi_runtime_registry_set_policy(sret: Int, reg_h: Int, req_ptr
 end
 
 export unsafe func qi_runtime_registry_rollback(sret: Int, reg_h: Int, tenant_ptr: Int, tenant_len: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid registry\"}")
     end
@@ -3100,7 +3100,7 @@ export unsafe func qi_runtime_registry_invoke_pod(
     out_ptr: Int, out_cap: Int, out_written: Int,
     max_instructions: Int, timeout_ms: Int, cancel_h: Int
 ) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -3351,7 +3351,7 @@ export unsafe func qi_runtime_registry_invoke_bin(
     req_ptr: Int, req_len: Int,
     max_instructions: Int, timeout_ms: Int, cancel_h: Int
 ) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     var eb: Buffer = buffer_new(128)
     var wb: Buffer = buffer_new(8)
     if sa == 0 then
@@ -3387,7 +3387,7 @@ export unsafe func qi_runtime_registry_invoke_bin(
 end
 
 export unsafe func qi_runtime_registry_free(reg_h: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -3518,7 +3518,7 @@ export unsafe func qi_runtime_transcript_record_pod(
     out_ptr: Int, out_len: Int,
     status_code: Int
 ) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 or k_len <= 0 or k_len > 256 or in_len < 0 or out_len < 0 or out_len > 65536 then
         return 2
     end
@@ -3578,7 +3578,7 @@ func buf_append_bytes(dst: Buffer, pos: Int, s: Bytes) -> Int
 end
 
 export unsafe func qi_runtime_transcript_flush_json(sret: Int, th: Int, out_path_ptr: Int, out_path_len: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid handle\"}")
     end
@@ -3733,7 +3733,7 @@ export unsafe func qi_runtime_transcript_replay_pod(
     in_ptr: Int, in_len: Int,
     out_ptr: Int, out_cap: Int, out_written: Int
 ) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -3799,7 +3799,7 @@ export unsafe func qi_runtime_transcript_replay_pod(
 end
 
 export unsafe func qi_runtime_transcript_free(th: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -4562,7 +4562,7 @@ export func qi_runtime_verify_qicart_v2_json(sret: Int, req_ptr: Int, req_len: I
 end
 
 export unsafe func qi_runtime_registry_metrics(sret: Int, reg_h: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
     end
@@ -4615,7 +4615,7 @@ export unsafe func qi_runtime_registry_metrics(sret: Int, reg_h: Int) -> Int
 end
 
 export unsafe func qi_runtime_registry_audits(sret: Int, reg_h: Int, limit: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
     end
@@ -4686,7 +4686,7 @@ export unsafe func qi_runtime_vault_register_artifact(
     fn_name_ptr: Int, fn_name_len: Int,
     art_ptr: Int, art_len: Int
 ) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 or node_id_ptr == 0 or node_id_len <= 0 or node_id_len > 128 or fn_name_ptr == 0 or fn_name_len <= 0 or fn_name_len > 128 or art_ptr == 0 or art_len <= 0 or art_len > 16777216 then
         return 2
     end
@@ -4715,7 +4715,7 @@ export unsafe func qi_runtime_vault_invoke_pod(
     out_ptr: Int, out_cap: Int, out_len_written: Int,
     max_instructions: Int, timeout_ms: Int, cancel_h: Int
 ) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 or node_id_ptr == 0 or node_id_len <= 0 or node_id_len > 128 then
         return 2
     end
@@ -4795,7 +4795,7 @@ export unsafe func qi_runtime_vault_invoke_pod(
 end
 
 export unsafe func qi_runtime_vault_metrics(sret: Int, vault_h: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
     end
@@ -4812,7 +4812,7 @@ export unsafe func qi_runtime_vault_metrics(sret: Int, vault_h: Int) -> Int
 end
 
 export unsafe func qi_runtime_vault_free(vault_h: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return 1
     end
@@ -5004,7 +5004,7 @@ export func qi_runtime_describe_error(sret: Int, err_code: Int) -> Int
 end
 
 export unsafe func qi_runtime_diagnose_bin_call(sret: Int, fn_h: Int, req_ptr: Int, req_len: Int) -> Int
-    var sa: Int = raw_global(8, 0, 0)
+    var sa: Int = raw_global(qmeta.slot_os_state(), 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":-900001,\"message\":\"runtime uninitialized\"}")
     end

@@ -457,7 +457,7 @@ func idiv(vm: Buffer, a: Int, b: Int) -> Int
 end
 
 func aot_make_str_pool() -> Buffer
-var b: Buffer = buffer_new(31280)
+var b: Buffer = buffer_new(31464)
 p8(b, 0, 7308343157616895593, 8102661165323478644, 7954875863234077301, 7587551027318254965, 7883962817952380019, 7378422764496448624, 8317708034494393441, 8242265044405022068)
 p8(b, 64, 8247626271659090277, 7887038203515138926, 8101247189041636463, 7598819895969870447, 8243122710535042414, 5076803941466071398, 7813586209722167148, 8737659950965355603)
 p8(b, 128, 6158502518548817268, 8030041698815207790, 7809911856694520172, 7378413989826951013, 7955997339459286369, 8246218952392536929, 7598259140895731305, 8391736047791010926)
@@ -943,13 +943,15 @@ p8(b, 30784, 7306919324485296227, 8315178041175990623, 7814634190082042991, 7382
 p8(b, 30848, 8298010330993222753, 2967907529724817260, 8241998673414725642, 2338615366864496928, 2314885530450403389, 2335433501750945911, 2308780234812301372, 7575089895587192864)
 p8(b, 30912, 7592897866413908070, 8319396923239330926, 2335433251364544556, 3467837821903446058, 2314861677732459552, 2314885530818453536, 7958552634295722016, 2308769305394767392)
 p8(b, 30976, 7286859519435481120, 2314885530817029230, 7575121782649135136, 2314885436614388512, 2314885437475153184, 2336931105441411616, 7236832746557239924, 6075443034696134410)
-p8(b, 31040, 7221013192517187130, 4202511859405645155, 5931879776429237604, 2484643826576089914, 8317129703536356207, 7597692896546008165, 7597891679432107372, 8386105336288141155)
-p8(b, 31104, 8030592661815916137, 2462380979813446239, 8391173050692888932, 2484679924669178729, 8751735915937162611, 8245935278387247650, 7022083123460582434, 8898371231181596007)
-p8(b, 31168, 8462954442816974626, 7597692896546008165, 7597891679432107372, 8386105336288141155, 8030592661815916137, 2462380979813446239, 7957695015192261990, 8317701157291696755)
-store_int(b, 31232, 7957695015192719988)
-store_int(b, 31240, 7019251592167301747)
-store_int(b, 31248, 8314605285929872999)
-store_int(b, 31256, 538437171746)
+p8(b, 31040, 7221013192517187130, 4202511859405645155, 5931879776429237604, -5987752972414655686, 7791355317671028908, -1893851706775212439, -5210690536374625914, -8726411915606651674)
+p8(b, 31104, -1685330449967552871, -7383962164502612049, -7716988614169088024, -1903691247164526680, -5771327064902428282, -1677678922376616009, -5210690561339251295, -4834713568773364762)
+p8(b, 31168, -1901497721618897478, -5794753355022232134, -7644976168778031899, -1897250303520937819, -8450753300723614032, -6580066262856409056, -7728203090607850208, 6935187737991355365)
+p8(b, 31232, 3186897505190109986, 2481040795825562402, 6879364318189334842, 2484643539081652584, 8317129703536356207, 7597692896546008165, 7597891679432107372, 8386105336288141155)
+p8(b, 31296, 8030592661815916137, 2462380979813446239, 8391173050692888932, 2484679924669178729, 8751735915937162611, 8245935278387247650, 8008098517895425058, 3199092244753293931)
+p8(b, 31360, 7308332226908742434, 6873453390923965042, 8532478930842497654, 8241428380230770533, 8459486523014017909, 2482449244400935790, 8247343735669664826, 2482449244400935797)
+store_int(b, 31424, 7955434372052692026)
+store_int(b, 31432, 4189037474216178543)
+store_int(b, 31440, 8215899)
 return b
 end
 func qf_0(prog: Buffer, vm: Buffer, vb: Buffer, p0: Int) -> Int
@@ -60875,6 +60877,439 @@ var s2: Int = 0
         return 0
 end
 func qf_248(prog: Buffer, vm: Buffer, vb: Buffer, p0: Int) -> Int
+var l0: Int = 0
+var l1: Int = 0
+var l2: Int = 0
+var l3: Int = 0
+var l4: Int = 0
+var l5: Int = 0
+var s0: Int = 0
+var s1: Int = 0
+var s2: Int = 0
+        var bb: Int = 0
+        while true do
+        if bb < 15 then
+        if bb < 5 then
+        if bb < 1 then
+        l0 = sl(vm, prog, vb, p0)
+        l1 = 0
+        bb = 1
+        continue
+        else
+        s0 = l1 + 5
+        if s0 < l0 then
+        s0 = ca(vm, prog, vb, p0, l1)
+        if s0 == 81 then
+        s1 = l1 + 1
+        s0 = ca(vm, prog, vb, p0, s1)
+        s0 = ceq(s0, 73)
+        bb = 5
+        continue
+        end
+        s0 = 0
+        bb = 5
+        continue
+        end
+        return -211
+        end
+        else
+        if bb < 9 then
+        if s0 == 0 then
+        bb = 29
+        continue
+        end
+        s1 = l1 + 2
+        l2 = ca(vm, prog, vb, p0, s1)
+        s1 = l1 + 3
+        l3 = ca(vm, prog, vb, p0, s1)
+        s1 = l1 + 4
+        l4 = ca(vm, prog, vb, p0, s1)
+        s1 = l1 + 5
+        l5 = ca(vm, prog, vb, p0, s1)
+        if l2 >= 48 then
+        s0 = cle(l2, 57)
+        bb = 9
+        continue
+        end
+        s0 = 0
+        bb = 9
+        continue
+        else
+        if bb < 12 then
+        if s0 != 0 then
+        s0 = cge(l3, 48)
+        bb = 12
+        continue
+        end
+        s0 = 0
+        bb = 12
+        continue
+        else
+        if s0 != 0 then
+        s0 = cle(l3, 57)
+        bb = 15
+        continue
+        end
+        s0 = 0
+        bb = 15
+        continue
+        end
+        end
+        end
+        else
+        if bb < 24 then
+        if bb < 18 then
+        if s0 != 0 then
+        s0 = cge(l4, 48)
+        bb = 18
+        continue
+        end
+        s0 = 0
+        bb = 18
+        continue
+        else
+        if bb < 21 then
+        if s0 != 0 then
+        s0 = cle(l4, 57)
+        bb = 21
+        continue
+        end
+        s0 = 0
+        bb = 21
+        continue
+        else
+        if s0 != 0 then
+        s0 = cge(l5, 48)
+        bb = 24
+        continue
+        end
+        s0 = 0
+        bb = 24
+        continue
+        end
+        end
+        else
+        if bb < 27 then
+        if s0 != 0 then
+        s0 = cle(l5, 57)
+        bb = 27
+        continue
+        end
+        s0 = 0
+        bb = 27
+        continue
+        else
+        if bb < 29 then
+        if s0 == 0 then
+        bb = 29
+        continue
+        end
+        s2 = l1 + 6
+        s0 = ss(vm, prog, vb, p0, l1, s2)
+        return s0
+        else
+        l1 = l1 + 1
+        if load_int(vm, 0) != 0 then
+        return 0
+        end
+        bb = 1
+        continue
+        end
+        end
+        end
+        end
+        end
+        return 0
+end
+func qf_249(prog: Buffer, vm: Buffer, vb: Buffer, p0: Int, p1: Int) -> Int
+var l0: Int = 0
+var l1: Int = 0
+var l2: Int = 0
+var l3: Int = 0
+var l4: Int = 0
+var s0: Int = 0
+var s1: Int = 0
+        var bb: Int = 0
+        while true do
+        if bb < 5 then
+        if bb < 1 then
+        l0 = sl(vm, prog, vb, p0)
+        l1 = p1
+        l2 = 0
+        l3 = 0
+        bb = 1
+        continue
+        else
+        if l1 >= l0 then
+        bb = 9
+        continue
+        end
+        l4 = ca(vm, prog, vb, p0, l1)
+        if l4 >= 48 then
+        s0 = cle(l4, 57)
+        bb = 5
+        continue
+        end
+        s0 = 0
+        bb = 5
+        continue
+        end
+        else
+        if bb < 9 then
+        if s0 != 0 then
+        s0 = l2 * 10
+        s1 = l4 - 48
+        l2 = s0 + s1
+        l3 = 1
+        l1 = l1 + 1
+        if load_int(vm, 0) != 0 then
+        return 0
+        end
+        bb = 1
+        continue
+        end
+        bb = 9
+        continue
+        else
+        if bb < 12 then
+        if l3 != 0 then
+        s0 = 0
+        bb = 12
+        continue
+        end
+        s0 = 1
+        bb = 12
+        continue
+        else
+        if s0 != 0 then
+        return 0
+        end
+        return l2
+        end
+        end
+        end
+        end
+        return 0
+end
+func qf_250(prog: Buffer, vm: Buffer, vb: Buffer, p0: Int) -> Int
+var l0: Int = 0
+var l1: Int = 0
+var l2: Int = 0
+var l3: Int = 0
+var l4: Int = 0
+var l5: Int = 0
+var l6: Int = 0
+var l7: Int = 0
+var s0: Int = 0
+var s1: Int = 0
+var s2: Int = 0
+        var bb: Int = 0
+        while true do
+        if bb < 14 then
+        if bb < 6 then
+        if bb < 3 then
+        l0 = si(vm, prog, vb, p0, -12884932959, 0)
+        if l0 < 0 then
+        bb = 16
+        continue
+        end
+        s1 = l0 + 1
+        l1 = qf_249(prog, vm, vb, p0, s1)
+        if l1 <= 0 then
+        bb = 16
+        continue
+        end
+        l2 = l0 + 1
+        l3 = sl(vm, prog, vb, p0)
+        bb = 3
+        continue
+        else
+        if l2 < l3 then
+        s0 = ca(vm, prog, vb, p0, l2)
+        s0 = cge(s0, 48)
+        bb = 6
+        continue
+        end
+        s0 = 0
+        bb = 6
+        continue
+        end
+        else
+        if bb < 9 then
+        if s0 != 0 then
+        s0 = ca(vm, prog, vb, p0, l2)
+        s0 = cle(s0, 57)
+        bb = 9
+        continue
+        end
+        s0 = 0
+        bb = 9
+        continue
+        else
+        if s0 != 0 then
+        l2 = l2 + 1
+        if load_int(vm, 0) != 0 then
+        return 0
+        end
+        bb = 3
+        continue
+        end
+        if l2 < l3 then
+        s2 = l2 + 1
+        s0 = ss(vm, prog, vb, p0, l2, s2)
+        s0 = se(vm, prog, vb, s0, -12884932962)
+        bb = 14
+        continue
+        end
+        s0 = 0
+        bb = 14
+        continue
+        end
+        end
+        else
+        if bb < 19 then
+        if bb < 16 then
+        if s0 == 0 then
+        bb = 16
+        continue
+        end
+        return l1
+        else
+        l4 = si(vm, prog, vb, p0, -34359769445, 0)
+        if l4 < 0 then
+        bb = 19
+        continue
+        end
+        s1 = l4 + 8
+        l5 = qf_249(prog, vm, vb, p0, s1)
+        if l5 <= 0 then
+        bb = 19
+        continue
+        end
+        return l5
+        end
+        else
+        if bb < 22 then
+        l6 = si(vm, prog, vb, p0, -21474846560, 0)
+        if l6 < 0 then
+        bb = 22
+        continue
+        end
+        s1 = l6 + 5
+        l7 = qf_249(prog, vm, vb, p0, s1)
+        if l7 <= 0 then
+        bb = 22
+        continue
+        end
+        return l7
+        else
+        return 0
+        end
+        end
+        end
+        end
+        return 0
+end
+func qf_251(prog: Buffer, vm: Buffer, vb: Buffer, p0: Int) -> Int
+var l0: Int = 0
+var l1: Int = 0
+var l2: Int = 0
+var l3: Int = 0
+var l4: Int = 0
+var l5: Int = 0
+var l6: Int = 0
+var l7: Int = 0
+var l8: Int = 0
+var s0: Int = 0
+var s2: Int = 0
+        l0 = si(vm, prog, vb, p0, -38654736749, 0)
+        if l0 >= 0 then
+        s2 = sl(vm, prog, vb, p0)
+        s0 = ss(vm, prog, vb, p0, l0, s2)
+        return s0
+        end
+        l1 = si(vm, prog, vb, p0, -38654736758, 0)
+        if l1 >= 0 then
+        s2 = sl(vm, prog, vb, p0)
+        s0 = ss(vm, prog, vb, p0, l1, s2)
+        return s0
+        end
+        l2 = si(vm, prog, vb, p0, -38654736767, 0)
+        if l2 >= 0 then
+        s2 = sl(vm, prog, vb, p0)
+        s0 = ss(vm, prog, vb, p0, l2, s2)
+        return s0
+        end
+        l3 = si(vm, prog, vb, p0, -38654736776, 0)
+        if l3 >= 0 then
+        s2 = sl(vm, prog, vb, p0)
+        s0 = ss(vm, prog, vb, p0, l3, s2)
+        return s0
+        end
+        l4 = si(vm, prog, vb, p0, -51539638673, 0)
+        if l4 >= 0 then
+        s2 = sl(vm, prog, vb, p0)
+        s0 = ss(vm, prog, vb, p0, l4, s2)
+        return s0
+        end
+        l5 = si(vm, prog, vb, p0, -42949704093, 0)
+        if l5 >= 0 then
+        s2 = sl(vm, prog, vb, p0)
+        s0 = ss(vm, prog, vb, p0, l5, s2)
+        return s0
+        end
+        l6 = si(vm, prog, vb, p0, -25769834919, 0)
+        if l6 >= 0 then
+        s2 = sl(vm, prog, vb, p0)
+        s0 = ss(vm, prog, vb, p0, l6, s2)
+        return s0
+        end
+        l7 = si(vm, prog, vb, p0, -38654736813, 0)
+        if l7 >= 0 then
+        s2 = sl(vm, prog, vb, p0)
+        s0 = ss(vm, prog, vb, p0, l7, s2)
+        return s0
+        end
+        l8 = si(vm, prog, vb, p0, -38654736822, 0)
+        if l8 >= 0 then
+        s2 = sl(vm, prog, vb, p0)
+        s0 = ss(vm, prog, vb, p0, l8, s2)
+        return s0
+        end
+        s0 = sh(vm, prog, vb, p0, -77309442495)
+        if s0 != 0 then
+        return -206158461393
+        end
+        return -211
+end
+func qf_252(prog: Buffer, vm: Buffer, vb: Buffer, p0: Int) -> Int
+var l0: Int = 0
+var l1: Int = 0
+var l2: Int = 0
+var l3: Int = 0
+var s0: Int = 0
+var s1: Int = 0
+        l0 = qf_248(prog, vm, vb, p0)
+        l1 = qf_250(prog, vm, vb, p0)
+        l2 = qf_251(prog, vm, vb, p0)
+        s1 = qf_234(prog, vm, vb, l0)
+        s0 = sc(vm, prog, vb, -30064802305, s1)
+        s0 = sc(vm, prog, vb, s0, -34359740102)
+        s1 = its(vm, l1)
+        s0 = sc(vm, prog, vb, s0, s1)
+        s0 = sc(vm, prog, vb, s0, -98784279048)
+        s1 = qf_234(prog, vm, vb, l2)
+        l3 = sc(vm, prog, vb, s0, s1)
+        s0 = sc(vm, prog, vb, -360777284127, l3)
+        s0 = sc(vm, prog, vb, s0, -47244641778)
+        s1 = qf_234(prog, vm, vb, p0)
+        s0 = sc(vm, prog, vb, s0, s1)
+        s0 = sc(vm, prog, vb, s0, -12884933235)
+        s0 = sc(vm, prog, vb, s0, l3)
+        s0 = sc(vm, prog, vb, s0, -4294967559)
+        return s0
+end
+func qf_253(prog: Buffer, vm: Buffer, vb: Buffer, p0: Int) -> Int
 var _lm: Int = load_int(vm, 264)
 var l0: Int = 0
 var l1: Int = 0
@@ -60969,11 +61404,9 @@ var s2: Int = 0
         continue
         else
         if s0 != 0 then
-        s2 = rf(vm, l5, 1)
-        s1 = sc(vm, prog, vb, -34359754121, s2)
-        s1 = qf_234(prog, vm, vb, s1)
-        s0 = sc(vm, prog, vb, -403726956895, s1)
-        s0 = sc(vm, prog, vb, s0, -12884933053)
+        s1 = rf(vm, l5, 1)
+        s0 = sc(vm, prog, vb, -34359754121, s1)
+        s0 = qf_252(prog, vm, vb, s0)
         return s0
         end
         s0 = rf(vm, l5, 2)
@@ -60993,11 +61426,9 @@ var s2: Int = 0
         else
         if bb < 26 then
         if s0 != 0 then
-        s2 = rf(vm, l6, 1)
-        s1 = sc(vm, prog, vb, -38654736717, s2)
-        s1 = qf_234(prog, vm, vb, s1)
-        s0 = sc(vm, prog, vb, -403726956895, s1)
-        s0 = sc(vm, prog, vb, s0, -12884933053)
+        s1 = rf(vm, l6, 1)
+        s0 = sc(vm, prog, vb, -38654736717, s1)
+        s0 = qf_252(prog, vm, vb, s0)
         return s0
         end
         l6 = qf_224(prog, vm, vb, l6)
@@ -61013,11 +61444,9 @@ var s2: Int = 0
         else
         if bb < 31 then
         if s0 != 0 then
-        s2 = rf(vm, l6, 1)
-        s1 = sc(vm, prog, vb, -38654736726, s2)
-        s1 = qf_234(prog, vm, vb, s1)
-        s0 = sc(vm, prog, vb, -403726956895, s1)
-        s0 = sc(vm, prog, vb, s0, -12884933053)
+        s1 = rf(vm, l6, 1)
+        s0 = sc(vm, prog, vb, -38654736726, s1)
+        s0 = qf_252(prog, vm, vb, s0)
         return s0
         end
         s0 = rf(vm, l6, 34)
@@ -61033,21 +61462,19 @@ var s2: Int = 0
         continue
         else
         if s0 != 0 then
-        s1 = qf_234(prog, vm, vb, -214748379742)
-        s0 = sc(vm, prog, vb, -403726956895, s1)
-        s0 = sc(vm, prog, vb, s0, -12884933053)
+        s0 = qf_252(prog, vm, vb, -214748379742)
         return s0
         end
         s1 = rf(vm, l6, 12)
         s1 = load_int(vm, _lm + s1 * 24)
         s1 = its(vm, s1)
-        s0 = sc(vm, prog, vb, -257698068928, s1)
-        s0 = sc(vm, prog, vb, s0, -68719507964)
+        s0 = sc(vm, prog, vb, -257698069110, s1)
+        s0 = sc(vm, prog, vb, s0, -68719508146)
         s1 = rf(vm, l6, 31)
         s1 = load_int(vm, _lm + s1 * 24)
         s1 = its(vm, s1)
         s0 = sc(vm, prog, vb, s0, s1)
-        s0 = sc(vm, prog, vb, s0, -77309442572)
+        s0 = sc(vm, prog, vb, s0, -77309442754)
         return s0
         end
         end
@@ -61417,7 +61844,7 @@ func aot_exec_mode(mode: Int, str_pool: Buffer, vm: Buffer, vb: Buffer, vlen: In
         r = qf_247(str_pool, vm, vb, sid)
     else
         if mode == 1 then
-            r = qf_248(str_pool, vm, vb, sid)
+            r = qf_253(str_pool, vm, vb, sid)
         else
             if mode == 2 then
                 r = qf_236(str_pool, vm, vb, sid)

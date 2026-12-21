@@ -39,7 +39,9 @@ Windows x64 的解压包可直接使用 `bin/qi.exe`。在源码仓库中，构�
 
 **Qi（鳍 / 奇语言）** 是一门面向软件开发者的**安全可控、强确定性规则与受控应用编程语言**——在双语言协同体系中，**奇语言（Qi）主攻「人类意图 / 业务规则 / AI 护栏 / 受控交互层 ↔ 计算系统」**，**金语言（Jin）主攻「计算语言 ↔ 机器硬件 / 操作系统原生 I/O 与算子内核」**，两者共享同一套 Typed IR、受检字节码（`v10–v17`）与高性能虚拟机底座。
 
-> **v2.7.0-native 里程碑（面向 `lianyi code` / 涟漪天工 · 100% 纯金+奇原生 · 11/11 零 Rust 零 Python 门禁全绿）**：
+> **v3.3 现役基线（`3.2.3-native` 引擎 · Jin `0.58.0-self-dev` 零 `--allow-legacy-unsafe` · `26/26` 零 Rust 零 Python 门禁全绿）**：详见 [`CHECK_REPORT.md`](CHECK_REPORT.md)（含 Phase 3a/3b/3c 自然中文清单/映射/步骤/规则、`policy-report` 非零掩码与 `gcd` 分析、结构化 `check --json` 与 LSP、`QLIB1` 预编译、`18/18` `qi_ext` 外库、WSL2 Ubuntu 6.6 `72/72` 导出及 [`examples/qi_jin_minimal_starter/`](examples/qi_jin_minimal_starter/)）。
+>
+> **历史里程碑 · v2.7.0-native（面向 `lianyi code` / 涟漪天工 · 当时 11/11 门禁）**：
 > - **【P0-1】QIOS v6 确定性声明式桌面 UI 与增量 Diff 外库**（[`libraries/qi_ext/ui_workbench/`](libraries/qi_ext/ui_workbench/)）：纯函数式桌面工作台节点树、虚拟滚动窗口、零 JSON `"QIO6"` 64B `UiPatchOp64` 增量补丁帧与 `policy table guard_ui_mutation`（代际单调 + 跨会话/未保存草稿 `DraftOwner` 强隔离，14/14 黄金回放全过，AVX-512F `DLUT1` 单核 **`512M RPS` / `1.95 ns/op`**）；
 > - **【P0-2】中英双语 AI Agent 核心治理外库**（[`libraries/qi_ext/agent_core/`](libraries/qi_ext/agent_core/)）：任务 DAG 环检测 + 并发文件写入冲突拦截 + 11 态生命周期 `transition_task_state`（**`580M RPS` / `1.72 ns`**）、直读 128B `MachineProfileFrame` 的 5 档物理思考强度路由 `route_thinking_tier`（零静默降级，**`358M RPS` / `2.79 ns`**）、任务边界感知动态上下文压缩 `decide_context_compression`（**`693M RPS` / `1.44 ns`**）与 CUA 视觉/语音桌面安全护栏 `guard_cua_action`（重启严禁重放，**`596M RPS` / `1.68 ns`**），20/20 黄金回放全过；
 > - **【P1-3】非 Token 波态工具协议 & PTX Logits 掩码桥**（[`libraries/qi_std/src/wave_tool.qi`](libraries/qi_std/src/wave_tool.qi) + [`zh_wave_tool.qi`](libraries/qi_std/zh/zh_wave_tool.qi)）：`(vocab_size + 31) / 32` `u32` 位图精确对齐 Jin Bare PTX 8.7 `jin_v33_apply_logit_mask_f32`、语法 DFA 策略表 `step_grammar_mask`（**`944M RPS` / `1.06 ns/op`**）、Track A `JQN1-Binary` 零 JSON 帧 + Track B 防走私 JSON Function Calling 与双轨 SHA-256 离线复现；

@@ -36,6 +36,7 @@ import hsem from "./qi_hanzi5_semantic.lyi"
 import jqc1 from "./qi_jqc1_codec.lyi"
 import qlib from "./qi_qlib_linker.lyi"
 import qmeta from "./qi_meta.lyi"
+import qdiag from "./qi_cli_diag.lyi"
 
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
@@ -1492,7 +1493,7 @@ end
 func ensure_qic_aot_run_fn() -> Int
     var fn_p: Int = 0
     unsafe do
-        fn_p = raw_global(12, 0, 0)
+        fn_p = raw_global(qmeta.slot_cli_aot_fn(), 0, 0)
     end
     if fn_p != 0 then
         return fn_p
@@ -1516,7 +1517,7 @@ func ensure_qic_aot_run_fn() -> Int
     end
     var prev_fn: Int = 0
     unsafe do
-        prev_fn = raw_global_cas(12, 0, run_fn)
+        prev_fn = raw_global_cas(qmeta.slot_cli_aot_fn(), 0, run_fn)
     end
     if prev_fn != 0 then
         c_close(dh)
@@ -1524,7 +1525,7 @@ func ensure_qic_aot_run_fn() -> Int
     end
     var prev_dh: Int = 0
     unsafe do
-        prev_dh = raw_global_cas(11, 0, dh)
+        prev_dh = raw_global_cas(qmeta.slot_cli_cache(), 0, dh)
     end
     if prev_dh != 0 then
         c_close(dh)
@@ -4558,28 +4559,7 @@ func cmd_hzdoc_entry(ac: Int) -> Int
 end
 
 func hz5_find_sub(s: Bytes, pat: Bytes) -> Int
-    var sn: Int = byte_count(s)
-    var pn: Int = byte_count(pat)
-    if pn == 0 or pn > sn then
-        return -1
-    end
-    var i: Int = 0
-    while i + pn <= sn do
-        var j: Int = 0
-        var ok: Bool = true
-        while j < pn do
-            if byte_at(s, i + j) != byte_at(pat, j) then
-                ok = false
-                break
-            end
-            j = j + 1
-        end
-        if ok then
-            return i
-        end
-        i = i + 1
-    end
-    return -1
+    return qdiag.find_sub(s, pat)
 end
 
 func hz5_has_non_ascii(s: Bytes) -> Bool
@@ -4831,234 +4811,21 @@ func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes, out
     return err_json
 end
 
-# Extract diagnostic code `QIxxxx` (4 digits) from message text
+# Diagnostic structured JSON & safe identifier repair moved to `./qi_cli_diag.lyi`
 func diag_extract_code(msg: Bytes) -> Bytes
-    var n: Int = byte_count(msg)
-    var i: Int = 0
-    while i + 5 < n do
-        if to_int(byte_at(msg, i)) == 81 and to_int(byte_at(msg, i + 1)) == 73 then
-            var d0: Int = to_int(byte_at(msg, i + 2))
-            var d1: Int = to_int(byte_at(msg, i + 3))
-            var d2: Int = to_int(byte_at(msg, i + 4))
-            var d3: Int = to_int(byte_at(msg, i + 5))
-            if d0 >= 48 and d0 <= 57 and d1 >= 48 and d1 <= 57 and d2 >= 48 and d2 <= 57 and d3 >= 48 and d3 <= 57 then
-                return slice_bytes(msg, i, i + 6)
-            end
-        end
-        i = i + 1
-    end
-    return ""
+    return qdiag.diag_extract_code(msg)
 end
-
-func diag_parse_uint_at(s: Bytes, start: Int) -> Int
-    var n: Int = byte_count(s)
-    var i: Int = start
-    var v: Int = 0
-    var any: Bool = false
-    while i < n do
-        var ch: Int = to_int(byte_at(s, i))
-        if ch >= 48 and ch <= 57 then
-            v = v * 10 + (ch - 48)
-            any = true
-            i = i + 1
-        else
-            break
-        end
-    end
-    if not any then
-        return 0
-    end
-    return v
-end
-
-# Parse 1-based line number from `第N行`, `at line N`, or `line N`
 func diag_extract_line(msg: Bytes) -> Int
-    var p_zh: Int = hz5_find_sub(msg, "第")
-    if p_zh >= 0 then
-        var p_num: Int = p_zh + 3
-        var lv: Int = diag_parse_uint_at(msg, p_num)
-        if lv > 0 then
-            var tail_p: Int = p_num
-            var n: Int = byte_count(msg)
-            while tail_p < n and to_int(byte_at(msg, tail_p)) >= 48 and to_int(byte_at(msg, tail_p)) <= 57 do
-                tail_p = tail_p + 1
-            end
-            if tail_p + 3 <= n and str_eq(slice_bytes(msg, tail_p, tail_p + 3), "行") then
-                return lv
-            end
-        end
-    end
-    var p_al: Int = hz5_find_sub(msg, "at line ")
-    if p_al >= 0 then
-        var lv2: Int = diag_parse_uint_at(msg, p_al + 8)
-        if lv2 > 0 then
-            return lv2
-        end
-    end
-    var p_ln: Int = hz5_find_sub(msg, "line ")
-    if p_ln >= 0 then
-        var lv3: Int = diag_parse_uint_at(msg, p_ln + 5)
-        if lv3 > 0 then
-            return lv3
-        end
-    end
-    return 0
+    return qdiag.diag_extract_line(msg)
 end
-
-# Extract machine-readable self-repair hint for editors & AI agents
 func diag_extract_fix_hint(err_json: Bytes, msg: Bytes) -> Bytes
-    var hz_sug: Bytes = ext.json_extract_str(err_json, "hanzi5_suggestion")
-    if byte_count(hz_sug) > 0 then
-        return concat3("替换标识符为「", hz_sug, "」")
-    end
-    var p1: Int = hz5_find_sub(msg, "请写成")
-    if p1 >= 0 then
-        return slice_bytes(msg, p1, byte_count(msg))
-    end
-    var p1b: Int = hz5_find_sub(msg, "请指明")
-    if p1b >= 0 then
-        return slice_bytes(msg, p1b, byte_count(msg))
-    end
-    var p1c: Int = hz5_find_sub(msg, "写成“")
-    if p1c >= 0 then
-        return slice_bytes(msg, p1c, byte_count(msg))
-    end
-    var p2: Int = hz5_find_sub(msg, "请先写")
-    if p2 >= 0 then
-        return slice_bytes(msg, p2, byte_count(msg))
-    end
-    var p3: Int = hz5_find_sub(msg, "请使用：")
-    if p3 >= 0 then
-        return slice_bytes(msg, p3, byte_count(msg))
-    end
-    var p4: Int = hz5_find_sub(msg, "应写作 ")
-    if p4 >= 0 then
-        return slice_bytes(msg, p4, byte_count(msg))
-    end
-    var p5: Int = hz5_find_sub(msg, "请用")
-    if p5 >= 0 then
-        return slice_bytes(msg, p5, byte_count(msg))
-    end
-    var p6: Int = hz5_find_sub(msg, "请补上")
-    if p6 >= 0 then
-        return slice_bytes(msg, p6, byte_count(msg))
-    end
-    var p7: Int = hz5_find_sub(msg, "请检查")
-    if p7 >= 0 then
-        return slice_bytes(msg, p7, byte_count(msg))
-    end
-    if hz5_find_sub(msg, "缺少兜底分支") >= 0 then
-        return "在策略表末尾补上 `默认 => <返回值>`"
-    end
-    return ""
+    return qdiag.diag_extract_fix_hint(err_json, msg)
 end
-
-# Inject structured `code`, `line`, `column`, `fix_hint`, `auto_fixable` into diagnostic JSON
-# without removing or breaking any existing fields.
 func augment_diag_structured_json(err_json: Bytes) -> Bytes
-    var en: Int = byte_count(err_json)
-    if en < 2 or to_int(byte_at(err_json, en - 1)) != 125 then
-        return err_json
-    end
-    var msg: Bytes = ext.json_extract_str(err_json, "message")
-    if byte_count(msg) == 0 then
-        return err_json
-    end
-    var code: Bytes = diag_extract_code(msg)
-    var ln: Int = diag_extract_line(msg)
-    var hint: Bytes = diag_extract_fix_hint(err_json, msg)
-    var auto_ok: Bytes = "false"
-    if hz5_find_sub(err_json, "\"hanzi5_auto_fixable\":true") >= 0 then
-        auto_ok = "true"
-    end
-    var ob: Buffer = buffer_new(en + byte_count(hint) * 2 + 256)
-    var _oi: Int = bb.init(ob)
-    var _o0: Int = bb.push_bytes(ob, slice_bytes(err_json, 0, en - 1))
-    var _o1: Int = bb.push_bytes(ob, ",\"code\":")
-    var _o2: Int = bb.push_json_escaped(ob, code)
-    var _o3: Int = bb.push_bytes(ob, ",\"line\":")
-    var _o4: Int = bb.push_bytes(ob, int_bytes(ln))
-    var _o5: Int = bb.push_bytes(ob, ",\"column\":1,\"fix_hint\":")
-    var _o6: Int = bb.push_json_escaped(ob, hint)
-    var _o7: Int = bb.push_bytes(ob, ",\"auto_fixable\":")
-    var _o8: Int = bb.push_bytes(ob, auto_ok)
-    var _o9: Int = bb.push_bytes(ob, "}")
-    return bb.to_bytes(ob)
+    return qdiag.augment_diag_structured_json(err_json)
 end
-
-# Safely replace exact identifier token `old_id` with `new_id` outside // comments and "..." string literals!
 func replace_ident_safe(src: Bytes, old_id: Bytes, new_id: Bytes, out_count_box: Buffer) -> Bytes
-    var n: Int = byte_count(src)
-    var olen: Int = byte_count(old_id)
-    var nlen: Int = byte_count(new_id)
-    var out: Buffer = buffer_new(n + nlen * 16 + 256)
-    var op: Int = 0
-    var reps: Int = 0
-    var i: Int = 0
-    while i < n do
-        var b0: Int = to_int(byte_at(src, i))
-        # Preserve // line comments verbatim
-        if b0 == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
-            while i < n and to_int(byte_at(src, i)) != 10 do
-                buffer_set(out, op, byte_at(src, i))
-                op = op + 1
-                i = i + 1
-            end
-            continue
-        end
-        # Preserve "..." string literals verbatim
-        if b0 == 34 then
-            buffer_set(out, op, byte_at(src, i))
-            op = op + 1
-            i = i + 1
-            while i < n do
-                var sc: Int = to_int(byte_at(src, i))
-                buffer_set(out, op, byte_at(src, i))
-                op = op + 1
-                i = i + 1
-                if sc == 92 and i < n then
-                    buffer_set(out, op, byte_at(src, i))
-                    op = op + 1
-                    i = i + 1
-                    continue
-                end
-                if sc == 34 then
-                    break
-                end
-            end
-            continue
-        end
-        var is_cjk0: Bool = (b0 >= 228 and b0 <= 233 and i + 2 < n)
-        var is_asc0: Bool = ((b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or b0 == 95)
-        if is_cjk0 or is_asc0 then
-            var id_st: Int = i
-            while i < n do
-                var bc: Int = to_int(byte_at(src, i))
-                if bc >= 228 and bc <= 233 and i + 2 < n then
-                    i = i + 3
-                else
-                    if (bc >= 65 and bc <= 90) or (bc >= 97 and bc <= 122) or (bc >= 48 and bc <= 57) or bc == 95 then
-                        i = i + 1
-                    else
-                        break
-                    end
-                end
-            end
-            var tok: Bytes = slice_bytes(src, id_st, i)
-            if str_eq(tok, old_id) then
-                op = buf_append_bytes(out, op, new_id)
-                reps = reps + 1
-            else
-                op = buf_append_bytes(out, op, tok)
-            end
-            continue
-        end
-        buffer_set(out, op, byte_at(src, i))
-        op = op + 1
-        i = i + 1
-    end
-    store_int(out_count_box, 0, reps)
-    return buffer_bytes(out, 0, op)
+    return qdiag.replace_ident_safe(src, old_id, new_id, out_count_box)
 end
 
 func cmd_fix(fpath: Bytes, dry_run: Bool, lang_zh: Bool) -> Int

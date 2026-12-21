@@ -1,0 +1,336 @@
+module qi_cli_diag version 1
+
+# =============================================================================
+# qi_cli_diag.lyi — Structured diagnostics enrichment & safe identifier repair
+# Extracted from `qi_native_cli_v2.lyi` to keep the CLI decoupled and acyclic.
+# When `qic_v2` natively emits `code`/`line`/`column`/`fix_hint`, this module
+# preserves them and only layers `hanzi5_suggestion` / `auto_fixable` on top.
+# =============================================================================
+
+import bb from "std/bytes_builder.lyi"
+import ext from "./qi_cli_ext_v28.lyi"
+
+func d_str_eq(a: Bytes, b: Bytes) -> Bool
+    var na: Int = byte_count(a)
+    if na != byte_count(b) then
+        return false
+    end
+    var i: Int = 0
+    while i < na do
+        if to_int(byte_at(a, i)) != to_int(byte_at(b, i)) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+func d_slice_bytes(s: Bytes, lo: Int, hi: Int) -> Bytes
+    var n: Int = byte_count(s)
+    var a: Int = lo
+    var b: Int = hi
+    if a < 0 then
+        a = 0
+    end
+    if b > n then
+        b = n
+    end
+    if a >= b then
+        return ""
+    end
+    var out: Buffer = buffer_new(b - a + 1)
+    var i: Int = a
+    while i < b do
+        buffer_set(out, i - a, byte_at(s, i))
+        i = i + 1
+    end
+    return buffer_bytes(out, 0, b - a)
+end
+
+func d_concat3(a: Bytes, b: Bytes, c: Bytes) -> Bytes
+    var out: Buffer = buffer_new(byte_count(a) + byte_count(b) + byte_count(c) + 8)
+    var _i: Int = bb.init(out)
+    var _p1: Int = bb.push_bytes(out, a)
+    var _p2: Int = bb.push_bytes(out, b)
+    var _p3: Int = bb.push_bytes(out, c)
+    return bb.to_bytes(out)
+end
+
+export func find_sub(s: Bytes, pat: Bytes) -> Int
+    var sn: Int = byte_count(s)
+    var pn: Int = byte_count(pat)
+    if pn == 0 then
+        return 0
+    end
+    if pn > sn then
+        return -1
+    end
+    var p0: Int = to_int(byte_at(pat, 0))
+    var i: Int = 0
+    while i <= sn - pn do
+        if to_int(byte_at(s, i)) == p0 then
+            var j: Int = 1
+            var ok: Bool = true
+            while j < pn do
+                if to_int(byte_at(s, i + j)) != to_int(byte_at(pat, j)) then
+                    ok = false
+                    break
+                end
+                j = j + 1
+            end
+            if ok then
+                return i
+            end
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+export func diag_extract_code(msg: Bytes) -> Bytes
+    var n: Int = byte_count(msg)
+    var i: Int = 0
+    while i + 5 < n do
+        if to_int(byte_at(msg, i)) == 81 and to_int(byte_at(msg, i + 1)) == 73 then
+            var d0: Int = to_int(byte_at(msg, i + 2))
+            var d1: Int = to_int(byte_at(msg, i + 3))
+            var d2: Int = to_int(byte_at(msg, i + 4))
+            var d3: Int = to_int(byte_at(msg, i + 5))
+            if d0 >= 48 and d0 <= 57 and d1 >= 48 and d1 <= 57 and d2 >= 48 and d2 <= 57 and d3 >= 48 and d3 <= 57 then
+                return d_slice_bytes(msg, i, i + 6)
+            end
+        end
+        i = i + 1
+    end
+    return ""
+end
+
+func diag_parse_uint_at(s: Bytes, start: Int) -> Int
+    var n: Int = byte_count(s)
+    var i: Int = start
+    var v: Int = 0
+    var any: Bool = false
+    while i < n do
+        var ch: Int = to_int(byte_at(s, i))
+        if ch >= 48 and ch <= 57 then
+            v = v * 10 + (ch - 48)
+            any = true
+            i = i + 1
+        else
+            break
+        end
+    end
+    if not any then
+        return 0
+    end
+    return v
+end
+
+export func diag_extract_line(msg: Bytes) -> Int
+    var p_zh: Int = find_sub(msg, "第")
+    if p_zh >= 0 then
+        var p_num: Int = p_zh + 3
+        var lv: Int = diag_parse_uint_at(msg, p_num)
+        if lv > 0 then
+            var tail_p: Int = p_num
+            var n: Int = byte_count(msg)
+            while tail_p < n and to_int(byte_at(msg, tail_p)) >= 48 and to_int(byte_at(msg, tail_p)) <= 57 do
+                tail_p = tail_p + 1
+            end
+            if tail_p + 3 <= n and d_str_eq(d_slice_bytes(msg, tail_p, tail_p + 3), "行") then
+                return lv
+            end
+        end
+    end
+    var p_al: Int = find_sub(msg, "at line ")
+    if p_al >= 0 then
+        var lv2: Int = diag_parse_uint_at(msg, p_al + 8)
+        if lv2 > 0 then
+            return lv2
+        end
+    end
+    var p_ln: Int = find_sub(msg, "line ")
+    if p_ln >= 0 then
+        var lv3: Int = diag_parse_uint_at(msg, p_ln + 5)
+        if lv3 > 0 then
+            return lv3
+        end
+    end
+    return 0
+end
+
+export func diag_extract_fix_hint(err_json: Bytes, msg: Bytes) -> Bytes
+    var hz_sug: Bytes = ext.json_extract_str(err_json, "hanzi5_suggestion")
+    if byte_count(hz_sug) > 0 then
+        return d_concat3("替换标识符为「", hz_sug, "」")
+    end
+    var p1: Int = find_sub(msg, "请写成")
+    if p1 >= 0 then
+        return d_slice_bytes(msg, p1, byte_count(msg))
+    end
+    var p1b: Int = find_sub(msg, "请指明")
+    if p1b >= 0 then
+        return d_slice_bytes(msg, p1b, byte_count(msg))
+    end
+    var p1c: Int = find_sub(msg, "写成“")
+    if p1c >= 0 then
+        return d_slice_bytes(msg, p1c, byte_count(msg))
+    end
+    var p2: Int = find_sub(msg, "请先写")
+    if p2 >= 0 then
+        return d_slice_bytes(msg, p2, byte_count(msg))
+    end
+    var p3: Int = find_sub(msg, "请使用：")
+    if p3 >= 0 then
+        return d_slice_bytes(msg, p3, byte_count(msg))
+    end
+    var p4: Int = find_sub(msg, "应写作 ")
+    if p4 >= 0 then
+        return d_slice_bytes(msg, p4, byte_count(msg))
+    end
+    var p5: Int = find_sub(msg, "请用")
+    if p5 >= 0 then
+        return d_slice_bytes(msg, p5, byte_count(msg))
+    end
+    var p6: Int = find_sub(msg, "请补上")
+    if p6 >= 0 then
+        return d_slice_bytes(msg, p6, byte_count(msg))
+    end
+    var p7: Int = find_sub(msg, "请检查")
+    if p7 >= 0 then
+        return d_slice_bytes(msg, p7, byte_count(msg))
+    end
+    if find_sub(msg, "缺少兜底分支") >= 0 then
+        return "在策略表末尾补上 `默认 => <返回值>`"
+    end
+    return ""
+end
+
+# Preserve compiler-native structured JSON fields when `qic_v2` already emitted them;
+# only synthesize missing fields or attach `auto_fixable` from `hanzi5_auto_fixable`.
+export func augment_diag_structured_json(err_json: Bytes) -> Bytes
+    var en: Int = byte_count(err_json)
+    if en < 2 or to_int(byte_at(err_json, en - 1)) != 125 then
+        return err_json
+    end
+    var auto_ok: Bytes = "false"
+    if find_sub(err_json, "\"hanzi5_auto_fixable\":true") >= 0 then
+        auto_ok = "true"
+    end
+    if find_sub(err_json, ",\"code\":") >= 0 then
+        if find_sub(err_json, ",\"auto_fixable\":") >= 0 then
+            return err_json
+        end
+        var ob_n: Buffer = buffer_new(en + 64)
+        var _oin: Int = bb.init(ob_n)
+        var _on0: Int = bb.push_bytes(ob_n, d_slice_bytes(err_json, 0, en - 1))
+        var _on1: Int = bb.push_bytes(ob_n, ",\"auto_fixable\":")
+        var _on2: Int = bb.push_bytes(ob_n, auto_ok)
+        var _on3: Int = bb.push_bytes(ob_n, "}")
+        return bb.to_bytes(ob_n)
+    end
+    var msg: Bytes = ext.json_extract_str(err_json, "message")
+    if byte_count(msg) == 0 then
+        return err_json
+    end
+    var code: Bytes = diag_extract_code(msg)
+    var ln: Int = diag_extract_line(msg)
+    var hint: Bytes = diag_extract_fix_hint(err_json, msg)
+    var ob: Buffer = buffer_new(en + byte_count(hint) * 2 + 256)
+    var _oi: Int = bb.init(ob)
+    var _o0: Int = bb.push_bytes(ob, d_slice_bytes(err_json, 0, en - 1))
+    var _o1: Int = bb.push_bytes(ob, ",\"code\":")
+    var _o2: Int = bb.push_json_escaped(ob, code)
+    var _o3: Int = bb.push_bytes(ob, ",\"line\":")
+    var _o4: Int = bb.push_bytes(ob, int_bytes(ln))
+    var _o5: Int = bb.push_bytes(ob, ",\"column\":1,\"fix_hint\":")
+    var _o6: Int = bb.push_json_escaped(ob, hint)
+    var _o7: Int = bb.push_bytes(ob, ",\"auto_fixable\":")
+    var _o8: Int = bb.push_bytes(ob, auto_ok)
+    var _o9: Int = bb.push_bytes(ob, "}")
+    return bb.to_bytes(ob)
+end
+
+# Safely replace exact identifier token `old_id` with `new_id` outside // comments and "..." literals.
+export func replace_ident_safe(src: Bytes, old_id: Bytes, new_id: Bytes, out_count_box: Buffer) -> Bytes
+    var n: Int = byte_count(src)
+    var nlen: Int = byte_count(new_id)
+    var out: Buffer = buffer_new(n + nlen * 16 + 256)
+    var op: Int = 0
+    var reps: Int = 0
+    var i: Int = 0
+    while i < n do
+        var b0: Int = to_int(byte_at(src, i))
+        if b0 == 47 and i + 1 < n and to_int(byte_at(src, i + 1)) == 47 then
+            while i < n and to_int(byte_at(src, i)) != 10 do
+                buffer_set(out, op, byte_at(src, i))
+                op = op + 1
+                i = i + 1
+            end
+            continue
+        end
+        if b0 == 34 then
+            buffer_set(out, op, byte_at(src, i))
+            op = op + 1
+            i = i + 1
+            while i < n do
+                var sc: Int = to_int(byte_at(src, i))
+                buffer_set(out, op, byte_at(src, i))
+                op = op + 1
+                i = i + 1
+                if sc == 92 and i < n then
+                    buffer_set(out, op, byte_at(src, i))
+                    op = op + 1
+                    i = i + 1
+                    continue
+                end
+                if sc == 34 then
+                    break
+                end
+            end
+            continue
+        end
+        var is_cjk0: Bool = (b0 >= 228 and b0 <= 233 and i + 2 < n)
+        var is_asc0: Bool = ((b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or b0 == 95)
+        if is_cjk0 or is_asc0 then
+            var id_st: Int = i
+            while i < n do
+                var bc: Int = to_int(byte_at(src, i))
+                if bc >= 228 and bc <= 233 and i + 2 < n then
+                    i = i + 3
+                else
+                    if (bc >= 65 and bc <= 90) or (bc >= 97 and bc <= 122) or (bc >= 48 and bc <= 57) or bc == 95 then
+                        i = i + 1
+                    else
+                        break
+                    end
+                end
+            end
+            var tok: Bytes = d_slice_bytes(src, id_st, i)
+            if d_str_eq(tok, old_id) then
+                var k: Int = 0
+                var ml: Int = byte_count(new_id)
+                while k < ml do
+                    buffer_set(out, op, byte_at(new_id, k))
+                    op = op + 1
+                    k = k + 1
+                end
+                reps = reps + 1
+            else
+                var k2: Int = 0
+                var tl: Int = byte_count(tok)
+                while k2 < tl do
+                    buffer_set(out, op, byte_at(tok, k2))
+                    op = op + 1
+                    k2 = k2 + 1
+                end
+            end
+            continue
+        end
+        buffer_set(out, op, byte_at(src, i))
+        op = op + 1
+        i = i + 1
+    end
+    store_int(out_count_box, 0, reps)
+    return buffer_bytes(out, 0, op)
+end

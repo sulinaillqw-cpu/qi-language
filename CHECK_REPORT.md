@@ -8,7 +8,7 @@
 
 | 项目 | 实测值 |
 |---|---|
-| 自举编译器 `qic_v2.lybc` | `1,252,399 B`（`250` 函数 / `68,174` 指令，`C2=1,804 ms`、`C3=1,702 ms`，`C2 == C3` SHA-256 `8DD9FE6FA8E17AC819DAF9F5CF1600FF0C2CE44D64FEAC87A2432E464FC234CD`） |
+| 自举编译器 `qic_v2.lybc` | `1,259,958 B`（`255` 函数 / `68,617` 指令，`C2=1,206 ms`、`C3=1,154 ms`，`C2 == C3` SHA-256 `0E2B580FB47279360CD1A7AC0CC011085AE907EF3E0CF6FFF44B733210FE9432`） |
 | 预编译标准库 `qi_std.qlib` | `954,465 B`（`14` 个具体 EN 模块，绑定 `qic_v2.lybc` SHA-256 + 双重 CRC-32C，失配 Fail-Closed 回退源码） |
 | 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.58.0-self-dev`、`lyi.exe` SHA-256 `F9A781BA...`、`stdlib.jlib` `91440298...`） |
 | Windows 原生二进制纯净度 | `8/8` PE IAT 严格为 `["kernel32.dll", "shell32.dll"]`，0% Rust / 0% Python / 0% CRT |
@@ -22,7 +22,7 @@
 - **业务契约与真实缺陷修复（`57dddf1` / `28f6341` / `4f0f2b7` / `aa2c3fb`）**：交付无声 CV3 `prosody_intent`、涟漪 v61 `rel_query_guard`（修复 `LIMIT` 倒挂与钳制吞脱敏位）与 `gen_stop_guard` 有状态 O(1)/行流式游标 + 首个闭合即停 + `region func`（含误生成修饰词 `region func f64_ fib`）识别（19 断言挂入 Gate 22）。
 - **人 + AI 双友好自然中文与一键联调（`5e72265` / `022019d` / `f161902`）**：修复 `import qi_std.zh.*` 解析，新增 `examples/qi_jin_minimal_starter/`；`02c_chinese_sentences.qi` 支持循环、分支、`取余`/`增加`/`减少`、显式类型中文清单、`定义`/`返回`/递归、全角标点归一化与自修复 `QI4802`；`spec --ai --json` 输出 18 个 `qi_ext`、39 条 CLI 子命令及可直跑 `zh_dsl.example`。
 - **Phase 3c 生产契约与自修复闭环**：`policy-report` 支持非零 `!=` 掩码、跨除数取余 `gcd` 与 `@modne:` 不相交证明及 `overlap_kind` 分类（`same_var` / `bitmask_priority` / `modulo`），且直接支持自然中文 `规则` 文件（`lex_entry`）；`check --json` 与 LSP `publishDiagnostics` 统一输出结构化 `code` / `line` / `column` / `fix_hint` / `auto_fixable`；`02c_chinese_sentences.qi` 新增显式类型映射（`建立文本整数映射`/`建立文本映射`/`建立整数映射`/`写入`/`映射取值`/`映射包含`/`映射长度`）、0 基 `取出(清单, 下标)` 与直编译为 `pub policy table` 的 `规则 ...：当 ... 则 ... 默认 则 ... 结束`（附 [examples/中文规则与映射.qi](examples/中文规则与映射.qi) 与 Gate 26）。
-- **M1 物理安全契约（`a0352a3` / `871938c`）**：`libraries/qi_ext/phys_guard/` 已并入 Gate 4（`18/18`）。
+- **脏文件清仓与 P0/P1 核心机制重构（`3931041` + 本轮）**：释放约 **`695 MB`**（`dist/` `580.93 MB`、旧 `target/` `54.46 MB`、`.gitignore` 缓存 `57.6 MB`、零引用 `qi_anticheat_*` 与 8 个陈旧源码/脚本）；新增单一版本/槽位/规格卡源 [qi_meta.lyi](native_bootstrap/jin_runtime/qi_meta.lyi) 消除 Daemon/REPL/LSP/MCP/DLL 漂移与全部裸 `raw_global(8/11/12)` 魔数；`qi_lybc_aot_to_jin.lyi` 升级为 **256 槽真 OS TID + Win32 `TlsGetValue` / Linux `pthread_getspecific` + 安全死线程回收**；抽离 [qi_cli_diag.lyi](native_bootstrap/jin_runtime/qi_cli_diag.lyi) 并将结构化 `code`/`line`/`column`/`fix_hint` 原生下沉进 `qic_v2`（[04_emit_and_tools.qi](native_bootstrap/qi_compiler/src/04_emit_and_tools.qi)）；门禁标题统一 `[1/26]`–`[26/26]`。
 
 ## 复跑命令（Windows PowerShell）
 

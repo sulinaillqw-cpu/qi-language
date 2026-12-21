@@ -13233,6 +13233,96 @@ pub fun compile_qi_to_lybc_hex(raw_src: String) -> String {
     return emit_lybc_v2_hex(st)
 }
 
+fun diag_native_code(msg: String) -> String {
+    let n = string_length(msg)
+    let i = 0
+    while i + 5 < n {
+        if string_char_at(msg, i) == 81 && string_char_at(msg, i + 1) == 73 {
+            let d0 = string_char_at(msg, i + 2)
+            let d1 = string_char_at(msg, i + 3)
+            let d2 = string_char_at(msg, i + 4)
+            let d3 = string_char_at(msg, i + 5)
+            if d0 >= 48 && d0 <= 57 && d1 >= 48 && d1 <= 57 && d2 >= 48 && d2 <= 57 && d3 >= 48 && d3 <= 57 {
+                return string_slice_chars(msg, i, i + 6)
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fun diag_native_uint(s: String, start: Int) -> Int {
+    let n = string_length(s)
+    let i = start
+    let v = 0
+    let any = false
+    while i < n {
+        let ch = string_char_at(s, i)
+        if ch >= 48 && ch <= 57 {
+            v = v * 10 + (ch - 48)
+            any = true
+            i = i + 1
+        } else { break }
+    }
+    if !any { return 0 }
+    return v
+}
+
+fun diag_native_line(msg: String) -> Int {
+    let p_zh = string_index_of(msg, "第", 0)
+    if p_zh >= 0 {
+        let lv = diag_native_uint(msg, p_zh + 1)
+        if lv > 0 {
+            let tp = p_zh + 1
+            let n = string_length(msg)
+            while tp < n && string_char_at(msg, tp) >= 48 && string_char_at(msg, tp) <= 57 { tp = tp + 1 }
+            if tp < n && string_slice_chars(msg, tp, tp + 1) == "行" { return lv }
+        }
+    }
+    let p_al = string_index_of(msg, "at line ", 0)
+    if p_al >= 0 {
+        let lv2 = diag_native_uint(msg, p_al + 8)
+        if lv2 > 0 { return lv2 }
+    }
+    let p_ln = string_index_of(msg, "line ", 0)
+    if p_ln >= 0 {
+        let lv3 = diag_native_uint(msg, p_ln + 5)
+        if lv3 > 0 { return lv3 }
+    }
+    return 0
+}
+
+fun diag_native_hint(msg: String) -> String {
+    let p1 = string_index_of(msg, "请写成", 0)
+    if p1 >= 0 { return string_slice_chars(msg, p1, string_length(msg)) }
+    let p2 = string_index_of(msg, "请指明", 0)
+    if p2 >= 0 { return string_slice_chars(msg, p2, string_length(msg)) }
+    let p3 = string_index_of(msg, "写成“", 0)
+    if p3 >= 0 { return string_slice_chars(msg, p3, string_length(msg)) }
+    let p4 = string_index_of(msg, "请先写", 0)
+    if p4 >= 0 { return string_slice_chars(msg, p4, string_length(msg)) }
+    let p5 = string_index_of(msg, "请使用：", 0)
+    if p5 >= 0 { return string_slice_chars(msg, p5, string_length(msg)) }
+    let p6 = string_index_of(msg, "应写作 ", 0)
+    if p6 >= 0 { return string_slice_chars(msg, p6, string_length(msg)) }
+    let p7 = string_index_of(msg, "请用", 0)
+    if p7 >= 0 { return string_slice_chars(msg, p7, string_length(msg)) }
+    let p8 = string_index_of(msg, "请补上", 0)
+    if p8 >= 0 { return string_slice_chars(msg, p8, string_length(msg)) }
+    let p9 = string_index_of(msg, "请检查", 0)
+    if p9 >= 0 { return string_slice_chars(msg, p9, string_length(msg)) }
+    if string_contains(msg, "缺少兜底分支") { return "在策略表末尾补上 `默认 => <返回值>`" }
+    return ""
+}
+
+fun diag_err_json(full_msg: String) -> String {
+    let code = diag_native_code(full_msg)
+    let ln = diag_native_line(full_msg)
+    let hint = diag_native_hint(full_msg)
+    let tail = "\"code\":" + escape_qi_str(code) + ",\"line\":" + int_to_string(ln) + ",\"column\":1,\"fix_hint\":" + escape_qi_str(hint)
+    return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\"," + tail + ",\"message\":" + escape_qi_str(full_msg) + "}]," + tail + "}"
+}
+
 pub fun check_qi_json(raw_src: String) -> String {
     let ver = 17
     let dce = 1
@@ -13246,20 +13336,20 @@ pub fun check_qi_json(raw_src: String) -> String {
     }
     let pp = link_and_preprocess(src)
     if !pp.ok {
-        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:lex:" + pp.err) + "}]}"
+        return diag_err_json("ERR:lex:" + pp.err)
     }
     let st = init_comp_state(pp.toks, utf8_byte_len(src), ver, dce)
     st = prescan_decls(st)
     if !st.ok {
-        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:decl:" + st.err) + "}]}"
+        return diag_err_json("ERR:decl:" + st.err)
     }
     st = compile_all_functions(st)
     if !st.ok {
-        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:code:" + st.err) + "}]}"
+        return diag_err_json("ERR:code:" + st.err)
     }
     let ro_cnt = list_length(st.v2.ro_kinds)
     if ver < 17 && ro_cnt > 0 {
-        return "{\"ok\":false,\"compiler\":\"qic_v2_native_zero_rust\",\"diagnostics\":[{\"severity\":\"error\",\"message\":" + escape_qi_str("ERR:emit:rodata tables require artifact version 17") + "}]}"
+        return diag_err_json("ERR:emit:rodata tables require artifact version 17")
     }
     return "{\"ok\":true,\"compiler\":\"qic_v2_native_zero_rust\",\"functions\":" + int_to_string(list_length(st.fn_names)) + ",\"instructions\":" + int_to_string(list_length(st.ins)) + ",\"diagnostics\":[]}"
 }

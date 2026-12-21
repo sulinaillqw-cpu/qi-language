@@ -1152,19 +1152,19 @@ try {
         throw "Gate 26 Chinese rule policy-report failed: $($ex3cPr | ConvertTo-Json -Compress)"
     }
 
-    # 26.2 Missing `默认` in Chinese `规则` MUST trigger structured QI4801 in `check --json`!
+    # 26.2 Missing `默认` in Chinese `规则` MUST trigger compiler-native structured QI4801 in `check --json`!
     $badRule = Join-Path $TmpG26 "bad_rule.qi"
     [System.IO.File]::WriteAllText($badRule, "规则 评级(分: 整数) -> 整数：`n    当 分 达到 90 则 3。`n结束`n", [System.Text.UTF8Encoding]::new($false))
     $brJson = (& $QiNative check --json --no-cache $badRule 2>&1 | Out-String) | ConvertFrom-Json
-    if ($LASTEXITCODE -eq 0 -or $brJson.ok -or $brJson.code -ne "QI4801" -or $brJson.fix_hint.Length -le 0) {
+    if ($LASTEXITCODE -eq 0 -or $brJson.ok -or $brJson.code -ne "QI4801" -or $brJson.diagnostics[0].code -ne "QI4801" -or $brJson.fix_hint.Length -le 0) {
         throw "Gate 26 bad_rule structured check --json failed: $($brJson | ConvertTo-Json -Compress)"
     }
 
-    # 26.3 Structured `check --json` on QI4802 gives code + line + fix_hint!
+    # 26.3 Compiler-native structured `check --json` on QI4802 gives code + line + fix_hint in both top-level and diagnostics[0]!
     $badMap = Join-Path $TmpG26 "bad_map.qi"
     [System.IO.File]::WriteAllText($badMap, "建立映射 成绩。`n", [System.Text.UTF8Encoding]::new($false))
     $bmJson = (& $QiNative check --json --no-cache $badMap 2>&1 | Out-String) | ConvertFrom-Json
-    if ($LASTEXITCODE -eq 0 -or $bmJson.ok -or $bmJson.code -ne "QI4802" -or $bmJson.line -ne 1 -or $bmJson.fix_hint -notmatch "建立文本整数映射") {
+    if ($LASTEXITCODE -eq 0 -or $bmJson.ok -or $bmJson.code -ne "QI4802" -or $bmJson.diagnostics[0].code -ne "QI4802" -or $bmJson.diagnostics[0].line -ne 1 -or $bmJson.line -ne 1 -or $bmJson.fix_hint -notmatch "建立文本整数映射") {
         throw "Gate 26 bad_map structured check --json failed: $($bmJson | ConvertTo-Json -Compress)"
     }
 
