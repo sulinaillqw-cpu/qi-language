@@ -35,6 +35,7 @@ import ext from "./qi_cli_ext_v28.lyi"
 import hsem from "./qi_hanzi5_semantic.lyi"
 import jqc1 from "./qi_jqc1_codec.lyi"
 import qlib from "./qi_qlib_linker.lyi"
+import qmeta from "./qi_meta.lyi"
 
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
@@ -5482,7 +5483,7 @@ func daemon_handle_one(
         return en
     end
     if opcode == DMN_OP_STATUS() then
-        var sp: Int = buf_append_bytes(resp_buf, 0, "{\"running\":true,\"version\":\"2.1.0-native\",\"transport\":\"ShmNsRing\",\"protocol\":\"JQN1+CRC32\",\"qic_preloaded\":true,\"pid\":")
+        var sp: Int = buf_append_bytes(resp_buf, 0, concat3("{\"running\":true,\"version\":\"", qmeta.version(), "\",\"transport\":\"ShmNsRing\",\"protocol\":\"JQN1+CRC32\",\"qic_preloaded\":true,\"pid\":"))
         sp = dmn_put_u64_ascii(resp_buf, sp, pid)
         sp = buf_append_bytes(resp_buf, sp, ",\"idle_secs\":")
         sp = dmn_put_u64_ascii(resp_buf, sp, idle_secs)
@@ -6155,7 +6156,7 @@ func cmd_via_daemon(ac: Int) -> Int
 end
 
 func qi_version_banner() -> Bytes
-    return "qi 3.2.3-native (0% Rust, 0% CRT, .qicart v3 Zero-Copy + 4B AVX2 Teddy AcDfa + zh_tn + speech_guard + CN jin-bridge + Cooperative async/await + Native AOT/Baremetal + HZ55 Physics + QIOS v7 + net_policy + Universal AVX-512F DLUT1, latest artifact v17)"
+    return qmeta.version_banner()
 end
 
 func print_help() -> Unit
@@ -7565,7 +7566,7 @@ func cmd_repl() -> Int
     var os_lib: Int = load_int(lib_b, 0)
     var eof_b: Buffer = buffer_new(8)
     var rcb: Buffer = buffer_new(8)
-    out_ln("Qi v2.8-native REPL (0% Rust, 0% CRT). Type expression or `:quit` to exit.")
+    out_ln(concat3("Qi v", qmeta.version(), " REPL (0% Rust, 0% Python, 0% CRT). Type expression or `:quit` to exit."))
     while true do
         store_int(eof_b, 0, 0)
         var line: Bytes = ext.stdin_read_line(os_lib, h_in, eof_b)
@@ -7625,17 +7626,17 @@ func cmd_mcp() -> Int
             continue
         end
         if str_eq(method, "initialize") then
-            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"3.2.3-native\"}}}"))
+            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, concat3(",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"qi-native-mcp\",\"version\":\"", qmeta.version(), "\"}}}")))
             continue
         end
         if str_eq(method, "tools/list") then
-            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"tools\":[{\"name\":\"qi_spec\",\"description\":\"Return Qi v2.8 zero-Rust language spec card\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"qi_check\",\"description\":\"Type-check Qi source code with qic_v2 zero-Rust compiler\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},{\"name\":\"qi_eval\",\"description\":\"Evaluate a Qi expression inside bounded zero-unsafe VM\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"qi_cartridge_inspect\",\"description\":\"Inspect and verify an Ed25519 .qicart v2 file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}}"))
+            out_ln(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, concat3(",\"result\":{\"tools\":[{\"name\":\"qi_spec\",\"description\":\"Return Qi v", qmeta.version(), " zero-Rust language spec card\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"qi_check\",\"description\":\"Type-check Qi source code with qic_v2 zero-Rust compiler\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}},{\"name\":\"qi_eval\",\"description\":\"Evaluate a Qi expression inside bounded zero-unsafe VM\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"}},\"required\":[\"expr\"]}},{\"name\":\"qi_cartridge_inspect\",\"description\":\"Inspect and verify an Ed25519 .qicart v2/v3 file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}]}}")))
             continue
         end
         if str_eq(method, "tools/call") then
             var tname: Bytes = ext.json_extract_str(line, "name")
             if str_eq(tname, "qi_spec") then
-                mcp_reply_text(id_raw, "Qi v3.2.3-native (0% Rust, 0% CRT): .qicart v3 binary zero-copy, 4B AVX2 Teddy AcDfa, zh_tn, speech_guard, CN jin-bridge, Cooperative async/await, W^X JIT + AVX-512F DLUT1, HZ55 Physics, QIOS v7, net_policy.", false)
+                mcp_reply_text(id_raw, qmeta.spec_summary(), false)
                 continue
             end
             if str_eq(tname, "qi_check") then
@@ -7724,11 +7725,11 @@ func cmd_lsp() -> Int
             continue
         end
         if str_eq(method, "initialize") then
-            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"qi-native-lsp\",\"version\":\"3.2.3-native\"}}}"))
+            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, concat3(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"qi-native-lsp\",\"version\":\"", qmeta.version(), "\"}}}")))
             continue
         end
         if str_eq(method, "textDocument/hover") then
-            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"**Qi v2.8-native (0% Rust)** — deterministic zero-unsafe bilingual compiler & HZ54 Five-State diagnostics\"}}}"))
+            lsp_send(concat3("{\"jsonrpc\":\"2.0\",\"id\":", id_raw, concat3(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"**Qi v", qmeta.version(), " (0% Rust / 0% Python / 0% CRT)** — deterministic zero-unsafe bilingual compiler & HZ54 Five-State diagnostics\"}}}")))
             continue
         end
         if str_eq(method, "textDocument/didOpen") or str_eq(method, "textDocument/didChange") then

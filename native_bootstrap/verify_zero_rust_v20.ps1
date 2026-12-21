@@ -1,7 +1,7 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-  Zero-Rust, Zero-Python Qi v3.2.3 Native End-to-End Verification Gate (0% Rust, 0% Python, 0% CRT).
+  Zero-Rust, Zero-Python Qi v3.3 Native End-to-End Verification Gate (0% Rust, 0% Python, 0% CRT, 26/26 gates).
   Strips cargo/rustc AND python from PATH and verifies:
     1. PE IAT purity on ALL 8 native binaries (strictly kernel32.dll + shell32.dll, checked by Pure-Jin qi_verify_native.exe)
     2. CLI core commands, Chinese bilingual identity, Unified HZ54 103K DB, JQN1 ping, qic_v2 SHA-256 fixpoint
@@ -49,11 +49,11 @@ $QiWorkers = Join-Path $Root "native_bootstrap\out\qi_harness_workers.dll"
 $QiHzBuild = Join-Path $Root "native_bootstrap\out\qi_build_hanzi5.exe"
 $QicLybc = Join-Path $Root "native_bootstrap\out\qic_v2.lybc"
 
-Write-Host "=== [1/14] PE IAT Purity & Footprint Check (0% Rust / 0% Python / 0% CRT) ==="
+Write-Host "=== [1/26] PE IAT Purity & Footprint Check (0% Rust / 0% Python / 0% CRT) ==="
 & $QiVerify pe-check $QiNative $QiDll $QicAotDll $QicAotGen $QiVerify $QiH2H $QiWorkers $QiHzBuild
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [2/14] CLI Core Commands & Chinese Bilingual Identity ==="
+Write-Host "=== [2/26] CLI Core Commands & Chinese Bilingual Identity ==="
 & $QiNative --version
 $helpTxt = (& $QiNative --help 2>&1 | Out-String)
 foreach ($reqCmd in @("policy-report", "export-jqf1", "jqc1", "spec-to-replay", "intent-ast", "baremetal-arm64", "cartridge", "physics", "build-qlib", "--no-qlib", "--export-table")) {
@@ -74,34 +74,34 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative sha256 $QicLybc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
+Write-Host "=== [3/26] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/23] All 18/18 libraries/qi_ext/* Official Extension Packages ==="
+Write-Host "=== [4/26] All 18/18 libraries/qi_ext/* Official Extension Packages ==="
 foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety", "rel_query_guard", "prosody_intent", "phys_guard")) {
     Write-Host -NoNewline "  $pkg`: "
     $count = switch ($pkg) { 'hanzi5' {6} 'ui_workbench' {2} 'guardrails' {2} 'code_lint' {2} default {1} }
     Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
 }
 
-Write-Host "=== [5/14] 6-Domain AI Security Pack Golden Replay (26/26) ==="
+Write-Host "=== [5/26] 6-Domain AI Security Pack Golden Replay (26/26) ==="
 Assert-QiReplay 'policies\ai_agent_security_pack.qi' 'policies\golden_ai_agent_security_pack.jsonl' 26 1
 
-Write-Host "=== [6/14] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
+Write-Host "=== [6/26] Pure-Jin Zero-Rust Zero-Python DLL Lifecycle + Hanzi5 Intent (live_handles == 0) ==="
 & $QiVerify sdk-gate $QiDll
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [7/14] Full 103,575-Char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT) ==="
+Write-Host "=== [7/26] Full 103,575-Char Unified HZ54 + Five-State Chinese Intent Runtime (W^X JIT) ==="
 & $QiNative hanzi5 bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $QiNative intent-bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [8/14] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ==="
+Write-Host "=== [8/26] Modern x86-64 Hardware Crypto Gate (CPUID + AVX-512 IFMA + SHA-NI + BMI2/ADX + Batch Ed25519) ==="
 & $QiNative crypto-bench
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== [9/14] Unified Chinese Full-Stack Gate (HZ54-Turbo ver=5 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
+Write-Host "=== [9/26] Unified Chinese Full-Stack Gate (HZ54-Turbo ver=5 Parity + Native .hzdoc + DSL/.hz5p + Fuzzy ASR + zh Stdlib) ==="
 $QiHz54  = Join-Path $Root "libraries\qi_ext\hanzi5\data\hanzi5_full.hz5"
 $jinDir = if ($env:JIN_ROOT) { $env:JIN_ROOT } else { Join-Path (Split-Path $Root -Parent) 'lianyi编程语言' }
 $JinHz54 = Join-Path $jinDir 'assets/hanzi5_v55.hz5'
@@ -159,7 +159,7 @@ try {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [10/14] Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1) ==="
+Write-Host "=== [10/26] Qi v2.6 Seamless Dual-Language Fusion (Universal AVX-512F DLUT1 + Live .jinpcc + Context Reasoner + QPLN1) ==="
 $TmpV26 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v26_fusion_gate-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpV26 | Out-Null
 try {
@@ -187,7 +187,7 @@ try {
     Remove-Item -Recurse -Force $TmpV26 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [11/14] Qi v2.7 lianyi code Workbench, Agent Core, Wave Tool & Web Guard Gate (42/42 Replays + 7/7 AVX-512F DLUT1) ==="
+Write-Host "=== [11/26] Qi v2.7 lianyi code Workbench, Agent Core, Wave Tool & Web Guard Gate (42/42 Replays + 7/7 AVX-512F DLUT1) ==="
 Assert-QiReplay 'libraries\qi_ext\ui_workbench\src\lib.qi' 'libraries\qi_ext\ui_workbench\golden_ui_workbench.jsonl' 14 1
 Assert-QiReplay 'libraries\qi_ext\agent_core\src\lib.qi' 'libraries\qi_ext\agent_core\golden_agent_core.jsonl' 20 1
 Assert-QiReplay 'libraries\qi_ext\guardrails\src\lib.qi' 'libraries\qi_ext\guardrails\golden_web_source_guard.jsonl' 8 1
@@ -208,7 +208,7 @@ foreach ($tbl in @(
     }
 }
 
-Write-Host "=== [12/14] Qi v3.0 HZ55 Embodied Physics + Cooperative async/await + QIOS v7 + net_policy Gate (16/16 Replay + 7/7 AVX-512F DLUT1) ==="
+Write-Host "=== [12/26] Qi v3.0 HZ55 Embodied Physics + Cooperative async/await + QIOS v7 + net_policy Gate (16/16 Replay + 7/7 AVX-512F DLUT1) ==="
 $pPhys = (& $QiNative physics "一辆1.5吨的车在雨天以80公里每小时急刹，前面30米有行人" --json 2>&1 | Out-String)
 Write-Host ("  [HZ55 Physics] " + $pPhys.Trim())
 if ($LASTEXITCODE -ne 0 -or ($pPhys -notmatch '"safety_level":3') -or ($pPhys -notmatch '"risk_score":995')) {
@@ -250,7 +250,7 @@ try {
     Remove-Item -Recurse -Force $TmpBm -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [13/14] Qi v3.1 Wusheng TTS & Speech LLM Gate (zh_tn 100/100 + speech_guard 20/20 + 2/2 CN DLUT1 + Zero-Edit CN bindgen) ==="
+Write-Host "=== [13/26] Qi v3.1 Wusheng TTS & Speech LLM Gate (zh_tn 100/100 + speech_guard 20/20 + 2/2 CN DLUT1 + Zero-Edit CN bindgen) ==="
 Assert-QiReplay 'libraries\qi_ext\zh_tn\src\lib.qi' 'libraries\qi_ext\zh_tn\golden_zh_tn_100.jsonl' 100 auto
 Assert-QiReplay 'libraries\qi_ext\speech_guard\src\lib.qi' 'libraries\qi_ext\speech_guard\golden_speech_guard.jsonl' 20 1
 foreach ($tbl31 in @(
@@ -316,7 +316,7 @@ try {
     Remove-Item -Recurse -Force $TmpV31 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [14/14] Qi v3.2.3 Wuma Cold-Cache & Security Gate (.qicart v3 Fail-Closed Policy + CN Diag + -900002 + Spec + Hygiene) ==="
+Write-Host "=== [14/26] Qi v3.2.3 Wuma Cold-Cache & Security Gate (.qicart v3 Fail-Closed Policy + CN Diag + -900002 + Spec + Hygiene) ==="
 $TmpV32 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v32_wuma_gate-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpV32 | Out-Null
 try {
@@ -397,7 +397,7 @@ try {
     Remove-Item -Recurse -Force $TmpV32 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [15/15] Qi v3.2.3 Wuma v60 Contract Gate (corpus_schema 16/16 + QI4803 + policy-report + QBP1 + JQF1) ==="
+Write-Host "=== [15/26] Qi v3.2.3 Wuma v60 Contract Gate (corpus_schema 16/16 + QI4803 + policy-report + QBP1 + JQF1) ==="
 Assert-QiReplay 'libraries\qi_ext\corpus_schema\src\lib.qi' 'libraries\qi_ext\corpus_schema\golden_corpus_schema.jsonl' 16 1
 $poCs = (& $QiNative pcc-bench (Join-Path $Root "libraries\qi_ext\corpus_schema\src\lib.qi") --fn "裁决机制动态权重" --items 8192 2>&1 | Out-String)
 $pSumCs = (($poCs -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
@@ -463,7 +463,7 @@ try {
     Remove-Item -Recurse -Force $TmpV60 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [16/16] Frozen JQC1 v1 Contract Gate (corpus_contract 20/20 + Native C99 POD + flags/hash guards + JQC1 CRC-32C rc=-3) ==="
+Write-Host "=== [16/26] Frozen JQC1 v1 Contract Gate (corpus_contract 20/20 + Native C99 POD + flags/hash guards + JQC1 CRC-32C rc=-3) ==="
 Assert-QiReplay 'libraries\qi_ext\corpus_contract\src\lib.qi' 'libraries\qi_ext\corpus_contract\golden_corpus_contract.jsonl' 20 1
 $poCc = (& $QiNative pcc-bench (Join-Path $Root "libraries\qi_ext\corpus_contract\src\lib.qi") --fn "裁决机制权重八项" --items 8192 2>&1 | Out-String)
 $pSumCc = (($poCc -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 3 | ForEach-Object { $_.Trim() }) -join " | ")
@@ -538,7 +538,7 @@ try {
     Remove-Item -Recurse -Force $TmpJqc -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [17/17] Qi v3.3 Phase 1 Gate (Dotted policy-report + manifest policy_version + Native i8/u8/i16/u16/i32/u32 POD) ==="
+Write-Host "=== [17/26] Qi v3.3 Phase 1 Gate (Dotted policy-report + manifest policy_version + Native i8/u8/i16/u16/i32/u32 POD) ==="
 $TmpV33 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v33_p1_gate-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpV33 | Out-Null
 try {
@@ -611,7 +611,7 @@ try {
     Remove-Item -Recurse -Force $TmpV33 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [18/18] lianyiOS V55.0 Gate (QIOS v7 Desktop/IME + Baremetal x64==arm64/Async/Sandbox + BOOT_POLICY/Manifest Caps + net_policy V55 + spec-to-replay) ==="
+Write-Host "=== [18/26] lianyiOS V55.0 Gate (QIOS v7 Desktop/IME + Baremetal x64==arm64/Async/Sandbox + BOOT_POLICY/Manifest Caps + net_policy V55 + spec-to-replay) ==="
 $TmpV55 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v55_lianyios_gate-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpV55 | Out-Null
 try {
@@ -740,7 +740,7 @@ end
     Remove-Item -Recurse -Force $TmpV55 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [19/19] Qi v3.3 Phase 2 Gate (Chinese Intent/ASR -> Compilable Qi AST + JQF1 v2 AST Training Dataset) ==="
+Write-Host "=== [19/26] Qi v3.3 Phase 2 Gate (Chinese Intent/ASR -> Compilable Qi AST + JQF1 v2 AST Training Dataset) ==="
 $TmpP2 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_v33_p2_gate-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpP2 | Out-Null
 try {
@@ -776,7 +776,7 @@ try {
     Remove-Item -Recurse -Force $TmpP2 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [20/20] Lianyi Reasoning Model Contract Gate (HZ55 Physics Laws 35/35 + .qicart v3 + Tool Action Enum + crypto_safety 28/28 + KAT 24/24 + 5/5 DLUT1) ==="
+Write-Host "=== [20/26] Lianyi Reasoning Model Contract Gate (HZ55 Physics Laws 35/35 + .qicart v3 + Tool Action Enum + crypto_safety 28/28 + KAT 24/24 + 5/5 DLUT1) ==="
 Assert-QiReplay 'libraries\qi_ext\hanzi5\src\physics_laws_ext.qi' 'libraries\qi_ext\hanzi5\golden_physics_laws.jsonl' 35 1
 Assert-QiReplay 'libraries\qi_ext\crypto_safety\src\lib.qi' 'libraries\qi_ext\crypto_safety\golden_crypto_safety.jsonl' 28 1
 Assert-QiReplay 'libraries\qi_ext\crypto_safety\src\lib.qi' 'libraries\qi_ext\crypto_safety\golden_crypto_kat.jsonl' 24 1
@@ -818,7 +818,7 @@ try {
     Remove-Item -Recurse -Force $TmpG20 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [21/21] QLIB1 Precompiled qi_std.qlib Gate (Magic/SHA Binding + Dual-Track 32/32 + Generic Fallback + 4x Tamper Fail-Closed) ==="
+Write-Host "=== [21/26] QLIB1 Precompiled qi_std.qlib Gate (Magic/SHA Binding + Dual-Track 32/32 + Generic Fallback + 4x Tamper Fail-Closed) ==="
 $QlibPath = Join-Path $Root "native_bootstrap\out\qi_std.qlib"
 if (-not (Test-Path $QlibPath)) { throw "Gate 21 missing qi_std.qlib at $QlibPath" }
 $QlibBytes = [System.IO.File]::ReadAllBytes($QlibPath)
@@ -916,7 +916,7 @@ try {
     Remove-Item -Recurse -Force $TmpG21 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [22/22] Lianyi v61 Gate (rel_query_guard 30/30 + .qicart v3 + gen_stop_guard 12/12+19_assert+cursor_abi + 2/2 DLUT1 + QI4803 Const/If Proof) ==="
+Write-Host "=== [22/26] Lianyi v61 Gate (rel_query_guard 30/30 + .qicart v3 + gen_stop_guard 12/12+19_assert+cursor_abi + 2/2 DLUT1 + QI4803 Const/If Proof) ==="
 Assert-QiReplay 'libraries\qi_ext\rel_query_guard\src\lib.qi' 'libraries\qi_ext\rel_query_guard\golden_rel_query_guard.jsonl' 30 1
 Assert-QiReplay 'libraries\qi_ext\code_lint\src\gen_stop_guard.qi' 'libraries\qi_ext\code_lint\golden_gen_stop_guard.jsonl' 12 1
 Assert-QiSuite (Join-Path $Root 'libraries\qi_ext\code_lint') 2
@@ -972,7 +972,7 @@ try {
     Remove-Item -Recurse -Force $TmpG22 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [23/23] Wusheng CV3 Prosody & Anchor Gate (prosody_intent 26/26 + .qicart v3 + 2/2 DLUT1 --export-table + manifest missing_value/min/max + overlap check) ==="
+Write-Host "=== [23/26] Wusheng CV3 Prosody & Anchor Gate (prosody_intent 26/26 + .qicart v3 + 2/2 DLUT1 --export-table + manifest missing_value/min/max + overlap check) ==="
 Assert-QiReplay 'libraries\qi_ext\prosody_intent\src\lib.qi' 'libraries\qi_ext\prosody_intent\golden_prosody_intent.jsonl' 26 1
 $TmpG23 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g23-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpG23 | Out-Null
@@ -1038,7 +1038,7 @@ try {
     Remove-Item -Recurse -Force $TmpG23 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [24/24] Phase 3a Natural Chinese General Programming Gate (中文统计 + 中文购物 + loops/blocks/elif/%/+=/-= + QI4802) ==="
+Write-Host "=== [24/26] Phase 3a Natural Chinese General Programming Gate (中文统计 + 中文购物 + loops/blocks/elif/%/+=/-= + QI4802) ==="
 $TmpG24 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g24-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpG24 | Out-Null
 try {
@@ -1078,7 +1078,7 @@ try {
     Remove-Item -Recurse -Force $TmpG24 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [25/25] Phase 3b Human+AI Natural Chinese Gate (lists + def/return/call + fullwidth + spec --ai --json + QI4802) ==="
+Write-Host "=== [25/26] Phase 3b Human+AI Natural Chinese Gate (lists + def/return/call + fullwidth + spec --ai --json + QI4802) ==="
 $TmpG25 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g25-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $TmpG25 | Out-Null
 try {

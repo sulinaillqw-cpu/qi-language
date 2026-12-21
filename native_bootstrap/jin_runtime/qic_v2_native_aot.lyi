@@ -61103,42 +61103,106 @@ export unsafe func qi_runtime_aot_init() -> Int
     end
     var tls_p: Int = raw_global(10, 0, 0)
     if tls_p == 0 then
-        var t_os: Int = kv.os_alloc_pages(8192)
+        var t_os: Int = kv.os_alloc_pages(8448)
         if t_os == 0 then
             return -2
         end
         var thdr: Buffer = buffer_new(16)
-        store_int(thdr, 0, 8176)
-        store_int(thdr, 8, 8176)
+        store_int(thdr, 0, 8432)
+        store_int(thdr, 8, 8432)
         var _ct: Int = kv.os_copy_buf_to_raw(t_os, thdr, 0, 16)
         var tv: Buffer = raw_buffer_view(t_os)
         var llib: Int = kv.os_lib_handle()
         if llib != 0 and host_target() == 1 then
-            store_int(tv, 4096, c_symbol(llib, "AcquireSRWLockExclusive"))
-            store_int(tv, 4104, c_symbol(llib, "ReleaseSRWLockExclusive"))
+            store_int(tv, 8192, c_symbol(llib, "AcquireSRWLockExclusive"))
+            store_int(tv, 8200, c_symbol(llib, "ReleaseSRWLockExclusive"))
+            store_int(tv, 8208, c_symbol(llib, "GetCurrentThreadId"))
+            store_int(tv, 8216, c_symbol(llib, "OpenThread"))
+            store_int(tv, 8224, c_symbol(llib, "WaitForSingleObject"))
+            store_int(tv, 8232, c_symbol(llib, "CloseHandle"))
+            store_int(tv, 8240, c_symbol(llib, "GetLastError"))
+            var fn_ta: Int = c_symbol(llib, "TlsAlloc")
+            var fn_tg: Int = c_symbol(llib, "TlsGetValue")
+            var fn_ts: Int = c_symbol(llib, "TlsSetValue")
+            store_int(tv, 8248, fn_tg)
+            store_int(tv, 8256, fn_ts)
+            if fn_ta != 0 and fn_tg != 0 and fn_ts != 0 then
+                var za: Buffer = buffer_new(8)
+                var tidx: Int = bit_and(c_call(fn_ta, "q", za), 4294967295)
+                if tidx != 4294967295 then
+                    store_int(tv, 8264, tidx + 1)
+                    store_int(tv, 8280, 8)
+                    store_int(tv, 8288, 8)
+                    store_int(tv, 8296, tidx)
+                end
+            end
+        else
+            if llib != 0 then
+                var fn_mi: Int = c_symbol(llib, "pthread_mutex_init")
+                store_int(tv, 8192, c_symbol(llib, "pthread_mutex_lock"))
+                store_int(tv, 8200, c_symbol(llib, "pthread_mutex_unlock"))
+                store_int(tv, 8208, c_symbol(llib, "gettid"))
+                store_int(tv, 8216, c_symbol(llib, "syscall"))
+                store_int(tv, 8224, c_symbol(llib, "kill"))
+                store_int(tv, 8232, c_symbol(llib, "__errno_location"))
+                store_int(tv, 8240, c_symbol(llib, "pthread_self"))
+                var fn_kc: Int = c_symbol(llib, "pthread_key_create")
+                var fn_ltg: Int = c_symbol(llib, "pthread_getspecific")
+                var fn_lts: Int = c_symbol(llib, "pthread_setspecific")
+                store_int(tv, 8248, fn_ltg)
+                store_int(tv, 8256, fn_lts)
+                if fn_mi != 0 then
+                    var mia: Buffer = buffer_new(16)
+                    store_int(mia, 0, t_os + 16 + 8304)
+                    store_int(mia, 8, 0)
+                    var _rmi: Int = c_call(fn_mi, "qqq", mia)
+                end
+                if fn_kc != 0 and fn_ltg != 0 and fn_lts != 0 then
+                    var kb: Buffer = buffer_new(8)
+                    store_int(kb, 0, 0)
+                    var kca: Buffer = buffer_new(16)
+                    store_int(kca, 0, c_buffer_address(kb))
+                    store_int(kca, 8, 0)
+                    if c_call(fn_kc, "qqq", kca) == 0 then
+                        var lk: Int = bit_and(load_int(kb, 0), 4294967295)
+                        store_int(tv, 8264, lk + 1)
+                        store_int(tv, 8280, 8)
+                        store_int(tv, 8288, 8)
+                        store_int(tv, 8296, lk)
+                    end
+                end
+            end
         end
         var prev10: Int = raw_global_cas(10, 0, t_os)
         if prev10 != 0 then
-            var _f10: Int = kv.os_free_pages(t_os, 8192)
+            var _f10: Int = kv.os_free_pages(t_os, 8448)
         end
     end
     return 0
 end
 
 func aot_lock(tls_p: Int, tv: Buffer) -> Unit
-    var fn_a: Int = load_int(tv, 4096)
+    var fn_a: Int = load_int(tv, 8192)
     if fn_a != 0 then
         var ab: Buffer = buffer_new(8)
-        store_int(ab, 0, tls_p + 16 + 4128)
+        if host_target() == 1 then
+            store_int(ab, 0, tls_p + 16 + 8272)
+        else
+            store_int(ab, 0, tls_p + 16 + 8304)
+        end
         var _r: Int = c_call(fn_a, "qq", ab)
     end
 end
 
 func aot_unlock(tls_p: Int, tv: Buffer) -> Unit
-    var fn_r: Int = load_int(tv, 4104)
+    var fn_r: Int = load_int(tv, 8200)
     if fn_r != 0 then
         var ab: Buffer = buffer_new(8)
-        store_int(ab, 0, tls_p + 16 + 4128)
+        if host_target() == 1 then
+            store_int(ab, 0, tls_p + 16 + 8272)
+        else
+            store_int(ab, 0, tls_p + 16 + 8304)
+        end
         var _r: Int = c_call(fn_r, "qq", ab)
     end
 end
@@ -61165,39 +61229,137 @@ unsafe func get_tls_ws(need_tier: Int) -> Int
         return 0
     end
     var tbl: Buffer = raw_buffer_view(tls_p)
-    var probe: Buffer = buffer_new(8)
-    var tag: Int = bit_shr(c_buffer_address(probe), 20)
-    var h: Int = bit_and(bit_shr(tag * 2654435761, 26), 63)
+    var tidx_p1: Int = load_int(tbl, 8264)
+    var fn_tg: Int = load_int(tbl, 8248)
+    var fn_ts: Int = load_int(tbl, 8256)
     var slot: Int = -1
-    var i: Int = 0
-    while i < 64 do
-        var idx: Int = bit_and(h + i, 63)
-        var cur_t: Int = load_int(tbl, idx * 32 + 0)
-        if cur_t == tag then
-            slot = idx
-            break
+    if tidx_p1 > 0 and fn_tg != 0 then
+        var sp1: Int = c_call(fn_tg, "qq", raw_buffer_view(tls_p + 16 + 8280))
+        if sp1 > 0 and sp1 <= 256 then
+            slot = sp1 - 1
         end
-        if cur_t == 0 then
-            break
-        end
-        i = i + 1
     end
     if slot < 0 then
-        aot_lock(tls_p, tbl)
-        i = 0
-        while i < 64 do
-            var idx2: Int = bit_and(h + i, 63)
-            var ct2: Int = load_int(tbl, idx2 * 32 + 0)
-            if ct2 == tag then
-                slot = idx2
-                break
+        var z_a: Buffer = buffer_new(8)
+        var tid: Int = 0
+        var fn_gt: Int = load_int(tbl, 8208)
+        if host_target() == 1 then
+            if fn_gt != 0 then
+                tid = bit_and(c_call(fn_gt, "q", z_a), 4294967295)
             end
-            if ct2 == 0 then
-                store_int(tbl, idx2 * 32 + 0, tag)
-                slot = idx2
+        else
+            if fn_gt != 0 then
+                tid = bit_and(c_call(fn_gt, "q", z_a), 4294967295)
+            else
+                var fn_sy: Int = load_int(tbl, 8216)
+                if fn_sy != 0 then
+                    var sa_gt: Buffer = buffer_new(8)
+                    store_int(sa_gt, 0, 186)
+                    tid = bit_and(c_call(fn_sy, "qq", sa_gt), 4294967295)
+                end
+            end
+        end
+        if tid == 0 then
+            var fn_ps: Int = load_int(tbl, 8240)
+            if host_target() != 1 and fn_ps != 0 then
+                tid = c_call(fn_ps, "q", z_a)
+            end
+        end
+        if tid == 0 then
+            return 0
+        end
+        aot_lock(tls_p, tbl)
+        var i: Int = 0
+        while i < 256 do
+            if load_int(tbl, i * 32) == tid then
+                slot = i
                 break
             end
             i = i + 1
+        end
+        if slot < 0 then
+            i = 0
+            while i < 256 do
+                if load_int(tbl, i * 32) == 0 then
+                    store_int(tbl, i * 32, tid)
+                    slot = i
+                    break
+                end
+                i = i + 1
+            end
+        end
+        if slot < 0 then
+            # Reclaim exited OS thread slot safely (0 handle leak, never steal live thread!)
+            i = 0
+            while i < 256 do
+                var otid: Int = load_int(tbl, i * 32)
+                if otid != 0 and otid != tid then
+                    var dead: Bool = false
+                    if host_target() == 1 then
+                        var fn_ot: Int = load_int(tbl, 8216)
+                        var fn_ws: Int = load_int(tbl, 8224)
+                        var fn_cl: Int = load_int(tbl, 8232)
+                        var fn_gl: Int = load_int(tbl, 8240)
+                        if fn_ot != 0 and fn_ws != 0 and fn_cl != 0 then
+                            var ota: Buffer = buffer_new(24)
+                            store_int(ota, 0, 1048576)
+                            store_int(ota, 8, 0)
+                            store_int(ota, 16, otid)
+                            var h_th: Int = c_call(fn_ot, "qqqq", ota)
+                            if h_th == 0 then
+                                if fn_gl != 0 and bit_and(c_call(fn_gl, "q", z_a), 4294967295) == 87 then
+                                    dead = true
+                                end
+                            else
+                                var wa: Buffer = buffer_new(16)
+                                store_int(wa, 0, h_th)
+                                store_int(wa, 8, 0)
+                                var wr: Int = bit_and(c_call(fn_ws, "qqq", wa), 4294967295)
+                                var ca: Buffer = buffer_new(8)
+                                store_int(ca, 0, h_th)
+                                var _rc: Int = c_call(fn_cl, "qq", ca)
+                                if wr == 0 then
+                                    dead = true
+                                end
+                            end
+                        end
+                    else
+                        var fn_kl: Int = load_int(tbl, 8224)
+                        var fn_er: Int = load_int(tbl, 8232)
+                        if fn_kl != 0 and fn_er != 0 then
+                            var ka: Buffer = buffer_new(16)
+                            store_int(ka, 0, otid)
+                            store_int(ka, 8, 0)
+                            if c_call(fn_kl, "qqq", ka) != 0 then
+                                var ep: Int = c_call(fn_er, "q", z_a)
+                                if ep != 0 and bit_and(load_int(raw_buffer_view(ep - 16), 0), 4294967295) == 3 then
+                                    dead = true
+                                end
+                            end
+                        end
+                    end
+                    if dead then
+                        var old_p: Int = load_int(tbl, i * 32 + 8)
+                        var old_asz: Int = load_int(tbl, i * 32 + 24)
+                        if old_p != 0 and old_asz > 0 then
+                            var _fo: Int = kv.os_free_pages(old_p, old_asz)
+                        end
+                        store_int(tbl, i * 32, tid)
+                        store_int(tbl, i * 32 + 8, 0)
+                        store_int(tbl, i * 32 + 16, 0)
+                        store_int(tbl, i * 32 + 24, 0)
+                        slot = i
+                        break
+                    end
+                end
+                i = i + 1
+            end
+        end
+        if slot >= 0 and tidx_p1 > 0 and fn_ts != 0 then
+            var tsa: Buffer = buffer_new(16)
+            store_int(tsa, 0, tidx_p1 - 1)
+            store_int(tsa, 8, slot + 1)
+            var _rts: Int = c_call(fn_ts, "qqq", tsa)
         end
         aot_unlock(tls_p, tbl)
     end

@@ -25,6 +25,7 @@ import bb from "std/bytes_builder.lyi"
 import qb from "./qi_qicart_builder.lyi"
 import nv from "./qi_node_vault.lyi"
 import hsem from "./qi_hanzi5_semantic.lyi"
+import qmeta from "./qi_meta.lyi"
 
 extern "C.borrow" func k32_rtl_move_to_raw(lib: Int, dst: CInt64, src: CPtr, n: CInt64) -> CVoid "RtlMoveMemory"
 extern "C.borrow" func k32_rtl_move_to_buf(lib: Int, dst: CMutPtr, src: CInt64, n: CInt64) -> CVoid "RtlMoveMemory"
@@ -4451,8 +4452,7 @@ end
 
 export func qi_runtime_agent_spec_card(sret: Int) -> Int
     var _sa: Int = ensure_state()
-    var card: Bytes = "{\"ok\":true,\"language\":\"Qi\",\"version\":\"3.2.3-native\",\"zero_rust\":true,\"zero_crt\":true,\"artifact_version\":17,\"cartridge_formats\":[\"v2-json\",\"v3-binary-zerocopy\"],\"bilingual\":[\"en\",\"zh\"],\"core_pillars\":[\"policy_table\",\"layout_c_pod\",\"bytes_view_auto_ac\",\"wx_jit_x64\",\"avx512f_dlut1\",\"hz54_hanzi5\",\"hzdoc_world\",\"qicart_v3_binary_zerocopy\",\"node_vault_markov2\",\"zh_tn\",\"speech_guard\"],\"safety\":[\"zero_unsafe\",\"deterministic_fuel\",\"deadline_cancel\",\"zero_handle_leak\",\"strict_wx\",\"fail_closed_cartridge_trust\"]}"
-    return write_qibuf_bytes(sret, card)
+    return write_qibuf_bytes(sret, qmeta.spec_card_json())
 end
 
 export func qi_runtime_pack_qicart_v2_json(sret: Int, req_ptr: Int, req_len: Int) -> Int
