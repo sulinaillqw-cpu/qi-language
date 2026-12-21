@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
   Repeatable WSL2 Ubuntu x86_64 live verifier for `libqi_runtime_jin.so` & `qi-native-linux`.
@@ -8,15 +8,20 @@
     3. `qi-native-linux --version`
     4. Live `qi_linux_so_probe.lyi` C ABI (abi, caps, ed_tier, cancel, pod_layout 16->16, invoke1/2, live0=0, live1=0)
     5. Live `.qicart v3` cross-OS verify (packed on Windows, verified on Linux `qi-native-linux`)
+    6. Live `qi-native-linux` core CLI regression: `build` (bit-exact vs Windows), `check --json` (QI4801),
+       `policy-report --json` (`rel_query_guard` 22/22), `replay` (30/30), `test libraries/qi_std` (32/32 via `qic_v2_aot.so`),
+       `test libraries/qi_ext/code_lint` (2/2), `jqc1 pack+verify`, `hanzi5 bench`, `pcc-bench` (3-way parity)
   Note: Does NOT claim bare-metal non-WSL Linux or ARM64 Linux verification.
 #>
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path "$PSScriptRoot\..").Path
 $Out = Join-Path $Root 'native_bootstrap\out'
 $SoPath = Join-Path $Out 'libqi_runtime_jin.so'
+$AotSoPath = Join-Path $Out 'qic_v2_aot.so'
+$QlibPath = Join-Path $Out 'qi_std.qlib'
 $CliLinux = Join-Path $Out 'qi-native-linux'
 $CliWin = Join-Path $Out 'qi-native.exe'
-foreach ($req in @($SoPath, $CliLinux, $CliWin)) {
+foreach ($req in @($SoPath, $AotSoPath, $QlibPath, $CliLinux, $CliWin)) {
     if (-not (Test-Path $req)) { throw "Missing artifact: $req" }
 }
 $JinRoot = & (Join-Path $Root 'scripts\resolve-jin.ps1') -ProjectRoot $Root
@@ -36,6 +41,11 @@ try {
     [IO.File]::WriteAllText($PodQi, "@layout(c, size = 16)`nstruct In16 { a: Int, b: Int }`n@layout(c, size = 16)`nstruct Out16 { sum: Int, diff: Int }`npub fun calc(x: In16) -> Out16 { let d = x.a - x.b; if d < 0 { d = 0 - d }; return Out16(sum: x.a + x.b, diff: d) }`n", [Text.UTF8Encoding]::new($false))
     & $CliWin build --no-cache $PodQi -o $PodLy | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Windows build of probe.qi failed' }
+    $ZhEx = Join-Path $Root 'examples\中文清单与步骤.qi'
+    $ZhWinLy = Join-Path $Tmp 'zh_win.lybc'
+    & $CliWin build --no-cache $ZhEx -o $ZhWinLy | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Windows build of zh example failed' }
+    $ZhWinSha = (Get-FileHash -LiteralPath $ZhWinLy -Algorithm SHA256).Hash.ToLowerInvariant()
 
     # 2. Pack `.qicart v3` on Windows for cross-OS Linux verify
     $KPriv = Join-Path $Tmp 'k.priv'
@@ -56,6 +66,8 @@ try {
 
     $wRoot = ConvertTo-WslPath $Root
     $wSo = ConvertTo-WslPath $SoPath
+    $wAotSo = ConvertTo-WslPath $AotSoPath
+    $wQlib = ConvertTo-WslPath $QlibPath
     $wCli = ConvertTo-WslPath $CliLinux
     $wProbe = ConvertTo-WslPath $ProbeBin
     $wLy = ConvertTo-WslPath $PodLy
@@ -68,19 +80,42 @@ set -euo pipefail
 uname -sr
 LDD_OUT=`$(ldd '$wSo')
 echo "`$LDD_OUT"
+AOT_LDD=`$(ldd '$wAotSo')
+echo "`$AOT_LDD" | grep -q 'libc\.so\.6'
 EXP_CNT=`$(nm -D --defined-only '$wSo' | grep -c ' T ')
 echo "EXPORTS=`$EXP_CNT"
 test "`$EXP_CNT" -eq 72
 cd '$wRoot'
 cp '$wSo' /tmp/qi_so_probe_lib.so
+cp '$wAotSo' /tmp/qic_v2_aot.so
+cp '$wQlib' /tmp/qi_std.qlib
 cp '$wLy' /tmp/qi_so_probe.lybc
 cp '$wProbe' /tmp/qi_so_probe
 cp '$wCli' /tmp/qi-native-linux
 chmod +x /tmp/qi_so_probe /tmp/qi-native-linux
-trap 'rm -f /tmp/qi_so_probe_lib.so /tmp/qi_so_probe.lybc /tmp/qi_so_probe /tmp/qi-native-linux' EXIT
+trap 'rm -rf /tmp/qi_wsl_cache /tmp/qi_so_probe_lib.so /tmp/qic_v2_aot.so /tmp/qi_std.qlib /tmp/qi_so_probe.lybc /tmp/qi_so_probe /tmp/qi-native-linux /tmp/qi_zh_lin.lybc /tmp/qi_bad_lin.qi /tmp/qi_lin.jqcr' EXIT
+export TMPDIR=/tmp/qi_wsl_cache
+mkdir -p "`$TMPDIR"
 /tmp/qi-native-linux --version
 /tmp/qi_so_probe
 /tmp/qi-native-linux cartridge verify --envelope '$wCart' --public-key '$wPub' --min-version-seq 1 --json
+/tmp/qi-native-linux build --no-cache examples/中文清单与步骤.qi -o /tmp/qi_zh_lin.lybc
+ZH_SHA=`$(sha256sum /tmp/qi_zh_lin.lybc | awk '{print `$1}')
+echo "ZH_BUILD_SHA=`$ZH_SHA"
+test "`$ZH_SHA" = "$ZhWinSha"
+printf 'pub policy table p(x: Int) -> Int {\n    when x > 5, x < 2 => 1\n    default => 0\n}\n' > /tmp/qi_bad_lin.qi
+CHK_OUT=`$(/tmp/qi-native-linux check /tmp/qi_bad_lin.qi --json || true)
+echo "`$CHK_OUT" | grep -q '"code":"QI4801"'
+echo "LINUX_CHECK_JSON=OK"
+/tmp/qi-native-linux policy-report libraries/qi_ext/rel_query_guard/src/lib.qi --json | grep -q '"exact_arms":22'
+echo "LINUX_POLICY_REPORT=OK"
+/tmp/qi-native-linux replay --source libraries/qi_ext/rel_query_guard/src/lib.qi --dataset libraries/qi_ext/rel_query_guard/golden_rel_query_guard.jsonl --json
+/tmp/qi-native-linux test libraries/qi_std
+/tmp/qi-native-linux test libraries/qi_ext/code_lint
+/tmp/qi-native-linux jqc1 pack --modality 2 --domain 2 --quality 9500 --prompt "hi" --body "ok" -o /tmp/qi_lin.jqcr
+/tmp/qi-native-linux jqc1 verify /tmp/qi_lin.jqcr
+/tmp/qi-native-linux hanzi5 bench
+/tmp/qi-native-linux pcc-bench libraries/qi_ext/rel_query_guard/src/lib.qi --fn 裁决关系查询意图 --items 2048
 "@ -replace "`r`n", "`n"
     [IO.File]::WriteAllText($BashFile, $BashTxt, [Text.UTF8Encoding]::new($false))
     $wSh = ConvertTo-WslPath $BashFile
@@ -89,7 +124,7 @@ trap 'rm -f /tmp/qi_so_probe_lib.so /tmp/qi_so_probe.lybc /tmp/qi_so_probe /tmp/
     $rc = $LASTEXITCODE
     $out = ($lines | Out-String).Trim()
     Write-Host $out
-    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=72' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true') {
+    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=72' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK') {
         throw "WSL2 Linux verification failed (rc=$rc)"
     }
     Write-Host "`nWSL2_LINUX_VERIFY_OK (bare-metal non-WSL Linux & ARM64 Linux remain unverified)"

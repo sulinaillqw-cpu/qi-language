@@ -55,6 +55,7 @@ try {
         Write-Host "$generation"
         Copy-Item "$jr/qi_aot_runtime_slim.lyi" $stage
         Build-JinFile "$stage/qic_v2_native_aot.lyi" "$dest/qic_v2_aot.dll"
+        Build-JinFile "$stage/qic_v2_native_aot.lyi" "$dest/qic_v2_aot.so" @('--target','linux-x64')
         foreach ($pair in @(@($merged, "$PSScriptRoot/qi_compiler/qic_v2.qi"),@("$stage/qic_v2_native_aot.lyi", "$jr/qic_v2_native_aot.lyi"))) {
             if ($RefreshCompiler) { Copy-Item -LiteralPath $pair[0] -Destination $pair[1] -Force }
             elseif ((Get-FileHash $pair[0]).Hash -ne (Get-FileHash $pair[1]).Hash) {throw "Generated source differs from $($pair[1]). Rebuild with -RefreshCompiler."}

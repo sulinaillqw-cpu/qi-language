@@ -1476,18 +1476,34 @@ end
 func find_qic_aot_dll_path() -> Bytes
     var eb: Buffer = buffer_new(2048)
     var elen: Int = fs.fs_exe_path(eb)
+    if host_target() == 1 then
+        if elen > 0 then
+            var edir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+            var sib: Bytes = concat2(edir, "/qic_v2_aot.dll")
+            if fs.fs_exists(sib) then
+                return sib
+            end
+        end
+        if fs.fs_exists("native_bootstrap/out/qic_v2_aot.dll") then
+            return "native_bootstrap/out/qic_v2_aot.dll"
+        end
+        if fs.fs_exists("qic_v2_aot.dll") then
+            return "qic_v2_aot.dll"
+        end
+        return ""
+    end
     if elen > 0 then
-        var edir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
-        var sib: Bytes = concat2(edir, "/qic_v2_aot.dll")
-        if fs.fs_exists(sib) then
-            return sib
+        var ldir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+        var lsib: Bytes = concat2(ldir, "/qic_v2_aot.so")
+        if fs.fs_exists(lsib) then
+            return lsib
         end
     end
-    if fs.fs_exists("native_bootstrap/out/qic_v2_aot.dll") then
-        return "native_bootstrap/out/qic_v2_aot.dll"
+    if fs.fs_exists("native_bootstrap/out/qic_v2_aot.so") then
+        return "native_bootstrap/out/qic_v2_aot.so"
     end
-    if fs.fs_exists("qic_v2_aot.dll") then
-        return "qic_v2_aot.dll"
+    if fs.fs_exists("qic_v2_aot.so") then
+        return "qic_v2_aot.so"
     end
     return ""
 end
@@ -6539,39 +6555,52 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
         return 3
     end
 
-    # 3. Generate live RFC 8032 Ed25519-signed `.jinpcc` certificate & run 3-class adversarial tamper gate!
-    var seed32: Buffer = buffer_new(32)
-    var si: Int = 0
-    while si < 32 do
-        buffer_set(seed32, si, to_byte((si * 37 + 19) % 256))
-        si = si + 1
-    end
-    var pcc_pkt: Buffer = buffer_new(32768)
-    var pcc_pub: Buffer = buffer_new(32)
-    var t_pcc0: Int = monotonic_ns()
-    var pcc_len: Int = dlut.dlut_pcc_generate(djh, seed32, pcc_pkt, pcc_pub)
-    var pcc_gen_us: Int = (monotonic_ns() - t_pcc0) / 1000
-    if pcc_len <= 0 then
-        dlut.dlut_jit_free(djh)
-        err_ln(concat2("ERR: .jinpcc generation failed rc=", int_bytes(pcc_len)))
-        return 4
-    end
-    var t_pv0: Int = monotonic_ns()
-    var pv_rc: Int = dlut.dlut_pcc_verify(pcc_pkt, pcc_len, pcc_pub)
-    var pcc_ver_us: Int = (monotonic_ns() - t_pv0) / 1000
-    if pv_rc != 0 then
-        dlut.dlut_jit_free(djh)
-        err_ln(concat2("ERR: .jinpcc verification failed rc=", int_bytes(pv_rc)))
-        return 4
-    end
-    var adv_rc: Int = dlut.dlut_pcc_adversarial_test(djh, seed32)
-    if adv_rc <= 0 then
-        dlut.dlut_jit_free(djh)
-        err_ln(concat2("ERR: .jinpcc adversarial tamper gate failed rc=", int_bytes(adv_rc)))
-        return 4
-    end
-    if byte_count(out_pcc) > 0 then
-        var _wp: Int = fm.write_file_overwrite(out_pcc, buffer_bytes(pcc_pkt, 0, pcc_len))
+    # 3. Generate live RFC 8032 Ed25519-signed `.jinpcc` certificate & run 3-class adversarial tamper gate
+    #    (only emitted for AVX-512F machine-code handles `jh[0]==1`; portable scalar fallback skips cert).
+    var is_avx512_d: Bool = dlut.dlut_jit_is_avx512(djh)
+    var pcc_len: Int = 0
+    var pcc_gen_us: Int = 0
+    var pcc_ver_us: Int = 0
+    if is_avx512_d then
+        var seed32: Buffer = buffer_new(32)
+        var si: Int = 0
+        while si < 32 do
+            buffer_set(seed32, si, to_byte((si * 37 + 19) % 256))
+            si = si + 1
+        end
+        var pcc_pkt: Buffer = buffer_new(32768)
+        var pcc_pub: Buffer = buffer_new(32)
+        var t_pcc0: Int = monotonic_ns()
+        pcc_len = dlut.dlut_pcc_generate(djh, seed32, pcc_pkt, pcc_pub)
+        pcc_gen_us = (monotonic_ns() - t_pcc0) / 1000
+        if pcc_len <= 0 then
+            dlut.dlut_jit_free(djh)
+            err_ln(concat2("ERR: .jinpcc generation failed rc=", int_bytes(pcc_len)))
+            return 4
+        end
+        var t_pv0: Int = monotonic_ns()
+        var pv_rc: Int = dlut.dlut_pcc_verify(pcc_pkt, pcc_len, pcc_pub)
+        pcc_ver_us = (monotonic_ns() - t_pv0) / 1000
+        if pv_rc != 0 then
+            dlut.dlut_jit_free(djh)
+            err_ln(concat2("ERR: .jinpcc verification failed rc=", int_bytes(pv_rc)))
+            return 4
+        end
+        var adv_rc: Int = dlut.dlut_pcc_adversarial_test(djh, seed32)
+        if adv_rc <= 0 then
+            dlut.dlut_jit_free(djh)
+            err_ln(concat2("ERR: .jinpcc adversarial tamper gate failed rc=", int_bytes(adv_rc)))
+            return 4
+        end
+        if byte_count(out_pcc) > 0 then
+            var _wp: Int = fm.write_file_overwrite(out_pcc, buffer_bytes(pcc_pkt, 0, pcc_len))
+        end
+    else
+        if byte_count(out_pcc) > 0 then
+            dlut.dlut_jit_free(djh)
+            err_ln("ERR: --out-pcc requires AVX-512F machine-code backend (portable scalar fallback active)")
+            return 4
+        end
     end
 
     # 4. 3-Way Bit-Exact Oracle Parity: Pure-VM == Scalar W^X JIT == Universal AVX-512F SIMD DLUT1!
@@ -6768,10 +6797,14 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
     out_kv(" code_bytes=", dlut.dlut_jit_code_len(djh))
     out_kv(" lift_us=", lift_us)
     out_kv(" jit_us=", djit_us)
-    out_kv("\n  PCC_CERT bytes=", pcc_len)
-    out_kv(" sign_us=", pcc_gen_us)
-    out_kv(" verify_us=", pcc_ver_us)
-    out_kv(" tamper_3of3=PASS parity_3way=", parity_ok)
+    if is_avx512_d then
+        out_kv("\n  PCC_CERT bytes=", pcc_len)
+        out_kv(" sign_us=", pcc_gen_us)
+        out_kv(" verify_us=", pcc_ver_us)
+        out_kv(" tamper_3of3=PASS parity_3way=", parity_ok)
+    else
+        out_kv("\n  PCC_CERT skipped=portable_fallback parity_3way=", parity_ok)
+    end
     out_kv("/", n_test)
     out_kv(" witness_arms=", wit_hits)
     out_kv("/", max_wit)
