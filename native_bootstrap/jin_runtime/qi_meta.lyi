@@ -17,7 +17,9 @@ export func jin_locked_version() -> Bytes
     return "0.59.0-self-dev"
 end
 
-# Canonical `raw_global` slot allocations (aligned with Jin RAW_GLOBAL_REGISTRY.md)
+# Canonical `raw_global` slot allocations (aligned with Jin docs/RAW_GLOBAL_REGISTRY.md @ 1c9e748).
+# Note: slots 30 & 31 are mutually exclusive with uefi-x64 (target==9 EFI_HANDLE/EFI_SYSTEM_TABLE);
+# allocate any future new Qi slots starting from 32..63.
 export func slot_os_state() -> Int
     return 8
 end

@@ -50,7 +50,7 @@ pwsh -NoProfile -File examples/qi_jin_minimal_starter/run.ps1
 
 ## 未验证范围与诚实边界
 
-- **部署依赖说明**：`qi-native.exe` 现需与同目录 `qi_runtime_jin.dll`（Linux 为 `libqi_runtime_jin.so`）、`qic_v2_aot.dll/.so`、`qic_v2.lybc` 与 `qi_std.qlib` 配套发布；请同步提醒金项目组在 `docs/RAW_GLOBAL_REGISTRY.md` 补登 `slot 31`（`qi_rt_client.lyi` 调度表页）。
+- **部署依赖说明**：`qi-native.exe` 现需与同目录 `qi_runtime_jin.dll`（Linux 为 `libqi_runtime_jin.so`）、`qic_v2_aot.dll/.so`、`qic_v2.lybc` 与 `qi_std.qlib` 配套发布；槽位 `31`（`qi_rt_client.lyi`）已获金侧 `1c9e748` 在 `docs/RAW_GLOBAL_REGISTRY.md` 正式登记（双语义：hosted Qi 调度表页 vs `uefi-x64` `target==9` `EFI_SYSTEM_TABLE`，运行期互斥；奇侧后续新增槽位统一从 `32..63` 分配）。另注：奇侧 `8/9/10/11/12/30/31` 均已切换 `raw_global_cas`；可选的 Linux AVX-512F `DLUT1`（金侧 `stdlib/qi_dlut_simd_jit.lyi:1606`）暂未启用，Linux 仍走便携回退。
 - **未验证平台**：非 WSL 裸机 Linux、ARM64 Linux、物理 ARM64/Android 16 KiB 设备、macOS/iOS Xcode 构建与长期生产线上负载均未实测。
 - **未执行外部复测**：`gen_stop_guard` 流式游标修复尚未在 517.50M `wuma_live.ckpt` 上重跑 6 题续写（待涟漪侧复核）。
-- **远端状态**：`87d4bee` 及此前 28 个提交已推送至 `origin/master`；本次 Phase 3e 为本地新提交（领先 `1` 个提交），未经用户明确指示不执行推送。
+- **远端状态**：`87d4bee` 及此前 28 个提交已推送至 `origin/master`；当前本地领先 `origin/master` `2` 个提交（Phase 3e 与本条登记同步），未经用户明确指示不执行推送。
