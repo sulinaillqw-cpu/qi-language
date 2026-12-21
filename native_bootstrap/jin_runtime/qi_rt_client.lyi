@@ -50,6 +50,26 @@ import qmeta from "./qi_meta.lyi"
 #   [280] qi_runtime_rt_jit_free_raw
 #   [288] qi_runtime_rt_jit_exec_pod_batch_raw
 #   [296] qi_runtime_rt_replay_rows_raw
+#   [304] qi_runtime_rt_hz5_load_raw
+#   [312] qi_runtime_rt_hz53_open_mmap_raw
+#   [320] qi_runtime_rt_hz53_close_raw
+#   [328] qi_runtime_rt_hz5_verify_crc_raw
+#   [336] qi_runtime_rt_hz5_verify_sha256_raw
+#   [344] qi_runtime_rt_hz5_encode_soa_raw
+#   [352] qi_runtime_rt_hz_scan_swar_raw
+#   [360] qi_runtime_rt_hz_resolve_5th_raw
+#   [368] qi_runtime_rt_hz5_lookup_cp_raw
+#   [376] qi_runtime_rt_hz5_lookup_word_raw
+#   [384] qi_runtime_rt_hz5_lookup_char_gloss_raw
+#   [392] qi_runtime_rt_hz5_format_pyt_raw
+#   [400] qi_runtime_rt_hz5_security_normalize_raw
+#   [408] qi_runtime_rt_hz5_tokenize_disambig_raw
+#   [416] qi_runtime_rt_hz5_parse_intent64_raw
+#   [424] qi_runtime_rt_hz5_l2c_fuzzy_raw
+#   [432] qi_runtime_rt_hz5_ident_dist_detail_raw
+#   [440] qi_runtime_rt_hz5_schema_op_raw
+#   [448..511] 4 x (data_addr, hdr_p) map for hz_buf / sch
+#   [512] map cursor
 
 export func CAP_BMI1() -> Int
     return 1
@@ -203,18 +223,36 @@ func ensure_rt_tbl() -> Int
     var f_jf: Int = c_symbol(dh, "qi_runtime_rt_jit_free_raw")
     var f_je: Int = c_symbol(dh, "qi_runtime_rt_jit_exec_pod_batch_raw")
     var f_rp: Int = c_symbol(dh, "qi_runtime_rt_replay_rows_raw")
-    if f_s256 == 0 or f_s512 == 0 or f_edv == 0 or f_edb == 0 or f_v3is == 0 or f_v3v == 0 or f_v3i == 0 or f_v3p == 0 or f_v2v == 0 or f_v2i == 0 or f_v2p == 0 or f_kg == 0 or f_sd == 0 or f_dex == 0 or f_djc == 0 or f_djf == 0 or f_dtl == 0 or f_dpg == 0 or f_dpa == 0 or f_mpb == 0 or f_dpv == 0 or f_mpv == 0 or f_ld == 0 or f_bf == 0 or f_ws == 0 or f_wcb == 0 or f_ffn == 0 or f_ep == 0 or f_ena == 0 or f_es == 0 or f_hpo == 0 or f_jc == 0 or f_jf == 0 or f_je == 0 or f_rp == 0 then
+    var f_hld: Int = c_symbol(dh, "qi_runtime_rt_hz5_load_raw")
+    var f_h3o: Int = c_symbol(dh, "qi_runtime_rt_hz53_open_mmap_raw")
+    var f_h3c: Int = c_symbol(dh, "qi_runtime_rt_hz53_close_raw")
+    var f_hcr: Int = c_symbol(dh, "qi_runtime_rt_hz5_verify_crc_raw")
+    var f_hsh: Int = c_symbol(dh, "qi_runtime_rt_hz5_verify_sha256_raw")
+    var f_hen: Int = c_symbol(dh, "qi_runtime_rt_hz5_encode_soa_raw")
+    var f_hsw: Int = c_symbol(dh, "qi_runtime_rt_hz_scan_swar_raw")
+    var f_hr5: Int = c_symbol(dh, "qi_runtime_rt_hz_resolve_5th_raw")
+    var f_hcp: Int = c_symbol(dh, "qi_runtime_rt_hz5_lookup_cp_raw")
+    var f_hwd: Int = c_symbol(dh, "qi_runtime_rt_hz5_lookup_word_raw")
+    var f_hgl: Int = c_symbol(dh, "qi_runtime_rt_hz5_lookup_char_gloss_raw")
+    var f_hfp: Int = c_symbol(dh, "qi_runtime_rt_hz5_format_pyt_raw")
+    var f_hsn: Int = c_symbol(dh, "qi_runtime_rt_hz5_security_normalize_raw")
+    var f_htd: Int = c_symbol(dh, "qi_runtime_rt_hz5_tokenize_disambig_raw")
+    var f_hpi: Int = c_symbol(dh, "qi_runtime_rt_hz5_parse_intent64_raw")
+    var f_hfz: Int = c_symbol(dh, "qi_runtime_rt_hz5_l2c_fuzzy_raw")
+    var f_hid: Int = c_symbol(dh, "qi_runtime_rt_hz5_ident_dist_detail_raw")
+    var f_hsc: Int = c_symbol(dh, "qi_runtime_rt_hz5_schema_op_raw")
+    if f_s256 == 0 or f_s512 == 0 or f_edv == 0 or f_edb == 0 or f_v3is == 0 or f_v3v == 0 or f_v3i == 0 or f_v3p == 0 or f_v2v == 0 or f_v2i == 0 or f_v2p == 0 or f_kg == 0 or f_sd == 0 or f_dex == 0 or f_djc == 0 or f_djf == 0 or f_dtl == 0 or f_dpg == 0 or f_dpa == 0 or f_mpb == 0 or f_dpv == 0 or f_mpv == 0 or f_ld == 0 or f_bf == 0 or f_ws == 0 or f_wcb == 0 or f_ffn == 0 or f_ep == 0 or f_ena == 0 or f_es == 0 or f_hpo == 0 or f_jc == 0 or f_jf == 0 or f_je == 0 or f_rp == 0 or f_hld == 0 or f_h3o == 0 or f_h3c == 0 or f_hcr == 0 or f_hsh == 0 or f_hen == 0 or f_hsw == 0 or f_hr5 == 0 or f_hcp == 0 or f_hwd == 0 or f_hgl == 0 or f_hfp == 0 or f_hsn == 0 or f_htd == 0 or f_hpi == 0 or f_hfz == 0 or f_hid == 0 or f_hsc == 0 then
         c_close(dh)
         return 0
     end
-    var raw: Int = fm.os_alloc_pages(512)
+    var raw: Int = fm.os_alloc_pages(1024)
     if raw == 0 then
         c_close(dh)
         return 0
     end
-    var tmp: Buffer = buffer_new(320)
-    store_int(tmp, 0, 496)
-    store_int(tmp, 8, 496)
+    var tmp: Buffer = buffer_new(560)
+    store_int(tmp, 0, 1008)
+    store_int(tmp, 8, 1008)
     store_int(tmp, 16, dh)
     store_int(tmp, 24, f_caps)
     store_int(tmp, 32, f_tier)
@@ -253,13 +291,31 @@ func ensure_rt_tbl() -> Int
     store_int(tmp, 296, f_jf)
     store_int(tmp, 304, f_je)
     store_int(tmp, 312, f_rp)
-    var _cp: Int = fm.os_copy_buf_to_raw(raw, tmp, 0, 320)
+    store_int(tmp, 320, f_hld)
+    store_int(tmp, 328, f_h3o)
+    store_int(tmp, 336, f_h3c)
+    store_int(tmp, 344, f_hcr)
+    store_int(tmp, 352, f_hsh)
+    store_int(tmp, 360, f_hen)
+    store_int(tmp, 368, f_hsw)
+    store_int(tmp, 376, f_hr5)
+    store_int(tmp, 384, f_hcp)
+    store_int(tmp, 392, f_hwd)
+    store_int(tmp, 400, f_hgl)
+    store_int(tmp, 408, f_hfp)
+    store_int(tmp, 416, f_hsn)
+    store_int(tmp, 424, f_htd)
+    store_int(tmp, 432, f_hpi)
+    store_int(tmp, 440, f_hfz)
+    store_int(tmp, 448, f_hid)
+    store_int(tmp, 456, f_hsc)
+    var _cp: Int = fm.os_copy_buf_to_raw(raw, tmp, 0, 560)
     var prev: Int = 0
     unsafe do
         prev = raw_global_cas(qmeta.slot_rt_client_tbl(), 0, raw)
     end
     if prev != 0 then
-        var _fr: Int = fm.os_free_pages(raw, 512)
+        var _fr: Int = fm.os_free_pages(raw, 1024)
         c_close(dh)
         return prev
     end
@@ -1370,4 +1426,601 @@ export func replay_run_rows(prog: Buffer, dbuf: Buffer, doff: Int, dlen: Int, fi
     store_int(args, 8, 48)
     store_int(args, 16, c_buffer_address(out_stats))
     return c_call(fn_p, "qqqq", args)
+end
+
+# ---- Hanzi5 / HZ54 / HZ55 Wrappers (Slice 4) ----
+
+export func HANZI_DOM_FIN() -> Int
+    return 8
+end
+
+func hdr_map_put(data_addr: Int, hdr_p: Int) -> Unit
+    var p: Int = ensure_rt_tbl()
+    if p == 0 or data_addr == 0 or hdr_p == 0 then
+        return
+    end
+    unsafe do
+        var t: Buffer = raw_buffer_view(p)
+        var i: Int = 0
+        while i < 4 do
+            if load_int(t, 448 + i * 16) == data_addr then
+                store_int(t, 448 + i * 16 + 8, hdr_p)
+                return
+            end
+            i = i + 1
+        end
+        var idx: Int = bit_and(load_int(t, 512), 3)
+        store_int(t, 448 + idx * 16, data_addr)
+        store_int(t, 448 + idx * 16 + 8, hdr_p)
+        store_int(t, 512, idx + 1)
+    end
+end
+
+func hdr_map_get(b: Buffer) -> Int
+    var p: Int = ensure_rt_tbl()
+    if p == 0 then
+        return 0
+    end
+    var da: Int = c_buffer_address(b)
+    var res: Int = 0
+    unsafe do
+        var t: Buffer = raw_buffer_view(p)
+        var i: Int = 0
+        while i < 4 do
+            if load_int(t, 448 + i * 16) == da then
+                res = load_int(t, 448 + i * 16 + 8)
+                break
+            end
+            i = i + 1
+        end
+    end
+    return res
+end
+
+export func hz5_load_file(path: Bytes) -> Buffer
+    var fn_p: Int = rt_fn(304)
+    var n: Int = byte_count(path)
+    if fn_p == 0 or n <= 0 then
+        return buffer_new(16)
+    end
+    var pb: Buffer = buffer_new(n)
+    var _e: Int = copy_str_into(pb, 0, path)
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(pb))
+    store_int(args, 8, n)
+    var hdr_p: Int = c_call(fn_p, "qqq", args)
+    if hdr_p == 0 then
+        return buffer_new(16)
+    end
+    var v: Buffer = buffer_new(16)
+    unsafe do
+        v = raw_buffer_view(hdr_p)
+    end
+    hdr_map_put(c_buffer_address(v), hdr_p)
+    return v
+end
+
+export func hz53_open_mmap(path: Bytes, verify_crc: Bool, verify_sha: Bool) -> Buffer
+    var db: Buffer = buffer_new(416)
+    store_int(db, 0, 0)
+    var fn_p: Int = rt_fn(312)
+    var n: Int = byte_count(path)
+    if fn_p == 0 or n <= 0 then
+        return db
+    end
+    var pb: Buffer = buffer_new(n)
+    var _e: Int = copy_str_into(pb, 0, path)
+    var flags: Int = 0
+    if verify_crc then
+        flags = bit_or(flags, 1)
+    end
+    if verify_sha then
+        flags = bit_or(flags, 2)
+    end
+    var args: Buffer = buffer_new(40)
+    store_int(args, 0, c_buffer_address(pb))
+    store_int(args, 8, n)
+    store_int(args, 16, flags)
+    store_int(args, 24, c_buffer_address(db))
+    store_int(args, 32, 416)
+    var ok: Int = c_call(fn_p, "qqqqqq", args)
+    if ok != 1 then
+        store_int(db, 0, 0)
+        return db
+    end
+    var hdr_p: Int = load_int(db, 8)
+    if hdr_p != 0 then
+        var v: Buffer = buffer_new(16)
+        unsafe do
+            v = raw_buffer_view(hdr_p)
+        end
+        hdr_map_put(c_buffer_address(v), hdr_p)
+    end
+    return db
+end
+
+export func hz53_valid(db: Buffer) -> Bool
+    return buffer_len(db) >= 80 and load_int(db, 0) == 1
+end
+
+export func hz53_raw_view(db: Buffer) -> Buffer
+    if not hz53_valid(db) then
+        return buffer_new(16)
+    end
+    var hdr_p: Int = load_int(db, 8)
+    var v: Buffer = buffer_new(16)
+    unsafe do
+        v = raw_buffer_view(hdr_p)
+    end
+    hdr_map_put(c_buffer_address(v), hdr_p)
+    return v
+end
+
+export func hz53_close(db: Buffer) -> Unit
+    if not hz53_valid(db) then
+        return
+    end
+    var vp: Int = load_int(db, 24)
+    var fsz: Int = load_int(db, 32)
+    store_int(db, 0, 0)
+    store_int(db, 24, 0)
+    var fn_p: Int = rt_fn(320)
+    if fn_p != 0 and vp != 0 and fsz > 0 then
+        var args: Buffer = buffer_new(16)
+        store_int(args, 0, vp)
+        store_int(args, 8, fsz)
+        var _rc: Int = c_call(fn_p, "qqq", args)
+    end
+end
+
+export func hz5_ok(hz: Buffer) -> Bool
+    return buffer_len(hz) >= 320 and load_int(hz, 0) == 875911752 and load_int(hz, 8) == 5
+end
+
+export func hz5_version(hz: Buffer) -> Int
+    if not hz5_ok(hz) then
+        return 0
+    end
+    return load_int(hz, 8)
+end
+
+export func hz5_l1_count(hz: Buffer) -> Int
+    return load_int(hz, 16)
+end
+
+export func hz5_l2_word_count(hz: Buffer) -> Int
+    return load_int(hz, 64)
+end
+
+export func hz5_l3_count(hz: Buffer) -> Int
+    return load_int(hz, 96)
+end
+
+export func hz5_l2b_count(hz: Buffer) -> Int
+    if not hz5_ok(hz) then
+        return 0
+    end
+    return load_int(hz, 208)
+end
+
+export func hz5_verify_crc(hz: Buffer) -> Bool
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(328)
+    if hp == 0 or fn_p == 0 then
+        return false
+    end
+    var args: Buffer = buffer_new(8)
+    store_int(args, 0, hp)
+    return c_call(fn_p, "qq", args) == 1
+end
+
+export func hz5_verify_sha256(hz: Buffer) -> Bool
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(336)
+    if hp == 0 or fn_p == 0 then
+        return false
+    end
+    var args: Buffer = buffer_new(8)
+    store_int(args, 0, hp)
+    return c_call(fn_p, "qq", args) == 1
+end
+
+export func build_default_dict_pack(dict_n: Int) -> Buffer
+    var dp: Buffer = buffer_new(16)
+    store_int(dp, 0, -9004)
+    store_int(dp, 8, dict_n)
+    return dp
+end
+
+export func hz5_encode_soa_4way_all3(hz: Buffer, src: Buffer, n_chars: Int, out_id: Buffer, out_pyt: Buffer, out_wb: Buffer) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(344)
+    if hp == 0 or fn_p == 0 then
+        return 0
+    end
+    var req: Buffer = buffer_new(56)
+    store_int(req, 0, hp)
+    store_int(req, 8, c_buffer_address(src))
+    store_int(req, 16, n_chars)
+    store_int(req, 24, c_buffer_address(out_id))
+    store_int(req, 32, c_buffer_address(out_pyt))
+    store_int(req, 40, c_buffer_address(out_wb))
+    store_int(req, 48, 0)
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 56)
+    return c_call(fn_p, "qqq", args)
+end
+
+export func encode_soa_4way_all3(src: Buffer, n_chars: Int, dict_pack: Buffer, dict_n: Int, out_id: Buffer, out_pyt: Buffer, out_wb: Buffer) -> Int
+    var fn_p: Int = rt_fn(344)
+    if fn_p == 0 then
+        return 0
+    end
+    var req: Buffer = buffer_new(56)
+    store_int(req, 0, 0)
+    store_int(req, 8, c_buffer_address(src))
+    store_int(req, 16, n_chars)
+    store_int(req, 24, c_buffer_address(out_id))
+    store_int(req, 32, c_buffer_address(out_pyt))
+    store_int(req, 40, c_buffer_address(out_wb))
+    store_int(req, 48, dict_n)
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 56)
+    return c_call(fn_p, "qqq", args)
+end
+
+export func scan_swar_q1_pytone(col_pyt: Buffer, n_chars: Int, target_pyt_in: Int) -> Int
+    var fn_p: Int = rt_fn(352)
+    if fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, c_buffer_address(col_pyt))
+    store_int(args, 8, 0)
+    store_int(args, 16, n_chars)
+    store_int(args, 24, target_pyt_in)
+    store_int(args, 32, 0)
+    store_int(args, 40, 0)
+    return c_call(fn_p, "qqqqqqq", args)
+end
+
+export func scan_swar_q2_dual(col_pyt: Buffer, col_wb: Buffer, n_chars: Int, target_pyt_in: Int, target_wb2_in: Int) -> Int
+    var fn_p: Int = rt_fn(352)
+    if fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, c_buffer_address(col_pyt))
+    store_int(args, 8, c_buffer_address(col_wb))
+    store_int(args, 16, n_chars)
+    store_int(args, 24, target_pyt_in)
+    store_int(args, 32, target_wb2_in)
+    store_int(args, 40, 1)
+    return c_call(fn_p, "qqqqqqq", args)
+end
+
+export func resolve_5th_state(word_id: Int, next_word_id: Int, env_dom: Int) -> Int
+    var fn_p: Int = rt_fn(360)
+    if fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, word_id)
+    store_int(args, 8, next_word_id)
+    store_int(args, 16, env_dom)
+    return c_call(fn_p, "qqqq", args)
+end
+
+export func hz5_lookup_cp(hz: Buffer, cp: Int, out32: Buffer) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(368)
+    if hp == 0 or fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, hp)
+    store_int(args, 8, cp)
+    store_int(args, 16, c_buffer_address(out32))
+    return c_call(fn_p, "qqqq", args)
+end
+
+export func hz5_lookup_word(hz: Buffer, utf8_buf: Buffer, off: Int, len: Int, out32: Buffer) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(376)
+    if hp == 0 or fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, hp)
+    store_int(args, 8, c_buffer_address(utf8_buf) + off)
+    store_int(args, 16, len)
+    store_int(args, 24, c_buffer_address(out32))
+    return c_call(fn_p, "qqqqq", args)
+end
+
+export func hz5_lookup_char_gloss(hz: Buffer, cp: Int, out16: Buffer) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(384)
+    if hp == 0 or fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, hp)
+    store_int(args, 8, cp)
+    store_int(args, 16, c_buffer_address(out16))
+    return c_call(fn_p, "qqqq", args)
+end
+
+export func hz5_format_pyt(hz: Buffer, pyt: Int, dst: Buffer, pos: Int) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(392)
+    if hp == 0 or fn_p == 0 then
+        return pos
+    end
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, hp)
+    store_int(args, 8, pyt)
+    store_int(args, 16, c_buffer_address(dst) + pos)
+    store_int(args, 24, buffer_len(dst) - pos)
+    return pos + c_call(fn_p, "qqqqq", args)
+end
+
+export func hz5_format_wubi(wb: Int, dst: Buffer, pos: Int) -> Int
+    var p: Int = pos
+    var i: Int = 0
+    while i < 4 do
+        var k: Int = bit_and(bit_shr(wb, i * 5), 31)
+        if k <= 0 or k > 25 then
+            break
+        end
+        buffer_set(dst, p, to_byte(96 + k))
+        p = p + 1
+        i = i + 1
+    end
+    if p == pos then
+        buffer_set(dst, p, to_byte(45))
+        return p + 1
+    end
+    return p
+end
+
+export func hz5_security_normalize(hz: Buffer, src: Buffer, src_off: Int, src_len: Int, out_buf: Buffer, out_cap: Int, out_stats32: Buffer) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(400)
+    if hp == 0 or fn_p == 0 then
+        return 0
+    end
+    var req: Buffer = buffer_new(24)
+    store_int(req, 0, hp)
+    store_int(req, 8, c_buffer_address(src) + src_off)
+    store_int(req, 16, src_len)
+    var args: Buffer = buffer_new(40)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 24)
+    store_int(args, 16, c_buffer_address(out_buf))
+    store_int(args, 24, out_cap)
+    store_int(args, 32, c_buffer_address(out_stats32))
+    return c_call(fn_p, "qqqqqq", args)
+end
+
+export func hz5_tokenize_and_disambig(hz: Buffer, src: Buffer, src_off: Int, src_len: Int, out_spans: Buffer, max_spans: Int) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(408)
+    if hp == 0 or fn_p == 0 then
+        return 0
+    end
+    var req: Buffer = buffer_new(24)
+    store_int(req, 0, hp)
+    store_int(req, 8, c_buffer_address(src) + src_off)
+    store_int(req, 16, src_len)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 24)
+    store_int(args, 16, c_buffer_address(out_spans))
+    store_int(args, 24, max_spans)
+    return c_call(fn_p, "qqqqq", args)
+end
+
+export func hz5_parse_intent64(hz: Buffer, src: Buffer, src_off: Int, src_len: Int, norm_buf: Buffer, norm_cap: Int, spans_buf: Buffer, max_spans: Int, out_frame64: Buffer, out_meta64: Buffer) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(416)
+    if hp == 0 or fn_p == 0 then
+        return -1
+    end
+    var req: Buffer = buffer_new(56)
+    store_int(req, 0, hp)
+    store_int(req, 8, 0)
+    store_int(req, 16, c_buffer_address(src) + src_off)
+    store_int(req, 24, src_len)
+    store_int(req, 32, c_buffer_address(norm_buf))
+    store_int(req, 40, norm_cap)
+    store_int(req, 48, max_spans)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 56)
+    store_int(args, 16, c_buffer_address(out_frame64))
+    store_int(args, 24, c_buffer_address(out_meta64))
+    return c_call(fn_p, "qqqqq", args)
+end
+
+export func hz5_parse_intent64_schema(hz: Buffer, schema: Buffer, src: Buffer, src_off: Int, src_len: Int, norm_buf: Buffer, norm_cap: Int, spans_buf: Buffer, max_spans: Int, out_frame64: Buffer, out_meta64: Buffer) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var sp: Int = hdr_map_get(schema)
+    var fn_p: Int = rt_fn(416)
+    if hp == 0 or fn_p == 0 then
+        return -1
+    end
+    var req: Buffer = buffer_new(56)
+    store_int(req, 0, hp)
+    store_int(req, 8, sp)
+    store_int(req, 16, c_buffer_address(src) + src_off)
+    store_int(req, 24, src_len)
+    store_int(req, 32, c_buffer_address(norm_buf))
+    store_int(req, 40, norm_cap)
+    store_int(req, 48, max_spans)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 56)
+    store_int(args, 16, c_buffer_address(out_frame64))
+    store_int(args, 24, c_buffer_address(out_meta64))
+    return c_call(fn_p, "qqqqq", args)
+end
+
+export func hz5_l2c_fuzzy_correct(hz: Buffer, src: Buffer, soff: Int, slen: Int, env_dom: Int, out_utf8: Buffer, out_cap: Int, out_meta32: Buffer) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(424)
+    if hp == 0 or fn_p == 0 then
+        return 0
+    end
+    var req: Buffer = buffer_new(32)
+    store_int(req, 0, hp)
+    store_int(req, 8, c_buffer_address(src) + soff)
+    store_int(req, 16, slen)
+    store_int(req, 24, env_dom)
+    var args: Buffer = buffer_new(40)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 32)
+    store_int(args, 16, c_buffer_address(out_utf8))
+    store_int(args, 24, out_cap)
+    store_int(args, 32, c_buffer_address(out_meta32))
+    return c_call(fn_p, "qqqqqq", args)
+end
+
+export func hz5_ident_distance_detail(hz: Buffer, a: Bytes, b: Bytes, out_reason: Buffer) -> Int
+    var hp: Int = hdr_map_get(hz)
+    var fn_p: Int = rt_fn(432)
+    if hp == 0 or fn_p == 0 then
+        return -1
+    end
+    var la: Int = byte_count(a)
+    var lb: Int = byte_count(b)
+    var ba: Buffer = buffer_new(la + 1)
+    var bb: Buffer = buffer_new(lb + 1)
+    var _ea: Int = copy_str_into(ba, 0, a)
+    var _eb: Int = copy_str_into(bb, 0, b)
+    var req: Buffer = buffer_new(40)
+    store_int(req, 0, hp)
+    store_int(req, 8, c_buffer_address(ba))
+    store_int(req, 16, la)
+    store_int(req, 24, c_buffer_address(bb))
+    store_int(req, 32, lb)
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 40)
+    store_int(args, 16, c_buffer_address(out_reason))
+    return c_call(fn_p, "qqqq", args)
+end
+
+export func hz5_schema_new() -> Buffer
+    var fn_p: Int = rt_fn(440)
+    if fn_p == 0 then
+        return buffer_new(16)
+    end
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, 0)
+    store_int(args, 8, 0)
+    store_int(args, 16, 0)
+    store_int(args, 24, 0)
+    store_int(args, 32, 0)
+    store_int(args, 40, 0)
+    var sp: Int = c_call(fn_p, "qqqqqqq", args)
+    if sp == 0 then
+        return buffer_new(16)
+    end
+    var v: Buffer = buffer_new(16)
+    unsafe do
+        v = raw_buffer_view(sp)
+    end
+    hdr_map_put(c_buffer_address(v), sp)
+    return v
+end
+
+export func hz5_schema_free(s: Buffer) -> Unit
+    var sp: Int = hdr_map_get(s)
+    if sp != 0 then
+        raw_os_free(sp)
+    end
+end
+
+export func hz5_schema_kw_count(s: Buffer) -> Int
+    if buffer_len(s) < 65536 or load_int(s, 0) != 1230193457 then
+        return 0
+    end
+    return load_int(s, 24)
+end
+
+export func hz5_schema_parse_buf(s: Buffer, src: Buffer, src_len: Int) -> Int
+    var sp: Int = hdr_map_get(s)
+    var fn_p: Int = rt_fn(440)
+    if sp == 0 or fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, 1)
+    store_int(args, 8, sp)
+    store_int(args, 16, c_buffer_address(src))
+    store_int(args, 24, src_len)
+    store_int(args, 32, 0)
+    store_int(args, 40, 0)
+    return c_call(fn_p, "qqqqqqq", args)
+end
+
+export func hz5_schema_lookup_gloss(s: Buffer, buf: Buffer, off: Int, len: Int, out32: Buffer) -> Int
+    var sp: Int = hdr_map_get(s)
+    var fn_p: Int = rt_fn(440)
+    if sp == 0 or fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, 2)
+    store_int(args, 8, sp)
+    store_int(args, 16, c_buffer_address(buf) + off)
+    store_int(args, 24, len)
+    store_int(args, 32, c_buffer_address(out32))
+    store_int(args, 40, 32)
+    return c_call(fn_p, "qqqqqqq", args)
+end
+
+export func hz5_schema_action_label(s: Buffer, slot_id: Int) -> Bytes
+    var sp: Int = hdr_map_get(s)
+    var fn_p: Int = rt_fn(440)
+    if sp == 0 or fn_p == 0 then
+        return ""
+    end
+    var out: Buffer = buffer_new(256)
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, 3)
+    store_int(args, 8, sp)
+    store_int(args, 16, slot_id)
+    store_int(args, 24, 0)
+    store_int(args, 32, c_buffer_address(out))
+    store_int(args, 40, 256)
+    var rn: Int = c_call(fn_p, "qqqqqqq", args)
+    if rn <= 0 then
+        return ""
+    end
+    return buffer_bytes(out, 0, rn)
+end
+
+export func hz5_schema_target_label(s: Buffer, slot_id: Int) -> Bytes
+    var sp: Int = hdr_map_get(s)
+    var fn_p: Int = rt_fn(440)
+    if sp == 0 or fn_p == 0 then
+        return ""
+    end
+    var out: Buffer = buffer_new(256)
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, 4)
+    store_int(args, 8, sp)
+    store_int(args, 16, slot_id)
+    store_int(args, 24, 0)
+    store_int(args, 32, c_buffer_address(out))
+    store_int(args, 40, 256)
+    var rn: Int = c_call(fn_p, "qqqqqqq", args)
+    if rn <= 0 then
+        return ""
+    end
+    return buffer_bytes(out, 0, rn)
 end

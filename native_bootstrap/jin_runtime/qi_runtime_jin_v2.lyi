@@ -6118,3 +6118,441 @@ export unsafe func qi_runtime_rt_replay_rows_raw(req_ptr: Int, req_len: Int, out
     copy_buf_to_raw_fast(st, out_stats_ptr, stats, 32)
     return rc
 end
+
+# =============================================================================
+# QI Single-Core Runtime Exports (`qi_runtime_rt_*`) — Slice 4: Hanzi5 / HZ54
+# Adds 18 exports (total 123 = 72 legacy + 51 qi_runtime_rt_*).
+# Completely disconnects `qi-native` from ALL 7 `std/qi_*.lyi` engines!
+# =============================================================================
+
+export unsafe func qi_runtime_rt_hz5_load_raw(path_ptr: Int, path_len: Int) -> Int
+    if path_ptr == 0 or path_len <= 0 or path_len > 4096 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var path: Bytes = read_bytes_from_raw(path_ptr, path_len)
+    return hz.hz5_load_file_raw_ptr(path)
+end
+
+# flags: bit0 = verify_crc, bit1 = verify_sha
+export unsafe func qi_runtime_rt_hz53_open_mmap_raw(path_ptr: Int, path_len: Int, flags: Int, out_db_ptr: Int, out_db_cap: Int) -> Int
+    if path_ptr == 0 or path_len <= 0 or path_len > 4096 or out_db_ptr == 0 or out_db_cap < 416 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var path: Bytes = read_bytes_from_raw(path_ptr, path_len)
+    var vcrc: Bool = bit_and(flags, 1) != 0
+    var vsha: Bool = bit_and(flags, 2) != 0
+    var db: Buffer = hz.hz53_open_mmap(path, vcrc, vsha)
+    if not hz.hz53_valid(db) then
+        return 0
+    end
+    copy_buf_to_raw_fast(st, out_db_ptr, db, 416)
+    return 1
+end
+
+export unsafe func qi_runtime_rt_hz53_close_raw(vp: Int, fsz: Int) -> Int
+    if vp == 0 or fsz <= 0 then
+        return 0
+    end
+    return fm.mmap_unmap_view(vp, fsz)
+end
+
+export unsafe func qi_runtime_rt_hz5_verify_crc_raw(hdr_p: Int) -> Int
+    if hdr_p == 0 then
+        return 0
+    end
+    if hz.hz5_verify_crc(raw_buffer_view(hdr_p)) then
+        return 1
+    end
+    return 0
+end
+
+export unsafe func qi_runtime_rt_hz5_verify_sha256_raw(hdr_p: Int) -> Int
+    if hdr_p == 0 then
+        return 0
+    end
+    if hz.hz5_verify_sha256(raw_buffer_view(hdr_p)) then
+        return 1
+    end
+    return 0
+end
+
+# Descriptor (56B):
+#   [0] hdr_p (0 = default dict_pack), [8] utf8_ptr, [16] n_chars,
+#   [24] out_id_ptr, [32] out_py_ptr, [40] out_wb_ptr, [48] dict_n
+export unsafe func qi_runtime_rt_hz5_encode_soa_raw(req_ptr: Int, req_len: Int) -> Int
+    if req_ptr == 0 or req_len < 56 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(56)
+    copy_raw_to_buf_fast(st, req, req_ptr, 56)
+    var hdr_p: Int = load_int(req, 0)
+    var utf8_ptr: Int = load_int(req, 8)
+    var n_chars: Int = load_int(req, 16)
+    var out_id_ptr: Int = load_int(req, 24)
+    var out_py_ptr: Int = load_int(req, 32)
+    var out_wb_ptr: Int = load_int(req, 40)
+    var dict_n: Int = load_int(req, 48)
+    if utf8_ptr == 0 or out_id_ptr == 0 or out_py_ptr == 0 or out_wb_ptr == 0 or n_chars < 0 or n_chars > 4194304 then
+        return 0
+    end
+    var src: Buffer = buffer_new(n_chars * 3 + 16)
+    if n_chars > 0 then
+        copy_raw_to_buf_fast(st, src, utf8_ptr, n_chars * 3 + 16)
+    end
+    var c_id: Buffer = buffer_new(n_chars * 2 + 16)
+    var c_py: Buffer = buffer_new(n_chars * 2 + 16)
+    var c_wb: Buffer = buffer_new(n_chars * 4 + 16)
+    var enc: Int = 0
+    if hdr_p != 0 then
+        enc = hz.hz5_encode_soa_4way_all3(raw_buffer_view(hdr_p), src, n_chars, c_id, c_py, c_wb)
+    else
+        var dp: Buffer = hz.build_default_dict_pack(dict_n)
+        enc = hz.encode_soa_4way_all3(src, n_chars, dp, dict_n, c_id, c_py, c_wb)
+    end
+    if n_chars > 0 then
+        copy_buf_to_raw_fast(st, out_id_ptr, c_id, n_chars * 2)
+        copy_buf_to_raw_fast(st, out_py_ptr, c_py, n_chars * 2)
+        copy_buf_to_raw_fast(st, out_wb_ptr, c_wb, n_chars * 4)
+    end
+    return enc
+end
+
+export unsafe func qi_runtime_rt_hz_scan_swar_raw(py_ptr: Int, wb_ptr: Int, n_chars: Int, target_py: Int, target_wb: Int, is_q2: Int) -> Int
+    if py_ptr == 0 or n_chars <= 0 or n_chars > 4194304 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var c_py: Buffer = buffer_new(n_chars * 2 + 16)
+    copy_raw_to_buf_fast(st, c_py, py_ptr, n_chars * 2)
+    if is_q2 == 0 then
+        return hz.scan_swar_q1_pytone(c_py, n_chars, target_py)
+    end
+    if wb_ptr == 0 then
+        return 0
+    end
+    var c_wb: Buffer = buffer_new(n_chars * 4 + 16)
+    copy_raw_to_buf_fast(st, c_wb, wb_ptr, n_chars * 4)
+    return hz.scan_swar_q2_dual(c_py, c_wb, n_chars, target_py, target_wb)
+end
+
+export unsafe func qi_runtime_rt_hz_resolve_5th_raw(word_id: Int, next_word_id: Int, env_dom: Int) -> Int
+    return hz.resolve_5th_state(word_id, next_word_id, env_dom)
+end
+
+export unsafe func qi_runtime_rt_hz5_lookup_cp_raw(hdr_p: Int, cp: Int, out32_ptr: Int) -> Int
+    if hdr_p == 0 or out32_ptr == 0 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var o32: Buffer = buffer_new(32)
+    var tier: Int = hz.hz5_lookup_cp(raw_buffer_view(hdr_p), cp, o32)
+    copy_buf_to_raw_fast(st, out32_ptr, o32, 32)
+    return tier
+end
+
+export unsafe func qi_runtime_rt_hz5_lookup_word_raw(hdr_p: Int, utf8_ptr: Int, utf8_len: Int, out32_ptr: Int) -> Int
+    if hdr_p == 0 or utf8_ptr == 0 or utf8_len <= 0 or utf8_len > 256 or out32_ptr == 0 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var ub: Buffer = buffer_new(utf8_len + 4)
+    copy_raw_to_buf_fast(st, ub, utf8_ptr, utf8_len)
+    var o32: Buffer = buffer_new(32)
+    var rc: Int = hz.hz5_lookup_word(raw_buffer_view(hdr_p), ub, 0, utf8_len, o32)
+    copy_buf_to_raw_fast(st, out32_ptr, o32, 32)
+    return rc
+end
+
+export unsafe func qi_runtime_rt_hz5_lookup_char_gloss_raw(hdr_p: Int, cp: Int, out16_ptr: Int) -> Int
+    if hdr_p == 0 or out16_ptr == 0 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var o16: Buffer = buffer_new(16)
+    var rc: Int = hz.hz5_lookup_char_gloss(raw_buffer_view(hdr_p), cp, o16)
+    copy_buf_to_raw_fast(st, out16_ptr, o16, 16)
+    return rc
+end
+
+export unsafe func qi_runtime_rt_hz5_format_pyt_raw(hdr_p: Int, pyt: Int, dst_ptr: Int, dst_cap: Int) -> Int
+    if hdr_p == 0 or dst_ptr == 0 or dst_cap < 16 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var tmp: Buffer = buffer_new(64)
+    var n: Int = hz.hz5_format_pyt(raw_buffer_view(hdr_p), pyt, tmp, 0)
+    if n > dst_cap then
+        n = dst_cap
+    end
+    if n > 0 then
+        copy_buf_to_raw_fast(st, dst_ptr, tmp, n)
+    end
+    return n
+end
+
+# Descriptor (24B): [0] hdr_p, [8] in_ptr, [16] in_len
+export unsafe func qi_runtime_rt_hz5_security_normalize_raw(req_ptr: Int, req_len: Int, out_ptr: Int, out_cap: Int, out_stats32_ptr: Int) -> Int
+    if req_ptr == 0 or req_len < 24 or out_ptr == 0 or out_cap <= 0 or out_stats32_ptr == 0 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(24)
+    copy_raw_to_buf_fast(st, req, req_ptr, 24)
+    var hdr_p: Int = load_int(req, 0)
+    var in_ptr: Int = load_int(req, 8)
+    var in_len: Int = load_int(req, 16)
+    if hdr_p == 0 or in_len < 0 or in_len > 16777216 then
+        return 0
+    end
+    var src: Buffer = buffer_new(in_len + 16)
+    if in_len > 0 and in_ptr != 0 then
+        copy_raw_to_buf_fast(st, src, in_ptr, in_len)
+    end
+    var out_b: Buffer = buffer_new(out_cap + 16)
+    var stats32: Buffer = buffer_new(32)
+    var olen: Int = hz.hz5_security_normalize(raw_buffer_view(hdr_p), src, 0, in_len, out_b, out_cap, stats32)
+    if olen > 0 then
+        copy_buf_to_raw_fast(st, out_ptr, out_b, olen)
+    end
+    copy_buf_to_raw_fast(st, out_stats32_ptr, stats32, 32)
+    return olen
+end
+
+# Descriptor (24B): [0] hdr_p, [8] in_ptr, [16] in_len
+export unsafe func qi_runtime_rt_hz5_tokenize_disambig_raw(req_ptr: Int, req_len: Int, out_spans_ptr: Int, max_spans: Int) -> Int
+    if req_ptr == 0 or req_len < 24 or out_spans_ptr == 0 or max_spans <= 0 or max_spans > 4096 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(24)
+    copy_raw_to_buf_fast(st, req, req_ptr, 24)
+    var hdr_p: Int = load_int(req, 0)
+    var in_ptr: Int = load_int(req, 8)
+    var in_len: Int = load_int(req, 16)
+    if hdr_p == 0 or in_len < 0 or in_len > 16777216 then
+        return 0
+    end
+    var src: Buffer = buffer_new(in_len + 16)
+    if in_len > 0 and in_ptr != 0 then
+        copy_raw_to_buf_fast(st, src, in_ptr, in_len)
+    end
+    var spans: Buffer = buffer_new(max_spans * 48)
+    var n_sp: Int = hz.hz5_tokenize_and_disambig(raw_buffer_view(hdr_p), src, 0, in_len, spans, max_spans)
+    if n_sp > 0 then
+        copy_buf_to_raw_fast(st, out_spans_ptr, spans, n_sp * 48)
+    end
+    return n_sp
+end
+
+# Descriptor (56B): [0] hdr_p, [8] sch_p (0=default), [16] in_ptr, [24] in_len, [32] nbuf_ptr, [40] nbuf_cap, [48] max_spans
+export unsafe func qi_runtime_rt_hz5_parse_intent64_raw(req_ptr: Int, req_len: Int, out_frame64_ptr: Int, out_meta64_ptr: Int) -> Int
+    if req_ptr == 0 or req_len < 56 or out_frame64_ptr == 0 or out_meta64_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(56)
+    copy_raw_to_buf_fast(st, req, req_ptr, 56)
+    var hdr_p: Int = load_int(req, 0)
+    var sch_p: Int = load_int(req, 8)
+    var in_ptr: Int = load_int(req, 16)
+    var in_len: Int = load_int(req, 24)
+    var nbuf_ptr: Int = load_int(req, 32)
+    var nbuf_cap: Int = load_int(req, 40)
+    var max_spans: Int = load_int(req, 48)
+    if hdr_p == 0 or in_len < 0 or in_len > 16777216 or nbuf_cap <= 0 or nbuf_cap > 16777216 or max_spans <= 0 or max_spans > 4096 then
+        return -1
+    end
+    var src: Buffer = buffer_new(in_len + 16)
+    if in_len > 0 and in_ptr != 0 then
+        copy_raw_to_buf_fast(st, src, in_ptr, in_len)
+    end
+    var nbuf: Buffer = buffer_new(nbuf_cap + 16)
+    var spans: Buffer = buffer_new(max_spans * 48)
+    var frame: Buffer = buffer_new(64)
+    var meta: Buffer = buffer_new(64)
+    var rc: Int = 0
+    if sch_p != 0 then
+        rc = hz.hz5_parse_intent64_schema(raw_buffer_view(hdr_p), raw_buffer_view(sch_p), src, 0, in_len, nbuf, nbuf_cap, spans, max_spans, frame, meta)
+    else
+        rc = hz.hz5_parse_intent64(raw_buffer_view(hdr_p), src, 0, in_len, nbuf, nbuf_cap, spans, max_spans, frame, meta)
+    end
+    var nlen: Int = load_int(meta, 0)
+    if nlen < 0 then
+        nlen = 0
+    end
+    if nlen > nbuf_cap then
+        nlen = nbuf_cap
+    end
+    if nbuf_ptr != 0 and nlen > 0 then
+        copy_buf_to_raw_fast(st, nbuf_ptr, nbuf, nlen)
+    end
+    copy_buf_to_raw_fast(st, out_frame64_ptr, frame, 64)
+    copy_buf_to_raw_fast(st, out_meta64_ptr, meta, 64)
+    return rc
+end
+
+# Descriptor (32B): [0] hdr_p, [8] in_ptr, [16] in_len, [24] dom_m
+export unsafe func qi_runtime_rt_hz5_l2c_fuzzy_raw(req_ptr: Int, req_len: Int, out_ptr: Int, out_cap: Int, out_m32_ptr: Int) -> Int
+    if req_ptr == 0 or req_len < 32 or out_ptr == 0 or out_cap <= 0 or out_m32_ptr == 0 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(32)
+    copy_raw_to_buf_fast(st, req, req_ptr, 32)
+    var hdr_p: Int = load_int(req, 0)
+    var in_ptr: Int = load_int(req, 8)
+    var in_len: Int = load_int(req, 16)
+    var dom_m: Int = load_int(req, 24)
+    if hdr_p == 0 or in_len < 0 or in_len > 4096 then
+        return 0
+    end
+    var src: Buffer = buffer_new(in_len + 16)
+    if in_len > 0 and in_ptr != 0 then
+        copy_raw_to_buf_fast(st, src, in_ptr, in_len)
+    end
+    var out_b: Buffer = buffer_new(out_cap + 16)
+    var m32: Buffer = buffer_new(32)
+    var olen: Int = hz.hz5_l2c_fuzzy_correct(raw_buffer_view(hdr_p), src, 0, in_len, dom_m, out_b, out_cap, m32)
+    if olen > 0 then
+        copy_buf_to_raw_fast(st, out_ptr, out_b, olen)
+    end
+    copy_buf_to_raw_fast(st, out_m32_ptr, m32, 32)
+    return olen
+end
+
+# Descriptor (40B): [0] hdr_p, [8] a_ptr, [16] a_len, [24] b_ptr, [32] b_len
+export unsafe func qi_runtime_rt_hz5_ident_dist_detail_raw(req_ptr: Int, req_len: Int, out_reason_ptr: Int) -> Int
+    if req_ptr == 0 or req_len < 40 or out_reason_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(40)
+    copy_raw_to_buf_fast(st, req, req_ptr, 40)
+    var hdr_p: Int = load_int(req, 0)
+    var a_ptr: Int = load_int(req, 8)
+    var a_len: Int = load_int(req, 16)
+    var b_ptr: Int = load_int(req, 24)
+    var b_len: Int = load_int(req, 32)
+    if hdr_p == 0 or a_len < 0 or a_len > 4096 or b_len < 0 or b_len > 4096 then
+        return -1
+    end
+    var a_s: Bytes = read_bytes_from_raw(a_ptr, a_len)
+    var b_s: Bytes = read_bytes_from_raw(b_ptr, b_len)
+    var rb: Buffer = buffer_new(8)
+    store_int(rb, 0, 0)
+    var d: Int = hz.hz5_ident_distance_detail(raw_buffer_view(hdr_p), a_s, b_s, rb)
+    copy_buf_to_raw_fast(st, out_reason_ptr, rb, 8)
+    return d
+end
+
+# op: 0=schema_new (->sch_p), 1=parse_buf(sch_p, src_ptr, src_len), 2=lookup_gloss(sch_p, buf_ptr, buf_len, out32),
+#     3=action_label(sch_p, slot_id -> out_ptr), 4=target_label(sch_p, slot_id -> out_ptr)
+export unsafe func qi_runtime_rt_hz5_schema_op_raw(op: Int, sch_p: Int, p0: Int, p1: Int, out_ptr: Int, out_cap: Int) -> Int
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    if op == 0 then
+        var s: Buffer = hz.hz5_schema_new()
+        var os_p: Int = fm.os_alloc_pages(65536 + 32)
+        if os_p == 0 then
+            return 0
+        end
+        var hdr: Buffer = buffer_new(16)
+        store_int(hdr, 0, 65536)
+        store_int(hdr, 8, 65536)
+        copy_buf_to_raw_fast(st, os_p, hdr, 16)
+        copy_buf_to_raw_fast(st, os_p + 16, s, 65536)
+        return os_p
+    end
+    if sch_p == 0 then
+        return 0
+    end
+    var sch: Buffer = raw_buffer_view(sch_p)
+    if op == 1 then
+        if p0 == 0 or p1 < 0 or p1 > 16777216 then
+            return 0
+        end
+        var sb: Buffer = buffer_new(p1 + 16)
+        if p1 > 0 then
+            copy_raw_to_buf_fast(st, sb, p0, p1)
+        end
+        return hz.hz5_schema_parse_buf(sch, sb, p1)
+    end
+    if op == 2 then
+        if p0 == 0 or p1 <= 0 or p1 > 256 or out_ptr == 0 or out_cap < 32 then
+            return 0
+        end
+        var kb: Buffer = buffer_new(p1 + 4)
+        copy_raw_to_buf_fast(st, kb, p0, p1)
+        var g32: Buffer = buffer_new(32)
+        var rc: Int = hz.hz5_schema_lookup_gloss(sch, kb, 0, p1, g32)
+        copy_buf_to_raw_fast(st, out_ptr, g32, 32)
+        return rc
+    end
+    if op == 3 or op == 4 then
+        var lbl: Bytes = ""
+        if op == 3 then
+            lbl = hz.hz5_schema_action_label(sch, p0)
+        else
+            lbl = hz.hz5_schema_target_label(sch, p0)
+        end
+        return rt_write_bytes_out(st, lbl, out_ptr, out_cap)
+    end
+    return 0
+end

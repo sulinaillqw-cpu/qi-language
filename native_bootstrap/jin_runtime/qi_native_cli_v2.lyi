@@ -13,7 +13,6 @@ import fs from "std/fs_os.lyi"
 import rt from "./qi_rt_client.lyi"
 import jqn from "std/jqn_transport.lyi"
 import nsr from "std/jin_ns_ring.lyi"
-import hz from "std/qi_hanzi5_soa.lyi"
 import hzdoc from "std/hzdoc_codec.lyi"
 import ctx from "std/hzdoc_context.lyi"
 import ime from "std/hzdoc_ime.lyi"
@@ -3082,8 +3081,8 @@ end
 func cmd_hanzi5_bench() -> Int
     # Live Pure-Jin hardware benchmark backed by REAL 3-tier `hanzi5_full.hz5` (73,566 CJK chars + 104,794 CC-CEDICT words)!
     var hz_path: Bytes = find_hanzi5_hz5_path()
-    var hz_buf: Buffer = hz.hz5_load_file(hz_path)
-    var use_real: Bool = hz.hz5_ok(hz_buf)
+    var hz_buf: Buffer = rt.hz5_load_file(hz_path)
+    var use_real: Bool = rt.hz5_ok(hz_buf)
     var crc_ok: Int = 0
     var l1_cnt: Int = 0
     var l2_cnt: Int = 0
@@ -3092,15 +3091,15 @@ func cmd_hanzi5_bench() -> Int
     var l2b_cnt: Int = 0
     var sha_ok: Int = 0
     if use_real then
-        if hz.hz5_verify_crc(hz_buf) then
+        if rt.hz5_verify_crc(hz_buf) then
             crc_ok = 1
         end
-        ver_hz = hz.hz5_version(hz_buf)
-        l1_cnt = hz.hz5_l1_count(hz_buf)
-        l2_cnt = hz.hz5_l2_word_count(hz_buf)
-        l3_cnt = hz.hz5_l3_count(hz_buf)
-        l2b_cnt = hz.hz5_l2b_count(hz_buf)
-        if ver_hz >= 4 and hz.hz5_verify_sha256(hz_buf) then
+        ver_hz = rt.hz5_version(hz_buf)
+        l1_cnt = rt.hz5_l1_count(hz_buf)
+        l2_cnt = rt.hz5_l2_word_count(hz_buf)
+        l3_cnt = rt.hz5_l3_count(hz_buf)
+        l2b_cnt = rt.hz5_l2b_count(hz_buf)
+        if ver_hz >= 4 and rt.hz5_verify_sha256(hz_buf) then
             sha_ok = 1
         end
     end
@@ -3129,22 +3128,22 @@ func cmd_hanzi5_bench() -> Int
         var te0: Int = monotonic_ns()
         var r_i: Int = 0
         while r_i < 10000 do
-            var _e16: Int = hz.hz5_encode_soa_4way_all3(hz_buf, utf8, 16, c_id, c_py, c_wb)
+            var _e16: Int = rt.hz5_encode_soa_4way_all3(hz_buf, utf8, 16, c_id, c_py, c_wb)
             r_i = r_i + 1
         end
         enc16_ns = (monotonic_ns() - te0) / 10000
-        enc_cnt = hz.hz5_encode_soa_4way_all3(hz_buf, utf8, n_chars, c_id, c_py, c_wb)
+        enc_cnt = rt.hz5_encode_soa_4way_all3(hz_buf, utf8, n_chars, c_id, c_py, c_wb)
     else
         var dict_n: Int = 6505
-        var dict_pack: Buffer = hz.build_default_dict_pack(dict_n)
+        var dict_pack: Buffer = rt.build_default_dict_pack(dict_n)
         var te0f: Int = monotonic_ns()
         var r_if: Int = 0
         while r_if < 10000 do
-            var _e16f: Int = hz.encode_soa_4way_all3(utf8, 16, dict_pack, dict_n, c_id, c_py, c_wb)
+            var _e16f: Int = rt.encode_soa_4way_all3(utf8, 16, dict_pack, dict_n, c_id, c_py, c_wb)
             r_if = r_if + 1
         end
         enc16_ns = (monotonic_ns() - te0f) / 10000
-        enc_cnt = hz.encode_soa_4way_all3(utf8, n_chars, dict_pack, dict_n, c_id, c_py, c_wb)
+        enc_cnt = rt.encode_soa_4way_all3(utf8, n_chars, dict_pack, dict_n, c_id, c_py, c_wb)
     end
 
     var target_py: Int = to_int(buffer_get(c_py, 0)) + to_int(buffer_get(c_py, 1)) * 256
@@ -3170,14 +3169,14 @@ func cmd_hanzi5_bench() -> Int
     var q2_total: Int = monotonic_ns() - tq2
     var q2_ps_per_char: Int = q2_total * 1000 / (200 * enc_cnt)
 
-    if hits_q1 != hz.scan_swar_q1_pytone(c_py,enc_cnt,target_py) or hits_q2 != hz.scan_swar_q2_dual(c_py,c_wb,enc_cnt,target_py,target_wb) then
+    if hits_q1 != rt.scan_swar_q1_pytone(c_py,enc_cnt,target_py) or hits_q2 != rt.scan_swar_q2_dual(c_py,c_wb,enc_cnt,target_py,target_wb) then
         err_ln("ERR: scan disagrees with Jin reference")
         return 5
     end
     # 3. 5th-State SenseSpan dynamic resolution
-    var s_fin: Int = hz.resolve_5th_state(100, 103, hz.HANZI_DOM_FIN())
-    var s_riv: Int = hz.resolve_5th_state(100, 102, 0)
-    var s_tie: Int = hz.resolve_5th_state(200, 0, 0)
+    var s_fin: Int = rt.resolve_5th_state(100, 103, rt.HANZI_DOM_FIN())
+    var s_riv: Int = rt.resolve_5th_state(100, 102, 0)
+    var s_tie: Int = rt.resolve_5th_state(200, 0, 0)
     out_kv("HANZI5_OK encoded=", enc_cnt)
     out_kv(" enc16_ns=", enc16_ns)
     out_kv(" q1_hits=", hits_q1)
@@ -3200,8 +3199,8 @@ func cmd_hanzi5_bench() -> Int
 end
 
 func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
-    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-    if not hz.hz5_ok(hz_buf) then
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
         err_ln("ERR: hanzi5_full.hz5 not found")
         return 2
     end
@@ -3215,10 +3214,10 @@ func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
         if plen > 0 then
             var pbuf: Buffer = buffer_new(plen + 8)
             var _pc: Int = hz5_buf_set_str(pbuf, 0, pbytes)
-            var sch: Buffer = hz.hz5_schema_new()
-            var _pr: Int = hz.hz5_schema_parse_buf(sch, pbuf, plen)
+            var sch: Buffer = rt.hz5_schema_new()
+            var _pr: Int = rt.hz5_schema_parse_buf(sch, pbuf, plen)
             var g32: Buffer = buffer_new(32)
-            if hz.hz5_schema_lookup_gloss(sch, tbuf, 0, tlen, g32) == 1 then
+            if rt.hz5_schema_lookup_gloss(sch, tbuf, 0, tlen, g32) == 1 then
                 out_s("HANZI5_PACK_TERM term=")
                 out_s(term)
                 out_s(" pinyin=")
@@ -3234,7 +3233,7 @@ func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
 
     # Try L2 multi-char word first (2..8 CJK chars in 127K+ CC-CEDICT + Rime Wubi86 words)
     var w32: Buffer = buffer_new(32)
-    if tlen >= 6 and tlen <= 24 and hz.hz5_lookup_word(hz_buf, tbuf, 0, tlen, w32) == 1 then
+    if tlen >= 6 and tlen <= 24 and rt.hz5_lookup_word(hz_buf, tbuf, 0, tlen, w32) == 1 then
         var p64: Int = load_int(w32, 0)
         var dom: Int = load_int(w32, 8)
         var goff: Int = load_int(w32, 16)
@@ -3253,7 +3252,7 @@ func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
                 buffer_set(fmt, fp, to_byte(32))
                 fp = fp + 1
             end
-            fp = hz.hz5_format_pyt(hz_buf, pyt, fmt, fp)
+            fp = rt.hz5_format_pyt(hz_buf, pyt, fmt, fp)
             wi = wi + 1
         end
         out_s(buffer_bytes(fmt, 0, fp))
@@ -3282,7 +3281,7 @@ func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
         end
     end
     var c32: Buffer = buffer_new(32)
-    var tier: Int = hz.hz5_lookup_cp(hz_buf, cp, c32)
+    var tier: Int = rt.hz5_lookup_cp(hz_buf, cp, c32)
     if tier == 0 then
         out_s("HANZI5_NOT_FOUND cp=")
         hz5_print_cp_hex(cp)
@@ -3305,25 +3304,25 @@ func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
     hz5_print_cp_hex(cp)
     out_kv(" tier=L", tier)
     out_s(" pinyin=")
-    var p1: Int = hz.hz5_format_pyt(hz_buf, pyt0, fmt, 0)
+    var p1: Int = rt.hz5_format_pyt(hz_buf, pyt0, fmt, 0)
     out_s(buffer_bytes(fmt, 0, p1))
     if is_poly != 0 or alt1 > 0 or alt2 > 0 then
         out_s(" polyphone=1")
         if alt1 > 0 then
             out_s(" alt1=")
-            var pa1: Int = hz.hz5_format_pyt(hz_buf, alt1, fmt, 0)
+            var pa1: Int = rt.hz5_format_pyt(hz_buf, alt1, fmt, 0)
             out_s(buffer_bytes(fmt, 0, pa1))
         end
         if alt2 > 0 then
             out_s(" alt2=")
-            var pa2: Int = hz.hz5_format_pyt(hz_buf, alt2, fmt, 0)
+            var pa2: Int = rt.hz5_format_pyt(hz_buf, alt2, fmt, 0)
             out_s(buffer_bytes(fmt, 0, pa2))
         end
     else
         out_s(" polyphone=0")
     end
     out_s(" wubi86=")
-    var pw: Int = hz.hz5_format_wubi(wb, fmt, 0)
+    var pw: Int = rt.hz5_format_wubi(wb, fmt, 0)
     out_s(buffer_bytes(fmt, 0, pw))
     out_kv(" radical=", rad)
     out_kv(" strokes=", stk)
@@ -3332,7 +3331,7 @@ func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
         hz5_print_cp_hex(simp_cp)
     end
     var g16: Buffer = buffer_new(16)
-    if tier == 1 and hz.hz5_lookup_char_gloss(hz_buf, cp, g16) == 1 then
+    if tier == 1 and rt.hz5_lookup_char_gloss(hz_buf, cp, g16) == 1 then
         out_s(" gloss=\"")
         out_s(buffer_bytes(hz_buf, load_int(g16, 0), load_int(g16, 8)))
         out_s("\"")
@@ -3342,8 +3341,8 @@ func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
 end
 
 func cmd_hanzi5_disambig(text: Bytes) -> Int
-    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-    if not hz.hz5_ok(hz_buf) then
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
         err_ln("ERR: hanzi5_full.hz5 not found")
         return 2
     end
@@ -3352,7 +3351,7 @@ func cmd_hanzi5_disambig(text: Bytes) -> Int
     var _tc: Int = hz5_buf_set_str(tbuf, 0, text)
     var spans: Buffer = buffer_new(256 * 48)
     var t0: Int = monotonic_ns()
-    var n_sp: Int = hz.hz5_tokenize_and_disambig(hz_buf, tbuf, 0, tlen, spans, 256)
+    var n_sp: Int = rt.hz5_tokenize_and_disambig(hz_buf, tbuf, 0, tlen, spans, 256)
     var dt_ns: Int = monotonic_ns() - t0
     var fmt: Buffer = buffer_new(256)
     out_kv("HANZI5_DISAMBIG spans=", n_sp)
@@ -3384,7 +3383,7 @@ func cmd_hanzi5_disambig(text: Bytes) -> Int
                     buffer_set(fmt, fp, to_byte(32))
                     fp = fp + 1
                 end
-                fp = hz.hz5_format_pyt(hz_buf, pyt, fmt, fp)
+                fp = rt.hz5_format_pyt(hz_buf, pyt, fmt, fp)
                 wi = wi + 1
             end
             out_s(buffer_bytes(fmt, 0, fp))
@@ -3398,17 +3397,17 @@ func cmd_hanzi5_disambig(text: Bytes) -> Int
                 else
                     out_s(" (L1_CHAR) pinyin=")
                 end
-                var fp1: Int = hz.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
+                var fp1: Int = rt.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
                 out_s(buffer_bytes(fmt, 0, fp1))
             else
                 if kind == 6 then
                     out_s(" (L1_CTX_RESOLVED) pinyin=")
-                    var fp6: Int = hz.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
+                    var fp6: Int = rt.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
                     out_s(buffer_bytes(fmt, 0, fp6))
                 else
                     if kind == 3 then
                         out_s(" (L3_EXT_CHAR) pinyin=")
-                        var fp3: Int = hz.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
+                        var fp3: Int = rt.hz5_format_pyt(hz_buf, bit_and(p64, 4095), fmt, 0)
                         out_s(buffer_bytes(fmt, 0, fp3))
                     else
                         if kind == 4 then
@@ -3436,8 +3435,8 @@ func cmd_hanzi5_disambig(text: Bytes) -> Int
 end
 
 func cmd_hanzi5_normalize(text: Bytes) -> Int
-    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-    if not hz.hz5_ok(hz_buf) then
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
         err_ln("ERR: hanzi5_full.hz5 not found")
         return 2
     end
@@ -3451,7 +3450,7 @@ func cmd_hanzi5_normalize(text: Bytes) -> Int
     var t0: Int = monotonic_ns()
     var ri: Int = 0
     while ri < 1000 do
-        olen = hz.hz5_security_normalize(hz_buf, tbuf, 0, tlen, out_b, out_cap, stats)
+        olen = rt.hz5_security_normalize(hz_buf, tbuf, 0, tlen, out_b, out_cap, stats)
         ri = ri + 1
     end
     var lat_ns: Int = (monotonic_ns() - t0) / 1000
@@ -3584,8 +3583,8 @@ func intent_target_label(tid: Int) -> Bytes
 end
 
 func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Bytes) -> Int
-    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-    if not hz.hz5_ok(hz_buf) then
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
         err_ln("ERR: hanzi5_full.hz5 not found")
         return 2
     end
@@ -3595,14 +3594,14 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
         return 2
     end
     # Build declarative Chinese Intent Schema from `.qi`/`.hzdoc` policy directives + optional `--schema` + optional `--pack`!
-    var sch: Buffer = hz.hz5_schema_new()
+    var sch: Buffer = rt.hz5_schema_new()
     if byte_count(policy_opt) > 3 and (ends_with(policy_opt, ".qi") or ends_with(policy_opt, ".hzdoc")) then
         var psrc: Bytes = read_source_bytes(policy_opt)
         var pslen: Int = byte_count(psrc)
         if pslen > 0 then
             var psbuf: Buffer = buffer_new(pslen + 8)
             var _ps: Int = hz5_buf_set_str(psbuf, 0, psrc)
-            var _pr1: Int = hz.hz5_schema_parse_buf(sch, psbuf, pslen)
+            var _pr1: Int = rt.hz5_schema_parse_buf(sch, psbuf, pslen)
         end
     end
     if byte_count(schema_opt) > 0 then
@@ -3611,7 +3610,7 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
         if sslen > 0 then
             var ssbuf: Buffer = buffer_new(sslen + 8)
             var _ss: Int = hz5_buf_set_str(ssbuf, 0, ssrc)
-            var _pr2: Int = hz.hz5_schema_parse_buf(sch, ssbuf, sslen)
+            var _pr2: Int = rt.hz5_schema_parse_buf(sch, ssbuf, sslen)
         end
     end
     if byte_count(pack_opt) > 0 then
@@ -3620,10 +3619,10 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
         if kslen > 0 then
             var ksbuf: Buffer = buffer_new(kslen + 8)
             var _ks: Int = hz5_buf_set_str(ksbuf, 0, ksrc)
-            var _pr3: Int = hz.hz5_schema_parse_buf(sch, ksbuf, kslen)
+            var _pr3: Int = rt.hz5_schema_parse_buf(sch, ksbuf, kslen)
         end
     end
-    var has_custom_schema: Bool = hz.hz5_schema_kw_count(sch) > 0
+    var has_custom_schema: Bool = rt.hz5_schema_kw_count(sch) > 0
 
     var fid: Int = rt.lybc_find_function(prog, "裁决中文意图")
     if fid < 0 then
@@ -3642,7 +3641,7 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
     var meta: Buffer = buffer_new(64)
     var dec: Buffer = buffer_new(32)
 
-    var rc_p: Int = hz.hz5_parse_intent64_schema(hz_buf, sch, tbuf, 0, tlen, nbuf, ncap, spans, 128, frame, meta)
+    var rc_p: Int = rt.hz5_parse_intent64_schema(hz_buf, sch, tbuf, 0, tlen, nbuf, ncap, spans, 128, frame, meta)
     if rc_p != 0 then
         err_ln("ERR: intent parse failed")
         return 1
@@ -3672,8 +3671,8 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
     var act_lbl: Bytes = ""
     var tgt_lbl: Bytes = ""
     if has_custom_schema then
-        act_lbl = hz.hz5_schema_action_label(sch, aid_v)
-        tgt_lbl = hz.hz5_schema_target_label(sch, tid_v)
+        act_lbl = rt.hz5_schema_action_label(sch, aid_v)
+        tgt_lbl = rt.hz5_schema_target_label(sch, tid_v)
         if byte_count(act_lbl) == 0 then
             act_lbl = "UNKNOWN"
         end
@@ -3811,8 +3810,8 @@ func cmd_physics(scene: Bytes, svg_out: Bytes, as_json: Bool) -> Int
 end
 
 func cmd_intent_bench() -> Int
-    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-    if not hz.hz5_ok(hz_buf) then
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
         err_ln("ERR: hanzi5_full.hz5 not found")
         return 2
     end
@@ -3892,7 +3891,7 @@ func cmd_intent_bench() -> Int
             cl_u = l5
             exp_lvl = 3
         end
-        var _rp: Int = hz.hz5_parse_intent64(hz_buf, cb_u, 0, cl_u, nbuf, 256, spans, 128, frame, meta)
+        var _rp: Int = rt.hz5_parse_intent64(hz_buf, cb_u, 0, cl_u, nbuf, 256, spans, 128, frame, meta)
         var _rj: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
         var got_lvl: Int = load_int(dec, 0)
         if got_lvl == exp_lvl then
@@ -3921,17 +3920,17 @@ func cmd_intent_bench() -> Int
     var te0: Int = monotonic_ns()
     var ei: Int = 0
     while ei < 1000 do
-        var _e0: Int = hz.hz5_parse_intent64(hz_buf, b0, 0, l0, nbuf, 256, spans, 128, frame, meta)
+        var _e0: Int = rt.hz5_parse_intent64(hz_buf, b0, 0, l0, nbuf, 256, spans, 128, frame, meta)
         var _j0: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
-        var _e1: Int = hz.hz5_parse_intent64(hz_buf, b1, 0, l1, nbuf, 256, spans, 128, frame, meta)
+        var _e1: Int = rt.hz5_parse_intent64(hz_buf, b1, 0, l1, nbuf, 256, spans, 128, frame, meta)
         var _j1: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
-        var _e2: Int = hz.hz5_parse_intent64(hz_buf, b2, 0, l2, nbuf, 256, spans, 128, frame, meta)
+        var _e2: Int = rt.hz5_parse_intent64(hz_buf, b2, 0, l2, nbuf, 256, spans, 128, frame, meta)
         var _j2: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
-        var _e3: Int = hz.hz5_parse_intent64(hz_buf, b3, 0, l3, nbuf, 256, spans, 128, frame, meta)
+        var _e3: Int = rt.hz5_parse_intent64(hz_buf, b3, 0, l3, nbuf, 256, spans, 128, frame, meta)
         var _j3: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
-        var _e4: Int = hz.hz5_parse_intent64(hz_buf, b4, 0, l4, nbuf, 256, spans, 128, frame, meta)
+        var _e4: Int = rt.hz5_parse_intent64(hz_buf, b4, 0, l4, nbuf, 256, spans, 128, frame, meta)
         var _j4: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
-        var _e5: Int = hz.hz5_parse_intent64(hz_buf, b5, 0, l5, nbuf, 256, spans, 128, frame, meta)
+        var _e5: Int = rt.hz5_parse_intent64(hz_buf, b5, 0, l5, nbuf, 256, spans, 128, frame, meta)
         var _j5: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
         ei = ei + 1
     end
@@ -3940,8 +3939,8 @@ func cmd_intent_bench() -> Int
     rt.jit_free(jh)
 
     out_kv("INTENT_BENCH_OK cases=", pass_cnt)
-    out_kv("/6 db_chars=", hz.hz5_l1_count(hz_buf) + hz.hz5_l3_count(hz_buf))
-    out_kv(" db_words=", hz.hz5_l2_word_count(hz_buf))
+    out_kv("/6 db_chars=", rt.hz5_l1_count(hz_buf) + rt.hz5_l3_count(hz_buf))
+    out_kv(" db_words=", rt.hz5_l2_word_count(hz_buf))
     out_kv(" jit_batch_size=6 jit_batches=100000 wx_jit_ns=", jit_avg_ns)
     out_kvl(" e2e_ns=", e2e_avg_ns)
     if pass_cnt != 6 then
@@ -3981,8 +3980,8 @@ func cmd_hanzi5_entry(ac: Int) -> Int
         return cmd_hanzi5_normalize(get_arg(2))
     end
     if str_eq(sub, "fuzzy") and ac >= 3 then
-        var hz_f: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-        if not hz.hz5_ok(hz_f) then
+        var hz_f: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+        if not rt.hz5_ok(hz_f) then
             err_ln("ERR: hanzi5_full.hz5 not found")
             return 2
         end
@@ -3996,7 +3995,7 @@ func cmd_hanzi5_entry(ac: Int) -> Int
         var _pc: Int = hz5_buf_set_str(pbuf, 0, phr)
         var obuf: Buffer = buffer_new(128)
         var m32: Buffer = buffer_new(32)
-        var olen: Int = hz.hz5_l2c_fuzzy_correct(hz_f, pbuf, 0, plen, dom_m, obuf, 120, m32)
+        var olen: Int = rt.hz5_l2c_fuzzy_correct(hz_f, pbuf, 0, plen, dom_m, obuf, 120, m32)
         out_s("HZ54_FUZZY input=")
         out_s(phr)
         out_s(" resolved=")
@@ -4261,8 +4260,8 @@ func hz_choices(src: Bytes, tree: Buffer, hits: Buffer, count: Int, verified: Bo
 end
 
 func hz_find(raw: Buffer, n: Int, mode: Bytes, key: Bytes) -> Int
-    var db: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-    if not hz.hz5_ok(db) then return 66 end
+    var db: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(db) then return 66 end
     # The caller validated the whole input. Preserve the document's original
     # projection and escape table. Only plain UTF-8 needs a positional view.
     var doc: Buffer = raw
@@ -4457,13 +4456,13 @@ func hz_ime(ac: Int) -> Int
         limit = parse_int_arg(opt, 0)
         if limit < 1 or limit > 64 then return 64 end
     end
-    var lib: Buffer = hz.hz53_open_mmap(find_hanzi5_hz5_path(), true, true)
-    if not hz.hz53_valid(lib) then
+    var lib: Buffer = rt.hz53_open_mmap(find_hanzi5_hz5_path(), true, true)
+    if not rt.hz53_valid(lib) then
         err_ln("Cannot open or verify v55 dictionary")
         return 66
     end
-    var rc: Int = hz_keyboard(hz.hz53_raw_view(lib), get_arg(pos), limit, wubi)
-    hz.hz53_close(lib)
+    var rc: Int = hz_keyboard(rt.hz53_raw_view(lib), get_arg(pos), limit, wubi)
+    rt.hz53_close(lib)
     return rc
 end
 
@@ -4539,8 +4538,8 @@ func cmd_hzdoc_entry(ac: Int) -> Int
         var l1_buf: Buffer = buffer_new(8)
         var l1_off: Int = 0
         if with_soa then
-            var hz_e: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-            if hz.hz5_ok(hz_e) then
+            var hz_e: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+            if rt.hz5_ok(hz_e) then
                 l1_buf = hz_e
                 l1_off = load_int(hz_e, 24)
                 if l1_off < 320 or l1_off > buffer_len(hz_e) - 167936 then return 65 end
@@ -4748,7 +4747,7 @@ func hz5_find_best_ident_cand(hz_buf: Buffer, src_buf: Buffer, src_len: Int, typ
             if has_cjk then
                 var cand: Bytes = buffer_bytes(src_buf, id_st, i - id_st)
                 if not str_eq(cand, typo) and not str_eq(cand, best_cand) then
-                    var d: Int = hz.hz5_ident_distance_detail(hz_buf, typo, cand, rb)
+                    var d: Int = rt.hz5_ident_distance_detail(hz_buf, typo, cand, rb)
                     if d > 0 and d < best_dist then
                         second_dist = best_dist
                         best_dist = d
@@ -4823,8 +4822,8 @@ func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes, out
         end
         return err_json
     end
-    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-    if not hz.hz5_ok(hz_buf) then
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
         return err_json
     end
     var m24: Buffer = buffer_new(24)
@@ -4882,8 +4881,8 @@ func replace_ident_safe(src: Bytes, old_id: Bytes, new_id: Bytes, out_count_box:
 end
 
 func cmd_fix(fpath: Bytes, dry_run: Bool, lang_zh: Bool) -> Int
-    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-    if not hz.hz5_ok(hz_buf) then
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
         err_ln("ERR: hanzi5_full.hz5 not found")
         return 2
     end
@@ -6858,8 +6857,8 @@ end
 
 # ---- QI V2.6.0 NATIVE: Code-as-Plan Signed Micro-Plan (`QPLN1`) Emitter ----
 func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
-    var hz_buf: Buffer = hz.hz5_load_file(find_hanzi5_hz5_path())
-    if not hz.hz5_ok(hz_buf) then
+    var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
+    if not rt.hz5_ok(hz_buf) then
         err_ln("ERR: hanzi5_full.hz5 not found")
         return 2
     end
@@ -6868,14 +6867,14 @@ func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
         err_ln("ERR: failed to load policy")
         return 2
     end
-    var sch: Buffer = hz.hz5_schema_new()
+    var sch: Buffer = rt.hz5_schema_new()
     if byte_count(policy_opt) > 3 and (ends_with(policy_opt, ".qi") or ends_with(policy_opt, ".hzdoc")) then
         var psrc: Bytes = read_source_bytes(policy_opt)
         var pslen: Int = byte_count(psrc)
         if pslen > 0 then
             var psbuf: Buffer = buffer_new(pslen + 8)
             var _ps: Int = hz5_buf_set_str(psbuf, 0, psrc)
-            var _pr1: Int = hz.hz5_schema_parse_buf(sch, psbuf, pslen)
+            var _pr1: Int = rt.hz5_schema_parse_buf(sch, psbuf, pslen)
         end
     end
     var fid: Int = rt.lybc_find_function(prog, "裁决中文意图")
@@ -6890,7 +6889,7 @@ func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
     var frame: Buffer = buffer_new(64)
     var meta: Buffer = buffer_new(64)
     var dec32: Buffer = buffer_new(32)
-    var rc_p: Int = hz.hz5_parse_intent64_schema(hz_buf, sch, tbuf, 0, tlen, nbuf, tlen * 2 + 64, spans, 128, frame, meta)
+    var rc_p: Int = rt.hz5_parse_intent64_schema(hz_buf, sch, tbuf, 0, tlen, nbuf, tlen * 2 + 64, spans, 128, frame, meta)
     if rc_p != 0 then
         err_ln("ERR: intent parse failed")
         return 1
