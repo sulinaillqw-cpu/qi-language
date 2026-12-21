@@ -39,7 +39,7 @@ Windows x64 的解压包可直接使用 `bin/qi.exe`。在源码仓库中，构�
 
 **Qi（鳍 / 奇语言）** 是一门面向软件开发者的**安全可控、强确定性规则与受控应用编程语言**——在双语言协同体系中，**奇语言（Qi）主攻「人类意图 / 业务规则 / AI 护栏 / 受控交互层 ↔ 计算系统」**，**金语言（Jin）主攻「计算语言 ↔ 机器硬件 / 操作系统原生 I/O 与算子内核」**，两者共享同一套 Typed IR、受检字节码（`v10–v17`）与高性能虚拟机底座。
 
-> **v3.3 现役基线（`3.2.3-native` 引擎 · Jin `0.58.0-self-dev` 零 `--allow-legacy-unsafe` · `26/26` 零 Rust 零 Python 门禁全绿）**：详见 [`CHECK_REPORT.md`](CHECK_REPORT.md)（含 Phase 3a/3b/3c 自然中文清单/映射/步骤/规则、`policy-report` 非零掩码与 `gcd` 分析、结构化 `check --json` 与 LSP、`QLIB1` 预编译、`18/18` `qi_ext` 外库、WSL2 Ubuntu 6.6 `72/72` 导出及 [`examples/qi_jin_minimal_starter/`](examples/qi_jin_minimal_starter/)）。
+> **v3.3 现役基线（`3.2.3-native` 引擎 · Jin `0.59.0-self-dev` 零 `--allow-legacy-unsafe` · `26/26` 零 Rust 零 Python 门禁全绿）**：详见 [`CHECK_REPORT.md`](CHECK_REPORT.md)（含 Phase 3a/3b/3c/3d 自然中文清单/映射/步骤/规则与增强静态证明、`policy-report` 非零掩码与 `gcd` 分析、结构化 `check --json` 与 LSP、`QLIB1` 预编译、`18/18` `qi_ext` 外库、WSL2 Ubuntu 6.6 `72/72` 导出及 [`examples/qi_jin_minimal_starter/`](examples/qi_jin_minimal_starter/)）。
 >
 > **历史里程碑 · v2.7.0-native（面向 `lianyi code` / 涟漪天工 · 当时 11/11 门禁）**：
 > - **【P0-1】QIOS v6 确定性声明式桌面 UI 与增量 Diff 外库**（[`libraries/qi_ext/ui_workbench/`](libraries/qi_ext/ui_workbench/)）：纯函数式桌面工作台节点树、虚拟滚动窗口、零 JSON `"QIO6"` 64B `UiPatchOp64` 增量补丁帧与 `policy table guard_ui_mutation`（代际单调 + 跨会话/未保存草稿 `DraftOwner` 强隔离，14/14 黄金回放全过，AVX-512F `DLUT1` 单核 **`512M RPS` / `1.95 ns/op`**）；

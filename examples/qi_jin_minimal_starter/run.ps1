@@ -45,7 +45,7 @@ try {
         throw "pcc-bench witness check failed!"
     }
 
-    Write-Host "[5/5] Compile & run Jin 0.58.0 strict-unsafe host..."
+    Write-Host "[5/5] Compile & run Jin 0.59.0 strict-unsafe host..."
     Copy-Item (Join-Path $StarterDir "host.lyi") $HostLyi -Force
     Push-Location $JinRoot
     try {

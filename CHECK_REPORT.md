@@ -1,6 +1,6 @@
 # 奇语言 Qi v3.3 现役实测与验收报告
 
-> 更新日期：2026-12-21 · 引擎版本：`3.2.3-native` · 平台：Windows x64 + WSL2 Ubuntu 6.6 x86_64 · 工具链：Jin `0.58.0-self-dev / v54.0`（`861446d`，100% `--strict-unsafe`，零 `--allow-legacy-unsafe`）
+> 更新日期：2026-12-21 · 引擎版本：`3.2.3-native` · 平台：Windows x64 + WSL2 Ubuntu 6.6 x86_64 · 工具链：Jin `0.59.0-self-dev / v55.11`（`d967858`，4 GiB 编译器 Arena + 模块级 `region` 自动回绕，100% `--strict-unsafe`，零 `--allow-legacy-unsafe`）
 >
 > 历史 `3.2.1-native`（2026-12-17）逐轮计时与原始证据保留于 [verification/releases/qi_v321_native/](verification/releases/qi_v321_native/) 与 Git 历史（`git show 022019d:CHECK_REPORT.md`）。
 
@@ -10,7 +10,7 @@
 |---|---|
 | 自举编译器 `qic_v2.lybc` | `1,290,954 B`（`261` 函数 / `70,375` 指令，`C2=1,861 ms`、`C3=1,838 ms`，`C2 == C3` SHA-256 `C9BD72F052C1E057226067B69631038B951A35FE7F65A3F713F2FC2F1A57D56E`） |
 | 预编译标准库 `qi_std.qlib` | `954,465 B`（`14` 个具体 EN 模块，绑定 `qic_v2.lybc` SHA-256 + 双重 CRC-32C，失配 Fail-Closed 回退源码） |
-| 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.58.0-self-dev`、`lyi.exe` SHA-256 `F9A781BA...`、`stdlib.jlib` `91440298...`） |
+| 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`lyi.exe` SHA-256 `DD26B2F7...`、`stdlib.jlib` `59212672...`） |
 | Windows 原生二进制纯净度 | `8/8` PE IAT 严格为 `["kernel32.dll", "shell32.dll"]`，0% Rust / 0% Python / 0% CRT |
 | WSL2 Linux x64 实测 | `Linux 6.6.87.2-microsoft-standard-WSL2`：`libqi_runtime_jin.so`（`2,122,440 B`，`EXPORTS=72`，`ldd` 仅 `libc.so.6`，`live0=0 live1=0`）+ `qi-native-linux`（`9,814,728 B`）跨 OS `.qicart v3` 验签通过 |
 | 官方库测试 | `libraries/qi_std/`：`32/32`；`libraries/qi_ext/`：`18/18` 包（含 `phys_guard`、`prosody_intent`、`rel_query_guard`、`code_lint/gen_stop_guard` 等） |

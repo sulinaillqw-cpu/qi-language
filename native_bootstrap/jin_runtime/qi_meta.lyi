@@ -14,7 +14,7 @@ export func version() -> Bytes
 end
 
 export func jin_locked_version() -> Bytes
-    return "0.58.0-self-dev"
+    return "0.59.0-self-dev"
 end
 
 # Canonical `raw_global` slot allocations (aligned with Jin RAW_GLOBAL_REGISTRY.md)
@@ -43,15 +43,15 @@ export func slot_os_lib_handle() -> Int
 end
 
 export func version_banner() -> Bytes
-    return "qi 3.2.3-native (0% Rust, 0% Python, 0% CRT, Jin 0.58.0 strict-unsafe, .qicart v3 + 4B AVX2 Teddy AcDfa + DLUT1 + QLIB1 + HZ54/HZ55 + QIOS v7 + Phase 3c ZH DSL, latest artifact v17)"
+    return "qi 3.2.3-native (0% Rust, 0% Python, 0% CRT, Jin 0.59.0 strict-unsafe, .qicart v3 + 4B AVX2 Teddy AcDfa + DLUT1 + QLIB1 + HZ54/HZ55 + QIOS v7 + Phase 3c/3d ZH DSL, latest artifact v17)"
 end
 
 export func spec_summary() -> Bytes
-    return "Qi v3.2.3-native (0% Rust, 0% Python, 0% CRT, Jin 0.58.0 strict-unsafe): .qicart v3 zero-copy, 4B AVX2 Teddy AcDfa, QLIB1, zh_tn, speech_guard, prosody_intent, rel_query_guard, phys_guard, gen_stop_guard cursor, CN jin-bridge, async/await, W^X JIT + AVX-512F DLUT1, HZ55 Physics, QIOS v7, net_policy, Phase 3c natural-Chinese lists/maps/rules."
+    return "Qi v3.2.3-native (0% Rust, 0% Python, 0% CRT, Jin 0.59.0 strict-unsafe): .qicart v3 zero-copy, 4B AVX2 Teddy AcDfa, QLIB1, zh_tn, speech_guard, prosody_intent, rel_query_guard, phys_guard, gen_stop_guard cursor, CN jin-bridge, async/await, W^X JIT + AVX-512F DLUT1, HZ55 Physics, QIOS v7, net_policy, Phase 3c/3d natural-Chinese lists/maps/rules & static proofs."
 end
 
 export func spec_card_json() -> Bytes
-    var s1: Bytes = "{\"ok\":true,\"language\":\"Qi\",\"version\":\"3.2.3-native\",\"jin_toolchain\":\"0.58.0-self-dev\",\"zero_rust\":true,\"zero_python\":true,\"zero_crt\":true,\"strict_unsafe\":true,\"artifact_version\":17,\"cartridge_formats\":[\"v2-json\",\"v3-binary-zerocopy\"],\"bilingual\":[\"en\",\"zh\"],"
+    var s1: Bytes = "{\"ok\":true,\"language\":\"Qi\",\"version\":\"3.2.3-native\",\"jin_toolchain\":\"0.59.0-self-dev\",\"zero_rust\":true,\"zero_python\":true,\"zero_crt\":true,\"strict_unsafe\":true,\"artifact_version\":17,\"cartridge_formats\":[\"v2-json\",\"v3-binary-zerocopy\"],\"bilingual\":[\"en\",\"zh\"],"
     var s2: Bytes = "\"core_pillars\":[\"policy_table\",\"layout_c_pod\",\"bytes_view_auto_ac\",\"wx_jit_x64\",\"avx512f_dlut1\",\"qlib1\",\"hz54_hanzi5\",\"hzdoc_world\",\"qicart_v3_binary_zerocopy\",\"node_vault_markov2\",\"zh_tn\",\"speech_guard\",\"prosody_intent\",\"rel_query_guard\",\"phys_guard\",\"gen_stop_guard_cursor\"],"
     var s3: Bytes = "\"commands\":[\"audit\",\"bench\",\"bindgen\",\"build\",\"build-qlib\",\"cartridge\",\"check\",\"cpu-info\",\"crypto-bench\",\"daemon\",\"eval\",\"explain\",\"export-jqf1\",\"fix\",\"fmt\",\"fuzz\",\"hanzi5\",\"help\",\"hzdoc\",\"intent\",\"intent-ast\",\"intent-bench\",\"jqc1\",\"lsp\",\"mcp\",\"new\",\"pcc-bench\",\"physics\",\"plan\",\"policy-report\",\"repl\",\"replay\",\"run\",\"run-artifact\",\"sha256\",\"spec\",\"spec-to-replay\",\"test\",\"version\"],"
     var s4: Bytes = "\"extensions\":[\"agent_core\",\"audio_guard\",\"boot_policy\",\"code_lint\",\"compute_policy\",\"corpus_contract\",\"corpus_schema\",\"crypto_safety\",\"curriculum\",\"guardrails\",\"hanzi5\",\"net_policy\",\"phys_guard\",\"prosody_intent\",\"rel_query_guard\",\"speech_guard\",\"ui_workbench\",\"zh_tn\"],"

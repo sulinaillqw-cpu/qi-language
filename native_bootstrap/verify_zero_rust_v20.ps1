@@ -1131,7 +1131,7 @@ try {
     $spRaw = (& $QiNative spec --ai --json 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { throw "Gate 25 spec --ai --json failed rc=$LASTEXITCODE out=$spRaw" }
     $sp = $spRaw | ConvertFrom-Json
-    if ($sp.jin_toolchain -ne "0.58.0-self-dev" -or $sp.extensions.Count -ne 18 -or
+    if ($sp.jin_toolchain -ne "0.59.0-self-dev" -or $sp.extensions.Count -ne 18 -or
         ($sp.extensions -notcontains "phys_guard") -or ($sp.extensions -notcontains "prosody_intent") -or
         ($sp.extensions -notcontains "rel_query_guard") -or ($sp.commands -notcontains "policy-report") -or
         ($sp.commands -notcontains "jqc1") -or ($sp.commands -notcontains "export-jqf1") -or

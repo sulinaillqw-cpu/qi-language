@@ -3,7 +3,7 @@ import qi_std.set as st
 // =============================================================================
 // examples/qi_jin_minimal_starter/policy.qi
 // Minimal turnkey showcase of Qi (open-source frontend/logic/policy ecosystem)
-// bridging cleanly to a Jin 0.58.0 strict-unsafe native host via:
+// bridging cleanly to a Jin 0.59.0 strict-unsafe native host via:
 //   - @layout(c) fixed POD structs + branchless DLUT1 policy table
 //   - bindgen --lang jin-bridge (QBP1 CRC-32 + Ed25519 .qicart v3 verify)
 //   - General-purpose Qi features: Result::Ok/Err + ?, String.upper(),
