@@ -1,0 +1,98 @@
+import qi_std.set as st
+
+// =============================================================================
+// examples/qi_jin_minimal_starter/policy.qi
+// Minimal turnkey showcase of Qi (open-source frontend/logic/policy ecosystem)
+// bridging cleanly to a Jin 0.58.0 strict-unsafe native host via:
+//   - @layout(c) fixed POD structs + branchless DLUT1 policy table
+//   - bindgen --lang jin-bridge (QBP1 CRC-32 + Ed25519 .qicart v3 verify)
+//   - General-purpose Qi features: Result::Ok/Err + ?, String.upper(),
+//     qi_std.set.Set<T>, and polymorphic interface dynamic dispatch.
+// =============================================================================
+
+@layout(c, size = 32)
+pub struct RequestFrame32 {
+    role_id: Int     // 1=guest, 2=user, 3=admin
+    amount: Int      // cents/points requested
+    risk_score: Int  // 0..1000 (>=800 blocks)
+    flags: Int       // bit0=requires_masking
+}
+
+@layout(c, size = 16)
+pub struct Decision16 {
+    action: Int      // 0=BLOCK, 1=ALLOW, 2=ALLOW_MASKED
+    reason_code: Int // 100=OK, 101=HIGH_RISK, 102=LIMIT, 103=MASKED
+}
+
+pub policy table decide_request(f: RequestFrame32) -> Decision16 {
+    when f.risk_score >= 800 => Decision16(action: 0, reason_code: 101)
+    when f.role_id <= 1, f.amount > 100 => Decision16(action: 0, reason_code: 102)
+    when (f.flags & 1) != 0 => Decision16(action: 2, reason_code: 103)
+    default => Decision16(action: 1, reason_code: 100)
+}
+
+pub fun eval_request(f: RequestFrame32) -> Decision16 {
+    return decide_request(f)
+}
+
+interface Scorer {
+    fun score(self, base: Int) -> Int
+}
+
+struct FlatBias { bias: Int }
+struct ScaledBias { mul: Int }
+
+impl Scorer for FlatBias {
+    fun score(self, base: Int) -> Int { return base + self.bias }
+}
+
+impl Scorer for ScaledBias {
+    fun score(self, base: Int) -> Int { return base * self.mul }
+}
+
+fun validate_tag(tag: String) -> Result<String, String> {
+    if string_length(tag) == 0 {
+        return Result::Err("empty_tag")
+    }
+    return Result::Ok(tag.upper())
+}
+
+fun normalize_and_dedup(raw_tags: List<String>) -> Result<Int, String> {
+    let seen = st.new<String>()
+    for t in raw_tags {
+        let up = validate_tag(t)?
+        seen = st.insert<String>(seen, up)
+    }
+    return Result::Ok(st.length<String>(seen))
+}
+
+fun main() {
+    // 1. Policy table direct calls
+    let d_ok = eval_request(RequestFrame32(role_id: 2, amount: 50, risk_score: 100, flags: 0))
+    assert(d_ok.action == 1 && d_ok.reason_code == 100)
+    let d_blk = eval_request(RequestFrame32(role_id: 2, amount: 50, risk_score: 900, flags: 0))
+    assert(d_blk.action == 0 && d_blk.reason_code == 101)
+    let d_lim = eval_request(RequestFrame32(role_id: 1, amount: 250, risk_score: 50, flags: 0))
+    assert(d_lim.action == 0 && d_lim.reason_code == 102)
+    let d_msk = eval_request(RequestFrame32(role_id: 2, amount: 50, risk_score: 50, flags: 1))
+    assert(d_msk.action == 2 && d_msk.reason_code == 103)
+
+    // 2. Result::Ok/Err + ? + String.upper() + qi_std.set.Set<String>
+    match normalize_and_dedup(["qi", "QI", "jin"]) {
+        Result::Ok(cnt) => assert(cnt == 2)
+        Result::Err(_) => assert(false)
+    }
+    match normalize_and_dedup(["ok", ""]) {
+        Result::Ok(_) => assert(false)
+        Result::Err(err) => assert(err == "empty_tag")
+    }
+
+    // 3. Polymorphic interface dynamic dispatch
+    let scorers: List<Scorer> = [FlatBias(bias: 5), ScaledBias(mul: 3)]
+    let sum = 0
+    for s in scorers {
+        sum = sum + s.score(10)
+    }
+    assert(sum == 45)
+    println("QI_STARTER_SELF_TEST_OK")
+}

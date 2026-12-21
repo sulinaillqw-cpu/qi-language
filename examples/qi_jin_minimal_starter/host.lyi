@@ -1,0 +1,110 @@
+module qi_jin_minimal_host version 1
+
+import br from "./policy_bridge.lyi"
+import fm from "std/file_mmap.lyi"
+
+func read_trimmed_line(path: Bytes) -> Bytes
+    var d: Buffer = fm.mmap_open_ro(path)
+    if not fm.mmap_ok(d) then
+        return ""
+    end
+    var n: Int = fm.mmap_size(d)
+    var rb: Buffer = buffer_new(n + 1)
+    var _r: Int = fm.mmap_read_into(d, 0, rb, 0, n)
+    var _c: Int = fm.mmap_close(d)
+    var raw: Bytes = buffer_bytes(rb, 0, n)
+    while n > 0 do
+        var b: Int = to_int(byte_at(raw, n - 1))
+        if b == 10 or b == 13 or b == 32 or b == 9 then
+            n = n - 1
+        else
+            break
+        end
+    end
+    return buffer_bytes(rb, 0, n)
+end
+
+func main() -> Int
+    var pub_hex: Bytes = read_trimmed_line("./policy.pub")
+    var prog: Buffer = br.load_qicart_verified("./policy.qicart", pub_hex, 1)
+    if not br.bridge_prog_ok(prog) then
+        var _e1: Int = write_stdout("ERR: qicart verify failed\n")
+        return 1
+    end
+    var slots: Buffer = br.bridge_init_slots(prog)
+    if not br.bridge_all_resolved(slots) then
+        var _e2: Int = write_stdout("ERR: unresolved bridge slots\n")
+        return 2
+    end
+    var fid: Int = br.find_decide_request(prog)
+    var jh: Buffer = br.jit_decide_request(prog)
+    var ws: Buffer = br.bridge_ws_new()
+    var wb: Buffer = br.bridge_wb_new()
+    var cb: Buffer = br.bridge_cb_new()
+    var req: Buffer = buffer_new(br.requestframe32_bytes())
+    var out: Buffer = buffer_new(br.decision16_bytes())
+    var pkt: Buffer = buffer_new(br.qbp1_frame_bytes_requestframe32())
+    var req2: Buffer = buffer_new(br.requestframe32_bytes())
+
+    # Case 1: high risk (900) -> BLOCK (0, 101) via QBP1 CRC-32 framed round-trip
+    br.requestframe32_set_role_id(req, 0, 2)
+    br.requestframe32_set_amount(req, 0, 50)
+    br.requestframe32_set_risk_score(req, 0, 900)
+    br.requestframe32_set_flags(req, 0, 0)
+    var pl1: Int = br.qbp1_pack_requestframe32(req, 0, pkt, 0)
+    var ul1: Int = br.qbp1_unpack_requestframe32(pkt, 0, pl1, req2, 0)
+    if pl1 != br.qbp1_frame_bytes_requestframe32() or ul1 != 0 then
+        var _e3: Int = write_stdout("ERR: QBP1 round-trip failed\n")
+        return 3
+    end
+    if br.call_decide_request_pod(prog, jh, ws, wb, cb, fid, req2, out, 100000) != 0 then
+        return 4
+    end
+    if br.decision16_get_action(out, 0) != 0 or br.decision16_get_reason_code(out, 0) != 101 then
+        var _e4: Int = write_stdout("ERR: unexpected decision case 1\n")
+        return 5
+    end
+
+    # Case 2: guest over limit (1, 250) -> BLOCK (0, 102)
+    br.requestframe32_set_role_id(req, 0, 1)
+    br.requestframe32_set_amount(req, 0, 250)
+    br.requestframe32_set_risk_score(req, 0, 50)
+    br.requestframe32_set_flags(req, 0, 0)
+    if br.call_decide_request_pod(prog, jh, ws, wb, cb, fid, req, out, 100000) != 0 then
+        return 6
+    end
+    if br.decision16_get_action(out, 0) != 0 or br.decision16_get_reason_code(out, 0) != 102 then
+        var _e5: Int = write_stdout("ERR: unexpected decision case 2\n")
+        return 7
+    end
+
+    # Case 3: masked allow -> ALLOW_MASKED (2, 103)
+    br.requestframe32_set_role_id(req, 0, 2)
+    br.requestframe32_set_amount(req, 0, 50)
+    br.requestframe32_set_risk_score(req, 0, 50)
+    br.requestframe32_set_flags(req, 0, 1)
+    if br.call_decide_request_pod(prog, jh, ws, wb, cb, fid, req, out, 100000) != 0 then
+        return 8
+    end
+    if br.decision16_get_action(out, 0) != 2 or br.decision16_get_reason_code(out, 0) != 103 then
+        var _e6: Int = write_stdout("ERR: unexpected decision case 3\n")
+        return 9
+    end
+
+    # Case 4: clean allow -> ALLOW (1, 100)
+    br.requestframe32_set_role_id(req, 0, 2)
+    br.requestframe32_set_amount(req, 0, 50)
+    br.requestframe32_set_risk_score(req, 0, 50)
+    br.requestframe32_set_flags(req, 0, 0)
+    if br.call_decide_request_pod(prog, jh, ws, wb, cb, fid, req, out, 100000) != 0 then
+        return 10
+    end
+    if br.decision16_get_action(out, 0) != 1 or br.decision16_get_reason_code(out, 0) != 100 then
+        var _e7: Int = write_stdout("ERR: unexpected decision case 4\n")
+        return 11
+    end
+
+    br.bridge_jit_free(jh)
+    var _ok: Int = write_stdout("QI_JIN_STARTER_OK cases=4/4 qbp1=PASS qicart_v3=VERIFIED strict_unsafe=PASS\n")
+    return 0
+end

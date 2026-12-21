@@ -145,6 +145,11 @@ try {
     & $QiNative run --no-cache $ZhHz
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Write-Host "  ZH_STDLIB_HZDOC_RUN_OK rc=0"
+    $ZhSetAli = Join-Path $TmpDir "zh_set_alias.qi"
+    [System.IO.File]::WriteAllText($ZhSetAli, "import qi_std.zh.zh_set as zs`nfun main() { let s = zs.新建整数集(); s = zs.整数集添加(s, 7); assert(zs.整数集包含(s, 7)) }`n", [System.Text.UTF8Encoding]::new($false))
+    & $QiNative run --no-cache $ZhSetAli
+    if ($LASTEXITCODE -ne 0) { throw "import qi_std.zh.zh_set alias regression failed!" }
+    Write-Host "  ZH_STDLIB_EN_PATH_ALIAS_OK"
     $ZhTypo = Join-Path $TmpDir "zh_typo_check.qi"
     [System.IO.File]::WriteAllText($ZhTypo, "公开 函数 主函数() -> 整数 {`n    变量 粒子数量 = 100`n    返回 立子数量`n}`n", [System.Text.UTF8Encoding]::new($false))
     $typoOut = (& $QiNative check --diag=zh $ZhTypo 2>&1 | Out-String)

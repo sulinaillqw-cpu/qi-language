@@ -550,6 +550,14 @@ func resolve_module_file(mod_path: Bytes, entry_dir: Bytes, repo_root: Bytes) ->
             return pz5
         end
     end
+    # 0b. `qi_std.zh.<name>` -> `<root>/libraries/qi_std/zh/<name>.qi`
+    if starts_with(mod_path, "qi_std.zh.") then
+        var zsub4: Bytes = slice_bytes(mod_path, 10, byte_count(mod_path))
+        var pz4: Bytes = concat3(repo_root, "/libraries/qi_std/zh/", concat2(zsub4, ".qi"))
+        if fs.fs_exists(pz4) then
+            return pz4
+        end
+    end
     # 1. `qi_std.<name>` -> `<root>/libraries/qi_std/src/<name>.qi`
     if starts_with(mod_path, "qi_std.") then
         var sub: Bytes = slice_bytes(mod_path, 7, byte_count(mod_path))
