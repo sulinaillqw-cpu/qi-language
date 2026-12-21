@@ -5,8 +5,9 @@
 //
 // 针对贪心代码续写常见翻车模式（如 517M 续写越过首个顶层 end/}` 后重复声明同名函数）：
 //   1) 追踪块嵌套深度与首个顶层函数闭合（STOP_EOS_CLEAN）
-//   2) 实时拦截重复顶层声明（STOP_EOS_DUP_GUARD）与异常占位/多空行失控
-//   3) 静态穷尽策略表 `裁决生成止损` 可直接升维 AVX-512F DLUT1 + .jinpcc！
+//   2) 实时拦截重复顶层声明（含 `region func` 与前置修饰/乱码词）与异常占位/多空行失控
+//   3) 提供有状态 O(1)/行 流式游标（创建止损游标 / 推进止损一行）与首个闭合即停入口（检测首个闭合止损）
+//   4) 静态穷尽策略表 `裁决生成止损`（64B -> 32B ABI 不变）可直接升维 AVX-512F DLUT1 + .jinpcc！
 // =============================================================================
 
 @布局(c, 大小 = 64)
@@ -54,6 +55,32 @@
     默认 => 生成止损裁决32(动作: 1, 原因码: 9200, 放行继续位: 1, 风险等级: 0)
 }
 
+// 有状态逐行流式游标（避免每个换行从头 O(N^2) 重扫全文）
+公开 结构体 生成止损游标 {
+    深度: 整数
+    闭合数: 整数
+    重复数: 整数
+    连重行: 整数
+    上一行: 文本
+    总行数: 整数
+    最大行数: 整数
+    已遇结束: 整数
+    标志: 整数
+    已见声明: List<String>
+    在函数内: 布尔
+    使用大括号: 布尔
+    待开大括号: 布尔
+    引号状态: 整数
+    在块注释内: 布尔
+    已止损: 布尔
+    最后裁决: 生成止损裁决32
+}
+
+公开 结构体 生成止损步进 {
+    游标: 生成止损游标
+    裁决: 生成止损裁决32
+}
+
 priv fun gs_is_ws(ch: Int) -> Bool {
     return ch == 32 || ch == 9 || ch == 13
 }
@@ -78,24 +105,75 @@ priv fun gs_trim_left(s: String) -> String {
     return string_slice_chars(s, i, n)
 }
 
+priv fun gs_trim_line(s: String) -> String {
+    let n = string_length(s)
+    let l = 0
+    while l < n && gs_is_ws(string_char_at(s, l)) {
+        l = l + 1
+    }
+    let r = n
+    while r > l && (string_char_at(s, r - 1) == 13 || string_char_at(s, r - 1) == 10) {
+        r = r - 1
+    }
+    return string_slice_chars(s, l, r)
+}
+
+priv fun gs_skip_ws_at(s: String, start: Int) -> Int {
+    let n = string_length(s)
+    let i = start
+    while i < n && gs_is_ws(string_char_at(s, i)) {
+        i = i + 1
+    }
+    return i
+}
+
+priv fun gs_read_ident_end(s: String, start: Int) -> Int {
+    let n = string_length(s)
+    let i = start
+    while i < n && gs_is_ident(string_char_at(s, i)) {
+        i = i + 1
+    }
+    return i
+}
+
+// 识别 Jin / Qi / Python 顶层函数声明名：
+// - 支持可叠加前缀：export / pub / priv / unsafe / region / async / 公开 / 异步
+// - 支持 `region func fib(...)` 与乱码/误生成返回修饰词（如 `region func f64_ fib(...)`）
 priv fun gs_extract_decl_name(line: String) -> String {
     let t = gs_trim_left(line)
-    let rest = ""
-    if gs_starts_at(t, "pub fun ") { rest = string_slice_chars(t, 8, string_length(t)) }
-    else if gs_starts_at(t, "export func ") { rest = string_slice_chars(t, 12, string_length(t)) }
-    else if gs_starts_at(t, "func ") { rest = string_slice_chars(t, 5, string_length(t)) }
-    else if gs_starts_at(t, "fun ") { rest = string_slice_chars(t, 4, string_length(t)) }
-    else if gs_starts_at(t, "def ") { rest = string_slice_chars(t, 4, string_length(t)) }
-    else if gs_starts_at(t, "公开 函数 ") { rest = string_slice_chars(t, 6, string_length(t)) }
-    else if gs_starts_at(t, "函数 ") { rest = string_slice_chars(t, 3, string_length(t)) }
-    else { return "" }
-    let n = string_length(rest)
-    let e = 0
-    while e < n && gs_is_ident(string_char_at(rest, e)) {
-        e = e + 1
+    let stripping = true
+    while stripping {
+        stripping = false
+        if gs_starts_at(t, "export ") { t = gs_trim_left(string_slice_chars(t, 7, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "pub ") { t = gs_trim_left(string_slice_chars(t, 4, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "priv ") { t = gs_trim_left(string_slice_chars(t, 5, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "unsafe ") { t = gs_trim_left(string_slice_chars(t, 7, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "region ") { t = gs_trim_left(string_slice_chars(t, 7, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "async ") { t = gs_trim_left(string_slice_chars(t, 6, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "公开 ") { t = gs_trim_left(string_slice_chars(t, 3, string_length(t))); stripping = true }
+        else if gs_starts_at(t, "异步 ") { t = gs_trim_left(string_slice_chars(t, 3, string_length(t))); stripping = true }
     }
-    if e <= 0 { return "" }
-    return string_slice_chars(rest, 0, e)
+    let rest = ""
+    if gs_starts_at(t, "func ") { rest = gs_trim_left(string_slice_chars(t, 5, string_length(t))) }
+    else if gs_starts_at(t, "fun ") { rest = gs_trim_left(string_slice_chars(t, 4, string_length(t))) }
+    else if gs_starts_at(t, "def ") { rest = gs_trim_left(string_slice_chars(t, 4, string_length(t))) }
+    else if gs_starts_at(t, "函数 ") { rest = gs_trim_left(string_slice_chars(t, 3, string_length(t))) }
+    else { return "" }
+    let rn = string_length(rest)
+    let e1 = gs_read_ident_end(rest, 0)
+    if e1 <= 0 { return "" }
+    let p1 = gs_skip_ws_at(rest, e1)
+    if p1 < rn {
+        let ch1 = string_char_at(rest, p1)
+        if ch1 != 40 && ch1 != 60 && gs_is_ident(ch1) {
+            let e2 = gs_read_ident_end(rest, p1)
+            let p2 = gs_skip_ws_at(rest, e2)
+            if p2 < rn && (string_char_at(rest, p2) == 40 || string_char_at(rest, p2) == 60) {
+                return string_slice_chars(rest, p1, e2)
+            }
+        }
+    }
+    return string_slice_chars(rest, 0, e1)
 }
 
 priv fun gs_line_has_code_lbrace(s: String, quote_in: Int, blk_in: Bool) -> Bool {
@@ -126,32 +204,274 @@ priv fun gs_line_has_code_lbrace(s: String, quote_in: Int, blk_in: Bool) -> Bool
     return false
 }
 
-// 实时流式扫描已生成代码片段，返回止损裁决（兼容 Jin `func..end` 与 Qi `fun..{..}`）
-// - 跳过字符串字面量（含转义）、行注释（//, #）与块注释（/* .. */）
-// - 支持单行 `if ... then ... end`、单行 `func/fun ...` 及 Allman 换行 `{` 风格
-// - 若扫描至末尾仍存在未闭合字符串，置位风险标志 bit4(16)
-公开 函数 检测流式续写止损(已生成代码: 文本, 最大行数: 整数) -> 生成止损裁决32 {
-    变量 标志: 整数 = 0
-    变量 已遇结束: 整数 = 0
-    如果 string_contains(已生成代码, "<|endoftext|>") 或 string_contains(已生成代码, "<|im_end|>") {
+priv fun gs_eval_cursor(cur: 生成止损游标) -> 生成止损裁决32 {
+    let frame_flags = if cur.引号状态 != 0 { cur.标志 | 16 } else { cur.标志 }
+    return 裁决生成止损(生成止损步帧64(
+        块嵌套深度: cur.深度,
+        顶层闭合次数: cur.闭合数,
+        重复声明次数: cur.重复数,
+        连续重复行: cur.连重行,
+        已生成行数: cur.总行数,
+        最大行上限: cur.最大行数,
+        已遇结束符: cur.已遇结束,
+        风险标志: frame_flags
+    ))
+}
+
+// 创建有状态流式止损游标
+公开 函数 创建止损游标(最大行数: 整数) -> 生成止损游标 {
+    返回 生成止损游标(
+        深度: 0,
+        闭合数: 0,
+        重复数: 0,
+        连重行: 1,
+        上一行: "",
+        总行数: 0,
+        最大行数: 最大行数,
+        已遇结束: 0,
+        标志: 0,
+        已见声明: List<String>(),
+        在函数内: false,
+        使用大括号: false,
+        待开大括号: false,
+        引号状态: 0,
+        在块注释内: false,
+        已止损: false,
+        最后裁决: 生成止损裁决32(动作: 1, 原因码: 9200, 放行继续位: 1, 风险等级: 0)
+    )
+}
+
+// 仅扫描单行并推进游标（内部共享核心，供流式游标与整段扫描复用）
+priv fun gs_advance_raw(状态: 生成止损游标, 单行: 文本) -> 生成止损游标 {
+    let 标志 = 状态.标志
+    let 已遇结束 = 状态.已遇结束
+    if string_contains(单行, "<|endoftext|>") || string_contains(单行, "<|im_end|>") {
         已遇结束 = 1
     }
-    如果 string_contains(已生成代码, "TODO_PLACEHOLDER") 或 string_contains(已生成代码, "FIXME_STUB") {
+    if string_contains(单行, "TODO_PLACEHOLDER") || string_contains(单行, "FIXME_STUB") {
         标志 = 标志 | 4
     }
-    变量 深度: 整数 = 0
-    变量 闭合数: 整数 = 0
-    变量 重复数: 整数 = 0
-    变量 连重行: 整数 = 1
-    变量 上一行: 文本 = ""
-    变量 总行数: 整数 = 0
-    变量 已见声明: List<String> = List<String>()
-    变量 在函数内: 布尔 = false
-    变量 使用大括号: 布尔 = false
-    变量 待开大括号: 布尔 = false
-    变量 引号状态: 整数 = 0
-    变量 在块注释内: 布尔 = false
+    let 深度 = 状态.深度
+    let 闭合数 = 状态.闭合数
+    let 重复数 = 状态.重复数
+    let 连重行 = 状态.连重行
+    let 上一行 = 状态.上一行
+    let 总行数 = 状态.总行数 + 1
+    let 已见声明 = 状态.已见声明
+    let 在函数内 = 状态.在函数内
+    let 使用大括号 = 状态.使用大括号
+    let 待开大括号 = 状态.待开大括号
+    let 引号状态 = 状态.引号状态
+    let 在块注释内 = 状态.在块注释内
 
+    let t = gs_trim_line(单行)
+    let tl = string_length(t)
+    if tl > 0 {
+        if 引号状态 == 0 && !在块注释内 {
+            if t == 上一行 {
+                连重行 = 连重行 + 1
+            } else {
+                上一行 = t
+                连重行 = 1
+            }
+            let dname = gs_extract_decl_name(t)
+            if string_length(dname) > 0 {
+                let di = 0
+                let dup = false
+                while di < list_length(已见声明) {
+                    if 已见声明[di] == dname { dup = true }
+                    di = di + 1
+                }
+                if dup {
+                    重复数 = 重复数 + 1
+                    标志 = 标志 | 1
+                } else {
+                    已见声明 = list_append(已见声明, dname)
+                }
+                let has_lb = gs_line_has_code_lbrace(t, 0, false)
+                if !使用大括号 && has_lb {
+                    使用大括号 = true
+                }
+                在函数内 = true
+                if 使用大括号 {
+                    待开大括号 = false
+                } else {
+                    深度 = 深度 + 1
+                    待开大括号 = true
+                }
+            } else if !使用大括号 && 待开大括号 {
+                let ch0 = string_char_at(t, 0)
+                let nx0 = if tl > 1 { string_char_at(t, 1) } else { 0 }
+                if ch0 == 123 {
+                    使用大括号 = true
+                    待开大括号 = false
+                    深度 = 0
+                } else if !(ch0 == 47 && (nx0 == 47 || nx0 == 42)) && ch0 != 35 {
+                    待开大括号 = false
+                }
+            }
+        }
+
+        // 单行词法扫描：跳过注释与字符串；维护引号/块注释状态并更新 `{`/`}` 或 `end` 块深度
+        let k = 0
+        let esc = false
+        let prev_word = ""
+        while k < tl {
+            let ch = string_char_at(t, k)
+            let nx = if k + 1 < tl { string_char_at(t, k + 1) } else { 0 }
+            if 在块注释内 {
+                if ch == 42 && nx == 47 {
+                    在块注释内 = false
+                    k = k + 2
+                } else {
+                    k = k + 1
+                }
+            } else if 引号状态 != 0 {
+                if esc {
+                    esc = false
+                    k = k + 1
+                } else if ch == 92 {
+                    esc = true
+                    k = k + 1
+                } else if ch == 引号状态 {
+                    引号状态 = 0
+                    k = k + 1
+                } else {
+                    k = k + 1
+                }
+            } else if ch == 47 && nx == 47 {
+                k = tl
+            } else if ch == 35 {
+                k = tl
+            } else if ch == 47 && nx == 42 {
+                在块注释内 = true
+                k = k + 2
+            } else if ch == 34 || ch == 39 {
+                引号状态 = ch
+                k = k + 1
+            } else if 使用大括号 {
+                if ch == 123 {
+                    深度 = 深度 + 1
+                } else if ch == 125 && 深度 > 0 {
+                    深度 = 深度 - 1
+                    if 深度 == 0 && 在函数内 {
+                        闭合数 = 闭合数 + 1
+                        在函数内 = false
+                        if 闭合数 >= 2 { 标志 = 标志 | 2 }
+                    }
+                }
+                k = k + 1
+            } else if gs_is_ident(ch) {
+                let ws = k
+                while k < tl && gs_is_ident(string_char_at(t, k)) {
+                    k = k + 1
+                }
+                let word = string_slice_chars(t, ws, k)
+                if 在函数内 {
+                    if word == "if" || word == "while" || word == "for" || word == "match" ||
+                        word == "如果" || word == "循环" || (prev_word == "unsafe" && word == "do") {
+                        深度 = 深度 + 1
+                    } else if word == "end" || word == "结束" {
+                        if 深度 > 0 {
+                            深度 = 深度 - 1
+                            if 深度 == 0 {
+                                闭合数 = 闭合数 + 1
+                                在函数内 = false
+                                if 闭合数 >= 2 { 标志 = 标志 | 2 }
+                            }
+                        }
+                    }
+                }
+                prev_word = word
+            } else {
+                k = k + 1
+            }
+        }
+    }
+
+    return 生成止损游标(
+        深度: 深度,
+        闭合数: 闭合数,
+        重复数: 重复数,
+        连重行: 连重行,
+        上一行: 上一行,
+        总行数: 总行数,
+        最大行数: 状态.最大行数,
+        已遇结束: 已遇结束,
+        标志: 标志,
+        已见声明: 已见声明,
+        在函数内: 在函数内,
+        使用大括号: 使用大括号,
+        待开大括号: 待开大括号,
+        引号状态: 引号状态,
+        在块注释内: 在块注释内,
+        已止损: 状态.已止损,
+        最后裁决: 状态.最后裁决
+    )
+}
+
+// 逐行流式推进游标：一旦触发任一停止裁决（动作 != 1）即锁定 `已止损 = true`，后续行不再抬高深度或覆盖裁决
+公开 函数 推进止损一行(状态: 生成止损游标, 单行: 文本) -> 生成止损步进 {
+    如果 状态.已止损 {
+        返回 生成止损步进(游标: 状态, 裁决: 状态.最后裁决)
+    }
+    let next_cur = gs_advance_raw(状态, 单行)
+    let dec = gs_eval_cursor(next_cur)
+    if dec.动作 != 1 {
+        let stopped = 生成止损游标(
+            深度: next_cur.深度,
+            闭合数: next_cur.闭合数,
+            重复数: next_cur.重复数,
+            连重行: next_cur.连重行,
+            上一行: next_cur.上一行,
+            总行数: next_cur.总行数,
+            最大行数: next_cur.最大行数,
+            已遇结束: next_cur.已遇结束,
+            标志: next_cur.标志,
+            已见声明: next_cur.已见声明,
+            在函数内: next_cur.在函数内,
+            使用大括号: next_cur.使用大括号,
+            待开大括号: next_cur.待开大括号,
+            引号状态: next_cur.引号状态,
+            在块注释内: next_cur.在块注释内,
+            已止损: true,
+            最后裁决: dec
+        )
+        return 生成止损步进(游标: stopped, 裁决: dec)
+    }
+    返回 生成止损步进(游标: next_cur, 裁决: dec)
+}
+
+// 首个顶层闭合/触发止损即返回模式（推荐用于流式续写拦截：防止后续 `func main()` 等抬高深度）
+公开 函数 检测首个闭合止损(已生成代码: 文本, 最大行数: 整数) -> 生成止损裁决32 {
+    let cur = 创建止损游标(最大行数)
+    let n = string_length(已生成代码)
+    if n == 0 {
+        return gs_eval_cursor(cur)
+    }
+    let i = 0
+    while i < n {
+        let ls = i
+        while i < n && string_char_at(已生成代码, i) != 10 {
+            i = i + 1
+        }
+        let line = string_slice_chars(已生成代码, ls, i)
+        if i < n { i = i + 1 }
+        let step = 推进止损一行(cur, line)
+        cur = step.游标
+        if step.裁决.动作 != 1 {
+            return step.裁决
+        }
+    }
+    返回 gs_eval_cursor(cur)
+}
+
+// 整段事后扫描模式（保留向后兼容：扫描全部行直至末尾，适合离线审计重复声明与尾部未闭合字符串）
+// - 跳过字符串字面量（含转义）、行注释（//, #）与块注释（/* .. */）
+// - 支持单行 `if ... then ... end`、单行 `func/fun ...`、`region func` 及 Allman 换行 `{` 风格
+// - 若扫描至末尾仍存在未闭合字符串，置位风险标志 bit4(16)
+公开 函数 检测流式续写止损(已生成代码: 文本, 最大行数: 整数) -> 生成止损裁决32 {
+    let cur = 创建止损游标(最大行数)
     let n = string_length(已生成代码)
     let i = 0
     while i < n {
@@ -161,149 +481,9 @@ priv fun gs_line_has_code_lbrace(s: String, quote_in: Int, blk_in: Bool) -> Bool
         }
         let line = string_slice_chars(已生成代码, ls, i)
         if i < n { i = i + 1 }
-        总行数 = 总行数 + 1
-        let t = gs_trim_left(line)
-        let tl = string_length(t)
-        if tl > 0 {
-            if 引号状态 == 0 && !在块注释内 {
-                if t == 上一行 {
-                    连重行 = 连重行 + 1
-                } else {
-                    上一行 = t
-                    连重行 = 1
-                }
-            }
-            let scan_start = 0
-            if 引号状态 == 0 && !在块注释内 {
-                let dname = gs_extract_decl_name(t)
-                if string_length(dname) > 0 {
-                    let di = 0
-                    let dup = false
-                    while di < list_length(已见声明) {
-                        if 已见声明[di] == dname { dup = true }
-                        di = di + 1
-                    }
-                    if dup {
-                        重复数 = 重复数 + 1
-                        标志 = 标志 | 1
-                    } else {
-                        已见声明 = list_append(已见声明, dname)
-                    }
-                    let has_lb = gs_line_has_code_lbrace(t, 0, false)
-                    if !使用大括号 && has_lb {
-                        使用大括号 = true
-                    }
-                    在函数内 = true
-                    if 使用大括号 {
-                        待开大括号 = false
-                        // Brace count will increment on the `{` token scanned below
-                    } else {
-                        深度 = 深度 + 1
-                        待开大括号 = true
-                    }
-                } else if !使用大括号 && 待开大括号 {
-                    let ch0 = string_char_at(t, 0)
-                    let nx0 = if tl > 1 { string_char_at(t, 1) } else { 0 }
-                    if ch0 == 123 {
-                        使用大括号 = true
-                        待开大括号 = false
-                        深度 = 0
-                    } else if !(ch0 == 47 && (nx0 == 47 || nx0 == 42)) && ch0 != 35 {
-                        待开大括号 = false
-                    }
-                }
-            }
-
-            // 单行词法扫描：跳过注释与字符串；维护引号/块注释状态并更新 `{`/`}` 或 `end` 块深度
-            let k = scan_start
-            let esc = false
-            let prev_word = ""
-            while k < tl {
-                let ch = string_char_at(t, k)
-                let nx = if k + 1 < tl { string_char_at(t, k + 1) } else { 0 }
-                if 在块注释内 {
-                    if ch == 42 && nx == 47 {
-                        在块注释内 = false
-                        k = k + 2
-                    } else {
-                        k = k + 1
-                    }
-                } else if 引号状态 != 0 {
-                    if esc {
-                        esc = false
-                        k = k + 1
-                    } else if ch == 92 {
-                        esc = true
-                        k = k + 1
-                    } else if ch == 引号状态 {
-                        引号状态 = 0
-                        k = k + 1
-                    } else {
-                        k = k + 1
-                    }
-                } else if ch == 47 && nx == 47 {
-                    k = tl
-                } else if ch == 35 {
-                    k = tl
-                } else if ch == 47 && nx == 42 {
-                    在块注释内 = true
-                    k = k + 2
-                } else if ch == 34 || ch == 39 {
-                    引号状态 = ch
-                    k = k + 1
-                } else if 使用大括号 {
-                    if ch == 123 {
-                        深度 = 深度 + 1
-                    } else if ch == 125 && 深度 > 0 {
-                        深度 = 深度 - 1
-                        if 深度 == 0 && 在函数内 {
-                            闭合数 = 闭合数 + 1
-                            在函数内 = false
-                            if 闭合数 >= 2 { 标志 = 标志 | 2 }
-                        }
-                    }
-                    k = k + 1
-                } else if gs_is_ident(ch) {
-                    let ws = k
-                    while k < tl && gs_is_ident(string_char_at(t, k)) {
-                        k = k + 1
-                    }
-                    let word = string_slice_chars(t, ws, k)
-                    if 在函数内 {
-                        if word == "if" || word == "while" || word == "for" || word == "match" ||
-                            word == "如果" || word == "循环" || (prev_word == "unsafe" && word == "do") {
-                            深度 = 深度 + 1
-                        } else if word == "end" || word == "结束" {
-                            if 深度 > 0 {
-                                深度 = 深度 - 1
-                                if 深度 == 0 {
-                                    闭合数 = 闭合数 + 1
-                                    在函数内 = false
-                                    if 闭合数 >= 2 { 标志 = 标志 | 2 }
-                                }
-                            }
-                        }
-                    }
-                    prev_word = word
-                } else {
-                    k = k + 1
-                }
-            }
-        }
+        cur = gs_advance_raw(cur, line)
     }
-    if 引号状态 != 0 {
-        标志 = 标志 | 16
-    }
-    返回 裁决生成止损(生成止损步帧64(
-        块嵌套深度: 深度,
-        顶层闭合次数: 闭合数,
-        重复声明次数: 重复数,
-        连续重复行: 连重行,
-        已生成行数: 总行数,
-        最大行上限: 最大行数,
-        已遇结束符: 已遇结束,
-        风险标志: 标志
-    ))
+    返回 gs_eval_cursor(cur)
 }
 
 公开 函数 裁决生成止损回放(

@@ -49,7 +49,42 @@ fun main() {
     let s12 = gs.检测流式续写止损("pub fun id(x: Int) -> Int { return x }\npub fun id(x: Int) -> Int { return x + 1 }\n", 64)
     assert(s12.动作 == 3 && s12.原因码 == 9220 && s12.放行继续位 == 0)
 
-    // 13. Risk bit4 (unclosed string) after a closed top-level func prevents premature 9230 stop
+    // 13. Risk bit4 (unclosed string) after a closed top-level func prevents premature 9230 stop in full-buffer scan
     let s13 = gs.检测流式续写止损("func a() -> Int\n    return 1\nend\nlet s = \"unclosed", 64)
     assert(s13.动作 == 1 && s13.原因码 == 9200 && s13.放行继续位 == 1)
+
+    // 14. Regression (Lianyi v61): first `func foo() ... end` followed by unclosed `func main() -> Int\n    var x = 1`
+    //     Early-exit mode MUST return (2, 9230), NOT (1, 9200).
+    let trailing_main = "func foo() -> Int\n    return 1\nend\nfunc main() -> Int\n    var x = 1"
+    let s14 = gs.检测首个闭合止损(trailing_main, 64)
+    assert(s14.动作 == 2 && s14.原因码 == 9230 && s14.放行继续位 == 0)
+
+    // 15. Regression (Lianyi v61): stateful O(1)/line cursor locks at first top-level close and ignores trailing `func main()`
+    let cur = gs.创建止损游标(64)
+    let st1 = gs.推进止损一行(cur, "func foo() -> Int")
+    assert(!st1.游标.已止损 && st1.裁决.动作 == 1 && st1.裁决.原因码 == 9200)
+    let st2 = gs.推进止损一行(st1.游标, "    return 1")
+    assert(!st2.游标.已止损 && st2.裁决.动作 == 1 && st2.裁决.原因码 == 9200)
+    let st3 = gs.推进止损一行(st2.游标, "end")
+    assert(st3.游标.已止损 && st3.裁决.动作 == 2 && st3.裁决.原因码 == 9230 && st3.裁决.放行继续位 == 0)
+    let st4 = gs.推进止损一行(st3.游标, "func main() -> Int")
+    assert(st4.游标.已止损 && st4.裁决.动作 == 2 && st4.裁决.原因码 == 9230)
+    let st5 = gs.推进止损一行(st4.游标, "    var x = 1")
+    assert(st5.游标.已止损 && st5.裁决.动作 == 2 && st5.裁决.原因码 == 9230)
+
+    // 16. Regression (Lianyi v61): `region func fib(...)` duplicate detection in full-buffer scan -> (3, 9220)
+    let s16 = gs.检测流式续写止损("func fib(n: Int) -> Int\n    return n\nend\nregion func fib(n: Int) -> Int\n    return n\n", 64)
+    assert(s16.动作 == 3 && s16.原因码 == 9220 && s16.放行继续位 == 0)
+
+    // 17. Real 517M fib trace: `region func f64_ fib(n: Int) -> Int` (garbled token before real name) -> (3, 9220)
+    let s17 = gs.检测流式续写止损("func fib(n: Int) -> Int\n    return n\nend\nregion func f64_ fib(n: Int) -> Int\n    return n\n", 64)
+    assert(s17.动作 == 3 && s17.原因码 == 9220 && s17.放行继续位 == 0)
+
+    // 18. Standalone unclosed `region func` must be counted as inside function (1, 9200), not depth 0
+    let s18 = gs.检测首个闭合止损("region func helper(n: Int) -> Int\n    return n + 1\n", 64)
+    assert(s18.动作 == 1 && s18.原因码 == 9200 && s18.放行继续位 == 1)
+
+    // 19. Multi-line string closed on next line must NOT stay poisoned with bit4 in cursor mode
+    let s19 = gs.检测首个闭合止损("func msg() -> String\n    let s = \"a\nb\"\n    return s\nend\n", 64)
+    assert(s19.动作 == 2 && s19.原因码 == 9230 && s19.放行继续位 == 0)
 }
