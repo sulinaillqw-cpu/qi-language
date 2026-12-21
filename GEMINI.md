@@ -19,7 +19,7 @@
 
 ## Zero-Rust Native Qi v3.3 Primary Toolchain & Archived Rust Oracle Policy
 - **Primary daily stack (0% Rust, 0% Python, 0% CRT)**:
-  - Pure-Qi self-hosted bilingual compiler: `native_bootstrap/qi_compiler/src/*.qi` → `native_bootstrap/out/qic_v2.lybc` (`1,134,934 B`, `C2 == C3` SHA-256 `72C7D5C1852D359774AB3A5DCD3DEFC5D53330CC51C3EFE83A50AFEBFD6B7149`, widened `10000`/`1000000` type ID bases matching `qi_aot_runtime_slim.lyi`, `&`/`%` bitmask/modulo `policy-report`, `QI4803` const-expr + `if/else` branch proving, `qi.manifest/1` `missing_value` + fixed-width `min`/`max`, native Chinese + English `.lybc v16/v17`).
+  - Pure-Qi self-hosted bilingual compiler: `native_bootstrap/qi_compiler/src/*.qi` → `native_bootstrap/out/qic_v2.lybc` (`1,153,830 B`, `C2 == C3` SHA-256 `A1113139210F9C82A016FC4FC761C2676F6D9F051BD6BA78C7B5C461B682DB32`, widened `10000`/`1000000` type ID bases matching `qi_aot_runtime_slim.lyi`, `&`/`%` bitmask/modulo `policy-report`, `QI4803` const-expr + `if/else` branch proving, `qi.manifest/1` `missing_value` + fixed-width `min`/`max`, expanded natural-Chinese blocks/loops/elif/`%`/`增加`/`减少` in `02c_chinese_sentences.qi`, native Chinese + English `.lybc v16/v17`).
   - Precompiled `QLB1` stdlib package: `native_bootstrap/out/qi_std.qlib` (`14` concrete EN `qi_std/src` modules, `954,465 B`, `TYPEREF_BAD=0`, bound to `qic_v2.lybc` SHA-256 + double CRC-32C + fail-closed fallback + `--no-qlib`; `list`/`set`/`lib` generic templates & `zh/` stay on source fallback while `zh_*` wrappers still pull EN deps via `qi_std.qlib`; `build-qlib` subcommand, `native_bootstrap/jin_runtime/qi_qlib_linker.lyi`).
   - Pure-Jin zero-Rust native runtime & CLI (pinned `jin-0.58.0-self-dev / v54.0` in `native_bootstrap/toolchain.lock.json`, 100% `--strict-unsafe` with zero `--allow-legacy-unsafe` across all 8 Windows binaries + 2 Linux targets; `D_TABLE_LIMIT: token` resolved in Jin `861446d`):
     - Windows x64: `native_bootstrap/out/qi-native.exe` & `native_bootstrap/out/qi_runtime_jin.dll` (PE IAT strictly `['kernel32.dll', 'shell32.dll']`, lock-free 256-slot TLS pools, strict W^X x86-64 JIT, AVX-512F `DLUT1` + `.jinpcc`).
@@ -32,7 +32,7 @@
 
 ## Standard Commands (Windows PowerShell)
 ```powershell
-# Primary Zero-Rust Zero-Python Native Qi v3.3 build & 23-gate end-to-end verification
+# Primary Zero-Rust Zero-Python Native Qi v3.3 build & 24-gate end-to-end verification
 pwsh -NoProfile -File native_bootstrap/build-native.ps1 -Verify
 pwsh -NoProfile -File native_bootstrap/verify_zero_rust_v20.ps1
 pwsh -NoProfile -File native_bootstrap/verify_correctness.ps1

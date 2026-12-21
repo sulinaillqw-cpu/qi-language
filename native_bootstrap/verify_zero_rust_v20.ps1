@@ -1031,4 +1031,44 @@ try {
     Remove-Item -Recurse -Force $TmpG23 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 23/23 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [24/24] Phase 3a Natural Chinese General Programming Gate (中文统计 + 中文购物 + loops/blocks/elif/%/+=/-= + QI4802) ==="
+$TmpG24 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g24-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG24 | Out-Null
+try {
+    $statOut = (& $QiNative run --no-cache (Join-Path $Root "examples\中文统计.qi") 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $statOut -notmatch "中" -or $statOut -notmatch "55" -or $statOut -notmatch "30") {
+        throw "Gate 24 中文统计.qi failed rc=$LASTEXITCODE out=$statOut"
+    }
+    $shopOut = (& $QiNative run --no-cache (Join-Path $Root "examples\中文购物.qi") 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $shopOut -notmatch "105") {
+        throw "Gate 24 中文购物.qi regression rc=$LASTEXITCODE out=$shopOut"
+    }
+    $zhSingle = Join-Path $TmpG24 "zh_single_ctl.qi"
+    [System.IO.File]::WriteAllText($zhSingle, "积为1，步为0。`n重复5次，把步增加1。`n确认步等于5。`n如果步大于10，输出`"大`"，否则如果步等于5，输出`"五`"，否则输出`"小`"。`n", [System.Text.UTF8Encoding]::new($false))
+    $sg24 = (& $QiNative run --no-cache $zhSingle 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $sg24 -notmatch "五") { throw "Gate 24 single-line repeat/elif failed: $sg24" }
+
+    $zhBrk = Join-Path $TmpG24 "zh_brk.qi"
+    [System.IO.File]::WriteAllText($zhBrk, "计为0。`n重复10次：`n    计增加1。`n    如果计等于4：`n        跳出。`n    结束`n结束`n确认计等于4。`n", [System.Text.UTF8Encoding]::new($false))
+    & $QiNative run --no-cache $zhBrk
+    if ($LASTEXITCODE -ne 0) { throw "Gate 24 zh break inside loop failed!" }
+
+    # Negative QI4802 checks: unclosed block, extra 结束, 跳出 outside loop
+    $b1 = Join-Path $TmpG24 "bad_unclosed.qi"
+    [System.IO.File]::WriteAllText($b1, "计为0。`n重复3次：`n    计增加1。`n", [System.Text.UTF8Encoding]::new($false))
+    $o1 = (& $QiNative check $b1 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $o1 -notmatch "QI4802") { throw "Gate 24 missing 结束 must report QI4802: $o1" }
+    $b2 = Join-Path $TmpG24 "bad_extra.qi"
+    [System.IO.File]::WriteAllText($b2, "计为0。`n结束`n", [System.Text.UTF8Encoding]::new($false))
+    $o2 = (& $QiNative check $b2 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $o2 -notmatch "QI4802") { throw "Gate 24 extra 结束 must report QI4802: $o2" }
+    $b3 = Join-Path $TmpG24 "bad_brk.qi"
+    [System.IO.File]::WriteAllText($b3, "计为0。`n跳出。`n", [System.Text.UTF8Encoding]::new($false))
+    $o3 = (& $QiNative check $b3 2>&1 | Out-String)
+    if ($LASTEXITCODE -eq 0 -or $o3 -notmatch "QI4802") { throw "Gate 24 跳出 outside loop must report QI4802: $o3" }
+    Write-Host "  [PHASE3_ZH_GENERAL_GATE_OK] 中文统计=PASS 中文购物=PASS single_repeat_elif=PASS zh_break=PASS qi4802_3of3=REJECT"
+} finally {
+    Remove-Item -Recurse -Force $TmpG24 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 24/24 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

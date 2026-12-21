@@ -34,8 +34,8 @@ fun zh_tok(kind: Int, text: String, line: Int) -> Tok {
 }
 
 fun zh_operator(word: String) -> Int {
-    if word == "大于等于" || word == "不少于" || word == "不低于" || word == "至少" || word == "达到" { return 36 }
-    if word == "小于等于" || word == "不超过" || word == "不高于" || word == "至多" { return 34 }
+    if word == "大于等于" || word == "不少于" || word == "不低于" || word == "不小于" || word == "至少" || word == "达到" { return 36 }
+    if word == "小于等于" || word == "不超过" || word == "不高于" || word == "不大于" || word == "至多" { return 34 }
     if word == "大于" || word == "超过" || word == "高于" { return 35 }
     if word == "小于" || word == "少于" || word == "低于" { return 33 }
     if word == "为" || word == "等于" || word == "是" { return 31 }
@@ -46,6 +46,7 @@ fun zh_operator(word: String) -> Int {
     if word == "减去" || word == "减" { return 38 }
     if word == "乘上" || word == "乘以" || word == "乘" { return 39 }
     if word == "除以" { return 40 }
+    if word == "取余" || word == "余数" { return 41 }
     return 0
 }
 
@@ -140,6 +141,7 @@ struct ZhBinding {
     at: Int
     width: Int
     update: Bool
+    delta_op: Int
 }
 
 fun zh_binding(s: String, start: Int, names: List<String>) -> ZhBinding {
@@ -149,13 +151,19 @@ fun zh_binding(s: String, start: Int, names: List<String>) -> ZhBinding {
     while i < m {
         let c = string_char_at(s,i)
         if zh_at(s,i,"改为") || zh_at(s,i,"改成") {
-            return ZhBinding(at:i,width:2,update:true)
+            return ZhBinding(at:i,width:2,update:true,delta_op:0)
+        }
+        if zh_at(s,i,"增加") {
+            return ZhBinding(at:i,width:2,update:true,delta_op:37)
+        }
+        if zh_at(s,i,"减少") {
+            return ZhBinding(at:i,width:2,update:true,delta_op:38)
         }
         if zh_at(s,i,"设为") || zh_at(s,i,"设成") || zh_at(s,i,"等于") || zh_at(s,i,"就是") {
-            return ZhBinding(at:i,width:2,update:false)
+            return ZhBinding(at:i,width:2,update:false,delta_op:0)
         }
         if zh_at(s,i,"为") || zh_at(s,i,"是") {
-            return ZhBinding(at:i,width:1,update:false)
+            return ZhBinding(at:i,width:1,update:false,delta_op:0)
         }
         if c == 34 || c == 45 || zh_at(s,i,"真") || zh_at(s,i,"假") {
             if implicit < 0 { implicit = i }
@@ -173,7 +181,7 @@ fun zh_binding(s: String, start: Int, names: List<String>) -> ZhBinding {
         }
         i = i+1
     }
-    return ZhBinding(at:implicit,width:0,update:false)
+    return ZhBinding(at:implicit,width:0,update:false,delta_op:0)
 }
 
 fun zh_action(s: String, names: List<String>, line: Int, branch: Bool) -> LexOut {
@@ -212,11 +220,90 @@ fun zh_action(s: String, names: List<String>, line: Int, branch: Bool) -> LexOut
     if list_length(value) == 0 { return zh_error(line,"无法理解这个值，请先定义用到的名称，并给文字加引号") }
     a = list_append(a,zh_tok(1,name,line))
     a = list_append(a,zh_tok(30,"=",line))
-    a = append_toks(a,value)
+    if b.delta_op != 0 {
+        a = list_append(a,zh_tok(1,name,line))
+        a = list_append(a,zh_tok(b.delta_op,if b.delta_op == 37 { "+" } else { "-" },line))
+        a = list_append(a,zh_tok(20,"(",line))
+        a = append_toks(a,value)
+        a = list_append(a,zh_tok(21,")",line))
+    } else {
+        a = append_toks(a,value)
+    }
     return LexOut(ok:true,err:"",toks:a)
 }
 
-fun zh_branch(s: String, names: List<String>, line: Int) -> LexOut {
+fun zh_in_loop(stack: List<Int>) -> Bool {
+    let i = 0
+    while i < list_length(stack) {
+        if stack[i] == 2 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fun zh_repeat_header(body: String, names: List<String>, line: Int, seq: Int) -> LexOut {
+    let bt = zh_trim(body)
+    let bn = string_length(bt)
+    if bn < 2 || !zh_at(bt, bn - 1, "次") {
+        return zh_error(line, "重复语句请写成“重复5次：... 结束”或“重复5次，把总和增加1”")
+    }
+    let cnt = zh_expr(zh_trim(string_slice_chars(bt, 0, bn - 1)), names, line)
+    if list_length(cnt) == 0 {
+        return zh_error(line, "重复次数不明确，请填写数字或已定义变量")
+    }
+    let lv = "__zh_i" + int_to_string(seq)
+    let a = List<Tok>()
+    a = list_append(a, zh_tok(6, "令", line))
+    a = list_append(a, zh_tok(1, lv, line))
+    a = list_append(a, zh_tok(30, "=", line))
+    a = list_append(a, zh_tok(2, "0", line))
+    a = list_append(a, zh_tok(58, ";", line))
+    a = list_append(a, zh_tok(9, "while", line))
+    a = list_append(a, zh_tok(1, lv, line))
+    a = list_append(a, zh_tok(33, "<", line))
+    a = list_append(a, zh_tok(20, "(", line))
+    a = append_toks(a, cnt)
+    a = list_append(a, zh_tok(21, ")", line))
+    a = list_append(a, zh_tok(22, "{", line))
+    a = list_append(a, zh_tok(1, lv, line))
+    a = list_append(a, zh_tok(30, "=", line))
+    a = list_append(a, zh_tok(1, lv, line))
+    a = list_append(a, zh_tok(37, "+", line))
+    a = list_append(a, Tok(k: 2, s: "1", v: 1, ln: line))
+    a = list_append(a, zh_tok(58, ";", line))
+    return LexOut(ok: true, err: "", toks: a)
+}
+
+fun zh_loop_single(s: String, names: List<String>, line: Int, seq: Int, is_repeat: Bool) -> LexOut {
+    let pfx_len = if is_repeat { 2 } else { 1 }
+    let sep = zh_separator(s, ",", pfx_len)
+    if sep <= pfx_len {
+        return zh_error(line, if is_repeat { "请写成“重复5次，把总和增加1”" } else { "请写成“当计数小于5，计数增加1”" })
+    }
+    let head = zh_trim(string_slice_chars(s, pfx_len, sep))
+    let act_s = zh_trim(string_slice_chars(s, sep + 1, string_length(s)))
+    let act = zh_action(act_s, names, line, true)
+    if !act.ok { return act }
+    let a = List<Tok>()
+    if is_repeat {
+        let hdr = zh_repeat_header(head, names, line, seq)
+        if !hdr.ok { return hdr }
+        a = append_toks(a, hdr.toks)
+    } else {
+        let cond = zh_expr(head, names, line)
+        if list_length(cond) == 0 { return zh_error(line, "循环条件不明确，请检查名称和比较方式") }
+        a = list_append(a, zh_tok(9, "while", line))
+        a = append_toks(a, cond)
+        a = list_append(a, zh_tok(22, "{", line))
+    }
+    a = append_toks(a, act.toks)
+    a = list_append(a, zh_tok(58, ";", line))
+    a = list_append(a, zh_tok(23, "}", line))
+    return LexOut(ok: true, err: "", toks: a)
+}
+
+fun zh_branch_depth(s: String, names: List<String>, line: Int, depth: Int) -> LexOut {
+    if depth > 8 { return zh_error(line, "条件分支嵌套过深，请拆分成多段") }
     let m = string_length(s)
     let sep = zh_separator(s,",",2)
     let then = zh_separator(s,"就",2)
@@ -240,18 +327,33 @@ fun zh_branch(s: String, names: List<String>, line: Int) -> LexOut {
     a = append_toks(a,yes.toks)
     a = list_append(a,zh_tok(23,"}",line))
     if other >= 0 {
-        let no = zh_action(zh_trim(string_slice_chars(s,other+2,m)),names,line,true)
+        let rest = zh_trim(string_slice_chars(s,other+2,m))
+        let no = if zh_at(rest, 0, "如果") {
+            zh_branch_depth(rest, names, line, depth + 1)
+        } else {
+            zh_action(rest, names, line, true)
+        }
         if !no.ok { return no }
         a = list_append(a,zh_tok(8,"否则",line))
-        a = list_append(a,zh_tok(22,"{",line))
-        a = append_toks(a,no.toks)
-        a = list_append(a,zh_tok(23,"}",line))
+        if zh_at(rest, 0, "如果") {
+            a = append_toks(a,no.toks)
+        } else {
+            a = list_append(a,zh_tok(22,"{",line))
+            a = append_toks(a,no.toks)
+            a = list_append(a,zh_tok(23,"}",line))
+        }
     }
     return LexOut(ok:true,err:"",toks:a)
 }
 
+fun zh_branch(s: String, names: List<String>, line: Int) -> LexOut {
+    return zh_branch_depth(s, names, line, 0)
+}
+
 fun zh_sentences(src: String) -> LexOut {
     let names = List<String>()
+    let block_stack = List<Int>()
+    let loop_seq = 0
     let code = List<Tok>()
     code = list_append(code,zh_tok(14,"公开",1))
     code = list_append(code,zh_tok(4,"函数",1))
@@ -266,7 +368,8 @@ fun zh_sentences(src: String) -> LexOut {
         let part = ""
         let close = 0
         let newline = false
-        let comma = false
+        let pending_then = 0
+        let started_ctl = false
         while i < n {
             let c = string_char_at(src,i)
             i = i+1
@@ -287,9 +390,26 @@ fun zh_sentences(src: String) -> LexOut {
             } else if c == 65292 || c == 44 {
                 let next = i
                 while next < n && (string_char_at(src,next) == 32 || string_char_at(src,next) == 12288) { next = next+1 }
-                if !zh_at(zh_trim(part),0,"如果") || (comma && !zh_at(src,next,"否则")) { break }
-                comma = true
-                part = part + ","
+                let ptrim = zh_trim(part)
+                if !started_ctl {
+                    if zh_at(ptrim,0,"如果") || zh_at(ptrim,0,"重复") || zh_at(ptrim,0,"当") {
+                        started_ctl = true
+                        pending_then = 1
+                    } else {
+                        break
+                    }
+                }
+                if pending_then > 0 {
+                    pending_then = pending_then - 1
+                    part = part + ","
+                } else if zh_at(src,next,"否则如果") {
+                    pending_then = 1
+                    part = part + ","
+                } else if zh_at(src,next,"否则") {
+                    part = part + ","
+                } else {
+                    break
+                }
             } else if c == 47 && i < n && string_char_at(src,i) == 47 {
                 while i < n && string_char_at(src,i) != 10 { i = i+1 }
             } else if c != 65279 && c != 12288 {
@@ -302,13 +422,92 @@ fun zh_sentences(src: String) -> LexOut {
         let m = string_length(part)
 
         if m > 0 {
-            let result = if zh_at(part,0,"如果") { zh_branch(part,names,line) } else { zh_action(part,names,line,false) }
-            if !result.ok { return result }
-            if result.toks[0].k == 6 { names = list_append(names,result.toks[1].s) }
-            code = append_toks(code,result.toks)
-            code = list_append(code,zh_tok(58,";",line))
+            let last_c = string_char_at(part, m - 1)
+            let has_colon = (last_c == 58 || last_c == 65306)
+            if part == "结束" {
+                let bl = list_length(block_stack)
+                if bl <= 0 { return zh_error(line, "多余的「结束」，前面没有未闭合的“如果/重复/当”块") }
+                let new_bs = List<Int>()
+                let bi = 0
+                while bi < bl - 1 {
+                    new_bs = list_append(new_bs, block_stack[bi])
+                    bi = bi + 1
+                }
+                block_stack = new_bs
+                code = list_append(code, zh_tok(23, "}", line))
+            } else if part == "跳出" || part == "停止循环" {
+                if !zh_in_loop(block_stack) { return zh_error(line, "「跳出」只能用在“重复/当”循环内部") }
+                code = list_append(code, zh_tok(65, "break", line))
+                code = list_append(code, zh_tok(58, ";", line))
+            } else if part == "继续" || part == "跳过本轮" {
+                if !zh_in_loop(block_stack) { return zh_error(line, "「继续」只能用在“重复/当”循环内部") }
+                code = list_append(code, zh_tok(66, "continue", line))
+                code = list_append(code, zh_tok(58, ";", line))
+            } else if has_colon {
+                let head = zh_trim(string_slice_chars(part, 0, m - 1))
+                if zh_at(head, 0, "如果") {
+                    let cond = zh_expr(string_slice_chars(head, 2, string_length(head)), names, line)
+                    if list_length(cond) == 0 { return zh_error(line, "条件不明确，请检查名称和比较方式") }
+                    code = list_append(code, zh_tok(7, "如果", line))
+                    code = append_toks(code, cond)
+                    code = list_append(code, zh_tok(22, "{", line))
+                    block_stack = list_append(block_stack, 1)
+                } else if zh_at(head, 0, "否则如果") {
+                    let bl2 = list_length(block_stack)
+                    if bl2 <= 0 || block_stack[bl2 - 1] != 1 { return zh_error(line, "「否则如果」必须跟在“如果”块内部") }
+                    let cond2 = zh_expr(string_slice_chars(head, 4, string_length(head)), names, line)
+                    if list_length(cond2) == 0 { return zh_error(line, "条件不明确，请检查名称和比较方式") }
+                    code = list_append(code, zh_tok(23, "}", line))
+                    code = list_append(code, zh_tok(8, "否则", line))
+                    code = list_append(code, zh_tok(7, "如果", line))
+                    code = append_toks(code, cond2)
+                    code = list_append(code, zh_tok(22, "{", line))
+                } else if head == "否则" {
+                    let bl3 = list_length(block_stack)
+                    if bl3 <= 0 || block_stack[bl3 - 1] != 1 { return zh_error(line, "「否则」必须跟在“如果”块内部") }
+                    code = list_append(code, zh_tok(23, "}", line))
+                    code = list_append(code, zh_tok(8, "否则", line))
+                    code = list_append(code, zh_tok(22, "{", line))
+                } else if zh_at(head, 0, "重复") {
+                    loop_seq = loop_seq + 1
+                    let hdr = zh_repeat_header(string_slice_chars(head, 2, string_length(head)), names, line, loop_seq)
+                    if !hdr.ok { return hdr }
+                    code = append_toks(code, hdr.toks)
+                    block_stack = list_append(block_stack, 2)
+                } else if zh_at(head, 0, "当") {
+                    let cond3 = zh_expr(string_slice_chars(head, 1, string_length(head)), names, line)
+                    if list_length(cond3) == 0 { return zh_error(line, "循环条件不明确，请检查名称和比较方式") }
+                    code = list_append(code, zh_tok(9, "while", line))
+                    code = append_toks(code, cond3)
+                    code = list_append(code, zh_tok(22, "{", line))
+                    block_stack = list_append(block_stack, 2)
+                } else {
+                    return zh_error(line, "无法理解这个语句块，请使用“如果/否则如果/否则/重复/当”并以冒号结尾")
+                }
+            } else {
+                let result = if zh_at(part,0,"如果") {
+                    zh_branch(part,names,line)
+                } else if zh_at(part,0,"重复") {
+                    loop_seq = loop_seq + 1
+                    zh_loop_single(part,names,line,loop_seq,true)
+                } else if zh_at(part,0,"当") {
+                    loop_seq = loop_seq + 1
+                    zh_loop_single(part,names,line,loop_seq,false)
+                } else {
+                    zh_action(part,names,line,false)
+                }
+                if !result.ok { return result }
+                if result.toks[0].k == 6 && list_length(block_stack) == 0 && !zh_at(part,0,"重复") {
+                    names = list_append(names,result.toks[1].s)
+                }
+                code = append_toks(code,result.toks)
+                code = list_append(code,zh_tok(58,";",line))
+            }
         }
         if newline { line = line+1 }
+    }
+    if list_length(block_stack) > 0 {
+        return zh_error(line, "语句块缺少「结束」")
     }
     code = list_append(code,zh_tok(23,"}",line))
     code = list_append(code,zh_tok(99,"",line))
@@ -327,7 +526,7 @@ fun lex_entry(src: String) -> LexOut {
         } else { break }
     }
     if i < n && string_char_at(src,i) >= 128 {
-        if zh_at(src,i,"把") || zh_at(src,i,"让") || zh_at(src,i,"如果") || zh_at(src,i,"输出") || zh_at(src,i,"显示") || zh_at(src,i,"确认") || zh_at(src,i,"打印") {
+        if zh_at(src,i,"把") || zh_at(src,i,"让") || zh_at(src,i,"如果") || zh_at(src,i,"重复") || zh_at(src,i,"当") || zh_at(src,i,"输出") || zh_at(src,i,"显示") || zh_at(src,i,"确认") || zh_at(src,i,"打印") {
             return zh_sentences(src)
         }
         // Leave functions, modules and other structured Qi syntax alone.
