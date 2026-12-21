@@ -1,0 +1,5 @@
+[package]
+name = "qi_ext_phys_guard"
+version = "1.0.0"
+edition = "2026"
+description = "Electronic-physical safety policy contract bridging Qi intent rules to Jin M1 DMA/thermal/power/telemetry/error-bound gates"

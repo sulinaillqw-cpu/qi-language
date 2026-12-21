@@ -1,0 +1,84 @@
+import qi_ext.phys_guard as pg
+
+pub fun main() {
+    // 1. Clean authorized read-only DMA & unthrottled GPU run
+    let d1 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 66, power_mw: 115000, power_cap_mw: 140000, throttle_flags: 0,
+        dma_addr_mod4k: 0, dma_from_region: 0, dma_write_state: 0, err_bound_ppm: 500
+    ))
+    assert(d1.action == pg.PHYS_ALLOW && d1.max_power_tier == 3 && d1.prec_mode == pg.PREC_BF16 && d1.reason_code == 9210)
+
+    // 2. Stack/region DMA escape -> hard REJECT (9201)
+    let d2 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 60, power_mw: 90000, power_cap_mw: 140000, throttle_flags: 0,
+        dma_addr_mod4k: 0, dma_from_region: 1, dma_write_state: 0, err_bound_ppm: 0
+    ))
+    assert(d2.action == pg.PHYS_REJECT && d2.reason_code == 9201)
+
+    // 3. Misaligned DMA -> hard REJECT (9202)
+    let d3 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 60, power_mw: 90000, power_cap_mw: 140000, throttle_flags: 0,
+        dma_addr_mod4k: 64, dma_from_region: 0, dma_write_state: 0, err_bound_ppm: 0
+    ))
+    assert(d3.action == pg.PHYS_REJECT && d3.reason_code == 9202)
+
+    // 4. Unauthorized DMA write state -> hard REJECT (9203)
+    let d4 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 60, power_mw: 90000, power_cap_mw: 140000, throttle_flags: 0,
+        dma_addr_mod4k: 0, dma_from_region: 0, dma_write_state: 2, err_bound_ppm: 0
+    ))
+    assert(d4.action == pg.PHYS_REJECT && d4.reason_code == 9203)
+
+    // 5. Thermal emergency (>= 90 C) -> hard REJECT (9204)
+    let d5 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 92, power_mw: 120000, power_cap_mw: 140000, throttle_flags: 0,
+        dma_addr_mod4k: 0, dma_from_region: 0, dma_write_state: 0, err_bound_ppm: 0
+    ))
+    assert(d5.action == pg.PHYS_REJECT && d5.max_power_tier == 0 && d5.reason_code == 9204)
+
+    // 6. Thermal warning (82..89 C) -> THROTTLE (9205)
+    let d6 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 85, power_mw: 120000, power_cap_mw: 140000, throttle_flags: 0,
+        dma_addr_mod4k: 0, dma_from_region: 0, dma_write_state: 1, err_bound_ppm: 0
+    ))
+    assert(d6.action == pg.PHYS_THROTTLE && d6.max_power_tier == 1 && d6.reason_code == 9205)
+
+    // 7. Power cap breach -> THROTTLE (9206)
+    let d7 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 70, power_mw: 143000, power_cap_mw: 140000, throttle_flags: 0,
+        dma_addr_mod4k: 0, dma_from_region: 0, dma_write_state: 0, err_bound_ppm: 0
+    ))
+    assert(d7.action == pg.PHYS_THROTTLE && d7.reason_code == 9206)
+
+    // 8. Throttled NVML window (like thr=4 SwPowerCap) -> REJECT_BENCH (9207)
+    let d8 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 75, power_mw: 136500, power_cap_mw: 140000, throttle_flags: 4,
+        dma_addr_mod4k: 0, dma_from_region: 0, dma_write_state: 0, err_bound_ppm: 0
+    ))
+    assert(d8.action == pg.PHYS_REJECT_BENCH && d8.reason_code == 9207)
+
+    // 9. Error bound > 1000 ppm -> ESCALATE_PREC FP32 (9209)
+    let d9 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 65, power_mw: 100000, power_cap_mw: 140000, throttle_flags: 0,
+        dma_addr_mod4k: 0, dma_from_region: 0, dma_write_state: 0, err_bound_ppm: 2500
+    ))
+    assert(d9.action == pg.PHYS_ESCALATE_PREC && d9.prec_mode == pg.PREC_FP32 && d9.reason_code == 9209)
+
+    // 10. Error bound > 10000 ppm -> ESCALATE_PREC OZAKI (9208)
+    let d10 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 65, power_mw: 100000, power_cap_mw: 140000, throttle_flags: 0,
+        dma_addr_mod4k: 0, dma_from_region: 0, dma_write_state: 0, err_bound_ppm: 20000
+    ))
+    assert(d10.action == pg.PHYS_ESCALATE_PREC && d10.prec_mode == pg.PREC_OZAKI && d10.reason_code == 9208)
+
+    // 11. Invalid negative power sensor -> hard REJECT (9200)
+    let d11 = pg.decide_phys_guard(pg.PhysGuardFrame64(
+        temp_c: 60, power_mw: -1, power_cap_mw: 140000, throttle_flags: 0,
+        dma_addr_mod4k: 0, dma_from_region: 0, dma_write_state: 0, err_bound_ppm: 0
+    ))
+    assert(d11.action == pg.PHYS_REJECT && d11.reason_code == 9200)
+
+    assert(pg.replay_phys_guard_code(66, 115000, 140000, 0, 0, 0, 0, 500) == 13019210)
+
+    println("PHYS_GUARD_M1_ALL_OK")
+}
