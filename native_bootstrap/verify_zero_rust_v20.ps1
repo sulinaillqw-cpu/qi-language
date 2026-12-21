@@ -1071,4 +1071,63 @@ try {
     Remove-Item -Recurse -Force $TmpG24 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 24/24 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [25/25] Phase 3b Human+AI Natural Chinese Gate (lists + def/return/call + fullwidth + spec --ai --json + QI4802) ==="
+$TmpG25 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g25-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG25 | Out-Null
+try {
+    $ex3b = Join-Path $Root "examples\中文清单与步骤.qi"
+    $ex3bOut = (& $QiNative run --no-cache $ex3b 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $ex3bOut -notmatch "60" -or $ex3bOut -notmatch "322" -or $ex3bOut -notmatch "4") {
+        throw "Gate 25 中文清单与步骤.qi failed rc=$LASTEXITCODE out=$ex3bOut"
+    }
+
+    # Verify `spec --ai --json` is accurate AND its embedded example actually runs!
+    $spRaw = (& $QiNative spec --ai --json 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Gate 25 spec --ai --json failed rc=$LASTEXITCODE out=$spRaw" }
+    $sp = $spRaw | ConvertFrom-Json
+    if ($sp.jin_toolchain -ne "0.58.0-self-dev" -or $sp.extensions.Count -ne 18 -or
+        ($sp.extensions -notcontains "phys_guard") -or ($sp.extensions -notcontains "prosody_intent") -or
+        ($sp.extensions -notcontains "rel_query_guard") -or ($sp.commands -notcontains "policy-report") -or
+        ($sp.commands -notcontains "jqc1") -or ($sp.commands -notcontains "export-jqf1") -or
+        ($sp.commands -notcontains "build-qlib") -or $sp.zh_dsl.error_code -ne "QI4802") {
+        throw "Gate 25 spec --ai --json metadata mismatch: $spRaw"
+    }
+    $spEx = Join-Path $TmpG25 "spec_example.qi"
+    [System.IO.File]::WriteAllText($spEx, [string]$sp.zh_dsl.example, [System.Text.UTF8Encoding]::new($false))
+    $spExOut = (& $QiNative run --no-cache $spEx 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $spExOut -notmatch "60") {
+        throw "Gate 25 spec --ai --json embedded example failed rc=$LASTEXITCODE out=$spExOut"
+    }
+
+    # Self-repairing QI4802 negative checks (6 cases)
+    $negCases = @(
+        @{ name = "ret_outside.qi"; src = "计为1。`n返回 计。`n"; hint = "定义" },
+        @{ name = "each_undef.qi"; src = "总为0。`n逐项遍历 分数 中的 项：`n    总增加项。`n结束`n"; hint = "建立整数清单" },
+        @{ name = "push_undef.qi"; src = "把 1 加入 未知表。`n"; hint = "建立整数清单" },
+        @{ name = "def_unclosed.qi"; src = "定义 双倍(数: 整数) -> 整数：`n    返回 数 乘 2。`n"; hint = "结束" },
+        @{ name = "arity_mismatch.qi"; src = "定义 加一(数: 整数) -> 整数：`n    返回 数 加 1。`n结束`n结果为 加一(1, 2)。`n"; hint = "1个参数" },
+        @{ name = "list_no_type.qi"; src = "建立清单 分数。`n"; hint = "建立整数清单" }
+    )
+    foreach ($nc in $negCases) {
+        $np = Join-Path $TmpG25 $nc.name
+        [System.IO.File]::WriteAllText($np, $nc.src, [System.Text.UTF8Encoding]::new($false))
+        $no = (& $QiNative check $np 2>&1 | Out-String)
+        if ($LASTEXITCODE -eq 0 -or $no -notmatch "QI4802" -or $no -notmatch $nc.hint) {
+            throw "Gate 25 negative $($nc.name) failed (must emit QI4802 + '$($nc.hint)'): rc=$LASTEXITCODE out=$no"
+        }
+    }
+
+    # Recursion & Unit function with nested if/else + break inside list loop
+    $adv = Join-Path $TmpG25 "zh_adv.qi"
+    [System.IO.File]::WriteAllText($adv, "定义 阶乘(数: 整数) -> 整数：`n    如果 数 不大于 1：`n        返回 1。`n    结束`n    返回 数 乘 阶乘(数 减 1)。`n结束`n确认 阶乘(5) 等于 120。`n建立整数清单 队列。`n把 2 加入 队列。`n把 5 加入 队列。`n把 9 加入 队列。`n找为0。`n逐项遍历 队列 中的 值：`n    如果 值 超过 4：`n        找改为值。`n        跳出。`n    结束`n结束`n确认 找 等于 5。`n输出 阶乘(5)。`n", [System.Text.UTF8Encoding]::new($false))
+    $advOut = (& $QiNative run --no-cache $adv 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $advOut -notmatch "120") {
+        throw "Gate 25 recursion/foreach-break failed rc=$LASTEXITCODE out=$advOut"
+    }
+
+    Write-Host "  [PHASE3B_HUMAN_AI_ZH_GATE_OK] 中文清单与步骤=PASS spec_ai_json=18ext/39cmd+example_run=PASS qi4802_6of6=REJECT recursion_break=PASS"
+} finally {
+    Remove-Item -Recurse -Force $TmpG25 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 25/25 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
