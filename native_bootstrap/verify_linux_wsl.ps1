@@ -4,7 +4,7 @@
   Repeatable WSL2 Ubuntu x86_64 live verifier for `libqi_runtime_jin.so` & `qi-native-linux`.
   Checks:
     1. `ldd` dependencies strictly libc.so.6 (+ vdso/ld-linux)
-    2. `nm -D` preserves all 72 legacy exports + 20 new `qi_runtime_rt_*` exports (total 92)
+    2. `nm -D` preserves all 72 legacy exports + 33 new `qi_runtime_rt_*` exports (total 105)
     3. `qi-native-linux --version`
     4. Live `qi_linux_so_probe.lyi` C ABI (abi, caps, ed_tier, cancel, pod_layout 16->16, invoke1/2, live0=0, live1=0)
     5. Live `.qicart v3` cross-OS verify (packed on Windows, verified on Linux `qi-native-linux`)
@@ -87,8 +87,8 @@ LEGACY_CNT=`$(nm -D --defined-only '$wSo' | grep ' T ' | grep -vc ' qi_runtime_r
 RT_CNT=`$(nm -D --defined-only '$wSo' | grep ' T ' | grep -c ' qi_runtime_rt_')
 echo "EXPORTS=`$EXP_CNT LEGACY_EXPORTS=`$LEGACY_CNT RT_EXPORTS=`$RT_CNT"
 test "`$LEGACY_CNT" -eq 72
-test "`$RT_CNT" -eq 20
-test "`$EXP_CNT" -eq 92
+test "`$RT_CNT" -eq 33
+test "`$EXP_CNT" -eq 105
 cd '$wRoot'
 cp '$wSo' /tmp/qi_so_probe_lib.so
 cp '$wAotSo' /tmp/qic_v2_aot.so
@@ -128,7 +128,7 @@ echo "LINUX_POLICY_REPORT=OK"
     $rc = $LASTEXITCODE
     $out = ($lines | Out-String).Trim()
     Write-Host $out
-    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=92 LEGACY_EXPORTS=72 RT_EXPORTS=20' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK') {
+    if ($rc -ne 0 -or $out -notmatch 'EXPORTS=105 LEGACY_EXPORTS=72 RT_EXPORTS=33' -or $out -notmatch 'LINUX_SO_LIVE_OK' -or $out -notmatch '"ok":true' -or $out -notmatch '"trusted_key_checked":true' -or $out -notmatch 'LINUX_CHECK_JSON=OK' -or $out -notmatch 'LINUX_POLICY_REPORT=OK' -or $out -notmatch 'passed=32 failed=0' -or $out -notmatch 'passed=2 failed=0' -or $out -notmatch 'JQC1_VERIFY_OK' -or $out -notmatch 'HANZI5_OK' -or $out -notmatch 'DLUT1_PCC_OK') {
         throw "WSL2 Linux verification failed (rc=$rc)"
     }
     Write-Host "`nWSL2_LINUX_VERIFY_OK (bare-metal non-WSL Linux & ARM64 Linux remain unverified)"

@@ -5531,7 +5531,7 @@ func rt_write_buf_out(st: Buffer, src: Buffer, n: Int, out_ptr: Int, out_cap: In
 end
 
 export unsafe func qi_runtime_rt_dlut_extract_raw(prog_ptr: Int, prog_len: Int, fid: Int, out_ptr: Int, out_cap: Int) -> Int
-    if prog_ptr == 0 or prog_len <= 0 or prog_len > 67108864 or fid < 0 or out_ptr == 0 or out_cap <= 0 then
+    if prog_ptr == 0 or fid < 0 or out_ptr == 0 or out_cap <= 0 then
         return -1
     end
     var sa: Int = ensure_state()
@@ -5539,8 +5539,16 @@ export unsafe func qi_runtime_rt_dlut_extract_raw(prog_ptr: Int, prog_len: Int, 
         return -1
     end
     var st: Buffer = raw_buffer_view(sa)
-    var prog: Buffer = buffer_new(prog_len)
-    copy_raw_to_buf_fast(st, prog, prog_ptr, prog_len)
+    var prog: Buffer = buffer_new(1)
+    if prog_len == -9002 then
+        prog = raw_buffer_view(prog_ptr)
+    else
+        if prog_len <= 0 or prog_len > 67108864 then
+            return -1
+        end
+        prog = buffer_new(prog_len)
+        copy_raw_to_buf_fast(st, prog, prog_ptr, prog_len)
+    end
     var d: Buffer = dlut.dlut_extract_from_lybc(prog, fid)
     if not dlut.dlut_ok(d) then
         return 0
@@ -5739,4 +5747,374 @@ export unsafe func qi_runtime_rt_microplan_build_raw(req_ptr: Int, req_len: Int,
     copy_buf_to_raw_fast(st, out_pkt_ptr, pkt, plen)
     copy_buf_to_raw_fast(st, out_pub32_ptr, pub32, 32)
     return plen
+end
+
+# =============================================================================
+# QI Single-Core Runtime Exports (`qi_runtime_rt_*`) — Slice 3: VM / JIT / Replay
+# Adds 13 exports (total 105 = 72 legacy + 33 qi_runtime_rt_*).
+# `prog_h` and `ws_h` are self-describing OS page handles (`[0]=len, [8]=cap`).
+# =============================================================================
+
+export unsafe func qi_runtime_rt_lybc_load_raw(raw_ptr: Int, raw_len: Int) -> Int
+    if raw_ptr == 0 or raw_len <= 0 or raw_len > 67108864 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var raw: Buffer = buffer_new(raw_len)
+    copy_raw_to_buf_fast(st, raw, raw_ptr, raw_len)
+    var prog: Buffer = kv.lybc_load_bytes(raw, raw_len)
+    if not kv.lybc_ok(prog) then
+        return 0
+    end
+    var plen: Int = buffer_len(prog)
+    var os_p: Int = fm.os_alloc_pages(plen + 32)
+    if os_p == 0 then
+        return 0
+    end
+    var hdr: Buffer = buffer_new(16)
+    store_int(hdr, 0, plen)
+    store_int(hdr, 8, plen)
+    copy_buf_to_raw_fast(st, os_p, hdr, 16)
+    copy_buf_to_raw_fast(st, os_p + 16, prog, plen)
+    return os_p
+end
+
+export unsafe func qi_runtime_rt_buf_free_raw(raw_p: Int) -> Int
+    if raw_p == 0 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var hdr: Buffer = buffer_new(16)
+    copy_raw_to_buf_fast(st, hdr, raw_p, 16)
+    var cap: Int = load_int(hdr, 8)
+    if cap < 0 or cap > 1073741824 then
+        return -1
+    end
+    return fm.os_free_pages(raw_p, cap + 32)
+end
+
+# kind: 0 = vm_ws_new() (16512B), 1 = vm_full_new_scaled(dyn_cap, scale)
+export unsafe func qi_runtime_rt_ws_new_raw(kind: Int, dyn_cap: Int, scale: Int) -> Int
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var sz: Int = 16512
+    if kind == 1 then
+        sz = kv.vm_full_calc_bytes(dyn_cap, scale)
+    end
+    if sz <= 0 or sz > 1073741824 then
+        return 0
+    end
+    var os_p: Int = fm.os_alloc_pages(sz + 32)
+    if os_p == 0 then
+        return 0
+    end
+    var hdr: Buffer = buffer_new(16)
+    store_int(hdr, 0, sz)
+    store_int(hdr, 8, sz)
+    copy_buf_to_raw_fast(st, os_p, hdr, 16)
+    if kind == 1 then
+        kv.vm_full_init_in_buf(raw_buffer_view(os_p), dyn_cap, scale)
+    end
+    return os_p
+end
+
+export unsafe func qi_runtime_rt_vm_full_calc_bytes_raw(dyn_cap: Int, scale: Int) -> Int
+    return kv.vm_full_calc_bytes(dyn_cap, scale)
+end
+
+export unsafe func qi_runtime_rt_lybc_find_fn_raw(prog_h: Int, name_ptr: Int, name_len: Int) -> Int
+    if prog_h == 0 or name_ptr == 0 or name_len <= 0 or name_len > 4096 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var nb: Buffer = buffer_new(name_len)
+    copy_raw_to_buf_fast(st, nb, name_ptr, name_len)
+    return kv.lybc_find_function(raw_buffer_view(prog_h), buffer_bytes(nb, 0, name_len))
+end
+
+# Descriptor (88B):
+#   [0] prog_h, [8] ws_h, [16] fid, [24] in_ptr, [32] in_len,
+#   [40] out_ptr, [48] out_cap, [56] out_written_ptr,
+#   [64] max_insts, [72] deadline_ms, [80] cancel_ptr
+export unsafe func qi_runtime_rt_lybc_exec_pod_raw(req_ptr: Int, req_len: Int) -> Int
+    if req_ptr == 0 or req_len < 88 then
+        return 1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(88)
+    copy_raw_to_buf_fast(st, req, req_ptr, 88)
+    var prog_h: Int = load_int(req, 0)
+    var ws_h: Int = load_int(req, 8)
+    var fid: Int = load_int(req, 16)
+    var in_ptr: Int = load_int(req, 24)
+    var in_len: Int = load_int(req, 32)
+    var out_ptr: Int = load_int(req, 40)
+    var out_cap: Int = load_int(req, 48)
+    var wb_ptr: Int = load_int(req, 56)
+    var max_insts: Int = load_int(req, 64)
+    var deadline_ms: Int = load_int(req, 72)
+    var cancel_ptr: Int = load_int(req, 80)
+    if prog_h == 0 or ws_h == 0 or in_len < 0 or out_cap < 0 or in_len > 16777216 or out_cap > 16777216 then
+        return 2
+    end
+    var in_b: Buffer = buffer_new(in_len + 1)
+    if in_len > 0 and in_ptr != 0 then
+        copy_raw_to_buf_fast(st, in_b, in_ptr, in_len)
+    end
+    var out_b: Buffer = buffer_new(out_cap + 1)
+    var wb: Buffer = buffer_new(8)
+    store_int(wb, 0, 0)
+    var cbox: Buffer = buffer_new(8)
+    buffer_set(cbox, 0, to_byte(0))
+    if cancel_ptr != 0 then
+        copy_raw_to_buf_fast(st, cbox, cancel_ptr, 1)
+    end
+    var rc: Int = kv.lybc_exec_pod(raw_buffer_view(prog_h), raw_buffer_view(ws_h), fid, in_b, 0, in_len, out_b, 0, out_cap, wb, max_insts, deadline_ms, cbox)
+    if out_ptr != 0 and out_cap > 0 then
+        var wn: Int = load_int(wb, 0)
+        if wn < 0 then
+            wn = 0
+        end
+        if wn > out_cap then
+            wn = out_cap
+        end
+        if wn > 0 then
+            copy_buf_to_raw_fast(st, out_ptr, out_b, wn)
+        end
+    end
+    if wb_ptr != 0 then
+        copy_buf_to_raw_fast(st, wb_ptr, wb, 8)
+    end
+    return rc
+end
+
+export unsafe func qi_runtime_rt_lybc_exec_noarg_raw(prog_h: Int, ws_h: Int, fid: Int, max_insts: Int, deadline_ms: Int, cancel_ptr: Int) -> Int
+    if prog_h == 0 or ws_h == 0 then
+        return 1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var cbox: Buffer = buffer_new(8)
+    buffer_set(cbox, 0, to_byte(0))
+    if cancel_ptr != 0 then
+        copy_raw_to_buf_fast(st, cbox, cancel_ptr, 1)
+    end
+    return kv.lybc_exec_noarg_full(raw_buffer_view(prog_h), raw_buffer_view(ws_h), fid, max_insts, deadline_ms, cbox)
+end
+
+# Descriptor (64B):
+#   [0] prog_h, [8] ws_h, [16] fid, [24] src_ptr, [32] src_len,
+#   [40] max_insts, [48] deadline_ms, [56] cancel_ptr
+# `out_desc24_ptr`: [0] ret_os_p (free via qi_runtime_rt_buf_free_raw), [8] rlen, [16] ret_tag
+export unsafe func qi_runtime_rt_lybc_exec_str_out_raw(req_ptr: Int, req_len: Int, out_desc24_ptr: Int) -> Int
+    if req_ptr == 0 or req_len < 64 or out_desc24_ptr == 0 then
+        return 1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(64)
+    copy_raw_to_buf_fast(st, req, req_ptr, 64)
+    var prog_h: Int = load_int(req, 0)
+    var ws_h: Int = load_int(req, 8)
+    var fid: Int = load_int(req, 16)
+    var src_ptr: Int = load_int(req, 24)
+    var src_len: Int = load_int(req, 32)
+    var max_insts: Int = load_int(req, 40)
+    var deadline_ms: Int = load_int(req, 48)
+    var cancel_ptr: Int = load_int(req, 56)
+    if prog_h == 0 or ws_h == 0 or src_len < 0 or src_len > 67108864 then
+        return 2
+    end
+    var src_b: Buffer = buffer_new(src_len + 1)
+    if src_len > 0 and src_ptr != 0 then
+        copy_raw_to_buf_fast(st, src_b, src_ptr, src_len)
+    end
+    var cbox: Buffer = buffer_new(8)
+    buffer_set(cbox, 0, to_byte(0))
+    if cancel_ptr != 0 then
+        copy_raw_to_buf_fast(st, cbox, cancel_ptr, 1)
+    end
+    var prog: Buffer = raw_buffer_view(prog_h)
+    var ws: Buffer = raw_buffer_view(ws_h)
+    var rc: Int = kv.lybc_exec_str_view(prog, ws, fid, src_b, 0, src_len, max_insts, deadline_ms, cbox)
+    var od: Buffer = buffer_new(24)
+    store_int(od, 0, 0)
+    store_int(od, 8, 0)
+    var rtag: Int = hp.vm_full_ret_tag(ws)
+    store_int(od, 16, rtag)
+    if rc == 0 and rtag == 4 then
+        var sid: Int = hp.vm_full_ret_val(ws)
+        var rlen: Int = hp.str_len_bytes(ws, sid)
+        if rlen >= 0 and rlen <= 268435456 then
+            var ret_os: Int = fm.os_alloc_pages(rlen + 32)
+            if ret_os != 0 then
+                var rhdr: Buffer = buffer_new(16)
+                store_int(rhdr, 0, rlen)
+                store_int(rhdr, 8, rlen)
+                copy_buf_to_raw_fast(st, ret_os, rhdr, 16)
+                if rlen > 0 then
+                    var _cp: Int = hp.str_copy_to_buf(ws, prog, src_b, sid, raw_buffer_view(ret_os), 0)
+                end
+                store_int(od, 0, ret_os)
+                store_int(od, 8, rlen)
+            end
+        end
+    end
+    copy_buf_to_raw_fast(st, out_desc24_ptr, od, 24)
+    return rc
+end
+
+export unsafe func qi_runtime_rt_hp_stdout_raw(ws_h: Int, dst_ptr: Int, dst_cap: Int) -> Int
+    if ws_h == 0 then
+        return 0
+    end
+    var ws: Buffer = raw_buffer_view(ws_h)
+    var slen: Int = hp.vm_full_stdout_len(ws)
+    if slen <= 0 or dst_ptr == 0 or dst_cap <= 0 then
+        return slen
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return slen
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var tmp: Buffer = buffer_new(slen)
+    var _sc: Int = hp.vm_full_stdout_copy(ws, tmp, 0)
+    var wn: Int = slen
+    if wn > dst_cap then
+        wn = dst_cap
+    end
+    copy_buf_to_raw_fast(st, dst_ptr, tmp, wn)
+    return slen
+end
+
+export unsafe func qi_runtime_rt_jit_compile_raw(prog_h: Int, fid: Int, out_jh_ptr: Int, out_jh_cap: Int) -> Int
+    if prog_h == 0 or fid < 0 or out_jh_ptr == 0 or out_jh_cap < 80 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var jh: Buffer = jit.jit_compile_lybc_fn(raw_buffer_view(prog_h), fid)
+    if not jit.jit_ok(jh) then
+        return 0
+    end
+    var jlen: Int = buffer_len(jh)
+    if jlen > out_jh_cap then
+        jit.jit_free(jh)
+        return -2
+    end
+    copy_buf_to_raw_fast(st, out_jh_ptr, jh, jlen)
+    return jlen
+end
+
+export unsafe func qi_runtime_rt_jit_free_raw(jh_ptr: Int, jh_len: Int) -> Int
+    if jh_ptr == 0 or jh_len < 80 or jh_len > 1024 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var jh: Buffer = buffer_new(jh_len)
+    copy_raw_to_buf_fast(st, jh, jh_ptr, jh_len)
+    jit.jit_free(jh)
+    copy_buf_to_raw_fast(st, jh_ptr, jh, jh_len)
+    return 0
+end
+
+# Overlap fallback only; descriptor (64B):
+#   [0] jh_ptr, [8] jh_len, [16] count, [24] in_ptr, [32] in_bytes, [40] out_ptr, [48] out_bytes, [56] max_insts_cancel_packed
+export unsafe func qi_runtime_rt_jit_exec_pod_batch_raw(req_ptr: Int, req_len: Int) -> Int
+    if req_ptr == 0 or req_len < 72 then
+        return 1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(72)
+    copy_raw_to_buf_fast(st, req, req_ptr, 72)
+    var jh_ptr: Int = load_int(req, 0)
+    var jh_len: Int = load_int(req, 8)
+    var count: Int = load_int(req, 16)
+    var in_ptr: Int = load_int(req, 24)
+    var in_bytes: Int = load_int(req, 32)
+    var out_ptr: Int = load_int(req, 40)
+    var out_bytes: Int = load_int(req, 48)
+    var max_ins: Int = load_int(req, 56)
+    var cancel_f: Int = load_int(req, 64)
+    if jh_ptr == 0 or jh_len < 80 or in_bytes < 0 or out_bytes < 0 then
+        return 2
+    end
+    var jh: Buffer = buffer_new(jh_len)
+    copy_raw_to_buf_fast(st, jh, jh_ptr, jh_len)
+    var in_b: Buffer = buffer_new(in_bytes + 1)
+    if in_bytes > 0 and in_ptr != 0 then
+        copy_raw_to_buf_fast(st, in_b, in_ptr, in_bytes)
+    end
+    var out_b: Buffer = buffer_new(out_bytes + 1)
+    var rc: Int = jit.jit_exec_pod_batch(jh, count, in_b, in_bytes, out_b, out_bytes, max_ins, cancel_f)
+    if rc == 0 and out_bytes > 0 and out_ptr != 0 then
+        copy_buf_to_raw_fast(st, out_ptr, out_b, out_bytes)
+    end
+    return rc
+end
+
+# Descriptor (48B): [0] prog_h, [8] dbuf_ptr, [16] dlen, [24] fid, [32] budget, [40] strict
+export unsafe func qi_runtime_rt_replay_rows_raw(req_ptr: Int, req_len: Int, out_stats_ptr: Int) -> Int
+    if req_ptr == 0 or req_len < 48 or out_stats_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(48)
+    copy_raw_to_buf_fast(st, req, req_ptr, 48)
+    var prog_h: Int = load_int(req, 0)
+    var dbuf_ptr: Int = load_int(req, 8)
+    var dlen: Int = load_int(req, 16)
+    var fid: Int = load_int(req, 24)
+    var budget: Int = load_int(req, 32)
+    var strict: Bool = load_int(req, 40) != 0
+    if prog_h == 0 or dbuf_ptr == 0 or dlen <= 0 or dlen > 268435456 then
+        return -1
+    end
+    var dbuf: Buffer = buffer_new(dlen + 1)
+    copy_raw_to_buf_fast(st, dbuf, dbuf_ptr, dlen)
+    var stats: Buffer = buffer_new(32)
+    var rc: Int = replay.run_rows(raw_buffer_view(prog_h), dbuf, 0, dlen, fid, budget, strict, stats)
+    copy_buf_to_raw_fast(st, out_stats_ptr, stats, 32)
+    return rc
 end

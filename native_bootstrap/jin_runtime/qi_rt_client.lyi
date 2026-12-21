@@ -37,6 +37,19 @@ import qmeta from "./qi_meta.lyi"
 #   [176] qi_runtime_rt_microplan_build_raw
 #   [184] qi_runtime_dlut_pcc_verify
 #   [192] qi_runtime_microplan_verify
+#   [200] qi_runtime_rt_lybc_load_raw
+#   [208] qi_runtime_rt_buf_free_raw
+#   [216] qi_runtime_rt_ws_new_raw
+#   [224] qi_runtime_rt_vm_full_calc_bytes_raw
+#   [232] qi_runtime_rt_lybc_find_fn_raw
+#   [240] qi_runtime_rt_lybc_exec_pod_raw
+#   [248] qi_runtime_rt_lybc_exec_noarg_raw
+#   [256] qi_runtime_rt_lybc_exec_str_out_raw
+#   [264] qi_runtime_rt_hp_stdout_raw
+#   [272] qi_runtime_rt_jit_compile_raw
+#   [280] qi_runtime_rt_jit_free_raw
+#   [288] qi_runtime_rt_jit_exec_pod_batch_raw
+#   [296] qi_runtime_rt_replay_rows_raw
 
 export func CAP_BMI1() -> Int
     return 1
@@ -177,7 +190,20 @@ func ensure_rt_tbl() -> Int
     var f_mpb: Int = c_symbol(dh, "qi_runtime_rt_microplan_build_raw")
     var f_dpv: Int = c_symbol(dh, "qi_runtime_dlut_pcc_verify")
     var f_mpv: Int = c_symbol(dh, "qi_runtime_microplan_verify")
-    if f_s256 == 0 or f_s512 == 0 or f_edv == 0 or f_edb == 0 or f_v3is == 0 or f_v3v == 0 or f_v3i == 0 or f_v3p == 0 or f_v2v == 0 or f_v2i == 0 or f_v2p == 0 or f_kg == 0 or f_sd == 0 or f_dex == 0 or f_djc == 0 or f_djf == 0 or f_dtl == 0 or f_dpg == 0 or f_dpa == 0 or f_mpb == 0 or f_dpv == 0 or f_mpv == 0 then
+    var f_ld: Int = c_symbol(dh, "qi_runtime_rt_lybc_load_raw")
+    var f_bf: Int = c_symbol(dh, "qi_runtime_rt_buf_free_raw")
+    var f_ws: Int = c_symbol(dh, "qi_runtime_rt_ws_new_raw")
+    var f_wcb: Int = c_symbol(dh, "qi_runtime_rt_vm_full_calc_bytes_raw")
+    var f_ffn: Int = c_symbol(dh, "qi_runtime_rt_lybc_find_fn_raw")
+    var f_ep: Int = c_symbol(dh, "qi_runtime_rt_lybc_exec_pod_raw")
+    var f_ena: Int = c_symbol(dh, "qi_runtime_rt_lybc_exec_noarg_raw")
+    var f_es: Int = c_symbol(dh, "qi_runtime_rt_lybc_exec_str_out_raw")
+    var f_hpo: Int = c_symbol(dh, "qi_runtime_rt_hp_stdout_raw")
+    var f_jc: Int = c_symbol(dh, "qi_runtime_rt_jit_compile_raw")
+    var f_jf: Int = c_symbol(dh, "qi_runtime_rt_jit_free_raw")
+    var f_je: Int = c_symbol(dh, "qi_runtime_rt_jit_exec_pod_batch_raw")
+    var f_rp: Int = c_symbol(dh, "qi_runtime_rt_replay_rows_raw")
+    if f_s256 == 0 or f_s512 == 0 or f_edv == 0 or f_edb == 0 or f_v3is == 0 or f_v3v == 0 or f_v3i == 0 or f_v3p == 0 or f_v2v == 0 or f_v2i == 0 or f_v2p == 0 or f_kg == 0 or f_sd == 0 or f_dex == 0 or f_djc == 0 or f_djf == 0 or f_dtl == 0 or f_dpg == 0 or f_dpa == 0 or f_mpb == 0 or f_dpv == 0 or f_mpv == 0 or f_ld == 0 or f_bf == 0 or f_ws == 0 or f_wcb == 0 or f_ffn == 0 or f_ep == 0 or f_ena == 0 or f_es == 0 or f_hpo == 0 or f_jc == 0 or f_jf == 0 or f_je == 0 or f_rp == 0 then
         c_close(dh)
         return 0
     end
@@ -186,7 +212,7 @@ func ensure_rt_tbl() -> Int
         c_close(dh)
         return 0
     end
-    var tmp: Buffer = buffer_new(216)
+    var tmp: Buffer = buffer_new(320)
     store_int(tmp, 0, 496)
     store_int(tmp, 8, 496)
     store_int(tmp, 16, dh)
@@ -214,7 +240,20 @@ func ensure_rt_tbl() -> Int
     store_int(tmp, 192, f_mpb)
     store_int(tmp, 200, f_dpv)
     store_int(tmp, 208, f_mpv)
-    var _cp: Int = fm.os_copy_buf_to_raw(raw, tmp, 0, 216)
+    store_int(tmp, 216, f_ld)
+    store_int(tmp, 224, f_bf)
+    store_int(tmp, 232, f_ws)
+    store_int(tmp, 240, f_wcb)
+    store_int(tmp, 248, f_ffn)
+    store_int(tmp, 256, f_ep)
+    store_int(tmp, 264, f_ena)
+    store_int(tmp, 272, f_es)
+    store_int(tmp, 280, f_hpo)
+    store_int(tmp, 288, f_jc)
+    store_int(tmp, 296, f_jf)
+    store_int(tmp, 304, f_je)
+    store_int(tmp, 312, f_rp)
+    var _cp: Int = fm.os_copy_buf_to_raw(raw, tmp, 0, 320)
     var prev: Int = 0
     unsafe do
         prev = raw_global_cas(qmeta.slot_rt_client_tbl(), 0, raw)
@@ -659,8 +698,13 @@ export func dlut_extract_from_lybc(prog: Buffer, fn_id: Int) -> Buffer
     var cap: Int = 262144
     var out: Buffer = buffer_new(cap)
     var args: Buffer = buffer_new(40)
-    store_int(args, 0, c_buffer_address(prog))
-    store_int(args, 8, buffer_len(prog))
+    if is_rt_handle(prog) then
+        store_int(args, 0, handle_raw_p(prog))
+        store_int(args, 8, -9002)
+    else
+        store_int(args, 0, c_buffer_address(prog))
+        store_int(args, 8, buffer_len(prog))
+    end
     store_int(args, 16, fn_id)
     store_int(args, 24, c_buffer_address(out))
     store_int(args, 32, cap)
@@ -883,5 +927,447 @@ export func microplan_verify(pkt: Buffer, pkt_len: Int, trusted_pub32: Buffer) -
     store_int(args, 0, c_buffer_address(pkt))
     store_int(args, 8, pkt_len)
     store_int(args, 16, c_buffer_address(trusted_pub32))
+    return c_call(fn_p, "qqqq", args)
+end
+
+# ---- VM / W^X JIT / Heap / Replay Wrappers (Slice 3) ----
+
+export func is_rt_handle(b: Buffer) -> Bool
+    return buffer_len(b) == 16 and load_int(b, 0) == -9002 and load_int(b, 8) != 0
+end
+
+export func handle_raw_p(b: Buffer) -> Int
+    if buffer_len(b) == 16 and load_int(b, 0) == -9002 then
+        return load_int(b, 8)
+    end
+    return 0
+end
+
+func make_rt_handle(raw_p: Int) -> Buffer
+    var h: Buffer = buffer_new(16)
+    store_int(h, 0, -9002)
+    store_int(h, 8, raw_p)
+    return h
+end
+
+export func buf_free(h: Buffer) -> Unit
+    if not is_rt_handle(h) then
+        return
+    end
+    var raw_p: Int = load_int(h, 8)
+    store_int(h, 0, 0)
+    store_int(h, 8, 0)
+    var fn_p: Int = rt_fn(208)
+    if fn_p != 0 and raw_p != 0 then
+        var args: Buffer = buffer_new(8)
+        store_int(args, 0, raw_p)
+        var _rc: Int = c_call(fn_p, "qq", args)
+    end
+end
+
+func raw_os_free(raw_p: Int) -> Unit
+    var fn_p: Int = rt_fn(208)
+    if fn_p != 0 and raw_p != 0 then
+        var args: Buffer = buffer_new(8)
+        store_int(args, 0, raw_p)
+        var _rc: Int = c_call(fn_p, "qq", args)
+    end
+end
+
+export func lybc_load_bytes(raw: Buffer, raw_len: Int) -> Buffer
+    var fn_p: Int = rt_fn(200)
+    if fn_p == 0 or raw_len <= 0 then
+        return buffer_new(1)
+    end
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(raw))
+    store_int(args, 8, raw_len)
+    var raw_p: Int = c_call(fn_p, "qqq", args)
+    if raw_p == 0 then
+        return buffer_new(1)
+    end
+    return make_rt_handle(raw_p)
+end
+
+export func lybc_ok(prog: Buffer) -> Bool
+    return is_rt_handle(prog)
+end
+
+export func lybc_fn_pod_in_bytes(prog: Buffer, fn_id: Int) -> Int
+    var raw_p: Int = handle_raw_p(prog)
+    if raw_p == 0 or fn_id < 0 then
+        return -1
+    end
+    var res: Int = -1
+    unsafe do
+        var pv: Buffer = raw_buffer_view(raw_p)
+        if fn_id < load_int(pv, 16) then
+            res = load_int(pv, load_int(pv, 80) + fn_id * 48 + 32)
+        end
+    end
+    return res
+end
+
+export func lybc_fn_pod_out_bytes(prog: Buffer, fn_id: Int) -> Int
+    var raw_p: Int = handle_raw_p(prog)
+    if raw_p == 0 or fn_id < 0 then
+        return -1
+    end
+    var res: Int = -1
+    unsafe do
+        var pv: Buffer = raw_buffer_view(raw_p)
+        if fn_id < load_int(pv, 16) then
+            res = load_int(pv, load_int(pv, 80) + fn_id * 48 + 40)
+        end
+    end
+    return res
+end
+
+export func vm_ws_new() -> Buffer
+    var fn_p: Int = rt_fn(216)
+    if fn_p == 0 then
+        return buffer_new(1)
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, 0)
+    store_int(args, 8, 0)
+    store_int(args, 16, 1)
+    var raw_p: Int = c_call(fn_p, "qqqq", args)
+    if raw_p == 0 then
+        return buffer_new(1)
+    end
+    return make_rt_handle(raw_p)
+end
+
+export func vm_full_new_scaled(dyn_cap: Int, scale: Int) -> Buffer
+    var fn_p: Int = rt_fn(216)
+    if fn_p == 0 then
+        return buffer_new(1)
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, 1)
+    store_int(args, 8, dyn_cap)
+    store_int(args, 16, scale)
+    var raw_p: Int = c_call(fn_p, "qqqq", args)
+    if raw_p == 0 then
+        return buffer_new(1)
+    end
+    return make_rt_handle(raw_p)
+end
+
+export func vm_ws_last_insts(ws: Buffer) -> Int
+    var raw_p: Int = handle_raw_p(ws)
+    if raw_p == 0 then
+        return 0
+    end
+    var v: Int = 0
+    unsafe do
+        v = load_int(raw_buffer_view(raw_p), 16392)
+    end
+    return v
+end
+
+export func vm_full_last_insts(ws: Buffer) -> Int
+    var raw_p: Int = handle_raw_p(ws)
+    if raw_p == 0 then
+        return 0
+    end
+    var v: Int = 0
+    unsafe do
+        v = load_int(raw_buffer_view(raw_p), 8)
+    end
+    return v
+end
+
+export func vm_full_calc_bytes(dyn_cap: Int, scale: Int) -> Int
+    var fn_p: Int = rt_fn(224)
+    if fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, dyn_cap)
+    store_int(args, 8, scale)
+    return c_call(fn_p, "qqq", args)
+end
+
+export func lybc_find_function(prog: Buffer, name: Bytes) -> Int
+    var raw_p: Int = handle_raw_p(prog)
+    var n: Int = byte_count(name)
+    var fn_p: Int = rt_fn(232)
+    if raw_p == 0 or n <= 0 or fn_p == 0 then
+        return -1
+    end
+    var nb: Buffer = buffer_new(n)
+    var _e: Int = copy_str_into(nb, 0, name)
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, raw_p)
+    store_int(args, 8, c_buffer_address(nb))
+    store_int(args, 16, n)
+    return c_call(fn_p, "qqqq", args)
+end
+
+export func lybc_exec_pod(
+    prog: Buffer, ws: Buffer, fn_id: Int,
+    in_buf: Buffer, in_off: Int, in_len: Int,
+    out_buf: Buffer, out_off: Int, out_cap: Int, out_written_box: Buffer,
+    max_instructions: Int, deadline_unix_ms: Int, cancel_box: Buffer
+) -> Int
+    var prog_p: Int = handle_raw_p(prog)
+    var ws_p: Int = handle_raw_p(ws)
+    var fn_p: Int = rt_fn(240)
+    if prog_p == 0 or ws_p == 0 or fn_p == 0 then
+        return 1
+    end
+    var req: Buffer = buffer_new(88)
+    store_int(req, 0, prog_p)
+    store_int(req, 8, ws_p)
+    store_int(req, 16, fn_id)
+    store_int(req, 24, c_buffer_address(in_buf) + in_off)
+    store_int(req, 32, in_len)
+    store_int(req, 40, c_buffer_address(out_buf) + out_off)
+    store_int(req, 48, out_cap)
+    store_int(req, 56, c_buffer_address(out_written_box))
+    store_int(req, 64, max_instructions)
+    store_int(req, 72, deadline_unix_ms)
+    store_int(req, 80, c_buffer_address(cancel_box))
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 88)
+    return c_call(fn_p, "qqq", args)
+end
+
+export func lybc_exec_noarg_full(
+    prog: Buffer, vm: Buffer, fn_id: Int,
+    max_instructions: Int, deadline_unix_ms: Int, cancel_box: Buffer
+) -> Int
+    var prog_p: Int = handle_raw_p(prog)
+    var ws_p: Int = handle_raw_p(vm)
+    var fn_p: Int = rt_fn(248)
+    if prog_p == 0 or ws_p == 0 or fn_p == 0 then
+        return 1
+    end
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, prog_p)
+    store_int(args, 8, ws_p)
+    store_int(args, 16, fn_id)
+    store_int(args, 24, max_instructions)
+    store_int(args, 32, deadline_unix_ms)
+    store_int(args, 40, c_buffer_address(cancel_box))
+    return c_call(fn_p, "qqqqqqq", args)
+end
+
+# Atomically runs `lybc_exec_str_view` and copies returned string (if tag == 4) into a fresh Buffer.
+# Writes `[0]=rlen, [8]=rtag` into `out_meta16`.
+export func lybc_exec_str_out(
+    prog: Buffer, vm: Buffer, fn_id: Int,
+    src_buf: Buffer, src_off: Int, src_len: Int,
+    max_instructions: Int, deadline_unix_ms: Int, cancel_box: Buffer,
+    out_meta16: Buffer, out_rc_box: Buffer
+) -> Buffer
+    store_int(out_meta16, 0, 0)
+    store_int(out_meta16, 8, 0)
+    var prog_p: Int = handle_raw_p(prog)
+    var ws_p: Int = handle_raw_p(vm)
+    var fn_p: Int = rt_fn(256)
+    if prog_p == 0 or ws_p == 0 or fn_p == 0 then
+        store_int(out_rc_box, 0, 1)
+        return buffer_new(1)
+    end
+    var req: Buffer = buffer_new(64)
+    store_int(req, 0, prog_p)
+    store_int(req, 8, ws_p)
+    store_int(req, 16, fn_id)
+    store_int(req, 24, c_buffer_address(src_buf) + src_off)
+    store_int(req, 32, src_len)
+    store_int(req, 40, max_instructions)
+    store_int(req, 48, deadline_unix_ms)
+    store_int(req, 56, c_buffer_address(cancel_box))
+    var od: Buffer = buffer_new(24)
+    store_int(od, 0, 0)
+    store_int(od, 8, 0)
+    store_int(od, 16, 0)
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 64)
+    store_int(args, 16, c_buffer_address(od))
+    var rc: Int = c_call(fn_p, "qqqq", args)
+    store_int(out_rc_box, 0, rc)
+    var ret_os: Int = load_int(od, 0)
+    var rlen: Int = load_int(od, 8)
+    store_int(out_meta16, 0, rlen)
+    store_int(out_meta16, 8, load_int(od, 16))
+    if ret_os == 0 then
+        return buffer_new(1)
+    end
+    var rbuf: Buffer = buffer_new(rlen + 16)
+    if rlen > 0 then
+        var _cp: Int = fm.os_copy_raw_to_buf(rbuf, 0, ret_os + 16, rlen)
+    end
+    raw_os_free(ret_os)
+    return rbuf
+end
+
+export func vm_full_stdout_len(ws: Buffer) -> Int
+    var ws_p: Int = handle_raw_p(ws)
+    var fn_p: Int = rt_fn(264)
+    if ws_p == 0 or fn_p == 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, ws_p)
+    store_int(args, 8, 0)
+    store_int(args, 16, 0)
+    return c_call(fn_p, "qqqq", args)
+end
+
+export func vm_full_stdout_copy(ws: Buffer, dst: Buffer, dst_off: Int) -> Int
+    var ws_p: Int = handle_raw_p(ws)
+    var fn_p: Int = rt_fn(264)
+    if ws_p == 0 or fn_p == 0 then
+        return 0
+    end
+    var cap: Int = buffer_len(dst) - dst_off
+    if cap <= 0 then
+        return 0
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, ws_p)
+    store_int(args, 8, c_buffer_address(dst) + dst_off)
+    store_int(args, 16, cap)
+    return c_call(fn_p, "qqqq", args)
+end
+
+export func jit_compile_lybc_fn(prog: Buffer, fn_id: Int) -> Buffer
+    var err_h: Buffer = buffer_new(88)
+    store_int(err_h, 0, -1)
+    var prog_p: Int = handle_raw_p(prog)
+    var fn_p: Int = rt_fn(272)
+    if prog_p == 0 or fn_p == 0 then
+        return err_h
+    end
+    var out: Buffer = buffer_new(128)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, prog_p)
+    store_int(args, 8, fn_id)
+    store_int(args, 16, c_buffer_address(out))
+    store_int(args, 24, 128)
+    var rn: Int = c_call(fn_p, "qqqqq", args)
+    if rn < 80 then
+        return err_h
+    end
+    var jh: Buffer = buffer_new(rn)
+    var i: Int = 0
+    while i + 8 <= rn do
+        store_int(jh, i, load_int(out, i))
+        i = i + 8
+    end
+    while i < rn do
+        buffer_set(jh, i, buffer_get(out, i))
+        i = i + 1
+    end
+    return jh
+end
+
+export func jit_ok(h: Buffer) -> Bool
+    return buffer_len(h) >= 80 and load_int(h, 0) == 0 and load_int(h, 8) != 0
+end
+
+export func jit_free(h: Buffer) -> Unit
+    if buffer_len(h) < 80 then
+        return
+    end
+    var fn_p: Int = rt_fn(280)
+    if fn_p == 0 then
+        return
+    end
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(h))
+    store_int(args, 8, buffer_len(h))
+    var _rc: Int = c_call(fn_p, "qqq", args)
+end
+
+# Zero-copy in-process fast path when `in_buf` and `out_buf` do not overlap.
+export func jit_exec_pod_batch(
+    h: Buffer, count: Int,
+    in_buf: Buffer, in_bytes: Int,
+    out_buf: Buffer, out_bytes: Int,
+    max_instructions: Int, cancel_flag: Int
+) -> Int
+    if not jit_ok(h) or count <= 0 then
+        return 1
+    end
+    var exp_in: Int = load_int(h, 32)
+    var exp_out: Int = load_int(h, 40)
+    if in_bytes < count * exp_in or out_bytes < count * exp_out then
+        return 2
+    end
+    var need_in: Int = count * exp_in
+    var need_out: Int = count * exp_out
+    var in_p: Int = c_buffer_address(in_buf)
+    var out_p: Int = c_buffer_address(out_buf)
+    var direct: Bool = (need_in == 0) or (need_out == 0) or (in_p + need_in <= out_p) or (out_p + need_out <= in_p)
+    if direct then
+        var rx_ptr: Int = load_int(h, 8)
+        var c_ctx: Int = load_int(h, 64)
+        var rc_d: Int = 0
+        unsafe do
+            var hdr: Buffer = raw_buffer_view(c_ctx + 32)
+            store_int(hdr, 0, in_p)
+            store_int(hdr, 8, out_p)
+            store_int(hdr, 16, exp_in)
+            store_int(hdr, 24, exp_out)
+            store_int(hdr, 32, max_instructions)
+            store_int(hdr, 40, c_ctx + 120)
+            store_int(hdr, 48, count)
+            store_int(hdr, 56, 0)
+            store_int(hdr, 64, c_ctx + 256)
+            store_int(hdr, 104, 16777216)
+            buffer_set(hdr, 72, to_byte(bit_and(cancel_flag, 255)))
+            var args_d: Buffer = raw_buffer_view(c_ctx)
+            rc_d = c_call(rx_ptr, "qq", args_d)
+        end
+        return rc_d
+    end
+    var fn_p: Int = rt_fn(288)
+    if fn_p == 0 then
+        return 1
+    end
+    var req: Buffer = buffer_new(72)
+    store_int(req, 0, c_buffer_address(h))
+    store_int(req, 8, buffer_len(h))
+    store_int(req, 16, count)
+    store_int(req, 24, in_p)
+    store_int(req, 32, in_bytes)
+    store_int(req, 40, out_p)
+    store_int(req, 48, out_bytes)
+    store_int(req, 56, max_instructions)
+    store_int(req, 64, cancel_flag)
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 72)
+    return c_call(fn_p, "qqq", args)
+end
+
+export func replay_run_rows(prog: Buffer, dbuf: Buffer, doff: Int, dlen: Int, fid: Int, budget: Int, strict: Bool, out_stats: Buffer) -> Int
+    var prog_p: Int = handle_raw_p(prog)
+    var fn_p: Int = rt_fn(296)
+    if prog_p == 0 or fn_p == 0 then
+        return -1
+    end
+    var req: Buffer = buffer_new(48)
+    store_int(req, 0, prog_p)
+    store_int(req, 8, c_buffer_address(dbuf) + doff)
+    store_int(req, 16, dlen)
+    store_int(req, 24, fid)
+    store_int(req, 32, budget)
+    if strict then
+        store_int(req, 40, 1)
+    else
+        store_int(req, 40, 0)
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 48)
+    store_int(args, 16, c_buffer_address(out_stats))
     return c_call(fn_p, "qqqq", args)
 end

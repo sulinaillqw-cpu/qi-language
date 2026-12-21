@@ -14,8 +14,6 @@ module qi_cli_ext_v28 version 1
 import fm from "std/file_mmap.lyi"
 import fs from "std/fs_os.lyi"
 import bb from "std/bytes_builder.lyi"
-import kv from "std/qi_vm_kernel_fast.lyi"
-import jit from "std/qi_v17_jit_x64.lyi"
 import rt from "./qi_rt_client.lyi"
 import qmeta from "./qi_meta.lyi"
 
@@ -553,20 +551,21 @@ func fuzz_edge_val(idx: Int, rng: Buffer) -> Int
 end
 
 export func cmd_fuzz_prog(prog: Buffer, fn_name: Bytes, iters: Int, seed: Int, max_insts: Int, as_json: Bool) -> Int
-    var fid: Int = kv.lybc_find_function(prog, fn_name)
+    var fid: Int = rt.lybc_find_function(prog, fn_name)
     if fid < 0 then
         err_ln(concat2("ERR: function not found for fuzz: ", fn_name))
         return 1
     end
-    var ib: Int = kv.lybc_fn_pod_in_bytes(prog, fid)
-    var ob: Int = kv.lybc_fn_pod_out_bytes(prog, fid)
+    var ib: Int = rt.lybc_fn_pod_in_bytes(prog, fid)
+    var ob: Int = rt.lybc_fn_pod_out_bytes(prog, fid)
     var rng: Buffer = buffer_new(8)
     if seed == 0 then
         store_int(rng, 0, 123456789)
     else
         store_int(rng, 0, seed)
     end
-    var ws: Buffer = kv.vm_ws_new()
+    var ws: Buffer = rt.vm_ws_new()
+    var vm_f: Buffer = buffer_new(1)
     var wb: Buffer = buffer_new(8)
     var cbox: Buffer = buffer_new(1)
     buffer_set(cbox, 0, to_byte(0))
@@ -593,10 +592,12 @@ export func cmd_fuzz_prog(prog: Buffer, fn_name: Bytes, iters: Int, seed: Int, m
         end
         var rc: Int = 0
         if ib >= 0 and ob >= 0 then
-            rc = kv.lybc_exec_pod(prog, ws, fid, in_b, 0, ib, out_b, 0, ob, wb, max_insts, 0, cbox)
+            rc = rt.lybc_exec_pod(prog, ws, fid, in_b, 0, ib, out_b, 0, ob, wb, max_insts, 0, cbox)
         else
-            var vm_f: Buffer = kv.vm_full_new_scaled(65536, 1)
-            rc = kv.lybc_exec_noarg_full(prog, vm_f, fid, max_insts, 0, cbox)
+            if not rt.is_rt_handle(vm_f) then
+                vm_f = rt.vm_full_new_scaled(65536, 1)
+            end
+            rc = rt.lybc_exec_noarg_full(prog, vm_f, fid, max_insts, 0, cbox)
         end
         if rc == 0 then
             ok_cnt = ok_cnt + 1
@@ -609,6 +610,8 @@ export func cmd_fuzz_prog(prog: Buffer, fn_name: Bytes, iters: Int, seed: Int, m
         end
         i = i + 1
     end
+    rt.buf_free(ws)
+    rt.buf_free(vm_f)
     var dt_ms: Int = (monotonic_ns() - t0) / 1000000
     if as_json then
         var j: Buffer = b_new(384)

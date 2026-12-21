@@ -6,17 +6,13 @@ module qi_native_cli_v2 version 1
 # + 100% Pure Qi Self-Hosted Bilingual Compiler (`qic_v2.lybc`, SHA-256 C2==C3 Fixpoint)
 # =============================================================================
 
-import replay from "./qi_replay.lyi"
 import scan from "./qi_hanzi_scan.lyi"
 import columns from "./qi_columns.lyi"
 import fm from "std/file_mmap.lyi"
 import fs from "std/fs_os.lyi"
 import rt from "./qi_rt_client.lyi"
-import hp from "std/jin_qi_vm_heap.lyi"
 import jqn from "std/jqn_transport.lyi"
 import nsr from "std/jin_ns_ring.lyi"
-import kv from "std/qi_vm_kernel_fast.lyi"
-import jit from "std/qi_v17_jit_x64.lyi"
 import hz from "std/qi_hanzi5_soa.lyi"
 import hzdoc from "std/hzdoc_codec.lyi"
 import ctx from "std/hzdoc_context.lyi"
@@ -1243,8 +1239,10 @@ func compile_entry_to_lybc_smart(
                         var cbuf: Buffer = read_file_buf(cpath, clb)
                         var clen: Int = load_int(clb, 0)
                         if clen > 32 then
-                            var chk_p: Buffer = kv.lybc_load_bytes(cbuf, clen)
-                            if kv.lybc_ok(chk_p) then
+                            var chk_p: Buffer = rt.lybc_load_bytes(cbuf, clen)
+                            var ok_chk_p: Bool = rt.lybc_ok(chk_p)
+                            rt.buf_free(chk_p)
+                            if ok_chk_p then
                                 store_int(out_len_box, 0, clen)
                                 return cbuf
                             end
@@ -1261,8 +1259,10 @@ func compile_entry_to_lybc_smart(
                     var linked_bin: Buffer = qlib.qlib_link_user_lybc(qbuf, used_csv, stub_bin, stub_len, link_lb)
                     var linked_len: Int = load_int(link_lb, 0)
                     if linked_len > 32 then
-                        var chk_l: Buffer = kv.lybc_load_bytes(linked_bin, linked_len)
-                        if kv.lybc_ok(chk_l) then
+                        var chk_l: Buffer = rt.lybc_load_bytes(linked_bin, linked_len)
+                        var ok_chk_l: Bool = rt.lybc_ok(chk_l)
+                        rt.buf_free(chk_l)
+                        if ok_chk_l then
                             if use_c and byte_count(cpath) > 0 then
                                 var tmp_p: Bytes = concat2(cpath, ".tmp")
                                 if fm.write_file_overwrite(tmp_p, buffer_bytes(linked_bin, 0, linked_len)) == 0 then
@@ -1571,14 +1571,14 @@ func load_qic_v2_prog_vm() -> Buffer
         err_ln("ERR: cannot read qic_v2.lybc")
         return buffer_new(8)
     end
-    return kv.lybc_load_bytes(raw, n)
+    return rt.lybc_load_bytes(raw, n)
 end
 
 func qic_prog_ok(qic_prog: Buffer) -> Bool
     if buffer_len(qic_prog) == 16 and load_int(qic_prog, 0) == -9001 then
         return true
     end
-    return kv.lybc_ok(qic_prog)
+    return rt.lybc_ok(qic_prog)
 end
 
 func load_qic_v2_prog() -> Buffer
@@ -1631,10 +1631,10 @@ func invoke_qic_str_fn(qic_prog: Buffer, fn_name: Bytes, src_buf: Buffer, src_le
         store_int(out_len_box, 0, load_int(rlb, 0))
         return obuf
     end
-    if not kv.lybc_ok(qic_prog) then
+    if not rt.lybc_ok(qic_prog) then
         return buffer_new(1)
     end
-    var fid: Int = kv.lybc_find_function(qic_prog, fn_name)
+    var fid: Int = rt.lybc_find_function(qic_prog, fn_name)
     if fid < 0 then
         return buffer_new(1)
     end
@@ -1654,22 +1654,25 @@ func invoke_qic_str_fn(qic_prog: Buffer, fn_name: Bytes, src_buf: Buffer, src_le
             end
         end
     end
-    var ws: Buffer = kv.vm_full_new_scaled(dyn_cap, scale)
+    var ws: Buffer = rt.vm_full_new_scaled(dyn_cap, scale)
     var cbox: Buffer = buffer_new(8)
     buffer_set(cbox, 0, to_byte(0))
-    var rc: Int = kv.lybc_exec_str_view(qic_prog, ws, fid, src_buf, 0, src_len, 2000000000, 0, cbox)
+    var meta16: Buffer = buffer_new(16)
+    var rcb: Buffer = buffer_new(8)
+    var rbuf: Buffer = rt.lybc_exec_str_out(qic_prog, ws, fid, src_buf, 0, src_len, 2000000000, 0, cbox, meta16, rcb)
+    var rc: Int = load_int(rcb, 0)
     if rc == 4 and scale < 64 then
-        ws = kv.vm_full_new_scaled(67108864, 64)
-        rc = kv.lybc_exec_str_view(qic_prog, ws, fid, src_buf, 0, src_len, 2000000000, 0, cbox)
+        rt.buf_free(ws)
+        ws = rt.vm_full_new_scaled(67108864, 64)
+        rbuf = rt.lybc_exec_str_out(qic_prog, ws, fid, src_buf, 0, src_len, 2000000000, 0, cbox, meta16, rcb)
+        rc = load_int(rcb, 0)
     end
+    rt.buf_free(ws)
     if rc != 0 then
         store_int(out_len_box, 0, 0 - rc)
         return buffer_new(1)
     end
-    var ret_sid: Int = hp.vm_full_ret_val(ws)
-    var rlen: Int = hp.str_len_bytes(ws, ret_sid)
-    var rbuf: Buffer = buffer_new(rlen + 16)
-    var _cp: Int = hp.str_copy_to_buf(ws, qic_prog, src_buf, ret_sid, rbuf, 0)
+    var rlen: Int = load_int(meta16, 0)
     store_int(out_len_box, 0, rlen)
     return rbuf
 end
@@ -1827,8 +1830,8 @@ func compile_buf_to_prog_cached(src_buf: Buffer, src_len: Int, no_cache: Bool, o
             var cbuf: Buffer = read_file_buf(cpath, clb)
             var clen: Int = load_int(clb, 0)
             if clen > 32 then
-                var chk_p: Buffer = kv.lybc_load_bytes(cbuf, clen)
-                if kv.lybc_ok(chk_p) then
+                var chk_p: Buffer = rt.lybc_load_bytes(cbuf, clen)
+                if rt.lybc_ok(chk_p) then
                     store_int(out_len_box, 0, clen)
                     return chk_p
                 end
@@ -1848,7 +1851,7 @@ func compile_buf_to_prog_cached(src_buf: Buffer, src_len: Int, no_cache: Bool, o
             var _rn: Int = fs.fs_atomic_rename(tmp_p, cpath)
         end
     end
-    return kv.lybc_load_bytes(bin, blen)
+    return rt.lybc_load_bytes(bin, blen)
 end
 
 func compile_buf_to_lybc_cached(src_buf: Buffer, src_len: Int, no_cache: Bool, out_len_box: Buffer) -> Buffer
@@ -1863,8 +1866,10 @@ func compile_buf_to_lybc_cached(src_buf: Buffer, src_len: Int, no_cache: Bool, o
             var cbuf: Buffer = read_file_buf(cpath, clb)
             var clen: Int = load_int(clb, 0)
             if clen > 32 then
-                var chk_p: Buffer = kv.lybc_load_bytes(cbuf, clen)
-                if kv.lybc_ok(chk_p) then
+                var chk_p: Buffer = rt.lybc_load_bytes(cbuf, clen)
+                var ok_chk_l2: Bool = rt.lybc_ok(chk_p)
+                rt.buf_free(chk_p)
+                if ok_chk_l2 then
                     store_int(out_len_box, 0, clen)
                     return cbuf
                 end
@@ -2027,7 +2032,7 @@ end
 func replay_workers(limits: Buffer, requested: Int, size: Int) -> Int
     var units: Int = size
     if requested == 0 then units = size / 32768 end
-    return plan_workers(limits, requested, units, kv.vm_full_calc_bytes(2097152, 2) + 8388608)
+    return plan_workers(limits, requested, units, rt.vm_full_calc_bytes(2097152, 2) + 8388608)
 end
 
 func cpu_info() -> Int
@@ -2057,7 +2062,7 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
             err_ln("ERR: cannot read artifact")
             return 2
         end
-        prog = kv.lybc_load_bytes(abuf, alen)
+        prog = rt.lybc_load_bytes(abuf, alen)
     else
         var blb: Buffer = buffer_new(8)
         var bin: Buffer = compile_entry_to_lybc_smart(src_path, default_opt_prefix(), no_cache, no_qlib, blb)
@@ -2069,9 +2074,9 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
         if blen <= 0 then
             return 3
         end
-        prog = kv.lybc_load_bytes(bin, blen)
+        prog = rt.lybc_load_bytes(bin, blen)
     end
-    if not kv.lybc_ok(prog) then
+    if not rt.lybc_ok(prog) then
         err_ln("ERR: invalid .lybc program")
         return 4
     end
@@ -2105,22 +2110,26 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
         if k32_hj != 0 and jworker_fn != 0 then
             var t_exec_p: Int = monotonic_ns()
             var prog_sz_j: Buffer = buffer_new(8)
-            var prog_os_j: Int = persist_buf_os(prog,prog_sz_j)
+            var prog_owned_j: Bool = not rt.is_rt_handle(prog)
+            var prog_os_j: Int = rt.handle_raw_p(prog)
+            if prog_owned_j then
+                prog_os_j = persist_buf_os(prog, prog_sz_j)
+            end
             var dbuf_os_j: Int = shared_pages
             if dbuf_os_j == 0 then
                 err_ln("ERR: shared replay buffer unavailable")
                 c_close(k32_hj)
                 c_close(dll_hj)
-                if prog_os_j != 0 then
+                if prog_owned_j and prog_os_j != 0 then
                     var freed_prog: Int = fm.os_free_pages(prog_os_j,load_int(prog_sz_j,0))
                 end
                 return 5
             end
-            var def_fid_j: Int = kv.lybc_find_function(prog, default_fn)
+            var def_fid_j: Int = rt.lybc_find_function(prog, default_fn)
             var wctx_sz_j: Int = n_workers * 64 + 64
             var wctx_os_j: Int = fm.os_alloc_pages(wctx_sz_j)
             if prog_os_j == 0 or wctx_os_j == 0 then
-                if prog_os_j != 0 then
+                if prog_owned_j and prog_os_j != 0 then
                     var fp: Int = fm.os_free_pages(prog_os_j,load_int(prog_sz_j,0))
                 end
                 if wctx_os_j != 0 then
@@ -2196,7 +2205,9 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
             end
             var _fj1: Int = fm.os_free_pages(wctx_os_j, wctx_sz_j)
             var _fj2: Int = fm.os_free_pages(shared_pages,dlen + 32)
-            var _fj3: Int = fm.os_free_pages(prog_os_j,load_int(prog_sz_j,0))
+            if prog_owned_j then
+                var _fj3: Int = fm.os_free_pages(prog_os_j,load_int(prog_sz_j,0))
+            end
             c_close(k32_hj)
             c_close(dll_hj)
             var exec_us_p: Int = (monotonic_ns() - t_exec_p) / 1000
@@ -2252,7 +2263,8 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
 
     var t_exec0: Int = monotonic_ns()
     var stats: Buffer = buffer_new(32)
-    var rc_rows: Int = replay.run_rows(prog, dbuf, 0, dlen, kv.lybc_find_function(prog, default_fn), 5000000, strict, stats)
+    var rc_rows: Int = rt.replay_run_rows(prog, dbuf, 0, dlen, rt.lybc_find_function(prog, default_fn), 5000000, strict, stats)
+    rt.buf_free(prog)
     if shared_pages != 0 then
         var released_data: Int = fm.os_free_pages(shared_pages,dlen + 32)
     end
@@ -2315,12 +2327,12 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, na
         err_ln("ERR: cannot read .lybc artifact")
         return 2
     end
-    var prog: Buffer = kv.lybc_load_bytes(raw, n)
-    if not kv.lybc_ok(prog) then
+    var prog: Buffer = rt.lybc_load_bytes(raw, n)
+    if not rt.lybc_ok(prog) then
         err_ln("ERR: invalid .lybc artifact")
         return 3
     end
-    var fid: Int = kv.lybc_find_function(prog, fn_name)
+    var fid: Int = rt.lybc_find_function(prog, fn_name)
     if fid < 0 then
         err_ln(concat2("ERR: function not found: ", fn_name))
         return 4
@@ -2337,8 +2349,8 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, na
         store_int(in_b, 8, a1)
         var out_b: Buffer = buffer_new(256)
         var wb: Buffer = buffer_new(8)
-        var ws: Buffer = kv.vm_ws_new()
-        var rc_p: Int = kv.lybc_exec_pod(prog, ws, fid, in_b, 0, nargs * 8, out_b, 0, 256, wb, max_ins, deadline_ms, cbox)
+        var ws: Buffer = rt.vm_ws_new()
+        var rc_p: Int = rt.lybc_exec_pod(prog, ws, fid, in_b, 0, nargs * 8, out_b, 0, 256, wb, max_ins, deadline_ms, cbox)
         if rc_p != 0 then
             err_ln(concat2("ERR_VM rc=", int_bytes(rc_p)))
             return 10 + rc_p
@@ -2355,16 +2367,19 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, na
         end
         return 0
     end
-    var ws0: Buffer = kv.vm_full_new_scaled(4194304, 4)
-    var rc: Int = kv.lybc_exec_noarg_full(prog, ws0, fid, max_ins, deadline_ms, cbox)
-    var slen: Int = hp.vm_full_stdout_len(ws0)
+    var ws0: Buffer = rt.vm_full_new_scaled(4194304, 4)
+    var rc: Int = rt.lybc_exec_noarg_full(prog, ws0, fid, max_ins, deadline_ms, cbox)
+    var slen: Int = rt.vm_full_stdout_len(ws0)
     if rc == 0 and slen > 0 then
         var sbuf: Buffer = buffer_new(slen + 16)
-        var _sc: Int = hp.vm_full_stdout_copy(ws0, sbuf, 0)
+        var _sc: Int = rt.vm_full_stdout_copy(ws0, sbuf, 0)
         out_s(buffer_bytes(sbuf, 0, slen))
     end
+    var li_ws0: Int = rt.vm_full_last_insts(ws0)
+    rt.buf_free(ws0)
+    rt.buf_free(prog)
     if rc != 0 then
-        err_ln(concat3("ERR_VM rc=", int_bytes(rc), concat2(" insts=", int_bytes(load_int(ws0, 8)))))
+        err_ln(concat3("ERR_VM rc=", int_bytes(rc), concat2(" insts=", int_bytes(li_ws0))))
         return 10 + rc
     end
     return 0
@@ -2404,12 +2419,12 @@ func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: I
         end
         return 3
     end
-    var prog: Buffer = kv.lybc_load_bytes(bin, blen)
-    if not kv.lybc_ok(prog) then
+    var prog: Buffer = rt.lybc_load_bytes(bin, blen)
+    if not rt.lybc_ok(prog) then
         err_ln("ERR: compiled .lybc load failed")
         return 4
     end
-    var fid: Int = kv.lybc_find_function(prog, fn_name)
+    var fid: Int = rt.lybc_find_function(prog, fn_name)
     if fid < 0 then
         err_ln(concat2("ERR: function not found: ", fn_name))
         return 5
@@ -2421,28 +2436,32 @@ func cmd_run_source(src_path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: I
     var t_p3: Int = monotonic_ns()
     # Cold-start optimization (v2.8.5): start with slim 4.5 MiB VM (scale=1, ~3,500 fewer OS page faults!)
     # and auto-escalate to 18 MiB (scale=4) ONLY if program hits heap/string cap (rc == 4)!
-    var ws: Buffer = kv.vm_full_new_scaled(262144, 1)
+    var ws: Buffer = rt.vm_full_new_scaled(262144, 1)
     var cbox: Buffer = buffer_new(8)
     buffer_set(cbox, 0, to_byte(0))
     var t_p4: Int = monotonic_ns()
-    var rc: Int = kv.lybc_exec_noarg_full(prog, ws, fid, max_ins, deadline_ms, cbox)
-    if rc == 4 and load_int(ws, 8) < max_ins then
-        ws = kv.vm_full_new_scaled(4194304, 4)
-        rc = kv.lybc_exec_noarg_full(prog, ws, fid, max_ins, deadline_ms, cbox)
+    var rc: Int = rt.lybc_exec_noarg_full(prog, ws, fid, max_ins, deadline_ms, cbox)
+    if rc == 4 and rt.vm_full_last_insts(ws) < max_ins then
+        rt.buf_free(ws)
+        ws = rt.vm_full_new_scaled(4194304, 4)
+        rc = rt.lybc_exec_noarg_full(prog, ws, fid, max_ins, deadline_ms, cbox)
     end
     var t_p5: Int = monotonic_ns()
-    var slen_o: Int = hp.vm_full_stdout_len(ws)
+    var slen_o: Int = rt.vm_full_stdout_len(ws)
     if rc == 0 and slen_o > 0 then
         var sbuf_o: Buffer = buffer_new(slen_o + 16)
-        var _sc: Int = hp.vm_full_stdout_copy(ws, sbuf_o, 0)
+        var _sc: Int = rt.vm_full_stdout_copy(ws, sbuf_o, 0)
         out_s(buffer_bytes(sbuf_o, 0, slen_o))
     end
     var pbuf_env: Buffer = buffer_new(32)
     if fs.fs_getenv("QI_BOOT_PROFILE", pbuf_env) > 0 then
         err_ln(concat3("BOOT_PROFILE bundle_us=", int_bytes((t_p1 - t_p0) / 1000), concat3(" compile_us=", int_bytes((t_p2 - t_p1) / 1000), concat3(" load_us=", int_bytes((t_p3 - t_p2) / 1000), concat3(" vm_alloc_us=", int_bytes((t_p4 - t_p3) / 1000), concat2(" exec_us=", int_bytes((t_p5 - t_p4) / 1000)))))))
     end
+    var li_ws: Int = rt.vm_full_last_insts(ws)
+    rt.buf_free(ws)
+    rt.buf_free(prog)
     if rc != 0 then
-        err_ln(concat3("ERR_VM rc=", int_bytes(rc), concat2(" insts=", int_bytes(load_int(ws, 8)))))
+        err_ln(concat3("ERR_VM rc=", int_bytes(rc), concat2(" insts=", int_bytes(li_ws))))
         return 10 + rc
     end
     return 0
@@ -2453,7 +2472,7 @@ func cmd_bench(target_path: Bytes, fn_name: Bytes, iters: Int, arg0: Int, force_
     if ends_with(target_path, ".lybc") then
         var lb: Buffer = buffer_new(8)
         var raw: Buffer = read_file_buf(target_path, lb)
-        prog = kv.lybc_load_bytes(raw, load_int(lb, 0))
+        prog = rt.lybc_load_bytes(raw, load_int(lb, 0))
     else
         var slb: Buffer = buffer_new(8)
         var sbuf: Buffer = build_bundled_source(target_path, default_opt_prefix(), slb)
@@ -2463,11 +2482,11 @@ func cmd_bench(target_path: Bytes, fn_name: Bytes, iters: Int, arg0: Int, force_
             return 3
         end
     end
-    if not kv.lybc_ok(prog) then
+    if not rt.lybc_ok(prog) then
         err_ln("ERR: invalid program")
         return 4
     end
-    var fid: Int = kv.lybc_find_function(prog, fn_name)
+    var fid: Int = rt.lybc_find_function(prog, fn_name)
     if fid < 0 then
         err_ln(concat2("ERR: function not found: ", fn_name))
         return 5
@@ -2482,22 +2501,22 @@ func cmd_bench(target_path: Bytes, fn_name: Bytes, iters: Int, arg0: Int, force_
     var used_jit: Int = 0
     var jh: Buffer = buffer_new(1)
     if not force_vm then
-        jh = jit.jit_compile_lybc_fn(prog, fid)
-        if jit.jit_ok(jh) then
+        jh = rt.jit_compile_lybc_fn(prog, fid)
+        if rt.jit_ok(jh) then
             used_jit = 1
         end
     end
-    var ws: Buffer = kv.vm_ws_new()
+    var ws: Buffer = rt.vm_ws_new()
     var t0: Int = monotonic_ns()
     var i: Int = 0
     var last_rc: Int = 0
     var total_insts: Int = 0
     while i < iters do
         if used_jit == 1 then
-            last_rc = jit.jit_exec_pod_batch(jh, 1, in_b, 64, out_b, 64, 50000000, 0)
+            last_rc = rt.jit_exec_pod_batch(jh, 1, in_b, 64, out_b, 64, 50000000, 0)
         else
-            last_rc = kv.lybc_exec_pod(prog, ws, fid, in_b, 0, 8, out_b, 0, 64, wb, 50000000, 0, cbox)
-            total_insts = total_insts + kv.vm_ws_last_insts(ws)
+            last_rc = rt.lybc_exec_pod(prog, ws, fid, in_b, 0, 8, out_b, 0, 64, wb, 50000000, 0, cbox)
+            total_insts = total_insts + rt.vm_ws_last_insts(ws)
         end
         if last_rc != 0 then
             break
@@ -2506,8 +2525,10 @@ func cmd_bench(target_path: Bytes, fn_name: Bytes, iters: Int, arg0: Int, force_
     end
     var dt_ns: Int = monotonic_ns() - t0
     if used_jit == 1 then
-        jit.jit_free(jh)
+        rt.jit_free(jh)
     end
+    rt.buf_free(ws)
+    rt.buf_free(prog)
     if dt_ns <= 0 then
         dt_ns = 1
     end
@@ -2590,7 +2611,7 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
     var used_len_t: Buffer = buffer_new(8)
     var st_t: Buffer = buffer_new(8)
     var qslb_t: Buffer = buffer_new(8)
-    var ws_cached: Buffer = kv.vm_full_new_scaled(4194304, 4)
+    var ws_cached: Buffer = rt.vm_full_new_scaled(4194304, 4)
     var cbox_cached: Buffer = buffer_new(8)
     buffer_set(cbox_cached, 0, to_byte(0))
     var passed: Int = 0
@@ -2634,8 +2655,8 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
                                     var cbuf_qt: Buffer = read_file_buf(cpath_qt, clb_qt)
                                     var clen_qt: Int = load_int(clb_qt, 0)
                                     if clen_qt > 32 then
-                                        p_qt = kv.lybc_load_bytes(cbuf_qt, clen_qt)
-                                        ok_qt = kv.lybc_ok(p_qt)
+                                        p_qt = rt.lybc_load_bytes(cbuf_qt, clen_qt)
+                                        ok_qt = rt.lybc_ok(p_qt)
                                     end
                                 end
                             end
@@ -2653,8 +2674,8 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
                                         var lbin_qt: Buffer = qlib.qlib_link_user_lybc(qbuf_t, buffer_bytes(used_csv_t, 0, load_int(used_len_t, 0)), sbin_qt, slen_qt, llb_qt)
                                         var llen_qt: Int = load_int(llb_qt, 0)
                                         if llen_qt > 32 then
-                                            p_qt = kv.lybc_load_bytes(lbin_qt, llen_qt)
-                                            if kv.lybc_ok(p_qt) then
+                                            p_qt = rt.lybc_load_bytes(lbin_qt, llen_qt)
+                                            if rt.lybc_ok(p_qt) then
                                                 ok_qt = true
                                                 if use_c and byte_count(cpath_qt) > 0 then
                                                     var tmp_qt: Bytes = concat2(cpath_qt, ".tmp")
@@ -2669,9 +2690,9 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
                             end
                             if ok_qt then
                                 qlib_done = true
-                                var fid_qt: Int = kv.lybc_find_function(p_qt, "main")
+                                var fid_qt: Int = rt.lybc_find_function(p_qt, "main")
                                 if fid_qt >= 0 then
-                                    var rc_qt: Int = kv.lybc_exec_noarg_full(p_qt, ws_cached, fid_qt, 200000000, 0, cbox_cached)
+                                    var rc_qt: Int = rt.lybc_exec_noarg_full(p_qt, ws_cached, fid_qt, 200000000, 0, cbox_cached)
                                     if rc_qt == 0 then
                                         passed = passed + 1
                                     else
@@ -2680,6 +2701,7 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
                                 else
                                     failed = failed + 1
                                 end
+                                rt.buf_free(p_qt)
                             end
                         end
                     end
@@ -2701,12 +2723,12 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
                             var cbuf_t: Buffer = read_file_buf(cpath_t, clb_t)
                             var clen_t: Int = load_int(clb_t, 0)
                             if clen_t > 32 then
-                                var p_t: Buffer = kv.lybc_load_bytes(cbuf_t, clen_t)
-                                if kv.lybc_ok(p_t) then
+                                var p_t: Buffer = rt.lybc_load_bytes(cbuf_t, clen_t)
+                                if rt.lybc_ok(p_t) then
                                     hit_done = true
-                                    var fid_t: Int = kv.lybc_find_function(p_t, "main")
+                                    var fid_t: Int = rt.lybc_find_function(p_t, "main")
                                     if fid_t >= 0 then
-                                        var rc_t0: Int = kv.lybc_exec_noarg_full(p_t, ws_cached, fid_t, 200000000, 0, cbox_cached)
+                                        var rc_t0: Int = rt.lybc_exec_noarg_full(p_t, ws_cached, fid_t, 200000000, 0, cbox_cached)
                                         if rc_t0 == 0 then
                                             passed = passed + 1
                                         else
@@ -2715,6 +2737,7 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
                                     else
                                         failed = failed + 1
                                     end
+                                    rt.buf_free(p_t)
                                 end
                             end
                         end
@@ -2771,7 +2794,7 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
             qic_fid = load_int(qic, 8)
         else
             qic_os = persist_buf_os(qic, qic_sz_b)
-            qic_fid = kv.lybc_find_function(qic, "compile_qi_to_lybc_hex")
+            qic_fid = rt.lybc_find_function(qic, "compile_qi_to_lybc_hex")
         end
         var blob_os: Int = persist_buf_os(src_blob, blob_sz_b)
         var cpfx_os: Int = 0
@@ -2846,7 +2869,7 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
         if dll_h != 0 then
             c_close(dll_h)
         end
-        var ws: Buffer = kv.vm_full_new_scaled(4194304, 4)
+        var ws: Buffer = rt.vm_full_new_scaled(4194304, 4)
         var cbox: Buffer = buffer_new(8)
         buffer_set(cbox, 0, to_byte(0))
         var fi3: Int = 0
@@ -2873,10 +2896,10 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
                         var _rn3: Int = fs.fs_atomic_rename(tmp3, cpath3)
                     end
                 end
-                var prog: Buffer = kv.lybc_load_bytes(bin, blen3)
-                var fid: Int = kv.lybc_find_function(prog, "main")
+                var prog: Buffer = rt.lybc_load_bytes(bin, blen3)
+                var fid: Int = rt.lybc_find_function(prog, "main")
                 if fid >= 0 then
-                    var rc_t: Int = kv.lybc_exec_noarg_full(prog, ws, fid, 200000000, 0, cbox)
+                    var rc_t: Int = rt.lybc_exec_noarg_full(prog, ws, fid, 200000000, 0, cbox)
                     if rc_t == 0 then
                         passed = passed + 1
                     else
@@ -2885,9 +2908,11 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
                 else
                     failed = failed + 1
                 end
+                rt.buf_free(prog)
             end
             fi3 = fi3 + 1
         end
+        rt.buf_free(ws)
     end
     end
     var dt_ms: Int = (monotonic_ns() - t0) / 1000000
@@ -3475,7 +3500,7 @@ func load_intent_policy_prog(policy_opt: Bytes) -> Buffer
         var raw: Buffer = read_file_buf(ppath, lb)
         var n: Int = load_int(lb, 0)
         if n > 0 then
-            return kv.lybc_load_bytes(raw, n)
+            return rt.lybc_load_bytes(raw, n)
         end
     end
     if byte_count(ppath) == 0 then
@@ -3565,7 +3590,7 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
         return 2
     end
     var prog: Buffer = load_intent_policy_prog(policy_opt)
-    if not kv.lybc_ok(prog) then
+    if not rt.lybc_ok(prog) then
         err_ln("ERR: failed to load intent policy")
         return 2
     end
@@ -3600,12 +3625,12 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
     end
     var has_custom_schema: Bool = hz.hz5_schema_kw_count(sch) > 0
 
-    var fid: Int = kv.lybc_find_function(prog, "裁决中文意图")
+    var fid: Int = rt.lybc_find_function(prog, "裁决中文意图")
     if fid < 0 then
         fid = 0
     end
-    var jh: Buffer = jit.jit_compile_lybc_fn(prog, fid)
-    var use_jit: Bool = jit.jit_ok(jh)
+    var jh: Buffer = rt.jit_compile_lybc_fn(prog, fid)
+    var use_jit: Bool = rt.jit_ok(jh)
 
     var tlen: Int = byte_count(text)
     var tbuf: Buffer = buffer_new(tlen + 16)
@@ -3630,16 +3655,16 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
         var tj0: Int = monotonic_ns()
         var ji: Int = 0
         while ji < 1000 do
-            var _jr: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+            var _jr: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
             ji = ji + 1
         end
         jit_ns = (monotonic_ns() - tj0) / 1000
-        jit.jit_free(jh)
+        rt.jit_free(jh)
     else
-        var ws: Buffer = kv.vm_ws_new()
+        var ws: Buffer = rt.vm_ws_new()
         var wb: Buffer = buffer_new(8)
         var cb: Buffer = buffer_new(8)
-        var _vr: Int = kv.lybc_exec_pod(prog, ws, fid, frame, 0, 64, dec, 0, 32, wb, 100000, 0, cb)
+        var _vr: Int = rt.lybc_exec_pod(prog, ws, fid, frame, 0, 64, dec, 0, 32, wb, 100000, 0, cb)
     end
 
     var aid_v: Int = load_int(frame, 0)
@@ -3727,7 +3752,7 @@ func cmd_physics(scene: Bytes, svg_out: Bytes, as_json: Bool) -> Int
         err_ln("ERR: failed to compile physics_grounding.qi")
         return 1
     end
-    if not kv.lybc_ok(prog) then
+    if not rt.lybc_ok(prog) then
         err_ln("ERR: failed to load physics_grounding.lybc")
         return 1
     end
@@ -3735,7 +3760,7 @@ func cmd_physics(scene: Bytes, svg_out: Bytes, as_json: Bool) -> Int
     if as_json then
         fn_name = "分析场景JSON"
     end
-    var fid: Int = kv.lybc_find_function(prog, fn_name)
+    var fid: Int = rt.lybc_find_function(prog, fn_name)
     if fid < 0 then
         err_ln(concat2("ERR: function not found: ", fn_name))
         return 1
@@ -3743,33 +3768,36 @@ func cmd_physics(scene: Bytes, svg_out: Bytes, as_json: Bool) -> Int
     var slen_in: Int = byte_count(scene)
     var in_buf: Buffer = buffer_new(slen_in + 16)
     var _ci: Int = buf_append_bytes(in_buf, 0, scene)
-    var vm: Buffer = kv.vm_full_new_scaled(262144, 1)
+    var vm: Buffer = rt.vm_full_new_scaled(262144, 1)
     var cbox: Buffer = buffer_new(1)
-    var rc: Int = kv.lybc_exec_str_view(prog, vm, fid, in_buf, 0, slen_in, 20000000, 0, cbox)
+    var pmeta16: Buffer = buffer_new(16)
+    var prcb: Buffer = buffer_new(8)
+    var obuf_p: Buffer = rt.lybc_exec_str_out(prog, vm, fid, in_buf, 0, slen_in, 20000000, 0, cbox, pmeta16, prcb)
+    var rc: Int = load_int(prcb, 0)
+    rt.buf_free(vm)
     if rc != 0 then
+        rt.buf_free(prog)
         err_ln(concat2("ERR: physics execution failed rc=", int_bytes(rc)))
         return 1
     end
-    if hp.vm_full_ret_tag(vm) == 4 then
-        var sid: Int = hp.vm_full_ret_val(vm)
-        var rlen_p: Int = hp.str_len_bytes(vm, sid)
-        var obuf_p: Buffer = buffer_new(rlen_p + 16)
-        var _cp_p: Int = hp.str_copy_to_buf(vm, prog, in_buf, sid, obuf_p, 0)
+    if load_int(pmeta16, 8) == 4 then
+        var rlen_p: Int = load_int(pmeta16, 0)
         out_s(buffer_bytes(obuf_p, 0, rlen_p))
         if as_json then
             out_ln("")
         end
     end
     if byte_count(svg_out) > 0 then
-        var fid_svg: Int = kv.lybc_find_function(prog, "分析场景SVG文本")
+        var fid_svg: Int = rt.lybc_find_function(prog, "分析场景SVG文本")
         if fid_svg >= 0 then
-            var vm2: Buffer = kv.vm_full_new_scaled(262144, 1)
-            var rc2: Int = kv.lybc_exec_str_view(prog, vm2, fid_svg, in_buf, 0, slen_in, 20000000, 0, cbox)
-            if rc2 == 0 and hp.vm_full_ret_tag(vm2) == 4 then
-                var sid2: Int = hp.vm_full_ret_val(vm2)
-                var rlen2: Int = hp.str_len_bytes(vm2, sid2)
-                var obuf2: Buffer = buffer_new(rlen2 + 16)
-                var _cp2: Int = hp.str_copy_to_buf(vm2, prog, in_buf, sid2, obuf2, 0)
+            var vm2: Buffer = rt.vm_full_new_scaled(262144, 1)
+            var pmeta2: Buffer = buffer_new(16)
+            var prcb2: Buffer = buffer_new(8)
+            var obuf2: Buffer = rt.lybc_exec_str_out(prog, vm2, fid_svg, in_buf, 0, slen_in, 20000000, 0, cbox, pmeta2, prcb2)
+            var rc2: Int = load_int(prcb2, 0)
+            rt.buf_free(vm2)
+            if rc2 == 0 and load_int(pmeta2, 8) == 4 then
+                var rlen2: Int = load_int(pmeta2, 0)
                 var svg_b: Bytes = buffer_bytes(obuf2, 0, rlen2)
                 var _ws: Int = fm.write_file_overwrite(svg_out, svg_b)
                 out_s("PHYSICS_SVG_WRITTEN path=")
@@ -3778,6 +3806,7 @@ func cmd_physics(scene: Bytes, svg_out: Bytes, as_json: Bool) -> Int
             end
         end
     end
+    rt.buf_free(prog)
     return 0
 end
 
@@ -3788,16 +3817,16 @@ func cmd_intent_bench() -> Int
         return 2
     end
     var prog: Buffer = load_intent_policy_prog("")
-    if not kv.lybc_ok(prog) then
+    if not rt.lybc_ok(prog) then
         err_ln("ERR: intent_policy_zh.lybc not found")
         return 2
     end
-    var fid: Int = kv.lybc_find_function(prog, "裁决中文意图")
+    var fid: Int = rt.lybc_find_function(prog, "裁决中文意图")
     if fid < 0 then
         fid = 0
     end
-    var jh: Buffer = jit.jit_compile_lybc_fn(prog, fid)
-    if not jit.jit_ok(jh) then
+    var jh: Buffer = rt.jit_compile_lybc_fn(prog, fid)
+    if not rt.jit_ok(jh) then
         err_ln("ERR: W^X JIT compile failed on 裁决中文意图")
         return 2
     end
@@ -3864,7 +3893,7 @@ func cmd_intent_bench() -> Int
             exp_lvl = 3
         end
         var _rp: Int = hz.hz5_parse_intent64(hz_buf, cb_u, 0, cl_u, nbuf, 256, spans, 128, frame, meta)
-        var _rj: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _rj: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
         var got_lvl: Int = load_int(dec, 0)
         if got_lvl == exp_lvl then
             pass_cnt = pass_cnt + 1
@@ -3882,7 +3911,7 @@ func cmd_intent_bench() -> Int
     var tj0: Int = monotonic_ns()
     var bi: Int = 0
     while bi < 100000 do
-        var _jb: Int = jit.jit_exec_pod_batch(jh, 6, frames6, 384, decs6, 192, 100000, 0)
+        var _jb: Int = rt.jit_exec_pod_batch(jh, 6, frames6, 384, decs6, 192, 100000, 0)
         bi = bi + 1
     end
     var jit_total_ns: Int = monotonic_ns() - tj0
@@ -3893,22 +3922,22 @@ func cmd_intent_bench() -> Int
     var ei: Int = 0
     while ei < 1000 do
         var _e0: Int = hz.hz5_parse_intent64(hz_buf, b0, 0, l0, nbuf, 256, spans, 128, frame, meta)
-        var _j0: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _j0: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
         var _e1: Int = hz.hz5_parse_intent64(hz_buf, b1, 0, l1, nbuf, 256, spans, 128, frame, meta)
-        var _j1: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _j1: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
         var _e2: Int = hz.hz5_parse_intent64(hz_buf, b2, 0, l2, nbuf, 256, spans, 128, frame, meta)
-        var _j2: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _j2: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
         var _e3: Int = hz.hz5_parse_intent64(hz_buf, b3, 0, l3, nbuf, 256, spans, 128, frame, meta)
-        var _j3: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _j3: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
         var _e4: Int = hz.hz5_parse_intent64(hz_buf, b4, 0, l4, nbuf, 256, spans, 128, frame, meta)
-        var _j4: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _j4: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
         var _e5: Int = hz.hz5_parse_intent64(hz_buf, b5, 0, l5, nbuf, 256, spans, 128, frame, meta)
-        var _j5: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
+        var _j5: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec, 32, 100000, 0)
         ei = ei + 1
     end
     var e2e_total_ns: Int = monotonic_ns() - te0
     var e2e_avg_ns: Int = e2e_total_ns / 6000
-    jit.jit_free(jh)
+    rt.jit_free(jh)
 
     out_kv("INTENT_BENCH_OK cases=", pass_cnt)
     out_kv("/6 db_chars=", hz.hz5_l1_count(hz_buf) + hz.hz5_l3_count(hz_buf))
@@ -5147,18 +5176,20 @@ end
 
 # Reusable-workspace zero-churn daemon kernels (no per-call 2 MiB VM reallocation!)
 func daemon_exec_lybc_hot(ws_hot: Buffer, bin_buf: Buffer, blen: Int, fn_name: Bytes, max_ins: Int, resp_buf: Buffer) -> Int
-    var prog_r: Buffer = kv.lybc_load_bytes(bin_buf, blen)
-    if not kv.lybc_ok(prog_r) then
+    var prog_r: Buffer = rt.lybc_load_bytes(bin_buf, blen)
+    if not rt.lybc_ok(prog_r) then
         return dmn_write_resp(resp_buf, 3, "ERR: invalid lybc artifact\n")
     end
-    var fid_r: Int = kv.lybc_find_function(prog_r, fn_name)
+    var fid_r: Int = rt.lybc_find_function(prog_r, fn_name)
     if fid_r < 0 then
+        rt.buf_free(prog_r)
         return dmn_write_resp(resp_buf, 2, "ERR: function not found\n")
     end
     var cb_r: Buffer = buffer_new(8)
     buffer_set(cb_r, 0, to_byte(0))
-    var rc_r: Int = kv.lybc_exec_noarg_full(prog_r, ws_hot, fid_r, max_ins, 0, cb_r)
-    var sl_r: Int = hp.vm_full_stdout_len(ws_hot)
+    var rc_r: Int = rt.lybc_exec_noarg_full(prog_r, ws_hot, fid_r, max_ins, 0, cb_r)
+    rt.buf_free(prog_r)
+    var sl_r: Int = rt.vm_full_stdout_len(ws_hot)
     if rc_r != 0 then
         sl_r = 0
     end
@@ -5167,7 +5198,7 @@ func daemon_exec_lybc_hot(ws_hot: Buffer, bin_buf: Buffer, blen: Int, fn_name: B
     end
     buffer_set(resp_buf, 0, to_byte(bit_and(rc_r, 255)))
     if sl_r > 0 then
-        var _sc_r: Int = hp.vm_full_stdout_copy(ws_hot, resp_buf, 1)
+        var _sc_r: Int = rt.vm_full_stdout_copy(ws_hot, resp_buf, 1)
     end
     return 1 + sl_r
 end
@@ -5470,7 +5501,7 @@ func cmd_daemon_serve(chan: Bytes, idle_secs: Int) -> Int
     var cache_jlen: Buffer = buffer_new(DMN_CACHE_SLOTS() * 8)
     var cache_json: Buffer = buffer_new(DMN_CACHE_SLOTS() * DMN_JSON_STRIDE())
     var cache_meta: Buffer = buffer_new(64)
-    var ws_hot: Buffer = kv.vm_full_new_scaled(2097152, 2)
+    var ws_hot: Buffer = rt.vm_full_new_scaled(2097152, 2)
     var scratch_bin: Buffer = buffer_new(DMN_CACHE_STRIDE())
     var req_buf: Buffer = buffer_new(DMN_SLOT_BYTES())
     var resp_buf: Buffer = buffer_new(DMN_SLOT_BYTES())
@@ -6507,22 +6538,22 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
     if ends_with(path, ".lybc") then
         var lb: Buffer = buffer_new(8)
         var rb: Buffer = read_file_buf(path, lb)
-        prog = kv.lybc_load_bytes(rb, load_int(lb, 0))
+        prog = rt.lybc_load_bytes(rb, load_int(lb, 0))
     else
         prog = load_intent_policy_prog(path)
     end
-    if not kv.lybc_ok(prog) then
+    if not rt.lybc_ok(prog) then
         err_ln(concat2("ERR: failed to compile/load policy: ", path))
         return 2
     end
 
     var fid: Int = -1
     if byte_count(fn_opt) > 0 then
-        fid = kv.lybc_find_function(prog, fn_opt)
+        fid = rt.lybc_find_function(prog, fn_opt)
     else
-        fid = kv.lybc_find_function(prog, "裁决上下文意图128")
+        fid = rt.lybc_find_function(prog, "裁决上下文意图128")
         if fid < 0 then
-            fid = kv.lybc_find_function(prog, "裁决中文意图")
+            fid = rt.lybc_find_function(prog, "裁决中文意图")
         end
         if fid < 0 then
             fid = 0
@@ -6614,8 +6645,8 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
     var in_aos_t: Buffer = buffer_new(n_in * 8 + 16)
     var out_vm_t: Buffer = buffer_new(n_out * 8 + 16)
     var out_jit_t: Buffer = buffer_new(n_out * 8 + 16)
-    var s_jh: Buffer = jit.jit_compile_lybc_fn(prog, fid)
-    var vm_ws: Buffer = kv.vm_ws_new()
+    var s_jh: Buffer = rt.jit_compile_lybc_fn(prog, fid)
+    var vm_ws: Buffer = rt.vm_ws_new()
     var wb_t: Buffer = buffer_new(8)
     var cb_t: Buffer = buffer_new(8)
     buffer_set(cb_t, 0, to_byte(0))
@@ -6670,7 +6701,7 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
         tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\tjit_eq\tsimd_eq\n")
     end
 
-    var has_sj: Bool = jit.jit_ok(s_jh)
+    var has_sj: Bool = rt.jit_ok(s_jh)
     var parity_ok: Int = 0
     var wit_ok: Int = 0
     r_t = 0
@@ -6680,12 +6711,12 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
             si(in_aos_t, c_t2, load_int(in_soa_t, c_t2 * n_all * 8 + r_t * 8))
             c_t2 = c_t2 + 1
         end
-        if kv.lybc_exec_pod(prog, vm_ws, fid, in_aos_t, 0, n_in * 8, out_vm_t, 0, n_out * 8, wb_t, 100000, 0, cb_t) != 0 then
+        if rt.lybc_exec_pod(prog, vm_ws, fid, in_aos_t, 0, n_in * 8, out_vm_t, 0, n_out * 8, wb_t, 100000, 0, cb_t) != 0 then
             rt.dlut_jit_free(djh)
             err_ln("ERR: VM parity exec failed")
             return 5
         end
-        if has_sj and jit.jit_exec_pod_batch(s_jh, 1, in_aos_t, n_in * 8, out_jit_t, n_out * 8, 100000, 0) != 0 then
+        if has_sj and rt.jit_exec_pod_batch(s_jh, 1, in_aos_t, n_in * 8, out_jit_t, n_out * 8, 100000, 0) != 0 then
             rt.dlut_jit_free(djh)
             err_ln("ERR: scalar JIT parity exec failed")
             return 5
@@ -6761,13 +6792,13 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
 
     var sj_ps: Int = 0
     var sj_mrps: Int = 0
-    if jit.jit_ok(s_jh) then
+    if rt.jit_ok(s_jh) then
         var rounds_sj: Int = scalar_iters
-        var _w_j: Int = jit.jit_exec_pod_batch(s_jh, bn, in_aos_b, bn * n_in * 8, out_aos_b, bn * n_out * 8, 100000000, 0)
+        var _w_j: Int = rt.jit_exec_pod_batch(s_jh, bn, in_aos_b, bn * n_in * 8, out_aos_b, bn * n_out * 8, 100000000, 0)
         var tj0: Int = monotonic_ns()
         var rj: Int = 0
         while rj < rounds_sj do
-            var _e_j: Int = jit.jit_exec_pod_batch(s_jh, bn, in_aos_b, bn * n_in * 8, out_aos_b, bn * n_out * 8, 100000000, 0)
+            var _e_j: Int = rt.jit_exec_pod_batch(s_jh, bn, in_aos_b, bn * n_in * 8, out_aos_b, bn * n_out * 8, 100000000, 0)
             if _e_j != 0 then
                 err_ln("ERR: scalar batch failed")
                 return 5
@@ -6833,7 +6864,7 @@ func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
         return 2
     end
     var prog: Buffer = load_intent_policy_prog(policy_opt)
-    if not kv.lybc_ok(prog) then
+    if not rt.lybc_ok(prog) then
         err_ln("ERR: failed to load policy")
         return 2
     end
@@ -6847,7 +6878,7 @@ func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
             var _pr1: Int = hz.hz5_schema_parse_buf(sch, psbuf, pslen)
         end
     end
-    var fid: Int = kv.lybc_find_function(prog, "裁决中文意图")
+    var fid: Int = rt.lybc_find_function(prog, "裁决中文意图")
     if fid < 0 then
         fid = 0
     end
@@ -6864,8 +6895,8 @@ func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
         err_ln("ERR: intent parse failed")
         return 1
     end
-    var jh: Buffer = jit.jit_compile_lybc_fn(prog, fid)
-    var rc_j: Int = jit.jit_exec_pod_batch(jh, 1, frame, 64, dec32, 32, 50000, 0)
+    var jh: Buffer = rt.jit_compile_lybc_fn(prog, fid)
+    var rc_j: Int = rt.jit_exec_pod_batch(jh, 1, frame, 64, dec32, 32, 50000, 0)
     if rc_j != 0 then
         err_ln("ERR: policy eval failed")
         return 1
@@ -7352,20 +7383,23 @@ func eval_expr_to_bytes(expr: Bytes, rc_box: Buffer) -> Bytes
         store_int(rc_box, 0, 3)
         return "compile error"
     end
-    var prog: Buffer = kv.lybc_load_bytes(bin, load_int(blb, 0))
-    var fid: Int = kv.lybc_find_function(prog, "main")
-    var ws: Buffer = kv.vm_full_new_scaled(262144, 1)
+    var prog: Buffer = rt.lybc_load_bytes(bin, load_int(blb, 0))
+    var fid: Int = rt.lybc_find_function(prog, "main")
+    var ws: Buffer = rt.vm_full_new_scaled(262144, 1)
     var cb: Buffer = buffer_new(8)
     buffer_set(cb, 0, to_byte(0))
-    var rc: Int = kv.lybc_exec_noarg_full(prog, ws, fid, 10000000, 0, cb)
+    var rc: Int = rt.lybc_exec_noarg_full(prog, ws, fid, 10000000, 0, cb)
     store_int(rc_box, 0, rc)
-    var sl: Int = hp.vm_full_stdout_len(ws)
+    var sl: Int = rt.vm_full_stdout_len(ws)
+    var out_str: Bytes = ""
     if sl > 0 then
         var ob: Buffer = buffer_new(sl + 8)
-        var _sc: Int = hp.vm_full_stdout_copy(ws, ob, 0)
-        return buffer_bytes(ob, 0, sl)
+        var _sc: Int = rt.vm_full_stdout_copy(ws, ob, 0)
+        out_str = buffer_bytes(ob, 0, sl)
     end
-    return ""
+    rt.buf_free(ws)
+    rt.buf_free(prog)
+    return out_str
 end
 
 func cmd_repl() -> Int
@@ -7677,10 +7711,11 @@ func jqcr1_compile_one_into(qic_prog: Buffer, path: Bytes, rec_idx: Int, mod_id:
             if rc_a == 0 and out_l > 0 then
                 syn_ok = 1
                 lybc_len = out_l
-                var lp: Buffer = kv.lybc_load_bytes(bbuf, out_l)
-                if kv.lybc_ok(lp) then
+                var lp: Buffer = rt.lybc_load_bytes(bbuf, out_l)
+                if rt.lybc_ok(lp) then
                     ver_ok = 1
                 end
+                rt.buf_free(lp)
             else
                 dcode = jqcr1_extract_qi_code(bbuf, out_l)
             end
@@ -7700,10 +7735,11 @@ func jqcr1_compile_one_into(qic_prog: Buffer, path: Bytes, rec_idx: Int, mod_id:
                     buffer_set(bin_h, hi, to_byte(n1 * 16 + n2))
                     hi = hi + 1
                 end
-                var lp2: Buffer = kv.lybc_load_bytes(bin_h, blen_h)
-                if kv.lybc_ok(lp2) then
+                var lp2: Buffer = rt.lybc_load_bytes(bin_h, blen_h)
+                if rt.lybc_ok(lp2) then
                     ver_ok = 1
                 end
+                rt.buf_free(lp2)
             else
                 if hlen > 0 then
                     dcode = jqcr1_extract_qi_code(hbuf, hlen)
@@ -7805,16 +7841,17 @@ func ia_eval_str_fn(prog: Buffer, fid: Int, text: Bytes, ok_b: Buffer) -> Bytes
     var tlen: Int = byte_count(text)
     var in_buf: Buffer = buffer_new(tlen + 16)
     var _ci: Int = buf_append_bytes(in_buf, 0, text)
-    var vm: Buffer = kv.vm_full_new_scaled(262144, 1)
+    var vm: Buffer = rt.vm_full_new_scaled(262144, 1)
     var cbox: Buffer = buffer_new(1)
-    var rc: Int = kv.lybc_exec_str_view(prog, vm, fid, in_buf, 0, tlen, 20000000, 0, cbox)
-    if rc != 0 or hp.vm_full_ret_tag(vm) != 4 then
+    var imeta: Buffer = buffer_new(16)
+    var ircb: Buffer = buffer_new(8)
+    var ob: Buffer = rt.lybc_exec_str_out(prog, vm, fid, in_buf, 0, tlen, 20000000, 0, cbox, imeta, ircb)
+    var rc: Int = load_int(ircb, 0)
+    rt.buf_free(vm)
+    if rc != 0 or load_int(imeta, 8) != 4 then
         return ""
     end
-    var sid: Int = hp.vm_full_ret_val(vm)
-    var rlen: Int = hp.str_len_bytes(vm, sid)
-    var ob: Buffer = buffer_new(rlen + 16)
-    var _cp: Int = hp.str_copy_to_buf(vm, prog, in_buf, sid, ob, 0)
+    var rlen: Int = load_int(imeta, 0)
     store_int(ok_b, 0, 1)
     return buffer_bytes(ob, 0, rlen)
 end
@@ -7870,13 +7907,13 @@ func cmd_intent_ast(ac: Int) -> Int
         return 2
     end
     var prog: Buffer = load_intent_ast_prog()
-    if not kv.lybc_ok(prog) then
+    if not rt.lybc_ok(prog) then
         err_ln("ERR: failed to load libraries/qi_ext/hanzi5/src/intent_to_ast.qi")
         return 2
     end
     var ok_b: Buffer = buffer_new(8)
     if as_json then
-        var fid_j: Int = kv.lybc_find_function(prog, "意图AST单句JSON")
+        var fid_j: Int = rt.lybc_find_function(prog, "意图AST单句JSON")
         if fid_j < 0 then
             err_ln("ERR: 意图AST单句JSON not found")
             return 2
@@ -7889,7 +7926,7 @@ func cmd_intent_ast(ac: Int) -> Int
         out_ln(js)
         return 0
     end
-    var fid_e: Int = kv.lybc_find_function(prog, "意图AST单句编码")
+    var fid_e: Int = rt.lybc_find_function(prog, "意图AST单句编码")
     if fid_e < 0 then
         err_ln("ERR: 意图AST单句编码 not found")
         return 2
@@ -7957,11 +7994,11 @@ func cmd_export_jqf1_intent_ast(spec_path: Bytes, out_path: Bytes) -> Int
         return 2
     end
     var prog: Buffer = load_intent_ast_prog()
-    if not kv.lybc_ok(prog) then
+    if not rt.lybc_ok(prog) then
         err_ln("ERR: failed to load intent_to_ast.qi")
         return 2
     end
-    var fid_e: Int = kv.lybc_find_function(prog, "意图AST单句编码")
+    var fid_e: Int = rt.lybc_find_function(prog, "意图AST单句编码")
     if fid_e < 0 then
         err_ln("ERR: 意图AST单句编码 not found")
         return 2
@@ -8987,22 +9024,25 @@ func main() -> Int
         if load_int(blb_e, 0) <= 0 then
             return 3
         end
-        var prog_e: Buffer = kv.lybc_load_bytes(bin_e, load_int(blb_e, 0))
-        var fid_e: Int = kv.lybc_find_function(prog_e, "main")
-        var ws_e: Buffer = kv.vm_full_new_scaled(262144, 1)
+        var prog_e: Buffer = rt.lybc_load_bytes(bin_e, load_int(blb_e, 0))
+        var fid_e: Int = rt.lybc_find_function(prog_e, "main")
+        var ws_e: Buffer = rt.vm_full_new_scaled(262144, 1)
         var cb_e: Buffer = buffer_new(8)
         buffer_set(cb_e, 0, to_byte(0))
-        var rc_e: Int = kv.lybc_exec_noarg_full(prog_e, ws_e, fid_e, 10000000, 0, cb_e)
+        var rc_e: Int = rt.lybc_exec_noarg_full(prog_e, ws_e, fid_e, 10000000, 0, cb_e)
         if rc_e == 4 then
-            ws_e = kv.vm_full_new_scaled(2097152, 2)
-            rc_e = kv.lybc_exec_noarg_full(prog_e, ws_e, fid_e, 10000000, 0, cb_e)
+            rt.buf_free(ws_e)
+            ws_e = rt.vm_full_new_scaled(2097152, 2)
+            rc_e = rt.lybc_exec_noarg_full(prog_e, ws_e, fid_e, 10000000, 0, cb_e)
         end
-        var sl_e: Int = hp.vm_full_stdout_len(ws_e)
+        var sl_e: Int = rt.vm_full_stdout_len(ws_e)
         if sl_e > 0 then
             var ob_e: Buffer = buffer_new(sl_e + 8)
-            var _sc_e: Int = hp.vm_full_stdout_copy(ws_e, ob_e, 0)
+            var _sc_e: Int = rt.vm_full_stdout_copy(ws_e, ob_e, 0)
             out_s(buffer_bytes(ob_e, 0, sl_e))
         end
+        rt.buf_free(ws_e)
+        rt.buf_free(prog_e)
         return rc_e
     end
     if str_eq(cmd, "check") and ac >= 2 then
@@ -9191,7 +9231,7 @@ func main() -> Int
         if load_int(blb_z, 0) <= 0 then
             return 3
         end
-        var prog_z: Buffer = kv.lybc_load_bytes(bin_z, load_int(blb_z, 0))
+        var prog_z: Buffer = rt.lybc_load_bytes(bin_z, load_int(blb_z, 0))
         return ext.cmd_fuzz_prog(prog_z, fz_fn, fz_it, fz_seed, fz_max, fz_json)
     end
     if str_eq(cmd, "build-qlib") then
