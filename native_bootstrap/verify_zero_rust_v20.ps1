@@ -77,8 +77,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "=== [3/14] All 32/32 libraries/qi_std Tests (Multi-Core Zero-Rust, incl. Cooperative async/await) ==="
 Assert-QiSuite (Join-Path $Root "libraries\qi_std") 32
 
-Write-Host "=== [4/23] All 17/17 libraries/qi_ext/* Official Extension Packages ==="
-foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety", "rel_query_guard", "prosody_intent")) {
+Write-Host "=== [4/23] All 18/18 libraries/qi_ext/* Official Extension Packages ==="
+foreach ($pkg in @("hanzi5", "compute_policy", "curriculum", "code_lint", "guardrails", "ui_workbench", "agent_core", "net_policy", "zh_tn", "speech_guard", "audio_guard", "corpus_schema", "corpus_contract", "boot_policy", "crypto_safety", "rel_query_guard", "prosody_intent", "phys_guard")) {
     Write-Host -NoNewline "  $pkg`: "
     $count = switch ($pkg) { 'hanzi5' {6} 'ui_workbench' {2} 'guardrails' {2} 'code_lint' {2} default {1} }
     Assert-QiSuite (Join-Path $Root "libraries\qi_ext\$pkg") $count
