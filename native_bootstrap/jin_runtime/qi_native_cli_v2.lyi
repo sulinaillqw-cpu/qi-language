@@ -4830,6 +4830,161 @@ func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes, out
     return err_json
 end
 
+# Extract diagnostic code `QIxxxx` (4 digits) from message text
+func diag_extract_code(msg: Bytes) -> Bytes
+    var n: Int = byte_count(msg)
+    var i: Int = 0
+    while i + 5 < n do
+        if to_int(byte_at(msg, i)) == 81 and to_int(byte_at(msg, i + 1)) == 73 then
+            var d0: Int = to_int(byte_at(msg, i + 2))
+            var d1: Int = to_int(byte_at(msg, i + 3))
+            var d2: Int = to_int(byte_at(msg, i + 4))
+            var d3: Int = to_int(byte_at(msg, i + 5))
+            if d0 >= 48 and d0 <= 57 and d1 >= 48 and d1 <= 57 and d2 >= 48 and d2 <= 57 and d3 >= 48 and d3 <= 57 then
+                return slice_bytes(msg, i, i + 6)
+            end
+        end
+        i = i + 1
+    end
+    return ""
+end
+
+func diag_parse_uint_at(s: Bytes, start: Int) -> Int
+    var n: Int = byte_count(s)
+    var i: Int = start
+    var v: Int = 0
+    var any: Bool = false
+    while i < n do
+        var ch: Int = to_int(byte_at(s, i))
+        if ch >= 48 and ch <= 57 then
+            v = v * 10 + (ch - 48)
+            any = true
+            i = i + 1
+        else
+            break
+        end
+    end
+    if not any then
+        return 0
+    end
+    return v
+end
+
+# Parse 1-based line number from `第N行`, `at line N`, or `line N`
+func diag_extract_line(msg: Bytes) -> Int
+    var p_zh: Int = hz5_find_sub(msg, "第")
+    if p_zh >= 0 then
+        var p_num: Int = p_zh + 3
+        var lv: Int = diag_parse_uint_at(msg, p_num)
+        if lv > 0 then
+            var tail_p: Int = p_num
+            var n: Int = byte_count(msg)
+            while tail_p < n and to_int(byte_at(msg, tail_p)) >= 48 and to_int(byte_at(msg, tail_p)) <= 57 do
+                tail_p = tail_p + 1
+            end
+            if tail_p + 3 <= n and str_eq(slice_bytes(msg, tail_p, tail_p + 3), "行") then
+                return lv
+            end
+        end
+    end
+    var p_al: Int = hz5_find_sub(msg, "at line ")
+    if p_al >= 0 then
+        var lv2: Int = diag_parse_uint_at(msg, p_al + 8)
+        if lv2 > 0 then
+            return lv2
+        end
+    end
+    var p_ln: Int = hz5_find_sub(msg, "line ")
+    if p_ln >= 0 then
+        var lv3: Int = diag_parse_uint_at(msg, p_ln + 5)
+        if lv3 > 0 then
+            return lv3
+        end
+    end
+    return 0
+end
+
+# Extract machine-readable self-repair hint for editors & AI agents
+func diag_extract_fix_hint(err_json: Bytes, msg: Bytes) -> Bytes
+    var hz_sug: Bytes = ext.json_extract_str(err_json, "hanzi5_suggestion")
+    if byte_count(hz_sug) > 0 then
+        return concat3("替换标识符为「", hz_sug, "」")
+    end
+    var p1: Int = hz5_find_sub(msg, "请写成")
+    if p1 >= 0 then
+        return slice_bytes(msg, p1, byte_count(msg))
+    end
+    var p1b: Int = hz5_find_sub(msg, "请指明")
+    if p1b >= 0 then
+        return slice_bytes(msg, p1b, byte_count(msg))
+    end
+    var p1c: Int = hz5_find_sub(msg, "写成“")
+    if p1c >= 0 then
+        return slice_bytes(msg, p1c, byte_count(msg))
+    end
+    var p2: Int = hz5_find_sub(msg, "请先写")
+    if p2 >= 0 then
+        return slice_bytes(msg, p2, byte_count(msg))
+    end
+    var p3: Int = hz5_find_sub(msg, "请使用：")
+    if p3 >= 0 then
+        return slice_bytes(msg, p3, byte_count(msg))
+    end
+    var p4: Int = hz5_find_sub(msg, "应写作 ")
+    if p4 >= 0 then
+        return slice_bytes(msg, p4, byte_count(msg))
+    end
+    var p5: Int = hz5_find_sub(msg, "请用")
+    if p5 >= 0 then
+        return slice_bytes(msg, p5, byte_count(msg))
+    end
+    var p6: Int = hz5_find_sub(msg, "请补上")
+    if p6 >= 0 then
+        return slice_bytes(msg, p6, byte_count(msg))
+    end
+    var p7: Int = hz5_find_sub(msg, "请检查")
+    if p7 >= 0 then
+        return slice_bytes(msg, p7, byte_count(msg))
+    end
+    if hz5_find_sub(msg, "缺少兜底分支") >= 0 then
+        return "在策略表末尾补上 `默认 => <返回值>`"
+    end
+    return ""
+end
+
+# Inject structured `code`, `line`, `column`, `fix_hint`, `auto_fixable` into diagnostic JSON
+# without removing or breaking any existing fields.
+func augment_diag_structured_json(err_json: Bytes) -> Bytes
+    var en: Int = byte_count(err_json)
+    if en < 2 or to_int(byte_at(err_json, en - 1)) != 125 then
+        return err_json
+    end
+    var msg: Bytes = ext.json_extract_str(err_json, "message")
+    if byte_count(msg) == 0 then
+        return err_json
+    end
+    var code: Bytes = diag_extract_code(msg)
+    var ln: Int = diag_extract_line(msg)
+    var hint: Bytes = diag_extract_fix_hint(err_json, msg)
+    var auto_ok: Bytes = "false"
+    if hz5_find_sub(err_json, "\"hanzi5_auto_fixable\":true") >= 0 then
+        auto_ok = "true"
+    end
+    var ob: Buffer = buffer_new(en + byte_count(hint) * 2 + 256)
+    var _oi: Int = bb.init(ob)
+    var _o0: Int = bb.push_bytes(ob, slice_bytes(err_json, 0, en - 1))
+    var _o1: Int = bb.push_bytes(ob, ",\"code\":")
+    var _o2: Int = bb.push_json_escaped(ob, code)
+    var _o3: Int = bb.push_bytes(ob, ",\"line\":")
+    var _o4: Int = bb.push_bytes(ob, int_bytes(ln))
+    var _o5: Int = bb.push_bytes(ob, ",\"column\":1,\"fix_hint\":")
+    var _o6: Int = bb.push_json_escaped(ob, hint)
+    var _o7: Int = bb.push_bytes(ob, ",\"auto_fixable\":")
+    var _o8: Int = bb.push_bytes(ob, auto_ok)
+    var _o9: Int = bb.push_bytes(ob, "}")
+    return bb.to_bytes(ob)
+end
+
 # Safely replace exact identifier token `old_id` with `new_id` outside // comments and "..." string literals!
 func replace_ident_safe(src: Bytes, old_id: Bytes, new_id: Bytes, out_count_box: Buffer) -> Bytes
     var n: Int = byte_count(src)
@@ -7592,8 +7747,30 @@ func cmd_lsp() -> Int
             if starts_with(rs_l, "{\"ok\":true") then
                 var _d2: Int = bb.push_bytes(db, ",\"diagnostics\":[]}}")
             else
-                var _d3: Int = bb.push_bytes(db, ",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":1,\"source\":\"qic_v2_native\",\"message\":")
-                var _d4: Int = bb.push_json_escaped(db, rs_l)
+                var hbox_l: Buffer = buffer_new(1024)
+                store_int(hbox_l, 0, 0)
+                var aug_l: Bytes = hz5_augment_check_error(sb_l, tlen, rs_l, hbox_l)
+                aug_l = augment_diag_structured_json(aug_l)
+                var msg_l: Bytes = ext.json_extract_str(aug_l, "message")
+                var code_l: Bytes = diag_extract_code(msg_l)
+                var ln_l: Int = diag_extract_line(msg_l)
+                var lsp_ln: Int = 0
+                if ln_l > 0 then
+                    lsp_ln = ln_l - 1
+                end
+                var hint_l: Bytes = diag_extract_fix_hint(aug_l, msg_l)
+                var disp_l: Bytes = msg_l
+                if byte_count(hint_l) > 0 and hz5_find_sub(msg_l, hint_l) < 0 then
+                    disp_l = concat3(msg_l, " | ", hint_l)
+                end
+                var _d3: Int = bb.push_bytes(db, ",\"diagnostics\":[{\"range\":{\"start\":{\"line\":")
+                var _d3a: Int = bb.push_bytes(db, int_bytes(lsp_ln))
+                var _d3b: Int = bb.push_bytes(db, ",\"character\":0},\"end\":{\"line\":")
+                var _d3c: Int = bb.push_bytes(db, int_bytes(lsp_ln))
+                var _d3d: Int = bb.push_bytes(db, ",\"character\":1}},\"severity\":1,\"source\":\"qic_v2_native\",\"code\":")
+                var _d3e: Int = bb.push_json_escaped(db, code_l)
+                var _d3f: Int = bb.push_bytes(db, ",\"message\":")
+                var _d4: Int = bb.push_json_escaped(db, disp_l)
                 var _d5: Int = bb.push_bytes(db, "}]}}")
             end
             lsp_send(bb.to_bytes(db))
@@ -9076,6 +9253,7 @@ func main() -> Int
         store_int(human_zh_box, 0, 0)
         if not starts_with(res_s, "{\"ok\":true") then
             res_s = hz5_augment_check_error(sbuf_c, load_int(slb_c, 0), res_s, human_zh_box)
+            res_s = augment_diag_structured_json(res_s)
         end
         if json_m then
             out_ln(res_s)

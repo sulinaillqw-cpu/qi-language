@@ -1137,4 +1137,76 @@ try {
     Remove-Item -Recurse -Force $TmpG25 -ErrorAction SilentlyContinue
 }
 
-Write-Host "`nALL 25/25 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"
+Write-Host "=== [26/26] Phase 3c Gate (precise bitmask/mod policy-report + structured check --json + Chinese rules/maps/0-based get) ==="
+$TmpG26 = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_g26-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpG26 | Out-Null
+try {
+    # 26.1 Chinese rules/maps/0-based `取出` runnable example + policy-report on natural Chinese `规则`!
+    $ex3c = Join-Path $Root "examples\中文规则与映射.qi"
+    $ex3cOut = (& $QiNative run --no-cache $ex3c 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $ex3cOut -notmatch "优" -or $ex3cOut -notmatch "2") {
+        throw "Gate 26 中文规则与映射.qi failed rc=$LASTEXITCODE out=$ex3cOut"
+    }
+    $ex3cPr = (& $QiNative policy-report $ex3c --json --strict 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $ex3cPr.tables_count -ne 2 -or $ex3cPr.empty_ranges_count -ne 0 -or $ex3cPr.dead_arms_count -ne 0) {
+        throw "Gate 26 Chinese rule policy-report failed: $($ex3cPr | ConvertTo-Json -Compress)"
+    }
+
+    # 26.2 Missing `默认` in Chinese `规则` MUST trigger structured QI4801 in `check --json`!
+    $badRule = Join-Path $TmpG26 "bad_rule.qi"
+    [System.IO.File]::WriteAllText($badRule, "规则 评级(分: 整数) -> 整数：`n    当 分 达到 90 则 3。`n结束`n", [System.Text.UTF8Encoding]::new($false))
+    $brJson = (& $QiNative check --json --no-cache $badRule 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -eq 0 -or $brJson.ok -or $brJson.code -ne "QI4801" -or $brJson.fix_hint.Length -le 0) {
+        throw "Gate 26 bad_rule structured check --json failed: $($brJson | ConvertTo-Json -Compress)"
+    }
+
+    # 26.3 Structured `check --json` on QI4802 gives code + line + fix_hint!
+    $badMap = Join-Path $TmpG26 "bad_map.qi"
+    [System.IO.File]::WriteAllText($badMap, "建立映射 成绩。`n", [System.Text.UTF8Encoding]::new($false))
+    $bmJson = (& $QiNative check --json --no-cache $badMap 2>&1 | Out-String) | ConvertFrom-Json
+    if ($LASTEXITCODE -eq 0 -or $bmJson.ok -or $bmJson.code -ne "QI4802" -or $bmJson.line -ne 1 -or $bmJson.fix_hint -notmatch "建立文本整数映射") {
+        throw "Gate 26 bad_map structured check --json failed: $($bmJson | ConvertTo-Json -Compress)"
+    }
+
+    # 26.4 Precise bitmask non-zero `!=` and cross-divisor modulo `gcd` disjoint proofs + overlap_kind classification!
+    $disjPol = Join-Path $TmpG26 "disj_mod_mask.qi"
+    [System.IO.File]::WriteAllText($disjPol, @"
+公开 策略表 模与掩码不相交(x: 整数) -> 整数 {
+    当 (x % 4) == 1 => 1
+    当 (x % 2) == 0 => 2
+    当 (x % 3) == 1 => 3
+    当 (x % 3) != 1 => 4
+    默认 => 0
+}
+公开 策略表 掩码非零不相交(f: 整数) -> 整数 {
+    当 (f & 3) == 2 => 1
+    当 (f & 1) != 0 => 2
+    当 (f & 2) != 2 => 3
+    默认 => 0
+}
+"@, [System.Text.UTF8Encoding]::new($false))
+    $dp = (& $QiNative policy-report $disjPol --json 2>&1 | Out-String) | ConvertFrom-Json
+    # Note: `%4==1` vs `%2==0` is disjoint; `%3==1` vs `%3!=1` is disjoint; `(f&3)==2` vs `(f&1)!=0` is disjoint!
+    $tMask = $dp.tables | Where-Object { $_.name -eq "掩码非零不相交" }
+    $badMaskOv = @($tMask.overlaps | Where-Object { ($_.line_a -eq 9 -and $_.line_b -eq 10) -or ($_.line_a -eq 9 -and $_.line_b -eq 11) })
+    if ($LASTEXITCODE -ne 0 -or -not $tMask -or $badMaskOv.Count -ne 0) {
+        throw "Gate 26 mask non-zero disjoint proof failed: $($dp | ConvertTo-Json -Compress)"
+    }
+    $gsPr = (& $QiNative policy-report (Join-Path $Root "libraries\qi_ext\code_lint\src\gen_stop_guard.qi") --json 2>&1 | Out-String) | ConvertFrom-Json
+    $gsOvKinds = @($gsPr.tables[0].overlaps | ForEach-Object { $_.overlap_kind } | Select-Object -Unique)
+    if ($LASTEXITCODE -ne 0 -or $gsPr.overlaps_count -ne 10 -or ($gsOvKinds -notcontains "bitmask_priority")) {
+        throw "Gate 26 gen_stop_guard overlap_kind classification failed: $($gsPr | ConvertTo-Json -Compress)"
+    }
+    # Check modulo `%4==1` vs `%2==0` specifically has NO overlap entry between line 2 and line 3!
+    $tMod = $dp.tables | Where-Object { $_.name -eq "模与掩码不相交" }
+    $badModOv = @($tMod.overlaps | Where-Object { ($_.line_a -eq 2 -and $_.line_b -eq 3) -or ($_.line_a -eq 4 -and $_.line_b -eq 5) })
+    if ($badModOv.Count -ne 0) {
+        throw "Gate 26 modulo gcd / != disjoint proof failed: $($tMod | ConvertTo-Json -Compress)"
+    }
+
+    Write-Host "  [PHASE3C_GATE_OK] 中文规则与映射=PASS(2_policy_tables) check_json_structured=QI4801+QI4802+line+fix_hint mask_mod_disjoint=PASS overlap_kind=bitmask_priority"
+} finally {
+    Remove-Item -Recurse -Force $TmpG26 -ErrorAction SilentlyContinue
+}
+
+Write-Host "`nALL 26/26 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

@@ -314,11 +314,11 @@ fun pol_extract_conj_bounds(toks: List<Tok>, s: Int, e: Int, ln: Int) -> PolBoun
                                         bounds = pol_merge_bound(bounds, mk_name, true, cmp_v.v, true, cmp_v.v)
                                     }
                                     matched = true
-                                } else if bop == 41 && rhs_b.v > 0 && (cmp_k == 31 || cmp_k == 33 || cmp_k == 34 || cmp_k == 35 || cmp_k == 36) {
-                                    let md_name = "@mod:" + ilp.name + ":" + int_to_string(rhs_b.v)
+                                } else if bop == 41 && rhs_b.v > 0 && (cmp_k == 31 || cmp_k == 32 || cmp_k == 33 || cmp_k == 34 || cmp_k == 35 || cmp_k == 36) {
+                                    let md_name = (if cmp_k == 32 { "@modne:" } else { "@mod:" }) + ilp.name + ":" + int_to_string(rhs_b.v)
                                     let cv_m = cmp_v.v
-                                    if cmp_k == 31 {
-                                        if cv_m >= rhs_b.v || cv_m <= 0 - rhs_b.v {
+                                    if cmp_k == 31 || cmp_k == 32 {
+                                        if cmp_k == 31 && (cv_m >= rhs_b.v || cv_m <= 0 - rhs_b.v) {
                                             bounds = pol_merge_bound(bounds, md_name, true, 1, true, 0)
                                         } else {
                                             bounds = pol_merge_bound(bounds, md_name, true, cv_m, true, cv_m)
@@ -752,6 +752,17 @@ fun pol_split_virt_var(s: String, pfx_len: Int) -> PolPath {
     return PolPath(ok: false, name: "", next_pos: 0)
 }
 
+fun pol_gcd(a_in: Int, b_in: Int) -> Int {
+    let a = if a_in < 0 { 0 - a_in } else { a_in }
+    let b = if b_in < 0 { 0 - b_in } else { b_in }
+    while b != 0 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    return a
+}
+
 fun pol_pair_disjoint_mask(b1: PolBound, b2: PolBound) -> Bool {
     let is_eq1 = pol_starts_with(b1.v, "@mask:")
     let is_ne1 = pol_starts_with(b1.v, "@maskne:")
@@ -767,18 +778,48 @@ fun pol_pair_disjoint_mask(b1: PolBound, b2: PolBound) -> Bool {
         let sh = m1 & m2
         return (b1.lo & sh) != (b2.lo & sh)
     }
-    if is_eq1 && is_ne2 && b2.lo == 0 {
-        return (m1 & m2) == m2 && (b1.lo & m2) == 0
+    if is_eq1 && is_ne2 && b2.has_lo && b2.has_hi && b2.lo == b2.hi {
+        return (m1 & m2) == m2 && (b1.lo & m2) == b2.lo
     }
-    if is_ne1 && is_eq2 && b1.lo == 0 {
-        return (m1 & m2) == m1 && (b2.lo & m1) == 0
+    if is_ne1 && is_eq2 && b1.has_lo && b1.has_hi && b1.lo == b1.hi {
+        return (m1 & m2) == m1 && (b2.lo & m1) == b1.lo
     }
     return false
 }
 
-fun pol_arms_overlap(all_b: List<PolBound>, as1: Int, ac1: Int, as2: Int, ac2: Int) -> Bool {
-    if ac1 <= 0 || ac2 <= 0 { return false }
-    let shared = 0
+fun pol_pair_disjoint_mod(b1: PolBound, b2: PolBound) -> Bool {
+    let is_eq1 = pol_starts_with(b1.v, "@mod:")
+    let is_ne1 = pol_starts_with(b1.v, "@modne:")
+    let is_eq2 = pol_starts_with(b2.v, "@mod:")
+    let is_ne2 = pol_starts_with(b2.v, "@modne:")
+    if !(is_eq1 || is_ne1) || !(is_eq2 || is_ne2) { return false }
+    let p1 = pol_split_virt_var(b1.v, if is_eq1 { 5 } else { 7 })
+    let p2 = pol_split_virt_var(b2.v, if is_eq2 { 5 } else { 7 })
+    if !p1.ok || !p2.ok || p1.name != p2.name { return false }
+    let d1 = p1.next_pos
+    let d2 = p2.next_pos
+    if d1 <= 0 || d2 <= 0 { return false }
+    let exact1 = b1.has_lo && b1.has_hi && b1.lo == b1.hi
+    let exact2 = b2.has_lo && b2.has_hi && b2.lo == b2.hi
+    if is_eq1 && is_eq2 && exact1 && exact2 {
+        let g = pol_gcd(d1, d2)
+        if g > 1 && ((b1.lo - b2.lo) % g) != 0 { return true }
+    }
+    if is_eq1 && is_ne2 && exact1 && exact2 {
+        if d1 == d2 && b1.lo == b2.lo { return true }
+        if (d1 % d2) == 0 && (b1.lo % d2) == b2.lo { return true }
+    }
+    if is_ne1 && is_eq2 && exact1 && exact2 {
+        if d1 == d2 && b1.lo == b2.lo { return true }
+        if (d2 % d1) == 0 && (b2.lo % d1) == b1.lo { return true }
+    }
+    return false
+}
+
+// Returns 0=disjoint, 1=same_var, 2=bitmask_priority, 3=modulo
+fun pol_arms_overlap_kind(all_b: List<PolBound>, as1: Int, ac1: Int, as2: Int, ac2: Int) -> Int {
+    if ac1 <= 0 || ac2 <= 0 { return 0 }
+    let shared_kind = 0
     let i = 0
     while i < ac1 {
         let b1 = all_b[as1 + i]
@@ -786,69 +827,91 @@ fun pol_arms_overlap(all_b: List<PolBound>, as1: Int, ac1: Int, as2: Int, ac2: I
         while j < ac2 {
             let b2 = all_b[as2 + j]
             if b1.v == b2.v {
-                shared = shared + 1
-                if pol_starts_with(b1.v, "@maskne:") {
-                    // Two `!= c` checks with same mask always share values unless both impossible
+                let is_mk = pol_starts_with(b1.v, "@mask:") || pol_starts_with(b1.v, "@maskne:")
+                let is_md = pol_starts_with(b1.v, "@mod:") || pol_starts_with(b1.v, "@modne:")
+                let k_cur = if is_mk { 2 } else if is_md { 3 } else { 1 }
+                if shared_kind == 0 || k_cur == 1 || (shared_kind == 3 && k_cur == 2) { shared_kind = k_cur }
+                if pol_starts_with(b1.v, "@maskne:") || pol_starts_with(b1.v, "@modne:") {
+                    // Two `!= c` checks with same mask/mod always share values unless impossible
                 } else {
-                    if b1.has_hi && b2.has_lo && b1.hi < b2.lo { return false }
-                    if b2.has_hi && b1.has_lo && b2.hi < b1.lo { return false }
+                    if b1.has_hi && b2.has_lo && b1.hi < b2.lo { return 0 }
+                    if b2.has_hi && b1.has_lo && b2.hi < b1.lo { return 0 }
                 }
             } else {
-                if pol_pair_disjoint_mask(b1, b2) { return false }
+                if pol_pair_disjoint_mask(b1, b2) { return 0 }
+                if pol_pair_disjoint_mod(b1, b2) { return 0 }
                 // Cross-match `@mask:` / `@maskne:` against same-var concrete bounds
                 let is_eq1 = pol_starts_with(b1.v, "@mask:")
                 let is_ne1 = pol_starts_with(b1.v, "@maskne:")
                 let is_md1 = pol_starts_with(b1.v, "@mod:")
+                let is_mn1 = pol_starts_with(b1.v, "@modne:")
                 let is_eq2 = pol_starts_with(b2.v, "@mask:")
                 let is_ne2 = pol_starts_with(b2.v, "@maskne:")
                 let is_md2 = pol_starts_with(b2.v, "@mod:")
-                if (is_eq1 || is_ne1) && !is_eq2 && !is_ne2 && !is_md2 {
+                let is_mn2 = pol_starts_with(b2.v, "@modne:")
+                if (is_eq1 || is_ne1) && !is_eq2 && !is_ne2 && !is_md2 && !is_mn2 {
                     let pm1 = pol_split_virt_var(b1.v, if is_eq1 { 6 } else { 8 })
                     if pm1.ok && pm1.name == b2.v {
-                        shared = shared + 1
+                        if shared_kind == 0 { shared_kind = 2 }
                         if b2.has_lo && b2.has_hi && b2.lo == b2.hi {
                             let mv = b2.lo & pm1.next_pos
-                            if is_eq1 && mv != b1.lo { return false }
-                            if is_ne1 && mv == b1.lo { return false }
+                            if is_eq1 && mv != b1.lo { return 0 }
+                            if is_ne1 && mv == b1.lo { return 0 }
                         }
                     }
-                } else if (is_eq2 || is_ne2) && !is_eq1 && !is_ne1 && !is_md1 {
+                } else if (is_eq2 || is_ne2) && !is_eq1 && !is_ne1 && !is_md1 && !is_mn1 {
                     let pm2 = pol_split_virt_var(b2.v, if is_eq2 { 6 } else { 8 })
                     if pm2.ok && pm2.name == b1.v {
-                        shared = shared + 1
+                        if shared_kind == 0 { shared_kind = 2 }
                         if b1.has_lo && b1.has_hi && b1.lo == b1.hi {
                             let mv2 = b1.lo & pm2.next_pos
-                            if is_eq2 && mv2 != b2.lo { return false }
-                            if is_ne2 && mv2 == b2.lo { return false }
+                            if is_eq2 && mv2 != b2.lo { return 0 }
+                            if is_ne2 && mv2 == b2.lo { return 0 }
                         }
                     }
-                } else if is_md1 && !is_eq2 && !is_ne2 && !is_md2 {
-                    let pd1 = pol_split_virt_var(b1.v, 5)
+                } else if (is_md1 || is_mn1) && !is_eq2 && !is_ne2 && !is_md2 && !is_mn2 {
+                    let pd1 = pol_split_virt_var(b1.v, if is_md1 { 5 } else { 7 })
                     if pd1.ok && pd1.name == b2.v {
-                        shared = shared + 1
+                        if shared_kind == 0 { shared_kind = 3 }
                         if b2.has_lo && b2.has_hi && b2.lo == b2.hi && b1.has_lo && b1.has_hi && b1.lo == b1.hi {
-                            if (b2.lo % pd1.next_pos) != b1.lo { return false }
+                            let rv1 = b2.lo % pd1.next_pos
+                            if is_md1 && rv1 != b1.lo { return 0 }
+                            if is_mn1 && rv1 == b1.lo { return 0 }
                         }
                     }
-                } else if is_md2 && !is_eq1 && !is_ne1 && !is_md1 {
-                    let pd2 = pol_split_virt_var(b2.v, 5)
+                } else if (is_md2 || is_mn2) && !is_eq1 && !is_ne1 && !is_md1 && !is_mn1 {
+                    let pd2 = pol_split_virt_var(b2.v, if is_md2 { 5 } else { 7 })
                     if pd2.ok && pd2.name == b1.v {
-                        shared = shared + 1
+                        if shared_kind == 0 { shared_kind = 3 }
                         if b1.has_lo && b1.has_hi && b1.lo == b1.hi && b2.has_lo && b2.has_hi && b2.lo == b2.hi {
-                            if (b1.lo % pd2.next_pos) != b2.lo { return false }
+                            let rv2 = b1.lo % pd2.next_pos
+                            if is_md2 && rv2 != b2.lo { return 0 }
+                            if is_mn2 && rv2 == b2.lo { return 0 }
                         }
                     }
                 } else if (is_eq1 || is_ne1) && (is_eq2 || is_ne2) {
                     let q1 = pol_split_virt_var(b1.v, if is_eq1 { 6 } else { 8 })
                     let q2 = pol_split_virt_var(b2.v, if is_eq2 { 6 } else { 8 })
-                    if q1.ok && q2.ok && q1.name == q2.name { shared = shared + 1 }
+                    if q1.ok && q2.ok && q1.name == q2.name {
+                        if shared_kind == 0 { shared_kind = 2 }
+                    }
+                } else if (is_md1 || is_mn1) && (is_md2 || is_mn2) {
+                    let qm1 = pol_split_virt_var(b1.v, if is_md1 { 5 } else { 7 })
+                    let qm2 = pol_split_virt_var(b2.v, if is_md2 { 5 } else { 7 })
+                    if qm1.ok && qm2.ok && qm1.name == qm2.name {
+                        if shared_kind == 0 { shared_kind = 3 }
+                    }
                 }
             }
             j = j + 1
         }
         i = i + 1
     }
-    return shared > 0
+    return shared_kind
+}
+
+fun pol_arms_overlap(all_b: List<PolBound>, as1: Int, ac1: Int, as2: Int, ac2: Int) -> Bool {
+    return pol_arms_overlap_kind(all_b, as1, ac1, as2, ac2) != 0
 }
 
 fun pol_report_json_str(s: String) -> String {
@@ -960,9 +1023,13 @@ fun analyze_policy_tables_report(toks: List<Tok>, as_json: Bool) -> String {
                             if arm_exact[ai] == 1 && pol_arm_subsumes(all_bounds, arm_bstart[ai], arm_bcnt[ai], cur_bs, cur_bc) {
                                 total_dead = total_dead + 1
                                 dead_items = list_append(dead_items, if as_json { "{\"line\":" + int_to_string(wln) + ",\"covered_by\":" + int_to_string(arm_ln[ai]) + "}" } else { "  [QI4802 DEAD] line " + int_to_string(wln) + " covered by line " + int_to_string(arm_ln[ai]) + "\n" })
-                            } else if pol_arms_overlap(all_bounds, arm_bstart[ai], arm_bcnt[ai], cur_bs, cur_bc) {
-                                total_overlap = total_overlap + 1
-                                ov_items = list_append(ov_items, if as_json { "{\"line_a\":" + int_to_string(arm_ln[ai]) + ",\"line_b\":" + int_to_string(wln) + "}" } else { "  [OVERLAP] line " + int_to_string(arm_ln[ai]) + " <-> line " + int_to_string(wln) + "\n" })
+                            } else {
+                                let ovk = pol_arms_overlap_kind(all_bounds, arm_bstart[ai], arm_bcnt[ai], cur_bs, cur_bc)
+                                if ovk != 0 {
+                                    let ov_lbl = if ovk == 2 { "bitmask_priority" } else if ovk == 3 { "modulo" } else { "same_var" }
+                                    total_overlap = total_overlap + 1
+                                    ov_items = list_append(ov_items, if as_json { "{\"line_a\":" + int_to_string(arm_ln[ai]) + ",\"line_b\":" + int_to_string(wln) + ",\"overlap_kind\":\"" + ov_lbl + "\"}" } else { "  [OVERLAP:" + ov_lbl + "] line " + int_to_string(arm_ln[ai]) + " <-> line " + int_to_string(wln) + "\n" })
+                                }
                             }
                             ai = ai + 1
                         }

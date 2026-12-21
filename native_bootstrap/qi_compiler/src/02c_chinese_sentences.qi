@@ -51,7 +51,7 @@ fun zh_pop_int(xs: List<Int>) -> List<Int> {
 fun zh_valid_name(name: String) -> Bool {
     let n = string_length(name)
     if n == 0 || !is_alpha(string_char_at(name, 0)) { return false }
-    if name == "真" || name == "假" || name == "结束" || name == "否则" || name == "返回" || name == "跳出" || name == "继续" || name == "中的" || name == "加入" {
+    if name == "真" || name == "假" || name == "结束" || name == "否则" || name == "返回" || name == "跳出" || name == "继续" || name == "中的" || name == "加入" || name == "规则" || name == "默认" || name == "写入" {
         return false
     }
     let j = 0
@@ -155,12 +155,13 @@ fun zh_split_args(s: String) -> List<String> {
 struct ZhEnv {
     names: List<String>
     lists: List<String>
+    maps: List<String>
     fns: List<String>
     arities: List<Int>
 }
 
 fun zh_empty_env() -> ZhEnv {
-    return ZhEnv(names: List<String>(), lists: List<String>(), fns: List<String>(), arities: List<Int>())
+    return ZhEnv(names: List<String>(), lists: List<String>(), maps: List<String>(), fns: List<String>(), arities: List<Int>())
 }
 
 struct ZhTypeOut {
@@ -301,6 +302,114 @@ fun zh_expr_ex(s: String, env: ZhEnv, line: Int) -> LexOut {
                 if t.k != 99 { out = list_append(out,Tok(k: t.k,s: t.s,v: t.v,ln: line)) }
                 j = j+1
             }
+        } else if zh_at(s, i, "取出") {
+            let p_open_g = zh_skip_ws(s, i + 2)
+            if p_open_g >= n || string_char_at(s, p_open_g) != 40 {
+                return zh_error(line, "取出清单元素请写成“取出(清单名, 下标)”（下标从0开始）")
+            }
+            let close_g = zh_find_close_paren(s, p_open_g)
+            if close_g < 0 {
+                return zh_error(line, "「取出(...)」括号未闭合，请写成“取出(清单名, 下标)”")
+            }
+            let gargs = zh_split_args(string_slice_chars(s, p_open_g + 1, close_g))
+            if list_length(gargs) != 2 {
+                return zh_error(line, "「取出」需要2个参数，请写成“取出(清单名, 下标)”（下标从0开始）")
+            }
+            if zh_name_index(env.lists, gargs[0]) < 0 {
+                return zh_error(line, "「" + gargs[0] + "」不是已建立的清单，请先写“建立整数清单 " + gargs[0] + "”")
+            }
+            let ix_res = zh_expr_ex(gargs[1], env, line)
+            if !ix_res.ok { return ix_res }
+            out = list_append(out, zh_tok(1, "list_get", line))
+            out = list_append(out, zh_tok(20, "(", line))
+            out = list_append(out, zh_tok(1, gargs[0], line))
+            out = list_append(out, zh_tok(26, ",", line))
+            out = append_toks(out, ix_res.toks)
+            out = list_append(out, zh_tok(21, ")", line))
+            i = close_g + 1
+        } else if zh_at(s, i, "映射取值") {
+            let p_open_mg = zh_skip_ws(s, i + 4)
+            if p_open_mg >= n || string_char_at(s, p_open_mg) != 40 {
+                return zh_error(line, "映射取值请写成“映射取值(映射名, 键, 默认值)”")
+            }
+            let close_mg = zh_find_close_paren(s, p_open_mg)
+            if close_mg < 0 { return zh_error(line, "「映射取值(...)」括号未闭合") }
+            let margs = zh_split_args(string_slice_chars(s, p_open_mg + 1, close_mg))
+            if list_length(margs) != 3 {
+                return zh_error(line, "「映射取值」需要3个参数，请写成“映射取值(映射名, 键, 默认值)”")
+            }
+            if zh_name_index(env.maps, margs[0]) < 0 {
+                return zh_error(line, "映射「" + margs[0] + "」还未建立，请先写“建立文本整数映射 " + margs[0] + "”")
+            }
+            let mk_r = zh_expr_ex(margs[1], env, line)
+            if !mk_r.ok { return mk_r }
+            let md_r = zh_expr_ex(margs[2], env, line)
+            if !md_r.ok { return md_r }
+            out = list_append(out, zh_tok(1, "map_get", line))
+            out = list_append(out, zh_tok(20, "(", line))
+            out = list_append(out, zh_tok(1, margs[0], line))
+            out = list_append(out, zh_tok(26, ",", line))
+            out = append_toks(out, mk_r.toks)
+            out = list_append(out, zh_tok(26, ",", line))
+            out = append_toks(out, md_r.toks)
+            out = list_append(out, zh_tok(21, ")", line))
+            i = close_mg + 1
+        } else if zh_at(s, i, "映射包含") {
+            let p_open_mc = zh_skip_ws(s, i + 4)
+            if p_open_mc >= n || string_char_at(s, p_open_mc) != 40 {
+                return zh_error(line, "映射包含请写成“映射包含(映射名, 键)”")
+            }
+            let close_mc = zh_find_close_paren(s, p_open_mc)
+            if close_mc < 0 { return zh_error(line, "「映射包含(...)」括号未闭合") }
+            let cargs = zh_split_args(string_slice_chars(s, p_open_mc + 1, close_mc))
+            if list_length(cargs) != 2 {
+                return zh_error(line, "「映射包含」需要2个参数，请写成“映射包含(映射名, 键)”")
+            }
+            if zh_name_index(env.maps, cargs[0]) < 0 {
+                return zh_error(line, "映射「" + cargs[0] + "」还未建立，请先写“建立文本整数映射 " + cargs[0] + "”")
+            }
+            let ck_r = zh_expr_ex(cargs[1], env, line)
+            if !ck_r.ok { return ck_r }
+            out = list_append(out, zh_tok(1, "map_contains", line))
+            out = list_append(out, zh_tok(20, "(", line))
+            out = list_append(out, zh_tok(1, cargs[0], line))
+            out = list_append(out, zh_tok(26, ",", line))
+            out = append_toks(out, ck_r.toks)
+            out = list_append(out, zh_tok(21, ")", line))
+            i = close_mc + 1
+        } else if zh_at(s, i, "映射长度") {
+            let p_ml = zh_skip_ws(s, i + 4)
+            let wrapped_ml = false
+            if p_ml < n && string_char_at(s, p_ml) == 40 {
+                wrapped_ml = true
+                p_ml = zh_skip_ws(s, p_ml + 1)
+            }
+            let best_m = -1
+            let msz = 0
+            let mj = 0
+            while mj < list_length(env.maps) {
+                if string_length(env.maps[mj]) > msz && zh_at(s, p_ml, env.maps[mj]) {
+                    best_m = mj
+                    msz = string_length(env.maps[mj])
+                }
+                mj = mj + 1
+            }
+            if best_m < 0 {
+                return zh_error(line, "「映射长度」后请跟已建立的映射名，例如“映射长度 成绩”")
+            }
+            let end_ml = p_ml + msz
+            if wrapped_ml {
+                end_ml = zh_skip_ws(s, end_ml)
+                if end_ml >= n || string_char_at(s, end_ml) != 41 {
+                    return zh_error(line, "「映射长度(...)」括号未闭合")
+                }
+                end_ml = end_ml + 1
+            }
+            out = list_append(out, zh_tok(1, "map_length", line))
+            out = list_append(out, zh_tok(20, "(", line))
+            out = list_append(out, zh_tok(1, env.maps[best_m], line))
+            out = list_append(out, zh_tok(21, ")", line))
+            i = end_ml
         } else if zh_at(s, i, "清单长度") {
             let p_after = zh_skip_ws(s, i + 4)
             let wrapped = false
@@ -494,6 +603,31 @@ fun zh_append_stmt(lname: String, val_s: String, env: ZhEnv, line: Int) -> LexOu
     return LexOut(ok: true, err: "", toks: a)
 }
 
+fun zh_map_put_stmt(mname: String, key_s: String, val_s: String, env: ZhEnv, line: Int) -> LexOut {
+    if zh_name_index(env.maps, mname) < 0 {
+        if zh_name_index(env.names, mname) >= 0 {
+            return zh_error(line, "「" + mname + "」不是映射，不能使用“写入”；请先用“建立文本整数映射 " + mname + "”声明")
+        }
+        return zh_error(line, "映射「" + mname + "」还未建立，请先写“建立文本整数映射 " + mname + "”")
+    }
+    let kx = zh_expr_ex(key_s, env, line)
+    if !kx.ok { return kx }
+    let vx = zh_expr_ex(val_s, env, line)
+    if !vx.ok { return vx }
+    let a = List<Tok>()
+    a = list_append(a, zh_tok(1, mname, line))
+    a = list_append(a, zh_tok(30, "=", line))
+    a = list_append(a, zh_tok(1, "map_put", line))
+    a = list_append(a, zh_tok(20, "(", line))
+    a = list_append(a, zh_tok(1, mname, line))
+    a = list_append(a, zh_tok(26, ",", line))
+    a = append_toks(a, kx.toks)
+    a = list_append(a, zh_tok(26, ",", line))
+    a = append_toks(a, vx.toks)
+    a = list_append(a, zh_tok(21, ")", line))
+    return LexOut(ok: true, err: "", toks: a)
+}
+
 fun zh_action(s: String, env: ZhEnv, line: Int, branch: Bool) -> LexOut {
     let m = string_length(s)
     let a = List<Tok>()
@@ -513,6 +647,20 @@ fun zh_action(s: String, env: ZhEnv, line: Int, branch: Bool) -> LexOut {
         let p_open = zh_skip_ws(s, string_length(env.fns[fidx]))
         return zh_call_toks(s, env.fns[fidx], env.arities[fidx], p_open, env, line)
     }
+    // `在 <map> 中写入 <key> 为 <val>`
+    if zh_at(s, 0, "在") {
+        let mp = zh_separator(s, "中写入", 1)
+        if mp > 1 {
+            let eqp = zh_separator(s, "为", mp + 3)
+            if eqp <= mp + 3 {
+                return zh_error(line, "写入映射请写成“在 成绩 中写入 \"甲\" 为 95”")
+            }
+            let mn1 = zh_trim(string_slice_chars(s, 1, mp))
+            let ks1 = zh_trim(string_slice_chars(s, mp + 3, eqp))
+            let vs1 = zh_trim(string_slice_chars(s, eqp + 1, m))
+            return zh_map_put_stmt(mn1, ks1, vs1, env, line)
+        }
+    }
     // `把 <expr> 加入 <list>`
     if zh_at(s, 0, "把") {
         let jp = zh_separator(s, "加入", 1)
@@ -522,6 +670,18 @@ fun zh_action(s: String, env: ZhEnv, line: Int, branch: Bool) -> LexOut {
             return zh_append_stmt(lname, val_s, env, line)
         }
     } else {
+        // `<map> 写入 <key> 为 <val>`
+        let wp = zh_separator(s, "写入", 0)
+        if wp > 0 {
+            let eqp2 = zh_separator(s, "为", wp + 2)
+            if eqp2 <= wp + 2 {
+                return zh_error(line, "写入映射请写成“成绩 写入 \"甲\" 为 95”")
+            }
+            let mn2 = zh_trim(string_slice_chars(s, 0, wp))
+            let ks2 = zh_trim(string_slice_chars(s, wp + 2, eqp2))
+            let vs2 = zh_trim(string_slice_chars(s, eqp2 + 1, m))
+            return zh_map_put_stmt(mn2, ks2, vs2, env, line)
+        }
         // `<list> 加入 <expr>`
         let jp2 = zh_separator(s, "加入", 0)
         if jp2 > 0 {
@@ -686,7 +846,7 @@ fun zh_loop_single(s: String, env: ZhEnv, line: Int, seq: Int, mode: Int) -> Lex
         let eh = zh_foreach_header(head, env, line, seq)
         if !eh.ok { return LexOut(ok: false, err: eh.err, toks: List<Tok>()) }
         a = append_toks(a, eh.toks)
-        body_env = ZhEnv(names: list_append(env.names, eh.elem), lists: env.lists, fns: env.fns, arities: env.arities)
+        body_env = ZhEnv(names: list_append(env.names, eh.elem), lists: env.lists, maps: env.maps, fns: env.fns, arities: env.arities)
     } else {
         let cond = zh_expr_ex(head, env, line)
         if !cond.ok { return cond }
@@ -757,7 +917,7 @@ struct ZhDefOut {
     toks: List<Tok>
 }
 
-fun zh_parse_def(head: String, fn_names: List<String>, line: Int) -> ZhDefOut {
+fun zh_parse_def_kind(head: String, fn_names: List<String>, line: Int, is_rule: Bool) -> ZhDefOut {
     let body = zh_trim(string_slice_chars(head, 2, string_length(head)))
     let bn = string_length(body)
     let open_pos = -1
@@ -767,18 +927,19 @@ fun zh_parse_def(head: String, fn_names: List<String>, line: Int) -> ZhDefOut {
         k = k + 1
     }
     if open_pos <= 0 {
-        return ZhDefOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，定义步骤请写成“定义 双倍(数: 整数) -> 整数：返回 数 乘 2。结束”", name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
+        let tip = if is_rule { "规则请写成“规则 评级(分: 整数) -> 文本：当 分 达到 90 则 \"优\"。默认 则 \"普通\"。结束”" } else { "定义步骤请写成“定义 双倍(数: 整数) -> 整数：返回 数 乘 2。结束”" }
+        return ZhDefOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，" + tip, name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
     }
     let close_pos = zh_find_close_paren(body, open_pos)
     if close_pos < 0 {
-        return ZhDefOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，定义步骤的参数括号未闭合", name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
+        return ZhDefOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，参数括号未闭合", name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
     }
     let fname = zh_trim(string_slice_chars(body, 0, open_pos))
     if !zh_valid_name(fname) {
-        return ZhDefOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，步骤名称「" + fname + "」不合规", name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
+        return ZhDefOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，名称「" + fname + "」不合规", name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
     }
     if zh_name_index(fn_names, fname) >= 0 {
-        return ZhDefOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，步骤「" + fname + "」已经定义过", name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
+        return ZhDefOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，「" + fname + "」已经定义过", name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
     }
     let tail = zh_trim(string_slice_chars(body, close_pos + 1, bn))
     let ret_raw = "Unit"
@@ -787,8 +948,10 @@ fun zh_parse_def(head: String, fn_names: List<String>, line: Int) -> ZhDefOut {
             return ZhDefOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，返回类型请写成“-> 整数”（或文本/布尔/整数清单）", name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
         }
         ret_raw = zh_trim(string_slice_chars(tail, 2, string_length(tail)))
+    } else if is_rule {
+        return ZhDefOut(ok: false, err: "QI4802 第" + int_to_string(line) + "行，规则必须声明返回类型，请写成“规则 评级(分: 整数) -> 文本：... 结束”", name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
     }
-    let rt = zh_parse_type(ret_raw, line, true)
+    let rt = zh_parse_type(ret_raw, line, !is_rule)
     if !rt.ok {
         return ZhDefOut(ok: false, err: rt.err, name: "", arity: 0, ret_ty: "Unit", param_names: List<String>(), param_lists: List<String>(), toks: List<Tok>())
     }
@@ -797,7 +960,12 @@ fun zh_parse_def(head: String, fn_names: List<String>, line: Int) -> ZhDefOut {
     let plists = List<String>()
     let a = List<Tok>()
     a = list_append(a, zh_tok(14, "公开", line))
-    a = list_append(a, zh_tok(4, "函数", line))
+    if is_rule {
+        a = list_append(a, zh_tok(1, "policy", line))
+        a = list_append(a, zh_tok(1, "table", line))
+    } else {
+        a = list_append(a, zh_tok(4, "函数", line))
+    }
     a = list_append(a, zh_tok(1, fname, line))
     a = list_append(a, zh_tok(20, "(", line))
     let pi = 0
@@ -834,14 +1002,17 @@ fun zh_parse_def(head: String, fn_names: List<String>, line: Int) -> ZhDefOut {
 fun zh_sentences(src: String) -> LexOut {
     let names = List<String>()
     let lists = List<String>()
+    let maps = List<String>()
     let fn_names = List<String>()
     let fn_arities = List<Int>()
     let saved_names = List<String>()
     let saved_lists = List<String>()
+    let saved_maps = List<String>()
     let block_stack = List<Int>()
     let block_marks = List<Int>()
     let loop_seq = 0
     let in_fn = false
+    let in_rule = false
     let cur_fn_ret = "Unit"
     let fn_code = List<Tok>()
     let cur_fn_code = List<Tok>()
@@ -929,25 +1100,28 @@ fun zh_sentences(src: String) -> LexOut {
         let m = string_length(part)
 
         if m > 0 {
-            let env = ZhEnv(names: names, lists: lists, fns: fn_names, arities: fn_arities)
+            let env = ZhEnv(names: names, lists: lists, maps: maps, fns: fn_names, arities: fn_arities)
             let last_c = string_char_at(part, m - 1)
             let has_colon = (last_c == 58)
             if part == "结束" {
                 let bl = list_length(block_stack)
-                if bl <= 0 { return zh_error(line, "多余的「结束」，前面没有未闭合的“定义/如果/重复/当/逐项遍历”块") }
+                if bl <= 0 { return zh_error(line, "多余的「结束」，前面没有未闭合的“定义/规则/如果/重复/当/逐项遍历”块") }
                 let popped = block_stack[bl - 1]
                 let mark = block_marks[bl - 1]
                 block_stack = zh_pop_int(block_stack)
                 block_marks = zh_pop_int(block_marks)
-                if popped == 3 {
+                if popped == 3 || popped == 4 {
                     cur_fn_code = list_append(cur_fn_code, zh_tok(23, "}", line))
                     fn_code = append_toks(fn_code, cur_fn_code)
                     cur_fn_code = List<Tok>()
                     names = saved_names
                     lists = saved_lists
+                    maps = saved_maps
                     saved_names = List<String>()
                     saved_lists = List<String>()
+                    saved_maps = List<String>()
                     in_fn = false
+                    in_rule = false
                     cur_fn_ret = "Unit"
                 } else {
                     names = zh_slice_names(names, mark)
@@ -956,6 +1130,46 @@ fun zh_sentences(src: String) -> LexOut {
                     } else {
                         code = list_append(code, zh_tok(23, "}", line))
                     }
+                }
+            } else if in_rule {
+                if zh_at(part, 0, "当") {
+                    let ar = zh_separator(part, "=>", 1)
+                    let aw = 2
+                    if ar <= 1 {
+                        ar = zh_separator(part, "则", 1)
+                        aw = 1
+                    }
+                    if ar <= 1 {
+                        return zh_error(line, "规则分支请写成“当 条件 则 结果。”（或使用 =>）")
+                    }
+                    let rc_s = zh_trim(string_slice_chars(part, 1, ar))
+                    let rv_s = zh_trim(string_slice_chars(part, ar + aw, m))
+                    let rc_r = zh_expr_ex(rc_s, env, line)
+                    if !rc_r.ok { return rc_r }
+                    let rv_r = zh_expr_ex(rv_s, env, line)
+                    if !rv_r.ok { return rv_r }
+                    cur_fn_code = list_append(cur_fn_code, zh_tok(1, "when", line))
+                    cur_fn_code = append_toks(cur_fn_code, rc_r.toks)
+                    cur_fn_code = list_append(cur_fn_code, zh_tok(52, "=>", line))
+                    cur_fn_code = append_toks(cur_fn_code, rv_r.toks)
+                } else if zh_at(part, 0, "默认") {
+                    let dr = zh_separator(part, "=>", 2)
+                    let dw = 2
+                    if dr < 2 {
+                        dr = zh_separator(part, "则", 2)
+                        dw = 1
+                    }
+                    if dr < 2 {
+                        return zh_error(line, "规则兜底分支请写成“默认 则 结果。”（或“默认 => 结果。”）")
+                    }
+                    let dv_s = zh_trim(string_slice_chars(part, dr + dw, m))
+                    let dv_r = zh_expr_ex(dv_s, env, line)
+                    if !dv_r.ok { return dv_r }
+                    cur_fn_code = list_append(cur_fn_code, zh_tok(1, "default", line))
+                    cur_fn_code = list_append(cur_fn_code, zh_tok(52, "=>", line))
+                    cur_fn_code = append_toks(cur_fn_code, dv_r.toks)
+                } else {
+                    return zh_error(line, "规则内只允许写“当 条件 则 结果。”“默认 则 结果。”和“结束”")
                 }
             } else if part == "跳出" || part == "停止循环" {
                 if !zh_in_block(block_stack, 2) { return zh_error(line, "「跳出」只能用在“重复/当/逐项遍历”循环内部") }
@@ -977,22 +1191,26 @@ fun zh_sentences(src: String) -> LexOut {
                 }
             } else if has_colon {
                 let head = zh_trim(string_slice_chars(part, 0, m - 1))
-                if zh_at(head, 0, "定义") {
+                if zh_at(head, 0, "定义") || zh_at(head, 0, "规则") {
+                    let is_r = zh_at(head, 0, "规则")
                     if list_length(block_stack) > 0 {
-                        return zh_error(line, "不能在语句块内部嵌套“定义”，请把步骤写在最外层")
+                        return zh_error(line, "不能在语句块内部嵌套“定义/规则”，请写在最外层")
                     }
-                    let df = zh_parse_def(head, fn_names, line)
+                    let df = zh_parse_def_kind(head, fn_names, line, is_r)
                     if !df.ok { return LexOut(ok: false, err: df.err, toks: List<Tok>()) }
                     fn_names = list_append(fn_names, df.name)
                     fn_arities = list_append(fn_arities, df.arity)
                     saved_names = names
                     saved_lists = lists
+                    saved_maps = maps
                     names = df.param_names
                     lists = df.param_lists
-                    in_fn = true
+                    maps = List<String>()
+                    in_fn = !is_r
+                    in_rule = is_r
                     cur_fn_ret = df.ret_ty
                     cur_fn_code = df.toks
-                    block_stack = list_append(block_stack, 3)
+                    block_stack = list_append(block_stack, if is_r { 4 } else { 3 })
                     block_marks = list_append(block_marks, 0)
                 } else if zh_at(head, 0, "如果") {
                     let cond = zh_expr_ex(string_slice_chars(head, 2, string_length(head)), env, line)
@@ -1054,6 +1272,8 @@ fun zh_sentences(src: String) -> LexOut {
                 }
             } else if zh_at(part, 0, "定义") {
                 return zh_error(line, "定义步骤请以冒号结尾并配对「结束」，例如“定义 双倍(数: 整数) -> 整数：返回 数 乘 2。结束”")
+            } else if zh_at(part, 0, "规则") {
+                return zh_error(line, "规则请以冒号结尾并配对「结束」，例如“规则 评级(分: 整数) -> 文本：当 分 达到 90 则 \"优\"。默认 则 \"普通\"。结束”")
             } else if zh_at(part, 0, "返回") {
                 if !in_fn {
                     return zh_error(line, "「返回」只能用在“定义 ...：... 结束”步骤内部")
@@ -1091,34 +1311,71 @@ fun zh_sentences(src: String) -> LexOut {
                 } else if zh_at(part, 0, "建立布尔清单") {
                     ltype = "Bool"
                     lname = zh_trim(string_slice_chars(part, 6, m))
+                } else if zh_at(part, 0, "建立文本整数映射") || zh_at(part, 0, "建立文本映射") || zh_at(part, 0, "建立整数映射") {
+                    let mk_ty = ""
+                    let mv_ty = ""
+                    let mname = ""
+                    if zh_at(part, 0, "建立文本整数映射") {
+                        mk_ty = "String"; mv_ty = "Int"; mname = zh_trim(string_slice_chars(part, 8, m))
+                    } else if zh_at(part, 0, "建立文本映射") {
+                        mk_ty = "String"; mv_ty = "String"; mname = zh_trim(string_slice_chars(part, 6, m))
+                    } else {
+                        mk_ty = "Int"; mv_ty = "Int"; mname = zh_trim(string_slice_chars(part, 6, m))
+                    }
+                    if !zh_valid_name(mname) {
+                        return zh_error(line, "映射名称「" + mname + "」不合规，请写成“建立文本整数映射 成绩”")
+                    }
+                    if zh_name_index(names, mname) >= 0 {
+                        return zh_error(line, "名称「" + mname + "」已经定义过，不能重复建立映射")
+                    }
+                    let mt = List<Tok>()
+                    mt = list_append(mt, zh_tok(6, "令", line))
+                    mt = list_append(mt, zh_tok(1, mname, line))
+                    mt = list_append(mt, zh_tok(27, ":", line))
+                    mt = list_append(mt, zh_tok(1, "Map", line))
+                    mt = list_append(mt, zh_tok(33, "<", line))
+                    mt = list_append(mt, zh_tok(1, mk_ty, line))
+                    mt = list_append(mt, zh_tok(26, ",", line))
+                    mt = list_append(mt, zh_tok(1, mv_ty, line))
+                    mt = list_append(mt, zh_tok(35, ">", line))
+                    mt = list_append(mt, zh_tok(30, "=", line))
+                    mt = list_append(mt, zh_tok(1, "map_new", line))
+                    mt = list_append(mt, zh_tok(20, "(", line))
+                    mt = list_append(mt, zh_tok(21, ")", line))
+                    mt = list_append(mt, zh_tok(58, ";", line))
+                    if in_fn { cur_fn_code = append_toks(cur_fn_code, mt) } else { code = append_toks(code, mt) }
+                    names = list_append(names, mname)
+                    maps = list_append(maps, mname)
                 } else {
-                    return zh_error(line, "请指明清单元素类型，写成“建立整数清单 分数”“建立文本清单 名字”或“建立布尔清单 标记”")
+                    return zh_error(line, "请指明元素类型，写成“建立整数清单 分数”“建立文本清单 名字”“建立布尔清单 标记”“建立文本整数映射 成绩”“建立文本映射 配置”或“建立整数映射 计次”")
                 }
-                if !zh_valid_name(lname) {
-                    return zh_error(line, "清单名称「" + lname + "」不合规，请写成“建立整数清单 分数”")
+                if string_length(ltype) > 0 {
+                    if !zh_valid_name(lname) {
+                        return zh_error(line, "清单名称「" + lname + "」不合规，请写成“建立整数清单 分数”")
+                    }
+                    if zh_name_index(names, lname) >= 0 {
+                        return zh_error(line, "名称「" + lname + "」已经定义过，不能重复建立清单")
+                    }
+                    let lt = List<Tok>()
+                    lt = list_append(lt, zh_tok(6, "令", line))
+                    lt = list_append(lt, zh_tok(1, lname, line))
+                    lt = list_append(lt, zh_tok(27, ":", line))
+                    lt = list_append(lt, zh_tok(13, "List", line))
+                    lt = list_append(lt, zh_tok(33, "<", line))
+                    lt = list_append(lt, zh_tok(1, ltype, line))
+                    lt = list_append(lt, zh_tok(35, ">", line))
+                    lt = list_append(lt, zh_tok(30, "=", line))
+                    lt = list_append(lt, zh_tok(13, "List", line))
+                    lt = list_append(lt, zh_tok(33, "<", line))
+                    lt = list_append(lt, zh_tok(1, ltype, line))
+                    lt = list_append(lt, zh_tok(35, ">", line))
+                    lt = list_append(lt, zh_tok(20, "(", line))
+                    lt = list_append(lt, zh_tok(21, ")", line))
+                    lt = list_append(lt, zh_tok(58, ";", line))
+                    if in_fn { cur_fn_code = append_toks(cur_fn_code, lt) } else { code = append_toks(code, lt) }
+                    names = list_append(names, lname)
+                    lists = list_append(lists, lname)
                 }
-                if zh_name_index(names, lname) >= 0 {
-                    return zh_error(line, "名称「" + lname + "」已经定义过，不能重复建立清单")
-                }
-                let lt = List<Tok>()
-                lt = list_append(lt, zh_tok(6, "令", line))
-                lt = list_append(lt, zh_tok(1, lname, line))
-                lt = list_append(lt, zh_tok(27, ":", line))
-                lt = list_append(lt, zh_tok(13, "List", line))
-                lt = list_append(lt, zh_tok(33, "<", line))
-                lt = list_append(lt, zh_tok(1, ltype, line))
-                lt = list_append(lt, zh_tok(35, ">", line))
-                lt = list_append(lt, zh_tok(30, "=", line))
-                lt = list_append(lt, zh_tok(13, "List", line))
-                lt = list_append(lt, zh_tok(33, "<", line))
-                lt = list_append(lt, zh_tok(1, ltype, line))
-                lt = list_append(lt, zh_tok(35, ">", line))
-                lt = list_append(lt, zh_tok(20, "(", line))
-                lt = list_append(lt, zh_tok(21, ")", line))
-                lt = list_append(lt, zh_tok(58, ";", line))
-                if in_fn { cur_fn_code = append_toks(cur_fn_code, lt) } else { code = append_toks(code, lt) }
-                names = list_append(names, lname)
-                lists = list_append(lists, lname)
             } else {
                 let result = if zh_at(part,0,"如果") {
                     zh_branch_depth(part,env,line,0)
@@ -1171,7 +1428,7 @@ fun lex_entry(src: String) -> LexOut {
         } else { break }
     }
     if i < n && string_char_at(src,i) >= 128 {
-        if zh_at(src,i,"把") || zh_at(src,i,"让") || zh_at(src,i,"如果") || zh_at(src,i,"重复") || zh_at(src,i,"当") || zh_at(src,i,"逐项遍历") || zh_at(src,i,"建立") || zh_at(src,i,"定义") || zh_at(src,i,"输出") || zh_at(src,i,"显示") || zh_at(src,i,"确认") || zh_at(src,i,"打印") {
+        if zh_at(src,i,"把") || zh_at(src,i,"让") || zh_at(src,i,"如果") || zh_at(src,i,"重复") || zh_at(src,i,"当") || zh_at(src,i,"逐项遍历") || zh_at(src,i,"建立") || zh_at(src,i,"定义") || zh_at(src,i,"规则") || zh_at(src,i,"输出") || zh_at(src,i,"显示") || zh_at(src,i,"确认") || zh_at(src,i,"打印") {
             return zh_sentences(src)
         }
         // Leave functions, modules and other structured Qi syntax alone.

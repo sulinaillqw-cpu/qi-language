@@ -1033,7 +1033,7 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
             if pmc > 5 { key_id = parts_m[5] }
         } else if hdr_l == "report-json" || hdr_l == "report-text" {
             let body_r = if nl >= 0 { string_slice_chars(src, nl + 1, string_length(src)) } else { "" }
-            let lx_r = lex_source(body_r)
+            let lx_r = lex_entry(body_r)
             if !lx_r.ok { return "ERR:lex:" + lx_r.err }
             return analyze_policy_tables_report(lx_r.toks, hdr_l == "report-json")
         }
