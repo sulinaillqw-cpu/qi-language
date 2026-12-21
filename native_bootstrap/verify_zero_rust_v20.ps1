@@ -916,9 +916,16 @@ try {
     Remove-Item -Recurse -Force $TmpG21 -ErrorAction SilentlyContinue
 }
 
-Write-Host "=== [22/22] Lianyi v61 Gate (rel_query_guard 30/30 + .qicart v3 + gen_stop_guard 12/12 + 2/2 DLUT1 + QI4803 Const/If Proof) ==="
+Write-Host "=== [22/22] Lianyi v61 Gate (rel_query_guard 30/30 + .qicart v3 + gen_stop_guard 12/12+19_assert+cursor_abi + 2/2 DLUT1 + QI4803 Const/If Proof) ==="
 Assert-QiReplay 'libraries\qi_ext\rel_query_guard\src\lib.qi' 'libraries\qi_ext\rel_query_guard\golden_rel_query_guard.jsonl' 30 1
 Assert-QiReplay 'libraries\qi_ext\code_lint\src\gen_stop_guard.qi' 'libraries\qi_ext\code_lint\golden_gen_stop_guard.jsonl' 12 1
+Assert-QiSuite (Join-Path $Root 'libraries\qi_ext\code_lint') 2
+$gsMan22 = (& $QiNative bindgen (Join-Path $Root 'libraries\qi_ext\code_lint\src\gen_stop_guard.qi') --lang manifest-json --policy-version "v61-gsg-v2" 2>&1 | Out-String) | ConvertFrom-Json
+$gsPod22 = $gsMan22.functions | Where-Object { $_.name -eq "裁决生成止损" -and $_.track -eq "pod" -and $_.in_bytes -eq 64 -and $_.out_bytes -eq 32 }
+$gsCurNames22 = $gsMan22.functions | ForEach-Object { $_.name }
+if ($LASTEXITCODE -ne 0 -or -not $gsPod22 -or ($gsCurNames22 -notcontains "创建止损游标") -or ($gsCurNames22 -notcontains "推进止损一行") -or ($gsCurNames22 -notcontains "检测首个闭合止损")) {
+    throw "Gate 22 gen_stop_guard cursor/ABI manifest mismatch: $($gsMan22 | ConvertTo-Json -Compress)"
+}
 foreach ($tbl22 in @(
     @{ file = "libraries\qi_ext\rel_query_guard\src\lib.qi"; fn = "裁决关系查询意图" },
     @{ file = "libraries\qi_ext\code_lint\src\gen_stop_guard.qi"; fn = "裁决生成止损" }
@@ -960,7 +967,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or $ioRep.invariant_violations_count -ne 0 -or $ioRep.tables[0].invariant_checked -lt 3) {
         throw "Gate 22 QI4803 if/else valid proof mismatch: $($ioRep | ConvertTo-Json -Compress)"
     }
-    Write-Host "  [LIANYI_V61_GATE_OK] rel_query_guard=30/30+qicart_v3=VERIFIED gen_stop_guard=12/12 dlut1=2/2 qi4803_const_if=PASS"
+    Write-Host "  [LIANYI_V61_GATE_OK] rel_query_guard=30/30+qicart_v3=VERIFIED gen_stop_guard=12/12+suite2/2(19assert)+cursor_abi=PASS dlut1=2/2 qi4803_const_if=PASS"
 } finally {
     Remove-Item -Recurse -Force $TmpG22 -ErrorAction SilentlyContinue
 }
