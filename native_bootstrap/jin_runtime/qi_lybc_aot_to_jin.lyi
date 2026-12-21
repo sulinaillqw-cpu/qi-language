@@ -17,18 +17,18 @@ module qi_lybc_aot_to_jin version 1
 import fm from "std/file_mmap.lyi"
 import kv from "std/qi_vm_kernel_fast.lyi"
 import bm from "./qi_aot_baremetal_emit.lyi"
+import bu from "./qi_bytes_util.lyi"
 
 func out_s(s: Bytes) -> Unit
-    var _w: Int = write_stdout(s)
+    bu.out_s(s)
 end
 
 func out_i(v: Int) -> Unit
-    var _w: Int = write_stdout(int_bytes(v))
+    bu.out_i(v)
 end
 
 func err_ln(s: Bytes) -> Unit
-    var _w: Int = write_stderr(s)
-    var _w2: Int = write_stderr("\n")
+    bu.err_ln(s)
 end
 
 func get_arg(idx: Int) -> Bytes

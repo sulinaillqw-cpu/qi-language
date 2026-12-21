@@ -2,7 +2,7 @@ module qi_runtime_jin version 1
 
 # QI V2.0 NATIVE (M1): Zero-Rust Pure-Jin Unified Qi Runtime Shared Library (`qi_runtime_jin.dll`)
 #   - Compiles to < 1.2 MB `qi_runtime_jin.dll` (Win PE IAT: strictly ["kernel32.dll", "shell32.dll"], 0% Rust, 0% CRT!)
-#   - Lock-Free 64-Slot Per-Thread TLS Warm Arena -> 32-thread concurrent scaling with 0 external lock!
+#   - Lock-Free 256-Slot Per-Thread TLS Warm Arena -> 32-thread concurrent scaling with 0 external lock!
 #   - Full `.lybc` v11-v17 W^X x86-64 JIT (`AcDfaFast16` + L1 Root-Fast-Path `64-75 ns` 50-rule Auto-AC!)
 #   - Complete `.lybc` v11-v17 Fast VM (O(1) append-only persistent list + dual bidirectional UTF-8 cursors)
 #   - `qi_runtime_invoke_view` (100% C ABI parity with Rust `qi_runtime_capi.dll`), `QI_BIN_ABI_V1`, `.qicart` v2 Ed25519

@@ -10,49 +10,24 @@ module qi_bootstrap_runner version 1
 import vm from "std/qi_vm_kernel_fast.lyi"
 import hp from "std/jin_qi_vm_heap.lyi"
 import fm from "std/file_mmap.lyi"
+import bu from "./qi_bytes_util.lyi"
 
 func out_s(s: Bytes) -> Unit
-    var _w: Int = write_stdout(s)
+    bu.out_s(s)
 end
 func out_i(v: Int) -> Unit
-    var _w: Int = write_stdout(int_bytes(v))
+    bu.out_i(v)
 end
 func out_ln(s: Bytes) -> Unit
-    out_s(s)
-    out_s("\n")
+    bu.out_ln(s)
 end
 
 func str_eq(a: Bytes, b: Bytes) -> Bool
-    var n: Int = byte_count(a)
-    if n != byte_count(b) then
-        return false
-    end
-    var i: Int = 0
-    while i < n do
-        if byte_at(a, i) != byte_at(b, i) then
-            return false
-        end
-        i = i + 1
-    end
-    return true
+    return bu.str_eq(a, b)
 end
 
 func parse_int_arg(s: Bytes, def_v: Int) -> Int
-    var n: Int = byte_count(s)
-    if n <= 0 then
-        return def_v
-    end
-    var acc: Int = 0
-    var i: Int = 0
-    while i < n do
-        var c: Int = to_int(byte_at(s, i))
-        if c < 48 or c > 57 then
-            return def_v
-        end
-        acc = acc * 10 + (c - 48)
-        i = i + 1
-    end
-    return acc
+    return bu.parse_int_arg(s, def_v)
 end
 
 func hex_nib(c: Int) -> Int

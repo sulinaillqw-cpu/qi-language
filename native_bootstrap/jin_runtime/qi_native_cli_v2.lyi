@@ -1900,7 +1900,7 @@ func check_buf_json_cached(src_buf: Buffer, src_len: Int, no_cache: Bool, out_le
     return rbuf
 end
 
-# ---- Multi-Core OS-Thread Replay Helper (dispatches into `qi_runtime_jin.dll` lock-free 64-slot TLS Warm Arena!) ----
+# ---- Multi-Core OS-Thread Replay Helper (dispatches into `qi_runtime_jin.dll` lock-free 256-slot TLS Warm Arena!) ----
 
 func resolve_jin_dll_path() -> Bytes
     var eb: Buffer = buffer_new(2048)
@@ -3987,8 +3987,8 @@ end
 
 # Only provenance labels. Even a declared observation has no control authority.
 func hz_evidence(source: Bytes, kind: Bytes) -> Bytes
-    if hz5_find_sub(source, "渲染") >= 0 or str_eq(kind, "render") then return "render" end
-    if hz5_find_sub(source, "教学") >= 0 or str_eq(kind, "teaching") then return "teaching" end
+    if qdiag.find_sub(source, "渲染") >= 0 or str_eq(kind, "render") then return "render" end
+    if qdiag.find_sub(source, "教学") >= 0 or str_eq(kind, "teaching") then return "teaching" end
     if byte_count(source) > 0 and str_eq(kind, "observation") then return "observation" end
     return "unverified"
 end
@@ -4558,10 +4558,6 @@ func cmd_hzdoc_entry(ac: Int) -> Int
     return 64
 end
 
-func hz5_find_sub(s: Bytes, pat: Bytes) -> Int
-    return qdiag.find_sub(s, pat)
-end
-
 func hz5_has_non_ascii(s: Bytes) -> Bool
     var n: Int = byte_count(s)
     var i: Int = 0
@@ -4575,7 +4571,7 @@ func hz5_has_non_ascii(s: Bytes) -> Bool
 end
 
 func hz5_extract_unknown_ident(err_json: Bytes) -> Bytes
-    var p: Int = hz5_find_sub(err_json, "unknown ")
+    var p: Int = qdiag.find_sub(err_json, "unknown ")
     if p < 0 then
         return ""
     end
@@ -4589,7 +4585,7 @@ func hz5_extract_unknown_ident(err_json: Bytes) -> Bytes
         return ""
     end
     i = i + 1
-    if hz5_find_sub(slice_bytes(err_json, i, n), "field ") == 0 then
+    if qdiag.find_sub(slice_bytes(err_json, i, n), "field ") == 0 then
         i = i + 6
     end
     var st: Int = i
@@ -4719,32 +4715,32 @@ func hz5_find_best_ident_cand(hz_buf: Buffer, src_buf: Buffer, src_len: Int, typ
 end
 
 func hz5_translate_err_zh(err_json: Bytes, typo: Bytes) -> Bytes
-    if hz5_find_sub(err_json, "unknown function ") >= 0 then
+    if qdiag.find_sub(err_json, "unknown function ") >= 0 then
         return concat3("未定义的函数「", typo, "」")
     end
-    if hz5_find_sub(err_json, "unknown field ") >= 0 or hz5_find_sub(err_json, "unknown struct field ") >= 0 then
+    if qdiag.find_sub(err_json, "unknown field ") >= 0 or qdiag.find_sub(err_json, "unknown struct field ") >= 0 then
         return concat3("未定义的结构体字段「", typo, "」")
     end
-    if hz5_find_sub(err_json, "unknown type ") >= 0 then
+    if qdiag.find_sub(err_json, "unknown type ") >= 0 then
         return concat3("未定义的类型「", typo, "」")
     end
     if byte_count(typo) > 0 then
         return concat3("未定义的标识符「", typo, "」")
     end
-    if hz5_find_sub(err_json, "QI4801") >= 0 or hz5_find_sub(err_json, "QI4802") >= 0 then
+    if qdiag.find_sub(err_json, "QI4801") >= 0 or qdiag.find_sub(err_json, "QI4802") >= 0 then
         var qm: Bytes = ext.json_extract_str(err_json, "message")
         if byte_count(qm) > 0 then
             return qm
         end
     end
-    if hz5_find_sub(err_json, "type mismatch") >= 0 then
+    if qdiag.find_sub(err_json, "type mismatch") >= 0 then
         var tm: Bytes = ext.json_extract_str(err_json, "message")
         if byte_count(tm) > 0 then
             return concat2("类型不匹配: ", tm)
         end
         return "类型不匹配（请检查变量或返回值类型声明）"
     end
-    if hz5_find_sub(err_json, "expected ") >= 0 then
+    if qdiag.find_sub(err_json, "expected ") >= 0 then
         var em: Bytes = ext.json_extract_str(err_json, "message")
         if byte_count(em) > 0 then
             return concat2("语法错误: ", em)
@@ -7528,7 +7524,7 @@ func cmd_lsp() -> Int
                 end
                 var hint_l: Bytes = diag_extract_fix_hint(aug_l, msg_l)
                 var disp_l: Bytes = msg_l
-                if byte_count(hint_l) > 0 and hz5_find_sub(msg_l, hint_l) < 0 then
+                if byte_count(hint_l) > 0 and qdiag.find_sub(msg_l, hint_l) < 0 then
                     disp_l = concat3(msg_l, " | ", hint_l)
                 end
                 var _d3: Int = bb.push_bytes(db, ",\"diagnostics\":[{\"range\":{\"start\":{\"line\":")
@@ -7599,13 +7595,6 @@ func jqcr1_extract_qi_code(buf: Buffer, blen: Int) -> Int
     return 9999
 end
 
-func jqcr1_hex_nib(c: Int) -> Int
-    if c >= 48 and c <= 57 then return c - 48 end
-    if c >= 65 and c <= 70 then return c - 55 end
-    if c >= 97 and c <= 102 then return c - 87 end
-    return -1
-end
-
 func jqcr1_compile_one_into(qic_prog: Buffer, path: Bytes, rec_idx: Int, mod_id: Int, split_id: Int, rec_buf: Buffer, rec_off: Int) -> Int
     var rlb_f: Buffer = buffer_new(8)
     var rbuf_f: Buffer = read_file_buf(path, rlb_f)
@@ -7661,8 +7650,8 @@ func jqcr1_compile_one_into(qic_prog: Buffer, path: Bytes, rec_idx: Int, mod_id:
                 var bin_h: Buffer = buffer_new(blen_h + 8)
                 var hi: Int = 0
                 while hi < blen_h do
-                    var n1: Int = jqcr1_hex_nib(to_int(buffer_get(hbuf, 3 + hi * 2)))
-                    var n2: Int = jqcr1_hex_nib(to_int(buffer_get(hbuf, 4 + hi * 2)))
+                    var n1: Int = hex_nib(to_int(buffer_get(hbuf, 3 + hi * 2)))
+                    var n2: Int = hex_nib(to_int(buffer_get(hbuf, 4 + hi * 2)))
                     buffer_set(bin_h, hi, to_byte(n1 * 16 + n2))
                     hi = hi + 1
                 end
@@ -9921,9 +9910,9 @@ func main() -> Int
         var body_pr: Bytes = buffer_bytes(rbuf_pr, 3, rlen_pr - 3)
         out_s(body_pr)
         if pr_strict then
-            if hz5_find_sub(body_pr, "\"empty_ranges_count\":0") < 0 or hz5_find_sub(body_pr, "\"dead_arms_count\":0") < 0 or hz5_find_sub(body_pr, "\"invariant_violations_count\":0") < 0 then
+            if qdiag.find_sub(body_pr, "\"empty_ranges_count\":0") < 0 or qdiag.find_sub(body_pr, "\"dead_arms_count\":0") < 0 or qdiag.find_sub(body_pr, "\"invariant_violations_count\":0") < 0 then
                 if not pr_json then
-                    if hz5_find_sub(body_pr, "empty=0 ") < 0 or hz5_find_sub(body_pr, "dead=0 ") < 0 or hz5_find_sub(body_pr, "inv_errors=0") < 0 then
+                    if qdiag.find_sub(body_pr, "empty=0 ") < 0 or qdiag.find_sub(body_pr, "dead=0 ") < 0 or qdiag.find_sub(body_pr, "inv_errors=0") < 0 then
                         return 1
                     end
                 else

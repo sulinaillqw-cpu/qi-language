@@ -1,0 +1,204 @@
+module qi_bytes_util version 1
+
+# =============================================================================
+# qi_bytes_util.lyi — Single shared basic I/O, Bytes, and Buffer utility module
+# Eliminates duplicate `str_eq`/`out_s`/`out_ln`/`err_ln`/`concat`/`slice_bytes`
+# /`find_sub` across `qi_native_cli_v2`, `qi_cli_diag`, `qi_cli_ext_v28`,
+# `qi_bootstrap_runner`, `qi_lybc_aot_to_jin`, and extracted CLI submodules.
+# =============================================================================
+
+export func out_s(s: Bytes) -> Unit
+    var _w: Int = write_stdout(s)
+end
+
+export func out_i(v: Int) -> Unit
+    var _w: Int = write_stdout(int_bytes(v))
+end
+
+export func out_kv(k: Bytes, v: Int) -> Unit
+    out_s(k)
+    out_i(v)
+end
+
+export func out_kvl(k: Bytes, v: Int) -> Unit
+    out_kv(k, v)
+    out_s("\n")
+end
+
+export func out_ln(s: Bytes) -> Unit
+    out_s(s)
+    out_s("\n")
+end
+
+export func err_ln(s: Bytes) -> Unit
+    var _w: Int = write_stderr(s)
+    var _w2: Int = write_stderr("\n")
+end
+
+export func gi(b: Buffer, i: Int) -> Int
+    return load_int(b, i * 8)
+end
+
+export func si(b: Buffer, i: Int, v: Int) -> Unit
+    store_int(b, i * 8, v)
+end
+
+export func str_eq(a: Bytes, b: Bytes) -> Bool
+    var n: Int = byte_count(a)
+    if n != byte_count(b) then
+        return false
+    end
+    var i: Int = 0
+    while i < n do
+        if byte_at(a, i) != byte_at(b, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+export func starts_with(s: Bytes, pfx: Bytes) -> Bool
+    var sn: Int = byte_count(s)
+    var pn: Int = byte_count(pfx)
+    if sn < pn then
+        return false
+    end
+    var i: Int = 0
+    while i < pn do
+        if byte_at(s, i) != byte_at(pfx, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+export func ends_with(s: Bytes, suf: Bytes) -> Bool
+    var sn: Int = byte_count(s)
+    var pn: Int = byte_count(suf)
+    if sn < pn then
+        return false
+    end
+    var i: Int = 0
+    while i < pn do
+        if byte_at(s, sn - pn + i) != byte_at(suf, i) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+export func concat2(a: Bytes, b: Bytes) -> Bytes
+    var na: Int = byte_count(a)
+    var nb: Int = byte_count(b)
+    var buf: Buffer = buffer_new(na + nb + 1)
+    var i: Int = 0
+    while i < na do
+        buffer_set(buf, i, byte_at(a, i))
+        i = i + 1
+    end
+    i = 0
+    while i < nb do
+        buffer_set(buf, na + i, byte_at(b, i))
+        i = i + 1
+    end
+    return buffer_bytes(buf, 0, na + nb)
+end
+
+export func concat3(a: Bytes, b: Bytes, c: Bytes) -> Bytes
+    return concat2(concat2(a, b), c)
+end
+
+export func slice_bytes(s: Bytes, lo: Int, hi: Int) -> Bytes
+    var n: Int = byte_count(s)
+    var a: Int = lo
+    var b: Int = hi
+    if a < 0 then
+        a = 0
+    end
+    if b > n then
+        b = n
+    end
+    if a >= b then
+        return ""
+    end
+    var out: Buffer = buffer_new(b - a + 1)
+    var i: Int = a
+    while i < b do
+        buffer_set(out, i - a, byte_at(s, i))
+        i = i + 1
+    end
+    return buffer_bytes(out, 0, b - a)
+end
+
+export func find_sub(s: Bytes, pat: Bytes) -> Int
+    var sn: Int = byte_count(s)
+    var pn: Int = byte_count(pat)
+    if pn == 0 then
+        return 0
+    end
+    if pn > sn then
+        return -1
+    end
+    var p0: Int = to_int(byte_at(pat, 0))
+    var i: Int = 0
+    while i <= sn - pn do
+        if to_int(byte_at(s, i)) == p0 then
+            var j: Int = 1
+            var ok: Bool = true
+            while j < pn do
+                if to_int(byte_at(s, i + j)) != to_int(byte_at(pat, j)) then
+                    ok = false
+                    break
+                end
+                j = j + 1
+            end
+            if ok then
+                return i
+            end
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+export func buf_append_bytes(dst: Buffer, pos: Int, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        buffer_set(dst, pos + i, byte_at(s, i))
+        i = i + 1
+    end
+    return pos + n
+end
+
+export func parse_int_arg(s: Bytes, def_v: Int) -> Int
+    var n: Int = byte_count(s)
+    if n <= 0 then
+        return def_v
+    end
+    var neg: Bool = false
+    var i: Int = 0
+    if to_int(byte_at(s, 0)) == 45 then
+        neg = true
+        i = 1
+    end
+    if i >= n then
+        return def_v
+    end
+    var acc: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(s, i))
+        if c < 48 or c > 57 then
+            return def_v
+        end
+        acc = acc * 10 + (c - 48)
+        i = i + 1
+    end
+    if neg then
+        return 0 - acc
+    end
+    return acc
+end
