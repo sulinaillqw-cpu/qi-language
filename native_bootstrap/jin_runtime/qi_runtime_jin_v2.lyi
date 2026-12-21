@@ -6324,9 +6324,8 @@ export unsafe func qi_runtime_rt_hz5_format_pyt_raw(hdr_p: Int, pyt: Int, dst_pt
     return n
 end
 
-# Descriptor (24B): [0] hdr_p, [8] in_ptr, [16] in_len
-export unsafe func qi_runtime_rt_hz5_security_normalize_raw(req_ptr: Int, req_len: Int, out_ptr: Int, out_cap: Int, out_stats32_ptr: Int) -> Int
-    if req_ptr == 0 or req_len < 24 or out_ptr == 0 or out_cap <= 0 or out_stats32_ptr == 0 then
+export unsafe func qi_runtime_rt_hz5_security_normalize_raw(hdr_p: Int, in_ptr: Int, in_len: Int, out_ptr: Int, out_cap: Int, out_stats32_ptr: Int) -> Int
+    if hdr_p == 0 or out_ptr == 0 or out_cap <= 0 or out_stats32_ptr == 0 or in_len < 0 or in_len > 16777216 then
         return 0
     end
     var sa: Int = ensure_state()
@@ -6334,14 +6333,6 @@ export unsafe func qi_runtime_rt_hz5_security_normalize_raw(req_ptr: Int, req_le
         return 0
     end
     var st: Buffer = raw_buffer_view(sa)
-    var req: Buffer = buffer_new(24)
-    copy_raw_to_buf_fast(st, req, req_ptr, 24)
-    var hdr_p: Int = load_int(req, 0)
-    var in_ptr: Int = load_int(req, 8)
-    var in_len: Int = load_int(req, 16)
-    if hdr_p == 0 or in_len < 0 or in_len > 16777216 then
-        return 0
-    end
     var src: Buffer = buffer_new(in_len + 16)
     if in_len > 0 and in_ptr != 0 then
         copy_raw_to_buf_fast(st, src, in_ptr, in_len)

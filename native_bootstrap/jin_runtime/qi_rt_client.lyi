@@ -1632,24 +1632,77 @@ export func build_default_dict_pack(dict_n: Int) -> Buffer
     return dp
 end
 
+func rt_dec_u3(w: Int) -> Int
+    return bit_or(bit_shl(bit_and(w, 15), 12), bit_or(bit_shl(bit_and(bit_shr(w, 8), 63), 6), bit_and(bit_shr(w, 16), 63)))
+end
+
+func rt_store_u16(b: Buffer, off: Int, v: Int) -> Unit
+    buffer_set(b, off, to_byte(bit_and(v, 255)))
+    buffer_set(b, off + 1, to_byte(bit_and(bit_shr(v, 8), 255)))
+end
+
+# Zero-copy 4-way packed L1 lookup directly against the mmapped `.hz5` Buffer
+# (same hot-path principle as `dlut_jit_exec_soa` and `jit_exec_pod_batch`: no DLL copy/alloc per call).
 export func hz5_encode_soa_4way_all3(hz: Buffer, src: Buffer, n_chars: Int, out_id: Buffer, out_pyt: Buffer, out_wb: Buffer) -> Int
-    var hp: Int = hdr_map_get(hz)
-    var fn_p: Int = rt_fn(344)
-    if hp == 0 or fn_p == 0 then
+    if not hz5_ok(hz) then
         return 0
     end
-    var req: Buffer = buffer_new(56)
-    store_int(req, 0, hp)
-    store_int(req, 8, c_buffer_address(src))
-    store_int(req, 16, n_chars)
-    store_int(req, 24, c_buffer_address(out_id))
-    store_int(req, 32, c_buffer_address(out_pyt))
-    store_int(req, 40, c_buffer_address(out_wb))
-    store_int(req, 48, 0)
-    var args: Buffer = buffer_new(16)
-    store_int(args, 0, c_buffer_address(req))
-    store_int(args, 8, 56)
-    return c_call(fn_p, "qqq", args)
+    var l1_off: Int = load_int(hz, 24)
+    var l1_n: Int = load_int(hz, 16)
+    var j: Int = 0
+    var lim4: Int = n_chars - (n_chars % 4)
+    while j < lim4 do
+        var p: Int = j * 3
+        var r0: Int = load_int(src, p)
+        var r1: Int = load_u32(src, p + 8)
+        var id0: Int = rt_dec_u3(r0) - 19968
+        var id1: Int = rt_dec_u3(bit_shr(r0, 24)) - 19968
+        var c2w: Int = bit_or(bit_shr(r0, 48), bit_shl(bit_and(r1, 255), 16))
+        var id2: Int = rt_dec_u3(c2w) - 19968
+        var id3: Int = rt_dec_u3(bit_shr(r1, 8)) - 19968
+        if id0 < 0 or id0 >= l1_n then
+            id0 = 0
+        end
+        if id1 < 0 or id1 >= l1_n then
+            id1 = 0
+        end
+        if id2 < 0 or id2 >= l1_n then
+            id2 = 0
+        end
+        if id3 < 0 or id3 >= l1_n then
+            id3 = 0
+        end
+        var z0: Int = load_int(hz, l1_off + id0 * 8)
+        var z1: Int = load_int(hz, l1_off + id1 * 8)
+        var z2: Int = load_int(hz, l1_off + id2 * 8)
+        var z3: Int = load_int(hz, l1_off + id3 * 8)
+        var p_id: Int = bit_or(bit_or(id0, bit_shl(id1, 16)), bit_or(bit_shl(id2, 32), bit_shl(id3, 48)))
+        var p_pyt: Int = bit_or(
+            bit_or(bit_and(z0, 65535), bit_shl(bit_and(z1, 65535), 16)),
+            bit_or(bit_shl(bit_and(z2, 65535), 32), bit_shl(bit_and(z3, 65535), 48))
+        )
+        var p_wb01: Int = bit_or(bit_and(bit_shr(z0, 16), 1048575), bit_shl(bit_and(bit_shr(z1, 16), 1048575), 32))
+        var p_wb23: Int = bit_or(bit_and(bit_shr(z2, 16), 1048575), bit_shl(bit_and(bit_shr(z3, 16), 1048575), 32))
+        store_int(out_id, j * 2, p_id)
+        store_int(out_pyt, j * 2, p_pyt)
+        store_int(out_wb, j * 4, p_wb01)
+        store_int(out_wb, j * 4 + 8, p_wb23)
+        j = j + 4
+    end
+    while j < n_chars do
+        var pt: Int = j * 3
+        var u: Int = bit_or(bit_shl(bit_and(to_int(buffer_get(src, pt)), 15), 12), bit_or(bit_shl(bit_and(to_int(buffer_get(src, pt + 1)), 63), 6), bit_and(to_int(buffer_get(src, pt + 2)), 63)))
+        var idt: Int = u - 19968
+        if idt < 0 or idt >= l1_n then
+            idt = 0
+        end
+        var zt: Int = load_int(hz, l1_off + idt * 8)
+        rt_store_u16(out_id, j * 2, idt)
+        rt_store_u16(out_pyt, j * 2, bit_and(zt, 65535))
+        store_u32(out_wb, j * 4, bit_and(bit_shr(zt, 16), 1048575))
+        j = j + 1
+    end
+    return n_chars
 end
 
 export func encode_soa_4way_all3(src: Buffer, n_chars: Int, dict_pack: Buffer, dict_n: Int, out_id: Buffer, out_pyt: Buffer, out_wb: Buffer) -> Int
@@ -1792,17 +1845,14 @@ export func hz5_security_normalize(hz: Buffer, src: Buffer, src_off: Int, src_le
     if hp == 0 or fn_p == 0 then
         return 0
     end
-    var req: Buffer = buffer_new(24)
-    store_int(req, 0, hp)
-    store_int(req, 8, c_buffer_address(src) + src_off)
-    store_int(req, 16, src_len)
-    var args: Buffer = buffer_new(40)
-    store_int(args, 0, c_buffer_address(req))
-    store_int(args, 8, 24)
-    store_int(args, 16, c_buffer_address(out_buf))
-    store_int(args, 24, out_cap)
-    store_int(args, 32, c_buffer_address(out_stats32))
-    return c_call(fn_p, "qqqqqq", args)
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, hp)
+    store_int(args, 8, c_buffer_address(src) + src_off)
+    store_int(args, 16, src_len)
+    store_int(args, 24, c_buffer_address(out_buf))
+    store_int(args, 32, out_cap)
+    store_int(args, 40, c_buffer_address(out_stats32))
+    return c_call(fn_p, "qqqqqqq", args)
 end
 
 export func hz5_tokenize_and_disambig(hz: Buffer, src: Buffer, src_off: Int, src_len: Int, out_spans: Buffer, max_spans: Int) -> Int
