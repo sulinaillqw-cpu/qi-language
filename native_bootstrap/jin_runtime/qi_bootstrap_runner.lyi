@@ -192,7 +192,7 @@ func main() -> Int
             out_ln(entry_name)
             return 4
         end
-        var ws: Buffer = vm.vm_full_new_scaled(134217728, 192)
+        var ws: Buffer = vm.vm_full_new_scaled(268435456, 256)
         var t0: Int = monotonic_ns()
         var rc: Int = vm.lybc_exec_str_view(prog_qic, ws, fid, src_buf, 0, ns, 2000000000, 0, cbox)
         var dt_ms: Int = (monotonic_ns() - t0) / 1000000
@@ -203,8 +203,14 @@ func main() -> Int
             out_i(load_int(ws, 8))
             out_s(" lists=")
             out_i(load_int(ws, 128))
+            out_s(" chunks=")
+            out_i(load_int(ws, 144))
+            out_s(" dir=")
+            out_i(load_int(ws, 160))
             out_s(" strs=")
             out_i(load_int(ws, 64))
+            out_s(" dyn=")
+            out_i(load_int(ws, 80))
             out_s(" objs=")
             out_i(load_int(ws, 96))
             out_s(" elapsed_ms=")

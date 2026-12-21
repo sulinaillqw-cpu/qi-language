@@ -435,9 +435,16 @@ end
 
 export func cmd_explain(code: Bytes) -> Int
     if eq(code, "QI4801") or eq(code, "QI4802") then
-        out_ln("[QI4801/QI4802] Policy Table Exhaustiveness / Syntax / 策略表穷尽兜底分支语法错误")
-        out_ln("  Cause:  A `policy table` / `策略表` omitted its mandatory fallback arm or mistakenly used `else =>` / `否则 =>`.")
-        out_ln("  Fix:    Add `default => <expr>` (中文纯源码请写 `默认 => <表达式>`，不要写 `否则 =>`).")
+        out_ln("[QI4801/QI4802] Policy Table / Natural-Chinese DSL Diagnostic / 策略表或自然中文语法诊断")
+        out_ln("  QI4801: Policy table omitted `default =>`/`默认 =>`, or has an empty/contradictory arm condition.")
+        out_ln("  QI4802: Dead/shadowed policy arm, or natural-Chinese syntax/scope/type error (e.g. missing `结束`, unmatched `)`, unknown name, invalid `记录`/`引用`).")
+        out_ln("  Fix:    Run `qi-native check --json <file>` for exact `line` and actionable Chinese `fix_hint`.")
+        return 0
+    end
+    if eq(code, "QI4803") then
+        out_ln("[QI4803] Policy Table Static Invariant Violation / 策略表静态不变量违例")
+        out_ln("  Cause:  An arm violates `@invariant(output_range = lo..=hi)` or `@不变量(前四项和 = 100)`.")
+        out_ln("  Fix:    Adjust the arm return expression or run `qi-native policy-report <file> --json`.")
         return 0
     end
     if eq(code, "QI4102") or eq(code, "-900002") or eq(code, "VM_ERR_LAYOUT_MISMATCH") or eq(code, "2") then

@@ -549,8 +549,20 @@ fun kw_to_en(k: Int, s: String) -> String {
     if k == 71 { return "when" }
     if k == 72 { return "default" }
     if k == 74 { return "Map" }
+    if k == 31 { return "==" }
+    if k == 32 { return "!=" }
+    if k == 33 { return "<" }
+    if k == 34 { return "<=" }
+    if k == 35 { return ">" }
+    if k == 36 { return ">=" }
+    if k == 37 { return "+" }
+    if k == 38 { return "-" }
+    if k == 39 { return "*" }
+    if k == 40 { return "/" }
+    if k == 41 { return "%" }
     if k == 47 { return "&&" }
     if k == 48 { return "||" }
+    if k == 49 { return "!" }
     return s
 }
 
@@ -593,9 +605,10 @@ pub fun format_qi_entry(raw_src: String) -> String {
         }
         if tag == "zh" { mode = 1 }
         else if tag == "en" { mode = 2 }
+        else if tag == "qi" || tag == "export" { mode = 3 }
         if nl >= 0 { src = string_slice_chars(src, nl + 1, string_length(src)) }
     }
-    let lx = lex_source(src)
+    let lx = if mode == 3 { lex_entry(src) } else { lex_source(src) }
     if !lx.ok {
         return "ERR:fmt:" + lx.err
     }
@@ -605,9 +618,15 @@ pub fun format_qi_entry(raw_src: String) -> String {
     let indent = 0
     let prev_ln = -1
     let prev_k = 0
+    let need_nl = false
     let i = 0
     while i < n && toks[i].k != 99 {
         let t = toks[i]
+        if mode == 3 && t.k == 58 {
+            need_nl = true
+            i = i + 1
+            continue
+        }
         let txt = ""
         if t.k == 3 {
             txt = escape_qi_str(t.s)
@@ -622,9 +641,20 @@ pub fun format_qi_entry(raw_src: String) -> String {
         }
         if t.k == 23 {
             if indent > 0 { indent = indent - 1 }
+            if mode == 3 && prev_ln >= 0 { need_nl = true }
         }
-        if prev_ln >= 0 && t.ln != prev_ln {
+        if mode == 3 && t.k == 1 && (t.s == "when" || t.s == "default") && prev_ln >= 0 {
+            need_nl = true
+        }
+        if mode == 3 && t.k == 61 && prev_ln >= 0 {
+            need_nl = true
+        }
+        if mode == 3 && t.k == 14 && prev_ln >= 0 && indent == 0 {
+            need_nl = true
+        }
+        if (mode == 3 && need_nl && t.k != 26) || (prev_ln >= 0 && t.ln != prev_ln && !(mode == 3 && (prev_k == 61 || t.k == 26))) {
             chunks = list_append(chunks, "\n" + make_indent(indent) + txt)
+            need_nl = false
         } else if prev_ln < 0 {
             chunks = list_append(chunks, make_indent(indent) + txt)
         } else {
@@ -642,6 +672,10 @@ pub fun format_qi_entry(raw_src: String) -> String {
         }
         if t.k == 22 {
             indent = indent + 1
+            if mode == 3 { need_nl = true }
+        }
+        if mode == 3 && t.k == 23 {
+            need_nl = true
         }
         prev_ln = t.ln
         prev_k = t.k
@@ -1033,7 +1067,10 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
             if pmc > 5 { key_id = parts_m[5] }
         } else if hdr_l == "report-json" || hdr_l == "report-text" {
             let body_r = if nl >= 0 { string_slice_chars(src, nl + 1, string_length(src)) } else { "" }
-            let lx_r = lex_entry(body_r)
+            let m_tag = "//@@" + "MODULE:__entry__\n"
+            let m_pos = find_marker_at_bol(body_r, m_tag, 0)
+            let entry_r = if m_pos >= 0 { string_slice_chars(body_r, m_pos + string_length(m_tag), string_length(body_r)) } else { body_r }
+            let lx_r = lex_entry(entry_r)
             if !lx_r.ok { return "ERR:lex:" + lx_r.err }
             return analyze_policy_tables_report(lx_r.toks, hdr_l == "report-json")
         }
@@ -1472,6 +1509,19 @@ fun diag_native_hint(msg: String) -> String {
     let p9 = string_index_of(msg, "请检查", 0)
     if p9 >= 0 { return string_slice_chars(msg, p9, string_length(msg)) }
     if string_contains(msg, "缺少兜底分支") { return "在策略表末尾补上 `默认 => <返回值>`" }
+    if string_contains(msg, "多余的右括号") { return "删除多余的「)」，或补齐前面缺失的「(」" }
+    if string_contains(msg, "多余的「结束」") { return "删除多余的「结束」，确保每个语句块成对闭合" }
+    if string_contains(msg, "括号内不能为空") { return "在「()」内填入表达式或值" }
+    if string_contains(msg, "括号未闭合") { return "补齐缺失的「)」使括号成对闭合" }
+    if string_contains(msg, "没有成对闭合") { return "补齐缺失的「)」使括号成对闭合" }
+    if string_contains(msg, "缺少结束引号") { return "在文字末尾补上对应的结束引号" }
+    if string_contains(msg, "缺少「结束」") { return "在对应语句块末尾补上「结束」" }
+    if string_contains(msg, "无法识别「") { return "先用「名称为 值。」定义该名称，或给文本加上双引号" }
+    if string_contains(msg, "已经定义过") { return "改用「改为/增加/减少」修改已有变量，或换一个新名称" }
+    if string_contains(msg, "已声明") { return "改用「改为/增加/减少」修改已有变量，或换一个新名称" }
+    if string_contains(msg, "只能用在") { return "将该语句移动到对应的「定义」或循环块内部" }
+    if string_contains(msg, "表达式不完整") { return "检查运算符两侧是否都有值，且末尾没有悬空运算符" }
+    if string_contains(msg, "记录至少需要") { return "在记录内补上至少一个「字段名: 类型」" }
     return ""
 }
 

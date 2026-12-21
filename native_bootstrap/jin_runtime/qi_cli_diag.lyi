@@ -203,6 +203,39 @@ export func diag_extract_fix_hint(err_json: Bytes, msg: Bytes) -> Bytes
     if find_sub(msg, "缺少兜底分支") >= 0 then
         return "在策略表末尾补上 `默认 => <返回值>`"
     end
+    if find_sub(msg, "多余的右括号") >= 0 then
+        return "删除多余的「)」，或补齐前面缺失的「(」"
+    end
+    if find_sub(msg, "多余的「结束」") >= 0 then
+        return "删除多余的「结束」，确保每个语句块成对闭合"
+    end
+    if find_sub(msg, "括号内不能为空") >= 0 then
+        return "在「()」内填入表达式或值"
+    end
+    if find_sub(msg, "括号未闭合") >= 0 or find_sub(msg, "没有成对闭合") >= 0 then
+        return "补齐缺失的「)」使括号成对闭合"
+    end
+    if find_sub(msg, "缺少结束引号") >= 0 then
+        return "在文字末尾补上对应的结束引号"
+    end
+    if find_sub(msg, "缺少「结束」") >= 0 then
+        return "在对应语句块末尾补上「结束」"
+    end
+    if find_sub(msg, "无法识别「") >= 0 then
+        return "先用「名称为 值。」定义该名称，或给文本加上双引号"
+    end
+    if find_sub(msg, "已经定义过") >= 0 or find_sub(msg, "已声明") >= 0 then
+        return "改用「改为/增加/减少」修改已有变量，或换一个新名称"
+    end
+    if find_sub(msg, "只能用在") >= 0 then
+        return "将该语句移动到对应的「定义」或循环块内部"
+    end
+    if find_sub(msg, "表达式不完整") >= 0 then
+        return "检查运算符两侧是否都有值，且末尾没有悬空运算符"
+    end
+    if find_sub(msg, "记录至少需要") >= 0 then
+        return "在记录内补上至少一个「字段名: 类型」"
+    end
     return ""
 end
 

@@ -2580,7 +2580,7 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                 let body_e = find_marker_at_bol(raw_src, marker, body_s)
                 if body_e < 0 { body_e = slen }
                 let body_src = string_slice_chars(raw_src, body_s, body_e)
-                let lx_m = lex_source(body_src)
+                let lx_m = if mname == "__entry__" { lex_entry(body_src) } else { lex_source(body_src) }
                 if !lx_m.ok {
                     return LexOut(ok: false, err: "lex(" + mname + "): " + lx_m.err, toks: List<Tok>())
                 }
