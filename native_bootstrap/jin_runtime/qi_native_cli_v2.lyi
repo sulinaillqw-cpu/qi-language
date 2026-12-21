@@ -28,6 +28,8 @@ import jqc1 from "./qi_jqc1_codec.lyi"
 import qlib from "./qi_qlib_linker.lyi"
 import qmeta from "./qi_meta.lyi"
 import qdiag from "./qi_cli_diag.lyi"
+import qcb from "./qi_cli_crypto_bench.lyi"
+import qdlut from "./qi_cli_dlut.lyi"
 
 extern "C.borrow" func w32_create_thread(lib: Int, sa: CPtr, stack_sz: CInt64, start_fn: CPtr, param: CPtr, flags: CUInt32, tid_out: CMutPtr) -> CInt64 "CreateThread"
 extern "C.borrow" func w32_wait_single(lib: Int, h: CInt64, ms: CUInt32) -> CUInt32 "WaitForSingleObject"
@@ -6036,519 +6038,10 @@ func print_help() -> Unit
     out_ln("  qi-native sha256 <file>")
 end
 
-func cb_hv(ch: Int) -> Int
-    if ch >= 48 and ch <= 57 then
-        return ch - 48
-    end
-    if ch >= 97 and ch <= 102 then
-        return ch - 87
-    end
-    if ch >= 65 and ch <= 70 then
-        return ch - 55
-    end
-    return -1
-end
-
-func cb_h2b(h: Bytes) -> Buffer
-    var n: Int = byte_count(h) / 2
-    var b: Buffer = buffer_new(n + 1)
-    var i: Int = 0
-    while i < n do
-        buffer_set(b, i, to_byte(cb_hv(to_int(byte_at(h, i * 2))) * 16 + cb_hv(to_int(byte_at(h, i * 2 + 1)))))
-        i = i + 1
-    end
-    return b
-end
-
-func cb_cp(dst: Buffer, doff: Int, src: Buffer, soff: Int, n: Int) -> Unit
-    var i: Int = 0
-    while i < n do
-        buffer_set(dst, doff + i, buffer_get(src, soff + i))
-        i = i + 1
-    end
-end
-
 func cmd_crypto_bench() -> Int
-    var caps: Int = rt.cpu_caps()
-    var tier: Int = rt.ed25519_active_tier()
-    out_kv("CRYPTO_CAPS=", caps)
-    out_s(" FLAGS=[")
-    if bit_and(caps, rt.CAP_BMI1()) != 0 then
-        out_s("BMI1 ")
-    end
-    if bit_and(caps, rt.CAP_BMI2()) != 0 then
-        out_s("BMI2 ")
-    end
-    if bit_and(caps, rt.CAP_ADX()) != 0 then
-        out_s("ADX ")
-    end
-    if bit_and(caps, rt.CAP_AVX2()) != 0 then
-        out_s("AVX2 ")
-    end
-    if bit_and(caps, rt.CAP_AVX512F()) != 0 then
-        out_s("AVX512F ")
-    end
-    if bit_and(caps, rt.CAP_AVX512_IFMA_VL()) != 0 then
-        out_s("AVX512_IFMA_VL ")
-    end
-    if bit_and(caps, rt.CAP_SHA_NI()) != 0 then
-        out_s("SHA_NI ")
-    end
-    if bit_and(caps, rt.CAP_SSSE3_SSE41()) != 0 then
-        out_s("SSSE3_SSE41")
-    end
-    out_kvl("] ED25519_TIER=", tier)
-
-    # 1. NIST SHA-256 & SHA-512 bit-exact verification across all tiers
-    var big: Buffer = buffer_new(20480)
-    var i: Int = 0
-    while i < 20480 do
-        buffer_set(big, i, to_byte((i * 19 + 7) % 256))
-        i = i + 1
-    end
-    var r256: Buffer = buffer_new(32)
-    var t256_2: Buffer = buffer_new(32)
-    var t256_1: Buffer = buffer_new(32)
-    var _u0: Int = rt.sha256_tier_buf_into(0, big, 0, 20480, r256, 0)
-    var _u2: Int = rt.sha256_tier_buf_into(2, big, 0, 20480, t256_2, 0)
-    var _u1: Int = rt.sha256_tier_buf_into(1, big, 0, 20480, t256_1, 0)
-    i = 0
-    while i < 32 do
-        if to_int(buffer_get(r256, i)) != to_int(buffer_get(t256_2, i)) or to_int(buffer_get(r256, i)) != to_int(buffer_get(t256_1, i)) then
-            err_ln("CRYPTO_FAIL: SHA-256 tier mismatch")
-            return 1
-        end
-        i = i + 1
-    end
-    var r512: Buffer = buffer_new(64)
-    var t512_2: Buffer = buffer_new(64)
-    var t512_1: Buffer = buffer_new(64)
-    var _v0: Int = rt.sha512_tier_buf_into(0, big, 0, 256, r512, 0)
-    var _v2: Int = rt.sha512_tier_buf_into(2, big, 0, 256, t512_2, 0)
-    var _v1: Int = rt.sha512_tier_buf_into(1, big, 0, 256, t512_1, 0)
-    i = 0
-    while i < 64 do
-        if to_int(buffer_get(r512, i)) != to_int(buffer_get(t512_2, i)) or to_int(buffer_get(r512, i)) != to_int(buffer_get(t512_1, i)) then
-            err_ln("CRYPTO_FAIL: SHA-512 tier mismatch")
-            return 1
-        end
-        i = i + 1
-    end
-
-    # Benchmark 20KB SHA-256 & 256B SHA-512
-    var t0: Int = monotonic_ns()
-    i = 0
-    while i < 2000 do
-        var _x: Int = rt.sha256_tier_buf_into(2, big, 0, 20480, t256_2, 0)
-        i = i + 1
-    end
-    var ns_s256_hw: Int = (monotonic_ns() - t0) / 2000
-    t0 = monotonic_ns()
-    i = 0
-    while i < 2000 do
-        var _x1: Int = rt.sha256_tier_buf_into(1, big, 0, 20480, t256_1, 0)
-        i = i + 1
-    end
-    var ns_s256_sc: Int = (monotonic_ns() - t0) / 2000
-    t0 = monotonic_ns()
-    i = 0
-    while i < 20000 do
-        var _y2: Int = rt.sha512_tier_buf_into(2, big, 0, 256, t512_2, 0)
-        i = i + 1
-    end
-    var ns_s512_bmi: Int = (monotonic_ns() - t0) / 20000
-    out_kv("SHA256_20KB_NS shani=", ns_s256_hw)
-    out_kv(" wx_scalar=", ns_s256_sc)
-    out_kvl(" | SHA512_256B_NS jit_bmi2=", ns_s512_bmi)
-
-    # 2. RFC 8032 + Adversarial Ed25519 across ALL 3 tiers + Randomized Batch (16/32/64)
-    var p1: Buffer = cb_h2b("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-    var m1: Buffer = cb_h2b("")
-    var s1: Buffer = cb_h2b("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
-    var p2: Buffer = cb_h2b("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
-    var m2: Buffer = cb_h2b("72")
-    var s2: Buffer = cb_h2b("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
-    var p3: Buffer = cb_h2b("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
-    var m3: Buffer = cb_h2b("af82")
-    var s3: Buffer = cb_h2b("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
-    var s1_bad: Buffer = cb_h2b("e4564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
-    var s1_nc: Buffer = cb_h2b("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
-    var p_inv: Buffer = cb_h2b("0200000000000000000000000000000000000000000000000000000000000000")
-
-    var tr: Int = 0
-    while tr <= tier do
-        if not rt.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1, 0) or not rt.ed25519_verify_buf_tier(tr, p2, 0, m2, 0, 1, s2, 0) or not rt.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0) then
-            err_ln(concat2("CRYPTO_FAIL: RFC8032 valid failed on tier ", int_bytes(tr)))
-            return 1
-        end
-        if rt.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1_bad, 0) or rt.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1_nc, 0) or rt.ed25519_verify_buf_tier(tr, p_inv, 0, m1, 0, 0, s1, 0) then
-            err_ln(concat2("CRYPTO_FAIL: adversarial accepted on tier ", int_bytes(tr)))
-            return 1
-        end
-        tr = tr + 1
-    end
-
-    out_s("ED25519_SINGLE_NS")
-    tr = 0
-    while tr <= tier do
-        var w: Int = 0
-        while w < 20 do
-            var _okw: Bool = rt.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0)
-            w = w + 1
-        end
-        t0 = monotonic_ns()
-        i = 0
-        while i < 2000 do
-            var _ok: Bool = rt.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0)
-            i = i + 1
-        end
-        var ns_t: Int = (monotonic_ns() - t0) / 2000
-        out_kv(" t", tr)
-        out_kv("=", ns_t)
-        tr = tr + 1
-    end
-    out_ln("")
-
-    # Build 64-signature batch for validity + tamper pinpoint + amortized speed
-    var pubs: Buffer = buffer_new(64 * 32)
-    var sigs: Buffer = buffer_new(64 * 64)
-    var msgs: Buffer = buffer_new(256)
-    var moffs: Buffer = buffer_new(64 * 8)
-    var mlens: Buffer = buffer_new(64 * 8)
-    var k: Int = 0
-    var mp: Int = 0
-    while k < 64 do
-        var rm: Int = k % 3
-        if rm == 0 then
-            cb_cp(pubs, k * 32, p1, 0, 32)
-            cb_cp(sigs, k * 64, s1, 0, 64)
-            si(moffs, k, mp)
-            si(mlens, k, 0)
-        else
-            if rm == 1 then
-                cb_cp(pubs, k * 32, p2, 0, 32)
-                cb_cp(sigs, k * 64, s2, 0, 64)
-                si(moffs, k, mp)
-                si(mlens, k, 1)
-                cb_cp(msgs, mp, m2, 0, 1)
-                mp = mp + 1
-            else
-                cb_cp(pubs, k * 32, p3, 0, 32)
-                cb_cp(sigs, k * 64, s3, 0, 64)
-                si(moffs, k, mp)
-                si(mlens, k, 2)
-                cb_cp(msgs, mp, m3, 0, 2)
-                mp = mp + 2
-            end
-        end
-        k = k + 1
-    end
-    if not rt.ed25519_verify_batch_fast(64, pubs, 0, msgs, moffs, mlens, sigs, 0) then
-        err_ln("CRYPTO_FAIL: valid batch 64 rejected")
-        return 1
-    end
-    # Flip 1 bit in item 19 of 32 -> MUST reject & pinpoint!
-    var ob: Int = to_int(buffer_get(sigs, 19 * 64 + 7))
-    buffer_set(sigs, 19 * 64 + 7, to_byte(bit_xor(ob, 1)))
-    if rt.ed25519_verify_batch_fast(32, pubs, 0, msgs, moffs, mlens, sigs, 0) then
-        err_ln("CRYPTO_FAIL: tampered batch 32 accepted")
-        return 1
-    end
-    var fl: Buffer = buffer_new(32)
-    var vc: Int = rt.ed25519_verify_batch_each(32, pubs, 0, msgs, moffs, mlens, sigs, 0, fl, 0)
-    buffer_set(sigs, 19 * 64 + 7, to_byte(ob))
-    if vc != 31 or to_int(buffer_get(fl, 19)) != 0 then
-        err_ln("CRYPTO_FAIL: tampered batch pinpoint mismatch")
-        return 1
-    end
-
-    out_s("ED25519_BATCH_AMORTIZED_NS")
-    var bn: Int = 16
-    while bn <= 64 do
-        var _wb: Bool = rt.ed25519_verify_batch_fast(bn, pubs, 0, msgs, moffs, mlens, sigs, 0)
-        t0 = monotonic_ns()
-        var r: Int = 0
-        while r < 100 do
-            var _okb: Bool = rt.ed25519_verify_batch_fast(bn, pubs, 0, msgs, moffs, mlens, sigs, 0)
-            r = r + 1
-        end
-        var ns_ps: Int = ((monotonic_ns() - t0) / 100) / bn
-        out_kv(" n", bn)
-        out_kv("=", ns_ps)
-        bn = bn * 2
-    end
-    out_ln("")
-    out_ln("CRYPTO_BENCH_OK")
-    return 0
+    return qcb.cmd_crypto_bench()
 end
 
-func dlut_pred_ok(d: Buffer, po: Int, row: Buffer) -> Bool
-    var col: Int = to_int(buffer_get(d, po))
-    var op: Int = to_int(buffer_get(d, po + 1))
-    var rhs: Int = load_int(d, po + 8)
-    if op >= 8 then
-        rhs = gi(row, rhs)
-        op = op - 8
-    end
-    var lhs: Int = gi(row, col)
-    if op == 0 then return lhs == rhs end
-    if op == 1 then return lhs != rhs end
-    if op == 2 then return lhs < rhs end
-    if op == 3 then return lhs <= rhs end
-    if op == 4 then return lhs > rhs end
-    if op == 5 then return lhs >= rhs end
-    if op == 6 then return bit_and(lhs, rhs) != 0 end
-    return op == 7 and bit_and(lhs, rhs) == 0
-end
-
-func dlut_rule_ok(d: Buffer, r: Int, row: Buffer) -> Bool
-    var ro: Int = load_int(d, 80) + r * 32
-    var ps: Int = gi(d, ro / 8)
-    var pc: Int = gi(d, ro / 8 + 1)
-    var base: Int = load_int(d, 88)
-    var i: Int = 0
-    while i < pc do
-        if not dlut_pred_ok(d, base + (ps + i) * 16, row) then return false end
-        i = i + 1
-    end
-    return true
-end
-
-func dlut_eval_rid(d: Buffer, row: Buffer) -> Int
-    var nr: Int = rt.dlut_n_rules(d)
-    var r: Int = 0
-    while r < nr do
-        if dlut_rule_ok(d, r, row) then return r end
-        r = r + 1
-    end
-    return nr
-end
-
-func dlut_dodge_pred(d: Buffer, po: Int, row: Buffer) -> Bool
-    var col: Int = to_int(buffer_get(d, po))
-    var op: Int = to_int(buffer_get(d, po + 1))
-    var imm: Int = load_int(d, po + 8)
-    var v: Int = gi(row, col)
-    if op == 0 or op == 3 then
-        v = imm + 1
-    else
-        if op == 1 or op == 2 or op == 4 then
-            v = imm
-        else
-            if op == 5 then
-                v = imm - 1
-            else
-                if op == 6 then
-                    v = bit_and(v, bit_xor(imm, -1))
-                else
-                    if op == 7 and imm != 0 then
-                        v = bit_or(v, bit_and(imm, 0 - imm))
-                    else
-                        return false
-                    end
-                end
-            end
-        end
-    end
-    si(row, col, v)
-    return true
-end
-
-func dlut_col_score(d: Buffer, col: Int, val: Int) -> Int
-    var nr: Int = rt.dlut_n_rules(d)
-    var ro_b: Int = load_int(d, 80) / 8
-    var po_b: Int = load_int(d, 88)
-    var row: Buffer = buffer_new(128)
-    si(row, col, val)
-    var s: Int = 0
-    var r: Int = 0
-    while r < nr do
-        var ps: Int = gi(d, ro_b + r * 4)
-        var pc: Int = gi(d, ro_b + r * 4 + 1)
-        var i: Int = 0
-        while i < pc do
-            var po: Int = po_b + (ps + i) * 16
-            if to_int(buffer_get(d, po)) == col and to_int(buffer_get(d, po + 1)) < 8 and dlut_pred_ok(d, po, row) then s = s + 1 end
-            i = i + 1
-        end
-        r = r + 1
-    end
-    return s
-end
-
-func dlut_build_witness_rows(d: Buffer, n_in: Int, out_soa: Buffer, max_w: Int, hit_box: Buffer) -> Int
-    var nr: Int = rt.dlut_n_rules(d)
-    var ro_w: Int = load_int(d, 80) / 8
-    var po_b: Int = load_int(d, 88)
-    var base: Buffer = buffer_new(128)
-    var row: Buffer = buffer_new(128)
-    var c: Int = 0
-    while c < n_in do
-        var bv: Int = 0
-        var bs: Int = dlut_col_score(d, c, 0)
-        if dlut_col_score(d, c, 1) < bs then
-            bs = dlut_col_score(d, c, 1)
-            bv = 1
-        end
-        if dlut_col_score(d, c, 500) < bs then bv = 500 end
-        si(base, c, bv)
-        c = c + 1
-    end
-    var lo_b: Buffer = buffer_new(128)
-    var hi_b: Buffer = buffer_new(128)
-    var rs_b: Buffer = buffer_new(128)
-    var rc_b: Buffer = buffer_new(128)
-    var wc: Int = 0
-    var hits: Int = 0
-    var r: Int = 0
-    while r <= nr and wc < max_w do
-        c = 0
-        while c < n_in do
-            si(row, c, gi(base, c))
-            si(lo_b, c, -1000000000000)
-            si(hi_b, c, 1000000000000)
-            si(rs_b, c, 0)
-            si(rc_b, c, 0)
-            c = c + 1
-        end
-        var ok: Bool = true
-        if r < nr then
-            var ps: Int = gi(d, ro_w + r * 4)
-            var pc: Int = gi(d, ro_w + r * 4 + 1)
-            var i: Int = 0
-            while i < pc do
-                var po: Int = po_b + (ps + i) * 16
-                var col: Int = to_int(buffer_get(d, po))
-                var op: Int = to_int(buffer_get(d, po + 1))
-                var imm: Int = load_int(d, po + 8)
-                if op < 8 then
-                    if op == 0 then
-                        si(lo_b, col, imm)
-                        si(hi_b, col, imm)
-                    end
-                    if op == 2 and imm - 1 < gi(hi_b, col) then si(hi_b, col, imm - 1) end
-                    if op == 3 and imm < gi(hi_b, col) then si(hi_b, col, imm) end
-                    if op == 4 and imm + 1 > gi(lo_b, col) then si(lo_b, col, imm + 1) end
-                    if op == 5 and imm > gi(lo_b, col) then si(lo_b, col, imm) end
-                    if op == 6 and imm != 0 then si(rs_b, col, bit_or(gi(rs_b, col), bit_and(imm, 0 - imm))) end
-                    if op == 7 then si(rc_b, col, bit_or(gi(rc_b, col), imm)) end
-                end
-                i = i + 1
-            end
-            c = 0
-            while c < n_in do
-                var lo2: Int = gi(lo_b, c)
-                var hi2: Int = gi(hi_b, c)
-                var rs: Int = gi(rs_b, c)
-                var rc: Int = gi(rc_b, c)
-                if lo2 > hi2 or bit_and(rs, rc) != 0 then
-                    ok = false
-                    break
-                end
-                var p: Int = gi(row, c)
-                if p < lo2 or p > hi2 or bit_and(p, rs) != rs or bit_and(p, rc) != 0 then
-                    p = 0
-                    if lo2 > -1000000000000 then p = lo2 end
-                    if lo2 > -1000000000000 and hi2 < 1000000000000 then p = lo2 + ((hi2 - lo2) / 2) end
-                    if rs != 0 then p = rs end
-                    p = bit_and(bit_or(p, rs), bit_xor(rc, -1))
-                    if p < lo2 then p = lo2 end
-                    if p > hi2 then p = hi2 end
-                    si(row, c, p)
-                end
-                c = c + 1
-            end
-            i = 0
-            while ok and i < pc do
-                var po2: Int = po_b + (ps + i) * 16
-                var col2: Int = to_int(buffer_get(d, po2))
-                var op2: Int = to_int(buffer_get(d, po2 + 1))
-                var imm2: Int = load_int(d, po2 + 8)
-                var lv: Int = gi(row, col2)
-                if op2 == 1 and lv == imm2 then
-                    if imm2 + 1 <= gi(hi_b, col2) then lv = imm2 + 1 else lv = imm2 - 1 end
-                    si(row, col2, lv)
-                end
-                if op2 >= 8 then
-                    var rv: Int = gi(row, imm2)
-                    var eo: Int = op2 - 8
-                    if eo == 0 then lv = rv end
-                    if eo == 1 and lv == rv then lv = rv + 1 end
-                    if eo == 2 and lv >= rv then lv = rv - 1 end
-                    if eo == 3 and lv > rv then lv = rv end
-                    if eo == 4 and lv <= rv then lv = rv + 1 end
-                    if eo == 5 and lv < rv then lv = rv end
-                    si(row, col2, lv)
-                end
-                i = i + 1
-            end
-        end
-        if ok then
-            var it: Int = 0
-            while it < 16 do
-                var got: Int = dlut_eval_rid(d, row)
-                if got >= r then break end
-                var bps: Int = gi(d, ro_w + got * 4)
-                var bpc: Int = gi(d, ro_w + got * 4 + 1)
-                var bi: Int = 0
-                var mv: Bool = false
-                while bi < bpc and not mv do
-                    var bpo: Int = po_b + (bps + bi) * 16
-                    var bc: Int = to_int(buffer_get(d, bpo))
-                    var old_v: Int = gi(row, bc)
-                    if dlut_dodge_pred(d, bpo, row) then
-                        if r == nr or dlut_rule_ok(d, r, row) then mv = true else si(row, bc, old_v) end
-                    end
-                    bi = bi + 1
-                end
-                if not mv then break end
-                it = it + 1
-            end
-            if dlut_eval_rid(d, row) == r then hits = hits + 1 end
-            c = 0
-            while c < n_in do
-                si(out_soa, c * max_w + wc, gi(row, c))
-                c = c + 1
-            end
-            wc = wc + 1
-        end
-        r = r + 1
-    end
-    si(hit_box, 0, hits)
-    return wc
-end
-
-func pcc_err_mismatch(tag: Bytes, row_i: Int, col_i: Int, v_a: Int, v_b: Int, in_aos: Buffer, n_in: Int) -> Unit
-    var m: Bytes = concat3(tag, " row=", concat3(int_bytes(row_i), " col=", int_bytes(col_i)))
-    m = concat3(m, " a=", concat3(int_bytes(v_a), " b=", int_bytes(v_b)))
-    m = concat2(m, " inputs=[")
-    var i: Int = 0
-    while i < n_in do
-        if i > 0 then m = concat2(m, ",") end
-        m = concat2(m, int_bytes(gi(in_aos, i)))
-        i = i + 1
-    end
-    err_ln(concat2(m, "]"))
-end
-
-func pcc_tsv_append_row(buf: Buffer, pos_in: Int, in_aos: Buffer, n_in: Int, out_vm: Buffer, n_out: Int) -> Int
-    var p: Int = pos_in
-    var i: Int = 0
-    while i < n_in do
-        if i > 0 then p = buf_append_bytes(buf, p, "\t") end
-        p = buf_append_bytes(buf, p, int_bytes(gi(in_aos, i)))
-        i = i + 1
-    end
-    var o: Int = 0
-    while o < n_out do
-        p = buf_append_bytes(buf, p, "\t")
-        p = buf_append_bytes(buf, p, int_bytes(gi(out_vm, o)))
-        o = o + 1
-    end
-    return buf_append_bytes(buf, p, "\t1\t1\n")
-end
-
-# ---- QI V2.6.0 NATIVE: Universal DLUT1 AVX-512F SIMD JIT + Live .jinpcc Proof Benchmark ----
 func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, export_tbl: Bytes, simd_iters: Int, scalar_iters: Int) -> Int
     var prog: Buffer = buffer_new(16)
     if ends_with(path, ".lybc") then
@@ -6562,316 +6055,8 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
         err_ln(concat2("ERR: failed to compile/load policy: ", path))
         return 2
     end
-
-    var fid: Int = -1
-    if byte_count(fn_opt) > 0 then
-        fid = rt.lybc_find_function(prog, fn_opt)
-    else
-        fid = rt.lybc_find_function(prog, "裁决上下文意图128")
-        if fid < 0 then
-            fid = rt.lybc_find_function(prog, "裁决中文意图")
-        end
-        if fid < 0 then
-            fid = 0
-        end
-    end
-    if fid < 0 then
-        err_ln("ERR: policy function not found")
-        return 2
-    end
-
-    # 1. Lift ANY compiled Qi policy `.lybc` -> Universal Branchless `DLUT1`
-    var t_lift0: Int = monotonic_ns()
-    var d: Buffer = rt.dlut_extract_from_lybc(prog, fid)
-    var lift_us: Int = (monotonic_ns() - t_lift0) / 1000
-    if not rt.dlut_ok(d) then
-        err_ln("ERR: function could not be lifted to branchless DLUT1 (contains loops or unsupported ops)")
-        return 3
-    end
-
-    # 2. JIT-compile `DLUT1` -> Universal W^X AVX-512F 8-wide i64 SIMD native machine code!
-    var t_jit0: Int = monotonic_ns()
-    var djh: Buffer = rt.dlut_jit_compile(d)
-    var djit_us: Int = (monotonic_ns() - t_jit0) / 1000
-    if not rt.dlut_jit_ok(djh) then
-        err_ln("ERR: DLUT1 SIMD JIT compilation failed")
-        return 3
-    end
-
-    # 3. Generate live RFC 8032 Ed25519-signed `.jinpcc` certificate & run 3-class adversarial tamper gate
-    #    (only emitted for AVX-512F machine-code handles `jh[0]==1`; portable scalar fallback skips cert).
-    var is_avx512_d: Bool = rt.dlut_jit_is_avx512(djh)
-    var pcc_len: Int = 0
-    var pcc_gen_us: Int = 0
-    var pcc_ver_us: Int = 0
-    if is_avx512_d then
-        var seed32: Buffer = buffer_new(32)
-        var si: Int = 0
-        while si < 32 do
-            buffer_set(seed32, si, to_byte((si * 37 + 19) % 256))
-            si = si + 1
-        end
-        var pcc_pkt: Buffer = buffer_new(32768)
-        var pcc_pub: Buffer = buffer_new(32)
-        var t_pcc0: Int = monotonic_ns()
-        pcc_len = rt.dlut_pcc_generate(djh, seed32, pcc_pkt, pcc_pub)
-        pcc_gen_us = (monotonic_ns() - t_pcc0) / 1000
-        if pcc_len <= 0 then
-            rt.dlut_jit_free(djh)
-            err_ln(concat2("ERR: .jinpcc generation failed rc=", int_bytes(pcc_len)))
-            return 4
-        end
-        var t_pv0: Int = monotonic_ns()
-        var pv_rc: Int = rt.dlut_pcc_verify(pcc_pkt, pcc_len, pcc_pub)
-        pcc_ver_us = (monotonic_ns() - t_pv0) / 1000
-        if pv_rc != 0 then
-            rt.dlut_jit_free(djh)
-            err_ln(concat2("ERR: .jinpcc verification failed rc=", int_bytes(pv_rc)))
-            return 4
-        end
-        var adv_rc: Int = rt.dlut_pcc_adversarial_test(djh, seed32)
-        if adv_rc <= 0 then
-            rt.dlut_jit_free(djh)
-            err_ln(concat2("ERR: .jinpcc adversarial tamper gate failed rc=", int_bytes(adv_rc)))
-            return 4
-        end
-        if byte_count(out_pcc) > 0 then
-            var _wp: Int = fm.write_file_overwrite(out_pcc, buffer_bytes(pcc_pkt, 0, pcc_len))
-        end
-    else
-        if byte_count(out_pcc) > 0 then
-            rt.dlut_jit_free(djh)
-            err_ln("ERR: --out-pcc requires AVX-512F machine-code backend (portable scalar fallback active)")
-            return 4
-        end
-    end
-
-    # 4. 3-Way Bit-Exact Oracle Parity: Pure-VM == Scalar W^X JIT == Universal AVX-512F SIMD DLUT1!
-    var n_in: Int = rt.dlut_n_inputs(d)
-    var n_out: Int = rt.dlut_n_outputs(d)
-    var n_test: Int = 73
-    var max_wit: Int = rt.dlut_n_rules(d) + 1
-    var wit_soa_t: Buffer = buffer_new(n_in * max_wit * 8 + 64)
-    var wit_hit_box: Buffer = buffer_new(8)
-    var n_wit: Int = dlut_build_witness_rows(d, n_in, wit_soa_t, max_wit, wit_hit_box)
-    var wit_hits: Int = load_int(wit_hit_box, 0)
-    var n_all: Int = n_test + n_wit
-    var in_soa_t: Buffer = buffer_new(n_in * n_all * 8 + 64)
-    var out_soa_t: Buffer = buffer_new(n_out * n_all * 8 + 64)
-    var in_aos_t: Buffer = buffer_new(n_in * 8 + 16)
-    var out_vm_t: Buffer = buffer_new(n_out * 8 + 16)
-    var out_jit_t: Buffer = buffer_new(n_out * 8 + 16)
-    var s_jh: Buffer = rt.jit_compile_lybc_fn(prog, fid)
-    var vm_ws: Buffer = rt.vm_ws_new()
-    var wb_t: Buffer = buffer_new(8)
-    var cb_t: Buffer = buffer_new(8)
-    buffer_set(cb_t, 0, to_byte(0))
-
-    var lcg: Int = 123456789
-    var r_t: Int = 0
-    while r_t < n_test do
-        var c_t: Int = 0
-        while c_t < n_in do
-            lcg = bit_and(lcg * 1103515245 + 12345, 2147483647)
-            var v_gen: Int = lcg % 12
-            if c_t == 3 then v_gen = (lcg % 11) * 1000 end
-            if c_t == 7 then v_gen = (lcg % 5) * 5000 end
-            if c_t == 14 then v_gen = lcg % 2 end
-            if c_t == 15 then v_gen = (lcg % 6) * 400 end
-            if n_in == 2 then v_gen = lcg % 1000 end
-            store_int(in_soa_t, c_t * n_all * 8 + r_t * 8, v_gen)
-            c_t = c_t + 1
-        end
-        r_t = r_t + 1
-    end
-    var wc_p: Int = 0
-    while wc_p < n_in do
-        var wr_p: Int = 0
-        while wr_p < n_wit do
-            store_int(in_soa_t, wc_p * n_all * 8 + (n_test + wr_p) * 8, load_int(wit_soa_t, wc_p * max_wit * 8 + wr_p * 8))
-            wr_p = wr_p + 1
-        end
-        wc_p = wc_p + 1
-    end
-    var p_in_ws: Buffer = buffer_new(16 * 8)
-    var p_out_ws: Buffer = buffer_new(8 * 8)
-    var a_ws: Buffer = buffer_new(32)
-    var _ex_t: Int = rt.dlut_jit_exec_soa(djh, d, in_soa_t, out_soa_t, n_all, p_in_ws, p_out_ws, a_ws)
-
-    var want_tsv: Bool = byte_count(export_tbl) > 0
-    var tsv_buf: Buffer = buffer_new(16)
-    var tsv_pos: Int = 0
-    if want_tsv then
-        tsv_buf = buffer_new((n_in + n_out + 4) * 32 * (n_all + 2) + 1024)
-        var hi: Int = 0
-        while hi < n_in do
-            if hi > 0 then tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t") end
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, concat2("in", int_bytes(hi)))
-            hi = hi + 1
-        end
-        var ho: Int = 0
-        while ho < n_out do
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, concat2("\tvm", int_bytes(ho)))
-            ho = ho + 1
-        end
-        tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\tjit_eq\tsimd_eq\n")
-    end
-
-    var has_sj: Bool = rt.jit_ok(s_jh)
-    var parity_ok: Int = 0
-    var wit_ok: Int = 0
-    r_t = 0
-    while r_t < n_all do
-        var c_t2: Int = 0
-        while c_t2 < n_in do
-            si(in_aos_t, c_t2, load_int(in_soa_t, c_t2 * n_all * 8 + r_t * 8))
-            c_t2 = c_t2 + 1
-        end
-        if rt.lybc_exec_pod(prog, vm_ws, fid, in_aos_t, 0, n_in * 8, out_vm_t, 0, n_out * 8, wb_t, 100000, 0, cb_t) != 0 then
-            rt.dlut_jit_free(djh)
-            err_ln("ERR: VM parity exec failed")
-            return 5
-        end
-        if has_sj and rt.jit_exec_pod_batch(s_jh, 1, in_aos_t, n_in * 8, out_jit_t, n_out * 8, 100000, 0) != 0 then
-            rt.dlut_jit_free(djh)
-            err_ln("ERR: scalar JIT parity exec failed")
-            return 5
-        end
-        var o_t: Int = 0
-        while o_t < n_out do
-            var v_vm: Int = gi(out_vm_t, o_t)
-            var v_simd: Int = load_int(out_soa_t, o_t * n_all * 8 + r_t * 8)
-            if v_vm != v_simd then
-                pcc_err_mismatch("ERR: PARITY MISMATCH (VM vs SIMD)", r_t, o_t, v_vm, v_simd, in_aos_t, n_in)
-                rt.dlut_jit_free(djh)
-                return 5
-            end
-            if has_sj and gi(out_jit_t, o_t) != v_simd then
-                pcc_err_mismatch("ERR: PARITY MISMATCH (JIT vs SIMD)", r_t, o_t, gi(out_jit_t, o_t), v_simd, in_aos_t, n_in)
-                rt.dlut_jit_free(djh)
-                return 5
-            end
-            o_t = o_t + 1
-        end
-        if want_tsv then
-            tsv_pos = pcc_tsv_append_row(tsv_buf, tsv_pos, in_aos_t, n_in, out_vm_t, n_out)
-        end
-        if r_t < n_test then parity_ok = parity_ok + 1 else wit_ok = wit_ok + 1 end
-        r_t = r_t + 1
-    end
-    if want_tsv then
-        if fm.write_file_overwrite(export_tbl, buffer_bytes(tsv_buf, 0, tsv_pos)) != 0 then
-            rt.dlut_jit_free(djh)
-            err_ln(concat2("ERR: failed to write export table: ", export_tbl))
-            return 6
-        end
-    end
-
-    # 5. Head-to-Head Throughput Benchmark: Universal AVX-512F SIMD DLUT1 vs Scalar W^X JIT!
-    var bn: Int = n_items
-    if bn < 1024 then
-        bn = 8192
-    end
-    var in_soa_b: Buffer = columns.aligned(n_in * bn * 8 + 64)
-    var out_soa_b: Buffer = columns.aligned(n_out * bn * 8 + 64)
-    var in_aos_b: Buffer = buffer_new(n_in * bn * 8 + 64)
-    var out_aos_b: Buffer = buffer_new(n_out * bn * 8 + 64)
-    var bi: Int = 0
-    while bi < bn do
-        var sr: Int = bi % n_test
-        var bc: Int = 0
-        while bc < n_in do
-            var vv: Int = load_int(in_soa_t, bc * n_all * 8 + sr * 8)
-            store_int(in_soa_b, bc * bn * 8 + bi * 8, vv)
-            store_int(in_aos_b, bi * n_in * 8 + bc * 8, vv)
-            bc = bc + 1
-        end
-        bi = bi + 1
-    end
-
-    var rounds_simd: Int = simd_iters
-    var _w_s: Int = rt.dlut_jit_exec_soa(djh, d, in_soa_b, out_soa_b, bn, p_in_ws, p_out_ws, a_ws)
-    var ts0: Int = monotonic_ns()
-    var rs: Int = 0
-    while rs < rounds_simd do
-        var _e_s: Int = rt.dlut_jit_exec_soa(djh, d, in_soa_b, out_soa_b, bn, p_in_ws, p_out_ws, a_ws)
-        if _e_s != 0 then
-            err_ln("ERR: SIMD batch failed")
-            return 5
-        end
-        rs = rs + 1
-    end
-    var dt_simd_ns: Int = monotonic_ns() - ts0
-    var tot_simd: Int = rounds_simd * bn
-    var simd_ps: Int = (dt_simd_ns * 1000) / tot_simd
-    var simd_mrps: Int = (tot_simd * 1000) / dt_simd_ns
-
-    var sj_ps: Int = 0
-    var sj_mrps: Int = 0
-    if rt.jit_ok(s_jh) then
-        var rounds_sj: Int = scalar_iters
-        var _w_j: Int = rt.jit_exec_pod_batch(s_jh, bn, in_aos_b, bn * n_in * 8, out_aos_b, bn * n_out * 8, 100000000, 0)
-        var tj0: Int = monotonic_ns()
-        var rj: Int = 0
-        while rj < rounds_sj do
-            var _e_j: Int = rt.jit_exec_pod_batch(s_jh, bn, in_aos_b, bn * n_in * 8, out_aos_b, bn * n_out * 8, 100000000, 0)
-            if _e_j != 0 then
-                err_ln("ERR: scalar batch failed")
-                return 5
-            end
-            rj = rj + 1
-        end
-        var dt_sj_ns: Int = monotonic_ns() - tj0
-        var tot_sj: Int = rounds_sj * bn
-        sj_ps = (dt_sj_ns * 1000) / tot_sj
-        sj_mrps = (tot_sj * 1000) / dt_sj_ns
-    end
-
-    out_kv("DLUT1_PCC_OK items=", bn)
-    out_kv(" simd_rounds=", simd_iters)
-    out_kv(" scalar_rounds=", scalar_iters)
-    out_kv(" inputs=", n_in)
-    out_kv(" outputs=", n_out)
-    out_kv(" rules=", rt.dlut_n_rules(d))
-    out_kv(" preds=", rt.dlut_n_preds(d))
-    out_kv(" out0_bounds=[", rt.dlut_min_out0(d))
-    out_kv("..", rt.dlut_max_out0(d))
-    if rt.dlut_jit_is_avx512(djh) then out_s("] avx512=1") else out_s("] avx512=0") end
-    out_kv(" code_bytes=", rt.dlut_jit_code_len(djh))
-    out_kv(" lift_us=", lift_us)
-    out_kv(" jit_us=", djit_us)
-    if is_avx512_d then
-        out_kv("\n  PCC_CERT bytes=", pcc_len)
-        out_kv(" sign_us=", pcc_gen_us)
-        out_kv(" verify_us=", pcc_ver_us)
-        out_kv(" tamper_3of3=PASS parity_3way=", parity_ok)
-    else
-        out_kv("\n  PCC_CERT skipped=portable_fallback parity_3way=", parity_ok)
-    end
-    out_kv("/", n_test)
-    out_kv(" witness_arms=", wit_hits)
-    out_kv("/", max_wit)
-    out_kv(" witness_parity=", wit_ok)
-    out_kv("/", n_wit)
-    out_kv("\n  SIMD_BATCH items_total=", tot_simd)
-    out_kv(" total_ns=", dt_simd_ns)
-    out_kv(" ns_per_batch=", dt_simd_ns / rounds_simd)
-    out_kv("\n  THROUGHPUT_1T avx512_simd=", simd_mrps)
-    out_kv("M_RPS (", simd_ps)
-    out_kv(" ps/op) vs scalar_wx_jit=", sj_mrps)
-    out_kv("M_RPS (", sj_ps)
-    out_s(" ps/op) speedup=")
-    if simd_ps > 0 and sj_ps > 0 then
-        out_i((sj_ps * 100) / simd_ps)
-        out_s("x/100")
-    else
-        out_s("N/A")
-    end
-    out_ln("")
-    rt.dlut_jit_free(djh)
-    return 0
+    return qdlut.run_pcc_bench(prog, fn_opt, n_items, out_pcc, export_tbl, simd_iters, scalar_iters)
 end
-
 # ---- QI V2.6.0 NATIVE: Code-as-Plan Signed Micro-Plan (`QPLN1`) Emitter ----
 func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
     var hz_buf: Buffer = rt.hz5_load_file(find_hanzi5_hz5_path())
@@ -7001,6 +6186,30 @@ func find_exe_sibling(name: Bytes) -> Bytes
     return p2
 end
 
+func extract_cfg_value(text: Bytes, key: Bytes) -> Bytes
+    var p: Int = qdiag.find_sub(text, key)
+    if p < 0 then
+        return ""
+    end
+    var n: Int = byte_count(text)
+    var i: Int = p + byte_count(key)
+    while i < n and (to_int(byte_at(text, i)) == 32 or to_int(byte_at(text, i)) == 9 or to_int(byte_at(text, i)) == 61 or to_int(byte_at(text, i)) == 58) do
+        i = i + 1
+    end
+    if i >= n or to_int(byte_at(text, i)) != 34 then
+        return ""
+    end
+    i = i + 1
+    var st: Int = i
+    while i < n and to_int(byte_at(text, i)) != 34 and to_int(byte_at(text, i)) != 10 and to_int(byte_at(text, i)) != 13 do
+        i = i + 1
+    end
+    if i <= st or i >= n or to_int(byte_at(text, i)) != 34 then
+        return ""
+    end
+    return slice_bytes(text, st, i)
+end
+
 func find_jin_dir() -> Bytes
     var cfg: Buffer = buffer_new(4096)
     var clen: Int = fs.fs_getenv("JIN_ROOT", cfg)
@@ -7011,23 +6220,33 @@ func find_jin_dir() -> Bytes
     var elen: Int = fs.fs_exe_path(eb)
     if elen > 0 then
         var edir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
-        var bundled_rel: Bytes = concat2(edir, "\\jin")
-        if fs.fs_exists(concat2(bundled_rel, "\\bin\\lyi.exe")) then
+        var bundled_rel: Bytes = concat2(edir, "/jin")
+        if fs.fs_exists(concat2(bundled_rel, "/bin/lyi.exe")) then
             return bundled_rel
         end
-        var bundled_up: Bytes = concat2(parent_dir(edir), "\\jin")
-        if fs.fs_exists(concat2(bundled_up, "\\bin\\lyi.exe")) then
+        var bundled_up: Bytes = concat2(parent_dir(edir), "/jin")
+        if fs.fs_exists(concat2(bundled_up, "/bin/lyi.exe")) then
             return bundled_up
         end
     end
     var root: Bytes = find_repo_root()
-    var local_tc: Bytes = concat2(root, "\\toolchain\\jin")
-    if fs.fs_exists(concat2(local_tc, "\\bin\\lyi.exe")) then
+    var local_tc: Bytes = concat2(root, "/toolchain/jin")
+    if fs.fs_exists(concat2(local_tc, "/bin/lyi.exe")) then
         return local_tc
     end
-    var sib: Bytes = concat2(parent_dir(root), "\\lianyi编程语言")
-    if fs.fs_exists(concat2(sib, "\\bin\\lyi.exe")) then
-        return sib
+    var toml_p: Bytes = concat2(root, "/qi.toml")
+    if fs.fs_exists(toml_p) then
+        var j_t: Bytes = extract_cfg_value(read_file_bytes(toml_p), "jin_root")
+        if byte_count(j_t) > 0 and fs.fs_exists(concat2(j_t, "/bin/lyi.exe")) then
+            return j_t
+        end
+    end
+    var lock_p: Bytes = concat2(root, "/native_bootstrap/toolchain.lock.json")
+    if fs.fs_exists(lock_p) then
+        var j_l: Bytes = extract_cfg_value(read_file_bytes(lock_p), "\"jin_root\"")
+        if byte_count(j_l) > 0 and fs.fs_exists(concat2(j_l, "/bin/lyi.exe")) then
+            return j_l
+        end
     end
     return ""
 end
@@ -7358,7 +6577,7 @@ func cmd_build_aot_target(lybc_path: Bytes, out_path: Bytes, target: Bytes, entr
     end
     var jdir: Bytes = find_jin_dir()
     if byte_count(jdir) == 0 then
-        err_ln("ERR: Jin compiler (lyi.exe) not found to link native exe/dll")
+        err_ln("ERR: Jin compiler (lyi.exe) not found; set JIN_ROOT, configure jin_root in qi.toml / toolchain.lock.json, or place Jin under toolchain/jin")
         return 4
     end
     if fs.fs_exists(out_path) then

@@ -1,0 +1,255 @@
+module qi_cli_crypto_bench version 1
+
+# =============================================================================
+# qi_cli_crypto_bench.lyi — Hardware crypto verification & A/B benchmark CLI
+# Extracted from `qi_native_cli_v2.lyi` (0 static `std/qi_*` imports).
+# =============================================================================
+
+import bu from "./qi_bytes_util.lyi"
+import rt from "./qi_rt_client.lyi"
+
+func cb_hv(ch: Int) -> Int
+    if ch >= 48 and ch <= 57 then
+        return ch - 48
+    end
+    if ch >= 97 and ch <= 102 then
+        return ch - 87
+    end
+    if ch >= 65 and ch <= 70 then
+        return ch - 55
+    end
+    return -1
+end
+
+func cb_h2b(h: Bytes) -> Buffer
+    var n: Int = byte_count(h) / 2
+    var b: Buffer = buffer_new(n + 1)
+    var i: Int = 0
+    while i < n do
+        buffer_set(b, i, to_byte(cb_hv(to_int(byte_at(h, i * 2))) * 16 + cb_hv(to_int(byte_at(h, i * 2 + 1)))))
+        i = i + 1
+    end
+    return b
+end
+
+func cb_cp(dst: Buffer, doff: Int, src: Buffer, soff: Int, n: Int) -> Unit
+    var i: Int = 0
+    while i < n do
+        buffer_set(dst, doff + i, buffer_get(src, soff + i))
+        i = i + 1
+    end
+end
+
+export func cmd_crypto_bench() -> Int
+    var caps: Int = rt.cpu_caps()
+    var tier: Int = rt.ed25519_active_tier()
+    bu.out_kv("CRYPTO_CAPS=", caps)
+    bu.out_s(" FLAGS=[")
+    if bit_and(caps, rt.CAP_BMI1()) != 0 then
+        bu.out_s("BMI1 ")
+    end
+    if bit_and(caps, rt.CAP_BMI2()) != 0 then
+        bu.out_s("BMI2 ")
+    end
+    if bit_and(caps, rt.CAP_ADX()) != 0 then
+        bu.out_s("ADX ")
+    end
+    if bit_and(caps, rt.CAP_AVX2()) != 0 then
+        bu.out_s("AVX2 ")
+    end
+    if bit_and(caps, rt.CAP_AVX512F()) != 0 then
+        bu.out_s("AVX512F ")
+    end
+    if bit_and(caps, rt.CAP_AVX512_IFMA_VL()) != 0 then
+        bu.out_s("AVX512_IFMA_VL ")
+    end
+    if bit_and(caps, rt.CAP_SHA_NI()) != 0 then
+        bu.out_s("SHA_NI ")
+    end
+    if bit_and(caps, rt.CAP_SSSE3_SSE41()) != 0 then
+        bu.out_s("SSSE3_SSE41")
+    end
+    bu.out_kvl("] ED25519_TIER=", tier)
+
+    # 1. NIST SHA-256 & SHA-512 bit-exact verification across all tiers
+    var big: Buffer = buffer_new(20480)
+    var i: Int = 0
+    while i < 20480 do
+        buffer_set(big, i, to_byte((i * 19 + 7) % 256))
+        i = i + 1
+    end
+    var r256: Buffer = buffer_new(32)
+    var t256_2: Buffer = buffer_new(32)
+    var t256_1: Buffer = buffer_new(32)
+    var _u0: Int = rt.sha256_tier_buf_into(0, big, 0, 20480, r256, 0)
+    var _u2: Int = rt.sha256_tier_buf_into(2, big, 0, 20480, t256_2, 0)
+    var _u1: Int = rt.sha256_tier_buf_into(1, big, 0, 20480, t256_1, 0)
+    i = 0
+    while i < 32 do
+        if to_int(buffer_get(r256, i)) != to_int(buffer_get(t256_2, i)) or to_int(buffer_get(r256, i)) != to_int(buffer_get(t256_1, i)) then
+            bu.err_ln("CRYPTO_FAIL: SHA-256 tier mismatch")
+            return 1
+        end
+        i = i + 1
+    end
+    var r512: Buffer = buffer_new(64)
+    var t512_2: Buffer = buffer_new(64)
+    var t512_1: Buffer = buffer_new(64)
+    var _v0: Int = rt.sha512_tier_buf_into(0, big, 0, 256, r512, 0)
+    var _v2: Int = rt.sha512_tier_buf_into(2, big, 0, 256, t512_2, 0)
+    var _v1: Int = rt.sha512_tier_buf_into(1, big, 0, 256, t512_1, 0)
+    i = 0
+    while i < 64 do
+        if to_int(buffer_get(r512, i)) != to_int(buffer_get(t512_2, i)) or to_int(buffer_get(r512, i)) != to_int(buffer_get(t512_1, i)) then
+            bu.err_ln("CRYPTO_FAIL: SHA-512 tier mismatch")
+            return 1
+        end
+        i = i + 1
+    end
+
+    # Benchmark 20KB SHA-256 & 256B SHA-512 (reusing thread-local call arg buffer for SHA-512)
+    var t0: Int = monotonic_ns()
+    i = 0
+    while i < 2000 do
+        var _x: Int = rt.sha256_tier_buf_into(2, big, 0, 20480, t256_2, 0)
+        i = i + 1
+    end
+    var ns_s256_hw: Int = (monotonic_ns() - t0) / 2000
+    t0 = monotonic_ns()
+    i = 0
+    while i < 2000 do
+        var _x1: Int = rt.sha256_tier_buf_into(1, big, 0, 20480, t256_1, 0)
+        i = i + 1
+    end
+    var ns_s256_sc: Int = (monotonic_ns() - t0) / 2000
+    var s512_args: Buffer = buffer_new(32)
+    t0 = monotonic_ns()
+    i = 0
+    while i < 20000 do
+        var _y2: Int = rt.sha512_tier_buf_into_ws(2, big, 0, 256, t512_2, 0, s512_args)
+        i = i + 1
+    end
+    var ns_s512_bmi: Int = (monotonic_ns() - t0) / 20000
+    bu.out_kv("SHA256_20KB_NS shani=", ns_s256_hw)
+    bu.out_kv(" wx_scalar=", ns_s256_sc)
+    bu.out_kvl(" | SHA512_256B_NS jit_bmi2=", ns_s512_bmi)
+
+    # 2. RFC 8032 + Adversarial Ed25519 across ALL 3 tiers + Randomized Batch (16/32/64)
+    var p1: Buffer = cb_h2b("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    var m1: Buffer = cb_h2b("")
+    var s1: Buffer = cb_h2b("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    var p2: Buffer = cb_h2b("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    var m2: Buffer = cb_h2b("72")
+    var s2: Buffer = cb_h2b("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+    var p3: Buffer = cb_h2b("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
+    var m3: Buffer = cb_h2b("af82")
+    var s3: Buffer = cb_h2b("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")
+    var s1_bad: Buffer = cb_h2b("e4564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    var s1_nc: Buffer = cb_h2b("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    var p_inv: Buffer = cb_h2b("0200000000000000000000000000000000000000000000000000000000000000")
+
+    var tr: Int = 0
+    while tr <= tier do
+        if not rt.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1, 0) or not rt.ed25519_verify_buf_tier(tr, p2, 0, m2, 0, 1, s2, 0) or not rt.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0) then
+            bu.err_ln(bu.concat2("CRYPTO_FAIL: RFC8032 valid failed on tier ", int_bytes(tr)))
+            return 1
+        end
+        if rt.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1_bad, 0) or rt.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1_nc, 0) or rt.ed25519_verify_buf_tier(tr, p_inv, 0, m1, 0, 0, s1, 0) then
+            bu.err_ln(bu.concat2("CRYPTO_FAIL: adversarial accepted on tier ", int_bytes(tr)))
+            return 1
+        end
+        tr = tr + 1
+    end
+
+    bu.out_s("ED25519_SINGLE_NS")
+    tr = 0
+    while tr <= tier do
+        var w: Int = 0
+        while w < 20 do
+            var _okw: Bool = rt.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0)
+            w = w + 1
+        end
+        t0 = monotonic_ns()
+        i = 0
+        while i < 2000 do
+            var _ok: Bool = rt.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0)
+            i = i + 1
+        end
+        var ns_t: Int = (monotonic_ns() - t0) / 2000
+        bu.out_kv(" t", tr)
+        bu.out_kv("=", ns_t)
+        tr = tr + 1
+    end
+    bu.out_ln("")
+
+    # Build 64-signature batch for validity + tamper pinpoint + amortized speed
+    var pubs: Buffer = buffer_new(64 * 32)
+    var sigs: Buffer = buffer_new(64 * 64)
+    var msgs: Buffer = buffer_new(256)
+    var moffs: Buffer = buffer_new(64 * 8)
+    var mlens: Buffer = buffer_new(64 * 8)
+    var k: Int = 0
+    var mp: Int = 0
+    while k < 64 do
+        var rm: Int = k % 3
+        if rm == 0 then
+            cb_cp(pubs, k * 32, p1, 0, 32)
+            cb_cp(sigs, k * 64, s1, 0, 64)
+            bu.si(moffs, k, mp)
+            bu.si(mlens, k, 0)
+        else
+            if rm == 1 then
+                cb_cp(pubs, k * 32, p2, 0, 32)
+                cb_cp(sigs, k * 64, s2, 0, 64)
+                bu.si(moffs, k, mp)
+                bu.si(mlens, k, 1)
+                cb_cp(msgs, mp, m2, 0, 1)
+                mp = mp + 1
+            else
+                cb_cp(pubs, k * 32, p3, 0, 32)
+                cb_cp(sigs, k * 64, s3, 0, 64)
+                bu.si(moffs, k, mp)
+                bu.si(mlens, k, 2)
+                cb_cp(msgs, mp, m3, 0, 2)
+                mp = mp + 2
+            end
+        end
+        k = k + 1
+    end
+    if not rt.ed25519_verify_batch_fast(64, pubs, 0, msgs, moffs, mlens, sigs, 0) then
+        bu.err_ln("CRYPTO_FAIL: valid batch 64 rejected")
+        return 1
+    end
+    var ob: Int = to_int(buffer_get(sigs, 19 * 64 + 7))
+    buffer_set(sigs, 19 * 64 + 7, to_byte(bit_xor(ob, 1)))
+    if rt.ed25519_verify_batch_fast(32, pubs, 0, msgs, moffs, mlens, sigs, 0) then
+        bu.err_ln("CRYPTO_FAIL: tampered batch 32 accepted")
+        return 1
+    end
+    var fl: Buffer = buffer_new(32)
+    var vc: Int = rt.ed25519_verify_batch_each(32, pubs, 0, msgs, moffs, mlens, sigs, 0, fl, 0)
+    buffer_set(sigs, 19 * 64 + 7, to_byte(ob))
+    if vc != 31 or to_int(buffer_get(fl, 19)) != 0 then
+        bu.err_ln("CRYPTO_FAIL: tampered batch pinpoint mismatch")
+        return 1
+    end
+
+    bu.out_s("ED25519_BATCH_AMORTIZED_NS")
+    var bn: Int = 16
+    while bn <= 64 do
+        var _wb: Bool = rt.ed25519_verify_batch_fast(bn, pubs, 0, msgs, moffs, mlens, sigs, 0)
+        t0 = monotonic_ns()
+        var r: Int = 0
+        while r < 100 do
+            var _okb: Bool = rt.ed25519_verify_batch_fast(bn, pubs, 0, msgs, moffs, mlens, sigs, 0)
+            r = r + 1
+        end
+        var ns_ps: Int = ((monotonic_ns() - t0) / 100) / bn
+        bu.out_kv(" n", bn)
+        bu.out_kv("=", ns_ps)
+        bn = bn * 2
+    end
+    bu.out_ln("")
+    bu.out_ln("CRYPTO_BENCH_OK")
+    return 0
+end

@@ -424,17 +424,21 @@ export func sha256_digest_bytes(data: Bytes) -> Bytes
     return sha256_digest_buf_bytes(b, 0, n)
 end
 
-export func sha512_tier_buf_into(tier: Int, buf: Buffer, off: Int, len: Int, out64: Buffer, out_off: Int) -> Int
+export func sha512_tier_buf_into_ws(tier: Int, buf: Buffer, off: Int, len: Int, out64: Buffer, out_off: Int, args32: Buffer) -> Int
     var fn_p: Int = rt_fn(32)
     if fn_p == 0 then
         return -1
     end
+    store_int(args32, 0, tier)
+    store_int(args32, 8, c_buffer_address(buf) + off)
+    store_int(args32, 16, len)
+    store_int(args32, 24, c_buffer_address(out64) + out_off)
+    return c_call(fn_p, "qqqqq", args32)
+end
+
+export func sha512_tier_buf_into(tier: Int, buf: Buffer, off: Int, len: Int, out64: Buffer, out_off: Int) -> Int
     var args: Buffer = buffer_new(32)
-    store_int(args, 0, tier)
-    store_int(args, 8, c_buffer_address(buf) + off)
-    store_int(args, 16, len)
-    store_int(args, 24, c_buffer_address(out64) + out_off)
-    return c_call(fn_p, "qqqqq", args)
+    return sha512_tier_buf_into_ws(tier, buf, off, len, out64, out_off, args)
 end
 
 export func ed25519_verify_buf_tier(tier: Int, pub32: Buffer, pub_off: Int, msg: Buffer, msg_off: Int, msg_len: Int, sig64: Buffer, sig_off: Int) -> Bool
@@ -1839,20 +1843,149 @@ export func hz5_format_wubi(wb: Int, dst: Buffer, pos: Int) -> Int
     return p
 end
 
+func rt_utf8_emit_cp(out_buf: Buffer, o: Int, out_cap: Int, cp: Int) -> Int
+    if cp < 128 then
+        if o < out_cap then
+            buffer_set(out_buf, o, to_byte(cp))
+            return o + 1
+        end
+        return o
+    end
+    if cp < 2048 then
+        if o + 1 < out_cap then
+            buffer_set(out_buf, o, to_byte(bit_or(192, bit_shr(cp, 6))))
+            buffer_set(out_buf, o + 1, to_byte(bit_or(128, bit_and(cp, 63))))
+            return o + 2
+        end
+        return o
+    end
+    if cp < 65536 then
+        if o + 2 < out_cap then
+            buffer_set(out_buf, o, to_byte(bit_or(224, bit_shr(cp, 12))))
+            buffer_set(out_buf, o + 1, to_byte(bit_or(128, bit_and(bit_shr(cp, 6), 63))))
+            buffer_set(out_buf, o + 2, to_byte(bit_or(128, bit_and(cp, 63))))
+            return o + 3
+        end
+        return o
+    end
+    if o + 3 < out_cap then
+        buffer_set(out_buf, o, to_byte(bit_or(240, bit_shr(cp, 18))))
+        buffer_set(out_buf, o + 1, to_byte(bit_or(128, bit_and(bit_shr(cp, 12), 63))))
+        buffer_set(out_buf, o + 2, to_byte(bit_or(128, bit_and(bit_shr(cp, 6), 63))))
+        buffer_set(out_buf, o + 3, to_byte(bit_or(128, bit_and(cp, 63))))
+        return o + 4
+    end
+    return o
+end
+
+# Zero-copy in-process fast path over read-only HZ5 header `hp` (matches `stdlib/qi_hanzi5_soa.lyi:1042` bit-for-bit).
+# Rare L3 Ext A-J/Compat codepoints fall back to `qi_runtime_rt_hz5_lookup_cp_raw` (slot 368).
 export func hz5_security_normalize(hz: Buffer, src: Buffer, src_off: Int, src_len: Int, out_buf: Buffer, out_cap: Int, out_stats32: Buffer) -> Int
     var hp: Int = hdr_map_get(hz)
-    var fn_p: Int = rt_fn(400)
-    if hp == 0 or fn_p == 0 then
-        return 0
+    var has_hz: Bool = hp != 0
+    var l1_aux_off: Int = 0
+    var l1_n: Int = 0
+    var hz_v: Buffer = hz
+    if has_hz then
+        unsafe do
+            hz_v = raw_buffer_view(hp)
+        end
+        l1_aux_off = load_int(hz_v, 32)
+        l1_n = load_int(hz_v, 16)
     end
-    var args: Buffer = buffer_new(48)
-    store_int(args, 0, hp)
-    store_int(args, 8, c_buffer_address(src) + src_off)
-    store_int(args, 16, src_len)
-    store_int(args, 24, c_buffer_address(out_buf))
-    store_int(args, 32, out_cap)
-    store_int(args, 40, c_buffer_address(out_stats32))
-    return c_call(fn_p, "qqqqqqq", args)
+    var zw_cnt: Int = 0
+    var fw_cnt: Int = 0
+    var trad_cnt: Int = 0
+    var cjk_cnt: Int = 0
+    var i: Int = 0
+    var o: Int = 0
+    while i < src_len do
+        var b0: Int = to_int(buffer_get(src, src_off + i))
+        if b0 < 128 then
+            if o < out_cap then
+                buffer_set(out_buf, o, to_byte(b0))
+                o = o + 1
+            end
+            i = i + 1
+            continue
+        end
+        var cp: Int = 0
+        var step: Int = 1
+        if b0 >= 192 and b0 < 224 and i + 1 < src_len then
+            cp = bit_or(bit_shl(bit_and(b0, 31), 6), bit_and(to_int(buffer_get(src, src_off + i + 1)), 63))
+            step = 2
+        else
+            if b0 >= 224 and b0 < 240 and i + 2 < src_len then
+                cp = bit_or(
+                    bit_shl(bit_and(b0, 15), 12),
+                    bit_or(bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 1)), 63), 6), bit_and(to_int(buffer_get(src, src_off + i + 2)), 63))
+                )
+                step = 3
+            else
+                if b0 >= 240 and i + 3 < src_len then
+                    cp = bit_or(
+                        bit_shl(bit_and(b0, 7), 18),
+                        bit_or(
+                            bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 1)), 63), 12),
+                            bit_or(bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 2)), 63), 6), bit_and(to_int(buffer_get(src, src_off + i + 3)), 63))
+                        )
+                    )
+                    step = 4
+                else
+                    i = i + 1
+                    continue
+                end
+            end
+        end
+        i = i + step
+        if cp == 173 or (cp >= 8203 and cp <= 8207) or (cp >= 8234 and cp <= 8238) or (cp >= 8288 and cp <= 8292) or cp == 65279 then
+            zw_cnt = zw_cnt + 1
+            continue
+        end
+        if cp == 12288 then
+            fw_cnt = fw_cnt + 1
+            o = rt_utf8_emit_cp(out_buf, o, out_cap, 32)
+            continue
+        end
+        if cp >= 65281 and cp <= 65374 then
+            fw_cnt = fw_cnt + 1
+            o = rt_utf8_emit_cp(out_buf, o, out_cap, cp - 65248)
+            continue
+        end
+        if has_hz and cp >= 19968 and cp < 19968 + l1_n then
+            cjk_cnt = cjk_cnt + 1
+            var scp: Int = load_u32(hz_v, l1_aux_off + (cp - 19968) * 8)
+            if scp > 0 and scp != cp then
+                trad_cnt = trad_cnt + 1
+                cp = scp
+            end
+        else
+            if has_hz and ((cp >= 13312 and cp <= 19903) or (cp >= 63744 and cp <= 64255) or cp >= 131072) then
+                cjk_cnt = cjk_cnt + 1
+                var fn_lk: Int = rt_fn(368)
+                if fn_lk != 0 then
+                    var c32_n: Buffer = buffer_new(32)
+                    var lka: Buffer = buffer_new(24)
+                    store_int(lka, 0, hp)
+                    store_int(lka, 8, cp)
+                    store_int(lka, 16, c_buffer_address(c32_n))
+                    if c_call(fn_lk, "qqqq", lka) == 3 then
+                        var scp3: Int = load_int(c32_n, 8)
+                        if scp3 > 0 and scp3 != cp then
+                            trad_cnt = trad_cnt + 1
+                            cp = scp3
+                        end
+                    end
+                end
+            end
+        end
+        o = rt_utf8_emit_cp(out_buf, o, out_cap, cp)
+    end
+    store_int(out_stats32, 0, zw_cnt)
+    store_int(out_stats32, 8, fw_cnt)
+    store_int(out_stats32, 16, trad_cnt)
+    store_int(out_stats32, 24, cjk_cnt)
+    return o
 end
 
 export func hz5_tokenize_and_disambig(hz: Buffer, src: Buffer, src_off: Int, src_len: Int, out_spans: Buffer, max_spans: Int) -> Int
