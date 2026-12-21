@@ -54,7 +54,7 @@ func V_TOTAL_BYTES() -> Int
     return 131072
 end
 
-export func fnv1a_raw(ptr: Int, len: Int) -> Int
+export unsafe func fnv1a_raw(ptr: Int, len: Int) -> Int
     var h: Int = 2166136261
     var i: Int = 0
     while i < len do
@@ -82,7 +82,7 @@ func fnv1a_buf(b: Buffer, off: Int, len: Int) -> Int
     return h
 end
 
-func raw_eq_buf(ptr: Int, b: Buffer, off: Int, len: Int) -> Bool
+unsafe func raw_eq_buf(ptr: Int, b: Buffer, off: Int, len: Int) -> Bool
     var i: Int = 0
     while i < len do
         if raw_load_u8(ptr + i) != to_int(buffer_get(b, off + i)) then
@@ -93,7 +93,7 @@ func raw_eq_buf(ptr: Int, b: Buffer, off: Int, len: Int) -> Bool
     return true
 end
 
-func inline_id_matches(v: Buffer, slot_off: Int, ptr: Int, len: Int) -> Bool
+unsafe func inline_id_matches(v: Buffer, slot_off: Int, ptr: Int, len: Int) -> Bool
     var cmp_n: Int = len
     if cmp_n > 24 then
         cmp_n = 24
@@ -108,7 +108,7 @@ func inline_id_matches(v: Buffer, slot_off: Int, ptr: Int, len: Int) -> Bool
     return true
 end
 
-export func vault_alloc_raw(max_res_nodes: Int, max_res_bytes: Int) -> Int
+export unsafe func vault_alloc_raw(max_res_nodes: Int, max_res_bytes: Int) -> Int
     var cap_n: Int = max_res_nodes
     if cap_n <= 0 then
         cap_n = 64
@@ -203,7 +203,7 @@ func free_hot_slot_jit(v: Buffer, slot: Int) -> Unit
     store_int(v, so + 32, 0)
 end
 
-export func vault_free_raw(raw: Int) -> Unit
+export unsafe func vault_free_raw(raw: Int) -> Unit
     if raw == 0 then
         return
     end
@@ -239,7 +239,7 @@ export func vault_free_raw(raw: Int) -> Unit
 end
 
 # Register a compiled `.lybc` artifact + POD function under `node_id` (caller holds state_lock)
-export func vault_register_locked(
+export unsafe func vault_register_locked(
     raw: Int,
     node_id_buf: Buffer, node_id_len: Int,
     fn_name: Bytes,
@@ -355,7 +355,7 @@ end
 
 # Promote a cold catalog node into the 64-slot resident W^X JIT pool (caller holds state_lock)
 # Returns resident slot index [0..cap-1] or -1 if admission-bypassed / non-JIT
-func promote_node_locked(v: Buffer, reg_idx: Int, force_admit: Bool) -> Int
+unsafe func promote_node_locked(v: Buffer, reg_idx: Int, force_admit: Bool) -> Int
     var co: Int = V_OFF_CAT() + reg_idx * 96
     var existing: Int = load_int(v, co + 72)
     if existing >= 0 then
@@ -534,7 +534,7 @@ func markov2_observe_and_prefetch_locked(v: Buffer, cur_idx: Int) -> Unit
 end
 
 # Lock-free hot lookup: returns resident slot index [0..cap-1] or -1 on miss!
-export func vault_hot_probe_lockfree(raw: Int, node_id_ptr: Int, node_id_len: Int, node_hash: Int) -> Int
+export unsafe func vault_hot_probe_lockfree(raw: Int, node_id_ptr: Int, node_id_len: Int, node_hash: Int) -> Int
     var v: Buffer = raw_buffer_view(raw)
     var cap_n: Int = load_int(v, 8)
     var s: Int = 0
@@ -551,7 +551,7 @@ export func vault_hot_probe_lockfree(raw: Int, node_id_ptr: Int, node_id_len: In
 end
 
 # Execute a hot resident slot directly via W^X JIT (ZERO locks, ZERO heap alloc!)
-export func vault_exec_hot_slot(
+export unsafe func vault_exec_hot_slot(
     raw: Int, slot: Int,
     in_ptr: Int, in_len: Int, out_ptr: Int, out_cap: Int, out_written: Int,
     eff_insts: Int, cptr: Int, tls_buf: Buffer
@@ -571,7 +571,7 @@ end
 
 # Cold-miss handler (caller holds state_lock): finds catalog node, promotes/bypasses, observes Markov-2,
 # and writes `[0]=mode(1=hot_jit, 2=vm_fallback, 0=not_found), [8]=rx_or_prog_ptr, [16]=fn_id, [24]=ib, [32]=ob` into `out_exec`!
-export func vault_resolve_miss_locked(
+export unsafe func vault_resolve_miss_locked(
     raw: Int, node_id_ptr: Int, node_id_len: Int, node_hash: Int, out_exec: Buffer
 ) -> Int
     var v: Buffer = raw_buffer_view(raw)
@@ -633,7 +633,7 @@ export func vault_resolve_miss_locked(
     return 0
 end
 
-export func vault_metrics_json(raw: Int) -> Bytes
+export unsafe func vault_metrics_json(raw: Int) -> Bytes
     if raw == 0 then
         return "{\"ok\":false,\"code\":\"InvalidHandle\",\"message\":\"invalid vault handle\"}"
     end

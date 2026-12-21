@@ -14,7 +14,6 @@ import fs from "std/fs_os.lyi"
 import sha from "std/qi_sha_jit_x64.lyi"
 import ed from "std/qi_ed25519_jit_x64.lyi"
 import qc from "std/qi_qicart_fast.lyi"
-import bw from "std/jin_qi_bin_wire.lyi"
 import hp from "std/jin_qi_vm_heap.lyi"
 import jqn from "std/jqn_transport.lyi"
 import nsr from "std/jin_ns_ring.lyi"
@@ -62,6 +61,24 @@ end
 
 func out_i(v: Int) -> Unit
     var _w: Int = write_stdout(int_bytes(v))
+end
+
+func out_kv(k: Bytes, v: Int) -> Unit
+    out_s(k)
+    out_i(v)
+end
+
+func gi(b: Buffer, i: Int) -> Int
+    return load_int(b, i * 8)
+end
+
+func si(b: Buffer, i: Int, v: Int) -> Unit
+    store_int(b, i * 8, v)
+end
+
+func out_kvl(k: Bytes, v: Int) -> Unit
+    out_kv(k, v)
+    out_ln("")
 end
 
 func out_ln(s: Bytes) -> Unit
@@ -743,44 +760,12 @@ func src_has_import_stmt(src: Bytes) -> Bool
     return false
 end
 
-func build_bundled_source(entry_path: Bytes, opt_prefix: Bytes, out_len_box: Buffer) -> Buffer
-    var src: Bytes = read_source_bytes(entry_path)
+func build_bundled_source_with_src(src_in: Bytes, entry_path: Bytes, opt_prefix: Bytes, out_len_box: Buffer) -> Buffer
+    var src: Bytes = src_in
     var slen: Int = byte_count(src)
     if slen <= 0 then
         store_int(out_len_box, 0, -1)
         return buffer_new(1)
-    end
-    # Multi-file `src/main.qi` project support: merge sibling `src/*.qi` helpers when compiling `.../src/main.qi`!
-    var entry_dir_chk: Bytes = parent_dir(entry_path)
-    if (ends_with(entry_path, "\\main.qi") or ends_with(entry_path, "/main.qi")) and (ends_with(entry_dir_chk, "\\src") or ends_with(entry_dir_chk, "/src")) then
-        var sb_w: Buffer = buffer_new(65536)
-        var sm_w: Buffer = buffer_new(64 * 32)
-        var n_sib: Int = fs.fs_walk_dir(entry_dir_chk, sb_w, sm_w, 64)
-        if n_sib > 1 then
-            var m_buf: Buffer = buffer_new(slen + 262144)
-            var m_pos: Int = 0
-            var si: Int = 0
-            var merged_any: Bool = false
-            while si < n_sib do
-                if load_int(sm_w, si * 32 + 16) == 0 then
-                    var sp_p: Bytes = buffer_bytes(sb_w, load_int(sm_w, si * 32 + 0), load_int(sm_w, si * 32 + 8))
-                    if ends_with(sp_p, ".qi") and (not ends_with(sp_p, "\\main.qi")) and (not ends_with(sp_p, "/main.qi")) then
-                        var sib_src: Bytes = read_source_bytes(sp_p)
-                        if byte_count(sib_src) > 0 then
-                            m_pos = buf_append_bytes(m_buf, m_pos, sib_src)
-                            m_pos = buf_append_bytes(m_buf, m_pos, "\n")
-                            merged_any = true
-                        end
-                    end
-                end
-                si = si + 1
-            end
-            if merged_any then
-                m_pos = buf_append_bytes(m_buf, m_pos, src)
-                src = buffer_bytes(m_buf, 0, m_pos)
-                slen = m_pos
-            end
-        end
     end
     var plen_o: Int = byte_count(opt_prefix)
     if not src_has_import_stmt(src) then
@@ -821,6 +806,11 @@ func build_bundled_source(entry_path: Bytes, opt_prefix: Bytes, out_len_box: Buf
     op = buf_append_bytes(out_buf, op, "\n")
     store_int(out_len_box, 0, op)
     return out_buf
+end
+
+func build_bundled_source(entry_path: Bytes, opt_prefix: Bytes, out_len_box: Buffer) -> Buffer
+    var src: Bytes = read_entry_merged_src(entry_path)
+    return build_bundled_source_with_src(src, entry_path, opt_prefix, out_len_box)
 end
 
 # ---- QLIB1 ("QLB1") Precompiled `qi_std.qlib` Support (Fail-Closed + Seamless Source Fallback) ----
@@ -1281,7 +1271,7 @@ func compile_entry_to_lybc_smart(
         end
     end
     var slb_f: Buffer = buffer_new(8)
-    var sbuf_f: Buffer = build_bundled_source(entry_path, opt_prefix, slb_f)
+    var sbuf_f: Buffer = build_bundled_source_with_src(src, entry_path, opt_prefix, slb_f)
     if load_int(slb_f, 0) <= 0 then
         store_int(out_len_box, 0, -100)
         return buffer_new(1)
@@ -1458,10 +1448,8 @@ func cmd_build_qlib(out_path: Bytes) -> Int
         return 4
     end
     var _rnq: Int = fs.fs_atomic_rename(tmp_out, out_path)
-    out_s("QLIB_BUILD_OK mods=")
-    out_i(mod_cnt)
-    out_s(" bytes=")
-    out_i(qlen_out)
+    out_kv("QLIB_BUILD_OK mods=", mod_cnt)
+    out_kv(" bytes=", qlen_out)
     out_s(" qic_sha256=")
     out_s(hex_enc32(qic_sha32))
     out_s(" out=")
@@ -2132,7 +2120,7 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
                 var wa_j: Int = wctx_os_j + wi_j * 64
                 var _cwj: Int = fm.os_copy_buf_to_raw(wa_j, wctx_tmp_j, 0, 64)
                 var th1: Int = w32_create_thread(k32_hj, 0, 0, jworker_fn, wa_j, 0, 0)
-                store_int(th_j, wi_j * 8, th1)
+                si(th_j, wi_j, th1)
                 wi_j = wi_j + 1
             end
             var rows_p: Int = 0
@@ -2140,7 +2128,7 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
             var fail_p: Int = 0
             wi_j = 0
             while wi_j < n_workers do
-                var th2: Int = load_int(th_j, wi_j * 8)
+                var th2: Int = gi(th_j, wi_j)
                 if th2 != 0 then
                     var _wtj: Int = w32_wait_single(k32_hj, th2, 4294967295)
                     var _clj: Int = w32_close_handle(k32_hj, th2)
@@ -2197,17 +2185,11 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
             else
                 if fail_p == 0 then out_s("REPLAY_OK rows=") else out_s("REPLAY_FAILED rows=") end
                 out_i(rows_p)
-                out_s(" passed=")
-                out_i(pass_p)
-                out_s(" failed=")
-                out_i(fail_p)
-                out_s(" jobs=")
-                out_i(n_workers)
-                out_s(" exec_us=")
-                out_i(exec_us_p)
-                out_s(" rps=")
-                out_i(rps_p)
-                out_ln("")
+                out_kv(" passed=", pass_p)
+                out_kv(" failed=", fail_p)
+                out_kv(" jobs=", n_workers)
+                out_kv(" exec_us=", exec_us_p)
+                out_kvl(" rps=", rps_p)
             end
             if fail_p > 0 then
                 return 1
@@ -2263,15 +2245,10 @@ func cmd_replay(src_path: Bytes, art_path: Bytes, dataset_path: Bytes, default_f
     else
         if total_failed == 0 then out_s("REPLAY_OK rows=") else out_s("REPLAY_FAILED rows=") end
         out_i(row_cnt)
-        out_s(" passed=")
-        out_i(total_passed)
-        out_s(" failed=")
-        out_i(total_failed)
-        out_s(" jobs=1 exec_us=")
-        out_i(exec_us)
-        out_s(" rps=")
-        out_i(rps)
-        out_ln("")
+        out_kv(" passed=", total_passed)
+        out_kv(" failed=", total_failed)
+        out_kv(" jobs=1 exec_us=", exec_us)
+        out_kvl(" rps=", rps)
     end
     if total_failed > 0 then
         return 1
@@ -2497,22 +2474,15 @@ func cmd_bench(target_path: Bytes, fn_name: Bytes, iters: Int, arg0: Int, force_
     else
         out_s("PURE_VM")
     end
-    out_s(" iters=")
-    out_i(i)
-    out_s(" total_ns=")
-    out_i(dt_ns)
-    out_s(" avg_ns=")
-    out_i(avg_ns)
-    out_s(" rps=")
-    out_i(rps)
+    out_kv(" iters=", i)
+    out_kv(" total_ns=", dt_ns)
+    out_kv(" avg_ns=", avg_ns)
+    out_kv(" rps=", rps)
     if used_jit == 0 and total_insts > 0 then
         var mips: Int = (total_insts * 1000) / dt_ns
-        out_s(" mips=")
-        out_i(mips)
+        out_kv(" mips=", mips)
     end
-    out_s(" last_val=")
-    out_i(load_int(out_b, 0))
-    out_ln("")
+    out_kvl(" last_val=", load_int(out_b, 0))
     return last_rc
 end
 
@@ -2522,9 +2492,7 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
         var rc1: Int = cmd_run_source(target, "main", 200000000, 0, no_cache, no_qlib)
         var dt1: Int = (monotonic_ns() - t0) / 1000000
         if rc1 == 0 then
-            out_s("TEST_OK 1/1 passed ms=")
-            out_i(dt1)
-            out_ln("")
+            out_kvl("TEST_OK 1/1 passed ms=", dt1)
         end
         return rc1
     end
@@ -2712,8 +2680,8 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
                             buffer_set(src_blob, spos + bi, buffer_get(sbuf, bi))
                             bi = bi + 1
                         end
-                        store_int(f_offs, file_cnt * 8, spos)
-                        store_int(f_lens, file_cnt * 8, slen)
+                        si(f_offs, file_cnt, spos)
+                        si(f_lens, file_cnt, slen)
                         spos = spos + slen
                         file_cnt = file_cnt + 1
                     end
@@ -2768,8 +2736,8 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
         var fmeta: Buffer = buffer_new(file_cnt * 16 + 16)
         var fi2: Int = 0
         while fi2 < file_cnt do
-            store_int(fmeta, fi2 * 16 + 0, load_int(f_offs, fi2 * 8))
-            store_int(fmeta, fi2 * 16 + 8, load_int(f_lens, fi2 * 8))
+            store_int(fmeta, fi2 * 16 + 0, gi(f_offs, fi2))
+            store_int(fmeta, fi2 * 16 + 8, gi(f_lens, fi2))
             fi2 = fi2 + 1
         end
         var fmeta_os: Int = persist_buf_os(fmeta, fmeta_sz_b)
@@ -2792,12 +2760,12 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
             var waddr: Int = wctx_os + wi * 64
             var _cw: Int = fm.os_copy_buf_to_raw(waddr, wctx_tmp, 0, 64)
             var th: Int = w32_create_thread(k32_h, 0, 0, worker_fn, waddr, 0, 0)
-            store_int(th_handles, wi * 8, th)
+            si(th_handles, wi, th)
             wi = wi + 1
         end
         wi = 0
         while wi < n_workers do
-            var th2: Int = load_int(th_handles, wi * 8)
+            var th2: Int = gi(th_handles, wi)
             if th2 != 0 then
                 var _wt: Int = w32_wait_single(k32_h, th2, 4294967295)
                 var _cl: Int = w32_close_handle(k32_h, th2)
@@ -2834,8 +2802,8 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
         buffer_set(cbox, 0, to_byte(0))
         var fi3: Int = 0
         while fi3 < file_cnt do
-            var soff3: Int = load_int(f_offs, fi3 * 8)
-            var slen3: Int = load_int(f_lens, fi3 * 8)
+            var soff3: Int = gi(f_offs, fi3)
+            var slen3: Int = gi(f_lens, fi3)
             var sbuf3: Buffer = buffer_new(slen3 + 8)
             var k3: Int = 0
             while k3 < slen3 do
@@ -2878,15 +2846,10 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
         err_ln("ERR: no tests or incomplete test execution")
         return 1
     end
-    out_s("TEST_SUMMARY passed=")
-    out_i(passed)
-    out_s(" failed=")
-    out_i(failed)
-    out_s(" discovered=")
-    out_i(discovered)
-    out_s(" elapsed_ms=")
-    out_i(dt_ms)
-    out_ln("")
+    out_kv("TEST_SUMMARY passed=", passed)
+    out_kv(" failed=", failed)
+    out_kv(" discovered=", discovered)
+    out_kvl(" elapsed_ms=", dt_ms)
     if failed > 0 then
         return 1
     end
@@ -3141,43 +3104,24 @@ func cmd_hanzi5_bench() -> Int
     var s_fin: Int = hz.resolve_5th_state(100, 103, hz.HANZI_DOM_FIN())
     var s_riv: Int = hz.resolve_5th_state(100, 102, 0)
     var s_tie: Int = hz.resolve_5th_state(200, 0, 0)
-    out_s("HANZI5_OK encoded=")
-    out_i(enc_cnt)
-    out_s(" enc16_ns=")
-    out_i(enc16_ns)
-    out_s(" q1_hits=")
-    out_i(hits_q1)
-    out_s(" q1_ps_per_char=")
-    out_i(q1_ps_per_char)
-    out_s(" q2_hits=")
-    out_i(hits_q2)
-    out_s(" q2_ps_per_char=")
-    out_i(q2_ps_per_char)
-    out_s(" scans=200 q1_total_ns=")
-    out_i(q1_total)
-    out_s(" q2_total_ns=")
-    out_i(q2_total)
-    out_s(" sense_fin=")
-    out_i(s_fin)
-    out_s(" sense_riv=")
-    out_i(s_riv)
-    out_s(" sense_ambig=")
-    out_i(s_tie)
-    out_s(" hz5_l1=")
-    out_i(l1_cnt)
-    out_s(" hz5_l2=")
-    out_i(l2_cnt)
-    out_s(" hz5_l3=")
-    out_i(l3_cnt)
-    out_s(" crc_ok=")
-    out_i(crc_ok)
-    out_s(" ver=")
-    out_i(ver_hz)
-    out_s(" l2b=")
-    out_i(l2b_cnt)
-    out_s(" sha256_ok=")
-    out_i(sha_ok)
-    out_ln("")
+    out_kv("HANZI5_OK encoded=", enc_cnt)
+    out_kv(" enc16_ns=", enc16_ns)
+    out_kv(" q1_hits=", hits_q1)
+    out_kv(" q1_ps_per_char=", q1_ps_per_char)
+    out_kv(" q2_hits=", hits_q2)
+    out_kv(" q2_ps_per_char=", q2_ps_per_char)
+    out_kv(" scans=200 q1_total_ns=", q1_total)
+    out_kv(" q2_total_ns=", q2_total)
+    out_kv(" sense_fin=", s_fin)
+    out_kv(" sense_riv=", s_riv)
+    out_kv(" sense_ambig=", s_tie)
+    out_kv(" hz5_l1=", l1_cnt)
+    out_kv(" hz5_l2=", l2_cnt)
+    out_kv(" hz5_l3=", l3_cnt)
+    out_kv(" crc_ok=", crc_ok)
+    out_kv(" ver=", ver_hz)
+    out_kv(" l2b=", l2b_cnt)
+    out_kvl(" sha256_ok=", sha_ok)
     return 0
 end
 
@@ -3285,8 +3229,7 @@ func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
     out_s(term)
     out_s(" cp=")
     hz5_print_cp_hex(cp)
-    out_s(" tier=L")
-    out_i(tier)
+    out_kv(" tier=L", tier)
     out_s(" pinyin=")
     var p1: Int = hz.hz5_format_pyt(hz_buf, pyt0, fmt, 0)
     out_s(buffer_bytes(fmt, 0, p1))
@@ -3308,10 +3251,8 @@ func cmd_hanzi5_lookup(term: Bytes, pack_opt: Bytes) -> Int
     out_s(" wubi86=")
     var pw: Int = hz.hz5_format_wubi(wb, fmt, 0)
     out_s(buffer_bytes(fmt, 0, pw))
-    out_s(" radical=")
-    out_i(rad)
-    out_s(" strokes=")
-    out_i(stk)
+    out_kv(" radical=", rad)
+    out_kv(" strokes=", stk)
     if simp_cp > 0 and simp_cp != cp then
         out_s(" simp=")
         hz5_print_cp_hex(simp_cp)
@@ -3340,11 +3281,8 @@ func cmd_hanzi5_disambig(text: Bytes) -> Int
     var n_sp: Int = hz.hz5_tokenize_and_disambig(hz_buf, tbuf, 0, tlen, spans, 256)
     var dt_ns: Int = monotonic_ns() - t0
     var fmt: Buffer = buffer_new(256)
-    out_s("HANZI5_DISAMBIG spans=")
-    out_i(n_sp)
-    out_s(" latency_ns=")
-    out_i(dt_ns)
-    out_ln("")
+    out_kv("HANZI5_DISAMBIG spans=", n_sp)
+    out_kvl(" latency_ns=", dt_ns)
     var i: Int = 0
     while i < n_sp do
         var so: Int = i * 48
@@ -3356,8 +3294,7 @@ func cmd_hanzi5_disambig(text: Bytes) -> Int
         var gpack: Int = load_int(spans, so + 40)
         var goff: Int = bit_and(gpack, 4294967295)
         var glen: Int = bit_shr(gpack, 32)
-        out_s("  [")
-        out_i(i)
+        out_kv("  [", i)
         out_s("] ")
         out_s(buffer_bytes(tbuf, boff, blen))
         if kind == 1 then
@@ -3448,15 +3385,10 @@ func cmd_hanzi5_normalize(text: Bytes) -> Int
     out_s(buffer_bytes(out_b, 0, olen))
     out_s("\" zw_stripped=")
     out_i(load_int(stats, 0))
-    out_s(" fw_folded=")
-    out_i(load_int(stats, 8))
-    out_s(" trad_simplified=")
-    out_i(load_int(stats, 16))
-    out_s(" cjk_chars=")
-    out_i(load_int(stats, 24))
-    out_s(" latency_ns=")
-    out_i(lat_ns)
-    out_ln("")
+    out_kv(" fw_folded=", load_int(stats, 8))
+    out_kv(" trad_simplified=", load_int(stats, 16))
+    out_kv(" cjk_chars=", load_int(stats, 24))
+    out_kvl(" latency_ns=", lat_ns)
     return 0
 end
 
@@ -3683,28 +3615,19 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
     var lvl: Int = load_int(dec, 0)
     out_s("INTENT_OK decision=")
     out_s(intent_decision_label(lvl))
-    out_s(" level=")
-    out_i(lvl)
-    out_s(" risk=")
-    out_i(load_int(dec, 8))
-    out_s(" reason=")
-    out_i(load_int(dec, 16))
-    out_s(" budget=")
-    out_i(load_int(dec, 24))
+    out_kv(" level=", lvl)
+    out_kv(" risk=", load_int(dec, 8))
+    out_kv(" reason=", load_int(dec, 16))
+    out_kv(" budget=", load_int(dec, 24))
     out_s(" action=")
     out_s(act_lbl)
     out_s(" target=")
     out_s(tgt_lbl)
-    out_s(" conf=")
-    out_i(load_int(frame, 24))
-    out_s(" typo_fixed=")
-    out_i(load_int(frame, 32))
-    out_s(" evasion=")
-    out_i(load_int(frame, 40))
-    out_s(" amount=")
-    out_i(load_int(frame, 48))
-    out_s(" ambig=")
-    out_i(load_int(frame, 56))
+    out_kv(" conf=", load_int(frame, 24))
+    out_kv(" typo_fixed=", load_int(frame, 32))
+    out_kv(" evasion=", load_int(frame, 40))
+    out_kv(" amount=", load_int(frame, 48))
+    out_kv(" ambig=", load_int(frame, 56))
     if has_custom_schema then
         out_s(" schema=CUSTOM")
     end
@@ -3712,10 +3635,8 @@ func cmd_intent(text: Bytes, policy_opt: Bytes, schema_opt: Bytes, pack_opt: Byt
     out_s(buffer_bytes(nbuf, 0, nlen))
     out_s("\" norm_ns=")
     out_i(load_int(meta, 40))
-    out_s(" align_ns=")
-    out_i(load_int(meta, 48))
-    out_s(" jit_ns=")
-    out_i(jit_ns)
+    out_kv(" align_ns=", load_int(meta, 48))
+    out_kv(" jit_ns=", jit_ns)
     out_s(" wx_jit=")
     if use_jit then
         out_i(1)
@@ -3804,9 +3725,7 @@ func cmd_physics(scene: Bytes, svg_out: Bytes, as_json: Bool) -> Int
                 var _ws: Int = fm.write_file_overwrite(svg_out, svg_b)
                 out_s("PHYSICS_SVG_WRITTEN path=")
                 out_s(svg_out)
-                out_s(" bytes=")
-                out_i(byte_count(svg_b))
-                out_ln("")
+                out_kvl(" bytes=", byte_count(svg_b))
             end
         end
     end
@@ -3942,17 +3861,11 @@ func cmd_intent_bench() -> Int
     var e2e_avg_ns: Int = e2e_total_ns / 6000
     jit.jit_free(jh)
 
-    out_s("INTENT_BENCH_OK cases=")
-    out_i(pass_cnt)
-    out_s("/6 db_chars=")
-    out_i(hz.hz5_l1_count(hz_buf) + hz.hz5_l3_count(hz_buf))
-    out_s(" db_words=")
-    out_i(hz.hz5_l2_word_count(hz_buf))
-    out_s(" jit_batch_size=6 jit_batches=100000 wx_jit_ns=")
-    out_i(jit_avg_ns)
-    out_s(" e2e_ns=")
-    out_i(e2e_avg_ns)
-    out_ln("")
+    out_kv("INTENT_BENCH_OK cases=", pass_cnt)
+    out_kv("/6 db_chars=", hz.hz5_l1_count(hz_buf) + hz.hz5_l3_count(hz_buf))
+    out_kv(" db_words=", hz.hz5_l2_word_count(hz_buf))
+    out_kv(" jit_batch_size=6 jit_batches=100000 wx_jit_ns=", jit_avg_ns)
+    out_kvl(" e2e_ns=", e2e_avg_ns)
     if pass_cnt != 6 then
         return 1
     end
@@ -4014,13 +3927,9 @@ func cmd_hanzi5_entry(ac: Int) -> Int
         else
             out_s(phr)
         end
-        out_s(" corrected=")
-        out_i(load_int(m32, 0))
-        out_s(" score=")
-        out_i(load_int(m32, 16))
-        out_s(" dom=")
-        out_i(load_int(m32, 24))
-        out_ln("")
+        out_kv(" corrected=", load_int(m32, 0))
+        out_kv(" score=", load_int(m32, 16))
+        out_kvl(" dom=", load_int(m32, 24))
         return 0
     end
     err_ln("Usage: qi-native hanzi5 [bench | lookup <char/word> [--pack <file.hz5p>] | disambig <sentence> | normalize <text> | fuzzy <phrase> [dom_mask]]")
@@ -4250,9 +4159,9 @@ region func hz_matches(src: Bytes, tree: Buffer, arr: Int, mode: Bytes, key: Byt
     var found: Int = 0
     var i: Int = 0
     while i < count do
-        var row: Int = load_int(hits, i * 8)
+        var row: Int = gi(hits, i)
         if str_eq(ctx.field(src, tree, row, "sense"), sense) then
-            store_int(hits, found * 8, row)
+            si(hits, found, row)
             found = found + 1
         end
         i = i + 1
@@ -4267,7 +4176,7 @@ func hz_choices(src: Bytes, tree: Buffer, hits: Buffer, count: Int, verified: Bo
     var i: Int = 0
     while i < count do
         if i > 0 then out_s(",") end
-        hz_candidate(src, tree, load_int(hits, i * 8), verified, compact)
+        hz_candidate(src, tree, gi(hits, i), verified, compact)
         i = i + 1
     end
     out_ln("]}")
@@ -4335,7 +4244,7 @@ func hz_wubi(db: Buffer, key: Bytes, limit: Int) -> Int
     i = 0
     while i < 20992 and count < limit do
         if bit_and(bit_shr(load_int(db, l1 + i * 8), 16), 1048575) == code then
-            store_int(hits, count * 8, 19968 + i)
+            si(hits, count, 19968 + i)
             count = count + 1
         end
         i = i + 1
@@ -4347,7 +4256,7 @@ func hz_wubi(db: Buffer, key: Bytes, limit: Int) -> Int
     i = 0
     while i < count do
         if i > 0 then out_s(",") end
-        var size: Int = utf.encode_into(load_int(hits, i * 8), chars, 0)
+        var size: Int = utf.encode_into(gi(hits, i), chars, 0)
         out_s("{\"text\":")
         hz_json(buffer_bytes(chars, 0, size))
         out_s(",\"wubi\":")
@@ -4581,14 +4490,10 @@ func cmd_hzdoc_entry(ac: Int) -> Int
         if slen > 0 then
             pct = (wlen * 100) / slen
         end
-        out_s("HZDOC_ENCODE_OK chars=")
-        out_i(hzdoc.hzdoc_char_count(dst))
-        out_s(" utf8_bytes=")
-        out_i(slen)
-        out_s(" hzdoc_bytes=")
-        out_i(wlen)
-        out_s(" size_pct=")
-        out_i(pct)
+        out_kv("HZDOC_ENCODE_OK chars=", hzdoc.hzdoc_char_count(dst))
+        out_kv(" utf8_bytes=", slen)
+        out_kv(" hzdoc_bytes=", wlen)
+        out_kv(" size_pct=", pct)
         out_s(" out=")
         out_ln(out_p)
         return 0
@@ -4615,23 +4520,17 @@ func cmd_hzdoc_entry(ac: Int) -> Int
         if hzdoc.hzdoc_has_soa(ibuf) then
             has_s = 1
         end
-        out_s("HZDOC_INFO chars=")
-        out_i(hzdoc.hzdoc_char_count(ibuf))
-        out_s(" utf8_bytes=")
-        out_i(hzdoc.hzdoc_utf8_len(ibuf))
-        out_s(" hzdoc_bytes=")
-        out_i(hzdoc.hzdoc_total_bytes(ibuf))
-        out_s(" crc_ok=")
-        out_i(v_crc)
+        out_kv("HZDOC_INFO chars=", hzdoc.hzdoc_char_count(ibuf))
+        out_kv(" utf8_bytes=", hzdoc.hzdoc_utf8_len(ibuf))
+        out_kv(" hzdoc_bytes=", hzdoc.hzdoc_total_bytes(ibuf))
+        out_kv(" crc_ok=", v_crc)
         out_s(" sha256_ok=")
         if bit_and(load_int(ibuf, 8), hzdoc.HZDOC_FLAG_HAS_SHA256()) == 0 then
             out_s("absent")
         else
             out_i(v_sha)
         end
-        out_s(" has_soa=")
-        out_i(has_s)
-        out_ln("")
+        out_kvl(" has_soa=", has_s)
         if v_sha == 0 then return 65 end
         return 0
     end
@@ -5051,10 +4950,8 @@ func cmd_fix(fpath: Bytes, dry_run: Bool, lang_zh: Bool) -> Int
             out_s(cand)
             out_s("」（原因：")
             out_s(hz5_reason_zh(best_r))
-            out_s("，距离=")
-            out_i(best_d)
-            out_s("，替换 ")
-            out_i(nreps)
+            out_kv("，距离=", best_d)
+            out_kv("，替换 ", nreps)
             out_ln(" 处）")
         else
             out_s("  FIX ")
@@ -5063,11 +4960,8 @@ func cmd_fix(fpath: Bytes, dry_run: Bool, lang_zh: Bool) -> Int
             out_s(cand)
             out_s(" reason=")
             out_s(hz5_reason_en(best_r))
-            out_s(" dist=")
-            out_i(best_d)
-            out_s(" count=")
-            out_i(nreps)
-            out_ln("")
+            out_kv(" dist=", best_d)
+            out_kvl(" count=", nreps)
         end
         cur_src = next_src
         total_fixes = total_fixes + 1
@@ -5210,7 +5104,7 @@ end
 func dmn_cache_find(cache_keys: Buffer, cache_lens: Buffer, dig: Bytes) -> Int
     var slot: Int = 0
     while slot < DMN_CACHE_SLOTS() do
-        if load_int(cache_lens, slot * 8) > 0 then
+        if gi(cache_lens, slot) > 0 then
             var kb: Int = slot * 32
             var ok: Bool = true
             var i: Int = 0
@@ -5246,7 +5140,7 @@ func dmn_cache_put(
             next_s = 0
         end
         store_int(cache_meta, 0, next_s)
-        if load_int(cache_lens, slot * 8) == 0 then
+        if gi(cache_lens, slot) == 0 then
             store_int(cache_meta, 32, load_int(cache_meta, 32) + 1)
         end
     end
@@ -5257,7 +5151,7 @@ func dmn_cache_put(
         i = i + 1
     end
     dmn_buf_copy(cache_data, slot * DMN_CACHE_STRIDE(), bin_buf, 0, blen)
-    store_int(cache_lens, slot * 8, blen)
+    si(cache_lens, slot, blen)
     var jn: Int = byte_count(json_s)
     if jn > DMN_JSON_STRIDE() then
         jn = DMN_JSON_STRIDE()
@@ -5267,7 +5161,7 @@ func dmn_cache_put(
         buffer_set(cache_json, slot * DMN_JSON_STRIDE() + ji, byte_at(json_s, ji))
         ji = ji + 1
     end
-    store_int(cache_jlen, slot * 8, jn)
+    si(cache_jlen, slot, jn)
     return slot
 end
 
@@ -5442,7 +5336,7 @@ func daemon_handle_one(
         var blen_e: Int = 0
         if slot_e >= 0 then
             store_int(cache_meta, 16, load_int(cache_meta, 16) + 1)
-            blen_e = load_int(cache_lens, slot_e * 8)
+            blen_e = gi(cache_lens, slot_e)
             dmn_buf_copy(scratch_bin, 0, cache_data, slot_e * DMN_CACHE_STRIDE(), blen_e)
         else
             var sbuf_e: Buffer = buffer_new(wlen + 8)
@@ -5468,9 +5362,9 @@ func daemon_handle_one(
         end
         var dig_c: Bytes = sha.sha256_digest_buf_bytes(sbuf_c, 0, slen_c)
         var slot_c: Int = dmn_cache_find(cache_keys, cache_lens, dig_c)
-        if slot_c >= 0 and load_int(cache_jlen, slot_c * 8) > 0 then
+        if slot_c >= 0 and gi(cache_jlen, slot_c) > 0 then
             store_int(cache_meta, 16, load_int(cache_meta, 16) + 1)
-            var jn_c: Int = load_int(cache_jlen, slot_c * 8)
+            var jn_c: Int = gi(cache_jlen, slot_c)
             buffer_set(resp_buf, 0, to_byte(0))
             dmn_buf_copy(resp_buf, 1, cache_json, slot_c * DMN_JSON_STRIDE(), jn_c)
             return 1 + jn_c
@@ -5521,7 +5415,7 @@ func daemon_handle_one(
         var blen_r: Int = 0
         if slot_r >= 0 then
             store_int(cache_meta, 16, load_int(cache_meta, 16) + 1)
-            blen_r = load_int(cache_lens, slot_r * 8)
+            blen_r = gi(cache_lens, slot_r)
             dmn_buf_copy(scratch_bin, 0, cache_data, slot_r * DMN_CACHE_STRIDE(), blen_r)
         else
             var blb_r: Buffer = buffer_new(8)
@@ -5562,7 +5456,7 @@ func daemon_handle_one(
         var blen_b: Int = 0
         if slot_b >= 0 then
             store_int(cache_meta, 16, load_int(cache_meta, 16) + 1)
-            blen_b = load_int(cache_lens, slot_b * 8)
+            blen_b = gi(cache_lens, slot_b)
             dmn_buf_copy(scratch_bin, 0, cache_data, slot_b * DMN_CACHE_STRIDE(), blen_b)
         else
             var blb_b: Buffer = buffer_new(8)
@@ -5745,10 +5639,8 @@ func cmd_daemon_start(chan: Bytes, idle_secs: Int) -> Int
     end
     out_s("DAEMON_STARTED transport=ShmNsRing channel=")
     out_s(chan)
-    out_s(" pid=")
-    out_i(child_pid)
-    out_s(" idle_secs=")
-    out_i(idle_secs)
+    out_kv(" pid=", child_pid)
+    out_kv(" idle_secs=", idle_secs)
     out_s(" ")
     out_ln(buffer_bytes(tmp_rsp, 0, load_int(rlb, 0)))
     return 0
@@ -5889,8 +5781,7 @@ func cmd_daemon_ping(chan: Bytes) -> Int
     var t0: Int = monotonic_ns()
     if dmn_client_rpc(chan, DMN_OP_PING(), req_b, 0, rsp_b, rlb, 1000) == 0 then
         var rtt_us: Int = (monotonic_ns() - t0) / 1000
-        out_s("DAEMON_SHM_PONG rtt_us=")
-        out_i(rtt_us)
+        out_kv("DAEMON_SHM_PONG rtt_us=", rtt_us)
         out_s(" ")
         out_ln(buffer_bytes(rsp_b, 0, load_int(rlb, 0)))
         return 0
@@ -5905,13 +5796,9 @@ func cmd_daemon_ping(chan: Bytes) -> Int
     var plen: Int = jqn.jqn_pack_packet(pkt, jqn.MODE_6G_ZEROCOPY(), jqn.PKT_DATA(), 0, 1, 1, 0, 1, 0, payload, 0, 4)
     var meta72: Buffer = buffer_new(72)
     var vrc: Int = jqn.jqn_unpack_verify(pkt, plen, meta72)
-    out_s("DAEMON_JQN1_OK pkt_bytes=")
-    out_i(plen)
-    out_s(" verify_rc=")
-    out_i(vrc)
-    out_s(" cpus=")
-    out_i(cpu_count())
-    out_ln("")
+    out_kv("DAEMON_JQN1_OK pkt_bytes=", plen)
+    out_kv(" verify_rc=", vrc)
+    out_kvl(" cpus=", cpu_count())
     return vrc
 end
 
@@ -6171,8 +6058,7 @@ end
 func cmd_crypto_bench() -> Int
     var caps: Int = sha.cpu_caps()
     var tier: Int = ed.ed25519_active_tier()
-    out_s("CRYPTO_CAPS=")
-    out_i(caps)
+    out_kv("CRYPTO_CAPS=", caps)
     out_s(" FLAGS=[")
     if bit_and(caps, sha.CAP_BMI1()) != 0 then
         out_s("BMI1 ")
@@ -6198,9 +6084,7 @@ func cmd_crypto_bench() -> Int
     if bit_and(caps, sha.CAP_SSSE3_SSE41()) != 0 then
         out_s("SSSE3_SSE41")
     end
-    out_s("] ED25519_TIER=")
-    out_i(tier)
-    out_ln("")
+    out_kvl("] ED25519_TIER=", tier)
 
     # 1. NIST SHA-256 & SHA-512 bit-exact verification across all tiers
     var big: Buffer = buffer_new(20480)
@@ -6260,13 +6144,9 @@ func cmd_crypto_bench() -> Int
         i = i + 1
     end
     var ns_s512_bmi: Int = (monotonic_ns() - t0) / 20000
-    out_s("SHA256_20KB_NS shani=")
-    out_i(ns_s256_hw)
-    out_s(" wx_scalar=")
-    out_i(ns_s256_sc)
-    out_s(" | SHA512_256B_NS jit_bmi2=")
-    out_i(ns_s512_bmi)
-    out_ln("")
+    out_kv("SHA256_20KB_NS shani=", ns_s256_hw)
+    out_kv(" wx_scalar=", ns_s256_sc)
+    out_kvl(" | SHA512_256B_NS jit_bmi2=", ns_s512_bmi)
 
     # 2. RFC 8032 + Adversarial Ed25519 across ALL 3 tiers + Randomized Batch (16/32/64)
     var p1: Buffer = cb_h2b("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
@@ -6310,10 +6190,8 @@ func cmd_crypto_bench() -> Int
             i = i + 1
         end
         var ns_t: Int = (monotonic_ns() - t0) / 2000
-        out_s(" t")
-        out_i(tr)
-        out_s("=")
-        out_i(ns_t)
+        out_kv(" t", tr)
+        out_kv("=", ns_t)
         tr = tr + 1
     end
     out_ln("")
@@ -6331,21 +6209,21 @@ func cmd_crypto_bench() -> Int
         if rm == 0 then
             cb_cp(pubs, k * 32, p1, 0, 32)
             cb_cp(sigs, k * 64, s1, 0, 64)
-            store_int(moffs, k * 8, mp)
-            store_int(mlens, k * 8, 0)
+            si(moffs, k, mp)
+            si(mlens, k, 0)
         else
             if rm == 1 then
                 cb_cp(pubs, k * 32, p2, 0, 32)
                 cb_cp(sigs, k * 64, s2, 0, 64)
-                store_int(moffs, k * 8, mp)
-                store_int(mlens, k * 8, 1)
+                si(moffs, k, mp)
+                si(mlens, k, 1)
                 cb_cp(msgs, mp, m2, 0, 1)
                 mp = mp + 1
             else
                 cb_cp(pubs, k * 32, p3, 0, 32)
                 cb_cp(sigs, k * 64, s3, 0, 64)
-                store_int(moffs, k * 8, mp)
-                store_int(mlens, k * 8, 2)
+                si(moffs, k, mp)
+                si(mlens, k, 2)
                 cb_cp(msgs, mp, m3, 0, 2)
                 mp = mp + 2
             end
@@ -6382,15 +6260,279 @@ func cmd_crypto_bench() -> Int
             r = r + 1
         end
         var ns_ps: Int = ((monotonic_ns() - t0) / 100) / bn
-        out_s(" n")
-        out_i(bn)
-        out_s("=")
-        out_i(ns_ps)
+        out_kv(" n", bn)
+        out_kv("=", ns_ps)
         bn = bn * 2
     end
     out_ln("")
     out_ln("CRYPTO_BENCH_OK")
     return 0
+end
+
+func dlut_pred_ok(d: Buffer, po: Int, row: Buffer) -> Bool
+    var col: Int = to_int(buffer_get(d, po))
+    var op: Int = to_int(buffer_get(d, po + 1))
+    var rhs: Int = load_int(d, po + 8)
+    if op >= 8 then
+        rhs = gi(row, rhs)
+        op = op - 8
+    end
+    var lhs: Int = gi(row, col)
+    if op == 0 then return lhs == rhs end
+    if op == 1 then return lhs != rhs end
+    if op == 2 then return lhs < rhs end
+    if op == 3 then return lhs <= rhs end
+    if op == 4 then return lhs > rhs end
+    if op == 5 then return lhs >= rhs end
+    if op == 6 then return bit_and(lhs, rhs) != 0 end
+    return op == 7 and bit_and(lhs, rhs) == 0
+end
+
+func dlut_rule_ok(d: Buffer, r: Int, row: Buffer) -> Bool
+    var ro: Int = load_int(d, 80) + r * 32
+    var ps: Int = gi(d, ro / 8)
+    var pc: Int = gi(d, ro / 8 + 1)
+    var base: Int = load_int(d, 88)
+    var i: Int = 0
+    while i < pc do
+        if not dlut_pred_ok(d, base + (ps + i) * 16, row) then return false end
+        i = i + 1
+    end
+    return true
+end
+
+func dlut_eval_rid(d: Buffer, row: Buffer) -> Int
+    var nr: Int = dlut.dlut_n_rules(d)
+    var r: Int = 0
+    while r < nr do
+        if dlut_rule_ok(d, r, row) then return r end
+        r = r + 1
+    end
+    return nr
+end
+
+func dlut_dodge_pred(d: Buffer, po: Int, row: Buffer) -> Bool
+    var col: Int = to_int(buffer_get(d, po))
+    var op: Int = to_int(buffer_get(d, po + 1))
+    var imm: Int = load_int(d, po + 8)
+    var v: Int = gi(row, col)
+    if op == 0 or op == 3 then
+        v = imm + 1
+    else
+        if op == 1 or op == 2 or op == 4 then
+            v = imm
+        else
+            if op == 5 then
+                v = imm - 1
+            else
+                if op == 6 then
+                    v = bit_and(v, bit_xor(imm, -1))
+                else
+                    if op == 7 and imm != 0 then
+                        v = bit_or(v, bit_and(imm, 0 - imm))
+                    else
+                        return false
+                    end
+                end
+            end
+        end
+    end
+    si(row, col, v)
+    return true
+end
+
+func dlut_col_score(d: Buffer, col: Int, val: Int) -> Int
+    var nr: Int = dlut.dlut_n_rules(d)
+    var ro_b: Int = load_int(d, 80) / 8
+    var po_b: Int = load_int(d, 88)
+    var row: Buffer = buffer_new(128)
+    si(row, col, val)
+    var s: Int = 0
+    var r: Int = 0
+    while r < nr do
+        var ps: Int = gi(d, ro_b + r * 4)
+        var pc: Int = gi(d, ro_b + r * 4 + 1)
+        var i: Int = 0
+        while i < pc do
+            var po: Int = po_b + (ps + i) * 16
+            if to_int(buffer_get(d, po)) == col and to_int(buffer_get(d, po + 1)) < 8 and dlut_pred_ok(d, po, row) then s = s + 1 end
+            i = i + 1
+        end
+        r = r + 1
+    end
+    return s
+end
+
+func dlut_build_witness_rows(d: Buffer, n_in: Int, out_soa: Buffer, max_w: Int, hit_box: Buffer) -> Int
+    var nr: Int = dlut.dlut_n_rules(d)
+    var ro_w: Int = load_int(d, 80) / 8
+    var po_b: Int = load_int(d, 88)
+    var base: Buffer = buffer_new(128)
+    var row: Buffer = buffer_new(128)
+    var c: Int = 0
+    while c < n_in do
+        var bv: Int = 0
+        var bs: Int = dlut_col_score(d, c, 0)
+        if dlut_col_score(d, c, 1) < bs then
+            bs = dlut_col_score(d, c, 1)
+            bv = 1
+        end
+        if dlut_col_score(d, c, 500) < bs then bv = 500 end
+        si(base, c, bv)
+        c = c + 1
+    end
+    var lo_b: Buffer = buffer_new(128)
+    var hi_b: Buffer = buffer_new(128)
+    var rs_b: Buffer = buffer_new(128)
+    var rc_b: Buffer = buffer_new(128)
+    var wc: Int = 0
+    var hits: Int = 0
+    var r: Int = 0
+    while r <= nr and wc < max_w do
+        c = 0
+        while c < n_in do
+            si(row, c, gi(base, c))
+            si(lo_b, c, -1000000000000)
+            si(hi_b, c, 1000000000000)
+            si(rs_b, c, 0)
+            si(rc_b, c, 0)
+            c = c + 1
+        end
+        var ok: Bool = true
+        if r < nr then
+            var ps: Int = gi(d, ro_w + r * 4)
+            var pc: Int = gi(d, ro_w + r * 4 + 1)
+            var i: Int = 0
+            while i < pc do
+                var po: Int = po_b + (ps + i) * 16
+                var col: Int = to_int(buffer_get(d, po))
+                var op: Int = to_int(buffer_get(d, po + 1))
+                var imm: Int = load_int(d, po + 8)
+                if op < 8 then
+                    if op == 0 then
+                        si(lo_b, col, imm)
+                        si(hi_b, col, imm)
+                    end
+                    if op == 2 and imm - 1 < gi(hi_b, col) then si(hi_b, col, imm - 1) end
+                    if op == 3 and imm < gi(hi_b, col) then si(hi_b, col, imm) end
+                    if op == 4 and imm + 1 > gi(lo_b, col) then si(lo_b, col, imm + 1) end
+                    if op == 5 and imm > gi(lo_b, col) then si(lo_b, col, imm) end
+                    if op == 6 and imm != 0 then si(rs_b, col, bit_or(gi(rs_b, col), bit_and(imm, 0 - imm))) end
+                    if op == 7 then si(rc_b, col, bit_or(gi(rc_b, col), imm)) end
+                end
+                i = i + 1
+            end
+            c = 0
+            while c < n_in do
+                var lo2: Int = gi(lo_b, c)
+                var hi2: Int = gi(hi_b, c)
+                var rs: Int = gi(rs_b, c)
+                var rc: Int = gi(rc_b, c)
+                if lo2 > hi2 or bit_and(rs, rc) != 0 then
+                    ok = false
+                    break
+                end
+                var p: Int = gi(row, c)
+                if p < lo2 or p > hi2 or bit_and(p, rs) != rs or bit_and(p, rc) != 0 then
+                    p = 0
+                    if lo2 > -1000000000000 then p = lo2 end
+                    if lo2 > -1000000000000 and hi2 < 1000000000000 then p = lo2 + ((hi2 - lo2) / 2) end
+                    if rs != 0 then p = rs end
+                    p = bit_and(bit_or(p, rs), bit_xor(rc, -1))
+                    if p < lo2 then p = lo2 end
+                    if p > hi2 then p = hi2 end
+                    si(row, c, p)
+                end
+                c = c + 1
+            end
+            i = 0
+            while ok and i < pc do
+                var po2: Int = po_b + (ps + i) * 16
+                var col2: Int = to_int(buffer_get(d, po2))
+                var op2: Int = to_int(buffer_get(d, po2 + 1))
+                var imm2: Int = load_int(d, po2 + 8)
+                var lv: Int = gi(row, col2)
+                if op2 == 1 and lv == imm2 then
+                    if imm2 + 1 <= gi(hi_b, col2) then lv = imm2 + 1 else lv = imm2 - 1 end
+                    si(row, col2, lv)
+                end
+                if op2 >= 8 then
+                    var rv: Int = gi(row, imm2)
+                    var eo: Int = op2 - 8
+                    if eo == 0 then lv = rv end
+                    if eo == 1 and lv == rv then lv = rv + 1 end
+                    if eo == 2 and lv >= rv then lv = rv - 1 end
+                    if eo == 3 and lv > rv then lv = rv end
+                    if eo == 4 and lv <= rv then lv = rv + 1 end
+                    if eo == 5 and lv < rv then lv = rv end
+                    si(row, col2, lv)
+                end
+                i = i + 1
+            end
+        end
+        if ok then
+            var it: Int = 0
+            while it < 16 do
+                var got: Int = dlut_eval_rid(d, row)
+                if got >= r then break end
+                var bps: Int = gi(d, ro_w + got * 4)
+                var bpc: Int = gi(d, ro_w + got * 4 + 1)
+                var bi: Int = 0
+                var mv: Bool = false
+                while bi < bpc and not mv do
+                    var bpo: Int = po_b + (bps + bi) * 16
+                    var bc: Int = to_int(buffer_get(d, bpo))
+                    var old_v: Int = gi(row, bc)
+                    if dlut_dodge_pred(d, bpo, row) then
+                        if r == nr or dlut_rule_ok(d, r, row) then mv = true else si(row, bc, old_v) end
+                    end
+                    bi = bi + 1
+                end
+                if not mv then break end
+                it = it + 1
+            end
+            if dlut_eval_rid(d, row) == r then hits = hits + 1 end
+            c = 0
+            while c < n_in do
+                si(out_soa, c * max_w + wc, gi(row, c))
+                c = c + 1
+            end
+            wc = wc + 1
+        end
+        r = r + 1
+    end
+    si(hit_box, 0, hits)
+    return wc
+end
+
+func pcc_err_mismatch(tag: Bytes, row_i: Int, col_i: Int, v_a: Int, v_b: Int, in_aos: Buffer, n_in: Int) -> Unit
+    var m: Bytes = concat3(tag, " row=", concat3(int_bytes(row_i), " col=", int_bytes(col_i)))
+    m = concat3(m, " a=", concat3(int_bytes(v_a), " b=", int_bytes(v_b)))
+    m = concat2(m, " inputs=[")
+    var i: Int = 0
+    while i < n_in do
+        if i > 0 then m = concat2(m, ",") end
+        m = concat2(m, int_bytes(gi(in_aos, i)))
+        i = i + 1
+    end
+    err_ln(concat2(m, "]"))
+end
+
+func pcc_tsv_append_row(buf: Buffer, pos_in: Int, in_aos: Buffer, n_in: Int, out_vm: Buffer, n_out: Int) -> Int
+    var p: Int = pos_in
+    var i: Int = 0
+    while i < n_in do
+        if i > 0 then p = buf_append_bytes(buf, p, "\t") end
+        p = buf_append_bytes(buf, p, int_bytes(gi(in_aos, i)))
+        i = i + 1
+    end
+    var o: Int = 0
+    while o < n_out do
+        p = buf_append_bytes(buf, p, "\t")
+        p = buf_append_bytes(buf, p, int_bytes(gi(out_vm, o)))
+        o = o + 1
+    end
+    return buf_append_bytes(buf, p, "\t1\t1\n")
 end
 
 # ---- QI V2.6.0 NATIVE: Universal DLUT1 AVX-512F SIMD JIT + Live .jinpcc Proof Benchmark ----
@@ -6482,8 +6624,14 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
     var n_in: Int = dlut.dlut_n_inputs(d)
     var n_out: Int = dlut.dlut_n_outputs(d)
     var n_test: Int = 73
-    var in_soa_t: Buffer = buffer_new(n_in * n_test * 8 + 64)
-    var out_soa_t: Buffer = buffer_new(n_out * n_test * 8 + 64)
+    var max_wit: Int = dlut.dlut_n_rules(d) + 1
+    var wit_soa_t: Buffer = buffer_new(n_in * max_wit * 8 + 64)
+    var wit_hit_box: Buffer = buffer_new(8)
+    var n_wit: Int = dlut_build_witness_rows(d, n_in, wit_soa_t, max_wit, wit_hit_box)
+    var wit_hits: Int = load_int(wit_hit_box, 0)
+    var n_all: Int = n_test + n_wit
+    var in_soa_t: Buffer = buffer_new(n_in * n_all * 8 + 64)
+    var out_soa_t: Buffer = buffer_new(n_out * n_all * 8 + 64)
     var in_aos_t: Buffer = buffer_new(n_in * 8 + 16)
     var out_vm_t: Buffer = buffer_new(n_out * 8 + 16)
     var out_jit_t: Buffer = buffer_new(n_out * 8 + 16)
@@ -6493,7 +6641,6 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
     var cb_t: Buffer = buffer_new(8)
     buffer_set(cb_t, 0, to_byte(0))
 
-    # Populate 73 diverse edge-case + pseudorandom inputs across all columns (tests both 8-wide SIMD + 1-item tail!)
     var lcg: Int = 123456789
     var r_t: Int = 0
     while r_t < n_test do
@@ -6501,166 +6648,89 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
         while c_t < n_in do
             lcg = bit_and(lcg * 1103515245 + 12345, 2147483647)
             var v_gen: Int = lcg % 12
-            if c_t == 3 then
-                v_gen = (lcg % 11) * 1000
-            else
-                if c_t == 7 then
-                    v_gen = (lcg % 5) * 5000
-                else
-                    if c_t == 14 then
-                        v_gen = lcg % 2
-                    else
-                        if c_t == 15 then
-                            v_gen = (lcg % 6) * 400
-                        else
-                            if n_in == 2 then
-                                v_gen = lcg % 1000
-                            end
-                        end
-                    end
-                end
-            end
-            store_int(in_soa_t, c_t * n_test * 8 + r_t * 8, v_gen)
+            if c_t == 3 then v_gen = (lcg % 11) * 1000 end
+            if c_t == 7 then v_gen = (lcg % 5) * 5000 end
+            if c_t == 14 then v_gen = lcg % 2 end
+            if c_t == 15 then v_gen = (lcg % 6) * 400 end
+            if n_in == 2 then v_gen = lcg % 1000 end
+            store_int(in_soa_t, c_t * n_all * 8 + r_t * 8, v_gen)
             c_t = c_t + 1
         end
         r_t = r_t + 1
     end
+    var wc_p: Int = 0
+    while wc_p < n_in do
+        var wr_p: Int = 0
+        while wr_p < n_wit do
+            store_int(in_soa_t, wc_p * n_all * 8 + (n_test + wr_p) * 8, load_int(wit_soa_t, wc_p * max_wit * 8 + wr_p * 8))
+            wr_p = wr_p + 1
+        end
+        wc_p = wc_p + 1
+    end
     var p_in_ws: Buffer = buffer_new(16 * 8)
     var p_out_ws: Buffer = buffer_new(8 * 8)
     var a_ws: Buffer = buffer_new(32)
-    var _ex_t: Int = dlut.dlut_jit_exec_soa(djh, d, in_soa_t, out_soa_t, n_test, p_in_ws, p_out_ws, a_ws)
+    var _ex_t: Int = dlut.dlut_jit_exec_soa(djh, d, in_soa_t, out_soa_t, n_all, p_in_ws, p_out_ws, a_ws)
 
     var want_tsv: Bool = byte_count(export_tbl) > 0
     var tsv_buf: Buffer = buffer_new(16)
     var tsv_pos: Int = 0
     if want_tsv then
-        tsv_buf = buffer_new((n_in + n_out + 4) * 32 * (n_test + 2) + 1024)
+        tsv_buf = buffer_new((n_in + n_out + 4) * 32 * (n_all + 2) + 1024)
         var hi: Int = 0
         while hi < n_in do
-            if hi > 0 then
-                tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t")
-            end
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "in")
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(hi))
+            if hi > 0 then tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t") end
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, concat2("in", int_bytes(hi)))
             hi = hi + 1
         end
         var ho: Int = 0
         while ho < n_out do
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\tvm")
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(ho))
+            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, concat2("\tvm", int_bytes(ho)))
             ho = ho + 1
         end
         tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\tjit_eq\tsimd_eq\n")
     end
 
+    var has_sj: Bool = jit.jit_ok(s_jh)
     var parity_ok: Int = 0
+    var wit_ok: Int = 0
     r_t = 0
-    while r_t < n_test do
+    while r_t < n_all do
         var c_t2: Int = 0
         while c_t2 < n_in do
-            store_int(in_aos_t, c_t2 * 8, load_int(in_soa_t, c_t2 * n_test * 8 + r_t * 8))
+            si(in_aos_t, c_t2, load_int(in_soa_t, c_t2 * n_all * 8 + r_t * 8))
             c_t2 = c_t2 + 1
         end
-        var rc_vm: Int = kv.lybc_exec_pod(prog, vm_ws, fid, in_aos_t, 0, n_in * 8, out_vm_t, 0, n_out * 8, wb_t, 100000, 0, cb_t)
-        if rc_vm != 0 then
+        if kv.lybc_exec_pod(prog, vm_ws, fid, in_aos_t, 0, n_in * 8, out_vm_t, 0, n_out * 8, wb_t, 100000, 0, cb_t) != 0 then
             dlut.dlut_jit_free(djh)
-            err_ln(concat2("ERR: VM parity exec failed rc=", int_bytes(rc_vm)))
+            err_ln("ERR: VM parity exec failed")
             return 5
         end
-        var has_sj: Bool = jit.jit_ok(s_jh)
-        if has_sj then
-            var rc_sj: Int = jit.jit_exec_pod_batch(s_jh, 1, in_aos_t, n_in * 8, out_jit_t, n_out * 8, 100000, 0)
-            if rc_sj != 0 then
-                dlut.dlut_jit_free(djh)
-                err_ln("ERR: scalar JIT parity exec failed")
-                return 5
-            end
+        if has_sj and jit.jit_exec_pod_batch(s_jh, 1, in_aos_t, n_in * 8, out_jit_t, n_out * 8, 100000, 0) != 0 then
+            dlut.dlut_jit_free(djh)
+            err_ln("ERR: scalar JIT parity exec failed")
+            return 5
         end
         var o_t: Int = 0
-        var row_jit_eq: Int = 1
-        var row_simd_eq: Int = 1
         while o_t < n_out do
-            var v_vm: Int = load_int(out_vm_t, o_t * 8)
-            var v_simd: Int = load_int(out_soa_t, o_t * n_test * 8 + r_t * 8)
+            var v_vm: Int = gi(out_vm_t, o_t)
+            var v_simd: Int = load_int(out_soa_t, o_t * n_all * 8 + r_t * 8)
             if v_vm != v_simd then
-                row_simd_eq = 0
-                var mbuf: Buffer = buffer_new(n_in * 24 + 256)
-                var mp: Int = 0
-                mp = buf_append_bytes(mbuf, mp, "ERR: 3-WAY PARITY MISMATCH (VM vs SIMD) row=")
-                mp = buf_append_bytes(mbuf, mp, int_bytes(r_t))
-                mp = buf_append_bytes(mbuf, mp, " col=")
-                mp = buf_append_bytes(mbuf, mp, int_bytes(o_t))
-                mp = buf_append_bytes(mbuf, mp, " vm=")
-                mp = buf_append_bytes(mbuf, mp, int_bytes(v_vm))
-                mp = buf_append_bytes(mbuf, mp, " simd=")
-                mp = buf_append_bytes(mbuf, mp, int_bytes(v_simd))
-                mp = buf_append_bytes(mbuf, mp, " inputs=[")
-                var mi: Int = 0
-                while mi < n_in do
-                    if mi > 0 then
-                        mp = buf_append_bytes(mbuf, mp, ",")
-                    end
-                    mp = buf_append_bytes(mbuf, mp, int_bytes(load_int(in_aos_t, mi * 8)))
-                    mi = mi + 1
-                end
-                mp = buf_append_bytes(mbuf, mp, "]")
-                err_ln(buffer_bytes(mbuf, 0, mp))
+                pcc_err_mismatch("ERR: PARITY MISMATCH (VM vs SIMD)", r_t, o_t, v_vm, v_simd, in_aos_t, n_in)
                 dlut.dlut_jit_free(djh)
                 return 5
             end
-            if has_sj then
-                var v_jit: Int = load_int(out_jit_t, o_t * 8)
-                if v_jit != v_simd then
-                    row_jit_eq = 0
-                    var mbuf2: Buffer = buffer_new(n_in * 24 + 256)
-                    var mp2: Int = 0
-                    mp2 = buf_append_bytes(mbuf2, mp2, "ERR: 3-WAY PARITY MISMATCH (JIT vs SIMD) row=")
-                    mp2 = buf_append_bytes(mbuf2, mp2, int_bytes(r_t))
-                    mp2 = buf_append_bytes(mbuf2, mp2, " col=")
-                    mp2 = buf_append_bytes(mbuf2, mp2, int_bytes(o_t))
-                    mp2 = buf_append_bytes(mbuf2, mp2, " jit=")
-                    mp2 = buf_append_bytes(mbuf2, mp2, int_bytes(v_jit))
-                    mp2 = buf_append_bytes(mbuf2, mp2, " simd=")
-                    mp2 = buf_append_bytes(mbuf2, mp2, int_bytes(v_simd))
-                    mp2 = buf_append_bytes(mbuf2, mp2, " inputs=[")
-                    var mj: Int = 0
-                    while mj < n_in do
-                        if mj > 0 then
-                            mp2 = buf_append_bytes(mbuf2, mp2, ",")
-                        end
-                        mp2 = buf_append_bytes(mbuf2, mp2, int_bytes(load_int(in_aos_t, mj * 8)))
-                        mj = mj + 1
-                    end
-                    mp2 = buf_append_bytes(mbuf2, mp2, "]")
-                    err_ln(buffer_bytes(mbuf2, 0, mp2))
-                    dlut.dlut_jit_free(djh)
-                    return 5
-                end
+            if has_sj and gi(out_jit_t, o_t) != v_simd then
+                pcc_err_mismatch("ERR: PARITY MISMATCH (JIT vs SIMD)", r_t, o_t, gi(out_jit_t, o_t), v_simd, in_aos_t, n_in)
+                dlut.dlut_jit_free(djh)
+                return 5
             end
             o_t = o_t + 1
         end
         if want_tsv then
-            var ti: Int = 0
-            while ti < n_in do
-                if ti > 0 then
-                    tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t")
-                end
-                tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(load_int(in_aos_t, ti * 8)))
-                ti = ti + 1
-            end
-            var to: Int = 0
-            while to < n_out do
-                tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t")
-                tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(load_int(out_vm_t, to * 8)))
-                to = to + 1
-            end
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t")
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(row_jit_eq))
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\t")
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, int_bytes(row_simd_eq))
-            tsv_pos = buf_append_bytes(tsv_buf, tsv_pos, "\n")
+            tsv_pos = pcc_tsv_append_row(tsv_buf, tsv_pos, in_aos_t, n_in, out_vm_t, n_out)
         end
-        parity_ok = parity_ok + 1
+        if r_t < n_test then parity_ok = parity_ok + 1 else wit_ok = wit_ok + 1 end
         r_t = r_t + 1
     end
     if want_tsv then
@@ -6685,7 +6755,7 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
         var sr: Int = bi % n_test
         var bc: Int = 0
         while bc < n_in do
-            var vv: Int = load_int(in_soa_t, bc * n_test * 8 + sr * 8)
+            var vv: Int = load_int(in_soa_t, bc * n_all * 8 + sr * 8)
             store_int(in_soa_b, bc * bn * 8 + bi * 8, vv)
             store_int(in_aos_b, bi * n_in * 8 + bc * 8, vv)
             bc = bc + 1
@@ -6731,63 +6801,35 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
         sj_mrps = (tot_sj * 1000) / dt_sj_ns
     end
 
-    out_s("DLUT1_PCC_OK items=")
-    out_i(bn)
-    out_s(" simd_rounds=")
-    out_i(simd_iters)
-    out_s(" scalar_rounds=")
-    out_i(scalar_iters)
-    out_s(" inputs=")
-    out_i(n_in)
-    out_s(" outputs=")
-    out_i(n_out)
-    out_s(" rules=")
-    out_i(dlut.dlut_n_rules(d))
-    out_s(" preds=")
-    out_i(dlut.dlut_n_preds(d))
-    out_s(" out0_bounds=[")
-    out_i(dlut.dlut_min_out0(d))
-    out_s("..")
-    out_i(dlut.dlut_max_out0(d))
-    out_s("] avx512=")
-    if dlut.dlut_jit_is_avx512(djh) then
-        out_s("1")
-    else
-        out_s("0")
-    end
-    out_s(" code_bytes=")
-    out_i(dlut.dlut_jit_code_len(djh))
-    out_s(" lift_us=")
-    out_i(lift_us)
-    out_s(" jit_us=")
-    out_i(djit_us)
-    out_ln("")
-    out_s("  PCC_CERT bytes=")
-    out_i(pcc_len)
-    out_s(" sign_us=")
-    out_i(pcc_gen_us)
-    out_s(" verify_us=")
-    out_i(pcc_ver_us)
-    out_s(" tamper_3of3=PASS parity_3way=")
-    out_i(parity_ok)
-    out_s("/")
-    out_i(n_test)
-    out_ln("")
-    out_s("  SIMD_BATCH items_total=")
-    out_i(tot_simd)
-    out_s(" total_ns=")
-    out_i(dt_simd_ns)
-    out_s(" ns_per_batch=")
-    out_i(dt_simd_ns / rounds_simd)
-    out_ln("")
-    out_s("  THROUGHPUT_1T avx512_simd=")
-    out_i(simd_mrps)
-    out_s("M_RPS (")
-    out_i(simd_ps)
-    out_s(" ps/op) vs scalar_wx_jit=")
-    out_i(sj_mrps)
-    out_s("M_RPS (")
-    out_i(sj_ps)
+    out_kv("DLUT1_PCC_OK items=", bn)
+    out_kv(" simd_rounds=", simd_iters)
+    out_kv(" scalar_rounds=", scalar_iters)
+    out_kv(" inputs=", n_in)
+    out_kv(" outputs=", n_out)
+    out_kv(" rules=", dlut.dlut_n_rules(d))
+    out_kv(" preds=", dlut.dlut_n_preds(d))
+    out_kv(" out0_bounds=[", dlut.dlut_min_out0(d))
+    out_kv("..", dlut.dlut_max_out0(d))
+    if dlut.dlut_jit_is_avx512(djh) then out_s("] avx512=1") else out_s("] avx512=0") end
+    out_kv(" code_bytes=", dlut.dlut_jit_code_len(djh))
+    out_kv(" lift_us=", lift_us)
+    out_kv(" jit_us=", djit_us)
+    out_kv("\n  PCC_CERT bytes=", pcc_len)
+    out_kv(" sign_us=", pcc_gen_us)
+    out_kv(" verify_us=", pcc_ver_us)
+    out_kv(" tamper_3of3=PASS parity_3way=", parity_ok)
+    out_kv("/", n_test)
+    out_kv(" witness_arms=", wit_hits)
+    out_kv("/", max_wit)
+    out_kv(" witness_parity=", wit_ok)
+    out_kv("/", n_wit)
+    out_kv("\n  SIMD_BATCH items_total=", tot_simd)
+    out_kv(" total_ns=", dt_simd_ns)
+    out_kv(" ns_per_batch=", dt_simd_ns / rounds_simd)
+    out_kv("\n  THROUGHPUT_1T avx512_simd=", simd_mrps)
+    out_kv("M_RPS (", simd_ps)
+    out_kv(" ps/op) vs scalar_wx_jit=", sj_mrps)
+    out_kv("M_RPS (", sj_ps)
     out_s(" ps/op) speedup=")
     if simd_ps > 0 and sj_ps > 0 then
         out_i((sj_ps * 100) / simd_ps)
@@ -6892,28 +6934,17 @@ func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
     if byte_count(out_qpln) > 0 then
         var _wq: Int = fm.write_file_overwrite(out_qpln, buffer_bytes(pkt, 0, plen))
     end
-    out_s("QPLN1_OK bytes=")
-    out_i(plen)
-    out_s(" decision=")
-    out_i(load_int(dec48, 0))
-    out_s(" risk=")
-    out_i(load_int(dec48, 8))
-    out_s(" budget=")
-    out_i(load_int(dec48, 24))
-    out_s(" eff_action=")
-    out_i(act_c)
-    out_s(" eff_target=")
-    out_i(tgt_c)
-    out_s(" arg0=")
-    out_i(arg0_c)
-    out_s(" cap_mask=")
-    out_i(cap_mask)
-    out_s(" c8_wire=")
-    out_i(c8_wire)
-    out_s(" sign_us=")
-    out_i(sign_us)
-    out_s(" verify_us=")
-    out_i(ver_us)
+    out_kv("QPLN1_OK bytes=", plen)
+    out_kv(" decision=", load_int(dec48, 0))
+    out_kv(" risk=", load_int(dec48, 8))
+    out_kv(" budget=", load_int(dec48, 24))
+    out_kv(" eff_action=", act_c)
+    out_kv(" eff_target=", tgt_c)
+    out_kv(" arg0=", arg0_c)
+    out_kv(" cap_mask=", cap_mask)
+    out_kv(" c8_wire=", c8_wire)
+    out_kv(" sign_us=", sign_us)
+    out_kv(" verify_us=", ver_us)
     out_ln(" ed25519_verified=1")
     return 0
 end
@@ -7903,29 +7934,19 @@ func cmd_intent_ast(ac: Int) -> Int
         end
     else
         if byte_count(emit_qi) > 0 then
-            out_s("INTENT_AST_NO_EMIT node_kind=")
-            out_i(nkind)
+            out_kv("INTENT_AST_NO_EMIT node_kind=", nkind)
             out_ln(" (refused/abstained — no .qi written)")
         end
     end
-    out_s("INTENT_AST_OK kind=")
-    out_i(nkind)
-    out_s(" decision=")
-    out_i(dec_l)
-    out_s(" action=")
-    out_i(act_c)
-    out_s(" target=")
-    out_i(tgt_c)
-    out_s(" param=")
-    out_i(param_v)
-    out_s(" corrections=")
-    out_i(corr_c)
-    out_s(" ast_nodes=")
-    out_i(ast_n)
-    out_s(" flags=")
-    out_i(fl_v)
-    out_s(" compiled_ok=")
-    out_i(comp_ok)
+    out_kv("INTENT_AST_OK kind=", nkind)
+    out_kv(" decision=", dec_l)
+    out_kv(" action=", act_c)
+    out_kv(" target=", tgt_c)
+    out_kv(" param=", param_v)
+    out_kv(" corrections=", corr_c)
+    out_kv(" ast_nodes=", ast_n)
+    out_kv(" flags=", fl_v)
+    out_kv(" compiled_ok=", comp_ok)
     out_s(" norm=\"")
     out_s(ia_field_slice(hdr, 11))
     out_ln("\"")
@@ -8078,27 +8099,16 @@ func cmd_export_jqf1_intent_ast(spec_path: Bytes, out_path: Bytes) -> Int
     if byte_count(out_path) > 0 then
         var _wo: Int = fm.write_file_overwrite(out_path, buffer_bytes(out_buf, 0, total_b))
     end
-    out_s("JQF1_V2_AST_EXPORT records=")
-    out_i(recs)
-    out_s(" pass=")
-    out_i(pass_c)
-    out_s(" fail=")
-    out_i(fail_c)
-    out_s(" false_allow=")
-    out_i(false_allow)
-    out_s(" verified_ast=")
-    out_i(ver_ast_c)
-    out_s(" deny=")
-    out_i(deny_c)
-    out_s(" abstain=")
-    out_i(abst_c)
-    out_s(" llm=")
-    out_i(llm_c)
-    out_s(" avg_us=")
-    out_i(avg_us)
-    out_s(" bytes=")
-    out_i(total_b)
-    out_ln("")
+    out_kv("JQF1_V2_AST_EXPORT records=", recs)
+    out_kv(" pass=", pass_c)
+    out_kv(" fail=", fail_c)
+    out_kv(" false_allow=", false_allow)
+    out_kv(" verified_ast=", ver_ast_c)
+    out_kv(" deny=", deny_c)
+    out_kv(" abstain=", abst_c)
+    out_kv(" llm=", llm_c)
+    out_kv(" avg_us=", avg_us)
+    out_kvl(" bytes=", total_b)
     if fail_c > 0 or false_allow > 0 or recs == 0 then
         return 1
     end
@@ -8205,19 +8215,12 @@ func cmd_export_jqcr1(ac: Int) -> Int
                 if sl2 == 4 then v_llm = v_llm + 1 end
                 r2i = r2i + 1
             end
-            out_s("JQF1_V2_VERIFY_OK records=")
-            out_i(rcnt_n)
-            out_s(" verified_ast=")
-            out_i(v_ast)
-            out_s(" deny=")
-            out_i(v_deny)
-            out_s(" abstain=")
-            out_i(v_abs)
-            out_s(" llm=")
-            out_i(v_llm)
-            out_s(" bytes=")
-            out_i(vlen)
-            out_ln("")
+            out_kv("JQF1_V2_VERIFY_OK records=", rcnt_n)
+            out_kv(" verified_ast=", v_ast)
+            out_kv(" deny=", v_deny)
+            out_kv(" abstain=", v_abs)
+            out_kv(" llm=", v_llm)
+            out_kvl(" bytes=", vlen)
             return 0
         end
         var syn_tot: Int = 0
@@ -8229,15 +8232,10 @@ func cmd_export_jqcr1(ac: Int) -> Int
             ver_tot = ver_tot + load_int(vb, ro + 32)
             ri = ri + 1
         end
-        out_s("JQF1_VERIFY_OK records=")
-        out_i(rcnt_n)
-        out_s(" syntax_ok=")
-        out_i(syn_tot)
-        out_s(" verify_ok=")
-        out_i(ver_tot)
-        out_s(" bytes=")
-        out_i(vlen)
-        out_ln("")
+        out_kv("JQF1_VERIFY_OK records=", rcnt_n)
+        out_kv(" syntax_ok=", syn_tot)
+        out_kv(" verify_ok=", ver_tot)
+        out_kvl(" bytes=", vlen)
         return 0
     end
     if byte_count(in_path) == 0 or byte_count(out_path) == 0 then
@@ -8309,14 +8307,10 @@ func cmd_export_jqcr1(ac: Int) -> Int
     store_int(out_buf, 24, 0)
     sha.sha256_jit_buf_into(out_buf, 64, ridx * 64, out_buf, 32)
     var _wj: Int = fm.write_file_overwrite(out_path, buffer_bytes(out_buf, 0, total_b))
-    out_s("JQF1_EXPORT_OK records=")
-    out_i(ridx)
-    out_s(" syntax_ok=")
-    out_i(syn_sum)
-    out_s(" verify_ok=")
-    out_i(ver_sum)
-    out_s(" bytes=")
-    out_i(total_b)
+    out_kv("JQF1_EXPORT_OK records=", ridx)
+    out_kv(" syntax_ok=", syn_sum)
+    out_kv(" verify_ok=", ver_sum)
+    out_kv(" bytes=", total_b)
     out_s(" out=")
     out_ln(out_path)
     return 0
@@ -8421,18 +8415,12 @@ func cmd_jqc1_dispatch(ac: Int) -> Int
         end
         var _wo: Int = fm.write_file_overwrite(out_p, buffer_bytes(outb, 0, rsz))
         var out_flags: Int = jqc1.jqc1_get_u16_le(outb, 10)
-        out_s("JQC1_PACK_OK bytes=")
-        out_i(rsz)
-        out_s(" src_id=")
-        out_i(sid)
-        out_s(" doc_hash64=")
-        out_i(dh)
-        out_s(" val_split=")
-        out_i(bit_and(out_flags, 1))
-        out_s(" hdr_crc32c=")
-        out_i(jqc1.jqc1_get_u32_le(outb, 56))
-        out_s(" payload_crc32c=")
-        out_i(jqc1.jqc1_get_u32_le(outb, 60))
+        out_kv("JQC1_PACK_OK bytes=", rsz)
+        out_kv(" src_id=", sid)
+        out_kv(" doc_hash64=", dh)
+        out_kv(" val_split=", bit_and(out_flags, 1))
+        out_kv(" hdr_crc32c=", jqc1.jqc1_get_u32_le(outb, 56))
+        out_kv(" payload_crc32c=", jqc1.jqc1_get_u32_le(outb, 60))
         out_s(" out=")
         out_ln(out_p)
         return 0
@@ -8545,17 +8533,11 @@ func cmd_jqc1_dispatch(ac: Int) -> Int
             off = off + total_r
         end
         var _c0: Int = fm.mmap_close(mm)
-        out_s("JQC1_VERIFY_OK records=")
-        out_i(recs)
-        out_s(" bytes=")
-        out_i(fsz)
-        out_s(" val_split=")
-        out_i(val_cnt)
-        out_s(" neg_immune=")
-        out_i(neg_cnt)
-        out_s(" low_quality=")
-        out_i(low_q)
-        out_ln("")
+        out_kv("JQC1_VERIFY_OK records=", recs)
+        out_kv(" bytes=", fsz)
+        out_kv(" val_split=", val_cnt)
+        out_kv(" neg_immune=", neg_cnt)
+        out_kvl(" low_quality=", low_q)
         return 0
     end
     err_ln("Usage: qi-native jqc1 <pack|verify> ...")
@@ -8921,11 +8903,8 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         if json_v then
             out_ln(qc.qicart_v3_inspect_json_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, false))
         else
-            out_s("CART_V3_OK verified=1 zero_copy=1 version_seq=")
-            out_i(load_int(cb_c, 16))
-            out_s(" artifact_bytes=")
-            out_i(load_int(cb_c, 24))
-            out_ln("")
+            out_kv("CART_V3_OK verified=1 zero_copy=1 version_seq=", load_int(cb_c, 16))
+            out_kvl(" artifact_bytes=", load_int(cb_c, 24))
         end
         return 0
     end
@@ -8943,11 +8922,8 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
     if json_v then
         out_ln(qb.inspect_qicart_v2_json(jbytes))
     else
-        out_s("CART_OK verified=1 version_seq=")
-        out_i(qc.qicart_version_seq(vr_c))
-        out_s(" artifact_bytes=")
-        out_i(qc.qicart_artifact_len(vr_c))
-        out_ln("")
+        out_kv("CART_OK verified=1 version_seq=", qc.qicart_version_seq(vr_c))
+        out_kvl(" artifact_bytes=", qc.qicart_artifact_len(vr_c))
     end
     return 0
 end
@@ -9365,8 +9341,7 @@ func main() -> Int
         end
         out_s("BUILD_OK ver=")
         out_s(ver_b)
-        out_s(" bytes=")
-        out_i(blen_b)
+        out_kv(" bytes=", blen_b)
         out_s(" out=")
         out_ln(out_b)
         return 0
@@ -9620,9 +9595,7 @@ func main() -> Int
         if load_int(blb_au, 0) <= 0 then
             return 1
         end
-        out_s("AUDIT_OK bytes=")
-        out_i(load_int(blb_au, 0))
-        out_ln("")
+        out_kvl("AUDIT_OK bytes=", load_int(blb_au, 0))
         return 0
     end
     if str_eq(cmd, "intent") and ac >= 2 then

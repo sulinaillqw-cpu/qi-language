@@ -118,7 +118,7 @@ func MAX_TRANSCRIPTS() -> Int
     return 32
 end
 
-func ensure_state() -> Int
+unsafe func ensure_state() -> Int
     var p: Int = raw_global(8, 0, 0)
     if p != 0 then
         return p
@@ -299,7 +299,7 @@ end
 #   - Per-slot layout (64B cache-line aligned inside `st[192]`):
 #     [ 0] owner_tid   [ 8] vm_bin_raw   [16] bin_out_raw   [24] qibuf_cur   [32] bin_req_raw   [40] jit_tls_raw
 
-func get_tls_tbl(st: Buffer) -> Buffer
+unsafe func get_tls_tbl(st: Buffer) -> Buffer
     var p: Int = load_int(st, 192)
     if p != 0 then
         return raw_buffer_view(p)
@@ -307,7 +307,7 @@ func get_tls_tbl(st: Buffer) -> Buffer
     return st
 end
 
-func get_tls_slot(sa: Int, st: Buffer) -> Int
+unsafe func get_tls_slot(sa: Int, st: Buffer) -> Int
     var tbl_p: Int = load_int(st, 192)
     if tbl_p == 0 then
         return -1
@@ -458,7 +458,7 @@ func get_tls_slot(sa: Int, st: Buffer) -> Int
     return -1
 end
 
-func get_jit_tls_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
+unsafe func get_jit_tls_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
     if slot < 0 or slot >= 256 then
         return buffer_new(86272)
     end
@@ -480,7 +480,7 @@ func get_jit_tls_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
     return raw_buffer_view(jp)
 end
 
-func get_vm_bin_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
+unsafe func get_vm_bin_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
     if slot < 0 or slot >= 256 then
         return kv.vm_full_new_scaled(524288, 1)
     end
@@ -504,7 +504,7 @@ func get_vm_bin_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
     return raw_buffer_view(vp)
 end
 
-func get_bin_out_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
+unsafe func get_bin_out_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
     if slot < 0 or slot >= 256 then
         return buffer_new(131072)
     end
@@ -526,7 +526,7 @@ func get_bin_out_buf(sa: Int, st: Buffer, slot: Int) -> Buffer
     return raw_buffer_view(op)
 end
 
-func get_bin_req_buf(sa: Int, st: Buffer, slot: Int, need: Int) -> Buffer
+unsafe func get_bin_req_buf(sa: Int, st: Buffer, slot: Int, need: Int) -> Buffer
     if slot < 0 or slot >= 256 or need > 65500 then
         return buffer_new(need + 1)
     end
@@ -589,7 +589,7 @@ func write_sret3_fast(st: Buffer, sret_ptr: Int, p: Int, n: Int, cap: Int) -> Un
     write_u64_raw(sret_ptr + 16, cap)
 end
 
-func write_qibuf_buf_fast(sa: Int, st: Buffer, slot: Int, sret_ptr: Int, src: Buffer, n: Int) -> Int
+unsafe func write_qibuf_buf_fast(sa: Int, st: Buffer, slot: Int, sret_ptr: Int, src: Buffer, n: Int) -> Int
     if slot >= 0 and slot < 64 and n <= 4064 then
         var sb: Int = ensure_qibuf_slab(sa, st)
         if sb != 0 then
@@ -630,7 +630,7 @@ func write_qibuf_buf_fast(sa: Int, st: Buffer, slot: Int, sret_ptr: Int, src: Bu
     return write_qibuf_buf(sret_ptr, src, n)
 end
 
-func state_lock(state_addr: Int) -> Unit
+unsafe func state_lock(state_addr: Int) -> Unit
     var st: Buffer = raw_buffer_view(state_addr)
     var fn_p: Int = load_int(st, 128)
     if fn_p != 0 then
@@ -640,7 +640,7 @@ func state_lock(state_addr: Int) -> Unit
     end
 end
 
-func state_unlock(state_addr: Int) -> Unit
+unsafe func state_unlock(state_addr: Int) -> Unit
     var st: Buffer = raw_buffer_view(state_addr)
     var fn_p: Int = load_int(st, 136)
     if fn_p != 0 then
@@ -675,7 +675,7 @@ end
 
 # ---- Ultra-Fast Raw C Memory Helpers (0 LoadLibrary/FreeLibrary per call!) ----
 
-func read_u64_raw(addr: Int) -> Int
+unsafe func read_u64_raw(addr: Int) -> Int
     if addr == 0 then
         return 0
     end
@@ -692,7 +692,7 @@ func read_u64_raw(addr: Int) -> Int
     return bit_or(lo, bit_shl(hi, 32))
 end
 
-func write_u64_raw(addr: Int, val: Int) -> Unit
+unsafe func write_u64_raw(addr: Int, val: Int) -> Unit
     if addr == 0 then
         return
     end
@@ -750,7 +750,7 @@ func copy_raw_to_buf_fast(st: Buffer, dst: Buffer, src_addr: Int, n: Int) -> Uni
     var _c: Int = fm.os_copy_raw_to_buf(dst, 0, src_addr, n)
 end
 
-func read_bytes_from_raw(ptr: Int, len: Int) -> Bytes
+unsafe func read_bytes_from_raw(ptr: Int, len: Int) -> Bytes
     if ptr == 0 or len <= 0 then
         return ""
     end
@@ -1168,7 +1168,7 @@ func alloc_prog_mem_locked(st: Buffer, alloc_sz: Int, out_tag_box: Buffer) -> In
     return p
 end
 
-func persist_program_locked_core(state_addr: Int, art_buf: Buffer, art_len: Int, max_inst_cap: Int, timeout_cap: Int, ver_seq: Int, skip_sha: Bool, sha_hex: Bytes) -> Int
+unsafe func persist_program_locked_core(state_addr: Int, art_buf: Buffer, art_len: Int, max_inst_cap: Int, timeout_cap: Int, ver_seq: Int, skip_sha: Bool, sha_hex: Bytes) -> Int
     var prog: Buffer = kv.lybc_load_bytes(art_buf, art_len)
     if not kv.lybc_ok(prog) then
         return 0
@@ -1282,7 +1282,7 @@ export func qi_runtime_abi_version() -> Int
     return 1
 end
 
-export func qi_runtime_live_handle_count() -> Int
+export unsafe func qi_runtime_live_handle_count() -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return 0
@@ -1293,7 +1293,7 @@ end
 
 # `void qi_runtime_buffer_free(QiByteBuffer buf)`:
 # Win64 passes 24B struct by hidden pointer in a0 (rcx); Linux SysV passes on stack at a6!
-export func qi_runtime_buffer_free(a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int) -> Int
+export unsafe func qi_runtime_buffer_free(a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int) -> Int
     var ptr: Int = 0
     if host_target() == 1 then
         if a0 != 0 then
@@ -1374,7 +1374,7 @@ func try_load_qic_file(path: Bytes, out_len_box: Buffer) -> Buffer
     return read_file_to_buf(path, out_len_box)
 end
 
-func ensure_qic_compiler(sa: Int) -> Int
+unsafe func ensure_qic_compiler(sa: Int) -> Int
     var st: Buffer = raw_buffer_view(sa)
     var cached: Int = load_int(st, 152)
     if cached != 0 then
@@ -1438,7 +1438,7 @@ func ensure_qic_compiler(sa: Int) -> Int
     return os_p
 end
 
-func ensure_qic_aot_run_fn(sa: Int) -> Int
+unsafe func ensure_qic_aot_run_fn(sa: Int) -> Int
     var st: Buffer = raw_buffer_view(sa)
     var cached: Int = load_int(st, 240)
     if cached != 0 then
@@ -1482,7 +1482,7 @@ func ensure_qic_aot_run_fn(sa: Int) -> Int
     return cached
 end
 
-func compile_qi_src_to_lybc(sa: Int, src_buf: Buffer, src_len: Int, out_len_box: Buffer) -> Buffer
+unsafe func compile_qi_src_to_lybc(sa: Int, src_buf: Buffer, src_len: Int, out_len_box: Buffer) -> Buffer
     store_int(out_len_box, 0, -1)
     # Fast Native x86-64 AOT path (`qic_v2_aot.dll`, persistent TLS workspace -> microsecond in-process compile!)
     var run_fn: Int = ensure_qic_aot_run_fn(sa)
@@ -1558,7 +1558,7 @@ func compile_qi_src_to_lybc(sa: Int, src_buf: Buffer, src_len: Int, out_len_box:
     return out_bin
 end
 
-export func qi_runtime_set_compiler_path(path_ptr: Int, path_len: Int) -> Int
+export unsafe func qi_runtime_set_compiler_path(path_ptr: Int, path_len: Int) -> Int
     if path_ptr == 0 or path_len <= 0 or path_len >= 1024 then
         return 2
     end
@@ -1756,7 +1756,7 @@ func resolve_pubkey_csv(pub_raw: Bytes) -> Bytes
 end
 
 # `QiByteBuffer qi_runtime_load_qicart_v2_file_policy(path, path_len, pub, pub_len, revoked, revoked_len, min_ver_seq, perms, perms_len, handle_out)`
-export func qi_runtime_load_qicart_v3_policy(
+export unsafe func qi_runtime_load_qicart_v3_policy(
     sret: Int,
     path_ptr: Int, path_len: Int,
     pub_ptr: Int, pub_len: Int,
@@ -1841,7 +1841,7 @@ export func qi_runtime_load_signed_cartridge_file(
     return qi_runtime_load_qicart_v2_file(sret, path_ptr, path_len, pub_ptr, pub_len, 1, 0, 0, handle_out)
 end
 
-export func qi_runtime_program_free(prog_h: Int) -> Int
+export unsafe func qi_runtime_program_free(prog_h: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return 1
@@ -1874,7 +1874,7 @@ export func qi_runtime_program_free(prog_h: Int) -> Int
 end
 
 # `QiByteBuffer qi_runtime_bind_function(prog_h, fn_ptr, fn_len, sig_ptr, sig_len, fn_h_out)`
-export func qi_runtime_bind_function(
+export unsafe func qi_runtime_bind_function(
     sret: Int,
     prog_h: Int,
     fn_ptr: Int, fn_len: Int,
@@ -1981,7 +1981,7 @@ export func qi_runtime_bind_function(
     return write_qibuf_bytes(sret, concat3("{\"ok\":true,\"fn_handle\":", int_bytes(fh), concat3(",\"jit\":", int_bytes(jit_flag), "}")))
 end
 
-export func qi_runtime_function_free(fn_h: Int) -> Int
+export unsafe func qi_runtime_function_free(fn_h: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return 1
@@ -2011,7 +2011,7 @@ export func qi_runtime_function_free(fn_h: Int) -> Int
     return 0
 end
 
-export func qi_runtime_function_pod_layout(fn_h: Int, out_in_ptr: Int, out_out_ptr: Int) -> Int
+export unsafe func qi_runtime_function_pod_layout(fn_h: Int, out_in_ptr: Int, out_out_ptr: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return 1
@@ -2033,7 +2033,7 @@ end
 
 # ---- LOCK-FREE HOT PATH: POD Single & Batch Invocation (W^X Frame JIT -> VM fallback) ----
 
-export func qi_runtime_invoke_pod(
+export unsafe func qi_runtime_invoke_pod(
     fn_h: Int,
     in_ptr: Int, in_len: Int,
     out_ptr: Int, out_cap: Int, out_len_written: Int,
@@ -2101,7 +2101,7 @@ export func qi_runtime_invoke_pod(
     return vrc
 end
 
-export func qi_runtime_invoke_frame_batch(
+export unsafe func qi_runtime_invoke_frame_batch(
     fn_h: Int, count: Int,
     in_ptr: Int, in_len: Int,
     out_ptr: Int, out_cap: Int,
@@ -2188,7 +2188,7 @@ export func qi_runtime_invoke_frame_batch(
 end
 
 # ---- LOCK-FREE HOT PATH: `.lybc v17` Opaque `BytesView` + POD Invocation (100% C ABI parity with Rust!) ----
-export func qi_runtime_invoke_view(
+export unsafe func qi_runtime_invoke_view(
     fn_h: Int,
     pod_in_ptr: Int, pod_in_len: Int,
     views_ptr: Int, views_len: Int,
@@ -2378,7 +2378,7 @@ export func qi_runtime_invoke_view(
 end
 
 # ---- Official Chinese Five-State Projected-SoA + 4-Way SWAR C ABI Exports ----
-func ensure_hanzi5_dict(sa: Int) -> Int
+unsafe func ensure_hanzi5_dict(sa: Int) -> Int
     var st: Buffer = raw_buffer_view(sa)
     var dp: Int = load_int(st, 224)
     if dp != 0 then
@@ -2404,7 +2404,7 @@ func ensure_hanzi5_dict(sa: Int) -> Int
     return dp
 end
 
-func ensure_hanzi5_full(sa: Int) -> Int
+unsafe func ensure_hanzi5_full(sa: Int) -> Int
     var st: Buffer = raw_buffer_view(sa)
     var hp_raw: Int = load_int(st, 232)
     if hp_raw != 0 then
@@ -2427,7 +2427,7 @@ func ensure_hanzi5_full(sa: Int) -> Int
     return hp_raw
 end
 
-export func qi_runtime_hanzi5_intent(
+export unsafe func qi_runtime_hanzi5_intent(
     text_ptr: Int, text_len: Int,
     out_frame64_ptr: Int, out_meta64_ptr: Int
 ) -> Int
@@ -2463,7 +2463,7 @@ export func qi_runtime_hanzi5_intent(
     return 0
 end
 
-export func qi_runtime_hanzi5_intent_schema(
+export unsafe func qi_runtime_hanzi5_intent_schema(
     schema_ptr: Int, schema_len: Int,
     text_ptr: Int, text_len: Int,
     out_frame64_ptr: Int, out_meta64_ptr: Int
@@ -2508,7 +2508,7 @@ export func qi_runtime_hanzi5_intent_schema(
     return 0
 end
 
-export func qi_runtime_hanzi5_normalize(
+export unsafe func qi_runtime_hanzi5_normalize(
     in_ptr: Int, in_len: Int,
     out_ptr: Int, out_cap: Int,
     stats32_ptr: Int
@@ -2541,7 +2541,7 @@ export func qi_runtime_hanzi5_normalize(
     return olen
 end
 
-export func qi_runtime_hanzi5_encode_soa(
+export unsafe func qi_runtime_hanzi5_encode_soa(
     utf8_ptr: Int, n_chars: Int,
     out_id_ptr: Int, out_pyt_ptr: Int, out_wb_ptr: Int,
     pyt_only_mode: Int
@@ -2624,7 +2624,7 @@ end
 
 # ---- LOCK-FREE HOT PATH: Full `QI_BIN_ABI_V1` Invocation ----
 
-func exec_bin_on_prog(
+unsafe func exec_bin_on_prog(
     sret: Int, state_addr: Int, st: Buffer, po: Int, fn_id: Int,
     req_ptr: Int, req_len: Int, max_insts: Int, timeout_ms: Int, cancel_h: Int
 ) -> Int
@@ -2667,7 +2667,7 @@ func exec_bin_on_prog(
     return write_qibuf_buf_fast(state_addr, st, tslot, sret, out_b, load_int(wb, 0))
 end
 
-export func qi_runtime_invoke_bin(
+export unsafe func qi_runtime_invoke_bin(
     sret: Int,
     fn_h: Int,
     req_ptr: Int, req_len: Int,
@@ -2700,7 +2700,7 @@ end
 
 # ---- Cooperative Cancellation Tokens ----
 
-export func qi_runtime_cancel_token_create() -> Int
+export unsafe func qi_runtime_cancel_token_create() -> Int
     var sa: Int = ensure_state()
     if sa == 0 then
         return 0
@@ -2731,7 +2731,7 @@ export func qi_runtime_cancel_token_create() -> Int
     return pack_handle(slot, gen)
 end
 
-export func qi_runtime_cancel_token_cancel(cancel_h: Int) -> Int
+export unsafe func qi_runtime_cancel_token_cancel(cancel_h: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return 1
@@ -2749,7 +2749,7 @@ export func qi_runtime_cancel_token_cancel(cancel_h: Int) -> Int
     return 0
 end
 
-export func qi_runtime_cancel_token_is_cancelled(cancel_h: Int) -> Int
+export unsafe func qi_runtime_cancel_token_is_cancelled(cancel_h: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return -1
@@ -2766,7 +2766,7 @@ export func qi_runtime_cancel_token_is_cancelled(cancel_h: Int) -> Int
     return to_int(buffer_get(st, co + 16))
 end
 
-export func qi_runtime_cancel_token_free(cancel_h: Int) -> Int
+export unsafe func qi_runtime_cancel_token_free(cancel_h: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return 1
@@ -2857,7 +2857,7 @@ func find_tenant_off(st: Buffer, reg_idx: Int, tenant: Bytes, create_if_missing:
     return free_off
 end
 
-export func qi_runtime_registry_create() -> Int
+export unsafe func qi_runtime_registry_create() -> Int
     var sa: Int = ensure_state()
     if sa == 0 then
         return 0
@@ -2895,7 +2895,7 @@ export func qi_runtime_registry_create() -> Int
     return pack_handle(slot, gen)
 end
 
-export func qi_runtime_registry_deploy(sret: Int, reg_h: Int, req_ptr: Int, req_len: Int) -> Int
+export unsafe func qi_runtime_registry_deploy(sret: Int, reg_h: Int, req_ptr: Int, req_len: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 or req_ptr == 0 or req_len <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid arguments\"}")
@@ -2999,7 +2999,7 @@ export func qi_runtime_registry_deploy(sret: Int, reg_h: Int, req_ptr: Int, req_
     return write_qibuf_bytes(sret, concat3("{\"ok\":true,\"program_handle\":", int_bytes(new_ph), "}"))
 end
 
-export func qi_runtime_registry_set_policy(sret: Int, reg_h: Int, req_ptr: Int, req_len: Int) -> Int
+export unsafe func qi_runtime_registry_set_policy(sret: Int, reg_h: Int, req_ptr: Int, req_len: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 or req_ptr == 0 or req_len <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid arguments\"}")
@@ -3039,7 +3039,7 @@ export func qi_runtime_registry_set_policy(sret: Int, reg_h: Int, req_ptr: Int, 
     return write_qibuf_bytes(sret, "{\"ok\":true}")
 end
 
-export func qi_runtime_registry_rollback(sret: Int, reg_h: Int, tenant_ptr: Int, tenant_len: Int) -> Int
+export unsafe func qi_runtime_registry_rollback(sret: Int, reg_h: Int, tenant_ptr: Int, tenant_len: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid registry\"}")
@@ -3069,7 +3069,7 @@ export func qi_runtime_registry_rollback(sret: Int, reg_h: Int, tenant_ptr: Int,
     return write_qibuf_bytes(sret, concat3("{\"ok\":true,\"active_program_handle\":", int_bytes(prev), "}"))
 end
 
-func fnv1a_raw(ptr: Int, len: Int) -> Int
+unsafe func fnv1a_raw(ptr: Int, len: Int) -> Int
     # Overflow-free 48-bit polynomial hash (max intermediate 2^48 * 131 < 2^56 < 2^63 -> 0 overflow traps!)
     var h: Int = 2166136261
     var i: Int = 0
@@ -3080,7 +3080,7 @@ func fnv1a_raw(ptr: Int, len: Int) -> Int
     return h
 end
 
-func raw_eq_buf(ptr: Int, len: Int, st: Buffer, off: Int) -> Bool
+unsafe func raw_eq_buf(ptr: Int, len: Int, st: Buffer, off: Int) -> Bool
     var i: Int = 0
     while i < len do
         if raw_load_u8(ptr + i) != to_int(buffer_get(st, off + i)) then
@@ -3091,7 +3091,7 @@ func raw_eq_buf(ptr: Int, len: Int, st: Buffer, off: Int) -> Bool
     return true
 end
 
-export func qi_runtime_registry_invoke_pod(
+export unsafe func qi_runtime_registry_invoke_pod(
     reg_h: Int,
     tenant_ptr: Int, tenant_len: Int,
     fn_ptr: Int, fn_len: Int,
@@ -3342,7 +3342,7 @@ export func qi_runtime_registry_invoke_pod(
     return rc
 end
 
-export func qi_runtime_registry_invoke_bin(
+export unsafe func qi_runtime_registry_invoke_bin(
     sret: Int,
     reg_h: Int,
     tenant_ptr: Int, tenant_len: Int,
@@ -3385,7 +3385,7 @@ export func qi_runtime_registry_invoke_bin(
     return exec_bin_on_prog(sret, sa, st, po, fn_id, req_ptr, req_len, max_instructions, timeout_ms, cancel_h)
 end
 
-export func qi_runtime_registry_free(reg_h: Int) -> Int
+export unsafe func qi_runtime_registry_free(reg_h: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return 1
@@ -3447,7 +3447,7 @@ end
 #   Header [0]=count, [8]=cursor, [16]=write_pos (starts at 24)
 #   Each entry: [klen: i64][status: i64][out_len: i64][in_sha32: 32B][out_sha32: 32B][kbytes: klen][out_bytes: out_len]
 
-func alloc_transcript_locked(st: Buffer, mode: Int) -> Int
+unsafe func alloc_transcript_locked(st: Buffer, mode: Int) -> Int
     var slot: Int = -1
     var i: Int = 0
     while i < MAX_TRANSCRIPTS() do
@@ -3498,7 +3498,7 @@ func lookup_tr_off(st: Buffer, th: Int) -> Int
     return to
 end
 
-export func qi_runtime_transcript_create() -> Int
+export unsafe func qi_runtime_transcript_create() -> Int
     var sa: Int = ensure_state()
     if sa == 0 then
         return 0
@@ -3510,7 +3510,7 @@ export func qi_runtime_transcript_create() -> Int
     return th
 end
 
-export func qi_runtime_transcript_record_pod(
+export unsafe func qi_runtime_transcript_record_pod(
     th: Int,
     k_ptr: Int, k_len: Int,
     in_ptr: Int, in_len: Int,
@@ -3576,7 +3576,7 @@ func buf_append_bytes(dst: Buffer, pos: Int, s: Bytes) -> Int
     return pos + n
 end
 
-export func qi_runtime_transcript_flush_json(sret: Int, th: Int, out_path_ptr: Int, out_path_len: Int) -> Int
+export unsafe func qi_runtime_transcript_flush_json(sret: Int, th: Int, out_path_ptr: Int, out_path_len: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid handle\"}")
@@ -3638,7 +3638,7 @@ export func qi_runtime_transcript_flush_json(sret: Int, th: Int, out_path_ptr: I
 end
 
 # Parses a flushed transcript JSON into a replay transcript handle
-export func qi_runtime_transcript_open_replay_file(sret: Int, path_ptr: Int, path_len: Int, out_th_ptr: Int) -> Int
+export unsafe func qi_runtime_transcript_open_replay_file(sret: Int, path_ptr: Int, path_len: Int, out_th_ptr: Int) -> Int
     var sa: Int = ensure_state()
     if sa == 0 or path_ptr == 0 or path_len <= 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"invalid arguments\"}")
@@ -3726,7 +3726,7 @@ export func qi_runtime_transcript_open_replay_file(sret: Int, path_ptr: Int, pat
     return write_qibuf_bytes(sret, concat3("{\"ok\":true,\"transcript_handle\":", int_bytes(th), concat3(",\"entries\":", int_bytes(cnt), "}")))
 end
 
-export func qi_runtime_transcript_replay_pod(
+export unsafe func qi_runtime_transcript_replay_pod(
     th: Int,
     k_ptr: Int, k_len: Int,
     in_ptr: Int, in_len: Int,
@@ -3797,7 +3797,7 @@ export func qi_runtime_transcript_replay_pod(
     return sc
 end
 
-export func qi_runtime_transcript_free(th: Int) -> Int
+export unsafe func qi_runtime_transcript_free(th: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return 1
@@ -3903,7 +3903,7 @@ end
 #   [40] max_insts
 #   [48] out_passed         (written by worker)
 #   [56] out_failed         (written by worker)
-export func qi_runtime_replay_slice_worker(ctx_ptr: Int) -> Int
+export unsafe func qi_runtime_replay_slice_worker(ctx_ptr: Int) -> Int
     if ctx_ptr == 0 then
         return 1
     end
@@ -4023,7 +4023,7 @@ end
 #   [0]=prog_os, [8]=jsonl_os, [16]=byte_start, [24]=byte_end,
 #   [32]=in:default_fid / out:row_cnt, [40]=in:max_insts / out:first_err,
 #   [48]=out:passed, [56]=out:failed
-export func qi_runtime_replay_jsonl_worker(ctx_ptr: Int) -> Int
+export unsafe func qi_runtime_replay_jsonl_worker(ctx_ptr: Int) -> Int
     if ctx_ptr == 0 then
         return 1
     end
@@ -4064,7 +4064,7 @@ end
 #   [40] qic_fid            (fn_id of `compile_qi_to_lybc_hex` in `qic_v2.lybc`)
 #   [48] in:cache_pfx_os (0=no cache) / out:out_passed
 #   [56] out:out_failed
-export func qi_runtime_test_slice_worker(ctx_ptr: Int) -> Int
+export unsafe func qi_runtime_test_slice_worker(ctx_ptr: Int) -> Int
     if ctx_ptr == 0 then
         return 1
     end
@@ -4292,7 +4292,7 @@ end
 #   sigs_ptr: count * 64B packed Ed25519 signatures
 #   out_flags_ptr: optional (0 = all-or-nothing fast path; non-zero = writes count bytes 1/0 per item)
 # Returns: valid signature count (== count iff all valid), or -1 on invalid pointer/bounds arguments!
-export func qi_runtime_verify_ed25519_batch(
+export unsafe func qi_runtime_verify_ed25519_batch(
     count: Int,
     pubs_ptr: Int,
     msgs_ptr: Int,
@@ -4344,7 +4344,7 @@ end
 
 # ---- QI V2.6.0 NATIVE: Universal DLUT1 AVX-512F SIMD, Live .jinpcc, Ed25519 Sign & QPLN1 C ABI ----
 
-export func qi_runtime_ed25519_sign(
+export unsafe func qi_runtime_ed25519_sign(
     seed32_ptr: Int, msg_ptr: Int, msg_len: Int, out_pub32_ptr: Int, out_sig64_ptr: Int
 ) -> Int
     if seed32_ptr == 0 or out_pub32_ptr == 0 or out_sig64_ptr == 0 or msg_len < 0 or msg_len > 16777216 then
@@ -4370,7 +4370,7 @@ export func qi_runtime_ed25519_sign(
     return 0
 end
 
-export func qi_runtime_dlut_pcc_verify(pkt_ptr: Int, pkt_len: Int, pub32_ptr: Int) -> Int
+export unsafe func qi_runtime_dlut_pcc_verify(pkt_ptr: Int, pkt_len: Int, pub32_ptr: Int) -> Int
     if pkt_ptr == 0 or pub32_ptr == 0 or pkt_len < 148 or pkt_len > 16777216 then
         return -1
     end
@@ -4382,7 +4382,7 @@ export func qi_runtime_dlut_pcc_verify(pkt_ptr: Int, pkt_len: Int, pub32_ptr: In
     return dlut.dlut_pcc_verify(pkt, pkt_len, pub32)
 end
 
-export func qi_runtime_microplan_verify(pkt_ptr: Int, pkt_len: Int, pub32_ptr: Int) -> Int
+export unsafe func qi_runtime_microplan_verify(pkt_ptr: Int, pkt_len: Int, pub32_ptr: Int) -> Int
     if pkt_ptr == 0 or pub32_ptr == 0 or pkt_len < 208 or pkt_len > 1048576 then
         return -1
     end
@@ -4395,7 +4395,7 @@ export func qi_runtime_microplan_verify(pkt_ptr: Int, pkt_len: Int, pub32_ptr: I
 end
 
 # Lift any loaded `.lybc` program function -> Universal AVX-512F `DLUT1` SIMD -> Execute SoA batch -> Free RX page (0 leaks!)
-export func qi_runtime_dlut_exec_prog_soa(
+export unsafe func qi_runtime_dlut_exec_prog_soa(
     prog_h: Int, fn_name_ptr: Int, fn_name_len: Int,
     in_soa_ptr: Int, out_soa_ptr: Int, n_items: Int
 ) -> Int
@@ -4561,7 +4561,7 @@ export func qi_runtime_verify_qicart_v2_json(sret: Int, req_ptr: Int, req_len: I
     return write_qibuf_bytes(sret, qb.inspect_qicart_v2_json(cart_bytes))
 end
 
-export func qi_runtime_registry_metrics(sret: Int, reg_h: Int) -> Int
+export unsafe func qi_runtime_registry_metrics(sret: Int, reg_h: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
@@ -4614,7 +4614,7 @@ export func qi_runtime_registry_metrics(sret: Int, reg_h: Int) -> Int
     return write_qibuf_bytes(sret, bb.to_bytes(b))
 end
 
-export func qi_runtime_registry_audits(sret: Int, reg_h: Int, limit: Int) -> Int
+export unsafe func qi_runtime_registry_audits(sret: Int, reg_h: Int, limit: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
@@ -4643,7 +4643,7 @@ func lookup_vault_off(st: Buffer, vault_h: Int) -> Int
     return vo
 end
 
-export func qi_runtime_vault_create(max_resident_nodes: Int, max_resident_bytes: Int) -> Int
+export unsafe func qi_runtime_vault_create(max_resident_nodes: Int, max_resident_bytes: Int) -> Int
     var sa: Int = ensure_state()
     if sa == 0 then
         return -1
@@ -4680,7 +4680,7 @@ export func qi_runtime_vault_create(max_resident_nodes: Int, max_resident_bytes:
     return pack_handle(slot, gen)
 end
 
-export func qi_runtime_vault_register_artifact(
+export unsafe func qi_runtime_vault_register_artifact(
     vault_h: Int,
     node_id_ptr: Int, node_id_len: Int,
     fn_name_ptr: Int, fn_name_len: Int,
@@ -4708,7 +4708,7 @@ export func qi_runtime_vault_register_artifact(
     return rc
 end
 
-export func qi_runtime_vault_invoke_pod(
+export unsafe func qi_runtime_vault_invoke_pod(
     vault_h: Int,
     node_id_ptr: Int, node_id_len: Int,
     in_ptr: Int, in_len: Int,
@@ -4794,7 +4794,7 @@ export func qi_runtime_vault_invoke_pod(
     return vrc
 end
 
-export func qi_runtime_vault_metrics(sret: Int, vault_h: Int) -> Int
+export unsafe func qi_runtime_vault_metrics(sret: Int, vault_h: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":\"InvalidHandle\"}")
@@ -4811,7 +4811,7 @@ export func qi_runtime_vault_metrics(sret: Int, vault_h: Int) -> Int
     return write_qibuf_bytes(sret, js)
 end
 
-export func qi_runtime_vault_free(vault_h: Int) -> Int
+export unsafe func qi_runtime_vault_free(vault_h: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return 1
@@ -5003,7 +5003,7 @@ export func qi_runtime_describe_error(sret: Int, err_code: Int) -> Int
     return write_qibuf_bytes(sret, concat3("{\"code\":", int_bytes(err_code), ",\"name\":\"VM_ERR_UNKNOWN\",\"message\":\"unrecognized error code\"}"))
 end
 
-export func qi_runtime_diagnose_bin_call(sret: Int, fn_h: Int, req_ptr: Int, req_len: Int) -> Int
+export unsafe func qi_runtime_diagnose_bin_call(sret: Int, fn_h: Int, req_ptr: Int, req_len: Int) -> Int
     var sa: Int = raw_global(8, 0, 0)
     if sa == 0 then
         return write_qibuf_bytes(sret, "{\"ok\":false,\"code\":-900001,\"message\":\"runtime uninitialized\"}")

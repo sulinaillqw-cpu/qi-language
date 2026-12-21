@@ -10,5 +10,9 @@ export func aligned(size: Int) -> Buffer
     var offset: Int = bit_and(64 - bit_and(base + 16,63),63)
     store_int(owner,offset,size)
     store_int(owner,offset + 8,size)
-    return raw_buffer_view(base + offset)
+    var res: Buffer = owner
+    unsafe do
+        res = raw_buffer_view(base + offset)
+    end
+    return res
 end
