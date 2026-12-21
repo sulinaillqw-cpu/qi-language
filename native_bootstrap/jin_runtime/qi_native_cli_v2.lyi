@@ -267,7 +267,9 @@ func read_file_mode(path: Bytes, out_len_box: Buffer, shared: Bool) -> Buffer
                             store_int(buf_w,0,sz_w + 8)
                             store_int(buf_w,8,sz_w + 8)
                             var copied: Int = fm.os_copy_buf_to_raw(pages,buf_w,0,16)
-                            buf_w = raw_buffer_view(pages)
+                            unsafe do
+                                buf_w = raw_buffer_view(pages)
+                            end
                         else
                             buf_w = buffer_new(sz_w + 8)
                         end
@@ -1479,7 +1481,10 @@ func find_qic_aot_dll_path() -> Bytes
 end
 
 func ensure_qic_aot_run_fn() -> Int
-    var fn_p: Int = raw_global(12, 0, 0)
+    var fn_p: Int = 0
+    unsafe do
+        fn_p = raw_global(12, 0, 0)
+    end
     if fn_p != 0 then
         return fn_p
     end
@@ -1500,12 +1505,18 @@ func ensure_qic_aot_run_fn() -> Int
     if init_fn != 0 then
         var _ir: Int = c_call(init_fn, "q", buffer_new(8))
     end
-    var prev_fn: Int = raw_global_cas(12, 0, run_fn)
+    var prev_fn: Int = 0
+    unsafe do
+        prev_fn = raw_global_cas(12, 0, run_fn)
+    end
     if prev_fn != 0 then
         c_close(dh)
         return prev_fn
     end
-    var prev_dh: Int = raw_global_cas(11, 0, dh)
+    var prev_dh: Int = 0
+    unsafe do
+        prev_dh = raw_global_cas(11, 0, dh)
+    end
     if prev_dh != 0 then
         c_close(dh)
     end

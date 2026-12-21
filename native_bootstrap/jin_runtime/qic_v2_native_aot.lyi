@@ -55410,7 +55410,7 @@ export func qi_runtime_aot_abi_version() -> Int
     return 1
 end
 
-export func qi_runtime_aot_init() -> Int
+export unsafe func qi_runtime_aot_init() -> Int
     var sp_p: Int = raw_global(9, 0, 0)
     if sp_p == 0 then
         var pool: Buffer = aot_make_str_pool()
@@ -55471,7 +55471,7 @@ func aot_unlock(tls_p: Int, tv: Buffer) -> Unit
     end
 end
 
-func alloc_os_ws(dyn_cap: Int, scale: Int, out_alloc_box: Buffer) -> Int
+unsafe func alloc_os_ws(dyn_cap: Int, scale: Int, out_alloc_box: Buffer) -> Int
     var wb: Int = kv.aot_vm_calc_bytes(dyn_cap, scale)
     var asz: Int = wb + 32
     var os_p: Int = kv.os_alloc_pages(asz)
@@ -55487,7 +55487,7 @@ func alloc_os_ws(dyn_cap: Int, scale: Int, out_alloc_box: Buffer) -> Int
     return os_p
 end
 
-func get_tls_ws(need_tier: Int) -> Int
+unsafe func get_tls_ws(need_tier: Int) -> Int
     var tls_p: Int = raw_global(10, 0, 0)
     if tls_p == 0 then
         return 0
@@ -55595,7 +55595,7 @@ func aot_exec_mode(mode: Int, str_pool: Buffer, vm: Buffer, vb: Buffer, vlen: In
     return kv.aot_finish_str_ret(vm, r)
 end
 
-export func qi_runtime_aot_run_raw(mode: Int, src_ptr: Int, src_len: Int, out_ptr: Int, out_cap: Int, out_len_ptr: Int) -> Int
+export unsafe func qi_runtime_aot_run_raw(mode: Int, src_ptr: Int, src_len: Int, out_ptr: Int, out_cap: Int, out_len_ptr: Int) -> Int
     if src_ptr == 0 or src_len <= 0 or out_ptr == 0 or out_cap <= 0 then
         write_i64_raw(out_len_ptr, -1)
         return -1

@@ -18,7 +18,10 @@ extern "C.borrow" func lin_memcpy_to_buf(lib: Int, dst: CMutPtr, src: CInt64, n:
 extern "C.borrow" func lin_memcpy_from_buf(lib: Int, dst: CInt64, src: CPtr, n: CInt64) -> CInt64 "memcpy"
 
 export func os_lib_handle() -> Int
-    var cached: Int = raw_global(30, 0, 0)
+    var cached: Int = 0
+    unsafe do
+        cached = raw_global(30, 0, 0)
+    end
     if cached != 0 then
         return cached
     end
@@ -36,7 +39,10 @@ export func os_lib_handle() -> Int
         end
     end
     if lib != 0 then
-        var prev: Int = raw_global_cas(30, 0, lib)
+        var prev: Int = 0
+        unsafe do
+            prev = raw_global_cas(30, 0, lib)
+        end
         if prev != 0 then
             var _cl: Int = c_close(lib)
             return prev
