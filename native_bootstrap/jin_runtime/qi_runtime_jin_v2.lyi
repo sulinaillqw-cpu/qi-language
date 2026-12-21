@@ -5030,3 +5030,486 @@ export unsafe func qi_runtime_diagnose_bin_call(sret: Int, fn_h: Int, req_ptr: I
     var _j2: Int = bb.push_bytes(jb, "}")
     return write_qibuf_bytes(sret, bb.to_bytes(jb))
 end
+
+# =============================================================================
+# QI Single-Core Runtime Exports (`qi_runtime_rt_*`) — Slice 1: SHA / Ed25519 / .qicart
+# Dedicated internal ABI for `qi-native` via `qi_rt_client.lyi`.
+# Legacy 72 `qi_runtime_*` / `jin_pod_v1_*` / `lyi_cabi_*` exports stay untouched.
+# All functions take <= 6 Int arguments for clean Win64 + SysV AMD64 c_call ABI.
+# =============================================================================
+
+func rt_write_bytes_out(st: Buffer, s: Bytes, out_ptr: Int, out_cap: Int) -> Int
+    var n: Int = byte_count(s)
+    if out_ptr == 0 or out_cap < n then
+        return -2
+    end
+    if n > 0 then
+        var tmp: Buffer = buffer_new(n)
+        var i: Int = 0
+        while i < n do
+            buffer_set(tmp, i, byte_at(s, i))
+            i = i + 1
+        end
+        copy_buf_to_raw_fast(st, out_ptr, tmp, n)
+    end
+    return n
+end
+
+func rt_read_slice_bytes(src: Buffer, off: Int, len: Int) -> Bytes
+    if len <= 0 then
+        return ""
+    end
+    return buffer_bytes(src, off, len)
+end
+
+# tier: -1 = auto (sha256_jit_buf_into), 0/1/2 = explicit tier
+export unsafe func qi_runtime_rt_sha256_tier_raw(tier: Int, src_ptr: Int, src_len: Int, out32_ptr: Int) -> Int
+    if out32_ptr == 0 or src_len < 0 or src_len > 268435456 then
+        return -1
+    end
+    if src_len > 0 and src_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var src: Buffer = buffer_new(src_len + 1)
+    if src_len > 0 then
+        copy_raw_to_buf_fast(st, src, src_ptr, src_len)
+    end
+    var out32: Buffer = buffer_new(32)
+    if tier == -1 then
+        sha.sha256_jit_buf_into(src, 0, src_len, out32, 0)
+    else
+        var _rc: Int = sha.sha256_tier_buf_into(tier, src, 0, src_len, out32, 0)
+    end
+    copy_buf_to_raw_fast(st, out32_ptr, out32, 32)
+    return 0
+end
+
+# tier: -1 = auto (sha512_jit_buf_into), 0/1/2 = explicit tier
+export unsafe func qi_runtime_rt_sha512_tier_raw(tier: Int, src_ptr: Int, src_len: Int, out64_ptr: Int) -> Int
+    if out64_ptr == 0 or src_len < 0 or src_len > 268435456 then
+        return -1
+    end
+    if src_len > 0 and src_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var src: Buffer = buffer_new(src_len + 1)
+    if src_len > 0 then
+        copy_raw_to_buf_fast(st, src, src_ptr, src_len)
+    end
+    var out64: Buffer = buffer_new(64)
+    if tier == -1 then
+        sha.sha512_jit_buf_into(src, 0, src_len, out64, 0)
+    else
+        var _rc: Int = sha.sha512_tier_buf_into(tier, src, 0, src_len, out64, 0)
+    end
+    copy_buf_to_raw_fast(st, out64_ptr, out64, 64)
+    return 0
+end
+
+# Returns: 1=valid, 0=invalid, -1=bad args
+export unsafe func qi_runtime_rt_ed25519_verify_tier_raw(tier: Int, pub32_ptr: Int, msg_ptr: Int, msg_len: Int, sig64_ptr: Int) -> Int
+    if pub32_ptr == 0 or sig64_ptr == 0 or msg_len < 0 or msg_len > 67108864 then
+        return -1
+    end
+    if msg_len > 0 and msg_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var pub32: Buffer = buffer_new(32)
+    var sig64: Buffer = buffer_new(64)
+    var msg: Buffer = buffer_new(msg_len + 1)
+    copy_raw_to_buf_fast(st, pub32, pub32_ptr, 32)
+    copy_raw_to_buf_fast(st, sig64, sig64_ptr, 64)
+    if msg_len > 0 then
+        copy_raw_to_buf_fast(st, msg, msg_ptr, msg_len)
+    end
+    if ed.ed25519_verify_buf_tier(tier, pub32, 0, msg, 0, msg_len, sig64, 0) then
+        return 1
+    end
+    return 0
+end
+
+# Descriptor (56B): [0] count, [8] pubs_ptr, [16] msgs_ptr, [24] msgs_total_len, [32] moffs_ptr, [40] mlens_ptr, [48] sigs_ptr
+export unsafe func qi_runtime_rt_ed25519_batch_raw(req_ptr: Int, out_flags_ptr: Int) -> Int
+    if req_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(56)
+    copy_raw_to_buf_fast(st, req, req_ptr, 56)
+    var count: Int = load_int(req, 0)
+    var pubs_ptr: Int = load_int(req, 8)
+    var msgs_ptr: Int = load_int(req, 16)
+    var msgs_total_len: Int = load_int(req, 24)
+    var moffs_ptr: Int = load_int(req, 32)
+    var mlens_ptr: Int = load_int(req, 40)
+    var sigs_ptr: Int = load_int(req, 48)
+    if count < 0 or count > 4096 then
+        return -1
+    end
+    if count == 0 then
+        return 0
+    end
+    if pubs_ptr == 0 or sigs_ptr == 0 or moffs_ptr == 0 or mlens_ptr == 0 then
+        return -1
+    end
+    if msgs_total_len < 0 or msgs_total_len > 67108864 then
+        return -1
+    end
+    if msgs_total_len > 0 and msgs_ptr == 0 then
+        return -1
+    end
+    var pubs: Buffer = buffer_new(count * 32)
+    var sigs: Buffer = buffer_new(count * 64)
+    var moffs: Buffer = buffer_new(count * 8)
+    var mlens: Buffer = buffer_new(count * 8)
+    var msgs: Buffer = buffer_new(msgs_total_len + 1)
+    copy_raw_to_buf_fast(st, pubs, pubs_ptr, count * 32)
+    copy_raw_to_buf_fast(st, sigs, sigs_ptr, count * 64)
+    copy_raw_to_buf_fast(st, moffs, moffs_ptr, count * 8)
+    copy_raw_to_buf_fast(st, mlens, mlens_ptr, count * 8)
+    if msgs_total_len > 0 then
+        copy_raw_to_buf_fast(st, msgs, msgs_ptr, msgs_total_len)
+    end
+    if out_flags_ptr == 0 then
+        if ed.ed25519_verify_batch_fast(count, pubs, 0, msgs, moffs, mlens, sigs, 0) then
+            return count
+        end
+        return 0
+    end
+    var flags: Buffer = buffer_new(count)
+    var vc: Int = ed.ed25519_verify_batch_each(count, pubs, 0, msgs, moffs, mlens, sigs, 0, flags, 0)
+    copy_buf_to_raw_fast(st, out_flags_ptr, flags, count)
+    return vc
+end
+
+export unsafe func qi_runtime_rt_qicart_is_v3_raw(ptr: Int, len: Int) -> Int
+    if ptr == 0 or len < 320 then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return 0
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var hdr: Buffer = buffer_new(320)
+    copy_raw_to_buf_fast(st, hdr, ptr, 320)
+    if qc.qicart_is_v3_buf(hdr, 320) then
+        return 1
+    end
+    return 0
+end
+
+# Policy descriptor (72B + strings):
+#   [0] buf_ptr, [8] buf_len, [16] min_seq, [24] enforce_perms, [32] max_art, [40] allow_self,
+#   [48] pk_len, [56] rev_len, [64] perms_len, [72..] pk | rev | perms
+export unsafe func qi_runtime_rt_qicart_v3_verify_raw(req_ptr: Int, req_len: Int) -> Int
+    if req_ptr == 0 or req_len < 72 or req_len > 1048576 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(req_len)
+    copy_raw_to_buf_fast(st, req, req_ptr, req_len)
+    var buf_ptr: Int = load_int(req, 0)
+    var buf_len: Int = load_int(req, 8)
+    var min_seq: Int = load_int(req, 16)
+    var enf_p: Bool = load_int(req, 24) != 0
+    var max_art: Int = load_int(req, 32)
+    var allow_s: Bool = load_int(req, 40) != 0
+    var pk_len: Int = load_int(req, 48)
+    var rev_len: Int = load_int(req, 56)
+    var perms_len: Int = load_int(req, 64)
+    if buf_ptr == 0 or buf_len <= 0 or buf_len > 67108864 then
+        return 1
+    end
+    if pk_len < 0 or rev_len < 0 or perms_len < 0 or 72 + pk_len + rev_len + perms_len > req_len then
+        return -1
+    end
+    var cb: Buffer = buffer_new(buf_len + 16)
+    copy_raw_to_buf_fast(st, cb, buf_ptr, buf_len)
+    var pk_s: Bytes = rt_read_slice_bytes(req, 72, pk_len)
+    var rev_s: Bytes = rt_read_slice_bytes(req, 72 + pk_len, rev_len)
+    var perms_s: Bytes = rt_read_slice_bytes(req, 72 + pk_len + rev_len, perms_len)
+    return qc.qicart_v3_verify_buf_policy(cb, buf_len, pk_s, rev_s, min_seq, enf_p, perms_s, max_art, allow_s)
+end
+
+export unsafe func qi_runtime_rt_qicart_v3_inspect_raw(req_ptr: Int, req_len: Int, out_ptr: Int, out_cap: Int) -> Int
+    if req_ptr == 0 or req_len < 72 or req_len > 1048576 or out_ptr == 0 or out_cap <= 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(req_len)
+    copy_raw_to_buf_fast(st, req, req_ptr, req_len)
+    var buf_ptr: Int = load_int(req, 0)
+    var buf_len: Int = load_int(req, 8)
+    var min_seq: Int = load_int(req, 16)
+    var enf_p: Bool = load_int(req, 24) != 0
+    var allow_s: Bool = load_int(req, 40) != 0
+    var pk_len: Int = load_int(req, 48)
+    var rev_len: Int = load_int(req, 56)
+    var perms_len: Int = load_int(req, 64)
+    if buf_ptr == 0 or buf_len <= 0 or buf_len > 67108864 then
+        return -1
+    end
+    if pk_len < 0 or rev_len < 0 or perms_len < 0 or 72 + pk_len + rev_len + perms_len > req_len then
+        return -1
+    end
+    var cb: Buffer = buffer_new(buf_len + 16)
+    copy_raw_to_buf_fast(st, cb, buf_ptr, buf_len)
+    var pk_s: Bytes = rt_read_slice_bytes(req, 72, pk_len)
+    var rev_s: Bytes = rt_read_slice_bytes(req, 72 + pk_len, rev_len)
+    var perms_s: Bytes = rt_read_slice_bytes(req, 72 + pk_len + rev_len, perms_len)
+    var js: Bytes = qc.qicart_v3_inspect_json_policy(cb, buf_len, pk_s, rev_s, min_seq, enf_p, perms_s, allow_s)
+    return rt_write_bytes_out(st, js, out_ptr, out_cap)
+end
+
+# Pack v3 descriptor (96B + strings):
+#   [0] art_ptr, [8] art_len, [16] version_seq, [24] max_insts, [32] timeout_ms,
+#   [40] id_len, [48] ver_len, [56] entry_len, [64..95] seed32, [96..] id | ver | entry
+export unsafe func qi_runtime_rt_qicart_v3_pack_raw(req_ptr: Int, req_len: Int, out_ptr: Int, out_cap: Int) -> Int
+    if req_ptr == 0 or req_len < 96 or req_len > 1048576 or out_ptr == 0 or out_cap <= 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(req_len)
+    copy_raw_to_buf_fast(st, req, req_ptr, req_len)
+    var art_ptr: Int = load_int(req, 0)
+    var art_len: Int = load_int(req, 8)
+    var seq: Int = load_int(req, 16)
+    var max_i: Int = load_int(req, 24)
+    var tms: Int = load_int(req, 32)
+    var id_len: Int = load_int(req, 40)
+    var ver_len: Int = load_int(req, 48)
+    var ent_len: Int = load_int(req, 56)
+    if art_ptr == 0 or art_len <= 0 or art_len > 33554432 then
+        return -1
+    end
+    if id_len < 0 or ver_len < 0 or ent_len < 0 or 96 + id_len + ver_len + ent_len > req_len then
+        return -1
+    end
+    if out_cap < 320 + art_len then
+        return -2
+    end
+    var art_buf: Buffer = buffer_new(art_len)
+    copy_raw_to_buf_fast(st, art_buf, art_ptr, art_len)
+    var id_s: Bytes = rt_read_slice_bytes(req, 96, id_len)
+    var ver_s: Bytes = rt_read_slice_bytes(req, 96 + id_len, ver_len)
+    var ent_s: Bytes = rt_read_slice_bytes(req, 96 + id_len + ver_len, ent_len)
+    var v3_buf: Buffer = buffer_new(320 + art_len + 64)
+    var v3_len: Int = qc.qicart_v3_pack_into(id_s, ver_s, seq, ent_s, max_i, tms, art_buf, art_len, req, 64, v3_buf)
+    if v3_len <= 0 then
+        return v3_len
+    end
+    if v3_len > out_cap then
+        return -2
+    end
+    copy_buf_to_raw_fast(st, out_ptr, v3_buf, v3_len)
+    return v3_len
+end
+
+# Uses same 72B+ policy descriptor as qi_runtime_rt_qicart_v3_verify_raw.
+export unsafe func qi_runtime_rt_qicart_v2_verify_raw(req_ptr: Int, req_len: Int, out_seq_ptr: Int, out_artlen_ptr: Int) -> Int
+    if req_ptr == 0 or req_len < 72 or req_len > 1048576 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(req_len)
+    copy_raw_to_buf_fast(st, req, req_ptr, req_len)
+    var buf_ptr: Int = load_int(req, 0)
+    var buf_len: Int = load_int(req, 8)
+    var min_seq: Int = load_int(req, 16)
+    var enf_p: Bool = load_int(req, 24) != 0
+    var max_art: Int = load_int(req, 32)
+    var allow_s: Bool = load_int(req, 40) != 0
+    var pk_len: Int = load_int(req, 48)
+    var rev_len: Int = load_int(req, 56)
+    var perms_len: Int = load_int(req, 64)
+    if buf_ptr == 0 or buf_len <= 0 or buf_len > 67108864 then
+        return -1
+    end
+    if pk_len < 0 or rev_len < 0 or perms_len < 0 or 72 + pk_len + rev_len + perms_len > req_len then
+        return -1
+    end
+    var cb: Buffer = buffer_new(buf_len + 1)
+    copy_raw_to_buf_fast(st, cb, buf_ptr, buf_len)
+    var pk_s: Bytes = rt_read_slice_bytes(req, 72, pk_len)
+    var rev_s: Bytes = rt_read_slice_bytes(req, 72 + pk_len, rev_len)
+    var perms_s: Bytes = rt_read_slice_bytes(req, 72 + pk_len + rev_len, perms_len)
+    var pol: Buffer = qc.qicart_policy_new(pk_s, rev_s, min_seq, enf_p, perms_s, max_art, allow_s)
+    var vr: Buffer = qc.qicart_verify_buf(cb, buf_len, pol)
+    if out_seq_ptr != 0 then
+        var tmp_sq: Buffer = buffer_new(8)
+        store_int(tmp_sq, 0, qc.qicart_version_seq(vr))
+        copy_buf_to_raw_fast(st, out_seq_ptr, tmp_sq, 8)
+    end
+    if out_artlen_ptr != 0 then
+        var tmp_al: Buffer = buffer_new(8)
+        store_int(tmp_al, 0, qc.qicart_artifact_len(vr))
+        copy_buf_to_raw_fast(st, out_artlen_ptr, tmp_al, 8)
+    end
+    return qc.qicart_rc(vr)
+end
+
+export unsafe func qi_runtime_rt_qicart_v2_inspect_raw(cart_ptr: Int, cart_len: Int, out_ptr: Int, out_cap: Int) -> Int
+    if cart_ptr == 0 or cart_len <= 0 or cart_len > 67108864 or out_ptr == 0 or out_cap <= 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var cb: Buffer = buffer_new(cart_len)
+    copy_raw_to_buf_fast(st, cb, cart_ptr, cart_len)
+    var js: Bytes = qb.inspect_qicart_v2_json(buffer_bytes(cb, 0, cart_len))
+    return rt_write_bytes_out(st, js, out_ptr, out_cap)
+end
+
+# Pack v2 descriptor (128B + 11 concatenated strings):
+#   [0] art_ptr, [8] art_len, [16] seq, [24] max_i, [32] tms,
+#   [40..127] 11 x i64 lengths: id, name, author, version, domain, desc, tags, perms, entry, abi, sign_key_hex
+export unsafe func qi_runtime_rt_qicart_v2_pack_raw(req_ptr: Int, req_len: Int, out_ptr: Int, out_cap: Int, out_meta_ptr: Int, meta_cap: Int) -> Int
+    if req_ptr == 0 or req_len < 128 or req_len > 1048576 or out_ptr == 0 or out_cap <= 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(req_len)
+    copy_raw_to_buf_fast(st, req, req_ptr, req_len)
+    var art_ptr: Int = load_int(req, 0)
+    var art_len: Int = load_int(req, 8)
+    var seq: Int = load_int(req, 16)
+    var max_i: Int = load_int(req, 24)
+    var tms: Int = load_int(req, 32)
+    if art_ptr == 0 or art_len <= 0 or art_len > 33554432 then
+        return -1
+    end
+    var pos: Int = 128
+    var l_id: Int = load_int(req, 40)
+    var l_name: Int = load_int(req, 48)
+    var l_auth: Int = load_int(req, 56)
+    var l_ver: Int = load_int(req, 64)
+    var l_dom: Int = load_int(req, 72)
+    var l_desc: Int = load_int(req, 80)
+    var l_tags: Int = load_int(req, 88)
+    var l_perms: Int = load_int(req, 96)
+    var l_ent: Int = load_int(req, 104)
+    var l_abi: Int = load_int(req, 112)
+    var l_key: Int = load_int(req, 120)
+    if l_id < 0 or l_name < 0 or l_auth < 0 or l_ver < 0 or l_dom < 0 or l_desc < 0 or l_tags < 0 or l_perms < 0 or l_ent < 0 or l_abi < 0 or l_key < 0 then
+        return -1
+    end
+    var total_s: Int = l_id + l_name + l_auth + l_ver + l_dom + l_desc + l_tags + l_perms + l_ent + l_abi + l_key
+    if 128 + total_s > req_len then
+        return -1
+    end
+    var s_id: Bytes = rt_read_slice_bytes(req, pos, l_id)
+    pos = pos + l_id
+    var s_name: Bytes = rt_read_slice_bytes(req, pos, l_name)
+    pos = pos + l_name
+    var s_auth: Bytes = rt_read_slice_bytes(req, pos, l_auth)
+    pos = pos + l_auth
+    var s_ver: Bytes = rt_read_slice_bytes(req, pos, l_ver)
+    pos = pos + l_ver
+    var s_dom: Bytes = rt_read_slice_bytes(req, pos, l_dom)
+    pos = pos + l_dom
+    var s_desc: Bytes = rt_read_slice_bytes(req, pos, l_desc)
+    pos = pos + l_desc
+    var s_tags: Bytes = rt_read_slice_bytes(req, pos, l_tags)
+    pos = pos + l_tags
+    var s_perms: Bytes = rt_read_slice_bytes(req, pos, l_perms)
+    pos = pos + l_perms
+    var s_ent: Bytes = rt_read_slice_bytes(req, pos, l_ent)
+    pos = pos + l_ent
+    var s_abi: Bytes = rt_read_slice_bytes(req, pos, l_abi)
+    pos = pos + l_abi
+    var s_key: Bytes = rt_read_slice_bytes(req, pos, l_key)
+    var art_buf: Buffer = buffer_new(art_len)
+    copy_raw_to_buf_fast(st, art_buf, art_ptr, art_len)
+    var meta_b: Buffer = buffer_new(2048)
+    store_int(meta_b, 0, 0)
+    var cart_json: Bytes = qb.pack_qicart_v2(s_id, s_name, s_auth, s_ver, seq, s_dom, s_desc, s_tags, s_perms, s_ent, max_i, tms, s_abi, art_buf, art_len, s_key, meta_b)
+    if out_meta_ptr != 0 and meta_cap >= 8 then
+        var mlen: Int = load_int(meta_b, 0)
+        if mlen < 0 then
+            mlen = 0
+        end
+        if 8 + mlen > meta_cap then
+            mlen = meta_cap - 8
+            store_int(meta_b, 0, mlen)
+        end
+        copy_buf_to_raw_fast(st, out_meta_ptr, meta_b, 8 + mlen)
+    end
+    if byte_count(cart_json) == 0 then
+        return 0
+    end
+    return rt_write_bytes_out(st, cart_json, out_ptr, out_cap)
+end
+
+export unsafe func qi_runtime_rt_keygen_raw(out_ptr: Int, out_cap: Int) -> Int
+    if out_ptr == 0 or out_cap <= 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    return rt_write_bytes_out(st, qb.keygen_json(), out_ptr, out_cap)
+end
+
+export unsafe func qi_runtime_rt_parse_seed_hex_raw(src_ptr: Int, src_len: Int, out32_ptr: Int) -> Int
+    if src_ptr == 0 or src_len <= 0 or src_len > 4096 or out32_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var sb: Buffer = buffer_new(src_len)
+    copy_raw_to_buf_fast(st, sb, src_ptr, src_len)
+    var seed32: Buffer = buffer_new(32)
+    if not qb.parse_signing_seed_hex(buffer_bytes(sb, 0, src_len), seed32, 0) then
+        return 0
+    end
+    copy_buf_to_raw_fast(st, out32_ptr, seed32, 32)
+    return 1
+end

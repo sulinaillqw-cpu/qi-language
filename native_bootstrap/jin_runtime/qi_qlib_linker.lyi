@@ -21,7 +21,6 @@ module qi_qlib_linker version 1
 #   [24..27]  deps_off        [28..31]  deps_len
 # =============================================================================
 
-import sha from "std/qi_sha_jit_x64.lyi"
 import bb from "std/bytes_builder.lyi"
 
 func put_u16_le(b: Buffer, off: Int, v: Int) -> Unit

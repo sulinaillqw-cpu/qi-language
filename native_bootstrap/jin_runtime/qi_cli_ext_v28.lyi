@@ -16,8 +16,7 @@ import fs from "std/fs_os.lyi"
 import bb from "std/bytes_builder.lyi"
 import kv from "std/qi_vm_kernel_fast.lyi"
 import jit from "std/qi_v17_jit_x64.lyi"
-import qb from "./qi_qicart_builder.lyi"
-import qc from "std/qi_qicart_fast.lyi"
+import rt from "./qi_rt_client.lyi"
 import qmeta from "./qi_meta.lyi"
 
 extern "C.borrow" func k32_get_std_h(lib: Int, which: CInt32) -> CInt64 "GetStdHandle"
@@ -319,7 +318,7 @@ export func cmd_cartridge_keygen(priv_path: Bytes, pub_path: Bytes, force: Bool,
         err_ln("ERR: key file already exists (pass --force to overwrite)")
         return 1
     end
-    var kj: Bytes = qb.keygen_json()
+    var kj: Bytes = rt.keygen_json()
     if not contains(kj, "\"ok\":true") then
         err_ln(kj)
         return 1
@@ -372,11 +371,11 @@ export func cmd_cartridge_inspect(cpath: Bytes, as_json: Bool) -> Int
     var _r: Int = fm.mmap_read_into(mh, 0, buf, 0, sz)
     var _c: Int = fm.mmap_close(mh)
     var ij: Bytes = ""
-    var is_v3: Bool = qc.qicart_is_v3_buf(buf, sz)
+    var is_v3: Bool = rt.qicart_is_v3_buf(buf, sz)
     if is_v3 then
-        ij = qc.qicart_v3_inspect_json_policy(buf, sz, "", "", 1, false, "", true)
+        ij = rt.qicart_v3_inspect_json_policy(buf, sz, "", "", 1, false, "", true)
     else
-        ij = qb.inspect_qicart_v2_json(buffer_bytes(buf, 0, sz))
+        ij = rt.inspect_qicart_v2_json(buffer_bytes(buf, 0, sz))
     end
     if not contains(ij, "\"ok\":true") then
         err_ln(ij)

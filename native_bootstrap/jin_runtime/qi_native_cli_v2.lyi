@@ -11,9 +11,7 @@ import scan from "./qi_hanzi_scan.lyi"
 import columns from "./qi_columns.lyi"
 import fm from "std/file_mmap.lyi"
 import fs from "std/fs_os.lyi"
-import sha from "std/qi_sha_jit_x64.lyi"
-import ed from "std/qi_ed25519_jit_x64.lyi"
-import qc from "std/qi_qicart_fast.lyi"
+import rt from "./qi_rt_client.lyi"
 import hp from "std/jin_qi_vm_heap.lyi"
 import jqn from "std/jqn_transport.lyi"
 import nsr from "std/jin_ns_ring.lyi"
@@ -30,7 +28,6 @@ import hw from "./qi_hzdoc_world.lyi"
 import utf from "std/utf8.lyi"
 import proc from "std/process.lyi"
 import bb from "std/bytes_builder.lyi"
-import qb from "./qi_qicart_builder.lyi"
 import ext from "./qi_cli_ext_v28.lyi"
 import hsem from "./qi_hanzi5_semantic.lyi"
 import jqc1 from "./qi_jqc1_codec.lyi"
@@ -869,7 +866,7 @@ func compute_qic_sha32() -> Bytes
     if n <= 0 then
         return ""
     end
-    return sha.sha256_digest_buf_bytes(raw, 0, n)
+    return rt.sha256_digest_buf_bytes(raw, 0, n)
 end
 
 func load_verified_qlib(no_qlib: Bool, out_len_box: Buffer) -> Buffer
@@ -1815,7 +1812,7 @@ func qi_cache_key_for_buf(kind: Bytes, src_buf: Buffer, src_len: Int) -> Bytes
         buffer_set(hbuf, pos + i, buffer_get(src_buf, i))
         i = i + 1
     end
-    var dig: Bytes = sha.sha256_digest_buf_bytes(hbuf, 0, plen + src_len)
+    var dig: Bytes = rt.sha256_digest_buf_bytes(hbuf, 0, plen + src_len)
     return hex_enc32(dig)
 end
 
@@ -5301,7 +5298,7 @@ func daemon_handle_one(
         var expr: Bytes = buffer_bytes(req_buf, 0, req_len)
         var wrapped: Bytes = concat3("fun main() {\n    println(__fmt(", expr, "))\n}\n")
         var wlen: Int = byte_count(wrapped)
-        var dig_e: Bytes = sha.sha256_digest_bytes(wrapped)
+        var dig_e: Bytes = rt.sha256_digest_bytes(wrapped)
         var slot_e: Int = dmn_cache_find(cache_keys, cache_lens, dig_e)
         var blen_e: Int = 0
         if slot_e >= 0 then
@@ -5330,7 +5327,7 @@ func daemon_handle_one(
         if slen_c <= 0 then
             return dmn_write_resp(resp_buf, 2, "ERR: cannot read source")
         end
-        var dig_c: Bytes = sha.sha256_digest_buf_bytes(sbuf_c, 0, slen_c)
+        var dig_c: Bytes = rt.sha256_digest_buf_bytes(sbuf_c, 0, slen_c)
         var slot_c: Int = dmn_cache_find(cache_keys, cache_lens, dig_c)
         if slot_c >= 0 and gi(cache_jlen, slot_c) > 0 then
             store_int(cache_meta, 16, load_int(cache_meta, 16) + 1)
@@ -5380,7 +5377,7 @@ func daemon_handle_one(
         if slen_r <= 0 then
             return dmn_write_resp(resp_buf, 2, "ERR: cannot read source\n")
         end
-        var dig_r: Bytes = sha.sha256_digest_buf_bytes(sbuf_r, 0, slen_r)
+        var dig_r: Bytes = rt.sha256_digest_buf_bytes(sbuf_r, 0, slen_r)
         var slot_r: Int = dmn_cache_find(cache_keys, cache_lens, dig_r)
         var blen_r: Int = 0
         if slot_r >= 0 then
@@ -5421,7 +5418,7 @@ func daemon_handle_one(
         if slen_b <= 0 then
             return dmn_write_resp(resp_buf, 2, "ERR: cannot read source\n")
         end
-        var dig_b: Bytes = sha.sha256_digest_buf_bytes(sbuf_b, 0, slen_b)
+        var dig_b: Bytes = rt.sha256_digest_buf_bytes(sbuf_b, 0, slen_b)
         var slot_b: Int = dmn_cache_find(cache_keys, cache_lens, dig_b)
         var blen_b: Int = 0
         if slot_b >= 0 then
@@ -6026,32 +6023,32 @@ func cb_cp(dst: Buffer, doff: Int, src: Buffer, soff: Int, n: Int) -> Unit
 end
 
 func cmd_crypto_bench() -> Int
-    var caps: Int = sha.cpu_caps()
-    var tier: Int = ed.ed25519_active_tier()
+    var caps: Int = rt.cpu_caps()
+    var tier: Int = rt.ed25519_active_tier()
     out_kv("CRYPTO_CAPS=", caps)
     out_s(" FLAGS=[")
-    if bit_and(caps, sha.CAP_BMI1()) != 0 then
+    if bit_and(caps, rt.CAP_BMI1()) != 0 then
         out_s("BMI1 ")
     end
-    if bit_and(caps, sha.CAP_BMI2()) != 0 then
+    if bit_and(caps, rt.CAP_BMI2()) != 0 then
         out_s("BMI2 ")
     end
-    if bit_and(caps, sha.CAP_ADX()) != 0 then
+    if bit_and(caps, rt.CAP_ADX()) != 0 then
         out_s("ADX ")
     end
-    if bit_and(caps, sha.CAP_AVX2()) != 0 then
+    if bit_and(caps, rt.CAP_AVX2()) != 0 then
         out_s("AVX2 ")
     end
-    if bit_and(caps, sha.CAP_AVX512F()) != 0 then
+    if bit_and(caps, rt.CAP_AVX512F()) != 0 then
         out_s("AVX512F ")
     end
-    if bit_and(caps, sha.CAP_AVX512_IFMA_VL()) != 0 then
+    if bit_and(caps, rt.CAP_AVX512_IFMA_VL()) != 0 then
         out_s("AVX512_IFMA_VL ")
     end
-    if bit_and(caps, sha.CAP_SHA_NI()) != 0 then
+    if bit_and(caps, rt.CAP_SHA_NI()) != 0 then
         out_s("SHA_NI ")
     end
-    if bit_and(caps, sha.CAP_SSSE3_SSE41()) != 0 then
+    if bit_and(caps, rt.CAP_SSSE3_SSE41()) != 0 then
         out_s("SSSE3_SSE41")
     end
     out_kvl("] ED25519_TIER=", tier)
@@ -6066,9 +6063,9 @@ func cmd_crypto_bench() -> Int
     var r256: Buffer = buffer_new(32)
     var t256_2: Buffer = buffer_new(32)
     var t256_1: Buffer = buffer_new(32)
-    var _u0: Int = sha.sha256_tier_buf_into(0, big, 0, 20480, r256, 0)
-    var _u2: Int = sha.sha256_tier_buf_into(2, big, 0, 20480, t256_2, 0)
-    var _u1: Int = sha.sha256_tier_buf_into(1, big, 0, 20480, t256_1, 0)
+    var _u0: Int = rt.sha256_tier_buf_into(0, big, 0, 20480, r256, 0)
+    var _u2: Int = rt.sha256_tier_buf_into(2, big, 0, 20480, t256_2, 0)
+    var _u1: Int = rt.sha256_tier_buf_into(1, big, 0, 20480, t256_1, 0)
     i = 0
     while i < 32 do
         if to_int(buffer_get(r256, i)) != to_int(buffer_get(t256_2, i)) or to_int(buffer_get(r256, i)) != to_int(buffer_get(t256_1, i)) then
@@ -6080,9 +6077,9 @@ func cmd_crypto_bench() -> Int
     var r512: Buffer = buffer_new(64)
     var t512_2: Buffer = buffer_new(64)
     var t512_1: Buffer = buffer_new(64)
-    var _v0: Int = sha.sha512_tier_buf_into(0, big, 0, 256, r512, 0)
-    var _v2: Int = sha.sha512_tier_buf_into(2, big, 0, 256, t512_2, 0)
-    var _v1: Int = sha.sha512_tier_buf_into(1, big, 0, 256, t512_1, 0)
+    var _v0: Int = rt.sha512_tier_buf_into(0, big, 0, 256, r512, 0)
+    var _v2: Int = rt.sha512_tier_buf_into(2, big, 0, 256, t512_2, 0)
+    var _v1: Int = rt.sha512_tier_buf_into(1, big, 0, 256, t512_1, 0)
     i = 0
     while i < 64 do
         if to_int(buffer_get(r512, i)) != to_int(buffer_get(t512_2, i)) or to_int(buffer_get(r512, i)) != to_int(buffer_get(t512_1, i)) then
@@ -6096,21 +6093,21 @@ func cmd_crypto_bench() -> Int
     var t0: Int = monotonic_ns()
     i = 0
     while i < 2000 do
-        var _x: Int = sha.sha256_tier_buf_into(2, big, 0, 20480, t256_2, 0)
+        var _x: Int = rt.sha256_tier_buf_into(2, big, 0, 20480, t256_2, 0)
         i = i + 1
     end
     var ns_s256_hw: Int = (monotonic_ns() - t0) / 2000
     t0 = monotonic_ns()
     i = 0
     while i < 2000 do
-        var _x1: Int = sha.sha256_tier_buf_into(1, big, 0, 20480, t256_1, 0)
+        var _x1: Int = rt.sha256_tier_buf_into(1, big, 0, 20480, t256_1, 0)
         i = i + 1
     end
     var ns_s256_sc: Int = (monotonic_ns() - t0) / 2000
     t0 = monotonic_ns()
     i = 0
     while i < 20000 do
-        var _y2: Int = sha.sha512_tier_buf_into(2, big, 0, 256, t512_2, 0)
+        var _y2: Int = rt.sha512_tier_buf_into(2, big, 0, 256, t512_2, 0)
         i = i + 1
     end
     var ns_s512_bmi: Int = (monotonic_ns() - t0) / 20000
@@ -6134,11 +6131,11 @@ func cmd_crypto_bench() -> Int
 
     var tr: Int = 0
     while tr <= tier do
-        if not ed.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1, 0) or not ed.ed25519_verify_buf_tier(tr, p2, 0, m2, 0, 1, s2, 0) or not ed.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0) then
+        if not rt.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1, 0) or not rt.ed25519_verify_buf_tier(tr, p2, 0, m2, 0, 1, s2, 0) or not rt.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0) then
             err_ln(concat2("CRYPTO_FAIL: RFC8032 valid failed on tier ", int_bytes(tr)))
             return 1
         end
-        if ed.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1_bad, 0) or ed.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1_nc, 0) or ed.ed25519_verify_buf_tier(tr, p_inv, 0, m1, 0, 0, s1, 0) then
+        if rt.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1_bad, 0) or rt.ed25519_verify_buf_tier(tr, p1, 0, m1, 0, 0, s1_nc, 0) or rt.ed25519_verify_buf_tier(tr, p_inv, 0, m1, 0, 0, s1, 0) then
             err_ln(concat2("CRYPTO_FAIL: adversarial accepted on tier ", int_bytes(tr)))
             return 1
         end
@@ -6150,13 +6147,13 @@ func cmd_crypto_bench() -> Int
     while tr <= tier do
         var w: Int = 0
         while w < 20 do
-            var _okw: Bool = ed.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0)
+            var _okw: Bool = rt.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0)
             w = w + 1
         end
         t0 = monotonic_ns()
         i = 0
         while i < 2000 do
-            var _ok: Bool = ed.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0)
+            var _ok: Bool = rt.ed25519_verify_buf_tier(tr, p3, 0, m3, 0, 2, s3, 0)
             i = i + 1
         end
         var ns_t: Int = (monotonic_ns() - t0) / 2000
@@ -6200,19 +6197,19 @@ func cmd_crypto_bench() -> Int
         end
         k = k + 1
     end
-    if not ed.ed25519_verify_batch_fast(64, pubs, 0, msgs, moffs, mlens, sigs, 0) then
+    if not rt.ed25519_verify_batch_fast(64, pubs, 0, msgs, moffs, mlens, sigs, 0) then
         err_ln("CRYPTO_FAIL: valid batch 64 rejected")
         return 1
     end
     # Flip 1 bit in item 19 of 32 -> MUST reject & pinpoint!
     var ob: Int = to_int(buffer_get(sigs, 19 * 64 + 7))
     buffer_set(sigs, 19 * 64 + 7, to_byte(bit_xor(ob, 1)))
-    if ed.ed25519_verify_batch_fast(32, pubs, 0, msgs, moffs, mlens, sigs, 0) then
+    if rt.ed25519_verify_batch_fast(32, pubs, 0, msgs, moffs, mlens, sigs, 0) then
         err_ln("CRYPTO_FAIL: tampered batch 32 accepted")
         return 1
     end
     var fl: Buffer = buffer_new(32)
-    var vc: Int = ed.ed25519_verify_batch_each(32, pubs, 0, msgs, moffs, mlens, sigs, 0, fl, 0)
+    var vc: Int = rt.ed25519_verify_batch_each(32, pubs, 0, msgs, moffs, mlens, sigs, 0, fl, 0)
     buffer_set(sigs, 19 * 64 + 7, to_byte(ob))
     if vc != 31 or to_int(buffer_get(fl, 19)) != 0 then
         err_ln("CRYPTO_FAIL: tampered batch pinpoint mismatch")
@@ -6222,11 +6219,11 @@ func cmd_crypto_bench() -> Int
     out_s("ED25519_BATCH_AMORTIZED_NS")
     var bn: Int = 16
     while bn <= 64 do
-        var _wb: Bool = ed.ed25519_verify_batch_fast(bn, pubs, 0, msgs, moffs, mlens, sigs, 0)
+        var _wb: Bool = rt.ed25519_verify_batch_fast(bn, pubs, 0, msgs, moffs, mlens, sigs, 0)
         t0 = monotonic_ns()
         var r: Int = 0
         while r < 100 do
-            var _okb: Bool = ed.ed25519_verify_batch_fast(bn, pubs, 0, msgs, moffs, mlens, sigs, 0)
+            var _okb: Bool = rt.ed25519_verify_batch_fast(bn, pubs, 0, msgs, moffs, mlens, sigs, 0)
             r = r + 1
         end
         var ns_ps: Int = ((monotonic_ns() - t0) / 100) / bn
@@ -7471,7 +7468,7 @@ func cmd_mcp() -> Int
             end
             if str_eq(tname, "qi_cartridge_inspect") then
                 var cp_m: Bytes = ext.json_extract_str(line, "path")
-                var ij_m: Bytes = qb.inspect_qicart_v2_json(read_file_bytes(cp_m))
+                var ij_m: Bytes = rt.inspect_qicart_v2_json(read_file_bytes(cp_m))
                 mcp_reply_text(id_raw, ij_m, not starts_with(ij_m, "{\"ok\":true"))
                 continue
             end
@@ -7651,7 +7648,7 @@ func jqcr1_compile_one_into(qic_prog: Buffer, path: Bytes, rec_idx: Int, mod_id:
     var sha_lo: Int = 0
     if flen_f >= 0 then
         var d32_f: Buffer = buffer_new(32)
-        sha.sha256_jit_buf_into(rbuf_f, 0, flen_f, d32_f, 0)
+        rt.sha256_jit_buf_into(rbuf_f, 0, flen_f, d32_f, 0)
         sha_lo = load_int(d32_f, 0)
     end
     var slb: Buffer = buffer_new(8)
@@ -8097,7 +8094,7 @@ func cmd_export_jqf1_intent_ast(spec_path: Bytes, out_path: Bytes) -> Int
     jqcr1_put_u32_le(out_buf, 12, 64)
     store_int(out_buf, 16, recs)
     store_int(out_buf, 24, 0)
-    sha.sha256_jit_buf_into(out_buf, 64, recs * 64, out_buf, 32)
+    rt.sha256_jit_buf_into(out_buf, 64, recs * 64, out_buf, 32)
     if byte_count(out_path) > 0 then
         var _wo: Int = fm.write_file_overwrite(out_path, buffer_bytes(out_buf, 0, total_b))
     end
@@ -8190,7 +8187,7 @@ func cmd_export_jqcr1(ac: Int) -> Int
             return 1
         end
         var dig_v: Buffer = buffer_new(32)
-        sha.sha256_jit_buf_into(vb, 64, rcnt_n * 64, dig_v, 0)
+        rt.sha256_jit_buf_into(vb, 64, rcnt_n * 64, dig_v, 0)
         var diff_v: Int = 0
         var di: Int = 0
         while di < 32 do
@@ -8307,7 +8304,7 @@ func cmd_export_jqcr1(ac: Int) -> Int
     jqcr1_put_u32_le(out_buf, 12, 64)
     store_int(out_buf, 16, ridx)
     store_int(out_buf, 24, 0)
-    sha.sha256_jit_buf_into(out_buf, 64, ridx * 64, out_buf, 32)
+    rt.sha256_jit_buf_into(out_buf, 64, ridx * 64, out_buf, 32)
     var _wj: Int = fm.write_file_overwrite(out_path, buffer_bytes(out_buf, 0, total_b))
     out_kv("JQF1_EXPORT_OK records=", ridx)
     out_kv(" syntax_ok=", syn_sum)
@@ -8769,12 +8766,12 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         end
         if str_eq(c_fmt, "v3") or str_eq(c_fmt, "bin") or str_eq(c_fmt, "binary") then
             var seed32_v3: Buffer = buffer_new(32)
-            if not qb.parse_signing_seed_hex(key_hex, seed32_v3, 0) then
+            if not rt.parse_signing_seed_hex(key_hex, seed32_v3, 0) then
                 err_ln("ERR: invalid Ed25519 signing key for .qicart v3")
                 return 4
             end
             var v3_buf: Buffer = buffer_new(320 + art_len + 64)
-            var v3_len: Int = qc.qicart_v3_pack_into(c_id, c_ver, c_seq, c_entry, c_max_i, c_tms, art_buf, art_len, seed32_v3, 0, v3_buf)
+            var v3_len: Int = rt.qicart_v3_pack_into(c_id, c_ver, c_seq, c_entry, c_max_i, c_tms, art_buf, art_len, seed32_v3, 0, v3_buf)
             if v3_len <= 0 then
                 err_ln("ERR: failed to sign/verify .qicart v3 binary container")
                 return 4
@@ -8784,7 +8781,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
                 return 4
             end
             if c_json then
-                out_ln(qc.qicart_v3_inspect_json_policy(v3_buf, v3_len, "", "", c_seq, false, "", true))
+                out_ln(rt.qicart_v3_inspect_json_policy(v3_buf, v3_len, "", "", c_seq, false, "", true))
             else
                 out_ln(concat3("CART_V3_PACK_OK out=", c_out, concat3(" id=", c_id, concat3(" version=", c_ver, concat3(" bytes=", int_bytes(v3_len), " format=v3-binary-zerocopy")))))
             end
@@ -8792,7 +8789,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         end
         var meta_b: Buffer = buffer_new(2048)
         store_int(meta_b, 0, 0)
-        var cart_json: Bytes = qb.pack_qicart_v2(c_id, c_name, c_author, c_ver, c_seq, c_dom, c_desc, c_tags, c_perms, c_entry, c_max_i, c_tms, c_abi, art_buf, art_len, key_hex, meta_b)
+        var cart_json: Bytes = rt.pack_qicart_v2(c_id, c_name, c_author, c_ver, c_seq, c_dom, c_desc, c_tags, c_perms, c_entry, c_max_i, c_tms, c_abi, art_buf, art_len, key_hex, meta_b)
         if byte_count(cart_json) == 0 then
             err_ln("ERR: failed to sign/verify .qicart v2 (check key, id/version slugs, permissions)")
             return 4
@@ -8877,7 +8874,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         pk_hex = read_file_bytes(pk_arg)
     end
     var enf_p_c: Bool = byte_count(perms_arg) > 0
-    if qc.qicart_is_v3_buf(cb_c, clen_c) then
+    if rt.qicart_is_v3_buf(cb_c, clen_c) then
         # Trim whitespace/newlines on pk_hex if loaded from file
         var pk_len_t: Int = byte_count(pk_hex)
         while pk_len_t > 0 and (to_int(byte_at(pk_hex, pk_len_t - 1)) == 10 or to_int(byte_at(pk_hex, pk_len_t - 1)) == 13 or to_int(byte_at(pk_hex, pk_len_t - 1)) == 32) do
@@ -8893,7 +8890,7 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
             end
             pk_clean = buffer_bytes(pb_c, 0, pk_len_t)
         end
-        var vrc3: Int = qc.qicart_v3_verify_buf_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, 33554432, false)
+        var vrc3: Int = rt.qicart_v3_verify_buf_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, 33554432, false)
         if vrc3 != 0 then
             if json_v then
                 out_ln(concat3("{\"ok\":false,\"schema_version\":3,\"rc\":", int_bytes(vrc3), "}"))
@@ -8903,16 +8900,15 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
             return 1
         end
         if json_v then
-            out_ln(qc.qicart_v3_inspect_json_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, false))
+            out_ln(rt.qicart_v3_inspect_json_policy(cb_c, clen_c, pk_clean, revoked_arg, mseq, enf_p_c, perms_arg, false))
         else
             out_kv("CART_V3_OK verified=1 zero_copy=1 version_seq=", load_int(cb_c, 16))
             out_kvl(" artifact_bytes=", load_int(cb_c, 24))
         end
         return 0
     end
-    var pol_c: Buffer = qc.qicart_policy_new(pk_hex, revoked_arg, mseq, enf_p_c, perms_arg, 0, false)
-    var vr_c: Buffer = qc.qicart_verify_buf(cb_c, clen_c, pol_c)
-    var vrc_c: Int = qc.qicart_rc(vr_c)
+    var v2_meta: Buffer = buffer_new(16)
+    var vrc_c: Int = rt.qicart_v2_verify_buf(cb_c, clen_c, pk_hex, revoked_arg, mseq, enf_p_c, perms_arg, 0, false, v2_meta)
     if vrc_c != 0 then
         if json_v then
             out_ln(concat3("{\"ok\":false,\"rc\":", int_bytes(vrc_c), "}"))
@@ -8922,10 +8918,10 @@ func cmd_cartridge_dispatch(ac: Int) -> Int
         return 1
     end
     if json_v then
-        out_ln(qb.inspect_qicart_v2_json(jbytes))
+        out_ln(rt.inspect_qicart_v2_json(jbytes))
     else
-        out_kv("CART_OK verified=1 version_seq=", qc.qicart_version_seq(vr_c))
-        out_kvl(" artifact_bytes=", qc.qicart_artifact_len(vr_c))
+        out_kv("CART_OK verified=1 version_seq=", load_int(v2_meta, 0))
+        out_kvl(" artifact_bytes=", load_int(v2_meta, 8))
     end
     return 0
 end
@@ -8953,7 +8949,7 @@ func main() -> Int
     end
     if str_eq(cmd, "sha256") and ac >= 2 then
         var data: Bytes = read_file_bytes(get_arg(1))
-        var dig: Bytes = sha.sha256_digest_bytes(data)
+        var dig: Bytes = rt.sha256_digest_bytes(data)
         var hex: Buffer = buffer_new(64)
         var hi: Int = 0
         while hi < 32 do
@@ -9804,8 +9800,8 @@ func main() -> Int
             var alen_g: Int = load_int(alb_g, 0)
             if alen_g > 0 then
                 var d32_g: Buffer = buffer_new(32)
-                sha.sha256_jit_buf_into(ab_g, 0, alen_g, d32_g, 0)
-                art_sha_g = qb.hex_encode_buf(d32_g, 0, 32)
+                rt.sha256_jit_buf_into(ab_g, 0, alen_g, d32_g, 0)
+                art_sha_g = hex_enc32(buffer_bytes(d32_g, 0, 32))
             end
         end
         if str_eq(lang_g, "manifest-json") or str_eq(lang_g, "manifest") then

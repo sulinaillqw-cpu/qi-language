@@ -1,0 +1,581 @@
+module qi_rt_client version 1
+
+# =============================================================================
+# qi_rt_client.lyi — Zero-Rust Dynamic Client for `qi_runtime_jin.dll` / `.so`
+# Slice 1: SHA-256/512, Ed25519, .qicart v2/v3, Keygen, and Seed Parsing.
+# Uses `raw_global_cas(31, ...)` to cache one process-wide OS dispatch table.
+# No direct static imports of `sha`, `ed`, `qc`, or `qb`.
+# =============================================================================
+
+import fm from "std/file_mmap.lyi"
+import fs from "std/fs_os.lyi"
+import qmeta from "./qi_meta.lyi"
+
+# Dispatch table offsets (payload starts after 16B Jin Buffer header):
+#   [0]   dll_h
+#   [8]   qi_runtime_cpu_caps
+#   [16]  qi_runtime_ed25519_tier
+#   [24]  qi_runtime_rt_sha256_tier_raw
+#   [32]  qi_runtime_rt_sha512_tier_raw
+#   [40]  qi_runtime_rt_ed25519_verify_tier_raw
+#   [48]  qi_runtime_rt_ed25519_batch_raw
+#   [56]  qi_runtime_rt_qicart_is_v3_raw
+#   [64]  qi_runtime_rt_qicart_v3_verify_raw
+#   [72]  qi_runtime_rt_qicart_v3_inspect_raw
+#   [80]  qi_runtime_rt_qicart_v3_pack_raw
+#   [88]  qi_runtime_rt_qicart_v2_verify_raw
+#   [96]  qi_runtime_rt_qicart_v2_inspect_raw
+#   [104] qi_runtime_rt_qicart_v2_pack_raw
+#   [112] qi_runtime_rt_keygen_raw
+#   [120] qi_runtime_rt_parse_seed_hex_raw
+
+export func CAP_BMI1() -> Int
+    return 1
+end
+export func CAP_BMI2() -> Int
+    return 2
+end
+export func CAP_ADX() -> Int
+    return 4
+end
+export func CAP_AVX2() -> Int
+    return 8
+end
+export func CAP_AVX512F() -> Int
+    return 16
+end
+export func CAP_AVX512_IFMA_VL() -> Int
+    return 32
+end
+export func CAP_SHA_NI() -> Int
+    return 64
+end
+export func CAP_SSSE3_SSE41() -> Int
+    return 128
+end
+export func CAP_JIT_X64() -> Int
+    return 256
+end
+
+func concat2(a: Bytes, b: Bytes) -> Bytes
+    var na: Int = byte_count(a)
+    var nb: Int = byte_count(b)
+    var out: Buffer = buffer_new(na + nb)
+    var i: Int = 0
+    while i < na do
+        buffer_set(out, i, byte_at(a, i))
+        i = i + 1
+    end
+    var j: Int = 0
+    while j < nb do
+        buffer_set(out, na + j, byte_at(b, j))
+        j = j + 1
+    end
+    return buffer_bytes(out, 0, na + nb)
+end
+
+func parent_dir(path: Bytes) -> Bytes
+    var n: Int = byte_count(path)
+    var i: Int = n - 1
+    while i >= 0 do
+        var c: Int = to_int(byte_at(path, i))
+        if c == 47 or c == 92 then
+            if i == 0 then
+                return "/"
+            end
+            return buffer_bytes_from_slice(path, i)
+        end
+        i = i - 1
+    end
+    return ""
+end
+
+func buffer_bytes_from_slice(s: Bytes, n: Int) -> Bytes
+    var b: Buffer = buffer_new(n)
+    var i: Int = 0
+    while i < n do
+        buffer_set(b, i, byte_at(s, i))
+        i = i + 1
+    end
+    return buffer_bytes(b, 0, n)
+end
+
+func resolve_runtime_path() -> Bytes
+    var eb: Buffer = buffer_new(2048)
+    var elen: Int = fs.fs_exe_path(eb)
+    if host_target() == 1 then
+        if elen > 0 then
+            var dir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+            var c1: Bytes = concat2(dir, "\\qi_runtime_jin.dll")
+            if fs.fs_exists(c1) then
+                return c1
+            end
+        end
+        var c2: Bytes = "native_bootstrap\\out\\qi_runtime_jin.dll"
+        if fs.fs_exists(c2) then
+            return c2
+        end
+        return "qi_runtime_jin.dll"
+    end
+    if elen > 0 then
+        var ldir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+        var lc1: Bytes = concat2(ldir, "/libqi_runtime_jin.so")
+        if fs.fs_exists(lc1) then
+            return lc1
+        end
+    end
+    var lc2: Bytes = "native_bootstrap/out/libqi_runtime_jin.so"
+    if fs.fs_exists(lc2) then
+        return lc2
+    end
+    return "libqi_runtime_jin.so"
+end
+
+func ensure_rt_tbl() -> Int
+    var p: Int = 0
+    unsafe do
+        p = raw_global(qmeta.slot_rt_client_tbl(), 0, 0)
+    end
+    if p != 0 then
+        return p
+    end
+    var path: Bytes = resolve_runtime_path()
+    var dh: Int = c_open(path)
+    if dh == 0 then
+        return 0
+    end
+    var f_caps: Int = c_symbol(dh, "qi_runtime_cpu_caps")
+    var f_tier: Int = c_symbol(dh, "qi_runtime_ed25519_tier")
+    var f_s256: Int = c_symbol(dh, "qi_runtime_rt_sha256_tier_raw")
+    var f_s512: Int = c_symbol(dh, "qi_runtime_rt_sha512_tier_raw")
+    var f_edv: Int = c_symbol(dh, "qi_runtime_rt_ed25519_verify_tier_raw")
+    var f_edb: Int = c_symbol(dh, "qi_runtime_rt_ed25519_batch_raw")
+    var f_v3is: Int = c_symbol(dh, "qi_runtime_rt_qicart_is_v3_raw")
+    var f_v3v: Int = c_symbol(dh, "qi_runtime_rt_qicart_v3_verify_raw")
+    var f_v3i: Int = c_symbol(dh, "qi_runtime_rt_qicart_v3_inspect_raw")
+    var f_v3p: Int = c_symbol(dh, "qi_runtime_rt_qicart_v3_pack_raw")
+    var f_v2v: Int = c_symbol(dh, "qi_runtime_rt_qicart_v2_verify_raw")
+    var f_v2i: Int = c_symbol(dh, "qi_runtime_rt_qicart_v2_inspect_raw")
+    var f_v2p: Int = c_symbol(dh, "qi_runtime_rt_qicart_v2_pack_raw")
+    var f_kg: Int = c_symbol(dh, "qi_runtime_rt_keygen_raw")
+    var f_sd: Int = c_symbol(dh, "qi_runtime_rt_parse_seed_hex_raw")
+    if f_s256 == 0 or f_s512 == 0 or f_edv == 0 or f_edb == 0 or f_v3is == 0 or f_v3v == 0 or f_v3i == 0 or f_v3p == 0 or f_v2v == 0 or f_v2i == 0 or f_v2p == 0 or f_kg == 0 or f_sd == 0 then
+        c_close(dh)
+        return 0
+    end
+    var raw: Int = fm.os_alloc_pages(256)
+    if raw == 0 then
+        c_close(dh)
+        return 0
+    end
+    var tmp: Buffer = buffer_new(144)
+    store_int(tmp, 0, 128)
+    store_int(tmp, 8, 128)
+    store_int(tmp, 16, dh)
+    store_int(tmp, 24, f_caps)
+    store_int(tmp, 32, f_tier)
+    store_int(tmp, 40, f_s256)
+    store_int(tmp, 48, f_s512)
+    store_int(tmp, 56, f_edv)
+    store_int(tmp, 64, f_edb)
+    store_int(tmp, 72, f_v3is)
+    store_int(tmp, 80, f_v3v)
+    store_int(tmp, 88, f_v3i)
+    store_int(tmp, 96, f_v3p)
+    store_int(tmp, 104, f_v2v)
+    store_int(tmp, 112, f_v2i)
+    store_int(tmp, 120, f_v2p)
+    store_int(tmp, 128, f_kg)
+    store_int(tmp, 136, f_sd)
+    var _cp: Int = fm.os_copy_buf_to_raw(raw, tmp, 0, 144)
+    var prev: Int = 0
+    unsafe do
+        prev = raw_global_cas(qmeta.slot_rt_client_tbl(), 0, raw)
+    end
+    if prev != 0 then
+        var _fr: Int = fm.os_free_pages(raw, 256)
+        c_close(dh)
+        return prev
+    end
+    return raw
+end
+
+func rt_fn(off: Int) -> Int
+    var p: Int = ensure_rt_tbl()
+    if p == 0 then
+        return 0
+    end
+    var fp: Int = 0
+    unsafe do
+        fp = load_int(raw_buffer_view(p), off)
+    end
+    return fp
+end
+
+func copy_str_into(dst: Buffer, off: Int, s: Bytes) -> Int
+    var n: Int = byte_count(s)
+    var i: Int = 0
+    while i < n do
+        buffer_set(dst, off + i, byte_at(s, i))
+        i = i + 1
+    end
+    return off + n
+end
+
+func build_policy_req(buf: Buffer, buf_len: Int, pk_csv: Bytes, rev_csv: Bytes, min_seq: Int, enf_perms: Bool, perms_csv: Bytes, max_art: Int, allow_self: Bool) -> Buffer
+    var pl: Int = byte_count(pk_csv)
+    var rl: Int = byte_count(rev_csv)
+    var ml: Int = byte_count(perms_csv)
+    var req: Buffer = buffer_new(72 + pl + rl + ml)
+    store_int(req, 0, c_buffer_address(buf))
+    store_int(req, 8, buf_len)
+    store_int(req, 16, min_seq)
+    if enf_perms then
+        store_int(req, 24, 1)
+    else
+        store_int(req, 24, 0)
+    end
+    store_int(req, 32, max_art)
+    if allow_self then
+        store_int(req, 40, 1)
+    else
+        store_int(req, 40, 0)
+    end
+    store_int(req, 48, pl)
+    store_int(req, 56, rl)
+    store_int(req, 64, ml)
+    var pos: Int = 72
+    pos = copy_str_into(req, pos, pk_csv)
+    pos = copy_str_into(req, pos, rev_csv)
+    var _e: Int = copy_str_into(req, pos, perms_csv)
+    return req
+end
+
+# ---- CPU & Crypto Wrappers ----
+
+export func cpu_caps() -> Int
+    var fn_p: Int = rt_fn(8)
+    if fn_p == 0 then
+        return 0
+    end
+    return c_call(fn_p, "q", buffer_new(8))
+end
+
+export func ed25519_active_tier() -> Int
+    var fn_p: Int = rt_fn(16)
+    if fn_p == 0 then
+        return 0
+    end
+    return c_call(fn_p, "q", buffer_new(8))
+end
+
+export func sha256_tier_buf_into(tier: Int, buf: Buffer, off: Int, len: Int, out32: Buffer, out_off: Int) -> Int
+    var fn_p: Int = rt_fn(24)
+    if fn_p == 0 then
+        return -1
+    end
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, tier)
+    store_int(args, 8, c_buffer_address(buf) + off)
+    store_int(args, 16, len)
+    store_int(args, 24, c_buffer_address(out32) + out_off)
+    return c_call(fn_p, "qqqqq", args)
+end
+
+export func sha256_jit_buf_into(buf: Buffer, off: Int, len: Int, out32: Buffer, out_off: Int) -> Unit
+    var _rc: Int = sha256_tier_buf_into(-1, buf, off, len, out32, out_off)
+end
+
+export func sha256_digest_buf_bytes(buf: Buffer, off: Int, len: Int) -> Bytes
+    var out32: Buffer = buffer_new(32)
+    var rc: Int = sha256_tier_buf_into(-1, buf, off, len, out32, 0)
+    if rc != 0 then
+        return ""
+    end
+    return buffer_bytes(out32, 0, 32)
+end
+
+export func sha256_digest_bytes(data: Bytes) -> Bytes
+    var n: Int = byte_count(data)
+    var b: Buffer = buffer_new(n + 1)
+    var _e: Int = copy_str_into(b, 0, data)
+    return sha256_digest_buf_bytes(b, 0, n)
+end
+
+export func sha512_tier_buf_into(tier: Int, buf: Buffer, off: Int, len: Int, out64: Buffer, out_off: Int) -> Int
+    var fn_p: Int = rt_fn(32)
+    if fn_p == 0 then
+        return -1
+    end
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, tier)
+    store_int(args, 8, c_buffer_address(buf) + off)
+    store_int(args, 16, len)
+    store_int(args, 24, c_buffer_address(out64) + out_off)
+    return c_call(fn_p, "qqqqq", args)
+end
+
+export func ed25519_verify_buf_tier(tier: Int, pub32: Buffer, pub_off: Int, msg: Buffer, msg_off: Int, msg_len: Int, sig64: Buffer, sig_off: Int) -> Bool
+    var fn_p: Int = rt_fn(40)
+    if fn_p == 0 then
+        return false
+    end
+    var args: Buffer = buffer_new(40)
+    store_int(args, 0, tier)
+    store_int(args, 8, c_buffer_address(pub32) + pub_off)
+    store_int(args, 16, c_buffer_address(msg) + msg_off)
+    store_int(args, 24, msg_len)
+    store_int(args, 32, c_buffer_address(sig64) + sig_off)
+    return c_call(fn_p, "qqqqqq", args) == 1
+end
+
+export func ed25519_verify_batch_fast(count: Int, pubs: Buffer, pubs_off: Int, msgs: Buffer, moffs: Buffer, mlens: Buffer, sigs: Buffer, sigs_off: Int) -> Bool
+    var fn_p: Int = rt_fn(48)
+    if fn_p == 0 then
+        return false
+    end
+    var max_end: Int = buffer_len(msgs)
+    var req: Buffer = buffer_new(56)
+    store_int(req, 0, count)
+    store_int(req, 8, c_buffer_address(pubs) + pubs_off)
+    store_int(req, 16, c_buffer_address(msgs))
+    store_int(req, 24, max_end)
+    store_int(req, 32, c_buffer_address(moffs))
+    store_int(req, 40, c_buffer_address(mlens))
+    store_int(req, 48, c_buffer_address(sigs) + sigs_off)
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, 0)
+    return c_call(fn_p, "qqq", args) == count
+end
+
+export func ed25519_verify_batch_each(count: Int, pubs: Buffer, pubs_off: Int, msgs: Buffer, moffs: Buffer, mlens: Buffer, sigs: Buffer, sigs_off: Int, out_flags: Buffer, out_off: Int) -> Int
+    var fn_p: Int = rt_fn(48)
+    if fn_p == 0 then
+        return -1
+    end
+    var req: Buffer = buffer_new(56)
+    store_int(req, 0, count)
+    store_int(req, 8, c_buffer_address(pubs) + pubs_off)
+    store_int(req, 16, c_buffer_address(msgs))
+    store_int(req, 24, buffer_len(msgs))
+    store_int(req, 32, c_buffer_address(moffs))
+    store_int(req, 40, c_buffer_address(mlens))
+    store_int(req, 48, c_buffer_address(sigs) + sigs_off)
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, c_buffer_address(out_flags) + out_off)
+    return c_call(fn_p, "qqq", args)
+end
+
+# ---- Cartridge v2/v3 & Keygen Wrappers ----
+
+export func qicart_is_v3_buf(buf: Buffer, len: Int) -> Bool
+    var fn_p: Int = rt_fn(56)
+    if fn_p == 0 or len < 320 then
+        return false
+    end
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(buf))
+    store_int(args, 8, len)
+    return c_call(fn_p, "qqq", args) == 1
+end
+
+export func qicart_v3_verify_buf_policy(buf: Buffer, len: Int, pk_csv: Bytes, rev_csv: Bytes, min_seq: Int, enf_perms: Bool, perms_csv: Bytes, max_art: Int, allow_self: Bool) -> Int
+    var fn_p: Int = rt_fn(64)
+    if fn_p == 0 then
+        return -1
+    end
+    var req: Buffer = build_policy_req(buf, len, pk_csv, rev_csv, min_seq, enf_perms, perms_csv, max_art, allow_self)
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, buffer_len(req))
+    return c_call(fn_p, "qqq", args)
+end
+
+export func qicart_v3_inspect_json_policy(buf: Buffer, len: Int, pk_csv: Bytes, rev_csv: Bytes, min_seq: Int, enf_perms: Bool, perms_csv: Bytes, allow_self: Bool) -> Bytes
+    var fn_p: Int = rt_fn(72)
+    if fn_p == 0 then
+        return "{\"ok\":false,\"message\":\"qi_runtime_jin unavailable\"}"
+    end
+    var req: Buffer = build_policy_req(buf, len, pk_csv, rev_csv, min_seq, enf_perms, perms_csv, 33554432, allow_self)
+    var out: Buffer = buffer_new(4096)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, buffer_len(req))
+    store_int(args, 16, c_buffer_address(out))
+    store_int(args, 24, 4096)
+    var n: Int = c_call(fn_p, "qqqqq", args)
+    if n <= 0 then
+        return "{\"ok\":false,\"schema_version\":3,\"message\":\"inspect failed\"}"
+    end
+    return buffer_bytes(out, 0, n)
+end
+
+export func qicart_v3_pack_into(id: Bytes, version: Bytes, version_seq: Int, entry_fn: Bytes, max_insts: Int, timeout_ms: Int, art_buf: Buffer, art_len: Int, seed32: Buffer, seed_off: Int, out_buf: Buffer) -> Int
+    var fn_p: Int = rt_fn(80)
+    if fn_p == 0 then
+        return -1
+    end
+    var l_id: Int = byte_count(id)
+    var l_ver: Int = byte_count(version)
+    var l_ent: Int = byte_count(entry_fn)
+    var req: Buffer = buffer_new(96 + l_id + l_ver + l_ent)
+    store_int(req, 0, c_buffer_address(art_buf))
+    store_int(req, 8, art_len)
+    store_int(req, 16, version_seq)
+    store_int(req, 24, max_insts)
+    store_int(req, 32, timeout_ms)
+    store_int(req, 40, l_id)
+    store_int(req, 48, l_ver)
+    store_int(req, 56, l_ent)
+    var si: Int = 0
+    while si < 32 do
+        buffer_set(req, 64 + si, buffer_get(seed32, seed_off + si))
+        si = si + 1
+    end
+    var pos: Int = 96
+    pos = copy_str_into(req, pos, id)
+    pos = copy_str_into(req, pos, version)
+    var _e: Int = copy_str_into(req, pos, entry_fn)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, buffer_len(req))
+    store_int(args, 16, c_buffer_address(out_buf))
+    store_int(args, 24, buffer_len(out_buf))
+    return c_call(fn_p, "qqqqq", args)
+end
+
+export func qicart_v2_verify_buf(buf: Buffer, len: Int, pk_csv: Bytes, rev_csv: Bytes, min_seq: Int, enf_perms: Bool, perms_csv: Bytes, max_art: Int, allow_self: Bool, out_meta2: Buffer) -> Int
+    var fn_p: Int = rt_fn(88)
+    if fn_p == 0 then
+        return -1
+    end
+    var req: Buffer = build_policy_req(buf, len, pk_csv, rev_csv, min_seq, enf_perms, perms_csv, max_art, allow_self)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, buffer_len(req))
+    store_int(args, 16, c_buffer_address(out_meta2))
+    store_int(args, 24, c_buffer_address(out_meta2) + 8)
+    return c_call(fn_p, "qqqqq", args)
+end
+
+export func inspect_qicart_v2_json(cart_bytes: Bytes) -> Bytes
+    var fn_p: Int = rt_fn(96)
+    if fn_p == 0 then
+        return "{\"ok\":false,\"message\":\"qi_runtime_jin unavailable\"}"
+    end
+    var n: Int = byte_count(cart_bytes)
+    if n <= 0 then
+        return "{\"ok\":false,\"message\":\"empty cartridge\"}"
+    end
+    var cb: Buffer = buffer_new(n)
+    var _e: Int = copy_str_into(cb, 0, cart_bytes)
+    var out: Buffer = buffer_new(4096)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, c_buffer_address(cb))
+    store_int(args, 8, n)
+    store_int(args, 16, c_buffer_address(out))
+    store_int(args, 24, 4096)
+    var rn: Int = c_call(fn_p, "qqqqq", args)
+    if rn <= 0 then
+        return "{\"ok\":false,\"schema_version\":2,\"message\":\"inspect failed\"}"
+    end
+    return buffer_bytes(out, 0, rn)
+end
+
+export func pack_qicart_v2(
+    id: Bytes, name: Bytes, author: Bytes, version: Bytes, version_seq: Int,
+    domain: Bytes, description: Bytes, tags_csv: Bytes, perms_csv: Bytes,
+    entry_fn: Bytes, max_insts: Int, timeout_ms: Int, abi: Bytes,
+    art_buf: Buffer, art_len: Int,
+    sign_key_hex: Bytes,
+    out_meta_json: Buffer
+) -> Bytes
+    var fn_p: Int = rt_fn(104)
+    if fn_p == 0 or art_len <= 0 then
+        return ""
+    end
+    var total_s: Int = byte_count(id) + byte_count(name) + byte_count(author) + byte_count(version) + byte_count(domain) + byte_count(description) + byte_count(tags_csv) + byte_count(perms_csv) + byte_count(entry_fn) + byte_count(abi) + byte_count(sign_key_hex)
+    var req: Buffer = buffer_new(128 + total_s)
+    store_int(req, 0, c_buffer_address(art_buf))
+    store_int(req, 8, art_len)
+    store_int(req, 16, version_seq)
+    store_int(req, 24, max_insts)
+    store_int(req, 32, timeout_ms)
+    store_int(req, 40, byte_count(id))
+    store_int(req, 48, byte_count(name))
+    store_int(req, 56, byte_count(author))
+    store_int(req, 64, byte_count(version))
+    store_int(req, 72, byte_count(domain))
+    store_int(req, 80, byte_count(description))
+    store_int(req, 88, byte_count(tags_csv))
+    store_int(req, 96, byte_count(perms_csv))
+    store_int(req, 104, byte_count(entry_fn))
+    store_int(req, 112, byte_count(abi))
+    store_int(req, 120, byte_count(sign_key_hex))
+    var pos: Int = 128
+    pos = copy_str_into(req, pos, id)
+    pos = copy_str_into(req, pos, name)
+    pos = copy_str_into(req, pos, author)
+    pos = copy_str_into(req, pos, version)
+    pos = copy_str_into(req, pos, domain)
+    pos = copy_str_into(req, pos, description)
+    pos = copy_str_into(req, pos, tags_csv)
+    pos = copy_str_into(req, pos, perms_csv)
+    pos = copy_str_into(req, pos, entry_fn)
+    pos = copy_str_into(req, pos, abi)
+    var _e: Int = copy_str_into(req, pos, sign_key_hex)
+    var out_cap: Int = art_len * 2 + 8192
+    var out: Buffer = buffer_new(out_cap)
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, buffer_len(req))
+    store_int(args, 16, c_buffer_address(out))
+    store_int(args, 24, out_cap)
+    store_int(args, 32, c_buffer_address(out_meta_json))
+    store_int(args, 40, buffer_len(out_meta_json))
+    var rn: Int = c_call(fn_p, "qqqqqqq", args)
+    if rn == -2 then
+        out_cap = art_len * 3 + 32768
+        out = buffer_new(out_cap)
+        store_int(args, 16, c_buffer_address(out))
+        store_int(args, 24, out_cap)
+        rn = c_call(fn_p, "qqqqqqq", args)
+    end
+    if rn <= 0 then
+        return ""
+    end
+    return buffer_bytes(out, 0, rn)
+end
+
+export func keygen_json() -> Bytes
+    var fn_p: Int = rt_fn(112)
+    if fn_p == 0 then
+        return "{\"ok\":false,\"message\":\"qi_runtime_jin unavailable\"}"
+    end
+    var out: Buffer = buffer_new(1024)
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(out))
+    store_int(args, 8, 1024)
+    var rn: Int = c_call(fn_p, "qqq", args)
+    if rn <= 0 then
+        return "{\"ok\":false,\"message\":\"keygen failed\"}"
+    end
+    return buffer_bytes(out, 0, rn)
+end
+
+export func parse_signing_seed_hex(key_hex: Bytes, out_seed32: Buffer, seed_off: Int) -> Bool
+    var fn_p: Int = rt_fn(120)
+    var n: Int = byte_count(key_hex)
+    if fn_p == 0 or n <= 0 then
+        return false
+    end
+    var sb: Buffer = buffer_new(n)
+    var _e: Int = copy_str_into(sb, 0, key_hex)
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, c_buffer_address(sb))
+    store_int(args, 8, n)
+    store_int(args, 16, c_buffer_address(out_seed32) + seed_off)
+    return c_call(fn_p, "qqqq", args) == 1
+end
