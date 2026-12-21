@@ -1162,7 +1162,7 @@ end
 func src_benefits_from_qlib(src: Bytes) -> Bool
     var n: Int = byte_count(src)
     var i: Int = 0
-    var imp_cnt: Int = 0
+    var std_imp_cnt: Int = 0
     var has_heavy: Bool = false
     while i < n do
         while i < n and (to_int(byte_at(src, i)) == 32 or to_int(byte_at(src, i)) == 9) do
@@ -1177,10 +1177,6 @@ func src_benefits_from_qlib(src: Bytes) -> Bool
             end
         end
         if imp_skip > 0 then
-            imp_cnt = imp_cnt + 1
-            if imp_cnt >= 2 then
-                return true
-            end
             var p: Int = i + imp_skip
             while p < n and (to_int(byte_at(src, p)) == 32 or to_int(byte_at(src, p)) == 9) do
                 p = p + 1
@@ -1196,7 +1192,13 @@ func src_benefits_from_qlib(src: Bytes) -> Bool
             end
             if p > ms then
                 var mpath: Bytes = slice_bytes(src, ms, p)
-                if ends_with(mpath, "jwt") or ends_with(mpath, "wave_tool") or starts_with(mpath, "qi_ext.") or starts_with(mpath, "标准库.波态") or starts_with(mpath, "qi_std_zh.wave") then
+                if starts_with(mpath, "qi_std.") or starts_with(mpath, "qi_std_zh.") or starts_with(mpath, "标准库.") then
+                    std_imp_cnt = std_imp_cnt + 1
+                    if std_imp_cnt >= 2 then
+                        return true
+                    end
+                end
+                if ends_with(mpath, "jwt") or ends_with(mpath, "wave_tool") or starts_with(mpath, "qi_ext.crypto_safety") or starts_with(mpath, "qi_ext.speech_guard") or starts_with(mpath, "标准库.波态") or starts_with(mpath, "qi_std_zh.wave") then
                     has_heavy = true
                 end
             end
@@ -1905,18 +1907,32 @@ end
 func resolve_jin_dll_path() -> Bytes
     var eb: Buffer = buffer_new(2048)
     var elen: Int = fs.fs_exe_path(eb)
+    if host_target() == 1 then
+        if elen > 0 then
+            var dir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+            var c1: Bytes = concat2(dir, "\\qi_runtime_jin.dll")
+            if fs.fs_exists(c1) then
+                return c1
+            end
+        end
+        var c2: Bytes = "native_bootstrap\\out\\qi_runtime_jin.dll"
+        if fs.fs_exists(c2) then
+            return c2
+        end
+        return "qi_runtime_jin.dll"
+    end
     if elen > 0 then
-        var dir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
-        var c1: Bytes = concat2(dir, "\\qi_runtime_jin.dll")
-        if fs.fs_exists(c1) then
-            return c1
+        var ldir: Bytes = parent_dir(buffer_bytes(eb, 0, elen))
+        var lc1: Bytes = concat2(ldir, "/libqi_runtime_jin.so")
+        if fs.fs_exists(lc1) then
+            return lc1
         end
     end
-    var c2: Bytes = "native_bootstrap\\out\\qi_runtime_jin.dll"
-    if fs.fs_exists(c2) then
-        return c2
+    var lc2: Bytes = "native_bootstrap/out/libqi_runtime_jin.so"
+    if fs.fs_exists(lc2) then
+        return lc2
     end
-    return "qi_runtime_jin.dll"
+    return "libqi_runtime_jin.so"
 end
 
 func persist_buf_os(b: Buffer, out_sz_box: Buffer) -> Int
