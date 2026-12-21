@@ -28,6 +28,15 @@ import qmeta from "./qi_meta.lyi"
 #   [104] qi_runtime_rt_qicart_v2_pack_raw
 #   [112] qi_runtime_rt_keygen_raw
 #   [120] qi_runtime_rt_parse_seed_hex_raw
+#   [128] qi_runtime_rt_dlut_extract_raw
+#   [136] qi_runtime_rt_dlut_jit_compile_raw
+#   [144] qi_runtime_rt_dlut_jit_free_raw
+#   [152] qi_runtime_rt_dlut_eval_tail_raw
+#   [160] qi_runtime_rt_dlut_pcc_gen_raw
+#   [168] qi_runtime_rt_dlut_pcc_adv_raw
+#   [176] qi_runtime_rt_microplan_build_raw
+#   [184] qi_runtime_dlut_pcc_verify
+#   [192] qi_runtime_microplan_verify
 
 export func CAP_BMI1() -> Int
     return 1
@@ -159,18 +168,27 @@ func ensure_rt_tbl() -> Int
     var f_v2p: Int = c_symbol(dh, "qi_runtime_rt_qicart_v2_pack_raw")
     var f_kg: Int = c_symbol(dh, "qi_runtime_rt_keygen_raw")
     var f_sd: Int = c_symbol(dh, "qi_runtime_rt_parse_seed_hex_raw")
-    if f_s256 == 0 or f_s512 == 0 or f_edv == 0 or f_edb == 0 or f_v3is == 0 or f_v3v == 0 or f_v3i == 0 or f_v3p == 0 or f_v2v == 0 or f_v2i == 0 or f_v2p == 0 or f_kg == 0 or f_sd == 0 then
+    var f_dex: Int = c_symbol(dh, "qi_runtime_rt_dlut_extract_raw")
+    var f_djc: Int = c_symbol(dh, "qi_runtime_rt_dlut_jit_compile_raw")
+    var f_djf: Int = c_symbol(dh, "qi_runtime_rt_dlut_jit_free_raw")
+    var f_dtl: Int = c_symbol(dh, "qi_runtime_rt_dlut_eval_tail_raw")
+    var f_dpg: Int = c_symbol(dh, "qi_runtime_rt_dlut_pcc_gen_raw")
+    var f_dpa: Int = c_symbol(dh, "qi_runtime_rt_dlut_pcc_adv_raw")
+    var f_mpb: Int = c_symbol(dh, "qi_runtime_rt_microplan_build_raw")
+    var f_dpv: Int = c_symbol(dh, "qi_runtime_dlut_pcc_verify")
+    var f_mpv: Int = c_symbol(dh, "qi_runtime_microplan_verify")
+    if f_s256 == 0 or f_s512 == 0 or f_edv == 0 or f_edb == 0 or f_v3is == 0 or f_v3v == 0 or f_v3i == 0 or f_v3p == 0 or f_v2v == 0 or f_v2i == 0 or f_v2p == 0 or f_kg == 0 or f_sd == 0 or f_dex == 0 or f_djc == 0 or f_djf == 0 or f_dtl == 0 or f_dpg == 0 or f_dpa == 0 or f_mpb == 0 or f_dpv == 0 or f_mpv == 0 then
         c_close(dh)
         return 0
     end
-    var raw: Int = fm.os_alloc_pages(256)
+    var raw: Int = fm.os_alloc_pages(512)
     if raw == 0 then
         c_close(dh)
         return 0
     end
-    var tmp: Buffer = buffer_new(144)
-    store_int(tmp, 0, 128)
-    store_int(tmp, 8, 128)
+    var tmp: Buffer = buffer_new(216)
+    store_int(tmp, 0, 496)
+    store_int(tmp, 8, 496)
     store_int(tmp, 16, dh)
     store_int(tmp, 24, f_caps)
     store_int(tmp, 32, f_tier)
@@ -187,13 +205,22 @@ func ensure_rt_tbl() -> Int
     store_int(tmp, 120, f_v2p)
     store_int(tmp, 128, f_kg)
     store_int(tmp, 136, f_sd)
-    var _cp: Int = fm.os_copy_buf_to_raw(raw, tmp, 0, 144)
+    store_int(tmp, 144, f_dex)
+    store_int(tmp, 152, f_djc)
+    store_int(tmp, 160, f_djf)
+    store_int(tmp, 168, f_dtl)
+    store_int(tmp, 176, f_dpg)
+    store_int(tmp, 184, f_dpa)
+    store_int(tmp, 192, f_mpb)
+    store_int(tmp, 200, f_dpv)
+    store_int(tmp, 208, f_mpv)
+    var _cp: Int = fm.os_copy_buf_to_raw(raw, tmp, 0, 216)
     var prev: Int = 0
     unsafe do
         prev = raw_global_cas(qmeta.slot_rt_client_tbl(), 0, raw)
     end
     if prev != 0 then
-        var _fr: Int = fm.os_free_pages(raw, 256)
+        var _fr: Int = fm.os_free_pages(raw, 512)
         c_close(dh)
         return prev
     end
@@ -578,4 +605,283 @@ export func parse_signing_seed_hex(key_hex: Bytes, out_seed32: Buffer, seed_off:
     store_int(args, 8, n)
     store_int(args, 16, c_buffer_address(out_seed32) + seed_off)
     return c_call(fn_p, "qqqq", args) == 1
+end
+
+# ---- DLUT1 / .jinpcc / QPLN1 Wrappers (Slice 2) ----
+
+export func dlut_ok(d: Buffer) -> Bool
+    return buffer_len(d) >= 128 and load_int(d, 0) == 1
+end
+
+export func dlut_n_inputs(d: Buffer) -> Int
+    return load_int(d, 16)
+end
+
+export func dlut_n_outputs(d: Buffer) -> Int
+    return load_int(d, 24)
+end
+
+export func dlut_n_rules(d: Buffer) -> Int
+    return load_int(d, 32)
+end
+
+export func dlut_n_preds(d: Buffer) -> Int
+    return load_int(d, 40)
+end
+
+export func dlut_min_out0(d: Buffer) -> Int
+    return load_int(d, 48)
+end
+
+export func dlut_max_out0(d: Buffer) -> Int
+    return load_int(d, 56)
+end
+
+export func dlut_jit_ok(jh: Buffer) -> Bool
+    return buffer_len(jh) >= 96 and load_int(jh, 0) >= 1
+end
+
+export func dlut_jit_is_avx512(jh: Buffer) -> Bool
+    return buffer_len(jh) >= 96 and load_int(jh, 0) == 1
+end
+
+export func dlut_jit_code_len(jh: Buffer) -> Int
+    return load_int(jh, 32)
+end
+
+export func dlut_extract_from_lybc(prog: Buffer, fn_id: Int) -> Buffer
+    var err_b: Buffer = buffer_new(128)
+    store_int(err_b, 0, 0)
+    var fn_p: Int = rt_fn(128)
+    if fn_p == 0 then
+        return err_b
+    end
+    var cap: Int = 262144
+    var out: Buffer = buffer_new(cap)
+    var args: Buffer = buffer_new(40)
+    store_int(args, 0, c_buffer_address(prog))
+    store_int(args, 8, buffer_len(prog))
+    store_int(args, 16, fn_id)
+    store_int(args, 24, c_buffer_address(out))
+    store_int(args, 32, cap)
+    var rn: Int = c_call(fn_p, "qqqqqq", args)
+    if rn == -2 then
+        cap = 1048576
+        out = buffer_new(cap)
+        store_int(args, 24, c_buffer_address(out))
+        store_int(args, 32, cap)
+        rn = c_call(fn_p, "qqqqqq", args)
+    end
+    if rn < 128 then
+        return err_b
+    end
+    var res: Buffer = buffer_new(rn)
+    var i: Int = 0
+    while i + 8 <= rn do
+        store_int(res, i, load_int(out, i))
+        i = i + 8
+    end
+    while i < rn do
+        buffer_set(res, i, buffer_get(out, i))
+        i = i + 1
+    end
+    return res
+end
+
+export func dlut_jit_compile(d: Buffer) -> Buffer
+    var err_h: Buffer = buffer_new(96)
+    store_int(err_h, 0, 0)
+    var fn_p: Int = rt_fn(136)
+    if fn_p == 0 then
+        return err_h
+    end
+    var cap: Int = 262144
+    var out: Buffer = buffer_new(cap)
+    var args: Buffer = buffer_new(32)
+    store_int(args, 0, c_buffer_address(d))
+    store_int(args, 8, buffer_len(d))
+    store_int(args, 16, c_buffer_address(out))
+    store_int(args, 24, cap)
+    var rn: Int = c_call(fn_p, "qqqqq", args)
+    if rn < 96 then
+        return err_h
+    end
+    var jh: Buffer = buffer_new(rn)
+    var i: Int = 0
+    while i + 8 <= rn do
+        store_int(jh, i, load_int(out, i))
+        i = i + 8
+    end
+    while i < rn do
+        buffer_set(jh, i, buffer_get(out, i))
+        i = i + 1
+    end
+    return jh
+end
+
+export func dlut_jit_free(jh: Buffer) -> Unit
+    if buffer_len(jh) < 96 then
+        return
+    end
+    var fn_p: Int = rt_fn(144)
+    if fn_p == 0 then
+        return
+    end
+    var args: Buffer = buffer_new(16)
+    store_int(args, 0, c_buffer_address(jh))
+    store_int(args, 8, buffer_len(jh))
+    var _rc: Int = c_call(fn_p, "qqq", args)
+end
+
+# Zero-copy hot path for AVX-512F handles (calls RX fn pointer directly in-process!).
+# Scalar tail (0..7 items) or non-AVX512 portable fallback delegates into `qi_runtime_jin`.
+export func dlut_jit_exec_soa(
+    jh: Buffer, d: Buffer,
+    in_soa: Buffer, out_soa: Buffer, n_items: Int,
+    ptrs_in_ws: Buffer, ptrs_out_ws: Buffer, args_ws: Buffer
+) -> Int
+    if n_items <= 0 then
+        return 0
+    end
+    var n_in: Int = load_int(jh, 40)
+    var n_out: Int = load_int(jh, 48)
+    var done: Int = 0
+    if load_int(jh, 0) == 1 and n_items >= 8 then
+        var in_base: Int = c_buffer_address(in_soa)
+        var out_base: Int = c_buffer_address(out_soa)
+        var stride: Int = n_items * 8
+        var i: Int = 0
+        while i < n_in do
+            store_int(ptrs_in_ws, i * 8, in_base + i * stride)
+            i = i + 1
+        end
+        i = 0
+        while i < n_out do
+            store_int(ptrs_out_ws, i * 8, out_base + i * stride)
+            i = i + 1
+        end
+        store_int(args_ws, 0, c_buffer_address(ptrs_in_ws))
+        store_int(args_ws, 8, c_buffer_address(ptrs_out_ws))
+        store_int(args_ws, 16, n_items)
+        store_int(args_ws, 24, load_int(jh, 24))
+        done = c_call(load_int(jh, 8), "qqqqq", args_ws)
+    end
+    if done < n_items then
+        var fn_t: Int = rt_fn(152)
+        if fn_t == 0 then
+            return -1
+        end
+        var targs: Buffer = buffer_new(48)
+        store_int(targs, 0, c_buffer_address(d))
+        store_int(targs, 8, buffer_len(d))
+        store_int(targs, 16, c_buffer_address(in_soa))
+        store_int(targs, 24, c_buffer_address(out_soa))
+        store_int(targs, 32, n_items)
+        store_int(targs, 40, done)
+        return c_call(fn_t, "qqqqqqq", targs)
+    end
+    return 0
+end
+
+export func dlut_pcc_generate(jh: Buffer, seed32: Buffer, out_pkt: Buffer, out_pub32: Buffer) -> Int
+    var fn_p: Int = rt_fn(160)
+    if fn_p == 0 then
+        return -1
+    end
+    var args: Buffer = buffer_new(48)
+    store_int(args, 0, c_buffer_address(jh))
+    store_int(args, 8, buffer_len(jh))
+    store_int(args, 16, c_buffer_address(seed32))
+    store_int(args, 24, c_buffer_address(out_pkt))
+    store_int(args, 32, buffer_len(out_pkt))
+    store_int(args, 40, c_buffer_address(out_pub32))
+    return c_call(fn_p, "qqqqqqq", args)
+end
+
+export func dlut_pcc_adversarial_test(jh: Buffer, seed32: Buffer) -> Int
+    var fn_p: Int = rt_fn(168)
+    if fn_p == 0 then
+        return -1
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, c_buffer_address(jh))
+    store_int(args, 8, buffer_len(jh))
+    store_int(args, 16, c_buffer_address(seed32))
+    return c_call(fn_p, "qqqq", args)
+end
+
+export func dlut_pcc_verify(pkt: Buffer, pkt_len: Int, trusted_pub32: Buffer) -> Int
+    var fn_p: Int = rt_fn(184)
+    if fn_p == 0 then
+        return -1
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, c_buffer_address(pkt))
+    store_int(args, 8, pkt_len)
+    store_int(args, 16, c_buffer_address(trusted_pub32))
+    return c_call(fn_p, "qqqq", args)
+end
+
+export func microplan_pack_c8(verb: Int, tgt: Int, ambig: Int, corr: Int, conf_bps: Int, sense: Int) -> Int
+    var b0: Int = bit_and(verb, 255)
+    var b1: Int = bit_shl(bit_and(tgt, 255), 8)
+    var b2: Int = bit_shl(bit_and(ambig, 255), 16)
+    var b3: Int = bit_shl(bit_and(corr, 255), 24)
+    var b45: Int = bit_shl(bit_and(conf_bps, 65535), 32)
+    var b67: Int = bit_shl(bit_and(sense, 65535), 48)
+    return bit_or(bit_or(bit_or(b0, b1), bit_or(b2, b3)), bit_or(b45, b67))
+end
+
+export func microplan_build(
+    dec48: Buffer, arg0: Int, deadline_ms: Int, cap_mask: Int,
+    rollback_id: Int, c8_wire: Int, flags: Int,
+    pay_buf: Buffer, pay_len: Int,
+    seed32: Buffer, out_pkt: Buffer, out_pub32: Buffer
+) -> Int
+    var fn_p: Int = rt_fn(176)
+    if fn_p == 0 or pay_len < 0 then
+        return -1
+    end
+    var req: Buffer = buffer_new(136 + pay_len)
+    var di: Int = 0
+    while di < 48 do
+        store_int(req, di, load_int(dec48, di))
+        di = di + 8
+    end
+    store_int(req, 48, arg0)
+    store_int(req, 56, deadline_ms)
+    store_int(req, 64, cap_mask)
+    store_int(req, 72, rollback_id)
+    store_int(req, 80, c8_wire)
+    store_int(req, 88, flags)
+    store_int(req, 96, pay_len)
+    var si: Int = 0
+    while si < 32 do
+        buffer_set(req, 104 + si, buffer_get(seed32, si))
+        si = si + 1
+    end
+    var pi: Int = 0
+    while pi < pay_len do
+        buffer_set(req, 136 + pi, buffer_get(pay_buf, pi))
+        pi = pi + 1
+    end
+    var args: Buffer = buffer_new(40)
+    store_int(args, 0, c_buffer_address(req))
+    store_int(args, 8, buffer_len(req))
+    store_int(args, 16, c_buffer_address(out_pkt))
+    store_int(args, 24, buffer_len(out_pkt))
+    store_int(args, 32, c_buffer_address(out_pub32))
+    return c_call(fn_p, "qqqqqq", args)
+end
+
+export func microplan_verify(pkt: Buffer, pkt_len: Int, trusted_pub32: Buffer) -> Int
+    var fn_p: Int = rt_fn(192)
+    if fn_p == 0 then
+        return -1
+    end
+    var args: Buffer = buffer_new(24)
+    store_int(args, 0, c_buffer_address(pkt))
+    store_int(args, 8, pkt_len)
+    store_int(args, 16, c_buffer_address(trusted_pub32))
+    return c_call(fn_p, "qqqq", args)
 end

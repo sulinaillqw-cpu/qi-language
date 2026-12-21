@@ -5513,3 +5513,230 @@ export unsafe func qi_runtime_rt_parse_seed_hex_raw(src_ptr: Int, src_len: Int, 
     copy_buf_to_raw_fast(st, out32_ptr, seed32, 32)
     return 1
 end
+
+# =============================================================================
+# QI Single-Core Runtime Exports (`qi_runtime_rt_*`) — Slice 2: DLUT1 & QPLN1
+# Adds 7 exports (total 92 = 72 legacy + 20 qi_runtime_rt_*).
+# `dlut_pcc_verify` and `microplan_verify` reuse existing `qi_runtime_*`.
+# =============================================================================
+
+func rt_write_buf_out(st: Buffer, src: Buffer, n: Int, out_ptr: Int, out_cap: Int) -> Int
+    if out_ptr == 0 or out_cap < n then
+        return -2
+    end
+    if n > 0 then
+        copy_buf_to_raw_fast(st, out_ptr, src, n)
+    end
+    return n
+end
+
+export unsafe func qi_runtime_rt_dlut_extract_raw(prog_ptr: Int, prog_len: Int, fid: Int, out_ptr: Int, out_cap: Int) -> Int
+    if prog_ptr == 0 or prog_len <= 0 or prog_len > 67108864 or fid < 0 or out_ptr == 0 or out_cap <= 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var prog: Buffer = buffer_new(prog_len)
+    copy_raw_to_buf_fast(st, prog, prog_ptr, prog_len)
+    var d: Buffer = dlut.dlut_extract_from_lybc(prog, fid)
+    if not dlut.dlut_ok(d) then
+        return 0
+    end
+    return rt_write_buf_out(st, d, buffer_len(d), out_ptr, out_cap)
+end
+
+export unsafe func qi_runtime_rt_dlut_jit_compile_raw(d_ptr: Int, d_len: Int, out_jh_ptr: Int, out_jh_cap: Int) -> Int
+    if d_ptr == 0 or d_len < 128 or d_len > 16777216 or out_jh_ptr == 0 or out_jh_cap < 96 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var d: Buffer = buffer_new(d_len)
+    copy_raw_to_buf_fast(st, d, d_ptr, d_len)
+    var jh: Buffer = dlut.dlut_jit_compile(d)
+    if not dlut.dlut_jit_ok(jh) then
+        return 0
+    end
+    var jlen: Int = buffer_len(jh)
+    if jlen > out_jh_cap then
+        dlut.dlut_jit_free(jh)
+        return -2
+    end
+    copy_buf_to_raw_fast(st, out_jh_ptr, jh, jlen)
+    return jlen
+end
+
+export unsafe func qi_runtime_rt_dlut_jit_free_raw(jh_ptr: Int, jh_len: Int) -> Int
+    if jh_ptr == 0 or jh_len < 96 or jh_len > 16777216 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var jh: Buffer = buffer_new(jh_len)
+    copy_raw_to_buf_fast(st, jh, jh_ptr, jh_len)
+    dlut.dlut_jit_free(jh)
+    var z16: Buffer = buffer_new(16)
+    store_int(z16, 0, 0)
+    store_int(z16, 8, 0)
+    copy_buf_to_raw_fast(st, jh_ptr + 8, z16, 16)
+    return 0
+end
+
+export unsafe func qi_runtime_rt_dlut_eval_tail_raw(d_ptr: Int, d_len: Int, in_ptr: Int, out_ptr: Int, n_items: Int, start_idx: Int) -> Int
+    if d_ptr == 0 or d_len < 128 or d_len > 16777216 or in_ptr == 0 or out_ptr == 0 or n_items <= 0 or start_idx < 0 then
+        return -1
+    end
+    if start_idx >= n_items then
+        return 0
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var d: Buffer = buffer_new(d_len)
+    copy_raw_to_buf_fast(st, d, d_ptr, d_len)
+    if not dlut.dlut_ok(d) then
+        return -1
+    end
+    var n_in: Int = dlut.dlut_n_inputs(d)
+    var n_out: Int = dlut.dlut_n_outputs(d)
+    if n_in <= 0 or n_in > 16 or n_out <= 0 or n_out > 8 or n_items > 1048576 then
+        return -1
+    end
+    var stride: Int = n_items * 8
+    var cnt: Int = n_items - start_idx
+    var in_soa: Buffer = buffer_new(n_in * stride)
+    copy_raw_to_buf_fast(st, in_soa, in_ptr, n_in * stride)
+    var out_tail: Buffer = buffer_new(n_out * cnt * 8)
+    var row_in: Buffer = buffer_new(128)
+    var row_out: Buffer = buffer_new(64)
+    var idx: Int = start_idx
+    while idx < n_items do
+        var c: Int = 0
+        while c < n_in do
+            store_int(row_in, c * 8, load_int(in_soa, c * stride + idx * 8))
+            c = c + 1
+        end
+        var _er: Int = dlut.dlut_eval_scalar_one(d, row_in, 0, row_out, 0)
+        var o: Int = 0
+        while o < n_out do
+            store_int(out_tail, o * cnt * 8 + (idx - start_idx) * 8, load_int(row_out, o * 8))
+            o = o + 1
+        end
+        idx = idx + 1
+    end
+    var oc: Int = 0
+    while oc < n_out do
+        var dst_col: Int = out_ptr + oc * stride + start_idx * 8
+        var col_tmp: Buffer = buffer_new(cnt * 8)
+        var k: Int = 0
+        while k < cnt do
+            store_int(col_tmp, k * 8, load_int(out_tail, oc * cnt * 8 + k * 8))
+            k = k + 1
+        end
+        copy_buf_to_raw_fast(st, dst_col, col_tmp, cnt * 8)
+        oc = oc + 1
+    end
+    return 0
+end
+
+export unsafe func qi_runtime_rt_dlut_pcc_gen_raw(jh_ptr: Int, jh_len: Int, seed32_ptr: Int, out_pkt_ptr: Int, out_pkt_cap: Int, out_pub32_ptr: Int) -> Int
+    if jh_ptr == 0 or jh_len < 96 or jh_len > 16777216 or seed32_ptr == 0 or out_pkt_ptr == 0 or out_pkt_cap < 148 or out_pub32_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var jh: Buffer = buffer_new(jh_len)
+    var seed32: Buffer = buffer_new(32)
+    copy_raw_to_buf_fast(st, jh, jh_ptr, jh_len)
+    copy_raw_to_buf_fast(st, seed32, seed32_ptr, 32)
+    var pkt: Buffer = buffer_new(out_pkt_cap)
+    var pub32: Buffer = buffer_new(32)
+    var plen: Int = dlut.dlut_pcc_generate(jh, seed32, pkt, pub32)
+    if plen <= 0 then
+        return plen
+    end
+    copy_buf_to_raw_fast(st, out_pkt_ptr, pkt, plen)
+    copy_buf_to_raw_fast(st, out_pub32_ptr, pub32, 32)
+    return plen
+end
+
+export unsafe func qi_runtime_rt_dlut_pcc_adv_raw(jh_ptr: Int, jh_len: Int, seed32_ptr: Int) -> Int
+    if jh_ptr == 0 or jh_len < 96 or jh_len > 16777216 or seed32_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var jh: Buffer = buffer_new(jh_len)
+    var seed32: Buffer = buffer_new(32)
+    copy_raw_to_buf_fast(st, jh, jh_ptr, jh_len)
+    copy_raw_to_buf_fast(st, seed32, seed32_ptr, 32)
+    return dlut.dlut_pcc_adversarial_test(jh, seed32)
+end
+
+# Descriptor (136B + payload):
+#   [0..47] dec48, [48] arg0, [56] deadline_ms, [64] cap_mask, [72] rollback_id,
+#   [80] c8_wire, [88] flags, [96] pay_len, [104..135] seed32, [136..] pay_bytes
+export unsafe func qi_runtime_rt_microplan_build_raw(req_ptr: Int, req_len: Int, out_pkt_ptr: Int, out_pkt_cap: Int, out_pub32_ptr: Int) -> Int
+    if req_ptr == 0 or req_len < 136 or req_len > 1048576 or out_pkt_ptr == 0 or out_pkt_cap < 208 or out_pub32_ptr == 0 then
+        return -1
+    end
+    var sa: Int = ensure_state()
+    if sa == 0 then
+        return -1
+    end
+    var st: Buffer = raw_buffer_view(sa)
+    var req: Buffer = buffer_new(req_len)
+    copy_raw_to_buf_fast(st, req, req_ptr, req_len)
+    var pay_len: Int = load_int(req, 96)
+    if pay_len < 0 or 136 + pay_len > req_len then
+        return -1
+    end
+    var dec48: Buffer = buffer_new(48)
+    var di: Int = 0
+    while di < 48 do
+        store_int(dec48, di, load_int(req, di))
+        di = di + 8
+    end
+    var seed32: Buffer = buffer_new(32)
+    var si: Int = 0
+    while si < 32 do
+        buffer_set(seed32, si, buffer_get(req, 104 + si))
+        si = si + 1
+    end
+    var pay_buf: Buffer = buffer_new(pay_len + 8)
+    var pi: Int = 0
+    while pi < pay_len do
+        buffer_set(pay_buf, pi, buffer_get(req, 136 + pi))
+        pi = pi + 1
+    end
+    var pkt: Buffer = buffer_new(out_pkt_cap)
+    var pub32: Buffer = buffer_new(32)
+    var plen: Int = dlut.microplan_build(
+        dec48, load_int(req, 48), load_int(req, 56), load_int(req, 64),
+        load_int(req, 72), load_int(req, 80), load_int(req, 88),
+        pay_buf, pay_len, seed32, pkt, pub32
+    )
+    if plen <= 0 then
+        return plen
+    end
+    copy_buf_to_raw_fast(st, out_pkt_ptr, pkt, plen)
+    copy_buf_to_raw_fast(st, out_pub32_ptr, pub32, 32)
+    return plen
+end

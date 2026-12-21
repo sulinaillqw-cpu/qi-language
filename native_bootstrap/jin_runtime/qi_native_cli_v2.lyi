@@ -17,7 +17,6 @@ import jqn from "std/jqn_transport.lyi"
 import nsr from "std/jin_ns_ring.lyi"
 import kv from "std/qi_vm_kernel_fast.lyi"
 import jit from "std/qi_v17_jit_x64.lyi"
-import dlut from "std/qi_dlut_simd_jit.lyi"
 import hz from "std/qi_hanzi5_soa.lyi"
 import hzdoc from "std/hzdoc_codec.lyi"
 import ctx from "std/hzdoc_context.lyi"
@@ -6269,7 +6268,7 @@ func dlut_rule_ok(d: Buffer, r: Int, row: Buffer) -> Bool
 end
 
 func dlut_eval_rid(d: Buffer, row: Buffer) -> Int
-    var nr: Int = dlut.dlut_n_rules(d)
+    var nr: Int = rt.dlut_n_rules(d)
     var r: Int = 0
     while r < nr do
         if dlut_rule_ok(d, r, row) then return r end
@@ -6309,7 +6308,7 @@ func dlut_dodge_pred(d: Buffer, po: Int, row: Buffer) -> Bool
 end
 
 func dlut_col_score(d: Buffer, col: Int, val: Int) -> Int
-    var nr: Int = dlut.dlut_n_rules(d)
+    var nr: Int = rt.dlut_n_rules(d)
     var ro_b: Int = load_int(d, 80) / 8
     var po_b: Int = load_int(d, 88)
     var row: Buffer = buffer_new(128)
@@ -6331,7 +6330,7 @@ func dlut_col_score(d: Buffer, col: Int, val: Int) -> Int
 end
 
 func dlut_build_witness_rows(d: Buffer, n_in: Int, out_soa: Buffer, max_w: Int, hit_box: Buffer) -> Int
-    var nr: Int = dlut.dlut_n_rules(d)
+    var nr: Int = rt.dlut_n_rules(d)
     var ro_w: Int = load_int(d, 80) / 8
     var po_b: Int = load_int(d, 88)
     var base: Buffer = buffer_new(128)
@@ -6536,25 +6535,25 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
 
     # 1. Lift ANY compiled Qi policy `.lybc` -> Universal Branchless `DLUT1`
     var t_lift0: Int = monotonic_ns()
-    var d: Buffer = dlut.dlut_extract_from_lybc(prog, fid)
+    var d: Buffer = rt.dlut_extract_from_lybc(prog, fid)
     var lift_us: Int = (monotonic_ns() - t_lift0) / 1000
-    if not dlut.dlut_ok(d) then
+    if not rt.dlut_ok(d) then
         err_ln("ERR: function could not be lifted to branchless DLUT1 (contains loops or unsupported ops)")
         return 3
     end
 
     # 2. JIT-compile `DLUT1` -> Universal W^X AVX-512F 8-wide i64 SIMD native machine code!
     var t_jit0: Int = monotonic_ns()
-    var djh: Buffer = dlut.dlut_jit_compile(d)
+    var djh: Buffer = rt.dlut_jit_compile(d)
     var djit_us: Int = (monotonic_ns() - t_jit0) / 1000
-    if not dlut.dlut_jit_ok(djh) then
+    if not rt.dlut_jit_ok(djh) then
         err_ln("ERR: DLUT1 SIMD JIT compilation failed")
         return 3
     end
 
     # 3. Generate live RFC 8032 Ed25519-signed `.jinpcc` certificate & run 3-class adversarial tamper gate
     #    (only emitted for AVX-512F machine-code handles `jh[0]==1`; portable scalar fallback skips cert).
-    var is_avx512_d: Bool = dlut.dlut_jit_is_avx512(djh)
+    var is_avx512_d: Bool = rt.dlut_jit_is_avx512(djh)
     var pcc_len: Int = 0
     var pcc_gen_us: Int = 0
     var pcc_ver_us: Int = 0
@@ -6568,24 +6567,24 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
         var pcc_pkt: Buffer = buffer_new(32768)
         var pcc_pub: Buffer = buffer_new(32)
         var t_pcc0: Int = monotonic_ns()
-        pcc_len = dlut.dlut_pcc_generate(djh, seed32, pcc_pkt, pcc_pub)
+        pcc_len = rt.dlut_pcc_generate(djh, seed32, pcc_pkt, pcc_pub)
         pcc_gen_us = (monotonic_ns() - t_pcc0) / 1000
         if pcc_len <= 0 then
-            dlut.dlut_jit_free(djh)
+            rt.dlut_jit_free(djh)
             err_ln(concat2("ERR: .jinpcc generation failed rc=", int_bytes(pcc_len)))
             return 4
         end
         var t_pv0: Int = monotonic_ns()
-        var pv_rc: Int = dlut.dlut_pcc_verify(pcc_pkt, pcc_len, pcc_pub)
+        var pv_rc: Int = rt.dlut_pcc_verify(pcc_pkt, pcc_len, pcc_pub)
         pcc_ver_us = (monotonic_ns() - t_pv0) / 1000
         if pv_rc != 0 then
-            dlut.dlut_jit_free(djh)
+            rt.dlut_jit_free(djh)
             err_ln(concat2("ERR: .jinpcc verification failed rc=", int_bytes(pv_rc)))
             return 4
         end
-        var adv_rc: Int = dlut.dlut_pcc_adversarial_test(djh, seed32)
+        var adv_rc: Int = rt.dlut_pcc_adversarial_test(djh, seed32)
         if adv_rc <= 0 then
-            dlut.dlut_jit_free(djh)
+            rt.dlut_jit_free(djh)
             err_ln(concat2("ERR: .jinpcc adversarial tamper gate failed rc=", int_bytes(adv_rc)))
             return 4
         end
@@ -6594,17 +6593,17 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
         end
     else
         if byte_count(out_pcc) > 0 then
-            dlut.dlut_jit_free(djh)
+            rt.dlut_jit_free(djh)
             err_ln("ERR: --out-pcc requires AVX-512F machine-code backend (portable scalar fallback active)")
             return 4
         end
     end
 
     # 4. 3-Way Bit-Exact Oracle Parity: Pure-VM == Scalar W^X JIT == Universal AVX-512F SIMD DLUT1!
-    var n_in: Int = dlut.dlut_n_inputs(d)
-    var n_out: Int = dlut.dlut_n_outputs(d)
+    var n_in: Int = rt.dlut_n_inputs(d)
+    var n_out: Int = rt.dlut_n_outputs(d)
     var n_test: Int = 73
-    var max_wit: Int = dlut.dlut_n_rules(d) + 1
+    var max_wit: Int = rt.dlut_n_rules(d) + 1
     var wit_soa_t: Buffer = buffer_new(n_in * max_wit * 8 + 64)
     var wit_hit_box: Buffer = buffer_new(8)
     var n_wit: Int = dlut_build_witness_rows(d, n_in, wit_soa_t, max_wit, wit_hit_box)
@@ -6650,7 +6649,7 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
     var p_in_ws: Buffer = buffer_new(16 * 8)
     var p_out_ws: Buffer = buffer_new(8 * 8)
     var a_ws: Buffer = buffer_new(32)
-    var _ex_t: Int = dlut.dlut_jit_exec_soa(djh, d, in_soa_t, out_soa_t, n_all, p_in_ws, p_out_ws, a_ws)
+    var _ex_t: Int = rt.dlut_jit_exec_soa(djh, d, in_soa_t, out_soa_t, n_all, p_in_ws, p_out_ws, a_ws)
 
     var want_tsv: Bool = byte_count(export_tbl) > 0
     var tsv_buf: Buffer = buffer_new(16)
@@ -6682,12 +6681,12 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
             c_t2 = c_t2 + 1
         end
         if kv.lybc_exec_pod(prog, vm_ws, fid, in_aos_t, 0, n_in * 8, out_vm_t, 0, n_out * 8, wb_t, 100000, 0, cb_t) != 0 then
-            dlut.dlut_jit_free(djh)
+            rt.dlut_jit_free(djh)
             err_ln("ERR: VM parity exec failed")
             return 5
         end
         if has_sj and jit.jit_exec_pod_batch(s_jh, 1, in_aos_t, n_in * 8, out_jit_t, n_out * 8, 100000, 0) != 0 then
-            dlut.dlut_jit_free(djh)
+            rt.dlut_jit_free(djh)
             err_ln("ERR: scalar JIT parity exec failed")
             return 5
         end
@@ -6697,12 +6696,12 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
             var v_simd: Int = load_int(out_soa_t, o_t * n_all * 8 + r_t * 8)
             if v_vm != v_simd then
                 pcc_err_mismatch("ERR: PARITY MISMATCH (VM vs SIMD)", r_t, o_t, v_vm, v_simd, in_aos_t, n_in)
-                dlut.dlut_jit_free(djh)
+                rt.dlut_jit_free(djh)
                 return 5
             end
             if has_sj and gi(out_jit_t, o_t) != v_simd then
                 pcc_err_mismatch("ERR: PARITY MISMATCH (JIT vs SIMD)", r_t, o_t, gi(out_jit_t, o_t), v_simd, in_aos_t, n_in)
-                dlut.dlut_jit_free(djh)
+                rt.dlut_jit_free(djh)
                 return 5
             end
             o_t = o_t + 1
@@ -6715,7 +6714,7 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
     end
     if want_tsv then
         if fm.write_file_overwrite(export_tbl, buffer_bytes(tsv_buf, 0, tsv_pos)) != 0 then
-            dlut.dlut_jit_free(djh)
+            rt.dlut_jit_free(djh)
             err_ln(concat2("ERR: failed to write export table: ", export_tbl))
             return 6
         end
@@ -6744,11 +6743,11 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
     end
 
     var rounds_simd: Int = simd_iters
-    var _w_s: Int = dlut.dlut_jit_exec_soa(djh, d, in_soa_b, out_soa_b, bn, p_in_ws, p_out_ws, a_ws)
+    var _w_s: Int = rt.dlut_jit_exec_soa(djh, d, in_soa_b, out_soa_b, bn, p_in_ws, p_out_ws, a_ws)
     var ts0: Int = monotonic_ns()
     var rs: Int = 0
     while rs < rounds_simd do
-        var _e_s: Int = dlut.dlut_jit_exec_soa(djh, d, in_soa_b, out_soa_b, bn, p_in_ws, p_out_ws, a_ws)
+        var _e_s: Int = rt.dlut_jit_exec_soa(djh, d, in_soa_b, out_soa_b, bn, p_in_ws, p_out_ws, a_ws)
         if _e_s != 0 then
             err_ln("ERR: SIMD batch failed")
             return 5
@@ -6786,12 +6785,12 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
     out_kv(" scalar_rounds=", scalar_iters)
     out_kv(" inputs=", n_in)
     out_kv(" outputs=", n_out)
-    out_kv(" rules=", dlut.dlut_n_rules(d))
-    out_kv(" preds=", dlut.dlut_n_preds(d))
-    out_kv(" out0_bounds=[", dlut.dlut_min_out0(d))
-    out_kv("..", dlut.dlut_max_out0(d))
-    if dlut.dlut_jit_is_avx512(djh) then out_s("] avx512=1") else out_s("] avx512=0") end
-    out_kv(" code_bytes=", dlut.dlut_jit_code_len(djh))
+    out_kv(" rules=", rt.dlut_n_rules(d))
+    out_kv(" preds=", rt.dlut_n_preds(d))
+    out_kv(" out0_bounds=[", rt.dlut_min_out0(d))
+    out_kv("..", rt.dlut_max_out0(d))
+    if rt.dlut_jit_is_avx512(djh) then out_s("] avx512=1") else out_s("] avx512=0") end
+    out_kv(" code_bytes=", rt.dlut_jit_code_len(djh))
     out_kv(" lift_us=", lift_us)
     out_kv(" jit_us=", djit_us)
     if is_avx512_d then
@@ -6822,7 +6821,7 @@ func cmd_pcc_bench(path: Bytes, fn_opt: Bytes, n_items: Int, out_pcc: Bytes, exp
         out_s("N/A")
     end
     out_ln("")
-    dlut.dlut_jit_free(djh)
+    rt.dlut_jit_free(djh)
     return 0
 end
 
@@ -6886,7 +6885,7 @@ func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
     var corr_c: Int = load_int(frame, 32)
     var arg0_c: Int = load_int(frame, 48)
     var amb_c: Int = load_int(frame, 56)
-    var c8_wire: Int = dlut.microplan_pack_c8(act_c, tgt_c, amb_c, corr_c, conf_bps, 0)
+    var c8_wire: Int = rt.microplan_pack_c8(act_c, tgt_c, amb_c, corr_c, conf_bps, 0)
     var cap_mask: Int = 0
     if load_int(dec32, 0) == 1 then
         cap_mask = bit_shl(1, tgt_c)
@@ -6902,14 +6901,14 @@ func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
     var pub32: Buffer = buffer_new(32)
     var empty_pay: Buffer = buffer_new(8)
     var t0: Int = monotonic_ns()
-    var plen: Int = dlut.microplan_build(dec48, arg0_c, 5000, cap_mask, rollback_id, c8_wire, 5, empty_pay, 0, seed32, pkt, pub32)
+    var plen: Int = rt.microplan_build(dec48, arg0_c, 5000, cap_mask, rollback_id, c8_wire, 5, empty_pay, 0, seed32, pkt, pub32)
     var sign_us: Int = (monotonic_ns() - t0) / 1000
     if plen <= 0 then
         err_ln("ERR: microplan_build failed")
         return 2
     end
     var tv0: Int = monotonic_ns()
-    var vrc: Int = dlut.microplan_verify(pkt, plen, pub32)
+    var vrc: Int = rt.microplan_verify(pkt, plen, pub32)
     var ver_us: Int = (monotonic_ns() - tv0) / 1000
     if vrc != 0 then
         err_ln(concat2("ERR: microplan_verify failed rc=", int_bytes(vrc)))
