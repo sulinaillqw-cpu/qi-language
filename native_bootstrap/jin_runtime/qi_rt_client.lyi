@@ -1083,6 +1083,65 @@ export func lybc_fn_pod_out_bytes(prog: Buffer, fn_id: Int) -> Int
     return res
 end
 
+export func lybc_fn_vm_in_bytes(prog: Buffer, fn_id: Int) -> Int
+    var raw_p: Int = handle_raw_p(prog)
+    if raw_p == 0 or fn_id < 0 then
+        return -1
+    end
+    var res: Int = -1
+    unsafe do
+        var pv: Buffer = raw_buffer_view(raw_p)
+        if fn_id < load_int(pv, 16) then
+            var fe: Int = load_int(pv, 40) + fn_id * 64
+            var arity: Int = load_int(pv, fe + 16)
+            var p0_sfields: Int = load_int(pv, fe + 48)
+            if arity == 1 and p0_sfields > 0 then
+                res = p0_sfields * 8
+            else
+                res = arity * 8
+            end
+        end
+    end
+    return res
+end
+
+export func lybc_fn_vm_out_bytes(prog: Buffer, fn_id: Int) -> Int
+    var raw_p: Int = handle_raw_p(prog)
+    if raw_p == 0 or fn_id < 0 then
+        return -1
+    end
+    var res: Int = -1
+    unsafe do
+        var pv: Buffer = raw_buffer_view(raw_p)
+        if fn_id < load_int(pv, 16) then
+            var fe: Int = load_int(pv, 40) + fn_id * 64
+            var ret_sfields: Int = load_int(pv, fe + 56)
+            if ret_sfields > 0 then
+                res = ret_sfields * 8
+            else
+                res = 8
+            end
+        end
+    end
+    return res
+end
+
+export func lybc_fn_vm_arity(prog: Buffer, fn_id: Int) -> Int
+    var raw_p: Int = handle_raw_p(prog)
+    if raw_p == 0 or fn_id < 0 then
+        return -1
+    end
+    var res: Int = -1
+    unsafe do
+        var pv: Buffer = raw_buffer_view(raw_p)
+        if fn_id < load_int(pv, 16) then
+            var fe: Int = load_int(pv, 40) + fn_id * 64
+            res = load_int(pv, fe + 16)
+        end
+    end
+    return res
+end
+
 export func vm_ws_new() -> Buffer
     var fn_p: Int = rt_fn(216)
     if fn_p == 0 then

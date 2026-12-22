@@ -12,7 +12,7 @@
 | 原生 AOT 编译器库 `qic_v2_aot.dll/.so` | Win `3,068,416 B` / Linux `3,072,712 B`（`ldd` 仅 `libc.so.6`，修复 Linux `qi_std` `R_MEMORY`） |
 | 预编译标准库 `qi_std.qlib` | `954,465 B`（`14` 个具体 EN 模块，绑定 `qic_v2.lybc` SHA-256 + 双重 CRC-32C，失配 Fail-Closed 回退源码；`src_benefits_from_qlib()` 按导入特征触发） |
 | 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`07cf31b`、`lyi.exe` SHA-256 `E00F748C...`、`stdlib.jlib` `F4ACF591...`） |
-| 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `4,387,328 B`（较 `10,315,264 B` **-57.5%**）/ `qi-native-linux` `4,211,400 B`（较 `9,867,976 B` **-57.3%**）；`qi_runtime_jin.dll` `2,275,328 B` / `libqi_runtime_jin.so` `2,261,704 B` |
+| 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `4,430,848 B`（较 `10,315,264 B` **-57.0%**）/ `qi-native-linux` `4,252,360 B`（较 `9,867,976 B` **-56.9%**）；`qi_runtime_jin.dll` `2,275,328 B` / `libqi_runtime_jin.so` `2,261,704 B` |
 | 编译峰值 WS（`--opt=2`，Slice 4 收口时实测） | `qi-native` Win `351.6 MiB`（较 `484.9 MiB` **-133.3 MiB**）/ Linux `345.1 MiB`（较 `482.1 MiB` **-137.0 MiB**）；`qi_runtime_jin` Win `338.6 MiB` / Linux `333.6 MiB` |
 | Windows 原生二进制纯净度 | `8/8` PE IAT 严格为 `["kernel32.dll", "shell32.dll"]`，0% Rust / 0% Python / 0% CRT |
 | WSL2 Linux x64 实测 | `Linux 6.6.87.2-microsoft-standard-WSL2`：`libqi_runtime_jin.so` **`EXPORTS=123`（`72` 旧导出零改动 + `51` 个 `qi_runtime_rt_*`）**，`ldd` 仅 `libc.so.6`，`live0=0 live1=0`；`qi-native-linux` 跨 OS `.qicart v3`、`ZH_BUILD_SHA` 比特一致、`check --json`/`policy-report`/`replay 30/30`/`qi_std 32/32`/`code_lint 2/2`/`jqc1`/`hanzi5`/`pcc-bench 73/73+23/23` 全绿 |

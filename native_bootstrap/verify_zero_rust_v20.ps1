@@ -1354,4 +1354,68 @@ try {
     Remove-Item -Recurse -Force $TmpG28 -ErrorAction SilentlyContinue
 }
 
+# Regression check: run-artifact multi-arg (--arg0..--arg3, --args w/ negatives), struct return, and rich ERR_VM rc=2 diagnostics
+$TmpRA = Join-Path ([System.IO.Path]::GetTempPath()) ("qi_ra_gate-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force -Path $TmpRA | Out-Null
+try {
+    $raSrc = Join-Path $TmpRA "multi_arg_policy.qi"
+    $raLy = Join-Path $TmpRA "multi_arg_policy.lybc"
+    [System.IO.File]::WriteAllText($raSrc, @"
+module ra_multi_arg_test
+
+@layout(c, size = 32)
+pub struct GearOut {
+    a: Int
+    b: Int
+    c: Int
+    d: Int
+}
+pub fun eval_train_auto_gear(vram: Int, ram: Int, fg: Int, params: Int) -> Int {
+    return vram * 1000 + ram * 100 + fg * 10 + params
+}
+pub fun eval_gear_vec(vram: Int, ram: Int, fg: Int, params: Int) -> GearOut {
+    return GearOut(a: vram, b: ram, c: fg, d: params)
+}
+pub fun eval_gear_sum(g: GearOut) -> Int {
+    return g.a + g.b + g.c + g.d
+}
+pub fun main() -> Int {
+    return 0
+}
+"@, [System.Text.UTF8Encoding]::new($false))
+    & $QiNative build --no-cache $raSrc -o $raLy | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $raLy)) { throw "run-artifact regression build failed" }
+    $r1 = (& $QiNative run-artifact $raLy --fn eval_train_auto_gear --arg0 4 --arg1 3 --arg2 2 --arg3 1 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $r1 -ne "4321") { throw "run-artifact --arg0..--arg3 failed rc=$LASTEXITCODE out=$r1" }
+    $r2 = (& $QiNative run-artifact $raLy --fn eval_train_auto_gear --args 5,-2,0,7 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $r2 -ne "4807") { throw "run-artifact --args negative failed rc=$LASTEXITCODE out=$r2" }
+    $r3 = (& $QiNative run-artifact $raLy --fn eval_gear_vec --args 10,20,30,40 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $r3 -ne "10,20,30,40") { throw "run-artifact multi-field POD out failed rc=$LASTEXITCODE out=$r3" }
+    $r4 = (& $QiNative run-artifact $raLy --fn eval_gear_sum --args 10,20,30,40 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $r4 -ne "100") { throw "run-artifact struct-in failed rc=$LASTEXITCODE out=$r4" }
+    $rMis2 = (& $QiNative run-artifact $raLy --fn eval_train_auto_gear --arg0 1 --arg1 2 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 12 -or $rMis2 -notmatch "ERR_VM rc=2" -or $rMis2 -notmatch "fn=eval_train_auto_gear" -or $rMis2 -notmatch "expected_args=4 \(32 B\)" -or $rMis2 -notmatch "actual_args=2 \(16 B\)") {
+        throw "run-artifact 2-of-4 mismatch diag failed rc=$LASTEXITCODE out=$rMis2"
+    }
+    $rMis0 = (& $QiNative run-artifact $raLy --fn eval_train_auto_gear 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 12 -or $rMis0 -notmatch "ERR_VM rc=2" -or $rMis0 -notmatch "expected_args=4 \(32 B\)" -or $rMis0 -notmatch "actual_args=0 \(0 B\)") {
+        throw "run-artifact 0-of-4 mismatch diag failed rc=$LASTEXITCODE out=$rMis0"
+    }
+    $rMisS = (& $QiNative run-artifact $raLy --fn eval_gear_sum --args 1,2 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 12 -or $rMisS -notmatch "ERR_VM rc=2" -or $rMisS -notmatch "expected_args=1 struct\(4 fields / 32 B\)" -or $rMisS -notmatch "actual_args=2 \(16 B\)") {
+        throw "run-artifact struct mismatch diag failed rc=$LASTEXITCODE out=$rMisS"
+    }
+    $rBad = (& $QiNative run-artifact $raLy --fn eval_train_auto_gear --args 1,abc,3,4 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 2 -or $rBad -notmatch "invalid integer list") {
+        throw "run-artifact bad --args diag failed rc=$LASTEXITCODE out=$rBad"
+    }
+    $rHelp = (& $QiNative run-artifact --help 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $rHelp -notmatch "--arg15" -or $rHelp -notmatch "--args") {
+        throw "run-artifact --help failed rc=$LASTEXITCODE out=$rHelp"
+    }
+    Write-Host "  [RUN_ARTIFACT_MULTIARG_OK] arg0_3=4321 args_csv_neg=4807 pod_out=10,20,30,40 struct_in=100 mismatch_2of4=rc12 mismatch_0of4=rc12 mismatch_struct=rc12 bad_csv=rc2 help=PASS"
+} finally {
+    Remove-Item -Recurse -Force $TmpRA -ErrorAction SilentlyContinue
+}
+
 Write-Host "`nALL 28/28 ZERO-RUST ZERO-PYTHON QI V3.3 GATES PASSED (0% Rust, 0% Python, 0% CRT)!"

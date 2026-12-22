@@ -2337,7 +2337,129 @@ end
 
 # ---- CLI Subcommand Implementations ----
 
-func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, nargs: Int, a0: Int, a1: Int) -> Int
+func is_ascii_ws_b(c: Int) -> Bool
+    return c == 32 or c == 9 or c == 13 or c == 10
+end
+
+func parse_i64_slice_strict(s: Bytes, lo: Int, hi: Int, out_box: Buffer) -> Bool
+    var a: Int = lo
+    var b: Int = hi
+    while a < b and is_ascii_ws_b(to_int(byte_at(s, a))) do
+        a = a + 1
+    end
+    while b > a and is_ascii_ws_b(to_int(byte_at(s, b - 1))) do
+        b = b - 1
+    end
+    if a >= b then
+        return false
+    end
+    var neg: Bool = false
+    var c0: Int = to_int(byte_at(s, a))
+    if c0 == 45 then
+        neg = true
+        a = a + 1
+    else
+        if c0 == 43 then
+            a = a + 1
+        end
+    end
+    if a >= b then
+        return false
+    end
+    var acc: Int = 0
+    while a < b do
+        var c: Int = to_int(byte_at(s, a))
+        if c < 48 or c > 57 then
+            return false
+        end
+        acc = acc * 10 + (c - 48)
+        a = a + 1
+    end
+    if neg then
+        store_int(out_box, 0, 0 - acc)
+    else
+        store_int(out_box, 0, acc)
+    end
+    return true
+end
+
+func parse_i64_strict(s: Bytes, out_box: Buffer) -> Bool
+    return parse_i64_slice_strict(s, 0, byte_count(s), out_box)
+end
+
+func parse_i64_csv_into(csv: Bytes, dst: Buffer, max_n: Int) -> Int
+    var n: Int = byte_count(csv)
+    if n <= 0 then
+        return -1
+    end
+    var tmp: Buffer = buffer_new(8)
+    var pos: Int = 0
+    var cnt: Int = 0
+    while true do
+        var sep: Int = pos
+        while sep < n and to_int(byte_at(csv, sep)) != 44 do
+            sep = sep + 1
+        end
+        if not parse_i64_slice_strict(csv, pos, sep, tmp) then
+            return -1
+        end
+        if cnt >= max_n then
+            return -2
+        end
+        store_int(dst, cnt * 8, load_int(tmp, 0))
+        cnt = cnt + 1
+        if sep >= n then
+            break
+        end
+        pos = sep + 1
+    end
+    return cnt
+end
+
+func parse_arg_flag_idx(a: Bytes, max_n: Int) -> Int
+    var n: Int = byte_count(a)
+    if n < 6 or not starts_with(a, "--arg") then
+        return -1
+    end
+    var idx: Int = 0
+    var i: Int = 5
+    while i < n do
+        var c: Int = to_int(byte_at(a, i))
+        if c < 48 or c > 57 then
+            return -1
+        end
+        idx = idx * 10 + (c - 48)
+        if idx >= max_n then
+            return -1
+        end
+        i = i + 1
+    end
+    return idx
+end
+
+func print_vm_layout_mismatch(fn_name: Bytes, exp_arity: Int, exp_in: Int, actual_args: Int, actual_in: Int, exp_out: Int, out_cap: Int) -> Unit
+    var msg: Bytes = concat3("ERR_VM rc=2 fn=", fn_name, " expected_args=")
+    if exp_in >= 0 and (exp_in % 8) == 0 then
+        var exp_slots: Int = exp_in / 8
+        if exp_arity == 1 and exp_slots > 1 then
+            msg = concat3(msg, "1 struct(", concat2(int_bytes(exp_slots), " fields / "))
+        else
+            msg = concat3(msg, int_bytes(exp_slots), " (")
+        end
+        msg = concat3(msg, int_bytes(exp_in), " B)")
+    else
+        msg = concat3(msg, int_bytes(exp_arity), concat3(" (", int_bytes(exp_in), " B)"))
+    end
+    msg = concat3(msg, " actual_args=", int_bytes(actual_args))
+    msg = concat3(msg, " (", concat2(int_bytes(actual_in), " B)"))
+    msg = concat3(msg, " expected_out_bytes=", int_bytes(exp_out))
+    if out_cap > 0 then
+        msg = concat3(msg, " out_cap=", int_bytes(out_cap))
+    end
+    err_ln(msg)
+end
+
+func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, args_buf: Buffer, nargs: Int) -> Int
     var lb: Buffer = buffer_new(8)
     var raw: Buffer = read_file_buf(path, lb)
     var n: Int = load_int(lb, 0)
@@ -2353,7 +2475,22 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, na
     var fid: Int = rt.lybc_find_function(prog, fn_name)
     if fid < 0 then
         err_ln(concat2("ERR: function not found: ", fn_name))
+        rt.buf_free(prog)
         return 4
+    end
+    if nargs < 0 or nargs > 16 then
+        err_ln("ERR: run-artifact supports 0..16 integer arguments")
+        rt.buf_free(prog)
+        return 2
+    end
+    var exp_arity: Int = rt.lybc_fn_vm_arity(prog, fid)
+    var exp_in: Int = rt.lybc_fn_vm_in_bytes(prog, fid)
+    var exp_out: Int = rt.lybc_fn_vm_out_bytes(prog, fid)
+    var actual_in: Int = nargs * 8
+    if exp_in >= 0 and actual_in != exp_in then
+        print_vm_layout_mismatch(fn_name, exp_arity, exp_in, nargs, actual_in, exp_out, 0)
+        rt.buf_free(prog)
+        return 12
     end
     var deadline_ms: Int = 0
     if timeout_ms > 0 then
@@ -2362,15 +2499,28 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, na
     var cbox: Buffer = buffer_new(8)
     buffer_set(cbox, 0, to_byte(0))
     if nargs > 0 then
-        var in_b: Buffer = buffer_new(16)
-        store_int(in_b, 0, a0)
-        store_int(in_b, 8, a1)
-        var out_b: Buffer = buffer_new(256)
+        var in_b: Buffer = buffer_new(actual_in + 16)
+        var ai: Int = 0
+        while ai < nargs do
+            store_int(in_b, ai * 8, load_int(args_buf, ai * 8))
+            ai = ai + 1
+        end
+        var out_cap: Int = 256
+        if exp_out > out_cap then
+            out_cap = exp_out + 16
+        end
+        var out_b: Buffer = buffer_new(out_cap)
         var wb: Buffer = buffer_new(8)
         var ws: Buffer = rt.vm_ws_new()
-        var rc_p: Int = rt.lybc_exec_pod(prog, ws, fid, in_b, 0, nargs * 8, out_b, 0, 256, wb, max_ins, deadline_ms, cbox)
+        var rc_p: Int = rt.lybc_exec_pod(prog, ws, fid, in_b, 0, actual_in, out_b, 0, out_cap, wb, max_ins, deadline_ms, cbox)
+        rt.buf_free(ws)
+        rt.buf_free(prog)
         if rc_p != 0 then
-            err_ln(concat2("ERR_VM rc=", int_bytes(rc_p)))
+            if rc_p == 2 then
+                print_vm_layout_mismatch(fn_name, exp_arity, exp_in, nargs, actual_in, exp_out, out_cap)
+            else
+                err_ln(concat3("ERR_VM rc=", int_bytes(rc_p), concat2(" fn=", fn_name)))
+            end
             return 10 + rc_p
         end
         var wlen: Int = load_int(wb, 0)
@@ -2381,6 +2531,18 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, na
             if wlen == 1 then
                 out_i(to_int(buffer_get(out_b, 0)))
                 out_ln("")
+            else
+                if wlen > 8 and (wlen % 8) == 0 then
+                    var oi: Int = 0
+                    while oi < wlen do
+                        if oi > 0 then
+                            out_s(",")
+                        end
+                        out_i(load_int(out_b, oi))
+                        oi = oi + 8
+                    end
+                    out_ln("")
+                end
             end
         end
         return 0
@@ -2397,7 +2559,7 @@ func cmd_run_lybc(path: Bytes, fn_name: Bytes, max_ins: Int, timeout_ms: Int, na
     rt.buf_free(ws0)
     rt.buf_free(prog)
     if rc != 0 then
-        err_ln(concat3("ERR_VM rc=", int_bytes(rc), concat2(" insts=", int_bytes(li_ws0))))
+        err_ln(concat3("ERR_VM rc=", int_bytes(rc), concat3(" fn=", fn_name, concat2(" insts=", int_bytes(li_ws0)))))
         return 10 + rc
     end
     return 0
@@ -6011,7 +6173,7 @@ func print_help() -> Unit
     out_ln("  qi-native build <file.qi> [-o out] [--target lybc|baremetal-x64|baremetal-arm64] [--entry name] [--artifact-version 16|17] [--no-dce] [--no-cache] [--no-qlib] [--vm-compiler]")
     out_ln("  qi-native build-qlib [-o out.qlib]")
     out_ln("  qi-native run <file.qi> [--bounded] [--max-instructions N] [--timeout-ms N] [--fn name] [--no-cache] [--no-qlib]")
-    out_ln("  qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--arg0 N] [--arg1 N]")
+    out_ln("  qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--arg0 N ... --arg15 N | --args a,b,c,...]")
     out_ln("  qi-native test [--no-cache] [--no-qlib] <dir_or_file>")
     out_ln("  qi-native policy-report <file.qi> [--json] [--strict]")
     out_ln("  qi-native replay [--source <file.qi> | --artifact <file.lybc>] --dataset <file.jsonl> [--fn name] [--jobs auto|N] [--json] [--no-cache] [--no-qlib] [--execute-only]")
@@ -8670,45 +8832,80 @@ func main() -> Int
         var fn_a: Bytes = "main"
         var max_ins_a: Int = 200000000
         var timeout_a: Int = 0
+        var args_buf_a: Buffer = buffer_new(16 * 8)
+        var z_ai: Int = 0
+        while z_ai < 16 do
+            store_int(args_buf_a, z_ai * 8, 0)
+            z_ai = z_ai + 1
+        end
+        var val_box_a: Buffer = buffer_new(8)
         var nargs_a: Int = 0
-        var a0_a: Int = 0
-        var a1_a: Int = 0
         var ai: Int = 1
         while ai < ac do
             var a: Bytes = get_arg(ai)
-            if str_eq(a, "--fn") and ai + 1 < ac then
-                fn_a = get_arg(ai + 1)
-                ai = ai + 2
+            if str_eq(a, "--help") or str_eq(a, "-h") then
+                out_ln("Usage: qi-native run-artifact <file.lybc> [--fn name] [--max-instructions N] [--timeout-ms N] [--arg0 N ... --arg15 N | --args a,b,c,...]")
+                return 0
             else
-                if str_eq(a, "--max-instructions") and ai + 1 < ac then
-                    max_ins_a = parse_int_arg(get_arg(ai + 1), max_ins_a)
+                if str_eq(a, "--fn") and ai + 1 < ac then
+                    fn_a = get_arg(ai + 1)
                     ai = ai + 2
                 else
-                    if str_eq(a, "--timeout-ms") and ai + 1 < ac then
-                        timeout_a = parse_int_arg(get_arg(ai + 1), 0)
+                    if str_eq(a, "--max-instructions") and ai + 1 < ac then
+                        max_ins_a = parse_int_arg(get_arg(ai + 1), max_ins_a)
                         ai = ai + 2
                     else
-                        if str_eq(a, "--arg0") and ai + 1 < ac then
-                            a0_a = parse_int_arg(get_arg(ai + 1), 0)
-                            if nargs_a < 1 then
-                                nargs_a = 1
-                            end
+                        if str_eq(a, "--timeout-ms") and ai + 1 < ac then
+                            timeout_a = parse_int_arg(get_arg(ai + 1), 0)
                             ai = ai + 2
                         else
-                            if str_eq(a, "--arg1") and ai + 1 < ac then
-                                a1_a = parse_int_arg(get_arg(ai + 1), 0)
-                                nargs_a = 2
+                            if str_eq(a, "--args") then
+                                if ai + 1 >= ac then
+                                    err_ln("ERR: --args requires comma-separated integer values")
+                                    return 2
+                                end
+                                var csv_cnt: Int = parse_i64_csv_into(get_arg(ai + 1), args_buf_a, 16)
+                                if csv_cnt == -2 then
+                                    err_ln("ERR: --args supports at most 16 integer arguments")
+                                    return 2
+                                end
+                                if csv_cnt < 0 then
+                                    err_ln(concat2("ERR: invalid integer list for --args: ", get_arg(ai + 1)))
+                                    return 2
+                                end
+                                nargs_a = csv_cnt
                                 ai = ai + 2
                             else
-                                fpath_a = a
-                                ai = ai + 1
+                                if starts_with(a, "--arg") then
+                                    var arg_idx: Int = parse_arg_flag_idx(a, 16)
+                                    if arg_idx < 0 then
+                                        err_ln(concat2("ERR: unsupported argument flag (expected --arg0..--arg15 or --args): ", a))
+                                        return 2
+                                    end
+                                    if ai + 1 >= ac then
+                                        err_ln(concat2("ERR: missing integer value for ", a))
+                                        return 2
+                                    end
+                                    if not parse_i64_strict(get_arg(ai + 1), val_box_a) then
+                                        err_ln(concat3("ERR: invalid integer value for ", a, concat2(": ", get_arg(ai + 1))))
+                                        return 2
+                                    end
+                                    store_int(args_buf_a, arg_idx * 8, load_int(val_box_a, 0))
+                                    if nargs_a < arg_idx + 1 then
+                                        nargs_a = arg_idx + 1
+                                    end
+                                    ai = ai + 2
+                                else
+                                    fpath_a = a
+                                    ai = ai + 1
+                                end
                             end
                         end
                     end
                 end
             end
         end
-        return cmd_run_lybc(fpath_a, fn_a, max_ins_a, timeout_a, nargs_a, a0_a, a1_a)
+        return cmd_run_lybc(fpath_a, fn_a, max_ins_a, timeout_a, args_buf_a, nargs_a)
     end
     if str_eq(cmd, "test") and ac >= 2 then
         var t_target: Bytes = ""
