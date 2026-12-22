@@ -1,6 +1,6 @@
-# Qi Python SDK 3.2.1 · Windows x64
+# Qi Python SDK 3.2.3 · Windows x64 / Linux x64
 
-Run `python -B sdk/python/test_native.py` after a native build. To select a library explicitly, pass an absolute path to `QiRuntime` or set `QI_RUNTIME_CAPI_LIB`. The default resolves the packaged or source-built `qi_runtime_jin.dll` and never searches Rust debug output. Keep `qic_v2.lybc` and `qic_v2_aot.dll` beside the runtime.
+Run `python -B sdk/python/test_native.py` after a native build. To select a library explicitly, pass an absolute path to `QiRuntime` or set `QI_RUNTIME_JIN_LIB` (legacy alias `QI_RUNTIME_CAPI_LIB` is also accepted). The default resolves the packaged or source-built `qi_runtime_jin.dll` (Linux: `libqi_runtime_jin.so`, macOS: `libqi_runtime_jin.dylib`) and never searches Rust debug output. Keep `qic_v2.lybc`, `qic_v2_aot.dll` (`.so`), and `qi_std.qlib` beside the runtime.
 
 ```python
 from qi_runtime import QiRuntime

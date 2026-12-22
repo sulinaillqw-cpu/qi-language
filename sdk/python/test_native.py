@@ -6,7 +6,7 @@ from qi_runtime import QiRuntime, QiRuntimeError, QiInvocationError, live_handle
 def main():
     dll = sys.argv[1] if len(sys.argv) > 1 else None
     runtime = QiRuntime(dll)
-    assert Path(runtime._lib._name).name == "qi_runtime_jin.dll"
+    assert Path(runtime._lib._name).name in ("qi_runtime_jin.dll", "libqi_runtime_jin.so", "libqi_runtime_jin.dylib")
     assert runtime.abi_version == 1
     assert live_handle_count(dll) == 0
     source = "公开 函数 计算(甲: 整数, 乙: 整数) -> 整数 { 返回 甲 + 乙 }"

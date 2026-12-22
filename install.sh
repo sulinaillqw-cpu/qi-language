@@ -38,8 +38,8 @@ case "$OS:$ARCH" in
         TARGET="macos-arm64"
         ;;
     *)
-        echo "error: unsupported platform '$OS/$ARCH' (prebuilt bundles target linux-x64 and macos-arm64)" >&2
-        echo "hint: build from source with: python3 scripts/bootstrap-source-build.py && cargo build --release -p qi_cli" >&2
+        echo "error: unsupported platform '$OS/$ARCH' (current official release bundles target windows-x64; linux-x64 cross-built binaries are verified on WSL2 in-repo)" >&2
+        echo "hint: build from source on Windows x64 with: pwsh -NoProfile -File native_bootstrap/build-native.ps1 -Verify" >&2
         exit 1
         ;;
 esac

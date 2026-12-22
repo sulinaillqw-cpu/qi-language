@@ -120,7 +120,7 @@ try {
     Write-Host ""
     Write-Host "Quick start:"
     Write-Host "  qi repl                     # Start interactive REPL"
-    Write-Host "  qi playground --open        # Launch zero-CDN web playground"
+    Write-Host "  qi spec --ai --json         # Print machine-readable AI spec card"
     Write-Host "  qi eval 'println(1 + 2)'    # Run an inline snippet"
     Write-Host ""
     Write-Host "Open a new terminal if 'qi' is not yet recognized in existing shells."

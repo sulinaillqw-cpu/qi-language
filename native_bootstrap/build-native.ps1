@@ -80,6 +80,13 @@ try {
         try {
             Invoke-NativeTool "$Out/qi-native.exe" @('build-qlib','-o',"$Out/qi_std.qlib")
         } finally { Pop-Location }
+    } elseif (Test-Path -LiteralPath "$Out/qi-native.exe" -PathType Leaf) {
+        Push-Location $root
+        try {
+            Invoke-NativeTool "$Out/qi-native.exe" @('build-qlib','-o',"$Out/qi_std.qlib")
+        } finally { Pop-Location }
+    } elseif (Test-Path -LiteralPath "$Out/qi_std.qlib" -PathType Leaf) {
+        Remove-Item -LiteralPath "$Out/qi_std.qlib" -Force
     }
 } finally {
     Pop-Location

@@ -1,26 +1,23 @@
-# Qi 3.2.3-native 原生工具链
+# Qi v3.3 (`3.2.3-native`) 原生工具链
 
 ## 从干净源码构建
 
-本分支使用 Windows x64、PowerShell 7、Jin 0.55.2-self-dev（v51.2）。运行时和 CLI 使用 Jin 标准库中的 VM 和机器码生成模块，Jin 工具链需独立取得。依赖摘要在 [toolchain.lock.json](toolchain.lock.json)。
+本分支使用 Windows x64（含交叉编译 WSL2 Linux x64 产物）、PowerShell 7、Jin `0.59.0-self-dev`（`v55.11`，锁定提交 `0062d48`，含 `eee9e00` Linux x64 SysV AVX-512F `DLUT1`，100% `--strict-unsafe` 零 `--allow-legacy-unsafe`）。运行时和 CLI 使用 Jin 标准库中的 VM 和机器码生成模块，Jin 工具链需独立取得。依赖摘要在 [toolchain.lock.json](toolchain.lock.json)。
 
-1. 将已授权的 Jin 安装目录放到同级 `lianyi编程语言`，或指定环境变量 `JIN_ROOT`。目录内应含 `bin/lyi.exe`、`bin/stdlib.jlib` 和锁文件列出的 35 个 `stdlib/*.lyi` 模块。打包还需 `LICENSE` 和 `NOTICE`。CI 可设置仓库变量 `JIN_TOOLCHAIN_URL`，指向包含上述相对路径的已授权 HTTPS ZIP。脚本在执行编译器前核对上述工具与模块的 SHA-256。若未显式设置路径，优先使用本地 `target/jin-版本号-编译器哈希前12位-标准库哈希前12位` 中锁定的副本，再查找同级目录。
+1. 将已授权的 Jin 安装目录放到同级 `lianyi编程语言`，或指定环境变量 `JIN_ROOT`。目录内应含 `bin/lyi.exe`、`bin/stdlib.jlib` 和锁文件列出的 `36` 个 `stdlib/*.lyi` 模块。打包还需 `LICENSE` 和 `NOTICE`。CI 可设置仓库变量 `JIN_TOOLCHAIN_URL`，指向包含上述相对路径的已授权 HTTPS ZIP。脚本在执行编译器前核对上述工具与模块的 SHA-256。若未显式设置路径，优先使用本地 `target/jin-版本号-编译器哈希前12位-标准库哈希前12位` 中锁定的副本，再查找同级目录。
 2. 在 Qi 根目录运行 `./native_bootstrap/build-native.ps1 -Verify`。构建不需要 Cargo、Python、旧输出目录或外部 Rust 仓库。构建阶段在独立临时目录完成。
-3. 若还需验证 Python 宿主，用 `./scripts/ci.ps1` 执行完整构建、原生验收和 Python 冒烟测试。生成 Windows 解压包用 `./scripts/package-native.ps1`，产物在 `target/release-native`，含 SHA-256 清单。工作流只为匹配版本的标签创建草稿。
+3. 若还需验证 Python 宿主，用 `./scripts/ci.ps1` 执行完整构建、原生验收和 Python 冒烟测试。生成 Windows 解压包用 `./scripts/package-native.ps1`（含 `qi_runtime_jin.dll`、`qi_runtime_jin.h`、`qic_v2.lybc`、`qi_std.qlib`、`qic_v2_aot.dll`、`qi_lybc_aot_to_jin.exe` 与全部中文示例及 `examples/qi_jin_minimal_starter`），产物在 `target/release-native`，含 SHA-256 清单。
 
 ## 自举与源文件
 
-- `qi_compiler/src/*.qi` 按文件名以单个 LF 连接，生成 `qi_compiler/qic_v2.qi`。源码变更后执行 `./native_bootstrap/build-native.ps1 -RefreshCompiler -Verify` 同步合并源码与生成的 AOT 源码，提交时包含两者。
-- 从仓库中跟踪的 `jin_runtime/qic_v2_native_aot.lyi` 构建种子编译器。CLI 生成 C1，runner 用相同的原始合并源码分别自编译出 C2 和 C3，强制核对 C2 与 C3 的 SHA-256，再生成并构建新的 AOT。CLI 打包源码会在结尾补换行，因此比较字节码时必须固定源字节。
-- 常规构建还会检查生成源码是否与仓库一致。单独编译可用 `-CompilerOnly` 或 `-RuntimeOnly`。完整验收使用 `verify_zero_rust_v20.ps1` 和 `verify_correctness.ps1`。后者覆盖负例、中文句式、回放、错误退出和命令参数。
-- `pcc-bench --items 8192 --iters 200` 分别设置每批元素和重复轮数。不传轮数时，SIMD 默认 2000 轮，标量默认 200 轮。微基准不能直接折算为业务服务吞吐。
+- `qi_compiler/src/*.qi`（9 个文件，其中原 `03_compiler_core.qi` 已拆分为 `03a`/`03b`/`03c`/`03d`）按文件名以单个 LF 连接，生成 `qi_compiler/qic_v2.qi`。源码变更后执行 `./native_bootstrap/build-native.ps1 -RefreshCompiler -Verify` 同步合并源码与生成的 AOT 源码，提交时包含两者。
+- 从仓库中跟踪的 `jin_runtime/qic_v2_native_aot.lyi` 构建种子编译器。CLI 生成 C1，runner 用相同的原始合并源码分别自编译出 C2 和 C3，强制核对 C2 与 C3 的 SHA-256，再生成并构建新的 AOT (`qic_v2_aot.dll/.so`) 与预编译标准库 (`qi_std.qlib`)。
+- 常规构建还会检查生成源码是否与仓库一致。单独编译可用 `-CompilerOnly`（注意重编 `qic_v2.lybc` 时会同步重建 `qi_std.qlib` 或失效旧包）或 `-RuntimeOnly`。完整验收使用 `verify_zero_rust_v20.ps1`（29/29 门禁）、`verify_correctness.ps1`（177 断言）和 `verify_linux_wsl.ps1`（WSL2 Ubuntu 6.6 x86_64）。
+- 槽位 `8/9/10/11/12/30/31` 懒初始化已全部切换为原子 `raw_global_cas`（槽位 `31` 已在 Jin `1c9e748` `docs/RAW_GLOBAL_REGISTRY.md` 登记为双语义，后续奇侧新槽位请从 `32..63` 分配）。
+- `qi_runtime_jin.dll` / `libqi_runtime_jin.so` 导出 `123` 个符号（`72` 旧导出 + `51` `qi_runtime_rt_*` 内部 C ABI）；`qi-native` 静态零 `std/qi_*` 依赖，通过 `qi_rt_client.lyi` 动态调度。最新精确体积与 SHA-256 见 [CHECK_REPORT.md](../CHECK_REPORT.md)。
 - 旧 Rust 相关流程保存在 `_ci/legacy-rust/workflows`，不参与当前分支的原生验收。
-- `.qicart v3` 验签与加载已改为严格 fail-closed：空信任公钥返回 `rc=8`，支持逗号分隔多钥轮换，匹配 `--revoked-key-ids` 返回 `rc=9`，请求 `--allow-permission` 权限白名单时返回 `rc=10`（v3 320B 头不含权限清单）；诊断命令 `cartridge inspect` 会明确输出 `trusted_key_checked` 与 `self_signed`。
-- `native_bootstrap/jin_runtime/qi_ac_simd_jit.lyi` 历史独立副本已移除（当前锁定 Jin `0.53.0-self-dev` 的 `std/qi_v17_jit_x64.lyi` 已内置自适应 1..4B AVX2 Teddy）。
-- `native_bootstrap/out/libqi_runtime_jin.so`（`2,114,248 B`、`72/72` 导出符号与 `qi_runtime_jin.h` 一致、`ldd` 仅依赖 `libc.so.6`）与 `native_bootstrap/out/qi-native-linux`（`9,237,192 B`）已正式纳入 `build-native.ps1` 构建流程（`lyi library/build --target linux-x64 --opt=2`）。已在 **WSL2 Ubuntu Linux 6.6.87.2 x86_64** 实机验通：纯 Jin 探针 [qi_linux_so_probe.lyi](bench/qi_linux_so_probe.lyi) 通过 `dlopen`→`abi`/`caps`/`ed_tier`/`CancelToken`/`load_artifact`/`bind_function`/`pod_layout`/`invoke_pod`/`live_handles=0` 全链路；`qi-native-linux` 通过 `--version`/`eval`/`crypto-bench`（`CRYPTO_CAPS=511`）与 `intent-bench`（`6/6`, `103,575` 字）。尚未覆盖：独立原生 Linux 发行版物理机、Linux 多线程 `pthread` 并发压测与 ARM64 Linux。
-- `qi_compiler/src/03_compiler_core.qi` 已按原有节标题字节无损拆分为 `03a_state_and_types.qi`、`03b_prescan_signatures.qi`、`03c_expr_stmt_compile.qi`、`03d_auto_ac_fusion.qi`（拼接后 `qic_v2.qi` 与 `qic_v2.lybc` SHA-256 逐字节不变）。
-- `native_bootstrap/jin_runtime/qi_qicart_v3.lyi` 薄壳与 `std/hanzi5_v53_engine.lyi` 旧引用已彻底移除，全部直连 Jin V50.1 `std/qi_qicart_fast.lyi`（含 `qicart_v3_verify_buf_policy` / `qicart_v3_inspect_json_policy`、`rc=8/9/10`、多钥轮换 CSV 与默认 fail-closed）与 `std/qi_hanzi5_soa.lyi`（`hz53_open_mmap` 等）。
-- 槽位 `8/9/10/11/12/30` 懒初始化已全部切换为原子 `raw_global_cas`（对齐 Jin `docs/RAW_GLOBAL_REGISTRY.md`），竞争失败方立即释放临时页/句柄。
+- `.qicart v3` 验签与加载默认严格 fail-closed：空信任公钥返回 `rc=8`，支持逗号分隔多钥轮换，匹配 `--revoked-key-ids` 返回 `rc=9`，请求 `--allow-permission` 权限白名单时返回 `rc=10`（v3 320B 头不含权限清单）；诊断命令 `cartridge inspect` 会明确输出 `trusted_key_checked` 与 `self_signed`。
+- `native_bootstrap/jin_runtime/qi_ac_simd_jit.lyi`、`qi_qicart_v3.lyi` 历史独立副本已移除，全部直连 Jin `std/qi_v17_jit_x64.lyi`、`std/qi_qicart_fast.lyi` 与 `std/qi_hanzi5_soa.lyi`。
 
 <details>
 <summary>Historical v2.7 implementation notes and measurements</summary>

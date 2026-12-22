@@ -52,7 +52,31 @@
 ./bin/qi.exe replay --source policies/ai_agent_security_pack.qi --dataset policies/golden_ai_agent_security_pack.jsonl --jobs auto --json
 ```
 
-`QI4102` 表示类型不匹配，`QI4802` 表示一句中文未能确定含义。测试使用 `断言` 标记失败，`主函数` 的普通整数返回值不作为进程退出码。自动化调用请检查退出码。
+`QI4102` 表示类型不匹配，`QI4801` 表示条件矛盾/空区间，`QI4802` 表示规则死分支或自然中文句式未确定，`QI4803` 表示不变量越界。测试使用 `断言` 标记失败，`主函数` 的普通整数返回值不作为进程退出码。自动化调用请检查退出码。
+
+## 进阶自然中文与 AI 自修复闭环（Phase 3a–3g）
+
+除简单顺序句外，自然中文模式现已支持清单、映射、循环、记录、点号路径规则、库引用、枚举、`匹配`/`情况`/`默认`、`整数结果`/`可选整数` 与括号/一元表达式（完整示例见 `examples/中文*.qi`）：
+
+```qi
+枚举 状态：待审，已批，已拒 结束
+记录 申请：编号: 整数，金额: 整数 结束
+规则 审批风险：
+    当 申请.金额 >= 1000 则 2
+    默认 则 0
+结束
+```
+
+推荐的人 + AI 协作命令：
+
+```powershell
+./native_bootstrap/out/qi-native.exe check --json app.qi                 # 结构化 code/line/column/fix_hint
+./native_bootstrap/out/qi-native.exe explain QI4803                        # 诊断说明
+./native_bootstrap/out/qi-native.exe policy-report app.qi --json --strict  # 死分支/重叠/不变量审计
+./native_bootstrap/out/qi-native.exe fmt --to-qi app.qi -o app_std.qi      # 自然中文 -> 标准 Qi
+./native_bootstrap/out/qi-native.exe spec --ai --json                      # 机器可读全量规格卡
+./native_bootstrap/out/qi-native.exe run-artifact app.lybc --args 4,-2,0,7 # 多参直跑单测
+```
 
 <details>
 <summary>v1.9 历史指令，仅适用于旧版 Rust 工程</summary>

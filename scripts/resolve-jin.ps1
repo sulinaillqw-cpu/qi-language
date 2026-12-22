@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 param(
     [string]$ProjectRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$JinRoot = $env:JIN_ROOT
@@ -10,7 +10,7 @@ if (!$JinRoot) {
     $JinRoot = Join-Path (Split-Path -Parent $ProjectRoot) 'lianyi编程语言'
     if (Test-Path -LiteralPath "$cache/bin/lyi.exe" -PathType Leaf) { $JinRoot = $cache }
 }
-if ($env:JIN_TOOLCHAIN_URL -and ($JinRoot -eq $cache -or !(Test-Path -LiteralPath "$JinRoot/bin/lyi.exe"))) {
+if ($env:JIN_TOOLCHAIN_URL -and !$PSBoundParameters.ContainsKey('JinRoot') -and !$env:JIN_ROOT) {
     if (([uri]$env:JIN_TOOLCHAIN_URL).Scheme -ne 'https') {throw 'Use HTTPS for JIN_TOOLCHAIN_URL'}
     $JinRoot = $cache
     if (@($lock.files.Keys | Where-Object { !(Test-Path -LiteralPath "$JinRoot/$_" -PathType Leaf) }).Count) {

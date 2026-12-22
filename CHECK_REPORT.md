@@ -4,20 +4,20 @@
 >
 > 历史 `3.2.1-native`（2026-12-17）逐轮计时与原始证据保留于 [verification/releases/qi_v321_native/](verification/releases/qi_v321_native/) 与 Git 历史（`git show 022019d:CHECK_REPORT.md`）。
 
-## 现役核心状态（Phase 3g + Linux AVX-512F `DLUT1` + `jqc1` 字读加速 + CLI 拆分收官）
+## 现役核心状态（全仓体检 Batch 1 P0 清零 + Batch 2 核心卫生收官）
 
 | 项目 | 实测值 |
 |---|---|
-| 自举编译器 `qic_v2.lybc` | `1,392,217 B`（`273` 函数 / `75,823` 指令，`C2=1,190 ms`、`C3=1,229 ms`，`C2 == C3` SHA-256 `B10AB2F7746DEA922683ED798C7F4849240869B7741AFE1545886D267AF3FBC2`） |
-| 原生 AOT 编译器库 `qic_v2_aot.dll/.so` | Win `3,164,672 B` / Linux `3,171,016 B`（`ldd` 仅 `libc.so.6`，修复 Linux `qi_std` `R_MEMORY`） |
-| 预编译标准库 `qi_std.qlib` | `954,465 B`（`14` 个具体 EN 模块，绑定 `qic_v2.lybc` SHA-256 + 双重 CRC-32C，失配 Fail-Closed 回退源码；`src_benefits_from_qlib()` 按导入特征触发） |
+| 自举编译器 `qic_v2.lybc` | `1,401,753 B`（`274` 函数 / `76,353` 指令，`C2=1,299 ms`、`C3=1,376 ms`，`C2 == C3` SHA-256 `E9C17982E4307ACB6EDA5E53572D066142A3073B4C6133BBDDD475F1841058C4`） |
+| 原生 AOT 编译器库 `qic_v2_aot.dll/.so` | Win `3,184,640 B` / Linux `3,191,496 B`（`AOT_GEN_OK elapsed_ms=81`；同步 `aot_link_and_merge` 导入别名遮蔽，修复 C7 `AOT_ON` 偏差） |
+| 预编译标准库 `qi_std.qlib` | `954,465 B`（`14` 个具体 EN 模块，绑定 `qic_v2.lybc` SHA-256 `e9c17982...` + 双重 CRC-32C，失配 Fail-Closed 回退源码；`-CompilerOnly` 现自动重编/清理过期 `.qlib`） |
 | 锁定工具链 | [native_bootstrap/toolchain.lock.json](native_bootstrap/toolchain.lock.json)（Jin `0.59.0-self-dev`、`0062d48`、`lyi.exe` SHA-256 `7CAD1BC4...`、`stdlib.jlib` `F3C42960...`） |
-| 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `4,498,944 B`（较 `10,315,264 B` **-56.4%**）/ `qi-native-linux` `4,317,896 B`（较 `9,867,976 B` **-56.2%**）；`qi_runtime_jin.dll` `2,276,864 B` / `libqi_runtime_jin.so` `2,261,704 B` |
-| 编译峰值 WS（`--opt=2`，Slice 4 收口时实测） | `qi-native` Win `351.6 MiB`（较 `484.9 MiB` **-133.3 MiB**）/ Linux `345.1 MiB`（较 `482.1 MiB` **-137.0 MiB**）；`qi_runtime_jin` Win `338.6 MiB` / Linux `333.6 MiB` |
+| 单核 CLI & 运行时体积（`0` 条 `std/qi_*` 静态依赖） | `qi-native.exe` `4,536,832 B` / `qi-native-linux` `4,350,664 B`；`qi_runtime_jin.dll` `2,283,520 B` / `libqi_runtime_jin.so` `2,265,800 B` |
+| 编译峰值 WS（`--opt=2`，Slice 4 收口时历史基线） | `qi-native` Win `351.6 MiB`（较 `484.9 MiB` **-133.3 MiB**）/ Linux `345.1 MiB`（较 `482.1 MiB` **-137.0 MiB**）；`qi_runtime_jin` Win `338.6 MiB` / Linux `333.6 MiB` |
 | Windows 原生二进制纯净度 | `8/8` PE IAT 严格为 `["kernel32.dll", "shell32.dll"]`，0% Rust / 0% Python / 0% CRT |
-| WSL2 Linux x64 实测 | `Linux 6.6.87.2-microsoft-standard-WSL2`：`libqi_runtime_jin.so` **`EXPORTS=123`（`72` 旧导出零改动 + `51` 个 `qi_runtime_rt_*`）**，`ldd` 仅 `libc.so.6`，`live0=0 live1=0`；硬化版 `verify_linux_wsl.ps1` 硬断言跨 OS `.qicart v3`、`ZH_BUILD_SHA` & `ZH3G_BUILD_SHA` 比特一致 + Phase 3g 运行、多参 `run-artifact` & `rc=2` (exit `12`)、`check --json`/`policy-report`/`replay 30/30` (`rps=3414`)/`qi_std 32/32`/`code_lint 2/2`/`jqc1` pack+verify+tamper (exit `3`)/`hanzi5` (`enc16_ns=53`)/`pcc-bench` **AVX-512F `603M_RPS` (`avx512=1`, `code_bytes=1326`, `--out-pcc` `1,570 B`, `tamper_3of3=PASS`, `73/73+23/23`)** 全绿 |
-| 官方库测试 | `libraries/qi_std/`：`32/32`（`34 ms`）；`libraries/qi_ext/`：`18/18` 包（含 `phys_guard`、`prosody_intent`、`rel_query_guard`、`code_lint/gen_stop_guard` 等） |
-| 端到端门禁与正确性 | `verify_zero_rust_v20.ps1`：`ALL 29/29 PASS`；`verify_correctness.ps1`：`QI_CORRECTNESS_OK checks=177`；最小联调模板 [examples/qi_jin_minimal_starter/](examples/qi_jin_minimal_starter/)：`STARTER_E2E_OK`（`4/4`, `qbp1`, `.qicart v3`, `2358M_RPS`） |
+| WSL2 Linux x64 实测 | `Linux 6.6.87.2-microsoft-standard-WSL2`：`libqi_runtime_jin.so` **`EXPORTS=123`（`72` 旧导出零改动 + `51` 个 `qi_runtime_rt_*`）**，`ldd` 仅 `libc.so.6`，`live0=0 live1=0`；硬化版 `verify_linux_wsl.ps1` 硬断言跨 OS `.qicart v3`、`ZH_BUILD_SHA` & `ZH3G_BUILD_SHA` 比特一致 + Phase 3g 运行、多参 `run-artifact` & `rc=2` (exit `12`)、`check --json`/`policy-report`/`replay 30/30` (`rps=2858`)/`qi_std 32/32`/`code_lint 2/2`/`jqc1` pack+verify+tamper (exit `3`)/`hanzi5` (`enc16_ns=58`)/`pcc-bench` **AVX-512F `509M_RPS` (`avx512=1`, `code_bytes=1326`, `--out-pcc` `1,570 B`, `tamper_3of3=PASS`, `73/73+23/23`)** 全绿 |
+| 官方库测试 | `libraries/qi_std/`：`32/32`（`169 ms`）；`libraries/qi_ext/`：`18/18` 包（含 `phys_guard`、`prosody_intent`、`rel_query_guard`、`code_lint/gen_stop_guard` 等） |
+| 端到端门禁与正确性 | `verify_zero_rust_v20.ps1`：`ALL 29/29 PASS`；`verify_correctness.ps1`：`QI_CORRECTNESS_OK checks=177`；`sdk/python/test_native.py`：`NATIVE_PYTHON_OK ABI=1 live_handles=0`；最小联调模板 [examples/qi_jin_minimal_starter/](examples/qi_jin_minimal_starter/)：`STARTER_E2E_OK`（`4/4`, `qbp1`, `.qicart v3`, `2684M_RPS` / `372 ps/op`） |
 
 ## 实测热路径对比（单核收敛前后，诚实记录）
 
@@ -27,9 +27,15 @@
 - **`crypto-bench`**：`SHA256_20KB shani=9,785–10,379 ns`、`ED25519 t2=23,757–24,497 ns`、`batch n64=13,688–13,880 ns`、`SHA512_256B jit_bmi2=907–994 ns`（此前低负载 `712 ns`；小载荷跨 DLL 固有下限仍存在，详见 `qi_runtime_jin_v2.lyi:5093`）。
 - **`HANZI5_NORM`**（已在 `qi_rt_client.lyi` 落地只读 `HZ5` 表头零拷贝进程内快路径，罕见 L3 扩展字仍回落 `qi_runtime_rt_hz5_lookup_cp_raw`）：Gate 2 **`167–257 ns`**，独立连跑 **`302–341 ns`**（较 `487–524 ns` **-38%**）。
 
-## 近期关键交付（`9cd997e` 及以前已推送 `origin/master`，P0/P1/P2 本次提交待确认）
+## 近期关键交付（`9cd997e` 及以前已推送 `origin/master`，`f8472c6`/`f5381da` 与本次 Batch 1/2 仅保留本地）
 
-- **Phase 3g 自然中文完备化 + P1 提速 + P2 拆分（本次提交）**：
+- **全仓审计 Batch 1 P0 修复 + Batch 2 核心卫生（本次提交）**：
+  - **官方库 P0（L1–L10）**：修复 `boot_policy` 提权漏洞（`sig_verified != 1` Fail-Closed、安全门槛前移、降级臂改为 `req_cap_mask & 2`，同步修正 `spec_boot_policy.tsv` `bp07`/`bp08`）、`intent_to_ast` 显式否定处理、`corpus_contract` `flags > 63` 全保留位拒绝、`tls13_error_map` `-12..-17`、`cookie_store` 反序列化与 `SameSite`/`HttpOnly`/`Secure` 校验、`http_negotiate` `Referer`/编码位、`dlp_redact` 多 PEM 与 token 边界、`qios_v7` `EVT_INPUT`、`agent_core` 尾斜杠规整、`physics_laws_ext` 溢出保护与 `ke_tol`。
+  - **纯奇编译器 P0（C1–C8）+ AOT 链接快路径对齐**：`03d_auto_ac_fusion.qi` 去重枚举变体与局部遮蔽防护、`02b_desugar_modules.qi` 边界/逗号+`&&`/导入别名 `local_shadows`、`02c_chinese_sentences.qi` `策略表`/`异步` 分流、`04_emit_and_tools.qi` `fmt_float_tok` 与紧凑 POD 对齐/窄字节读写；同步修复 [qi_aot_runtime_slim.lyi](native_bootstrap/jin_runtime/qi_aot_runtime_slim.lyi) `aot_link_and_merge` 导入别名遮蔽（C7 `AOT_ON` `let_sh`/`param_sh`/`for_sh`/`no_sh`/`imp_sh` 全过；注：`let bar = bar.mk()` 单遍自遮蔽与 VM 行为一致）。
+  - **纯金运行时与 CLI P0（R1, R2, R4–R19）**：修复 `qi_runtime_jin_v2.lyi` UTF-8 越界读/`qic_v2_aot.so`/旧 `compiler_path` 回收/`transcript_flush_json` 转义/`invoke_view` 边界与租户策略钳制、`qi_lybc_aot_to_jin.lyi` Linux `errno` 4 字节安全读与 hex 负校验、`qi_node_vault.lyi` `<=24B` 保护、`qi_rt_client.lyi` 单份 `hdr_map_del` 与严格 UTF-8 解码、`qi_native_cli_v2.lyi` OOM/OS CSPRNG/`jqf1` 防溢出/hex/JSON 转义、`qi_cli_dlut.lyi` `s_jh` 释放、`qi_cli_hzdoc.lyi` POSIX `read`、`qi_qicart_builder.lyi` `/dev/urandom` 与 `LYIBC\0` 版本检测、`qi_qlib_linker.lyi` 4 段越界校验与移除 unsafe Pass B。
+  - **Batch 2 卫生**：`sdk/python/` 跨平台库名与测试、`scripts/package-native.ps1` 补齐 `qi_std.qlib`/头文件/中文示例与 starter、`build-native.ps1 -CompilerOnly` 同步重编/删旧 `qi_std.qlib`、`resolve-jin.ps1`、`install.ps1/.sh`、重写 [llms.txt](llms.txt) 与 [docs/QUICKSTART.md](docs/QUICKSTART.md) / [libraries/qi_ext/README.md](libraries/qi_ext/README.md) / [README.md](README.md) / [native_bootstrap/README.md](native_bootstrap/README.md)，并清理过期 `15.08 MB` `target/jin-0.59.0-.../` 缓存。
+
+- **Phase 3g 自然中文完备化 + P1 提速 + P2 拆分（`f8472c6` / `f5381da`）**：
   - [02c_chinese_sentences.qi](native_bootstrap/qi_compiler/src/02c_chinese_sentences.qi) 新增自然中文 `枚举`（`枚举名.变体` / 带载荷）、`匹配`/`情况`/`默认`（支持枚举简写/全限定/文字/数字/布尔/嵌套块作用域）、`整数结果`（`成功`/`失败` -> `ResultInt`）、`可选整数`（`有值`/`无值` -> `OptionInt`）；[04_emit_and_tools.qi](native_bootstrap/qi_compiler/src/04_emit_and_tools.qi) `diag_native_hint` 与 [qi_cli_diag.lyi](native_bootstrap/jin_runtime/qi_cli_diag.lyi) 补齐中文 `fix_hint`；同步 [qi_meta.lyi](native_bootstrap/jin_runtime/qi_meta.lyi) `spec --ai --json`；新增 [examples/中文枚举匹配与结果.qi](examples/中文枚举匹配与结果.qi) 与 Gate 29（含 `fmt --to-qi` 语义一致、5 项 `QI4802` `fix_hint` 与 `check --json → fix → policy-report --strict → build → run-artifact` AI 自修复闭环）。
   - 升级 [toolchain.lock.json](native_bootstrap/toolchain.lock.json) 至 Jin `0062d48`（合入 `eee9e00` Linux x64 SysV AVX-512F `DLUT1`），WSL2 `pcc-bench` 从 `18M_RPS` 升至 **`613M_RPS`**（`avx512=1`, `.jinpcc` `1,570 B`）；`replay 30/30` 亦由 `567` 升至 `2,867–3,288 rps`。
   - [qi_jqc1_codec.lyi](native_bootstrap/jin_runtime/qi_jqc1_codec.lyi) 与 [qi_cli_jqc1.lyi](native_bootstrap/jin_runtime/qi_cli_jqc1.lyi) 改用 6× `load_int` 字读替代 35× `buffer_get`。
@@ -62,6 +68,7 @@ pwsh -NoProfile -File examples/qi_jin_minimal_starter/run.ps1
 ## 未验证范围与诚实边界
 
 - **部署依赖说明**：`qi-native.exe` 现需与同目录 `qi_runtime_jin.dll`（Linux 为 `libqi_runtime_jin.so`）、`qic_v2_aot.dll/.so`、`qic_v2.lybc` 与 `qi_std.qlib` 配套发布；槽位 `31`（`qi_rt_client.lyi`）已获金侧 `1c9e748` 在 `docs/RAW_GLOBAL_REGISTRY.md` 正式登记（双语义：hosted Qi 调度表页 vs `uefi-x64` `target==9` `EFI_SYSTEM_TABLE`，运行期互斥；奇侧后续新增槽位统一从 `32..63` 分配）。另注：奇侧 `8/9/10/11/12/30/31` 均已切换 `raw_global_cas`；Linux AVX-512F `DLUT1`（金侧 `eee9e00` / `0062d48`）已在 WSL2 Ubuntu 6.6 x86_64 实跑通过（`613M_RPS`）。
-- **未验证平台**：非 WSL 裸机 Linux、ARM64 Linux、物理 ARM64/Android 16 KiB 设备、macOS/iOS Xcode 构建与长期生产线上负载均未实测。
-- **未执行外部复测**：`gen_stop_guard` 流式游标修复尚未在 517.50M `wuma_live.ckpt` 上重跑 6 题续写。
-- **远端状态**：`9cd997e` 及此前提交已推送至 `origin/master`；本次 P0/P1/P2 收官提交仅保留于本地，未经用户明确指示不执行推送。
+- **未验证平台 / 外部复测**：非 WSL 裸机 Linux、ARM64 Linux、物理 ARM64/Android 16 KiB 设备、macOS/iOS Xcode 构建、长期生产线上负载及 517.50M `wuma_live.ckpt` 6 题续写复测均未执行。
+- **待排期 Batch 2b/3/4 项**：`native_bootstrap/out/qi_runtime_jin.h`（gitignored）仍缺 51 条 `qi_runtime_rt_*` 声明；`find_jin_dir` 暂只探测 `lyi.exe`；`sdk/{node,go,java,dotnet}` 与部分旧 Rust 脚本待归档/清理；`Bool` 1B/8B 与原生 `i8..u32` `@layout(c)` IR（Batch 3）、R3 并发引用计数/epoch 回收（Batch 4）及单遍 `let bar = bar.mk()` 自遮蔽待后续推进。
+- **上游 Jin 只读发现（未改动 `F:\lianyi编程语言`）**：`stdlib/qi_hanzi5_soa.lyi:1071-1091` 宽松 UTF-8 解码；`bin/qi_runtime_jin.dll`/`.so` 为 2026-12-20 旧版（约 `968 KB`）。
+- **远端状态**：`9cd997e` 及此前提交已推送至 `origin/master`；`f8472c6`、`f5381da` 与本次 Batch 1/2 提交仅保留于本地，未经用户明确指示不执行推送。

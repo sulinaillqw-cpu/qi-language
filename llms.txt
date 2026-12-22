@@ -1,105 +1,59 @@
-# Qi 3.2.3-native · Windows x64
-Build using native_bootstrap/build-native.ps1 -Verify with the pinned Jin toolchain. Run native_bootstrap/out/qi-native.exe. Native execution does not depend on Rust or Python. See docs/QUICKSTART.md for Chinese sentences, for example 数量3，输出数量乘上2。
-Use hzdoc ime for keyboard candidates, hzdoc query for scoped meanings, and hzdoc batch for independent input validation. See docs/HZDOC.md.
-Strict replay validates every expected field. Use --execute-only only for datasets without expectations. `.qicart v3` verification/loading is fail-closed (requires non-empty trusted key CSV, enforces revoked key IDs, fails closed on permission allowlists). Only `sdk/python` targets the current `qi_runtime_jin.dll`. Do not infer current SDK support from old documentation.
+# Qi（奇语言）v3.3 (`3.2.3-native`) — Human + AI Agent Reference Card (`llms.txt`)
 
-## Archived v1.9 reference card
-# Qi (奇语言) v1.9.0 — AI Agent Reference Card (llms.txt)
-# Deterministic, zero-unsafe, bounded-resource language bridging human/user intent <-> computing systems (.qi -> .lybc / .qiaot)
-# Repo: https://github.com/sulinaillqw-cpu/qi-language
+> **0% Rust · 0% Python · 0% CRT** — Pure-Qi self-hosted bilingual compiler (`qic_v2.lybc`) + Pure-Jin single-core native runtime (`qi-native` + `qi_runtime_jin.dll/.so` + `qic_v2_aot.dll/.so` + `qi_std.qlib`).
+> Repo: https://github.com/sulinaillqw-cpu/qi-language
+> Machine-readable spec card (always authoritative): `qi-native spec --ai --json`
 
-## 1. Hard Syntax Rules (Read First to Avoid 99% of Compile Errors)
-- **No semicolons `;`**: statements are newline-separated.
-- **Keywords**: `fun` (NOT `fn`), `const` (top-level compile-time constant `[pub|priv] const NAME [: Type] = EXPR` folded at compile time over `Int`/`Float`/`Bool`/`String`), `let` (NOT `var`/`mut` — supports both inferred `let x = 1` and optional typed `let x: Int = 1` / `let r: Rule = MyRule()` with interface auto-boxing; locals are reassignable; params, match bindings, and closure captures are read-only), `struct`, `enum`, `interface`, `impl`, `match`, `if`, `else`, `while`, `for`, `in`, `break`, `continue`, `return`, `module`, `import`, `as`, `pub`, `priv`, `true`, `false`.
-- **Inherent methods & runtime-polymorphic `interface`**:
-  - Inherent & static methods: `impl Point { fun origin() -> Point { ... } fun norm(self) -> Int { ... } }` called via `Point::origin()` and `p.norm()` (compiled to direct static calls with zero closure overhead).
-  - Dynamic dispatch interfaces: `interface Rule { fun allows(self, text: String) -> Bool }` + `impl Rule for SqlRule { ... }` compiles to zero-`unsafe` closure vtables with full checked VM metering! Concrete types coerce automatically into `Rule` on arguments, returns, assignments, struct fields, and `list_append` (or explicitly via `Rule::from(r)`), enabling heterogeneous `List<Rule>` pipelines (`QI4701`–`QI4705` enforce exact signature conformance).
-- **Entry point**: `fun main() { ... }` (0 params, returns Unit). Bare early `return` is supported in `Unit` functions.
-- **Struct literals MUST use named fields**: `Point(x: 1, y: 2)` (NOT `Point(1, 2)`). Immutable update: `Point(x: 9, ..p)` or `Point(..p)`.
-- **Enum variants use `::`**: `Status::Ok(42)`, `json.JsonParseResult::Err(msg)`.
-- **Built-in generic `Option<T>` & `Result<T, E>`**: always available with no import! Inside a function returning `Result<T, E>` or `Option<T>`, you can write `return Result::Ok(v)`, `return Result::Err(e)`, `return Option::Some(v)`, or `return Option::None` without repeating `<T, E>`.
-- **Postfix `?` error propagation**: `expr?` unwraps `Ok(v)`/`Some(v)` and early-returns `Err(e)`/`None` seamlessly across `Result<T, E>`, `Option<T>`, `ResultInt`, `OptionInt`, AND any `qi_std` `Ok`/`Err` enum (e.g. `jwt.verify_hs256(...)?` and `json.parse(...)?` directly inside `fun f(...) -> Result<MyVal, String>`!).
-- **Empty collections require explicit types**: `List<Int>()`, `Map<String, Int>()`. Non-empty literals: `[1, 2, 3]`, `Map { "a": 1, "b": 2 }`.
-- **Line continuation**: put binary operators at the END of the previous line (`a +\n  b`), NEVER at the start of the next line.
-- **First-class `policy table` (v1.7.0)**: Contextual keywords `policy table`, `when`, `default` (no reserved-word conflict). Compiles multi-dimensional integer-range tables with compile-time static auditing (`QI4801` invalid/empty interval, `QI4802` single-rule & multi-rule-union dead/shadowed rule, `QI4803` missing `default`) into a balanced `O(log R)` BSP decision tree eligible for unboxed x86-64 / AArch64 Frame JIT (`when x >= 10 && x <= 99, y in 0..50 => 1`).
-- **Compiler Auto-AC Fusion (v1.7.0)**: Contiguous `||` chains of `>= 4` distinct non-empty string literal `.contains("...")` checks on the same pure `String` expression automatically fuse into a single linear-time zero-`unsafe` Byte-Class Aho-Corasick DFA scan (preserving exact short-circuit order for surrounding terms).
-- **Fixed C-ABI Binary Frames (`@layout(c)` / `@layout(c, size = N)`, alias `@repr(c)`)**: Annotate fixed binary Frame structs containing `Int` (`int64_t`, 8B), `Float` (`double`, 8B, strictly finite), `Bool` (`uint8_t`, 1B, `0|1`), `qi_std.decimal.Decimal` (16B), fixed scalar arrays `[T; N]`, or nested `@layout(c)` structs for zero-JSON binary interop with Jin / C / Rust / Python / Node (`QI_JIN_POD_ABI_V1`, plus batch `qi_runtime_invoke_frame_batch`). Supports POD-to-POD calls (`&&`/`||` helpers and struct-returning helpers) and `[T; N]` direct-to-local Frame JIT writes. Compile-time size mismatches fail with `QI4602`; invalid fields fail with `QI4601`. Host telemetry (system clock, GPU temperature, disk free MB) is passed explicitly as a `@layout(c)` value struct to preserve zero-side-effect determinism!
-- **Types**: `Int` (checked i64), `Float` (finite f64, no NaN/Inf), `Bool`, `String` (UTF-8), `BytesView` (`.lybc v17` opaque read-only non-escaping raw byte slice with `.len()`, `.is_empty()`, `.byte_at(i)`, `.contains("lit")`; zero raw pointers; `QI4603` rejects returns/structs/enums/lists/maps/closures), `Unit`, `List<T>` (no direct `List<List<T>>` — wrap in a struct), `Map<K, V>`, `Option<T>`, `Result<T, E>`, `fun(T) -> U`, nominal `struct`/`enum`.
-- **Literals**: `1_000_000`, `0xFF_00`, `0b1010_0101`, `0o755`, `3.141_592`, raw strings `r"raw\path"` / `r#"a "b""#`, format strings `f"id={x + 1}"` (escape literal braces as `{{` `}}`).
-- **Operators (high -> low precedence)**: unary `- ! ~` > postfix `. () [] ?` > `* / %` > `+ -` > `<< >>` (checked `0..64`) > `&` > `^` > `|` > `== != < <= > >=` > `&&` > `||`. Compound assign: `+= -= *= /= %= &= |= ^= <<= >>=`.
-- **Control flow & expressions**:
-  - `if cond { a } else { b }` and `if let Enum::V(x) = e { x } else { fb }` work as expressions (require `else`).
-  - `match x { 200 | 201 => "ok", 401 if strict => "deny", _ => "other" }` works as expression (statement `match` arms use braces `{ ... }`).
-  - Exhaustiveness: `enum` covers all variants or `_`; `Bool` covers `true` & `false` or `_`; `Int`/`String` require `_`. Guarded arms (`if cond`) do NOT satisfy exhaustiveness. Or-patterns (`A | B`) cannot bind variables.
-  - Loops: `for i in 0..n { ... }`, `for item in list { ... }`, `for k in map { ... }` (deterministic insertion order), `while cond { ... }`.
-- **Built-in method sugar (chainable, zero import)**:
-  - `BytesView` (v17): `.len()`, `.is_empty()`, `.byte_at(i)` (bounds-checked `0..255`, traps with `LYI5027`), `.contains("lit")` (fuses `>= 4` `||` chains into compile-time `.rodata_tbl` `AcDfaV1` + `ScanRodataAc`), plus prelude `view_len(v)` / `load_view_u8(v, i)`.
-  - `String`: `.len()`, `.is_empty()`, `.upper()`, `.lower()`, `.trim()`, `.contains(sub)`, `.starts_with(pre)`, `.ends_with(suf)`, `.index_of(sub [, from])`, `.char_at(i)`, `.slice(start, end)`, `.equals(other)`.
-  - `List<T>`: `.len()`, `.is_empty()`, `.get(i)`, `.push(v)` / `.append(v)`, `.set(i, v)`, `.remove(i)`.
-  - `Map<K, V>`: `.len()`, `.is_empty()`, `.contains(k)`, `.get(k, fallback)`, `.put(k, v)`, `.remove(k)`, `.keys()`, `.values()`.
+## 1. Build & Verify (Windows x64 / WSL2 Linux x64)
+```powershell
+pwsh -NoProfile -File native_bootstrap/build-native.ps1 -Verify
+pwsh -NoProfile -File native_bootstrap/verify_zero_rust_v20.ps1
+pwsh -NoProfile -File native_bootstrap/verify_correctness.ps1
+pwsh -NoProfile -File native_bootstrap/verify_linux_wsl.ps1
+```
+- Companion artifacts (must ship together): `qi-native.exe` (or `qi-native-linux`), `qi_runtime_jin.dll` (or `libqi_runtime_jin.so`), `qic_v2_aot.dll` (or `qic_v2_aot.so`), `qic_v2.lybc`, `qi_std.qlib` (double CRC-32C + bound to `qic_v2.lybc` SHA-256; `--no-qlib` forces source fallback), and `qi_runtime_jin.h`.
+- Only `sdk/python` targets the current `qi_runtime_jin.dll` / `libqi_runtime_jin.so` (`QI_RUNTIME_JIN_LIB` env var; legacy alias `QI_RUNTIME_CAPI_LIB`). Other `sdk/{node,go,java,dotnet}` directories still target archived v1.9 Rust C ABI.
 
-## 2. Built-in Prelude Functions (Always Available, No Import Needed)
-- I/O & assertions: `print(v)`, `println(v)`, `assert(cond: Bool)`
-- Collections: `list_length(xs) -> Int`, `list_get(xs, i) -> T` (or `xs[i]`), `list_append(xs, v) -> List<T>`, `list_set(xs, i, v) -> List<T>`, `list_remove(xs, i) -> List<T>`, `map_new<K, V>()`, `map_length(m) -> Int`, `map_contains(m, k) -> Bool`, `map_get(m, k, fallback) -> V`, `map_put(m, k, v) -> Map<K, V>`, `map_remove(m, k) -> Map<K, V>`, `map_keys(m) -> List<K>`, `map_values(m) -> List<V>`, `map_merge(a, b) -> Map<K, V>`, `map_filter(m, pred) -> Map<K, V>`, `map_map_values(m, fn) -> Map<K, U>` (primitive-key Maps use O(1) lazy HashDoS-resistant indexing at `len >= 16` while keeping insertion order!)
-- Strings & conversions: `string_length(s) -> Int`, `string_char_at(s, i) -> Int`, `string_from_char(code) -> String`, `string_with_char_at(s, i, code) -> String`, `string_slice_chars(s, start, end) -> String`, `string_index_of(hay, needle, from) -> Int`, `string_concat(a, b) -> String` (or `a + b`), `string_contains(s, sub) -> Bool`, `string_equals(a, b) -> Bool` (or `a == b`), `string_is_empty(s) -> Bool`, `int_to_string(n) -> String`, `int_from_string(s) -> ResultInt`, `int_to_float(n) -> Float`, `float_to_int(f) -> Int`, `float_to_string(f) -> String`, `float_from_string(s) -> Float`
-- Native v14/v15/v16 zero-unsafe crypto, codec, text, regex, JSON & net (microsecond speed, chunk-metered): `crypto_sha256(text) -> String`, `crypto_hmac_sha256(key, msg) -> String`, `crypto_constant_time_eq(a, b) -> Bool`, `codec_base64url_encode(text) -> String`, `codec_base64url_decode(b64url) -> String`, `codec_hex_to_base64url(hex) -> String`, `string_to_lower_ascii(s) -> String`, `string_to_upper_ascii(s) -> String`, `string_trim_ascii(s) -> String`, `pattern_exec_native(regex, text, mode) -> String`, `json_query_native(src, path, max_depth, max_nodes) -> String`, `net_inspect_native(input, mode) -> String`
-
-## 3. Embedded Standard Library (`import qi_std.<mod> as <alias>`)
-Auto-embedded in `qi` CLI, `qi_host_sdk`, and `qi_wasm` — no `qi.toml` needed for single-file scripts:
-- `qi_std.hash`: `sha256(s)`, `hmac_sha256(key, msg)`, `constant_time_eq(a, b)`, `sha256_bytes(bytes)`, `hmac_sha256_bytes(k, m)`, `fnv1a_32(s) -> Int`
-- `qi_std.codec`: `utf8_encode_bytes(s)`, `utf8_decode_bytes(bs) -> CodecResult`, `hex_encode(s)`, `hex_decode(s) -> CodecResult`, `hex_encode_bytes(bs)`, `hex_decode_bytes(s) -> BytesResult`, `hex_to_base64url(hex) -> CodecResult`, `base64_encode(s)`, `base64_decode(s) -> CodecResult`, `base64url_encode(s)`, `base64url_decode(s) -> CodecResult`, `base64url_encode_bytes(bs)`, `base64url_decode_bytes(s) -> BytesResult`, `url_encode(s)`, `url_decode(s) -> CodecResult`
-- `qi_std.jwt`: `decode_unverified(tok) -> JwtResult`, `check_time_claims(tok, now_sec, leeway) -> JwtResult`, `verify_hs256(tok, secret, now_sec, leeway) -> JwtResult`, `sign_hs256(payload_json, secret) -> String`, `claim_string_or(tok, path, fb)`, `claim_int_or(tok, path, fb)`, `claim_bool_or(tok, path, fb)`
-- `qi_std.json`: `parse(s) -> JsonParseResult` (rejects duplicate keys), `root(doc)`, `kind_of(doc, node)`, `get_path(doc, path)`, `path_string_or(doc, path, fb)`, `path_int_or(doc, path, fb)`, `path_float_or(doc, path, fb)`, `path_bool_or(doc, path, fb)`, `stringify(doc, node)`, `escape_string(s)`, Builder: `field(k, v)`, `json_null()`, `json_bool(b)`, `json_int(n)`, `json_float(f)`, `json_string(s)`, `json_array(items)`, `json_object(fields)`
-- `qi_std.decimal`: `from_int(n, scale)`, `from_whole(n)`, `from_cents(cents)`, `parse(s) -> DecimalResult`, `add/sub/mul/div(a, b, ...)`, `add_or/sub_or`, `is_ok/unwrap_or`, `cmp(a, b)`, `to_string(d)` / `format(d)`, `d.format()/is_zero()/is_negative()/is_positive()`, `RoundingMode::{HalfUp, HalfEven, Trunc, Floor, Ceil}`
-- `qi_std.pattern`: Single-regex pure-Qi Thompson NFA `O(|states|*|text|)` ReDoS-safe (`compile`, `compile_icase`, `matches`, `full_matches`, `prepare`, `compile_set`) + native zero-unsafe Byte-Class Compressed DFA Aho-Corasick multi-pattern scan up to 8,192 literals (`compile_multi`, `ac_any`, `ac_first`, `ac_count`, `ac_all_ids`)
-- `qi_std.net`: `parse_url(s) -> UrlResult`, `parse_ipv4(s) -> Ipv4Result`, `parse_ipv4_lenient(s) -> Ipv4Result`, `is_private_or_loopback_ipv4(ip) -> Bool`, `ipv4_in_cidr(ip, cidr) -> CidrResult`, `is_blocked_egress_host(host) -> Bool`
-- `qi_std.datetime`: `parse_rfc3339(s)`, `format_rfc3339(dt)`, `to_unix_seconds(dt)`, `from_unix_seconds(sec)`, `is_weekend(dt)`, `in_window(dt, start, end)`
-- `qi_std.text`: `trim_ascii`, `starts_with`, `ends_with`, `to_lower_ascii`, `to_upper_ascii`, `contains`, `contains_icase_ascii`, `index_of`, `split`, `join`, `replace_all`, `slice_chars`, `strip_prefix`, `strip_suffix`, `repeat`, `pad_left`, `pad_right`, `lines`
-- `qi_std.list`: `contains`, `count`, `take`, `drop`, `reverse`, `first_or`, `last_or`, `index_of`, `map`, `filter`, `any`, `all`, `fold`, `flat_map`, `take_while`, `drop_while`, `slice`, `find_or`, `find_index`, `concat`, `dedup`, `sort_int`, `sort_string`
-- `qi_std.set`: Deterministic insertion-ordered `Set<T>` backed by O(1)-indexed `Map<T, Bool>`: `new<T>()`, `from_list<T>(xs)`, `length`, `is_empty`, `contains`, `insert`, `remove`, `to_list`, `union`, `intersection`, `difference`, `is_subset`
-- `qi_std.bytes`: Compact zero-`unsafe` packed byte buffer (`Bytes`, 8 bytes per `Int` word — 8× denser than `List<Int>`) with both module functions and `impl Bytes` methods: `Bytes::empty()`, `Bytes::from_utf8(s)`, `Bytes::from_hex(h)`, `buf.length()`, `buf.word_count()`, `buf.get_u8(i)`, `buf.set_u8(i, b)`, `buf.push_u8(b)`, `buf.read_u32_le(off)`, `buf.read_i64_le(off)`, `buf.slice(s, e)`, `buf.concat(other)`, `buf.equals(other)`, `buf.to_hex()`, `buf.to_utf8()`
-- `qi_std.jin_abi`: Standard Jin v30.1–v35 zero-JSON contracts (`TensorView128` 128B JTP-1 view with O(1) `transpose_2d`/`slice_rows_flat`/`validate_tensor_view`, `MachineProfileFrame` 128B `MP10` v1 hardware profile matching `machine_auto_profile.lyi`, `SnapGuardPod64`→`SnapGuardDecision32`, `Motor64` 64B PGA3D rigid motor, `BallF64` 16B certified ball `[mid ± rad]`, and `lyi-cabi/1.0` constants `JIN_CABI_API_VERSION_V1`/`JIN_STATUS_BUSY`)
-- `qi_std.math`: Unified mathematical dispatch & anti-misuse guard layer (`route_math_op(MathWorkloadFrame) -> MathRouteFrame` 64B→32B Frame JIT routing across all 11 modern math families and rejecting high-D FMM / un-reranked 1-bit / probabilistic security / naive BF16 / PCIe dense offload; high-level `Motor3D` (`identity`/`from_translation`/`from_rotation_{x,y,z}`/`compose`/`transform_point`), `Ball64` (`exact`/`from_bounds`/`from_interval`/`lower`/`upper`/`contains`), `Point3D` (`origin`/`new`/`add`/`sub`/`dot`/`norm_sq`), `SpectralOp`, `fwht_small`, `SparseGraph`, `TtMpo4`, `SymplecticOrbit`, and validated `TensorView128` builders)
-
-## 4. Minimal Idiomatic v1.0 Example (with `Result<T, E>` & `?`)
-```qi
-import qi_std.jwt as jwt
-import qi_std.json as json
-
-pub fun authorize_admin(token: String, secret: String, now_sec: Int) -> Result<String, String> {
-    let tok = jwt.verify_hs256(token, secret, now_sec, 30)?
-    let doc = json.parse(tok.payload_json)?
-    let role = json.path_string_or(doc, "role", "guest")
-    if role != "admin" {
-        return Result::Err("DENY:role=" + role)
-    }
-    return Result::Ok("ALLOW:" + tok.sub)
-}
-
-fun main() {
-    let tok = jwt.sign_hs256("{\"sub\":\"u1\",\"exp\":2000000000,\"role\":\"admin\"}", "s3cr3t")
-    match authorize_admin(tok, "s3cr3t", 1900000000) {
-        Result::Ok(msg) => { println(msg) }
-        Result::Err(err) => { println(err) }
-    }
-}
+## 2. AI Self-Repair & Verification Loop (Recommended!)
+```powershell
+qi-native check --json app.qi                         # structured code/line/column/fix_hint/auto_fixable
+qi-native explain QI4803                              # bilingual diagnostic explanation (QI4801/4802/4803)
+qi-native policy-report app.qi --json --strict        # dead arms, overlaps (same_var/bitmask/modulo), invariants
+qi-native fmt --to-qi app_zh.qi -o app_std.qi         # convert natural Chinese -> canonical Qi
+qi-native build app.qi -o app.lybc                    # compile to checked .lybc v17
+qi-native run-artifact app.lybc --args 4,-2,0,7       # multi-arg direct execution (--arg0..15 or --args CSV)
+qi-native replay --source p.qi --dataset d.jsonl --jobs auto --json   # strict field-by-field golden replay
 ```
 
-## 5. Fast AI Coding & Governance Commands
-- `qi spec --ai [--json] [--module NAME]` — Print this compact AI reference card (offline, zero-env).
-- `qi check FILE.qi --json` — Machine-readable diagnostics with `fixes` auto-fix patches.
-- `qi fix FILE.qi` — Auto-repair `fn`->`fun`, `;`, missing `qi_std.*` imports, typos, and format.
-- `qi run FILE.qi --bounded --profile` — Bounded sandbox execution (100k instr / 1s cap) + hotspot profile.
-- `qi run FILE.qi --trace [--json]` — Deterministic call-tree Decision Trace + OpenTelemetry OTLP spans.
-- `qi test [--jobs auto|N] --coverage [--json]` — Adaptive multi-core deterministic test runner + line & branch coverage report.
-- `qi fuzz FILE.qi --function NAME --iterations 200 [--jobs auto|N]` — Adaptive multi-core deterministic seeded boundary & adversarial rule fuzzer.
-- `qi replay --dataset FILE.jsonl [--jobs auto|N] [--json]` — Adaptive multi-core deterministic golden dataset regression runner (uncapped core scaling across laptops to 128–384+ core servers).
-- `qi audit FILE.qi [--dataset FILE.jsonl] [--fuzz-iters 50] [--json]` — One-command static check + golden replay + adversarial fuzz audit.
-- `qi build --native FILE.qi [--out FILE.qiaot] [--c-header FILE.h]` & `qi run-native FILE.qiaot --function NAME --arg VAL` — Zero-compile-latency SHA-256-sealed native AOT machine code export & execution.
-- `qi bindgen FILE.qi [--lang c|rust|jin|rust-bridge|jin-bridge|all] [--out-dir DIR] [--prefix NAME] [--stdlib-prefix std/] [--json]` — Single-source-of-truth zero-glue generator: POD C99/Rust/Jin (`QI_JIN_POD_ABI_V1`), full typed `#![forbid(unsafe_code)]` Rust host bridge (`--lang rust-bridge`, covering `QI_BIN_ABI_V1` structs/enums/lists/generic `Option<T>`/`Result<T, E>`/`Map<K, V>` + `QI_JIN_POD_ABI_V1` + `.qicart` v2), and dual-track zero-drift pure-Jin in-process W^X x86-64 JIT / ARM64 VM + `QI_BIN_ABI_V1` bridge (`--lang jin-bridge`, defaults to Jin v35 `std/` imports).
-- **`.lybc v17` W^X JIT First-Class `BytesView` + Section 5 `.rodata_tbl` Auto-AC (RFC-QI-01)**: Functions taking `BytesView` (raw binary, zero UTF-8 cost) or `String` (mapped to opaque read-only 16B `QiBytesView { ptr, len }` via `qi_runtime_invoke_view` / `Program::invoke_view_pod`, optionally mixed with `@layout(c)` POD args/returns) compile `>= 4` `.contains("...")` chains at build time into deduplicated Section 5 `.rodata_tbl` `AcDfaV1` tables (`ScanRodataAc`, opcodes `102..=105`) and execute directly in W^X x86-64/ARM64 JIT (`117.6–118.4 ns` / `131.26M RPS` 32T, `0 B` drift, OOB returns deterministic `status = 6`, zero raw pointers in `.qi`; use `qi build --artifact-version 16` for legacy v16 output).
-- `qi cartridge keygen|pack|inspect|verify` — Unified commercial `.qicart` v2 Ed25519-signed cartridge standard (deterministic binary signing bytes verifiable by both Rust `qi_host_sdk` and pure-Jin `ed25519_verify.lyi`, with least-privilege `permissions` allowlist, anti-rollback `version_seq`, key revocation, and host/cartridge limit clamping).
-- **Embeddable AI-to-Qi Closed Loop & JQN1 Client (`qi_host_sdk` / `qi_runtime_capi`)**: `qi_host_sdk::agent_loop` (`qi_runtime_agent_spec_card` + `qi_runtime_agent_heal_and_pack_json`) exposes always-synced `QI_AI_SPEC_CARD`, bounded LLM syntax/import auto-heal, Shadow dry-run diff, and one-call `.qicart` v2 sealing; `qi_host_sdk::jqn_client` exposes reusable zero-`unsafe` `JQN1` UDP 6G + Keep-Alive stream IPC.
-- **Dual Zero-JSON Binary ABIs (`QI_JIN_POD_ABI_V1` + `QI_BIN_ABI_V1`)**: Use `@repr(c)` / `@repr(c, size = N)` + `invoke_pod` for fixed C99 numeric/telemetry structs (`169k RPS` / `5.7 µs`); use `invoke_bin` (`QI_BIN_ABI_V1` native binary wire format across Python, Node N-API, C#/.NET, Java JNI, Go cgo & Rust) for variable-length `String`, `List<T>`, `Map<K, V>`, `Struct`, and `Enum` calls with zero JSON escaping or `serde_json` tree overhead (`1.7×–2.0×` faster end-to-end on real AI guardrails).
-- `qi run FILE.qi [--no-cache] [--no-dce] [--daemon]` & `qi build [FILE.qi] [--no-dce]` — Reachable-function Tree-Shaking DCE prunes unreachable `qi_std` functions by default (`--no-dce` / `QI_NO_DCE=1` disables); SHA-256 content-addressed `.qi-cache` (in OS local cache dir, `--no-cache` / `QI_NO_CACHE=1` disables) caches verified `.lybc` across `run`/`test`/`replay`; opt-in `qi daemon start|status|stop` (default off, auto-exits after 300s idle) keeps an in-process AST & compilation pool warm for sub-5ms Agent/IDE calls.
-- `qi mcp` — Native Stdio JSON-RPC 2.0 MCP server (`qi_spec`, `qi_check`, `qi_fix_and_format`, `qi_run`, `qi_bench`, `qi_shadow_diff`, `qi_audit`).
+## 3. Two Seamless Authoring Modes (Same Compiler & Bytecode v17)
+
+### Mode A: Natural Chinese (Phase 3a–3g — Beginner & AI-Friendly)
+- **Variables / Arithmetic**: `单价35，数量3。`, `总价是单价乘上数量。`, `让 计数 = 计数 增加 1` / `减少 1` / `取余 3`
+- **Branches / Loops**: `如果 条件，……，否则如果 ……，否则 …… 结束`, `重复 N 次：…… 结束`, `当 条件：…… 结束`, `逐项遍历 x 在 清单：…… 结束`
+- **Records & Dotted Paths**: `记录 订单：金额: 整数 …… 结束`, `单.金额`
+- **Rules (compiles to `pub policy table` + W^X JIT / AVX-512F `DLUT1`)**:
+  `规则 裁决风险：当 单.金额 >= 1000 则 2 默认 则 0 结束`
+- **Collections**: `建立整数清单`, `建立文本清单`, `建立布尔清单`, `建立文本整数映射`, `建立文本映射`, `建立整数映射`, `写入`, `映射取值`, `映射包含`, `映射长度`, `取出(清单, 下标)`, `把 L 第 i 项改为 v`, `从 L 中移除第 i 项`, `从 M 中移除 k`
+- **Enums / Match / Result / Option (Phase 3g)**: `枚举 状态：…… 结束`, `匹配 x：情况 状态.A => …… 默认 => …… 结束`, `整数结果` (`成功`/`失败`), `可选整数` (`有值`/`无值`)
+- **Imports & Text Helpers**: `引用 ... 作为 别名`, `文本长度`/`文本包含`/`文本截取`/`查找文本`/`整数转文本`/`小数转文本`
+- Full runnable examples: `examples/中文购物.qi`, `examples/中文统计.qi`, `examples/中文清单与步骤.qi`, `examples/中文规则与映射.qi`, `examples/中文进阶表达式与作用域.qi`, `examples/中文记录与库引用.qi`, `examples/中文枚举匹配与结果.qi`.
+
+### Mode B: Structured Bilingual Qi (`fun`/`函数`, `let`/`令`/`变量`, `pub`/`公开`, `struct`/`结构体`, `enum`/`枚举`, `policy table`/`策略表`)
+- **No semicolons `;`**: statements are newline-separated.
+- **Types**: `Int`/`整数`, `Float`/`浮点`, `Bool`/`布尔`, `String`/`文本`, `BytesView`/`字节视图` (non-escaping v17 read-only slice; `QI4603`), `Unit`/`空`, `List<T>`, `Map<K, V>`, `Option<T>`, `Result<T, E>`, `OptionInt`/`可选整数`, `ResultInt`/`整数结果`, `[T; N]` fixed arrays.
+- **Named struct fields required**: `Point(x: 1, y: 2)` (NOT `Point(1, 2)`). Enum variants use `::` in EN mode (`Status::Ok(42)`).
+- **Fixed C-ABI Frames**: `@layout(c, size = N)` / `@布局(c, 大小 = N)` for zero-JSON Qi↔Jin interop (`qi-native bindgen --lang jin-bridge app.qi -o bridge.lyi`, uses `"QBP1"` frame magic and `--strict-unsafe`-clean `unsafe do` blocks).
+- **Policy Tables & Static Proofs**: `when cond => expr`, `default => expr`, `@invariant(output_range = 0..=10)` / `@不变量(前四项和 = 100)` (`QI4801` contradiction, `QI4802` dead/shadowed arm, `QI4803` invariant violation).
+- **Auto-AC Fusion**: `||` chains of 2+ `.contains("lit")` on `BytesView` fuse into compile-time `.rodata_tbl` `AcDfaV1` (`ScanRodataAc`).
+- **Postfix `?`**: unwraps `Result`/`Option`/`ResultInt`/`OptionInt`.
+
+## 4. Standard & Official External Libraries
+- **Layer 1 `libraries/qi_std/` (`32/32` tests)**: `hash`, `codec`, `jwt`, `json`, `decimal`, `pattern` (Thompson NFA + AC DFA), `net`, `datetime`, `text`, `list`, `set`, `bytes`, `jin_abi`, `math`, `wave_tool`, `async_rt`, plus `zh/` Chinese wrappers (`14` concrete EN modules precompiled into `qi_std.qlib`).
+- **Layer 2 `libraries/qi_ext/` (`18/18` packages)**: `hanzi5`, `compute_policy`, `curriculum`, `code_lint` (incl. `gen_stop_guard`), `guardrails`, `ui_workbench` (`qios_v7`), `agent_core`, `net_policy`, `zh_tn`, `speech_guard`, `audio_guard`, `corpus_schema`, `corpus_contract` (`JQC1 v1`), `boot_policy`, `crypto_safety` (`dlp_redact` / `crypto_audit` / `decode_guard`), `rel_query_guard`, `prosody_intent`, `phys_guard`.
+
+## 5. Cartridge & Container Security Defaults
+- **`.qicart v3` is fail-closed**: empty trusted key CSV rejected (`rc=8`), revoked key IDs rejected (`rc=9`), `--allow-permission` allowlist rejected on v3 (`rc=10` since 320B header carries no permissions list).
+- **`JQC1 v1`** (variable-length corpus container, dual CRC-32C) is strictly separate from **`JQF1`** (fixed 64B stride records) and **`QBP1`** (Qi↔Jin POD bridge frame magic; does NOT collide with `"WBT1"` 128B telemetry frames).
+- **Qi↔Jin minimal starter**: `examples/qi_jin_minimal_starter/`.
+- **Strict replay**: validates every expected field by name and preserves list order; pass `--execute-only` only when datasets omit expectations.
+- **No implicit I/O**: Qi pure core has no implicit filesystem/network/clock side effects. External I/O enters explicitly via host capabilities or Jin runtime frames.

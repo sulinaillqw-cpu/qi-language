@@ -28,7 +28,7 @@ Windows x64 的解压包可直接使用 `bin/qi.exe`。在源码仓库中，构�
 - [Python SDK](sdk/python/README.md) 已适配当前 DLL 的单文件编译、绑定、调用、取消和释放。其他宿主目录（`sdk/dotnet`、`sdk/go`、`sdk/java`、`sdk/node`）仍面向归档的 v1.9 Rust C ABI，使用前需单独迁移与验证。
 - 严格回放要求每行含 `args` 数组和 `expected`，按名称核对所有对象字段并保留列表顺序。仅测执行时可显式加 `--execute-only`。退出码非零表示命令失败。
 - `.qicart v3` 二进制零拷贝卡带验签与加载默认 **fail-closed**：空信任公钥拒收（`rc=8`）、支持逗号分隔多钥轮换与 `--revoked-key-ids` 吊销（`rc=9`）、请求 `--allow-permission` 权限白名单时因 v3 320B 头无权限清单而拒收（`rc=10`）。
-- [English](README_EN.md) · [语言参考](docs/language-reference/REFERENCE.md) · [3.2.2 联调与实测](verification/releases/qi_v322_native/REPORT.md) · [3.2.1 修复记录](CHECK_REPORT.md)
+- [English](README_EN.md) · [语言参考](docs/language-reference/REFERENCE.md) · [3.2.2 联调与实测](verification/releases/qi_v322_native/REPORT.md) · [v3.3 实测与验收报告](CHECK_REPORT.md) · [AI 速查卡](llms.txt)
 
 <details>
 <summary>历史版本资料（v2.7 及更早，原有构建命令、平台和基准不适用于当前分支）</summary>
@@ -39,7 +39,7 @@ Windows x64 的解压包可直接使用 `bin/qi.exe`。在源码仓库中，构�
 
 **Qi（鳍 / 奇语言）** 是一门面向软件开发者的**安全可控、强确定性规则与受控应用编程语言**——在双语言协同体系中，**奇语言（Qi）主攻「人类意图 / 业务规则 / AI 护栏 / 受控交互层 ↔ 计算系统」**，**金语言（Jin）主攻「计算语言 ↔ 机器硬件 / 操作系统原生 I/O 与算子内核」**，两者共享同一套 Typed IR、受检字节码（`v10–v17`）与高性能虚拟机底座。
 
-> **v3.3 现役基线（`3.2.3-native` 引擎 · Jin `0.59.0-self-dev` 零 `--allow-legacy-unsafe` · `26/26` 零 Rust 零 Python 门禁全绿）**：详见 [`CHECK_REPORT.md`](CHECK_REPORT.md)（含 Phase 3a/3b/3c/3d 自然中文清单/映射/步骤/规则与增强静态证明、`policy-report` 非零掩码与 `gcd` 分析、结构化 `check --json` 与 LSP、`QLIB1` 预编译、`18/18` `qi_ext` 外库、WSL2 Ubuntu 6.6 `72/72` 导出及 [`examples/qi_jin_minimal_starter/`](examples/qi_jin_minimal_starter/)）。
+> **v3.3 现役基线（`3.2.3-native` 引擎 · Jin `0.59.0-self-dev` 零 `--allow-legacy-unsafe` · `29/29` 零 Rust 零 Python 门禁全绿）**：详见 [`CHECK_REPORT.md`](CHECK_REPORT.md)（含 Phase 3a–3g 自然中文清单/映射/步骤/规则/记录/枚举/匹配/`整数结果`/`可选整数` 与增强静态证明、`policy-report` 非零掩码与 `gcd` 分析、结构化 `check --json` 与 LSP、`QLB1` 预编译、`18/18` `qi_ext` 外库、WSL2 Ubuntu 6.6 `123` 导出 + AVX-512F `DLUT1` 及 [`examples/qi_jin_minimal_starter/`](examples/qi_jin_minimal_starter/)）。
 >
 > **历史里程碑 · v2.7.0-native（面向 `lianyi code` / 涟漪天工 · 当时 11/11 门禁）**：
 > - **【P0-1】QIOS v6 确定性声明式桌面 UI 与增量 Diff 外库**（[`libraries/qi_ext/ui_workbench/`](libraries/qi_ext/ui_workbench/)）：纯函数式桌面工作台节点树、虚拟滚动窗口、零 JSON `"QIO6"` 64B `UiPatchOp64` 增量补丁帧与 `policy table guard_ui_mutation`（代际单调 + 跨会话/未保存草稿 `DraftOwner` 强隔离，14/14 黄金回放全过，AVX-512F `DLUT1` 单核 **`512M RPS` / `1.95 ns/op`**）；

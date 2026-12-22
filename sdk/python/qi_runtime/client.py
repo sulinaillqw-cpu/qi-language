@@ -49,14 +49,14 @@ def _default_lib_name() -> str:
     if sys.platform == "win32":
         return "qi_runtime_jin.dll"
     if sys.platform == "darwin":
-        return "libqi_runtime_capi.dylib"
-    return "libqi_runtime_capi.so"
+        return "libqi_runtime_jin.dylib"
+    return "libqi_runtime_jin.so"
 
 
 def _find_library(explicit_path: Optional[str] = None) -> str:
     if explicit_path:
         return explicit_path
-    env_path = os.environ.get("QI_RUNTIME_CAPI_LIB")
+    env_path = os.environ.get("QI_RUNTIME_JIN_LIB") or os.environ.get("QI_RUNTIME_CAPI_LIB")
     if env_path:
         return env_path
     name = _default_lib_name()

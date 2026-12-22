@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 param([string]$Destination = "$PSScriptRoot/../target/release-native")
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -17,7 +17,7 @@ foreach ($d in @($Destination,"$pkg/bin","$pkg/examples","$pkg/docs","$pkg/nativ
 }
 try {
     Copy-Item -LiteralPath "$out/qi-native.exe" -Destination "$pkg/bin/qi.exe"
-    foreach ($f in 'qi_runtime_jin.dll','qic_v2.lybc','qic_v2_aot.dll','qi_lybc_aot_to_jin.exe') {
+    foreach ($f in 'qi_runtime_jin.dll','qi_runtime_jin.h','qic_v2.lybc','qi_std.qlib','qic_v2_aot.dll','qi_lybc_aot_to_jin.exe') {
         Copy-Item -LiteralPath "$out/$f" -Destination "$pkg/bin"
     }
     Copy-Item -LiteralPath "$root/native_bootstrap/jin_runtime/qi_aot_runtime_slim.lyi" -Destination "$pkg/native_bootstrap/jin_runtime"
@@ -25,7 +25,10 @@ try {
     $intro = ((Get-Content "$root/README.md" -Raw) -split '## 运行和构建',2)[0]
     ($intro + '在解压目录运行 `./bin/qi.exe run examples/中文购物.qi`。更多用法见 [快速入门](docs/QUICKSTART.md)。') | Set-Content "$pkg/README.md" -Encoding utf8NoBOM
     Copy-Item -LiteralPath "$jin/NOTICE","$jin/LICENSE" -Destination "$pkg/jin"
-    Copy-Item -LiteralPath "$root/examples/中文购物.qi" -Destination "$pkg/examples"
+    Get-ChildItem "$root/examples" -Filter '中文*.qi' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination "$pkg/examples" }
+    if (Test-Path "$root/examples/qi_jin_minimal_starter") {
+        Copy-Item -LiteralPath "$root/examples/qi_jin_minimal_starter" -Recurse -Destination "$pkg/examples"
+    }
     ((Get-Content "$root/docs/QUICKSTART.md" -Raw) -split '<details>',2)[0] | Set-Content "$pkg/docs/QUICKSTART.md" -Encoding utf8NoBOM
     Copy-Item -LiteralPath "$root/docs/HZDOC.md","$root/docs/JIN_QI_TWINS.md" -Destination "$pkg/docs"
     Copy-Item -LiteralPath "$root/libraries","$root/policies" -Recurse -Destination $pkg
@@ -56,6 +59,12 @@ try {
         if ($LASTEXITCODE -or ($ime | ConvertFrom-Json).candidates[0].text -ne '银行') {throw "Installed IME error $ime"}
         & $cli hanzi5 lookup 银行
         if ($LASTEXITCODE) {throw 'Installed Hanzi lookup failed'}
+        if (Test-Path "$installed/examples/中文枚举匹配与结果.qi") {
+            & $cli run --no-cache "$installed/examples/中文枚举匹配与结果.qi" | Out-Null
+            if ($LASTEXITCODE) {throw 'Installed Phase 3g example failed'}
+        }
+        & $cli test "$installed/libraries/qi_std" --no-cache | Out-Null
+        if ($LASTEXITCODE) {throw 'Installed qi_std test failed (check qi_std.qlib)'}
     } finally {Pop-Location}
     Copy-Item -LiteralPath "$stage/$name.zip" -Destination $zip -Force
     "$((Get-FileHash $zip).Hash.ToLowerInvariant())  $name.zip" | Set-Content "$Destination/SHA256SUMS.txt" -Encoding ascii
