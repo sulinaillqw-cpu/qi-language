@@ -445,6 +445,21 @@ export func qlib_verify_buf(qbuf: Buffer, qlen: Int, expected_qic_sha32: Bytes) 
     if total != qlen or mod_cnt <= 0 or mod_cnt > 256 or 64 + mod_cnt * 32 > qlen then
         return -1
     end
+    var data_base: Int = 64 + mod_cnt * 32
+    var mi_v: Int = 0
+    while mi_v < mod_cnt do
+        var doff_v: Int = 64 + mi_v * 32
+        var si_v: Int = 0
+        while si_v < 4 do
+            var s_off: Int = get_u32_le(qbuf, doff_v + si_v * 8)
+            var s_len: Int = get_u32_le(qbuf, doff_v + si_v * 8 + 4)
+            if s_off < data_base or s_len < 0 or s_off > qlen or s_len > qlen - s_off then
+                return -1
+            end
+            si_v = si_v + 1
+        end
+        mi_v = mi_v + 1
+    end
     var exp_pcrc: Int = get_u32_le(qbuf, 60)
     if simd_crc32c_hw(0, qbuf, 64, total - 64) != exp_pcrc then
         return -3
@@ -1650,29 +1665,7 @@ export func qlib_link_user_lybc(
                 end
                 smi = smi + 1
             end
-            # Pass B: fallback search across all loaded modules
-            if matched_fi < 0 then
-                smi = 0
-                while smi < m_cnt do
-                    var fbase1: Int = smi * MAX_F * 56
-                    var fc1: Int = load_int(l_fcnt_all, smi * 8)
-                    var fi1: Int = 0
-                    while fi1 < fc1 do
-                        var fno1: Int = load_int(l_ftbl_all, fbase1 + fi1 * 56 + 16)
-                        var fnl1: Int = load_int(l_ftbl_all, fbase1 + fi1 * 56 + 24)
-                        if bytes_eq(canon_sym(buffer_bytes(qbuf, fno1, fnl1)), ucname) then
-                            matched_mi = smi
-                            matched_fi = fi1
-                            break
-                        end
-                        fi1 = fi1 + 1
-                    end
-                    if matched_fi >= 0 then
-                        break
-                    end
-                    smi = smi + 1
-                end
-            end
+            # Pass B removed: never match a user's empty Unit fn without owning `<stem>__` prefix!
             if matched_fi >= 0 then
                 store_int(u_is_stub, ufi * 8, 1)
                 store_int(u_stub_mi, ufi * 8, matched_mi)

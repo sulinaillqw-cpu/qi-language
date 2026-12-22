@@ -235,10 +235,10 @@ priv fun make_view(
         // v = f * λ (a=freq_hz, b=wavelength_mm, c=claimed_v_mmps)
         if a <= 0 || b <= 0 || c < 0 { return make_view(4, 401, 0, c, 0, tol, 0, 0, 1, 0) }
         let c_limit_mmps = 299792458000
-        let exp_v = a * b
-        if c > c_limit_mmps || exp_v > c_limit_mmps {
+        if a > c_limit_mmps / b || c > c_limit_mmps {
             return make_view(4, 401, c_limit_mmps, c, abs_i64(c - c_limit_mmps), 0, 0, 1, 0, 0)
         }
+        let exp_v = a * b
         return make_view(4, 401, exp_v, c, abs_i64(c - exp_v), tol, 0, 0, 0, 0)
     }
     if law_id == 402 {
@@ -255,6 +255,11 @@ priv fun make_view(
     if law_id == 501 {
         // m1=a, v1=b, m2=c, v2=d, v1'=e, v2'=f
         if a <= 0 || c <= 0 { return make_view(5, 501, 0, 0, 0, tol, 0, 0, 1, 0) }
+        let max_m = 1000000
+        let max_v = 1000000
+        if a > max_m || c > max_m || abs_i64(b) > max_v || abs_i64(d) > max_v || abs_i64(e) > max_v || abs_i64(f) > max_v {
+            return make_view(5, 501, 0, 0, 0, tol, 0, 0, 1, 0)
+        }
         let p_in = a * b + c * d
         let p_out = a * e + c * f
         let dp = abs_i64(p_out - p_in)
@@ -262,11 +267,12 @@ priv fun make_view(
         if dp > eff_tol {
             return make_view(5, 501, p_in, p_out, dp, eff_tol, 1, 0, 0, 0)
         }
-        // Check 2*KE_after <= 2*KE_before (+ tol * 100 scale guard -> compare exact m*v²!)
+        // Check 2*KE_after <= 2*KE_before using quadratic velocity scale tol (avoids linear/KE unit mismatch)
         let ke2_in = a * b * b + c * d * d
         let ke2_out = a * e * e + c * f * f
-        if ke2_out > ke2_in + eff_tol {
-            return make_view(5, 501, ke2_in, ke2_out, ke2_out - ke2_in, eff_tol, 2, 0, 0, 0)
+        let ke_tol = eff_tol * 100
+        if ke2_out > ke2_in + ke_tol {
+            return make_view(5, 501, ke2_in, ke2_out, ke2_out - ke2_in, ke_tol, 2, 0, 0, 0)
         }
         return make_view(5, 501, p_in, p_out, dp, eff_tol, 0, 0, 0, 0)
     }

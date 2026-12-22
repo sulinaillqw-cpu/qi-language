@@ -51,9 +51,25 @@ fun split_char(s: String, sep: Int) -> List<String> {
     return out
 }
 
-fun parse_int_decimal(s: String) -> Int {
+fun is_valid_int_decimal(s: String) -> Bool {
     let n = string_length(s)
-    if n == 0 { return 0 }
+    if n == 0 || n > 18 { return false }
+    let i = 0
+    if string_char_at(s, 0) == 45 {
+        if n == 1 { return false }
+        i = 1
+    }
+    while i < n {
+        let ch = string_char_at(s, i)
+        if ch < 48 || ch > 57 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fun parse_int_decimal(s: String) -> Int {
+    if !is_valid_int_decimal(s) { return 0 }
+    let n = string_length(s)
     let i = 0
     let neg = false
     if string_char_at(s, 0) == 45 {
@@ -63,11 +79,7 @@ fun parse_int_decimal(s: String) -> Int {
     let acc = 0
     while i < n {
         let ch = string_char_at(s, i)
-        if ch >= 48 && ch <= 57 {
-            acc = acc * 10 + (ch - 48)
-        } else {
-            return 0
-        }
+        acc = acc * 10 + (ch - 48)
         i = i + 1
     }
     return if neg { 0 - acc } else { acc }
@@ -119,13 +131,16 @@ pub fun deserialize_persistent_jar(raw: String, now_unix: Int) -> List<CookieEnt
             if list_length(cols) == 7 {
                 let dom = cols[0]
                 let path = cols[1]
+                let nums_ok = is_valid_int_decimal(cols[2]) && is_valid_int_decimal(cols[3]) && is_valid_int_decimal(cols[4])
                 let exp = parse_int_decimal(cols[2])
                 let flags = parse_int_decimal(cols[3])
                 let ss = parse_int_decimal(cols[4])
                 let nm = cols[5]
                 let val = cols[6]
                 let expired = exp > 0 && exp <= now_unix
-                if !expired && !ck.is_public_suffix_domain(dom) && string_length(nm) > 0 && !has_bad_tsv_field(nm) && !has_bad_tsv_field(val) {
+                let fields_ok = nums_ok && exp >= 0 && flags >= 0 && flags <= 3 && ss >= 0 && ss <= 2
+                let safe_ok = !has_bad_tsv_field(dom) && !has_bad_tsv_field(path) && !has_bad_tsv_field(nm) && !has_bad_tsv_field(val)
+                if fields_ok && !expired && !ck.is_public_suffix_domain(dom) && string_length(nm) > 0 && safe_ok {
                     out = list_append(out, CookieEntry(
                         domain: dom, path: path, expires_unix: exp,
                         secure: (flags & 1) != 0, http_only: (flags & 2) != 0,
@@ -139,12 +154,12 @@ pub fun deserialize_persistent_jar(raw: String, now_unix: Int) -> List<CookieEnt
     return out
 }
 
-// Strict privacy-lock isolation: normal context NEVER reads private cookies,
-// and private context NEVER leaks normal persisted cookies!
-pub fun cookie_header_for_request(
-    jar: List<CookieEntry>, req_host: String, req_path: String, is_https: Bool, is_private_ctx: Bool, now_unix: Int
+// Strict privacy-lock + SameSite + HttpOnly + RFC 6265 §5.4 longest-path-first Cookie header builder
+pub fun cookie_header_for_request_ctx(
+    jar: List<CookieEntry>, req_host: String, req_path: String, is_https: Bool, is_private_ctx: Bool,
+    is_cross_site: Bool, is_safe_nav: Bool, is_js_access: Bool, now_unix: Int
 ) -> String {
-    let out = ""
+    let matched: List<CookieEntry> = []
     let n = list_length(jar)
     let i = 0
     while i < n {
@@ -152,11 +167,39 @@ pub fun cookie_header_for_request(
         let expired = e.expires_unix > 0 && e.expires_unix <= now_unix
         let privacy_ok = if is_private_ctx { e.private_mode } else { !e.private_mode }
         let sec_ok = !e.secure || is_https
-        if privacy_ok && !expired && sec_ok && ck.cookie_domain_matches(req_host, e.domain) && cookie_path_matches(req_path, e.path) {
-            if out != "" { out = out + "; " }
-            out = out + e.name + "=" + e.value
+        let js_ok = !is_js_access || !e.http_only
+        let ss_ok = (e.same_site == 0 && e.secure) || (e.same_site == 1 && (!is_cross_site || is_safe_nav)) || (e.same_site == 2 && !is_cross_site)
+        if privacy_ok && !expired && sec_ok && js_ok && ss_ok && ck.cookie_domain_matches(req_host, e.domain) && cookie_path_matches(req_path, e.path) {
+            matched = list_append(matched, e)
         }
         i = i + 1
     }
+    // Insertion sort by descending path length (RFC 6265 §5.4)
+    let m = list_length(matched)
+    let a = 1
+    while a < m {
+        let cur = matched[a]
+        let clen = string_length(cur.path)
+        let b = a - 1
+        while b >= 0 && string_length(matched[b].path) < clen {
+            matched = list_set(matched, b + 1, matched[b])
+            b = b - 1
+        }
+        matched = list_set(matched, b + 1, cur)
+        a = a + 1
+    }
+    let out = ""
+    let k = 0
+    while k < m {
+        if out != "" { out = out + "; " }
+        out = out + matched[k].name + "=" + matched[k].value
+        k = k + 1
+    }
     return out
+}
+
+pub fun cookie_header_for_request(
+    jar: List<CookieEntry>, req_host: String, req_path: String, is_https: Bool, is_private_ctx: Bool, now_unix: Int
+) -> String {
+    return cookie_header_for_request_ctx(jar, req_host, req_path, is_https, is_private_ctx, false, true, false, now_unix)
 }

@@ -472,10 +472,28 @@ func hz_next_key(lib: Int, handle: Int, input: Buffer, line: Buffer) -> Int
         var pos: Int = load_int(input, 0)
         if pos >= load_int(input, 8) then
             store_int(input, 8, 0)
-            var rc: Int = w32_read_file(lib, handle, c_buffer_address(input) + 16, 4096, c_buffer_address(input) + 8, 0)
-            if rc == 0 or load_int(input, 8) == 0 then
-                if size == 0 then return -1 end
-                break
+            if host_target() == 1 then
+                var rc: Int = w32_read_file(lib, handle, c_buffer_address(input) + 16, 4096, c_buffer_address(input) + 8, 0)
+                if rc == 0 or load_int(input, 8) == 0 then
+                    if size == 0 then return -1 end
+                    break
+                end
+            else
+                var fn_rd_p: Int = c_symbol(lib, "read")
+                if fn_rd_p == 0 then
+                    if size == 0 then return -1 end
+                    break
+                end
+                var ra_p: Buffer = buffer_new(24)
+                store_int(ra_p, 0, handle)
+                store_int(ra_p, 8, c_buffer_address(input) + 16)
+                store_int(ra_p, 16, 4096)
+                var got_p: Int = c_call(fn_rd_p, "qqqq", ra_p)
+                if got_p <= 0 then
+                    if size == 0 then return -1 end
+                    break
+                end
+                store_int(input, 8, got_p)
             end
             pos = 0
         end

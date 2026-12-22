@@ -80,5 +80,10 @@ pub fun main() {
     ))
     assert(cua_rst.verdict == ac.CUA_FORCE_INTERRUPTED && cua_rst.allow_replay == 0)
 
+    // P0 regression: trailing slash write-ownership overlap
+    assert(ac.check_write_ownership_conflict(["src/"], ["src/main.qi"]) == 1)
+    assert(ac.check_write_ownership_conflict(["src/"], ["src"]) == 1)
+    assert(ac.check_write_ownership_conflict(["src/"], ["src2/main.qi"]) == 0)
+
     print("AGENT_CORE_OK")
 }

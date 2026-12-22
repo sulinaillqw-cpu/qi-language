@@ -150,8 +150,11 @@ export func csprng_fill(out: Buffer, out_off: Int, len: Int) -> Bool
         end
         return false
     end
-    # Linux: libc getrandom(buf, len, 0)
+    # Linux: libc getrandom(buf, len, 0), fallback to /dev/urandom
     var lc: Int = c_open("libc.so.6")
+    if lc == 0 then
+        lc = c_open("libc.so")
+    end
     if lc != 0 then
         var fn_gr: Int = c_symbol(lc, "getrandom")
         if fn_gr != 0 then
@@ -160,8 +163,43 @@ export func csprng_fill(out: Buffer, out_off: Int, len: Int) -> Bool
             store_int(a3, 8, len)
             store_int(a3, 16, 0)
             var got: Int = c_call(fn_gr, "qqqq", a3)
-            c_close(lc)
-            return got == len
+            if got == len then
+                c_close(lc)
+                return true
+            end
+        end
+        var fn_op: Int = c_symbol(lc, "open")
+        var fn_rd: Int = c_symbol(lc, "read")
+        var fn_cl: Int = c_symbol(lc, "close")
+        if fn_op != 0 and fn_rd != 0 and fn_cl != 0 then
+            var path_u: Bytes = "/dev/urandom\0"
+            var pb_u: Buffer = buffer_new(byte_count(path_u))
+            var pi_u: Int = 0
+            while pi_u < byte_count(path_u) do
+                buffer_set(pb_u, pi_u, byte_at(path_u, pi_u))
+                pi_u = pi_u + 1
+            end
+            var oa_u: Buffer = buffer_new(16)
+            store_int(oa_u, 0, c_buffer_address(pb_u))
+            store_int(oa_u, 8, 0)
+            var fd_u: Int = c_call(fn_op, "qqq", oa_u)
+            if fd_u >= 0 then
+                var done_u: Int = 0
+                while done_u < len do
+                    var ra_u: Buffer = buffer_new(24)
+                    store_int(ra_u, 0, fd_u)
+                    store_int(ra_u, 8, c_buffer_address(out) + out_off + done_u)
+                    store_int(ra_u, 16, len - done_u)
+                    var gn_u: Int = c_call(fn_rd, "qqqq", ra_u)
+                    if gn_u <= 0 then break end
+                    done_u = done_u + gn_u
+                end
+                var ca_u: Buffer = buffer_new(8)
+                store_int(ca_u, 0, fd_u)
+                var _cr_u: Int = c_call(fn_cl, "qq", ca_u)
+                c_close(lc)
+                return done_u == len
+            end
         end
         c_close(lc)
     end
@@ -329,12 +367,16 @@ func encode_csv_list(csv: Bytes, bin_out: Buffer, out_meta: Buffer, json_out: Bu
     store_int(out_meta, 8, bp)
 end
 
-# Read artifact format version from `.lybc` magic header (offset 4..7 u32 LE)
+# Read artifact format version from `.lybc` magic header ("LYIBC\0" + u16 LE version at offset 6..7)
 func detect_lybc_format_ver(art_buf: Buffer, art_len: Int) -> Int
     if art_len < 12 then
         return 17
     end
-    # LYBC magic = 0x4C 0x59 0x42 0x43
+    # LYIBC\0 magic = 0x4C 0x59 0x49 0x42 0x43 0x00, version u16 LE @ [6..7]
+    if to_int(buffer_get(art_buf, 0)) == 76 and to_int(buffer_get(art_buf, 1)) == 89 and to_int(buffer_get(art_buf, 2)) == 73 and to_int(buffer_get(art_buf, 3)) == 66 and to_int(buffer_get(art_buf, 4)) == 67 and to_int(buffer_get(art_buf, 5)) == 0 then
+        return to_int(buffer_get(art_buf, 6)) + bit_shl(to_int(buffer_get(art_buf, 7)), 8)
+    end
+    # Legacy 4-byte "LYBC" fallback (u32 LE @ [4..7])
     if to_int(buffer_get(art_buf, 0)) == 76 and to_int(buffer_get(art_buf, 1)) == 89 and to_int(buffer_get(art_buf, 2)) == 66 and to_int(buffer_get(art_buf, 3)) == 67 then
         return to_int(buffer_get(art_buf, 4)) + bit_shl(to_int(buffer_get(art_buf, 5)), 8) + bit_shl(to_int(buffer_get(art_buf, 6)), 16) + bit_shl(to_int(buffer_get(art_buf, 7)), 24)
     end

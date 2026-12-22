@@ -759,7 +759,7 @@ fun pol_eval_range_expr(toks: List<Tok>, s: Int, e: Int, bounds: List<PolBound>,
                 let rb = PolRange(ok: false, lo: 0, hi: 0, leaves: 0)
                 if toks[e1 + 2].k == 22 {
                     let e2 = find_matching_tok(toks, e1 + 2, 22, 23)
-                    if e2 > e1 + 2 {
+                    if e2 > e1 + 2 && e2 + 1 == pe {
                         rb = pol_eval_range_expr(toks, e1 + 3, e2, bounds, depth + 1)
                     }
                 } else if toks[e1 + 2].k == 7 {
@@ -832,7 +832,7 @@ fun pol_check_sum_expr(toks: List<Tok>, es: Int, ee: Int, ln: Int, inv: PolInv, 
             let cb = PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 1)
             if toks[e1 + 2].k == 22 {
                 let e2 = find_matching_tok(toks, e1 + 2, 22, 23)
-                if e2 > e1 + 2 {
+                if e2 > e1 + 2 && e2 + 1 == ee {
                     cb = pol_check_sum_expr(toks, e1 + 3, e2, ln, inv, depth + 1)
                 }
             } else if toks[e1 + 2].k == 7 {
@@ -1431,7 +1431,7 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                     let pd = 0
                     let pcount = 0
                     while cur <= arrow {
-                        let at_sep = (cur == arrow) || (toks[cur].k == 26 && pd == 0)
+                        let at_sep = (cur == arrow) || ((toks[cur].k == 26 || toks[cur].k == 47) && pd == 0)
                         if cur < arrow {
                             if toks[cur].k == 20 || toks[cur].k == 24 { pd = pd + 1 }
                             else if toks[cur].k == 21 || toks[cur].k == 25 { pd = pd - 1 }
@@ -2672,7 +2672,7 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                     }
                     if !matched_imp && has_aliases {
                         let aidx = list_str_index(alias_names, t.s)
-                        if aidx >= 0 {
+                        if aidx >= 0 && (list_length(local_shadows) == 0 || list_str_index(local_shadows, t.s) < 0) {
                             merged = list_append(merged, mk_tok(1, alias_prefixes[aidx] + ts[i + 2].s, 0, t.ln))
                             i = i + 3
                             matched_imp = true
@@ -2687,21 +2687,21 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                         }
                         i = i + 1
                     }
-                } else if t.k == 1 && has_pfx {
+                } else if t.k == 1 && (has_pfx || has_aliases) {
                     let prev_k = if i > 0 { ts[i - 1].k } else { 0 }
                     let next_k = if i + 1 < tn { ts[i + 1].k } else { 0 }
                     let is_label = next_k == 27 && prev_k != 16
                     let is_impl_meth = (prev_k == 4 && bdepth > 0)
                     if is_label && (prev_k == 20 || prev_k == 26) && bdepth == 0 {
-                        if strset64_has(decl_set, t.s) && list_str_index(local_shadows, t.s) < 0 {
+                        if ((has_pfx && strset64_has(decl_set, t.s)) || (has_aliases && list_str_index(alias_names, t.s) >= 0)) && list_str_index(local_shadows, t.s) < 0 {
                             local_shadows = list_append(local_shadows, t.s)
                         }
                     } else if (prev_k == 6 || prev_k == 63) && bdepth > 0 {
-                        if strset64_has(decl_set, t.s) && list_str_index(local_shadows, t.s) < 0 {
+                        if ((has_pfx && strset64_has(decl_set, t.s)) || (has_aliases && list_str_index(alias_names, t.s) >= 0)) && list_str_index(local_shadows, t.s) < 0 {
                             local_shadows = list_append(local_shadows, t.s)
                         }
                     }
-                    if prev_k != 28 && prev_k != 51 && prev_k != 6 && !is_label && !is_impl_meth && strset64_has(decl_set, t.s) {
+                    if has_pfx && prev_k != 28 && prev_k != 51 && prev_k != 6 && !is_label && !is_impl_meth && strset64_has(decl_set, t.s) {
                         let is_shadowed = list_length(local_shadows) > 0 && list_str_index(local_shadows, t.s) >= 0 && next_k != 20 && next_k != 33 && next_k != 51
                         if !is_shadowed {
                             merged = list_append(merged, mk_tok(1, ch.prefix + t.s, 0, t.ln))

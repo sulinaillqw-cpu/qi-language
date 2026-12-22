@@ -2145,7 +2145,7 @@ fun pol_eval_range_expr(toks: List<Tok>, s: Int, e: Int, bounds: List<PolBound>,
                 let rb = PolRange(ok: false, lo: 0, hi: 0, leaves: 0)
                 if toks[e1 + 2].k == 22 {
                     let e2 = find_matching_tok(toks, e1 + 2, 22, 23)
-                    if e2 > e1 + 2 {
+                    if e2 > e1 + 2 && e2 + 1 == pe {
                         rb = pol_eval_range_expr(toks, e1 + 3, e2, bounds, depth + 1)
                     }
                 } else if toks[e1 + 2].k == 7 {
@@ -2218,7 +2218,7 @@ fun pol_check_sum_expr(toks: List<Tok>, es: Int, ee: Int, ln: Int, inv: PolInv, 
             let cb = PolInvCheck(ok: true, err: "", checked: 0, dynamic_skipped: 1)
             if toks[e1 + 2].k == 22 {
                 let e2 = find_matching_tok(toks, e1 + 2, 22, 23)
-                if e2 > e1 + 2 {
+                if e2 > e1 + 2 && e2 + 1 == ee {
                     cb = pol_check_sum_expr(toks, e1 + 3, e2, ln, inv, depth + 1)
                 }
             } else if toks[e1 + 2].k == 7 {
@@ -2817,7 +2817,7 @@ fun desugar_policy_tables(toks: List<Tok>) -> LexOut {
                     let pd = 0
                     let pcount = 0
                     while cur <= arrow {
-                        let at_sep = (cur == arrow) || (toks[cur].k == 26 && pd == 0)
+                        let at_sep = (cur == arrow) || ((toks[cur].k == 26 || toks[cur].k == 47) && pd == 0)
                         if cur < arrow {
                             if toks[cur].k == 20 || toks[cur].k == 24 { pd = pd + 1 }
                             else if toks[cur].k == 21 || toks[cur].k == 25 { pd = pd - 1 }
@@ -4058,7 +4058,7 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                     }
                     if !matched_imp && has_aliases {
                         let aidx = list_str_index(alias_names, t.s)
-                        if aidx >= 0 {
+                        if aidx >= 0 && (list_length(local_shadows) == 0 || list_str_index(local_shadows, t.s) < 0) {
                             merged = list_append(merged, mk_tok(1, alias_prefixes[aidx] + ts[i + 2].s, 0, t.ln))
                             i = i + 3
                             matched_imp = true
@@ -4073,21 +4073,21 @@ fun link_and_preprocess(raw_src: String) -> LexOut {
                         }
                         i = i + 1
                     }
-                } else if t.k == 1 && has_pfx {
+                } else if t.k == 1 && (has_pfx || has_aliases) {
                     let prev_k = if i > 0 { ts[i - 1].k } else { 0 }
                     let next_k = if i + 1 < tn { ts[i + 1].k } else { 0 }
                     let is_label = next_k == 27 && prev_k != 16
                     let is_impl_meth = (prev_k == 4 && bdepth > 0)
                     if is_label && (prev_k == 20 || prev_k == 26) && bdepth == 0 {
-                        if strset64_has(decl_set, t.s) && list_str_index(local_shadows, t.s) < 0 {
+                        if ((has_pfx && strset64_has(decl_set, t.s)) || (has_aliases && list_str_index(alias_names, t.s) >= 0)) && list_str_index(local_shadows, t.s) < 0 {
                             local_shadows = list_append(local_shadows, t.s)
                         }
                     } else if (prev_k == 6 || prev_k == 63) && bdepth > 0 {
-                        if strset64_has(decl_set, t.s) && list_str_index(local_shadows, t.s) < 0 {
+                        if ((has_pfx && strset64_has(decl_set, t.s)) || (has_aliases && list_str_index(alias_names, t.s) >= 0)) && list_str_index(local_shadows, t.s) < 0 {
                             local_shadows = list_append(local_shadows, t.s)
                         }
                     }
-                    if prev_k != 28 && prev_k != 51 && prev_k != 6 && !is_label && !is_impl_meth && strset64_has(decl_set, t.s) {
+                    if has_pfx && prev_k != 28 && prev_k != 51 && prev_k != 6 && !is_label && !is_impl_meth && strset64_has(decl_set, t.s) {
                         let is_shadowed = list_length(local_shadows) > 0 && list_str_index(local_shadows, t.s) >= 0 && next_k != 20 && next_k != 33 && next_k != 51
                         if !is_shadowed {
                             merged = list_append(merged, mk_tok(1, ch.prefix + t.s, 0, t.ln))
@@ -6484,6 +6484,9 @@ fun lex_entry(src: String) -> LexOut {
         } else { break }
     }
     if i < n && string_char_at(src,i) >= 128 {
+        if zh_at(src,i,"策略表") || zh_at(src,i,"异步") {
+            return lex_source(src)
+        }
         if zh_at(src,i,"枚举") || zh_at(src,i,"匹配") {
             let lk = i + 2
             let has_c_ln = false
@@ -11740,7 +11743,9 @@ fun auto_ac_needle_str(st: Comp, idx: Int) -> String {
     if idx >= st.tok_cnt { return "" }
     if st.toks[idx].k == 3 { return st.toks[idx].s }
     if st.toks[idx].k == 1 {
-        let ci = find_const(st, st.toks[idx].s)
+        let nm = st.toks[idx].s
+        if find_local(st, nm) >= 0 || find_param(st, nm) >= 0 { return "" }
+        let ci = find_const(st, nm)
         if ci >= 0 && st.ext.const_types[ci] == 1 {
             return st.ext.const_strs[ci]
         }
@@ -11752,7 +11757,9 @@ fun auto_ac_is_needle(st: Comp, idx: Int) -> Bool {
     if idx >= st.tok_cnt { return false }
     if st.toks[idx].k == 3 { return true }
     if st.toks[idx].k == 1 {
-        let ci = find_const(st, st.toks[idx].s)
+        let nm = st.toks[idx].s
+        if find_local(st, nm) >= 0 || find_param(st, nm) >= 0 { return false }
+        let ci = find_const(st, nm)
         if ci >= 0 && st.ext.const_types[ci] == 1 {
             return true
         }
@@ -12129,7 +12136,7 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
     st = expect_k(st, 22, "{")
 
     let end_jumps = List<Int>()
-    let matched_variants = 0
+    let seen_variants = List<Int>()
     let has_wildcard = false
     let all_term = 1
     let res_ty = -1
@@ -12261,6 +12268,8 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
             }
             // Check for `|` or-pattern on unit variants!
             if pcnt_v == 0 && peek_k(st) == 43 {
+                let or_vidxs = List<Int>()
+                or_vidxs = list_append(or_vidxs, vidx)
                 st = emit(st, 15, scrut_slot, 0, "")
                 st = emit(st, 55, eid, vidx, "")
                 while st.ok && peek_k(st) == 43 {
@@ -12273,7 +12282,13 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
                     let l_or_rhs = cur_local_pc(st)
                     let vidx2 = -1
                     if peek_k(st) == 1 && peek_k_at(st, 1) == 51 {
+                        let ename2 = st.toks[st.pos].s
+                        let found_e2 = find_struct(st, ename2)
+                        if found_e2 != eid && !is_prefix_dunder(st.st_names[eid], ename2) {
+                            return fail_comp(st, "match arm enum type mismatch in or-pattern")
+                        }
                         st = set_pos(st, st.pos + 2)
+                        if peek_k(st) != 1 { return fail_comp(st, "expected variant name in or-pattern") }
                         vidx2 = find_variant(st, eid, st.toks[st.pos].s)
                         st = set_pos(st, st.pos + 1)
                     } else if peek_k(st) == 1 {
@@ -12281,22 +12296,42 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
                         st = set_pos(st, st.pos + 1)
                     }
                     if vidx2 < 0 { return fail_comp(st, "unknown variant in or-pattern") }
+                    or_vidxs = list_append(or_vidxs, vidx2)
                     st = emit(st, 15, scrut_slot, 0, "")
                     st = emit(st, 55, eid, vidx2, "")
                     let l_or_end = cur_local_pc(st)
                     st = patch_jump(st, j_or_rhs, l_or_rhs)
                     st = patch_jump(st, j_or_end, l_or_end)
-                    matched_variants = matched_variants + 1
                 }
-                matched_variants = matched_variants + 1
+                if peek_k(st) != 7 {
+                    let oi = 0
+                    while oi < list_length(or_vidxs) {
+                        let ov = or_vidxs[oi]
+                        let found_ov = false
+                        let si_ov = 0
+                        while si_ov < list_length(seen_variants) {
+                            if seen_variants[si_ov] == ov { found_ov = true; break }
+                            si_ov = si_ov + 1
+                        }
+                        if !found_ov { seen_variants = list_append(seen_variants, ov) }
+                        oi = oi + 1
+                    }
+                }
                 j_next = list_length(st.ins)
                 st = emit(st, 16, 0, 0, "")
             } else {
                 let has_guard_ahead = peek_k(st) == 7
-                let is_last_exhaustive = !has_guard_ahead && (matched_variants + 1 == total_variants)
+                let already_seen = false
+                let si_v = 0
+                while si_v < list_length(seen_variants) {
+                    if seen_variants[si_v] == vidx { already_seen = true; break }
+                    si_v = si_v + 1
+                }
+                let add_new = if !has_guard_ahead && !already_seen { 1 } else { 0 }
+                let is_last_exhaustive = !has_guard_ahead && !already_seen && (list_length(seen_variants) + add_new == total_variants)
                 if !has_guard_ahead {
                     is_enum_arm = true
-                    matched_variants = matched_variants + 1
+                    if !already_seen { seen_variants = list_append(seen_variants, vidx) }
                 }
                 if !is_last_exhaustive {
                     st = emit(st, 15, scrut_slot, 0, "")
@@ -12430,7 +12465,7 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
         if res_ty < 0 { res_ty = 0 }
         return set_last_ty(st, res_ty)
     }
-    let exhaustive = has_wildcard || (is_enum && matched_variants >= total_variants)
+    let exhaustive = has_wildcard || (is_enum && list_length(seen_variants) >= total_variants)
     let final_term = if exhaustive && all_term == 1 { 1 } else { 0 }
     return set_last_ty(st, final_term)
 }
@@ -13551,6 +13586,36 @@ fun make_indent(n: Int) -> String {
     return s
 }
 
+fun fmt_float_tok(v: Int, fz: String) -> String {
+    let flen = string_length(fz)
+    if flen == 0 { return int_to_string(v) + ".0" }
+    if string_char_at(fz, 0) == 43 {
+        let exp_p = flen - 1
+        if exp_p <= 0 { return int_to_string(v) + ".0" }
+        if exp_p <= 12 {
+            let z = string_slice_chars(fz, 1, flen)
+            return int_to_string(v) + z + ".0"
+        }
+        return int_to_string(v) + "e" + int_to_string(exp_p)
+    }
+    let neg = v < 0
+    let av = if neg { 0 - v } else { v }
+    let digits = int_to_string(av)
+    let dlen = string_length(digits)
+    let pfx = if neg { "-" } else { "" }
+    if dlen <= flen {
+        let zeros = ""
+        let zi = 0
+        while zi < flen - dlen {
+            zeros = zeros + "0"
+            zi = zi + 1
+        }
+        return pfx + "0." + zeros + digits
+    }
+    let split = dlen - flen
+    return pfx + string_slice_chars(digits, 0, split) + "." + string_slice_chars(digits, split, dlen)
+}
+
 pub fun format_qi_entry(raw_src: String) -> String {
     let mode = 0
     let src = raw_src
@@ -13591,7 +13656,7 @@ pub fun format_qi_entry(raw_src: String) -> String {
         } else if t.k == 2 {
             txt = int_to_string(t.v)
         } else if t.k == 54 {
-            txt = t.s
+            txt = fmt_float_tok(t.v, t.s)
         } else if mode == 1 {
             txt = kw_to_zh(t.k, t.s)
         } else {
@@ -13726,6 +13791,8 @@ fun bindgen_pod_type_bytes(st: Comp, ty: Int, depth: Int) -> Int {
             fi = fi + 1
         }
         if st.ext.st_req_size[sid] > 0 { return st.ext.st_req_size[sid] }
+        let pki_sz = find_packed_pod(st, sid)
+        if pki_sz >= 0 { return st.ext.pk.pk_orig_bytes[pki_sz] }
         return tot
     }
     return -1
@@ -13861,9 +13928,16 @@ fun bindgen_emit_manifest_json(st: Comp, art_sha: String, policy_ver: String, ca
                 let pki_m = find_packed_pod(st, si)
                 if pki_m >= 0 {
                     let psz_m = st.ext.pk.pk_orig_bytes[pki_m]
-                    out = list_append(out, "{\"name\":" + escape_qi_str(short_nm) + ",\"bytes\":" + int_to_string(psz_m) + ",\"align\":8,\"fields\":[")
                     let pfs_m = st.ext.pk.pk_fstart[pki_m]
                     let pfc_m = st.ext.pk.pk_fcnt[pki_m]
+                    let pal_m = 1
+                    let ka_m = 0
+                    while ka_m < pfc_m {
+                        let fwa_m = st.ext.pk.pk_fwidth[pfs_m + ka_m]
+                        if fwa_m > pal_m { pal_m = fwa_m }
+                        ka_m = ka_m + 1
+                    }
+                    out = list_append(out, "{\"name\":" + escape_qi_str(short_nm) + ",\"bytes\":" + int_to_string(psz_m) + ",\"align\":" + int_to_string(pal_m) + ",\"fields\":[")
                     let km = 0
                     while km < pfc_m {
                         if km > 0 { out = list_append(out, ",") }
@@ -14194,9 +14268,22 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
             if !bindgen_is_ascii_ident(short_nm) { zh_st_idx = zh_st_idx + 1 }
             if sz > 0 && list_str_index(emitted_lows, low) < 0 {
                 emitted_lows = list_append(emitted_lows, low)
-                out = list_append(out, "# @layout(c) struct `" + short_nm + "` -> Jin prefix `" + low + "` (" + int_to_string(sz) + " bytes, align 8)\n")
-                out = list_append(out, "export func " + low + "_bytes() -> Int\n    return " + int_to_string(sz) + "\nend\n")
                 let pki_b = find_packed_pod(st, si)
+                let st_al_s = "8"
+                if pki_b >= 0 {
+                    let pal_b = 1
+                    let pfs_al = st.ext.pk.pk_fstart[pki_b]
+                    let pfc_al = st.ext.pk.pk_fcnt[pki_b]
+                    let ka_b = 0
+                    while ka_b < pfc_al {
+                        let fwa_b = st.ext.pk.pk_fwidth[pfs_al + ka_b]
+                        if fwa_b > pal_b { pal_b = fwa_b }
+                        ka_b = ka_b + 1
+                    }
+                    st_al_s = int_to_string(pal_b)
+                }
+                out = list_append(out, "# @layout(c) struct `" + short_nm + "` -> Jin prefix `" + low + "` (" + int_to_string(sz) + " bytes, align " + st_al_s + ")\n")
+                out = list_append(out, "export func " + low + "_bytes() -> Int\n    return " + int_to_string(sz) + "\nend\n")
                 if pki_b >= 0 {
                     let pfs_b = st.ext.pk.pk_fstart[pki_b]
                     let pfc_b = st.ext.pk.pk_fcnt[pki_b]
@@ -14207,21 +14294,25 @@ pub fun bindgen_jin_entry(raw_src: String) -> String {
                         let fw_b = st.ext.pk.pk_fwidth[pfs_b + kb]
                         let sg_b = st.ext.pk.pk_fsigned[pfs_b + kb]
                         let f_id_b = bindgen_jin_ident(fnm_b, "f", kb, false)
-                        let woff_s = int_to_string((bo_b / 8) * 8)
-                        let bit_b = (bo_b % 8) * 8
                         let off_bs = int_to_string(bo_b)
                         out = list_append(out, "export func " + low + "_off_" + f_id_b + "() -> Int\n    return " + off_bs + "\nend\n")
                         if fw_b == 8 {
-                            out = list_append(out, "export func " + low + "_get_" + f_id_b + "(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + woff_s + ")\nend\n")
-                            out = list_append(out, "export func " + low + "_set_" + f_id_b + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + woff_s + ", v)\nend\n")
+                            out = list_append(out, "export func " + low + "_get_" + f_id_b + "(buf: Buffer, base: Int) -> Int\n    return load_int(buf, base + " + off_bs + ")\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id_b + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + off_bs + ", v)\nend\n")
+                        } else if fw_b == 4 {
+                            let get4 = if sg_b == 1 { "(bit_xor(qbp1_get_u32(buf, base + " + off_bs + "), 2147483648) - 2147483648)" } else { "qbp1_get_u32(buf, base + " + off_bs + ")" }
+                            out = list_append(out, "export func " + low + "_get_" + f_id_b + "(buf: Buffer, base: Int) -> Int\n    return " + get4 + "\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id_b + "(buf: Buffer, base: Int, v: Int) -> Unit\n    qbp1_put_u32(buf, base + " + off_bs + ", v)\nend\n")
+                        } else if fw_b == 2 {
+                            let raw2 = "(to_int(buffer_get(buf, base + " + off_bs + ")) + to_int(buffer_get(buf, base + " + int_to_string(bo_b + 1) + ")) * 256)"
+                            let get2 = if sg_b == 1 { "(bit_xor(" + raw2 + ", 32768) - 32768)" } else { raw2 }
+                            out = list_append(out, "export func " + low + "_get_" + f_id_b + "(buf: Buffer, base: Int) -> Int\n    return " + get2 + "\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id_b + "(buf: Buffer, base: Int, v: Int) -> Unit\n    buffer_set(buf, base + " + off_bs + ", to_byte(bit_and(v, 255)))\n    buffer_set(buf, base + " + int_to_string(bo_b + 1) + ", to_byte(bit_and(bit_shr(v, 8), 255)))\nend\n")
                         } else {
-                            let msk_s = int_to_string(pk_mask_for_width(fw_b))
-                            let sh_expr = if bit_b > 0 { "bit_and(bit_shr(load_int(buf, base + " + woff_s + "), " + int_to_string(bit_b) + "), " + msk_s + ")" } else { "bit_and(load_int(buf, base + " + woff_s + "), " + msk_s + ")" }
-                            let get_expr = if sg_b == 1 { "(bit_xor(" + sh_expr + ", " + int_to_string(pk_sign_bit_for_width(fw_b)) + ") - " + int_to_string(pk_sign_bit_for_width(fw_b)) + ")" } else { sh_expr }
-                            let ins_expr = if bit_b > 0 { "bit_shl(bit_and(v, " + msk_s + "), " + int_to_string(bit_b) + ")" } else { "bit_and(v, " + msk_s + ")" }
-                            let clr_expr = if bit_b > 0 { "bit_xor(-1, bit_shl(" + msk_s + ", " + int_to_string(bit_b) + "))" } else { "bit_xor(-1, " + msk_s + ")" }
-                            out = list_append(out, "export func " + low + "_get_" + f_id_b + "(buf: Buffer, base: Int) -> Int\n    return " + get_expr + "\nend\n")
-                            out = list_append(out, "export func " + low + "_set_" + f_id_b + "(buf: Buffer, base: Int, v: Int) -> Unit\n    store_int(buf, base + " + woff_s + ", bit_or(bit_and(load_int(buf, base + " + woff_s + "), " + clr_expr + "), " + ins_expr + "))\nend\n")
+                            let raw1 = "to_int(buffer_get(buf, base + " + off_bs + "))"
+                            let get1 = if sg_b == 1 { "(bit_xor(" + raw1 + ", 128) - 128)" } else { raw1 }
+                            out = list_append(out, "export func " + low + "_get_" + f_id_b + "(buf: Buffer, base: Int) -> Int\n    return " + get1 + "\nend\n")
+                            out = list_append(out, "export func " + low + "_set_" + f_id_b + "(buf: Buffer, base: Int, v: Int) -> Unit\n    buffer_set(buf, base + " + off_bs + ", to_byte(bit_and(v, 255)))\nend\n")
                         }
                         kb = kb + 1
                     }

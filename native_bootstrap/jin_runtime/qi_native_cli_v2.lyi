@@ -1756,6 +1756,10 @@ func compile_buf_to_lybc(qic_prog: Buffer, src_buf: Buffer, src_len: Int, out_le
     while i < bin_len do
         var hi: Int = hex_nib(to_int(buffer_get(rbuf, 3 + i * 2)))
         var lo: Int = hex_nib(to_int(buffer_get(rbuf, 4 + i * 2)))
+        if hi < 0 or lo < 0 then
+            store_int(out_len_box, 0, -4)
+            return buffer_new(1)
+        end
         buffer_set(bin_buf, i, to_byte(hi * 16 + lo))
         i = i + 1
     end
@@ -2999,6 +3003,15 @@ func cmd_test_dir(target: Bytes, no_cache: Bool, no_qlib: Bool) -> Int
         var fmeta_os: Int = persist_buf_os(fmeta, fmeta_sz_b)
         var wctx_sz: Int = n_workers * 64 + 64
         var wctx_os: Int = fm.os_alloc_pages(wctx_sz)
+        if blob_os == 0 or fmeta_os == 0 or wctx_os == 0 or (buffer_len(qic) != 16 and qic_os == 0) then
+            if qic_os != 0 then var _fqo: Int = fm.os_free_pages(qic_os, load_int(qic_sz_b, 0)) end
+            if blob_os != 0 then var _fbo: Int = fm.os_free_pages(blob_os, load_int(blob_sz_b, 0)) end
+            if cpfx_os != 0 then var _fco: Int = fm.os_free_pages(cpfx_os, load_int(cpfx_sz_b, 0)) end
+            if fmeta_os != 0 then var _fmo: Int = fm.os_free_pages(fmeta_os, load_int(fmeta_sz_b, 0)) end
+            if wctx_os != 0 then var _fwo: Int = fm.os_free_pages(wctx_os, wctx_sz) end
+            err_ln("ERR: out of memory allocating parallel test worker pool")
+            return 2
+        end
         var wctx_tmp: Buffer = buffer_new(64)
         var th_handles: Buffer = buffer_new(n_workers * 8)
         var wi: Int = 0
@@ -3770,6 +3783,60 @@ func hz5_translate_err_zh(err_json: Bytes, typo: Bytes) -> Bytes
     return "编译检查未通过"
 end
 
+func json_esc_str(s: Bytes) -> Bytes
+    var n: Int = byte_count(s)
+    var b: Buffer = buffer_new(n * 6 + 8)
+    var p: Int = 0
+    var i: Int = 0
+    while i < n do
+        var c: Int = to_int(byte_at(s, i))
+        if c == 34 then
+            buffer_set(b, p, to_byte(92))
+            buffer_set(b, p + 1, to_byte(34))
+            p = p + 2
+        else
+            if c == 92 then
+                buffer_set(b, p, to_byte(92))
+                buffer_set(b, p + 1, to_byte(92))
+                p = p + 2
+            else
+                if c == 10 then
+                    buffer_set(b, p, to_byte(92))
+                    buffer_set(b, p + 1, to_byte(110))
+                    p = p + 2
+                else
+                    if c == 13 then
+                        buffer_set(b, p, to_byte(92))
+                        buffer_set(b, p + 1, to_byte(114))
+                        p = p + 2
+                    else
+                        if c == 9 then
+                            buffer_set(b, p, to_byte(92))
+                            buffer_set(b, p + 1, to_byte(116))
+                            p = p + 2
+                        else
+                            if c >= 32 then
+                                buffer_set(b, p, to_byte(c))
+                                p = p + 1
+                            else
+                                buffer_set(b, p, to_byte(92))
+                                buffer_set(b, p + 1, to_byte(117))
+                                buffer_set(b, p + 2, to_byte(48))
+                                buffer_set(b, p + 3, to_byte(48))
+                                buffer_set(b, p + 4, hex_char(bit_and(bit_shr(c, 4), 15)))
+                                buffer_set(b, p + 5, hex_char(bit_and(c, 15)))
+                                p = p + 6
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        i = i + 1
+    end
+    return buffer_bytes(b, 0, p)
+end
+
 func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes, out_human_zh_box: Buffer) -> Bytes
     var typo: Bytes = hz5_extract_unknown_ident(err_json)
     var msg_zh: Bytes = hz5_translate_err_zh(err_json, typo)
@@ -3815,9 +3882,9 @@ func hz5_augment_check_error(src_buf: Buffer, src_len: Int, err_json: Bytes, out
         if margin_ok then
             mflag = "true"
         end
-        var e1: Bytes = concat3(",\"message_zh\":\"", msg_zh, concat3("\",\"hanzi5_suggestion\":\"", best_cand, "\""))
-        var e2: Bytes = concat3(",\"hanzi5_distance\":", int_bytes(best_dist), concat3(",\"hanzi5_reason\":\"", r_en, "\""))
-        var e3: Bytes = concat3(",\"hanzi5_reason_zh\":\"", r_zh, concat3("\",\"hanzi5_auto_fixable\":", mflag, "}"))
+        var e1: Bytes = concat3(",\"message_zh\":\"", json_esc_str(msg_zh), concat3("\",\"hanzi5_suggestion\":\"", json_esc_str(best_cand), "\""))
+        var e2: Bytes = concat3(",\"hanzi5_distance\":", int_bytes(best_dist), concat3(",\"hanzi5_reason\":\"", json_esc_str(r_en), "\""))
+        var e3: Bytes = concat3(",\"hanzi5_reason_zh\":\"", json_esc_str(r_zh), concat3("\",\"hanzi5_auto_fixable\":", mflag, "}"))
         return concat3(pfx, e1, concat2(e2, e3))
     end
     return err_json
@@ -4197,6 +4264,10 @@ func daemon_compile_qic_hot(qic_prog: Buffer, src_buf: Buffer, src_len: Int, out
     while i < bin_len do
         var hi: Int = hex_nib(to_int(buffer_get(rbuf, 3 + i * 2)))
         var lo: Int = hex_nib(to_int(buffer_get(rbuf, 4 + i * 2)))
+        if hi < 0 or lo < 0 then
+            store_int(out_len_box, 0, -4)
+            return -4
+        end
         buffer_set(out_bin, i, to_byte(hi * 16 + lo))
         i = i + 1
     end
@@ -5065,10 +5136,54 @@ func cmd_plan(text: Bytes, policy_opt: Bytes, out_qpln: Bytes) -> Int
     end
     var rollback_id: Int = monotonic_ns()
     var seed32: Buffer = buffer_new(32)
-    var si: Int = 0
-    while si < 32 do
-        buffer_set(seed32, si, to_byte((si * 53 + 11) % 256))
-        si = si + 1
+    var rng_ok: Bool = false
+    if host_target() == 1 then
+        var bc: Int = c_open("bcrypt.dll")
+        if bc != 0 then
+            var fn_bg: Int = c_symbol(bc, "BCryptGenRandom")
+            if fn_bg != 0 then
+                var bga: Buffer = buffer_new(32)
+                store_int(bga, 0, 0)
+                store_int(bga, 8, c_buffer_address(seed32))
+                store_int(bga, 16, 32)
+                store_int(bga, 24, 2)
+                rng_ok = c_call(fn_bg, "qqqqq", bga) == 0
+            end
+            c_close(bc)
+        end
+        if not rng_ok then
+            var adv: Int = c_open("advapi32.dll")
+            if adv != 0 then
+                var fn_rtl: Int = c_symbol(adv, "SystemFunction036")
+                if fn_rtl != 0 then
+                    var rta: Buffer = buffer_new(16)
+                    store_int(rta, 0, c_buffer_address(seed32))
+                    store_int(rta, 8, 32)
+                    rng_ok = c_call(fn_rtl, "qqq", rta) != 0
+                end
+                c_close(adv)
+            end
+        end
+    else
+        var lc_p: Int = c_open("libc.so.6")
+        if lc_p == 0 then
+            lc_p = c_open("libc.so")
+        end
+        if lc_p != 0 then
+            var fn_gr: Int = c_symbol(lc_p, "getrandom")
+            if fn_gr != 0 then
+                var gra: Buffer = buffer_new(24)
+                store_int(gra, 0, c_buffer_address(seed32))
+                store_int(gra, 8, 32)
+                store_int(gra, 16, 0)
+                rng_ok = c_call(fn_gr, "qqqq", gra) == 32
+            end
+            c_close(lc_p)
+        end
+    end
+    if not rng_ok then
+        err_ln("ERR: OS CSPRNG unavailable for plan signing")
+        return 2
     end
     var pkt: Buffer = buffer_new(512)
     var pub32: Buffer = buffer_new(32)
@@ -5905,17 +6020,26 @@ func jqcr1_compile_one_into(qic_prog: Buffer, path: Bytes, rec_idx: Int, mod_id:
                 lybc_len = blen_h
                 var bin_h: Buffer = buffer_new(blen_h + 8)
                 var hi: Int = 0
+                var hex_ok_h: Bool = true
                 while hi < blen_h do
                     var n1: Int = hex_nib(to_int(buffer_get(hbuf, 3 + hi * 2)))
                     var n2: Int = hex_nib(to_int(buffer_get(hbuf, 4 + hi * 2)))
+                    if n1 < 0 or n2 < 0 then
+                        hex_ok_h = false
+                        break
+                    end
                     buffer_set(bin_h, hi, to_byte(n1 * 16 + n2))
                     hi = hi + 1
                 end
+                if not hex_ok_h then
+                    syn_ok = 0
+                else
                 var lp2: Buffer = rt.lybc_load_bytes(bin_h, blen_h)
                 if rt.lybc_ok(lp2) then
                     ver_ok = 1
                 end
                 rt.buf_free(lp2)
+                end
             else
                 if hlen > 0 then
                     dcode = jqcr1_extract_qi_code(hbuf, hlen)
@@ -6394,7 +6518,7 @@ func cmd_export_jqcr1(ac: Int) -> Int
         var ver_n: Int = jqcr1_get_u32_le(vb, 8)
         var rsz_n: Int = jqcr1_get_u32_le(vb, 12)
         var rcnt_n: Int = load_int(vb, 16)
-        if (ver_n != 1 and ver_n != 2) or rsz_n != 64 or rcnt_n < 0 or 64 + rcnt_n * 64 != vlen then
+        if (ver_n != 1 and ver_n != 2) or rsz_n != 64 or rcnt_n < 0 or ((vlen - 64) % 64) != 0 or rcnt_n != (vlen - 64) / 64 then
             err_ln("ERR: jqf1 header/length mismatch")
             return 1
         end

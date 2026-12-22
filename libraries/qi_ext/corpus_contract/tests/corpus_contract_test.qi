@@ -24,6 +24,8 @@
     断言(r_fb6.split_action == 0 && r_fb6.flags_enforce == 0)
     令 r_fb15 = cc.replay_corpus_contract(2, 1, 9000, 32768, 500)
     断言(r_fb15.split_action == 0 && r_fb15.flags_enforce == 0)
+    令 r_fb16 = cc.replay_corpus_contract(2, 1, 9000, 65536, 500)
+    断言(r_fb16.split_action == 0 && r_fb16.flags_enforce == 0)
     令 r_hneg = cc.replay_corpus_contract(2, 1, 9000, 0, -5)
     断言(r_hneg.split_action == 0 && r_hneg.flags_enforce == 0)
 

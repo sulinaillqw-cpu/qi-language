@@ -9,7 +9,9 @@ fun auto_ac_needle_str(st: Comp, idx: Int) -> String {
     if idx >= st.tok_cnt { return "" }
     if st.toks[idx].k == 3 { return st.toks[idx].s }
     if st.toks[idx].k == 1 {
-        let ci = find_const(st, st.toks[idx].s)
+        let nm = st.toks[idx].s
+        if find_local(st, nm) >= 0 || find_param(st, nm) >= 0 { return "" }
+        let ci = find_const(st, nm)
         if ci >= 0 && st.ext.const_types[ci] == 1 {
             return st.ext.const_strs[ci]
         }
@@ -21,7 +23,9 @@ fun auto_ac_is_needle(st: Comp, idx: Int) -> Bool {
     if idx >= st.tok_cnt { return false }
     if st.toks[idx].k == 3 { return true }
     if st.toks[idx].k == 1 {
-        let ci = find_const(st, st.toks[idx].s)
+        let nm = st.toks[idx].s
+        if find_local(st, nm) >= 0 || find_param(st, nm) >= 0 { return false }
+        let ci = find_const(st, nm)
         if ci >= 0 && st.ext.const_types[ci] == 1 {
             return true
         }
@@ -398,7 +402,7 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
     st = expect_k(st, 22, "{")
 
     let end_jumps = List<Int>()
-    let matched_variants = 0
+    let seen_variants = List<Int>()
     let has_wildcard = false
     let all_term = 1
     let res_ty = -1
@@ -530,6 +534,8 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
             }
             // Check for `|` or-pattern on unit variants!
             if pcnt_v == 0 && peek_k(st) == 43 {
+                let or_vidxs = List<Int>()
+                or_vidxs = list_append(or_vidxs, vidx)
                 st = emit(st, 15, scrut_slot, 0, "")
                 st = emit(st, 55, eid, vidx, "")
                 while st.ok && peek_k(st) == 43 {
@@ -542,7 +548,13 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
                     let l_or_rhs = cur_local_pc(st)
                     let vidx2 = -1
                     if peek_k(st) == 1 && peek_k_at(st, 1) == 51 {
+                        let ename2 = st.toks[st.pos].s
+                        let found_e2 = find_struct(st, ename2)
+                        if found_e2 != eid && !is_prefix_dunder(st.st_names[eid], ename2) {
+                            return fail_comp(st, "match arm enum type mismatch in or-pattern")
+                        }
                         st = set_pos(st, st.pos + 2)
+                        if peek_k(st) != 1 { return fail_comp(st, "expected variant name in or-pattern") }
                         vidx2 = find_variant(st, eid, st.toks[st.pos].s)
                         st = set_pos(st, st.pos + 1)
                     } else if peek_k(st) == 1 {
@@ -550,22 +562,42 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
                         st = set_pos(st, st.pos + 1)
                     }
                     if vidx2 < 0 { return fail_comp(st, "unknown variant in or-pattern") }
+                    or_vidxs = list_append(or_vidxs, vidx2)
                     st = emit(st, 15, scrut_slot, 0, "")
                     st = emit(st, 55, eid, vidx2, "")
                     let l_or_end = cur_local_pc(st)
                     st = patch_jump(st, j_or_rhs, l_or_rhs)
                     st = patch_jump(st, j_or_end, l_or_end)
-                    matched_variants = matched_variants + 1
                 }
-                matched_variants = matched_variants + 1
+                if peek_k(st) != 7 {
+                    let oi = 0
+                    while oi < list_length(or_vidxs) {
+                        let ov = or_vidxs[oi]
+                        let found_ov = false
+                        let si_ov = 0
+                        while si_ov < list_length(seen_variants) {
+                            if seen_variants[si_ov] == ov { found_ov = true; break }
+                            si_ov = si_ov + 1
+                        }
+                        if !found_ov { seen_variants = list_append(seen_variants, ov) }
+                        oi = oi + 1
+                    }
+                }
                 j_next = list_length(st.ins)
                 st = emit(st, 16, 0, 0, "")
             } else {
                 let has_guard_ahead = peek_k(st) == 7
-                let is_last_exhaustive = !has_guard_ahead && (matched_variants + 1 == total_variants)
+                let already_seen = false
+                let si_v = 0
+                while si_v < list_length(seen_variants) {
+                    if seen_variants[si_v] == vidx { already_seen = true; break }
+                    si_v = si_v + 1
+                }
+                let add_new = if !has_guard_ahead && !already_seen { 1 } else { 0 }
+                let is_last_exhaustive = !has_guard_ahead && !already_seen && (list_length(seen_variants) + add_new == total_variants)
                 if !has_guard_ahead {
                     is_enum_arm = true
-                    matched_variants = matched_variants + 1
+                    if !already_seen { seen_variants = list_append(seen_variants, vidx) }
                 }
                 if !is_last_exhaustive {
                     st = emit(st, 15, scrut_slot, 0, "")
@@ -699,7 +731,7 @@ fun compile_match_any(st_in: Comp, is_value: Bool) -> Comp {
         if res_ty < 0 { res_ty = 0 }
         return set_last_ty(st, res_ty)
     }
-    let exhaustive = has_wildcard || (is_enum && matched_variants >= total_variants)
+    let exhaustive = has_wildcard || (is_enum && list_length(seen_variants) >= total_variants)
     let final_term = if exhaustive && all_term == 1 { 1 } else { 0 }
     return set_last_ty(st, final_term)
 }

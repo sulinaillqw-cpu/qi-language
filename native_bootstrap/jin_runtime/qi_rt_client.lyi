@@ -1540,6 +1540,42 @@ func hdr_map_get(b: Buffer) -> Int
     return res
 end
 
+func hdr_map_del(data_addr: Int) -> Unit
+    var p: Int = ensure_rt_tbl()
+    if p == 0 or data_addr == 0 then
+        return
+    end
+    unsafe do
+        var t: Buffer = raw_buffer_view(p)
+        var i: Int = 0
+        while i < 4 do
+            if load_int(t, 448 + i * 16) == data_addr then
+                store_int(t, 448 + i * 16, 0)
+                store_int(t, 448 + i * 16 + 8, 0)
+            end
+            i = i + 1
+        end
+    end
+end
+
+func hdr_map_del_hdr(hdr_p: Int) -> Unit
+    var p: Int = ensure_rt_tbl()
+    if p == 0 or hdr_p == 0 then
+        return
+    end
+    unsafe do
+        var t: Buffer = raw_buffer_view(p)
+        var i: Int = 0
+        while i < 4 do
+            if load_int(t, 448 + i * 16 + 8) == hdr_p then
+                store_int(t, 448 + i * 16, 0)
+                store_int(t, 448 + i * 16 + 8, 0)
+            end
+            i = i + 1
+        end
+    end
+end
+
 export func hz5_load_file(path: Bytes) -> Buffer
     var fn_p: Int = rt_fn(304)
     var n: Int = byte_count(path)
@@ -1623,10 +1659,15 @@ export func hz53_close(db: Buffer) -> Unit
     if not hz53_valid(db) then
         return
     end
+    var hdr_p: Int = load_int(db, 8)
     var vp: Int = load_int(db, 24)
     var fsz: Int = load_int(db, 32)
     store_int(db, 0, 0)
+    store_int(db, 8, 0)
     store_int(db, 24, 0)
+    if hdr_p != 0 then
+        hdr_map_del_hdr(hdr_p)
+    end
     var fn_p: Int = rt_fn(320)
     if fn_p != 0 and vp != 0 and fsz > 0 then
         var args: Buffer = buffer_new(16)
@@ -1970,25 +2011,51 @@ export func hz5_security_normalize(hz: Buffer, src: Buffer, src_off: Int, src_le
         end
         var cp: Int = 0
         var step: Int = 1
-        if b0 >= 192 and b0 < 224 and i + 1 < src_len then
-            cp = bit_or(bit_shl(bit_and(b0, 31), 6), bit_and(to_int(buffer_get(src, src_off + i + 1)), 63))
+        if b0 >= 194 and b0 < 224 and i + 1 < src_len then
+            var b1: Int = to_int(buffer_get(src, src_off + i + 1))
+            if bit_and(b1, 192) != 128 then
+                i = i + 1
+                continue
+            end
+            cp = bit_or(bit_shl(bit_and(b0, 31), 6), bit_and(b1, 63))
             step = 2
         else
             if b0 >= 224 and b0 < 240 and i + 2 < src_len then
+                var b1e: Int = to_int(buffer_get(src, src_off + i + 1))
+                var b2e: Int = to_int(buffer_get(src, src_off + i + 2))
+                if bit_and(b1e, 192) != 128 or bit_and(b2e, 192) != 128 then
+                    i = i + 1
+                    continue
+                end
                 cp = bit_or(
                     bit_shl(bit_and(b0, 15), 12),
-                    bit_or(bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 1)), 63), 6), bit_and(to_int(buffer_get(src, src_off + i + 2)), 63))
+                    bit_or(bit_shl(bit_and(b1e, 63), 6), bit_and(b2e, 63))
                 )
+                if cp < 2048 or (cp >= 55296 and cp <= 57343) then
+                    i = i + 1
+                    continue
+                end
                 step = 3
             else
-                if b0 >= 240 and i + 3 < src_len then
+                if b0 >= 240 and b0 <= 244 and i + 3 < src_len then
+                    var b1f: Int = to_int(buffer_get(src, src_off + i + 1))
+                    var b2f: Int = to_int(buffer_get(src, src_off + i + 2))
+                    var b3f: Int = to_int(buffer_get(src, src_off + i + 3))
+                    if bit_and(b1f, 192) != 128 or bit_and(b2f, 192) != 128 or bit_and(b3f, 192) != 128 then
+                        i = i + 1
+                        continue
+                    end
                     cp = bit_or(
                         bit_shl(bit_and(b0, 7), 18),
                         bit_or(
-                            bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 1)), 63), 12),
-                            bit_or(bit_shl(bit_and(to_int(buffer_get(src, src_off + i + 2)), 63), 6), bit_and(to_int(buffer_get(src, src_off + i + 3)), 63))
+                            bit_shl(bit_and(b1f, 63), 12),
+                            bit_or(bit_shl(bit_and(b2f, 63), 6), bit_and(b3f, 63))
                         )
                     )
+                    if cp < 65536 or cp > 1114111 then
+                        i = i + 1
+                        continue
+                    end
                     step = 4
                 else
                     i = i + 1
@@ -2071,7 +2138,7 @@ export func hz5_parse_intent64(hz: Buffer, src: Buffer, src_off: Int, src_len: I
     if hp == 0 or fn_p == 0 then
         return -1
     end
-    var req: Buffer = buffer_new(56)
+    var req: Buffer = buffer_new(64)
     store_int(req, 0, hp)
     store_int(req, 8, 0)
     store_int(req, 16, c_buffer_address(src) + src_off)
@@ -2079,9 +2146,10 @@ export func hz5_parse_intent64(hz: Buffer, src: Buffer, src_off: Int, src_len: I
     store_int(req, 32, c_buffer_address(norm_buf))
     store_int(req, 40, norm_cap)
     store_int(req, 48, max_spans)
+    store_int(req, 56, c_buffer_address(spans_buf))
     var args: Buffer = buffer_new(32)
     store_int(args, 0, c_buffer_address(req))
-    store_int(args, 8, 56)
+    store_int(args, 8, 64)
     store_int(args, 16, c_buffer_address(out_frame64))
     store_int(args, 24, c_buffer_address(out_meta64))
     return c_call(fn_p, "qqqqq", args)
@@ -2094,7 +2162,7 @@ export func hz5_parse_intent64_schema(hz: Buffer, schema: Buffer, src: Buffer, s
     if hp == 0 or fn_p == 0 then
         return -1
     end
-    var req: Buffer = buffer_new(56)
+    var req: Buffer = buffer_new(64)
     store_int(req, 0, hp)
     store_int(req, 8, sp)
     store_int(req, 16, c_buffer_address(src) + src_off)
@@ -2102,9 +2170,10 @@ export func hz5_parse_intent64_schema(hz: Buffer, schema: Buffer, src: Buffer, s
     store_int(req, 32, c_buffer_address(norm_buf))
     store_int(req, 40, norm_cap)
     store_int(req, 48, max_spans)
+    store_int(req, 56, c_buffer_address(spans_buf))
     var args: Buffer = buffer_new(32)
     store_int(args, 0, c_buffer_address(req))
-    store_int(args, 8, 56)
+    store_int(args, 8, 64)
     store_int(args, 16, c_buffer_address(out_frame64))
     store_int(args, 24, c_buffer_address(out_meta64))
     return c_call(fn_p, "qqqqq", args)
@@ -2182,6 +2251,7 @@ end
 export func hz5_schema_free(s: Buffer) -> Unit
     var sp: Int = hdr_map_get(s)
     if sp != 0 then
+        hdr_map_del(c_buffer_address(s))
         raw_os_free(sp)
     end
 end

@@ -2323,6 +2323,9 @@ fun lex_entry(src: String) -> LexOut {
         } else { break }
     }
     if i < n && string_char_at(src,i) >= 128 {
+        if zh_at(src,i,"策略表") || zh_at(src,i,"异步") {
+            return lex_source(src)
+        }
         if zh_at(src,i,"枚举") || zh_at(src,i,"匹配") {
             let lk = i + 2
             let has_c_ln = false

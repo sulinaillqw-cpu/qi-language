@@ -184,6 +184,19 @@ pub fun main() {
     assert(t_unk.category == 99 && t_unk.fatal_close == 1 && t_unk.ui_code == 5099)
     assert(tm.tls13_error_name(-4) == "TLS13_ERR_CERT_CHAIN")
     assert(tm.tls13_error_name(-6) == "TLS13_ERR_HOSTNAME")
+    // P0 regressions: TLS13 -12..-17, auth Referer omission on H2 fallback, encoding=0, cookie SameSite/deser
+    assert(tm.map_tls13_error(tm.Tls13ErrorFrame32(jin_err_code: tm.TLS13_ERR_VERSION, reserved0: 0, reserved1: 0, reserved2: 0)).ui_code == 5012)
+    assert(tm.map_tls13_error(tm.Tls13ErrorFrame32(jin_err_code: tm.TLS13_ERR_BUF, reserved0: 0, reserved1: 0, reserved2: 0)).ui_code == 5017)
+    assert(tm.tls13_error_name(-16) == "TLS13_ERR_KEY_SHARE")
+    let n_auth_fb = hn.decide_http_negotiation(hn.HttpNegotiateFrame64(
+        alpn_offer_mask: 3, h2_fail_streak: 1, encoding_offer_mask: 0, http_status: 0,
+        host_class: hn.HOST_AUTH_ENDPOINT, has_referer: 1, attempt: 0, is_https: 1
+    ))
+    assert(n_auth_fb.send_referer == hn.REF_OMIT && n_auth_fb.selected_encoding == hn.ENC_IDENTITY && n_auth_fb.action_code == hn.NEG_FALLBACK_H1)
+    let bad_jar = cs.deserialize_persistent_jar("example.com\t/a;b\t2000\t1\t1\tsid\tx\nexample.com\t/\tbad\t1\t1\tsid\tx\n", 1000)
+    assert(list_length(bad_jar) == 0)
+    assert(cs.cookie_header_for_request_ctx(jar, "api.example.com", "/app/home", true, false, true, false, false, 1000) == "")
+    assert(cs.cookie_header_for_request_ctx(jar, "api.example.com", "/app/home", true, false, false, true, true, 1000) == "")
 
     println("NET_POLICY_V55_ALL_7_OK")
 }

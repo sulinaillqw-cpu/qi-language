@@ -1450,6 +1450,10 @@ unsafe func ensure_qic_aot_run_fn(sa: Int) -> Int
     if cached == 0 then
         var dh: Int = 0
         var path_len: Int = load_int(st,184)
+        var aot_name: Bytes = "qic_v2_aot.dll"
+        if host_target() != 1 then
+            aot_name = "qic_v2_aot.so"
+        end
         if path_len > 0 then
             var path: Bytes = read_bytes_from_raw(load_int(st,176),path_len)
             var i: Int = path_len
@@ -1457,12 +1461,14 @@ unsafe func ensure_qic_aot_run_fn(sa: Int) -> Int
                 i = i - 1
             end
             if i > 0 then
-                dh = c_open(concat2(slice(path,0,i),"qic_v2_aot.dll"))
+                dh = c_open(concat2(slice(path,0,i), aot_name))
+            else
+                dh = c_open(aot_name)
             end
         else
-            dh = c_open("native_bootstrap/out/qic_v2_aot.dll")
+            dh = c_open(concat2("native_bootstrap/out/", aot_name))
             if dh == 0 then
-                dh = c_open("qic_v2_aot.dll")
+                dh = c_open(aot_name)
             end
         end
         if dh != 0 then
@@ -1576,9 +1582,15 @@ export unsafe func qi_runtime_set_compiler_path(path_ptr: Int, path_len: Int) ->
     var _c1: Int = fm.os_copy_buf_to_raw(os_p, tmp, 0, path_len)
     var st: Buffer = raw_buffer_view(sa)
     state_lock(sa)
+    var old_path_p: Int = load_int(st, 176)
     store_int(st, 176, os_p)
     store_int(st, 184, path_len)
+    store_int(st, 152, 0)
+    store_int(st, 240, 0)
     state_unlock(sa)
+    if old_path_p != 0 then
+        var _fop: Int = fm.os_free_pages(old_path_p, 4096)
+    end
     return 0
 end
 
@@ -2287,6 +2299,9 @@ export unsafe func qi_runtime_invoke_view(
                 if rem8 != 0 then
                     fpos = fpos + (8 - rem8)
                 end
+                if fpos + 16 > ib then
+                    return 2
+                end
                 store_int(frame_in, fpos, read_u64_raw(views_ptr + v_pos * 16))
                 store_int(frame_in, fpos + 8, read_u64_raw(views_ptr + v_pos * 16 + 8))
                 fpos = fpos + 16
@@ -2316,7 +2331,7 @@ export unsafe func qi_runtime_invoke_view(
                         fpos = fpos + (pal - remp)
                     end
                 end
-                if pod_pos + psz > pod_in_len then
+                if pod_pos + psz > pod_in_len or fpos + psz > ib then
                     return 2
                 end
                 if psz > 0 then
@@ -3383,7 +3398,17 @@ export unsafe func qi_runtime_registry_invoke_bin(
         var _e4: Int = bw.encode_bin_error_response(1, "INVALID_HANDLE", "fn not found", eb, 0, 128, wb)
         return write_qibuf_buf(sret, eb, load_int(wb, 0))
     end
-    return exec_bin_on_prog(sret, sa, st, po, fn_id, req_ptr, req_len, max_instructions, timeout_ms, cancel_h)
+    var p_inst: Int = load_int(st, toff + 104)
+    var p_to: Int = load_int(st, toff + 112)
+    var eff_inst_b: Int = max_instructions
+    if p_inst > 0 and (eff_inst_b <= 0 or eff_inst_b > p_inst) then
+        eff_inst_b = p_inst
+    end
+    var eff_to_b: Int = timeout_ms
+    if p_to > 0 and (eff_to_b <= 0 or eff_to_b > p_to) then
+        eff_to_b = p_to
+    end
+    return exec_bin_on_prog(sret, sa, st, po, fn_id, req_ptr, req_len, eff_inst_b, eff_to_b, cancel_h)
 end
 
 export unsafe func qi_runtime_registry_free(reg_h: Int) -> Int
@@ -3591,7 +3616,8 @@ export unsafe func qi_runtime_transcript_flush_json(sret: Int, th: Int, out_path
     end
     var tb: Buffer = raw_buffer_view(load_int(st, to + 24))
     var cnt: Int = load_int(tb, 0)
-    var jbuf: Buffer = buffer_new(524288)
+    var jcap: Int = 524288
+    var jbuf: Buffer = buffer_new(jcap)
     var jp: Int = 0
     jp = buf_append_bytes(jbuf, jp, "{\"format\":\"qi-transcript\",\"version\":1,\"count\":")
     jp = buf_append_bytes(jbuf, jp, int_bytes(cnt))
@@ -3600,17 +3626,65 @@ export unsafe func qi_runtime_transcript_flush_json(sret: Int, th: Int, out_path
     var idx: Int = 0
     while idx < cnt do
         if idx > 0 then
+            if jp + 1 >= jcap then
+                state_unlock(sa)
+                return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"transcript json buffer overflow\"}")
+            end
             jp = buf_append_bytes(jbuf, jp, ",")
         end
         var kl: Int = load_int(tb, rp + 0)
         var sc: Int = load_int(tb, rp + 8)
         var ol: Int = load_int(tb, rp + 16)
+        if kl < 0 or ol < 0 or rp + 88 + kl + ol > buffer_len(tb) then
+            state_unlock(sa)
+            return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"corrupt transcript entry\"}")
+        end
         var in_hx: Bytes = hex_enc_buf(tb, rp + 24, 32)
         var out_hx: Bytes = hex_enc_buf(tb, rp + 56, 32)
         var kn: Bytes = buffer_bytes(tb, rp + 88, kl)
         var ob_hx: Bytes = hex_enc_buf(tb, rp + 88 + kl, ol)
+        # Upper-bound check before appending (6x kl worst-case JSON escape + 2*ol hex + metadata)
+        if jp + 320 + kl * 6 + byte_count(ob_hx) > jcap then
+            state_unlock(sa)
+            return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"transcript json buffer overflow\"}")
+        end
         jp = buf_append_bytes(jbuf, jp, "{\"kernel\":\"")
-        jp = buf_append_bytes(jbuf, jp, kn)
+        var ki: Int = 0
+        while ki < kl do
+            var kc: Int = to_int(byte_at(kn, ki))
+            if kc == 34 then
+                jp = buf_append_bytes(jbuf, jp, "\\\"")
+            else
+                if kc == 92 then
+                    jp = buf_append_bytes(jbuf, jp, "\\\\")
+                else
+                    if kc == 10 then
+                        jp = buf_append_bytes(jbuf, jp, "\\n")
+                    else
+                        if kc == 13 then
+                            jp = buf_append_bytes(jbuf, jp, "\\r")
+                        else
+                            if kc == 9 then
+                                jp = buf_append_bytes(jbuf, jp, "\\t")
+                            else
+                                if kc >= 32 then
+                                    buffer_set(jbuf, jp, to_byte(kc))
+                                    jp = jp + 1
+                                else
+                                    jp = buf_append_bytes(jbuf, jp, "\\u00")
+                                    var nh1: Int = bit_and(bit_shr(kc, 4), 15)
+                                    var nh2: Int = bit_and(kc, 15)
+                                    if nh1 < 10 then buffer_set(jbuf, jp, to_byte(48 + nh1)) else buffer_set(jbuf, jp, to_byte(87 + nh1)) end
+                                    if nh2 < 10 then buffer_set(jbuf, jp + 1, to_byte(48 + nh2)) else buffer_set(jbuf, jp + 1, to_byte(87 + nh2)) end
+                                    jp = jp + 2
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            ki = ki + 1
+        end
         jp = buf_append_bytes(jbuf, jp, "\",\"status\":")
         jp = buf_append_bytes(jbuf, jp, int_bytes(sc))
         jp = buf_append_bytes(jbuf, jp, ",\"input_sha256\":\"")
@@ -3622,6 +3696,10 @@ export unsafe func qi_runtime_transcript_flush_json(sret: Int, th: Int, out_path
         jp = buf_append_bytes(jbuf, jp, "\"}")
         rp = rp + 88 + kl + ol
         idx = idx + 1
+    end
+    if jp + 2 > jcap then
+        state_unlock(sa)
+        return write_qibuf_bytes(sret, "{\"ok\":false,\"error\":\"transcript json buffer overflow\"}")
     end
     jp = buf_append_bytes(jbuf, jp, "]}")
     state_unlock(sa)
@@ -6211,7 +6289,7 @@ export unsafe func qi_runtime_rt_hz5_encode_soa_raw(req_ptr: Int, req_len: Int) 
     end
     var src: Buffer = buffer_new(n_chars * 3 + 16)
     if n_chars > 0 then
-        copy_raw_to_buf_fast(st, src, utf8_ptr, n_chars * 3 + 16)
+        copy_raw_to_buf_fast(st, src, utf8_ptr, n_chars * 3)
     end
     var c_id: Buffer = buffer_new(n_chars * 2 + 16)
     var c_py: Buffer = buffer_new(n_chars * 2 + 16)
@@ -6377,7 +6455,7 @@ export unsafe func qi_runtime_rt_hz5_tokenize_disambig_raw(req_ptr: Int, req_len
     return n_sp
 end
 
-# Descriptor (56B): [0] hdr_p, [8] sch_p (0=default), [16] in_ptr, [24] in_len, [32] nbuf_ptr, [40] nbuf_cap, [48] max_spans
+# Descriptor (56B or 64B): [0] hdr_p, [8] sch_p (0=default), [16] in_ptr, [24] in_len, [32] nbuf_ptr, [40] nbuf_cap, [48] max_spans, [56] spans_ptr (optional if req_len >= 64)
 export unsafe func qi_runtime_rt_hz5_parse_intent64_raw(req_ptr: Int, req_len: Int, out_frame64_ptr: Int, out_meta64_ptr: Int) -> Int
     if req_ptr == 0 or req_len < 56 or out_frame64_ptr == 0 or out_meta64_ptr == 0 then
         return -1
@@ -6387,8 +6465,13 @@ export unsafe func qi_runtime_rt_hz5_parse_intent64_raw(req_ptr: Int, req_len: I
         return -1
     end
     var st: Buffer = raw_buffer_view(sa)
-    var req: Buffer = buffer_new(56)
-    copy_raw_to_buf_fast(st, req, req_ptr, 56)
+    var req: Buffer = buffer_new(64)
+    if req_len >= 64 then
+        copy_raw_to_buf_fast(st, req, req_ptr, 64)
+    else
+        copy_raw_to_buf_fast(st, req, req_ptr, 56)
+        store_int(req, 56, 0)
+    end
     var hdr_p: Int = load_int(req, 0)
     var sch_p: Int = load_int(req, 8)
     var in_ptr: Int = load_int(req, 16)
@@ -6396,6 +6479,7 @@ export unsafe func qi_runtime_rt_hz5_parse_intent64_raw(req_ptr: Int, req_len: I
     var nbuf_ptr: Int = load_int(req, 32)
     var nbuf_cap: Int = load_int(req, 40)
     var max_spans: Int = load_int(req, 48)
+    var spans_ptr: Int = load_int(req, 56)
     if hdr_p == 0 or in_len < 0 or in_len > 16777216 or nbuf_cap <= 0 or nbuf_cap > 16777216 or max_spans <= 0 or max_spans > 4096 then
         return -1
     end
@@ -6422,6 +6506,13 @@ export unsafe func qi_runtime_rt_hz5_parse_intent64_raw(req_ptr: Int, req_len: I
     end
     if nbuf_ptr != 0 and nlen > 0 then
         copy_buf_to_raw_fast(st, nbuf_ptr, nbuf, nlen)
+    end
+    if spans_ptr != 0 and rc > 0 then
+        var n_sp_cp: Int = rc
+        if n_sp_cp > max_spans then
+            n_sp_cp = max_spans
+        end
+        copy_buf_to_raw_fast(st, spans_ptr, spans, n_sp_cp * 48)
     end
     copy_buf_to_raw_fast(st, out_frame64_ptr, frame, 64)
     copy_buf_to_raw_fast(st, out_meta64_ptr, meta, 64)

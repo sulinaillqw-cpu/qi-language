@@ -3508,7 +3508,7 @@ export func aot_link_and_merge(prog: Buffer, vm: Buffer, vb: Buffer, raw_sid: In
                             end
                             if (not matched_imp) and al_cnt > 0 then
                                 var aidx: Int = lm_sid_arr_index(vm, prog, vb, al_names, al_cnt, ts_id)
-                                if aidx >= 0 then
+                                if aidx >= 0 and (sh_cnt == 0 or lm_sid_arr_index(vm, prog, vb, shadows, sh_cnt, ts_id) < 0) then
                                     var qa_s: Int = aot_str_concat_fast(vm, prog, vb, load_int(al_pfxs, aidx * 8), load_int(vm, h2_n + 24))
                                     if lx_push_tok(vm, merged, 1, qa_s, 0, tln) != 0 then
                                         return -1
@@ -3533,12 +3533,19 @@ export func aot_link_and_merge(prog: Buffer, vm: Buffer, vb: Buffer, raw_sid: In
                             continue
                         end
                     end
-                    if has_pfx then
+                    if has_pfx or al_cnt > 0 then
                         var is_label: Bool = (next_k == 27 and prev_k != 16)
                         var is_impl_meth: Bool = (prev_k == 4 and bdepth > 0)
-                        var in_decl: Bool = lm_decl_has(vm, prog, vb, decl_head, decl_next, decl_items, ts_id)
+                        var in_decl: Bool = false
+                        if has_pfx then
+                            in_decl = lm_decl_has(vm, prog, vb, decl_head, decl_next, decl_items, ts_id)
+                        end
+                        var in_alias: Bool = false
+                        if al_cnt > 0 then
+                            in_alias = (lm_sid_arr_index(vm, prog, vb, al_names, al_cnt, ts_id) >= 0)
+                        end
                         if is_label and (prev_k == 20 or prev_k == 26) and bdepth == 0 then
-                            if in_decl and lm_sid_arr_index(vm, prog, vb, shadows, sh_cnt, ts_id) < 0 then
+                            if (in_decl or in_alias) and lm_sid_arr_index(vm, prog, vb, shadows, sh_cnt, ts_id) < 0 then
                                 if sh_cnt < 256 then
                                     store_int(shadows, sh_cnt * 8, ts_id)
                                     sh_cnt = sh_cnt + 1
@@ -3546,7 +3553,7 @@ export func aot_link_and_merge(prog: Buffer, vm: Buffer, vb: Buffer, raw_sid: In
                             end
                         else
                             if (prev_k == 6 or prev_k == 63) and bdepth > 0 then
-                                if in_decl and lm_sid_arr_index(vm, prog, vb, shadows, sh_cnt, ts_id) < 0 then
+                                if (in_decl or in_alias) and lm_sid_arr_index(vm, prog, vb, shadows, sh_cnt, ts_id) < 0 then
                                     if sh_cnt < 256 then
                                         store_int(shadows, sh_cnt * 8, ts_id)
                                         sh_cnt = sh_cnt + 1
@@ -3554,7 +3561,7 @@ export func aot_link_and_merge(prog: Buffer, vm: Buffer, vb: Buffer, raw_sid: In
                                 end
                             end
                         end
-                        if in_decl and prev_k != 28 and prev_k != 51 and prev_k != 6 and (not is_label) and (not is_impl_meth) then
+                        if has_pfx and in_decl and prev_k != 28 and prev_k != 51 and prev_k != 6 and (not is_label) and (not is_impl_meth) then
                             var is_sh: Bool = (sh_cnt > 0 and lm_sid_arr_index(vm, prog, vb, shadows, sh_cnt, ts_id) >= 0 and next_k != 20 and next_k != 33 and next_k != 51)
                             if not is_sh then
                                 var q2_s: Int = aot_str_concat_fast(vm, prog, vb, pfx_sid_c, ts_id)

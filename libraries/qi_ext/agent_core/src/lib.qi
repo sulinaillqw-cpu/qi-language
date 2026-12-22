@@ -219,6 +219,11 @@ fun canonical_path_key(p: String) -> String {
         }
         i = i + 1
     }
+    let olen = string_length(out)
+    while olen > 1 && string_char_at(out, olen - 1) == 47 {
+        out = string_slice_chars(out, 0, olen - 1)
+        olen = olen - 1
+    }
     return out
 }
 

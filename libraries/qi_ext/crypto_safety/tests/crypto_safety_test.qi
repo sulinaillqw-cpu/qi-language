@@ -44,6 +44,15 @@ fun main() {
     let r_ok = dlp.scan_and_redact("hello clean message")
     assert(r_ok.decision.category == 0 && r_ok.decision.risk_level == 0 && r_ok.decision.allow == 1)
 
+    // P0 regressions: "sk-" word boundary, multi-PEM redaction, trailing sentence period
+    let r_risk = dlp.scan_and_redact("risk-management-system")
+    assert(r_risk.decision.category == 0 && r_risk.decision.allow == 1)
+    let r_2pem = dlp.scan_and_redact("-----BEGIN RSA PRIVATE KEY-----A-----END RSA PRIVATE KEY----- mid -----BEGIN EC PRIVATE KEY-----SECRETKEY2-----END EC PRIVATE KEY-----")
+    assert(!string_contains(r_2pem.redacted, "SECRETKEY2"))
+    assert(dlp.scan_and_redact("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456.").decision.category == 6)
+    assert(dlp.scan_and_redact("mail alice@example.com.").decision.category == 4)
+    assert(dlp.scan_and_redact("ip 192.168.1.10.").decision.category == 8)
+
     // 2. Crypto compliance audit (all 9 rules + compliant)
     assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 3, cipher_mode: 3, nonce_is_static: 0, key_bits: 256, jwt_alg_code: 2, has_hardcoded_privkey: 0, const_time_compare: 1, requires_sig_verify: 1)).allow == 1)
     assert(ca.audit_crypto_compliance(ca.CryptoAuditFrame64(hash_alg: 3, cipher_mode: 3, nonce_is_static: 0, key_bits: 256, jwt_alg_code: 2, has_hardcoded_privkey: 1, const_time_compare: 1, requires_sig_verify: 1)).rule_code == 101)

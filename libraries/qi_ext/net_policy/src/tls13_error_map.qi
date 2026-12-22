@@ -15,6 +15,12 @@ module qi_ext.net_policy.tls13_error_map
 //   -9 = TLS13_ERR_CERT_VERIFY_BAD_SIG
 //  -10 = TLS13_ERR_RECORD_FMT
 //  -11 = TLS13_ERR_FINISHED
+//  -12 = TLS13_ERR_VERSION
+//  -13 = TLS13_ERR_SUITE
+//  -14 = TLS13_ERR_ALERT
+//  -15 = TLS13_ERR_HRR
+//  -16 = TLS13_ERR_KEY_SHARE
+//  -17 = TLS13_ERR_BUF
 // Extended transport/HTTP negotiation codes (fail-closed, zero silent swallow!):
 // -100 = NET_ERR_TIMEOUT                (retryable=1)
 // -101 = NET_ERR_UNSUPPORTED_ENCODING   (fatal=1)
@@ -33,6 +39,12 @@ pub const TLS13_ERR_CERT_VERIFY_ALG: Int = -8
 pub const TLS13_ERR_CERT_VERIFY_BAD_SIG: Int = -9
 pub const TLS13_ERR_RECORD_FMT: Int = -10
 pub const TLS13_ERR_FINISHED: Int = -11
+pub const TLS13_ERR_VERSION: Int = -12
+pub const TLS13_ERR_SUITE: Int = -13
+pub const TLS13_ERR_ALERT: Int = -14
+pub const TLS13_ERR_HRR: Int = -15
+pub const TLS13_ERR_KEY_SHARE: Int = -16
+pub const TLS13_ERR_BUF: Int = -17
 pub const NET_ERR_TIMEOUT: Int = -100
 pub const NET_ERR_UNSUPPORTED_ENCODING: Int = -101
 
@@ -65,6 +77,12 @@ pub policy table map_tls13_error(f: Tls13ErrorFrame32) -> Tls13ErrorDecision32 {
     when f.jin_err_code == -9 => Tls13ErrorDecision32(category: 36, retryable: 0, fatal_close: 1, ui_code: 5009)
     when f.jin_err_code == -10 => Tls13ErrorDecision32(category: 40, retryable: 0, fatal_close: 1, ui_code: 5010)
     when f.jin_err_code == -11 => Tls13ErrorDecision32(category: 41, retryable: 0, fatal_close: 1, ui_code: 5011)
+    when f.jin_err_code == -12 => Tls13ErrorDecision32(category: 42, retryable: 0, fatal_close: 1, ui_code: 5012)
+    when f.jin_err_code == -13 => Tls13ErrorDecision32(category: 43, retryable: 0, fatal_close: 1, ui_code: 5013)
+    when f.jin_err_code == -14 => Tls13ErrorDecision32(category: 44, retryable: 0, fatal_close: 1, ui_code: 5014)
+    when f.jin_err_code == -15 => Tls13ErrorDecision32(category: 45, retryable: 0, fatal_close: 1, ui_code: 5015)
+    when f.jin_err_code == -16 => Tls13ErrorDecision32(category: 46, retryable: 0, fatal_close: 1, ui_code: 5016)
+    when f.jin_err_code == -17 => Tls13ErrorDecision32(category: 47, retryable: 0, fatal_close: 1, ui_code: 5017)
     when f.jin_err_code == -100 => Tls13ErrorDecision32(category: 50, retryable: 1, fatal_close: 0, ui_code: 5050)
     when f.jin_err_code == -101 => Tls13ErrorDecision32(category: 51, retryable: 0, fatal_close: 1, ui_code: 5051)
     default => Tls13ErrorDecision32(category: 99, retryable: 0, fatal_close: 1, ui_code: 5099)
@@ -83,6 +101,12 @@ pub fun tls13_error_name(code: Int) -> String {
     if code == -9 { return "TLS13_ERR_CERT_VERIFY_BAD_SIG" }
     if code == -10 { return "TLS13_ERR_RECORD_FMT" }
     if code == -11 { return "TLS13_ERR_FINISHED" }
+    if code == -12 { return "TLS13_ERR_VERSION" }
+    if code == -13 { return "TLS13_ERR_SUITE" }
+    if code == -14 { return "TLS13_ERR_ALERT" }
+    if code == -15 { return "TLS13_ERR_HRR" }
+    if code == -16 { return "TLS13_ERR_KEY_SHARE" }
+    if code == -17 { return "TLS13_ERR_BUF" }
     if code == -100 { return "NET_ERR_TIMEOUT" }
     if code == -101 { return "NET_ERR_UNSUPPORTED_ENCODING" }
     return "NET_ERR_UNKNOWN"

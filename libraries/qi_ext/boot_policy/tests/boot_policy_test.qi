@@ -74,5 +74,22 @@ pub fun main() {
     assert(bp.boot_policy_cap_mask_name(bp.CAP_AI_BRIDGE) == "ai_bridge")
     assert(bp.replay_boot_code(1, 0, 0, 1, 27, 31, 8192, 0) == 11278509)
 
+    // 11. P0 regressions: sig_verified=2/-1 fail-closed, recovery rollback/cap check, no GPU-fault cap escalation
+    let d11 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 2, key_revoked: 0, version_rollback: 0, requested_mode: bp.OS_DESKTOP,
+        req_cap_mask: 8, allowed_cap_mask: 31, memory_mb: 8192, hw_fault_flags: 0
+    ))
+    assert(d11.action == bp.BOOT_DENY && d11.reason_code == 8501)
+    let d12 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 0, version_rollback: 1, requested_mode: bp.OS_RECOVERY,
+        req_cap_mask: 0, allowed_cap_mask: 31, memory_mb: 2048, hw_fault_flags: 0
+    ))
+    assert(d12.action == bp.BOOT_DENY && d12.reason_code == 8503)
+    let d13 = bp.decide_boot_policy(bp.BootPolicyFrame64(
+        sig_verified: 1, key_revoked: 0, version_rollback: 0, requested_mode: bp.OS_DESKTOP,
+        req_cap_mask: 0, allowed_cap_mask: 0, memory_mb: 8192, hw_fault_flags: bp.HW_FAULT_GPU
+    ))
+    assert(d13.action == bp.BOOT_SAFE_MODE && d13.granted_cap_mask == 0 && d13.reason_code == 8505)
+
     println("BOOT_POLICY_V55_ALL_OK")
 }

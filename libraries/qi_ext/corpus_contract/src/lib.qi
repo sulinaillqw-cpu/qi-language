@@ -193,9 +193,9 @@
 
 // 冻结 JQC1 v1 语料准入裁决（零魔法整数 + 保留位 bit6..15==0 + 拒负 flags/doc_hash64）
 公开 策略表 裁决语料契约(modality: 整数, domain_id: 整数, quality_bp: 整数, flags: 整数, doc_hash64: 整数) -> CorpusAdmissionOut {
-    // 0. 硬拒负数 flags / 保留位 bit6..15 (0xFFC0 = 65472) / 负数 doc_hash64
+    // 0. 硬拒负数 flags / 全部保留位 bit6..62 (>63) / 负数 doc_hash64
     当 flags < 0 => CorpusAdmissionOut(split_action: 0, max_repeat: 1, modality: 0, domain_id: 0, flags_enforce: 0, reserved0: 0, schema_ver: 1, min_quality_bp: 2500, val_bucket_bp: 250, reserved1: 0)
-    当 (flags & 65472) != 0 => CorpusAdmissionOut(split_action: 0, max_repeat: 1, modality: 0, domain_id: 0, flags_enforce: 0, reserved0: 0, schema_ver: 1, min_quality_bp: 2500, val_bucket_bp: 250, reserved1: 0)
+    当 flags > 63 => CorpusAdmissionOut(split_action: 0, max_repeat: 1, modality: 0, domain_id: 0, flags_enforce: 0, reserved0: 0, schema_ver: 1, min_quality_bp: 2500, val_bucket_bp: 250, reserved1: 0)
     当 doc_hash64 < 0 => CorpusAdmissionOut(split_action: 0, max_repeat: 1, modality: 0, domain_id: 0, flags_enforce: 0, reserved0: 0, schema_ver: 1, min_quality_bp: 2500, val_bucket_bp: 250, reserved1: 0)
     // 1. 枚举越界 / 质量越界 / 低质量 (<2500 bps) 一律 REJECT(0)
     当 modality < 0 => CorpusAdmissionOut(split_action: 0, max_repeat: 1, modality: 0, domain_id: 0, flags_enforce: 0, reserved0: 0, schema_ver: 1, min_quality_bp: 2500, val_bucket_bp: 250, reserved1: 0)

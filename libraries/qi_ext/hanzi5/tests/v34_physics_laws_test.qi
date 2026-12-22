@@ -44,6 +44,8 @@
     断言(r_wv_ok.verdict == 0)
     令 r_wv_ftl = 定律.check_physics_law(401, 1000000000, 500, 500000000000, 0, 0, 0, 0)
     断言(r_wv_ftl.verdict == 2 && r_wv_ftl.violation_code == 601)
+    令 r_wv_ovf = 定律.check_physics_law(401, 10000000000, 10000000000, 100, 0, 0, 0, 0)
+    断言(r_wv_ovf.verdict == 2 && r_wv_ovf.violation_code == 601)
     令 r_md_ok = 定律.check_physics_law(402, 1, 340, 0, 0, 0, 0, 5)
     断言(r_md_ok.verdict == 0)
     令 r_md_ftl = 定律.check_physics_law(402, 3, 350000000, 0, 0, 0, 0, 0)

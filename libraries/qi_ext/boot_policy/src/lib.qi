@@ -52,26 +52,25 @@ pub struct BootPolicyDecision32 {
 }
 
 pub policy table decide_boot_policy(f: BootPolicyFrame64) -> BootPolicyDecision32 {
-    // 1. Explicit Recovery mode: safe-mode boot with zero privileged write/MMIO/net caps
-    when f.requested_mode == 4, f.sig_verified == 1, f.key_revoked == 0 => BootPolicyDecision32(action: 2, target_os_id: 4, granted_cap_mask: 0, reason_code: 8507)
-    // 2. Fail-closed signature, revocation & anti-rollback gates (never boot untrusted images!)
+    // 1. Fail-closed signature, revocation & anti-rollback gates (never boot untrusted images!)
     when f.key_revoked != 0 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8502)
-    when f.sig_verified == 0 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8501)
+    when f.sig_verified != 1 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8501)
     when f.version_rollback != 0 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8503)
-    // 3. Reject unknown capability bits (> 31) or privilege escalation beyond allowed mask
+    // 2. Reject unknown capability bits (> 31) or privilege escalation beyond allowed mask
     when f.req_cap_mask < 0 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8504)
     when f.req_cap_mask > 31 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8504)
     when (f.req_cap_mask & (~f.allowed_cap_mask)) != 0 => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8504)
-    // 4. Hardware fault or severe low memory (< 256 MiB) -> SAFE_MODE RECOVERY / CONSOLE fallback
+    // 3. Explicit Recovery mode: safe-mode boot with zero privileged write/MMIO/net caps
+    when f.requested_mode == 4 => BootPolicyDecision32(action: 2, target_os_id: 4, granted_cap_mask: 0, reason_code: 8507)
+    // 4. Hardware fault or severe low memory (< 256 MiB) -> SAFE_MODE RECOVERY / CONSOLE fallback (never escalate caps!)
     when (f.hw_fault_flags & 2) != 0 => BootPolicyDecision32(action: 2, target_os_id: 4, granted_cap_mask: 0, reason_code: 8511)
     when f.memory_mb < 256 => BootPolicyDecision32(action: 2, target_os_id: 4, granted_cap_mask: 0, reason_code: 8512)
-    when f.requested_mode == 1, (f.hw_fault_flags & 1) != 0 => BootPolicyDecision32(action: 2, target_os_id: 2, granted_cap_mask: 2, reason_code: 8505)
-    when f.requested_mode == 1, f.memory_mb < 1024 => BootPolicyDecision32(action: 2, target_os_id: 2, granted_cap_mask: 2, reason_code: 8506)
+    when f.requested_mode == 1, (f.hw_fault_flags & 1) != 0 => BootPolicyDecision32(action: 2, target_os_id: 2, granted_cap_mask: (f.req_cap_mask & 2), reason_code: 8505)
+    when f.requested_mode == 1, f.memory_mb < 1024 => BootPolicyDecision32(action: 2, target_os_id: 2, granted_cap_mask: (f.req_cap_mask & 2), reason_code: 8506)
     // 5. Normal authorized target OS boot
     when f.requested_mode == 1 => BootPolicyDecision32(action: 1, target_os_id: 1, granted_cap_mask: f.req_cap_mask, reason_code: 8509)
     when f.requested_mode == 2 => BootPolicyDecision32(action: 1, target_os_id: 2, granted_cap_mask: f.req_cap_mask, reason_code: 8510)
     when f.requested_mode == 3 => BootPolicyDecision32(action: 1, target_os_id: 3, granted_cap_mask: f.req_cap_mask, reason_code: 8508)
-    when f.requested_mode == 4 => BootPolicyDecision32(action: 2, target_os_id: 4, granted_cap_mask: 0, reason_code: 8507)
     default => BootPolicyDecision32(action: 0, target_os_id: 0, granted_cap_mask: 0, reason_code: 8599)
 }
 

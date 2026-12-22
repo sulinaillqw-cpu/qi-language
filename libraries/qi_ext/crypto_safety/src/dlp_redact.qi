@@ -133,30 +133,67 @@ priv fun is_internal_ipv4(s: String, start: Int, end_excl: Int) -> Bool {
 }
 
 priv fun has_pem_privkey_block(s: String) -> Bool {
-    if !string_contains(s, "BEGIN ") { return false }
-    if string_contains(s, "PRIVATE KEY") { return true }
+    let pos = 0
+    let slen = string_length(s)
+    while pos < slen {
+        let b = string_index_of(s, "-----BEGIN ", pos)
+        if b < 0 { break }
+        let hdr_end = string_index_of(s, "-----", b + 11)
+        if hdr_end < 0 { return false }
+        let hdr = string_slice_chars(s, b + 11, hdr_end)
+        if string_contains(hdr, "PRIVATE KEY") { return true }
+        pos = hdr_end + 5
+    }
+    let p2 = string_index_of(s, "BEGIN ", 0)
+    if p2 >= 0 {
+        let nl = string_index_of(s, "\n", p2)
+        let line_end = if nl >= 0 { nl } else { slen }
+        let line = string_slice_chars(s, p2, line_end)
+        if string_contains(line, "PRIVATE KEY") { return true }
+    }
     return false
 }
 
 priv fun scan_and_redact_pem(s: String) -> String {
-    if !has_pem_privkey_block(s) { return s }
-    let begin_idx = string_index_of(s, "-----BEGIN ", 0)
-    if begin_idx < 0 {
-        // Fallback for header snippet without dashes
-        let p2 = string_index_of(s, "BEGIN ", 0)
-        if p2 >= 0 && string_contains(s, "PRIVATE KEY") {
-            return string_slice_chars(s, 0, p2) + "[REDACTED:PEM_PRIVATE_KEY]"
+    let out = ""
+    let pos = 0
+    let slen = string_length(s)
+    let found_dashed = false
+    while pos < slen {
+        let b = string_index_of(s, "-----BEGIN ", pos)
+        if b < 0 { break }
+        let hdr_end = string_index_of(s, "-----", b + 11)
+        if hdr_end < 0 { break }
+        let hdr = string_slice_chars(s, b + 11, hdr_end)
+        if string_contains(hdr, "PRIVATE KEY") {
+            found_dashed = true
+            out = out + string_slice_chars(s, pos, b) + "[REDACTED:PEM_PRIVATE_KEY]"
+            let end_idx = string_index_of(s, "-----END ", hdr_end + 5)
+            if end_idx >= 0 {
+                let close = string_index_of(s, "-----", end_idx + 9)
+                if close >= 0 {
+                    pos = close + 5
+                    continue
+                }
+            }
+            return out
         }
-        return s
+        out = out + string_slice_chars(s, pos, hdr_end + 5)
+        pos = hdr_end + 5
     }
-    let end_idx = string_index_of(s, "-----END ", begin_idx)
-    if end_idx >= 0 {
-        let close = string_index_of(s, "-----", end_idx + 9)
-        if close >= 0 {
-            return string_slice_chars(s, 0, begin_idx) + "[REDACTED:PEM_PRIVATE_KEY]" + string_slice_chars(s, close + 5, string_length(s))
+    if found_dashed {
+        return out + string_slice_chars(s, pos, slen)
+    }
+    let p2 = string_index_of(s, "BEGIN ", 0)
+    if p2 >= 0 {
+        let nl = string_index_of(s, "\n", p2)
+        let line_end = if nl >= 0 { nl } else { slen }
+        let line = string_slice_chars(s, p2, line_end)
+        if string_contains(line, "PRIVATE KEY") {
+            return string_slice_chars(s, 0, p2) + "[REDACTED:PEM_PRIVATE_KEY]" + string_slice_chars(s, line_end, slen)
         }
     }
-    return string_slice_chars(s, 0, begin_idx) + "[REDACTED:PEM_PRIVATE_KEY]"
+    return s
 }
 
 priv fun count_dots(s: String, start: Int, end_excl: Int) -> Int {
@@ -195,18 +232,20 @@ priv fun count_dots(s: String, start: Int, end_excl: Int) -> Int {
     let i = 0
     while i < n {
         let matched = 0
-        if i + 15 <= n && string_slice_chars(cur, i, i + 3) == "sk-" {
+        let tok_boundary = (i == 0) || !is_tok_char(string_char_at(cur, i - 1))
+        if tok_boundary && i + 15 <= n && string_slice_chars(cur, i, i + 3) == "sk-" {
             matched = 1
-        } else if i + 20 <= n && string_slice_chars(cur, i, i + 4) == "AKIA" {
+        } else if tok_boundary && i + 20 <= n && string_slice_chars(cur, i, i + 4) == "AKIA" {
             matched = 1
-        } else if i + 24 <= n && string_slice_chars(cur, i, i + 4) == "ghp_" {
+        } else if tok_boundary && i + 24 <= n && string_slice_chars(cur, i, i + 4) == "ghp_" {
             matched = 1
-        } else if i + 20 <= n && string_slice_chars(cur, i, i + 3) == "eyJ" {
+        } else if tok_boundary && i + 20 <= n && string_slice_chars(cur, i, i + 3) == "eyJ" {
             matched = 2
         }
         if matched > 0 {
             let j = i
             while j < n && is_tok_char(string_char_at(cur, j)) { j = j + 1 }
+            while j > i && string_char_at(cur, j - 1) == 46 { j = j - 1 }
             if matched == 1 && j - i >= 15 {
                 api = 1
                 out = out + "[REDACTED:API_KEY]"
@@ -238,8 +277,15 @@ priv fun count_dots(s: String, start: Int, end_excl: Int) -> Int {
                 let has_dot = false
                 let last_dot = -1
                 while k < n && is_email_dom(string_char_at(cur, k)) {
-                    if string_char_at(cur, k) == 46 { has_dot = true; last_dot = k }
                     k = k + 1
+                }
+                while k > j + 1 && string_char_at(cur, k - 1) == 46 {
+                    k = k - 1
+                }
+                let q = j + 1
+                while q < k {
+                    if string_char_at(cur, q) == 46 { has_dot = true; last_dot = q }
+                    q = q + 1
                 }
                 if has_dot && last_dot > j + 1 && k - last_dot >= 3 {
                     mail = 1
@@ -266,12 +312,19 @@ priv fun count_dots(s: String, start: Int, end_excl: Int) -> Int {
         if is_digit(ch) {
             let prev_ok = (i == 0) || (!is_digit(string_char_at(cur, i - 1)) && string_char_at(cur, i - 1) != 46)
             if prev_ok {
-                // Check IPv4 run first (contains dots)
+                // Check IPv4 run first (contains dots; strip trailing sentence periods)
                 let jp = i
-                let saw_dot = false
                 while jp < n && is_ip_char(string_char_at(cur, jp)) {
-                    if string_char_at(cur, jp) == 46 { saw_dot = true }
                     jp = jp + 1
+                }
+                while jp > i && string_char_at(cur, jp - 1) == 46 {
+                    jp = jp - 1
+                }
+                let saw_dot = false
+                let qip = i
+                while qip < jp {
+                    if string_char_at(cur, qip) == 46 { saw_dot = true }
+                    qip = qip + 1
                 }
                 if saw_dot && is_internal_ipv4(cur, i, jp) {
                     ip = 1

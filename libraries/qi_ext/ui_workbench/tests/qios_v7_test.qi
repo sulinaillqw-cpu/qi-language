@@ -61,6 +61,15 @@ pub fun main() {
         event_kind: q7.EVT_CLICK, node_id: 10, callback_id: 201, x: -5, y: 50, bounds_ok: 0, stale_gen: 0, draft_protected: 0
     ))
     assert(ev_oob.allow == 0 && ev_oob.reason_code == 7004)
+    // P0 regression: unprotected EVT_INPUT must be allowed (not silently dropped as 7099)
+    let ev_inp = q7.guard_qios_v7_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_INPUT, node_id: 10, callback_id: 202, x: 0, y: 0, bounds_ok: 1, stale_gen: 0, draft_protected: 0
+    ))
+    assert(ev_inp.allow == 1 && ev_inp.reason_code == 7102)
+    let ev_inp_d = q7.guard_qios_v7_desktop_event(q7.UiEventFrame64(
+        event_kind: q7.EVT_INPUT, node_id: 10, callback_id: 202, x: 0, y: 0, bounds_ok: 1, stale_gen: 0, draft_protected: 0
+    ))
+    assert(ev_inp_d.allow == 1 && ev_inp_d.reason_code == 7102)
 
     // 6. QIOS7BIN Fixed-Width i32/u32 Pure-Integer Zero-Pointer Binary Incremental Frame
     let bin = q7.encode_diff_to_qios7_bin(42, 1280, 720, boxes, patches, light)

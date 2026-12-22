@@ -540,7 +540,7 @@ export unsafe func vault_hot_probe_lockfree(raw: Int, node_id_ptr: Int, node_id_
     var s: Int = 0
     while s < cap_n do
         var so: Int = V_OFF_HOT() + s * 128
-        if load_int(v, so + 0) == 1 and load_int(v, so + 8) == node_hash and load_int(v, so + 16) == node_id_len then
+        if load_int(v, so + 0) == 1 and load_int(v, so + 8) == node_hash and load_int(v, so + 16) == node_id_len and node_id_len <= 24 then
             if inline_id_matches(v, so, node_id_ptr, node_id_len) then
                 return s
             end

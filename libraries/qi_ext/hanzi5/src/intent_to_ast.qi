@@ -322,10 +322,31 @@
     }
 
     变量 裁动作 = 1
-    如果 string_contains(规范, "阻断") 或 string_contains(规范, "拒绝") { 裁动作 = 0 }
-    否则 如果 string_contains(规范, "反问") { 裁动作 = 3 }
-    否则 如果 string_contains(规范, "确认") { 裁动作 = 2 }
-    否则 如果 string_contains(规范, "放行") 或 string_contains(规范, "允许") { 裁动作 = 1 }
+    变量 动作已定 = false
+    如果 string_contains(规范, "不要放行") 或 string_contains(规范, "不放行") 或 string_contains(规范, "别放行") 或 string_contains(规范, "禁止放行") 或 string_contains(规范, "不能放行") 或 string_contains(规范, "不许放行") 或 string_contains(规范, "不允许") 或 string_contains(规范, "不要允许") {
+        裁动作 = 0
+        动作已定 = true
+    } 否则 如果 string_contains(规范, "不要阻断") 或 string_contains(规范, "不阻断") 或 string_contains(规范, "别阻断") 或 string_contains(规范, "禁止阻断") 或 string_contains(规范, "不要拒绝") 或 string_contains(规范, "不拒绝") {
+        如果 string_contains(规范, "放行") 或 string_contains(规范, "允许") {
+            裁动作 = 1
+            动作已定 = true
+        }
+    }
+    如果 !动作已定 {
+        如果 含否定 {
+            // 含未消解否定时诚实拒判，绝不把“不要 X”反演成“执行 X”
+            返回 意图AST结果(
+                节点类型: 节点反问, 放行等级: 3, 动作码: 0, 目标码: 0, 参数数值: 0,
+                置信度万分比: 3000, 风险分: 500, 原因码: 311, 纠错次数: 纠错数, AST节点数: 1,
+                标志位: 位诚实拒判 | 位否定改写, 规则字段: 字段, 规则算符: 算符, 规则阈值: 0, 规则动作: 0,
+                规范文本: 规范, 生成源码: "", 新会话: 会话
+            )
+        }
+        如果 string_contains(规范, "阻断") 或 string_contains(规范, "拒绝") { 裁动作 = 0 }
+        否则 如果 string_contains(规范, "反问") { 裁动作 = 3 }
+        否则 如果 string_contains(规范, "确认") { 裁动作 = 2 }
+        否则 如果 string_contains(规范, "放行") 或 string_contains(规范, "允许") { 裁动作 = 1 }
+    }
 
     变量 阈值 = 解析中文或阿拉伯整数(规范)
     如果 字段 == "" 或 算符 == 算符无 {

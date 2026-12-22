@@ -49,11 +49,16 @@ pub struct HttpNegotiateDecision32 {
 
 pub policy table decide_http_negotiation(f: HttpNegotiateFrame64) -> HttpNegotiateDecision32 {
     // 1. WAF 412 recovery: strip Referer & retry once; fail closed if already stripped/retried
-    when f.http_status == 412, f.has_referer != 0, f.attempt == 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 1)
+    when f.http_status == 412, f.has_referer != 0, f.attempt == 0, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 1)
+    when f.http_status == 412, f.has_referer != 0, f.attempt == 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 0, send_referer: 0, action_code: 1)
     when f.http_status == 412 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 0, send_referer: 0, action_code: 3)
-    // 2. ALPN fallback: downgrade H2 -> HTTP/1.1 when H2 failed or absent
-    when f.h2_fail_streak >= 1, f.host_class == 1 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 2)
-    when f.h2_fail_streak >= 1 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 1, action_code: 2)
+    // 2. ALPN fallback: downgrade H2 -> HTTP/1.1 when H2 failed or absent (never leak Referer on BILIBILI/AUTH or force gzip when unoffered!)
+    when f.h2_fail_streak >= 1, f.host_class == 1, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 2)
+    when f.h2_fail_streak >= 1, f.host_class == 1 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 0, send_referer: 0, action_code: 2)
+    when f.h2_fail_streak >= 1, f.host_class == 3, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 2)
+    when f.h2_fail_streak >= 1, f.host_class == 3 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 0, send_referer: 0, action_code: 2)
+    when f.h2_fail_streak >= 1, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 1, action_code: 2)
+    when f.h2_fail_streak >= 1 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 0, send_referer: 1, action_code: 2)
     // 3. Proactive host-scoped Referer suppression for `api.bilibili.com` (prevents 412!)
     when f.host_class == 1, f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 2) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 2, send_referer: 0, action_code: 0)
     when f.host_class == 1, f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 1, send_referer: 0, action_code: 0)
@@ -61,7 +66,8 @@ pub policy table decide_http_negotiation(f: HttpNegotiateFrame64) -> HttpNegotia
     when f.host_class == 1 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 0, send_referer: 0, action_code: 0)
     // 4. Auth endpoints always omit Referer to avoid token/route leaks
     when f.host_class == 3, f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 2) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 2, send_referer: 0, action_code: 0)
-    when f.host_class == 3 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 0)
+    when f.host_class == 3, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 1, send_referer: 0, action_code: 0)
+    when f.host_class == 3 => HttpNegotiateDecision32(selected_proto: 1, selected_encoding: 0, send_referer: 0, action_code: 0)
     // 5. Same-origin assets allow full Referer + H2 + Brotli > Gzip > Identity
     when f.host_class == 2, f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 2) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 2, send_referer: 2, action_code: 0)
     when f.host_class == 2, f.is_https != 0, (f.alpn_offer_mask & 2) != 0, (f.encoding_offer_mask & 1) != 0 => HttpNegotiateDecision32(selected_proto: 2, selected_encoding: 1, send_referer: 2, action_code: 0)

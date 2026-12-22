@@ -447,11 +447,13 @@ export func run_pcc_bench(prog: Buffer, fn_opt: Bytes, n_items: Int, out_pcc: By
             c_t2 = c_t2 + 1
         end
         if rt.lybc_exec_pod(prog, vm_ws, fid, in_aos_t, 0, n_in * 8, out_vm_t, 0, n_out * 8, wb_t, 100000, 0, cb_t) != 0 then
+            if has_sj then rt.jit_free(s_jh) end
             rt.dlut_jit_free(djh)
             bu.err_ln("ERR: VM parity exec failed")
             return 5
         end
         if has_sj and rt.jit_exec_pod_batch(s_jh, 1, in_aos_t, n_in * 8, out_jit_t, n_out * 8, 100000, 0) != 0 then
+            rt.jit_free(s_jh)
             rt.dlut_jit_free(djh)
             bu.err_ln("ERR: scalar JIT parity exec failed")
             return 5
@@ -462,11 +464,13 @@ export func run_pcc_bench(prog: Buffer, fn_opt: Bytes, n_items: Int, out_pcc: By
             var v_simd: Int = load_int(out_soa_t, o_t * n_all * 8 + r_t * 8)
             if v_vm != v_simd then
                 pcc_err_mismatch("ERR: PARITY MISMATCH (VM vs SIMD)", r_t, o_t, v_vm, v_simd, in_aos_t, n_in)
+                if has_sj then rt.jit_free(s_jh) end
                 rt.dlut_jit_free(djh)
                 return 5
             end
             if has_sj and bu.gi(out_jit_t, o_t) != v_simd then
                 pcc_err_mismatch("ERR: PARITY MISMATCH (JIT vs SIMD)", r_t, o_t, bu.gi(out_jit_t, o_t), v_simd, in_aos_t, n_in)
+                rt.jit_free(s_jh)
                 rt.dlut_jit_free(djh)
                 return 5
             end
@@ -480,6 +484,7 @@ export func run_pcc_bench(prog: Buffer, fn_opt: Bytes, n_items: Int, out_pcc: By
     end
     if want_tsv then
         if fm.write_file_overwrite(export_tbl, buffer_bytes(tsv_buf, 0, tsv_pos)) != 0 then
+            if has_sj then rt.jit_free(s_jh) end
             rt.dlut_jit_free(djh)
             bu.err_ln(bu.concat2("ERR: failed to write export table: ", export_tbl))
             return 6
@@ -514,6 +519,8 @@ export func run_pcc_bench(prog: Buffer, fn_opt: Bytes, n_items: Int, out_pcc: By
     while rs < rounds_simd do
         var _e_s: Int = rt.dlut_jit_exec_soa(djh, d, in_soa_b, out_soa_b, bn, p_in_ws, p_out_ws, a_ws)
         if _e_s != 0 then
+            if has_sj then rt.jit_free(s_jh) end
+            rt.dlut_jit_free(djh)
             bu.err_ln("ERR: SIMD batch failed")
             return 5
         end
@@ -534,6 +541,8 @@ export func run_pcc_bench(prog: Buffer, fn_opt: Bytes, n_items: Int, out_pcc: By
         while rj < rounds_sj do
             var _e_j: Int = rt.jit_exec_pod_batch(s_jh, bn, in_aos_b, bn * n_in * 8, out_aos_b, bn * n_out * 8, 100000000, 0)
             if _e_j != 0 then
+                rt.jit_free(s_jh)
+                rt.dlut_jit_free(djh)
                 bu.err_ln("ERR: scalar batch failed")
                 return 5
             end
@@ -586,6 +595,7 @@ export func run_pcc_bench(prog: Buffer, fn_opt: Bytes, n_items: Int, out_pcc: By
         bu.out_s("N/A")
     end
     bu.out_ln("")
+    if has_sj then rt.jit_free(s_jh) end
     rt.dlut_jit_free(djh)
     return 0
 end
